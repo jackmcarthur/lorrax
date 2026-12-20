@@ -57,7 +57,6 @@ extra_javascript:
 
 nav:
   - Home: index.md
-  - Master index: master_index.md
   - Use:
       - Quickstart: quickstart.md
       - Installation:
@@ -102,13 +101,13 @@ nav:
       - The velocity operator: theory/qp-velocity.md
       - HL-GPP derivation: theory/hl-gpp-derivation.md
       - Non-Hermitian GN-PPM: theory/gn-ppm-nonhermitian.md
-      - Multipole frequency integration (MPA): theory/THEORY_mpa_implementation.md
+      - Multipole frequency integration (MPA, archival): theory/THEORY_mpa_implementation.md
       - Tangential screened interaction: theory/tangential-w-model.md
       - Quasiparticle-window screening: theory/quasiparticle-window-screening.md
       - The Sigma(omega) quadrature problem: theory/sigma-quadrature-problem.md
       - Sigma_c band extrapolation: theory/band-extrapolation.md
       - On-shell Sigma_c: theory/sigma-on-shell.md
-      - Metallic MPA screening: theory/metallic-mpa-screening.md
+      - Metallic screening: theory/metallic-mpa-screening.md
       - The metallic q→0 head: theory/metal-q0-head.md
       - "Bispinor (four-current) GW": theory/bispinor-gw.md
       - Four-current heads and frequency: theory/four-current-head-corrections.md
@@ -120,14 +119,10 @@ nav:
       - Design decisions: architecture/decisions.md
       - Layers: architecture/layers.md
       - Codebase: codebase.md
-      - Support-module index & recipes: architecture/support_modules_index.md
       - The FFI layer: architecture/ffi_layout.md
       - k-convolution: architecture/kconv.md
       - Compilation: architecture/compilation.md
       - Host–device sync: architecture/host_device_sync.md
-      - Execution & memory taxonomy: architecture/execution_taxonomy.md
-      - GW/BSE pipeline Gantt & optimality: architecture/gw_pipeline_gantt.md
-      - GWJAX async offload reference: architecture/gw_async_offload_gantt.md
       - Determinism: architecture/determinism.md
       - Start-up, environment and caches: architecture/startup_environment.md
       - ROCm leg kernels: architecture/rocm_leg.md
@@ -139,20 +134,17 @@ nav:
       - Symmetry register: architecture/symmetry_register.md
       - Coulomb centroid refinement: architecture/coulomb_refinement.md
       - Charge zeta fit (route G): architecture/zeta_fit_mubatch.md
-      - Face-psi zeta fitting: architecture/zeta_fit_face_psi_cct.md
       - Fractional chi0 response face: architecture/fractional_chi0_response_face.md
-      - Coulomb refinement, the face step: architecture/refine_face.md
       - Tangential W (implementation): architecture/tangential_model.md
       - Tangential W for bispinor sectors: architecture/bispinor_tangential_w.md
       - Four-current wiring: architecture/four_current_wiring.md
       - Iterative eigensolvers: architecture/iterative_eigensolvers.md
       - The NSCF Hamiltonian: architecture/nscf_hamiltonian.md
       - Real-space (ISDF-free) GW: architecture/plane_wave_gw_stages.md
+      - Open seams & v1.1 limits: architecture/open_seams.md
   - Services:
       - Substrate services: architecture/services.md
-      - "distrib_la: API": services/distrib_la/api.md
-      - "distrib_la: backends": services/distrib_la/backends.md
-      - "distrib_la: active subspace": services/distrib_la/subspace.md
+      - distrib_la: services/distrib_la.md
       - minimax: services/minimax.md
       - symmetry_maps: services/symmetry_maps.md
       - vcoul: services/vcoul.md

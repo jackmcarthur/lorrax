@@ -156,8 +156,43 @@ def main():
                 del automatic
                 del result
         del pm, pn
-    from gw.isdf_fitting import add_pad_diagonal_sharded
+    import jax.numpy as jnp
+    from jax import shard_map
+    from lxkit import ordered_psum
     from isdf.core import complete_ordered_pair_normal_equations
+
+    # Local spread-sentinel pad-diagonal helper matching isdf.core::apply_pad_diag.
+    px_m, py_m = int(mesh.shape['x']), int(mesh.shape['y'])
+    mu_loc, nu_loc = mu // px_m, mu // py_m
+
+    def _local_pad_diag(c, pad_rows_full, inv_n):
+        rows = jax.lax.axis_index('x') * mu_loc + jnp.arange(mu_loc)
+        cols = jax.lax.axis_index('y') * nu_loc + jnp.arange(nu_loc)
+        on_diag = rows[:, None] == cols[None, :]
+        local_trace = jnp.sum(jnp.where(on_diag[None], c, 0), axis=(-2, -1))
+        trace = ordered_psum(local_trace, ('x', 'y'))
+        scale = (trace.real * inv_n).astype(c.dtype)
+        pad_here = jnp.take(pad_rows_full, rows)
+        n_padded = max(1, int(pad_rows_full.shape[0]))
+        pad_order = jnp.cumsum(pad_rows_full.astype(jnp.int32))
+        spread_here = (
+            jnp.asarray(1.0, dtype=trace.real.dtype)
+            + jnp.take(pad_order, rows).astype(trace.real.dtype)
+            / jnp.asarray(float(n_padded), dtype=trace.real.dtype)
+        ).astype(c.dtype)
+        mask = (on_diag & pad_here[:, None]).astype(c.dtype)
+        return c + scale[:, None, None] * (mask * spread_here[:, None])[None]
+
+    _pad_diag_jit = jax.jit(shard_map(
+        _local_pad_diag, mesh=mesh, in_specs=(P(None, 'x', 'y'), P(), P()),
+        out_specs=P(None, 'x', 'y'), check_vma=False))
+    rep_sh = NamedSharding(mesh, P())
+
+    def _add_pad_diagonal_sharded(c_arr, active_mask, n_logical):
+        pad_d = device_put_process_local(~np.asarray(active_mask, dtype=bool), rep_sh)
+        inv_n_d = device_put_process_local(np.float64(1.0 / float(n_logical)), rep_sh)
+        return _pad_diag_jit(c_arr, pad_d, inv_n_d)
+
     pad_cases = []
     sh = NamedSharding(mesh, P(None, 'x', 'y'))
     for weights in ((1.0, -0.3), (0.7 + 0.2j, -0.1j)):
@@ -170,12 +205,12 @@ def main():
         complex_weights = any((complex(w).imag != 0 for w in weights))
         if complex_weights:
             old = sum((w * (c + np.conj(c[neg])) for w, c in zip(weights, raw)))
-            old = add_pad_diagonal_sharded(device_put_process_local(old, sh), layout.axis.active_mask, 19.0, mesh_xy=mesh)
+            old = _add_pad_diagonal_sharded(device_put_process_local(old, sh), layout.axis.active_mask, 19.0)
         else:
-            old = add_pad_diagonal_sharded(device_put_process_local(sum((w * c for w, c in zip(weights, raw))), sh), layout.axis.active_mask, 19.0, mesh_xy=mesh)
+            old = _add_pad_diagonal_sharded(device_put_process_local(sum((w * c for w, c in zip(weights, raw))), sh), layout.axis.active_mask, 19.0)
             old = complete_ordered_pair_normal_equations(old, neg)
         new = sum((w * (c + np.conj(c[neg])) for w, c in zip(weights, raw)))
-        new = add_pad_diagonal_sharded(device_put_process_local(new, sh), layout.axis.active_mask, 19.0, mesh_xy=mesh)
+        new = _add_pad_diagonal_sharded(device_put_process_local(new, sh), layout.axis.active_mask, 19.0)
         delta = float(np.max(np.abs(np.asarray(gather_to_host(old)) - np.asarray(gather_to_host(new)))))
         assert delta < 1e-12, delta
         pad_cases.append(dict(complex_weights=complex_weights, max_abs=delta))

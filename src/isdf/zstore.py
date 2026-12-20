@@ -662,6 +662,7 @@ class ZStore(CollectiveIOGuard):
         coalesce_cap = min(PJRT_DOUBLE_BUF_BYTES, max(1, int(avail // 2)))
         pf = self._zspill.open_tile_prefetcher(
             max_inflight=2, io_threads=4, coalesce_bytes=coalesce_cap,
+            host_avail_bytes=avail, agree=False,
         )
         self._tile_prefetcher = pf
         self._tile_pf_mode_key = mode_key

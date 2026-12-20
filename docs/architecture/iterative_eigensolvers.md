@@ -4,7 +4,7 @@ LORRAX computes extremal eigenpairs of matrix-free operators via `src/solvers/`:
 planned block Davidson for the NSCF Kohn–Sham Hamiltonian and Tamm–Dancoff BSE,
 and structure-preserving block Davidson for the full (non-TDA) BSE at $Q = 0$
 and finite $Q$. All dense basis algebra runs through
-[`distrib_la`'s active subspace](../services/distrib_la/subspace.md) on
+[`distrib_la`'s active subspace](../services/distrib_la.md) on
 fixed-capacity buffers.
 
 ## What lives here & when to reuse it
@@ -15,7 +15,7 @@ fixed-capacity buffers.
 | Host convenience wrapper for planned Davidson | `davidson`, `LAST_RUN` | `solvers.davidson` | Same as `plan_davidson` (pass distributed arrays in `data=`) | Caches up to 8 plans by `plan_key`; default capacity `min(prod(vs), max(10*n_eig, 2*n_eig))`; returns host eigenvalues + distributed vectors |
 | Full (non-TDA) BSE lowest roots (paired $Q=0$ or unpaired finite-$Q$) | `sp_davidson`, `sp_diagonal_precond`, `basis_capacity`, `STATUS_NAMES` | `solvers.bse_sp_davidson` | Same as `plan_davidson` (unpaired inserts unsharded pair axis of size 2 after row axis) | Host loop over fixed-shape `plan_subspace` kernels; single-pass power-of-2 bucketed applier; handles indefinite $\mathcal K$ (`on_indefinite='refuse'\|'continue'`) and Olsen preconditioning |
 | Lightweight spectral-bounds Lanczos | `simple_lanczos_eig` | `solvers.lanczos` | Single-vector matvec | Python loop with full reorthogonalization + free $\alpha$-Hermiticity gate (`ALPHA_HERM_RTOL = 1e-9`); used by `solvers.dos` (jitted block Lanczos retired 2026-11-27) |
-| Galerkin-Ritz pseudobands (v2) | `ritz_pseudobands_v2`, `PseudobandsResult` | `solvers.pseudobands_v2` | Local k-point wavefunctions | Uses `distrib_la.chol_qr2`; `solvers.pseudobands` v1 is retired (`GATE pseudobands_v1_retired`) |
+| Galerkin-Ritz pseudobands (v2) | `ritz_pseudobands_v2`, `PseudobandsResult` | `solvers.pseudobands_v2` (in `psp.run_nscf`) | Local k-point wavefunctions | Uses `distrib_la.chol_qr2`; `solvers.pseudobands` v1 is retired (`GATE pseudobands_v1_retired`) |
 | Gram rank whitening | `_rank_whitener` | `solvers.subspace_numerics` | Small replicated `(b, b)` Gram | Shared relative-cutoff whitener for both Davidson solvers |
 
 ## Why fixed capacity
@@ -227,7 +227,7 @@ uses `STATUS_NAMES` (`CONVERGED`, `ITERATION_LIMIT`, `STALLED`,
 `orth_err`, `sigma_err`, `paired`, and `seconds`. Verified against dense
 oracles to $\le 4\times 10^{-14}$ eV (definite, 240 transitions, 1 and 4
 devices) and $\le 5\times 10^{-12}$ eV (unstable roots) in
-`tests/unit/test_unit_bse_sp_davidson.py`, `tests/unit/test_unit_bse_sp_davidson.py`,
+`tests/unit/test_unit_bse_sp_davidson.py`,
 `tests/unit/test_unit_bse_full_davidson.py`, and `tests/unit/test_unit_bse_finite_q.py`.
 
 ## Consumers

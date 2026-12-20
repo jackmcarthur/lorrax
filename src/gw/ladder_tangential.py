@@ -183,10 +183,11 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
 
     def produce(bank_io):
         from bse.w_ladder import compute_wc_qwedge
-        from file_io.tangential_store import (_conversion_bytes, tangential_bank_writer,
+        from file_io.tangential_store import (_conversion_bytes, dense_sample_rows,
+                                               tangential_bank_writer,
                                                validate_tangential_bank)
         from .response_bank import (_bank_context, _receipt, _finish_receipt,
-                                    _reserve, bank_points)
+                                    _reserve, _should_omit_held, bank_points)
         from .tangential_directions import port_extent
         prepare()
         header, qids, census = _bank_context(wfns, meta, sym, bank_io, mesh_xy)
@@ -205,7 +206,31 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
         n = int(basis.n_packed)
         face_bytes = 16*n*n//int(mesh_xy.size)
         recipe = meta.tangential_recipe
-        held_ids = tuple(int(i) for i in recipe["held_ids"])
+        held_ids = tuple(int(i) for i in recipe.get("held_ids", ()))
+        held_dense_raw = {i for i in held_ids if not (p0 <= i < p1)}
+        certify_trim = (
+            recipe.get("tail_compression", {}).get("trim_closure")
+            == "verified-real-charge-v1"
+        )
+        _tail_policy = (recipe.get("tail_compression") or {}).get("policy")
+        _held_already = bool(
+            held_dense_raw
+            and np.asarray(header["sample_written"], bool)[
+                :, dense_sample_rows(header, sorted(held_dense_raw))
+            ].any()
+        )
+        omit_held = _should_omit_held(
+            config,
+            vertex=None,
+            held_dense_raw=held_dense_raw,
+            certify_trim=certify_trim,
+            tail_policy=_tail_policy,
+            meta=meta,
+            header=header,
+            held_already=_held_already,
+        )
+        skip_held_ids = tuple(sorted(held_dense_raw)) if omit_held else ()
+        sample_receipt["held_samples_omitted"] = bool(omit_held)
         line_panel_spec = None
         if p1 > p0:
             r_cap = max(1, min(int(meta.n_rmu), int(recipe["line_direction_cap"])))
@@ -223,7 +248,7 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                 samples=[p0, p1],
                 cap=r_cap,
                 width=r_pad,
-                held_omitted=True,
+                held_omitted=bool(omit_held),
             )
 
         nz = int(len(points))
@@ -284,7 +309,7 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
         # writes, moments, and direct per-q line-panel commits (zero host spill).
         with tangential_bank_writer(
             bank_io["path"], meta=meta, expected_identity=bank_io["identity"],
-            mesh_xy=mesh_xy, omit_held=bool(held_ids),
+            mesh_xy=mesh_xy, omit_held=bool(omit_held),
             line_conjugate_direction=("output" if p1 > p0 else None),
         ) as (_, _cur, write):
             if p1 > p0:
@@ -395,7 +420,7 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                 with_reflection=False, on_q=accept_q,
                 live_data=bse_data, live_sym=sym,
                 line_panel_spec=line_panel_spec,
-                skip_z_indices=(held_ids if held_ids else None))
+                skip_z_indices=(skip_held_ids if skip_held_ids else None))
             if need_head:
                 # Share the single resident W_R with head() instead of rebuilding it.
                 state["shared_head_data"] = bse_data

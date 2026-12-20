@@ -2177,28 +2177,136 @@ def _svqb_polar_pass(a, *, normalize_cols: bool = True, ref_scale=None,
     return y @ transform
 
 
-def _batched_svqb(a, *, reduce_axis: str | None = None):
-    """Rank-local or row-sharded null-safe 2-pass panel SVQB replacing unblocked BLAS-2 ``geqr2`` QR.
+def _cholqr2_panel_or_svqb(blk, *, ref_scale=None, col_eps: float = 1.0e-14,
+                           eig_eps_1: float = 1.0e-13, eig_eps_2: float = 1.0e-12,
+                           reduce_axis: str | None = None,
+                           agree_axes: str | tuple[str, ...] | None = None,
+                           proj_fn=None):
+    """2-pass CholQR2 fast path per panel with exact ``_svqb_polar_pass`` fallback.
 
-    Uses FP64 Tensor-Core GEMMs (``Y^H Y`` and CGS2 panel deflation) plus tiny
-    panel ``distrib_la.eigh_local`` solves instead of ``vmap(jnp.linalg.qr)``.
+    Column-equilibrates active columns so panels spanning wide Ritz dynamic
+    ranges (e.g. ``1e-12``) stay well-conditioned in ``G1 = Y^H Y``, then runs
+    two Cholesky-QR passes (``L = cholesky(G)``, ``Q = X L^{-H}``) with zero
+    ``eigh_local`` calls and zero ``geqr2``/``geqrf`` launches.  When
+    ``reduce_axis``/``agree_axes`` is set, every predicate ``ok1``/``ok2`` is
+    explicitly ``lax.pmin``-agreed across ``agree_axes`` (default ``reduce_axis``)
+    so every rank selects the exact same CholQR2 vs Loewdin-polar gauge and
+    enters ``lax.cond`` synchronously.  Any rank-deficient, zero-padded, or
+    ill-conditioned panel falls back cleanly inside ``lax.cond`` to the exact
+    null-safe symmetric Loewdin SVQB pass, blending per-batch-element outputs
+    so each matrix stays independent of batch peers.
+    """
+    _agree = reduce_axis if agree_axes is None else agree_axes
+    herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
+    p_w = int(blk.shape[-1])
+    real_dtype = jnp.real(jnp.zeros((), dtype=blk.dtype)).dtype
+    eps_f = float(jnp.finfo(real_dtype).eps)
+    tol1 = min(0.25, max(1.0e-6, 10.0 * math.sqrt(max(p_w, 1) * eps_f)))
+    eye_p = jnp.eye(p_w, dtype=blk.dtype)
+
+    if reduce_axis is not None:
+        col_sq = jnp.sum(blk.real * blk.real + blk.imag * blk.imag, axis=-2)
+        col_norm = jnp.sqrt(ordered_psum(col_sq, reduce_axis))
+    else:
+        col_norm = jnp.linalg.norm(blk, axis=-2)
+    max_col = jnp.max(col_norm, axis=-1, keepdims=True)
+    scale = max_col if ref_scale is None else jnp.maximum(max_col, ref_scale)
+    col_cut = jnp.maximum(col_eps * scale, 1.0e-300)
+    col_active = col_norm > col_cut
+    all_cols_active = jnp.all(col_active, axis=-1)
+    inv_col = jnp.where(col_active, 1.0 / jnp.where(col_active, col_norm, 1.0), 0.0)
+    y = blk * inv_col[..., None, :]
+
+    # Pass 1: G1 = Y^H Y = L1 L1^H, Q1 = Y L1^{-H}.
+    g1 = herm(y) @ y
+    if reduce_axis is not None:
+        g1 = ordered_psum(g1, reduce_axis)
+    g1 = 0.5 * (g1 + herm(g1))
+    l1 = jnp.linalg.cholesky(g1)
+    d1 = jnp.real(jnp.diagonal(l1, axis1=-2, axis2=-1))
+    d1_max = jnp.max(d1, axis=-1)
+    d1_min = jnp.min(d1, axis=-1)
+    ok1 = (
+        all_cols_active
+        & jnp.all(jnp.isfinite(l1), axis=(-2, -1))
+        & (d1_max > 0.0)
+        & (d1_min > tol1 * d1_max)
+    )
+    if _agree is not None:
+        ok1 = lax.pmin(ok1.astype(jnp.int32), _agree) != 0
+    l1_safe = jnp.where(ok1[..., None, None], l1, eye_p)
+    q1 = lax.linalg.triangular_solve(
+        l1_safe, y, left_side=False, lower=True,
+        transpose_a=True, conjugate_a=True,
+    )
+    if proj_fn is not None:
+        q1 = proj_fn(q1)
+
+    # Pass 2: G2 = Q1^H Q1 = L2 L2^H, Q2 = Q1 L2^{-H}.
+    g2 = herm(q1) @ q1
+    if reduce_axis is not None:
+        g2 = ordered_psum(g2, reduce_axis)
+    g2 = 0.5 * (g2 + herm(g2))
+    l2 = jnp.linalg.cholesky(g2)
+    d2 = jnp.real(jnp.diagonal(l2, axis1=-2, axis2=-1))
+    d2_min = jnp.min(d2, axis=-1)
+    ortho_defect = jnp.max(jnp.abs(g2 - eye_p), axis=(-2, -1))
+    ok2 = (
+        ok1
+        & jnp.all(jnp.isfinite(l2), axis=(-2, -1))
+        & (d2_min > 0.5)
+        & (ortho_defect < 1.0e-2)
+    )
+    if _agree is not None:
+        ok2 = lax.pmin(ok2.astype(jnp.int32), _agree) != 0
+    l2_safe = jnp.where(ok2[..., None, None], l2, eye_p)
+    q2 = lax.linalg.triangular_solve(
+        l2_safe, q1, left_side=False, lower=True,
+        transpose_a=True, conjugate_a=True,
+    )
+
+    def _svqb_fallback(_):
+        q_fb = _svqb_polar_pass(
+            blk, normalize_cols=True, ref_scale=ref_scale,
+            col_eps=col_eps, eig_eps=eig_eps_1, reduce_axis=reduce_axis)
+        q_fb = _svqb_polar_pass(
+            q_fb, normalize_cols=False, eig_eps=eig_eps_2,
+            reduce_axis=reduce_axis)
+        if proj_fn is not None:
+            q_fb = proj_fn(q_fb)
+            q_fb = _svqb_polar_pass(
+                q_fb, normalize_cols=False, eig_eps=eig_eps_2,
+                reduce_axis=reduce_axis)
+        return jnp.where(ok2[..., None, None], q2, q_fb)
+
+    return lax.cond(jnp.all(ok2), lambda _: q2, _svqb_fallback, None)
+
+
+def _batched_svqb(a, *, reduce_axis: str | None = None,
+                  agree_axes: str | tuple[str, ...] | None = None):
+    """Rank-local or row-sharded null-safe 2-pass panel CholQR2/SVQB replacing unblocked ``geqr2`` QR.
+
+    Uses FP64 Tensor-Core GEMMs (``Y^H Y`` and CGS2 panel deflation) plus a
+    2-pass CholQR2 fast path (``cholesky`` + ``triangular_solve``, zero
+    ``eigh_local`` calls on well-conditioned panels) with automatic exact
+    ``lax.cond`` fallback to :func:`_svqb_polar_pass` on rank-deficient or
+    ill-conditioned panels (e.g. null guard or zero-padded trailing panels).
     Processes columns in at most 4 BLAS-3 panels in deterministic order (matching
     coarse-band / Ritz ordering so dominant modes deflate trailing panels before
     Gram squaring, resolving eigenvalue dynamic ranges down to ``1e-12``).
     Produces an exact rank-``r`` orthogonal projector ``Q^H Q = Pi_r`` (``I_b``
     when full rank) to ``~1e-15`` with zero ``NaN``/``Inf`` on rank-deficient
-    ``-(K @ X)`` blocks and canonical eigenvector phases across routes.
+    ``-(K @ X)`` blocks and canonical determinism across ``q-batched`` and
+    ``face`` routes.
     """
     b = int(a.shape[-1])
     if b == 0:
         return a
     panel_size = max(16, (b + 3) // 4)
     if b <= panel_size:
-        q1 = _svqb_polar_pass(
-            a, normalize_cols=True, col_eps=1.0e-14, eig_eps=1.0e-13,
-            reduce_axis=reduce_axis)
-        return _svqb_polar_pass(
-            q1, normalize_cols=False, eig_eps=1.0e-12, reduce_axis=reduce_axis)
+        return _cholqr2_panel_or_svqb(
+            a, col_eps=1.0e-14, eig_eps_1=1.0e-13, eig_eps_2=1.0e-12,
+            reduce_axis=reduce_axis, agree_axes=agree_axes)
     herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
     if reduce_axis is not None:
         col_norm0 = jnp.sqrt(ordered_psum(
@@ -2220,8 +2328,7 @@ def _batched_svqb(a, *, reduce_axis: str | None = None):
     q_init = jnp.zeros_like(a_pad)
     col_axis = a_pad.ndim - 1
 
-    # Fold panels via lax.fori_loop instead of Python-unrolling 4x (cuts 11
-    # unrolled eigh_local calls inside top_block_eigh's while_loop down to 3).
+    # Fold panels via lax.fori_loop instead of Python-unrolling 4x.
     # Columns >= start of q_acc are identically zero, so _proj(q_acc, blk) is
     # mathematically identical to projecting onto panels[:p] (and a no-op at p=0).
     def _panel_body(p_idx, q_acc):
@@ -2229,14 +2336,11 @@ def _batched_svqb(a, *, reduce_axis: str | None = None):
         blk = jax.lax.dynamic_slice_in_dim(a_pad, start, panel_size, axis=col_axis)
         blk = _proj(q_acc, blk)
         blk = _proj(q_acc, blk)
-        q1 = _svqb_polar_pass(
-            blk, normalize_cols=True, ref_scale=ref_scale,
-            col_eps=1.0e-14, eig_eps=1.0e-13, reduce_axis=reduce_axis)
-        q_blk = _svqb_polar_pass(
-            q1, normalize_cols=False, eig_eps=1.0e-12, reduce_axis=reduce_axis)
-        q_blk = _proj(q_acc, q_blk)
-        q_blk = _svqb_polar_pass(
-            q_blk, normalize_cols=False, eig_eps=1.0e-12, reduce_axis=reduce_axis)
+        q_blk = _cholqr2_panel_or_svqb(
+            blk, ref_scale=ref_scale, col_eps=1.0e-14, eig_eps_1=1.0e-13,
+            eig_eps_2=1.0e-12, reduce_axis=reduce_axis, agree_axes=agree_axes,
+            proj_fn=lambda x: _proj(q_acc, x),
+        )
         return jax.lax.dynamic_update_slice_in_dim(q_acc, q_blk, start, axis=col_axis)
 
     q_all = jax.lax.fori_loop(0, n_panels, _panel_body, q_init)
@@ -2286,7 +2390,7 @@ def _top_block_eigh_face_kernel(mesh_xy: Mesh, ndim: int, lo: int, hi: int,
 
             def step(carry):
                 it, raw_V, _X_prev, mu_prev, U_prev, _res_prev, _done = carry
-                X = _batched_svqb(raw_V, reduce_axis="y")
+                X = _batched_svqb(raw_V, reduce_axis="y", agree_axes=("x", "y"))
                 Y = _apply_neg_k(X)
 
                 def _power_branch(_):
@@ -2843,10 +2947,26 @@ def _dist_gram_and_fH_kernel(mesh_xy: Mesh, nb_co: int, panel_bytes: int,
                 act_tr_loc = jnp.asarray(0.0, dtype=out_dtype)
             fh_e2, fh_tr, act_e2, act_tr = ordered_psum(
                 (fh_e2_loc, fh_tr_loc, act_e2_loc, act_tr_loc), axes)
-            # Place +1.0 on pad diagonal rows so pad eigenvalues sit strictly
-            # above physical f(eps) <= 0.0 in ascending eigh order.
+            # Place strictly distinct increasing spread sentinels above the per-k
+            # Gershgorin bound on pad diagonal rows (r == c >= nb_co) so pad modes
+            # never form a degenerate cluster (rocSOLVER zheevd NaN / cuSOLVERMp
+            # sentinel failure) and sort strictly into evals_pad[:, nb_co:].
+            phys_abs = jnp.where(
+                valid_rc[None], jnp.abs(small_fH_raw), jnp.zeros((), dtype=out_dtype),
+            )
+            row_sum = ordered_psum(jnp.sum(phys_abs, axis=2), "y")
+            g_bound = lax.pmax(jnp.max(row_sum, axis=1), "x") + jnp.asarray(1.0, dtype=out_dtype)
+            nb_pad = max(1, int(mesh_xy.shape["x"]) * m_loc)
             pad_diag = is_diag & (~valid_r[:, None])
-            small_fH_padded = small_fH_raw + jnp.where(pad_diag, 1.0, 0.0)[None]
+            pad_spread = (
+                jnp.asarray(1.0, dtype=out_dtype)
+                + jnp.maximum(0, rows - nb_co + 1).astype(out_dtype)
+                / jnp.asarray(float(nb_pad), dtype=out_dtype)
+            )
+            pad_vals = (g_bound[:, None, None] * pad_spread[None, :, None]).astype(small_fH_raw.dtype)
+            small_fH_padded = small_fH_raw + jnp.where(
+                pad_diag[None], pad_vals, jnp.zeros((), dtype=small_fH_raw.dtype),
+            )
             return small_fH_padded, proj_err, fh_e2, fh_tr, act_e2, act_tr
 
         in_s = (P(None, "x", "y"), P(), P()) if weighted else (P(None, "x", "y"), P())
@@ -2897,6 +3017,114 @@ def _dist_eval_check_kernel(mesh_xy: Mesh, nb_co: int):
     return _cached(("dist_eval_check", _mesh_key(mesh_xy), int(nb_co)), _build)
 
 
+_RECEIPT_LOCAL_EIGH_MAX_N = 64
+
+
+def _dist_local_eigvalsh_kernel(mesh_xy: Mesh):
+    """Rank-consistent local ``eigh_local`` eigenvalues for small ``(k, nb_pad, nb_pad)`` faces (``nb_pad <= 64``)."""
+    def _build():
+        from distrib_la import eigh_local
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        face_xy = NamedSharding(mesh_xy, P(None, "x", "y"))
+        rep_ = NamedSharding(mesh_xy, P())
+
+        def _body(h_loc):
+            h_full = h_loc
+            if px > 1:
+                h_full = jnp.swapaxes(
+                    lax.all_gather(jnp.swapaxes(h_full, 0, 1), "x", axis=0, tiled=True),
+                    0, 1,
+                )
+            if py > 1:
+                h_full = jnp.swapaxes(
+                    lax.all_gather(jnp.swapaxes(h_full, 0, 2), "y", axis=0, tiled=True),
+                    0, 2,
+                )
+            h_full = 0.5 * (h_full + jnp.conj(jnp.swapaxes(h_full, 1, 2)))
+            vals, vecs = eigh_local(h_full)
+            vec_fin = jnp.all(jnp.isfinite(vecs), axis=(1, 2))
+            vals = jnp.where(vec_fin[:, None], vals, jnp.nan)
+            if px * py > 1:
+                is_r0 = (lax.axis_index("x") == 0) & (lax.axis_index("y") == 0)
+                vals = ordered_psum(
+                    jnp.where(is_r0, vals, jnp.zeros_like(vals)),
+                    ("x", "y"),
+                )
+            return vals
+
+        mapped = shard_map(
+            _body, mesh=mesh_xy, in_specs=P(None, "x", "y"),
+            out_specs=P(), check_vma=False,
+        )
+        return jax.jit(mapped, in_shardings=face_xy, out_shardings=rep_)
+
+    return _cached(("dist_local_eigvalsh", _mesh_key(mesh_xy)), _build)
+
+
+def _dist_receipt_prep_kernel(mesh_xy: Mesh, nb_co: int, nb_pad: int):
+    """Cached transpose + spectral-weight preparation for distributed receipt."""
+    def _build():
+        rep_ = NamedSharding(mesh_xy, P())
+        pad_n = int(nb_pad) - int(nb_co)
+
+        @partial(jax.jit, in_shardings=(rep_, rep_), out_shardings=(rep_, rep_, rep_))
+        def _prep(f_eps, enk_sigma):
+            f_eps_T = f_eps.T
+            enk_T = enk_sigma.T
+            bw_all = jnp.sqrt(jnp.clip(-f_eps_T, 0.0, None))
+            if pad_n > 0:
+                bw_all = jnp.pad(bw_all, ((0, 0), (0, pad_n)))
+            return f_eps_T, enk_T, bw_all
+
+        return _prep
+
+    return _cached(("dist_receipt_prep", _mesh_key(mesh_xy), int(nb_co), int(nb_pad)), _build)
+
+
+def _dist_receipt_slice_kernel(mesh_xy: Mesh, nk: int, chunk: int, weighted: bool):
+    """Cached constant-width k-chunk gather + tail weight masking (zero tail recompiles)."""
+    def _build():
+        face_xy = NamedSharding(mesh_xy, P(None, "x", "y"))
+        rep_ = NamedSharding(mesh_xy, P())
+
+        if weighted:
+            @partial(
+                jax.jit,
+                in_shardings=(face_xy, rep_, rep_, rep_, rep_, rep_, rep_),
+                out_shardings=(face_xy, rep_, rep_, rep_, rep_),
+            )
+            def _slice_w(ctilde_2d, bw_all, f_eps_T, enk_T, kw_all, start_i32, k_valid_i32):
+                j = jnp.arange(chunk, dtype=jnp.int32)
+                idx = jnp.minimum(start_i32 + j, jnp.int32(nk - 1))
+                c_blk = jnp.take(ctilde_2d, idx, axis=0)
+                bw_blk = jnp.take(bw_all, idx, axis=0)
+                f_blk = jnp.take(f_eps_T, idx, axis=0)
+                e_blk = jnp.take(enk_T, idx, axis=0)
+                kw_blk = jnp.where(j < k_valid_i32, jnp.take(kw_all, idx, axis=0), 0.0)
+                return c_blk, bw_blk, f_blk, e_blk, kw_blk
+            return _slice_w
+
+        @partial(
+            jax.jit,
+            in_shardings=(face_xy, rep_, rep_, rep_, rep_),
+            out_shardings=(face_xy, rep_, rep_, rep_),
+        )
+        def _slice(ctilde_2d, bw_all, f_eps_T, enk_T, start_i32):
+            idx = jnp.minimum(start_i32 + jnp.arange(chunk, dtype=jnp.int32), jnp.int32(nk - 1))
+            return (
+                jnp.take(ctilde_2d, idx, axis=0),
+                jnp.take(bw_all, idx, axis=0),
+                jnp.take(f_eps_T, idx, axis=0),
+                jnp.take(enk_T, idx, axis=0),
+            )
+        return _slice
+
+    return _cached(
+        ("dist_receipt_slice", _mesh_key(mesh_xy), int(nk), int(chunk), bool(weighted)),
+        _build,
+    )
+
+
 def _state_and_ortho_receipt_distributed(
         ctilde_2d: jax.Array, f_eps: jax.Array, enk_sigma: jax.Array,
         f_params_dev: jax.Array, mesh_xy: Mesh, nb_co: int, *,
@@ -2906,44 +3134,71 @@ def _state_and_ortho_receipt_distributed(
         nk_total: int | None = None):
     """Distributed 2D-sharded orthonormality + coarse-spectrum + Parseval receipt.
 
-    Never materializes a replicated ``(nb, nb)`` Gram matrix, identity matrix,
-    or local ``eigvalsh`` input on any rank.  When ``k_weights`` is provided
-    (IBZ star multiplicities), runs strictly on ``nk_irr`` rows while
-    computing exact full-BZ Parseval ``fh_e2 / fh_tr / act_e2 / act_tr``.
+    For small ``nb_pad <= _RECEIPT_LOCAL_EIGH_MAX_N`` (when
+    ``LORRAX_FORCE_DISTRIBUTED_LA`` is not set), routes ``small_fH``
+    eigenvalues through the cached rank-consistent local ``eigh_local``
+    kernel (matching ``galerkin._loewdin``).  Pads any tail k-chunk
+    (``nk % chunk != 0``) to constant width ``chunk`` with zero tail weights
+    so every chunk reuses one compiled executable.
     """
+    from lxkit import memory as lx_memory
+
     nk = int(ctilde_2d.shape[0])
     nb_pad = int(ctilde_2d.shape[1])
     chunk = max(1, min(int(k_chunk), nk))
-    f_eps_T = f_eps.T
-    enk_T = enk_sigma.T
-    bw_all = jnp.sqrt(jnp.clip(-f_eps_T, 0.0, None))
-    if nb_pad > nb_co:
-        bw_all = jnp.pad(bw_all, ((0, 0), (0, nb_pad - nb_co)))
+    has_tail = (nk % chunk) != 0
+    rep = NamedSharding(mesh_xy, P())
+    f_eps_T, enk_T, bw_all = _dist_receipt_prep_kernel(mesh_xy, nb_co, nb_pad)(f_eps, enk_sigma)
 
-    weighted = k_weights is not None
-    kw_dev = (device_put_process_local(
-        np.asarray(k_weights, dtype=np.float64).reshape(nk),
-        NamedSharding(mesh_xy, P())) if weighted else None)
+    weighted = (k_weights is not None) or has_tail
+    if weighted:
+        kw_np = (
+            np.asarray(k_weights, dtype=np.float64).reshape(nk)
+            if k_weights is not None else np.ones(nk, dtype=np.float64)
+        )
+        kw_dev = device_put_process_local(kw_np, rep)
+    else:
+        kw_dev = None
+    slice_fn = _dist_receipt_slice_kernel(mesh_xy, nk, chunk, weighted=weighted)
     chunk_fn = _dist_gram_and_fH_kernel(
         mesh_xy, nb_co, panel_bytes, active_slice, weighted=weighted)
     check_fn = _dist_eval_check_kernel(mesh_xy, nb_co)
-    from common.gpu_utils import shared_device_room
-    eigh_plan = _linalg_plan(
-        "eigh", mesh_xy, n=nb_pad,
-        budget_bytes=shared_device_room("fh_interp distributed state/ortho receipt eigh"),
+
+    use_local_eigh = (
+        nb_pad <= _RECEIPT_LOCAL_EIGH_MAX_N
+        and not lx_memory.force_distributed_la()
     )
+    if use_local_eigh:
+        local_eigvalsh = _dist_local_eigvalsh_kernel(mesh_xy)
+        eigh_plan = None
+    else:
+        from common.gpu_utils import shared_device_room
+        local_eigvalsh = None
+        eigh_plan = _linalg_plan(
+            "eigh", mesh_xy, n=nb_pad,
+            budget_bytes=shared_device_room("fh_interp distributed state/ortho receipt eigh"),
+        )
 
     proj_err = f_err = e_err = inv_res = 0.0
     fh_e2 = fh_tr = act_e2 = act_tr = 0.0
     for start in range(0, nk, chunk):
         stop = min(start + chunk, nk)
-        c_blk = ctilde_2d[start:stop]
-        bw_blk = bw_all[start:stop]
-        f_blk = f_eps_T[start:stop]
-        e_blk = enk_T[start:stop]
-        kw_args = (kw_dev[start:stop],) if weighted else ()
+        k_valid = stop - start
+        start_dev = device_put_process_local(np.int32(start), rep)
+        if weighted:
+            k_valid_dev = device_put_process_local(np.int32(k_valid), rep)
+            c_blk, bw_blk, f_blk, e_blk, kw_blk = slice_fn(
+                ctilde_2d, bw_all, f_eps_T, enk_T, kw_dev, start_dev, k_valid_dev)
+            kw_args = (kw_blk,)
+        else:
+            c_blk, bw_blk, f_blk, e_blk = slice_fn(
+                ctilde_2d, bw_all, f_eps_T, enk_T, start_dev)
+            kw_args = ()
         small_fH, p_e, fe2, ftr, ae2, atr = chunk_fn(c_blk, bw_blk, *kw_args)
-        evals_pad, _ = eigh_plan.batched(small_fH)
+        if local_eigvalsh is not None:
+            evals_pad = local_eigvalsh(small_fH)
+        else:
+            evals_pad, _ = eigh_plan.batched(small_fH)
         fe, ee, ir = check_fn(evals_pad, f_blk, e_blk, f_params_dev)
         vals = [float(v) for v in jax.device_get((p_e, fe, ee, ir, fe2, ftr, ae2, atr))]
         proj_err = max(proj_err, vals[0])

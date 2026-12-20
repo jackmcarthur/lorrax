@@ -1,13 +1,15 @@
 # Multipole frequency integration
 
-`compute_mode = mpa` with `sigma_w_model = mpa` samples $\chi_0$ at $2N_p$
-complex frequencies on two lines parallel to the real axis, solves Dyson at
-each, and fits every $q$-wedge matrix element of $W_c=W-v$ independently with
-$N_p$ complex poles (the multipole approximation of Leon *et al.*). The fitted
-poles feed the common $\Sigma(\omega)$ quadrature. `compute_mode = mpa` runs;
-`gw_config.UNIMPLEMENTED_MODES` is empty. The alternative body model under the
-same mode, `sigma_w_model = tangential`, is
-[the tangential screened interaction](tangential-w-model.md).
+> [!NOTE]
+> **Archival elementwise MPA derivation.** Elementwise body MPA (`compute_mode = mpa`, `file_io.mpa_store`, `gw.mpa.pade_fit`) was removed in v1.0 in favor of `compute_mode = tangential` and `compute_mode = cd`. This page is retained as archival multipole background and for the shared dynamic-$\Sigma$ pole-quadrature formalism (§7, `gw.mpa.sigma` / `gw.ppm_tau_kernel`).
+
+Historically, the elementwise MPA route sampled $\chi_0$ at $2N_p$
+complex frequencies on two lines parallel to the real axis, solved Dyson at
+each, and fitted every $q$-wedge matrix element of $W_c=W-v$ independently with
+$N_p$ complex poles (the multipole approximation of Leon *et al.*), feeding the
+common $\Sigma(\omega)$ quadrature. Production full-frequency GW uses
+`compute_mode = tangential` ([the tangential screened interaction](tangential-w-model.md))
+or `compute_mode = cd`.
 
 This page owns the sample geometry, the $\chi$ sample rules, the disk pipeline,
 the multipole fit and the MPA-specific parts of $\Sigma$. The frequency
@@ -83,8 +85,8 @@ pairs, independent of this completion. The run prints which route ran.
 
 ## 3. The double-parallel sample grid
 
-With $\omega_m=\max\Delta$ over the screening bands, `gw.mpa.sampling` builds
-$N_p$ nested fractions $0=s_0<\dots<s_{N_p-1}=1$ and two lines
+With $\omega_m=\max\Delta$ over the screening bands, the archived sampling
+schedule built $N_p$ nested fractions $0=s_0<\dots<s_{N_p-1}=1$ and two lines
 
 $$
 z_n^{(1)}=\omega_m s_n^\alpha+i\varpi_1,
@@ -93,18 +95,19 @@ z_n^{(2)}=\omega_m s_n^\alpha+i\varpi_2,
 \qquad 0<\varpi_1<\varpi_2,
 $$
 
-`mpa_varpi_near_ry`, `mpa_varpi_far_ry` (0.2 and 2 Ry, the published 0.1 and
-1 Ha). The near line's first point is the exact static point $z=0$ for an
-insulator and $i\varpi_0$ with $\varpi_0=2\times10^{-5}$ Ry
-(`mpa_metal_origin_shift_ry`) for a metal: a stability displacement around
-zero-energy intraband transitions, not a broadening. The material class is read
-from the WFN occupations.
+historically configured as `mpa_varpi_near_ry`, `mpa_varpi_far_ry` (0.2 and 2 Ry,
+the published 0.1 and 1 Ha). The near line's first point was the exact static
+point $z=0$ for an insulator and $i\varpi_0$ with $\varpi_0=2\times10^{-5}$ Ry
+(historical `mpa_metal_origin_shift_ry`) for a metal: a stability displacement
+around zero-energy intraband transitions, not a broadening. The material class
+is read from the WFN occupations.
 
-`mpa_sampling_schedule = nested` (default) is a powers-of-two ladder near the
+The historical `nested` schedule used a powers-of-two ladder near the
 origin, then bisection of the widest interval: raising $N_p$ adds one point per
 line and moves none. `leon` is Yambo's qPPS continuation; the two agree through
 $N_p=8$. $\alpha=1$ is the linear grid, $\alpha=2$ concentrates samples near
-zero; `mpa_sampling_alpha` defaults to 1 for an insulator and 2 for a metal.
+zero; historical `mpa_sampling_alpha` defaulted to 1 for an insulator and 2 for
+a metal.
 Neither $\alpha$ nor $N_p$ transfers between materials, meshes or broadenings:
 converge $(\alpha,N_p)$ against held-out $W$ or, better, a matched
 full-frequency $\Sigma$. A small backward error on the samples cannot detect an
@@ -118,7 +121,7 @@ compare stamped identities, not shapes.
 
 ## 4. How each χ sample is evaluated
 
-`gw.mpa.sample_plan` classifies each point by its analytic character, and the
+The archived sample planner classified each point by its analytic character, and the
 character, not the line label, picks the rule:
 
 | sample | target $K_z/(-2)$ | rule |
@@ -153,8 +156,9 @@ The near line dominates; the far line is cheap. $\epsilon_\chi$ is
 
 ## 5. Disk-bounded χ, W and fit
 
-The frequency axis lives on disk (`file_io.mpa_store` through SlabIO), because a
-few $W_q$ copies fit in memory and all $2N_p$ do not.
+Historically, the elementwise frequency axis lived on disk (via the removed
+`file_io.mpa_store` over SlabIO), because a few $W_q$ copies fit in memory and
+all $2N_p$ did not.
 
 - **χ.** Each $z_j$ is reduced to the irreducible $q$ wedge and written
   collectively as one `P(None,'x','y')` slab of the
@@ -192,10 +196,10 @@ W_c(z)\approx\sum_{p=1}^{N_p}\frac{2\Omega_pB_p}{z^2-\Omega_p^2}
 \qquad \Omega_p=a_p-i\Gamma_p,\quad a_p>0,\ \Gamma_p\ge0,
 $$
 
-$N_p$ = `mpa_n_poles` $\in[1,16]$. $W_c$ is fitted directly, never $\chi$,
+with $N_p \in [1, 16]$ (historical `mpa_n_poles`). $W_c$ is fitted directly, never $\chi$,
 whose independently fitted poles the Coulomb factors would scramble.
 
-**Pole identification** (`gw.mpa.pade_fit`, `mpa_pole_solver`). The default
+**Pole identification** (removed elementwise `gw.mpa.pade_fit` / `mpa_pole_solver`; scalar head fitting now lives in `gw.head_fit`). The default
 `loewner` pencil interpolates the $2N_p$ samples in $x=z^2$ without a
 Vandermonde system; the published cross-multiplied Padé solve is a Vandermonde
 system in disguise and loses all digits by $N_p\approx8$–10. `companion` is
@@ -347,15 +351,10 @@ exists) the fixed-DFT head is replaced each map by the QP-basis head. The loop i
 
 | responsibility | owner |
 |---|---|
-| double-parallel points and fractions | `gw.mpa.sampling` |
-| analytic sample classification and routes | `gw.mpa.sample_plan` |
-| damped-line and rectangle rules | `services/minimax` (`gw.mpa.evaluator` re-exports) |
-| χ sample evaluation, Dyson, head samples, fit orchestration | `gw.mpa.model` |
-| multipole fit algebra and guards | `gw.mpa.pade_fit`, `gw.mpa.small_eig` |
-| column-block walk and checkpoint epochs | `gw.mpa.tiling`, `gw.mpa.fit_driver` |
-| sample and pole bytes | `file_io.mpa_store` through SlabIO |
+| double-parallel sampling, sample plan, elementwise fit, tiling, and disk store | *(removed in v1.0; replaced by `gw.tangential_*`, `gw.head_fit`, and `file_io.tangential_store`)* |
+| damped-line and rectangle rules | `services/minimax` |
 | Σ box planner and its pole census | `gw.sigma_box_plan` / `gw.mpa.sigma_windows` |
-| Σ executor | `gw.mpa.sigma` |
+| Σ executor (tangential & PPM pole models) | `gw.mpa.sigma` |
 | shared $G\times W$ spatial kernel | `gw.ppm_tau_kernel` |
 | accumulation into real-frequency Σ | `gw.ppm_accumulators` |
 | dynamic-Σ output and QSGW finalization | `gw.sigma_dispatch`, `gw.dynamic_sigma` |

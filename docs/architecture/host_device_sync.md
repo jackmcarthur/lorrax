@@ -1,130 +1,102 @@
-# Host–device synchronization and transfers
+# Host–device synchronization and transfers {#top}
 
-This page owns the rules for when host code may wait on a device, read a device
-value, or place a host value on a device, plus the census tool and
-`LORRAX_STAGE_SYNC`. For Stage 0–4 async overlap and residency tiers see
-[GW/BSE pipeline Gantt & optimality](gw_pipeline_gantt.md) (and low-level
-`collectives.py` sync barriers in
-[GWJAX async offload reference](gw_async_offload_gantt.md)); SlabIO transport is
-in [SlabIO](slab_io.md), reduction determinism in [Determinism](determinism.md),
-and compile caching in [Compilation](compilation.md).
+This page owns host-wait, device-read, placement, PJRT strip-streaming, and
+sync-barrier contracts across CUDA, ROCm, and CPU. Related owners:
+[Memory model](memory-model.md), [SlabIO](slab_io.md),
+[Determinism](determinism.md), and [Compilation](compilation.md).
 
-## 0 Why it matters {#why}
+## 1. Core rules & `transfer_guard` {#rules}
 
-A host wait drains the device stream and stalls dispatch (~14 µs/trip on GPU).
-One trip is negligible; one per window, per eigh, or per read across thousands
-of iterations stalls the machine. Placing a host value on device in a hot loop
-is the mirror cost (and injects extra compile/key churn).
+1. **No host decision on a device value in a hot path** — decide on device or
+   read one packed word per stage boundary ([§4](#device-decisions)).
+2. **No raw `device_put` in a hot path** — use [§2](#placement-cache) for small
+   controls and `SlabIO` / `common.host_spill` for bulk transfers.
+3. **Static trip counts where static** — avoids per-trip host predicate syncs ([§4](#loops)).
+4. **Timing-only waits stay behind `LORRAX_STAGE_SYNC=1`** ([§3](#stage-sync)).
+5. **Compile uniformly on every rank** (`GATE cross_rank_compile_agreement`).
+6. **Cached placements hold kilobytes only** — never a second operand buffer.
 
-## 1 The rules {#rules}
+Lock zero-transfer stages with `jax.transfer_guard("disallow")` or
+`"disallow_explicit"`, and audit XLA `While`/`cond` and FFI syncs with
+`nsys` / `rocprofv3`.
 
-1. **No host decision on a device value in a hot path.** Decide on device (mask,
-   `where`, device-carried counter) or read one small packed word per stage
-   boundary ([§6](#device-decisions)).
-2. **No `device_put` in a hot path.** Place small static control operands once
-   via the [placement cache (§5)](#placement-cache); stream bulk host payloads
-   through `SlabIO` or sanctioned `common.collectives` helpers, never raw jit args.
-3. **Static trip counts where static.** XLA skips host predicate reads for known
-   trip counts; device-bounded loops and `cond` read a predicate to host on
-   every trip/call ([§7](#loops)).
-4. **Timing-only waits are opt-in.** Any `block_until_ready` that exists solely
-   for stage attribution runs under `LORRAX_STAGE_SYNC=1` only ([§3](#stage-sync)).
-   Correctness/memory-reuse waits stay unconditional with a comment naming the contract.
-5. **Every program a host decision needs compiles on every rank.** Cross-rank
-   compile agreement (`GATE cross_rank_compile_agreement`) refuses rank-divergent
-   compiles; even rank-0 status words compile and read uniformly on all ranks.
-6. **No new resident copies.** Batched reads, deferred verdicts, and cached
-   placements hold kilobytes only — never a second operand-sized buffer.
+## 2. Placement cache, hidden all-gather & PJRT strip law {#placement-cache}
 
-## 2 The census tool {#census}
+**Why raw `jax.device_put(host, sharding)` is banned at `P > 1`:** JAX's
+`_device_put_sharding_impl` runs `multihost_utils.assert_equal` (`process_allgather`
++ `np.concat`) on NumPy arrays, scalars, and uncommitted `jax.Array`s
+(`jnp.zeros`, `jnp.asarray`), spending `2 · P · |x|` bytes/rank silently. (It
+skips only at `P = 1`, `Device` targets, fully addressable shardings, or
+committed `jax.Array` reshards.) `tools/lint/test_no_raw_device_put.py` bans raw
+`jax.device_put` outside `lxkit.placement` and `common.collectives`.
 
-`tools/transfer_census.py` counts per-rank host materializations (`d2h`),
-H2D placements (`h2d_device_put`, `h2d_jnp_array`, `h2d_jit_arg`), explicit
-waits (`sync:*`), compiles (`compile:*`), and warnings, keyed by
-`common.timing.current_path()` and innermost LORRAX frames:
+| host data | sanctioned helper (zero hidden all-gather) |
+|---|---|
+| identical global array on every rank | `lxkit.placement.device_put_process_local` / `replicate_to_mesh` (debuggable with `LORRAX_CHECK_REPLICA=1`) |
+| repeated small control table (`<= 64 KiB`) | `lxkit.placement.device_put_process_local_cached` (`<= 8 MiB/dev` LRU; **never donate**) |
+| replicated `int32` index scalar | `common.device_index.device_index(mesh, i)` (0 compiles) |
+| rank-local shard generator / small pytree | `device_put_process_tiles` / `common.host_read.host_tree` |
 
-```bash
-python tools/transfer_census.py run OUT_DIR -m gw.gw_jax -i deck.in
-python tools/transfer_census.py summarize OUT_DIR --rank 0        # -> OUT_DIR/census_rank0.md
-```
+**PJRT pinned-pool strip law (canonical cap table):** PJRT's power-of-2 BFC pinned
+host pool never returns pages to Linux until exit. Every bulk H2D/D2H staging path
+must obey the constants below (distinct from the fixed `runtime.tiles.TILE_BYTES = 1 GiB`
+compute/loop chunk unit):
 
-`XCENSUS_NO_FASTPATH=1` (default) routes dispatch through Python (~2–3% wall
-overhead, bit-identical); `XCENSUS_GUARD=log` cross-checks via JAX's C++ guard.
-For XLA `While`/`cond` predicate reads and FFI-internal syncs, use `nsys` (CUDA)
-or `rocprofv3` (ROCm).
-
-## 3 `LORRAX_STAGE_SYNC` & host coordination {#stage-sync}
-
-`common.timing.stage_sync()` reads `LORRAX_STAGE_SYNC` once per process (default
-off). With it off (production), timing-only waits do not run: total wall is
-exact while per-stage rows are host-attributed. With `LORRAX_STAGE_SYNC=1`
-(profiling), `timed(watch=True)` and `stage_wait` drain the stream so each stage
-row measures its own device time. `fence` / `fenced_section` stay unconditional.
-
-`common.collectives.barrier` uses the host coordination service
-(`wait_at_barrier`, 1800 s deadline, zero device all-gather; device fallback
-logs `GATE barrier_coordination`). Small metadata gathers ($\le 64$ KiB via
-`all_gather_processes`, startup probes, and `density_symmetry_check`) likewise
-use the host KV store with zero device syncs or XLA compiles.
-
-## 4 `transfer_guard` gates {#transfer-guard}
-
-Claims of "zero unexpected transfer" are verified under
-`jax.transfer_guard("disallow")` (whole stage, e.g. `produce_sample_bank`,
-`_integrate_sigma_batches`) or `"disallow_explicit"` (per-window Σ hot loop:
-`window_pick`, `run_window`, `window_arguments`).
-
-## 5 The placement cache {#placement-cache}
-
-- `lxkit.placement.device_put_process_local_cached(host_array, sharding)` caches
-  small ($\le 64$ KiB) control values in a thread-safe bounded LRU ($\le 8$ MiB/dev).
-  **Never donate the returned array.** Inspect via `placement_cache_stats()`.
-- `device_put_process_local` places replicated/process-local arrays without
-  `jax.device_put`'s hidden cross-process all-gather (`LORRAX_CHECK_REPLICA=1`
-  restores the check; raw `jax.device_put` is banned by
-  `tools/lint/test_no_raw_device_put.py`).
-- `common.device_index.device_index(mesh_xy, i)` caches replicated `int32`
-  scalars with 0 XLA compiles; `common.host_read.host_tree(tree)` packs small
-  replicated pytrees into one contiguous D2H read.
-
-## 6 Decisions on the device, one word to the host {#device-decisions}
-
-| site | what the host needs | mechanism |
+| cap | constant / owner | path & concurrency rule |
 |---|---|---|
-| checked solves (`distrib_la._result_check`) | failed? notice? | `_read_status`: one int32 word `[failed, notice_0, …]` per status; error table read only when a notice prints |
-| reciprocity census (`response_bank`) | receipt rows | scalars kept on device and read once at `_finish_receipt` |
-| tangential model digest (`tangential_store._model_digest`) | validity & hash | per-panel verdicts read once after loop + one `psum_replicate` of row hashes |
-| loop bounds & offsets | slice/slab starts | device-carried counters (`device_index`) |
-| rule pencils (`response_bank`) | geometry `(s, shift)` | one read per consumed geometry, next prefetched ([tangential model §2](tangential_model.md#2-the-response-bank)) |
+| **`512 MiB`** | `common.host_spill.PINNED_BURST_FLUSH_BYTES` (`= _H2D_CHUNK_BYTES`) | Single-buffered host-spill H2D/D2H (`MADV_HUGEPAGE >= 64 MiB`, GIL-free `_parallel_copy_2d`, `malloc_trim`; flush prior D2H before H2D above cap) |
+| **`256 MiB`** | `common.host_spill._double_buf_strip_cap` · `SlabIO` `async_contig` | Double-buffered overlapped strip pipelines and `SlabIO` `async_contig` (`_UNEVICTED_DIRTY_CAP_BYTES = 256 MiB`) |
+| **`128 MiB`** | `StreamedBank._HOST_DIRECT_CAP_BYTES` (`file_io._slab_io_rank`) · `RouteGHostPipeline` (`isdf.route_g`) | `StreamedBank` direct D2H fixed at `128 MiB`; `RouteGHostPipeline` defaults to `128 MiB` and scales `<= 256 MiB` with `room_bytes` |
+| **`64 MiB`** | `StreamedBank` `PIECE` (`file_io._slab_io_rank`) | POSIX piece size with `IN_FLIGHT = 2`, `PIECES_IN_FLIGHT = 4` (`max_inflight = min(PIECES_IN_FLIGHT, _io_threads)`) |
 
-## 7 Loops and conditionals, both legs {#loops}
+## 3. `LORRAX_STAGE_SYNC` & host coordination {#stage-sync}
 
-XLA GPU `WhileThunk` skips predicate reads when the trip count is static;
-device-bounded loops and `ConditionalThunk` copy a predicate to host and wait
-(`BlockHostUntilDone`). Because `WHILE`/`CONDITIONAL` are not in default
-command buffers and LORRAX FFI custom calls end CUDA graph capture, both CUDA
-and ROCm behave identically.
+`common.timing.stage_sync()` reads `LORRAX_STAGE_SYNC` once (default off: exact
+total wall, host-attributed rows; `=1` drains per stage via `timed(watch=True)`
+and `stage_wait`; `fence` stays unconditional). `common.collectives.barrier`
+(`wait_at_barrier`, 1800 s deadline; falls back to `sync_global_devices` with one
+`GATE barrier_coordination` notice if no distributed runtime client exists, and
+probes `lorrax/abort/v1` for `GATE peer_rank_aborted`) and `<= 64 KiB` metadata
+gathers (`all_gather_processes`, startup probes, `density_symmetry_check`) use
+the host KV coordination store with zero GPU syncs or compiles; `_host_gather`
+tags every rank with `file:line` and refuses rank-divergent call sites or shapes
+immediately via `GATE host-gather-site-mismatch` / `GATE host-gather-mismatch`.
 
-- Keep `cond` around heavy work (one 14 µs sync beats computing a heavy skipped
-  branch); remove `cond` around cheap work and make inner loop trip counts static
-  (`contour_block_accumulate_local`).
-- Band extrapolation compacts live brackets per τ node into one
-  `lax.fori_loop(0, n_live, ...)` (zero empty-bracket mode-7 convolutions).
-- CUDA pairs two τ nodes per Σ window trip (`WINDOW_PAIRING`); ROCm runs one
-  node per trip because async collectives are disabled there.
+## 4. Decisions on device, loops & leg specifics {#device-decisions}
 
-## 8 SlabIO {#slab-io}
+- **One word to host:** `distrib_la._result_check` reads one int32 status word
+  (error table read only on notice); `response_bank` defers reciprocity receipts
+  to `_finish_receipt`; `tangential_store._model_digest` reads per-panel
+  verdicts once after loop; rule pencils prefetch next geometry
+  ([tangential model §2](tangential_model.md#2-the-response-bank)).
+- <a id="loops"></a>**Loops & conditionals:** XLA `WhileThunk` skips host predicate reads
+  only for static trip counts; device-bounded loops and `cond` sync host
+  (keep `cond` around heavy skipped branches, make inner loops static, compact
+  live band-extrapolation brackets into `lax.fori_loop`). CUDA pairs 2 τ/trip
+  (`WINDOW_PAIRING`); ROCm runs 1 τ/trip (async collectives off).
+- <a id="legs"></a>**Leg specifics:** active-range GEMM (`device`) and active subspace
+  (`devsize`) run NVRTC/hipRTC with 0 host syncs ([ROCm leg](rocm_leg.md#active-gemm));
+  distributed `eigh`/LU uses cuSOLVERMp async `infos` + `pmax` / `ncclAllReduce`
+  on CUDA and `one_device` / ELPA async `infos` / `native2d` LU on ROCm.
+  `SlabIO` runs posted-control async I/O with 0 device control operands
+  ([SlabIO](slab_io.md#api)).
 
-`SlabIO` runs async reads/writes on its collective lane with **zero device
-control operands** (posted-control ABI keyed by buffer address, device-side
-event fence, `has_side_effect=True` on all PHDF5 read/write FFI calls) and
-batches multi-dataset reads via `read_multi` (`H5Dread_multi`); full protocol
-and async contiguous prefetch/write rules live in [SlabIO](slab_io.md#api).
+## 5. Master sync, flush & barrier contract table {#sync-contracts}
 
-## 9 Leg-specific host reads {#legs}
+Do not remove or reorder any barrier below across all square meshes `P = p²`
+without proving correctness, liveness, and memory-ceiling invariance:
 
-| site | CUDA | ROCm |
-|---|---|---|
-| Σ active-range GEMM | `device`: NVRTC FP64 DMMA kernel, 0 host syncs | `device`: hipRTC FP64 MFMA kernel, 0 host syncs ([ROCm leg](rocm_leg.md#active-gemm)) |
-| distributed eigh / LU | cuSOLVERMp batched `syevd` (async `infos` + `lax.pmax`, 0 sync); LU `read_info` via `ncclAllReduce`; small `n` via `decide_route` | `one_device` within room (0 sync) / ELPA batched `eigh` (async `infos`) / `native2d` LU |
-| active subspace | `devsize`: NVRTC device descriptors, 0 host syncs | `devsize`: hipRTC device descriptors, 0 host syncs |
+| site (live owner) | sync / barrier mechanism | collective? | invariant protected |
+|---|---|---|---|
+| `restore_q_host_spill_streaming`, `stream_q_host_*`, `write_q_host_subtile` (`common/host_spill.py`) | `block_until_ready` + `strip.delete()` per strip ([§2](#placement-cache)); `consume=True` only on final `(c, b)` tile | Local | Caps PJRT pinned BFC pool; prevents premature slot free |
+| `AsyncQHostWriter`, `AsyncQStoreWriter` (`common/host_spill.py`, `common/q_store.py`) | `flush()` prior chunk before next D2H (and before H2D above `PINNED_BURST_FLUSH_BYTES`); `discard()` on error | Local | Caps inflight D2H to `1·M`; prevents D2H+H2D pinned bursts & unwind hangs |
+| `amortized_slab_accumulation` (`gw/ppm_accumulators.py`) | Begin only if `2·acc <= _slab_local_acc_cap_bytes` (`512 MiB..4 GiB` via `room_cap_bytes`); `finish` once after last tile; `abort` on exception | Final only | Collapses reductions to `<= 2` `ordered_psum_scatter` without error hangs |
+| `cuda_lhs_jit` scan barriers (`gw/subtile_stream.py`, `isdf/core.py`) | Barrier outer schedule table before `lax.scan`; never barrier int scan indices | Local | Prevents XLA GPU `HloEvaluator` crashes and counter rematerialization |
+| `load_parent_psi_G` (`common/psi_G_store.py`) | `_drain_pending_host()` after read `b+1`, before next FFT/tail check | Local | Materializes async D2H and frees `prev_g_chunk` (`<= 2` live chunks) |
+| `_contract_v_face_1q_host` (`isdf/zeta_mubatch.py`) | `block_until_ready((V_q, S_q))` before `B_q.delete()`, D2H, and `B_{q+1}` H2D | Local | Ensures G-tile GEMMs finish reading `B_q` before free |
+| `vacate_psi_faces_for_class2` (`gw/_screening_plan.py`) | Exception-unwind releases/restores `psi_nmu` without collective `ppermute` | Local on error | Prevents rank deadlocks when 1 rank raises inside vacated Class II |
+| `RankLocalScratchFile`, `QDiskSpill`, `ZDiskSpill` (`file_io/_rank_local_scratch.py`, `file_io/_disk_spill.py`) | `CollectiveIOGuard` / `agree_io_error` + `max`-agreed host-RAM check; pure POSIX/NumPy workers | Yes (KV) | Uniform tier choice; no single-rank `ENOSPC` hang or off-thread MPI deadlock |
+| `SlabIO` PHDF5 FFI (`file_io/_slab_io_ffi.py`, `phdf5/context.cc`) | `has_side_effect=True` on all read/write `ffi_call`s; `stream_synchronize` before buffer free | Yes (MPI) | Forbids XLA DCE/reordering of collective MPI-IO and async buffer UAF |
+| `SlabIO`, `DirectW0SlabWriter`, restart sessions (`file_io/slab_io.py`, `gw/gw_output.py`, `gw/gw_jax.py`) | `COMMIT_STATE = 1` skipped on exception; drain sessions before readers/release | Yes (MPI) | Prevents torn committed HDF5 files and concurrent reader/writer corruption |
+| `_post_dyson_chunk_room` (`gw/w_dyson.py`), `_canonical_coulomb_stats` (`gw/gw_init_vcoul.py`, re-exported in `gw/gw_init.py`) | Lockstep agreed `getrs` cap / validation route across ranks | Yes (KV) | Prevents rank divergence in cuSOLVERMp/NCCL collectives |
+| `_on_probe_q` / `probe_writer_box` (`gw/screening.py`) & `window_overlap_options` (`gw/ppm_accumulators.py`) | Single deferred `device_get` + `probe_writer_box[0]` drain after `q` loop; LHS `cuda_lhs_jit` CUDA-only (`None` on ROCm/CPU) | Local | Replaces `4·Q` drains with 1 boundary sync; avoids ROCm RCCL async-collective deadlocks |

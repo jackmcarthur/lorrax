@@ -910,6 +910,7 @@ def _get_prepare_row_tile_host_program(mesh: Mesh):
 @lru_cache(maxsize=32)
 def _get_accum_t_tile_host_program(
     mesh: Mesh,
+    B_G: int,
     K_total: int,
     K_blk: int,
     pole_chunk: int,
@@ -918,6 +919,7 @@ def _get_accum_t_tile_host_program(
     compute_stats: bool,
 ):
     """Host-streamed mode: accumulate one ``J >= I`` tile into ``(T_p_xy, T_st_xy, pw_i, stats)``."""
+    bg = int(B_G)
     k_tot = int(K_total)
     k_b = int(K_blk)
     c_len = int(pole_chunk)
@@ -933,11 +935,19 @@ def _get_accum_t_tile_host_program(
 
     def _local(
         A_I_xy, Z_J_xy,
-        gv_I, gv_J, qG_I, qG_J, v_I, v_J, live_I, live_J,
+        gvecs_all, qG_all, v_all, live_all, gi0, gj0,
         rho_G_box, w_nodes, log_w_nodes,
         cell_volume, fallback_omega, is_diag, p_start,
         T_p_xy, T_st_xy, pw_i, stats_acc,
     ):
+        gv_I = jax.lax.dynamic_slice_in_dim(gvecs_all, gi0, bg, axis=0)
+        gv_J = jax.lax.dynamic_slice_in_dim(gvecs_all, gj0, bg, axis=0)
+        qG_I = jax.lax.dynamic_slice_in_dim(qG_all, gi0, bg, axis=0)
+        qG_J = jax.lax.dynamic_slice_in_dim(qG_all, gj0, bg, axis=0)
+        v_I = jax.lax.dynamic_slice_in_dim(v_all, gi0, bg, axis=0)
+        v_J = jax.lax.dynamic_slice_in_dim(v_all, gj0, bg, axis=0)
+        live_I = jax.lax.dynamic_slice_in_dim(live_all, gi0, bg, axis=0)
+        live_J = jax.lax.dynamic_slice_in_dim(live_all, gj0, bg, axis=0)
         return _hl_accum_j_tile_core(
             A_I_xy, Z_J_xy,
             gv_I, gv_J, qG_I, qG_J, v_I, v_J, live_I, live_J,
@@ -950,7 +960,7 @@ def _get_accum_t_tile_host_program(
 
     in_specs = (
         P(None, ("x", "y")), P(None, ("x", "y")),
-        P(), P(), P(), P(), P(), P(), P(), P(),
+        P(), P(), P(), P(), P(), P(),
         P(), P(), P(),
         P(), P(), P(), P(),
         P(None, None, ("x", "y")), st_spec, P(), P(),
@@ -961,7 +971,7 @@ def _get_accum_t_tile_host_program(
     )
     in_shardings = (
         sh_xy, sh_xy,
-        rep, rep, rep, rep, rep, rep, rep, rep,
+        rep, rep, rep, rep, rep, rep,
         rep, rep, rep,
         rep, rep, rep, rep,
         sh_tp, sh_st, rep, rep,
@@ -971,7 +981,7 @@ def _get_accum_t_tile_host_program(
         smap,
         in_shardings=in_shardings,
         out_shardings=out_shardings,
-        donate_argnums=(17, 18, 19, 20),
+        donate_argnums=(15, 16, 17, 18),
     )
 
 
@@ -1058,14 +1068,16 @@ def _get_v_core_1q_program(mesh: Mesh, B_G: int):
 
 
 @lru_cache(maxsize=16)
-def _get_v_core_tile_host_program(mesh: Mesh):
+def _get_v_core_tile_host_program(mesh: Mesh, B_G: int):
     """Host-streamed mode: accumulate one ``B_G`` tile into ``V_core`` on ``P(None,'x','y')``."""
+    bg = int(B_G)
     p = int(mesh.shape["x"])
     sh_xy = NamedSharding(mesh, P(None, ("x", "y")))
     rep = NamedSharding(mesh, P())
     face = NamedSharding(mesh, P(None, "x", "y"))
 
-    def _local(Z_I_xy, v_i, V_acc):
+    def _local(Z_I_xy, v_all, gi0, V_acc):
+        v_i = jax.lax.dynamic_slice_in_dim(v_all, gi0, bg, axis=0)
         Z_I_x = jnp.swapaxes(
             jax.lax.all_gather(jnp.swapaxes(Z_I_xy, 0, 1), "y", axis=0, tiled=True),
             0, 1,
@@ -1075,12 +1087,12 @@ def _get_v_core_tile_host_program(mesh: Mesh):
 
     smap = shard_map(
         _local, mesh=mesh,
-        in_specs=(P(None, ("x", "y")), P(), P(None, "x", "y")),
+        in_specs=(P(None, ("x", "y")), P(), P(), P(None, "x", "y")),
         out_specs=P(None, "x", "y"),
         check_vma=False,
     )
     return jax.jit(
-        smap, in_shardings=(sh_xy, rep, face), out_shardings=face, donate_argnums=(2,),
+        smap, in_shardings=(sh_xy, rep, rep, face), out_shardings=face, donate_argnums=(3,),
     )
 
 
@@ -1348,6 +1360,36 @@ def _get_zero_1q_acc_program(mesh: Mesh, K_blk: int, mu_pad: int, compute_static
     return _zeros
 
 
+@lru_cache(maxsize=16)
+def _get_zero_v_core_1q_program(mesh: Mesh, mu_pad: int):
+    """Allocate zeroed 1-q ``V_core`` ``(1, mu_pad, mu_pad)`` directly sharded on ``P(None,'x','y')``."""
+    mp = int(mu_pad)
+    face = NamedSharding(mesh, P(None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=face)
+    def _zeros():
+        return jnp.zeros((1, mp, mp), dtype=jnp.complex128)
+
+    return _zeros
+
+
+@lru_cache(maxsize=16)
+def _get_zero_hl_resident_outputs_program(mesh: Mesh, K: int, n_q: int, mu_pad: int):
+    """Allocate zeroed resident ``(R_res_4d, Wst_res_3d)`` directly sharded on 2D faces."""
+    k_int, nq_int, mp = int(K), int(n_q), int(mu_pad)
+    sh_4d = NamedSharding(mesh, P(None, None, "x", "y"))
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=(sh_4d, face_sh))
+    def _zeros():
+        return (
+            jnp.zeros((k_int, nq_int, mp, mp), dtype=jnp.complex128),
+            jnp.zeros((nq_int, mp, mp), dtype=jnp.complex128),
+        )
+
+    return _zeros
+
+
 @lru_cache(maxsize=8)
 def _get_update_4d_q_slice_program(mesh: Mesh):
     """Donated in-place write of ``R_1q`` ``(K, mu, mu)`` into ``(K, n_q, mu, mu)`` at axis 1."""
@@ -1514,7 +1556,6 @@ def project_hl_ppm_1q_tiled(
     from gw.epsmat_export import coulomb_whitener, response, whitened_correlation
 
     rep = NamedSharding(mesh_xy, P())
-    face = NamedSharding(mesh_xy, P(None, "x", "y"))
     K = int(len(w_nodes_ry))
     mu_pad = int(V_1q.shape[1])
     ng_act = int(gvecs_q.shape[0])
@@ -1543,10 +1584,10 @@ def project_hl_ppm_1q_tiled(
     n_tiles_q = max(1, (ng_act + B_G - 1) // B_G)
     ng_pad_q = n_tiles_q * B_G
     is_host_zeta = isinstance(zeta_1q, _HostZeta1Q)
+    ng_buf = int(ng_pad_total) if ng_pad_total is not None else ng_pad_q
     if is_host_zeta:
-        ng_buf = max(ng_pad_q, int(zeta_1q.ng_pad))
+        ng_buf = max(ng_buf, ng_pad_q, int(zeta_1q.ng_pad))
     else:
-        ng_buf = int(ng_pad_total) if ng_pad_total is not None else ng_pad_q
         ng_buf = max(ng_buf, ng_pad_q)
 
     gvecs_pad = np.zeros((ng_buf, 3), dtype=np.int32)
@@ -1584,12 +1625,11 @@ def project_hl_ppm_1q_tiled(
     mask_dev = device_put_process_local(np.asarray(mu_active_mask, dtype=bool), rep)
     n_tiles_dev = device_put_process_local_cached(np.int32(n_tiles_q), rep)
 
-    if not is_host_zeta:
-        gvecs_dev = device_put_process_local(gvecs_pad, rep)
-        qG_dev = device_put_process_local(qG_pad, rep)
-        v_dev = device_put_process_local(v_pad, rep)
-        live_dev = device_put_process_local(live_pad, rep)
-    else:
+    gvecs_dev = device_put_process_local(gvecs_pad, rep)
+    qG_dev = device_put_process_local(qG_pad, rep)
+    v_dev = device_put_process_local(v_pad, rep)
+    live_dev = device_put_process_local(live_pad, rep)
+    if is_host_zeta:
         flag_false = device_put_process_local_cached(np.bool_(False), rep)
         flag_true = device_put_process_local_cached(np.bool_(True), rep)
         prep_row_host = _get_prepare_row_tile_host_program(mesh_xy)
@@ -1611,20 +1651,14 @@ def project_hl_ppm_1q_tiled(
                 zeta_work, v_dev, n_tiles_dev, mask_dev,
             )
         else:
-            V_core_acc = jax.lax.with_sharding_constraint(
-                jnp.zeros((1, mu_pad, mu_pad), dtype=jnp.complex128), face,
-            )
-            v_tile_prog = _get_v_core_tile_host_program(mesh_xy)
+            V_core_acc = _get_zero_v_core_1q_program(mesh_xy, mu_pad)()
+            v_tile_prog = _get_v_core_tile_host_program(mesh_xy, B_G)
             for i_tile in range(n_tiles_q):
                 gi0 = i_tile * B_G
-                gi1 = gi0 + B_G
+                gi0_dev = device_put_process_local_cached(np.int32(gi0), rep)
                 Z_I_xy = zeta_work.tile_xy(gi0, B_G)
                 try:
-                    V_core_acc = v_tile_prog(
-                        Z_I_xy,
-                        device_put_process_local(v_pad[gi0:gi1], rep),
-                        V_core_acc,
-                    )
+                    V_core_acc = v_tile_prog(Z_I_xy, v_dev, gi0_dev, V_core_acc)
                 finally:
                     if isinstance(Z_I_xy, jax.Array) and not Z_I_xy.is_deleted():
                         Z_I_xy.delete()
@@ -1680,7 +1714,7 @@ def project_hl_ppm_1q_tiled(
                     )
             else:
                 accum_t_host = _get_accum_t_tile_host_program(
-                    mesh_xy, K, w_b, p_chunk, inv_code, do_static, do_stats,
+                    mesh_xy, B_G, K, w_b, p_chunk, inv_code, do_static, do_stats,
                 )
                 contract_i_host = _get_contract_i_tile_host_program(
                     mesh_xy, w_b, p_chunk, do_static,
@@ -1688,33 +1722,25 @@ def project_hl_ppm_1q_tiled(
                 zero_t = _get_zero_t_tile_program(mesh_xy, w_b, B_G, mu_pad, do_static)
                 for i_tile in range(n_tiles_q):
                     gi0 = i_tile * B_G
-                    gi1 = gi0 + B_G
+                    gi0_dev = device_put_process_local_cached(np.int32(gi0), rep)
                     Z_I_xy = zeta_work.tile_xy(gi0, B_G)
                     Z_I_x, A_I_xy = prep_row_host(Z_I_xy, chi_mu)
-                    gv_I_d = device_put_process_local(gvecs_pad[gi0:gi1], rep)
-                    qG_I_d = device_put_process_local(qG_pad[gi0:gi1], rep)
-                    v_I_d = device_put_process_local(v_pad[gi0:gi1], rep)
-                    live_I_d = device_put_process_local(live_pad[gi0:gi1], rep)
                     T_p_xy, T_st_xy, pw_i = zero_t()
                     try:
                         for j_tile in range(i_tile, n_tiles_q):
                             gj0 = j_tile * B_G
-                            gj1 = gj0 + B_G
                             if j_tile == i_tile:
                                 Z_J_xy = Z_I_xy
-                                gv_J_d, qG_J_d, v_J_d, live_J_d = gv_I_d, qG_I_d, v_I_d, live_I_d
+                                gj0_dev = gi0_dev
                                 diag_flag = flag_true
                             else:
                                 Z_J_xy = zeta_work.tile_xy(gj0, B_G)
-                                gv_J_d = device_put_process_local(gvecs_pad[gj0:gj1], rep)
-                                qG_J_d = device_put_process_local(qG_pad[gj0:gj1], rep)
-                                v_J_d = device_put_process_local(v_pad[gj0:gj1], rep)
-                                live_J_d = device_put_process_local(live_pad[gj0:gj1], rep)
+                                gj0_dev = device_put_process_local_cached(np.int32(gj0), rep)
                                 diag_flag = flag_false
                             try:
                                 T_p_xy, T_st_xy, pw_i, stats_acc = accum_t_host(
                                     A_I_xy, Z_J_xy,
-                                    gv_I_d, gv_J_d, qG_I_d, qG_J_d, v_I_d, v_J_d, live_I_d, live_J_d,
+                                    gvecs_dev, qG_dev, v_dev, live_dev, gi0_dev, gj0_dev,
                                     rho_G_box, w_nodes_dev, log_w_dev,
                                     vol_dev, fb_dev, diag_flag, p_start_dev,
                                     T_p_xy, T_st_xy, pw_i, stats_acc,
@@ -1723,7 +1749,7 @@ def project_hl_ppm_1q_tiled(
                                 if j_tile != i_tile:
                                     if isinstance(Z_J_xy, jax.Array) and not Z_J_xy.is_deleted():
                                         Z_J_xy.delete()
-                                    del Z_J_xy, gv_J_d, qG_J_d, v_J_d, live_J_d
+                                    del Z_J_xy
                         R_acc, Wst_acc, pole_wt_acc = contract_i_host(
                             Z_I_x, T_p_xy, T_st_xy, pw_i, R_acc, Wst_acc, pole_wt_acc,
                         )
@@ -1732,7 +1758,6 @@ def project_hl_ppm_1q_tiled(
                             if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
                                 _tmp.delete()
                         del Z_I_xy, Z_I_x, A_I_xy, T_p_xy, T_st_xy, pw_i
-                        del gv_I_d, qG_I_d, v_I_d, live_I_d
 
             R_fin, Wst_fin = _get_finalize_1q_program(mesh_xy, compute_static=do_static)(
                 R_acc, Wst_acc, mask_dev,
@@ -2141,7 +2166,8 @@ def build_hl_ppm_poles(
             stage_plan=stage_plan,
         )
         face_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
-        sh_4d = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+
+        zeta_ctx, is_live_zeta_g = _open_hl_zeta_reader(zeta_source, meta=meta, mesh_xy=mesh_xy)
 
         R_spills = None
         Wst_spill = None
@@ -2150,32 +2176,50 @@ def build_hl_ppm_poles(
         if stage_poles:
             ranks = max(1, int(mesh_xy.devices.size))
             one_pole_qm = float(n_q) * float(mu_pad * mu_pad * 16) / float(ranks)
-            R_spills = [
-                allocate_q_spill_output(
+            total_pole_qm = (K + 1) * one_pole_qm
+            spill_hints = (W0_aligned, getattr(meta, "tmp_dir", None))
+            # Resolve the spill tier ONCE upfront (1 MemAvailable probe + 1 collective
+            # barrier) so all K pole stores and Wst_spill stay on the exact same tier.
+            use_disk_poles: bool | None = None
+            pole_scratch_dir: str | None = None
+            R_spills = []
+            try:
+                for p_i in range(K):
+                    sp = allocate_q_spill_output(
+                        (n_q, mu_pad, mu_pad), np.complex128, face_sh,
+                        qm_bytes=total_pole_qm,
+                        force_disk=use_disk_poles,
+                        scratch_dir=pole_scratch_dir,
+                        source_hint=spill_hints,
+                        tag=f"hl_ppm_r_{p_i}",
+                    )
+                    if use_disk_poles is None:
+                        use_disk_poles = bool(is_disk_spill(sp))
+                        if use_disk_poles:
+                            from common.collectives import resolve_scratch_dir
+                            pole_scratch_dir = resolve_scratch_dir(*spill_hints)
+                    R_spills.append(sp)
+                Wst_spill = allocate_q_spill_output(
                     (n_q, mu_pad, mu_pad), np.complex128, face_sh,
-                    qm_bytes=(K + 1) * one_pole_qm,
-                    source_hint=(W0_aligned, getattr(meta, "tmp_dir", None)),
-                    tag=f"hl_ppm_r_{p_i}",
+                    qm_bytes=total_pole_qm,
+                    force_disk=use_disk_poles,
+                    scratch_dir=pole_scratch_dir,
+                    source_hint=spill_hints,
+                    tag="hl_ppm_wst",
                 )
-                for p_i in range(K)
-            ]
-            Wst_spill = allocate_q_spill_output(
-                (n_q, mu_pad, mu_pad), np.complex128, face_sh,
-                qm_bytes=(K + 1) * one_pole_qm,
-                source_hint=(W0_aligned, getattr(meta, "tmp_dir", None)),
-                tag="hl_ppm_wst",
-            )
+            except BaseException:
+                for sp in R_spills:
+                    release_host_spill(sp)
+                if Wst_spill is not None:
+                    release_host_spill(Wst_spill)
+                raise
         else:
-            R_res_4d = jax.lax.with_sharding_constraint(
-                jnp.zeros((K, n_q, mu_pad, mu_pad), dtype=jnp.complex128), sh_4d,
-            )
-            Wst_res_3d = jax.lax.with_sharding_constraint(
-                jnp.zeros((n_q, mu_pad, mu_pad), dtype=jnp.complex128), face_sh,
-            )
+            R_res_4d, Wst_res_3d = _get_zero_hl_resident_outputs_program(
+                mesh_xy, K, n_q, mu_pad,
+            )()
             upd_4d_q = _get_update_4d_q_slice_program(mesh_xy)
             upd_3d_q = _get_update_3d_q_slice_program(mesh_xy)
 
-        zeta_ctx, is_live_zeta_g = _open_hl_zeta_reader(zeta_source, meta=meta, mesh_xy=mesh_xy)
         pole_wt_total = np.zeros(K, dtype=np.float64)
         stats_total = np.zeros(3, dtype=np.int64)
         use_host_zeta = False
@@ -2453,7 +2497,7 @@ def build_hl_ppm_poles(
                                 on_pole_batch=(_flush_pole_batch if stage_poles else None),
                                 consume_v=owns_v_use,
                                 consume_wc0=True,
-                                ng_pad_total=(None if use_host_zeta else max_ng_pad),
+                                ng_pad_total=max_ng_pad,
                                 tail_pole_omega_ry=(w_tail_ry if q_has_tail[iq] else None),
                             )
                             pole_wt_total += pw_q * float(q_stars[iq])

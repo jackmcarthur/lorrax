@@ -30,6 +30,7 @@ from tests.stress._telemetry import (  # noqa: E402
     open_fd_snapshot,
     reset_gpu_peak_marker,
     sample_gpu_interval_peak_mib,
+    trim_host_heap,
 )
 
 pytestmark = pytest.mark.stress_gpu
@@ -802,10 +803,23 @@ def test_gpu_4_slabio_real_phdf5_contig_suspend_resume_and_read_multi(
         return read_multi_ms
 
     # Round 0 warmup: initialize all one-time lazy PHDF5/h5py/contig/read_multi runtime state,
-    # then verify ZERO file descriptors remain open against stress_shared_dir.
+    # drain any background NVRTC prewarm threads (e.g. from test_gpu_3), then verify ZERO
+    # file descriptors remain open against stress_shared_dir.
+    from ffi import fft as _ffi_fft
+    if hasattr(_ffi_fft, "prewarm_drain"):
+        _ffi_fft.prewarm_drain()
     _run_phdf5_cycle("warm")
     gc.collect()
-    fds_warm = open_fd_snapshot()
+    trim_host_heap()
+
+    def _non_nvrtc_fds() -> dict[int, str]:
+        return {
+            fd: tgt
+            for fd, tgt in open_fd_snapshot().items()
+            if ("nvrtc-include" not in tgt and "nvidia/mathdx/" not in tgt)
+        }
+
+    fds_warm = _non_nvrtc_fds()
     dangling_warm = {fd: tgt for fd, tgt in fds_warm.items() if str(stress_shared_dir) in tgt}
     (n_dangling_warm,) = _cross_rank_max_scalars(float(len(dangling_warm)))
     assert n_dangling_warm == 0.0, f"Dangling SlabIO scratch FD after warm cycle: {dangling_warm}"
@@ -824,7 +838,8 @@ def test_gpu_4_slabio_real_phdf5_contig_suspend_resume_and_read_multi(
     )
 
     gc.collect()
-    fds_after = open_fd_snapshot()
+    trim_host_heap()
+    fds_after = _non_nvrtc_fds()
     dangling_steady = {fd: tgt for fd, tgt in fds_after.items() if str(stress_shared_dir) in tgt}
     new_fds = {fd: tgt for fd, tgt in fds_after.items() if fd not in fds_warm}
     fd_after = len(fds_after)
@@ -988,6 +1003,7 @@ def test_gpu_5_multitier_qspill_dyson_and_disk_poles_stationarity(
             wc_r.delete()
             if rnd == 2:
                 gc.collect()
+                trim_host_heap()
                 live_r2, _ = gpu_hbm_stats(stress_gpu_mesh)
                 rss_r2, _ = host_rss_mib()
                 c_r2 = compile_counts()
@@ -996,6 +1012,7 @@ def test_gpu_5_multitier_qspill_dyson_and_disk_poles_stationarity(
                 steady_rounds += 1
 
         gc.collect()
+        trim_host_heap()
         live_r10, peak_mib = sample_gpu_interval_peak_mib(stress_gpu_mesh)
         rss_r10, _ = host_rss_mib()
         c_r10 = compile_counts()

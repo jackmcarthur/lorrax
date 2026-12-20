@@ -246,7 +246,7 @@ from the coupling and conserves E only to second order. On the TDGW fixture (Γ 
 ×10, 400–4000 as) the largest post-pulse |ΔE| relative to the excitation energy is 2.8e-11 /
 5.5e-11 at 5 / 2.5 as on the whole ρ (rounding, ∝ √N and 1/E₀: 3.1e-9 with the pulse ×1),
 and 1.6e-9 / 4.0e-10 in the interaction picture, a drift falling 4.0× when h halves and
-independent of the field (`tests/tdagw/test_prop_magnus_frame_cpu.py`); in TDVAL's harness
+independent of the field; in the validation harness
 1.4e-12 against 1.76e-8. The whole ρ is the default because magnus2's truncation error, not
 its rounding, sets its accuracy at production fields: on CrI3 at 100 V/m it is 1.4e-3 at 5 as
 on the whole ρ and 1.3e-4 in the interaction picture (exact band phases), against a whole-ρ
@@ -308,7 +308,7 @@ the steps of interest they converge only after 10–35 correction pairs (not
 implemented). An unstable mode grows from rounding whatever the drive and
 saturates at O(1), each step being unitary. The recurrence reproduces the
 growth per step of the real step on a two-level TDA toy to 1e-3 (stable,
-weakly and strongly unstable settings; `tests/tdagw/test_prop_stability_cpu.py`).
+weakly and strongly unstable settings).
 
 **The check at the start of a `magnus2` / `cfm4` run** applies two tests on the model
 itself. (1) σ by 20 power iterations of $\mathcal L^2$ (40 ΔΣ evaluations in the run's
@@ -457,7 +457,7 @@ Six rungs test the propagator against references that share no code with
 it — closed forms, the BSE of the same kernel, SciPy's DOP853 — each through
 the driver's whole path (a header on disk or a GW bundle → deck → `stages` →
 `tdgw.h5`, on a 2×2 host mesh with k padded) and each with red twins that
-must fail (`tests/tdagw/test_validation_*_cpu.py`, `JAX_PLATFORMS=cpu` with
+must fail (`tests/unit/test_unit_tdagw.py`, `JAX_PLATFORMS=cpu` with
 four host devices; the algebra is `tools/td_response.py`). Tolerances are
 fixed in advance from the scheme's order, the rounding and the size of the
 next order in the drive; `pytest --junitxml` records every measured value as
@@ -589,8 +589,7 @@ velocity-built (itype 1) header. Time reversal (φ → −φ, or M → −M) fli
 $\varepsilon_{xy}$ and keeps $\varepsilon_{xx}$ (Onsager).
 
 **CrI3 516** (6×6 k, PBE+SOC spinors, FM; the bundle route with the ISDF
-Hartree + SEX model, N_μ 978, and TDREF's eqp; `tools/td_validation_cri3.py`,
-run `DEV/829_td_agw_validation_20261016`, 2026-10-16). The leg samples the
+Hartree + SEX model, N_μ 978, and the reference eqp). The leg samples the
 model's kernel column by column — Hermitian as a matrix to 1.1e-14, the
 symmetry behind Eq. (V4) — and propagates ±E₀ drives with `etdrk4` at 10 as
 for 60 fs on four A100s (24 000 ΔΣ per window: 168 s for four 8v8c trials,
@@ -672,7 +671,7 @@ carry is valid for): ρ with the Magnus node history, the FSAL slope or DP54's
 controller state. `control.files.load_checkpoint_from` resumes from it into a
 new `outdir`, copies the rows before it and continues bitwise: all five methods
 reproduce the uninterrupted run's samples and final checkpoint exactly on a
-2×2 host mesh (`tests/tdagw/test_prop_restart_cpu.py`), while the carry's
+2×2 host mesh (`tests/unit/test_unit_tdagw.py`), while the carry's
 history zeroed (`cfm4`) or DP54's controller restarted from the state alone,
 as TDGW restarts, differ at 1e-12 and 6e-10 in ρ_cv. Only `outdir`,
 `load_checkpoint_from`, `lorrax.chunk` and, for fixed steps, `tf` may change

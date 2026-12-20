@@ -104,13 +104,13 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     monkeypatch.setattr(host_spill, "_get_stream_restore_zeros_fn", _spy_zeros)
 
     # 1a. CPU path stays on the direct fast path even with tiny _H2D_CHUNK_BYTES
-    #     (one unchunked put_local_device_shards call across the 4 local devices,
+    #     (one unchunked put_local_device_shards call across the local devices,
     #     zero streaming zeros allocations, zero strip syncs).
     monkeypatch.setattr(collectives, "_is_cpu_devices", lambda _devs: True)
     monkeypatch.setattr(collectives, "_H2D_CHUNK_BYTES", 2 * row_bytes)
     sl_cpu = collectives.slice_host_spill(spill, 1, 2)
     np.testing.assert_array_equal(np.asarray(sl_cpu), arr_np[1:2])
-    assert put_nbytes == [shard_1q_bytes] * 4
+    assert put_nbytes == [shard_1q_bytes] * len(mesh.local_devices)
     assert len(zeros_calls) == 0
     assert len(sync_calls) == 0
 
@@ -157,7 +157,7 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     zeros_calls.clear()
     sl_fast = collectives.slice_host_spill(spill, 2, 3)
     np.testing.assert_array_equal(np.asarray(sl_fast), arr_np[2:3])
-    assert put_nbytes == [shard_1q_bytes] * 4
+    assert put_nbytes == [shard_1q_bytes] * len(mesh.local_devices)
     assert len(zeros_calls) == 0
     assert len(sync_calls) == 0
 
@@ -189,7 +189,7 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     assert max(put_nbytes) <= col_cap // 2
 
     # Unsplittable 1x1 local shard (shape (1, 2, 2) on 2x2 mesh -> local (1, 1, 1) = 16 B > cap 8 B):
-    # falls back to direct put_local_device_shards (0 zero_fn / strip syncs, avoiding 2x HBM doubling!).
+    # falls back to direct put_local_device_shards (16 B per dev, 0 zero_fn / strip syncs, avoiding 2x HBM doubling!).
     arr_1x1 = rng.normal(size=(1, 2, 2)) + 1j * rng.normal(size=(1, 2, 2))
     spill_1x1 = _make_qspill(arr_1x1, sh)
     monkeypatch.setattr(collectives, "_H2D_CHUNK_BYTES", 8)
@@ -198,7 +198,7 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     zeros_calls.clear()
     sl_1x1 = collectives.slice_host_spill(spill_1x1, 0, 1)
     np.testing.assert_array_equal(np.asarray(sl_1x1), arr_1x1[0:1])
-    assert put_nbytes == [16] * 4
+    assert put_nbytes == [16] * len(mesh.local_devices)
     assert len(zeros_calls) == 0
     assert len(sync_calls) == 0
 

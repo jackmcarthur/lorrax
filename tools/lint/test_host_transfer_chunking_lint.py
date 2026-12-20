@@ -32,12 +32,9 @@ SANCTIONED_D2H_OWNERS = frozenset({
     "src/common/host_spill.py",
 })
 
-#: Monotonic ratchet allowlist ONLY for strictly <= 512 MiB-bounded audited D2H sites.
-#: Every other module (including ``src/gw/mpa/sigma.py``) is held strictly at 0.
-#: Counts may only shrink toward 0.
+#: Exact bidirectional ratchet allowlist (actual == budget) ONLY for strictly <= 512 MiB-bounded
+#: audited D2H sites. Every other module (including ``src/gw/mpa/sigma.py``) is held strictly at 0.
 _BOUNDED_D2H_ALLOWLIST: dict[str, int] = {
-    # Depth-1 async D2H of b_chunk-bounded g_chunk (<= 256 MiB per chunk, <= 512 MiB combined).
-    "src/common/psi_G_store.py": 1,
     # Double-buffered strip D2H explicitly capped by _double_buf_strip_cap(_pinned_burst_cap()) <= 512 MiB.
     "src/isdf/core.py": 1,
 }
@@ -94,6 +91,7 @@ def test_no_direct_copy_to_host_async_outside_collectives():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if rel in SANCTIONED_D2H_OWNERS:
@@ -102,6 +100,8 @@ def test_no_direct_copy_to_host_async_outside_collectives():
         if "copy_to_host_async" not in text:
             continue
         hits = scan_direct_copy_to_host_async(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _BOUNDED_D2H_ALLOWLIST.get(rel, 0)
         if len(hits) > budget:
             detail = "; ".join(f"L{ln} ({ch}): {s}" for ln, ch, s in hits)
@@ -114,6 +114,16 @@ def test_no_direct_copy_to_host_async_outside_collectives():
         "why direct copy_to_host_async() on multi-GB shards grows PJRT's permanent pinned "
         "host_memory_allocator_ pool and triggers host Linux OOM; "
         "fix route through common.collectives strip-chunked (<= 512 MiB) spill/stream helpers."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_BOUNDED_D2H_ALLOWLIST.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE host-transfer-chunking (exact ratchet): stale _BOUNDED_D2H_ALLOWLIST "
+        "entries have slack [" + " | ".join(stale) + "]; shrink or delete entries to lock in."
     )
 
 

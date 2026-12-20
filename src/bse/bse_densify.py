@@ -650,6 +650,8 @@ def densify_w(W_q_coarse, *, mesh_xy, densifier):
         ``(mu, nu, *fine_grid)`` in the program's declared k- or R-space
         convention and centroid-face sharding.
     """
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     from common.gpu_utils import shared_device_room
     from lxkit import memory
@@ -1452,16 +1454,17 @@ _unfold_lr_channels.cache_info = _build_unfold_lr_channels_kernel.cache_info
 _unfold_lr_channels.cache_clear = _build_unfold_lr_channels_kernel.cache_clear
 
 
-def _lr_row_faces(A, n_mu: int, mesh_xy):
+def _lr_row_faces(A, n_mu: int, mesh_xy, *, room_bytes: int | None = None):
     """Convert all-rank centroid carrier ``A (n_q, n_L, mu_carrier)`` to the ``('x', 'y')`` faces."""
     if not isinstance(A, jax.Array):
         raise ValueError("long-range rows must remain a distributed device array")
     if int(A.shape[-1]) < n_mu:
         raise ValueError("long-range row carrier is shorter than the W face")
+    from runtime.aot_memory import agreed_chunk, compiled_new_bytes
+    from lxkit import memory
+    room = int(room_bytes) if room_bytes is not None else memory.room(bucketed=False)
 
     def face(axis):
-        from runtime.aot_memory import agreed_chunk, compiled_new_bytes
-        from lxkit import memory
         key = (mesh_xy, axis, n_mu, A.shape, A.dtype, A.sharding)
         hit = _LR_CONVERT_CACHE.get(key)
         if hit is None:
@@ -1475,7 +1478,7 @@ def _lr_row_faces(A, n_mu: int, mesh_xy):
             executable, needed = hit
         memory.admit(f"srlr rows on {axis} face", (("centroid face", memory.priced(
             0, "compiled long-range row conversion", spread=needed * int(mesh_xy.size),
-            ranks=int(mesh_xy.size))),), memory.room(bucketed=False))
+            ranks=int(mesh_xy.size))),), room)
         return executable(A)
 
     return face("x"), face("y")
@@ -1551,6 +1554,22 @@ def _add_gamma_head_to_r(
     )(W_R, g0_X, g0_Y, device_put_process_local(np.asarray(scale_r, dtype=np.float64), rep))
 
 
+@lru_cache(maxsize=8)
+def _stack_imag_stats_fn(mesh_xy: Mesh, with_gh: bool):
+    """Pack replicated ``(max|Im|, max|Re|)`` stat pairs into one array for a single D2H gather."""
+    rep = NamedSharding(mesh_xy, P())
+    if with_gh:
+        @partial(jax.jit, out_shardings=rep)
+        def _stack3(a, b, c):
+            return jnp.stack((a, b, c), axis=0)
+        return _stack3
+
+    @partial(jax.jit, out_shardings=rep)
+    def _stack2(a, b):
+        return jnp.stack((a, b), axis=0)
+    return _stack2
+
+
 def densify_w_srlr(
     W_coarse,
     A_c, D_c,
@@ -1579,6 +1598,8 @@ def densify_w_srlr(
         raise ValueError(f"densify_w_srlr: output must be 'R' or 'k', got {output!r}")
     if real_output and output != "R":
         raise ValueError("densify_w_srlr: real_output=True requires output='R'")
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     W_sr_c = _add_rank_lr(W_coarse, A_c, D_c, mesh_xy, -1.0)
     if output == "R" and real_output:
         from common.collectives import gather_to_host
@@ -1597,11 +1618,17 @@ def densify_w_srlr(
             W_fine, gh_stats = _add_gamma_head_to_r(
                 W_fine, g0_X, g0_Y, S_gamma, cell_volume, mesh_xy,
                 real_output=True, return_imag_stats=True)
-        im_sr, re_sr = (float(v) for v in np.asarray(gather_to_host(sr_stats)))
-        im_lr, re_lr = (float(v) for v in np.asarray(gather_to_host(lr_stats)))
         if gh_stats is not None:
-            im_gh, re_gh = (float(v) for v in np.asarray(gather_to_host(gh_stats)))
+            stats_h = np.asarray(gather_to_host(
+                _stack_imag_stats_fn(mesh_xy, True)(sr_stats, lr_stats, gh_stats)))
+            im_sr, re_sr = float(stats_h[0, 0]), float(stats_h[0, 1])
+            im_lr, re_lr = float(stats_h[1, 0]), float(stats_h[1, 1])
+            im_gh, re_gh = float(stats_h[2, 0]), float(stats_h[2, 1])
         else:
+            stats_h = np.asarray(gather_to_host(
+                _stack_imag_stats_fn(mesh_xy, False)(sr_stats, lr_stats)))
+            im_sr, re_sr = float(stats_h[0, 0]), float(stats_h[0, 1])
+            im_lr, re_lr = float(stats_h[1, 0]), float(stats_h[1, 1])
             im_gh, re_gh = 0.0, 0.0
         im_tot = im_sr + im_lr + im_gh
         re_scale = max(re_sr, re_lr, re_gh)
@@ -1842,18 +1869,28 @@ def _position_in_fine_states(v_win, f_win, n_val, newton, *, rule, gap_ry,
     gap_dev = jnp.asarray(float(gap_ry), dtype=jnp.float64, device=dev)
     for q0 in range(0, nq, q_step):
         sl = slice(q0, min(nq, q0 + q_step))
-        f_dev = (f_win[sl].astype(jnp.complex128) if isinstance(f_win, jax.Array)
-                 else jnp.asarray(np.asarray(f_win[sl], dtype=np.complex128), device=dev))
-        v_dev = (v_win[:, sl].astype(jnp.complex128) if isinstance(v_win, jax.Array)
-                 else jnp.asarray(np.asarray(v_win[:, sl], dtype=np.complex128), device=dev))
+        cur = sl.stop - sl.start
+        pad_q = q_step - cur
+        if pad_q > 0:
+            f_blk = np.asarray(f_win[sl], dtype=np.complex128)
+            f_blk = np.pad(f_blk, ((0, pad_q), (0, 0), (0, 0)), mode="edge")
+            v_blk = np.asarray(v_win[:, sl], dtype=np.complex128)
+            v_blk = np.pad(v_blk, ((0, 0), (0, pad_q), (0, 0), (0, 0)), mode="constant")
+            f_dev = jnp.asarray(f_blk, device=dev)
+            v_dev = jnp.asarray(v_blk, device=dev)
+        else:
+            f_dev = (f_win[sl].astype(jnp.complex128) if isinstance(f_win, jax.Array)
+                     else jnp.asarray(np.asarray(f_win[sl], dtype=np.complex128), device=dev))
+            v_dev = (v_win[:, sl].astype(jnp.complex128) if isinstance(v_win, jax.Array)
+                     else jnp.asarray(np.asarray(v_win[:, sl], dtype=np.complex128), device=dev))
         phi, w = _batched_herm_eigh(f_dev)
         eps_dev = _invert_phi(phi)
         r_dev, eps_s, off_dev, cv_sum = _position_finish_jit(
             v_dev, w, eps_dev, n_val=int(n_val), rule=str(rule), gap_ry=gap_dev)
         r_h, eps_h, off_h, cv_h = jax.device_get((r_dev, eps_s, off_dev, cv_sum))
-        r_win[:, sl] = np.asarray(r_h, dtype=np.complex128)
-        eps_all[sl] = np.asarray(eps_h, dtype=np.float64)
-        offblock[sl] = np.asarray(off_h, dtype=np.float64)
+        r_win[:, sl] = np.asarray(r_h, dtype=np.complex128)[:, :cur]
+        eps_all[sl] = np.asarray(eps_h, dtype=np.float64)[:cur]
+        offblock[sl] = np.asarray(off_h, dtype=np.float64)[:cur]
         cv_eig_sum += float(cv_h)
     return r_win, eps_all, offblock, cv_eig_sum
 

@@ -4,9 +4,9 @@ ISDF replaces every band-pair density with its values at \(N_\mu\) centroids
 \(\mathbf r_\mu\) times interpolation vectors \(\zeta_{q\mu}\). This page
 covers four things: the least-squares problem that defines \(\zeta\), the
 identity that lets LORRAX fit \(\zeta\) directly in G space, the Coulomb
-matrix built from \(\zeta\), and what each stage costs. The data movement is
-on [route G](../architecture/zeta_fit_mubatch.md) and in
-[raw-parent ζ fitting](../architecture/zeta_fit_face_psi_cct.md).
+matrix built from \(\zeta\), and what each stage costs. The data movement and
+sharding are owned by
+[μ-batch & face-ψ ζ fitting](../architecture/zeta_fit_mubatch.md).
 The [centroid selection analysis](centroid-selection.md) distinguishes
 spatial coverage, pair-feature residuals and downstream pencil conditioning.
 
@@ -141,11 +141,15 @@ V_{q,\mu\nu}=\sum_{\mathbf G\in\mathrm{sphere}(q)}
 \tilde\zeta_{q\nu}(\mathbf G).
 $$
 
-V is accumulated over G tiles as each tile of \(\tilde\zeta\) is formed. The
-equal expression \(\overline{C^+}\,M_q\,\overline{C^+}\), with
-\(M_q=\overline{\tilde Z}\,\mathrm{diag}(v)\,\tilde Z^{T}\), is not used,
-because its rounding error grows as \(\epsilon\,\kappa(C)^2\) instead of
-\(\epsilon\,\kappa(C)\). The [`vcoul`](../services/vcoul.md) service supplies
+By default (and whenever `write_zeta = true`), V is accumulated over G tiles as
+each tile of \(\tilde\zeta\) is formed, avoiding \(\epsilon\,\kappa(C)^2\)
+amplification from unfactored normal equations. When `write_zeta = false` on a
+square mesh with a rank-truncated factor \(B_q\), `isdf.zeta_mubatch.ZetaG._use_2gemm_face`
+switches to the algebraically equivalent 2-GEMM form
+\(V_q = \overline{B_q M_q B_q^\dagger}\) with
+\(M_q = \tilde Z_q\,\mathrm{diag}(v)\,\tilde Z_q^\dagger\) once
+\(N_G > (4.0 + 0.25\sqrt{P})\,\mu_{\mathrm{pad}}\) and HBM headroom permits
+([μ-batch fit](../architecture/zeta_fit_mubatch.md)). The [`vcoul`](../services/vcoul.md) service supplies
 \(v(\mathbf q+\mathbf G)\), including dimensional truncation and the
 long-wavelength slot. The four-current channels contract their own
 \(\tilde\zeta^i\) with the channel tensor
@@ -159,7 +163,7 @@ unfolded to the full zone by the centroid permutation and lattice-wrap phase
 ([symmetry §4–5](symmetry.md)). Closure is a correctness gate, never an
 approximation. A nonclosed set runs with identity symmetry, with every k a
 parent and every q stored
-([unreduced admission](../architecture/zeta_fit_face_psi_cct.md#unreduced-admission-for-nonclosed-centroid-sets)).
+([unreduced admission](../architecture/zeta_fit_mubatch.md#unreduced-admission-for-nonclosed-centroid-sets)).
 Symmetry reduction precedes storage, while full-zone unfolding precedes any
 lattice convolution that needs it.
 

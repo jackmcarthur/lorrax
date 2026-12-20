@@ -12,7 +12,7 @@ sample only, so the producer selects them and stores the states
 from __future__ import annotations
 
 import math
-from functools import lru_cache
+from functools import lru_cache, wraps
 
 import distrib_la
 import jax
@@ -22,6 +22,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import device_put_process_local_cached, ordered_psum
 from common.device_index import device_index
+from common.q_store import pad_q_array, slice_q_span
 
 
 def device_points(mesh_xy, points):
@@ -114,18 +115,15 @@ def _round_kernels(mesh, layout="batch"):
         # Output and action of state x at sample j: W x, dW x (adjoints when do_conj);
         # conjugate and derivative scale are runtime traced args so all 4 ordered
         # (conjugate, +-2 z / conj z) combinations share ONE compiled GEMM per width.
+        # Both batch and face matmul support transa="C" directly (zero full-matrix
+        # distributed transpose copy when do_conj=False or True).
         a, d = sample(w, j), sample(dw, j)
-        if layout == 'face':
-            a = jnp.where(do_conj, adjoint(a), a)
-            d = jnp.where(do_conj, adjoint(d), d)
-            out, act_raw = mm(a, x), mm(d, x)
-        else:
-            out, act_raw = jax.lax.cond(
-                do_conj,
-                lambda a, d, x: (mm(a, x, transa="C"), mm(d, x, transa="C")),
-                lambda a, d, x: (mm(a, x), mm(d, x)),
-                a, d, x,
-            )
+        out, act_raw = jax.lax.cond(
+            do_conj,
+            lambda a, d, x: (mm(a, x, transa="C"), mm(d, x, transa="C")),
+            lambda a, d, x: (mm(a, x), mm(d, x)),
+            a, d, x,
+        )
         z = jax.lax.dynamic_index_in_dim(zs, jz, axis=0, keepdims=False)
         z = jnp.where(scale_conj, jnp.conj(z), z)
         s = jnp.where(use_z, factor * z, jnp.asarray(1.0, jnp.complex128))
@@ -156,8 +154,8 @@ def _round_kernels(mesh, layout="batch"):
             a, d = sample(w, j), sample(dw, j)
             o0 = mm(a, x)
             a0 = mm(d, x) * _node_scale(zs, jz, s0)
-            o1 = mm(adjoint(a), o0)
-            a1 = mm(adjoint(d), o0) * _node_scale(zs, jz, s1)
+            o1 = mm(a, o0, transa="C")
+            a1 = mm(d, o0, transa="C") * _node_scale(zs, jz, s1)
             return o0, a0, o1, a1
         return program(_act_pair_body, (batch, batch, rep, batch, rep, rep), (batch,) * 4)
 
@@ -174,9 +172,12 @@ def _round_kernels(mesh, layout="batch"):
             a, d = sample(w, j), sample(dw, j)
             outputs = []
             for k, conjugate in enumerate(flags):
-                op_a, op_d = ((a, d) if conjugate else (adjoint(a), adjoint(d)))
+                ta = "N" if conjugate else "C"
                 # dW/dz at the mirror node -node: -2 node, node = conj z (conjugate state) or z.
-                outputs.extend((mm(op_a,xs[:,k]), mm(op_d,xs[:,k]) * _node_scale(zs, jz, (-2, conjugate))))
+                outputs.extend((
+                    mm(a, xs[:, k], transa=ta),
+                    mm(d, xs[:, k], transa=ta) * _node_scale(zs, jz, (-2, conjugate)),
+                ))
             return tuple(outputs)
         return program(_minus_q_partner_body, (batch, batch, batch, rep, rep, rep),
                        (batch,) * (2 * len(flags)))
@@ -239,15 +240,39 @@ def _round_kernels(mesh, layout="batch"):
         dedupe=program(dedupe, (batch, batch), (batch, batch)))
 
 
+def _port_rung(width: int) -> int:
+    """Coarse tangential port rung prior to mesh-divisibility alignment.
+
+    - ``n <= 0``: ``0`` (inert empty panel)
+    - ``1 <= n <= 128``: powers of 2 (``4, 8, 16, 32, 64, 128``), matching
+      ``tangential_local._pack_bucket_width`` to eliminate ``jit_pad_cols``
+      compiles and collapse selection/dedupe/round-kernel cardinality.
+    - ``128 < n < 1024``: 2 rungs/octave (``192, 256, 384, 512, 768, 1024``).
+    - ``n >= 1024``: ``runtime.padding.ladder_extent(n)`` (8 rungs/octave).
+    """
+    n = int(width)
+    if n <= 0:
+        return 0
+    if n <= 128:
+        return 4 if n <= 4 else (1 << (n - 1).bit_length())
+    if n < 1024:
+        from runtime.padding import round_up
+        return round_up(n, 1 << (n.bit_length() - 2))
+    from runtime.padding import ladder_extent
+    return ladder_extent(n)
+
+
 def port_extent(mesh_xy):
-    """Direction carrier of a retained width: the extent ladder, tiling the mesh.
+    """Direction carrier of a retained width: coarse tangential rungs, tiling the mesh.
 
     Direction ranks move between rounds, samples and maps; their carriers sit on
-    ``runtime.padding.ladder_extent`` so selection and round programs repeat. No
-    rank cap: the same function sizes round sums and pole budgets, which exceed n.
+    coarse power-of-2 / 2-per-octave rungs below 1024 (and
+    ``runtime.padding.ladder_extent`` at ``>= 1024``) so selection and round
+    programs repeat without per-multiplet recompilation. No rank cap: the same
+    function sizes round sums and pole budgets, which exceed n.
     """
-    from runtime.padding import ladder_extent, padded_axis
-    return lambda width: padded_axis(ladder_extent(width), mesh_xy, name="tangential_port",
+    from runtime.padding import padded_axis
+    return lambda width: padded_axis(_port_rung(width), mesh_xy, name="tangential_port",
                                      specs=((P("x", "y"), 0), (P("x", "y"), 1))).carrier
 
 
@@ -348,14 +373,536 @@ def _leading_subspace_batch_kernel(
 
 
 _SUBSPACE_EIGH_MIN_N = 1024
+_SUBSPACE_FACE_BATCH_MIN_N = 4096
+_SUBSPACE_FACE_SEED = 20261204
+_SUBSPACE_FACE_MAX_ELL = 4608
+_SUBSPACE_FACE_INIT_STEPS = 4
+_SUBSPACE_FACE_STRIDE = 3
+_SUBSPACE_FACE_MAX_ROUNDS = 16
+_SUBSPACE_FACE_TOL = 1e-12
 _PRECOMPILED_AHEAD: dict = {}
 
 
-@lru_cache(maxsize=4)
-def _herm_sign_jit():
-    """Cached Hermitian projection ``0.5 * sign * (a + a^H)`` avoiding eager ops."""
+def _resolve_rep_eigh_room(
+    room_bytes: float | None = None,
+    *,
+    use_live_room: bool = True,
+) -> float | None:
+    """Return effective per-rank room in bytes for replicated-eigh gates, or ``None`` if unknown.
+
+    Live room probes (and ``>= 1 GiB`` caller-supplied room values) are quantized via
+    ``lxkit.memory.bucket`` / ``room_or_none(bucketed=True)`` so sub-GiB allocator jitter
+    never flips compiled-kernel routing across iterations.
+    """
+    if room_bytes is not None:
+        if type(room_bytes).__name__ == "RoomExhausted":
+            return 0.0
+        try:
+            val = float(room_bytes)
+        except (TypeError, ValueError):
+            val = float("nan")
+        if math.isfinite(val) and val >= 0.0:
+            if val >= float(1 << 30):
+                try:
+                    from lxkit import memory as _lx_mem
+                    return float(_lx_mem.bucket(int(val)))
+                except (ImportError, RuntimeError, ValueError, TypeError):
+                    pass
+            return val
+    if use_live_room:
+        try:
+            from lxkit import memory as _lx_mem
+            live = _lx_mem.room_or_none(bucketed=True)
+        except (ImportError, RuntimeError, ValueError, TypeError):
+            live = None
+        if live is not None:
+            return max(0.0, float(live))
+    try:
+        from common.gpu_utils import device_budget_bytes
+        bud = float(device_budget_bytes())
+    except (ImportError, RuntimeError, ValueError, TypeError):
+        bud = 0.0
+    return (0.5 * bud) if bud > 0.0 else None
+
+
+def _solve_eigh_r0_bcast(g, px: int, py: int):
+    """Run ``checked_local_eigh`` on rank ``(0, 0)`` only and broadcast across ``('x', 'y')``.
+
+    Guarding ``checked_local_eigh`` with ``lax.cond(is_r0, ...)`` before the
+    ``psum`` broadcast ensures the other ``P - 1`` ranks execute zero eigensolves
+    and allocate zero ``cusolverDn``/``rocsolver`` scratch workspace.
+    """
+    if px * py == 1:
+        return distrib_la.checked_local_eigh(g)
+    is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
+    w, v = jax.lax.cond(
+        is_r0,
+        distrib_la.checked_local_eigh,
+        lambda x: (
+            jnp.zeros(x.shape[:-1], dtype=x.real.dtype),
+            jnp.zeros_like(x),
+        ),
+        g,
+    )
+    w_b = jax.lax.psum(w, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+    v_b = jax.lax.psum(v, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+    return w_b, v_b
+
+
+def _subspace_face_bucket(
+    mesh, n: int, max_w: int, *, room_bytes: float | None = None, itemsize: int = 16,
+) -> tuple[int, int] | None:
+    """Return ``(cert_width, ell)`` for 2D-face Hermitian subspace iteration, or ``None``.
+
+    Requires ``n >= _SUBSPACE_EIGH_MIN_N``, square mesh with divisibility on ``n`` and
+    ``ell``, ``ell < n // 2``, and a modest replicated ``(1, ell, ell)`` Gram/Ritz
+    working set (``ell <= _SUBSPACE_FACE_MAX_ELL`` and ``10x`` eigh+broadcast working
+    set ``<= max(64 MiB, 15% effective room)``).
+    """
+    n, max_w = int(n), int(max_w)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if (n < _SUBSPACE_EIGH_MIN_N or max_w < 1 or max_w > n
+            or max_w * 10 > n or px != py or (n % px) or (n % py)):
+        return None
+    step = math.lcm(px, py)
+    over = max(32, min(max_w // 2, 384))
+    ell = -(-(max_w + over) // step) * step
+    if ell <= max_w or ell >= n // 2 or ell > _SUBSPACE_FACE_MAX_ELL:
+        return None
+    rep_ws = 10 * int(itemsize) * ell * ell
+    eff_room = _resolve_rep_eigh_room(room_bytes, use_live_room=True)
+    if eff_room is not None and rep_ws > max(64 << 20, int(0.15 * eff_room)):
+        return None
+    return int(max_w), int(ell)
+
+
+@lru_cache(maxsize=8)
+def _take_face_slab(mesh, ndim: int):
+    """Extract flat row ``idx`` as ``(1, n, n)`` from a 3D/4D face stack (zero comms)."""
+    from jax import shard_map
+    in_spec = P(*((None,) * (int(ndim) - 2)), "x", "y")
+    out_spec = P(None, "x", "y")
+
+    def _slice(a_loc, idx):
+        a_3d = a_loc.reshape((-1,) + a_loc.shape[-2:])
+        return jax.lax.dynamic_slice_in_dim(a_3d, idx, 1, axis=0)
+
+    return jax.jit(
+        shard_map(_slice, mesh=mesh, in_specs=(in_spec, P()), out_specs=out_spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, out_spec),
+    )
+
+
+@lru_cache(maxsize=32)
+def _stack_face_slabs(mesh, leading: tuple[int, ...]):
+    """Concatenate ``prod(leading)`` ``(1, n, r)`` face slabs into ``(*leading, n, r)`` (zero comms)."""
+    from jax import shard_map
+    k = int(math.prod(leading))
+    in_spec = P(None, "x", "y")
+    out_spec = P(*((None,) * len(leading)), "x", "y")
+
+    def _join(*slabs):
+        return jnp.concatenate(slabs, axis=0).reshape(leading + slabs[0].shape[-2:])
+
+    return jax.jit(
+        shard_map(_join, mesh=mesh, in_specs=(in_spec,) * k, out_specs=out_spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, out_spec),
+    )
+
+
+@lru_cache(maxsize=16)
+def _flatten_face_leading(mesh):
+    """Flatten face-layout ``(B, S, n, n)`` -> ``(B*S, n, n)`` rank-locally (zero comms)."""
+    from jax import shard_map
+    in_spec = P(None, None, "x", "y")
+    out_spec = P(None, "x", "y")
+
+    def _flat(a_loc):
+        return a_loc.reshape((-1,) + a_loc.shape[-2:])
+
+    return jax.jit(
+        shard_map(_flat, mesh=mesh, in_specs=(in_spec,), out_specs=out_spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, out_spec),
+    )
+
+
+@lru_cache(maxsize=32)
+def _unflatten_face_leading(mesh, leading: tuple[int, int]):
+    """Restore face-layout ``(B*S, n, r)`` -> ``(B, S, n, r)`` rank-locally (zero comms)."""
+    from jax import shard_map
+    in_spec = P(None, "x", "y")
+    out_spec = P(None, None, "x", "y")
+    lead = (int(leading[0]), int(leading[1]))
+
+    def _unflat(a_loc):
+        return a_loc.reshape(lead + a_loc.shape[-2:])
+
+    return jax.jit(
+        shard_map(_unflat, mesh=mesh, in_specs=(in_spec,), out_specs=out_spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, out_spec),
+    )
+
+
+@lru_cache(maxsize=32)
+def _leading_subspace_face_kernel(
+    mesh,
+    n: int,
+    width: int,
+    ell: int,
+    rcond: float,
+    multiplet_tol: float,
+    dtype_name: str = "complex128",
+):
+    """Self-certified 2D-face Hermitian subspace iteration for ``(b, n, n)`` at ``P(None, 'x', 'y')``.
+
+    Replaces full ``O(n^3)`` distributed ``cuSOLVERMp``/``ScaLAPACK`` ``eigh`` with
+    SUMMA GEMMs + 2-pass Cholesky-QR (with automatic rank-deficient ``eigh`` fallback)
+    + tiny ``ell x ell`` Rayleigh-Ritz ``checked_local_eigh`` broadcast from rank ``(0,0)``.
+    Supports batched ``b >= 1`` stacks directly with per-row convergence flags,
+    certifying exact Ritz residuals, unit norms, PSD ordering, boundary multiplets, and
+    (whenever Gram fallback drops modes) zero action on the orthogonal complement so
+    multi-scale / ``q = Gamma`` head-body spectra never silently lose modes.
+    """
+    from jax import shard_map
+
+    n, width, ell = int(n), int(width), int(ell)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    m_loc, k_loc = n // px, ell // py
+    rl, cl = ell // px, ell // py
+    dt = jnp.dtype(dtype_name)
+    eps = float(np.finfo(np.float64).eps)
+    tiny = float(np.finfo(np.float64).tiny)
+    tol_val = float(_SUBSPACE_FACE_TOL)
+    tol_herm = float(distrib_la.roundoff_tol(n, dtype=np.dtype(dtype_name)))
+    margin = max(1e-3, 100.0 * float(multiplet_tol))
+    rcond_gate = 0.25 * float(rcond)
+    denom_floor = max(100.0 * eps, float(rcond))
+    comp_tol = max(64.0 * eps, 0.25 * float(rcond) / math.sqrt(float(max(n, 1))))
+    # Flop-breakeven cap on Ritz rounds (3.0x accounts for GEMM vs cuSOLVERMp/ELPA syevd
+    # throughput gap so genuine top-k spectra like infinity_selection never falsely bail out).
+    max_rounds = max(
+        8,
+        min(
+            _SUBSPACE_FACE_MAX_ROUNDS,
+            int(round(3.0 * float(n) / max(1.0, float(ell)) / float(_SUBSPACE_FACE_STRIDE))),
+        ),
+    )
+
+    mm = lambda a, b, **kw: distrib_la.matmul(
+        a, b, mesh=mesh, backend="distributed", batched_route="auto", **kw
+    )
+
+    def _probe_local(a_ref):
+        b = int(a_ref.shape[0])
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        tile_key = jax.random.fold_in(
+            jax.random.fold_in(jax.random.PRNGKey(_SUBSPACE_FACE_SEED), ix), iy
+        )
+        # Real probe cast to dt preserves span(Q) = span(conj(Q)) on real-symmetric TRIM matrices.
+        tile = jax.random.normal(tile_key, (m_loc, k_loc), dtype=jnp.float64).astype(dt)
+        return jnp.broadcast_to(tile[None], (b, m_loc, k_loc))
+
+    def _tile_small(mat_rep):
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        return jax.lax.dynamic_slice(
+            mat_rep, (jnp.int32(0), ix * rl, iy * cl), (mat_rep.shape[0], rl, cl)
+        )
+
+    def _gather_small(mat_face):
+        # Leading axis=0 all_gather avoids XLA layout-conversion temporaries (Rule 5.2B).
+        gx = jax.lax.all_gather(mat_face, "x", axis=0)
+        gxy = jax.lax.all_gather(gx, "y", axis=0)
+        return jnp.transpose(gxy, (2, 1, 3, 0, 4)).reshape((mat_face.shape[0], ell, ell))
+
+    def _col_norms_face(mat_face):
+        sq_loc = jnp.sum(jnp.real(mat_face * jnp.conj(mat_face)), axis=-2)
+        sq_x = ordered_psum(sq_loc, "x")
+        return jnp.sqrt(jax.lax.all_gather(sq_x, "y", axis=sq_x.ndim - 1, tiled=True))
+
+    def _scale_face_cols(v_face, s_rep):
+        iy = jax.lax.axis_index("y")
+        s_loc = jax.lax.dynamic_slice_in_dim(s_rep, iy * k_loc, k_loc, axis=-1)
+        return v_face * s_loc[:, None, :]
+
+    def _face_finite_local(loc):
+        return jax.lax.pmin(
+            jnp.all(jnp.isfinite(loc), axis=(-2, -1)).astype(jnp.int32),
+            ("x", "y"),
+        ).astype(jnp.bool_)
+
+    across = tuple((x * px + y, y * px + x) for x in range(px) for y in range(px))
+
+    def _prepare_face_local(a_loc, sign):
+        # Fuse adjoint ppermute, optional Hermitian projection, finite/Hermiticity checks,
+        # and invalid-row masking into one shard_map so a_h and h_mat never materialize
+        # as separate full-face buffers outside the shard_map (saves 2x full face).
+        ah_loc = jnp.conj(
+            jnp.swapaxes(
+                a_loc if px == 1 else jax.lax.ppermute(a_loc, ("x", "y"), perm=across),
+                -1,
+                -2,
+            )
+        )
+        a_fin = jax.lax.pmin(
+            jnp.all(jnp.isfinite(a_loc), axis=(-2, -1)).astype(jnp.int32), ("x", "y")
+        ).astype(jnp.bool_)
+        a_scale = jax.lax.pmax(jnp.max(jnp.abs(a_loc), axis=(-2, -1)), ("x", "y"))
+        defect = jax.lax.pmax(jnp.max(jnp.abs(a_loc - ah_loc), axis=(-2, -1)), ("x", "y"))
+        h_loc = jnp.where(sign != 0.0, (0.5 * sign) * (a_loc + ah_loc), a_loc)
+        h_fin = jax.lax.pmin(
+            jnp.all(jnp.isfinite(h_loc), axis=(-2, -1)).astype(jnp.int32), ("x", "y")
+        ).astype(jnp.bool_)
+        h_scale = jax.lax.pmax(jnp.max(jnp.abs(h_loc), axis=(-2, -1)), ("x", "y"))
+        fin_ok = a_fin & h_fin & jnp.isfinite(a_scale) & jnp.isfinite(h_scale)
+        herm_ok = (sign != 0.0) | (fin_ok & (defect <= tol_herm * a_scale))
+        is_zero = fin_ok & (h_scale == 0.0)
+        h_work_loc = jnp.where(
+            (fin_ok & herm_ok)[:, None, None], h_loc, jnp.zeros((), h_loc.dtype)
+        )
+        return h_work_loc, fin_ok, herm_ok, is_zero
+
+    def _solve_eigh_r0(g):
+        return _solve_eigh_r0_bcast(g, px, py)
+
+    _init_omega_fn = shard_map(
+        _probe_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
+        out_specs=P(None, "x", "y"), check_vma=False,
+    )
+    _gather_small_fn = shard_map(
+        _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),), out_specs=P(), check_vma=False
+    )
+    _tile_small_fn = shard_map(
+        _tile_small, mesh=mesh, in_specs=(P(),), out_specs=P(None, "x", "y"), check_vma=False
+    )
+    _col_norms_fn = shard_map(
+        _col_norms_face, mesh=mesh, in_specs=(P(None, "x", "y"),), out_specs=P(), check_vma=False
+    )
+    _scale_cols_fn = shard_map(
+        _scale_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
+        out_specs=P(None, "x", "y"), check_vma=False
+    )
+    _face_finite = shard_map(
+        _face_finite_local, mesh=mesh, in_specs=(P(None, "x", "y"),), out_specs=P(), check_vma=False
+    )
+    _prepare_face = shard_map(
+        _prepare_face_local, mesh=mesh,
+        in_specs=(P(None, "x", "y"), P()),
+        out_specs=(P(None, "x", "y"), P(), P(), P()), check_vma=False
+    )
+    _eigh_r0_bcast = shard_map(
+        _solve_eigh_r0, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()), check_vma=False
+    )
+
+    def _agree_bool(flag):
+        return shard_map(
+            lambda c: jax.lax.pmin(c, ("x", "y")),
+            mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
+        )(flag.astype(jnp.int32)).astype(jnp.bool_)
+
+    def _agree_bool_any(flag):
+        return shard_map(
+            lambda c: jax.lax.pmax(c, ("x", "y")),
+            mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
+        )(flag.astype(jnp.int32)).astype(jnp.bool_)
+
+    def _face_cholqr2(cur_y):
+        return distrib_la.face_chol_qr2(cur_y, mesh, fallback_eigh=True, shifted=True)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face, rep))
+    def _run(a, herm_sign):
+        n_b = int(a.shape[0])
+        h_work, fin_ok, herm_ok, is_zero_a = _prepare_face(a, herm_sign)
+
+        def _ritz(x_cur):
+            idx = jnp.arange(ell)[None, :]
+            x_col_norms = _col_norms_fn(x_cur)
+            row_dropped = _agree_bool_any(jnp.any(x_col_norms < 0.5, axis=-1))
+            dropped_any = jnp.any(row_dropped)
+            y_cur = mm(h_work, x_cur)
+            t_rep = _gather_small_fn(mm(x_cur, y_cur, transa="C"))
+            t_rep = 0.5 * (t_rep + jnp.conj(jnp.swapaxes(t_rep, -1, -2)))
+            mu_asc, u_asc = _eigh_r0_bcast(t_rep)
+            mu = mu_asc[:, ::-1]
+            u = u_asc[:, :, ::-1]
+            u_face = _tile_small_fn(u)
+            v_cur = mm(x_cur, u_face)
+            av_cur = mm(y_cur, u_face)
+            res_norm = _col_norms_fn(av_cur - _scale_cols_fn(v_cur, mu))
+            v_col_norms = _col_norms_fn(v_cur)
+            v_norm = jnp.max(jnp.abs(mu), axis=-1, keepdims=True)
+            denom = jnp.maximum(jnp.maximum(jnp.abs(mu), denom_floor * v_norm), tiny)
+            res_col = res_norm / denom
+
+            ref_lam = mu[:, width - 1:width]
+            near_cut = (
+                (idx >= width - 1)
+                & (jnp.abs(mu - ref_lam) <= margin * jnp.maximum(jnp.abs(ref_lam), jnp.abs(mu)))
+            )
+            last_mult = jnp.max(jnp.where(near_cut, idx, width - 1), axis=-1, keepdims=True)
+            guard_end = jnp.minimum(ell - 1, last_mult + 1)
+            req = (idx <= guard_end) & ((mu > rcond_gate * v_norm) | (idx == 0))
+
+            row_res = jnp.max(jnp.where(req, res_col, 0.0), axis=-1)
+            v_unit_ok = jnp.all(
+                jnp.where(req & (v_norm > 0.0), jnp.abs(v_col_norms - 1.0) <= 1e-6, True),
+                axis=-1,
+            )
+            psd_ok = mu[:, -1] >= -1e-8 * v_norm[:, 0]
+            nonzero_ok = (v_norm[:, 0] > 0.0) | is_zero_a
+            finite_ok = (
+                jnp.all(jnp.isfinite(mu), axis=-1)
+                & jnp.all(jnp.isfinite(u), axis=(-2, -1))
+                & jnp.isfinite(row_res)
+                & _face_finite(v_cur)
+            )
+
+            # When Gram-eigh fallback dropped columns (rank < ell OR multi-scale / q=Gamma
+            # head-body spectrum with kappa > 1e6), certify that H acts as zero on the
+            # orthogonal complement (I - V_act V_act^H) for rows that dropped columns.
+            # Zero cost on the CholQR2 fast path (dropped_any == False).
+            def _certify_complement(_):
+                # Regenerate deterministic probe from _SUBSPACE_FACE_SEED instead of keeping
+                # omega live across the entire while_loop (frees 1 full panel every iteration).
+                omega_c = _init_omega_fn(h_work)
+                act_mask = (v_col_norms > 0.5).astype(jnp.float64)
+                v_act = _scale_cols_fn(v_cur, act_mask)
+                z1 = omega_c - mm(v_act, _tile_small_fn(_gather_small_fn(mm(v_act, omega_c, transa="C"))))
+                z_p = z1 - mm(v_act, _tile_small_fn(_gather_small_fn(mm(v_act, z1, transa="C"))))
+                hz = mm(h_work, z_p)
+                z_norms = _col_norms_fn(z_p)
+                hz_norms = _col_norms_fn(hz)
+                live_z = z_norms > 1e-6 * jnp.maximum(jnp.max(z_norms, axis=-1, keepdims=True), tiny)
+                ratio_z = jnp.where(
+                    live_z,
+                    hz_norms / jnp.maximum(z_norms * jnp.maximum(v_norm, tiny), tiny),
+                    0.0,
+                )
+                comp_max = jnp.max(ratio_z, axis=-1)
+                return jnp.isfinite(comp_max) & (comp_max <= comp_tol)
+
+            comp_raw = jax.lax.cond(
+                dropped_any,
+                _certify_complement,
+                lambda _: jnp.ones((n_b,), dtype=jnp.bool_),
+                None,
+            )
+            comp_ok = (~row_dropped) | comp_raw
+            row_ok = (
+                (row_res <= tol_val) & v_unit_ok & psd_ok & nonzero_ok
+                & finite_ok & comp_ok & fin_ok & herm_ok
+            )
+            can_iter = (
+                psd_ok & nonzero_ok & finite_ok & comp_ok
+                & fin_ok & herm_ok & (~is_zero_a)
+            )
+
+            mu_edge = jnp.maximum(mu[:, ell - 1], 0.0)
+            mu_req_min = jnp.min(jnp.where(req, mu, jnp.inf), axis=-1)
+            rho = jnp.where(
+                jnp.isfinite(mu_req_min) & (mu_req_min > 0.0),
+                jnp.minimum(mu_edge / jnp.maximum(mu_req_min, tiny), 1.0),
+                0.0,
+            )
+            return y_cur, mu, v_cur, row_ok, can_iter, row_res, rho
+
+        def _need_more(carry):
+            _, _, _, row_ok, can_iter, row_res, prev_res, rho, it = carry
+            first_go = (it == jnp.int32(0)) & jnp.any(can_iter)
+            rnd = jnp.maximum(jnp.int32(0), it - jnp.int32(1))
+            rem_steps = (
+                jnp.maximum(0, max_rounds - 1 - rnd).astype(jnp.float64)
+                * float(_SUBSPACE_FACE_STRIDE)
+            )
+            obs_ratio = jnp.where(
+                (it >= jnp.int32(2)) & jnp.isfinite(prev_res) & (prev_res > 0.0),
+                jnp.clip(
+                    jnp.power(
+                        jnp.maximum(row_res / jnp.maximum(prev_res, tiny), 1e-30),
+                        1.0 / float(_SUBSPACE_FACE_STRIDE),
+                    ),
+                    0.0,
+                    1.0,
+                ),
+                0.0,
+            )
+            eff_rho = jnp.where(it >= jnp.int32(2), jnp.minimum(rho, obs_ratio), rho)
+            can_reach = (
+                (it < jnp.int32(2))
+                | (
+                    (eff_rho < 0.995)
+                    & (row_res * jnp.power(jnp.maximum(eff_rho, 1e-30), rem_steps) <= 1000.0 * tol_val)
+                )
+            )
+            need_row = (~row_ok) & can_iter & can_reach
+            more_go = (
+                (it > jnp.int32(0))
+                & jnp.any(need_row)
+                & (it < jnp.int32(max_rounds))
+            )
+            return _agree_bool(first_go | more_go)
+
+        def _loop_body(carry):
+            y_or_omega, mu_prev, v_prev, ok_prev, _, row_res_prev, _, _, it = carry
+            is_first = it == jnp.int32(0)
+            n_steps = jnp.where(
+                is_first,
+                jnp.int32(_SUBSPACE_FACE_INIT_STEPS + 1),
+                jnp.int32(_SUBSPACE_FACE_STRIDE),
+            )
+
+            def _power_step(k, cur):
+                cur_in = jax.lax.cond(
+                    k == jnp.int32(0),
+                    lambda x: x,
+                    lambda x: mm(h_work, x),
+                    cur,
+                )
+                return _face_cholqr2(cur_in)
+
+            x_next = jax.lax.fori_loop(jnp.int32(0), n_steps, _power_step, y_or_omega)
+            y_cur, mu_c, v_c, ok_c, can_c, res_c, rho_c = _ritz(x_next)
+            # Freeze already-certified rows in multi-row batches so subsequent rounds
+            # driven by slower rows cannot bounce a converged row above tolerance.
+            keep_prev = (~is_first) & ok_prev
+            mu_out = jnp.where(keep_prev[:, None], mu_prev, mu_c)
+            v_out = jnp.where(keep_prev[:, None, None], v_prev, v_c)
+            ok_out_it = keep_prev | ok_c
+            return y_cur, mu_out, v_out, ok_out_it, can_c, res_c, row_res_prev, rho_c, it + jnp.int32(1)
+
+        init_ok = is_zero_a & fin_ok & herm_ok
+        init_can = (~is_zero_a) & fin_ok & herm_ok
+        init_omega = _init_omega_fn(h_work)
+        init_carry = (
+            init_omega,
+            jnp.zeros((n_b, ell), dtype=jnp.float64),
+            jnp.zeros_like(init_omega),
+            init_ok,
+            init_can,
+            jnp.full((n_b,), jnp.inf, dtype=jnp.float64),
+            jnp.full((n_b,), jnp.inf, dtype=jnp.float64),
+            jnp.zeros((n_b,), dtype=jnp.float64),
+            jnp.int32(0),
+        )
+        _, mu_fin, v_fin, ok_fin, _, _, _, _, _ = jax.lax.while_loop(
+            _need_more, _loop_body, init_carry
+        )
+        ok_out = _agree_bool(
+            ok_fin & _face_finite(v_fin) & jnp.all(jnp.isfinite(mu_fin), axis=-1)
+        )
+        return mu_fin, v_fin, ok_out
+
+    return _run
+
+
+@lru_cache(maxsize=16)
+def _herm_sign_jit(out_sharding=None):
+    """Cached Hermitian projection ``0.5 * sign * (a + a^H)`` preserving input sharding."""
     def _herm_sign_apply(a, sign):
         return (0.5 * sign) * (a + jnp.conj(jnp.swapaxes(a, -1, -2)))
+    if out_sharding is not None:
+        return jax.jit(_herm_sign_apply, out_shardings=out_sharding)
     return jax.jit(_herm_sign_apply)
 
 
@@ -614,7 +1161,7 @@ def leading_response_directions(matrix, width, **kwargs):
                 elif isinstance(mat, jax.core.Tracer):
                     mat = (0.5 * herm_sign) * (mat + jnp.conj(jnp.swapaxes(mat, -1, -2)))
                 else:
-                    mat = _herm_sign_jit()(mat, np.float64(herm_sign))
+                    mat = _herm_sign_jit(getattr(mat, "sharding", None))(mat, np.float64(herm_sign))
             if is_face_stack(mat):
                 return distrib_la.leading_eigenvectors(
                     mat, sub_w, rcond=rcond, real_rows=None, **fb_kwargs)
@@ -638,11 +1185,214 @@ def leading_response_directions(matrix, width, **kwargs):
     if (isinstance(matrix, jax.core.Tracer)
             or eigh_plan is None or column_extent is None
             or matrix.ndim not in (3, 4)
-            or matrix.shape[-2] != matrix.shape[-1]
-            or is_face_stack(matrix)):
+            or matrix.shape[-2] != matrix.shape[-1]):
         return fallback()
     mesh = eigh_plan.mesh
     sharding = getattr(matrix, "sharding", None)
+    if is_face_stack(matrix):
+        face_spec = P(*((None,) * (matrix.ndim - 2)), "x", "y")
+        if (matrix.dtype not in (jnp.complex128, jnp.float64)
+                or not isinstance(sharding, NamedSharding)
+                or not sharding.is_equivalent_to(NamedSharding(mesh, face_spec), matrix.ndim)):
+            return fallback()
+        real_rows_f = kwargs.get("real_rows")
+        if real_rows_f is not None:
+            real_f = int(real_rows_f)
+            if real_f <= 0:
+                return fallback()
+            if real_f < int(matrix.shape[0]):
+                def _run_face_real(sub_m):
+                    if isinstance(width, (tuple, list, np.ndarray)):
+                        w_arr = np.asarray(width)
+                        if w_arr.ndim == 1 and matrix.ndim == 4 and w_arr.size == int(matrix.shape[0]) * int(matrix.shape[1]):
+                            sub_w = w_arr.reshape(matrix.shape[:2])[:real_f]
+                        else:
+                            sub_w = w_arr[:real_f]
+                    else:
+                        sub_w = width
+                    sub_kw = dict(kwargs)
+                    sub_kw["real_rows"] = None
+                    sub_kw["herm_sign"] = herm_sign
+                    if herm_fallback is not None:
+                        sub_kw["_herm_fallback"] = herm_fallback
+                    if min_extent is not None:
+                        sub_kw["min_extent"] = min_extent
+                    return leading_response_directions(sub_m, sub_w, **sub_kw)
+                return _slice_and_pad_face_real(matrix, real_f, _run_face_real, mesh=mesh)
+        n = int(matrix.shape[-1])
+        leading = tuple(int(d) for d in matrix.shape[:-2])
+        n_flat = int(np.prod(leading))
+        if isinstance(width, (tuple, list, np.ndarray)):
+            widths_flat = tuple(int(v) for v in np.asarray(width).reshape(-1))
+            if len(widths_flat) != n_flat or any(v < 1 or v > n for v in widths_flat):
+                return fallback()
+            max_w = max(widths_flat)
+        else:
+            w_int = int(width)
+            if not 1 <= w_int <= n:
+                return fallback()
+            widths_flat = (w_int,) * n_flat
+            max_w = w_int
+        multiplet_tol = float(kwargs.get("multiplet_tol", 1e-6))
+        if not math.isfinite(multiplet_tol) or multiplet_tol < 0.0:
+            return fallback()
+        itemsize = int(jnp.dtype(matrix.dtype).itemsize)
+        _plan_bud = getattr(eigh_plan, "budget_bytes", None)
+        _eff_room = _resolve_rep_eigh_room(_plan_bud, use_live_room=True)
+        bucket = _subspace_face_bucket(
+            mesh, n, max_w, room_bytes=_eff_room, itemsize=itemsize,
+        )
+        if bucket is None:
+            return fallback()
+        cert_w, ell = bucket
+        _sr_parallel = False
+        if (n_flat >= 2
+                and n < _SUBSPACE_FACE_BATCH_MIN_N
+                and (
+                    _plan_bud is not None
+                    or getattr(eigh_plan, "batched_route", None) == distrib_la.ROUTE_BATCH_RESHARD
+                )
+                and callable(getattr(eigh_plan, "stack_route", None))):
+            try:
+                sr = eigh_plan.stack_route((n_flat, n, n), matrix.dtype, traced=False)
+            except (AttributeError, TypeError, ValueError):
+                sr = None
+            _sr_parallel = bool(
+                sr is not None and sr.route == distrib_la.ROUTE_BATCH_RESHARD and int(sr.rounds) < n_flat
+            )
+        # Small multi-matrix stacks where ROUTE_BATCH_RESHARD runs local eigh in parallel
+        # across GPUs use that route; large face matrices (N >= 4096) saturate GPU SMs/CUs
+        # at b = 1, so always walk one (1, n, n) slab at a time (1x HBM, zero batch cliffs).
+        if _sr_parallel:
+            return fallback()
+        rep_sh = NamedSharding(mesh, P())
+        herm_dev = device_put_process_local_cached(np.float64(herm_sign), rep_sh)
+        dt_name = str(np.dtype(matrix.dtype))
+        kernel = _leading_subspace_face_kernel(
+            mesh, n, cert_w, ell, float(rcond), multiplet_tol, dt_name
+        )
+        v_rows: list = []
+        lam_rows: list[np.ndarray] = []
+        counts: list[int] = []
+        sel_rows: list = []
+
+        def _cleanup_face_temps():
+            for arr in v_rows:
+                if arr is not None and isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+            v_rows.clear()
+            for arr in sel_rows:
+                if arr is not None and isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+            sel_rows.clear()
+
+        def _solve_face_fallback_row(slab_1q, w_i):
+            fb_kw = dict(kwargs)
+            fb_kw.pop("real_rows", None)
+            if min_extent is not None and fb_kw.get("column_extent") is not None:
+                orig_ce = fb_kw["column_extent"]
+                fb_kw["column_extent"] = lambda w: max(int(orig_ce(w)), int(min_extent))
+            mat_fb = slab_1q
+            if herm_sign != 0.0:
+                if herm_fallback is not None:
+                    mat_fb = herm_fallback(mat_fb)
+                else:
+                    mat_fb = _herm_sign_jit(getattr(mat_fb, "sharding", None))(
+                        mat_fb, herm_dev
+                    )
+            try:
+                return distrib_la.leading_eigenvectors(
+                    mat_fb, int(w_i), rcond=rcond, real_rows=None, **fb_kw
+                )
+            finally:
+                if mat_fb is not slab_1q and isinstance(mat_fb, jax.Array) and not mat_fb.is_deleted():
+                    mat_fb.delete()
+
+        def _pack_face_spectra(rows_spec, rows_cnt):
+            if matrix.ndim == 4:
+                s0, s1 = leading
+                return tuple(
+                    tuple(np.array(rows_spec[i * s1 + j][:rows_cnt[i * s1 + j]], dtype=np.float64, copy=True)
+                          for j in range(s1))
+                    for i in range(s0)
+                )
+            return tuple(
+                np.array(rows_spec[i][:rows_cnt[i]], dtype=np.float64, copy=True)
+                for i in range(n_flat)
+            )
+
+        slicer = None if (matrix.ndim == 3 and n_flat == 1) else _take_face_slab(mesh, matrix.ndim)
+        row_is_fb = []
+        try:
+            for i in range(n_flat):
+                slab_i = matrix if slicer is None else slicer(matrix, device_index(mesh, i))
+                need_row_fb = False
+                try:
+                    mu_i, v_i, ok_i = kernel(slab_i, herm_dev)
+                    mu_h, ok_h = jax.device_get((mu_i, ok_i))
+                    row = np.asarray(mu_h, dtype=np.float64).reshape(-1)
+                    if not bool(np.asarray(ok_h).reshape(-1)[0]) or not np.all(np.isfinite(row)):
+                        need_row_fb = True
+                    else:
+                        scale = float(np.max(np.abs(row)))
+                        above = int(np.count_nonzero(row > rcond * scale)) if scale > 0.0 else 0
+                        c = min(widths_flat[i], above)
+                        c = _close_hermitian_cut(row, c, multiplet_tol)
+                        if c >= ell:
+                            need_row_fb = True
+                    if need_row_fb:
+                        if isinstance(v_i, jax.Array) and not v_i.is_deleted():
+                            v_i.delete()
+                        if n_flat == 1:
+                            _cleanup_face_temps()
+                            return fallback()
+                        # Per-row fallback: keep all already-converged slabs intact!
+                        q_fb, s_fb = _solve_face_fallback_row(slab_i, widths_flat[i])
+                        row_fb = np.asarray(s_fb[0], dtype=np.float64)
+                        v_rows.append(q_fb)
+                        lam_rows.append(row_fb)
+                        counts.append(int(row_fb.size))
+                        row_is_fb.append(True)
+                    else:
+                        v_rows.append(v_i)
+                        lam_rows.append(row)
+                        counts.append(int(c))
+                        row_is_fb.append(False)
+                finally:
+                    if slab_i is not matrix and isinstance(slab_i, jax.Array) and not slab_i.is_deleted():
+                        slab_i.delete()
+
+            largest = max(counts) if counts else 0
+            extent = int(column_extent(largest))
+            if min_extent is not None:
+                extent = max(extent, int(min_extent))
+            if extent < largest or extent < 1 or extent % int(mesh.shape["y"]):
+                _cleanup_face_temps()
+                return fallback()
+
+            from common.collectives import device_put_process_local
+            selector = _rsvd_select_face_columns(mesh, extent)
+            for i in range(n_flat):
+                v_i = v_rows[i]
+                v_rows[i] = None
+                if row_is_fb[i] and int(v_i.shape[-1]) == extent:
+                    sel_rows.append(v_i)
+                else:
+                    c_dev = device_put_process_local(np.asarray([counts[i]], dtype=np.int64), rep_sh)
+                    sel_rows.append(selector(v_i, c_dev))
+                    if isinstance(v_i, jax.Array) and not v_i.is_deleted():
+                        v_i.delete()
+            if matrix.ndim == 3 and n_flat == 1:
+                q_out = sel_rows.pop()
+            else:
+                q_out = _stack_face_slabs(mesh, leading)(*sel_rows)
+                _cleanup_face_temps()
+        except BaseException:
+            _cleanup_face_temps()
+            raise
+
+        return q_out, _pack_face_spectra(lam_rows, counts)
+
     batch_sharding = NamedSharding(mesh, P(("x", "y"), *((None,) * (matrix.ndim - 1))))
     if not (isinstance(sharding, NamedSharding)
             and sharding.is_equivalent_to(batch_sharding, matrix.ndim)):
@@ -863,28 +1613,52 @@ def _rsvd_max_extra(n: int, ell: int) -> int:
     ))
 
 
+def _rsvd_cert_floor_for_tau(tau: float | None) -> float:
+    """Residual certification floor ``0.5 * tau`` clamped to ``[1e-12, 0.25]``."""
+    if tau is None:
+        return 1e-4
+    t = float(tau)
+    if not math.isfinite(t):
+        return 1e-4
+    return float(min(0.25, max(1e-12, 0.5 * t)))
+
+
 def _rsvd_certify_residuals(
-    s_cur, res_col, *, n: int, ell: int, k_cert: int, live=None, roundoff_floor: float = 0.0,
+    s_cur,
+    res_col,
+    *,
+    n: int,
+    ell: int,
+    k_cert: int,
+    live=None,
+    roundoff_floor: float = 0.0,
+    cert_floor: float = 1e-4,
 ):
     """Per-row rSVD right-singular residual certification for Takagi closure.
 
-    Certifies ``||W^H u_j - s_j v_j||_2 <= 1e-13 * max(s_j, 1e-5 * s_max) + roundoff_floor * s_max``
-    across the kept cap, any boundary multiplet, and the guard column so complex-symmetric
-    conjugate-port closure (``span(W V) = span(conj(V))``) survives reduction.
+    Certifies ``||W^H u_j - s_j v_j||_2 <= 1e-13 * max(s_j, s_floor) + roundoff_floor * s_max``
+    across every mode above ``cert_floor * s_max`` (plus ``idx == 0``) AND one explicit
+    guard column past the last mode above ``cert_floor * s_max`` (capped at ``guard_end``
+    covering the cap, boundary multiplet, and Takagi closure guard).
     Returns ``(ok, worst_ratio, rho)``.
     """
     del n
     tiny = float(np.finfo(np.float64).tiny)
-    idx = jnp.arange(ell)[None, :]
+    cf = jnp.asarray(cert_floor, dtype=jnp.float64)
+    idx = jnp.arange(ell, dtype=jnp.int32)[None, :]
+    kc_idx = jnp.clip(jnp.asarray(k_cert, dtype=jnp.int32) - jnp.int32(1), jnp.int32(0), jnp.int32(ell - 1))
     s_max = jnp.max(s_cur, axis=-1, keepdims=True)
-    ref_s = s_cur[:, k_cert - 1:k_cert]
-    near_cut = (idx >= k_cert - 1) & (
+    ref_s = jax.lax.dynamic_index_in_dim(s_cur, kc_idx, axis=-1, keepdims=True)
+    near_cut = (idx >= kc_idx) & (
         jnp.abs(s_cur - ref_s) <= 1e-3 * jnp.maximum(ref_s, s_cur)
     )
-    last_mult = jnp.max(jnp.where(near_cut, idx, k_cert - 1), axis=-1, keepdims=True)
-    guard_end = jnp.minimum(ell - 1, last_mult + 1)
-    req = (idx <= guard_end) & ((s_cur > 1e-4 * s_max) | (idx == 0))
-    s_floor = jnp.maximum(1e-5 * s_max, tiny)
+    last_mult = jnp.max(jnp.where(near_cut, idx, kc_idx), axis=-1, keepdims=True)
+    guard_end = jnp.minimum(jnp.int32(ell - 1), last_mult + jnp.int32(1))
+    above_cf = (idx <= guard_end) & ((s_cur > cf * s_max) | (idx == jnp.int32(0)))
+    last_cf = jnp.max(jnp.where(above_cf, idx, jnp.int32(0)), axis=-1, keepdims=True)
+    cf_guard = jnp.minimum(guard_end, last_cf + jnp.int32(1))
+    req = (idx <= guard_end) & (above_cf | (idx == cf_guard))
+    s_floor = jnp.maximum(jnp.minimum(1e-5, 0.1 * cf) * s_max, tiny)
     tol_col = jnp.maximum(
         _RSVD_RESIDUAL_TOL * jnp.maximum(s_cur, s_floor) + float(roundoff_floor) * s_max,
         tiny,
@@ -894,10 +1668,13 @@ def _rsvd_certify_residuals(
     if live is not None:
         ok = (~live) | ok
     s_edge = s_cur[:, ell - 1]
+    bad_req = req & (~(res_col <= tol_col))
+    s_bad_min = jnp.min(jnp.where(bad_req, s_cur, jnp.inf), axis=-1)
     s_req_min = jnp.min(jnp.where(req, s_cur, jnp.inf), axis=-1)
+    s_rate_min = jnp.where(jnp.isfinite(s_bad_min), s_bad_min, s_req_min)
     rho = jnp.where(
-        jnp.isfinite(s_req_min) & (s_req_min > 0.0),
-        jnp.minimum((s_edge / jnp.maximum(s_req_min, tiny)) ** 2, 1.0),
+        jnp.isfinite(s_rate_min) & (s_rate_min > 0.0),
+        jnp.minimum((s_edge / jnp.maximum(s_rate_min, tiny)) ** 2, 1.0),
         0.0,
     )
     return ok, worst_ratio, rho
@@ -924,24 +1701,165 @@ def _guard_dilation_zero_rows(dil, r_u):
     return dil.at[:, idx, idx].set(jnp.where(dead, sent, 0.0).astype(dil.dtype))
 
 
-def _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra: int, step_deg: int | None = None):
+def _rsvd_need_more(
+    ok,
+    worst_ratio,
+    rho,
+    rnd,
+    max_extra: int,
+    step_deg: int | None = None,
+    *,
+    krylov: bool = True,
+):
     """True when another Krylov/subspace round can plausibly certify at least one unconverged row."""
     rem_rounds = jnp.maximum(0, max_extra - rnd).astype(jnp.float64)
     rho_c = jnp.clip(rho, 1e-30, 1.0)
-    # Chebyshev contraction per Krylov degree in W^H W: (1 - sqrt(1 - rho)) / sqrt(rho).
-    cheb_step = (1.0 - jnp.sqrt(jnp.maximum(0.0, 1.0 - rho_c))) / jnp.sqrt(rho_c)
-    deg = float(2 * _RSVD_EXTRA_CHUNK - 1) if step_deg is None else float(max(1, int(step_deg)))
-    rem_deg = rem_rounds * deg
+    if krylov:
+        # Chebyshev contraction per Krylov degree in W^H W: (1 - sqrt(1 - rho)) / sqrt(rho).
+        cheb_step = (1.0 - jnp.sqrt(jnp.maximum(0.0, 1.0 - rho_c))) / jnp.sqrt(rho_c)
+        deg = float(2 * _RSVD_EXTRA_CHUNK - 1) if step_deg is None else float(max(1, int(step_deg)))
+        contraction = jnp.power(jnp.maximum(cheb_step, 1e-30), rem_rounds * deg)
+    else:
+        # Plain power iteration contracts by rho per W^H W step (_RSVD_EXTRA_CHUNK steps/round).
+        steps = float(_RSVD_EXTRA_CHUNK) if step_deg is None else float(max(1, int(step_deg)))
+        contraction = jnp.power(jnp.maximum(rho, 1e-30), rem_rounds * steps)
     can_reach = (~ok) & (rho < 0.99) & (
         jnp.isfinite(worst_ratio)
-        & (worst_ratio * jnp.power(jnp.maximum(cheb_step, 1e-30), rem_deg) <= 100.0)
+        & (worst_ratio * contraction <= 100.0)
     )
     return jnp.any(can_reach) & (rnd < max_extra)
 
 
-@lru_cache(maxsize=32)
+class _BoundRsvdKernel:
+    """Thin per-``(k_cert, cert_floor)`` wrapper binding traced scalars onto one shared core JIT."""
+
+    __slots__ = ("_core", "_mesh", "_rep", "_k_cert_np", "_cert_floor_np", "__weakref__")
+
+    def __init__(self, core, mesh, k_cert: int, cert_floor: float):
+        self._core = core
+        self._mesh = mesh
+        self._rep = NamedSharding(mesh, P())
+        self._k_cert_np = np.int32(int(k_cert))
+        self._cert_floor_np = np.float64(float(cert_floor))
+
+    def _bound_scalars(self):
+        return (
+            device_put_process_local_cached(self._k_cert_np, self._rep),
+            device_put_process_local_cached(self._cert_floor_np, self._rep),
+        )
+
+    def __call__(self, *args):
+        return self._core(*args, *self._bound_scalars())
+
+    def lower(self, *args):
+        kc_spec = jax.ShapeDtypeStruct((), jnp.int32, sharding=self._rep)
+        cf_spec = jax.ShapeDtypeStruct((), jnp.float64, sharding=self._rep)
+        return self._core.lower(*args, kc_spec, cf_spec)
+
+    def __getattr__(self, name: str):
+        if name == "_get_fallback_kernel":
+            fb_getter = getattr(self._core, "_get_fallback_kernel", None)
+            if fb_getter is None:
+                raise AttributeError(name)
+
+            def _get_bound_fallback():
+                fb_core = fb_getter()
+
+                def _fb_bound(w, s_all, v_cur, skip_all):
+                    return fb_core(w, s_all, v_cur, skip_all, *self._bound_scalars())
+
+                return _fb_bound
+
+            return _get_bound_fallback
+        return getattr(self._core, name)
+
+
+def _rsvd_kernel_cache(maxsize: int = 32):
+    """Normalize ``(mesh, n, ell, n_power, k_cert, cert_floor)``: distinct bound wrappers share ONE core JIT keyed on ``(mesh, n, ell, n_power)``."""
+    def _decorate(fn):
+        core_cached = lru_cache(maxsize=maxsize)(fn)
+
+        @lru_cache(maxsize=maxsize * 4)
+        def _bound_cached(
+            mesh,
+            n: int,
+            ell: int,
+            n_power: int,
+            k_cert: int,
+            cert_floor: float,
+        ):
+            core = core_cached(mesh, n, ell, n_power)
+            return _BoundRsvdKernel(core, mesh, k_cert, cert_floor)
+
+        @wraps(fn)
+        def _wrapped(
+            mesh,
+            n: int,
+            ell: int,
+            n_power: int = _RSVD_POWER_STEPS,
+            k_cert: int | None = None,
+            cert_floor: float = 1e-4,
+        ):
+            ell_i = int(ell)
+            kc = _rsvd_cert_width(ell_i) if k_cert is None else max(1, min(int(k_cert), ell_i - 1))
+            return _bound_cached(mesh, int(n), ell_i, int(n_power), kc, float(cert_floor))
+
+        def _cache_clear():
+            _bound_cached.cache_clear()
+            core_cached.cache_clear()
+
+        _wrapped.cache_clear = _cache_clear
+        _wrapped.cache_info = _bound_cached.cache_info
+        _wrapped._core_cache_info = core_cached.cache_info
+        return _wrapped
+
+    return _decorate
+
+
+def _rsvd_batch_dilate_local(
+    w_eff, wh_eff, v_cand, row_mask, ell: int, eye2, sqrt2, *,
+    n: int, k_cert: int, roundoff_floor: float, cert_floor: float,
+):
+    """Rank-local Jordan-Wielandt dilation with residual certification on a refined subspace."""
+    local_b = int(w_eff.shape[0])
+    q_u, r_u = distrib_la.batched_chol_qr2(jnp.matmul(w_eff, v_cand), return_r=True)
+    dil = jnp.zeros((local_b, 2 * ell, 2 * ell), dtype=jnp.complex128)
+    dil = dil.at[:, :ell, ell:].set(r_u)
+    dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))
+    dil = _guard_dilation_zero_rows(dil, r_u)
+    dil = jnp.where(row_mask[:, None, None], dil, eye2[None])
+    w_d, evec_d = distrib_la.checked_local_eigh(dil)
+    w_d_top = w_d[:, ::-1][:, :ell]
+    pos_mode = w_d_top > 0.0
+    s_cur = jnp.where(row_mask[:, None] & pos_mode, w_d_top, 0.0)
+    top_d = jnp.where(pos_mode[:, None, :], sqrt2 * evec_d[:, :, ::-1][:, :, :ell], 0.0)
+    u_rot = jnp.matmul(q_u, top_d[:, :ell, :])
+    wh_u = jnp.matmul(wh_eff, u_rot)
+    v_rot = jnp.matmul(v_cand, top_d[:, ell:, :])
+    res_col = jnp.linalg.norm(wh_u - v_rot * s_cur[:, None, :], axis=-2)
+    ok_res, _, _ = _rsvd_certify_residuals(
+        s_cur, res_col, n=n, ell=ell, k_cert=k_cert, live=row_mask,
+        roundoff_floor=roundoff_floor, cert_floor=cert_floor,
+    )
+    eigh_fin = (
+        jnp.all(jnp.isfinite(w_d), axis=-1)
+        & jnp.all(jnp.isfinite(evec_d), axis=(-2, -1))
+        & jnp.all(jnp.isfinite(s_cur), axis=-1)
+        & jnp.all(jnp.isfinite(v_rot), axis=(-2, -1))
+    )
+    ok_fb = ok_res & ((~row_mask) | eigh_fin)
+    s_cur = jnp.where(row_mask[:, None], jnp.where(ok_fb[:, None], s_cur, jnp.nan), 0.0)
+    return s_cur, v_rot, ok_fb
+
+
+@_rsvd_kernel_cache(maxsize=32)
 def _rsvd_batch_kernel_impl(
-    mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS, k_cert: int | None = None,
+    mesh,
+    n: int,
+    ell: int,
+    n_power: int = _RSVD_POWER_STEPS,
+    k_cert: int | None = None,
+    cert_floor: float = 1e-4,
 ):
     """Self-certified rank-local block Arnoldi-Krylov iteration for batch-layout W ``[B, n, n]``.
 
@@ -950,9 +1868,10 @@ def _rsvd_batch_kernel_impl(
     ``(q*ell x q*ell)`` Ritz subspace, applies a 1-step QR polish to eliminate
     ``O(eps * kappa^2)`` Gram squaring, and extracts/certifies the ``ell``
     singular triplets via a ``(2*ell x 2*ell)`` Jordan-Wielandt Hermitian dilation
-    (zero ``gesvd``).  Chebyshev-optimal convergence certifies slowly decaying
-    metallic spectra (``s_k ~ k^{-1/2}``) without hitting the serial ``lax.map``
-    exact fallback, while flat spectra (``rho >= 0.99``) bail cleanly on round 0.
+    (zero ``gesvd`` and zero inlined ``n x n`` fallback ``eigh`` in the main HLO).
+    Uncertified or non-finite live rows return ``NaN`` in ``s_all`` so the Python
+    caller falls back cleanly (or invokes the lazy per-row fallback kernel for
+    partially-converged mixed batches).
     """
     from jax import shard_map
     py = int(mesh.shape["y"])
@@ -960,16 +1879,16 @@ def _rsvd_batch_kernel_impl(
     rep = NamedSharding(mesh, P())
     out_v = NamedSharding(mesh, batch)
     q_max = max(2, int(n_power) - 2)
-    # Keep Krylov Ritz Gram m = q_blocks * ell strictly below n (<= 3n/4, or 2*ell)
-    # so eigh(gram) stays much cheaper than dense n x n eigh while converging in <= 4 rounds.
+    # Cap Krylov depth at 3 blocks (preserves <1e-13 contraction at metallic rho=0.70
+    # while trimming Krylov HBM/FLOPs vs 4 blocks).
+    del k_cert, cert_floor
     q_fit = max(2 if 2 * int(ell) < int(n) else 1, (3 * int(n)) // (4 * max(1, int(ell))))
-    q_blocks = min(q_max, q_fit, max(1, int(n) // max(1, int(ell))))
-    k_cert = _rsvd_cert_width(ell) if k_cert is None else max(1, min(int(k_cert), int(ell) - 1))
+    q_blocks = min(3, q_max, q_fit, max(1, int(n) // max(1, int(ell))))
     krylov_step_deg = 2 * q_blocks + 1
     max_extra = _rsvd_max_extra(n, ell)
     roundoff_floor = max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps)
 
-    def _local(w_loc, real_rows):
+    def _local(w_loc, real_rows, k_cert_d, cert_floor_d):
         local_b = int(w_loc.shape[0])
         r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
         live = (r * local_b + jnp.arange(local_b)) < real_rows
@@ -1053,8 +1972,10 @@ def _rsvd_batch_kernel_impl(
             dil = _guard_dilation_zero_rows(dil, r_u)
             dil = jnp.where(row_mask[:, None, None], dil, eye2[None])
             w_d, evec_d = distrib_la.checked_local_eigh(dil)
-            s_cur = jnp.where(row_mask[:, None], jnp.maximum(w_d[:, ::-1][:, :ell], 0.0), 0.0)
-            top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
+            w_d_top = w_d[:, ::-1][:, :ell]
+            pos_mode = w_d_top > 0.0
+            s_cur = jnp.where(row_mask[:, None] & pos_mode, w_d_top, 0.0)
+            top_d = jnp.where(pos_mode[:, None, :], sqrt2 * evec_d[:, :, ::-1][:, :, :ell], 0.0)
             # Multiply W^H @ (Q_u @ top_u) rather than (W^H @ Q_u) @ top_u to avoid
             # O(s_0) -> O(s_j) cancellation on small singular modes; span(wh_u) ==
             # span(W^H Q_u) since top_u is unitary, so wh_u still gives a free step.
@@ -1063,8 +1984,8 @@ def _rsvd_batch_kernel_impl(
             v_rot = jnp.matmul(v_cur, top_d[:, ell:, :])
             res_col = jnp.linalg.norm(wh_u - v_rot * s_cur[:, None, :], axis=-2)
             ok, worst_ratio, rho = _rsvd_certify_residuals(
-                s_cur, res_col, n=n, ell=ell, k_cert=k_cert, live=row_mask,
-                roundoff_floor=roundoff_floor,
+                s_cur, res_col, n=n, ell=ell, k_cert=k_cert_d, live=row_mask,
+                roundoff_floor=roundoff_floor, cert_floor=cert_floor_d,
             )
             eigh_fin = (
                 jnp.all(jnp.isfinite(w_d), axis=-1)
@@ -1076,84 +1997,26 @@ def _rsvd_batch_kernel_impl(
             ok = ok & ((~row_mask) | eigh_fin)
             return wh_u, s_cur, v_rot, ok, worst_ratio, rho
 
-        # Single unified while_loop owning initial Krylov (phase 0), extra Krylov
-        # rounds (phase 1), and exact fallback refinement (phase 2) so _krylov_round
-        # and _extract_and_certify are traced ONCE in HLO instead of 2-3x.
-        # Phase transitions are strictly bounded (at most 1 + max_extra + 1 steps).
+        # Single Krylov-only while_loop (1 initial + up to max_extra rounds).
+        # Unconverged rows signal NaN to Python instead of inlining n x n eigh in HLO.
         def _loop_cond(carry):
-            _, _, _, _, _, _, _, phase = carry
-            return phase < jnp.int32(3)
+            _, _, _, ok_cur, ratio_cur, rho_cur, it = carry
+            rnd = jnp.maximum(jnp.int32(0), it - jnp.int32(1))
+            return (it == jnp.int32(0)) | _rsvd_need_more(
+                ok_cur, ratio_cur, rho_cur, rnd, max_extra, step_deg=krylov_step_deg
+            )
 
         def _loop_body(carry):
-            wh_or_v, s_cur, v_cur, ok_cur, ratio_cur, rho_cur, rnd, phase = carry
-            is_krylov = phase < jnp.int32(2)
-            bail_flat_cur = (~ok_cur) & live & (rho_cur >= 0.99)
-            skip_cur = ok_cur | (~live) | bail_flat_cur
-
-            def _do_krylov(_):
-                v_seed = jax.lax.cond(
-                    phase == jnp.int32(0),
-                    lambda x: x,
-                    lambda x: distrib_la.batched_chol_qr2(x, return_r=False),
-                    wh_or_v,
-                )
-                return _krylov_round(v_seed), jnp.ones((local_b,), dtype=jnp.bool_)
-
-            def _do_fallback(_):
-                def _one_row(args):
-                    w_i, wh_i, skip_i = args
-
-                    def _keep(_):
-                        return jnp.zeros((n, ell), dtype=jnp.complex128), jnp.bool_(True)
-
-                    def _solve(_):
-                        gram = jnp.matmul(wh_i, w_i)
-                        gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
-                        lam_fb, evec_fb = distrib_la.checked_local_eigh(gram[None])
-                        gram_fin = (
-                            jnp.all(jnp.isfinite(lam_fb))
-                            & jnp.all(jnp.isfinite(evec_fb))
-                        )
-                        v_fb0 = evec_fb[0, :, ::-1][:, :ell]
-                        # Refine W^H W eigenvectors via one subspace step before the shared
-                        # Jordan-Wielandt dilation so condition-number squaring O(eps * kappa^2)
-                        # drops back to O(eps * kappa) and Takagi conjugate-port closure holds.
-                        u_ref = distrib_la.batched_chol_qr2(
-                            jnp.matmul(w_i, v_fb0)[None], return_r=False
-                        )[0]
-                        v_ref = distrib_la.batched_chol_qr2(
-                            jnp.matmul(wh_i, u_ref)[None], return_r=False
-                        )[0]
-                        ref_fin = gram_fin & jnp.all(jnp.isfinite(v_ref))
-                        return jnp.where(ref_fin, v_ref, jnp.zeros_like(v_ref)), ref_fin
-
-                    return jax.lax.cond(skip_i, _keep, _solve, None)
-
-                return jax.lax.map(_one_row, (w, wh, skip_cur))
-
-            v_cand, pre_fin = jax.lax.cond(is_krylov, _do_krylov, _do_fallback, None)
-            row_mask = jnp.where(is_krylov, live, (~skip_cur) & pre_fin)
-            wh_qc, s_c, v_r, ok_c, ratio_c, rho_c = _extract_and_certify(v_cand, row_mask)
-
-            s_fb_merged = jnp.where(skip_cur[:, None], s_cur, jnp.where(pre_fin[:, None], s_c, jnp.nan))
-            v_fb_merged = jnp.where(skip_cur[:, None, None], v_cur, v_r)
-            s_next = jnp.where(is_krylov, s_c, s_fb_merged)
-            v_next = jnp.where(is_krylov, v_r, v_fb_merged)
-            ok = jnp.where(is_krylov, ok_c, ok_cur)
-            worst_ratio = jnp.where(is_krylov, ratio_c, ratio_cur)
-            rho = jnp.where(is_krylov, rho_c, rho_cur)
-            rnd_next = jnp.where(phase == jnp.int32(1), rnd + jnp.int32(1), rnd)
-            need_more = _rsvd_need_more(
-                ok, worst_ratio, rho, rnd_next, max_extra, step_deg=krylov_step_deg
+            wh_or_v, _, _, _, _, _, it = carry
+            v_seed = jax.lax.cond(
+                it == jnp.int32(0),
+                lambda x: x,
+                lambda x: distrib_la.batched_chol_qr2(x, return_r=False),
+                wh_or_v,
             )
-            bail_flat_next = (~ok) & live & (rho >= 0.99)
-            skip_next = ok | (~live) | bail_flat_next
-            need_fb = (~need_more) & (~jnp.all(skip_next))
-            krylov_next_phase = jnp.where(
-                need_more, jnp.int32(1), jnp.where(need_fb, jnp.int32(2), jnp.int32(3))
-            )
-            phase_next = jnp.where(is_krylov, krylov_next_phase, jnp.int32(3))
-            return wh_qc, s_next, v_next, ok, worst_ratio, rho, rnd_next, phase_next
+            v_cand = _krylov_round(v_seed)
+            wh_qc, s_c, v_r, ok_c, ratio_c, rho_c = _extract_and_certify(v_cand, live)
+            return wh_qc, s_c, v_r, ok_c, ratio_c, rho_c, it + jnp.int32(1)
 
         init_carry = (
             v_init,
@@ -1163,26 +2026,94 @@ def _rsvd_batch_kernel_impl(
             jnp.zeros((local_b,), dtype=jnp.float64),
             jnp.zeros((local_b,), dtype=jnp.float64),
             jnp.int32(0),
-            jnp.int32(0),
         )
-        _, s_loc, v_loc, ok_fin, _, rho_fin, _, _ = jax.lax.while_loop(
+        _, s_loc, v_loc, ok_fin, _, _, _ = jax.lax.while_loop(
             _loop_cond, _loop_body, init_carry
         )
 
-        # Flat spectra near ell (rho >= 0.99) can cross ell with a boundary multiplet
-        # and would trigger a second full eigh in _randomized_right_singular_vectors;
-        # bail out directly to NaN so fallback() runs exact eigh at most once.
-        bail_flat = (~ok_fin) & live & (rho_fin >= 0.99)
-        s_loc = jnp.where(bail_flat[:, None], jnp.nan, s_loc)
+        # Signal uncertified or non-finite live rows via NaN so Python handles fallback
+        # cleanly without inlining full n x n eigh into the main Krylov HLO.
         v_fin = jnp.all(jnp.isfinite(v_loc), axis=(-2, -1))
-        s_loc = jnp.where(live[:, None], jnp.where(v_fin[:, None], s_loc, jnp.nan), 0.0)
+        s_loc = jnp.where(live[:, None], jnp.where(ok_fin[:, None] & v_fin[:, None], s_loc, jnp.nan), 0.0)
         v_loc = jnp.where(live[:, None, None], v_loc, 0.0)
         s_all = jax.lax.all_gather(s_loc, ("x", "y"), axis=0, tiled=True)
         return s_all, v_loc
 
-    mapped = shard_map(_local, mesh=mesh, in_specs=(batch, P()),
+    mapped = shard_map(_local, mesh=mesh, in_specs=(batch, P(), P(), P()),
                        out_specs=(P(), batch), check_vma=False)
-    return jax.jit(mapped, out_shardings=(rep, out_v))
+    krylov_jit = jax.jit(mapped, out_shardings=(rep, out_v))
+
+    # Separate lazy per-row exact refinement kernel compiled ONLY from Python when a
+    # mixed batch has both certified and slow-decay unconverged rows (never traced
+    # into krylov_jit's HLO).
+    _fallback_cache: list = []
+
+    def _get_fallback_kernel():
+        if _fallback_cache:
+            return _fallback_cache[0]
+
+        def _fb_local(w_loc, s_all_in, v_cur, skip_all, k_cert_d, cert_floor_d):
+            local_b = int(w_loc.shape[0])
+            r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+            skip_cur = jax.lax.dynamic_slice_in_dim(skip_all, r * local_b, local_b, axis=0)
+            s_cur = jax.lax.dynamic_slice_in_dim(s_all_in, r * local_b, local_b, axis=0)
+            w = jnp.where(~skip_cur[:, None, None], w_loc, 0.0)
+            wh = jnp.conj(jnp.swapaxes(w, -1, -2))
+            eye2 = jnp.eye(2 * ell, dtype=jnp.complex128)
+            sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
+
+            def _one_row(args):
+                w_i, wh_i, skip_i = args
+
+                def _keep(_):
+                    return jnp.zeros((n, ell), dtype=jnp.complex128), jnp.bool_(True)
+
+                def _solve(_):
+                    gram = jnp.matmul(wh_i, w_i)
+                    gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
+                    lam_fb, evec_fb = distrib_la.checked_local_eigh(gram[None])
+                    gram_fin = (
+                        jnp.all(jnp.isfinite(lam_fb))
+                        & jnp.all(jnp.isfinite(evec_fb))
+                    )
+                    v_fb0 = evec_fb[0, :, ::-1][:, :ell]
+                    # Refine W^H W eigenvectors via one subspace step before dilation so
+                    # O(eps * kappa^2) drops back to O(eps * kappa) and Takagi closure holds.
+                    u_ref = distrib_la.batched_chol_qr2(
+                        jnp.matmul(w_i, v_fb0)[None], return_r=False
+                    )[0]
+                    v_ref = distrib_la.batched_chol_qr2(
+                        jnp.matmul(wh_i, u_ref)[None], return_r=False
+                    )[0]
+                    ref_fin = gram_fin & jnp.all(jnp.isfinite(v_ref))
+                    return jnp.where(ref_fin, v_ref, jnp.zeros_like(v_ref)), ref_fin
+
+                return jax.lax.cond(skip_i, _keep, _solve, None)
+
+            v_cand, pre_fin = jax.lax.map(_one_row, (w, wh, skip_cur))
+            row_mask = (~skip_cur) & pre_fin
+            s_c, v_r, ok_fb = _rsvd_batch_dilate_local(
+                w, wh, v_cand, row_mask, ell, eye2, sqrt2,
+                n=n, k_cert=k_cert_d, roundoff_floor=roundoff_floor, cert_floor=cert_floor_d,
+            )
+            row_good = pre_fin & ok_fb
+            s_out = jnp.where(skip_cur[:, None], s_cur, jnp.where(row_good[:, None], s_c, jnp.nan))
+            v_out = jnp.where(skip_cur[:, None, None], v_cur, v_r)
+            v_fin = jnp.all(jnp.isfinite(v_out), axis=(-2, -1))
+            s_out = jnp.where(skip_cur[:, None] | v_fin[:, None], s_out, jnp.nan)
+            s_all = jax.lax.all_gather(s_out, ("x", "y"), axis=0, tiled=True)
+            return s_all, v_out
+
+        fb_mapped = shard_map(
+            _fb_local, mesh=mesh, in_specs=(batch, P(), batch, P(), P(), P()),
+            out_specs=(P(), batch), check_vma=False,
+        )
+        fb_jit = jax.jit(fb_mapped, out_shardings=(rep, out_v))
+        _fallback_cache.append(fb_jit)
+        return fb_jit
+
+    krylov_jit._get_fallback_kernel = _get_fallback_kernel
+    return krylov_jit
 
 
 def _rsvd_batch_kernel(
@@ -1195,9 +2126,10 @@ def _rsvd_batch_kernel(
     tau: float | None = None,
     multiplet_tol: float = 1e-6,
 ):
-    del tau, multiplet_tol
+    del multiplet_tol
     k_cert = None if cap is None else max(1, min(int(cap), int(ell) - 1))
-    return _rsvd_batch_kernel_impl(mesh, int(n), int(ell), int(n_power), k_cert=k_cert)
+    cf = _rsvd_cert_floor_for_tau(tau)
+    return _rsvd_batch_kernel_impl(mesh, int(n), int(ell), int(n_power), k_cert=k_cert, cert_floor=cf)
 
 
 @lru_cache(maxsize=32)
@@ -1226,9 +2158,14 @@ def _rsvd_select_batch_columns(mesh, extent: int, ndim: int = 3):
         out_shardings=NamedSharding(mesh, batch))
 
 
-@lru_cache(maxsize=32)
+@_rsvd_kernel_cache(maxsize=32)
 def _rsvd_face_kernel(
-    mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS, k_cert: int | None = None,
+    mesh,
+    n: int,
+    ell: int,
+    n_power: int = _RSVD_POWER_STEPS,
+    k_cert: int | None = None,
+    cert_floor: float = 1e-4,
 ):
     """Self-certified face-sharded block subspace iteration for ``W [b, n, n]`` at ``P(None,'x','y')``."""
     from jax import shard_map
@@ -1236,8 +2173,8 @@ def _rsvd_face_kernel(
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     face = NamedSharding(mesh, P(None, "x", "y"))
     rep = NamedSharding(mesh, P())
+    del k_cert, cert_floor
     m_loc, k_loc = n // px, ell // py
-    k_cert = _rsvd_cert_width(ell) if k_cert is None else max(1, min(int(k_cert), int(ell) - 1))
 
     def _probe_local(w_ref):
         b = int(w_ref.shape[0])
@@ -1257,8 +2194,10 @@ def _rsvd_face_kernel(
             mat_rep, (jnp.int32(0), ix * rl, iy * cl), (mat_rep.shape[0], rl, cl))
 
     def _gather_small(mat_face):
-        g = jax.lax.all_gather(mat_face, "x", axis=1, tiled=True)
-        return jax.lax.all_gather(g, "y", axis=2, tiled=True)
+        # Leading axis=0 all_gather avoids XLA layout-conversion temporaries (Rule 5.2B).
+        gx = jax.lax.all_gather(mat_face, "x", axis=0)
+        gxy = jax.lax.all_gather(gx, "y", axis=0)
+        return jnp.transpose(gxy, (2, 1, 3, 0, 4)).reshape((mat_face.shape[0], ell, ell))
 
     def _col_norms_face(diff_face):
         # diff_face is (b, n/px, ell/py) sharded on ('x', 'y') -> replicated (b, ell)
@@ -1286,13 +2225,7 @@ def _rsvd_face_kernel(
     # null-space blocks (rank < ell), 1-ULP SUMMA differences, or single-rank
     # Jacobi retries can never tear eigenvectors across mesh ranks.
     def _solve_bcast(a):
-        w, v = distrib_la.checked_local_eigh(a)
-        if px * py == 1:
-            return w, v
-        is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
-        w_b = jax.lax.psum(jnp.where(is_r0, w, jnp.zeros_like(w)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-        v_b = jax.lax.psum(jnp.where(is_r0, v, jnp.zeros_like(v)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-        return w_b, v_b
+        return _solve_eigh_r0_bcast(a, px, py)
 
     _eigh_r0_bcast = shard_map(
         _solve_bcast, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()),
@@ -1309,18 +2242,8 @@ def _rsvd_face_kernel(
         out_specs=P(), check_vma=False)
 
     def _ortho(y):
-        # Two-pass Cholesky/eig orthogonalization on the tiny [b, ell, ell] Gram matrix.
-        for _ in range(2):
-            gram = _gather_small_fn(mm(y, y, transa="C"))
-            gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
-            lam, u = _eigh_r0_bcast(gram)
-            scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
-            keep = lam > (ell * np.finfo(np.float64).eps) * scale
-            inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
-            t_rep = u * inv_rt[:, None, :]
-            t_face = _tile_small_fn(t_rep)
-            y = mm(y, t_face)
-        return y
+        # Shared 2D-face CholQR2 / Shifted-CholQR3 with rank-revealing eigh fallback.
+        return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=True, shifted=True)
 
     max_extra = _rsvd_max_extra(n, ell)
     sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
@@ -1334,14 +2257,30 @@ def _rsvd_face_kernel(
         )(flag.astype(jnp.int32)).astype(jnp.bool_)
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face))
-    def _run(w):
+    def _run(w, k_cert_d, cert_floor_d):
         omega = shard_map(
             _probe_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
             out_specs=P(None, "x", "y"), check_vma=False)(w)
         n_b = int(w.shape[0])
 
-        def _power_step(_, v_cur):
-            return _ortho(mm(w, _ortho(mm(w, v_cur)), transa="C"))
+        def _subspace_half_step(k, cur):
+            # k == 0 orthogonalizes the seed (omega on it == 0, wh_q on extra rounds);
+            # odd k applies W, even k > 0 applies W^H, sharing ONE traced _ortho body.
+            def _keep(x):
+                return x
+
+            def _apply_w(x):
+                return mm(w, x)
+
+            def _apply_wh(x):
+                return mm(w, x, transa="C")
+
+            branch = jnp.where(
+                k == jnp.int32(0),
+                jnp.int32(0),
+                jnp.where((k & jnp.int32(1)) == jnp.int32(1), jnp.int32(1), jnp.int32(2)),
+            )
+            return _ortho(jax.lax.switch(branch, (_keep, _apply_w, _apply_wh), cur))
 
         def _extract_and_certify(v_cur):
             # Jordan-Wielandt Hermitian dilation on R = Q_u^H (W V) avoids Y^H Y
@@ -1354,14 +2293,14 @@ def _rsvd_face_kernel(
             dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))
             dil = _guard_dilation_zero_rows(dil, r_u)
             w_d, evec_d = _eigh_r0_bcast(dil)
-            s = jnp.maximum(w_d[:, ::-1][:, :ell], 0.0)
-            top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
-            top_u_face = shard_map(
-                _tile_small, mesh=mesh, in_specs=(P(),),
-                out_specs=P(None, "x", "y"), check_vma=False)(top_d[:, :ell, :])
-            top_v_face = shard_map(
-                _tile_small, mesh=mesh, in_specs=(P(),),
-                out_specs=P(None, "x", "y"), check_vma=False)(top_d[:, ell:, :])
+            w_d_top = w_d[:, ::-1][:, :ell]
+            pos_mode = w_d_top > 0.0
+            s = jnp.where(pos_mode, w_d_top, 0.0)
+            # Zero out non-positive dilation modes (e.g. -s_{r-1} when rank < ell and kappa > 4)
+            # before rotating Q_u / V so spurious negative modes cannot leak into res_col[rank].
+            top_d = jnp.where(pos_mode[:, None, :], sqrt2 * evec_d[:, :, ::-1][:, :, :ell], 0.0)
+            top_u_face = _tile_small_fn(top_d[:, :ell, :])
+            top_v_face = _tile_small_fn(top_d[:, ell:, :])
             u_rot = mm(q_u, top_u_face)
             wh_u = mm(w, u_rot, transa="C")
             v_right = mm(v_cur, top_v_face)
@@ -1372,8 +2311,9 @@ def _rsvd_face_kernel(
                 _col_norms_face, mesh=mesh, in_specs=(P(None, "x", "y"),),
                 out_specs=P(), check_vma=False)(wh_u - v_scaled)
             ok, worst_ratio, rho = _rsvd_certify_residuals(
-                s, res_col, n=n, ell=ell, k_cert=k_cert,
+                s, res_col, n=n, ell=ell, k_cert=k_cert_d,
                 roundoff_floor=max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps),
+                cert_floor=cert_floor_d,
             )
             eigh_fin = (
                 jnp.all(jnp.isfinite(w_d), axis=-1)
@@ -1383,7 +2323,6 @@ def _rsvd_face_kernel(
             ok = ok & eigh_fin
             return wh_u, s, v_right, ok, worst_ratio, rho
 
-        v_init = _ortho(omega)
         n_init_steps = max(0, int(n_power) - 1)
         n_extra_steps = max(0, _RSVD_EXTRA_CHUNK - 1)
 
@@ -1391,22 +2330,25 @@ def _rsvd_face_kernel(
             _, _, _, ok, worst_ratio, rho, it = carry
             rnd = jnp.maximum(jnp.int32(0), it - jnp.int32(1))
             return _agree_bool(
-                (it == jnp.int32(0)) | _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra)
+                (it == jnp.int32(0))
+                | _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra, krylov=False)
             )
 
         def _loop_round(carry):
-            wh_or_v, _, _, _, _, _, it = carry
+            # Iteration 0 absorbs initial orthogonalization of omega and folds
+            # seed ortho + alternating W/W^H power half-steps onto ONE traced _ortho.
+            wh_or_omega, _, _, _, _, _, it = carry
             is_first = it == jnp.int32(0)
-            v_seed = jax.lax.cond(is_first, lambda x: x, _ortho, wh_or_v)
             n_steps = jnp.where(is_first, jnp.int32(n_init_steps), jnp.int32(n_extra_steps))
-            v_next = jax.lax.fori_loop(jnp.int32(0), n_steps, _power_step, v_seed)
+            n_half = jnp.int32(2) * n_steps + jnp.int32(1)
+            v_next = jax.lax.fori_loop(jnp.int32(0), n_half, _subspace_half_step, wh_or_omega)
             wh_qc, sc, vrc, okc, ratio_c, rho_c = _extract_and_certify(v_next)
             return wh_qc, sc, vrc, okc, ratio_c, rho_c, it + jnp.int32(1)
 
         init_carry = (
-            v_init,
+            omega,
             jnp.zeros((n_b, ell), dtype=jnp.float64),
-            jnp.zeros_like(v_init),
+            jnp.zeros_like(omega),
             jnp.zeros((n_b,), dtype=jnp.bool_),
             jnp.zeros((n_b,), dtype=jnp.float64),
             jnp.zeros((n_b,), dtype=jnp.float64),
@@ -1455,22 +2397,22 @@ def _should_use_distributed_rsvd_dilation(
 ) -> bool:
     """True when ``(n_b, 2*ell, 2*ell)`` dilation ``eigh`` should route to distributed face ``eigh_plan.batched``."""
     two_ell = 2 * int(ell)
-    if two_ell > 2048:
+    if two_ell > 3072:
         return True
     dil_bytes = 16 * max(1, int(n_b)) * two_ell * two_ell
-    budget = room_bytes
-    if budget is None:
-        try:
-            from common.gpu_utils import device_budget_bytes
-            budget = float(device_budget_bytes())
-        except Exception:
-            budget = 0.0
-    thresh = max(64 << 20, int(0.05 * max(0.0, float(budget))))
-    return dil_bytes > thresh
+    eff_room = _resolve_rep_eigh_room(room_bytes, use_live_room=False)
+    room_val = 0.0 if eff_room is None else max(0.0, float(eff_room))
+    rep_ws = 10 * dil_bytes
+    if two_ell > 2048 and rep_ws > int(0.15 * room_val):
+        return True
+    thresh = max(64 << 20, int(0.15 * room_val))
+    return rep_ws > thresh
 
 
 @lru_cache(maxsize=32)
-def _rsvd_face_dist_helpers(mesh, n: int, ell: int, k_cert: int | None = None):
+def _rsvd_face_dist_helpers(
+    mesh, n: int, ell: int, k_cert: int | None = None, cert_floor: float = 1e-4,
+):
     """Cached face-sharded building blocks for large-``ell`` distributed rSVD (0 B replicated O(ell^2))."""
     from jax import shard_map
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
@@ -1576,6 +2518,11 @@ def _rsvd_face_dist_helpers(mesh, n: int, ell: int, k_cert: int | None = None):
         s_loc = jax.lax.dynamic_slice_in_dim(s_rep, iy * k_loc, k_loc, axis=-1)
         return v_face * s_loc[:, None, :]
 
+    def _mask_face_cols(v_face, mask_rep):
+        iy = jax.lax.axis_index("y")
+        m_loc = jax.lax.dynamic_slice_in_dim(mask_rep, iy * k_loc, k_loc, axis=-1)
+        return jnp.where(m_loc[:, None, :], v_face, 0.0)
+
     def _face_finite_local(loc):
         return jax.lax.pmin(
             jnp.all(jnp.isfinite(loc), axis=(-2, -1)).astype(jnp.int32),
@@ -1584,13 +2531,22 @@ def _rsvd_face_dist_helpers(mesh, n: int, ell: int, k_cert: int | None = None):
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face, face, rep, rep, rep))
     def finish_dil_fn(w, q_u, v_cur, w_d, evec_d_face):
-        s = jnp.maximum(w_d[:, ::-1][:, :ell], 0.0)
-        top_u_face = jax.lax.with_sharding_constraint(
+        w_d_top = w_d[:, ::-1][:, :ell]
+        pos_mode = w_d_top > 0.0
+        s = jnp.where(pos_mode, w_d_top, 0.0)
+        # Zero non-positive dilation modes (-s_{r-1} when rank < ell, kappa > 4) before rotating.
+        top_u_raw = jax.lax.with_sharding_constraint(
             sqrt2 * evec_d_face[:, :ell, ::-1][:, :, :ell], face
         )
-        top_v_face = jax.lax.with_sharding_constraint(
+        top_v_raw = jax.lax.with_sharding_constraint(
             sqrt2 * evec_d_face[:, ell:, ::-1][:, :, :ell], face
         )
+        top_u_face = shard_map(
+            _mask_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
+            out_specs=P(None, "x", "y"), check_vma=False)(top_u_raw, pos_mode)
+        top_v_face = shard_map(
+            _mask_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
+            out_specs=P(None, "x", "y"), check_vma=False)(top_v_raw, pos_mode)
         u_rot = mm(q_u, top_u_face)
         wh_u = mm(w, u_rot, transa="C")
         v_right = mm(v_cur, top_v_face)
@@ -1603,6 +2559,7 @@ def _rsvd_face_dist_helpers(mesh, n: int, ell: int, k_cert: int | None = None):
         ok, worst_ratio, rho = _rsvd_certify_residuals(
             s, res_col, n=n, ell=ell, k_cert=k_cert,
             roundoff_floor=max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps),
+            cert_floor=cert_floor,
         )
         evec_fin = shard_map(
             _face_finite_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
@@ -1615,18 +2572,28 @@ def _rsvd_face_dist_helpers(mesh, n: int, ell: int, k_cert: int | None = None):
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face))
     def finalize_fn(s, vr, ok):
-        ok_ag = shard_map(
-            lambda c: jax.lax.pmin(c, ("x", "y")),
-            mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
-        )(ok.astype(jnp.int32)).astype(jnp.bool_)
-        s_out = jnp.where(ok_ag[:, None], s, jnp.nan)
+        def _agree_and_bcast(s_loc, c_loc):
+            ok_loc = jax.lax.pmin(c_loc, ("x", "y"))
+            if px * py == 1:
+                return s_loc, ok_loc
+            is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
+            # Broadcast rank-(0,0)'s singular values across ("x","y") so host-side
+            # rung acceptance, multiplet closure, and extent cannot diverge.
+            s_b = jax.lax.psum(jnp.where(is_r0, s_loc, jnp.zeros_like(s_loc)), ("x", "y"))  # exact-reduce: rank-(0,0) singular-value broadcast
+            return s_b, ok_loc
+
+        s_b, ok_ag = shard_map(
+            _agree_and_bcast,
+            mesh=mesh, in_specs=(P(), P()), out_specs=(P(), P()), check_vma=False,
+        )(s, ok.astype(jnp.int32))
+        s_out = jnp.where(ok_ag.astype(jnp.bool_)[:, None], s_b, jnp.nan)
         return s_out, vr
 
     max_extra = _rsvd_max_extra(n, ell)
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=rep)
     def need_more_fn(ok, worst_ratio, rho, rnd):
-        flag = _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra)
+        flag = _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra, krylov=False)
         return shard_map(
             lambda c: jax.lax.pmin(c, ("x", "y")),
             mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
@@ -1638,16 +2605,55 @@ def _rsvd_face_dist_helpers(mesh, n: int, ell: int, k_cert: int | None = None):
     )
 
 
+@lru_cache(maxsize=32)
+def _rsvd_face_chol_ortho(mesh, n: int, ell: int):
+    """Cached 2D-face CholQR2 / sCholQR3 orthonormalizer for distributed rSVD (0 local eigh)."""
+    del n, ell
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
+    def _chol_ortho(y):
+        return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=False, return_ok=True, shifted=True)
+
+    return _chol_ortho
+
+
 def _rsvd_face_distributed(
-    w, mesh, n: int, ell: int, *, eigh_plan, n_power: int = _RSVD_POWER_STEPS, k_cert: int | None = None,
+    w,
+    mesh,
+    n: int,
+    ell: int,
+    *,
+    eigh_plan,
+    n_power: int = _RSVD_POWER_STEPS,
+    k_cert: int | None = None,
+    cert_floor: float = 1e-4,
 ):
-    """Distributed face-sharded rSVD routing ``(ell, ell)`` & ``(2*ell, 2*ell)`` ``eigh`` to ``eigh_plan.batched``."""
+    """Distributed face-sharded rSVD using fast sCholQR3 orthonormalization and distributed dilation ``eigh``."""
     (
         probe, mm_fn, mm_ct_fn, gram_fn, ortho_apply_fn,
         build_dil_fn, finish_dil_fn, finalize_fn, need_more_fn,
-    ) = _rsvd_face_dist_helpers(mesh, int(n), int(ell), k_cert=k_cert)
+    ) = _rsvd_face_dist_helpers(mesh, int(n), int(ell), k_cert=k_cert, cert_floor=cert_floor)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    n_b = int(w.shape[0])
+    itemsize = int(jnp.dtype(w.dtype).itemsize)
+    _eff_room = _resolve_rep_eigh_room(getattr(eigh_plan, "budget_bytes", None), use_live_room=True)
+    _rep_gram_ws = 6 * itemsize * max(1, n_b) * int(ell) * int(ell)
+    _use_chol_ortho = (
+        px == py
+        and int(ell) <= 2560
+        and (_eff_room is None or _rep_gram_ws <= max(64 << 20, int(0.15 * _eff_room)))
+    )
+    _chol_ortho = _rsvd_face_chol_ortho(mesh, int(n), int(ell)) if _use_chol_ortho else None
 
     def _ortho_dist(y):
+        if _chol_ortho is not None:
+            q_c, ok_c = _chol_ortho(y)
+            if bool(jax.device_get(ok_c)):
+                return q_c
+            if q_c is not y and isinstance(q_c, jax.Array) and not q_c.is_deleted():
+                q_c.delete()
         for _ in range(2):
             g = gram_fn(y)
             lam, u_face = eigh_plan.batched(g)
@@ -1695,66 +2701,6 @@ def _rsvd_face_distributed(
     return finalize_fn(s, vr, ok)
 
 
-@lru_cache(maxsize=32)
-def _slice_face_q_3d(mesh, keep_rows: int):
-    """Slice axis 0 prefix ``[:keep_rows]`` of a 3D face stack ``[b, n, r]``."""
-    keep_i = int(keep_rows)
-    spec = P(None, "x", "y")
-
-    def _local(x):
-        return jax.lax.dynamic_slice_in_dim(x, 0, keep_i, axis=0)
-
-    return jax.jit(
-        jax.shard_map(_local, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False),
-        out_shardings=NamedSharding(mesh, spec),
-    )
-
-
-@lru_cache(maxsize=32)
-def _pad_face_q_3d(mesh, pad_rows: int):
-    """Zero-pad axis 0 of a 3D face stack ``[b, n, r]`` at ``P(None, 'x', 'y')``."""
-    pad_i = int(pad_rows)
-    spec = P(None, "x", "y")
-
-    def _local(x):
-        return jnp.pad(x, ((0, pad_i), (0, 0), (0, 0)))
-
-    return jax.jit(
-        jax.shard_map(_local, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False),
-        out_shardings=NamedSharding(mesh, spec),
-    )
-
-
-@lru_cache(maxsize=32)
-def _slice_face_q_4d(mesh, keep_rows: int):
-    """Slice axis 0 prefix ``[:keep_rows]`` of a 4D face panel stack ``[b, F, n, r]``."""
-    keep_i = int(keep_rows)
-    spec = P(None, None, "x", "y")
-
-    def _local(x):
-        return jax.lax.dynamic_slice_in_dim(x, 0, keep_i, axis=0)
-
-    return jax.jit(
-        jax.shard_map(_local, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False),
-        out_shardings=NamedSharding(mesh, spec),
-    )
-
-
-@lru_cache(maxsize=32)
-def _pad_face_q_4d(mesh, pad_rows: int):
-    """Zero-pad axis 0 of a 4D face stack ``[b, F, n, r]`` at ``P(None, None, 'x', 'y')``."""
-    pad_i = int(pad_rows)
-    spec = P(None, None, "x", "y")
-
-    def _local(x):
-        return jnp.pad(x, ((0, pad_i), (0, 0), (0, 0), (0, 0)))
-
-    return jax.jit(
-        jax.shard_map(_local, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False),
-        out_shardings=NamedSharding(mesh, spec),
-    )
-
-
 def _slice_and_pad_face_real(W, n_real, fn, *, mesh=None):
     """Slice a 3D or 4D face stack to ``[:n_real]``, run ``fn``, then zero-pad back."""
     n_batch = int(W.shape[0])
@@ -1764,14 +2710,14 @@ def _slice_and_pad_face_real(W, n_real, fn, *, mesh=None):
     pad_rows = n_batch - keep
     if mesh is None:
         mesh = W.sharding.mesh
-    w_sub = _slice_face_q_3d(mesh, keep)(W) if W.ndim == 3 else _slice_face_q_4d(mesh, keep)(W)
+    w_sub = slice_q_span(W, 0, keep, mesh_xy=mesh)
+    q_sub = None
     try:
         q_sub, s_sub = fn(w_sub)
     finally:
-        if w_sub is not W and isinstance(w_sub, jax.Array) and not w_sub.is_deleted():
+        if w_sub is not W and w_sub is not q_sub and isinstance(w_sub, jax.Array) and not w_sub.is_deleted():
             w_sub.delete()
-    q_pad = (_pad_face_q_3d(mesh, pad_rows)(q_sub) if q_sub.ndim == 3
-             else _pad_face_q_4d(mesh, pad_rows)(q_sub))
+    q_pad = pad_q_array(q_sub, n_batch, mesh_xy=mesh, mode="zero")
     if q_pad is not q_sub and isinstance(q_sub, jax.Array) and not q_sub.is_deleted():
         q_sub.delete()
     if W.ndim == 3:
@@ -1785,6 +2731,33 @@ def _slice_and_pad_face_real(W, n_real, fn, *, mesh=None):
     return q_pad, s_pad
 
 
+def _rsvd_adaptive_ladder(
+    n: int, cap: int, ell_full: int, *, mesh=None, face_mode: bool = False,
+) -> tuple[int, ...]:
+    """Build a mesh-divisible 4x probe ladder ending at ``ell_full``.
+
+    Low-rank line matrices (e.g. rank 35-40 under cap 705 -> ell_full 1412, or
+    rank ~300 under cap 3750 -> ell_full 7504) certify on the first small rung
+    with 10-30x fewer GEMM FLOPs and zero rank-deficient fallback overhead,
+    while high-rank spectra step 4x cleanly (``128 -> 512 -> 2048 -> ell_full``)
+    with <= 0.35x worst-case ladder overhead and at most 2-3 compiled rungs.
+    """
+    ell_full = int(ell_full)
+    if ell_full <= 160:
+        return (ell_full,)
+    step = math.lcm(int(mesh.shape["x"]), int(mesh.shape["y"])) if (face_mode and mesh is not None) else 1
+    ell_0 = -(-128 // step) * step
+    if ell_0 >= int(0.75 * ell_full):
+        return (ell_full,)
+    rungs: list[int] = []
+    cur = ell_0
+    while cur < int(0.75 * ell_full):
+        rungs.append(int(cur))
+        cur *= 4
+    rungs.append(ell_full)
+    return tuple(rungs)
+
+
 def _randomized_right_singular_vectors(
     W, tau, *, eigh_plan, column_extent, multiplet_tol=1e-6, real_rows=None, max_rank=None,
 ):
@@ -1792,11 +2765,14 @@ def _randomized_right_singular_vectors(
 
     Matches :func:`distrib_la.right_singular_vectors`'s exact contract (cutoff,
     ``max_rank`` cap, multiplet closure, synthetic-row zeroing, caller column
-    padding) at ``O(N_mu^2 r)`` instead of ``O(N_mu^3)`` dense ``eigh(W^H W)``.
-    Self-certifies multiplet closure within the oversampled subspace and falls
-    back transparently to exact ``distrib_la.right_singular_vectors`` whenever
-    ``max_rank`` is absent, ``n`` is small, or a boundary multiplet reaches the
-    oversampled edge.
+    padding, 3D and 4D leading-axis preservation) at ``O(N_mu^2 r)`` instead of
+    ``O(N_mu^3)`` dense ``eigh(W^H W)``.  Uses adaptive 4x probe stepping
+    (``128 -> 512 -> ... -> ell_full``), accepting an intermediate rung ONLY when
+    all live rows self-certify their active singular modes + boundary multiplets
+    strictly inside the certified interior with >= 32 guard columns below
+    ``tau * s_max``. Falls back transparently to exact
+    ``distrib_la.right_singular_vectors`` whenever ``max_rank`` is absent, ``n``
+    is small, or the final rung does not certify.
     """
     mesh = eigh_plan.mesh
     face_mode = is_face_stack(W)
@@ -1819,62 +2795,300 @@ def _randomized_right_singular_vectors(
             real_rows=None if face_mode else real_rows,
             max_rank=max_rank)
 
-    if max_rank is None or W.ndim != 3:
+    if max_rank is None or W.ndim not in (3, 4) or W.shape[-2] != W.shape[-1] or W.dtype != jnp.complex128:
         return fallback()
     n = int(W.shape[-1])
     cap = int(max_rank)
-    ell = _rsvd_oversampled_rank(n, cap, mesh=mesh, face_mode=face_mode)
-    if ell is None:
+    ell_full = _rsvd_oversampled_rank(n, cap, mesh=mesh, face_mode=face_mode)
+    if ell_full is None:
         return fallback()
-    tau = float(tau)
-    multiplet_tol = float(multiplet_tol)
-    k_cert = max(1, min(cap, ell - 1))
     if face_mode:
-        if _should_use_distributed_rsvd_dilation(n_batch, ell):
-            s_dev, v_dev = _rsvd_face_distributed(
-                W, mesh, n, ell, eigh_plan=eigh_plan, k_cert=k_cert,
+        face_spec = P(*((None,) * (W.ndim - 2)), "x", "y")
+        sh_w = getattr(W, "sharding", None)
+        if not (isinstance(sh_w, NamedSharding) and sh_w.is_equivalent_to(NamedSharding(mesh, face_spec), W.ndim)):
+            return fallback()
+        leading = tuple(int(d) for d in W.shape[:-2])
+        n_flat = int(math.prod(leading))
+        if n_flat < 1:
+            return fallback()
+        tau = float(tau)
+        multiplet_tol = float(multiplet_tol)
+        cert_floor = _rsvd_cert_floor_for_tau(tau)
+        ladder = _rsvd_adaptive_ladder(n, cap, ell_full, mesh=mesh, face_mode=True)
+        plan_budget = getattr(eigh_plan, "budget_bytes", None)
+        slicer = None if (W.ndim == 3 and n_flat == 1) else _take_face_slab(mesh, W.ndim)
+        rung_kernels: dict[int, object] = {}
+        v_rows: list = []
+        spec_rows: list[np.ndarray] = []
+        counts_f: list[int] = []
+        row_is_fb: list[bool] = []
+        sel_rows: list = []
+
+        def _release_pair(s_arr, v_arr):
+            for arr in (s_arr, v_arr):
+                if arr is not None and isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+
+        def _cleanup_face():
+            for arr in v_rows:
+                if arr is not None and isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+            v_rows.clear()
+            for arr in sel_rows:
+                if arr is not None and isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+            sel_rows.clear()
+
+        try:
+            # Walk one (1, n, n) slab at a time (honoring chunk=1 law and LineSelection.eigh_bytes depth=1):
+            # 1x HBM, independent adaptive rung stopping, zero cross-row power waste, per-row fallback.
+            for i in range(n_flat):
+                slab_i = W if slicer is None else slicer(W, device_index(mesh, i))
+                need_row_fb = False
+                v_i = None
+                row_spec = None
+                c_i = 0
+                try:
+                    for rung_idx, ell in enumerate(ladder):
+                        is_final = rung_idx == len(ladder) - 1
+                        k_cert = (
+                            max(1, min(cap, ell - 1))
+                            if is_final
+                            else max(1, min(cap, ell - max(32, ell // 4)))
+                        )
+                        if _should_use_distributed_rsvd_dilation(1, ell, room_bytes=plan_budget):
+                            s_dev, v_dev = _rsvd_face_distributed(
+                                slab_i, mesh, n, ell, eigh_plan=eigh_plan,
+                                k_cert=k_cert, cert_floor=cert_floor,
+                            )
+                        else:
+                            kern = rung_kernels.get(rung_idx)
+                            if kern is None:
+                                kern = _rsvd_face_kernel(
+                                    mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor,
+                                )
+                                rung_kernels[rung_idx] = kern
+                            s_dev, v_dev = kern(slab_i)
+                        s_host_1 = np.asarray(jax.device_get(s_dev), dtype=np.float64)
+                        if not np.all(np.isfinite(s_host_1)):
+                            _release_pair(s_dev, v_dev)
+                            if is_final:
+                                need_row_fb = True
+                                break
+                            continue
+                        row = s_host_1[0]
+                        if row[0] <= 0.0:
+                            _release_pair(s_dev, v_dev)
+                            need_row_fb = True
+                            break
+                        above = int(np.count_nonzero(row > tau * row[0]))
+                        c = min(above, cap)
+                        c = _close_rsvd_cut(row, c, multiplet_tol)
+                        ref_s = row[k_cert - 1]
+                        near = np.nonzero(
+                            (np.arange(ell) >= k_cert - 1)
+                            & (np.abs(row - ref_s) <= 1e-3 * np.maximum(ref_s, row))
+                        )[0]
+                        cert_end = int(near[-1]) + 1 if near.size else k_cert
+                        if is_final:
+                            rung_ok = not (c > cert_end or c >= ell or (c < cap and above >= ell))
+                        else:
+                            rung_ok = not (c > cert_end or c >= ell - 16 or (c < cap and above > ell - 32))
+                        if rung_ok:
+                            if isinstance(s_dev, jax.Array) and not s_dev.is_deleted():
+                                s_dev.delete()
+                            v_i, row_spec, c_i = v_dev, row, int(c)
+                            break
+                        _release_pair(s_dev, v_dev)
+                        if is_final:
+                            need_row_fb = True
+                            break
+                    if need_row_fb or v_i is None or row_spec is None:
+                        if n_flat == 1:
+                            _cleanup_face()
+                            return fallback()
+                        q_fb, s_fb = distrib_la.right_singular_vectors(
+                            slab_i, tau, eigh_plan=eigh_plan, column_extent=column_extent,
+                            multiplet_tol=multiplet_tol, real_rows=None, max_rank=max_rank,
+                        )
+                        row_fb = np.asarray(s_fb[0], dtype=np.float64)
+                        v_rows.append(q_fb)
+                        spec_rows.append(row_fb)
+                        counts_f.append(int(row_fb.size))
+                        row_is_fb.append(True)
+                    else:
+                        v_rows.append(v_i)
+                        spec_rows.append(row_spec)
+                        counts_f.append(c_i)
+                        row_is_fb.append(False)
+                finally:
+                    if slab_i is not W and isinstance(slab_i, jax.Array) and not slab_i.is_deleted():
+                        slab_i.delete()
+
+            largest = max(counts_f) if counts_f else 0
+            extent = int(column_extent(largest))
+            if extent < largest or extent < 1 or extent % int(mesh.shape["y"]):
+                _cleanup_face()
+                return fallback()
+            from common.collectives import device_put_process_local
+            rep_sh = NamedSharding(mesh, P())
+            selector = _rsvd_select_face_columns(mesh, extent)
+            for i in range(n_flat):
+                v_cur = v_rows[i]
+                v_rows[i] = None
+                if row_is_fb[i] and int(v_cur.shape[-1]) == extent:
+                    sel_rows.append(v_cur)
+                else:
+                    c_dev = device_put_process_local(np.asarray([counts_f[i]], dtype=np.int64), rep_sh)
+                    sel_rows.append(selector(v_cur, c_dev))
+                    if isinstance(v_cur, jax.Array) and not v_cur.is_deleted():
+                        v_cur.delete()
+            if W.ndim == 3 and n_flat == 1:
+                q_out = sel_rows.pop()
+            else:
+                q_out = _stack_face_slabs(mesh, leading)(*sel_rows)
+                _cleanup_face()
+        except BaseException:
+            _cleanup_face()
+            raise
+        if W.ndim == 4:
+            b4, s4 = leading
+            spectra = tuple(
+                tuple(
+                    np.array(spec_rows[bi * s4 + si][:counts_f[bi * s4 + si]], dtype=np.float64, copy=True)
+                    for si in range(s4)
+                )
+                for bi in range(b4)
             )
         else:
-            s_dev, v_dev = _rsvd_face_kernel(mesh, n, ell, k_cert=k_cert)(W)
-    else:
-        s_dev, v_dev = _rsvd_batch_kernel(
-            mesh, n, ell, cap=cap, tau=tau, multiplet_tol=multiplet_tol
-        )(W, device_index(mesh, n_real))
-    s_host = np.asarray(jax.device_get(s_dev), dtype=np.float64)
-    if not np.all(np.isfinite(s_host)):
+            spectra = tuple(
+                np.array(spec_rows[i][:counts_f[i]], dtype=np.float64, copy=True)
+                for i in range(n_flat)
+            )
+        return q_out, spectra
+
+    if W.ndim == 4:
+        b4, s4 = int(W.shape[0]), int(W.shape[1])
+        if b4 < 1 or s4 < 1:
+            return fallback()
+        sh4 = getattr(W, "sharding", None)
+        ndev = int(mesh.size)
+        exp_sh4 = NamedSharding(mesh, P(("x", "y"), None, None, None))
+        if (b4 % ndev != 0
+                or not (isinstance(sh4, NamedSharding) and sh4.is_equivalent_to(exp_sh4, 4))):
+            return fallback()
+        w_flat = _flatten_batch_leading(mesh)(W)
+        real_rows_flat = None if real_rows is None else int(real_rows) * s4
+        q_flat = None
+        try:
+            q_flat, spectra_flat = _randomized_right_singular_vectors(
+                w_flat, tau, eigh_plan=eigh_plan, column_extent=column_extent,
+                multiplet_tol=multiplet_tol, real_rows=real_rows_flat, max_rank=max_rank,
+            )
+        finally:
+            if w_flat is not W and w_flat is not q_flat and isinstance(w_flat, jax.Array) and not w_flat.is_deleted():
+                w_flat.delete()
+        q_4d = _unflatten_batch_leading(mesh, (b4 // int(mesh.size), s4))(q_flat)
+        if q_flat is not q_4d and isinstance(q_flat, jax.Array) and not q_flat.is_deleted():
+            q_flat.delete()
+        spectra_4d = tuple(
+            tuple(spectra_flat[i * s4 + j] for j in range(s4))
+            for i in range(b4)
+        )
+        return q_4d, spectra_4d
+    tau = float(tau)
+    multiplet_tol = float(multiplet_tol)
+    cert_floor = _rsvd_cert_floor_for_tau(tau)
+    ladder = _rsvd_adaptive_ladder(n, cap, ell_full, mesh=mesh, face_mode=False)
+
+    def _release_pair(s_arr, v_arr):
+        for arr in (s_arr, v_arr):
+            if arr is not None and isinstance(arr, jax.Array) and not arr.is_deleted():
+                arr.delete()
+
+    s_host = None
+    v_dev = None
+    counts = None
+    for rung_idx, ell in enumerate(ladder):
+        is_final = rung_idx == len(ladder) - 1
+        k_cert = (
+            max(1, min(cap, ell - 1))
+            if is_final
+            else max(1, min(cap, ell - max(32, ell // 4)))
+        )
+        batch_fn = _rsvd_batch_kernel(
+            mesh, n, ell, cap=k_cert, tau=tau, multiplet_tol=multiplet_tol
+        )
+        s_dev, v_dev = batch_fn(W, device_index(mesh, n_real))
+        s_host = np.asarray(jax.device_get(s_dev), dtype=np.float64)
+        if not np.all(np.isfinite(s_host)):
+            if is_final and batch_fn is not None and n_real > 1:
+                row_ok = np.all(np.isfinite(s_host), axis=-1)
+                n_bad_live = int(np.count_nonzero(~row_ok[:n_real]))
+                if 0 < n_bad_live < n_real and hasattr(batch_fn, "_get_fallback_kernel"):
+                    from common.collectives import device_put_process_local
+                    skip_all = np.ones((n_batch,), dtype=bool)
+                    skip_all[:n_real] = row_ok[:n_real]
+                    skip_dev = device_put_process_local(skip_all, NamedSharding(mesh, P()))
+                    s_dev, v_dev = batch_fn._get_fallback_kernel()(W, s_dev, v_dev, skip_dev)
+                    s_host = np.asarray(jax.device_get(s_dev), dtype=np.float64)
+            if not np.all(np.isfinite(s_host)):
+                _release_pair(s_dev, v_dev)
+                if is_final:
+                    return fallback()
+                continue
+        rung_counts: list[int] = []
+        rung_ok = True
+        for i in range(n_batch):
+            if i >= n_real:
+                rung_counts.append(0)
+                continue
+            row = s_host[i]
+            if row[0] <= 0.0:
+                _release_pair(s_dev, v_dev)
+                return fallback()
+            above = int(np.count_nonzero(row > tau * row[0]))
+            c = min(above, cap)
+            c = _close_rsvd_cut(row, c, multiplet_tol)
+            # Allow boundary-multiplet extension up to the certified multiplet edge
+            # matched by _rsvd_certify_residuals, while refusing anything past it or
+            # hitting the end of the oversampled subspace.
+            ref_s = row[k_cert - 1]
+            near = np.nonzero(
+                (np.arange(ell) >= k_cert - 1)
+                & (np.abs(row - ref_s) <= 1e-3 * np.maximum(ref_s, row))
+            )[0]
+            cert_end = int(near[-1]) + 1 if near.size else k_cert
+            if is_final:
+                if c > cert_end or c >= ell or (c < cap and above >= ell):
+                    rung_ok = False
+                    break
+            else:
+                # Intermediate rung requires >= 32 guard columns strictly <= tau * row[0]
+                # (or hitting the exact cap inside the certified interior).
+                if c > cert_end or c >= ell - 16 or (c < cap and above > ell - 32):
+                    rung_ok = False
+                    break
+            rung_counts.append(int(c))
+        if rung_ok:
+            if isinstance(s_dev, jax.Array) and not s_dev.is_deleted():
+                s_dev.delete()
+            counts = rung_counts
+            break
+        _release_pair(s_dev, v_dev)
+        if is_final:
+            return fallback()
+
+    if counts is None or v_dev is None or s_host is None:
         return fallback()
-    counts = []
-    for i in range(n_batch):
-        if i >= n_real:
-            counts.append(0)
-            continue
-        row = s_host[i]
-        if row[0] <= 0.0:
-            return fallback()
-        above = int(np.count_nonzero(row > tau * row[0]))
-        c = min(above, cap)
-        c = _close_rsvd_cut(row, c, multiplet_tol)
-        # Allow boundary-multiplet extension up to the certified multiplet edge
-        # matched by _rsvd_certify_residuals, while refusing anything past it or
-        # hitting the end of the oversampled subspace.
-        ref_s = row[k_cert - 1]
-        near = np.nonzero(
-            (np.arange(ell) >= k_cert - 1)
-            & (np.abs(row - ref_s) <= 1e-3 * np.maximum(ref_s, row))
-        )[0]
-        cert_end = int(near[-1]) + 1 if near.size else k_cert
-        if c > cert_end or c >= ell or (c < cap and above >= ell):
-            return fallback()
-        counts.append(int(c))
     largest = max(counts) if counts else 0
     extent = int(column_extent(largest))
     from common.collectives import device_put_process_local
     counts_dev = device_put_process_local(
         np.asarray(counts, dtype=np.int64), NamedSharding(mesh, P()))
-    if face_mode:
-        q_out = _rsvd_select_face_columns(mesh, extent)(v_dev, counts_dev)
-    else:
-        q_out = _rsvd_select_batch_columns(mesh, extent)(v_dev, counts_dev)
+    q_out = _rsvd_select_batch_columns(mesh, extent)(v_dev, counts_dev)
+    if v_dev is not q_out and isinstance(v_dev, jax.Array) and not v_dev.is_deleted():
+        v_dev.delete()
     spectra = tuple(
         np.array(s_host[i, :c], dtype=np.float64, copy=True)
         for i, c in enumerate(counts))
@@ -2191,29 +3405,42 @@ class LineSelection:
         """Overlap line-selection rSVD XLA compilation with upstream bank GPU execution."""
         from jax.sharding import NamedSharding, PartitionSpec as P
         S = jax.ShapeDtypeStruct
+        face_mode = self.execution == "face"
         n_batch = -(-self.nq // int(self.mesh.size)) * int(self.mesh.size) if self.execution == "local" else self.nq
         futures = []
         for family in self.families:
             n = int(family["rows"])
             cap = family["recipe"].get("line_direction_cap")
-            ell = _rsvd_oversampled_rank(
-                n, cap, mesh=self.mesh, face_mode=(self.execution == "face"),
+            ell_full = _rsvd_oversampled_rank(
+                n, cap, mesh=self.mesh, face_mode=face_mode,
             )
-            if ell is None:
+            if ell_full is None:
                 continue
             cap = int(cap)
-            if self.execution == "face":
-                if _should_use_distributed_rsvd_dilation(n_batch, ell):
+            tau = float(family["recipe"]["direction_cutoff"])
+            cert_floor = _rsvd_cert_floor_for_tau(tau)
+            ladder = _rsvd_adaptive_ladder(n, cap, ell_full, mesh=self.mesh, face_mode=face_mode)
+            ell = ladder[0]
+            k_cert = (
+                max(1, min(cap, ell - 1))
+                if len(ladder) == 1
+                else max(1, min(cap, ell - max(32, ell // 4)))
+            )
+            if face_mode:
+                if _should_use_distributed_rsvd_dilation(
+                    1, ell,
+                    room_bytes=getattr(self.plans[family["name"]], "budget_bytes", None),
+                ):
                     continue
-                fn = _rsvd_face_kernel(self.mesh, n, ell)
+                fn = _rsvd_face_kernel(self.mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor)
                 sh = NamedSharding(self.mesh, P(None, "x", "y"))
-                f = _compile_ahead_once(fn, S((n_batch, n, n), jnp.complex128, sharding=sh))
+                f = _compile_ahead_once(fn, S((1, n, n), jnp.complex128, sharding=sh))
                 if f is not None:
                     futures.append(f)
             else:
                 fn = _rsvd_batch_kernel(
-                    self.mesh, n, ell, cap=cap,
-                    tau=float(family["recipe"]["direction_cutoff"]),
+                    self.mesh, n, ell, cap=k_cert,
+                    tau=tau,
                     multiplet_tol=float(family["recipe"]["multiplet_relative_tolerance"]))
                 sh = NamedSharding(self.mesh, P(("x", "y"), None, None))
                 rep_sh = NamedSharding(self.mesh, P())
@@ -2255,7 +3482,7 @@ class LineSelection:
         for name, cross, fields in self.panel_fields(lines):
             arr = self.to_face(*fields)
             if keep < self.nq:
-                trimmed = _slice_face_q_4d(self.mesh, keep)(arr)
+                trimmed = slice_q_span(arr, 0, keep, mesh_xy=self.mesh)
                 if trimmed is not arr and isinstance(arr, jax.Array) and not arr.is_deleted():
                     arr.delete()
                 arr = trimmed
@@ -2483,22 +3710,236 @@ def _prepare_partners(k, W, dW, recipe, kinds, selected, index, *, real, ordered
     return {key: (state, partner) for (key, state), partner in zip(jobs, partners)}
 
 
-def _round_partner_directions_many(pairs, cutoff, *, real, kernels, eigh_plan, column_extent, tol):
-    """:func:`_round_partner_directions` of several (Q, O) pairs, each result the same arrays.
+@lru_cache(maxsize=32)
+def _partner_dedupe_batch_kernel(mesh, n: int, r: int, dtype_name: str = "complex128"):
+    """Thin-basis O(b n r^2 + b r^3) batch-layout partner dedupe (zero [b, n, n] matrices)."""
+    del n, r, dtype_name
+    from jax import shard_map
+    py = int(mesh.shape["y"])
+    batch = P(("x", "y"), None, None)
+    rep = NamedSharding(mesh, P())
+    out_u = NamedSharding(mesh, batch)
 
-    The pairs' Hermitian dedupe products are stacked slot-major ([P x E] rows, each
-    rank its own slots' rows) so the leading eigensystems of all pairs are TWO
-    batch-layout eigh calls (the scale ``top`` and the complement ``perp``), on the
-    leg's batched route where its row covers the stack (``distrib_la.local_eigh``),
-    and only every row's count reaches the host, in one read (``leading_eigenvectors_above``). Each pair's retained
-    directions are then cut back to its own carrier, the column extent of its own
-    largest count (the stacked carrier's further columns are the exact zero tail),
-    so the shapes are the per-pair call's. Face stacks, a single pair and pairs of
-    unequal shape take the per-pair call.
-    """
+    def _local(q_loc, o_loc, real_rows):
+        local_b = int(q_loc.shape[0])
+        rank = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+        live = (rank * local_b + jnp.arange(local_b)) < real_rows
+        q = jnp.where(live[:, None, None], q_loc, jnp.zeros((), q_loc.dtype))
+        o = jnp.where(live[:, None, None], o_loc, jnp.zeros((), o_loc.dtype))
+        oh_o = jnp.matmul(jnp.conj(jnp.swapaxes(o, -1, -2)), o)
+        g_top = 0.5 * (oh_o + jnp.conj(jnp.swapaxes(oh_o, -1, -2)))
+        lam_top_asc, _ = distrib_la.checked_local_eigh(g_top)
+        lam_top_max = lam_top_asc[:, -1]
+
+        qh_o = jnp.matmul(jnp.conj(jnp.swapaxes(q, -1, -2)), o)
+        rest = o - jnp.matmul(q, qh_o)
+        q_r, r_r = distrib_la.batched_chol_qr2(rest, return_r=True)
+        rr_h = jnp.matmul(r_r, jnp.conj(jnp.swapaxes(r_r, -1, -2)))
+        h_r = 0.5 * (rr_h + jnp.conj(jnp.swapaxes(rr_h, -1, -2)))
+        lam_asc, w_asc = distrib_la.checked_local_eigh(h_r)
+        lam_desc = lam_asc[:, ::-1]
+        w_desc = w_asc[:, :, ::-1]
+        u_loc = jnp.matmul(q_r, w_desc)
+
+        ok_loc = (~live) | (
+            jnp.isfinite(lam_top_max)
+            & jnp.all(jnp.isfinite(lam_desc), axis=-1)
+            & jnp.all(jnp.isfinite(u_loc), axis=(-2, -1))
+        )
+        lam_top_max = jnp.where(live, lam_top_max, 0.0)
+        lam_desc = jnp.where(live[:, None], lam_desc, 0.0)
+        u_loc = jnp.where(live[:, None, None], u_loc, jnp.zeros((), u_loc.dtype))
+        top_all = jax.lax.all_gather(lam_top_max, ("x", "y"), axis=0, tiled=True)
+        lam_all = jax.lax.all_gather(lam_desc, ("x", "y"), axis=0, tiled=True)
+        ok_all = jax.lax.all_gather(ok_loc, ("x", "y"), axis=0, tiled=True)
+        return top_all, lam_all, u_loc, ok_all
+
+    mapped = shard_map(
+        _local, mesh=mesh, in_specs=(batch, batch, P()), out_specs=(P(), P(), batch, P()),
+        check_vma=False,
+    )
+    return jax.jit(mapped, out_shardings=(rep, rep, out_u, rep))
+
+
+@lru_cache(maxsize=32)
+def _partner_dedupe_face_kernel(mesh, n: int, r: int, dtype_name: str = "complex128"):
+    """Thin-basis O(b n r^2 + b r^3) face-layout partner dedupe (zero [b, n, n] matrices)."""
+    del n, dtype_name
+    from jax import shard_map
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    r = int(r)
+    rl, cl = r // px, r // py
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    mm = lambda a, b, **kw: distrib_la.matmul(
+        a, b, mesh=mesh, backend="distributed", batched_route="auto", **kw
+    )
+
+    def _gather_small(mat_face):
+        gx = jax.lax.all_gather(mat_face, "x", axis=0)
+        gxy = jax.lax.all_gather(gx, "y", axis=0)
+        return jnp.transpose(gxy, (2, 1, 3, 0, 4)).reshape((mat_face.shape[0], r, r))
+
+    def _tile_small(mat_rep):
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        return jax.lax.dynamic_slice(
+            mat_rep, (jnp.int32(0), ix * rl, iy * cl), (mat_rep.shape[0], rl, cl)
+        )
+
+    def _solve_eigh_r0(g):
+        return _solve_eigh_r0_bcast(g, px, py)
+
+    def _face_finite_local(loc):
+        return jax.lax.pmin(
+            jnp.all(jnp.isfinite(loc), axis=(-2, -1)).astype(jnp.int32), ("x", "y")
+        ).astype(jnp.bool_)
+
+    _gather_fn = shard_map(_gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),), out_specs=P(), check_vma=False)
+    _tile_fn = shard_map(_tile_small, mesh=mesh, in_specs=(P(),), out_specs=P(None, "x", "y"), check_vma=False)
+    _eigh_fn = shard_map(_solve_eigh_r0, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()), check_vma=False)
+    _fin_fn = shard_map(_face_finite_local, mesh=mesh, in_specs=(P(None, "x", "y"),), out_specs=P(), check_vma=False)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, rep, face, rep))
+    def _run(q, o):
+        g_top = _gather_fn(mm(o, o, transa="C"))
+        g_top = 0.5 * (g_top + jnp.conj(jnp.swapaxes(g_top, -1, -2)))
+        lam_top_asc, _ = _eigh_fn(g_top)
+        lam_top_max = lam_top_asc[:, -1]
+
+        rest = o - mm(q, mm(q, o, transa="C"))
+        q_r = distrib_la.face_chol_qr2(rest, mesh, fallback_eigh=True, shifted=True)
+        r_r = _gather_fn(mm(q_r, rest, transa="C"))
+        rr_h = jnp.matmul(r_r, jnp.conj(jnp.swapaxes(r_r, -1, -2)))
+        h_r = 0.5 * (rr_h + jnp.conj(jnp.swapaxes(rr_h, -1, -2)))
+        lam_asc, w_asc = _eigh_fn(h_r)
+        lam_desc = lam_asc[:, ::-1]
+        w_desc = w_asc[:, :, ::-1]
+        u_face = mm(q_r, _tile_fn(w_desc))
+        ok = (
+            jnp.isfinite(lam_top_max)
+            & jnp.all(jnp.isfinite(lam_desc), axis=-1)
+            & _fin_fn(u_face)
+        )
+        ok_ag = shard_map(
+            lambda c: jax.lax.pmin(c, ("x", "y")),
+            mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
+        )(ok.astype(jnp.int32)).astype(jnp.bool_)
+        return lam_top_max, lam_desc, u_face, ok_ag
+
+    return _run
+
+
+def _try_thin_partner_directions(q, output, cutoff, *, real, eigh_plan, column_extent, tol):
+    """Exact thin-basis ``O(b n r^2 + b r^3)`` partner dedupe; returns ``None`` to fall back."""
+    from gw.tangential_execution import is_face
+    if (isinstance(q, jax.core.Tracer) or isinstance(output, jax.core.Tracer)
+            or q.ndim != 3 or output.ndim != 3 or q.shape != output.shape
+            or q.dtype not in (jnp.complex128, jnp.float64) or output.dtype != q.dtype):
+        return None
+    b, n, r = (int(d) for d in q.shape)
+    if (r < 1 or r > n // 2 or n < 2
+            or not (math.isfinite(float(cutoff)) and float(cutoff) >= 0.0)
+            or not (math.isfinite(float(tol)) and 0.0 <= float(tol) < 1.0)):
+        return None
+    mesh = eigh_plan.mesh
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ndev = px * py
+    face_mode = is_face(q)
+    if face_mode:
+        if px != py or (n % px) or (r % px) or r > 2560:
+            return None
+        face_sh = NamedSharding(mesh, P(None, "x", "y"))
+        if not (isinstance(q.sharding, NamedSharding) and q.sharding.is_equivalent_to(face_sh, 3)
+                and isinstance(output.sharding, NamedSharding) and output.sharding.is_equivalent_to(face_sh, 3)):
+            return None
+        itemsize = int(jnp.dtype(q.dtype).itemsize)
+        eff_room = _resolve_rep_eigh_room(getattr(eigh_plan, "budget_bytes", None), use_live_room=True)
+        if eff_room is not None and 10 * itemsize * b * r * r > max(64 << 20, int(0.15 * eff_room)):
+            return None
+        top_dev, lam_dev, u_dev, ok_dev = _partner_dedupe_face_kernel(
+            mesh, n, r, str(np.dtype(q.dtype))
+        )(q, output)
+    else:
+        if b % ndev != 0:
+            return None
+        batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+        if not (isinstance(q.sharding, NamedSharding) and q.sharding.is_equivalent_to(batch_sh, 3)
+                and isinstance(output.sharding, NamedSharding) and output.sharding.is_equivalent_to(batch_sh, 3)):
+            return None
+        top_dev, lam_dev, u_dev, ok_dev = _partner_dedupe_batch_kernel(
+            mesh, n, r, str(np.dtype(q.dtype))
+        )(q, output, device_index(mesh, int(real)))
+
+    top_h, lam_h, ok_h = jax.device_get((top_dev, lam_dev, ok_dev))
+    top_h = np.asarray(top_h, dtype=np.float64).reshape(-1)
+    lam_h = np.asarray(lam_h, dtype=np.float64).reshape((b, r))
+    ok_h = np.asarray(ok_h, dtype=bool).reshape(-1)
+    if not np.all(ok_h) or not np.all(np.isfinite(top_h)) or not np.all(np.isfinite(lam_h)):
+        if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+            u_dev.delete()
+        return None
+    thresh_mult = float(cutoff) ** 2
+    n_live = min(b, int(real))
+    counts: list[int] = []
+    for i in range(b):
+        if i >= n_live:
+            counts.append(0)
+            continue
+        t_i = float(top_h[i])
+        row = lam_h[i]
+        # Preserve leading_eigenvectors_above GATE partner_cut_check_cover when perp > top.
+        if t_i > 0.0 and float(row[0]) > (1.0 + 1e-6) * t_i:
+            if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+                u_dev.delete()
+            return None
+        if t_i <= 0.0:
+            if float(row[0]) > 0.0:
+                if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+                    u_dev.delete()
+                return None
+            counts.append(0)
+            continue
+        above = int(np.count_nonzero(row > thresh_mult * t_i))
+        c = _close_hermitian_cut(row, above, float(tol))
+        counts.append(int(c))
+    counts_t = tuple(counts)
+    largest = max(counts_t) if counts_t else 0
+    if largest == 0:
+        if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+            u_dev.delete()
+        return _times_zero(q), counts_t
+    ext = int(column_extent(largest))
+    if ext < largest or ext < 1 or (face_mode and ext % py != 0):
+        if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+            u_dev.delete()
+        return None
+    target = max(ext, r)
+    if target < largest or (face_mode and target % py != 0):
+        if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+            u_dev.delete()
+        return None
+    from common.collectives import device_put_process_local
+    counts_dev = device_put_process_local(np.asarray(counts_t, dtype=np.int64), NamedSharding(mesh, P()))
+    if face_mode:
+        q_out = _rsvd_select_face_columns(mesh, target)(u_dev, counts_dev)
+    else:
+        q_out = _rsvd_select_batch_columns(mesh, target, 3)(u_dev, counts_dev)
+    if u_dev is not q_out and isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+        u_dev.delete()
+    return q_out, counts_t
+
+
+def _round_partner_directions_many(pairs, cutoff, *, real, kernels, eigh_plan, column_extent, tol):
+    """:func:`_round_partner_directions` of several (Q, O) pairs, each result the same arrays."""
     from gw.tangential_execution import is_face
     from gw.tangential_local import _pad_columns
     count = len(pairs)
+    if count >= 1 and all(
+        not isinstance(q, jax.core.Tracer) and q.ndim == 3 and int(q.shape[-1]) <= int(q.shape[-2]) // 2
+        for q, _ in pairs
+    ):
+        return [_round_partner_directions(q, o, cutoff, real=real, kernels=kernels, eigh_plan=eigh_plan,
+                                          column_extent=column_extent, tol=tol) for q, o in pairs]
     if (count < 2 or any(is_face(q) for q, _ in pairs)
             or len({(tuple(q.shape), tuple(o.shape)) for q, o in pairs}) != 1):
         return [_round_partner_directions(q, o, cutoff, real=real, kernels=kernels, eigh_plan=eigh_plan,
@@ -2565,6 +4006,11 @@ def _round_partner_directions(q, output, cutoff, *, real, kernels, eigh_plan, co
     round, empty slots included, so a round's state list and panel widths (and
     every program keyed on them) repeat from round to round.
     """
+    thin = _try_thin_partner_directions(
+        q, output, cutoff, real=real, eigh_plan=eigh_plan, column_extent=column_extent, tol=tol
+    )
+    if thin is not None:
+        return thin
     from gw.tangential_execution import is_face
     spectral_rows = None if is_face(q) else real
     top, perp = kernels.dedupe(q, output)

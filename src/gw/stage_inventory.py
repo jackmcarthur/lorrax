@@ -264,7 +264,11 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
                tile_bytes: int | None = None,
                mesh_shape: tuple[int, int] | None = None,
                v_on_host: bool = False,
-               platform: str = "CUDA") -> dict:
+               platform: str = "CUDA",
+               n_out: int = 1,
+               direct_stream: bool = False,
+               q_store: bool = False,
+               greens: int = 2) -> dict:
     """χ₀'s sum-band layout and its bytes (subtile_stream.prepare_green_operands, the fused minimax
     kernel w_isdf._get_chi_minimax_kernel_fused), per rank.
 
@@ -282,7 +286,7 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
         kdft_kbox_chi_scratch_bytes,
         kdft_refusal,
     )
-    from gw.subtile_stream import select_subtile_2d_grid
+    from gw.subtile_stream import select_finest_subtile_grid, select_subtile_2d_grid
     from runtime.tiles import TILE_BYTES
     u = _units(d, P, mesh_shape=mesh_shape)
     px, py = _mesh_shape(P, mesh_shape)
@@ -292,34 +296,83 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
     mu, nb = u["mu"], u["nb"]
     mu_loc = max(1, mu // px)
     nu = max(1, mu // py)
+    n_out_i = max(1, int(n_out))
+    direct_s = bool(direct_stream)
+    q_store_b = bool(q_store)
+    greens_i = int(greens)
+    n_kconv = 1 if (direct_s or q_store_b) else n_out_i
+    q_eff = int(d.nq) if q_store_b else int(d.nk)
+
+    def _row_bytes(nu_val: int) -> float:
+        return C16 * (
+            greens_i * d.n_parent * d.ns * d.ns * nu_val
+            + 2 * n_kconv * q_eff * nu_val
+            + d.n_parent * d.ns * nb
+        )
 
     def _chi0_scratch_for(r_rows: int, s_nu: int) -> float:
-        tile_b = int(C16 * d.n_parent * d.ns * d.ns * int(r_rows) * int(s_nu))
+        pairs = max(1, int(r_rows) * int(s_nu))
+        tile_b = int(C16 * d.n_parent * d.ns * d.ns * pairs)
         if plat_u == "CUDA":
-            return float(chi_unfold_scratch_bytes(d.kgrid, d.ns, tile_b, optin=OPTIN_SMEM))
+            return float(chi_unfold_scratch_bytes(
+                d.kgrid, d.ns, tile_b, optin=OPTIN_SMEM,
+                pairs=pairs, n_parent=int(d.n_parent), q_store=q_store_b,
+            ))
         if plat_u == "ROCM":
             if kdft_kbox_chi_refusal(d.kgrid, d.ns) == "":
                 return float(kdft_kbox_chi_scratch_bytes(d.kgrid, d.ns, tile_b))
             if kdft_refusal(d.kgrid) != "":
-                return float(chi_unfold_scratch_bytes(d.kgrid, d.ns, tile_b, optin=0))
+                return float(chi_unfold_scratch_bytes(
+                    d.kgrid, d.ns, tile_b, optin=0,
+                    pairs=pairs, n_parent=int(d.n_parent), q_store=False,
+                ))
         return 0.0
 
-    # w_isdf._get_chi_minimax_kernel_fused row_bytes: two parent Greens (GN-PPM's real τ), one
-    # output's χ_R and its transform, and the window's ψ row.
-    row = C16 * (2 * d.n_parent * d.ns * d.ns * nu + 2 * d.nk * nu + d.n_parent * d.ns * nb)
-    window = min(tile, mu_loc * row)
-    r_1x1 = max(1, min(mu_loc, int(tile // max(row, 1.0))))
-    scr_1x1 = _chi0_scratch_for(r_1x1, nu)
-    acc0 = u["QM"]
-    consumer = acc0 + window + scr_1x1
     residents = u["F"] if v_on_host else (u["QM"] + u["F"])
     banks = (px + py) * u["F1"]
     room = max(0.0, lim - residents)
     headroom_target = max(0.0, 0.84 * lim - residents)
-    gate_1x1 = min(0.90 * room, headroom_target)
+    tiny_1x1_cap = min(0.05 * lim, 0.25 * room)
+    gate_1x1 = min(0.90 * room, max(headroom_target, tiny_1x1_cap))
+    win_tile = float(min(int(tile), max(64 << 20, int(0.25 * room))))
+
+    chunk_cap: int | None = None
+    if direct_s:
+        if room <= 0.0:
+            chunk_cap = int(TILE_BYTES)
+        else:
+            raw_cap = min(float(TILE_BYTES), 0.25 * room)
+            chunk_cap = int(memory.snap_pow2_bucket(raw_cap, floor=64 << 20, ceil=int(TILE_BYTES)))
+
+    def _direct_chunk_buf(s_nu: int, r_val: int) -> float:
+        if not direct_s:
+            return 0.0
+        import minimax as _minimax
+        from runtime.tiles import tile_units as _tile_units
+        cb = 2 * 16 * int(d.nq) * int(r_val) * int(s_nu)
+        ch = max(1, int(_tile_units(cb, int(_minimax.RESPONSE_NODE_CAPACITY), cap_bytes=chunk_cap)))
+        return float(ch * cb)
+
+    # w_isdf._get_chi_minimax_kernel_fused row_bytes: two parent Greens (GN-PPM's real τ), one
+    # output's χ_R and its transform, and the window's ψ row.
+    row = _row_bytes(nu)
+    r_1x1 = max(1, min(mu_loc, int(tile // max(row, 1.0))))
+    window = float(r_1x1) * row
+    scr_1x1 = _chi0_scratch_for(r_1x1, nu)
+    chunk_1x1 = _direct_chunk_buf(nu, r_1x1)
+    acc0 = float(n_out_i) * u["QM"]
+    acc_1x1 = (
+        2.0 * acc0 if (v_on_host and not direct_s and n_out_i >= 2) else acc0
+    )
+    d2h_1x1 = (
+        (min(float(64 << 20), acc0) if direct_s else min(float(256 << 20), acc0))
+        if v_on_host
+        else 0.0
+    )
+    consumer = acc_1x1 + d2h_1x1 + window + chunk_1x1 + scr_1x1
     if banks + consumer <= gate_1x1:
         return dict(layout="axis", residents=residents, xla=banks + consumer,
-                    banks=banks, acc0=acc0, window=window, scratch=scr_1x1,
+                    banks=banks, acc0=acc_1x1, d2h_strip=d2h_1x1, window=window, scratch=scr_1x1,
                     source=f"axis banks (px+py) F1 + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
                            "row window")
     is_cpu = (plat_u == "CPU")
@@ -327,40 +380,57 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
         # Wave 27C/27D: 2D (mu_b, nu_c) sub-tile "axis" shrinks psi banks by (1/N_mu, 1/N_nu);
         # when v_on_host=True, acc0 also streams directly into QHostSpill (shrinking acc0 by
         # 1/(N_mu*N_nu)), whereas resident screening keeps acc0 resident on GPU.
-        _last_terms: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+        _last_terms: dict[tuple[int, int], tuple[float, float, float, float, float, float]] = {}
 
         def _need_chi_sub(s_mu: int, s_nu: int) -> float:
             psi_sub = C16 * d.n_parent * d.ns * nb * (s_mu + s_nu)
-            acc_sub = C16 * d.nq * s_mu * s_nu if v_on_host else acc0
-            row_sub = C16 * (2 * d.n_parent * d.ns * d.ns * s_nu + 2 * d.nk * s_nu + d.n_parent * d.ns * nb)
-            win_sub = min(tile, s_mu * row_sub)
-            r_sub = max(1, min(s_mu, int(tile // max(row_sub, 1.0))))
+            acc_raw = C16 * float(n_out_i) * float(d.nq) * float(s_mu) * float(s_nu)
+            acc_sub = (
+                (2.0 * acc_raw if (not direct_s and n_out_i >= 2) else acc_raw)
+                if v_on_host
+                else (acc0 + acc_raw)
+            )
+            d2h_strip = (
+                (min(float(64 << 20), acc_raw) if direct_s else min(float(256 << 20), acc_raw))
+                if v_on_host
+                else 0.0
+            )
+            row_sub = _row_bytes(s_nu)
+            r_sub = max(1, min(s_mu, int(win_tile // max(row_sub, 1.0))))
+            win_sub = float(r_sub) * row_sub
+            chunk_sub = _direct_chunk_buf(s_nu, r_sub)
             scr_sub = _chi0_scratch_for(r_sub, s_nu)
-            _last_terms[(s_mu, s_nu)] = (psi_sub, acc_sub, win_sub, scr_sub)
-            return psi_sub + acc_sub + win_sub + scr_sub
+            _last_terms[(s_mu, s_nu)] = (psi_sub, acc_sub, d2h_strip, win_sub, chunk_sub, scr_sub)
+            return psi_sub + acc_sub + d2h_strip + win_sub + chunk_sub + scr_sub
 
         sel = select_subtile_2d_grid(
             mu_loc, nu, need_bytes_fn=_need_chi_sub, room_bytes=room, safety=0.90,
             headroom_target_bytes=headroom_target, max_slabs=32, ns=d.ns,
         )
+        if sel is None and v_on_host:
+            sel = select_finest_subtile_grid(
+                mu_loc, nu, max_slabs=32, ns=d.ns,
+            )
         if sel is not None:
             n_mu, n_nu, s_mu, s_nu = sel
-            psi_sub, acc_sub, win_sub, scr_sub = _last_terms[(s_mu, s_nu)]
+            if (s_mu, s_nu) not in _last_terms:
+                _need_chi_sub(s_mu, s_nu)
+            psi_sub, acc_sub, d2h_strip, win_sub, chunk_sub, scr_sub = _last_terms[(s_mu, s_nu)]
             spill_tag = ", host-spill" if v_on_host else ", resident acc0"
             return dict(
                 layout="axis", subtile_2d=(n_mu, n_nu),
-                residents=residents, xla=psi_sub + acc_sub + win_sub + scr_sub,
-                banks=psi_sub, acc0=acc_sub, window=win_sub, scratch=scr_sub,
+                residents=residents, xla=psi_sub + acc_sub + d2h_strip + win_sub + chunk_sub + scr_sub,
+                banks=psi_sub, acc0=acc_sub, d2h_strip=d2h_strip, window=win_sub, scratch=scr_sub,
                 source=(f"axis {n_mu}x{n_nu} sub-tiles (S={s_mu}x{s_nu}{spill_tag}) "
                         f"+ one {win_sub / GB:.2f} GB row window"),
             )
     if residents + banks + consumer <= lim:
         return dict(layout="axis", residents=residents, xla=banks + consumer,
-                    banks=banks, acc0=acc0, window=window, scratch=scr_1x1,
+                    banks=banks, acc0=acc_1x1, d2h_strip=d2h_1x1, window=window, scratch=scr_1x1,
                     source=f"axis banks (px+py) F1 + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
                            "row window")
     return dict(layout="face", residents=residents, xla=consumer,
-                banks=0.0, acc0=acc0, window=window, scratch=scr_1x1,
+                banks=0.0, acc0=acc_1x1, d2h_strip=d2h_1x1, window=window, scratch=scr_1x1,
                 source=f"face (borrowed canonical faces) + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
                        "row window")
 
@@ -538,6 +608,7 @@ def sigma_subtile_2d_route(
     nb_override: int | None = None,
     row_w_extra_col: float = 0.0,
     row_w_extra_const: float = 0.0,
+    is_tangential_synth: bool = False,
 ) -> dict | None:
     """Analytical 2D ``(N_mu, N_nu)`` sub-tile ``"axis"`` Sigma route via :func:`gw.ppm_tau_kernel.choose_sigma_subtile_plan`.
 
@@ -557,6 +628,7 @@ def sigma_subtile_2d_route(
         pole_store=pole_store,
         budget_bytes=budget,
         static=bool(static),
+        is_tangential_synth=bool(is_tangential_synth),
         fused_w=fused_w,
         stores_rows_in_kernel=stores_rows_in_kernel,
         scratch_for=scratch_for,

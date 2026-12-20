@@ -11,13 +11,48 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from lxkit import (device_put_process_local, device_put_process_local_cached,
                    memory, ordered_psum)
 from distrib_la._result_check import _DeferredContextJit, checked_program
-from distrib_la.local_lu import solve_local
+from distrib_la.local_lu import solve_local, tri_solve_local
 from distrib_la.plan import plan, _exchange, ensure_sharding
 from distrib_la.resolve import resolve_backend, mesh_platform
 from distrib_la.workspace import local_lu_workspace, lu_workspace_query, provider_contexts
 
 
 _LOWER_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+#: Small-matrix ceiling (matching ``isdf.galerkin._LOEWDIN_LOCAL_MAX_N``) below
+#: which ``solve_nonnegative_quadratic`` routes to ``_local_fused`` on every
+#: platform (CUDA, ROCm, CPU) unless ``LORRAX_FORCE_DISTRIBUTED_LA`` is set.
+_LOCAL_FUSED_MAX_N = 64
+
+#: Minimum diagonal pivot accepted from Cholesky on unit-diagonal scaled SPD
+#: principal blocks before falling back to pivoted LU inside ``lax.cond``.
+_CHOL_DIAG_MIN = 1e-12
+
+
+def _solve_spd_local(system, rhs):
+    """Cholesky-first solve for unit-diagonal SPD ``system @ x = rhs`` with LU fallback.
+
+    Uses ``jnp.linalg.cholesky`` (1/3 n^3, zero pivoting) + ``tri_solve_local``
+    (ROCm >2^31-byte span safe) and falls back inside ``lax.cond`` to
+    :func:`solve_local` whenever Cholesky produces non-finite entries or a
+    near-singular diagonal pivot.
+    """
+    chol = jnp.linalg.cholesky(system)
+    chol_ok = (
+        jnp.all(jnp.isfinite(chol))
+        & jnp.all(jnp.diag(chol) > jnp.asarray(_CHOL_DIAG_MIN, dtype=system.dtype))
+    )
+
+    def _from_chol(_):
+        y = tri_solve_local(chol, rhs, transpose=False)
+        return tri_solve_local(chol, y, transpose=True)
+
+    return jax.lax.cond(
+        chol_ok,
+        _from_chol,
+        lambda _: solve_local(system, rhs),
+        operand=None,
+    )
 
 
 def _operand_sig(operands):
@@ -84,33 +119,12 @@ def _lower(fn, operands, mesh, label, *, linear=None, agree=False):
     return run, price
 
 
-def _compile(fn, operands, mesh, label):
-    run, price = _lower(fn, operands, mesh, label)
-    memory.admit(label, (("distributed face", price),), memory.room())
-    return run
-
-
 @lru_cache(maxsize=8)
 def _programs(mesh, n, n_logical, linear):
-    # Plan equality excludes room. This is one system with nrhs=Py<=n,
-    # so a concrete provider always has the same one-round executable.
+    """Minimal principal-system solver bundle retained for :func:`_principal` admission."""
     face = NamedSharding(mesh, P("x", "y"))
     rows = NamedSharding(mesh, P("x"))
-    replicated = NamedSharding(mesh, P())
-    logical = jnp.arange(n) < n_logical
-    # One RHS copy per y column keeps its layout legal without gathering A.
     nrhs = int(mesh.shape["y"])
-
-    def normalize(a, b):
-        diagonal = jnp.diag(a)
-        valid = jnp.all(jnp.where(logical, diagonal > 0, True))
-        scale = jnp.sqrt(jnp.where(logical, diagonal, 1.0))
-        h = a / scale[:, None] / scale[None, :]
-        h = jnp.where(logical[:, None] & logical[None, :], h, 0.0)
-        h = h + jnp.diag((~logical).astype(a.dtype))
-        c = jnp.where(logical, b / scale, 0.0)
-        valid = valid & jnp.all(jnp.isfinite(h)) & jnp.all(jnp.isfinite(c))
-        return h, c, scale, logical & (c > 0), valid
 
     def solve(h, c, free):
         system = jnp.where(free[:, None] & free[None, :], h, 0.0)
@@ -118,38 +132,9 @@ def _programs(mesh, n, n_logical, linear):
         rhs = jnp.broadcast_to(jnp.where(free, c, 0.0)[:, None], (n, nrhs))
         return linear.batched(system[None], rhs[None])[0, :, 0]
 
-    def inspect(h, c, z, free):
-        hz = h @ z
-        gradient = hz - c
-        # A backward-error scale, invariant to a common rescaling of A/b.
-        eps = jnp.finfo(h.dtype).eps
-        tiny = jnp.finfo(h.dtype).tiny
-        xtol = 64 * n_logical * eps * jnp.maximum(tiny, jnp.max(jnp.abs(z)))
-        gtol = 64 * n_logical * eps * jnp.maximum(
-            tiny, jnp.maximum(jnp.max(jnp.abs(c)), jnp.max(jnp.abs(hz))))
-        bad = logical & jnp.where(free, z < -xtol, gradient < -gtol)
-        residual = jnp.max(jnp.where(free, jnp.abs(gradient), 0.0))
-        finite = jnp.all(jnp.isfinite(z)) & jnp.all(jnp.isfinite(gradient))
-        return bad, jnp.array([jnp.sum(bad), finite,
-                               residual / jnp.maximum(gtol, tiny)])
-
-    def pivot(free, bad, block):
-        last = jnp.max(jnp.where(bad, jnp.arange(n), -1))
-        flip = jnp.where(block, bad, jnp.arange(n) == last)
-        return logical & (free ^ flip)
-
-    def finish(z, scale):
-        return jnp.where(logical, jnp.maximum(z, 0.0) / scale, 0.0)
-
     return (
-        jax.jit(normalize, in_shardings=(face, rows),
-                out_shardings=(face, rows, rows, rows, replicated),
-                donate_argnums=(0, 1)),
+        None,
         checked_program(solve, mesh, rows, in_shardings=(face, rows, rows)),
-        jax.jit(inspect, in_shardings=(face, rows, rows, rows),
-                out_shardings=(rows, replicated)),
-        jax.jit(pivot, in_shardings=(rows, rows, replicated), out_shardings=rows),
-        jax.jit(finish, in_shardings=(rows, rows), out_shardings=rows),
     )
 
 
@@ -208,19 +193,61 @@ def _raw_batched_solve_lu(linear, mesh, n: int, one_tile: bool):
     return lambda a3, b3: linear.batched(a3, b3)
 
 
+def _raw_batched_solve_spd(linear, mesh, n: int, one_tile: bool):
+    """Cholesky-first trace-safe distributed SPD solve with automatic LU fallback.
+
+    On ``native2d`` (pure-JAX 2D blocked Cholesky + ``potrs``, which returns NaN
+    rather than throwing on non-PD blocks), factors ``L L^T = A`` with 2x fewer
+    flops and O(n/b) vs O(n) collectives, falling back inside ``lax.cond`` to
+    :func:`_raw_batched_solve_lu` if any entry of ``L`` is non-finite or near
+    singular.  Vendor FFI LU plans (``cusolvermp`` / ``scalapack``) remain on
+    ``solve_lu`` because ``cusolverMpPotrf`` aborts with an FFI error on
+    ``info != 0`` rather than returning NaN and carries separate workspace pricing.
+    """
+    raw_lu = _raw_batched_solve_lu(linear, mesh, n, one_tile)
+    if getattr(linear, "backend", None) != "native2d":
+        return raw_lu
+    from distrib_la._native2d import (
+        batched_distributed_potrs as native2d_potrs,
+        cholesky as native2d_cholesky,
+    )
+
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    replicated = NamedSharding(mesh, P())
+
+    def _solve_native2d_spd(a3, b3):
+        a3_sh = ensure_sharding(a3, face3)
+        b3_sh = ensure_sharding(b3, face3)
+        chol3 = native2d_cholesky(a3_sh, mesh=mesh)
+        chol_ok = jax.lax.with_sharding_constraint(
+            jnp.all(jnp.isfinite(chol3))
+            & jnp.all(jnp.diagonal(chol3, axis1=-2, axis2=-1) > jnp.asarray(_CHOL_DIAG_MIN, dtype=chol3.dtype)),
+            replicated,
+        )
+        return jax.lax.cond(
+            chol_ok,
+            lambda _: native2d_potrs(chol3, b3_sh, mesh=mesh),
+            lambda _: raw_lu(a3_sh, b3_sh),
+            operand=None,
+        )
+
+    return _solve_native2d_spd
+
+
 @lru_cache(maxsize=8)
-def _fused_program(mesh, n, n_logical, linear, one_tile=False):
+def _fused_program(mesh, n, n_logical, linear, one_tile=False, *, use_local: bool = False):
     """Single cached active-set NNLS executable (``normalize -> while_loop -> finish``).
 
     Zero per-pivot host syncs and one compiled program across all active-set
     pivots and ``maxiter`` values (``maxiter`` is a traced ``int32`` scalar).
-    When ``linear.backend == 'one_device'``, gathers the fitting matrix once,
-    runs the entire principal-pivot ``lax.while_loop`` locally on rank-(0,0)
-    via ``solve_local`` (zero collectives inside the loop), and broadcasts the
-    final vector and status once via ``ordered_psum`` for bit-identical cross-rank
-    consensus. Distributed backends keep ``H`` strictly sharded on ``P('x','y')``
-    and wrap the executable with ``_DeferredContextJit`` so pricing never opens
-    vendor contexts prematurely.
+    When ``use_local=True``, ``linear is None``, or ``linear.backend == 'one_device'``,
+    gathers the fitting matrix once, runs the entire principal-pivot
+    ``lax.while_loop`` locally on rank-(0,0) via ``solve_local`` (zero
+    collectives inside the loop), and broadcasts the final vector and status
+    once via ``ordered_psum`` for bit-identical cross-rank consensus.
+    Distributed backends keep ``H`` strictly sharded on ``P('x','y')`` and wrap
+    the executable with ``_DeferredContextJit`` so pricing never opens vendor
+    contexts prematurely.
     """
     face = NamedSharding(mesh, P("x", "y"))
     rows = NamedSharding(mesh, P("x"))
@@ -228,7 +255,7 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False):
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     nrhs = py
 
-    if getattr(linear, "backend", None) == "one_device":
+    if use_local or linear is None or getattr(linear, "backend", None) == "one_device":
         def _local_fused(a_loc, b_loc, maxiter_i32):
             a_full = a_loc
             if px > 1:
@@ -269,7 +296,7 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False):
                     system = jnp.where(free[:, None] & free[None, :], h, 0.0)
                     system = jnp.where(eye_mask & (~free[:, None]), jnp.ones((), h.dtype), system)
                     rhs = jnp.where(free, c, 0.0)
-                    z_new = solve_local(system, rhs)
+                    z_new = _solve_spd_local(system, rhs)
                     hz = h @ z_new
                     gradient = hz - c
                     xtol = 64 * n_logical * eps * jnp.maximum(tiny, jnp.max(jnp.abs(z_new)))
@@ -365,7 +392,24 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False):
         )
 
     face3 = NamedSharding(mesh, P(None, "x", "y"))
-    raw_solve = _raw_batched_solve_lu(linear, mesh, n, bool(one_tile))
+    raw_solve = _raw_batched_solve_spd(linear, mesh, n, bool(one_tile))
+
+    def _set_inactive_diag_local(mat_loc, active_x):
+        ix = jax.lax.axis_index("x")
+        iy = jax.lax.axis_index("y")
+        nx_l, ny_l = int(mat_loc.shape[0]), int(mat_loc.shape[1])
+        r_idx = ix * nx_l + jnp.arange(nx_l, dtype=jnp.int32)
+        c_idx = iy * ny_l + jnp.arange(ny_l, dtype=jnp.int32)
+        on_diag = r_idx[:, None] == c_idx[None, :]
+        return jnp.where(on_diag & (~active_x)[:, None], jnp.asarray(1.0, dtype=mat_loc.dtype), mat_loc)
+
+    _set_inactive_diag = jax.shard_map(
+        _set_inactive_diag_local,
+        mesh=mesh,
+        in_specs=(P("x", "y"), P("x")),
+        out_specs=P("x", "y"),
+        check_vma=False,
+    )
 
     def _dist_fused(a, b, maxiter_i32):
         idx_n = jnp.arange(n, dtype=jnp.int32)
@@ -377,9 +421,8 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False):
         )
         scale = jax.lax.with_sharding_constraint(jnp.sqrt(safe_diag), rows)
         h = a / scale[:, None] / scale[None, :]
-        h = jnp.where(logical[:, None] & logical[None, :], h, 0.0)
-        h = h + jnp.diag((~logical).astype(a.dtype))
-        h = jax.lax.with_sharding_constraint(h, face)
+        h = jax.lax.with_sharding_constraint(jnp.where(logical[:, None] & logical[None, :], h, 0.0), face)
+        h = jax.lax.with_sharding_constraint(_set_inactive_diag(h, logical), face)
         c = jax.lax.with_sharding_constraint(jnp.where(logical, b / scale, 0.0), rows)
         valid = diag_ok & jnp.all(jnp.isfinite(h)) & jnp.all(jnp.isfinite(c))
         valid = jax.lax.with_sharding_constraint(valid, replicated)
@@ -393,9 +436,8 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False):
 
         def body_fn(carry):
             it, free, _z, best, pat, _done, _failed, _cnt, _res = carry
-            system = jnp.where(free[:, None] & free[None, :], h, 0.0)
-            system = system + jnp.diag((~free).astype(h.dtype))
-            system = jax.lax.with_sharding_constraint(system, face)
+            system = jax.lax.with_sharding_constraint(jnp.where(free[:, None] & free[None, :], h, 0.0), face)
+            system = jax.lax.with_sharding_constraint(_set_inactive_diag(system, free), face)
             rhs = jnp.broadcast_to(jnp.where(free, c, 0.0)[:, None], (n, nrhs))
             rhs = jax.lax.with_sharding_constraint(rhs, face)
             z_new = raw_solve(
@@ -476,35 +518,62 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False):
     return _DeferredContextJit(jitted)
 
 
-def _admit_fused(mesh, n, n_logical, linear, operands):
+def _admit_fused_local_floor_bytes(mesh, n: int, dtype, local_linear) -> int:
+    """Zero-compile analytic lower bound on local fused active-set bytes per rank."""
+    item = int(np.dtype(dtype).itemsize)
+    cuda_lu_ws = (
+        int(local_lu_workspace(mesh, int(n), dtype))
+        if (local_linear is not None
+            and getattr(local_linear, "backend", None) == "one_device"
+            and mesh_platform(mesh) == "CUDA")
+        else 0
+    )
+    return 2 * item * int(n) * int(n) + cuda_lu_ws
+
+
+def _admit_fused(mesh, n, n_logical, linear, operands, *, use_local: bool = False,
+                 room: int | None = None):
     """Admit the fused active-set program with a real, lazily priced mesh backup."""
     label = "nonnegative quadratic principal solve"
+    room = memory.room() if room is None else int(room)
+    is_local = bool(use_local) or linear is None or getattr(linear, "backend", None) == "one_device"
+    if is_local:
+        local_linear = None if use_local else linear
+        held: dict = {}
+
+        def backup():
+            backend = resolve_backend("solve_lu", "distributed", mesh, n=n, size_route=False)
+            other = plan("solve_lu", mesh, backend=backend, n=n, batched_route="auto")
+            other_one_tile = (
+                bool(other.lu_one_tile(n)) if getattr(other, "backend", None) == "cusolvermp" else False
+            )
+            other_fn = _fused_program(mesh, n, n_logical, other, other_one_tile)
+            other_run, other_price = _lower(other_fn, operands, mesh, label, linear=other, agree=True)
+            held["distributed face"] = other_run
+            return other_price
+
+        if (
+            int(mesh.size) > 1
+            and _admit_fused_local_floor_bytes(mesh, n, operands[0].dtype, local_linear) > room
+        ):
+            routes = [("distributed face", backup())]
+        else:
+            fn = _fused_program(mesh, n, n_logical, None, False, use_local=True)
+            agree_local = (local_linear is not None and local_linear.backend == "one_device")
+            run, price = _lower(fn, operands, mesh, label, linear=local_linear, agree=agree_local)
+            route_name = "local_fused" if (use_local or local_linear is None) else local_linear.backend
+            held[route_name] = run
+            routes = [(route_name, price), ("distributed face", backup)]
+            if price.bytes() > room:
+                routes = [("distributed face", backup())]
+        chosen = memory.admit(label, routes, room)
+        return held[chosen]
+
     one_tile = bool(linear.lu_one_tile(n)) if getattr(linear, "backend", None) == "cusolvermp" else False
     fn = _fused_program(mesh, n, n_logical, linear, one_tile)
-    run, price = _lower(fn, operands, mesh, label, linear=linear,
-                        agree=linear.backend == "one_device")
-    held = {linear.backend: run}
-
-    def backup():
-        backend = resolve_backend("solve_lu", "distributed", mesh, n=n, size_route=False)
-        other = plan("solve_lu", mesh, backend=backend, n=n, batched_route="auto")
-        other_one_tile = (
-            bool(other.lu_one_tile(n)) if getattr(other, "backend", None) == "cusolvermp" else False
-        )
-        other_fn = _fused_program(mesh, n, n_logical, other, other_one_tile)
-        other_run, other_price = _lower(other_fn, operands, mesh, label, linear=other, agree=True)
-        held["distributed face"] = other_run
-        return other_price
-
-    routes = [(linear.backend, price)]
-    if linear.backend == "one_device":
-        routes.append(("distributed face", backup))
-    room = memory.room()
-    if linear.backend == "one_device" and price.bytes() > room:
-        # A whole matrix is eligible only within the planning room.
-        routes = [("distributed face", backup())]
-    chosen = memory.admit(label, routes, room)
-    return held[chosen]
+    run, price = _lower(fn, operands, mesh, label, linear=linear, agree=False)
+    memory.admit(label, [(linear.backend, price)], room)
+    return run
 
 
 def solve_nonnegative_quadratic(a, b, *, mesh, n_logical, maxiter=None):
@@ -564,11 +633,22 @@ def solve_nonnegative_quadratic(a, b, *, mesh, n_logical, maxiter=None):
         b = device_put_process_local(np.asarray(b, dtype=np.float64), rows)
     maxiter_dev = device_put_process_local_cached(np.int32(maxiter), rep)
     room = memory.room()
-    backend = (resolve_backend("solve_lu", "distributed", mesh, n=n, room=room)
-               if mesh_platform(mesh) == "CUDA" else "distributed")
-    linear = plan("solve_lu", mesh, backend=backend, n=n,
-                  batched_route="auto", budget_bytes=room)
-    run = _admit_fused(mesh, n, n_logical, linear, (a, b, maxiter_dev))
+    from distrib_la import resolve as _resolve
+    plat = _resolve.mesh_platform(mesh)
+    use_local_small = (n <= _LOCAL_FUSED_MAX_N and not memory.force_distributed_la())
+    if plat in ("CUDA", "ROCM"):
+        backend = resolve_backend("solve_lu", "distributed", mesh, n=n, room=room)
+        linear = plan("solve_lu", mesh, backend=backend, n=n,
+                      batched_route="auto", budget_bytes=room)
+    elif use_local_small:
+        linear = None
+    else:
+        linear = plan("solve_lu", mesh, backend="distributed", n=n,
+                      batched_route="auto", budget_bytes=room)
+    run = _admit_fused(
+        mesh, n, n_logical, linear, (a, b, maxiter_dev),
+        use_local=use_local_small, room=room,
+    )
     x_out, status = run(a, b, maxiter_dev)
     valid_s, done_s, failed_s, count_s, res_s = np.asarray(status.addressable_data(0))
     if not bool(valid_s):

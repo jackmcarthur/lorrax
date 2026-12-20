@@ -812,7 +812,9 @@ def test_w29_3_choose_sigma_pole_slabs_tangential_fast_path_and_tight(monkeypatc
     assert plan_tight is not None and plan_tight.is_2d_axis
     assert plan_tight.n_slabs >= 2
 
-    # (d) 80 Ry 8x8 86.9k (16xA100, 63.43 GB): selects 2x2 sub-tile "axis" (pole_bytes=0)!
+    # (d) 80 Ry 8x8 86.9k (16xA100, 63.43 GB): cost-aware 2D sub-tile "axis" picks
+    #     (4, 2) with large R >= 1024 and W_max <= 4 (8.75x fewer window launches than
+    #     first-fit (3, 2) at R=208, W_max=35)!
     n_rmu_86 = 86912
     F_86 = 16.0 * 5 * 20032 * 1 * n_rmu_86 / 16.0
     m86, kp86, qw86 = _make_scaling_planner_stubs(
@@ -827,7 +829,8 @@ def test_w29_3_choose_sigma_pole_slabs_tangential_fast_path_and_tight(monkeypatc
         tangential_row_w_extra_col=16.0 * 5, tangential_row_w_extra_const=16.0 * 5 * 8,
     )
     assert plan_86 is not None and plan_86.is_2d_axis
-    assert (plan_86.n_row_slabs, plan_86.n_col_slabs) == (3, 2)
+    assert (plan_86.n_row_slabs, plan_86.n_col_slabs) == (4, 2)
+    assert plan_86.R >= 1024 and plan_86.W_max <= 4
 
 
 # ===========================================================================

@@ -61,7 +61,7 @@ def read_wfn_k_list(wfn_file):
 
 def create_bsemat_file(path, *, wfn_file, kpts, kgrid, nvb, ncb, extended, icutv,
                        ecuts, ecutg, efermi, nspinor, ns=1, qflag=1,
-                       exciton_Q_shift=(0.0, 0.0, 0.0)):
+                       exciton_Q_shift=(0.0, 0.0, 0.0), nranks=None):
     """Write the header and empty contiguous matrix datasets (serial h5py, rank 0).
 
     ``mf_header`` is copied from the coarse WFN byte for byte, so absorption
@@ -77,7 +77,11 @@ def create_bsemat_file(path, *, wfn_file, kpts, kgrid, nvb, ncb, extended, icutv
     nk = int(np.asarray(kpts).shape[0])
     shape = matrix_shape(nk, n1b, n2b, ns)
     i4 = np.int32
-    prestripe_new_file(path, expected_bytes=len(MATRICES) * math.prod(shape) * 8)
+    prestripe_new_file(
+        path,
+        expected_bytes=len(MATRICES) * math.prod(shape) * 8,
+        nranks=nranks,
+    )
     with open_h5_settled(wfn_file, "r") as w, h5py.File(path, "w") as f:
         w.copy("mf_header", f)
         f["bse_header/versionnumber"] = i4(VERSION)

@@ -105,7 +105,9 @@ def _record_receipt(root, stage, receipt):
               f"seconds={receipt.get('seconds', {})}")
 
 
-def _authenticated_constructor_resume(root, identity, recipe, *, photon=False, coulomb_sha256=None):
+def _authenticated_constructor_resume(
+    root, identity, recipe, *, photon=False, coulomb_sha256=None, require_held: bool = False,
+):
     """Authenticate a complete producer bank before preserving it.
 
     This is deliberately narrower than restart: it resumes only the missing
@@ -150,6 +152,11 @@ def _authenticated_constructor_resume(root, identity, recipe, *, photon=False, c
             bank_path, expected_identity=identity, mesh_xy=None,
             require_complete=True, expected_recipe=recipe, collective=False)
     except (KeyError, OSError, TypeError, ValueError):
+        return False
+    if require_held and (
+        bool(header.get('held_samples_omitted', False))
+        or bool(bank_receipt.get('held_samples_omitted', False))
+    ):
         return False
     return ('photon_layout' in header) == photon
 
@@ -411,18 +418,23 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
     ledger = meta.tangential_capacity
     ordered = bool(photon) or not bool(sym.trs_allowed)
     nq = len(np.asarray(sym.q_irr_full_idx))
+    carrier = (
+        getattr(meta.mu_basis, "n_packed", meta.mu_basis.n_canonical)
+        if photon is None else photon.packed_extent
+    )
     R = tangential_bank_payload_bytes(meta, recipe=meta.tangential_recipe,
                                        ordered=ordered, nq=nq, mesh_xy=mesh_xy,
                                        line_widths=line_width_bounds(meta, mesh_xy=mesh_xy,
                                            photon_bases=None if photon is None else mu_bases),
                                        photon_extent=None if photon is None else photon.packed_extent,
-                                       photon_bases=None if photon is None else mu_bases)
+                                       photon_bases=None if photon is None else mu_bases,
+                                       carrier=None if (config.debug.write_w or photon is not None) else carrier)
     receipt = dict(residence="file", payload_bytes_per_rank=R,
+                   residence_bytes_per_rank=int(R),
                    payload_bytes_total=R * int(mesh_xy.size))
     if config.debug.write_w:
         receipt["reason"] = "write_w export"
         return None, receipt
-    carrier = meta.mu_basis.n_canonical if photon is None else photon.packed_extent
     bank_label = str(root / "bank.h5")
 
     def _local_vmrss_bytes() -> int:
@@ -489,13 +501,26 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
             upstream=upstream, ordered=ordered, odd_moments=ordered, nq=nq)[0]
     without = route(())
     stage = f"bank_resident.{label}"
-    ledger.reserve(stage, resident_bytes_per_rank=R, workspace_bytes_per_rank=0,
-                   concurrent_with=())
+    # Probe route stability using a non-booking preview row so falling back to
+    # host never leaks a ledger.reserve() entry or memory.book() charge.
+    accepted = getattr(ledger, "_accepted", None)
+    if isinstance(accepted, dict) and stage not in accepted:
+        probe_row = ledger.preview(
+            resident_bytes_per_rank=R, workspace_bytes_per_rank=0, concurrent_with=(),
+        )
+        accepted[stage] = probe_row
+        try:
+            execution = route((stage,))
+        finally:
+            accepted.pop(stage, None)
+    else:
+        execution = route((stage,))
     # The constructor must keep the layout it would have chosen without the
     # payload live, so residency never changes the route.
-    execution = route((stage,))
     if execution != without:
         return host("constructor would change route with the payload live")
+    ledger.reserve(stage, resident_bytes_per_rank=R, workspace_bytes_per_rank=0,
+                   concurrent_with=())
     receipt.update(residence="device", stage=stage,
                    reason="payload, one read copy and the unchanged constructor route fit")
     return ResidentBankPayload(mesh_xy, carrier=carrier, label=bank_label), receipt
@@ -874,9 +899,14 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
             if complete:
                 log.info(f"tangential output: complete model retained at {model}; refusing rebuild")
                 raise ValueError(f"GATE tangential_output: complete model {model}; use its compatible restart member or a fresh run directory")
+            from .response_bank import _bank_strict_diagnostics
             if _authenticated_constructor_resume(
                 root, identity, recipe, photon=photon,
-                coulomb_sha256=(v_bispinor_sha256 if photon else (None if coulomb is None else coulomb['sha256']))
+                coulomb_sha256=(v_bispinor_sha256 if photon else (None if coulomb is None else coulomb['sha256'])),
+                require_held=bool(
+                    getattr(getattr(config, "debug", None), "write_w", False)
+                    or _bank_strict_diagnostics(config)
+                ),
             ):
                 log.info(f"tangential output: authenticated complete bank retained at {root}; resuming constructor")
                 stale = [name for name in (_SECTOR_OUTPUTS if photon else ())
@@ -943,7 +973,8 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
             ledger.live_stages = (residence["stage"],)
         bank = dict(path=str(root / "bank.h5") if resident is None else resident,
                     identity=identity, tables=tables, coulomb=coulomb, root=str(root),
-                    host_staging_plan=host_staging_plan, wfns=wfns)
+                    host_staging_plan=host_staging_plan, wfns=wfns,
+                    residence_bytes_per_rank=int(residence.get("residence_bytes_per_rank", 0)))
         if photon:
             bank.update(photon_layout=photon_layout, mu_bases=mu_bases,
                         bispinor_v_q_path=bispinor_v_q_path,

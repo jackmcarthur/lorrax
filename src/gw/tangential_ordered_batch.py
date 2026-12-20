@@ -18,6 +18,16 @@ from gw.tangential_ordered_tail import (
 )
 
 
+def _pow2_bucket(v: int, cap: int, column_extent=None) -> int:
+    """Snap a local ordered-tail extent to a power of 2 (floor 8), clamped to ``cap`` when ``v <= cap``."""
+    n = max(1, int(v))
+    cap_i = max(1, int(cap))
+    p2 = 8 if n <= 8 else (1 << (n - 1).bit_length())
+    if n <= cap_i:
+        return min(p2, cap_i)
+    return int(column_extent(p2)) if column_extent is not None else p2
+
+
 @lru_cache(maxsize=None)
 def _program(mesh, extents, plans):
     from distrib_la import checked_local_eigh
@@ -110,10 +120,11 @@ def project_local(
     high = totals - low
     opt = window.n_centroids - low
     extra = np.full_like(opt, window.target - window.n_centroids)
-    sizes = tuple(
-        int(column_extent(int(v.max()))) for v in (high, high - opt, opt + extra)
-    )
     width = int(column_extent(window.target))
+    sizes = tuple(
+        _pow2_bucket(int(v.max()), width, column_extent)
+        for v in (high, high - opt, opt + extra)
+    )
     counts_dev = device_put_process_local(
         np.stack((totals, low, opt, extra), axis=1), NamedSharding(mesh, P(BATCH))
     )

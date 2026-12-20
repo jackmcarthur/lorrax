@@ -42,8 +42,10 @@ Orthogonally, `compute_mode` decides how much of Σ the packed operator owns:
 | `cohsex` | all sixteen (`blocks = "all"`) | the CC block of the packed operator | `packed_photon_replaces_charge_sigma` |
 | `gn_ppm`, `hl_ppm` | the fifteen with a current index (`blocks = "current"`), at $\omega=0$ | scalar $\Sigma_x+\Sigma_c(\omega)$ on the scalar $W_{00}$, with the scalar head and PPM pipeline unchanged | `uses_dynamic_packed_photon_route` |
 
-`mpa` has no packed arm. It has no independent static-role $W$, so the
-bare family's CC block would have no owner.
+`tangential` and `cd` have no packed static-photon arm (`bispinor_gw =
+full_tangential` uses the ordered tangential sector bank under
+`compute_mode = tangential`, while `bare_transverse` keeps bare transverse
+exchange).
 
 **The packed envelope** is one table, `gw_config.packed_static_envelope(config, *, screened)`.
 It yields `(accepted, got, want, class, why, derived_key)` rows, walked both
@@ -57,11 +59,11 @@ by the route predicate and by the screened mode's refusal:
 | `head_correction ∈ {full, off}` | both |
 | no scalar-head override named (`scalar_head_overrides_named`) | screened |
 
-The screened packed Dyson solve follows `linalg`. Under `local` it is route
-(c), whole matrices per rank; a rank whose whole matrices (V, χ and W for its
-⌈n_q/P⌉ parents plus one LU pair) exceed the device budget takes the
-distributed plan, with one warning. The bare route solves no packed Dyson
-equation, so `linalg` never selects it.
+The screened packed Dyson solve routes automatically via
+`distrib_la.plan.decide_route` (the `linalg` deck key is retired): whole
+matrices per rank when the rank's packed $V$, $\chi_0$, and $W$ (for its
+$\lceil n_q/P\rceil$ parents plus one LU pair) fit the device budget, and the
+distributed 2-D plan otherwise. The bare route solves no packed Dyson equation.
 
 `sys_dim` is outside the table. P-bare treats `sys_dim = 2` as a routing
 condition. P-screened refuses `sys_dim ≠ 2` only under
@@ -86,7 +88,6 @@ flowchart TD
   subgraph DECK["deck"]
     K1["bispinor · bispinor_gw · centroids_file_current"]
     K2["head_correction · static_gauge_hall_file"]
-    K3["linalg"]
   end
   subgraph CFG["gw_config · common.four_current_model"]
     R["resolve_four_current_representation"]
@@ -116,7 +117,6 @@ flowchart TD
   K1 --> R --> F
   K2 --> E
   E --> F
-  K3 --> Z
   R --> C --> Z
   R --> L --> Z
   Z --> VQ
@@ -145,8 +145,9 @@ flowchart TD
 | `centroids_file_current` | unset | `config.paths.centroids_file_current` | `gw_init`; a bispinor run without it refuses |
 | `head_correction` | `full` | `config.head.correction` | head producers, envelope |
 | `static_gauge_hall_file` | unset | `config.paths.static_gauge_hall_file` | P Γ completion. Unset means $\sigma_H=0$, announced; a named path is authenticated by the loader |
-| `linalg` | `local` | the parser-cached `LinalgResolution` | Dyson plan, transverse ζ solver |
 
+`linalg` is a retired deck key; dense-LA routing (Dyson solve, transverse ζ
+solver) is chosen automatically by `distrib_la.plan.decide_route`.
 `bispinor_tt_head_correction` is a removed deck key. `read_lorrax_input`
 refuses it at any value. The TT overlay is decided by
 `uses_bare_tt_gamma_head` and the direct tangential head alone.
@@ -177,7 +178,7 @@ name.
 |---|---|---|---|---|
 | charge centroids | `file_io.centroids.load_centroid_basis` | `(n_C, 3)` | host | all |
 | current centroids and `meta_transverse` | `gw_init` (refuses without `centroids_file_current`) | `(n_T, 3)` i32; `Meta` with `n_rmu = n_T`, `nspinor = npol = 4`, orbit-packed basis | host | all |
-| four-spinor ψ | `common.bispinor_init.lift_to_4spinor` (via `WfnLoader`) | `(n_k, n_b, 4, n_G)` c128; $r(G)\,[\psi_L;\ (\alpha_{FS}/2)\sigma\cdot(k+G)\psi_L]$, $r=(1+\alpha_{FS}^2|k+G|^2/4)^{-1/2}$, for charge and current | caller's | all |
+| four-spinor ψ | `common.bispinor_init.lift_to_4spinor` (via `WfnLoader`) | `(n_k, n_b, 4, n_G)` c128; `representation='large_block'` ($[\psi_L;\ 0]$) for charge and `representation='raw'` ($[\psi_L;\ (\alpha_{\rm FS}/2)\sigma\cdot(k+G)\psi_L]$, no $r(G)$ factor) for current ([Pauli four-current](decisions.md#pauli-four-current)) | caller's | all |
 | parent faces | `wavefunction_bundle.ParentGreenCarrier`, separate C and T families | `psi_nmu (n_parent, n_b, 4, μ)`, `psi_mun (n_parent, 4, μ, n_b)` | `P(None,'x',None,'y')`, `P(None,None,'x','y')` | all |
 | charge ζ | `isdf_fitting.fit_zeta_to_h5` | `tmp/zeta_q.h5`, G-flat `(n_q, n_C, n_G)` c128 | written through SlabIO | all |
 | three current ζ | the same fit, `vertex_mu_L ∈ {1,2,3}` | `tmp/zeta_q_mu{1,2,3}.h5`, `(n_q, n_T, n_G)` c128 | same | all |
@@ -208,8 +209,8 @@ all-to-all per parent chunk and one set of plane FFTs per batch, shared by all t
 (γ̃^{μ_L} on its load), accumulator and Z store per channel. Each channel
 keeps its own C_q^μ, its sign-aware ridged LU
 ([the solve seam](zeta_fit_mubatch.md#the-solve-seam)) and its canonical
-q-IBZ output file `zeta_q_mu{μ_L}.h5`. `gw_jax.zeta_fit_transverse` times
-the fit.
+q-IBZ output file `zeta_q_mu{μ_L}.h5`. The timing section
+`"gw_jax.zeta_fit_transverse"` (in `gw/gw_init.py`) times the fit.
 
 ## Stage 3: screening
 
@@ -235,7 +236,7 @@ the head record is built inside, so a caller cannot inject a head.
 
 | object | producer | shape | sharding |
 |---|---|---|---|
-| one no-pair block $\chi^{IJ}_0$ | `w_isdf.compute_no_pair_dirac_current_block` | `(n_q, p_I, p_J)` c128 | `P(None,'x','y')` |
+| one no-pair block $\chi^{IJ}_0$ | `w_isdf.compute_no_pair_dirac_current_blocks` | `(n_q, p_I, p_J)` c128 | `P(None,'x','y')` |
 | packed $V$, $\chi_0$, $W$ | `photon_layout.pack_photon_operator`, `w_isdf.solve_w` | `(n_q, N_packed, N_packed)` c128 | `P(None,'x','y')` |
 
 **Layout.** `PhotonBasisLayout.from_centroid_extents(p_C, p_T, mesh)`. One
@@ -249,12 +250,14 @@ local `shard_map` slices with no redistribution. The ordering stamp is
 columns are structural zeros, so the Dyson matrix is the identity there
 and the right-hand side is zero.
 
-**Dyson solve.** `solve_w(..., dyson_solver="distributed")` plans one
-`distrib_la` `solve_lu` (ScaLAPACK on CPU, cuSOLVERMp on CUDA; the latter
-needs $p_x,p_y\ge2$). Inputs, $A=1-D\chi_0$, the LU factors and $W$ stay
-`P(None,'x','y')`. No rank holds a full $(N,N)$ tile; the largest per-rank
-transient is the $N^2/\min(p_x,p_y)$ gathered GEMM operand. The response
-blocks until $W$ is ready, so the LU workspace is freed before Σ allocates.
+**Dyson solve.** `compute_static_photon_response` defaults
+`dyson_solver="auto"` and delegates `solve_w` to
+`distrib_la.plan.decide_route`: whole matrices per rank when the rank's packed
+batch fits the device budget, and the 2-D distributed `solve_lu` plan otherwise
+(cuSOLVERMp on CUDA with $p_x,p_y\ge2$, `one_device` within room else
+`native2d` on ROCm, ScaLAPACK on CPU). Inputs, $A=1-D\chi_0$, and $W$ stay
+`P(None,'x','y')` at rest; the response blocks until $W$ is ready so the LU
+workspace is freed before Σ allocates.
 The static stage invariants (finite, Hermitian $W[q=0]$) are checked on
 the packed $W$.
 
@@ -347,7 +350,7 @@ consumer adds the dynamic sectors.
 | object | producer | shape | sharding | route |
 |---|---|---|---|---|
 | packed Σ X/SX/COH | `photon_sigma.compute_static_photon_sigma` | `(N_k, n_b, n_b)` after the parent-sector sum and typed band unfold | replicated only at the band-output boundary | P |
-| full-q interaction class | `photon_sigma._make_photon_class_restore` → `w_isdf.photon_blocks_full_q` | `(n_block, N_k, p_L, p_R)`, `n_block ∈ {1,3,9}` | `P(None,None,'x','y')`; the q-IBZ source stays packed | P, B, SP-hybrid |
+| class interaction & contraction | `photon_sigma._photon_class_kernel` + `_class_w_tables` (`_class_parents` → `sector_sigma.sector_node`) | q-IBZ `(W, conj W)` of shape `(n_q, p_L, n_A, p_R, n_B)` unfolded on the k-convolution load (no full-q class operand) | `P(None,'x',None,'y',None)` on q-IBZ parents | P, B, SP-hybrid |
 | Green function | `greens_function_kernel.build_G` | `(N_k, μ, s, ν, s')` | two-axis on the centroid axes | all |
 | head-attribution block (under `sigma_freq_debug_output`) | `photon_layout.photon_q0_low_rank_block` | `(1, p_A, p_B)` | `P(None,'x','y')` | P |
 | bare transverse exchange | `sigma_x_bispinor.compute_sigma_x_bispinor` | `(N_k, n_b, n_b)` | replicated output window | B, SP-hybrid |
@@ -355,15 +358,16 @@ consumer adds the dynamic sectors.
 
 **`contract_lorentz_blocks`** is the shared X/SX/COH block consumer for P,
 B and SP-hybrid. It groups the requested blocks into endpoint classes
-(CC, CT, TC, TT). Per class it restores the full-q interaction stack once,
-contracts both raw-parent endpoint families with their Lorentz vertices
-applied after typed transport, and yields one parent-band sum. CC, CT+TC
+(CC, CT, TC, TT). Per class it extracts the q-IBZ pair `(W, conj W)`
+(`_class_parents`), builds the class unfold-on-load tables (`_class_w_tables`),
+and runs `_photon_class_kernel` (wrapping `sector_sigma.sector_node`) so each
+class unfolds on the k-convolution load without materializing a full-q class
+operand or whole-tile Green. CC, CT+TC
 and TT are summed on parents before the band unfold, because a single
 Lorentz block is not covariant. `GATE photon_sigma_sector_closure` checks
 the sector sum against the total ($10^{-11}$ relative), and
 `GATE photon_head_sigma_sector_closure` does the same for the optional head
-attribution. The TT class's restore is the largest Σ transient:
-$9\cdot16\,N_kp_T^2/P$ bytes per rank.
+attribution.
 
 **B-route Σ^B** packs the nine TT tiles into one operator (layout with
 $p_C=p_T$, charge rows zero). It spills that operator to host once per run,
@@ -372,7 +376,7 @@ map. It then calls `contract_lorentz_blocks` with the nine TT keys and the
 X term.
 
 **No transverse operand reaches a dynamic $\Sigma_c$.**
-`compute_ppm_sigma_pipeline` and the MPA body take no transverse bundle,
+`compute_ppm_sigma_pipeline` and the tangential body take no transverse bundle,
 V path or photon response. The four-current layer reaches a dynamic Σ
 only through `sig_x` and the transverse Hartree.
 
@@ -390,7 +394,7 @@ self-consistency rebuilds both fields itself). Physics:
 | `sigma_lorentz_skij_ry` | `(3, N_k, n_b, n_b)` | physical $\Sigma_{xc}$ by sector (CC, CT+TC, TT). The packed routes accumulate computed blocks; B takes Σ^B as TT and CC as the exact total-minus-current residual |
 | `photon_head_sigma_diag_tskn_ry` | `(3, 3, N_k, n_b)` | Γ-block contribution, axes (X/SX/COH, CC/CT+TC/TT, k, band), DFT basis; P under `sigma_freq_debug_output` |
 | `photon_head_sigma_basis` | `"dft"` | set when the previous field is |
-| `sigma_c_odd_at_dft_diag_ev` | `(N_k, n_b)` | measured-broken-TR GN/MPA decks only: the odd-residue part of $\Sigma_c$ at each DFT state |
+| `sigma_c_odd_at_dft_diag_ev` | `(N_k, n_b)` | measured-broken-TR GN/tangential decks only: the odd-residue part of $\Sigma_c$ at each DFT state |
 
 `sigma_diag.dat` on a bispinor run labels the Hartree column `Hdir` and
 adds `sigCC`, `sigTT` and `sigCT` (CT+TC) without changing
@@ -431,12 +435,12 @@ driver entry.
 | `bare_tt_gamma_restart_unstamped` | same | `restart = true` where the bare TT overlay is on (`x_only`, B with GN/HL): restart $V$ does not stamp it |
 | `restart_bispinor_charge_carrier` | `gw_init._restart_charge_basis` | `restart = true` on a bundle whose `charge_representation` stamp is not `pauli_charge_rkb_current_v1` (every bispinor bundle written before 2026-11-11, on the normalized four-component carrier or earlier) |
 | `tangential_store` (stale identity) | `file_io.tangential_store._check_identity` | a bank, model or sector store whose identity lacks `four_current_carrier = pauli_charge_rkb_current_v1` (built on an earlier carrier) |
-| `full_tangential_envelope` | same | `full_tangential` without bispinor, MPA, `sigma_w_model = tangential` and `w_rpa` |
+| `full_tangential_envelope` | `refuse_unsupported_bispinor_gw` | `full_tangential` without `bispinor = true`, `compute_mode = tangential`, and `screening_diagrams = w_rpa` |
 | `bispinor_gw_requires_bispinor` | same | `full_static_cohsex` with `bispinor = false` |
 | `static_bispinor_photon_head_slab_only` | same | P-screened with `head_correction = full` and `sys_dim ≠ 2` |
 | `static_bispinor_photon_envelope` | same, over `packed_static_envelope` | any envelope row fails for `full_static_cohsex` |
 | (no id) missing current centroids | `gw_init`, `gw_jax` | `bispinor = true` without `centroids_file_current`, or no transverse bundle produced |
-| (no id) `screen_current` or `W_charge` inconsistency | `w_isdf._resolve_static_photon_policy` | `screen_current` disagrees with the config; P-bare without `W_charge`; P-screened with one; a non-distributed Dyson solver; no config |
+| (no id) `screen_current` or `W_charge` inconsistency | `w_isdf._resolve_static_photon_policy` | `screen_current` disagrees with the config; P-bare without `W_charge`; P-screened with one; no config |
 | `packed_bare_transverse_hall_unavailable` | `w_isdf._load_static_photon_hall` | a nonzero Hall artifact on P-bare |
 | `static_gauge_hall_file_missing`, `_partial`, `_schema`, authentication | `file_io.static_gauge_head` | a named Hall artifact that is absent, partial, of the wrong schema, or not bound to this WFN, band window and $N_k$. An unnamed file is not an error |
 | `static_gauge_raw_hall_degenerate`; insulating-only Hall | `qsgw_head.raw_hall_pseudovector_sharded`, `static_gauge_hall_transaction` | degenerate differently-occupied states; any fractional occupation |
@@ -454,7 +458,7 @@ There must always exist a path that materializes no $N_\mu^2$-class object
 on one rank ([decisions](decisions.md); plan table in
 [dense solves on P devices](dense_linear_algebra.md#stage-plans)). On this layer:
 
-* **Packed Dyson**, by construction: every operand stays `P(None,'x','y')`.
+* **Packed Dyson**, by automatic routing: inputs and outputs stay `P(None,'x','y')` at rest, and `distrib_la.plan.decide_route` switches to the 2-D distributed `solve_lu` plan whenever whole packed tiles exceed device room.
 * **Packed Σ**, by assertion: `photon_sigma._require_packed_operator`
   refuses a packed $V$ or $W$ that is not `P(None,'x','y')`. Block views
   are local slices, not gathers.
@@ -463,7 +467,7 @@ on one rank ([decisions](decisions.md); plan table in
 * **Σ^B**, by structure: the packed TT operator stays `P(None,'x','y')`
   and lives on host between SC maps. `sigma_x_bispinor` has no assertion.
 * **ζ fits**: the layout contract and per-tier byte accounting are owned by
-  [Parent ζ fitting](zeta_fit_face_psi_cct.md).
+  [μ-batch & face-ψ ζ fit](zeta_fit_mubatch.md).
 
 ## Self-consistency and restart
 

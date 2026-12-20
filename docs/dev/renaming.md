@@ -1,8 +1,10 @@
 # Renaming a name across LORRAX
 
 **The rule.** Renaming a public identifier, a deck key or value, a CLI flag, or
-an HDF5 group, dataset or attribute goes through the table
-`src/runtime/renames.py` plus the sweep below. Never through an ad-hoc `sed`.
+an HDF5 group, dataset or attribute goes through the retirement registries
+below (centrally `src/runtime/renames.py`, plus the section-local tables in
+`src/common/deck_toml.py`, `src/gw/downfold_config.py`, and
+`src/bse/bse_deck.py`) and the sweep below. Never through an ad-hoc `sed`.
 
 **Inputs are not aliased** (owner, 2026-10-21). An old deck key, deck value or
 command-line flag refuses with one line, "`old` is now `new`" (or "`old` was
@@ -25,6 +27,8 @@ package may import it. It holds:
 | `DECK_KEYS` | `(deck, old key)` | `gw_config.read_lorrax_input`, `td_config.parse_td_deck`, before any other check | refuses |
 | `DECK_VALUES` | `(deck, new key, old value)` | the same readers, and `coerce_bispinor_gw_mode` | refuses |
 | `CLI_FLAGS` | `(driver module or "*", "--old")` | `runtime.read_verbose_switches`, which every driver runs at start-up, before its parser | refuses |
+| `CLI_VALUES` | `(driver module or "*", "--flag", old value)` | `runtime.renames.check_cli_argv` (via `runtime.read_verbose_switches`) | refuses |
+| `CONSOLE_SCRIPT_PROGRAMS` | console script name (e.g. `lorrax-gw`, `lorrax-bse`) | `runtime.renames.main_program` | maps console scripts to canonical driver module names so `CLI_FLAGS` and `CLI_VALUES` refuse identically |
 | `DISK_NAMES` | old name | readers of HDF5 datasets, header schemas and run-directory suffixes (`disk_name`, `disk_names`, `run_dir_entry`, `suffix_pattern`) | read, one NOTE |
 | `FROZEN` | spelling kept on purpose | nothing: it documents what the sweep must not change | — |
 
@@ -34,6 +38,20 @@ what to use. A `CLI_FLAGS` row whose new name does not start with `--` names a
 deck key: the setting moved from the command line into the deck, and the
 refusal says "`--n-val` is now deck key `number_val_bands_fine`".
 
+### All four retirement registries
+
+`src/runtime/renames.py` covers GW/TD INI deck keys and values, CLI flags and
+values, console scripts, and on-disk HDF5/run-directory names. Three parser
+modules also own section-local retirement tables — check all four when auditing
+or retiring a key:
+
+| registry | scope | enforcement |
+|---|---|---|
+| `src/runtime/renames.py` | GW/TD deck keys & values (`DECK_KEYS`, `DECK_VALUES`), CLI flags/values, `DISK_NAMES`, `FROZEN` | `gw_config.read_lorrax_input`, `td_config.parse_td_deck`, `runtime.read_verbose_switches` |
+| `src/common/deck_toml.py` | TOML 1.0 retired tables & keys (`_RETIRED_TABLES`, `_RETIRED_{SYSTEM,GW,INTERP_POINTS,BSE,BSEMAT,QE2WFN,DOWNFOLD}_KEYS`, e.g. `[gw] write_zeta_file` → `write_zeta`) | `deck_toml._check_retired_keys` during TOML parse |
+| `src/gw/downfold_config.py` | Downfold retired keys (`plan`, `linalg`, `n_val`/`n_cond`) | `GATE downfold_retired_{plan,linalg,n_val}` |
+| `src/bse/bse_deck.py` | BSE retired route keys & solver values (`RETIRED_KEYS`, `RETIRED_SOLVER_VALUES`) | `refuse_retired_keys`, `refuse_retired_solver` (`GATE bse_retired_key`) |
+
 ## Tools
 
 - `ruplacer` 0.10 (find and replace across a tree; `--preserve-case` covers
@@ -42,9 +60,9 @@ refusal says "`--n-val` is now deck key `number_val_bands_fine`".
   `your-tools/ruplacer` v0.10.0 (`x86_64-unknown-linux-gnu`),
   `BurntSushi/ripgrep` 15.2.0 and `sharkdp/fd` v10.5.0 (`x86_64-unknown-linux-musl`).
   `cargo install ruplacer` works too.
-- `tools/rename_sweep.sh`: `git mv` for paths, then ruplacer file by file. It
-  never touches `manual/`, `UPGRADE_NOTES.md`, `src/runtime/renames.py`, this
-  page or itself; `RENAME_SKIP=":!path ..."` adds more git pathspecs.
+- Run `git mv` for renamed file paths, then invoke `ruplacer` directly over
+  tracked files selected by git pathspecs — excluding `manual/`,
+  `UPGRADE_NOTES.md`, `src/runtime/renames.py`, and this page.
 
 ## Procedure
 
@@ -64,14 +82,20 @@ refusal says "`--n-val` is now deck key `number_val_bands_fine`".
 3. **Record the frozen hashes** before the sweep (for the tangential rename:
    `RECIPE_HASH`, `GATE_HASH`, `ORDERED_GATE_HASH`, `CHARGE4_*_GATE_HASH` and
    the version tags of `gw.tangential_recipe`).
-4. **Sweep**, dry run first, then apply. Pairs are applied in order, so a
-   name goes before any shorter name it contains:
+4. **Sweep**, dry run first, then apply with `ruplacer` over tracked files
+   (excluding `manual/`, `UPGRADE_NOTES.md`, `src/runtime/renames.py`, and
+   `docs/dev/renaming.md`). Pairs are applied in order, so a longer name goes
+   before any shorter name it contains:
 
-       tools/rename_sweep.sh      shared_poles=tangential_poles shared_pole=tangential
-       tools/rename_sweep.sh --go shared_poles=tangential_poles shared_pole=tangential
+       # dry run (inspect every replacement before writing)
+       git ls-files -z -- . ':!manual' ':!UPGRADE_NOTES.md' ':!src/runtime/renames.py' ':!docs/dev/renaming.md' \
+         | xargs -0 -n 1 ruplacer --preserve-case shared_poles tangential_poles
+       # apply with --go (repeat for each pair in order)
+       git ls-files -z -- . ':!manual' ':!UPGRADE_NOTES.md' ':!src/runtime/renames.py' ':!docs/dev/renaming.md' \
+         | xargs -0 -n 1 ruplacer --go --preserve-case shared_poles tangential_poles
 
    Commit the sweep output alone, so it can be regenerated (step 7).
-5. **By hand**: what the sweep leaves (its last section lists it). Spaced
+5. **By hand**: any remaining contexts outside the automated `ruplacer` sweep. Spaced
    spellings ("shared pole") are read in context: physics prose stays as it is.
    Restore any frozen text the sweep changed. Regenerate
    `docs/input_reference.md` (`python tools/gen_input_reference.py`) and add an
@@ -102,27 +126,28 @@ refusal says "`--n-val` is now deck key `number_val_bands_fine`".
 
 ## The manual and the flowcharts
 
-The manual source (`~/projects/lorrax_docs_site`) has no git. Copy
+The external docs-site source tree has no git. Copy
 `docs/ mkdocs.yml hooks/ figures_src/ CODE_CHANGES.md` into a scratch repo,
-commit that snapshot, branch, and run the same sweep there
-(`bash <lorrax>/tools/rename_sweep.sh --go ...`). Then read the spaced
-spellings by hand and build with `.venv/bin/mkdocs build --strict -f <copy>/mkdocs.yml`.
+commit that snapshot, branch, and run the same `ruplacer --go` sweep there.
+Then read the spaced spellings by hand and build with
+`.venv/bin/mkdocs build --strict -f <copy>/mkdocs.yml`.
 A renamed page keeps its old URL through `hooks/redirects.py` (`REDIRECTS`).
 Apply the diff to the source when the code lands, then
 `publish.sh --deploy`. `manual/` in this repo is that deploy's output, so it is
 never swept here.
 
-The flowcharts (`~/projects/lorrax_flowcharts`) take the same sweep, with
-`RENAME_SKIP=":!REVISIONS_R3.md"` for the revision logs. A spec whose visible
+The external flowcharts repository takes the same `ruplacer --go` sweep,
+excluding `REVISIONS_R3.md` for the revision logs. A spec whose visible
 labels changed is re-rendered (`bash render/r.sh <ids>`).
 
 ## Gotchas met on the first run
 
 - ruplacer's `-T/--type-not` globs match file basenames only, and the option
-  swallows the arguments after it. Choose files with git pathspecs instead,
-  as the sweep does.
-- A tracked script that names the old spelling edits itself mid-run; bash
-  reads a running script from disk. The sweep skips itself.
+  swallows the arguments after it. Choose files with `git ls-files` pathspecs
+  instead, as in step 4.
+- Avoid running an untracked or tracked helper script that names the old
+  spelling without excluding itself from the file list; bash reads a running
+  script from disk.
 - Words in a hashed table are data: "new shared-pole objects" in the gate
   table feeds `GATE_HASH`, so it stays.
 - An old deck can also stop on a key retired some other way:

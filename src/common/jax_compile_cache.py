@@ -604,11 +604,12 @@ def _install_observation_patch() -> None:
                 if is_main:
                     _STATE.fg_read_secs += dt
 
-    def _refresh_dir_dentry(cache_dir: str) -> None:
+    def _refresh_dir_dentry(cache_dir: str, cache_key: str | None = None) -> None:
         if not cache_dir:
             return
+        target = os.path.join(cache_dir, str(cache_key)) if cache_key else cache_dir
         try:
-            os.listdir(cache_dir)
+            os.stat(target)
         except OSError:
             pass
 
@@ -664,10 +665,10 @@ def _install_observation_patch() -> None:
                             if ready == b"1":
                                 executable, compile_time = _probe_once(cache_key, passthrough)
                                 if executable is None:
-                                    _refresh_dir_dentry(s.dir)
+                                    _refresh_dir_dentry(s.dir, str(cache_key))
                                     executable, compile_time = _probe_once(cache_key, passthrough)
                         else:
-                            _refresh_dir_dentry(s.dir)
+                            _refresh_dir_dentry(s.dir, str(cache_key))
                             executable, compile_time = _probe_once(cache_key, passthrough)
             elif s.node_has_writer:
                 lock_path = _compile_lock_path(s.dir, str(cache_key))
@@ -878,7 +879,7 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
 
     Uses 1 KV barrier, 0 peer marker files, and 0 ``os.scandir`` calls:
     rank 0 creates one unique probe file and publishes its nonce; every rank
-    checks ``probe_file.exists()`` and publishes ``(rank, host, dir_id, sees_rank0)``
+    checks ``os.stat(probe_file)`` and publishes ``(rank, host, dir_id, sees_rank0)``
     in a single arrival exchange.  All ranks compute identical writer election
     locally from that one table, and rank 0 removes its probe file in ``finally:``.
     """
@@ -920,14 +921,17 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
             nonce = nonce_bytes.decode("ascii")
             probe_file = cache_path / f".lorrax_cache_probe_{nonce}"
 
-        if proc_idx != 0:
-            # Invalidate NFS negative dentry cache so rank 0's newly created
-            # probe file is never misclassified as node_local=True.
+        if proc_idx == 0:
+            sees_rank0 = True
+        else:
+            # Targeted os.stat on the fresh UUID probe path directly (never
+            # os.listdir(cache_path), which triggers a P-rank Lustre dir-lock
+            # storm; a fresh UUID nonce never had a negative dentry).
             try:
-                os.listdir(cache_path)
+                os.stat(probe_file)
+                sees_rank0 = True
             except OSError:
-                pass
-        sees_rank0 = (proc_idx == 0) or probe_file.exists()
+                sees_rank0 = False
         host = socket.gethostname()
         try:
             st = os.stat(cache_path)
@@ -1718,6 +1722,11 @@ def _install_compile_counter() -> None:
 #: 32 simultaneous compiles and blowing host RSS to 4.3-5.7 GB/rank.
 COMPILE_THREADS_MAX = 4
 
+#: Helper threads when this process is the sole shared-FS cache writer at P > 1
+#: with KV compile-agreement dedup active (peer ranks sleep on KV ``ready_key``
+#: instead of compiling concurrently, so host RSS stays bounded).
+COMPILE_THREADS_SOLE_WRITER_MAX = 8
+
 _LOCAL_RANK_ENV_VARS = (
     "SLURM_NTASKS_PER_NODE",
     "SLURM_TASKS_PER_NODE",
@@ -1760,7 +1769,12 @@ def _local_ranks_for_compile_pool(cores: int) -> int:
 
 
 def _compile_pool_workers() -> int:
-    """Bounded per-process helper thread count ``max(1, min(COMPILE_THREADS_MAX, cores // local_ranks))``."""
+    """Bounded per-process helper thread count ``max(1, min(COMPILE_THREADS_MAX, cores // local_ranks))``.
+
+    When shared-FS KV compile dedup is active at ``P > 1`` and this process is
+    the sole cache writer (peers sleep on KV ``ready_key``), allows up to
+    ``min(COMPILE_THREADS_SOLE_WRITER_MAX, cores)`` threads.
+    """
     try:
         from runtime import _physical_cores_in_affinity
         cores = _physical_cores_in_affinity() or 1
@@ -1769,6 +1783,16 @@ def _compile_pool_workers() -> int:
             cores = max(1, len(os.sched_getaffinity(0)) // 2)
         except Exception:                                  # noqa: BLE001
             cores = max(1, (os.cpu_count() or 2) // 2)
+    s = _STATE
+    if (
+        s.enabled
+        and int(s.n_proc) > 1
+        and s.is_cache_writer
+        and not s.node_local
+        and s.compile_agreement_enabled
+        and s._compile_client is not None
+    ):
+        return max(1, min(int(COMPILE_THREADS_SOLE_WRITER_MAX), int(cores)))
     local_ranks = _local_ranks_for_compile_pool(cores)
     return max(1, min(int(COMPILE_THREADS_MAX), int(cores) // int(local_ranks)))
 
@@ -2226,8 +2250,18 @@ def _ffi_identity(platform: str | None = None) -> str:
 
     target_plat = _target_ffi_platform(platform)
     loaded = ffi_loader.loaded_lib_path(target_plat)
-    cands = [Path(loaded)] if loaded else []
-    cands += [c for c in ffi_loader._candidate_paths(target_plat) if c.is_file()]
+    enforced_leg = _np._PLATFORM_LEG.get(target_plat)
+    enforced_obj = _np._ENFORCED.get(enforced_leg) if enforced_leg is not None else None
+    if loaded:
+        cands = [Path(loaded)]
+    elif enforced_obj is not None:
+        cands = [Path(enforced_leg)]
+    else:
+        cands = []
+        for cand in ffi_loader._candidate_paths(target_plat):
+            if cand.is_file():
+                cands = [cand]
+                break
 
     def _state_key() -> tuple:
         return (

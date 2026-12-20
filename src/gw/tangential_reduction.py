@@ -375,48 +375,308 @@ def _face_diagonal_real(a, matrix_sharding=None):
     return _get_face_diagonal_real_fn(mesh, side)(a)
 
 
-def _metric_inverse_root(metric, *, matmul, tolerance, matrix_sharding=None, reference_side=None):
-    """Correct a dimensionless Hermitian metric by coupled Newton–Schulz.
+_AGREE_MAX_INT32_CACHE = {}
 
-    ``metric`` is [b,R,R], complex128 in the caller's face layout. Products
-    use the resolved distrib_la GEMM. Y starts at A and Z at I; the coupled
-    update T=(3I-ZY)/2, Y=YT, Z=TZ computes A**(-1/2) without eigenvectors.
-    The initial infinity norm bounds the spectral error. For radius d<1,
-    d_next <= d**2*(3+d)/4 <= d**2; choose the entire iteration count from
-    that initial bound, never from an on-device residual convergence test.
+
+def _get_agree_max_int32_fn(mesh):
+    key = _mesh_cache_key(mesh)
+    fn = _AGREE_MAX_INT32_CACHE.get(key)
+    if fn is not None:
+        return fn
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    axes = tuple(mesh.axis_names)
+    fn = jax.jit(
+        shard_map(
+            lambda x: jax.lax.pmax(x.astype(jnp.int32), axes),
+            mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh, P()),
+    )
+    _AGREE_MAX_INT32_CACHE[key] = fn
+    return fn
+
+
+def _agree_max_int32(val, mesh):
+    """Cross-rank integer maximum so every device takes the same ``fori_loop`` trip count."""
+    if mesh is None:
+        return val
+    return _get_agree_max_int32_fn(mesh)(val)
+
+
+_FACE_IDENTITY_CACHE: dict[tuple[object, int], object] = {}
+_FACE_DEFECT_NORMS_CACHE: dict[tuple[object, int], object] = {}
+
+
+def _get_face_identity_fn(mesh, side: int):
+    key = (mesh, int(side))
+    fn = _FACE_IDENTITY_CACHE.get(key)
+    if fn is not None:
+        return fn
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    r_loc, c_loc = int(side) // px, int(side) // py
+
+    def _eye_loc(ref_loc):
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        rows = ix * r_loc + jnp.arange(r_loc, dtype=jnp.int32)
+        cols = iy * c_loc + jnp.arange(c_loc, dtype=jnp.int32)
+        eye_tile = (rows[:, None] == cols[None, :]).astype(ref_loc.dtype)
+        return jnp.broadcast_to(eye_tile[None, :, :], ref_loc.shape)
+
+    fn = jax.jit(
+        shard_map(
+            _eye_loc, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=P(None, "x", "y"), check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh, P(None, "x", "y")),
+    )
+    _FACE_IDENTITY_CACHE[key] = fn
+    return fn
+
+
+def _get_face_defect_norms_fn(mesh, side: int):
+    key = (mesh, int(side))
+    fn = _FACE_DEFECT_NORMS_CACHE.get(key)
+    if fn is not None:
+        return fn
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    r_loc, c_loc = int(side) // px, int(side) // py
+    rep = NamedSharding(mesh, P())
+
+    def _local_norms(m_loc):
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        rows = ix * r_loc + jnp.arange(r_loc, dtype=jnp.int32)
+        cols = iy * c_loc + jnp.arange(c_loc, dtype=jnp.int32)
+        on_diag = rows[:, None] == cols[None, :]
+        e_loc = jnp.where(
+            on_diag[None, :, :],
+            jnp.asarray(1.0, dtype=m_loc.dtype) - m_loc,
+            -m_loc,
+        )
+        abs_e = jnp.abs(e_loc)
+        row_sum = ordered_psum(jnp.sum(abs_e, axis=-1), "y")
+        col_sum = ordered_psum(jnp.sum(abs_e, axis=-2), "x")
+        sq_sum = ordered_psum(jnp.sum(abs_e * abs_e, axis=(-2, -1)), ("x", "y"))
+        m_fin = jax.lax.pmin(
+            jnp.all(jnp.isfinite(m_loc), axis=(-2, -1)).astype(jnp.int32),
+            ("x", "y"),
+        ).astype(jnp.bool_)
+        rad = jnp.where(m_fin, jax.lax.pmax(jnp.max(row_sum, axis=-1), "x"), jnp.nan)
+        n1 = jnp.where(m_fin, jax.lax.pmax(jnp.max(col_sum, axis=-1), "y"), jnp.nan)
+        nf = jnp.where(m_fin, jnp.sqrt(sq_sum), jnp.nan)
+        return rad, n1, nf
+
+    fn = jax.jit(
+        shard_map(
+            _local_norms, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=(P(), P(), P()), check_vma=False,
+        ),
+        out_shardings=(rep, rep, rep),
+    )
+    _FACE_DEFECT_NORMS_CACHE[key] = fn
+    return fn
+
+
+def _metric_inverse_root(
+    metric,
+    *,
+    matmul,
+    tolerance,
+    matrix_sharding=None,
+    reference_side=None,
+    return_corrected: bool = False,
+):
+    """Correct a dimensionless Hermitian metric by exact Taylor or coupled Newton–Schulz.
+
+    ``metric`` is [b,R,R], complex128 (or float64) in the caller's face layout.
+    Products use the resolved distrib_la GEMM. Let E = I - M with infinity norm
+    d = ||E||_inf and spectral bound s = min(sqrt(||E||_1 ||E||_inf), ||E||_F)
+    (which equals min(d, ||E||_F) for Hermitian E):
+
+    - ``d <= target`` (0 GEMMs): C = I, C M C - I = -E.
+    - ``s <= taylor1_cutoff`` (0 GEMMs, <= 9e-8 in float64): 1-term Hermitian
+      Taylor C = I + (1/2) E, with exact residual
+      C M C - I = -(3/4) E^2 - (1/4) E^3.
+    - ``s <= taylor2_cutoff`` (1 GEMM E @ E, <= 2e-5 in float64) with a-priori
+      certified bound ``<= target``: 2-term Hermitian Taylor
+      C = I + (1/2) E + (3/8) E^2, with exact residual
+      C M C - I = -(5/8) E^3 - (15/64) E^4 - (9/64) E^5 (<= 5e-15 * sqrt(ref)
+      < target * sqrt(ref)).
+    - General d < 1: coupled Newton–Schulz T = (3I - ZY)/2, Y = YT, Z = TZ from
+      Y_0 = M, Z_0 = I with static trip count from d and explicit C M C check.
+
     The ZAZ-I residual is relative to the Frobenius norm of the identity.
     For a compact reciprocal metric, ``reference_side`` includes omitted
-    exact identity rows, preserving the full pencil's residual gate.
+    exact identity rows, preserving the full pencil's residual gate. When
+    ``return_corrected=True``, also returns ``corrected_metric = C M C`` in
+    ``metric``'s layout so callers do not recompute Z^H G Z.
     """
-    identity = _matrix_layout(diagonal_like(jnp.ones(metric.shape[:1] + metric.shape[-1:]), metric), matrix_sharding)
-    radius = jnp.max(jnp.sum(jnp.abs(identity - metric), axis=-1), axis=-1)
+    mesh = _face_mesh_for(metric, matrix_sharding)
+    side = int(metric.shape[-1])
+    use_face_shard = (
+        mesh is not None
+        and (side % int(mesh.shape["x"]) == 0)
+        and (side % int(mesh.shape["y"]) == 0)
+    )
+
+    def _make_identity(m):
+        if use_face_shard:
+            return _matrix_layout(_get_face_identity_fn(mesh, side)(m), matrix_sharding)
+        return _matrix_layout(
+            diagonal_like(
+                jnp.ones(m.shape[:1] + m.shape[-1:], dtype=m.real.dtype),
+                m,
+            ),
+            matrix_sharding,
+        )
+
+    def _defect_norms(m):
+        # Compute ||I - M||_inf, ||I - M||_1, ||I - M||_F without keeping a full
+        # (b, R, R) err or identity buffer live across the 3-way lax.switch below.
+        if use_face_shard:
+            return _get_face_defect_norms_fn(mesh, side)(m)
+        err_tmp = _make_identity(m) - m
+        abs_e = jnp.abs(err_tmp)
+        rad = jnp.max(jnp.sum(abs_e, axis=-1), axis=-1)
+        n1 = jnp.max(jnp.sum(abs_e, axis=-2), axis=-1)
+        nf = jnp.linalg.norm(err_tmp, axis=(-2, -1))
+        return rad, n1, nf
+
+    radius, norm1, norm_f = _defect_norms(metric)
     valid = jnp.isfinite(radius) & (radius < 1)
     if not isinstance(radius, jax.core.Tracer) and not bool(jnp.all(valid)):
-        raise ValueError(f"GATE tangential_metric_inverse_root: got: infinity norm {radius.tolist()}; want: finite norm < 1; why: Newton-Schulz convergence bound")
+        raise ValueError(
+            f"GATE tangential_metric_inverse_root: got: infinity norm {radius.tolist()}; "
+            "want: finite norm < 1; why: Newton-Schulz convergence bound"
+        )
     # Aim near float64 roundoff, leaving the physical residual gate intact.
-    target = min(float(tolerance), 32 * jnp.finfo(metric.real.dtype).eps)
-    safe_radius = jnp.where(valid & (radius > target), radius, .5)
-    counts = jnp.maximum(0, jnp.ceil(jnp.log2(
-        jnp.log(target) / jnp.log(safe_radius)))).astype(jnp.int32)
-    counts = jnp.where(valid & (radius > target), counts, 0)
-    iterations = jnp.where(jnp.all(valid), jnp.max(counts), 0)
+    eps = float(jnp.finfo(metric.real.dtype).eps)
+    target = min(float(tolerance), 32.0 * eps)
+    if mesh is not None:
+        from distrib_la import all_ranks_agree
+        _agree_bool = lambda flag: all_ranks_agree(flag, mesh)
+    else:
+        _agree_bool = lambda flag: flag
+    all_valid = _agree_bool(jnp.all(valid))
+    spec = jnp.minimum(jnp.sqrt(norm1 * radius), norm_f)
+    ref_scale = jnp.sqrt(
+        jnp.asarray(
+            side if reference_side is None else reference_side,
+            dtype=metric.real.dtype,
+        )
+    )
 
-    def step(_, state):
-        y, z = state
-        t = (3 * identity - matmul(z, y)) * .5
-        return matmul(y, t), matmul(t, z)
+    is_identity = _agree_bool(all_valid & jnp.all(radius <= target))
+    taylor1_cutoff = 0.0 if target <= 0.0 else min(9.0e-8, (target / 0.75) ** 0.5)
+    abs_t1 = norm_f * (0.75 * spec + 0.25 * (spec * spec))
+    rel_t1 = abs_t1 / ref_scale
+    use_taylor1 = _agree_bool(
+        all_valid
+        & (~is_identity)
+        & jnp.all(
+            (radius <= taylor1_cutoff)
+            & (spec <= taylor1_cutoff)
+            & jnp.isfinite(rel_t1)
+            & (rel_t1 <= target)
+        )
+    )
+    taylor2_cutoff = 0.0 if target <= 0.0 else min(2.0e-5, (1.5 * target) ** (1.0 / 3.0))
+    # Since ||E^2||_F <= ||E||_2 ||E||_F <= spec * norm_f, certifying the a-priori
+    # upper bound before lax.switch guarantees 2-term Taylor meets target without
+    # holding err/corr_a/corr_m_a live across a second sequential lax.cond into NS.
+    abs_t2_apriori = norm_f * (spec * spec) * (
+        0.625 + (15.0 / 64.0) * spec + (9.0 / 64.0) * (spec * spec)
+    )
+    rel_t2_apriori = abs_t2_apriori / ref_scale
+    use_taylor2 = _agree_bool(
+        all_valid
+        & (~is_identity)
+        & (~use_taylor1)
+        & jnp.all(
+            (radius <= taylor2_cutoff)
+            & (spec <= taylor2_cutoff)
+            & jnp.isfinite(rel_t2_apriori)
+            & (rel_t2_apriori <= target)
+        )
+    )
 
-    _, correction = jax.lax.fori_loop(0, iterations, step, (metric, identity))
-    residual = matmul(correction, matmul(metric, correction)) - identity
-    absolute = jnp.linalg.norm(residual, axis=(-2, -1))
-    relative = absolute / jnp.sqrt(metric.shape[-1] if reference_side is None else reference_side)
+    def _taylor1_branch(m):
+        ident = _make_identity(m)
+        corr = _matrix_layout(
+            jnp.where(use_taylor1, ident + 0.5 * (ident - m), ident),
+            matrix_sharding,
+        )
+        corr_m = _matrix_layout(
+            jnp.where(use_taylor1, ident, m),
+            matrix_sharding,
+        )
+        abs_res = jnp.where(use_taylor1, abs_t1, norm_f)
+        iters = jnp.where(use_taylor1, jnp.int32(1), jnp.int32(0))
+        return corr, corr_m, abs_res, iters
+
+    def _taylor2_branch(m):
+        ident = _make_identity(m)
+        err = _matrix_layout(ident - m, matrix_sharding)
+        e2 = matmul(err, err)
+        corr = _matrix_layout(ident + 0.5 * err + 0.375 * e2, matrix_sharding)
+        norm_e2 = jnp.linalg.norm(e2, axis=(-2, -1))
+        abs_t2 = norm_e2 * (
+            0.625 * spec
+            + (15.0 / 64.0) * (spec * spec)
+            + (9.0 / 64.0) * (spec * spec * spec)
+        )
+        return corr, ident, abs_t2, jnp.int32(1)
+
+    def _ns_branch(m):
+        ident = _make_identity(m)
+        safe_target = max(target, eps)
+        safe_radius = jnp.where(valid & (radius > safe_target), radius, 0.5)
+        counts = jnp.maximum(
+            0, jnp.ceil(jnp.log2(jnp.log(safe_target) / jnp.log(safe_radius)))
+        ).astype(jnp.int32)
+        counts = jnp.where(valid & (radius > safe_target), counts, 0)
+        iters = _agree_max_int32(jnp.where(all_valid, jnp.max(counts), jnp.int32(0)), mesh)
+
+        def step(_, state):
+            y, z = state
+            t = (3.0 * ident - matmul(z, y)) * 0.5
+            return matmul(y, t), matmul(t, z)
+
+        _, corr = jax.lax.fori_loop(0, iters, step, (m, ident))
+        corr_m = matmul(corr, matmul(m, corr))
+        abs_res = jnp.linalg.norm(corr_m - ident, axis=(-2, -1))
+        return (
+            _matrix_layout(corr, matrix_sharding),
+            _matrix_layout(corr_m, matrix_sharding),
+            abs_res,
+            iters,
+        )
+
+    branch_idx = jnp.where(
+        (~all_valid) | is_identity | use_taylor1,
+        jnp.int32(0),
+        jnp.where(use_taylor2, jnp.int32(1), jnp.int32(2)),
+    )
+    correction, corrected, absolute, iterations = jax.lax.switch(
+        branch_idx,
+        (_taylor1_branch, _taylor2_branch, _ns_branch),
+        metric,
+    )
+    relative = absolute / ref_scale
     diagnostics = {
         "metric_initial_infinity_norm": radius,
         "metric_inverse_root_iterations": jnp.full(radius.shape, iterations),
         "metric_inverse_root_residual_fro": absolute,
         "metric_inverse_root_residual_relative": relative,
     }
-    return correction, valid & jnp.isfinite(relative) & (relative <= tolerance), diagnostics
+    ok = valid & jnp.isfinite(relative) & (relative <= tolerance)
+    if return_corrected:
+        return correction, ok, diagnostics, corrected
+    return correction, ok, diagnostics
 
 
 
@@ -669,6 +929,50 @@ def face_ritz_carrier(mesh, keep_budget):
     return divisor * ladder_extent(-(-max(1, int(keep_budget)) // divisor))
 
 
+def compact_ritz_carrier(
+    mesh,
+    side: int,
+    max_kept: int,
+    *,
+    keep_budget: int | None = None,
+    carrier: int | None = None,
+    min_side: int = 1024,
+    shrink_threshold: float = 0.875,
+) -> int:
+    """Mesh-aligned ladder width ``r_keep >= max_kept`` for compacting ``eigh_ritz`` and Stage 2/3.
+
+    Computes the default width ``base`` from ``(side, keep_budget, carrier)`` and
+    returns a strictly narrower ladder carrier ``face_ritz_carrier(mesh, max_kept)``
+    only when ``base >= min_side`` and ``r_keep <= int(base * shrink_threshold)``,
+    avoiding extra compiles when the kept rank is already close to ``base``.
+    Always satisfies ``max(1, max_kept) <= r_keep <= base <= side`` and tiles ``mesh``.
+    """
+    base = int(side)
+    if keep_budget is not None:
+        if int(keep_budget) < 0:
+            raise ValueError("a tangential pole budget must be nonnegative")
+        eff_carrier = (
+            int(keep_budget) if mesh is None else face_ritz_carrier(mesh, int(keep_budget))
+        ) if carrier is None else int(carrier)
+        base = min(base, max(1, eff_carrier))
+    elif carrier is not None:
+        base = min(base, max(1, int(carrier)))
+    if base < int(min_side):
+        return base
+    req = max(1, int(max_kept))
+    if req >= base:
+        return base
+    if mesh is None:
+        from runtime.padding import ladder_extent
+        cand = ladder_extent(req)
+    else:
+        cand = face_ritz_carrier(mesh, req)
+    cand = min(base, max(req, int(cand)))
+    if cand <= int(base * float(shrink_threshold)):
+        return cand
+    return base
+
+
 def _multiplet_traces(node, strength, live, *quantities):
     """Sum column norms over contiguous singular multiplets in physical column order."""
     from gw.tangential_recipe import shared_real_pole_v1_r3b
@@ -740,7 +1044,8 @@ def _density_gram_scale(gram, hamiltonian, diagonal, output_norm, points, active
 
 
 def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, keep_budget=None,
-                              rounding=None, matrix_sharding=None, carrier=None, density_gram=False):
+                              rounding=None, matrix_sharding=None, carrier=None, density_gram=False,
+                              compact_width=None):
     """Equilibrate the Gram matrix and compute its corrected Ritz model.
 
     Parameters
@@ -787,7 +1092,7 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     """
     g, h, output = pencil
     mesh = _face_mesh_for(g, matrix_sharding)
-    if mesh is not None and int(g.shape[0]) >= 1:
+    if mesh is not None and int(g.shape[0]) >= 1 and compact_width is None:
         plan = _local_batch_plan(eigh, mesh)
         if plan is not None:
             px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
@@ -859,19 +1164,35 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
         width = min(side, max(1, int(carrier)))
         if width < min(side, int(keep_budget)):
             raise ValueError("the reciprocal Ritz carrier must hold the full pole budget")
+    if compact_width is not None:
+        cw = min(width, max(1, int(compact_width)))
+        if not isinstance(count, jax.core.Tracer) and int(jnp.max(count)) > cw:
+            raise ValueError(
+                f"GATE tangential_compact_width: got: compact_width={cw} < max retained_rank={int(jnp.max(count))}; "
+                "want: compact_width >= max(count); why: never truncate kept Gram directions"
+            )
+        width = cw
+    no_lost_kept = jnp.ones(count.shape, dtype=bool) if width == side else (~jnp.any(keep[:, :-width], axis=-1))
     kept, values = keep[:, -width:], gamma[:, -width:]
     z = _matrix_layout(u[..., -width:] * (kept / jnp.sqrt(jnp.where(kept, values, 1)))[:, None, :],
                        matrix_sharding)
     del u
 
     metric = matmul(z, matmul(g, z), transa="C")
+    del g
     null_identity = diagonal_like(~kept, metric)
-    correction, metric_ok, metric_diagnostics = _metric_inverse_root(
+    correction, metric_ok, metric_diagnostics, corrected_metric = _metric_inverse_root(
         hermitian_part(metric) + null_identity, matmul=matmul, matrix_sharding=matrix_sharding,
-        tolerance=gates["retained_subspace_moments"]["threshold"], reference_side=side)
+        tolerance=gates["retained_subspace_moments"]["threshold"], reference_side=side,
+        return_corrected=True)
+    metric_ok = metric_ok & no_lost_kept
     z = matmul(z, correction) * kept[:, None, :]
     del correction
-    metric = matmul(z, matmul(g, z), transa="C")
+    metric = _matrix_layout(
+        (corrected_metric - null_identity) * kept[:, :, None] * kept[:, None, :],
+        matrix_sharding,
+    )
+    del corrected_metric
     t = hermitian_part(matmul(z, matmul(h, z), transa="C"))
     # The norm puts the inert spectrum strictly below every physical Ritz
     # value, including negative physical values which must reach zero policy.
@@ -906,8 +1227,10 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
         "retained_rank": count,
         "gram_condition": largest / jnp.min(jnp.where(keep, gamma, jnp.inf), axis=-1),
         "retained_metric_positive": metric_ok,
-        "retained_metric_relative": jnp.linalg.norm(metric - wanted_metric, axis=(-2, -1))
-        / jnp.sqrt(jnp.maximum(count, 1)),
+        "retained_metric_relative": jnp.maximum(
+            jnp.linalg.norm(metric - wanted_metric, axis=(-2, -1)),
+            metric_diagnostics["metric_inverse_root_residual_fro"],
+        ) / jnp.sqrt(jnp.maximum(count, 1)),
         "ritz_eigh_finite": ritz_eigh_finite,
     }
     # Undo equilibration in the coefficient map used by retained-space checks.
@@ -947,7 +1270,7 @@ def even_members(pencil, active_columns, *, rounding=None, matrix_sharding=None,
 
 
 def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
-                    matrix_sharding=None, carrier=None):
+                    matrix_sharding=None, carrier=None, compact_width=None):
     """Stage 2 (TRS-even): normalized-Gram keep cut, metric correction, and Ritz matrix ``t``."""
     g_eq, h_eq, output_eq = stage["g_eq"], stage["h_eq"], stage["output_eq"]
     scale = stage["scale"]
@@ -974,18 +1297,34 @@ def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
         width = min(side, max(1, int(carrier)))
         if width < min(side, int(keep_budget)):
             raise ValueError("the reciprocal Ritz carrier must hold the full pole budget")
+    if compact_width is not None:
+        cw = min(width, max(1, int(compact_width)))
+        if not isinstance(count, jax.core.Tracer) and int(jnp.max(count)) > cw:
+            raise ValueError(
+                f"GATE tangential_compact_width: got: compact_width={cw} < max retained_rank={int(jnp.max(count))}; "
+                "want: compact_width >= max(count); why: never truncate kept Gram directions"
+            )
+        width = cw
+    no_lost_kept = jnp.ones(count.shape, dtype=bool) if width == side else (~jnp.any(keep[:, :-width], axis=-1))
     kept, values = keep[:, -width:], gamma[:, -width:]
     z = _matrix_layout(u[..., -width:] * (kept / jnp.sqrt(jnp.where(kept, values, 1)))[:, None, :],
                        matrix_sharding)
     del u
     metric = matmul(z, matmul(g_eq, z), transa="C")
+    del g_eq
     null_identity = diagonal_like(~kept, metric)
-    correction, metric_ok, metric_diagnostics = _metric_inverse_root(
+    correction, metric_ok, metric_diagnostics, corrected_metric = _metric_inverse_root(
         hermitian_part(metric) + null_identity, matmul=matmul, matrix_sharding=matrix_sharding,
-        tolerance=gates["retained_subspace_moments"]["threshold"], reference_side=side)
+        tolerance=gates["retained_subspace_moments"]["threshold"], reference_side=side,
+        return_corrected=True)
+    metric_ok = metric_ok & no_lost_kept
     z = matmul(z, correction) * kept[:, None, :]
     del correction
-    metric = matmul(z, matmul(g_eq, z), transa="C")
+    metric = _matrix_layout(
+        (corrected_metric - null_identity) * kept[:, :, None] * kept[:, None, :],
+        matrix_sharding,
+    )
+    del corrected_metric
     h_z = matmul(z, matmul(h_eq, z), transa="C")
     t_phys = hermitian_part(h_z)
     sentinel = -(jnp.linalg.norm(t_phys, axis=(-2, -1)) + 1)
@@ -995,8 +1334,13 @@ def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
     del null_identity
     o_z = _matrix_layout(matmul(output_eq, z), matrix_sharding)
     wanted_metric = diagonal_like(kept, metric)
-    retained_metric_relative = (jnp.linalg.norm(metric - wanted_metric, axis=(-2, -1))
-                                / jnp.sqrt(jnp.maximum(count, 1)))
+    retained_metric_relative = (
+        jnp.maximum(
+            jnp.linalg.norm(metric - wanted_metric, axis=(-2, -1)),
+            metric_diagnostics["metric_inverse_root_residual_fro"],
+        )
+        / jnp.sqrt(jnp.maximum(count, 1))
+    )
     out = dict(
         t=t, metric=_matrix_layout(metric, matrix_sharding), h_z=_matrix_layout(h_z, matrix_sharding),
         o_z=o_z,
@@ -1373,11 +1717,14 @@ def keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None, retain_span=
     del null_identity
     z = matmul(z, correction) * kept[:, None, :]
     del correction
+    # Keep exact congruent Z^H H_vv Z for ordered paired pencils: metric enters the
+    # (2,2) block of H_r directly and must match A_r/B_r rounding under Schur projection.
     metric = matmul(z, matmul(h_vv, z), transa="C")
+    del h_vv
     wanted_metric = diagonal_like(kept, metric)
     metric_relative = (jnp.linalg.norm(metric - wanted_metric, axis=(-2, -1))
                        / jnp.sqrt(jnp.maximum(count, 1)))
-    del wanted_metric, h_vv
+    del wanted_metric
     # The basis is an explicit operand, so no closure keeps Z alive past its del.
     project = lambda basis, a: matmul(basis, matmul(a, basis), transa="C")
     # Restricted paired pencil on span(Z) in both halves. Its v-block is the metric

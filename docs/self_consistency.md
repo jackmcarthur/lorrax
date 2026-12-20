@@ -1,5 +1,14 @@
 # Self-consistent GW (QSGW)
 
+> [!NOTE]
+> **Agent Invariant Summary (QSGW):**
+> - **Pure fixed-basis map $F(H)$:** $H_k$ lives in the fixed DFT basis (`b_0 = 0`, shape `(n_k, N_b, N_b)`); $F$ reads only $H$ and run-fixed data so equal $H$ returns bit-identical $H'$ (never leak mutable cross-map device globals; digest-authenticate session-owned `QStore` handles).
+> - **On-shell $\Sigma^{\rm QSGW}$, zero $Z$-factor:** $\Sigma^{\rm QSGW}_{ij} = \frac12[\Sigma_{ij}(\tilde E_i)+\Sigma_{ij}(\tilde E_j)]^h$ evaluates on shell at current energies (pinned semicore at DFT energy; frozen core untouched); no $Z$-factor enters the SC loop.
+> - **DFT-anchored rotation & $V_H$:** $\psi^{\rm QP} = U\,\psi^{\rm DFT}$ always rotates from DFT orbitals (zero accumulated roundoff); `density_self_consistent = true` rebuilds $V_H$ and solves $\mu(H)$ from fixed-$N$ Fermi–Dirac on metals ($\mu$ is never mixed; bispinor refuses `false`).
+> - **Rebuilt $W$, frozen grids/rules:** every map rebuilds tangential $W$ from rotated orbitals (`restart = true` restores only ISDF/$V_q$); $\Sigma$ rules, response-rule envelopes, and support enclosures stay frozen while current energies stay inside them so $F$ remains smooth.
+> - **Mixing & stop gates:** one-evaluation Anderson mixes $H$ (states tracked by overlap, never sorted index); label-free $r_n = \max_k\|P(F(H_n)-H_n)P\|_2$ decides `CONVERGED` ($|\Delta E| \le \text{sc\_tol\_ev}$) vs `STALLED` (<10% drop over 12 maps) vs `GATE sc_fixed_point_not_converged` (no terminal QP output written).
+> - **Outputs & velocity head:** `qp_wfn_rotations.h5` is always written while `write_wfn_h5` defaults `false`; `sc_head_update` rotates/updates the $q\to 0$ velocity head per map, and `dipole_qsgw.h5` binds to the `WFN_qp.h5` fingerprint.
+
 This page explains how LORRAX solves quasiparticle self-consistent GW (QSGW)
 when a deck sets `qp_solver = self_consistent`. It covers what one iteration
 computes, how each band is treated, how the q → 0 head follows the iteration,
@@ -35,8 +44,8 @@ tangential W ([theory](theory/tangential-w-model.md),
   ([physics](theory/physics.md),
   [the Σ(ω) quadrature problem](theory/sigma-quadrature-problem.md)).
 - GN-PPM and HL-PPM are the Godby–Needs and Hybertsen–Louie plasmon-pole
-  models of W; MPA is the multipole route (`compute_mode = mpa`), whose
-  production W is the tangential model.
+  models of W; the full-frequency production W is the tangential model
+  (`compute_mode = tangential`; the legacy elementwise MPA route was removed).
 - A bispinor (four-current) deck screens the charge and the Dirac current
   together; its W has charge–charge (CC), charge–current (CT/TC) and
   current–current (TT) **sectors** ([bispinor GW](theory/bispinor-gw.md)).
@@ -192,9 +201,9 @@ are counted. It is built once from the DFT ladder
   lower the floor). The rule is on energy, so a coarse state inside
   the near grid's lower pad reads the near grid.
 
-Only the MPA and tangential Σ, scalar or four-current sector, read coarse
-windows (`qp_support.semicore_patch_route`); a PPM or static Σ has no coarse
-class.
+Only the tangential Σ (`compute_mode = tangential`), scalar or four-current
+sector, reads coarse windows (`qp_support.semicore_patch_route`); a PPM or
+static Σ has no coarse class.
 
 **Coarse windows** (`qp_support.semicore_patches_ev`). The quadrature cost of
 a Σ window grows with bandwidth/η, so a deck-η grid stretched down to the
@@ -247,7 +256,7 @@ bias grows linearly in $\eta_{\rm semi}$. An isolated level is biased only at
 second order, through the curvature of $\mathrm{Re}\,\Sigma_{ss}$.
 
 The measured biases on AgI 6³ (FR PBE, `number_bands_protected = 64`,
-tangential W, P4; claim 4088) are below: Re $\Sigma_c(E^{\rm DFT}_s)$ minus a
+tangential W, P4) are below: Re $\Sigma_c(E^{\rm DFT}_s)$ minus a
 reference, in eV, as the mean over the 16 irreducible k. The reference is the
 near grid stretched to −95 eV, so every state is read at the deck η = 0.25 eV.
 It is converged: ε = 10⁻⁴, 10⁻⁵ and 10⁻⁶ agree to 0.15 meV, and η = 0.125 eV
@@ -277,8 +286,8 @@ its requested set (the QP-matrix states the W model treats as active, §4;
 depth, which would otherwise read
 $\Sigma(\omega = 0)$, 4.6–10.2 eV from the reference on AgI against 0.5–2.2 eV on
 the 5 eV window. On AgI these reads cost 98 τ pairs (485 → 583, a 35 → 40 s
-sweep, cold at P4), and eqp within 10 eV of midgap moves by at most 0.28 meV
-(claim 4089). The 5 eV window takes 50 of them. The other 55 widen the
+sweep, cold at P4), and eqp within 10 eV of midgap moves by at most 0.28 meV.
+The 5 eV window takes 50 of them. The other 55 widen the
 near occupied crossing window from 180 to 235 nodes, because the coarse
 samples set the pole edge $\Lambda_h$ of their ω half
 ([Σ quadrature §4](theory/sigma-quadrature-problem.md#4-product-windows)).
@@ -288,7 +297,7 @@ SC map 0's plan, with I 5s on its window, takes 482. SC map 0 therefore
 differs from the one-shot by the requested coarse states: their read, and
 the lower edge of the near grid, which they no longer set (AgI: −7.5 against
 −15.75 eV). That edge moves the states above the coarse floor by at most
-0.34 meV (claim 3274).
+0.34 meV.
 
 **Semicore pin** (`sc_semicore = dft`, the default). The pseudopotentials are
 fitted to DFT, so the semicore levels stay at their DFT energies while their
@@ -447,7 +456,7 @@ evaluated.
 
 $\Sigma_c(\omega)$ is sampled on a uniform grid of step `sigma_omega_step_ev`,
 measured from the $E_F$ of the Σ frame: `efermi.resolve_sigma_efermi_ry` for
-MPA, and the current spectrum's midgap for GN/HL-PPM
+`tangential` (and `cd`), and the current spectrum's midgap for GN/HL-PPM
 (`ppm_sigma.ppm_fermi_frame`). Coverage is judged in that same frame
 (`efermi.sigma_frame_mu_ev`). Each sampled frequency costs quadrature work,
 and a changed grid recompiles every Σ executable, so the loop plans the grid
@@ -578,10 +587,9 @@ A discrete change of the map, a Σ rule rebuild or a grid extension, is logged
 on most calls, and restarting there reduces the method to plain steps, which
 diverge on an expansive map.
 
-Plain iteration is refused (`sc_accelerator` accepts only `anderson`,
-`GATE sc_accelerator_anderson_only`), and there is no linear mixing
-parameter: `sc_mixing` other than its default refuses
-(`GATE sc_mixing_retired`; [input reference](input_reference.md)). On dense band manifolds the QSGW
+Anderson acceleration is the sole SC accelerator, with no linear mixing
+parameter: both the `sc_accelerator` and `sc_mixing` deck keys were removed and
+refuse at parse time ([input reference](input_reference.md)). On dense band manifolds the QSGW
 Jacobian has eigenvalues of about −3 or below along cycle directions on
 GN-PPM decks with many bands near the gap, so a plain fixed point 2-cycles
 and damping only shrinks the cycle; undamped linear mixing also amplifies
@@ -669,18 +677,13 @@ one trajectory and +11.7 eV (outside) under another, around a +10 eV edge
 with Δ = 1.87 eV. Under `cover` both trajectories reach one branch within
 2 meV, and `clamp` has no jump.
 
-**The elementwise MPA pole refit** (`compute_mode = mpa`,
-`sigma_w_model = mpa`). The per-element pole fit from 16 samples is not
-identifiable: a $10^{-7}$ change in the samples selects a different, equally
-good pole set, and $\Sigma_c(\omega)$ jumps by 10–20 meV somewhere on the real
-axis. No damping schedule converges this jump; resolution makes it harmless.
-On Si at 24 bands and 192 centroids the map gain is 14–18 and the loop
-plateaus; at 80 bands and 504 centroids it is 0.3 and the loop contracts. The
-tangential W has no such refit (§6).
+*(The legacy elementwise MPA route was removed because its per-element pole
+refit was non-identifiable across SC maps; the production full-frequency route
+is `compute_mode = tangential`, §6.)*
 
 ## 6 Tangential W across maps {#tangential-w-with-retained-quadrature}
 
-With `sigma_w_model = tangential` every map rebuilds the whole model from its
+With `compute_mode = tangential` every map rebuilds the whole model from its
 rotated wavefunctions, energies and occupations: response samples, moments,
 directions, poles and factors (`tangential_screening.screen_tangential_poles`).
 An SC map's model belongs to that map; `restart = true` restores only the
@@ -730,7 +733,7 @@ rules, held so that each map is the same function of its input:
 `head_correction = full` folds the head wings through each map's own W
 (`tangential_head.build_tangential_head`); `sc_head_update = off` keeps the
 DFT direct response. The ordered-store and four-component head refusals are
-in [tangential model §8](architecture/tangential_model.md).
+in [tangential model §6](architecture/tangential_model.md#6-gates-and-byte-model).
 
 **Symmetry of the model.** The model is
 $W_c(q, s) = \Pi_{G_q}\big[\sum_j b_j b_j^\dagger/(s - \Lambda_j)\big]$, where
@@ -916,11 +919,11 @@ diagnostic):
   solves the QP equation. The gap report reads the same array.
 - `sigma_diag.dat` holds the diagonal of the final Σ on the fixed DFT states,
   a diagnostic, not the SC spectrum; on shell its `sigC(E_DFT)` is NaN
-  ([on-shell Σ_c](theory/sigma-on-shell.md#grid)). `sigma_mnk.h5` carries no eqp receipt,
+  ([on-shell Σ_c](theory/sigma-on-shell.md#grid-debug)). `sigma_mnk.h5` carries no eqp receipt,
   and `python -m gw.eqp_bgw` refuses an SC file
   (`GATE eqp_bgw_self_consistent_run`).
-- `qp_wfn_rotations.h5` (always) and `WFN_qp.h5` (when `write_wfn_h5`, the
-  default) hold the accepted map's input QP states, the basis its Σ, W and
+- `qp_wfn_rotations.h5` (always) and `WFN_qp.h5` (when `write_wfn_h5 = true`;
+  default `false`) hold the accepted map's input QP states, the basis its Σ, W and
   head were built in; they agree with the eqp files to `sc_tol_ev` on the
   QP matrix. Each holds the complete energy ladder (QP matrix plus tail), the
   occupation table, μ, the smearing and the table hash. `WFN_qp.h5` is

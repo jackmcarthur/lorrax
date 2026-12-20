@@ -54,6 +54,26 @@ __all__ = ["batch_layout", "batch_layout_eigh_call", "batch_reshard_call",
 _JIT_CACHE: dict = {}
 
 
+def _inside_trace(*vals) -> bool:
+    """True when any operand is a JAX tracer or an outer JAX trace is active."""
+    if any(isinstance(v, jax.core.Tracer) for v in vals):
+        return True
+    try:
+        from jax._src import core as _jcore
+        tc = getattr(_jcore, "trace_ctx", None)
+        if tc is None:
+            return False
+        is_top = getattr(tc, "is_top_level", None)
+        if callable(is_top):
+            return not bool(is_top())
+        ev = getattr(_jcore, "eval_trace", None)
+        if ev is not None:
+            return getattr(tc, "trace", ev) is not ev
+        return False
+    except (ImportError, AttributeError):
+        return False
+
+
 def validate_batch_reshard_operands(
     op: str, mesh: Mesh, ops: Sequence,
 ) -> tuple[int, int]:
@@ -63,10 +83,14 @@ def validate_batch_reshard_operands(
     collective is entered.  The route accepts a ragged leading batch and
     pads it itself, but the matrix face must already tile the mesh.
     """
-    if op not in ("eigh", "checked_eigh", "normal_eigh", "polar", "cholesky", "solve_lu"):
+    if op not in (
+        "eigh", "checked_eigh", "normal_eigh",
+        "polar", "polar_gram", "polar_dilation",
+        "cholesky", "solve_lu",
+    ):
         raise ValueError(
             f"batch_reshard: unsupported op {op!r}; expected "
-            "eigh|checked_eigh|normal_eigh|polar|cholesky|solve_lu")
+            "eigh|checked_eigh|normal_eigh|polar|polar_gram|polar_dilation|cholesky|solve_lu")
     expected = 2 if op == "solve_lu" else 1
     if len(ops) != expected:
         raise ValueError(
@@ -560,8 +584,16 @@ def batch_reshard_call(
     """
     ops = tuple(ops)
     validate_batch_reshard_operands(op, mesh, ops)
-    return reshard_program(op, mesh, tuple(
-        (tuple(int(s) for s in x.shape), str(x.dtype)) for x in ops), rcond)(*ops)
+    sig = tuple((tuple(int(s) for s in x.shape), str(x.dtype)) for x in ops)
+    if op == "polar" and not _inside_trace(*ops):
+        s_g, link_g, ok_i32 = reshard_program("polar_gram", mesh, sig, rcond)(*ops)
+        if bool(np.all(jax.device_get(ok_i32))):
+            return s_g, link_g
+        for _buf in (s_g, link_g, ok_i32):
+            if isinstance(_buf, jax.Array) and not _buf.is_deleted():
+                _buf.delete()
+        return reshard_program("polar_dilation", mesh, sig, rcond)(*ops)
+    return reshard_program(op, mesh, sig, rcond)(*ops)
 
 
 def reshard_program(op: str, mesh: Mesh, signature, rcond=None):
@@ -575,8 +607,12 @@ def reshard_program(op: str, mesh: Mesh, signature, rcond=None):
     fn = _JIT_CACHE.get(key)
     if fn is None:
         in_specs = tuple(P(None, "x", "y") for _ in signature)
-        out_specs = ((P(), P(None, "x", "y")) if op in ("eigh", "checked_eigh", "normal_eigh", "polar")
-                     else P(None, "x", "y"))
+        if op == "polar_gram":
+            out_specs = (P(), P(None, "x", "y"), P())
+        elif op in ("eigh", "checked_eigh", "normal_eigh", "polar", "polar_dilation"):
+            out_specs = (P(), P(None, "x", "y"))
+        else:
+            out_specs = P(None, "x", "y")
 
         def _body(*local_faces):
             if op == "solve_lu":
@@ -597,6 +633,21 @@ def reshard_program(op: str, mesh: Mesh, signature, rcond=None):
                     return x
                 f = jnp.zeros((), x.dtype) if fill is None else fill
                 return jnp.where(real[(...,) + (None,) * (x.ndim - 1)], x, f)
+
+            if op == "polar_gram":
+                from distrib_la.polar import _polar_gram_attempt
+                Z, W, ok = _polar_gram_attempt(_mask(A), native_eigh, rcond)
+                row_ok = ok if real is None else (ok | (~real))
+                all_ok = jax.lax.pmin(jnp.all(row_ok).astype(jnp.int32), ("x", "y"))
+                return (_replicate_batch_vector(_mask(W), px=px, py=py)[:nbatch],
+                        _batch_to_face(_mask(Z), px=px, py=py)[:nbatch],
+                        all_ok)
+
+            if op == "polar_dilation":
+                from distrib_la.polar import _polar_from_dilation
+                Z, W = _polar_from_dilation(_mask(A), native_eigh, rcond)
+                return (_replicate_batch_vector(_mask(W), px=px, py=py)[:nbatch],
+                        _batch_to_face(_mask(Z), px=px, py=py)[:nbatch])
 
             if op == "polar":
                 from distrib_la.polar import _polar_from_matrix

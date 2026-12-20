@@ -631,7 +631,25 @@ def load_td_model(input_file: str, mesh_xy: Mesh, *, bands, wfn_file: str | None
     if (int(data["n_val"]), int(data["n_cond"])) != (n_val, n_cond):
         _refuse("td_window_resolved", f"loader window {data['n_val']}v x {data['n_cond']}c",
                 f"{n_val}v x {n_cond}c", "close the multiplets at both window edges")
-    ensure_W_R(data, True, mesh_xy)
+    ensure_W_R(data, True, mesh_xy, consume_W_q=True)
+    _wq0_unused = data.pop("_W_q0_for_precond", None)
+    if (isinstance(_wq0_unused, jax.Array)
+            and _wq0_unused is not data.get("W_R")
+            and not _wq0_unused.is_deleted()):
+        _wq0_unused.delete()
+    _w_r_td = data.get("W_R")
+    if (isinstance(_w_r_td, jax.Array) and not isinstance(_w_r_td, jax.core.Tracer)
+            and jnp.dtype(_w_r_td.dtype) == jnp.dtype(jnp.complex128)):
+        from bse.bse_stack_matvec import maybe_real_w_r, _agreed_w_room_limit
+        from common.gpu_utils import device_budget_bytes
+        _w_local_b = int(_w_r_td.nbytes) // max(int(mesh_xy.size), 1)
+        _w_room_lim = _agreed_w_room_limit(device_budget_bytes())
+        if (_w_local_b // 2) <= _w_room_lim:
+            _w_eff_td = maybe_real_w_r(_w_r_td, mesh_xy)
+            if _w_eff_td is not _w_r_td:
+                data["W_R"] = _w_eff_td
+                if not _w_r_td.is_deleted():
+                    _w_r_td.delete()
     kgrid = (int(data["nkx"]), int(data["nky"]), int(data["nkz"]))
     n_rmu, n_rmu_pad = int(data["n_rmu"]), int(data["n_rmu_pad"])
     psi_restart = jax.jit(lambda v, c: jnp.concatenate([v[:, :n_val], c[:, :n_cond]], axis=1),

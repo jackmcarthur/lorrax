@@ -3,7 +3,8 @@
 `compute_mode = hl_ppm` replaces each matrix element of the correlation part of
 the screened interaction by one symmetric pole pair. Its two parameters are
 fixed by the static response and by the first frequency moment, which LORRAX
-reads from one real-axis sample above every transition.
+evaluates directly from the plane-wave $f$-sum rule and valence charge density
+$\rho(\mathbf{G})$ (§2).
 
 ## 1. Single-pole ansatz
 

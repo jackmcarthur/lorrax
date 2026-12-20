@@ -947,8 +947,31 @@ def build_matrix_k(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
         psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, sphere_tx=tx)
 
 
-@functools.partial(jax.jit, static_argnames=("nspinor",))
-def dense_matrix_k(T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, *, nspinor):
+@functools.partial(jax.jit, static_argnames=("nspinor", "sphere_tx"))
+def _dense_matrix_k_jit(T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, *,
+                        nspinor, sphere_tx=None):
+    n = nspinor * int(T_diag.shape[0])
+    unit = jnp.eye(n, dtype=jnp.complex128).reshape(n, nspinor, -1)
+    columns = _apply_H_k_batched_jit(
+        unit, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+        sphere_tx=sphere_tx,
+    )
+    H = columns.reshape(n, n).T
+    h_pad = jnp.max(jnp.sum(jnp.abs(H), axis=1)) + 1.0
+    pad = jnp.tile(~mask, nspinor)
+    # Strictly distinct increasing spread sentinels in (h_pad, 2 * h_pad]
+    # prevent degenerate pad-eigenvalue clusters from triggering cuSOLVER /
+    # rocSOLVER syevd/zheevd failures in run_dense_h.solve_k (Rule K-3).
+    pad_order = jnp.cumsum(pad.astype(jnp.int32))
+    n_pad = jnp.maximum(jnp.int32(1), jnp.sum(pad.astype(jnp.int32)))
+    pad_vals = (
+        h_pad * (1.0 + pad_order.astype(jnp.float64) / n_pad.astype(jnp.float64))
+    ).astype(H.dtype)
+    return H + jnp.diag(jnp.where(pad, pad_vals, 0.0)), h_pad
+
+
+def dense_matrix_k(T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, *,
+                   nspinor, sphere_tx=None):
     """H_k(sG, s'G') on the whole G-sphere: ``apply_H_k_batched`` on the unit basis.
 
     Column ``(s', G')`` is H applied to the plane wave ``e_{s'G'}``, so every
@@ -958,23 +981,25 @@ def dense_matrix_k(T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, *, nspinor):
     ``N = nspinor·ngkmax``.
 
     Padded G (``mask`` false; ``setup_H_k_from_kvec(..., ngkmax=)``) carry
-    zero rows and columns except a diagonal ``h_pad`` above the whole
-    spectrum (the Gershgorin bound of the physical block plus 1 Ry), so the
-    lowest ``nspinor·nG`` eigenpairs are exactly the physical ones and
-    every k has one shape.  Returns ``(H, h_pad)``.
+    zero rows and columns except strictly distinct increasing diagonals in
+    ``(h_pad, 2 * h_pad]`` above the whole spectrum (where ``h_pad`` is the
+    Gershgorin bound of the physical block plus 1 Ry), so the lowest
+    ``nspinor·nG`` eigenpairs are exactly the physical ones, every k has one
+    shape, and pad eigenvalues never form a degenerate cluster in ``eigh``.
+    Returns ``(H, h_pad)``.
     """
-    n = nspinor * int(T_diag.shape[0])
-    unit = jnp.eye(n, dtype=jnp.complex128).reshape(n, nspinor, -1)
-    columns = apply_H_k_batched(unit, T_diag, V_scf, Gx, Gy, Gz,
-                                vnl_Z, vnl_E, mask)
-    H = columns.reshape(n, n).T
-    h_pad = jnp.max(jnp.sum(jnp.abs(H), axis=1)) + 1.0
-    pad = jnp.tile(~mask, nspinor)
-    return H + jnp.diag(jnp.where(pad, h_pad, 0.0)), h_pad
+    tx = _resolve_dft_sphere_tx(V_scf, Gx, Gy, Gz, mask, dtype=jnp.complex128,
+                                sphere_tx=sphere_tx)
+    return _dense_matrix_k_jit(
+        T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+        nspinor=nspinor, sphere_tx=tx,
+    )
 
 
 @functools.lru_cache(maxsize=16)
-def _dense_matrix_k_sharded_kernel(mesh, nspinor: int, ngkmax: int, col_chunk: int, e_treedef):
+def _dense_matrix_k_sharded_kernel(
+    mesh, nspinor: int, ngkmax: int, col_chunk: int, e_treedef, sphere_tx=None,
+):
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
     import lxkit
@@ -984,7 +1009,9 @@ def _dense_matrix_k_sharded_kernel(mesh, nspinor: int, ngkmax: int, col_chunk: i
     py = int(mesh.shape["y"])
     r_len = n // px
     c_len = n // py
-    blk = min(c_len, max(1, int(col_chunk)))
+    # Cap each scan chunk at 32 so _apply_H_k_from_G_jit runs directly with the
+    # same bounded FFT producer memory and no redundant nested lax.map.
+    blk = min(c_len, max(1, min(int(col_chunk), 32)))
     n_chunks = (c_len + blk - 1) // blk
     c_pad = n_chunks * blk
     E_spec = jax.tree_util.tree_unflatten(e_treedef, [P()] * e_treedef.num_leaves)
@@ -1003,8 +1030,9 @@ def _dense_matrix_k_sharded_kernel(mesh, nspinor: int, ngkmax: int, col_chunk: i
                 jax.nn.one_hot(global_c, n, dtype=jnp.complex128)
                 * in_tile[:, None]
             ).reshape(blk, int(nspinor), int(ngkmax))
-            cols = apply_H_k_batched(
-                unit, T_d, V_s, gx, gy, gz, z_proj, e_coup, m_g
+            cols = _apply_H_k_from_G_jit(
+                unit, T_d, V_s, gx, gy, gz, z_proj, e_coup, m_g,
+                sphere_tx=sphere_tx,
             ).reshape(blk, n)
             cols_slice = jax.lax.dynamic_slice(
                 cols, (jnp.int32(0), jnp.int32(r0)), (blk, r_len)
@@ -1022,10 +1050,16 @@ def _dense_matrix_k_sharded_kernel(mesh, nspinor: int, ngkmax: int, col_chunk: i
         h_pad = jax.lax.pmax(jnp.max(row_abs), "x") + 1.0
         H_tile = chunks.reshape(c_pad, r_len)[:c_len, :].T
         pad = jnp.tile(~m_g, int(nspinor))
+        pad_order = jnp.cumsum(pad.astype(jnp.int32))
+        n_pad = jnp.maximum(jnp.int32(1), jnp.sum(pad.astype(jnp.int32)))
         r_ids = r0 + jnp.arange(r_len, dtype=jnp.int32)
         c_ids = c0 + jnp.arange(c_len, dtype=jnp.int32)
         diag_pad = (r_ids[:, None] == c_ids[None, :]) & pad[r_ids][:, None]
-        H_tile = H_tile + jnp.where(diag_pad, h_pad, 0.0)
+        pad_vals = (
+            h_pad
+            * (1.0 + pad_order[r_ids].astype(jnp.float64) / n_pad.astype(jnp.float64))[:, None]
+        ).astype(H_tile.dtype)
+        H_tile = H_tile + jnp.where(diag_pad, pad_vals, 0.0)
         return H_tile, h_pad
 
     return jax.jit(shard_map(
@@ -1037,20 +1071,27 @@ def _dense_matrix_k_sharded_kernel(mesh, nspinor: int, ngkmax: int, col_chunk: i
     ))
 
 
+def clear_dense_matrix_k_sharded_cache() -> None:
+    """Clear cached sharded dense-H kernels and release their ``Mesh`` references."""
+    _dense_matrix_k_sharded_kernel.cache_clear()
+
+
 def dense_matrix_k_sharded(
     T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, *,
     nspinor: int,
     mesh,
     col_chunk: int = 128,
+    sphere_tx=None,
 ):
     """Build 2D-sharded ``H_k`` at ``P('x', 'y')`` with ``O(N^2 / P)`` peak HBM per rank.
 
-    Each rank evaluates ``apply_H_k_batched`` only on its column block in
-    chunks of width ``col_chunk`` and retains only its row block, avoiding any
-    single-device ``(N, N)`` allocation.  Requires ``N = nspinor * ngkmax``
-    divisible by both ``mesh.shape['x']`` and ``mesh.shape['y']``.
-    Returns ``(H_sharded, h_pad)`` where ``H_sharded`` has sharding
-    ``NamedSharding(mesh, P('x', 'y'))`` and ``h_pad`` is replicated scalar.
+    Each rank evaluates ``_apply_H_k_from_G_jit`` only on its column block in
+    chunks bounded by ``min(col_chunk, 32)`` and retains only its row block,
+    avoiding any single-device ``(N, N)`` allocation.  Requires
+    ``N = nspinor * ngkmax`` divisible by both ``mesh.shape['x']`` and
+    ``mesh.shape['y']``.  Returns ``(H_sharded, h_pad)`` where ``H_sharded``
+    has sharding ``NamedSharding(mesh, P('x', 'y'))`` and ``h_pad`` is a
+    replicated scalar.
     """
     from jax.sharding import NamedSharding
     from common.collectives import gather_to_host, replicate_to_mesh
@@ -1064,7 +1105,9 @@ def dense_matrix_k_sharded(
             f"dense_matrix_k_sharded requires N={n} divisible by mesh "
             f"shape ({px}, {py})")
 
-    def _rep_leaf(x):
+    host_g: dict[str, np.ndarray] = {}
+
+    def _rep_leaf(x, *, keep_host: str | None = None):
         if x is None:
             return None
         if isinstance(x, jax.Array):
@@ -1072,19 +1115,32 @@ def dense_matrix_k_sharded(
             if isinstance(sh, NamedSharding) and sh.mesh == mesh and sh.is_fully_replicated:
                 return x
             x = gather_to_host(x)
-        return replicate_to_mesh(np.asarray(x), mesh)
+        arr = np.asarray(x)
+        if keep_host is not None:
+            host_g[keep_host] = arr
+        return replicate_to_mesh(arr, mesh)
 
     T_rep = _rep_leaf(T_diag)
     V_rep = _rep_leaf(V_scf)
-    Gx_rep = _rep_leaf(Gx)
-    Gy_rep = _rep_leaf(Gy)
-    Gz_rep = _rep_leaf(Gz)
+    Gx_rep = _rep_leaf(Gx, keep_host="Gx")
+    Gy_rep = _rep_leaf(Gy, keep_host="Gy")
+    Gz_rep = _rep_leaf(Gz, keep_host="Gz")
     Z_rep = _rep_leaf(vnl_Z)
     E_rep = jax.tree_util.tree_map(_rep_leaf, vnl_E)
-    mask_rep = _rep_leaf(mask)
+    mask_rep = _rep_leaf(mask, keep_host="mask")
     e_treedef = jax.tree_util.tree_structure(E_rep)
+    tx = _resolve_dft_sphere_tx(
+        V_rep,
+        host_g.get("Gx", Gx_rep),
+        host_g.get("Gy", Gy_rep),
+        host_g.get("Gz", Gz_rep),
+        host_g.get("mask", mask_rep),
+        dtype=jnp.complex128,
+        sphere_tx=sphere_tx,
+    )
+    eff_col_chunk = max(1, min(int(col_chunk), 32))
     return _dense_matrix_k_sharded_kernel(
-        mesh, int(nspinor), ngkmax, int(col_chunk), e_treedef
+        mesh, int(nspinor), ngkmax, eff_col_chunk, e_treedef, sphere_tx=tx,
     )(T_rep, V_rep, Gx_rep, Gy_rep, Gz_rep, Z_rep, E_rep, mask_rep)
 
 

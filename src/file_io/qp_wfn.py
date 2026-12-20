@@ -1594,33 +1594,46 @@ def _copy_inactive_band_strips(
                         tasks.append((b0, b0 + 1, g0, min(int(ngktot), g0 + g_step)))
         copy_err: BaseException | None = None
         try:
-            with src_c, dst_c:
-                for idx, (b0, b1, g0, g1) in enumerate(tasks):
-                    if idx % world != rank:
-                        continue
-                    buf = src_c.read_block(
-                        "wfns/coeffs",
-                        offset=(b0, 0, g0, 0),
-                        shape=(b1 - b0, int(nspinor), g1 - g0, 2),
+            for idx, (b0, b1, g0, g1) in enumerate(tasks):
+                if idx % world != rank:
+                    continue
+                buf = src_c.read_block(
+                    "wfns/coeffs",
+                    offset=(b0, 0, g0, 0),
+                    shape=(b1 - b0, int(nspinor), g1 - g0, 2),
+                    dontneed=True,
+                )
+                if not np.isfinite(buf).all():
+                    raise ValueError(
+                        f"GATE qp_wfn_finite: non-finite inactive band coefficient in "
+                        f"{src_path} bands [{b0}, {b1}), G [{g0}, {g1})."
                     )
-                    if not np.isfinite(buf).all():
-                        raise ValueError(
-                            f"GATE qp_wfn_finite: non-finite inactive band coefficient in "
-                            f"{src_path} bands [{b0}, {b1}), G [{g0}, {g1})."
-                        )
-                    dst_c.write_block("wfns/coeffs", offset=(b0, 0, g0, 0), arr=buf)
-                if rank == 0:
-                    dst_c.fsync()
+                dst_c.write_block("wfns/coeffs", offset=(b0, 0, g0, 0), arr=buf)
+            # Flush every rank's dirty written ranges to storage BEFORE rank-0 fsync
+            # so non-zero ranks' OST extents are durable and ENOSPC/EDQUOT/EIO is caught.
+            dst_c.flush_writes(evict=True)
         except BaseException as exc:  # noqa: BLE001
             copy_err = exc
-        agree_io_error(copy_err, path=dst_path, stage="qp_wfn.copy_inactive_bands")
+        finally:
+            src_c.close(agree=False, suppress_error=True)
+        try:
+            agree_io_error(copy_err, path=dst_path, stage="qp_wfn.copy_inactive_bands")
+        except BaseException:
+            dst_c.close(agree=False, suppress_error=True)
+            raise
+        if rank == 0:
+            try:
+                dst_c.fsync()
+            except BaseException as exc:  # noqa: BLE001
+                dst_c.record_io_error(exc)
+        dst_c.close(agree=True, stage="qp_wfn.copy_inactive_bands.fsync")
         return
 
     # Fallback when source WFN.h5 is chunked/compressed: stream via SlabIO.
     if src_c is not None:
-        src_c.close()
+        src_c.close(agree=False, suppress_error=True)
     if dst_c is not None:
-        dst_c.close()
+        dst_c.close(agree=False, suppress_error=True)
     from jax.sharding import PartitionSpec as P
 
     axes = tuple(mesh.axis_names)

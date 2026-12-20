@@ -55,6 +55,8 @@ def compute_no_pair_dirac_current_blocks(
     """Integrate one centroid-family class with shared Greens and return q-IBZ blocks."""
     left, right = _require_current_chi_endpoints(wfns_left, wfns_right)
     ensure_jax_compile_cache()
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
 
     s = wfns_left.slices

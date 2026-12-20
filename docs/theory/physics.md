@@ -81,7 +81,7 @@ Either way the stored object is
 \(\widetilde z[q_{\rm irr},\mu,G]\), \(\mathcal O(N_qN_\mu N_G)\), never
 \(\zeta\) on the full real-space grid. Equations and the irreducible-q
 cascade: [G-flat ζ and V](isdf-zeta-vq.md). Carriers, band windows and tiles:
-[face-ψ ζ fitting](../architecture/zeta_fit_face_psi_cct.md).
+[μ-batch & face-ψ ζ fitting](../architecture/zeta_fit_mubatch.md).
 
 After this step no band pair appears again. Response, screening and
 self-energy are \(N_\mu\times N_\mu\) matrix algebra with band sums inside
@@ -175,7 +175,7 @@ $$
 
 one LU per q and requested frequency: \(N_qN_zN_\mu^3\) for \(N_z\)
 frequencies, local (per-q pivoted) or distributed over the 2-D mesh
-(the `linalg` dial). The self-energy model decides which \(z\) are requested
+(routed automatically by `distrib_la.decide_route`). The self-energy model decides which \(z\) are requested
 (§6).
 
 ## 6. Self-energy
@@ -209,7 +209,7 @@ needs \(\mathcal O(\log)\) nodes; a window whose denominator crosses zero needs
 nodes linear in bandwidth\(/\eta\). Owner: [the Σ(ω) quadrature
 problem](sigma-quadrature-problem.md).
 
-The modes (`compute_mode`, and `sigma_w_model` under `mpa`) differ only in
+The modes (`compute_mode`) differ only in
 which \(W\) samples they request and how they turn them into poles:
 
 | mode | \(W\) requested | frequency model | owner |
@@ -218,8 +218,8 @@ which \(W\) samples they request and how they turn them into poles:
 | `cohsex` | \(W(0)\) | static: \(\Sigma_{SX}=-G^{\rm occ}\circ W(0)\), \(\Sigma_{COH}=\tfrac12 G^{\rm all}\circ W^c(0)\) | — |
 | `gn_ppm` | \(W(0)\), \(W(i\omega_p)\) | one pole per element; with broken time reversal two Hermitian residues \(R_\pm=B\pm D\), \(R_+\) on empty and \(R_-\) on occupied branches | [minimax](minimax-quadrature.md), [derivation](gn-ppm-nonhermitian.md) |
 | `hl_ppm` | \(W(0)\) | one pole per element fixed by static screening and the f-sum rule | [HL-GPP](hl-gpp-derivation.md) |
-| `mpa`, `sigma_w_model = mpa` | two complex-frequency lines | several complex poles per element, Loewner fit | [MPA](THEORY_mpa_implementation.md) |
-| `mpa`, `sigma_w_model = tangential` | a response sample bank | \(W^c_q(z)=\sum_j b_jb_j^\dagger/(z^2-\Omega_j^2)\): one real pole set per q shared by all elements, \(16N_\mu K_q\) bytes per stored q | [tangential W](tangential-w-model.md) |
+| `cd` | contour-deformation imaginary and real nodes/knots | direct contour-deformation integration of \(W(z)\) without pole fitting | [CD integration](../dev/cd_frequency_integration.md) |
+| `tangential` | a response sample bank | \(W^c_q(z)=\sum_j b_jb_j^\dagger/(z^2-\Omega_j^2)\): one real pole set per q shared by all elements, \(16N_\mu K_q\) bytes per stored q | [tangential W](tangential-w-model.md) |
 
 The production calculation is the last row under `qp_solver = self_consistent`
 ([production QSGW](../how-to/production-qsgw.md)).
@@ -285,5 +285,4 @@ table gives the physical reason for each refusal.
 
 | case | refusal | why |
 |---|---|---|
-| metal with `cohsex`, `gn_ppm` or `hl_ppm` | `GATE gn_ppm_refuses_metals`, `GATE fractional_occupations_require_mpa` | these split bands by a 0/1 step at \(E_F\); metals use `mpa` (production: `sigma_w_model = tangential`) or `x_only` |
-| time-reversal-broken metal with `sigma_w_model = mpa` | `GATE mpa_ordered_metal` | the elementwise metal fit carries one residue and no odd channel; the tangential ordered store does |
+| metal with `cohsex`, `gn_ppm` or `hl_ppm` | `GATE gn_ppm_refuses_metals`, `GATE fractional_occupations_require_mpa` | these split bands by a 0/1 step at \(E_F\); metals use `compute_mode = tangential`, `cd`, or `x_only` |

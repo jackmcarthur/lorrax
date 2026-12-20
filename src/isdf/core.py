@@ -1,4 +1,4 @@
-"""ISDF core primitives: ψ + centroids -> ζ interpolation vectors; see docs/architecture/zeta_fit_face_psi_cct.md."""
+"""ISDF core primitives: ψ + centroids -> ζ interpolation vectors; see docs/architecture/zeta_fit_mubatch.md."""
 import math
 import os
 from functools import lru_cache, partial
@@ -41,7 +41,7 @@ from distrib_la import (                                            # noqa: E402
 
 
 def host_rss_gb() -> float:
-    """This process's resident set size in GB, from ``/proc/self/status``; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """This process's resident set size in GB, from ``/proc/self/status``; see docs/architecture/zeta_fit_mubatch.md."""
     try:
         with open("/proc/self/status", "r") as fh:
             for line in fh:
@@ -103,7 +103,7 @@ def _ordered_pair_normal_equations_sharded(normal_eq, q_neg_idx, sharding):
 
 
 def complete_ordered_pair_normal_equations(normal_eq, q_neg_idx):
-	"""Complete an LR normal equation to the conjugation-closed LR+RL set; see docs/architecture/zeta_fit_face_psi_cct.md."""
+	"""Complete an LR normal equation to the conjugation-closed LR+RL set; see docs/architecture/zeta_fit_mubatch.md."""
 	if getattr(normal_eq, "ndim", 0) < 1:
 		raise ValueError(
 			"complete_ordered_pair_normal_equations: normal_eq must have a "
@@ -132,7 +132,7 @@ def complete_ordered_pair_normal_equations(normal_eq, q_neg_idx):
 
 
 def _conv_kpair_static_gamma(gamma, ns: int):
-	"""Host-stable monomial data for the conv_kpair attribute ABI; see docs/architecture/zeta_fit_face_psi_cct.md."""
+	"""Host-stable monomial data for the conv_kpair attribute ABI; see docs/architecture/zeta_fit_mubatch.md."""
 	if gamma is None:
 		return (np.arange(ns, dtype=np.int64),
 		        np.ones(ns, dtype=np.complex128))
@@ -399,7 +399,7 @@ def c_q_downfold(
 # own pad: the shared plan's ``k`` is the array's own full band extent
 # (``BandSlices.b4`` IS padded to the world size — an existing invariant,
 # not a new one), and ``weight_l``/``weight_r`` zero out whatever the L/R
-# window does not cover.  See docs/architecture/zeta_fit_face_psi_cct.md.
+# window does not cover.  See docs/architecture/zeta_fit_mubatch.md.
 # ============================================================================
 
 
@@ -664,8 +664,19 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
             trace = ordered_psum(local_trace, ('x', 'y'))
             scale = (trace.real * inv_n).astype(c.dtype)
             pad_here = jnp.take(pad_rows_full, rows)
+            n_padded = max(1, int(pad_rows_full.shape[0]))
+            # Strictly distinct increasing spread sentinels (> scale[q]) prevent
+            # degenerate pad eigenvalue clusters from causing rocSOLVER zheevd silent
+            # NaNs while staying O(n_padded) sharded and strictly linear in trace(c).
+            # On trailing pad [n_logical..n_padded), pad_order[idx] == idx - n_logical + 1.
+            pad_order = jnp.cumsum(pad_rows_full.astype(jnp.int32))
+            spread_here = (
+                jnp.asarray(1.0, dtype=trace.real.dtype)
+                + jnp.take(pad_order, rows).astype(trace.real.dtype)
+                / jnp.asarray(float(n_padded), dtype=trace.real.dtype)
+            ).astype(c.dtype)
             mask = (on_diag & pad_here[:, None]).astype(c.dtype)
-            return c + scale[:, None, None] * mask[None]
+            return c + scale[:, None, None] * (mask * spread_here[:, None])[None]
 
     def _compute_tile_u(beta, pm_l, pn_l, wl, wr, gamma, qrows, partners,
                         mu_t_arg, tail_t_arg, pm_r=None, pn_r=None):
@@ -1154,12 +1165,15 @@ def _apply_pad_diag_q_host_spill(
     ml: int,
     nl: int,
 ) -> None:
-    """Apply ``apply_pad_diag`` (mean active trace on pad diagonal) directly on ``C_host`` (0 B GPU)."""
-    from common.collectives import all_gather_processes
+    """Apply ``apply_pad_diag`` (distinct spread sentinels on pad diagonal) on ``C_host`` (0 B GPU)."""
+    from common.collectives import _parallel_copy_2d, all_gather_processes, is_disk_spill
 
     nq = int(C_host.shape[0])
     dt = np.dtype(C_host.dtype)
     C_host.flush(agree=True)
+    n_padded = max(1, int(pad_host.shape[0]))
+    pad_order_host = np.cumsum(pad_host.astype(np.int64))
+    spread_full = 1.0 + pad_order_host.astype(np.float64) / float(n_padded)
     local_trace = np.zeros((nq,), dtype=np.float64)
     diag_targets = []
     for dev, (xi, yi) in dev_coords.items():
@@ -1174,14 +1188,27 @@ def _apply_pad_diag_q_host_spill(
             local_trace[q] += C_host.read_diag_sum(q, dev, r_idx, c_idx)
         pad_loc = pad_host[g_idx]
         if np.any(pad_loc):
-            diag_targets.append((dev, r_idx[pad_loc], c_idx[pad_loc]))
+            diag_targets.append((dev, r_idx[pad_loc], c_idx[pad_loc], spread_full[g_idx[pad_loc]]))
 
     gathered = all_gather_processes(local_trace)
     total_trace = np.sum(np.asarray(gathered, dtype=np.float64), axis=0)
     scale = (total_trace * float(inv_n)).astype(dt)
-    for dev, pr, pc in diag_targets:
+    disk_mode = is_disk_spill(C_host)
+    for dev, pr, pc, sp in diag_targets:
+        sp_dt = sp.astype(dt)
         for q in range(nq):
-            C_host.add_diag_elements(q, dev, pr, pc, scale[q])
+            deltas = (scale[q] * sp_dt).astype(dt)
+            if disk_mode:
+                C_host.add_diag_elements(q, dev, pr, pc, deltas)
+            else:
+                slot = C_host.get_slot_host(q, agree=False)
+                buf = slot[dev]
+                if not buf.flags.writeable:
+                    c_buf = np.empty(buf.shape, dtype=buf.dtype, order="C")
+                    _parallel_copy_2d(c_buf, buf)
+                    slot[dev] = buf = c_buf
+                buf[0, pr, pc] += deltas
+                C_host.put_slot_host(q, slot)
 
 
 def precompile_cct_ahead(
@@ -1577,6 +1604,8 @@ def c_q_from_psi_sm(
     memory.admit(source, [(source, memory.priced(0, source, spread=need*world, ranks=world))], room)
     req_w = int(meta.get('requested_width', meta['width']))
     tables_dev = _cct_plan_tables_device(plan, req_w, ns, mesh_xy, right_plan=r_plan)
+    from ffi import fft as _ffi_fft
+    _ffi_fft.wait_prewarm_ready()
     if not stream_tile:
         return executable(*args, tables_dev)
 
@@ -1642,7 +1671,7 @@ def _identity_pad_block_diagonal(
     donate: bool = False,
     scratch_dir: str | None = None,
 ) -> jax.Array:
-    """Add identity to the pad-block diagonal of a square N_μ² matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Add identity to the pad-block diagonal of a square N_μ² matrix; see docs/architecture/zeta_fit_mubatch.md."""
     from common.q_store import is_q_store, iter_q_store_slots, try_wrap_q_store
 
     nq, n_rmu, n_rmu2 = M.shape
@@ -1716,7 +1745,7 @@ def _identity_pad_program(sharding, n_rmu, n_rmu_logical, donate: bool = False):
 
 
 def _resolve_solver_kind(vertex_mu_L: int, solver_kind: str, **_) -> str:
-    """Resolve ``auto`` to the one factor each ζ channel runs; see docs/architecture/zeta_fit_face_psi_cct.md.
+    """Resolve ``auto`` to the one factor each ζ channel runs; see docs/architecture/zeta_fit_mubatch.md.
 
     A current channel (``vertex_mu_L != 0``) runs the hoisted pivoted LU
     (``'lu'``).  The charge channel runs the rank-truncated pseudo-inverse on
@@ -1741,7 +1770,7 @@ def _policy_mode():
 
 
 def _close_the_cut(spectrum, keep, *, where: str, exclude=None):
-    """Move a ζ rank cut off any degenerate block it slices, by DROPPING the block; ``(keep, figures)``, the figures for :func:`_report_the_cut`; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Move a ζ rank cut off any degenerate block it slices, by DROPPING the block; ``(keep, figures)``, the figures for :func:`_report_the_cut`; see docs/architecture/zeta_fit_mubatch.md."""
     v = jnp.asarray(spectrum)
     keep = jnp.asarray(keep, dtype=bool)
     n = v.shape[-1]
@@ -1907,7 +1936,7 @@ def _report_the_cut(figures, *, where: str, kappa_certified, rcond: float) -> No
 
 
 def _certify_the_cut(spectrum, keep, *, kappa_certified, exclude=None):
-    """GATE the ζ rank cut against the certified regime: the figures for :func:`_report_the_cut`; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """GATE the ζ rank cut against the certified regime: the figures for :func:`_report_the_cut`; see docs/architecture/zeta_fit_mubatch.md."""
     if _policy_mode() == "off":
         return {}
     mag = jnp.abs(spectrum)
@@ -1938,7 +1967,7 @@ def _certify_the_cut(spectrum, keep, *, kappa_certified, exclude=None):
 
 
 def _charge_factor_math(C_log, *, n_log: int, rcond: float, rank_log: bool):
-    """The per-q dense factor arithmetic of the dense refit (:func:`solve_zeta_charge_dense`): ``(F, figures)`` (``isdf.cplus.factor``, whole-tile local eigh); the face factor runs the same kernel on the checked face eigh (:func:`_factor_c_q_face`); see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """The per-q dense factor arithmetic of the dense refit (:func:`solve_zeta_charge_dense`): ``(F, figures)`` (``isdf.cplus.factor``, whole-tile local eigh); the face factor runs the same kernel on the checked face eigh (:func:`_factor_c_q_face`); see docs/architecture/zeta_fit_mubatch.md."""
     from isdf import cplus
     return cplus.factor(C_log, rcond=rcond, rank_log=rank_log, n_log=n_log)
 
@@ -2072,6 +2101,52 @@ def _charge_factor_is_dist_face(eig, shape, dtype, *, whole_plan: bool) -> bool:
 def _is_accel_mesh(mesh_xy) -> bool:
     """True when the mesh carries any non-CPU accelerator device."""
     return any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
+
+
+def _charge_factor_round_floor_bytes(
+    mesh_xy, nq: int, n: int, dtype, eff_r: int, share: int,
+) -> int:
+    """Zero-compile analytic lower bound on resident route-(c) ``price(r, 'first')`` bytes/rank."""
+    from distrib_la import local_eigh_workspace
+    p_size = max(1, int(mesh_xy.size))
+    item = int(np.dtype(dtype).itemsize)
+    mat_bytes = int(n) * int(n) * item
+    slice_bytes = mat_bytes // p_size
+    qm_bytes = int(nq) * slice_bytes
+    if p_size > 1:
+        active_mats = (
+            int(share) if int(eff_r) == 1
+            else (max(1, 2 * (int(share) // 2)) if int(share) >= 2 else 1)
+        )
+    else:
+        active_mats = 0
+    local_ws = int(local_eigh_workspace(mesh_xy, int(share), int(n), dtype, batched=True))
+    return qm_bytes + active_mats * mat_bytes + local_ws
+
+
+def _charge_factor_batched_spill_floor_bytes(mesh_xy, try_bq: int, n: int, dtype) -> int:
+    """Zero-compile analytic lower bound on batched host-spill ``try_bq`` local-batch bytes/rank."""
+    from distrib_la import local_eigh_workspace
+    p_size = max(1, int(mesh_xy.size))
+    item = int(np.dtype(dtype).itemsize)
+    mat_bytes = int(n) * int(n) * item
+    slice_bytes = mat_bytes // p_size
+    share_b = -(-int(try_bq) // p_size)
+    ws_c = int(local_eigh_workspace(mesh_xy, share_b, int(n), dtype, batched=True))
+    return 2 * int(try_bq) * slice_bytes + (share_b * mat_bytes if p_size > 1 else 0) + ws_c
+
+
+def _charge_factor_whole_floor_bytes(eig_w, mesh_xy, n: int, dtype) -> int:
+    """Zero-compile analytic lower bound on 1-q distributed ``price(None, 'whole')`` bytes/rank."""
+    from lxkit import memory
+    p_size = max(1, int(mesh_xy.size))
+    item = int(np.dtype(dtype).itemsize)
+    slice_bytes = (int(n) * int(n) * item) // p_size
+    native_whole = int(_charge_factor_workspace(
+        eig_w, (1, int(n), int(n)), dtype, first=False, force_distributed=True,
+    ))
+    ctx_b = int(memory.contexts().at(p_size)) if p_size > 1 else 0
+    return 2 * slice_bytes + native_whole + ctx_b
 
 
 def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
@@ -2223,6 +2298,10 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             rt_b = eig_b.stack_route(chunk_shape, c_dtype, traced=False)
             if rt_b.route != ROUTE_BATCH_RESHARD:
                 continue
+            if _charge_factor_batched_spill_floor_bytes(
+                mesh_xy, int(try_bq), n, c_dtype,
+            ) > int(eff_room_bytes):
+                continue
             chunk_abs = jax.ShapeDtypeStruct(chunk_shape, c_dtype, sharding=face)
             eig_c, prog_c, get_phase_c = _charge_factor_program(
                 chunk_abs, mesh_xy, n_log, float(rcond), eff_room_bytes, None,
@@ -2288,8 +2367,22 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             ) >= max(2, p_size)
         )
         batched_hit_box: list = []
+        if route0 is not None and route0.route == ROUTE_BATCH_RESHARD:
+            kept_candidates = []
+            for r in candidates:
+                eff_r = route0.rounds if r is None else int(r)
+                share = (
+                    route0.per_rank if r is None
+                    else eigh_rounds(nq, p_size, eff_r)[0][1]
+                )
+                if _charge_factor_round_floor_bytes(
+                    mesh_xy, nq, n, c_dtype, eff_r, share,
+                ) <= agreed_room:
+                    kept_candidates.append(r)
+        else:
+            kept_candidates = candidates
         admit_routes = [
-            (names[r], lambda r=r: price(r, 'first')) for r in candidates
+            (names[r], lambda r=r: price(r, 'first')) for r in kept_candidates
         ]
         # Offer P-q local-batch host spill (0 B distributed vendor context) BEFORE
         # whole-mesh cuSOLVERMp so tight-budget small/medium matrices never burn 3.6 GB
@@ -2319,7 +2412,14 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                     whole=0,
                 )
             admit_routes.append(('batched host spill', _price_batched_spill))
-        admit_routes.append(('whole', lambda: price(None, 'whole')))
+        include_whole = True
+        if can_1q_spill and spill_1q_phase == 'first':
+            eig_w = (eig0 if not prefer_local_batch
+                     else plan("eigh", mesh_xy, n=n, budget_bytes=plan_room))
+            if _charge_factor_whole_floor_bytes(eig_w, mesh_xy, n, c_dtype) > agreed_room:
+                include_whole = False
+        if include_whole:
+            admit_routes.append(('whole', lambda: price(None, 'whole')))
         if can_1q_spill:
             def _price_1q_spill():
                 p1 = price(None, spill_1q_phase)
@@ -2763,7 +2863,7 @@ def precompile_charge_factor_ahead(
 
 def solve_zeta_charge_dense(C, Z, *, charge_zeta_solve: str,
                             zeta_rcond: float, rank_log: bool = True):
-    """THE producer's charge-ζ solve on ONE whole, unpadded (n_μ, n_μ) tile: ``(ζ, figures)``, the figures for ``isdf.cplus.report`` after the program; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """THE producer's charge-ζ solve on ONE whole, unpadded (n_μ, n_μ) tile: ``(ζ, figures)``, the figures for ``isdf.cplus.report`` after the program; see docs/architecture/zeta_fit_mubatch.md."""
     mode = str(charge_zeta_solve).strip().lower()
     if mode == 'cholesky':
         raise ValueError("solve_zeta_charge_dense: charge_zeta_solve='cholesky' is retired (2026-09-25); the charge solve is 'rank_truncate' — refit this ζ.")
@@ -2954,7 +3054,7 @@ def factor_c_q(
     room_bytes: int | None = None,
     stage_plan=None,
 ) -> jax.Array:
-    """Compute system-matrix L_q from CCT matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Compute system-matrix L_q from CCT matrix; see docs/architecture/zeta_fit_mubatch.md."""
     nq, n_rmu, n_rmu2 = C_q.shape
     assert n_rmu == n_rmu2, f"C_q must be square, got {n_rmu} x {n_rmu2}"
     if n_rmu_logical is None:
@@ -3031,7 +3131,7 @@ def _whole_tile_solve_kind(solver_kind):
 
 
 def zeta_factor_resident(L_q, lu_piv, mesh_xy, *, solver_kind):
-    """Lay a whole-tile ζ factor out ONCE on its q owners, where the back-solve reads it (R4); see docs/architecture/zeta_fit_face_psi_cct.md.
+    """Lay a whole-tile ζ factor out ONCE on its q owners, where the back-solve reads it (R4); see docs/architecture/zeta_fit_mubatch.md.
 
     Returns ``(L_q, lu_piv)``.  A whole-tile array factor ``(nq, μ, μ)`` at
     ``P(None,'x','y')`` moves to the batch layout ``(ceil(nq/P)·P, μ, μ)`` at

@@ -310,7 +310,7 @@ $$
 q Cartesian in 1/bohr, $v$ the velocity (with the V_NL commutator) that builds
 $S$. Replacing the centroid pair product by the density jet $D=v/\Delta E$
 gives $L=-\Omega S_{\rm d}$: the identity that fixes $g$ and the conjugation
-(`tests/test_epsmat_q0_wing_cpu.py`, with a red twin). The stored head is the
+(verified with a red twin). The stored head is the
 fold $S_{\rm eff}=S_{\rm d}+L\,W(\Gamma)\,R/\Omega$ (`head_correction = full`,
 `head_source = head_schur`), which no overall sign of L can change. The sign
 of the q-linear G = 0 density against ζ̃'s Fourier convention — the minus in

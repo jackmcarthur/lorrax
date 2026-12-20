@@ -59,7 +59,7 @@ truncated Coulomb kernel of the producer ([ζ and V](isdf-zeta-vq.md)).
 induced polarization is the external $\mathbf E(t)$, so $v(\mathbf G=0)$ is
 zero at q = 0. The BSE's q = 0 exchange tile carries in addition the rank-one
 cell-averaged head $(v_{\rm head}/\Omega)\,g_0^*g_0$, $g_0(\mu)=\tilde\zeta_{0\mu}(\mathbf G=0)$
-([BSE](../architecture/bse.md#the-screened-interaction-w0)); the TD model does
+([BSE](../architecture/bse.md#the-screened-interaction-w-0)); the TD model does
 not. $W$ keeps its head $w_{\rm head}$ in both.
 
 **Hermiticity.** For Hermitian $\delta\rho_{\mathbf k}$ the centroid density
@@ -109,8 +109,8 @@ loader call is the earlier one:
 
 | option | effect |
 |---|---|
-| `eqp_file` | the BSE run's `--eqp`. On a `kgrid_fine` deck it enters the htransform, so the fine ψ are the quasiparticle f(H) states of a `bse_jax --eqp` run on that deck and the fine ε are QP. On a coarse deck ψ do not change and the file only sets the window energies |
-| `velocity_file` | the coarse `dipole.h5` (`--dipole`), carried through the htransform; read on the densified route only, refused elsewhere and by a loader that has no velocity |
+| `eqp_file` | the BSE run's `eqp_corrections` deck key. On a `kgrid_fine` deck it enters the htransform, so the fine ψ are the quasiparticle f(H) states of a `bse_jax` run with `eqp_corrections` on that deck and the fine ε are QP. On a coarse deck ψ do not change and the file only sets the window energies |
+| `velocity_file` | the coarse `dipole.h5` (`dipole_file` deck key), carried through the htransform; read on the densified route only, refused elsewhere and by a loader that has no velocity |
 | `velocity_full_window` | the velocity over every window pair (vv', cc' and cv); refused until the loader offers it |
 | `keep_window` | `model["window"]`: the loader's ε (Ry, window ascending), `n_occ`, `n_val`, `n_cond`, dipoles and where the energies came from; on a coarse deck with `eqp_file` the ε are re-sliced as `bse_jax eqp_corrections` does them |
 

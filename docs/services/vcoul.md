@@ -9,7 +9,7 @@ SciPy, zero LORRAX imports) and speaks `CoulombGeometry`, explicit `kgrid`, and
 `sys_dim`. Import top-level names only (`tools/lint/test_layering.py` fails
 submodule imports).
 
-Since Wave 19.5, `vcoul/__init__.py` uses **PEP 562 lazy `__getattr__` /
+`vcoul/__init__.py` uses **PEP 562 lazy `__getattr__` /
 `__dir__`** (`_LAZY_EXPORTS`): `import vcoul` imports neither JAX nor SciPy
 until an export requiring them is accessed.
 

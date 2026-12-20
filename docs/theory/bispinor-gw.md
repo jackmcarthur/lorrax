@@ -267,8 +267,7 @@ frequency and fits CC, CT/TC and TT poles separately
 ([tangential W for bispinor sectors](../architecture/bispinor_tangential_w.md)).
 `bare_transverse` runs as exchange only (`x_only`), incumbent (any compute
 mode), packed bare (`sys_dim = 2` one-shot COHSEX/GN/HL, contracted as
-$\mathrm{diag}(W_C,t)$) or tangential hybrid (`mpa`, `sigma_w_model =
-tangential`); the terms are the same, and packed and incumbent agree byte
+$\mathrm{diag}(W_C,t)$) or tangential hybrid (`compute_mode = tangential`); the terms are the same, and packed and incumbent agree byte
 for byte with the head off (CLAIMS 581).
 
 | equation | code |

@@ -545,6 +545,7 @@ def test_plan_stage_memory_sequential_tiers_anchoring_and_single_room_probe(monk
         host_budget_override=70 * gib,
         q_count=16,
         face_bytes_1q=1 << 20,  # 1 MiB per rank -> fits batched sweep
+        is_cpu=False,
         extra={"mode": "gn_ppm"},
     )
     assert plan_anchored.host_budget_bytes == 100 * gib

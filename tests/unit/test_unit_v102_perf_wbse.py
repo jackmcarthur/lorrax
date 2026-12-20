@@ -131,7 +131,7 @@ def test_w_ladder_rk_max_anchors_locked_consistently_with_room_budget(monkeypatc
     # set room_rk = 2400 B -> room_rk // 6 = 400 B < rhs_bytes (512 B) <= 1 GiB!
     # Old code compiled RK (rk_fits=True because 512 <= 1 GiB) while runtime got max_anc=0!
     monkeypatch.setattr(lx_mem, "run", lambda: True)
-    monkeypatch.setattr(lx_mem, "room", lambda *, bucketed=True: 2400 if not bucketed else (1 << 30))
+    monkeypatch.setattr(lx_mem, "room", lambda *, bucketed=True: 2400)
     monkeypatch.setattr(lx_mem, "admit", lambda *_a, **_k: None)
     monkeypatch.setattr(lx_mem, "book", lambda *_a, **_k: None)
 

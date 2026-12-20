@@ -1,6 +1,6 @@
 """One k-tile scan serving V_H, kinetic+ion and dipole — G-split contraction.
 
-API contract: ``docs/dev/rho_vh_2d_design.md``.  Read
+API contract: ``docs/theory/hartree.md``.  Read
 ``docs/architecture/decisions.md`` first: D10 (fixed-shape ``ngkmax`` G
 tables) and the 2026-08-04 SlabIO padding entry are both load-bearing.
 

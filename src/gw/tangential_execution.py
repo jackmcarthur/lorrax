@@ -426,6 +426,63 @@ def is_face(array):
 FACE_PANEL_DEPTH = 256
 
 
+class _DirectFaceProgram:
+    """Zero-check direct ``jax.jit`` adapter matching ``checked_program``'s callable/compiled contract."""
+
+    __slots__ = ("_jitted", "_compiled", "first_eighs", "__weakref__")
+
+    def __init__(self, jitted):
+        self._jitted = jitted
+        self._compiled: dict = {}
+        self.first_eighs = ()
+
+    @staticmethod
+    def _arg_key(args):
+        return (
+            jax.tree.structure(args),
+            tuple(
+                (tuple(int(d) for d in a.shape), str(a.dtype), getattr(a, "sharding", None))
+                if hasattr(a, "shape") and hasattr(a, "dtype") else a
+                for a in jax.tree.leaves(args)
+            ),
+        )
+
+    def __call__(self, *args):
+        if self._compiled and not any(isinstance(a, jax.core.Tracer) for a in jax.tree.leaves(args)):
+            try:
+                ex = self._compiled.get(self._arg_key(args))
+                if ex is not None:
+                    return ex(*args)
+            except TypeError:
+                pass
+        return self._jitted(*args)
+
+    def lower(self, *args):
+        return self._jitted.lower(*args)
+
+    def runner(self, executable, retry=None):
+        del retry
+        return executable
+
+    def finish(self, args, result, *, _from_retry: bool = False):
+        del args, _from_retry
+        return result
+
+    def compiled(self, *args):
+        try:
+            key = self._arg_key(args)
+        except TypeError:
+            key = None
+        ex = None if key is None else self._compiled.get(key)
+        if ex is None:
+            ex = self._jitted.lower(*args).compile()
+            if key is not None:
+                if len(self._compiled) >= 32:
+                    self._compiled.pop(next(iter(self._compiled)))
+                self._compiled[key] = ex
+        return ex, ex
+
+
 def face_program(fn, mesh, *, outputs='matrices'):
     """Compile glue with an explicit matrix/scalar output contract.
 
@@ -433,7 +490,8 @@ def face_program(fn, mesh, *, outputs='matrices'):
     including real matrices. Mixed reducer contracts name their matrix
     leaves explicitly; diagnostics and spectra alone replicate. Its checked
     eighs hold their first attempts; a set flag reruns it whole-chain on the
-    whole mesh (``distrib_la.checked_program``).
+    whole mesh (``distrib_la.checked_program``). Functions without checked
+    eighs take the zero-check single-JIT fast path.
     """
     # ponytail: a failed check reruns the whole round on the whole mesh (one
     # cached compile; CrI3 saw 1-10 failures per map). Upgrade path: retry
@@ -443,7 +501,8 @@ def face_program(fn, mesh, *, outputs='matrices'):
     def program(*args):
         signature = jax.tree.structure(args), tuple((a.shape,a.dtype) for a in jax.tree.leaves(args))
         if signature not in compiled:
-            shapes, first_eighs = distrib_la.checked_shapes(fn, *args, with_eighs=True)
+            shapes, first_eighs, first_has_checked = distrib_la.checked_shapes(
+                fn, *args, with_eighs=True, with_ops=True)
             rep=NamedSharding(mesh,P())
             def matrix(v):
                 if v.ndim < 3:
@@ -469,9 +528,16 @@ def face_program(fn, mesh, *, outputs='matrices'):
                 out=(matrix(shapes[0]),model(shapes[1]))
             else:
                 raise ValueError('unknown explicit constructor output contract '+outputs)
-            compiled[signature]=distrib_la.checked_program(
-                fn,mesh,out,compiler_options=distrib_la.cuda_lhs_compiler_options(mesh))
-            compiled[signature].first_eighs = first_eighs
+            opts = distrib_la.cuda_lhs_compiler_options(mesh)
+            if not first_has_checked:
+                jit_kw = {"out_shardings": out}
+                if opts is not None:
+                    jit_kw["compiler_options"] = dict(opts)
+                compiled[signature] = _DirectFaceProgram(jax.jit(fn, **jit_kw))
+            else:
+                compiled[signature]=distrib_la.checked_program(
+                    fn,mesh,out,compiler_options=opts)
+                compiled[signature].first_eighs = first_eighs
         return compiled[signature]
     run = lambda *args: program(*args)(*args)
     run.checked = program
@@ -601,19 +667,54 @@ def plan_room(room):
 def face_round_check_program(mesh, ordered, eigh_plan, room=None, *, held_omitted: bool = False):
     """Whole-mesh adapter for the scalar model's existing gate equations.
 
-    ``eigh_plan`` is the n x n plan (``face_eigh``); distrib_la decides from
-    its room whether the passivity eighs run on the mesh or one per rank;
-    ``room`` (:func:`plan_room`) keys the program with it.
+    Passivity is certified matrix-free via Lanczos (zero ``n x n`` eigensolve);
+    ``eigh_plan`` and ``room`` are retained in the signature for compatibility
+    with callers passing a face plan.
     """
     from gw.tangential_local import _round_check_equations
     from gw.tangential_recipe import (shared_real_pole_gates_ordered_v1,
                                        shared_real_pole_gates_v1_r3b)
     gates = (shared_real_pole_gates_ordered_v1 if ordered else
              shared_real_pole_gates_v1_r3b)
+    eigh_fn = None if eigh_plan is None else eigh_plan.batched
     return face_program(partial(_round_check_equations, matmul=face_matmul(mesh),
-                                eigh=eigh_plan.batched, gates=gates, ordered=ordered,
-                                held_omitted=bool(held_omitted)),
+                                eigh=eigh_fn, gates=gates, ordered=ordered,
+                                held_omitted=bool(held_omitted), mesh=mesh,
+                                include_uncertified=True),
                         mesh, outputs='scalars')
+
+
+@lru_cache(maxsize=None)
+def face_passivity_program(mesh, ordered):
+    """Lean whole-mesh matrix-free Lanczos passivity program (zero ``eigh``, zero held/moment GEMMs)."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw.tangential_gates import signed_tangential_passivity, tangential_passivity
+    from gw.tangential_recipe import (shared_real_pole_gates_ordered_v1,
+                                       shared_real_pole_gates_v1_r3b)
+    gates = (shared_real_pole_gates_ordered_v1 if ordered else
+             shared_real_pole_gates_v1_r3b)
+    rep = NamedSharding(mesh, P())
+    out_sh = {
+        "passivity": rep,
+        "passivity_min": rep,
+        "passivity_max": rep,
+        "passivity_antihermitian_relative": rep,
+        "passivity_uncertified": rep,
+    }
+
+    def _run(check_model, inverse_coulomb_sqrt, eta_ry):
+        if ordered:
+            return signed_tangential_passivity(
+                check_model, inverse_coulomb_sqrt, eta_ry=eta_ry,
+                gates=gates, mesh=mesh, include_uncertified=True,
+            )
+        return tangential_passivity(
+            check_model, inverse_coulomb_sqrt, eta_ry=eta_ry,
+            gates=gates, mesh=mesh, include_uncertified=True,
+        )
+
+    return jax.jit(_run, out_shardings=out_sh)
 
 
 #: A face program holds each dense operand twice at its peak: the tile the
@@ -1103,9 +1204,10 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
         model_res = budget.resident_quote(
             model_side, phase='model', sample_batch=n_held,
         )['resident_bytes_per_rank']
+        # Passivity is certified matrix-free via Lanczos (zero n x n eigh workspace).
         model_row = ledger.preview(
             resident_bytes_per_rank=model_res + prior_outputs,
-            workspace_bytes_per_rank=model_ws, concurrent_with=upstream)
+            workspace_bytes_per_rank=0, concurrent_with=upstream)
         stacks_b, bounds = staged_scalar_bytes(
             parents=w, ranks=ranks, side=side, carrier=carrier, packed=n,
             ordered=ordered, infinity_width=infinity_width)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import configparser
 import os
+import sys
 from dataclasses import dataclass
 
 __all__ = ["EPSMAT_DEFAULTS", "EpsmatConfig", "read_epsmat_input"]
@@ -72,18 +73,52 @@ _RETIRED = {
 }
 
 
+def _is_multi_rank() -> bool:
+    """True when multi-process execution (P > 1) is active; never eagerly imports JAX."""
+    col = sys.modules.get("common.collectives")
+    if col is not None:
+        try:
+            return int(col.process_count()) > 1
+        except Exception:  # noqa: BLE001
+            return False
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is not None:
+        try:
+            return int(jax_mod.process_count()) > 1
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
 def read_epsmat_input(filename: str) -> dict:
-    """Parse an ``[epsmat]`` INI file or unified ``lorrax.toml`` into typed values; unknown keys refuse."""
+    """Parse an ``[epsmat]`` INI file or unified ``lorrax.toml`` into typed values; unknown keys refuse.
+
+    Routes file reads (including TOML detection) through
+    :func:`file_io.commit_state.rank0_read_payload` when ``process_count() > 1``.
+    """
     from common.deck_toml import DeckSectionView, extract_epsmat_toml, is_toml_deck
 
-    if is_toml_deck(filename):
-        sec = DeckSectionView(extract_epsmat_toml(filename))
+    def _read_payload():
+        if is_toml_deck(filename):
+            return True, extract_epsmat_toml(filename)
+        with open(filename, "r", encoding="utf-8") as fh:
+            return False, fh.read()
+
+    if _is_multi_rank():
+        from file_io.commit_state import rank0_read_payload
+        is_toml, payload = rank0_read_payload(
+            filename, stage="epsmat.read_epsmat_input", read=_read_payload,
+        )
+    else:
+        is_toml, payload = _read_payload()
+
+    if is_toml:
+        sec = DeckSectionView(payload)
         named = {k.lower(): v for k, v in sec.items()}
         parser = None
     else:
         parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
-        with open(filename, "r") as fh:
-            parser.read_string(fh.read())
+        parser.read_string(str(payload))
         if parser.sections() != ["epsmat"]:
             raise ValueError(
                 f"GATE epsmat_deck_section: got sections {parser.sections()} in "

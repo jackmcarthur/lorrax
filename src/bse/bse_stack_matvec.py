@@ -184,7 +184,7 @@ def _agreed_w_room_limit(budget) -> int:
         from common.gpu_utils import resolve_device_budget_gb
         resolve_device_budget_gb()
     cap = max((int(budget) // 3) if budget else 0, 256 << 20)
-    room = memory.room_or_none(bucketed=False)
+    room = memory.room_or_none(bucketed=True)
     return 0 if not room else memory.room_cap_bytes(0.50, floor=1, ceil=cap, room_bytes=room, snap=False)
 
 
@@ -745,26 +745,59 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank, room_bytes=None):
     return _balanced(bm, mu_loc), _balanced(bn, nu_loc)
 
 
-def _w_plan(name, rank, W_R, mu, nu, *, room_bytes=None):
+def _w_plan(name, rank, W_R, mu, nu, *, room_bytes=None, admit_room_bytes=None,
+            allow_budget_fallback: bool = True):
     """The trace's block plan (:func:`plan_w_blocks`), announced once and priced.
 
     The price is the W term's per-rank live set: the resident ``W_R`` tile and ψ legs, and per
     trial the route's block transients (the stored U, the laid-out ``W_R`` block, A and its
     accumulator, the outer load's legs, the fused handler's scratch at most U/16).  It is
     booked to the open section (``lxkit.memory.book``) and admitted against remaining device
-    room (``memory.room(bucketed=False)``; ``lxkit.memory.admit``: over it, one warning); it
-    never sizes the blocks.
+    room (hoisted outside tracing via ``admit_room_bytes`` using ``memory.room_or_none(bucketed=True)``;
+    ``lxkit.memory.admit``: over it, one warning); it never sizes the blocks.
+
+    When ``room_bytes`` and ``admit_room_bytes`` are omitted, ``W_R`` is concrete (not a
+    ``jax.core.Tracer``), and ``memory.room_or_none(bucketed=False)`` / ``memory.run()`` report
+    no active budget, ``allow_budget_fallback=True`` falls back to
+    ``common.gpu_utils.device_budget_bytes()`` for direct concrete callers; ``_make_w`` passes
+    ``allow_budget_fallback=False`` so cached / traced builders stay strictly collective-free.
     """
     from ffi.gate import announce_once
     from lxkit import memory
     mu_loc, nu_loc = int(W_R.shape[0]), int(W_R.shape[1])
     nk = int(np.prod(W_R.shape[2:]))
     n_c, ns = int(mu[0].shape[1]), int(mu[0].shape[2])
-    from common import gpu_utils
+    _run_state = memory.run() if hasattr(memory, "run") else None
+    _run_budget = (
+        float(_run_state.get("budget") or 0.0)
+        if isinstance(_run_state, dict) else 0.0
+    )
     if room_bytes is None:
-        _rm = memory.room_or_none(bucketed=False) if hasattr(memory, "room_or_none") else None
-        admit_room = gpu_utils.device_budget_bytes() if _rm is None else _rm
-        _static_budget = memory.run().get("budget") or gpu_utils.device_budget_bytes()
+        if admit_room_bytes is not None:
+            admit_room = admit_room_bytes
+        elif isinstance(W_R, jax.core.Tracer):
+            # Never issue a blocking memory collective inside JAX tracing.
+            admit_room = _run_budget if _run_budget > 0.0 else None
+        else:
+            _rm = memory.room_or_none(bucketed=False) if hasattr(memory, "room_or_none") else None
+            if _rm is not None:
+                admit_room = _rm
+            elif _run_budget > 0.0:
+                admit_room = _run_budget
+            elif allow_budget_fallback:
+                from common import gpu_utils as _gpu_utils
+                _dev_budget = _gpu_utils.device_budget_bytes()
+                admit_room = (
+                    _dev_budget
+                    if (_dev_budget is not None and float(_dev_budget) > 0.0)
+                    else None
+                )
+            else:
+                admit_room = None
+        _static_budget = (
+            _run_budget if _run_budget > 0.0
+            else (float(admit_room) if admit_room is not None and float(admit_room) > 0.0 else None)
+        )
     else:
         admit_room = room_bytes
         _static_budget = room_bytes
@@ -787,7 +820,7 @@ def _w_plan(name, rank, W_R, mu, nu, *, room_bytes=None):
     gb = lambda v: f"{v / 1e9:.3g} GB"
     tile_cap = (
         int(tiles.TILE_BYTES)
-        if int(tiles.TILE_BYTES) != (1 << 30)
+        if (int(tiles.TILE_BYTES) != (1 << 30) or _static_budget is None)
         else tiles.scaled_tile_bytes(_static_budget)
     )
     announce_once(("bse", "w_term_blocks", name, plan),
@@ -799,7 +832,8 @@ def _w_plan(name, rank, W_R, mu, nu, *, room_bytes=None):
                   + f"; W term {gb(price)}/rank")
     priced = memory.priced(price, "bse W term blocks (closed form)")
     memory.book(priced)
-    memory.admit("bse.w_term", priced, admit_room)
+    if admit_room is not None:
+        memory.admit("bse.w_term", priced, admit_room)
     return plan
 
 
@@ -1846,7 +1880,8 @@ def _make_head_term(mesh_xy, pair: bool):
 
 
 def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = False,
-            partner: bool = False, fuse_factorized_v: bool = False):
+            partner: bool = False, fuse_factorized_v: bool = False,
+            admit_room_bytes: float | None = None):
     """The screened direct term (optionally fused with factorized exchange V) as ONE ``shard_map``.
 
     ``coupling=False, fuse_factorized_v=False``: ``w(X, psi_c_X, psi_v_Y, W_R) -> W X``.
@@ -1862,13 +1897,31 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
     kconv = make_local_kconv_klead(mesh_xy, (nkx, nky, nkz), norm="ortho")
     cast_real_w = (kconv_backend(mesh_xy, (nkx, nky, nkz)) != "xla") or (getattr(kconv, "__name__", "") == "_native")
     outer_route = _make_outer_router(mesh_xy, (nkx, nky, nkz))
+    # Hoist admit room OUTSIDE shard_map/jit tracing (Rule 10A) and keep
+    # default _make_w / make_w_term collective-free so @lru_cache callers
+    # (tdagw.dynsig, tdagw.model, absorption_haydock) never issue memory.room
+    # or device_budget_bytes() collectives on cache miss.
+    if admit_room_bytes is None:
+        from lxkit import memory as _lx_mem
+        _run_state = _lx_mem.run() if hasattr(_lx_mem, "run") else None
+        _run_budget = (
+            float(_run_state.get("budget") or 0.0)
+            if isinstance(_run_state, dict) else 0.0
+        )
+        _hoisted_admit_room = _run_budget if _run_budget > 0.0 else None
+    else:
+        _hoisted_admit_room = float(admit_room_bytes)
 
     def _blocks(k_rank, mu, nu, W_R, operand_dtypes, *, is_coupling: bool):
         """Route, block plan and the block-outer / trial-batched callable."""
         psi_c_X = mu[0]
         name, _conv, fused = _w_route(outer_route, k_rank, mesh_xy, (nkx, nky, nkz), psi_c_X.shape[1],
             operand_dtypes=operand_dtypes)
-        plan = _w_plan(name, k_rank, W_R, mu, nu)
+        plan = _w_plan(
+            name, k_rank, W_R, mu, nu,
+            admit_room_bytes=_hoisted_admit_room,
+            allow_budget_fallback=False,
+        )
         return _blocked_w_term(
             plan, W_R, _w_layout(name), route_name=name, rank=k_rank,
             fused=fused, kconv=kconv, coupling=is_coupling,
@@ -2005,7 +2058,8 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
 
 def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
                    exchange_channel: str, head_tensor: bool, coupling: bool,
-                   partner: bool = False, occupations: bool = False):
+                   partner: bool = False, occupations: bool = False,
+                   admit_room_bytes: float | None = None):
     """The ONE assembly of the BSE operator on a trial stack: ``D``, factorized
     exchange ``V``, the head tensor and the screened direct term ``W``, for
 
@@ -2043,11 +2097,13 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
     nk = nkx * nky * nkz
     # Screened direct + factorized exchange fused in ONE shard_map for kernel='bse';
     # standalone factorized exchange for kernel='rpa'.
-    w_term = (
-        _make_w(mesh_xy, nkx, nky, nkz, coupling=coupling, partner=partner,
-                fuse_factorized_v=True)
-        if include_W else None
-    )
+    if include_W:
+        w_term = _make_w(
+            mesh_xy, nkx, nky, nkz, coupling=coupling, partner=partner,
+            fuse_factorized_v=True, admit_room_bytes=admit_room_bytes,
+        )
+    else:
+        w_term = None
     v_term = None if include_W else (
         _make_v_term_pair_factorized(mesh_xy, partner=partner)
         if coupling else _make_v_term_factorized(mesh_xy)
@@ -2172,7 +2228,8 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
     return _wrap(jax.jit(_pair, in_shardings=in_sh, out_shardings=sh.X), 8)
 
 
-def make_w_term(mesh_xy: Mesh, nkx: int, nky: int, nkz: int):
+def make_w_term(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *,
+                admit_room_bytes: float | None = None):
     """The screened direct term ``(W X)`` of the TDA matvec as one ``shard_map``.
 
     Returns ``w_term(X, psi_c_X, psi_v_Y, W_R) -> WX`` with
@@ -2195,7 +2252,7 @@ def make_w_term(mesh_xy: Mesh, nkx: int, nky: int, nkz: int):
     ``_scatter_trial_block``); the route (outer-product load or XLA encode +
     k-leading convolution) is chosen at trace time and announced once.
     """
-    return _make_w(mesh_xy, nkx, nky, nkz)
+    return _make_w(mesh_xy, nkx, nky, nkz, admit_room_bytes=admit_room_bytes)
 
 
 def build_bse_stack_matvec(
@@ -2208,6 +2265,7 @@ def build_bse_stack_matvec(
     head_tensor: bool = False,
     exchange_channel: str = "singlet",
     occupations: bool = False,
+    admit_room_bytes: float | None = None,
 ):
     """Build the trial-stack BSE matvec.
 
@@ -2251,7 +2309,8 @@ def build_bse_stack_matvec(
     """
     return _build_applier(mesh_xy, nkx, nky, nkz, kernel=kernel,
                           exchange_channel=exchange_channel, head_tensor=head_tensor,
-                          coupling=False, occupations=occupations)
+                          coupling=False, occupations=occupations,
+                          admit_room_bytes=admit_room_bytes)
 
 
 # ===========================================================================
@@ -2269,6 +2328,7 @@ def build_bse_stack_pair_matvec(
     head_tensor: bool = False,
     partner: bool = False,
     occupations: bool = False,
+    admit_room_bytes: float | None = None,
 ):
     """Build the real-linear pair applier ``pair(X, s, …) = A·X + s·B·conj(X)``,
     or, with ``partner``, the coupled applier ``couple(X, Yc, s, …) = A·X + s·B·Yc``.
@@ -2330,7 +2390,8 @@ def build_bse_stack_pair_matvec(
     """
     return _build_applier(mesh_xy, nkx, nky, nkz, kernel=kernel,
                           exchange_channel=exchange_channel, head_tensor=head_tensor,
-                          coupling=True, partner=partner, occupations=occupations)
+                          coupling=True, partner=partner, occupations=occupations,
+                          admit_room_bytes=admit_room_bytes)
 
 
 # ===========================================================================
@@ -2345,6 +2406,7 @@ def build_bse_stack_matvec_full(
     *,
     kernel: str = "bse",
     exchange_channel: str = "singlet",
+    admit_room_bytes: float | None = None,
 ):
     """Build the optical full-BSE matvec ``[X; Y] -> H [X; Y]`` on the pair applier.
 
@@ -2370,7 +2432,8 @@ def build_bse_stack_matvec_full(
     """
     sh = make_bse_shardings(mesh_xy)
     pair = build_bse_stack_pair_matvec(mesh_xy, nkx, nky, nkz, kernel=kernel,
-                                     exchange_channel=exchange_channel)
+                                     exchange_channel=exchange_channel,
+                                     admit_room_bytes=admit_room_bytes)
 
     def _full(X_full, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0):
         X, Yc = X_full[0], jnp.conj(X_full[1])

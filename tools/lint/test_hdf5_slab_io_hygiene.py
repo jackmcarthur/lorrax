@@ -44,15 +44,13 @@ SANCTIONED_H5PY_OWNERS = frozenset({
     "src/file_io/wfn_writer.py",
 })
 
-#: Monotonic ratchet for existing small/legacy rank-0 or single-rank ``h5py.File(..., 'w')``
-#: creators. Counts may only shrink toward 0 as callers consolidate onto ``SlabIO`` /
-#: atomic small-file helpers. Every unlisted file in ``src/`` and ``services/*/src/``
-#: is held strictly at ZERO.
+#: Exact bidirectional ratchet (actual == budget) for existing small/legacy rank-0 or
+#: single-rank ``h5py.File(..., 'w')`` creators. Every unlisted file in ``src/`` and
+#: ``services/*/src/`` is held strictly at ZERO; stale entries fail the test.
 _LEGACY_H5PY_OPEN_RATCHET: dict[str, int] = {
     "src/bandstructure/htransform.py": 1,
     "src/bse/absorption_common.py": 1,
     "src/bse/bse_io.py": 1,
-    "src/file_io/qp_wfn.py": 1,
     "src/gw/ppm_pipeline.py": 1,
     "src/psp/run_sternheimer.py": 1,
     "src/tdagw/kernel_export.py": 1,
@@ -110,11 +108,10 @@ _BANNED_POSIX_FUNCS = frozenset({"pread", "pwrite", "preadv", "pwritev"})
 _BANNED_H5_LOWLEVEL = frozenset({"get_offset", "set_alloc_time"})
 _BANNED_H5_ATTRS = frozenset({"ALLOC_TIME_EARLY", "H5P_ALLOC_TIME_EARLY"})
 
-#: Exact empirical legacy ceiling for Rule A (private _slab_io_ffi imports).
+#: Exact bidirectional legacy ratchet (actual == budget) for Rule A (private _slab_io_ffi imports).
 _RULE_A_POSIX_PRIVATE_RATCHET: dict[str, int] = {
     "services/wfn_loader/src/wfn_loader/loader.py": 2,
     "services/zeta_loader/src/zeta_loader/loader.py": 1,
-    "src/bse/absorption_common.py": 1,
     "src/ffi/io.py": 1,
 }
 
@@ -144,6 +141,11 @@ _RULE_C_HDF5_READER_FILES = frozenset({
 })
 #: Strictly zero across repo for Rule C (zero silent OSError/KeyError -> return None in HDF5 readers).
 _RULE_C_SILENT_EXCEPT_RATCHET: dict[str, int] = {}
+
+#: Rule D: tiny test/ODR helpers exempt from ``SlabIO(..., mode="w", expected_bytes=...)``.
+_SLAB_IO_WRITE_STRIPING_ALLOWLIST = frozenset({
+    "src/ffi/cpp/gate_one_odr.py",
+})
 
 
 def _repo_sources(root: Path = ROOT) -> list[Path]:
@@ -527,6 +529,88 @@ def scan_bare_oserror_return_none_hdf5(
     return hits
 
 
+def _is_zero_or_none_literal(node: ast.AST) -> bool:
+    """True when ``node`` is an unconditional literal ``None``, ``False``, or numeric ``<= 0``."""
+    if isinstance(node, ast.Constant):
+        val = node.value
+        if val is None or val is False:
+            return True
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return val <= 0
+        return False
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        operand = node.operand
+        if (isinstance(operand, ast.Constant)
+                and isinstance(operand.value, (int, float))
+                and not isinstance(operand.value, bool)):
+            signed = -operand.value if isinstance(node.op, ast.USub) else operand.value
+            return signed <= 0
+    return False
+
+
+def scan_slab_io_write_expected_bytes(
+    source: str, relpath: str,
+) -> list[tuple[int, str, str]]:
+    """Rule D: return ``[(lineno, fn_chain, detail)]`` for ``SlabIO(..., mode='w')`` or ``open_contig_writer(..., mode='w')`` lacking positive ``expected_bytes=``."""
+    tree = ast.parse(source, filename=relpath)
+    lines = source.splitlines()
+    hits: list[tuple[int, str, str]] = []
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.fn_stack: list[str] = []
+
+        def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            self.fn_stack.append(node.name)
+            self.generic_visit(node)
+            self.fn_stack.pop()
+
+        visit_FunctionDef = _visit_fn
+        visit_AsyncFunctionDef = _visit_fn
+
+        def visit_Call(self, node: ast.Call) -> None:
+            cname = _call_func_name(node)
+            if cname in ("SlabIO", "open_contig_writer"):
+                label = "SlabIO" if cname == "SlabIO" else "SlabIO.open_contig_writer"
+                has_kw_unpack = any(kw.arg is None for kw in node.keywords)
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                mode_node = kw_map.get("mode")
+                is_write_lit = isinstance(mode_node, ast.Constant) and mode_node.value == "w"
+                is_read_or_append = (
+                    isinstance(mode_node, ast.Constant) and mode_node.value in ("r", "a")
+                )
+                chain = ">".join(self.fn_stack) or "<module>"
+                snippet = lines[node.lineno - 1].strip()
+                if is_write_lit:
+                    if "expected_bytes" not in kw_map and not has_kw_unpack:
+                        hits.append((
+                            node.lineno,
+                            chain,
+                            f"{label}(..., mode='w') missing expected_bytes= ({snippet})",
+                        ))
+                    elif "expected_bytes" in kw_map and _is_zero_or_none_literal(kw_map["expected_bytes"]):
+                        val_src = ast.unparse(kw_map["expected_bytes"])
+                        hits.append((
+                            node.lineno,
+                            chain,
+                            f"{label}(..., mode='w', expected_bytes={val_src}) passes literal None/<=0 ({snippet})",
+                        ))
+                elif mode_node is not None and not is_read_or_append:
+                    if "expected_bytes" in kw_map and _is_zero_or_none_literal(kw_map["expected_bytes"]):
+                        val_src = ast.unparse(kw_map["expected_bytes"])
+                        mode_src = ast.unparse(mode_node)
+                        hits.append((
+                            node.lineno,
+                            chain,
+                            f"{label}(..., mode={mode_src}, expected_bytes={val_src}) passes literal None/<=0 unconditionally ({snippet})",
+                        ))
+            self.generic_visit(node)
+
+    _Visitor().visit(tree)
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
 # ===========================================================================
 # Repository-wide AST hygiene tests
 # ===========================================================================
@@ -564,6 +648,7 @@ def test_no_new_raw_h5py_file_opens():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if rel in SANCTIONED_H5PY_OWNERS or "/bench/" in rel:
@@ -572,6 +657,8 @@ def test_no_new_raw_h5py_file_opens():
         if "h5py" not in text:
             continue
         hits = scan_raw_h5py_file_opens(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _LEGACY_H5PY_OPEN_RATCHET.get(rel, 0)
         if len(hits) > budget:
             detail = "; ".join(f"L{ln} ({ch}): {s}" for ln, ch, s in hits)
@@ -584,6 +671,17 @@ def test_no_new_raw_h5py_file_opens():
         "(wrapped in rank0_read_payload on multi-rank reads) for metadata; "
         "why raw h5py.File opens bypass Lustre prestriping, commit-state checks, "
         "settled-open retries, and cause all-rank MDS storms."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_LEGACY_H5PY_OPEN_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE hdf5-slabio-hygiene (raw h5py.File exact ratchet): stale "
+        "_LEGACY_H5PY_OPEN_RATCHET entries have slack [" + " | ".join(stale) + "]; "
+        "shrink or delete entries to lock in."
     )
 
 
@@ -618,11 +716,14 @@ def test_no_bespoke_posix_or_private_slab_io_outside_file_io():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if "/bench/" in rel:
             continue
         hits = scan_bespoke_posix_and_private_slab_io(path.read_text(encoding="utf-8"), rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _RULE_A_POSIX_PRIVATE_RATCHET.get(rel, 0)
         if len(hits) > budget:
             detail = "; ".join(f"L{ln}: {msg}" for ln, msg in hits)
@@ -635,6 +736,16 @@ def test_no_bespoke_posix_or_private_slab_io_outside_file_io():
         + "]; want public file_io.slab_io.SlabIO (open_prefetch / create_dataset(early_alloc=True) "
         "/ write_slab(async_contig=True)); why bypassing SlabIO breaks same-file synchronization, "
         "Lustre prestriping, and error agreement; fix route through SlabIO."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_RULE_A_POSIX_PRIVATE_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE hdf5-slabio-hygiene (Rule A exact ratchet): stale _RULE_A_POSIX_PRIVATE_RATCHET "
+        "entries have slack [" + " | ".join(stale) + "]; shrink or delete entries to lock in."
     )
 
 
@@ -687,6 +798,34 @@ def test_no_bare_oserror_return_none_on_hdf5_readers():
         "OSError / raising ValueError on corrupt metadata; why silent OSError drops misclassify "
         "downfolded or truncated bundles on transient Lustre errors; fix check group presence "
         "explicitly and let OSError propagate."
+    )
+
+
+def test_slab_io_write_passes_expected_bytes():
+    """Rule D: every ``SlabIO(..., mode='w')`` / ``open_contig_writer(..., mode='w')`` passes positive ``expected_bytes=``."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in _SLAB_IO_WRITE_STRIPING_ALLOWLIST or "/bench/" in rel:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "SlabIO" not in text and "open_contig_writer" not in text:
+            continue
+        hits = scan_slab_io_write_expected_bytes(text, rel)
+        if hits:
+            detail = "; ".join(f"L{ln} ({ch}): {msg}" for ln, ch, msg in hits)
+            violations.append(f"{rel}: {detail}")
+
+    assert not violations, (
+        "GATE hdf5-slabio-hygiene (Rule D SlabIO write expected_bytes): got SlabIO/open_contig_writer(..., mode='w') "
+        "missing expected_bytes= or passing literal None/<=0 ["
+        + " | ".join(violations)
+        + "]; want explicit positive expected_bytes=<estimated_file_bytes> so Lustre "
+        "size_aware_stripe_policy stripes multi-GB artifacts across OSTs instead of landing on "
+        "1-stripe defaults; fix compute expected_bytes from logical dataset extents and pass it to SlabIO."
     )
 
 
@@ -808,6 +947,43 @@ def test_control_rule_c_bare_oserror_return_none():
     )
     hits = scan_bare_oserror_return_none_hdf5(sample, "src/file_io/restart_bundle.py")
     assert [ln for ln, _ in hits] == [4], hits
+
+
+def test_control_rule_d_slab_io_write_expected_bytes():
+    sample = (
+        "def bad_writes(p, m, specs, mode_var):\n"
+        "    with SlabIO(p, mode='w', mesh=m) as io:\n"
+        "        pass\n"
+        "    with SlabIO(p, mode='w', mesh=m, expected_bytes=None) as io:\n"
+        "        pass\n"
+        "    with SlabIO(p, mode='w', mesh=m, expected_bytes=0) as io:\n"
+        "        pass\n"
+        "    with SlabIO(p, mode='w', mesh=m, expected_bytes=-1) as io:\n"
+        "        pass\n"
+        "    with SlabIO(p, mode=mode_var, mesh=m, expected_bytes=None) as io:\n"
+        "        pass\n"
+        "    with SlabIO.open_contig_writer(p, specs, mode='w', mesh=m) as cw:\n"
+        "        pass\n"
+        "    with SlabIO.open_contig_writer(p, specs, mode='w', mesh=m, expected_bytes=0) as cw:\n"
+        "        pass\n"
+        "def good_writes(p, m, specs, est_bytes, mode_var):\n"
+        "    with SlabIO(p, mode='w', mesh=m, expected_bytes=est_bytes) as io:\n"
+        "        pass\n"
+        "    with SlabIO(p, mode='w', mesh=m, expected_bytes=4096) as io:\n"
+        "        pass\n"
+        "    with SlabIO(p, mode=mode_var, mesh=m, expected_bytes=est_bytes if mode_var == 'w' else None) as io:\n"
+        "        pass\n"
+        "    with SlabIO.open_contig_writer(p, specs, mode='w', mesh=m, expected_bytes=est_bytes) as cw:\n"
+        "        pass\n"
+        "    with SlabIO.open_contig_writer(p, specs, mode='a', mesh=m) as cw:\n"
+        "        pass\n"
+        "    with SlabIO(p, mode='a', mesh=m) as io:\n"
+        "        pass\n"
+        "    with SlabIO(p, mode='r', mesh=m) as io:\n"
+        "        pass\n"
+    )
+    hits = scan_slab_io_write_expected_bytes(sample, "src/gw/example.py")
+    assert [ln for ln, _, _ in hits] == [2, 4, 6, 8, 10, 12, 14], hits
 
 
 def _main() -> int:

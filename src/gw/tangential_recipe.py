@@ -822,14 +822,29 @@ def build_construction_row(model, counts, diagnostics, *, span, roles, price,
         "retained_subspace_moments": dict(value=row["retained_moment_relative"], passed=retained_moment_row_passed(row["retained_moment_relative"], gates["retained_subspace_moments"]), reason=(("signed model z-moments m0..m3 on the original infinity directions, each order against its own norm; projection-accuracy diagnostic beside full_m1/full_m3, not a refusal" if odd_moments else "finite-state ordered bank without odd moments: infinity block uncertified") if ordered else "raw latent Ritz identity: A=Y†GE, B=YA; pencil B†(G,H)B/2 versus model A†(I,Lambda)A/2")),
         "held_w": (
             dict(value=held, passed=None,
-                 reason="held W and dW/ds omitted by bank (model reciprocity checked against M1)")
+                 reason="held W and dW/ds omitted in production (enable sigma_freq_debug_output to evaluate)")
             if held and all(isinstance(h, dict) and h.get("Wc") is None for h in held)
             else dict(value=held, passed=True,
                       reason="raw latent W and dW/ds diagnostics; projected operator not measured; no universal acceptance threshold")
         ),
-        "model_reciprocity": (dict(value=None, passed=None, reason="not applicable: time-reversal-broken samples carry no transpose symmetry") if ordered else dict(value=reciprocity, passed=reciprocity_row_verdict(reciprocity), reason=f"raw latent model sampled W/dW transpose symmetry, conditional on a symmetric reference: {int(recip_applicable.sum())} of {int(recip_applicable.size)} held records evaluated at reference_relative_max={gates['model_reciprocity']['threshold']['reference_relative_max']:g}; NOT_MEASURED when none was; projected operator not measured")),
-        "full_m1_defect": dict(value=float(moment_defects["M1"]["full_relative"][0]), passed=bool(moment_defects["M1"]["full_relative"][0] <= gates["full_m1_defect"]["threshold"]), reason="raw latent model versus physical full M1; projected moment not measured; CD8 diagnostic band, never a refusal"),
-        "full_m3_defect": dict(value=float(moment_defects["M3"]["full_relative"][0]), passed=bool(moment_defects["M3"]["full_relative"][0] <= gates["full_m3_defect"]["threshold"]), reason="raw latent model versus physical full M3; projected moment not measured; CD8 diagnostic band, never a refusal"),
+        "model_reciprocity": (
+            dict(value=None, passed=None, reason="not applicable: time-reversal-broken samples carry no transpose symmetry")
+            if ordered else (
+                dict(value=None, passed=None, reason="omitted in lean production passivity check; enable sigma_freq_debug_output to measure")
+                if not reciprocity else
+                dict(value=reciprocity, passed=reciprocity_row_verdict(reciprocity), reason=f"raw latent model sampled W/dW transpose symmetry, conditional on a symmetric reference: {int(recip_applicable.sum())} of {int(recip_applicable.size)} held records evaluated at reference_relative_max={gates['model_reciprocity']['threshold']['reference_relative_max']:g}; NOT_MEASURED when none was; projected operator not measured")
+            )
+        ),
+        "full_m1_defect": (
+            dict(value=float(moment_defects["M1"]["full_relative"][0]), passed=bool(moment_defects["M1"]["full_relative"][0] <= gates["full_m1_defect"]["threshold"]), reason="raw latent model versus physical full M1; projected moment not measured; CD8 diagnostic band, never a refusal")
+            if "M1" in moment_defects else
+            dict(value=None, passed=None, reason="omitted in lean production passivity check; enable sigma_freq_debug_output to measure")
+        ),
+        "full_m3_defect": (
+            dict(value=float(moment_defects["M3"]["full_relative"][0]), passed=bool(moment_defects["M3"]["full_relative"][0] <= gates["full_m3_defect"]["threshold"]), reason="raw latent model versus physical full M3; projected moment not measured; CD8 diagnostic band, never a refusal")
+            if "M3" in moment_defects else
+            dict(value=None, passed=None, reason="omitted in lean production passivity check; enable sigma_freq_debug_output to measure")
+        ),
         "representation": dict(value=representation_value, passed=representation_row_passed(representation_value, gates["representation"]["threshold"]), reason="current typed symmetry capability against the gate threshold"),
         "capacity": dict(value=price, passed=True, reason="conservative aggregate constructor live-set price"),
         "sc_rebuild": dict(value=identity, passed=True, reason="current recipe/census authenticated; directions and Ritz model rebuilt"),
@@ -1847,14 +1862,14 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         'support_top': 'largest line site, eV; read by the Sigma planner',
         'support_reads': 'absolute eV extent of the requested reads (E_in +/- the plan pad)',
         'line_direction_cap': 'production, compact, and relaxed ceil(n/16) right singular directions per line support (whole multiplets)',
-        'pole_budget': 'production n; compact ceil(3n/4) or even-rounded 15n/16 on capped lines or ordered spectra; relaxed none',
+        'pole_budget': 'production n; compact ceil(3n/4) or even-rounded 15n/16 on capped lines or ordered spectra; relaxed 1.0*n',
         'imaginary': 'log-spaced u_min..u_max; round(log(16*(L/u_min)^2)*log(4000)/(2*pi^2)), min2; tier width ceil(f*n)',
         'held_line': 'adjacent-support midpoint nearest 25%/65% of the line interval; lower-index tie',
         'held_imaginary': 'geometric midpoint of first/last adjacent imaginary pair',
         'u_min': 'max(h,logical gap)', 'u_max': 'max(16 eV,L)', 'kappa': 'L/u_min',
         'infinity': 'ceil(tier infinity fraction*n)', 'direction': 'tier relative singular cutoff',
         'multiplet': 'whole multiplets within relative 1e-6',
-        'bank': 'fixed Hermite certificate tolerance 1e-8',
+        'bank': 'tier-owned Hermite certificate tolerance (1e-8 production/compact, 1e-7 relaxed)',
         'census': 'current full-band occupations, authenticated k weights/capacity; active band top >= mu-15 eV',
         'transfer_coverage': 'maximum positive resonant transfer on each live Sigma branch; beyond_line_ev measures endpoint extrapolation',
         'sector_pole_treatment': 'bispinor-only numerical treatment at twice the chi transition span, held while the current span stays inside it; not a physical pole bound',

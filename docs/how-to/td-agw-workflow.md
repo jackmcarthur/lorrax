@@ -14,7 +14,7 @@ propagation (example drives, the run log, the integrator) is
 
 | step | runs | produces | owner |
 |---|---|---|---|
-| 1. GW run with a static W | `gw.gw_jax` | the restart bundle `tmp/isdf_tensors_<mu>.h5` with a ready `W0_qmunu`, its `zeta_q.h5`, `eqp1.dat` | [drivers](../drivers.md#gw-gwgw_jax) |
+| 1. GW run with a static W | `gw.gw_jax` | the restart bundle `tmp/interactions.h5` (legacy `tmp/isdf_tensors_<mu>.h5`) with a ready `W0_qmunu`, its `tmp/zeta.h5` (`write_zeta = true`; legacy `tmp/zeta_q.h5`), `eqp1.dat` | [drivers](../drivers.md#gw-gwgw_jax) |
 | 2. TDGW's input directory | data preparation | `indir/WFN.h5` (full zone, the bundle's k grid) and `indir/eqp.dat` | [below](#tdgw-inputs) |
 | 3. TDGW header | TDGW `tdgw-run`, once | a TDGW output directory whose `tdgw.h5` header holds the window's energies, k grid and dipoles | [propagation](../theory/td_agw_propagation.md#refusals) |
 | 4a. drive on the GPUs | `tdagw.tdgw_jax` | `tdgw.h5` + `tdgw.toml` per drive | [propagation](../theory/td_agw_propagation.md) |
@@ -26,8 +26,11 @@ propagation (example drives, the run log, the integrator) is
 
 The ISDF model reads the bundle through the BSE loader: ψ at the centroids,
 ζ, V and the static W (`W0_qmunu`); the bundle's band range must contain the
-TD window. A tangential MPA run on an identity-only k grid refuses to write
-`W0_qmunu`; `compute_mode = cohsex` (static RPA W0) writes it. To propagate with BerkeleyGW's screening on the same
+TD window. A tangential run on an identity-only k grid refuses to write
+`W0_qmunu`; `compute_mode = cohsex` (static RPA W0) writes it. Set
+`write_zeta = true` under `[gw]` so the run writes `tmp/zeta.h5` alongside
+`tmp/interactions.h5` (legacy `tmp/isdf_tensors_<mu>.h5` and `tmp/zeta_q.h5`).
+To propagate with BerkeleyGW's screening on the same
 representation, `gw.epsmat_cli` with `mode = project` writes a copy of the
 bundle whose `W0_qmunu` is BerkeleyGW's ε⁻¹ projected on ζ; `mode = export`
 goes the other way ([ε⁻¹ export](../theory/bgw_epsmat_export.md)).

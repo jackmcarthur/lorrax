@@ -17,8 +17,10 @@ parsed :class:`TdDeck` holds Hartree atomic units.
 """
 from __future__ import annotations
 
+import io
 import math
 import os
+import sys
 from typing import NamedTuple
 
 __all__ = ["TD_DEFAULTS", "TD_REQUIRED", "TD_KEY_DOCS", "MEASUREMENT_KEYWORDS",
@@ -190,11 +192,44 @@ def _flatten(d, prefix=""):
     return out
 
 
+def _is_multi_rank() -> bool:
+    """True when multi-process execution (P > 1) is active; never eagerly imports JAX."""
+    col = sys.modules.get("common.collectives")
+    if col is not None:
+        try:
+            return int(col.process_count()) > 1
+        except Exception:  # noqa: BLE001
+            return False
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is not None:
+        try:
+            return int(jax_mod.process_count()) > 1
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
 def read_td_deck(path: str) -> TdDeck:
-    """Read and validate a TD-aGW deck (TOML)."""
+    """Read and validate a TD-aGW deck (TOML).
+
+    Routes the file read through :func:`file_io.commit_state.rank0_read_payload`
+    when ``process_count() > 1`` so ranks do not concurrently hammer shared
+    filesystem metadata or diverge if the file changes mid-read.
+    """
     import tomllib
-    with open(path, "rb") as f:
-        raw = tomllib.load(f)
+
+    def _read_bytes() -> bytes:
+        with open(path, "rb") as f:
+            return f.read()
+
+    if _is_multi_rank():
+        from file_io.commit_state import rank0_read_payload
+        raw_bytes = bytes(rank0_read_payload(
+            path, stage="tdagw.read_td_deck", read=_read_bytes,
+        ))
+    else:
+        raw_bytes = _read_bytes()
+    raw = tomllib.load(io.BytesIO(raw_bytes))
     return parse_td_deck(raw, source=os.path.abspath(path))
 
 

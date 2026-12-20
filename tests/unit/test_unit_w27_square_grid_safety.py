@@ -762,10 +762,10 @@ def test_w27_deterministic_ordered_local_devices_collectives_and_psi_g_store(mon
 
 
 def test_w27_docs_cover_p1_odd_square_and_full_square_mesh_range():
-    """Perlmutter & Gantt docs reflect P=1, odd-square (P=9, 25), and P=1..256 square meshes."""
+    """Perlmutter & memory-model docs reflect P=1, odd-square (P=9, 25), and P=1..256 square meshes."""
     pm_text = (REPO_ROOT / "docs/environment/machines/perlmutter.md").read_text(encoding="utf-8")
     assert "--gpus-per-node=1" in pm_text
     assert "P = 9" in pm_text and "P = 25" in pm_text
 
-    gantt_txt = (REPO_ROOT / "docs/architecture/gw_async_offload_gantt.md").read_text(encoding="utf-8")
-    assert "P = 1..256" in gantt_txt
+    mem_txt = (REPO_ROOT / "docs/architecture/memory-model.md").read_text(encoding="utf-8")
+    assert "P = 1..256" in mem_txt

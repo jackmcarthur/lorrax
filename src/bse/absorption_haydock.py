@@ -700,6 +700,8 @@ def haydock_coefficients(
     When ``omegas_Ry`` is omitted (or ``tol <= 0``), runs the fixed ``n_iter``
     steps via :func:`haydock_program` for full backward compatibility.
     """
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     from .bse_stack_matvec import factorized_v_slices
 
     n_iter_i = int(n_iter)

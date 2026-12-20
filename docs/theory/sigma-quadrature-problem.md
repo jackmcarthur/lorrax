@@ -336,7 +336,7 @@ travels as data and raises on every rank.
 - **Band brackets.** For band-convergence extrapolation, one W preparation per
   node is shared by one G build, convolution and projection per bracket; a
   bracket with no live band is skipped
-  ([fixed-shape kernels](../dev/gw_fixed_shape_kernels.md)).
+  ([tangential model](../architecture/tangential_model.md)).
 
 A per-stage split of a node is a `jax.profiler` trace of the window executable.
 

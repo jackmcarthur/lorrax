@@ -38,6 +38,7 @@ from common.log import (
     record_text,
 )
 from common.report_blocks import Message
+from common.runtime_health import _UNSET as _HEALTH_UNSET
 from common.scientific_output import (
     abs_path,
     htransform_quality_lines,
@@ -402,6 +403,7 @@ class ProductionReport:
         # ``memory`` block rows, in order, for the MEMORY MODEL block.
         self._memory_rows: list[tuple[str | None, str]] = []
         self._memory_emitted = False
+        self._io_health_stats: dict[str, int] | None = None
         self._compile_origin = self._compile_snapshot()
         self._stream = None
         if self.rank == 0:
@@ -883,9 +885,47 @@ class ProductionReport:
         self.heading(title)
         self.emit_lines(htransform_quality_lines(receipt))
 
+    def set_io_health_stats(self, io_stats: dict[str, int] | None) -> None:
+        """Attach pre-gathered cross-rank I/O health counters for ``RUNTIME HEALTH``."""
+        self._io_health_stats = None if io_stats is None else dict(io_stats)
+
+    def runtime_health(
+        self,
+        records=None,
+        *,
+        wall: float | None = None,
+        device_peak_gb=_HEALTH_UNSET,
+        budget_gb=_HEALTH_UNSET,
+        host_peak_gb=_HEALTH_UNSET,
+        cache_stats=_HEALTH_UNSET,
+        io_stats: dict[str, int] | None = None,
+    ) -> None:
+        """Compact ``RUNTIME HEALTH`` receipt printed right after ``TIMING``."""
+        if self.rank != 0:
+            return
+        from collections.abc import Mapping
+        from common.runtime_health import runtime_health_lines
+
+        facts = getattr(getattr(self, "runtime", None), "facts", None)
+        eff_io = io_stats if io_stats is not None else getattr(self, "_io_health_stats", None)
+        lines = runtime_health_lines(
+            records,
+            wall=wall,
+            device_peak_gb=device_peak_gb,
+            budget_gb=budget_gb,
+            host_peak_gb=host_peak_gb,
+            runtime_facts=facts if isinstance(facts, Mapping) else None,
+            cache_stats=cache_stats,
+            io_stats=eff_io,
+        )
+        self.heading("Runtime health")
+        self.emit_lines(lines)
+
     def timings(self, stages: Iterable, *, wall: float,
                 hide_zero: bool = True, append_other: bool = True,
-                compile_summary: tuple[float, int, int] | None = None) -> None:
+                compile_summary: tuple[float, int, int] | None = None,
+                emit_health: bool = True,
+                io_stats: dict[str, int] | None = None) -> None:
         """The timing table and the memory summary.
 
         ``stages`` are :class:`blocks.TimingRow` instances or tuples
@@ -935,6 +975,7 @@ class ProductionReport:
         budget = float((facts.get("device_memory") or {}).get("budget") or 0.0) / 1e9
         eff_hide_zero = bool(hide_zero) and not self._verbose()
         compile_str = None
+        cs = _HEALTH_UNSET
         if compile_summary is None:
             try:
                 from common.jax_compile_cache import compile_cache_stats
@@ -946,6 +987,7 @@ class ProductionReport:
                     compile_str = f"{t_comp:.2f} s ({n_comp} compiled, {n_hits} cached)"
             except Exception:  # noqa: BLE001
                 compile_str = None
+                cs = _HEALTH_UNSET
         self.heading("Timing")
         self.emit_lines(blocks.timing_lines(
             rows, wall=float(wall), compile=compile_str,
@@ -958,6 +1000,16 @@ class ProductionReport:
         if top is not None:
             self.memory_budget_check(top.device_gb, top.label)
         self.memory_model()
+        if emit_health:
+            self.runtime_health(
+                recs,
+                wall=float(wall),
+                device_peak_gb=(top.device_gb if top is not None else None),
+                budget_gb=(budget if budget else _HEALTH_UNSET),
+                host_peak_gb=(host_peak[0] if host_peak is not None else _HEALTH_UNSET),
+                cache_stats=cs,
+                io_stats=io_stats,
+            )
 
     def warnings(self) -> None:
         """The WARNINGS summary, once: one line per id."""

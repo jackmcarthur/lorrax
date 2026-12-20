@@ -23,7 +23,7 @@ in-process `lru_cache`) with `source='runtime-uncertified'`, `certified=False`.
 | Remote noncrossing response rule (certified continuum bound) | `response_laplace_rule(delta_lo_ry, delta_hi_ry, z_ry, ...)` | `minimax` | `delta_lo > max\|Re z\|`, positive real times (even + optional `ordered`) | `gw.minimax_screening` |
 | Finite-temperature bosonic Matsubara KMS rule | `matsubara_response_rule(beta_ry_inv, delta_max_ry, n_indices, *, rel_tol=1e-8)` | `minimax` | `τ ∈ (0, β/2]`, `ν_k = 2πk/β`, mirrored KMS weights | `gw.w_isdf` |
 | Odd imaginary-axis GN-PPM channel | `augment_odd_laplace(times, x_min, x_max, omega, *, tolerance, max_extra=16)` | `minimax` | `ω/(x² + ω²)` keeping served even nodes + `<= 16` greedy nodes | `gw.minimax_screening` |
-| MPA positive-time damped line & rectangle rules | `damped_line_rule`, `damped_rectangle_{gauss_,positive_,}rule` | `minimax` | causal positive-time composite Gauss–Legendre | `gw.mpa.model` (re-exported by `gw.mpa.evaluator`) |
+| Positive-time damped line & rectangle rules (standalone/archival) | `damped_line_rule`, `damped_rectangle_{gauss_,positive_,}rule` | `minimax` | causal positive-time composite Gauss–Legendre | standalone/archival service exports (no active LORRAX consumer) |
 
 ## Caller contract
 
@@ -34,7 +34,7 @@ in-process `lru_cache`) with `source='runtime-uncertified'`, `certified=False`.
 | `Quadrature`, `Provenance`, `UniformRule`, `boundary_samples`, `rule_sup_error`, `rule_roundoff_amplification` | Returned rule records and boundary/roundoff diagnostics. | |
 | `analytic_box_rule(box, eps, *, mass_cap=83.0, relative=None)` (`crossing_nodes`, `sector_degree`) | Derived `1/d` rule on `[re_lo, re_hi] × [im_lo, im_hi]` in `Σ w e^{itd}` convention (`UniformRule`). Crossing boxes: bent contour + two imaginary-time Gauss image sets (narrow side `< 4η` built as `4η`); sign-definite boxes: elliptic time-Ritz sector rule. Weights come from one linear least-squares solve under pinned BLAS threads `min(16, affinity CPUs)`; rungs climb a fixed ladder until boundary `sup <= eps` and term mass `<= mass_cap`, else returns uncertified for the planner to refuse. Theory: [minimax quadrature §7](../theory/minimax-quadrature.md#sigma-box-rules). | `gw.sigma_box_plan` |
 | `analytic_line_box_rule(box, eps)` | Fixed-height crossing-line rule in `Σ w e^{itd}` convention (peak-relative error); one positive imaginary height only. | `gw.sigma_box_plan`, PPM crossing |
-| `damped_line_rule`, `damped_rectangle_rule`, `damped_rectangle_gauss_rule`, `damped_rectangle_positive_rule` | MPA positive-time line and rectangle rules, § [Damped MPA rules](#damped-mpa-rules). | `damped_line_rule`: `gw.mpa.model` |
+| `damped_line_rule`, `damped_rectangle_rule`, `damped_rectangle_gauss_rule`, `damped_rectangle_positive_rule` | Positive-time line and rectangle rules (standalone/archival exports), § [Damped MPA rules](#damped-mpa-rules). | standalone/archival |
 | `augment_odd_laplace(times, x_min, x_max, omega, *, tolerance, max_extra=16)` | Odd GN-PPM channel on even rule's times, § [Odd imaginary-axis channel](#odd-imaginary-axis-channel). | `gw.minimax_screening` |
 | `response_group_rules`, `ResponseGroupTree`, `response_imaginary_rule`, `response_laplace_rule` | Tangential, CD, and remote-Laplace response rules, § [Response-bank rule sessions](#response-bank-rule-sessions). | `gw.response_bank`, `gw.cd.chi0_rules`, `gw.minimax_screening` |
 | `matsubara_response_rule(beta_ry_inv, delta_max_ry, n_indices, *, rel_tol=1e-8)` | Finite-temperature KMS-paired imaginary-time rule, § [Finite-temperature Matsubara rules](#finite-temperature-matsubara-rules). | `gw.w_isdf` |
@@ -51,8 +51,9 @@ Take physical frequencies and damping heights in one energy unit and return
 positive times in the inverse unit.
 `damped_line_rule(varpi, freq_max, *, rel_tol=DEFAULT_DAMPED_REL_TOL, wavelengths_per_panel=DEFAULT_WAVELENGTHS_PER_PANEL, max_order=256)`
 is a composite Gauss–Legendre quadrature of the causal positive-time integral
-with cached Legendre nodes. `gw.mpa.evaluator` re-exports all four damped
-builders for compatibility.
+with cached Legendre nodes. All four damped builders remain exported directly by
+`minimax` as standalone/archival service constructors (no active LORRAX driver
+consumes them).
 
 ## Odd imaginary-axis channel
 

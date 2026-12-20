@@ -13,7 +13,7 @@ bands, [exciton bands](../how-to/htransform-and-exciton-bands.md#7-exciton-bands
 
 | input | producer | what the BSE reads |
 |---|---|---|
-| the deck (`-i`) | the GW deck | WFN path, centroid files, `nval`/`ncond`/`nband`, head settings, `kgrid_fine` |
+| the deck (`-i`) | the GW deck | WFN path, centroid files, `nval`/`ncond`/`number_bands`, head settings, `kgrid_fine` |
 | `isdf_tensors_<N_mu>.h5`, in the run directory or its `tmp/` | `gw.gw_jax` with `write_restart_tensors = true` (the default) | parent ψ faces at the centroids, `enk_full` (Ry), `V_qmunu`, `W0_qmunu` and its `W0_ready` flag, the head vector `G0_mu_nu`, `vhead`/`whead`; on a static-Dyson W0, the dressed long-range channels `W0_lr` |
 | `WFN.h5` and the centroid table named in the deck | QE → pw2bgw; `centroid.kmeans_cli` | authentication of the bundle, and the static-screening rebuild |
 | `eqp1.dat` (`eqp_corrections`, optional) | `gw.gw_jax`, or BerkeleyGW's `sigma` | diagonal QP energies: the WFN's file wedge, unfolded through the symmetry service, or a full-zone file (a block for every full-BZ k), where every k takes its own block as BerkeleyGW reads it (`restart_bundle._eqp_on_full_bz`) |
@@ -27,8 +27,8 @@ authenticates the bundle against the deck (`restart_bundle.unfold_parent_faces`)
 the WFN fingerprint, the centroid content hash, the stored band window and
 $N_\mu$ (`assert_restart_window_matches`), and the parent rows.
 
-**Band window.** The occupied-band count $n_{occ}$ is `highest_occupied_band` (Lanczos
-route), else the deck WFN's `ifmax` (`WfnLoader.nelec`,
+**Band window.** The occupied-band count $n_{occ}$ is `highest_occupied_band`,
+else the deck WFN's `ifmax` (`WfnLoader.nelec`,
 `bse_window.resolve_n_occ`). The window is
 $[n_{occ} - n_v,\; n_{occ} + n_c)$; a window that reaches beyond the stored bands
 refuses (`GATE bse_band_count`). An edge inside
@@ -85,12 +85,12 @@ store it (`gw.screening.driver_persists_w0`, `restart_static_w`):
 | GW run | `W0_qmunu` |
 |---|---|
 | `cohsex`, `gn_ppm`, `hl_ppm` with `screening_diagrams = w_rpa` | the Dyson W(0) |
-| `mpa` with `sigma_w_model = tangential`, scalar store, one-shot | $V + W^c(0)$ of the model (`gw.mpa.sigma.tangential_static_wc`) |
+| `compute_mode = tangential`, scalar store, one-shot | $V + W^c(0)$ of the model (`gw.mpa.sigma.tangential_static_wc`) |
 | the same, `qp_solver = self_consistent` | $V + W^c(0)$ of the accepted final map, evaluated once after the loop |
 | `w_bse`, `w_rpa_resolvent` | the RPA W(0), written by the ladder stage before the ladder runs. A `w_bse` run under `cohsex` or `gn_ppm` also stores the ladder W(0) Σ used, as `W0_ladder_qmunu` with its head `whead_ladder` (`gw.gw_output.persist_ladder_w0`); the tangential route and `w_rpa_resolvent` store no resolvent W |
-| bispinor `mpa`, tangential, `bispinor_gw = bare_transverse`, one-shot or self-consistent | $V + W^c(0)$ of the four-component charge store on the charge V, the same evaluator (charge sector only) |
-| bispinor `mpa`, `bispinor_gw = full_tangential` | $V + W^c_{CC}(0)$ of the CC sector (`gw.mpa.sector_sigma.sector_static_wc`) |
-| `x_only`; `mpa` with `sigma_w_model = mpa` | nothing |
+| bispinor `compute_mode = tangential`, `bispinor_gw = bare_transverse`, one-shot or self-consistent | $V + W^c(0)$ of the four-component charge store on the charge V, the same evaluator (charge sector only) |
+| bispinor `compute_mode = tangential`, `bispinor_gw = full_tangential` | $V + W^c_{CC}(0)$ of the CC sector (`gw.mpa.sector_sigma.sector_static_wc`) |
+| `x_only` | nothing |
 | tangential on a metal, or `head_correction = full` without an ω = 0 head sample | nothing; the log says why |
 
 **Which W the file holds.** `W0_qmunu`, `whead` and (when written) `W0_lr`
@@ -128,7 +128,7 @@ without the ladder W(0) (`GATE bse_ladder_w0`) and a `kgrid_fine` run
 (`GATE bse_ladder_w0_fine_grid`: no ladder `W0_lr` or head tensor is stored).
 
 W0 is stored on the q parents of `V_qmunu`, with their unfold tables, whenever
-the run's q axis reduces (`restart_q_storage = auto` resolves `ibz`;
+the run's q axis reduces (`LORRAX_RESTART_Q_STORAGE`, default `auto`, resolves `ibz`;
 [symmetry register](symmetry_register.md)); a deck whose q axis does not reduce
 stores every q. GW never forms a full-q W0 for the file: the tangential
 evaluators run at the parent rows and the writer stores the producer's parents
@@ -218,11 +218,11 @@ screened tile already in R space. A dense $N_k \times N_k$ contraction is not
 used: it is $O(N_k^2)$ against the FFT's $O(N_k \log N_k)$.
 
 `kgrid_fine` densifies the bundle before any solve (`bse.bse_densify`). ψ and
-ε go through one htransform $f(H)$; with `--eqp` its energies are the
+ε go through one htransform $f(H)$; with `eqp_corrections` (or `eqp_co_corrections`) its energies are the
 quasiparticle ones, so the fine ε are QP. W is embedded in R per centroid
 pair, at the Wigner–Seitz images of minimal |R + L T + r_μ − r_ν|
-(`common.ws_images`), after the srlr model (the only one since 2026-10-22;
-`w_head_densify = c1` refuses) removes a fitted model of W's whole long-range part (the screened head and, in a slab, its G_z
+(`common.ws_images`), after the `srlr` model (the sole densification model;
+the retired deck key `w_head_densify` refuses at parse time) removes a fitted model of W's whole long-range part (the screened head and, in a slab, its G_z
 channels) before the embedding and adds it back at every fine q, from the
 dressed channels GW stored in `W0_lr`
 ([SR/LR densification](../theory/w-srlr-densification.md)). Both
@@ -308,10 +308,14 @@ before the two were joined, character for character, on every W route. Per trial
    of $(n_c, n_v, N_k)$ with no collective in the body: on the fused outer
    decode path (`lorrax_mathdx_kconv_klead_outer_decode` / `kdft`), multiple
    trials share one GPU-resident `W_R` load — automatically compressed to real
-   `float64` when `W_R` is verified real on the grid (`maybe_real_w_r`,
-   halving HBM capacity and traffic; `output='R'` from `srlr`) with an
-   automatic `complex128` fallback when imaginary parts are present — with
-   `t_groups` SM wave-tail balancing;
+   `float64` when `W_R` is verified real on the grid (`w_q_is_real_in_r` /
+   `maybe_real_w_r` at relative imaginary threshold `1e-12`; `1e-10` in
+   `densify_w_srlr`, halving HBM capacity and traffic; `output='R'` from
+   `srlr`) with an automatic `complex128` fallback when imaginary parts exceed
+   the gate (on TRS-breaking magnets, unprojected TRIM or non-TRIM $W(q)$ with
+   finite-ISDF noise above `1e-12` falls back to `complex128` at `2×` $W_R$
+   HBM, while `full_bse` hard-refuses reciprocity error above `1e-6` via
+   `check_restart_reciprocity`) — with `t_groups` SM wave-tail balancing;
 3. one reduce-scatter back to the `X` layout.
 
 The exchange term is always factorized through the single-particle
@@ -428,7 +432,7 @@ inside the matvec.
 
 | route | driver flags | module | use |
 |---|---|---|---|
-| Davidson (default) | `full_bse = false` (no route flag; `the eigensolve` is an alias) | `solvers.davidson.davidson` with `lock_converged`, the exact diagonal preconditioner and start subspace from `bse.bse_davidson_helpers` | lowest `number_eigenvalues` roots, stopped when every residual is below `davidson_tol_mev` (0.01 meV) |
+| Davidson (default) | `full_bse = false` (default TDA eigensolve) | `solvers.davidson.davidson` with `lock_converged`, the exact diagonal preconditioner and start subspace from `bse.bse_davidson_helpers` | lowest `number_eigenvalues` roots, stopped when every residual is below `davidson_tol_mev` (0.01 meV) |
 | full BSE, dense (reference) | `full_bse = true full_bse_solver = dense` (also `bse.exciton_bands`' input key) | `bse.bse_nontda`, dense build | structure-preserving non-TDA solve of the assembled $A$ and $B$, N ≤ 4096; at a finite pair momentum, of the four assembled blocks of $\mathcal K$ |
 | full BSE, Davidson (default) | `full_bse = true` (`full_bse_solver = davidson`, the default; also `bse.exciton_bands`' input key) | `solvers.bse_sp_davidson` through `bse.bse_nontda`, with the exact diagonal ($[D; -D]$, or $[D; -D']$ at finite $Q$) and the start subspace of `bse.bse_davidson_helpers` | lowest `number_eigenvalues` roots with their $(X, Y)$, no assembly and no size limit, stopped when every residual is below `davidson_tol_mev` (0.01 meV); reports $\lambda_{\min}(\mathcal K)$; at finite $Q$ the unpaired form |
 | absorption | `haydock = true` with `number_iterations`, after the eigensolve | `bse.absorption_haydock` (library code `bse.bse_jax` calls) | ε₂(ω) by continued fraction on the TDA BSE (D + V − W), no eigenvectors |
@@ -640,10 +644,7 @@ enter $d$ only through that mixing. `full_window` also returns
 `r_window`, the whole window's position in the same states (zero diagonal in
 the velocity's eigenbasis; on the DFT path $v/(i\Delta E)$ with the rule), so
 $d = i\,r_{\rm window}[c, v]$; `d_alpha_rq` keeps the previous dipoles. The
-route label ends with the corrected form. `python -m bse.dump_window_dipoles`
-writes a deck's window dipoles in its run's gauge, so a saved
-`eigenvectors.h5` re-contracts on CPU (`exciton_dipole_projections`; the
-stored dipoles of a 112-state CrI3 30×30 run reproduce to 1.7e-15).
+route label ends with the corrected form.
 
 Dipoles and ψ share $U_q$, so no map between two sets of states, and no
 gauge fit, exists, and no fine NSCF is needed. A fine WFN's own `dipole.h5`
@@ -693,8 +694,8 @@ prefactor is $16\pi^2/(V N_k n_\mathrm{spin} n_\mathrm{spinor})$ and the
 continued fraction is scaled by $\lVert d\rVert^2$, as in BerkeleyGW
 (`BSE/absh.f90`, `BSE/haydock.f90`).
 
-Per-state dipoles: `bse_jax the eigensolve write_eigenvectors N dipole_file
-dipole.h5` contracts each eigenvector with the dipole
+Per-state dipoles: running `bse.bse_jax` with `write_eigenvectors = N` and
+`dipole_file = dipole.h5` contracts each eigenvector with the dipole
 (`absorption_common.exciton_dipoles_distributed`, blocked over each rank's own
 eigenvector tile) and stores $\langle 0|\hat r_\alpha|S\rangle$ as
 `exciton_data/dipoles`, shape (1, N, 3, 2), in bohr. Under `full_bse = true`
@@ -728,7 +729,7 @@ same field ([TD-aGW end to end](../how-to/td-agw-workflow.md#circular-drives)).
 
 ## Outputs
 
-- `bse.out`: the run report of the `the eigensolve` route (`--report-file`). For each spectrum file it
+- `bse.out`: the run report of the eigensolve (`--report-file`). For each spectrum file it
   says the broadening profile and width; for `absorption_eh.dat` it also says the number of states the
   file sums and the energy below which it is complete; it lists `eigenvalues*_noeh.dat`.
 - `eigenvectors.h5` (`write_eigenvectors`), rank 0, BerkeleyGW layout
@@ -874,8 +875,7 @@ dense $N_\mu \times N_\mu$ matrices (see
 below). Canonical centroid outputs are packed through the run's one
 basis owner before fitting. The identity binds the branch convention,
 static-rung digest, head policy and solver tolerance/iteration cap; an RPA bank or another rung cannot
-authenticate as this ladder. The elementwise `mpa` parent handoff remains
-refused. Supported modes and parse refusals are owned by the
+authenticate as this ladder. Supported modes and parse refusals are owned by the
 [input reference](../input_reference.md).
 
 Hermite construction consumes values and slopes, so this path has a
@@ -940,8 +940,8 @@ $W^c_{\rm head}(z)=\sum_p2\Omega_p B_p/(z^2-\Omega_p^2)$;
 the head's inverse-frequency moment $M_1^{\rm head}=\sum_pB_p/\Omega_p^2$
 is distinct from the body's high-frequency $\mathcal M_1$ above.
 
-`ladder_head_fit` reuses the body recipe's fit/held supports, the incumbent
-MPA span supports, static and imaginary-axis moment observations. Its guards
+`ladder_head_fit` reuses the body recipe's fit/held supports, the tangential
+span supports, static and imaginary-axis moment observations. Its guards
 project supports within the low-energy optical edge $[0, 2E_{\mathrm{gap}}]$
 onto the consumer $\eta$ with independent midpoint checks, while guarding
 higher-energy continuum supports ($> 2E_{\mathrm{gap}}$) along their smooth
@@ -974,7 +974,7 @@ polygon and the ordinary bulk mini-BZ draw (using the GPU-accelerated 3D
 `scalar_resolvent_head` evaluator in [`vcoul`](../services/vcoul.md)).
 Tangential `w_bse` with a full
 head refuses the bulk analytic-sphere option rather than guessing its
-screened response actions. GN-PPM and legacy MPA head paths are unchanged.
+screened response actions. The GN-PPM head path is unchanged.
 
 ### What the time-reversal gate excludes
 
@@ -1010,8 +1010,9 @@ head, and tangential poles before evaluating $\Sigma$. At SC convergence,
 `gn_ppm`) stores `W0_ladder_qmunu` beside it.
 
 Refusals retained under self-consistency:
-- `GATE w_bse_mpa_sc_unimplemented`: legacy elementwise `compute_mode = mpa`
-  (use `compute_mode = tangential`).
+- `GATE w_bse_cd_unimplemented`: `compute_mode = cd` (contour deformation streams
+  the RPA Dyson $W(z)$ directly; full-frequency `w_bse` uses
+  `compute_mode = tangential`).
 - `GATE w_bse_sc_head_requires_velocity`: `head_correction = full` with
   `sc_head_update = off` (freezing unrotated DFT dipoles beside a QP-basis
   ladder operator is refused).
@@ -1122,15 +1123,15 @@ iterations, worst true residual, wall time, and ETA) and a stage timing summary.
 |---|---|---|
 | `GATE bse_restart_ambiguous` | `restart_bundle._find_restart_file` | more than one `isdf_tensors_*.h5` in the run directory and its `tmp/` |
 | `GATE bse_requires_screened_w0` | `restart_bundle.read_bse_payload` | no stored W0 and no rebuilt one |
-| `GATE w0_series` | `restart_bundle.require_w0_series` (the ladder rung `w_ladder.require_rpa_rung`, `epsmat_export.open_export_source`, `bse_w_exact.main`, `bsemat_export.export_w0_provenance`) | a stored `W0_qmunu` whose `screening_diagrams` is not the series the consumer needs (an unstamped file reads as `w_rpa`) |
+| `GATE w0_series` | `restart_bundle.require_w0_series` (the ladder rung `w_ladder.require_rpa_rung`, `epsmat_export.open_export_source`, `bse.bse_w_exact`, `bsemat_export.export_w0_provenance`) | a stored `W0_qmunu` whose `screening_diagrams` is not the series the consumer needs (an unstamped file reads as `w_rpa`) |
 | `GATE w0_series_torn` | the same | `W0_qmunu`, `whead` and `W0_lr` stamped with different series |
 | `GATE bse_ladder_w0` | `restart_bundle.require_ladder_w0` (`bse_loading`, `read_bse_payload`) | `bse_screening_diagrams = w_bse` on a file without a ready `W0_ladder_qmunu` stamped `w_bse` and its `whead_ladder`, or with a rebuilt static W |
 | `GATE bse_ladder_w0_fine_grid` | `bse_loading.load_bse_data_from_restart_sharded` | `bse_screening_diagrams = w_bse` with `kgrid_fine` |
 | `GATE w_bse_bispinor_uncertified` | `gw_config.refuse_unsupported_screening_diagrams` (GW parse) | `screening_diagrams = w_bse` with `bispinor = true`: the ladder is certified on scalar and two-component references only |
 | `GATE w_bse_memory_limit` | `bse.w_ladder` (pre-solve memory guard) | GPU-resident `W_R` plus batched GMRES / Krylov / lift scratch exceeds the single-node device memory envelope |
-| `GATE w_bse_mpa_sc_unimplemented` | `gw_config.refuse_unsupported_screening_diagrams` | `screening_diagrams = w_bse` with `qp_solver = self_consistent` and legacy elementwise `compute_mode = mpa` (use `tangential`) |
+| `GATE w_bse_cd_unimplemented` | `gw_config.refuse_unsupported_screening_diagrams` | `screening_diagrams = w_bse` with `compute_mode = cd` (use `compute_mode = tangential`, or keep `screening_diagrams = w_rpa` under `cd`) |
 | `GATE w_bse_sc_head_requires_velocity` | `gw_config` / `gw.sc_iteration` | `screening_diagrams = w_bse` under `qp_solver = self_consistent` with `head_correction = full` and `sc_head_update = off` |
-| `GATE ladder_tangential_reciprocity` | `gw.ladder_tangential` | TRIM transpose symmetry or non-TRIM reciprocity violation on probed tangential ladder panels |
+| `GATE ladder_tangential_reciprocity` | `bse.w_ladder` | TRIM transpose symmetry or non-TRIM reciprocity violation on probed tangential ladder panels |
 | `GATE bsemat_ladder_w0` | `bsemat_export.export_w0_provenance` | the bsemat export with `bse_screening_diagrams = w_bse`: the export's head split reads the RPA head tensor and wings |
 | `GATE bse_static_w_inputs` | `static_screening.build_static_w_from_restart` | a rebuild without `-i` |
 | `GATE bse_static_w_bispinor_sectors` | the same | a four-current bundle without W0: the BSE has no packed CC/CT/TC/TT handoff, and a scalar rebuild would omit the coupled sectors |
@@ -1139,7 +1140,7 @@ iterations, worst true residual, wall time, and ETA) and a stage timing summary.
 | `GATE bse_static_w_head_vector` | `bse_loading.load_bse_data_from_restart_sharded` | a rebuild on a bundle without `G0_mu_nu` |
 | `GATE dipole_basis` | `file_io.dipole.require_dipole_basis` | a dipole whose `basis` stamp (`dft` or `qp`; an unstamped file reads `dft`) differs from the basis of the WFN's ψ, e.g. `dipole_qsgw.h5` with a DFT WFN |
 | `GATE dipole_k_grid` | `file_io.dipole.require_dipole_k_grid` | a dipole whose k list is not the bundle's (another grid's file) |
-| `GATE velocity_wfn_fingerprint` | `file_io.dipole.require_dipole_wfn_fingerprint` (from `velocity_stamp` and `absorption_common.window_dipoles`) | a `--dipole` that is not the deck WFN's: under `kgrid_fine` e.g. the fine grid's own `dipole.h5` (read before the htransform fit); on an undensified run another WFN's file with the same k list, or a file with no `prov_wfn_sha256` |
+| `GATE velocity_wfn_fingerprint` | `file_io.dipole.require_dipole_wfn_fingerprint` (from `velocity_stamp` and `absorption_common.window_dipoles`) | a `dipole_file` that is not the deck WFN's: under `kgrid_fine` e.g. the fine grid's own `dipole.h5` (read before the htransform fit); on an undensified run another WFN's file with the same k list, or a file with no `prov_wfn_sha256` |
 | `GATE densified_dipoles` | `absorption_common.window_dipoles` | a `kgrid_fine` bundle whose dipoles were not built from `dipole_file` (loaded without `velocity_file`) |
 | `GATE densified_velocity_bands` | `bse_densify.densified_dipoles` | a velocity file with fewer bands than the htransform window |
 | `GATE densified_velocity_weight` | `bse_densify.densified_dipoles` | an unfitted band reaching the BSE window's top, or a velocity weight below 1e-3 of its maximum in the fine window |
@@ -1154,15 +1155,15 @@ iterations, worst true residual, wall time, and ETA) and a stage timing summary.
 | `GATE bse_qp_k_order` | `bse_qp_rotation.load_qp_rotation` | a symmetry-service full-BZ list that is not the BSE's C-order grid |
 | `GATE bse_qp_star_tables` | the same | a wedge-stored artifact whose unfold tables are not the WFN's |
 | `GATE bse_qp_star_gauge` | the same; `bse_qp_rotation.certify_star_gauge` | an artifact $H_{QP}(k)$, or a restart centroid band matrix of 1 or $\sigma_z$, that misses its (anti)unitary star image by more than $10^{-10}$ |
-| `GATE bse_qp_dipole_velocity` | `absorption_common.window_dipoles` | `qp_rotations_file dipole_file` with a momentum-only (`skip_vnl`) dipole |
+| `GATE bse_qp_dipole_velocity` | `absorption_common.window_dipoles` | `qp_rotations_file` with `dipole_file` pointing to a momentum-only (`skip_vnl`) dipole |
 | `GATE bse_qp_rotations_k_grid` | `bse_loading.load_bse_data_from_restart_sharded` | `qp_rotations_file` with `kgrid_fine` and the TD-aGW full-window velocity |
 | `GATE eqp_star_spread` | `restart_bundle.apply_eqp_corrections` (`_eqp_on_full_bz`) | an `eqp_corrections` file whose QP shifts $E_{QP} - E_{DFT}$, averaged over each DFT multiplet, differ across a symmetry star by more than 1 meV (`EQP_STAR_SPREAD_TOL_EV`); the message names the band, its multiplet and the two k. Per-band values are applied as given |
 | `GATE eqp_full_zone_count`, eqp k coverage | the same | an `eqp_corrections` file with more blocks than the full BZ; a full-zone-sized file in which some full-BZ k matches no block or two (crystal coordinates mod G to 1e-6); a file that is neither the wedge nor the full zone |
 | two QP descriptions | `bse_jax.parse_args`, `file_io.qp_wfn.refuse_conflicting_qp_state_sources` | `eqp_corrections` with `qp_rotations_file`; a rotation on a QP WFN deck or on a restart from another WFN |
 | band-window degeneracy | `common.band_degeneracy.resolve_band_window` | a window edge inside a multiplet under `band_degeneracy = strict` |
 | route-ignored flag | `bse_jax.parse_args` | a flag set on a route that does not read it; a retired flag |
-| non-TDA reciprocity preflight | `bse_nontda.check_restart_reciprocity` (also run by `bse.exciton_bands` under `full_bse`) | `the eigensolve` without `full_bse = false`, with W on: a restart whose W fails the q ↔ −q reciprocity check, before the dense build |
-| non-TDA dense size | `bse_nontda` (`_DENSE_N_MAX`) | `the eigensolve` without `full_bse = false` at N = n_c,pad · n_v,pad · N_k > 4096 on the dense solve; the message names `full_bse_solver = davidson`, which has no size limit |
+| non-TDA reciprocity preflight | `bse_nontda.check_restart_reciprocity` (also run by `bse.exciton_bands` under `full_bse`) | `full_bse = true`, with W on: a restart whose W fails the q ↔ −q reciprocity check, before the dense build |
+| non-TDA dense size | `bse_nontda` (`_DENSE_N_MAX`) | `full_bse = true` with `full_bse_solver = dense` at N = n_c,pad · n_v,pad · N_k > 4096; the message names `full_bse_solver = davidson`, which has no size limit |
 | `GATE nontda_coupling_symmetric` | `bse_nontda.refuse_asymmetric_coupling`, on both dense solves at $Q = 0$ (not at a finite pair momentum, where $B$ has no symmetry) | the coupling block $B$ is not complex symmetric: $\lVert B - B^{\mathsf T}\rVert / \lVert B\rVert$ above $10^{-6}$ (a structural check, not a convergence tolerance); the message names `check_restart_reciprocity` |
 | `GATE nontda_davidson_converged` | `bse_nontda.refuse_unconverged_davidson` | `full_bse_solver = davidson`: any stop but CONVERGED at `davidson_tol_mev` (the cap `solver_max_iter`, a stall, no new directions), or a pair normalisation $\lvert X_i^\dagger X_j - Y_i^\dagger Y_j - \delta_{ij}\rvert$ above $10^{-8}$; before anything is written |
 | `GATE sp_davidson_definite` | `solvers.bse_sp_davidson.sp_davidson` | `full_bse_solver = davidson` with `full_bse_instability = refuse` (the default): the projected stability matrix is not positive definite, so $\mathcal K$ is not; the message gives the measured $\lambda_{\min}$ in Ry and names `full_bse_instability = continue` |
@@ -1212,5 +1213,7 @@ iterations, worst true residual, wall time, and ETA) and a stage timing summary.
   `highest_occupied_band` refuse), and off-grid $Q$ with `head_tensor` reuses
   the TDA $Q$-independent dipole operand (covered by CPU tests and the H₂⁻
   hsuite fixture).
-- `compute_mode = mpa` with `screening_diagrams = w_bse` refuses at setup
-  (`GATE parent_screening_diagrams`, `file_io/restart_bundle.py`).
+- `screening_diagrams = w_bse` with `compute_mode = cd`, or
+  `screening_diagrams = w_rpa_resolvent` with `compute_mode = tangential` or
+  `cd`, refuses at setup (`GATE parent_screening_diagrams`,
+  `file_io/restart_bundle.py`).

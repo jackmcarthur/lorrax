@@ -83,17 +83,18 @@ settled serial h5py. There is no backend switch or demotion. Host-tree seams
 (`file_io.slab_io`, `file_io.mf_header`, `file_io.isdf_header`,
 `file_io.restart_bundle`, `common.gvec_fft_box`) are call-time imports that
 refuse by name outside a sealed LORRAX closure; `probe_zeta_file` works
-standalone. Holding the handle open yields 2.3–9.4× CPU / 1.8–5.9× CUDA read
-bandwidth over open-per-read (`services/zeta_loader/bench/baselines/`).
+standalone. Holding the handle open avoids open-per-read overhead across
+repeated slab reads.
 
 ## Tests
 
-`services/zeta_loader/tests/` (`-m zeta_loader` / `--only-service=zeta_loader`):
-contract & header surface pins, AST guards (`test_zeta_loader_ast_guards.py`:
-collective `SlabIO(mode='w')` creation before header copy, `ZETA_RCOND_DEFAULT`
-constant), real multi-process checks (`test_zeta_loader_multiproc.py`: hostile
-μ/q boundaries, ragged `ngk`, bispinor `n_rmu_C != n_rmu_T`, local vs
-collective byte identity), import isolation, and skip honesty.
+Import isolation and SlabIO hygiene are enforced by
+`tools/lint/test_layering.py` and `tools/lint/test_hdf5_slab_io_hygiene.py`;
+`ZetaLoader` contract, lattice authentication, and PHDF5 slab I/O coverage
+lives in `tests/unit/test_unit_zeta_store.py`,
+`tests/unit/test_unit_centroid_lattice.py`,
+`tests/unit/test_unit_w31r2_services_hardening.py`, and
+`tests/subsys/test_subsys_io_phdf5_slab.py`.
 
 ## Antipatterns
 

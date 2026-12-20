@@ -14,7 +14,7 @@ from typing import NamedTuple
 import numpy as np
 
 from common import timing
-from common.collectives import process_rank
+from common.collectives import process_count, process_rank, rank0_transaction
 from common.log import get_logger
 from tdagw import propagate as tp
 from tdagw import td_config, tdgw_io
@@ -241,7 +241,9 @@ def open_outputs(deck: TdDeck, system: TdSystem) -> TdOutputs:
             b2 = _brange_slice(kw.get("brange2"), system.bands)
             shapes.append((name, mtsteps[itr.start:itr.stop:itr.step],
                            (system.nk, b1[1] - b1[0], b2[1] - b2[0]), np.complex128))
-    if process_rank() == 0:
+    paths = tuple(os.path.join(d, "tdgw.h5") for d in dirs)
+
+    def _write_outputs():
         for i, d in enumerate(dirs):
             os.makedirs(d, exist_ok=True)
             tdgw_io.init_output(os.path.join(d, "tdgw.h5"), system.hdr, t0=t0,
@@ -252,43 +254,65 @@ def open_outputs(deck: TdDeck, system: TdSystem) -> TdOutputs:
             sys_tab["Efunc"] = dict(deck.trials[i])
             cfg["system"] = sys_tab
             tdgw_io.dump_toml(os.path.join(d, "tdgw.toml"), cfg)
-    return TdOutputs(paths=tuple(os.path.join(d, "tdgw.h5") for d in dirs),
-                     meas=tuple(meas), mtsteps=mtsteps)
+
+    rank0_transaction(
+        paths[0] if paths else outdir,
+        stage="tdagw.open_outputs",
+        write=_write_outputs,
+    )
+    return TdOutputs(paths=paths, meas=tuple(meas), mtsteps=mtsteps)
 
 
 def _write_chunk(outs: TdOutputs, system: TdSystem, i0, i1, samples, state_fn,
                  t_state, fingerprint: str):
-    """Write measurement rows [i0, i1) and the checkpoint, process 0 only.
+    """Write measurement rows [i0, i1) and the checkpoint via ``rank0_transaction``.
 
     The checkpoint holds TDGW's fields in every trial's file and the
     integrator's whole carry (logical k) in the first trial's file.
+    Every rank enters :func:`common.collectives.rank0_transaction` so a rank-0
+    disk/quota/HDF5 error broadcasts cleanly instead of deadlocking peers at the
+    next propagation collective.
     """
     rho, leaves, step = state_fn()                       # every rank gathers
-    if process_rank() != 0:
+    if not outs.paths:
         return
-    nk = system.nk
-    logical = [np.asarray(a) if np.ndim(a) < 3 else np.take(np.asarray(a), np.arange(nk),
-                                                            axis=np.ndim(a) - 3)
-               for a in leaves]
-    # Every trial's rows first, then the checkpoints, the first trial's (which
-    # holds the carry, the commit record a resume reads) last: a run killed
-    # in between resumes from the previous carry, whose rows are all on disk.
-    for tr, path in enumerate(outs.paths):
-        rows = {}
-        for name, typ, kw, itr in outs.meas:
-            sel = [i for i in range(i0, i1) if i in itr]
-            if not sel:
-                continue
-            data = np.asarray(samples[name])[np.asarray(sel) - i0, tr]
-            if typ in ("density_matrix", "lessG"):
-                data = data[:, :system.nk]
-            rows[name] = ((sel[0] - itr.start) // itr.step, data)
-        tdgw_io.write_samples(path, rows)
-    for tr in reversed(range(len(outs.paths))):
-        carry = (dict(leaves=logical, step=step, fingerprint=fingerprint)
-                 if tr == 0 else None)
-        tdgw_io.write_checkpoint(outs.paths[tr], it_next=i1, tchkp=t_state,
-                                 lessG=1j * np.asarray(rho)[tr, :system.nk], carry=carry)
+    captured: list[BaseException] = []
+
+    def _write():
+        try:
+            nk = system.nk
+            logical = [np.asarray(a) if np.ndim(a) < 3 else np.take(np.asarray(a), np.arange(nk),
+                                                                    axis=np.ndim(a) - 3)
+                       for a in leaves]
+            # Every trial's rows first, then the checkpoints, the first trial's (which
+            # holds the carry, the commit record a resume reads) last: a run killed
+            # in between resumes from the previous carry, whose rows are all on disk.
+            for tr, path in enumerate(outs.paths):
+                rows = {}
+                for name, typ, kw, itr in outs.meas:
+                    sel = [i for i in range(i0, i1) if i in itr]
+                    if not sel:
+                        continue
+                    data = np.asarray(samples[name])[np.asarray(sel) - i0, tr]
+                    if typ in ("density_matrix", "lessG"):
+                        data = data[:, :system.nk]
+                    rows[name] = ((sel[0] - itr.start) // itr.step, data)
+                tdgw_io.write_samples(path, rows)
+            for tr in reversed(range(len(outs.paths))):
+                carry = (dict(leaves=logical, step=step, fingerprint=fingerprint)
+                         if tr == 0 else None)
+                tdgw_io.write_checkpoint(outs.paths[tr], it_next=i1, tchkp=t_state,
+                                         lessG=1j * np.asarray(rho)[tr, :system.nk], carry=carry)
+        except BaseException as exc:
+            captured.append(exc)
+            raise
+
+    try:
+        rank0_transaction(outs.paths[0], stage="tdagw.write_chunk", write=_write)
+    except RuntimeError:
+        if captured and process_count() <= 1:
+            raise captured[0] from None
+        raise
 
 
 def restart_fingerprint(deck: TdDeck, system: TdSystem, model: SelfEnergyModel,

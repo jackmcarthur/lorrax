@@ -37,80 +37,71 @@ def parent_rounds(parents, width):
     return out
 
 
-@lru_cache(maxsize=None)
-def _batch_to_face_full(mesh_xy, width=None):
-    """[B, m, r] at P(('x','y'), None, None) -> full [B, m_X, r_Y] face via y then x all_to_all."""
+@lru_cache(maxsize=64)
+def _batch_to_face_full(mesh_xy, out_width: int):
+    """[B, m, r] at P(('x','y'), None, None) -> full [B, m_X, out_width_Y] face via y then x all_to_all.
+
+    Keyed only on the ``py``-aligned output width ``out_width``; the live prefix
+    column count ``cut_w`` enters as a traced ``int32`` mask so ``width=None``,
+    ``width=r``, and every unaligned width sharing the same ``py``-aligned
+    carrier reuse ONE compiled collective executable.
+    """
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
     from jax import shard_map
-    from runtime.padding import padded_axis
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
-    cut_w = None if width is None else int(width)
+    out_w = int(out_width)
 
-    def restore(a):
-        if cut_w is not None:
-            a = a[:, :, :cut_w]
-            if a.shape[2] < cut_w:
-                a = jnp.pad(a, ((0, 0), (0, 0), (0, cut_w - a.shape[2])))
+    def restore(a, cut_w):
+        r_in = int(a.shape[2])
+        if r_in > out_w:
+            a = a[:, :, :out_w]
+        elif r_in < out_w:
+            a = jnp.pad(a, ((0, 0), (0, 0), (0, out_w - r_in)))
+        mask = jnp.arange(out_w, dtype=jnp.int32)[None, None, :] < cut_w
+        a = jnp.where(mask, a, jnp.zeros((), dtype=a.dtype))
         if py > 1:
-            pad = padded_axis(a.shape[2], py, name='tangential_factor_width').pad
-            if pad:
-                a = jnp.pad(a, ((0, 0), (0, 0), (0, pad)))
             a = jax.lax.all_to_all(a, 'y', split_axis=2, concat_axis=0, tiled=True)
         if px > 1:
             a = jax.lax.all_to_all(a, 'x', split_axis=1, concat_axis=0, tiled=True)
         return a
 
-    mapped = shard_map(restore, mesh=mesh_xy, in_specs=P(BATCH), out_specs=P(None, 'x', 'y'),
-                       check_vma=False)
+    mapped = shard_map(restore, mesh=mesh_xy, in_specs=(P(BATCH), P()),
+                       out_specs=P(None, 'x', 'y'), check_vma=False)
     return jax.jit(mapped)
-
-
-@lru_cache(maxsize=None)
-def _slice_face_axis0(mesh_xy, cut_r: int):
-    """Zero-comm leading-row slice ``a[:cut_r]`` on a 3D face stack ``P(None, 'x', 'y')``."""
-    import jax
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    r = int(cut_r)
-
-    def slice_face_rows(a):
-        return a[:r]
-    return jax.jit(slice_face_rows, out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))
-
-
-@lru_cache(maxsize=None)
-def _batch_to_face_sliced(mesh_xy, width, cut_r: int):
-    full = _batch_to_face_full(mesh_xy, width)
-    slicer = _slice_face_axis0(mesh_xy, cut_r)
-
-    def restore_rows(a):
-        out = full(a)
-        if int(out.shape[0]) == cut_r:
-            return out
-        return slicer(out)
-    return restore_rows
 
 
 def batch_to_face(mesh_xy, real=None, width=None):
     """[B, m, r] at P(('x','y'), None, None) -> the face P(None, 'x', 'y'): y then x all_to_all.
 
-    Optional ``width`` trims columns BEFORE the all_to_all (avoiding wasted
-    NCCL traffic on inactive tail columns), and optional ``real`` slices the
-    leading parent rows after the exchange without recompiling the all_to_all
-    program per ``real`` count.
+    Optional ``width`` trims/zero-masks columns BEFORE the all_to_all (avoiding wasted
+    NCCL traffic on inactive tail columns) while sharing one compiled executable across
+    ``width=None``, ``width=r``, and any widths mapping to the same ``py``-aligned width.
+    Optional ``real`` slices the leading parent rows after the exchange via L3
+    ``common.q_store.slice_q_span`` without recompiling the all_to_all program.
     """
+    from common.device_index import device_index
+    from common.q_store import slice_q_span
+    from runtime.padding import padded_axis
+    py = int(mesh_xy.shape['y'])
     cut_w = None if width is None else int(width)
     cut_r = None if real is None else int(real)
-    if cut_r is None:
-        return _batch_to_face_full(mesh_xy, cut_w)
-    return _batch_to_face_sliced(mesh_xy, cut_w, cut_r)
+
+    def restore_rows(a):
+        target_cut = int(a.shape[2]) if cut_w is None else cut_w
+        out_w = (padded_axis(target_cut, py, name='tangential_factor_width').carrier
+                 if py > 1 else target_cut)
+        out = _batch_to_face_full(mesh_xy, out_w)(a, device_index(mesh_xy, target_cut))
+        if cut_r is not None and int(out.shape[0]) != cut_r:
+            return slice_q_span(out, 0, cut_r, mesh_xy)
+        return out
+
+    return restore_rows
 
 
 def _clear_batch_to_face_caches():
     _batch_to_face_full.cache_clear()
-    _slice_face_axis0.cache_clear()
-    _batch_to_face_sliced.cache_clear()
 
 
 batch_to_face.cache_clear = _clear_batch_to_face_caches
@@ -152,7 +143,7 @@ def batch_stack_to_face(mesh_xy, nq):
                    out_shardings=NamedSharding(mesh_xy, P(None, None, 'x', 'y')))
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=64)
 def _face_rows_kernel(mesh_xy, width=None):
     import jax
     import jax.numpy as jnp
@@ -185,7 +176,6 @@ def face_rows(mesh_xy, rows, width=None):
 
     cut_w = None if width is None else int(width)
     index = tuple(int(r) for r in rows)
-    kernel = _face_rows_kernel(mesh_xy, cut_w)
     idx_np = np.asarray(index, dtype=np.int32)
     rep = NamedSharding(mesh_xy, P())
 
@@ -194,7 +184,8 @@ def face_rows(mesh_xy, rows, width=None):
                 and index == tuple(range(int(parts[0].shape[0])))
                 and (cut_w is None or int(parts[0].shape[-1]) == cut_w)):
             return parts[0]
-        return kernel(device_put_process_local_cached(idx_np, rep), *parts)
+        eff_w = None if (cut_w is not None and all(int(p.shape[-1]) == cut_w for p in parts)) else cut_w
+        return _face_rows_kernel(mesh_xy, eff_w)(device_put_process_local_cached(idx_np, rep), *parts)
     return _select
 
 
@@ -311,25 +302,69 @@ def held_round_width(
     return grown
 
 
-@lru_cache(maxsize=None)
+def _canonical_sharding(sharding, ndim: int):
+    """Normalize a ``NamedSharding`` spec to exact length ``ndim`` so ``P(BATCH)`` and ``P(BATCH, None, None)`` match."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    if not isinstance(sharding, NamedSharding):
+        return sharding
+    spec = tuple(sharding.spec)
+    nd = int(ndim)
+    if len(spec) < nd:
+        spec = spec + (None,) * (nd - len(spec))
+    elif len(spec) > nd:
+        spec = spec[:nd]
+    return NamedSharding(sharding.mesh, P(*spec))
+
+
+@lru_cache(maxsize=64)
 def _pad_columns_by_delta(sharding, ndim: int, pad_right: int):
     import jax
     import jax.numpy as jnp
+    from jax.sharding import NamedSharding
     pad = ((0, 0),) * (int(ndim) - 1) + ((0, int(pad_right)),)
 
     def pad_cols(a):
         return jnp.pad(a, pad)
+
+    if isinstance(sharding, NamedSharding) and len(sharding.spec) == int(ndim) and sharding.spec[-1] is None:
+        mapped = jax.shard_map(
+            pad_cols, mesh=sharding.mesh, in_specs=sharding.spec, out_specs=sharding.spec,
+            check_vma=False,
+        )
+        return jax.jit(mapped, out_shardings=sharding)
     return jax.jit(pad_cols, out_shardings=sharding)
+
+
+@lru_cache(maxsize=64)
+def _pad_face_local_cols(mesh_xy, ndim: int, pad_loc: int):
+    """Zero-comm rank-local trailing pad on each ``y``-shard of a face panel ``P(None, 'x', 'y')``."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    spec = P(None, 'x', 'y') if int(ndim) == 3 else P(*(None,) * (int(ndim) - 2), 'x', 'y')
+    pad = ((0, 0),) * (int(ndim) - 1) + ((0, int(pad_loc)),)
+
+    def pad_local(a):
+        return jnp.pad(a, pad)
+
+    mapped = jax.shard_map(pad_local, mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False)
+    return jax.jit(mapped, out_shardings=NamedSharding(mesh_xy, spec))
 
 
 def _pad_columns(sharding, shape, width):
     pad_right = int(width) - int(shape[-1])
-    if pad_right == 0:
+    if pad_right <= 0:
         return lambda a: a
-    return _pad_columns_by_delta(sharding, len(shape), pad_right)
+    ndim = len(shape)
+    return _pad_columns_by_delta(_canonical_sharding(sharding, ndim), ndim, pad_right)
 
 
-_pad_columns.cache_clear = _pad_columns_by_delta.cache_clear
+def _clear_pad_columns_caches():
+    _pad_columns_by_delta.cache_clear()
+    _pad_face_local_cols.cache_clear()
+
+
+_pad_columns.cache_clear = _clear_pad_columns_caches
 _pad_columns.cache_info = _pad_columns_by_delta.cache_info
 
 
@@ -515,22 +550,17 @@ def pack_panels(fields, order, widths, *, mesh_xy, layout='batch', order_device=
     column, in the panels' ``layout``: ``'batch'`` (whole parents per rank,
     ``P(BATCH)``) or ``'face'`` (``P(None, 'x', 'y')``).
 
-    One program per (layout, panel width, F) places one panel, and the panel
-    count is only the number of calls: the line sites change it from map to
-    map, and no program's shape follows it. ``dest[b, j]``, the packed column
-    of panel column j or F where the round does not take it (the scatter drops
-    it), inverts ``order`` per panel; a source column appears at most once in a
-    slot's table, so the scatter has one writer per column.
-
-    Batch layout: ``order_device`` is the same table on the devices
-    (``P(BATCH)``, :func:`round_operands`), and each panel's program inverts its
-    own rows of it in place from the panel's offset, carried on the device from
-    panel to panel (each program returns ``offset + width``), so neither a table
-    nor an offset crosses to the devices per panel. The face layout inverts on the host.
+    Panel widths > 8 are bucketed onto power-of-2 rungs (aligned to ``py`` in
+    face layout, matching :func:`pack_round`), so one compiled ``_pack_place``
+    executable serves every width in a rung. Face bucketing pads each ``y``-rank's
+    local tile with zero inter-rank communication and maps ``dest`` to the
+    corresponding slab column, dropping padded columns via ``dest == extent``.
     """
     import numpy as np
+    from common.device_index import device_index
     order = np.asarray(order)
     slots, extent = (int(v) for v in order.shape)
+    py = int(mesh_xy.shape['y'])
     offsets = np.concatenate(([0], np.cumsum(widths))).astype(np.int64)
     shapes = tuple((int(panels[0].shape[1]), np.dtype(panels[0].dtype).name) for panels in fields)
     key = (mesh_xy, layout, slots, extent, shapes)
@@ -539,33 +569,63 @@ def pack_panels(fields, order, widths, *, mesh_xy, layout='batch', order_device=
         if order_device is None:
             order_device = _batch_put(mesh_xy, order.astype(np.int32))
         # The panel offset is carried on the device: 0 from a compiled constant,
-        # advanced by each panel program by its (static) width, so the offsets
-        # (sum of the widths before each panel) never cross from the host.
+        # advanced by each panel program by its traced actual width, so the offsets
+        # never cross from the host while bucketed panels share one executable.
         offset = _pack_offset_zero(mesh_xy)()
     for s, width in enumerate(int(w) for w in widths):
         panels = tuple(panels[s] for panels in fields)
         if layout == 'batch':
-            accs, offset = _pack_place(*key, width)(accs, panels, order_device, offset)
+            bwidth = _pack_bucket_width(width)
+            if bwidth > width:
+                panels = tuple(
+                    p if int(p.shape[-1]) == bwidth
+                    else _pad_columns(p.sharding, p.shape, bwidth)(p)
+                    for p in panels
+                )
+            accs, offset = _pack_place(*key, bwidth)(
+                accs, panels, order_device, offset, device_index(mesh_xy, width),
+            )
             continue
-        # dest[b, j]: where column j of panel s lands in slot b's pencil, F (dropped) if nowhere.
+        bwidth = _pack_face_bucket_width(width, py)
+        # dest[b, j]: where slab column j of panel s lands in slot b's pencil, F (dropped) if nowhere.
         b, f = np.nonzero((order >= offsets[s]) & (order < offsets[s] + width))
-        dest = np.full((slots, width), extent, np.int32)
-        dest[b, order[b, f] - offsets[s]] = f
-        accs = _pack_place(*key, width)(accs, panels, dest)
+        dest = np.full((slots, bwidth), extent, np.int32)
+        j_glob = order[b, f] - offsets[s]
+        if bwidth > width:
+            w_loc, bw_loc = width // py, bwidth // py
+            panels = tuple(
+                p if int(p.shape[-1]) == bwidth
+                else _pad_face_local_cols(mesh_xy, p.ndim, bw_loc - w_loc)(p)
+                for p in panels
+            )
+            slab_col = (j_glob // w_loc) * bw_loc + (j_glob % w_loc) if py > 1 else j_glob
+        else:
+            slab_col = j_glob
+        dest[b, slab_col] = f
+        accs = _pack_place(*key, bwidth)(accs, panels, dest)
     return _pack_finish(*key)(accs)
 
 
 def _pack_bucket_width(width: int) -> int:
-    """Bucket panel width for ``_pack_round_place`` to prevent per-multiplet compile storms.
+    """Bucket panel width for ``_pack_round_place`` / ``_pack_place`` to prevent per-multiplet compile storms.
 
     Tiny unit-test widths (<= 8) stay exact; widths > 8 snap up to the next
-    power of 2 so line and imaginary panels share ONE compiled
-    ``_pack_round_place`` executable per power-of-2 rung across every round.
+    power of 2 so line and imaginary panels share ONE compiled placement
+    executable per power-of-2 rung across every round.
     """
     w = int(width)
     if w <= 8:
         return w
     return 1 << (w - 1).bit_length()
+
+
+def _pack_face_bucket_width(width: int, py: int) -> int:
+    """Power-of-2 bucket rung aligned to ``py`` for face-layout ``_pack_place``."""
+    bw = _pack_bucket_width(int(width))
+    py_i = max(1, int(py))
+    if py_i > 1 and bw % py_i != 0:
+        bw = -(-bw // py_i) * py_i
+    return bw
 
 
 def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halves, blocks, real,
@@ -737,14 +797,15 @@ def _place_rows(acc, panel, dest, extent):
     return acc.at[index.reshape(-1)].set(update, mode='drop')
 
 
-def _panel_destinations(order, offset, width, extent):
+def _panel_destinations(order, offset, width, extent, actual_width=None):
     """``dest[b, j]`` of one panel on one rank's slots, from its rows of the round's ``order``:
-    the packed column f with ``order[b, f] == offset + j``, else ``extent`` (dropped).
-    The table names each source column at most once per slot, so one writer per entry."""
+    the packed column f with ``order[b, f] == offset + j`` for ``0 <= j < actual_width``,
+    else ``extent`` (dropped). The table names each source column at most once per slot."""
     import jax.numpy as jnp
     b, f = order.shape
     j = order - offset
-    taken = (j >= 0) & (j < width)
+    limit = width if actual_width is None else actual_width
+    taken = (j >= 0) & (j < limit)
     rows = jnp.broadcast_to(jnp.arange(b, dtype=jnp.int32)[:, None], (b, f))
     cols = jnp.where(taken, j, width).astype(jnp.int32)
     column = jnp.broadcast_to(jnp.arange(f, dtype=jnp.int32)[None, :], (b, f))
@@ -807,11 +868,11 @@ def _pack_place(mesh_xy, layout, slots, extent, shapes, width):
     from jax import shard_map
     py = int(mesh_xy.shape['y'])
     if layout == 'batch':
-        def body(accs, panels, order, offset):
-            dest = _panel_destinations(order, offset, width, extent)
+        def body(accs, panels, order, offset, actual_width):
+            dest = _panel_destinations(order, offset, width, extent, actual_width)
             return (tuple(_place_rows(a, p, dest, extent) for a, p in zip(accs, panels)),
-                    offset + jnp.asarray(width, offset.dtype))
-        specs = ((P(BATCH),) * len(shapes), (P(BATCH),) * len(shapes), P(BATCH), P())
+                    offset + actual_width.astype(offset.dtype))
+        specs = ((P(BATCH),) * len(shapes), (P(BATCH),) * len(shapes), P(BATCH), P(), P())
         out = ((P(BATCH),) * len(shapes), P())
     else:
         def body(accs, panels, dest):
@@ -978,7 +1039,6 @@ def precompile_reduce_round_ahead(
     blocks = int(tables["blocks"])
     F = extent * halves
     side = int(tables["active"].shape[-1])
-    column_extent = tables["column_extent"]
     widths_i = [int(w) for w in widths]
     shapes = ((n, "complex128"),) * 3
     key = (mesh_xy, "batch", slots, F, shapes)
@@ -1036,9 +1096,9 @@ def precompile_reduce_round_ahead(
 
 def precompile_round_checks_ahead(
     model, signed, qi, *, n_held: int, mesh_xy, native_eigh,
-    ordered: bool, all_live: bool = False,
+    ordered: bool, all_live: bool = False, lean_checks: bool = False,
 ):
-    """Overlap ``round_checks`` XLA compile with Coulomb + held/moment HDF5 reads."""
+    """Overlap ``round_checks`` (or lean ``round_passivity``) XLA compile with Coulomb + HDF5 reads."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -1047,11 +1107,20 @@ def precompile_round_checks_ahead(
     S = jax.ShapeDtypeStruct
     bsh = NamedSharding(mesh_xy, P(BATCH))
     rep = NamedSharding(mesh_xy, P())
-    prog = round_checks(mesh_xy, native_eigh, bool(ordered), bool(all_live))
     check_model = signed if (ordered and signed) else model
     model_abs = jax.tree.map(lambda a: S(a.shape, a.dtype, sharding=a.sharding), check_model)
-    signed_abs = jax.tree.map(lambda a: S(a.shape, a.dtype, sharding=a.sharding), signed)
     mat_abs = S((slots, n, n), jnp.complex128, sharding=bsh)
+    if lean_checks:
+        prog = round_passivity(mesh_xy, bool(ordered), bool(all_live))
+        return _local_compile_ahead_once(
+            prog,
+            S((slots,), jnp.bool_, sharding=bsh),
+            model_abs,
+            mat_abs,
+            S((), jnp.float64, sharding=rep),
+        )
+    prog = round_checks(mesh_xy, native_eigh, bool(ordered), bool(all_live))
+    signed_abs = jax.tree.map(lambda a: S(a.shape, a.dtype, sharding=a.sharding), signed)
     held_abs = S((slots, int(n_held), n, n), jnp.complex128, sharding=bsh)
     qi_abs = S(qi.shape, qi.dtype, sharding=qi.sharding)
     return _local_compile_ahead_once(
@@ -1266,15 +1335,175 @@ def book_check_eighs(eigh_plan, n, executable=None):
         ranks=ranks,         label="passivity eigh stacks"), stage="spole.passivity_held")
 
 
-def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_directions, *, real, nodes, eta_ry,
-                mesh_xy, eigh_plan, ordered, room=None, admit_local=None, all_live=False,
-                held_omitted: bool = False, room_bytes: int | None = None, stage_plan=None):
-    """Run ``round_checks`` through the plan matching the arrays' layout.
+@lru_cache(maxsize=64)
+def _batch_exact_passivity_fallback_kernel(mesh_xy, native_eigh, ordered: bool):
+    """Lazily-compiled rank-local exact dense ``eigh`` fallback for uncertified batch slots.
 
-    A face round given ``room`` (or a stage-entry ``stage_plan``/``room_bytes``
-    snapshot) decides its eighs once outside the per-slot loop against the room
-    beside ``face_check_bytes`` (a proposal); the program compiled for the
-    parent is what is booked (:func:`book_check_eighs`) and runs."""
+    Never compiled or traced during normal runs where matrix-free Lanczos certifies
+    all slots; invoked eagerly from :func:`check_round` only for slots whose
+    ``passivity_uncertified`` flag is True.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from distrib_la import eigh_local
+    from gw.tangential_gates import _exact_passivity_fallback
+    from gw.tangential_recipe import (
+        shared_real_pole_gates_ordered_v1,
+        shared_real_pole_gates_v1_r3b,
+    )
+
+    gates = shared_real_pole_gates_ordered_v1 if ordered else shared_real_pole_gates_v1_r3b
+    eigh_fn = native_eigh if native_eigh is not None else (lambda m, cut=None: eigh_local(m))
+    batch, rep = P(BATCH), P()
+
+    def _one(fac, param, act, inv, eta):
+        if ordered:
+            denom = 1.0 + (eta * param) ** 2
+            w = jnp.where(act, 1.0 / jnp.where(act, denom, 1.0), 0.0)
+            cw = jnp.where(act, 1.0 / jnp.where(act, 1.0 - 1j * eta * param, 1.0), 0.0)
+        else:
+            denom = param + eta ** 2
+            w = jnp.where(act, 1.0 / jnp.where(act & (denom > 0.0), denom, 1.0), 0.0)
+            cw = None
+        return _exact_passivity_fallback(
+            fac, w, inv, gates=gates, matmul=_mm, eigh=eigh_fn,
+            xy_mesh=None, complex_weight=cw,
+        )
+
+    def _run_slot(m_flag, fac_1, param_1, act_1, inv_1, eta):
+        def _do(args):
+            return _one(*args, eta)
+
+        def _skip(_args):
+            return {
+                "passivity": jnp.zeros((1,), dtype=jnp.bool_),
+                "passivity_min": jnp.zeros((1,), dtype=jnp.float64),
+                "passivity_max": jnp.zeros((1,), dtype=jnp.float64),
+                "passivity_antihermitian_relative": jnp.zeros((1,), dtype=jnp.float64),
+            }
+
+        return jax.lax.cond(m_flag, _do, _skip, (fac_1, param_1, act_1, inv_1))
+
+    def _body(mask, check_model, inv, eta):
+        fac, param, act = check_model
+        local = int(inv.shape[0])
+        if local == 1:
+            return _run_slot(mask[0], fac, param, act, inv, eta)
+        split = lambda a: a.reshape((local, 1) + a.shape[1:])
+
+        def _step(item):
+            m_i, f_i, p_i, a_i, v_i = item
+            return _run_slot(m_i, f_i, p_i, a_i, v_i, eta)
+
+        rows = jax.lax.map(_step, (mask, split(fac), split(param), split(act), split(inv)))
+        return jax.tree.map(lambda a: a.reshape((local * a.shape[1],) + a.shape[2:]), rows)
+
+    mapped = shard_map(
+        _body, mesh=mesh_xy, in_specs=(batch, batch, batch, rep),
+        out_specs=batch, check_vma=False,
+    )
+    replicated = NamedSharding(mesh_xy, rep)
+
+    def run_fallback(*args):
+        return _gather(replicated, mapped(*args))
+
+    return jax.jit(run_fallback)
+
+
+def _resolve_uncertified_passivity_host(
+    passive: dict, check_model, inverse_coulomb_sqrt, *,
+    real: int, eta_ry: float, mesh_xy, eigh_plan, ordered: bool,
+    is_face_layout: bool,
+) -> dict:
+    """Resolve any Lanczos-uncertified live passivity slots eagerly on host via exact ``eigh``.
+
+    Strips ``passivity_uncertified`` so downstream receipts and callers always see the
+    canonical 4-key passivity dictionary. On healthy models where Lanczos certifies all
+    slots, returns immediately with zero fallback compilation or execution.
+    """
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    out = {k: np.array(v, copy=True) for k, v in passive.items() if k != "passivity_uncertified"}
+    raw_uncert = passive.get("passivity_uncertified")
+    if raw_uncert is None:
+        return out
+    uncert = np.array(np.asarray(raw_uncert, dtype=bool), copy=True)
+    uncert[int(real):] = False
+    if not bool(np.any(uncert)):
+        return out
+
+    from gw.tangential_recipe import (
+        shared_real_pole_gates_ordered_v1,
+        shared_real_pole_gates_v1_r3b,
+    )
+    gates = shared_real_pole_gates_ordered_v1 if ordered else shared_real_pole_gates_v1_r3b
+    if is_face_layout:
+        from gw.tangential_execution import face_matmul
+        from gw.tangential_gates import _exact_passivity_fallback
+
+        mm_f = face_matmul(mesh_xy)
+        eigh_f = None if eigh_plan is None else eigh_plan.batched
+        eta_val = np.float64(eta_ry)
+        for slot in range(int(real)):
+            if not bool(uncert[slot]):
+                continue
+            pick = partial(_leading_row, slot=slot)
+            fac_s, param_s, act_s = jax.tree.map(pick, check_model)
+            inv_s = pick(inverse_coulomb_sqrt)
+            if ordered:
+                denom = 1.0 + (eta_val * param_s) ** 2
+                w_s = jnp.where(act_s, 1.0 / jnp.where(act_s, denom, 1.0), 0.0)
+                cw_s = jnp.where(act_s, 1.0 / jnp.where(act_s, 1.0 - 1j * eta_val * param_s, 1.0), 0.0)
+            else:
+                denom = param_s + eta_val ** 2
+                w_s = jnp.where(act_s, 1.0 / jnp.where(act_s & (denom > 0.0), denom, 1.0), 0.0)
+                cw_s = None
+            exact = _exact_passivity_fallback(
+                fac_s, w_s, inv_s, gates=gates, matmul=mm_f, eigh=eigh_f,
+                xy_mesh=mesh_xy, complex_weight=cw_s,
+            )
+            for k in out:
+                out[k][slot] = np.asarray(jax.device_get(exact[k]))[0]
+        return out
+
+    from common.collectives import device_put_process_local, device_put_process_local_cached
+
+    native_eigh = (
+        eigh_plan.native_fn
+        if (eigh_plan is not None and getattr(eigh_plan, "is_native", False))
+        else None
+    )
+    mask_dev = device_put_process_local(uncert.astype(np.bool_), NamedSharding(mesh_xy, P(BATCH)))
+    eta_dev = device_put_process_local_cached(np.float64(eta_ry), NamedSharding(mesh_xy, P()))
+    exact_all = host_tree(
+        _batch_exact_passivity_fallback_kernel(mesh_xy, native_eigh, bool(ordered))(
+            mask_dev, check_model, inverse_coulomb_sqrt, eta_dev,
+        )
+    )
+    for k in out:
+        out[k] = np.where(uncert, exact_all[k], out[k])
+    return out
+
+
+def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_directions, *, real, nodes, eta_ry,
+                mesh_xy, eigh_plan=None, ordered, room=None, admit_local=None, all_live=False,
+                held_omitted: bool = False, room_bytes: int | None = None, stage_plan=None,
+                lean_checks: bool = False):
+    """Run ``round_checks`` (or lean matrix-free Lanczos passivity) matching the arrays' layout.
+
+    When ``lean_checks=True`` (standard production GW with omitted held samples),
+    runs ONLY the matrix-free Lanczos spectral-norm passivity certificate — zero
+    ``n x n`` eigensolve, zero held-frequency GEMMs, and zero full-moment GEMMs.
+    Even with ``lean_checks=False``, passivity uses matrix-free Lanczos so no
+    ``n x n`` distributed eigensolve is ever traced into the check program; any
+    rare uncertified slot (e.g. clustered passive metal near ``lambda_max = 1``)
+    is resolved eagerly on host via exact ``eigh`` only for that slot.
+    """
     import jax
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -1284,18 +1513,52 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
     # substituting ``signed`` keeps the check program's input signature fixed at ``2 * carrier``
     # even when the pencil side grows across rounds.
     check_model = signed if (ordered and signed) else model
+    replicated = NamedSharding(mesh_xy, P())
+    if lean_checks:
+        from common.collectives import device_put_process_local_cached
+        eta = device_put_process_local_cached(np.float64(eta_ry), replicated)
+        if is_face(check_model[0]):
+            from gw.tangential_execution import face_passivity_program
+            prog = face_passivity_program(mesh_xy, bool(ordered))
+            rows = []
+            for slot in range(int(real)):
+                pick = partial(_leading_row, slot=slot)
+                out = prog(jax.tree.map(pick, check_model), pick(inverse_coulomb_sqrt), eta)
+                rows.append(jax.tree.map(np.asarray, out))
+            passive = jax.tree.map(lambda *v: np.concatenate(v, axis=0), *rows)
+            passive = _resolve_uncertified_passivity_host(
+                passive, check_model, inverse_coulomb_sqrt,
+                real=real, eta_ry=eta_ry, mesh_xy=mesh_xy,
+                eigh_plan=eigh_plan, ordered=bool(ordered), is_face_layout=True,
+            )
+        else:
+            prog = round_passivity(mesh_xy, bool(ordered), bool(all_live))
+            live = _live_mask(mesh_xy, int(check_model[0].shape[0]), int(real))
+            args = (live, check_model, inverse_coulomb_sqrt, eta)
+            if admit_local is not None:
+                from gw.tangential_execution import compiled_for
+                prog = compiled_for(prog, args)
+                admit_local(prog)
+            passive = host_tree(prog(*args))
+            passive = _resolve_uncertified_passivity_host(
+                passive, check_model, inverse_coulomb_sqrt,
+                real=real, eta_ry=eta_ry, mesh_xy=mesh_xy,
+                eigh_plan=eigh_plan, ordered=bool(ordered), is_face_layout=False,
+            )
+        return passive, np.full((int(real), 2, 0), np.nan, dtype=np.float64), {}, {}
+
     if is_face(check_model[0]):
         # A face round holds ``real`` physical parents in its leading slots;
         # the gate equations are per parent, so each is checked on its own
         # leading row (no data moves) and the replicated rows are stacked.
         from gw.tangential_execution import (face_check_bytes, face_compiled, face_eigh,
                                               face_round_check_program, plan_room)
-        if eigh_plan.n not in (None, int(check_model[0].shape[-2])):
+        if eigh_plan is not None and eigh_plan.n not in (None, int(check_model[0].shape[-2])):
             raise ValueError('whole-mesh tangential checks need the n x n eigh plan')
         program = lambda plan: face_round_check_program(
             mesh_xy, bool(ordered), plan, plan_room(plan), held_omitted=bool(held_omitted))
         n, rows = int(check_model[0].shape[-2]), []
-        if int(real) > 0:
+        if int(real) > 0 and eigh_plan is not None:
             check_price = int(face_check_bytes(mesh_xy, n, int(check_model[0].shape[-1])))
             if stage_plan is not None or room_bytes is not None:
                 from common.stage_plan import resolve_room
@@ -1309,23 +1572,33 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
             elif callable(room):
                 # The same deck eigh request as the round's own face plan, hoisted out of the slot loop.
                 eigh_plan, room = face_eigh(mesh_xy, n, room=room(check_price), backend=eigh_plan.requested), None
+        plan_budget = None if eigh_plan is None else eigh_plan.budget_bytes
         for slot in range(int(real)):
             pick = partial(_leading_row, slot=slot)
             args = (jax.tree.map(pick, check_model), jax.tree.map(pick, signed),
                     pick(inverse_coulomb_sqrt), *(pick(h) for h in held),
                     np.asarray(nodes, np.complex128), np.float64(eta_ry),
                     *(pick(m) for m in moments), pick(infinity_directions))
-            executable, run = face_compiled(("check", mesh_xy, bool(ordered), bool(held_omitted), eigh_plan), eigh_plan.budget_bytes,
+            executable, run = face_compiled(("check", mesh_xy, bool(ordered), bool(held_omitted), eigh_plan), plan_budget,
                                             lambda _, plan=eigh_plan: program(plan), args)
-            book_check_eighs(eigh_plan, n, executable)
             rows.append(jax.tree.map(np.asarray, run(*args)))
-        return jax.tree.map(lambda *v: np.concatenate(v, axis=0), *rows)
+        passive, held_err, rec, defects = jax.tree.map(lambda *v: np.concatenate(v, axis=0), *rows)
+        passive = _resolve_uncertified_passivity_host(
+            passive, check_model, inverse_coulomb_sqrt,
+            real=real, eta_ry=eta_ry, mesh_xy=mesh_xy,
+            eigh_plan=eigh_plan, ordered=bool(ordered), is_face_layout=True,
+        )
+        return passive, held_err, rec, defects
 
-    replicated = NamedSharding(mesh_xy, P())
     # Batch-layout equations run inside shard_map and therefore require the
     # plan's public trace-safe native callable. Face arrays were dispatched
     # above and use the plan's eager ``batched`` surface in their own program.
-    program = round_checks(mesh_xy, eigh_plan.native_fn, bool(ordered), bool(all_live),
+    native_eigh = (
+        eigh_plan.native_fn
+        if (eigh_plan is not None and getattr(eigh_plan, "is_native", False))
+        else None
+    )
+    program = round_checks(mesh_xy, native_eigh, bool(ordered), bool(all_live),
                            held_omitted=bool(held_omitted))
     from common.collectives import device_put_process_local_cached
     from gw.tangential_directions import device_points
@@ -1338,28 +1611,40 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
         from gw.tangential_execution import compiled_for
         program = compiled_for(program, args)
         admit_local(program)
-    return host_tree(program(*args))
+    passive, held_err, rec, defects = host_tree(program(*args))
+    passive = _resolve_uncertified_passivity_host(
+        passive, check_model, inverse_coulomb_sqrt,
+        real=real, eta_ry=eta_ry, mesh_xy=mesh_xy,
+        eigh_plan=eigh_plan, ordered=bool(ordered), is_face_layout=False,
+    )
+    return passive, held_err, rec, defects
 
 
-@lru_cache(maxsize=None)
-def _store_pole_rows_kernel(mesh_xy, blocks, width: int):
+@lru_cache(maxsize=64)
+def _store_pole_rows_kernel(mesh_xy, n_blocks: int, width: int):
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
     w = int(width)
-    blks = tuple((int(r), int(k)) for r, k in blocks)
+    del n_blocks
 
-    def join_pole_rows(permutation, poles, active):
+    def join_pole_rows(full_perm, keep_cols, poles, active):
         # A local reciprocal factor can be narrower than its mesh-aligned
-        # writer block. Pad from the actual pole row, as face_rows does for b.
-        rows = [p[:r, :k] for p, (r, k) in zip(poles, blks)]
+        # writer block. Resize each block to ``w`` with inert 1.0 padding, gather
+        # selected rows via ``full_perm``, and mask columns >= ``keep_cols`` to 1.0
+        # so per-round (r, k) shifts never recompile this kernel.
         rows = [
-            row if row.shape[-1] == w
-            else jnp.pad(row, ((0, 0), (0, w - row.shape[-1])), constant_values=1.0)
-            for row in rows
+            p[:, :w] if p.shape[-1] >= w
+            else jnp.pad(p, ((0, 0), (0, w - p.shape[-1])), constant_values=1.0)
+            for p in poles
         ]
-        counts = [a[:r].sum(axis=-1, dtype=jnp.int64) for a, (r, _) in zip(active, blks)]
-        return jnp.concatenate(rows)[permutation], jnp.concatenate(counts)[permutation]
+        gathered = jnp.concatenate(rows, axis=0)[full_perm]
+        mask = jnp.arange(w, dtype=jnp.int32)[None, :] < keep_cols[:, None]
+        gathered = jnp.where(mask, gathered, jnp.asarray(1.0, dtype=gathered.dtype))
+        counts = jnp.concatenate(
+            [a.sum(axis=-1, dtype=jnp.int64) for a in active], axis=0
+        )[full_perm]
+        return gathered, counts
     rep = NamedSharding(mesh_xy, P())
     return jax.jit(join_pole_rows, out_shardings=(rep, rep))
 
@@ -1369,20 +1654,39 @@ def store_pole_rows(mesh_xy, blocks, width, order):
     device from each round's sorted pole rows and active flags: round i keeps
     ``blocks[i] = (real, keep)`` rows and columns, padded to ``width`` with 1.0 (the store's
     inert pole), its counts the active flags summed per row, then the parents are put in
-    canonical ``order`` (a dynamic traced permutation so every ordering of the same length
-    shares ONE compiled executable): the host join of the same rows and the host
-    ``active.sum(axis=-1)``, value for value."""
+    canonical ``order`` (a dynamic traced permutation + traced keep mask so every ordering
+    and per-round ``(real, keep)`` table of the same block count and width shares ONE
+    compiled executable): the host join of the same rows and the host ``active.sum(axis=-1)``,
+    value for value."""
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
     from common.collectives import device_put_process_local_cached
 
     blks = tuple((int(r), int(k)) for r, k in blocks)
-    kernel = _store_pole_rows_kernel(mesh_xy, blks, int(width))
+    kernel = _store_pole_rows_kernel(mesh_xy, len(blks), int(width))
     perm_np = np.asarray(tuple(int(i) for i in order), dtype=np.int32)
     rep = NamedSharding(mesh_xy, P())
 
     def _join(poles, active):
-        return kernel(device_put_process_local_cached(perm_np, rep), poles, active)
+        row_to_full = []
+        row_to_keep = []
+        full_off = 0
+        for p, (r_i, k_i) in zip(poles, blks):
+            n_p = int(p.shape[0])
+            eff_r = min(max(0, r_i), n_p)
+            if eff_r > 0:
+                row_to_full.append(np.arange(full_off, full_off + eff_r, dtype=np.int32))
+                row_to_keep.append(np.full(eff_r, max(0, k_i), dtype=np.int32))
+            full_off += n_p
+        map_full = np.concatenate(row_to_full) if row_to_full else np.empty(0, dtype=np.int32)
+        map_keep = np.concatenate(row_to_keep) if row_to_keep else np.empty(0, dtype=np.int32)
+        full_perm = np.ascontiguousarray(map_full[perm_np], dtype=np.int32)
+        keep_cols = np.ascontiguousarray(map_keep[perm_np], dtype=np.int32)
+        return kernel(
+            device_put_process_local_cached(full_perm, rep),
+            device_put_process_local_cached(keep_cols, rep),
+            poles, active,
+        )
     return _join
 
 
@@ -1411,8 +1715,9 @@ def _leading_row_program(sharding):
 
 
 def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
-                           *, matmul, eigh, gates, ordered, return_samples=False,
-                           held_omitted: bool = False):
+                           *, matmul, eigh=None, gates, ordered, return_samples=False,
+                           held_omitted: bool = False, mesh=None,
+                           include_uncertified: bool = False):
     """Shared gate equations; optionally return the samples already evaluated.
 
     The default four-result API is unchanged. Scalar-head support selection
@@ -1426,11 +1731,16 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
                                       tangential_reciprocity,
                                       signed_tangential_passivity)
 
+    # Face programs pass ``mesh`` (or a bound Plan.batched carrying the 2D mesh);
+    # local batch checks pass a plain rank-local function inside shard_map (mesh is None).
+    face_mesh = mesh if mesh is not None else getattr(getattr(eigh, "__self__", None), "mesh", None)
+
     factor, poles, active = model
     if ordered:
         factor, mu, kept = signed
         passive = signed_tangential_passivity(
-            signed, inverse, eta_ry=eta, matmul=matmul, eigh=eigh, gates=gates)
+            signed, inverse, eta_ry=eta, matmul=matmul, eigh=eigh,
+            gates=gates, mesh=face_mesh, include_uncertified=include_uncertified)
         node = z[:, None]
         weights = jnp.where(kept, 1 / (node * mu - 1), 0)
         slopes = jnp.where(kept, -mu / (node * mu - 1) ** 2 / (2 * node), 0)
@@ -1438,14 +1748,11 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
         moment_model = (factor * scale[:, None, :], scale ** 2, kept)
     else:
         passive = tangential_passivity(
-            model, inverse, eta_ry=eta, matmul=matmul, eigh=eigh, gates=gates)
+            model, inverse, eta_ry=eta, matmul=matmul, eigh=eigh,
+            gates=gates, mesh=face_mesh, include_uncertified=include_uncertified)
         weights = jnp.where(active, 1 / ((z ** 2)[:, None] - poles), 0)
         slopes = -weights ** 2
         moment_model = model
-
-    # Face programs pass a bound Plan.batched carrying the 2D mesh; local batch
-    # checks pass a plain rank-local function inside shard_map (mesh is None).
-    face_mesh = getattr(getattr(eigh, "__self__", None), "mesh", None)
 
     n_held = int(weights.shape[0])
     coeffs = jnp.concatenate((weights, slopes), axis=0)
@@ -1483,6 +1790,46 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
 
 
 @lru_cache(maxsize=None)
+def round_passivity(mesh_xy, ordered, all_live=False):
+    """Lean rank-local matrix-free Lanczos passivity check (zero ``eigh``, zero held/moment GEMMs)."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from jax import shard_map
+    from gw.tangential_gates import signed_tangential_passivity, tangential_passivity
+    from gw.tangential_recipe import shared_real_pole_gates_ordered_v1, shared_real_pole_gates_v1_r3b
+
+    gates = shared_real_pole_gates_ordered_v1 if ordered else shared_real_pole_gates_v1_r3b
+    batch, rep = P(BATCH), P()
+
+    def _one(check_model, inverse, eta):
+        if ordered:
+            return signed_tangential_passivity(
+                check_model, inverse, eta_ry=eta, gates=gates, mesh=None,
+                include_uncertified=True)
+        return tangential_passivity(
+            check_model, inverse, eta_ry=eta, gates=gates, mesh=None,
+            include_uncertified=True)
+
+    def body(live, check_model, inverse, eta):
+        args = (check_model, inverse, eta)
+        if all_live:
+            return _one(*args)
+
+        def skip(a):
+            return jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), jax.eval_shape(_one, *a))
+        return jax.lax.cond(live[0], lambda a: _one(*a), skip, args)
+
+    mapped = shard_map(body, mesh=mesh_xy, in_specs=(batch, batch, batch, rep),
+                       out_specs=batch, check_vma=False)
+    replicated = NamedSharding(mesh_xy, rep)
+
+    def run_passivity(*args):
+        return _gather(replicated, mapped(*args))
+    return jax.jit(run_passivity)
+
+
+@lru_cache(maxsize=None)
 def round_checks(mesh_xy, native_eigh, ordered, all_live=False, held_omitted=False):
     """Passivity, held W and dW/ds, and moment defects of a round's models, each parent on its own rank.
 
@@ -1510,7 +1857,7 @@ def round_checks(mesh_xy, native_eigh, ordered, all_live=False, held_omitted=Fal
         return _round_check_equations(
             model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
             matmul=_mm, eigh=native_eigh, gates=gates, ordered=ordered,
-            held_omitted=bool(held_omitted))
+            held_omitted=bool(held_omitted), include_uncertified=True)
 
     def parents(model, signed, inverse, wc, dw, z, eta, m1, m3, qi):
         """The check of a rank's local parents: the equations are written for one parent (its

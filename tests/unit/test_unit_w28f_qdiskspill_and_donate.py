@@ -899,16 +899,16 @@ def test_w28f_audit_p0_1_qdiskspill_deferred_err_agree_and_from_full_noread(tmp_
         with pytest.raises(RuntimeError, match="simulated strip pread failure"):
             sp.check_errors(agree=True, stage="q_disk_spill.stream_h2d")
 
-        # P0-1b: reset_for_reuse must pass agree=True to flush().
+        # P0-1b: reset_for_reuse must run exactly ONE agreed error check (delegated to scratch.reset).
         seen_agree: list[bool] = []
         sp._worker_err = None
-        orig_flush = sp.flush
+        orig_agree = sp._scratch.agree_io
 
-        def _spy_flush(*, agree=False):
-            seen_agree.append(bool(agree))
-            return orig_flush(agree=agree)
+        def _spy_agree(*a, **kw):
+            seen_agree.append(True)
+            return orig_agree(*a, **kw)
 
-        monkeypatch.setattr(sp, "flush", _spy_flush)
+        monkeypatch.setattr(sp._scratch, "agree_io", _spy_agree)
         sp.reset_for_reuse((2, 8, 8), np.complex128, sh)
         assert seen_agree == [True]
         _ = sic  # verify module import clean

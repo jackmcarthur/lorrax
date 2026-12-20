@@ -1830,6 +1830,8 @@ def compute_cohsex_sigma(
     upstream in ``ppm_sigma`` and is only collapsed into a replicated
     Σ_xc^QSGW after the energy-domain contraction.
     """
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     kgrid = meta.kgrid
     nk_tot = int(meta.nk_tot)
     sigma_sx_k, sigma_coh_k = _make_cohsex_kernels(
@@ -1957,6 +1959,8 @@ def compute_sigma_x(
         contribution in Ry.  Overrides ``static_head_terms.sigma_x_diag`` when
         provided.
     """
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     nb_target = int(wfns.slices.nb_sigma) if nb_out is None else int(nb_out)
     fkw = _face_kwargs(wfns)
     if nb_out is not None:

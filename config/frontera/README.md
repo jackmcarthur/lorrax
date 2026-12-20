@@ -8,26 +8,23 @@ previous behaviour):
 * `src/ffi/cpp/CMakeLists.txt` (CUDA leg) — `option(LORRAX_FFI_HAVE_CAL ON)`,
   `option(LORRAX_FFI_HAVE_PHDF5 ON)`.
 * `src/ffi/cpp/cusolvermp/{ctx.h,context.cc}` — `#if LORRAX_FFI_HAVE_CAL`
-  around the CAL comm path (cuSOLVERMp ≥ 0.7 is NCCL-native).
+  around the legacy CAL comm path (supported cuSOLVERMp ≥ 0.9.1 is NCCL-native).
 * `src/ffi/cpp/phdf5/api.cc` — the phdf5 lifecycle entry points, compiled
   only under `LORRAX_FFI_HAVE_PHDF5`.
 * `src/ffi/common/ffi_loader.py` — skips FFI handler / lifecycle symbols a
   partial build doesn't export.
 
-Originally staged on the `frontera-ffi` branch; long since merged — the
-Frontera FFI stack (CUDA + host ScaLAPACK + phdf5) is mainline and
-production-certified (2026-07 campaign, scorecard AM-AU).
+Frontera's host FFI stack (ScaLAPACK + phdf5) is mainline.
 
 ## Why Frontera is different
 
 | | Perlmutter (upstream) | Frontera |
 |---|---|---|
-| Container runtime | Shifter | **apptainer** (`tacc-apptainer`, compute nodes only) |
-| Base image | `nvcr.io/nvidia/jax` | `python:3.12-bookworm` + `uv`-built venv |
+| Runtime environment | Bare host (CUDA 13 + `uv`-built venv) | **apptainer** (`tacc-apptainer`, compute nodes only) + `python:3.12-bookworm` + `uv`-built venv |
 | OS glibc | 2.31+ | **2.17** (CentOS 7) → JAX must run in-container |
-| GPU | A100, NVLink | **RTX 5000** (Turing sm_75, 16 GB, **no NVLink**, PCIe P2P intra-socket only) |
-| Driver | current | **535.113.01** (CUDA 12.2) → **CUDA 12**, not 13 |
-| cuSOLVERMp source | NVHPC SDK (+ CAL) | **pip** `nvidia-cusolvermp-cu12` 0.9.1 with cuBLASMp 0.10.0 (**NCCL-native, no CAL**) |
+| GPU | A100, NVLink | **RTX 5000** (Turing sm_75, 16 GB, **no NVLink**, PCIe P2P intra-socket only; unsupported) |
+| Driver | CUDA 13 | **535.113.01** (CUDA 12.2) |
+| cuSOLVERMp source | **pip** `nvidia-cusolvermp-cu13` ≥ 0.9.1 with cuBLASMp (**NCCL-native, no CAL**) | not built (CPU leg only on Frontera) |
 | MPI | Cray MPICH | Intel MPI / MVAPICH2-X (host, hybrid-mounted); `module load phdf5` |
 
 ## GPUs: not a target
@@ -69,7 +66,7 @@ The whole certified block, executable: `templates/gw_dev.sbatch`.
 
 A first run on a fresh node reads the 5.6 GB venv off Lustre through the
 container, one mmap page fault at a time. Measured on fresh Frontera compute
-nodes (job 7882055), `gw.kin_ion_io` needed **44–88 s** to resolve its import
+nodes, `gw.kin_ion_io` needed **44–88 s** to resolve its import
 graph — of which **34–73 s was `jax.devices()` alone**, dlopening a CUDA stack
 a CPU run cannot use. Two changes take that to **4.6 s**:
 
@@ -103,33 +100,29 @@ Nothing here is a patched dependency: every file is a byte-for-byte copy of
 what uv installed, and the GPU venv is untouched. Owner of the cold-start
 contract and its numbers: [`docs/environment/machines/frontera.md` §3](../../docs/environment/machines/frontera.md#3-cold-start).
 
-## Built since (formerly "Deferred" — updated 2026-07-28)
+## Built host FFI components
 
-* **phdf5** — sharded slab I/O is BUILT and is a production write path
-  (`slab_io` router: `PHDF5_FFI` → `phdf5_host` → allgather).
-  `build_ffi_host.sh` (this dir) builds it with
-  `-DLORRAX_FFI_HAVE_PHDF5=ON` against the host Intel MPI hybrid-mounted
-  into the container; `mpi_transport_env.sh` supplies the transport (PMI2
-  lib, `FI_PROVIDER_PATH`, the `LORRAX_MPI_PROVIDER` dial, UCX
-  setdefaults — now unconditional).
+* **phdf5** — sharded slab I/O (`file_io.slab_io.SlabIO`) uses the collective
+  PHDF5 FFI backend (`_FfiBackend`, plus async POSIX contiguous tiers and
+  `_SerialBackend` for emulated single-process meshes). `build_ffi_host.sh`
+  (this dir) builds it with `-DLORRAX_FFI_HAVE_PHDF5=ON` against the host
+  Intel MPI hybrid-mounted into the container; `mpi_transport_env.sh` supplies
+  the transport (PMI2 lib, `FI_PROVIDER_PATH`, the `LORRAX_MPI_PROVIDER` dial,
+  UCX setdefaults — unconditional).
 * **ScaLAPACK** — built by `build_ffi_host.sh` (`LORRAX_HOST_SCALAPACK=1`) into
-  `liblorrax_ffi_host.so`; ScaLAPACK `pzheevd`
-  (`ScalapackEighHostFfi`) is the permanent CPU distributed eigh behind
-  the `ffi/linalg` facade.
-* Still open: cross-node **GPU** phdf5 bring-up on the rtx mlx4 fabric
-  (HANDOFF_2026-07-28 open ledger).
+  `liblorrax_ffi_host.so`; ScaLAPACK `pzheevd` is the permanent CPU distributed
+  `eigh` reached through the `distrib_la` service.
 
-## Transport — do NOT seed `FI_PROVIDER` (post-AU doctrine)
+## Transport — do NOT seed `FI_PROVIDER`
 
 On Frontera CLX leave `FI_PROVIDER` **unset** (`LORRAX_MPI_PROVIDER=auto`,
 the `mpi_transport_env.sh` default): Intel MPI then auto-selects the native `mlx`
 (UCX/RDMA) provider — measured 1.07 µs / 11.4 GB/s vs the old
-`FI_PROVIDER=tcp` seed's 10.9 µs / 2.15 GB/s, which was the root cause of
-the 30-minute pzheevd era (n=2448 P=144: ~12 s/q under tcp vs
-0.5–0.9 s/q under mlx; scorecard AP, seed deleted by AU).
-`LORRAX_MPI_PROVIDER=tcp` remains ONLY as the rtx/mlx4 (ConnectX-3)
-escape hatch.  Trust the `I_MPI_DEBUG≥4` `libfabric provider:` banner,
-never `fi_info` (it false-negatives on mlx).
+`FI_PROVIDER=tcp` seed's 10.9 µs / 2.15 GB/s (`pzheevd` at n=2448, P=144:
+~12 s/q under tcp vs 0.5–0.9 s/q under mlx).
+`LORRAX_MPI_PROVIDER=tcp` remains ONLY as the ConnectX-3 escape hatch. Trust
+the `I_MPI_DEBUG≥4` `libfabric provider:` banner, never `fi_info` (it
+false-negatives on mlx).
 
 ## What is in this directory (2026-07-31 inventory)
 

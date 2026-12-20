@@ -177,6 +177,32 @@ def _finish_brackets(finish, accs, n_live, live_idx, n_br, n_parent, nb_sig, mes
         jnp.minimum(n_live, jnp.int32(2)), (_zero_live, _one_live, _many_live), accs)
 
 
+#: Thresholds above which hoisting standalone Mode-9 W-IFFT across brackets
+#: beats the ~12 s cold NVRTC tax of compiling a second Mode-7 + Mode-9 cubin.
+_SHARE_W_FFT_MIN_NK = 256
+_SHARE_W_FFT_MIN_BR = 3
+
+
+def _should_share_w_fft(
+    nk: int,
+    n_br: int,
+    *,
+    static: bool = False,
+) -> bool:
+    """True iff hoisting Mode-9 W-IFFT across brackets beats the ~12 s cold NVRTC tax.
+
+    Pure in ``(nk, n_br, static)`` so every planner (``choose_sigma_3axis_plan``,
+    ``choose_sigma_subtile_plan``, ``sigma_row_plan``) and runtime
+    ``_sigma_subtile_kernel`` make the exact same decision; when ``True``, the
+    planners explicitly budget ``+16 * nk * nu`` per row for ``W_R``.
+    """
+    return (
+        not bool(static)
+        and int(n_br) >= _SHARE_W_FFT_MIN_BR
+        and int(nk) >= _SHARE_W_FFT_MIN_NK
+    )
+
+
 def _sigma_row_bytes(*, nk, n_parent, n_w, nb, nb_sig, ns, nu, partner, static, fused_w=False):
     """One local row's live set: the parent Green and its partner, mode 7's
     output, W_prep (zero when fused Mode 9->7 runs), the pass's slices of W and
@@ -388,6 +414,31 @@ def _tangential_micro_row_bytes(
     )
 
 
+def _max_r_fitting(
+    s_mu: int,
+    s_nu: int,
+    rb_micro: float,
+    rem: float,
+    scr_fn,
+) -> int:
+    """Integer binary search for max ``r in [1..s_mu]`` with ``r * rb_micro + scr_fn(r * s_nu) <= rem`` (0 if none)."""
+    s_m, s_n = max(1, int(s_mu)), max(1, int(s_nu))
+    rb_raw, rem_f = float(rb_micro), float(rem)
+    if math.isnan(rb_raw):
+        return 0
+    rb = max(0.0, rb_raw)
+    if not (rem_f >= rb + float(scr_fn(s_n))):
+        return 0
+    lo, hi = 1, s_m
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if float(mid) * rb + float(scr_fn(mid * s_n)) <= rem_f:
+            lo = mid
+        else:
+            hi = mid - 1
+    return int(lo)
+
+
 def choose_sigma_3axis_plan(
     *,
     nk: int,
@@ -415,21 +466,21 @@ def choose_sigma_3axis_plan(
     col_cuts=None,
     scratch_fn=None,
     max_slabs: int = 32,
-    safety_budget_frac: float = 0.85,
+    safety_budget_frac: float = 0.84,
 ) -> dict:
     """Unified first-principles 3-axis Sigma tiling chooser (pure & warm-cache safe).
 
     Solves the single peak-memory law with ZERO live ``memory.room`` queries:
       M_peak = M_res(F_1x, W_fac, ctx) + M_psi(S_mu, S_nu) + M_W(S_mu, S_nu)
                + 16 * ns^2 * (2*Nq + Nk) * (R * S_nu) + M_scratch(Nk, ns, R*S_nu)
-               <= 0.85 * M_budget
+               <= 0.84 * M_budget
 
     Returns a dict with ``w_layout``, ``slab_grid`` ``(N_r, N_c)``, ``S_mu``,
     ``S_nu``, ``R``, ``n_r_windows``, ``peak_bytes``, ``budget_bytes``, and the
     exact component breakdown.
     """
     from common.fft_helpers import klead_unfold_scratch_bytes
-    from gw.mpa.sigma_tangential import choose_tangential_w_layout
+    from gw.mpa.sigma_tangential import _tangential_layout_residents
     from gw.subtile_stream import partition_spans_balanced, plan_windows
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
@@ -439,21 +490,34 @@ def choose_sigma_3axis_plan(
     budget = max(0.0, float(budget_bytes))
     target = float(safety_budget_frac) * budget
 
-    # Axis 1: deterministic W factor layout ("axis" -> "local" -> "face").
-    w_layout, w_fac_bytes = choose_tangential_w_layout(
-        int(n_w), int(n_mu), int(kmax),
-        mesh_xy=mesh_xy, budget_bytes=budget, linalg=linalg,
-        factor_components=int(factor_components), prefer_axis=bool(prefer_axis),
+    # Axis 1: evaluate all eligible W factor layouts ("axis", "local", "face")
+    # under the same (cost, peak <= target) objective so raising budget never
+    # causes a discontinuous layout flip that doubles slab count or increases cost.
+    res_axis, res_local, res_face = _tangential_layout_residents(
+        int(n_w), int(n_mu), int(kmax), mesh_xy=mesh_xy,
     )
+    layouts: list[tuple[str, int, int]] = []
+    if prefer_axis:
+        layouts.append(("axis", res_axis, 0))
+        if (
+            linalg != "distributed"
+            and int(n_w) >= ranks
+            and int(factor_components) == 1
+            and res_local <= res_face
+        ):
+            layouts.append(("local", res_local, 1))
+    layouts.append(("face", res_face, 2))
+    min_res_layout = min(layouts, key=lambda item: (item[1], item[2]))[0]
+
+    _n_faces = 2.0 if (int(ns) == 4 or px != py) else 1.0
     f1x_bytes = (
-        16.0 * float(n_parent) * float(nb) * float(ns) * float(n_mu) / float(ranks)
+        _n_faces * 16.0 * float(n_parent) * float(nb) * float(ns) * float(n_mu) / float(ranks)
         if F_bytes is None else float(F_bytes)
     )
-    m_res = f1x_bytes + float(w_fac_bytes) + float(ctx_bytes)
 
     kgrid_t = tuple(int(v) for v in kgrid)
     eff_partner = (0 if static else 1) if partner is None else int(partner)
-    eff_fused_w = bool(fused_w) and not (int(n_br) > 1 and not bool(static))
+    eff_fused_w = bool(fused_w) and not _should_share_w_fft(nk, n_br, static=bool(static))
     if scratch_fn is None:
         _scr = lambda pairs: float(klead_unfold_scratch_bytes(
             kgrid_t, int(ns), max(1, int(pairs)), fused_w=bool(eff_fused_w)))
@@ -463,84 +527,155 @@ def choose_sigma_3axis_plan(
     rc_list = None if row_cuts is None else sorted(int(c) for c in (row_cuts() if callable(row_cuts) else row_cuts))
     cc_list = None if col_cuts is None else sorted(int(c) for c in (col_cuts() if callable(col_cuts) else col_cuts))
 
-    def _slab_extent(L_side: int, n_slabs: int, cuts_side) -> tuple[int, list[int]]:
-        if n_slabs <= 1:
-            return int(L_side), ([] if cuts_side is None else [c for c in cuts_side if 0 < c < L_side])
-        if cuts_side is not None:
-            valid_c = [c for c in cuts_side if 0 < c < L_side]
-            blocks = list(zip([0, *valid_c], [*valid_c, L_side]))
-            if len(blocks) < 2:
-                return int(L_side), []
-            groups = partition_spans_balanced(blocks, min(int(n_slabs), len(blocks)))
-            raw_spans = [(grp[0][0], grp[-1][1]) for grp in groups]
-            hi_span = max(raw_spans, key=lambda sp: sp[1] - sp[0])
-            s_max = hi_span[1] - hi_span[0]
-            sub_cuts = [c - hi_span[0] for c in valid_c if hi_span[0] < c < hi_span[1]]
-            return int(s_max), sub_cuts
-        s_est = max(1, int(math.ceil(L_side / int(n_slabs))))
-        return int(s_est), []
+    def _slab_extent(L_side: int, n_slabs: int, cuts_side) -> tuple[int, list[tuple[int, list[int], int]]]:
+        """Return ``(s_max, [(slab_len, slab_cuts, max_atomic_block), ...])`` across ALL slabs."""
+        if cuts_side is None:
+            s_est = int(L_side) if n_slabs <= 1 else max(1, int(math.ceil(L_side / int(n_slabs))))
+            return s_est, [(s_est, [], 1)]
+        valid_c = [c for c in cuts_side if 0 < c < L_side]
+        blocks = list(zip([0, *valid_c], [*valid_c, L_side]))
+        if n_slabs <= 1 or len(blocks) < 2:
+            max_blk = max((b1 - b0 for b0, b1 in blocks), default=int(L_side))
+            return int(L_side), [(int(L_side), valid_c, int(max_blk))]
+        groups = partition_spans_balanced(blocks, min(int(n_slabs), len(blocks)))
+        slab_infos: list[tuple[int, list[int], int]] = []
+        s_max = 0
+        for grp in groups:
+            lo_g, hi_g = int(grp[0][0]), int(grp[-1][1])
+            len_g = hi_g - lo_g
+            cuts_g = [c - lo_g for c in valid_c if lo_g < c < hi_g]
+            max_blk_g = max(int(b1 - b0) for b0, b1 in grp)
+            slab_infos.append((len_g, cuts_g, max_blk_g))
+            if len_g > s_max:
+                s_max = len_g
+        return int(s_max), slab_infos
 
     cap = max(1, int(max_slabs))
     max_r = min(cap, local_rows if rc_list is None else min(local_rows, len(rc_list) + 1))
     max_c = min(cap, local_cols if cc_list is None else min(local_cols, len(cc_list) + 1))
     candidates = sorted(
-        (0 if abs(nr - nc) <= 1 else 1, nr * nc, abs(nr - nc), nc, nr)
+        (nr * nc, abs(nr - nc), nc, nr)
         for nr in range(1, max_r + 1)
         for nc in range(1, max_c + 1)
     )
+    row_ext_cache: dict[int, tuple[int, list[tuple[int, list[int], int]]]] = {}
+    col_ext_cache: dict[int, int] = {}
+    fb_win_cache: dict[int, tuple[int, int]] = {}
+    fit_win_cache: dict[tuple[int, int], tuple[int, int]] = {}
+
+    def _get_row_ext(nr: int):
+        res = row_ext_cache.get(nr)
+        if res is None:
+            res = row_ext_cache[nr] = _slab_extent(local_rows, nr, rc_list)
+        return res
+
+    def _get_col_ext(nc: int) -> int:
+        res = col_ext_cache.get(nc)
+        if res is None:
+            res = col_ext_cache[nc] = _slab_extent(local_cols, nc, cc_list)[0]
+        return res
+
+    # Slab overhead weight in micro-tile window units: balances outer slab loads
+    # (psi/W synthesis) against inner row-window count ``n_win`` so barely-fitting
+    # tiny-R grids (e.g. R=1..24 out of S_mu=4167 -> n_win=174+) yield smoothly to
+    # the next slightly finer grid with large R and small n_win, while keeping
+    # cost = area * (_SLAB_COST_WEIGHT + n_win) monotonically non-increasing in budget.
+    _SLAB_COST_WEIGHT = 3
+    best_fit = None
+    best_key = None
     fallback_best = None
-    for _bal, _area, _diff, nc, nr in candidates:
-        s_mu, slab_rc = _slab_extent(local_rows, nr, rc_list)
-        s_nu, _ = _slab_extent(local_cols, nc, cc_list)
-        sum_b = float(nb) * (float(s_mu) + (float(s_nu) if conj_on_load else 2.0 * float(s_nu)))
-        m_psi = 16.0 * float(n_parent) * float(ns) * (sum_b + float(nb_sig) * (float(s_mu) + float(s_nu)))
-        m_w = (1.0 + float(not static)) * 16.0 * float(n_w) * float(s_mu) * float(s_nu)
-        rb_micro = _tangential_micro_row_bytes(
-            nk, n_w, ns, s_nu,
-            n_parent=n_parent, partner=eff_partner,
-            fused_w=eff_fused_w, static=bool(static),
-        )
-        m_scr_hi = _scr(s_mu * s_nu)
-        m_avail = target - (m_res + m_psi + m_w + m_scr_hi)
-        if m_avail < rb_micro:
-            # Re-check with 1-row scratch in case small R lowers split-arm scratch.
-            m_scr_1 = _scr(s_nu)
-            m_avail = target - (m_res + m_psi + m_w + m_scr_1)
-        if m_avail < rb_micro:
-            cand_peak = m_res + m_psi + m_w + _scr(s_nu) + rb_micro
-            if fallback_best is None or cand_peak < fallback_best["peak_bytes"]:
-                fallback_best = dict(
-                    w_layout=w_layout, slab_grid=(int(nr), int(nc)),
-                    S_mu=int(s_mu), S_nu=int(s_nu), R=1, n_r_windows=int(s_mu),
-                    peak_bytes=float(cand_peak), budget_bytes=budget,
-                    target_bytes=target, w_fac_bytes=int(w_fac_bytes),
-                    m_res=float(m_res), m_psi=float(m_psi), m_w=float(m_w),
-                    m_micro=float(rb_micro), m_scratch=float(_scr(s_nu)),
-                )
+    for w_layout, w_fac_bytes, layout_rank in layouts:
+        m_res = f1x_bytes + float(w_fac_bytes) + float(ctx_bytes)
+        if m_res >= target and (best_fit is not None or w_layout != min_res_layout):
             continue
-        if rc_list is None:
-            r_val = max(1, min(int(s_mu), int(m_avail // rb_micro)))
-            n_win = max(1, -(-int(s_mu) // r_val))
-        else:
-            r_val, wins = plan_windows(
-                int(s_mu), int(math.ceil(rb_micro)), lambda c=slab_rc: c, tile_bytes=m_avail)
-            r_val, n_win = int(r_val), len(wins)
-        m_micro = float(r_val) * rb_micro
-        m_scr = _scr(r_val * s_nu)
-        m_peak = m_res + m_psi + m_w + m_micro + m_scr
-        entry = dict(
-            w_layout=w_layout, slab_grid=(int(nr), int(nc)),
-            S_mu=int(s_mu), S_nu=int(s_nu), R=int(r_val), n_r_windows=int(n_win),
-            peak_bytes=float(m_peak), budget_bytes=budget,
-            target_bytes=target, w_fac_bytes=int(w_fac_bytes),
-            m_res=float(m_res), m_psi=float(m_psi), m_w=float(m_w),
-            m_micro=float(m_micro), m_scratch=float(m_scr),
-        )
-        if m_peak <= target:
-            return entry
-        if fallback_best is None or m_peak < fallback_best["peak_bytes"]:
-            fallback_best = entry
-    return fallback_best
+        for area, diff, nc, nr in candidates:
+            # Exact branch-and-bound lower bound: even with n_win=1, cost >= area * (_SLAB_COST_WEIGHT + 1).
+            if best_key is not None and area * (_SLAB_COST_WEIGHT + 1) > best_key[0]:
+                break
+            s_mu, slab_infos = _get_row_ext(nr)
+            s_nu = _get_col_ext(nc)
+            min_block_r = min(int(s_mu), max(info[2] for info in slab_infos))
+            sum_b = float(nb) * (float(s_mu) + (float(s_nu) if conj_on_load else 2.0 * float(s_nu)))
+            m_psi = 16.0 * float(n_parent) * float(ns) * (sum_b + float(nb_sig) * (float(s_mu) + float(s_nu)))
+            m_w = (1.0 + float(not static)) * 16.0 * float(n_w) * float(s_mu) * float(s_nu)
+            rb_micro = _tangential_micro_row_bytes(
+                nk, n_w, ns, s_nu,
+                n_parent=n_parent, partner=eff_partner,
+                fused_w=eff_fused_w, static=bool(static),
+            )
+            # When n_win == 1 (R == s_mu), (W_slab, Wt_slab) IS the single window;
+            # never double-count the W slice copy alongside m_w.
+            rb_w_slice = 16.0 * float(s_nu) * float((1 + int(not static)) * int(n_w))
+            rb_no_w = max(0.0, rb_micro - rb_w_slice)
+            rem = target - (m_res + m_psi + m_w)
+            if float(s_mu) * rb_no_w + _scr(s_mu * s_nu) <= rem:
+                r_val, n_win = int(s_mu), 1
+            else:
+                r_fit = _max_r_fitting(s_mu, s_nu, rb_micro, rem, _scr)
+                if r_fit < min_block_r:
+                    if w_layout == min_res_layout and best_fit is None:
+                        if rc_list is None:
+                            fb_r, fb_n_win = int(min_block_r), max(1, -(-int(s_mu) // int(min_block_r)))
+                        else:
+                            fb_cached = fb_win_cache.get(nr)
+                            if fb_cached is None:
+                                fb_r, fb_n_win = 0, 0
+                                for len_sp, cuts_sp, _ in slab_infos:
+                                    r_sp, wins_sp = plan_windows(
+                                        int(len_sp), 1, lambda c=cuts_sp: c, tile_bytes=float(min_block_r),
+                                    )
+                                    fb_r = max(fb_r, int(r_sp))
+                                    fb_n_win = max(fb_n_win, len(wins_sp))
+                                fb_cached = fb_win_cache[nr] = (fb_r, fb_n_win)
+                            fb_r, fb_n_win = fb_cached
+                        fb_micro = float(fb_r) * (rb_no_w if fb_n_win == 1 else rb_micro)
+                        fb_scr = _scr(fb_r * s_nu)
+                        cand_peak = m_res + m_psi + m_w + fb_micro + fb_scr
+                        if fallback_best is None or cand_peak < fallback_best["peak_bytes"]:
+                            fallback_best = dict(
+                                w_layout=w_layout, slab_grid=(int(nr), int(nc)),
+                                S_mu=int(s_mu), S_nu=int(s_nu), R=int(fb_r), n_r_windows=int(fb_n_win),
+                                peak_bytes=float(cand_peak), budget_bytes=budget,
+                                target_bytes=target, w_fac_bytes=int(w_fac_bytes),
+                                m_res=float(m_res), m_psi=float(m_psi), m_w=float(m_w),
+                                m_micro=float(fb_micro), m_scratch=float(fb_scr),
+                            )
+                    continue
+                if rc_list is None:
+                    r_val = int(r_fit)
+                    n_win = max(1, -(-int(s_mu) // r_val))
+                else:
+                    fit_key = (nr, int(r_fit))
+                    fit_cached = fit_win_cache.get(fit_key)
+                    if fit_cached is None:
+                        r_val, n_win = 0, 0
+                        for len_sp, cuts_sp, _ in slab_infos:
+                            r_sp, wins_sp = plan_windows(
+                                int(len_sp), 1, lambda c=cuts_sp: c, tile_bytes=float(r_fit),
+                            )
+                            r_val = max(r_val, int(r_sp))
+                            n_win = max(n_win, len(wins_sp))
+                        fit_cached = fit_win_cache[fit_key] = (r_val, n_win)
+                    r_val, n_win = fit_cached
+            m_micro = float(r_val) * (rb_no_w if n_win == 1 else rb_micro)
+            m_scr = _scr(r_val * s_nu)
+            m_peak = m_res + m_psi + m_w + m_micro + m_scr
+            entry = dict(
+                w_layout=w_layout, slab_grid=(int(nr), int(nc)),
+                S_mu=int(s_mu), S_nu=int(s_nu), R=int(r_val), n_r_windows=int(n_win),
+                peak_bytes=float(m_peak), budget_bytes=budget,
+                target_bytes=target, w_fac_bytes=int(w_fac_bytes),
+                m_res=float(m_res), m_psi=float(m_psi), m_w=float(m_w),
+                m_micro=float(m_micro), m_scratch=float(m_scr),
+            )
+            if m_peak <= target:
+                cand_key = (area * (_SLAB_COST_WEIGHT + int(n_win)), area, diff, nc, nr, layout_rank)
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    best_fit = entry
+            elif w_layout == min_res_layout and (fallback_best is None or m_peak < fallback_best["peak_bytes"]):
+                fallback_best = entry
+    return best_fit if best_fit is not None else fallback_best
 
 
 def choose_sigma_subtile_plan(
@@ -574,6 +709,7 @@ def choose_sigma_subtile_plan(
     from runtime.tiles import TILE_BYTES as _TILE_BYTES
 
     del tangential_has_row_window
+    has_w_extra = float(tangential_row_w_extra_col) > 0.0 or float(tangential_row_w_extra_const) > 0.0
     max_sr, max_sc = (
         (max(1, int(max_slab_extents[0])), max(1, int(max_slab_extents[1])))
         if max_slab_extents is not None else (None, None)
@@ -586,12 +722,12 @@ def choose_sigma_subtile_plan(
         sizes_d = dict(sizes)
         local_rows = max(1, int(sizes_d["n_rmu"]) // int(sizes_d["px"]))
         local_cols = max(1, int(sizes_d["n_rmu"]) // int(sizes_d["py"]))
-        use_fused_w = bool(fused_w) and not (int(n_br) > 1 and not bool(static))
+        use_fused_w = bool(fused_w) and not _should_share_w_fft(
+            sizes_d["nk"], n_br, static=bool(static))
         _stores_in_kern = bool(stores_rows_in_kernel)
         conj_on_load = plat_u in ("CUDA", "ROCM")
-        has_w_extra = float(tangential_row_w_extra_col) > 0.0 or float(tangential_row_w_extra_const) > 0.0
         pinned_poles, pole_bytes = 0.0, float(pole_store)
-        headroom_target = max(0.0, 0.85 * float(budget_bytes) - float(base_no_poles))
+        headroom_target = max(0.0, 0.84 * float(budget_bytes) - float(base_no_poles))
         _scratch_for, _get_row_cuts, has_2d_tables = scratch_for, cuts_fn, True
     else:
         from distrib_la import mesh_platform
@@ -621,17 +757,35 @@ def choose_sigma_subtile_plan(
             return plan_sigma_pole_slabs(
                 k_unfold_plan=k_unfold_plan, q_wedge=q_wedge, face_shape=face_shape,
                 face_band_extent=face_band_extent, mesh_xy=mesh_xy, kgrid=kgrid, target_slabs=target_k)
-        use_fused_w = (backend == "mathdx") and not (int(n_br) > 1 and not bool(static))
-        conj_on_load, has_w_extra = True, False
+        use_fused_w = (backend == "mathdx") and not _should_share_w_fft(
+            sizes_d["nk"], n_br, static=bool(static))
+        conj_on_load = True
         g_rsrc, w_rsrc = getattr(g_tables, "rsrc", None), getattr(w_tables, "rsrc", None)
         has_2d_tables = (g_rsrc is not None and w_rsrc is not None)
         cuts_cache: dict[str, list[int]] = {}
-        _get_row_cuts = lambda: cuts_cache.setdefault("r", _shared_orbit_cuts(g_tables.lsrc, w_tables.lsrc, px, ns, extra_row_cuts_fn))
-        _get_col_cuts = lambda: cuts_cache.setdefault("c", _shared_orbit_cuts(g_rsrc, w_rsrc, py, ns, extra_col_cuts_fn) if has_2d_tables else [])
-        _stores_in_kern = use_fused_w or (rocm_kbox_target(mesh_xy, kgrid_t, "kconv_klead_unfold", ns) is not None)
+
+        def _get_row_cuts() -> list[int]:
+            val = cuts_cache.get("r")
+            if val is None:
+                val = cuts_cache["r"] = _shared_orbit_cuts(
+                    g_tables.lsrc, w_tables.lsrc, px, ns, extra_row_cuts_fn,
+                )
+            return val
+
+        def _get_col_cuts() -> list[int]:
+            val = cuts_cache.get("c")
+            if val is None:
+                val = cuts_cache["c"] = (
+                    _shared_orbit_cuts(g_rsrc, w_rsrc, py, ns, extra_col_cuts_fn)
+                    if has_2d_tables else []
+                )
+            return val
+        _stores_in_kern = (use_fused_w and backend == "mathdx") or (
+            rocm_kbox_target(mesh_xy, kgrid_t, "kconv_klead_unfold", ns) is not None
+        )
         _scratch_for = lambda nu_val: (
             (lambda rows: klead_unfold_scratch_bytes(kgrid_t, ns, int(rows) * int(nu_val), fused_w=True))
-            if use_fused_w else
+            if (use_fused_w and backend == "mathdx") else
             (lambda rows: sigma_kconv_scratch(kgrid=kgrid_t, ns=ns, rows=rows, n_right=int(nu_val), mesh=mesh_xy))
         )
 
@@ -647,12 +801,13 @@ def choose_sigma_subtile_plan(
         )
 
     def _row_bytes_for(s_cols: int) -> float:
-        if is_tangential_synth and not analytical:
-            return _tangential_micro_row_bytes(
+        if is_tangential_synth:
+            rb_tan = _tangential_micro_row_bytes(
                 sizes_d["nk"], sizes_d["n_w"], sizes_d["ns"], int(s_cols),
                 n_parent=sizes_d["n_parent"], partner=sizes_d["partner"],
                 fused_w=use_fused_w, static=bool(static),
             )
+            return float(rb_tan + (_w_extra_for(int(s_cols)) if has_w_extra else 0))
         rb_base = _sigma_row_bytes(
             **{k: sizes_d[k] for k in ("nk", "n_parent", "n_w", "nb", "nb_sig", "ns", "partner", "static")},
             nu=int(s_cols), fused_w=use_fused_w,
@@ -660,41 +815,49 @@ def choose_sigma_subtile_plan(
         return float(rb_base + (_w_extra_for(int(s_cols)) if has_w_extra else 0))
 
     def _row_plan_for(s_cols: int, c_fn, *, tile_bytes: float | None = None):
-        if is_tangential_synth and not analytical:
+        if is_tangential_synth or has_w_extra:
             row_b = int(math.ceil(_row_bytes_for(int(s_cols))))
             return plan_windows(local_rows, row_b, c_fn, tile_bytes=tile_bytes)
-        if not has_w_extra:
-            return sigma_row_plan(
-                **sizes_d, fused_w=use_fused_w, cuts=c_fn,
-                nu_override=int(s_cols), tile_bytes=tile_bytes,
-            )
-        row_b = int(math.ceil(_row_bytes_for(int(s_cols))))
-        return plan_windows(local_rows, row_b, c_fn, tile_bytes=tile_bytes)
+        return sigma_row_plan(
+            **sizes_d, fused_w=use_fused_w, cuts=c_fn,
+            nu_override=int(s_cols), tile_bytes=tile_bytes,
+        )
+
+    def _rb_w_slice_for(s_cols: int) -> float:
+        return 16.0 * float(int(s_cols)) * float((1 + int(not static)) * int(sizes_d["n_w"]))
+
+    def _row_bytes_no_w_for(s_cols: int) -> float:
+        return max(0.0, _row_bytes_for(int(s_cols)) - _rb_w_slice_for(int(s_cols)))
 
     def _micro_tile_budget_for(s_m: int, s_n: int, target_b: float, *, m_w: float = 0.0) -> float:
-        """Exact 3-axis micro-tile budget: ``target_b - M_psi - M_W - M_scratch``."""
-        psi_sub = _psi_sub_for(int(s_m), int(s_n))
-        scr_fn = _scratch_for(int(s_n))
-        scr_hi = float(scr_fn(int(s_m)))
-        avail = float(target_b) - psi_sub - float(m_w) - scr_hi
-        rb_n = max(1.0, _row_bytes_for(int(s_n)))
-        if avail < rb_n:
-            avail = float(target_b) - psi_sub - float(m_w) - float(scr_fn(1))
-        return max(0.0, avail)
+        """Exact 3-axis micro-tile budget: max ``r * rb`` solving ``r * rb + scr(r) <= rem``."""
+        s_m_i, s_n_i = max(1, int(s_m)), max(1, int(s_n))
+        psi_sub = _psi_sub_for(s_m_i, s_n_i)
+        rem = float(target_b) - psi_sub - float(m_w)
+        rb_n = max(1.0, _row_bytes_for(s_n_i))
+        scr_rows = _scratch_for(s_n_i)
+        if is_tangential_synth:
+            # When the entire slab fits in 1 window (R == s_m), (W_slab, Wt_slab) IS
+            # the window; do not double-count the W slice copy alongside m_w.
+            # Return full local_rows * ceil(rb_n) so plan_windows(local_rows, ...)
+            # takes its O(1) single-window fast path instead of bisecting local_rows
+            # into shorter windows (< s_m) and falsely splitting a 1-window slab.
+            rb_no_w = _row_bytes_no_w_for(s_n_i)
+            if float(s_m_i) * rb_no_w + float(scr_rows(s_m_i)) <= rem:
+                return float(local_rows) * float(math.ceil(rb_n))
+        r_fit = _max_r_fitting(
+            s_m_i, s_n_i, rb_n, rem,
+            lambda pairs: float(scr_rows(max(1, int(pairs) // s_n_i))),
+        )
+        if r_fit < 1:
+            return 0.0
+        return float(r_fit) * float(math.ceil(rb_n))
 
     if not analytical:
         def _build_subtile_2d(req_r: int, req_c: int, *, tile_bytes: float | None = None):
-            if not is_tangential_synth and extra_row_cuts_fn is None and extra_col_cuts_fn is None:
-                return plan_sigma_subtile_2d(
-                    k_unfold_plan=k_unfold_plan, q_wedge=q_wedge, face_shape=face_shape,
-                    face_band_extent=face_band_extent, mesh_xy=mesh_xy, kgrid=kgrid_t,
-                    target_row_slabs=int(req_r), target_col_slabs=int(req_c),
-                    sum_layout="axis", subtile_psi=True, static=bool(static),
-                    row_cuts=_get_row_cuts(), col_cuts=_get_col_cuts() if has_2d_tables else None,
-                    tile_bytes=tile_bytes)
             return _wrap_subtile_plan(build_subtile_2d_grid(
                 local_rows, local_cols, target_row_slabs=int(req_r), target_col_slabs=int(req_c),
-                row_cuts=_get_row_cuts, col_cuts=(_get_col_cuts if has_2d_tables else None),
+                row_cuts=_get_row_cuts(), col_cuts=(_get_col_cuts() if has_2d_tables else None),
                 row_plan_fn=lambda sc, cf: _row_plan_for(sc, cf, tile_bytes=tile_bytes)))
 
         if _force_subtile_2d is not None:
@@ -724,7 +887,7 @@ def choose_sigma_subtile_plan(
             live_room = None
         room_before_poles = min(budget - float(F_bytes), live_room) if live_room is not None else (budget - float(F_bytes))
         effective_live = max(float(F_bytes), float(budget) - live_room) if live_room is not None else float(F_bytes)
-        headroom_target = max(0.0, 0.85 * float(budget) - effective_live)
+        headroom_target = max(0.0, 0.84 * float(budget) - effective_live)
         gate_1x1 = min(0.90 * max(0.0, room_before_poles), headroom_target)
         pinned_poles = 0.0 if (is_tangential_synth or poles_on_host or poles_can_spill) else pole_bytes
         R_1x1, win_1x1 = sigma_row_plan(**sizes_d, fused_w=use_fused_w, cuts=_get_row_cuts)
@@ -734,9 +897,14 @@ def choose_sigma_subtile_plan(
         if has_2d_tables:
             if is_tangential_synth:
                 m_w_1x1 = (1.0 + float(not static)) * 16.0 * float(sizes_d["n_w"]) * float(local_rows) * float(local_cols)
+                rb_1x1_eff = (
+                    _row_bytes_no_w_for(local_cols)
+                    if (len(win_1x1) == 1 or int(R_1x1) >= local_rows)
+                    else _row_bytes_for(local_cols)
+                )
                 need_axis_1x1 = (
                     m_w_1x1 + _psi_sub_for(local_rows, local_cols)
-                    + float(R_1x1) * _row_bytes_for(local_cols)
+                    + float(R_1x1) * rb_1x1_eff
                     + float(_scratch_for(local_cols)(int(R_1x1)))
                 )
             else:
@@ -771,29 +939,74 @@ def choose_sigma_subtile_plan(
                             sum_layout="axis", subtile_psi=True,
                         )
 
+    if analytical and is_tangential_synth:
+        slab_cap_exceeded = (
+            max_sr is not None and (local_rows > max_sr or local_cols > max_sc)
+        )
+        gate_1x1 = min(0.90 * max(0.0, room_before_poles), headroom_target)
+        if not slab_cap_exceeded and room_before_poles > 0.0:
+            m_w_1x1 = (1.0 + float(not static)) * 16.0 * float(sizes_d["n_w"]) * float(local_rows) * float(local_cols)
+            R_1x1, win_1x1 = sigma_row_plan(**sizes_d, fused_w=use_fused_w, cuts=_get_row_cuts)
+            rb_1x1_eff = (
+                _row_bytes_no_w_for(local_cols)
+                if (len(win_1x1) == 1 or int(R_1x1) >= local_rows)
+                else _row_bytes_for(local_cols)
+            )
+            need_axis_1x1 = (
+                m_w_1x1 + _psi_sub_for(local_rows, local_cols)
+                + float(R_1x1) * rb_1x1_eff
+                + float(_scratch_for(local_cols)(int(R_1x1)))
+            )
+            if need_axis_1x1 <= gate_1x1:
+                return None
+            tc_1d = _micro_tile_budget_for(local_rows, local_cols, gate_1x1, m_w=m_w_1x1)
+            if tc_1d >= _row_bytes_for(local_cols):
+                R_1d, win_1d = _row_plan_for(local_cols, _get_row_cuts, tile_bytes=tc_1d)
+                pass_new_1d = (
+                    _psi_sub_for(local_rows, local_cols)
+                    + float(R_1d) * _row_bytes_for(local_cols)
+                    + float(_scratch_for(local_cols)(int(R_1d)))
+                )
+                if len(win_1d) > 1 and int(R_1d) < local_rows and (m_w_1x1 + pass_new_1d) <= gate_1x1:
+                    return dict(
+                        subtile_2d=(1, 1),
+                        s_mu=local_rows,
+                        s_nu=local_cols,
+                        R=int(R_1d),
+                        poles_sub=float(m_w_1x1),
+                        pass_new=float(pass_new_1d),
+                    )
+
     if has_2d_tables:
         row_cuts = None if analytical else _get_row_cuts()
         col_cuts = None if analytical else _get_col_cuts()
         cuts_est = _get_row_cuts if analytical else (lambda: row_cuts)
-        row_plan_cache: dict[tuple[int, int], tuple[int, int]] = {}
-        est_cache: dict[tuple[int, int], tuple[int, float, float]] = {}
+        row_plan_cache: dict[int, tuple[int, int]] = {}
+        est_cache: dict[tuple[int, int], tuple[int, int, float, float]] = {}
         cur_target = [max(0.0, 0.90 * room_before_poles)]
 
         def _on_pass_target(t_val: float) -> None:
             cur_target[0] = max(0.0, float(t_val))
-            row_plan_cache.clear()
+            est_cache.clear()
 
         def _poles_sub_for(s_m: int, s_n: int) -> float:
-            if is_tangential_synth and not analytical:
+            if is_tangential_synth:
                 return (1.0 + float(not static)) * 16.0 * float(sizes_d["n_w"]) * float(s_m) * float(s_n)
             return pinned_poles + pole_bytes * (float(s_m) / float(local_rows)) * (float(s_n) / float(local_cols))
 
         def _subtile_cost(r_val: int, p_val: int, s_m: int, s_n: int) -> tuple[float, float]:
             poles_sub = _poles_sub_for(s_m, s_n)
-            if is_tangential_synth and not analytical:
+            if is_tangential_synth:
+                # When p_val == 1 (R >= s_m), (W_slab, Wt_slab) IS the single window;
+                # never double-count the W slice copy alongside poles_sub (matches choose_sigma_3axis_plan).
+                rb_eff = (
+                    _row_bytes_no_w_for(int(s_n))
+                    if (int(p_val) == 1 or int(r_val) >= int(s_m))
+                    else _row_bytes_for(int(s_n))
+                )
                 pass_new = (
                     _psi_sub_for(s_m, s_n)
-                    + float(r_val) * _row_bytes_for(int(s_n))
+                    + float(r_val) * rb_eff
                     + float(_scratch_for(int(s_n))(int(r_val)))
                 )
                 return poles_sub, pass_new
@@ -815,16 +1028,28 @@ def choose_sigma_subtile_plan(
             if tc < rb_n:
                 r_est, p_est = 1, max(1, int(est_sm))
             else:
-                ckey = (int(est_sn), int(tc))
-                if ckey not in row_plan_cache:
-                    r_e, w_e = _row_plan_for(est_sn, cuts_est, tile_bytes=tc)
-                    row_plan_cache[ckey] = (int(r_e), len(w_e))
-                r_est, p_est = row_plan_cache[ckey]
-                r_est = min(int(r_est), int(est_sm))
-                p_est = min(int(p_est), max(1, -(-int(est_sm) // max(1, r_est))))
+                row_b_i = max(1, int(math.ceil(rb_n)))
+                fit_rows = max(min(1, local_rows), min(local_rows, int(float(tc) // float(row_b_i))))
+                if fit_rows >= local_rows:
+                    r_est, p_est = int(est_sm), 1
+                else:
+                    cached_rp = row_plan_cache.get(fit_rows)
+                    if cached_rp is None:
+                        r_e, w_e = plan_windows(local_rows, 1, cuts_est, tile_bytes=float(fit_rows))
+                        cached_rp = row_plan_cache[fit_rows] = (int(r_e), len(w_e))
+                    r_est, p_est = cached_rp
+                    r_est = min(int(r_est), int(est_sm))
+                    p_est = min(int(p_est), max(1, -(-int(est_sm) // max(1, r_est))))
             poles_sub, pass_new = _subtile_cost(r_est, p_est, est_sm, est_sn)
-            est_cache[(est_sm, est_sn)] = (r_est, poles_sub, pass_new)
+            est_cache[(est_sm, est_sn)] = (r_est, p_est, poles_sub, pass_new)
             return poles_sub + pass_new
+
+        def _sigma_cost_fn(n_r: int, n_c: int, s_m: int, s_n: int, cand) -> float:
+            if cand is not None:
+                return float(int(cand.n_row_slabs) * int(cand.n_col_slabs) * (3 + int(cand.W_max)))
+            entry = est_cache.get((int(s_m), int(s_n)))
+            p_est = int(entry[1]) if entry is not None else max(1, int(s_m))
+            return float(int(n_r) * int(n_c) * (3 + p_est))
 
         def _build_adaptive(req_r: int, req_c: int):
             est_sm = max(1, int(math.ceil(local_rows / int(req_r))))
@@ -856,10 +1081,15 @@ def choose_sigma_subtile_plan(
             safety=0.90, max_slabs=32,
             max_row_slabs=(None if analytical else len(row_cuts) + 1),
             max_col_slabs=(None if analytical else len(col_cuts) + 1),
-            ns=int(sizes_d["ns"]), n_tau_eff=(1 if static else n_tau_eff),
+            ns=int(sizes_d["ns"]),
+            # No "face" SUMMA fallback is reachable for static / tangential synthesis callers;
+            # disable the SUMMA crossover cap so they do not slam into 32x32 R=1.
+            n_tau_eff=(None if (static or is_tangential_synth or has_w_extra) else n_tau_eff),
             build_fn=(None if analytical else _build_adaptive),
             verify_need_fn=_verify_act, headroom_target_bytes=headroom_target,
-            on_pass_target=_on_pass_target)
+            on_pass_target=_on_pass_target,
+            cost_fn=_sigma_cost_fn,
+            cost_lb_per_area=4.0)
         if analytical:
             # For mandatory sub-tile callers (tangential synth / static / extra W),
             # never return None into a 1x1 face OOM when 1x1 does not fit the gate.
@@ -870,6 +1100,8 @@ def choose_sigma_subtile_plan(
                 need_1x1_ana = _need_est(local_rows, local_cols)
                 if room_before_poles <= 0.0 or need_1x1_ana > gate_ana:
                     cur_target[0] = 0.0
+                    row_plan_cache.clear()
+                    est_cache.clear()
                     sel = select_finest_subtile_grid(
                         local_rows,
                         local_cols,
@@ -882,7 +1114,7 @@ def choose_sigma_subtile_plan(
             if (s_mu, s_nu) not in est_cache:
                 _need_est(s_mu, s_nu)
             if (s_mu, s_nu) in est_cache:
-                r_est, poles_sub, pass_new = est_cache[(s_mu, s_nu)]
+                r_est, _p_est, poles_sub, pass_new = est_cache[(s_mu, s_nu)]
             else:
                 r_est = 1
                 poles_sub, pass_new = _subtile_cost(r_est, max(1, int(s_mu)), s_mu, s_nu)
@@ -894,6 +1126,8 @@ def choose_sigma_subtile_plan(
         # (N_r, N_c) sub-tile grid available on the orbit cuts.
         if need_axis_1x1 > gate_1x1 and (room_before_poles <= 0.0 or is_tangential_synth or static):
             cur_target[0] = 0.0
+            row_plan_cache.clear()
+            est_cache.clear()
             cand = select_finest_subtile_grid(
                 local_rows,
                 local_cols,
@@ -1001,7 +1235,14 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             f"the Green's {g_tables.lsrc.shape[1]}; the faces carry {n_rmu} centroids x {ns}")
     selectors = (None,) if brackets is None else tuple((int(lo), None if hi is None else int(hi)) for lo, hi in brackets)
     n_br = len(selectors)
-    use_fused_w_plan = (backend == "mathdx") and not (n_br > 1 and not static)
+    _share_w_fft = _should_share_w_fft(nk, n_br, static=bool(static))
+    # Memory-model fused-W flag: only CUDA mathdx is guaranteed to omit a
+    # standalone W_R buffer across all k-grids (on ROCm large grids like 20^3
+    # where kbox_wparent is None, apply_tables materializes W_R via w_prep_local).
+    fused_w_mem = (backend == "mathdx") and not _share_w_fft
+    # Kernel-dispatch flag: n_br == 1 also passes w_tables on ROCm/CPU so ROCm's
+    # fused W-parent kernel (rocm_kbox_wparent_target) stays active.
+    use_fused_w = fused_w_mem or (n_br == 1)
     slab_S = local_rows
     nu_eff = nu
     subtile_psi = False
@@ -1022,7 +1263,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         windows = ((0, 0, slab_R),) * slab_W_max
         whole = False
     else:
-        R, windows = sigma_row_plan(**sizes, fused_w=use_fused_w_plan, cuts=lambda: sorted(
+        R, windows = sigma_row_plan(**sizes, fused_w=fused_w_mem, cuts=lambda: sorted(
             set(orbit_cuts(g_tables.lsrc, px, ns)) & set(orbit_cuts(w_tables.lsrc, px, 1))))
         whole = len(windows) == 1
     has_col_subtile = (nu_eff < nu)
@@ -1037,18 +1278,10 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     else:
         tables = g_tables if whole else window_tables(g_tables, R, px, ns)
         w_win_tables = w_tables if whole else window_tables(w_tables, R, px, 1)
-    # P3: when n_br > 1 band-extrapolation brackets run inside an R-window and
-    # W_R fits comfortably beside Sigma_k (static budget check, zero live room),
-    # hoist Mode-9 kconv9(W) once per R-window and share W_prep across brackets.
-    from runtime.tiles import TILE_BYTES as _TILE_BYTES_K
-    from common.gpu_utils import device_budget_bytes as _dev_budget_k
-    _w_r_bytes = 16 * nk * R * nu_eff
-    _share_w_fft = (
-        (n_br > 1) and (not static)
-        and _w_r_bytes <= 0.5 * float(_TILE_BYTES_K)
-        and _w_r_bytes <= 0.08 * float(_dev_budget_k())
-    )
-    use_fused_w = ((backend == "mathdx") and not _share_w_fft) or (n_br == 1)
+    # P3: only hoist Mode-9 kconv9(W) across brackets when nk >= 256 and n_br >= 3
+    # (exact same predicate as sigma_row_plan / choose_sigma_3axis_plan / choose_sigma_subtile_plan).
+    # Single-bracket (n_br == 1) always keeps use_fused_w=True so ROCm Frontier's
+    # fused W-parent kernel (rocm_kbox_wparent_target) stays active.
     kconv9 = None if use_fused_w else make_kfft_klead_unfold(
         mesh_xy, kgrid, w_win_tables, norm="ortho")
     # Not warmed: the plan runs inside the window executable.
@@ -1062,7 +1295,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     price = sigma_pass_bytes(
         **sizes, R=R, passes=len(windows), sum_layout=sum_layout,
         stores_rows_in_kernel=conv.stores_rows_in_kernel,
-        fused_w=use_fused_w,
+        fused_w=fused_w_mem,
         conj_on_load=use_conj_right,
         local_rows_override=(slab_S if subtile_psi else None),
         nu_override=(nu_eff if has_col_subtile else None),
@@ -1152,8 +1385,14 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                     band_range=bounds_b, right=g_right if sum_layout == "axis" else None,
                     conj_right=use_conj_right, left_is_nmu=pass_left_nmu)
                 if output_blocks == (None,):
-                    sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
-                                       live_in=rows_live)
+                    # On output_blocks == (None,), whole=True already passes rows_live=None
+                    # and tiled/slabbed paths mask dead rows to lsrc=-1 in window_load(_2d)
+                    # plus zero dead projection rows in window_rows(..., live=(lo, hi)).
+                    # Passing live_in=None on mathdx fused-W hits the prewarmed kLiveBit=0
+                    # mode-7 cubin instead of cold-compiling a duplicate kLiveBit=1 variant.
+                    sigma = _call_conv(
+                        G.G, G.transpose, conj_partner=G.conj_partner,
+                        live_in=(None if (backend == "mathdx" and use_fused_w) else rows_live))
                     return project.accumulate(faces, sigma, acc=acc)
 
                 out_idx_tbl = jax.lax.optimization_barrier(
@@ -1220,33 +1459,38 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             return (rows if s is None else window_rows(rows, mesh_xy, s, R, axis=2, spec=rows_spec)), False
 
         if slab_windows is not None:
-            def _slab_step(accs_cur, row_spec):
+            n_live_w = jnp.sum(slab_windows[:, 3] > slab_windows[:, 2]).astype(jnp.int32)
+
+            def _slab_step(state):
+                w_idx, a = state
+                row_spec = jax.lax.dynamic_index_in_dim(slab_windows, w_idx, axis=0, keepdims=False)
                 s_full, s_rel, lo, hi = jax.lax.optimization_barrier(
                     (row_spec[0], row_spec[1], row_spec[2], row_spec[3]))
+                Wp, Wtp = pass_w_fn(s_rel)
+                psi_s = s_rel if subtile_psi else s_full
+                if has_col_subtile:
+                    cs, clo, chi = col_spec[0], col_spec[1], col_spec[2]
+                    w_pass = window_load_2d(load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, nu_eff, 1)
+                    g_pass = window_load_2d(g_load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, nu_eff, ns)
+                else:
+                    w_pass = window_load(load, mesh_xy, s_full, lo, hi, R)
+                    g_pass = window_load(g_load, mesh_xy, s_full, lo, hi, R, ns)
+                g_rows, g_nmu = green_window(psi_s)
+                out_a = one_pass(
+                    a, Wp, Wtp, g_rows,
+                    jnp.conj(window_rows(left_all, mesh_xy, psi_s, R, axis=3, live=(lo, hi))),
+                    w_pass,
+                    g_pass,
+                    jnp.stack([lo, hi]).astype(jnp.int32),
+                    pass_left_nmu=g_nmu,
+                )
+                return w_idx + jnp.int32(1), out_a
 
-                def _do_pass(a):
-                    Wp, Wtp = pass_w_fn(s_rel)
-                    psi_s = s_rel if subtile_psi else s_full
-                    if has_col_subtile:
-                        cs, clo, chi = col_spec[0], col_spec[1], col_spec[2]
-                        w_pass = window_load_2d(load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, nu_eff, 1)
-                        g_pass = window_load_2d(g_load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, nu_eff, ns)
-                    else:
-                        w_pass = window_load(load, mesh_xy, s_full, lo, hi, R)
-                        g_pass = window_load(g_load, mesh_xy, s_full, lo, hi, R, ns)
-                    g_rows, g_nmu = green_window(psi_s)
-                    return one_pass(
-                        a, Wp, Wtp, g_rows,
-                        jnp.conj(window_rows(left_all, mesh_xy, psi_s, R, axis=3, live=(lo, hi))),
-                        w_pass,
-                        g_pass,
-                        jnp.stack([lo, hi]).astype(jnp.int32),
-                        pass_left_nmu=g_nmu,
-                    )
-
-                return jax.lax.cond(hi > lo, _do_pass, lambda a: a, accs_cur), None
-
-            accs, _ = jax.lax.scan(_slab_step, accs, slab_windows, unroll=1)
+            # Padded trailing rows have lo == hi == 0 (SubTile2DGrid); while_loop over the live
+            # prefix avoids carrying accs through lax.cond, preserving GPU XLA buffer aliasing.
+            _, accs = jax.lax.while_loop(
+                lambda st: st[0] < n_live_w, _slab_step, (jnp.zeros((), jnp.int32), accs),
+            )
         elif whole:
             Wp, Wtp = pass_w_fn(None)
             g_rows, g_nmu = green_window()
@@ -1413,7 +1657,9 @@ def _get_sigma_kij_kernel(
         raise ValueError("Scalar Sigma node requires typed q metadata; full-zone sources "
                          "use the identity table in the public Sigma executor.")
     from ffi import ffi_dial_key
+    from ffi.fft import wait_prewarm_ready
     from common.fft_helpers import kconv_backend
+    wait_prewarm_ready()
     defer_finish = bool(defer_finish) and not bool(static)
     if pole_slab_spec is None:
         slab_key = None
@@ -1572,6 +1818,8 @@ def get_shared_sigma_tau_kernel(
         brackets = tuple((int(lo), None if hi is None else int(hi))
                          for lo, hi in brackets)
     ensure_jax_compile_cache()
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     sigma_kij = _sigma_kij if _sigma_kij is not None else _get_sigma_kij_kernel(
         mesh_xy=mesh_xy, kgrid=kgrid,
         brackets=brackets, layout=layout, face_shape=face_shape,

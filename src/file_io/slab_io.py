@@ -16,6 +16,7 @@ sticky cross-rank error agreement, and transparent PHDF5 fallback.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 import os
 from typing import Sequence
 
@@ -45,6 +46,7 @@ from ._slab_io_contig import (
 from ._slab_io_ffi import (
     AdaptiveChunkDecision,
     _FfiBackend,
+    _assert_shared_directory,
     _normalize_window_tables,
     _publish_metadata,
     _validate_disjoint_ascending_windows,
@@ -1035,6 +1037,38 @@ class SlabIO:
             _qualify_h5_path(g, str(nm)): (tuple(int(s) for s in sh), np.dtype(dt))
             for nm, (sh, dt) in specs.items()
         }
+        if mode != "r":
+            from .paths import DVS_COLLECTIVE_LIMIT, dvs_reason
+
+            dvs = dvs_reason(path_s)
+            if dvs is not None:
+                total_spec_bytes = sum(
+                    math.prod(int(s) for s in sh) * int(dt.itemsize)
+                    for sh, dt in norm_specs.values()
+                )
+                eff_bytes = max(
+                    total_spec_bytes,
+                    0 if expected_bytes is None else max(0, int(expected_bytes)),
+                )
+                if eff_bytes > DVS_COLLECTIVE_LIMIT:
+                    raise RuntimeError(
+                        f"GATE collective_write_on_dvs: {path_s!r} is "
+                        f"{eff_bytes / 1e9:.1f} GB, a collective contiguous write, and {dvs}; "
+                        f"DVS serves it at stripe width 1; want at most "
+                        f"{DVS_COLLECTIVE_LIMIT / 1e9:.1f} GB there; fix: put the file on "
+                        f"striped scratch (Perlmutter: $PSCRATCH), e.g. the run directory "
+                        f"or a tmp/ symlink there"
+                    )
+            if not mesh_is_emulated(mesh):
+                parent_dir = os.path.dirname(path_s) or "."
+                from common.collectives import rank0_transaction
+
+                rank0_transaction(
+                    parent_dir,
+                    stage="SlabIO.open_contig_writer/mkdir",
+                    write=lambda: os.makedirs(parent_dir, exist_ok=True),
+                )
+                _assert_shared_directory(path_s)
         q_attrs = (
             {_qualify_h5_path(g, str(nm)): dict(v) for nm, v in attrs_by_name.items()}
             if attrs_by_name is not None else None

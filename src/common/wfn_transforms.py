@@ -1,4 +1,4 @@
-"""Transforms from G-flat ψ to FFT-box / r-space / centroid / r-chunk; see docs/architecture/zeta_fit_face_psi_cct.md."""
+"""Transforms from G-flat ψ to FFT-box / r-space / centroid / r-chunk; see docs/architecture/zeta_fit_mubatch.md."""
 from __future__ import annotations
 
 import gc
@@ -192,7 +192,7 @@ def clear_gindex_dev_cache() -> int:
 
 
 def _cached_gindex_dev(g_arr) -> "jax.Array":
-    """Cache the ``jnp.asarray(g_arr, dtype=jnp.int32)`` REPLICATED device buffer by content hash; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Cache the ``jnp.asarray(g_arr, dtype=jnp.int32)`` REPLICATED device buffer by content hash; see docs/architecture/zeta_fit_mubatch.md."""
     if isinstance(g_arr, jax.Array):
         # Already a device buffer.  ``jnp.asarray`` is identity when
         # dtype already matches; explicit short-circuit makes the
@@ -230,7 +230,7 @@ def _cached_gindex_dev(g_arr) -> "jax.Array":
 
 
 def _resolve_gindex_dev(g_index):
-    """Return ``(g_index_dev_jax, cache_id)`` for either a numpy array or a ``jax.Array`` g_index — without a device→host roundtrip when the caller has the canonical buffer in hand; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Return ``(g_index_dev_jax, cache_id)`` for either a numpy array or a ``jax.Array`` g_index — without a device→host roundtrip when the caller has the canonical buffer in hand; see docs/architecture/zeta_fit_mubatch.md."""
     if isinstance(g_index, jax.Array):
         if g_index.dtype != jnp.int32:
             # Edge case: caller's canonical buffer is non-int32.  Cast
@@ -258,7 +258,7 @@ def _resolve_gindex_dev(g_index):
 # ---------------------------------------------------------------------------
 
 def _spec_of(psi: jax.Array) -> tuple:
-    """Partition spec for ``psi``, always of length ``psi.ndim``; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Partition spec for ``psi``, always of length ``psi.ndim``; see docs/architecture/zeta_fit_mubatch.md."""
     sh = getattr(psi, "sharding", None)
     if isinstance(sh, NamedSharding):
         spec = tuple(sh.spec)
@@ -287,7 +287,7 @@ def _maybe_constrain(arr: jax.Array, sharding: NamedSharding) -> jax.Array:
 # ---------------------------------------------------------------------------
 
 def _sharding_key(psi: jax.Array) -> tuple:
-    """Hashable signature of psi's sharding (mesh identity + spec); see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Hashable signature of psi's sharding (mesh identity + spec); see docs/architecture/zeta_fit_mubatch.md."""
     return (id(getattr(getattr(psi, "sharding", None), "mesh", None)),
             _spec_of(psi))
 
@@ -310,7 +310,7 @@ def to_box(
     *,
     mesh: Mesh,
 ) -> jax.Array:
-    """Scatter G-flat ψ into the FFT box; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Scatter G-flat ψ into the FFT box; see docs/architecture/zeta_fit_mubatch.md."""
     ngkmax = int(psi.shape[-1])
     fft_grid_t = tuple(int(s) for s in fft_grid)
     out_sharding = _output_sharding(psi, mesh, n_extra_axes=3)
@@ -339,7 +339,7 @@ def to_rbox(
     kvecs_frac: np.ndarray | jax.Array | None = None,
     sphere_tx: SphereBoxPlan | None = None,
 ) -> jax.Array:
-    """Scatter ψ → compact G-bbox → pruned IFFT to r-space (+ optional Bloch phase); see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Scatter ψ → compact G-bbox → pruned IFFT to r-space (+ optional Bloch phase); see docs/architecture/zeta_fit_mubatch.md."""
     fft_grid_t = tuple(int(s) for s in fft_grid)
     plan = (sphere_tx if sphere_tx is not None else active_sphere_plan(fft_grid_t))
     if plan is None:
@@ -506,7 +506,7 @@ def to_rchunk_inner(
     mesh: Mesh | None = None,
     allow_unpruned_fallback: bool = False,
 ) -> jax.Array:
-    """Per-rank-local body: G-flat → compact G-bbox → pruned IFFT → r-slice → optional Bloch phase; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Per-rank-local body: G-flat → compact G-bbox → pruned IFFT → r-slice → optional Bloch phase; see docs/architecture/zeta_fit_mubatch.md."""
     fft_grid_t = tuple(int(s) for s in fft_grid)
     nx, ny, nz = fft_grid_t
     n_rtot = nx * ny * nz
@@ -537,7 +537,7 @@ def to_rchunk_inner(
 
 
 def take_rchunk_padded(values: jax.Array, r0, r_len: int) -> jax.Array:
-    """Take a fixed-width flat-r slab, zero-filling beyond physical r; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Take a fixed-width flat-r slab, zero-filling beyond physical r; see docs/architecture/zeta_fit_mubatch.md."""
     n_rtot = int(values.shape[-1])
     r_len_i = int(r_len)
     r0_arr = jnp.asarray(r0, dtype=jnp.int32)
@@ -582,7 +582,7 @@ def to_rmu_inner(
     mesh: Mesh | None = None,
     allow_unpruned_fallback: bool = False,
 ) -> jax.Array:
-    """Per-rank-local G-flat → compact G-bbox → pruned IFFT → centroid sample → optional Bloch phase; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Per-rank-local G-flat → compact G-bbox → pruned IFFT → centroid sample → optional Bloch phase; see docs/architecture/zeta_fit_mubatch.md."""
     fft_grid_t = tuple(int(s) for s in fft_grid)
     plan = (sphere_tx if sphere_tx is not None else active_sphere_plan(fft_grid_t))
     if plan is None:
@@ -628,7 +628,7 @@ def gflat_to_rmu(
     chunk_size: int | None = None,
     sphere_tx: CompactSphereTransform | None = None,
 ) -> jax.Array:
-    """ψ(G-flat) → ψ at centroid grid points, fused over all (k, n); see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """ψ(G-flat) → ψ at centroid grid points, fused over all (k, n); see docs/architecture/zeta_fit_mubatch.md."""
     fft_grid_t = tuple(int(s) for s in fft_grid)
     nx, ny, nz = fft_grid_t
     n_rtot = nx * ny * nz
@@ -967,7 +967,7 @@ def accumulate_rchunk_to_gflat(
     planes: jax.Array | None = None,
     plane_axis: int | None = None,
 ) -> jax.Array:
-    """Add ``FFT(pad(phase(rchunk)))[sphere_idx]`` into ``gflat_acc``; see docs/architecture/zeta_fit_face_psi_cct.md.
+    """Add ``FFT(pad(phase(rchunk)))[sphere_idx]`` into ``gflat_acc``; see docs/architecture/zeta_fit_mubatch.md.
 
     With ``planes`` (the tile's ``(n_p,)`` plane coordinates along
     ``plane_axis``, ``-1`` padded; requires ``r_indices``) the transform
@@ -1276,7 +1276,7 @@ def apply_bloch_phase(
     *,
     sign: int = 1,
 ) -> jax.Array:
-    """box × exp(sign · 2πi k·r) applied as three separable 1D multiplies; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """box × exp(sign · 2πi k·r) applied as three separable 1D multiplies; see docs/architecture/zeta_fit_mubatch.md."""
     nx, ny, nz = (int(s) for s in fft_grid)
     fx = jnp.arange(nx, dtype=jnp.float64) / nx
     fy = jnp.arange(ny, dtype=jnp.float64) / ny
@@ -1307,7 +1307,7 @@ def apply_bloch_phase_at(
     *,
     sign: int = 1,
 ) -> jax.Array:
-    """``slab × exp(sign·2πi k·r)`` at arbitrary flat-r grid points; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """``slab × exp(sign·2πi k·r)`` at arbitrary flat-r grid points; see docs/architecture/zeta_fit_mubatch.md."""
     nx, ny, nz = (int(s) for s in fft_grid)
     r_len_i = int(flat_idx.shape[-1])
 
@@ -1350,7 +1350,7 @@ def apply_bloch_phase_on_slice(
     *,
     sign: int = 1,
 ) -> jax.Array:
-    """``slab × exp(sign·2πi k·r)`` over a contiguous flat-r slab; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """``slab × exp(sign·2πi k·r)`` over a contiguous flat-r slab; see docs/architecture/zeta_fit_mubatch.md."""
     r_len_i = int(r_len)
     return apply_bloch_phase_at(
         slab, kvecs_frac, fft_grid,
@@ -1390,7 +1390,7 @@ from common.collectives import single_device_mesh as process_local_mesh
 
 
 def _refuse_spinor_zero_fill(ns_want: int, ns_have: int, *, origin: str):
-    """Refuse a ψ spinor-extent mismatch instead of zero-filling it; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Refuse a ψ spinor-extent mismatch instead of zero-filling it; see docs/architecture/zeta_fit_mubatch.md."""
     raise ValueError(
         f"{origin}: refusing to zero-fill the spinor axis from {ns_have} to "
         f"{ns_want} components. meta.nspinor={ns_want} means this is a "
@@ -1405,7 +1405,7 @@ def _refuse_spinor_zero_fill(ns_want: int, ns_have: int, *, origin: str):
 def load_kpoint_fftbox_local(wfn, meta, k_idx, nb, *, b_lo: int = 0,
                              bispinor: bool = False,
                              bispinor_lift: str | None = None):
-    """One k-point's ψ in the FFT box, **process-local**; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """One k-point's ψ in the FFT box, **process-local**; see docs/architecture/zeta_fit_mubatch.md."""
     loader = wfn  # reuse top-level WfnLoader; do NOT re-open (would re-slurp coeffs)
     psi = loader.load_process_local(
         bands=(int(b_lo), int(nb)), k=[int(k_idx)], bispinor=bool(bispinor),
@@ -1421,13 +1421,13 @@ def load_kpoint_fftbox_local(wfn, meta, k_idx, nb, *, b_lo: int = 0,
 
 
 def load_kpoint_fftbox(wfn, sym, meta, k_idx, nb):
-    """Load a single k-point's wavefunction into the FFT box on GPU; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Load a single k-point's wavefunction into the FFT box on GPU; see docs/architecture/zeta_fit_mubatch.md."""
     del sym
     return load_kpoint_fftbox_local(wfn, meta, k_idx, nb)
 
 
 def get_enk_bandrange(wfn, sym, bandrange, sigma_bandrange, nspinor=None):
-    """Return band energies and per-band weights for a given band window; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Return band energies and per-band weights for a given band window; see docs/architecture/zeta_fit_mubatch.md."""
     nspinor = int(wfn.nspinor) if nspinor is None else int(nspinor)
     # Energies are stored on irreducible k; expand to full k using mapping.
     band_lo = int(bandrange[0])
@@ -1484,7 +1484,7 @@ def load_psi_gflat_padded(
     sharding: P = band_sphere_spec(),
     bispinor_lift: str | None = None,
 ) -> "jax.Array | None":
-    """One capped + zero-padded ψ(G-flat) load — THE shared load dance; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """One capped + zero-padded ψ(G-flat) load — THE shared load dance; see docs/architecture/zeta_fit_mubatch.md."""
     b_lo, b_hi = int(bands[0]), int(bands[1])
     nb_total = b_hi - b_lo
     divisor = spec_divisor(mesh_xy, sharding, axis=1)
@@ -1526,7 +1526,7 @@ def prepare_rchunk_carrier(
     n_rtot: int,
     product_r_spec: P | None,
 ):
-    """Plan and finish the canonical band-sharded r-chunk carrier; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Plan and finish the canonical band-sharded r-chunk carrier; see docs/architecture/zeta_fit_mubatch.md."""
     r_start = int(r_start)
     r_end = int(r_end)
     n_rtot = int(n_rtot)
@@ -2499,7 +2499,7 @@ def load_centroids_band_chunked(
     full_k_rows=None,
     faces: str = "xy",
 ) -> tuple[jax.Array, ...]:
-    """Produce centroid faces from bounded WFN tiles; see docs/architecture/zeta_fit_face_psi_cct.md.
+    """Produce centroid faces from bounded WFN tiles; see docs/architecture/zeta_fit_mubatch.md.
 
     ``faces='xy'`` (default) returns the ``(Y, X)`` pair: ``Y (nk, nb, ns,
     mu)`` at ``P(None, None, None, 'y')`` and the conjugate ``X (nk, mu, nb,

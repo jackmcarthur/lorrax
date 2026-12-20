@@ -1,6 +1,6 @@
 # LORRAX: The LOw-scaling Real-space Real-Axis eXcited state package in BerkeleyGW
 
-> **Start here:** **[Master Index (`docs/master_index.md`)](docs/master_index.md)** · [Docs Register (`docs/index.md`)](docs/index.md#register) · [Support-Module Recipes](docs/architecture/support_modules_index.md) · [Drivers](docs/drivers.md) · [Quickstart](docs/quickstart.md)
+> **Start here:** **[Docs Register (`docs/index.md`)](docs/index.md#register)** · [Codebase Map (`docs/codebase.md`)](docs/codebase.md) · [Drivers](docs/drivers.md) · [Quickstart](docs/quickstart.md)
 
 LORRAX is a multi-GPU / multi-CPU JAX package implementing an $O(N^3)$-scaling real-frequency-axis formalism for full-frequency GW/QSGW (production route: QSGW with the [tangential $W$](docs/theory/tangential-w-model.md)), contour deformation, plasmon-pole, static COHSEX, four-current (bispinor) GW, and $O(N^4)$ $QSG\hat{W}$ ladder vertex corrections ($W_\mathrm{BSE}$), together with iterative Tamm–Dancoff and structure-preserving full Bethe–Salpeter equation (BSE) solvers, finite-$\mathbf{Q}$ exciton dispersion, quasiparticle band interpolation (`lorrax bands`), and real-time TD-aGW (`lorrax tdgw`). This provides large speedups relative to the canonical $O(N^4)$ plane-wave formalism in BerkeleyGW while operating directly on the real frequency axis.
 
@@ -38,6 +38,6 @@ srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
 
 ## Documentation & citation
 
-Start at **[`docs/master_index.md`](docs/master_index.md)** (the single-page Index of Indexes) or **[`docs/index.md`](docs/index.md)** (the documentation register mapping every fact to its single authoritative page). Build the site locally with `uv run --extra docs mkdocs serve`; users upgrading from an earlier `main` should read [`UPGRADE_NOTES.md`](UPGRADE_NOTES.md).
+Start at **[`docs/index.md`](docs/index.md#register)** (the documentation register mapping every fact to its single authoritative page) or **[`docs/codebase.md`](docs/codebase.md)** (the full `src/`, `services/`, and `tools/lint/` module map). Build the site locally with `uv run --extra docs mkdocs serve`; users upgrading from an earlier `main` should read [`UPGRADE_NOTES.md`](UPGRADE_NOTES.md).
 
-Contributors and coding agents working in this repository should read [`AGENTS.md`](AGENTS.md) and [`docs/architecture/support_modules_index.md`](docs/architecture/support_modules_index.md) before editing code. Academic citation metadata lives in [`CITATION.cff`](CITATION.cff).
+Contributors and coding agents working in this repository should read [`AGENTS.md`](AGENTS.md), [`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md), and [`docs/codebase.md`](docs/codebase.md) before editing code. Academic citation metadata lives in [`CITATION.cff`](CITATION.cff).

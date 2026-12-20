@@ -562,6 +562,7 @@ _MATHDX_PROBE_LOCK = threading.RLock()
 _MATHDX_DEFER_SEQ: list[int] = [0]
 _KCONV_DEMOTE_SEQ: list[int] = [0]
 _KDFT_PROBE_SEQ: list[int] = [0]
+_OUTER_DECODE_PREP_SEQ: list[int] = [0]
 
 
 def mathdx_refusal(kgrid, *, kminor: bool = False, optin: int | None = None) -> str:
@@ -1343,7 +1344,7 @@ def _probe_kconv_jit(root: str, cubin_dir: str):
 
 
 _DIST_INFO_INDEX: dict[tuple[str, ...], dict[str, str]] = {}
-_PKG_VERSION_CACHE: dict[tuple[str, tuple[str, ...] | int], str | None] = {}
+_PKG_VERSION_CACHE: dict[tuple[str, tuple[str, ...]], str | None] = {}
 
 
 def _canonical_dist_name(name: str) -> str:
@@ -1408,7 +1409,8 @@ def _read_dist_info_version(dist_info_dir: str) -> str | None:
 def _pkg_version_cached(name: str) -> str | None:
     """Memoized wheel version lookup without repeated CFS ``importlib.metadata`` miss storms."""
     import sys
-    # Honour explicit test monkeypatches on importlib.metadata.version transparently.
+    # Honour explicit test monkeypatches on importlib.metadata.version transparently
+    # without caching by raw id(ver_fn) (zero CFS overhead on test stubs).
     md = sys.modules.get("importlib.metadata")
     if md is not None:
         ver_fn = getattr(md, "version", None)
@@ -1416,17 +1418,10 @@ def _pkg_version_cached(name: str) -> str | None:
             getattr(ver_fn, "__module__", "") != "importlib.metadata"
             or getattr(ver_fn, "__qualname__", "") != "version"
         ):
-            key = (name, id(ver_fn))
-            if key in _PKG_VERSION_CACHE:
-                return _PKG_VERSION_CACHE[key]
             try:
-                ver = ver_fn(name)
+                return ver_fn(name)
             except Exception:                                     # noqa: BLE001
-                ver = None
-            if len(_PKG_VERSION_CACHE) >= 32:
-                _PKG_VERSION_CACHE.clear()
-            _PKG_VERSION_CACHE[key] = ver
-            return ver
+                return None
 
     paths = tuple(sys.path)
     key = (name, paths)
@@ -1662,6 +1657,28 @@ def _check_kgrid(kgrid, backend: str) -> tuple[int, int, int]:
 _PREWARM_COORD_LOCK = threading.Lock()
 _PREWARM_PENDING: dict[str, tuple[tuple[int, ...], int]] = {}
 _PREWARM_DONE: set[str] = set()
+_PREWARM_KGRIDS: set[tuple[int, int, int]] = set()
+_PREWARM_PLANES: set[tuple[int, int]] = set()
+
+
+def _prewarm_scope_active(
+    kgrid: tuple[int, ...] | None = None,
+    *,
+    plane: tuple[int, int] | None = None,
+) -> bool:
+    """True at P > 1 once a partitioned prewarm scope covers ``kgrid`` or ``plane``.
+
+    Scoped per-``kgrid`` / per-``plane`` so a later distinct grid in the same
+    process (e.g. BSE fine-grid or multi-grid tests) still gets factory prewarm.
+    """
+    if int(jax.process_count()) <= 1:
+        return False
+    with _PREWARM_COORD_LOCK:
+        if kgrid is not None:
+            return tuple(int(v) for v in kgrid) in _PREWARM_KGRIDS
+        if plane is not None:
+            return (int(plane[0]), int(plane[1])) in _PREWARM_PLANES
+        return bool(_PREWARM_PENDING or _PREWARM_DONE)
 
 
 def _cubin_cache_locality(cache: str) -> tuple[bool, int, int, str]:
@@ -1898,8 +1915,13 @@ def wait_prewarm_ready(
     return waited
 
 
-def _mathdx_common(*, wait_prewarm: bool = True) -> dict:
-    """String attributes every mathdx handler takes (triggers node-local header staging)."""
+def _mathdx_common(*, wait_prewarm: bool = False) -> dict:
+    """String attributes every mathdx handler takes (triggers node-local header staging).
+
+    ``wait_prewarm`` defaults to ``False`` so JAX tracing/lowering never drains
+    ``PrewarmPool`` in the foreground before WFN I/O completes; runtime execution
+    entry points call :func:`wait_prewarm_ready` explicitly.
+    """
     stage_nvrtc_headers()
     cdir = cubin_cache_dir()
     if wait_prewarm:
@@ -2035,23 +2057,43 @@ def _prepare_outer_decode_prewarm(
     Prevents cross-rank compile-agreement divergence when ``leader_partition=True``
     runs NVRTC compilation only on leader ranks (each rank lowers & compiles the
     identical 1-op HLO; NVRTC itself executes only inside the FFI call on leaders).
-    Returns ``{}`` when a native C prewarm hook exists or the CUDA leg is absent.
+    Returns ``{}`` when a native C prewarm hook exists, the CUDA leg is absent, or
+    any rank cannot prepare (collectively agreed across all ranks when ``P > 1``).
     """
     if not outer_targets:
         return {}
+    ready = False
+    dev = None
+    root = cdir = ""
     try:
         from ffi.common import ffi_loader
         lib = ffi_loader.loaded_lib("CUDA")
         if lib is None:
             lib = ffi_loader.get_lib("CUDA")
-        if getattr(lib, "lrx_kconv_prewarm_outer_decode", None) is not None:
-            return {}
-        _require_target(KCONV_KLEAD_OUTER_DECODE_TARGET, "CUDA")
-        dev = _local_mesh_dev(mesh)
-        common = _mathdx_common(wait_prewarm=False)
-        root, cdir = common["mathdx_root"], common["cubin_dir"]
-        if not root or not cdir:
-            return {}
+        if getattr(lib, "lrx_kconv_prewarm_outer_decode", None) is None:
+            _require_target(KCONV_KLEAD_OUTER_DECODE_TARGET, "CUDA")
+            dev = _local_mesh_dev(mesh)
+            common = _mathdx_common(wait_prewarm=False)
+            root, cdir = common["mathdx_root"], common["cubin_dir"]
+            ready = bool(root and cdir)
+    except Exception:  # noqa: BLE001
+        ready = False
+    if int(jax.process_count()) > 1 and _prewarm_kv_client() is not None:
+        try:
+            from ffi.common.broadcast import reduce_bytes_to_all
+            _OUTER_DECODE_PREP_SEQ[0] += 1
+            agreed = reduce_bytes_to_all(
+                np.asarray([int(ready)], dtype=np.uint8),
+                key=f"lorrax/kconv/outer_dec_prep/v1/{_OUTER_DECODE_PREP_SEQ[0]}",
+                reduce=lambda rows: np.asarray(
+                    [int(all(int(r[0]) for r in rows))], dtype=np.uint8),
+            )
+            ready = bool(int(agreed[0]))
+        except Exception:  # noqa: BLE001
+            ready = False
+    if not ready:
+        return {}
+    try:
         compiled: dict[tuple, object] = {}
         with jax.default_device(dev):
             for t in outer_targets:
@@ -2083,7 +2125,13 @@ def _prewarm_outer_decode(
     *,
     compiled=None,
 ) -> None:
-    """Best-effort NVRTC prewarm of ``kconv_outer_dec`` for one ``(kgrid, K, mb, conj_r, v_real)``."""
+    """Best-effort NVRTC prewarm of ``kconv_outer_dec`` for one ``(kgrid, K, mb, conj_r, v_real)``.
+
+    Never lowers or compiles a JAX program on a subset of ranks: when the optional
+    C hook ``lrx_kconv_prewarm_outer_decode`` is absent and no lockstep-compiled
+    executable was supplied via ``compiled``, skips cleanly so ``P > 1`` leader
+    ranks cannot diverge in ``_compile_sequence`` / compile agreement.
+    """
     try:
         from ffi.common import ffi_loader
         lib = ffi_loader.get_lib("CUDA")
@@ -2097,24 +2145,9 @@ def _prewarm_outer_decode(
                 common["mathdx_root"].encode(), common["cubin_dir"].encode(),
             )
             return
-        dev = _local_mesh_dev(mesh)
         if compiled is None:
-            _require_target(KCONV_KLEAD_OUTER_DECODE_TARGET, "CUDA")
-            common = _mathdx_common(wait_prewarm=False)
-            root, cdir = common["mathdx_root"], common["cubin_dir"]
-            if not root or not cdir:
-                return
-            fn = _outer_decode_prewarm_program(
-                (int(nkx), int(nky), int(nkz)),
-                max(1, int(k_width) // 4),
-                int(mb),
-                int(bool(conj_r)),
-                int(bool(v_real)),
-                root,
-                cdir,
-            )
-            with jax.default_device(dev):
-                compiled = fn.lower().compile()
+            return
+        dev = _local_mesh_dev(mesh)
         with jax.default_device(dev):
             out = compiled()
             jax.block_until_ready(out)
@@ -2132,6 +2165,7 @@ def prewarm_bse_kgrid(
     n_cond: int | None = None,
     tda: bool = True,
     v_real: bool | None = None,
+    include_grid: bool = True,
     include_outer_decode: bool = True,
 ) -> None:
     """Best-effort background NVRTC prewarm of BSE k-FFT/k-conv + ``kconv_outer_dec`` cubins (CUDA-only).
@@ -2153,15 +2187,17 @@ def prewarm_bse_kgrid(
             )
             if include_outer_decode else ()
         )
-        targets: list[tuple] = [
-            ("grid", 5, *kg, int(ns)),
-            ("grid", 2, *kg, int(ns)),
-        ]
+        targets: list[tuple] = (
+            [("grid", 5, *kg, int(ns)), ("grid", 2, *kg, int(ns))]
+            if include_grid else []
+        )
         outer_targets: list[tuple] = [
             ("outer_dec", *kg, k_w, mb, conj_r, vr)
             for k_w, mb, conj_r, vr in outer_specs
         ]
         targets.extend(outer_targets)
+        if not targets:
+            return
         n_proc = int(jax.process_count())
         if n_proc > 1 and leader_partition:
             cdir = cubin_cache_dir()
@@ -2178,13 +2214,16 @@ def prewarm_bse_kgrid(
                         else:
                             _prewarm_mathdx(mesh, *t)
             finally:
+                with _PREWARM_COORD_LOCK:
+                    _PREWARM_KGRIDS.add(kg)
                 scope = _prewarm_scope_digest("bse", kg, int(ns), outer_specs, host_tag)
                 _register_prewarm_coordination(scope, leaders, my_rank=eff_rank)
             return
+        prepared = _prepare_outer_decode_prewarm(mesh, outer_targets) if outer_targets else {}
         stage_nvrtc_headers()
         for t in targets:
             if t[0] == "outer_dec":
-                _prewarm_outer_decode(mesh, *t[1:])
+                _prewarm_outer_decode(mesh, *t[1:], compiled=prepared.get(t))
             else:
                 _prewarm_mathdx(mesh, *t)
     except Exception as exc:  # noqa: BLE001
@@ -2235,6 +2274,10 @@ def prewarm_gw_kgrid(
             len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
             and math.prod(kg) > 2 and kconv_backend(mesh, kg) == "mathdx"
         )
+        staged_pair = False
+        if kconv_ok:
+            _pair_refusal = pair_resident_refusal(kg)
+            staged_pair = bool(_pair_refusal) and not str(_pair_refusal).startswith("no CUDA driver")
         if n_proc <= 1:
             if plane_spec is not None:
                 nb, nc, rows = (int(v) for v in plane_spec)
@@ -2251,6 +2294,10 @@ def prewarm_gw_kgrid(
                     | (4 if tangential else 0)
                     | (8 if include_m7 else 0)
                 )
+                if staged_pair:
+                    # Skip doomed mode 1/6 (trigger_mode=6 immediately refuses SMEM)
+                    # and prewarm mode=3 via kPrewarmChiM11fWhole (bit 1).
+                    chi_flags |= (16 | 1)
                 _prewarm_mathdx(mesh, "run", *kg, int(ns), int(pair_variant), int(chi_flags))
             return
 
@@ -2259,15 +2306,24 @@ def prewarm_gw_kgrid(
         # wait_prewarm_ready.
         cdir = cubin_cache_dir()
         _shared, eff_rank, eff_world, host_tag = _cubin_cache_locality(cdir)
-        targets: list[tuple] = []
+        targets: list[tuple | None] = []
         if plane_spec is not None:
             nb, nc, rows = (int(v) for v in plane_spec)
             targets.append(("plane", nb, nc, rows))
         if fourier_pair is not None:
             n1, k1, n2, k2 = (int(v) for v in fourier_pair)
             targets.append(("pair", n1, k1, n2, k2))
+        elif plane_spec is not None and eff_world > 1:
+            # Reserve slot 1 for the deferred _prewarm_zeta_fourier_pair(leader_rank=1)
+            # call so fourier_pair does not pile onto rank 0 or collide with Stage-1 kconv.
+            targets.append(None)
         if kconv_ok:
-            targets.append(("run", *kg, int(ns), int(pair_variant), 0))
+            if staged_pair:
+                # Resident mode 1/6 exceeds opt-in SMEM; skip doomed mode 1/6 and emit
+                # chi_flags = 16|1 so C++ enqueue_siblings prewarms mode=3 immediately.
+                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 1))
+            else:
+                targets.append(("run", *kg, int(ns), int(pair_variant), 0))
             # Prioritize tangential (m11q) and mode-7/mode-3 ahead of auxiliary minimax
             # branches so 4-GPU node-local partitions drain critical Stage 2/3 cubins first.
             if tangential:
@@ -2275,12 +2331,16 @@ def prewarm_gw_kgrid(
             if include_m7:
                 targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 8))
             if minimax:
-                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 1))
+                if not staged_pair:
+                    targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 1))
                 targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 2))
-        if not targets:
+        if not any(t is not None for t in targets):
             return
-        leaders = tuple(range(min(eff_world, len(targets))))
-        my_targets = [t for i, t in enumerate(targets) if (i % eff_world) == eff_rank]
+        leaders = tuple(sorted({i % eff_world for i, t in enumerate(targets) if t is not None}))
+        my_targets = [
+            t for i, t in enumerate(targets)
+            if t is not None and (i % eff_world) == eff_rank
+        ]
         try:
             for t in my_targets:
                 kind = t[0]
@@ -2291,16 +2351,24 @@ def prewarm_gw_kgrid(
                         prewarm_plane_fft(mesh, t[1], t[2], t[3])
                 elif kind == "pair":
                     try:
-                        prewarm_fourier_pair(mesh, t[1], t[2], t[3], t[4], has_pre_k=True, leader_rank=eff_rank)
+                        prewarm_fourier_pair(
+                            mesh, t[1], t[2], t[3], t[4],
+                            has_pre_k=True, leader_rank=eff_rank, _register_coord=False,
+                        )
                     except TypeError:
                         prewarm_fourier_pair(mesh, t[1], t[2], t[3], t[4])
                 else:
                     _prewarm_mathdx(mesh, *t)
         finally:
+            with _PREWARM_COORD_LOCK:
+                if kconv_ok:
+                    _PREWARM_KGRIDS.add(kg)
+                if plane_spec is not None:
+                    _PREWARM_PLANES.add((int(plane_spec[0]), int(plane_spec[1])))
             scope = _prewarm_scope_digest(
                 "gw", kg, int(ns), int(pair_variant), bool(minimax),
-                bool(tangential), bool(include_m7), plane_spec, fourier_pair,
-                host_tag,
+                bool(tangential), bool(include_m7), bool(staged_pair),
+                plane_spec, fourier_pair, host_tag,
             )
             _register_prewarm_coordination(scope, leaders, my_rank=eff_rank)
     except Exception:  # noqa: BLE001
@@ -2316,6 +2384,7 @@ def prewarm_fourier_pair(
     *,
     has_pre_k: bool = False,
     leader_rank: int | None = None,
+    _register_coord: bool = True,
 ) -> None:
     """Best-effort background NVRTC precompile of a LocalFourierPlan cuBLASDx pair (CUDA-only)."""
     try:
@@ -2355,9 +2424,10 @@ def prewarm_fourier_pair(
                     else:
                         fn(dev, int(n1), int(k1), int(n2), int(k2), root.encode(), cdir.encode())
             finally:
-                if leader_rank is None:
+                if _register_coord:
                     scope = _prewarm_scope_digest(
-                        "fourier_pair", int(n1), int(k1), int(n2), int(k2), bool(has_pre_k), host_tag)
+                        "fourier_pair", int(n1), int(k1), int(n2), int(k2),
+                        bool(has_pre_k), int(owner), host_tag)
                     _register_prewarm_coordination(scope, (owner,), my_rank=eff_rank)
             return
 
@@ -2867,7 +2937,8 @@ def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
         _require_target(KCONV_PARENT_TARGET, "CUDA")
         pair_variant = (int(close_conj) | (2 if equal_windows else 0)
                         | ((n_vtx - 1) << 2) | (16 if (q_static is not None or close_conj) else 0))
-        _prewarm_mathdx(mesh, "grid", 1, *kg, ns, pair_variant)
+        if not _prewarm_scope_active(kg):
+            _prewarm_mathdx(mesh, "grid", 1, *kg, ns, pair_variant)
         cm = int(bool(centroid_major)) | (2 if close_conj else 0) | (4 if equal_windows else 0)
         attrs = _pair_ffi_attrs(kg, scale, pl_all, phl_all, pr_all, phr_all, _mathdx_common(),
                                 centroid_major=np.int64(cm))
@@ -2971,7 +3042,8 @@ def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l=None, phase_l=None, perm_r
         _require_target(KCONV_PLANE_TARGET, "CUDA")
         pair_variant = (int(close_conj) | (2 if equal_windows else 0)
                         | ((n_vtx - 1) << 2) | (16 if (q_static is not None or close_conj) else 0))
-        _prewarm_mathdx(mesh, "grid", 6, *kg, ns, pair_variant)
+        if not _prewarm_scope_active(kg):
+            _prewarm_mathdx(mesh, "grid", 6, *kg, ns, pair_variant)
         native_target, build_attrs = KCONV_PLANE_TARGET, _mathdx_common()
     elif not equal_windows and q_static is None and not stacked:
         target = rocm_plane_target(mesh, kgrid, ns, close_conj=close_conj)
@@ -3370,7 +3442,8 @@ def make_plane_fft_gather(mesh: Mesh, plane_from_col, n_col: int, plane_shape) -
         return _xla
     _require_target(PLANE_FFT_GATHER_TARGET, "CUDA")
     rows, gidx = _plane_gather_tables(pfc, n_col, nb, nc)
-    _prewarm_mathdx(mesh, "plane", nb, nc, sb[0], sc[0], max(1, int(rows.size)))
+    if not _prewarm_scope_active(plane=(int(nb), int(nc))):
+        _prewarm_mathdx(mesh, "plane", nb, nc, sb[0], sc[0], max(1, int(rows.size)))
     attrs = dict(nb=np.int64(nb), nc=np.int64(nc), b1=np.int64(sb[0]), c1=np.int64(sc[0]),
                  **_mathdx_common())
     announce_once(("plane_fft", nb, nc),
@@ -4297,14 +4370,51 @@ def make_kfft_klead_unfold(mesh: Mesh, kgrid, tables, *, norm: str | None = "ort
     return fn
 
 
-def chi_unfold_scratch_bytes(kgrid, ns: int, tile_bytes: int, optin: int | None = None) -> int:
-    """Per-rank runtime scratch bytes for CUDA mode 11 (0 on single arm)."""
+def chi_unfold_scratch_bytes(
+    kgrid,
+    ns: int,
+    tile_bytes: int,
+    optin: int | None = None,
+    *,
+    pairs: int | None = None,
+    n_parent: int = 1,
+    q_store: bool = False,
+) -> int:
+    """Per-rank runtime scratch bytes for CUDA mode 11 (0 on single arm).
+
+    Matches ``KleadChiUnfoldImpl`` / ``KleadChiUnfoldQ`` in
+    ``kconv_mathdx_cuda_ffi.cc``: when the single-arm SMEM kernel fits,
+    runtime scratch is 0; otherwise ``KleadChiUnfold`` (``q_store=False``)
+    allocates up to ``min(tile_bytes, 1 GiB)`` (or ``chunk * per_pair``
+    when ``pairs`` is given), whereas ``KleadChiUnfoldQ`` (``q_store=True``)
+    allocates ``chunk * per_pair`` with ``per_pair = nk * (2*ns^2 + 1) * 16``
+    and ``chunk = max(1, min(pairs, (1 << 30) // per_pair))`` (up to 1 GiB).
+    """
     nx, ny, nz = (int(v) for v in kgrid)
     have = _optin_smem_bytes() if optin is None else int(optin)
-    grp = 2 * int(ns) * int(ns)
-    if have is not None and grp * (((nx * ny * (nz | 1)) | 1) * 16) <= have:
+    ns_i = int(ns)
+    grp = 2 * ns_i * ns_i
+    q_stat = (
+        (((2 * ny * nz + 15) // 16) * 16 + ((2 * nz + 15) // 16) * 16 + 16)
+        if q_store else 0
+    )
+    if have is not None and grp * (((nx * ny * (nz | 1)) | 1) * 16) + q_stat <= have:
         return 0
-    return max(nx * ny * nz * grp * 16, min(int(tile_bytes), 1 << 30))
+    nk = nx * ny * nz
+    per_pair = nk * (grp + (1 if q_store else 0)) * 16
+    cap = 1 << 30
+    if pairs is not None:
+        p_i = max(1, int(pairs))
+        eff = cap if q_store else max(0, min(int(tile_bytes), cap))
+        chunk = max(1, min(p_i, eff // per_pair))
+        return chunk * per_pair
+    if q_store:
+        if int(tile_bytes) <= 1:
+            return per_pair
+        pairs_upper = max(1, int(tile_bytes) // (16 * max(1, int(n_parent)) * ns_i * ns_i))
+        chunk = max(1, min(pairs_upper, cap // per_pair))
+        return chunk * per_pair
+    return max(per_pair, min(int(tile_bytes), cap))
 
 
 def klead_unfold_scratch_bytes(kgrid, ns: int, pairs: int, optin: int | None = None,
@@ -4371,7 +4481,7 @@ def _make_chi_unfold_impl(mesh: Mesh, kgrid, tables, *, label: str, norm: str | 
     if backend == "mathdx":
         _require_target(cuda_target, "CUDA")
         native_target, is_rocm = cuda_target, False
-        use_kf = (not is_vertex) and ns <= 2 and chi_unfold_scratch_bytes(kg, ns, 1) == 0
+        use_kf = (not is_vertex) and ns <= 2 and chi_unfold_scratch_bytes(kg, ns, 1, q_store=q_store) == 0
     else:
         native_target = rocm_kbox_target(mesh, kg, rocm_factory, ns)
         is_rocm, use_kf = native_target is not None, False
@@ -4404,8 +4514,12 @@ def _make_chi_unfold_impl(mesh: Mesh, kgrid, tables, *, label: str, norm: str | 
             apply_q = _apply_q
 
         def apply_tables(acc, gv, gc, alpha, gvt, gct, conj_src, t, live):
-            scratch_fn = kdft_kbox_chi_scratch_bytes if is_rocm else chi_unfold_scratch_bytes
-            budget = int(scratch_bytes) if scratch_bytes is not None else scratch_fn(kg, ns, int(gv.size) * 16)
+            if scratch_bytes is not None:
+                budget = int(scratch_bytes)
+            elif is_rocm:
+                budget = kdft_kbox_chi_scratch_bytes(kg, ns, int(gv.size) * 16)
+            else:
+                budget = chi_unfold_scratch_bytes(kg, ns, int(gv.size) * 16, q_store=False)
             base_args = (flat(gv), flat(gvt), flat(gc), flat(gct),
                          t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin)
             attrs = _kgrid_attrs(kg, si=np.float64(si), conj_trs=np.int64(2 if conj_src else 0),
@@ -4753,8 +4867,12 @@ def fourier_plan_build_attrs(leg: str, *, n_gemm: int) -> dict:
     return {k: cubin_cache_dir() for k in names}
 
 
-def pair_build_attrs(*, wait_prewarm: bool = True) -> dict:
-    """Fused cuBLASDx pair build attributes when installed wheel meets :data:`PAIR_MATHDX_MIN_VERSION`, else ``{}``."""
+def pair_build_attrs(*, wait_prewarm: bool = False) -> dict:
+    """Fused cuBLASDx pair build attributes when installed wheel meets :data:`PAIR_MATHDX_MIN_VERSION`, else ``{}``.
+
+    ``wait_prewarm`` defaults to ``False`` so JAX tracing/lowering never blocks
+    on background ``PrewarmPool`` builds before WFN I/O completes.
+    """
     from ffi.gate import announce_once
     root = mathdx_root()
     wheel = _pkg_version_cached("nvidia-mathdx")

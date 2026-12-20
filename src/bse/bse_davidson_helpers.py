@@ -1225,17 +1225,46 @@ def payload_w_r(data, mesh_xy, sh, *, include_W=True):
             data["W_R"] = w_r
         else:
             from common.fft_helpers import get_donated_kfft_kminor
-            from bse.bse_stack_matvec import maybe_real_w_r
+            from bse.bse_stack_matvec import maybe_real_w_r, _agreed_w_room_limit
+            from common.gpu_utils import device_budget_bytes
             ifft = get_donated_kfft_kminor(
                 mesh_xy, kgrid, sh.W.spec, kind="ifftn", norm="ortho")
             w_r = ifft(data["W_q"])
             data["W_q"] = None      # release the caller-side reference
-            data["W_R"] = maybe_real_w_r(w_r, mesh_xy)
+            if (isinstance(w_r, jax.Array) and not isinstance(w_r, jax.core.Tracer)
+                    and jnp.dtype(w_r.dtype) == jnp.dtype(jnp.complex128)):
+                local_bytes = int(w_r.nbytes) // max(int(mesh_xy.size), 1)
+                room_lim = _agreed_w_room_limit(device_budget_bytes())
+                if (local_bytes // 2) <= room_lim:
+                    w_eff = maybe_real_w_r(w_r, mesh_xy)
+                    if w_eff is not w_r:
+                        try:
+                            if not w_r.is_deleted():
+                                w_r.delete()
+                        except Exception as exc:
+                            from common.log import get_logger as _get_logger
+                            _get_logger(__name__).debug("payload_w_r: ignored W_R delete error: %s", exc)
+                        w_r = w_eff
+            data["W_R"] = w_r
     elif (isinstance(data["W_R"], jax.Array)
           and not isinstance(data["W_R"], jax.core.Tracer)
           and jnp.dtype(data["W_R"].dtype) == jnp.dtype(jnp.complex128)):
-        from bse.bse_stack_matvec import maybe_real_w_r
-        data["W_R"] = maybe_real_w_r(data["W_R"], mesh_xy)
+        from bse.bse_stack_matvec import maybe_real_w_r, _agreed_w_room_limit
+        from common.gpu_utils import device_budget_bytes
+        w_r = data["W_R"]
+        local_bytes = int(w_r.nbytes) // max(int(mesh_xy.size), 1)
+        room_lim = _agreed_w_room_limit(device_budget_bytes())
+        if (local_bytes // 2) <= room_lim:
+            w_eff = maybe_real_w_r(w_r, mesh_xy)
+            if w_eff is not w_r:
+                data["W_R"] = w_eff
+                if w_r is not data.get("W_q"):
+                    try:
+                        if not w_r.is_deleted():
+                            w_r.delete()
+                    except Exception as exc:
+                        from common.log import get_logger as _get_logger
+                        _get_logger(__name__).debug("payload_w_r: ignored W_R delete error: %s", exc)
     return data["W_R"]
 
 

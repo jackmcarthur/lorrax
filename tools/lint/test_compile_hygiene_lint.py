@@ -93,19 +93,17 @@ _LEGACY_MULTIAXIS_ARANGE_RATCHET: dict[str, int] = {
     "src/gw/qsgw_utils.py": 1,
 }
 
-#: Upper-bound ratchet for legacy immediately-invoked ``shard_map(...)(...)`` sites
-#: outside ``@jax.jit`` / ``@cuda_lhs_jit`` (mostly traced helpers called inside
-#: outer JITs).  ``src/gw/tangential_reduction.py``, ``unfold_load.py``, and every
-#: other module are held strictly at ZERO; counts may only shrink toward 0.
+#: Exact bidirectional ratchet (actual == budget) for legacy immediately-invoked
+#: ``shard_map(...)(...)`` sites outside ``@jax.jit`` / ``@cuda_lhs_jit`` (mostly
+#: traced helpers called inside outer JITs).  Every unlisted module is held strictly
+#: at ZERO; stale entries fail the test so cleanups lock in immediately.
 _LEGACY_UNJITTED_SHARD_MAP_RATCHET: dict[str, int] = {
     "src/bandstructure/fh_interp.py": 4,
     "src/common/collectives.py": 1,
-    "src/common/wfn_transforms.py": 2,
     "src/gw/ppm_tau_kernel.py": 1,
     "src/gw/subtile_stream.py": 4,
     "src/gw/tangential_gates.py": 1,
     "src/gw/tangential_pencil.py": 1,
-    "src/isdf/galerkin.py": 1,
 }
 
 #: Monotonic upper-bound ratchet for pre-existing non-``cuda_lhs_jit`` chunk-tiling
@@ -818,12 +816,15 @@ def test_no_immediately_invoked_unjitted_shard_map():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         text = path.read_text(encoding="utf-8")
         if "shard_map" not in text:
             continue
         rel = path.relative_to(ROOT).as_posix()
         hits = scan_unjitted_shard_map_calls(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _LEGACY_UNJITTED_SHARD_MAP_RATCHET.get(rel, 0)
         if len(hits) > budget:
             detail = "; ".join(f"L{ln} ({ch}): {s}" for ln, ch, s in hits)
@@ -835,6 +836,17 @@ def test_no_immediately_invoked_unjitted_shard_map():
         "want every shard_map wrapped in @jax.jit / @cuda_lhs_jit or cached jax.jit(shard_map(...)); "
         "why eager shard_map(...)(...) re-traces and recompiles on every invocation; "
         "fix wrap shard_map in a cached jax.jit program or enclose inside @jax.jit."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_LEGACY_UNJITTED_SHARD_MAP_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE compile-no-unjitted-shard-map (exact ratchet): stale "
+        "_LEGACY_UNJITTED_SHARD_MAP_RATCHET entries have slack ["
+        + " | ".join(stale) + "]; shrink or delete entries to lock in."
     )
 
 

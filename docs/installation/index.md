@@ -14,11 +14,14 @@ A LORRAX process needs three things.
    `pyproject.toml` pins. On NVIDIA GPUs the CUDA extra (`cuda12` or
    `cuda13`) also installs `nvidia-mathdx`, whose headers the k-convolution
    kernels are compiled from at run time ([k-convolution](../architecture/kconv.md)).
-2. **The native FFI pair**: `liblorrax_ffi_host.so` (the host leg: ScaLAPACK,
-   CBLAS, an FFTW3-ABI FFT and parallel HDF5) and `liblorrax_ffi.so`
-   (the CUDA leg: cuSOLVERMp, cuBLASMp, cuBLAS, cuFFT, the NVRTC-built
-   mathdx k-convolution and Fourier-plan kernels, and parallel HDF5). The
-   pair is required at every process count, P = 1 included, because there is
+2. **The native FFI pair (from three legs: CUDA, ROCm, CPU)**:
+   `liblorrax_ffi_host.so` (the CPU/host leg: ScaLAPACK, CBLAS, an FFTW3-ABI
+   FFT, and parallel HDF5) paired on GPU runs with either `liblorrax_ffi.so`
+   (the CUDA leg: cuSOLVERMp, cuBLASMp, cuBLAS, cuFFT, the NVRTC-built mathdx
+   k-convolution and Fourier-plan kernels, and parallel HDF5) or
+   `liblorrax_ffi_rocm.so` (the ROCm leg: hipFFT, rocBLAS, rocSOLVER, ELPA,
+   hipRTC k-convolution, and parallel HDF5). The host/device pair is required
+   at every process count, P = 1 included, because there is
    no pure-JAX implementation of the k-convolution, the distributed linear
    algebra or the slab I/O to fall back to
    ([decisions](../architecture/decisions.md)). How the pair is built,

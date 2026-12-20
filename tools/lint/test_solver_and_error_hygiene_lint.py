@@ -65,8 +65,8 @@ _RULE_7B_PREFIXES = (
     "services/",
 )
 
-#: Exact empirical legacy ceiling for benign teardown/cleanup ``except ...: pass`` sites.
-#: Core BSE and non-F-A GW/distrib_la files are held strictly at 0.
+#: Exact bidirectional legacy ratchet (actual == budget) for benign teardown/cleanup
+#: ``except ...: pass`` sites. Core BSE and non-F-A GW/distrib_la files are held at 0.
 _RULE_7B_RATCHET: dict[str, int] = {
     "services/distrib_la/src/distrib_la/loader.py": 1,
     "services/lxkit/src/lxkit/collectives.py": 1,
@@ -75,11 +75,10 @@ _RULE_7B_RATCHET: dict[str, int] = {
     "services/lxkit/src/lxkit/native_provider.py": 1,
     "services/symmetry_maps/src/symmetry_maps/density_symmetry_check.py": 1,
     "services/wfn_loader/src/wfn_loader/loader.py": 1,
-    "src/file_io/_slab_io_contig.py": 2,
+    "src/file_io/_slab_io_contig.py": 1,
     "src/file_io/_slab_io_rank.py": 1,
     "src/file_io/epsreader.py": 1,
-    "src/file_io/restart_bundle.py": 3,
-    "src/gw/isdf_fitting.py": 1,
+    "src/file_io/restart_bundle.py": 1,
     "src/isdf/core.py": 1,
 }
 
@@ -400,6 +399,7 @@ def test_rule_7b_no_silent_bare_except_pass():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if not rel.startswith(_RULE_7B_PREFIXES) or "/bench/" in rel:
@@ -408,6 +408,8 @@ def test_rule_7b_no_silent_bare_except_pass():
         if "except" not in text:
             continue
         hits = scan_bare_except_pass(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _RULE_7B_RATCHET.get(rel, 0)
         if len(hits) > budget:
             detail = "; ".join(f"L{ln}: {msg}" for ln, msg in hits)
@@ -418,6 +420,16 @@ def test_rule_7b_no_silent_bare_except_pass():
         "silently swallowed with `pass` [" + " | ".join(violations) + "]; "
         "want narrow exception types or explicit debug/warning logging; "
         "why silent `except Exception: pass` hides solver, budget, and prewarm failures."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_RULE_7B_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE solver-hygiene (Rule 7B exact ratchet): stale _RULE_7B_RATCHET entries "
+        "have slack [" + " | ".join(stale) + "]; shrink or delete entries to lock in."
     )
 
 

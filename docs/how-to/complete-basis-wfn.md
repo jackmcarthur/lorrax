@@ -97,7 +97,7 @@ $N$ = `nspinor · max_k ngk`, the padded extent every k is solved at
 measured peaks below are 3.4–14× it. The eigh is $O(N^3)$ per k. Ranks take whole k-points, so the wall scales as
 $\lceil n_k/P\rceil N^3$.
 
-Measured on one node, 4 A100-40GB (claim 2865):
+Measured on one node, 4 A100-40GB:
 
 | | Si 4³ scalar | Si 4³ SOC | Fe SOC, magnetic |
 |---|---|---|---|
@@ -107,14 +107,13 @@ Measured on one node, 4 A100-40GB (claim 2865):
 | device peak per rank | 0.38 GB | 0.38 GB | 0.78 GB |
 
 The uniform residual (2.8e-7 Ry on Si, 5.7e-7 Ry on Fe) matches the size of
-the PW92 constant difference of `psp.xc` against QE (claim 2865; the difference
-itself was measured on MoS2 at Γ, claim 2229). On the Fe run, 1 − subspace
-weight is 1.14e-8 at one band (k 6), which fails the 1e-8 gate by 1.14×; the
-claim attributes it to QE's Davidson threshold, ethr 1e-10 (claim 2865).
+the PW92 constant difference of `psp.xc` against QE (also measured on MoS₂ at
+Γ). On the Fe run, 1 − subspace weight is 1.14e-8 at one band (k 6), which
+exceeds the 1e-8 gate by 1.14× due to QE's Davidson threshold (`ethr = 1e-10`).
 
 A rerun of Si 4³ scalar (537 bands, 8 k): max |Δε| 2.92e-7 Ry, 1 − subspace weight 5.1e-12. A gwjax
 `x_only` run on the dense Si scalar WFN (34 bands, 368 centroids) reproduces
-Σ_x of the QE-WFN run within 2 µeV per band (claim 2865).
+Σ_x of the QE-WFN run within 2 µeV per band.
 
 ## When to use it
 

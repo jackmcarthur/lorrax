@@ -1,5 +1,14 @@
 # The symmetry register
 
+> [!NOTE]
+> **Agent Invariant Summary (Symmetry & Unfolds):**
+> - **Single symmetry owner:** every operation table, k/q map, and unfold routes through `services/symmetry_maps` (`SymMaps(wfn)`) and `gw.centroid_k_unfold`; never hand-roll rotations, wraps, `R_cart`, determinants, or conjugations.
+> - **TRS is measured, never assumed:** `QgridTrsPolicy(trs_measured)` (required arg) is a no-op on TRS-breaking magnets and disables static TRIM $\Theta$-projection when `trs_measured = False`; bare charge reciprocity $V_{-q} = V_q^*$ is conjugation-equivariance and stays armed on ferromagnets.
+> - **Antiunitary & complex-$\tau$ rules:** antiunitary rows ($s \ge n_t$, $S = -M^T$) come from QE `data-file-schema.xml` (`t_rev`) or measured global TRS; complex-$\tau$ / time-ordered $\Sigma_c$ acts via `pair_transpose` ($W^T$, $\Sigma^T$), **never** `conj` (which flips $\mathrm{Im}\,\Sigma_c$).
+> - **Two distinct IBZs:** *file wedge* (`wfn.kpoints`, `nk_red`, `kirr_fullids`, `trs_reference="ibz_slab"`) vs *star wedge* (`star_select`, `KStarMap`, `trs_reference="star_row"`); never cross-index or jump star→file directly (go star→full→file).
+> - **Orbit-packed centroids & trivial view:** `PackedCentroidBasis` packs whole orbits per shard with per-shard interior zero pads (`packed_roundtrip_keep_mask`) for zero-comm axis-local unfolds; non-closed sets warn and switch to `SymMaps.trivial_view()` while retaining measured `trs_allowed`.
+> - **Frozen selection & wrap rules:** k-map picks highest stored parent then lowest op row; wraps round to grid integers before floor-division (`snap_to_grid_and_split_wrap`); on-disk files store canonical logical rows with storage stamps verified on read.
+
 This page lists every symmetry table a LORRAX run builds: who builds it, its
 shape, what it means, which kernel consumes it, and what refuses. The action
 the tables encode is derived in [Symmetry](../theory/symmetry.md). Signatures
@@ -211,13 +220,13 @@ Refusals:
 
 | kernel | operand → result | antiunitary rule | route | callers |
 |---|---|---|---|---|
-| `unfold_isdf_operator` | \((N^{\rm irr},n_L,n_R)\) `P(None,'x','y')` → \((N,n_L,n_R)\), same spec | `conj` (default) or `pair_transpose` | axis-local when `axis_local_sym_perm` is supplied; otherwise two all-to-alls per endpoint axis, at most one tile per rank, extents divisible by \(P\) | V (`v_q_g_flat`), RPA and ladder W (`screening`, `screening_bse`), q-parent restart readers, MPA pole fields (`pair_transpose`, zero wrap on Ω), photon blocks (axis-local, rectangular) |
+| `unfold_isdf_operator` | \((N^{\rm irr},n_L,n_R)\) `P(None,'x','y')` → \((N,n_L,n_R)\), same spec | `conj` (default) or `pair_transpose` | axis-local when `axis_local_sym_perm` is supplied; otherwise two all-to-alls per endpoint axis, at most one tile per rank, extents divisible by \(P\) | V (`v_q_g_flat`), RPA and ladder W (`screening`, `screening_bse`), q-parent restart readers, tangential pole fields (`pair_transpose`, zero wrap on Ω), photon blocks (axis-local, rectangular) |
 | `unfold_spin_centroid_operator` | \((n_{\rm parent},M,n_s,M,n_s)\) `P(None,'x',None,'y',None)` → \((N_k,\dots)\) | `pair_transpose` over the merged (μ, s) endpoint, partner from `operator_transpose` | axis-local only; spin action after the gather | `CentroidKUnfoldPlan.unfold_operator` ← `build_G` (χ₀ Green tiles, COHSEX, photon and tangential Σ); rectangular two-family Greens (charge × current, `right_k_unfold_plan`) for the static current χ₀ |
 | `unfold_load_tables` (`plan.unfold_load_tables()`) | plan tables → host `UnfoldLoadTables`: `row`, `trs` \((N_k)\); `lsrc`, `rsrc` \((N_k, M n_s)\) int32 shard-local sources (−1 = zero); `mph`, `nph` \((N_k, M n_s)\) complex128 umklapp phases with the TRS rule applied; `spin` \((N_k,n_s,n_s)\); `n_parent`; `mesh_shape` | `pair_transpose`: an antiunitary k reads the partner row | the `unfold_spin_centroid_operator` action as load tables; `local_unfold_load_tables` slices them per rank inside the `shard_map`. Refuses a source map that crosses a shard, parent rows outside \([0,n_{\rm parent})\) and a broken logical/padded split | the Σ τ sweep and static SX/RI through `ffi.fft.make_kconv_klead_unfold` (mathdx mode 7, which stores only the parent rows the projector reads); the q-wedge interactions (`symmetry_maps.QirrOperator`: static W, W − V, V) through `make_kfft_klead_unfold` (mode 9; `trs_rule="conj"`, `unfold_isdf_operator`'s Hermitian arm, no partner tile); `apply_unfold_load_tables_local` is the XLA composition (cpu leg) |
 | `unfold_operator_local` | one rank's tile inside the caller's `('x','y')` `shard_map` | `conj` or `pair_transpose` (`transposed_parent_local`) | local; tables are traced operands | tangential Σ (`mpa.sigma`) |
-| `isdf.core.parent_projector_kconv` | parent pair projectors → full-zone \(Z_q\) | `conj` | the `unfold_operator_local` action fused into the native k-convolution (`ffi.fft.make_fused_conv_kparent`), fed the plan's owner-local tables and `open_spin_block_coefficient` | ζ fit |
+| `isdf.core.c_q_from_psi_sm` (`_c_q_parent_program`) | parent pair projectors → full-zone \(Z_q\) | `conj` | the `unfold_operator_local` action fused into the native k-convolution (`ffi.fft.make_fused_conv_kparent`), fed the plan's owner-local tables and `open_spin_block_coefficient` | ζ fit |
 | `isdf.zeta_mubatch.typed_child_G_tables(plan, ...)` | → parent slot, phase \(e^{-2\pi i(\bar{\mathbf k}+\mathbf G)\cdot\mathbf t}\), antiunitary flag per child G slot; \(\mathbf t=M\boldsymbol\tau\) rounded on the centroid lattice \(M\) of the plan (the FFT grid for box cells) | conjugate | host tables; the Fourier image of the centroid action | route-G ζ fit |
-| `unfold_wavefunction_local` | \((n_{\rm parent},\dots)\) slab with μ and spin axes → \((N_k,\dots)\) | \(\mathcal T\), then \(\mathcal U\) | local | `CentroidKUnfoldPlan.unfold_face` ← the MPA metal near-origin pair scan (`w_isdf`), restart and BSE parent faces; the photon Drude current density \(\psi^\dagger\alpha\psi\) with `cartesian_action` as its component action and no Bloch phase |
+| `unfold_wavefunction_local` | \((n_{\rm parent},\dots)\) slab with μ and spin axes → \((N_k,\dots)\) | \(\mathcal T\), then \(\mathcal U\) | local | `CentroidKUnfoldPlan.unfold_face` ← the metal near-origin pair scan (`w_isdf`), restart and BSE parent faces; the photon Drude current density \(\psi^\dagger\alpha\psi\) with `cartesian_action` as its component action and no Bloch phase |
 | `CentroidKUnfoldPlan.operation_classes` / `transport_classes` | a k-summed parent quantity per operation class \((\dots,C,M)\) → \((\dots,M)\) | the class's parent contraction reads the transposed pair weight | local centroid gather, then an optional component mix | q→0 head wings (`qsgw_head`; mix = `cartesian_action`) and the static wing |
 | `unfold_endpoint_panel` | \([n_{\rm parent},M,n_s,K]\), μ on one mesh axis and K on the other | through `unfold_wavefunction_local` | local, or a ring of \(s-1\) `ppermute`s for a nonlocal map; `endpoint_panel_cost` prices it against `max_live_bytes` | tangential panels (`mpa.sigma`, `mpa.sector_sigma`) |
 | `unfold_isdf_one_leg` | ζ \((N_q^{\rm irr},M,n_G)\) `P(None,('x','y'),None)`, or preselected \((N_q^{\rm irr},M)\) → \((N_q,M)\) `P(None,'x')`; polar \((3,N_q,M)\) | conjugate the whole leg | shared endpoint row ring and phases; no whole-centroid gather, including one q row | head columns (`v_q_g_flat`), dressed long-range rows |
@@ -289,8 +298,8 @@ sets exist:
 
 | wedge | rows | length | addressed by | used by |
 |---|---|---|---|---|
-| file wedge | `wfn.kpoints`, the raw parents | `nk_red` | `kirr_fullids` | `.dat` outputs, `kin_ion.h5`, `sigma_mnk.h5`, Σ projection |
-| star wedge | first full-grid row of each orbit (`star_select`) | number of parents in use | `irr_idx_k` labels | the QSGW loop's H, E and U under `sc_on_ibz` (`KStarMap`) |
+| file wedge | `wfn.kpoints`, the raw parents | `nk_red` | `kirr_fullids` | `.dat` outputs, `sigma_mnk.h5`, Σ projection |
+| star wedge | first full-grid row of each orbit (`star_select`) | number of parents in use | `irr_idx_k` labels | the QSGW loop's H, E and U under `sc_on_ibz` (`KStarMap`), `kin_ion.h5` |
 
 They coincide when every stored k lies in a distinct orbit (Si: 64 → 8 and
 8). They differ when the WFN stores two k of one orbit (`cohsex_debug`: 9 → 4
@@ -369,12 +378,12 @@ cases the links are streamed on the full grid, chosen once at dipole time.
 |---|---|---|
 | `eqp0.dat`, `eqp1.dat`, `sigma_diag.dat` | file wedge | coordinates on each block |
 | `sigma_mnk.h5` | file wedge | `kin_ion` stamp contract, plus star-spread attributes measured on the full grid before reduction |
-| `kin_ion.h5` | file wedge | per-dataset `k_storage` and version, `irr_idx_k`, `sym_idx_k`, `kpoints_stored_crys`, `kpoints_full_crys` (readers check the full list: `check_kpoints_against_run`); no attribute means full |
-| `qp_wfn_rotations.h5` | file wedge only when the writer's own round trip reproduces the arrays, otherwise full (`qp_rotations_k_storage = auto`) | `k_storage` |
-| `isdf_tensors.h5` `V_qmunu`, `W0_qmunu` | q parents when reduced (`restart_q_storage = auto`) | per-dataset `q_storage` and the reconstruction tables |
+| `kin_ion.h5` | star wedge | per-dataset `k_storage` and version, `irr_idx_k`, `sym_idx_k`, `kpoints_stored_crys`, `kpoints_full_crys` (readers check the full list: `check_kpoints_against_run`); no attribute means full |
+| `qp_wfn_rotations.h5` | file wedge only when the writer's own round trip reproduces the arrays, otherwise full (`LORRAX_QP_ROTATIONS_K_STORAGE`, default `auto`) | `k_storage` |
+| `isdf_tensors.h5` `V_qmunu`, `W0_qmunu` | q parents when reduced (`LORRAX_RESTART_Q_STORAGE`, default `auto`) | per-dataset `q_storage` and the reconstruction tables |
 | `isdf_tensors.h5` `psi_parent_y*` | raw WFN parents, canonical centroids | `psi_parent_k_rows`; a `psi_full_*` dataset refuses |
 | `zeta_q.h5` | q parents or full | q extent |
-| `mpa_*.h5` | q parents | tables in the file |
+| tangential stores (`file_io.tangential_store`) | q parents | tables in the file |
 | `v_q_bispinor.h5` | q parents, seven unique tiles | per-dataset tables, one set per centroid family |
 | `dipole.h5` | full grid | none |
 | `WFN.h5`, `WFN_qp.h5` | file wedge | BGW header |

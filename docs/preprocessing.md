@@ -24,8 +24,10 @@ by LORRAX's own preprocessing steps. This page is the step before
 A LORRAX run directory holds three things from the DFT side: `WFN.h5`, the `*.upf`
 pseudopotentials, and `data-file-schema.xml`.
 
-Then, from `WFN.h5`, LORRAX's own three preprocessing steps produce `centroids_frac_<N>.txt`,
-`dipole.h5` and `kin_ion.h5` — see
+Then, from `WFN.h5`, LORRAX's own two preprocessing steps produce `interp_points.dat`
+(`lorrax interp-points`) and `onebody.h5` (`lorrax onebody`, packing `/kin_ion`,
+`/dipole`, and `/parallel_transport`; legacy separate `dipole.h5` and `kin_ion.h5`
+drivers remain available) — see
 [Quickstart → A first GW calculation](quickstart.md#first-calculation).
 A WFN with every band of the plane-wave basis comes from the QE `.save` through
 [`psp.run_dense_h`](how-to/complete-basis-wfn.md).
@@ -139,7 +141,7 @@ Run `pw2bgw.x` right after the NSCF: each `pw.x` run overwrites `<prefix>.save/`
 - **Effect.** A WFN with the time-reversal-composed operations and one
   without them, both from the same SCF density, give eqp within 0.07 meV:
   Fe 4³ scalar and bispinor, one-shot and SC; Ni 4³, Co 4³ and Co 6×6×4
-  scalar SC (claim 3097).
+  scalar SC.
 
 | QE version | `pw2bgw.x` |
 |---|---|

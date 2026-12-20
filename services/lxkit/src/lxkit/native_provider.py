@@ -134,6 +134,18 @@ _KV_SHA_SYNCED: set[str] = set()
 _BUNDLE_CACHE: dict[tuple[str, int], tuple[tuple[tuple[Path, tuple], ...], BundleAttestation]] = {}
 
 
+def _is_dso_map_path(raw: str) -> bool:
+    """True when a ``/proc/self/maps`` path column names a shared library DSO.
+
+    Permits node-local ``/dev/shm/`` staging while skipping non-DSO ``/dev/*``
+    device nodes, ``.pyc``, ``.whl``, ``locale-archive``, fonts, and ``[anon]``.
+    """
+    if not raw.startswith("/") or (raw.startswith("/dev/") and not raw.startswith("/dev/shm/")):
+        return False
+    base = raw.rsplit("/", 1)[-1]
+    return base.endswith(".so") or ".so." in base
+
+
 def _is_node_local_path(path: Path) -> bool:
     """True when ``path`` resolves under a node-local mount (``/tmp``, ``/dev/shm``, local scratch)."""
     rp = os.path.realpath(path)
@@ -302,6 +314,8 @@ def _write_disk_sha_locked(cache_path: Path, updates: Mapping[str, str]) -> None
     if not updates:
         return
     merged = _read_disk_sha_file(cache_path)
+    if all(merged.get(k) == v for k, v in updates.items()):
+        return
     merged.update(updates)
     if len(merged) > _DISK_SHA_MAX_ENTRIES:
         items = list(merged.items())[-_DISK_SHA_MAX_ENTRIES:]
@@ -523,6 +537,7 @@ def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 0) -
     except (UnicodeDecodeError, ValueError):
         return False
 
+    _ensure_disk_sha_loaded()
     disk_updates: dict[str, str] = {}
     for p in shared_paths:
         try:
@@ -544,10 +559,9 @@ def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 0) -
             skey = _sig_key(sig)
             with _SHA_LOCK:
                 _SHA256_CACHE[sig] = digest
-                if sig[3] >= _DISK_SHA_MIN_BYTES:
+                if sig[3] >= _DISK_SHA_MIN_BYTES and _DISK_SHA_CACHE.get(skey) != digest:
                     _DISK_SHA_CACHE[skey] = digest
-            if sig[3] >= _DISK_SHA_MIN_BYTES:
-                disk_updates[skey] = digest
+                    disk_updates[skey] = digest
     if disk_updates:
         _flush_disk_sha_entries(disk_updates)
     with _SHA_LOCK:
@@ -805,6 +819,11 @@ def _read_bundle_locked(manifest: Path, *, expected_abi: int,
         watched_sigs, att = cached
         try:
             if all(not p.is_symlink() and _stat_sig(p) == sig for p, sig in watched_sigs):
+                if kv_sync:
+                    _kv_sync_sha256(
+                        (*att.libraries.values(), *att.private_libraries),
+                        scope=f"bundle:{att.bundle_id[:16]}",
+                    )
                 return att
         except OSError:
             pass
@@ -968,6 +987,7 @@ def locate_library(
     candidates: Mapping[str, Sequence[Path]],
     expected_abi: int,
     environ: Mapping[str, str] | None = None,
+    kv_sync: bool = False,
     not_built_cls: Type[OSError] = LibraryNotBuilt,
     unusable_cls: Type[OSError] = LibraryUnusable,
 ) -> Path:
@@ -1025,7 +1045,7 @@ def locate_library(
             "mixed native providers: the selected legs claim different "
             f"bundle manifests: {sorted(str(p) for p in claimed)}")
     att = _read_bundle(next(iter(claimed)), expected_abi=expected_abi,
-                       unusable_cls=unusable_cls)
+                       unusable_cls=unusable_cls, kv_sync=kv_sync)
     bundle_legs = set(att.libraries)
     if platform not in bundle_legs:
         raise unusable_cls(
@@ -1171,15 +1191,27 @@ _MPI_RUNTIME_BASENAME = re.compile(r"^libmpi(?:_gnu(?:_[0-9]+)?)?[.]so(?:[.]|$)"
 
 def _mapped_paths() -> set[Path]:
     try:
+        paths: set[str] = set()
         with open("/proc/self/maps", encoding="utf-8") as maps:
-            paths = {
-                line.rsplit(maxsplit=1)[-1]
-                for line in maps
-                if "/" in line and not line.rstrip().endswith(" (deleted)")
-            }
-        # One DSO has several mappings. Resolve each raw path once per scan,
-        # keeping distinct symlink aliases until their canonical identities
-        # are known. No cross-scan cache can hide a retargeted alias.
+            for line in maps:
+                if "/" not in line:
+                    continue
+                stripped = line.rstrip("\r\n")
+                if stripped.endswith(" (deleted)"):
+                    continue
+                parts = stripped.split(None, 5)
+                if len(parts) < 6:
+                    continue
+                perms = parts[1]
+                raw = parts[5]
+                if not _is_dso_map_path(raw):
+                    continue
+                if raw.startswith("/dev/shm/") and "p" not in perms and "x" not in perms:
+                    continue
+                paths.add(raw)
+        # One DSO has several mappings; non-DSO files (.pyc, .whl, /dev/*,
+        # locale-archive, fonts, [anon]) are filtered out before realpath().
+        # No cross-scan cache can hide a retargeted alias.
         return {Path(os.path.realpath(path)) for path in paths}
     except OSError:
         return set()
@@ -1715,9 +1747,12 @@ def _mapped_sonames(mapped: set[Path] | None = None) -> dict[Path, str]:
                 key = str(path)
                 name = dl_map.get(key)
                 if name is None:
-                    try:
-                        name = (_elf_dynamic(path).get(_DT_SONAME) or [path.name])[0]
-                    except (OSError, ValueError, struct.error, IndexError):
+                    if _is_dso_map_path(key):
+                        try:
+                            name = (_elf_dynamic(path).get(_DT_SONAME) or [path.name])[0]
+                        except (OSError, ValueError, struct.error, IndexError):
+                            name = path.name
+                    else:
                         name = path.name
                 _SONAME_CACHE[key] = name
         return {path: _SONAME_CACHE[str(path)] for path in paths}

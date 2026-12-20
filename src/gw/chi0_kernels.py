@@ -1109,7 +1109,7 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
             return integrate(*args)[0]
     kernel = _BoundTail(program, (arrays,))
     kernel.native_scratch = chi0_kconv_scratch(kgrid=kgrid, n_parent=nk_in,
-        n_rmu=px * R, n_right=n_rmu, ns=ns, mesh=mesh_xy)
+        n_rmu=px * R, n_right=n_rmu, ns=ns, mesh=mesh_xy, q_store=False)
     kernel.row_plan = plan
     kernel.R = int(R)
     return kernel
@@ -1170,6 +1170,7 @@ def plan_chi_subtile_2d(
     n_q_out: int | None = None,
     direct_stream: bool = False,
     q_store: bool = False,
+    tile_bytes: float | int | None = None,
 ) -> ChiSubTile2DPlan | None:
     """Partition ``chi0``'s orbit-closed rows and columns into ``(N_mu, N_nu)`` uniform sub-tiles."""
     from dataclasses import fields as _dc_fields
@@ -1207,6 +1208,7 @@ def plan_chi_subtile_2d(
                 greens=greens, nu=s_cols, n_q_out=n_q_out,
                 direct_stream=bool(direct_stream), q_store=bool(q_store)),
             cuts_fn,
+            tile_bytes=tile_bytes,
         ),
     )
     if grid is None:
@@ -1244,10 +1246,13 @@ def choose_chi_subtile_2d(
          ``N_mu * N_nu`` and preferring balanced grids meeting
          ``min(S_rows, S_cols) * ns >= 128`` (e.g. ``2×2`` over ``4×1``) before
          preferring ``N_nu = 1``, such that
-         ``psi_left(S_mu) + psi_right(S_nu) + acc_eff(S_mu, S_nu) + pass_tile(R(S_nu)) <= 0.90 * room``,
-         where ``acc_eff = acc_sub(S_mu, S_nu)`` when ``out_host_spill=True`` and
-         ``acc0`` when resident. Verify actual orbit-aligned partition against ``room``.
-      3. If no ``(N_mu, N_nu)`` fits, return ``None`` (clean fallback to ``"face"``).
+         ``psi_left(S_mu) + psi_right(S_nu) + acc_eff(S_mu, S_nu) + d2h_strip + pass_tile(R(S_nu)) + chunk_buf + scr <= 0.90 * room``,
+         where ``acc_eff`` is ``2.0 * acc_sub`` on minimax spill with ``n_out >= 2``
+         (tuple return materializes a 2nd copy in XLA GPU), ``1.0 * acc_sub`` on
+         direct-stream / single-output spill, and ``acc0 + acc_sub`` when resident.
+         Verify actual orbit-aligned partition against ``room``.
+      3. If no ``(N_mu, N_nu)`` fits, fall back to ``select_finest_subtile_grid``
+         (returning ``None`` for ``"face"`` only when neither axis can split).
 
     Hard CPU guard: returns ``None`` on CPU unless ``_force_chi_subtile_2d`` is passed.
     """
@@ -1294,8 +1299,10 @@ def choose_chi_subtile_2d(
     else:
         b_eff = float(device_budget_bytes())
         room = float(_mem.bucket(max(0.0, b_eff - f_b)))
+    from runtime.tiles import TILE_BYTES as _TILE_BYTES
     headroom_target = None if b_eff is None else max(0.0, 0.84 * b_eff - f_b)
     chunk_cap = _chi_direct_chunk_cap_bytes(room) if bool(direct_stream) else None
+    win_tile_bytes = min(int(_TILE_BYTES), max(64 << 20, int(0.25 * room)))
 
     g_tables = k_unfold_plan.unfold_load_tables()
     g_rsrc = getattr(g_tables, "rsrc", None)
@@ -1325,17 +1332,31 @@ def choose_chi_subtile_2d(
 
     def _pass_need(s_mu: int, s_nu: int, r_val: int) -> float:
         psi_b = 16.0 * float(nk_in) * float(ns) * float(nb_full) * float(s_mu + s_nu)
-        # StreamedBank overlaps D2H drain of slab k-1 with compute of slab k (in_flight = 2).
-        acc_b = (2.0 * 16.0 * float(n_out) * float(n_q_out) * float(s_mu) * float(s_nu)
-                 if out_host_spill else acc_full)
+        # _get_chi_direct_kernel_subtile_2d returns a single 4D sub_acc (1.0x),
+        # whereas _get_chi_minimax_kernel_subtile_2d returns tuple(sub_acc[o] for o in
+        # range(n_out)), forcing XLA GPU to materialize a 2nd copy (2.0x acc_sub) when
+        # not direct_stream and n_out >= 2. Resident updates hold acc_full + acc_sub.
+        acc_sub = 16.0 * float(n_out) * float(n_q_out) * float(s_mu) * float(s_nu)
+        acc_b = (
+            (2.0 * acc_sub if (not direct_stream and int(n_out) >= 2) else acc_sub)
+            if out_host_spill
+            else (acc_full + acc_sub)
+        )
+        # Bounded D2H staging strip on spill: StreamedBank uses <= 64 MiB pieces,
+        # write_q_host_subtile slices <= 256 MiB strips (bounded by acc_sub).
+        d2h_strip = (
+            (min(float(64 << 20), acc_sub) if direct_stream else min(float(256 << 20), acc_sub))
+            if out_host_spill
+            else 0.0
+        )
         rb = _chi_row_bytes_for(
             nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
             greens=greens, nu=s_nu, n_q_out=int(n_q_out),
             direct_stream=bool(direct_stream), q_store=bool(q_store))
         scr = float(chi0_kconv_scratch(
             kgrid=kgrid_t, n_parent=nk_in, n_rmu=px * int(r_val),
-            n_right=py * int(s_nu), ns=ns, mesh=mesh_xy))
-        return psi_b + acc_b + float(r_val) * float(rb) + _direct_chunk_buf(s_nu, r_val) + scr
+            n_right=py * int(s_nu), ns=ns, mesh=mesh_xy, q_store=bool(q_store)))
+        return psi_b + acc_b + d2h_strip + float(r_val) * float(rb) + _direct_chunk_buf(s_nu, r_val) + scr
 
     rb_1x1 = _chi_row_bytes_for(
         nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
@@ -1345,11 +1366,26 @@ def choose_chi_subtile_2d(
     psi_1x1 = 16.0 * float(nk_in) * float(ns) * float(nb_full) * float(local_rows + local_cols)
     scr_1x1 = float(chi0_kconv_scratch(
         kgrid=kgrid_t, n_parent=nk_in, n_rmu=px * int(R_1x1),
-        n_right=n_rmu, ns=ns, mesh=mesh_xy))
-    need_1x1 = psi_1x1 + acc_full + float(R_1x1) * float(rb_1x1) + scr_1x1
+        n_right=n_rmu, ns=ns, mesh=mesh_xy, q_store=bool(q_store)))
+    acc_1x1 = (
+        2.0 * acc_full if (out_host_spill and not direct_stream and int(n_out) >= 2) else acc_full
+    )
+    d2h_1x1 = (
+        (min(float(64 << 20), acc_full) if direct_stream else min(float(256 << 20), acc_full))
+        if out_host_spill
+        else 0.0
+    )
+    need_1x1 = (
+        psi_1x1 + acc_1x1 + d2h_1x1 + float(R_1x1) * float(rb_1x1)
+        + _direct_chunk_buf(local_cols, R_1x1) + scr_1x1
+    )
     gate_1x1 = 0.90 * room
     if headroom_target is not None:
-        gate_1x1 = min(gate_1x1, headroom_target)
+        # Continuous, monotonically non-increasing 1x1 gate across f_b = 0.84*B:
+        # allows genuinely tiny 1x1 problems (<= min(5% B, 25% room)) to stay 1x1
+        # even when f_b >= 0.84*B, without any discontinuous upward jump into OOM.
+        tiny_1x1_cap = min(0.05 * b_eff, 0.25 * room)
+        gate_1x1 = min(gate_1x1, max(headroom_target, tiny_1x1_cap))
     if need_1x1 <= gate_1x1:
         return None
 
@@ -1366,7 +1402,7 @@ def choose_chi_subtile_2d(
                 nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
                 greens=greens, nu=est_sn, n_q_out=int(n_q_out),
                 direct_stream=bool(direct_stream), q_store=bool(q_store))
-            r_e, _ = plan_windows(local_rows, rb_e, lambda: row_cuts)
+            r_e, _ = plan_windows(local_rows, rb_e, lambda: row_cuts, tile_bytes=win_tile_bytes)
             r_est = r_cache[est_sn] = int(r_e)
         return _pass_need(est_sm, est_sn, min(int(r_est), int(est_sm)))
 
@@ -1377,6 +1413,7 @@ def choose_chi_subtile_2d(
             real_times=real_times, target_row_slabs=n_mu, target_col_slabs=n_nu,
             out_host_spill=bool(out_host_spill), row_cuts=row_cuts, col_cuts=col_cuts,
             n_q_out=int(n_q_out), direct_stream=bool(direct_stream), q_store=bool(q_store),
+            tile_bytes=win_tile_bytes,
         )
 
     max_row_slabs = min(32, local_rows, len(row_cuts) + 1)
@@ -1564,51 +1601,58 @@ def _get_chi_minimax_kernel_subtile_2d(
                 return value_o + jnp.conj(jnp.take(value_o, q_neg_sel_arr, axis=0))
             return value_o
 
-        def _pass_step(cur_sub, row_spec):
+        n_live_w = jnp.sum(row_windows[:, 3] > row_windows[:, 2]).astype(jnp.int32)
+
+        def _pass_step(state):
+            w_idx, a_sub = state
+            row_spec = jax.lax.dynamic_index_in_dim(row_windows, w_idx, axis=0, keepdims=False)
             s_full, s_rel, lo, hi = jax.lax.optimization_barrier(
                 (row_spec[0], row_spec[1], row_spec[2], row_spec[3]))
+            left = window_green_rows(psi_left_b, mesh_xy, s_rel, R)
+            pass_load = window_load_2d(
+                load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, S_cols, ns)
+            live_r = jnp.stack([lo, hi]).astype(jnp.int32)
+            zero = jax.lax.with_sharding_constraint(
+                jnp.zeros((n_out, nk, px * R, py * S_cols), jnp.complex128), acc_shard)
 
-            def _do_pass(a_sub):
-                left = window_green_rows(psi_left_b, mesh_xy, s_rel, R)
-                pass_load = window_load_2d(
-                    load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, S_cols, ns)
-                live_r = jnp.stack([lo, hi]).astype(jnp.int32)
-                zero = jax.lax.with_sharding_constraint(
-                    jnp.zeros((n_out, nk, px * R, py * S_cols), jnp.complex128), acc_shard)
+            def _node(acc_n, xs):
+                t_scalar, alpha_col = jax.lax.optimization_barrier(xs)
+                tau = jnp.real(t_scalar).astype(jnp.float64) if real_t else t_scalar
+                t_c = tau if real_t else jnp.conj(tau)
+                green = lambda t, ref, mask: build_G_tau(
+                    left, None, enk_full, t, e_ref=ref, mask=mask, layout="axis",
+                    gemm=g_plan, k_unfold_plan=k_unfold_plan, trim_zero_bands=True,
+                    unfold=False, real_weights=real_t, right=psi_right_c,
+                    conj_right=use_conj_right)
+                Gv = green(-tau, vmax, mask_v)
+                Gc = green(t_c, cmin, mask_c)
+                partners = () if Gv.conj_partner else (Gv.transpose, Gc.transpose)
+                return kconv(acc_n, Gv.G, Gc.G, alpha_col.astype(jnp.complex128),
+                             *partners, load=pass_load, live=live_r), None
 
-                def _node(acc_n, xs):
-                    t_scalar, alpha_col = jax.lax.optimization_barrier(xs)
-                    tau = jnp.real(t_scalar).astype(jnp.float64) if real_t else t_scalar
-                    t_c = tau if real_t else jnp.conj(tau)
-                    green = lambda t, ref, mask: build_G_tau(
-                        left, None, enk_full, t, e_ref=ref, mask=mask, layout="axis",
-                        gemm=g_plan, k_unfold_plan=k_unfold_plan, trim_zero_bands=True,
-                        unfold=False, real_weights=real_t, right=psi_right_c,
-                        conj_right=use_conj_right)
-                    Gv = green(-tau, vmax, mask_v)
-                    Gc = green(t_c, cmin, mask_c)
-                    partners = () if Gv.conj_partner else (Gv.transpose, Gc.transpose)
-                    return kconv(acc_n, Gv.G, Gc.G, alpha_col.astype(jnp.complex128),
-                                 *partners, load=pass_load, live=live_r), None
+            acc_n, _ = jax.lax.scan(_node, zero, (nodes.t, alpha_rows), unroll=1)
+            value = jnp.stack([_finish_out(acc_n[o]) for o in range(n_out)])
 
-                acc_n, _ = jax.lax.scan(_node, zero, (nodes.t, alpha_rows), unroll=1)
-                value = jnp.stack([_finish_out(acc_n[o]) for o in range(n_out)])
+            def _write_rows(a_loc, v_loc, sr, lo_, hi_):
+                cur = jax.lax.dynamic_slice_in_dim(a_loc, sr, R, axis=2)
+                keep = (jnp.arange(R, dtype=jnp.int32) >= lo_) & (jnp.arange(R, dtype=jnp.int32) < hi_)
+                upd = jnp.where(keep[None, None, :, None], v_loc, cur)
+                return jax.lax.dynamic_update_slice_in_dim(a_loc, upd, sr, axis=2)
 
-                def _write_rows(a_loc, v_loc, sr, lo_, hi_):
-                    cur = jax.lax.dynamic_slice_in_dim(a_loc, sr, R, axis=2)
-                    keep = (jnp.arange(R, dtype=jnp.int32) >= lo_) & (jnp.arange(R, dtype=jnp.int32) < hi_)
-                    upd = jnp.where(keep[None, None, :, None], v_loc, cur)
-                    return jax.lax.dynamic_update_slice_in_dim(a_loc, upd, sr, axis=2)
+            out_sub = jax.shard_map(
+                _write_rows, mesh=mesh_xy,
+                in_specs=(P(None, None, "x", "y"), P(None, None, "x", "y"), P(), P(), P()),
+                out_specs=P(None, None, "x", "y"), check_vma=False,
+            )(a_sub, value, s_rel, lo, hi)
+            return w_idx + jnp.int32(1), out_sub
 
-                return jax.shard_map(
-                    _write_rows, mesh=mesh_xy,
-                    in_specs=(P(None, None, "x", "y"), P(None, None, "x", "y"), P(), P(), P()),
-                    out_specs=P(None, None, "x", "y"), check_vma=False,
-                )(a_sub, value, s_rel, lo, hi)
-
-            return jax.lax.cond(hi > lo, _do_pass, lambda a: a, cur_sub), None
-
-        sub_acc, _ = jax.lax.scan(_pass_step, sub_acc, row_windows, unroll=1)
+        # Padded trailing rows have lo == hi == 0 (SubTile2DGrid); while_loop over the live
+        # prefix avoids carrying sub_acc through lax.cond, preserving GPU XLA buffer aliasing.
+        _, sub_acc = jax.lax.while_loop(
+            lambda st: st[0] < n_live_w, _pass_step, (jnp.zeros((), jnp.int32), sub_acc),
+        )
+        # Returning an n_out-tuple forces XLA GPU to materialize separate output buffers
+        # alongside sub_acc when n_out >= 2 (2.0x acc_sub peak, priced in choose_chi_subtile_2d).
         return tuple(sub_acc[o] for o in range(n_out))
 
     in_shardings = (
@@ -1785,115 +1829,119 @@ def _get_chi_direct_kernel_subtile_2d(
                 for w in (occ_f, occ_u)
             )
 
-        def _pass_step(cur_sub, row_spec):
+        n_live_w = jnp.sum(row_windows[:, 3] > row_windows[:, 2]).astype(jnp.int32)
+
+        def _pass_step(state):
+            w_idx, a_sub = state
+            row_spec = jax.lax.dynamic_index_in_dim(row_windows, w_idx, axis=0, keepdims=False)
             s_full, s_rel, lo, hi = jax.lax.optimization_barrier(
                 (row_spec[0], row_spec[1], row_spec[2], row_spec[3]),
             )
+            left = window_green_rows(psi_left_b, mesh_xy, s_rel, R)
+            pass_load = window_load_2d(
+                load, mesh_xy, s_full, lo, hi, R, cs, clo, chi_c, S_cols, ns,
+            )
+            live_r = jnp.stack([lo, hi]).astype(jnp.int32)
+            ones = jnp.ones((1,), jnp.complex128)
 
-            def _do_pass(a_sub):
-                left = window_green_rows(psi_left_b, mesh_xy, s_rel, R)
-                pass_load = window_load_2d(
-                    load, mesh_xy, s_full, lo, hi, R, cs, clo, chi_c, S_cols, ns,
+            def _node_rows(index):
+                time, lower_w, upper_w = jax.lax.optimization_barrier(
+                    (time_nodes[index], *_node_band_weights(index)),
                 )
-                live_r = jnp.stack([lo, hi]).astype(jnp.int32)
-                ones = jnp.ones((1,), jnp.complex128)
 
-                def _node_rows(index):
-                    time, lower_w, upper_w = jax.lax.optimization_barrier(
-                        (time_nodes[index], *_node_band_weights(index)),
+                def _parent(weight, t, ref, current):
+                    weight, t = _oriented(weight, t)
+                    return build_G_tau(
+                        left, None, enk_full, t, e_ref=ref,
+                        band_weight=weight, layout="axis", gemm=g_plan,
+                        k_unfold_plan=k_unfold_plan, unfold=False,
+                        prepared_active_gemm=pass_active[int(current)],
+                        band_range=(br_key[int(current)] if (br_key is not None and use_conj_right) else None),
+                        real_weights=False, right=psi_right_c,
+                        conj_right=use_conj_right,
                     )
 
-                    def _parent(weight, t, ref, current):
-                        weight, t = _oriented(weight, t)
-                        return build_G_tau(
-                            left, None, enk_full, t, e_ref=ref,
-                            band_weight=weight, layout="axis", gemm=g_plan,
-                            k_unfold_plan=k_unfold_plan, unfold=False,
-                            prepared_active_gemm=pass_active[int(current)],
-                            band_range=(br_key[int(current)] if (br_key is not None and use_conj_right) else None),
-                            real_weights=False, right=psi_right_c,
-                            conj_right=use_conj_right,
-                        )
-
-                    lower = _parent(lower_w, -time, energy_reference[0], False)
-                    upper = _parent(upper_w, jnp.conj(time), energy_reference[1], True)
-                    partners = (
-                        () if lower.conj_partner and upper.conj_partner
-                        else (lower.partner(), upper.partner())
-                    )
-                    if getattr(kconv, "q_store", False):
-                        sel = kconv(
-                            None, lower.G, upper.G, ones, *partners,
-                            rows=both_q_np, load=pass_load, live=live_r,
-                        )[0]
-                        ahead, behind = sel[:n_q_out], sel[n_q_out:]
-                    else:
-                        zero = jax.lax.with_sharding_constraint(
-                            jnp.zeros((1, nk, px * R, py * S_cols), jnp.complex128),
-                            selected_shard,
-                        )
-                        value = chi_fftn(
-                            kconv(zero, lower.G, upper.G, ones, *partners,
-                                  load=pass_load, live=live_r)[0]
-                        )
-                        ahead = jnp.take(value, jnp.asarray(gather_q_np, jnp.int32), axis=0)
-                        behind = jnp.take(value, jnp.asarray(reverse_q_np, jnp.int32), axis=0)
-                    ahead, behind = (
-                        (jnp.conj(ahead), behind) if physical else (ahead, jnp.conj(behind))
-                    )
-                    return jax.lax.with_sharding_constraint(
-                        jnp.stack([ahead, behind]), selected_shard,
-                    )
-
-                def _skipped():
-                    return jax.lax.with_sharding_constraint(
-                        jnp.zeros((2, n_q_out, px * R, py * S_cols), jnp.complex128),
+                lower = _parent(lower_w, -time, energy_reference[0], False)
+                upper = _parent(upper_w, jnp.conj(time), energy_reference[1], True)
+                partners = (
+                    () if lower.conj_partner and upper.conj_partner
+                    else (lower.partner(), upper.partner())
+                )
+                if getattr(kconv, "q_store", False):
+                    sel = kconv(
+                        None, lower.G, upper.G, ones, *partners,
+                        rows=both_q_np, load=pass_load, live=live_r,
+                    )[0]
+                    ahead, behind = sel[:n_q_out], sel[n_q_out:]
+                else:
+                    zero = jax.lax.with_sharding_constraint(
+                        jnp.zeros((1, nk, px * R, py * S_cols), jnp.complex128),
                         selected_shard,
                     )
-
-                def _block_add(acc_in, plane, projection, live_terms):
-                    def _local(a, r, w, t, o, sr):
-                        valid = jnp.asarray([R, a.shape[3]], jnp.int32)
-                        return contour_block_accumulate_local(
-                            a, r, w, valid, m0=sr, n0=0, sets=2, terms=t, outputs=o,
-                        )
-
-                    return jax.shard_map(
-                        _local, mesh=mesh_xy,
-                        in_specs=(spec_c, spec_c, P(), P(), P(), P()),
-                        out_specs=spec_c, check_vma=False,
-                    )(acc_in, plane, projection, live_terms, live_outputs, s_rel)
-
-                def _chunk_body(state):
-                    c, acc = state
-
-                    def _one(_, j):
-                        n_idx = c * chunk + j
-                        return None, jax.lax.cond(n_idx < count, lambda: _node_rows(n_idx), _skipped)
-
-                    _, rows = jax.lax.scan(
-                        _one,
-                        None,
-                        jax.lax.optimization_barrier(jnp.arange(chunk, dtype=jnp.int32)),
-                        unroll=1,
+                    value = chi_fftn(
+                        kconv(zero, lower.G, upper.G, ones, *partners,
+                              load=pass_load, live=live_r)[0]
                     )
-                    w = jax.lax.optimization_barrier(
-                        jax.lax.dynamic_slice_in_dim(weights, c * chunk, chunk, axis=2),
-                    )
-                    projection = jnp.transpose(w, (2, 0, 1)).reshape(2 * chunk, -1)
-                    live_terms = (2 * jnp.clip(count - c * chunk, 0, chunk)).astype(jnp.int32)
-                    plane = rows.reshape((2 * chunk, n_q_out, px * R, py * S_cols))
-                    acc = _block_add(acc, plane, projection, live_terms)
-                    return c + 1, acc
-
-                _, out_sub = jax.lax.while_loop(
-                    lambda st: st[0] < n_chunks, _chunk_body, (jnp.zeros((), jnp.int32), a_sub),
+                    ahead = jnp.take(value, jnp.asarray(gather_q_np, jnp.int32), axis=0)
+                    behind = jnp.take(value, jnp.asarray(reverse_q_np, jnp.int32), axis=0)
+                ahead, behind = (
+                    (jnp.conj(ahead), behind) if physical else (ahead, jnp.conj(behind))
                 )
-                return out_sub
+                return jax.lax.with_sharding_constraint(
+                    jnp.stack([ahead, behind]), selected_shard,
+                )
 
-            return jax.lax.cond(hi > lo, _do_pass, lambda a: a, cur_sub), None
+            def _skipped():
+                return jax.lax.with_sharding_constraint(
+                    jnp.zeros((2, n_q_out, px * R, py * S_cols), jnp.complex128),
+                    selected_shard,
+                )
 
-        sub_acc, _ = jax.lax.scan(_pass_step, sub_acc, row_windows, unroll=1)
+            def _block_add(acc_in, plane, projection, live_terms):
+                def _local(a, r, w, t, o, sr):
+                    valid = jnp.asarray([R, a.shape[3]], jnp.int32)
+                    return contour_block_accumulate_local(
+                        a, r, w, valid, m0=sr, n0=0, sets=2, terms=t, outputs=o,
+                    )
+
+                return jax.shard_map(
+                    _local, mesh=mesh_xy,
+                    in_specs=(spec_c, spec_c, P(), P(), P(), P()),
+                    out_specs=spec_c, check_vma=False,
+                )(acc_in, plane, projection, live_terms, live_outputs, s_rel)
+
+            def _chunk_body(st_c):
+                c, acc = st_c
+
+                def _one(_, j):
+                    n_idx = c * chunk + j
+                    return None, jax.lax.cond(n_idx < count, lambda: _node_rows(n_idx), _skipped)
+
+                _, rows = jax.lax.scan(
+                    _one,
+                    None,
+                    jax.lax.optimization_barrier(jnp.arange(chunk, dtype=jnp.int32)),
+                    unroll=1,
+                )
+                w = jax.lax.optimization_barrier(
+                    jax.lax.dynamic_slice_in_dim(weights, c * chunk, chunk, axis=2),
+                )
+                projection = jnp.transpose(w, (2, 0, 1)).reshape(2 * chunk, -1)
+                live_terms = (2 * jnp.clip(count - c * chunk, 0, chunk)).astype(jnp.int32)
+                plane = rows.reshape((2 * chunk, n_q_out, px * R, py * S_cols))
+                acc = _block_add(acc, plane, projection, live_terms)
+                return c + 1, acc
+
+            _, out_sub = jax.lax.while_loop(
+                lambda st_c: st_c[0] < n_chunks, _chunk_body, (jnp.zeros((), jnp.int32), a_sub),
+            )
+            return w_idx + jnp.int32(1), out_sub
+
+        # Padded trailing rows have lo == hi == 0 (SubTile2DGrid); while_loop over the live
+        # prefix avoids carrying sub_acc through lax.cond, preserving GPU XLA buffer aliasing.
+        _, sub_acc = jax.lax.while_loop(
+            lambda st: st[0] < n_live_w, _pass_step, (jnp.zeros((), jnp.int32), sub_acc),
+        )
         return sub_acc
 
     in_shardings = (

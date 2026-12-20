@@ -26,15 +26,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: Exact empirical monotonic ratchet for audited direct-slice sites.
+#: Exact bidirectional ratchet for audited direct-slice sites (actual == budget).
 _RULE_52A_RATCHET: dict[str, int] = {
-    "src/centroid/refine_probes.py": 2,     # audited probe slices
     "src/centroid/sketch_select.py": 1,     # audited sketch slice
     "src/gw/qsgw_density.py": 1,
-    "src/gw/response_bank.py": 2,
 }
 
-#: Exact empirical monotonic ratchet for audited un-chunked non-leading-axis all_gather sites.
+#: Exact bidirectional ratchet for audited un-chunked non-leading-axis all_gather sites (actual == budget).
 _RULE_52B_RATCHET: dict[str, int] = {
     "services/distrib_la/src/distrib_la/_panel_matmul.py": 2,
     "services/symmetry_maps/src/symmetry_maps/qgrid_trs.py": 2,
@@ -44,12 +42,11 @@ _RULE_52B_RATCHET: dict[str, int] = {
     "src/bse/w_ladder.py": 1,
     "src/common/contract_bands.py": 1,
     "src/common/wfn_transforms.py": 2,
-    "src/file_io/parallel_transport.py": 1,
     "src/file_io/restart_bundle.py": 1,
     "src/gw/lr_channels.py": 2,
     "src/gw/minimax_screening.py": 2,
     "src/gw/qsgw_density.py": 3,
-    "src/gw/tangential_directions.py": 3,
+    "src/gw/tangential_directions.py": 1,
     "src/isdf/zeta_mubatch.py": 3,
 }
 
@@ -163,6 +160,7 @@ def test_no_new_trailing_slice_on_collectives():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if "/bench/" in rel:
@@ -171,6 +169,8 @@ def test_no_new_trailing_slice_on_collectives():
         if "all_to_all" not in text and "all_gather" not in text:
             continue
         hits = scan_trailing_slice_on_collective(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _RULE_52A_RATCHET.get(rel, 0)
         if len(hits) > budget:
             detail = "; ".join(f"L{ln}: {msg}" for ln, msg in hits)
@@ -183,6 +183,16 @@ def test_no_new_trailing_slice_on_collectives():
         "directly after collectives force 2x-3x peak HBM copies; fix avoid direct post-collective slices."
     )
 
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_RULE_52A_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE collective-temp-slice (Rule 5.2A exact ratchet): stale _RULE_52A_RATCHET "
+        "entries have slack [" + " | ".join(stale) + "]; shrink or delete entries to lock in."
+    )
+
 
 def test_no_new_unchunked_non_leading_all_gather():
     """Rule 5.2B: zero new un-chunked non-leading-axis lax.all_gather(axis=k > 0)."""
@@ -190,6 +200,7 @@ def test_no_new_unchunked_non_leading_all_gather():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if "/bench/" in rel:
@@ -198,6 +209,8 @@ def test_no_new_unchunked_non_leading_all_gather():
         if "all_gather" not in text:
             continue
         hits = scan_non_leading_all_gather(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _RULE_52B_RATCHET.get(rel, 0)
         if len(hits) > budget:
             detail = "; ".join(f"L{ln}: {msg}" for ln, msg in hits)
@@ -208,6 +221,16 @@ def test_no_new_unchunked_non_leading_all_gather():
         "all_gather(..., axis=k) with k > 0 outside scan/loop [" + " | ".join(violations) + "]; "
         "want leading axis=0 gather or chunked lax.scan / lax.fori_loop; why XLA allocates a "
         "full layout-conversion temporary for non-leading-axis all_gather; fix chunk or gather on axis=0."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_RULE_52B_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE collective-temp-slice (Rule 5.2B exact ratchet): stale _RULE_52B_RATCHET "
+        "entries have slack [" + " | ".join(stale) + "]; shrink or delete entries to lock in."
     )
 
 

@@ -291,18 +291,35 @@ def test_window_runner_deferred_finish_synthesize_parents_and_sigma_helpers(mesh
     for lay in ("axis", "face"):
         sp_ = mpa_sigma._tangential_factor_specs(lay)
         gp = gemm_plan(mesh2x2, m=mu, k=cols, n=mu, nq=nq, dtype=np.complex128, layout=lay, enable_active_range=True, warmup=False)
-        fn_s = jax.jit(lambda x, y, p, i: mpa_sigma.synthesize_tangential_parents(x, y, p, i, 0.25, 0.4 + 0.15j, mesh_xy=mesh2x2, gemm=gp, layout=lay, active_range=True))
         bx_, by_, pd_, ivd_ = wf.put(bs, mesh2x2, sp_[0]), wf.put(bs, mesh2x2, sp_[1]), wf.put_rep(p2, mesh2x2), wf.put_rep(iv, mesh2x2)
-        hs = fn_s.lower(bx_, by_, pd_, ivd_).as_text()
-        if lay == "face":
-            assert "collective_permute" not in hs and "collective-permute" not in hs
-        else:
+        fn_s = jax.jit(lambda x, y, p, i: mpa_sigma.synthesize_tangential_parents(x, y, p, i, 0.25, 0.4 + 0.15j, mesh_xy=mesh2x2, gemm=gp, layout=lay, active_range=True))
+        if lay == "axis":
+            hs = fn_s.lower(bx_, by_, pd_, ivd_).as_text()
             assert "collective_permute" in hs or "collective-permute" in hs
             if "lorrax_active_gemm" in hs:
                 assert hs.count("lorrax_active_gemm") == 1
-        gp_, gt_ = fn_s(bx_, by_, pd_, ivd_)
+            gp_, gt_ = fn_s(bx_, by_, pd_, ivd_)
+        else:
+            # raw_partner=False on face layout keeps partner=True with zero transpose_xy temporary copy.
+            with monkeypatch.context() as mp_tx:
+                mp_tx.setattr("common.collectives.transpose_xy", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("face raw_partner=False must not call transpose_xy")))
+                gp_, gt_ = fn_s(bx_, by_, pd_, ivd_)
         np.testing.assert_allclose(wf.gather(gp_), exp_s, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(wf.gather(gt_), exp_s.swapaxes(-1, -2), rtol=1e-12, atol=1e-12)
+        if lay == "face":
+            # raw_partner=True on face layout keeps single SUMMA GEMM + fused ppermute with zero extra HBM copy.
+            fn_raw = jax.jit(lambda x, y, p, i: mpa_sigma.synthesize_tangential_parents(x, y, p, i, 0.25, 0.4 + 0.15j, mesh_xy=mesh2x2, gemm=gp, layout=lay, active_range=True, raw_partner=True))
+            hs_raw = fn_raw.lower(bx_, by_, pd_, ivd_).as_text()
+            assert "collective_permute" in hs_raw or "collective-permute" in hs_raw
+            if "lorrax_active_gemm" in hs_raw:
+                assert hs_raw.count("lorrax_active_gemm") == 1
+            gp_r, gr_r = fn_raw(bx_, by_, pd_, ivd_)
+            np.testing.assert_allclose(wf.gather(gp_r), exp_s, rtol=1e-12, atol=1e-12)
+            gt_r = jax.shard_map(
+                lambda a, b: jnp.swapaxes(jnp.where(jax.lax.axis_index("x") == jax.lax.axis_index("y"), a, b), -1, -2),
+                mesh=mesh2x2, in_specs=(P(None, "x", "y"), P(None, "x", "y")), out_specs=P(None, "x", "y"), check_vma=False,
+            )(gp_r, gr_r)
+            np.testing.assert_allclose(wf.gather(gt_r), exp_s.swapaxes(-1, -2), rtol=1e-12, atol=1e-12)
 
     # 4. gflat_to_rmu indivisible nb, sector_sigma hermitian_part, stacked BandProjector, prepare_green_operands cache
     psi_h = wf.cgrand(rng, 2, 5, 2, 11); gidx = np.stack([rng.choice(60, 11, replace=False) for _ in range(2)]).astype(np.int32)

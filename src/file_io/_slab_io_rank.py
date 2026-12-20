@@ -11,12 +11,13 @@ of output ``o``, padded to the page size, at ``o·S + start_s`` (``S = Σ_s
 padded_s``), so outputs ``[o0, o1)`` are one contiguous run.  On read, each
 segment's rectangles go back to their places in the local tile.
 
-Write: a drain thread moves a finished segment's records off the device in
-64 MiB pieces through JAX host arrays (pinned host memory where the platform
-has it), at most :data:`PIECES_IN_FLIGHT` staged per rank, and I/O threads
-write them while the devices compute the next segment.  Read: one run ahead
-of the consumer.  Every record carries a digest taken on the device at write
-and checked on the device at read.
+Write: the calling (main) thread stages a finished segment's records off the
+device synchronously in bounded strips (64 MiB pieces for ``kind="file"``, or
+bounded direct host copies for ``kind="host"``; ``_drain = None`` — zero
+off-thread JAX/PJRT activity, Law 1), and shared background I/O workers execute
+pure-host POSIX ``os.pwrite`` on staged buffers (at most :data:`PIECES_IN_FLIGHT`
+staged per rank).  Read: one run ahead of the consumer.  Every record carries a
+digest taken on the device at write and checked on the device at read.
 
 The service chooses, once per file and with no setting: O_DIRECT where the
 platform and filesystem accept it (aligned pieces; else plain buffered I/O),
@@ -34,7 +35,7 @@ import mmap
 import os
 import shutil
 import socket
-import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -51,20 +52,25 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import _parallel_copy_2d, agree_io_error, all_gather_processes
 from common.log import get_logger
+from runtime.tiles import IO_STRIPE_BYTES
 from ._rank_local_scratch import (
     _PROMISED,
     _PROMISED_BY_DEV,
     _PROMISE_LOCK,
     _SHARED_FS_TYPES,
+    _UNEVICTED_DIRTY_CAP_BYTES,
     CollectiveIOGuard,
     RankLocalScratchFile,
     _adjust_dev_promised_locked,
+    _cached_lfs_quota_room,
     _dev_of_path,
-    _get_shared_stripe_pool,
     _should_evict_page_cache,
+    acquire_shared_stripe_pool,
+    capped_stripe_workers,
     detach_host_array,
     fadvise_dontneed,
     fstype_of_path,
+    release_shared_stripe_pool,
 )
 
 log = get_logger(__name__)
@@ -76,6 +82,13 @@ PIECE = 64 << 20        # bytes per write/read call
 IO_THREADS = 4
 IN_FLIGHT = 2           # segment carries alive (one computing, one draining)
 PIECES_IN_FLIGHT = 4    # pieces staged per rank before the next is moved
+# Single-buffered D2H cap for kind="host" direct transfers (128 MiB; avoids 64 MiB _piece storms
+# while strictly bounding temporary host RAM peak per rank to <= 128 MiB).
+_HOST_DIRECT_CAP_BYTES = 128 << 20
+# Match common.host_spill._HUGEPAGE_MIN_BYTES (64 MiB) plus 2 MiB record floor so small
+# progressively-released line panels don't inflate sparse RSS or trigger deferred splits.
+_HUGEPAGE_MIN_BYTES = IO_STRIPE_BYTES
+_HUGEPAGE_MIN_RECORD_BYTES = 2 << 20
 
 
 def padded(nbytes: int, align: int) -> int:
@@ -127,9 +140,6 @@ def _record_run(mesh, shape, rows, padded16):
 
 
 _COMPILED: dict = {}
-_LFS_QUOTA_LOCK = threading.Lock()
-_LFS_QUOTA_CACHE: dict[tuple[int, int], tuple[float, int | None]] = {}
-_LFS_QUOTA_TTL_S = 30.0
 
 
 def remove_stale_streamed_banks(paths):
@@ -196,31 +206,6 @@ def _existing(directory):
     return path
 
 
-def _cached_lfs_quota_room(directory, fs_id: int) -> int | None:
-    """Return cached Lustre user quota room in bytes per ``(fs_id, uid)`` (TTL 30 s)."""
-    uid = int(os.getuid()) if hasattr(os, "getuid") else 0
-    key = (int(fs_id), uid)
-    now = time.monotonic()
-    with _LFS_QUOTA_LOCK:
-        cached = _LFS_QUOTA_CACHE.get(key)
-        if cached is not None and (now - cached[0]) < _LFS_QUOTA_TTL_S:
-            return cached[1]
-    room: int | None = None
-    try:
-        fields = subprocess.run(
-            ["lfs", "quota", "-q", "-u", str(uid), str(directory)],
-            capture_output=True, text=True, timeout=60,
-        ).stdout.split()
-        used, soft, hard = (1024 * int(v.rstrip("*")) for v in fields[1:4])
-        if soft or hard:
-            room = int((hard or soft) - used)
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        room = None
-    with _LFS_QUOTA_LOCK:
-        _LFS_QUOTA_CACHE[key] = (now, room)
-    return room
-
-
 def _free_bytes(directory):
     """Bytes the user may still write under ``directory``: the filesystem's free space
     and, where ``lfs`` exists on Lustre, the cached room under the Lustre user quota
@@ -254,14 +239,18 @@ class _Store:
     the bytes and offsets are unchanged.
     """
 
-    def __init__(self, path, nbytes, kind):
+    def __init__(self, path, nbytes, kind, *, record_bytes: int | None = None):
         self.path, self.host, self.view = Path(path), None, None
         self._scratch: RankLocalScratchFile | None = None
+        self.hugepage_advised = False
         if kind == "host":
             self.host = _aligned(nbytes, populate=False)
+            eff_rec = int(nbytes) if record_bytes is None else int(record_bytes)
+            self.hugepage_advised = self._advise_hugepage(int(nbytes), eff_rec)
             self.view = np.frombuffer(self.host, dtype=np.uint8)
             self.reserved = False
             return
+        use_direct = bool(int(nbytes) >= int(_UNEVICTED_DIRTY_CAP_BYTES) or _should_evict_page_cache())
         self._scratch = RankLocalScratchFile(
             explicit_path=str(self.path),
             tag=self.path.name,
@@ -269,7 +258,7 @@ class _Store:
             total_bytes=int(nbytes),
             stripe_workers=1,
             unlink_on_open=True,
-            direct=bool(_should_evict_page_cache()),
+            direct=use_direct,
             use_fallocate=True,
             track_promised=False,
             check_free_space=False,
@@ -317,12 +306,32 @@ class _Store:
         if sc is None or sc.fd is None:
             raise OSError(errno.EBADF, f"GATE streamed_bank: store {self.path} is closed")
         sc._pread_direct_aware(sc.fd, target, int(offset), len(target), stripe_pool=None)
-        if not sc.direct and _should_evict_page_cache():
+        if not sc.direct and (int(sc.total_bytes) >= int(_UNEVICTED_DIRTY_CAP_BYTES) or _should_evict_page_cache()):
             fadvise_dontneed(sc.fd, int(offset), len(target))
 
     def flush_eviction(self) -> None:
         if self._scratch is not None:
             self._scratch.flush_trailing_eviction()
+
+    def _advise_hugepage(self, nbytes: int, record_bytes: int) -> bool:
+        """Advise Linux THP (``MADV_HUGEPAGE``) on large anonymous host mmaps (best-effort)."""
+        if (
+            self.host is None
+            or sys.platform != "linux"
+            or not hasattr(mmap, "MADV_HUGEPAGE")
+            or os.environ.get("LORRAX_HOST_HUGEPAGE", "").strip().lower() in ("0", "off", "false", "no")
+        ):
+            return False
+        if int(nbytes) < int(_HUGEPAGE_MIN_BYTES) or int(record_bytes) < int(_HUGEPAGE_MIN_RECORD_BYTES):
+            return False
+        madv = getattr(self.host, "madvise", None)
+        if madv is None:
+            return False
+        try:
+            madv(mmap.MADV_HUGEPAGE)
+            return True
+        except (OSError, ValueError):
+            return False
 
     def advise_dontneed(self, offset: int, length: int) -> int:
         """Release page-aligned interior of ``[offset, offset + length)`` on host mmaps."""
@@ -435,6 +444,8 @@ class StreamedBank(CollectiveIOGuard):
         self._row_scratch_lock = threading.Lock()
         self._row_scratch_pool: list[mmap.mmap] = []
         self._pool = None
+        self._pool_acquired = False
+        self._io_threads = capped_stripe_workers(IO_THREADS)
         error = None
         try:
             if kind == "file":
@@ -466,7 +477,9 @@ class StreamedBank(CollectiveIOGuard):
                             )
                 os.makedirs(self.dir, exist_ok=True)
             for d in self.devices:
-                self.stores[d] = _Store(self.dir / f"{label}.{d.id:05d}", self.nbytes, kind)
+                self.stores[d] = _Store(
+                    self.dir / f"{label}.{d.id:05d}", self.nbytes, kind, record_bytes=self.S,
+                )
         except BaseException as exc:
             error = exc
         try:
@@ -477,7 +490,21 @@ class StreamedBank(CollectiveIOGuard):
             self._close_stores()
             self.fits = False
         if self.fits:
-            self._pool = _get_shared_stripe_pool()
+            pool_err: BaseException | None = None
+            try:
+                self._pool = acquire_shared_stripe_pool()
+                self._pool_acquired = True
+            except BaseException as exc:
+                pool_err = exc
+            try:
+                agree_io_error(pool_err, path=self.dir, stage="streamed_bank.pool")
+            except BaseException:
+                if self._pool_acquired:
+                    self._pool_acquired = False
+                    self._pool = None
+                    release_shared_stripe_pool()
+                self._close_stores()
+                raise
         with _PROMISE_LOCK:
             self.promised = (self.nbytes * sum(not s.reserved for s in self.stores.values())
                              if kind == "file" else 0)
@@ -529,9 +556,143 @@ class StreamedBank(CollectiveIOGuard):
         started = time.monotonic()
         outputs = tuple((int(r), int(o)) for r, o in outputs)
         digest = _record_digests(self.mesh, tuple(carry.shape))(carry)
-        work = self._pieces(p, carry, outputs)
-        self._stage_and_submit_segment(p, carry, digest, outputs, work)
+        if self.kind == "host":
+            self._put_host_direct(p, carry, digest, outputs)
+        else:
+            work = self._pieces(p, carry, outputs)
+            self._stage_and_submit_segment(p, carry, digest, outputs, work)
         self.seconds["write"] += time.monotonic() - started
+
+    def _put_host_direct(self, p, carry, digest, outputs) -> None:
+        """Direct D2H into anonymous host mmap for ``kind='host'`` (zero 64 MiB ``_piece`` storms).
+
+        Moves each addressable shard in one D2H transfer when ``<= _HOST_DIRECT_CAP_BYTES``
+        (zero XLA slice/pad compiles and zero extra device temporary), or in bounded
+        ``<= _HOST_DIRECT_CAP_BYTES`` strips via :func:`iter_device_shard_strips` when larger,
+        copying directly into ``store.view`` via multi-threaded :func:`_parallel_copy_2d`.
+        """
+        from ._slab_io_contig import iter_device_shard_strips
+
+        rows_p, cols_p = self.shapes[p]
+        raw_bytes = 16 * self.q * rows_p * cols_p
+        rec_bytes = self.records[p]
+        start_p = self.starts[p]
+        n_rows_carry = int(carry.shape[0])
+
+        contig_runs: list[tuple[int, int, int]] | None = None
+        if len(self.shapes) == 1 and raw_bytes == rec_bytes and outputs:
+            contig_runs = []
+            i = 0
+            while i < len(outputs):
+                j = i + 1
+                while (
+                    j < len(outputs)
+                    and outputs[j][0] == outputs[j - 1][0] + 1
+                    and outputs[j][1] == outputs[j - 1][1] + 1
+                ):
+                    j += 1
+                contig_runs.append((outputs[i][0], outputs[i][1], j - i))
+                i = j
+
+        wrote_ok = self.current_io_error() is None
+        try:
+            if wrote_ok and raw_bytes > 0 and outputs:
+                cap = int(_HOST_DIRECT_CAP_BYTES)
+                strip_cap = min(64 << 20, cap)
+                for shard in carry.addressable_shards:
+                    store = self.stores[shard.device]
+                    if store.view is None:
+                        raise OSError(errno.EBADF, f"GATE streamed_bank: host store {store.path} is closed")
+                    sdata = shard.data
+                    shard_bytes = n_rows_carry * raw_bytes
+                    if shard_bytes <= cap:
+                        raw = np.asarray(sdata)
+                        if raw.dtype != np.complex128 or not raw.flags.c_contiguous:
+                            raw = np.ascontiguousarray(raw, dtype=np.complex128)
+                        src_u8 = raw.view(np.uint8).reshape(n_rows_carry, raw_bytes)
+                        if contig_runs is not None:
+                            for r0, o0, count in contig_runs:
+                                off = o0 * self.S
+                                _parallel_copy_2d(
+                                    store.view[off : off + count * self.S],
+                                    src_u8[r0 : r0 + count].ravel(),
+                                )
+                        else:
+                            for row, o in outputs:
+                                off = o * self.S + start_p
+                                _parallel_copy_2d(
+                                    store.view[off : off + raw_bytes],
+                                    src_u8[row],
+                                )
+                                if rec_bytes > raw_bytes:
+                                    store.view[off + raw_bytes : off + rec_bytes] = 0
+                        del src_u8, raw
+                    else:
+                        is_cpu_dev = getattr(shard.device, "platform", "cpu") == "cpu"
+                        active_rows = frozenset(int(r) for r, _ in outputs)
+                        row_filter = lambda pos_t, sub_cnt: any(
+                            r in active_rows
+                            for r in range(int(pos_t[0]), int(pos_t[0]) + int(sub_cnt[0]))
+                        )
+                        for _c_idx, _n_chunks, pos_t, sub_cnt, host_chunk in iter_device_shard_strips(
+                            sdata,
+                            strip_cap_bytes=strip_cap,
+                            dtype=np.complex128,
+                            is_cpu=is_cpu_dev,
+                            chunk_filter=row_filter,
+                        ):
+                            r0, q0, i0, j0 = (int(v) for v in pos_t)
+                            dr, dq, di, dj = (int(v) for v in sub_cnt)
+                            matched = [(row, o) for row, o in outputs if r0 <= row < r0 + dr]
+                            if not matched:
+                                del host_chunk
+                                continue
+                            whole_record = (
+                                q0 == 0 and i0 == 0 and j0 == 0
+                                and dq == self.q and di == rows_p and dj == cols_p
+                            )
+                            if whole_record:
+                                chunk_c = (
+                                    host_chunk
+                                    if (host_chunk.dtype == np.complex128 and host_chunk.flags.c_contiguous)
+                                    else np.ascontiguousarray(host_chunk, dtype=np.complex128)
+                                )
+                                chunk_u8 = chunk_c.view(np.uint8).reshape(dr, raw_bytes)
+                                for row, o in matched:
+                                    off = o * self.S + start_p
+                                    _parallel_copy_2d(
+                                        store.view[off : off + raw_bytes],
+                                        chunk_u8[row - r0],
+                                    )
+                                del chunk_u8, chunk_c
+                            else:
+                                for row, o in matched:
+                                    off = o * self.S + start_p
+                                    dst_3d = (
+                                        store.view[off : off + raw_bytes]
+                                        .view(np.complex128)
+                                        .reshape(self.q, rows_p, cols_p)
+                                    )
+                                    _parallel_copy_2d(
+                                        dst_3d[q0 : q0 + dq, i0 : i0 + di, j0 : j0 + dj],
+                                        host_chunk[row - r0, :dq, :di, :dj],
+                                    )
+                            del host_chunk
+                        if rec_bytes > raw_bytes:
+                            for _, o in outputs:
+                                off = o * self.S + start_p
+                                store.view[off + raw_bytes : off + rec_bytes] = 0
+        except (OSError, MemoryError) as exc:
+            wrote_ok = False
+            self.record_io_error(exc)
+
+        if wrote_ok and self.current_io_error() is None:
+            digests = {s.device: np.asarray(s.data)[0, 0] for s in digest.addressable_shards}
+            for d in self.devices:
+                for row, o in outputs:
+                    self.digests[d][o, p] = digests[d][row]
+            for _, o in outputs:
+                self.written[o, p] = True
 
     def _pieces(self, p, carry, outputs):
         """``[(compiled, row, o, a), ...]``: every piece of segment ``p`` and its program."""
@@ -578,10 +739,12 @@ class StreamedBank(CollectiveIOGuard):
 
     def _stage_and_submit_segment(self, p, carry, digest, outputs, work) -> None:
         """Stage every piece on the main thread and submit pure-host writes to ``_pool``."""
+        stage_ok = self.current_io_error() is None
         try:
+            max_inflight = max(1, min(int(PIECES_IN_FLIGHT), int(self._io_threads)))
             for program, row, o, a in work:
-                # Bound staged host RAM to PIECES_IN_FLIGHT pieces per rank.
-                while len(self._inflight) >= PIECES_IN_FLIGHT:
+                # Bound staged host RAM and concurrent OST writes per rank.
+                while len(self._inflight) >= max_inflight:
                     self._retire()
                 # Main-thread JAX dispatch + synchronous D2H copy (never off-thread!).
                 host = (program(carry, np.int64(row)) if a is None
@@ -617,6 +780,7 @@ class StreamedBank(CollectiveIOGuard):
                         self._write_bufs.append(buf)
                     self.record_io_error(exc)
                     stage_failed = True
+                    stage_ok = False
                 except BaseException:
                     for buf in held_mmaps:
                         self._write_bufs.append(buf)
@@ -631,18 +795,20 @@ class StreamedBank(CollectiveIOGuard):
                     for buf in held_mmaps:
                         self._write_bufs.append(buf)
                     self.record_io_error(exc)
+                    stage_ok = False
                     continue
                 except BaseException:
                     for buf in held_mmaps:
                         self._write_bufs.append(buf)
                     raise
                 self._inflight.append((fut, held_mmaps))
-            digests = {s.device: np.asarray(s.data)[0, 0] for s in digest.addressable_shards}
-            for d in self.devices:
-                for row, o in outputs:
-                    self.digests[d][o, p] = digests[d][row]
-            for _, o in outputs:
-                self.written[o, p] = True
+            if stage_ok and self.current_io_error() is None:
+                digests = {s.device: np.asarray(s.data)[0, 0] for s in digest.addressable_shards}
+                for d in self.devices:
+                    for row, o in outputs:
+                        self.digests[d][o, p] = digests[d][row]
+                for _, o in outputs:
+                    self.written[o, p] = True
         except BaseException:
             # Drain all already-submitted bank-io futures before unwinding so no
             # worker touches stores or pooled mmaps concurrently with teardown.
@@ -801,6 +967,7 @@ class StreamedBank(CollectiveIOGuard):
             jobs = [(o * self.S + self.starts[s] + qa * r * c * 16, (qb - qa) * r * c * 16)
                     for o0, o1 in runs for o in range(o0, o1) for s, (r, c) in enumerate(self.shapes)]
         n, local, futures = sum(length for _, length in jobs), {}, []
+        tasks: list[tuple] = []
         try:
             for d in self.devices:
                 store = self.stores[d]
@@ -820,10 +987,28 @@ class StreamedBank(CollectiveIOGuard):
                 buf = self._free.pop(fit[0]) if fit else _aligned(n)
                 local[d], target, at = buf, memoryview(buf), 0
                 for first, length in jobs:
-                    futures.append(self._pool.submit(store.read, target[at:at + length], first)
-                                   if q_span is None else
-                                   self._pool.submit(self._read_rows, store, target[at:at + length], first))
+                    if q_span is None:
+                        tasks.append((store.read, (target[at:at + length], first)))
+                    else:
+                        tasks.append((self._read_rows, (store, target[at:at + length], first)))
                     at += length
+            max_workers = max(1, int(self._io_threads))
+            if len(tasks) <= max_workers:
+                work_items = list(tasks)
+            else:
+                def _run_read_bucket(items):
+                    for fn, fn_args in items:
+                        fn(*fn_args)
+
+                buckets: list[list[tuple]] = [[] for _ in range(max_workers)]
+                for idx, task in enumerate(tasks):
+                    buckets[idx % max_workers].append(task)
+                work_items = [
+                    bucket[0] if len(bucket) == 1 else (_run_read_bucket, (bucket,))
+                    for bucket in buckets if bucket
+                ]
+            for fn, fn_args in work_items:
+                futures.append(self._pool.submit(fn, *fn_args))
         except BaseException as exc:
             self._read_error = self._read_error or exc
             if futures:
@@ -930,6 +1115,9 @@ class StreamedBank(CollectiveIOGuard):
 
     def _release_io_resources(self) -> None:
         self._pool = None
+        if getattr(self, "_pool_acquired", False):
+            self._pool_acquired = False
+            release_shared_stripe_pool()
         write_bufs, self._write_bufs = self._write_bufs, []
         for buf in write_bufs:
             if isinstance(buf, mmap.mmap) and not buf.closed:

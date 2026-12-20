@@ -46,6 +46,7 @@ _RULE_4A_RATCHET: dict[str, int] = {}
 
 _RANK_LOCAL_MEM_HELPERS = frozenset({
     "detect_host_ram_budget",
+    "get_host_memory_available_bytes",
     "get_host_memory_available_gb",
     "get_host_memory_total_gb",
     "local_ranks_per_node",
@@ -67,7 +68,7 @@ _RULE_4B_EXEMPT = frozenset({
     "services/lxkit/src/lxkit/deck_doctor.py",  # pure diagnostic text formatter
 })
 
-#: Strictly zero across repo for Rule 4B (all host RAM diagnostics live in common/gpu_utils.py).
+#: Exact bidirectional ratchet for audited rank-local non-collective host-buffer sizing (Rule 4B — 0 across repo).
 _RULE_4B_RATCHET: dict[str, int] = {}
 
 _DYNAMIC_MEM_PROBES = frozenset({
@@ -75,6 +76,7 @@ _DYNAMIC_MEM_PROBES = frozenset({
     "shared_device_room",
     "host_bytes_per_process",
     "detect_host_ram_budget",
+    "get_host_memory_available_bytes",
     "get_host_memory_available_gb",
     "memory_stats",
 })
@@ -358,6 +360,7 @@ def test_no_unagreed_memory_branch_or_budget_helpers():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if rel in _RULE_4B_EXEMPT or "/bench/" in rel:
@@ -366,6 +369,8 @@ def test_no_unagreed_memory_branch_or_budget_helpers():
         if not (any(k in text for k in _RANK_LOCAL_MEM_HELPERS) or "memory_stats" in text):
             continue
         hits = scan_unagreed_memory_branch_and_helpers(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _RULE_4B_RATCHET.get(rel, 0)
         if len(hits) > budget:
             detail = "; ".join(f"L{ln} ({fn}): {msg}" for ln, fn, msg in hits)
@@ -377,6 +382,16 @@ def test_no_unagreed_memory_branch_or_budget_helpers():
         "want common.gpu_utils.host_bytes_per_process() / device_budget_bytes() or "
         "all_gather_processes() + min; why heterogeneous rank memory causes divergent XLA "
         "compiles and silent NCCL deadlocks; fix agree the value across processes."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_RULE_4B_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE ram-fs-agreement (Rule 4B exact ratchet): stale _RULE_4B_RATCHET entries "
+        "have slack [" + " | ".join(stale) + "]; shrink or delete entries to lock in."
     )
 
 
@@ -465,6 +480,11 @@ def test_control_rule_4b_unagreed_memory():
         "    if gb > 16:\n"
         "        return True\n"
         "    return False\n"
+        "def bad_branch_bytes():\n"
+        "    b = get_host_memory_available_bytes()\n"
+        "    if b is not None and b > 1024:\n"
+        "        return True\n"
+        "    return False\n"
         "def bad_budget(d):\n"
         "    st = d.memory_stats()\n"
         "    return int(st.get('bytes_limit', 0))\n"
@@ -477,7 +497,7 @@ def test_control_rule_4b_unagreed_memory():
         "    return int(st.get('peak_bytes_in_use', 0))\n"
     )
     hits = scan_unagreed_memory_branch_and_helpers(sample, "src/centroid/example.py")
-    assert [ln for ln, _, _ in hits] == [3, 6], hits
+    assert [ln for ln, _, _ in hits] == [3, 8, 11], hits
 
 
 def test_control_rule_4c_lru_cache_memory():
@@ -488,6 +508,10 @@ def test_control_rule_4c_lru_cache_memory():
         "    r = shared_device_room('stage')\n"
         "    return n + r\n"
         "@lru_cache(maxsize=8)\n"
+        "def bad_cached_host_bytes(n):\n"
+        "    b = get_host_memory_available_bytes()\n"
+        "    return n + (b or 0)\n"
+        "@lru_cache(maxsize=8)\n"
         "def good_closure_factory(n):\n"
         "    def run(x):\n"
         "        r = memory.room()\n"
@@ -495,7 +519,7 @@ def test_control_rule_4c_lru_cache_memory():
         "    return run\n"
     )
     hits = scan_dynamic_memory_probes_in_lru_cache(sample, "src/gw/example.py")
-    assert [ln for ln, _, _ in hits] == [4], hits
+    assert [ln for ln, _, _ in hits] == [4, 8], hits
 
 
 def test_control_rule_4d_unagreed_fs_collective():

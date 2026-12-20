@@ -219,17 +219,27 @@ def ordered_sum(x, axis=None, *, keepdims: bool = False, mesh=None, spec=None):
         return jnp.sum(x, axis=axes, keepdims=keepdims)
     # traced: always through shard_map, which enforces ``spec`` (a plain jnp.sum would leave
     # XLA free to keep the operand sharded and insert its own all-reduce)
-    out_spec = P(*[full[i] for i in range(nd) if i not in axes])
-    key = (mesh, full, axes, nd)
+    kd = bool(keepdims)
+    out_spec = (
+        P(*[None if i in axes else full[i] for i in range(nd)])
+        if kd else P(*[full[i] for i in range(nd) if i not in axes])
+    )
+    key = (mesh, full, axes, nd, kd)
     progs = _SUM_PROGRAMS.get(key)
     if progs is None:
         if len(_SUM_PROGRAMS) > 256:
             _SUM_PROGRAMS.clear()
-        body = jax.shard_map(lambda xl: ordered_psum(jnp.sum(xl, axis=axes), red) if red else jnp.sum(xl, axis=axes), mesh=mesh,
-                             in_specs=P(*full), out_specs=out_spec, check_vma=False)
+
+        def _ordered_sum_local(xl):
+            s = jnp.sum(xl, axis=axes, keepdims=kd)
+            return ordered_psum(s, red) if red else s
+
+        body = jax.shard_map(
+            _ordered_sum_local, mesh=mesh,
+            in_specs=P(*full), out_specs=out_spec, check_vma=False,
+        )
         progs = _SUM_PROGRAMS[key] = (body, jax.jit(body))
-    out = progs[0](x) if tracer else progs[1](x)
-    return jnp.expand_dims(out, axes) if keepdims else out
+    return progs[0](x) if tracer else progs[1](x)
 
 
 _NORM_PROGRAMS: dict = {}
@@ -315,22 +325,30 @@ def ordered_norm(x, axis=None, *, keepdims: bool = False, mesh=None, spec=None):
     if not red and not tracer:
         out = _scaled_norm_local(x, axes)
         return jnp.expand_dims(out, axes) if keepdims else out
-    out_spec = P(*[full[i] for i in range(nd) if i not in axes])
-    key = (mesh, full, axes, nd)
+    kd = bool(keepdims)
+    out_spec = (
+        P(*[None if i in axes else full[i] for i in range(nd)])
+        if kd else P(*[full[i] for i in range(nd) if i not in axes])
+    )
+    key = (mesh, full, axes, nd, kd)
     progs = _NORM_PROGRAMS.get(key)
     if progs is None:
         if len(_NORM_PROGRAMS) > 256:
             _NORM_PROGRAMS.clear()
+
+        def _ordered_norm_local(xl):
+            res = _scaled_norm_local(xl, axes, red=red)
+            return jnp.expand_dims(res, axes) if kd else res
+
         body = jax.shard_map(
-            lambda xl: _scaled_norm_local(xl, axes, red=red),
+            _ordered_norm_local,
             mesh=mesh,
             in_specs=P(*full),
             out_specs=out_spec,
             check_vma=False,
         )
         progs = _NORM_PROGRAMS[key] = (body, jax.jit(body))
-    out = progs[0](x) if tracer else progs[1](x)
-    return jnp.expand_dims(out, axes) if keepdims else out
+    return progs[0](x) if tracer else progs[1](x)
 
 
 # -- the runtime guard ---------------------------------------------------------------

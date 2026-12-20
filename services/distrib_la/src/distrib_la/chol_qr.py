@@ -30,6 +30,7 @@ import jax.numpy as jnp
 from lxkit import ordered_psum
 
 from distrib_la._result_check import native_eigh
+from distrib_la.local_lu import tri_solve_local
 
 __all__ = [
     "chol_qr2",
@@ -37,6 +38,7 @@ __all__ = [
     "batched_gram_right_svd",
     "batched_hermitian_subspace_eigh",
     "distributed_chol_qr2",
+    "face_chol_qr2",
 ]
 
 
@@ -114,12 +116,13 @@ def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
     )
 
     # Pass 2: G2 = Q1^H Q1 = L2 L2^H, Q2 = Q1 L2^{-H}.
-    # Yamamoto et al. (2015): ||G2 - I|| < 1e-2 guarantees ||Q2^H Q2 - I|| = O(eps).
+    # Yamamoto et al. (2015): ||G2 - I||_F < 1e-2 strictly implies ||G2 - I||_2 < 1e-2
+    # and guarantees ||Q2^H Q2 - I|| = O(eps).
     g2 = _sym(jnp.matmul(_herm(q1), q1))
     l2 = jnp.linalg.cholesky(g2)
     d2 = jnp.real(jnp.diagonal(l2, axis1=-2, axis2=-1))
     d2_min = jnp.min(d2, axis=-1)
-    ortho_defect = jnp.max(jnp.abs(g2 - eye_n), axis=(-2, -1))
+    ortho_defect = jnp.linalg.norm(g2 - eye_n, axis=(-2, -1))
     ok2 = (
         ok1
         & jnp.all(jnp.isfinite(l2), axis=(-2, -1))
@@ -442,10 +445,7 @@ def distributed_chol_qr2(rows, axes, *, fallback_qr=None, rcond: float | None = 
     ok1 = jnp.all(jnp.isfinite(l1)) & (d1_max > 0.0) & (d1_min > tol1 * d1_max)
     l1_safe = jnp.where(ok1, l1, eye_b)
     # R1 = L1^H => R1^T = conj(L1); solving conj(L1) @ Q1 = flat gives Q1^T = A @ R1^{-1}.
-    q1 = jax.lax.linalg.triangular_solve(
-        jnp.conj(l1_safe), flat, left_side=True, lower=True,
-        transpose_a=False, conjugate_a=False,
-    )
+    q1 = tri_solve_local(jnp.conj(l1_safe), flat, transpose=False, conjugate=False)
 
     # Pass 2: re-orthogonalize Q1 for full FP64 ~1e-15 orthogonality.
     g2 = ordered_psum(jnp.matmul(jnp.conj(q1), q1.T), axes)
@@ -457,13 +457,10 @@ def distributed_chol_qr2(rows, axes, *, fallback_qr=None, rcond: float | None = 
         ok1
         & jnp.all(jnp.isfinite(l2))
         & (d2_min > 0.5)
-        & (jnp.max(jnp.abs(g2 - eye_b)) < 1e-2)
+        & (jnp.linalg.norm(g2 - eye_b, axis=(-2, -1)) < 1e-2)
     )
     l2_safe = jnp.where(ok2, l2, eye_b)
-    q2 = jax.lax.linalg.triangular_solve(
-        jnp.conj(l2_safe), q1, left_side=True, lower=True,
-        transpose_a=False, conjugate_a=False,
-    )
+    q2 = tri_solve_local(jnp.conj(l2_safe), q1, transpose=False, conjugate=False)
     r_mat = jnp.matmul(jnp.conj(l2_safe.T), jnp.conj(l1_safe.T))
 
     def _default_tsqr(rows_in):
@@ -487,3 +484,659 @@ def distributed_chol_qr2(rows, axes, *, fallback_qr=None, rcond: float | None = 
         lambda _: fb(rows),
         None,
     )
+
+
+#: Default per-rank row-panel byte cap bounds for :func:`face_chol_qr2`
+#: (strictly O(1) across all processor counts P=1..576+; bounded by 5% of device
+#: room within ``[32 MiB, 256 MiB]`` so two live panels ``y_p`` and ``q_p`` stay
+#: single-pass for b=1 subspace/rSVD panels up to N~30k while panel-scanning
+#: smoothly on huge N=60k+ supercells or tight budgets).
+_FACE_CHOL_QR_PANEL_MIN_BYTES = 32 << 20
+_FACE_CHOL_QR_PANEL_MAX_BYTES = 256 << 20
+_FACE_CHOL_QR_GRAM_MIN_BYTES = 64 << 20
+_FACE_CHOL_QR_GRAM_MAX_BYTES = 4 << 30
+
+
+def face_chol_qr2(
+    y,
+    mesh,
+    *,
+    fallback_eigh: bool = True,
+    return_ok: bool = False,
+    shifted: bool = True,
+    rcond: float | None = None,
+    row_gather_cap_bytes: int | None = None,
+    panel_bytes: int | None = None,
+    room_bytes: int | None = None,
+):
+    """2D-face Cholesky-QR with Shifted-CholQR3 upgrade and rank-revealing fallback.
+
+    Orthonormalizes a tall-skinny 2D-face panel stack ``y`` of shape ``(b, n, ell)``
+    sharded as ``P(None, 'x', 'y')`` on a square ``p x p`` mesh (``n % p == 0``,
+    ``ell % p == 0``), called inside ``jit`` / ``cuda_lhs_jit``:
+
+    0. **Row-panel fast path (strictly ``O(1)`` per rank, ``32–256 MiB`` panel cap):**
+       Partitions each ``"x"``-row stripe ``m_loc = n // p`` into balanced row panels
+       of height ``h_row`` matching ``_panel_matmul._interleaved_width``. When
+       ``n_panel == 1`` (``2 * itemsize * b * m_loc * ell <= panel_bytes``), gathers
+       along ``"y"`` once with zero scan overhead; when ``n_panel > 1``, streams
+       ``(b, h_row, ell)`` panels through ``lax.scan(..., unroll=1)`` with zero-copy
+       clamped last-panel windowing and overlap masking (zero ``(b, m_loc, ell)``
+       buffer ever materialized in HLO). Cholesky and eigh execute exclusively on
+       rank ``(0, 0)`` under ``lax.cond`` before ``psum`` broadcast.
+    1. **SUMMA fallback path (``row_gather_cap_bytes == 0`` or oversized Gram):**
+       2-pass CholQR2 / sCholQR3 via SUMMA Gram ``G = y^H y`` gathered along leading
+       ``axis=0`` (Rule 5.2B), rank-``(0,0)`` ``lax.cond``-guarded ``cholesky`` +
+       ``tri_solve_local`` broadcast.
+    2. **Shifted CholQR3 upgrade (``1e6 < kappa(y) <= ~1e11``, ``shifted=True``):**
+       Reuses ``G1`` with Fukaya–Nakatsukasa–Yanagisawa–Yamamoto (2020) Frobenius shift
+       ``s = 11 * (n + ell) * eps * trace(G1)`` followed by two unshifted
+       Cholesky passes to achieve ``||Q^H Q - I|| = O(eps)`` with zero ``eigh``.
+    3. **Rank-deficient / zero fallback (``fallback_eigh=True``):** 2-pass
+       rank-revealing Gram ``checked_local_eigh`` broadcast from rank ``(0,0)``
+       on the original unshifted ``y`` (zero null-mode noise amplification).
+       When ``fallback_eigh=False``, returns ``(q, chol_ok)`` without tracing
+       any local ``ell x ell`` ``eigh`` so callers can dispatch to distributed
+       ``eigh_plan.batched`` only on genuine rank deficiency.
+    """
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    from lxkit import memory as _lx_memory
+    import distrib_la as _dla
+    from distrib_la.matmul import matmul as _face_matmul
+
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if px != py:
+        raise ValueError(f"face_chol_qr2 requires a square mesh; got {px}x{py}")
+    if y.ndim != 3:
+        raise ValueError(f"face_chol_qr2 expects 3D (b, n, ell) face stack; got {y.shape}")
+    b, n, ell = int(y.shape[0]), int(y.shape[1]), int(y.shape[2])
+    if b < 1 or n < 1 or ell < 1:
+        raise ValueError(f"face_chol_qr2 requires positive (b, n, ell); got {(b, n, ell)}")
+    if (n % px) or (ell % px):
+        raise ValueError(f"face_chol_qr2 requires n={n} and ell={ell} divisible by p={px}")
+    m_loc, k_loc = n // px, ell // py
+    rl, cl = ell // px, ell // py
+    eps = float(jnp.finfo(y.real.dtype).eps)
+    tol1 = _default_chol_rcond(ell, y.real.dtype) if rcond is None else float(rcond)
+    itemsize = int(jnp.dtype(y.dtype).itemsize)
+
+    # Resolve static process-agreed budget without calling live collectives inside traced bodies.
+    if room_bytes is not None:
+        eff_room = room_bytes
+    else:
+        _run_bud = _lx_memory.run().get("budget")
+        eff_room = _run_bud if _run_bud is not None else float("nan")
+
+    force_summa = (row_gather_cap_bytes is not None and int(row_gather_cap_bytes) <= 0)
+    if panel_bytes is not None:
+        eff_panel_bytes = max(1, int(panel_bytes))
+    elif row_gather_cap_bytes is not None and int(row_gather_cap_bytes) > 0:
+        eff_panel_bytes = min(int(row_gather_cap_bytes), _FACE_CHOL_QR_PANEL_MAX_BYTES)
+    else:
+        eff_panel_bytes = _lx_memory.room_cap_bytes(
+            0.05,
+            floor=_FACE_CHOL_QR_PANEL_MIN_BYTES,
+            ceil=_FACE_CHOL_QR_PANEL_MAX_BYTES,
+            room_bytes=eff_room,
+        )
+
+    gram_mult = 10 if fallback_eigh else 5
+    gram_cap = _lx_memory.room_cap_bytes(
+        0.15,
+        floor=_FACE_CHOL_QR_GRAM_MIN_BYTES,
+        ceil=_FACE_CHOL_QR_GRAM_MAX_BYTES,
+        room_bytes=eff_room,
+    )
+    gram_fits = (gram_mult * itemsize * b * ell * ell) <= gram_cap
+
+    if (not force_summa) and gram_fits:
+        is_cpx = bool(jnp.iscomplexobj(y))
+        per_row = itemsize * b * ell
+        cap_rows = max(1, min(m_loc, max(2 * per_row, int(eff_panel_bytes)) // (2 * per_row)))
+        n_panel = -(-m_loc // cap_rows)
+        h_row = -(-m_loc // n_panel)
+        has_overlap = (m_loc % h_row) != 0
+
+        def _local_row_qr(y_loc):
+            # Row-wise prescaling prevents y^H y overflow/underflow at extreme scales (1e+-200)
+            # while leaving col(y), exact-zero rows, and non-finite rows untouched.
+            s_b = jnp.max(jnp.abs(y_loc), axis=(-2, -1))
+            if px * py > 1:
+                s_b = jax.lax.pmax(s_b, ("x", "y"))
+            safe_s = jnp.where(jnp.isfinite(s_b) & (s_b > 0.0), s_b, 1.0)
+            y_scaled = y_loc / safe_s[:, None, None].astype(y_loc.real.dtype)
+
+            is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
+            iy = jax.lax.axis_index("y")
+
+            def _chol_r0(g, mode: str):
+                def _do_chol(g_in):
+                    eye_ell = jnp.eye(ell, dtype=g_in.dtype)[None]
+                    eye_b = jnp.broadcast_to(eye_ell, g_in.shape)
+                    if mode == "shifted":
+                        diag_g = jnp.real(jnp.diagonal(g_in, axis1=-2, axis2=-1))
+                        tr_g = jnp.sum(jnp.maximum(diag_g, 0.0), axis=-1)
+                        shift = 11.0 * (float(n) + float(ell)) * eps * tr_g
+                        g_use = g_in + shift[:, None, None].astype(g_in.dtype) * eye_b
+                        l = jnp.linalg.cholesky(g_use)
+                        d = jnp.real(jnp.diagonal(l, axis1=-2, axis2=-1))
+                        ok = (
+                            jnp.all(jnp.isfinite(l), axis=(-2, -1))
+                            & (tr_g > 0.0)
+                            & (jnp.min(diag_g, axis=-1) > 0.0)
+                            & (jnp.min(d, axis=-1) > 0.0)
+                        )
+                    else:
+                        l = jnp.linalg.cholesky(g_in)
+                        d = jnp.real(jnp.diagonal(l, axis1=-2, axis2=-1))
+                        if mode == "pass2":
+                            defect = jnp.linalg.norm(g_in - eye_b, axis=(-2, -1))
+                            ok = (
+                                jnp.all(jnp.isfinite(l), axis=(-2, -1))
+                                & (jnp.min(d, axis=-1) > 0.5)
+                                & (defect < 1e-2)
+                            )
+                        else:
+                            d_max = jnp.max(d, axis=-1)
+                            d_min = jnp.min(d, axis=-1)
+                            ok = (
+                                jnp.all(jnp.isfinite(l), axis=(-2, -1))
+                                & (d_max > 0.0)
+                                & (d_min > tol1 * d_max)
+                            )
+                    l_safe = jnp.where(ok[:, None, None], l, eye_b)
+                    return l_safe, ok.astype(jnp.int32)
+
+                if px * py == 1:
+                    l_safe, ok_i32 = _do_chol(g)
+                    return l_safe, ok_i32.astype(jnp.bool_)
+
+                def _zeros_chol(g_in):
+                    return (
+                        jnp.zeros(g_in.shape, dtype=g_in.dtype),
+                        jnp.zeros((b,), dtype=jnp.int32),
+                    )
+
+                l_part, ok_part = jax.lax.cond(is_r0, _do_chol, _zeros_chol, g)
+                l_b = jax.lax.psum(l_part, ("x", "y"))  # exact-reduce: rank-(0,0) chol factor broadcast
+                ok_b = jax.lax.psum(ok_part, ("x", "y")).astype(jnp.bool_)  # exact-reduce: rank-(0,0) chol ok broadcast
+                return l_b, ok_b
+
+            def _eigh_r0(g):
+                def _do_eigh(g_in):
+                    return _dla.checked_local_eigh(g_in)
+
+                if px * py == 1:
+                    return _do_eigh(g)
+
+                def _zeros_eigh(g_in):
+                    return (
+                        jnp.zeros((b, ell), dtype=g_in.real.dtype),
+                        jnp.zeros(g_in.shape, dtype=g_in.dtype),
+                    )
+
+                w_part, v_part = jax.lax.cond(is_r0, _do_eigh, _zeros_eigh, g)
+                w_b = jax.lax.psum(w_part, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+                v_b = jax.lax.psum(v_part, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+                return w_b, v_b
+
+            if n_panel == 1:
+                # Single-panel fast path (2 * itemsize * b * m_loc * ell <= panel_bytes):
+                # zero scan loop overhead; single leading axis=0 gather along "y" (Rule 5.2B).
+                if py == 1:
+                    y_row = y_scaled
+                else:
+                    gy = jax.lax.all_gather(y_scaled, "y", axis=0)
+                    y_row = jnp.transpose(gy, (1, 2, 0, 3)).reshape((b, m_loc, ell))
+
+                def _slice_face(cur_row):
+                    if py == 1:
+                        return cur_row
+                    return jax.lax.dynamic_slice_in_dim(cur_row, iy * k_loc, k_loc, axis=2)
+
+                def _gram_row(cur_row):
+                    g_loc = jnp.matmul(_herm(cur_row), cur_row)
+                    return _sym(g_loc if px == 1 else ordered_psum(g_loc, "x"))
+
+                def _apply_chol_inv(cur_row, l_safe):
+                    # Right-side Q L^H = Y -> Q = Y L^{-H} locally (0 collectives).
+                    return jax.lax.linalg.triangular_solve(
+                        l_safe, cur_row, left_side=False, lower=True,
+                        transpose_a=True, conjugate_a=is_cpx,
+                    )
+
+                g1 = _gram_row(y_row)
+                l1, ok1 = _chol_r0(g1, "pass1")
+
+                def _unshifted_pass2(_):
+                    q1 = _apply_chol_inv(y_row, l1)
+                    g2 = _gram_row(q1)
+                    l2, ok2 = _chol_r0(g2, "pass2")
+                    ok2_all = jnp.all(ok2)
+                    q2 = jax.lax.cond(ok2_all, lambda _: _apply_chol_inv(q1, l2), lambda _: q1, None)
+                    return _slice_face(q2), ok2_all
+
+                def _shifted_cholqr3(_):
+                    ls, oks = _chol_r0(g1, "shifted")
+
+                    def _after_shift(_):
+                        qs = _apply_chol_inv(y_row, ls)
+                        g2s = _gram_row(qs)
+                        l2s, ok2s = _chol_r0(g2s, "pass1")
+
+                        def _pass3(_):
+                            q2s = _apply_chol_inv(qs, l2s)
+                            g3s = _gram_row(q2s)
+                            l3s, ok3s = _chol_r0(g3s, "pass2")
+                            ok3_all = jnp.all(ok3s)
+                            q3s = jax.lax.cond(
+                                ok3_all, lambda _: _apply_chol_inv(q2s, l3s), lambda _: q2s, None
+                            )
+                            return _slice_face(q3s), ok3_all
+
+                        return jax.lax.cond(
+                            jnp.all(ok2s), _pass3, lambda _: (_slice_face(qs), jnp.bool_(False)), None
+                        )
+
+                    return jax.lax.cond(
+                        jnp.all(oks), _after_shift, lambda _: (y_scaled, jnp.bool_(False)), None
+                    )
+
+                q_cand, fast_ok = jax.lax.cond(
+                    jnp.all(ok1),
+                    _unshifted_pass2,
+                    _shifted_cholqr3 if shifted else (lambda _: (y_scaled, jnp.bool_(False))),
+                    None,
+                )
+
+                if fallback_eigh:
+                    def _apply_eigh_ortho(cur_row, gram):
+                        lam, u = _eigh_r0(gram)
+                        lam_fin = jnp.all(jnp.isfinite(lam), axis=-1)
+                        scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
+                        keep = lam > (ell * eps) * scale
+                        inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
+                        t_rep = u * inv_rt[:, None, :]
+                        out_row = jnp.matmul(cur_row, t_rep)
+                        return jnp.where(lam_fin[:, None, None], out_row, jnp.nan)
+
+                    def _ortho_eigh_fallback(_):
+                        # Pass 0 reuses g1; pass 1 polishes orthogonality to O(eps).
+                        # Fold into a 2-step fori_loop so HLO traces checked_local_eigh ONCE.
+                        def _pass(it, cur_row):
+                            gram = jax.lax.cond(
+                                it == jnp.int32(0),
+                                lambda _: g1,
+                                lambda _: _gram_row(cur_row),
+                                None,
+                            )
+                            return _apply_eigh_ortho(cur_row, gram)
+
+                        return _slice_face(
+                            jax.lax.fori_loop(jnp.int32(0), jnp.int32(2), _pass, y_row)
+                        )
+
+                    q_loc = jax.lax.cond(fast_ok, lambda _: q_cand, _ortho_eigh_fallback, None)
+                else:
+                    q_loc = q_cand
+                return q_loc, fast_ok
+
+            # Multi-panel strictly O(1) scan (n_panel > 1): at most two (b, h_row, ell)
+            # panels (<= panel_bytes) live at once; zero (b, m_loc, ell) buffer in HLO.
+            panel_idx = jnp.arange(n_panel, dtype=jnp.int32)
+            row_idx = jnp.arange(h_row, dtype=jnp.int32) if has_overlap else None
+
+            def _gather_panel(cur_face, off):
+                y_tile = jax.lax.dynamic_slice_in_dim(cur_face, off, h_row, axis=1)
+                if py == 1:
+                    return y_tile
+                gy = jax.lax.all_gather(y_tile, "y", axis=0)
+                return jnp.transpose(gy, (1, 2, 0, 3)).reshape((b, h_row, ell))
+
+            def _mask_overlap(panel, j, off):
+                if not has_overlap:
+                    return panel
+                valid = (row_idx >= (j * h_row - off))[None, :, None]
+                return jnp.where(valid, panel, jnp.zeros((), panel.dtype))
+
+            def _slice_panel(panel):
+                if py == 1:
+                    return panel
+                return jax.lax.dynamic_slice_in_dim(panel, iy * k_loc, k_loc, axis=2)
+
+            def _gram_face(cur_face):
+                g0 = jnp.zeros((b, ell, ell), dtype=cur_face.dtype)
+
+                def _step(g_acc, j):
+                    off = jnp.minimum(j * h_row, m_loc - h_row)
+                    y_p = _mask_overlap(_gather_panel(cur_face, off), j, off)
+                    return g_acc + jnp.matmul(_herm(y_p), y_p), None
+
+                g_loc, _ = jax.lax.scan(_step, g0, panel_idx, unroll=1)
+                return _sym(g_loc if px == 1 else ordered_psum(g_loc, "x"))
+
+            def _apply_and_gram_face(cur_face, l_safe):
+                q0 = jnp.zeros_like(cur_face)
+                g0 = jnp.zeros((b, ell, ell), dtype=cur_face.dtype)
+
+                def _step(carry, j):
+                    q_acc, g_acc = carry
+                    off = jnp.minimum(j * h_row, m_loc - h_row)
+                    y_p = _gather_panel(cur_face, off)
+                    q_p = jax.lax.linalg.triangular_solve(
+                        l_safe, y_p, left_side=False, lower=True,
+                        transpose_a=True, conjugate_a=is_cpx,
+                    )
+                    q_valid = _mask_overlap(q_p, j, off)
+                    g_acc = g_acc + jnp.matmul(_herm(q_valid), q_valid)
+                    q_acc = jax.lax.dynamic_update_slice_in_dim(
+                        q_acc, _slice_panel(q_p), off, axis=1,
+                    )
+                    return (q_acc, g_acc), None
+
+                (q_face, g_loc), _ = jax.lax.scan(_step, (q0, g0), panel_idx, unroll=1)
+                return q_face, _sym(g_loc if px == 1 else ordered_psum(g_loc, "x"))
+
+            def _apply_only_face(cur_face, l_safe):
+                q0 = jnp.zeros_like(cur_face)
+
+                def _step(q_acc, j):
+                    off = jnp.minimum(j * h_row, m_loc - h_row)
+                    y_p = _gather_panel(cur_face, off)
+                    q_p = jax.lax.linalg.triangular_solve(
+                        l_safe, y_p, left_side=False, lower=True,
+                        transpose_a=True, conjugate_a=is_cpx,
+                    )
+                    return jax.lax.dynamic_update_slice_in_dim(
+                        q_acc, _slice_panel(q_p), off, axis=1,
+                    ), None
+
+                q_face, _ = jax.lax.scan(_step, q0, panel_idx, unroll=1)
+                return q_face
+
+            g1 = _gram_face(y_scaled)
+            l1, ok1 = _chol_r0(g1, "pass1")
+
+            def _unshifted_pass2_p(_):
+                q1, g2 = _apply_and_gram_face(y_scaled, l1)
+                l2, ok2 = _chol_r0(g2, "pass2")
+                ok2_all = jnp.all(ok2)
+                q2 = jax.lax.cond(ok2_all, lambda _: _apply_only_face(q1, l2), lambda _: q1, None)
+                return q2, ok2_all
+
+            def _shifted_cholqr3_p(_):
+                ls, oks = _chol_r0(g1, "shifted")
+
+                def _after_shift(_):
+                    qs, g2s = _apply_and_gram_face(y_scaled, ls)
+                    l2s, ok2s = _chol_r0(g2s, "pass1")
+
+                    def _pass3(_):
+                        q2s, g3s = _apply_and_gram_face(qs, l2s)
+                        l3s, ok3s = _chol_r0(g3s, "pass2")
+                        ok3_all = jnp.all(ok3s)
+                        q3s = jax.lax.cond(
+                            ok3_all, lambda _: _apply_only_face(q2s, l3s), lambda _: q2s, None
+                        )
+                        return q3s, ok3_all
+
+                    return jax.lax.cond(jnp.all(ok2s), _pass3, lambda _: (qs, jnp.bool_(False)), None)
+
+                return jax.lax.cond(jnp.all(oks), _after_shift, lambda _: (y_scaled, jnp.bool_(False)), None)
+
+            q_cand, fast_ok = jax.lax.cond(
+                jnp.all(ok1),
+                _unshifted_pass2_p,
+                _shifted_cholqr3_p if shifted else (lambda _: (y_scaled, jnp.bool_(False))),
+                None,
+            )
+
+            if fallback_eigh:
+                def _apply_eigh_ortho_face(cur_face, gram):
+                    lam, u = _eigh_r0(gram)
+                    lam_fin = jnp.all(jnp.isfinite(lam), axis=-1)
+                    scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
+                    keep = lam > (ell * eps) * scale
+                    inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
+                    t_rep = u * inv_rt[:, None, :]
+                    q0 = jnp.zeros_like(cur_face)
+                    g0 = jnp.zeros((b, ell, ell), dtype=cur_face.dtype)
+
+                    def _step_g(carry, j):
+                        q_acc, g_acc = carry
+                        off = jnp.minimum(j * h_row, m_loc - h_row)
+                        y_p = _gather_panel(cur_face, off)
+                        out_p = jnp.where(lam_fin[:, None, None], jnp.matmul(y_p, t_rep), jnp.nan)
+                        out_valid = _mask_overlap(out_p, j, off)
+                        g_acc = g_acc + jnp.matmul(_herm(out_valid), out_valid)
+                        q_acc = jax.lax.dynamic_update_slice_in_dim(
+                            q_acc, _slice_panel(out_p), off, axis=1,
+                        )
+                        return (q_acc, g_acc), None
+
+                    (q_face, g_loc), _ = jax.lax.scan(_step_g, (q0, g0), panel_idx, unroll=1)
+                    return q_face, _sym(g_loc if px == 1 else ordered_psum(g_loc, "x"))
+
+                def _ortho_eigh_fallback_p(_):
+                    # Pass 0 reuses g1; pass 1 polishes orthogonality to O(eps).
+                    # Fold into a 2-step fori_loop so HLO traces checked_local_eigh ONCE.
+                    def _pass(_it, carry):
+                        return _apply_eigh_ortho_face(carry[0], carry[1])
+
+                    q_out, _ = jax.lax.fori_loop(
+                        jnp.int32(0), jnp.int32(2), _pass, (y_scaled, g1),
+                    )
+                    return q_out
+
+                q_loc = jax.lax.cond(fast_ok, lambda _: q_cand, _ortho_eigh_fallback_p, None)
+            else:
+                q_loc = q_cand
+            return q_loc, fast_ok
+
+        _row_qr_fn = shard_map(
+            _local_row_qr, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=(P(None, "x", "y"), P()), check_vma=False,
+        )
+        q_out, fast_ok = _row_qr_fn(y)
+        if return_ok:
+            return q_out, fast_ok
+        return q_out
+
+    mm = lambda a, bm, **kw: _face_matmul(
+        a, bm, mesh=mesh, backend="distributed", batched_route="auto", **kw
+    )
+
+    def _gather_small(mat_face):
+        # Leading axis=0 all_gather avoids XLA layout-conversion temporaries (Rule 5.2B).
+        gx = jax.lax.all_gather(mat_face, "x", axis=0)
+        gxy = jax.lax.all_gather(gx, "y", axis=0)
+        return jnp.transpose(gxy, (2, 1, 3, 0, 4)).reshape((b, ell, ell))
+
+    def _tile_small(mat_rep):
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        return jax.lax.dynamic_slice(
+            mat_rep, (jnp.int32(0), ix * rl, iy * cl), (b, rl, cl)
+        )
+
+    def _make_chol_inv_r0(mode: str):
+        def _local_chol(g):
+            def _do_chol(g_in):
+                # Build eye inside trace (iota/compare, zero pinned arrays / zero HLO hex bloat).
+                eye_ell = jnp.eye(ell, dtype=g_in.dtype)[None]
+                if mode == "shifted":
+                    diag_g = jnp.real(jnp.diagonal(g_in, axis1=-2, axis2=-1))
+                    tr_g = jnp.sum(jnp.maximum(diag_g, 0.0), axis=-1)
+                    # Fukaya et al. (2020) Frobenius shift: tr_g = ||Y||_F^2 already bounds
+                    # ||E_gemm + E_chol||_2 <= (n + ell) * eps * tr_g, giving 11x margin up to kappa ~ 1e10-1e11.
+                    shift = 11.0 * (float(n) + float(ell)) * eps * tr_g
+                    g_use = g_in + shift[:, None, None].astype(g_in.dtype) * eye_ell
+                    l = jnp.linalg.cholesky(g_use)
+                    d = jnp.real(jnp.diagonal(l, axis1=-2, axis2=-1))
+                    # Reject exact zero-padded columns before running sCholQR3 (rank < ell guarantees Pass-2 failure).
+                    ok = (
+                        jnp.all(jnp.isfinite(l), axis=(-2, -1))
+                        & (tr_g > 0.0)
+                        & (jnp.min(diag_g, axis=-1) > 0.0)
+                        & (jnp.min(d, axis=-1) > 0.0)
+                    )
+                else:
+                    l = jnp.linalg.cholesky(g_in)
+                    d = jnp.real(jnp.diagonal(l, axis1=-2, axis2=-1))
+                    if mode == "pass2":
+                        defect = jnp.linalg.norm(g_in - eye_ell, axis=(-2, -1))
+                        ok = jnp.all(jnp.isfinite(l), axis=(-2, -1)) & (jnp.min(d, axis=-1) > 0.5) & (defect < 1e-2)
+                    else:
+                        d_max = jnp.max(d, axis=-1)
+                        d_min = jnp.min(d, axis=-1)
+                        ok = jnp.all(jnp.isfinite(l), axis=(-2, -1)) & (d_max > 0.0) & (d_min > tol1 * d_max)
+                eye_b = jnp.broadcast_to(eye_ell, g_in.shape)
+                l_safe = jnp.where(ok[:, None, None], l, eye_b)
+                # L^H @ X = I -> X = L^{-H}, so (Y @ X)^H (Y @ X) = L^{-1} L L^H L^{-H} = I.
+                # Route through tri_solve_local for ROCm >2^31-byte trsm span safety.
+                x = _dla.tri_solve_local(
+                    l_safe, eye_b, transpose=True, conjugate=bool(jnp.iscomplexobj(g_in)),
+                )
+                ok = ok & jnp.all(jnp.isfinite(x), axis=(-2, -1))
+                x = jnp.where(ok[:, None, None], x, eye_b)
+                return x, ok.astype(jnp.int32)
+
+            if px * py == 1:
+                x, ok_i32 = _do_chol(g)
+                return x, ok_i32.astype(jnp.bool_)
+
+            def _zeros_chol(g_in):
+                return (
+                    jnp.zeros(g_in.shape, dtype=g_in.dtype),
+                    jnp.zeros((b,), dtype=jnp.int32),
+                )
+
+            is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
+            x_part, ok_part = jax.lax.cond(is_r0, _do_chol, _zeros_chol, g)
+            x_b = jax.lax.psum(x_part, ("x", "y"))  # exact-reduce: rank-(0,0) chol broadcast
+            ok_b = jax.lax.psum(ok_part, ("x", "y")).astype(jnp.bool_)  # exact-reduce: rank-(0,0) chol ok broadcast
+            return x_b, ok_b
+
+        return shard_map(_local_chol, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()), check_vma=False)
+
+    _gather_small_fn = shard_map(
+        _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),), out_specs=P(), check_vma=False
+    )
+    _tile_small_fn = shard_map(
+        _tile_small, mesh=mesh, in_specs=(P(),), out_specs=P(None, "x", "y"), check_vma=False
+    )
+    _chol_p1 = _make_chol_inv_r0("pass1")
+    _chol_p2 = _make_chol_inv_r0("pass2")
+    _chol_sh = _make_chol_inv_r0("shifted") if shifted else None
+
+    def _prescale_local(y_loc):
+        s_b = jnp.max(jnp.abs(y_loc), axis=(-2, -1))
+        if px * py > 1:
+            s_b = jax.lax.pmax(s_b, ("x", "y"))
+        safe_s = jnp.where(jnp.isfinite(s_b) & (s_b > 0.0), s_b, 1.0)
+        return y_loc / safe_s[:, None, None].astype(y_loc.real.dtype)
+
+    _prescale_fn = shard_map(
+        _prescale_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
+        out_specs=P(None, "x", "y"), check_vma=False,
+    )
+    # Row-wise prescaling prevents y^H y overflow/underflow at extreme scales (e.g. 1e+-200)
+    # while leaving col(y), exact-zero rows, and non-finite rows untouched.
+    y_work = _prescale_fn(y)
+
+    def _gram_rep(cur):
+        return _sym(_gather_small_fn(mm(cur, cur, transa="C")))
+
+    g1 = _gram_rep(y_work)
+    x1, ok1 = _chol_p1(g1)
+
+    def _unshifted_pass2(_):
+        q1 = mm(y_work, _tile_small_fn(x1))
+        g2 = _gram_rep(q1)
+        x2, ok2 = _chol_p2(g2)
+        ok2_all = jnp.all(ok2)
+        q2 = jax.lax.cond(ok2_all, lambda _: mm(q1, _tile_small_fn(x2)), lambda _: q1, None)
+        return q2, ok2_all
+
+    def _shifted_cholqr3(_):
+        xs, oks = _chol_sh(g1)
+
+        def _after_shift(_):
+            qs = mm(y_work, _tile_small_fn(xs))
+            g2s = _gram_rep(qs)
+            x2s, ok2s = _chol_p1(g2s)
+
+            def _pass3(_):
+                q2s = mm(qs, _tile_small_fn(x2s))
+                g3s = _gram_rep(q2s)
+                x3s, ok3s = _chol_p2(g3s)
+                ok3_all = jnp.all(ok3s)
+                q3s = jax.lax.cond(ok3_all, lambda _: mm(q2s, _tile_small_fn(x3s)), lambda _: q2s, None)
+                return q3s, ok3_all
+
+            return jax.lax.cond(jnp.all(ok2s), _pass3, lambda _: (qs, jnp.bool_(False)), None)
+
+        return jax.lax.cond(jnp.all(oks), _after_shift, lambda _: (y_work, jnp.bool_(False)), None)
+
+    q_cand, fast_ok = jax.lax.cond(
+        jnp.all(ok1),
+        _unshifted_pass2,
+        _shifted_cholqr3 if shifted else (lambda _: (y_work, jnp.bool_(False))),
+        None,
+    )
+
+    if fallback_eigh:
+        def _solve_eigh_r0(g):
+            def _do_eigh(g_in):
+                return _dla.checked_local_eigh(g_in)
+
+            if px * py == 1:
+                return _do_eigh(g)
+
+            def _zeros_eigh(g_in):
+                return (
+                    jnp.zeros((b, ell), dtype=g_in.real.dtype),
+                    jnp.zeros(g_in.shape, dtype=g_in.dtype),
+                )
+
+            is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
+            w_part, v_part = jax.lax.cond(is_r0, _do_eigh, _zeros_eigh, g)
+            w_b = jax.lax.psum(w_part, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+            v_b = jax.lax.psum(v_part, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+            return w_b, v_b
+
+        _eigh_r0_bcast = shard_map(
+            _solve_eigh_r0, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()), check_vma=False
+        )
+
+        def _apply_eigh_ortho(cur, gram):
+            lam, u = _eigh_r0_bcast(gram)
+            lam_fin = jnp.all(jnp.isfinite(lam), axis=-1)
+            scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
+            keep = lam > (ell * eps) * scale
+            inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
+            t_rep = jnp.where(lam_fin[:, None, None], u * inv_rt[:, None, :], jnp.nan)
+            return mm(cur, _tile_small_fn(t_rep))
+
+        def _ortho_eigh_fallback(cur_y):
+            # Pass 0 reuses g1 (saves 1 SUMMA GEMM); pass 1 polishes orthogonality to O(eps).
+            # Fold into a 2-step fori_loop so HLO traces checked_local_eigh ONCE.
+            def _pass(it, cur):
+                gram = jax.lax.cond(
+                    it == jnp.int32(0),
+                    lambda _: g1,
+                    lambda _: _gram_rep(cur),
+                    None,
+                )
+                return _apply_eigh_ortho(cur, gram)
+
+            return jax.lax.fori_loop(jnp.int32(0), jnp.int32(2), _pass, cur_y)
+
+        # Fall back on original prescaled unshifted y_work so null-mode noise is never amplified.
+        q_out = jax.lax.cond(fast_ok, lambda _: q_cand, lambda _: _ortho_eigh_fallback(y_work), None)
+    else:
+        q_out = q_cand
+
+    if return_ok:
+        return q_out, fast_ok
+    return q_out

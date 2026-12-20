@@ -4042,7 +4042,8 @@ def run_downfold(
                                 if (math.isfinite(_raw_pf_avail) and _raw_pf_avail < 1e18)
                                 else None
                             )
-                            _df_pf_threads = max(1, 4 // max(1, len(present_names)))
+                            from file_io._rank_local_scratch import capped_stripe_workers
+                            _df_pf_threads = capped_stripe_workers(max(1, 4 // max(1, len(present_names))))
                             df_sched = [
                                 (qs, nm)
                                 for qs in range(n_q_disk)

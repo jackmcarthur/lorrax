@@ -411,7 +411,7 @@ def test_native_fused_round_keeps_only_common_output_and_rebuilds_signed_partner
     rng = np.random.default_rng(7732)
     b = rng.normal(size=(2, 4, 10)) + 1j*rng.normal(size=(2, 4, 10))
     prices = []
-    monkeypatch.setattr(memory, 'room', lambda *, bucketed=True: 10**9)
+    monkeypatch.setattr(memory, 'room', lambda *_a, **_k: 10**9)
     monkeypatch.setattr(execution, 'price_round', lambda executable, *args: prices.append(executable.memory_analysis()))
     monkeypatch.setattr(execution, 'face_eigh', lambda mesh, n, **kwargs: _local_eigenplan(mesh, n))
     def extent(n):

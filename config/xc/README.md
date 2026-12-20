@@ -2,7 +2,7 @@
 
 `psp.xc` consumes sail-sg/jax_xc's generated libxc kernels. The published
 `jax-xc==0.0.11` wheel eagerly imports experimental/autofd, which uses JAX
-internals removed before the supported JAX 0.9 series. Until upstream fixes
+internals removed before the supported JAX 0.12 series (0.9+). Until upstream fixes
 that import boundary, validation requires this explicit, bounded installation
 patch. It changes package initialization only; generated functional code is
 unchanged. Accessing `jax_xc.experimental` still imports its own dependencies
@@ -22,7 +22,7 @@ The script
 refuses any initializer except the exact original 0.0.11 file. Add that target
 to the application import path when launching from the source checkout.
 This is a locally patched dependency, not evidence that unmodified upstream
-supports JAX 0.9. The patch is equally applicable to upstream's generated
+supports JAX 0.12 (0.9+). The patch is equally applicable to upstream's generated
 `gen_repo/__init__.py`, except its current version string is 0.0.12.
 
 Upstream source inspected: https://github.com/sail-sg/jax_xc at

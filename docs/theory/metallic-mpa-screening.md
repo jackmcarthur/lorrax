@@ -4,15 +4,15 @@ A metal's response and self-energy carry fractional occupations: every band
 near the Fermi level is both a hole and an electron state, transition energies
 run continuously through zero, and the long-wavelength limit depends on the
 order in which $\omega\to0$ and $q\to0$ are taken. This page owns how
-`compute_mode = mpa` treats that: the occupation-weighted response and why its
+`compute_mode = tangential` and `compute_mode = cd` treat that: the occupation-weighted response and why its
 weighting is safe to discretize, the metal frequency plan, the two $q\to0$
 limits, the occupation-weighted $\Sigma$, and the one occupation state per map.
 
-The production metal model is `sigma_w_model = tangential`, whose bank carries
+The production metal model is `compute_mode = tangential`, whose bank carries
 signed metallic weights through its occupation envelope
 ([bank](../architecture/tangential_model.md#2-the-response-bank));
-`sigma_w_model = mpa` (elementwise poles) is the comparison and uses the plan of
-§2. Sample geometry, the pole fit and the disk pipeline are
+`compute_mode = cd` provides direct contour-deformation integration. Historical
+elementwise-MPA sample geometry (removed in v1.0) is archived in
 [multipole frequency integration](THEORY_mpa_implementation.md); the distributed
 kernels are the [fractional χ₀ response face](../architecture/fractional_chi0_response_face.md);
 the $\Sigma$ quadrature is [the Σ quadrature problem](sigma-quadrature-problem.md);
@@ -25,9 +25,7 @@ All equations are in Ry.
 `GATE fractional_occupations_require_mpa`); a missing `occ_smearing_width_ry`;
 any occupation family but Fermi–Dirac (`GATE metal_occupations_fermi_dirac`);
 the ladder `wc_source`
-(`GATE w_bse_insulators_only`); elementwise MPA with time reversal measured
-broken (`GATE mpa_ordered_metal`: that route fits one residue with no odd
-channel); a folded bispinor
+(`GATE w_bse_insulators_only`); a folded bispinor
 velocity head (`GATE metal_sc_head_update_disabled`, §4).
 
 ## 1. The finite-occupation response and its cancellation structure
@@ -121,13 +119,13 @@ $z=0$ by name. The metal MPA plan has no $z=0$ sample (§2.1).
 
 ### 2.1 The shifted origin
 
-The metal grid is the insulating double-parallel plan with the near line's
-first point moved from $z=0$ to $z_0=i\varpi_0$, $\varpi_0=10^{-5}$ Ha
-$=2\times10^{-5}$ Ry (`mpa_metal_origin_shift_ry`, refused on an insulator):
-Leon *et al.*'s metals protocol, a stability displacement around zero-energy
-intraband transitions, not a broadening. `mpa_sampling_alpha` defaults to 2 on
-a metal, concentrating samples near zero. The plan classifies the origin as
-`imag`, not `static`; that character is what routes it (§2.3).
+In the archived double-parallel MPA grid (superseded in v1.0 by the
+`compute_mode = tangential` response bank and `compute_mode = cd` contour
+nodes), the near line's first point was moved from $z=0$ to $z_0=i\varpi_0$,
+$\varpi_0=10^{-5}$ Ha $=2\times10^{-5}$ Ry (Leon *et al.*'s metals protocol, a
+stability displacement around zero-energy intraband transitions, not a
+broadening), with quadratic spacing ($\alpha=2$) concentrating samples near
+zero and classifying the origin as `imag` rather than `static` (§2.3).
 
 ### 2.2 Rule bandwidth from the occupation supports
 
@@ -297,7 +295,7 @@ body's live state (`gw.mpa.sigma.assert_head_body_occupation_match`). At
 $\delta_{nk}=0$ the sum is $(1/2-f_{nk})W^c(0)/(\Omega N_k)$ with
 $W^c(0)=-2\sum_pR_p/\Omega_p$, so the scalar head fit keeps its poles and
 re-solves the residues with the sample nearest the origin as an equality
-constraint (`gw.mpa.model._pin_static_head_sample`); the unconstrained refit
+constraint (`gw.head_fit._pin_static_head_sample`); the unconstrained refit
 had missed that sample by 5.8 Ry bohr$^3$ on Fe $4^3$, $\pm7.7$ meV on shell.
 
 ### 5.4 Exchange, SX and Hartree
@@ -309,11 +307,12 @@ the complete density ([Hartree](hartree.md)).
 
 ### 5.5 Provenance stamps
 
-Fit and head stores carry `occ_hash, mu_ry, smearing_family,
-smearing_width_ry, occ_nelec` (`file_io.mpa_store._OCC_STAMP_ORDER`), with
-`occ_hash` bound to the bytes of $f_{kn}$. The stamps gate **reuse**:
-`assert_occupation_stamps` refuses an unstamped store under metallic reuse and
-names a mismatched field.
+Tangential, restart, and head stores carry `occ_hash` and `mu_ry`
+(from `gw.efermi.OccupationState`, with `occ_hash` bound to the bytes of
+$f_{kn}$). The stamps gate **reuse**:
+`gw.mpa.sigma.assert_head_body_occupation_match` and restart provenance checks
+refuse unstamped or mismatched stores under metallic reuse and name the
+mismatched field.
 
 ## 6. Occupations and the QSGW map
 

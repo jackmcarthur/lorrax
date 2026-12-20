@@ -1,6 +1,6 @@
 # The tangential screened interaction {#tangential-theory}
 
-`sigma_w_model = tangential` represents the correlation part of the screened
+`compute_mode = tangential` represents the correlation part of the screened
 interaction, $W_c=W-v$, in the ISDF centroid basis by **one set of real poles
 per parent $q$, shared by every matrix element, with one factor vector per
 pole**. The poles and factors are the Ritz pairs of a Hermitian pencil

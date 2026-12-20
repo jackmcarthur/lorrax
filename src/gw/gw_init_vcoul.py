@@ -2057,6 +2057,16 @@ def _parent_finite_stats_program(mesh):
         out_specs=P(), check_vma=False))
 
 
+def _canonical_coulomb_full_floor_bytes(
+    n_full: int, n_mu: int, dtype, ranks: int, *, reciprocity: bool,
+) -> int:
+    """Zero-compile analytic lower bound on ``_canonical_coulomb_stats_program`` per-rank bytes."""
+    m_bytes = (int(n_mu) * int(n_mu) * int(np.dtype(dtype).itemsize)) // max(1, int(ranks))
+    if int(n_full) > 1:
+        return 2 * m_bytes if reciprocity else m_bytes
+    return m_bytes if reciprocity else 0
+
+
 def _canonical_coulomb_stats(
     operator,
     kgrid,
@@ -2383,6 +2393,14 @@ def _canonical_coulomb_stats(
         admit_room, _ = _stage_plan_mod.resolve_room(
             "gw_init.coulomb_validate", mesh_xy=mesh, stage_plan=stage_plan, room_bytes=room_bytes,
         )
+        if (
+            len(routes) > 1
+            and _canonical_coulomb_full_floor_bytes(
+                int(operator.n_full), n_mu, values.dtype, int(mesh.size),
+                reciprocity=bool(reciprocity),
+            ) > int(admit_room)
+        ):
+            routes = [("parents", _price_parents)]
         route = memory.admit(
             "canonical Coulomb all-q validation",
             routes,

@@ -88,10 +88,11 @@ The rest of this docstring describes both:
     the physical nonanalytic exchange branch, so E(Q→0) need not equal
     E(Γ) on the longitudinal states.  Both facts are written into the .dat
     header.
-  * **THE SCAN** — the per-Q solve (hoisted pair amplitudes + Davidson
-    over the stack matvec) is one jitted function ``lax.scan``-ned over the
-    whole Q list: ONE compile serves every Q (verified by the
-    JAX_LOG_COMPILES census; per-q-recompile lesson, PHASE2_LOG).
+  * **THE Q-PATH LOOP** — ``solve_path`` iterates over ``solve_indices`` in a
+    Python host loop, slicing each Q's operands through one compiled
+    ``row_kernel`` and invoking one cached, compiled Davidson (or full-BSE)
+    solver over the stack matvec (keyed by ``davidson_plan_key``): ONE compiled
+    solver serves every Q without per-Q recompilation.
     Interpolated V_Q are Hermitized (0.5(V+V^H)) — commutes with the pair
     contraction; the anti-Hermitian residue is stencil noise.
 
@@ -1097,6 +1098,46 @@ def _build_exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
     else:
         V_stack = _stack_xy_fn(mesh_xy)(tuple(V_rows))
     return V_stack, None, [], len(finite_pos)
+
+
+def _release_dead_exchange_arrays(data: dict, V_ongrid, *, keep=()) -> int:
+    """Pop and delete dead full/wedge exchange arrays after Stage 3 builds ``V_stack``.
+
+    Guards against Python object aliasing against ``keep`` and all remaining entries
+    in ``data`` (Rule #12.5) so no live operand (such as ``V_q0``, ``W_q``, or
+    ``V_stack``) is ever deleted.
+    """
+    import jax as _jax
+
+    dead_raw = [V_ongrid]
+    for key in ("V_q_full", "V_q_irr", "V_q_coarse"):
+        if key in data:
+            dead_raw.append(data.pop(key))
+    keep_objs: list[object] = list(keep)
+    for val in data.values():
+        keep_objs.append(val)
+        inner = getattr(val, "values", None)
+        if inner is not None:
+            keep_objs.append(inner)
+    to_delete: list = []
+    for obj in dead_raw:
+        if obj is None:
+            continue
+        arr = obj if isinstance(obj, _jax.Array) else getattr(obj, "values", None)
+        if not isinstance(arr, _jax.Array):
+            continue
+        if any(arr is k for k in keep_objs) or any(arr is prev for prev in to_delete):
+            continue
+        to_delete.append(arr)
+    deleted = 0
+    for arr in to_delete:
+        try:
+            if not arr.is_deleted():
+                arr.delete()
+                deleted += 1
+        except (RuntimeError, ValueError) as exc:
+            _LOGGER.debug("ignoring failed dead-exchange buffer delete: %s", exc)
+    return deleted
 
 
 def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
@@ -3398,6 +3439,32 @@ def _build_checked_head_dipole_operand(args, data, nk, nc_pad, nv_pad, n_val, n_
         args, nk, nc_pad, nv_pad, n_val, n_cond, mesh_xy=mesh_xy, log=log)
 
 
+def _maybe_real_w_r_guarded(W_R, data: dict, mesh_xy):
+    """Promote ``W_R`` to float64 when real-verified and room permits, freeing the old complex buffer."""
+    if not (isinstance(W_R, jax.Array) and not isinstance(W_R, jax.core.Tracer)
+            and jnp.dtype(W_R.dtype) == jnp.dtype(jnp.complex128)):
+        return W_R
+    from .bse_stack_matvec import _agreed_w_room_limit
+    from common.gpu_utils import device_budget_bytes
+    _w_local_b = int(W_R.nbytes) // max(int(mesh_xy.size), 1)
+    if (_w_local_b // 2) > _agreed_w_room_limit(device_budget_bytes()):
+        return W_R
+    _w_eff = maybe_real_w_r(W_R, mesh_xy)
+    if _w_eff is W_R:
+        return W_R
+    _w_old = W_R
+    if data.get("W_R") is _w_old:
+        data["W_R"] = _w_eff
+    if _w_old is not data.get("W_q"):
+        try:
+            if not _w_old.is_deleted():
+                _w_old.delete()
+        except Exception as exc:
+            from common.log import get_logger as _get_logger
+            _get_logger(__name__).debug("exciton_bands: ignored W_R delete error: %s", exc)
+    return _w_eff
+
+
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
@@ -3792,8 +3859,7 @@ def main(argv=None):
             "point value (stored Γ head-body tile at Γ)"))
 
         # ── the per-Q refit state + ITS GATE, before any tile is used ─────────
-        rst = None
-        zx_fit = zx
+        rst, zx_fit = None, zx
         cert_idx_u: list[int] = []
         cert_idx: list[int] = []
         if pure_refit:
@@ -3912,6 +3978,11 @@ def main(argv=None):
                     (zx, prep, eval_vq, pinvF, coeffs_packed)),
             head_mbz=head_mbz, alpha=args.alpha, cert_idx=cert_idx_u,
             log_fn=log)
+        # Stage 3 has built V_stack; V_ongrid and stored full/wedge V_q_* are dead
+        # for Stages 4-6. Pop & explicitly release unaliased buffers before Stage 4
+        # allocates W_R and the Davidson subspace (frees 16-64 GB/rank at scale).
+        _release_dead_exchange_arrays(data, V_ongrid, keep=(V_stack,))
+        V_ongrid = None
         if pure_refit:
             log(f"  exchange: per-Q ζ REFIT at all {n_eval_calls} finite unique Q "
                 f"(compute-don't-interpolate; Γ keeps the production q=0 tile), "
@@ -3919,8 +3990,7 @@ def main(argv=None):
                    "above" if args.refit_window == "zeta" else
                    f"ζ' on bands {rst['window_abs']}; certification is the "
                    f"contracted eigenvalue gate after the scan"))
-        n_cert = len(cert_idx_u)
-        n_solve = nQ_u + n_cert
+        n_cert, n_solve = len(cert_idx_u), nQ_u + len(cert_idx_u)
         for iQ, hv, trM in head_scalars[:4]:
             log(f"  [head-tensor] Q#{iQ}: <v_LR>_mBZ = {hv:.6f}, "
                 f"tr M_ab = {trM * RY2EV:.6e} eV/bohr^2")
@@ -4008,7 +4078,7 @@ def main(argv=None):
                 log(f"[coarse-W] W sampled on {cg[0]}x{cg[1]}x{cg[2]} sub-grid of "
                     f"{nkx}x{nky}x{nkz}, embedded per centroid pair directly in R "
                     f"(output='R', zero fine FFT round-trip) [w_head_densify={w_head_mode}]")
-        W_R = maybe_real_w_r(W_R, mesh_xy)
+        W_R = _maybe_real_w_r_guarded(W_R, data, mesh_xy)
         # ── the tensor head's transition-side operand: conj(d) on the BSE window ──
         # Q-INDEPENDENT.  d is the q→0 coefficient of the pair amplitude
         # (LT_HEAD_PROBLEM.md §6.1), so it belongs to the k-point transition, and

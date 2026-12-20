@@ -119,7 +119,6 @@ _LEGACY_PROCESS_ALLGATHER_RATCHET: dict[str, int] = {
     "src/centroid/sketch_select.py": 2,
     "src/gw/minimax_screening.py": 1,
     "src/gw/mixed_basis_pair_convolution.py": 1,
-    "src/gw/response_bank.py": 1,
     "src/gw/tangential_sectors.py": 2,
 }
 
@@ -136,13 +135,11 @@ _BANNED_TOP_LEVEL_THIRD_PARTY = frozenset({
     "spglib", "ase", "pymatgen", "numba", "lxml", "yaml", "pkg_resources",
 })
 
-#: Upper-bound ratchet for remaining legacy top-level heavy-stack imports (counts may only shrink).
+#: Exact bidirectional ratchet (actual == budget) for remaining legacy top-level heavy-stack imports.
 _LEGACY_TOP_LEVEL_HEAVY_STACK_RATCHET: dict[str, int] = {
     "services/minimax/src/minimax/complex_response.py": 2,
     "services/minimax/src/minimax/response_projection.py": 1,
     "services/minimax/src/minimax/solver.py": 2,
-    "src/psp/radial/radial_jax.py": 1,
-    "src/psp/radial_tables.py": 1,
     "src/tdagw/keldysh_rational.py": 1,
     "src/tdagw/snapshot_collision.py": 1,
     "src/tdagw/snapshot_screening.py": 1,
@@ -935,12 +932,15 @@ def test_no_top_level_banned_heavy_stack_imports():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
         if not any(pkg in text for pkg in _BANNED_TOP_LEVEL_THIRD_PARTY):
             continue
         hits = scan_top_level_banned_third_party(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _LEGACY_TOP_LEVEL_HEAVY_STACK_RATCHET.get(rel, 0)
         if len(hits) > budget:
             detail = ", ".join(f"L{ln} ({mod})" for ln, mod in hits)
@@ -953,6 +953,17 @@ def test_no_top_level_banned_heavy_stack_imports():
         "pymatgen/numba/lxml/yaml/pkg_resources imports; "
         "why importing heavy third-party stacks at module scope costs 0.4-5.0 s on CFS; "
         "fix replace with pure-NumPy/stdlib or defer inside the specific function that needs it."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_LEGACY_TOP_LEVEL_HEAVY_STACK_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE startup-no-top-level-heavy-stack (exact ratchet): stale "
+        "_LEGACY_TOP_LEVEL_HEAVY_STACK_RATCHET entries have slack ["
+        + " | ".join(stale) + "]; shrink or delete entries to lock in."
     )
 
 

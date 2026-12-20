@@ -1,8 +1,7 @@
 """Plane-wave (ISDF-free) GW stages: ψ(G) store → χ₀(τ) → W_q(G, G') → Σ_x, Σ_c(ω).
 
-The stage graph is ``docs/architecture/plane_wave_gw_stages.md``.  This module is
-opt-in and unwired: ``gw.gw_jax`` never imports it, and it runs only as
-``python -m gw.plane_wave_pipeline``.  Every stage is an existing owner:
+This module is opt-in and unwired: ``gw.gw_jax`` never imports it, and it runs
+only as ``python -m gw.plane_wave_pipeline``.  Every stage is an existing owner:
 
     ψ store     ``wfn_loader.WfnLoader.load`` at the k-parents, placed in the r_μ face
                 arrays (``gw.wavefunction_bundle.ParentGreenCarrier``: ``psi_nmu``
