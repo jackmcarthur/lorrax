@@ -466,8 +466,8 @@ def test_w34_b1_c_unified_3axis_chooser_canonical_regimes_and_warm_cache(monkeyp
     assert nio["peak_bytes"] <= 0.85 * 16.0e9
 
     # 2a. Fe 20x20x20 at 6 GB (16-op orbits -> 16-row blocks):
-    #     With exact physical _tangential_micro_row_bytes (scalar W, n_parent=641 not nk=8000),
-    #     (1, 2) fits cleanly at R=16 with peak <= 0.85 * 6.0 GB (2x fewer slabs than (2, 2)!).
+    #     Branch-and-bound window cost ``area * (3 + n_win)`` picks (1, 3) with R=64
+    #     (15 total windows vs 38 windows for (1, 2) at R=16) with peak <= 0.85 * 6.0 GB.
     fe_cuts_156 = list(range(16, 145, 16)) + [156] + list(range(172, 300, 16))
     fe_6g = choose_sigma_3axis_plan(
         nk=8000, n_parent=641, n_w=641, n_mu=1200, nb=120, nb_sig=20, ns=2, kmax=1200,
@@ -476,8 +476,8 @@ def test_w34_b1_c_unified_3axis_chooser_canonical_regimes_and_warm_cache(monkeyp
         scratch_fn=_a100_scratch((20, 20, 20), 2),
     )
     assert fe_6g["w_layout"] == "local", fe_6g
-    assert fe_6g["slab_grid"] in ((1, 2), (2, 2)), fe_6g
-    assert fe_6g["R"] == 16, fe_6g
+    assert fe_6g["slab_grid"] == (1, 3), fe_6g
+    assert fe_6g["R"] >= 48, fe_6g
     assert fe_6g["peak_bytes"] <= 6.0e9 and fe_6g["peak_bytes"] <= 0.85 * 6.0e9, fe_6g
 
     # 2b. Fe 20x20x20 at 40 GB -> ("axis", (1, 1))
@@ -492,14 +492,16 @@ def test_w34_b1_c_unified_3axis_chooser_canonical_regimes_and_warm_cache(monkeyp
     assert fe_40g["peak_bytes"] <= 0.85 * 40.0e9, fe_40g
 
     # 3. MoS2 8x8 at 32 GB (Nk=9, Nq=5 < P/2=8, N_mu=60k, Kmax=8000, nb=20032, nb_sig=1216)
-    #    -> ("face", (5, 3)): 15 slabs < 16 slabs for (4, 4) under min-area sort key.
+    #    -> ("face", (6, 4)) with R=2500, n_r_windows=1 (24 total windows vs 240 windows
+    #    for (5, 3) at R=195 under branch-and-bound window cost ``area * (3 + n_win)``).
     mos2 = choose_sigma_3axis_plan(
         nk=9, n_parent=5, n_w=5, n_mu=60000, nb=20032, nb_sig=1216, ns=1, kmax=8000,
         mesh_xy=_fake_mesh(4, 4), kgrid=(3, 3, 1), budget_bytes=32.0e9,
         scratch_fn=_a100_scratch((3, 3, 1), 1),
     )
     assert mos2["w_layout"] == "face", mos2
-    assert mos2["slab_grid"] == (5, 3), mos2
+    assert mos2["slab_grid"] == (6, 4), mos2
+    assert mos2["n_r_windows"] == 1 and mos2["R"] == 2500, mos2
     assert mos2["peak_bytes"] <= 0.85 * 32.0e9, mos2
 
     # 4. Also verify AST of ppm_tau_kernel contains ZERO calls to .room(...)

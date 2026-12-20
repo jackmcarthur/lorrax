@@ -293,44 +293,57 @@ def test_p0_4_galerkin_spread_pad_sentinels_local_and_distributed(mesh2x2, monke
 
 
 # ===========================================================================
-# P1-1: select_subtile_2d_grid never flips ht_max_area to None when ht < 0.70 * base_target
+# P1-1: select_subtile_2d_grid algebraic F > 57% B headroom rule + while_loop aliasing
 # ===========================================================================
 
 
-def test_p1_1_select_subtile_2d_grid_ht_max_area_never_unbounded():
-    """When ht < 0.70 * base_target, soft ht pass stays bounded (<= 8/16) instead of exploding."""
+def test_p1_1_select_subtile_2d_grid_headroom_regimes():
+    """Verify comfortable (F <= 57% B) caps Pass 1 at 8/16 slabs while high-resident (F > 57% B) unlocks Pass 1."""
     from gw.subtile_stream import select_subtile_2d_grid
 
     L = 4096
     room = 100.0
     base_target = 0.90 * room  # 90.0
-    ht = 0.30 * base_target    # 27.0 (< 0.70 * base_target!)
 
-    # Cost scales as 320 / (n_row * n_col):
-    # - Area 4 (2x2): cost = 80 <= base_target (90), > ht (27)
-    # - Area 12 (4x3): cost = 26.67 <= ht (27)
-    # Old buggy code flipped ht_max_area=None when ht < 0.70*base_target, exploding to area 12!
-    # Fixed code caps ht pass at area <= 8 (or 16 if n_tau_eff >= 32), so pass 1 skips area 12
-    # and pass 2 cleanly returns minimal area-4 grid (2, 2)!
-    def _need(s_r, s_c):
-        return 320.0 * (s_r / L) * (s_c / L)
-
-    sel = select_subtile_2d_grid(
-        L, L, need_bytes_fn=_need, room_bytes=room, safety=0.90,
-        headroom_target_bytes=ht, max_slabs=32, ns=1,
+    # Regime 1 (F <= 57% B -> ht >= 0.70 * base_target): Pass 1 capped at 8 (or 16 for nt_eff >= 32),
+    # so comfortable runs do not over-shatter to chase 84% when 0.90*room is already safe.
+    ht_comfy = 0.75 * base_target  # 67.5
+    sel_comfy = select_subtile_2d_grid(
+        L, L, need_bytes_fn=lambda sr, sc: 640.0 * (sr / L) * (sc / L),
+        room_bytes=room, safety=0.90, headroom_target_bytes=ht_comfy,
+        max_slabs=32, ns=1,
     )
-    assert sel is not None
-    assert sel[:2] == (2, 2), f"ht < 0.70 * base_target exploded slab area: got {sel}"
+    assert sel_comfy is not None
+    # Area 8 (4x2) gives 80 <= 90 (Pass 2) while ht_comfy=67.5 needs area 10 (> cap 8) -> falls back to area 8.
+    assert sel_comfy[0] * sel_comfy[1] == 8, f"Comfortable regime over-shattered: {sel_comfy}"
 
-    # When n_tau_eff >= 32, ht_max_area is 16 (still bounded, never None!):
-    # Cost = 600 / area -> area 7 fits base_target (85.7 <= 90), area 24 fits ht (25 <= 27) > 16!
-    sel_hi = select_subtile_2d_grid(
-        L, L, need_bytes_fn=lambda sr, sc: 600.0 * (sr / L) * (sc / L),
-        room_bytes=room, safety=0.90, headroom_target_bytes=ht,
-        max_slabs=32, ns=1, n_tau_eff=64,
+    # Regime 2 (F > 57% B -> ht < 0.70 * base_target, e.g. MoS2 8x8 86.9k where Pass 2 reaches 97% B):
+    # Pass 1 unlocks so peak is pulled down to <= 84% budget instead of crowding OOM territory.
+    ht_tight = 0.50 * base_target  # 45.0
+    sel_tight = select_subtile_2d_grid(
+        L, L, need_bytes_fn=lambda sr, sc: 480.0 * (sr / L) * (sc / L),
+        room_bytes=room, safety=0.90, headroom_target_bytes=ht_tight,
+        max_slabs=32, ns=1,
     )
-    assert sel_hi is not None
-    assert sel_hi[0] * sel_hi[1] <= 8, f"ht pass was unbounded for n_tau_eff=64: {sel_hi}"
+    assert sel_tight is not None
+    # Area 11 (11x1) gives 43.6 <= 45.0 (hits safe 84% headroom target; area 6 would exceed ht_tight).
+    assert sel_tight[0] * sel_tight[1] == 11, f"High-resident regime failed to unlock 84% headroom: {sel_tight}"
+
+
+def test_subtile_kernels_use_while_loop_no_cond_on_accumulator():
+    """All three 2D sub-tile kernels iterate live row windows via while_loop (no lax.cond carrying acc)."""
+    import inspect
+    from gw import chi0_kernels as ck
+    from gw import ppm_tau_kernel as ptk
+
+    for fn in (
+        ck._get_chi_minimax_kernel_subtile_2d,
+        ck._get_chi_direct_kernel_subtile_2d,
+        ptk._sigma_subtile_kernel,
+    ):
+        src = inspect.getsource(fn)
+        assert "lax.cond(hi > lo" not in src, f"{fn.__name__} must not carry accumulator through lax.cond(hi > lo)"
+        assert "lax.while_loop" in src, f"{fn.__name__} must iterate live windows via lax.while_loop"
 
 
 # ===========================================================================

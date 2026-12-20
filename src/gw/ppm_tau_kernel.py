@@ -1265,33 +1265,38 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             return (rows if s is None else window_rows(rows, mesh_xy, s, R, axis=2, spec=rows_spec)), False
 
         if slab_windows is not None:
-            def _slab_step(accs_cur, row_spec):
+            n_live_w = jnp.sum(slab_windows[:, 3] > slab_windows[:, 2]).astype(jnp.int32)
+
+            def _slab_step(state):
+                w_idx, a = state
+                row_spec = jax.lax.dynamic_index_in_dim(slab_windows, w_idx, axis=0, keepdims=False)
                 s_full, s_rel, lo, hi = jax.lax.optimization_barrier(
                     (row_spec[0], row_spec[1], row_spec[2], row_spec[3]))
+                Wp, Wtp = pass_w_fn(s_rel)
+                psi_s = s_rel if subtile_psi else s_full
+                if has_col_subtile:
+                    cs, clo, chi = col_spec[0], col_spec[1], col_spec[2]
+                    w_pass = window_load_2d(load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, nu_eff, 1)
+                    g_pass = window_load_2d(g_load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, nu_eff, ns)
+                else:
+                    w_pass = window_load(load, mesh_xy, s_full, lo, hi, R)
+                    g_pass = window_load(g_load, mesh_xy, s_full, lo, hi, R, ns)
+                g_rows, g_nmu = green_window(psi_s)
+                out_a = one_pass(
+                    a, Wp, Wtp, g_rows,
+                    jnp.conj(window_rows(left_all, mesh_xy, psi_s, R, axis=3, live=(lo, hi))),
+                    w_pass,
+                    g_pass,
+                    jnp.stack([lo, hi]).astype(jnp.int32),
+                    pass_left_nmu=g_nmu,
+                )
+                return w_idx + jnp.int32(1), out_a
 
-                def _do_pass(a):
-                    Wp, Wtp = pass_w_fn(s_rel)
-                    psi_s = s_rel if subtile_psi else s_full
-                    if has_col_subtile:
-                        cs, clo, chi = col_spec[0], col_spec[1], col_spec[2]
-                        w_pass = window_load_2d(load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, nu_eff, 1)
-                        g_pass = window_load_2d(g_load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, nu_eff, ns)
-                    else:
-                        w_pass = window_load(load, mesh_xy, s_full, lo, hi, R)
-                        g_pass = window_load(g_load, mesh_xy, s_full, lo, hi, R, ns)
-                    g_rows, g_nmu = green_window(psi_s)
-                    return one_pass(
-                        a, Wp, Wtp, g_rows,
-                        jnp.conj(window_rows(left_all, mesh_xy, psi_s, R, axis=3, live=(lo, hi))),
-                        w_pass,
-                        g_pass,
-                        jnp.stack([lo, hi]).astype(jnp.int32),
-                        pass_left_nmu=g_nmu,
-                    )
-
-                return jax.lax.cond(hi > lo, _do_pass, lambda a: a, accs_cur), None
-
-            accs, _ = jax.lax.scan(_slab_step, accs, slab_windows, unroll=1)
+            # Padded trailing rows have lo == hi == 0 (SubTile2DGrid); while_loop over the live
+            # prefix avoids carrying accs through lax.cond, preserving GPU XLA buffer aliasing.
+            _, accs = jax.lax.while_loop(
+                lambda st: st[0] < n_live_w, _slab_step, (jnp.zeros((), jnp.int32), accs),
+            )
         elif whole:
             Wp, Wtp = pass_w_fn(None)
             g_rows, g_nmu = green_window()
