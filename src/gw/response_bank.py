@@ -2908,7 +2908,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 dyson_ambient += (tables,)
                 ledger.live_stages = ambient
 
-        from runtime.aot_memory import agreed_chunk, check_chunk
+        from runtime.aot_memory import agreed_chunk, agreed_chunks, check_chunk
+        from common.gpu_utils import device_budget_bytes
         from lxkit import memory
         scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
 
@@ -2960,15 +2961,16 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 and hasattr(selection, "precompile_ahead")):
             selection.precompile_ahead()
 
-        def device_groups():
+        def device_groups(*, require_all: bool = False):
             nonlocal selection, selection_resident, selection_workspace, line_layout
             ledger.live_stages = dyson_ambient
             if p1 > p0 and selection is None:
                 selection, selection_resident, selection_workspace, line_layout = _admit_line_selection(
                     len(qids), carry_per_sample)
-            chosen_d = (0, 0) if selection is None else (selection_resident, selection_workspace)
+            sel_res, sel_ws = (0, 0) if selection is None else (selection_resident, selection_workspace)
             if root_holder.roots_staged:
                 d_phase = (0, 3 * face_bytes)
+                coulomb_phase = (0, 0)
             else:
                 r_abs, h_abs = root_holder.abstract_dyson_roots()
                 d_phase = _dyson_phase(
@@ -2978,7 +2980,37 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     ordered_pair=_ordered_pair_ok, pref=receipt["algebra"]["prefactor"],
                     has_dense=_has_dense_samples,
                 )
-            chosen_d = tuple(a + b for a, b in zip(chosen_d, d_phase))
+                if vertex is not None:
+                    coulomb_phase = (0, 0)
+                else:
+                    from distrib_la import analytic_op_bytes as _analytic_op_bytes
+                    if dyson_is_local:
+                        _coul_ws = int(_analytic_op_bytes("eigh", int(n), np.complex128))
+                    else:
+                        _coul_ws = (
+                            int(response_dense_workspace(
+                                mesh_xy, int(n), len(qids), receipt["algebra"]["execution"],
+                                with_eigh=True,
+                            )["total"])
+                            + 4 * face_bytes
+                        )
+                    coulomb_phase = (len(qids) * face_bytes, _coul_ws)
+            # Downstream phases beside a device-resident carry bank run sequentially:
+            #   (1) coulomb_sqrt (before line panels exist): coulomb_phase
+            #   (2) sample_dyson (beside retained line panels): (sel_res + d_phase[0], d_phase[1])
+            #   (3) line_selection: (sel_res, sel_ws)
+            # Price the peak single phase (never sum sequential workspaces, never omit coulomb_sqrt).
+            chosen_d = max(
+                (coulomb_phase, (sel_res + d_phase[0], d_phase[1]), (sel_res, sel_ws)),
+                key=lambda rw: int(rw[0]) + int(rw[1]),
+            )
+            if require_all:
+                neg_cr, neg_cw, dev_room_pre = agreed_chunks(
+                    -int(chosen_d[0]), -int(chosen_d[1]),
+                    int(ledger.room_bytes_per_rank(dyson_ambient)),
+                )
+                if plan_cap * carry_per_sample + (-neg_cr) + (-neg_cw) > dev_room_pre:
+                    return None, 0, int(device_budget_bytes()) - dev_room_pre, dev_room_pre
             workspace, whole = _stream_workspace(wfns, meta, mesh_xy, support, q_ids=response_rows,
                 n_outputs=2 * plan_cap, ordered=ordered, vertex=vertex)
             reserve_kconv_tables()
@@ -2987,6 +3019,9 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 size, fixed, room, live = response_group_size(meta, mesh_xy, n_samples=plan_cap,
                     carry_per_sample=carry_per_sample, stream_workspace=workspace,
                     selection=chosen_d)
+            if require_all and int(size) < int(plan_cap):
+                # StreamedBank runs all plan_cap samples in 1 pass; never compile a throwaway size < plan_cap.
+                return None, int(size), live, room
             with timing.section('bank.memcheck.direct'):
                 check = check_chunk(
                     size, stage="response direct stream",
@@ -2997,14 +3032,17 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     extra=lambda g, _: g * carry_per_sample + scratch)
             return check, agreed_chunk(check.chunk), live, room
 
+        from common.collectives import disk_q_spill_policy
+        _force_disk_stream = (disk_q_spill_policy() == "on")
         check = None
         if segments is not None and (
-            plan_cap * carry_per_sample > _plan_room(dyson_ambient)
+            _force_disk_stream
+            or plan_cap * carry_per_sample > _plan_room(dyson_ambient)
             or (subtile_2d is not None and bool(getattr(subtile_2d, "out_host_spill", False)))
         ):
             group_size = 0
         else:
-            check, group_size, live, room = device_groups()
+            check, group_size, live, room = device_groups(require_all=(segments is not None))
         host_reserved = _planned_host_bank_bytes(
             bank_io, meta, ordered=ordered, nq=len(qids), mesh_xy=mesh_xy, vertex=vertex,
         )
@@ -3013,67 +3051,16 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             group_size=group_size, host_reserved=host_reserved)
         stream_bank = None
         if residence != "device":
-            from common.collectives import disk_q_spill_policy
             from file_io.slab_io import StreamedBank
+            # Always keep all plan_cap samples in 1 chi0(tau) pass via host RAM or O_DIRECT disk
+            # (splitting into 2 host groups doubles chi0 Green-pair compute for ~5-8 s I/O).
             disk_group = plan_cap
-            _force_disk_stream = (disk_q_spill_policy() == "on")
             if _force_disk_stream and residence != "file":
                 residence = "file"
                 residence_receipt = dict(
                     residence_receipt,
                     reason="streamed; LORRAX_DISK_Q_SPILL=1 forces per-rank disk tier",
                 )
-
-            def _rule_passes(g_val: int) -> int:
-                g_i = max(1, int(g_val))
-                if rules_pre is not None:
-                    src_groups = _base_rule_groups if _base_rule_groups is not None else rules_pre["plan"]["rule_groups"]
-                    return sum(-(-len(r["members"]) // g_i) for r in src_groups)
-                return -(-plan_cap // g_i)
-
-            _orig_passes = _rule_passes(plan_cap)
-            _half_host = int(residence_receipt.get("half_host_budget_bytes_per_rank", 0))
-            if (not _force_disk_stream and residence == "file" and carry_per_sample > 0
-                    and 2 * carry_per_sample <= _half_host):
-                _host_group = min(plan_cap, _half_host // carry_per_sample)
-                if _host_group >= 2 and _rule_passes(_host_group) <= 2 * _orig_passes:
-                    residence = "host"
-                    disk_group = int(_host_group)
-                    residence_receipt = dict(
-                        residence_receipt,
-                        bytes_per_rank=disk_group * carry_per_sample,
-                        reason=f"streamed; fits half the host budget in host groups of {disk_group} samples",
-                    )
-            if disk_group != plan_cap:
-                subtile_2d = _choose_subtile_for(disk_group, out_host_spill=True)
-                segments = stream_segments(
-                    wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d,
-                )
-            _min_subtile_width = 128
-            if (subtile_2d is not None and _force_2d is None
-                    and min(int(subtile_2d.S_rows), int(subtile_2d.S_cols)) < _min_subtile_width
-                    and disk_group > 1):
-                _cand_group = max(1, -(-disk_group // 2))
-                if _cand_group < disk_group and _rule_passes(_cand_group) <= _orig_passes:
-                    _cand_sub = _choose_subtile_for(_cand_group, out_host_spill=True)
-                    _cur_min = min(int(subtile_2d.S_rows), int(subtile_2d.S_cols))
-                    if _cand_sub is None or min(int(_cand_sub.S_rows), int(_cand_sub.S_cols)) > _cur_min:
-                        disk_group = int(_cand_group)
-                        subtile_2d = _cand_sub
-                        segments = stream_segments(
-                            wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d,
-                        )
-                        if (not _force_disk_stream and residence == "file"
-                                and disk_group * carry_per_sample <= _half_host):
-                            residence = "host"
-                            residence_receipt = dict(
-                                residence_receipt,
-                                bytes_per_rank=disk_group * carry_per_sample,
-                                reason=(
-                                    f"streamed; fits half the host budget in host groups of "
-                                    f"{disk_group} samples (widened SubTile2D)"
-                                ),
-                            )
             while True:
                 stream_bank = StreamedBank(mesh_xy, root=bank_io["root"], label="chi",
                     kind=residence, n_out=2 * disk_group, q=len(response_rows),
@@ -3084,7 +3071,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     break
                 stream_bank = None
                 if check is None:
-                    check, group_size, live, room = device_groups()
+                    check, group_size, live, room = device_groups(require_all=False)
                 if -(-disk_group // 2) <= group_size:
                     residence = "device"
                     residence_receipt = dict(residence_receipt, reason="streamed bank refused by "
@@ -3119,7 +3106,13 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 residence_receipt = dict(residence_receipt, reason=residence_receipt["reason"]
                                          + f"; {residence} groups of {disk_group} samples")
         del check
-        receipt["bank_residence"] = dict(residence_receipt, residence=residence)
+        _dev_fit = int(residence_receipt.get("group_size", 0))
+        receipt["bank_residence"] = dict(
+            residence_receipt,
+            residence=residence,
+            group_size=int(group_size),
+            **({"device_fit_group_size": _dev_fit} if _dev_fit != int(group_size) else {}),
+        )
         if rules_pre is None:
             rules = response_quadrature(meta, sample_plan, receipt, support,
                                         group_size=group_size, print_fn=print_fn)

@@ -247,9 +247,20 @@ apply these seven rules in order:
      `eigh(A^\dagger A)` ($8\times$ fewer flops, $4\times$ less HBM, $< 10^{-13}$
      parity with Rayleigh refit + partial-isometry probe) and fall back to
      $2n \times 2n$ Hermitian dilation on ill-conditioned inputs.
-6. **Batch small/medium solves in $B_q = k \cdot P$ waves (`staged_q_sweep` /
-   `ROUTE_BATCH_RESHARD`):** never serialize 1-$q$-at-a-time solves on
-   `one_device` leaving $P - 1$ GPUs idle when $B_q$ matrices fit device room.
+6. **Default `chunk = 1`; batch ONLY for the two proven exemptions:**
+   - At production $N_\mu$ ($m_{\text{loc}} \ge 512$, FP64 GEMM arithmetic intensity
+     $\gg 15$ FLOP/byte), a single matrix (`b = 1`) already saturates GPU SMs/CUs.
+     Never batch `b > 1` inside large-$N_\mu$ 2D-face GEMM/subspace kernels
+     (`_leading_subspace_face_kernel` always walks 1 slab at a time — $1\times$ HBM,
+     zero panel-split cliffs, no mixed-row fallback duplication).
+   - **Exemption A (shared-work amortization):** keep all frequency samples in one
+     `chi0(τ)` pass (`group_size = plan_cap` via `"device"` or `StreamedBank("host"|"file")`);
+     never split into 2 passes ($2\times$ Green-pair FLOPs) to avoid `O_DIRECT` I/O.
+   - **Exemption B (small/medium parallel local solves):** use the single canonical
+     `common.stage_plan.choose_q_batch_width` (`ROUTE_BATCH_RESHARD`, $B_q = k \cdot P$,
+     capped at $\le 25\%$ room) only so $P$ GPUs don't sit idle behind `one_device`
+     or distributed latency on small-to-medium `eigh`/`solve_lu` stacks, collapsing
+     smoothly back to `1` as $N_\mu$ grows.
 7. **Zero pinned device constants & strict SPMD consensus inside dense-LA JITs:**
    construct `jnp.eye(ell)` and `jnp.arange(ell)` *inside* the traced function
    (never outside `@jit` / `@lru_cache`, which pins 70–268 MiB per cache entry

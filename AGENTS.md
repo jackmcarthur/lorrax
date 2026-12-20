@@ -34,6 +34,12 @@ suites) are enforced on login nodes by `bash tools/release_check.sh`.
 > 4. **Bounded strips (`<= 256–512 MiB`):** chunk all H2D/D2H transfers, WFN slabs, and collectives — never stage monolithic $N_q \cdot M$ or $N_G \cdot N_\mu$ slabs on GPU.
 > 5. **Square meshes (`P = p²`) & optional `zeta_q.h5`:** enforce perfect-square GPU grids and support `[gw] write_zeta_file = false` via embedded `W0_lr_bare` in `isdf_tensors_<N>.h5` (saving ~0.4–5 TB).
 >
+> **Chunking & Batching Law (Default `chunk = 1` — Anti-Churn Mandate):**
+> Do **not** invent multi-level chunking, multi-parent batching, or multi-regime switching when `chunk = 1` already saturates GPU SMs/CUs at production $N_\mu$ (`m_loc >= 512..3000`, FP64 GEMM arithmetic intensity $\gg 15$ FLOP/B). Only **two** first-principles exemptions justify `chunk > 1`:
+> - **Exemption A — Shared-work amortization (never split the shared axis):** e.g., `chi0(τ)` frequency sweep (`response_bank.py`, `group_size = plan_cap` always in 1 pass via `"device"` or `StreamedBank("host" | "file")` — never split into 2 passes of $2\times$ Green-pair τ-nodes just to dodge `O_DIRECT` I/O, never compile throwaway `size < plan_cap` streams, and always price `max` of sequential downstream phases including `coulomb_sqrt`, `sample_dyson`, and `line_selection`).
+> - **Exemption B — `ROUTE_BATCH_RESHARD` parallel local `eigh`/`solve_lu` on small-to-medium matrices** (`common.stage_plan.choose_q_batch_width` / `distrib_la` route (c)): strictly bounded to $\le 25\%$ of room, automatically collapsing to `1` once a single matrix saturates or exceeds that room.
+> - **Forbidden:** batching `b > 1` inside large-$N_\mu$ 2D-face GEMM/subspace kernels (`_leading_subspace_face_kernel` always runs `b = 1`, 1 slab at a time), summing sequential phase workspaces, or adding a second chunking/tier regime without deleting the old one and proving strictly $O(1)$ per-rank memory under weak scaling ($N_\mu^2 \propto P$).
+>
 > **Dense Linear Algebra Meta ([`docs/architecture/dense_linear_algebra.md#dense-la-meta`](docs/architecture/dense_linear_algebra.md#dense-la-meta)):**
 > Treat full $O(N^3)$ distributed `eigh` and general `solve_lu` as last resorts:
 > (1) **Orthonormalization** uses CholQR2 / Shifted-CholQR3 (`distrib_la.batched_chol_qr2`, `distributed_chol_qr2`, `face_chol_qr2`), never `eigh` loops;

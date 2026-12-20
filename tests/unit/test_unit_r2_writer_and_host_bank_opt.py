@@ -1094,3 +1094,26 @@ def test_f4_bank_residence_no_ledger_leak_honest_hr_and_f6_early_delete(
     )
     assert deleted_before_close == [True], f"canonical temp must be deleted before cw.close(); got {deleted_before_close}"
     assert not fac_dev.is_deleted(), "caller-owned input factor b must NOT be deleted"
+
+
+def test_response_bank_group_size_invariants_no_2pass_host_split_or_throwaway_compile():
+    """Chunking Law (Exemption A): 1-pass chi0(tau), honest sequential max + coulomb_sqrt pricing,
+    zero throwaway check_chunk(size < plan_cap) compile, and accurate bank_residence.group_size."""
+    import inspect
+    from gw import response_bank as rb
+
+    src = inspect.getsource(rb._produce_sample_bank_impl)
+    # 1. No 2-pass host-group split (would double chi0 Green-pair compute) or dead _min_subtile_width halving.
+    assert "host groups of" not in src
+    assert "_min_subtile_width" not in src
+    assert "widened SubTile2D" not in src
+    # 2. Honest coulomb_sqrt pricing combined via sequential max (never summing sequential workspaces).
+    assert "coulomb_phase" in src
+    assert "analytic_op_bytes" in src
+    assert "tuple(a + b for a, b in zip(chosen_d, d_phase))" not in src
+    # 3. Streamable path skips throwaway check_chunk when size < plan_cap.
+    assert "require_all" in src
+    assert "if require_all and int(size) < int(plan_cap):" in src
+    # 4. Receipt records the actual executed group_size (not stale device probe).
+    assert "group_size=int(group_size)" in src
+

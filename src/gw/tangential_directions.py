@@ -1210,11 +1210,9 @@ def leading_response_directions(matrix, width, **kwargs):
         if bucket is None:
             return fallback()
         cert_w, ell = bucket
-        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-        m_loc, n_loc = n // px, n // py
-        k_loc = ell // py
         _sr_parallel = False
         if (n_flat >= 2
+                and n < _SUBSPACE_FACE_BATCH_MIN_N
                 and (
                     _plan_bud is not None
                     or getattr(eigh_plan, "batched_route", None) == distrib_la.ROUTE_BATCH_RESHARD
@@ -1227,35 +1225,10 @@ def leading_response_directions(matrix, width, **kwargs):
             _sr_parallel = bool(
                 sr is not None and sr.route == distrib_la.ROUTE_BATCH_RESHARD and int(sr.rounds) < n_flat
             )
-
-        def _face_subspace_ws(b_rows: int) -> int:
-            # Per-rank workspace: fused h_work + transient prep (2x face) + row-paneled
-            # face_chol_qr2 (<= 512 MiB) + 5 face panels (x_cur..v_prev) + 10x replicated eigh.
-            return (
-                itemsize * b_rows * (2 * m_loc * n_loc + 5 * m_loc * k_loc + 10 * ell * ell)
-                + min(512 << 20, 2 * itemsize * b_rows * m_loc * ell)
-            )
-
-        _batched_ws = _face_subspace_ws(n_flat)
-        _rep_limit = None if _eff_room is None else max(64 << 20, int(0.15 * _eff_room))
-        _ws_limit = None if _eff_room is None else max(64 << 20, int(0.5 * _eff_room))
-        _batched_ws_ok = _ws_limit is None or float(_batched_ws) <= float(_ws_limit)
-        _batched_rep_ok = _rep_limit is None or (10 * itemsize * n_flat * ell * ell <= _rep_limit)
-        use_batched_face = (
-            n_flat == 1
-            or (
-                _batched_ws_ok
-                and _batched_rep_ok
-                and 2 <= n_flat <= 4
-                and (n >= _SUBSPACE_FACE_BATCH_MIN_N or not _sr_parallel)
-            )
-        )
-        # For n_flat == 1, _subspace_face_bucket already gated the replicated ell x ell
-        # eigh against _rep_limit, and 1-row face subspace uses strictly less memory than
-        # full dense eigh — never bail out of 1-row subspace into a heavier dense eigh
-        # under tight live room. For n_flat >= 2, drop to serial 1-by-1 face subspace
-        # unless batch_reshard runs the stack in parallel on small matrices.
-        if not use_batched_face and n_flat >= 2 and _sr_parallel:
+        # Small multi-matrix stacks where ROUTE_BATCH_RESHARD runs local eigh in parallel
+        # across GPUs use that route; large face matrices (N >= 4096) saturate GPU SMs/CUs
+        # at b = 1, so always walk one (1, n, n) slab at a time (1x HBM, zero batch cliffs).
+        if _sr_parallel:
             return fallback()
         rep_sh = NamedSharding(mesh, P())
         herm_dev = device_put_process_local_cached(np.float64(herm_sign), rep_sh)
@@ -1312,121 +1285,6 @@ def leading_response_directions(matrix, width, **kwargs):
                 np.array(rows_spec[i][:rows_cnt[i]], dtype=np.float64, copy=True)
                 for i in range(n_flat)
             )
-
-        if use_batched_face:
-            mat_3d = _flatten_face_leading(mesh)(matrix) if matrix.ndim == 4 else matrix
-            v_all = None
-            try:
-                mu_all, v_all, ok_all = kernel(mat_3d, herm_dev)
-                mu_h, ok_h = jax.device_get((mu_all, ok_all))
-                mu_h = np.asarray(mu_h, dtype=np.float64).reshape((n_flat, ell))
-                ok_h = np.asarray(ok_h, dtype=bool).reshape((n_flat,))
-                row_ok_flags: list[bool] = []
-                for i in range(n_flat):
-                    row = mu_h[i]
-                    if not bool(ok_h[i]) or not np.all(np.isfinite(row)):
-                        row_ok_flags.append(False)
-                        lam_rows.append(row)
-                        counts.append(0)
-                        continue
-                    scale = float(np.max(np.abs(row)))
-                    above = int(np.count_nonzero(row > rcond * scale)) if scale > 0.0 else 0
-                    c = min(widths_flat[i], above)
-                    c = _close_hermitian_cut(row, c, multiplet_tol)
-                    if c >= ell:
-                        row_ok_flags.append(False)
-                        lam_rows.append(row)
-                        counts.append(0)
-                    else:
-                        row_ok_flags.append(True)
-                        lam_rows.append(row)
-                        counts.append(int(c))
-
-                if all(row_ok_flags):
-                    if mat_3d is not matrix and isinstance(mat_3d, jax.Array) and not mat_3d.is_deleted():
-                        mat_3d.delete()
-                    largest = max(counts) if counts else 0
-                    extent = int(column_extent(largest))
-                    if min_extent is not None:
-                        extent = max(extent, int(min_extent))
-                    if extent < largest or extent < 1 or extent % int(mesh.shape["y"]):
-                        if isinstance(v_all, jax.Array) and not v_all.is_deleted():
-                            v_all.delete()
-                        return fallback()
-                    from common.collectives import device_put_process_local
-                    c_dev = device_put_process_local(np.asarray(counts, dtype=np.int64), rep_sh)
-                    q_3d = _rsvd_select_face_columns(mesh, extent)(v_all, c_dev)
-                    if v_all is not q_3d and isinstance(v_all, jax.Array) and not v_all.is_deleted():
-                        v_all.delete()
-                    if matrix.ndim == 4:
-                        q_out = _unflatten_face_leading(mesh, (leading[0], leading[1]))(q_3d)
-                        if q_3d is not q_out and isinstance(q_3d, jax.Array) and not q_3d.is_deleted():
-                            q_3d.delete()
-                    else:
-                        q_out = q_3d
-                    return q_out, _pack_face_spectra(lam_rows, counts)
-
-                if not any(row_ok_flags):
-                    if isinstance(v_all, jax.Array) and not v_all.is_deleted():
-                        v_all.delete()
-                    if mat_3d is not matrix and isinstance(mat_3d, jax.Array) and not mat_3d.is_deleted():
-                        mat_3d.delete()
-                    return fallback()
-
-                # Mixed batch: keep converged rows from v_all and run per-row fallback only on failed rows.
-                slicer3 = _take_face_slab(mesh, 3)
-                row_is_fb: list[bool] = []
-                for i in range(n_flat):
-                    if row_ok_flags[i]:
-                        v_rows.append(slicer3(v_all, device_index(mesh, i)))
-                        row_is_fb.append(False)
-                    else:
-                        slab_i = slicer3(mat_3d, device_index(mesh, i))
-                        try:
-                            q_fb, s_fb = _solve_face_fallback_row(slab_i, widths_flat[i])
-                        finally:
-                            if isinstance(slab_i, jax.Array) and not slab_i.is_deleted():
-                                slab_i.delete()
-                        row_fb = np.asarray(s_fb[0], dtype=np.float64)
-                        v_rows.append(q_fb)
-                        lam_rows[i] = row_fb
-                        counts[i] = int(row_fb.size)
-                        row_is_fb.append(True)
-                if isinstance(v_all, jax.Array) and not v_all.is_deleted():
-                    v_all.delete()
-                if mat_3d is not matrix and isinstance(mat_3d, jax.Array) and not mat_3d.is_deleted():
-                    mat_3d.delete()
-
-                largest = max(counts) if counts else 0
-                extent = int(column_extent(largest))
-                if min_extent is not None:
-                    extent = max(extent, int(min_extent))
-                if extent < largest or extent < 1 or extent % int(mesh.shape["y"]):
-                    _cleanup_face_temps()
-                    return fallback()
-
-                from common.collectives import device_put_process_local
-                selector = _rsvd_select_face_columns(mesh, extent)
-                for i in range(n_flat):
-                    v_i = v_rows[i]
-                    v_rows[i] = None
-                    if row_is_fb[i] and int(v_i.shape[-1]) == extent:
-                        sel_rows.append(v_i)
-                    else:
-                        c_dev = device_put_process_local(np.asarray([counts[i]], dtype=np.int64), rep_sh)
-                        sel_rows.append(selector(v_i, c_dev))
-                        if isinstance(v_i, jax.Array) and not v_i.is_deleted():
-                            v_i.delete()
-                q_out = _stack_face_slabs(mesh, leading)(*sel_rows)
-                _cleanup_face_temps()
-                return q_out, _pack_face_spectra(lam_rows, counts)
-            except BaseException:
-                if v_all is not None and isinstance(v_all, jax.Array) and not v_all.is_deleted():
-                    v_all.delete()
-                if mat_3d is not matrix and isinstance(mat_3d, jax.Array) and not mat_3d.is_deleted():
-                    mat_3d.delete()
-                _cleanup_face_temps()
-                raise
 
         slicer = None if (matrix.ndim == 3 and n_flat == 1) else _take_face_slab(mesh, matrix.ndim)
         row_is_fb = []

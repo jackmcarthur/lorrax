@@ -487,11 +487,11 @@ def distributed_chol_qr2(rows, axes, *, fallback_qr=None, rcond: float | None = 
 
 #: Default per-rank row-panel byte cap bounds for :func:`face_chol_qr2`
 #: (strictly O(1) across all processor counts P=1..576+; bounded by 5% of device
-#: room within ``[32 MiB, 512 MiB]`` so two live panels ``y_p`` and ``q_p`` stay
-#: single-pass for typical 40 GB infinity/direction panels while panel-scanning
+#: room within ``[32 MiB, 256 MiB]`` so two live panels ``y_p`` and ``q_p`` stay
+#: single-pass for b=1 subspace/rSVD panels up to N~30k while panel-scanning
 #: smoothly on huge N=60k+ supercells or tight budgets).
 _FACE_CHOL_QR_PANEL_MIN_BYTES = 32 << 20
-_FACE_CHOL_QR_PANEL_MAX_BYTES = 512 << 20
+_FACE_CHOL_QR_PANEL_MAX_BYTES = 256 << 20
 _FACE_CHOL_QR_GRAM_MIN_BYTES = 64 << 20
 _FACE_CHOL_QR_GRAM_MAX_BYTES = 4 << 30
 
@@ -514,7 +514,7 @@ def face_chol_qr2(
     sharded as ``P(None, 'x', 'y')`` on a square ``p x p`` mesh (``n % p == 0``,
     ``ell % p == 0``), called inside ``jit`` / ``cuda_lhs_jit``:
 
-    0. **Row-panel fast path (strictly ``O(1)`` per rank, ``32–512 MiB`` panel cap):**
+    0. **Row-panel fast path (strictly ``O(1)`` per rank, ``32–256 MiB`` panel cap):**
        Partitions each ``"x"``-row stripe ``m_loc = n // p`` into balanced row panels
        of height ``h_row`` matching ``_panel_matmul._interleaved_width``. When
        ``n_panel == 1`` (``2 * itemsize * b * m_loc * ell <= panel_bytes``), gathers

@@ -858,7 +858,9 @@ def test_w3_adaptive_rsvd_doubling_and_batch_reshard_bypass(monkeypatch):
             eigh_plan=_FakeParallelPlan(eigh_off, is_native=True, route=distrib_la.ROUTE_SCAN, rounds=2),
             column_extent=extent, multiplet_tol=1e-6,
         )
-    assert batched_shapes == [(2, n_b, n_b)], f"Expected 1 batched (2,n,n) subspace call, got {batched_shapes}"
+    assert batched_shapes == [(1, n_b, n_b), (1, n_b, n_b)], (
+        f"Expected strictly b=1 (1,n,n) subspace calls, got {batched_shapes}"
+    )
     for i in range(2):
         w_ref = np.linalg.eigh(m_pair[i])[0][::-1][:w_b]
         np.testing.assert_allclose(s_pair[i], w_ref, rtol=1e-12, atol=1e-12)
@@ -1366,6 +1368,51 @@ def test_p1_4_vq_interp_batch_reshard_respects_room_guard():
         assert compute_S_ok.lu_plan.batched_route == "batch_reshard"
     finally:
         V._prepare_coarse_split_kernel.cache_clear()
+
+
+def test_chunk1_law_face_subspace_always_runs_b1(monkeypatch):
+    """Chunking Law: 2D-face subspace iteration always walks b=1 slabs (1x HBM, zero b>1 cliffs)."""
+    from common.collectives import device_put_process_local
+    import distrib_la
+    from gw import tangential_directions as td
+
+    mesh = _mesh2x2()
+    n, width = 160, 16
+    face4 = NamedSharding(mesh, P(None, None, "x", "y"))
+    eigh_plan = distrib_la.plan("eigh", mesh, n=n, backend="off")
+    extent = lambda w: max(4, -(-int(w) // 4) * 4)
+
+    w4_np = np.stack([
+        [_make_decay_herm(n, seed=5100 + 2 * i + j, sign=1.0) for j in range(2)]
+        for i in range(2)
+    ], axis=0)
+    w4_dev = device_put_process_local(w4_np, face4)
+
+    seen_batch_sizes: list[int] = []
+    orig_factory = td._leading_subspace_face_kernel
+
+    def _spy_factory(*args, **kwargs):
+        kern = orig_factory(*args, **kwargs)
+        def _wrapped(slab, herm_dev):
+            seen_batch_sizes.append(int(slab.shape[0]))
+            return kern(slab, herm_dev)
+        return _wrapped
+
+    orig_factory.cache_clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(td, "_SUBSPACE_EIGH_MIN_N", 96)
+        mp.setattr(td, "_SUBSPACE_FACE_BATCH_MIN_N", 96)
+        mp.setattr(td, "_leading_subspace_face_kernel", _spy_factory)
+        q4, s4 = td.leading_response_directions(
+            w4_dev, width, herm_sign=1.0, eigh_plan=eigh_plan,
+            column_extent=extent, multiplet_tol=1e-6,
+        )
+    assert seen_batch_sizes == [1, 1, 1, 1], f"Expected strictly b=1 face slabs, got {seen_batch_sizes}"
+    assert q4.shape[:2] == (2, 2)
+    for i in range(2):
+        for j in range(2):
+            assert len(s4[i][j]) == width
+
 
 
 
