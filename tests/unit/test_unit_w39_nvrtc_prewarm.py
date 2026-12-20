@@ -493,6 +493,37 @@ def test_w39_isdf_fitting_calls_wait_prewarm_ready_at_runtime_entries():
             assert _has_wait_call(found[fname]), f"{rel}:{fname} must call wait_prewarm_ready()"
 
 
+def test_w39_local_fourier_plan_in_gather_has_build_attr_and_waits_only_eager(monkeypatch):
+    """Regression guard: LocalFourierPlan(in_gather=...) returns early before setting
+    regular _build legs; calling it inside jax.jit must not raise AttributeError or
+    block tracing, while calling eagerly waits on pending prewarm."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh
+    from common.fourier_plan import LocalFourierPlan
+    from ffi import fft as F
+
+    waits: list[int] = []
+    monkeypatch.setattr(F, "wait_prewarm_ready", lambda *a, **k: waits.append(1) or 0)
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    pfc = np.zeros(16, dtype=np.int32)
+    pfc[3] = 1
+    plan = LocalFourierPlan((4, 4), (-2, -1), sign=-1, norm="backward", in_gather=(pfc, 2), mesh=mesh)
+    assert hasattr(plan, "_build")
+    x = jnp.ones((1, 2), dtype=jnp.complex128)
+
+    # Inside jax.jit tracing: MUST NOT call wait_prewarm_ready() or raise AttributeError.
+    jitted = jax.jit(lambda a: plan(a))
+    lowered = jitted.lower(x)
+    assert lowered is not None
+    assert waits == []
+
+    # Eager call outside jax.jit: drains wait_prewarm_ready().
+    out = plan(x)
+    assert out.shape == (1, 4, 4)
+    assert len(waits) == 1
+
+
 # ---------------------------------------------------------------------------
 # 5. Sole-writer compile-pool thread scaling in jax_compile_cache
 # ---------------------------------------------------------------------------

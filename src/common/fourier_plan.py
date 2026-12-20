@@ -367,6 +367,7 @@ class LocalFourierPlan:
                 "on every platform; fix: cast to complex128, or split the transform")
         in_support, out_support = dict(in_support or {}), dict(out_support or {})
         self._gather = None
+        self._build = {}
         if in_gather is not None:
             if (axes != (-2, -1) or sign != -1 or (norm or "backward") != "backward"
                     or in_support or out_support or out_perm is not None or mesh is None):
@@ -511,7 +512,7 @@ class LocalFourierPlan:
     def __call__(self, x, start=None, size=None, *,
                  pre_kvecs=None, post_kvecs=None,
                  pre_phase_sign: int = 1, post_phase_sign: int = 1):
-        if self._build and not isinstance(x, jax.core.Tracer):
+        if (self._gather is not None or self._build) and not isinstance(x, jax.core.Tracer):
             from ffi.fft import wait_prewarm_ready
             wait_prewarm_ready()
         if self._gather is not None:
