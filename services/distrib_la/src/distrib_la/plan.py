@@ -1741,12 +1741,12 @@ class Plan:
         capacity = self.capacity_refusal is None
         if (self.requested_batched_route != "auto" or self.budget_bytes is None
                 or (self.is_native and capacity) or self.op != "eigh"):
-            return StackRoute(static)
+            return StackRoute(self._whole_mesh_eigh_route(nb, shape[-1], dtype))
         if capacity and in_checked_retry():
             # A checked program's retry is the whole-mesh program its caller
             # sized; a plan with no whole mesh retries on its decided route.
             self.require_capacity(f"an eigh stack {shape} with no room")
-            return StackRoute(static, room=0)
+            return StackRoute(self._whole_mesh_eigh_route(nb, shape[-1], dtype), room=0)
         key = self._stack_key(op, nb, shape[-1], dtype, traced)
 
         def decide():
@@ -1817,7 +1817,8 @@ class Plan:
         return static
 
     def _decide_stack(self, op, nb, n, dtype, phase, traced=True) -> StackRoute:
-        return place(op, self.mesh, nb, n, dtype, int(self.budget_bytes), self.batched_route,
+        whole_route = self._whole_mesh_eigh_route(nb, n, dtype)
+        return place(op, self.mesh, nb, n, dtype, int(self.budget_bytes), whole_route,
                      lambda: self.mesh_bytes(op, nb, n, dtype, phase), phase,
                      whole_mesh_available=self.capacity_refusal is None and self.backend != ONE_DEVICE,
                      backend=self.backend)
@@ -1882,6 +1883,94 @@ class Plan:
         )
         return dec.local_batch, dec.reason
 
+    def _whole_mesh_eigh_route(self, nb: int, n: int, dtype) -> str:
+        """Whole-mesh route for an ``eigh`` stack ``(nb, n, n)``: ``ROUTE_BACKEND_BATCHED``
+        for small stacks vs ``ROUTE_SCAN`` (O(1) single-matrix scratch) for large multi-matrix
+        stacks where whole-stack wrapper copies would bloat HBM.
+
+        Pure, deterministic, cross-rank agreed from ``(op, backend, mesh, nb, n, dtype,
+        budget_bytes)`` with zero live room reads and zero host exchanges.
+        """
+        static = self.batched_route
+        nb_i, n_i = int(nb), int(n)
+        if (
+            self.op != "eigh"
+            or static != ROUTE_BACKEND_BATCHED
+            or self.is_native
+            or self.backend == ONE_DEVICE
+            or nb_i <= 1
+            or _IMPL[(self.op, self.backend)]["one"] is None
+        ):
+            return static
+        px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
+        ranks = max(1, px * py)
+        item = int(np.dtype(dtype).itemsize)
+        tile = -(-(n_i * n_i * item) // ranks)
+        if self.backend == "elpa":
+            extra = 3 * (nb_i - 1) * tile
+            if extra > (128 << 20):
+                return ROUTE_SCAN
+        elif self.backend == "cusolvermp":
+            extra = (nb_i - 1) * tile
+            if extra > (512 << 20):
+                return ROUTE_SCAN
+        if self.budget_bytes is not None:
+            batched_bytes = self._mesh_bytes_for_route(
+                "eigh", nb_i, n_i, dtype, ROUTE_BACKEND_BATCHED,
+            )
+            if batched_bytes is not None and room_test(
+                lambda r, b=batched_bytes: b > r, int(self.budget_bytes),
+            ):
+                return ROUTE_SCAN
+        return ROUTE_BACKEND_BATCHED
+
+    def _mesh_bytes_for_route(self, op, nb, n, dtype, route: str) -> int:
+        """Analytic per-rank bytes of this plan's whole-mesh program for an explicit ``route``."""
+        px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
+        ranks = px * py
+        nb, n = int(nb), int(n)
+        item = int(np.dtype(dtype).itemsize)
+        face_out = -(-(nb * n * n * item) // ranks)
+        tile = -(-(n * n * item) // ranks)
+        evals_and_fixed = nb * n * 8 + (32 << 20)
+        if route == ROUTE_BACKEND_BATCHED and nb > 1 and self.backend == "elpa":
+            # ELPA batched wrapper holds _last_row_coupled swaps, A_io transpose,
+            # deflate_zero_rows, and Q_T over the full stack.
+            compiled = int(4 * face_out + evals_and_fixed)
+        elif route == ROUTE_BACKEND_BATCHED and nb > 1 and self.backend == "cusolvermp":
+            # cuSOLVERMp batched wrapper holds deflate_zero_rows + Q_out + 2-tile scratch.
+            compiled = int(2 * face_out + 2 * tile + evals_and_fixed)
+        else:
+            # ROUTE_SCAN (or nb == 1): 1 output stack + 3 single-matrix scratch tiles.
+            compiled = int(face_out + 3 * tile + evals_and_fixed)
+        import distrib_la
+        vendor = 0
+        if self.backend == "cusolvermp" and n % px == 0 and n % py == 0:
+            # Strip budget_bytes so workspace_bytes_per_rank never mistakes a prior
+            # ROUTE_BATCH_RESHARD _STACK_ROUTES hit for local cusolverDn pricing.
+            sized = (
+                self
+                if (self.n in (None, n) and self.budget_bytes is None)
+                else replace(self, n=n, budget_bytes=None)
+            )
+            vendor = int(distrib_la.workspace_bytes_per_rank(
+                sized, "eigh", ((nb, n, n),), dtype))
+        elif self.backend == "elpa" and px == py and n % px == 0:
+            from distrib_la import _elpa
+            dt = np.dtype(dtype)
+            if dt in (np.dtype("float64"), np.dtype("complex128")):
+                side, _ = _elpa.eigh_layout(n, px, dt)
+                omp_threads = (
+                    int(_elpa._AGREED_ELPA_THREADS)
+                    if _elpa._AGREED_ELPA_THREADS is not None
+                    else int(_elpa._local_elpa_threads())
+                )
+                vendor = int(
+                    _elpa.pool_bytes(side, px, dt)
+                    + _elpa.rocblas_bytes(side, px, dt, threads=omp_threads)
+                )
+        return compiled + vendor
+
     def mesh_bytes(self, op, nb, n, dtype, phase="all") -> int | None:
         """Analytic per-rank bytes of this plan's whole-mesh program for an ``(nb, n, n)`` stack.
 
@@ -1891,40 +1980,14 @@ class Plan:
         px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
         ranks = px * py
         nb, n = int(nb), int(n)
-        item = int(np.dtype(dtype).itemsize)
         if self.backend == ONE_DEVICE:
             from distrib_la import _one_device as od, resolve as _resolve
             platform = _resolve.mesh_platform(self.mesh)
             bound = _resolve.one_device_max_n(op, platform, self.budget_bytes, ranks=ranks) or n
             return od.held_per_rank(nb, n, ranks, _resolve.one_device_round_n(
                 op, platform, bound)) * analytic_op_bytes("eigh", n, dtype)
-        face_out = -(-(nb * n * n * item) // ranks)
-        scan_scratch = -(-(2 * n * n * item) // ranks) + nb * n * 8 + (32 << 20)
-        compiled = int(face_out + scan_scratch)
-        import distrib_la
-        vendor = 0
-        if self.backend == "cusolvermp" and n % px == 0 and n % py == 0:
-            sized = self if self.n in (None, n) else replace(self, n=n)
-            vendor = int(distrib_la.workspace_bytes_per_rank(
-                sized, "eigh", ((nb, n, n),), dtype))
-        elif self.backend == "elpa" and px == py and n % px == 0:
-            from distrib_la import _elpa
-            dt = np.dtype(dtype)
-            if dt in (np.dtype("float64"), np.dtype("complex128")):
-                side, _ = _elpa.eigh_layout(n, px, dt)
-                if dt == np.dtype("complex128"):
-                    omp_threads = 1
-                else:
-                    omp_threads = (
-                        int(_elpa._AGREED_ELPA_THREADS)
-                        if _elpa._AGREED_ELPA_THREADS is not None
-                        else int(_elpa._local_elpa_threads())
-                    )
-                vendor = int(
-                    _elpa.pool_bytes(side, px, dt)
-                    + _elpa.rocblas_bytes(side, px, dt, threads=omp_threads)
-                )
-        return compiled + vendor
+        route = self._whole_mesh_eigh_route(nb, n, dtype)
+        return self._mesh_bytes_for_route(op, nb, n, dtype, route)
 
     @property
     def native_fn(self) -> Callable:
@@ -2475,6 +2538,8 @@ class Plan:
         if self.op == "eigh" and _route is None and in_checked_retry():
             _rounds = None       # an outer first-route choice never changes its checked backup
         route = self.route_for(A.shape, A.dtype, traced) if _route is None else _route
+        if _route is None and route == ROUTE_BACKEND_BATCHED and A.ndim == 3:
+            route = self._whole_mesh_eigh_route(int(A.shape[0]), int(A.shape[-1]), A.dtype)
         if route not in BATCHED_ROUTES:
             raise ValueError(
                 f"unknown batched route {route!r} "

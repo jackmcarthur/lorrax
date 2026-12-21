@@ -1059,8 +1059,10 @@ def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend="auto"):
             return mesh_state['price']
         try:
             mesh_plan = _mesh_eigh(mesh, n, str(backend))
+            # `beside` already includes the input matrix (`boundaries[k][1]`) and
+            # `eigh_stack_bytes(mesh_plan, ...)` already includes `face_out` (Q stack),
+            # matching `staged_face_batch_width` and `staged_eigh_context`.
             mesh_need = (row['aggregate_bytes_per_rank'] - need + int(beside)
-                         + -(-16 * int(np.prod(stack)) // int(mesh.size))
                          + distrib_la.eigh_stack_bytes(mesh_plan, stack, np.complex128, phase="first"))
             mesh_state['plan'] = mesh_plan
         except RuntimeError as refusal:      # no whole-mesh library here: route (c) or that refusal
@@ -1113,7 +1115,7 @@ def staged_scalar_bytes(*, parents, ranks, side, carrier, packed, ordered, infin
         restricted = 2 * two * two + 2 * c * c + n * two
         ritz = 2 * two * two + n * two
         outputs = n * int(side) + n * two
-        stacks = max(members + restricted,
+        stacks = max(members + hvv * hvv + restricted,
                      restricted + c * c + 2 * two * two,
                      ritz + two * two + outputs)
         return per_rank(stacks), (
@@ -1160,15 +1162,18 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
     width = min(nq_i, ranks)
     if max_width is not None:
         width = min(width, max(1, int(max_width)))
-    mesh_plan_cache: list = []
+    from lxkit import memory as _lx_mem
 
-    def _get_mesh_plan_n():
-        if not mesh_plan_cache:
+    mesh_plan_cache: dict[int, object | None] = {}
+
+    def _get_mesh_plan(m: int):
+        m_i = int(m)
+        if m_i not in mesh_plan_cache:
             try:
-                mesh_plan_cache.append(_mesh_eigh(mesh, n, req_str))
-            except RuntimeError:
-                mesh_plan_cache.append(None)
-        return mesh_plan_cache[0]
+                mesh_plan_cache[m_i] = _mesh_eigh(mesh, m_i, req_str)
+            except (RuntimeError, ValueError):
+                mesh_plan_cache[m_i] = None
+        return mesh_plan_cache[m_i]
 
     def _local_eigh_fits(nb_eigh, m):
         return distrib_la.decide_route(
@@ -1181,7 +1186,7 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
         if _local_eigh_fits(nb_eigh, n):
             return int(distrib_la.eigh_stack_bytes(
                 local_n, (int(nb_eigh), n, n), np.complex128, phase="first"))
-        mp = _get_mesh_plan_n()
+        mp = _get_mesh_plan(n)
         if mp is not None:
             return int(distrib_la.eigh_stack_bytes(
                 mp, (int(nb_eigh), n, n), np.complex128, phase="first"))
@@ -1219,22 +1224,74 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
         red_row = ledger.preview(
             resident_bytes_per_rank=stacks_b + held_panels + prior_outputs + prog_1,
             workspace_bytes_per_rank=0, concurrent_with=upstream)
-        return sel_row, red_row, model_row, prior_outputs, stacks_b, bounds, prog_1
+        # Price every decoupled eigh boundary on the actual route staged_eigh will pick
+        # (route (c) local-batch or whole-mesh fallback), so parent_batch steps down
+        # cleanly until BOTH GEMM stages AND all decoupled eigh stacks fit the ledger.
+        held_inf = -(-16 * w * 5 * n * int(infinity_width) // ranks)
+        ctx_outside = int(_lx_mem.contexts().at(ranks)) if whole_ok else 0
+        eigh_rows = []
+        for m, bound in bounds:
+            m_i = int(m)
+            base_eigh = int(bound) + held_inf + prior_outputs
+            local_row = None
+            if _local_eigh_fits(w, m_i):
+                local_ws = int(distrib_la.eigh_stack_bytes(
+                    _local_eigenplan(mesh, m_i), (int(w), m_i, m_i), np.complex128, phase="first"))
+                local_row = ledger.preview(
+                    resident_bytes_per_rank=base_eigh + local_ws,
+                    workspace_bytes_per_rank=0, concurrent_with=upstream)
+                if local_row['device_budget_status'] == 'PASS' or not whole_ok:
+                    eigh_rows.append(local_row)
+                    continue
+            mp = _get_mesh_plan(m_i) if whole_ok else None
+            if mp is not None and getattr(mp, "capacity_refusal", None) is None:
+                mp_ws = distrib_la.eigh_stack_bytes(
+                    mp, (int(w), m_i, m_i), np.complex128, phase="first")
+                if mp_ws is None:
+                    mp_ws = -(-(int(w) + 3) * 16 * m_i * m_i // ranks)
+                mesh_row = ledger.preview(
+                    resident_bytes_per_rank=base_eigh + int(mp_ws) + ctx_outside,
+                    workspace_bytes_per_rank=0, concurrent_with=upstream)
+                if mesh_row['device_budget_status'] != 'PASS':
+                    if local_row is not None:
+                        cand_local = local_row
+                    else:
+                        local_ws = int(distrib_la.eigh_stack_bytes(
+                            _local_eigenplan(mesh, m_i), (int(w), m_i, m_i), np.complex128, phase="first"))
+                        cand_local = ledger.preview(
+                            resident_bytes_per_rank=base_eigh + local_ws,
+                            workspace_bytes_per_rank=0, concurrent_with=upstream)
+                    if (
+                        cand_local['device_budget_status'] == 'PASS'
+                        or cand_local['aggregate_bytes_per_rank'] < mesh_row['aggregate_bytes_per_rank']
+                    ):
+                        mesh_row = cand_local
+                eigh_rows.append(mesh_row)
+            elif local_row is not None:
+                eigh_rows.append(local_row)
+            else:
+                local_ws = int(distrib_la.eigh_stack_bytes(
+                    _local_eigenplan(mesh, m_i), (int(w), m_i, m_i), np.complex128, phase="first"))
+                eigh_rows.append(ledger.preview(
+                    resident_bytes_per_rank=base_eigh + local_ws,
+                    workspace_bytes_per_rank=0, concurrent_with=upstream))
+        return sel_row, red_row, model_row, eigh_rows, prior_outputs, stacks_b, bounds, prog_1
 
-    def _fits(sel_r, red_r, mod_r):
+    def _fits(sel_r, red_r, mod_r, eigh_rs):
         return (
             (sel_r is None or sel_r['device_budget_status'] == 'PASS')
             and red_r['device_budget_status'] == 'PASS'
             and mod_r['device_budget_status'] == 'PASS'
+            and all(r['device_budget_status'] == 'PASS' for r in eigh_rs)
         )
 
     while True:
-        sel_row, red_row, model_row, prior_outputs, stacks_b, bounds, prog_1 = _eval(width)
-        if _fits(sel_row, red_row, model_row) or width == 1:
+        sel_row, red_row, model_row, eigh_rows, prior_outputs, stacks_b, bounds, prog_1 = _eval(width)
+        if _fits(sel_row, red_row, model_row, eigh_rows) or width == 1:
             break
         ratios = [
             width * row['available_device_bytes_per_rank'] // row['aggregate_bytes_per_rank']
-            for row in (sel_row, red_row, model_row)
+            for row in (sel_row, red_row, model_row, *eigh_rows)
             if row is not None and row['device_budget_status'] != 'PASS' and row['aggregate_bytes_per_rank'] > 0
         ]
         width = max(1, min(width - 1, min(ratios) if ratios else width - 1))
@@ -1244,7 +1301,7 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
     balanced = -(-nq_i // n_rounds)
     if balanced != width:
         width = balanced
-        sel_row, red_row, model_row, prior_outputs, stacks_b, bounds, prog_1 = _eval(width)
+        sel_row, red_row, model_row, eigh_rows, prior_outputs, stacks_b, bounds, prog_1 = _eval(width)
 
     # If any decoupled eigh stack barely overflows route (c) at ``width`` (forcing
     # serial whole-mesh cuSOLVERMp/ScaLAPACK), step up the balanced round count
@@ -1273,9 +1330,10 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
             if not _local_eigh_fits(w_c, max_m):
                 break
             ev_c = _eval(w_c)
-            if _fits(ev_c[0], ev_c[1], ev_c[2]) and not _route_c_overflow(w_c, ev_c[5], ev_c[3]):
+            sel_c, red_c, mod_c, eigh_c, prior_c, _, bounds_c, _ = ev_c
+            if _fits(sel_c, red_c, mod_c, eigh_c) and not _route_c_overflow(w_c, bounds_c, prior_c):
                 width = w_c
-                sel_row, red_row, model_row, prior_outputs, stacks_b, bounds, prog_1 = ev_c
+                sel_row, red_row, model_row, eigh_rows, prior_outputs, stacks_b, bounds, prog_1 = ev_c
                 break
 
     receipt = dict(
@@ -1285,6 +1343,7 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
         selection=sel_row,
         reduction=red_row,
         model=model_row,
+        eigh=eigh_rows,
         prior_output_bound_per_rank=int(prior_outputs),
         resharded_eigh_scratch_per_rank=0,
     )

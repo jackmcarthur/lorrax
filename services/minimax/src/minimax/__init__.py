@@ -68,7 +68,7 @@ _SOLVER_NAMES = (
 # The denominator-box rule record, its boundary certificate and noise
 # measure.  Lazy, like every numerical module below.
 _UNIFORM_RULE_NAMES = (
-    "UniformRule", "boundary_samples",
+    "UniformRule", "boundary_samples", "physical_blas_threads",
     "rule_roundoff_amplification", "rule_sup_error",
 )
 

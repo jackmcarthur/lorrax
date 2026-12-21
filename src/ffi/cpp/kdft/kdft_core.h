@@ -400,6 +400,21 @@ __device__ __forceinline__ void reg_stages(cplx* v, real sgn) {
         constexpr int R = RegPlanOf<N>::v.r[ST], P = RegPlanOf<N>::v.p[ST], M = N / R;
         if constexpr (M == 1 && P == 1) {
             bfly<R>(v, sgn);
+        } else if constexpr (M == P) {
+            // Final Stockham stage (P * R == N): k = i % P == i, so input slots i + r * M and
+            // output slots i + q * P are identical and disjoint across i -> in place, zero y[N].
+            sfor<0, M>([&](auto ii) {
+                constexpr int i = decltype(ii)::value;
+                cplx u[R];
+                sfor<0, R>([&](auto ri) {
+                    constexpr int r = decltype(ri)::value;
+                    if constexpr (r > 0 && i > 0) u[r] = apply_tw<N, r * i>(v[i + r * M], sgn);
+                    else u[r] = v[i + r * M];
+                });
+                bfly<R>(u, sgn);
+#pragma unroll
+                for (int q = 0; q < R; ++q) v[i + q * M] = u[q];
+            });
         } else {
             cplx y[N];
             sfor<0, M>([&](auto ii) {

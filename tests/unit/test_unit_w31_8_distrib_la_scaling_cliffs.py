@@ -480,8 +480,10 @@ def test_p0_5_cusolvermp_distributed_workspace_bound_and_elpa_mesh_bytes(monkeyp
         assert all(v == ws_vals[0] for v in ws_vals)
         assert 5.0e9 < ws_vals[-1] < 7.0e9
 
-        # ELPA Plan.mesh_bytes includes pool_bytes + rocblas_bytes (omp_threads=1 for c128, zero exchange).
+        # ELPA Plan.mesh_bytes includes pool_bytes + rocblas_bytes using actual elpa_threads()
+        # for both f64 and c128 (zero exchange) and distinguishes ROUTE_BACKEND_BATCHED vs ROUTE_SCAN.
         monkeypatch.setenv("OMP_NUM_THREADS", "7")
+        exp_threads = _elpa._AGREED_ELPA_THREADS if _elpa._AGREED_ELPA_THREADS is not None else _elpa._local_elpa_threads()
         for p in (2, 4, 6, 12, 24):
             n = 1024 * p
             mesh_p = _fake_mesh(p, p)
@@ -489,15 +491,21 @@ def test_p0_5_cusolvermp_distributed_workspace_bound_and_elpa_mesh_bytes(monkeyp
                 op="eigh", requested="elpa", backend="elpa", mesh=mesh_p, n=n,
                 in_sharding=None, batch_in_sharding=None, requested_batched_route="auto",
             )
+            # Local tile is 1024x1024 c128 = 16 MiB; for nb=2 extra=48 MiB <= 128 MiB -> ROUTE_BACKEND_BATCHED (4*face_out).
             mb_c128 = elpa_plan.mesh_bytes("eigh", 2, n, np.complex128)
             side_c, _ = _elpa.eigh_layout(n, p, np.complex128)
             exp_vendor_c = _elpa.pool_bytes(side_c, p, np.complex128) + _elpa.rocblas_bytes(
-                side_c, p, np.complex128, threads=1,
+                side_c, p, np.complex128, threads=exp_threads,
             )
             face_out = -(-(2 * n * n * 16) // (p * p))
-            scan_scratch = -(-(2 * n * n * 16) // (p * p)) + 2 * n * 8 + (32 << 20)
-            assert mb_c128 == face_out + scan_scratch + exp_vendor_c
-            assert mb_c128 > face_out + scan_scratch
+            batched_compiled = 4 * face_out + 2 * n * 8 + (32 << 20)
+            assert mb_c128 == batched_compiled + exp_vendor_c
+            assert mb_c128 > batched_compiled
+            # Large multi-matrix stack (nb=4 -> extra=144 MiB > 128 MiB) routes to ROUTE_SCAN (O(1) scratch).
+            mb_scan = elpa_plan.mesh_bytes("eigh", 4, n, np.complex128)
+            tile_c = -(-(n * n * 16) // (p * p))
+            scan_compiled = -(-(4 * n * n * 16) // (p * p)) + 3 * tile_c + 4 * n * 8 + (32 << 20)
+            assert mb_scan == scan_compiled + exp_vendor_c
     finally:
         memory._RUN.clear()
         memory._RUN.update(saved_run)

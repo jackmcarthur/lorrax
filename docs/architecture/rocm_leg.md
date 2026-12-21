@@ -167,6 +167,38 @@ and at runtime by `lxkit.LEGS` / `runtime.jax_support`:
   and `ffi.fft.RTC_IMAGE_EXTS` (`(".cubin", ".hsaco")`) instead of raw
   `== "CUDA"`, `== "mathdx"`, hardcoded `build_ffi_cuda.sh`, or `.endswith(".cubin")`.
 
+### Wave-42 CDNA2 Kernel, Profiling & Runtime Rules {#wave42}
+
+- **Hidden `+256 B` HIP LDS inside `__syncthreads_and()` (AMDGPU vs PTX):**
+  CUDA lowers `__syncthreads_and()` to a 0-byte `bar.red.and` instruction, whereas
+  HIP on `gfx90a`/`gfx94x` allocates a hidden 256-byte LDS reduction buffer,
+  silently pushing kernels sitting on exact 32 KiB / 16 KiB LDS boundaries over
+  the occupancy cliff (halving waves/CU). Reuse existing LDS scratch before the
+  main loop for block-wide predicates instead of calling `__syncthreads_and()`.
+- **`gfx90a` `__launch_bounds__(1024)` 128-VGPR hard ceiling (`dft::line_reg<N>`):**
+  A 1024-thread workgroup on CDNA2 allows at most 128 VGPRs/thread (512 VGPRs per
+  SIMD across 4 waves); multi-stage and Rader `dft::line_reg<N>` instances exceed
+  that ceiling and spill to scratch unless tiered to the 3-tier launch-bounds
+  rule (`1024` / `512` / `256` threads by register demand).
+- **`rocprofv3` `SIGABRT` on Frontier `ROCm 7.14.1` + `JAX 0.9.1`:**
+  Running `rocprofv3` around JAX init aborts with
+  `clang CommandLine Error: Option 'sanitizer-early-opt-ep' registered more than once`.
+  Inspect exact kernel VGPR/AGPR/LDS/scratch usage offline via
+  `llvm-readobj --notes` on cached `.hsaco` images (skipping to the `b"\x7fELF"`
+  header offset), paired with `tools/frontier_profile_suite.py` for wall and
+  roofline timing.
+- **`O(1)` whole-mesh `eigh` (`ROUTE_SCAN`) & SMT-aware OpenBLAS thread cap:**
+  Large multi-matrix whole-mesh `eigh` stacks (`extra > 128 MiB/rank` on ELPA,
+  `> 512 MiB/rank` on cuSOLVERMp, or over `budget_bytes`) route to `ROUTE_SCAN`
+  (`O(1)` single-matrix scratch vs `O(w)` whole-stack wrapper copies in
+  `ROUTE_BACKEND_BATCHED`), while `Plan.mesh_bytes` prices ELPA with true
+  `elpa_threads()` for both `float64` and `complex128`. Host minimax/pencil
+  OpenBLAS pools count unique physical cores in `sched_getaffinity(0)` via
+  sysfs `thread_siblings_list` (falling back to `(pkg, die, core)` with `-1`
+  VM sentinel guards, and dividing unbound masks by local ranks), capping at
+  **7** on Frontier 8-GCD nodes (vs **16** on Perlmutter) to eliminate SMT
+  oversubscription stalls in `bank.rule_construction`.
+
 ## ROCm Gate Tests {#gates}
 
 | Kernel family | Verification gate(s) |
@@ -176,4 +208,4 @@ and at runtime by `lxkit.LEGS` / `runtime.jax_support`:
 | `lorrax_lg_project` & `fourier_plan_rocm` | `tests/subsys/test_subsys_gw_sigma.py`, `tests/gates/test_fourier_plan_xla_gate.py` |
 | `rocsolver` batched `eigh` & $>2^{31}$ B LU | `tests/gates/test_rocsolver_eigh_gate.py`, `tests/gates/test_rocsolver_lu_gate.py` |
 | ELPA `eigh`, `active_devsize`, PHDF5 SlabIO | `tests/gates/test_distrib_la_elpa_gate.py`, `tests/subsys/test_subsys_distrib_la.py`, `tests/gates/test_subspace_native_gate.py`, `tests/subsys/test_subsys_io_phdf5_slab.py` |
-| Cross-cluster portability, HIP-graph XLA flags & hipRTC wiring | `tools/lint/test_cluster_portability_lint.py`, `tests/unit/test_unit_w40_{frontier_portability,rocm_kconv_and_hiprtc}.py`, `tests/unit/test_unit_w41_rocm_hip_graph_and_env.py`, `tools/frontier_profile_suite.py` |
+| Cross-cluster portability, HIP-graph XLA flags & hipRTC wiring | `tools/lint/test_cluster_portability_lint.py`, `tests/unit/test_unit_w40_{frontier_portability,rocm_kconv_and_hiprtc}.py`, `tests/unit/test_unit_w41_rocm_hip_graph_and_env.py`, `tests/unit/test_unit_w42_{rocm_cpp_fixes,fe1536_oom_and_blas}.py`, `tools/frontier_profile_suite.py` |

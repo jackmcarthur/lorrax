@@ -195,17 +195,22 @@ def _host_pencil_max_size() -> int:
 from contextlib import contextmanager
 
 
+def _physical_blas_threads(*, cap: int = 16, sys_cpu_root: str = "/sys/devices/system/cpu") -> int:
+    """Physical cores available to this rank for host BLAS, capped at ``cap``."""
+    from minimax import physical_blas_threads
+
+    return physical_blas_threads(cap=cap, sys_cpu_root=sys_cpu_root)
+
+
 @contextmanager
 def _host_blas_threads():
     """Temporarily raise BLAS threads for host SciPy QR/SVD on moderate sizes."""
-    import os
     try:
         import threadpoolctl
     except ImportError:
         yield
         return
-    avail = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-    with threadpoolctl.threadpool_limits(limits=min(16, max(1, avail)), user_api="blas"):
+    with threadpoolctl.threadpool_limits(limits=_physical_blas_threads(), user_api="blas"):
         yield
 
 

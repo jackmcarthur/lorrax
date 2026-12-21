@@ -500,6 +500,8 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
             meta, config, meta.tangential_recipe, mesh_xy=mesh_xy, ledger=ledger,
             upstream=upstream, ordered=ordered, odd_moments=ordered, nq=nq)[0]
     without = route(())
+    if photon is None and without != "local":
+        return host("face constructor spills bank to host")
     stage = f"bank_resident.{label}"
     # Probe route stability using a non-booking preview row so falling back to
     # host never leaks a ledger.reserve() entry or memory.book() charge.
@@ -516,9 +518,12 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
     else:
         execution = route((stage,))
     # The constructor must keep the layout it would have chosen without the
-    # payload live, so residency never changes the route.
+    # payload live (and for scalar banks, stay on local parents), so residency
+    # never changes the route or pins a multi-GB bank across a face constructor.
     if execution != without:
         return host("constructor would change route with the payload live")
+    if photon is None and execution != "local":
+        return host("face constructor spills bank to host")
     ledger.reserve(stage, resident_bytes_per_rank=R, workspace_bytes_per_rank=0,
                    concurrent_with=())
     receipt.update(residence="device", stage=stage,

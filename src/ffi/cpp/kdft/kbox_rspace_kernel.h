@@ -280,6 +280,7 @@ struct WedgeLoad {
     __device__ void direct(const View& view, int k0, int k1, long long col0, int width, long long ncols) const {
         const long long pairs = ncols / SS;
         const int groups = width / SS;
+#pragma unroll 1
         for (int i = threadIdx.x; i < (k1 - k0) * groups; i += blockDim.x) {
             const int k = k0 + i / groups, j = i % groups;
             const long long pr = col0 / SS + j;
@@ -413,6 +414,7 @@ struct ChiLoad {
     template <class View>
     __device__ void direct(const View& view, int k0, int k1, long long col0, int width, long long ncols) const {
         const int groups = width / SS;
+#pragma unroll 1
         for (int i = threadIdx.x; i < (k1 - k0) * groups; i += blockDim.x) {
             const int k = k0 + i / groups, j = i % groups;
             const long long c0 = col0 + static_cast<long long>(j) * SS;

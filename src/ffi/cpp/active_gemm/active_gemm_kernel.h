@@ -69,9 +69,14 @@ __device__ __forceinline__ double lrx_qnan() {
 __device__ __forceinline__ double lrx_nan(double) { return lrx_qnan(); }
 __device__ __forceinline__ lrx_z lrx_nan(lrx_z) { lrx_z z; z.re = lrx_qnan(); z.im = lrx_qnan(); return z; }
 
-// Cooperative bounds validation across threads 0..min(nb, LRX_NT)-1 + __syncthreads_and
-// (the single-pair fast path needs no barrier; nb is uniform across the block).
-__device__ __forceinline__ bool lrx_bounds_valid(const int* __restrict__ bounds, int nb, int k, int t) {
+// Cooperative bounds validation across threads 0..min(nb, LRX_NT)-1 (the single-pair fast path
+// needs no barrier; nb is uniform across the block).  On AMDGCN (hipRTC), HIP's
+// __syncthreads_and() silently reserves +256 B of hidden LDS per kernel (pushing 32 KiB MFMA
+// kernels to 33,024 B and throttling occupancy 2 -> 1 block/CU).  Reuse the first 4 B of the
+// caller's shared tile (lds_ok -> As) for a 0-extra-LDS reduction instead; the third barrier
+// ensures every thread reads *lds_ok before the GEMM loop writes As.
+__device__ __forceinline__ bool lrx_bounds_valid(
+    const int* __restrict__ bounds, int nb, int k, int t, int* lds_ok) {
     if (nb == 1) {
         const int l = bounds[0], h = bounds[1];
         return l >= 0 && l <= h && h <= k;
@@ -81,7 +86,18 @@ __device__ __forceinline__ bool lrx_bounds_valid(const int* __restrict__ bounds,
         const int l = bounds[2 * p], h = bounds[2 * p + 1];
         ok = ok && l >= 0 && l <= h && h <= k;
     }
+#if defined(__AMDGCN__) && defined(__HIP_DEVICE_COMPILE__)
+    if (t == 0) *lds_ok = 1;
+    __syncthreads();
+    if (!ok) atomicExch(lds_ok, 0);
+    __syncthreads();
+    const bool valid = (*lds_ok != 0);
+    __syncthreads();
+    return valid;
+#else
+    (void)lds_ok;
     return __syncthreads_and(ok ? 1 : 0) != 0;
+#endif
 }
 
 template <typename T, bool CJ>
@@ -97,7 +113,7 @@ __device__ __forceinline__ void lrx_active_gemm(
     const int row0 = blockIdx.y * LRX_TM, col0 = blockIdx.x * LRX_TN;
 
     // The all-NaN contract: every pair is checked cooperatively across the block.
-    const bool valid = lrx_bounds_valid(bounds, nb, k, t);
+    const bool valid = lrx_bounds_valid(bounds, nb, k, t, reinterpret_cast<int*>(&As[0][0]));
     const int lo = valid ? bounds[q * bstride] : 0;
     const int hi = valid ? bounds[q * bstride + 1] : 0;
 
@@ -276,7 +292,7 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
     const int arow = ((li & 3) << 2) | (li >> 2);
     const long long q = blockIdx.z;
     const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
-    const bool valid = lrx_bounds_valid(bounds, nb, k, t);
+    const bool valid = lrx_bounds_valid(bounds, nb, k, t, reinterpret_cast<int*>(&As[0][0][0]));
     const int lo = valid ? bounds[q * bstride] : 0;
     const int hi = valid ? bounds[q * bstride + 1] : 0;
     lrx_d4 cr[KP][NT][NT], ci[KP][NT][NT];
@@ -646,7 +662,7 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
     const int wr = warp >> 2, wc = warp & 3, g = lane >> 2, kq = lane & 3;
     const long long q = blockIdx.z;
     const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
-    const bool valid = lrx_bounds_valid(bounds, nb, k, t);
+    const bool valid = lrx_bounds_valid(bounds, nb, k, t, nullptr);
     const int lo = valid ? bounds[q * bstride] : 0;
     const int hi = valid ? bounds[q * bstride + 1] : 0;
     double cr[RT][CT][2], ci[RT][CT][2];

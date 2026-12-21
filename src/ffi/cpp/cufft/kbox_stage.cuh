@@ -480,6 +480,21 @@ __device__ __forceinline__ void reg_stages(Cplx<R>* v, R sgn) {
         constexpr int RAD = PlanOf<N>::v.r[ST], P = PlanOf<N>::v.p[ST], M = N / RAD;
         if constexpr (M == 1 && P == 1) {
             bfly<RAD>(v, sgn);
+        } else if constexpr (M == P) {
+            // Final Stockham stage (P * RAD == N): k = i % P == i, so input slots i + r * M and
+            // output slots i + q * P are identical and disjoint across i -> in place, zero y[N].
+            For<0, M>::run([&](auto ii) {
+                constexpr int i = decltype(ii)::value;
+                Cplx<R> u[RAD];
+                For<0, RAD>::run([&](auto ri) {
+                    constexpr int r = decltype(ri)::value;
+                    if constexpr (r > 0 && i > 0) u[r] = apply_tw<N, r * i>(v[i + r * M], sgn);
+                    else u[r] = v[i + r * M];
+                });
+                bfly<RAD>(u, sgn);
+#pragma unroll
+                for (int q = 0; q < RAD; ++q) v[i + q * M] = u[q];
+            });
         } else {
             Cplx<R> y[N];
             For<0, M>::run([&](auto ii) {
@@ -719,12 +734,30 @@ __device__ void conv3_fused_x(C* bank, const Mid& mid, int tid, int nthr, const 
 template <int NX, int NY, int NZ, int TP, int Arch, fft_direction Dir, class C>
 __device__ __forceinline__ void plane_zy(C* sm) {
     using G = Geo<NX, NY, NZ>;
+#if LRX_KBOX_DIRECT_DFT
+    if constexpr (NY == NZ && NY > 8) {
+        // Square plane with N > 8: fold Z (pass 0) and Y (pass 1) into one unroll-1 loop so
+        // hipRTC/LLVM compiles line_fft<NY> once instead of twice per plane kernel.
+#pragma unroll 1
+        for (int pass = 0; pass < 2; ++pass) {
+            const int elem_stride = pass == 0 ? 1 : G::ZP;
+            const int line_stride = pass == 0 ? G::ZP : 1;
+#pragma unroll 1
+            for (int l = threadIdx.x; l < TP * NY; l += blockDim.x)
+                line_fft<NY, Arch, Dir>(sm + (l / NY) * G::PR + (l % NY) * line_stride, elem_stride);
+            __syncthreads();
+        }
+        return;
+    }
+#endif
     if constexpr (NZ > 1) {
+#pragma unroll 1
         for (int l = threadIdx.x; l < TP * NY; l += blockDim.x)
             line_fft<NZ, Arch, Dir>(sm + (l / NY) * G::PR + (l % NY) * G::ZP, 1);
     }
     __syncthreads();
     if constexpr (NY > 1) {
+#pragma unroll 1
         for (int l = threadIdx.x; l < TP * NZ; l += blockDim.x)
             line_fft<NY, Arch, Dir>(sm + (l / NZ) * G::PR + l % NZ, G::ZP);
     }

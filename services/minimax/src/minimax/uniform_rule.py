@@ -38,8 +38,8 @@ import threading
 import numpy as np
 
 __all__ = [
-    "UniformRule", "boundary_samples", "rule_roundoff_amplification",
-    "rule_sup_error",
+    "UniformRule", "boundary_samples", "physical_blas_threads",
+    "rule_roundoff_amplification", "rule_sup_error",
 ]
 
 
@@ -68,15 +68,152 @@ _ROW_BLOCK_ENTRIES = 1 << 16
 _ROW_POOL = None
 
 
-def _blas_threads():
-    """``min(_BLAS_THREADS, logical CPUs of the affinity mask)``: never more
-    BLAS threads than CPUs to run them."""
+def _parse_tasks_per_node(raw: str | None, node_id: int | None = None) -> int | None:
+    """Parse Slurm ``SLURM_TASKS_PER_NODE`` (e.g. ``'8(x2)'``, ``'4,4'``, ``'8'``)."""
+    if not raw:
+        return None
+    counts: list[int] = []
+    for part in str(raw).split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        rep = 1
+        if "(" in tok:
+            head, _, tail = tok.partition("(")
+            tok = head.strip()
+            tail = tail.rstrip(")").strip()
+            if tail.startswith(("x", "X")) and tail[1:].isdigit():
+                rep = max(1, int(tail[1:]))
+        if tok.isdigit() and int(tok) > 0:
+            counts.extend([int(tok)] * min(rep, 4096))
+    if not counts:
+        return None
+    if node_id is not None and 0 <= node_id < len(counts):
+        return counts[node_id]
+    return counts[0]
+
+
+def _local_ranks_on_node() -> int:
+    """Best-effort local rank count sharing this node (pure stdlib, zero collectives)."""
+    import os
+    raw_nid = (os.environ.get("SLURM_NODEID") or "").strip()
+    node_id = int(raw_nid) if raw_nid.isdigit() else None
+    val = _parse_tasks_per_node(os.environ.get("SLURM_TASKS_PER_NODE"), node_id=node_id)
+    if val is not None and val > 0:
+        return val
+    for key in (
+        "OMPI_COMM_WORLD_LOCAL_SIZE",
+        "MV2_COMM_WORLD_LOCAL_SIZE",
+        "PMI_LOCAL_SIZE",
+        "MPI_LOCALNRANKS",
+        "PALS_LOCAL_SIZE",
+        "SLURM_GPUS_ON_NODE",
+    ):
+        raw = (os.environ.get(key) or "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    return 1
+
+
+def _parse_cpulist(raw: str) -> set[int]:
+    """Parse a Linux kernel cpulist (e.g. ``'0,64'`` or ``'0-3,8-11'``) into CPU indices."""
+    cpus: set[int] = set()
+    for part in str(raw).strip().split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            lo_s, _, hi_s = tok.partition("-")
+            if lo_s.isdigit() and hi_s.isdigit():
+                lo, hi = int(lo_s), int(hi_s)
+                if lo <= hi:
+                    cpus.update(range(lo, hi + 1))
+        elif tok.isdigit():
+            cpus.add(int(tok))
+    return cpus
+
+
+def _physical_cores_in_affinity(sys_cpu_root: str = "/sys/devices/system/cpu") -> tuple[int, int]:
+    """Return ``(physical_cores, logical_cpus)`` visible in ``os.sched_getaffinity(0)``.
+
+    Prefers Linux sysfs ``thread_siblings_list`` / ``core_cpus_list`` (globally unique per
+    physical core across sockets, multi-die CCDs, and VMs, matching ``runtime/__init__.py``),
+    falling back to ``(physical_package_id, die_id, core_id)`` while rejecting ``-1`` VM
+    sentinels, and finally to logical CPU count when sysfs is unavailable.
+    """
     import os
     try:
-        cpus = len(os.sched_getaffinity(0))
+        aff = sorted(os.sched_getaffinity(0))
     except (AttributeError, OSError):
-        cpus = os.cpu_count() or 1
-    return max(1, min(_BLAS_THREADS, cpus))
+        n_cpu = max(1, int(os.cpu_count() or 1))
+        return n_cpu, n_cpu
+    n_log = max(1, len(aff))
+    aff_set = set(aff)
+
+    # Primary: thread_siblings_list (or core_cpus_list) — globally unique per physical core.
+    sib_cores: set[int] = set()
+    sib_ok = True
+    for cpu in aff:
+        topo = os.path.join(sys_cpu_root, f"cpu{cpu}", "topology")
+        raw_sibs = None
+        for fname in ("thread_siblings_list", "core_cpus_list"):
+            try:
+                with open(os.path.join(topo, fname), encoding="ascii") as fh:
+                    raw_sibs = fh.read().strip()
+                break
+            except OSError:
+                continue
+        if not raw_sibs:
+            sib_ok = False
+            break
+        sibs = _parse_cpulist(raw_sibs)
+        if not sibs:
+            sib_ok = False
+            break
+        in_aff = sibs & aff_set
+        sib_cores.add(min(in_aff) if in_aff else min(sibs))
+    if sib_ok and sib_cores:
+        return max(1, len(sib_cores)), n_log
+
+    # Fallback: (physical_package_id, die_id, core_id) with -1 VM sentinel guard.
+    cores: set[tuple[str, str, str]] = set()
+    for cpu in aff:
+        topo = os.path.join(sys_cpu_root, f"cpu{cpu}", "topology")
+        try:
+            with open(os.path.join(topo, "physical_package_id"), encoding="ascii") as fh:
+                pkg = fh.read().strip()
+            with open(os.path.join(topo, "core_id"), encoding="ascii") as fh:
+                cid = fh.read().strip()
+        except OSError:
+            return n_log, n_log
+        if not pkg or not cid or pkg == "-1" or cid == "-1":
+            return n_log, n_log
+        try:
+            with open(os.path.join(topo, "die_id"), encoding="ascii") as fh:
+                die = fh.read().strip()
+        except OSError:
+            die = ""
+        cores.add((pkg, die, cid))
+    return max(1, len(cores)), n_log
+
+
+def physical_blas_threads(*, cap: int = _BLAS_THREADS,
+                          sys_cpu_root: str = "/sys/devices/system/cpu") -> int:
+    """``min(cap, physical cores available to this rank)``: never oversubscribe
+    physical cores with SMT siblings or unbound node masks."""
+    import os
+    phys, log_aff = _physical_cores_in_affinity(sys_cpu_root=sys_cpu_root)
+    local_ranks = _local_ranks_on_node()
+    if local_ranks > 1:
+        node_log = max(log_aff, int(os.cpu_count() or 1))
+        if log_aff * local_ranks > node_log:
+            phys = max(1, phys // local_ranks)
+    return max(1, min(int(cap), phys))
+
+
+def _blas_threads(*, sys_cpu_root: str = "/sys/devices/system/cpu") -> int:
+    """``min(_BLAS_THREADS, physical cores available to this rank)``."""
+    return physical_blas_threads(cap=_BLAS_THREADS, sys_cpu_root=sys_cpu_root)
 
 
 def _openblas_controls():

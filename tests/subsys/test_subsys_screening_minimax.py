@@ -363,7 +363,7 @@ def test_tangential_reduction_reciprocity_act_pair_round_and_bank_residence(mesh
     assert pl.lower(*r_args).compile().as_text().count("conditional(") < pc.lower(*r_args).compile().as_text().count("conditional(")
     np.testing.assert_allclose(np.asarray(jax.device_get(pl(*r_args)[2][0])), np.asarray(jax.device_get(pc(*r_args)[2][0])), rtol=1e-13, atol=1e-14)
 
-    # 7. _bank_residence on linalg="distributed" & _scalar_model_residence
+    # 7. _bank_residence (face spills to host; local stays on device) & _scalar_model_residence
     logical = 12
     idx_c = np.zeros((logical, 3), np.int32); idx_c[:, 0] = np.arange(logical)
     basis = PackedCentroidBasis(mesh2x2, build_square_grouped_shard_layout([0] * logical, (2, 2)), idx_c, int(padded_mu_extent(logical, mesh2x2)), (16, 4, 4))
@@ -372,6 +372,9 @@ def test_tangential_reduction_reciprocity_act_pair_round_and_bank_residence(mesh
     led = CapacityLedger(meta_r, mesh_xy=mesh2x2, device_budget_bytes=8 << 30); led.live_stages = (); meta_r.tangential_capacity = led
     sym_r2 = SimpleNamespace(trs_allowed=True, q_irr_full_idx=np.arange(4, dtype=np.int64))
     monkeypatch.setattr(tc, "constructor_route", lambda *a, **kw: ("face", {}, None, 0, ()))
+    res_f, rec_f = ts._bank_residence(meta_r, SimpleNamespace(backend=SimpleNamespace(), debug=SimpleNamespace(write_w=False)), mesh_xy=mesh2x2, sym=sym_r2, root=tmp_path, label="f", photon=None)
+    assert res_f is not None and rec_f["residence"] in ("host", "rank_file"); res_f.release()
+    monkeypatch.setattr(tc, "constructor_route", lambda *a, **kw: ("local", {}, None, 0, ()))
     res_d, rec_d = ts._bank_residence(meta_r, SimpleNamespace(backend=SimpleNamespace(), debug=SimpleNamespace(write_w=False)), mesh_xy=mesh2x2, sym=sym_r2, root=tmp_path, label="d", photon=None)
     assert res_d is not None and rec_d["residence"] == "device"; res_d.release()
     res_w, rec_w = ts._bank_residence(meta_r, SimpleNamespace(backend=SimpleNamespace(), debug=SimpleNamespace(write_w=True)), mesh_xy=mesh2x2, sym=sym_r2, root=tmp_path, label="w", photon=None)

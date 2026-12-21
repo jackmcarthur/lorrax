@@ -95,6 +95,17 @@ struct ArmPlan {
 
 static long long align16(long long n) { return ((n + 15) / 16) * 16; }
 
+// True when n has any prime factor >= 11 (Rader prime butterfly in dft::bfly):
+// factoring out {2, 3, 5, 7} leaves n > 1 iff a Rader prime factor is present.
+static constexpr bool has_rader_factor(int n) {
+    if (n <= 1) return false;
+    while ((n % 2) == 0) n /= 2;
+    while ((n % 3) == 0) n /= 3;
+    while ((n % 5) == 0) n /= 5;
+    while ((n % 7) == 0) n /= 7;
+    return n > 1;
+}
+
 static std::string plan(int mode, int nkx, int nky, int nkz, int ns, int nsr, int variant, int force, ArmPlan* out) {
     const int ss = ns * nsr, operands = mode == 11 ? 2 : 1;
     const bool vtx = mode == 11 && ((variant & 2) != 0);
@@ -119,7 +130,14 @@ static std::string plan(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
         *out = ArmPlan{0, kp.tr * ss * operands, kp.threads, 0, 0, qtp, use_m11f, kp.smem, 0, smem_q};
         return "";
     }
-    const int threads = ss <= 4 && nky <= 20 && nkz <= 20 ? 1024 : 256;
+    // gfx90a-register-calibrated 3-tier plane thread count:
+    //   1024 threads (4 waves/SIMD, <=128 VGPR ceiling): small axes max(ny,nz) <= 8 (single-stage).
+    //    512 threads (2 waves/SIMD, <=256 VGPR ceiling): smooth composite axes <= 16 (no Rader).
+    //    256 threads (1 wave/SIMD,  unconstrained):      Rader prime factors (>=11) or axes > 16.
+    const int max_yz = std::max(nky, nkz);
+    const int threads = (ss <= 4 && max_yz <= 8) ? 1024
+        : (ss <= 4 && max_yz <= 16 && !has_rader_factor(nky) && !has_rader_factor(nkz)) ? 512
+        : 256;
     const bool three = three_ok && (force == 4 || (force != 3 && (!split_fits || tile < kPlaneMinCols)));
     if (three) {
         const long long zl = (nkz | 1) * 16, yl = (nky | 1) * 16;

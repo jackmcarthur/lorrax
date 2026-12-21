@@ -141,7 +141,7 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     if (mfma) {
         prog.entries = {"lrx_active_gemm_d", "lrx_active_gemm_zc", "lrx_active_gemm_z32",
                         "lrx_active_gemm_d32", "lrx_active_gemm_z32c", "lrx_active_gemm_d128"};
-        prog.extra_key = "mfma-d128-v1";
+        prog.extra_key = "mfma-d128-v2";
     } else if (dmma) {
         prog.entries = {"lrx_active_gemm_d", "lrx_active_gemm_zc", "lrx_active_gemm_z32",
                         "lrx_active_gemm_d32", "lrx_active_gemm_z32c"};

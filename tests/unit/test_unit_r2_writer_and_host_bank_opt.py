@@ -856,13 +856,20 @@ def test_bank_residence_packed_carrier_and_zero_conversion_when_n_packed_gt_n_ca
     assert bytes_packed > bytes_canon, (
         f"packed carrier ({basis.n_packed}) payload estimate must exceed canonical ({basis.n_canonical})"
     )
-    with patch("gw.tangential_constructor.constructor_route", return_value=("face", {}, None, 0, ())):
+    with patch("gw.tangential_constructor.constructor_route", return_value=("local", {}, None, 0, ())):
         payload_dev, rec_dev = tscr._bank_residence(
             meta, cfg, mesh_xy=mesh2x2, sym=sym, root=tmp_path, label="packed_dev", photon=None,
         )
         assert payload_dev is not None and rec_dev["residence"] == "device"
         assert payload_dev.carrier == basis.n_packed
         payload_dev.release()
+    with patch("gw.tangential_constructor.constructor_route", return_value=("face", {}, None, 0, ())):
+        payload_face, rec_face = tscr._bank_residence(
+            meta, cfg, mesh_xy=mesh2x2, sym=sym, root=tmp_path, label="packed_face", photon=None,
+        )
+        assert payload_face is not None and rec_face["residence"] in ("host", "rank_file")
+        assert payload_face.carrier == basis.n_packed
+        payload_face.release()
 
     # Minimal stub without n_packed falls back cleanly to n_canonical
     meta_stub = SimpleNamespace(
