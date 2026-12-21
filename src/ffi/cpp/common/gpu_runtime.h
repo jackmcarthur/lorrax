@@ -25,6 +25,7 @@
 #  error "gpu_runtime.h is device-leg only: the host leg makes no GPU runtime call"
 #endif
 
+#include <atomic>
 #include <cstddef>
 #include <string>
 
@@ -118,6 +119,34 @@ inline Error device_arch(int dev, std::string* arch) {
     if (e == kSuccess) *arch = "sm_" + std::to_string(major) + std::to_string(minor);
     return e;
 #endif
+}
+
+// Lock-free cached multiprocessor / CU count per device ordinal (avoids hardcoding
+// MI250X's 110 CUs across MI300X/MI325X/MI350X and A100/H100/B200).
+inline int device_multiprocessor_count(int dev, int fallback = 110) {
+    static constexpr int kMaxCachedDevs = 64;
+    static std::atomic<int> cache[kMaxCachedDevs]{};
+    if (dev >= 0 && dev < kMaxCachedDevs) {
+        const int cached = cache[dev].load(std::memory_order_relaxed);
+        if (cached > 0) return cached;
+    }
+    int count = 0;
+#if defined(LRX_LEG_ROCM)
+    const Error e = hipDeviceGetAttribute(&count, hipDeviceAttributeMultiprocessorCount, dev);
+#else
+    const Error e = cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev);
+#endif
+    if (e != kSuccess || count <= 0) return fallback;
+    if (dev >= 0 && dev < kMaxCachedDevs) {
+        cache[dev].store(count, std::memory_order_relaxed);
+    }
+    return count;
+}
+
+inline int current_device_multiprocessor_count(int fallback = 110) {
+    int dev = 0;
+    if (get_device(&dev) != kSuccess) return fallback;
+    return device_multiprocessor_count(dev, fallback);
 }
 
 // Page-locked host memory: the two calls whose names differ per vendor.

@@ -5,15 +5,38 @@
 #
 # Prerequisites (one apt line, run it yourself — this script refuses rather
 # than sudo-ing):
-#   apt-get install -y build-essential gfortran git curl libopenmpi-dev \
-#                      pkg-config python3.12-venv
+#   Multi-rank (--mpi on, default):
+#     apt-get install -y build-essential gfortran git curl pkg-config python3.12-venv \
+#                        libopenmpi-dev libscalapack-openmpi-dev libopenblas-dev libfftw3-dev
+#   Single-node P=1 (--mpi off, ~30 s workstation setup; skips HDF5 source build):
+#     apt-get install -y build-essential git curl pkg-config python3.12-venv \
+#                        libopenblas-dev libfftw3-dev
 set -euo pipefail
+
+MPI_MODE="on"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --mpi)   MPI_MODE="${2:?--mpi requires on|off}"; shift 2 ;;
+        --mpi=*) MPI_MODE="${1#--mpi=}"; shift ;;
+        -h|--help)
+            echo "usage: bash config/local/setup_env.sh [--mpi on|off]"
+            exit 0 ;;
+        *) echo "[local setup] ERROR: unknown option '$1'" >&2; exit 2 ;;
+    esac
+done
+case "$MPI_MODE" in
+    on|ON|1)   MPI_MODE="on" ;;
+    off|OFF|0) MPI_MODE="off" ;;
+    *) echo "[local setup] ERROR: --mpi must be on or off, got '$MPI_MODE'" >&2; exit 2 ;;
+esac
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "$HERE/stack.sh"
 
-for tool in gcc g++ mpicc curl; do
+_req_tools=(gcc g++ curl)
+[[ "$MPI_MODE" == "on" ]] && _req_tools+=(mpicc)
+for tool in "${_req_tools[@]}"; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "[local setup] REFUSED: $tool is not on PATH (see apt line in header)." >&2
         exit 2
@@ -69,28 +92,33 @@ for so in "$CU13"/lib/*.so.*; do
 done
 
 # ---------------------------------------------------------------------------
-# Parallel HDF5 from source, against the distro OpenMPI.  Ubuntu's packaged
-# libhdf5-openmpi-dev is 1.10.x — below the 1.12 floor (docs/installation/ffi-build.md).
+# Parallel HDF5 from source, against the distro OpenMPI (multi-rank mode only).
+# Ubuntu's packaged libhdf5-openmpi-dev is 1.10.x — below the 1.12 floor
+# (docs/installation/ffi-build.md).  Skipped for --mpi off (single-node P=1).
 # ---------------------------------------------------------------------------
-if [[ ! -e "$LORRAX_LOCAL_PHDF5/lib/libhdf5.so" ]]; then
-    echo "[local setup] building parallel HDF5 $LORRAX_LOCAL_PHDF5_VERSION (once, ~5 min)"
-    mkdir -p "$LORRAX_LOCAL_NATIVE"
-    tarball="$LORRAX_LOCAL_NATIVE/hdf5-$LORRAX_LOCAL_PHDF5_VERSION.tar.gz"
-    [[ -e "$tarball" ]] || curl -fsL -o "$tarball" \
-        "https://github.com/HDFGroup/hdf5/releases/download/hdf5_$LORRAX_LOCAL_PHDF5_VERSION/hdf5-$LORRAX_LOCAL_PHDF5_VERSION.tar.gz"
-    tar xzf "$tarball" -C "$LORRAX_LOCAL_NATIVE"
-    (
-        cd "$LORRAX_LOCAL_NATIVE/hdf5-$LORRAX_LOCAL_PHDF5_VERSION"
-        CC=mpicc ./configure --enable-parallel --disable-fortran --disable-cpp \
-            --prefix="$LORRAX_LOCAL_PHDF5" > configure.log 2>&1
-        make -j"$(nproc)" > build.log 2>&1
-        make install > install.log 2>&1
-    )
+if [[ "$MPI_MODE" == "on" ]]; then
+    if [[ ! -e "$LORRAX_LOCAL_PHDF5/lib/libhdf5.so" ]]; then
+        echo "[local setup] building parallel HDF5 $LORRAX_LOCAL_PHDF5_VERSION (once, ~5 min)"
+        mkdir -p "$LORRAX_LOCAL_NATIVE"
+        tarball="$LORRAX_LOCAL_NATIVE/hdf5-$LORRAX_LOCAL_PHDF5_VERSION.tar.gz"
+        [[ -e "$tarball" ]] || curl -fsL -o "$tarball" \
+            "https://github.com/HDFGroup/hdf5/releases/download/hdf5_$LORRAX_LOCAL_PHDF5_VERSION/hdf5-$LORRAX_LOCAL_PHDF5_VERSION.tar.gz"
+        tar xzf "$tarball" -C "$LORRAX_LOCAL_NATIVE"
+        (
+            cd "$LORRAX_LOCAL_NATIVE/hdf5-$LORRAX_LOCAL_PHDF5_VERSION"
+            CC=mpicc ./configure --enable-parallel --disable-fortran --disable-cpp \
+                --prefix="$LORRAX_LOCAL_PHDF5" > configure.log 2>&1
+            make -j"$(nproc)" > build.log 2>&1
+            make install > install.log 2>&1
+        )
+    fi
+    [[ -e "$LORRAX_LOCAL_PHDF5/lib/libhdf5.so" ]] || {
+        echo "[local setup] REFUSED: parallel HDF5 build produced no libhdf5.so" >&2
+        exit 2
+    }
+else
+    echo "[local setup] --mpi off: skipping parallel HDF5 source build (single-node P=1 mode)"
 fi
-[[ -e "$LORRAX_LOCAL_PHDF5/lib/libhdf5.so" ]] || {
-    echo "[local setup] REFUSED: parallel HDF5 build produced no libhdf5.so" >&2
-    exit 2
-}
 
 echo "[local setup] environment:  $LORRAX_LOCAL_ENV"
 echo "[local setup] cuda root:    $CU13"

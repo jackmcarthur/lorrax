@@ -298,12 +298,10 @@ def _setup_runtime(mesh_xy=None, *, print0=None) -> None:
 		_hdf5_probe("startup", print_fn=print0)
 	if mesh_xy is not None:
 		try:
-			from ffi.fft import stage_nvrtc_headers
-			from ffi.gate import mesh_ffi_platform
-			if mesh_ffi_platform(mesh_xy) == "CUDA":
-				stage_nvrtc_headers()
+			from ffi.fft import stage_rtc_headers
+			stage_rtc_headers(mesh_xy)
 		except Exception as exc:  # noqa: BLE001
-			log.debug("NVRTC header staging skipped: %s", exc)
+			log.debug("RTC header staging skipped: %s", exc)
 
 
 def _compute_static_head(
@@ -445,7 +443,7 @@ def _derive_zeta_prewarm_specs(
     if bool(getattr(config, "restart", False)) or int(getattr(config, "sys_dim", 3)) == 0:
         return None, None
     from ffi import fft as ffi_fft
-    if ffi_fft.kconv_backend(mesh_xy) != "mathdx":
+    if not ffi_fft.supports_zeta_prewarm(mesh_xy):
         return None, None
     fft_grid = tuple(int(v) for v in wfn.fft_grid)
     if len(fft_grid) != 3 or min(fft_grid) < 1:
@@ -1619,8 +1617,8 @@ def _persist_screening(
             take_pre_unfold("W0_qmunu")
             take_lr_channels()
             clear_bare_lr_channels()
-            from .ppm_pipeline import release_cusolvermp_workspace
-            release_cusolvermp_workspace(mesh_xy)
+            from .ppm_pipeline import release_la_workspace
+            release_la_workspace(mesh_xy)
             release_stage_caches()
 
 

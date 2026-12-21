@@ -42,6 +42,7 @@ using Z = std::complex<double>;
 using Handle = void*;                       // rocblas_handle
 using Status = int;                         // rocblas_status
 inline constexpr Status kSuccess = 0;       // rocblas_status_success
+inline constexpr Status kMemoryError = 5;   // rocblas_status_memory_error
 inline constexpr Status kNotInitialized = 6;  // rocblas_status_internal_error (no handle)
 
 namespace detail {
@@ -52,6 +53,7 @@ struct Api {
     Status (*destroy)(Handle) = nullptr;
     Status (*set_stream)(Handle, Stream) = nullptr;
     Status (*set_workspace)(Handle, void*, std::size_t) = nullptr;
+    Status (*get_device_memory_size)(Handle, std::size_t*) = nullptr;
     Status (*set_atomics)(Handle, int) = nullptr;
     Status (*dgemm_sb)(Handle, int, int, int32_t, int32_t, int32_t, const double*,
                        const double*, int32_t, int64_t, const double*, int32_t, int64_t,
@@ -93,6 +95,7 @@ inline const Api& api() {
         LRX_BLAS_BIND(destroy, "rocblas_destroy_handle");
         LRX_BLAS_BIND(set_stream, "rocblas_set_stream");
         LRX_BLAS_BIND(set_workspace, "rocblas_set_workspace");
+        LRX_BLAS_BIND(get_device_memory_size, "rocblas_get_device_memory_size");
         LRX_BLAS_BIND(set_atomics, "rocblas_set_atomics_mode");
         LRX_BLAS_BIND(dgemm_sb, "rocblas_dgemm_strided_batched");
         LRX_BLAS_BIND(zgemm_sb, "rocblas_zgemm_strided_batched");
@@ -112,6 +115,7 @@ inline const char* unavailable() {
     const detail::Api& a = detail::api();
     return a.err.empty() ? nullptr : a.err.c_str();
 }
+inline bool available() { return unavailable() == nullptr; }
 inline Status create(Handle* h) {
     if (h == nullptr) return kNotInitialized;
     *h = nullptr;
@@ -145,6 +149,11 @@ inline Status set_workspace(Handle h, void* p, std::size_t n) {
     if (!a.err.empty() || a.set_workspace == nullptr) return kNotInitialized;
     return a.set_workspace(h, p, n);
 }
+inline Status get_device_memory_size(Handle h, std::size_t* sz) {
+    const detail::Api& a = detail::api();
+    if (!a.err.empty() || a.get_device_memory_size == nullptr) return kNotInitialized;
+    return a.get_device_memory_size(h, sz);
+}
 inline Status gemm_strided_batched(Handle h, int m, int n, int k, const double* alpha,
                                    const double* a, int lda, int64_t sa, const double* b,
                                    int ldb, int64_t sb, const double* beta, double* c, int ldc,
@@ -177,14 +186,20 @@ inline Status scal(Handle h, int n, const Z* alpha, Z* x, int incx) {
 using Handle = cublasHandle_t;
 using Status = cublasStatus_t;
 inline constexpr Status kSuccess = CUBLAS_STATUS_SUCCESS;
+inline constexpr Status kMemoryError = CUBLAS_STATUS_ALLOC_FAILED;
 inline constexpr Status kNotInitialized = CUBLAS_STATUS_NOT_INITIALIZED;
 
 inline constexpr const char* unavailable() { return nullptr; }   // linked: always usable
+inline constexpr bool available() { return true; }
 inline Status create(Handle* h) { return cublasCreate(h); }
 inline Status destroy(Handle h) { return cublasDestroy(h); }
 inline Status set_stream(Handle h, Stream s) { return cublasSetStream(h, s); }
 inline Status set_workspace(Handle h, void* p, std::size_t n) {
     return cublasSetWorkspace(h, p, n);
+}
+inline Status get_device_memory_size(Handle, std::size_t* sz) {
+    if (sz != nullptr) *sz = 0;
+    return kSuccess;
 }
 inline Status gemm_strided_batched(Handle h, int m, int n, int k, const double* alpha,
                                    const double* a, int lda, int64_t sa, const double* b,
@@ -213,3 +228,7 @@ inline Status scal(Handle h, int n, const Z* alpha, Z* x, int incx) {
 #endif
 
 }  // namespace lrx::gpu::blas
+
+namespace lrx {
+namespace blas = gpu::blas;
+}  // namespace lrx

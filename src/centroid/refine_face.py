@@ -190,12 +190,13 @@ def card_bytes(mesh, limit: float | None = None) -> float:
 
 def _default_ranks_per_node(mesh) -> int:
     from distrib_la import mesh_platform
-    try: plat = str(mesh_platform(mesh) or "").upper()
-    except (RuntimeError, ValueError, AttributeError): plat = ""
+    from lxkit import leg_for_platform
+    try: leg = leg_for_platform(mesh_platform(mesh))
+    except (RuntimeError, ValueError, AttributeError): leg = leg_for_platform("cpu")
     try: loc = int(jax.local_device_count())
     except (RuntimeError, ValueError): loc = 0
-    base = 8 if plat == "ROCM" else 4
-    est = (max(loc, base) if loc > 1 else base) if plat in ("ROCM", "CUDA") else (loc if loc > 1 else base)
+    base = int(leg.node_devices) if leg.accelerator else 4
+    est = (max(loc, base) if loc > 1 else base) if leg.accelerator else (loc if loc > 1 else base)
     return max(1, min(int(est), max(1, int(jax.process_count()))))
 
 def _host_ram_per_rank_bytes(mesh) -> float:
@@ -209,26 +210,16 @@ def _host_ram_per_process_bytes(mesh) -> float:
 def _u_grid_spill_process_bytes(src: dict) -> float:
     sp = src.get("u_grid_spill"); return float(q_host_spill_nbytes(sp)) if is_q_spill(sp) else 0.0
 
+def _plan_mesh_cholesky(mesh, provider_name: str | None):
+    from distrib_la import plan_cholesky_face
+    return plan_cholesky_face(
+        mesh, solver_mode=FACE_MESH_SOLVER, mesh_solver=MESH_SOLVER,
+        provider_name=provider_name,
+    )
+
 def _resolve_mesh_cholesky_backend(mesh, provider_name: str | None) -> str | None:
-    mode, px, py = str(FACE_MESH_SOLVER or "auto").strip().lower(), int(mesh.shape["x"]), int(mesh.shape["y"])
-    if mode == "lu":
-        return None
-    if MESH_SOLVER == "native2d_chol":
-        return "native2d"
-    if mode == "cholesky":
-        if not (px == py or provider_name == "native2d"):
-            return None
-        if not hasattr(mesh, "devices"):
-            return "cusolvermp" if provider_name == "cusolvermp" else "native2d"
-        from distrib_la import resolve_cholesky_face_backend
-        return str(resolve_cholesky_face_backend(mesh, "cusolvermp" if (provider_name == "cusolvermp" and px == py) else "auto"))
-    if MESH_SOLVER == "native2d" or provider_name is None or px != py:
-        return None
-    if not hasattr(mesh, "devices"):
-        return "cusolvermp" if provider_name == "cusolvermp" else None
-    from distrib_la import list_backends, resolve_cholesky_face_backend
-    bk = str(resolve_cholesky_face_backend(mesh, "auto"))
-    return "cusolvermp" if bk == "cusolvermp" else (bk if (bk in ("cusolvermp", "native2d") and str(list_backends("cholesky", mesh).get(bk, "")).startswith("available")) else None)
+    chol_plan = _plan_mesh_cholesky(mesh, provider_name)
+    return None if chol_plan is None else chol_plan.backend
 
 def _use_mesh_cholesky(mesh, provider_name: str | None) -> bool:
     return _resolve_mesh_cholesky_backend(mesh, provider_name) is not None
@@ -262,28 +253,41 @@ def mesh_provider(mesh, n_pad: int):
     return _PROVIDERS[key]
 
 def _provider_contexts(mesh) -> float:
-    from distrib_la import mesh_platform
+    from distrib_la import lu_context_layouts, mesh_platform, supports_donated_distributed_la
     from lxkit import memory
-    if mesh_platform(mesh) != "CUDA":
-        return float(memory.contexts(layouts=1).fixed)
+    plat = mesh_platform(mesh)
+    if not supports_donated_distributed_la(plat, "cholesky"):
+        layouts = lu_context_layouts(plat, cholesky=True)
+        return 0.0 if layouts <= 0 else float(memory.contexts(layouts=layouts).fixed)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    name = mesh_provider(mesh, px * py)[0] if hasattr(mesh, "devices") else ("cusolvermp" if MESH_SOLVER == "distributed" else MESH_SOLVER)
-    return float(memory.contexts(layouts=1 if (px == py and _use_mesh_cholesky(mesh, name)) else 2).fixed)
+    name = mesh_provider(mesh, px * py)[0] if hasattr(mesh, "devices") else ("distributed" if MESH_SOLVER == "distributed" else MESH_SOLVER)
+    use_chol = bool(px == py and _use_mesh_cholesky(mesh, name))
+    layouts = lu_context_layouts(plat, cholesky=use_chol)
+    return 0.0 if layouts <= 0 else float(memory.contexts(layouts=layouts).fixed)
 
 def mesh_workspace_bytes(mesh, n_pad: int, room=None, *, cholesky: bool | None = None) -> float:
-    from distrib_la import cholesky_workspace_bytes, lu_workspace_model, mesh_platform
-    plat, px, py = mesh_platform(mesh), int(mesh.shape["x"]), int(mesh.shape["y"])
+    from distrib_la import (
+        cholesky_workspace_bytes,
+        lu_workspace_model,
+        mesh_platform,
+        supports_donated_distributed_la,
+    )
+    from lxkit import leg_for_platform
+    plat = mesh_platform(mesh)
+    leg = leg_for_platform(plat)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     use_chol = bool(cholesky) if cholesky is not None else (_use_mesh_cholesky(mesh, mesh_provider(mesh, n_pad)[0]) if hasattr(mesh, "devices") else False)
-    if use_chol and (px == py or plat == "ROCM"):
-        return float(cholesky_workspace_bytes(mesh, int(n_pad))) if plat in ("CUDA", "ROCM") else 0.0
-    if plat != "CUDA":
+    has_dist_chol = supports_donated_distributed_la(plat, "cholesky")
+    if use_chol and (px == py or (leg.accelerator and not has_dist_chol)):
+        return float(cholesky_workspace_bytes(mesh, int(n_pad))) if leg.accelerator else 0.0
+    if not has_dist_chol:
         return 0.0
     if room is not None:
-        return float(lu_workspace_model(int(n_pad), px, py, 16, int(room)).fixed)
+        return float(lu_workspace_model(int(n_pad), px, py, 16, int(room), platform=plat).at(px * py))
     try:
-        return float(lu_workspace_model(int(n_pad), px, py, 16, 0).fixed)
+        return float(lu_workspace_model(int(n_pad), px, py, 16, 0, platform=plat).at(px * py))
     except ValueError:
-        return float(lu_workspace_model(int(n_pad), px, py, 16, 1 << 62).fixed)
+        return float(lu_workspace_model(int(n_pad), px, py, 16, 1 << 62, platform=plat).at(px * py))
 
 def _mesh_ws_room(mesh, n_pad: int, card: float, held: float, width: int, use_chol: bool, *, entry_room: int | None = None, bucket: bool = False):
     from lxkit import memory as _lx_mem
@@ -332,13 +336,11 @@ def route_text(n_points: int, n_q: int, mesh, route: str = "auto", card: float |
         return head + "by the q owners, one Cholesky and two solves per q" + asked + ("" if route != "auto" else ": a pair Gram with its factor and working copies fits an owner")
     np_m = _padded_extent(n_points, mesh, for_mesh=True)
     name, _ = mesh_provider(mesh, np_m)
-    chol_bk, auto_w = _resolve_mesh_cholesky_backend(mesh, name), ("" if route != "auto" else ": a pair Gram with its working copies does not fit a q owner")
-    if chol_bk is not None:
-        px, py, blk = int(mesh.shape["x"]), int(mesh.shape["y"]), ""
-        if chol_bk == "cusolvermp":
-            from distrib_la import potrf_effective_block
-            blk = f", mb={potrf_effective_block(np_m, np_m // px, np_m // py, px, py)}"
-        return head + f"by the whole mesh, 1-q distributed Cholesky + 2x potrs (distrib_la {chol_bk}, N_pad={np_m}{blk}{' + recycled-L PCG' if _pcg_recycle_enabled(np_m, True) else ''}){asked}{auto_w}; {int(n_q)} q streamed 1 at a time"
+    chol_plan, auto_w = _plan_mesh_cholesky(mesh, name), ("" if route != "auto" else ": a pair Gram with its working copies does not fit a q owner")
+    if chol_plan is not None:
+        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+        blk = chol_plan.describe_block(np_m, px, py)
+        return head + f"by the whole mesh, 1-q distributed Cholesky + 2x potrs (distrib_la {chol_plan.backend}, N_pad={np_m}{blk}{' + recycled-L PCG' if _pcg_recycle_enabled(np_m, True) else ''}){asked}{auto_w}; {int(n_q)} q streamed 1 at a time"
     g = -(-int(n_q) // width)
     return head + f"by the whole mesh, two LU solves per q (distrib_la solve_lu: {name}){asked}{auto_w}; {int(n_q)} q in {g} group{'s' if g != 1 else ''} of at most {width}"
 
@@ -400,7 +402,8 @@ def plan_face(problem: RefineProblem, n_log: int, mesh, *, orbitals="direct", ro
     how, width_v, refusal = route_verdict(n_log_i, n_q, mesh, route, card)
     nb, ns, nk_s = (int(src["nb"]), int(src["ns"]), int(src["nk_stored"])) if src is not None else (*_reader_nb_ns(problem.read_psi_G)[:2], len(_extract_trs_k_meta(problem.read_psi_G, nk)[0]))
     name_m = mesh_provider(mesh, _padded_extent(n_log_i, mesh, for_mesh=True))[0] if (how == "mesh" and refusal is None) else None
-    chol_bk = _resolve_mesh_cholesky_backend(mesh, name_m) if how == "mesh" else None
+    chol_plan = _plan_mesh_cholesky(mesh, name_m) if how == "mesh" else None
+    chol_bk = None if chol_plan is None else chol_plan.backend
     use_chol = (how == "mesh") and (chol_bk is not None)
     n_pad = _padded_extent(n_log_i, mesh, for_mesh=use_chol); pcg_on = _pcg_recycle_enabled(n_pad, use_chol)
     orb_tier: Literal["direct", "nufft_resident", "nufft_streamed"] = (
@@ -428,7 +431,7 @@ def plan_face(problem: RefineProblem, n_log: int, mesh, *, orbitals="direct", ro
         n_vertices=max(1, len(np.unique(_q_vertex_host(problem)))), n_rhs=n_rhs, card_bytes=float(card),
         entry_room_bytes=None if room_now is None else int(room_now), total_host_ram_bytes=tot_host, host_ram_proc_bytes=float(h_proc),
         u_grid_host_bytes_proc=float(u_proc), n_local_dev=n_loc, orbital_tier=orb_tier, k_pinned_slots=int(src.get("u_grid_k_pinned", 0)) if src else 0,
-        solver_backend=solver_bk, use_cholesky=use_chol, use_transposed=(chol_bk == "cusolvermp"),
+        solver_backend=solver_bk, use_cholesky=use_chol, use_transposed=bool(chol_plan is not None and chol_plan.supports_transposed),
         use_real_trim=bool(FACE_REAL_TRIM_Q and np.any(_trim_q_mask(np.asarray(problem.kq, dtype=np.int32), kpts_h))),
         pcg_enabled=pcg_on, owners_stream_gram=((nk + 2) * ns * ns * tile_b + 2.0 * n_q * tile_b) > 0.6 * card,
         q_group_width=q_width, n_gpu_res_grams=n_gpu_res, max_cached_L_q=max_L, gram_subtile_n=(int(ns_i), int(ns_j)),
@@ -1386,7 +1389,7 @@ def _stage_L_from_host(host_shards, is_csmp: bool, *, mesh, n_pad: int, target_d
         buf = smap[dev]; o_dt = np.dtype(target_dtype) if target_dtype is not None else np.dtype(np.complex128 if np.issubdtype(np.dtype(buf.dtype), np.complexfloating) else np.float64)
         with jax.default_device(dev):
             dev_sh.append((dev, _put_striped_dev(buf, dev, axis=1, upd_fn=_l_shard_update_dev(dev), out_dtype=o_dt)))
-    return wrap_cholesky_handle(put_local_device_shards(gshape, sharding, dev_sh), mesh=mesh, n=n_pad, nbatch=1, is_cusolvermp=is_csmp)
+    return wrap_cholesky_handle(put_local_device_shards(gshape, sharding, dev_sh), mesh=mesh, n=n_pad, nbatch=1, transposed_handle=is_csmp)
 
 def _pcg_disp_gate(ridge_rel: float, g_max: float, n_moved: int) -> float:
     return float(_PCG_MAX_DISP) if int(n_moved) <= 4 else min(float(_PCG_MAX_DISP), 3.0 * math.sqrt(max(float(ridge_rel), 1e-16)) / max(1.0, 2.0 * math.pi * max(1.0, float(g_max))))
@@ -1480,7 +1483,7 @@ def _mesh_setup(mesh, n_pad: int, n_q: int, card: float, held: float, *, entry_r
     if hit is not None and hit["key"] == key:
         return hit
     _, width, refusal = route_verdict(n_pad, n_q, mesh, "mesh", card)
-    name, _ = mesh_provider(mesh, n_pad); chol_bk = _resolve_mesh_cholesky_backend(mesh, name)
+    name, _ = mesh_provider(mesh, n_pad); chol_plan = _plan_mesh_cholesky(mesh, name); chol_bk = None if chol_plan is None else chol_plan.backend
     use_chol, room, plan, ws = chol_bk is not None, 0, None, 0.0
     if refusal is None:
         room, ws, refusal = _mesh_ws_room(mesh, n_pad, card, held, width, use_chol, entry_room=entry_room, bucket=True)
@@ -1489,16 +1492,16 @@ def _mesh_setup(mesh, n_pad: int, n_q: int, card: float, held: float, *, entry_r
             except (ValueError, RuntimeError) as err: refusal = " ".join(str(err).split())[:400]
     if refusal is not None:
         raise ValueError(f"GATE refine_face_route: got the whole-mesh route refused for {int(n_pad)} points and {int(n_q)} q: {refusal}; fix: --refine-face-route owners, square mesh, fewer points, or more devices")
-    out = dict(key=key, plan=plan, width=int(width), provider=name, use_chol=use_chol, chol_backend=chol_bk, room=int(room), workspace=float(ws))
+    out = dict(key=key, plan=plan, width=int(width), provider=name, use_chol=use_chol, chol_backend=chol_bk, chol_plan=chol_plan, room=int(room), workspace=float(ws))
     _STATE["mesh_setup"] = out; return out
 
 def _lu_fallback_solve(mesh, n_pad: int, card: float, held: float, entry_room, provider: str, q: int, rhs_loc,
                        to_face, from_face, build_gram_fn, reject_fn, pcg: dict, *, need_copy: bool, g_reuse=None,
                        extra_gpu_held: float = 0.0, release_extra_fn=None, allow_trial_reject: bool = False, why: str = ""):
-    from distrib_la import mesh_platform as _mplat, plan as linalg_plan
+    from distrib_la import lu_context_layouts as _lu_ctx_layouts, mesh_platform as _mplat, plan as linalg_plan
     from lxkit import memory as _lx_mem
     _release_L_host_entry(pcg["L_host"].pop(q, None)); pcg["u_ref"].pop(q, None)
-    cp_b, ctx_lu = (2.0 if need_copy else 1.0) * 16.0 * float(n_pad * n_pad) / float(mesh.devices.size), float(_lx_mem.contexts(layouts=2 if _mplat(mesh) == "CUDA" else 1).fixed)
+    cp_b, ctx_lu = (2.0 if need_copy else 1.0) * 16.0 * float(n_pad * n_pad) / float(mesh.devices.size), float(_lx_mem.contexts(layouts=max(1, _lu_ctx_layouts(_mplat(mesh), cholesky=False))).fixed)
     def _chk(ex_h: float):
         av = float(card) - float(held) - float(ex_h) - ctx_lu - cp_b
         av = min(av, float(entry_room) - cp_b) if entry_room is not None else av
@@ -1536,8 +1539,10 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
     li, lj, entry_room = n_pad // px, n_pad // py, (plan.entry_room_bytes if plan is not None else _allocator_room())
     held = 32.0 * nk * nb * ns * n_pad / n_dev + float(_STATE.get("source_bytes", 0.0))
     setup = _mesh_setup(mesh, n_pad, n_q, card, held, entry_room=entry_room)
-    chol_bk = setup.get("chol_backend") or _resolve_mesh_cholesky_backend(mesh, setup["provider"]) or "native2d"
-    use_trans, has_v = (chol_bk == "cusolvermp"), (bool(t.get("has_vertex", False)) and ns == 4)
+    chol_plan = setup.get("chol_plan") or _plan_mesh_cholesky(mesh, setup["provider"])
+    chol_bk = setup.get("chol_backend") or (None if chol_plan is None else chol_plan.backend) or "native2d"
+    use_trans = bool(plan.use_transposed) if plan is not None else bool(chol_plan is not None and chol_plan.supports_transposed)
+    has_v = bool(t.get("has_vertex", False)) and ns == 4
     progs, m_ops, col_ops = _sharded_1q_programs(mesh, left, right, int(problem.n_occ), n_log, n_pad, card_bytes=card, has_vertex=True), _mesh_ops(mesh), _col_inner_programs(mesh)
     to_face, from_face = _point_face_bridge(mesh, n_log, n_pad, int(np.shape(problem.couplings)[1]))
     rep, ridge_d, chk_t, chk_f = NamedSharding(mesh, P()), _rep_put(mesh, ridge, np.float64), _rep_put(mesh, True, np.bool_), _rep_put(mesh, False, np.bool_)

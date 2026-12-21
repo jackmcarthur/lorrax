@@ -349,6 +349,7 @@ def bootstrap(*, platform: str = "gpu") -> None:
     set_default_env(platform=platform)
     announce_cpu_collectives()
     check_profiler_ranks()
+    _ensure_rlimit_nofile()
     init_jax_distributed()
     fallback_to_cpu_if_no_gpu_backend()
     init_mpi_before_device_collectives()
@@ -1649,6 +1650,83 @@ def init_mpi_before_device_collectives(*, say=None) -> None:
                          f"collective ({decision['policy']}, {time.time() - t0:.2f} s).")
 
 
+def _resolve_dist_init_timeout_s(proc_count: int) -> int:
+    """Resolve ``jax.distributed.initialize`` timeout (seconds) scaled by ``proc_count``."""
+    raw = os.environ.get("LORRAX_DIST_INIT_TIMEOUT_S")
+    if raw is not None and raw.strip():
+        try:
+            val = int(float(raw.strip()))
+        except ValueError as exc:
+            raise ValueError(
+                f"LORRAX_DIST_INIT_TIMEOUT_S={raw!r} must be a positive number of seconds."
+            ) from exc
+        if val <= 0:
+            raise ValueError(
+                f"LORRAX_DIST_INIT_TIMEOUT_S={raw!r} must be a positive number of seconds."
+            )
+        return val
+    p = int(proc_count)
+    if p > 256:
+        return 900
+    if p > 64:
+        return 600
+    return 300
+
+
+def _ensure_rlimit_nofile(
+    proc_count: int | None = None,
+    *,
+    proc_id: int | None = None,
+    warn_fn=None,
+) -> tuple[int, int] | None:
+    """Raise soft ``RLIMIT_NOFILE`` up to ``min(hard, max(soft, 65536))`` before socket bringup.
+
+    At ``P >= 256``, fails closed with ``GATE rlimit_nofile`` if the resulting soft
+    limit is still below ``P + 512``; warns on rank 0 when ``P < 256``.
+    """
+    try:
+        import resource
+    except ImportError:
+        return None
+    p = _resolve_proc_count() if proc_count is None else max(1, int(proc_count))
+    rank = _resolve_proc_id() if proc_id is None else int(proc_id)
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return None
+    rlim_inf = getattr(resource, "RLIM_INFINITY", -1)
+    target = 65536
+    if hard == rlim_inf:
+        want_soft = soft if soft == rlim_inf else max(int(soft), target)
+    else:
+        want_soft = int(hard) if soft == rlim_inf else min(int(hard), max(int(soft), target))
+    new_soft = soft
+    if soft != rlim_inf and want_soft > soft:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want_soft, hard))
+            new_soft = want_soft
+        except (OSError, ValueError):
+            new_soft = soft
+    need = p + 512
+    if new_soft != rlim_inf and int(new_soft) < need:
+        msg = (
+            f"GATE rlimit_nofile: got soft RLIMIT_NOFILE={new_soft} (hard={hard}) "
+            f"for P={p} ranks; want >= {need} (P + 512); "
+            "why: gRPC coordination, RCCL/NCCL sockets, MPI, and rank-local scratch "
+            "fds exhaust low open-file ceilings with EMFILE at scale; "
+            f"fix: raise open-file limits (`ulimit -n {max(65536, need)}`) in your batch job."
+        )
+        if p >= 256:
+            raise RuntimeError(msg)
+        if rank == 0:
+            if warn_fn is not None:
+                warn_fn(msg)
+            else:
+                import sys as _sys
+                print(f"  [runtime] WARNING: {msg}", file=_sys.stderr, flush=True)
+    return (int(new_soft), int(hard))
+
+
 def init_jax_distributed() -> None:
     """Call ``jax.distributed.initialize()`` once per process when P > 1.
 
@@ -1678,11 +1756,22 @@ def init_jax_distributed() -> None:
     n_local = _visible_device_count()
     local_ids = list(range(n_local)) if n_local else None
     coord = _resolve_coordinator_address()
+    init_kwargs = dict(
+        coordinator_address=coord,
+        num_processes=proc_count,
+        process_id=_resolve_proc_id(),
+        local_device_ids=local_ids,
+    )
+    if proc_count > 64 or "LORRAX_DIST_INIT_TIMEOUT_S" in os.environ:
+        timeout_s = _resolve_dist_init_timeout_s(proc_count)
+        try:
+            import inspect
+            if "initialization_timeout" in inspect.signature(jax.distributed.initialize).parameters:
+                init_kwargs["initialization_timeout"] = timeout_s
+        except (TypeError, ValueError):
+            pass
     try:
-        jax.distributed.initialize(coordinator_address=coord,
-                                   num_processes=proc_count,
-                                   process_id=_resolve_proc_id(),
-                                   local_device_ids=local_ids)
+        jax.distributed.initialize(**init_kwargs)
     except ValueError as exc:
         if coord is not None:
             raise
@@ -1693,10 +1782,14 @@ def init_jax_distributed() -> None:
             f"({exc}).  Export JAX_COORDINATOR_ADDRESS=<process 0's "
             f"host>:<free port> on every rank (config/local/launch.sh does), "
             f"or launch with srun.") from exc
+    timeout_note = (
+        f", initialization_timeout={init_kwargs['initialization_timeout']}s"
+        if "initialization_timeout" in init_kwargs else ""
+    )
     _DISTRIBUTED_FORM[:] = [
         f"jax.distributed.initialize() ran with coordinator_address="
         f"{coord or 'from jax cluster detection'!r}, num_processes="
-        f"{proc_count} and local_device_ids={local_ids}"]
+        f"{proc_count} and local_device_ids={local_ids}{timeout_note}"]
 
 
 def _enforce_gpu_placement() -> None:
@@ -3815,6 +3908,10 @@ def _install_verification_lines(f: dict, prefix: str) -> list:
     iv = f.get("install_verification") or {}
     if not iv.get("applicable") or iv.get("verified"):
         return []
+    import shutil
+    if shutil.which("lorrax-postinstall") or os.environ.get("NERSC_HOST", "").strip():
+        fix = "run lorrax-postinstall (printed by install_deps.sh) once in a one-node GPU allocation"
+    else:
+        fix = "run python -m runtime.perfcheck once in a 1-node GPU allocation (see docs/installation/)"
     return [f"{prefix}INSTALL NOT VERIFIED on {f.get('device_kind', 'this GPU')}: no passing "
-            f"self-check for this install (stamp {iv.get('stamp')}); run lorrax-postinstall "
-            "(printed by install_deps.sh) once in a one-node GPU allocation"]
+            f"self-check for this install (stamp {iv.get('stamp')}); {fix}"]

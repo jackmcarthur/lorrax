@@ -418,7 +418,7 @@ def plan_sigma_subtile_2d(
     kgrid_t, sizes, g_tables, w_tables, backend, local_rows, local_cols = _sigma_table_setup(
         k_unfold_plan, q_wedge, face_shape, face_band_extent, mesh_xy, kgrid, static=static)
     ns, px, py = sizes["ns"], sizes["px"], sizes["py"]
-    fused_w_ok = (backend == "mathdx") or has_fused_w_parent(mesh_xy, kgrid_t, ns)
+    fused_w_ok = has_fused_w_parent(mesh_xy, kgrid_t, ns, backend=backend)
     g_rsrc, w_rsrc = getattr(g_tables, "rsrc", None), getattr(w_tables, "rsrc", None)
     grid = build_subtile_2d_grid(
         local_rows, local_cols,
@@ -532,7 +532,7 @@ def choose_sigma_3axis_plan(
     ``S_nu``, ``R``, ``n_r_windows``, ``peak_bytes``, ``budget_bytes``, and the
     exact component breakdown.
     """
-    from common.fft_helpers import klead_unfold_scratch_bytes
+    from common.fft_helpers import sigma_kconv_scratch_bytes
     from gw.mpa.sigma_tangential import _tangential_layout_residents
     from gw.subtile_stream import partition_spans_balanced, plan_windows
 
@@ -572,8 +572,8 @@ def choose_sigma_3axis_plan(
     eff_partner = (0 if static else 1) if partner is None else int(partner)
     eff_fused_w = bool(fused_w) and not _should_share_w_fft(nk, n_br, static=bool(static))
     if scratch_fn is None:
-        _scr = lambda pairs: float(klead_unfold_scratch_bytes(
-            kgrid_t, int(ns), max(1, int(pairs)), fused_w=bool(eff_fused_w)))
+        _scr = lambda pairs: float(sigma_kconv_scratch_bytes(
+            kgrid_t, int(ns), max(1, int(pairs)), mesh=mesh_xy, fused_w=bool(eff_fused_w)))
     else:
         _scr = lambda pairs: float(scratch_fn(max(1, int(pairs))))
 
@@ -768,9 +768,10 @@ def choose_sigma_subtile_plan(
         if max_slab_extents is not None else (None, None)
     )
     if analytical:
-        plat_u = str(platform or "CUDA").strip().upper()
+        from lxkit import leg_for_platform
+        leg = leg_for_platform(platform or "CUDA")
         room_before_poles = float(budget_bytes) - float(base_no_poles)
-        if plat_u == "CPU":
+        if not leg.accelerator:
             return None
         sizes_d = dict(sizes)
         local_rows = max(1, int(sizes_d["n_rmu"]) // int(sizes_d["px"]))
@@ -778,24 +779,22 @@ def choose_sigma_subtile_plan(
         use_fused_w = bool(fused_w) and not _should_share_w_fft(
             sizes_d["nk"], n_br, static=bool(static))
         _stores_in_kern = bool(stores_rows_in_kernel)
-        conj_on_load = plat_u in ("CUDA", "ROCM")
+        conj_on_load = bool(leg.accelerator)
         pinned_poles, pole_bytes = 0.0, float(pole_store)
         headroom_target = max(0.0, 0.84 * float(budget_bytes) - float(base_no_poles))
         _scratch_for, _get_row_cuts, has_2d_tables = scratch_for, cuts_fn, True
     else:
         from distrib_la import mesh_platform
-        from common.fft_helpers import klead_unfold_scratch_bytes
         from common.gpu_utils import device_budget_bytes
         from ffi.fft import (
             has_fused_w_parent,
-            kdft_kbox_m7_scratch_bytes,
-            kdft_kbox_wparent_scratch_bytes,
-            rocm_kbox_target,
+            sigma_kconv_scratch_bytes,
+            sigma_kconv_stores_rows_in_kernel,
         )
-        from gw.greens_function_kernel import sigma_kconv_scratch
+        from lxkit import leg_for_platform
 
-        plat_u = str(mesh_platform(mesh_xy)).upper()
-        if _force_subtile_2d is None and _force_pole_slabs is None and plat_u == "CPU":
+        leg = leg_for_platform(mesh_platform(mesh_xy))
+        if _force_subtile_2d is None and _force_pole_slabs is None and not leg.accelerator:
             return None
         _n_rmu = int(face_shape[2])
         _lr0 = max(1, _n_rmu // int(mesh_xy.shape["x"]))
@@ -816,7 +815,7 @@ def choose_sigma_subtile_plan(
             return plan_sigma_pole_slabs(
                 k_unfold_plan=k_unfold_plan, q_wedge=q_wedge, face_shape=face_shape,
                 face_band_extent=face_band_extent, mesh_xy=mesh_xy, kgrid=kgrid, target_slabs=target_k)
-        fused_w_capable = (backend == "mathdx") or has_fused_w_parent(mesh_xy, kgrid_t, ns)
+        fused_w_capable = has_fused_w_parent(mesh_xy, kgrid_t, ns, backend=backend)
         use_fused_w = fused_w_capable and not _should_share_w_fft(
             sizes_d["nk"], n_br, static=bool(static))
         conj_on_load = True
@@ -840,25 +839,15 @@ def choose_sigma_subtile_plan(
                     if has_2d_tables else []
                 )
             return val
-        rocm_kbox_ok = (rocm_kbox_target(mesh_xy, kgrid_t, "kconv_klead_unfold", ns) is not None)
-        _stores_in_kern = (backend == "mathdx") or (rocm_kbox_ok and not use_fused_w)
+        _stores_in_kern = sigma_kconv_stores_rows_in_kernel(
+            kgrid_t, ns, mesh=mesh_xy, backend=backend, fused_w=bool(use_fused_w),
+        )
 
         def _scratch_for(nu_val: int):
-            if backend == "mathdx":
-                return lambda rows: klead_unfold_scratch_bytes(
-                    kgrid_t, ns, int(rows) * int(nu_val), fused_w=bool(use_fused_w))
-            if plat_u == "ROCM":
-                if use_fused_w:
-                    return lambda rows: int(kdft_kbox_wparent_scratch_bytes(
-                        kgrid_t, ns, int(rows) * int(nu_val)))
-                if rocm_kbox_ok:
-                    return lambda rows: max(
-                        int(sigma_kconv_scratch(
-                            kgrid=kgrid_t, ns=ns, rows=rows, n_right=int(nu_val), mesh=mesh_xy)),
-                        int(kdft_kbox_m7_scratch_bytes(kgrid_t, ns, int(rows) * int(nu_val))),
-                    )
-            return lambda rows: sigma_kconv_scratch(
-                kgrid=kgrid_t, ns=ns, rows=rows, n_right=int(nu_val), mesh=mesh_xy)
+            return lambda rows: int(sigma_kconv_scratch_bytes(
+                kgrid_t, ns, int(rows) * int(nu_val),
+                mesh=mesh_xy, backend=backend, fused_w=bool(use_fused_w),
+            ))
 
     _w_extra_for = lambda s_cols: (
         int(math.ceil(float(tangential_row_w_extra_col) * float(s_cols) + float(tangential_row_w_extra_const)))
@@ -1286,16 +1275,11 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     mode-7 load (no partner GEMM).
     """
     from common.contract_bands import contract_bands_block_reshard
-    from common.fft_helpers import (klead_unfold_scratch_bytes,
-                                    make_kconv_klead_unfold, make_kfft_klead_unfold, x_block_rows)
+    from common.fft_helpers import (make_kconv_klead_unfold, make_kfft_klead_unfold,
+                                    sigma_kconv_scratch_bytes, x_block_rows)
     from distrib_la import gemm_plan
-    from ffi.fft import (
-        has_fused_w_parent,
-        kdft_kbox_m7_scratch_bytes,
-        kdft_kbox_wparent_scratch_bytes,
-    )
-    from .greens_function_kernel import (build_G_parents,
-                                         sigma_kconv_scratch, uses_device_conj_b)
+    from ffi.fft import has_fused_w_parent
+    from .greens_function_kernel import (build_G_parents, uses_device_conj_b)
     from .subtile_stream import (GREEN_ROWS_SPEC, is_psi_nmu_sharding, orbit_cuts,
                                  projection_complete, scan_passes, window_green_rows,
                                  window_load, window_load_2d, window_mun_rows_from_nmu,
@@ -1312,7 +1296,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     selectors = (None,) if brackets is None else tuple((int(lo), None if hi is None else int(hi)) for lo, hi in brackets)
     n_br = len(selectors)
     _share_w_fft = _should_share_w_fft(nk, n_br, static=bool(static))
-    fused_w_capable = (backend == "mathdx") or has_fused_w_parent(mesh_xy, kgrid, ns)
+    fused_w_capable = has_fused_w_parent(mesh_xy, kgrid, ns, backend=backend)
     # Memory-model fused-W flag: True when native fused W-parent (CUDA mathdx or
     # ROCm kbox_wparent) omits standalone W_R materialization (and W IFFT is not hoisted).
     fused_w_mem = fused_w_capable and not _share_w_fft
@@ -1369,14 +1353,10 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                                    norm="ortho", mult=mult,
                                    w_tables=(w_win_tables if use_fused_w else None))
     def _pass_scratch(rows):
-        if backend == "mathdx":
-            return klead_unfold_scratch_bytes(kgrid, ns, int(rows) * int(nu_eff), fused_w=bool(use_fused_w))
-        if fused_w_mem:
-            return int(kdft_kbox_wparent_scratch_bytes(kgrid, ns, int(rows) * int(nu_eff)))
-        base_scr = int(sigma_kconv_scratch(kgrid=kgrid, ns=ns, rows=rows, n_right=nu_eff, mesh=mesh_xy))
-        if conv.stores_rows_in_kernel:
-            return max(base_scr, int(kdft_kbox_m7_scratch_bytes(kgrid, ns, int(rows) * int(nu_eff))))
-        return base_scr
+        return int(sigma_kconv_scratch_bytes(
+            kgrid, ns, int(rows) * int(nu_eff),
+            mesh=mesh_xy, backend=backend, fused_w=bool(fused_w_mem),
+        ))
 
     price = sigma_pass_bytes(
         **sizes, R=R, passes=len(windows), sum_layout=sum_layout,

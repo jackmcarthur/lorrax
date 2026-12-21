@@ -999,8 +999,9 @@ def _build_tangential_lg_realizer(
         return _wrap("fixed", fm_host, fm_specs, raw_partner=partner_is_untransposed, is_id=(not has_fixed))
 
     # Guard: on GPU outside explicit ffi.lg_project.xla_reference(), never silently fall back to XLA.
+    from lxkit import leg_for_platform as _lg_leg_for_plat
     if (not _lg_ffi._XLA_REFERENCE
-            and _lg_ffi._mesh_platform(mesh_xy) in ("CUDA", "ROCM")
+            and _lg_leg_for_plat(_lg_ffi._mesh_platform(mesh_xy)).accelerator
             and wraps_fit_i32 and b_eff <= 65535 and ((R_i + 15) // 16) <= 65535):
         raise RuntimeError(
             "GATE lg_project_ffi_unavailable: lorrax_lg_project FFI is unavailable on GPU; "
@@ -1499,7 +1500,7 @@ def _drain_and_compile_windows(target, entries, *, antihermitian, overlap):
     for k, tau_args, t_pad, pack, n_active, active_count in entries:
         run = _device_window_runner(
             k, target._sharding, None, target._reduce,
-            bool(overlap) and target._is_cuda, target._omega_axis,
+            bool(overlap) and getattr(target, "_overlap_capable", getattr(target, "_is_cuda", False)), target._omega_axis,
             target._deferred_reduce,
             lhs=bool(getattr(k, "_uses_face_summa", False)),
             defer_slab_finish=amortized)

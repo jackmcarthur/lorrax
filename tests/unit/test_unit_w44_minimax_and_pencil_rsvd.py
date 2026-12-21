@@ -239,12 +239,13 @@ def test_w44_resolved_avoids_double_host_recompute_for_host_sized_pencils(monkey
 
 
 def test_w44_device_pencils_rocm_threshold_bucketing_and_ctypes_blas(monkeypatch):
-    """ROCm uses _ROCM_HOST_PENCIL_MAX_SIZE=256, bucketed rSVD, and ctypes BLAS control without threadpoolctl."""
+    """ROCm uses shared _HOST_PENCIL_MAX_SIZE=256, bucketed rSVD, and ctypes BLAS control without threadpoolctl."""
     import lxkit
     from gw import response_pencil as rp
 
     assert rp._HOST_PENCIL_MAX_SIZE == 256
-    assert rp._ROCM_HOST_PENCIL_MAX_SIZE == 256
+    assert not hasattr(rp, "_ROCM_HOST_PENCIL_MAX_SIZE")
+    assert rp._host_pencil_max_size() == 256
 
     monkeypatch.setattr(lxkit, "device_vendor", lambda _dev: "rocm")
     assert rp._use_bucketed_pencil() is True

@@ -252,13 +252,9 @@ def _program(key):
 #: and ROCm) run on the accelerator via bucketed rank-k rSVD in power-of-2
 #: buckets [512, 1024, 2048, 4096, ...].
 _HOST_PENCIL_MAX_SIZE = 256
-_ROCM_HOST_PENCIL_MAX_SIZE = 256
 
 
 def _host_pencil_max_size() -> int:
-    import lxkit
-    if lxkit.device_vendor(jax.devices()[0]) == "rocm":
-        return int(_ROCM_HOST_PENCIL_MAX_SIZE)
     return int(_HOST_PENCIL_MAX_SIZE)
 
 

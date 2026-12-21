@@ -347,35 +347,30 @@ def route_g_load_band_chunk(
 
 def _resolve_route_g_platform(backend: str | None, mesh_xy) -> str:
     """Resolve canonical platform ``'CUDA' | 'ROCM' | 'CPU' | 'GPU'`` without conflating ``'gpu'`` with CUDA."""
+    from lxkit import normalize_platform
     raw = "" if backend is None else str(backend).strip().lower()
-    if raw == "cuda":
-        return "CUDA"
-    if raw == "rocm":
-        return "ROCM"
-    if raw == "cpu":
-        return "CPU"
+    direct = normalize_platform(backend)
+    if direct is not None:
+        return direct.upper()
     if mesh_xy is not None and hasattr(mesh_xy, "devices") and hasattr(mesh_xy, "local_devices"):
         try:
             from distrib_la import mesh_platform
-            plat = str(mesh_platform(mesh_xy)).strip().upper()
-            if plat in ("CUDA", "ROCM", "CPU"):
-                if raw == "gpu" and plat == "CPU":
-                    return "GPU"
-                return plat
+            plat = normalize_platform(mesh_platform(mesh_xy))
+            if plat is not None:
+                plat_u = plat.upper()
+                return "GPU" if (raw == "gpu" and plat_u == "CPU") else plat_u
         except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
             log.debug("route-G platform probe via distrib_la.mesh_platform skipped: %s", exc)
     try:
         import jax
-        from lxkit import device_vendor
         devs = jax.local_devices()
         if devs:
-            vend = str(device_vendor(devs[0])).strip().upper()
-            if vend in ("CUDA", "ROCM", "CPU"):
-                if raw == "gpu" and vend == "CPU":
-                    return "GPU"
-                return vend
+            vend = normalize_platform(device=devs[0])
+            if vend is not None:
+                vend_u = vend.upper()
+                return "GPU" if (raw == "gpu" and vend_u == "CPU") else vend_u
     except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
-        log.debug("route-G platform probe via lxkit.device_vendor skipped: %s", exc)
+        log.debug("route-G platform probe via lxkit.normalize_platform skipped: %s", exc)
     return "GPU" if raw == "gpu" else "CPU"
 
 
@@ -639,10 +634,11 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         (not is_cpu) and factor_on_face and n_v == 1 and Q > 1
         and (b_can_disk_spill or (c_fac_bytes <= _HOST_BUDGET_FRACTION * raw_host_budget))
     )
-    _is_cuda_b = (plat_u == "CUDA")
+    from distrib_la import distributed_tile_multiplier as _dist_tile_mult
+    _eigh_mult_b = _dist_tile_mult(plat_u, "eigh", n_q=1, include_operand=True)
     _fac_must_vacate_f = bool(
         factor_on_face and n_v == 1 and Q > 1
-        and (((4.0 if _is_cuda_b else 6.0) * _c128(1, mu, mu, shard=P_)
+        and ((_eigh_mult_b * _c128(1, mu, mu, shard=P_)
               + float(psi_face_bytes)) > float(budget))
     )
     _fac_f_host = float(psi_face_bytes) if _fac_must_vacate_f else 0.0

@@ -744,10 +744,21 @@ static void async_read_kchunk_union_worker(
 
     // Decide independent vs collective strictly from rank-invariant replicated
     // dims (never per-rank file_counts[k][d]) so every rank always enters the
-    // exact same HDF5/MPI-IO transfer mode.
+    // exact same HDF5/MPI-IO transfer mode.  When collective metadata ops are
+    // enabled on a chunked dataset, force collective data xfer (dxpl_coll) so
+    // B-tree chunk metadata reads never deadlock inside an independent H5Dread.
     bool independent = (kchunk_axis + 1 < N_file);
     for (int d = kchunk_axis + 1; d < N_file && independent; ++d) {
         if (sharded_dim[d] || per_rank_max_shape[d] != extent[d]) {
+            independent = false;
+        }
+    }
+    if (independent && ctx->coll_metadata) {
+        hid_t dcpl = H5Dget_create_plist(ds_id);
+        if (dcpl >= 0) {
+            if (H5Pget_layout(dcpl) == H5D_CHUNKED) independent = false;
+            H5Pclose(dcpl);
+        } else {
             independent = false;
         }
     }

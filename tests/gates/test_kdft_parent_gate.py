@@ -158,7 +158,7 @@ def gate_cases(mesh):
                 a = jax.jit(lambda F, s: f_k(F, s, size))(Fc, jnp.int32(st))
                 b = jax.jit(lambda F, s: f_x(F, s, size))(Fc, jnp.int32(st))
                 out[f"{tag} slab start {st} size {size}"] = _rel(a, b)
-    for nb, nc, gate in ((64, 64, "kdft-plane-split"), (41, 10, "kdft-plane-split"), (80, 80, "kdft-plane-residency")):
+    for nb, nc, gate in ((64, 64, "kdft-plane-residency"), (41, 10, "kdft-plane-split"), (80, 80, "kdft-plane-residency")):
         why = F_.kdft_plane_fft_refusal(nb, nc, nb)
         out[f"mode10 refusal ({nb},{nc}) -> GATE {gate}"] = 0.0 if f"GATE {gate}" in why else float("inf")
     return out

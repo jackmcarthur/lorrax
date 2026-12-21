@@ -57,11 +57,15 @@ wheel pair. The system dependencies below are supplied by the site.
 - **cuSOLVERMp and cuBLASMp.** Stage scripts live under `src/ffi/cpp/stage/`:
   `cusolvermp_stage_pypi.sh` (the standalone PyPI wheel pair) and
   `cusolvermp_stage_cublasmp_redist.sh` (the cuBLASMp redistributable).
-  Every version exports the same SONAME, `libcusolverMp.so.0`, so the stage
-  a leg is built against must be the stage its runs load. Supported versions ≥ 0.9.1
-  communicate through NCCL, ship no `cal.h`, and need
-  `-DLORRAX_FFI_HAVE_CAL=OFF`. Context creation refuses older releases
-  before grid or workspace creation
+  When `CUDA_TOOLKIT_ROOT` is unset and a `cuda13` or `cuda12` venv is active,
+  CMake auto-probes `site-packages/nvidia/` (unified `cu13` and split CUDA 12
+  wheels) directly without hand-symlinked staging directories. Every version
+  exports the same SONAME, `libcusolverMp.so.0`, so the stage a leg is built
+  against must be the stage its runs load. Supported versions ≥ 0.9.1
+  communicate through NCCL, ship no `cal.h`, and build with the default
+  `LORRAX_FFI_HAVE_CAL=OFF` (pass `-DLORRAX_FFI_HAVE_CAL=ON` only for legacy
+  ≤ 0.6.x CAL builds). Context creation refuses older releases before grid or
+  workspace creation
   ([the communication path](../architecture/ffi_layout.md#4-the-cusolvermp-version-picks-the-communication-path)).
 - **Parallel HDF5.** Point CMake at it with `-DHDF5_ROOT=<prefix>` (or
   `$HDF5_ROOT` / `$HDF5_DIR`); CMake refuses an HDF5 without
@@ -87,8 +91,30 @@ wheel pair. The system dependencies below are supplied by the site.
 | Perlmutter runtime-image install & shared module | both | `config/perlmutter/install_deps.sh` (and `config/perlmutter/module/install_image_module.sh`; [publishing a module](perlmutter.md#publish)) |
 | Frontier | host / ROCm | `config/frontier/build_ffi_host.sh`, `config/frontier/build_ffi_rocm.sh` ([Frontier](frontier.md#build)) |
 | Frontera | host | `config/frontera/build_ffi_host.sh` |
-| a workstation, laptop or rented GPU box with only a driver | both | `config/local/build_ffi.sh`, `config/local/build_ffi_host.sh` (`config/local/README.md`) |
-| anywhere else | host | `bash src/ffi/cpp/build_host.sh`, or CMake directly (below) |
+| a workstation, laptop or rented GPU box with only a driver | both | `config/local/build_ffi.sh [--mpi off]`, `config/local/build_ffi_host.sh [--mpi off]` (`config/local/README.md`) |
+| anywhere else (portable CLI) | host / CUDA / ROCm | `scripts/build_ffi.sh --leg host\|cuda\|rocm [--mpi on\|off] [--elpa on\|off] [--jobs N] [--clean]` |
+| legacy generic host wrapper | host | `bash src/ffi/cpp/build_host.sh`, or CMake directly (below) |
+
+### Portable builder (`scripts/build_ffi.sh`)
+
+For workstations, generic Linux/ROCm clusters, or single-node `P = 1` builds,
+`scripts/build_ffi.sh` auto-detects the active `$VIRTUAL_ENV` (or `.venv` /
+`python3`), writes into the canonical path `ffi_loader.py` searches
+(`src/ffi/cpp/build/`, `build_host/`, or `build_rocm/`), records the closure
+JSON, and runs `scripts/verify_ffi_build.sh`:
+
+```bash
+# Single-node P=1 workstation build (no MPI, parallel HDF5, cuSOLVERMp, ScaLAPACK, or ELPA)
+scripts/build_ffi.sh --leg host --mpi off
+scripts/build_ffi.sh --leg cuda --mpi off
+
+# Generic ROCm machine (e.g. MI300X workstation/cluster) without custom ELPA
+scripts/build_ffi.sh --leg rocm --elpa off           # multi-rank with PHDF5, no ELPA
+scripts/build_ffi.sh --leg rocm --mpi off            # single-node P=1 ROCm (no MPI/PHDF5/ELPA)
+
+# Full multi-rank host leg (auto-detects MKL or Debian/Ubuntu libscalapack-openmpi + OpenBLAS)
+scripts/build_ffi.sh --leg host --mpi on --clean
+```
 
 The generic `src/ffi/cpp/build_host.sh` hands over to the site recipe on
 Perlmutter and Frontera; `LORRAX_FFI_GENERIC_BUILD=1` builds generically
@@ -97,19 +123,34 @@ instead.
 ### With CMake directly
 
 `LORRAX_FFI_PLATFORM` selects the leg; unset, CMake stops with an error
-naming both.
+naming all three (`cuda`, `host`, `rocm`). Key portable options:
+
+- `-DLORRAX_FFI_MPI=OFF` (default `ON`): true single-node `P = 1` mode across
+  all three legs — skips MPI, `phdf5/`, `cusolvermp/`, `scalapack/`, and
+  `elpa/`, building only single-node targets (`active_gemm`, `active_subspace`,
+  `lg_project`, `cufft`/`kdft`, `cublas`/`rocsolver`, `fftw`/`cblas`).
+- `-DLORRAX_ROCM_HAVE_ELPA=OFF` (default `ON`): skip `elpa/eigh_ffi.cc` on the
+  ROCm leg for ELPA-less bring-up on generic AMD GPUs.
+- `-DLORRAX_FFI_HAVE_CAL=OFF` (default `OFF`): cuSOLVERMp ≥ 0.9.1 is NCCL-only;
+  pass `-DLORRAX_FFI_HAVE_CAL=ON` only for legacy ≤ 0.6.x CAL builds.
+- **Pip CUDA 12 / 13 wheel auto-discovery:** when `CUDA_TOOLKIT_ROOT` /
+  `CUDAToolkit_ROOT` is unset and an active venv has `uv sync --extra cuda13`
+  or `--extra cuda12`, CMake auto-probes `site-packages/nvidia/cu13` and the
+  split CUDA 12 wheel packages (`cuda_runtime`, `cublas`, `cufft`, `cusolver`,
+  `nccl`, `nvrtc`) directly.
+- **Host netlib ScaLAPACK & OpenBLAS fallbacks:** when MKL and Cray LibSci are
+  absent, the host leg falls back via `find_library` to standard system
+  `libscalapack-openmpi` / `libscalapack-mpich` / `libscalapack`,
+  `libopenblas`, and `libfftw3`.
 
 ```bash
-cmake -S src/ffi/cpp -B build_cuda \
+cmake -S src/ffi/cpp -B src/ffi/cpp/build \
     -DLORRAX_FFI_PLATFORM=cuda \
-    -DCUSOLVERMP_INCLUDE_DIR=<dir with cusolverMp.h> \
-    -DCUSOLVERMP_LIB_DIR=<dir with libcusolverMp.so> \
-    -DLORRAX_FFI_HAVE_CAL=OFF \
     -DHDF5_ROOT=<parallel HDF5 prefix> \
     -DLORRAX_MPI_INCLUDE_DIR=<dir with mpi.h> \
     -DLORRAX_MPICH_LIB_DIR=<dir with libmpi>
-cmake --build build_cuda -j
-scripts/verify_ffi_build.sh --leg cuda build_cuda/liblorrax_ffi.so
+cmake --build src/ffi/cpp/build -j
+scripts/verify_ffi_build.sh --leg cuda src/ffi/cpp/build/liblorrax_ffi.so
 ```
 
 The host leg is the same command with `-DLORRAX_FFI_PLATFORM=host` and no
@@ -432,13 +473,13 @@ so `diff` between them shows only values.
 | lever | what it selects | the trap |
 |---|---|---|
 | `LORRAX_FFI_EXPECT_BACKENDS` | what the build must contain | omitted, it is the full set, so a silent reduction fails |
-| the BLAS/ScaLAPACK link line | ScaLAPACK + C-BLACS | CMake's probe expects an MKL layout; elsewhere pass `-DLORRAX_SCALAPACK_LIBRARIES` as a whole link line |
+| the BLAS/ScaLAPACK link line | ScaLAPACK + C-BLACS | CMake probes MKL first and falls back to netlib `libscalapack-openmpi` / `libopenblas`; on Cray LibSci or custom stacks pass `-DLORRAX_SCALAPACK_LIBRARIES` as a whole link line |
 | the BLAS module | which BLAS links | left loaded, the compiler wrapper injects a second flavour (GATE 2) |
 | the FFTW module | where the FFT engine lives | it must reach CMake as a `dlopen` hint only; on the link line it becomes `DT_NEEDED` (GATE 5) |
 | the HDF5 module (`LORRAX_PM_HDF5` on Cray) | the SOVERSION the host leg links | this, not the stage variable, sets the link |
 | the parallel-HDF5 stage (`LORRAX_FFI_PHDF5_DIR`) | the SOVERSION the runtime provides | it feeds only GATE 7's comparison; set it and the HDF5 module to the same version |
 | the MPI module | which MPI both legs link | both legs must name the same `libmpi` (GATE 1, GATE 10) |
 | the XLA FFI headers | the jaxlib ABI compiled against | take them from the JAX that will load the library |
-| the cuSOLVERMp stage (CUDA leg) | the communication path and correctness | every stage exports the same SONAME; use ≥ 0.9.1 with `-DLORRAX_FFI_HAVE_CAL=OFF` |
+| the cuSOLVERMp stage (CUDA leg) | the communication path and correctness | every stage exports the same SONAME; use ≥ 0.9.1 (`LORRAX_FFI_HAVE_CAL` defaults to `OFF`) |
 | the MPI include/lib dirs (CUDA leg) | which MPI the library requests | unset, CMake falls back to HPC-X OpenMPI and requests `libmpi.so.40` |
 | `CMAKE_CUDA_ARCHITECTURES` (CUDA leg) | the SASS/PTX of the nvcc translation units | NVRTC kernels compile for the device at run time regardless |

@@ -1580,6 +1580,54 @@ class Plan:
         """True when the resolved backend is the native JAX path."""
         return self.backend == NATIVE
 
+    @property
+    def supports_donated_first(self) -> bool:
+        """True when first-phase in-place donation is supported by this plan's provider (cuSOLVERMp only, never ELPA)."""
+        return self.backend == "cusolvermp"
+
+    @property
+    def supports_chunk_room(self) -> bool:
+        """True when this plan accepts dynamic runtime chunk-room hints (:meth:`chunk_room`)."""
+        return self.op == "solve_lu" and self.backend == "cusolvermp"
+
+    @property
+    def supports_donated_lu(self) -> bool:
+        """True when the native donated row-major LU kernel is compiled and active for this plan."""
+        if self.op != "solve_lu" or self.backend != "cusolvermp":
+            return False
+        from distrib_la.loader import has_target
+        return bool(has_target("lorrax_cusolvermp_batched_solve_lu_rm_donated", "CUDA"))
+
+    @property
+    def uses_provider_context(self) -> bool:
+        """True when this plan's resolved backend is a vendor distributed provider."""
+        from distrib_la.resolve import VENDOR_DISTRIBUTED_BACKENDS
+        return self.backend in VENDOR_DISTRIBUTED_BACKENDS
+
+    def external_lu_workspace(
+        self,
+        n: int,
+        dtype,
+        *,
+        nrhs: int | None = None,
+        cap: int | None = None,
+        room: int | None = None,
+    ) -> int:
+        """Per-rank external LU workspace bytes for this plan (0 when no external workspace applies)."""
+        if self.op != "solve_lu":
+            return 0
+        eff_room = self.budget_bytes if room is None else room
+        if self.backend == "cusolvermp":
+            from distrib_la.workspace import lu_workspace_bytes, lu_workspace_query
+            if cap is not None:
+                rhs_n = int(n) if nrhs is None else int(nrhs)
+                return int(lu_workspace_query(self.mesh, int(n), rhs_n, dtype, int(cap), eff_room))
+            return int(lu_workspace_bytes(self.mesh, int(n), dtype, eff_room))
+        if self.backend == ONE_DEVICE:
+            from distrib_la.workspace import local_lu_workspace
+            return int(local_lu_workspace(self.mesh, int(n), dtype))
+        return 0
+
     def require_capacity(self, what: str) -> None:
         """Refuse by name when ``what`` needs the whole-mesh eigh and this plan has none.
 
@@ -1978,14 +2026,20 @@ class Plan:
             if dt in (np.dtype("float64"), np.dtype("complex128")):
                 side, _ = _elpa.eigh_layout(n, px, dt)
                 omp_threads = (
-                    int(_elpa._AGREED_ELPA_THREADS)
-                    if _elpa._AGREED_ELPA_THREADS is not None
-                    else int(_elpa._local_elpa_threads())
+                    1 if not _elpa._elpa_uses_openmp()
+                    else (
+                        int(_elpa._AGREED_ELPA_THREADS)
+                        if _elpa._AGREED_ELPA_THREADS is not None
+                        else int(_elpa._local_elpa_threads())
+                    )
                 )
                 vendor = int(
                     _elpa.pool_bytes(side, px, dt)
                     + _elpa.rocblas_bytes(side, px, dt, threads=omp_threads)
                 )
+        elif self.backend == "scalapack" and ranks > 1 and n % px == 0 and n % py == 0:
+            # ScaLAPACK pzheevd_/pdsyevd_ host workspace (lwork+lrwork+liwork + eigenvector staging).
+            vendor = int(3.5 * tile)
         return compiled + vendor
 
     def mesh_bytes(self, op, nb, n, dtype, phase="all") -> int | None:
@@ -2871,11 +2925,45 @@ def _size_routed_library(
     return True
 
 
+def _cpu_absent_fallback_allowed(
+    op: str, mesh_xy: Mesh, exc: Exception, *, backend: str = "distributed",
+) -> bool:
+    """True ONLY on CPU meshes when ``backend='distributed'`` fails because host FFI is
+    absent (``LibraryNotBuilt``) or emulated (``ndev != nproc``).
+
+    Never allows fallback on CUDA/ROCm, never demotes explicit vendor backends
+    (e.g. ``backend='scalapack'``), and never masks a broken built ``.so``
+    (``LibraryUnusable`` / ``AbiMismatch`` / missing symbol / unrecognized ``RuntimeError``).
+    """
+    if str(backend).strip().lower() != "distributed":
+        return False
+    from distrib_la import loader, resolve as _res
+    if not _res.mesh_is_cpu(mesh_xy):
+        return False
+    if NATIVE2D not in _res.BACKEND_CHOICES.get(op, ()):
+        return False
+    if isinstance(exc, loader.LibraryUnusable):
+        return False
+    if isinstance(exc, loader.LibraryNotBuilt):
+        return True
+    if isinstance(exc, ValueError):
+        ndev = int(mesh_xy.devices.size)
+        nproc = _res._process_count()
+        return ndev != nproc and "ONE JAX process per mesh device" in str(exc)
+    if isinstance(exc, RuntimeError):
+        msg = str(exc)
+        if any(tok in msg for tok in ("LibraryUnusable", "AbiMismatch", "NativeAbiMismatch", "does not export")):
+            return False
+        return "LibraryNotBuilt" in msg
+    return False
+
+
 def plan(op: str, mesh_xy: Mesh, *, backend: str = "auto",
          n: int | None = None,
          batched_route: str | None = None,
          budget_bytes: int | RoomExhausted | None = None,
-         price_only: bool = False) -> Plan:
+         price_only: bool = False,
+         cpu_absent_fallback: bool = False) -> Plan:
     """Resolve ``op`` on ``mesh_xy`` ONCE and return the callable plan.
 
     Every guard (vocabulary, platform, known-broken combinations,
@@ -2956,7 +3044,21 @@ def plan(op: str, mesh_xy: Mesh, *, backend: str = "auto",
     else:
         # A room caps the size route of ``distributed`` as well (guard 1b): one
         # whole matrix per rank must fit it, or the leg's library runs.
-        resolved = resolve_backend(op, backend, mesh_xy, n=n, room=budget_bytes)
+        from distrib_la import loader as _dla_loader
+        try:
+            resolved = resolve_backend(op, backend, mesh_xy, n=n, room=budget_bytes)
+        except (RuntimeError, ValueError, _dla_loader.LibraryNotBuilt) as exc:
+            if not (cpu_absent_fallback and _cpu_absent_fallback_allowed(op, mesh_xy, exc, backend=backend)):
+                raise
+            from lxkit import announce_once
+            px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+            resolved = resolve_backend(op, NATIVE2D, mesh_xy, n=n, room=budget_bytes)
+            announce_once(
+                ("distrib_la.plan", "cpu_absent_fallback", op, px, py),
+                f"  [distrib_la.plan] {op} backend {backend!r} on CPU {px}x{py} mesh: "
+                f"host FFI library absent or emulated multi-device mesh — falling back to {NATIVE2D!r}.",
+                scope="rank0",
+            )
     from lxkit import memory as _lx_memory
     if (route_defaulted and batched_route == ROUTE_BATCH_RESHARD
             and ((op == "solve_lu" and resolved == NATIVE2D)

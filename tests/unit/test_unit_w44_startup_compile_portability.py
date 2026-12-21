@@ -197,12 +197,20 @@ def test_w44_sharded_ahead_writer_election_and_clean_divergence_check():
     for occ in range(6):
         req_sync = jcc._CompileRequest(object(), "m", occ, is_ahead=False)
         assert jcc._shared_kv_writer_rank(req_sync, st) == 0
-    # compile_ahead requests shard round-robin across Node-0 local ranks.
+    # compile_ahead requests shard round-robin across Node-0 local ranks (capped at SHARDED_AHEAD_WRITERS_MAX=4).
     owners = [
         jcc._shared_kv_writer_rank(jcc._CompileRequest(object(), "m", occ, is_ahead=True), st)
         for occ in range(8)
     ]
     assert owners == [0, 1, 2, 3, 0, 1, 2, 3]
+
+    # Frontier 8-GCD Node 0 caps active sharded writers to SHARDED_AHEAD_WRITERS_MAX (4).
+    st_8 = SimpleNamespace(sharded_ahead_writers=True, node0_ranks=(0, 1, 2, 3, 4, 5, 6, 7))
+    owners_8 = [
+        jcc._shared_kv_writer_rank(jcc._CompileRequest(object(), "m", occ, is_ahead=True), st_8)
+        for occ in range(8)
+    ]
+    assert owners_8 == [0, 1, 2, 3, 0, 1, 2, 3]
 
     # When sharded_ahead_writers is False, everything stays on rank 0.
     st_off = SimpleNamespace(sharded_ahead_writers=False, node0_ranks=(0, 1, 2, 3))
@@ -455,14 +463,16 @@ def test_w44_rocm_env_node_local_shim_and_optional_nvme_tensile(tmp_path):
         assert Path(os.readlink(Path(ld0) / "libhsa-runtime64.so")) == fake_hsa
         assert kv["TENSILE"] == "UNSET"
 
-        # (b) With writable BBPATH (simulating /mnt/bb/$USER): stages BOTH rocr-hmem & Tensile!
+        # (b) With writable BBPATH (simulating /mnt/bb/$USER): stages BOTH rocr-hmem & Tensile
+        #     and exports LORRAX_TENSILE_STAGE=<dst>=<src> for remote nodes!
         bb_dir = tmp_path / "nvme_bb"
         bb_dir.mkdir()
         out_bb = subprocess.check_output(
             [
                 "bash", "-euo", "pipefail", "-c",
                 f'source "{rocm_env}" && '
-                'printf "LD=%s\\nSHIM=%s\\nTENSILE=%s\\n" "$LD_LIBRARY_PATH" "$LORRAX_ROCR_SHIM" "${ROCBLAS_TENSILE_LIBPATH:-UNSET}"',
+                'printf "LD=%s\\nSHIM=%s\\nTENSILE=%s\\nSTAGE=%s\\n" '
+                '"$LD_LIBRARY_PATH" "$LORRAX_ROCR_SHIM" "${ROCBLAS_TENSILE_LIBPATH:-UNSET}" "${LORRAX_TENSILE_STAGE:-UNSET}"',
             ],
             env={**base_env, "BBPATH": str(bb_dir)},
             text=True,
@@ -472,8 +482,25 @@ def test_w44_rocm_env_node_local_shim_and_optional_nvme_tensile(tmp_path):
         assert ld0_bb.startswith(str(bb_dir / "lorrax" / "rocr-hmem") + os.sep)
         assert kv_bb["SHIM"] == f"{ld0_bb}/libhsa-runtime64.so={fake_hsa}"
         assert kv_bb["TENSILE"].startswith(str(bb_dir / "lorrax" / "tensile") + os.sep)
+        assert kv_bb["STAGE"] == f"{kv_bb['TENSILE']}={tensile_src}"
         assert (Path(kv_bb["TENSILE"]) / ".ready").is_file()
         assert (Path(kv_bb["TENSILE"]) / "TensileLibrary_lazy_gfx90a.dat").read_bytes() == b"DAT"
+
+        # (c) LORRAX_DISABLE_NVME=1 skips NVMe completely (uses /tmp for rocr-hmem and skips Tensile staging).
+        out_no_nvme = subprocess.check_output(
+            [
+                "bash", "-euo", "pipefail", "-c",
+                f'source "{rocm_env}" && '
+                'printf "LD=%s\\nTENSILE=%s\\nSTAGE=%s\\n" '
+                '"$LD_LIBRARY_PATH" "${ROCBLAS_TENSILE_LIBPATH:-UNSET}" "${LORRAX_TENSILE_STAGE:-UNSET}"',
+            ],
+            env={**base_env, "BBPATH": str(bb_dir), "LORRAX_DISABLE_NVME": "1"},
+            text=True,
+        ).splitlines()
+        kv_no_nvme = dict(line.split("=", 1) for line in out_no_nvme)
+        assert kv_no_nvme["LD"].split(":")[0].startswith(f"/tmp/lorrax-{test_user}/rocr-hmem/")
+        assert kv_no_nvme["TENSILE"] == "UNSET"
+        assert kv_no_nvme["STAGE"] == "UNSET"
     finally:
         shutil.rmtree(f"/tmp/lorrax-{test_user}", ignore_errors=True)
 
@@ -497,6 +524,98 @@ def test_w44_launch_env_materializes_rocr_shim_and_guards_missing_tensile(tmp_pa
     assert link.is_symlink() and os.readlink(link) == str(target)
     assert "ROCBLAS_TENSILE_LIBPATH" not in fake_env
     assert fake_env["MPICH_GPU_SUPPORT_ENABLED"] == "0"
+
+    # LORRAX_TENSILE_STAGE materializes remote-node Tensile dir + .ready under flock,
+    # and respects LORRAX_DISABLE_NVME=1.
+    src_dir = tmp_path / "tensile_src"
+    src_dir.mkdir()
+    (src_dir / "TensileLibrary_lazy_gfx90a.dat").write_bytes(b"GFX90A")
+    dst_dir = tmp_path / "remote_nvme" / "lorrax" / "tensile" / "deadbeef"
+    stage_env = {
+        "LORRAX_TENSILE_STAGE": f"{dst_dir}={src_dir}",
+        "LMOD_SYSTEM_NAME": "frontier",
+    }
+    monkeypatch.setattr(launch_env.os, "environ", stage_env)
+    res_stage = launch_env.prepare_launch_environment(bind_gpu=False, tune_threads=False, has_kfd=True, has_nvidiactl=False)
+    assert res_stage["tensile_stage_applied"] is True
+    assert (dst_dir / ".ready").is_file()
+    assert (dst_dir / "TensileLibrary_lazy_gfx90a.dat").read_bytes() == b"GFX90A"
+    assert stage_env["ROCBLAS_TENSILE_LIBPATH"] == str(dst_dir)
+
+    # With LORRAX_DISABLE_NVME=1, staging is refused and managed /lorrax/tensile/ path is unset.
+    dst_disabled = tmp_path / "disabled_nvme" / "lorrax" / "tensile" / "cafebabe"
+    dis_env = {
+        "LORRAX_DISABLE_NVME": "1",
+        "LORRAX_TENSILE_STAGE": f"{dst_disabled}={src_dir}",
+        "ROCBLAS_TENSILE_LIBPATH": str(dst_dir),
+        "LMOD_SYSTEM_NAME": "frontier",
+    }
+    monkeypatch.setattr(launch_env.os, "environ", dis_env)
+    res_dis = launch_env.prepare_launch_environment(bind_gpu=False, tune_threads=False, has_kfd=True, has_nvidiactl=False)
+    assert res_dis["tensile_stage_applied"] is False
+    assert not dst_disabled.exists()
+    assert "ROCBLAS_TENSILE_LIBPATH" not in dis_env
+
+
+def test_w45_select_gpu_per_node_tensile_stage_and_disable_nvme(tmp_path):
+    """select_gpu.sh materializes LORRAX_TENSILE_STAGE under flock before exec and unsets on failure/disable."""
+    select_gpu = _REPO / "src" / "ffi" / "cpp" / "select_gpu.sh"
+    src_dir = tmp_path / "tensile_src"
+    src_dir.mkdir()
+    (src_dir / "TensileLibrary_lazy_gfx90a.dat").write_bytes(b"STAGE_OK")
+    dst_dir = tmp_path / "node2_nvme" / "lorrax" / "tensile" / "11223344"
+
+    env_base = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "OMP_NUM_THREADS": "1",
+        "SLURM_LOCALID": "0",
+        "ROCR_VISIBLE_DEVICES": "0",
+    }
+    out = subprocess.check_output(
+        [
+            "bash", str(select_gpu), "bash", "-c",
+            'printf "%s" "${ROCBLAS_TENSILE_LIBPATH:-UNSET}"',
+        ],
+        env={**env_base, "LORRAX_TENSILE_STAGE": f"{dst_dir}={src_dir}"},
+        text=True,
+    ).strip()
+    assert out == str(dst_dir)
+    assert (dst_dir / ".ready").is_file()
+    assert (dst_dir / "TensileLibrary_lazy_gfx90a.dat").read_bytes() == b"STAGE_OK"
+
+    # Missing source -> staging fails cleanly and unsets ROCBLAS_TENSILE_LIBPATH.
+    dst_missing = tmp_path / "node3_nvme" / "lorrax" / "tensile" / "99999999"
+    out_fail = subprocess.check_output(
+        [
+            "bash", str(select_gpu), "bash", "-c",
+            'printf "%s" "${ROCBLAS_TENSILE_LIBPATH:-UNSET}"',
+        ],
+        env={
+            **env_base,
+            "LORRAX_TENSILE_STAGE": f"{dst_missing}={tmp_path / 'does_not_exist'}",
+            "ROCBLAS_TENSILE_LIBPATH": str(dst_missing),
+        },
+        text=True,
+    ).strip()
+    assert out_fail == "UNSET"
+
+    # LORRAX_DISABLE_NVME=1 skips staging and unsets managed /lorrax/tensile/ path.
+    dst_off = tmp_path / "node4_nvme" / "lorrax" / "tensile" / "aaaaaaaa"
+    out_off = subprocess.check_output(
+        [
+            "bash", str(select_gpu), "bash", "-c",
+            'printf "%s" "${ROCBLAS_TENSILE_LIBPATH:-UNSET}"',
+        ],
+        env={
+            **env_base,
+            "LORRAX_DISABLE_NVME": "1",
+            "LORRAX_TENSILE_STAGE": f"{dst_off}={src_dir}",
+            "ROCBLAS_TENSILE_LIBPATH": str(dst_dir),
+        },
+        text=True,
+    ).strip()
+    assert out_off == "UNSET"
+    assert not dst_off.exists()
 
 
 # ---------------------------------------------------------------------------

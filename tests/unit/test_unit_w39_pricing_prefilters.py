@@ -251,7 +251,7 @@ def test_site3_coulomb_local_floor_and_selection_and_ahead_guards(monkeypatch):
     # Case B: checked local sqrt_v with CUDA ROUTE_BATCH_RESHARD eigh_plan
     cuda_mesh = _fake_mesh(2, 2, platform="gpu")
     monkeypatch.setattr(distrib_la, "mesh_platform", lambda m: "CUDA" if m is cuda_mesh else "CPU")
-    monkeypatch.setattr(distrib_la, "local_eigh_workspace", lambda m, lb, side, dt, batched=False: 777 * int(lb))
+    monkeypatch.setattr(distrib_la, "local_eigh_workspace", lambda m, lb, side, dt, batched=False: 777 * int(lb) if m is cuda_mesh else 0)
     checked_batch = SimpleNamespace(
         dense_layout="local",
         eigh_plan=SimpleNamespace(backend="off", batched_route=distrib_la.ROUTE_BATCH_RESHARD),
@@ -620,7 +620,7 @@ def test_site6c_bse_w_ladder_dyson_close_tile_prefilter(mesh_2x2, monkeypatch):
     face_b = (n * n * item) // 4
 
     monkeypatch.setattr(distrib_la, "mesh_platform", lambda m: "CUDA" if m is cuda_mesh else "CPU")
-    monkeypatch.setattr(distrib_la, "local_lu_workspace", lambda m, side, dt: 5555)
+    monkeypatch.setattr(distrib_la, "local_lu_workspace", lambda m, side, dt: 5555 if m is cuda_mesh else 0)
 
     assert wl._dyson_close_local_floor_bytes(mesh, n, np.complex128, slope_mode="none") == (
         face_b + 2 * n * n * item
@@ -643,6 +643,9 @@ def test_site6c_bse_w_ladder_dyson_close_tile_prefilter(mesh_2x2, monkeypatch):
 
         def decision(self, *_a):
             return self.backend
+
+        def external_lu_workspace(self, n, dtype, *, nrhs=None, cap=None, room=None):
+            return 0
 
     monkeypatch.setattr(wl, "_DYSON_CACHE", {})
     monkeypatch.setattr("common.gpu_utils.device_budget_bytes", lambda: 1 << 30)

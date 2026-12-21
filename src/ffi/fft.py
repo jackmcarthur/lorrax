@@ -37,6 +37,12 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, PartitionSpec as P
 
+from ffi.common.families import (
+    active_gemm_route_label,
+    is_kconv_demotion_key,
+    kconv_route_label,
+)
+
 # ``common.fft_helpers`` is imported inside the
 # function bodies that use them: importing any ``common`` submodule runs
 # ``common/__init__.py``, which imports ``common.fft_helpers``, which imports
@@ -57,6 +63,10 @@ __all__ = [
     "kconv_plane_supports_in_kernel_qsel", "kconv_plane_supports_equal_windows",
     "kconv_parent_supports_equal_windows",
     "kdft_kbox_m7_scratch_bytes", "kdft_kbox_wparent_scratch_bytes", "has_fused_w_parent",
+    "chi_kconv_scratch_bytes", "sigma_kconv_scratch_bytes", "sigma_kconv_stores_rows_in_kernel",
+    "kconv_route_label", "active_gemm_route_label", "is_kconv_demotion_key",
+    "kconv_demotions", "stage_rtc_headers", "supports_zeta_prewarm", "kconv_outer_dial_key",
+    "fourier_plan_supports_fused_pair", "fourier_plan_pre_phase_before_gemm",
     "make_fused_conv_kpair", "make_fused_conv_kparent", "make_fused_conv_kplane",
     "KCONV_PLANE_TARGET",
     "KConvStored", "make_kconv_klead", "make_kconv_klead_unfold", "KCONV_KLEAD_UNFOLD_TARGET",
@@ -184,6 +194,11 @@ def _kdft_outer_enabled() -> bool:
 def _kdft_outer_all() -> bool:
     """Backward-compatible helper: True unless ``LORRAX_KDFT_OUTER`` is explicitly disabled."""
     return _kdft_outer_enabled()
+
+
+def kconv_outer_dial_key() -> str:
+    """Canonical cache-key string for the outer k-convolution runtime dial."""
+    return os.environ.get("LORRAX_KDFT_OUTER", "measured").strip().lower() or "measured"
 
 def ffi_fft_scale(kind: str, norm: str | None, nk: int) -> float:
     """Total scale matching jnp.fft's norm conventions exactly:
@@ -365,6 +380,31 @@ def stage_nvrtc_headers() -> str:
         except OSError:
             pass
     return base
+
+
+def stage_rtc_headers(mesh: Mesh | None = None) -> str:
+    """Stage platform RTC headers to node-local storage when required (no-op off CUDA)."""
+    if mesh is not None:
+        from ffi.gate import mesh_ffi_platform
+        if mesh_ffi_platform(mesh) != "CUDA":
+            return ""
+    return stage_nvrtc_headers()
+
+
+def kconv_demotions() -> dict[str, str]:
+    """Active k-convolution runtime demotions (family -> reason)."""
+    out: dict[str, str] = {}
+    if _MATHDX_DOWN:
+        out["kconv"] = f"nvidia-mathdx -> XLA: {_MATHDX_DOWN[0]}"
+    if _KDFT_DOWN:
+        key = "kconv(kdft)" if "kconv" in out else "kconv"
+        out[key] = f"kdft -> XLA: {_KDFT_DOWN[0]}"
+    return out
+
+
+def supports_zeta_prewarm(mesh: Mesh) -> bool:
+    """True when the zeta k-convolution path benefits from ahead-of-time RTC prewarm."""
+    return kconv_backend(mesh) == "mathdx"
 
 
 def _nvrtc_stage_key(src: str, cinc: str) -> str:
@@ -1001,35 +1041,94 @@ def rocm_kbox_wparent_target(mesh: Mesh, kgrid, ns: int, wa: int = 1, wb: int = 
                         fallback="XLA / split unfold + kdft, not fused W-parent", probe=True, stacklevel=3)
 
 
-def has_fused_w_parent(mesh: Mesh, kgrid, ns: int) -> bool:
+def has_fused_w_parent(
+    mesh: Mesh | None,
+    kgrid,
+    ns: int,
+    *,
+    platform: str | None = None,
+    backend: str | None = None,
+) -> bool:
     """Platform-neutral capability query: True when scalar Mode-7 fused W-parent runs natively.
 
-    True on CUDA ``mathdx`` or on ROCm when ``rocm_kbox_wparent_target(mesh, kgrid, ns, 1, 1)``
-    is available; False on CPU, inside ``xla_reference()``, or when LDS residency refuses.
+    When ``platform`` is provided, evaluates analytically with zero JAX/driver/FFI probing.
+    Otherwise evaluates live against ``mesh`` (respecting ``backend`` override, ``xla_reference()``,
+    and lightweight mock meshes without ``.devices``).
     """
+    if platform is not None:
+        from lxkit import normalize_platform
+        plat = normalize_platform(platform)
+        if plat == "CUDA":
+            return True
+        if plat == "ROCM":
+            return kdft_kbox_wparent_refusal(kgrid, ns, 1, 1) == ""
+        return False
     if _XLA_REFERENCE:
         return False
+    if backend == "mathdx":
+        return True
     if mesh is not None and hasattr(mesh, "devices"):
-        if kconv_backend(mesh, kgrid) == "mathdx":
+        if backend is None and kconv_backend(mesh, kgrid) == "mathdx":
             return True
         _ensure_kdft_probed(mesh)
         return rocm_kbox_wparent_target(mesh, kgrid, ns, 1, 1) is not None
     # Lightweight mock/analytical meshes without .devices (e.g. SimpleNamespace in planner tests).
-    try:
-        if kconv_backend(mesh, kgrid) == "mathdx":
-            return True
-    except (AttributeError, IndexError, TypeError):
-        pass
+    if backend is None:
+        try:
+            if kconv_backend(mesh, kgrid) == "mathdx":
+                return True
+        except (AttributeError, IndexError, TypeError):
+            pass
     try:
         from distrib_la import mesh_platform
-        plat = str(mesh_platform(mesh)).upper()
-        if plat == "CUDA":
+        from lxkit import normalize_platform
+        plat = normalize_platform(mesh_platform(mesh))
+        if plat == "CUDA" and backend is None:
             return mathdx_refusal(kgrid) == ""
         if plat == "ROCM" and not _KDFT_DOWN:
             return kdft_kbox_wparent_refusal(kgrid, ns, 1, 1) == ""
     except Exception:  # noqa: BLE001
         pass
     return False
+
+
+def sigma_kconv_stores_rows_in_kernel(
+    kgrid,
+    ns: int,
+    *,
+    mesh: Mesh | None = None,
+    platform: str | None = None,
+    backend: str | None = None,
+    fused_w: bool = False,
+) -> bool:
+    """True when Sigma mode-7 stores parent rows inside the k-conv kernel rather than full-k."""
+    from lxkit import normalize_platform
+    if platform is not None:
+        plat = normalize_platform(platform)
+        if plat == "CUDA":
+            return True
+        if plat == "ROCM":
+            return (kdft_kbox_refusal(kgrid, ns) == "") and not bool(fused_w)
+        return False
+    eff_backend = backend
+    if eff_backend is None and mesh is not None:
+        try:
+            eff_backend = kconv_backend(mesh, kgrid)
+        except (AttributeError, IndexError, TypeError):
+            eff_backend = None
+    if eff_backend == "mathdx":
+        return True
+    rocm_kbox_ok = False
+    if mesh is not None and hasattr(mesh, "devices"):
+        rocm_kbox_ok = rocm_kbox_target(mesh, kgrid, "kconv_klead_unfold", ns) is not None
+    elif mesh is not None:
+        try:
+            from distrib_la import mesh_platform
+            if normalize_platform(mesh_platform(mesh)) == "ROCM" and not _KDFT_DOWN:
+                rocm_kbox_ok = kdft_kbox_refusal(kgrid, ns) == ""
+        except Exception:  # noqa: BLE001
+            rocm_kbox_ok = False
+    return bool(rocm_kbox_ok and not bool(fused_w))
 
 
 def kconv_plane_supports_in_kernel_qsel(mesh: Mesh, kgrid) -> bool:
@@ -4521,6 +4620,7 @@ def make_local_kconv_klead(mesh: Mesh, kgrid, *, norm: str | None = "ortho",
             if scale != 1.0:
                 out = out * jnp.asarray(scale, dtype=t.real.dtype)
             return out.astype(t.dtype)
+        _gamma.accepts_real_vr = True
         return _gamma
     if backend == "plan":
         _require_target(HOST_KCONV_KLEAD_TARGET, "cpu")
@@ -4532,15 +4632,16 @@ def make_local_kconv_klead(mesh: Mesh, kgrid, *, norm: str | None = "ortho",
         attrs = _kgrid_attrs(kg, scale=np.float64(scale), **build_attrs)
 
         def _native(t, v_r):
-            if backend != "mathdx":
-                _check_complex(t, v_r)
+            _check_complex(t, v_r)
             return jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(t.shape, t.dtype),
                                     input_output_aliases={0: 0})(t, v_r, **attrs)
+        _native.accepts_real_vr = False
         return _native
 
     def _xla(t, v_r):
         t_r = _kfft(t, kg, "ifftn", backend) * scale
         return _kfft(t_r * v_r[:, None, :, None, :], kg, "fftn", backend)
+    _xla.accepts_real_vr = True
     return _xla
 
 
@@ -4549,7 +4650,10 @@ def klead_outer_refusal(mesh: Mesh, kgrid, optin: int | None = None) -> str | No
     backend = kconv_backend(mesh, kgrid)
     kg = _check_kgrid(kgrid, backend)
     if backend != "mathdx":
-        return rocm_outer_refusal(mesh, kg, "kconv_klead_outer") or None
+        rocm_why = rocm_outer_refusal(mesh, kg, "kconv_klead_outer")
+        if rocm_why is None:
+            return f"the {backend} backend materializes T and U"
+        return rocm_why or None
     from ffi.common import ffi_loader
     ok, why = ffi_loader.probe_target(KCONV_KLEAD_OUTER_TARGET, "CUDA")
     if not ok:
@@ -4609,7 +4713,7 @@ def make_local_kconv_klead_outer(mesh: Mesh, kgrid, *, norm: str | None = "ortho
 
     def _xla(l, r, v_r, conj_r=False):
         vr = jnp.moveaxis(v_r, -1, 0)
-        if backend != "xla" and not jnp.iscomplexobj(vr):
+        if not getattr(apply, "accepts_real_vr", False) and not jnp.iscomplexobj(vr):
             vr = vr.astype(l.dtype)
         return apply(jnp.einsum("kaxK,kKby->kaxby", l, jnp.conj(r) if conj_r else r), vr)
     return _xla
@@ -4620,8 +4724,12 @@ def klead_outer_decode_refusal(mesh: Mesh, kgrid, n_c: int, optin: int | None = 
     why = klead_outer_refusal(mesh, kgrid, optin)
     if why is not None:
         return why
-    if kconv_backend(mesh, kgrid) != "mathdx":
-        return rocm_outer_refusal(mesh, _check_kgrid(kgrid, "xla"), "kconv_klead_outer_decode", int(n_c)) or None
+    backend = kconv_backend(mesh, kgrid)
+    if backend != "mathdx":
+        rocm_why = rocm_outer_refusal(mesh, _check_kgrid(kgrid, "xla"), "kconv_klead_outer_decode", int(n_c))
+        if rocm_why is None:
+            return f"the {backend} backend materializes T and U"
+        return rocm_why or None
     from ffi.common import ffi_loader
     ok, why = ffi_loader.probe_target(KCONV_KLEAD_OUTER_DECODE_TARGET, "CUDA")
     if not ok:
@@ -5425,6 +5533,156 @@ def klead_unfold_scratch_bytes(kgrid, ns: int, pairs: int, optin: int | None = N
     return max(1, min(int(pairs), (1 << 30) // per_pair)) * per_pair
 
 
+_ANALYTICAL_DEFAULT_OPTIN_SMEM = 166912
+
+
+def chi_kconv_scratch_bytes(
+    kgrid,
+    ns: int,
+    tile_bytes: int,
+    *,
+    mesh: Mesh | None = None,
+    platform: str | None = None,
+    backend: str | None = None,
+    optin: int | None = None,
+    pairs: int | None = None,
+    n_parent: int = 1,
+    q_store: bool | None = None,
+) -> int:
+    """Platform-neutral per-rank scratch bytes for mode-11 chi0 k-convolution.
+
+    Analytical mode (``platform`` provided): pure analytical calculation with zero
+    JAX, driver, or FFI probing.  Live mode (``mesh`` provided): respects
+    ``kconv_backend(mesh, kgrid)`` / ``backend`` override and lightweight mock meshes.
+    """
+    from lxkit import normalize_platform
+    tile_b = int(tile_bytes)
+    n_par = int(n_parent)
+    if platform is not None:
+        plat = normalize_platform(platform)
+        if plat == "CUDA":
+            eff_optin = _ANALYTICAL_DEFAULT_OPTIN_SMEM if optin is None else int(optin)
+            q_store_active = (int(ns) in (1, 2, 4)) if q_store is None else bool(q_store)
+            return int(chi_unfold_scratch_bytes(
+                kgrid, ns, tile_b, optin=eff_optin,
+                pairs=pairs, n_parent=n_par, q_store=q_store_active,
+            ))
+        if plat == "ROCM":
+            if kdft_kbox_chi_refusal(kgrid, ns) == "":
+                return int(kdft_kbox_chi_scratch_bytes(kgrid, ns, tile_b))
+            if kdft_refusal(kgrid) != "":
+                return int(chi_unfold_scratch_bytes(
+                    kgrid, ns, tile_b, optin=0,
+                    pairs=pairs, n_parent=n_par, q_store=False,
+                ))
+        return 0
+    eff_backend = backend
+    if eff_backend is None and mesh is not None:
+        try:
+            eff_backend = kconv_backend(mesh, kgrid)
+        except (AttributeError, IndexError, TypeError):
+            eff_backend = None
+    if eff_backend == "mathdx":
+        q_store_active = (int(ns) in (1, 2, 4)) if q_store is None else bool(q_store)
+        return int(chi_unfold_scratch_bytes(
+            kgrid, ns, tile_b, optin=optin,
+            pairs=pairs, n_parent=n_par, q_store=q_store_active,
+        ))
+    plat = None
+    if mesh is not None:
+        try:
+            from distrib_la import mesh_platform
+            plat = normalize_platform(mesh_platform(mesh))
+        except Exception:  # noqa: BLE001
+            plat = None
+    if eff_backend is None and plat == "CUDA":
+        q_store_active = (int(ns) in (1, 2, 4)) if q_store is None else bool(q_store)
+        return int(chi_unfold_scratch_bytes(
+            kgrid, ns, tile_b, optin=optin,
+            pairs=pairs, n_parent=n_par, q_store=q_store_active,
+        ))
+    if plat == "ROCM":
+        if not _KDFT_DOWN and kdft_kbox_chi_refusal(kgrid, ns) == "":
+            return int(kdft_kbox_chi_scratch_bytes(kgrid, ns, tile_b))
+        if _KDFT_DOWN or kdft_refusal(kgrid) != "":
+            return int(chi_unfold_scratch_bytes(
+                kgrid, ns, tile_b, optin=0,
+                pairs=pairs, n_parent=n_par, q_store=False,
+            ))
+    return 0
+
+
+def sigma_kconv_scratch_bytes(
+    kgrid,
+    ns: int,
+    pairs: int,
+    *,
+    mesh: Mesh | None = None,
+    platform: str | None = None,
+    backend: str | None = None,
+    optin: int | None = None,
+    fused_w: bool = False,
+) -> int:
+    """Platform-neutral per-rank scratch bytes for mode-7 Sigma k-convolution.
+
+    Analytical mode (``platform`` provided): pure analytical calculation with zero
+    JAX, driver, or FFI probing.  Live mode (``mesh`` provided): respects
+    ``kconv_backend(mesh, kgrid)`` / ``backend`` override and lightweight mock meshes.
+    """
+    from lxkit import normalize_platform
+    n_pairs = int(pairs)
+    if n_pairs <= 0:
+        return 0
+    if platform is not None:
+        plat = normalize_platform(platform)
+        if plat == "CUDA":
+            eff_optin = _ANALYTICAL_DEFAULT_OPTIN_SMEM if optin is None else int(optin)
+            return int(klead_unfold_scratch_bytes(
+                kgrid, ns, n_pairs, optin=eff_optin, fused_w=bool(fused_w),
+            ))
+        if plat == "ROCM":
+            if fused_w and kdft_kbox_wparent_refusal(kgrid, ns, 1, 1) == "":
+                return int(kdft_kbox_wparent_scratch_bytes(kgrid, ns, n_pairs))
+            if kdft_kbox_refusal(kgrid, ns) == "":
+                return int(kdft_kbox_m7_scratch_bytes(kgrid, ns, n_pairs))
+            if kdft_refusal(kgrid) != "":
+                return int(klead_unfold_scratch_bytes(
+                    kgrid, ns, n_pairs, optin=0, fused_w=False,
+                ))
+        return 0
+    eff_backend = backend
+    if eff_backend is None and mesh is not None:
+        try:
+            eff_backend = kconv_backend(mesh, kgrid)
+        except (AttributeError, IndexError, TypeError):
+            eff_backend = None
+    if eff_backend == "mathdx":
+        return int(klead_unfold_scratch_bytes(
+            kgrid, ns, n_pairs, optin=optin, fused_w=bool(fused_w),
+        ))
+    plat = None
+    if mesh is not None:
+        try:
+            from distrib_la import mesh_platform
+            plat = normalize_platform(mesh_platform(mesh))
+        except Exception:  # noqa: BLE001
+            plat = None
+    if eff_backend is None and plat == "CUDA":
+        return int(klead_unfold_scratch_bytes(
+            kgrid, ns, n_pairs, optin=optin, fused_w=bool(fused_w),
+        ))
+    if plat == "ROCM":
+        if fused_w and not _KDFT_DOWN and kdft_kbox_wparent_refusal(kgrid, ns, 1, 1) == "":
+            return int(kdft_kbox_wparent_scratch_bytes(kgrid, ns, n_pairs))
+        if not _KDFT_DOWN and kdft_kbox_refusal(kgrid, ns) == "":
+            return int(kdft_kbox_m7_scratch_bytes(kgrid, ns, n_pairs))
+        if _KDFT_DOWN or kdft_refusal(kgrid) != "":
+            return int(klead_unfold_scratch_bytes(
+                kgrid, ns, n_pairs, optin=0, fused_w=False,
+            ))
+    return 0
+
+
 _CHI_WRITE_PLACEHOLDER = (1,)
 
 
@@ -5854,6 +6112,18 @@ def fourier_plan_build_attrs(leg: str, *, n_gemm: int) -> dict:
         pair = pair_build_attrs() if n_gemm >= 2 else {}
         return {k: pair.get(k, "") for k in names}
     return {k: cubin_cache_dir() for k in names}
+
+
+def fourier_plan_supports_fused_pair(leg: str, build_attrs: dict | None = None) -> bool:
+    """True when ``LocalFourierPlan``'s native leg supports fusing a 2-axis GEMM pair."""
+    from lxkit import normalize_platform
+    return normalize_platform(leg) == "CUDA" and bool((build_attrs or {}).get("mathdx_root"))
+
+
+def fourier_plan_pre_phase_before_gemm(leg: str) -> bool:
+    """True when ``LocalFourierPlan``'s native leg applies ``pre_kvecs`` before the leading GEMM."""
+    from lxkit import normalize_platform
+    return normalize_platform(leg) == "ROCM"
 
 
 def pair_build_attrs(*, wait_prewarm: bool = False) -> dict:

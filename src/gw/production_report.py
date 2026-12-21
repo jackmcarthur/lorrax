@@ -2420,11 +2420,10 @@ class GWProductionReport(ProductionReport):
         """DEVICES; MATH KERNELS only in verbose mode."""
         kernels = []
         if self._verbose():
+            from ffi.common.families import kconv_route_label
             f = self.runtime.facts
             platform = f.get("ffi_platform", str(f.get("backend", "unknown")).lower())
-            kconv = {"CUDA": "nvidia-mathdx fused cuFFTDx kernels",
-                     "cpu": "FFTW3-ABI host plan route"}.get(
-                         platform, "XLA, jnp.fft k-axis transforms")
+            kconv = kconv_route_label(platform, verbose=True)
             kernels = [
                 ("dense linalg", "auto (capacity/speed-routed)"),
                 ("k-convolutions", f"{platform}, {kconv} (zeta fit and Sigma)"),
@@ -2714,9 +2713,10 @@ class GWProductionReport(ProductionReport):
         budget = float(device_budget_bytes())
         _, limit_b, total_b, _, _ = device_memory_limits(self.runtime, budget_bytes=budget)
         platform = mesh_platform(mesh_xy)
+        from distrib_la import VENDOR_DISTRIBUTED_BACKENDS
         sc_eigh = str(getattr(getattr(config, "sc", None), "eigh", "auto")).strip().lower()
         force_dist_qp = bool(
-            sc_eigh in ("cusolvermp", "scalapack", "elpa")
+            sc_eigh in VENDOR_DISTRIBUTED_BACKENDS
             or getattr(getattr(config, "sc", None), "force_distributed_eigh", False)
         )
         mode_val = getattr(getattr(config, "compute_mode", None), "value", "tangential")

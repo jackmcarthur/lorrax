@@ -93,8 +93,6 @@ _CUDA_TARGET_SYMBOLS = {
 # device and host .so's can coexist under RTLD_GLOBAL without ODR collision.
 _HOST_TARGET_SYMBOLS = {
     "lorrax_scalapack_batched_solve_lu_factors": "ScalapackBatchedSolveLuFactorsHostFfi",
-    "lorrax_scalapack_batched_getrf": "ScalapackBatchedGetrfHostFfi",
-    "lorrax_scalapack_batched_getrs": "ScalapackBatchedGetrsHostFfi",
     "lorrax_scalapack_eigh": "ScalapackEighHostFfi",
     "lorrax_mklfft_flat_k": "MklFftFlatKHostFfi",
     "lorrax_mklfft_gw_conv": "MklFftGwConvHostFfi",
@@ -325,7 +323,9 @@ def _set_argtypes(lib: ctypes.CDLL, platform: str) -> None:
     """Declare argtypes/restype ONCE for the lrx_* / RTC entry points ``lib`` exports."""
     _bind_c_abi(lib, platform)
     if platform in _DEVICE_STACK_SIGS:
-        _apply_c_sigs(lib, _DEVICE_STACK_SIGS[platform], optional=False)
+        # optional=True so single-node CUDA builds (-DLORRAX_FFI_MPI=OFF, which omit
+        # cusolvermp/c_api.cc) load cleanly, matching distrib_la/loader.py:_declare_cusolvermp.
+        _apply_c_sigs(lib, _DEVICE_STACK_SIGS[platform], optional=True)
     if platform in _OPTIONAL_STACK_SIGS:
         _apply_c_sigs(lib, _OPTIONAL_STACK_SIGS[platform], optional=True)
     if hasattr(lib, "lrx_phdf5_open"):

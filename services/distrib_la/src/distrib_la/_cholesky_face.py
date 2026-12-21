@@ -6,6 +6,7 @@ or ``distrib_la._native2d`` directly.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 
 import jax
@@ -57,14 +58,104 @@ def potrf_padded_extent(n: int, mesh: Mesh, *, for_mesh: bool = True) -> int:
     return int(n_pad)
 
 
+_ORIG_MESH_PLATFORM = mesh_platform
+
+
+def _mesh_plat(mesh) -> str:
+    """Read ``mesh_platform(mesh)``, honoring monkeypatches on either ``_cholesky_face`` or ``distrib_la``."""
+    if mesh_platform is not _ORIG_MESH_PLATFORM:
+        return mesh_platform(mesh)
+    import sys
+    mod = sys.modules.get("distrib_la")
+    fn = getattr(mod, "mesh_platform", mesh_platform) if mod is not None else mesh_platform
+    return fn(mesh)
+
+
 def _platform_leg(platform: str):
     """Resolve the :class:`lxkit.PlatformLeg` for a platform key (case-insensitive)."""
-    from lxkit import LEGS, leg_for_platform
-    key = str(platform or "").strip()
-    up = key.upper()
-    if up in LEGS:
-        return LEGS[up]
-    return leg_for_platform(key.lower() if up == "CPU" else key)
+    from lxkit import leg_for_platform
+    return leg_for_platform(platform)
+
+
+@dataclass(frozen=True)
+class CholeskyFacePlan:
+    """Resolved distributed face Cholesky plan and provider capabilities."""
+
+    backend: str
+    supports_transposed: bool
+    has_effective_block: bool
+    context_layouts: int = 1
+
+    def describe_block(self, n_pad: int, px: int, py: int) -> str:
+        """Optional block-size suffix for reporting (e.g. ``', mb=...'`` on cuSOLVERMp)."""
+        if not self.has_effective_block:
+            return ""
+        mb = potrf_effective_block(
+            int(n_pad), int(n_pad) // int(px), int(n_pad) // int(py), int(px), int(py),
+        )
+        return f", mb={mb}"
+
+
+def _cholesky_face_plan_for(backend: str) -> CholeskyFacePlan:
+    is_csmp = str(backend) == "cusolvermp"
+    return CholeskyFacePlan(
+        backend=str(backend),
+        supports_transposed=is_csmp,
+        has_effective_block=is_csmp,
+        context_layouts=1,
+    )
+
+
+def plan_cholesky_face(
+    mesh,
+    *,
+    requested: str = "auto",
+    solver_mode: str = "auto",
+    mesh_solver: str = "distributed",
+    provider_name: str | None = None,
+) -> CholeskyFacePlan | None:
+    """Resolve the distributed face Cholesky plan for ``mesh``, or ``None`` when LU should run."""
+    mode = str(solver_mode or "auto").strip().lower()
+    ms = str(mesh_solver or "distributed").strip().lower()
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if mode == "lu":
+        return None
+    if ms == "native2d_chol":
+        return _cholesky_face_plan_for("native2d")
+    if mode == "cholesky":
+        if not (px == py or provider_name == "native2d"):
+            return None
+        if not hasattr(mesh, "devices"):
+            try:
+                plat = _mesh_plat(mesh)
+            except Exception:  # noqa: BLE001
+                plat = ""
+            is_csmp = (provider_name == "cusolvermp") or (
+                provider_name == "distributed" and _has_distributed_cholesky(plat)
+            )
+            return _cholesky_face_plan_for("cusolvermp" if is_csmp else "native2d")
+        req = requested if requested != "auto" else (
+            "cusolvermp" if (provider_name == "cusolvermp" and px == py) else "auto"
+        )
+        return _cholesky_face_plan_for(resolve_cholesky_face_backend(mesh, req))
+    if ms == "native2d" or provider_name is None or px != py:
+        return None
+    if not hasattr(mesh, "devices"):
+        try:
+            plat = _mesh_plat(mesh)
+        except Exception:  # noqa: BLE001
+            plat = ""
+        is_csmp = (provider_name == "cusolvermp") or (
+            provider_name == "distributed" and _has_distributed_cholesky(plat)
+        )
+        return _cholesky_face_plan_for("cusolvermp") if is_csmp else None
+    from distrib_la.resolve import list_backends
+    bk = str(resolve_cholesky_face_backend(mesh, requested))
+    if bk == "cusolvermp":
+        return _cholesky_face_plan_for("cusolvermp")
+    if bk in ("cusolvermp", "native2d") and str(list_backends("cholesky", mesh).get(bk, "")).startswith("available"):
+        return _cholesky_face_plan_for(bk)
+    return None
 
 
 def _has_distributed_cholesky(platform: str) -> bool:
@@ -77,7 +168,7 @@ def resolve_cholesky_face_backend(mesh: Mesh, requested: str = "auto") -> str:
     """Resolve the face Cholesky + ``potrs`` backend for ``mesh``."""
     req = str(requested or "auto").lower()
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    plat = mesh_platform(mesh)
+    plat = _mesh_plat(mesh)
     has_dist_chol = _has_distributed_cholesky(plat)
     if req in ("auto", "distributed"):
         if has_dist_chol and px == py and px >= 2 and px * py == jax.process_count():
@@ -122,7 +213,7 @@ def resolve_cholesky_face_backend(mesh: Mesh, requested: str = "auto") -> str:
 
 def cholesky_workspace_bytes(mesh: Mesh, n_pad: int, backend: str = "auto", *, itemsize: int = 16) -> float:
     """Conservative per-rank device workspace estimate for distributed ``potrf`` + ``potrs``."""
-    plat = mesh_platform(mesh)
+    plat = _mesh_plat(mesh)
     leg = _platform_leg(plat)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     elem_b = max(1, int(itemsize))
@@ -245,9 +336,18 @@ def cholesky_handle_raw(L) -> tuple[jax.Array, bool]:
     return L, False
 
 
-def wrap_cholesky_handle(raw: jax.Array, *, mesh: Mesh, n: int, nbatch: int, is_cusolvermp: bool):
+def wrap_cholesky_handle(
+    raw: jax.Array,
+    *,
+    mesh: Mesh,
+    n: int,
+    nbatch: int,
+    is_cusolvermp: bool | None = None,
+    transposed_handle: bool | None = None,
+):
     """Re-wrap a host-restored device array back into a handle accepted by :func:`cholesky_solve`."""
-    if not is_cusolvermp:
+    use_csmp = bool(transposed_handle) if transposed_handle is not None else bool(is_cusolvermp)
+    if not use_csmp:
         return raw
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     return CusolverMpBatchedLowerL(
@@ -255,6 +355,8 @@ def wrap_cholesky_handle(raw: jax.Array, *, mesh: Mesh, n: int, nbatch: int, is_
 
 
 __all__ = [
+    "CholeskyFacePlan",
+    "plan_cholesky_face",
     "cholesky_factor",
     "cholesky_solve",
     "cholesky_workspace_bytes",

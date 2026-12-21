@@ -41,11 +41,17 @@ if [ -z "$_lorrax_hsa" ]; then
 else
     _lorrax_user="${USER:-$(id -un)}"
     _lorrax_id="$(printf %s "$_lorrax_hsa" | md5sum | cut -c1-12)"
+    _lorrax_nvme_disabled=0
+    case "${LORRAX_DISABLE_NVME:-0}" in
+        1|on|ON|true|TRUE|yes|YES) _lorrax_nvme_disabled=1 ;;
+    esac
     _lorrax_nvme=""
-    if [ -n "${BBPATH:-}" ] && [ -d "${BBPATH}" ] && [ -w "${BBPATH}" ]; then
-        _lorrax_nvme="${BBPATH}"
-    elif [ -d "/mnt/bb/$_lorrax_user" ] && [ -w "/mnt/bb/$_lorrax_user" ]; then
-        _lorrax_nvme="/mnt/bb/$_lorrax_user"
+    if [ "$_lorrax_nvme_disabled" -eq 0 ]; then
+        if [ -n "${BBPATH:-}" ] && [ -d "${BBPATH}" ] && [ -w "${BBPATH}" ]; then
+            _lorrax_nvme="${BBPATH}"
+        elif [ -d "/mnt/bb/$_lorrax_user" ] && [ -w "/mnt/bb/$_lorrax_user" ]; then
+            _lorrax_nvme="/mnt/bb/$_lorrax_user"
+        fi
     fi
     if [ -n "${LORRAX_ROCR_SHIM_DIR:-}" ]; then
         _lorrax_root="$LORRAX_ROCR_SHIM_DIR"
@@ -78,7 +84,7 @@ else
     # Optional node-local Tensile staging on Frontier NVMe (/mnt/bb/$USER or $BBPATH).
     # Zero overhead when NVMe is absent or ROCBLAS_TENSILE_LIBPATH is already set.
     if [ -z "${ROCBLAS_TENSILE_LIBPATH:-}" ] && [ -n "$_lorrax_nvme" ]; then
-        _lorrax_sp="$(dirname "$(dirname "$_lorrax_hsa")")/.."
+        _lorrax_sp="$(dirname "$(dirname "$(dirname "$_lorrax_hsa")")")"
         _lorrax_tensile_src=""
         for _lorrax_cand in \
             "$_lorrax_sp/_rocm_sdk_libraries/lib/rocblas/library" \
@@ -94,15 +100,18 @@ else
             _lorrax_tensile_dst="$_lorrax_tensile_base/$_lorrax_tid"
             if [ -f "$_lorrax_tensile_dst/.ready" ]; then
                 export ROCBLAS_TENSILE_LIBPATH="$_lorrax_tensile_dst"
+                export LORRAX_TENSILE_STAGE="${_lorrax_tensile_dst}=${_lorrax_tensile_src}"
             elif mkdir -p "$_lorrax_tensile_base" 2>/dev/null; then
                 _lorrax_stage_ok=0
                 (
+                    set -e
                     exec 9>"$_lorrax_tensile_base/.${_lorrax_tid}.lock"
                     if command -v flock >/dev/null 2>&1; then
-                        flock -x 9
+                        flock -x -w 120 9
                     fi
                     if [ ! -f "$_lorrax_tensile_dst/.ready" ]; then
                         _lorrax_stage_tmp="$_lorrax_tensile_dst.tmp.$$"
+                        trap 'rm -rf "$_lorrax_stage_tmp" 2>/dev/null || true' EXIT
                         rm -rf "$_lorrax_stage_tmp" 2>/dev/null || true
                         mkdir -p "$_lorrax_stage_tmp"
                         cp -a "$_lorrax_tensile_src/." "$_lorrax_stage_tmp/"
@@ -113,12 +122,13 @@ else
                 ) 2>/dev/null && _lorrax_stage_ok=1 || _lorrax_stage_ok=0
                 if [ "$_lorrax_stage_ok" -eq 1 ] && [ -f "$_lorrax_tensile_dst/.ready" ]; then
                     export ROCBLAS_TENSILE_LIBPATH="$_lorrax_tensile_dst"
+                    export LORRAX_TENSILE_STAGE="${_lorrax_tensile_dst}=${_lorrax_tensile_src}"
                 fi
             fi
         fi
     fi
 fi
-unset _lorrax_hsa _lorrax_user _lorrax_id _lorrax_nvme _lorrax_root _lorrax_base \
+unset _lorrax_hsa _lorrax_user _lorrax_id _lorrax_nvme_disabled _lorrax_nvme _lorrax_root _lorrax_base \
       _lorrax_shim _lorrax_link _lorrax_tmp _lorrax_sp _lorrax_tensile_src \
       _lorrax_cand _lorrax_tid _lorrax_tensile_base _lorrax_tensile_dst \
       _lorrax_stage_ok _lorrax_stage_tmp

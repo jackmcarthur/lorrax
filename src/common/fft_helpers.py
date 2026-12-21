@@ -171,10 +171,15 @@ def make_sharded_fftn_3d(
 # ============================================================================
 from ffi.fft import (  # noqa: E402,F401  (re-exported entry points)
     KConvStored,
+    active_gemm_route_label,
+    chi_kconv_scratch_bytes,
     chi_unfold_scratch_bytes,
+    has_fused_w_parent,
     kconv_backend,
+    kconv_outer_dial_key,
     kconv_parent_supports_equal_windows,
     kconv_plane_supports_equal_windows,
+    kconv_route_label,
     klead_outer_decode_refusal,
     klead_outer_refusal,
     klead_unfold_scratch_bytes,
@@ -196,6 +201,8 @@ from ffi.fft import (  # noqa: E402,F401  (re-exported entry points)
     make_local_kconv_kminor,
     make_local_kfft_klead,
     make_local_kfft_kminor,
+    sigma_kconv_scratch_bytes,
+    sigma_kconv_stores_rows_in_kernel,
     x_block_rows,
     xla_reference,
 )

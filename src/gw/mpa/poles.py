@@ -1083,44 +1083,123 @@ class DiskPoleStore(RankLocalScratchMixin):
         dst = _sharded_zeros_program(self.mesh_xy, dst_shape, dt)()
         rep0 = NamedSharding(self.mesh_xy, P())
         insert_prog = _insert_4d_strip_program(self.mesh_xy)
-        sr = max(1, min(sm, buf_cap // max(1, n_loc * sn * int(dt.itemsize))))
+        sr_probe = max(1, min(sm, buf_cap // max(1, n_loc * sn * int(dt.itemsize))))
+        n_strips_probe = np_out * nq_out * ((sm + sr_probe - 1) // sr_probe)
+        use_prefetch = (n_strips_probe > 1)
+        if use_prefetch:
+            eff_buf_cap = max(4096, buf_cap // 2)
+            sr = max(1, min(sm, eff_buf_cap // max(1, n_loc * sn * int(dt.itemsize))))
+        else:
+            sr = sr_probe
+        specs: list[tuple[int, int, int, int, int, int]] = [
+            (p_rel, p_src, q_rel, q_src, r_rel, min(sr, sm - r_rel))
+            for p_rel, p_src in enumerate(range(p0, p1))
+            for q_rel, q_src in enumerate(qs)
+            for r_rel in range(0, sm, sr)
+        ]
+        first_err: BaseException | None = None
+        if full_cols or row_scratch is None:
+            row_scratches: tuple[np.ndarray | None, np.ndarray | None] = (None, None)
+        elif use_prefetch:
+            if row_scratch.shape[0] >= 2:
+                half_r = row_scratch.shape[0] // 2
+                row_scratches = (row_scratch[:half_r], row_scratch[half_r : 2 * half_r])
+            else:
+                try:
+                    row_scratch_b = np.empty((1, self.nl), dtype=dt, order="C")
+                    row_scratches = (row_scratch, row_scratch_b)
+                except BaseException as exc:  # noqa: BLE001
+                    first_err = exc
+                    row_scratches = (row_scratch, row_scratch)
+        else:
+            row_scratches = (row_scratch, row_scratch)
+
+        def _read_strip_host(
+            p_src_i: int, q_src_i: int, r_rel_i: int, h_i: int, rscratch: np.ndarray | None,
+        ) -> list[tuple[object, np.ndarray]]:
+            pairs_loc: list[tuple[object, np.ndarray]] = []
+            for dev_idx, dev in enumerate(self._local_devs):
+                s_buf = np.empty((1, 1, h_i, sn), dtype=dt, order="C")
+                self._read_dev_box(
+                    name, p_idx=p_src_i, q_idx=q_src_i, dev_idx=dev_idx,
+                    r0=rs_i + r_rel_i, h=h_i, c0=cs_i, w=sn, dst=s_buf[0, 0],
+                    row_scratch=rscratch, dontneed=use_dontneed,
+                )
+                pairs_loc.append((dev, s_buf))
+            return pairs_loc
+
+        next_fut = None
         try:
-            for p_rel, p_src in enumerate(range(p0, p1)):
-                p_d = _coll.device_put_process_local_cached(np.int32(p_rel), rep0)
-                for q_rel, q_src in enumerate(qs):
-                    q_d = _coll.device_put_process_local_cached(np.int32(q_rel), rep0)
-                    for r_rel in range(0, sm, sr):
-                        h = min(sr, sm - r_rel)
-                        pairs = []
-                        strip_err: BaseException | None = None
+            if use_prefetch and first_err is None:
+                try:
+                    self._scratch.drain_all_writes()
+                except BaseException as exc:  # noqa: BLE001
+                    first_err = exc
+            try:
+                p_dev_cache: dict[int, object] = {}
+                q_dev_cache: dict[int, object] = {}
+                for idx, (p_rel, p_src, q_rel, q_src, r_rel, h) in enumerate(specs):
+                    pairs_strip: list[tuple[object, np.ndarray]] | None = None
+                    if next_fut is not None:
+                        fut_cur, next_fut = next_fut, None
                         try:
-                            for dev_idx, dev in enumerate(self._local_devs):
-                                s_buf = np.empty((1, 1, h, sn), dtype=dt, order="C")
-                                self._read_dev_box(
-                                    name, p_idx=p_src, q_idx=q_src, dev_idx=dev_idx,
-                                    r0=rs_i + r_rel, h=h, c0=cs_i, w=sn, dst=s_buf[0, 0],
-                                    row_scratch=row_scratch, dontneed=use_dontneed,
-                                )
-                                pairs.append((dev, s_buf))
+                            pairs_strip = fut_cur.result()
                         except BaseException as exc:  # noqa: BLE001
-                            strip_err = exc
-                        # Agree every strip read BEFORE insert_prog so 1-rank errors
-                        # never break early and cause a compile-agreement deadlock!
-                        non_io_strip = strip_err is not None and not self._is_io_err(strip_err)
-                        self._agree_error(
-                            strip_err,
-                            stage=f"disk_poles.read_subtile.{name}",
-                            context_error=(strip_err if non_io_strip else None),
-                        )
-                        if non_io_strip:
-                            raise strip_err
-                        strip_dev = _coll.put_local_device_shards(
-                            (1, 1, self.px * h, self.py * sn), self.sharding_4d, pairs,
-                        )
+                            if first_err is None:
+                                first_err = exc
+                    elif first_err is None:
                         try:
-                            dst = insert_prog(dst, strip_dev, p_d, q_d, _coll.device_put_process_local_cached(np.int32(r_rel), rep0))
-                        finally:
-                            _delete_array(strip_dev)
+                            pairs_strip = _read_strip_host(p_src, q_src, r_rel, h, row_scratches[idx & 1])
+                        except BaseException as exc:  # noqa: BLE001
+                            first_err = exc
+
+                    if use_prefetch and first_err is None and (idx + 1) < len(specs):
+                        _, np_src, _, nq_src, nr_rel, nh = specs[idx + 1]
+                        try:
+                            next_fut = self._scratch._read_lane.submit(
+                                _read_strip_host, np_src, nq_src, nr_rel, nh, row_scratches[(idx + 1) & 1],
+                            )
+                        except BaseException as exc:  # noqa: BLE001
+                            first_err = exc
+
+                    if first_err is not None or pairs_strip is None:
+                        pairs_strip = [
+                            (dev, np.zeros((1, 1, h, sn), dtype=dt, order="C"))
+                            for dev in self._local_devs
+                        ]
+                    p_d = p_dev_cache.get(p_rel)
+                    if p_d is None:
+                        p_d = _coll.device_put_process_local_cached(np.int32(p_rel), rep0)
+                        p_dev_cache[p_rel] = p_d
+                    q_d = q_dev_cache.get(q_rel)
+                    if q_d is None:
+                        q_d = _coll.device_put_process_local_cached(np.int32(q_rel), rep0)
+                        q_dev_cache[q_rel] = q_d
+                    strip_dev = _coll.put_local_device_shards(
+                        (1, 1, self.px * h, self.py * sn), self.sharding_4d, pairs_strip,
+                    )
+                    try:
+                        dst = insert_prog(
+                            dst, strip_dev, p_d, q_d,
+                            _coll.device_put_process_local_cached(np.int32(r_rel), rep0),
+                        )
+                    finally:
+                        _delete_array(strip_dev)
+            finally:
+                if next_fut is not None:
+                    try:
+                        next_fut.result()
+                    except BaseException as drain_exc:  # noqa: BLE001
+                        log.debug("DiskPoleStore prefetch drain suppressed %r", drain_exc)
+                    next_fut = None
+            non_io_strip = first_err is not None and not self._is_io_err(first_err)
+            self._agree_error(
+                first_err,
+                stage=f"disk_poles.read_subtile.{name}",
+                context_error=(first_err if non_io_strip else None),
+            )
+            if non_io_strip:
+                raise first_err
             return dst
         except BaseException:
             _delete_array(dst)
@@ -1218,6 +1297,7 @@ class DiskPoleStore(RankLocalScratchMixin):
         om_s = b_s = val_s = None
         rep0 = NamedSharding(self.mesh_xy, P())
         insert_prog = _insert_3d_row_strip_program(self.mesh_xy)
+        first_err: BaseException | None = None
         try:
             om_s = _sharded_zeros_program(self.mesh_xy, shape_3d, self.omega_dtype)()
             b_s = _sharded_zeros_program(self.mesh_xy, shape_3d, self.b_dtype)()
@@ -1225,17 +1305,15 @@ class DiskPoleStore(RankLocalScratchMixin):
             for r_rel in range(0, h_i, sr):
                 bh = min(sr, h_i - r_rel)
                 om_p = b_p = v_p = None
-                strip_err: BaseException | None = None
-                try:
-                    om_p, b_p, v_p = _read_chunk_pairs(r0_i + r_rel, bh)
-                except Exception as exc:  # noqa: BLE001
-                    if self._is_io_err(exc):
-                        strip_err = exc
-                    else:
-                        raise
-                # Agree every strip read BEFORE insert_prog so 1-rank OSError/MemoryError
-                # never breaks early and causes a compile-agreement deadlock!
-                self._agree_error(strip_err, stage="disk_poles.read_strip_invalid_static")
+                if first_err is None:
+                    try:
+                        om_p, b_p, v_p = _read_chunk_pairs(r0_i + r_rel, bh)
+                    except BaseException as exc:  # noqa: BLE001
+                        first_err = exc
+                if first_err is not None or om_p is None:
+                    om_p = [(dev, np.zeros((1, bh, w_i), dtype=self.omega_dtype, order="C")) for dev in self._local_devs]
+                    b_p = [(dev, np.zeros((1, bh, w_i), dtype=self.b_dtype, order="C")) for dev in self._local_devs]
+                    v_p = [(dev, np.zeros((1, bh, w_i), dtype=np.bool_, order="C")) for dev in self._local_devs]
                 sh_c = (1, self.px * bh, self.py * w_i)
                 r_d = _coll.device_put_process_local_cached(np.int32(r_rel), rep0)
                 om_c = b_c = v_c = None
@@ -1255,6 +1333,14 @@ class DiskPoleStore(RankLocalScratchMixin):
                 finally:
                     for arr in (v_c, b_c, om_c):
                         _delete_array(arr)
+            non_io = first_err is not None and not self._is_io_err(first_err)
+            self._agree_error(
+                first_err,
+                stage="disk_poles.read_strip_invalid_static",
+                context_error=(first_err if non_io else None),
+            )
+            if non_io:
+                raise first_err
             return om_s, b_s, val_s
         except BaseException:
             for arr in (val_s, b_s, om_s):

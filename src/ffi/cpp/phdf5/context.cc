@@ -1,16 +1,21 @@
 // context.cc — lifecycle, staging, metadata, and posted-control registry for
 // the parallel-HDF5 FFI.  Env tunables (docs/reference/env_vars.md):
-//   LORRAX_PHDF5_STRIPE_COUNT   Lustre striping_factor (default: clamp(P,4,128))
-//   LORRAX_PHDF5_STRIPE_SIZE_FS Lustre striping_unit (default: 1->4 MiB ramp)
-//   LORRAX_DEBUG_PRINT          native diagnostic/timing output
+//   LORRAX_PHDF5_STRIPE_COUNT     Lustre striping_factor (default: clamp(P,4,128))
+//   LORRAX_PHDF5_STRIPE_SIZE_FS   Lustre striping_unit (default: 1->4 MiB ramp)
+//   LORRAX_PHDF5_CB_BUFFER_SIZE   ROMIO cb_buffer_size (default: 33554432 = 32 MiB)
+//   LORRAX_PHDF5_CB_NODES         ROMIO cb_nodes (default: clamp(stripe_count,1,P), never 0)
+//   LORRAX_PHDF5_RO_COLL_METADATA Opt-in collective metadata on read-only opens (default: 0)
+//   LORRAX_DEBUG_PRINT            native diagnostic/timing output
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -96,12 +101,57 @@ static long stripe_policy_unit(int world_size)
     return unit;
 }
 
-static void populate_stripe_hints(int world_size, MPI_Info info)
+static long parse_byte_size_env(const char* name, const char* raw)
+{
+    char* end = nullptr;
+    const double v = std::strtod(raw, &end);
+    long mult = 1;
+    if (end == raw) {
+        throw std::runtime_error(
+            std::string(name) + "=\"" + raw +
+            "\" is not a valid byte size: expected a number with an "
+            "optional K/M/G suffix (e.g. 4M, 32M).");
+    }
+    if (end && *end) {
+        switch (*end) {
+            case 'k': case 'K': mult = 1L << 10; break;
+            case 'm': case 'M': mult = 1L << 20; break;
+            case 'g': case 'G': mult = 1L << 30; break;
+            default: mult = 0; break;
+        }
+        const char* tail = end + 1;
+        while (*tail && std::isspace((unsigned char)*tail)) ++tail;
+        if (*tail) mult = 0;
+    }
+    if (mult == 0) {
+        throw std::runtime_error(
+            std::string(name) + "=\"" + raw +
+            "\" has an unrecognised suffix.  Accepted: K, M, G (e.g. 4M), "
+            "or a bare byte count.");
+    }
+    const double scaled = v * (double)mult;
+    if (!std::isfinite(v) || !std::isfinite(scaled) || scaled <= 0.0 ||
+        scaled > (double)(std::numeric_limits<long>::max() / 2)) {
+        throw std::runtime_error(
+            std::string(name) + "=\"" + raw +
+            "\" resolves to a non-positive or out-of-range byte size.");
+    }
+    const long bytes = (long)scaled;
+    if (bytes <= 0) {
+        throw std::runtime_error(
+            std::string(name) + "=\"" + raw +
+            "\" resolves to a non-positive byte size.");
+    }
+    return bytes;
+}
+
+static void populate_stripe_hints(int world_size, int mode_flag, MPI_Info info)
 {
     auto info_set = [&](const char* key, const char* val) {
         MPI_Info_set(info, const_cast<char*>(key), const_cast<char*>(val));
     };
 
+    long stripe_count = stripe_policy_count(world_size);
     if (const char* sc = std::getenv("LORRAX_PHDF5_STRIPE_COUNT"); sc && *sc) {
         char* end = nullptr;
         const long parsed = std::strtol(sc, &end, 10);
@@ -118,52 +168,60 @@ static void populate_stripe_hints(int world_size, MPI_Info info)
                 "\" is refused (negative striping_factor spans every OST). "
                 "Pass a positive count, or unset it.");
         }
+        stripe_count = parsed;
         info_set("striping_factor", sc);
     } else {
         char buf[32];
-        std::snprintf(buf, sizeof(buf), "%ld", stripe_policy_count(world_size));
+        std::snprintf(buf, sizeof(buf), "%ld", stripe_count);
         info_set("striping_factor", buf);
     }
 
     long stripe_bytes = stripe_policy_unit(world_size);
     if (const char* fs = std::getenv("LORRAX_PHDF5_STRIPE_SIZE_FS"); fs && *fs) {
-        char* end = nullptr;
-        const double v = std::strtod(fs, &end);
-        long mult = 1;
-        if (end == fs) {
-            throw std::runtime_error(
-                std::string("LORRAX_PHDF5_STRIPE_SIZE_FS=\"") + fs +
-                "\" is not a valid stripe size: expected a number with an "
-                "optional K/M/G suffix (e.g. 4M).");
-        }
-        if (end && *end) {
-            switch (*end) {
-                case 'k': case 'K': mult = 1L << 10; break;
-                case 'm': case 'M': mult = 1L << 20; break;
-                case 'g': case 'G': mult = 1L << 30; break;
-                default: mult = 0; break;
-            }
-            const char* tail = end + 1;
-            while (*tail && std::isspace((unsigned char)*tail)) ++tail;
-            if (*tail) mult = 0;
-        }
-        if (mult == 0) {
-            throw std::runtime_error(
-                std::string("LORRAX_PHDF5_STRIPE_SIZE_FS=\"") + fs +
-                "\" has an unrecognised suffix.  Accepted: K, M, G (e.g. 4M), "
-                "or a bare byte count.");
-        }
-        stripe_bytes = (long)(v * (double)mult);
-        if (stripe_bytes <= 0) {
-            throw std::runtime_error(
-                std::string("LORRAX_PHDF5_STRIPE_SIZE_FS=\"") + fs +
-                "\" resolves to a non-positive striping_unit.");
-        }
+        stripe_bytes = parse_byte_size_env("LORRAX_PHDF5_STRIPE_SIZE_FS", fs);
     }
     if (stripe_bytes <= 0) stripe_bytes = stripe_policy_unit(world_size);
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%ld", stripe_bytes);
-    info_set("striping_unit", buf);
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%ld", stripe_bytes);
+        info_set("striping_unit", buf);
+    }
+
+    if (world_size > 1) {
+        info_set("romio_cb_read", "enable");
+        if (mode_flag != 2) {
+            info_set("romio_cb_write", "enable");
+        }
+        long cb_buf_bytes = 33554432L;  // 32 MiB ROMIO two-phase collective buffer
+        if (const char* cbs = std::getenv("LORRAX_PHDF5_CB_BUFFER_SIZE"); cbs && *cbs) {
+            cb_buf_bytes = parse_byte_size_env("LORRAX_PHDF5_CB_BUFFER_SIZE", cbs);
+        }
+        {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%ld", cb_buf_bytes);
+            info_set("cb_buffer_size", buf);
+        }
+        // Align ROMIO aggregator count with Lustre stripe count (never 0, even when
+        // LORRAX_PHDF5_STRIPE_COUNT=0 disables striping hints).
+        const long base_cb = (stripe_count > 0) ? stripe_count : stripe_policy_count(world_size);
+        long cb_nodes = std::clamp(base_cb, 1L, static_cast<long>(world_size));
+        if (const char* cn = std::getenv("LORRAX_PHDF5_CB_NODES"); cn && *cn) {
+            char* end = nullptr;
+            const long parsed = std::strtol(cn, &end, 10);
+            while (end && *end && std::isspace((unsigned char)*end)) ++end;
+            if (end == cn || (end && *end) || parsed <= 0) {
+                throw std::runtime_error(
+                    std::string("LORRAX_PHDF5_CB_NODES=\"") + cn +
+                    "\" is not a valid aggregator count: expected a positive integer (>= 1).");
+            }
+            cb_nodes = std::clamp(parsed, 1L, static_cast<long>(world_size));
+        }
+        {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%ld", cb_nodes);
+            info_set("cb_nodes", buf);
+        }
+    }
 }
 
 // -----------------------------------------------------------------
@@ -465,8 +523,10 @@ static PhdfCtx* open_ctx_impl(const std::string& path, int p, int q,
     ctx->use_collective_read  = true;
     ctx->use_collective_write = true;
     // Collective metadata for writable opens avoids MDS storms; read-only stays
-    // independent so Cray MPICH ROMIO does not stall on read-only opens.
-    ctx->coll_metadata        = (mode_flag != 2);
+    // independent by default so Cray MPICH ROMIO does not stall on read-only opens
+    // (opt-in via LORRAX_PHDF5_RO_COLL_METADATA=1 for large-P read-only MDS relief).
+    ctx->coll_metadata        = (mode_flag != 2) ||
+                                env_flag("LORRAX_PHDF5_RO_COLL_METADATA", false);
     ctx->align_threshold      = size_t{4} << 20;
     ctx->align_length         = ctx->align_threshold;
     // HDF5's MPI-IO VFD internally dups MPI_COMM_WORLD; no outer dup needed.
@@ -476,7 +536,7 @@ static PhdfCtx* open_ctx_impl(const std::string& path, int p, int q,
     MPI_Info info = MPI_INFO_NULL;
     MPI_Info_create(&info);
     *info_out = info;
-    populate_stripe_hints(ctx->world_size, info);
+    populate_stripe_hints(ctx->world_size, mode_flag, info);
 
     ctx->fapl_id = H5Pcreate(H5P_FILE_ACCESS);
     throw_if(ctx->fapl_id, "H5Pcreate(FILE_ACCESS)");
@@ -488,8 +548,10 @@ static PhdfCtx* open_ctx_impl(const std::string& path, int p, int q,
     H5Pset_libver_bounds(ctx->fapl_id, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST);
 #if H5_VERSION_GE(1, 10, 0)
     if (ctx->coll_metadata) {
-        throw_if(H5Pset_coll_metadata_write(ctx->fapl_id, true),
-                 "H5Pset_coll_metadata_write");
+        if (mode_flag != 2) {
+            throw_if(H5Pset_coll_metadata_write(ctx->fapl_id, true),
+                     "H5Pset_coll_metadata_write");
+        }
         throw_if(H5Pset_all_coll_metadata_ops(ctx->fapl_id, true),
                  "H5Pset_all_coll_metadata_ops");
     }

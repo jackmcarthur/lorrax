@@ -19,6 +19,7 @@ __all__ = [
     "configure_line_buffering",
     "ensure_cudart_shim",
     "ensure_rocr_shim",
+    "ensure_tensile_stage",
     "parse_cpu_list",
     "deduplicate_smt_siblings",
     "prepare_launch_environment",
@@ -186,6 +187,99 @@ def ensure_rocr_shim(spec: str) -> bool:
     ``LD_LIBRARY_PATH`` and exports ``LORRAX_ROCR_SHIM``.
     """
     return _ensure_hmem_shim(spec)
+
+
+def _nvme_disabled(env: Mapping[str, str]) -> bool:
+    return str(env.get("LORRAX_DISABLE_NVME", "") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def ensure_tensile_stage(
+    spec: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 120.0,
+) -> bool:
+    """Idempotently stage rocBLAS Tensile files per node from ``<dst>=<src>``.
+
+    Uses non-blocking ``fcntl.flock(LOCK_EX | LOCK_NB)`` with bounded retry up to
+    ``timeout_s`` (default 120 s), an atomic temp dir, and a ``.ready`` marker so
+    concurrent ranks on remote compute nodes stage Tensile once per node without
+    NFS storms. Honors ``LORRAX_DISABLE_NVME=1`` (returns ``False``).
+    """
+    target_env = os.environ if env is None else env
+    if _nvme_disabled(target_env):
+        return False
+    spec = (spec or "").strip()
+    if "=" not in spec:
+        return False
+    dst, src = spec.split("=", 1)
+    dst, src = dst.strip(), src.strip()
+    if not dst or not src:
+        return False
+    ready_marker = os.path.join(dst, ".ready")
+    if os.path.isfile(ready_marker):
+        return True
+    if not os.path.isdir(src):
+        return False
+    try:
+        import fcntl
+        import shutil
+        import time
+    except ImportError:
+        return False
+    parent = os.path.dirname(dst)
+    tid = os.path.basename(dst)
+    try:
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        lock_path = os.path.join(parent or ".", f".{tid}.lock")
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        fh = open(lock_path, "a", encoding="utf-8")
+    except OSError:
+        return False
+    locked = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                if os.path.isfile(ready_marker):
+                    return True
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.05)
+        if os.path.isfile(ready_marker):
+            return True
+        tmp_dir = f"{dst}.tmp.{os.getpid()}"
+        try:
+            if os.path.lexists(tmp_dir):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            shutil.copytree(src, tmp_dir, symlinks=True)
+            with open(os.path.join(tmp_dir, ".ready"), "wb"):
+                pass
+            if os.path.lexists(dst):
+                shutil.rmtree(dst, ignore_errors=True)
+            os.replace(tmp_dir, dst)
+        except BaseException:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+        return os.path.isfile(ready_marker)
+    except OSError:
+        return False
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            fh.close()
+        except OSError:
+            pass
 
 
 def parse_cpu_list(text: str) -> set[int]:
@@ -512,9 +606,10 @@ def prepare_launch_environment(
         target_env["CUDA_CACHE_PATH"] = cuda_cache_path
 
     # 3. Node-local HMEM shims (libcudart.so on CUDA, libhsa-runtime64.so on
-    # ROCm) for multi-node libfabric, plus remote-node Tensile path guard.
+    # ROCm) for multi-node libfabric, plus per-node Tensile staging & guard.
     cudart_shim_applied = False
     rocr_shim_applied = False
+    tensile_stage_applied = False
     if live:
         shim_spec = target_env.get("LORRAX_CUDART_SHIM", "").strip()
         if shim_spec:
@@ -522,18 +617,28 @@ def prepare_launch_environment(
         rocr_spec = target_env.get("LORRAX_ROCR_SHIM", "").strip()
         if rocr_spec:
             rocr_shim_applied = ensure_rocr_shim(rocr_spec)
+        tensile_spec = target_env.get("LORRAX_TENSILE_STAGE", "").strip()
+        if tensile_spec:
+            tensile_stage_applied = ensure_tensile_stage(tensile_spec, env=target_env)
+            if tensile_stage_applied and not target_env.get("ROCBLAS_TENSILE_LIBPATH", "").strip():
+                dst_staged = tensile_spec.split("=", 1)[0].strip()
+                if dst_staged and os.path.isfile(os.path.join(dst_staged, ".ready")):
+                    target_env["ROCBLAS_TENSILE_LIBPATH"] = dst_staged
         tensile_path = target_env.get("ROCBLAS_TENSILE_LIBPATH", "").strip()
         if tensile_path:
-            _tensile_ok = os.path.isdir(tensile_path)
-            if _tensile_ok:
-                try:
-                    _tensile_ok = any(os.scandir(tensile_path))
-                except OSError:
-                    _tensile_ok = False
-                if _tensile_ok and "/lorrax/tensile/" in tensile_path:
-                    _tensile_ok = os.path.isfile(os.path.join(tensile_path, ".ready"))
-            if not _tensile_ok:
+            if _nvme_disabled(target_env) and "/lorrax/tensile/" in tensile_path:
                 target_env.pop("ROCBLAS_TENSILE_LIBPATH", None)
+            else:
+                _tensile_ok = os.path.isdir(tensile_path)
+                if _tensile_ok:
+                    try:
+                        _tensile_ok = any(os.scandir(tensile_path))
+                    except OSError:
+                        _tensile_ok = False
+                    if _tensile_ok and "/lorrax/tensile/" in tensile_path:
+                        _tensile_ok = os.path.isfile(os.path.join(tensile_path, ".ready"))
+                if not _tensile_ok:
+                    target_env.pop("ROCBLAS_TENSILE_LIBPATH", None)
 
     # 4. Per-rank 1-GPU binding inside multi-rank/Slurm/MPI steps.
     gpu_device: str | None = None
@@ -572,6 +677,7 @@ def prepare_launch_environment(
         "cuda_cache_path": cuda_cache_path,
         "cudart_shim_applied": cudart_shim_applied,
         "rocr_shim_applied": rocr_shim_applied,
+        "tensile_stage_applied": tensile_stage_applied,
         "gpu_device": gpu_device,
         "gpu_action": gpu_action,
         "rank_threads": target_env.get("LORRAX_RANK_THREADS"),

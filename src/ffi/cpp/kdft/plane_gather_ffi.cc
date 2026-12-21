@@ -40,7 +40,7 @@ static constexpr long long kLds = LRX_LEG_BLOCK_LDS;   // 64 KiB on ROCM (common
 static constexpr int kFactorMax = 40;                   // the direct-DFT factor line (ffi.fft.KCONV_AXIS_MAX)
 static constexpr int kThreads = 256;
 static constexpr int kPbMax = 8;
-static constexpr int kGridCap = 110 * 16;               // grid-stride: 110 CUs
+static constexpr int kGridBlocksPerCu = 16;             // grid-stride: enough tiles in flight per CU
 
 static ffi::Error fail(const char* gate, const std::string& why,
                        ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
@@ -168,7 +168,8 @@ static ffi::Error Gather(lrx::gpu::Stream stream, ffi::AnyBuffer F, ffi::AnyBuff
     const void* fp = F.untyped_data();
     void* yp = Y->untyped_data();
     void* args[] = {(void*)&fp, (void*)&yp, (void*)&g};
-    const long long blocks = std::min<long long>((planes + k->pb - 1) / k->pb, kGridCap);
+    const long long grid_cap = static_cast<long long>(lrx::gpu::current_device_multiprocessor_count()) * kGridBlocksPerCu;
+    const long long blocks = std::min<long long>((planes + k->pb - 1) / k->pb, grid_cap);
     const rtc::Result r = rtc::driver_api().LaunchKernel(k->fn, static_cast<unsigned>(blocks), 1, 1, kThreads, 1, 1,
                                                          static_cast<unsigned>(k->smem), reinterpret_cast<rtc::Stream>(stream),
                                                          args, nullptr);

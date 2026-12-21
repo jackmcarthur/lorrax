@@ -19,8 +19,7 @@
 //                      Python wrapper → per-slice col-major local block.
 //   B : (Nq, N, NRHS)  same treatment.
 //   X : same layout as B; solved in place (wrapper aliases B → X).
-//   LU: same layout as A; the factors (wrapper aliases A → LU).  The ABI-6
-//       target has no LU output and writes the factors into A.
+//   LU: same layout as A; the factors (wrapper aliases A → LU).
 // descA/descB use SQUARE blocks g = N / max(Px, Py) — pXgetrf requires
 // MB_A == NB_A, which restricts meshes to square or 1-D (the wrapper
 // validates; on those meshes block-cyclic == JAX's contiguous shards).
@@ -326,17 +325,6 @@ static ffi::Error SolveLuFactorsDispatch(
                    nq, n, nrhs, g, nb_b, ctx_key);
 }
 
-// The factors land in A, which this target does not declare as an output.
-static ffi::Error SolveLuDispatch(
-    ffi::AnyBuffer A, ffi::AnyBuffer B, ffi::Result<ffi::AnyBuffer> X_out,
-    int64_t nq, int64_t n, int64_t nrhs, int64_t g, int64_t nb_b, int64_t ctx_key)
-{
-    return SolveLu(A, B, X_out, A.untyped_data(),
-                   static_cast<int64_t>(A.element_count()),
-                   A.element_type(),
-                   nq, n, nrhs, g, nb_b, ctx_key);
-}
-
 }  // namespace lorrax_ffi::scalapack_solve_lu
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
@@ -353,18 +341,3 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int64_t>("g")              // square block: N / max(Px, Py)
         .Attr<int64_t>("nb_b")           // B col block: NRHS/Py (or NRHS if Py==1)
         .Attr<int64_t>("ctx_key"));   // MeshCtx (cpp/mesh/)
-
-// Replaced by lorrax_scalapack_batched_solve_lu_factors; kept for ABI-6 trees, deleted at the next ABI bump.
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    ScalapackBatchedSolveLuHostFfi,
-    lorrax_ffi::scalapack_solve_lu::SolveLuDispatch,
-    xla::ffi::Ffi::Bind()
-        .Arg<xla::ffi::AnyBuffer>()      // A (the factors overwrite it)
-        .Arg<xla::ffi::AnyBuffer>()      // B
-        .Ret<xla::ffi::AnyBuffer>()      // X (aliased to B)
-        .Attr<int64_t>("nq")
-        .Attr<int64_t>("n")
-        .Attr<int64_t>("nrhs")
-        .Attr<int64_t>("g")
-        .Attr<int64_t>("nb_b")
-        .Attr<int64_t>("ctx_key"));

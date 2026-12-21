@@ -658,7 +658,7 @@ def _coulomb_local_floor_bytes(proposed, batch: int, n: int, dtype, mesh_xy) -> 
     Never calls ``response_dense_workspace(..., layout="local")`` (which compiles
     a local batched GEMM on CUDA).
     """
-    from distrib_la import ROUTE_BATCH_RESHARD, local_eigh_workspace, mesh_platform
+    from distrib_la import ROUTE_BATCH_RESHARD, local_eigh_workspace
     from lxkit import memory
     ranks = max(1, int(mesh_xy.size))
     dt = np.dtype(dtype)
@@ -682,7 +682,7 @@ def _coulomb_local_floor_bytes(proposed, batch: int, n: int, dtype, mesh_xy) -> 
     )
     eigh_ws_lb = (
         int(local_eigh_workspace(mesh_xy, local_b, int(n), dt, batched=True))
-        if (mesh_platform(mesh_xy) == "CUDA" and uses_batch_reshard)
+        if uses_batch_reshard
         else 0
     )
     ctx_lb = int(memory.contexts().at(ranks)) if (ranks > 1 and uses_distributed_ctx) else 0
@@ -918,8 +918,9 @@ def _should_stage_coulomb_roots(meta, config, bank_io, mesh_xy, q_span, v_src, *
     )
     budget = float(device_budget_bytes())
     ctx_b = float(_lx_mem.contexts().at(ranks)) if ranks > 1 else 0.0
+    from lxkit import leg_for_platform as _leg_for_plat
     lu_ws = 0.0
-    if ranks > 1 and plat in ("CUDA", "ROCM") and budget > 0.0:
+    if ranks > 1 and _leg_for_plat(plat).accelerator and budget > 0.0:
         try:
             rm = dyson_room(
                 n_packed, nq, ranks, budget, ctx_b,

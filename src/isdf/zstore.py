@@ -448,6 +448,49 @@ class ZStore(CollectiveIOGuard):
             from file_io.slab_io import ZDiskSpill
             scratch_dir = os.path.dirname(os.path.abspath(self.path)) or "."
             tag = os.path.basename(self.path) or "zstore"
+            # Symmetrically route shared-FS ZDiskSpill to verified node-local NVMe
+            # iff ALL ranks see verified NVMe AND every node satisfies free-space checks.
+            import socket
+            import zlib
+            from common.collectives import all_gather_processes
+            from common.gpu_utils import statvfs_free_bytes
+            from common.host_spill import _prefer_verified_local_nvme
+            from file_io._rank_local_scratch import align_bytes, promised_scratch_bytes
+
+            scratch_abs = os.path.abspath(scratch_dir)
+            nvme_cand = _prefer_verified_local_nvme(scratch_abs)
+            nvme_abs = os.path.abspath(nvme_cand)
+            has_nvme = bool(nvme_abs != scratch_abs)
+            if has_nvme:
+                nvme_free_raw = statvfs_free_bytes(nvme_abs)
+                nvme_free_local = -1 if nvme_free_raw is None else int(nvme_free_raw)
+                nvme_promised_local = int(promised_scratch_bytes(nvme_abs))
+            else:
+                nvme_free_local = -1
+                nvme_promised_local = 0
+            host_id = int(zlib.crc32(socket.gethostname().encode()))
+            batch_bytes = self.Q * self.n_Gt * self.c * self.g_tile * 16
+            rank_need = self.n_batch * max(4096, align_bytes(batch_bytes) * max(1, len(mesh.local_devices)))
+            probe = np.asarray(
+                (1 if has_nvme else 0, nvme_free_local, nvme_promised_local, host_id, rank_need),
+                dtype=np.int64,
+            )
+            agreed = np.asarray(all_gather_processes(probe), dtype=np.int64).reshape(-1, 5)
+            if bool(agreed[:, 0].all()):
+                by_host: dict[int, list] = {}
+                for row in agreed:
+                    by_host.setdefault(int(row[3]), []).append(row)
+                nvme_ok = True
+                for host_rows in by_host.values():
+                    node_frees = [int(r[1]) for r in host_rows if int(r[1]) >= 0]
+                    node_free = min(node_frees) if node_frees else -1
+                    node_promised = sum(int(r[2]) for r in host_rows)
+                    node_need = sum(int(r[4]) for r in host_rows)
+                    if node_free < 0 or (node_need + node_promised > node_free):
+                        nvme_ok = False
+                        break
+                if nvme_ok:
+                    scratch_dir = nvme_abs
             spill_stage = min(
                 _MAX_ZSTORE_ASYNC_STAGE_BYTES,
                 max(4096, 2 * self._stage_cap),

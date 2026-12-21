@@ -434,9 +434,9 @@ def main(argv=None):
                         default=None,
                         help="QE's noncollinear GGA branch (magnetic runs; "
                              "the .save does not record it)")
+    from distrib_la import EIGH_BACKENDS
     parser.add_argument("--eigh-backend",
-                        choices=("auto", "off", "distributed", "cusolvermp",
-                                 "elpa", "scalapack", "one_device"),
+                        choices=EIGH_BACKENDS,
                         default="auto",
                         help="eigh backend policy ('auto' engages distributed "
                              "eigh when over budget or nk=1 and available; "

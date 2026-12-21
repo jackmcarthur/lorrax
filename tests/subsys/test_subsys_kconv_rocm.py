@@ -550,10 +550,12 @@ enum hipMemcpyKind { hipMemcpyHostToDevice = 1, hipMemcpyDeviceToHost = 2, hipMe
 #define hipStreamNonBlocking 1u
 #define hipEventDisableTiming 2u
 #define hipHostMallocDefault 0u
+enum hipDeviceAttribute_t { hipDeviceAttributeMultiprocessorCount = 63 };
 struct hipDeviceProp_t { char gcnArchName[256]; };
 extern "C" {
 const char* hipGetErrorName(hipError_t); const char* hipGetErrorString(hipError_t);
 hipError_t hipGetDevice(int*); hipError_t hipSetDevice(int);
+hipError_t hipDeviceGetAttribute(int*, hipDeviceAttribute_t, int);
 hipError_t hipStreamCreateWithFlags(hipStream_t*, unsigned); hipError_t hipStreamDestroy(hipStream_t);
 hipError_t hipStreamSynchronize(hipStream_t); hipError_t hipStreamWaitEvent(hipStream_t, hipEvent_t, unsigned);
 hipError_t hipEventCreateWithFlags(hipEvent_t*, unsigned); hipError_t hipEventDestroy(hipEvent_t);
@@ -1392,10 +1394,11 @@ def test_lg_project_kernel_portability_and_nvrtc():
                 check=True,
             )
 
-    # Verify exact headerless NVRTC compilation and 0-stack / 0-spill ptxas sm_80 across all 4 entries.
+    # Verify exact headerless NVRTC compilation and 0-stack / 0-spill ptxas sm_80 across all 10 entries
+    # (4 lrx_lg_project_* + 4 lrx_lg_presum_* + 2 lrx_lg_copy_trim_*).
     ptx = _nvrtc_compile_to_ptx(lg, "lrx_lg_project.cu", ["-std=c++17", "--gpu-architecture=compute_80"])
     if ptx is not None:
-        _ptxas_sm80_assert_zero_spills(ptx, expected_entries=4)
+        _ptxas_sm80_assert_zero_spills(ptx, expected_entries=10)
 
 
 # ==========================================================================

@@ -349,11 +349,14 @@ def devices_lines(facts: Mapping, *, mesh_role: str | None,
             ranks += f" ({p // n_nodes} ranks/node)"
     else:
         ranks = str(p)
+    from lxkit import leg_for_platform, normalize_platform
     ndev = int(facts.get("n_devices", 0))
     nlocal = int(facts.get("n_local_devices", 0))
     kind = str(facts.get("device_kind", "unknown"))
+    plat = normalize_platform(facts=facts)
+    leg = leg_for_platform(plat) if plat is not None else None
     backend = str(facts.get("backend", "unknown")).lower()
-    gpu = backend in ("gpu", "cuda", "rocm")
+    gpu = bool(leg.accelerator) if leg is not None else (backend == "gpu")
     per_rank = f", {nlocal} per rank" if nlocal else ""
     memory = facts.get("device_memory") or {}
     card = f" ({memory['total'] / 1e9:.2f} GB)" if memory.get("total") else ""
@@ -421,8 +424,12 @@ def devices_lines(facts: Mapping, *, mesh_role: str | None,
             lines += message_lines(warning, indent=2)
     tail: list[tuple[str, str]] = []
     if verbose:
-        collectives = ("NCCL" if gpu else
-                       str((facts.get("collectives") or {}).get("impl", "local")).upper())
+        if leg is not None and leg.accelerator and leg.collective_library:
+            collectives = leg.collective_library.upper()
+        else:
+            collectives = str(
+                (facts.get("collectives") or {}).get("impl", "gpu" if gpu else "local")
+            ).upper()
         on = (f" on {ndev} GPU{'' if ndev == 1 else 's'}" if gpu else
               f" on {ndev} {backend.upper()} device{'' if ndev == 1 else 's'}")
         tail.append(("JAX", f"{facts.get('jax_version', 'unknown')} / jaxlib "

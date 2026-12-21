@@ -158,7 +158,8 @@ def test_w34_b3_b_streamed_bank_release_and_read_runs_start_agreement(tmp_path, 
         bank.release()
     assert any(st == "streamed_bank.release" and isinstance(e, OSError) for e, st in agreed), agreed
 
-    # 2) read_runs() MUST agree _start() failure BEFORE calling _unpack (no compile deadlock!)
+    # 2) read_runs() feeds exact-shape zero dummy into _unpack on _start() failure (zero compile deadlock!)
+    #    and surfaces the agreed error once in streamed_bank.read (hoisted single KV collective).
     from file_io import _slab_io_rank as slab_io_rank
 
     bank2 = StreamedBank(
@@ -184,10 +185,10 @@ def test_w34_b3_b_streamed_bank_release_and_read_runs_start_agreement(tmp_path, 
         monkeypatch.setattr(slab_io_rank, "agree_io_error", _spy_agree)
         monkeypatch.setattr(bank2, "_start", _boom_start)
         with pytest.raises(RuntimeError, match="injected-read-start-enoent"):
-            list(bank2.read_runs([(0, n_out)]))
-        assert unpack_calls == 0, "_unpack must NOT be called when _start() fails!"
+            list(bank2.reader([(0, n_out)]))
+        assert unpack_calls >= 1, "_unpack must run in lockstep with exact-shape dummy zeros on _start() failure"
         assert any(
-            st == "streamed_bank.read_start" and isinstance(e, OSError) for e, st in agreed
+            st == "streamed_bank.read" and isinstance(e, OSError) for e, st in agreed
         ), agreed
     finally:
         bank2.release(suppress_error=True)
@@ -272,11 +273,14 @@ def test_w34_b3_c_disk_pole_store_strip_agree_before_insert_and_release(tmp_path
         with pytest.raises(RuntimeError, match="injected-strip2-eio"):
             store.read_subtile_field(None, "B", 0, store.ml, 0, store.nl, p_lo=0, p_hi=1, q_indices=(0, 1))
 
-        # First strip agreed (None) -> inserted; second strip failed -> agreed (OSError) BEFORE insert!
-        assert events[0].startswith("agree:None:disk_poles.read_subtile.B"), events
-        assert events[1] == "insert", events
-        assert events[2].startswith("agree:OSError:disk_poles.read_subtile.B"), events
-        assert len(events) == 3, f"insert must NOT execute after failed strip agreement: {events}"
+        # Hoisted single agreement: every strip runs insert_prog in lockstep (exact-shape dummy zeros
+        # after failure, zero compile-agreement deadlock), and ONE agree_io_error fires after the loop!
+        agree_events = [e for e in events if e.startswith("agree:")]
+        insert_events = [e for e in events if e == "insert"]
+        assert len(insert_events) >= 2, events
+        assert len(agree_events) == 1, f"expected 1 hoisted agree_io_error after loop, got {events}"
+        assert agree_events[0].startswith("agree:OSError:disk_poles.read_subtile.B"), events
+        assert events[-1] == agree_events[0], f"hoisted agree must fire after all lockstep inserts: {events}"
 
         # Also verify MemoryError is treated as an agreed I/O error
         assert store._is_io_err(MemoryError("oom"))

@@ -1518,14 +1518,21 @@ def test_dmma_sm_gating_and_hopper_sources():
     kconv_outer = (root / "src/ffi/cpp/cufft/kconv_outer_cuda_ffi.cc").read_text()
     mathdx_cc = (root / "src/ffi/cpp/cufft/kconv_mathdx_cuda_ffi.cc").read_text()
 
-    assert "sm == 80 || sm == 90" in ag_host
+    assert "sm == 80 || sm == 90 || sm == 100" in ag_host
+    assert "if (sm == 90 || sm == 100)" in ag_host
     assert "gfx950" in ag_host
     assert "tm = 128;" in ag_host and "for (int s = 6; s >= 4; --s)" in ag_host
-    assert "__CUDA_ARCH__ != 800 && __CUDA_ARCH__ != 900" in ag_kern
+    assert "__CUDA_ARCH__ != 800 && __CUDA_ARCH__ != 900 && __CUDA_ARCH__ != 1000" in ag_kern
     assert "STAGES >= 2 && STAGES <= 6" in ag_kern
-    assert "__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900" in as_kern
+    assert "__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000" in as_kern
     assert "has_full_rate_dmma" in kconv_outer
-    assert "__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900" in kconv_outer
+    assert "sm == 80 || sm == 90 || sm == 100" in kconv_outer
+    assert "__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000" in kconv_outer
+    for label, text in (("active_gemm_device_ffi.cc", ag_host),
+                        ("active_gemm_kernel.h", ag_kern),
+                        ("active_dev_kernel.h", as_kern),
+                        ("kconv_outer_cuda_ffi.cc", kconv_outer)):
+        assert ">= 800" not in text, f"broad >= 800 guard must stay absent in {label}"
     assert "pair_smem_budget" in mathdx_cc and "plane_group_budget" in mathdx_cc
 
 
@@ -1584,7 +1591,7 @@ constexpr cudaError_t cudaErrorMemoryAllocation = 2;
 constexpr unsigned int cudaStreamNonBlocking = 1;
 constexpr unsigned int cudaEventDisableTiming = 2;
 enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2, cudaMemcpyDeviceToDevice = 3 };
-enum cudaDeviceAttr { cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76 };
+enum cudaDeviceAttr { cudaDevAttrMultiProcessorCount = 16, cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76 };
 inline const char* cudaGetErrorName(cudaError_t) { return "cudaSuccess"; }
 inline const char* cudaGetErrorString(cudaError_t) { return "ok"; }
 inline cudaError_t cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }

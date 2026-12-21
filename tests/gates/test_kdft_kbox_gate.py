@@ -340,7 +340,7 @@ def gate_cases_rspace(mesh, which=("9", "11"), big=True):
             "arm m11 7^3 ns2 -> split": F.kdft_kbox_arm(11, (7, 7, 7), 2)[0],
             "arm m11 8^3 ns2 -> split": F.kdft_kbox_arm(11, (8, 8, 8), 2)[0],
             "arm m11 12^3 ns2 -> split": F.kdft_kbox_arm(11, (12, 12, 12), 2)[0],
-            "arm m11 13^3 ns1 -> split3": F.kdft_kbox_arm(11, (13, 13, 13), 1)[0],
+            "arm m11 13^3 ns1 -> split": F.kdft_kbox_arm(11, (13, 13, 13), 1)[0],
             "arm m11 16^3 ns4 -> split3": F.kdft_kbox_arm(11, (16, 16, 16), 4)[0],
             "arm m11 24x24x1 ns2 -> split": F.kdft_kbox_arm(11, (24, 24, 1), 2)[0],
             "arm m11 16x16x1 ns1 -> split": F.kdft_kbox_arm(11, (16, 16, 1), 1)[0],

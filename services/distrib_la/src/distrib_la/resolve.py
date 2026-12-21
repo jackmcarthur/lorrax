@@ -90,6 +90,8 @@ __all__ = [
     "one_device_max_n",
     "size_route_note",
     "BACKEND_CHOICES",
+    "VENDOR_DISTRIBUTED_BACKENDS",
+    "DISTRIBUTED_PROVIDERS",
     "EIGH_BACKENDS",
     "CHOLESKY_BACKENDS",
     "LU_BACKENDS",
@@ -159,6 +161,10 @@ REMOVED_BACKENDS = {
 EIGH_BACKENDS = BACKEND_CHOICES["eigh"]
 CHOLESKY_BACKENDS = BACKEND_CHOICES["cholesky"]
 LU_BACKENDS = BACKEND_CHOICES["solve_lu"]
+
+#: Concrete vendor distributed linear-algebra provider names.
+VENDOR_DISTRIBUTED_BACKENDS: frozenset[str] = frozenset({"cusolvermp", "scalapack", "elpa"})
+DISTRIBUTED_PROVIDERS: frozenset[str] = VENDOR_DISTRIBUTED_BACKENDS
 
 #: Device vendor → the FFI platform key this package speaks: lxkit's one
 #: map, one entry per leg of ``lxkit.LEGS`` (``cuda`` → ``CUDA``, ``rocm`` →
@@ -601,9 +607,13 @@ def resolve_backend(op: str, requested: str, mesh_xy, *,
     * ``cholesky`` / ``solve_lu``: ``cusolvermp`` on a true-2D
       (px>=2 and py>=2) CUDA mesh when its handler is compiled, else
       ``native`` (announced on rank 0 when the demote is geometry-driven,
-      i.e. the handler IS compiled but the mesh is 1-D).  Never an FFI
-      backend on a CPU mesh.  An EXPLICIT ``cusolvermp`` (or
-      ``distributed`` resolving to it) on a 1-D mesh refuses at guard 5
+      i.e. the handler IS compiled but the mesh is 1-D).  On a real
+      multi-process CPU mesh (``px*py > 1``, ``nproc == ndev``, square or
+      1-D, ``n is None or n >= 256`` divisible by ``px, py``), ``solve_lu``
+      selects ``scalapack`` when its host handler is usable (announcing via
+      ``_announce_auto_capability_demote`` if a built host library is
+      unusable/partial).  An EXPLICIT ``cusolvermp`` / ``scalapack`` (or
+      ``distributed`` resolving to it) on an invalid mesh refuses at guard 5
       instead of demoting.
     """
     if op not in BACKEND_CHOICES:
@@ -649,7 +659,22 @@ def resolve_backend(op: str, requested: str, mesh_xy, *,
                 raise ValueError("native2d solve_lu requires n divisible by both mesh axes")
         return NATIVE2D
     if requested == "auto":
-        if op == "eigh" or mesh_is_cpu(mesh_xy):
+        if op == "eigh":
+            return NATIVE
+        if mesh_is_cpu(mesh_xy):
+            if op == "solve_lu":
+                ndev = int(mesh_xy.devices.size)
+                nproc = _process_count()
+                target, _ = _SPEC[("solve_lu", "scalapack")]
+                square_or_1d = not (px > 1 and py > 1 and px != py)
+                n_fits = (n is None) or (int(n) >= 256 and int(n) % px == 0 and int(n) % py == 0)
+                if px * py > 1 and nproc == ndev and square_or_1d and n_fits:
+                    usable, why = loader.probe_target(target, "cpu")
+                    if usable:
+                        return "scalapack"
+                    why_s = str(why or "")
+                    if "LibraryNotBuilt" not in why_s and "not built" not in why_s.lower():
+                        _announce_auto_capability_demote(op, target, "cpu")
             return NATIVE
         platform = mesh_platform(mesh_xy)
         candidate = _AUTO_FFI.get((op, platform))

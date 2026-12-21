@@ -2734,7 +2734,7 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
                           and eig.batched_route != ROUTE_BATCH_RESHARD)
                       else None)
         use_donate_first = bool(
-            donate and eig.backend == "cusolvermp" and dist_route is not None
+            donate and getattr(eig, "supports_donated_first", False) and dist_route is not None
             and hasattr(eig, "make_donated_first_jit")
         )
 

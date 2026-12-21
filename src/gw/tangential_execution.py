@@ -1050,7 +1050,7 @@ def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend="auto"):
         room=eigh_room, workspace_bytes=eigh_c,
         whole_mesh_available=(int(mesh.size) > 1 and req_str != "off"),
         requested=req_str,
-        backend=req_str if req_str in ("cusolvermp", "scalapack", "elpa") else None,
+        backend=req_str if req_str in distrib_la.VENDOR_DISTRIBUTED_BACKENDS else None,
         record=False,
     )
     prefer_mesh_speed = local_fits and not dec.local_batch
@@ -1162,7 +1162,7 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
     n_dense = max(1, int((selection or {}).get('sample_batch', 1)))
     n_held = max(1, int(held_batch))
     req_str = str(getattr(resolution, 'eigh_backend', 'auto') if resolution is not None else 'auto').strip().lower()
-    req_backend = req_str if req_str in ("cusolvermp", "scalapack", "elpa") else None
+    req_backend = req_str if req_str in distrib_la.VENDOR_DISTRIBUTED_BACKENDS else None
     whole_ok = ranks > 1 and req_str != "off"
     width = min(nq_i, ranks)
     if max_width is not None:

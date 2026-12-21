@@ -371,19 +371,20 @@ def test_w40_distrib_la_plan_legs_capability_dispatch(monkeypatch):
     monkeypatch.setattr(memory, "contexts", lambda **_kw: memory.Term(3.6 * _GB, source="mock ctx"))
     monkeypatch.setattr(_cusolvermp, "has_context", lambda _m: False)
 
-    # Pick n=8192, nb=1 on P=4 where speed crossover prefers distributed-face, and room=10 GiB
-    # fits distributed workspace + 0 ctx (ROCm) while unopened 3.6 GB ctx exceeds room when provider_bytes=8 GiB.
+    # Pick n=12288, nb=1 on P=4 (above ELPA's calibrated 11264 P=4 crossover so both legs prefer
+    # distributed-face on speed), with room=20 GiB and provider_bytes=18 GiB: fits distributed
+    # workspace + 0 ctx (ROCm) while unopened 3.6 GB ctx exceeds room on CUDA (local-batch ~13.3 GB fits).
     dec_rocm = plan_mod.decide_route(
-        "eigh", nb=1, n=8192, dtype=np.complex128, mesh=m4_rocm, room=10 * _GIB,
-        whole_mesh_available=True, provider_bytes=8 * _GIB, platform="ROCM",
+        "eigh", nb=1, n=12288, dtype=np.complex128, mesh=m4_rocm, room=20 * _GIB,
+        whole_mesh_available=True, provider_bytes=18 * _GIB, platform="ROCM",
     )
     dec_cuda = plan_mod.decide_route(
-        "eigh", nb=1, n=8192, dtype=np.complex128, mesh=m4_cuda, room=10 * _GIB,
-        whole_mesh_available=True, provider_bytes=8 * _GIB, platform="CUDA",
+        "eigh", nb=1, n=12288, dtype=np.complex128, mesh=m4_cuda, room=20 * _GIB,
+        whole_mesh_available=True, provider_bytes=18 * _GIB, platform="CUDA",
     )
     assert dec_rocm.route == "distributed-face"
-    assert dec_rocm.workspace_bytes == 8 * _GIB
-    # On CUDA, 8 GiB + 3.6 GB = 12.19 GB > 10 GiB room -> refuses distributed-face in favor of local-batch.
+    assert dec_rocm.workspace_bytes == 18 * _GIB
+    # On CUDA, 18 GiB + 3.6 GB = 22.93 GB > 20 GiB room -> refuses distributed-face in favor of local-batch.
     assert dec_cuda.route == "local-batch"
 
     # 3. _measured_rounds consults eigh_workspace_external: calls local_eigh_workspace on CUDA, skips on ROCm.

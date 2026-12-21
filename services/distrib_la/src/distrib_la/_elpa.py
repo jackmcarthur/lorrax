@@ -126,7 +126,31 @@ def _align(b: float) -> int:
 _AGREED_ELPA_THREADS: int | None = None
 
 
+def _elpa_uses_openmp() -> bool:
+    """True unless the loaded ROCm FFI library reports ELPA built with --disable-openmp.
+
+    Defaults to ``True`` when the ROCm ``.so`` is not loaded or predates
+    ``lrx_elpa_has_openmp`` so CPU unit tests and legacy builds stay conservative.
+    """
+    import ctypes
+    lib = loader._LIBS.get("ROCM")
+    if lib is None:
+        return True
+    fn = getattr(lib, "lrx_elpa_has_openmp", None)
+    if fn is None:
+        return True
+    try:
+        if isinstance(fn, ctypes._CFuncPtr):
+            fn.argtypes = []
+            fn.restype = ctypes.c_int
+        return bool(int(fn()))
+    except Exception:
+        return True
+
+
 def _local_elpa_threads() -> int:
+    if not _elpa_uses_openmp():
+        return 1
     import os
     try:
         aff = max(1, len(os.sched_getaffinity(0)))
@@ -144,7 +168,10 @@ def _local_elpa_threads() -> int:
 def elpa_threads() -> int:
     """ELPA's OpenMP thread count in this process, aligned with C++ ``affinity_threads()``.
 
-    Takes ``OMP_NUM_THREADS``'s first positive value when set, capped by the
+    Returns ``1`` directly (skipping the startup KV collective) when the loaded
+    ROCm FFI library reports ELPA was built with ``--disable-openmp`` (saving
+    384 MiB/rank of unused rocBLAS handle workspaces at ``T = 7``).  Otherwise
+    takes ``OMP_NUM_THREADS``'s first positive value when set, capped by the
     process's CPU affinity count (falling back to affinity count or
     ``os.cpu_count()`` when unset, minimum 1).  When ``jax.process_count() > 1``,
     agrees the minimum across all ranks once via host coordination and caches it
@@ -153,6 +180,8 @@ def elpa_threads() -> int:
     per object.
     """
     global _AGREED_ELPA_THREADS
+    if not _elpa_uses_openmp():
+        return 1
     if int(jax.process_count()) <= 1:
         return _local_elpa_threads()
     if _AGREED_ELPA_THREADS is not None:

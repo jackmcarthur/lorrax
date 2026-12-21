@@ -701,8 +701,8 @@ def compute_screening(
             W_by_role[role] = W
             return
         W_by_role[role] = dataclasses.replace(W, values=collectives.spill_to_host(W.values))
-        from .ppm_pipeline import release_cusolvermp_workspace
-        release_cusolvermp_workspace(mesh_xy)
+        from .ppm_pipeline import release_la_workspace
+        release_la_workspace(mesh_xy)
 
     for idx, req in enumerate(requests):
         if req.role == "static":
@@ -793,7 +793,7 @@ def _compute_static_w_host_staged(
     from ffi import _services
     _services.ensure_on_path()
     from symmetry_maps import QirrOperator, q_negation_index, unfold_isdf_operator
-    from .ppm_pipeline import release_cusolvermp_workspace
+    from .ppm_pipeline import release_la_workspace
     from .qsgw_head import can_eagerly_fold_screening_head, fold_screening_head_role
     from .v_q_g_flat import q_wedge
     from .w_isdf import solve_w
@@ -1135,7 +1135,7 @@ def _compute_static_w_host_staged(
                 if _w0_writer is not None:
                     direct_w0_state["elapsed_s"] = float(_w0_writer.elapsed_s) + float(_w0_close_extra)
 
-    release_cusolvermp_workspace(mesh_xy)
+    release_la_workspace(mesh_xy)
     return W0_op_host, W0_gamma
 
 
@@ -1186,7 +1186,7 @@ def compute_screening_host_staged(
         _scale_hist16_int64,
         finalize_host_staged_gn_ppm_fit,
     )
-    from .ppm_pipeline import release_cusolvermp_workspace
+    from .ppm_pipeline import release_la_workspace
     from .ppm_sigma import PPMBuildResult
     from .production_report import log_stage_row
     from .qsgw_head import (
@@ -1820,7 +1820,7 @@ def compute_screening_host_staged(
         if chi0_disk_spill is not None:
             chi0_disk_spill.close(suppress_error=True, agree=False)
 
-    release_cusolvermp_workspace(mesh_xy)
+    release_la_workspace(mesh_xy)
     if W_probe_gamma_box[0] is not None:
         gamma_rows["probe"] = W_probe_gamma_box[0]
 

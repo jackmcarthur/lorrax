@@ -41,7 +41,21 @@
 set -euo pipefail
 ulimit -c 0
 LORRAX_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ROOT="${LORRAX_ELPA_ROOT:-$HOME/software/elpa_builds}"
+# Safe non-NFS default for ELPA sources + immutable prefixes (never silently
+# write multi-GB builds into Frontier's 50 GB NFS $HOME quota).
+if [[ -n "${LORRAX_ELPA_ROOT:-}" ]]; then
+    ROOT="$LORRAX_ELPA_ROOT"
+elif [[ -n "${MEMBERWORK:-}" ]]; then
+    ROOT="${MEMBERWORK}/${SLURM_JOB_ACCOUNT:-mat280}/lorrax/elpa_builds"
+elif [[ -n "${SCRATCH:-}" ]]; then
+    ROOT="${SCRATCH}/lorrax/elpa_builds"
+elif [[ -d "/lustre/orion/${SLURM_JOB_ACCOUNT:-mat280}/scratch/${USER:-$(id -un)}" ]]; then
+    ROOT="/lustre/orion/${SLURM_JOB_ACCOUNT:-mat280}/scratch/${USER:-$(id -un)}/lorrax/elpa_builds"
+else
+    echo "[elpa] ERROR: LORRAX_ELPA_ROOT is unset and no MEMBERWORK, SCRATCH, or /lustre/orion scratch directory is available." >&2
+    echo "[elpa] Refusing to default to NFS \$HOME (50 GB quota). Export LORRAX_ELPA_ROOT to a Lustre/scratch path." >&2
+    exit 2
+fi
 ELPA_VERSION="2026.02.001"
 ELPA_SHA256="a379f27f4dbd27b2ee45017afec656d064301e97150c874649bdfd64957b75ed"
 ELPA_URL="https://elpa.mpcdf.mpg.de/software/tarball-archive/Releases/$ELPA_VERSION/elpa-$ELPA_VERSION.tar.gz"
@@ -50,6 +64,7 @@ SCALAPACK_SHA256="a2f0c9180a210bf7ffe126c9cb81099cf337da1a7120ddb4cbe4894eb7b7d0
 SCALAPACK_URL="https://github.com/Reference-ScaLAPACK/scalapack/archive/refs/tags/v$SCALAPACK_VERSION.tar.gz"
 ROCM_MOD="${LORRAX_OLCF_ROCM:-rocm/7.14.1}"
 GFX="${LORRAX_ELPA_GFX:-gfx90a}"
+ARCH_FLAGS="${LORRAX_ELPA_ARCH_FLAGS:--march=native}"
 JOBS="${LORRAX_ELPA_MAKE_J:-16}"
 # Default OPENMP=0 so ELPA enables direct GPU-to-GPU RCCL (--enable-gpu-ccl=rccl) instead of
 # staging every 1-stage Householder collective GPU->Host->MPICH->Host->GPU.
@@ -62,8 +77,13 @@ BLAS_DIR="${LORRAX_ROCM_BLAS_DIR:-$HOME/software/openblas_seq/install}"
 BLAS_LIB="$BLAS_DIR/lib/libopenblas.so"
 
 if ! type module >/dev/null 2>&1; then
-    # shellcheck disable=SC1091
-    source /usr/share/lmod/lmod/init/bash 2>/dev/null || source /opt/cray/pe/lmod/lmod/init/bash
+    if [[ -r /usr/share/lmod/lmod/init/bash ]]; then
+        # shellcheck disable=SC1091
+        source /usr/share/lmod/lmod/init/bash
+    elif [[ -r /opt/cray/pe/lmod/lmod/init/bash ]]; then
+        # shellcheck disable=SC1091
+        source /opt/cray/pe/lmod/lmod/init/bash
+    fi
 fi
 export LMOD_PAGER=none
 # shellcheck disable=SC1091
@@ -74,7 +94,7 @@ grep -q 'USE_THREAD=0' "$BLAS_DIR/LORRAX_BUILD_FLAGS" && grep -q 'USE_LOCKING=1'
 
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 KEY=$( { cat "${BASH_SOURCE[0]}"; echo "$ELPA_SHA256 $SCALAPACK_SHA256 $(sha "$(readlink -f "$BLAS_LIB")")";
-         echo "openmp=$OPENMP $ROCM_MOD $GFX $LORRAX_OLCF_PRGENV_MODULE $LORRAX_OLCF_MPICH_MODULE $LORRAX_OLCF_MPICH_ROOT"; } \
+         echo "openmp=$OPENMP arch=$ARCH_FLAGS $ROCM_MOD $GFX $LORRAX_OLCF_PRGENV_MODULE $LORRAX_OLCF_MPICH_MODULE $LORRAX_OLCF_MPICH_ROOT"; } \
        | sha256sum | cut -c1-12)
 PREFIX="$ROOT/elpa-$ELPA_VERSION-$KEY"
 if [[ "${1:-}" == "--print-prefix" ]]; then echo "$PREFIX"; exit 0; fi
@@ -93,13 +113,28 @@ if [[ -e "$PREFIX/LORRAX_ELPA_COMPLETE" ]]; then
     echo "[elpa] prefix exists (immutable): $PREFIX"; verify "$PREFIX"; exit 0; fi
 [[ -e "$PREFIX" ]] && { echo "[elpa] ERROR: $PREFIX exists but is incomplete; remove it by hand" >&2; exit 2; }
 
-module load "$LORRAX_OLCF_PRGENV_MODULE"
-lorrax_olcf_pin_mpi
-module load "$LORRAX_OLCF_CMAKE_MODULE" "$ROCM_MOD"
-module unload craype-accel-amd-gfx90a cray-libsci 2>/dev/null || true
-[[ "$CRAY_MPICH_DIR" == "$LORRAX_OLCF_MPICH_ROOT" ]] || { echo "[elpa] ERROR: MPICH=$CRAY_MPICH_DIR, not the pin" >&2; exit 2; }
-: "${ROCM_PATH:?module $ROCM_MOD did not set ROCM_PATH}"
-echo "[elpa] modules: $(module -t list 2>&1 | tr '\n' ' ')"
+if type module >/dev/null 2>&1 && [[ "${LORRAX_ELPA_GENERIC:-0}" != "1" ]]; then
+    module load "$LORRAX_OLCF_PRGENV_MODULE"
+    lorrax_olcf_pin_mpi
+    module load "$LORRAX_OLCF_CMAKE_MODULE" "$ROCM_MOD"
+    module unload craype-accel-amd-gfx90a cray-libsci 2>/dev/null || true
+    [[ "$CRAY_MPICH_DIR" == "$LORRAX_OLCF_MPICH_ROOT" ]] || { echo "[elpa] ERROR: MPICH=$CRAY_MPICH_DIR, not the pin" >&2; exit 2; }
+    echo "[elpa] modules: $(module -t list 2>&1 | tr '\n' ' ')"
+fi
+: "${ROCM_PATH:?ROCM_PATH must be set (load $ROCM_MOD or export ROCM_PATH)}"
+
+# Auto-detect Cray wrappers (cc/CC/ftn) vs standard MPI wrappers (mpicc/mpicxx/mpif90).
+if [[ -n "${LORRAX_ELPA_CC:-}" && -n "${LORRAX_ELPA_CXX:-}" && -n "${LORRAX_ELPA_FC:-}" ]]; then
+    MPI_CC="$LORRAX_ELPA_CC"; MPI_CXX="$LORRAX_ELPA_CXX"; MPI_FC="$LORRAX_ELPA_FC"
+elif command -v cc >/dev/null 2>&1 && command -v CC >/dev/null 2>&1 && command -v ftn >/dev/null 2>&1; then
+    MPI_CC="cc"; MPI_CXX="CC"; MPI_FC="ftn"
+elif command -v mpicc >/dev/null 2>&1 && command -v mpicxx >/dev/null 2>&1 && command -v mpif90 >/dev/null 2>&1; then
+    MPI_CC="mpicc"; MPI_CXX="mpicxx"; MPI_FC="mpif90"
+else
+    echo "[elpa] ERROR: no MPI compiler wrappers found (checked cc/CC/ftn and mpicc/mpicxx/mpif90)" >&2
+    exit 2
+fi
+echo "[elpa] compilers: CC=$MPI_CC CXX=$MPI_CXX FC=$MPI_FC arch=$ARCH_FLAGS"
 echo "[elpa] key=$KEY prefix=$PREFIX"
 
 STAGE="$ROOT/.stage-$KEY"; SRC="$ROOT/src"
@@ -120,7 +155,7 @@ cp "$BLAS_DIR/LORRAX_BUILD_FLAGS" "$P/lib/libopenblas.LORRAX_BUILD_FLAGS"
 tar -C "$STAGE" -xzf "$SRC/scalapack-$SCALAPACK_VERSION.tar.gz"
 cmake -S "$STAGE/scalapack-$SCALAPACK_VERSION" -B "$STAGE/scalapack-build" \
     -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_TESTING=OFF \
-    -DCMAKE_C_COMPILER=cc -DCMAKE_Fortran_COMPILER=ftn \
+    -DCMAKE_C_COMPILER="$MPI_CC" -DCMAKE_Fortran_COMPILER="$MPI_FC" \
     -DCMAKE_C_FLAGS="-O2 -Wno-implicit-function-declaration" \
     -DCMAKE_Fortran_FLAGS="-O2 -fallow-argument-mismatch" \
     -DBLAS_LIBRARIES="$BLAS_LIB" -DLAPACK_LIBRARIES="$BLAS_LIB" \
@@ -246,10 +281,10 @@ RINC="-I$ROCM_PATH/include -I$ROCM_PATH/include/rocsolver -I$ROCM_PATH/include/r
 HIPFLAGS="--offload-arch=$GFX -O3 -std=c++17 -D__HIP_PLATFORM_AMD__ $RINC"
 ( cd "$EB" && "$STAGE/elpa-$ELPA_VERSION/configure" \
     --prefix="$PREFIX" \
-    FC=ftn CC=cc CXX=CC HIPCC="$ROCM_PATH/bin/hipcc" \
-    FCFLAGS="-O3 -march=znver3 -fallow-argument-mismatch -ffree-line-length-none" \
-    CFLAGS="-O3 -march=znver3 -D__HIP_PLATFORM_AMD__ -I$ROCM_PATH/include" \
-    CXXFLAGS="-O3 -march=znver3 -std=c++17 -D__HIP_PLATFORM_AMD__ -I$ROCM_PATH/include" \
+    FC="$MPI_FC" CC="$MPI_CC" CXX="$MPI_CXX" HIPCC="$ROCM_PATH/bin/hipcc" \
+    FCFLAGS="-O3 $ARCH_FLAGS -fallow-argument-mismatch -ffree-line-length-none" \
+    CFLAGS="-O3 $ARCH_FLAGS -D__HIP_PLATFORM_AMD__ -I$ROCM_PATH/include" \
+    CXXFLAGS="-O3 $ARCH_FLAGS -std=c++17 -D__HIP_PLATFORM_AMD__ -I$ROCM_PATH/include" \
     HIPCCFLAGS="$HIPFLAGS" \
     CPPFLAGS="-D__HIP_PLATFORM_AMD__ $RINC" \
     LDFLAGS="-L$P/lib -L$ROCM_PATH/lib -Wl,-rpath,$PREFIX/lib" \
@@ -277,10 +312,12 @@ for s in librocblas.so.5 librocsolver.so.0 libamdhip64.so.7 ${CCL_LIB:+librccl.s
     need "$ELIB" | grep -qx "$s" || need "$ELIB" | grep -q "^${s%%.so*}" || { echo "[elpa] ERROR: libelpa lacks $s" >&2; fail=1; }; done
 for f in "$ELIB"; do
     if need "$f" | grep -qE 'cudart|cublas|libmpi_gtl|libsci'; then echo "[elpa] ERROR: $(basename "$f") links CUDA/GTL/LibSci" >&2; fail=1; fi
-    # the pinned cray-mpich: its C library and (ELPA is Fortran) its Fortran binding
-    if need "$f" | grep -E '^libmpi' | grep -vx "$LORRAX_OLCF_MPI_SONAME" | grep -qvx "${LORRAX_OLCF_MPI_SONAME/libmpi_/libmpifort_}"; then
-        echo "[elpa] ERROR: $(basename "$f") links another MPI" >&2; fail=1; fi
-    if need "$f" | grep -E '^libamdhip64' | grep -qvx 'libamdhip64.so.7'; then echo "[elpa] ERROR: $(basename "$f") links another HIP" >&2; fail=1; fi
+    if [[ "${LORRAX_ELPA_GENERIC:-0}" != "1" ]]; then
+        # Frontier pinned cray-mpich: its C library and (ELPA is Fortran) its Fortran binding
+        if need "$f" | grep -E '^libmpi' | grep -vx "$LORRAX_OLCF_MPI_SONAME" | grep -qvx "${LORRAX_OLCF_MPI_SONAME/libmpi_/libmpifort_}"; then
+            echo "[elpa] ERROR: $(basename "$f") links another MPI" >&2; fail=1; fi
+        if need "$f" | grep -E '^libamdhip64' | grep -qvx 'libamdhip64.so.7'; then echo "[elpa] ERROR: $(basename "$f") links another HIP" >&2; fail=1; fi
+    fi
 done
 need "$ELIB" | grep -q '^libscalapack' && { echo "[elpa] ERROR: libelpa NEEDs a shared ScaLAPACK" >&2; fail=1; }
 nm -D --defined-only "$ELIB" > "$STAGE/elpa.nm"   # (no grep -q on the pipe: pipefail + SIGPIPE)
@@ -295,7 +332,13 @@ if grep -qE "^(p[sdcz](lacpy|tran|tranc|trmm)_|numroc_)$" "$STAGE/elpa.und"; the
 [[ $fail == 0 ]] || exit 1
 
 # --- closure record -----------------------------------------------------------
-"$VENV/bin/python" - "$P" "$PREFIX" "$VENV" "$LORRAX_OLCF_RUNTIME_LIB_DIRS" "$KEY" <<'PY'
+_CLOSURE_PINNED="$LORRAX_OLCF_RUNTIME_LIB_DIRS"
+if [[ "${LORRAX_ELPA_GENERIC:-0}" == "1" ]]; then
+    _CLOSURE_PINNED="${ROCM_PATH}/lib:${BLAS_DIR}/lib"
+    _mpi_ld="$("$MPI_CC" --showme:libdirs 2>/dev/null | awk '{print $1}' || true)"
+    [[ -n "$_mpi_ld" && -d "$_mpi_ld" ]] && _CLOSURE_PINNED="${_CLOSURE_PINNED}:${_mpi_ld}"
+fi
+"$VENV/bin/python" - "$P" "$PREFIX" "$VENV" "$_CLOSURE_PINNED" "$KEY" <<'PY'
 import hashlib, json, os, subprocess, sys, sysconfig, time, pathlib, glob
 stage, final, venv, pinned, key = sys.argv[1:6]
 st = pathlib.Path(stage).resolve()                                 # realpaths throughout

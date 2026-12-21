@@ -808,7 +808,7 @@ def test_p1_1_p1_2_rocm_window_ahead_is_cuda_and_cleanup():
 
     src = inspect.getsource(mpa_sigma.compute_sigma_c_mpa_omega_grid)
     assert "device_vendor" in src
-    assert '== "cuda"' in src
+    assert "supports_async_collectives" in src
     assert "choose_sigma_pole_slabs" in src
     assert "is_tangential_synth=True" in src
 

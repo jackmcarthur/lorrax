@@ -196,15 +196,13 @@ def _collect_ffi_demotions(cache_stats: Mapping | None) -> dict[str, str]:
     fft_mod = sys.modules.get("ffi.fft")
     if fft_mod is not None:
         try:
-            mathdx_down = getattr(fft_mod, "_MATHDX_DOWN", ())
-            if mathdx_down:
-                if not any(k.lower() in ("kconv", "mathdx", "kconv(mathdx)") for k in demoted):
-                    demoted["kconv"] = f"nvidia-mathdx -> XLA: {mathdx_down[0]}"
-            kdft_down = getattr(fft_mod, "_KDFT_DOWN", ())
-            if kdft_down:
-                if not any(k.lower() in ("kconv", "kdft", "kconv(kdft)") for k in demoted):
-                    kname = "kconv(kdft)" if "kconv" in demoted else "kconv"
-                    demoted[kname] = f"kdft -> XLA: {kdft_down[0]}"
+            kconv_dem_fn = getattr(fft_mod, "kconv_demotions", None)
+            if callable(kconv_dem_fn):
+                from ffi.common.families import is_kconv_demotion_key
+                had_kconv = any(is_kconv_demotion_key(k) for k in demoted)
+                if not had_kconv:
+                    for kname, reason in dict(kconv_dem_fn()).items():
+                        demoted[str(kname)] = str(reason)
         except Exception:  # noqa: BLE001
             demoted = dict(demoted)
     return demoted
@@ -214,34 +212,15 @@ def _normalize_platform_tag(
     platform: str | None, runtime_facts: Mapping | None, decisions,
 ) -> str | None:
     """Resolve ``'CUDA'``, ``'ROCM'``, or ``'cpu'`` strictly from in-process facts."""
-    raw = str(platform or "").strip()
-    if not raw and isinstance(runtime_facts, Mapping):
-        raw = str(runtime_facts.get("ffi_platform") or "").strip()
-        if not raw:
-            backend = str(runtime_facts.get("backend") or "").strip().lower()
-            kind = str(runtime_facts.get("device_kind") or "").upper()
-            if backend == "cpu":
-                raw = "cpu"
-            elif backend in ("cuda", "rocm"):
-                raw = backend.upper()
-            elif backend == "gpu":
-                if "NVIDIA" in kind or "CUDA" in kind:
-                    raw = "CUDA"
-                elif "AMD" in kind or "ROCM" in kind or "MI2" in kind or "MI3" in kind:
-                    raw = "ROCM"
-    if not raw and decisions:
+    from lxkit import normalize_platform
+    plat = normalize_platform(platform, facts=runtime_facts)
+    if plat is not None:
+        return plat
+    if decisions:
         for d in decisions:
-            p = str(getattr(d, "platform", "") or "").strip()
-            if p:
-                raw = p
-                break
-    low = raw.lower()
-    if low == "cuda":
-        return "CUDA"
-    if low == "rocm":
-        return "ROCM"
-    if low == "cpu":
-        return "cpu"
+            p = normalize_platform(getattr(d, "platform", None))
+            if p is not None:
+                return p
     return None
 
 
@@ -270,20 +249,16 @@ def _format_ffi_routes_value(
     )
     dem_tail_short = f"demotions: {n_dem}"
 
-    low_keys = {k.lower() for k in dem_keys}
-    kconv_dem = any(tok in k for k in low_keys for tok in ("kconv", "mathdx", "kdft"))
-    ag_dem = any("active_gemm" in k for k in low_keys)
+    from ffi.common.families import (
+        active_gemm_route_label,
+        is_kconv_demotion_key,
+        kconv_route_label,
+    )
+    kconv_dem = any(is_kconv_demotion_key(k) for k in dem_keys)
+    ag_dem = any("active_gemm" in k.lower() for k in dem_keys)
 
-    kconv_val = (
-        "XLA(demoted)"
-        if kconv_dem
-        else {"CUDA": "mathdx", "ROCM": "kdft", "cpu": "fftw"}.get(platform)
-    )
-    ag_val = (
-        "XLA(demoted)"
-        if ag_dem
-        else {"CUDA": "device", "ROCM": "device", "cpu": "interval"}.get(platform)
-    )
+    kconv_val = kconv_route_label(platform, demoted=kconv_dem)
+    ag_val = active_gemm_route_label(platform, demoted=ag_dem)
 
     trivial_dense = frozenset({"local", "local-batch", "replicated"})
     dense_seen: list[str] = []

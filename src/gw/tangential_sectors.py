@@ -1056,9 +1056,15 @@ def construct_cross_sector_round(sectors, samples, moments, meta, config, *,
         if not bool(jnp.all(diagnostics[name][:real])):
             # Every rank reaches this refusal together (the predicate is the replicated jnp.all):
             # gather the per-parent rows across processes for the message (a collective).
-            from jax.experimental.multihost_utils import process_allgather
+            from common.collectives import all_gather_processes
             import numpy as np
-            _gathered = lambda a: np.asarray(process_allgather(a, tiled=True))
+            def _gathered(a):
+                if isinstance(a, jax.Array):
+                    if getattr(a, "is_fully_replicated", False):
+                        return np.asarray(a.addressable_data(0))
+                    if not getattr(a, "is_fully_addressable", True):
+                        a = np.concatenate([np.asarray(s.data) for s in a.addressable_shards], axis=0)
+                return np.asarray(all_gather_processes(a, tiled=True))
             raise ValueError(f'GATE tangential_sector_{name}: sector=CT; '
                 f"Gram min/max={float(jnp.min(diagnostics['gram_min_relative'][:real])):.9e}; "
                 f"threshold={gates['normalized_gram_validity']['threshold']}; "

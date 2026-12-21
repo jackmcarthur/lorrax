@@ -11,6 +11,7 @@
   global:
     lorrax_ffi_rocm_build_config;
     lorrax_ffi_rocm_abi_version;
+    lrx_elpa_has_openmp;
   local:
     *lorrax_ffi*;
 };

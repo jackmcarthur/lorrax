@@ -23,7 +23,7 @@ if [[ "${1:-}" == "-n" ]]; then NP="$2"; shift 2; fi
 
 SO="${LORRAX_FFI_SO:-$LORRAX_LOCAL_BUILD/liblorrax_ffi.so}"
 [[ -e "$SO" ]] || { echo "[local launch] REFUSED: no FFI .so at $SO (run build_ffi.sh)" >&2; exit 2; }
-HOST_SO="${LORRAX_FFI_HOST_SO:-$LORRAX_LOCAL_ROOT/src/ffi/cpp/build_host_local/liblorrax_ffi_host.so}"
+HOST_SO="${LORRAX_FFI_HOST_SO:-$LORRAX_LOCAL_HOST_BUILD/liblorrax_ffi_host.so}"
 [[ -e "$HOST_SO" ]] || { echo "[local launch] REFUSED: no host .so at $HOST_SO (run build_ffi_host.sh)" >&2; exit 2; }
 
 export LORRAX_FFI_SO="$SO"
@@ -37,6 +37,12 @@ export JAX_COORDINATOR_ADDRESS="${JAX_COORDINATOR_ADDRESS:-127.0.0.1:$((12000 + 
 export JAX_PROCESS_COUNT="$NP"
 # The GPU memory pool (allocator, reservation, fraction) is runtime policy:
 # runtime.set_default_gpu_pool().  A launcher sets none of it.
+
+if [[ "$NP" -eq 1 ]] && ! command -v mpirun >/dev/null 2>&1; then
+    export JAX_PROCESS_INDEX=0
+    export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+    exec "$@"
+fi
 
 exec mpirun -n "$NP" --bind-to none \
     bash -c 'export JAX_PROCESS_INDEX=$OMPI_COMM_WORLD_RANK

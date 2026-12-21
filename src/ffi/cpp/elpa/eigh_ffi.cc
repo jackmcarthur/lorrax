@@ -75,8 +75,8 @@
 
 #include <mpi.h>
 #include "../common/gpu_runtime.h"
+#include "../common/gpu_blas.h"
 #include <elpa/elpa.h>
-#include <rocblas/rocblas.h>
 
 #include "xla/ffi/api/ffi.h"
 #include "../common/ffi_helpers.h"
@@ -421,15 +421,43 @@ struct PoolScope {
 
 // ---------------------------------------------------------------------------
 //  ELPA handles: one per (context, N, nb, complex), created collectively on
-//  first use and kept for the process (ELPA's GPU setup costs seconds, and
-//  elpa_deallocate leaks communicators with GPU kernels).
+//  first use and bounded per-MeshCtx* by a collective-safe LRU cap (default 8,
+//  env LORRAX_ELPA_HANDLE_CACHE_MAX >= 1).
 // ---------------------------------------------------------------------------
+static constexpr std::size_t kMaxHandlesPerCtx = 8;
+
+static std::size_t max_handles_per_ctx() {
+    const char* env = std::getenv("LORRAX_ELPA_HANDLE_CACHE_MAX");
+    if (!env || !*env) return kMaxHandlesPerCtx;
+    char* end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end == env || (end && *end != '\0')) return kMaxHandlesPerCtx;
+    return static_cast<std::size_t>(std::max<long>(1L, v));
+}
+
+static bool agree_any_error(MPI_Comm comm, bool local_fail, int* mpi_rc_out = nullptr) {
+    int flag = local_fail ? 1 : 0;
+    const int rc = MPI_Allreduce(MPI_IN_PLACE, &flag, 1, MPI_INT, MPI_LOR, comm);
+    if (mpi_rc_out) *mpi_rc_out = rc;
+    return rc != MPI_SUCCESS || flag != 0;
+}
+
+static bool mpi_is_finalized() {
+    using finalized_fn = int (*)(int*);
+    static const auto fn_finalized = reinterpret_cast<finalized_fn>(
+        lorrax_ffi::mklpin::resolve_sym("MPI_Finalized"));
+    int finalized = 0;
+    if (fn_finalized) (void)fn_finalized(&finalized);
+    return finalized != 0;
+}
+
 struct Handle {
     elpa_t h = nullptr;
     MPI_Comm comm = MPI_COMM_NULL;
-    std::vector<rocblas_handle> rb;     // this object's rocBLAS handles, creation order
+    std::vector<lrx::blas::Handle> rb;  // this object's rocBLAS handles, creation order
     std::vector<int> rb_kind;           // 0 BLAS, 1 solver (rocsolverCreateFromC)
     SmallSlab small_slab;               // persistent scratch slab for < small_cap allocations
+    uint64_t last_used = 0;             // monotonic per-MeshCtx* logical clock (rank-identical)
 
     Handle() = default;
     Handle(const Handle&) = delete;
@@ -440,7 +468,7 @@ struct Handle {
 };
 
 // The registry's handles (creation order) and kinds, dynamically sized (no fixed cap).
-static int rb_registry(std::vector<rocblas_handle>* hs, std::vector<int>* kinds) {
+static int rb_registry(std::vector<lrx::blas::Handle>* hs, std::vector<int>* kinds) {
     constexpr int kMaxGrowthCap = 1 << 20;
     int cap = 64;
     std::vector<void*> h;
@@ -460,15 +488,15 @@ static int rb_registry(std::vector<rocblas_handle>* hs, std::vector<int>* kinds)
     hs->reserve(static_cast<std::size_t>(take));
     kinds->reserve(static_cast<std::size_t>(take));
     for (int i = 0; i < take; ++i) {
-        hs->push_back(static_cast<rocblas_handle>(h[static_cast<std::size_t>(i)]));
+        hs->push_back(static_cast<lrx::blas::Handle>(h[static_cast<std::size_t>(i)]));
         kinds->push_back(k[static_cast<std::size_t>(i)]);
     }
     return take;
 }
 
 // Returns a handle to rocBLAS management with no memory (its managed buffer is freed).
-static bool rb_detach(rocblas_handle h) {
-    return rocblas_set_workspace(h, nullptr, 0) == rocblas_status_success;
+static bool rb_detach(lrx::blas::Handle h) {
+    return lrx::blas::set_workspace(h, nullptr, 0) == lrx::blas::kSuccess;
 }
 // Lock order: ALWAYS g_call_mu -> g_mu.
 // g_call_mu serializes ELPA solves against each other (protecting the process-global
@@ -477,46 +505,52 @@ static bool rb_detach(rocblas_handle h) {
 static std::mutex g_call_mu;
 static std::mutex g_mu;
 static std::map<std::tuple<const void*, int64_t, int64_t, bool>, Handle> g_handles;
-static std::map<rocblas_handle, bool> g_rb_owned;   // every rocBLAS handle some Handle owns
+static std::map<lrx::blas::Handle, bool> g_rb_owned;   // every rocBLAS handle some Handle owns
 static std::map<const void*, MPI_Comm> g_comms;
+static std::map<const void*, uint64_t> g_ctx_seq;
 static std::once_flag g_init;
 static int g_init_status = ELPA_ERROR;
 
+static void destroy_handle_locked(Handle& H, bool finalized) {
+    const bool blas_ok = lrx::blas::available();
+    for (lrx::blas::Handle rh : H.rb) {
+        if (blas_ok) (void)rb_detach(rh);
+        g_rb_owned.erase(rh);
+    }
+    H.rb.clear();
+    H.rb_kind.clear();
+    if (!finalized && H.h != nullptr) {
+        lorrax_elpa_set_device_allocator(nullptr, slab_teardown_free, &H.small_slab);
+        int e2 = 0;
+        elpa_deallocate(H.h, &e2);
+        lorrax_elpa_set_device_allocator(nullptr, nullptr, nullptr);
+    }
+    H.h = nullptr;
+    if (!finalized) {
+        H.small_slab.release();
+    } else {
+        H.small_slab.abandon();
+    }
+}
+
 static void purge_elpa_for_ctx(lorrax_ffi::mesh::MeshCtx* ctx) {
-    using finalized_fn = int (*)(int*);
     using comm_free_fn = int (*)(MPI_Comm*);
-    static const auto fn_finalized = reinterpret_cast<finalized_fn>(
-        lorrax_ffi::mklpin::resolve_sym("MPI_Finalized"));
     static const auto fn_comm_free = reinterpret_cast<comm_free_fn>(
         lorrax_ffi::mklpin::resolve_sym("MPI_Comm_free"));
-    int finalized = 0;
-    if (fn_finalized) (void)fn_finalized(&finalized);
+    const bool finalized = mpi_is_finalized();
+    const void* ctx_ptr = static_cast<const void*>(ctx);
 
     std::scoped_lock lk(g_call_mu, g_mu);
     for (auto it = g_handles.begin(); it != g_handles.end(); ) {
-        if (std::get<0>(it->first) == static_cast<const void*>(ctx)) {
-            for (rocblas_handle rh : it->second.rb) {
-                (void)rb_detach(rh);
-                g_rb_owned.erase(rh);
-            }
-            if (!finalized && it->second.h != nullptr) {
-                lorrax_elpa_set_device_allocator(nullptr, slab_teardown_free, &it->second.small_slab);
-                int e2 = 0;
-                elpa_deallocate(it->second.h, &e2);
-                lorrax_elpa_set_device_allocator(nullptr, nullptr, nullptr);
-            }
-            it->second.h = nullptr;
-            if (!finalized) {
-                it->second.small_slab.release();
-            } else {
-                it->second.small_slab.abandon();
-            }
+        if (std::get<0>(it->first) == ctx_ptr) {
+            destroy_handle_locked(it->second, finalized);
             it = g_handles.erase(it);
         } else {
             ++it;
         }
     }
-    auto cit = g_comms.find(static_cast<const void*>(ctx));
+    g_ctx_seq.erase(ctx_ptr);
+    auto cit = g_comms.find(ctx_ptr);
     if (cit != g_comms.end()) {
         if (!finalized && cit->second != MPI_COMM_NULL && fn_comm_free) {
             (void)fn_comm_free(&cit->second);
@@ -570,40 +604,114 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
         lorrax_ffi::mesh::register_mesh_cleanup_hook(&purge_elpa_for_ctx);
     });
     std::lock_guard<std::mutex> lk(g_mu);
-    const auto key = std::make_tuple(static_cast<const void*>(ctx), n, nb, cplx);
+    const void* ctx_ptr = static_cast<const void*>(ctx);
+    const auto key = std::make_tuple(ctx_ptr, n, nb, cplx);
     auto it = g_handles.find(key);
-    if (it != g_handles.end()) { *out = &it->second; return ffi::Error::Success(); }
+    if (it != g_handles.end()) {
+        it->second.last_used = ++g_ctx_seq[ctx_ptr];
+        *out = &it->second;
+        return ffi::Error::Success();
+    }
 
     std::call_once(g_init, [] { g_init_status = elpa_init(ELPA_API_VERSION); });
     if (g_init_status != ELPA_OK)
         return ffi::Error(ffi::ErrorCode::kInternal,
                           "elpa.eigh: elpa_init(ELPA_API_VERSION) failed (library/header mismatch)");
-    auto c = g_comms.find(ctx);
+    auto c = g_comms.find(ctx_ptr);
     if (c == g_comms.end()) {
         MPI_Comm jc = MPI_COMM_NULL;    // the context's ranks in JAX order
         if (MPI_Comm_split(ctx->comm, 0, ctx->rank, &jc) != MPI_SUCCESS)
             return ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: MPI_Comm_split failed");
-        c = g_comms.emplace(ctx, jc).first;
+        c = g_comms.emplace(ctx_ptr, jc).first;
     }
+
+    // Collective-safe per-MeshCtx* LRU eviction BEFORE creating a new handle (under
+    // g_call_mu -> g_mu): strictly scoped to ctx_ptr, ordered by rank-identical logical
+    // clock g_ctx_seq[ctx_ptr] with deterministic (n, nb, cplx) tie-break, and guarded by
+    // !finalized + slab_teardown_free during elpa_deallocate.
+    const std::size_t max_cap = max_handles_per_ctx();
+    const bool finalized = mpi_is_finalized();
+    for (;;) {
+        std::size_t ctx_count = 0;
+        auto victim = g_handles.end();
+        for (auto hit = g_handles.begin(); hit != g_handles.end(); ++hit) {
+            if (std::get<0>(hit->first) != ctx_ptr) continue;
+            ++ctx_count;
+            if (victim == g_handles.end() ||
+                std::make_tuple(hit->second.last_used,
+                                std::get<1>(hit->first),
+                                std::get<2>(hit->first),
+                                std::get<3>(hit->first)) <
+                std::make_tuple(victim->second.last_used,
+                                std::get<1>(victim->first),
+                                std::get<2>(victim->first),
+                                std::get<3>(victim->first))) {
+                victim = hit;
+            }
+        }
+        if (ctx_count < max_cap || victim == g_handles.end()) break;
+        destroy_handle_locked(victim->second, finalized);
+        g_handles.erase(victim);
+    }
+
+    auto abort_handle_create = [&](elpa_t& h_ref, Handle& H_ref,
+                                   const std::string& err_msg,
+                                   const char* fallback_msg) -> ffi::Error {
+        const bool fin = mpi_is_finalized();
+        const bool blas_ok = lrx::blas::available();
+        for (lrx::blas::Handle rh : H_ref.rb) {
+            if (blas_ok) (void)rb_detach(rh);
+        }
+        elpa_t target_h = (H_ref.h != nullptr) ? H_ref.h : h_ref;
+        if (!fin && target_h != nullptr) {
+            lorrax_elpa_set_device_allocator(nullptr, slab_teardown_free, &H_ref.small_slab);
+            int e2 = 0;
+            elpa_deallocate(target_h, &e2);
+            lorrax_elpa_set_device_allocator(nullptr, nullptr, nullptr);
+        }
+        h_ref = nullptr;
+        H_ref.h = nullptr;
+        if (!fin) H_ref.small_slab.release();
+        else H_ref.small_slab.abandon();
+        if (!err_msg.empty())
+            return ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: " + err_msg);
+        return ffi::Error(ffi::ErrorCode::kInternal, fallback_msg);
+    };
+
     const int p = ctx->p, q = ctx->q;
     const int local = static_cast<int>(n / p);
-    int dev = 0;
-    if (lrx::gpu::get_device(&dev) != lrx::gpu::kSuccess)
-        return ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: get_device failed");
-    int err = ELPA_OK;
-    elpa_t h = elpa_allocate(&err);
-    if (h == nullptr || err != ELPA_OK)
-        return ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: elpa_allocate failed");
     std::string e;
-    const std::pair<const char*, int> pre[] = {
-        {"na", (int) n}, {"nev", (int) n}, {"local_nrows", local}, {"local_ncols", local},
-        {"nblk", (int) nb}, {"mpi_comm_parent", (int) MPI_Comm_c2f(c->second)},
-        {"process_row", ctx->rank / q}, {"process_col", ctx->rank % q}};
-    for (const auto& kv : pre) if (e.empty()) e = set_int(h, kv.first, kv.second);
-    if (e.empty() && elpa_setup(h) != ELPA_OK) e = "elpa_setup failed";
-    const std::pair<const char*, int> post[] = {
-        {"solver", ELPA_SOLVER_1STAGE}, {"amd-gpu", 1}, {"use_gpu_id", dev}};
-    for (const auto& kv : post) if (e.empty()) e = set_int(h, kv.first, kv.second);
+    Handle H;
+    H.comm = c->second;
+    int dev = 0;
+    if (lrx::gpu::get_device(&dev) != lrx::gpu::kSuccess) e = "get_device failed";
+    int err = ELPA_OK;
+    elpa_t h = nullptr;
+    if (e.empty()) {
+        h = elpa_allocate(&err);
+        if (h == nullptr || err != ELPA_OK) {
+            h = nullptr;
+            e = "elpa_allocate failed";
+        }
+    }
+    if (e.empty()) {
+        const std::pair<const char*, int> pre[] = {
+            {"na", (int) n}, {"nev", (int) n}, {"local_nrows", local}, {"local_ncols", local},
+            {"nblk", (int) nb}, {"mpi_comm_parent", (int) MPI_Comm_c2f(c->second)},
+            {"process_row", ctx->rank / q}, {"process_col", ctx->rank % q}};
+        for (const auto& kv : pre) if (e.empty()) e = set_int(h, kv.first, kv.second);
+    }
+    // Collective gate BEFORE elpa_setup(h) (which enters MPI collectives on c->second):
+    // if any rank failed local setup, abort cleanly on all ranks instead of deadlocking.
+    if (agree_any_error(c->second, !e.empty())) {
+        return abort_handle_create(h, H, e, "elpa.eigh: peer rank failed pre-setup");
+    }
+    if (elpa_setup(h) != ELPA_OK) e = "elpa_setup failed";
+    if (e.empty()) {
+        const std::pair<const char*, int> post[] = {
+            {"solver", ELPA_SOLVER_1STAGE}, {"amd-gpu", 1}, {"use_gpu_id", dev}};
+        for (const auto& kv : post) if (e.empty()) e = set_int(h, kv.first, kv.second);
+    }
     // omp_threads is only mutable when ELPA is built with OpenMP (LORRAX_ELPA_OPENMP=1).
     // In non-OpenMP RCCL builds (--disable-openmp), "omp_threads" may be absent or read-only
     // at 1; never fail or warn when ELPA is configured without OpenMP.
@@ -639,10 +747,15 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
             e = "the handle's solver reads back as " + std::to_string(got) +
                 ", not ELPA_SOLVER_1STAGE (two-stage is not supported)";
     }
-    std::vector<rocblas_handle> before, after;
+    // Collective gate BEFORE elpa_setup_gpu(h) (which initializes RCCL/GPU collectives):
+    // if any rank failed elpa_setup or post-setup options, abort on all ranks together.
+    if (agree_any_error(c->second, !e.empty())) {
+        return abort_handle_create(h, H, e, "elpa.eigh: peer rank failed post-setup");
+    }
+    std::vector<lrx::blas::Handle> before, after;
     std::vector<int> kb, ka;
     rb_registry(&before, &kb);
-    if (e.empty() && elpa_setup_gpu(h) != ELPA_OK) e = "elpa_setup_gpu failed";
+    if (elpa_setup_gpu(h) != ELPA_OK) e = "elpa_setup_gpu failed";
     int got_amd_gpu = -1, got_tridiag = -1, got_solve_tridi = -1, got_trans_ev = -1, got_gpu_ccl = -1;
     if (e.empty()) {
         got_amd_gpu = get_int_opt(h, "amd-gpu");
@@ -656,27 +769,24 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
             e = "the handle's amd-gpu reads back as 0 after elpa_setup_gpu (host fallback refused)";
         }
     }
-    if (!e.empty()) {
-        int e2 = 0;
-        elpa_deallocate(h, &e2);
-        return ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: " + e);
-    }
-    rb_registry(&after, &ka);
-    Handle H;
     H.h = h;
-    H.comm = c->second;
     bool detach_ok = true;
-    for (std::size_t i = 0; i < after.size(); ++i) {
-        if (g_rb_owned.count(after[i])) continue;      // another object's
-        H.rb.push_back(after[i]);
-        H.rb_kind.push_back(ka[i]);
-        if (!rb_detach(after[i])) detach_ok = false;
+    if (e.empty()) {
+        rb_registry(&after, &ka);
+        for (std::size_t i = 0; i < after.size(); ++i) {
+            if (g_rb_owned.count(after[i])) continue;      // another object's
+            H.rb.push_back(after[i]);
+            H.rb_kind.push_back(ka[i]);
+            if (!rb_detach(after[i])) detach_ok = false;
+        }
     }
-    if (!detach_ok) {
-        int e2 = 0;
-        elpa_deallocate(h, &e2);
-        return ffi::Error(ffi::ErrorCode::kInternal,
-                          "elpa.eigh: rocblas_set_workspace(h, nullptr, 0) failed at setup");
+    const bool create_failed = !e.empty() || !detach_ok;
+    if (agree_any_error(c->second, create_failed)) {
+        return abort_handle_create(
+            h, H, e,
+            !detach_ok
+                ? "elpa.eigh: rocblas_set_workspace(h, nullptr, 0) failed at setup"
+                : "elpa.eigh: peer rank failed handle initialization");
     }
     std::size_t small_cap = kSmallMin;
     std::size_t row_cap = 0;
@@ -709,7 +819,8 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
             }
         });
     }
-    for (rocblas_handle rh : H.rb) g_rb_owned[rh] = true;
+    H.last_used = ++g_ctx_seq[ctx_ptr];
+    for (lrx::blas::Handle rh : H.rb) g_rb_owned[rh] = true;
     auto& slot = g_handles[key];
     slot = std::move(H);
     *out = &slot;
@@ -745,13 +856,6 @@ static bool rb_layout(const Handle& H, std::size_t back, std::size_t stedc, std:
     return at <= room;
 }
 
-static bool agree_any_error(MPI_Comm comm, bool local_fail, int* mpi_rc_out = nullptr) {
-    int flag = local_fail ? 1 : 0;
-    const int rc = MPI_Allreduce(MPI_IN_PLACE, &flag, 1, MPI_INT, MPI_LOR, comm);
-    if (mpi_rc_out) *mpi_rc_out = rc;
-    return rc != MPI_SUCCESS || flag != 0;
-}
-
 struct WsAttrs {
     std::size_t pool, back, stedc, other;
 };
@@ -765,6 +869,12 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
                            T* d_Q, std::size_t q_count,
                            void* d_ws, std::size_t ws_bytes, WsAttrs wa) {
     constexpr bool cplx = !std::is_same_v<T, double>;
+    if (!lrx::blas::available()) {
+        const char* why = lrx::blas::unavailable();
+        return ffi::Error(ffi::ErrorCode::kFailedPrecondition,
+                          why ? std::string("elpa.eigh: ") + why
+                              : std::string("elpa.eigh: rocBLAS is not mapped in this process"));
+    }
     const int p = ctx->p;
     if (nq < 0 || n <= 0 || n > INT_MAX)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
@@ -864,7 +974,7 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
     if (!setup_err.failure()) {
         char* rb_base = static_cast<char*>(d_ws) + wa.pool;
         for (std::size_t i = 0; i < H->rb.size(); ++i) {
-            if (rocblas_set_workspace(H->rb[i], rb_base + roff[i], rlen[i]) != rocblas_status_success) {
+            if (lrx::blas::set_workspace(H->rb[i], rb_base + roff[i], rlen[i]) != lrx::blas::kSuccess) {
                 for (auto rh : H->rb) (void)rb_detach(rh);
                 setup_err = ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: rocblas_set_workspace failed");
                 break;
@@ -881,7 +991,7 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
                           "elpa.eigh: peer rank failed pre-solve copy/rocBLAS workspace setup");
     }
 
-    std::vector<rocblas_handle> reg_before;
+    std::vector<lrx::blas::Handle> reg_before;
     std::vector<int> kind_before;
     rb_registry(&reg_before, &kind_before);
     long f0 = 0, d0 = 0, f1 = 0, d1 = 0;
@@ -938,14 +1048,14 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
         if (!rb_detach(rh)) detach_failed = true;
     }
     {
-        std::vector<rocblas_handle> reg_after;
+        std::vector<lrx::blas::Handle> reg_after;
         std::vector<int> kind_after;
         rb_registry(&reg_after, &kind_after);
         std::lock_guard<std::mutex> lk(g_mu);
         for (std::size_t i = 0; i < reg_after.size(); ++i) {
             if (g_rb_owned.count(reg_after[i])) continue;
             std::size_t sz = 0;
-            rocblas_get_device_memory_size(reg_after[i], &sz);
+            (void)lrx::blas::get_device_memory_size(reg_after[i], &sz);
             rb_unattached_bytes += sz;
             ++rb_new;
             H->rb.push_back(reg_after[i]);
@@ -990,7 +1100,7 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
         return ffi::Error(ffi::ErrorCode::kInternal,
                           "elpa.eigh: " + std::to_string(f1 - f0) +
                           " rocBLAS/rocSOLVER call(s) failed during the solve (last status " +
-                          std::to_string(last1) + "; " + std::to_string((int) rocblas_status_memory_error) +
+                          std::to_string(last1) + "; " + std::to_string((int) lrx::blas::kMemoryError) +
                           " = rocblas_status_memory_error: a rocBLAS workspace region was too small, "
                           "see distrib_la._elpa.rocblas_regions); the result is discarded");
     if (mpi_post_rc != MPI_SUCCESS)
@@ -1101,6 +1211,14 @@ static ffi::Error BatchedEighDispatch(lrx::gpu::Stream stream, ffi::AnyBuffer A,
 }
 
 }  // namespace lorrax_ffi::elpa_ffi
+
+extern "C" int lrx_elpa_has_openmp(void) {
+#ifdef LORRAX_ELPA_HAS_OPENMP
+    return (LORRAX_ELPA_HAS_OPENMP) ? 1 : 0;
+#else
+    return 1;
+#endif
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     ElpaEighFfi, lorrax_ffi::elpa_ffi::EighDispatch,

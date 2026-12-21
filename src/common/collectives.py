@@ -1617,6 +1617,74 @@ def gather_to_host(x):
     return np.asarray(_mh.process_allgather(x, tiled=True))
 
 
+def _gather_indexed_blocks_psum(vals, idx_g, n_total: int, *, to_owner: bool):
+    """Sparse/chunked indexed-block gather via ``psum_replicate`` (1 XLA compile, bounded RAM).
+
+    Used when ``world > n_total`` or ``world * item_bytes > _owner_gather_chunk_bytes()``
+    so huge ``P`` (e.g. ``P = 1024`` with ``nk = 16``) never allocates ``O(P * item_bytes)``
+    or triggers an all-gather OOM. Deduplicates any duplicate ``ik`` by keeping the last
+    ``(r, j)`` in row-major order (matching the dense scatter path) so ``psum`` never
+    double-sums.
+    """
+    import jax
+    import numpy as np
+
+    rank, world = process_rank_world()
+    n_tot = int(n_total)
+    item_shape = tuple(int(s) for s in vals.shape[1:])
+    dtype = vals.dtype
+    item_bytes = int(np.prod(item_shape, dtype=np.int64)) * int(dtype.itemsize)
+
+    # Deterministic last-(r, j) owner map (exact match to row-major scatter, zero double-sum).
+    owner_of_ik: dict[int, tuple[int, int]] = {}
+    for r in range(int(idx_g.shape[0])):
+        for j in range(int(idx_g.shape[1])):
+            ik = int(idx_g[r, j])
+            if ik >= 0:
+                owner_of_ik[ik] = (r, j)
+    active = sorted((ik, r, j) for ik, (r, j) in owner_of_ik.items())
+
+    out = (
+        None if (to_owner and rank != 0)
+        else np.zeros((n_tot,) + item_shape, dtype=dtype)
+    )
+    n_active = len(active)
+    if n_active == 0:
+        return out
+
+    if int(jax.local_device_count()) == 1:
+        chunk_cap = _owner_gather_chunk_bytes()
+        c_k = min(n_active, max(1, chunk_cap // max(1, item_bytes)))
+        bcast_mesh = _process_broadcast_mesh(world)
+        is_bool = (dtype == np.bool_)
+        work_dtype = np.uint8 if is_bool else dtype
+        for start in range(0, n_active, c_k):
+            batch = active[start : start + c_k]
+            contrib = np.zeros((c_k,) + item_shape, dtype=work_dtype)
+            for slot, (_ik, owner_r, owner_j) in enumerate(batch):
+                if rank == owner_r:
+                    src = vals[owner_j]
+                    contrib[slot] = src.astype(np.uint8, copy=False) if is_bool else src
+            reduced = psum_replicate(contrib, bcast_mesh)
+            if out is not None:
+                if is_bool:
+                    reduced = reduced.astype(np.bool_, copy=False)
+                for slot, (ik, _owner_r, _owner_j) in enumerate(batch):
+                    out[ik] = reduced[slot]
+            del contrib, reduced
+        return out
+
+    zeros_item = np.zeros(item_shape, dtype=dtype)
+    for ik, owner_r, owner_j in active:
+        got = broadcast_from_process(
+            vals[owner_j] if rank == owner_r else zeros_item,
+            src_rank=owner_r,
+        )
+        if out is not None:
+            out[ik] = got
+    return out
+
+
 def gather_indexed_blocks(local_vals, local_idx, n_total: int):
     """Per-rank ``(blk, …)`` blocks + their global indices → the whole array.
 
@@ -1626,20 +1694,36 @@ def gather_indexed_blocks(local_vals, local_idx, n_total: int):
     assignment from having to be contiguous — see :func:`local_share` — and
     removes any dependence on the process ordering of the gather.
 
-    ONE all-gather of ``world · blk · prod(item_shape)`` elements.  For
-    ⟨mk|V_H|nk⟩ that is nk·nb²·16 B ≈ 15 MB at 80 bands / 33 MB at 120 bands
-    (MoS₂ 12×12) — deliberately accepted rather than engineered away: it is
-    3 % of one matrix-element sweep's flops-equivalent time, it happens once
-    per invocation, and it hands every rank the object both consumers want (a
-    file write on rank 0; a replicated operand for a driver).
+    Fast path (``world <= n_total`` and ``world * item_bytes <= chunk_cap``):
+    ONE all-gather of ``world · blk · prod(item_shape)`` elements.
+    Sparse/huge-item path (``world > n_total`` or ``world * item_bytes > chunk_cap``):
+    fixed-chunk ``psum_replicate`` over active owners (1 XLA compile, transient
+    RAM ``<= max(item_bytes, chunk_cap)``; ``broadcast_from_process`` fallback
+    when ``local_device_count() > 1``).
     """
     import numpy as np
 
     vals = np.asarray(local_vals)
-    out = np.zeros((int(n_total),) + tuple(int(s) for s in vals.shape[1:]),
-                   dtype=vals.dtype)
+    n_tot = int(n_total)
+    item_shape = tuple(int(s) for s in vals.shape[1:])
+    rank, world = process_rank_world()
+    if world <= 1:
+        idx_loc = np.asarray(local_idx, dtype=np.int32)
+        out = np.zeros((n_tot,) + item_shape, dtype=vals.dtype)
+        for j in range(int(idx_loc.shape[0])):
+            ik = int(idx_loc[j])
+            if ik >= 0:
+                out[ik] = vals[j]
+        return out
+
+    idx_g = np.asarray(all_gather_processes(np.asarray(local_idx, dtype=np.int32)), dtype=np.int32)
+    item_bytes = int(np.prod(item_shape, dtype=np.int64)) * int(vals.dtype.itemsize)
+    chunk_cap = _owner_gather_chunk_bytes()
+    if world > n_tot or (world * item_bytes > chunk_cap):
+        return _gather_indexed_blocks_psum(vals, idx_g, n_tot, to_owner=False)
+
+    out = np.zeros((n_tot,) + item_shape, dtype=vals.dtype)
     vals_g = all_gather_processes(vals)
-    idx_g = all_gather_processes(np.asarray(local_idx, dtype=np.int32))
     for r in range(idx_g.shape[0]):
         for j in range(idx_g.shape[1]):
             ik = int(idx_g[r, j])
@@ -1680,13 +1764,11 @@ def gather_indexed_blocks_to_owner(local_vals, local_idx, n_total: int):
     class waste on every peer — 604 MB/rank at 12x12/512b (scorecard
     BD.4).
 
-    The transport is still ``process_allgather`` (jax exposes no
-    gather-to-root), so total traffic is unchanged; what changes is
-    residency: the allgather is CHUNKED along the block axis so no rank
-    ever holds more than ``LORRAX_COLLECTIVE_CHUNK_MB`` of transient
-    payload, and non-root ranks drop each chunk immediately.  P=1 (and
-    the fastloop shard4 leg, which is single-process) falls through to
-    :func:`gather_indexed_blocks` bit-identically.
+    Uses fixed-chunk ``psum_replicate`` when ``world > n_total`` or
+    ``world * item_bytes > chunk_cap`` (transient RAM ``<= max(item_bytes,
+    chunk_cap)``, 1 XLA compile), and chunked ``all_gather_processes``
+    otherwise.  P=1 (and the fastloop shard4 leg, which is single-process)
+    falls through to :func:`gather_indexed_blocks` bit-identically.
     """
     import numpy as np
 
@@ -1695,13 +1777,18 @@ def gather_indexed_blocks_to_owner(local_vals, local_idx, n_total: int):
         return gather_indexed_blocks(local_vals, local_idx, n_total)
 
     vals = np.asarray(local_vals)
+    n_tot = int(n_total)
     blk = int(vals.shape[0])
     item_shape = tuple(int(s) for s in vals.shape[1:])
-    item_bytes = int(np.prod(item_shape, dtype=np.int64)) * vals.dtype.itemsize
-    step = max(1, _owner_gather_chunk_bytes() // max(1, world * item_bytes))
+    item_bytes = int(np.prod(item_shape, dtype=np.int64)) * int(vals.dtype.itemsize)
+    chunk_cap = _owner_gather_chunk_bytes()
 
-    idx_g = all_gather_processes(np.asarray(local_idx, dtype=np.int32))
-    out = (np.zeros((int(n_total),) + item_shape, dtype=vals.dtype)
+    idx_g = np.asarray(all_gather_processes(np.asarray(local_idx, dtype=np.int32)), dtype=np.int32)
+    if world > n_tot or (world * item_bytes > chunk_cap):
+        return _gather_indexed_blocks_psum(vals, idx_g, n_tot, to_owner=True)
+
+    step = max(1, chunk_cap // max(1, world * item_bytes))
+    out = (np.zeros((n_tot,) + item_shape, dtype=vals.dtype)
            if rank == 0 else None)
     for j0 in range(0, blk, step):
         j1 = min(blk, j0 + step)

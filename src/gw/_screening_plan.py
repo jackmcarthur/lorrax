@@ -375,14 +375,14 @@ def screening_host_staging_plan(
     F = max(0.0, float(F_bytes))
     budget = max(0.0, float(budget_bytes))
     ctx = max(0.0, float(contexts_bytes))
-    plat_u = str(platform or "").strip().upper()
-    is_cuda_plat = (plat_u == "CUDA")
+    from distrib_la import distributed_tile_multiplier, supports_donated_distributed_la
+    donated_lu = supports_donated_distributed_la(platform, "solve_lu")
     qc = (
         max(1, min(n_q_i, int(qc_res))) if qc_res is not None
         else dyson_q_chunk(
             n_mu_i, n_q_i, ranks_i, budget, contexts=ctx,
             allocator_room=max(0.0, budget - 2.0 * QM_est - F),
-            donate_lu=is_cuda_plat,
+            donate_lu=donated_lu,
         )
     )
     lu_res = max(0.0, float(lu_ws_res_bytes))
@@ -397,10 +397,11 @@ def screening_host_staging_plan(
     persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
 
     panel_cap_t2 = min(2.0 * M, slab_cap)
-    if is_cuda_plat:
-        dyson_t2_core = max(3.0 * M + lu_t2, 3.0 * M + panel_cap_t2)
+    lu_mult = distributed_tile_multiplier(platform, "solve_lu")
+    if donated_lu:
+        dyson_t2_core = max(lu_mult * M + lu_t2, lu_mult * M + panel_cap_t2)
     else:
-        dyson_t2_static = max(4.0 * M + lu_t2, 4.0 * M + panel_cap_t2)
+        dyson_t2_static = max(lu_mult * M + lu_t2, lu_mult * M + panel_cap_t2)
         dyson_t2_core = max(dyson_t2_static, 5.0 * M + lu_t2) if is_ppm else dyson_t2_static
     dyson_t2_dist = dyson_t2_core + F + ctx
 
@@ -439,7 +440,7 @@ def screening_host_staging_plan(
     if not eligible:
         return _resident(deny_reason)
 
-    is_accelerator = (plat_u != "CPU")
+    is_accelerator = (str(platform or "").strip().upper() != "CPU")
     if not is_accelerator and _force_host_staged is not True:
         return _resident("cpu_backend_guard")
 
@@ -659,12 +660,21 @@ def screening_host_staging_plan_for_run(
     static_photon = bool(uses_static_photon_response(config))
     has_hc = head_channel is not None and str(getattr(head_channel, "mode", "off")) != "off"
 
+    from distrib_la import supports_donated_distributed_la
+    from lxkit import leg_for_platform
     ctx_term = dyson_contexts(platform) if ranks > 1 else _mem.Term()
     run_info = _mem.run()
-    plat_u = str(platform).upper()
-    is_cuda_multi = ranks > 1 and plat_u == "CUDA"
-    sec_ctx = float(run_info.get("second_context", 0.0)) if is_cuda_multi else 0.0
-    opened_ctx = float(run_info.get("distributed_context_bytes", 0.0)) if is_cuda_multi else 0.0
+    leg = leg_for_platform(platform)
+    has_ext_ctx = bool(
+        ranks > 1
+        and leg.accelerator
+        and (
+            float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0) > 0.0
+            or float(getattr(leg, "second_context", (0.0, ""))[0] or 0.0) > 0.0
+        )
+    )
+    sec_ctx = float(run_info.get("second_context", 0.0)) if has_ext_ctx else 0.0
+    opened_ctx = float(run_info.get("distributed_context_bytes", 0.0)) if has_ext_ctx else 0.0
     ctx_bytes = float(ctx_term.fixed) + sec_ctx + opened_ctx
     dyson_budget = max(0.0, budget - sec_ctx - opened_ctx)
     qm_bytes = 16.0 * float(n_q) * float(n_mu) * float(n_mu) / float(ranks)
@@ -672,12 +682,13 @@ def screening_host_staging_plan_for_run(
     alloc_room_t2 = max(0.0, dyson_budget - F_bytes)
     qc_res = dyson_q_chunk(
         n_mu, n_q, ranks, dyson_budget, contexts=float(ctx_term.fixed),
-        allocator_room=alloc_room_res, donate_lu=(plat_u == "CUDA"),
+        allocator_room=alloc_room_res,
+        donate_lu=supports_donated_distributed_la(leg, "solve_lu"),
     )
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
 
     def _safe_lu_ws(tier: int) -> float:
-        if ranks <= 1 or plat_u not in ("CUDA", "ROCM"):
+        if ranks <= 1 or not leg.accelerator:
             return 0.0
         try:
             rm = dyson_room(

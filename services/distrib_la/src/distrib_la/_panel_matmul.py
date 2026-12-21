@@ -20,7 +20,8 @@ def cuda_lhs_compiler_options(mesh) -> dict[str, bool] | None:
     local GEMMs.  Returns ``None`` on ROCm (avoids RCCL async-collective
     cross-communicator deadlocks), CPU, and 1x1 meshes.
     """
-    if mesh_platform(mesh) != "CUDA":
+    from lxkit import leg_for_platform
+    if not leg_for_platform(mesh_platform(mesh)).supports_async_collectives:
         return None
     px = int(mesh.shape.get("x", 1))
     py = int(mesh.shape.get("y", 1))

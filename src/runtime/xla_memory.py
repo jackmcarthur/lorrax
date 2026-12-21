@@ -583,3 +583,35 @@ def classify_xla_pool(stats, *, backend: str = "gpu",
         accounting_present=present, bytes_limit=limit, peak_bytes_in_use=peak,
         peak_source=source, env_agrees=(disagreement == ""),
         disagreement=disagreement)
+
+
+#: Reference-site offline memory constants per platform leg (used by analytical planners
+#: when no live cluster hardware is queried).  Perlmutter A100-80GB (4 GPUs / 256 GB node)
+#: vs Frontier MI250X (8 GCDs / 512 GiB node).
+_REFERENCE_SITE_MEMORY = {
+    "CUDA": {
+        "host_base": 2.0e9,
+        "host_share": 0.8 * 256e9 / 4.0,
+        "budget_local": 66.35e9,
+        "budget_distributed": 63.4e9,
+    },
+    "ROCM": {
+        "host_base": 7.0e9,
+        "host_share": 0.8 * 512.0 * (1024.0 ** 3) / 8.0,
+        "budget_local": 48.99e9,
+        "budget_distributed": 48.99e9,
+    },
+    "cpu": {
+        "host_base": 2.0e9,
+        "host_share": 0.8 * 256e9 / 4.0,
+        "budget_local": 66.35e9,
+        "budget_distributed": 63.4e9,
+    },
+}
+
+
+def reference_site_memory(platform: str | None = "CUDA") -> dict[str, float]:
+    """Reference-site offline ``(host_base, host_share, budget_local, budget_distributed)`` for ``platform``."""
+    from lxkit import leg_for_platform
+    leg = leg_for_platform(platform or "CUDA")
+    return dict(_REFERENCE_SITE_MEMORY.get(leg.key, _REFERENCE_SITE_MEMORY["cpu"]))

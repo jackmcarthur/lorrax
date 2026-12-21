@@ -745,9 +745,10 @@ class HTransformProductionReport(ProductionReport):
             "Galerkin basis: orbit-closed points (L^2 phase-space prior + "
             "Layer-2 metric expansion); quadrature metric + Loewdin; zero-weight dropped"]
         if fine_enabled and fine_plan is not None:
+            from distrib_la import EIGH_BACKENDS
             fine_text = policy(
                 fine_plan.requested,
-                ("auto", "off", "distributed", "cusolvermp", "scalapack"))
+                EIGH_BACKENDS)
             if str(fine_plan.requested) != str(fine_plan.backend):
                 fine_text += f" -> {fine_plan.backend}"
             from bandstructure.fh_interp import TOP_BLOCK_PAD

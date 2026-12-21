@@ -273,52 +273,57 @@ _WINDOW_COMPILED = _WindowCompiledCache(maxsize_per_runner=16, maxsize_fallback=
 WINDOW_OVERLAP = {"xla_gpu_enable_latency_hiding_scheduler": True}
 
 
-def _is_rocm_target(mesh=None) -> bool:
-    """True when ``mesh`` (or the default backend when ``mesh is None``) targets ROCm."""
+def _is_sync_only_accelerator(mesh=None) -> bool:
+    """True when ``mesh`` (or default device) is an accelerator without async collectives."""
+    import lxkit
     if mesh is not None:
         import distrib_la
-        return str(distrib_la.mesh_platform(mesh)).upper() == "ROCM"
-    from lxkit import device_vendor
+        leg = lxkit.leg_for_platform(distrib_la.mesh_platform(mesh))
+        return bool(leg.accelerator and not leg.supports_async_collectives)
     devs = jax.local_devices()
-    return bool(devs) and device_vendor(devs[0]) == "rocm"
+    if not devs:
+        return False
+    leg = lxkit.leg_for_vendor(lxkit.device_vendor(devs[0]))
+    return bool(leg is not None and leg.accelerator and not leg.supports_async_collectives)
 
 
-def _is_cuda_target(mesh=None) -> bool:
-    """True iff ``mesh`` (or default backend when ``mesh is None``) targets CUDA (never ROCm/CPU)."""
+def _supports_overlap(mesh=None) -> bool:
+    """True iff ``mesh`` (or default device when ``mesh is None``) supports async collective overlap."""
+    import lxkit
     if mesh is not None:
         import distrib_la
-        plat = str(distrib_la.mesh_platform(mesh)).upper()
-        if plat == "ROCM":
-            return False
-        if plat == "CUDA":
-            return True
+        leg = lxkit.leg_for_platform(distrib_la.mesh_platform(mesh))
+        if leg.accelerator:
+            return bool(leg.supports_async_collectives)
         return bool(distrib_la.cuda_lhs_compiler_options(mesh))
-    from lxkit import device_vendor
     devs = jax.local_devices()
-    return bool(devs) and device_vendor(devs[0]) == "cuda"
+    if not devs:
+        return False
+    leg = lxkit.leg_for_vendor(lxkit.device_vendor(devs[0]))
+    return bool(leg is not None and leg.supports_async_collectives)
 
 
 def window_overlap_options(mesh=None) -> dict[str, bool] | None:
-    """CUDA-only XLA compiler options for the overlapped Σ window (``None`` on ROCm/CPU)."""
-    return dict(WINDOW_OVERLAP) if _is_cuda_target(mesh) else None
+    """XLA compiler options for overlapped Σ windows on async-collective legs, else ``None``."""
+    return dict(WINDOW_OVERLAP) if _supports_overlap(mesh) else None
 
-#: Whether the Σ window pairs two τ nodes per trip, by ``lxkit`` leg key (no row:
-#: one node per trip, the plain schedule).  The pairing pays only where one node's
-#: W exchange can run beside the other's compute, i.e. with asynchronous collectives.
-#: CUDA: on, the LHS lane's measurement above (async collectives on; not re-measured
-#: since).  ROCM: off.  XLA async collectives are disabled on that leg
-#: (``lxkit.LEGS`` ROCM ``xla_flag_defaults``, the RCCL cross-communicator deadlock),
-#: so nothing overlaps: Fe V2 P=4 (pool logs stageprof_ab_on / stageprof_ab_off,
-#: 2026-10-16) Σ τ windows 9.60 -> 8.63 s and the compiled window 1.08 -> 0.93 GB
-#: with one node per trip, 0.0 ms of RCCL time beside compute, eqp identical.
-WINDOW_PAIRING = {"CUDA": True, "ROCM": False}
+
+def _window_pairing_table() -> dict[str, bool]:
+    from lxkit import LEGS
+    return {k: bool(leg.supports_async_collectives) for k, leg in LEGS.items() if leg.accelerator}
+
+
+#: Whether the Σ window pairs two τ nodes per trip, derived from ``lxkit.LEGS.supports_async_collectives``.
+WINDOW_PAIRING = _window_pairing_table()
 
 
 def window_pairing(mesh) -> bool:
-    """The leg's :data:`WINDOW_PAIRING` row for ``mesh``'s devices (False without one)."""
-    from lxkit import device_vendor, leg_for_vendor
-    leg = leg_for_vendor(device_vendor(mesh.devices.flat[0]))
-    return bool(WINDOW_PAIRING.get(None if leg is None else leg.key, False))
+    """True when ``mesh``'s leg supports async-collective window pairing."""
+    import lxkit
+    leg = lxkit.leg_for_vendor(lxkit.device_vendor(mesh.devices.flat[0]))
+    if leg is None:
+        return False
+    return bool(WINDOW_PAIRING.get(leg.key, leg.supports_async_collectives))
 
 
 def _on_shell_node_coefficients(cpack, t):
@@ -522,7 +527,7 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
     """Cached window runner shared across ``antihermitian=False/True`` (traced 7th arg)."""
     del antihermitian
     mesh_xy = getattr(sharding, "mesh", None)
-    if overlap and _is_rocm_target(mesh_xy):
+    if overlap and _is_sync_only_accelerator(mesh_xy):
         overlap = False
     use_lhs = bool(getattr(tau_kernel, "_uses_face_summa", False)) if lhs is None else bool(lhs)
     eff_lhs = False if overlap else use_lhs
@@ -570,7 +575,7 @@ def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
     deferred = (deferred_reduce is not None) and (not grid)
     amortized_slab = bool(defer_slab_finish) and deferred
     mesh_xy = getattr(sharding, "mesh", None)
-    if overlap and _is_rocm_target(mesh_xy):
+    if overlap and _is_sync_only_accelerator(mesh_xy):
         overlap = False
 
     def pinned(tree):
@@ -770,8 +775,9 @@ class DeviceOmegaAccumulator:
         self._deferred_reduce = deferred_reduce
         self._omega_axis = None
         self._replicated = NamedSharding(sharding.mesh, P())
-        self._is_cuda = _is_cuda_target(sharding.mesh)
-        self._gpu = self._is_cuda
+        self._overlap_capable = _supports_overlap(sharding.mesh)
+        self._is_cuda = self._overlap_capable
+        self._gpu = self._overlap_capable
         self._frequencies = np.asarray(request.frequencies_ry, np.float64)
         pad = int(carrier) - int(request.parent_ry.shape[-1])
         if pad < 0:
@@ -814,8 +820,9 @@ class DeviceOmegaAccumulator:
         self._reduce = reduce
         self._deferred_reduce = None
         self._replicated = NamedSharding(sharding.mesh, P())
-        self._is_cuda = _is_cuda_target(sharding.mesh)
-        self._gpu = self._is_cuda
+        self._overlap_capable = _supports_overlap(sharding.mesh)
+        self._is_cuda = self._overlap_capable
+        self._gpu = self._overlap_capable
         self._grid_omega = np.asarray(jax.device_get(omega_vec), np.complex128)
         self._omega_axis = int(omega_axis)
         shapes = ((shape,) if reduce is None else (*shape[0], *shape[1]))
@@ -1107,7 +1114,7 @@ class DeviceOmegaAccumulator:
         amortized = bool(self._slab_amortized)
         run = _device_window_runner(
             tau_kernel, self._sharding, None, self._reduce,
-            bool(overlap) and self._is_cuda, self._omega_axis, self._deferred_reduce,
+            bool(overlap) and self._overlap_capable, self._omega_axis, self._deferred_reduce,
             lhs=bool(getattr(tau_kernel, "_uses_face_summa", False)),
             defer_slab_finish=amortized)
         anti_flag = bool(antihermitian)

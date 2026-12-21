@@ -45,7 +45,8 @@ from lxkit.legs import LEGS
 __all__ = [
     "Gate", "MODE_SPELLINGS", "MODE_HELP", "FFI_PLATFORM_MAP",
     "rank_id", "rank0", "announce_once", "reset_gate_state",
-    "device_vendor", "mesh_ffi_platform", "platform_from_env", "dial_key",
+    "device_vendor", "mesh_ffi_platform", "normalize_platform",
+    "platform_from_env", "dial_key",
 ]
 
 #: The mode vocabulary.  Two-valued: a gate's ``off`` either runs an
@@ -134,12 +135,31 @@ def reset_gate_state() -> None:
 #: (AMD architecture names, ``gfx90a``, also mark ROCm).
 _ROCM_WORDS = frozenset(("rocm", "hip", "amd", "instinct", "radeon"))
 _CUDA_WORDS = frozenset(("cuda", "nvidia"))
+_ROCM_ARCH_RE = re.compile(r"\bmi[23]\d\d")
 
 #: Vendor -> FFI platform key, one entry per leg of :data:`lxkit.legs.LEGS`.
 #: A vendor missing here has no leg and passes through unmapped, so a
 #: refusal names what it saw.
 FFI_PLATFORM_MAP: Mapping[str, str] = MappingProxyType(
     {leg.vendor: leg.key for leg in LEGS.values()})
+
+
+def _vendor_from_text(text: str) -> str | None:
+    """Return ``"rocm"`` or ``"cuda"`` from device/client identity strings, else ``None``.
+
+    Stdlib-only.  Uses :data:`_ROCM_WORDS`, :data:`_CUDA_WORDS`, ``gfx*``
+    architecture tags, and word-bounded AMD Instinct model prefixes
+    (``mi2xx`` / ``mi3xx``).  Never maps bare ``"gpu"`` to any vendor.
+    """
+    low = str(text or "").lower()
+    if not low:
+        return None
+    words = set(re.findall(r"[a-z]+", low))
+    if words & _ROCM_WORDS or any(w.startswith("gfx") for w in words) or _ROCM_ARCH_RE.search(low):
+        return "rocm"
+    if words & _CUDA_WORDS:
+        return "cuda"
+    return None
 
 
 def device_vendor(device) -> str:
@@ -158,13 +178,85 @@ def device_vendor(device) -> str:
     client = getattr(device, "client", None)
     text = " ".join(str(s or "") for s in (
         getattr(client, "platform", ""), getattr(client, "platform_version", ""),
-        getattr(device, "device_kind", ""), plat)).lower()
-    words = set(re.findall(r"[a-z]+", text))
-    if words & _ROCM_WORDS or any(w.startswith("gfx") for w in words):
-        return "rocm"
-    if words & _CUDA_WORDS:
-        return "cuda"
-    return plat
+        getattr(device, "device_kind", ""), plat))
+    vendor = _vendor_from_text(text)
+    return vendor if vendor is not None else plat
+
+
+def _normalize_platform_str(value: str | None) -> str | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if low == "cpu":
+        return "cpu"
+    if low == "cuda":
+        return "CUDA"
+    if low == "rocm":
+        return "ROCM"
+    if low == "gpu":
+        return None
+    vendor = _vendor_from_text(raw)
+    if vendor is not None:
+        return FFI_PLATFORM_MAP.get(vendor)
+    return None
+
+
+def normalize_platform(
+    platform: str | None = None,
+    *,
+    mesh=None,
+    device=None,
+    facts: Mapping | None = None,
+    default: str | None = None,
+) -> str | None:
+    """Canonical FFI platform key (``"CUDA"``, ``"ROCM"``, ``"cpu"``) or ``default``.
+
+    Stdlib-only and never imports or initializes JAX.  Bare ``"gpu"`` never
+    maps to ``"CUDA"`` — a vendor must be named explicitly by ``platform``,
+    ``mesh``, ``device``, or ``facts``.
+    """
+    hit = _normalize_platform_str(platform)
+    if hit is not None:
+        return hit
+    if mesh is not None:
+        devs = getattr(mesh, "devices", None)
+        dev0 = None
+        if devs is not None:
+            flat = getattr(devs, "flat", None)
+            if flat is not None:
+                if getattr(devs, "size", 0) > 0:
+                    dev0 = flat[0]
+            elif hasattr(devs, "__len__") and len(devs) > 0:
+                dev0 = devs[0]
+        if dev0 is not None:
+            vendor = device_vendor(dev0)
+            mapped = FFI_PLATFORM_MAP.get(vendor, vendor)
+            if mapped in LEGS:
+                return mapped
+    if device is not None:
+        vendor = device_vendor(device)
+        mapped = FFI_PLATFORM_MAP.get(vendor, vendor)
+        if mapped in LEGS:
+            return mapped
+    if isinstance(facts, Mapping):
+        hit = _normalize_platform_str(facts.get("ffi_platform"))
+        if hit is not None:
+            return hit
+        backend = str(facts.get("backend") or "").strip().lower()
+        if backend == "cpu":
+            return "cpu"
+        hit = _normalize_platform_str(backend)
+        if hit is not None:
+            return hit
+        kind = str(facts.get("device_kind") or "").strip()
+        if kind:
+            vendor = _vendor_from_text(f"{backend} {kind}")
+            if vendor is not None:
+                mapped = FFI_PLATFORM_MAP.get(vendor)
+                if mapped is not None:
+                    return mapped
+    return default
 
 
 def mesh_ffi_platform(mesh, platform_map: Mapping[str, str] = FFI_PLATFORM_MAP

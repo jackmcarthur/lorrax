@@ -29,7 +29,10 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping, Optional
 
-__all__ = ["Family", "FAMILIES", "STATES", "state", "built_prefixes", "family_of"]
+__all__ = [
+    "Family", "FAMILIES", "STATES", "state", "built_prefixes", "family_of",
+    "kconv_route_label", "active_gemm_route_label", "is_kconv_demotion_key",
+]
 
 STATES = ("built", "xla", "elsewhere", "host", "refused")
 
@@ -144,7 +147,7 @@ FAMILIES: Mapping[str, Family] = MappingProxyType({
              "NaN-poisoned inactive rows, one compilation per plan)", tol=1e-12,
         note="Provider per leg: distrib_la.subspace.SUBSPACE_ROUTE; implementation per leg: "
              "distrib_la.active_subspace.NATIVE_HANDLERS.  CUDA: cuBLAS/cuSOLVERDn on the active "
-             "dimensions (active_ops.cc, active_eigh.cc; host-read descriptors).  ROCM: "
+             "dimensions (active_ops.cc; host-read descriptors).  ROCM: "
              "active_devsize.cc, run-time compiled kernels reading the descriptors on the device "
              "(no per-call host sync), and the shifted, reflected capacity eigensolve through "
              "lorrax_rocsolver_batched_eigh.  distributed_ortho needs cuSolverMp's communicator: "
@@ -205,3 +208,63 @@ def built_prefixes(leg: str) -> tuple:
     """Target prefixes of every family ``built`` on ``leg``, in table order."""
     return tuple(p for fam in FAMILIES.values() if fam.legs[leg][0] == "built"
                  for p in fam.prefixes)
+
+
+_KCONV_SHORT_LABELS: Mapping[str, str] = MappingProxyType({
+    "CUDA": "mathdx",
+    "ROCM": "kdft",
+    "cpu": "fftw",
+})
+
+_KCONV_VERBOSE_LABELS: Mapping[str, str] = MappingProxyType({
+    "CUDA": "nvidia-mathdx fused cuFFTDx kernels",
+    "ROCM": "hipRTC kdft k-axis kernels",
+    "cpu": "FFTW3-ABI host plan route",
+})
+
+_ACTIVE_GEMM_LABELS: Mapping[str, str] = MappingProxyType({
+    "CUDA": "device",
+    "ROCM": "device",
+    "cpu": "interval",
+})
+
+
+def kconv_route_label(
+    platform: Optional[str],
+    *,
+    verbose: bool = False,
+    demoted: bool = False,
+) -> Optional[str]:
+    """Human-readable k-convolution route label for ``platform`` (stdlib-only).
+
+    With ``verbose=True`` returns a descriptive label (falling back to
+    ``"XLA, jnp.fft k-axis transforms"`` on unknown platforms); with
+    ``verbose=False`` returns a compact token (``"mathdx"`` / ``"kdft"`` /
+    ``"fftw"``) or ``None`` on unknown platforms.
+    """
+    if demoted:
+        return "XLA (demoted)" if verbose else "XLA(demoted)"
+    from lxkit import normalize_platform
+    plat = normalize_platform(platform)
+    if verbose:
+        return _KCONV_VERBOSE_LABELS.get(plat, "XLA, jnp.fft k-axis transforms")
+    return _KCONV_SHORT_LABELS.get(plat)
+
+
+def active_gemm_route_label(
+    platform: Optional[str],
+    *,
+    demoted: bool = False,
+) -> Optional[str]:
+    """Compact active-range GEMM route label for ``platform`` (or ``None`` if unknown)."""
+    if demoted:
+        return "XLA(demoted)"
+    from lxkit import normalize_platform
+    plat = normalize_platform(platform)
+    return _ACTIVE_GEMM_LABELS.get(plat)
+
+
+def is_kconv_demotion_key(key: str) -> bool:
+    """True when a runtime-health demotion key names the k-convolution family."""
+    low = str(key or "").lower()
+    return any(tok in low for tok in ("kconv", "mathdx", "kdft"))

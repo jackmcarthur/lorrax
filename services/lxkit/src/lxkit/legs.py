@@ -65,9 +65,10 @@ from types import MappingProxyType
 from typing import Callable, Mapping, Optional
 
 __all__ = [
-    "PlatformLeg", "LEGS", "HOST", "accelerator_legs", "leg_for_vendor", "leg_for_jax_platform",
-    "leg_device_present", "process_accelerator_leg", "accelerator_leg_to_open_first",
-    "installed_plugin_names", "installed_plugin_leg", "startup_gpu_leg", "detect_node_devices",
+    "PlatformLeg", "LEGS", "HOST", "accelerator_legs", "leg_for_vendor", "leg_for_platform",
+    "leg_for_jax_platform", "leg_device_present", "process_accelerator_leg",
+    "accelerator_leg_to_open_first", "installed_plugin_names", "installed_plugin_leg",
+    "startup_gpu_leg", "detect_node_devices",
 ]
 
 
@@ -224,10 +225,16 @@ class PlatformLeg:
     profiler: tuple = ()
     #: Whether this leg provides a native distributed Cholesky provider (cuSOLVERMp on CUDA).
     has_distributed_cholesky: bool = False
+    #: Whether this leg's distributed LA provider supports in-place donated face operands.
+    supports_donated_distributed_la: bool = False
     #: Whether vendor ``eigh`` workspace lives outside the XLA allocator (cuSOLVER on CUDA).
     eigh_workspace_external: bool = False
     #: Canonical site build script for this leg's native FFI library.
     build_script: str = ""
+    #: Whether XLA async collectives (latency-hiding scheduler / overlapped windows) are safe on this leg.
+    supports_async_collectives: bool = False
+    #: External CLI GPU monitor tool name for memory/utilization diagnostics ("" on CPU).
+    gpu_monitor_tool: str = ""
 
 
 @dataclass(frozen=True)
@@ -250,8 +257,9 @@ HOST = PlatformLeg(
     abi_symbol="lorrax_ffi_host_abi_version", accelerator=False,
     jax_platforms=("cpu",), memory_reserve=0.18567,
     distributed_context=(0.0, ""),
-    has_distributed_cholesky=False, eigh_workspace_external=False,
-    build_script="config/frontier/build_ffi_host.sh")
+    has_distributed_cholesky=False, supports_donated_distributed_la=False, eigh_workspace_external=False,
+    build_script="config/frontier/build_ffi_host.sh",
+    supports_async_collectives=False, gpu_monitor_tool="")
 
 #: Every leg, by XLA platform key.  The CUDA library keeps its historical
 #: file name and pin (``liblorrax_ffi.so``, ``LORRAX_FFI_SO``) so sealed
@@ -288,8 +296,11 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
         collective_library="nccl", collective_net_plugin="libnccl-net.so",
         profiler=("nsys", "libToolsInjection", 0),
         has_distributed_cholesky=True,
+        supports_donated_distributed_la=True,
         eigh_workspace_external=True,
         build_script="config/perlmutter/build_ffi_cuda.sh",
+        supports_async_collectives=True,
+        gpu_monitor_tool="nvidia-smi",
         # 3.0 GB outside the pool (context, modules, XLA NCCL communicators, cuFFT
         # plans; sandbox claim 3978) x 1.2; 1.66 GB measured after warm-up, before the
         # Mp contexts (MEMORY_MODEL_AUDIT §2).
@@ -426,8 +437,11 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
         # rocprofv3 --kernel-trace deadlocks RCCL at P=4 (Screening lane, 2026-10-14).
         profiler=("rocprofv3", "librocprofiler-sdk-tool", 1),
         has_distributed_cholesky=False,
+        supports_donated_distributed_la=False,
         eigh_workspace_external=False,
-        build_script="config/frontier/build_ffi_rocm.sh"),
+        build_script="config/frontier/build_ffi_rocm.sh",
+        supports_async_collectives=False,
+        gpu_monitor_tool="rocm-smi"),
 })
 
 _BY_VENDOR = {leg.vendor: leg for leg in LEGS.values()}
@@ -442,9 +456,17 @@ def leg_for_vendor(vendor: str) -> Optional[PlatformLeg]:
     return _BY_VENDOR.get(vendor)
 
 
-def leg_for_platform(platform: str) -> PlatformLeg:
-    """The leg of a mesh platform (``distrib_la.mesh_platform``: "CUDA", "ROCM"), else the host."""
-    return LEGS.get(str(platform), LEGS["cpu"])
+def leg_for_platform(platform: str | None) -> PlatformLeg:
+    """The leg of a mesh platform (case-insensitive: ``"CUDA"``, ``"ROCM"``, ``"cpu"``/``"CPU"``), else the host."""
+    if platform is None:
+        return LEGS["cpu"]
+    key = str(platform)
+    hit = LEGS.get(key)
+    if hit is not None:
+        return hit
+    from lxkit.gate import normalize_platform
+    norm = normalize_platform(key, default="cpu")
+    return LEGS.get(norm, LEGS["cpu"])
 
 
 def leg_for_jax_platform(name: str) -> Optional[PlatformLeg]:

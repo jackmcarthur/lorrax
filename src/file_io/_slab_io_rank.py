@@ -65,6 +65,7 @@ from ._rank_local_scratch import (
     _cached_lfs_quota_room,
     _dev_of_path,
     _should_evict_page_cache,
+    acquire_shared_nvme_stripe_pool,
     acquire_shared_stripe_pool,
     capped_stripe_workers,
     detach_host_array,
@@ -403,6 +404,8 @@ class StreamedBank(CollectiveIOGuard):
             (int(mesh.shape["x"]), int(mesh.shape["y"])))
         self.devices = tuple(cells)
         self._cell = {(i[0].start or 0, i[1].start or 0): d for d, i in cells.items()}
+        root_str = str(root or ".")
+        root_abs = os.path.abspath(root_str)
         self._promised_dev = _dev_of_path(root) if kind == "file" else None
         with _PROMISE_LOCK:
             promised_local = (
@@ -419,6 +422,24 @@ class StreamedBank(CollectiveIOGuard):
             if (kind == "file" and ((not is_shared_local) or jax.process_index() == 0))
             else 0
         )
+        nvme_cand = root_str
+        nvme_dev = None
+        has_nvme = False
+        nvme_free_local = -1
+        nvme_promised_local = 0
+        if kind == "file":
+            from common.host_spill import _prefer_verified_local_nvme
+
+            nvme_cand = _prefer_verified_local_nvme(root_str)
+            if os.path.abspath(nvme_cand) != root_abs:
+                has_nvme = True
+                nvme_dev = _dev_of_path(nvme_cand)
+                with _PROMISE_LOCK:
+                    nvme_promised_local = (
+                        int(_PROMISED_BY_DEV.get(nvme_dev, 0))
+                        if nvme_dev is not None else int(_PROMISED[0])
+                    )
+                nvme_free_local = _free_bytes(nvme_cand)
         probe = (
             mmap.PAGESIZE,
             local_free,
@@ -426,8 +447,11 @@ class StreamedBank(CollectiveIOGuard):
             1 if is_shared_local else 0,
             host_id,
             len(self.devices),
+            1 if has_nvme else 0,
+            nvme_free_local,
+            nvme_promised_local,
         )
-        agreed = np.asarray(all_gather_processes(np.asarray(probe, np.int64))).reshape(-1, 6)
+        agreed = np.asarray(all_gather_processes(np.asarray(probe, np.int64))).reshape(-1, 9)
         self.align = int(agreed[:, 0].max())
         shared_fs = bool(agreed[:, 3].any())
         self.piece = padded(PIECE, self.align)
@@ -435,6 +459,27 @@ class StreamedBank(CollectiveIOGuard):
         self.starts = tuple(int(s) for s in np.cumsum((0,) + self.records[:-1]))
         self.S = int(sum(self.records))
         self.nbytes = self.n_out * self.S
+        use_nvme = False
+        if kind == "file" and bool(agreed[:, 6].all()):
+            by_host_nvme: dict[int, list] = {}
+            for row in agreed:
+                by_host_nvme.setdefault(int(row[4]), []).append(row)
+            nvme_fits_all = True
+            for host_rows in by_host_nvme.values():
+                node_frees = [int(r[7]) for r in host_rows if int(r[7]) >= 0]
+                node_free = min(node_frees) if node_frees else -1
+                node_promised = sum(int(r[8]) for r in host_rows)
+                node_devs = sum(int(r[5]) for r in host_rows)
+                node_need = self.nbytes * node_devs
+                if node_free < 0 or (node_need + node_promised > node_free):
+                    nvme_fits_all = False
+                    break
+            use_nvme = nvme_fits_all
+        if use_nvme:
+            self.dir = Path(nvme_cand) / "streamed_bank"
+            self._io_path = str(self.dir)
+            self._promised_dev = nvme_dev
+            shared_fs = False
         self.seconds, self.bounced, self.rereads = dict(write=0., read=0., wait=0.), 0, 0
         self._ahead, self._free, self._checks, self._read_error = {}, [], [], None
         self.digests = {d: np.zeros((self.n_out, len(self.shapes), self.q), np.uint64) for d in self.devices}
@@ -445,36 +490,37 @@ class StreamedBank(CollectiveIOGuard):
         self._row_scratch_pool: list[mmap.mmap] = []
         self._pool = None
         self._pool_acquired = False
-        self._io_threads = capped_stripe_workers(IO_THREADS)
+        self._io_threads = capped_stripe_workers(IO_THREADS, path=(self.dir if kind == "file" else None))
         error = None
         try:
             if kind == "file":
-                if shared_fs:
-                    free, promised = int(agreed[0, 1]), int(agreed[:, 2].sum())
-                    need = self.nbytes * int(mesh.devices.size)
-                    if free >= 0 and need + promised > free:
-                        raise OSError(
-                            errno.ENOSPC,
-                            f"GATE streamed_bank_capacity: {need} bytes over every "
-                            f"rank, {free} free less {promised} promised",
-                        )
-                else:
-                    by_host: dict[int, list] = {}
-                    for row in agreed:
-                        by_host.setdefault(int(row[4]), []).append(row)
-                    for host_rows in by_host.values():
-                        node_frees = [int(r[1]) for r in host_rows if int(r[1]) >= 0]
-                        node_free = min(node_frees) if node_frees else -1
-                        node_promised = sum(int(r[2]) for r in host_rows)
-                        node_devs = sum(int(r[5]) for r in host_rows)
-                        node_need = self.nbytes * node_devs
-                        if node_free >= 0 and node_need + node_promised > node_free:
+                if not use_nvme:
+                    if shared_fs:
+                        free, promised = int(agreed[0, 1]), int(agreed[:, 2].sum())
+                        need = self.nbytes * int(mesh.devices.size)
+                        if free >= 0 and need + promised > free:
                             raise OSError(
                                 errno.ENOSPC,
-                                f"GATE streamed_bank_capacity: {node_need} bytes on node "
-                                f"({node_devs} local device(s)), {node_free} free less "
-                                f"{node_promised} promised",
+                                f"GATE streamed_bank_capacity: {need} bytes over every "
+                                f"rank, {free} free less {promised} promised",
                             )
+                    else:
+                        by_host: dict[int, list] = {}
+                        for row in agreed:
+                            by_host.setdefault(int(row[4]), []).append(row)
+                        for host_rows in by_host.values():
+                            node_frees = [int(r[1]) for r in host_rows if int(r[1]) >= 0]
+                            node_free = min(node_frees) if node_frees else -1
+                            node_promised = sum(int(r[2]) for r in host_rows)
+                            node_devs = sum(int(r[5]) for r in host_rows)
+                            node_need = self.nbytes * node_devs
+                            if node_free >= 0 and node_need + node_promised > node_free:
+                                raise OSError(
+                                    errno.ENOSPC,
+                                    f"GATE streamed_bank_capacity: {node_need} bytes on node "
+                                    f"({node_devs} local device(s)), {node_free} free less "
+                                    f"{node_promised} promised",
+                                )
                 os.makedirs(self.dir, exist_ok=True)
             for d in self.devices:
                 self.stores[d] = _Store(
@@ -492,7 +538,12 @@ class StreamedBank(CollectiveIOGuard):
         if self.fits:
             pool_err: BaseException | None = None
             try:
-                self._pool = acquire_shared_stripe_pool()
+                use_nvme_pool = (kind == "file") and (not shared_fs)
+                self._pool = (
+                    acquire_shared_nvme_stripe_pool()
+                    if use_nvme_pool
+                    else acquire_shared_stripe_pool()
+                )
                 self._pool_acquired = True
             except BaseException as exc:
                 pool_err = exc
@@ -920,17 +971,31 @@ class StreamedBank(CollectiveIOGuard):
             start_err = self._read_error or OSError(
                 f"GATE streamed_bank: {self.label} outputs {list(runs)} rows {q_span} start failed"
             )
+            local = {}
         elif start_err is not None and local:
             self._settle((local, ()))
-        # Agree _start() BEFORE entering _unpack so a 1-rank start OOM/OSError never skips JIT.
-        agree_io_error(start_err, path=self.dir, stage="streamed_bank.read_start")
-        flat = jax.make_array_from_callback(
-            (int(self.mesh.shape["x"]), int(self.mesh.shape["y"]), count),
-            NamedSharding(self.mesh, P("x", "y", None)),
-            lambda i: self._own(np.frombuffer(local[self._cell[(i[0].start or 0, i[1].start or 0)]],
-                                              np.complex128, count))[None, None])
-        flat.block_until_ready()        # the staging buffer is reused after this
-        self._settle((local, ()))
+            local = {}
+        # Deadlock-free single-agreement path: on any rank-local _start() failure,
+        # latch into _read_error and feed exact-shape zeros into _unpack so ALL ranks
+        # compile and execute _unpack in lockstep, then agree once in reader()'s
+        # `streamed_bank.read` (preserving retry recovery while cutting KV rounds 50%).
+        if start_err is not None:
+            self._read_error = self._read_error or start_err
+            zeros_local = np.zeros((1, 1, count), dtype=np.complex128)
+            flat = jax.make_array_from_callback(
+                (int(self.mesh.shape["x"]), int(self.mesh.shape["y"]), count),
+                NamedSharding(self.mesh, P("x", "y", None)),
+                lambda _i: zeros_local,
+            )
+            flat.block_until_ready()
+        else:
+            flat = jax.make_array_from_callback(
+                (int(self.mesh.shape["x"]), int(self.mesh.shape["y"]), count),
+                NamedSharding(self.mesh, P("x", "y", None)),
+                lambda i: self._own(np.frombuffer(local[self._cell[(i[0].start or 0, i[1].start or 0)]],
+                                                  np.complex128, count))[None, None])
+            flat.block_until_ready()        # the staging buffer is reused after this
+            self._settle((local, ()))
         unpack = _unpack(self.mesh, n_out, qb - qa, self.shapes, self.rects, self.tile,
                          records16 if q_span is not None else tuple(r // 16 for r in self.records))
         value, digest = unpack(flat) if run is None else run(unpack, flat)

@@ -80,12 +80,56 @@ def _process_leg():
     return leg_for_vendor(device_vendor(jax.local_devices()[0]))
 
 
+def _peer_local_writer_dir(name: str, tag: str) -> Path | None:
+    """Return a writable node-local directory for peer-rank rocFFT SQLite caches.
+
+    Prefers verified node-local NVMe (``node_local_nvme_dir()``), falling back to
+    user-private ``/tmp/lorrax-rocfft-<uid>/<name>/<tag>`` (never Lustre/NFS).
+    """
+    uid = int(os.getuid()) if hasattr(os, "getuid") else 0
+    try:
+        from common.gpu_utils import node_local_nvme_dir
+
+        nvme = node_local_nvme_dir()
+        if nvme:
+            cand = Path(nvme) / "lorrax" / f"rocfft-{uid}" / name / tag
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
+    except Exception:                                      # noqa: BLE001
+        pass
+    try:
+        root = Path(f"/tmp/lorrax-rocfft-{uid}")
+        if not root.is_symlink():
+            root.mkdir(mode=0o700, exist_ok=True)
+            if root.lstat().st_uid == uid and root.is_dir():
+                cand = root / name / tag
+                cand.mkdir(parents=True, exist_ok=True)
+                return cand
+    except OSError:
+        pass
+    try:
+        import tempfile
+
+        cand = Path(tempfile.gettempdir()) / f"lorrax-rocfft-{uid}-{os.getpid()}" / name / tag
+        cand.mkdir(parents=True, exist_ok=True)
+        return cand
+    except OSError:
+        return None
+
+
 def arm_runtime_kernel_stores(*, proc_idx: int = 0, say=print) -> list:
     """Point the leg's vendor kernel stores at ``lxkit.user_cache_dir``; the armed records.
 
     Runs after the backend exists and before the first FFT, which is when
     rocFFT reads its variables.  A caller that exported either variable owns
     the library's cache, and the store is not armed.
+
+    Only Rank 0 (``proc_idx == 0``) creates directories under the shared store
+    and folds its writer DB into the snapshot at exit. Peer ranks
+    (``proc_idx != 0``) read the snapshot if present, never ``mkdir`` on the
+    shared filesystem, route ``writer_env`` to a node-local per-PID SQLite file
+    (never leaving ``writer_env`` unset, which would default to NFS ``~/.cache``),
+    and unlink their local writer file at exit without touching the snapshot.
     """
     try:
         leg = _process_leg()
@@ -111,14 +155,19 @@ def arm_runtime_kernel_stores(*, proc_idx: int = 0, say=print) -> list:
         # set are never read by another (lxkit.native_provider).
         root = user_cache_dir(name) / tag
         snapshot = root / f"{name}_kernel_cache.db"
-        writer = root / "writers" / f"{socket.gethostname()}.{os.getpid()}.db"
-        try:
-            writer.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            if proc_idx == 0:
+        if proc_idx == 0:
+            writer = root / "writers" / f"{socket.gethostname()}.{os.getpid()}.db"
+            try:
+                writer.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
                 say(f"  [vendor-kernels] {name}: cannot create {writer.parent} ({exc}); "
                     f"its kernels compile again in every process.")
-            continue
+                continue
+        else:
+            local_dir = _peer_local_writer_dir(name, tag)
+            if local_dir is None:
+                continue
+            writer = local_dir / f"{socket.gethostname()}.{os.getpid()}.db"
         present = snapshot.is_file()
         if present:
             os.environ[reader_env] = str(snapshot)
@@ -177,15 +226,24 @@ def fold_into_snapshot(writer: Path, snapshot: Path) -> int:
 
 def _fold_at_exit(say) -> None:
     for rec in _STORES:
+        writer = Path(rec["writer"])
+        if int(rec.get("proc_idx", 0)) != 0:
+            try:
+                writer.unlink(missing_ok=True)
+                for suffix in ("-wal", "-shm", "-journal"):
+                    Path(f"{writer}{suffix}").unlink(missing_ok=True)
+            except OSError:
+                pass
+            rec["folded"] = 0
+            continue
         try:
-            rec["folded"] = fold_into_snapshot(Path(rec["writer"]), Path(rec["snapshot"]))
+            rec["folded"] = fold_into_snapshot(writer, Path(rec["snapshot"]))
         except Exception as exc:                           # noqa: BLE001
             rec["folded"] = f"{type(exc).__name__}: {exc}"
-            if rec["proc_idx"] == 0:
-                say(f"  [vendor-kernels] {rec['name']}: new kernels not folded into "
-                    f"{rec['snapshot']} ({rec['folded']}); the next run compiles them again.")
+            say(f"  [vendor-kernels] {rec['name']}: new kernels not folded into "
+                f"{rec['snapshot']} ({rec['folded']}); the next run compiles them again.")
             continue
-        if rec["proc_idx"] == 0 and rec["folded"]:
+        if rec["folded"]:
             say(f"  [vendor-kernels] {rec['name']}: {rec['folded']} new kernels folded "
                 f"into {rec['snapshot']}")
 
@@ -214,7 +272,31 @@ def _require_symbol(lib, name: str, *, context: str):
     return fn
 
 
-def _warmup_rocblas_lazy_on_device(lib, ordinal: int) -> None:
+_ROCBLAS_SONAMES = ("librocblas.so.5", "librocblas.so.4")
+
+
+def _resolve_rocblas_lib(lib, *, probe_symbol: str = "rocblas_create_handle"):
+    """Resolve ``rocblas_*`` from ``ffi_loader.get_lib`` first, with ``RTLD_NOLOAD``-only
+    fallback on already-mapped ``librocblas.so.{5,4}`` (ELPA-less ROCm builds)."""
+    if getattr(lib, probe_symbol, None) is not None:
+        return lib
+    import ctypes
+
+    noload = getattr(os, "RTLD_NOLOAD", 0)
+    if not noload:
+        return lib
+    mode = noload | getattr(os, "RTLD_NOW", 0)
+    for soname in _ROCBLAS_SONAMES:
+        try:
+            cand = ctypes.CDLL(soname, mode=mode)
+        except OSError:
+            continue
+        if getattr(cand, probe_symbol, None) is not None:
+            return cand
+    return lib
+
+
+def _warmup_rocblas_lazy_on_device(lib, ordinal: int, *, blas_lib=None) -> None:
     """Warm FP64/CF64 Tensile kernels on ``ordinal`` without defeating lazy loading.
 
     Unlike ``rocblas_initialize()``, handle creation + tiny 16x16 ``dgemm`` and
@@ -225,6 +307,7 @@ def _warmup_rocblas_lazy_on_device(lib, ordinal: int) -> None:
     import ctypes
 
     ctx = f"ROCm BLAS lazy warmup (device {ordinal})"
+    rb_lib = lib if blas_lib is None else blas_lib
 
     class _RocblasDoubleComplex(ctypes.Structure):
         _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
@@ -233,10 +316,10 @@ def _warmup_rocblas_lazy_on_device(lib, ordinal: int) -> None:
     hip_free = _require_symbol(lib, "hipFree", context=ctx)
     hip_sync = _require_symbol(lib, "hipDeviceSynchronize", context=ctx)
     hip_memset = getattr(lib, "hipMemset", None)
-    create_handle = _require_symbol(lib, "rocblas_create_handle", context=ctx)
-    destroy_handle = _require_symbol(lib, "rocblas_destroy_handle", context=ctx)
-    dgemm = _require_symbol(lib, "rocblas_dgemm", context=ctx)
-    zgemm = _require_symbol(lib, "rocblas_zgemm", context=ctx)
+    create_handle = _require_symbol(rb_lib, "rocblas_create_handle", context=ctx)
+    destroy_handle = _require_symbol(rb_lib, "rocblas_destroy_handle", context=ctx)
+    dgemm = _require_symbol(rb_lib, "rocblas_dgemm", context=ctx)
+    zgemm = _require_symbol(rb_lib, "rocblas_zgemm", context=ctx)
 
     hip_malloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
     hip_malloc.restype = ctypes.c_int
@@ -349,7 +432,8 @@ def _warmup_rocblas_lazy_on_device(lib, ordinal: int) -> None:
 def _warmup_rocblas_eager_on_device(lib, ordinal: int) -> None:
     """Explicit ``LORRAX_ROCM_BLAS_PRELOAD=eager`` opt-in: call ``rocblas_initialize()``."""
     ctx = f"ROCm BLAS eager preload (device {ordinal})"
-    initialize = _require_symbol(lib, "rocblas_initialize", context=ctx)
+    rb_lib = _resolve_rocblas_lib(lib, probe_symbol="rocblas_initialize")
+    initialize = _require_symbol(rb_lib, "rocblas_initialize", context=ctx)
     initialize.argtypes, initialize.restype = [], None
     initialize()
 
@@ -391,9 +475,11 @@ def start_blas_host_warmup(*, proc_idx: int = 0, say=print) -> dict:
     import ctypes
     import jax
     from ffi.common import ffi_loader
-    # dlsym on the already-attested provider's dependency scope: never open
-    # a bare SONAME or a second HIP/rocBLAS runtime from the system path.
+    # dlsym on the already-attested provider's dependency scope first; for ELPA-less
+    # ROCm builds without direct roc::rocblas linkage, fall back via RTLD_NOLOAD only
+    # to the already-mapped librocblas.so.{5,4} loaded by XLA/JAX.
     lib = ffi_loader.get_lib(leg.key)
+    blas_lib = _resolve_rocblas_lib(lib) if mode == "lazy" else lib
     ctx = f"ROCm BLAS initialization (mode={mode})"
     get_device = _require_symbol(lib, "hipGetDevice", context=ctx)
     set_device = _require_symbol(lib, "hipSetDevice", context=ctx)
@@ -420,7 +506,7 @@ def start_blas_host_warmup(*, proc_idx: int = 0, say=print) -> dict:
             if mode == "eager":
                 _warmup_rocblas_eager_on_device(lib, ordinal)
             else:
-                _warmup_rocblas_lazy_on_device(lib, ordinal)
+                _warmup_rocblas_lazy_on_device(lib, ordinal, blas_lib=blas_lib)
     except Exception as exc:                               # noqa: BLE001
         error = exc
     finally:

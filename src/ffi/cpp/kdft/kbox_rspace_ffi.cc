@@ -36,7 +36,7 @@ namespace lorrax_ffi::kbox_rspace {
 static constexpr long long kLds = LRX_LEG_BLOCK_LDS;   // 64 KiB on ROCM (common/leg.h)
 static constexpr int kAxisMaxWedge = 40;     // mode 9
 static constexpr int kAxisMaxChi = 40;       // mode 11
-static constexpr int kGridCap = 110 * 16;    // grid-stride: enough tiles in flight for 110 CUs
+static constexpr int kGridBlocksPerCu = 16;  // grid-stride: enough tiles in flight per CU
 static constexpr int kWedgeSingleMinCols = 16;
 static constexpr int kChiSingleMinLines = 96;
 static constexpr int kPlaneMinCols = 16;
@@ -298,7 +298,8 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
 
 static ffi::Error launch_fn(rtc::Function fn, long long blocks, int threads, long long smem, lrx::gpu::Stream stream,
                             void** args) {
-    blocks = std::max(1LL, std::min<long long>(blocks, kGridCap));
+    const long long grid_cap = static_cast<long long>(lrx::gpu::current_device_multiprocessor_count()) * kGridBlocksPerCu;
+    blocks = std::max(1LL, std::min<long long>(blocks, grid_cap));
     const rtc::Result r = rtc::driver_api().LaunchKernel(
         fn, static_cast<unsigned>(blocks), 1, 1, static_cast<unsigned>(threads), 1, 1, static_cast<unsigned>(smem),
         reinterpret_cast<rtc::Stream>(stream), args, nullptr);

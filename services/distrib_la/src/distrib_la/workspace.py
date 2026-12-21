@@ -6,7 +6,100 @@ import threading
 
 import numpy as np
 
-from distrib_la.resolve import ONE_DEVICE, mesh_platform
+from distrib_la.resolve import ONE_DEVICE, VENDOR_DISTRIBUTED_BACKENDS, mesh_platform
+
+
+_ORIG_MESH_PLATFORM = mesh_platform
+
+
+def _mesh_plat(mesh):
+    """Read ``mesh_platform(mesh)``, honoring monkeypatches on either ``workspace`` or ``distrib_la``."""
+    if mesh_platform is not _ORIG_MESH_PLATFORM:
+        return mesh_platform(mesh)
+    import sys
+    mod = sys.modules.get("distrib_la")
+    fn = getattr(mod, "mesh_platform", mesh_platform) if mod is not None else mesh_platform
+    return fn(mesh)
+
+
+def _resolve_leg(mesh_or_platform):
+    """Resolve a ``PlatformLeg`` from a leg (or duck-typed leg), platform string, or device mesh."""
+    from lxkit import PlatformLeg, leg_for_platform
+    if isinstance(mesh_or_platform, PlatformLeg):
+        return mesh_or_platform
+    if mesh_or_platform is not None and hasattr(mesh_or_platform, "key") and hasattr(mesh_or_platform, "accelerator"):
+        return mesh_or_platform
+    if isinstance(mesh_or_platform, str):
+        return leg_for_platform(mesh_or_platform)
+    if mesh_or_platform is not None and (
+        hasattr(mesh_or_platform, "devices") or hasattr(mesh_or_platform, "shape")
+    ):
+        return leg_for_platform(_mesh_plat(mesh_or_platform))
+    return leg_for_platform(None if mesh_or_platform is None else str(mesh_or_platform))
+
+
+def release_workspace(mesh=None) -> bool:
+    """Release cached vendor distributed-LA device workspaces when supported on ``mesh``.
+
+    Returns ``False`` cleanly on non-CUDA meshes (ROCm/CPU) or when no CUDA
+    provider workspace is open; on CUDA (or when ``mesh is None``), delegates
+    to ``_cusolvermp.release_cusolvermp_workspace()``.
+    """
+    if mesh is not None and _mesh_plat(mesh) != "CUDA":
+        return False
+    from distrib_la import _cusolvermp
+    return bool(_cusolvermp.release_cusolvermp_workspace())
+
+
+def supports_donated_distributed_la(mesh_or_platform, op: str = "solve_lu") -> bool:
+    """True when ``mesh_or_platform``'s distributed provider supports in-place donated device LA."""
+    if isinstance(mesh_or_platform, bool):
+        return mesh_or_platform
+    leg = _resolve_leg(mesh_or_platform)
+    op_k = str(op or "solve_lu").strip().lower()
+    if op_k not in ("solve_lu", "eigh", "cholesky"):
+        return False
+    return bool(getattr(leg, "supports_donated_distributed_la", leg.key == "CUDA"))
+
+
+def distributed_tile_multiplier(
+    mesh_or_platform,
+    op: str = "eigh",
+    *,
+    n_q: int = 1,
+    include_operand: bool = False,
+) -> float:
+    """Per-rank face-tile multiplier for distributed ``eigh`` or ``solve_lu``.
+
+    Matches the calibrated tile counts across all planners:
+    * ``eigh`` (``include_operand=False``): ``3.0`` / ``4.0`` (``n_q > 1`` / ``n_q <= 1``)
+      on donated distributed LA legs vs ``5.0`` / ``6.0`` on non-donated legs.
+    * ``eigh`` (``include_operand=True``): ``4.0`` on donated legs vs ``6.0`` on non-donated legs.
+    * ``solve_lu``: ``3.0`` on donated legs vs ``4.0`` on non-donated legs.
+    """
+    donated = supports_donated_distributed_la(mesh_or_platform, op=op)
+    op_k = str(op or "eigh").strip().lower()
+    if op_k == "solve_lu":
+        return 3.0 if donated else 4.0
+    if op_k == "eigh":
+        if include_operand:
+            return 4.0 if donated else 6.0
+        return (3.0 if int(n_q) > 1 else 4.0) if donated else (5.0 if int(n_q) > 1 else 6.0)
+    raise ValueError(f"distributed_tile_multiplier: unsupported op {op!r} (expected 'eigh' or 'solve_lu')")
+
+
+def lu_context_layouts(mesh_or_platform, *, cholesky: bool = False) -> int:
+    """Number of distributed provider grid layouts charged for LU / Cholesky contexts."""
+    leg = _resolve_leg(mesh_or_platform)
+    if not getattr(leg, "accelerator", False):
+        return 0
+    dist_ctx = float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0)
+    sec_ctx = float(getattr(leg, "second_context", (0.0, ""))[0] or 0.0)
+    if dist_ctx <= 0.0 and sec_ctx <= 0.0:
+        return 0
+    if cholesky:
+        return 1
+    return 2 if (sec_ctx > 0.0 or getattr(leg, "has_distributed_cholesky", leg.key == "CUDA")) else 1
 
 
 def provider_contexts(plan, *, route_decision=None):
@@ -26,7 +119,7 @@ def provider_contexts(plan, *, route_decision=None):
             return memory.Term()
         return (
             memory.contexts()
-            if getattr(plan, "backend", None) in ("cusolvermp", "scalapack", "elpa")
+            if getattr(plan, "backend", None) in VENDOR_DISTRIBUTED_BACKENDS
             else memory.Term()
         )
     if (getattr(plan, "requested_batched_route", None) == ROUTE_BATCH_RESHARD
@@ -35,7 +128,7 @@ def provider_contexts(plan, *, route_decision=None):
         return memory.Term()
     return (
         memory.contexts()
-        if getattr(plan, "backend", None) in ("cusolvermp", "scalapack", "elpa")
+        if getattr(plan, "backend", None) in VENDOR_DISTRIBUTED_BACKENDS
         else memory.Term()
     )
 
@@ -160,14 +253,23 @@ def _off_cuda(plan, op, shapes, dtype):
     from distrib_la.plan import Plan, ROUTE_BATCH_RESHARD
     local = (not isinstance(plan, Plan) or plan.is_native or plan.backend == ONE_DEVICE
              or len(shapes[0]) == 3 and plan.known_route(shapes[0], dtype) == ROUTE_BATCH_RESHARD)
-    device, src = 0, 'XLA-managed scratch (compiled program)'
-    if mesh_platform(plan.mesh) == 'ROCM' and op == 'eigh' and local:
+    device, host, src = 0, 0, 'XLA-managed scratch (compiled program)'
+    plat = _mesh_plat(plan.mesh)
+    if plat == 'ROCM' and op == 'eigh' and local:
         n = int(shapes[0][-1])
         share = int(shapes[0][0]) if len(shapes[0]) == 3 else 1
         device = local_eigh_workspace(plan.mesh, share, n, dtype,
                                       batched=len(shapes[0]) == 3 or getattr(plan, 'backend', None) == ONE_DEVICE)
         src = 'local ROCm eigh workspace (local_eigh_workspace)' if device else src
-    return dict(device_bytes=device, host_bytes=0, vendor_device_bytes=device or None,
+    elif plat == 'cpu' and op == 'eigh' and not local and getattr(plan, 'backend', None) == 'scalapack':
+        px, py = int(plan.mesh.shape['x']), int(plan.mesh.shape['y'])
+        ranks = max(1, px * py)
+        n = int(shapes[0][-1])
+        if ranks > 1 and n > 0:
+            local_tile = (n * n * np.dtype(dtype).itemsize) // ranks
+            host = int(3.5 * local_tile)
+            src = 'ScaLAPACK pzheevd/pdsyevd host workspace (~3.5 local tiles)'
+    return dict(device_bytes=device, host_bytes=host, vendor_device_bytes=device or None,
                 dynamic_xla_scratch_bytes=device, local=local, formula=src,
                 provider=getattr(plan, 'backend', 'XLA'))
 
@@ -183,7 +285,7 @@ def local_eigh_workspace(mesh, share, n, dtype, *, batched=False) -> int:
     measured one-matrix allowance. ``batched`` describes the local call's rank,
     not a global batch count or a backend selection.
     """
-    platform = mesh_platform(mesh)
+    platform = _mesh_plat(mesh)
     if platform == 'CUDA':
         return int(share) * _vendor_query(0, 'eigh', (int(n),), np.dtype(dtype).str)[0]
     from distrib_la.local_eigh import BATCHED_EIGH_ROUTE, batched_eigh_row
@@ -232,7 +334,7 @@ def _workspace_details(plan, op, shapes, dtype, *, _platform=None):
             raise ValueError('GEMM shape/dtype differs from its plan')
     else:
         raise ValueError('workspace op must be eigh or gemm')
-    plat = mesh_platform(plan.mesh) if _platform is None else _platform
+    plat = _mesh_plat(plan.mesh) if _platform is None else _platform
     if plat != 'CUDA':
         return _off_cuda(plan, op, shapes, dtype)
     px, py = int(plan.mesh.shape['x']), int(plan.mesh.shape['y'])
@@ -347,7 +449,7 @@ def matmul_workspace_bytes_per_rank(mesh, shapes, dtype, *, backend='auto',
     dtype = np.dtype(dtype)
     if dtype not in (np.dtype('float64'), np.dtype('complex128')):
         raise TypeError('workspace query supports float64 and complex128')
-    if mesh_platform(mesh) != 'CUDA':
+    if _mesh_plat(mesh) != 'CUDA':
         return 0
     if (len(shapes) != 2 or len(shapes[0]) not in (2, 3)
             or len(shapes[1]) != len(shapes[0])
@@ -400,7 +502,7 @@ def workspace_bytes_per_rank(plan, op, shapes, dtype, *, checked=False, _platfor
         the query allocates no matrix, result or queried workspace buffer.
     """
     need = int(_workspace_details(plan, op, shapes, dtype, _platform=_platform)['device_bytes'])
-    plat = mesh_platform(plan.mesh) if _platform is None else _platform
+    plat = _mesh_plat(plan.mesh) if _platform is None else _platform
     if checked and op == 'eigh' and plat in ('CUDA', 'ROCM') and not plan.is_native:
         from distrib_la.plan import _gathered_admitted
         n = int(shapes[0][-1])
@@ -450,49 +552,76 @@ def lu_one_tile_bytes(n, px, py) -> float:
     return _lu_row(name).ratio * unit + 2 * (n // px) * (n // py) * _LU_ITEM
 
 
-def lu_workspace_model(n, px, py, itemsize=_LU_ITEM, room=None):
-    """:class:`lxkit.memory.Term`: device bytes per rank one cuSOLVERMp solve_lu of an n x n
-    system against n right-hand sides allocates beside its operands (cudaMallocAsync, outside
-    XLA's pool), from the shapes alone, at the layout the solve runs in ``room`` (``lu_layout``;
-    a non-square mesh it refuses raises its ValueError here).  The CUDA leg's measured rows
-    (``lxkit.memory.vendor``, local tile L), every dtype at the complex rate (:data:`_LU_ITEM`;
-    ``itemsize`` is not read): one tile per rank, 5.0 panels Px (L + mb) nb on a square mesh,
-    L (0.82 n + 1.53 nb) + 32 MiB on a non-square one; relabeled, 11.2
-    panels (L + mb) mb, floored at the getrs room the handler may take with none posted
-    (:data:`GETRS_DEFAULT_ROOM`).  The source names the row, EXTRAPOLATED outside its
-    measured L and P.  For a planner off the device (no native build); on one,
-    :func:`lu_workspace_query` is the figure."""
-    from distrib_la._cusolvermp import lu_layout
+def lu_workspace_model(n, px, py, itemsize=_LU_ITEM, room=None, *, platform="CUDA"):
+    """:class:`lxkit.memory.Term`: per-rank workspace one distributed ``solve_lu`` of an
+    ``n x n`` system against ``n`` right-hand sides allocates beside its operands,
+    dispatched polymorphically by ``platform`` (``"CUDA"``, ``"ROCM"``, ``"cpu"``):
+
+    * ``"CUDA"``: cuSOLVERMp measured rows (``cudaMallocAsync``, outside XLA's pool) at
+      the layout the solve runs in ``room`` (``lu_layout``; non-square refusals raise
+      ``ValueError``), floored at :data:`GETRS_DEFAULT_ROOM` for relabeled solves.
+    * ``"ROCM"``: ``native2d`` panel buffers across row/col communicators
+      (``itemsize * min(128, n) * n * (2/px + 2/py)`` per rank for ``px * py > 1``).
+    * ``"cpu"``: ScaLAPACK distributed ``pXgetrf``/``pXgetrs`` host workspace
+      (``~2 * local_tile_bytes`` for ``px * py > 1``, ``0`` for single-rank).
+    """
     from lxkit import leg_for_platform, memory
-    px, py = int(px), int(py)
-    side, mb, nb = lu_layout(int(n), px, py, room)
-    local = side // px
-    one = mb == local
-    # Relabeled cuSOLVERMp 0.9.1 minimum chunked workspace (mb < 1024):
-    # smooth C^0 panel factor across nb = 256 -> 257: equals nb for nb <= 256 and
-    # rises linearly from 256 at nb=256 to 512 at nb=1024 (500 at nb=988, bounding
-    # measured 0.90 GB at L=10868,mb=988 and 1.88 GB at L=21728,mb=988..1023 on A100).
-    panel_eff = float(nb) if nb <= 256 else 256.0 + (float(nb) - 256.0) / 3.0
-    relabeled_unit = (local + mb) * panel_eff * _LU_ITEM
-    name, unit = (_lu_one_tile_unit(side, px, py) if one
-                  else ("solve_lu relabeled", relabeled_unit))
-    term = memory.vendor(leg_for_platform("CUDA"), "cusolvermp", name, local, px * py, _LU_ITEM, unit=unit)
-    if one or term.fixed >= GETRS_DEFAULT_ROOM:
-        return term
-    # Conservative on purpose: relabeled solves measured 0.44 / 0.68 GB at tiles 10004 / 15000
-    # (2x2), well under this floor, but the handler sizes its getrs chunks to the room it is
-    # given (2 GiB with none posted), so the room, not the measured figure, is what it may take.
-    return memory.Term(float(GETRS_DEFAULT_ROOM), source=f"the 2 GiB getrs room (above {term.source})")
+    leg = leg_for_platform(platform)
+    px_i, py_i = int(px), int(py)
+    n_i = int(n)
+    if leg.key == "CUDA":
+        from distrib_la._cusolvermp import lu_layout
+        side, mb, nb = lu_layout(n_i, px_i, py_i, room)
+        local = side // px_i
+        one = mb == local
+        # Relabeled cuSOLVERMp 0.9.1 minimum chunked workspace (mb < 1024):
+        # smooth C^0 panel factor across nb = 256 -> 257: equals nb for nb <= 256 and
+        # rises linearly from 256 at nb=256 to 512 at nb=1024 (500 at nb=988, bounding
+        # measured 0.90 GB at L=10868,mb=988 and 1.88 GB at L=21728,mb=988..1023 on A100).
+        panel_eff = float(nb) if nb <= 256 else 256.0 + (float(nb) - 256.0) / 3.0
+        relabeled_unit = (local + mb) * panel_eff * _LU_ITEM
+        name, unit = (_lu_one_tile_unit(side, px_i, py_i) if one
+                      else ("solve_lu relabeled", relabeled_unit))
+        term = memory.vendor(leg, "cusolvermp", name, local, px_i * py_i, _LU_ITEM, unit=unit)
+        if one or term.fixed >= GETRS_DEFAULT_ROOM:
+            return term
+        # Conservative on purpose: relabeled solves measured 0.44 / 0.68 GB at tiles 10004 / 15000
+        # (2x2), well under this floor, but the handler sizes its getrs chunks to the room it is
+        # given (2 GiB with none posted), so the room, not the measured figure, is what it may take.
+        return memory.Term(float(GETRS_DEFAULT_ROOM), source=f"the 2 GiB getrs room (above {term.source})")
+    if getattr(leg, "accelerator", False):
+        n_pos = max(0, n_i)
+        if px_i * py_i <= 1 or n_pos <= 0:
+            return memory.Term(source=f"{leg.key} single-rank solve_lu: no distributed panel workspace")
+        panel_w = min(128, n_pos)
+        spread = float(itemsize) * float(panel_w) * float(n_pos) * float(2 * py_i + 2 * px_i)
+        return memory.Term(
+            spread=spread,
+            source=f"{leg.key} native2d solve_lu panel workspace",
+        )
+    # Host/CPU leg: ScaLAPACK distributed solve_lu host workspace (~2 * local_tile_bytes).
+    n_pos = max(0, n_i)
+    if px_i * py_i <= 1 or n_pos <= 0:
+        return memory.Term(source=f"{leg.key} single-rank solve_lu: no distributed ScaLAPACK workspace")
+    spread = 2.0 * float(itemsize) * float(n_pos) * float(n_pos)
+    return memory.Term(
+        spread=spread,
+        source=f"{leg.key} scalapack solve_lu host workspace (~2 local tiles)",
+    )
 
 
-def lu_workspace_bytes(mesh, n, dtype, room=None) -> int:
-    """Device bytes per rank one cuSOLVERMp solve_lu of an n x n system against n right-hand
-    sides allocates beside its operands, per matrix: :func:`lu_workspace_model` at ``mesh`` in
-    the solve plan's ``room`` (its ``budget_bytes``: the layout the solve runs).
+def lu_workspace_bytes(mesh, n, dtype, room=None, *, platform: str = "CUDA") -> int:
+    """Device/host bytes per rank one distributed ``solve_lu`` of an ``n x n`` system against
+    ``n`` right-hand sides allocates beside its operands, per matrix: :func:`lu_workspace_model`
+    at ``mesh`` in the solve plan's ``room`` (its ``budget_bytes``: the layout the solve runs).
+    Defaults to ``platform="CUDA"`` (cuSOLVERMp analytic model, matching
+    :func:`lu_workspace_query`'s pricing fallback and :func:`lu_workspace_model`); pass
+    ``platform=mesh_platform(mesh)`` for polymorphic per-leg queries.
     Shapes only: no vendor query -- cuSOLVERMp's bufferSize builds a cuBLASMp grid (an NCCL
     communicator split) per call, which deadlocked a rank in libfabric's memory hooks (run30k,
     2026-10-19)."""
-    return int(lu_workspace_model(n, mesh.shape['x'], mesh.shape['y'], np.dtype(dtype).itemsize, room).fixed)
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+    return int(lu_workspace_model(n, px, py, np.dtype(dtype).itemsize, room, platform=platform).at(px * py))
 
 
 _CUSOLVER_DN_LOCK = threading.Lock()
@@ -515,11 +644,11 @@ def local_lu_workspace(mesh, n, dtype) -> int:
     letters = {'float32': 'S', 'float64': 'D', 'complex64': 'C', 'complex128': 'Z'}
     if not 0 < n <= np.iinfo(np.int32).max or dtype.name not in letters:
         raise ValueError('local LU workspace needs 0 < n <= INT_MAX and a real/complex floating dtype')
-    platform = mesh_platform(mesh)
-    if platform == 'cpu':
+    platform = _mesh_plat(mesh)
+    if platform in ('cpu', 'ROCM'):
         return 0
     if platform != 'CUDA':
-        raise NotImplementedError('local LU workspace query is available on CUDA and CPU')
+        raise NotImplementedError('local LU workspace query is available on CUDA, ROCM, and CPU')
     from distrib_la.loader import get_lib
     letter = letters[dtype.name]
     lib = get_lib('CUDA')
@@ -565,7 +694,7 @@ def lu_workspace_query(
         or _cusolvermp.is_recording_traced_contexts()
         or (not allow_init and not _cusolvermp.has_context(mesh))
     ):
-        return int(lu_workspace_model(n, px, py, np.dtype(dtype).itemsize, room).fixed)
+        return int(lu_workspace_model(n, px, py, np.dtype(dtype).itemsize, room, platform="CUDA").fixed)
     side, mb, nb = _cusolvermp.lu_layout(int(n), px, py, room)
     cols, nb_b = _cusolvermp.rhs_layout(int(nrhs), py, mb != side // px)
     sizes = (side, cols, mb, nb, mb, nb_b)
@@ -606,7 +735,7 @@ def eigh_stack_proposal(mesh, shape, dtype) -> int:
     program (``local_eigh_workspace``).  A proposal: the run's own program is the price."""
     from distrib_la.local_eigh import batched_workspace_bytes
     share, n = -(-int(shape[0]) // int(mesh.size)), int(shape[-1])
-    arena = batched_workspace_bytes((share, n, n), dtype, mesh_platform(mesh))
+    arena = batched_workspace_bytes((share, n, n), dtype, _mesh_plat(mesh))
     return (5 * share * n * n * np.dtype(dtype).itemsize + arena
             + local_eigh_workspace(mesh, share, n, dtype, batched=True))
 

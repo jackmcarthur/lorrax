@@ -939,8 +939,9 @@ def should_stage_charge_cct_host(
     local-batch fits under ``linalg != "distributed"``).
     """
     from common.collectives import tier_pin_policy as _tier_pin_pol
-    from distrib_la import mesh_platform as _mesh_platform
+    from distrib_la import mesh_platform as _mesh_platform, supports_donated_distributed_la
     from gw.stage_inventory import effective_linalg_resident_peak as _eff_linalg_peak
+    from lxkit import accelerator_legs, leg_for_platform, normalize_platform
 
     tier_pin = _tier_pin_pol()
     if hasattr(mesh_xy, "devices"):
@@ -948,19 +949,16 @@ def should_stage_charge_cct_host(
     else:
         _ld = getattr(mesh_xy, "local_devices", ())
         _d0 = _ld[0] if _ld else None
-        _p0 = str(getattr(_d0, "platform", "cpu")).lower()
-        _k0 = str(getattr(_d0, "device_kind", "")).lower()
-        if _p0 == "cpu":
-            _plat = "cpu"
-        elif "amd" in _k0 or "rocm" in _k0 or "rocm" in _p0 or "hip" in _p0:
-            _plat = "ROCM"
-        else:
-            _plat = "CUDA"
-    is_cpu = (_plat == "cpu")
+        _plat = normalize_platform(device=_d0)
+        if _plat is None:
+            _p0 = str(getattr(_d0, "platform", "cpu")).lower()
+            _plat = "cpu" if _p0 == "cpu" else accelerator_legs()[0].key
+    _leg = leg_for_platform(_plat)
+    is_cpu = not bool(_leg.accelerator)
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     ranks = max(1, px * py)
     m_bytes = 16.0 * float(n_rmu_padded) * float(n_rmu_padded) / float(ranks)
-    is_cuda = (_plat == "CUDA")
+    is_cuda = supports_donated_distributed_la(_leg, "eigh")
     budget_est = (
         float(mubatch_plan.budget_bytes)
         if (mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0))
@@ -1773,8 +1771,11 @@ def fit_zeta_to_h5(
                 _c_ranks = max(1, _c_px * _c_py)
                 _c_m_bytes = 16.0 * float(n_rmu_padded) * float(n_rmu_padded) / float(_c_ranks)
                 _c_qm_bytes = float(n_q_disk) * _c_m_bytes
-                from distrib_la import mesh_platform as _mesh_platform_c
-                _c_is_cuda = (_mesh_platform_c(mesh_xy) == "CUDA")
+                from distrib_la import (
+                    distributed_tile_multiplier as _dist_tile_mult,
+                    supports_donated_distributed_la as _sup_don_la,
+                )
+                _c_is_cuda = _sup_don_la(mesh_xy, "eigh")
                 _c_n_loc = max(1, len(mesh_xy.local_devices))
                 _c_host_staged = bool(v == 0 and _c_host_staged_charge)
                 _c_disk_spill = False
@@ -1910,10 +1911,7 @@ def fit_zeta_to_h5(
                     )
                     _tiles_mesh = (_eigh_mu % _eigh_px == 0 and _eigh_mu % _eigh_py == 0)
                     _c_is_host = _is_q_spill(C_q_flat)
-                    _dist_mult = (
-                        (3.0 if n_q_disk > 1 else 4.0) if _c_is_cuda
-                        else (5.0 if n_q_disk > 1 else 6.0)
-                    )
+                    _dist_mult = _dist_tile_mult(mesh_xy, "eigh", n_q=n_q_disk)
                     _dist_extra = _dist_mult * _eigh_m + _eigh_ctx
                     _host_dist_peak = _eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m
                     _host_local_peak = _eigh_psi_dev + _eigh_f + 5.5 * _eigh_n2 + _eigh_m

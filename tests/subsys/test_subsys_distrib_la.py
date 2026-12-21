@@ -114,7 +114,13 @@ def test_unified_analytic_op_bytes_and_uniform_routing(mesh2x2):
             with patch.object(pm, "mesh_platform", return_value=plat):
                 dec = distrib_la.decide_route(op, nb=nb, n=n, dtype=dtype, mesh=mesh2x2, room=room, whole_mesh_available=whole_ok)
             per_plat[plat] = (dec.route, dec.local_batch, dec.rounds, dec.per_rank, dec.workspace_bytes)
-        assert per_plat["CUDA"] == per_plat["ROCM"] == per_plat["cpu"]
+        assert per_plat["CUDA"] == per_plat["cpu"]
+        # HBM-wall, whole_ok=False, and Q>=P cases route identically on all 3 platforms;
+        # ROCm speed-crossover uses calibrated ELPA (n>11264) / native2d profiles when HBM fits.
+        if (not whole_ok) or nb >= 4 or distrib_la.analytic_op_bytes(op, n, dtype) > room:
+            assert per_plat["ROCM"] == per_plat["CUDA"]
+        else:
+            assert per_plat["ROCM"][0] in ("local-batch", "distributed-face")
 
     assert distrib_la.decide_route("eigh", nb=1, n=512, dtype=np.complex128, mesh=mesh2x2, room=16 * gib).route == "local-batch"
     assert distrib_la.decide_route("eigh", nb=1, n=8192, dtype=np.complex128, mesh=mesh2x2, room=32 * gib).route == "distributed-face"
@@ -350,10 +356,14 @@ def test_native2d_cholesky_and_lu_parity_and_hlo(mesh2x2):
     with pytest.raises(ValueError, match="GATE distrib_la_result_check"):
         lu_plan.batched(wf.put(A_sing, mesh2x2, P(None, "x", "y")), wf.put(_rand(rng, (1, 32, 16), np.complex128), mesh2x2, P(None, "x", "y")))
 
+    # Wave-45 blocked panel CALU uses bounded thin-panel gathers (never full n×n matrix gathers) + all-reduce.
     hlo_lu = jax.jit(lambda a, b_: n2d.batched_distributed_solve_lu(a, b_, mesh=mesh2x2, block_size=32),
                      in_shardings=(sh, sh), out_shardings=sh).lower(
         jax.ShapeDtypeStruct((1, 128, 128), np.complex128), jax.ShapeDtypeStruct((1, 128, 64), np.complex128)).compile().as_text()
-    assert "all-gather" not in hlo_lu and ("all-reduce(" in hlo_lu or "all-reduce-start(" in hlo_lu)
+    assert "c128[1,128,128]" not in hlo_lu.replace(" ", "") or "all-gather(" not in "\n".join(
+        ln for ln in hlo_lu.splitlines() if "128,128" in ln
+    )
+    assert ("all-reduce(" in hlo_lu or "all-reduce-start(" in hlo_lu)
 
 
 # ---------------------------------------------------------------------------
@@ -708,11 +718,13 @@ constexpr int hipErrorOutOfMemory = 2;
 constexpr unsigned hipStreamNonBlocking = 1;
 constexpr unsigned hipEventDisableTiming = 2;
 constexpr unsigned hipHostMallocDefault = 0;
+enum hipDeviceAttribute_t { hipDeviceAttributeMultiprocessorCount = 63 };
 struct hipDeviceProp_t { char gcnArchName[64]; };
 inline const char* hipGetErrorName(hipError_t) { return "hipSuccess"; }
 inline const char* hipGetErrorString(hipError_t) { return "ok"; }
 inline hipError_t hipGetDevice(int* d) { *d = 0; return hipSuccess; }
 inline hipError_t hipSetDevice(int) { return hipSuccess; }
+inline hipError_t hipDeviceGetAttribute(int* v, hipDeviceAttribute_t, int) { *v = 110; return hipSuccess; }
 inline hipError_t hipStreamCreateWithFlags(hipStream_t* s, unsigned) { *s = nullptr; return hipSuccess; }
 inline hipError_t hipStreamDestroy(hipStream_t) { return hipSuccess; }
 inline hipError_t hipStreamSynchronize(hipStream_t) { return hipSuccess; }
@@ -774,7 +786,7 @@ using cudaError_t = int;
 using cudaStream_t = void*;
 using cudaEvent_t = void*;
 enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2, cudaMemcpyDeviceToDevice = 3 };
-enum cudaDeviceAttr { cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76 };
+enum cudaDeviceAttr { cudaDevAttrMultiProcessorCount = 16, cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76 };
 constexpr int cudaSuccess = 0;
 constexpr int cudaErrorMemoryAllocation = 2;
 constexpr unsigned cudaStreamNonBlocking = 1;
@@ -838,7 +850,7 @@ inline cudaError_t cudaMallocHost(void** p, size_t n) { *p = std::malloc(n ? n :
 inline cudaError_t cudaFreeHost(void* p) { std::free(p); return cudaSuccess; }
 inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
 inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int) {
-    *v = (a == cudaDevAttrComputeCapabilityMajor) ? 8 : 0;
+    *v = (a == cudaDevAttrMultiProcessorCount) ? 108 : ((a == cudaDevAttrComputeCapabilityMajor) ? 8 : 0);
     return cudaSuccess;
 }
 inline cudaError_t cudaMemset(void* p, int v, size_t n) { if (p && n) std::memset(p, v, n); return cudaSuccess; }
@@ -1536,7 +1548,7 @@ def test_cusolvermp_python_release_workspace_and_rm_dispatch(monkeypatch):
 
 
 def test_scalapack_cpp_eigh_cache_pool_and_direct_ipiv_live(tmp_path: Path):
-    """Compile eigh_ffi.cc & getrf_getrs_ffi.cc against real libscalapack-openmpi and execute."""
+    """Compile eigh_ffi.cc & solve_lu_ffi.cc against real libscalapack-openmpi and execute."""
     if MPICXX is None:
         pytest.skip("mpicxx not available")
     scalapack_lib = Path("/usr/lib/x86_64-linux-gnu/libscalapack-openmpi.so")
@@ -1554,7 +1566,7 @@ def test_scalapack_cpp_eigh_cache_pool_and_direct_ipiv_live(tmp_path: Path):
 #include <mpi.h>
 
 #include "src/ffi/cpp/scalapack/eigh_ffi.cc"
-#include "src/ffi/cpp/scalapack/getrf_getrs_ffi.cc"
+#include "src/ffi/cpp/scalapack/solve_lu_ffi.cc"
 
 template <typename T>
 void check_eigh(lorrax_ffi::mesh::MeshCtx* ctx, int64_t nq, int64_t n, int64_t g) {
@@ -1612,8 +1624,6 @@ void check_eigh(lorrax_ffi::mesh::MeshCtx* ctx, int64_t nq, int64_t n, int64_t g
 template <typename T>
 void check_lu(lorrax_ffi::mesh::MeshCtx* ctx, int64_t nq, int64_t n, int64_t nrhs, int64_t g) {
     std::vector<T> A(nq * n * n), LU(nq * n * n), B(nq * n * nrhs), X(nq * n * nrhs);
-    const int64_t ipiv_len = n + g + 4;  // deliberately padded beyond want=n+g to verify tail zeroing
-    std::vector<int32_t> ipiv(nq * ipiv_len, 999);
     for (int64_t q = 0; q < nq; ++q) {
         for (int64_t j = 0; j < n; ++j) {
             for (int64_t i = 0; i < n; ++i) {
@@ -1631,22 +1641,13 @@ void check_lu(lorrax_ffi::mesh::MeshCtx* ctx, int64_t nq, int64_t n, int64_t nrh
             }
         }
     }
-    auto e1 = lorrax_ffi::scalapack_getrf_getrs::GetrfImpl<T>(
-        nq, n, g, ipiv_len, ctx,
+    auto err = lorrax_ffi::scalapack_solve_lu::SolveLuImpl<T>(
+        nq, n, nrhs, g, nrhs, ctx,
         A.data(), int64_t(A.size()),
-        LU.data(), int64_t(LU.size()),
-        ipiv.data(), int64_t(ipiv.size()));
-    assert(e1.success());
-    for (int64_t q = 0; q < nq; ++q)
-        for (int64_t i = n + g; i < ipiv_len; ++i)
-            assert(ipiv[q * ipiv_len + i] == 0);
-    auto e2 = lorrax_ffi::scalapack_getrf_getrs::GetrsImpl<T>(
-        nq, n, nrhs, g, nrhs, ipiv_len, ctx,
-        LU.data(), int64_t(LU.size()),
-        ipiv.data(), int64_t(ipiv.size()),
         B.data(), int64_t(B.size()),
+        LU.data(), int64_t(LU.size()),
         X.data(), int64_t(X.size()));
-    assert(e2.success());
+    assert(err.success());
     double max_res = 0.0;
     for (int64_t q = 0; q < nq; ++q) {
         for (int64_t j = 0; j < nrhs; ++j) {
@@ -1670,7 +1671,7 @@ int main(int argc, char** argv) {
     check_eigh<double>(&ctx, 2, 72, 64);
     check_eigh<std::complex<double>>(&ctx, 2, 72, 64);
     assert(lorrax_ffi::scalapack_eigh::work_cache().size() == 2);
-    // Test split getrf/getrs direct int32_t ipiv pointer for both F64 and C128.
+    // Test fused solve_lu (pXgetrf + pXgetrs) for both F64 and C128.
     check_lu<double>(&ctx, 3, 24, 10, 16);
     check_lu<std::complex<double>>(&ctx, 3, 24, 10, 16);
     MPI_Finalize();
@@ -2017,11 +2018,20 @@ def test_decide_route_pareto_table_and_speed_crossover():
                 op, nb=nb, n=n, dtype=np.complex128,
                 ranks=ranks, room=room_gib * GIB, platform=plat,
             )
+            # ROCm solve_lu uses calibrated native2d speed-crossover (lower eta_mp), so
+            # speed-only crossover rows stay local-batch on ROCm when HBM fits; all HBM-wall
+            # and non-crossover rows are identical across CUDA, ROCm, and CPU.
+            if plat == "ROCM" and op == "solve_lu" and want_why == "speed crossover":
+                assert dec.route == "local-batch", f"{label} ({plat}): got {dec}"
+                assert dec.local_batch is True
+                continue
             assert dec.route == want_route, f"{label} ({plat}): got {dec}"
             assert dec.local_batch == (want_route == "local-batch"), f"{label}: {dec}"
             assert want_why in dec.reason, f"{label}: expected {want_why!r} in {dec.reason!r}"
             per_plat[plat] = (dec.route, dec.local_batch, dec.rounds, dec.per_rank)
-        assert per_plat["CUDA"] == per_plat["ROCM"] == per_plat["cpu"]
+        assert per_plat["CUDA"] == per_plat["cpu"]
+        if "ROCM" in per_plat:
+            assert per_plat["CUDA"] == per_plat["ROCM"]
 
     # If no distributed provider is available, speed crossover never forces distributed-face.
     dec_no_dist = distrib_la.decide_route(
@@ -2403,7 +2413,7 @@ using cudaError_t = int;
 using cudaStream_t = void*;
 using cudaEvent_t = void*;
 enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2, cudaMemcpyDeviceToDevice = 3 };
-enum cudaDeviceAttr { cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76 };
+enum cudaDeviceAttr { cudaDevAttrMultiProcessorCount = 16, cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76 };
 constexpr int cudaSuccess = 0;
 constexpr int cudaErrorMemoryAllocation = 2;
 constexpr unsigned cudaStreamNonBlocking = 1;
@@ -2456,7 +2466,7 @@ inline cudaError_t cudaMallocHost(void** p, size_t n) {
 }
 inline cudaError_t cudaFreeHost(void* p) { std::free(p); return cudaSuccess; }
 inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
-inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int) { *v = (a == cudaDevAttrComputeCapabilityMajor) ? 8 : 0; return cudaSuccess; }
+inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int) { *v = (a == cudaDevAttrMultiProcessorCount) ? 108 : ((a == cudaDevAttrComputeCapabilityMajor) ? 8 : 0); return cudaSuccess; }
 inline cudaError_t cudaMemset(void* p, int v, size_t n) { if (p && n) std::memset(p, v, n); return cudaSuccess; }
 inline cudaError_t cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t) {
     ++g_w17_cuda.memset_calls;
@@ -2853,11 +2863,13 @@ constexpr int hipErrorOutOfMemory = 2;
 constexpr unsigned hipStreamNonBlocking = 1;
 constexpr unsigned hipEventDisableTiming = 2;
 constexpr unsigned hipHostMallocDefault = 0;
+enum hipDeviceAttribute_t { hipDeviceAttributeMultiprocessorCount = 63 };
 struct hipDeviceProp_t { char gcnArchName[64]; };
 inline const char* hipGetErrorName(hipError_t) { return "hipSuccess"; }
 inline const char* hipGetErrorString(hipError_t) { return "ok"; }
 inline hipError_t hipGetDevice(int* d) { *d = 0; return hipSuccess; }
 inline hipError_t hipSetDevice(int) { return hipSuccess; }
+inline hipError_t hipDeviceGetAttribute(int* v, hipDeviceAttribute_t, int) { *v = 110; return hipSuccess; }
 inline hipError_t hipStreamCreateWithFlags(hipStream_t* s, unsigned) { *s = nullptr; return hipSuccess; }
 inline hipError_t hipStreamDestroy(hipStream_t) { return hipSuccess; }
 inline hipError_t hipStreamSynchronize(hipStream_t) { ++g_elpa.stream_syncs; return hipSuccess; }
@@ -2890,13 +2902,31 @@ inline hipError_t hipHostFree(void* p) { std::free(p); return hipSuccess; }
 using rocblas_handle = void*;
 using rocblas_status = int;
 constexpr rocblas_status rocblas_status_success = 0;
-constexpr rocblas_status rocblas_status_memory_error = 3;
-inline rocblas_status rocblas_set_workspace(rocblas_handle, void* p, size_t sz) {
-    if (p && sz) ++g_elpa.rb_attach_calls;
-    else ++g_elpa.rb_detach_calls;
-    return rocblas_status_success;
+constexpr rocblas_status rocblas_status_memory_error = 5;
+""")
+    (stub_dir / "mock_rocblas.cc").write_text(r"""
+#include <cstddef>
+#include <cstdint>
+extern "C" {
+int g_mock_rb_attach = 0;
+int g_mock_rb_detach = 0;
+int rocblas_create_handle(void** h) { *h = reinterpret_cast<void*>(0x1); return 0; }
+int rocblas_destroy_handle(void*) { return 0; }
+int rocblas_set_stream(void*, void*) { return 0; }
+int rocblas_set_workspace(void*, void* p, std::size_t sz) {
+    if (p && sz) ++g_mock_rb_attach;
+    else ++g_mock_rb_detach;
+    return 0;
 }
-inline rocblas_status rocblas_get_device_memory_size(rocblas_handle, size_t* sz) { *sz = 0; return rocblas_status_success; }
+int rocblas_get_device_memory_size(void*, std::size_t* sz) { *sz = 0; return 0; }
+int rocblas_set_atomics_mode(void*, int) { return 0; }
+int rocblas_dgemm_strided_batched(void*, int, int, int32_t, int32_t, int32_t, const double*,
+    const double*, int32_t, int64_t, const double*, int32_t, int64_t, const double*, double*, int32_t, int64_t, int32_t) { return 0; }
+int rocblas_zgemm_strided_batched(void*, int, int, int32_t, int32_t, int32_t, const void*,
+    const void*, int32_t, int64_t, const void*, int32_t, int64_t, const void*, void*, int32_t, int64_t, int32_t) { return 0; }
+int rocblas_dscal(void*, int32_t, const double*, double*, int32_t) { return 0; }
+int rocblas_zscal(void*, int32_t, const void*, void*, int32_t) { return 0; }
+}
 """)
     (stub_dir / "elpa" / "elpa.h").write_text(r"""
 #pragma once
@@ -2963,11 +2993,18 @@ def test_elpa_batched_eigh_cpp_amortization_and_multirank_deadlock_guard(tmp_pat
     _write_elpa_rocm_stubs(stubs)
 
     harness = tmp_path / "test_elpa_batched.cc"
+    mock_rb_so = tmp_path / "librocblas.so.5"
+    subprocess.run(
+        [CXX__w17_batched_eigh_and_pipeline, "-std=c++17", "-shared", "-fPIC",
+         "-Wl,-soname,librocblas.so.5", str(stubs / "mock_rocblas.cc"), "-o", str(mock_rb_so)],
+        check=True,
+    )
     harness.write_text(r"""
 #include <cassert>
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <dlfcn.h>
 #include <vector>
 #include "mpi.h"
 
@@ -2992,7 +3029,14 @@ int lorrax_elpa_rocblas_handles(void** hs, int* ks, int cap) {
 
 #include "src/ffi/cpp/elpa/eigh_ffi.cc"
 
-int main() {
+int main(int argc, char** argv) {
+    assert(argc >= 2);
+    void* rb_h = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
+    assert(rb_h != nullptr);
+    int* p_attach = reinterpret_cast<int*>(dlsym(rb_h, "g_mock_rb_attach"));
+    int* p_detach = reinterpret_cast<int*>(dlsym(rb_h, "g_mock_rb_detach"));
+    assert(p_attach && p_detach);
+
     using namespace lorrax_ffi::elpa_ffi;
     lorrax_ffi::mesh::MeshCtx ctx{};
     ctx.comm = MPI_COMM_WORLD;
@@ -3008,8 +3052,9 @@ int main() {
         for (int64_t i = 0; i < n; ++i)
             A[q * n * n + i + i * n] = double(10 * q + i + 1);
 
-    // First call creates the cached ELPA handle (detaches 2 handles at setup).
+    // First call creates the cached ELPA handle (+1 agree_any_error before handle commit).
     g_elpa = MockElpaState{};
+    *p_attach = 0; *p_detach = 0;
     auto e1 = EighImpl<double>(nq, n, nb, true, nullptr, &ctx,
                                A.data(), A.size(), A.data(), A.size(),
                                W.data(), W.size(), Q.data(), Q.size(),
@@ -3019,15 +3064,16 @@ int main() {
     assert(g_elpa.stream_syncs == 1);           // ONCE outside loop!
     assert(g_elpa.device_syncs == 1);           // ONCE after loop!
     assert(g_elpa.alloc_hook_sets == 1);        // ONE PoolScope for the batch!
-    assert(g_elpa.rb_attach_calls == 2);        // 2 handles attached ONCE, not 2*nq!
-    assert(g_elpa.mpi_allreduce_calls == nq + 4);  // 3 pre/handle/setup + per-slice + post-solve
+    assert(*p_attach == 2);                     // 2 handles attached ONCE, not 2*nq!
+    assert(g_elpa.mpi_allreduce_calls == nq + 7);  // 3 pre/handle/setup + 3 handle-creation collective gates + per-slice + post-solve
     for (int64_t q = 0; q < nq; ++q)
         for (int64_t i = 0; i < n; ++i)
             assert(std::abs(W[q * n + i] - double(10 * q + i + 1)) < 1e-14);
 
-    // 2) Unaliased copy copies nq * abytes ONCE!
+    // 2) Unaliased copy copies nq * abytes ONCE! (warm handle reuse -> nq + 4 allreduces)
     std::vector<double> A_io(nq * n * n, 0.0);
     g_elpa = MockElpaState{};
+    *p_attach = 0; *p_detach = 0;
     auto e2 = EighImpl<double>(nq, n, nb, true, nullptr, &ctx,
                                A.data(), A.size(), A_io.data(), A_io.size(),
                                W.data(), W.size(), Q.data(), Q.size(),
@@ -3035,10 +3081,12 @@ int main() {
     assert(e2.success());
     assert(g_elpa.memcpy_calls == 1);
     assert(g_elpa.last_memcpy_bytes == size_t(nq * n * n) * sizeof(double));
-    assert(g_elpa.rb_attach_calls == 2 && g_elpa.rb_detach_calls == 2);
+    assert(*p_attach == 2 && *p_detach == 2);
+    assert(g_elpa.mpi_allreduce_calls == nq + 4);
 
     // 3) Multi-rank deadlock guard: peer rank fails at q=1 -> local rank breaks cleanly after q=1!
     g_elpa = MockElpaState{};
+    *p_attach = 0; *p_detach = 0;
     g_elpa.fail_remote_at_q = 1;
     auto e3 = EighImpl<double>(nq, n, nb, true, nullptr, &ctx,
                                A.data(), A.size(), A.data(), A.size(),
@@ -3047,7 +3095,7 @@ int main() {
     assert(e3.failure());
     assert(g_elpa.elpa_calls == 2);             // executed q=0, q=1 then broke before q=2,3!
     assert(g_elpa.mpi_allreduce_calls == 6);    // 3 pre/handle/setup + q=0 (ok) + q=1 (remote fail -> break) + post-solve
-    assert(g_elpa.rb_detach_calls == 2);        // rocBLAS handles cleanly detached!
+    assert(*p_detach == 2);                     // rocBLAS handles cleanly detached!
 
     // 4) Single-matrix nq=1 also agrees pre/handle/setup, slice, and post-solve across ranks.
     g_elpa = MockElpaState{};
@@ -3075,7 +3123,7 @@ int main() {
         ],
         check=True,
     )
-    res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+    res = subprocess.run([str(exe), str(mock_rb_so)], check=True, capture_output=True, text=True)
     assert "ELPA_BATCHED_EIGH_CPP_OK" in res.stdout
 
 

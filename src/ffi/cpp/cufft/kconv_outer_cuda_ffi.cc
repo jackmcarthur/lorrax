@@ -81,7 +81,7 @@ __device__ __forceinline__ lrx_c2 lrx_vmul(lrx_c2 a, lrx_c2 b) {
 // D += A B: A 8x4 row (lane: row lane/4, col lane%4), B 4x8 col (lane: row lane%4, col lane/4),
 // D 8x8 (lane: row lane/4, cols 2(lane%4) + {0, 1}).  On the fp64 tensor cores, or (LRX_FMA, the
 // ksum=1 build, kept buildable) the same fragment contract on the FP64 FMA pipe, as the decode.
-#if LRX_FMA || !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900))
+#if LRX_FMA || !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
 __device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, double b) {
     const int l = threadIdx.x & 31, r = l >> 2, c0 = 2 * (l & 3);
 #pragma unroll
@@ -295,7 +295,7 @@ static std::map<Key, std::string> g_fail;
 
 static bool has_full_rate_dmma(int cc_major, int cc_minor) {
     const int sm = cc_major * 10 + cc_minor;
-    return sm == 80 || sm == 90;
+    return sm == 80 || sm == 90 || sm == 100;
 }
 
 static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, std::string_view mathdx_root,
@@ -611,7 +611,7 @@ __device__ __forceinline__ int lrx_tid_fresh() {
     return t;
 }
 
-#if LRX_FMA || !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900))
+#if LRX_FMA || !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
 __device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, double b) {
     const int l = threadIdx.x & 31, r = l >> 2, c0 = 2 * (l & 3);
 #pragma unroll

@@ -76,9 +76,22 @@ def _patch_clean_telemetry(
         "routing_decisions",
         staticmethod(lambda: list(decisions or ())),
     )
+    _md = list(mathdx_down or ())
+    _kd = list(kdft_down or ())
+
+    def _stub_kconv_demotions():
+        out = {}
+        if _md:
+            out["kconv"] = f"nvidia-mathdx -> XLA: {_md[0]}"
+        if _kd:
+            key = "kconv(kdft)" if "kconv" in out else "kconv"
+            out[key] = f"kdft -> XLA: {_kd[0]}"
+        return out
+
     fft_stub = types.SimpleNamespace(
-        _MATHDX_DOWN=list(mathdx_down or ()),
-        _KDFT_DOWN=list(kdft_down or ()),
+        _MATHDX_DOWN=_md,
+        _KDFT_DOWN=_kd,
+        kconv_demotions=_stub_kconv_demotions,
     )
     monkeypatch.setitem(sys.modules, "ffi.fft", fft_stub)
 

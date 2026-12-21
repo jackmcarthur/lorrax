@@ -265,6 +265,59 @@ for _select_gpu_shim in "${LORRAX_CUDART_SHIM:-}" "${LORRAX_ROCR_SHIM:-}"; do
 done
 unset -v _select_gpu_shim
 
+# Per-node Tensile NVMe staging for multi-node ROCm steps ("<dst>=<src>"):
+# rocm_env.sh stages Tensile on the launch node and exports LORRAX_TENSILE_STAGE;
+# each remote node materializes the exact same path once under flock before exec.
+_select_gpu_nvme_off=0
+case "${LORRAX_DISABLE_NVME:-0}" in
+    1|[oO][nN]|[tT][rR][uU][eE]|[yY][eE][sS]) _select_gpu_nvme_off=1 ;;
+esac
+if [[ -n "${LORRAX_TENSILE_STAGE:-}" ]]; then
+    if (( _select_gpu_nvme_off == 1 )); then
+        if [[ "${ROCBLAS_TENSILE_LIBPATH:-}" == *"/lorrax/tensile/"* ]]; then
+            unset ROCBLAS_TENSILE_LIBPATH
+        fi
+    else
+        _select_gpu_tdst=${LORRAX_TENSILE_STAGE%%=*}
+        _select_gpu_tsrc=${LORRAX_TENSILE_STAGE#*=}
+        if [[ -n "$_select_gpu_tdst" && -n "$_select_gpu_tsrc" && "$_select_gpu_tdst" != "${LORRAX_TENSILE_STAGE}" ]]; then
+            if [[ ! -f "$_select_gpu_tdst/.ready" ]]; then
+                _select_gpu_tbase=${_select_gpu_tdst%/*}
+                _select_gpu_tid=${_select_gpu_tdst##*/}
+                if [[ -d "$_select_gpu_tsrc" ]] && mkdir -p "$_select_gpu_tbase" 2>/dev/null; then
+                    (
+                        set -e
+                        _tmp="${_select_gpu_tdst}.tmp.$$"
+                        trap 'rm -rf "$_tmp" 2>/dev/null || true' EXIT
+                        exec 9>"$_select_gpu_tbase/.${_select_gpu_tid}.lock"
+                        if command -v flock >/dev/null 2>&1; then
+                            flock -x -w 120 9
+                        fi
+                        if [[ ! -f "$_select_gpu_tdst/.ready" ]]; then
+                            rm -rf "$_tmp" 2>/dev/null || true
+                            mkdir -p "$_tmp"
+                            cp -a "$_select_gpu_tsrc/." "$_tmp/"
+                            : > "$_tmp/.ready"
+                            rm -rf "$_select_gpu_tdst" 2>/dev/null || true
+                            mv -f "$_tmp" "$_select_gpu_tdst"
+                        fi
+                    ) 2>/dev/null || true
+                fi
+                unset -v _select_gpu_tbase _select_gpu_tid
+            fi
+            if [[ -f "$_select_gpu_tdst/.ready" ]]; then
+                export ROCBLAS_TENSILE_LIBPATH="$_select_gpu_tdst"
+            else
+                unset ROCBLAS_TENSILE_LIBPATH
+            fi
+        else
+            unset ROCBLAS_TENSILE_LIBPATH
+        fi
+        unset -v _select_gpu_tdst _select_gpu_tsrc
+    fi
+fi
+unset -v _select_gpu_nvme_off
+
 case "${LORRAX_DEBUG_PRINT:-0}" in
     1|on|ON|true|TRUE|yes|YES)
         echo "[select_gpu] $(hostname) local rank ${_select_gpu_localid} ->" \

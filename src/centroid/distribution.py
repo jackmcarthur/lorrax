@@ -57,7 +57,7 @@ MESH_AXES = ("x", "y")
 centroid set and the GW run that consumes it agree on device layout."""
 
 _P_PER_SHARD_MIN = 100_000
-"""NCCL-latency floor: shard only when each device sees >= this many grid
+"""NCCL/RCCL-latency floor: shard only when each device sees >= this many grid
 points (measured on Si 4x4x4: P=110k / 4 GPUs ran SLOWER than one device
 because the allreduce dominated the 1 ms of local compute)."""
 

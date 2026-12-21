@@ -134,6 +134,7 @@ def align_bytes(nbytes: int, align: int = _ALIGN_BYTES) -> int:
 _POOL_LOCK = threading.Lock()
 _SHARED_STRIPE_POOL: ThreadPoolExecutor | None = None
 _SHARED_STRIPE_POOL_WORKERS: int = 0
+_SHARED_NVME_STRIPE_POOL: ThreadPoolExecutor | None = None
 _SHARED_IO_POOL: ThreadPoolExecutor | None = None
 _SHARED_IO_POOL_WORKERS: int = 0
 _SHARED_HINT_EXEC: ThreadPoolExecutor | None = None
@@ -292,11 +293,14 @@ def _get_shared_stripe_pool() -> ThreadPoolExecutor:
         )
 
 
+def _get_shared_nvme_stripe_pool() -> ThreadPoolExecutor:
+    with _POOL_LOCK:
+        return _ensure_pool_locked("_SHARED_NVME_STRIPE_POOL", 4, "lorrax-nvme-stripe")
+
+
 def _get_shared_io_pool() -> ThreadPoolExecutor:
     with _POOL_LOCK:
-        return _ensure_capped_pool_locked(
-            "_SHARED_IO_POOL", "_SHARED_IO_POOL_WORKERS", "lorrax-io-lane",
-        )
+        return _ensure_pool_locked("_SHARED_IO_POOL", 4, "lorrax-io-lane")
 
 _ORIG_GET_SHARED_IO_POOL = _get_shared_io_pool
 
@@ -313,12 +317,12 @@ def _shutdown_pools(pools: tuple[ThreadPoolExecutor | None, ...]) -> None:
                 pass
 
 def _detach_pools_locked() -> tuple[ThreadPoolExecutor | None, ...]:
-    global _SHARED_STRIPE_POOL, _SHARED_IO_POOL, _SHARED_HINT_EXEC
+    global _SHARED_STRIPE_POOL, _SHARED_NVME_STRIPE_POOL, _SHARED_IO_POOL, _SHARED_HINT_EXEC
     global _SHARED_STRIPE_POOL_WORKERS, _SHARED_IO_POOL_WORKERS
     retired = tuple(_RETIRED_POOLS)
     _RETIRED_POOLS.clear()
-    pools = (_SHARED_IO_POOL, _SHARED_STRIPE_POOL, _SHARED_HINT_EXEC, *retired)
-    _SHARED_IO_POOL = _SHARED_STRIPE_POOL = _SHARED_HINT_EXEC = None
+    pools = (_SHARED_IO_POOL, _SHARED_STRIPE_POOL, _SHARED_NVME_STRIPE_POOL, _SHARED_HINT_EXEC, *retired)
+    _SHARED_IO_POOL = _SHARED_STRIPE_POOL = _SHARED_NVME_STRIPE_POOL = _SHARED_HINT_EXEC = None
     _SHARED_STRIPE_POOL_WORKERS = _SHARED_IO_POOL_WORKERS = 0
     return pools
 
@@ -345,6 +349,9 @@ def _release_pool_ref(ref_attr: str) -> None:
 
 def acquire_shared_stripe_pool() -> ThreadPoolExecutor:
     return _acquire_pool_ref("_STRIPE_POOL_REFS", _get_shared_stripe_pool)
+
+def acquire_shared_nvme_stripe_pool() -> ThreadPoolExecutor:
+    return _acquire_pool_ref("_STRIPE_POOL_REFS", _get_shared_nvme_stripe_pool)
 
 def release_shared_stripe_pool() -> None:
     _release_pool_ref("_STRIPE_POOL_REFS")
@@ -412,8 +419,8 @@ class SerialLane:
                 if use_shared:
                     global _ACTIVE_IO_LANE_JOBS
                     with _POOL_LOCK:
-                        pool = _ensure_capped_pool_locked(
-                            "_SHARED_IO_POOL", "_SHARED_IO_POOL_WORKERS", "lorrax-io-lane",
+                        pool = _ensure_pool_locked(
+                            "_SHARED_IO_POOL", 4, "lorrax-io-lane",
                         )
                         _ACTIVE_IO_LANE_JOBS += 1
                         try:
@@ -923,17 +930,32 @@ def _world_size() -> int:
 
 
 _LUSTRE_MAX_TOTAL_OST_THREADS = 256
+_NVME_MAX_NODE_THREADS = 32
 _DIRTY_EXTENT_GAP_BYTES = 4 << 20   # Coalesce only adjacent/nearby dirty extents (gap <= 4 MiB)
 _MAX_DIRTY_EXTENTS = 256            # Hard upper bound on tracked disjoint dirty extents
 
 
-def capped_stripe_workers(requested: int, *, n_ranks: int | None = None) -> int:
-    """Cap per-rank parallel I/O stripe workers so aggregate Lustre OST concurrency stays <= 256.
+def capped_stripe_workers(
+    requested: int,
+    *,
+    n_ranks: int | None = None,
+    path=None,
+    mounts=None,
+) -> int:
+    """Cap per-rank parallel I/O stripe workers for Lustre OSTs (<= 256/P) or node-local NVMe (<= 32/local_ranks).
 
-    Defaults ``n_ranks`` to ``jax.process_count()`` when JAX is initialized, else ``1``.
-    Preserves ``requested <= 4`` identically for ``P <= 64`` (``256 // 64 == 4``),
-    scales to ``2`` at ``P = 128`` and ``1`` at ``P >= 256``.
+    When ``path`` resides on a non-shared filesystem (``fstype not in _SHARED_FS_TYPES``),
+    caps against per-node NVMe concurrency ``32 // _local_ranks_per_node()`` (e.g. ``4``
+    on Frontier 8-GCD nodes even at ``P = 1024``). Otherwise caps aggregate shared-FS
+    OST concurrency to ``<= 256 // P`` (``4`` for ``P <= 64``, ``2`` at ``P = 128``,
+    ``1`` at ``P >= 256``).
     """
+    if path is not None:
+        fs_t = fstype_of_path(path, mounts=mounts)
+        if fs_t is not None and fs_t not in _SHARED_FS_TYPES:
+            rpn = max(1, int(_local_ranks_per_node()))
+            per_rank_nvme = max(1, _NVME_MAX_NODE_THREADS // rpn)
+            return max(1, min(int(requested), per_rank_nvme))
     nr = _world_size() if n_ranks is None else int(n_ranks)
     per_rank_cap = max(1, _LUSTRE_MAX_TOTAL_OST_THREADS // max(1, nr))
     return max(1, min(int(requested), per_rank_cap))
@@ -1119,7 +1141,7 @@ def _lustre_quota_info_for_dir(
     directory, *, mounts=None, timeout_s: float = 60.0,
 ) -> tuple[int | None, int | None, int | None, int | None]:
     """Return cached Lustre quota tuple when ``directory`` is on Lustre with ``lfs``."""
-    if not shutil.which("lfs"):
+    if float(timeout_s) <= 0.0 or not shutil.which("lfs"):
         return (None, None, None, None)
     existing = _existing_dir(directory)
     fs_t = fstype_of_path(existing, mounts=mounts)
@@ -1130,7 +1152,12 @@ def _lustre_quota_info_for_dir(
 
 
 def _lustre_quota_room_for_dir(directory, *, mounts=None) -> int | None:
-    """Return cached Lustre quota room in bytes when ``directory`` is on Lustre with ``lfs``."""
+    """Return cached Lustre quota room in bytes when ``directory`` is on Lustre with ``lfs``.
+
+    At ``P > 1``, peer ranks (``rank != 0``) read ``_LFS_QUOTA_CACHE`` only (seeded from
+    Rank 0's startup broadcast in :func:`preflight_storage_dir`) and NEVER fork ``lfs quota``,
+    preventing a ``P``-rank MDS fork storm during lazy scratch open.
+    """
     if not shutil.which("lfs"):
         return None
     existing = _existing_dir(directory)
@@ -1138,6 +1165,14 @@ def _lustre_quota_room_for_dir(directory, *, mounts=None) -> int | None:
     if fs_t is not None and fs_t != "lustre":
         return None
     fs_id = int(_dev_of_path(existing) or 0)
+    if _world_size() > 1 and _current_rank() != 0:
+        uid = int(os.getuid()) if hasattr(os, "getuid") else 0
+        now = time.monotonic()
+        with _LFS_QUOTA_LOCK:
+            cached = _LFS_QUOTA_CACHE.get((int(fs_id), uid))
+        if cached is not None and (now - cached[0]) < _LFS_QUOTA_TTL_S:
+            return cached[1][0]
+        return None
     return _cached_lfs_quota_room(existing, fs_id)
 
 
@@ -1276,12 +1311,16 @@ def _preflight_storage_dir_local(
         if parent == probe:
             break
         probe = parent
+    fs_type_probe = fstype_of_path(probe, mounts=mounts)
+    is_shared_probe = bool(fs_type_probe in _SHARED_FS_TYPES)
     empty_info = {
         "path": probe,
         "free_bytes": None,
+        "quota_room": None,
         "quota_used": None,
         "quota_soft": None,
         "quota_hard": None,
+        "is_shared": is_shared_probe,
         "warnings": [],
     }
     if os.path.lexists(probe) and not os.path.isdir(probe):
@@ -1409,12 +1448,26 @@ def _preflight_storage_dir_local(
     info_dict = {
         "path": probe,
         "free_bytes": effective_free,
+        "quota_room": q_room,
         "quota_used": q_used,
         "quota_soft": q_soft,
         "quota_hard": q_hard,
+        "is_shared": bool(fs_type in _SHARED_FS_TYPES),
         "warnings": warnings_list,
     }
     return [err_msg, warnings_list, info_dict]
+
+
+def _is_node_preflight_probe_rank() -> bool:
+    """Elect 1 probe rank per node when a local-rank env var is set, else all ranks."""
+    for env_key in ("SLURM_LOCALID", "OMPI_COMM_WORLD_LOCAL_RANK", "PMI_LOCAL_RANK"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            try:
+                return int(raw) == 0
+            except ValueError:
+                continue
+    return True
 
 
 def preflight_storage_dir(
@@ -1431,9 +1484,12 @@ def preflight_storage_dir(
 ) -> dict:
     """Fast (<5 ms) rank-0-broadcast startup storage, quota, and scratch preflight.
 
-    Runs only on rank 0 when distributed (via :func:`file_io.paths._rank0_fs_read`,
-    zero JAX import when JAX is not loaded) and raises ``RuntimeError`` symmetrically
-    on all ranks for ``GATE storage_unwritable``, ``GATE storage_quota_full``,
+    Runs on rank 0 when distributed (via :func:`file_io.paths._rank0_fs_read`,
+    zero JAX import when JAX is not loaded), seeds ``_LFS_QUOTA_CACHE`` on all
+    ranks from rank 0's broadcast payload, verifies node-local filesystems once
+    per node via ``agree_io_error`` when ``not is_shared`` and ``P > 1``, and
+    raises ``RuntimeError`` symmetrically on all ranks for
+    ``GATE storage_unwritable``, ``GATE storage_quota_full``,
     ``GATE storage_insufficient_space``, or tmpfs/DVS scratch refusals.
 
     ``estimated_bytes`` is the P-rank aggregate estimate; ``per_rank_bytes`` (when
@@ -1482,6 +1538,49 @@ def preflight_storage_dir(
         raise RuntimeError(str(err_msg))
     info_dict = dict(info_dict)
     info_dict["warnings"] = list(warnings_list or ())
+
+    # Seed per-rank _LFS_QUOTA_CACHE from Rank 0's broadcast payload so peer ranks
+    # never fork `lfs quota` during later lazy scratch opens.
+    q_tuple = (
+        info_dict.get("quota_room"),
+        info_dict.get("quota_used"),
+        info_dict.get("quota_soft"),
+        info_dict.get("quota_hard"),
+    )
+    if any(v is not None for v in q_tuple):
+        local_fs_id = int(_dev_of_path(_existing_dir(stripped)) or 0)
+        uid = int(os.getuid()) if hasattr(os, "getuid") else 0
+        with _LFS_QUOTA_LOCK:
+            _LFS_QUOTA_CACHE[(local_fs_id, uid)] = (
+                time.monotonic(),
+                tuple(None if v is None else int(v) for v in q_tuple),
+            )
+
+    # For node-local filesystems (e.g. Frontier /mnt/bb/$USER) at P > 1, verify
+    # every compute node (1 probe rank per node) and agree symmetrically across all ranks.
+    is_shared = bool(info_dict.get("is_shared", True))
+    if (not is_shared) and _world_size() > 1:
+        local_err: BaseException | None = None
+        if _current_rank() != 0 and _is_node_preflight_probe_rank():
+            try:
+                loc_err_msg, _loc_warns, _loc_info = _preflight_storage_dir_local(
+                    stripped,
+                    estimated_bytes=int(estimated_bytes or 0),
+                    per_rank_bytes=(None if per_rank_bytes is None else int(per_rank_bytes)),
+                    world_size=(None if world_size is None else int(world_size)),
+                    check_scratch=bool(check_scratch),
+                    lfs_timeout_s=0.0,
+                    mounts=mounts,
+                    site=site,
+                )
+                if loc_err_msg is not None:
+                    local_err = RuntimeError(str(loc_err_msg))
+            except BaseException as exc:  # noqa: BLE001
+                local_err = exc
+        from common.collectives import agree_io_error
+
+        agree_io_error(local_err, path=stripped, stage=f"{stage}.node_local")
+
     return info_dict
 
 
@@ -1672,8 +1771,10 @@ class RankLocalScratchFile(CollectiveIOGuard):
             except Exception:  # noqa: BLE001
                 sc_eff = 4
         self._stripe_count = sc_eff
-        # Cap stripe workers by stripe_count and unified OST concurrency cap (<= 256 // P).
-        self._stripe_workers = capped_stripe_workers(min(int(stripe_workers), min(4, sc_eff)))
+        self._stripe_workers_req = int(stripe_workers)
+        # Initial conservative cap; refined with scratch_dir fstype once validated below.
+        self._stripe_workers = capped_stripe_workers(min(self._stripe_workers_req, min(4, sc_eff)))
+        self._is_nvme_local_fs = False
         self._unlink_on_open = bool(unlink_on_open)
         self._want_direct = bool(direct)
         self._direct = False
@@ -1719,6 +1820,13 @@ class RankLocalScratchFile(CollectiveIOGuard):
             raise val_err
         assert validated_dir is not None
         self._scratch_dir = validated_dir
+        fs_t = fstype_of_path(self._scratch_dir, mounts=self._mounts)
+        self._is_nvme_local_fs = bool(fs_t is not None and fs_t not in _SHARED_FS_TYPES)
+        self._stripe_workers = capped_stripe_workers(
+            min(self._stripe_workers_req, 4 if self._is_nvme_local_fs else min(4, self._stripe_count)),
+            path=self._scratch_dir,
+            mounts=self._mounts,
+        )
         if explicit_path is None:
             fname_pfx = filename_prefix or f".lorrax_{safe_tag}"
             self.path = os.path.join(self._scratch_dir, f"{fname_pfx}_r{rank}_{pid}_{uid}_{seq}.bin")
@@ -1773,15 +1881,16 @@ class RankLocalScratchFile(CollectiveIOGuard):
     def stripe_pool(self, op_bytes: int = 0) -> ThreadPoolExecutor | None:
         if self._stripe_workers <= 1 or (op_bytes > 0 and int(op_bytes) <= _DEFAULT_STRIPE_BYTES):
             return None
+        use_nvme = bool(self._is_nvme_local_fs)
         with self._fd_lock:
             if self._closed:
                 return None
             already_held = bool(self._fd_state[8])
         if already_held:
-            return _get_shared_stripe_pool()
+            return _get_shared_nvme_stripe_pool() if use_nvme else _get_shared_stripe_pool()
         # Acquire shared stripe pool OUTSIDE self._fd_lock to avoid AB-BA lock
         # inversion with worker threads calling _switch_to_buffered(fd).
-        pool = acquire_shared_stripe_pool()
+        pool = acquire_shared_nvme_stripe_pool() if use_nvme else acquire_shared_stripe_pool()
         release_extra = False
         with self._fd_lock:
             if self._closed:
@@ -1855,9 +1964,12 @@ class RankLocalScratchFile(CollectiveIOGuard):
                         sc, ss = rank_local_stripe_policy()
                         if self._stripe_count_explicit is None:
                             self._stripe_count = max(1, int(sc))
-                            self._stripe_workers = capped_stripe_workers(
-                                min(self._stripe_workers, min(4, self._stripe_count))
-                            )
+                            if not self._is_nvme_local_fs:
+                                self._stripe_workers = capped_stripe_workers(
+                                    min(self._stripe_workers, min(4, self._stripe_count)),
+                                    path=self._scratch_dir,
+                                    mounts=self._mounts,
+                                )
                         _dispatch_prestripe(self.path, stripe_count=sc, stripe_size=ss)
                     except (OSError, RuntimeError, ValueError):
                         pass
@@ -2443,9 +2555,9 @@ __all__ = [
     "_cached_lfs_quota_info", "_cached_lfs_quota_room", "_dev_of_path", "_dispatch_fadvise_dontneed", "_dispatch_fadvise_willneed",
     "_dispatch_pread_exact", "_dispatch_pread_parallel", "_dispatch_prestripe",
     "_dispatch_pwrite_exact", "_dispatch_pwrite_parallel", "_get_shared_hint_exec",
-    "_get_shared_io_pool", "_get_shared_stripe_pool", "_is_native_byteorder",
+    "_get_shared_io_pool", "_get_shared_nvme_stripe_pool", "_get_shared_stripe_pool", "_is_native_byteorder",
     "_should_evict_page_cache", "_under_page_cache_pressure", "acquire_shared_io_pool_ref",
-    "acquire_shared_stripe_pool", "advise_dontneed_ranges", "advise_willneed_bounded",
+    "acquire_shared_nvme_stripe_pool", "acquire_shared_stripe_pool", "advise_dontneed_ranges", "advise_willneed_bounded",
     "align_bytes", "capped_stripe_workers", "check_scratch_free_space", "detach_host_array", "evict_written_range",
     "fadvise_dontneed", "fadvise_willneed", "fallocate_fd", "fstype_of_path",
     "gather_io_health_stats", "io_health_stats", "pread_exact", "pread_parallel", "preflight_storage_dir",

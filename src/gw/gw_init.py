@@ -1820,15 +1820,17 @@ def _plan_route_g_for_channel(
 	# source='host'. Promote to Z-before-B ('host_passes') via the shared
 	# predicate so planner (common.memory_plan) and runtime agree 100%.
 	from common.collectives import tier_pin_policy as _tier_pin_pol
-	from distrib_la import mesh_platform as _mesh_platform
+	from distrib_la import mesh_platform as _mesh_platform, supports_donated_distributed_la as _sup_don_la
 	from gw.gflat_memory_model import should_promote_host_to_host_passes as _should_promote_hp
+	from lxkit import leg_for_platform as _leg_for_plat
 	_p_tot = max(1, p_x * p_y)
 	_plat_m = _mesh_platform(mesh_xy)
-	_is_cpu_m = (_plat_m == 'cpu')
-	_is_cuda_m = (_plat_m == 'CUDA')
+	_leg_m = _leg_for_plat(_plat_m)
+	_is_cpu_m = not bool(_leg_m.accelerator)
+	_is_don_m = _sup_don_la(_leg_m, "eigh")
 	_m_bytes_z = 16.0 * float(mu) * float(mu) / float(_p_tot)
 	_ctx1_pend = 0.0
-	if _is_cuda_m and _p_tot > 1:
+	if _is_don_m and _p_tot > 1:
 		from lxkit import memory as _lx_mem
 		_ctx1_pend = float(_lx_mem.contexts().at(_p_tot))
 	if (
@@ -1837,7 +1839,7 @@ def _plan_route_g_for_channel(
 			mubatch_plan,
 			n_q_selected=n_q_selected,
 			is_cpu=_is_cpu_m,
-			is_cuda=_is_cuda_m,
+			is_cuda=_is_don_m,
 			psi_face_bytes=float(psi_face_bytes),
 			m_bytes=_m_bytes_z,
 			budget_bytes=float(mubatch_plan.budget_bytes),
@@ -2076,9 +2078,20 @@ def _report_zeta_fit_peak(
             log.info(f"    *** LORRAX SANITY: {_pool.disagreement} ***")
         _pct = (f"{100 * peak_gb / budget_gb:.0f}%" if budget_gb > 0
                 else "budget unknown")
-        if str(_backend).strip().lower() in ("gpu", "cuda", "rocm"):
+        from lxkit import leg_for_platform as _leg_for_plat, normalize_platform as _norm_plat
+        _plat_mon = _norm_plat(_backend)
+        if _plat_mon is None and str(_backend).strip().lower() == "gpu":
+            try:
+                _devs_mon = jax.local_devices()
+                _plat_mon = _norm_plat(device=_devs_mon[0]) if _devs_mon else None
+            except Exception:  # noqa: BLE001
+                _plat_mon = None
+        _leg_mon = _leg_for_plat(_plat_mon) if _plat_mon is not None else None
+        _is_gpu_mon = bool(_leg_mon.accelerator) if _leg_mon is not None else (str(_backend).strip().lower() == "gpu")
+        _mon_tool = (_leg_mon.gpu_monitor_tool if (_leg_mon is not None and _leg_mon.gpu_monitor_tool) else "GPU-monitor")
+        if _is_gpu_mon:
             _src = ("XLA arena" if _pool.peak_source == "arena"
-                    else "nvidia-smi whole-GPU sample")
+                    else f"{_mon_tool} whole-GPU sample")
             log.debug(f"    GPU high-water mark: {peak_gb:.2f} GB / "
                      f"{budget_gb:.2f} GB budget ({_pct})  "
                      f"[source: {_src}]{_caveat}")
@@ -2086,7 +2099,7 @@ def _report_zeta_fit_peak(
             log.debug(f"    ζ-fit high-water mark: {peak_gb:.2f} GB / "
                      f"{budget_gb:.2f} GB budget ({_pct})  [backend="
                      f"{_backend}: this figure comes from the device "
-                     f"memory-stats/nvidia-smi tracker and is NOT this "
+                     f"memory-stats/GPU-monitor tracker and is NOT this "
                      f"run's host RSS — use LORRAX_DEBUG_PRINT=1 for that]")
 
 
@@ -5464,9 +5477,8 @@ def prepare_isdf_and_wavefunctions(
 					except BaseException as _cancel_exc:
 						log.debug("error unwind: cancel _COULOMB_AHEAD future failed: %s", _cancel_exc)
 			_COULOMB_AHEAD.clear()
-			from distrib_la import backend_module, mesh_platform
-			if mesh_platform(mesh_xy) == "CUDA":
-				backend_module("cusolvermp").release_cusolvermp_workspace()
+			from distrib_la import release_workspace
+			release_workspace(mesh_xy)
 	return SimpleNamespace(
 		V_qmunu=V_qmunu,
 		V_q_scr=V_q_scr,

@@ -68,16 +68,17 @@ static int parse_cuda_sm(const std::string& arch) {
         if (ch < '0' || ch > '9') return 0;
     return std::stoi(digits);
 }
-// Targets with full-rate FP64 tensor cores (mma.sync.m8n8k4 f64): Ampere sm_80 (A100/A30) and
-// Hopper sm_90 (H100/H200/GH200).  Consumer/Ada/Blackwell parts (sm_86, sm_89, sm_100, sm_120)
-// either lack native FP64 tensor cores or run at 1:64 FP64 rate and take the portable FMA path.
+// Targets with full-rate FP64 tensor cores (mma.sync.m8n8k4 f64): Ampere sm_80 (A100/A30),
+// Hopper sm_90 (H100/H200/GH200), and datacenter Blackwell sm_100 (B100/B200/GB200).
+// Consumer/Ada/workstation parts (sm_86, sm_89, sm_120) lack full-rate FP64 tensor cores
+// and take the portable FMA path.
 static bool dmma_target(const std::string& arch) {
 #if defined(LRX_LEG_ROCM)
     (void)arch;
     return false;
 #else
     const int sm = parse_cuda_sm(arch);
-    return sm == 80 || sm == 90;
+    return sm == 80 || sm == 90 || sm == 100;
 #endif
 }
 static std::mutex g_mu;
@@ -99,7 +100,7 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     prog.kernel = "lrx_active_gemm_z";
     prog.entries = {"lrx_active_gemm_d", "lrx_active_gemm_zc"};
     // The FP64 matrix-core path where the device has one (ROCM gfx90a / gfx94x / gfx950: MFMA f64
-    // 16x16x4; CUDA sm_80 / sm_90: DMMA m8n8k4 f64); every other target takes the FMA path.
+    // 16x16x4; CUDA sm_80 / sm_90 / sm_100: DMMA m8n8k4 f64); every other target takes the FMA path.
     const int mfma = mfma_target(arch) ? 1 : 0;
     const int dmma = dmma_target(arch) ? 1 : 0;
     int tm = kTm, tn = kTn;
@@ -111,9 +112,9 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
         if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&sm_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&rsv, cudaDevAttrReservedSharedMemoryPerBlock, dev) == cudaSuccess) {
-            if (sm == 90) {
-                // Hopper (H100/H200/GH200): 128x64 tile lifts arithmetic intensity to 21.3 FLOP/B
-                // (past H100's ~20 FLOP/B HBM3 ridge) and uses live optin_smem for up to 6 stages.
+            if (sm == 90 || sm == 100) {
+                // Hopper / datacenter Blackwell (H100/H200/GH200/B100/B200/GB200): 128x64 tile
+                // lifts arithmetic intensity to 21.3 FLOP/B and uses live optin_smem for up to 6 stages.
                 const int stage_bytes_128 = kTk * (128 + 64) * 16;   // 24 KiB per c128 stage
                 if (3 * stage_bytes_128 <= optin && (3 * stage_bytes_128 + rsv) <= sm_sm) {
                     tm = 128;
@@ -287,10 +288,12 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
                         (ks.tm != kTm && useful(32) > useful_rect(ks.tm, ks.tn) + 0.15)) &&
                        (m + 31) / 32 <= 65535;
     // Large f64 on MFMA: 128 x 128 lifts arithmetic intensity from 8 to 16 FLOP/B when enough
-    // blocks exist to saturate 110 CUs at 2 blocks/CU (>= 220) without material edge padding.
+    // blocks exist to saturate the device's CUs at 2 blocks/CU without material edge padding.
+    int dev = 0;
+    LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
     const bool d_big = dt == ffi::DataType::F64 && ks.d128 != nullptr && !small &&
                        m >= 256 && n >= 256 &&
-                       nq * ((m + 127) / 128) * ((n + 127) / 128) >= 220 &&
+                       nq * ((m + 127) / 128) * ((n + 127) / 128) >= 2 * lrx::gpu::device_multiprocessor_count(dev) &&
                        useful(128) >= useful(64) - 0.05;
     const int64_t bt_m = d_big ? 128 : (small ? 32 : ks.tm);
     const int64_t bt_n = d_big ? 128 : (small ? 32 : ks.tn);

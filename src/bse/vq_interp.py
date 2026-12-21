@@ -2048,8 +2048,8 @@ def _prepare_coarse_split_kernel(
     fallback to ``eigh`` whenever Lanczos does not certify ``lam_max``,
     ``eps_tik <= 0``, ``solve_lu`` is unavailable, or ``S_q`` is non-finite.
     """
-    from distrib_la import (analytic_op_bytes, cuda_lhs_jit,
-                            matmul as _face_mm, mesh_platform)
+    from distrib_la import (LU_BACKENDS, analytic_op_bytes, cuda_lhs_jit,
+                            matmul as _face_mm)
     from lxkit import memory as _lx_mem
 
     face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
@@ -2068,7 +2068,7 @@ def _prepare_coarse_split_kernel(
     be_req = str(eigh_backend).strip().lower()
     rt_req = str(distrib_la_batched_route).strip().lower()
     _force_distrib = bool(force_distrib_la) or bool(_lx_mem.force_distributed_la())
-    if float(eps_tik) >= 1.0e-6 and be_req != "elpa":
+    if float(eps_tik) >= 1.0e-6 and (be_req == "native" or be_req in LU_BACKENDS):
         try:
             if be_req in ("auto", "off", "native"):
                 local_lu_need = analytic_op_bytes(
@@ -2099,20 +2099,12 @@ def _prepare_coarse_split_kernel(
                         )
                     else:
                         lu_plan = cand
-            elif be_req in ("distributed", "cusolvermp", "scalapack", "one_device"):
-                try:
-                    lu_plan = linalg_plan(
-                        "solve_lu", mesh_xy, backend=be_req, n=n_mu,
-                        batched_route=rt_req, budget_bytes=room_eigh_b,
-                    )
-                except RuntimeError:
-                    if be_req == "distributed" and mesh_platform(mesh_xy) == "cpu":
-                        lu_plan = linalg_plan(
-                            "solve_lu", mesh_xy, backend="native2d", n=n_mu,
-                            batched_route=rt_req, budget_bytes=room_eigh_b,
-                        )
-                    else:
-                        lu_plan = None
+            elif be_req in LU_BACKENDS:
+                lu_plan = linalg_plan(
+                    "solve_lu", mesh_xy, backend=be_req, n=n_mu,
+                    batched_route=rt_req, budget_bytes=room_eigh_b,
+                    cpu_absent_fallback=(be_req == "distributed"),
+                )
         except (ValueError, RuntimeError):
             lu_plan = None
 

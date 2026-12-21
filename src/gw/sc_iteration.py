@@ -1575,12 +1575,13 @@ def qp_eigh(H: jax.Array, *, mesh_xy: Mesh, config, print_fn):
     broadcast ``(E_host, U_host)`` via :func:`broadcast_from_process` so
     degenerate multiplets have bit-identical gauge on every rank.
     """
+    from distrib_la import VENDOR_DISTRIBUTED_BACKENDS
     from lxkit import memory as _lx_mem
     sc_cfg = getattr(config, "sc", None)
     requested = str(getattr(sc_cfg, "eigh", "auto")).strip().lower()
     force_dist = bool(
         getattr(sc_cfg, "force_distributed_eigh", False)
-        or requested in ("cusolvermp", "scalapack", "elpa")
+        or requested in VENDOR_DISTRIBUTED_BACKENDS
         or (_lx_mem.force_distributed_la() and int(mesh_xy.size) > 1)
     )
     if not force_dist and _is_small_band_stack(H):
@@ -4215,7 +4216,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     # The pre-plan reuse call already returned this map's complete fit mapping.
     # A live producer runs here, after the current head response exists.
     from common import collectives as _coll
-    from .ppm_pipeline import release_cusolvermp_workspace
+    from .ppm_pipeline import release_la_workspace
     from .restart_q_storage import take_lr_channels, take_pre_unfold
     from .screening import (
         _wfns_face_bytes_per_rank,
@@ -4465,7 +4466,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 sigma_config = replace(
                     inputs.config, sc_omega_grid_ev=tuple(float(x) for x in sc_support.joined),
                     sc_coarse_windows_ev=tuple(sc_support.windows) or None)
-            release_cusolvermp_workspace(inputs.mesh_xy)
+            release_la_workspace(inputs.mesh_xy)
             # Self-consistent W_BSE retains the map's static RPA rung (rpa_static_w_map)
             # for final-map W0_qmunu persistence even on tangential routes where no
             # static ladder role is kept.  Do not wipe its pre-unfold wedge capture or
@@ -4703,7 +4704,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             take_lr_channels()
             from .tangential_screening import release_resident_model
             release_resident_model()
-            release_cusolvermp_workspace(inputs.mesh_xy)
+            release_la_workspace(inputs.mesh_xy)
         raise
     finally:
         if _owned_temp_v_host is not None:
@@ -7350,7 +7351,7 @@ def run_sc_driver(
             return
         _teardown_done[0] = True
         from common import collectives as _coll
-        from .ppm_pipeline import release_cusolvermp_workspace
+        from .ppm_pipeline import release_la_workspace
         from .restart_q_storage import (
             clear_bare_lr_channels,
             take_lr_channels,
@@ -7390,7 +7391,7 @@ def run_sc_driver(
         clear_bare_lr_channels()
         release_resident_model()
         release_coulomb_cache()
-        release_cusolvermp_workspace(mesh_xy)
+        release_la_workspace(mesh_xy)
 
     try:
         try:

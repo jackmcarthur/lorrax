@@ -413,10 +413,10 @@ def test_stress_qspill_disk_poles_parity_and_fault_injection(
 
             with pytest.raises(RuntimeError, match="injected stress EIO"):
                 store.read_subtile_field(None, "B", 0, store.ml, 0, store.nl, p_lo=0, p_hi=1, q_indices=q_all)
-            assert events[0].startswith("None:disk_poles.read_subtile.B")
-            assert events[1] == "insert"
-            assert events[2].startswith("OSError:disk_poles.read_subtile.B")
-            assert len(events) == 3, f"Double agree or post-error insert detected: {events}"
+            agree_events = [e for e in events if e != "insert"]
+            assert len(agree_events) == 1, f"Expected single hoisted agree_io_error, got: {events}"
+            assert agree_events[0].startswith("OSError:disk_poles.read_subtile.B")
+            assert events[-1] == agree_events[0], f"Post-agree insert detected: {events}"
 
         # Already-agreed strip error must not double-raise on release().
         store.release(unlink=True)

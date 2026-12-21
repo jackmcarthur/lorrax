@@ -313,11 +313,14 @@ def node_local_nvme_dir(
 
     Checks ``$BBPATH``, ``/mnt/bb/$USER`` (Frontier node-local NVMe), and
     ``$SLURM_TMPDIR`` in priority order, rejecting RAM-backed ``tmpfs``/``ramfs``
-    and shared network filesystems (Lustre/GPFS/NFS/DVS).
+    and shared network filesystems (Lustre/GPFS/NFS/DVS). Returns ``None`` when
+    ``LORRAX_DISABLE_NVME`` is truthy.
     """
+    env = os.environ if environ is None else environ
+    if str(env.get("LORRAX_DISABLE_NVME", "") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
     from file_io._rank_local_scratch import _SHARED_FS_TYPES, fstype_of_path
 
-    env = os.environ if environ is None else environ
     fs_probe = fstype_of_path if fstype_fn is None else fstype_fn
     candidates: list[str] = []
     bbpath = str(env.get("BBPATH", "") or "").strip()

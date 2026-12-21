@@ -121,28 +121,21 @@ def _post_cusolvermp_lu_chunk_room(
     room_bytes: int | None = None,
     stage_plan=None,
 ) -> bool:
-    """Shared cuSOLVERMp LU chunk-room negotiation for GN-PPM and Tangential 1-q Dyson."""
-    if p.backend != "cusolvermp":
+    """Shared distributed LU chunk-room negotiation for GN-PPM and Tangential 1-q Dyson."""
+    if not getattr(p, "supports_chunk_room", False):
         return False
-    from distrib_la import ROUTE_BATCH_RESHARD, lu_workspace_query
+    from distrib_la import ROUTE_BATCH_RESHARD, lu_workspace_query, mesh_platform
     from lxkit import memory as _mem
     route_for = getattr(p, "route_for", None)
     if route_for is not None and route_for((eff_qc, n_ext, n_ext), np.complex128) == ROUTE_BATCH_RESHARD:
         return False
-    _has_donated_lu = False
-    try:
-        from distrib_la import has_target as _dla_has_target
-        _has_donated_lu = bool(
-            _dla_has_target("lorrax_cusolvermp_batched_solve_lu_rm_donated", "CUDA")
-        )
-    except Exception:
-        _has_donated_lu = False
+    _has_donated_lu = bool(getattr(p, "supports_donated_lu", False))
     rm_scratch = 0 if _has_donated_lu else (2 * tile_bytes)
     run_state = _mem.run()
     if run_state:
         from common.stage_plan import resolve_room
         live_free, _ = resolve_room("w_dyson.lu_chunk", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)
-        ctx_b = int(dyson_contexts("CUDA").fixed)
+        ctx_b = int(dyson_contexts(mesh_platform(mesh_xy)).fixed)
         if isinstance(run_state, dict):
             lim = run_state.get("limit")
             bud = run_state.get("budget")
@@ -706,13 +699,13 @@ def dyson_sym_sweep_1q(
         allow_batch_reshard=bool(isinstance(p, _DlaPlan) and eff_route != "distributed"),
     )
     lu_ws_est = (
-        int(lu_workspace_bytes(mesh_xy, n_ext, np.complex128, p.budget_bytes))
-        if (b_q == 1 and p.backend == "cusolvermp") else 0
+        int(p.external_lu_workspace(n_ext, np.complex128))
+        if (b_q == 1 and getattr(p, "supports_chunk_room", False) and hasattr(p, "external_lu_workspace")) else 0
     )
     ctx_b = int(dyson_contexts(str(mesh_platform(mesh_xy))).fixed)
     ctx_eff = (
         float(ctx_b)
-        if (b_q == 1 and p.backend in ("cusolvermp", "scalapack", "elpa"))
+        if (b_q == 1 and getattr(p, "uses_provider_context", False))
         else 0.0
     )
     if b_q > 1:
@@ -1341,7 +1334,7 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         elif qc_key is not None:
             eff_qc = min(nb, qc_key)
         elif room_key is not None:
-            donate_active = bool(isinstance(p, _DlaPlan) and p.backend in ("cusolvermp", "scalapack"))
+            donate_active = bool(isinstance(p, _DlaPlan) and p.uses_provider_context)
             eff_qc = dyson_q_chunk(
                 n_ext, nb, px * py, allocator_room=room_key, donate_lu=donate_active,
             )
@@ -1624,59 +1617,33 @@ def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
 
 
 def _platform_leg(platform="CUDA"):
-    """Resolve the :class:`lxkit.PlatformLeg` for ``platform`` (case-insensitive)."""
-    from lxkit import LEGS, leg_for_platform
-    key = str(platform or "CUDA").strip()
-    up = key.upper()
-    if up in LEGS:
-        return LEGS[up]
-    return leg_for_platform(key.lower() if up == "CPU" else key)
+    """Resolve the :class:`lxkit.PlatformLeg` for ``platform`` (case-insensitive; defaults to CUDA)."""
+    from lxkit import leg_for_platform
+    return leg_for_platform(platform or "CUDA")
 
 
 def dyson_lu_workspace(n, px, py, platform="CUDA", room=None):
     """The distributed W Dyson's solve workspace outside XLA per rank (:class:`lxkit.memory.Term`)
-    on a ``px x py`` mesh: cuSOLVERMp's on legs with a native distributed solver (CUDA),
-    ``distrib_la.workspace.lu_workspace_model`` at the layout its solve plan runs in ``room``
-    (:func:`dyson_room`; the shapes against the leg's measured rows; the source names the row);
-    ``native2d`` panel buffers on accelerator legs without cuSOLVERMp (ROCm); nothing for
-    CPU/host providers.  Raises ``lu_layout``'s ValueError where cuSOLVERMp refuses the mesh
-    (non-square, one tile over the room)."""
+    on a ``px x py`` mesh, delegated to :func:`distrib_la.lu_workspace_model` for accelerator legs
+    and 0 device bytes on CPU/host legs."""
     from lxkit import memory
     plat_u = str(platform or "CUDA").strip().upper()
     leg = _platform_leg(plat_u)
     if not getattr(leg, "accelerator", False):
         return memory.Term(source=f"{plat_u} solve_lu: workspace inside the program")
-    if not getattr(leg, "has_distributed_cholesky", leg.key == "CUDA"):
-        n_i = max(0, int(n))
-        px_i, py_i = max(1, int(px)), max(1, int(py))
-        if px_i * py_i <= 1 or n_i <= 0:
-            return memory.Term(source=f"{leg.key} single-rank solve_lu: no distributed panel workspace")
-        panel_w = min(128, n_i)
-        # native2d panel copies across row/col communicators: 16 * w * n * (2/px + 2/py) per rank.
-        spread = 16.0 * float(panel_w) * float(n_i) * float(2 * py_i + 2 * px_i)
-        return memory.Term(
-            spread=spread,
-            source=f"{leg.key} native2d solve_lu panel workspace",
-        )
     from ffi import _services
     _services.ensure_on_path()
     from distrib_la import lu_workspace_model
-    return lu_workspace_model(int(n), int(px), int(py), 16, room)
+    return lu_workspace_model(int(n), int(px), int(py), 16, room, platform=leg.key)
 
 
 def dyson_contexts(platform="CUDA"):
     """The provider contexts the distributed W Dyson prices outside the pool, derived from
-    ``lxkit.LEGS`` capabilities (``distributed_context`` / ``second_context``)."""
+    :func:`distrib_la.lu_context_layouts`."""
+    from distrib_la import lu_context_layouts
     from lxkit import memory
-    leg = _platform_leg(platform)
-    if not getattr(leg, "accelerator", False):
-        return memory.Term()
-    dist_ctx = float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0)
-    sec_ctx = float(getattr(leg, "second_context", (0.0, ""))[0] or 0.0)
-    if dist_ctx <= 0.0 and sec_ctx <= 0.0:
-        return memory.Term()
-    layouts = 2 if (sec_ctx > 0.0 or getattr(leg, "has_distributed_cholesky", leg.key == "CUDA")) else 1
-    return memory.contexts(layouts=layouts)
+    layouts = lu_context_layouts(_platform_leg(platform), cholesky=False)
+    return memory.Term() if layouts <= 0 else memory.contexts(layouts=layouts)
 
 
 def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *,
@@ -1740,7 +1707,8 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
     effective_budget = max(0.0, budget - opened_ctx)
     from common.stage_plan import resolve_room
     _, alloc_room = resolve_room("w_dyson.route", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)
-    donate_lu = bool(getattr(leg, "has_distributed_cholesky", leg.key == "CUDA"))
+    from distrib_la import supports_donated_distributed_la
+    donate_lu = supports_donated_distributed_la(leg, "solve_lu")
     qc = (1 if tier > 0 else
           dyson_q_chunk(n, stack, ranks, dyson_budget, contexts=contexts.fixed,
                         allocator_room=alloc_room, donate_lu=donate_lu))

@@ -1079,7 +1079,7 @@ def build_dyson_kernels_face(
     so face-sharded Dyson never silently degrades to whole-matrix ``batch_reshard``
     or raises ``NotImplementedError`` on ``native``.
     """
-    from distrib_la import matmul as dla_matmul, mesh_platform, plan as dla_plan
+    from distrib_la import matmul as dla_matmul, plan as dla_plan
     from gw.w_isdf import dyson_sym_pair, dyson_sym_wc
 
     n_i, pref_f = int(n), float(pref)
@@ -1090,12 +1090,10 @@ def build_dyson_kernels_face(
     if hit is not None:
         return hit
     if backend_s == "auto":
-        try:
-            lu_plan = dla_plan("solve_lu", mesh_xy, backend="distributed", n=n_i, batched_route=route_s)
-        except RuntimeError:
-            if mesh_platform(mesh_xy) != "cpu":
-                raise
-            lu_plan = dla_plan("solve_lu", mesh_xy, backend="native2d", n=n_i, batched_route=route_s)
+        lu_plan = dla_plan(
+            "solve_lu", mesh_xy, backend="distributed", n=n_i,
+            batched_route=route_s, cpu_absent_fallback=True,
+        )
     else:
         lu_plan = dla_plan("solve_lu", mesh_xy, backend=backend_s, n=n_i, batched_route=route_s)
     face3 = NamedSharding(mesh_xy, P(None, "x", "y"))

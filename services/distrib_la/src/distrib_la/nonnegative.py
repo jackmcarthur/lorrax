@@ -554,6 +554,7 @@ def _admit_fused(mesh, n, n_logical, linear, operands, *, use_local: bool = Fals
 
         if (
             int(mesh.size) > 1
+            and operands
             and _admit_fused_local_floor_bytes(mesh, n, operands[0].dtype, local_linear) > room
         ):
             routes = [("distributed face", backup())]

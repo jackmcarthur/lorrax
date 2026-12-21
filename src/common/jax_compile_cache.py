@@ -87,6 +87,125 @@ _COMPILE_KV_NS = "lorrax/compile_agreement/v2"
 # 60 s missing-rank heartbeats; positive float = deadline in seconds).
 _COMPILE_AGREEMENT_TIMEOUT_ENV = "LORRAX_COMPILE_AGREEMENT_TIMEOUT_S"
 _COMPILE_AGREEMENT_TIMEOUT_DEFAULT_S = 600.0
+_COMPILE_AGREEMENT_WARM_PUBLISH_ENV = "LORRAX_COMPILE_AGREEMENT_WARM_PUBLISH"
+SHARDED_AHEAD_WRITERS_MAX = 4
+_SHARDED_AHEAD_WRITERS_MAX_ENV = "LORRAX_SHARDED_AHEAD_WRITERS_MAX"
+
+
+def _resolve_warm_publish_mode() -> str:
+    """Resolve ``LORRAX_COMPILE_AGREEMENT_WARM_PUBLISH`` (``auto`` | ``0`` | ``1``, default ``auto``)."""
+    raw = os.environ.get(_COMPILE_AGREEMENT_WARM_PUBLISH_ENV)
+    if raw is None or not raw.strip():
+        return "auto"
+    tok = raw.strip().lower()
+    if tok == "auto":
+        return "auto"
+    if tok in ("0", "off", "false", "no"):
+        return "0"
+    if tok in ("1", "on", "true", "yes"):
+        return "1"
+    raise ValueError(
+        f"{_COMPILE_AGREEMENT_WARM_PUBLISH_ENV}={raw!r} is invalid; "
+        "expected 'auto', '0', or '1'."
+    )
+
+
+def _peer_warm_skip_policy_active(state=None) -> bool:
+    """True when the cluster-level peer warm-hit KV skip policy is enabled for this run."""
+    s = _STATE if state is None else state
+    if s.node_local or float(s.compile_agreement_timeout_s) <= 0.0:
+        return False
+    mode = _resolve_warm_publish_mode()
+    if mode == "1":
+        return False
+    if mode == "0":
+        return True
+    return int(s.n_proc) >= 16
+
+
+def _warm_publish_anchor_ranks(state=None) -> frozenset[int]:
+    """Ranks that ALWAYS publish on warm hits: Rank 0, Node-0 sharded writers, and cross-node peer ``n_proc - 1``."""
+    s = _STATE if state is None else state
+    n_proc = max(1, int(getattr(s, "n_proc", 1) or 1))
+    anchors = {0}
+    cap = _resolve_sharded_ahead_writers_max()
+    n0 = tuple(int(r) for r in (getattr(s, "node0_ranks", ()) or ()))
+    for r in n0[:cap]:
+        if 0 <= r < n_proc:
+            anchors.add(r)
+    if n_proc >= 2:
+        anchors.add(n_proc - 1)
+    return frozenset(anchors)
+
+
+def _should_skip_peer_warm_publish(state=None) -> bool:
+    """4-guard check allowing non-anchor peer ranks to skip warm-hit KV publishes.
+
+    Anchor ranks (Rank 0, all Node-0 sharded ``compile_ahead`` writers, and at
+    least one peer rank when ``n_proc >= 2``) ALWAYS publish on warm hit so
+    sharded-writer followers and Rank-0 asymmetric misses never block for the
+    compile-agreement timeout.  Non-anchor peer ranks skip ONLY when:
+    1. ``proc_idx not in _warm_publish_anchor_ranks(s)``
+    2. ``not s.node_local`` (shared FS so Rank 0's dentry-refreshed re-probe sees warm entries)
+    3. ``s.compile_agreement_timeout_s > 0`` (bounded deadline prevents infinite hang on divergence)
+    4. policy is ``'0'``, or policy is ``'auto'`` with ``s.n_proc >= 16``.
+    Watermark-aligned rolling SHA-256 ``s._warm_digest`` over
+    ``(occurrence, module_name, f"ck:{cache_key}")`` is verified at every receipt
+    boundary in :func:`_check_cross_rank_hit_divergence`.
+    """
+    s = _STATE if state is None else state
+    if int(s.proc_idx) in _warm_publish_anchor_ranks(s):
+        return False
+    return _peer_warm_skip_policy_active(s)
+
+
+def _resolve_sharded_ahead_writers_max() -> int:
+    """Maximum Node-0 ranks participating in round-robin ``compile_ahead`` writing."""
+    raw = os.environ.get(_SHARDED_AHEAD_WRITERS_MAX_ENV)
+    if raw is None or not raw.strip():
+        return int(SHARDED_AHEAD_WRITERS_MAX)
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"{_SHARDED_AHEAD_WRITERS_MAX_ENV}={raw!r} must be a positive integer."
+        ) from exc
+    if val < 1:
+        raise ValueError(
+            f"{_SHARDED_AHEAD_WRITERS_MAX_ENV}={raw!r} must be >= 1."
+        )
+    return val
+
+
+def _record_warm_hit_digest(state, occurrence: int, module_name: str, key: str) -> None:
+    """Fold ``(occurrence, module_name, key)`` into order-independent rolling SHA-256 ``_warm_digest``."""
+    occ = int(occurrence)
+    entry_int = int.from_bytes(
+        hashlib.sha256(f"{occ}\0{module_name}\0{key}".encode("utf-8")).digest(),
+        "big",
+    )
+    with state._compile_event_lock:
+        if occ not in state._warm_digest_entries:
+            state._warm_digest_entries[occ] = entry_int
+            state._warm_digest_acc = (
+                int(state._warm_digest_acc) + entry_int
+            ) & ((1 << 256) - 1)
+            state._warm_digest = hashlib.sha256(
+                state._warm_digest_acc.to_bytes(32, "big")
+            ).hexdigest()
+
+
+def _warm_digest_up_to(state, watermark: int) -> str:
+    """Compute the rolling warm-hit digest scoped strictly to occurrences ``<= watermark``."""
+    entries = getattr(state, "_warm_digest_entries", None)
+    if not entries:
+        return str(state._warm_digest)
+    wm = int(watermark)
+    acc = int(state._warm_digest_acc)
+    for occ, entry_int in entries.items():
+        if occ > wm:
+            acc = (acc - entry_int) & ((1 << 256) - 1)
+    return "" if acc == 0 else hashlib.sha256(acc.to_bytes(32, "big")).hexdigest()
 
 
 def _resolve_compile_agreement_timeout_s() -> float:
@@ -168,6 +287,12 @@ class _CacheState:
         self.compile_agreement_secs = 0.0
         self._compile_client = None
         self._compile_sequence = 0
+        self._inflight_occs: set[int] = set()
+        self._pending_pub_occs: set[int] = set()
+        self._last_gc_occ: int = -1
+        self._warm_digest_entries: dict[int, int] = {}
+        self._warm_digest_acc: int = 0
+        self._warm_digest: str = ""
         self._publish_queue = None
         self._publish_thread = None
         self.publish_errors: list[dict] = []
@@ -665,6 +790,18 @@ def _install_observation_patch() -> None:
         if req is not None:
             req.cache_key = cache_key
         executable, compile_time = _probe_once(cache_key, passthrough)
+        # Guard for 4-guard peer warm-hit KV skip: Rank 0 refreshes the Lustre
+        # dentry and re-probes BEFORE declaring a miss so a stale negative dentry
+        # never triggers a full all-rank KV wait while peers hit and skipped publish.
+        if (
+            executable is None
+            and s.enabled
+            and s.n_proc > 1
+            and not s.node_local
+            and s.proc_idx == 0
+        ):
+            _refresh_dir_dentry(s.dir, f"{cache_key}{_CACHE_SUFFIX}")
+            executable, compile_time = _probe_once(cache_key, passthrough)
 
         # Writer-first compile dedup on miss (0 overhead on warm hit).
         if executable is None and s.enabled and s.n_proc > 1 and req is not None:
@@ -710,10 +847,10 @@ def _install_observation_patch() -> None:
                             if ready == b"1":
                                 executable, compile_time = _probe_once(cache_key, passthrough)
                                 if executable is None:
-                                    _refresh_dir_dentry(s.dir, str(cache_key))
+                                    _refresh_dir_dentry(s.dir, f"{cache_key}{_CACHE_SUFFIX}")
                                     executable, compile_time = _probe_once(cache_key, passthrough)
                         else:
-                            _refresh_dir_dentry(s.dir, str(cache_key))
+                            _refresh_dir_dentry(s.dir, f"{cache_key}{_CACHE_SUFFIX}")
                             executable, compile_time = _probe_once(cache_key, passthrough)
             elif s.node_has_writer:
                 lock_path = _compile_lock_path(s.dir, str(cache_key))
@@ -788,11 +925,18 @@ def _install_observation_patch() -> None:
         if executable is not None:
             with s._compile_event_lock:
                 s.hits += 1
+            if req is not None and not req.digest_recorded:
+                req.digest_recorded = True
+                _record_warm_hit_digest(
+                    s, req.occurrence, req.module_name, f"ck:{cache_key}")
             if (s.compile_agreement_enabled and req is not None
                     and not req.published):
                 req.published = True
-                _enqueue_compile_record(
-                    req.module_name, f"ck:{cache_key}", req.occurrence)
+                if not _should_skip_peer_warm_publish(s):
+                    _enqueue_compile_record(
+                        req.module_name, f"ck:{cache_key}", req.occurrence,
+                        extra={"hit": 1},
+                    )
         return executable, compile_time
 
     _cc.get_executable_and_time = _observed_get
@@ -1201,7 +1345,7 @@ class _CompileRequest:
 
     __slots__ = (
         "module", "module_name", "occurrence", "cache_key",
-        "published", "writer_lock_fh", "kv_ready_key",
+        "published", "digest_recorded", "writer_lock_fh", "kv_ready_key",
         "is_ahead", "is_sharded_writer",
     )
 
@@ -1212,6 +1356,7 @@ class _CompileRequest:
         self.occurrence = occurrence
         self.cache_key: str | None = None
         self.published = False
+        self.digest_recorded = False
         self.writer_lock_fh = None
         self.kv_ready_key: str | None = None
         self.is_ahead = bool(is_ahead)
@@ -1223,9 +1368,10 @@ def _shared_kv_writer_rank(req, state=None) -> int:
 
     Synchronous live compiles always route to rank 0. ``compile_ahead`` batches
     submitted in uniform program order across ranks shard ownership round-robin
-    across Node 0's local ranks (``node0_ranks[occurrence % len(node0_ranks)]``)
-    when both atomic ``LRUCache.put`` and multi-rank ``_cache_write`` patches
-    are active, preventing duplicate compiles while harnessing all Node-0 cores.
+    across up to ``SHARDED_AHEAD_WRITERS_MAX`` Node-0 local ranks
+    (``node0_ranks[:cap][occurrence % len(ranks)]``) when both atomic
+    ``LRUCache.put`` and multi-rank ``_cache_write`` patches are active,
+    preventing duplicate compiles without oversubscribing Node 0 at high P.
     """
     s = _STATE if state is None else state
     if (
@@ -1234,8 +1380,10 @@ def _shared_kv_writer_rank(req, state=None) -> int:
         and getattr(s, "sharded_ahead_writers", False)
         and len(getattr(s, "node0_ranks", ())) > 1
     ):
-        ranks = s.node0_ranks
-        return int(ranks[int(req.occurrence) % len(ranks)])
+        cap = _resolve_sharded_ahead_writers_max()
+        ranks = tuple(s.node0_ranks)[:cap]
+        if len(ranks) > 1:
+            return int(ranks[int(req.occurrence) % len(ranks)])
     return 0
 
 
@@ -1316,8 +1464,9 @@ def _format_compile_refusal(module_name, occurrence, reason, records) -> str:
         if record is None:
             rank_lines.append(f"rank {rank}: <not-arrived>")
         else:
+            r_id = record.get("rank", rank)
             rank_lines.append(
-                f"rank {rank}: key={record.get('key', '<missing>')} "
+                f"rank {r_id}: key={record.get('key', '<missing>')} "
                 f"module={record.get('module', '<missing>')!r}")
     return (
         "GATE cross_rank_compile_agreement: REFUSED before XLA compilation.\n"
@@ -1352,9 +1501,11 @@ def _publisher_worker(q: "queue.Queue") -> None:
         item = q.get()
         if item is None:
             return
-        state, module_name, key, occurrence = item
+        state, module_name, key, occurrence, extra = item
         try:
-            _publish_compile_record(module_name, key, occurrence, state=state)
+            _publish_compile_record(
+                module_name, key, occurrence, state=state, extra=extra,
+            )
         except Exception as exc:                           # noqa: BLE001
             _say(
                 f"ERROR: rank {state.proc_idx}/{state.n_proc}: failed to publish "
@@ -1383,9 +1534,13 @@ def _publisher_worker(q: "queue.Queue") -> None:
                     f"error tombstone for {module_name!r} "
                     f"(occurrence={occurrence}): {type(exc2).__name__}: {exc2}"
                 )
+        finally:
+            with state._compile_event_lock:
+                state._pending_pub_occs.discard(int(occurrence))
 
 
-def _enqueue_compile_record(module_name: str, key: str, occurrence: int) -> None:
+def _enqueue_compile_record(module_name: str, key: str, occurrence: int,
+                            *, extra: dict | None = None) -> None:
     """Non-blocking background KV publish for warm cache hits.
 
     Avoids synchronous gRPC latency on the main thread when all ranks hit,
@@ -1402,18 +1557,18 @@ def _enqueue_compile_record(module_name: str, key: str, occurrence: int) -> None
             t.start()
             s._publish_queue = q
             s._publish_thread = t
-        s._publish_queue.put_nowait((s, module_name, key, occurrence))
+        s._pending_pub_occs.add(int(occurrence))
+        s._publish_queue.put_nowait((s, module_name, key, occurrence, extra))
 
 
 def _check_compile_record(module_name: str, key: str, occurrence: int) -> None:
     """A rank about to compile: refuse by name if any rank's record differs.
 
-    Rank 0 reads every rank's record for this request (they all publish,
-    whether they hit or compile, so nobody is waited on for a compile it
-    never does); a peer reads rank 0's. A rank that hits the cache checks
-    nothing and waits for nothing, so an asymmetric hit costs it nothing
-    and the compiling ranks one exchange. With no deadline (the default)
-    the wait names a missing rank every 60 s.
+    Rank 0 reads every rank's record for this request (they all publish on miss;
+    when peer warm-hit skip is active, Rank 0 first checks a non-0 anchor rank
+    so an asymmetric Rank-0 miss verifies match immediately without hanging on
+    peers that hit and skipped publish, and key divergence fails fast instead of
+    timing out).  A peer reads rank 0's record.
     """
     from ffi.common.broadcast import collect_rank_records, wait_for_key
     s = _STATE
@@ -1423,12 +1578,47 @@ def _check_compile_record(module_name: str, key: str, occurrence: int) -> None:
     reason = ""
     try:
         if s.proc_idx == 0:
-            payloads = collect_rank_records(
-                s._compile_client, prefix, s.n_proc, _timeout_ms(timeout_s),
-                what=f"every rank's record of the {module_name} compile request "
-                     f"(occurrence={occurrence} rank={s.proc_idx})")
-            records = [_decode_compile_record(payload, rank)
-                       for rank, payload in enumerate(payloads)]
+            skip_active = _peer_warm_skip_policy_active(s)
+            peer_anchors = sorted(r for r in _warm_publish_anchor_ranks(s) if r != 0)
+            if skip_active and peer_anchors:
+                anchor_recs: list[dict] = []
+                any_diverged = False
+                any_hit = False
+                for peer_rank in peer_anchors:
+                    peer_payload = wait_for_key(
+                        s._compile_client, f"{prefix}/rank/{peer_rank}", _timeout_ms(timeout_s),
+                        what=f"anchor rank {peer_rank}'s record of the {module_name} compile request "
+                             f"(occurrence={occurrence} rank={s.proc_idx})",
+                    )
+                    peer_rec = _decode_compile_record(peer_payload, peer_rank)
+                    anchor_recs.append(peer_rec)
+                    if peer_rec.get("key") != key or peer_rec.get("module") != module_name:
+                        any_diverged = True
+                        break
+                    if peer_rec.get("hit"):
+                        any_hit = True
+                if any_diverged or any_hit:
+                    # Either an anchor diverged (fail fast immediately) or at least
+                    # one anchor warm-hit the exact same (module, key) so non-anchor
+                    # peers may have skipped KV publish (warm_digest checks all ranks
+                    # at compile_receipt).
+                    records = anchor_recs
+                else:
+                    # Every anchor missed (true cold compile across the job): every
+                    # rank published its miss record, so verify all P ranks.
+                    payloads = collect_rank_records(
+                        s._compile_client, prefix, s.n_proc, _timeout_ms(timeout_s),
+                        what=f"every rank's record of the {module_name} compile request "
+                             f"(occurrence={occurrence} rank={s.proc_idx})")
+                    records = [_decode_compile_record(payload, rank)
+                               for rank, payload in enumerate(payloads)]
+            else:
+                payloads = collect_rank_records(
+                    s._compile_client, prefix, s.n_proc, _timeout_ms(timeout_s),
+                    what=f"every rank's record of the {module_name} compile request "
+                         f"(occurrence={occurrence} rank={s.proc_idx})")
+                records = [_decode_compile_record(payload, rank)
+                           for rank, payload in enumerate(payloads)]
         else:
             # An early peer may wait nearly a whole deadline for rank 0, so a
             # finite deadline is doubled with a handoff allowance.
@@ -1735,6 +1925,7 @@ def _install_compile_counter() -> None:
             if ahead is None:
                 occurrence = s._compile_sequence
                 s._compile_sequence += 1
+                s._inflight_occs.add(int(occurrence))
             else:
                 # A compile_ahead program, compiled by its helper or by its live
                 # call if that came first: either way the number reserved at
@@ -1755,11 +1946,19 @@ def _install_compile_counter() -> None:
         finally:
             _release_writer_lock(req)
             _publish_kv_cache_ready(req, succeeded)
+            if succeeded and not req.digest_recorded and req.cache_key is not None:
+                req.digest_recorded = True
+                _record_warm_hit_digest(
+                    s, req.occurrence, req.module_name, f"ck:{req.cache_key}")
             if (s.compile_agreement_enabled and not req.published
                     and req.cache_key is not None):
                 req.published = True
-                _enqueue_compile_record(
-                    req.module_name, f"ck:{req.cache_key}", req.occurrence)
+                if not _should_skip_peer_warm_publish(s):
+                    _enqueue_compile_record(
+                        req.module_name, f"ck:{req.cache_key}", req.occurrence)
+            if ahead is None:
+                with s._compile_event_lock:
+                    s._inflight_occs.discard(int(occurrence))
             local.current = None
         if ahead is not None:
             ahead.executable.set_result(executable)
@@ -1904,15 +2103,29 @@ def _compile_pool_workers() -> int:
         except Exception:                                  # noqa: BLE001
             cores = max(1, (os.cpu_count() or 2) // 2)
     s = _STATE
-    if (
+    is_shared_kv_active = (
         s.enabled
         and int(s.n_proc) > 1
-        and s.is_cache_writer
         and not s.node_local
         and s.compile_agreement_enabled
         and s._compile_client is not None
+    )
+    active_sharded_writers: tuple[int, ...] = ()
+    if (
+        is_shared_kv_active
+        and getattr(s, "sharded_ahead_writers", False)
+        and len(getattr(s, "node0_ranks", ())) > 1
     ):
-        return max(1, min(int(COMPILE_THREADS_SOLE_WRITER_MAX), max(1, int(cores) - 1)))
+        active_sharded_writers = tuple(s.node0_ranks)[:_resolve_sharded_ahead_writers_max()]
+    is_sharded_writer_rank = (
+        len(active_sharded_writers) > 1
+        and int(s.proc_idx) in active_sharded_writers
+    )
+    if is_shared_kv_active and (s.is_cache_writer or is_sharded_writer_rank):
+        base_cap = int(COMPILE_THREADS_SOLE_WRITER_MAX)
+        if is_sharded_writer_rank and int(s.n_proc) >= 256:
+            base_cap = min(base_cap, 2)
+        return max(1, min(base_cap, max(1, int(cores) - 1)))
     local_ranks = _local_ranks_for_compile_pool(cores)
     if _affinity_is_unbound_for_local_ranks(local_ranks):
         per_rank_cores = max(1, int(cores) // int(local_ranks))
@@ -1992,6 +2205,7 @@ def _compile_in_slot(lowered, entry, recorded_contexts: tuple = ()):
         with s._compile_event_lock:
             if s._ahead.get(id(entry.module)) is entry:
                 del s._ahead[id(entry.module)]
+            s._inflight_occs.discard(int(entry.slot))
         if not entry.executable.done():
             # Nobody claimed it: the lowering already held an executable (on
             # every rank alike), so no request was made and nobody waits.
@@ -2067,6 +2281,7 @@ def compile_ahead(program, *args) -> Future:
         # whether an earlier ahead compile of this module has finished.
         entry = _Ahead(module, s._compile_sequence)
         s._compile_sequence += 1
+        s._inflight_occs.add(int(entry.slot))
         if s._ahead.get(id(module)) is None:
             s._ahead[id(module)] = entry
     return _pool().submit(_compile_in_slot, lowered, entry, recorded_contexts)
@@ -2145,12 +2360,18 @@ def _check_cross_rank_hit_divergence(
     from ffi.common.broadcast import collect_rank_records, publish_rank_record
     s._receipt_seq += 1
     prefix = f"lorrax/compile_receipt/v1/{s._receipt_seq}"
+    with s._compile_event_lock:
+        active_occs = s._inflight_occs | s._pending_pub_occs
+        watermark = (min(active_occs) - 1) if active_occs else (int(s._compile_sequence) - 1)
+        warm_digest = _warm_digest_up_to(s, watermark)
     payload = json.dumps({
         "rank": s.proc_idx,
         "compiles": int(delta_compiles),
         "hits": int(delta_hits),
         "writer": int(bool(s.is_cache_writer)),
         "sharded_writes": int(delta_sharded_writes),
+        "watermark": int(watermark),
+        "warm_digest": warm_digest,
     }, sort_keys=True).encode("utf-8")
     try:
         publish_rank_record(s._compile_client, prefix, s.proc_idx, s.n_proc, payload)
@@ -2162,6 +2383,34 @@ def _check_cross_rank_hit_divergence(
         recs = [json.loads(r.decode("utf-8")) for r in raw]
     except Exception:                                      # noqa: BLE001
         return None
+    watermarks = [
+        int(r["watermark"]) for r in recs
+        if "watermark" in r and r["watermark"] is not None
+    ]
+    kv_delete = getattr(s._compile_client, "key_value_delete", None)
+    if callable(kv_delete):
+        try:
+            kv_delete(prefix)
+        except Exception:                                  # noqa: BLE001
+            pass
+        if len(watermarks) == len(recs) and watermarks:
+            safe_gc_occ = min(watermarks)
+            with s._compile_event_lock:
+                start_occ = int(s._last_gc_occ) + 1
+                if safe_gc_occ >= start_occ:
+                    s._last_gc_occ = safe_gc_occ
+                for done_occ in [o for o in s._warm_digest_entries if o <= safe_gc_occ]:
+                    s._warm_digest_entries.pop(done_occ, None)
+            if safe_gc_occ >= start_occ:
+                for occ in range(start_occ, safe_gc_occ + 1):
+                    try:
+                        kv_delete(_compile_event_prefix(occ))
+                    except Exception:                      # noqa: BLE001
+                        pass
+                    try:
+                        kv_delete(f"lorrax/compile_cache/written/v1/{occ}")
+                    except Exception:                      # noqa: BLE001
+                        pass
     hits_list = [int(r["hits"]) for r in recs]
     comp_list = [int(r["compiles"]) for r in recs]
     totals = [h + c for h, c in zip(hits_list, comp_list)]
@@ -2171,15 +2420,27 @@ def _check_cross_rank_hit_divergence(
         int(r["hits"]) + int(r.get("sharded_writes", 0))
         for r in recs if not r.get("writer")
     ]
+    warm_digests = [
+        r["warm_digest"] for r in recs
+        if "warm_digest" in r and r["warm_digest"] is not None
+    ]
+    # Compare rolling warm digests only when all ranks share the exact same
+    # occurrence watermark (zero false positives when compile_ahead threads are
+    # still in flight on some ranks at compile_receipt()).
+    same_watermark = (len(watermarks) == len(recs) and len(set(watermarks)) == 1)
+    digest_divergence = (
+        same_watermark and len(warm_digests) == len(recs) and len(set(warm_digests)) > 1
+    )
     # Cross-node writer skew (different nodes' cache writers saw different hit counts)
-    # or broken peer cache visibility (followers missed what a writer hit).  Do NOT
-    # warn when intra-node followers legitimately hit entries their local writer just wrote,
-    # or when a Node-0 rank compiled an entry as the elected sharded ahead writer.
+    # or broken peer cache visibility (followers missed what a writer hit) or rolling
+    # warm-hit digest divergence across ranks.  Do NOT warn when intra-node followers
+    # legitimately hit entries their local writer just wrote, or when a Node-0 rank
+    # compiled an entry as the elected sharded ahead writer.
     writer_skew = len(set(writer_hits)) > 1
     follower_underhit = bool(
         writer_hits and follower_eff_hits and min(follower_eff_hits) < max(writer_hits)
     )
-    if not (request_divergence or writer_skew or follower_underhit):
+    if not (request_divergence or writer_skew or follower_underhit or digest_divergence):
         return None
     n_writers = sum(int(r.get("writer", 0)) for r in recs)
     event = {
@@ -2188,13 +2449,15 @@ def _check_cross_rank_hit_divergence(
         "compiles_min": min(comp_list), "compiles_max": max(comp_list),
         "node_local": bool(s.node_local),
         "writers": n_writers, "n_proc": int(s.n_proc),
+        "warm_digest_mismatch": bool(digest_divergence),
     }
     s.hit_divergence_events.append(event)
+    digest_note = ", warm_digest_mismatch=True" if digest_divergence else ""
     (emit or _say)(
         f"WARNING cross-rank cache hit divergence in {label}: "
         f"hits min={event['hits_min']} max={event['hits_max']}, "
         f"real compiles min={event['compiles_min']} max={event['compiles_max']} "
-        f"(node_local={s.node_local}, writers={n_writers}/{s.n_proc}).")
+        f"(node_local={s.node_local}, writers={n_writers}/{s.n_proc}{digest_note}).")
     return event
 
 
@@ -2293,7 +2556,8 @@ def compile_cache_stats() -> dict:
             "write_scope": (
                 "node-local; one elected writer per node-local cache directory"
                 if s.node_local else (
-                    f"shared; round-robin compile_ahead across {len(s.node0_ranks)} Node-0 ranks"
+                    f"shared; round-robin compile_ahead across "
+                    f"{min(len(s.node0_ranks), _resolve_sharded_ahead_writers_max())} Node-0 ranks"
                     if s.sharded_ahead_writers else
                     "process-local; JAX writes on process 0 only"
                 )

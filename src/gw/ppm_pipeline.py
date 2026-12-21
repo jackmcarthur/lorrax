@@ -177,17 +177,17 @@ def _maybe_release_v_after_fit() -> None:
         _V_RELEASE_HANDLERS[-1]()
 
 
-def release_cusolvermp_workspace(mesh_xy) -> None:
-    """Release cached cuSOLVERMp device workspaces between Screening and Sigma."""
+def release_la_workspace(mesh_xy) -> None:
+    """Release cached vendor distributed-LA device workspaces between Screening and Sigma."""
     try:
-        from distrib_la import backend_module, mesh_platform
-        if mesh_platform(mesh_xy) != "CUDA":
-            return
-        fn = getattr(backend_module("cusolvermp"), "release_cusolvermp_workspace", None)
-        if fn is not None:
-            fn()
+        from distrib_la import release_workspace
+        release_workspace(mesh_xy)
     except Exception as exc:                                   # noqa: BLE001
-        log.debug("cusolvermp workspace release skipped: %s", exc)
+        log.debug("distributed LA workspace release skipped: %s", exc)
+
+
+#: Legacy alias preserved for external callers/tests.
+release_cusolvermp_workspace = release_la_workspace
 
 
 def publish_window_hf_reference(kin_ion, sigma_result, static_head, meta, band_slices):

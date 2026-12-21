@@ -475,14 +475,18 @@ class LocalFourierPlan:
         # lowering-time choice; a present leg's handler must be loaded before lowering.
         # Only a leg present in this process (the mesh's, else any of its devices) is a branch:
         # the lowered program of a CUDA process is the one it was before the ROCM row existed.
-        from ffi.fft import FOURIER_PLAN_TARGETS, _require_target, fourier_plan_build_attrs
+        from ffi.fft import (
+            FOURIER_PLAN_TARGETS,
+            _require_target,
+            fourier_plan_build_attrs,
+            fourier_plan_supports_fused_pair,
+        )
         self._n_gemm, self._build = len(gemm), {}
         for leg_key, target in FOURIER_PLAN_TARGETS.items():
             if _leg_present(leg_key, mesh):
                 _require_target(target, leg_key)
-                # CUDA: a fused pair is possible with two GEMM axes; its wheel is checked here.
                 self._build[leg_key] = fourier_plan_build_attrs(leg_key, n_gemm=len(gemm))
-                if leg_key == "CUDA" and len(gemm) >= 2 and self._build[leg_key].get("mathdx_root"):
+                if len(gemm) >= 2 and fourier_plan_supports_fused_pair(leg_key, self._build[leg_key]):
                     self._prewarm_fourier_pair(mesh)
         fft_stages = self.stages
         self.stages = ([(ax, "gemm", A.shape[1], A.shape[0]) for _, ax, A in pre]
@@ -644,7 +648,11 @@ class LocalFourierPlan:
         the same stages row-major (GEMMs by the vendor BLAS with the matrix broadcast, the FFT
         group by the vendor FFT; on CUDA the two trailing axes' GEMMs, back to back, as one
         cuBLASDx plane kernel when a block fits it on the device)."""
-        from ffi.fft import fourier_plan_build_attrs, fourier_plan_ffi
+        from ffi.fft import (
+            fourier_plan_build_attrs,
+            fourier_plan_ffi,
+            fourier_plan_pre_phase_before_gemm,
+        )
         nd = x.ndim
         phys = sorted(a % nd for a in self.axes)
         trailing = list(range(nd - len(phys), nd))
@@ -658,9 +666,7 @@ class LocalFourierPlan:
                 order.append(pos[ax])
             elif kind in ("fft", "fft_staged"):
                 order.append(-1)
-        # ROCm keeps its workspace query independent of runtime Bloch phases; when the plan
-        # starts with a GEMM stage, fold pre-phase on the input before invoking the custom call.
-        if leg == "ROCM" and pre_kvecs is not None and order and order[0] >= 0:
+        if fourier_plan_pre_phase_before_gemm(leg) and pre_kvecs is not None and order and order[0] >= 0:
             x = self._apply_separable_phase(x, pre_kvecs, phase_sign=pre_phase_sign, is_output=False)
             pre_kvecs = None
         if phys != trailing:

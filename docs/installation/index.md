@@ -16,15 +16,19 @@ A LORRAX process needs three things.
    kernels are compiled from at run time ([k-convolution](../architecture/kconv.md)).
 2. **The native FFI pair (from three legs: CUDA, ROCm, CPU)**:
    `liblorrax_ffi_host.so` (the CPU/host leg: ScaLAPACK, CBLAS, an FFTW3-ABI
-   FFT, and parallel HDF5) paired on GPU runs with either `liblorrax_ffi.so`
-   (the CUDA leg: cuSOLVERMp, cuBLASMp, cuBLAS, cuFFT, the NVRTC-built mathdx
-   k-convolution and Fourier-plan kernels, and parallel HDF5) or
-   `liblorrax_ffi_rocm.so` (the ROCm leg: hipFFT, rocBLAS, rocSOLVER, ELPA,
-   hipRTC k-convolution, and parallel HDF5). The host/device pair is required
-   at every process count, P = 1 included, because there is
-   no pure-JAX implementation of the k-convolution, the distributed linear
-   algebra or the slab I/O to fall back to
-   ([decisions](../architecture/decisions.md)). How the pair is built,
+   FFT, OpenMP `lg_project`, and parallel HDF5) paired on GPU runs with either
+   `liblorrax_ffi.so` (the CUDA leg: cuSOLVERMp, cuBLASMp, cuBLAS, cuFFT, the
+   NVRTC-built mathdx k-convolution and Fourier-plan kernels, `lg_project`, and
+   parallel HDF5) or `liblorrax_ffi_rocm.so` (the ROCm leg: hipFFT, rocBLAS,
+   rocSOLVER, optional ELPA, hipRTC k-convolution, `lg_project`, and parallel
+   HDF5). The host/device pair is required at every process count, P = 1
+   included, because there is no pure-JAX implementation of the k-convolution,
+   the distributed linear algebra or the slab I/O to fall back to
+   ([decisions](../architecture/decisions.md)). For single-node `P = 1`
+   workstations without MPI or parallel HDF5, build either leg with
+   `scripts/build_ffi.sh --leg <host|cuda|rocm> --mpi off`
+   (`-DLORRAX_FFI_MPI=OFF`). Generic ROCm machines without ELPA can pass
+   `--elpa off` (`-DLORRAX_ROCM_HAVE_ELPA=OFF`). How the pair is built,
    verified and sealed is [Building the FFI libraries](ffi-build.md); the
    design of the layer is [the FFI layer](../architecture/ffi_layout.md).
 3. **A job launch placing one MPI rank on each device** (on Perlmutter,
@@ -88,10 +92,10 @@ handler ABI and its dependency closure are checked separately when it loads
 | platform | default route | page |
 |---|---|---|
 | NERSC Perlmutter (A100, CUDA 13, JAX 0.12.0.1) | shared runtime-image module (`module load lorrax`) or self-install (`install_deps.sh`, `source $SCRATCH/lorrax/lorrax-env.sh`), launched directly with `srun -N 1 -n 4 --gpus-per-node=4 lorrax gw`; a development clone builds its own FFI pair | [Perlmutter](perlmutter.md) |
-| OLCF Frontier (MI250X, ROCm, JAX 0.9.1) | validated ROCm venv + bare-metal host/ROCm FFI pair (`source config/frontier/gpu_env.sh`, `srun -N 1 -n 4 -c 7 --threads-per-core=1 --gpus-per-task=1 lorrax gw`) | [Frontier](frontier.md) |
+| OLCF Frontier (MI250X, ROCm, JAX 0.9.1) | `bash config/frontier/setup_venv.sh` + bare-metal host/ROCm FFI pair (`source config/frontier/gpu_env.sh`, `srun -N 1 -n 4 -c 7 --threads-per-core=1 --gpus-per-task=1 lorrax gw`) | [Frontier](frontier.md) |
 | TACC Frontera (CPU) | a clone with the host leg from `config/frontera/build_ffi_host.sh`, run inside the site's apptainer image | [Frontera](../environment/machines/frontera.md), `config/frontera/README.md` |
-| a workstation, laptop or rented GPU box (one node, NVIDIA driver) | a clone built with `config/local/`: CUDA 13 from pip wheels, parallel HDF5 built once, both legs built by its scripts (`lorrax gw`, or `bash config/local/launch.sh -n 4 lorrax gw` for multi-GPU) | `config/local/README.md` |
-| any other machine | a clone: `uv sync` with the platform's JAX extra, both legs built and sealed from the stage scripts | [Building the FFI libraries](ffi-build.md) |
+| a workstation, laptop or rented GPU box (one node, NVIDIA driver) | a clone built with `config/local/` (canonical `src/ffi/cpp/build/` & `build_host/`; supports `--mpi off` for 30 s `P = 1` setup) or `scripts/build_ffi.sh --leg cuda\|host [--mpi off]` | `config/local/README.md` |
+| any other machine (CUDA, ROCm, or CPU) | a clone: `uv sync` with the platform's JAX extra, then `scripts/build_ffi.sh --leg host\|cuda\|rocm [--mpi on\|off] [--elpa on\|off]` | [Building the FFI libraries](ffi-build.md) |
 
 A site with a tuned stack keeps its recipes in one `config/<machine>/`
 directory (`config/perlmutter/`, `config/frontera/`); `config/README.md`

@@ -1996,7 +1996,7 @@ def compute_sigma_c_mpa_omega_grid(
                             _SLAB_LOCAL_ACC_MAX_BYTES,
                             _device_window_runner,
                         )
-                        from lxkit import device_vendor
+                        from lxkit import device_vendor, leg_for_vendor
 
                         if request is None and (grid_ry is None or not np.asarray(grid_ry).size):
                             return
@@ -2006,9 +2006,9 @@ def compute_sigma_c_mpa_omega_grid(
                             scalar_subtile=True, tau_capacity=geometry.get("sc_tau_capacity"))
                         if spec.tau_capacity <= 0:
                             return
-                        vendor = device_vendor(mesh_xy.devices.flat[0])
-                        is_gpu = vendor in ("cuda", "rocm")
-                        is_cuda = vendor == "cuda"
+                        leg_a = leg_for_vendor(device_vendor(mesh_xy.devices.flat[0]))
+                        is_gpu = bool(leg_a is not None and leg_a.accelerator)
+                        overlap_capable = bool(leg_a is not None and leg_a.supports_async_collectives)
                         _ranks_a = max(1, int(mesh_xy.size))
                         _px_a = max(1, int(mesh_xy.shape["x"]))
                         _py_a = max(1, int(mesh_xy.shape["y"]))
@@ -2248,7 +2248,7 @@ def compute_sigma_c_mpa_omega_grid(
                                 col_spec=col_spec_abs)
                             run = _device_window_runner(
                                 k_fn, out_sh, None, spec.reduce_fn,
-                                bool(syn_tau.overlap) and is_cuda, spec.omega_axis,
+                                bool(syn_tau.overlap) and overlap_capable, spec.omega_axis,
                                 spec.deferred_reduce,
                                 lhs=bool(getattr(k_fn, "_uses_face_summa", False)),
                                 defer_slab_finish=amortized)

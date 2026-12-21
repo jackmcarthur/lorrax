@@ -121,7 +121,8 @@ from lxkit import ordered_psum, ordered_psum_scatter
 
 from common.collectives import gather_to_host
 from common.contract_bands import reduce_scatter_to_band_block
-from common.fft_helpers import (kconv_backend, klead_outer_decode_refusal, klead_outer_refusal,
+from common.fft_helpers import (kconv_backend, kconv_outer_dial_key,
+                                klead_outer_decode_refusal, klead_outer_refusal,
                                 make_local_kconv_klead, make_local_kconv_klead_outer,
                                 make_local_kconv_klead_outer_decode)
 from common.gpu_utils import device_budget_bytes
@@ -506,18 +507,11 @@ def _make_outer_router(mesh_xy, kgrid):
     Decided at trace time and announced once per (route, K); K is the leg rank the call
     will pass (min(n_c, n_v), doubled for the fused coupling pair).
     """
-    from ffi.gate import announce_once, mesh_ffi_platform
+    from ffi.gate import announce_once
     built = {}
 
     def route(rank):
-        # The plan/XLA compositions materialize T and U; only native outer
-        # handlers can use the no-T/no-U memory plan.  ROCm's handler has its
-        # own capability check even though its router backend is named XLA.
-        backend = kconv_backend(mesh_xy, kgrid)
-        materialized = (backend == "plan" or
-                        (backend == "xla" and mesh_ffi_platform(mesh_xy) != "ROCM"))
-        why = (f"the {backend} backend materializes T and U" if materialized else
-               klead_outer_refusal(mesh_xy, kgrid))
+        why = klead_outer_refusal(mesh_xy, kgrid)
         announce_once(("bse", "w_term_route", rank, why is None),
                       "[bse] W term: " + ("outer-product load (T never stored)" if why is None
                                           else "XLA encode + k-conv: " + why)
@@ -532,7 +526,6 @@ def _make_outer_router(mesh_xy, kgrid):
 
 def _w_route_tag(mesh_xy: Mesh, kgrid, n_c: int | None = None) -> tuple:
     """Hashable cache tag capturing active k-conv backend, native-outer, and outer-decode routes."""
-    import os
     from ffi.gate import mesh_ffi_platform
     kg = tuple(int(v) for v in kgrid)
     backend = kconv_backend(mesh_xy, kg)
@@ -540,7 +533,7 @@ def _w_route_tag(mesh_xy: Mesh, kgrid, n_c: int | None = None) -> tuple:
     outer_refusal = klead_outer_refusal(mesh_xy, kg)
     nc_probe = 1 if n_c is None else int(n_c)
     decode_refusal = klead_outer_decode_refusal(mesh_xy, kg, nc_probe)
-    kdft_outer = os.environ.get("LORRAX_KDFT_OUTER", "measured").strip().lower() or "measured"
+    kdft_outer = kconv_outer_dial_key()
     return (backend, plat, outer_refusal, decode_refusal, kdft_outer)
 
 

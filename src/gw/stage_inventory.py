@@ -47,14 +47,20 @@ OPTIN_SMEM = 166912
 #: host share is 0.8 of a Perlmutter GPU node's 256 GB over its 4 ranks, while ROCm/Frontier
 #: uses 0.8 of a 512 GiB node over its 8 GCDs (~54.98 GB/rank).
 HOST_BASE, HOST_SHARE = 2.0e9, 0.8 * 256e9 / 4
+ROCM_HOST_BASE = 7.0e9
 ROCM_HOST_SHARE = 0.8 * 512.0 * (1024.0 ** 3) / 8.0
+
+
+def host_base_for_platform(platform: str = "CUDA") -> float:
+    """Default per-rank host runtime overhead for ``platform`` (Frontier ROCm vs Perlmutter CUDA)."""
+    from runtime.xla_memory import reference_site_memory
+    return float(reference_site_memory(platform or "CUDA")["host_base"])
 
 
 def host_share_for_platform(platform: str = "CUDA") -> float:
     """Default per-rank host RAM share for ``platform`` (Frontier 8-GCD vs Perlmutter 4-GPU)."""
-    if str(platform or "CUDA").strip().upper() == "ROCM":
-        return float(ROCM_HOST_SHARE)
-    return float(HOST_SHARE)
+    from runtime.xla_memory import reference_site_memory
+    return float(reference_site_memory(platform or "CUDA")["host_share"])
 
 
 def default_budget_for_platform(
@@ -62,20 +68,18 @@ def default_budget_for_platform(
 ) -> float:
     """Default per-rank device planning budget for ``platform`` and ``ranks``."""
     from lxkit import leg_for_platform
-    plat_u = str(platform or "CUDA").strip().upper()
+    from runtime.xla_memory import reference_site_memory
+    plat = platform or "CUDA"
+    leg = leg_for_platform(plat)
+    site = reference_site_memory(plat)
     layout = str(linalg or "auto").strip().lower()
-    if plat_u == "ROCM":
-        base = float(ROCM_BUDGET)
-        leg_key = "ROCM"
+    if layout == "distributed":
+        base = float(site["budget_distributed"])
         peer_linalg = "distributed"
     else:
-        base = float(BUDGET["distributed"] if layout == "distributed" else BUDGET["local"])
-        leg_key = "CUDA" if plat_u == "CUDA" else ("cpu" if plat_u == "CPU" else plat_u)
-        peer_linalg = "distributed" if layout == "distributed" else "local"
-    if ranks is None or int(ranks) <= 4 or plat_u == "CPU":
-        return base
-    leg = leg_for_platform(leg_key)
-    if not getattr(leg, "accelerator", False):
+        base = float(site["budget_local"])
+        peer_linalg = "distributed" if site["budget_local"] == site["budget_distributed"] else "local"
+    if ranks is None or int(ranks) <= 4 or not leg.accelerator:
         return base
     peer_out = float(memory._peer_outside_bytes(leg, peer_linalg, ranks=int(ranks)))
     reserve = float(getattr(leg, "memory_reserve", 0.0) or 0.0)
@@ -149,12 +153,7 @@ def _platform_contexts(
 ) -> tuple[float, float]:
     """``(distributed_context, second_context)`` bytes per rank for ``platform`` and ``ranks``."""
     from lxkit import leg_for_platform
-    key = str(platform or "CUDA").strip()
-    if key.upper() in ("CUDA", "ROCM"):
-        key = key.upper()
-    elif key.lower() == "cpu":
-        key = "cpu"
-    leg = leg_for_platform(key)
+    leg = leg_for_platform(platform or "CUDA")
     if not getattr(leg, "accelerator", False):
         return 0.0, 0.0
     ctx1 = float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0)
@@ -198,7 +197,8 @@ def effective_linalg_resident_peak(
     psi_dev = max(0.0, float(psi_dev_bytes))
     faces = max(0.0, float(faces_bytes))
     ctx = max(0.0, float(ctx_bytes))
-    dist_mult = (3.0 if nq > 1 else 4.0) if is_cuda else (5.0 if nq > 1 else 6.0)
+    from distrib_la import distributed_tile_multiplier
+    dist_mult = distributed_tile_multiplier(bool(is_cuda), "eigh", n_q=nq)
     dist_peak = psi_dev + faces + qm + dist_mult * m + ctx
     if linalg is None:
         linalg_mode = "distributed" if (memory.force_distributed_la() and p > 1) else "auto"
@@ -280,19 +280,13 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
     ``axis`` where banks and consumer fit the room beside V(q) (or just faces when ``v_on_host``),
     else ``face``, which borrows canonical ``psi_nmu`` directly (``face_raw_b=True``, zero full-F
     copy)."""
-    from ffi.fft import (
-        chi_unfold_scratch_bytes,
-        kdft_kbox_chi_refusal,
-        kdft_kbox_chi_scratch_bytes,
-        kdft_refusal,
-    )
+    from ffi.fft import chi_kconv_scratch_bytes
     from gw.subtile_stream import select_finest_subtile_grid, select_subtile_2d_grid
     from runtime.tiles import TILE_BYTES
     u = _units(d, P, mesh_shape=mesh_shape)
     px, py = _mesh_shape(P, mesh_shape)
     lim = default_budget_for_platform(platform, "local", ranks=P) if budget is None else float(budget)
     tile = float(TILE_BYTES) if tile_bytes is None else float(tile_bytes)
-    plat_u = str(platform or "CUDA").strip().upper()
     mu, nb = u["mu"], u["nb"]
     mu_loc = max(1, mu // px)
     nu = max(1, mu // py)
@@ -313,20 +307,10 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
     def _chi0_scratch_for(r_rows: int, s_nu: int) -> float:
         pairs = max(1, int(r_rows) * int(s_nu))
         tile_b = int(C16 * d.n_parent * d.ns * d.ns * pairs)
-        if plat_u == "CUDA":
-            return float(chi_unfold_scratch_bytes(
-                d.kgrid, d.ns, tile_b, optin=OPTIN_SMEM,
-                pairs=pairs, n_parent=int(d.n_parent), q_store=q_store_b,
-            ))
-        if plat_u == "ROCM":
-            if kdft_kbox_chi_refusal(d.kgrid, d.ns) == "":
-                return float(kdft_kbox_chi_scratch_bytes(d.kgrid, d.ns, tile_b))
-            if kdft_refusal(d.kgrid) != "":
-                return float(chi_unfold_scratch_bytes(
-                    d.kgrid, d.ns, tile_b, optin=0,
-                    pairs=pairs, n_parent=int(d.n_parent), q_store=False,
-                ))
-        return 0.0
+        return float(chi_kconv_scratch_bytes(
+            d.kgrid, d.ns, tile_b, platform=(platform or "CUDA"), optin=OPTIN_SMEM,
+            pairs=pairs, n_parent=int(d.n_parent), q_store=q_store_b,
+        ))
 
     residents = u["F"] if v_on_host else (u["QM"] + u["F"])
     banks = (px + py) * u["F1"]
@@ -375,7 +359,8 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
                     banks=banks, acc0=acc_1x1, d2h_strip=d2h_1x1, window=window, scratch=scr_1x1,
                     source=f"axis banks (px+py) F1 + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
                            "row window")
-    is_cpu = (plat_u == "CPU")
+    from lxkit import leg_for_platform
+    is_cpu = not bool(leg_for_platform(platform or "CUDA").accelerator)
     if not is_cpu:
         # Wave 27C/27D: 2D (mu_b, nu_c) sub-tile "axis" shrinks psi banks by (1/N_mu, 1/N_nu);
         # when v_on_host=True, acc0 also streams directly into QHostSpill (shrinking acc0 by
@@ -460,12 +445,14 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
     floor).
     """
     from common.collectives import tier_pin_policy
+    from distrib_la import supports_donated_distributed_la
     from gw.gflat_memory_model import should_promote_host_to_host_passes
+    from lxkit import leg_for_platform
 
     u = _units(d, P, mesh_shape=mesh_shape)
-    plat_u = str(platform or "CUDA").strip().upper()
-    is_cpu = plat_u == "CPU"
-    is_cuda = plat_u == "CUDA"
+    leg = leg_for_platform(platform or "CUDA")
+    is_cpu = not bool(leg.accelerator)
+    has_donated = supports_donated_distributed_la(leg, "eigh")
     tier_pin = tier_pin_policy()
     fft_ok = bool(d.fft and len(d.fft) == 3 and all(int(x) > 1 for x in d.fft))
     if fft_ok:
@@ -482,8 +469,8 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
             )
             if ctx1_pending is None:
                 ctx1_eff = (
-                    0.0 if (P <= 1 or plat_u in ("ROCM", "CPU"))
-                    else _platform_contexts(plat_u, ranks=P)[0]
+                    0.0 if (P <= 1 or not has_donated)
+                    else _platform_contexts(platform, ranks=P)[0]
                 )
             else:
                 ctx1_eff = float(ctx1_pending)
@@ -493,7 +480,7 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
                 z,
                 n_q_selected=d.nq,
                 is_cpu=is_cpu,
-                is_cuda=is_cuda,
+                is_cuda=has_donated,
                 psi_face_bytes=u["F"],
                 m_bytes=u["M"],
                 budget_bytes=lim_z,
@@ -544,23 +531,19 @@ def _sigma_platform_spec(d: Deck, P: int, *, static: bool, platform: str = "CUDA
                          nb_override: int | None = None):
     """Shared analytical Sigma sizes, orbit cuts, and kconv scratch builder for ``d`` at ``P``."""
     from ffi.fft import (
-        kdft_kbox_m7_scratch_bytes,
-        kdft_kbox_refusal,
-        kdft_kbox_wparent_refusal,
-        kdft_kbox_wparent_scratch_bytes,
-        kdft_refusal,
-        klead_unfold_scratch_bytes,
+        has_fused_w_parent,
+        sigma_kconv_scratch_bytes,
+        sigma_kconv_stores_rows_in_kernel,
     )
+    from lxkit import leg_for_platform
     px, py = _mesh_shape(P, mesh_shape)
     u = _units(d, P, mesh_shape=mesh_shape)
-    plat_u = str(platform or "CUDA").strip().upper()
-    is_cuda = (plat_u == "CUDA")
-    rocm_wparent_ok = (plat_u == "ROCM") and (kdft_kbox_wparent_refusal(d.kgrid, d.ns, 1, 1) == "")
-    fused_w = is_cuda or rocm_wparent_ok
-    rocm_kbox_ok = (plat_u == "ROCM") and (kdft_kbox_refusal(d.kgrid, d.ns) == "")
-    stores_rows_in_kernel = is_cuda or (rocm_kbox_ok and not rocm_wparent_ok)
-    rocm_hipfft_fallback = (
-        (plat_u == "ROCM") and (not rocm_kbox_ok) and (kdft_refusal(d.kgrid) != "")
+    plat_in = platform or "CUDA"
+    leg = leg_for_platform(plat_in)
+    plat_u = leg.key.upper()
+    fused_w = has_fused_w_parent(None, d.kgrid, d.ns, platform=plat_in)
+    stores_rows_in_kernel = sigma_kconv_stores_rows_in_kernel(
+        d.kgrid, d.ns, platform=plat_in, fused_w=fused_w,
     )
     face_div = math.lcm(px, py)
     nb_qp_pad = _pad(max(1, d.nb_qp), face_div)
@@ -577,19 +560,10 @@ def _sigma_platform_spec(d: Deck, P: int, *, static: bool, platform: str = "CUDA
     cuts_fn = lambda: range(g, mu_loc, g)
 
     def scratch_for(nu_val: int):
-        if is_cuda:
-            return lambda rows: klead_unfold_scratch_bytes(
-                d.kgrid, d.ns, int(rows) * int(nu_val), optin=OPTIN_SMEM, fused_w=True)
-        if rocm_wparent_ok:
-            return lambda rows: kdft_kbox_wparent_scratch_bytes(
-                d.kgrid, d.ns, int(rows) * int(nu_val))
-        if rocm_kbox_ok:
-            return lambda rows: kdft_kbox_m7_scratch_bytes(
-                d.kgrid, d.ns, int(rows) * int(nu_val))
-        if rocm_hipfft_fallback:
-            return lambda rows: klead_unfold_scratch_bytes(
-                d.kgrid, d.ns, int(rows) * int(nu_val), optin=0, fused_w=False)
-        return lambda _rows: 0
+        return lambda rows: sigma_kconv_scratch_bytes(
+            d.kgrid, d.ns, int(rows) * int(nu_val),
+            platform=plat_in, optin=OPTIN_SMEM, fused_w=fused_w,
+        )
 
     return plat_u, u, sizes, fused_w, stores_rows_in_kernel, cuts_fn, scratch_for
 
@@ -599,13 +573,14 @@ def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
                mesh_shape: tuple[int, int] | None = None) -> float:
     """The Σ node's new bytes (``ppm_tau_kernel.sigma_pass_bytes``), every local row a cut."""
     from gw.ppm_tau_kernel import sigma_pass_bytes, sigma_row_plan
+    from lxkit import leg_for_platform
     plat_u, u, sizes, fused_w, stores_rows_in_kernel, cuts_fn, scratch_for = _sigma_platform_spec(
         d, P, static=static, platform=platform, mesh_shape=mesh_shape)
     R, windows = sigma_row_plan(**sizes, cuts=cuts_fn, fused_w=fused_w)
     price = sigma_pass_bytes(
         **sizes, R=R, passes=len(windows), sum_layout=sum_layout,
         stores_rows_in_kernel=stores_rows_in_kernel, fused_w=fused_w,
-        conj_on_load=(plat_u in ("CUDA", "ROCM")),
+        conj_on_load=bool(leg_for_platform(plat_u).accelerator),
         scratch=scratch_for(u["mu"] // sizes["py"]))
     return price["new"]
 
@@ -661,10 +636,11 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
     """The charge μ-batch fit's :class:`gw.gflat_memory_model.MuBatchPlan`, C on the face."""
     from types import SimpleNamespace
     from gw.gflat_memory_model import plan_zeta_route_g
+    from lxkit import leg_for_platform
     u = _units(d, P, mesh_shape=mesh_shape)
     lim = default_budget_for_platform(platform, "local", ranks=P) if budget is None else float(budget)
-    plat_u = str(platform or "CUDA").strip().upper()
-    is_cpu = plat_u == "CPU"
+    leg = leg_for_platform(platform or "CUDA")
+    is_cpu = not bool(leg.accelerator)
     meta = SimpleNamespace(nk_tot=d.nk, nspinor=d.ns, n_rmu_padded=u["mu"], n_rmu=u["mu"],
                            fft_grid=tuple(d.fft))
     r = (3.0 * d.ng / (4.0 * math.pi)) ** (1.0 / 3.0)
@@ -687,7 +663,7 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
                               budget_gb=lim / GB, psi_face_bytes=u["F"],
                               n_parent=d.n_parent, factor_on_face=True,
                               host_budget_bytes=hb,
-                              backend=("cpu" if is_cpu else plat_u.lower()),
+                              backend=("cpu" if is_cpu else leg.key.lower()),
                               force_source=force_source)
     return z
 

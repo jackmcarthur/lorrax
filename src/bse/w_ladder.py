@@ -3108,14 +3108,9 @@ def dyson_close_q(
     per_rank_mats = (nz + p_tot - 1) // p_tot
     reshard_est = per_rank_mats * 5 * int(T_q.dtype.itemsize) * n * n
     lu_route = "batch_reshard" if (nz > 1 and reshard_est <= max(1, int(available) // 3)) else "auto"
-    try:
-        linear = plan("solve_lu", mesh, backend="distributed", n=n,
-                      batched_route=lu_route, budget_bytes=available)
-    except RuntimeError:
-        if mesh_platform(mesh) != "cpu":
-            raise
-        linear = plan("solve_lu", mesh, backend="native2d", n=n,
-                      batched_route=lu_route, budget_bytes=available)
+    linear = plan("solve_lu", mesh, backend="distributed", n=n,
+                  batched_route=lu_route, budget_bytes=available,
+                  cpu_absent_fallback=True)
 
     if with_slope:
         mask_host = (np.zeros((nz,), dtype=bool) if v_dT_mask is None
@@ -3131,10 +3126,8 @@ def dyson_close_q(
         call = _dyson_close_q_program(mesh, linear, n, with_slope=with_slope,
                                       matmul_budget=int(available))
         executable = call.lower(*operands).compile()
-        extra = 0
-        if mesh_platform(mesh) == "CUDA" and lu_route != "batch_reshard":
-            extra = (local_lu_workspace(mesh, n, T_q.dtype) if linear.backend == "one_device"
-                     else lu_workspace_query(mesh, n, n, T_q.dtype, 0, linear.budget_bytes))
+        extra = (0 if lu_route == "batch_reshard"
+                 else linear.external_lu_workspace(n, T_q.dtype, nrhs=n, cap=0))
         price = compiled_price(compiled=executable, extra=extra,
             ranks=int(mesh.size), face=True, source="BSE batched ring-lift close",
             contexts=False)
@@ -3150,17 +3143,13 @@ def dyson_close_q(
 
 def _dyson_close_local_floor_bytes(mesh, n: int, dtype, *, slope_mode: str) -> int:
     """Zero-compile analytic lower bound on ``one_device`` ``dyson_close_tile`` bytes per rank."""
-    from distrib_la import local_lu_workspace, mesh_platform
+    from distrib_la import local_lu_workspace
     ranks = max(1, int(mesh.size))
     item = int(np.dtype(dtype).itemsize)
     face_b = (int(n) * int(n) * item) // ranks
     n_out = 1 if slope_mode == "none" else 2
-    cuda_lu_ws = (
-        int(local_lu_workspace(mesh, int(n), dtype))
-        if mesh_platform(mesh) == "CUDA"
-        else 0
-    )
-    return n_out * face_b + 2 * int(n) * int(n) * item + cuda_lu_ws
+    local_lu_ws = int(local_lu_workspace(mesh, int(n), dtype))
+    return n_out * face_b + 2 * int(n) * int(n) * item + local_lu_ws
 
 
 def dyson_close_tile(
@@ -3183,9 +3172,8 @@ def dyson_close_tile(
     from dataclasses import replace
     from common.collectives import single_device_mesh
     from common.gpu_utils import device_budget_bytes
-    from distrib_la import (plan, lu_workspace_query,
-                            room_or_exhausted, local_lu_workspace,
-                            mesh_platform, resolve_backend, provider_contexts)
+    from distrib_la import (plan, room_or_exhausted,
+                            resolve_backend, provider_contexts)
     from lxkit import memory
     from runtime.aot_memory import compiled_price
 
@@ -3206,14 +3194,9 @@ def dyson_close_tile(
     room = int(room_bytes) if room_bytes is not None else memory.room(bucketed=False)
     available = room_or_exhausted(room, stage="BSE ring-lift close",
                                  priced_bytes=max(0, budget-room), available_bytes=budget)
-    try:
-        linear = plan("solve_lu", mesh, backend="distributed", n=n,
-                      batched_route="auto", budget_bytes=available)
-    except RuntimeError:
-        if mesh_platform(mesh) != "cpu":
-            raise
-        linear = plan("solve_lu", mesh, backend="native2d", n=n,
-                      batched_route="auto", budget_bytes=available)
+    linear = plan("solve_lu", mesh, backend="distributed", n=n,
+                  batched_route="auto", budget_bytes=available,
+                  cpu_absent_fallback=True)
     operands = (T, V_q0) if slope_arg is None else (T, V_q0, slope_arg)
     abstract = jax.ShapeDtypeStruct((1, n, n), T.dtype)
     held = {}
@@ -3224,10 +3207,7 @@ def dyson_close_tile(
         if key not in _DYSON_CACHE:
             call = _dyson_close_program(mesh, linear, n, slope_mode=slope_mode)
             executable = call.lower(*operands).compile()
-            extra = 0
-            if mesh_platform(mesh) == "CUDA":
-                extra = (local_lu_workspace(mesh, n, T.dtype) if linear.backend == "one_device"
-                         else lu_workspace_query(mesh, n, n, T.dtype, 0, linear.budget_bytes))
+            extra = linear.external_lu_workspace(n, T.dtype, nrhs=n, cap=0)
             price = compiled_price(compiled=executable, extra=extra,
                 ranks=int(mesh.size), face=linear.backend != "one_device", source="BSE ring-lift close",
                 contexts=False)

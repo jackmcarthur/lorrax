@@ -116,13 +116,8 @@ def test_abi_version_15_and_handler_symbols_preserved():
         ],
         "kdft/plane_gather_ffi.cc": ["KDftPlaneFftGatherFfi"],
         "scalapack/eigh_ffi.cc": ["ScalapackEighHostFfi"],
-        "scalapack/getrf_getrs_ffi.cc": [
-            "ScalapackBatchedGetrfHostFfi",
-            "ScalapackBatchedGetrsHostFfi",
-        ],
         "scalapack/solve_lu_ffi.cc": [
             "ScalapackBatchedSolveLuFactorsHostFfi",
-            "ScalapackBatchedSolveLuHostFfi",
         ],
         "fftw/fft_flat_k_ffi.cc": [
             "MklFftFlatKHostFfi",
@@ -373,7 +368,6 @@ def test_scalapack_fftw_elpa_rocsolver_and_gpu_blas_guards():
 
     for rel in (
         "scalapack/eigh_ffi.cc",
-        "scalapack/getrf_getrs_ffi.cc",
         "scalapack/solve_lu_ffi.cc",
     ):
         src = _read(rel)

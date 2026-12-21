@@ -29,6 +29,13 @@ if(LORRAX_SITE_FILE)
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/LorraxPostBuild.cmake")
 
+# Single-node P=1 build mode: when OFF, skip MPI, parallel HDF5, and
+# distributed LA (cuSOLVERMp/cuBLASMp/NCCL, ScaLAPACK, ELPA) and build only
+# single-node targets cleanly across all three legs.  Default ON for HPC.
+option(LORRAX_FFI_MPI
+    "Build multi-rank MPI / PHDF5 / distributed LA targets"
+    ON)
+
 if(LORRAX_FFI_PLATFORM STREQUAL "cuda")
 # ============================== CUDA leg ====================================
 project(lorrax_ffi LANGUAGES C CXX)
@@ -59,21 +66,30 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # ----------------------------------------------------------------------------
-# Optional-target switches, both default ON:
-#   -DLORRAX_FFI_HAVE_CAL=OFF     cuSOLVERMp >= 0.7 is NCCL-native and needs
-#                                 no CAL (libcal / cal.h absent from the pip
-#                                 wheels).  OFF drops the cal.h include, the
-#                                 CAL->NCCL shim, the pre-0.7 CAL comm path,
-#                                 and the libcal link; the NCCL comm path
-#                                 (create_context, ensure_cublasmp) passes
-#                                 ncclComm_t directly.
+# Optional-target switches:
+#   -DLORRAX_FFI_HAVE_CAL=ON      opt-in for legacy <=0.6.x cuSOLVERMp builds
+#                                 that require CAL (libcal / cal.h).  Default
+#                                 is OFF: cuSOLVERMp >= 0.7 (including 0.9.1
+#                                 wheels) is NCCL-native and ships no libcal.
 #   -DLORRAX_FFI_HAVE_PHDF5=OFF   drop the phdf5 subpackage (no parallel HDF5
 #                                 / MPI at build time).  The cusolverMp /
 #                                 cuBLASMp distributed-linalg targets still
 #                                 build; ffi_loader.py skips the absent
 #                                 phdf5 handler symbols.
-option(LORRAX_FFI_HAVE_CAL   "Build the CAL (<=0.6.x cuSOLVERMp) comm path"      ON)
+#   -DLORRAX_FFI_MPI=OFF          single-node P=1 mode: skip MPI, phdf5,
+#                                 cuSOLVERMp/cuBLASMp, and NCCL; build only
+#                                 single-node CUDA targets (cuBLAS local GEMM,
+#                                 active_gemm, active_subspace devsize,
+#                                 lg_project, cuFFT/mathdx/Fourier plan).
+option(LORRAX_FFI_HAVE_CAL   "Build the CAL (<=0.6.x cuSOLVERMp) comm path"      OFF)
 option(LORRAX_FFI_HAVE_PHDF5 "Build the phdf5 subpackage (needs parallel HDF5)" ON)
+set(_cuda_have_phdf5 OFF)
+if(LORRAX_FFI_MPI AND LORRAX_FFI_HAVE_PHDF5)
+    set(_cuda_have_phdf5 ON)
+endif()
+if(NOT LORRAX_FFI_MPI)
+    message(STATUS "LORRAX_FFI_MPI=OFF: single-node P=1 CUDA build (skipping MPI, PHDF5, cuSOLVERMp/cuBLASMp, NCCL)")
+endif()
 # The CUDA leg is the complete NVIDIA stack (owner, 2026-09-25): nvcc, cuBLAS,
 # cuBLASMp, cuSOLVERMp, cuFFT and NVRTC; nvidia-mathdx is a run-time wheel,
 # checked at startup (GATE mathdx-headers).  No partial CUDA leg is built: the
@@ -92,9 +108,83 @@ set(LORRAX_FFI_HAVE_CUBLASMP ON)
 set(LORRAX_FFI_HAVE_CUFFT ON)
 
 # ----------------------------------------------------------------------------
+# Python (for jax.ffi.include_dir and pip CUDA 12/13 wheel auto-discovery)
+# ----------------------------------------------------------------------------
+if(NOT DEFINED Python3_EXECUTABLE AND DEFINED ENV{VIRTUAL_ENV}
+   AND EXISTS "$ENV{VIRTUAL_ENV}/bin/python")
+    set(Python3_EXECUTABLE "$ENV{VIRTUAL_ENV}/bin/python" CACHE FILEPATH
+        "Python interpreter (auto-detected from active VIRTUAL_ENV)")
+endif()
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+execute_process(
+    COMMAND ${Python3_EXECUTABLE} -c
+        "import jax.ffi, sys; d = jax.ffi.include_dir(); sys.stdout.write(d if isinstance(d, str) else d.decode())"
+    OUTPUT_VARIABLE JAX_FFI_INCLUDE_DIR
+    RESULT_VARIABLE _jax_status
+    ERROR_VARIABLE  _jax_stderr)
+if(NOT _jax_status EQUAL 0 OR NOT JAX_FFI_INCLUDE_DIR)
+    message(FATAL_ERROR
+        "Could not locate jax.ffi.include_dir(): ${_jax_stderr}")
+endif()
+message(STATUS "JAX FFI headers: ${JAX_FFI_INCLUDE_DIR}")
+
+# Auto-probe pip CUDA 13 (site-packages/nvidia/cu13) and CUDA 12 split wheels
+# (site-packages/nvidia/{cuda_runtime,cublas,cufft,cusolver,cuda_nvrtc,nccl})
+# so `uv sync --extra cuda13` or `--extra cuda12` builds work without
+# hand-symlinked staging dirs.
+set(_lrx_pip_site "")
+set(_lrx_pip_nvidia "")
+set(_lrx_pip_cuda_root "")
+set(_lrx_pip_cuda_inc_dirs "")
+set(_lrx_pip_cuda_lib_dirs "")
+execute_process(
+    COMMAND ${Python3_EXECUTABLE} -c
+        "import sysconfig, sys; sys.stdout.write(sysconfig.get_paths().get('purelib', ''))"
+    OUTPUT_VARIABLE _lrx_pip_site
+    RESULT_VARIABLE _pip_site_rc
+    ERROR_QUIET)
+if(_pip_site_rc EQUAL 0 AND IS_DIRECTORY "${_lrx_pip_site}/nvidia")
+    set(_lrx_pip_nvidia "${_lrx_pip_site}/nvidia")
+    if(EXISTS "${_lrx_pip_nvidia}/cu13/include/cuda_runtime.h")
+        set(_lrx_pip_cuda_root "${_lrx_pip_nvidia}/cu13")
+        list(APPEND _lrx_pip_cuda_inc_dirs "${_lrx_pip_nvidia}/cu13/include")
+        list(APPEND _lrx_pip_cuda_lib_dirs "${_lrx_pip_nvidia}/cu13/lib")
+    elseif(EXISTS "${_lrx_pip_nvidia}/cuda_runtime/include/cuda_runtime.h")
+        set(_lrx_pip_cuda_root "${_lrx_pip_nvidia}/cuda_runtime")
+    endif()
+    foreach(_pkg cuda_runtime cublas cufft cusolver cuda_nvrtc nvrtc nccl cu13)
+        if(IS_DIRECTORY "${_lrx_pip_nvidia}/${_pkg}/include")
+            list(APPEND _lrx_pip_cuda_inc_dirs "${_lrx_pip_nvidia}/${_pkg}/include")
+        endif()
+        if(IS_DIRECTORY "${_lrx_pip_nvidia}/${_pkg}/lib")
+            list(APPEND _lrx_pip_cuda_lib_dirs "${_lrx_pip_nvidia}/${_pkg}/lib")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _lrx_pip_cuda_inc_dirs)
+    list(REMOVE_DUPLICATES _lrx_pip_cuda_lib_dirs)
+endif()
+
+if(NOT DEFINED CUDA_TOOLKIT_ROOT OR CUDA_TOOLKIT_ROOT STREQUAL "")
+    if(DEFINED CUDAToolkit_ROOT AND IS_DIRECTORY "${CUDAToolkit_ROOT}")
+        set(CUDA_TOOLKIT_ROOT "${CUDAToolkit_ROOT}" CACHE PATH "CUDA toolkit root" FORCE)
+    elseif(DEFINED ENV{CUDAToolkit_ROOT} AND IS_DIRECTORY "$ENV{CUDAToolkit_ROOT}")
+        set(CUDA_TOOLKIT_ROOT "$ENV{CUDAToolkit_ROOT}" CACHE PATH "CUDA toolkit root" FORCE)
+    elseif(DEFINED ENV{CUDA_TOOLKIT_ROOT} AND IS_DIRECTORY "$ENV{CUDA_TOOLKIT_ROOT}")
+        set(CUDA_TOOLKIT_ROOT "$ENV{CUDA_TOOLKIT_ROOT}" CACHE PATH "CUDA toolkit root" FORCE)
+    elseif(_lrx_pip_cuda_root)
+        set(CUDA_TOOLKIT_ROOT "${_lrx_pip_cuda_root}" CACHE PATH
+            "CUDA toolkit root (auto-detected from pip nvidia wheels)" FORCE)
+        message(STATUS "CUDA toolkit auto-detected from pip wheels: ${CUDA_TOOLKIT_ROOT}")
+    else()
+        set(CUDA_TOOLKIT_ROOT "/usr/local/cuda" CACHE PATH "Container CUDA toolkit root" FORCE)
+    endif()
+endif()
+
+# ----------------------------------------------------------------------------
 # CUDA language (for the .cu translation units compiled by nvcc).
-# CMAKE_CUDA_COMPILER defaults to /usr/local/cuda's nvcc when that exists, so
-# it matches the toolkit whose headers/runtime the C++ TUs use.
+# CMAKE_CUDA_COMPILER defaults to the resolved toolkit / pip wheel / /usr/local/cuda
+# nvcc when present, matching the toolkit whose headers/runtime the C++ TUs use.
 # Architectures: SASS for sm_80, 86, 89, 90, 100 and 120 (A100/A30, GA10x,
 # AD10x, H100/H200, B200, GB20x; a minor revision of one of these runs its
 # major's SASS), plus compute_80 and compute_120 PTX, which the driver
@@ -115,9 +205,16 @@ else()
         "CUDA architectures of the nvcc TUs")
 endif()
 if(NOT DEFINED CMAKE_CUDA_COMPILER)
-    if(EXISTS "/usr/local/cuda/bin/nvcc")
-        set(CMAKE_CUDA_COMPILER "/usr/local/cuda/bin/nvcc")
-    endif()
+    foreach(_nvcc_cand
+            "${CUDA_TOOLKIT_ROOT}/bin/nvcc"
+            "${_lrx_pip_nvidia}/cu13/bin/nvcc"
+            "${_lrx_pip_nvidia}/cuda_nvcc/bin/nvcc"
+            "/usr/local/cuda/bin/nvcc")
+        if(EXISTS "${_nvcc_cand}")
+            set(CMAKE_CUDA_COMPILER "${_nvcc_cand}")
+            break()
+        endif()
+    endforeach()
 endif()
 enable_language(CUDA)
 if(NOT _lrx_cuda_archs_explicit)
@@ -135,24 +232,34 @@ set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 # ----------------------------------------------------------------------------
-#  Locate cuSOLVERMp + libcal.  BGW-style: prefer -D options, else env vars,
-#  else well-known paths.  See docs/installation/ffi-build.md for per-site notes.
+#  Locate cuSOLVERMp + cuBLASMp (and optional libcal) when LORRAX_FFI_MPI=ON.
+#  BGW-style: prefer -D options, else env vars, else well-known paths, else
+#  pip nvidia wheels.  See docs/installation/ffi-build.md for per-site notes.
 # ----------------------------------------------------------------------------
 set(NVHPC_ROOT "" CACHE PATH
     "Explicit NVHPC root (leave empty to autodetect from env vars and standard paths)")
 set(NVHPC_CUDA_SUBDIR "" CACHE STRING
     "CUDA minor version string inside NVHPC math_libs (e.g. 12.9); empty = newest present")
 set(CUSOLVERMP_INCLUDE_DIR "" CACHE PATH
-    "Alternative: explicit directory containing cusolverMp.h + cal.h")
+    "Alternative: explicit directory containing cusolverMp.h")
 set(CUSOLVERMP_LIB_DIR "" CACHE PATH
-    "Alternative: explicit directory containing libcusolverMp.so + libcal.so")
+    "Alternative: explicit directory containing libcusolverMp.so")
 
+set(CUSOLVERMP_INCLUDE "")
+set(CUSOLVERMP_LIBDIR  "")
+set(CUSOLVERMP_LIBRARY "")
+set(CUBLASMP_INCLUDE   "")
+set(CUBLASMP_LIBDIR    "")
+set(CUBLASMP_LIBRARY   "")
+
+if(LORRAX_FFI_MPI)
 # Autodetection ladder — first match wins:
 #   (a) explicit CUSOLVERMP_{INCLUDE,LIB}_DIR                (override)
 #   (b) explicit NVHPC_ROOT
 #   (c) $NVHPC_ROOT / $HPCSDK_ROOT / $NVHPC_SDK_PATH env vars
 #   (d) /opt/nvidia/hpc_sdk/... or /lorrax_nvhpc/...
 #   (e) CUDA Toolkit layout (CUDA 12.8+ standalone cuda-cusolvermp-12-X pkg)
+#   (f) pip nvidia wheels (site-packages/nvidia/cu13 + cublasmp/cu13|cu12)
 
 if(CUSOLVERMP_INCLUDE_DIR AND CUSOLVERMP_LIB_DIR)
     set(CUSOLVERMP_INCLUDE "${CUSOLVERMP_INCLUDE_DIR}")
@@ -228,6 +335,19 @@ else()
                 break()
             endif()
         endforeach()
+
+        # (f) pip nvidia wheels (no hand-symlinked staging dir required)
+        if(NOT CUSOLVERMP_INCLUDE AND _lrx_pip_nvidia)
+            foreach(_mp_root "${_lrx_pip_nvidia}/cu13" "${_lrx_pip_nvidia}/cusolvermp" "${_lrx_pip_nvidia}/cu12")
+                if(EXISTS "${_mp_root}/include/cusolverMp.h" AND
+                   (EXISTS "${_mp_root}/lib/libcusolverMp.so" OR EXISTS "${_mp_root}/lib/libcusolverMp.so.0"))
+                    set(CUSOLVERMP_INCLUDE "${_mp_root}/include")
+                    set(CUSOLVERMP_LIBDIR  "${_mp_root}/lib")
+                    message(STATUS "cuSOLVERMp: found in pip wheels at ${_mp_root}")
+                    break()
+                endif()
+            endforeach()
+        endif()
     endif()
 
     if(NOT CUSOLVERMP_INCLUDE OR NOT CUSOLVERMP_LIBDIR)
@@ -236,8 +356,9 @@ else()
             "  -DNVHPC_ROOT=<dir with math_libs/>\n"
             "  -DCUSOLVERMP_INCLUDE_DIR=<dir with cusolverMp.h> "
             "-DCUSOLVERMP_LIB_DIR=<dir with libcusolverMp.so>\n"
-            "or set \$NVHPC_ROOT / \$HPCSDK_ROOT, or install "
-            "cuda-cusolvermp-12-X.  See docs/installation/ffi-build.md.")
+            "or set \$NVHPC_ROOT / \$HPCSDK_ROOT, or install nvidia-cusolvermp-cu13 / "
+            "cuda-cusolvermp-12-X, or pass -DLORRAX_FFI_MPI=OFF for a single-node P=1 build.  "
+            "See docs/installation/ffi-build.md.")
     endif()
 endif()
 
@@ -247,38 +368,45 @@ if(NOT EXISTS "${CUSOLVERMP_INCLUDE}/cusolverMp.h")
         "See docs/installation/ffi-build.md for where cuSOLVERMp usually lives and how "
         "to point the build at it on a new cluster.")
 endif()
-if(NOT EXISTS "${CUSOLVERMP_LIBDIR}/libcusolverMp.so")
+find_library(CUSOLVERMP_LIBRARY NAMES cusolverMp libcusolverMp.so.0
+    PATHS "${CUSOLVERMP_LIBDIR}" NO_DEFAULT_PATH)
+if(NOT CUSOLVERMP_LIBRARY)
     message(FATAL_ERROR
-        "libcusolverMp.so not found at ${CUSOLVERMP_LIBDIR}/.")
+        "libcusolverMp.so[.0] not found at ${CUSOLVERMP_LIBDIR}/.")
 endif()
 
-# ----------------------------------------------------------------------------
-# Python (for jax.ffi.include_dir)
-# ----------------------------------------------------------------------------
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
-
-execute_process(
-    COMMAND ${Python3_EXECUTABLE} -c
-        "import jax.ffi, sys; d = jax.ffi.include_dir(); sys.stdout.write(d if isinstance(d, str) else d.decode())"
-    OUTPUT_VARIABLE JAX_FFI_INCLUDE_DIR
-    RESULT_VARIABLE _jax_status
-    ERROR_VARIABLE  _jax_stderr)
-if(NOT _jax_status EQUAL 0 OR NOT JAX_FFI_INCLUDE_DIR)
-    message(FATAL_ERROR
-        "Could not locate jax.ffi.include_dir(): ${_jax_stderr}")
+# Locate cuBLASMp (co-located with cuSOLVERMp or in its own pip wheel prefix)
+set(_cublasmp_inc_hints "${CUSOLVERMP_INCLUDE}")
+set(_cublasmp_lib_hints "${CUSOLVERMP_LIBDIR}")
+if(_lrx_pip_nvidia)
+    list(APPEND _cublasmp_inc_hints
+        "${_lrx_pip_nvidia}/cublasmp/cu13/include"
+        "${_lrx_pip_nvidia}/cublasmp/cu12/include"
+        "${_lrx_pip_nvidia}/cublasmp/include")
+    list(APPEND _cublasmp_lib_hints
+        "${_lrx_pip_nvidia}/cublasmp/cu13/lib"
+        "${_lrx_pip_nvidia}/cublasmp/cu12/lib"
+        "${_lrx_pip_nvidia}/cublasmp/lib")
 endif()
-message(STATUS "JAX FFI headers: ${JAX_FFI_INCLUDE_DIR}")
+find_path(CUBLASMP_INCLUDE cublasmp.h PATHS ${_cublasmp_inc_hints} NO_DEFAULT_PATH)
+find_library(CUBLASMP_LIBRARY NAMES cublasmp libcublasmp.so.0
+    PATHS ${_cublasmp_lib_hints} NO_DEFAULT_PATH)
+if(NOT CUBLASMP_INCLUDE OR NOT CUBLASMP_LIBRARY)
+    message(FATAL_ERROR
+        "cublasmp.h / libcublasmp.so[.0] not found (checked ${_cublasmp_inc_hints} and ${_cublasmp_lib_hints}).")
+endif()
+get_filename_component(CUBLASMP_LIBDIR "${CUBLASMP_LIBRARY}" DIRECTORY)
+endif()  # LORRAX_FFI_MPI
 
 # ----------------------------------------------------------------------------
-# CUDA / NCCL — use the container's (not HPC SDK's)
+# CUDA / NCCL — use the container's or active venv's pip wheels
 # ----------------------------------------------------------------------------
-set(CUDA_TOOLKIT_ROOT "/usr/local/cuda" CACHE PATH "Container CUDA toolkit root")
 if(NOT EXISTS "${CUDA_TOOLKIT_ROOT}/include/cuda_runtime.h" AND
    NOT EXISTS "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include/cuda_runtime.h")
     message(FATAL_ERROR
         "cuda_runtime.h not at ${CUDA_TOOLKIT_ROOT}/include/ or "
         "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include/. "
-        "Set -DCUDA_TOOLKIT_ROOT if building outside the NVIDIA JAX container.")
+        "Set -DCUDA_TOOLKIT_ROOT (or activate a venv with cuda13/cuda12 wheels).")
 endif()
 
 # ----------------------------------------------------------------------------
@@ -328,32 +456,50 @@ if(TOOLKIT_CUDA_VERSION AND NVHPC_CUDA_SUBDIR)
                    "(NVHPC math_libs: ${NVHPC_CUDA_SUBDIR}) — compatible")
 endif()
 
-set(NCCL_INCLUDE "/usr/include" CACHE PATH "Directory containing nccl.h")
-if(NOT EXISTS "${NCCL_INCLUDE}/nccl.h")
-    # Try the HPC SDK one as a fallback
-    set(NCCL_INCLUDE
-        "${NVHPC_ROOT}/comm_libs/${NVHPC_CUDA_SUBDIR}/nccl/include")
-endif()
-if(NOT EXISTS "${NCCL_INCLUDE}/nccl.h")
-    message(FATAL_ERROR "nccl.h not found; pass -DNCCL_INCLUDE=<path>.")
+set(NCCL_INCLUDE "" CACHE PATH "Directory containing nccl.h")
+if(LORRAX_FFI_MPI)
+    if(NOT NCCL_INCLUDE OR NOT EXISTS "${NCCL_INCLUDE}/nccl.h")
+        foreach(_nccl_inc_cand
+                "${_lrx_pip_nvidia}/nccl/include"
+                "/usr/include"
+                "${NVHPC_ROOT}/comm_libs/${NVHPC_CUDA_SUBDIR}/nccl/include")
+            if(EXISTS "${_nccl_inc_cand}/nccl.h")
+                set(NCCL_INCLUDE "${_nccl_inc_cand}")
+                break()
+            endif()
+        endforeach()
+    endif()
+    if(NOT NCCL_INCLUDE OR NOT EXISTS "${NCCL_INCLUDE}/nccl.h")
+        message(FATAL_ERROR "nccl.h not found; pass -DNCCL_INCLUDE=<path>.")
+    endif()
 endif()
 
 # Toolkit lib dir spellings, all real: lib64 (container/NVHPC installs),
-# targets/${_lrx_cuda_target}/lib (CUDA toolkit trees), and plain lib — the pip
-# nvidia wheels' layout (site-packages/nvidia/cu13/lib), which the
-# config/local lane points CUDA_TOOLKIT_ROOT at directly.
-find_library(CUDART_LIBRARY cudart
-    PATHS "${CUDA_TOOLKIT_ROOT}/lib64" "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/lib"
-          "${CUDA_TOOLKIT_ROOT}/lib"
+# targets/${_lrx_cuda_target}/lib (CUDA toolkit trees), plain lib (pip cu13),
+# and per-component pip CUDA 12 wheel lib dirs.  Include versioned .so.N
+# fallbacks because pip wheels ship versioned DSOs without bare .so symlinks.
+set(_cuda_lib_search_dirs
+    "${CUDA_TOOLKIT_ROOT}/lib64"
+    "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/lib"
+    "${CUDA_TOOLKIT_ROOT}/lib"
+    ${_lrx_pip_cuda_lib_dirs})
+list(REMOVE_DUPLICATES _cuda_lib_search_dirs)
+
+set(_cuda_inc_search_dirs
+    "${CUDA_TOOLKIT_ROOT}/include"
+    "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include"
+    ${_lrx_pip_cuda_inc_dirs})
+list(REMOVE_DUPLICATES _cuda_inc_search_dirs)
+
+find_library(CUDART_LIBRARY NAMES cudart libcudart.so.13 libcudart.so.12
+    PATHS ${_cuda_lib_search_dirs}
     NO_DEFAULT_PATH)
-find_library(CUSOLVER_LIBRARY cusolver
-    PATHS "${CUDA_TOOLKIT_ROOT}/lib64" "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/lib"
-          "${CUDA_TOOLKIT_ROOT}/lib"
+find_library(CUSOLVER_LIBRARY NAMES cusolver libcusolver.so.12 libcusolver.so.11
+    PATHS ${_cuda_lib_search_dirs}
     NO_DEFAULT_PATH)
 get_filename_component(_single_gpu_math_dir "${CUSOLVER_LIBRARY}" DIRECTORY)
-find_library(CUBLAS_LIBRARY cublas
-    PATHS "${_single_gpu_math_dir}" "${CUDA_TOOLKIT_ROOT}/lib64"
-          "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/lib" "${CUDA_TOOLKIT_ROOT}/lib"
+find_library(CUBLAS_LIBRARY NAMES cublas libcublas.so.13 libcublas.so.12
+    PATHS "${_single_gpu_math_dir}" ${_cuda_lib_search_dirs}
     NO_DEFAULT_PATH)
 if(NOT CUBLAS_LIBRARY)
     message(FATAL_ERROR "libcublas (single-GPU active subspace) not found")
@@ -361,15 +507,18 @@ endif()
 if(NOT CUSOLVER_LIBRARY)
     message(FATAL_ERROR "libcusolver (single-GPU) not found")
 endif()
-find_library(NCCL_LIBRARY nccl
-    PATHS "/lib/${_lrx_gnu_arch}" "/usr/lib/${_lrx_gnu_arch}"
-          "${NVHPC_ROOT}/comm_libs/${NVHPC_CUDA_SUBDIR}/nccl/lib"
-    NO_DEFAULT_PATH)
 if(NOT CUDART_LIBRARY)
     message(FATAL_ERROR "libcudart not found")
 endif()
-if(NOT NCCL_LIBRARY)
-    message(FATAL_ERROR "libnccl not found")
+if(LORRAX_FFI_MPI)
+    find_library(NCCL_LIBRARY NAMES nccl libnccl.so.2
+        PATHS "${_lrx_pip_nvidia}/nccl/lib"
+              "/lib/${_lrx_gnu_arch}" "/usr/lib/${_lrx_gnu_arch}"
+              "${NVHPC_ROOT}/comm_libs/${NVHPC_CUDA_SUBDIR}/nccl/lib"
+        NO_DEFAULT_PATH)
+    if(NOT NCCL_LIBRARY)
+        message(FATAL_ERROR "libnccl not found")
+    endif()
 endif()
 
 # ----------------------------------------------------------------------------
@@ -378,23 +527,17 @@ endif()
 # ----------------------------------------------------------------------------
 set(LORRAX_CUFFT_ON 0)
 if(LORRAX_FFI_HAVE_CUFFT)
-    find_library(CUFFT_LIBRARY cufft
-        PATHS "${CUDA_TOOLKIT_ROOT}/lib64"
-              "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/lib"
-              "${CUDA_TOOLKIT_ROOT}/lib"
+    find_library(CUFFT_LIBRARY NAMES cufft libcufft.so.12 libcufft.so.11
+        PATHS ${_cuda_lib_search_dirs}
         NO_DEFAULT_PATH)
-    find_library(NVRTC_LIBRARY nvrtc
-        PATHS "${CUDA_TOOLKIT_ROOT}/lib64"
-              "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/lib"
-              "${CUDA_TOOLKIT_ROOT}/lib"
+    find_library(NVRTC_LIBRARY NAMES nvrtc libnvrtc.so.13 libnvrtc.so.12
+        PATHS ${_cuda_lib_search_dirs}
         NO_DEFAULT_PATH)
     find_path(CUFFT_INCLUDE_DIR cufft.h
-        PATHS "${CUDA_TOOLKIT_ROOT}/include"
-              "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include"
+        PATHS ${_cuda_inc_search_dirs}
         NO_DEFAULT_PATH)
     find_path(NVRTC_INCLUDE_DIR nvrtc.h
-        PATHS "${CUDA_TOOLKIT_ROOT}/include"
-              "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include"
+        PATHS ${_cuda_inc_search_dirs}
         NO_DEFAULT_PATH)
     if(CUFFT_LIBRARY AND NVRTC_LIBRARY AND CUFFT_INCLUDE_DIR AND NVRTC_INCLUDE_DIR)
         set(LORRAX_CUFFT_ON 1)
@@ -413,10 +556,10 @@ endif()
 
 # ----------------------------------------------------------------------------
 #  Parallel HDF5 + MPI — for the ffi.phdf5 subpackage.  Gated on
-#  LORRAX_FFI_HAVE_PHDF5 so a port without parallel HDF5 / MPI (e.g. an
-#  eigh-only cuSOLVERMp build) can skip the whole probe.
+#  LORRAX_FFI_MPI AND LORRAX_FFI_HAVE_PHDF5 so a single-node P=1 build (or a
+#  port without parallel HDF5 / MPI) skips the whole probe cleanly.
 # ----------------------------------------------------------------------------
-if(LORRAX_FFI_HAVE_PHDF5)
+if(_cuda_have_phdf5)
 # Default stage dir (when present).  Callers can
 # override with -DHDF5_ROOT=... or $HDF5_ROOT / $HDF5_DIR env vars,
 # which CMake's find_package(HDF5) honours natively.
@@ -497,23 +640,26 @@ if(NOT LORRAX_MPI_LIBRARY)
         "libmpi not found in ${LORRAX_MPICH_LIB_DIR}.")
 endif()
 message(STATUS "MPI:  include=${LORRAX_MPI_INCLUDE_DIR} lib=${LORRAX_MPI_LIBRARY}")
-endif()  # LORRAX_FFI_HAVE_PHDF5
+endif()  # _cuda_have_phdf5
 
 # ----------------------------------------------------------------------------
 # Build lorrax_ffi.so
 # ----------------------------------------------------------------------------
 set(LORRAX_FFI_SOURCES
-    cusolvermp/c_api.cc
-    active_subspace/active_eigh.cc
-    active_subspace/active_ops.cc
     cublas/local_active_gemm_ffi.cc
-    cusolvermp/context.cc
-    cusolvermp/eigh_ffi.cc
-    cusolvermp/batched_potrf_ffi.cc
-    cusolvermp/batched_potrs_ffi.cc
-    cusolvermp/batched_solve_lu_ffi.cc
-    cusolvermp/transpose_inplace.cu
 )
+if(LORRAX_FFI_MPI)
+    list(APPEND LORRAX_FFI_SOURCES
+        cusolvermp/c_api.cc
+        active_subspace/active_ops.cc
+        cusolvermp/context.cc
+        cusolvermp/eigh_ffi.cc
+        cusolvermp/batched_potrf_ffi.cc
+        cusolvermp/batched_potrs_ffi.cc
+        cusolvermp/batched_solve_lu_ffi.cc
+        cusolvermp/transpose_inplace.cu
+    )
+endif()
 if(LORRAX_CUFFT_ON)
     # Isolated compile target for the NVIDIA k-convolution family on
     # nvidia-mathdx (decisions.md 2026-09-24).  Its kernels are NVRTC-built at
@@ -535,8 +681,7 @@ if(LORRAX_CUFFT_ON)
         POSITION_INDEPENDENT_CODE ON)
     target_include_directories(build_kconv_mathdx_cuda SYSTEM PRIVATE
         "${JAX_FFI_INCLUDE_DIR}"
-        "${CUDA_TOOLKIT_ROOT}/include"
-        "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include"
+        ${_cuda_inc_search_dirs}
         "${NVRTC_INCLUDE_DIR}")
     target_include_directories(build_kconv_mathdx_cuda PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -544,8 +689,10 @@ if(LORRAX_CUFFT_ON)
         "${CMAKE_CURRENT_BINARY_DIR}"
         "${CMAKE_CURRENT_BINARY_DIR}/generated")
     # The sync-free active-subspace kernels' text for NVRTC (active_subspace/active_dev_src.h.in).
-    set_source_files_properties(active_subspace/active_ops.cc PROPERTIES
-        COMPILE_DEFINITIONS LORRAX_ACTIVE_DEVSIZE_LOCAL)
+    if(LORRAX_FFI_MPI)
+        set_source_files_properties(active_subspace/active_ops.cc PROPERTIES
+            COMPILE_DEFINITIONS LORRAX_ACTIVE_DEVSIZE_LOCAL)
+    endif()
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/active_subspace/active_dev_kernel.h" LRX_ACTIVE_DEV_SRC)
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/active_subspace/active_dev_src.h.in"
                    "${CMAKE_CURRENT_BINARY_DIR}/generated/active_dev_src.h" @ONLY)
@@ -589,7 +736,7 @@ if(LORRAX_CUFFT_ON)
         cufft/fourier_plan_cuda_ffi.cc
     )
 endif()
-if(LORRAX_FFI_HAVE_PHDF5)
+if(_cuda_have_phdf5)
     list(APPEND LORRAX_FFI_SOURCES
         phdf5/api.cc
         phdf5/context.cc
@@ -611,19 +758,23 @@ endif()
 #  precisely because every stage exports the same SONAME), and which handler
 #  ABI it speaks.
 # ---------------------------------------------------------------------------
-set(LORRAX_CFG_CUSOLVERMP 1)   # base sources; this leg does not exist without it
-if(LORRAX_FFI_HAVE_CUBLASMP)
+if(LORRAX_FFI_MPI)
+    set(LORRAX_CFG_CUSOLVERMP 1)
+else()
+    set(LORRAX_CFG_CUSOLVERMP 0)
+endif()
+if(LORRAX_FFI_MPI AND LORRAX_FFI_HAVE_CUBLASMP)
     set(LORRAX_CFG_CUBLASMP 1)
 else()
     set(LORRAX_CFG_CUBLASMP 0)
 endif()
 set(LORRAX_CFG_CUFFT ${LORRAX_CUFFT_ON})
-if(LORRAX_FFI_HAVE_CAL)
+if(LORRAX_FFI_MPI AND LORRAX_FFI_HAVE_CAL)
     set(LORRAX_CFG_CAL 1)
 else()
     set(LORRAX_CFG_CAL 0)
 endif()
-if(LORRAX_FFI_HAVE_PHDF5)
+if(_cuda_have_phdf5)
     set(LORRAX_CFG_PHDF5 1)
 else()
     set(LORRAX_CFG_PHDF5 0)
@@ -679,13 +830,21 @@ set_property(TARGET lorrax_ffi APPEND PROPERTY
 # sources stay under the full warning set (no blanket -Wno-unused-*).
 target_include_directories(lorrax_ffi SYSTEM PRIVATE
     "${JAX_FFI_INCLUDE_DIR}"
-    "${CUSOLVERMP_INCLUDE}"
-    "${NCCL_INCLUDE}"
-    "${CUDA_TOOLKIT_ROOT}/include"
-    "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include"
-    "${HDF5_INCLUDE_DIRS}"
-    "${LORRAX_MPI_INCLUDE_DIR}"
+    ${_cuda_inc_search_dirs}
 )
+if(LORRAX_FFI_MPI)
+    target_include_directories(lorrax_ffi SYSTEM PRIVATE
+        "${CUSOLVERMP_INCLUDE}"
+        "${CUBLASMP_INCLUDE}"
+        "${NCCL_INCLUDE}"
+    )
+endif()
+if(_cuda_have_phdf5)
+    target_include_directories(lorrax_ffi SYSTEM PRIVATE
+        "${HDF5_INCLUDE_DIRS}"
+        "${LORRAX_MPI_INCLUDE_DIR}"
+    )
+endif()
 target_include_directories(lorrax_ffi PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/common"
@@ -694,24 +853,23 @@ target_include_directories(lorrax_ffi PRIVATE
 
 find_package(Threads REQUIRED)
 
-# libcal must be linked EXPLICITLY: context.cc references cal_comm_*
-# for the <=0.6.x CAL comm path.  The CAL-era cuBLASMp (<=0.4.x) NEEDed
-# libcal.so.0 itself, so the symbols used to resolve transitively; the
-# NCCL-era cuBLASMp (>=0.5.0) doesn't, and without this line the .so
-# fails to dlopen with "undefined symbol: cal_comm_destroy".
 target_link_libraries(lorrax_ffi PRIVATE
-    "${CUSOLVERMP_LIBDIR}/libcusolverMp.so"
-    "${CUSOLVERMP_LIBDIR}/libcublasmp.so"
-    "${NCCL_LIBRARY}"
     "${CUDART_LIBRARY}"
     "${CUSOLVER_LIBRARY}"
     "${CUBLAS_LIBRARY}"
     Threads::Threads
 )
-# CAL is only linked for the <=0.6.x comm path; NCCL-native cuSOLVERMp
-# (>=0.7, the pip wheels) ships no libcal.
-if(LORRAX_FFI_HAVE_CAL)
-    target_link_libraries(lorrax_ffi PRIVATE "${CUSOLVERMP_LIBDIR}/libcal.so")
+if(LORRAX_FFI_MPI)
+    target_link_libraries(lorrax_ffi PRIVATE
+        "${CUSOLVERMP_LIBRARY}"
+        "${CUBLASMP_LIBRARY}"
+        "${NCCL_LIBRARY}"
+    )
+    # CAL is only linked for the <=0.6.x comm path; NCCL-native cuSOLVERMp
+    # (>=0.7, the pip wheels) ships no libcal.
+    if(LORRAX_FFI_HAVE_CAL)
+        target_link_libraries(lorrax_ffi PRIVATE "${CUSOLVERMP_LIBDIR}/libcal.so")
+    endif()
 endif()
 if(LORRAX_CUFFT_ON)
     # ${CMAKE_DL_LIBS}: the NVRTC build service resolves the driver API
@@ -722,14 +880,14 @@ if(LORRAX_CUFFT_ON)
     target_include_directories(lorrax_ffi PRIVATE
         "${CUFFT_INCLUDE_DIR}" "${NVRTC_INCLUDE_DIR}")
 endif()
-if(LORRAX_FFI_HAVE_PHDF5)
+if(_cuda_have_phdf5)
     target_link_libraries(lorrax_ffi PRIVATE ${HDF5_LIBRARIES} "${LORRAX_MPI_LIBRARY}")
 endif()
 
 # Propagate the switches to the C++ sources (api.cc, cusolvermp/context.cc).
 target_compile_definitions(lorrax_ffi PRIVATE
-    LORRAX_FFI_HAVE_CAL=$<BOOL:${LORRAX_FFI_HAVE_CAL}>
-    LORRAX_FFI_HAVE_PHDF5=$<BOOL:${LORRAX_FFI_HAVE_PHDF5}>
+    LORRAX_FFI_HAVE_CAL=$<BOOL:${LORRAX_CFG_CAL}>
+    LORRAX_FFI_HAVE_PHDF5=$<BOOL:${_cuda_have_phdf5}>
 )
 
 # -Wno-unused-parameter/-Wno-unused-variable removed 2026-08-01 (seam-audit
@@ -750,22 +908,40 @@ set_target_properties(lorrax_ffi PROPERTIES
 )
 
 message(STATUS "lorrax_ffi will link:")
-message(STATUS "  cuSOLVERMp = ${CUSOLVERMP_LIBDIR}/libcusolverMp.so")
-message(STATUS "  NCCL       = ${NCCL_LIBRARY}")
+if(LORRAX_FFI_MPI)
+    message(STATUS "  cuSOLVERMp = ${CUSOLVERMP_LIBRARY}")
+    message(STATUS "  cuBLASMp   = ${CUBLASMP_LIBRARY}")
+    message(STATUS "  NCCL       = ${NCCL_LIBRARY}")
+endif()
 message(STATUS "  CUDART     = ${CUDART_LIBRARY}")
-message(STATUS "  HDF5       = ${HDF5_LIBRARIES}")
-message(STATUS "  MPI        = ${LORRAX_MPI_LIBRARY}")
+if(_cuda_have_phdf5)
+    message(STATUS "  HDF5       = ${HDF5_LIBRARIES}")
+    message(STATUS "  MPI        = ${LORRAX_MPI_LIBRARY}")
+endif()
 
-# The cuSOLVERMp/cuBLASMp stage is the engine-private set; NCCL is the JAX
-# plugin's (a process library, never preloaded).
-get_filename_component(_nccl_dir "${NCCL_LIBRARY}" REALPATH)
-get_filename_component(_nccl_dir "${_nccl_dir}" DIRECTORY)
-lorrax_leg_post_build(lorrax_ffi cuda
-    PRIVATE_DIRS "${CUSOLVERMP_LIBDIR}"
-    PROCESS_DIRS "${_nccl_dir}"
-    LINKED ${HDF5_LIBRARIES} "${LORRAX_MPI_LIBRARY}" "${CUDART_LIBRARY}"
-           "${CUSOLVER_LIBRARY}" "${CUBLAS_LIBRARY}" "${CUFFT_LIBRARY}"
-           "${NVRTC_LIBRARY}")
+if(LORRAX_FFI_MPI)
+    # The cuSOLVERMp/cuBLASMp stage is the engine-private set; NCCL is the JAX
+    # plugin's (a process library, never preloaded).
+    get_filename_component(_nccl_dir "${NCCL_LIBRARY}" REALPATH)
+    get_filename_component(_nccl_dir "${_nccl_dir}" DIRECTORY)
+    set(_cuda_private_dirs "${CUSOLVERMP_LIBDIR}")
+    if(CUBLASMP_LIBDIR AND NOT CUBLASMP_LIBDIR STREQUAL CUSOLVERMP_LIBDIR)
+        list(APPEND _cuda_private_dirs "${CUBLASMP_LIBDIR}")
+    endif()
+    lorrax_leg_post_build(lorrax_ffi cuda
+        PRIVATE_DIRS ${_cuda_private_dirs}
+        PROCESS_DIRS "${_nccl_dir}"
+        LINKED ${HDF5_LIBRARIES} "${LORRAX_MPI_LIBRARY}" "${CUDART_LIBRARY}"
+               "${CUSOLVER_LIBRARY}" "${CUBLAS_LIBRARY}" "${CUFFT_LIBRARY}"
+               "${NVRTC_LIBRARY}")
+else()
+    if(NOT LORRAX_VERIFY_ENV)
+        set(LORRAX_VERIFY_ENV "LORRAX_FFI_EXPECT_BACKENDS=cufft;LORRAX_GATE_ONE_MPI=off")
+    endif()
+    lorrax_leg_post_build(lorrax_ffi cuda
+        LINKED "${CUDART_LIBRARY}" "${CUSOLVER_LIBRARY}" "${CUBLAS_LIBRARY}"
+               "${CUFFT_LIBRARY}" "${NVRTC_LIBRARY}")
+endif()
 
 elseif(LORRAX_FFI_PLATFORM STREQUAL "host")
 # ============================== host leg ====================================
@@ -814,6 +990,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(LORRAX_FFI_HAVE_PHDF5  "Build the phdf5 host read+write handlers (needs parallel HDF5)" ON)
+set(_host_have_phdf5 OFF)
+if(LORRAX_FFI_MPI AND LORRAX_FFI_HAVE_PHDF5)
+    set(_host_have_phdf5 ON)
+endif()
+if(NOT LORRAX_FFI_MPI)
+    message(STATUS "LORRAX_FFI_MPI=OFF: single-node P=1 host build (skipping MPI, PHDF5, and ScaLAPACK)")
+endif()
 
 # ----------------------------------------------------------------------------
 # XLA FFI headers.  They must match the RUNTIME jaxlib (the container's jax,
@@ -836,7 +1019,7 @@ set(_host_link_libs "")
 # HDF5 (-DHDF5_ROOT=...) + Intel MPI (-DLORRAX_MPI_INCLUDE_DIR / _MPICH_LIB_DIR),
 # with the config/frontera/cmake FindMPI stub on CMAKE_MODULE_PATH.
 # ----------------------------------------------------------------------------
-if(LORRAX_FFI_HAVE_PHDF5)
+if(_host_have_phdf5)
     lorrax_find_parallel_hdf5()
 
     list(APPEND LORRAX_FFI_HOST_SOURCES
@@ -954,10 +1137,10 @@ set(_mklblas_on       0)
 #  recorded dependency list, producing a .so that loads and then cannot
 #  resolve pzgetrf at call time.
 # ----------------------------------------------------------------------------
-if(LORRAX_HOST_HAVE_SCALAPACK)
+if(LORRAX_FFI_MPI AND LORRAX_HOST_HAVE_SCALAPACK)
     if(NOT DEFINED LORRAX_SCALAPACK_LIBRARIES AND DEFINED ENV{LORRAX_SCALAPACK_LIBRARIES})
         set(LORRAX_SCALAPACK_LIBRARIES "$ENV{LORRAX_SCALAPACK_LIBRARIES}" CACHE STRING
-            "Full ScaLAPACK+BLACS link line (overrides the MKL probe)")
+            "Full ScaLAPACK+BLACS link line (overrides the MKL/netlib probes)")
     endif()
     if(LORRAX_SCALAPACK_LIBRARIES)
         separate_arguments(_host_math_link UNIX_COMMAND
@@ -999,15 +1182,48 @@ if(LORRAX_HOST_HAVE_SCALAPACK)
             message(STATUS "ScaLAPACK: MKL at ${_mkl_libdir} "
                            "(blacs=${LORRAX_MKL_BLACS}, thread=${LORRAX_MKL_THREAD_LIB})")
         else()
-            message(WARNING
-                "ScaLAPACK/BLACS not found — the ScaLAPACK host handlers "
-                "(distributed eigh + fused LU) are NOT built, and "
-                "ffi_loader.has_target('lorrax_scalapack_eigh') will "
-                "correctly answer no.  Set -DLORRAX_MKL_ROOT (or \$MKLROOT), "
-                "or pass a full -DLORRAX_SCALAPACK_LIBRARIES link line "
-                "(Cray LibSci, netlib, AOCL all implement the same API).")
+            # Standard fallback for netlib ScaLAPACK (Ubuntu/Debian libscalapack-openmpi,
+            # libscalapack-mpich, or generic libscalapack) when MKL / Cray LibSci are absent.
+            find_library(LORRAX_NETLIB_SCALAPACK_LIBRARY
+                NAMES scalapack-openmpi scalapack-mpich scalapack)
+            if(LORRAX_NETLIB_SCALAPACK_LIBRARY)
+                set(_host_math_link "${LORRAX_NETLIB_SCALAPACK_LIBRARY}")
+                set(_scalapack_on 1)
+                message(STATUS "ScaLAPACK: netlib fallback -> ${LORRAX_NETLIB_SCALAPACK_LIBRARY}")
+            else()
+                message(WARNING
+                    "ScaLAPACK/BLACS not found — the ScaLAPACK host handlers "
+                    "(distributed eigh + fused LU) are NOT built, and "
+                    "ffi_loader.has_target('lorrax_scalapack_eigh') will "
+                    "correctly answer no.  Set -DLORRAX_MKL_ROOT (or \$MKLROOT), "
+                    "install libscalapack-openmpi-dev, or pass a full "
+                    "-DLORRAX_SCALAPACK_LIBRARIES link line "
+                    "(Cray LibSci, netlib, AOCL all implement the same API).")
+            endif()
         endif()
     endif()
+endif()
+if(_scalapack_on AND NOT _host_have_phdf5)
+    if(NOT DEFINED LORRAX_MPI_INCLUDE_DIR AND DEFINED ENV{LORRAX_MPI_INCLUDE_DIR})
+        set(LORRAX_MPI_INCLUDE_DIR "$ENV{LORRAX_MPI_INCLUDE_DIR}" CACHE PATH "MPI header dir")
+    endif()
+    if(NOT DEFINED LORRAX_MPICH_LIB_DIR AND DEFINED ENV{LORRAX_MPICH_LIB_DIR})
+        set(LORRAX_MPICH_LIB_DIR "$ENV{LORRAX_MPICH_LIB_DIR}" CACHE PATH "MPI runtime lib dir")
+    endif()
+    if(LORRAX_MPICH_LIB_DIR AND NOT LORRAX_MPI_LIBRARY)
+        find_library(LORRAX_MPI_LIBRARY NAMES mpi HINTS "${LORRAX_MPICH_LIB_DIR}" NO_DEFAULT_PATH)
+    endif()
+    if(NOT LORRAX_MPI_INCLUDE_DIR OR NOT LORRAX_MPI_LIBRARY)
+        set(MPI_CXX_SKIP_MPICXX TRUE)
+        find_package(MPI COMPONENTS CXX REQUIRED)
+        if(NOT LORRAX_MPI_INCLUDE_DIR)
+            list(GET MPI_CXX_INCLUDE_DIRS 0 LORRAX_MPI_INCLUDE_DIR)
+        endif()
+        if(NOT LORRAX_MPI_LIBRARY)
+            set(LORRAX_MPI_LIBRARY ${MPI_CXX_LIBRARIES})
+        endif()
+    endif()
+    list(APPEND _host_link_libs ${LORRAX_MPI_LIBRARY})
 endif()
 
 # ----------------------------------------------------------------------------
@@ -1062,10 +1278,11 @@ else()
     find_path(LORRAX_CBLAS_INCLUDE_DIR cblas.h
         HINTS "$ENV{CRAY_LIBSCI_PREFIX_DIR}/include"
               "$ENV{LORRAX_CBLAS_DIR}/include"
-              "$ENV{LORRAX_CBLAS_DIR}")
+              "$ENV{LORRAX_CBLAS_DIR}"
+        PATH_SUFFIXES openblas)
     if(LORRAX_CBLAS_INCLUDE_DIR)
         find_library(LORRAX_CBLAS_LIBRARY
-            NAMES cblas openblas blis sci_gnu sci_cray
+            NAMES openblas cblas blis sci_gnu sci_cray
             HINTS "$ENV{CRAY_LIBSCI_PREFIX_DIR}/lib"
                   "$ENV{LORRAX_CBLAS_DIR}/lib64"
                   "$ENV{LORRAX_CBLAS_DIR}/lib"
@@ -1155,7 +1372,7 @@ if(LORRAX_HOST_HAVE_FFTW3)
         find_path(LORRAX_FFTW3_INCLUDE_DIR fftw3.h
             HINTS ${PC_FFTW3_INCLUDE_DIRS}
                   "$ENV{FFTW_INC}" "$ENV{FFTW_ROOT}/include")
-        find_library(LORRAX_FFTW3_LIBRARY NAMES fftw3
+        find_library(LORRAX_FFTW3_LIBRARY NAMES fftw3 libfftw3.so.3
             HINTS ${PC_FFTW3_LIBRARY_DIRS}
                   "$ENV{FFTW_DIR}" "$ENV{FFTW_ROOT}/lib")
         if(LORRAX_FFTW3_LIBRARY)
@@ -1198,7 +1415,6 @@ if(_scalapack_on)
     list(APPEND LORRAX_FFI_HOST_SOURCES
         mesh/context.cc                 # LORRAX's MPI mesh context (cpp/mesh/)
         scalapack/solve_lu_ffi.cc
-        scalapack/getrf_getrs_ffi.cc
         scalapack/eigh_ffi.cc)
 endif()
 if(_mklfft_on)
@@ -1302,7 +1518,7 @@ if(_mklblas_on)
 else()
     set(LORRAX_CFG_GEMM 0)
 endif()
-if(LORRAX_FFI_HAVE_PHDF5)
+if(_host_have_phdf5)
     set(LORRAX_CFG_PHDF5 1)
 else()
     set(LORRAX_CFG_PHDF5 0)
@@ -1353,9 +1569,12 @@ if(LORRAX_MKLBLAS_INCLUDE_DIR)
     target_include_directories(lorrax_ffi_host PRIVATE
         "${LORRAX_MKLBLAS_INCLUDE_DIR}")
 endif()
-if(LORRAX_FFI_HAVE_PHDF5)
+if(_host_have_phdf5)
     target_include_directories(lorrax_ffi_host PRIVATE
         "${HDF5_INCLUDE_DIRS}"
+        "${LORRAX_MPI_INCLUDE_DIR}")
+elseif(_scalapack_on)
+    target_include_directories(lorrax_ffi_host PRIVATE
         "${LORRAX_MPI_INCLUDE_DIR}")
 endif()
 
@@ -1393,6 +1612,13 @@ target_link_options(lorrax_ffi_host PRIVATE
 set_property(TARGET lorrax_ffi_host APPEND PROPERTY
     LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/exports_host.map")
 
+if(NOT LORRAX_FFI_MPI AND NOT LORRAX_VERIFY_ENV)
+    if(_mklblas_on)
+        set(LORRAX_VERIFY_ENV "LORRAX_FFI_EXPECT_BACKENDS=gemm,fft;LORRAX_GATE_ONE_MPI=off")
+    else()
+        set(LORRAX_VERIFY_ENV "LORRAX_FFI_EXPECT_BACKENDS=fft;LORRAX_GATE_ONE_MPI=off")
+    endif()
+endif()
 lorrax_leg_post_build(lorrax_ffi_host host LINKED ${_host_link_libs})
 
 message(STATUS "lorrax_ffi_host will build sources:")
@@ -1444,10 +1670,19 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(LORRAX_FFI_HAVE_PHDF5 "Build the phdf5 handlers (needs parallel HDF5)" ON)
-if(NOT LORRAX_FFI_HAVE_PHDF5)
-    message(FATAL_ERROR
-        "LORRAX_FFI_HAVE_PHDF5=OFF: got a ROCM leg with no family; want phdf5, "
-        "the ROCM leg's only family so far; fix: drop -DLORRAX_FFI_HAVE_PHDF5=OFF")
+option(LORRAX_ROCM_HAVE_ELPA
+    "Build ROCm ELPA distributed eigensolver (needs config/frontier/build_elpa_hip.sh prefix)" ON)
+set(_rocm_have_phdf5 OFF)
+set(_rocm_have_elpa OFF)
+if(LORRAX_FFI_MPI)
+    if(LORRAX_FFI_HAVE_PHDF5)
+        set(_rocm_have_phdf5 ON)
+    endif()
+    if(LORRAX_ROCM_HAVE_ELPA)
+        set(_rocm_have_elpa ON)
+    endif()
+else()
+    message(STATUS "LORRAX_FFI_MPI=OFF: single-node P=1 ROCm build (skipping MPI, PHDF5, and ELPA)")
 endif()
 
 if(DEFINED ENV{ROCM_PATH})
@@ -1459,13 +1694,31 @@ message(STATUS "HIP: ${hip_VERSION} (${hip_DIR})")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LorraxXlaFfi.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LorraxParallelHdf5.cmake")
 lorrax_find_xla_ffi()
-lorrax_find_parallel_hdf5()
+if(_rocm_have_phdf5)
+    lorrax_find_parallel_hdf5()
+elseif(_rocm_have_elpa)
+    if(NOT DEFINED LORRAX_MPI_INCLUDE_DIR AND DEFINED ENV{LORRAX_MPI_INCLUDE_DIR})
+        set(LORRAX_MPI_INCLUDE_DIR "$ENV{LORRAX_MPI_INCLUDE_DIR}" CACHE PATH "MPI header dir")
+    endif()
+    if(NOT DEFINED LORRAX_MPICH_LIB_DIR AND DEFINED ENV{LORRAX_MPICH_LIB_DIR})
+        set(LORRAX_MPICH_LIB_DIR "$ENV{LORRAX_MPICH_LIB_DIR}" CACHE PATH "MPI runtime lib dir")
+    endif()
+    if(LORRAX_MPICH_LIB_DIR AND NOT LORRAX_MPI_LIBRARY)
+        find_library(LORRAX_MPI_LIBRARY NAMES mpi HINTS "${LORRAX_MPICH_LIB_DIR}" NO_DEFAULT_PATH)
+    endif()
+    if(NOT LORRAX_MPI_INCLUDE_DIR OR NOT LORRAX_MPI_LIBRARY)
+        set(MPI_CXX_SKIP_MPICXX TRUE)
+        find_package(MPI COMPONENTS CXX REQUIRED)
+        if(NOT LORRAX_MPI_INCLUDE_DIR)
+            list(GET MPI_CXX_INCLUDE_DIRS 0 LORRAX_MPI_INCLUDE_DIR)
+        endif()
+        if(NOT LORRAX_MPI_LIBRARY)
+            set(LORRAX_MPI_LIBRARY ${MPI_CXX_LIBRARIES})
+        endif()
+    endif()
+endif()
 
 set(LORRAX_FFI_ROCM_SOURCES
-    phdf5/api.cc
-    phdf5/context.cc
-    phdf5/read_ffi.cc
-    phdf5/write_ffi.cc
     common/build_config.cc
     common/ctx_registry.cc
     common/rtc_build.cc
@@ -1491,6 +1744,14 @@ set(LORRAX_FFI_ROCM_SOURCES
     # Fused shard-local little-group projector (lg_project/: leg-neutral, hipRTC-built).
     lg_project/lg_project_device_ffi.cc
 )
+if(_rocm_have_phdf5)
+    list(PREPEND LORRAX_FFI_ROCM_SOURCES
+        phdf5/api.cc
+        phdf5/context.cc
+        phdf5/read_ffi.cc
+        phdf5/write_ffi.cc
+    )
+endif()
 # The sync-free active-subspace kernels' text for hipRTC (active_subspace/active_dev_src.h.in).
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/active_subspace/active_dev_kernel.h" LRX_ACTIVE_DEV_SRC)
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/active_subspace/active_dev_src.h.in"
@@ -1576,8 +1837,12 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/kdft/plane_gather_src.h.in"
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_CURRENT_SOURCE_DIR}/kdft/plane_gather_kernel.h")
 
-# Capability header: the shared template; only phdf5 is a claim on this leg.
-set(LORRAX_CFG_PHDF5 1)
+# Capability header: the shared template; record whether phdf5 was built.
+if(_rocm_have_phdf5)
+    set(LORRAX_CFG_PHDF5 1)
+else()
+    set(LORRAX_CFG_PHDF5 0)
+endif()
 foreach(_k CUSOLVERMP CUBLASMP CUFFT CAL FFTW3 SCALAPACK GEMM)
     set(LORRAX_CFG_${_k} 0)
 endforeach()
@@ -1597,9 +1862,17 @@ set_target_properties(lorrax_ffi_rocm PROPERTIES
 target_link_options(lorrax_ffi_rocm PRIVATE "LINKER:--enable-new-dtags")
 target_include_directories(lorrax_ffi_rocm SYSTEM PRIVATE
     "${LORRAX_XLA_FFI_INCLUDE_DIR}"
-    "${HDF5_INCLUDE_DIRS}"
-    "${LORRAX_MPI_INCLUDE_DIR}"
 )
+if(_rocm_have_phdf5)
+    target_include_directories(lorrax_ffi_rocm SYSTEM PRIVATE
+        "${HDF5_INCLUDE_DIRS}"
+        "${LORRAX_MPI_INCLUDE_DIR}"
+    )
+elseif(_rocm_have_elpa)
+    target_include_directories(lorrax_ffi_rocm SYSTEM PRIVATE
+        "${LORRAX_MPI_INCLUDE_DIR}"
+    )
+endif()
 target_include_directories(lorrax_ffi_rocm PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/common"
@@ -1607,7 +1880,13 @@ target_include_directories(lorrax_ffi_rocm PRIVATE
 )
 find_package(Threads REQUIRED)
 target_link_libraries(lorrax_ffi_rocm PRIVATE
-    ${HDF5_LIBRARIES} "${LORRAX_MPI_LIBRARY}" hip::host Threads::Threads ${CMAKE_DL_LIBS})
+    hip::host Threads::Threads ${CMAKE_DL_LIBS})
+if(_rocm_have_phdf5)
+    target_link_libraries(lorrax_ffi_rocm PRIVATE
+        ${HDF5_LIBRARIES} "${LORRAX_MPI_LIBRARY}")
+elseif(_rocm_have_elpa)
+    target_link_libraries(lorrax_ffi_rocm PRIVATE ${LORRAX_MPI_LIBRARY})
+endif()
 target_compile_options(lorrax_ffi_rocm PRIVATE -Wall -Wextra)
 target_link_options(lorrax_ffi_rocm PRIVATE "-Wl,--no-undefined")
 # PRIVATE SYMBOLS: the ROCM third of the KNOWN_FAILURES L1 fix (exports_rocm.map).
@@ -1621,13 +1900,13 @@ foreach(_s ${LORRAX_FFI_ROCM_SOURCES})
 endforeach()
 # ---- ELPA (AMD GPU kernels): the elpa/ family on this leg ------------------
 # ELPA 2026.02.001 built by config/frontier/build_elpa_hip.sh into its
-# content-keyed prefix (OpenMP, the LORRAX device-allocator patch, ScaLAPACK
+# content-keyed prefix (the LORRAX device-allocator patch, ScaLAPACK
 # static and hidden inside libelpa).  The handler runs on LORRAX's per-mesh MPI
 # context (cpp/mesh/, as ScaLAPACK does), compiled here with it.  libelpa
 # resolves its OpenBLAS (the prefix's copy) through its own RUNPATH.
-option(LORRAX_ROCM_HAVE_ELPA
-    "Build the ELPA eigh handler (needs config/frontier/build_elpa_hip.sh's prefix)" ON)
-if(LORRAX_ROCM_HAVE_ELPA)
+# Optional (-DLORRAX_ROCM_HAVE_ELPA=OFF or -DLORRAX_FFI_MPI=OFF) for ELPA-less
+# ROCm bring-up on generic AMD GPU workstations/clusters.
+if(_rocm_have_elpa)
     if(NOT DEFINED LORRAX_ELPA_ROCM_DIR AND DEFINED ENV{LORRAX_ELPA_ROCM_DIR})
         set(LORRAX_ELPA_ROCM_DIR "$ENV{LORRAX_ELPA_ROCM_DIR}")
     endif()
@@ -1642,17 +1921,26 @@ if(LORRAX_ROCM_HAVE_ELPA)
     unset(LORRAX_ELPA_LIBRARY CACHE)
     find_library(LORRAX_ELPA_LIBRARY NAMES elpa_openmp elpa
                  PATHS "${LORRAX_ELPA_ROCM_DIR}/lib" NO_DEFAULT_PATH NO_CACHE REQUIRED)
-    # The handler owns rocBLAS workspace attachment/query calls directly;
-    # libelpa's transitive dependency cannot satisfy our --no-undefined link.
-    find_package(rocblas CONFIG REQUIRED)
+    get_filename_component(_elpa_lib_name "${LORRAX_ELPA_LIBRARY}" NAME)
+    if(_elpa_lib_name MATCHES "elpa_openmp")
+        set(LORRAX_ELPA_HAS_OPENMP 1)
+    else()
+        set(LORRAX_ELPA_HAS_OPENMP 0)
+    endif()
+    # rocBLAS workspace calls are decoupled to RTLD_NOLOAD via common/gpu_blas.h.
     target_sources(lorrax_ffi_rocm PRIVATE mesh/context.cc elpa/eigh_ffi.cc)
     target_include_directories(lorrax_ffi_rocm SYSTEM PRIVATE ${_elpa_inc})
-    target_link_libraries(lorrax_ffi_rocm PRIVATE "${LORRAX_ELPA_LIBRARY}" roc::rocblas)
+    target_compile_definitions(lorrax_ffi_rocm PRIVATE
+        LORRAX_ELPA_HAS_OPENMP=${LORRAX_ELPA_HAS_OPENMP})
+    target_link_libraries(lorrax_ffi_rocm PRIVATE "${LORRAX_ELPA_LIBRARY}")
     get_target_property(_rp lorrax_ffi_rocm INSTALL_RPATH)
     set_target_properties(lorrax_ffi_rocm PROPERTIES
         INSTALL_RPATH "${_rp};${LORRAX_ELPA_ROCM_DIR}/lib")
-    message(STATUS "ELPA (hip): ${LORRAX_ELPA_ROCM_DIR} (${LORRAX_ELPA_LIBRARY})")
+    message(STATUS "ELPA (hip): ${LORRAX_ELPA_ROCM_DIR} (${LORRAX_ELPA_LIBRARY}, openmp=${LORRAX_ELPA_HAS_OPENMP})")
     message(STATUS "  mesh/context, elpa/eigh")
+else()
+    target_compile_definitions(lorrax_ffi_rocm PRIVATE LORRAX_ELPA_HAS_OPENMP=0)
+    message(STATUS "ELPA (hip): OFF (single-node / ELPA-less ROCm bring-up)")
 endif()
 else()
     message(FATAL_ERROR

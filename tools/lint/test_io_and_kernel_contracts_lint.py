@@ -87,7 +87,7 @@ _RULE_K2_ZERO_TOLERANCE_FILES = frozenset({
 #: Exact bidirectional ratchet (actual == budget) for verified small-buffer /
 #: non-accumulator loop ``lax.cond`` sites outside zero-tolerance GW kernels.
 _RULE_K2_RATCHET: dict[str, int] = {
-    "services/distrib_la/src/distrib_la/_native2d.py": 2,   # active-col / panel-pivot skip in native LU
+    "services/distrib_la/src/distrib_la/_native2d.py": 1,   # active-col / panel-pivot skip in native LU
     "services/lxkit/src/lxkit/collectives.py": 1,           # skip final ring ppermute step
     "src/centroid/face_gram.py": 1,                         # upper-triangle mirror write (i0 > j0)
     "src/centroid/refine_face.py": 1,                       # panel-bounded Gram TRS pair accumulation

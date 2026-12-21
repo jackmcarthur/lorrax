@@ -426,8 +426,8 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
 // has mma.sync f64 (8.x, 9.x, 10.x, 12.x); older SMs refuse at compile time, and the host never
 // asks for them (they take the FMA path).
 #if LRX_DMMA
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 800 && __CUDA_ARCH__ != 900)
-#error "LRX_DMMA requires full-rate FP64 tensor cores (sm_80 or sm_90)"
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 800 && __CUDA_ARCH__ != 900 && __CUDA_ARCH__ != 1000)
+#error "LRX_DMMA requires full-rate FP64 tensor cores (sm_80, sm_90, or sm_100)"
 #endif
 #if (LRX_TK % 4) != 0 || LRX_NT != 256
 #error "the DMMA path is laid out for 256 threads (8 warps) and TK a multiple of 4"

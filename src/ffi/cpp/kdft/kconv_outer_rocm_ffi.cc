@@ -51,7 +51,6 @@ namespace lorrax_ffi::kconv_outer_rocm {
 
 static constexpr long long kLds = LRX_LEG_BLOCK_LDS;   // the leg's block LDS (common/leg.h; 64 KiB on ROCM)
 static constexpr int kAxisMax = 40;                     // the stage's direct-DFT line (KDFT_KBOX_AXIS_MAX)
-static constexpr int kCUs = 110;                        // MI250X GCD compute units (kbox_unfold_ffi.cc kGridCap)
 static constexpr int kThreads = 512;                    // primary block size (8 wavefronts = 2 waves/SIMD on gfx90a)
 static constexpr int kAccMax = 32;                      // scalar decode accumulators per thread (complex)
 static constexpr int kMfmaTileMax = 10;                 // <= 160 AGPRs/lane at 512 threads (<= 256 total regs, 0 spills)
@@ -413,7 +412,7 @@ static ffi::Error KleadOuter(lrx::gpu::Stream stream, ffi::AnyBuffer L, ffi::Any
     g.nxb = (g.mx + b->tile.xb - 1) / b->tile.xb;
     g.nyb = (g.my + b->tile.yb - 1) / b->tile.yb;
     // Groups of (x block, a) pairs per (y block, b): about eight resident waves of items (the CUDA rule).
-    const long long slots = static_cast<long long>(kCUs) * b->tile.bpc;
+    const long long slots = static_cast<long long>(lrx::gpu::current_device_multiprocessor_count()) * b->tile.bpc;
     const long long base = g.nb * g.nyb, pairs = g.na * g.nxb;
     g.ngrp = std::max(1LL, std::min(pairs, (8 * slots + base - 1) / base));
     g.per = (pairs + g.ngrp - 1) / g.ngrp;
@@ -480,7 +479,7 @@ static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocato
     const int eff_bpc = b->use_mfma
         ? 1
         : std::min(b->tile.bpc, std::max(1, (b->minb >= 2 ? 1024 : 512) / b->threads));
-    const long long resident = static_cast<long long>(kCUs) * eff_bpc;
+    const long long resident = static_cast<long long>(lrx::gpu::current_device_multiprocessor_count()) * eff_bpc;
     const DecodePlan dp = plan_decode_grid(
         citems, pairs, bt, resident, slot_bytes, nk * g.na * g.mx * g.nb * g.my * 16);
     g.ngrp = dp.ngrp;

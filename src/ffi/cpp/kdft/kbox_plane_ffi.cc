@@ -41,7 +41,7 @@ static constexpr int kAxisMax = 40;                     // the stage's direct-DF
 static constexpr int kThreads256 = 256;
 static constexpr int kThreads512 = 512;
 static constexpr int kNoMax = 16;
-static constexpr int kGridCap = 110 * 16;               // grid-stride: 110 CUs (kbox_unfold_ffi.cc)
+static constexpr int kGridBlocksPerCu = 16;             // grid-stride: enough tiles in flight per CU
 
 static ffi::Error fail(const char* gate, const std::string& why,
                        ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
@@ -201,7 +201,8 @@ static ffi::Error PlaneImpl(lrx::gpu::Stream stream, ffi::AnyBuffer D, ffi::AnyB
     const void* fp = F.untyped_data();
     void* up = U->untyped_data();
     void* args[] = {(void*)&dp, (void*)&fp, (void*)&up, (void*)&g};
-    const long long blocks = std::min<long long>((g.ncols + b->no - 1) / b->no, kGridCap);
+    const long long grid_cap = static_cast<long long>(lrx::gpu::current_device_multiprocessor_count()) * kGridBlocksPerCu;
+    const long long blocks = std::min<long long>((g.ncols + b->no - 1) / b->no, grid_cap);
     const rtc::Result r = rtc::driver_api().LaunchKernel(b->fn, static_cast<unsigned>(blocks), 1, 1,
                                                          static_cast<unsigned>(b->threads), 1, 1,
                                                          static_cast<unsigned>(b->smem), reinterpret_cast<rtc::Stream>(stream),

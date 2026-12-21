@@ -20,6 +20,7 @@ Covers:
 from __future__ import annotations
 
 import pathlib
+import re
 import shutil
 import subprocess
 
@@ -47,6 +48,7 @@ def _write_hip_mock_headers(tmp_path: pathlib.Path) -> None:
 enum hipError_t { hipSuccess = 0, hipErrorOutOfMemory = 2 };
 typedef void* hipStream_t; typedef void* hipEvent_t; typedef void* hipModule_t; typedef void* hipFunction_t;
 enum hipMemcpyKind { hipMemcpyHostToDevice = 1, hipMemcpyDeviceToHost = 2, hipMemcpyDeviceToDevice = 3 };
+enum hipDeviceAttribute_t { hipDeviceAttributeMultiprocessorCount = 63 };
 #define hipStreamNonBlocking 1u
 #define hipEventDisableTiming 2u
 #define hipHostMallocDefault 0u
@@ -54,6 +56,7 @@ struct hipDeviceProp_t { char gcnArchName[256]; };
 extern "C" {
 const char* hipGetErrorName(hipError_t); const char* hipGetErrorString(hipError_t);
 hipError_t hipGetDevice(int*); hipError_t hipSetDevice(int);
+hipError_t hipDeviceGetAttribute(int*, hipDeviceAttribute_t, int);
 hipError_t hipStreamCreateWithFlags(hipStream_t*, unsigned); hipError_t hipStreamDestroy(hipStream_t);
 hipError_t hipStreamSynchronize(hipStream_t); hipError_t hipStreamWaitEvent(hipStream_t, hipEvent_t, unsigned);
 hipError_t hipEventCreateWithFlags(hipEvent_t*, unsigned); hipError_t hipEventDestroy(hipEvent_t);
@@ -161,7 +164,7 @@ def test_w42_active_gemm_zero_extra_lds_source_and_cache_key_contract():
     # Cache key bumped to invalidate stale 33,024 B cached .hsaco images.
     assert 'prog.extra_key = "mfma-d128-v2";' in ffi_cc
     assert "mfma-d128-v1" not in ffi_cc
-    assert "nq * ((m + 127) / 128) * ((n + 127) / 128) >= 220" in ffi_cc
+    assert "nq * ((m + 127) / 128) * ((n + 127) / 128) >= 2 * lrx::gpu::device_multiprocessor_count(dev)" in ffi_cc
     assert "useful(128) >= useful(64) - 0.05" in ffi_cc
 
 
@@ -400,8 +403,14 @@ def test_w42_reg_stages_inplace_final_stage_and_plane_zy_bitwise_parity(tmp_path
     assert "else if constexpr (M == P)" in core
     assert "if constexpr (NY == NZ && NY > 8)" in stage
     assert "for (int pass = 0; pass < 2; ++pass)" in stage
-    assert "#pragma unroll 1\n        for (int i = threadIdx.x; i < (k1 - k0) * groups; i += blockDim.x)" in krn
-    assert krn.count("#pragma unroll 1\n        for (int i = threadIdx.x; i < (k1 - k0) * groups; i += blockDim.x)") >= 2
+    assert re.search(
+        r"#pragma unroll 1\s+for \(int i = threadIdx\.x; i < \(k1 - k0\) \* groups; i \+= blockDim\.x\)",
+        krn,
+    )
+    assert len(re.findall(
+        r"#pragma unroll 1\s+for \(int i = threadIdx\.x; i < \(k1 - k0\) \* (?:groups|np); i \+= blockDim\.x\)",
+        krn,
+    )) >= 2
 
     if _CXX is None:
         pytest.skip("g++ not available")

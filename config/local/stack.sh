@@ -16,7 +16,8 @@ LORRAX_LOCAL_ROOT="${LORRAX_LOCAL_ROOT:-$(cd "$LORRAX_LOCAL_CONFIG_DIR/../.." &&
 LORRAX_LOCAL_ENV="${LORRAX_LOCAL_ENV:-$LORRAX_LOCAL_ROOT/.venv}"
 LORRAX_LOCAL_NATIVE="${LORRAX_LOCAL_NATIVE:-$LORRAX_LOCAL_ROOT/.native}"
 LORRAX_LOCAL_STAGE="${LORRAX_LOCAL_STAGE:-$LORRAX_LOCAL_NATIVE/cusolvermp-0.9.1_cuda13}"
-LORRAX_LOCAL_BUILD="${LORRAX_LOCAL_BUILD:-$LORRAX_LOCAL_ROOT/src/ffi/cpp/build_local}"
+LORRAX_LOCAL_BUILD="${LORRAX_LOCAL_BUILD:-$LORRAX_LOCAL_ROOT/src/ffi/cpp/build}"
+LORRAX_LOCAL_HOST_BUILD="${LORRAX_LOCAL_HOST_BUILD:-$LORRAX_LOCAL_ROOT/src/ffi/cpp/build_host}"
 
 # Parallel HDF5 is built from source against the distro OpenMPI (Ubuntu's
 # libhdf5-openmpi-dev is 1.10, below the 1.12 floor in docs/installation/ffi-build.md).
@@ -55,21 +56,30 @@ lorrax_local_nccl_root() {
 # leg links). The dependency closure (write_checkout_closure.py) refuses an MPI
 # it finds in no pinned directory, so it is pinned with the rest of the path.
 lorrax_local_mpi_libdir() {
-    local d; d="$(mpicc --showme:libdirs 2>/dev/null | awk '{print $1}')"
-    [[ -n "$d" && -e "$d/libmpi.so" ]] && dirname "$(readlink -f "$d/libmpi.so")"
+    command -v mpicc >/dev/null 2>&1 || return 0
+    local d; d="$(mpicc --showme:libdirs 2>/dev/null | awk '{print $1}' || true)"
+    [[ -n "$d" && -e "$d/libmpi.so" ]] && dirname "$(readlink -f "$d/libmpi.so")" || true
 }
 
 lorrax_local_runtime_ld_library_path() {
-    local site cu13; site="$(lorrax_local_site_packages)"; cu13="$(lorrax_local_cuda_root)"
-    printf '%s:%s:%s:%s:%s:%s:%s:%s\n' \
-        "$LORRAX_LOCAL_STAGE/lib" \
-        "$cu13/lib" \
-        "$site/nvidia/nccl/lib" \
-        "$site/nvidia/cudnn/lib" \
-        "$site/nvidia/nvshmem/lib" \
-        "$site/nvidia/cublasmp/cu13/lib" \
-        "$LORRAX_LOCAL_PHDF5/lib" \
-        "$(lorrax_local_mpi_libdir)"
+    local site cu13 mpi_dir; site="$(lorrax_local_site_packages)"; cu13="$(lorrax_local_cuda_root)"
+    mpi_dir="$(lorrax_local_mpi_libdir)"
+    local parts=(
+        "$LORRAX_LOCAL_STAGE/lib"
+        "$cu13/lib"
+        "$site/nvidia/nccl/lib"
+        "$site/nvidia/cudnn/lib"
+        "$site/nvidia/nvshmem/lib"
+        "$site/nvidia/cublasmp/cu13/lib"
+        "$LORRAX_LOCAL_PHDF5/lib"
+    )
+    [[ -n "$mpi_dir" ]] && parts+=("$mpi_dir")
+    local out="" p
+    for p in "${parts[@]}"; do
+        [[ -d "$p" ]] || continue
+        out="${out:+${out}:}${p}"
+    done
+    printf '%s\n' "$out"
 }
 
 lorrax_local_pythonpath() {

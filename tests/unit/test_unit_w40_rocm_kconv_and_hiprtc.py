@@ -282,7 +282,7 @@ def test_w40_stage_inventory_and_ppm_tau_kernel_rocm_parity(monkeypatch):
 
     # Verify ppm_tau_kernel passes live_in=None for both mathdx and ROCm kbox_wparent.
     src_kernel = inspect.getsource(PTK._sigma_subtile_kernel)
-    assert "fused_w_capable = (backend == \"mathdx\") or has_fused_w_parent(mesh_xy, kgrid, ns)" in src_kernel
+    assert "fused_w_capable = has_fused_w_parent(mesh_xy, kgrid, ns, backend=backend)" in src_kernel
     assert "live_in=(None if (fused_w_capable and use_fused_w) else rows_live)" in src_kernel
 
 

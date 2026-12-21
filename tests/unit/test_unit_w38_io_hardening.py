@@ -648,7 +648,7 @@ def test_p1_4_open_contig_writer_dvs_refusal_and_unlink_error(tmp_path, monkeypa
 
 
 def test_p1_5_shared_pools_cap_rebuild_and_refcounting(tmp_path, monkeypatch):
-    """Shared stripe/IO pools respect capped_stripe_workers across world_size transitions and refcounts."""
+    """Shared Lustre stripe pool tracks capped_stripe_workers while _SHARED_IO_POOL stays fixed at 4 threads."""
     from file_io import _rank_local_scratch as rls
     from file_io._disk_spill import ZDiskSpill
     from wfn_loader import loader as wl
@@ -658,7 +658,8 @@ def test_p1_5_shared_pools_cap_rebuild_and_refcounting(tmp_path, monkeypatch):
     assert wl._contig_io_threads(128) == 2
     assert wl._contig_io_threads(256) == 1
 
-    # 2) Pool rebuilds when _world_size() changes cap (1 -> 256 -> 1).
+    # 2) Lustre stripe pool rebuilds when _world_size() changes cap (1 -> 256 -> 1),
+    #    while _SHARED_IO_POOL stays fixed at 4 threads so read+write SerialLanes never deadlock at P >= 256.
     with monkeypatch.context() as mp:
         mp.setattr(rls, "_world_size", lambda: 1)
         sp1 = rls._get_shared_stripe_pool()
@@ -670,9 +671,9 @@ def test_p1_5_shared_pools_cap_rebuild_and_refcounting(tmp_path, monkeypatch):
         sp256 = rls._get_shared_stripe_pool()
         io256 = rls._get_shared_io_pool()
         assert sp256._max_workers == 1 and sp256 is not sp1
-        assert io256._max_workers == 1 and io256 is not io1
+        assert io256._max_workers == 4 and io256 is io1
 
-    # After monkeypatch exit (_world_size == 1 again), pools cleanly resize back to 4.
+    # After monkeypatch exit (_world_size == 1 again), Lustre stripe pool resizes back to 4.
     assert rls._get_shared_stripe_pool()._max_workers == 4
     assert rls._get_shared_io_pool()._max_workers == 4
 
@@ -1062,17 +1063,23 @@ def test_r2a_p0_3_pool_retirement_refcount_safe_and_no_fd_lock_inversion(tmp_pat
     )
     lock_states: list[bool] = []
     orig_acquire = rls.acquire_shared_stripe_pool
+    orig_acquire_nvme = rls.acquire_shared_nvme_stripe_pool
 
     def _spy_acquire():
         lock_states.append(sc._fd_lock.locked())
         return orig_acquire()
 
+    def _spy_acquire_nvme():
+        lock_states.append(sc._fd_lock.locked())
+        return orig_acquire_nvme()
+
     try:
         with monkeypatch.context() as mp:
             mp.setattr(rls, "acquire_shared_stripe_pool", _spy_acquire)
+            mp.setattr(rls, "acquire_shared_nvme_stripe_pool", _spy_acquire_nvme)
             pool = sc.stripe_pool(op_bytes=0)
             assert pool is not None
-        assert lock_states == [False], f"acquire_shared_stripe_pool called while holding _fd_lock: {lock_states}"
+        assert lock_states == [False], f"stripe pool acquire called while holding _fd_lock: {lock_states}"
     finally:
         sc.close(agree=False)
 

@@ -26,49 +26,27 @@ this checkout's Python source. Runtime adds the matching service packages.
 
 ### Fresh Python installation
 
-The following is the Python 3.12 setup used by the validated environment.
-Run it from the checkout on a login node. The AMD wheel index supplies the
-ROCm libraries and JAX plugin; PyPI supplies the matching JAX frontend and
-`jaxlib`. Keep these versions together.
+Run `config/frontier/setup_venv.sh` from the checkout on a login node. It loads
+`cray-python/3.12.12`, defaults off Frontier's 50 GB NFS `$HOME` quota whenever
+`$MEMBERWORK`, `$SCRATCH`, or `/lustre/orion` is available (override with
+`LORRAX_VENV_DIR` or `--venv`), pins JAX 0.9.1 and the `rocm-sdk` 7.14.1 wheels
+through `config/frontier/constraints.txt`, installs every workspace service in
+editable mode from `pyproject.toml`, and writes a freeze manifest:
 
 ```bash
-module load cray-python/3.12.12
-python3 -m venv "$HOME/envs/lx-jax091-rocm7141"
-source "$HOME/envs/lx-jax091-rocm7141/bin/activate"
-python -m pip install --upgrade pip
-export PIP_CONSTRAINT="$PWD/config/frontier/constraints.txt"
-python -m pip install --no-cache-dir \
-  --index-url https://repo.amd.com/rocm/whl-multi-arch/ \
-  'rocm[libraries,device-gfx90a]'
-python -m pip install --no-cache-dir \
-  --index-url https://repo.amd.com/rocm/whl-multi-arch/ \
-  --extra-index-url https://pypi.org/simple \
-  jax_rocm7_plugin jax_rocm7_pjrt
-python - <<'PYTHON'
-from pathlib import Path
-import subprocess
-import sys
-import tomllib
+bash config/frontier/setup_venv.sh
+# Or choose an explicit Lustre path:
+LORRAX_VENV_DIR="$MEMBERWORK/${SLURM_JOB_ACCOUNT:-mat280}/lorrax/envs/lx-jax091-rocm7141" \
+  bash config/frontier/setup_venv.sh
 
-root = Path.cwd()
-metadata = tomllib.loads((root / "pyproject.toml").read_text())
-packages = sorted({path for pattern in metadata["tool"]["uv"]["workspace"]["members"]
-                   for path in root.glob(pattern) if (path / "pyproject.toml").is_file()})
-editable = [arg for path in [*packages, root] for arg in ("-e", str(path))]
-subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir",
-                       "jax", "jaxlib", *editable, "pytest"])
-PYTHON
-unset PIP_CONSTRAINT
-python -m pip freeze > frontier-python-freeze.txt
+export LORRAX_OLCF_VENV="$MEMBERWORK/${SLURM_JOB_ACCOUNT:-mat280}/lorrax/envs/lx-jax091-rocm7141"
 source config/frontier/gpu_env.sh
 ```
 
 The editable package list comes from the checkout's workspace metadata;
-there is no second service roster to maintain. The helper and native build
-scripts do not create this environment. Retain its package manifest and,
-for an offline rebuild, the downloaded wheels with hashes. This recipe pins
-the validated GPU stack; it is not a lock for every transitive dependency.
-The pins live in `config/frontier/constraints.txt`; export it as
+there is no second service roster to maintain. Retain the freeze manifest
+written inside the venv and, for an offline rebuild, the downloaded wheels with
+hashes. The pins live in `config/frontier/constraints.txt`; export it as
 `PIP_CONSTRAINT` for any later `pip install` in this environment so nothing
 moves JAX off 0.9.1. The environment is not a uv environment: `uv sync`
 manages the checkout's `.venv` from `uv.lock` (JAX 0.12) and must not be
@@ -113,14 +91,18 @@ bash config/frontier/build_openblas_seq.sh
 
 | Shared dependency | Default prefix |
 |---|---|
-| Sequential, locking OpenBLAS | `$HOME/software/openblas_seq/install` |
-| ELPA | A content-keyed prefix under `$HOME/software/elpa_builds` |
+| Sequential, locking OpenBLAS | `$HOME/software/openblas_seq/install` (override via `LORRAX_OPENBLAS_ROOT` / `LORRAX_ROCM_BLAS_DIR`) |
+| ELPA (`OPENMP=0` RCCL default -> `libelpa.so.19`) | Content-keyed prefix under `${LORRAX_ELPA_ROOT:-${MEMBERWORK}/${SLURM_JOB_ACCOUNT:-mat280}/lorrax/elpa_builds}` (falls back to `$SCRATCH` or `/lustre/orion/...`; refuses to silently fill the 50 GB NFS `$HOME` quota) |
 
 `build_ffi_rocm.sh` builds ELPA if its matching completed prefix is absent;
-otherwise it verifies and reuses that prefix. These dependency installs are
-shared across checkouts. A new Python-only checkout does not require new
-OpenBLAS or ELPA builds. Do not use `--fresh` or remove those caches
-merely to rebuild the two LORRAX libraries.
+otherwise it verifies and reuses that prefix. `build_elpa_hip.sh` defaults to
+`LORRAX_ELPA_ARCH_FLAGS=-march=native` and auto-detects Cray `cc`/`CC`/`ftn`
+or standard `mpicc`/`mpicxx`/`mpif90`. For ELPA-less bring-up on generic
+non-Frontier ROCm machines (such as MI300X workstations/clusters), build with
+`scripts/build_ffi.sh --leg rocm --elpa off` (or `--mpi off` for single-node
+`P = 1`). These dependency installs are shared across checkouts. A new
+Python-only checkout does not require new OpenBLAS or ELPA builds. Do not use
+`--fresh` or remove those caches merely to rebuild the two LORRAX libraries.
 
 The site pins are in `config/frontier/ffi_mpi.sh` and the build scripts:
 
@@ -247,12 +229,15 @@ leg's closure record:
 python src/ffi/cpp/stage/seal_bundle.py \
   --rocm src/ffi/cpp/build_rocm/liblorrax_ffi_rocm.so \
   --host src/ffi/cpp/build_host/liblorrax_ffi_host.so \
-  --private-lib /path/to/recorded/libelpa_openmp.so.19 \
+  --private-lib /path/to/recorded/libelpa.so.19 \
   --output /path/to/new-persistent-bundle
 export LORRAX_FFI_ROCM_SO=/path/to/new-persistent-bundle/lib/liblorrax_ffi_rocm.so
 export LORRAX_FFI_HOST_SO=/path/to/new-persistent-bundle/lib/liblorrax_ffi_host.so
 bash config/frontier/verify.sh
 ```
+
+(If ELPA was built with the opt-in `LORRAX_ELPA_OPENMP=1` fallback, pass the
+recorded `libelpa_openmp.so.19` path instead.)
 
 Set both pins to the same bundle. The final verification runs in an allocation;
 for copied legs, supply the already verified FFTW prefix as described above.

@@ -58,8 +58,11 @@ _build_elpa() {
     local name
     local child=(HOME="$HOME" PATH=/usr/bin:/bin)
     [[ -z "${USER+x}" ]] || child+=(USER="$USER")
-    for name in LORRAX_OLCF_VENV LORRAX_OLCF_ROCM LORRAX_ROCM_BLAS_DIR \
-                LORRAX_ELPA_ROOT LORRAX_ELPA_GFX LORRAX_ELPA_OPENMP LORRAX_ELPA_MAKE_J; do
+    for name in MEMBERWORK SCRATCH SLURM_JOB_ACCOUNT ROCM_PATH \
+                LORRAX_OLCF_VENV LORRAX_OLCF_ROCM LORRAX_ROCM_BLAS_DIR \
+                LORRAX_ELPA_ROOT LORRAX_ELPA_GFX LORRAX_ELPA_OPENMP LORRAX_ELPA_MAKE_J \
+                LORRAX_ELPA_ARCH_FLAGS LORRAX_ELPA_GENERIC \
+                LORRAX_ELPA_CC LORRAX_ELPA_CXX LORRAX_ELPA_FC; do
         [[ -z "${!name+x}" ]] || child+=("$name=${!name}")
     done
     # $0 stays "bash" and the startup flags stay default: Frontier's profile

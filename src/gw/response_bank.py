@@ -515,12 +515,12 @@ class _Decided(_RoutedProgramMixin):
 
 def _dyson_plan(mesh_xy, n, backend, route, room):
     """The single actual-room LU route and its existing native-workspace guard."""
-    from distrib_la import plan, lu_workspace_bytes
+    from distrib_la import plan
     lu = plan("solve_lu", mesh_xy, backend=backend, n=n, batched_route=route, budget_bytes=room)
     if room is not None and lu.backend != "one_device":
         face = 16 * int(n) * int(n) // int(mesh_xy.size)
-        need = face + (lu_workspace_bytes(mesh_xy, n, np.complex128, room) if lu.backend == "cusolvermp"
-                       else min(2_000_000_000, face))
+        need = face + (lu.external_lu_workspace(n, np.complex128, room=room)
+                       if lu.supports_chunk_room else min(2_000_000_000, face))
         if need > room:
             raise RuntimeError(f"GATE response_dyson_capacity: the Dyson LU n={n} on the {lu.backend} "
                                f"mesh needs {need / 1e9:.2f} GB/rank beside its operands (factor face "
@@ -1205,7 +1205,7 @@ def _bank_execution(
                 receipt.setdefault("native_queries", []).append(dict(stage=stage, **native))
                 new += native["total"]
                 lu = getattr(kernel, "lu", None)
-                lu = lu if lu is not None and lu.backend == "cusolvermp" else None
+                lu = lu if lu is not None and getattr(lu, "supports_chunk_room", False) else None
                 if lu is not None:
                     from distrib_la import lu_workspace_query
                     ledger, n_lu = meta.tangential_capacity, int(args[0].shape[-1])
@@ -2555,9 +2555,8 @@ def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, 
                 raise ValueError("GATE response_capacity: compiled memory unavailable")
             lu = getattr(kernel, "lu", None)
             workspace = int(native)
-            if lu is not None and lu.backend == "cusolvermp":
-                from distrib_la import lu_workspace_bytes
-                workspace += lu_workspace_bytes(mesh_xy, int(n), np.complex128, lu.budget_bytes)
+            if lu is not None and getattr(lu, "supports_chunk_room", False):
+                workspace += lu.external_lu_workspace(int(n), np.complex128)
             phases.append((int(memory.argument_size_in_bytes) + kept,
                            compiled_new_bytes(executable) + workspace))
     return tuple(max(p[i] for p in phases) for i in (0, 1))
@@ -4152,14 +4151,18 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             io_started = time.monotonic()
             from .screening import psi_face_bytes_per_rank as _psi_f_b, vacate_psi_faces_for_class2 as _vacate_f
             from .w_isdf import dyson_contexts as _dyson_ctx
-            from distrib_la import lu_workspace_bytes as _lu_ws_b, mesh_platform as _mp_dyson
+            from distrib_la import (
+                lu_workspace_bytes as _lu_ws_b,
+                mesh_platform as _mp_dyson,
+                supports_donated_distributed_la as _sup_don_la,
+            )
             _mp_name = str(_mp_dyson(mesh_xy))
             _dyson_vac_eligible = (vertex is None and (root_holder.roots_staged or stream_bank is not None))
             _f_dyson = _psi_f_b(wfns, mesh_xy) if _dyson_vac_eligible else 0.0
             _is_dist_dyson = (receipt["algebra"]["execution"] != "local")
             _lu_ws_dyson = (
                 float(_lu_ws_b(mesh_xy, int(n), np.complex128))
-                if (_dyson_vac_eligible and _is_dist_dyson and _mp_name.upper() == "CUDA")
+                if (_dyson_vac_eligible and _is_dist_dyson and _sup_don_la(_mp_name, "solve_lu"))
                 else 0.0
             )
             _ctx_dyson = float(_dyson_ctx(_mp_name).fixed) if (_dyson_vac_eligible and _is_dist_dyson) else 0.0

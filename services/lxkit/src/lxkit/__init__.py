@@ -55,6 +55,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "device_vendor": ("lxkit.gate", "device_vendor"),
     "dial_key": ("lxkit.gate", "dial_key"),
     "mesh_ffi_platform": ("lxkit.gate", "mesh_ffi_platform"),
+    "normalize_platform": ("lxkit.gate", "normalize_platform"),
     "platform_from_env": ("lxkit.gate", "platform_from_env"),
     "rank0": ("lxkit.gate", "rank0"),
     "rank_id": ("lxkit.gate", "rank_id"),
@@ -143,7 +144,7 @@ __all__ = [
     # gate
     "Gate", "MODE_SPELLINGS", "MODE_HELP", "FFI_PLATFORM_MAP",
     "rank_id", "rank0", "announce_once", "reset_gate_state",
-    "device_vendor", "mesh_ffi_platform", "platform_from_env", "dial_key",
+    "device_vendor", "mesh_ffi_platform", "normalize_platform", "platform_from_env", "dial_key",
     # probe
     "ProbeResult", "AVAILABLE", "LibraryNotBuilt", "LibraryUnusable",
     "unknown_target", "not_loadable", "missing_symbol",

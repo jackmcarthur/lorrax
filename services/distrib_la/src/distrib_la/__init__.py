@@ -144,6 +144,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "lu_workspace_query": ("distrib_la.workspace", "lu_workspace_query"),
     "matmul_workspace_bytes_per_rank": ("distrib_la.workspace", "matmul_workspace_bytes_per_rank"),
     "provider_contexts": ("distrib_la.workspace", "provider_contexts"),
+    "release_workspace": ("distrib_la.workspace", "release_workspace"),
+    "supports_donated_distributed_la": ("distrib_la.workspace", "supports_donated_distributed_la"),
+    "distributed_tile_multiplier": ("distrib_la.workspace", "distributed_tile_multiplier"),
+    "lu_context_layouts": ("distrib_la.workspace", "lu_context_layouts"),
     # lazy distributed context lifecycle (trace/price pure key vs exec init)
     "pricing_only": ("distrib_la._cusolvermp", "pricing_only"),
     "record_traced_contexts": ("distrib_la._cusolvermp", "record_traced_contexts"),
@@ -211,6 +215,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "retain_leading_eigenvectors": ("distrib_la.polar", "retain_leading_eigenvectors"),
     # resolve
     "BACKEND_CHOICES": ("distrib_la.resolve", "BACKEND_CHOICES"),
+    "VENDOR_DISTRIBUTED_BACKENDS": ("distrib_la.resolve", "VENDOR_DISTRIBUTED_BACKENDS"),
+    "DISTRIBUTED_PROVIDERS": ("distrib_la.resolve", "DISTRIBUTED_PROVIDERS"),
     "CHOLESKY_BACKENDS": ("distrib_la.resolve", "CHOLESKY_BACKENDS"),
     "EIGH_BACKENDS": ("distrib_la.resolve", "EIGH_BACKENDS"),
     "LU_BACKENDS": ("distrib_la.resolve", "LU_BACKENDS"),
@@ -258,6 +264,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "distributed_chol_qr2": ("distrib_la.chol_qr", "distributed_chol_qr2"),
     "face_chol_qr2": ("distrib_la.chol_qr", "face_chol_qr2"),
     # distributed face Cholesky factor + repeated triangular solves
+    "CholeskyFacePlan": ("distrib_la._cholesky_face", "CholeskyFacePlan"),
+    "plan_cholesky_face": ("distrib_la._cholesky_face", "plan_cholesky_face"),
     "cholesky_factor": ("distrib_la._cholesky_face", "cholesky_factor"),
     "cholesky_handle_raw": ("distrib_la._cholesky_face", "cholesky_handle_raw"),
     "cholesky_solve": ("distrib_la._cholesky_face", "cholesky_solve"),
@@ -326,6 +334,7 @@ __all__ = [
     "all_ranks_agree", "checked_local_eigh", "checked_program", "checked_shapes", "native_eigh_jacobi",
     # native dense workspace queries (no allocation)
     "workspace_bytes_per_rank", "matmul_workspace_bytes_per_rank", "local_eigh_workspace", "local_lu_workspace", "eigh_stack_bytes", "eigh_stack_proposal", "resharded_eigh_scratch", "lu_workspace_bytes", "lu_workspace_model", "lu_workspace_query", "route_bytes", "staged_fits", "provider_contexts",
+    "release_workspace", "supports_donated_distributed_la", "distributed_tile_multiplier", "lu_context_layouts",
     "pricing_only", "record_traced_contexts", "ensure_traced_contexts",
     # polar / SVD
     "PolarPlan", "plan_polar_factor", "polar_factor",
@@ -344,7 +353,8 @@ __all__ = [
     "BATCHED_SCAN_UNROLL",
     # resolution
     "resolve_backend", "list_backends", "backend_module",
-    "BACKEND_CHOICES", "EIGH_BACKENDS", "CHOLESKY_BACKENDS", "LU_BACKENDS",
+    "BACKEND_CHOICES", "VENDOR_DISTRIBUTED_BACKENDS", "DISTRIBUTED_PROVIDERS",
+    "EIGH_BACKENDS", "CHOLESKY_BACKENDS", "LU_BACKENDS",
     "OPS", "NATIVE", "NATIVE2D", "ONE_DEVICE",
     "one_device_max_n", "one_device_round_n", "size_route_note",
     "mesh_platform", "mesh_is_cpu", "mesh_key",
@@ -358,6 +368,7 @@ __all__ = [
     "chol_qr2", "batched_chol_qr2", "batched_gram_right_svd",
     "batched_hermitian_subspace_eigh", "distributed_chol_qr2", "face_chol_qr2",
     # distributed face Cholesky factor + repeated triangular solves (potrf + potrs)
+    "CholeskyFacePlan", "plan_cholesky_face",
     "cholesky_factor", "cholesky_solve", "cholesky_workspace_bytes",
     "cholesky_handle_raw", "wrap_cholesky_handle", "resolve_cholesky_face_backend",
     "potrf_padded_extent", "potrf_padded_tile", "potrf_relabel_block", "potrf_effective_block",

@@ -393,6 +393,7 @@ def test_tangential_reduction_reciprocity_act_pair_round_and_bank_residence(mesh
 # ---------------------------------------------------------------------------
 
 def test_little_group_projection_fixed_q_lr_channels_ladder_cd_and_sector_sigma(mesh2x2, tmp_path, monkeypatch):
+    from common import gpu_utils
     from gw import lr_channels as LC, screening_bse as sb, restart_q_storage, w_isdf
     from gw.cd import sigma as cd
     from gw.ladder_head_fit import fit_ladder_head_actions
@@ -402,6 +403,8 @@ def test_little_group_projection_fixed_q_lr_channels_ladder_cd_and_sector_sigma(
     from gw.tangential_recipe import shared_real_pole_v1_r3b
     from runtime import aot_memory
     from symmetry_maps import build_qgrid_trs_policy, project_little_group_operator, qgrid_trs, trs_project_self_negative_q_rows
+
+    monkeypatch.setattr(gpu_utils, "shared_device_room", lambda *_a, **_kw: 1 << 30)
 
     rng = np.random.default_rng(700)
     # 1. project_little_group_operator (local/nonlocal, TRS/non-TRS, c64, fast cache & compact HLO)
@@ -1888,7 +1891,7 @@ def test_w17_response_pencil_threshold_and_rocm_safety(monkeypatch):
     from gw import response_pencil as rp
 
     assert rp._HOST_PENCIL_MAX_SIZE == 256
-    assert rp._ROCM_HOST_PENCIL_MAX_SIZE == 256
+    assert rp._host_pencil_max_size() == 256
 
     dp = rp.DevicePencils()
     compiles = _count_compiles(monkeypatch)
