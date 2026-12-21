@@ -91,6 +91,25 @@ if [[ -n "${LORRAX_GPU_DEVICE:-}" ]]; then
 fi
 
 if [[ -z "${_select_gpu_device}" ]]; then
+    # Mirror runtime/launch_env.py::_bind_rank_gpu: if the launcher / Slurm
+    # (--gpus-per-task=1 --gpu-bind=closest or cgroup containment) already
+    # exported a single visible GPU in CUDA/ROCR/HIP_VISIBLE_DEVICES, keep that
+    # exact assignment untouched — NEVER index it by SLURM_LOCALID and fall
+    # through to SLURM_JOB_GPUS, which puts local rank 0 (e.g. closest GCD 4 on
+    # Frontier) and local rank 4 (SLURM_JOB_GPUS[4]=4) onto the same GPU!
+    for _select_gpu_var in CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES \
+                           HIP_VISIBLE_DEVICES; do
+        _select_gpu_val="${!_select_gpu_var:-}"
+        if [[ -n "${_select_gpu_val}" && "${_select_gpu_val}" != *,* ]]; then
+            _select_gpu_device="${_select_gpu_val}"
+            _select_gpu_from="${_select_gpu_var} (single-GPU pre-bound)"
+            break
+        fi
+    done
+    unset -v _select_gpu_val
+fi
+
+if [[ -z "${_select_gpu_device}" ]]; then
     for _select_gpu_var in CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES \
                            HIP_VISIBLE_DEVICES SLURM_STEP_GPUS \
                            SLURM_JOB_GPUS; do
@@ -114,7 +133,7 @@ fi
 # because HIP indexes into the 1-GPU list already filtered by ROCR.
 _select_gpu_is_rocm=0
 case "${_select_gpu_from}" in
-    ROCR_VISIBLE_DEVICES|HIP_VISIBLE_DEVICES) _select_gpu_is_rocm=1 ;;
+    ROCR_VISIBLE_DEVICES*|HIP_VISIBLE_DEVICES*) _select_gpu_is_rocm=1 ;;
 esac
 if (( _select_gpu_is_rocm == 0 )); then
     if [[ -n "${ROCR_VISIBLE_DEVICES:-}" || -n "${HIP_VISIBLE_DEVICES:-}" ]]; then

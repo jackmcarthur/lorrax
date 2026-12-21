@@ -287,6 +287,34 @@ def test_w44_select_gpu_materializes_rocr_shim_before_exec(tmp_path):
     assert Path(out) == fake_hsa
 
 
+def test_w44_select_gpu_preserves_slurm_gpu_bind_closest_single_device():
+    """P0 regression gate: when Slurm (--gpus-per-task=1 --gpu-bind=closest on Frontier)
+    pre-binds ROCR_VISIBLE_DEVICES to a single GCD (e.g. rank 0 -> 4, rank 4 -> 2),
+    select_gpu.sh MUST preserve it and NEVER fall through to SLURM_JOB_GPUS."""
+    select_gpu = _REPO / "src" / "ffi" / "cpp" / "select_gpu.sh"
+    # Simulate Frontier Trento+MI250X --gpu-bind=closest mapping where rank 0 gets GCD 4
+    # and rank 4 gets GCD 2 while SLURM_JOB_GPUS=0,1,2,3,4,5,6,7.
+    closest_map = {0: "4", 1: "5", 2: "2", 3: "3", 4: "6", 5: "7", 6: "0", 7: "1"}
+    seen: list[str] = []
+    for local_id, expected_gcd in closest_map.items():
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "OMP_NUM_THREADS": "1",
+            "SLURM_LOCALID": str(local_id),
+            "ROCR_VISIBLE_DEVICES": expected_gcd,
+            "SLURM_JOB_GPUS": "0,1,2,3,4,5,6,7",
+            "SLURM_STEP_GPUS": "0,1,2,3,4,5,6,7",
+        }
+        got = subprocess.check_output(
+            ["bash", str(select_gpu), "bash", "-c", 'printf "%s" "${ROCR_VISIBLE_DEVICES:-}"'],
+            env=env,
+            text=True,
+        ).strip()
+        assert got == expected_gcd, f"rank {local_id}: expected GCD {expected_gcd}, got {got}"
+        seen.append(got)
+    assert len(set(seen)) == 8, f"duplicate GPU assignments across ranks: {seen}"
+
+
 def test_w44_production_report_formats_fg_and_total_compile_time():
     from common import report_blocks as blocks
     from common.production_report import format_compile_summary
