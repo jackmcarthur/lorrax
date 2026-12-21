@@ -285,7 +285,23 @@ def _format_ffi_routes_value(
         else {"CUDA": "device", "ROCM": "device", "cpu": "interval"}.get(platform)
     )
 
-    trivial_dense = frozenset({"local", "local-batch", "replicated"})
+    trivial_dense = frozenset({
+        "local", "local-batch", "replicated", "batch_reshard",
+        "first", "scan", "backend_batched",
+    })
+
+    def _is_nontrivial_dense_la_route(tok: str) -> bool:
+        rl = str(tok or "").strip().lower()
+        if not rl or rl in trivial_dense:
+            return False
+        return (
+            rl == "distributed-face"
+            or rl == "distributed"
+            or rl.startswith("distributed-")
+            or rl.startswith("host-staged")
+            or rl in {"cusolvermp", "scalapack", "elpa", "rocsolver"}
+        )
+
     dense_seen: list[str] = []
     for d in decisions or ():
         r = str(getattr(d, "route", "") or "").strip()
@@ -297,9 +313,8 @@ def _format_ffi_routes_value(
         site = str(row.get("site", "") or "").lower()
         r = str(row.get("route", "") or "").strip()
         if (
-            r
-            and r.lower() not in trivial_dense
-            and ("distrib_la" in site or not dense_seen)
+            "distrib_la" in site
+            and _is_nontrivial_dense_la_route(r)
             and r not in dense_seen
         ):
             dense_seen.append(r)

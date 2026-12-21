@@ -144,12 +144,20 @@ def _inspect_centroids(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
     return f"{n_rows} sites" + (f" ({sp.note})" if sp.note else ""), None
 
 
-def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
+def _inspect_h5(path: str, sp: InputFileSpec, *, open_h5: dict | None = None) -> tuple[str, str | None]:
+    from contextlib import nullcontext
     import h5py
     from file_io.commit_state import GUARD_SETTLE_S, open_h5_settled
     name = os.path.basename(path)
     try:
-        with open_h5_settled(path, "r", settle_s=GUARD_SETTLE_S) as h5:
+        if open_h5 is not None:
+            real_p = os.path.realpath(path)
+            if real_p not in open_h5:
+                open_h5[real_p] = open_h5_settled(path, "r", settle_s=GUARD_SETTLE_S)
+            cm = nullcontext(open_h5[real_p])
+        else:
+            cm = open_h5_settled(path, "r", settle_s=GUARD_SETTLE_S)
+        with cm as h5:
             k = sp.kind
             if k == "dipole":
                 grp = h5["dipole"] if ("dipole" in h5 and isinstance(h5["dipole"], h5py.Group)) else h5
@@ -246,7 +254,12 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                 if sp.min_bands is not None and nb is not None and nb < int(sp.min_bands):
                     return f"bands [1:{nb}]", _gate("input_bands_insufficient", f"{name} covers band {nb}; want >= {sp.min_bands}", sp)
                 b_txt = f"[{int(b0) + 1}:{int(b1)}]" if (b0 is not None and b1 is not None) else (f"[1:{nb}]" if nb else "")
-                k_txt = f"{int(grp[lk_key].shape[0])} IBZ k" if lk_key else (f"{int(grp[vl_key].shape[1])} k vel" if vl_key else "")
+                vel_ref = bool(_scalar_h5(grp, "velocity_dft_from_dipole") or 0)
+                k_txt = (
+                    f"{int(grp[lk_key].shape[0])} IBZ k" if lk_key
+                    else (f"{int(grp[vl_key].shape[1])} k vel" if vl_key
+                          else ("vel via /dipole" if vel_ref else ""))
+                )
                 parts = [p for p in (k_txt, f"bands {b_txt}" if b_txt else "") if p]
                 note = f" ({sp.note})" if sp.note else ""
                 return (", ".join(parts) + note) if parts else (sp.note or "ok"), None
@@ -294,7 +307,7 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
         return "unreadable", _gate("input_file_invalid", f"cannot open {sp.role} ({name}): {exc}", sp)
 
 
-def _inspect_one(sp: InputFileSpec) -> tuple[InputFileRow | None, str | None]:
+def _inspect_one(sp: InputFileSpec, *, open_h5: dict | None = None) -> tuple[InputFileRow | None, str | None]:
     if not sp.path:
         return (None, _gate("input_file_missing", f"required {sp.role} was not specified", sp)) if sp.required else (None, None)
     path = os.fspath(sp.path)
@@ -311,8 +324,12 @@ def _inspect_one(sp: InputFileSpec) -> tuple[InputFileRow | None, str | None]:
         sz = "-"
     if sp.kind in ("wfn", "deck", "upf", "generic", "galerkin_cache"):
         return InputFileRow(sp.role, name, sz, sp.note or "ok"), None
-    fn = _inspect_centroids if sp.kind == "centroids" else _inspect_eqp if sp.kind == "eqp" else _inspect_h5
-    detail, err = fn(path, sp)
+    if sp.kind == "centroids":
+        detail, err = _inspect_centroids(path, sp)
+    elif sp.kind == "eqp":
+        detail, err = _inspect_eqp(path, sp)
+    else:
+        detail, err = _inspect_h5(path, sp, open_h5=open_h5)
     return InputFileRow(sp.role, name, sz, detail), err
 
 
@@ -326,12 +343,20 @@ def validate_input_files(
     """Verify declared inputs on rank 0 and broadcast rows + errors."""
     def _run():
         rows, errs = [], []
-        for sp in specs:
-            r, e = _inspect_one(sp)
-            if e is not None:
-                errs.append(e)
-            if r is not None:
-                rows.append((r.role, r.filename, r.size, r.details))
+        open_h5: dict[str, object] = {}
+        try:
+            for sp in specs:
+                r, e = _inspect_one(sp, open_h5=open_h5)
+                if e is not None:
+                    errs.append(e)
+                if r is not None:
+                    rows.append((r.role, r.filename, r.size, r.details))
+        finally:
+            for h in open_h5.values():
+                try:
+                    h.close()
+                except (OSError, RuntimeError):
+                    pass
         return rows, errs
 
     if collective:

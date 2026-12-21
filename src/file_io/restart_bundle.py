@@ -7103,7 +7103,7 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
 
 
 def dipole_operator_mismatches(path, *, skip_vnl, vnl_mode, hubbard=None,
-                               bispinor=None, bispinor_run=False):
+                               bispinor=None, bispinor_run=False, mesh=None):
     """``[(stamp, file value, run value)]`` for the velocity-operator stamps of
     ``dipole.h5`` that differ from the run's; an absent stamp counts as different
     (the operator that built the file cannot be named).  ``hubbard`` (``'none'``
@@ -7119,11 +7119,17 @@ def dipole_operator_mismatches(path, *, skip_vnl, vnl_mode, hubbard=None,
     from .dipole import require_dipole_format
     from .onebody import open_onebody_group
     want = {"prov_skip_vnl": skip_vnl, "prov_vnl_mode": vnl_mode}
-    with open_h5_settled(str(path), "r") as h5:
-        grp, _ = open_onebody_group(h5, "dipole")
-        require_dipole_format(grp.attrs, dipole_path=path)
-        attrs = {k: grp.attrs[k] for k in (*want, "prov_hubbard", "prov_bispinor")
-                 if k in grp.attrs}
+
+    def _read_attrs():
+        with open_h5_settled(str(path), "r") as h5:
+            grp, _ = open_onebody_group(h5, "dipole")
+            require_dipole_format(grp.attrs, dipole_path=path)
+            return {k: grp.attrs[k] for k in (*want, "prov_hubbard", "prov_bispinor")
+                    if k in grp.attrs}
+
+    attrs = rank0_read_payload(
+        str(path), stage="dipole.operator_mismatches",
+        read=_read_attrs, mesh=mesh)
     bad = [(k, attrs.get(k, "<absent>"), v) for k, v in want.items()
            if k not in attrs or _prov_ne(attrs[k], v)]
     got_hub = attrs.get("prov_hubbard", "none")
@@ -7241,6 +7247,7 @@ def validate_kin_ion_against_run(
 	expected_ngkmax: int | None = None,
 	expected_pseudopotentials=None,
 	allow_legacy: bool | None = None,
+	mesh=None,
 	print_fn=print,
 ) -> dict:
 	"""Validate pristine kinetic+ionic provenance before its slab is read.
@@ -7250,16 +7257,27 @@ def validate_kin_ion_against_run(
 	indexes the unfolded slab with) is checked against the file's own
 	(:func:`check_kpoints_against_run`). Also enforces WFN fingerprint, SOC,
 	2D truncation, FFT grid, ngkmax, and pseudopotential provenance stamps
-	written by ``gw.kin_ion_io``."""
+	written by ``gw.kin_ion_io``.  Reads HDF5 metadata once on rank 0 via
+	:func:`rank0_read_payload` so peers never storm Lustre MDS."""
 	raw_path = os.fspath(h5_path)
-	if not os.path.exists(raw_path):
-		raise FileNotFoundError(f"kin_ion file not found: {raw_path}")
-	with open_h5_settled(raw_path, "r") as h5:
-		attrs = _read_kin_ion_provenance_from_handle(h5, h5_path=raw_path)
-		if kpoints_full_crys is not None:
-			_check_kpoints_from_handle(
-				h5, os.path.basename(raw_path), kpoints_full_crys,
-				print_fn=print_fn)
+
+	def _read_kin_ion_meta():
+		if not os.path.exists(raw_path):
+			raise FileNotFoundError(f"kin_ion file not found: {raw_path}")
+		with open_h5_settled(raw_path, "r") as h5:
+			attrs_l = _read_kin_ion_provenance_from_handle(h5, h5_path=raw_path)
+			if kpoints_full_crys is not None:
+				_check_kpoints_from_handle(
+					h5, os.path.basename(raw_path), kpoints_full_crys,
+					print_fn=print_fn)
+		fp_l = expected_wfn_fingerprint
+		if fp_l is None and wfn is not None:
+			from common.parallel_transport import wfn_fingerprint as _wfn_fp
+			fp_l = _wfn_fp(wfn)
+		return attrs_l, fp_l
+
+	attrs, want_fp = rank0_read_payload(
+		raw_path, stage="kin_ion.validate", read=_read_kin_ion_meta, mesh=mesh)
 	if bool(attrs.get("has_hartree", False)):
 		raise ValueError(
 			"kin_ion.h5 has has_hartree=True: this retired format folds V_H "
@@ -7305,10 +7323,6 @@ def validate_kin_ion_against_run(
 		return str(val).strip()
 
 	_legacy_ok = allow_legacy_unstamped() if allow_legacy is None else bool(allow_legacy)
-	want_fp = expected_wfn_fingerprint
-	if want_fp is None and wfn is not None:
-		from common.parallel_transport import wfn_fingerprint as _wfn_fp
-		want_fp = _wfn_fp(wfn)
 	if expected_fft_grid is None and wfn is not None and getattr(wfn, "fft_grid", None) is not None:
 		expected_fft_grid = wfn.fft_grid
 	if expected_ngkmax is None and wfn is not None and getattr(wfn, "ngkmax", None) is not None:
@@ -8182,7 +8196,6 @@ def check_dipole_provenance(
         _DIPOLE_Q0_OPERATOR_SCHEME,
         _PROV_ATTRS,
         _prov_show,
-        wfn_fingerprint,
     )
     from .dipole import (
         DIPOLE_DATASET,
@@ -8193,7 +8206,10 @@ def check_dipole_provenance(
     )
     from .onebody import open_onebody_group
     from common import sanity
-    from common.parallel_transport import fingerprint_from_binding
+    from common.parallel_transport import (
+        fingerprint_from_binding,
+        wfn_fingerprint_collective,
+    )
 
     def _read_dipole_prov():
         try:
@@ -8283,7 +8299,7 @@ def check_dipole_provenance(
             "prov_q0_operator_scheme": _DIPOLE_Q0_OPERATOR_SCHEME}
     if fingerprint_checkable:
         want["prov_wfn_sha256"] = (
-            wfn_fingerprint(wfn)
+            wfn_fingerprint_collective(wfn, mesh=mesh)
             if wfn_fingerprint_binding is None
             else fingerprint_from_binding(wfn_fingerprint_binding, wfn))
     optional = {

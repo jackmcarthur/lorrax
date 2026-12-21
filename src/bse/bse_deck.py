@@ -401,14 +401,16 @@ def resolve_qp_rotations_file(
     return cand
 
 
-def check_dipole_operator(params: dict, named: set, dipole_path: str | None) -> None:
+def check_dipole_operator(
+    params: dict, named: set, dipole_path: str | None, *, mesh=None,
+) -> None:
     """``use_momentum`` / ``use_velocity``: assert which operator ``dipole_path`` holds.
 
     BerkeleyGW picks the operator in absorption.inp; LORRAX picks it when the
     dipole file is made (``psp.get_dipole_mtxels``, ``--skip-vnl`` = p alone).
     The keys are therefore checked against the file's ``skip_vnl`` stamp.
     """
-    from file_io.commit_state import open_h5_settled
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
     from file_io.onebody import open_onebody_group
     given = [k for k in ("use_momentum", "use_velocity")
              if k in named and as_bool(k, params[k])]
@@ -420,9 +422,15 @@ def check_dipole_operator(params: dict, named: set, dipole_path: str | None) -> 
     if dipole_path is None:
         raise DeckError(f"`{given[0]}` names the operator of the dipole file, and this run "
                         f"reads none (set `dipole_file`)")
-    with open_h5_settled(dipole_path, "r") as f:
-        grp, _ = open_onebody_group(f, "dipole")
-        skip = bool(grp.attrs.get("skip_vnl", False))
+
+    def _read_skip_vnl() -> bool:
+        with open_h5_settled(dipole_path, "r") as f:
+            grp, _ = open_onebody_group(f, "dipole")
+            return bool(grp.attrs.get("skip_vnl", False))
+
+    skip = bool(rank0_read_payload(
+        dipole_path, stage="bse.check_dipole_operator",
+        read=_read_skip_vnl, mesh=mesh))
     momentum = given[0] == "use_momentum"
     if momentum != skip:
         have = "p alone (momentum)" if skip else "p + i[V_NL, r] (velocity)"

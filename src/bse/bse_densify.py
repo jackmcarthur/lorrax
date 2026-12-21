@@ -2018,16 +2018,16 @@ def _read_stored_velocity_sharded(path, *, wfn, wfn_path, sym, mesh, band_range)
     """Read parent velocity rows directly into 2D-sharded ``P(None, None, 'x', 'y')`` tiles.
 
     Authenticates the artifact identically to ``bandstructure.orbital.stored_velocity``
-    and uses ``read_dipole_parent_window(..., carrier=nbp)`` (or the ``onebody.h5``
-    ``/dipole`` group reader) so no full ``(n_parent, 3, nb, nb)`` host or
-    replicated device stack is materialized.
+    and uses ``read_dipole_parent_window(..., carrier=nbp)`` (which transparently
+    resolves both ``onebody.h5:/dipole`` and legacy ``dipole.h5``) so no full
+    ``(n_parent, 3, nb, nb)`` host or replicated device stack is materialized.
     """
     from file_io.dipole import velocity_stamp
-    from file_io.onebody import detect_slab_group
     from file_io.restart_bundle import read_dipole_parent_window
     from runtime.padding import padded_axis
 
-    label, basis_kind, energies = velocity_stamp(path, wfn=wfn, wfn_path=wfn_path)
+    label, basis_kind, energies = velocity_stamp(
+        path, wfn=wfn, wfn_path=wfn_path, mesh=mesh)
     if basis_kind == "qp" and not label.startswith("v_DFT +"):
         raise ValueError(
             f"GATE qp_velocity_sigma_term: {path} is a QP-basis velocity "
@@ -2038,16 +2038,9 @@ def _read_stored_velocity_sharded(path, *, wfn, wfn_path, sym, mesh, band_range)
     b0, b1 = (int(b) for b in band_range)
     nb_fit = b1 - b0
     nbp = int(padded_axis(nb_fit, mesh, name="densified velocity bands").carrier)
-    slab_grp = detect_slab_group(path, "dipole", mesh=mesh)
-    if slab_grp:
-        parents_sh = _read_dipole_parent_window_onebody(
-            path, rows, b0, b1, nk_full=int(sym.nk_tot), mesh=mesh,
-            carrier=nbp, slab_group=slab_grp,
-        )
-    else:
-        parents_sh = read_dipole_parent_window(
-            path, rows, b0, b1, nk_full=int(sym.nk_tot), mesh=mesh, carrier=nbp,
-            require_square=True)
+    parents_sh = read_dipole_parent_window(
+        path, rows, b0, b1, nk_full=int(sym.nk_tot), mesh=mesh, carrier=nbp,
+        require_square=True)
     return _ShardedVelocityParents(parents_sh, nb_fit), energies[rows], label, path
 
 

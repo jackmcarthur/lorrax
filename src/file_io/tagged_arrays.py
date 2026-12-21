@@ -1014,7 +1014,9 @@ def _extract_screening_section(cfg, meta, extra: dict) -> dict:
     return _canon_json_value(base)
 
 
-def _extract_head_section(cfg, meta, extra: dict) -> dict:
+def _extract_head_section(cfg, meta, extra: dict, *, mesh=None) -> dict:
+    from .dipole import dipole_identity_sha256
+
     head = getattr(cfg, "head", None) if cfg is not None else None
     paths = getattr(cfg, "paths", None) if cfg is not None else None
     hc = extra.get("head_correction", getattr(head, "correction", None) if head is not None else None)
@@ -1025,14 +1027,20 @@ def _extract_head_section(cfg, meta, extra: dict) -> dict:
             getattr(paths, "dipole_file", None)
             or getattr(head, "dipole_file", None)
             or getattr(cfg, "dipole_file", None)
+            or getattr(paths, "onebody_file", None)
+            or getattr(cfg, "onebody_file", None)
         )
         if dip_path:
-            dip_sha = file_content_sha256(dip_path)
+            dip_sha = dipole_identity_sha256(
+                dip_path, mesh=mesh, collective=(mesh is not None),
+            )
     hd_sha = extra.get("head_dense_sha256")
     if hd_sha is None and head is not None:
         hd_path = getattr(head, "dense_file", getattr(head, "head_dense_file", None))
         if hd_path:
-            hd_sha = file_content_sha256(hd_path)
+            hd_sha = dipole_identity_sha256(
+                hd_path, mesh=mesh, collective=(mesh is not None),
+            )
     base = {
         "head_correction": _policy_scalar(hc),
         "head_minibz_average": _policy_scalar(hm),
@@ -1043,6 +1051,26 @@ def _extract_head_section(cfg, meta, extra: dict) -> dict:
         "omega_p_sha256": str(extra.get("omega_p_sha256") or ""),
         "b_p_sha256": str(extra.get("b_p_sha256") or ""),
     }
+    if head is not None:
+        mhm = str(getattr(head, "metal_head_model", "drude") or "drude").strip().lower()
+        if mhm != "drude":
+            base["metal_head_model"] = mhm
+        for mk in (
+            "metal_drude_omega_p_ev",
+            "metal_kappa_tf_bohr",
+            "drude_gamma0_ev",
+            "drude_gamma_width_ev",
+        ):
+            mv = getattr(head, mk, None)
+            if mv is not None:
+                # Only stamp non-default metallic overrides/broadenings to preserve
+                # legacy insulator digest stability while invalidating on any change.
+                if mk in ("metal_drude_omega_p_ev", "metal_kappa_tf_bohr"):
+                    base[mk] = _policy_scalar(mv)
+                elif mk == "drude_gamma0_ev" and abs(float(mv) - 0.15) > 1.0e-12:
+                    base[mk] = _policy_scalar(mv)
+                elif mk == "drude_gamma_width_ev" and abs(float(mv) - 10.0) > 1.0e-12:
+                    base[mk] = _policy_scalar(mv)
     for k, v in extra.items():
         base[k] = v
     return _canon_json_value(base)
@@ -1123,6 +1151,7 @@ def build_artifact_identity(
     meta=None,
     sections: tuple[str, ...] = ARTIFACT_IDENTITY_SECTIONS,
     extras: dict | None = None,
+    mesh=None,
 ) -> dict:
     """Build canonical ``{"schema": 1, "sections": {...}, "section_digests": {...}, "digest": ...}``.
 
@@ -1147,7 +1176,7 @@ def build_artifact_identity(
         elif sec == "screening":
             built[sec] = _extract_screening_section(cfg, meta, sec_extra)
         elif sec == "head":
-            built[sec] = _extract_head_section(cfg, meta, sec_extra)
+            built[sec] = _extract_head_section(cfg, meta, sec_extra, mesh=mesh)
         elif sec == "occupations":
             built[sec] = _extract_occupations_section(cfg, meta, sec_extra)
         elif sec == "window":

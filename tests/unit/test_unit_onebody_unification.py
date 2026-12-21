@@ -735,16 +735,21 @@ def test_onebody_end_to_end_single_wfn_read_and_exact_parity_with_standalone(tmp
         en_full_st = read_band_energies(st_dip)
         assert en_full_ob.shape == (27, 10)
         np.testing.assert_allclose(en_full_ob, en_full_st, rtol=0, atol=1e-14)
-        for ds in (
-            VELOCITY_DFT_DATASET,
-            VELOCITY_KINETIC_DATASET,
-            CONNECTION_CART_DATASET,
-            CONNECTION_REDUCED_DATASET,
-            SINGULAR_VALUES_DATASET,
-        ):
-            np.testing.assert_allclose(
-                ob[f"parallel_transport/{ds}"][:], fp[ds][:], rtol=0, atol=1e-12,
-            )
+        # Compact PT layout: unused berry_connection_* omitted by default,
+        # velocity_dft_cart delegated to /dipole/dipole_cart (no duplicate slab),
+        # and velocity_kinetic_cart stored on the IBZ star wedge (nrk=4 < nk=27).
+        assert CONNECTION_CART_DATASET not in ob["parallel_transport"]
+        assert CONNECTION_REDUCED_DATASET not in ob["parallel_transport"]
+        assert VELOCITY_DFT_DATASET not in ob["parallel_transport"]
+        assert int(ob["parallel_transport/velocity_dft_from_dipole"][()]) == 1
+        assert int(ob["parallel_transport/pt_k_storage_ibz"][()]) == 1
+        assert ob[f"parallel_transport/{VELOCITY_KINETIC_DATASET}"].shape == (3, 4, 10, 10)
+        np.testing.assert_allclose(
+            ob[f"parallel_transport/{SINGULAR_VALUES_DATASET}"][:],
+            fp[SINGULAR_VALUES_DATASET][:], rtol=0, atol=1e-12,
+        )
+        fp_v_dft = np.asarray(fp[VELOCITY_DFT_DATASET][:])
+        fp_v_kin = np.asarray(fp[VELOCITY_KINETIC_DATASET][:])
 
     # Group-aware dipole velocity_stamp + PT validator & loaders work directly on onebody.h5
     with WfnLoader(str(wfn_path), mesh=mesh) as wfn:
@@ -767,11 +772,18 @@ def test_onebody_end_to_end_single_wfn_read_and_exact_parity_with_standalone(tmp
         from file_io.slab_io import SlabIO
 
         with SlabIO(str(ob_path), mode="r", mesh=mesh) as pt_io:
-            conn = np.asarray(load_parallel_transport_tensor(
-                pt_io, CONNECTION_CART_DATASET, mesh=mesh, nk=27, nb_storage=10,
+            v_dft_ob = np.asarray(load_parallel_transport_tensor(
+                pt_io, VELOCITY_DFT_DATASET, mesh=mesh, nk=27, nb_storage=10,
                 nb_logical=10, group="parallel_transport",
             ))
-            assert conn.shape == (3, 27, 10, 10)
+            assert v_dft_ob.shape == (3, 27, 10, 10)
+            np.testing.assert_allclose(v_dft_ob, fp_v_dft, rtol=0, atol=1e-12)
+            v_kin_ob = np.asarray(load_parallel_transport_tensor(
+                pt_io, VELOCITY_KINETIC_DATASET, mesh=mesh, nk=27, nb_storage=10,
+                nb_logical=10, group="parallel_transport",
+            ))
+            assert v_kin_ob.shape == (3, 27, 10, 10)
+            np.testing.assert_allclose(v_kin_ob, fp_v_kin, rtol=0, atol=1e-12)
             sv = load_link_singular_values(
                 pt_io, nb_logical=10, group="parallel_transport",
             )
@@ -893,7 +905,11 @@ def test_onebody_streamed_path_matches_monolithic_parity(tmp_path, monkeypatch):
     assert r_stream.streamed is True
     assert r_stream.k_tile == 2
 
-    from file_io.parallel_transport import CONNECTION_CART_DATASET
+    from file_io.parallel_transport import (
+        LINKS_DATASET,
+        SINGULAR_VALUES_DATASET,
+        VELOCITY_KINETIC_DATASET,
+    )
 
     with h5py.File(mono_path, "r") as fm, h5py.File(stream_path, "r") as fs:
         np.testing.assert_allclose(
@@ -902,11 +918,12 @@ def test_onebody_streamed_path_matches_monolithic_parity(tmp_path, monkeypatch):
         np.testing.assert_allclose(
             fs["dipole/dipole_cart"][:], fm["dipole/dipole_cart"][:], rtol=0, atol=1e-12,
         )
-        np.testing.assert_allclose(
-            fs[f"parallel_transport/{CONNECTION_CART_DATASET}"][:],
-            fm[f"parallel_transport/{CONNECTION_CART_DATASET}"][:],
-            rtol=0, atol=1e-12,
-        )
+        for ds in (LINKS_DATASET, VELOCITY_KINETIC_DATASET, SINGULAR_VALUES_DATASET):
+            np.testing.assert_allclose(
+                fs[f"parallel_transport/{ds}"][:],
+                fm[f"parallel_transport/{ds}"][:],
+                rtol=0, atol=1e-12,
+            )
 
 
 def test_onebody_soc_nspinor2_and_hall_single_wfn_read(tmp_path):

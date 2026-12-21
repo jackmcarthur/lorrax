@@ -1348,6 +1348,20 @@ _DEFAULTS = {
     # (gw.qsgw_head.drude_memory_damping); Gamma must be positive.
     "head_drude_gamma0_ev": 0.0,
     "head_drude_gamma_width_ev": 1.0,
+    # Metals: scalar/2c dynamic q->0 intraband model:
+    #   "drude"    (default): static Thomas-Fermi at z=0, generalized Drude D r(z)/z^2 dynamically.
+    #   "lindhard": local-field-rescaled anisotropic Lindhard velocity atoms bridging
+    #               Thomas-Fermi <-> Landau particle-hole continuum <-> generalized Drude,
+    #               with the quadrature-converged generalized Drude M_1 moment pin.
+    "metal_head_model": "drude",
+    # Metals: optional deck override for isotropic Drude plasma frequency omega_p (eV, > 0),
+    # replacing ab initio D_ab with ((omega_p / Ry)^2 / (8 pi)) delta_ab while keeping
+    # ab initio interband S_inter(z) and microscopic local-field wings intact.
+    "metal_drude_omega_p_ev": None,
+    # Metals: optional deck override for effective static Thomas-Fermi screening wavevector
+    # kappa_TF (bohr^-1, > 0), setting kappa_eff^2 = val^2 directly (bypassing the static
+    # Schur fold on kappa_TF while keeping interband S_eff(0) intact).
+    "metal_kappa_tf_bohr": None,
 
     # BSE fine-grid densification.  When set to "NX NY NZ" (or "NX,NY,NZ") and
     # DIFFERENT from the coarse restart/WFN grid, the GENERAL BSE init
@@ -1699,7 +1713,7 @@ _NORMALIZE_STR = {
     "bispinor_gw",
     "qp_solver",
     "sc_head_update",
-    "wcoul0_source", "head_correction",
+    "wcoul0_source", "head_correction", "metal_head_model",
     "screening_diagrams",
     "screening_source",
     "band_extrapolation_bracket_scheme",
@@ -2368,17 +2382,46 @@ def _input_head(
     del _named_keys, print_fn
     _head_correction = coerce_head_correction(params["head_correction"])
     _resolved_do_g0 = _head_correction is not HeadCorrection.OFF
-    if (not float(params["head_drude_gamma0_ev"]) >= 0.0
-            or not float(params["head_drude_gamma_width_ev"]) > 0.0):
+    _gamma0 = float(params["head_drude_gamma0_ev"])
+    _gwidth = float(params["head_drude_gamma_width_ev"])
+    if (not np.isfinite(_gamma0) or not _gamma0 >= 0.0
+            or not np.isfinite(_gwidth) or not _gwidth > 0.0):
         raise ValueError(
-            "head_drude_gamma0_ev must be >= 0 and head_drude_gamma_width_ev > 0 "
+            "head_drude_gamma0_ev must be finite >= 0 and head_drude_gamma_width_ev finite > 0 "
             f"(got {params['head_drude_gamma0_ev']!r}, "
             f"{params['head_drude_gamma_width_ev']!r}); see docs/theory/metal-q0-head.md")
+    _metal_head_model = str(params.get("metal_head_model") or "drude").strip().lower()
+    if _metal_head_model not in ("drude", "lindhard"):
+        raise ValueError(
+            f"GATE metal_head_model: got metal_head_model = {params.get('metal_head_model')!r}; "
+            "want 'drude' or 'lindhard'; see docs/theory/metal-q0-head.md")
+    _raw_omega_p = params.get("metal_drude_omega_p_ev")
+    if _raw_omega_p in (None, ""):
+        _metal_omega_p = None
+    else:
+        if isinstance(_raw_omega_p, bool):
+            raise ValueError(
+                f"GATE metal_drude_omega_p_ev: expected a positive number (eV), got {_raw_omega_p!r}")
+        _metal_omega_p = float(_raw_omega_p)
+        if not (np.isfinite(_metal_omega_p) and _metal_omega_p > 0.0):
+            raise ValueError(
+                f"GATE metal_drude_omega_p_ev: must be finite and > 0 eV, got {_raw_omega_p!r}")
+    _raw_kappa = params.get("metal_kappa_tf_bohr")
+    if _raw_kappa in (None, ""):
+        _metal_kappa = None
+    else:
+        if isinstance(_raw_kappa, bool):
+            raise ValueError(
+                f"GATE metal_kappa_tf_bohr: expected a positive number (bohr^-1), got {_raw_kappa!r}")
+        _metal_kappa = float(_raw_kappa)
+        if not (np.isfinite(_metal_kappa) and _metal_kappa > 0.0):
+            raise ValueError(
+                f"GATE metal_kappa_tf_bohr: must be finite and > 0 bohr^-1, got {_raw_kappa!r}")
     head = HeadConfig(
         correction=_head_correction,
         dense_file=str(params["head_dense_file"] or "").strip(),
-        drude_gamma0_ev=float(params["head_drude_gamma0_ev"]),
-        drude_gamma_width_ev=float(params["head_drude_gamma_width_ev"]),
+        drude_gamma0_ev=_gamma0,
+        drude_gamma_width_ev=_gwidth,
         wcoul0_source=str(params["wcoul0_source"]).strip().lower(),
         wcoul0_eta=float(params["wcoul0_eta"] or 0.0),
         vhead=params["vhead"],
@@ -2399,6 +2442,9 @@ def _input_head(
             None if params.get("screened_coulomb_cutoff") is None
             else float(params["screened_coulomb_cutoff"])
         ),
+        metal_head_model=_metal_head_model,
+        metal_drude_omega_p_ev=_metal_omega_p,
+        metal_kappa_tf_bohr=_metal_kappa,
     )
     return (head, _resolved_do_g0)
 
@@ -3364,6 +3410,8 @@ _SCALAR_HEAD_OVERRIDES: tuple[tuple[str, object], ...] = (
     ("vhead = {}", lambda c: c.head.vhead),
     ("whead_0freq = {}", lambda c: c.head.whead_0freq),
     ("whead_imfreq = {}", lambda c: c.head.whead_imfreq),
+    ("metal_drude_omega_p_ev = {}", lambda c: getattr(c.head, "metal_drude_omega_p_ev", None)),
+    ("metal_kappa_tf_bohr = {}", lambda c: getattr(c.head, "metal_kappa_tf_bohr", None)),
     ("mc_average_placement = {}", lambda c: (
         None if str(c.head.mc_average_placement) == "off"
         else c.head.mc_average_placement)),
@@ -3876,6 +3924,9 @@ class HeadConfig:
     bgw_vcoul_file: str | None
     bgw_vcoul_sym_wfn: str | None
     screened_coulomb_cutoff: float | None = None
+    metal_head_model: str = "drude"
+    metal_drude_omega_p_ev: float | None = None
+    metal_kappa_tf_bohr: float | None = None
 
     @property
     def analytic_q0_sphere(self) -> bool:
@@ -4658,6 +4709,19 @@ def validate_material_inputs(config, material_class):
             raise ValueError(
                 "mpa_metal_origin_shift_ry is metal-only, but WFN "
                 "occupations identify an insulator; remove the key.")
+        if getattr(config.head, "metal_drude_omega_p_ev", None) is not None:
+            raise ValueError(
+                "GATE metal_head_override_insulator: metal_drude_omega_p_ev is metal-only, "
+                "but WFN occupations identify an insulator; remove the key.")
+        if getattr(config.head, "metal_kappa_tf_bohr", None) is not None:
+            raise ValueError(
+                "GATE metal_head_override_insulator: metal_kappa_tf_bohr is metal-only, "
+                "but WFN occupations identify an insulator; remove the key.")
+        _mhm = str(getattr(config.head, "metal_head_model", "drude") or "drude").strip().lower()
+        if _mhm != "drude":
+            raise ValueError(
+                f"GATE metal_head_model_insulator: metal_head_model = {_mhm!r} is metal-only, "
+                "but WFN occupations identify an insulator; remove the key.")
 
 
 def resolve_mpa_sampling_alpha(config, material_class, *, print_fn=print):

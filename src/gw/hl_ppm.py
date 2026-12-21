@@ -2346,7 +2346,7 @@ def build_hl_ppm_poles(
                 q_domain = "IBZ q" if on_wedge else "full-BZ q"
                 prog = LoopProgress(
                     n_q,
-                    title="Building W(q, omega) via HL-PPM f-sum rule",
+                    title="W(q, omega) via HL-PPM f-sum rule",
                     item_name=q_domain,
                     item_plural=q_domain,
                     max_updates=min(max(n_q, 1), 4),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from functools import lru_cache
 import hashlib
 import itertools
 import threading
@@ -510,6 +511,165 @@ _TETRAHEDRON_UNIT = np.asarray(
     dtype=np.float64) / np.sqrt(3.0)
 #: Atoms per scan block of the intraband response (bounds the (nq, block) temporary).
 _ATOM_BLOCK = 64
+#: q-point chunk size for scalar Lindhard evaluation (bounds (q_chunk, _ATOM_BLOCK) <= 16 MiB).
+_LINDHARD_Q_CHUNK = 16384
+
+
+def isotropic_drude_tensor(omega_p_ev: float) -> np.ndarray:
+    """Isotropic Drude tensor ``D_ab = ((omega_p / Ry)^2 / (8 pi)) delta_ab`` (Ry^2 bohr^2)."""
+    from common.units import RYD_TO_EV
+
+    wp_ev = float(omega_p_ev)
+    if not (np.isfinite(wp_ev) and wp_ev > 0.0):
+        raise ValueError(f"omega_p_ev must be finite and > 0, got {omega_p_ev!r}")
+    wp_ry = wp_ev / float(RYD_TO_EV)
+    return np.asarray(
+        ((wp_ry * wp_ry) / (8.0 * np.pi)) * np.eye(3, dtype=np.float64),
+        dtype=np.complex128,
+    )
+
+
+def rescale_intraband_atoms(
+    atoms,
+    *,
+    target_kappa2_bohr2: float | None = None,
+    target_drude_tensor=None,
+) -> tuple[np.ndarray, np.ndarray]:
+    r"""Rescale Fermi-surface velocity atoms to match target ``kappa_eff^2`` and/or ``D``.
+
+    Given velocity atoms ``(W_s, u_s)`` with ``sum W_s = N_0`` and
+    ``sum W_s u_s u_s^T = Re D``:
+
+    * Static local-field fold (``f_LF = kappa_eff^2 / kappa_TF^2``):
+      ``W_s' = f_LF W_s``, ``u_s' = u_s / sqrt(f_LF)`` preserves ``Re D``
+      identically while moving the static limit ``-sum W_s'`` to
+      ``-kappa_eff^2 / (8 pi)``.
+    * Drude override (``target_drude_tensor``): applies the symmetric affine
+      map ``A = D_target^{1/2} (f_LF Re D)^{-1/2}`` to ``u_s`` (reducing to
+      scalar velocity scaling when isotropic, and falling back to the exact
+      4-vertex regular tetrahedron basis if ``Re D`` is rank-deficient), so
+      ``sum W_s' u_s' u_s'^T = Re D_target`` holds to machine precision.
+    """
+    weights = np.asarray(atoms.weights, dtype=np.float64)
+    velocities = np.asarray(atoms.velocities, dtype=np.float64)
+    n0_curr = float(np.sum(weights))
+    if target_kappa2_bohr2 is None:
+        n0_target = n0_curr
+    else:
+        k2 = float(target_kappa2_bohr2)
+        if not (np.isfinite(k2) and k2 > 0.0):
+            raise ValueError(
+                f"target_kappa2_bohr2 must be finite and > 0, got {target_kappa2_bohr2!r}")
+        n0_target = k2 / (8.0 * np.pi)
+
+    d_curr_raw = np.real(np.asarray(atoms.drude_tensor, dtype=np.complex128))
+    d_curr = 0.5 * (d_curr_raw + d_curr_raw.T)
+    if target_drude_tensor is None:
+        d_target = d_curr
+        drude_changed = False
+    else:
+        d_t_raw = np.real(np.asarray(target_drude_tensor, dtype=np.complex128))
+        d_target = 0.5 * (d_t_raw + d_t_raw.T)
+        drude_changed = not np.allclose(d_target, d_curr, rtol=1.0e-13, atol=1.0e-15)
+
+    def _tetrahedron_atoms(n0_val: float, d_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        mu, p_vec = np.linalg.eigh(d_mat)
+        d_sqrt = p_vec @ (np.sqrt(np.maximum(mu, 0.0))[:, None] * p_vec.T)
+        w_t = np.full(4, n0_val / 4.0, dtype=np.float64)
+        u_t = np.sqrt(3.0 / n0_val) * (_TETRAHEDRON_UNIT @ d_sqrt.T)
+        return np.ascontiguousarray(w_t, dtype=np.float64), np.ascontiguousarray(u_t, dtype=np.float64)
+
+    if weights.size == 0 or n0_curr <= 0.0:
+        if n0_target <= 0.0:
+            return np.zeros((0,), dtype=np.float64), np.zeros((0, 3), dtype=np.float64)
+        return _tetrahedron_atoms(n0_target, d_target)
+
+    if n0_target <= 0.0:
+        return np.zeros((0,), dtype=np.float64), np.zeros((0, 3), dtype=np.float64)
+
+    f_dos = n0_target / n0_curr
+    w_eff = weights * f_dos
+    if not drude_changed:
+        u_eff = velocities / np.sqrt(f_dos)
+        return np.ascontiguousarray(w_eff, dtype=np.float64), np.ascontiguousarray(u_eff, dtype=np.float64)
+
+    m2 = f_dos * d_curr
+    lam, q_vec = np.linalg.eigh(m2)
+    lam_max = float(np.max(lam))
+    if lam_max > 0.0 and float(np.min(lam)) > 1.0e-12 * lam_max:
+        mu, p_vec = np.linalg.eigh(d_target)
+        d_sqrt = p_vec @ (np.sqrt(np.maximum(mu, 0.0))[:, None] * p_vec.T)
+        m2_inv_sqrt = q_vec @ ((1.0 / np.sqrt(lam))[:, None] * q_vec.T)
+        transform = d_sqrt @ m2_inv_sqrt
+        u_eff = velocities @ transform.T
+        return np.ascontiguousarray(w_eff, dtype=np.float64), np.ascontiguousarray(u_eff, dtype=np.float64)
+    return _tetrahedron_atoms(n0_target, d_target)
+
+
+@lru_cache(maxsize=1)
+def _scalar_lindhard_block_kernel():
+    """Cached jitted kernel for ``sum_s W_s (q.u_s)^2 / (z_eff^2 - (q.u_s)^2)``."""
+    import jax
+    import jax.numpy as jnp
+
+    @jax.jit
+    def _eval(q, z_eff2, w_blocks, u_blocks):
+        nq = q.shape[0]
+        nz = z_eff2.shape[0]
+
+        def _one_atom_block(acc, blk):
+            wb, ub = blk
+            x = q @ ub.T                                      # (nq, _ATOM_BLOCK) float64
+            x2 = x * x
+            moving = x2 > 0.0
+
+            def _one_z(carry, row_inp):
+                z2_i, acc_i = row_inp
+                denom = jnp.where(moving, z2_i - x2, 1.0 + 0.0j)
+                term = jnp.where(moving, x2 / denom, 0.0 + 0.0j)
+                return carry, acc_i + jnp.sum(term * wb[None, :], axis=-1)
+
+            _, acc_next = jax.lax.scan(_one_z, None, (z_eff2, acc), unroll=1)
+            return acc_next, None
+
+        zero = jnp.zeros((nz, nq), dtype=jnp.complex128)
+        total, _ = jax.lax.scan(_one_atom_block, zero, (w_blocks, u_blocks), unroll=1)
+        return total
+
+    return _eval
+
+
+def scalar_lindhard_chi_rows(q, z_eff2, w_blocks, u_blocks):
+    r"""Anisotropic scalar Lindhard polarizability ``(Z, nq)`` on mini-BZ points ``q``.
+
+    Evaluates the inversion-symmetrized (even-in-``z``) Fermi-surface response
+
+    .. math::
+        \chi^{\rm intra}(\mathbf q, z) = \sum_s W_s \frac{(\mathbf q\cdot\mathbf u_s)^2}
+        {z_{\rm eff}^2 - (\mathbf q\cdot\mathbf u_s)^2},
+
+    with ``z_eff^2 = z (z + i M(z)) = z^2 / r(z)`` (``z^2`` at ``gamma_0 = 0``).
+    Exact limits: ``-sum_s W_s`` at ``z -> 0`` (Thomas-Fermi),
+    ``q.D.q r(z) / z^2`` at ``|z| >> q u`` (generalized Drude to ``O((q u/z)^4)``),
+    strictly real and negative on ``z = i xi``, and ``Im chi < 0`` across the
+    Landau particle-hole continuum ``0 < Re z < max |q.u_s|`` for ``Im z > 0``.
+    """
+    import jax.numpy as jnp
+
+    q_arr = jnp.asarray(q, dtype=jnp.float64)
+    z2_arr = jnp.asarray(z_eff2, dtype=jnp.complex128)
+    nq = int(q_arr.shape[0])
+    nz = int(z2_arr.shape[0])
+    if nz == 0 or nq == 0:
+        return jnp.zeros((nz, nq), dtype=jnp.complex128)
+    kernel = _scalar_lindhard_block_kernel()
+    if nq <= _LINDHARD_Q_CHUNK:
+        return kernel(q_arr, z2_arr, w_blocks, u_blocks)
+    chunks = [
+        kernel(q_arr[start:start + _LINDHARD_Q_CHUNK], z2_arr, w_blocks, u_blocks)
+        for start in range(0, nq, _LINDHARD_Q_CHUNK)
+    ]
+    return jnp.concatenate(chunks, axis=1)
 
 
 def intraband_pair_fraction(v_local, delta_e, diag_bra, diag_ket, w_bra, w_ket,
@@ -718,6 +878,33 @@ class FermiSurfaceIntraband:
         self.physical_drude = None
         self._blocks = _intraband_blocks(self.weights, self.velocities)
 
+    @classmethod
+    def with_drude_override(cls, atoms: "FermiSurfaceIntraband", drude_tensor) -> "FermiSurfaceIntraband":
+        """Return a copy of ``atoms`` whose velocities match an overridden Drude tensor."""
+        d_arr = np.asarray(drude_tensor, dtype=np.complex128)
+        if d_arr.shape != (3, 3):
+            raise ValueError(f"drude_tensor must have shape (3, 3), got {d_arr.shape}")
+        w_eff, u_eff = rescale_intraband_atoms(atoms, target_drude_tensor=d_arr)
+        obj = cls.__new__(cls)
+        obj.weights = w_eff
+        obj.velocities = u_eff
+        obj.n_states = int(atoms.n_states)
+        obj.n_split = int(atoms.n_split)
+        obj.dos = float(np.sum(w_eff))
+        obj.drude_tensor = d_arr.copy()
+        obj.drude = np.real(obj.drude_tensor)
+        moment = np.einsum("s,sa,sb->ab", obj.weights, obj.velocities, obj.velocities)
+        scale_d = max(float(np.max(np.abs(obj.drude))), 1.0e-300)
+        error = float(np.max(np.abs(moment - obj.drude)))
+        if obj.dos > 0.0 and error > 1.0e-8 * scale_d:
+            raise ValueError(
+                "GATE metal_intraband_moments: overridden velocity atoms miss target "
+                f"Drude tensor by {error:.3e} (scale {scale_d:.3e})")
+        obj.moment_error = error
+        obj.physical_drude = d_arr.copy()
+        obj._blocks = _intraband_blocks(obj.weights, obj.velocities)
+        return obj
+
     def describe(self) -> str:
         return (f"{self.n_states} Fermi-surface states, {self.n_split} split by their "
                 f"intraband partners, {self.weights.size} velocity atoms; "
@@ -740,4 +927,6 @@ def four_current_intraband_response(q, z, w_blocks, u_blocks, halfalpha):
 
 __all__ = ["tetrahedron_delta_weights", "star_symmetrize_weights",
            "metal_head_surface_weights", "intraband_pair_fraction",
+           "isotropic_drude_tensor", "rescale_intraband_atoms",
+           "scalar_lindhard_chi_rows",
            "FermiSurfaceIntraband", "four_current_intraband_response"]

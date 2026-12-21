@@ -710,6 +710,7 @@ def _run_do_preprocessing_if_needed(
                     mesh=mesh_xy,
                     components=_ob_union,
                     with_hall=("hall" in _ob_union),
+                    pt_explicit=False,
                     sys_dim=int(config.sys_dim),
                     log_fn=print0,
                 )
@@ -936,7 +937,8 @@ def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, 
         config=config, n_mu=n_rmu, n_q_irr=_n_q_irr,
         processes=(RUNTIME if RUNTIME is not None else _ensure_runtime()).process_count,
         resolved=_config_provenance,
-        tensors_file=tensors_filename)
+        tensors_file=tensors_filename,
+        material_class=material_class)
     # The QP request (number_bands_protected) resolves against the WFN here.
     config = config.with_band_request(wfn, print0)
     return (config, wfn, material_class, sym, centroid_basis, centroid_indices, n_rmu, tmp_dir, tensors_filename)
@@ -1896,6 +1898,7 @@ def _load_kinetic_ionic_hamiltonian(band_slices, config, mesh_xy, meta, print0, 
         band_stop=band_slices.b3,
         nspinor=int(wfn.nspinor),
         kpoints_full_crys=wfn.kvecs(),
+        mesh=mesh_xy,
         print_fn=print0,
     )
     kin_ion = load_kin_ion_submatrix(

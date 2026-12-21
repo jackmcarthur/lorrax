@@ -694,7 +694,7 @@ def _validate_head_artifact_provenance(
     cannot drift and no loader opens the HDF5 file twice.
     """
     from common.four_current_model import resolve_four_current_representation
-    from common.parallel_transport import wfn_fingerprint
+    from common.parallel_transport import wfn_fingerprint_collective
     from file_io.parallel_transport import (
         HUBBARD_PROVENANCE_ATTR,
         SCHEMA_VERSION,
@@ -818,7 +818,7 @@ def _validate_head_artifact_provenance(
         refusals.append(f"kgrid={tuple(kgrid)} != current {tuple(expected_kgrid)}")
     if not np.allclose(reciprocal, expected_reciprocal, rtol=0.0, atol=1.0e-13):
         refusals.append("Cartesian reciprocal lattice differs from the current WFN")
-    if fingerprint != wfn_fingerprint(wfn):
+    if fingerprint != wfn_fingerprint_collective(wfn, mesh=getattr(io, "mesh", None)):
         refusals.append(
             "WFN fingerprint differs (parallel-transport data are stale "
             "or were generated from another DFT solution)"
@@ -5332,6 +5332,9 @@ class IterationHeadResponse:
     #: ``static_chi_fs``, plus its content/carrier authentication key.
     static_chi_fs_swap: jax.Array | None = None
     static_chi_fs_swap_key: tuple | None = None
+    #: Optional metallic deck overrides active when building this response.
+    drude_omega_p_override_ev: float | None = None
+    static_kappa_override_bohr: float | None = None
 
 
 @dataclass(frozen=True)
@@ -5355,6 +5358,35 @@ class IterationHeadSamples:
             f"QSGW iteration head has no sample at omega={z} Ry; "
             f"available={self.omegas}."
         )
+
+
+def _metal_override_values(config) -> tuple[float | None, float | None, str]:
+    """Return ``(omega_p_override_ev, kappa_override_bohr, metal_head_model)``."""
+    head = getattr(config, "head", None)
+    wp_raw = getattr(head, "metal_drude_omega_p_ev", None)
+    kp_raw = getattr(head, "metal_kappa_tf_bohr", None)
+    wp_ov = None if wp_raw is None else float(wp_raw)
+    kp_ov = None if kp_raw is None else float(kp_raw)
+    model = str(getattr(head, "metal_head_model", "drude") or "drude").strip().lower()
+    if model not in ("drude", "lindhard"):
+        raise ValueError(
+            f"GATE metal_head_model: unknown metal_head_model={model!r}; "
+            "want 'drude' or 'lindhard'")
+    return wp_ov, kp_ov, model
+
+
+def _apply_metal_drude_override(drude_tensor, fermi_surface, omega_p_override_ev: float | None):
+    """Apply isotropic ``metal_drude_omega_p_ev`` override to ``(drude_tensor, fermi_surface)``."""
+    if omega_p_override_ev is None:
+        return drude_tensor, fermi_surface
+    from gw.fermi_surface import FermiSurfaceIntraband, isotropic_drude_tensor
+
+    d_override = isotropic_drude_tensor(omega_p_override_ev)
+    fs_override = (
+        None if fermi_surface is None
+        else FermiSurfaceIntraband.with_drude_override(fermi_surface, d_override)
+    )
+    return d_override, fs_override
 
 
 def _metal_intraband(response):
@@ -5548,7 +5580,9 @@ def finalize_iteration_head_rows(response, terms, *, wfn, meta, config):
         wfn=wfn,
         meta=meta,
         config=config,
-        static_kappa2_bohr2=static[0] if static else None,
+        static_kappa2_bohr2=(
+            static[0] if static else getattr(response, "static_kappa2_bohr2", None)
+        ),
         intraband=_metal_intraband(response),
         response_kind=terms[0]["response_kind"],
         source_prefix=terms[0]["source_prefix"],
@@ -5629,7 +5663,10 @@ def iteration_head_sample_terms(
             fold_scale=(None if response.fold_scale is None
                         else response.fold_scale[index]),
         )
-    if use_fold and static_row:
+    _, kappa_ov, _ = _metal_override_values(config)
+    if static_row and intraband is not None and kappa_ov is not None:
+        static_kappa2 = float(kappa_ov) ** 2
+    elif use_fold and static_row:
         static_kappa2 = _fold_static_kappa2(
             response, W, float(meta.cell_volume), mesh)
     return dict(
@@ -5713,13 +5750,17 @@ def fold_screening_head_role(
     static_indices = np.flatnonzero(_static_rows(
         response.omegas, config, metal=intraband is not None))
     folded_kappa2 = None
+    _, kappa_ov, _ = _metal_override_values(config)
     if static_kappa2 is not None and static_indices.size:
         if static_indices.size != 1:
             raise ValueError(
                 "static metallic head requires exactly one static response row")
         if idx == int(static_indices[0]):
-            folded_kappa2 = _fold_static_kappa2(
-                response, W, float(meta.cell_volume), mesh)
+            if kappa_ov is not None:
+                folded_kappa2 = float(kappa_ov) ** 2
+            else:
+                folded_kappa2 = _fold_static_kappa2(
+                    response, W, float(meta.cell_volume), mesh)
     return dict(
         omega_index=idx,
         omega=complex(response.omegas[idx]),
@@ -5809,13 +5850,17 @@ def finalize_iteration_head_samples(
                     f"got {term['omega_index']}, expected {idx}")
             s_rows.append(np.asarray(term["S_effective"], dtype=np.complex128))
         S_effective = np.stack(s_rows, axis=0)
+        _, kappa_ov, _ = _metal_override_values(config)
         if static_kappa2 is not None and static_indices.size:
             if static_indices.size != 1:
                 raise ValueError(
                     "static metallic head requires exactly one static response row")
-            s_term = folded_head_terms[reqs[int(static_indices[0])].role]
-            if s_term.get("static_kappa2") is not None:
-                static_kappa2 = float(s_term["static_kappa2"])
+            if kappa_ov is not None:
+                static_kappa2 = float(kappa_ov) ** 2
+            else:
+                s_term = folded_head_terms[reqs[int(static_indices[0])].role]
+                if s_term.get("static_kappa2") is not None:
+                    static_kappa2 = float(s_term["static_kappa2"])
         samples = head_samples_from_s(
             S_effective,
             response.omegas,
@@ -5902,7 +5947,13 @@ def finalize_iteration_head_samples(
             fold_scale=response.fold_scale,
         )
         timing.stage_wait(S_effective)
-    if use_fold and static_kappa2 is not None and static_indices.size:
+    _, kappa_ov, _ = _metal_override_values(config)
+    if static_kappa2 is not None and static_indices.size and kappa_ov is not None:
+        if static_indices.size != 1:
+            raise ValueError(
+                "static metallic head requires exactly one static response row")
+        static_kappa2 = float(kappa_ov) ** 2
+    elif use_fold and static_kappa2 is not None and static_indices.size:
         if static_indices.size != 1:
             raise ValueError(
                 "static metallic head requires exactly one static response row")
@@ -5929,19 +5980,49 @@ def finalize_iteration_head_samples(
     )
 
 
-def _extra_chi_rows(extras):
+def _extra_chi_rows(extras, *, lindhard_blocks=None):
     """Every screened row's ``chi_extra`` [Z, n] on one mini-BZ batch ``q`` [n, 3], or None.
 
-    ``extras[i]`` is None or ``("constant", c)``: the Thomas-Fermi
-    ``-kappa^2/(8 pi)`` of a metal's static row.
+    ``extras[i]`` is:
+    * ``None`` (no extra q-dependent intraband term beyond ``q.S.q``),
+    * ``("constant", c)`` (static metallic Thomas-Fermi ``-kappa_eff^2 / (8 pi)``), or
+    * ``("lindhard", z_eff2)`` (dynamic anisotropic Lindhard polarizability at
+      ``z_eff^2 = z (z + i M(z))`` on the rescaled Fermi-surface velocity atoms
+      in ``lindhard_blocks = (w_blocks, u_blocks)``).
     """
     if all(e is None for e in extras):
         return None
-    constant = np.asarray([0.0 if e is None else e[1] for e in extras],
-                          dtype=np.complex128)
+    has_lindhard = any(e is not None and e[0] == "lindhard" for e in extras)
+    if not has_lindhard:
+        constant = np.asarray([0.0 if e is None else e[1] for e in extras],
+                              dtype=np.complex128)
+
+        def rows(q):
+            return jnp.broadcast_to(jnp.asarray(constant)[:, None], (len(extras), q.shape[0]))
+        return rows
+
+    if lindhard_blocks is None:
+        raise ValueError("_extra_chi_rows: lindhard rows require lindhard_blocks=(w_blocks, u_blocks)")
+    lind_indices = [i for i, e in enumerate(extras) if e is not None and e[0] == "lindhard"]
+    z_eff2_lind = np.asarray([extras[i][1] for i in lind_indices], dtype=np.complex128)
+    const_vals = np.asarray(
+        [e[1] if (e is not None and e[0] == "constant") else 0.0 for e in extras],
+        dtype=np.complex128,
+    )
+    w_blocks_j = jnp.asarray(lindhard_blocks[0], dtype=jnp.float64)
+    u_blocks_j = jnp.asarray(lindhard_blocks[1], dtype=jnp.float64)
+    lind_idx_j = jnp.asarray(lind_indices, dtype=jnp.int32)
+    z_eff2_j = jnp.asarray(z_eff2_lind, dtype=jnp.complex128)
+    const_j = jnp.asarray(const_vals, dtype=jnp.complex128)
+    n_rows = len(extras)
 
     def rows(q):
-        return jnp.broadcast_to(jnp.asarray(constant)[:, None], (len(extras), q.shape[0]))
+        from gw.fermi_surface import scalar_lindhard_chi_rows
+        nq = int(np.shape(q)[0])
+        out = jnp.broadcast_to(const_j[:, None], (n_rows, nq))
+        lind = scalar_lindhard_chi_rows(q, z_eff2_j, w_blocks_j, u_blocks_j)
+        return out.at[lind_idx_j].set(lind)
+
     return rows
 
 
@@ -5960,18 +6041,25 @@ def head_samples_from_s(
     """Convert replicated 3x3 S tensors to mini-BZ averaged head samples.
 
     ``intraband`` (``fermi_surface.FermiSurfaceIntraband``) marks a metal
-    whose ``S`` carries the q-first Drude term ``D / z^2``.  Every dynamic row
-    keeps it as the generalized Drude term ``D r(z) / z^2`` with the
-    Fermi-liquid memory function of :func:`drude_memory_damping`
-    (``r = 1``, the undamped Drude term, at the default ``gamma_0 = 0``);
-    ``docs/theory/metal-q0-head.md`` section 4.  The per-sample anisotropic
-    Lindhard function (the Landau continuum at ``|z| <~ q u``) is not part of
-    the dynamic head: its moment ``M_1`` diverges as ``log`` of the cell's
-    smallest ``q.u``.  ``static_kappa2_bohr2`` names the one static row whose
-    Thomas-Fermi term is the head's (folded, when the head is) kappa^2; on a
-    metal that row keeps its interband ``S(0)``.  A metal's static row
-    (:func:`metal_static_rows`) was built at ``z = 0``, so its ``S`` carries
-    no ``D / z^2``.
+    whose ``S`` carries the q-first Drude term ``D / z^2``.  Under
+    ``metal_head_model = "drude"`` (the default), every dynamic row keeps the
+    generalized Drude term ``D r(z) / z^2`` with the Fermi-liquid memory
+    function of :func:`drude_memory_damping` (``r = 1`` at ``gamma_0 = 0``;
+    ``docs/theory/metal-q0-head.md`` §3–4).  Under
+    ``metal_head_model = "lindhard"``, ``D / z^2`` is subtracted from dynamic
+    rows (zero double-counting) and replaced by the local-field-rescaled
+    anisotropic Lindhard function of the velocity atoms, bridging static
+    Thomas-Fermi (``-kappa_eff^2/(8 pi)``) continuously across the Landau
+    particle-hole cone ``|z| ~ q v_F`` into generalized Drude
+    ``q.D r(z).q / z^2``; when the 24-pt imaginary-axis moment rule is present,
+    companion generalized-Drude averages are evaluated on the same mini-BZ draw
+    and attached as ``HeadSample.moment_wcoul0`` so :func:`head_moment_m1`
+    remains finite and quadrature-converged.
+
+    Optional deck overrides ``metal_drude_omega_p_ev`` (isotropic Drude plasma
+    frequency) and ``metal_kappa_tf_bohr`` (effective static
+    Thomas-Fermi screening wavevector) are honored idempotently here as well as
+    during head response assembly.
     """
     from gw.head_correction import (
         HeadResponseKind, HeadSample, compute_q0_averages,
@@ -5985,7 +6073,17 @@ def head_samples_from_s(
     # or a future one) still gets an attributable snapshot instead of a bare
     # RESOURCE_EXHAUSTED at this line.
     S_host = np.asarray(S_cart_omega, dtype=np.complex128)
-    intraband_drude = None if intraband is None else intraband.drude_tensor
+    intraband_drude = None if intraband is None else np.asarray(intraband.drude_tensor, dtype=np.complex128)
+    omega_p_ov, kappa_ov, metal_model = _metal_override_values(config)
+    target_drude = intraband_drude
+    if intraband is not None and omega_p_ov is not None:
+        from gw.fermi_surface import isotropic_drude_tensor
+        target_drude = isotropic_drude_tensor(omega_p_ov)
+    eff_kappa2 = (
+        float(kappa_ov) ** 2
+        if (intraband is not None and kappa_ov is not None)
+        else static_kappa2_bohr2
+    )
     omegas = tuple(complex(z) for z in np.asarray(omegas_ry).reshape(-1))
     if S_host.shape != (len(omegas), 3, 3):
         raise ValueError(
@@ -5999,61 +6097,113 @@ def head_samples_from_s(
     kind = HeadResponseKind(response_kind)
     analytic_sphere = bool(getattr(
         config.head, "analytic_q0_sphere", config.head.head_minibz_average))
+    wcoul0_eta = float(getattr(config.head, "wcoul0_eta", 0.0) or 0.0)
+    use_lindhard = (intraband is not None and metal_model == "lindhard")
+    lindhard_blocks = None
+    if use_lindhard:
+        from gw.fermi_surface import _intraband_blocks, rescale_intraband_atoms
+        lind_kappa2 = (
+            float(eff_kappa2)
+            if eff_kappa2 is not None
+            else (8.0 * np.pi * float(intraband.dos) if float(intraband.dos) > 0.0 else None)
+        )
+        w_eff, u_eff = rescale_intraband_atoms(
+            intraband,
+            target_kappa2_bohr2=lind_kappa2,
+            target_drude_tensor=target_drude,
+        )
+        lindhard_blocks = _intraband_blocks(w_eff, u_eff)
+
     # Pass 1: each row's cell-average operands.  Every row but a Thomas-Fermi
     # kappa^2 row averages v/(1 - v(q.S.q + chi_extra)) on the one mini-BZ
     # draw, so those rows share it in ONE call below (one device copy of the
     # draw, one <v>) instead of one call per frequency.
     rows = []
-    for z, S in zip(omegas, S_host):
+    drude_companion_s: dict[int, np.ndarray] = {}
+    for row_idx, (z, S) in enumerate(zip(omegas, S_host)):
         override = resolve_head_override(params, z)
         if override is not None:
-            rows.append(("override", z, override, None, False))
+            rows.append(("override", z, override, None, False, False))
             continue
         static_row = bool(_static_rows((z,), config, metal=intraband is not None)[0])
-        is_static_metal = static_kappa2_bohr2 is not None and static_row
+        is_static_metal = eff_kappa2 is not None and static_row
         extra_chi = None
+        is_lindhard_row = False
         if intraband is not None and static_row and not is_static_metal:
             raise ValueError(
                 "metallic head: the static row needs its Thomas-Fermi kappa^2 "
                 "(IterationHeadResponse.static_kappa2_bohr2)")
         if intraband is not None and not static_row:
             damping = drude_memory_damping(z, config)
-            if damping is not None:
-                # D/z^2 -> D r(z)/z^2, r = 1 - damping.
-                S = S - np.asarray(intraband_drude, dtype=np.complex128) * (
-                    damping / (z * z))
+            r_z = (1.0 + 0.0j) if damping is None else (1.0 - damping)
+            z_s = z + 1j * wcoul0_eta
+            z_s2 = z_s * z_s
+            if use_lindhard:
+                # Subtract embedded D_in_S / z_s^2 so the Drude limit is never
+                # double-counted alongside the anisotropic Lindhard atoms.
+                S_inter = S - intraband_drude / z_s2
+                S_drude_row = S_inter + target_drude * (r_z / z_s2)
+                drude_companion_s[row_idx] = S_drude_row
+                S = S_inter
+                extra_chi = ("lindhard", z_s2 / r_z)
+                is_lindhard_row = True
+            else:
+                if omega_p_ov is not None and not np.array_equal(target_drude, intraband_drude):
+                    S = S + (target_drude * r_z - intraband_drude) / z_s2
+                elif damping is not None:
+                    # D/z^2 -> D r(z)/z^2, r = 1 - damping.
+                    S = S - target_drude * (damping / z_s2)
         elif is_static_metal and intraband is not None:
             # The folded static slot is the z -> 0+ limit of the same cell
             # function: interband q.S(0).q (epsilon_inf) plus Thomas-Fermi,
             # <8 pi / (q.eps_inf.q + kappa^2)>, never <8 pi/(q^2+kappa^2)>.
-            extra_chi = ("constant", -float(static_kappa2_bohr2) / (8.0 * np.pi))
+            extra_chi = ("constant", -float(eff_kappa2) / (8.0 * np.pi))
         static_from_s = is_static_metal and intraband is not None
         rows.append(("screened" if (static_from_s or not is_static_metal)
-                     else "kappa2", z, S, extra_chi, is_static_metal))
+                     else "kappa2", z, S, extra_chi, is_static_metal, is_lindhard_row))
     screened = [i for i, r in enumerate(rows) if r[0] == "screened"]
+    companion_orig_indices: list[int] = []
+    if use_lindhard and drude_companion_s:
+        xi_rule, _ = head_quadrature_rule()
+        z_arr = np.asarray(omegas, dtype=np.complex128)
+        rule_hits = [np.flatnonzero(np.abs(z_arr - 1j * x) <= 1.0e-14) for x in xi_rule]
+        if all(h.size == 1 for h in rule_hits):
+            for h in rule_hits:
+                oi = int(h[0])
+                if oi in drude_companion_s:
+                    companion_orig_indices.append(oi)
     averages = {}
+    moment_averages: dict[int, complex] = {}
     if screened:
+        s_stack = [rows[i][2] for i in screened] + [
+            drude_companion_s[oi] for oi in companion_orig_indices
+        ]
+        e_stack = [rows[i][3] for i in screened] + [None] * len(companion_orig_indices)
         vc0, wcoul0 = compute_q0_averages_screened(
-            wfn, meta, [rows[i][2] for i in screened],
-            extra_chi_rows=_extra_chi_rows([rows[i][3] for i in screened]),
+            wfn, meta, s_stack,
+            extra_chi_rows=_extra_chi_rows(e_stack, lindhard_blocks=lindhard_blocks),
             analytic_sphere=analytic_sphere)
         vc0 = complex(vc0)
-        averages.update(zip(screened, ((vc0, w) for w in wcoul0)))
+        n_main = len(screened)
+        averages.update(zip(screened, ((vc0, w) for w in wcoul0[:n_main])))
+        for oi, w_m in zip(companion_orig_indices, wcoul0[n_main:]):
+            moment_averages[oi] = complex(w_m)
     for i, row in enumerate(rows):
         if row[0] == "kappa2":
             averages[i] = compute_q0_averages(
                 wfn, jnp.asarray(0.0, dtype=jnp.float64), meta,
                 S_cart=None,
-                static_kappa2=jnp.asarray(static_kappa2_bohr2, dtype=jnp.float64),
+                static_kappa2=jnp.asarray(eff_kappa2, dtype=jnp.float64),
                 analytic_sphere=analytic_sphere, extra_chi=None)
     # Pass 2: read back once per row, in the caller's order.
     sys_dim = _meta_sys_dim(meta)
     out = []
-    for i, (label, z, S, _, is_static_metal) in enumerate(rows):
+    for i, (label, z, S, _, is_static_metal, is_lindhard_row) in enumerate(rows):
         if label == "override":
             out.append(S)
             continue
         vc0, wc0 = averages[i]
+        dyn_prefix = f"{source_prefix}_lindhard" if is_lindhard_row else source_prefix
         out.append(
             HeadSample(
                 vc0=complex(vc0),
@@ -6062,12 +6212,13 @@ def head_samples_from_s(
                     (f"{source_prefix}_tf"
                      if is_static_metal else source_prefix)
                     if abs(z) <= 1.0e-14
-                    else f"{source_prefix}(omega={z} Ry)"
+                    else f"{dyn_prefix}(omega={z} Ry)"
                 ),
                 omega=z,
                 S_cart=(S if label == "screened" else None),
                 response_kind=kind,
                 sys_dim=sys_dim,
+                moment_wcoul0=moment_averages.get(i),
             )
         )
     return tuple(out)
@@ -6186,7 +6337,11 @@ def head_moment_m1(samples, omegas, *, metal, order=HEAD_QUADRATURE_ORDER,
             "head moment rule: the head rows carry part of the imaginary-axis "
             f"rule ({sum(r.size == 1 for r in rows)} of {xi.size} nodes)")
     quad = [samples[int(r[0])] for r in rows]
-    wc = np.asarray([complex(s.wcoul0) - complex(s.vc0) for s in quad])
+    wc = np.asarray([
+        complex(s.moment_wcoul0 if getattr(s, "moment_wcoul0", None) is not None else s.wcoul0)
+        - complex(s.vc0)
+        for s in quad
+    ])
     if metal:
         limit = -np.asarray([complex(s.vc0) for s in quad])
     else:
@@ -6911,6 +7066,10 @@ def build_iteration_head_response(
     v_qp, velocity_terms = terms.v_qp, terms.velocity_terms
     drude_tensor, fermi_surface, pair_split = (
         terms.drude_tensor, terms.fermi_surface, terms.pair_split)
+    omega_p_ov, kappa_ov, _ = _metal_override_values(config)
+    if surface_weight_qp_kn is not None and omega_p_ov is not None:
+        drude_tensor, fermi_surface = _apply_metal_drude_override(
+            drude_tensor, fermi_surface, omega_p_ov)
     resolved_eta_ry = (
         float(config.head.wcoul0_eta)
         if eta_ry is None else float(eta_ry)
@@ -7000,6 +7159,8 @@ def build_iteration_head_response(
                 wfns_qp, surface_weight_qp_kn, omegas,
                 mesh=mesh, meta=meta, config=config, nb_logical=nb_logical,
                 nspin=int(wfn.nspin), nspinor=normalization_nspinor)
+        if kappa_ov is not None:
+            static_kappa2 = float(kappa_ov) ** 2
     return IterationHeadResponse(
         omegas=omegas,
         S_direct=S,
@@ -7021,6 +7182,8 @@ def build_iteration_head_response(
                          (int(nb_logical), int(wfn.nspin), normalization_nspinor)),
         static_chi_fs_swap=static_chi_fs_swap,
         static_chi_fs_swap_key=static_chi_fs_swap_key,
+        drude_omega_p_override_ev=(omega_p_ov if surface_weight_qp_kn is not None else None),
+        static_kappa_override_bohr=(kappa_ov if surface_weight_qp_kn is not None else None),
     )
 
 
@@ -7268,7 +7431,7 @@ def head_source(config, *, wfn, meta, input_dir, mesh=None) -> HeadSource:
         return mesh_source
     path = name if os.path.isabs(name) else os.path.join(
         getattr(config, "input_dir", "") or input_dir, name)
-    from common.parallel_transport import wfn_fingerprint
+    from common.parallel_transport import wfn_fingerprint_collective
     from file_io.restart_bundle import (
         check_dipole_provenance, dipole_operator_mismatches,
         read_dipole_metadata)
@@ -7281,7 +7444,7 @@ def head_source(config, *, wfn, meta, input_dir, mesh=None) -> HeadSource:
             config, wfn=dense_wfn, fallback_dir=os.path.dirname(os.path.abspath(path)),
             caller="head_dense_file")
         bad = [f"{k}: file={g!r} deck={w!r}" for k, g, w in dipole_operator_mismatches(
-            path, hubbard=hubbard, **velocity)]
+            path, hubbard=hubbard, mesh=mesh, **velocity)]
         for label, got, want in (
                 ("prov_bispinor", attrs.get("prov_bispinor"),
                  representation.scalar_head_bispinor),
@@ -7326,7 +7489,8 @@ def head_source(config, *, wfn, meta, input_dir, mesh=None) -> HeadSource:
                 f"{text(attrs['prov_wfn_file'])!r})\n"
                 "  want: dipole.h5 regenerated from that WFN\n"
                 "  why:  the dense head must sum the transitions of one DFT solution")
-        if wfn_fingerprint(dense_wfn) == wfn_fingerprint(wfn):
+        if (wfn_fingerprint_collective(dense_wfn, mesh=mesh)
+                == wfn_fingerprint_collective(wfn, mesh=mesh)):
             return dataclasses.replace(mesh_source, velocity_path=path)
         from file_io.dipole import require_dipole_bands
         nb_file = int(attrs["prov_nb_written"])
@@ -7524,6 +7688,7 @@ def build_dft_head_response(
         None if occupation_state is None
         else (float(occupation_state.mu_ry), occupation_state.occ_hash)
     )
+    omega_p_ov, kappa_ov, _ = _metal_override_values(config)
     f_state = None
     surface = None
     coulomb_moment = None
@@ -7544,8 +7709,8 @@ def build_dft_head_response(
         _ov_flag = velocity_override is not None
         cached_metal_part = (
             None if frozen_parts is None
-            else (frozen_parts.get((has_static_row, occ_key, True, _ov_flag))
-                  or frozen_parts.get((has_static_row, occ_key, False, _ov_flag)))
+            else (frozen_parts.get((has_static_row, occ_key, True, _ov_flag, omega_p_ov, kappa_ov))
+                  or frozen_parts.get((has_static_row, occ_key, False, _ov_flag, omega_p_ov, kappa_ov)))
         )
         if cached_metal_part is not None and cached_metal_part.get("metal") is not None:
             surface = cached_metal_part["metal"][0]
@@ -7567,6 +7732,8 @@ def build_dft_head_response(
         occ_key,
         bool(parent_only_ctx is not None),
         velocity_override is not None,
+        omega_p_ov if metal else None,
+        kappa_ov if metal else None,
     )
     parts = None if frozen_parts is None else frozen_parts.get(parts_key)
     if parts is None:
@@ -7654,6 +7821,9 @@ def build_dft_head_response(
                     nk_tot=int(meta.nk_tot), nspin=int(wfn.nspin),
                     nspinor=normalization_nspinor, bvec_cart=_head_bvec(wfn),
                     kgrid=wfn.kgrid, is_2d=(_meta_sys_dim(meta) == 2))
+            if omega_p_ov is not None:
+                drude_tensor, fermi_surface = _apply_metal_drude_override(
+                    drude_tensor, fermi_surface, omega_p_ov)
             fd_weight = None
             if (wfns is not None
                     and occupation_state.smearing_family == "fd"
@@ -7677,6 +7847,8 @@ def build_dft_head_response(
                     wfns, surface, z,
                     mesh=mesh, meta=meta, config=config, nb_logical=nb_logical,
                     nspin=int(wfn.nspin), nspinor=normalization_nspinor)
+            if kappa_ov is not None:
+                static_kappa2 = float(kappa_ov) ** 2
         else:
             (surface, drude_tensor, fermi_surface, pair_split, static_kappa2,
              static_Y_x, static_Z_y, static_chi_fs,
@@ -7793,7 +7965,9 @@ def build_dft_head_response(
         static_fs_shape=(None if static_chi_fs is None else
                          (int(nb_logical), int(wfn.nspin), normalization_nspinor)),
         static_chi_fs_swap=static_chi_fs_swap,
-        static_chi_fs_swap_key=static_chi_fs_swap_key)
+        static_chi_fs_swap_key=static_chi_fs_swap_key,
+        drude_omega_p_override_ev=(omega_p_ov if metal else None),
+        static_kappa_override_bohr=(kappa_ov if metal else None))
 
 
 def _head_bvec(wfn):
@@ -7808,16 +7982,31 @@ def metal_head_summary(response: IterationHeadResponse, occupation_state) -> str
     """One log line naming a metallic head's occupations and plasma frequencies."""
     from common import RYD_TO_EV
     kappa = response.static_kappa2_bohr2
-    wp = ("omega_p principal = " + "/".join(
-        f"{x:.4f}" for x in plasma_frequencies_ev(response.drude_tensor)) + " eV"
-        if response.fermi_surface is None else drude_report(response.fermi_surface))
+    wp_ov = getattr(response, "drude_omega_p_override_ev", None)
+    k_ov = getattr(response, "static_kappa_override_bohr", None)
+    if wp_ov is not None:
+        wp = f"omega_p = {float(wp_ov):.4f} eV (isotropic deck override)"
+    elif response.fermi_surface is None:
+        wp = ("omega_p principal = " + "/".join(
+            f"{x:.4f}" for x in plasma_frequencies_ev(response.drude_tensor)) + " eV")
+    else:
+        wp = drude_report(response.fermi_surface)
+    if kappa is None:
+        kappa_str = ""
+    elif k_ov is not None:
+        kappa_str = (
+            f"; kappa_TF^2 = {kappa:.6f} bohr^-2 "
+            f"(kappa_TF = {float(k_ov):.4f} bohr^-1, deck override)"
+        )
+    else:
+        kappa_str = f"; kappa_TF^2 = {kappa:.6f} bohr^-2"
     return (
         "metal head: fixed-N "
         f"{occupation_state.smearing_family} occupations (mu="
         f"{float(occupation_state.mu_ry) * RYD_TO_EV:.6f} eV, occ_hash="
         f"{occupation_state.occ_hash}) plus the tetrahedron Fermi-surface "
         "intraband term; " + wp
-        + ("" if kappa is None else f"; kappa_TF^2 = {kappa:.6f} bohr^-2")
+        + kappa_str
         + ("" if response.fermi_surface is None
            else "; intraband cell: " + response.fermi_surface.describe()))
 

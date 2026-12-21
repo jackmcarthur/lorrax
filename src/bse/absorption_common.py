@@ -983,13 +983,13 @@ def slice_dipole_to_bse_window(dipole_cart, deltaE, n_occ, n_val, n_cond):
 
 
 def _deck_wfn_fingerprint(wfn_path, *, wfn=None, mesh=None):
-    """``wfn_fingerprint`` of the deck WFN (header and bounded samples)."""
-    from common.parallel_transport import wfn_fingerprint
+    """``wfn_fingerprint`` of the deck WFN (header and bounded samples, rank-0 broadcast)."""
+    from common.parallel_transport import wfn_fingerprint_collective
     if wfn is not None:
-        return wfn_fingerprint(wfn)
+        return wfn_fingerprint_collective(wfn, mesh=mesh)
     from wfn_loader import WfnLoader
     with WfnLoader(str(wfn_path), mesh=mesh) as _wfn:
-        return wfn_fingerprint(_wfn)
+        return wfn_fingerprint_collective(_wfn, mesh=mesh)
 
 
 def read_dipole_metadata_compat(path, *, mesh=None) -> dict:

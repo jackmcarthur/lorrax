@@ -259,8 +259,10 @@ def _probe_onebody_component_on_rank0(
     min_bands: int | None,
     strict_explicit: bool = False,
     dipole_want: dict[str, Any] | None = None,
+    open_handles: dict[str, Any] | None = None,
 ) -> tuple[str | None, DiskStatus, str, str | None]:
     """Inspect one onebody component (preferring ``onebody.h5`` then legacy standalone file)."""
+    from contextlib import nullcontext
     import h5py
     from file_io.commit_state import GUARD_SETTLE_S, open_h5_settled
     from file_io.paths import ONEBODY_FILENAME, resolve_input_path
@@ -282,7 +284,14 @@ def _probe_onebody_component_on_rank0(
         if not os.path.isfile(path):
             continue
         try:
-            with open_h5_settled(path, "r", settle_s=GUARD_SETTLE_S) as h5:
+            real_p = os.path.realpath(path)
+            if open_handles is not None:
+                if real_p not in open_handles:
+                    open_handles[real_p] = open_h5_settled(path, "r", settle_s=GUARD_SETTLE_S)
+                cm = nullcontext(open_handles[real_p])
+            else:
+                cm = open_h5_settled(path, "r", settle_s=GUARD_SETTLE_S)
+            with cm as h5:
                 if not _is_committed(h5):
                     return path, DiskStatus.PARTIAL, "uncommitted write", "lorrax_io_committed != 1"
                 is_grouped = component in h5 and isinstance(h5[component], h5py.Group)
@@ -338,7 +347,14 @@ def _probe_onebody_component_on_rank0(
                     return path, DiskStatus.DONE, f"{k_lbl}, bands [1:{nb}]", None
 
                 if component == "parallel_transport":
-                    has_pt = any(k in grp for k in ("links_ibz", "velocity_dft_cart", "links", "velocity_dft"))
+                    has_vel_ref = bool(
+                        int(grp["velocity_dft_from_dipole"][()])
+                        if "velocity_dft_from_dipole" in grp
+                        else grp.attrs.get("velocity_dft_from_dipole", 0)
+                    )
+                    has_pt = has_vel_ref or any(
+                        k in grp for k in ("links_ibz", "velocity_dft_cart", "links", "velocity_dft")
+                    )
                     if not has_pt:
                         continue
                     comp_val = grp["complete"][()] if "complete" in grp else grp.attrs.get("complete", 1)
@@ -593,74 +609,94 @@ def probe_preprocessing_state(
                 "prov_bispinor": _dip_bispinor,
             }
 
-        # One-body components (kin_ion, dipole, parallel_transport, optional hall)
+        # One-body components (kin_ion, dipole, parallel_transport, optional hall).
+        # Share a single settled HDF5 handle per distinct file path on rank 0
+        # across resolve_onebody_path (via warm_onebody_cache_from_handle),
+        # per-component inspection, and the extra-group scan so onebody.h5 is
+        # opened at most ONCE per probe_preprocessing_state() call.
         need_ob: list[str] = []
         req_ob: list[str] = []
         existing_ob_ok: set[str] = set()
         stale_ob: set[str] = set()
         ob_resolved: str | None = explicit_ob
         default_ob_path = explicit_ob or os.path.join(run_dir, ONEBODY_FILENAME)
-        for comp, label, exp_attr, leg_name, min_b, req in (
-            ("kin_ion", "One-body: kin_ion", "kin_ion_file", "kin_ion.h5", nb_kin, True),
-            ("dipole", "One-body: dipole", "dipole_file", "dipole.h5", nb_head, need_dipole),
-            ("parallel_transport", "One-body: Berry links", "parallel_transport_file", "parallel_transport.h5", nb_kin, need_pt),
-            ("hall", "One-body: static Hall", "static_gauge_hall_file", "static_gauge_hall.h5", nb_head, need_hall),
-        ):
-            if not req:
-                checks.append(dict(
-                    key=f"onebody.{comp}", label=label, path=None,
-                    disk_status=DiskStatus.NOT_NEEDED.value, detail="not required",
-                    action=PlannedAction.SKIP.value, required=False, mismatch_reason=None,
-                ))
-                continue
-            req_ob.append(comp)
-            raw_comp_exp = getattr(config.paths, exp_attr, None) if exp_attr else None
-            if raw_comp_exp and explicit_ob:
-                _raw_keys = getattr(config, "raw_input_keys", None)
-                if _raw_keys is not None:
-                    _is_explicit_comp = exp_attr in _raw_keys
+        open_handles: dict[str, Any] = {}
+        try:
+            from file_io.commit_state import GUARD_SETTLE_S, open_h5_settled
+            from file_io.onebody import warm_onebody_cache_from_handle
+            if os.path.isfile(default_ob_path):
+                try:
+                    _real_ob = os.path.realpath(default_ob_path)
+                    _h5_ob = open_h5_settled(default_ob_path, "r", settle_s=GUARD_SETTLE_S)
+                    open_handles[_real_ob] = _h5_ob
+                    warm_onebody_cache_from_handle(default_ob_path, _h5_ob)
+                except OSError:
+                    pass
+            for comp, label, exp_attr, leg_name, min_b, req in (
+                ("kin_ion", "One-body: kin_ion", "kin_ion_file", "kin_ion.h5", nb_kin, True),
+                ("dipole", "One-body: dipole", "dipole_file", "dipole.h5", nb_head, need_dipole),
+                ("parallel_transport", "One-body: Berry links", "parallel_transport_file", "parallel_transport.h5", nb_kin, need_pt),
+                ("hall", "One-body: static Hall", "static_gauge_hall_file", "static_gauge_hall.h5", nb_head, need_hall),
+            ):
+                if not req:
+                    checks.append(dict(
+                        key=f"onebody.{comp}", label=label, path=None,
+                        disk_status=DiskStatus.NOT_NEEDED.value, detail="not required",
+                        action=PlannedAction.SKIP.value, required=False, mismatch_reason=None,
+                    ))
+                    continue
+                req_ob.append(comp)
+                raw_comp_exp = getattr(config.paths, exp_attr, None) if exp_attr else None
+                if raw_comp_exp and explicit_ob:
+                    _raw_keys = getattr(config, "raw_input_keys", None)
+                    if _raw_keys is not None:
+                        _is_explicit_comp = exp_attr in _raw_keys
+                    else:
+                        _is_explicit_comp = (
+                            os.path.normpath(str(raw_comp_exp))
+                            != os.path.normpath(os.path.join(run_dir, leg_name))
+                        )
+                    comp_exp = raw_comp_exp if _is_explicit_comp else explicit_ob
                 else:
-                    _is_explicit_comp = (
-                        os.path.normpath(str(raw_comp_exp))
-                        != os.path.normpath(os.path.join(run_dir, leg_name))
-                    )
-                comp_exp = raw_comp_exp if _is_explicit_comp else explicit_ob
-            else:
-                comp_exp = raw_comp_exp or explicit_ob
-            cand_p, _ = resolve_onebody_path(
-                run_dir, comp_exp, component=comp, legacy_name=leg_name, mesh=None,
-            )
-            found_p, st, det, bad = _probe_onebody_component_on_rank0(
-                run_dir, cand_p, component=comp, legacy_name=leg_name,
-                wfn_fp=wfn_fp, min_bands=min_b, strict_explicit=bool(explicit_ob),
-                dipole_want=(_dip_want if comp == "dipole" else None),
-            )
-            if st is DiskStatus.DONE:
-                act = PlannedAction.REUSE
-                if found_p and (explicit_ob or os.path.basename(found_p) == ONEBODY_FILENAME):
-                    ob_resolved = found_p
-                    existing_ob_ok.add(comp)
-            else:
-                need_ob.append(comp)
-                if st in (DiskStatus.STALE, DiskStatus.PARTIAL):
-                    stale_ob.add(comp)
-                act = PlannedAction.WILL_RUN if st is DiskStatus.MISSING else PlannedAction.REBUILD
-            checks.append(dict(
-                key=f"onebody.{comp}", label=label,
-                path=(found_p or default_ob_path),
-                disk_status=st.value, detail=det, action=act.value,
-                required=True, mismatch_reason=bad,
-            ))
+                    comp_exp = raw_comp_exp or explicit_ob
+                cand_p, _ = resolve_onebody_path(
+                    run_dir, comp_exp, component=comp, legacy_name=leg_name, mesh=None,
+                )
+                found_p, st, det, bad = _probe_onebody_component_on_rank0(
+                    run_dir, cand_p, component=comp, legacy_name=leg_name,
+                    wfn_fp=wfn_fp, min_bands=min_b, strict_explicit=bool(explicit_ob),
+                    dipole_want=(_dip_want if comp == "dipole" else None),
+                    open_handles=open_handles,
+                )
+                if st is DiskStatus.DONE:
+                    act = PlannedAction.REUSE
+                    if found_p and (explicit_ob or os.path.basename(found_p) == ONEBODY_FILENAME):
+                        ob_resolved = found_p
+                        existing_ob_ok.add(comp)
+                else:
+                    need_ob.append(comp)
+                    if st in (DiskStatus.STALE, DiskStatus.PARTIAL):
+                        stale_ob.add(comp)
+                    act = PlannedAction.WILL_RUN if st is DiskStatus.MISSING else PlannedAction.REBUILD
+                checks.append(dict(
+                    key=f"onebody.{comp}", label=label,
+                    path=(found_p or default_ob_path),
+                    disk_status=st.value, detail=det, action=act.value,
+                    required=True, mismatch_reason=bad,
+                ))
 
-        # Also inspect onebody.h5 for any other valid committed groups (e.g. /hall or
-        # optional groups already computed for the same WFN) so callers rebuilding or
-        # upgrading onebody.h5 know the complete valid group set and never truncate them.
-        ob_disk = default_ob_path
-        if os.path.isfile(ob_disk):
-            try:
-                import h5py
-                from file_io.commit_state import GUARD_SETTLE_S, open_h5_settled
-                with open_h5_settled(ob_disk, "r", settle_s=GUARD_SETTLE_S) as h5:
+            # Also inspect onebody.h5 for any other valid committed groups (e.g. /hall or
+            # optional groups already computed for the same WFN) so callers rebuilding or
+            # upgrading onebody.h5 know the complete valid group set and never truncate them.
+            ob_disk = default_ob_path
+            if os.path.isfile(ob_disk):
+                try:
+                    import h5py
+                    _real_disk = os.path.realpath(ob_disk)
+                    if _real_disk not in open_handles:
+                        open_handles[_real_disk] = open_h5_settled(
+                            ob_disk, "r", settle_s=GUARD_SETTLE_S)
+                    h5 = open_handles[_real_disk]
                     root_fp = _decode_str(
                         h5.attrs.get("wfn_fingerprint", h5.attrs.get("prov_wfn_sha256", ""))
                     ).strip()
@@ -677,7 +713,14 @@ def probe_preprocessing_state(
                             elif extra_c == "dipole" and "dipole_cart" in grp:
                                 existing_ob_ok.add(extra_c)
                             elif extra_c == "parallel_transport":
-                                has_pt = any(k in grp for k in ("links_ibz", "velocity_dft_cart", "links", "velocity_dft"))
+                                has_vel_ref = bool(
+                                    int(grp["velocity_dft_from_dipole"][()])
+                                    if "velocity_dft_from_dipole" in grp
+                                    else grp.attrs.get("velocity_dft_from_dipole", 0)
+                                )
+                                has_pt = has_vel_ref or any(
+                                    k in grp for k in ("links_ibz", "velocity_dft_cart", "links", "velocity_dft")
+                                )
                                 comp_val = grp["complete"][()] if "complete" in grp else grp.attrs.get("complete", 1)
                                 conn_val = (
                                     grp["connection_complete"][()]
@@ -688,12 +731,18 @@ def probe_preprocessing_state(
                                     existing_ob_ok.add(extra_c)
                             elif extra_c == "hall" and "sigma_H_cart" in grp:
                                 existing_ob_ok.add(extra_c)
-            except (OSError, KeyError, ValueError, TypeError) as exc:
-                from common.log import get_logger
-                get_logger(__name__).debug(
-                    "probe_preprocessing_state: skipping extra-group scan of %s (%s)",
-                    ob_disk, exc,
-                )
+                except (OSError, KeyError, ValueError, TypeError) as exc:
+                    from common.log import get_logger
+                    get_logger(__name__).debug(
+                        "probe_preprocessing_state: skipping extra-group scan of %s (%s)",
+                        ob_disk, exc,
+                    )
+        finally:
+            for _h in open_handles.values():
+                try:
+                    _h.close()
+                except (OSError, RuntimeError):
+                    pass
 
         existing_ob = [
             c for c in ("kin_ion", "dipole", "parallel_transport", "hall")

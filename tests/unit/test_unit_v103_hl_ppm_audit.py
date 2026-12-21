@@ -914,8 +914,8 @@ def test_v103_hl_ppm_logging_progress_milestone_timing_and_memory_plan(tmp_path)
 
     prog_txt = "\n".join(prog_msgs)
     card_txt = "\n".join(card_msgs)
-    assert "Starting Building W(q, omega) via HL-PPM f-sum rule" in prog_txt
-    assert "Completed Building W(q, omega) via HL-PPM f-sum rule" in prog_txt
+    assert "Starting W(q, omega) via HL-PPM f-sum rule" in prog_txt
+    assert "Completed W(q, omega) via HL-PPM f-sum rule" in prog_txt
     assert "tiles" in prog_txt and "valid" in prog_txt and "ETA" in prog_txt
     card_flat = " ".join(card_txt.split())
     assert "Built W(q, omega) via HL-PPM f-sum rule" in card_flat

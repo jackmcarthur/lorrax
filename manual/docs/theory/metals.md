@@ -20,7 +20,12 @@ Across gapless transitions, retarded $\chi^0(\mathrm{Im}\,z > 0)$ uses $f_m - f_
 
 ## Intraband head and wing local fields {: #head }
 
-In metals, $q\to 0$ first gives a $1/\omega^2$ Drude pole while $\omega\to 0$ first gives Thomas–Fermi screening. <span id="head-drude"></span>From star-covariant tetrahedron $\delta(E - E_F)$ weights $\bar{w}_{nm} = \tfrac{1}{2}(w_n + w_m)$, spin degeneracy $C$, and nonlocal velocities (`/dipole`; [velocity operator](velocity-operator.md)),
+In metals, the long-wavelength limit $(q, \omega) \to (0, 0)$ does not commute: the **Fermi-velocity cone** $|\omega| \sim q v_F$ separates two distinct screening regimes:
+
+- **Static / Thomas–Fermi regime ($|\omega| \ll q v_F$, $\omega \to 0$ first):** conduction electrons completely rearrange to screen a static charge, giving a constant intraband polarizability $\chi^{\mathrm{intra}}(\bq, 0) = -N_0 = -\kappa_{\mathrm{TF}}^2/(8\pi)$ and screened head $W_{\mathrm{head}}(0) = \langle 8\pi / (\bq\cdot\epsilon_\infty\cdot\bq + \kappa_{\mathrm{eff}}^2)\rangle_{\mathcal{C}}$.
+- **Dynamic / Drude regime ($|\omega| \gg q v_F$, $q \to 0$ first):** inertial free-carrier response gives $\chi^{\mathrm{intra}}(\bq, z) = \bq\cdot D\,r(z)\cdot\bq / z^2$ with a $1/\omega^2$ plasmon pole, where $r(z) = 1 - \gamma_0/(\Gamma + \gamma_0 - iz)$ is the optional Fermi-liquid memory damping (`head_drude_gamma0_ev`, `head_drude_gamma_width_ev`; $r = 1$ at default $\gamma_0 = 0$).
+
+<span id="head-drude"></span>From star-covariant tetrahedron $\delta(E - E_F)$ weights $\bar{w}_{nm} = \tfrac{1}{2}(w_n + w_m)$, spin degeneracy $C$, and nonlocal velocities (`/dipole`; [velocity operator](velocity-operator.md)),
 
 $$
 D_{ab} = \frac{C}{V_{\mathrm{cell}} N_k}\sum_{\bk nm} \phi_{nm}\,\bar{w}_{nm}\,v^{a*}_{nm\bk}\,v^b_{nm\bk},
@@ -34,7 +39,34 @@ $$
 \epsilon_{nm}^2 = \mathrm{tr}\,Q\,\big[\delta\mathbf{v}\,\delta\mathbf{v}^{\mathsf T} + 4\,\mathrm{Re}\,\mathbf{v}^*_{nm}\mathbf{v}^{\mathsf T}_{nm}\big],
 $$
 
-transfers exact degeneracies ($\phi_{nm} = 1$) and near-degenerate Fermi-surface pairs from interband $S_{ab}$ to $D_{ab}$ while conserving the $S + D$ $f$-sum. <span id="head-tf"></span>Tetrahedron velocity atoms $(W_s, \mathbf{u}_s)$ define an anisotropic Lindhard response $\chi^{\mathrm{intra}}(\bq, z) = \sum_s W_s (\bq\cdot\mathbf{u}_s)/(z - \bq\cdot\mathbf{u}_s)$ bridging Drude ($\bq\cdot D\cdot\bq/z^2$) at $|z|\gg q v_F$ to $-N_0$ at $z\to 0$ ($\kappa^2 = 8\pi N_0$) [1]—evaluated per mini-BZ sample in the 4c direct head, while the bulk scalar head (`coulomb_truncation = "none"`) uses generalized Drude $D\,r(z)/z^2$ dynamically and Thomas–Fermi at $z\to 0$. Under `head_correction = "full"`, the static Fermi-surface intraband polarizability $\chi_{\mathrm{FS}}(\mu,\nu) = -(C/N_k)\sum_{\bk n} w_{\bk n}\,|\psi_{\bk n}(\br_\mu)|^2|\psi_{\bk n}(\br_\nu)|^2$ dresses the static $\Gamma$ body ($W_{\mathrm{st}} = (I - W\chi_{\mathrm{FS}})^{-1}W$) before the wing Schur fold into $S^{\mathrm{eff}}_{ab}$ and $\kappa_{\mathrm{eff}}^2$ ([q → 0 head](q0-head.md#schur)).
+transfers exact degeneracies ($\phi_{nm} = 1$) and near-degenerate Fermi-surface pairs from interband $S_{ab}$ to $D_{ab}$ while conserving the $S + D$ $f$-sum. Under `head_correction = "full"`, the static Fermi-surface intraband polarizability $\chi_{\mathrm{FS}}(\mu,\nu) = -(C/N_k)\sum_{\bk n} w_{\bk n}\,|\psi_{\bk n}(\br_\mu)|^2|\psi_{\bk n}(\br_\nu)|^2$ dresses the static $\Gamma$ body ($W_{\mathrm{st}} = (I - W\chi_{\mathrm{FS}})^{-1}W$) before the wing Schur fold into $S^{\mathrm{eff}}_{ab}$ and $\kappa_{\mathrm{eff}}^2 \in (0, \kappa_{\mathrm{TF}}^2]$ ([q → 0 head](q0-head.md#schur)).
+
+### Anisotropic Lindhard crossover and $M_1$ moment {: #head-tf }
+
+Tetrahedron velocity atoms $(W_s, \mathbf{u}_s)$ satisfy $\sum_s W_s = N_0 = \kappa_{\mathrm{TF}}^2/(8\pi)$ and $\sum_s W_s \mathbf{u}_s\mathbf{u}_s^{\mathsf T} = \mathrm{Re}\,D$. With local-field rescaling $f_{\mathrm{LF}} = \kappa_{\mathrm{eff}}^2 / \kappa_{\mathrm{TF}}^2$, $W_s' = f_{\mathrm{LF}} W_s$, and $\mathbf{u}_s' = \mathbf{u}_s / \sqrt{f_{\mathrm{LF}}}$, the even-in-$z$ anisotropic Lindhard response [1]
+
+$$
+\chi^{\mathrm{intra}}(\bq, z)
+= \sum_s W_s'\,\frac{(\bq\cdot\mathbf{u}_s')^2}{z\bigl(z + i M(z)\bigr) - (\bq\cdot\mathbf{u}_s')^2}
+$$
+
+continuously bridges both limits with zero discontinuity at $z = 0$: it equals $-\kappa_{\mathrm{eff}}^2/(8\pi)$ at $z \to 0$ (exact local-field-dressed Thomas–Fermi), reproduces $\bq\cdot D\,r(z)\cdot\bq / z^2$ to $O((q v_F / z)^4)$ for $|z| \gg q v_F$, and captures the anisotropic Landau particle–hole continuum ($\mathrm{Im}\,\chi^{\mathrm{intra}} < 0$ for $0 < \omega < \max_s|\bq\cdot\mathbf{u}_s'|$) in between.
+
+- **`metal_head_model = "drude"` (default):** uses static Thomas–Fermi ($\kappa_{\mathrm{eff}}^2$) at $z \to 0$ and generalized Drude $D\,r(z)/z^2$ at all dynamic $z \ne 0$ (4c `bispinor_route = "full_tangential"` always evaluates the $4\times 4$ anisotropic Lindhard atoms).
+- **`metal_head_model = "lindhard"` (opt-in):** replaces the dynamic $D/z^2$ term on scalar/2c bulk heads with $\chi^{\mathrm{intra}}(\bq, z)$ above (subtracting $D/z^2$ from $S_{\mathrm{eff}}$ so it is never double-counted).
+- **Why the $M_1$ pin stays generalized Drude:** the on-shell derivative $\partial_\omega\Sigma^{\mathrm{head}} = -M_1 / (\Omega N_k)$ pins $M_1 = \pi^{-1}\int_0^\infty [W^c_{\mathrm{head}}(i\xi) - W^c_{\mathrm{head}}(0^+)]/\xi^2\,d\xi$. Under raw Lindhard, the Fermi-surface equator ($\bq\cdot\mathbf{u}_s \approx 0$) produces a linear cusp $W^c_{\mathrm{Lind}}(i\xi) - W^c_{\mathrm{TF}}(0) = +c_1\xi + O(\xi^2)$ when $G(\bk - \bq)$ is frozen at $\bq = 0$, causing $M_1$ to diverge logarithmically as $\ln(1/\xi_{\min})$. LORRAX therefore pins $M_1$ using the smooth, quadrature-converged generalized Drude integrand ($[W^c_{\mathrm{Drude}}(i\xi) + \langle v\rangle]/\xi^2$, converged to $10^{-9}$ at 24 Gauss–Legendre nodes) even when the double-parallel fit nodes use `"lindhard"`.
+
+### Optional `[gw]` metallic head parameters {: #head-overrides }
+
+All metallic head parameters are optional in `[gw]` of `lorrax.in` (and legacy INI decks) and refused on insulators:
+
+| `[gw]` key | Default | Units / values | Effect |
+|---|---|---|---|
+| `metal_head_model` | `"drude"` | `"drude"` \| `"lindhard"` | Dynamic scalar/2c intraband head model (generalized Drude vs local-field-rescaled anisotropic Lindhard) |
+| `metal_drude_omega_p_ev` | unset | eV ($> 0$) | Overrides the Drude tensor with isotropic $D_{ab} = \frac{(\omega_p/\mathrm{Ry})^2}{8\pi}\delta_{ab}$ (and rescales velocity atoms) while keeping ab initio interband $S_{\mathrm{inter}}(z)$ and local-field wings intact |
+| `metal_kappa_tf_bohr` | unset | $\mathrm{bohr}^{-1}$ ($> 0$) | Overrides the effective static screening wavevector to $\kappa_{\mathrm{eff}}^2 = \mathrm{val}^2\;\mathrm{bohr}^{-2}$ directly (bypassing the Schur fold on $\kappa_{\mathrm{TF}}$ while keeping folded interband $S_{\mathrm{eff}}(0)$ intact) |
+| `head_drude_gamma0_ev` | `0.0` | eV ($\ge 0$) | Fermi-liquid memory damping scale $\gamma_0$ in $M(z) = \gamma_0(-iz)/(\Gamma - iz)$ (`0` = undamped) |
+| `head_drude_gamma_width_ev` | `1.0` | eV ($> 0$) | Crossover width $\Gamma$ of `head_drude_gamma0_ev` |
 
 ## Required frequency model {: #refusals }
 
@@ -56,7 +88,7 @@ Metallic capabilities not yet implemented in LORRAX 1.0:
 - **Collinear spin-polarized metals:** `nspin = 2` is refused at load; use noncollinear SOC (`noncolin = .true.`, `nspinor = 2`).
 - **Metallic / doped BSE and ladder screening:** BSE and `screening = "bse_ladder"` refuse fractional occupations; requires Pauli-blocked $(f_n - f_m)$ transitions and a Thomas–Fermi / dynamically screened intraband kernel.
 - **Off-grid ISDF refinement:** `--refine coulomb` is refused on metals ($J_x$ assumes a $\bk$-independent occupied projector), falling back to unrefined FFT-grid points at $1.65\times$ larger $N_\mu$.
-- **QSGW metallic head checks:** `sc.head_update = "interband_commutator"` is refused (no stencil-free intraband $\partial_\bk\Delta H_{nn}$); `berry` falls back to $U^\dagger\mathbf{v}^{\mathrm{DFT}}U$ if edge link singular values drop below $0.5$, scalar dynamic heads omit the Landau continuum, and QSGW runs no Luttinger-volume or Fermi-surface topology check.
+- **QSGW metallic head checks:** `sc.head_update = "interband_commutator"` is refused (no stencil-free intraband $\partial_\bk\Delta H_{nn}$); `berry` falls back to $U^\dagger\mathbf{v}^{\mathrm{DFT}}U$ if edge link singular values drop below $0.5$, scalar dynamic heads default to generalized Drude (`metal_head_model = "lindhard"` opts into the Landau continuum while keeping the finite Drude $M_1$ pin), and QSGW runs no Luttinger-volume or Fermi-surface topology check.
 
 ## References
 
