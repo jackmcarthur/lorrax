@@ -1683,16 +1683,16 @@ def fit_zeta_to_h5(
     _parent_psi_for_fit = None
     channels = []
     _charge_rank = None
+    _px_sp, _py_sp = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
+    _P_sp = max(1, _px_sp * _py_sp)
+    _faces_bytes = float(
+        (psi_mun_parent.size * psi_mun_parent.dtype.itemsize if psi_mun_parent is not None else 0)
+        + (psi_nmu_parent.size * psi_nmu_parent.dtype.itemsize if psi_nmu_parent is not None else 0)
+    ) / _P_sp
     try:
         _is_cpu_mesh = all(
             getattr(d, "platform", "cpu") == "cpu" for d in mesh_xy.local_devices
         )
-        _px_sp, _py_sp = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
-        _P_sp = max(1, _px_sp * _py_sp)
-        _faces_bytes = float(
-            (psi_mun_parent.size * psi_mun_parent.dtype.itemsize if psi_mun_parent is not None else 0)
-            + (psi_nmu_parent.size * psi_nmu_parent.dtype.itemsize if psi_nmu_parent is not None else 0)
-        ) / _P_sp
         # Compute charge-channel CCT host-staging ONCE before deciding parent_psi.psi_G
         # spill so _cct_factor_peak_bytes, fit_zeta_to_h5, precompile_cct_ahead, and
         # memory_plan.py all use the exact same b_host_staged decision.

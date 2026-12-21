@@ -110,6 +110,7 @@ H5_LEGACY_OPTIONAL = (
     "star_is_anti_k",
     "star_rot_cart_k",
     "kpoints_ibz",
+    "dipole/kpoints",
 )
 
 FAILURE_SIGNATURES = (
