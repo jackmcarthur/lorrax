@@ -64,3 +64,29 @@ Matching all three (`band_extrapolation = false`, `mc_average_vcoul_body = false
 - **BGW `epsmat` import (`mode = "project"`) → `lorrax bse` vs. BGW 4.0 `absorption.x`:** **+0.67 meV** on 4×4×4 bulk Si SOC (both DFT and HL-PPM QP ladders) and **+3.7 meV** (bright–dark split **+0.04 meV**, A–B SOC split **+0.15 meV**) on 2D 3×3×1 MoS₂ SOC.
 
 Re-enabling `band_extrapolation = true` opens that Si indirect gap by +45.8 meV; matched metal benchmarks are ongoing.
+
+## 2D material $\bk$-grid convergence (no NNS required) {: #2d-convergence }
+
+BerkeleyGW users working on 2D semiconductors are accustomed to the slow $O(1/N_k)$ gap convergence of uniform grids—requiring $100\times 100$–$200\times 200$ meshes without non-uniform neck subsampling (NNS) [1, 2]—because the 2D macroscopic dielectric function $\varepsilon_M(\bq_\parallel, z)$ rises linearly as $1 + 2\pi \alpha_{\mathrm{2D}}(z)\, q_\parallel$ from $\varepsilon_M(0) = 1$, peaks sharply at the dielectric "neck" ($q_\parallel \sim 0.05$–$0.07\;\mathrm{bohr}^{-1}$ in MoS$_2$), and turns back down at larger momenta.
+
+LORRAX does **not** require NNS or shifted `WFNq` grids. Instead, its default 2D head (`coulomb_truncation = "slab"`, `head_correction = "full"`) integrates the exact Ismail–Beigi bare kernel $v_{\mathrm{2D}}(\bq_\parallel)$ and local-field-dressed long-wavelength screening $\chi_{00}(\bq_\parallel, z) = \bq_\parallel^\top S^{\mathrm{eff}}(z)\,\bq_\parallel$ deterministically over the exact hexagonal/rectangular 2D Wigner–Seitz mini-BZ via Duffy–Gauss quadrature ([the $\bq \to 0$ head](../theory/q0-head.md#minibz)).
+
+<figure markdown>
+[![2D MoS2 dielectric neck and G0W0 k-grid convergence](../assets/figures/mos2_2d_convergence.png)](../assets/figures/mos2_2d_convergence.png)
+<figcaption markdown="span"><strong>2D screening and $\bk$-grid convergence on monolayer MoS$_2$ (+ SOC, 1,204 bands + band extrapolation, full-frequency tangential $G_0W_0$, $L_z = 15\;\text{\AA}$).</strong> (a) Exact ab initio macroscopic dielectric function $\varepsilon_M(q_\parallel, z)$ along $\Gamma \to M$ at static $z = 0$ ($\alpha_{\mathrm{2D}} = 12.1\;\mathrm{bohr}$), $z = 5i\;\mathrm{eV}$, and $z = 10i\;\mathrm{eV}$, alongside LORRAX's $q \to 0$ slope $1 + 2\pi\alpha_{\mathrm{2D}} q$, the $24\times 24$ mini-BZ half-width (shaded), and the first-shell momenta $q_1$ of $6\times 6$ vs. $36\times 36$ meshes. (b) Direct $K \to K$ $G_0W_0$ gap vs. uniform $\bk$-grid with LORRAX's default 2D Wigner–Seitz head vs. <code>head_correction = "off"</code>.</figcaption>
+</figure>
+
+| $\bk$-grid | `head_correction = "off"` | **LORRAX default 2D WS head** | $\Delta E_g$ vs. `36×36` |
+|---|---:|---:|---:|
+| `6×6×1` | 2.161 eV | 2.660 eV | +248 meV |
+| `12×12×1` | 2.079 eV | 2.464 eV | +52 meV |
+| `18×18×1` | 2.115 eV | 2.428 eV | +16 meV |
+| `24×24×1` | 2.151 eV | **2.417 eV** | **+5.0 meV** |
+| `36×36×1` | 2.205 eV (−207 meV) | **2.412 eV** | 0 meV |
+
+Without the mini-BZ head (`head_correction = "off"`), the gap at `36×36×1` (1,296 $\bk$-points) is still **207 meV too low**, reproducing the slow $O(1/N_k)$ crawl documented in Refs. [1, 2]. With LORRAX's default 2D Wigner–Seitz head, monolayer MoS$_2$ is already within **16 meV at `18×18×1`** and **5.0 meV at `24×24×1`** (running `36×36×1` with 1,204 spinor bands in 15 min on one A100-80GB node).
+
+**References**
+
+1. D. Y. Qiu, F. H. da Jornada, and S. G. Louie, *Phys. Rev. B* **93**, 235435 (2016).
+2. F. H. da Jornada, D. Y. Qiu, and S. G. Louie, *Phys. Rev. B* **95**, 035109 (2017).

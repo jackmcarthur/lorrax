@@ -110,7 +110,7 @@ srun -N 1 -n 4 --gpus-per-node=4 lorrax exciton-bands -i lorrax_exb.in
 [![Monolayer MoS₂ DFT vs. 600-band LORRAX G0W0 band structure along G-M-K-G.](../assets/figures/tutorial-mos2-soc-bands.png){ width="300" }](../assets/figures/tutorial-mos2-soc-bands.png)
 
 <figcaption style="font-size:0.86em; line-height:1.45;" markdown="1">
-**Band structure.** Dashed gray: PBE+SOC; solid blue: 600-band full-frequency $G_0W_0$ (`eqp1.dat`) via H-transform (dots mark the $6\times 6\times 1$ coarse grid). At $\mathrm{K}$, the direct gap opens from 1.700 to 2.693 eV.
+**Band structure.** Dashed gray: PBE+SOC; solid blue: 600-band full-frequency $G_0W_0$ (`eqp1.dat`) via H-transform (dots mark the $6\times 6\times 1$ coarse grid). At $\mathrm{K}$, the direct gap opens from 1.700 to 2.693 eV (quick tutorial mesh; see [2D material $\bk$-grid convergence](../using/berkeleygw-users.md#2d-convergence) for production `18×18`/`24×24` convergence without NNS).
 </figcaption>
 </figure>
 

@@ -87,7 +87,7 @@ $$
 \varepsilon_{\mathrm{2D}}(\bq_\parallel) = 1 + 2\pi \hat{\bq}_\parallel^\top \alpha_{\mathrm{2D}} \hat{\bq}_\parallel\, q_\parallel = 1 + r_0(\hat{\bq}_\parallel)\, q_\parallel.
 $$
 
-LORRAX reports both the full $3\times 3$ Cartesian supercell dielectric tensor and $\alpha_{\mathrm{2D}}$ for the independent-particle DFT head (`eps_0`) and the local-field-dressed RPA head (`eps_M(0)`).
+LORRAX reports both the full $3\times 3$ Cartesian supercell dielectric tensor and $\alpha_{\mathrm{2D}}$ for the independent-particle DFT head (`eps_0`) and the local-field-dressed RPA head (`eps_M(0)`). See [2D material $\bk$-grid convergence](../using/berkeleygw-users.md#2d-convergence) for the measured 1,204-band monolayer MoS$_2$ convergence benchmark (`18×18` within 16 meV, `24×24` within 5 meV without NNS).
 
 ## Frequency quadrature and analytic integration {: #poles }
 
