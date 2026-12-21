@@ -1443,6 +1443,10 @@ def main(argv: list[str] | None = None) -> int:
 
     had_err = any(r.status.startswith("ERROR") for r in records)
     rc = 1 if had_err else 0
+    if rocprof_active and nproc == 1:
+        # Allow rocprofv3 atexit/destructor hooks to flush CSV/trace output cleanly
+        # instead of hard-exiting via os._exit().
+        return rc
     runtime.finalize_process(rc)
     return rc
 

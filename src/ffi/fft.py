@@ -13,14 +13,24 @@ Contract: ``docs/architecture/kconv.md``.
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import functools
 import math
+import os
+import secrets
+import shutil
 import sys
 import threading
+from collections import deque
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Callable, NamedTuple
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 import jax
 import jax.numpy as jnp
@@ -45,6 +55,7 @@ __all__ = [
     "wait_nvrtc_headers_cufftdx",
     "mathdx_root", "cubin_cache_dir", "RTC_IMAGE_EXTS", "conv_kpair_scale",
     "kconv_plane_supports_in_kernel_qsel", "kconv_plane_supports_equal_windows",
+    "kconv_parent_supports_equal_windows",
     "kdft_kbox_m7_scratch_bytes", "kdft_kbox_wparent_scratch_bytes", "has_fused_w_parent",
     "make_fused_conv_kpair", "make_fused_conv_kparent", "make_fused_conv_kplane",
     "KCONV_PLANE_TARGET",
@@ -378,8 +389,6 @@ def _nvrtc_stage_key(src: str, cinc: str) -> str:
 
 def _parallel_copy_tree(pool, roots: list, extra_files: list = ()) -> None:
     """Parallel BFS directory scan + raw-byte file copy (avoids slow per-file copystat RPCs on DVS/CFS)."""
-    import os
-    from collections import deque
     pending = deque(roots)
     files = list(extra_files)
 
@@ -412,12 +421,6 @@ def _parallel_copy_tree(pool, roots: list, extra_files: list = ()) -> None:
 
 
 def _copy_nvrtc_headers(src: str, cinc: str, base: str, lock_fd: int | None = None) -> None:
-    import concurrent.futures
-    import fcntl
-    import os
-    import secrets
-    import shutil
-
     def _atomic_install_dir(src_dir: str, dst_dir: str) -> None:
         stale_dir = None
         if os.path.exists(dst_dir):
@@ -1017,9 +1020,40 @@ def kconv_plane_supports_in_kernel_qsel(mesh: Mesh, kgrid) -> bool:
     return kconv_backend(mesh, kgrid) == "mathdx"
 
 
-def kconv_plane_supports_equal_windows(mesh: Mesh, kgrid) -> bool:
-    """True iff Mode-6 ``make_fused_conv_kplane`` natively accepts ``equal_windows=True`` (CUDA mathdx only)."""
-    return kconv_backend(mesh, kgrid) == "mathdx"
+def kconv_plane_supports_equal_windows(mesh: Mesh, kgrid, ns: int = 1) -> bool:
+    """True iff Mode-6 ``make_fused_conv_kplane`` natively accepts ``equal_windows=True``
+    (CUDA mathdx or ROCm kdft Mode 6 with ``LRX_EQ_WIN=1``)."""
+    if kconv_backend(mesh, kgrid) == "mathdx":
+        return True
+    if _XLA_REFERENCE or _KDFT_DOWN:
+        return False
+    try:
+        if mesh is not None and hasattr(mesh, "devices"):
+            return rocm_plane_target(mesh, kgrid, ns, equal_windows=True) is not None
+        from distrib_la import mesh_platform
+        if str(mesh_platform(mesh)).upper() == "ROCM":
+            return kdft_plane_refusal(kgrid, ns, equal_windows=True) == ""
+    except (RuntimeError, ValueError, TypeError, AttributeError, ImportError):
+        return False
+    return False
+
+
+def kconv_parent_supports_equal_windows(mesh: Mesh, kgrid, ns: int = 1) -> bool:
+    """True iff Mode-1 ``make_fused_conv_kparent`` natively accepts ``equal_windows=True``
+    (CUDA mathdx or ROCm kdft Mode 1 with ``LRX_EQ_WIN=1``)."""
+    if kconv_backend(mesh, kgrid) == "mathdx":
+        return True
+    if _XLA_REFERENCE or _KDFT_DOWN:
+        return False
+    try:
+        if mesh is not None and hasattr(mesh, "devices"):
+            return rocm_parent_target(mesh, kgrid, ns, equal_windows=True) is not None
+        from distrib_la import mesh_platform
+        if str(mesh_platform(mesh)).upper() == "ROCM":
+            return kdft_parent_refusal(kgrid, ns, equal_windows=True) == ""
+    except (RuntimeError, ValueError, TypeError, AttributeError, ImportError):
+        return False
+    return False
 
 
 def kdft_outer_tile(kgrid, lds: int = KDFT_KBOX_LDS) -> tuple[int, int]:
@@ -1069,17 +1103,18 @@ def kdft_outer_decode_refusal(kgrid, n_c: int, lds: int = KDFT_KBOX_LDS) -> str:
     return ""
 
 
-def kdft_plane_no(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> int:
+def kdft_plane_no(kgrid, ns: int, lds: int = KDFT_KBOX_LDS, *, equal_windows: bool = False) -> int:
     """Output columns per tile of ROCM mode 6 (mirror of ``kbox_plane_ffi.cc``)."""
     nx, ny, nz = (int(v) for v in kgrid)
-    per = 2 * int(ns) ** 2 * 16 * ((nx * ny * (nz | 1)) | 1)
+    n_sides = 1 if equal_windows else 2
+    per = n_sides * int(ns) ** 2 * 16 * ((nx * ny * (nz | 1)) | 1)
     for budget in (lds // 2, lds):
         if budget // per >= 1:
             return min(16, budget // per)
     return 0
 
 
-def kdft_plane_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
+def kdft_plane_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS, *, equal_windows: bool = False) -> str:
     """Why ROCM mode 6 cannot serve ``kgrid`` at ``ns`` ("" when it can)."""
     kg = tuple(int(v) for v in kgrid)
     if max(kg) > KDFT_PLANE_AXIS_MAX:
@@ -1087,35 +1122,41 @@ def kdft_plane_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
                 "(k-box mode 6's direct-DFT line transform)")
     if int(ns) not in (1, 2, 4):
         return f"GATE kdft-kconv-plane-tile: got ns={ns}; want 1, 2 or 4"
-    if kdft_plane_no(kg, ns, lds) == 0:
-        return (f"GATE kdft-kconv-plane-tile: got k-grid {kg} ns={ns}, whose output column needs "
-                f"{2 * int(ns) ** 2 * 16 * ((kg[0] * kg[1] * (kg[2] | 1)) | 1)} B; want it in a block's {lds // 1024} KiB of LDS")
+    if kdft_plane_no(kg, ns, lds, equal_windows=equal_windows) == 0:
+        n_sides = 1 if equal_windows else 2
+        return (f"GATE kdft-kconv-plane-tile: got k-grid {kg} ns={ns}"
+                f"{' eq_win=1' if equal_windows else ''}, whose output column needs "
+                f"{n_sides * int(ns) ** 2 * 16 * ((kg[0] * kg[1] * (kg[2] | 1)) | 1)} B; "
+                f"want it in a block's {lds // 1024} KiB of LDS")
     return ""
 
 
-def rocm_plane_target(mesh: Mesh, kgrid, ns: int, *, close_conj: bool = False) -> str | None:
+def rocm_plane_target(mesh: Mesh, kgrid, ns: int, *, close_conj: bool = False,
+                      equal_windows: bool = False) -> str | None:
     """The ROCM mode-6 target for :func:`make_fused_conv_kplane`, or ``None``."""
     kg = tuple(int(v) for v in kgrid)
     target = KDFT_KCONV_PLANE_CONJ_TARGET if close_conj else KDFT_KCONV_PLANE_TARGET
     name = "kconv_plane_conj" if close_conj else "kconv_plane"
-    return _rocm_target(mesh, target, lambda: kdft_plane_refusal(kg, ns),
-                        ("kconv", name, kg, int(ns)), name,
+    return _rocm_target(mesh, target, lambda: kdft_plane_refusal(kg, ns, equal_windows=equal_windows),
+                        ("kconv", name, kg, int(ns), bool(equal_windows)), name,
                         fallback="XLA (the plane composition), not kdft", stacklevel=3)
 
 
-def kdft_parent_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
+def kdft_parent_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS, *, equal_windows: bool = False) -> str:
     """Why ROCM mode 1 cannot serve ``kgrid`` at ``ns`` ("" when it can)."""
-    why = kdft_plane_refusal(kgrid, ns, lds)
+    why = kdft_plane_refusal(kgrid, ns, lds, equal_windows=equal_windows)
     return why.replace("kdft-kconv-plane-tile", "kdft-kconv-parent-tile").replace("k-box mode 6", "k-box mode 1")
 
 
-def rocm_parent_target(mesh: Mesh, kgrid, ns: int, *, close_conj: bool = False) -> str | None:
+def rocm_parent_target(mesh: Mesh, kgrid, ns: int, *, close_conj: bool = False,
+                       equal_windows: bool = False) -> str | None:
     """The ROCM mode-1 target for :func:`make_fused_conv_kparent`, or ``None``."""
     kg = tuple(int(v) for v in kgrid)
     target = KDFT_KCONV_PARENT_CONJ_TARGET if close_conj else KDFT_KCONV_PARENT_TARGET
     name = "kconv_parent_conj" if close_conj else "kconv_parent"
-    return _rocm_target(mesh, target, lambda: kdft_parent_refusal(kg, ns),
-                        ("kconv", name, kg, int(ns)), f"{name} (the typed parent load + pair tail)")
+    return _rocm_target(mesh, target, lambda: kdft_parent_refusal(kg, ns, equal_windows=equal_windows),
+                        ("kconv", name, kg, int(ns), bool(equal_windows)),
+                        f"{name} (the typed parent load + pair tail)")
 
 
 KDFT_PLANE_FFT_FACTOR_MAX = 40
@@ -2102,22 +2143,23 @@ def _drain_rocm_prewarm_threads(only: threading.Thread | None = None) -> None:
             pass
 
 
-def _drain_rtc_prewarm(platform: str | None = None) -> None:
+def _drain_rtc_prewarm(platform: str | None = None, *, _ffi_loader=None) -> None:
     """Drain this process's local C++ RTC prewarm pool (CUDA or ROCM; best-effort, non-fatal)."""
     if platform in (None, "ROCM"):
         _drain_rocm_prewarm_threads()
     try:
-        from ffi.common import ffi_loader
+        if _ffi_loader is None:
+            from ffi.common import ffi_loader as _ffi_loader
         if platform is None:
             for cand in ("CUDA", "ROCM"):
-                if ffi_loader.loaded_lib(cand) is not None:
+                if _ffi_loader.loaded_lib(cand) is not None:
                     platform = cand
                     break
             else:
                 platform = "CUDA"
-        lib = ffi_loader.loaded_lib(platform)
+        lib = _ffi_loader.loaded_lib(platform)
         if lib is None:
-            lib = ffi_loader.get_lib(platform)
+            lib = _ffi_loader.get_lib(platform)
         for sym in ("lrx_kconv_prewarm_drain", "lrx_rtc_prewarm_drain"):
             fn = getattr(lib, sym, None)
             if fn is not None:
@@ -2162,7 +2204,15 @@ def _register_prewarm_coordination(
         _PREWARM_PENDING[kv_key] = (leaders, rank)
     if rank in leaders:
         n_leaders = len(leaders)
-        drain = (lambda: _drain_rtc_prewarm(platform)) if drain_fn is None else drain_fn
+        # Hoist imports onto the calling thread before spawning: background
+        # threads must never run Python `import` (which holds the GIL across
+        # dlopen / _dl_load_write_lock).
+        from ffi.common.broadcast import _arrive
+        if drain_fn is None:
+            from ffi.common import ffi_loader as _ffi_loader
+            drain = lambda _fl=_ffi_loader: _drain_rtc_prewarm(platform, _ffi_loader=_fl)
+        else:
+            drain = drain_fn
 
         def _notify_leader() -> None:
             try:
@@ -2171,7 +2221,6 @@ def _register_prewarm_coordination(
                 pass
             finally:
                 try:
-                    from ffi.common.broadcast import _arrive
                     _arrive(client, kv_key, n_leaders)
                 except Exception:  # noqa: BLE001
                     pass
@@ -2609,7 +2658,7 @@ def _rocm_gw_kbox_targets(
 
 
 def _spawn_rocm_kbox_prewarm(
-    fn, dev: int, cdir: str, targets: list[tuple[int, int, int, int, int, int, int, int]],
+    prebuild_cfunc, dev: int, cdir: str, targets: list[tuple[int, int, int, int, int, int, int, int]],
 ) -> threading.Thread:
     """Spawn one best-effort daemon thread running ``lrx_kbox_rspace_prebuild`` over ``targets``."""
     import ctypes
@@ -2619,9 +2668,9 @@ def _spawn_rocm_kbox_prewarm(
         why = ctypes.create_string_buffer(4096)
         for mode, nkx, nky, nkz, t_ns, t_nsr, variant, live in targets:
             try:
-                fn(dev, int(mode), int(nkx), int(nky), int(nkz),
-                   int(t_ns), int(t_nsr), int(variant), int(live),
-                   cdir_b, why, len(why))
+                prebuild_cfunc(dev, int(mode), int(nkx), int(nky), int(nkz),
+                               int(t_ns), int(t_nsr), int(variant), int(live),
+                               cdir_b, why, len(why))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -3428,11 +3477,11 @@ def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
             )(D_l, D_r, *tables, *extra, **attrs)
         return _mathdx
 
-    if not equal_windows and q_static is None and not stacked:
-        target = rocm_parent_target(mesh, kgrid, ns, close_conj=close_conj)
+    if q_static is None and not stacked:
+        target = rocm_parent_target(mesh, kgrid, ns, close_conj=close_conj, equal_windows=equal_windows)
         if target is not None:
             fn_rocm = _kdft_parent_fn(target, kgrid, ns, *vlist[0], scale, centroid_major,
-                                      close_conj=close_conj)
+                                      close_conj=close_conj, equal_windows=equal_windows)
 
             def _rocm_wrap(D_l, D_r, tables, q_rows=None):
                 u = fn_rocm(D_l, D_r, tables)
@@ -3450,14 +3499,15 @@ def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
 
 
 def _kdft_parent_fn(target, kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale, centroid_major,
-                    *, close_conj: bool = False) -> Callable:
+                    *, close_conj: bool = False, equal_windows: bool = False) -> Callable:
     """ROCM mode-1 call of :func:`make_fused_conv_kparent`."""
     kg = tuple(int(v) for v in kgrid)
     nk = kg[0] * kg[1] * kg[2]
     _, _, pl, phl, pr, phr = _pack_pair_vertices(ns, perm_l, phase_l, perm_r, phase_r)
     extra = dict(conj_close=np.int64(1)) if close_conj else {}
+    cm_attr = int(bool(centroid_major)) | (4 if equal_windows else 0)
     attrs = _pair_ffi_attrs(kg, scale, pl, phl, pr, phr, dict(cubin_dir=cubin_cache_dir()),
-                            centroid_major=np.int64(bool(centroid_major)), **extra)
+                            centroid_major=np.int64(cm_attr), **extra)
     layout = (0, 4, 3, 2, 1) if centroid_major else None
 
     def _kdft(D_l, D_r, tables):
@@ -3516,8 +3566,8 @@ def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l=None, phase_l=None, perm_r
         if not _prewarm_scope_active(kg):
             _prewarm_mathdx(mesh, "grid", 6, *kg, ns, pair_variant)
         native_target, build_attrs = KCONV_PLANE_TARGET, _mathdx_common()
-    elif not equal_windows and not stacked:
-        target = rocm_plane_target(mesh, kgrid, ns, close_conj=close_conj)
+    elif not stacked:
+        target = rocm_plane_target(mesh, kgrid, ns, close_conj=close_conj, equal_windows=equal_windows)
         if target is not None:
             native_target = target
             build_attrs = dict(cubin_dir=cubin_cache_dir(),

@@ -12,11 +12,13 @@
 // Architecture (MI250X / gfx90a+ CDNA2/CDNA3/CDNA4, wavefront64, 64 KiB LDS):
 //   * 3-D k-box transform (LRX_REGMODE):
 //       1 (NK <= 8): 1 full 3-D box per thread in registers, 0 shuffles, 0 LDS sweeps.
-//       2 (8 < NK <= 64, pow2 axes <= 8, e.g. 4x4x4 & 8x8x1): wavefront-64 register-resident
-//         3-D FFT (WarpFft3D64) via butterfly shuffles + unpadded XOR-swizzled bank at NK == 64
-//         (RS = 64, bank_off = j*64 + (kb ^ (j&7)): 0 bank conflicts and 64 cols fit exact 64 KiB!).
-//       0 (general grids: 5x5x1, 6x6x1, 12x12x1, 6x6x6, 8x8x8, 12x12x12): lrx_kbox::conv3_fused_x
-//         on the padded odd-stride bank (eliminates 4/14 LDS sweeps and 2 barriers vs separate passes).
+//       0 (NK > 8): fused-X 3-D FFT in LDS (eliminates 4/14 LDS sweeps and 2 barriers vs separate
+//         passes).  At NK == 64 (4x4x4, 8x8x1, ...), LRX_BANK_XOR == 1 removes all z/y/row padding
+//         (RS = 64 -> 1024 B/col -> 64 cols fit exact 64 KiB LDS) with conv3_fused_x_xor on
+//         bank[j * 64 + (k ^ (j & 7))] (0 bank conflicts on all 3 axes, load_t, store, and MFMA
+//         decode, avoiding WarpFft3D64's CDNA2 ds_bpermute bottlenecks).  All other grids use
+//         lrx_kbox::conv3_fused_x on the padded odd-stride bank.
+//       2 (optional WarpFft3D64 path, disabled on CDNA2): wavefront-64 butterfly-shuffle FFT.
 //   * Load (load_t): for XB >= 4 && YB >= 4 && TR <= 64, wavefront-64 coalesced 4-wide q-chunk
 //     broadcast (__shfl) so every L and R element is fetched once per tile with 64-256 B coalescing.
 //   * Decode (lrx_kconv_outer_decode):
@@ -46,9 +48,12 @@ using GK = lrx_kbox::Geo<NX, NY, NZ>;
 using lrx_kbox::fft_direction;
 
 #if LRX_REGMODE == 0
-constexpr int RS = GK::RS;
+constexpr int RS = BANK_XOR ? NK : GK::RS;
+static_assert(!BANK_XOR || (NK % 8 == 0 && TR % 8 == 0 && TR >= 8),
+              "LRX_REGMODE == 0 with BANK_XOR requires NK and TR multiples of 8");
 #elif LRX_REGMODE == 1
 constexpr int RS = NK | 1;
+static_assert(!BANK_XOR, "LRX_REGMODE == 1 does not use BANK_XOR");
 #else
 constexpr int RS = BANK_XOR ? NK : (NK | 1);
 #endif
@@ -336,7 +341,10 @@ __device__ __forceinline__ int bank_k(int k) { return WFFT::bank_k(k); }
 #elif LRX_REGMODE == 1
 __device__ __forceinline__ int bank_k(int k) { return k; }
 #else
-__device__ __forceinline__ int bank_k(int k) { return GK::at(k); }
+__device__ __forceinline__ int bank_k(int k) {
+    if constexpr (BANK_XOR) return k;
+    else                    return GK::at(k);
+}
 #endif
 
 __device__ __forceinline__ int bank_idx(int j, int kb) {
@@ -439,6 +447,76 @@ struct MidV {
         return lrx_c2{0.0, 0.0};
     }
 };
+
+#if LRX_BANK_XOR
+// Unpadded XOR-swizzled 3-D convolution (RS == NK, bank[j * NK + (k ^ (j & 7))]).
+// For TR >= 8 a multiple of 8, line_of<TR> deals 8 consecutive j's with identical li (hence
+// identical k) to each 8-lane LDS group, so ((k & 7) ^ (j & 7)) hits all 8 16-B bank groups with
+// 0 conflicts on every axis (Z, Y, X) while compiling out length-1 axes (e.g. NZ == 1 on 8x8x1).
+template <int NX_, int NY_, int NZ_, int TR_, fft_direction Dir, int AX>
+__device__ __forceinline__ void axis_pass_xor(lrx_c2* bank) {
+    constexpr int N = AX == 2 ? NZ_ : (AX == 1 ? NY_ : NX_);
+    constexpr int n = (NX_ * NY_ * NZ_) / N;
+    if constexpr (N > 1) {
+        int j, li;
+        for (int l = (int)threadIdx.x; l < TR_ * n; l += (int)blockDim.x) {
+            lrx_kbox::line_of<TR_>(l, n, j, li);
+            const int sw = j & 7;
+            lrx_c2* bj = bank + j * RS;
+            lrx_c2 v[N];
+            if constexpr (AX == 2) {
+                const int base = li * NZ_;
+#pragma unroll
+                for (int e = 0; e < NZ_; ++e) v[e] = bj[(base + e) ^ sw];
+                lrx_kbox::line_fft<NZ_, 0, Dir>(v, 1);
+#pragma unroll
+                for (int e = 0; e < NZ_; ++e) bj[(base + e) ^ sw] = v[e];
+            } else if constexpr (AX == 1) {
+                const int base = (li / NZ_) * (NY_ * NZ_) + (li % NZ_);
+#pragma unroll
+                for (int e = 0; e < NY_; ++e) v[e] = bj[(base + e * NZ_) ^ sw];
+                lrx_kbox::line_fft<NY_, 0, Dir>(v, 1);
+#pragma unroll
+                for (int e = 0; e < NY_; ++e) bj[(base + e * NZ_) ^ sw] = v[e];
+            } else {
+#pragma unroll
+                for (int e = 0; e < NX_; ++e) v[e] = bj[(e * n + li) ^ sw];
+                lrx_kbox::line_fft<NX_, 0, Dir>(v, 1);
+#pragma unroll
+                for (int e = 0; e < NX_; ++e) bj[(e * n + li) ^ sw] = v[e];
+            }
+        }
+        __syncthreads();
+    } else {
+        (void)bank;
+    }
+}
+
+template <int NX_, int NY_, int NZ_, int TR_, class Mid>
+__device__ __forceinline__ void conv3_fused_x_xor(lrx_c2* bank, const Mid& mid) {
+    axis_pass_xor<NX_, NY_, NZ_, TR_, fft_direction::inverse, 2>(bank);
+    axis_pass_xor<NX_, NY_, NZ_, TR_, fft_direction::inverse, 1>(bank);
+    constexpr int n = NY_ * NZ_;
+    int j, li;
+    for (int l = (int)threadIdx.x; l < TR_ * n; l += (int)blockDim.x) {
+        lrx_kbox::line_of<TR_>(l, n, j, li);
+        const int sw = j & 7;
+        lrx_c2* bj = bank + j * RS;
+        lrx_c2 v[NX_];
+#pragma unroll
+        for (int kx = 0; kx < NX_; ++kx) v[kx] = bj[(kx * n + li) ^ sw];
+        if constexpr (NX_ > 1) lrx_kbox::line_fft<NX_, 0, fft_direction::inverse>(v, 1);
+#pragma unroll
+        for (int kx = 0; kx < NX_; ++kx) v[kx] = mid(j, kx * n + li, v[kx]);
+        if constexpr (NX_ > 1) lrx_kbox::line_fft<NX_, 0, fft_direction::forward>(v, 1);
+#pragma unroll
+        for (int kx = 0; kx < NX_; ++kx) bj[(kx * n + li) ^ sw] = v[kx];
+    }
+    __syncthreads();
+    axis_pass_xor<NX_, NY_, NZ_, TR_, fft_direction::forward, 1>(bank);
+    axis_pass_xor<NX_, NY_, NZ_, TR_, fft_direction::forward, 2>(bank);
+}
+#endif
 #endif
 
 // One pair's convolution in the bank: load, inverse 3-D FFT, Mid with V k-minor, forward 3-D FFT.
@@ -448,8 +526,12 @@ __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict
     load_t(bank, L, R, g, a, b, x0, y0, xlim, ylim);
     const lrx_v_t* vb = V + ((long long)x0 * g.my + y0) * NK;
 #if LRX_REGMODE == 0
+#if LRX_BANK_XOR
+    conv3_fused_x_xor<NX, NY, NZ, TR>(bank, MidV{vb, g.my, xlim, ylim});
+#else
     lrx_kbox::conv3_fused_x<NX, NY, NZ, TR, 0>(
         bank, MidV{vb, g.my, xlim, ylim}, (int)threadIdx.x, (int)blockDim.x, lrx_kbox::BlockSync{});
+#endif
 #elif LRX_REGMODE == 1
     for (int j = threadIdx.x; j < TR; j += blockDim.x) {
         const int xi = j / YB, yi = j - xi * YB;

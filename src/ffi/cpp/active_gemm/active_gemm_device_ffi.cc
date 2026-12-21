@@ -45,7 +45,7 @@ static ffi::Error fail(const char* gate, const std::string& why,
 }
 
 struct Kernels {
-    rtc::Function z = nullptr, d = nullptr, z32 = nullptr, d32 = nullptr;
+    rtc::Function z = nullptr, d = nullptr, z32 = nullptr, d32 = nullptr, d128 = nullptr;
     rtc::Function zc = nullptr, z32c = nullptr;    // conj_b: B conjugated on load
     unsigned smem_z = 0, smem_d = 0, smem_z32 = 0, smem_d32 = 0;  // dynamic SMEM bytes (DMMA)
     int tm = kTm, tn = kTn;                                        // primary block tile
@@ -138,8 +138,14 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
         }
     }
 #endif
-    if (mfma || dmma) prog.entries = {"lrx_active_gemm_d", "lrx_active_gemm_zc", "lrx_active_gemm_z32",
-                                      "lrx_active_gemm_d32", "lrx_active_gemm_z32c"};
+    if (mfma) {
+        prog.entries = {"lrx_active_gemm_d", "lrx_active_gemm_zc", "lrx_active_gemm_z32",
+                        "lrx_active_gemm_d32", "lrx_active_gemm_z32c", "lrx_active_gemm_d128"};
+        prog.extra_key = "mfma-d128-v1";
+    } else if (dmma) {
+        prog.entries = {"lrx_active_gemm_d", "lrx_active_gemm_zc", "lrx_active_gemm_z32",
+                        "lrx_active_gemm_d32", "lrx_active_gemm_z32c"};
+    }
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch),
                  "-DLRX_TM=" + std::to_string(tm), "-DLRX_TN=" + std::to_string(tn),
                  "-DLRX_TK=" + std::to_string(kTk), "-DLRX_MFMA=" + std::to_string(mfma),
@@ -179,9 +185,12 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     k.z = img.fn;
     k.d = img.fns.empty() ? nullptr : img.fns[0];
     if (img.fns.size() >= 2) k.zc = img.fns[1];
-    if (img.fns.size() == 5) { k.z32 = img.fns[2]; k.d32 = img.fns[3]; k.z32c = img.fns[4]; }
+    if (img.fns.size() >= 5) { k.z32 = img.fns[2]; k.d32 = img.fns[3]; k.z32c = img.fns[4]; }
+    if (img.fns.size() >= 6) k.d128 = img.fns[5];
     if (k.d == nullptr || k.zc == nullptr)
         return fail("active-gemm-build", "entry lrx_active_gemm_d or lrx_active_gemm_zc missing", ffi::ErrorCode::kInternal);
+    if (mfma && k.d128 == nullptr)
+        return fail("active-gemm-build", "entry lrx_active_gemm_d128 missing", ffi::ErrorCode::kInternal);
     if (dmma) {
         k.smem_z = static_cast<unsigned>(dmma_stages * kTk * (tm + tn) * 16);
         k.smem_d = static_cast<unsigned>(dmma_stages * kTk * (tm + tn) * 8);
@@ -277,12 +286,18 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
                        (useful(32) > useful(64) + 0.05 ||
                         (ks.tm != kTm && useful(32) > useful_rect(ks.tm, ks.tn) + 0.15)) &&
                        (m + 31) / 32 <= 65535;
-    const int64_t bt_m = small ? 32 : ks.tm;
-    const int64_t bt_n = small ? 32 : ks.tn;
+    // Large f64 on MFMA: 128 x 128 lifts arithmetic intensity from 8 to 16 FLOP/B when enough
+    // blocks exist to saturate 110 CUs at 2 blocks/CU (>= 220) without material edge padding.
+    const bool d_big = dt == ffi::DataType::F64 && ks.d128 != nullptr && !small &&
+                       m >= 256 && n >= 256 &&
+                       nq * ((m + 127) / 128) * ((n + 127) / 128) >= 220 &&
+                       useful(128) >= useful(64) - 0.05;
+    const int64_t bt_m = d_big ? 128 : (small ? 32 : ks.tm);
+    const int64_t bt_n = d_big ? 128 : (small ? 32 : ks.tn);
     const bool cj = conj_b != 0 && dt == ffi::DataType::C128;   // real B: conj is the identity
     rtc::Function fn = dt == ffi::DataType::C128
         ? (cj ? (small ? ks.z32c : ks.zc) : (small ? ks.z32 : ks.z))
-        : (small ? ks.d32 : ks.d);
+        : (d_big ? ks.d128 : (small ? ks.d32 : ks.d));
     const void* A = a.untyped_data();
     const void* B = b.untyped_data();
     const void* W = weighted ? w.untyped_data() : nullptr;

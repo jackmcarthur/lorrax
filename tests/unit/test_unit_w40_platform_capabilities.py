@@ -426,7 +426,7 @@ def test_w40_isdf_core_capability_gating_and_ast_audit():
         if isinstance(n, ast.FunctionDef) and n.name == "_c_q_parent_program"
     )
     fn_src = ast.get_source_segment(core_src, fn_node) or ""
-    assert 'kconv_backend(mesh, kgrid) == "mathdx"' in fn_src
+    assert "kconv_parent_supports_equal_windows(mesh, kgrid, ns=hs)" in fn_src
     assert 'mesh_platform(mesh) == "CUDA"' not in fn_src
 
     # Verify lines 1809-1821 ROCm permutation_sort_simplifier fix stays intact.

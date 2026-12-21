@@ -84,8 +84,9 @@ Five strict layers (none silently substitutes): (1) Consumer (`src/gw/`, `bse/`,
 Accelerator leg opens before host leg. **`lxkit.native_provider`** enforces
 schema-2 dependency closures (`<leg>.closure.json` or `lorrax_ffi_bundle.json`)
 using `/tmp/lorrax-<uid>/native_sha256_v1.json` (`0o700`, `flock`, 4-thread
-prefetch), in-memory `dl_iterate_phdr()` `DT_SONAME` inspection (zero disk EOF
-faults), single mapped MPI runtime, `dladdr` origin check, and
+prefetch), lock-free ELF64 program-header (`PT_LOAD`/`PT_DYNAMIC` unbuffered front-page read)
+`DT_SONAME` inspection (zero disk EOF faults and zero glibc `_dl_load_write_lock`
+↔ GIL AB-BA deadlock), single mapped MPI runtime, `dladdr` origin check, and
 `LORRAX_FFI_ABI_VERSION == 15` (`GATE native-closure`). `DT_RUNPATH` is `$ORIGIN`
 alone; `exports_{cuda,rocm,host}.map` localise internals so two legs coexist
 under `RTLD_GLOBAL` with zero symbol collisions (`common/leg.h`: `LRX_LEG_BLOCK_LDS`

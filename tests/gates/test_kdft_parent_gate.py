@@ -95,6 +95,23 @@ def gate_cases(mesh):
         with F_.xla_reference():
             f_x = F_.make_fused_conv_kparent(mesh, kg, ns, (mu, nu), centroid_major=cm, **tabs)
         out[tag] = _rel(jax.jit(f_k)(D_l, D_r, tables), jax.jit(f_x)(D_l, D_r, tables))
+    # Native Mode-1 LRX_EQ_WIN=1 equal-window cases (incl. newly unblocked 8x8x8 ns=2).
+    for kg, ns, n_parent, mu, nu, ops, cm, cc in (
+            ((4, 4, 4), 2, 10, 7, 9, 3, True, False),
+            ((4, 4, 4), 2, 10, 7, 9, 3, True, True),
+            ((8, 8, 8), 2, 8, 3, 4, 2, True, True),
+            ((8, 8, 8), 2, 8, 3, 4, 2, False, False)):
+        tag = f"mode1 {kg[0]}x{kg[1]}x{kg[2]} ns{ns} cm{int(cm)} cc{int(cc)} eq"
+        if F_.rocm_parent_target(mesh, kg, ns, close_conj=cc, equal_windows=True) is None:
+            out[f"{tag} ROUTE"] = float("inf")
+            continue
+        D_l, D_r, tables, tabs = _parent_case(rng, kg, ns, n_parent, mu, nu, ops, dev, True)
+        f_k = F_.make_fused_conv_kparent(mesh, kg, ns, (mu, nu), centroid_major=cm,
+                                         close_conj=cc, equal_windows=True, **tabs)
+        with F_.xla_reference():
+            f_x = F_.make_fused_conv_kparent(mesh, kg, ns, (mu, nu), centroid_major=cm,
+                                             close_conj=cc, equal_windows=True, **tabs)
+        out[tag] = _rel(jax.jit(f_k)(D_l, D_r, tables), jax.jit(f_x)(D_l, D_r, tables))
     # mode 1 sharded on the mesh (isdf.core's pair spec), when the mesh has more than one device
     if mesh.devices.size > 1:
         from jax import shard_map

@@ -483,10 +483,10 @@ def _prepare_route_g_planes_spec(
     n_lr = 1 if equal_windows else 2
     fft_close = (q_neg is not None) and _is_fft_negation(q_neg, kgrid)
     in_kernel_close = (stop_at != 'kconv') and fft_close
-    # Gate Mode-6 equal_windows and in-kernel q_sel on backend capability so ROCm
-    # stays on native lorrax_kdft_kconv_plane[_conj] (mirrors isdf.core Mode 1)
-    # while Stage 0 / cylinder / plane_fft retain n_lr=1 savings for equal_windows.
-    kplane_equal_windows = equal_windows and kconv_plane_supports_equal_windows(mesh, kgrid)
+    # Gate Mode-6 equal_windows and in-kernel q_sel on backend capability (CUDA mathdx
+    # and ROCm kdft Mode 6 LRX_EQ_WIN=1 both support equal_windows natively; in-kernel
+    # q_sel stays CUDA-only) while Stage 0 / cylinder / plane_fft retain n_lr=1 savings.
+    kplane_equal_windows = equal_windows and kconv_plane_supports_equal_windows(mesh, kgrid, ns=ns)
     in_kernel_qsel = (
         q_sel if (stop_at != 'kconv' and (q_neg is None or fft_close)
                   and kconv_plane_supports_in_kernel_qsel(mesh, kgrid))

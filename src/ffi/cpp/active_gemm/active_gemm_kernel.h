@@ -254,10 +254,11 @@ __device__ __forceinline__ int lrx_mfma_swiz_b(int kc, int c) {
     else return c ^ ((kc & 7) << 1);
 }
 
-// WT: the wave tile (32: 2 x 2 MFMA tiles, block 64 x 64; 16: one MFMA tile, block 32 x 32).
-// Double-buffered unpadded XOR-swizzled LDS (32 KiB c128 / 16 KiB f64 for 64x64 -> 2 blocks/CU;
-// 16 KiB c128 / 8 KiB f64 for 32x32 -> 4 blocks/CU on gfx90a/gfx94x 64 KiB LDS) with hoisted Wq
-// weighting and a single __syncthreads() per K-slab.
+// WT: the wave tile (64: 4 x 4 MFMA tiles, block 128 x 128 f64; 32: 2 x 2 MFMA tiles, block
+// 64 x 64; 16: one MFMA tile, block 32 x 32).
+// Double-buffered unpadded XOR-swizzled LDS (32 KiB f64 for 128x128 -> 2 blocks/CU; 32 KiB c128 /
+// 16 KiB f64 for 64x64 -> 2 / 4 blocks/CU; 16 KiB c128 / 8 KiB f64 for 32x32 -> 4 blocks/CU on
+// gfx90a/gfx94x 64 KiB LDS) with hoisted Wq weighting and a single __syncthreads() per K-slab.
 template <typename T, int WT, bool CJ>
 __device__ __forceinline__ void lrx_active_gemm_mfma(
     const T* __restrict__ A, const T* __restrict__ B, const T* __restrict__ W,
@@ -708,8 +709,12 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
 // CDNA2/3 (gfx90a/gfx94x, wave64, 4 SIMDs/CU, 512 unified VGPRs/SIMD):
 //   256 threads = 4 waves/block = 1 wave/SIMD per block; HIP __launch_bounds__(256, W) sets
 //   amdgpu-waves-per-eu = W (= W blocks/CU).
+//   * 128x128 f64: 32 KiB LDS (max 2 blocks/CU), 128 AccVGPR + ~64..88 ArchVGPR = ~192..216 <= 256
+//     (2 waves/SIMD budget = 256 total VGPRs -> ~40 VGPR headroom, 0 spill, 16 FLOP/B).
 //   * 64x64 c128: 32 KiB LDS (max 2 blocks/CU), 64 AccVGPR + ~64..88 ArchVGPR = ~128..152 <= 256
 //     (2 waves/SIMD budget = 256 total VGPRs -> ~100 VGPR headroom, 0 spill).
+//   * 64x64 f64: 16 KiB LDS (max 4 blocks/CU), 32 AccVGPR + ~52..64 ArchVGPR = ~84..96 <= 128
+//     (4 waves/SIMD budget = 128 total VGPRs -> ~32 VGPR headroom, 0 spill).
 //   * 32x32 c128: 16 KiB LDS (max 4 blocks/CU), 32 AccVGPR + ~48..64 ArchVGPR = ~80..96 <= 128
 //     (4 waves/SIMD budget = 128 total VGPRs -> ~32..48 VGPR headroom, 0 spill).
 #define LRX_LAUNCH_BOUNDS_64 __launch_bounds__(LRX_NT, 2)
@@ -730,12 +735,18 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
 #define LRX_ACTIVE_GEMM_ENTRY(name, T, BODY)                                                  \
     LRX_ACTIVE_GEMM_ENTRY_LB(name, T, BODY, LRX_LAUNCH_BOUNDS_64)
 
-// 64 x 64 block tile (both paths).
+// 64 x 64 block tile (both paths; on MFMA, f64 uses 16 KiB LDS and <= 96 VGPRs -> 4 blocks/CU).
 LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_z, lrx_z, (LRX_GEMM_BODY(lrx_z, false)))
+#if LRX_MFMA
+LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_d, double, (LRX_GEMM_BODY(double, false)), LRX_LAUNCH_BOUNDS_32)
+#else
 LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_d, double, (LRX_GEMM_BODY(double, false)))
+#endif
 // conj_b images: B conjugated on load, a compile-time variant (no branch in the load path).
 LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_zc, lrx_z, (LRX_GEMM_BODY(lrx_z, true)))
 #if LRX_MFMA
+// 128 x 128 f64 block tile (CDNA2/3/4 MFMA: 32 KiB LDS, 128 AccVGPR -> 2 blocks/CU, 16 FLOP/B).
+LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_d128, double, (lrx_active_gemm_mfma<double, 64, false>), LRX_LAUNCH_BOUNDS_64)
 // 32 x 32 block tile (matrix-core paths only; the host requests it where it pads less).
 LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_z32, lrx_z, (lrx_active_gemm_mfma<lrx_z, 16, false>), LRX_LAUNCH_BOUNDS_32)
 LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_d32, double, (lrx_active_gemm_mfma<double, 16, false>), LRX_LAUNCH_BOUNDS_32)

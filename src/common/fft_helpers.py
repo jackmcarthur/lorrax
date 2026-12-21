@@ -173,6 +173,8 @@ from ffi.fft import (  # noqa: E402,F401  (re-exported entry points)
     KConvStored,
     chi_unfold_scratch_bytes,
     kconv_backend,
+    kconv_parent_supports_equal_windows,
+    kconv_plane_supports_equal_windows,
     klead_outer_decode_refusal,
     klead_outer_refusal,
     klead_unfold_scratch_bytes,

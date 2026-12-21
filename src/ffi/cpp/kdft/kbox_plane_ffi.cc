@@ -3,17 +3,19 @@
 // mode (KConvMathdxPlaneCudaFfi) on the k-box stage (kdft/kbox_plane_kernel.h on cufft/kbox_stage.cuh,
 // its line transform the kdft direct DFT under hipRTC).
 //
-//   lorrax_kdft_kconv_plane   D (nk, G, ns, 2C, ns, P), F (nk, G, P) -> U (nk, C, G*P)   (mode 6)
+//   lorrax_kdft_kconv_plane   D (nk, G, ns, C or 2C, ns, P), F (nk, G, P) -> U (nk, C, G*P)   (mode 6)
 //
 // The operands and attributes of lorrax_mathdx_kconv_plane less mathdx_root, so ffi.fft passes the
-// same tables to either leg.  Single arm: a tile of NO output columns (2 ns^2 operand columns each)
-// in half a block's 64 KiB of LDS (two blocks per CU), else in all of it; a grid whose single output
-// column does not fit is refused (GATE kdft-kconv-plane-tile) and ffi.fft.kdft_plane_refusal keeps
-// it on XLA by the same rule.  Gated against the XLA route on the same device
-// (ffi.fft.xla_reference; tests/test_kdft_plane_gate.py).
+// same tables to either leg.  Equal-window mode (LRX_EQ_WIN=1) is deduced from D.shape[3] == U.shape[1]
+// (C) vs 2*U.shape[1] (2C), matching kconv_mathdx_cuda_ffi.cc with zero ABI changes.  Single arm: a
+// tile of NO output columns ((eq_win ? 1 : 2) * ns^2 operand columns each) in half a block's 64 KiB of
+// LDS (two blocks per CU), else in all of it; a grid whose single output column does not fit is refused
+// (GATE kdft-kconv-plane-tile) and ffi.fft.kdft_plane_refusal keeps it on XLA by the same rule.  Gated
+// against the XLA route on the same device (ffi.fft.xla_reference; tests/test_kdft_plane_gate.py).
 //
 // Leg-neutral host code (lrx::gpu, rtc); CMake lists it in the ROCM leg.  Images: one per (k-grid,
-// ns, NO, device architecture), disk-cached as kbox_m6_<nkx>x<nky>x<nkz>_ns<ns>_<arch>_<key>.hsaco.
+// ns, conj_close, eq_win, device architecture), disk-cached as
+// kbox_m6_<nkx>x<nky>x<nkz>_ns<ns>[_cc][_eq]_<arch>_<key>.hsaco.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -51,10 +53,10 @@ struct PlaneGeo {                                       // kbox_plane_kernel.h, 
     int pl[4], pr[4], cl[4], cr[4];
 };
 
-// Output columns per tile (ffi.fft.kdft_plane_no mirrors it): the most (<= kNoMax) whose 2 ns^2
-// padded columns each fit half the LDS, else all of it; 0 when one does not fit.
-static int plan_no(int nkx, int nky, int nkz, int ns) {
-    const long long per = 2LL * ns * ns * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+// Output columns per tile (ffi.fft.kdft_plane_no mirrors it): the most (<= kNoMax) whose
+// (eq_win ? 1 : 2) * ns^2 padded columns each fit half the LDS, else all of it; 0 when one does not fit.
+static int plan_no(int nkx, int nky, int nkz, int ns, int eq_win) {
+    const long long per = (eq_win ? 1LL : 2LL) * ns * ns * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
     for (long long budget : {kLds / 2, kLds}) {
         const long long no = std::min<long long>(kNoMax, budget / per);
         if (no >= 1) return static_cast<int>(no);
@@ -63,24 +65,28 @@ static int plan_no(int nkx, int nky, int nkz, int ns) {
 }
 
 struct Built { rtc::Function fn = nullptr; int no = 0; long long smem = 0; };
-using Key = std::tuple<int, int, int, int, int, int>;   // dev, nkx, nky, nkz, ns, conj_close
+using Key = std::tuple<int, int, int, int, int, int, int>;   // dev, nkx, nky, nkz, ns, conj_close, eq_win
 static std::mutex g_mu;
 static std::map<Key, Built> g_cache;
 static std::map<Key, std::string> g_fail;
 
-static ffi::Error build(int nkx, int nky, int nkz, int ns, int conj_close,
+static ffi::Error build(int nkx, int nky, int nkz, int ns, int conj_close, int eq_win,
                         std::string_view cache_dir, const Built** out) {
     int dev = 0;
     LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
-    const Key key{dev, nkx, nky, nkz, ns, conj_close};
+    const int cc = conj_close ? 1 : 0;
+    const int ew = eq_win ? 1 : 0;
+    const Key key{dev, nkx, nky, nkz, ns, cc, ew};
     std::lock_guard<std::mutex> lock(g_mu);
     if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
     if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kdft-kconv-plane-build", "(cached failure) " + it->second);
-    const int no = plan_no(nkx, nky, nkz, ns);
+    const int no = plan_no(nkx, nky, nkz, ns, ew);
     if (no == 0) {
         std::ostringstream os;
-        os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") ns=" << ns << ", whose output column needs "
-           << 2LL * ns * ns * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs() << " B (2 ns^2 padded columns); want it in a "
+        os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") ns=" << ns
+           << (ew ? " eq_win=1" : "") << ", whose output column needs "
+           << (ew ? 1LL : 2LL) * ns * ns * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs()
+           << " B (" << (ew ? "" : "2 ") << "ns^2 padded columns); want it in a "
            << "block's " << kLds / 1024 << " KiB of LDS; the router keeps such grids on XLA (ffi.fft.kdft_plane_refusal)";
         return fail("kdft-kconv-plane-tile", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
@@ -97,14 +103,15 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int conj_close,
                  "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
                  "-DLRX_NS=" + std::to_string(ns), "-DLRX_NO=" + std::to_string(no),
                  "-DLRX_NT=" + std::to_string(kThreads), "-DLRX_ZR=" + std::to_string(zr),
-                 "-DLRX_CONJ_CLOSE=" + std::to_string(conj_close ? 1 : 0)};
+                 "-DLRX_CONJ_CLOSE=" + std::to_string(cc),
+                 "-DLRX_EQ_WIN=" + std::to_string(ew)};
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
     if (!dir.empty()) {
         std::ostringstream name;
         name << dir << "/kbox_m6_" << nkx << "x" << nky << "x" << nkz << "_ns" << ns
-             << (conj_close ? "_cc" : "") << "_" << rtc::arch_tag(arch)
+             << (cc ? "_cc" : "") << (ew ? "_eq" : "") << "_" << rtc::arch_tag(arch)
              << "_" << key_hex << rtc::kImageExt;
         path = name.str();
     }
@@ -117,11 +124,12 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int conj_close,
     Built b;
     b.fn = img.fn;
     b.no = no;
-    b.smem = 2LL * ns * ns * no * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+    b.smem = (ew ? 1LL : 2LL) * ns * ns * no * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
     if (!img.from_disk)
-        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=6 kgrid=(%d,%d,%d) ns=%d%s %s no=%d threads=%d lds=%lld B"
+        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=6 kgrid=(%d,%d,%d) ns=%d%s%s %s no=%d threads=%d lds=%lld B"
                      " in %.1f ms%s\n", img.rebuilt_bad ? "rebuilt (cached image refused)" : "built", nkx, nky, nkz, ns,
-                     conj_close ? " cc" : "", arch.c_str(), no, kThreads, b.smem, img.ms, img.stored ? " (stored)" : "");
+                     cc ? " cc" : "", ew ? " eq" : "", arch.c_str(), no, kThreads, b.smem, img.ms,
+                     img.stored ? " (stored)" : "");
     *out = &g_cache.emplace(key, b).first->second;
     return ffi::Error::Success();
 }
@@ -141,16 +149,19 @@ static ffi::Error PlaneImpl(lrx::gpu::Stream stream, ffi::AnyBuffer D, ffi::AnyB
     auto dd = D.dimensions(), fd = F.dimensions(), ud = U->dimensions();
     if (D.element_type() != C128 || F.element_type() != C128 || U->element_type() != C128 || dd.size() != 6 ||
         fd.size() != 3 || ud.size() != 3)
-        return bad("want c128 D (nk,G,ns,2C,ns,P), F (nk,G,P), U (nk,C,G*P)");
-    const int64_t G = dd[1], ns = dd[2], C2 = dd[3], P = dd[5];
-    if (dd[0] != nk || dd[4] != ns || C2 % 2 || fd[0] != nk || fd[1] != G || fd[2] != P || ud[0] != nk ||
-        ud[1] != C2 / 2 || ud[2] != G * P || (ns != 1 && ns != 2 && ns != 4))
-        return bad("want D (nk,G,ns,2C,ns,P), F (nk,G,P), U (nk,C,G*P) with nk = nkx*nky*nkz, ns in {1,2,4}");
+        return bad("want c128 D (nk,G,ns,C or 2C,ns,P), F (nk,G,P), U (nk,C,G*P)");
+    const int64_t G = dd[1], ns = dd[2], C_d = dd[3], P = dd[5], C = ud[1];
+    const bool eq_by_shape = (C_d == C);
+    const bool pair_by_shape = (C_d == 2 * C);
+    if (dd[0] != nk || dd[4] != ns || !(eq_by_shape || pair_by_shape) || fd[0] != nk || fd[1] != G || fd[2] != P ||
+        ud[0] != nk || ud[2] != G * P || (ns != 1 && ns != 2 && ns != 4))
+        return bad("want D (nk,G,ns,C or 2C,ns,P), F (nk,G,P), U (nk,C,G*P) with nk = nkx*nky*nkz, ns in {1,2,4}");
+    const int eq_win = eq_by_shape ? 1 : 0;
     if (static_cast<int64_t>(perm_l.size()) != ns || static_cast<int64_t>(perm_r.size()) != ns ||
         static_cast<int64_t>(phase_l.size()) != ns || static_cast<int64_t>(phase_r.size()) != ns)
         return bad("want perm_l, perm_r, phase_l, phase_r of ns entries");
     PlaneGeo g{};
-    g.G = G; g.C = C2 / 2; g.P = P; g.ncols = g.C * G * P; g.scale = scale;
+    g.G = G; g.C = C; g.P = P; g.ncols = g.C * G * P; g.scale = scale;
     for (int64_t i = 0; i < ns; ++i) {
         if (perm_l[i] < 0 || perm_l[i] >= ns || perm_r[i] < 0 || perm_r[i] >= ns || phase_l[i] < 0 || phase_l[i] > 3 ||
             phase_r[i] < 0 || phase_r[i] > 3)
@@ -161,7 +172,7 @@ static ffi::Error PlaneImpl(lrx::gpu::Stream stream, ffi::AnyBuffer D, ffi::AnyB
     if (g.ncols == 0) return ffi::Error::Success();
     const Built* b = nullptr;
     FFI_RETURN_IF_ERROR(build(static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz), static_cast<int>(ns),
-                              static_cast<int>(conj_close), cubin_dir, &b));
+                              static_cast<int>(conj_close), eq_win, cubin_dir, &b));
     const void* dp = D.untyped_data();
     const void* fp = F.untyped_data();
     void* up = U->untyped_data();
@@ -187,7 +198,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     KDftKconvPlaneFfi, lorrax_ffi::kbox_plane::Plane,
     xla::ffi::Ffi::Bind()
         .Ctx<xla::ffi::PlatformStream<lrx::gpu::Stream>>()
-        .Arg<xla::ffi::AnyBuffer>()     // D (nk, G, ns, 2C, ns, P)
+        .Arg<xla::ffi::AnyBuffer>()     // D (nk, G, ns, C or 2C, ns, P)
         .Arg<xla::ffi::AnyBuffer>()     // F (nk, G, P)
         .Ret<xla::ffi::AnyBuffer>()     // U (nk, C, G*P)
         .Attr<int64_t>("nkx")
@@ -204,7 +215,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     KDftKconvPlaneConjFfi, lorrax_ffi::kbox_plane::PlaneImpl,
     xla::ffi::Ffi::Bind()
         .Ctx<xla::ffi::PlatformStream<lrx::gpu::Stream>>()
-        .Arg<xla::ffi::AnyBuffer>()     // D (nk, G, ns, 2C, ns, P)
+        .Arg<xla::ffi::AnyBuffer>()     // D (nk, G, ns, C or 2C, ns, P)
         .Arg<xla::ffi::AnyBuffer>()     // F (nk, G, P)
         .Ret<xla::ffi::AnyBuffer>()     // U (nk, C, G*P)
         .Attr<int64_t>("nkx")

@@ -26,7 +26,7 @@
 # [rccl.env] (OLCF rccl-net-plugin/1.0) to multi-node steps, a caller's
 # export winning.  Idempotent.
 # ============================================================================
-_lorrax_hsa="$(python3 - <<'PY' 2>/dev/null
+_lorrax_hsa="$(python3 - <<'PY' 2>/dev/null || true
 import glob, os, sys
 import _rocm_sdk_core
 hits = sorted(glob.glob(os.path.join(os.path.dirname(_rocm_sdk_core.__file__), "lib", "libhsa-runtime64.so.1")))
@@ -37,14 +37,14 @@ if [ -z "$_lorrax_hsa" ]; then
     echo "[rocm_env] WARNING: the active python has no ROCm wheel (_rocm_sdk_core); LD_LIBRARY_PATH unchanged." >&2
 else
     _lorrax_id="$(printf %s "$_lorrax_hsa" | md5sum | cut -c1-12)"
-    _lorrax_root="${LORRAX_ROCR_SHIM_DIR:-$HOME/.cache/lorrax/rocr-hmem}"
+    _lorrax_root="${LORRAX_ROCR_SHIM_DIR:-${HOME:-}/.cache/lorrax/rocr-hmem}"
     _lorrax_shim=""
     _lorrax_ok=0
     if [ -n "${LORRAX_ROCR_SHIM_DIR:-${HOME:-}}" ]; then
         _lorrax_shim="$_lorrax_root/$_lorrax_id"
         _lorrax_link="$_lorrax_shim/libhsa-runtime64.so"
         if mkdir -p "$_lorrax_shim" 2>/dev/null; then
-            if [ -L "$_lorrax_link" ] && [ "$(readlink "$_lorrax_link" 2>/dev/null)" = "$_lorrax_hsa" ]; then
+            if [ -L "$_lorrax_link" ] && [ "$(readlink "$_lorrax_link" 2>/dev/null || true)" = "$_lorrax_hsa" ]; then
                 _lorrax_ok=1
             else
                 _lorrax_tmp="$_lorrax_shim/.libhsa-runtime64.so.tmp.$$"

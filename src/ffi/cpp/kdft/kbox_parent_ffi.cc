@@ -6,15 +6,17 @@
 //   lorrax_kdft_kconv_parent   D_l, D_r (n_parent, ns, mu, ns, nu) + the ten typed tables -> U (nk, mu, nu)
 //
 // The operands and attributes of lorrax_mathdx_kconv_parent less mathdx_root, so ffi.fft passes the
-// same tables (isdf.core._parent_conv_tables_local) and the same centroid_major input layout to either
-// leg.  Mode 6's single-arm tile (kbox_plane_ffi.cc plan_no, the same 2 ns^2 operand columns per output
-// column): NO output columns in half a block's 64 KiB of LDS, else in all of it; a grid whose single
-// output column does not fit is refused (GATE kdft-kconv-parent-tile) and ffi.fft.kdft_parent_refusal
-// keeps it on XLA by the same rule.  Gated against the XLA route on the same device
-// (ffi.fft.xla_reference; tests/test_kdft_parent_gate.py).
+// same tables (isdf.core._parent_conv_tables_local) and the same centroid_major bitmask to either leg
+// (bit 0: centroid_major layout, bit 1: close_conj, bit 2: equal_windows / LRX_EQ_WIN=1).  Mode 6's
+// single-arm tile (kbox_plane_ffi.cc plan_no, the same (eq_win ? 1 : 2) * ns^2 operand columns per
+// output column): NO output columns in half a block's 64 KiB of LDS, else in all of it; a grid whose
+// single output column does not fit is refused (GATE kdft-kconv-parent-tile) and
+// ffi.fft.kdft_parent_refusal keeps it on XLA by the same rule.  Gated against the XLA route on the
+// same device (ffi.fft.xla_reference; tests/test_kdft_parent_gate.py).
 //
 // Leg-neutral host code (lrx::gpu, rtc); CMake lists it in the ROCM leg.  Images: one per (k-grid, ns,
-// centroid_major, NO, device architecture), disk-cached as kbox_m1_<nkx>x<nky>x<nkz>_ns<ns>_cm<0|1>_<arch>_<key>.hsaco.
+// centroid_major, conj_close, eq_win, device architecture), disk-cached as
+// kbox_m1_<nkx>x<nky>x<nkz>_ns<ns>_cm<0|1>[_cc][_eq]_<arch>_<key>.hsaco.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -57,9 +59,10 @@ struct ParentGeo {                                      // kbox_parent_kernel.h,
 };
 
 // Output columns per tile (ffi.fft.kdft_parent_no mirrors it; kbox_plane_ffi.cc plan_no): the most
-// (<= kNoMax) whose 2 ns^2 padded columns each fit half the LDS, else all of it; 0 when one does not fit.
-static int plan_no(int nkx, int nky, int nkz, int ns) {
-    const long long per = 2LL * ns * ns * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+// (<= kNoMax) whose (eq_win ? 1 : 2) * ns^2 padded columns each fit half the LDS, else all of it;
+// 0 when one does not fit.
+static int plan_no(int nkx, int nky, int nkz, int ns, int eq_win) {
+    const long long per = (eq_win ? 1LL : 2LL) * ns * ns * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
     for (long long budget : {kLds / 2, kLds}) {
         const long long no = std::min<long long>(kNoMax, budget / per);
         if (no >= 1) return static_cast<int>(no);
@@ -68,24 +71,29 @@ static int plan_no(int nkx, int nky, int nkz, int ns) {
 }
 
 struct Built { rtc::Function fn = nullptr; int no = 0; long long smem = 0; };
-using Key = std::tuple<int, int, int, int, int, int, int>;   // dev, nkx, nky, nkz, ns, centroid_major, conj_close
+using Key = std::tuple<int, int, int, int, int, int, int, int>;   // dev, nkx, nky, nkz, ns, cm, conj_close, eq_win
 static std::mutex g_mu;
 static std::map<Key, Built> g_cache;
 static std::map<Key, std::string> g_fail;
 
-static ffi::Error build(int nkx, int nky, int nkz, int ns, int cm, int conj_close,
+static ffi::Error build(int nkx, int nky, int nkz, int ns, int cm, int conj_close, int eq_win,
                         std::string_view cache_dir, const Built** out) {
     int dev = 0;
     LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
-    const Key key{dev, nkx, nky, nkz, ns, cm, conj_close};
+    const int cm_bit = cm ? 1 : 0;
+    const int cc = conj_close ? 1 : 0;
+    const int ew = eq_win ? 1 : 0;
+    const Key key{dev, nkx, nky, nkz, ns, cm_bit, cc, ew};
     std::lock_guard<std::mutex> lock(g_mu);
     if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
     if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kdft-kconv-parent-build", "(cached failure) " + it->second);
-    const int no = plan_no(nkx, nky, nkz, ns);
+    const int no = plan_no(nkx, nky, nkz, ns, ew);
     if (no == 0) {
         std::ostringstream os;
-        os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") ns=" << ns << ", whose output column needs "
-           << 2LL * ns * ns * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs() << " B (2 ns^2 padded columns); want it in a "
+        os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") ns=" << ns
+           << (ew ? " eq_win=1" : "") << ", whose output column needs "
+           << (ew ? 1LL : 2LL) * ns * ns * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs()
+           << " B (" << (ew ? "" : "2 ") << "ns^2 padded columns); want it in a "
            << "block's " << kLds / 1024 << " KiB of LDS; the router keeps such grids on XLA (ffi.fft.kdft_parent_refusal)";
         return fail("kdft-kconv-parent-tile", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
@@ -102,15 +110,16 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int cm, int conj_clos
                  "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
                  "-DLRX_NS=" + std::to_string(ns), "-DLRX_NO=" + std::to_string(no),
                  "-DLRX_NT=" + std::to_string(kThreads), "-DLRX_ZR=" + std::to_string(zr),
-                 "-DLRX_CM=" + std::to_string(cm),
-                 "-DLRX_CONJ_CLOSE=" + std::to_string(conj_close ? 1 : 0)};
+                 "-DLRX_CM=" + std::to_string(cm_bit),
+                 "-DLRX_CONJ_CLOSE=" + std::to_string(cc),
+                 "-DLRX_EQ_WIN=" + std::to_string(ew)};
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
     if (!dir.empty()) {
         std::ostringstream name;
-        name << dir << "/kbox_m1_" << nkx << "x" << nky << "x" << nkz << "_ns" << ns << "_cm" << cm
-             << (conj_close ? "_cc" : "") << "_" << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
+        name << dir << "/kbox_m1_" << nkx << "x" << nky << "x" << nkz << "_ns" << ns << "_cm" << cm_bit
+             << (cc ? "_cc" : "") << (ew ? "_eq" : "") << "_" << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
         path = name.str();
     }
     rtc::Image img;
@@ -122,11 +131,11 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int cm, int conj_clos
     Built b;
     b.fn = img.fn;
     b.no = no;
-    b.smem = 2LL * ns * ns * no * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+    b.smem = (ew ? 1LL : 2LL) * ns * ns * no * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
     if (!img.from_disk)
-        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=1 kgrid=(%d,%d,%d) ns=%d cm=%d%s %s no=%d threads=%d "
+        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=1 kgrid=(%d,%d,%d) ns=%d cm=%d%s%s %s no=%d threads=%d "
                      "lds=%lld B in %.1f ms%s\n", img.rebuilt_bad ? "rebuilt (cached image refused)" : "built", nkx, nky,
-                     nkz, ns, cm, conj_close ? " cc" : "", arch.c_str(), no, kThreads, b.smem, img.ms,
+                     nkz, ns, cm_bit, cc ? " cc" : "", ew ? " eq" : "", arch.c_str(), no, kThreads, b.smem, img.ms,
                      img.stored ? " (stored)" : "");
     *out = &g_cache.emplace(key, b).first->second;
     return ffi::Error::Success();
@@ -161,13 +170,16 @@ static ffi::Error ParentImpl(lrx::gpu::Stream stream, ffi::AnyBuffer Dl, ffi::An
     auto ld = left.dimensions();
     const int64_t ops = ld.size() == 2 ? ld[0] : 0;
     const auto S32 = ffi::DataType::S32, F64 = ffi::DataType::F64;
-    if ((centroid_major != 0 && centroid_major != 1) || ops < 1 || !shape(irr, S32, {nk}) || !shape(sym, S32, {nk}) ||
+    const int cm = static_cast<int>(centroid_major & 1);
+    const int cc = (conj_close != 0 || (centroid_major & 2) != 0) ? 1 : 0;
+    const int eq_win = (centroid_major & 4) != 0 ? 1 : 0;
+    if ((centroid_major < 0 || centroid_major > 7) || ops < 1 || !shape(irr, S32, {nk}) || !shape(sym, S32, {nk}) ||
         !shape(trs, S32, {nk}) || !shape(left, S32, {ops, mu}) || !shape(right, S32, {ops, nu}) ||
         !shape(L, F64, {ops, mu, 3}) || !shape(R, F64, {ops, nu, 3}) || !shape(q, F64, {np_, 3}) ||
         !shape(coef_l, C128, {nk, ns * ns, ns * ns}) || !shape(coef_r, C128, {nk, ns * ns, ns * ns}))
         return bad("typed parent tables: want irr, sym, trs (nk,) s32, left (ops, mu), right (ops, nu) s32, "
                    "L (ops, mu, 3), R (ops, nu, 3), q (n_parent, 3) f64, coef_l, coef_r (nk, ns^2, ns^2) c128, "
-                   "centroid_major in {0, 1}");
+                   "centroid_major bitmask in [0, 7]");
     if (static_cast<int64_t>(perm_l.size()) != ns || static_cast<int64_t>(perm_r.size()) != ns ||
         static_cast<int64_t>(phase_l.size()) != ns || static_cast<int64_t>(phase_r.size()) != ns)
         return bad("want perm_l, perm_r, phase_l, phase_r of ns entries");
@@ -193,7 +205,7 @@ static ffi::Error ParentImpl(lrx::gpu::Stream stream, ffi::AnyBuffer Dl, ffi::An
     if (g.ncols == 0) return ffi::Error::Success();
     const Built* b = nullptr;
     FFI_RETURN_IF_ERROR(build(static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz), static_cast<int>(ns),
-                              static_cast<int>(centroid_major), static_cast<int>(conj_close), cubin_dir, &b));
+                              cm, cc, eq_win, cubin_dir, &b));
     const void* ap = Dl.untyped_data();
     const void* bp = Dr.untyped_data();
     void* up = U->untyped_data();

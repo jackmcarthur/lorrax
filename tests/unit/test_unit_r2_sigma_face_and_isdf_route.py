@@ -290,25 +290,29 @@ def test_mapped_paths_filters_non_dso_dev_shm_and_symlink_retarget(tmp_path, mon
         rp_calls.append(str(path))
         return real_rp(path)
 
-    monkeypatch.setattr(npv, "open", lambda *a, **k: io.StringIO(maps_text), raising=False)
-    monkeypatch.setattr(npv, "os", SimpleNamespace(path=SimpleNamespace(realpath=_spy_realpath)))
+    with monkeypatch.context() as mp_maps:
+        mp_maps.setattr(npv, "open", lambda *a, **k: io.StringIO(maps_text), raising=False)
+        mp_maps.setattr(npv, "os", SimpleNamespace(path=SimpleNamespace(realpath=_spy_realpath)))
 
-    found = npv._mapped_paths()
-    assert found == {lib_cuda, lib_ffi, lib_ext, Path(real_rp(shm_dso_str))}
-    assert sorted(rp_calls) == sorted({str(lib_cuda), str(lib_ffi), str(lib_ext), str(lib_alias), shm_dso_str})
-    assert "/dev/shm/scratch.so" not in rp_calls
-    for bad in (pyc_file, whl_file, loc_file, font_file):
-        assert str(bad) not in rp_calls
+        found = npv._mapped_paths()
+        assert found == {lib_cuda, lib_ffi, lib_ext, Path(real_rp(shm_dso_str))}
+        assert sorted(rp_calls) == sorted({str(lib_cuda), str(lib_ffi), str(lib_ext), str(lib_alias), shm_dso_str})
+        assert "/dev/shm/scratch.so" not in rp_calls
+        for bad in (pyc_file, whl_file, loc_file, font_file):
+            assert str(bad) not in rp_calls
 
-    # Retargeting lib_alias must be seen immediately on the next _mapped_paths() scan.
-    lib_alias.unlink()
-    lib_alias.symlink_to(lib_retarget)
-    found2 = npv._mapped_paths()
-    assert lib_retarget in found2
+        # Retargeting lib_alias must be seen immediately on the next _mapped_paths() scan.
+        lib_alias.unlink()
+        lib_alias.symlink_to(lib_retarget)
+        found2 = npv._mapped_paths()
+        assert lib_retarget in found2
 
-    # _mapped_sonames never calls _elf_dynamic on non-DSO paths even if passed directly.
+    # _mapped_sonames never calls _elf_phdr_soname or _elf_dynamic on non-DSO paths even if passed directly.
+    assert not hasattr(npv, "_dl_sonames"), "dl_iterate_phdr-based _dl_sonames must be removed"
+    phdr_calls: list[Path] = []
     elf_calls: list[Path] = []
-    monkeypatch.setattr(npv, "_dl_sonames", lambda: {})
+    orig_phdr = npv._elf_phdr_soname
+    monkeypatch.setattr(npv, "_elf_phdr_soname", lambda p: (phdr_calls.append(p), orig_phdr(p))[1])
     monkeypatch.setattr(npv, "_elf_dynamic", lambda p: (elf_calls.append(p) or {}))
     saved_soname = dict(npv._SONAME_CACHE)
     try:
@@ -316,6 +320,7 @@ def test_mapped_paths_filters_non_dso_dev_shm_and_symlink_retarget(tmp_path, mon
         res = npv._mapped_sonames({pyc_file, loc_file, lib_ffi})
         assert res[pyc_file] == pyc_file.name
         assert res[loc_file] == loc_file.name
+        assert phdr_calls == [lib_ffi]
         assert elf_calls == [lib_ffi]
     finally:
         npv._SONAME_CACHE.clear()

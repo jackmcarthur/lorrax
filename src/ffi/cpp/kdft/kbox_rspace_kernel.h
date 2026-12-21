@@ -243,6 +243,34 @@ __device__ __forceinline__ void lrx_ypass(lrx_c2* sm, lrx_c2* y, long long ncols
 
 #if LRX_MODE == 9
 // ---- mode 9: the wedge load, the inverse transform, the k-leading store -----------------------
+// Dependent <SL, SR> dispatch so C++17 two-phase lookup discards lrx_spin_apply_same when SL != SR.
+template <int SL, int SR, class View>
+__device__ __forceinline__ void lrx_wedge_apply_spin(const lrx_c2 (&u)[SL][SL], const lrx_c2 (&ur)[SR][SR],
+                                                     const lrx_c2 (&g)[SL][SR], bool same_spin,
+                                                     const View& view, int k, int j) {
+    constexpr int S2 = SL * SR;
+    if constexpr (SL == SR) {
+        if (same_spin) {
+            lrx_c2 out[SL][SL];
+            lrx_spin_apply_same<SL>(u, g, out);
+#pragma unroll
+            for (int a = 0; a < SL; ++a)
+#pragma unroll
+                for (int b = 0; b < SL; ++b) view(k, j * S2 + a * SL + b) = out[a][b];
+            return;
+        }
+    } else {
+        (void)same_spin;
+    }
+#pragma unroll
+    for (int a = 0; a < SL; ++a) {
+        lrx_c2 out[SR];
+        lrx_spin_row<SL, SR>(u, ur, g, a, out);
+#pragma unroll
+        for (int b = 0; b < SR; ++b) view(k, j * S2 + a * SR + b) = out[b];
+    }
+}
+
 struct WedgeLoad {
     static constexpr bool kDirect = true, kFinish = false;
     const lrx_c2 *gp, *gt;
@@ -259,24 +287,7 @@ struct WedgeLoad {
                 const long long xx = pr / my, yy = pr - xx * my;
                 lrx_c2 g[NS][NR], u[NS][NS], ur[NR][NR];
                 lrx_unfold_pair<NS, NR>(gp, gt, *t, k, xx, yy, g, u, ur);
-                if constexpr (NS == NR) {
-                    if (t->spin_r == nullptr) {
-                        lrx_c2 out[NS][NS];
-                        lrx_spin_apply_same<NS>(u, g, out);
-#pragma unroll
-                        for (int a = 0; a < NS; ++a)
-#pragma unroll
-                            for (int b = 0; b < NS; ++b) view(k, j * SS + a * NS + b) = out[a][b];
-                        continue;
-                    }
-                }
-#pragma unroll
-                for (int a = 0; a < NS; ++a) {
-                    lrx_c2 out[NR];
-                    lrx_spin_row<NS, NR>(u, ur, g, a, out);
-#pragma unroll
-                    for (int b = 0; b < NR; ++b) view(k, j * SS + a * NR + b) = out[b];
-                }
+                lrx_wedge_apply_spin<NS, NR>(u, ur, g, t->spin_r == nullptr, view, k, j);
             } else {
 #pragma unroll
                 for (int e = 0; e < SS; ++e) view(k, j * SS + e) = lrx_c2{0.0, 0.0};

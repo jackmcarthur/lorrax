@@ -292,25 +292,43 @@ def test_w40_stage_inventory_and_ppm_tau_kernel_rocm_parity(monkeypatch):
 
 
 def test_w40_kconv_plane_capability_queries(monkeypatch):
-    """Mode-6 equal_windows and in-kernel q_sel capability queries return True on
-    CUDA mathdx and False on ROCm/CPU."""
+    """Mode-6/Mode-1 equal_windows capability queries return True on CUDA mathdx and
+    on eligible ROCm kdft grids (including 8^3 ns=2 via LRX_EQ_WIN=1), False on CPU/refused
+    grids; in-kernel q_sel stays CUDA mathdx only."""
+    import distrib_la
     from ffi import fft as F
 
     mesh = SimpleNamespace()
     monkeypatch.setattr(F, "kconv_backend", lambda _m, _kg=None: "mathdx")
     assert F.kconv_plane_supports_in_kernel_qsel(mesh, (4, 4, 4)) is True
-    assert F.kconv_plane_supports_equal_windows(mesh, (4, 4, 4)) is True
+    assert F.kconv_plane_supports_equal_windows(mesh, (4, 4, 4), ns=2) is True
+    assert F.kconv_parent_supports_equal_windows(mesh, (4, 4, 4), ns=2) is True
 
+    # ROCm mock mesh (kconv_backend == "xla", mesh_platform == "ROCM"): LRX_EQ_WIN=1 unblocks 4^3..8^3 ns=2.
+    monkeypatch.setattr(F, "kconv_backend", lambda _m, _kg=None: "xla")
+    monkeypatch.setattr(F, "_KDFT_DOWN", [])
+    monkeypatch.setattr(distrib_la, "mesh_platform", lambda _m: "ROCM")
+    assert F.kconv_plane_supports_in_kernel_qsel(mesh, (4, 4, 4)) is False
+    assert F.kconv_plane_supports_equal_windows(mesh, (4, 4, 4), ns=2) is True
+    assert F.kconv_plane_supports_equal_windows(mesh, (8, 8, 8), ns=2) is True
+    assert F.kconv_parent_supports_equal_windows(mesh, (8, 8, 8), ns=2) is True
+    assert F.kdft_plane_refusal((8, 8, 8), 2, equal_windows=False) != ""
+    assert F.kdft_plane_refusal((8, 8, 8), 2, equal_windows=True) == ""
+    assert F.kconv_plane_supports_equal_windows(mesh, (10, 10, 10), ns=4) is False
+
+    # CPU/FFTW: equal_windows native support is False.
+    monkeypatch.setattr(distrib_la, "mesh_platform", lambda _m: "CPU")
     for backend in ("xla", "fftw"):
         monkeypatch.setattr(F, "kconv_backend", lambda _m, _kg=None, _b=backend: _b)
         assert F.kconv_plane_supports_in_kernel_qsel(mesh, (4, 4, 4)) is False
-        assert F.kconv_plane_supports_equal_windows(mesh, (4, 4, 4)) is False
+        assert F.kconv_plane_supports_equal_windows(mesh, (4, 4, 4), ns=2) is False
+        assert F.kconv_parent_supports_equal_windows(mesh, (4, 4, 4), ns=2) is False
 
 
 def test_w40_route_g_rocm_gates_equal_windows_and_qsel_keeps_nlr1(monkeypatch):
-    """On ROCm, route_g._prepare_route_g_planes_spec passes equal_windows=False
-    and q_sel=None to make_fused_conv_kplane so Mode 6 stays on native kdft while
-    preserving spec['equal_windows']=True and spec['n_lr']=1 for Stage 0/plane_fft."""
+    """On ROCm, route_g._prepare_route_g_planes_spec enables native Mode-6 LRX_EQ_WIN=1
+    (equal_windows=True) when eligible while keeping q_sel=None (post-slice) and preserving
+    spec['n_lr']=1; when Mode-6 equal_windows is ineligible, equal_windows falls back to False."""
     from common import fft_helpers, fourier_plan
     from ffi import fft as F
     from isdf import route_g
@@ -343,17 +361,30 @@ def test_w40_route_g_rocm_gates_equal_windows_and_qsel_keeps_nlr1(monkeypatch):
         equal_windows=True,
     )
 
-    # ROCm (kconv_backend == "xla") -> equal_windows=False, q_sel=None to kplane; n_lr stays 1.
+    # ROCm eligible (kconv_backend == "xla", native Mode 6 LRX_EQ_WIN=1) -> equal_windows=True, q_sel=None.
     monkeypatch.setattr(F, "kconv_backend", lambda _m, _kg=None: "xla")
+    monkeypatch.setattr(F, "rocm_plane_target", lambda _m, _kg, _ns, *, close_conj=False, equal_windows=False: F.KDFT_KCONV_PLANE_TARGET)
     calls.clear()
     spec_rocm = route_g._prepare_route_g_planes_spec(**common_kwargs)
     assert len(calls) == 1
-    assert calls[0]["equal_windows"] is False
+    assert calls[0]["equal_windows"] is True
     assert calls[0]["q_sel"] is None
     assert spec_rocm["equal_windows"] is True
-    assert spec_rocm["kplane_equal_windows"] is False
+    assert spec_rocm["kplane_equal_windows"] is True
     assert spec_rocm["in_kernel_qsel"] is None
     assert spec_rocm["n_lr"] == 1
+
+    # ROCm ineligible (rocm_plane_target returns None) -> equal_windows=False, q_sel=None; n_lr stays 1.
+    monkeypatch.setattr(F, "rocm_plane_target", lambda _m, _kg, _ns, *, close_conj=False, equal_windows=False: None)
+    calls.clear()
+    spec_rocm_noeq = route_g._prepare_route_g_planes_spec(**common_kwargs)
+    assert len(calls) == 1
+    assert calls[0]["equal_windows"] is False
+    assert calls[0]["q_sel"] is None
+    assert spec_rocm_noeq["equal_windows"] is True
+    assert spec_rocm_noeq["kplane_equal_windows"] is False
+    assert spec_rocm_noeq["in_kernel_qsel"] is None
+    assert spec_rocm_noeq["n_lr"] == 1
 
     # CUDA (kconv_backend == "mathdx") -> equal_windows=True, q_sel passed to kplane.
     monkeypatch.setattr(F, "kconv_backend", lambda _m, _kg=None: "mathdx")
@@ -387,7 +418,7 @@ def test_w40_make_fused_conv_kplane_rocm_direct_qsel_stays_native(monkeypatch):
     monkeypatch.setattr(F, "cubin_cache_dir", lambda: "/tmp/fake-rocm-cache")
     monkeypatch.setattr(
         F, "rocm_plane_target",
-        lambda _m, _kg, _ns, *, close_conj=False: (
+        lambda _m, _kg, _ns, *, close_conj=False, equal_windows=False: (
             F.KDFT_KCONV_PLANE_CONJ_TARGET if close_conj else F.KDFT_KCONV_PLANE_TARGET
         ),
     )

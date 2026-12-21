@@ -24,12 +24,13 @@ def _timed(fn, *args, reps=10):
     return (time.perf_counter() - t0) / reps * 1e3
 
 
-def _case(rng, kg, ns, g, c, p, dev):
+def _case(rng, kg, ns, g, c, p, dev, *, equal_windows: bool = False):
     import jax
     import numpy as np
     nk = int(np.prod(kg))
     rnd = lambda *s: rng.standard_normal(s) + 1j * rng.standard_normal(s)
-    D = jax.device_put(rnd(nk, g, ns, 2 * c, ns, p), dev)
+    c_in = c if equal_windows else 2 * c
+    D = jax.device_put(rnd(nk, g, ns, c_in, ns, p), dev)
     F = jax.device_put(np.exp(2j * np.pi * rng.random((nk, g, p))), dev)
     q = np.asarray([1, 1j, -1, -1j])
     tabs = dict(perm_l=rng.permutation(ns), phase_l=q[rng.integers(0, 4, ns)],
@@ -57,9 +58,25 @@ def gate_cases(mesh):
         with F_.xla_reference():
             f_x = F_.make_fused_conv_kplane(mesh, kg, ns, **tabs)
         out[tag] = _rel(jax.jit(f_k)(D, Fp), jax.jit(f_x)(D, Fp))
-    for kg, ns, gate in (((41, 1, 1), 2, "kdft-axis"), ((10, 10, 10), 4, "kdft-kconv-plane-tile")):
+    # Native LRX_EQ_WIN=1 equal-window cases (incl. newly unblocked 8x8x8 ns=2).
+    for kg, ns, g, c, p, cc in (((4, 4, 4), 2, 3, 7, 11, False), ((4, 4, 4), 2, 3, 7, 11, True),
+                                ((6, 6, 6), 2, 1, 3, 5, False), ((8, 8, 1), 2, 2, 5, 9, False),
+                                ((8, 8, 8), 2, 1, 2, 3, False), ((8, 8, 8), 2, 1, 2, 3, True),
+                                ((2, 2, 2), 4, 2, 3, 5, False)):
+        tag = f"{kg[0]}x{kg[1]}x{kg[2]} ns{ns} g{g} c{c} p{p} eq cc{int(cc)}"
+        if F_.rocm_plane_target(mesh, kg, ns, close_conj=cc, equal_windows=True) is None:
+            out[f"{tag} ROUTE"] = float("inf")
+            continue
+        D, Fp, tabs = _case(rng, kg, ns, g, c, p, dev, equal_windows=True)
+        f_k = F_.make_fused_conv_kplane(mesh, kg, ns, close_conj=cc, equal_windows=True, **tabs)
+        with F_.xla_reference():
+            f_x = F_.make_fused_conv_kplane(mesh, kg, ns, close_conj=cc, equal_windows=True, **tabs)
+        out[tag] = _rel(jax.jit(f_k)(D, Fp), jax.jit(f_x)(D, Fp))
+    for kg, ns, gate in (((41, 1, 1), 2, "kdft-axis"), ((10, 10, 10), 4, "kdft-kconv-plane-tile"),
+                         ((8, 8, 8), 2, "kdft-kconv-plane-tile")):
         why = F_.kdft_plane_refusal(kg, ns)
         out[f"refusal {kg} ns{ns} -> GATE {gate}"] = 0.0 if f"GATE {gate}" in why else float("inf")
+    out["eq_win unblocks (8,8,8) ns2"] = 0.0 if F_.kdft_plane_refusal((8, 8, 8), 2, equal_windows=True) == "" else float("inf")
     return out
 
 

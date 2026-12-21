@@ -350,9 +350,16 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
         # collective_library: it holds on one node and across nodes.
         # Keep warmed direct cliques: replacing them with parent-shared split
         # communicators stalled post-ELPA transport at P144 (2026-10-27).
+        # Disable XLA GPU command buffers (HIP graphs): Frontier MI250X
+        # (ROCm 7.14.1, JAX 0.9.1, job 6208368) hit a reproducible P=1 crash
+        # in face_chol_qr2 (n=4096):
+        # `HIP_ERROR_Unknown: Failed to set HIP graph child node params`
+        # (P=4/P=16 passed because RCCL collectives split the HIP graph).
+        # Serialized by runtime._ensure_xla_flag as `--xla_gpu_enable_command_buffer=`.
         xla_flag_defaults=(("--xla_gpu_autotune_level", "0"),
                            ("--xla_gpu_disable_async_collectives", "ALLCOLLECTIVES"),
-                           ("--xla_gpu_enable_nccl_comm_splitting", "false")),
+                           ("--xla_gpu_enable_nccl_comm_splitting", "false"),
+                           ("--xla_gpu_enable_command_buffer", "")),
         # The pool policy's arena: BFC (cuda_async does not exist on ROCm),
         # preallocated at runtime.pool_fraction (0.8760 of a 68.70 GB GCD,
         # 60.18 GB, after outside_allowance below) instead of jaxlib's 0.75 (51.53 GB).

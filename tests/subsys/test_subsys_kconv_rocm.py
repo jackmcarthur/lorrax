@@ -632,7 +632,9 @@ inline lrx_d4_mock __builtin_amdgcn_mfma_f64_16x16x4f64(double a, double b, lrx_
         ("kbox_rspace_kernel.h", ["-DLRX_MODE=11", "-DLRX_ARM=0", "-DLRX_M11F=1", "-DLRX_M11Q=1", "-DLRX_COMPLETE=1", "-DLRX_ACC_F64=1", "-DLRX_VTX=0", "-DLRX_NX=6", "-DLRX_NY=6", "-DLRX_NZ=6", "-DLRX_NS=1", "-DLRX_NSR=1", "-DLRX_TR=8", "-DLRX_NT=256", "-DLRX_LIVE=1"]),
         ("kbox_rspace_kernel.h", ["-DLRX_MODE=11", "-DLRX_ARM=1", "-DLRX_M11F=0", "-DLRX_M11Q=1", "-DLRX_COMPLETE=1", "-DLRX_ACC_F64=1", "-DLRX_VTX=0", "-DLRX_NX=8", "-DLRX_NY=8", "-DLRX_NZ=8", "-DLRX_NS=4", "-DLRX_NSR=4", "-DLRX_TR=16", "-DLRX_QTP=16", "-DLRX_NT=256", "-DLRX_NT2=256", "-DLRX_LIVE=1"]),
         ("kbox_parent_kernel.h", ["-DLRX_NX=6", "-DLRX_NY=6", "-DLRX_NZ=6", "-DLRX_NS=2", "-DLRX_NO=2", "-DLRX_NT=256", "-DLRX_ZR=2", "-DLRX_CM=1", "-DLRX_CONJ_CLOSE=1"]),
+        ("kbox_parent_kernel.h", ["-DLRX_NX=8", "-DLRX_NY=8", "-DLRX_NZ=8", "-DLRX_NS=2", "-DLRX_NO=1", "-DLRX_NT=256", "-DLRX_ZR=2", "-DLRX_CM=1", "-DLRX_CONJ_CLOSE=1", "-DLRX_EQ_WIN=1"]),
         ("kbox_plane_kernel.h", ["-DLRX_NX=6", "-DLRX_NY=6", "-DLRX_NZ=6", "-DLRX_NS=2", "-DLRX_NO=2", "-DLRX_NT=256", "-DLRX_ZR=2", "-DLRX_CONJ_CLOSE=1"]),
+        ("kbox_plane_kernel.h", ["-DLRX_NX=8", "-DLRX_NY=8", "-DLRX_NZ=8", "-DLRX_NS=2", "-DLRX_NO=1", "-DLRX_NT=256", "-DLRX_ZR=2", "-DLRX_CONJ_CLOSE=1", "-DLRX_EQ_WIN=1"]),
         ("plane_gather_kernel.h", ["-DLRX_NB=36", "-DLRX_NC=30", "-DLRX_B1=9", "-DLRX_C1=5", "-DLRX_ROWS=18", "-DLRX_PB=1", "-DLRX_NT=256"]),
     ]
     tu = tmp_path / "dev_check.cc"

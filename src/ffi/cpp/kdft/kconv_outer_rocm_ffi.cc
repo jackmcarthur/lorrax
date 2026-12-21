@@ -11,11 +11,13 @@
 // natively as the BSE holds psi^X_c and returns A ([bt,] nk, nc, nb, my).
 //
 // MI250X (gfx90a / CDNA2+) upgrades:
-//   * WarpFft3D64 (reg_mode == 2 for 8 < NK <= 64, pow2 axes <= 8: 4x4x4, 8x8x1, etc.) removes
-//     z/y/row padding via XOR bank swizzle (RS = 64 -> 1024 B/col -> full 64-col tile fits exact
-//     64 KiB LDS with zero bank conflicts and zero LDS sweeps during the 3-D FFT).
-//   * General grids (reg_mode == 0: 5x5x1, 6x6x1, 12x12x1, 6x6x6, ...) use conv3_fused_x (4 fewer
-//     LDS sweeps and 2 fewer barriers) and balanced 4x4/4x8/8x8 tiles (4x-8x R reuse vs old 1x8).
+//   * Unpadded XOR-swizzled fused-X 3-D FFT (reg_mode == 0, bank_xor == 1 at NK == 64: 4x4x4,
+//     8x8x1, etc.) removes z/y/row padding (RS = 64 -> 1024 B/col -> 64-col tile fits exact 64 KiB
+//     LDS with 0 bank conflicts on all 3 axes, load_t, store, and MFMA decode, avoiding CDNA2
+//     ds_bpermute bottlenecks from WarpFft3D64).
+//   * General grids (reg_mode == 0, bank_xor == 0: 5x5x1, 6x6x1, 12x12x1, 6x6x6, ...) use
+//     conv3_fused_x (4 fewer LDS sweeps and 2 fewer barriers) and balanced 4x4/4x8/8x8 tiles
+//     (4x-8x R reuse vs old 1x8).  Small grids (NK <= 8) stay register-resident (reg_mode == 1).
 //   * Coalesced wave-broadcast load_t (64-256 B coalesced L/R fetches, zero redundant loads).
 //   * CDNA2 v_mfma_f64_16x16x4f64 decode (LRX_DECODE_MFMA == 1) on 4x16 tiles (100% N=16 MFMA fill,
 //     16x Pc reuse, software-pipelined Pc loads, <= 160 AGPRs -> 0 spills, 2-pass c-chunking for
@@ -76,18 +78,14 @@ struct Tile {
     long long smem = 0;
 };
 
-static bool is_pow2_le8(int n) { return n >= 1 && n <= 8 && (n & (n - 1)) == 0; }
-
 static int select_reg_mode(int nkx, int nky, int nkz) {
     const int nk = nkx * nky * nkz;
-    if (nk <= 8) return 1;
-    if (nk <= 64 && is_pow2_le8(nkx) && is_pow2_le8(nky) && is_pow2_le8(nkz)) return 2;
-    return 0;
+    return (nk <= 8) ? 1 : 0;
 }
 
 static long long bank_rs(int nkx, int nky, int nkz, int reg_mode, int bank_xor) {
     const long long nk = static_cast<long long>(nkx) * nky * nkz;
-    if (reg_mode == 0) return lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+    if (reg_mode == 0) return bank_xor ? nk : lrx_kbox::Geometry{nkx, nky, nkz}.rs();
     if (reg_mode == 1) return nk | 1LL;
     return bank_xor ? nk : (nk | 1LL);
 }
@@ -111,6 +109,8 @@ static bool mfma_target(const std::string& arch) {
 //     4x4x4, 8x8x1, 12x12x1, 6x6x6), else smaller fallback tiles (2x4, 1x8, 1x4, 1x2, 1x1).
 static Tile plan_tile(int nkx, int nky, int nkz, int reg_mode, int bank_xor, bool use_mfma) {
     const long long col = 16LL * bank_rs(nkx, nky, nkz, reg_mode, bank_xor);
+    const int nk = nkx * nky * nkz;
+    const int lines_min = nk / std::max({nkx, nky, nkz});
     auto make_tile = [&](int xb, int yb) -> Tile {
         const long long bytes = static_cast<long long>(xb) * yb * col;
         return Tile{xb, yb, static_cast<int>(std::max(1LL, kLds / bytes)), bytes};
@@ -123,9 +123,13 @@ static Tile plan_tile(int nkx, int nky, int nkz, int reg_mode, int bank_xor, boo
         }
         return Tile{};
     }
-    const std::pair<int, int> half_big[] = {{8, 8}, {4, 8}};
-    for (const auto& [xb, yb] : half_big)
-        if (static_cast<long long>(xb) * yb * col <= kLds / 2) return make_tile(xb, yb);
+    if (64LL * col <= kLds / 2) return make_tile(8, 8);
+    if (32LL * col <= kLds / 2) {
+        // When 4x8 yields fewer than 512 lines (e.g. 8x8x1: 32 * 8 = 256) and 8x8 fits kLds,
+        // prefer 8x8 (512 lines = 1/thr at 512 thr, 1.5x fewer L+R global loads).
+        if (32 * lines_min < kThreads && 64LL * col <= kLds) return make_tile(8, 8);
+        return make_tile(4, 8);
+    }
     const std::pair<int, int> full_bal[] = {{8, 8}, {4, 8}, {4, 4}};
     for (const auto& [xb, yb] : full_bal)
         if (static_cast<long long>(xb) * yb * col <= kLds) return make_tile(xb, yb);
@@ -143,14 +147,15 @@ struct DecodePlan {
 
 // Joint 2-D (t_groups, ngrp) search over base = n_cblk * nb * nyb items and `pairs` (a, xb) pairs:
 // prefers zero-scratch trial parallelism (t_groups > 1, ngrp == 1) when bt > 1 before splitting
-// pairs across phases (ngrp > 1), while capping scratch at <= min(256 MiB, max(1 slot, U / 16)).
+// pairs across phases (ngrp > 1), while capping scratch at <= min(256 MiB, U, max(32 MiB, U / 4))
+// so small/medium BSE tiles saturate all 110 CUs without starving ngrp.
 static DecodePlan plan_decode_grid(long long base, long long pairs, long long bt,
                                    long long slots_resident, long long slot_bytes, long long u_bytes) {
     DecodePlan best{1, 1};
     double best_cost = 1e30;
     const long long slots = std::max(1LL, slots_resident);
-    const long long max_scratch =
-        std::min(256LL << 20, std::max(bt * base * slot_bytes, (bt * u_bytes) / 16));
+    const long long u_cap = std::max(bt * base * slot_bytes, std::min(256LL << 20, bt * u_bytes));
+    const long long max_scratch = std::min(u_cap, std::max(32LL << 20, (bt * u_bytes) / 4));
     for (long long t_grp = 1; t_grp <= bt; ++t_grp) {
         const long long tb_max = (bt + t_grp - 1) / t_grp;
         const long long actual_tg = (bt + tb_max - 1) / tb_max;
@@ -207,7 +212,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
 
     const int nk = nkx * nky * nkz;
     const int reg_mode = select_reg_mode(nkx, nky, nkz);
-    const int bank_xor = (reg_mode == 2 && nk == 64) ? 1 : 0;
+    const int bank_xor = (reg_mode == 0 && nk == 64) ? 1 : 0;
 
     int use_mfma = 0, mb_chunk = 1, n_cblk = 1, nc_chunk = std::max(nc, 1);
     if (nc > 0 && mfma_target(arch)) {
@@ -242,7 +247,10 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
     int threads = kThreads;
     int e_kc = 1;
     if (nc == 0) {
-        threads = (t.bpc >= 2 && t.xb * t.yb < 64) ? 256 : kThreads;
+        const int lines_min = nk / std::max({nkx, nky, nkz});
+        // Drop to 256 threads only when >= 2 blocks/CU fit AND all lines finish in 1 pass (<= 256);
+        // keeps 512 threads on 4x4x4 (32*16 = 512, 16 waves/CU) and 5x5x1 (64*5 = 320, 1 pass).
+        threads = (t.bpc >= 2 && t.xb * t.yb * lines_min <= 256) ? 256 : kThreads;
     } else if (use_mfma) {
         threads = kThreads;
     } else {
@@ -280,6 +288,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
                  "-DLRX_MB_CHUNK=" + std::to_string(mb_chunk),
                  "-DLRX_NC_CHUNK=" + std::to_string(nc_chunk),
                  "-DLRX_E_KC=" + std::to_string(e_kc)};
+    prog.extra_key = "kconv-outer-v2";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
@@ -288,6 +297,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
         name << dir << "/kconv_outer_" << (nc > 0 ? "decode_" : "") << nkx << "x" << nky << "x" << nkz << "_K" << K
              << (nc > 0 ? "_nc" + std::to_string(nc) : std::string()) << (conj ? "_conj" : "")
              << (vreal ? "_vr" : "") << (use_mfma ? "_mfma" : "") << "_r" << reg_mode
+             << (bank_xor ? "_bx" : "")
              << "_" << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
         path = name.str();
     }
@@ -300,12 +310,12 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
     }
     if (!img.from_disk)
         std::fprintf(stderr, "[kconv_outer] " LRX_RTC_API " %s %s kgrid=(%d,%d,%d) K=%d%s%s%s%s %s tile=%dx%d "
-                     "reg=%d threads=%d lds=%lld B in %.1f ms%s\n",
+                     "reg=%d bx=%d threads=%d lds=%lld B in %.1f ms%s\n",
                      img.rebuilt_bad ? "rebuilt (cached image refused)" : "built",
                      nc > 0 ? "decode" : "U", nkx, nky, nkz, K, conj ? " conj" : "",
                      vreal ? " vr" : "", use_mfma ? " mfma" : "",
                      nc > 0 ? (" nc=" + std::to_string(nc)).c_str() : "", arch.c_str(), t.xb, t.yb,
-                     reg_mode, threads, t.smem, img.ms, img.stored ? " (stored)" : "");
+                     reg_mode, bank_xor, threads, t.smem, img.ms, img.stored ? " (stored)" : "");
     Built b;
     b.fn = img.fn;
     b.tile = t;
@@ -388,6 +398,7 @@ static ffi::Error KleadOuter(lrx::gpu::Stream stream, ffi::AnyBuffer L, ffi::Any
     const long long base = g.nb * g.nyb, pairs = g.na * g.nxb;
     g.ngrp = std::max(1LL, std::min(pairs, (8 * slots + base - 1) / base));
     g.per = (pairs + g.ngrp - 1) / g.ngrp;
+    g.ngrp = std::max(1LL, (pairs + g.per - 1) / g.per);
     g.items = base * g.ngrp;
     g.combos = g.items;
     g.nc = 0;

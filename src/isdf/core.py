@@ -501,13 +501,13 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     Supports both square ``(mu, mu)`` and rectangular ``(mu_left, mu_right)``
     pair-density Grams when ``right_plan`` / ``right_shape`` are supplied, plus
     optional separate left/right-window wavefunction operands (``separate_lr``).
-    On ROCm, ``equal_windows`` is suppressed on the Mode-1 ``make_fused_conv_kparent``
-    call (while still hoisting the duplicate SUMMA GEMM when safe) so
-    ``lorrax_kdft_kconv_parent`` engages with dynamic ``q_rows``; CUDA keeps
-    ``equal_windows`` on ``lorrax_mathdx_kconv_parent`` and CPU uses ``fftw``.
+    Both CUDA ``mathdx`` and ROCm ``kdft`` (``LRX_EQ_WIN=1``) support native
+    Mode-1 ``equal_windows`` via ``kconv_parent_supports_equal_windows``
+    (hoisting the duplicate SUMMA GEMM and halving LDS/HBM traffic when safe);
+    CPU uses ``fftw``.
     """
     from distrib_la import gemm_plan
-    from common.fft_helpers import kconv_backend, make_fused_conv_kparent
+    from common.fft_helpers import kconv_parent_supports_equal_windows, make_fused_conv_kparent
     mesh = plan.mesh_xy
     r_plan = plan if right_plan is None else right_plan
     np_, ns, mu_l, nb_l = map(int, shape)
@@ -554,11 +554,9 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     in_kernel_qsel = (not complete) or bool(fft_close)
     in_kernel_close = bool(complete) and bool(fft_close)
     # equal_windows in Mode 1 requires coef_l == coef_r (true for ns <= 2) and is
-    # gated on mathdx backend capability (matching make_fused_conv_kparent) so ROCm
-    # stays on lorrax_kdft_kconv_parent (which requires not equal_windows and
-    # q_static is None and not stacked), while CUDA mathdx keeps equal_windows=True.
+    # gated on backend capability (CUDA mathdx and ROCm kdft Mode 1 LRX_EQ_WIN=1).
     eq_hoist = bool(equal_windows) and (not separate_lr)
-    m1_eq_win = eq_hoist and (ns != 4) and (kconv_backend(mesh, kgrid) == "mathdx")
+    m1_eq_win = eq_hoist and (ns != 4) and kconv_parent_supports_equal_windows(mesh, kgrid, ns=hs)
     pair = make_fused_conv_kparent(
         mesh, kgrid, hs, (ml, width),
         perm_l=np.arange(hs), phase_l=np.ones(hs),
