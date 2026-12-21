@@ -107,7 +107,7 @@ Do **not** "clean up" the protective ROCm workarounds below — each fences a li
 
 ## Frontier Portability & JAX 0.9.1 Rules {#portability}
 
-Enforced statically by `tools/lint/test_cluster_portability_lint.py` (Rules P-1–P-6)
+Enforced statically by `tools/lint/test_cluster_portability_lint.py` (Rules P-1–P-10)
 and at runtime by `lxkit.LEGS` / `runtime.jax_support`:
 
 - **ROCm XLA flag defaults (`LEGS["ROCM"].xla_flag_defaults`, caller wins):**
@@ -137,23 +137,51 @@ and at runtime by `lxkit.LEGS` / `runtime.jax_support`:
   deadlock against any thread that holds the GIL while invoking `dlopen` (lazy FFI
   or plugin loads). Inspect mapped shared objects lock-free by reading ELF64
   `PT_LOAD`/`PT_DYNAMIC` headers directly via unbuffered front-page reads.
-- **Multi-node Frontier launch & storage contract (Rules P-4, P-5, P-6):**
-  - `config/frontier/rocm_env.sh` places `libhsa-runtime64.so` in shared
-    `${LORRAX_ROCR_SHIM_DIR:-$HOME/.cache/lorrax/rocr-hmem}/<id>` (falling back
-    to `/tmp` only when unwritable, with per-node materialization in
-    `runtime.network_env`) so sourcing once before `srun` works at `-N >= 2`,
-    and stays safe under `set -euo pipefail` with or without a ROCm wheel active.
+- **ROCm Tensile eager-vs-lazy trap on shared NFS venvs (Rule P-7):**
+  Never call `rocblas_initialize()` unconditionally at startup on ROCm 6/7.
+  Unlike cuBLAS handle creation, `rocblas_initialize()` sets
+  `rocblas_initialize_called() = true` (`tensile_host.cpp`), overriding
+  `tensile_lazy_load_enabled` and serially loading every non-experimental
+  `gfx90a` `.co` file across **all** precisions (`FP8`/`BF16`/`FP16`/`INT8`/`F32`/`F64`/`CF32`/`CF64`)
+  via `hipModuleLoadData()`, permanently retaining every buffer in host RAM
+  and GPU HBM (`18–28 s` warm/cold startup, up to `119 s` under NFS contention,
+  `~1.0 GB` HBM/rank and `~2.7 GB` RSS/rank). `runtime.vendor_kernels.start_blas_host_warmup`
+  defaults to `LORRAX_ROCM_BLAS_PRELOAD=lazy`: synchronous `rocblas_create_handle` +
+  tiny `16×16` `rocblas_dgemm` (`NN/NT/TN/TT`) and `rocblas_zgemm`
+  (`NN/NT/TN/TT/CN/NC`) on one `12 KiB` `hipMalloc` scratch + `hipDeviceSynchronize`
+  + cleanup before collectives, preserving `tensile_lazy_load_enabled = true`
+  so only FP64/CF64 Tensile `.co` files load (`eager` opts into `rocblas_initialize()`
+  for diagnostics; `off` skips startup warmup).
+- **Multi-node Frontier launch & storage contract (Rules P-4, P-5, P-6, P-8, P-9):**
+  - `config/frontier/rocm_env.sh` places `libhsa-runtime64.so` in **node-local**
+    `$BBPATH/lorrax/rocr-hmem/<id>` / `/mnt/bb/$USER/lorrax/rocr-hmem/<id>` (or
+    `/tmp/lorrax-$USER/rocr-hmem/<id>`, never NFS `$HOME/.cache` on `LD_LIBRARY_PATH`,
+    which adds tens of seconds of failed `open` syscalls per `dlopen`/`comgr`/`hiprtc`
+    invocation), exports `LORRAX_ROCR_SHIM` so `runtime.launch_env` /
+    `runtime.network_env` materialize the exact symlink on every node of `-N >= 2`
+    steps, optionally stages Tensile to node-local NVMe (`ROCBLAS_TENSILE_LIBPATH`)
+    when `/mnt/bb/$USER` is mounted (0 ms no-op when absent), and stays safe under
+    `set -euo pipefail` with or without a ROCm wheel active.
+  - `config/frontier/gpu_env.sh` maintains Perlmutter parity by exporting
+    `MPICH_GPU_SUPPORT_ENABLED=0` (neither FFI leg links Cray GTL),
+    `HDF5_USE_FILE_LOCKING=FALSE`, and `PYTHONDONTWRITEBYTECODE=1`.
+  - `runtime.set_default_gpu_pool()` guards BFC arenas against stale
+    `XLA_PYTHON_CLIENT_MEM_FRACTION` exports (warning on deprecated spelling,
+    clamping fractions above `runtime.pool_fraction` to protect outside-pool
+    RCCL/ROCr headroom, and leaving `XLA_PYTHON_CLIENT_PREALLOCATE=false` untouched).
   - Ephemeral rank-local spills prefer node-local NVMe (`$BBPATH`, `/mnt/bb/$USER`,
     `$SLURM_TMPDIR` via `common.gpu_utils.node_local_nvme_dir()`) ahead of generic
     `$SCRATCH` / `$MEMBERWORK/$SLURM_JOB_ACCOUNT` (never bare `PSCRATCH`).
   - Query local rank count via `common.gpu_utils.local_ranks_per_node()`, which
     falls back from `SLURM_NTASKS_PER_NODE` to `SLURM_TASKS_PER_NODE` (omitted by
-    multi-node Frontier `srun -N 2 -n 16`).
+    multi-node Frontier `srun -N 2 -n 16`). Never divide `_physical_cores_in_affinity()`
+    by `local_ranks` without checking whether `sched_getaffinity(0)` is unbound
+    (Rule P-8).
   - Launch with Cray MPICH native PMI (`--mpi=cray_shasta`, never `pmi2`/`pmix`)
     on **square 2D meshes** only: `P=4` half-node (`2×2`) or `P=16` 2-node (`4×4`);
     **NEVER `P=8`** (non-square `2×4` breaks square-mesh dense LA and ELPA contracts).
   - **Multi-node `N=2 P=16` live verification (Frontier MI250X):** verified end-to-end
-    with shared `$HOME/.cache/lorrax/rocr-hmem`, `/mnt/bb/$USER` NVMe scratch,
+    with per-node `rocr-hmem`, `/mnt/bb/$USER` NVMe scratch,
     `lpn=8` (`SLURM_TASKS_PER_NODE` fallback), inter-node RCCL `136.0 OK`, and
     `4×4` distributed ELPA accuracy `<= 1.5e-15`.
 - **`rocprofv3` `P=1`-only rule:** `rocprofv3 --kernel-trace` deadlocks RCCL at
@@ -208,4 +236,4 @@ and at runtime by `lxkit.LEGS` / `runtime.jax_support`:
 | `lorrax_lg_project` & `fourier_plan_rocm` | `tests/subsys/test_subsys_gw_sigma.py`, `tests/gates/test_fourier_plan_xla_gate.py` |
 | `rocsolver` batched `eigh` & $>2^{31}$ B LU | `tests/gates/test_rocsolver_eigh_gate.py`, `tests/gates/test_rocsolver_lu_gate.py` |
 | ELPA `eigh`, `active_devsize`, PHDF5 SlabIO | `tests/gates/test_distrib_la_elpa_gate.py`, `tests/subsys/test_subsys_distrib_la.py`, `tests/gates/test_subspace_native_gate.py`, `tests/subsys/test_subsys_io_phdf5_slab.py` |
-| Cross-cluster portability, HIP-graph XLA flags & hipRTC wiring | `tools/lint/test_cluster_portability_lint.py`, `tests/unit/test_unit_w40_{frontier_portability,rocm_kconv_and_hiprtc}.py`, `tests/unit/test_unit_w41_rocm_hip_graph_and_env.py`, `tests/unit/test_unit_w42_{rocm_cpp_fixes,fe1536_oom_and_blas}.py`, `tools/frontier_profile_suite.py` |
+| Cross-cluster portability, HIP-graph XLA flags & hipRTC wiring | `tools/lint/test_cluster_portability_lint.py`, `tests/unit/test_unit_w40_{frontier_portability,rocm_kconv_and_hiprtc}.py`, `tests/unit/test_unit_w41_rocm_hip_graph_and_env.py`, `tests/unit/test_unit_w42_{rocm_cpp_fixes,fe1536_oom_and_blas}.py`, `tests/unit/test_unit_w44_startup_compile_portability.py`, `tools/frontier_profile_suite.py` |

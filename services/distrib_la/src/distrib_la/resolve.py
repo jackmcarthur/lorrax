@@ -69,9 +69,6 @@ from __future__ import annotations
 import logging
 import math
 
-from lxkit import memory
-
-
 from lxkit import FFI_PLATFORM_MAP, announce_once, mesh_ffi_platform
 
 from distrib_la import loader
@@ -219,12 +216,25 @@ ONE_DEVICE_CEILING_BY_RANKS: dict[tuple[str, str], tuple[tuple[int, int], ...]] 
 }
 
 
-def one_device_ceiling_n(op: str, platform: str, ranks: int | None = None) -> int | None:
-    """Scale-dependent upper cap on ``one_device`` matrix extent for ``(op, platform)``."""
+def one_device_ceiling_n(
+    op: str,
+    platform: str,
+    ranks: int | None = None,
+    *,
+    nb: int | None = None,
+) -> int | None:
+    """Scale-dependent upper cap on ``one_device`` matrix extent for ``(op, platform)``.
+
+    Exempts full batches (``nb >= ranks``, ``u_local == 1.0``), where embarrassingly
+    parallel per-rank execution has zero collective overhead and HBM capacity alone
+    governs the crossover to the distributed solver.
+    """
+    p = 1 if ranks is None else max(1, int(ranks))
+    if nb is not None and int(nb) >= p:
+        return None
     rows = ONE_DEVICE_CEILING_BY_RANKS.get((op, str(platform)))
     if not rows:
         return None
-    p = 1 if ranks is None else max(1, int(ranks))
     for min_p, cap_n in rows:
         if p >= int(min_p):
             return int(cap_n)
@@ -528,7 +538,8 @@ def resolve_backend(op: str, requested: str, mesh_xy, *,
                     n: int | None = None,
                     compute_evecs: bool = True,
                     size_route: bool = True,
-                    room: int | None = None) -> str:
+                    room: int | None = None,
+                    nb: int | None = None) -> str:
     """Resolve a requested backend name for ``op`` on ``mesh_xy``.
 
     ``distributed`` takes the leg's size route first (guard 1b,
@@ -610,11 +621,11 @@ def resolve_backend(op: str, requested: str, mesh_xy, *,
 
     requested_spelling = requested   # keep the user's spelling for messages
     if requested == "distributed" and size_route:
-        sized = _size_route(op, mesh_xy, n, room)
+        sized = _size_route(op, mesh_xy, n, room, nb=nb)
         if sized is not None:
             requested = sized
     if requested == ONE_DEVICE:
-        return _resolve_one_device(op, mesh_xy, n, requested_spelling, room)
+        return _resolve_one_device(op, mesh_xy, n, requested_spelling, room, nb=nb)
     if requested == "distributed":
         # "Spread ONE tile over the whole mesh, with whatever library this
         # platform's distributed eigh is."  Explicit — every guard below
@@ -797,16 +808,18 @@ def one_device_max_n(
     room: int | None = None,
     *,
     ranks: int | None = None,
+    nb: int | None = None,
 ) -> int | None:
     """The leg's ``one_device`` bound for ``op``, or None (the leg's library).
 
     A size row (:data:`ONE_DEVICE_MAX_N`) is the bound when present.  A room leg
     (:data:`ONE_DEVICE_BY_ROOM`) derives it from the caller's per-rank ``room``: the
     largest ``n`` with ``analytic_op_bytes(op, n) <= room``, capped by any scale ceiling
-    in :data:`ONE_DEVICE_CEILING_BY_RANKS` for ``ranks``; no room, no bound.  A shape
-    rule on a value every rank shares: no exchange, no sync."""
+    in :data:`ONE_DEVICE_CEILING_BY_RANKS` for ``ranks`` (exempting full batches
+    ``nb >= ranks``); no room, no bound.  A shape rule on a value every rank shares:
+    no exchange, no sync."""
     plat_s = str(platform)
-    ceil_n = one_device_ceiling_n(op, plat_s, ranks)
+    ceil_n = one_device_ceiling_n(op, plat_s, ranks, nb=nb)
     bound = ONE_DEVICE_MAX_N.get((op, plat_s))
     if bound is not None:
         return min(int(bound), ceil_n) if ceil_n is not None else int(bound)
@@ -823,12 +836,14 @@ def one_device_max_n(
     return None
 
 
-def _size_route(op: str, mesh_xy, n, room: int | None = None) -> str | None:
+def _size_route(
+    op: str, mesh_xy, n, room: int | None = None, *, nb: int | None = None,
+) -> str | None:
     """Guard 1b: delegate single-matrix HBM admission to :func:`distrib_la.plan.decide_route`."""
     platform = mesh_platform(mesh_xy)
     px, py = _mesh_shape(mesh_xy)
     ranks = px * py
-    bound = one_device_max_n(op, platform, room, ranks=ranks)
+    bound = one_device_max_n(op, platform, room, ranks=ranks, nb=nb)
     if bound is None or n is None:
         return None
     n_i = int(n)
@@ -836,7 +851,10 @@ def _size_route(op: str, mesh_xy, n, room: int | None = None) -> str | None:
     library = _DISTRIBUTED_DEFAULT.get((op, platform)) or "no library (refused)"
     from distrib_la.plan import analytic_op_bytes, decide_route, record_routing_decision
     need = analytic_op_bytes(op, n_i)
-    ceiling_capped = (room is not None and n_i > bound and need <= int(room))
+    full_batch = nb is not None and int(nb) >= ranks
+    ceiling_capped = (
+        not full_batch and room is not None and n_i > bound and need <= int(room)
+    )
     if ceiling_capped:
         chosen = library
         record_routing_decision(
@@ -854,8 +872,9 @@ def _size_route(op: str, mesh_xy, n, room: int | None = None) -> str | None:
         # on fixed-cap legs, cap at bound_bytes when room is absent or n exceeds bound.
         eff_room = (room if (by_room or (room is not None and n_i <= bound))
                     else analytic_op_bytes(op, int(bound)))
+        eff_nb = ranks if nb is None else max(1, int(nb))
         dec = decide_route(
-            op, nb=ranks, n=n_i, mesh=mesh_xy, room=eff_room,
+            op, nb=eff_nb, n=n_i, mesh=mesh_xy, room=eff_room,
             workspace_bytes=need, platform=platform,
             stage=f"distrib_la.resolve.{op}", record=True,
         )
@@ -883,14 +902,14 @@ def _size_route(op: str, mesh_xy, n, room: int | None = None) -> str | None:
 
 
 def size_route_note(op: str, requested: str, mesh_xy, n, backend: str,
-                    room: int | None = None) -> str | None:
+                    room: int | None = None, *, nb: int | None = None) -> str | None:
     """The plan record of guard 1b: what the size route decided, or None when it
     did not apply (no leg row, ``n`` unknown, or a request other than ``distributed``)."""
     if str(requested).strip().lower() != "distributed":
         return None
     platform = mesh_platform(mesh_xy)
     px, py = _mesh_shape(mesh_xy)
-    bound = one_device_max_n(op, platform, room, ranks=px * py)
+    bound = one_device_max_n(op, platform, room, ranks=px * py, nb=nb)
     if bound is None or n is None:
         return None
     rel = "<=" if int(n) <= bound else ">"
@@ -898,12 +917,13 @@ def size_route_note(op: str, requested: str, mesh_xy, n, backend: str,
     return f"size route {platform}: n={int(n)} {rel} {bound} -> {backend}{over}"
 
 
-def _resolve_one_device(op: str, mesh_xy, n, spelling: str, room: int | None = None) -> str:
+def _resolve_one_device(op: str, mesh_xy, n, spelling: str, room: int | None = None,
+                        *, nb: int | None = None) -> str:
     """The ``one_device`` guards: a leg row (its bound plans the rounds), the bound,
     and divisibility (route (c) moves face tiles).  Refusals name GATE one_device."""
     platform = mesh_platform(mesh_xy)
     px, py = _mesh_shape(mesh_xy)
-    bound = one_device_max_n(op, platform, room, ranks=px * py)
+    bound = one_device_max_n(op, platform, room, ranks=px * py, nb=nb)
     via = "" if spelling == ONE_DEVICE else f" (requested as {spelling!r})"
     if bound is None:
         raise ValueError(

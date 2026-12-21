@@ -25,6 +25,7 @@
 #include <string_view>
 #include <tuple>
 
+#include "../common/c_abi.h"
 #include "../common/ffi_helpers.h"
 #include "../common/gpu_runtime.h"
 #include "../common/kconv_abi.h"
@@ -61,11 +62,12 @@ static int plan_pb(int nb, int nc, int rows) {
     return pb;
 }
 
+// Accept any 2-factor split n = n1 * n2 with 1 <= n1, n2 <= kFactorMax (Good-Thomas when
+// gcd(n1, n2) == 1, Cooley-Tukey when gcd(n1, n2) > 1: 32=8*4, 64=8*8, 81=9*9, 128=16*8, ...).
 static bool split_ok(int64_t n, int64_t n1) {
-    if (n < 2 || n1 < 2 || n % n1 != 0 || n1 > kFactorMax || n / n1 > kFactorMax) return false;
-    int64_t a = n1, b = n / n1;
-    while (b) { const int64_t t = a % b; a = b; b = t; }
-    return a == 1;
+    if (n < 1 || n1 < 1 || n % n1 != 0) return false;
+    const int64_t n2 = n / n1;
+    return n1 <= kFactorMax && n2 <= kFactorMax && (n == 1 || n1 >= 2);
 }
 
 struct Built { rtc::Function fn = nullptr; int pb = 0; long long smem = 0; };
@@ -101,6 +103,7 @@ static ffi::Error build(int nb, int nc, int b1, int c1, int rows, std::string_vi
                  "-DLRX_B1=" + std::to_string(b1), "-DLRX_C1=" + std::to_string(c1),
                  "-DLRX_ROWS=" + std::to_string(std::max(1, rows)), "-DLRX_PB=" + std::to_string(pb),
                  "-DLRX_NT=" + std::to_string(kThreads)};
+    prog.extra_key = "plane-gather-v2";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
@@ -132,12 +135,10 @@ static ffi::Error Gather(lrx::gpu::Stream stream, ffi::AnyBuffer F, ffi::AnyBuff
                          ffi::AnyBuffer start, ffi::Result<ffi::AnyBuffer> Y, int64_t nb, int64_t nc, int64_t b1,
                          int64_t c1, std::string_view cubin_dir) {
     auto bad = [](const std::string& why) { return fail("kdft-plane-operands", why, ffi::ErrorCode::kInvalidArgument); };
-    // A prime power <= 40 runs as one factor line: (n, 1).
-    auto ok = [](int64_t n, int64_t n1) { return (n1 == n && n >= 1 && n <= kFactorMax) || split_ok(n, n1); };
-    if (!ok(nb, b1) || !ok(nc, c1)) {
+    if (!split_ok(nb, b1) || !split_ok(nc, c1)) {
         std::ostringstream os;
         os << "got plane (" << nb << "," << nc << ") with splits (" << b1 << "," << c1 << "); want n = n1*n2 with "
-              "gcd(n1, n2) = 1 and 2 <= n1, n2 <= " << kFactorMax << " (n2 = 1 when n <= " << kFactorMax << "); the "
+              "2 <= n1 <= " << kFactorMax << " and 1 <= n2 <= " << kFactorMax << " (or n = 1, n1 = 1); the "
               "router (ffi.fft.make_plane_fft_gather) keeps such planes on XLA";
         return fail("kdft-plane-split", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
@@ -176,6 +177,24 @@ static ffi::Error Gather(lrx::gpu::Stream stream, ffi::AnyBuffer F, ffi::AnyBuff
 }
 
 }  // namespace lorrax_ffi::plane_gather
+
+extern "C" int LRX_C_ENTRY(lrx_plane_gather_prebuild)(int dev, int nb, int nc, int b1, int c1, int rows,
+                                                      const char* cache_dir, char* why, int why_len) {
+    auto say = [&](const std::string& m) {
+        if (why && why_len > 0) std::snprintf(why, static_cast<size_t>(why_len), "%s", m.c_str());
+        return 1;
+    };
+    if (!lorrax_ffi::plane_gather::split_ok(nb, b1) || !lorrax_ffi::plane_gather::split_ok(nc, c1) ||
+        rows < 0 || rows > nb)
+        return say("invalid plane_gather prebuild parameters");
+    int prev = 0;
+    if (dev >= 0 && (lrx::gpu::get_device(&prev) != lrx::gpu::kSuccess || lrx::gpu::set_device(dev) != lrx::gpu::kSuccess))
+        return say("could not select device " + std::to_string(dev));
+    const lorrax_ffi::plane_gather::Built* b = nullptr;
+    const xla::ffi::Error e = lorrax_ffi::plane_gather::build(nb, nc, b1, c1, rows, cache_dir ? cache_dir : "", &b);
+    if (dev >= 0) lrx::gpu::set_device(prev);
+    return e.success() ? 0 : say(e.message());
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     KDftPlaneFftGatherFfi, lorrax_ffi::plane_gather::Gather,

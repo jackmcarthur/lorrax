@@ -1,60 +1,62 @@
 """Shift pencils of the response rules on the process's device.
 
 ``minimax.ResponseGroupTree`` scans six proposal geometries per group; each
-geometry's pencil (a stacked Hankel QR, the SVD of its R factor and the
-projected shift) is ~1.3 s of host LAPACK at n = 1460 on 7 Frontier threads,
-60-70 % of a failing group's attempt (Fe V2, pool log rcgpu_probe1). The pencil
-depends on its geometry only, never on a decision, so it runs here on the GCD
-the rank owns: :data:`DEVICE_PENCILS` is a source with the contract of
-``minimax.host_pencils``. Every decision (node count, sampled error,
-coefficient mass, stagnation, group split) stays in minimax on the host.
+geometry's pencil (a stacked Hankel SVD and projected shift) is ~1.3 s of host
+LAPACK at n = 1460 on 7 Frontier threads, 60-70 % of a failing group's attempt
+(Fe V2, pool log rcgpu_probe1). The pencil depends on its geometry only, never
+on a decision, so it runs here on the GPU/GCD the rank owns: :data:`DEVICE_PENCILS`
+is a source with the contract of ``minimax.host_pencils``. Every decision (node
+count, sampled error, coefficient mass, stagnation, group split) stays in
+minimax on the host.
 
-Arithmetic. QR uses :func:`distrib_la.batched_chol_qr2` (2-pass Cholesky-QR
-with automatic exact ``jnp.linalg.qr`` fallback for ill-conditioned or padded
-pencils); the SVD of ``R^H`` is the Hermitian dilation ``[[0, R^H], [R, 0]]`` solved by
-:func:`distrib_la.eigh_local` (eigenvalues +-sigma; the positive half's
-eigenvectors are ``[u; w] / sqrt 2``), as ``distrib_la``'s polar factor does.
-rocSOLVER's ``zgesvd`` behind ``jnp.linalg.svd`` takes 5.3 s on the n = 1460
-pencil and its Jacobi driver returns wrong singular values (s rel err 0.96),
-so neither is the route (rcgpu_probe1: QR + dilation 0.34 s for the pencil).
-The dilation resolves a small singular value only to ~eps*sigma_max, where
-host LAPACK's bidiagonalization keeps it to ~1e-4 relative; a pencil read near
-its rounding floor (Fe V2 group [0:22]: sigma_80/sigma_1 ~ 1e-14 at the
-accepted count) then moves its nodes at 1e-3. :attr:`DevicePencils.sigma_error`
-declares that floor, and minimax decides an accepting geometry whose count it
-does not resolve again on ``host_pencils``: such a rule is the host's bytes
-(Fe: group [0:22] only; pool log rcgpu_ab8).
+Arithmetic. We only ever consume the top ``rank <= 192`` singular triplets of
+an exponentially decaying complex Hankel stack ``H`` (``s[79]/s[0] ~ 1e-14``).
+Rather than forming a ``(2*size) x (2*size)`` Hermitian dilation (which has
+thousands of degenerate near-zero eigenvalues that trip rocSOLVER ``zheevd``
+into slow ``zheevj`` Jacobi fallback and exceed ``max_n = 3120``) or calling
+``batched_chol_qr2`` (which fails Cholesky Pass 1 on 100 % of ``kappa > 1e16``
+Hankel stacks), :func:`_rsvd_pencil` runs deterministic rank-``k`` subspace
+iteration (``k = min(min(m, n), rank + 32)``, ``q = 2`` power iterations with
+QR orthogonalization via ``jnp.linalg.qr``) followed by a tiny ``k x k``
+(<= 224 x 224) QR-SVD via :func:`distrib_la.svd_local`. On Fe-like ill-conditioned
+Hankel stacks this achieves ~``4.5e-16``..``1e-15`` singular-value accuracy
+while eliminating the ROCm Jacobi cliff, Cholesky failures, and exact-shape
+compile storm.
 
-Shapes are exact. Zero-padded buckets (zero rows and trailing zero columns of
-the stack, mathematically neutral) come back non-finite from the ROCm leg on
-954 of the 1020 pencils the Fe V2 tree can build, with or without distinct
-dummy singular values in the padded corner; exact shapes: 0 of 1020 (pool
-log rcgpu_probe2). The cross-rank compile agreement (INVARIANTS 21) needs
-every rank to request the same compiles in the same order while a rank's
-attempts are its own, so every rank compiles each round's shapes before the
-round (:meth:`DevicePencils.prepare`, through ``compile_ahead``; the caller
-``gw.response_bank._gather_group_rules``); the attempts then only execute.
-Fe V2: 31 shapes over the whole tree.
+Power-of-2 bucketing is enabled on BOTH CUDA and ROCm: zero-padded rows and
+columns are projected out by ``H @ Omega`` before any QR/SVD, so every ragged
+pencil shares 1-2 compiled executables across all ranks (INVARIANTS 21: every
+rank calls :meth:`DevicePencils.prepare` in lockstep before each round). Small
+pencils (``size <= 256`` on both CUDA and ROCm) run directly on host SciPy
+LAPACK with zero XLA compiles and report ``sigma_error_for_size(size) == 0.0``
+so minimax never recomputes them a second time.
 
 Syncs. The next geometry's pencil is dispatched before the current one is
 read, so the device builds it while the host scans; each consumed geometry
 costs ONE device-to-host read of ``(s, shift)`` (<= 192 + 192^2 complex).
-An abandoned prefetch is dropped unread. Device bytes are transient (the
-stack, its Q factor and the dilation; the executable's temp), nothing stays
-resident.
+An abandoned prefetch is dropped unread. Device bytes are transient, nothing
+stays resident.
 
-A non-finite pencil (rocSOLVER ``zheevd`` can fail silently with NaN
-vectors) refuses by GATE ``response_pencil_finite``: a scan on it would read
-every node count as rejected and change the rule silently.
+A non-finite pencil refuses by GATE ``response_pencil_finite``: a scan on it
+would read every node count as rejected and change the rule silently.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 from functools import partial
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+#: Oversampling width above ``rank`` for Hankel subspace-iteration rSVD
+#: (at ``rank = 192``, sketch width ``k = 224``).
+_RSVD_OVERSAMPLE = 32
+#: Number of subspace power iterations with QR re-orthogonalization.
+_RSVD_POWER_ITERS = 2
+#: Fixed deterministic Threefry PRNG seed ("RSVD") for cross-rank/leg parity.
+_RSVD_SEED = 0x52535644
 
 
 def _checked_eigh_2d(dilation):
@@ -65,23 +67,107 @@ def _checked_eigh_2d(dilation):
     return w[0], v[0]
 
 
+def _adj(x):
+    """Conjugate transpose over the last two matrix axes (supports batched inputs)."""
+    return jnp.conj(jnp.swapaxes(x, -1, -2))
+
+
+def _rsvd_pencil(
+    h,
+    shifted,
+    *,
+    rank: int,
+    oversample: int = _RSVD_OVERSAMPLE,
+    n_iter: int = _RSVD_POWER_ITERS,
+):
+    """Deterministic complex subspace-iteration rSVD for 2D or batched Hankel pencils.
+
+    Computes the top ``rk = min(rank, m, n)`` singular values ``s`` of ``h``
+    (shape ``(..., m, n)``) and the projected shift ``U_r^H @ shifted @ V_r``
+    without Cholesky-QR failures or ``(2*size)^2`` Hermitian dilations.
+    Handles ``rank == 0``, ``min(m, n) <= k``, rectangular ``m != n``,
+    zero/nearly-zero pencils, and zero-padded bucketed rows/columns cleanly.
+    """
+    from distrib_la import svd_local
+
+    batch_shape = h.shape[:-2]
+    m_dim, n_dim = int(h.shape[-2]), int(h.shape[-1])
+    min_dim = min(m_dim, n_dim)
+    rk = min(max(0, int(rank)), min_dim)
+    if rk == 0:
+        return (
+            jnp.zeros(batch_shape + (0,), dtype=jnp.float64),
+            jnp.zeros(batch_shape + (0, 0), dtype=h.dtype),
+        )
+
+    # Rescale by Frobenius norm so near-zero/tiny pencils never underflow,
+    # and guard exact-zero slices against 0/0 NaNs.
+    h_norm = jnp.sqrt(jnp.sum(jnp.real(h * jnp.conj(h)), axis=(-2, -1)))
+    is_nonzero = h_norm > 0.0
+    safe_scale = jnp.where(is_nonzero, h_norm, 1.0)
+    hs = h / safe_scale[..., None, None]
+
+    k = min(min_dim, rk + max(0, int(oversample)))
+    iters = max(0, int(n_iter))
+
+    if m_dim <= n_dim:
+        if k >= m_dim:
+            q_b, r_b = jnp.linalg.qr(_adj(hs), mode="reduced")
+            u_m, s_m, vh_m = svd_local(_adj(r_b), full_matrices=False)
+            u_r = u_m[..., :, :rk]
+            v_r = q_b @ _adj(vh_m[..., :rk, :])
+        else:
+            key = jax.random.PRNGKey(_RSVD_SEED)
+            om_re = jax.random.normal(key, (n_dim, k), dtype=jnp.float64)
+            om_im = jax.random.normal(jax.random.fold_in(key, 1), (n_dim, k), dtype=jnp.float64)
+            omega = ((om_re + 1j * om_im) * (1.0 / math.sqrt(2.0))).astype(hs.dtype)
+            q, _ = jnp.linalg.qr(hs @ omega, mode="reduced")
+            for _ in range(iters):
+                q_z, _ = jnp.linalg.qr(_adj(hs) @ q, mode="reduced")
+                q, _ = jnp.linalg.qr(hs @ q_z, mode="reduced")
+            b = _adj(q) @ hs                                                  # (..., k, n_dim)
+            q_b, r_b = jnp.linalg.qr(_adj(b), mode="reduced")                 # (..., n_dim, k), (..., k, k)
+            u_m, s_m, vh_m = svd_local(_adj(r_b), full_matrices=False)
+            u_r = q @ u_m[..., :, :rk]
+            v_r = q_b @ _adj(vh_m[..., :rk, :])
+    else:
+        if k >= n_dim:
+            q_a, r_a = jnp.linalg.qr(hs, mode="reduced")
+            u_m, s_m, vh_m = svd_local(r_a, full_matrices=False)
+            u_r = q_a @ u_m[..., :, :rk]
+            v_r = _adj(vh_m[..., :rk, :])
+        else:
+            key = jax.random.PRNGKey(_RSVD_SEED)
+            om_re = jax.random.normal(key, (m_dim, k), dtype=jnp.float64)
+            om_im = jax.random.normal(jax.random.fold_in(key, 1), (m_dim, k), dtype=jnp.float64)
+            omega = ((om_re + 1j * om_im) * (1.0 / math.sqrt(2.0))).astype(hs.dtype)
+            q_z, _ = jnp.linalg.qr(_adj(hs) @ omega, mode="reduced")
+            for _ in range(iters):
+                q, _ = jnp.linalg.qr(hs @ q_z, mode="reduced")
+                q_z, _ = jnp.linalg.qr(_adj(hs) @ q, mode="reduced")
+            b = hs @ q_z                                                      # (..., m_dim, k)
+            q_b, r_b = jnp.linalg.qr(b, mode="reduced")                       # (..., m_dim, k), (..., k, k)
+            u_m, s_m, vh_m = svd_local(r_b, full_matrices=False)
+            u_r = q_b @ u_m[..., :, :rk]
+            v_r = q_z @ _adj(vh_m[..., :rk, :])
+
+    s_out = jnp.where(is_nonzero[..., None], s_m[..., :rk] * safe_scale[..., None], 0.0)
+    shift = (_adj(u_r) @ shifted) @ v_r
+    shift = jnp.where(is_nonzero[..., None, None], shift, jnp.zeros_like(shift))
+    return s_out, shift
+
+
 def _pencil(zps, columns, padding, step, *, size, rank):
     """``(s[:rank], shift[rank, rank])`` of ``minimax.host_pencils`` for one geometry."""
-    from distrib_la import batched_chol_qr2
     rows = jnp.arange(size, dtype=jnp.float64)[:, None]
-    base = -padding + (rows + columns[None, :].astype(jnp.float64))*step     # base[:, columns]
-    block = 1/(base[None] - zps[:, None, None])                              # (P, size, C)
-    scale = 1/jnp.sqrt(jnp.sum(jnp.real(block*jnp.conj(block)), axis=(1, 2)))
-    shifted = jnp.swapaxes(scale[:, None, None]/(base[None] + step - zps[:, None, None]), 0, 1)
-    hh = jnp.conj(jnp.swapaxes(scale[:, None, None]*block, 1, 2)).reshape(-1, size)   # H^H
-    q, r = batched_chol_qr2(hh)
-    a = jnp.conj(r.T)                                                         # R^H: size x k
-    k = a.shape[1]
-    dilation = jnp.zeros((size + k, size + k), a.dtype)
-    dilation = dilation.at[:size, size:].set(a).at[size:, :size].set(jnp.conj(a.T))
-    w, v = _checked_eigh_2d(dilation)
-    top = math.sqrt(2.)*v[:, ::-1][:, :rank]                                  # descending sigma
-    return w[::-1][:rank], jnp.conj(top[:size].T)@(shifted.reshape(size, -1)@q)@top[size:]
+    base = -padding + (rows + columns[None, :].astype(jnp.float64)) * step    # (size, C)
+    block = 1.0 / (base[None] - zps[:, None, None])                           # (P, size, C)
+    scale = 1.0 / jnp.sqrt(jnp.sum(jnp.real(block * jnp.conj(block)), axis=(1, 2)))
+    h = jnp.swapaxes(scale[:, None, None] * block, 0, 1).reshape(size, -1)
+    shifted = jnp.swapaxes(
+        scale[:, None, None] / (base[None] + step - zps[:, None, None]), 0, 1
+    ).reshape(size, -1)
+    return _rsvd_pencil(h, shifted, rank=rank)
 
 
 def _bucket_extent(n: int) -> int:
@@ -104,50 +190,33 @@ def _m_bucket_extent(m: int, size_buck: int) -> int:
 
 
 def _use_bucketed_pencil() -> bool:
-    """Power-of-2 bucketing on non-ROCm legs (rocSOLVER zheevd fails on padded dilations)."""
-    import lxkit
-    return lxkit.device_vendor(jax.devices()[0]) != "rocm"
+    """Power-of-2 bucketing on all legs (CUDA, ROCm, CPU) via rank-k rSVD."""
+    return True
 
 
 def _pencil_bucketed(zp_flat, col_flat, pole_id, live_col, size_val, padding, step,
                      *, size_buck, m_buck, max_rank):
-    """Bucketed ``(s[:max_rank], shift[max_rank, max_rank])`` with distinct negative sentinels."""
-    from distrib_la import batched_chol_qr2
+    """Bucketed ``(s[:max_rank], shift[max_rank, max_rank])`` via rank-k rSVD."""
     rows = jnp.arange(size_buck, dtype=jnp.float64)[:, None]
     row_live = jnp.arange(size_buck, dtype=jnp.int32)[:, None] < size_val
     valid = row_live & live_col[None, :]
     base = -padding + (rows + col_flat[None, :]) * step
-    block = jnp.where(valid, 1.0 / (base - zp_flat[None, :]), 0.0)
+    denom = jnp.where(valid, base - zp_flat[None, :], 1.0)
+    block = jnp.where(valid, 1.0 / denom, 0.0)
     col_norm2 = jnp.sum(jnp.real(block * jnp.conj(block)), axis=0)
     pole_norm2 = jnp.zeros((m_buck,), jnp.float64).at[pole_id].add(col_norm2)
     scale = jnp.where(live_col, 1.0 / jnp.sqrt(jnp.where(live_col, pole_norm2[pole_id], 1.0)), 0.0)
-    shifted = jnp.where(valid, scale[None, :] / (base + step - zp_flat[None, :]), 0.0)
-    hh = jnp.conj(scale[None, :] * block).T                                   # (m_buck, size_buck)
-    q, r = batched_chol_qr2(hh)
-    k = r.shape[0]
-    col_live_k = jnp.arange(k, dtype=jnp.int32)[None, :] < size_val
-    a = jnp.where(row_live & col_live_k, jnp.conj(r.T), 0.0)                  # R^H: size_buck x k
-    dim = size_buck + k
-    dilation = jnp.zeros((dim, dim), a.dtype)
-    dilation = dilation.at[:size_buck, size_buck:].set(a).at[size_buck:, :size_buck].set(jnp.conj(a.T))
-    # Decouple padded rows/cols of the dilation with strictly negative distinct
-    # diagonal sentinels so unused rows never pollute the top singular subspace.
-    frob = jnp.sqrt(jnp.sum(jnp.real(a * jnp.conj(a)))) + 1.0
-    idx = jnp.arange(dim, dtype=jnp.float64)
-    sentinel = -frob * (1.0 + (idx + 1.0) / float(dim))
-    live_dim = jnp.concatenate([row_live[:, 0], col_live_k[0]])
-    dilation = dilation.at[jnp.arange(dim), jnp.arange(dim)].set(
-        jnp.where(live_dim, 0.0, sentinel).astype(a.dtype))
-    w, v = _checked_eigh_2d(dilation)
-    top = math.sqrt(2.) * v[:, ::-1][:, :max_rank]
-    return w[::-1][:max_rank], jnp.conj(top[:size_buck].T) @ (shifted @ q) @ top[size_buck:]
+    h = jnp.where(valid, scale[None, :] * block, 0.0)
+    denom_s = jnp.where(valid, base + step - zp_flat[None, :], 1.0)
+    shifted = jnp.where(valid, scale[None, :] / denom_s, 0.0)
+    return _rsvd_pencil(h, shifted, rank=max_rank)
 
 
 _PROGRAMS: dict = {}
 
 
 def _compile_key(shape):
-    """Deduplication key for ``(size, poles, columns)``: coarse bucket on CUDA, exact on ROCm."""
+    """Deduplication key for ``(size, poles, columns)``: power-of-2 buckets on all legs."""
     size, poles, columns = (int(v) for v in shape)
     if not _use_bucketed_pencil():
         return ("exact", size, poles, columns)
@@ -179,20 +248,18 @@ def _program(key):
 
 
 #: Shift pencils at or below this row extent run directly on host SciPy
-#: (``minimax.host_pencils``, zero XLA compiles; ~3-15 ms up to 256). Larger
-#: pencils (> 256 on CUDA) run on the accelerator in power-of-2 buckets
-#: [512, 1024, 2048, 4096, ...]. On ROCm, keep host SciPy bidiagonal SVD up to
-#: 1024 (~15-30 ms, zero compiles) because rocSOLVER zheevd fails silently on
-#: highly degenerate zero-block dilations.
+#: (zero XLA compiles; ~3-15 ms up to 256). Larger pencils (> 256 on both CUDA
+#: and ROCm) run on the accelerator via bucketed rank-k rSVD in power-of-2
+#: buckets [512, 1024, 2048, 4096, ...].
 _HOST_PENCIL_MAX_SIZE = 256
-_ROCM_HOST_PENCIL_MAX_SIZE = 1024
+_ROCM_HOST_PENCIL_MAX_SIZE = 256
 
 
 def _host_pencil_max_size() -> int:
-    return _HOST_PENCIL_MAX_SIZE if _use_bucketed_pencil() else max(_HOST_PENCIL_MAX_SIZE, _ROCM_HOST_PENCIL_MAX_SIZE)
-
-
-from contextlib import contextmanager
+    import lxkit
+    if lxkit.device_vendor(jax.devices()[0]) == "rocm":
+        return int(_ROCM_HOST_PENCIL_MAX_SIZE)
+    return int(_HOST_PENCIL_MAX_SIZE)
 
 
 def _physical_blas_threads(*, cap: int = 16, sys_cpu_root: str = "/sys/devices/system/cpu") -> int:
@@ -202,36 +269,110 @@ def _physical_blas_threads(*, cap: int = 16, sys_cpu_root: str = "/sys/devices/s
     return physical_blas_threads(cap=cap, sys_cpu_root=sys_cpu_root)
 
 
+_BLAS_CONTROLS = None
+_BLAS_CONTROLS_SCIPY = False
+
+
+def _blas_thread_controls():
+    """``(get, set)`` ctypes handles for mapped OpenBLAS/MKL libraries (no external deps)."""
+    global _BLAS_CONTROLS, _BLAS_CONTROLS_SCIPY
+    import sys
+    scipy_loaded = "scipy.linalg" in sys.modules
+    if _BLAS_CONTROLS is None or (scipy_loaded and not _BLAS_CONTROLS_SCIPY):
+        import ctypes
+        try:
+            with open("/proc/self/maps", encoding="utf-8", errors="surrogateescape") as maps:
+                paths_set: set[str] = set()
+                for line in maps:
+                    parts = line.split(None, 5)
+                    if len(parts) < 6:
+                        continue
+                    path = parts[5].strip()
+                    if path.endswith("(deleted)"):
+                        continue
+                    base = path.rsplit("/", 1)[-1].lower()
+                    if "openblas" in base or "libmkl_rt" in base or "libmkl_core" in base:
+                        paths_set.add(path)
+                paths = sorted(paths_set)
+        except OSError:
+            paths = []
+        controls = []
+        for path in paths:
+            try:
+                lib = ctypes.CDLL(path)
+            except OSError:
+                continue
+            base = path.rsplit("/", 1)[-1].lower()
+            found = False
+            if "openblas" in base:
+                for suffix in ("64_", ""):
+                    get = getattr(lib, f"scipy_openblas_get_num_threads{suffix}", None)
+                    put = getattr(lib, f"scipy_openblas_set_num_threads{suffix}", None)
+                    if get is None or put is None:
+                        get = getattr(lib, f"openblas_get_num_threads{suffix}", None)
+                        put = getattr(lib, f"openblas_set_num_threads{suffix}", None)
+                    if get is not None and put is not None:
+                        get.restype, put.argtypes, put.restype = ctypes.c_int, [ctypes.c_int], None
+                        controls.append((get, put))
+                        found = True
+                        break
+            if not found and "mkl" in base:
+                for get_name, put_name in (
+                    ("MKL_Get_Max_Threads", "MKL_Set_Num_Threads"),
+                    ("mkl_get_max_threads", "mkl_set_num_threads"),
+                ):
+                    get = getattr(lib, get_name, None)
+                    put = getattr(lib, put_name, None)
+                    if get is not None and put is not None:
+                        get.restype, put.argtypes, put.restype = ctypes.c_int, [ctypes.c_int], None
+                        controls.append((get, put))
+                        break
+        _BLAS_CONTROLS = tuple(controls)
+        _BLAS_CONTROLS_SCIPY = scipy_loaded
+    return _BLAS_CONTROLS
+
+
 @contextmanager
-def _host_blas_threads():
-    """Temporarily raise BLAS threads for host SciPy QR/SVD on moderate sizes."""
+def _host_blas_threads(threads: int | None = None):
+    """Temporarily set OpenBLAS/MKL threads via ctypes, then restore."""
+    controls = _blas_thread_controls()
+    target = _physical_blas_threads() if threads is None else max(1, int(threads))
+    saved = [get() for get, _put in controls]
+    changed = []
+    for (_get, put), count in zip(controls, saved):
+        if count != target:
+            put(target)
+            changed.append((put, count))
     try:
-        import threadpoolctl
-    except ImportError:
         yield
-        return
-    with threadpoolctl.threadpool_limits(limits=_physical_blas_threads(), user_api="blas"):
-        yield
+    finally:
+        for put, count in changed:
+            put(count)
 
 
 class DevicePencils:
-    """``minimax.host_pencils`` on host SciPy for small pencils, device dilation for large ones."""
+    """Host SciPy LAPACK for small pencils (<= 256), bucketed device rSVD for large ones."""
 
-    #: Absolute singular-value error of the dilation, in units of sigma_max
-    #: (Fe V2 [0:22], geometry 3: sigma_80 = 8.9e-15 sigma_1 off by 17 %, ~7 eps);
-    #: minimax re-decides an acceptance whose count this does not resolve.
+    #: Absolute singular-value error floor of the device rSVD in units of sigma_max;
+    #: minimax finalizes GPU-accepted geometries once on deterministic ``host_pencils``,
+    #: while host-executed pencils (``size <= _host_pencil_max_size()``) report 0.0
+    #: via :meth:`sigma_error_for_size` so they are never computed twice.
     sigma_error = 8*float(np.finfo(np.float64).eps)
 
     def __init__(self):
-        self._ready = {}                                   # (size, poles, columns) -> Future[Compiled]
+        self._ready = {}                                   # key -> Future[Compiled]
+
+    def sigma_error_for_size(self, size: int) -> float:
+        """Zero when ``size`` runs on exact host SciPy LAPACK, else :attr:`sigma_error`."""
+        return 0.0 if int(size) <= _host_pencil_max_size() else self.sigma_error
 
     def prepare(self, shapes):
         """Compile the large ``(size, poles, columns)`` shapes not yet compiled, in order.
 
-        Shapes with ``size <= _HOST_PENCIL_MAX_SIZE`` run on host SciPy with
-        zero XLA compiles. On non-ROCm legs, shapes are deduplicated into
-        power-of-2 ``(size, poles * columns)`` buckets so ragged geometries
-        share one compiled executable. Every rank must call this with the same
+        Shapes with ``size <= _host_pencil_max_size()`` run on host SciPy with
+        zero XLA compiles. Shapes are deduplicated into power-of-2
+        ``(size, poles * columns)`` buckets on all legs so ragged geometries
+        share 1-2 compiled executables. Every rank must call this with the same
         shapes at the same point of its program (INVARIANTS 21). Returns the
         number of compiles requested."""
         from common.jax_compile_cache import compile_ahead
@@ -259,22 +400,26 @@ class DevicePencils:
                              "would run in complex64 and every rule decision would move; refusing.")
         size = int(size)
         if size <= _host_pencil_max_size():
+            from scipy import linalg as la
             from minimax import RESPONSE_RULE_CAPACITY
             zps_arr = np.asarray(zps, dtype=np.complex128)
-            cols = np.asarray(columns, dtype=np.int64)
+            cols = np.asarray(columns, dtype=np.float64)
             rows = np.arange(size, dtype=np.float64)[:, None]
             rank = min(RESPONSE_RULE_CAPACITY, len(zps_arr) * len(cols), size)
-            with _host_blas_threads():
-                for j, (padding, step) in enumerate(steps):
-                    base = -float(padding) + (rows + cols[None, :].astype(np.float64)) * float(step)
+            # Pin small host pencils to 1 BLAS thread (zero futex thrashing) and
+            # always restore BLAS threads BEFORE yielding to the caller's scan.
+            blas_threads = 1 if size < 512 else None
+            for j, (padding, step) in enumerate(steps):
+                with _host_blas_threads(blas_threads):
+                    base = -float(padding) + (rows + cols[None, :]) * float(step)
                     blocks, shifted = [], []
                     for zp in zps_arr:
                         block = 1.0 / (base - zp)
-                        scale = 1.0 / np.linalg.norm(block)
+                        scale = 1.0 / la.norm(block)
                         blocks.append(scale * block)
                         shifted.append(scale / (base + float(step) - zp))
-                    q, r = np.linalg.qr(np.hstack(blocks).conj().T, mode="reduced")
-                    u, s, wh = np.linalg.svd(r.conj().T, full_matrices=False)
+                    q, r = la.qr(np.hstack(blocks).conj().T, mode="economic", check_finite=False)
+                    u, s, wh = la.svd(r.conj().T, check_finite=False)
                     rk = min(rank, len(s))
                     s_out = s[:rk]
                     shift = u[:, :rk].conj().T @ (np.hstack(shifted) @ q) @ wh[:rk].conj().T
@@ -282,7 +427,7 @@ class DevicePencils:
                         raise ValueError(
                             f"GATE response_pencil_finite: the host shift pencil of geometry {j} "
                             f"(size {size}, {len(zps_arr)} poles) is not finite; refusing.")
-                    yield s_out, shift
+                yield s_out, shift
             return
         shape = (size, len(zps), len(columns))
         key = _compile_key(shape)
@@ -340,8 +485,8 @@ class DevicePencils:
             if not (np.isfinite(s).all() and np.isfinite(shift).all()):
                 raise ValueError(
                     f"GATE response_pencil_finite: the device shift pencil of geometry {j} "
-                    f"(size {size}, {len(zps)} poles) is not finite (eigh_local of its "
-                    f"dilation); refusing rather than scanning it as rejected.")
+                    f"(size {size}, {len(zps)} poles) is not finite (subspace-iteration rSVD); "
+                    f"refusing rather than scanning it as rejected.")
             yield s, shift
 
 

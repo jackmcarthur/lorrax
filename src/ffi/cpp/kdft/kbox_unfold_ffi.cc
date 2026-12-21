@@ -106,8 +106,20 @@ static std::string plan_m7(int nkx, int nky, int nkz, int ns, int force, M7Plan*
     const long long pr_bytes = g.pr() * 16;
     const long long fwd_static = align16(nkz) + 16;  // <= 64 B for lrx_pruned_plane_fwd_store
     const long long split_avail = kLds - fwd_static;
-    const int split_tile = static_cast<int>(std::max<long long>(1, split_avail / pr_bytes / ss)) * ss;
-    const bool split_fits = static_cast<long long>(split_tile) * pr_bytes <= split_avail;
+    const int full_split_tile = static_cast<int>(std::max<long long>(1, split_avail / pr_bytes / ss)) * ss;
+    const bool split_fits = static_cast<long long>(full_split_tile) * pr_bytes <= split_avail;
+    // Prefer half-LDS plane tiles (2 blocks/CU = 2 waves/SIMD at 256 thr, e.g. 12^3 ns=2: 24 -> 12
+    // in 30 KiB <= 32 KiB) whenever at least 128 Z/Y lines stay active per block.
+    const int min_yz = (nkz > 1) ? std::min(nky, nkz) : 1;
+    auto pick_plane_tile = [&](long long avail, int full_t) -> int {
+        const long long half_avail = kLds / 2 - (kLds - avail);
+        if (half_avail > 0) {
+            const int half_t = static_cast<int>((half_avail / pr_bytes) / ss) * ss;
+            if (half_t >= ss && half_t * min_yz >= 128) return half_t;
+        }
+        return full_t;
+    };
+    const int split_tile = pick_plane_tile(split_avail, full_split_tile);
     const long long col_bytes = g.rs() * 16;
     const bool col_fits = split_fits && (col_bytes + prune_static <= kLds);
 
@@ -145,8 +157,12 @@ static std::string plan_m7(int nkx, int nky, int nkz, int ns, int force, M7Plan*
         *out = p;
         return "";
     }
-    if (col_fits && force != 2) {
-        const int col_plane_tile = static_cast<int>(std::max<long long>(1, kLds / pr_bytes / ss)) * ss;
+    // For ns >= 2 on MI250X, m7_col reads k-leading W_R at 16 KiB stride x ss spin columns and
+    // stores U at 64 KiB stride; route ns >= 2 to arm 1 (100% coalesced W_R & U) unless forced.
+    const bool want_col = col_fits && (force == 3 || (force != 2 && ns == 1));
+    if (want_col) {
+        const int full_col_tile = static_cast<int>(std::max<long long>(1, kLds / pr_bytes / ss)) * ss;
+        const int col_plane_tile = pick_plane_tile(kLds, full_col_tile);
         M7Plan p{};
         p.arm = 2;
         p.tr = col_plane_tile;
@@ -169,7 +185,7 @@ static std::string plan_m7(int nkx, int nky, int nkz, int ns, int force, M7Plan*
     }
     std::ostringstream os;
     os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") ns=" << ns << ", whose split plane tile of one "
-       << "spin group (" << ss << " columns) needs " << static_cast<long long>(split_tile) * pr_bytes
+       << "spin group (" << ss << " columns) needs " << static_cast<long long>(full_split_tile) * pr_bytes
        << " B; want it in a block's " << kLds / 1024 << " KiB of LDS; the router keeps such grids on XLA";
     return os.str();
 }
@@ -189,10 +205,20 @@ static std::string plan_wparent(int nkx, int nky, int nkz, int ns, int wa, int w
     const long long pr_bytes = g.pr() * 16;
     const long long fwd_static = align16(nkz) + 16;  // <= 64 B for lrx_pruned_plane_fwd_store
     const long long split_avail = kLds - fwd_static;
-    const int split_tile_g = static_cast<int>(std::max<long long>(1, split_avail / pr_bytes / ss)) * ss;
+    const int full_tile_g = static_cast<int>(std::max<long long>(1, split_avail / pr_bytes / ss)) * ss;
     const int split_tile_w = static_cast<int>(std::max<long long>(1, kLds / pr_bytes / ws)) * ws;
-    const bool split_fits = (static_cast<long long>(split_tile_g) * pr_bytes <= split_avail) &&
+    const bool split_fits = (static_cast<long long>(full_tile_g) * pr_bytes <= split_avail) &&
                             (static_cast<long long>(split_tile_w) * pr_bytes <= kLds);
+    const int min_yz = (nkz > 1) ? std::min(nky, nkz) : 1;
+    auto pick_plane_tile = [&](long long a, int full_t) -> int {
+        const long long half_avail = kLds / 2 - (kLds - a);
+        if (half_avail > 0) {
+            const int half_t = static_cast<int>((half_avail / pr_bytes) / ss) * ss;
+            if (half_t >= ss && half_t * min_yz >= 128) return half_t;
+        }
+        return full_t;
+    };
+    const int split_tile_g = pick_plane_tile(split_avail, full_tile_g);
     const long long col_bytes = g.rs() * 16;
     // Column-resident split arm (arm 2) serves scalar W (wa=wb=1) when 1 padded column fits LDS;
     // Lorentz (wa > 1 || wb > 1) couples all SS spin components per pair and uses arm 1 warp-shuffle mid.
@@ -208,8 +234,10 @@ static std::string plan_wparent(int nkx, int nky, int nkz, int ns, int wa, int w
         *out = p;
         return "";
     }
-    if (col_fits && force != 2) {
-        const int col_tile_g = static_cast<int>(std::max<long long>(1, kLds / pr_bytes / ss)) * ss;
+    const bool want_col = col_fits && (force == 3 || (force != 2 && ns == 1));
+    if (want_col) {
+        const int full_col_tile_g = static_cast<int>(std::max<long long>(1, kLds / pr_bytes / ss)) * ss;
+        const int col_tile_g = pick_plane_tile(kLds, full_col_tile_g);
         M7Plan p{};
         p.arm = 2;
         p.tr = col_tile_g;
@@ -236,7 +264,7 @@ static std::string plan_wparent(int nkx, int nky, int nkz, int ns, int wa, int w
     }
     std::ostringstream os;
     os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") ns=" << ns << " W=(" << wa << "," << wb
-       << "), whose split plane tile needs G=" << static_cast<long long>(split_tile_g) * pr_bytes
+       << "), whose split plane tile needs G=" << static_cast<long long>(full_tile_g) * pr_bytes
        << " B, W=" << static_cast<long long>(split_tile_w) * pr_bytes << " B; want each in a block's "
        << kLds / 1024 << " KiB of LDS";
     return os.str();
@@ -606,7 +634,8 @@ static ffi::Error KleadUnfoldWParent(
     UnfoldTab tw{static_cast<const int*>(wrow.untyped_data()), static_cast<const int*>(wtrs.untyped_data()),
                  static_cast<const int*>(wlsrc.untyped_data()), static_cast<const int*>(wrsrc.untyped_data()),
                  static_cast<const double*>(wmph.untyped_data()), static_cast<const double*>(wnph.untyped_data()),
-                 static_cast<const double*>(wspin_l.untyped_data()), static_cast<const double*>(wspin_r.untyped_data()),
+                 static_cast<const double*>(wspin_l.untyped_data()),
+                 wspin_r.untyped_data() == wspin_l.untyped_data() ? nullptr : static_cast<const double*>(wspin_r.untyped_data()),
                  wml, wnl, nullptr, static_cast<int>(w_conj_trs), 0, 0, 0, 0, 0, 0, 1};
     WedgeArgs warg{Wp.untyped_data(), Wt.untyped_data(), scale_w, pl, hl, pr, hr};
     const void* gpp = Gp.untyped_data();

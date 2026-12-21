@@ -219,18 +219,32 @@ else
     _select_gpu_threads
 fi
 
-# The node-local libcudart.so link config/perlmutter/gpu_env.sh put on
-# LD_LIBRARY_PATH for a multi-node step ("<link>=<target>"): /tmp is per node,
-# so each rank makes it on its own node (idempotent; ln -sfn under a race
-# leaves one correct link).
-if [[ -n "${LORRAX_CUDART_SHIM:-}" ]]; then
-    _select_gpu_link=${LORRAX_CUDART_SHIM%%=*}
-    if [[ "$(readlink "$_select_gpu_link" 2>/dev/null)" != "${LORRAX_CUDART_SHIM#*=}" ]]; then
-        mkdir -p "${_select_gpu_link%/*}" 2>/dev/null &&
-            ln -sfn "${LORRAX_CUDART_SHIM#*=}" "$_select_gpu_link" 2>/dev/null
+# The node-local libcudart.so / libhsa-runtime64.so links put on
+# LD_LIBRARY_PATH for a multi-node step ("<link>=<target>"): /tmp and NVMe
+# are per node, so each rank materializes them BEFORE execve("python3") so
+# glibc's ld.so never caches LD_LIBRARY_PATH[0] as nonexisting on remote nodes.
+for _select_gpu_shim in "${LORRAX_CUDART_SHIM:-}" "${LORRAX_ROCR_SHIM:-}"; do
+    if [[ -n "$_select_gpu_shim" ]]; then
+        _select_gpu_link=${_select_gpu_shim%%=*}
+        _select_gpu_target=${_select_gpu_shim#*=}
+        if [[ -n "$_select_gpu_link" && -n "$_select_gpu_target" &&
+              "$(readlink "$_select_gpu_link" 2>/dev/null)" != "$_select_gpu_target" ]]; then
+            _select_gpu_dir=${_select_gpu_link%/*}
+            mkdir -p "$_select_gpu_dir" 2>/dev/null || true
+            _select_gpu_tmp="${_select_gpu_link}.tmp.$$"
+            if ln -sfn "$_select_gpu_target" "$_select_gpu_tmp" 2>/dev/null &&
+               mv -f "$_select_gpu_tmp" "$_select_gpu_link" 2>/dev/null; then
+                :
+            else
+                rm -f "$_select_gpu_tmp" 2>/dev/null || true
+                ln -sfn "$_select_gpu_target" "$_select_gpu_link" 2>/dev/null || true
+            fi
+            unset -v _select_gpu_dir _select_gpu_tmp
+        fi
+        unset -v _select_gpu_link _select_gpu_target
     fi
-    unset -v _select_gpu_link
-fi
+done
+unset -v _select_gpu_shim
 
 case "${LORRAX_DEBUG_PRINT:-0}" in
     1|on|ON|true|TRUE|yes|YES)

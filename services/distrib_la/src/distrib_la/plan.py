@@ -607,7 +607,14 @@ def _speed_prefers_distributed(
     # when it fits room, avoiding cold cuSOLVERMp init (~2 s + 1.65 GB) for ~1 ms solves.
     if not multi and ranks_i <= 4 and int(n) <= 4096:
         return False, u_local, 0.0
-    if op_k in ("eigh", "normal_eigh", "checked_eigh"):
+    if op_k in ("eigh", "normal_eigh", "checked_eigh") and be_k == "elpa":
+        # ELPA 1-stage ROCm profile against fast single-GCD rocSOLVER: keeps nb=1
+        # on local rocSOLVER up to n=11264 (P=4) / n=13312 (P=16) for complex128
+        # and n=16384 (P=4) for float64, while nb >= 2 at P=4 stays local in HBM.
+        eta0 = 0.45
+        L_bw = 5000.0 if multi else 3000.0
+        L_lat = (6000.0 if multi else 4500.0) * math.sqrt(p)
+    elif op_k in ("eigh", "normal_eigh", "checked_eigh"):
         eta0 = 0.50
         L_bw = 4500.0 if multi else 1500.0
         L_lat = (4800.0 if multi else 2000.0) * math.sqrt(p)
@@ -718,8 +725,17 @@ def decide_route(
                        "LORRAX_FORCE_DISTRIBUTED_LA=1")
 
     per_node_eff = _effective_per_node(plat) if per_node is None else max(1, int(per_node))
+    speed_backend = backend
+    if not speed_backend or str(speed_backend).strip().lower() in (NATIVE, ONE_DEVICE, "auto", "distributed"):
+        from distrib_la.resolve import _DISTRIBUTED_DEFAULT
+        op_def = (
+            "eigh"
+            if str(op or "").strip().lower() in ("eigh", "normal_eigh", "checked_eigh")
+            else str(op or "").strip().lower()
+        )
+        speed_backend = _DISTRIBUTED_DEFAULT.get((op_def, plat), speed_backend)
     speed_dist, u_local, eta_mp = _speed_prefers_distributed(
-        nb_i, n_i, ranks_eff, dt, op=op, backend=backend, per_node=per_node_eff,
+        nb_i, n_i, ranks_eff, dt, op=op, backend=speed_backend, per_node=per_node_eff,
     )
     prefer_mesh = bool(whole_mesh_available) and speed_dist
     speed_why = (f"speed crossover: u={u_local:.2f} < eta_mp={eta_mp:.2f} "
@@ -1217,8 +1233,8 @@ def _measured_rounds(p, A, args, single: bool = False):
     width_eff = int(shapes[1][-1]) if p.op == "solve_lu" and len(shapes) > 1 else n
     dec = decide_route(
         p.op, nb=nb, n=n, dtype=dtypes[0], mesh=p.mesh, room=room,
-        width=width_eff, whole_mesh_available=True, platform=platform,
-        stage=f"distrib_la.{p.op}", record=True,
+        width=width_eff, whole_mesh_available=True, backend=library,
+        platform=platform, stage=f"distrib_la.{p.op}", record=True,
     )
     if dec.local_batch:
         key = (p.op, _resolve.mesh_key(p.mesh), shapes, tuple(str(d) for d in dtypes),
@@ -1698,10 +1714,11 @@ class Plan:
             if rounds is None:
                 from distrib_la import _one_device as od, resolve as _resolve
                 n = int(A.shape[-1])
+                nb_m = int(A.shape[0])
                 ranks_m = od._ranks(self.mesh)
                 bound = od._bound(self.op, self.mesh, n, _resolve.one_device_max_n(
                     self.op, _resolve.mesh_platform(self.mesh), self.budget_bytes,
-                    ranks=ranks_m))
+                    ranks=ranks_m, nb=nb_m))
                 # one_device's own round rule: against the leg's round row (ONE_DEVICE_ROUND_N,
                 # resolve.one_device_round_n), exactly as _one_device computes it without rounds=.
                 rounds = od.rounds_for(int(A.shape[0]), n, ranks_m,
@@ -1983,7 +2000,7 @@ class Plan:
         if self.backend == ONE_DEVICE:
             from distrib_la import _one_device as od, resolve as _resolve
             platform = _resolve.mesh_platform(self.mesh)
-            bound = _resolve.one_device_max_n(op, platform, self.budget_bytes, ranks=ranks) or n
+            bound = _resolve.one_device_max_n(op, platform, self.budget_bytes, ranks=ranks, nb=nb) or n
             return od.held_per_rank(nb, n, ranks, _resolve.one_device_round_n(
                 op, platform, bound)) * analytic_op_bytes("eigh", n, dtype)
         route = self._whole_mesh_eigh_route(nb, n, dtype)
@@ -2062,7 +2079,7 @@ class Plan:
                                              batched_route=self.requested_batched_route)
         return lib
 
-    def _entry(self, key: str, rounds: int | None = None):
+    def _entry(self, key: str, rounds: int | None = None, nb: int | None = None):
         """The backend's ``one`` or ``many`` call and its result normaliser.
 
         An FFI eigh or LU solve comes back checked (:mod:`distrib_la._result_check`,
@@ -2081,7 +2098,8 @@ class Plan:
             from distrib_la import resolve as _resolve
             ranks_m = int(self.mesh.shape["x"]) * int(self.mesh.shape["y"])
             call = functools.partial(call, max_n=_resolve.one_device_max_n(
-                self.op, _resolve.mesh_platform(self.mesh), self.budget_bytes, ranks=ranks_m))
+                self.op, _resolve.mesh_platform(self.mesh), self.budget_bytes,
+                ranks=ranks_m, nb=nb))
             if rounds is not None and key == "many":
                 call = functools.partial(call, rounds=int(rounds))      # Plan._decide's
         if call is not None and self.op == "eigh" and self.backend == "cusolvermp" and key in ("one", "many"):
@@ -2580,7 +2598,7 @@ class Plan:
         ):
             kwargs = {**kwargs, "donate": True}
         if route == ROUTE_BACKEND_BATCHED:
-            many, post = self._entry("many", rounds=rounds)
+            many, post = self._entry("many", rounds=rounds, nb=int(A.shape[0]))
             if many is None:
                 raise NotImplementedError(
                     f"{self.op} backend {self.backend!r} has no stacked FFI "
@@ -2815,7 +2833,9 @@ class Plan:
         return cached_scan(key, _build)(*ops)
 
 
-def _size_routed_library(op: str, requested: str, mesh_xy: Mesh, n, resolved: str) -> bool:
+def _size_routed_library(
+    op: str, requested: str, mesh_xy: Mesh, n, resolved: str, *, nb: int | None = None,
+) -> bool:
     """True when ``distributed`` exceeded the one-device bound via :func:`decide_route`."""
     from distrib_la import resolve as _resolve
     if (str(requested).strip().lower() != "distributed" or n is None
@@ -2826,12 +2846,13 @@ def _size_routed_library(op: str, requested: str, mesh_xy: Mesh, n, resolved: st
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     budget = memory.run().get("budget")
     bound = _resolve.one_device_max_n(
-        op, platform, None if budget is None else int(budget), ranks=px * py)
+        op, platform, None if budget is None else int(budget), ranks=px * py, nb=nb)
     if bound is None:
         return False
     n_i = int(n)
     dec = decide_route(
-        op, nb=px * py, n=n_i, mesh=mesh_xy, room=analytic_op_bytes(op, int(bound)),
+        op, nb=(px * py if nb is None else max(1, int(nb))), n=n_i, mesh=mesh_xy,
+        room=analytic_op_bytes(op, int(bound)),
         workspace_bytes=analytic_op_bytes(op, n_i), platform=platform,
         stage=f"distrib_la.resolve.{op}", record=False,
     )

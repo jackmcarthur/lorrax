@@ -37,8 +37,9 @@ _REPO = Path(__file__).resolve().parents[2]
 
 
 def test_w40_rocm_env_shared_home_default_and_tmp_fallback(tmp_path):
-    """rocm_env.sh places libhsa-runtime64.so under shared $HOME/.cache/lorrax/rocr-hmem,
-    honors LORRAX_ROCR_SHIM_DIR, and falls back to /tmp/lorrax-$USER only when HOME is unwritable."""
+    """rocm_env.sh places libhsa-runtime64.so on node-local storage (/tmp/lorrax-$USER/rocr-hmem
+    or $BBPATH/lorrax/rocr-hmem — never NFS $HOME/.cache), exports LORRAX_ROCR_SHIM for
+    multi-node materialization, and honors explicit LORRAX_ROCR_SHIM_DIR."""
     rocm_env = _REPO / "config" / "frontier" / "rocm_env.sh"
     fake_hsa = tmp_path / "wheel" / "lib" / "libhsa-runtime64.so.1"
     fake_hsa.parent.mkdir(parents=True)
@@ -56,56 +57,61 @@ def test_w40_rocm_env_shared_home_default_and_tmp_fallback(tmp_path):
         "USER": f"lorrax_test_{os.getpid()}",
     }
 
-    def _source_rocm_env(extra_env: dict[str, str]) -> str:
+    def _source_rocm_env(extra_env: dict[str, str]) -> tuple[str, str]:
         env = {**base_env, **extra_env}
         out = subprocess.check_output(
-            ["bash", "-c", f'source "{rocm_env}" && printf "%s\\n" "$LD_LIBRARY_PATH"'],
+            [
+                "bash",
+                "-c",
+                f'source "{rocm_env}" && printf "%s\\n%s\\n" "$LD_LIBRARY_PATH" "${{LORRAX_ROCR_SHIM:-}}"',
+            ],
             env=env,
             text=True,
-        ).strip()
-        return out.split(":")[0]
+        ).splitlines()
+        return out[0].split(":")[0], (out[1] if len(out) > 1 else "")
 
-    # (a) Writable HOME -> shared $HOME/.cache/lorrax/rocr-hmem/<id>
-    fake_home = tmp_path / "home_rw"
-    fake_home.mkdir()
-    shim_shared = Path(_source_rocm_env({"HOME": str(fake_home)}))
-    assert str(shim_shared).startswith(str(fake_home / ".cache" / "lorrax" / "rocr-hmem") + os.sep)
-    link_shared = shim_shared / "libhsa-runtime64.so"
-    assert link_shared.is_symlink() and Path(os.readlink(link_shared)) == fake_hsa
-
-    # Idempotent re-source keeps the exact same directory without duplicating LD_LIBRARY_PATH.
-    ld_twice = subprocess.check_output(
-        [
-            "bash",
-            "-c",
-            f'source "{rocm_env}" && source "{rocm_env}" && printf "%s\\n" "$LD_LIBRARY_PATH"',
-        ],
-        env={**base_env, "HOME": str(fake_home)},
-        text=True,
-    ).strip()
-    assert ld_twice.split(":").count(str(shim_shared)) == 1
-
-    # (b) Explicit LORRAX_ROCR_SHIM_DIR override wins.
-    custom_root = tmp_path / "shared_override"
-    shim_custom = Path(
-        _source_rocm_env({"HOME": str(fake_home), "LORRAX_ROCR_SHIM_DIR": str(custom_root)})
-    )
-    assert str(shim_custom).startswith(str(custom_root) + os.sep)
-    assert (shim_custom / "libhsa-runtime64.so").is_symlink()
-
-    # (c) Unwritable HOME/.cache -> falls back to /tmp/lorrax-$USER/rocr-hmem/<id>.
-    ro_home = tmp_path / "home_ro"
-    (ro_home / ".cache").mkdir(parents=True)
-    (ro_home / ".cache").chmod(stat.S_IRUSR | stat.S_IXUSR)
-    shim_fallback = None
     try:
-        shim_fallback = Path(_source_rocm_env({"HOME": str(ro_home)}))
-        if os.geteuid() != 0:
-            assert str(shim_fallback).startswith(f"/tmp/lorrax-{base_env['USER']}/rocr-hmem/")
-        assert (shim_fallback / "libhsa-runtime64.so").is_symlink()
-        assert Path(os.readlink(shim_fallback / "libhsa-runtime64.so")) == fake_hsa
+        # (a) Writable HOME (no BBPATH) -> node-local /tmp/lorrax-$USER/rocr-hmem/<id> (never $HOME/.cache).
+        fake_home = tmp_path / "home_rw"
+        fake_home.mkdir()
+        shim_local_str, rocr_shim_val = _source_rocm_env({"HOME": str(fake_home)})
+        shim_local = Path(shim_local_str)
+        assert str(shim_local).startswith(f"/tmp/lorrax-{base_env['USER']}/rocr-hmem/")
+        assert not str(shim_local).startswith(str(fake_home))
+        link_local = shim_local / "libhsa-runtime64.so"
+        assert link_local.is_symlink() and Path(os.readlink(link_local)) == fake_hsa
+        assert rocr_shim_val == f"{link_local}={fake_hsa}"
+
+        # Idempotent re-source keeps the exact same directory without duplicating LD_LIBRARY_PATH.
+        ld_twice = subprocess.check_output(
+            [
+                "bash",
+                "-c",
+                f'source "{rocm_env}" && source "{rocm_env}" && printf "%s\\n" "$LD_LIBRARY_PATH"',
+            ],
+            env={**base_env, "HOME": str(fake_home)},
+            text=True,
+        ).strip()
+        assert ld_twice.split(":").count(str(shim_local)) == 1
+
+        # (b) Explicit LORRAX_ROCR_SHIM_DIR override wins.
+        custom_root = tmp_path / "custom_override"
+        shim_custom_str, _ = _source_rocm_env(
+            {"HOME": str(fake_home), "LORRAX_ROCR_SHIM_DIR": str(custom_root)}
+        )
+        shim_custom = Path(shim_custom_str)
+        assert str(shim_custom).startswith(str(custom_root) + os.sep)
+        assert (shim_custom / "libhsa-runtime64.so").is_symlink()
+
+        # (c) Writable BBPATH (node-local NVMe) -> $BBPATH/lorrax/rocr-hmem/<id>.
+        bb_dir = tmp_path / "nvme_bb"
+        bb_dir.mkdir()
+        shim_bb_str, _ = _source_rocm_env({"HOME": str(fake_home), "BBPATH": str(bb_dir)})
+        shim_bb = Path(shim_bb_str)
+        assert str(shim_bb).startswith(str(bb_dir / "lorrax" / "rocr-hmem") + os.sep)
+        assert (shim_bb / "libhsa-runtime64.so").is_symlink()
+        assert Path(os.readlink(shim_bb / "libhsa-runtime64.so")) == fake_hsa
     finally:
-        (ro_home / ".cache").chmod(stat.S_IRWXU)
         tmp_base = Path(f"/tmp/lorrax-{base_env['USER']}")
         if tmp_base.exists():
             shutil.rmtree(tmp_base, ignore_errors=True)

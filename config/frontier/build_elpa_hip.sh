@@ -51,8 +51,11 @@ SCALAPACK_URL="https://github.com/Reference-ScaLAPACK/scalapack/archive/refs/tag
 ROCM_MOD="${LORRAX_OLCF_ROCM:-rocm/7.14.1}"
 GFX="${LORRAX_ELPA_GFX:-gfx90a}"
 JOBS="${LORRAX_ELPA_MAKE_J:-16}"
-OPENMP="${LORRAX_ELPA_OPENMP:-1}"            # host stages (band->tridi) threaded; see the report
-# ELPA 2026.02 refuses --enable-gpu-ccl=rccl together with --enable-openmp: one or the other.
+# Default OPENMP=0 so ELPA enables direct GPU-to-GPU RCCL (--enable-gpu-ccl=rccl) instead of
+# staging every 1-stage Householder collective GPU->Host->MPICH->Host->GPU.
+# ELPA 2026.02 refuses --enable-gpu-ccl=rccl together with --enable-openmp; export
+# LORRAX_ELPA_OPENMP=1 to opt into the OpenMP host-MPI fallback build.
+OPENMP="${LORRAX_ELPA_OPENMP:-0}"
 if [[ $OPENMP == 1 ]]; then CCL_OPT="--disable-gpu-ccl"; CCL_LIB=""; else CCL_OPT="--enable-gpu-ccl=rccl"; CCL_LIB="-lrccl"; fi
 VENV="${LORRAX_OLCF_VENV:-$HOME/envs/lx-jax091-rocm7141}"
 BLAS_DIR="${LORRAX_ROCM_BLAS_DIR:-$HOME/software/openblas_seq/install}"
@@ -239,7 +242,7 @@ print("[elpa] patched", p.name, f"({len(macros)} BLAS_ wrappers, {len(direct)} r
 PY
 EB="$STAGE/elpa-build"; mkdir -p "$EB"
 # ELPA's test helpers include the pre-5.x flat names (rocsolver.h, rocblas.h).
-RINC="-I$ROCM_PATH/include -I$ROCM_PATH/include/rocsolver -I$ROCM_PATH/include/rocblas"
+RINC="-I$ROCM_PATH/include -I$ROCM_PATH/include/rocsolver -I$ROCM_PATH/include/rocblas -I$ROCM_PATH/include/rccl"
 HIPFLAGS="--offload-arch=$GFX -O3 -std=c++17 -D__HIP_PLATFORM_AMD__ $RINC"
 ( cd "$EB" && "$STAGE/elpa-$ELPA_VERSION/configure" \
     --prefix="$PREFIX" \

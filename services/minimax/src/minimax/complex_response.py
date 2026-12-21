@@ -41,92 +41,175 @@ def _eval_basis_d(d, times, origin, decay_rate):
     return a, np.exp(damp)
 
 
+def _qr_apply_qh(a, rhs):
+    """Compute ``(R, Q^H @ rhs)`` of economic QR via LAPACK ``geqrf`` + ``unmqr``/``ormqr``.
+
+    Avoids explicitly forming ``Q`` (``zungqr``/``dorgqr``), matching
+    ``q, r = la.qr(a, mode='economic'); q.conj().T @ rhs`` to ~1e-16 while
+    eliminating ~half the FLOPs for tall-skinny matrices with a few RHS columns.
+    Handles ``complex128``, ``float64``, ``m < n``, ``n == 0``, and 1D/2D ``rhs``.
+    """
+    m, n = a.shape
+    k = min(m, n)
+    rhs_1d = rhs.ndim == 1
+    b_2d = rhs[:, None] if rhs_1d else rhs
+    if k == 0:
+        dt = np.result_type(a, b_2d)
+        r_empty = np.empty((0, n), dtype=a.dtype)
+        qtr_empty = np.empty((0, b_2d.shape[1]), dtype=dt)
+        return r_empty, (qtr_empty[:, 0] if rhs_1d else qtr_empty)
+    if np.iscomplexobj(a) or np.iscomplexobj(b_2d):
+        a_in = np.asarray(a, dtype=np.complex128)
+        b_in = np.asarray(b_2d, dtype=np.complex128)
+        qr_f, tau, _w1, info = la.lapack.zgeqrf(a_in, overwrite_a=False)
+        if info != 0:
+            q, r_fb = la.qr(a_in, mode="economic", check_finite=False)
+            qtr = q.conj().T @ b_in
+            return r_fb, (qtr[:, 0] if rhs_1d else qtr)
+        r = np.triu(qr_f[:k, :n])
+        if b_in.shape[1] == 0:
+            qtr = np.empty((k, 0), dtype=np.complex128)
+            return r, (qtr[:, 0] if rhs_1d else qtr)
+        _, w_q, info_q = la.lapack.zunmqr(
+            "L", "C", qr_f[:, :k], tau, b_in, lwork=-1, overwrite_c=False
+        )
+        if info_q != 0:
+            q, r_fb = la.qr(a_in, mode="economic", check_finite=False)
+            qtr = q.conj().T @ b_in
+            return r_fb, (qtr[:, 0] if rhs_1d else qtr)
+        lwork = max(1, int(w_q[0].real))
+        qty, _w2, info2 = la.lapack.zunmqr(
+            "L", "C", qr_f[:, :k], tau, b_in, lwork=lwork, overwrite_c=False
+        )
+        if info2 != 0:
+            q, r_fb = la.qr(a_in, mode="economic", check_finite=False)
+            qtr = q.conj().T @ b_in
+            return r_fb, (qtr[:, 0] if rhs_1d else qtr)
+        qtr = qty[:k, :]
+        return r, (qtr[:, 0] if rhs_1d else qtr)
+    a_in = np.asarray(a, dtype=np.float64)
+    b_in = np.asarray(b_2d, dtype=np.float64)
+    qr_f, tau, _w1, info = la.lapack.dgeqrf(a_in, overwrite_a=False)
+    if info != 0:
+        q, r_fb = la.qr(a_in, mode="economic", check_finite=False)
+        qtr = q.T @ b_in
+        return r_fb, (qtr[:, 0] if rhs_1d else qtr)
+    r = np.triu(qr_f[:k, :n])
+    if b_in.shape[1] == 0:
+        qtr = np.empty((k, 0), dtype=np.float64)
+        return r, (qtr[:, 0] if rhs_1d else qtr)
+    _, w_q, info_q = la.lapack.dormqr(
+        "L", "T", qr_f[:, :k], tau, b_in, lwork=-1, overwrite_c=False
+    )
+    if info_q != 0:
+        q, r_fb = la.qr(a_in, mode="economic", check_finite=False)
+        qtr = q.T @ b_in
+        return r_fb, (qtr[:, 0] if rhs_1d else qtr)
+    lwork = max(1, int(w_q[0]))
+    qty, _w2, info2 = la.lapack.dormqr(
+        "L", "T", qr_f[:, :k], tau, b_in, lwork=lwork, overwrite_c=False
+    )
+    if info2 != 0:
+        q, r_fb = la.qr(a_in, mode="economic", check_finite=False)
+        qtr = q.T @ b_in
+        return r_fb, (qtr[:, 0] if rhs_1d else qtr)
+    qtr = qty[:k, :]
+    return r, (qtr[:, 0] if rhs_1d else qtr)
+
+
 def _project(lo, hi, pole, times, decay_rate=0., *, shared=None, tol=None, max_kappa=None):
-    eta = abs(pole.imag)
-    span, zp = (hi-lo)/eta, (pole-lo)/eta
-    origin = 0. if decay_rate else lo
-    # Fit rows: 1400 Chebyshev points, or two per node above 700 nodes.  A
-    # closed-form set of ~1640 nodes (ZnO crossing window) is nearly square on
-    # 1400 + 500 rows and oscillates between them; n <= 700 is unchanged, bitwise.
-    ncheb = max(1400, 2*np.size(times))
+    # Pin BLAS to 1 thread inside _project: tall-skinny 1900 x n QR and tiny
+    # triangular solves regress 1.5-3.8x with OpenBLAS thread wakeups under
+    # OPENBLAS_THREAD_TIMEOUT=1, and 1 thread makes summation order invariant.
+    with _pinned_blas_threads(1):
+        eta = abs(pole.imag)
+        zp = (pole-lo)/eta
+        origin = 0. if decay_rate else lo
+        # Fit rows: 1400 Chebyshev points, or two per node above 700 nodes.  A
+        # closed-form set of ~1640 nodes (ZnO crossing window) is nearly square on
+        # 1400 + 500 rows and oscillates between them; n <= 700 is unchanged, bitwise.
+        ncheb = max(1400, 2*np.size(times))
 
-    # Precompute the pole-independent Chebyshev grid and its exponential basis
-    # ONCE per candidate ``times`` across all poles of the group.
-    if shared is not None and "cheb" in shared:
-        d_cheb, a_cheb, w_cheb = shared["cheb"]
-    else:
-        d_cheb = np.unique(np.r_[lo, hi, lo + _cheb_rows(hi - lo, ncheb)])
-        a_cheb, w_cheb = _eval_basis_d(d_cheb, times, origin, decay_rate)
-        if shared is not None:
-            shared["cheb"] = (d_cheb, a_cheb, w_cheb)
+        # Precompute the pole-independent Chebyshev grid and its exponential basis
+        # ONCE per candidate ``times`` across all poles of the group.
+        if shared is not None and "cheb" in shared:
+            d_cheb, a_cheb, w_cheb = shared["cheb"]
+        else:
+            d_cheb = np.unique(np.r_[lo, hi, lo + _cheb_rows(hi - lo, ncheb)])
+            a_cheb, w_cheb = _eval_basis_d(d_cheb, times, origin, decay_rate)
+            if shared is not None:
+                shared["cheb"] = (d_cheb, a_cheb, w_cheb)
 
-    d_loc = pole.real + eta * _RESONANCE_OFFSETS
-    d_loc = d_loc[(d_loc >= lo) & (d_loc <= hi)]
-    if d_loc.size:
-        a_loc, w_loc = _eval_basis_d(d_loc, times, origin, decay_rate)
-        d_all = np.concatenate((d_cheb, d_loc))
-        _, keep = np.unique(d_all, return_index=True)
-        d_x = d_all[keep]
-        a_raw = np.vstack((a_cheb, a_loc))[keep]
-        weight = np.concatenate((w_cheb, w_loc))[keep]
-    else:
-        d_x, a_raw, weight = d_cheb, a_cheb, w_cheb
+        d_loc = pole.real + eta * _RESONANCE_OFFSETS
+        d_loc = d_loc[(d_loc >= lo) & (d_loc <= hi)]
+        if d_loc.size:
+            a_loc, w_loc = _eval_basis_d(d_loc, times, origin, decay_rate)
+            d_all = np.concatenate((d_cheb, d_loc))
+            _, keep = np.unique(d_all, return_index=True)
+            d_x = d_all[keep]
+            a_raw = np.vstack((a_cheb, a_loc))[keep]
+            weight = np.concatenate((w_cheb, w_loc))[keep]
+        else:
+            d_x, a_raw, weight = d_cheb, a_cheb, w_cheb
 
-    x = (d_x - lo) / eta
-    f = 1.0 / (x - zp)
-    inv_abs_f = 1.0 / np.abs(f)
-    a = a_raw * inv_abs_f[:, None]
-    scale = la.norm(a, axis=0)
-    if np.any(scale == 0) or not np.isfinite(scale).all():
-        return None
-    a_scaled = a / scale
-    rhs = (weight * inv_abs_f)[:, None] * np.column_stack((f, f * f))
-    # Factor tall basis via economic QR. Estimate the true 1-norm reciprocal
-    # condition number of R via O(n^2) LAPACK ztrcon (unlike diag(R) ratio, this
-    # catches ill-conditioned triangular matrices like Kahan forms). For
-    # rcond > 1e-9 every singular value lies far above gelsd's 1e-14 cutoff, so
-    # solve_triangular and gelsd agree smoothly with no cliff; otherwise solve
-    # the compact n x n triangular system R x = Q^H rhs with gelsd SVD.
-    q, r = la.qr(a_scaled, mode="economic", check_finite=False)
-    qtr = q.conj().T @ rhs
-    rcond, info = la.lapack.ztrcon(r, norm="1", uplo="U")
-    if info == 0 and rcond > 1.0e-9:
-        coeff = la.solve_triangular(r, qtr, check_finite=False) / scale[:, None]
-    else:
-        coeff = la.lstsq(r, qtr, cond=1e-14, lapack_driver='gelsd',
-                         check_finite=False)[0] / scale[:, None]
+        x = (d_x - lo) / eta
+        f = 1.0 / (x - zp)
+        inv_abs_f = 1.0 / np.abs(f)
+        a = a_raw * inv_abs_f[:, None]
+        scale = la.norm(a, axis=0)
+        if np.any(scale == 0) or not np.isfinite(scale).all():
+            return None
+        a_scaled = a / scale
+        rhs = (weight * inv_abs_f)[:, None] * np.column_stack((f, f * f))
+        # Factor tall basis via Householder QR (zgeqrf) and apply Q^H directly to
+        # the 2-column rhs (zunmqr) without materializing Q. Estimate the true
+        # 1-norm reciprocal condition number of square R via O(n^2) LAPACK ztrcon
+        # (unlike diag(R) ratio, this catches ill-conditioned triangular matrices
+        # like Kahan forms). For rcond > 1e-9 every singular value lies far above
+        # gelsd's 1e-14 cutoff, so solve_triangular and gelsd agree smoothly with
+        # no cliff; otherwise solve the compact triangular system with gelsd SVD.
+        r, qtr = _qr_apply_qh(a_scaled, rhs)
+        if r.shape[0] == r.shape[1] and r.shape[0] > 0:
+            rcond, info = la.lapack.ztrcon(r, norm="1", uplo="U")
+        else:
+            rcond, info = 0.0, -1
+        if info == 0 and rcond > 1.0e-9:
+            coeff = la.solve_triangular(r, qtr, check_finite=False) / scale[:, None]
+        else:
+            coeff = la.lstsq(r, qtr, cond=1e-14, lapack_driver='gelsd',
+                             check_finite=False)[0] / scale[:, None]
 
-    mass = np.sum(np.abs(coeff), axis=0)
-    # Check x-grid residual first: x is a subset of probe, so error_probe >= err_x.
-    # Skipping the _PROBE_COUNT probe on rejected candidates saves ~70% of exp() work.
-    err_x = np.max(np.abs(a_raw @ coeff - weight[:, None] * np.column_stack((f, f * f))), axis=0)
-    if tol is not None:
-        s_err_x = float(np.max(err_x * [1.0, pole.imag / (2.0 * abs(pole))]))
-        if not (s_err_x <= tol) or not np.isfinite(mass).all() or (
-                max_kappa is not None and mass[0] > max_kappa):
-            return coeff / np.array([eta, eta * eta]), err_x, mass
+        mass = np.sum(np.abs(coeff), axis=0)
+        # Check x-grid residual first: x is a subset of probe, so error_probe >= err_x.
+        # Skipping the _PROBE_COUNT probe on rejected candidates saves ~70% of exp() work.
+        err_x = np.max(np.abs(a_raw @ coeff - weight[:, None] * np.column_stack((f, f * f))), axis=0)
+        if tol is not None:
+            s_err_x = float(np.max(err_x * [1.0, pole.imag / (2.0 * abs(pole))]))
+            if not (s_err_x <= tol) or not np.isfinite(mass).all() or (
+                    max_kappa is not None and mass[0] > max_kappa):
+                return coeff / np.array([eta, eta * eta]), err_x, mass
 
-    # Precompute the pole-independent uniform probe basis ONCE per candidate ``times``.
-    if shared is not None and "unif" in shared:
-        d_unif, a_unif, w_unif = shared["unif"]
-    else:
-        d_unif = np.linspace(lo, hi, _PROBE_COUNT)
-        a_unif, w_unif = _eval_basis_d(d_unif, times, origin, decay_rate)
-        if shared is not None:
-            shared["unif"] = (d_unif, a_unif, w_unif)
+        # Precompute the pole-independent uniform probe basis ONCE per candidate ``times``.
+        if shared is not None and "unif" in shared:
+            d_unif, a_unif, w_unif = shared["unif"]
+        else:
+            d_unif = np.linspace(lo, hi, _PROBE_COUNT)
+            a_unif, w_unif = _eval_basis_d(d_unif, times, origin, decay_rate)
+            if shared is not None:
+                shared["unif"] = (d_unif, a_unif, w_unif)
 
-    error = err_x.copy()
-    start = 0
-    for dd in np.array_split(d_unif, 16):
-        stop = start + dd.size
-        exact = 1.0 / ((dd - lo) / eta - zp)
-        error = np.maximum(
-            error,
-            np.max(np.abs(a_unif[start:stop] @ coeff
-                          - w_unif[start:stop, None] * np.column_stack((exact, exact * exact))),
-                   axis=0))
-        start = stop
-    return coeff / np.array([eta, eta*eta]), error, mass
+        error = err_x.copy()
+        start = 0
+        for dd in np.array_split(d_unif, 16):
+            stop = start + dd.size
+            exact = 1.0 / ((dd - lo) / eta - zp)
+            error = np.maximum(
+                error,
+                np.max(np.abs(a_unif[start:stop] @ coeff
+                              - w_unif[start:stop, None] * np.column_stack((exact, exact * exact))),
+                       axis=0))
+            start = stop
+        return coeff / np.array([eta, eta*eta]), error, mass
 
 
 def _poles(z):
@@ -228,7 +311,7 @@ def _shared_times(lo, hi, poles, tol, previous=None, decay_rate=0., patience=Non
             start = list(order)
             got = _scan(lo, hi, poles, tol, decay_rate, patience, order, eta, step, flatten, s, shift,
                         **scan_options)
-            if got is not None and pencil is not None and not _resolved(pencil, s, got[2]):
+            if got is not None and pencil is not None and not _resolved(pencil, s, got[2], size=size):
                 # The source cannot resolve the accepted count's smallest
                 # singular value: the geometry is decided on the reference
                 # pencil, rebuilt and scanned again from the same pole order.
@@ -257,9 +340,19 @@ def _shared_times(lo, hi, poles, tol, previous=None, decay_rate=0., patience=Non
 _SOURCE_SIGMA_RTOL = 0.0
 
 
-def _resolved(pencil, s, n):
-    """True only when ``pencil`` declares zero singular-value error (exact reference)."""
-    error = getattr(pencil, "sigma_error", None)
+def _resolved(pencil, s, n, size=None):
+    """True only when ``pencil`` declares zero singular-value error (exact reference).
+
+    When ``size`` is supplied and ``pencil`` exposes ``sigma_error_for_size(size)``
+    (e.g. ``DevicePencils`` returning ``0.0`` when ``size`` already ran on exact
+    host SciPy LAPACK), that size-specific error floor is used so host-computed
+    pencils are not rebuilt a second time.
+    """
+    err_for_size = getattr(pencil, "sigma_error_for_size", None)
+    if size is not None and callable(err_for_size):
+        error = err_for_size(size)
+    else:
+        error = getattr(pencil, "sigma_error", None)
     return error is not None and error == 0.0 and error * s[0] <= _SOURCE_SIGMA_RTOL * s[n - 1]
 
 
@@ -298,11 +391,14 @@ def host_pencils(zps, size, columns, steps, rank=RESPONSE_RULE_CAPACITY):
     of the same pairs) may compute them anywhere; :func:`_shared_times` reads
     nothing else of a geometry. Host scipy at the pinned BLAS thread count.
     """
-    from minimax.uniform_rule import _pinned_blas_threads
     ids = np.arange(size, dtype=np.float64)
     cols = np.asarray(columns, dtype=np.float64)
-    with _pinned_blas_threads():
-        for padding, step in steps:
+    # Keep multi-threaded BLAS only for genuinely large host pencils (size >= 512),
+    # and ALWAYS exit the multi-thread context before yielding so the caller's
+    # _scan / _project runs at 1 BLAS thread (zero OpenBLAS futex_wait thrashing).
+    blas_threads = 1 if int(size) < 512 else None
+    for padding, step in steps:
+        with _pinned_blas_threads(blas_threads):
             base = -padding + (ids[:, None] + cols[None, :]) * step
             blocks, shifted = [], []
             for zp in zps:
@@ -315,8 +411,9 @@ def host_pencils(zps, size, columns, steps, rank=RESPONSE_RULE_CAPACITY):
             # triplets as a direct SVD of the wide stack, at QR cost.
             q, r = la.qr(np.hstack(blocks).conj().T, mode="economic", check_finite=False)
             u, s, wh = la.svd(r.conj().T, check_finite=False)
-            r = min(int(rank), len(s))
-            yield s, u[:, :r].conj().T @ (np.hstack(shifted) @ q) @ wh[:r].conj().T
+            rk = min(int(rank), len(s))
+            out = (s, u[:, :rk].conj().T @ (np.hstack(shifted) @ q) @ wh[:rk].conj().T)
+        yield out
 
 
 #: The abandon test of a geometry's scan (:func:`_abandoned`). log10(sampled
@@ -384,31 +481,35 @@ def _scan(lo, hi, poles, tol, decay_rate, patience, order, eta, step, flatten, s
     counts = range(8, len(shift) + 1, 4)
     history = []
     fit = _fits_mass if project is None else project
-    for n in counts:
-        roots = la.eigvals(shift[:n, :n]/np.sqrt(s[:n, None]*s[None, :n]),
-                          check_finite=False)
-        with np.errstate(divide='ignore', invalid='ignore'):
-            t = -np.log(roots)/step
-        if not np.isfinite(t).all() or np.any(t.real < 0):
-            continue
-        times = (flatten*t.real+1j*t.imag)/eta
-        if decay_rate:
-            times = times[times.real <= decay_rate]
-        if not len(times):
-            continue
-        fits, error, mass_rejected, mass = fit(lo, hi, poles, times, tol, decay_rate, order, max_kappa)
-        if fits is not None:
-            return times, fits, n
-        if mass_rejected:
-            return None  # Try the next padding/flattening geometry, not more cancelling terms.
-        if error < best/10:
-            best, best_n = error, n
-        elif patience is not None and n - best_n >= patience:
-            return None  # No decade of accuracy in this many more exponentials.
-        with np.errstate(divide='ignore', invalid='ignore'):
-            history.append((len(history), np.log10(error/tol)))
-        if abandon and _abandoned(history, len(counts) - 1):
-            return None  # Forecast: the tolerance lies past the pencil's last count.
+    # Pin BLAS to 1 thread across small eigvals(n x n) and _project(1900 x n):
+    # avoids 1.5-3.8x OpenBLAS futex_wait thrashing under OPENBLAS_THREAD_TIMEOUT=1
+    # and keeps floating-point summation deterministic across thread counts.
+    with _pinned_blas_threads(1):
+        for n in counts:
+            roots = la.eigvals(shift[:n, :n]/np.sqrt(s[:n, None]*s[None, :n]),
+                              check_finite=False)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                t = -np.log(roots)/step
+            if not np.isfinite(t).all() or np.any(t.real < 0):
+                continue
+            times = (flatten*t.real+1j*t.imag)/eta
+            if decay_rate:
+                times = times[times.real <= decay_rate]
+            if not len(times):
+                continue
+            fits, error, mass_rejected, mass = fit(lo, hi, poles, times, tol, decay_rate, order, max_kappa)
+            if fits is not None:
+                return times, fits, n
+            if mass_rejected:
+                return None  # Try the next padding/flattening geometry, not more cancelling terms.
+            if error < best/10:
+                best, best_n = error, n
+            elif patience is not None and n - best_n >= patience:
+                return None  # No decade of accuracy in this many more exponentials.
+            with np.errstate(divide='ignore', invalid='ignore'):
+                history.append((len(history), np.log10(error/tol)))
+            if abandon and _abandoned(history, len(counts) - 1):
+                return None  # Forecast: the tolerance lies past the pencil's last count.
     return None
 
 
@@ -673,7 +774,7 @@ class ResponseGroupTree:
         self._line_rule = None
         if share_line and self._anchor_width == 0 and lo > 0 and not decay_rate:
             from .response_projection import share_line_times
-            with _pinned_blas_threads():
+            with _pinned_blas_threads(1):
                 self._line_rule = share_line_times(z, lo, hi, rel_tol, self.capacity, self.max_kappa)
         self._packet_rules = {}
         self._split_fallback = {}
@@ -744,7 +845,7 @@ class ResponseGroupTree:
 
     def attempt(self, members):
         """``[rule]`` built whole on the node, or None (build its halves)."""
-        with _pinned_blas_threads():
+        with _pinned_blas_threads(1):
             return self._attempt(list(members))
 
     def _attempt(self, members):
@@ -862,7 +963,7 @@ class ResponseGroupTree:
                 return packet
             return [rule for half in self.children(node) for rule in build(half)]
 
-        with _pinned_blas_threads():
+        with _pinned_blas_threads(1):
             from .response_projection import trim_causal
             groups = build(self.root)
             return [trim_causal(g, self.z[g['members']], self.lo, self.hi, self.rel_tol,

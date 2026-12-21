@@ -314,7 +314,7 @@ def test_w42_plan_batched_dispatches_scan_vs_explicit_override(monkeypatch):
 
     monkeypatch.setattr(pm.Plan, "_scan_over_single", _fake_scan)
     monkeypatch.setattr(pm.Plan, "_program", _fake_program)
-    monkeypatch.setattr(pm.Plan, "_entry", lambda self, key, rounds=None: (lambda *a, **k: None, None))
+    monkeypatch.setattr(pm.Plan, "_entry", lambda self, key, rounds=None, nb=None: (lambda *a, **k: None, None))
     monkeypatch.setattr(pm, "_flag", lambda *_a, **_k: False)
     monkeypatch.setattr(pm.Plan, "_finish", lambda self, out, A, site: (out[0], out[1]))
 
@@ -511,23 +511,24 @@ def test_w42_physical_core_blas_threads_frontier_perlmutter_and_unbound(tmp_path
     assert ur._blas_threads(sys_cpu_root=missing) == 10
     assert rp._physical_blas_threads(sys_cpu_root=missing) == 10
 
-    # (6) _host_blas_threads context manager passes _physical_blas_threads() to threadpoolctl.
-    seen_limits: list[tuple] = []
-    from contextlib import contextmanager
+    # (6) _host_blas_threads context manager pins OpenBLAS/MKL controls via ctypes and restores.
+    cur = [1]
+    seen: list[int] = []
 
-    @contextmanager
-    def _fake_limits(*, limits, user_api):
-        seen_limits.append((limits, user_api))
-        yield
+    def _get() -> int:
+        return cur[0]
 
-    fake_tpctl = SimpleNamespace(threadpool_limits=_fake_limits)
+    def _put(n: int) -> None:
+        cur[0] = n
+        seen.append(n)
+
     with (
-        patch.dict("sys.modules", {"threadpoolctl": fake_tpctl}),
+        patch.object(rp, "_blas_thread_controls", return_value=((_get, _put),)),
         patch.object(rp, "_physical_blas_threads", return_value=7),
     ):
         with rp._host_blas_threads():
-            pass
-    assert seen_limits == [(7, "blas")]
+            assert cur[0] == 7
+    assert seen == [7, 1] and cur[0] == 1
 
 
 def test_w42_sysfs_thread_siblings_multidie_and_vm_sentinel(tmp_path, monkeypatch):

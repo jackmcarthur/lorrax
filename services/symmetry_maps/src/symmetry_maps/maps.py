@@ -2900,7 +2900,26 @@ class SymMaps:
         self.operation_typing_source = (
             "qe-schema" if self.qe_symmetry_binding is not None
             else "wfn-fallback")
-        if self.qe_symmetry_binding is None:
+        self._has_qe_schema_receipt = (
+            hasattr(wfn, "qe_symmetry_binding")
+            or hasattr(wfn, "qe_symmetry_diagnostic")
+        )
+        try:
+            _nspinor = int(getattr(wfn, "nspinor", 1) or 1)
+        except Exception:
+            _nspinor = 1
+        try:
+            _ntran = int(getattr(wfn, "ntran", 1) or 1)
+        except Exception:
+            _ntran = 1
+        _will_refuse_magnetic_2c = (
+            _nspinor == 2
+            and _ntran > 1
+            and not self.trs_allowed
+            and self.qe_symmetry_binding is None
+            and self._has_qe_schema_receipt
+        )
+        if self.qe_symmetry_binding is None and not _will_refuse_magnetic_2c:
             import warnings as _warnings
             _warnings.warn(
                 f"no authenticated QE data-file-schema.xml found ({self.qe_symmetry_diagnostic}; "
@@ -2922,6 +2941,34 @@ class SymMaps:
         if ntran < 1:
             raise ValueError(
                 f"SymMaps: WFN ntran must be positive, got {ntran}.")
+        try:
+            nspinor = int(getattr(wfn, 'nspinor', 1) or 1)
+        except Exception:
+            nspinor = 1
+        if (
+            nspinor == 2
+            and ntran > 1
+            and not self.trs_allowed
+            and self.qe_symmetry_binding is None
+            and getattr(self, "_has_qe_schema_receipt", False)
+        ):
+            raise ValueError(
+                "GATE qe_schema_required_magnetic_2c: refusing to construct SymMaps "
+                "for a magnetic two-component WFN without an authenticated QE "
+                "data-file-schema.xml.\n"
+                f"  got: nspinor={nspinor}, ntran={ntran}, trs_allowed=False, "
+                f"qe_symmetry_binding=None ({self.qe_symmetry_diagnostic}; "
+                "searched beside WFN.h5 and up to two parent directories).\n"
+                "  want: an authenticated QE data-file-schema.xml providing "
+                "per-operation antiunitary typing (or a nosym ntran=1 full-BZ WFN).\n"
+                "  why: WFN.h5 omits QE's per-operation antiunitary bit; silently "
+                "treating magnetic antiunitary symmetries as spatial corrupts spinor "
+                "unfolding and wastes Stages 0-3 before failing in Stage 4 (or "
+                "silently producing wrong eqp on non-tangential routes).\n"
+                "  fix: copy data-file-schema.xml from the QE <prefix>.save "
+                "directory beside WFN.h5 (or re-run lorrax qe2wfn, which copies it "
+                "automatically)."
+            )
         if self.qe_symmetry_binding is None:
             _qe_antiunitary = np.zeros(ntran, dtype=bool)
             _qe_base_rows = np.arange(ntran, dtype=np.int32)

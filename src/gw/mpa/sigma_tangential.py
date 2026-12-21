@@ -322,8 +322,10 @@ def _tangential_contract(b_X, b_Y, weights, *, gemm, layout="face", intervals=No
     # Components are operator-port labels, not Green-function spinors.
     # Merge them with their own centroid axis before entering build_G;
     # CT then has different row extents but the same unit spin axis.
-    b_X = b_X.reshape(b_X.shape[0], b_X.shape[1] * b_X.shape[2], 1, b_X.shape[3])
-    b_Y = b_Y.reshape(b_Y.shape[0], b_Y.shape[1] * b_Y.shape[2], 1, b_Y.shape[3])
+    if int(b_X.shape[2]) != 1:
+        b_X = b_X.reshape(b_X.shape[0], b_X.shape[1] * b_X.shape[2], 1, b_X.shape[3])
+    if int(b_Y.shape[2]) != 1:
+        b_Y = b_Y.reshape(b_Y.shape[0], b_Y.shape[1] * b_Y.shape[2], 1, b_Y.shape[3])
     band_range = None if intervals is None else (intervals[:, 0], intervals[:, 1])
 
     def operands(conj):
@@ -397,11 +399,16 @@ def _tangential_panel_tables(meta, header, q_span, *, mesh_xy):
                 n_sym_spatial=int(qt["n_sym_spatial"]))
 
 
+#: Bit 3 in ``parent_mode[p]`` instructing ``lorrax_lg_project`` to skip writing ``wt_out``.
+_LG_SKIP_WT_BIT = 8
+
+
 def _lg_project_csr_tables(stabilizers, qfrac_f64, *, nsp, identity_set,
                            local_x, local_y, wraps, fixed_mask,
                            pad_to: int | None = None,
                            used_ops_override: tuple[int, ...] | None = None,
-                           pad_op_entries: int | None = None):
+                           pad_op_entries: int | None = None,
+                           needs_wt: bool = True):
     """Build host CSR tables for ``ffi.lg_project.lg_project_local`` (traced device operands)."""
     b_real = len(stabilizers)
     b = max(b_real, int(pad_to)) if pad_to is not None else b_real
@@ -470,6 +477,9 @@ def _lg_project_csr_tables(stabilizers, qfrac_f64, *, nsp, identity_set,
 
     for p in range(b_real, b):
         op_offsets[p + 1] = len(op_ids_list)
+
+    if not needs_wt:
+        parent_mode = (parent_mode | np.int32(_LG_SKIP_WT_BIT)).astype(np.int32)
 
     if used_ops_override is not None and len(used_ops_override) > 0:
         used_rows = list(used_ops_override)
@@ -546,6 +556,7 @@ def _make_lg_local_fn(
     nsp: int,
     b_eff: int,
     seg_shapes: tuple,
+    needs_wt: bool = True,
 ):
     """Build the shard-local LG projection body shared by traced and closed realizers."""
     from ffi import lg_project as _lg_ffi
@@ -571,15 +582,19 @@ def _make_lg_local_fn(
     if mode == "identity":
         def _local(*args):
             plus, partner, _s, lo, hi, _cs, clo, chi = _unpack(args[:-1])
-            return _mask_live(plus, lo, hi, clo, chi), _mask_live(partner, lo, hi, clo, chi)
+            w_m = _mask_live(plus, lo, hi, clo, chi)
+            if not needs_wt:
+                return w_m, w_m
+            return w_m, _mask_live(partner, lo, hi, clo, chi)
         return _local
 
     if mode == "ffi_full":
         def _local(plus, partner, lg_tables):
-            return _lg_ffi.lg_project_local(
+            w_out, wt_out = _lg_ffi.lg_project_local(
                 plus, partner,
                 jax.lax.axis_index("x"), jax.lax.axis_index("y"),
                 *lg_tables, partner_transposed=partner_is_untransposed)
+            return (w_out, wt_out) if needs_wt else (w_out, w_out)
         return _local
 
     if mode == "ffi_win":
@@ -616,7 +631,10 @@ def _make_lg_local_fn(
                 lx_pack, ly_pack, w_pack, *tail,
                 partner_transposed=False,
             )
-            return _mask_live(w_out, lo, hi, clo, chi), _mask_live(wt_out, lo, hi, clo, chi)
+            w_m = _mask_live(w_out, lo, hi, clo, chi)
+            if not needs_wt:
+                return w_m, w_m
+            return w_m, _mask_live(wt_out, lo, hi, clo, chi)
         return _local
 
     if mode == "fixed":
@@ -630,8 +648,13 @@ def _make_lg_local_fn(
                 rdtype = jnp.finfo(plus.dtype).dtype
                 avg = jnp.asarray(0.5, rdtype) * (plus + partner)
                 m_a = lg_tables[0]
-                plus, partner = jnp.where(m_a, avg, plus), jnp.where(m_a, avg, partner)
-            return _mask_live(plus, lo, hi, clo, chi), _mask_live(partner, lo, hi, clo, chi)
+                plus = jnp.where(m_a, avg, plus)
+                if needs_wt:
+                    partner = jnp.where(m_a, avg, partner)
+            w_m = _mask_live(plus, lo, hi, clo, chi)
+            if not needs_wt:
+                return w_m, w_m
+            return w_m, _mask_live(partner, lo, hi, clo, chi)
         return _local
 
     # "xla": test reference under ffi.lg_project.xla_reference() (or FFI-less CPU)
@@ -719,7 +742,10 @@ def _make_lg_local_fn(
             w_out, wt_out = totals
             avg = jnp.asarray(0.5, rdtype) * (w_out + wt_out)
             totals = (jnp.where(fm_d, avg, w_out), jnp.where(fm_d, avg, wt_out))
-        return _mask_live(totals[0], lo, hi, clo, chi), _mask_live(totals[1], lo, hi, clo, chi)
+        w_m = _mask_live(totals[0], lo, hi, clo, chi)
+        if not needs_wt:
+            return w_m, w_m
+        return w_m, _mask_live(totals[1], lo, hi, clo, chi)
 
     return _local
 
@@ -738,6 +764,7 @@ def _compiled_traced_lg_kernel(
     b_eff: int,
     seg_shapes: tuple,
     tbl_specs: tuple,
+    needs_wt: bool = True,
 ):
     """Cached ``jax.jit(shard_map(...))`` LG realizer kernel for traced-table execution.
 
@@ -755,7 +782,8 @@ def _compiled_traced_lg_kernel(
     )
     _local = _make_lg_local_fn(
         R_i, S_nu_i, is_window, col_args, mode,
-        partner_is_untransposed, has_fixed, nsp, b_eff, seg_shapes)
+        partner_is_untransposed, has_fixed, nsp, b_eff, seg_shapes,
+        needs_wt=bool(needs_wt))
     return jax.jit(shard_map(
         _local, mesh=mesh_xy, in_specs=(*base_in, tbl_specs),
         out_specs=(spec, spec), check_vma=False))
@@ -770,6 +798,7 @@ def _build_tangential_lg_realizer(
     partner_is_untransposed: bool = False, traced_tables: bool = False,
     pad_to: int | None = None, used_ops_override: tuple[int, ...] | None = None,
     pad_op_entries: int | None = None, force_csr: bool = False,
+    needs_wt: bool = True,
 ):
     """Unified little-group + fixed-q TRS realizer for full panels, 1D row windows, and 2D slabs.
 
@@ -814,14 +843,17 @@ def _build_tangential_lg_realizer(
         else ((spec, spec, P(), P(), P(), P(), P(), P()) if col_args else (spec, spec, P(), P(), P()))
     )
 
+    needs_wt_b = bool(needs_wt)
+
     def _wrap(mode, tbl_host, tbl_specs, *, is_id: bool = False, raw_partner: bool = False,
               uses_ffi: bool = False, nsp: int = 0, seg_shapes: tuple = ()):
         has_fixed_k = False if mode in ("identity", "ffi_full", "ffi_win") else has_fixed
         if traced_tables:
             kfn = _compiled_traced_lg_kernel(
                 mesh_xy, R_i, S_nu_i, is_window, col_args, mode,
-                raw_partner, has_fixed_k, nsp, b_eff, seg_shapes, tbl_specs)
-            kkey = (mode, R_i, S_nu_i, is_window, col_args, raw_partner, has_fixed_k, nsp, b_eff, seg_shapes, tbl_specs)
+                raw_partner, has_fixed_k, nsp, b_eff, seg_shapes, tbl_specs,
+                needs_wt=needs_wt_b)
+            kkey = (mode, R_i, S_nu_i, is_window, col_args, raw_partner, has_fixed_k, nsp, b_eff, seg_shapes, tbl_specs, needs_wt_b)
 
             def _bound(*args):
                 return kfn(*args)
@@ -837,13 +869,14 @@ def _build_tangential_lg_realizer(
             return _bound
 
         ckey = (mesh_xy, m, R_i, S_nu_i, is_window, col_args, mode, raw_partner,
-                has_fixed_k, nsp, b_eff, seg_shapes, tbl_specs, _static_key(tbl_host))
+                has_fixed_k, nsp, b_eff, seg_shapes, tbl_specs, needs_wt_b, _static_key(tbl_host))
         cached = _CLOSED_LG_REALIZER_CACHE.get(ckey)
         if cached is not None:
             return cached
         local_fn = _make_lg_local_fn(
             R_i, S_nu_i, is_window, col_args, mode,
-            raw_partner, has_fixed_k, nsp, b_eff, seg_shapes)
+            raw_partner, has_fixed_k, nsp, b_eff, seg_shapes,
+            needs_wt=needs_wt_b)
 
         def _closed(*args):
             x_idx, y_idx = jax.lax.axis_index("x"), jax.lax.axis_index("y")
@@ -873,13 +906,13 @@ def _build_tangential_lg_realizer(
         if not is_window:
             if traced_tables:
                 def realize_pair(plus, transposed, _lg_tables=()):
-                    return plus, transposed
+                    return (plus, transposed) if needs_wt_b else (plus, plus)
                 realize_pair.lg_tables_host = ()
                 realize_pair.lg_tables_specs = ()
-                realize_pair._kernel_key = ("identity_full",)
+                realize_pair._kernel_key = ("identity_full", needs_wt_b)
             else:
                 def realize_pair(plus, transposed):
-                    return plus, transposed
+                    return (plus, transposed) if needs_wt_b else (plus, plus)
             realize_pair.is_identity = True
             realize_pair.accepts_raw_partner = False
             realize_pair.uses_ffi = False
@@ -938,7 +971,8 @@ def _build_tangential_lg_realizer(
             local_x=local_x_np, local_y=local_y_np, wraps=wraps_raw,
             fixed_mask=fixed_mask if has_fixed else None,
             pad_to=b_eff, used_ops_override=used_ops_override,
-            pad_op_entries=pad_op_entries)
+            pad_op_entries=pad_op_entries,
+            needs_wt=needs_wt_b)
         if not is_window:
             csr_specs = (P(),) * len(csr)
             return _wrap(
@@ -1065,7 +1099,8 @@ def _tangential_lg_cuts(meta, header, q_span, *, mesh_xy, tables=None, axis="x")
 
 
 @lru_cache(maxsize=32)
-def _slice_tangential_col_factor_program(mesh_xy, S_cols: int, spec, axis: int):
+def _slice_tangential_col_factor_program(mesh_xy, S_cols: int, spec, axis: int,
+                                         axis_y_layout: bool = False):
     """Cached rank-local Y-axis slicer for outer ``c``-slab tangential column factors ``b_Y``."""
     from jax import shard_map
     sc = int(S_cols)
@@ -1074,12 +1109,16 @@ def _slice_tangential_col_factor_program(mesh_xy, S_cols: int, spec, axis: int):
     def _local_slice_col_factor(a, c0):
         return jax.lax.dynamic_slice_in_dim(a, c0, sc, axis=ax)
 
+    out_sh = (
+        _axis_y_factor_format(mesh_xy, spec, chunked=(ax == 2))
+        if axis_y_layout else NamedSharding(mesh_xy, spec)
+    )
     return jax.jit(
         shard_map(
             _local_slice_col_factor, mesh=mesh_xy,
             in_specs=(spec, P()), out_specs=spec, check_vma=False,
         ),
-        out_shardings=NamedSharding(mesh_xy, spec),
+        out_shardings=out_sh,
     )
 
 
@@ -1134,7 +1173,9 @@ def synthesize_tangential_slab(
         if (rs is not None and int(S_mu) < int(b_X.shape[1]) // px) else b_X
     )
     b_y_win = (
-        _slice_tangential_col_factor_program(mesh_xy, int(S_nu), b_y_spec, 1)(b_Y, cs)
+        _slice_tangential_col_factor_program(
+            mesh_xy, int(S_nu), b_y_spec, 1, axis_y_layout=(layout == "axis")
+        )(b_Y, cs)
         if (cs is not None and S_nu is not None and int(S_nu) < int(b_Y.shape[1]) // py) else b_Y
     )
     weights = one(weights_fn(poles2, intervals, E_ref_B, t_node))
@@ -1383,6 +1424,44 @@ def _face_factor_format(mesh_xy, spec):
     )
 
 
+def _axis_y_factor_format(mesh_xy, spec, *, chunked: bool = False):
+    """Exact ``Format`` storing axis-layout ``b_Y`` pre-transposed for zero-copy ``active_gemm``.
+
+    Logical shape stays ``[q, mu, 1, K]`` (or ``[n_chunks, q, mu, 1, width]`` when
+    ``chunked=True``) while physical layout is ``(0, 3, 2, 1)`` (or ``(0, 1, 4, 3, 2)``),
+    making ``jnp.transpose(b_Y, (0, 3, 2, 1))`` in :func:`_tangential_contract` a
+    zero-byte bitcast directly into ``lorrax_active_gemm``'s row-major ``[q, K, mu]`` B input.
+    """
+    from jax.experimental.layout import Format, Layout
+    if chunked:
+        full_spec = P(None, *spec) if len(spec) == 4 else spec
+        dl = _default_layout(5)
+        m2m = (0, 1, 4, 3, 2)
+    else:
+        full_spec = spec
+        dl = _default_layout(4)
+        m2m = (0, 3, 2, 1)
+    return Format(
+        Layout(
+            major_to_minor=m2m,
+            tiling=dl.tiling,
+            sub_byte_element_size_in_bits=dl.sub_byte_element_size_in_bits,
+        ),
+        NamedSharding(mesh_xy, full_spec),
+    )
+
+
+@lru_cache(maxsize=None)
+def _axis_y_placer(mesh_xy, spec):
+    """Place an axis-layout right factor ``b_Y`` in pre-transposed ``(0, 3, 2, 1)`` format."""
+    target = _axis_y_factor_format(mesh_xy, spec, chunked=False)
+
+    def _place_axis_y(a):
+        return a
+
+    return jax.jit(_place_axis_y, out_shardings=target)
+
+
 def _window_compiled_key(run, arguments):
     """Cache key identical to ``DeviceOmegaAccumulator.run_window``."""
     return (
@@ -1447,11 +1526,15 @@ def _drain_and_compile_windows(target, entries, *, antihermitian, overlap):
 
 
 @lru_cache(maxsize=64)
-def _pad_panel_axis0(mesh_xy, spec, target_len: int, fill_value: float):
+def _pad_panel_axis0(mesh_xy, spec, target_len: int, fill_value: float,
+                     axis_y_layout: bool = False):
     """Pad axis 0 of a panel factor/pole array to ``target_len`` with ``fill_value``."""
     t_len = int(target_len)
     f_val = float(fill_value)
-    out_sh = NamedSharding(mesh_xy, spec)
+    out_sh = (
+        _axis_y_factor_format(mesh_xy, spec, chunked=False)
+        if axis_y_layout else NamedSharding(mesh_xy, spec)
+    )
 
     def _pad(a):
         pad = t_len - int(a.shape[0])
@@ -1547,6 +1630,16 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             px_m == py_m
             and lg_ffi_ok
         )
+        _active_spaces = ("cond", "val") if ordered else ("cond",)
+        _lg_ffi_supports_skip_wt = (
+            getattr(_lg_ffi.lg_project_local, "__module__", "") == "ffi.lg_project"
+            or bool(getattr(_lg_ffi.lg_project_local, "_supports_skip_wt", False))
+        )
+        needs_wt = (
+            (weights_fn is not _tangential_weights)
+            or (not _lg_ffi_supports_skip_wt)
+            or any(branch_reads(sp)[1] for sp in _active_spaces)
+        )
         def _make_panel_program(pad_count, realize_pair, raw_p, orientation="pair"):
             from distrib_la import gemm_plan
             # As G's plan: pole columns outside a window's interval are
@@ -1609,7 +1702,8 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 pad_to=pad_count if multi_panel else None,
                 used_ops_override=all_used_ops,
                 pad_op_entries=max_op_entries,
-                force_csr=use_uniform_csr)
+                force_csr=use_uniform_csr,
+                needs_wt=needs_wt)
             identity = bool(realize_pair.is_identity)
             raw_p = bool(getattr(realize_pair, "accepts_raw_partner", False))
             kind = ("synthesis" if weights_fn is _tangential_weights
@@ -1666,6 +1760,10 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                         if pair is None and (lo, hi) == (0, nq) and pad_count == count:
                             # The one all-parent panel IS the parent pair.
                             pair = part
+                        elif not needs_wt:
+                            base0 = _zeros(mesh_xy, (nq, m, m))() if pair is None else pair[0]
+                            w0 = base0.at[lo:hi].add(part[0][:count] if pad_count > count else part[0])
+                            pair = (w0, w0)
                         else:
                             base = (_zeros(mesh_xy, (nq, m, m))(),) * 2 if pair is None else pair
                             pair = tuple(
@@ -1686,31 +1784,55 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                         chunk_active, size=n_chunks, fill_value=0,
                     )[0].astype(jnp.int32)
 
-                    def _chunk_step(state, factors=factors, poles2=poles2, sel_all=sel_all,
-                                    active_order=active_order, lo=lo, hi=hi, count=count,
-                                    pad_count=pad_count, kernel=kernel, lg_t=lg_t):
-                        idx, acc = state
-                        j = jax.lax.dynamic_index_in_dim(active_order, idx, 0, keepdims=False)
-                        selected = jax.lax.dynamic_index_in_dim(sel_all, j, 0, keepdims=False)
-                        # Chunk j is read from the counter once, behind a barrier
-                        # (the R82 remat hazard, as the window runner's node reads).
-                        faces, poles_j, sel_j = jax.lax.optimization_barrier((
-                            tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
-                                  for f in factors),
-                            jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False),
-                            selected))
-                        part = kernel(faces, poles_j, sel_j, e_ref, t_node, lg_t)
-                        new_acc = tuple(
-                            a.at[lo:hi].add(v[:count] if pad_count > count else v)
-                            for a, v in zip(acc, part))
-                        return idx + jnp.int32(1), new_acc
+                    if not needs_wt:
+                        def _chunk_step_single(state, factors=factors, poles2=poles2, sel_all=sel_all,
+                                               active_order=active_order, lo=lo, hi=hi, count=count,
+                                               pad_count=pad_count, kernel=kernel, lg_t=lg_t):
+                            idx, acc_w = state
+                            j = jax.lax.dynamic_index_in_dim(active_order, idx, 0, keepdims=False)
+                            selected = jax.lax.dynamic_index_in_dim(sel_all, j, 0, keepdims=False)
+                            faces, poles_j, sel_j = jax.lax.optimization_barrier((
+                                tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
+                                      for f in factors),
+                                jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False),
+                                selected))
+                            part = kernel(faces, poles_j, sel_j, e_ref, t_node, lg_t)
+                            v = part[0][:count] if pad_count > count else part[0]
+                            return idx + jnp.int32(1), acc_w.at[lo:hi].add(v)
 
-                    _, pair = jax.lax.while_loop(
-                        lambda st: st[0] < n_active,
-                        _chunk_step,
-                        (jnp.zeros((), jnp.int32),
-                         (_zeros(mesh_xy, (nq, m, m))(),) * 2 if pair is None else pair),
-                    )
+                        _, w_acc = jax.lax.while_loop(
+                            lambda st: st[0] < n_active,
+                            _chunk_step_single,
+                            (jnp.zeros((), jnp.int32),
+                             _zeros(mesh_xy, (nq, m, m))() if pair is None else pair[0]),
+                        )
+                        pair = (w_acc, w_acc)
+                    else:
+                        def _chunk_step(state, factors=factors, poles2=poles2, sel_all=sel_all,
+                                        active_order=active_order, lo=lo, hi=hi, count=count,
+                                        pad_count=pad_count, kernel=kernel, lg_t=lg_t):
+                            idx, acc = state
+                            j = jax.lax.dynamic_index_in_dim(active_order, idx, 0, keepdims=False)
+                            selected = jax.lax.dynamic_index_in_dim(sel_all, j, 0, keepdims=False)
+                            # Chunk j is read from the counter once, behind a barrier
+                            # (the R82 remat hazard, as the window runner's node reads).
+                            faces, poles_j, sel_j = jax.lax.optimization_barrier((
+                                tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
+                                      for f in factors),
+                                jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False),
+                                selected))
+                            part = kernel(faces, poles_j, sel_j, e_ref, t_node, lg_t)
+                            new_acc = tuple(
+                                a.at[lo:hi].add(v[:count] if pad_count > count else v)
+                                for a, v in zip(acc, part))
+                            return idx + jnp.int32(1), new_acc
+
+                        _, pair = jax.lax.while_loop(
+                            lambda st: st[0] < n_active,
+                            _chunk_step,
+                            (jnp.zeros((), jnp.int32),
+                             (_zeros(mesh_xy, (nq, m, m))(),) * 2 if pair is None else pair),
+                        )
                 return (*pair, load)
             return w_kernel
         # Build only the orientation plans actually needed by this store's branches.
@@ -1741,7 +1863,8 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             if (weights_fn is _tangential_weights and kmax > 0)
             else None
         )
-        key = ("scalar-parent", mesh_xy, layout, nq, m, width, n_chunks, ordered, q_wedge.wedge_key(),
+        key = ("scalar-parent", mesh_xy, layout, nq, m, width, n_chunks, ordered, bool(needs_wt),
+               q_wedge.wedge_key(),
                tuple((p["span"], p["count"], p["pad_count"], p["static"]) for p in panels))
         if weights_fn is not _tangential_weights:
             key += (weights_fn.__name__,)
@@ -1763,12 +1886,19 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                     cnt_p = int(panel["pad_count"])
                     fx_p = tuple(
                         S((*lead, cnt_p, m, 1, width), jnp.complex128,
-                          sharding=(_face_factor_format(mesh_xy, spec)
-                                    if layout == "face" and not chunked
-                                    else _default_format(
-                                        4 + len(lead),
-                                        NamedSharding(mesh_xy, P(None, *spec) if chunked else spec))))
-                        for spec in factor_specs)
+                          sharding=(
+                              _face_factor_format(mesh_xy, spec)
+                              if layout == "face" and not chunked
+                              else (
+                                  _axis_y_factor_format(mesh_xy, spec, chunked=chunked)
+                                  if layout == "axis" and f_idx == 1
+                                  else _default_format(
+                                      4 + len(lead),
+                                      NamedSharding(mesh_xy, P(None, *spec) if chunked else spec),
+                                  )
+                              )
+                          ))
+                        for f_idx, spec in enumerate(factor_specs))
                     abs_pf.append(fx_p)
                     abs_pp.append(S((*lead, cnt_p, width), jnp.float64,
                                     sharding=_default_format(2 + len(lead), rep_sh)))
@@ -1861,21 +1991,39 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                     del y_raw
                     fx = (fx_x, fx_y)
                 else:
+                    is_axis_y = (layout == "axis")
                     x_p = _placer(mesh_xy, factor_specs[0])(x_raw)
                     if x_p is not x_raw:
                         _coll_st.release_host_spill(x_raw)
                     del x_raw
-                    y_p = _placer(mesh_xy, factor_specs[1])(y_raw)
+                    y_placer = (
+                        _axis_y_placer(mesh_xy, factor_specs[1])
+                        if (is_axis_y and not needs_pad and not chunked)
+                        else _placer(mesh_xy, factor_specs[1])
+                    )
+                    y_p = y_placer(y_raw)
                     if y_p is not y_raw:
                         _coll_st.release_host_spill(y_raw)
                     del y_raw
                     if needs_pad:
                         x_p = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[0], width_p, 0.0)(x_p), x_p)
-                        y_p = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[1], width_p, 0.0)(y_p), y_p)
+                        y_p = _swap_rel(
+                            _pad_panel_axis0(
+                                mesh_xy, factor_specs[1], width_p, 0.0,
+                                axis_y_layout=(is_axis_y and not chunked),
+                            )(y_p),
+                            y_p,
+                        )
                         pp = _swap_rel(_pad_panel_axis0(mesh_xy, P(), width_p, 1.0)(pp), pp)
                     if chunked:
                         x_p = _swap_rel(_chunk_major(mesh_xy, factor_specs[0], n_chunks, width)(x_p), x_p)
-                        y_p = _swap_rel(_chunk_major(mesh_xy, factor_specs[1], n_chunks, width)(y_p), y_p)
+                        y_p = _swap_rel(
+                            _chunk_major(
+                                mesh_xy, factor_specs[1], n_chunks, width,
+                                axis_y_layout=is_axis_y,
+                            )(y_p),
+                            y_p,
+                        )
                         pp = _swap_rel(_chunk_major(mesh_xy, P(), n_chunks, width)(pp), pp)
                     fx = (x_p, y_p)
                 panel_factors.append(tuple(fx))
@@ -2028,7 +2176,7 @@ def tangential_static_wc(handle, meta, *, mesh_xy, rows, layout="face"):
 
 
 @lru_cache(maxsize=None)
-def _chunk_major(mesh_xy, spec, n_chunks, width):
+def _chunk_major(mesh_xy, spec, n_chunks, width, axis_y_layout: bool = False):
     """``[..., K] -> [n_chunks, ..., width]`` so a chunk is a local leading-axis index.
 
     Pads the pole columns to ``n_chunks*width`` (zero factors, unit poles:
@@ -2041,7 +2189,11 @@ def _chunk_major(mesh_xy, spec, n_chunks, width):
                         constant_values=1.0 if a.dtype == jnp.float64 else 0.0)
         a = a[..., :n_chunks*width].reshape(*a.shape[:-1], n_chunks, width)
         return jnp.moveaxis(a, -2, 0)
-    return jax.jit(split, out_shardings=NamedSharding(mesh_xy, P(None, *spec)))
+    out_sh = (
+        _axis_y_factor_format(mesh_xy, spec, chunked=True)
+        if axis_y_layout else NamedSharding(mesh_xy, P(None, *spec))
+    )
+    return jax.jit(split, out_shardings=out_sh)
 
 
 def _w_extents(meta, extents):

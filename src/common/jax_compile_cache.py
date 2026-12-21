@@ -81,13 +81,32 @@ _CACHE_SUFFIX = "-cache"
 # a real compile reads the other ranks' records before XLA starts, so a
 # rank-divergent module is refused before it can wait in a collective.
 _COMPILE_KV_NS = "lorrax/compile_agreement/v2"
-# Default 0: wait for the other ranks' records without bound, naming a missing
-# rank every 60 s.  A late rank is skew, not disagreement: ranks reach the
-# same compile request minutes apart (Si MPA P4, 122 s; the Sigma rule planner
-# fits its windows round-robin across ranks), and a finite deadline turned
-# that skew into a refusal and a hang in a collective H5Fclose.  Tests and
-# bisect probes set their own short deadline.
-_COMPILE_AGREEMENT_TIMEOUT_DEFAULT_S = 0.0
+# Bounded default (600 s) so a peer that crashes inside native C++/HIP without
+# srun --kill-on-bad-exit=1 cannot wedge remaining ranks until job walltime.
+# Override via LORRAX_COMPILE_AGREEMENT_TIMEOUT_S (0 = unbounded wait with
+# 60 s missing-rank heartbeats; positive float = deadline in seconds).
+_COMPILE_AGREEMENT_TIMEOUT_ENV = "LORRAX_COMPILE_AGREEMENT_TIMEOUT_S"
+_COMPILE_AGREEMENT_TIMEOUT_DEFAULT_S = 600.0
+
+
+def _resolve_compile_agreement_timeout_s() -> float:
+    """Resolve the compile-agreement KV wait deadline in seconds (0 = unbounded)."""
+    raw = os.environ.get(_COMPILE_AGREEMENT_TIMEOUT_ENV)
+    if raw is None or not raw.strip():
+        return float(_COMPILE_AGREEMENT_TIMEOUT_DEFAULT_S)
+    try:
+        val = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"{_COMPILE_AGREEMENT_TIMEOUT_ENV}={raw!r} must be a non-negative "
+            "number of seconds (0 = unbounded wait)."
+        ) from exc
+    if not (val >= 0.0) or val == float("inf"):
+        raise ValueError(
+            f"{_COMPILE_AGREEMENT_TIMEOUT_ENV}={raw!r} must be a finite "
+            "non-negative number of seconds (0 = unbounded wait)."
+        )
+    return float(val)
 
 
 def _deadline_text(timeout_s: float) -> str:
@@ -119,6 +138,10 @@ class _CacheState:
         self.node_local = False
         self.node_has_writer = False
         self.node_writer_rank = -1
+        self.node0_ranks: tuple[int, ...] = (0,)
+        self.sharded_ahead_writers = False
+        self.sharded_writes = 0
+        self._sharded_writes_mark = 0
         self.probes = 0        # persistent-cache lookups JAX asked for
         self.hits = 0          # lookups served from disk
         self.compiles = 0      # actual XLA compiles (backend_compile_and_load)
@@ -652,14 +675,17 @@ def _install_observation_patch() -> None:
             )
             if use_kv_shared_dedup:
                 ready_key = f"lorrax/compile_cache/written/v1/{req.occurrence}"
-                if s.is_cache_writer:
+                owner_rank = _shared_kv_writer_rank(req, s)
+                if s.proc_idx == owner_rank:
                     req.kv_ready_key = ready_key
+                    if owner_rank != 0:
+                        req.is_sharded_writer = True
                     if not req.published:
                         _publish_compile_record(
                             req.module_name,
                             f"ck:{cache_key}",
                             req.occurrence,
-                            extra={"writing": 1},
+                            extra={"writing": 1, "writer_rank": owner_rank},
                         )
                         req.published = True
                 else:
@@ -668,7 +694,7 @@ def _install_observation_patch() -> None:
                             req.module_name, f"ck:{cache_key}", req.occurrence)
                         req.published = True
                     matched, writer_rec = _await_writer_agreement_record(
-                        req, str(cache_key), writer_rank=0)
+                        req, str(cache_key), writer_rank=owner_rank)
                     if matched:
                         if writer_rec is not None and writer_rec.get("writing"):
                             try:
@@ -677,7 +703,7 @@ def _install_observation_patch() -> None:
                                     s._compile_client,
                                     ready_key,
                                     _timeout_ms(s.compile_agreement_timeout_s),
-                                    what=f"rank 0 cache write for {req.module_name}",
+                                    what=f"rank {owner_rank} cache write for {req.module_name}",
                                 )
                             except Exception:              # noqa: BLE001
                                 ready = b"ERR"
@@ -801,7 +827,12 @@ def _install_node_local_cache_writer_patch() -> None:
     @functools.wraps(orig_write)
     def _node_local_cache_write(cache_key, compile_time_secs, module_name,
                                 backend, executable, *extra, **kwargs):
-        if _STATE.proc_idx == 0 or not _STATE.is_cache_writer:
+        req = getattr(_STATE._compile_local, "current", None)
+        can_write = (
+            _STATE.is_cache_writer
+            or bool(getattr(req, "is_sharded_writer", False))
+        )
+        if _STATE.proc_idx == 0 or not can_write:
             return orig_write(cache_key, compile_time_secs, module_name,
                               backend, executable, *extra, **kwargs)
         # JAX 0.9.1 passes ``host_callbacks`` as a 6th parameter and skips caching when non-empty.
@@ -916,6 +947,7 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
     locally from that one table, and rank 0 removes its probe file in ``finally:``.
     """
     if n_proc <= 1 or client is None or _is_single_node_job(n_proc):
+        _STATE.node0_ranks = tuple(range(max(1, int(n_proc))))
         return (proc_idx == 0), False, 0
     from ffi.common.broadcast import (
         collect_rank_records, publish_rank_record, wait_for_key,
@@ -987,18 +1019,23 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
             is_writer = (proc_idx == 0)
             r0_host = next((item["h"] for item in parsed if int(item["r"]) == 0), "")
             node_writer_rank = 0 if host == r0_host else -1
+            node0 = sorted(int(item["r"]) for item in parsed if item["h"] == r0_host)
+            _STATE.node0_ranks = tuple(node0) if node0 else (0,)
         elif sees_rank0:
             is_writer = (proc_idx == 0)
             node_writer_rank = 0
+            _STATE.node0_ranks = (0,)
         else:
             same_dir = [int(item["r"]) for item in parsed if not item["s"] and item["d"] == dir_id]
             node_writer_rank = min(same_dir) if same_dir else int(proc_idx)
             is_writer = (int(proc_idx) == node_writer_rank)
+            _STATE.node0_ranks = (0,)
         return is_writer, node_local, node_writer_rank
     except Exception as exc:                               # noqa: BLE001
         if proc_idx == 0:
             _say(f"cache-scope probe failed ({type(exc).__name__}: {exc}); "
                  f"falling back to process-0-only writes.")
+        _STATE.node0_ranks = (0,)
         return (proc_idx == 0), False, (0 if proc_idx == 0 else -1)
     finally:
         if proc_idx == 0 and probe_file is not None:
@@ -1165,9 +1202,11 @@ class _CompileRequest:
     __slots__ = (
         "module", "module_name", "occurrence", "cache_key",
         "published", "writer_lock_fh", "kv_ready_key",
+        "is_ahead", "is_sharded_writer",
     )
 
-    def __init__(self, module, module_name: str, occurrence: int) -> None:
+    def __init__(self, module, module_name: str, occurrence: int,
+                 *, is_ahead: bool = False) -> None:
         self.module = module
         self.module_name = module_name
         self.occurrence = occurrence
@@ -1175,6 +1214,29 @@ class _CompileRequest:
         self.published = False
         self.writer_lock_fh = None
         self.kv_ready_key: str | None = None
+        self.is_ahead = bool(is_ahead)
+        self.is_sharded_writer = False
+
+
+def _shared_kv_writer_rank(req, state=None) -> int:
+    """Deterministic cache-writer owner for a shared-FS KV dedup miss.
+
+    Synchronous live compiles always route to rank 0. ``compile_ahead`` batches
+    submitted in uniform program order across ranks shard ownership round-robin
+    across Node 0's local ranks (``node0_ranks[occurrence % len(node0_ranks)]``)
+    when both atomic ``LRUCache.put`` and multi-rank ``_cache_write`` patches
+    are active, preventing duplicate compiles while harnessing all Node-0 cores.
+    """
+    s = _STATE if state is None else state
+    if (
+        req is not None
+        and getattr(req, "is_ahead", False)
+        and getattr(s, "sharded_ahead_writers", False)
+        and len(getattr(s, "node0_ranks", ())) > 1
+    ):
+        ranks = s.node0_ranks
+        return int(ranks[int(req.occurrence) % len(ranks)])
+    return 0
 
 
 def _compile_module_identity(module) -> tuple[str, str, float]:
@@ -1425,7 +1487,7 @@ def _configure_compile_agreement() -> None:
                  "coordination client is not initialized.")
         return
 
-    timeout_s = _COMPILE_AGREEMENT_TIMEOUT_DEFAULT_S
+    timeout_s = _resolve_compile_agreement_timeout_s()
     s._compile_client = client
     s.compile_agreement_timeout_s = timeout_s
     s.compile_agreement_enabled = True
@@ -1679,7 +1741,7 @@ def _install_compile_counter() -> None:
                 # the ahead call on every rank, never a new one, so the count
                 # does not depend on which thread won.
                 occurrence = ahead.slot
-        req = _CompileRequest(module, module_name, occurrence)
+        req = _CompileRequest(module, module_name, occurrence, is_ahead=(ahead is not None))
         local = s._compile_local
         local.current = req
         succeeded = False
@@ -1734,6 +1796,8 @@ def _install_compile_counter() -> None:
             with _STATE._compile_event_lock:
                 _STATE.compiles += 1
                 _STATE.compile_secs += dt
+                if req is not None and getattr(req, "is_sharded_writer", False):
+                    _STATE.sharded_writes += 1
                 if threading.current_thread() is threading.main_thread():
                     _STATE.fg_compile_secs += dt
                 entry = _STATE.window_miss_modules.get(mod_name)
@@ -1755,9 +1819,10 @@ def _install_compile_counter() -> None:
 COMPILE_THREADS_MAX = 4
 
 #: Helper threads when this process is the sole shared-FS cache writer at P > 1
-#: with KV compile-agreement dedup active (peer ranks sleep on KV ``ready_key``
-#: instead of compiling concurrently, so host RSS stays bounded).
-COMPILE_THREADS_SOLE_WRITER_MAX = 8
+#: with KV compile-agreement dedup active. Capped at 4 (and ``cores - 1``) so
+#: helper threads plus the main thread never oversubscribe LLVM on 7-core
+#: Frontier ranks (``min(4, max(1, cores - 1))``).
+COMPILE_THREADS_SOLE_WRITER_MAX = 4
 
 _LOCAL_RANK_ENV_VARS = (
     "SLURM_NTASKS_PER_NODE",
@@ -1800,12 +1865,35 @@ def _local_ranks_for_compile_pool(cores: int) -> int:
     return max(1, min(n_proc, max(1, int(cores))))
 
 
-def _compile_pool_workers() -> int:
-    """Bounded per-process helper thread count ``max(1, min(COMPILE_THREADS_MAX, cores // local_ranks))``.
+def _affinity_is_unbound_for_local_ranks(local_ranks: int) -> bool:
+    """True when ``sched_getaffinity(0)`` overlaps across sibling local ranks.
 
-    When shared-FS KV compile dedup is active at ``P > 1`` and this process is
-    the sole cache writer (peers sleep on KV ``ready_key``), allows up to
-    ``min(COMPILE_THREADS_SOLE_WRITER_MAX, cores)`` threads.
+    Under Slurm per-rank CPU binding (e.g. Frontier ``-c 7`` on a 64-core /
+    128-HT node), ``_physical_cores_in_affinity()`` is already per-rank (7), so
+    dividing again by ``local_ranks`` (8) would collapse to ``7 // 8 == 0 -> 1``.
+    Divide only when ``len(sched_getaffinity(0)) * local_ranks > os.cpu_count()``,
+    mirroring ``minimax.uniform_rule.physical_blas_threads``.
+    """
+    if int(local_ranks) <= 1:
+        return False
+    try:
+        log_aff = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return True
+    node_log = max(log_aff, int(os.cpu_count() or 1))
+    return (log_aff * int(local_ranks)) > node_log
+
+
+def _compile_pool_workers() -> int:
+    """Bounded per-process helper thread count for :func:`compile_ahead`.
+
+    * On an unbound node-wide affinity mask, divides physical cores by
+      ``local_ranks`` before capping at ``COMPILE_THREADS_MAX`` (4).
+    * On a Slurm per-rank-bound mask (e.g. Frontier ``-c 7``), uses the rank's
+      dedicated cores directly without double-dividing by ``local_ranks``.
+    * For a shared-FS KV sole writer at ``P > 1``, caps at
+      ``min(COMPILE_THREADS_SOLE_WRITER_MAX, max(1, cores - 1))`` so helpers
+      plus the main thread never thrash LLVM across pinned cores.
     """
     try:
         from runtime import _physical_cores_in_affinity
@@ -1824,9 +1912,13 @@ def _compile_pool_workers() -> int:
         and s.compile_agreement_enabled
         and s._compile_client is not None
     ):
-        return max(1, min(int(COMPILE_THREADS_SOLE_WRITER_MAX), int(cores)))
+        return max(1, min(int(COMPILE_THREADS_SOLE_WRITER_MAX), max(1, int(cores) - 1)))
     local_ranks = _local_ranks_for_compile_pool(cores)
-    return max(1, min(int(COMPILE_THREADS_MAX), int(cores) // int(local_ranks)))
+    if _affinity_is_unbound_for_local_ranks(local_ranks):
+        per_rank_cores = max(1, int(cores) // int(local_ranks))
+    else:
+        per_rank_cores = int(cores)
+    return max(1, min(int(COMPILE_THREADS_MAX), per_rank_cores))
 
 
 def _pool() -> ThreadPoolExecutor:
@@ -2044,6 +2136,7 @@ def compile_threads() -> int:
 
 def _check_cross_rank_hit_divergence(
     label: str, delta_compiles: int, delta_hits: int, emit=None,
+    *, delta_sharded_writes: int = 0,
 ) -> dict | None:
     """Detect and announce cross-rank/cross-node cache hit divergence (best-effort)."""
     s = _STATE
@@ -2057,6 +2150,7 @@ def _check_cross_rank_hit_divergence(
         "compiles": int(delta_compiles),
         "hits": int(delta_hits),
         "writer": int(bool(s.is_cache_writer)),
+        "sharded_writes": int(delta_sharded_writes),
     }, sort_keys=True).encode("utf-8")
     try:
         publish_rank_record(s._compile_client, prefix, s.proc_idx, s.n_proc, payload)
@@ -2073,13 +2167,17 @@ def _check_cross_rank_hit_divergence(
     totals = [h + c for h, c in zip(hits_list, comp_list)]
     request_divergence = len(set(totals)) > 1
     writer_hits = [int(r["hits"]) for r in recs if r.get("writer")]
-    follower_hits = [int(r["hits"]) for r in recs if not r.get("writer")]
+    follower_eff_hits = [
+        int(r["hits"]) + int(r.get("sharded_writes", 0))
+        for r in recs if not r.get("writer")
+    ]
     # Cross-node writer skew (different nodes' cache writers saw different hit counts)
     # or broken peer cache visibility (followers missed what a writer hit).  Do NOT
-    # warn when intra-node followers legitimately hit entries their local writer just wrote.
+    # warn when intra-node followers legitimately hit entries their local writer just wrote,
+    # or when a Node-0 rank compiled an entry as the elected sharded ahead writer.
     writer_skew = len(set(writer_hits)) > 1
     follower_underhit = bool(
-        writer_hits and follower_hits and min(follower_hits) < max(writer_hits)
+        writer_hits and follower_eff_hits and min(follower_eff_hits) < max(writer_hits)
     )
     if not (request_divergence or writer_skew or follower_underhit):
         return None
@@ -2118,10 +2216,13 @@ def compile_receipt(label: str, emit=None) -> str:
         cur_compiles = s.compiles
         cur_secs = s.compile_secs
         cur_hits = s.hits
+        cur_sharded = s.sharded_writes
+        delta_sharded = cur_sharded - s._sharded_writes_mark
         demotions = sorted(s.demotions)
         miss_mods = {k: (v[0], v[1]) for k, v in s.window_miss_modules.items()}
         s.window_miss_modules.clear()
         s.receipt_mark = (cur_compiles, cur_secs, cur_hits)
+        s._sharded_writes_mark = cur_sharded
     delta_compiles = cur_compiles - compiles
     delta_hits = cur_hits - hits
     line = (f"{label} compile: real {delta_compiles} ({cur_secs - secs:.1f} s), "
@@ -2137,7 +2238,10 @@ def compile_receipt(label: str, emit=None) -> str:
             detail = ", ".join(f"{name}({cnt}, {sec:.2f}s)" for name, (cnt, sec) in top5)
             kind = "warm-miss" if delta_hits > 0 else "cold-compile"
             (emit or _say)(f"{label} {kind} top-{len(top5)}: {detail}")
-    _check_cross_rank_hit_divergence(label, delta_compiles, delta_hits, emit=emit)
+    _check_cross_rank_hit_divergence(
+        label, delta_compiles, delta_hits, emit=emit,
+        delta_sharded_writes=delta_sharded,
+    )
     return line
 
 
@@ -2183,10 +2287,16 @@ def compile_cache_stats() -> dict:
             "read_secs": s.read_secs, "namespace": s.namespace,
             "is_cache_writer": s.is_cache_writer,
             "node_local_cache": s.node_local,
+            "node0_ranks": list(s.node0_ranks),
+            "sharded_ahead_writers": bool(s.sharded_ahead_writers),
+            "sharded_writes": int(s.sharded_writes),
             "write_scope": (
                 "node-local; one elected writer per node-local cache directory"
-                if s.node_local else
-                "process-local; JAX writes on process 0 only"
+                if s.node_local else (
+                    f"shared; round-robin compile_ahead across {len(s.node0_ranks)} Node-0 ranks"
+                    if s.sharded_ahead_writers else
+                    "process-local; JAX writes on process 0 only"
+                )
             ),
             "hit_divergence_events": list(s.hit_divergence_events),
             "publish_errors": list(s.publish_errors),
@@ -2642,8 +2752,34 @@ def ensure_jax_compile_cache() -> None:
     _STATE.node_local = node_local
     _STATE.node_writer_rank = node_writer_rank
     _STATE.node_has_writer = (node_writer_rank >= 0)
-    if node_local and is_writer and proc_idx != 0:
+    _STATE.sharded_ahead_writers = False
+    need_writer_patch = (
+        (node_local and is_writer and proc_idx != 0)
+        or (
+            not node_local
+            and n_proc > 1
+            and len(_STATE.node0_ranks) > 1
+            and _STATE.compile_agreement_enabled
+            and _STATE._compile_client is not None
+        )
+    )
+    if need_writer_patch:
         _install_node_local_cache_writer_patch()
+    if (
+        not node_local
+        and n_proc > 1
+        and len(_STATE.node0_ranks) > 1
+        and _STATE.compile_agreement_enabled
+        and _STATE._compile_client is not None
+    ):
+        try:
+            from jax._src import compiler as _compiler
+            from jax._src import lru_cache as _lru
+            _atomic_ok = getattr(getattr(_lru, "LRUCache", None), "_lorrax_atomic_put_installed", False)
+            _writer_ok = getattr(_compiler, "_lorrax_node_local_writer_installed", False)
+            _STATE.sharded_ahead_writers = bool(_atomic_ok and _writer_ok)
+        except Exception:                                  # noqa: BLE001
+            _STATE.sharded_ahead_writers = False
     _STATE.enabled = True
     # The vendor kernels do not depend on P: one store per namespace, beside np<P>.
     _arm_runtime_kernel_caches(Path(cache_dir).expanduser(), proc_idx)

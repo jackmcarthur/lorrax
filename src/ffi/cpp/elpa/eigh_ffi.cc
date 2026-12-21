@@ -70,6 +70,7 @@
 #include <mutex>
 #include <sstream>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <mpi.h>
@@ -100,22 +101,200 @@ static double now_s() {
 }
 
 // ---------------------------------------------------------------------------
-//  The pool: first-fit with coalescing over one device region.
+//  The pool & per-Handle persistent small-buffer slab: first-fit with coalescing.
 // ---------------------------------------------------------------------------
 constexpr std::size_t kAlign = 256;
-//: Allocations below max(kSmallMin, n * kSmallPerRow * itemsize) are device mallocs,
-//: never pool blocks.  ELPA keeps buffers allocated inside a solve live past it, cached
-//: on the handle: measured 262144 B at n = 1024 and n * 32 elements at n = 20480 (10 MiB
-//: complex128, 5 MiB float64; ELPA 2026.02.001, one-stage).  From the pool they would
-//: alias XLA memory after return, so the cap is twice the measured size; a larger buffer
-//: kept past the call still refuses (the live-pool check below).  The small mallocs'
-//: live high-water is reported (LORRAX_DEBUG_PRINT).
+//: Allocations below max(kSmallMin, n * kSmallPerRow * itemsize) are served from
+//: the Handle's persistent SmallSlab (outside XLA's per-call workspace), never from
+//: per-call pool blocks.  ELPA keeps buffers allocated inside a solve live past it,
+//: cached on the handle: measured 262144 B at n = 1024 and n * 32 elements at n = 20480
+//: (10 MiB complex128, 5 MiB float64; ELPA 2026.02.001, one-stage).  Serving them from
+//: a Handle-owned persistent slab keeps cached allocations valid across solves while
+//: eliminating per-solve raw hipMalloc/hipFree (implicit hipDeviceSynchronize) stalls.
 constexpr std::size_t kSmallMin = std::size_t(1) << 20;
 constexpr std::size_t kSmallPerRow = 64;
+constexpr std::size_t kSmallSlabMin = std::size_t(16) << 20;
+
+static bool checked_mul_size(std::size_t a, std::size_t b, std::size_t* out) {
+    if (a == 0 || b == 0) {
+        *out = 0;
+        return true;
+    }
+    if (a > std::numeric_limits<std::size_t>::max() / b) return false;
+    *out = a * b;
+    return true;
+}
+
+static void coalesce_span(std::map<std::size_t, std::size_t>& free_map,
+                          std::size_t off, std::size_t sz) {
+    auto nx = free_map.lower_bound(off);
+    if (nx != free_map.end() && off + sz == nx->first) {
+        sz += nx->second;
+        nx = free_map.erase(nx);
+    }
+    if (nx != free_map.begin()) {
+        auto pv = std::prev(nx);
+        if (pv->first + pv->second == off) {
+            pv->second += sz;
+            return;
+        }
+    }
+    free_map[off] = sz;
+}
+
+struct SmallSlab {
+    char* base = nullptr;
+    std::size_t size = 0;
+    std::map<std::size_t, std::size_t> free_;
+    std::vector<std::pair<std::size_t, std::size_t>> pending_free_;
+    std::map<void*, std::size_t> live_;
+    std::size_t used = 0;
+    std::size_t hw = 0;
+    long hits = 0;
+    long misses = 0;
+
+    SmallSlab() = default;
+    SmallSlab(const SmallSlab&) = delete;
+    SmallSlab& operator=(const SmallSlab&) = delete;
+    SmallSlab(SmallSlab&& o)
+        : base(o.base), size(o.size), free_(std::move(o.free_)),
+          pending_free_(std::move(o.pending_free_)), live_(std::move(o.live_)),
+          used(o.used), hw(o.hw), hits(o.hits), misses(o.misses) {
+        o.base = nullptr;
+        o.size = 0;
+        o.used = 0;
+        o.hw = 0;
+        o.hits = 0;
+        o.misses = 0;
+    }
+    SmallSlab& operator=(SmallSlab&& o) {
+        if (this != &o) {
+            release();
+            base = o.base;
+            size = o.size;
+            free_ = std::move(o.free_);
+            pending_free_ = std::move(o.pending_free_);
+            live_ = std::move(o.live_);
+            used = o.used;
+            hw = o.hw;
+            hits = o.hits;
+            misses = o.misses;
+            o.base = nullptr;
+            o.size = 0;
+            o.used = 0;
+            o.hw = 0;
+            o.hits = 0;
+            o.misses = 0;
+        }
+        return *this;
+    }
+    // Intentionally abandon (never call hipFree) in static teardown at __cxa_finalize,
+    // matching Handle::h/comm; live releases run explicitly in purge_elpa_for_ctx
+    // and move-assignment.
+    ~SmallSlab() { abandon(); }
+
+    void init(std::size_t bytes) {
+        if (base != nullptr || bytes == 0) return;
+        if (bytes > std::numeric_limits<std::size_t>::max() - (kAlign - 1)) return;
+        const std::size_t aligned = (bytes + kAlign - 1) / kAlign * kAlign;
+        void* p = nullptr;
+        if (lrx::gpu::device_malloc(&p, aligned) == lrx::gpu::kSuccess && p != nullptr) {
+            base = static_cast<char*>(p);
+            size = aligned;
+            free_.clear();
+            pending_free_.clear();
+            live_.clear();
+            free_[0] = aligned;
+            used = 0;
+            hw = 0;
+        }
+    }
+
+    bool owns(void* p) const {
+        if (base == nullptr || p == nullptr) return false;
+        const auto addr = reinterpret_cast<std::uintptr_t>(p);
+        const auto lo = reinterpret_cast<std::uintptr_t>(base);
+        return addr >= lo && (addr - lo) < size;
+    }
+
+    void* take_free(std::size_t want) {
+        for (auto it = free_.begin(); it != free_.end(); ++it) {
+            if (it->second < want) continue;
+            const std::size_t off = it->first, len = it->second;
+            free_.erase(it);
+            if (len > want) free_[off + want] = len - want;
+            void* p = base + off;
+            live_[p] = want;
+            used += want;
+            hw = std::max(hw, used);
+            ++hits;
+            return p;
+        }
+        return nullptr;
+    }
+
+    void* alloc(std::size_t want) {
+        if (base == nullptr || want > size) {
+            ++misses;
+            return nullptr;
+        }
+        if (void* p = take_free(want)) return p;
+        if (!pending_free_.empty()) {
+            if (LRX_GPU_SYM(DeviceSynchronize)() != lrx::gpu::kSuccess) {
+                ++misses;
+                return nullptr;
+            }
+            reclaim_pending();
+            if (void* p = take_free(want)) return p;
+        }
+        ++misses;
+        return nullptr;
+    }
+
+    bool free_ptr(void* p) {
+        if (!owns(p)) return false;
+        auto it = live_.find(p);
+        if (it != live_.end()) {
+            const std::size_t len = it->second;
+            live_.erase(it);
+            used -= len;
+            const std::size_t off = static_cast<std::size_t>(static_cast<char*>(p) - base);
+            pending_free_.emplace_back(off, len);
+        }
+        return true;
+    }
+
+    void reclaim_pending() {
+        for (const auto& span : pending_free_) coalesce_span(free_, span.first, span.second);
+        pending_free_.clear();
+    }
+
+    void release() {
+        if (base != nullptr) {
+            (void)LRX_GPU_SYM(Free)(base);
+            base = nullptr;
+            size = 0;
+        }
+        free_.clear();
+        pending_free_.clear();
+        live_.clear();
+        used = 0;
+    }
+
+    void abandon() {
+        base = nullptr;
+        size = 0;
+        free_.clear();
+        pending_free_.clear();
+        live_.clear();
+        used = 0;
+    }
+};
 
 struct Pool {
     char* base = nullptr;
     std::size_t size = 0;
+    SmallSlab* small_slab = nullptr;
     std::map<std::size_t, std::size_t> free_;      // offset -> length
     // Freed pooled spans awaiting one device sync before reuse (avoids per-free DeviceSynchronize).
     std::vector<std::pair<std::size_t, std::size_t>> pending_free_;
@@ -124,20 +303,15 @@ struct Pool {
     long fallbacks = 0, allocs = 0;
     std::size_t small_cap = kSmallMin;
     std::mutex mu;
-    Pool(void* b, std::size_t n, std::size_t cap)
-        : base(static_cast<char*>(b)), size(n), small_cap(std::max(kSmallMin, cap)) {
+    Pool(void* b, std::size_t n, std::size_t cap, SmallSlab* slab = nullptr)
+        : base(static_cast<char*>(b)), size(n), small_slab(slab),
+          small_cap(std::max(kSmallMin, cap)) {
         if (n) free_[0] = n;
     }
 };
 
 static void coalesce_free_locked(Pool* P, std::size_t off, std::size_t sz) {
-    auto nx = P->free_.lower_bound(off);
-    if (nx != P->free_.end() && off + sz == nx->first) { sz += nx->second; nx = P->free_.erase(nx); }
-    if (nx != P->free_.begin()) {
-        auto pv = std::prev(nx);
-        if (pv->first + pv->second == off) { pv->second += sz; return; }
-    }
-    P->free_[off] = sz;
+    coalesce_span(P->free_, off, sz);
 }
 
 static void* take_free_locked(Pool* P, std::size_t want) {
@@ -163,6 +337,12 @@ static int pool_alloc(void** out, std::size_t bytes, void* vp) {
     std::lock_guard<std::mutex> lk(P->mu);
     ++P->allocs;
     if (want < P->small_cap) {
+        if (P->small_slab != nullptr) {
+            if (void* p = P->small_slab->alloc(want)) {
+                *out = p;
+                return 1;
+            }
+        }
         void* p = nullptr;
         if (lrx::gpu::device_malloc(&p, want) != lrx::gpu::kSuccess) return 0;
         P->live[p] = {want, false};
@@ -201,6 +381,9 @@ static int pool_free(void* p, void* vp) {
     bool do_gpu_free = false;
     {
         std::lock_guard<std::mutex> lk(P->mu);
+        if (P->small_slab != nullptr && P->small_slab->free_ptr(p)) {
+            return 1;
+        }
         auto it = P->live.find(p);
         if (it == P->live.end()) {
             do_gpu_free = true;             // not ours: an allocation from before the hook
@@ -221,6 +404,15 @@ static int pool_free(void* p, void* vp) {
     return do_gpu_free ? (LRX_GPU_SYM(Free)(p) == lrx::gpu::kSuccess) : 1;
 }
 
+// Intercepts sub-slice frees inside elpa_deallocate so interior slab pointers are never
+// handed directly to hipFree before SmallSlab::release() frees the slab base pointer.
+static int slab_teardown_free(void* p, void* vp) {
+    if (p == nullptr) return 1;
+    auto* slab = static_cast<SmallSlab*>(vp);
+    if (slab != nullptr && slab->free_ptr(p)) return 1;
+    return LRX_GPU_SYM(Free)(p) == lrx::gpu::kSuccess;
+}
+
 // Installs the pool for one solve; always uninstalls.
 struct PoolScope {
     explicit PoolScope(Pool* p) { lorrax_elpa_set_device_allocator(pool_alloc, pool_free, p); }
@@ -237,6 +429,14 @@ struct Handle {
     MPI_Comm comm = MPI_COMM_NULL;
     std::vector<rocblas_handle> rb;     // this object's rocBLAS handles, creation order
     std::vector<int> rb_kind;           // 0 BLAS, 1 solver (rocsolverCreateFromC)
+    SmallSlab small_slab;               // persistent scratch slab for < small_cap allocations
+
+    Handle() = default;
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    Handle(Handle&&) = default;
+    Handle& operator=(Handle&&) = default;
+    ~Handle() = default;
 };
 
 // The registry's handles (creation order) and kinds, dynamically sized (no fixed cap).
@@ -300,10 +500,17 @@ static void purge_elpa_for_ctx(lorrax_ffi::mesh::MeshCtx* ctx) {
                 g_rb_owned.erase(rh);
             }
             if (!finalized && it->second.h != nullptr) {
+                lorrax_elpa_set_device_allocator(nullptr, slab_teardown_free, &it->second.small_slab);
                 int e2 = 0;
                 elpa_deallocate(it->second.h, &e2);
+                lorrax_elpa_set_device_allocator(nullptr, nullptr, nullptr);
             }
             it->second.h = nullptr;
+            if (!finalized) {
+                it->second.small_slab.release();
+            } else {
+                it->second.small_slab.abandon();
+            }
             it = g_handles.erase(it);
         } else {
             ++it;
@@ -329,6 +536,12 @@ static int affinity_threads() {
     CPU_ZERO(&set);
     if (sched_getaffinity(0, sizeof(set), &set) != 0) return maximum;
     return std::max(1, std::min(maximum, CPU_COUNT(&set)));
+}
+
+static int get_int_opt(elpa_t h, const char* k, int fallback = -1) {
+    int val = fallback, err = ELPA_OK;
+    elpa_get(h, k, &val, &err);
+    return (err == ELPA_OK) ? val : fallback;
 }
 
 static std::string set_int(elpa_t h, const char* k, int v) {
@@ -389,9 +602,36 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
     for (const auto& kv : pre) if (e.empty()) e = set_int(h, kv.first, kv.second);
     if (e.empty() && elpa_setup(h) != ELPA_OK) e = "elpa_setup failed";
     const std::pair<const char*, int> post[] = {
-        {"solver", ELPA_SOLVER_1STAGE}, {"amd-gpu", 1},
-        {"use_gpu_id", dev}, {"omp_threads", cplx ? 1 : affinity_threads()}};
+        {"solver", ELPA_SOLVER_1STAGE}, {"amd-gpu", 1}, {"use_gpu_id", dev}};
     for (const auto& kv : post) if (e.empty()) e = set_int(h, kv.first, kv.second);
+    // omp_threads is only mutable when ELPA is built with OpenMP (LORRAX_ELPA_OPENMP=1).
+    // In non-OpenMP RCCL builds (--disable-openmp), "omp_threads" may be absent or read-only
+    // at 1; never fail or warn when ELPA is configured without OpenMP.
+    int cur_omp = 1;
+    int omp_gerr = ELPA_OK;
+    if (e.empty()) {
+        elpa_get(h, "omp_threads", &cur_omp, &omp_gerr);
+        if (omp_gerr == ELPA_OK) {
+            const int want_omp = cplx ? 1 : affinity_threads();
+            if (want_omp != cur_omp) {
+                int serr = ELPA_OK;
+                elpa_set(h, "omp_threads", want_omp, &serr);
+                if (serr == ELPA_OK) {
+                    cur_omp = want_omp;
+                } else {
+                    int after_omp = 0, aerr = ELPA_OK;
+                    elpa_get(h, "omp_threads", &after_omp, &aerr);
+                    if (aerr == ELPA_OK && after_omp >= 1) {
+                        cur_omp = after_omp;
+                    } else {
+                        std::ostringstream os;
+                        os << "elpa_set(omp_threads=" << want_omp << "): " << elpa_strerr(serr);
+                        e = os.str();
+                    }
+                }
+            }
+        }
+    }
     if (e.empty()) {
         int got = -1, gerr = ELPA_OK;
         elpa_get(h, "solver", &got, &gerr);
@@ -403,13 +643,28 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
     std::vector<int> kb, ka;
     rb_registry(&before, &kb);
     if (e.empty() && elpa_setup_gpu(h) != ELPA_OK) e = "elpa_setup_gpu failed";
+    int got_amd_gpu = -1, got_tridiag = -1, got_solve_tridi = -1, got_trans_ev = -1, got_gpu_ccl = -1;
+    if (e.empty()) {
+        got_amd_gpu = get_int_opt(h, "amd-gpu");
+        got_tridiag = get_int_opt(h, "gpu_tridiag");
+        got_solve_tridi = get_int_opt(h, "gpu_solve_tridi");
+        got_trans_ev = get_int_opt(h, "gpu_trans_ev");
+        got_gpu_ccl = get_int_opt(
+            h, "use_ccl",
+            get_int_opt(h, "gpu_ccl", get_int_opt(h, "use_gpu_ccl", get_int_opt(h, "rccl"))));
+        if (got_amd_gpu == 0) {
+            e = "the handle's amd-gpu reads back as 0 after elpa_setup_gpu (host fallback refused)";
+        }
+    }
     if (!e.empty()) {
         int e2 = 0;
         elpa_deallocate(h, &e2);
         return ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: " + e);
     }
     rb_registry(&after, &ka);
-    Handle H{h, c->second, {}, {}};
+    Handle H;
+    H.h = h;
+    H.comm = c->second;
     bool detach_ok = true;
     for (std::size_t i = 0; i < after.size(); ++i) {
         if (g_rb_owned.count(after[i])) continue;      // another object's
@@ -422,6 +677,37 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
         elpa_deallocate(h, &e2);
         return ffi::Error(ffi::ErrorCode::kInternal,
                           "elpa.eigh: rocblas_set_workspace(h, nullptr, 0) failed at setup");
+    }
+    std::size_t small_cap = kSmallMin;
+    std::size_t row_cap = 0;
+    const std::size_t itemsize = cplx ? sizeof(std::complex<double>) : sizeof(double);
+    if (checked_mul_size(static_cast<std::size_t>(n), kSmallPerRow * itemsize, &row_cap)) {
+        small_cap = std::max(kSmallMin, row_cap);
+    }
+    std::size_t slab_bytes = kSmallSlabMin;
+    std::size_t two_cap = 0;
+    if (checked_mul_size(small_cap, std::size_t(2), &two_cap)) {
+        slab_bytes = std::max(slab_bytes, two_cap);
+    }
+    H.small_slab.init(slab_bytes);
+    if (ctx->rank == 0) {
+        static std::once_flag g_log_init;
+        std::call_once(g_log_init, [&] {
+            std::fprintf(stderr,
+                "[elpa.eigh] init: solver=1stage amd_gpu=%d gpu_tridiag=%d "
+                "gpu_solve_tridi=%d gpu_trans_ev=%d gpu_ccl=%d omp_threads=%d "
+                "rb_handles=%zu small_slab=%.1fMiB n=%lld nb=%lld %s\n",
+                got_amd_gpu, got_tridiag, got_solve_tridi, got_trans_ev,
+                got_gpu_ccl, (omp_gerr == ELPA_OK ? cur_omp : 0),
+                H.rb.size(), H.small_slab.size / double(1 << 20),
+                (long long) n, (long long) nb, cplx ? "c128" : "f64");
+            if (got_tridiag == 0 || got_solve_tridi == 0 || got_trans_ev == 0) {
+                std::fprintf(stderr,
+                    "[elpa.eigh] WARNING: 1-stage GPU phase disabled after setup "
+                    "(gpu_tridiag=%d gpu_solve_tridi=%d gpu_trans_ev=%d)\n",
+                    got_tridiag, got_solve_tridi, got_trans_ev);
+            }
+        });
     }
     for (rocblas_handle rh : H.rb) g_rb_owned[rh] = true;
     auto& slot = g_handles[key];
@@ -457,16 +743,6 @@ static bool rb_layout(const Handle& H, std::size_t back, std::size_t stedc, std:
     }
     *need = at;
     return at <= room;
-}
-
-static bool checked_mul_size(std::size_t a, std::size_t b, std::size_t* out) {
-    if (a == 0 || b == 0) {
-        *out = 0;
-        return true;
-    }
-    if (a > std::numeric_limits<std::size_t>::max() / b) return false;
-    *out = a * b;
-    return true;
 }
 
 static bool agree_any_error(MPI_Comm comm, bool local_fail, int* mpi_rc_out = nullptr) {
@@ -612,7 +888,12 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
     int last0 = 0, last1 = 0;
     lorrax_elpa_gpu_status(&f0, &d0, &last0);
 
-    Pool pool(d_ws, wa.pool, static_cast<std::size_t>(n) * kSmallPerRow * sizeof(T));
+    std::size_t small_cap = kSmallMin;
+    std::size_t row_cap = 0;
+    if (checked_mul_size(static_cast<std::size_t>(n), kSmallPerRow * sizeof(T), &row_cap)) {
+        small_cap = std::max(kSmallMin, row_cap);
+    }
+    Pool pool(d_ws, wa.pool, small_cap, &H->small_slab);
     const double t0 = now_s();
     int err = ELPA_OK;
     int fail_any = 0;
@@ -641,6 +922,9 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
         // ELPA's last kernels and copies (eigenvalues, eigenvectors) are on its own
         // streams: complete before XLA reads W and Q or reuses the workspace.
         ce = LRX_GPU_SYM(DeviceSynchronize)();
+    }
+    if (ce == lrx::gpu::kSuccess) {
+        H->small_slab.reclaim_pending();
     }
     const double t1 = now_s();
     lorrax_elpa_gpu_status(&f1, &d1, &last1);
@@ -720,13 +1004,15 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
     if (rep && rep[0] && rep[0] != '0') {
         std::fprintf(stderr,
             "[elpa.eigh] rank=%d nq=%lld n=%lld nb=%lld %s wall=%.2f pool=%.3fGB pool_hw=%.3fGB "
-            "fallbacks=%ld fallback_hw=%.3fGB small_hw=%.6fGB small_live=%.6fGB allocs=%ld "
+            "fallbacks=%ld fallback_hw=%.3fGB small_hw=%.6fGB small_live=%.6fGB "
+            "slab_hw=%.6fGB slab_live=%.6fGB slab_hits=%ld slab_misses=%ld allocs=%ld "
             "rocblas_handles=%zu rocblas_ws=%.3fGB rocblas_new=%d rocblas_unattached=%.3fGB "
             "degraded=%ld aliased=%d\n",
             ctx->rank, (long long) nq, (long long) n, (long long) nb, cplx ? "c128" : "f64", t1 - t0,
             pool.size / 1e9, pool.hw / 1e9, pool.fallbacks, pool.fb_hw / 1e9, pool.small_hw / 1e9,
-            pool.small / 1e9, pool.allocs, H->rb.size() - rb_new, rneed / 1e9, rb_new,
-            rb_unattached_bytes / 1e9, d1 - d0,
+            pool.small / 1e9, H->small_slab.hw / 1e9, H->small_slab.used / 1e9,
+            H->small_slab.hits, H->small_slab.misses, pool.allocs, H->rb.size() - rb_new,
+            rneed / 1e9, rb_new, rb_unattached_bytes / 1e9, d1 - d0,
             static_cast<const void*>(d_Aio) == static_cast<const void*>(d_A) ? 1 : 0);
     }
     return ffi::Error::Success();

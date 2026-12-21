@@ -27,7 +27,7 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from common import report_blocks as blocks
 from common.log import (
@@ -50,6 +50,24 @@ from common.scientific_output import (
 _LEGACY = get_logger("legacy")
 #: The report's own DEBUG lines and records (the density check, repeated messages).
 _LOG = get_logger("report")
+
+
+def format_compile_summary(cs: Mapping[str, object] | None) -> str | None:
+    """Format compile timing reporting both foreground wall and total thread-s."""
+    if not cs:
+        return None
+    n_comp = int(cs.get("compiles", 0) or 0)
+    n_hits = int(cs.get("hits", 0) or 0)
+    if n_comp <= 0 and n_hits <= 0:
+        return None
+    t_tot = float(cs.get("compile_secs", 0.0) or 0.0)
+    fg_raw = cs.get("fg_compile_secs", None)
+    if fg_raw is None:
+        return f"{t_tot:.2f} s ({n_comp} compiled, {n_hits} cached)"
+    t_fg = float(fg_raw or 0.0)
+    if (t_tot - t_fg) >= 0.05:
+        return f"{t_fg:.2f} s fg / {t_tot:.2f} s total ({n_comp} compiled, {n_hits} cached)"
+    return f"{t_fg:.2f} s fg ({n_comp} compiled, {n_hits} cached)"
 
 
 def _job() -> str | None:
@@ -980,11 +998,7 @@ class ProductionReport:
             try:
                 from common.jax_compile_cache import compile_cache_stats
                 cs = compile_cache_stats()
-                n_comp = int(cs.get("compiles", 0) or 0)
-                n_hits = int(cs.get("hits", 0) or 0)
-                t_comp = float(cs.get("compile_secs", 0.0) or 0.0)
-                if n_comp > 0 or n_hits > 0:
-                    compile_str = f"{t_comp:.2f} s ({n_comp} compiled, {n_hits} cached)"
+                compile_str = format_compile_summary(cs)
             except Exception:  # noqa: BLE001
                 compile_str = None
                 cs = _HEALTH_UNSET

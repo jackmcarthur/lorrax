@@ -15,6 +15,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.collectives import device_put_process_local, gather_to_host
 from common.log import get_logger
+from distrib_la import svd_local
 
 log = get_logger(__name__)
 
@@ -827,7 +828,7 @@ def _static_slab_photon_head_moment_chunk(
     backward = residual_norm / jnp.maximum(
         lhs_norm * W_norm + D_norm,
         jnp.asarray(1.0e-300, dtype=jnp.float64))
-    singular_values = jnp.linalg.svd(lhs, compute_uv=False)
+    singular_values = svd_local(lhs, compute_uv=False)
     sigma_min = singular_values[:, -1]
     # Frobenius throughout: the backward error above and this kappa use the
     # same submultiplicative norm.  Their product theta is the conditioned

@@ -228,3 +228,206 @@ def enforce() -> list:
             f"e.g. gw) before numpy, or export {VAR}=1 in the launch "
             f"environment.")
     return rows
+
+
+# ---------------------------------------------------------------------------
+# SMT-aware physical-core OpenBLAS thread sizing & scoped host-LAPACK pool
+# ---------------------------------------------------------------------------
+
+def _parse_cpulist(text: str) -> set[int]:
+    out: set[int] = set()
+    for part in str(text).strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        lo_s, sep, hi_s = part.partition("-")
+        try:
+            lo = int(lo_s)
+            hi = int(hi_s) if sep else lo
+        except ValueError:
+            continue
+        if hi < lo:
+            lo, hi = hi, lo
+        out.update(range(lo, hi + 1))
+    return out
+
+
+def _local_ranks_on_node(env=None) -> int:
+    """Best-effort local rank count sharing this node (pure stdlib, Layer 1)."""
+    mapping = os.environ if env is None else env
+    raw_tpn = (mapping.get("SLURM_TASKS_PER_NODE") or "").strip()
+    if raw_tpn:
+        digits = []
+        for ch in raw_tpn.lstrip():
+            if ch.isdigit():
+                digits.append(ch)
+            else:
+                break
+        if digits and int("".join(digits)) > 0:
+            return int("".join(digits))
+    for key in ("OMPI_COMM_WORLD_LOCAL_SIZE", "PMI_LOCAL_SIZE", "MPI_LOCALNRANKS", "PALS_LOCAL_SIZE"):
+        val = (mapping.get(key) or "").strip()
+        if val.isdigit() and int(val) > 0:
+            return int(val)
+    return 1
+
+
+def _physical_cores_in_affinity(
+    *, sys_cpu_root: str = "/sys/devices/system/cpu"
+) -> tuple[int, int]:
+    """Return ``(physical_cores, logical_cpus)`` within this process's affinity mask."""
+    try:
+        aff = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = max(1, int(os.cpu_count() or 1))
+        return n, n
+    if not aff:
+        return 1, 1
+    aff_set = set(aff)
+    n_log = len(aff)
+
+    sib_cores: set[int] = set()
+    sib_ok = True
+    for cpu in aff:
+        p = os.path.join(sys_cpu_root, f"cpu{cpu}", "topology", "thread_siblings_list")
+        try:
+            with open(p, encoding="ascii") as fh:
+                sibs = _parse_cpulist(fh.read())
+        except OSError:
+            sib_ok = False
+            break
+        if not sibs:
+            sib_ok = False
+            break
+        in_aff = sibs & aff_set
+        sib_cores.add(min(in_aff) if in_aff else min(sibs))
+    if sib_ok and sib_cores:
+        return max(1, len(sib_cores)), n_log
+
+    cores: set[tuple[str, str, str]] = set()
+    for cpu in aff:
+        topo = os.path.join(sys_cpu_root, f"cpu{cpu}", "topology")
+        try:
+            with open(os.path.join(topo, "physical_package_id"), encoding="ascii") as fh:
+                pkg = fh.read().strip()
+            with open(os.path.join(topo, "core_id"), encoding="ascii") as fh:
+                cid = fh.read().strip()
+        except OSError:
+            return n_log, n_log
+        if not pkg or not cid or pkg == "-1" or cid == "-1":
+            return n_log, n_log
+        try:
+            with open(os.path.join(topo, "die_id"), encoding="ascii") as fh:
+                die = fh.read().strip()
+        except OSError:
+            die = ""
+        cores.add((pkg, die, cid))
+    return max(1, len(cores)), n_log
+
+
+def physical_blas_threads(
+    *, cap: int | None = None, sys_cpu_root: str = "/sys/devices/system/cpu"
+) -> int:
+    """Physical cores available to this rank, without double-dividing bound masks."""
+    phys, log_aff = _physical_cores_in_affinity(sys_cpu_root=sys_cpu_root)
+    local_ranks = _local_ranks_on_node()
+    if local_ranks > 1:
+        node_log = max(log_aff, int(os.cpu_count() or 1))
+        if log_aff * local_ranks > node_log:
+            phys = max(1, phys // local_ranks)
+    if cap is not None:
+        return max(1, min(int(cap), phys))
+    return max(1, phys)
+
+
+def _openblas_thread_controls() -> list[tuple[str, object, object]]:
+    """Return ``[(basename, getter, setter), ...]`` for every mapped OpenBLAS."""
+    paths = mapped_openblas() or []
+    if not paths:
+        return []
+    import ctypes
+    noload = getattr(os, "RTLD_NOLOAD", 0)
+    controls: list[tuple[str, object, object]] = []
+    for path in paths:
+        try:
+            lib = ctypes.CDLL(path, mode=noload | os.RTLD_NOW) if noload else ctypes.CDLL(path)
+        except OSError:
+            continue
+        for suffix in ("64_", ""):
+            getter = getattr(lib, f"scipy_openblas_get_num_threads{suffix}", None)
+            setter = getattr(lib, f"scipy_openblas_set_num_threads{suffix}", None)
+            if getter is None or setter is None:
+                getter = getattr(lib, f"openblas_get_num_threads{suffix}", None)
+                setter = getattr(lib, f"openblas_set_num_threads{suffix}", None)
+            if getter is not None and setter is not None:
+                getter.restype = ctypes.c_int
+                setter.argtypes = [ctypes.c_int]
+                setter.restype = None
+                controls.append((os.path.basename(path), getter, setter))
+                break
+    return controls
+
+
+def set_openblas_threads(threads: int) -> list[str]:
+    """Set thread count on every currently mapped OpenBLAS; return basenames updated."""
+    import ctypes
+    n = max(1, int(threads))
+    applied: list[str] = []
+    for name, _getter, setter in _openblas_thread_controls():
+        try:
+            setter(ctypes.c_int(n))
+            applied.append(name)
+        except Exception:                                      # noqa: BLE001
+            continue
+    return applied
+
+
+class _BlasThreadPool:
+    """Context manager setting mapped OpenBLAS copies to ``threads`` and restoring on exit."""
+
+    def __init__(self, threads: int | None = None, *, cap: int | None = None):
+        self._threads = threads
+        self._cap = cap
+        self._saved: list[tuple[object, int]] = []
+
+    def __enter__(self) -> int:
+        import ctypes
+        target = (
+            max(1, int(self._threads))
+            if self._threads is not None
+            else physical_blas_threads(cap=self._cap)
+        )
+        controls = _openblas_thread_controls()
+        self._saved = []
+        for _name, getter, setter in controls:
+            try:
+                prev = int(getter())
+            except Exception:                                  # noqa: BLE001
+                prev = 1
+            self._saved.append((setter, prev))
+            if prev != target:
+                try:
+                    setter(ctypes.c_int(target))
+                except Exception:                              # noqa: BLE001
+                    pass
+        return target
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        import ctypes
+        for setter, prev in self._saved:
+            try:
+                setter(ctypes.c_int(max(1, int(prev))))
+            except Exception:                                  # noqa: BLE001
+                pass
+        self._saved = []
+
+
+def blas_thread_pool(threads: int | None = None, *, cap: int | None = None):
+    """Temporarily run mapped OpenBLAS copies at ``threads`` (default: physical cores).
+
+    Restores every library's prior thread count unconditionally on exit, so
+    host-LAPACK stages on GPU ranks (where startup sets ``OPENBLAS_NUM_THREADS=1``)
+    can use all dedicated physical cores without leaking background threads into
+    subsequent GPU collectives.
+    """
+    return _BlasThreadPool(threads, cap=cap)

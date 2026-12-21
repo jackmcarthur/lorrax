@@ -2135,6 +2135,55 @@ def coarse_start_block(ctilde, kgrid, q, columns=None, *, ibz_unfold=None):
         [x0, jnp.broadcast_to(g, (q.shape[0],) + tuple(g.shape))], axis=2)
 
 
+def _eigh_local_deflated(mat, *, psd: bool = False):
+    """Deflate decoupled zero rows with distinct negative sentinels before ``eigh_local``.
+
+    Prevents zero-padded or rank-deficient Hermitian panels from hitting rocSOLVER's
+    degenerate-zero ``zheevd`` failure mode (silent 4-30x Jacobi fallback on ROCm)
+    without perturbing any active eigenvalue or eigenvector.  Non-finite matrices
+    pass through untouched so NaN/Inf is never masked.
+    """
+    n = int(mat.shape[-1])
+    if n == 0:
+        return eigh_local(mat)
+    real_dtype = jnp.real(jnp.zeros((), dtype=mat.dtype)).dtype
+    eps = float(jnp.finfo(real_dtype).eps)
+    abs_m = jnp.abs(mat)
+    row_max = jnp.max(abs_m, axis=-1)
+    mat_max = jnp.max(row_max, axis=-1, keepdims=True)
+    finite = jnp.all(jnp.isfinite(abs_m), axis=(-2, -1))[..., None]
+    dead = finite & jnp.where(mat_max > 0.0, row_max <= eps * mat_max, row_max == 0.0)
+    has_dead = jnp.any(dead, axis=-1, keepdims=True)
+    row_sum = jnp.sum(abs_m, axis=-1)
+    bound = jnp.max(jnp.where(dead, 0.0, row_sum), axis=-1, keepdims=True)
+    bound = jnp.where(bound > 0.0, bound, jnp.asarray(1.0, dtype=real_dtype))
+    idx = jnp.arange(n, dtype=real_dtype)
+    sentinel = -2.0 * bound * (1.0 + idx / float(n))
+    dead_rc = dead[..., :, None] | dead[..., None, :]
+    eye_mask = (
+        lax.broadcasted_iota(jnp.int32, (n, n), 0)
+        == lax.broadcasted_iota(jnp.int32, (n, n), 1)
+    )
+    dead_diag = dead[..., :, None] & eye_mask
+    cleaned = jnp.where(dead_rc, jnp.zeros((), dtype=mat.dtype), mat)
+    mat_safe = jnp.where(dead_diag, sentinel[..., :, None].astype(mat.dtype), cleaned)
+    lam, vec = eigh_local(mat_safe)
+    lam = jnp.where(has_dead & (lam < -1.5 * bound), jnp.zeros((), dtype=lam.dtype), lam)
+    if not psd:
+        need_reorder = jnp.any(has_dead & (lam < 0.0))
+
+        def _reorder(op):
+            w, v = op
+            order = jnp.argsort(w, axis=-1, stable=True)
+            return (
+                jnp.take_along_axis(w, order, axis=-1),
+                jnp.take_along_axis(v, order[..., None, :], axis=-1),
+            )
+
+        lam, vec = lax.cond(need_reorder, _reorder, lambda op: op, (lam, vec))
+    return lam, vec
+
+
 def _svqb_polar_pass(a, *, normalize_cols: bool = True, ref_scale=None,
                      col_eps: float = 1.0e-14, eig_eps: float = 1.0e-13,
                      reduce_axis: str | None = None):
@@ -2168,7 +2217,7 @@ def _svqb_polar_pass(a, *, normalize_cols: bool = True, ref_scale=None,
     if reduce_axis is not None:
         gram = ordered_psum(gram, reduce_axis)
     gram = 0.5 * (gram + herm(gram))
-    lam, vec = eigh_local(gram)
+    lam, vec = _eigh_local_deflated(gram, psd=True)
     lam_max = jnp.maximum(lam[..., -1:], 0.0)
     eig_cut = jnp.maximum(eig_eps * lam_max, 1.0e-300)
     keep = lam > eig_cut
@@ -2399,7 +2448,7 @@ def _top_block_eigh_face_kernel(mesh_xy: Mesh, ndim: int, lo: int, hi: int,
 
                 def _ritz_branch(_):
                     H = ordered_psum(herm(X) @ Y, "y")
-                    mu, U = eigh_local(0.5 * (H + herm(H)))
+                    mu, U = _eigh_local_deflated(0.5 * (H + herm(H)), psd=False)
                     mu, U = mu[..., ::-1], U[..., ::-1]
                     U_win = U[..., lo:hi]
                     R_win = Y @ U_win - (X @ U_win) * mu[..., None, lo:hi]
@@ -2412,7 +2461,17 @@ def _top_block_eigh_face_kernel(mesh_xy: Mesh, ndim: int, lo: int, hi: int,
                     res = r_norm / jnp.maximum(
                         jnp.maximum(jnp.abs(mu[..., lo:hi]), floor), 1e-300)
                     max_res = jnp.max(res)
-                    done = (max_res <= tol) | (it >= max_iter)
+                    any_bad = lax.pmax(
+                        (~jnp.isfinite(max_res)).astype(jnp.int32), ("x", "y"),
+                    ) != 0
+                    max_res = lax.pmax(
+                        jnp.where(any_bad, jnp.asarray(0.0, dtype=mu_dtype), max_res),
+                        ("x", "y"),
+                    )
+                    max_res = jnp.where(
+                        any_bad, jnp.asarray(jnp.nan, dtype=mu_dtype), max_res,
+                    )
+                    done = any_bad | (max_res <= tol) | (it >= max_iter)
                     return Y @ U, mu, U, max_res, done
 
                 raw_next, mu_new, U_new, res_new, done = lax.cond(
@@ -2507,7 +2566,7 @@ def top_block_eigh(K, X0, window, *, tol: float = TOP_BLOCK_TOL,
 
         def _ritz_branch(_):
             H = herm(X) @ Y
-            mu, U = eigh_local(0.5 * (H + herm(H)))
+            mu, U = _eigh_local_deflated(0.5 * (H + herm(H)), psd=False)
             mu, U = mu[..., ::-1], U[..., ::-1]
             # Compute residuals ONLY on the requested window [lo:hi] and defer
             # the full V = X @ U rotation until after convergence.
@@ -2518,7 +2577,7 @@ def top_block_eigh(K, X0, window, *, tol: float = TOP_BLOCK_TOL,
                    / jnp.maximum(jnp.maximum(jnp.abs(mu[..., lo:hi]), floor),
                                  1e-300))
             max_res = jnp.max(res)
-            done = (max_res <= tol) | (it >= max_iter)
+            done = (~jnp.isfinite(max_res)) | (max_res <= tol) | (it >= max_iter)
             # Rotate Y into the Ritz eigenbasis before SVQB so column
             # equilibration cancels arbitrarily wide eigenvalue dynamic ranges.
             return Y @ U, mu, U, max_res, done

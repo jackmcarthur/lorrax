@@ -380,17 +380,34 @@ def response_groups(z, group_size):
 
 
 def _attempt_cost(tree, node):
-    """Relative wall of one whole-group attempt, per pencil route."""
+    """Relative wall of one whole-group attempt, reflecting GPU rSVD vs host LAPACK and scan cost."""
     if tree.warm(node):
-        return 0.
+        return 0.0
+    size = float(tree.size(node))
     one = len(node) == 1
-    if getattr(tree, "pencil", None) is not None:
-        return (tree.size(node) / 1000.) ** 3 + 1.9 + (3.0 if one else 0.)
-    return (tree.size(node) / 1000.) ** 3 + (0.85 if one else 0.)
+    pencil = getattr(tree, "pencil", None)
+    if pencil is not None:
+        err_fn = getattr(pencil, "sigma_error_for_size", None)
+        on_host = bool(callable(err_fn) and err_fn(int(size)) == 0.0)
+    else:
+        on_host = True
+    # Pencil cost: GPU rank-k rSVD is O(size^2 * k) (~10-30 ms/geom), whereas
+    # host LAPACK QR+SVD is O(size^3) (~1-4 s/geom at size=1000..1500).
+    pencil_cost = 4.0 * (size / 1000.0) ** 3 if on_host else 0.15 * (size / 1000.0) ** 2
+    # Scan cost: scales with pole count; single-sample leaves disable stagnation
+    # early-exit (patience=None) and may split forward/reverse poles.
+    shapes_fn = getattr(tree, "pencil_shapes", None)
+    if callable(shapes_fn):
+        shapes = shapes_fn(node)
+        n_poles = max(1, int(shapes[0][1])) if shapes else max(1, len(node))
+    else:
+        n_poles = max(1, len(node))
+    scan_cost = 2.5 if one else (0.5 + 0.06 * min(n_poles, 32))
+    return pencil_cost + scan_cost
 
 
 def _rule_round(trees, known, world):
-    """One round's attempts per process: the serial walks' next nodes, then speculation."""
+    """One round's attempts per process: the serial walks' next nodes, then <= 1 speculative task per idle rank."""
     need = [(i, node) for i, tree in enumerate(trees) for node in tree.pending(known[i])]
     if not need:
         return None
@@ -401,36 +418,47 @@ def _rule_round(trees, known, world):
             cost[i, node] = _attempt_cost(trees[i], node)
         return cost[i, node]
 
-    load, plan = [0.] * world, [[] for _ in range(world)]
-    for task in sorted(need, key=lambda t: -estimate(*t)):
+    load, plan = [0.0] * world, [[] for _ in range(world)]
+    for task in sorted(need, key=lambda t: (-estimate(*t), t[0], t[1])):
         r = min(range(world), key=lambda r: (load[r], r))
         plan[r].append(task)
         load[r] += estimate(*task)
     if world > 1:
-        span = max(load)
-        wide = max(float(t.size(t.root)) for t in trees)
-        candidates = []
+        idle_ranks = [r for r in range(world) if not plan[r]]
+        if idle_ranks:
+            span = max(load)
+            wide = max(float(t.size(t.root)) for t in trees)
+            candidates = []
 
-        def descend(i, node, odds, depth):
-            tree = trees[i]
-            for half in getattr(tree, "speculative_children", tree.children)(node):
-                if trees[i].tried(half):
-                    if half not in known[i]:
-                        candidates.append((-odds, depth, len(candidates), i, half))
-                    elif known[i][half] is not None:
-                        continue
-                    descend(i, half, odds * min(1., trees[i].size(half) / wide), depth + 1)
-                else:
-                    descend(i, half, odds, depth + 1)
+            def descend(i, node, odds, depth):
+                tree = trees[i]
+                for half in getattr(tree, "speculative_children", tree.children)(node):
+                    if trees[i].tried(half):
+                        if half not in known[i]:
+                            candidates.append((-odds, depth, len(candidates), i, half))
+                        elif known[i][half] is not None:
+                            continue
+                        descend(i, half, odds * min(1.0, trees[i].size(half) / wide), depth + 1)
+                    else:
+                        descend(i, half, odds, depth + 1)
 
-        for i, node in need:
-            descend(i, node, min(1., trees[i].size(node) / wide), 1)
-        for *_, i, node in sorted(candidates):
-            r = min(range(world), key=lambda r: (load[r], r))
-            if load[r] + estimate(i, node) <= span or (
-                    not load[r] and estimate(i, node) <= _IDLE_SPECULATION_SPAN * span):
-                plan[r].append((i, node))
-                load[r] += estimate(i, node)
+            for i, node in need:
+                descend(i, node, min(1.0, trees[i].size(node) / wide), 1)
+            # Cap speculation to strictly <= 1 task per idle rank (not plan[r])
+            # so no rank/node is overloaded with 2-3 heavy tasks behind the
+            # per-round all_gather barrier while peers sit idle.
+            seen = set(need)
+            for *_, i, node in sorted(candidates):
+                if not idle_ranks:
+                    break
+                if (i, node) in seen:
+                    continue
+                est = estimate(i, node)
+                if est <= _IDLE_SPECULATION_SPAN * span:
+                    r = idle_ranks.pop(0)
+                    plan[r].append((i, node))
+                    load[r] += est
+                    seen.add((i, node))
     return plan
 
 
@@ -739,7 +767,7 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
         pencil = response_pencil_source()
         if options.get("capacity") not in (None, minimax.RESPONSE_RULE_CAPACITY):
             pencil = None
-        log.debug("Response rule pencils: " + ("device QR + dilation eigh, decisions on host"
+        log.debug("Response rule pencils: " + ("device rSVD, decisions on host"
                   if pencil is not None else "host LAPACK"))
 
         def tree(members):

@@ -10,7 +10,7 @@ from functools import lru_cache, partial
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import PartitionSpec as P
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common import timing
 from common.collectives import device_put_process_local, device_put_process_local_cached
@@ -92,6 +92,7 @@ from .sigma_tangential import (
     _WINDOW_AHEAD,
     WSynthesis,
     _admit,
+    _axis_y_factor_format,
     _band_fence,
     _chunk_major,
     _clear_window_ahead,
@@ -145,6 +146,10 @@ from .sigma_windows import (
     summarize_tangential_poles,
     tangential_frequencies,
 )
+
+# Hard cardinality cap on distinct window signatures precompiled via compile_ahead.
+_MAX_COMPILE_AHEAD_WINDOWS = 4
+
 
 # External-caller compatibility shims (common.memory_plan, gw.stage_inventory).
 _W_PAIR_TILES = 2.0
@@ -728,7 +733,12 @@ def _integrate_sigma_batches(
                             lambda sp: arguments(tau_kernel, prepared, sp))
                         compiled_all = _compile_synthesis_with_overlap(
                             tau_kernel,
-                            lambda ov, _cw=compile_window: [_cw(k, a, ov) for k, a in programs])
+                            lambda ov: _drain_and_compile_windows(
+                                target,
+                                [(k, a, t_pad, coeff, n_active, active_count)
+                                 for k, a in programs],
+                                antihermitian=window_options["antihermitian"],
+                                overlap=ov))
                         window_options["overlap"] = tau_kernel.overlap
                         from runtime.aot_memory import aot_kernel_peak_bytes
                         largest = max(range(len(compiled_all)), key=lambda i: int(
@@ -817,7 +827,8 @@ def _integrate_sigma_batches(
                     )
                     _tan_y_axis = 2 if _tan_chunked else 1
                     _col_factor_slicer = _slice_tangential_col_factor_program(
-                        mesh_xy, slab_plan.S_cols, _tan_y_spec, _tan_y_axis)
+                        mesh_xy, slab_plan.S_cols, _tan_y_spec, _tan_y_axis,
+                        axis_y_layout=(_tan_layout == "axis"))
             else:
                 batch = tuple(range(int(lo), int(lo) + int(width)))
                 prepped_wins = _prepare_batch_window_meta(plan, batch, k_unfold_plan, small)
@@ -1861,13 +1872,12 @@ def compute_sigma_c_mpa_omega_grid(
         )
         _pre_subtile_faces = None
         if ((tangential or not host_staged)
-                and _force_subtile_2d is None
                 and tau_kernel_factory is None and sector_context is None
                 and getattr(wfns, "green_parent", None) is not None):
             from gw.subtile_stream import axis_green_placement_fits, _compiled_green_placement
             _pre_subtile_faces = _padded_sigma_faces(
                 wfns, sigma_band_axis(int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic"))
-            if axis_green_placement_fits(_pre_subtile_faces, mesh_xy):
+            if _force_subtile_2d is None and axis_green_placement_fits(_pre_subtile_faces, mesh_xy):
                 _compiled_green_placement(mesh_xy, "axis", _pre_subtile_faces, ahead=True)
             if not tangential:
                 _pre_subtile_faces = None
@@ -1976,11 +1986,16 @@ def compute_sigma_c_mpa_omega_grid(
                         and _pre_subtile_faces is not None and plan):
                     def _on_planned_window0(abs_syn):
                         from gw.subtile_stream import (
+                            GREEN_ROWS_SPEC,
+                            _analytic_axis_green_bytes,
                             axis_green_placement_fits,
                             _compiled_green_placement,
                             _with_borrowed_green_faces,
                         )
-                        from gw.ppm_accumulators import _device_window_runner
+                        from gw.ppm_accumulators import (
+                            _SLAB_LOCAL_ACC_MAX_BYTES,
+                            _device_window_runner,
+                        )
                         from lxkit import device_vendor
 
                         if request is None and (grid_ry is None or not np.asarray(grid_ry).size):
@@ -1995,6 +2010,7 @@ def compute_sigma_c_mpa_omega_grid(
                         is_gpu = vendor in ("cuda", "rocm")
                         is_cuda = vendor == "cuda"
                         _ranks_a = max(1, int(mesh_xy.size))
+                        _px_a = max(1, int(mesh_xy.shape["x"]))
                         _py_a = max(1, int(mesh_xy.shape["y"]))
                         _wf_lay_a = str(getattr(wfns, "layout", "face") or "face")
                         _carrier_a = getattr(wfns, "green_parent", None)
@@ -2023,71 +2039,166 @@ def compute_sigma_c_mpa_omega_grid(
                                 _res_syn_a += float(int(_ra.size) * int(_ra.dtype.itemsize)) / float(_ranks_a)
                         # Analytic pre-gate BEFORE compiling any placement/window executable
                         # (zero live memory.room(bucketed=False), zero compile-then-discard).
-                        if is_gpu:
-                            _tan_sub_a = getattr(abs_syn, "_subtile_synth", None)
-                            _tan_qw_a = getattr(abs_syn, "q_wedge", None)
-                            if _tan_sub_a is not None and _tan_qw_a is not None:
-                                _tan_nq_a = int(_tan_sub_a["nq"])
-                                _tan_hdr_a = _tan_sub_a["header"]
-                                _n_tau_a = max(1, sum(len(np.asarray(r.window.nodes.t)) for r in plan))
-                                _plan_a = choose_sigma_pole_slabs(
-                                    mesh_xy=mesh_xy,
-                                    kgrid=(int(meta.nkx), int(meta.nky), int(meta.nkz)),
-                                    k_unfold_plan=spec.k_unfold_plan,
-                                    q_wedge=_tan_qw_a,
-                                    face_shape=spec.face_kwargs["face_shape"],
-                                    face_band_extent=spec.face_kwargs.get("face_band_extent"),
-                                    n_q_pole=_tan_nq_a,
-                                    n_p_batch=1,
-                                    has_odd=False,
-                                    omega_is_complex=False,
-                                    F_bytes=_f_a + _res_syn_a,
-                                    is_tangential_synth=True,
-                                    extra_row_cuts_fn=lambda: _tangential_lg_cuts(
-                                        meta, _tan_hdr_a, (0, _tan_nq_a), mesh_xy=mesh_xy, axis="x"),
-                                    extra_col_cuts_fn=lambda: _tangential_lg_cuts(
-                                        meta, _tan_hdr_a, (0, _tan_nq_a), mesh_xy=mesh_xy, axis="y"),
-                                    n_tau_eff=_n_tau_a,
-                                    n_br=(1 if not band_brackets else len(band_brackets)),
-                                    max_slab_extents=_tan_sub_a.get("local_slab_extents"),
-                                )
-                                if _plan_a is not None:
-                                    return
-                        sum_layout = (
-                            "axis"
-                            if axis_green_placement_fits(
-                                _pre_subtile_faces, mesh_xy, resident_bytes=_f_a + _res_syn_a,
+                        _plan_a = None
+                        _tan_sub_a = getattr(abs_syn, "_subtile_synth", None)
+                        _tan_qw_a = getattr(abs_syn, "q_wedge", None)
+                        if (is_gpu or _force_subtile_2d is not None) and _tan_sub_a is not None and _tan_qw_a is not None:
+                            _tan_nq_a = int(_tan_sub_a["nq"])
+                            _tan_hdr_a = _tan_sub_a["header"]
+                            _n_tau_a = max(1, sum(len(np.asarray(r.window.nodes.t)) for r in plan))
+                            _plan_a = choose_sigma_pole_slabs(
+                                mesh_xy=mesh_xy,
+                                kgrid=(int(meta.nkx), int(meta.nky), int(meta.nkz)),
+                                k_unfold_plan=spec.k_unfold_plan,
+                                q_wedge=_tan_qw_a,
+                                face_shape=spec.face_kwargs["face_shape"],
+                                face_band_extent=spec.face_kwargs.get("face_band_extent"),
+                                n_q_pole=_tan_nq_a,
+                                n_p_batch=1,
+                                has_odd=False,
+                                omega_is_complex=False,
+                                F_bytes=_f_a + _res_syn_a,
+                                is_tangential_synth=True,
+                                extra_row_cuts_fn=lambda: _tangential_lg_cuts(
+                                    meta, _tan_hdr_a, (0, _tan_nq_a), mesh_xy=mesh_xy, axis="x"),
+                                extra_col_cuts_fn=lambda: _tangential_lg_cuts(
+                                    meta, _tan_hdr_a, (0, _tan_nq_a), mesh_xy=mesh_xy, axis="y"),
+                                _force_subtile_2d=_force_subtile_2d,
+                                n_tau_eff=_n_tau_a,
+                                n_br=(1 if not band_brackets else len(band_brackets)),
+                                max_slab_extents=_tan_sub_a.get("local_slab_extents"),
                             )
-                            else "face"
-                        )
-                        if is_gpu and sum_layout != "axis":
-                            return
-                        _mat_left = False
-                        placement = _compiled_green_placement(
-                            mesh_xy, sum_layout, _pre_subtile_faces,
-                            materialize_left_face=_mat_left,
-                        )
-                        out_formats = getattr(placement, "output_formats", None)
-                        placed_abs = (
-                            jax.tree.map(lambda a, f: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=f),
-                                         placement.out_info, out_formats)
-                            if out_formats is not None else
-                            jax.tree.map(lambda a: jax.ShapeDtypeStruct(
-                                a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
-                                placement.out_info))
-                        source_abs = jax.tree.map(
-                            lambda a: jax.ShapeDtypeStruct(
-                                a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
-                            _pre_subtile_faces)
-                        prepared_abs = _with_borrowed_green_faces(
-                            sum_layout, source_abs, placed_abs, materialized_left=_mat_left,
-                        )
+                            if _plan_a is not None and not _plan_a.is_2d_axis:
+                                return
 
                         S = jax.ShapeDtypeStruct
                         out_sh, rep_sh = spec.output_sharding, spec.rep_sharding
                         abs_s = lambda sh, dt=jnp.complex128, s=rep_sh: S(
                             sh, dt, sharding=_default_format(len(sh), s))
-                        if request is None and not spec.bracketed:
+                        is_subtile_ahead = bool(_plan_a is not None and _plan_a.is_2d_axis)
+                        amortized = False
+                        factors_ov_abs = None
+                        slab_win_abs = None
+                        col_spec_abs = None
+
+                        if is_subtile_ahead:
+                            # Precompile ONLY the single planned 2D sub-tile shape _plan_a.spec,
+                            # matching _run_subtile_2d_axis_batch's exact live operand formats.
+                            can_amortize = bool(
+                                request is not None
+                                and spec.deferred_reduce is not None
+                                and _px_a == _py_a
+                            )
+                            if can_amortize:
+                                n_accs = len(BRANCH_SPACES) if keep_branches else 1
+                                t_mats_sh, t_diags_sh = spec.acc_shape
+                                one_acc_b = (
+                                    sum(2 * int(sh[1]) * int(sh[2]) * int(sh[3]) * 16 for sh in t_mats_sh)
+                                    + sum(int(sh[0]) * int(sh[1]) * int(sh[2]) * 16 for sh in t_diags_sh)
+                                )
+                                agg_need_b = n_accs * 2 * one_acc_b
+                                if agg_need_b <= int(_SLAB_LOCAL_ACC_MAX_BYTES):
+                                    amortized = True
+                                elif agg_need_b > (4 << 30):
+                                    amortized = False
+                                else:
+                                    # Dynamic room band [512 MiB, 4 GiB]: skip ahead rather than risk mismatch.
+                                    return
+                            n_par_a, nb_a, _, ns_a = (int(v) for v in spec.face_kwargs["face_shape"])
+                            proj_nb_a = int(spec.sigma_axis.carrier)
+                            dt_g = _pre_subtile_faces[0].dtype
+                            s_rows_a, s_cols_a = int(_plan_a.S_rows), int(_plan_a.S_cols)
+                            prepared_abs = (
+                                S((n_par_a, _px_a * s_rows_a, ns_a, nb_a), dt_g,
+                                  sharding=_default_format(4, NamedSharding(mesh_xy, GREEN_ROWS_SPEC))),
+                                S((n_par_a, nb_a, _py_a * s_cols_a * ns_a), dt_g,
+                                  sharding=_default_format(3, NamedSharding(mesh_xy, P(None, None, "y")))),
+                                S((n_par_a, proj_nb_a, ns_a, _px_a * s_rows_a), dt_g,
+                                  sharding=_default_format(4, NamedSharding(mesh_xy, P(None, None, None, "x")))),
+                                S((n_par_a, ns_a, _py_a * s_cols_a, proj_nb_a), dt_g,
+                                  sharding=_default_format(4, NamedSharding(mesh_xy, P(None, None, "y", None)))),
+                            )
+                            _tan_lay_a = str(_tan_sub_a["layout"])
+                            _tan_chk_a = bool(_tan_sub_a["chunked"])
+                            _full_fac_a = abs_syn.resident_operands()[0]
+                            if _tan_lay_a == "local" or _plan_a.n_col_slabs == 1:
+                                factors_ov_abs = _full_fac_a
+                            else:
+                                _tan_y_sp = (
+                                    P(None, *_tan_sub_a["factor_specs"][1])
+                                    if _tan_chk_a else _tan_sub_a["factor_specs"][1]
+                                )
+                                _tan_y_ax = 2 if _tan_chk_a else 1
+                                _tan_y_fmt = (
+                                    _axis_y_factor_format(mesh_xy, _tan_y_sp, chunked=_tan_chk_a)
+                                    if _tan_lay_a == "axis"
+                                    else _default_format(len(_tan_y_sp), NamedSharding(mesh_xy, _tan_y_sp))
+                                )
+                                factors_ov_abs = tuple(
+                                    (
+                                        bx_a,
+                                        S(
+                                            tuple(
+                                                _py_a * s_cols_a if ax_i == _tan_y_ax else int(d_i)
+                                                for ax_i, d_i in enumerate(by_a.shape)
+                                            ),
+                                            by_a.dtype,
+                                            sharding=_tan_y_fmt,
+                                        ),
+                                    )
+                                    for bx_a, by_a in _full_fac_a
+                                )
+                            slab_win_abs = abs_s((int(_plan_a.W_max), 4), jnp.int32)
+                            col_spec_abs = abs_s((6,), jnp.int32)
+                            sum_layout = "axis"
+                            syn_tau = _build_scalar_synthesis_tau(
+                                spec, abs_syn, prepared_abs, "axis", meta, mesh_xy,
+                                slab_plan=_plan_a)
+                        else:
+                            _axis_est_a = _analytic_axis_green_bytes(_pre_subtile_faces, mesh_xy)
+                            _axis_fits_a = (
+                                axis_green_placement_fits(
+                                    _pre_subtile_faces, mesh_xy, resident_bytes=_f_a + _res_syn_a,
+                                )
+                                and not (_axis_est_a > 0 and _axis_est_a > float(stage_plan.entry_room_bytes))
+                            )
+                            sum_layout = "axis" if _axis_fits_a else "face"
+                            _mat_left = False
+                            placement = _compiled_green_placement(
+                                mesh_xy, sum_layout, _pre_subtile_faces,
+                                materialize_left_face=_mat_left,
+                            )
+                            out_formats = getattr(placement, "output_formats", None)
+                            placed_abs = (
+                                jax.tree.map(lambda a, f: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=f),
+                                             placement.out_info, out_formats)
+                                if out_formats is not None else
+                                jax.tree.map(lambda a: jax.ShapeDtypeStruct(
+                                    a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
+                                    placement.out_info))
+                            source_abs = jax.tree.map(
+                                lambda a: jax.ShapeDtypeStruct(
+                                    a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
+                                _pre_subtile_faces)
+                            prepared_abs = _with_borrowed_green_faces(
+                                sum_layout, source_abs, placed_abs, materialized_left=_mat_left,
+                            )
+                            syn_tau = _build_scalar_synthesis_tau(
+                                spec, abs_syn, prepared_abs, sum_layout, meta, mesh_xy)
+
+                        if syn_tau is None:
+                            return
+                        if amortized:
+                            mat_loc_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
+                            diag_loc_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
+                            t_mats_sh, t_diags_sh = spec.acc_shape
+                            abs_total = (
+                                tuple(abs_s((2, _ranks_a * int(sh[1]), int(sh[2]), int(sh[3])), s=mat_loc_sh)
+                                      for sh in t_mats_sh),
+                                tuple(abs_s((int(sh[0]), _ranks_a * int(sh[1]), int(sh[2])), s=diag_loc_sh)
+                                      for sh in t_diags_sh),
+                            )
+                        elif request is None and not spec.bracketed:
                             abs_total = abs_s(spec.acc_shape, s=out_sh)
                         else:
                             abs_total = tuple(
@@ -2106,8 +2217,6 @@ def compute_sigma_c_mpa_omega_grid(
                                 scal=abs_s((4,)),
                                 omega=abs_s(om_sh, np.asarray(request.parent_ry).dtype),
                             )
-                        syn_tau = _build_scalar_synthesis_tau(
-                            spec, abs_syn, prepared_abs, sum_layout, meta, mesh_xy)
                         t_pad_abs = abs_s((spec.tau_capacity,))
                         n_act_abs = abs_s((), jnp.int32)
                         e_ref_abs = abs_s((), jnp.float64)
@@ -2118,6 +2227,8 @@ def compute_sigma_c_mpa_omega_grid(
                             sig = (id(k_fn), bool(r.band_weight is not None))
                             if sig in seen:
                                 continue
+                            if len(seen) >= _MAX_COMPILE_AHEAD_WINDOWS:
+                                break
                             seen.add(sig)
                             e_par = spec.k_unfold_plan.parent_rows(r.E_A)
                             m_par = spec.k_unfold_plan.parent_rows(r.window.mask_A)
@@ -2130,12 +2241,17 @@ def compute_sigma_c_mpa_omega_grid(
                                 r.pole_indices, r.bounds))
                             tau_args = syn_tau.window_arguments(
                                 prepared_abs[0], prepared_abs[2], e_abs, sel_abs,
-                                e_ref_abs, e_ref_abs, r.space, abs_s(iv0.shape, iv0.dtype))
+                                e_ref_abs, e_ref_abs, r.space, abs_s(iv0.shape, iv0.dtype),
+                                right=((prepared_abs[1], prepared_abs[3]) if is_subtile_ahead else None),
+                                factors_override=factors_ov_abs,
+                                slab_windows=slab_win_abs,
+                                col_spec=col_spec_abs)
                             run = _device_window_runner(
                                 k_fn, out_sh, None, spec.reduce_fn,
                                 bool(syn_tau.overlap) and is_cuda, spec.omega_axis,
                                 spec.deferred_reduce,
-                                lhs=bool(getattr(k_fn, "_uses_face_summa", False)))
+                                lhs=bool(getattr(k_fn, "_uses_face_summa", False)),
+                                defer_slab_finish=amortized)
                             _start_window_compile_ahead(
                                 run, (abs_total, tuple(tau_args), t_pad_abs,
                                       abs_coeff, n_act_abs, n_act_abs, anti_abs))

@@ -215,8 +215,21 @@ def _last_row_coupled(solve, *, mesh=None):
         coupled = jnp.any((a != 0) & (i[:, None] != i[None, :]), axis=-1)
         j = jnp.where(jnp.any(coupled, axis=-1),
                       side - 1 - jnp.argmax(coupled[..., ::-1], axis=-1), side - 1)
-        W, Q = solve(_swap(_swap(a, j, -2, mesh=mesh), j, -1, mesh=mesh))
-        return W, _swap(Q, j, -2, mesh=mesh)
+        no_swap = jnp.all(j == side - 1)
+        a_in = jax.lax.cond(
+            no_swap,
+            lambda x: x,
+            lambda x: _swap(_swap(x, j, -2, mesh=mesh), j, -1, mesh=mesh),
+            a,
+        )
+        W, Q = solve(a_in)
+        Q_out = jax.lax.cond(
+            no_swap,
+            lambda q: q,
+            lambda q: _swap(q, j, -2, mesh=mesh),
+            Q,
+        )
+        return W, Q_out
     return run
 
 
@@ -230,7 +243,7 @@ def _swap(a, j, axis, *, mesh=None):
     at = lambda k: i == jnp.asarray(k)[..., None, None]
     spec = P(*((None,) * (a.ndim - 2)), "x", "y")
     def line(k):
-        selected = jnp.where(at(k), a, 0)
+        selected = jnp.where(at(k), a, jnp.zeros((), a.dtype))
         if mesh is None:
             return jnp.sum(selected, axis=ax, keepdims=True)
         # One owner supplies each line entry. Reuse the bounded ordered owner

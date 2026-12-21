@@ -15,6 +15,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from functools import lru_cache
 import time
+import weakref
 
 import jax
 from common import timing
@@ -22,6 +23,282 @@ from gw.tangential_capacity import ConstructorCapacity
 from gw.tangential_directions import (_round_kernels, _sample_point, line_panel_states, port_extent,
                                        select_round_states, infinity_directions)
 from gw.tangential_reduction import ORIENTATION_PAIR_REFUSAL
+
+
+_FACE_AHEAD_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def clear_face_compile_ahead_cache() -> None:
+    """Clear deduplicated face compile-ahead futures (test/stage cleanup)."""
+    _FACE_AHEAD_CACHE.clear()
+
+
+def _face_compile_ahead_once(program, *args):
+    """Idempotent tree-aware ``compile_ahead`` for face-layout jitted/direct programs."""
+    from common.jax_compile_cache import compile_ahead
+
+    jitted = getattr(program, "_jitted", program)
+    if not callable(getattr(jitted, "lower", None)):
+        return None
+    leaves, treedef = jax.tree.flatten(args)
+    sig = (
+        treedef,
+        tuple(
+            (tuple(int(d) for d in a.shape), str(a.dtype), getattr(a, "sharding", None))
+            if (hasattr(a, "shape") and hasattr(a, "dtype")) else (type(a), a)
+            for a in leaves
+        ),
+    )
+    try:
+        hash(sig)
+        per_prog = _FACE_AHEAD_CACHE.get(jitted)
+    except TypeError:
+        return compile_ahead(jitted, *args)
+    if per_prog is not None:
+        fut = per_prog.get(sig)
+        if fut is not None and not (fut.done() and fut.exception() is not None):
+            return fut
+    fut = compile_ahead(jitted, *args)
+    try:
+        _FACE_AHEAD_CACHE.setdefault(jitted, {})[sig] = fut
+    except TypeError:
+        pass
+    return fut
+
+
+def _precompile_face_constructor_entry_ahead(
+    mesh,
+    *,
+    n: int,
+    logical_n: int,
+    n_batch: int,
+    n_dense_fit: int,
+    recipe,
+    eigh_plan=None,
+    room_bytes=None,
+):
+    """Overlap Round-0 face subspace-selection XLA compiles with ``chi0`` / HDF5 opens.
+
+    Mirrors :func:`gw.tangential_directions.leading_response_directions`'s exact
+    ``is_face_stack`` routing gates (``_subspace_face_bucket`` and ``_sr_parallel``)
+    so it precompiles ``_leading_subspace_face_kernel`` ONLY when the live call will
+    actually execute it (zero speculative unused compiles).
+    """
+    import distrib_la
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw.tangential_directions import (
+        _SUBSPACE_FACE_BATCH_MIN_N,
+        _leading_subspace_face_kernel,
+        _subspace_face_bucket,
+    )
+
+    n_i, log_n_i = int(n), int(logical_n)
+    nb_i, nd_i = int(n_batch), int(n_dense_fit)
+    if n_i < 1 or log_n_i < 1 or nb_i < 1:
+        return []
+    tol = float(recipe["multiplet_relative_tolerance"])
+    rcond = float(n_i * np.finfo(np.float64).eps)
+    eff_room = getattr(eigh_plan, "budget_bytes", None) if room_bytes is None else room_bytes
+    S = jax.ShapeDtypeStruct
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    rep_sh = NamedSharding(mesh, P())
+    mat_abs = S((1, n_i, n_i), jnp.complex128, sharding=face_sh)
+    herm_abs = S((), jnp.float64, sharding=rep_sh)
+
+    targets = [(min(log_n_i, max(1, int(recipe["infinity_width"]))), nb_i)]
+    if nd_i > 0:
+        targets.append((min(log_n_i, max(1, int(recipe["imaginary_width"]))), nb_i * nd_i))
+
+    futs = []
+    for max_w, n_flat in targets:
+        bucket = _subspace_face_bucket(mesh, n_i, max_w, room_bytes=eff_room, itemsize=16)
+        if bucket is None:
+            continue
+        if n_flat >= 2 and n_i < _SUBSPACE_FACE_BATCH_MIN_N:
+            if eigh_plan is None:
+                continue
+            if (
+                (getattr(eigh_plan, "budget_bytes", None) is not None
+                 or getattr(eigh_plan, "batched_route", None) == distrib_la.ROUTE_BATCH_RESHARD)
+                and callable(getattr(eigh_plan, "stack_route", None))
+            ):
+                try:
+                    sr = eigh_plan.stack_route((n_flat, n_i, n_i), jnp.complex128, traced=False)
+                except (AttributeError, TypeError, ValueError):
+                    sr = None
+                if (
+                    sr is not None
+                    and sr.route == distrib_la.ROUTE_BATCH_RESHARD
+                    and int(sr.rounds) < n_flat
+                ):
+                    continue
+        cert_w, ell = bucket
+        kernel = _leading_subspace_face_kernel(mesh, n_i, cert_w, ell, rcond, tol, "complex128")
+        fut = _face_compile_ahead_once(kernel, mat_abs, herm_abs)
+        if fut is not None:
+            futs.append(fut)
+    return futs
+
+
+def _precompile_face_reduce_ahead(
+    mesh,
+    *,
+    width_r: int,
+    stage: int,
+    n: int,
+    widths,
+    infinity_width: int,
+    n_infinity_panels: int,
+    tables,
+    ordered: bool,
+    odd_moments: bool,
+    keep_budget,
+    carrier=None,
+    density_gram=False,
+):
+    """Overlap face-reduction Stage-1, ``pack_panels``, and ``_hermitian_stack`` compiles with ``staged_eigh``."""
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw.tangential_execution import (
+        _even_stage_programs,
+        _hermitian_stack,
+        _stage_programs,
+    )
+    from gw.tangential_local import (
+        _pack_face_bucket_width,
+        _pack_finish,
+        _pack_place,
+        _pack_start,
+        _slab_rows,
+    )
+
+    width_r_i = int(width_r)
+    w_eff = min(width_r_i, max(1, int(stage)))
+    n_i = int(n)
+    py = int(mesh.shape["y"])
+    F = int(tables["order"].shape[-1])
+    side = int(tables["active"].shape[-1])
+    if w_eff < 1 or n_i < 1 or F < 1 or side < 1:
+        return []
+
+    S = jax.ShapeDtypeStruct
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    slab_sh = NamedSharding(mesh, P(None, ("x", "y")))
+    kb = None if keep_budget is None else int(keep_budget)
+    carr = None if carrier is None else int(carrier)
+    futs = []
+
+    # Launch Stage-1 SUMMA GEMM compile first (heaviest executable).
+    if ordered:
+        (stage1, _, _, _), _ = _stage_programs(
+            mesh, True, bool(odd_moments), kb, False, None, carr,
+            density_gram=density_gram,
+        )
+    else:
+        stage1, _, _ = _even_stage_programs(mesh, kb, carr, density_gram=density_gram)
+    points_abs = S((w_eff, F), jnp.complex128)
+    active_abs = S((w_eff, side), jnp.bool_)
+    qod_abs = S((w_eff, n_i, F), jnp.complex128, sharding=face_sh)
+    n_inf = int(n_infinity_panels) if (odd_moments or not ordered) else 0
+    inf_abs = tuple(
+        S((w_eff, n_i, int(infinity_width)), jnp.complex128, sharding=face_sh)
+        for _ in range(n_inf)
+    )
+    s1_args = (points_abs, active_abs, qod_abs, qod_abs, qod_abs, inf_abs)
+    s1_prog = stage1.checked(*s1_args)
+    if hasattr(s1_prog, "lower"):
+        fut = _face_compile_ahead_once(s1_prog, *s1_args)
+        if fut is not None:
+            futs.append(fut)
+
+    # Overlap pack_panels (layout='face') micro-programs for the exact bucketed widths.
+    shapes = ((n_i, "complex128"),) * 3
+    key = (mesh, "face", w_eff, F, shapes)
+    fut = _face_compile_ahead_once(_pack_start(*key))
+    if fut is not None:
+        futs.append(fut)
+    slab_cols = int(mesh.size) * _slab_rows(mesh, n_i) * 2
+    accs_abs = (S((w_eff * F, slab_cols), jnp.float64, sharding=slab_sh),) * 3
+    bucket_widths = [_pack_face_bucket_width(int(w), py) for w in widths]
+    for bw in dict.fromkeys(bucket_widths):
+        panels_abs = (S((w_eff, n_i, bw), jnp.complex128, sharding=face_sh),) * 3
+        dest_abs = S((w_eff, bw), jnp.int32)
+        fut = _face_compile_ahead_once(_pack_place(*key, bw), accs_abs, panels_abs, dest_abs)
+        if fut is not None:
+            futs.append(fut)
+    fut = _face_compile_ahead_once(_pack_finish(*key), accs_abs)
+    if fut is not None:
+        futs.append(fut)
+
+    if not ordered:
+        fut = _face_compile_ahead_once(
+            _hermitian_stack(mesh),
+            S((width_r_i, side, side), jnp.complex128, sharding=face_sh),
+        )
+        if fut is not None:
+            futs.append(fut)
+    return futs
+
+
+def _precompile_even_stage3_ahead(stage3, stage, *, mesh, nq: int, width: int):
+    """Overlap Stage-3 (``even_output_stage``) XLA compile with ``eigh_ritz``."""
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    if not isinstance(stage, dict) or "t" not in stage:
+        return None
+    w_eff = min(int(nq), max(1, int(width)))
+    r_t = int(stage["t"].shape[-1])
+    S = jax.ShapeDtypeStruct
+    stage_abs = jax.tree.map(
+        lambda x: (
+            S(x.shape, x.dtype, sharding=getattr(x, "sharding", None))
+            if getattr(x, "ndim", 0) == 0
+            else S((w_eff, *x.shape[1:]), x.dtype, sharding=getattr(x, "sharding", None))
+        ),
+        stage,
+    )
+    poles_abs = S((w_eff, r_t), jnp.float64, sharding=NamedSharding(mesh, P()))
+    rot_abs = S((w_eff, r_t, r_t), jnp.complex128, sharding=NamedSharding(mesh, P(None, "x", "y")))
+    s3_args = (stage_abs, poles_abs, rot_abs)
+    s3_prog = stage3.checked(*s3_args)
+    if not hasattr(s3_prog, "lower"):
+        return None
+    return _face_compile_ahead_once(s3_prog, *s3_args)
+
+
+def _precompile_face_checks_ahead(
+    round_model,
+    round_signed,
+    *,
+    n: int,
+    mesh_xy,
+    ordered: bool,
+    lean_checks: bool,
+):
+    """Overlap lean ``face_passivity_program`` XLA compile with ``gates`` and Coulomb ``V^{-1/2}``."""
+    if not lean_checks:
+        return None
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw.tangential_execution import face_passivity_program
+
+    check_model = round_signed if (ordered and round_signed) else round_model
+    S = jax.ShapeDtypeStruct
+    check_model_1 = jax.tree.map(
+        lambda a: (
+            S((1, *a.shape[1:]), a.dtype, sharding=getattr(a, "sharding", None))
+            if getattr(a, "ndim", 0) >= 1
+            else S(a.shape, a.dtype, sharding=getattr(a, "sharding", None))
+        ),
+        check_model,
+    )
+    inv_sqrt_1 = S((1, int(n), int(n)), jnp.complex128, sharding=NamedSharding(mesh_xy, P(None, "x", "y")))
+    eta_abs = S((), jnp.float64, sharding=NamedSharding(mesh_xy, P()))
+    prog = face_passivity_program(mesh_xy, bool(ordered))
+    return _face_compile_ahead_once(prog, check_model_1, inv_sqrt_1, eta_abs)
 
 
 @lru_cache(maxsize=16)
@@ -446,6 +723,8 @@ def _face_reduce_even_compact(
         stage = run(stage2, stage, gamma, u)
     del gamma, u
 
+    _precompile_even_stage3_ahead(stage3, stage, mesh=mesh, nq=nq, width=width)
+
     ritz_ctx = ritz_priced(1, ritz_plan, stage["t"]) if ritz_priced is not None else priced(1, ritz_plan, stage["t"])
     with timing.section("decoupled.eigh_ritz"), ritz_ctx:
         poles, rotation = ritz_plan.batched(stage["t"])
@@ -765,6 +1044,11 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         precompile_constructor_entry_ahead(
             mesh_xy, n=n, logical_n=logical_n, n_batch=len(rounds[0][0]),
             n_dense_fit=len(dense_fit), recipe=recipe, native_eigh=eig.native_fn)
+    elif rounds and execution == 'face':
+        _precompile_face_constructor_entry_ahead(
+            mesh_xy, n=n, logical_n=logical_n, n_batch=len(rounds[0][0]),
+            n_dense_fit=len(dense_fit), recipe=recipe, eigh_plan=eig,
+            room_bytes=budget.face_room)
     from common.progress import LoopProgress
     _n_rounds = len(rounds)
     _q_tag = "q" if ordered else "IBZ q"
@@ -957,6 +1241,21 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         stage = stage_width(
                             ledger, stacks_bytes + held_inf + held_states + stage_retained,
                             stage_prog, width_r, live=upstream)
+                        _precompile_face_reduce_ahead(
+                            mesh_xy,
+                            width_r=width_r,
+                            stage=stage,
+                            n=n,
+                            widths=widths,
+                            infinity_width=infinity_width,
+                            n_infinity_panels=len(infinity),
+                            tables=tables,
+                            ordered=ordered,
+                            odd_moments=odd_moments,
+                            keep_budget=keep_budget,
+                            carrier=face_carrier,
+                            density_gram=density_gram,
+                        )
                         stack_row = ledger.reserve(
                             f"scalar.staged.stacks.{len(ledger.entries)}",
                             resident_bytes_per_rank=(
@@ -1138,6 +1437,10 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         mesh_xy=mesh_xy, native_eigh=local_eigh.native_fn,
                         ordered=ordered, all_live=all_rounds_full,
                         lean_checks=lean_checks)
+                elif execution == 'face':
+                    _precompile_face_checks_ahead(
+                        round_model, round_signed, n=n, mesh_xy=mesh_xy,
+                        ordered=ordered, lean_checks=lean_checks)
             with phase("gates"):
                 import numpy as np
                 # Host-side context for the zero-Ritz refusal: the round's own diagnostics.

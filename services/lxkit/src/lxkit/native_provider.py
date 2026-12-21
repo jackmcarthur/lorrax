@@ -1232,6 +1232,49 @@ def _actual_symbol_origin(lib: ctypes.CDLL, symbol: str) -> Path:
 _MPI_RUNTIME_BASENAME = re.compile(r"^libmpi(?:_gnu(?:_[0-9]+)?)?[.]so(?:[.]|$)")
 
 
+_SCAN_REALPATH_LOCAL = threading.local()
+
+
+class _ScopedRealpathMemo:
+    """Single-invocation ``raw -> realpath`` memo spanning one ``open_and_attest`` call.
+
+    Eliminates duplicate NFS ``lstat()``/``realpath()`` walks across the
+    pre-preload and post-``dlopen`` ``/proc/self/maps`` scans inside one
+    ``_open_and_attest_locked`` call, while keeping cross-scan checks
+    (e.g. Step 7 ``reverify_closures``) uncached so a retargeted alias can
+    never be hidden.
+    """
+
+    def __init__(self) -> None:
+        self._entered = False
+
+    def __enter__(self) -> dict[str, Path]:
+        existing = getattr(_SCAN_REALPATH_LOCAL, "memo", None)
+        if existing is not None:
+            return existing
+        memo: dict[str, Path] = {}
+        _SCAN_REALPATH_LOCAL.memo = memo
+        self._entered = True
+        return memo
+
+    def __exit__(self, *_exc) -> None:
+        if self._entered:
+            _SCAN_REALPATH_LOCAL.memo = None
+
+
+def _resolve_realpath_path(raw: str | Path) -> Path:
+    key = os.fspath(raw)
+    memo = getattr(_SCAN_REALPATH_LOCAL, "memo", None)
+    if memo is None:
+        return Path(os.path.realpath(key))
+    hit = memo.get(key)
+    if hit is None:
+        hit = Path(os.path.realpath(key))
+        memo[key] = hit
+        memo[os.fspath(hit)] = hit
+    return hit
+
+
 def _mapped_paths() -> set[Path]:
     try:
         paths: set[str] = set()
@@ -1255,7 +1298,7 @@ def _mapped_paths() -> set[Path]:
         # One DSO has several mappings; non-DSO files (.pyc, .whl, /dev/*,
         # locale-archive, fonts, [anon]) are filtered out before realpath().
         # No cross-scan cache can hide a retargeted alias.
-        return {Path(os.path.realpath(path)) for path in paths}
+        return {_resolve_realpath_path(path) for path in paths}
     except OSError:
         return set()
 
@@ -2036,13 +2079,30 @@ def _preload_closure(record: ClosureRecord, unusable_cls: Type[OSError]) -> None
             e for e in record.entries
             if e.family not in prior and e.role != "attest"
         ]
+        has_process_role = any(e.role == "process" for e in raw_to_open)
+        has_shared_entry = any(not _is_node_local_path(e.path) for e in raw_to_open)
+        cache_path = _disk_sha_cache_path() if has_shared_entry else None
+        warm_marker = (
+            cache_path.with_name(
+                f"dlopen_warm_{hashlib.sha256(record.digest.encode('utf-8')).hexdigest()[:16]}"
+            )
+            if cache_path is not None else None
+        )
+        warm_already = bool(warm_marker is not None and warm_marker.is_file())
         live_by_family: dict[str, list[Path]] = {}
         live_realpaths: set[str] = set()
-        if sys.platform.startswith("linux") and raw_to_open:
+        # Skip the pre-preload /proc/self/maps + realpath walk when no entry
+        # can be relocated (role == "process") and cold-node lock detection is
+        # already satisfied by the warm marker (or all entries are node-local).
+        if (
+            sys.platform.startswith("linux")
+            and raw_to_open
+            and (has_process_role or (has_shared_entry and not warm_already))
+        ):
             live_sonames = _mapped_sonames()
             for mpath, soname in live_sonames.items():
                 mp = Path(mpath)
-                live_realpaths.add(os.path.realpath(mp))
+                live_realpaths.add(os.fspath(_resolve_realpath_path(mp)))
                 live_by_family.setdefault(library_family(soname), []).append(mp)
 
         to_open: list[ClosureEntry] = []
@@ -2060,21 +2120,16 @@ def _preload_closure(record: ClosureRecord, unusable_cls: Type[OSError]) -> None
                             continue
             to_open.append(e)
 
-        unmapped_shared = [
-            e for e in to_open
-            if not _is_node_local_path(e.path)
-            and os.path.realpath(e.path) not in live_realpaths
-        ]
-        cache_path = _disk_sha_cache_path() if unmapped_shared else None
-        warm_marker = (
-            cache_path.with_name(
-                f"dlopen_warm_{hashlib.sha256(record.digest.encode('utf-8')).hexdigest()[:16]}"
-            )
-            if cache_path is not None else None
+        unmapped_shared = (
+            []
+            if warm_already
+            else [
+                e for e in to_open
+                if not _is_node_local_path(e.path)
+                and os.fspath(_resolve_realpath_path(e.path)) not in live_realpaths
+            ]
         )
-        needs_lock = bool(unmapped_shared) and (
-            warm_marker is None or not warm_marker.is_file()
-        )
+        needs_lock = bool(unmapped_shared) and not warm_already
 
         def _open_entries() -> list[ctypes.CDLL]:
             opened: list[ctypes.CDLL] = []
@@ -2544,17 +2599,18 @@ def _open_and_attest_locked(
                                        build_hint=build_hint,
                                        kv_sync=kv_sync)
     check_record_files(record, unusable_cls=unusable_cls, build_hint=build_hint)
-    _preload_closure(record, unusable_cls)
-    try:
-        lib = ctypes.CDLL(str(selected), mode=ctypes.RTLD_GLOBAL)
-        if selected not in _DLOPEN_ORDER:
-            _DLOPEN_ORDER.append(selected)
-    except OSError as exc:
-        raise unusable_cls(
-            f"{selected} exists but could not be loaded: {exc}.  This is a "
-            "BROKEN BUILD OR ENVIRONMENT, not an absent library; inspect its "
-            "runtime dependency closure.") from exc
-    live_sonames = _mapped_sonames() if sys.platform.startswith("linux") else None
+    with _ScopedRealpathMemo():
+        _preload_closure(record, unusable_cls)
+        try:
+            lib = ctypes.CDLL(str(selected), mode=ctypes.RTLD_GLOBAL)
+            if selected not in _DLOPEN_ORDER:
+                _DLOPEN_ORDER.append(selected)
+        except OSError as exc:
+            raise unusable_cls(
+                f"{selected} exists but could not be loaded: {exc}.  This is a "
+                "BROKEN BUILD OR ENVIRONMENT, not an absent library; inspect its "
+                "runtime dependency closure.") from exc
+        live_sonames = _mapped_sonames() if sys.platform.startswith("linux") else None
     enforced = _enforce(record, unusable_cls, build_hint, mapped=live_sonames)
     assert_one_mapped_mpi_runtime(
         unusable_cls=unusable_cls,

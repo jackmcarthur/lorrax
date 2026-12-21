@@ -419,7 +419,8 @@ def test_response_pencil_and_pseudobands_v2_cholqr2_parity():
     z_well = jnp.asarray([0.4 + 0.35j, -0.7 + 0.55j, 1.3 + 0.25j, -1.9 + 0.8j], dtype=jnp.complex128)
     z_rdef = jnp.asarray([0.4 + 0.35j, 0.4 + 0.35j, 0.4 + 0.35j, -0.7 + 0.55j], dtype=jnp.complex128)
     hlo_rp = jax.jit(lambda z, c: rp._pencil(z, c, 1.5, 0.25, size=size, rank=rank)).lower(z_well, cols).as_text().lower()
-    assert ("potrf" in hlo_rp or "cholesky" in hlo_rp) and ("triangular_solve" in hlo_rp or "trsm" in hlo_rp)
+    # W44: response_pencil replaced failing batched_chol_qr2 + dilation with QR-based rSVD.
+    assert "potrf" not in hlo_rp and "cholesky" not in hlo_rp
     for zps in (z_well, z_rdef):
         s_g, sh_g = jax.jit(lambda z, c: rp._pencil(z, c, 1.5, 0.25, size=size, rank=rank))(zps, cols)
         s_r, sh_r = jax.jit(lambda z, c: _pencil_ref(z, c, 1.5, 0.25, size=size, rank=rank))(zps, cols)
@@ -4139,10 +4140,10 @@ def test_w18_response_pencil_pow2_buckets_and_parity(monkeypatch):
             rtol=2e-7, atol=2e-8,
         )
 
-    # ROCm leg remains unbucketed exact shapes.
+    # W44: ROCm leg enables power-of-2 bucketing via rank-k rSVD (no degenerate dilation).
     monkeypatch.setattr(lxkit, "device_vendor", lambda _dev: "rocm")
-    assert rp._use_bucketed_pencil() is False
-    assert rp._compile_key((1500, 16, 120)) == ("exact", 1500, 16, 120)
+    assert rp._use_bucketed_pencil() is True
+    assert rp._compile_key((1500, 16, 120)) == ("bucket", 2048, 2048)
 
 
 # ---------------------------------------------------------------------------

@@ -152,7 +152,7 @@ _DEFERRED_EXPORTS = frozenset({
     "vq_interp", "deck_flag_rows", "exb_method_rows", "exb_parameter_rows",
     "exciton_band_results_lines", "galerkin_rows", "locality_rows",
     "lorrax_dat_header", "path_node_lines", "qpath_label_string",
-    "device_put_process_local", "eigh_local", "_mesh_key",
+    "device_put_process_local", "eigh_local", "svd_local", "_mesh_key",
 })
 
 if TYPE_CHECKING:
@@ -172,7 +172,7 @@ if TYPE_CHECKING:
     vq_interp = deck_flag_rows = exb_method_rows = exb_parameter_rows = _LAZY
     exciton_band_results_lines = galerkin_rows = locality_rows = _LAZY
     lorrax_dat_header = path_node_lines = qpath_label_string = _LAZY
-    device_put_process_local = eigh_local = _mesh_key = _LAZY
+    device_put_process_local = eigh_local = svd_local = _mesh_key = _LAZY
 
 
 def _load_deps():
@@ -192,7 +192,7 @@ def _load_deps():
     from common.production_report import emit_file_written, emit_milestone
     from common.report_blocks import Setting
     from common.scientific_output import abs_path, band_range, policy
-    from distrib_la import eigh_local, mesh_key as _mesh_key
+    from distrib_la import eigh_local, mesh_key as _mesh_key, svd_local
     from .bse_deck import find_restart_file as _find_restart_file
     from .bse_davidson_helpers import payload_w_r
     from .bse_stack_matvec import maybe_real_w_r
@@ -866,7 +866,7 @@ def _polar_unitary_and_mean_sv(s_mat):
         return X_ns, jnp.mean(jnp.real(jnp.sum(jnp.conj(X_ns) * s_mat, axis=-1)))
 
     def _from_svd(_):
-        W, sv, Vh = jnp.linalg.svd(s_mat, full_matrices=False)
+        W, sv, Vh = svd_local(s_mat, full_matrices=False)
         return jnp.matmul(W, Vh), jnp.mean(sv)
 
     return lax.cond(use_ns, _from_ns, _from_svd, operand=None)
@@ -1528,12 +1528,70 @@ def _log_stability(solver, nQ, log):
             f"meV at Q row {iq} ({n_bad} Q with unstable or non-positive roots)")
 
 
+def _prewarm_exb_kgrid(
+    mesh_xy,
+    kgrid,
+    *,
+    kgrid_fine=None,
+    ns: int = 1,
+    n_val: int | None = None,
+    n_cond: int | None = None,
+    tda: bool = True,
+    v_real: bool | None = None,
+    include_grid: bool = True,
+    include_outer_decode: bool = True,
+) -> None:
+    """Best-effort leader-partitioned BSE k-grid / outer-decode prewarm."""
+    if mesh_xy is None:
+        return
+    try:
+        from ffi import fft as _ffi_fft
+        coarse_pw = tuple(int(x) for x in kgrid)
+        pw_grids = [coarse_pw]
+        if kgrid_fine:
+            kf_toks = [int(t) for t in str(kgrid_fine).replace(",", " ").split()]
+            if len(kf_toks) == 3 and min(kf_toks) >= 1:
+                fine_pw = tuple(kf_toks)
+                if fine_pw != coarse_pw:
+                    pw_grids.append(fine_pw)
+        for pw_kgrid in pw_grids:
+            _ffi_fft.prewarm_bse_kgrid(
+                mesh_xy,
+                pw_kgrid,
+                ns=int(ns),
+                leader_partition=True,
+                n_val=None if n_val is None else int(n_val),
+                n_cond=None if n_cond is None else int(n_cond),
+                tda=bool(tda),
+                v_real=v_real,
+                include_grid=bool(include_grid),
+                include_outer_decode=bool(include_outer_decode),
+            )
+    except Exception as _pw_exc:  # noqa: BLE001
+        _LOGGER.debug("[exciton_bands] BSE k-grid prewarm skipped: %s", _pw_exc)
+
+
 def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_q0,
                  *, cert_rows=(), Qpath=None, sym=None, kgrids=(), head_mbz=False,
-                 centroids_frac=None, fft_grid=None):
+                 centroids_frac=None, fft_grid=None, w_r=None, ns: int = 1):
     """The per-Q lowest-``n_eig`` solver of the band scan: the Davidson (cap
     ``max(30, min(200, n_phys // 2))`` iterations)."""
     _load_deps()
+    _v_real = (
+        None if w_r is None
+        else (getattr(getattr(w_r, "dtype", None), "kind", None) != "c")
+    )
+    _prewarm_exb_kgrid(
+        mesh_xy,
+        (nkx, nky, nkz),
+        ns=int(ns),
+        n_val=int(n_val),
+        n_cond=int(n_cond),
+        tda=not bool(getattr(args, "full_bse", False)),
+        v_real=_v_real,
+        include_grid=False,
+        include_outer_decode=True,
+    )
     n_phys = int(n_cond) * int(n_val) * nkx * nky * nkz
     if cert_rows:
         log.info(f"  [refit-cert] Davidson residual for both comparison rows: "
@@ -3133,6 +3191,19 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
     deck_mem_gb = float(params.get("memory_per_device_gb") or 0.0)
     from common.gpu_utils import resolve_device_budget_gb
     resolve_device_budget_gb(deck_mem_gb)
+    _mesh_pw = getattr(getattr(report, "runtime", None), "mesh", None)
+    if _mesh_pw is not None:
+        _prewarm_exb_kgrid(
+            _mesh_pw,
+            wfn.kgrid,
+            kgrid_fine=params.get("kgrid_fine"),
+            ns=int(getattr(wfn, "nspinor", 1) or 1),
+            n_val=int(args.n_val) if getattr(args, "n_val", None) is not None else None,
+            n_cond=int(args.n_cond) if getattr(args, "n_cond", None) is not None else None,
+            tda=not bool(getattr(args, "full_bse", False)),
+            include_grid=True,
+            include_outer_decode=False,
+        )
     from common.input_preflight import InputFileSpec, validate_input_files
     from common.report_blocks import symmetry_inline_text
 
@@ -4098,7 +4169,8 @@ def main(argv=None):
                               cert_rows=tuple(cert_idx_u) + tuple(range(nQ_u, nQ_u + n_cert)),
                               Qpath=Qpath_u, sym=sym,
                               kgrids=tuple(dedup_kgrids), head_mbz=head_mbz,
-                              centroids_frac=centroids_frac_dedup, fft_grid=fft_grid_dedup)
+                              centroids_frac=centroids_frac_dedup, fft_grid=fft_grid_dedup,
+                              w_r=W_R, ns=int(data["psi_c_X"].shape[2]))
         tick("w_r_and_build", t0)
         stages.result(f"W_R on {nkx} x {nky} x {nkz}; "
                       + (f"full BSE, {args.full_solver} solver, " if partner is not None else

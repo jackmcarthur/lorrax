@@ -38,7 +38,8 @@ namespace lorrax_ffi::kbox_plane {
 
 static constexpr long long kLds = LRX_LEG_BLOCK_LDS;   // 64 KiB on ROCM (common/leg.h)
 static constexpr int kAxisMax = 40;                     // the stage's direct-DFT line
-static constexpr int kThreads = 256;
+static constexpr int kThreads256 = 256;
+static constexpr int kThreads512 = 512;
 static constexpr int kNoMax = 16;
 static constexpr int kGridCap = 110 * 16;               // grid-stride: 110 CUs (kbox_unfold_ffi.cc)
 
@@ -53,10 +54,19 @@ struct PlaneGeo {                                       // kbox_plane_kernel.h, 
     int pl[4], pr[4], cl[4], cr[4];
 };
 
+static int use_bank_xor(int nkx, int nky, int nkz) {
+    return (nkx * nky * nkz == 64) ? 1 : 0;
+}
+
+static long long bank_rs(int nkx, int nky, int nkz) {
+    return use_bank_xor(nkx, nky, nkz) ? 64LL : lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+}
+
 // Output columns per tile (ffi.fft.kdft_plane_no mirrors it): the most (<= kNoMax) whose
-// (eq_win ? 1 : 2) * ns^2 padded columns each fit half the LDS, else all of it; 0 when one does not fit.
+// (eq_win ? 1 : 2) * ns^2 columns (unpadded XOR-swizzled RS=64 at NK==64 -> no=4 in 32 KiB)
+// each fit half the LDS, else all of it; 0 when one does not fit.
 static int plan_no(int nkx, int nky, int nkz, int ns, int eq_win) {
-    const long long per = (eq_win ? 1LL : 2LL) * ns * ns * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+    const long long per = (eq_win ? 1LL : 2LL) * ns * ns * 16 * bank_rs(nkx, nky, nkz);
     for (long long budget : {kLds / 2, kLds}) {
         const long long no = std::min<long long>(kNoMax, budget / per);
         if (no >= 1) return static_cast<int>(no);
@@ -64,7 +74,7 @@ static int plan_no(int nkx, int nky, int nkz, int ns, int eq_win) {
     return 0;
 }
 
-struct Built { rtc::Function fn = nullptr; int no = 0; long long smem = 0; };
+struct Built { rtc::Function fn = nullptr; int no = 0; int threads = kThreads256; long long smem = 0; };
 using Key = std::tuple<int, int, int, int, int, int, int>;   // dev, nkx, nky, nkz, ns, conj_close, eq_win
 static std::mutex g_mu;
 static std::map<Key, Built> g_cache;
@@ -81,17 +91,27 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int conj_close, int e
     if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
     if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kdft-kconv-plane-build", "(cached failure) " + it->second);
     const int no = plan_no(nkx, nky, nkz, ns, ew);
+    const int bx = use_bank_xor(nkx, nky, nkz);
+    const long long rs = bank_rs(nkx, nky, nkz);
     if (no == 0) {
         std::ostringstream os;
         os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") ns=" << ns
            << (ew ? " eq_win=1" : "") << ", whose output column needs "
-           << (ew ? 1LL : 2LL) * ns * ns * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs()
+           << (ew ? 1LL : 2LL) * ns * ns * 16 * rs
            << " B (" << (ew ? "" : "2 ") << "ns^2 padded columns); want it in a "
            << "block's " << kLds / 1024 << " KiB of LDS; the router keeps such grids on XLA (ffi.fft.kdft_plane_refusal)";
         return fail("kdft-kconv-plane-tile", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
     const int nk = nkx * nky * nkz;
-    const int zr = (no * nk + kThreads - 1) / kThreads;
+    const int max_axis = std::max({nkx, nky, nkz});
+    const int tr = no * (ew ? 1 : 2) * ns * ns;
+    const int lines_min = nk / max_axis;
+    const long long smem = (ew ? 1LL : 2LL) * ns * ns * no * 16 * rs;
+    // On NK==64 BANK_XOR grids with max_axis <= 8 (4x4x4, 8x8x1), run 512 threads at 2 blocks/CU
+    // (16 waves/CU = 4 waves/SIMD) in exact <= 32 KiB LDS to hide HBM latency on D & F reads.
+    const int threads = (bx && max_axis <= 8 && tr * lines_min >= 256) ? kThreads512 : kThreads256;
+    const int minb = (bx && max_axis <= 8 && smem <= kLds / 2) ? 2 : 1;
+    const int zr = (no * nk + threads - 1) / threads;
     std::string arch;
     LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
     rtc::Program prog;
@@ -102,16 +122,19 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int conj_close, int e
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch),
                  "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
                  "-DLRX_NS=" + std::to_string(ns), "-DLRX_NO=" + std::to_string(no),
-                 "-DLRX_NT=" + std::to_string(kThreads), "-DLRX_ZR=" + std::to_string(zr),
+                 "-DLRX_NT=" + std::to_string(threads), "-DLRX_MINB=" + std::to_string(minb),
+                 "-DLRX_ZR=" + std::to_string(zr),
                  "-DLRX_CONJ_CLOSE=" + std::to_string(cc),
-                 "-DLRX_EQ_WIN=" + std::to_string(ew)};
+                 "-DLRX_EQ_WIN=" + std::to_string(ew),
+                 "-DLRX_BANK_XOR=" + std::to_string(bx)};
+    prog.extra_key = "kbox-plane-v2";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
     if (!dir.empty()) {
         std::ostringstream name;
         name << dir << "/kbox_m6_" << nkx << "x" << nky << "x" << nkz << "_ns" << ns
-             << (cc ? "_cc" : "") << (ew ? "_eq" : "") << "_" << rtc::arch_tag(arch)
+             << (cc ? "_cc" : "") << (ew ? "_eq" : "") << (bx ? "_bx" : "") << "_" << rtc::arch_tag(arch)
              << "_" << key_hex << rtc::kImageExt;
         path = name.str();
     }
@@ -124,11 +147,12 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int conj_close, int e
     Built b;
     b.fn = img.fn;
     b.no = no;
-    b.smem = (ew ? 1LL : 2LL) * ns * ns * no * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+    b.threads = threads;
+    b.smem = smem;
     if (!img.from_disk)
-        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=6 kgrid=(%d,%d,%d) ns=%d%s%s %s no=%d threads=%d lds=%lld B"
+        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=6 kgrid=(%d,%d,%d) ns=%d%s%s%s %s no=%d threads=%d lds=%lld B"
                      " in %.1f ms%s\n", img.rebuilt_bad ? "rebuilt (cached image refused)" : "built", nkx, nky, nkz, ns,
-                     cc ? " cc" : "", ew ? " eq" : "", arch.c_str(), no, kThreads, b.smem, img.ms,
+                     cc ? " cc" : "", ew ? " eq" : "", bx ? " bx" : "", arch.c_str(), no, threads, b.smem, img.ms,
                      img.stored ? " (stored)" : "");
     *out = &g_cache.emplace(key, b).first->second;
     return ffi::Error::Success();
@@ -178,7 +202,8 @@ static ffi::Error PlaneImpl(lrx::gpu::Stream stream, ffi::AnyBuffer D, ffi::AnyB
     void* up = U->untyped_data();
     void* args[] = {(void*)&dp, (void*)&fp, (void*)&up, (void*)&g};
     const long long blocks = std::min<long long>((g.ncols + b->no - 1) / b->no, kGridCap);
-    const rtc::Result r = rtc::driver_api().LaunchKernel(b->fn, static_cast<unsigned>(blocks), 1, 1, kThreads, 1, 1,
+    const rtc::Result r = rtc::driver_api().LaunchKernel(b->fn, static_cast<unsigned>(blocks), 1, 1,
+                                                         static_cast<unsigned>(b->threads), 1, 1,
                                                          static_cast<unsigned>(b->smem), reinterpret_cast<rtc::Stream>(stream),
                                                          args, nullptr);
     if (r != rtc::kOk) return fail("kdft-kconv-plane-launch", LRX_MODULE_API "ModuleLaunchKernel: " + rtc::err_string(r));

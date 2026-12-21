@@ -38,6 +38,7 @@
 #include <tuple>
 #include <utility>
 
+#include "../common/c_abi.h"
 #include "../common/ffi_helpers.h"
 #include "../common/gpu_runtime.h"
 #include "../common/leg.h"
@@ -107,7 +108,8 @@ static bool mfma_target(const std::string& arch) {
 //   * U kernel and scalar decode: prefers 8x8 or 4x8 in half LDS (2+ blocks/CU), else balanced
 //     8x8 / 4x8 / 4x4 in full LDS (4x-8x L/R reuse and 64-128 B coalesced stores; unblocks
 //     4x4x4, 8x8x1, 12x12x1, 6x6x6), else smaller fallback tiles (2x4, 1x8, 1x4, 1x2, 1x1).
-static Tile plan_tile(int nkx, int nky, int nkz, int reg_mode, int bank_xor, bool use_mfma) {
+static Tile plan_tile(int nkx, int nky, int nkz, int reg_mode, int bank_xor, bool use_mfma,
+                      bool prefer_half_lds = false) {
     const long long col = 16LL * bank_rs(nkx, nky, nkz, reg_mode, bank_xor);
     const int nk = nkx * nky * nkz;
     const int lines_min = nk / std::max({nkx, nky, nkz});
@@ -126,8 +128,9 @@ static Tile plan_tile(int nkx, int nky, int nkz, int reg_mode, int bank_xor, boo
     if (64LL * col <= kLds / 2) return make_tile(8, 8);
     if (32LL * col <= kLds / 2) {
         // When 4x8 yields fewer than 512 lines (e.g. 8x8x1: 32 * 8 = 256) and 8x8 fits kLds,
-        // prefer 8x8 (512 lines = 1/thr at 512 thr, 1.5x fewer L+R global loads).
-        if (32 * lines_min < kThreads && 64LL * col <= kLds) return make_tile(8, 8);
+        // prefer 8x8 for U (512 lines = 1/thr at 512 thr, 1.5x fewer L+R global loads), unless
+        // prefer_half_lds requests 2 blocks/CU residency (e.g. nc <= 8 scalar decode).
+        if (!prefer_half_lds && 32 * lines_min < kThreads && 64LL * col <= kLds) return make_tile(8, 8);
         return make_tile(4, 8);
     }
     const std::pair<int, int> full_bal[] = {{8, 8}, {4, 8}, {4, 4}};
@@ -186,6 +189,7 @@ struct Built {
     rtc::Function fn = nullptr;
     Tile tile;
     int threads = 0;
+    int minb = 1;
     int reg_mode = 0;
     int use_mfma = 0;
     int n_cblk = 1;
@@ -213,9 +217,15 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
     const int nk = nkx * nky * nkz;
     const int reg_mode = select_reg_mode(nkx, nky, nkz);
     const int bank_xor = (reg_mode == 0 && nk == 64) ? 1 : 0;
+    const long long col_bytes = 16LL * bank_rs(nkx, nky, nkz, reg_mode, bank_xor);
+    // For nc <= 8, MFMA 4x16 wastes >= 50% of its 16 M-rows (effective 11.95 TF/s == scalar FP64
+    // VALU) while occupying 64 KiB LDS + 128 AGPRs (1 block/CU, 96/110 CU fill). When a half-LDS
+    // balanced tile (8x8 or 4x8, <= 32 KiB) fits, scalar decode keeps 0 AGPRs, e_kc = 1 (32 VGPRs)
+    // and runs at 2 blocks/CU filling all 110 CUs.
+    const bool scalar_half_lds = (nc > 0 && nc <= 8) && (32LL * col_bytes <= kLds / 2);
 
     int use_mfma = 0, mb_chunk = 1, n_cblk = 1, nc_chunk = std::max(nc, 1);
-    if (nc > 0 && mfma_target(arch)) {
+    if (nc > 0 && !scalar_half_lds && mfma_target(arch)) {
         constexpr int nw = kThreads / 64;
         const int kw = (nk + nw - 1) / nw;
         const int mb16 = (nc + 15) / 16;
@@ -234,11 +244,12 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
         }
     }
 
-    const Tile t = plan_tile(nkx, nky, nkz, reg_mode, bank_xor, use_mfma != 0);
+    const Tile t = plan_tile(nkx, nky, nkz, reg_mode, bank_xor, use_mfma != 0,
+                             /*prefer_half_lds=*/scalar_half_lds);
     if (t.xb == 0) {
         std::ostringstream os;
         os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") whose padded column needs "
-           << 16LL * bank_rs(nkx, nky, nkz, reg_mode, bank_xor) << " B; want it in a block's " << kLds / 1024
+           << col_bytes << " B; want it in a block's " << kLds / 1024
            << " KiB of LDS (the outer load's resident k-box tile); the router keeps such grids on the XLA "
               "encode + kdft mode 2 chain (ffi.fft.klead_outer_refusal)";
         return fail("kdft-kconv-outer-tile", os.str(), ffi::ErrorCode::kInvalidArgument);
@@ -253,6 +264,10 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
         threads = (t.bpc >= 2 && t.xb * t.yb * lines_min <= 256) ? 256 : kThreads;
     } else if (use_mfma) {
         threads = kThreads;
+    } else if (scalar_half_lds) {
+        const long long kc = static_cast<long long>(nk) * nc;
+        threads = (kc <= 256) ? 256 : kThreads;
+        e_kc = static_cast<int>((kc + threads - 1) / threads);
     } else {
         const long long kc = static_cast<long long>(nk) * nc;
         long long cand = (kc + threads - 1) / threads;
@@ -270,6 +285,8 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
         }
         e_kc = static_cast<int>(cand);
     }
+    const int max_axis = std::max({nkx, nky, nkz});
+    const int minb = (!use_mfma && t.bpc >= 2 && threads <= kThreads && max_axis <= 8) ? 2 : 1;
 
     rtc::Program prog;
     prog.src = kKernelSrc;
@@ -280,7 +297,8 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
                  "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky),
                  "-DLRX_NZ=" + std::to_string(nkz), "-DLRX_K=" + std::to_string(K),
                  "-DLRX_XB=" + std::to_string(t.xb), "-DLRX_YB=" + std::to_string(t.yb),
-                 "-DLRX_NT=" + std::to_string(threads), "-DLRX_CONJ=" + std::to_string(conj),
+                 "-DLRX_NT=" + std::to_string(threads), "-DLRX_MINB=" + std::to_string(minb),
+                 "-DLRX_CONJ=" + std::to_string(conj),
                  "-DLRX_DECODE=" + std::to_string(nc > 0 ? 1 : 0), "-DLRX_NC=" + std::to_string(std::max(nc, 1)),
                  "-DLRX_VREAL=" + std::to_string(vreal), "-DLRX_REGMODE=" + std::to_string(reg_mode),
                  "-DLRX_BANK_XOR=" + std::to_string(bank_xor),
@@ -288,7 +306,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
                  "-DLRX_MB_CHUNK=" + std::to_string(mb_chunk),
                  "-DLRX_NC_CHUNK=" + std::to_string(nc_chunk),
                  "-DLRX_E_KC=" + std::to_string(e_kc)};
-    prog.extra_key = "kconv-outer-v2";
+    prog.extra_key = "kconv-outer-v3";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
@@ -320,6 +338,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
     b.fn = img.fn;
     b.tile = t;
     b.threads = threads;
+    b.minb = minb;
     b.reg_mode = reg_mode;
     b.use_mfma = use_mfma;
     b.n_cblk = n_cblk;
@@ -456,8 +475,11 @@ static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocato
     const long long n_cblk = b->n_cblk;
     const long long citems = n_cblk * items;
     const long long slot_bytes = nk * b->nc_chunk * b->tile.yb * 16;
-    // MFMA decode runs at 512 threads (~200 regs/lane -> 1 resident block/CU on gfx90a).
-    const int eff_bpc = b->use_mfma ? 1 : b->tile.bpc;
+    // MFMA decode runs at 512 threads (~200 regs/lane -> 1 resident block/CU on gfx90a);
+    // scalar half-LDS decode with minb=2 achieves up to min(bpc, 1024/threads) blocks/CU.
+    const int eff_bpc = b->use_mfma
+        ? 1
+        : std::min(b->tile.bpc, std::max(1, (b->minb >= 2 ? 1024 : 512) / b->threads));
     const long long resident = static_cast<long long>(kCUs) * eff_bpc;
     const DecodePlan dp = plan_decode_grid(
         citems, pairs, bt, resident, slot_bytes, nk * g.na * g.mx * g.nb * g.my * 16);
@@ -496,6 +518,26 @@ static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocato
 }
 
 }  // namespace lorrax_ffi::kconv_outer_rocm
+
+extern "C" int LRX_C_ENTRY(lrx_kconv_outer_prebuild)(int dev, int nkx, int nky, int nkz, int K, int conj, int nc,
+                                                     int vreal, const char* cache_dir, char* why, int why_len) {
+    auto say = [&](const std::string& m) {
+        if (why && why_len > 0) std::snprintf(why, static_cast<size_t>(why_len), "%s", m.c_str());
+        return 1;
+    };
+    if (nkx < 1 || nky < 1 || nkz < 1 || nkx > lorrax_ffi::kconv_outer_rocm::kAxisMax ||
+        nky > lorrax_ffi::kconv_outer_rocm::kAxisMax || nkz > lorrax_ffi::kconv_outer_rocm::kAxisMax || K < 1 ||
+        nc < 0)
+        return say("invalid kconv_outer prebuild parameters");
+    int prev = 0;
+    if (dev >= 0 && (lrx::gpu::get_device(&prev) != lrx::gpu::kSuccess || lrx::gpu::set_device(dev) != lrx::gpu::kSuccess))
+        return say("could not select device " + std::to_string(dev));
+    const lorrax_ffi::kconv_outer_rocm::Built* b = nullptr;
+    const xla::ffi::Error e = lorrax_ffi::kconv_outer_rocm::build(
+        nkx, nky, nkz, K, conj ? 1 : 0, nc, vreal ? 1 : 0, cache_dir ? cache_dir : "", &b);
+    if (dev >= 0) lrx::gpu::set_device(prev);
+    return e.success() ? 0 : say(e.message());
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     KDftKconvKleadOuterFfi, lorrax_ffi::kconv_outer_rocm::KleadOuter,

@@ -227,15 +227,14 @@ __device__ __forceinline__ void lrx_spin_apply_same(const lrx_c2 (&u)[SL][SL],
     }
 }
 
-// One (k, x, y) pair's typed unfold g[c][d] and spin actions (aligned load_ns + hoisted nph).
-template <int SL, int SR>
+// One (k, x, y) pair's typed unfold g[c][d] and (optionally) both spin actions (aligned load_ns + hoisted nph).
+template <int SL, int SR, bool LoadR = true>
 __device__ __forceinline__ void lrx_unfold_pair(const lrx_c2* __restrict__ gp, const lrx_c2* __restrict__ gt,
                                                 const UnfoldTab& t, int k, long long xx, long long yy,
                                                 lrx_c2 (&g)[SL][SR], lrx_c2 (&u)[SL][SL], lrx_c2 (&ur)[SR][SR]) {
     const lrx_c2* __restrict__ mph = reinterpret_cast<const lrx_c2*>(t.mph);
     const lrx_c2* __restrict__ nph = reinterpret_cast<const lrx_c2*>(t.nph);
     const lrx_c2* __restrict__ spin = reinterpret_cast<const lrx_c2*>(t.spin);
-    const lrx_c2* __restrict__ spin_r = reinterpret_cast<const lrx_c2*>(t.spin_r ? t.spin_r : t.spin);
     const bool anti = t.trs[k] != 0, conj_row = anti && t.conj_trs == 1, conj_src = anti && t.conj_trs == 2;
     const lrx_c2* src = ((anti && t.conj_trs == 0) ? gt : gp) + static_cast<long long>(t.row[k]) * t.ml * t.nl;
     int ls[SL], rs[SR];
@@ -265,10 +264,15 @@ __device__ __forceinline__ void lrx_unfold_pair(const lrx_c2* __restrict__ gp, c
     for (int a = 0; a < SL; ++a)
 #pragma unroll
         for (int b = 0; b < SL; ++b) u[a][b] = spin[(static_cast<long long>(k) * SL + a) * SL + b];
+    if constexpr (LoadR) {
+        const lrx_c2* __restrict__ spin_r = reinterpret_cast<const lrx_c2*>(t.spin_r ? t.spin_r : t.spin);
 #pragma unroll
-    for (int a = 0; a < SR; ++a)
+        for (int a = 0; a < SR; ++a)
 #pragma unroll
-        for (int b = 0; b < SR; ++b) ur[a][b] = spin_r[(static_cast<long long>(k) * SR + a) * SR + b];
+            for (int b = 0; b < SR; ++b) ur[a][b] = spin_r[(static_cast<long long>(k) * SR + a) * SR + b];
+    } else {
+        (void)ur;
+    }
 }
 
 // ---- Two-stage (y, x) IBZ output pruning helpers (unsigned short tables, safe for NZ <= 65535) ---
@@ -449,7 +453,7 @@ struct M7Load {                                // direct Load: whole spin groups
             const long long rx = pr / my, yy = pr - rx * my, xx = lrx_x_of(xb, rx);
             if (c < ncols && pr < pairs && xx < xb.mx) {
                 lrx_c2 g[NS][NS], u[NS][NS], ur[NS][NS], out[NS][NS];
-                lrx_unfold_pair<NS, NS>(gp, gt, *t, k, xx, yy, g, u, ur);
+                lrx_unfold_pair<NS, NS, false>(gp, gt, *t, k, xx, yy, g, u, ur);
                 lrx_spin_apply_same<NS>(u, g, out);
 #pragma unroll
                 for (int a = 0; a < NS; ++a)
@@ -915,6 +919,7 @@ struct M7WedgeLoad {
     const UnfoldTab *t, *tw;
     const WedgeArgs* wa;
     long long my, pairs;
+    bool g_spin_id, w_spin_id;
     template <class View>
     __device__ void direct(const View& view, int k0, int k1, long long col0, int width, long long) const {
         const XBlock xb = lrx_x_block(*t);
@@ -924,21 +929,72 @@ struct M7WedgeLoad {
             const long long pr = col0 / TGRP + j;
             const long long rx = pr / my, yy = pr - rx * my, xx = lrx_x_of(xb, rx);
             if (pr < pairs && xx < xb.mx) {
-                lrx_c2 g[NS][NS], u[NS][NS], ur[NS][NS], out[NS][NS];
-                lrx_unfold_pair<NS, NS>(gp, gt, *t, k, xx, yy, g, u, ur);
-                lrx_spin_apply_same<NS>(u, g, out);
+                if constexpr (NS == 1 && WA == 1 && WB == 1) {
+                    // Scalar G & W fast-path: skip spin global loads and spin matmuls whenever
+                    // the block-prechecked +-1 spin identity holds (all physical scalar runs),
+                    // and skip phase/row loads on empty (ls < 0 || rs < 0) cells.
+                    lrx_c2 gv{0.0, 0.0};
+                    {
+                        const int ls = t->lsrc[static_cast<long long>(k) * t->ml + xx];
+                        const int rs = t->rsrc[static_cast<long long>(k) * t->nl + yy];
+                        if (ls >= 0 && rs >= 0) {
+                            const bool anti = t->trs[k] != 0;
+                            const lrx_c2* src = ((anti && t->conj_trs == 0) ? gt : gp)
+                                                + static_cast<long long>(t->row[k]) * t->ml * t->nl;
+                            lrx_c2 sv = src[static_cast<long long>(ls) * t->nl + rs];
+                            if (anti && t->conj_trs == 2) sv.y = -sv.y;
+                            const lrx_c2 mp = reinterpret_cast<const lrx_c2*>(t->mph)[static_cast<long long>(k) * t->ml + xx];
+                            const lrx_c2 np = reinterpret_cast<const lrx_c2*>(t->nph)[static_cast<long long>(k) * t->nl + yy];
+                            gv = lrx_mulf(lrx_mulf(mp, sv), np);
+                            if (anti && t->conj_trs == 1) gv.y = -gv.y;
+                            if (!g_spin_id) {
+                                const lrx_c2 u0 = reinterpret_cast<const lrx_c2*>(t->spin)[k];
+                                const double s = fma(u0.x, u0.x, u0.y * u0.y);
+                                gv = lrx_c2{gv.x * s, gv.y * s};
+                            }
+                        }
+                    }
+                    view(k, j * TGRP) = gv;
+                    lrx_c2 wv{0.0, 0.0};
+                    {
+                        const int ls = tw->lsrc[static_cast<long long>(k) * tw->ml + xx];
+                        const int rs = tw->rsrc[static_cast<long long>(k) * tw->nl + yy];
+                        if (ls >= 0 && rs >= 0) {
+                            const bool anti = tw->trs[k] != 0;
+                            const lrx_c2* src = ((anti && tw->conj_trs == 0) ? wa->wt : wa->wp)
+                                                + static_cast<long long>(tw->row[k]) * tw->ml * tw->nl;
+                            lrx_c2 sv = src[static_cast<long long>(ls) * tw->nl + rs];
+                            if (anti && tw->conj_trs == 2) sv.y = -sv.y;
+                            const lrx_c2 mp = reinterpret_cast<const lrx_c2*>(tw->mph)[static_cast<long long>(k) * tw->ml + xx];
+                            const lrx_c2 np = reinterpret_cast<const lrx_c2*>(tw->nph)[static_cast<long long>(k) * tw->nl + yy];
+                            wv = lrx_mulf(lrx_mulf(mp, sv), np);
+                            if (anti && tw->conj_trs == 1) wv.y = -wv.y;
+                            if (!w_spin_id) {
+                                const lrx_c2 wl = reinterpret_cast<const lrx_c2*>(tw->spin)[k];
+                                const lrx_c2 wr = reinterpret_cast<const lrx_c2*>(tw->spin_r ? tw->spin_r : tw->spin)[k];
+                                const lrx_c2 lft = lrx_mulf(wl, wv);
+                                wv = lrx_c2{fma(lft.x, wr.x, lft.y * wr.y), fma(lft.y, wr.x, -(lft.x * wr.y))};
+                            }
+                        }
+                    }
+                    view(k, j * TGRP + 1) = wv;
+                } else {
+                    lrx_c2 g[NS][NS], u[NS][NS], ur[NS][NS], out[NS][NS];
+                    lrx_unfold_pair<NS, NS, false>(gp, gt, *t, k, xx, yy, g, u, ur);
+                    lrx_spin_apply_same<NS>(u, g, out);
 #pragma unroll
-                for (int a = 0; a < NS; ++a)
+                    for (int a = 0; a < NS; ++a)
 #pragma unroll
-                    for (int b = 0; b < NS; ++b) view(k, j * TGRP + a * NS + b) = out[a][b];
-                lrx_c2 wg[WA][WB], wu[WA][WA], wur[WB][WB];
-                lrx_unfold_pair<WA, WB>(wa->wp, wa->wt, *tw, k, xx, yy, wg, wu, wur);
+                        for (int b = 0; b < NS; ++b) view(k, j * TGRP + a * NS + b) = out[a][b];
+                    lrx_c2 wg[WA][WB], wu[WA][WA], wur[WB][WB];
+                    lrx_unfold_pair<WA, WB>(wa->wp, wa->wt, *tw, k, xx, yy, wg, wu, wur);
 #pragma unroll
-                for (int a = 0; a < WA; ++a) {
-                    lrx_c2 wout[WB];
-                    lrx_spin_row<WA, WB>(wu, wur, wg, a, wout);
+                    for (int a = 0; a < WA; ++a) {
+                        lrx_c2 wout[WB];
+                        lrx_spin_row<WA, WB>(wu, wur, wg, a, wout);
 #pragma unroll
-                    for (int b = 0; b < WB; ++b) view(k, j * TGRP + SS + a * WB + b) = wout[b];
+                        for (int b = 0; b < WB; ++b) view(k, j * TGRP + SS + a * WB + b) = wout[b];
+                    }
                 }
             } else {
 #pragma unroll
@@ -954,21 +1010,46 @@ __device__ __forceinline__ void m7w_load_inv_g_only(lrx_c2* __restrict__ bank,
                                                     const lrx_c2* __restrict__ gp,
                                                     const lrx_c2* __restrict__ gt,
                                                     const UnfoldTab& t, long long my,
-                                                    long long pairs, long long p0, long long p_end) {
+                                                    long long pairs, long long p0, long long p_end,
+                                                    bool g_spin_id) {
     const XBlock xb = lrx_x_block(t);
     for (int i = threadIdx.x; i < NK * WTPP; i += blockDim.x) {
         const int k = i / WTPP, j = i % WTPP;
         const long long pr = p0 + j;
         const long long rx = pr / my, yy = pr - rx * my, xx = lrx_x_of(xb, rx);
         if (pr < p_end && pr < pairs && xx < xb.mx) {
-            lrx_c2 g[NS][NS], u[NS][NS], ur[NS][NS], out[NS][NS];
-            lrx_unfold_pair<NS, NS>(gp, gt, t, k, xx, yy, g, u, ur);
-            lrx_spin_apply_same<NS>(u, g, out);
+            if constexpr (NS == 1) {
+                lrx_c2 gv{0.0, 0.0};
+                const int ls = t.lsrc[static_cast<long long>(k) * t.ml + xx];
+                const int rs = t.rsrc[static_cast<long long>(k) * t.nl + yy];
+                if (ls >= 0 && rs >= 0) {
+                    const bool anti = t.trs[k] != 0;
+                    const lrx_c2* src = ((anti && t.conj_trs == 0) ? gt : gp)
+                                        + static_cast<long long>(t.row[k]) * t.ml * t.nl;
+                    lrx_c2 sv = src[static_cast<long long>(ls) * t.nl + rs];
+                    if (anti && t.conj_trs == 2) sv.y = -sv.y;
+                    const lrx_c2 mp = reinterpret_cast<const lrx_c2*>(t.mph)[static_cast<long long>(k) * t.ml + xx];
+                    const lrx_c2 np = reinterpret_cast<const lrx_c2*>(t.nph)[static_cast<long long>(k) * t.nl + yy];
+                    gv = lrx_mulf(lrx_mulf(mp, sv), np);
+                    if (anti && t.conj_trs == 1) gv.y = -gv.y;
+                    if (!g_spin_id) {
+                        const lrx_c2 u0 = reinterpret_cast<const lrx_c2*>(t.spin)[k];
+                        const double s = fma(u0.x, u0.x, u0.y * u0.y);
+                        gv = lrx_c2{gv.x * s, gv.y * s};
+                    }
+                }
+                bank[(j * TGRP) * KG::RS + KG::at(k)] = gv;
+            } else {
+                (void)g_spin_id;
+                lrx_c2 g[NS][NS], u[NS][NS], ur[NS][NS], out[NS][NS];
+                lrx_unfold_pair<NS, NS, false>(gp, gt, t, k, xx, yy, g, u, ur);
+                lrx_spin_apply_same<NS>(u, g, out);
 #pragma unroll
-            for (int a = 0; a < NS; ++a)
+                for (int a = 0; a < NS; ++a)
 #pragma unroll
-                for (int b = 0; b < NS; ++b)
-                    bank[(j * TGRP + a * NS + b) * KG::RS + KG::at(k)] = out[a][b];
+                    for (int b = 0; b < NS; ++b)
+                        bank[(j * TGRP + a * NS + b) * KG::RS + KG::at(k)] = out[a][b];
+            }
         } else {
 #pragma unroll
             for (int ab = 0; ab < SS; ++ab)
@@ -1116,7 +1197,24 @@ lrx_kbox_m7_wparent(const lrx_c2* __restrict__ gp, const lrx_c2* __restrict__ gt
     const XBlock xb = lrx_x_block(t);
     const long long my = t.nl / NS, pairs = xb.rows * my, ncols = pairs * TGRP;
     const int n_br = t.n_br > 0 ? t.n_br : 1;
-    const M7WedgeLoad ld0{gp, gt, &t, &tw, &wa, my, pairs};
+    bool g_spin_id = false, w_spin_id = false;
+    if constexpr (NS == 1 && WA == 1 && WB == 1) {
+        const lrx_c2* __restrict__ gs = reinterpret_cast<const lrx_c2*>(t.spin);
+        const lrx_c2* __restrict__ wsl = reinterpret_cast<const lrx_c2*>(tw.spin);
+        const lrx_c2* __restrict__ wsr = reinterpret_cast<const lrx_c2*>(tw.spin_r ? tw.spin_r : tw.spin);
+        bool g_ok = true, w_ok = true;
+        for (int k = threadIdx.x; k < NK; k += blockDim.x) {
+            const lrx_c2 u = gs[k];
+            if (!(u.y == 0.0 && (u.x == 1.0 || u.x == -1.0))) g_ok = false;
+            const lrx_c2 wl = wsl[k], wr = wsr[k];
+            if (!(wl.y == 0.0 && wr.y == 0.0 &&
+                  ((wl.x == 1.0 && wr.x == 1.0) || (wl.x == -1.0 && wr.x == -1.0))))
+                w_ok = false;
+        }
+        g_spin_id = (__syncthreads_and(g_ok ? 1 : 0) != 0);
+        w_spin_id = (__syncthreads_and(w_ok ? 1 : 0) != 0);
+    }
+    const M7WedgeLoad ld0{gp, gt, &t, &tw, &wa, my, pairs, g_spin_id, w_spin_id};
     const M7WedgeMid mid{&wa};
     const lrx_kbox::Live lv_w = lrx_kbox::Live::rows(live, my * TGRP, 0, false);
     const lrx_kbox::Live lv_g = lrx_kbox::Live::rows(live, my * SS, 0, true);
@@ -1136,7 +1234,7 @@ lrx_kbox_m7_wparent(const lrx_c2* __restrict__ gp, const lrx_c2* __restrict__ gt
         for (int br = 1; br < n_br; ++br) {
             const lrx_c2* gpb = gp + static_cast<long long>(br) * t.g_stride;
             const lrx_c2* gtb = gt + static_cast<long long>(br) * t.g_stride;
-            m7w_load_inv_g_only(sm, gpb, gtb, t, my, pairs, p0, p_end);
+            m7w_load_inv_g_only(sm, gpb, gtb, t, my, pairs, p0, p_end, g_spin_id);
             lrx_kbox::mid_group_tile<NX, NY, NZ, TRC, TGRP>(sm, col0, ce, mid);
             m7w_pruned_fwd_store(sm, p0, p_end,
                                  M7Store{y + static_cast<long long>(br) * t.u_stride, &t, xb.rows, my, scale, 0},

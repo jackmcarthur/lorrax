@@ -56,7 +56,9 @@ static void run_host(
     const int64_t tile = ml * nl;
 
     for (int64_t p = 0; p < b; ++p) {
-        const int mode = parent_mode[p];
+        const int raw_mode = parent_mode[p];
+        const int mode = raw_mode & 7;
+        const bool skip_wt = (raw_mode & 8) != 0;
         const double scale = parent_scale[p];
         const std::complex<Real>* p_plus = plus + p * tile;
         const std::complex<Real>* p_part =
@@ -65,25 +67,30 @@ static void run_host(
         std::complex<Real>* o_wt = wt_out + p * tile;
 
         if (mode == 3 || mode == 5) {
+            const bool need_part = (mode == 5) || (!skip_wt);
 #pragma omp parallel for schedule(static)
             for (int64_t i = 0; i < ml; ++i) {
                 for (int64_t j = 0; j < nl; ++j) {
                     const int64_t dst = i * nl + j;
-                    const int64_t psrc = partner_transposed ? (j * ml + i) : dst;
                     const double pr = static_cast<double>(p_plus[dst].real());
                     const double pi = static_cast<double>(p_plus[dst].imag());
-                    const double tr = static_cast<double>(p_part[psrc].real());
-                    const double ti = static_cast<double>(p_part[psrc].imag());
                     if (mode == 3) {
                         o_w[dst] = {static_cast<Real>(pr), static_cast<Real>(pi)};
-                        o_wt[dst] = {static_cast<Real>(tr), static_cast<Real>(ti)};
+                        if (!skip_wt) {
+                            const int64_t psrc = partner_transposed ? (j * ml + i) : dst;
+                            o_wt[dst] = p_part[psrc];
+                        }
                     } else {
+                        const int64_t psrc = partner_transposed ? (j * ml + i) : dst;
+                        const double tr = static_cast<double>(p_part[psrc].real());
+                        const double ti = static_cast<double>(p_part[psrc].imag());
                         const std::complex<Real> avg(
                             static_cast<Real>(0.5 * (pr + tr)),
                             static_cast<Real>(0.5 * (pi + ti)));
                         o_w[dst] = avg;
-                        o_wt[dst] = avg;
+                        if (!skip_wt) o_wt[dst] = avg;
                     }
+                    (void)need_part;
                 }
             }
             continue;
@@ -94,7 +101,22 @@ static void run_host(
         const int k_cnt = k_end - k_begin;
 
         if (mode == 2) {
-            // Paired-TRIM trivial +1 phases.
+            // Paired-TRIM trivial +1 phases: pre-sum S = plus + partner once per element.
+            std::vector<double> sr(static_cast<size_t>(tile));
+            std::vector<double> si(static_cast<size_t>(tile));
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < ml; ++i) {
+                for (int64_t j = 0; j < nl; ++j) {
+                    const int64_t dst = i * nl + j;
+                    const int64_t psrc = partner_transposed ? (j * ml + i) : dst;
+                    sr[static_cast<size_t>(dst)] =
+                        static_cast<double>(p_plus[dst].real()) +
+                        static_cast<double>(p_part[psrc].real());
+                    si[static_cast<size_t>(dst)] =
+                        static_cast<double>(p_plus[dst].imag()) +
+                        static_cast<double>(p_part[psrc].imag());
+                }
+            }
 #pragma omp parallel for schedule(static)
             for (int64_t i = 0; i < ml; ++i) {
                 std::vector<double> ar(static_cast<size_t>(nl), 0.0);
@@ -104,28 +126,12 @@ static void run_host(
                     const int64_t row_s = static_cast<int64_t>(s) * m_global;
                     const int64_t lx = local_x[row_s + x_off + i];
                     const int* ly_row = local_y + row_s + y_off;
-                    const std::complex<Real>* plus_row = p_plus + lx * nl;
-                    if (!partner_transposed) {
-                        const std::complex<Real>* part_row = p_part + lx * nl;
-                        for (int64_t j = 0; j < nl; ++j) {
-                            const int64_t ly = ly_row[j];
-                            ar[static_cast<size_t>(j)] +=
-                                static_cast<double>(plus_row[ly].real()) +
-                                static_cast<double>(part_row[ly].real());
-                            ai[static_cast<size_t>(j)] +=
-                                static_cast<double>(plus_row[ly].imag()) +
-                                static_cast<double>(part_row[ly].imag());
-                        }
-                    } else {
-                        for (int64_t j = 0; j < nl; ++j) {
-                            const int64_t ly = ly_row[j];
-                            const std::complex<Real> vp = plus_row[ly];
-                            const std::complex<Real> vt = p_part[ly * ml + lx];
-                            ar[static_cast<size_t>(j)] +=
-                                static_cast<double>(vp.real()) + static_cast<double>(vt.real());
-                            ai[static_cast<size_t>(j)] +=
-                                static_cast<double>(vp.imag()) + static_cast<double>(vt.imag());
-                        }
+                    const double* sr_row = sr.data() + static_cast<size_t>(lx * nl);
+                    const double* si_row = si.data() + static_cast<size_t>(lx * nl);
+                    for (int64_t j = 0; j < nl; ++j) {
+                        const int64_t ly = ly_row[j];
+                        ar[static_cast<size_t>(j)] += sr_row[ly];
+                        ai[static_cast<size_t>(j)] += si_row[ly];
                     }
                 }
                 for (int64_t j = 0; j < nl; ++j) {
@@ -133,14 +139,29 @@ static void run_host(
                         static_cast<Real>(ar[static_cast<size_t>(j)] * scale),
                         static_cast<Real>(ai[static_cast<size_t>(j)] * scale));
                     o_w[i * nl + j] = v;
-                    o_wt[i * nl + j] = v;
+                    if (!skip_wt) o_wt[i * nl + j] = v;
                 }
             }
             continue;
         }
 
         if (mode == 1) {
-            // Paired-TRIM signed +/-1 phases: precompute sy once per parent.
+            // Paired-TRIM signed +/-1 phases: pre-sum S = plus + partner once + precompute sy.
+            std::vector<double> sr(static_cast<size_t>(tile));
+            std::vector<double> si(static_cast<size_t>(tile));
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < ml; ++i) {
+                for (int64_t j = 0; j < nl; ++j) {
+                    const int64_t dst = i * nl + j;
+                    const int64_t psrc = partner_transposed ? (j * ml + i) : dst;
+                    sr[static_cast<size_t>(dst)] =
+                        static_cast<double>(p_plus[dst].real()) +
+                        static_cast<double>(p_part[psrc].real());
+                    si[static_cast<size_t>(dst)] =
+                        static_cast<double>(p_plus[dst].imag()) +
+                        static_cast<double>(p_part[psrc].imag());
+                }
+            }
             const int64_t q2_0 = q2_int[3 * p + 0];
             const int64_t q2_1 = q2_int[3 * p + 1];
             const int64_t q2_2 = q2_int[3 * p + 2];
@@ -172,18 +193,13 @@ static void run_host(
                     const double sx = par_x ? -1.0 : 1.0;
                     const int* ly_row = local_y + row_s + y_off;
                     const double* sy_row = sy_tab.data() + static_cast<size_t>(ko) * static_cast<size_t>(nl);
-                    const std::complex<Real>* plus_row = p_plus + lx * nl;
+                    const double* sr_row = sr.data() + static_cast<size_t>(lx * nl);
+                    const double* si_row = si.data() + static_cast<size_t>(lx * nl);
                     for (int64_t j = 0; j < nl; ++j) {
                         const int64_t ly = ly_row[j];
                         const double sgn = sx * sy_row[j];
-                        const std::complex<Real> vp = plus_row[ly];
-                        const std::complex<Real> vt = partner_transposed
-                            ? p_part[ly * ml + lx]
-                            : p_part[lx * nl + ly];
-                        ar[static_cast<size_t>(j)] +=
-                            sgn * (static_cast<double>(vp.real()) + static_cast<double>(vt.real()));
-                        ai[static_cast<size_t>(j)] +=
-                            sgn * (static_cast<double>(vp.imag()) + static_cast<double>(vt.imag()));
+                        ar[static_cast<size_t>(j)] += sgn * sr_row[ly];
+                        ai[static_cast<size_t>(j)] += sgn * si_row[ly];
                     }
                 }
                 for (int64_t j = 0; j < nl; ++j) {
@@ -191,7 +207,7 @@ static void run_host(
                         static_cast<Real>(ar[static_cast<size_t>(j)] * scale),
                         static_cast<Real>(ai[static_cast<size_t>(j)] * scale));
                     o_w[i * nl + j] = v;
-                    o_wt[i * nl + j] = v;
+                    if (!skip_wt) o_wt[i * nl + j] = v;
                 }
             }
             continue;
@@ -258,12 +274,15 @@ static void run_host(
                     const double tt_r = std::fma(pr, vtr,   pi * vti);
                     const double tt_i = std::fma(pr, vti, -(pi * vtr));
                     const size_t ju = static_cast<size_t>(j);
-                    if (!anti) {
+                    if (fixed_trs) {
                         wr[ju] += tp_r; wi[ju] += tp_i;
                         wtr[ju] += tt_r; wti[ju] += tt_i;
+                    } else if (!anti) {
+                        wr[ju] += tp_r; wi[ju] += tp_i;
+                        if (!skip_wt) { wtr[ju] += tt_r; wti[ju] += tt_i; }
                     } else {
                         wr[ju] += tt_r; wi[ju] += tt_i;
-                        wtr[ju] += tp_r; wti[ju] += tp_i;
+                        if (!skip_wt) { wtr[ju] += tp_r; wti[ju] += tp_i; }
                     }
                 }
             }
@@ -278,7 +297,7 @@ static void run_host(
                     ow_i = owt_i = ai;
                 }
                 o_w[i * nl + j] = {static_cast<Real>(ow_r), static_cast<Real>(ow_i)};
-                o_wt[i * nl + j] = {static_cast<Real>(owt_r), static_cast<Real>(owt_i)};
+                if (!skip_wt) o_wt[i * nl + j] = {static_cast<Real>(owt_r), static_cast<Real>(owt_i)};
             }
         }
     }

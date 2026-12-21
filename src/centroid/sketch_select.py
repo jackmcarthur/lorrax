@@ -1094,7 +1094,7 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
                     start = lax.axis_index(ax_name) * h_in
                     q_sl = lax.dynamic_slice_in_dim(q_up, start, h_in, axis=0)
                     q_cur = q_cur @ q_sl
-            u_r, s_vals, _ = jnp.linalg.svd(r_cur, full_matrices=False)
+            u_r, s_vals, _ = distrib_la.svd_local(r_cur, full_matrices=False)
             if int(mesh.size) > 1:
                 is_r0 = jnp.bool_(True)
                 for ax_name in CAND:

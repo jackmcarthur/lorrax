@@ -12,29 +12,35 @@
 // Architecture (MI250X / gfx90a+ CDNA2/CDNA3/CDNA4, wavefront64, 64 KiB LDS):
 //   * 3-D k-box transform (LRX_REGMODE):
 //       1 (NK <= 8): 1 full 3-D box per thread in registers, 0 shuffles, 0 LDS sweeps.
-//       0 (NK > 8): fused-X 3-D FFT in LDS (eliminates 4/14 LDS sweeps and 2 barriers vs separate
-//         passes).  At NK == 64 (4x4x4, 8x8x1, ...), LRX_BANK_XOR == 1 removes all z/y/row padding
-//         (RS = 64 -> 1024 B/col -> 64 cols fit exact 64 KiB LDS) with conv3_fused_x_xor on
-//         bank[j * 64 + (k ^ (j & 7))] (0 bank conflicts on all 3 axes, load_t, store, and MFMA
-//         decode, avoiding WarpFft3D64's CDNA2 ds_bpermute bottlenecks).  All other grids use
-//         lrx_kbox::conv3_fused_x on the padded odd-stride bank.
+//       0 (NK > 8): 3-D inverse FFT -> coalesced k-fastest MidV pass (reading k-minor V[x,y,k]
+//         unit-stride, matching CUDA kconv_outer_cuda_ffi.cc:158-167 to avoid 4x cache-line amp
+//         and L2 thrash of L/R/Pc) -> 3-D forward FFT.  At NK == 64 (4x4x4, 8x8x1, ...),
+//         LRX_BANK_XOR == 1 removes all z/y/row padding (RS = 64 -> 1024 B/col -> 32 cols fit
+//         exact 32 KiB half-LDS for 2 blocks/CU, 64 cols fit 64 KiB) with axis_pass_xor on
+//         bank[j * 64 + (k ^ (j & 7))] (0 bank conflicts on Z/Y/X, load_t, k-fastest MidV,
+//         store, and MFMA decode).  All other grids use lrx_kbox::transform3 on the padded bank.
 //       2 (optional WarpFft3D64 path, disabled on CDNA2): wavefront-64 butterfly-shuffle FFT.
 //   * Load (load_t): for XB >= 4 && YB >= 4 && TR <= 64, wavefront-64 coalesced 4-wide q-chunk
 //     broadcast (__shfl) so every L and R element is fetched once per tile with 64-256 B coalescing.
 //   * Decode (lrx_kconv_outer_decode):
-//       LRX_DECODE_MFMA == 1 (gfx90a / gfx94x / gfx950): exact 4M complex128 CDNA2 matrix-core
+//       LRX_DECODE_MFMA == 1 (gfx90a / gfx94x / gfx950, nc > 8): exact 4M complex128 CDNA2
 //         v_mfma_f64_16x16x4f64 (matching active_gemm_kernel.h's empirically verified lane layout:
 //         arow = rho(li) = 4*(li&3) + (li>>2), B[lk, li], D[4*lk + r, li]), with 4x16 tiles (100%
 //         N=16 MFMA fill and 16x Pc reuse), software-pipelined Pc global loads, c-chunking for
 //         NC > 16 at NK = 64, t_groups trial parallelism, and zero static LDS (last reuses bank[0]).
-//       LRX_DECODE_MFMA == 0 (large NK > 80 or non-MFMA arch): YB-reusing register-blocked scalar
-//         decode (each Pc loaded once across all YB columns, 4x fewer Pc reads on 12x12x1 / 6x6x6).
+//       LRX_DECODE_MFMA == 0 (half-LDS nc <= 8 at 2 blocks/CU with 0 AGPRs, large NK > 80, or
+//         non-MFMA arch): YB-reusing register-blocked scalar decode (each Pc loaded once across
+//         all YB columns; 4x8 / 8x8 half-LDS fills all 110 CUs at 2 blocks/CU for nc <= 8).
 //
 // Compile-time constants (keyed options): LRX_NX, LRX_NY, LRX_NZ, LRX_K, LRX_XB, LRX_YB, LRX_NT,
-// LRX_CONJ, LRX_DECODE, LRX_NC, LRX_VREAL, LRX_REGMODE, LRX_BANK_XOR, LRX_DECODE_MFMA,
+// LRX_MINB, LRX_CONJ, LRX_DECODE, LRX_NC, LRX_VREAL, LRX_REGMODE, LRX_BANK_XOR, LRX_DECODE_MFMA,
 // LRX_MB_CHUNK, LRX_NC_CHUNK, LRX_E_KC.
 
 #include "kbox_stage.cuh"
+
+#ifndef LRX_MINB
+#define LRX_MINB 1
+#endif
 
 struct alignas(16) lrx_c2 { double x, y; };
 
@@ -435,21 +441,8 @@ __device__ __forceinline__ void load_t(lrx_c2* bank, const lrx_c2* __restrict__ 
     __syncthreads();
 }
 
-#if LRX_REGMODE == 0
-struct MidV {
-    const lrx_v_t* vb;
-    long long my;
-    int xlim, ylim;
-    __device__ __forceinline__ lrx_c2 operator()(int j, int k, lrx_c2 val) const {
-        const int xi = j / YB, yi = j - xi * YB;
-        if (xi < xlim && yi < ylim)
-            return lrx_vmul(val, vb[((long long)xi * my + yi) * NK + k]);
-        return lrx_c2{0.0, 0.0};
-    }
-};
-
-#if LRX_BANK_XOR
-// Unpadded XOR-swizzled 3-D convolution (RS == NK, bank[j * NK + (k ^ (j & 7))]).
+#if LRX_REGMODE == 0 && LRX_BANK_XOR
+// Unpadded XOR-swizzled 1-D axis pass (RS == NK, bank[j * NK + (k ^ (j & 7))]).
 // For TR >= 8 a multiple of 8, line_of<TR> deals 8 consecutive j's with identical li (hence
 // identical k) to each 8-lane LDS group, so ((k & 7) ^ (j & 7)) hits all 8 16-B bank groups with
 // 0 conflicts on every axis (Z, Y, X) while compiling out length-1 axes (e.g. NZ == 1 on 8x8x1).
@@ -491,32 +484,6 @@ __device__ __forceinline__ void axis_pass_xor(lrx_c2* bank) {
         (void)bank;
     }
 }
-
-template <int NX_, int NY_, int NZ_, int TR_, class Mid>
-__device__ __forceinline__ void conv3_fused_x_xor(lrx_c2* bank, const Mid& mid) {
-    axis_pass_xor<NX_, NY_, NZ_, TR_, fft_direction::inverse, 2>(bank);
-    axis_pass_xor<NX_, NY_, NZ_, TR_, fft_direction::inverse, 1>(bank);
-    constexpr int n = NY_ * NZ_;
-    int j, li;
-    for (int l = (int)threadIdx.x; l < TR_ * n; l += (int)blockDim.x) {
-        lrx_kbox::line_of<TR_>(l, n, j, li);
-        const int sw = j & 7;
-        lrx_c2* bj = bank + j * RS;
-        lrx_c2 v[NX_];
-#pragma unroll
-        for (int kx = 0; kx < NX_; ++kx) v[kx] = bj[(kx * n + li) ^ sw];
-        if constexpr (NX_ > 1) lrx_kbox::line_fft<NX_, 0, fft_direction::inverse>(v, 1);
-#pragma unroll
-        for (int kx = 0; kx < NX_; ++kx) v[kx] = mid(j, kx * n + li, v[kx]);
-        if constexpr (NX_ > 1) lrx_kbox::line_fft<NX_, 0, fft_direction::forward>(v, 1);
-#pragma unroll
-        for (int kx = 0; kx < NX_; ++kx) bj[(kx * n + li) ^ sw] = v[kx];
-    }
-    __syncthreads();
-    axis_pass_xor<NX_, NY_, NZ_, TR_, fft_direction::forward, 1>(bank);
-    axis_pass_xor<NX_, NY_, NZ_, TR_, fft_direction::forward, 2>(bank);
-}
-#endif
 #endif
 
 // One pair's convolution in the bank: load, inverse 3-D FFT, Mid with V k-minor, forward 3-D FFT.
@@ -527,10 +494,29 @@ __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict
     const lrx_v_t* vb = V + ((long long)x0 * g.my + y0) * NK;
 #if LRX_REGMODE == 0
 #if LRX_BANK_XOR
-    conv3_fused_x_xor<NX, NY, NZ, TR>(bank, MidV{vb, g.my, xlim, ylim});
+    axis_pass_xor<NX, NY, NZ, TR, fft_direction::inverse, 2>(bank);
+    axis_pass_xor<NX, NY, NZ, TR, fft_direction::inverse, 1>(bank);
+    axis_pass_xor<NX, NY, NZ, TR, fft_direction::inverse, 0>(bank);
 #else
-    lrx_kbox::conv3_fused_x<NX, NY, NZ, TR, 0>(
-        bank, MidV{vb, g.my, xlim, ylim}, (int)threadIdx.x, (int)blockDim.x, lrx_kbox::BlockSync{});
+    lrx_kbox::transform3<NX, NY, NZ, TR, 0, fft_direction::inverse>(bank);
+#endif
+    // Coalesced k-fastest MidV pass: V[x, y, k] is k-minor, so adjacent lanes read unit-stride
+    // elements (16 B c128 / 8 B f64) with zero bank conflicts on bank_idx(j, bank_k(k)).
+    for (int i = (int)threadIdx.x; i < TR * NK; i += (int)blockDim.x) {
+        const int k = i % NK, j = i / NK, xi = j / YB, yi = j - xi * YB;
+        const int idx = bank_idx(j, bank_k(k));
+        if (xi < xlim && yi < ylim)
+            bank[idx] = lrx_vmul(bank[idx], vb[((long long)xi * g.my + yi) * NK + k]);
+        else
+            bank[idx] = lrx_c2{0.0, 0.0};
+    }
+    __syncthreads();
+#if LRX_BANK_XOR
+    axis_pass_xor<NX, NY, NZ, TR, fft_direction::forward, 0>(bank);
+    axis_pass_xor<NX, NY, NZ, TR, fft_direction::forward, 1>(bank);
+    axis_pass_xor<NX, NY, NZ, TR, fft_direction::forward, 2>(bank);
+#else
+    lrx_kbox::transform3<NX, NY, NZ, TR, 0, fft_direction::forward>(bank);
 #endif
 #elif LRX_REGMODE == 1
     for (int j = threadIdx.x; j < TR; j += blockDim.x) {
@@ -622,7 +608,7 @@ __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict
 }
 
 #if !LRX_DECODE
-extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kconv_outer(
+extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINB) lrx_kconv_outer(
     const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R, const lrx_v_t* __restrict__ V,
     lrx_c2* __restrict__ U, OuterGeo g) {
     extern __shared__ lrx_c2 bank[];
@@ -851,7 +837,7 @@ extern "C" __global__ void __launch_bounds__(LRX_NT, 1) lrx_kconv_outer_decode(
 constexpr int E_KC = LRX_E_KC;
 constexpr long long SLOT = (long long)NK * NC * YB;
 
-extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kconv_outer_decode(
+extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINB) lrx_kconv_outer_decode(
     const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R, const lrx_v_t* __restrict__ V,
     const lrx_c2* __restrict__ Pc, lrx_c2* __restrict__ A, lrx_c2* __restrict__ slots, int* __restrict__ count,
     OuterGeo g) {

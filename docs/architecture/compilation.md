@@ -68,22 +68,31 @@ before `nccl_warmup()` and FFI probes — so startup JITs hit disk on warm runs.
 
 - **Cache & writers:** `$SCRATCH/.cache/lorrax/jax_compile/<namespace>/np{P}`
   (override: `ISDF_JAX_CACHE_DIR`), keyed by jax, jaxlib, FFI closure identity
-  (memoized `_ffi_identity`), and `_KEY_SCHEMA` (never git commit). Rank 0
-  writes on shared caches; local rank 0 writes on node-local `/tmp`. Default
-  cache prunes entries unused > 7 d (or LRU past 2 GiB / 200k files). Real cold
+  (memoized `_ffi_identity`), and `_KEY_SCHEMA` (never git commit). On shared
+  caches, synchronous misses write on rank 0 while `compile_ahead` batches
+  shard writer ownership round-robin across Node 0's local ranks
+  (`node0_ranks[occurrence % len(node0_ranks)]`) using atomic temp-file
+  `os.replace` writes + KV ready signals; on node-local caches (`/tmp` or
+  `/mnt/bb/$USER`), one elected writer per node persists entries. Default cache
+  prunes entries unused > 7 d (or LRU past 2 GiB / 200k files). Real cold
   compiles trim glibc arenas via `malloc_trim(0)` (`128 MiB` hysteresis,
   `LORRAX_MALLOC_TUNE`). Checked dense solves remain callback-free via
   `distrib_la.checked_program`.
 - **Cross-rank compile agreement:** At `P > 1`, every request publishes its
   canonicalized MLIR SHA-256 under sequential `_requested` index; on real
   compiles ranks compare against rank 0 and refuse (`GATE cross_rank_compile_agreement`)
-  before compiling instead of hanging in the next collective.
+  before compiling instead of hanging in the next collective. The KV wait
+  defaults to a bounded `600 s` deadline (`LORRAX_COMPILE_AGREEMENT_TIMEOUT_S`,
+  `0` = unbounded with 60 s heartbeats) so native peer crashes without
+  `--kill-on-bad-exit=1` cannot hang until job walltime.
 - <a id="rank-local-geometry"></a>**Rank-local geometry:** `common.ws_images.pair_ws_local_codes`
   agrees the union of displacement widths before compiling `_class_ties` in
   uniform order ([memory model](memory-model.md#ws-geometry-memory)).
 - **ROCm vendor kernels:** `runtime.vendor_kernels` manages rocFFT's persistent
-  store (`lxkit.user_cache_dir("rocfft")`) and calls `rocblas_initialize()` at
-  step 5e before step 7b freezes `os.environ`.
+  store (`lxkit.user_cache_dir("rocfft")`) and warms FP64/CF64 rocBLAS Tensile
+  kernels synchronously at step 5e via tiny `16×16` `dgemm`/`zgemm` C-API calls
+  (`LORRAX_ROCM_BLAS_PRELOAD=lazy|eager|off`, default `lazy`, preserving
+  `tensile_lazy_load_enabled = true`) before step 7b freezes `os.environ`.
 
 | runtime XLA flag (`PlatformLeg.xla_flag_defaults`, caller wins) | leg | effect |
 |---|---|---|
@@ -91,6 +100,7 @@ before `nccl_warmup()` and FFI probes — so startup JITs hit disk on warm runs.
 | `--xla_gpu_enable_triton_gemm=false` | CUDA | prevents untuned Triton lowering on real `f64` dots |
 | `--xla_gpu_disable_async_collectives=ALLCOLLECTIVES` | ROCm | avoids RCCL cross-communicator deadlocks |
 | `--xla_gpu_enable_nccl_comm_splitting=false` | ROCm | retains direct subgroup communicators |
+| `--xla_gpu_enable_command_buffer=` | ROCm | disables HIP-graph capture (`HIP_ERROR_Unknown` crash on ROCm 7.14.1 / JAX 0.9.1) |
 | `--xla_disable_hlo_passes=rematerialization` | all | disables runaway remat ([memory model](memory-model.md#module-does-not-fit)) |
 
 ## 4. Compile cardinality discipline {#4-where-the-time-goes}
@@ -102,7 +112,7 @@ via five LORRAX APIs:
 2. **`common.device_index.device_index` / `device_put_process_local_cached`:** pass dynamic bounds, offsets, and active counts as traced operands (e.g. `v_source.py` `q0`, `mpa.sigma` active prefix, `lax.fori_loop` brackets).
 3. **`DeviceLoadTables`:** pass unfold/CCT/kconv tables as placed array operands rather than inline HLO literals.
 4. **`lxkit.memory.room_cap_bytes` / `runtime.tiles.static_cap_bytes`:** feed quantized or static caps into planners — never raw `memory.room()`.
-5. **`common.jax_compile_cache.compile_ahead_once`:** use lazy content-keyed builders (zero inline uncached `jit`/`shard_map`) and batch cold setup compiles across `min(8, physical_cores)` workers.
+5. **`common.jax_compile_cache.compile_ahead_once`:** use lazy content-keyed builders (zero inline uncached `jit`/`shard_map`) and batch cold setup compiles across `min(4, max(1, cores - 1))` sole-writer workers (or `min(4, per_rank_cores)` without double-dividing Slurm-bound masks); production reports print both foreground wall and total thread-s (`fg / total`).
 
 **Receipts & gates:** rank 0 logs `<stage> compile: real R (S s), cache hits H`
 (`R > 0` from SC map 2 onward flags an unintended recompile). Key refusals:

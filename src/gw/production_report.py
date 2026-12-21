@@ -3625,12 +3625,9 @@ class GWProductionReport(ProductionReport):
         cs = None
         try:
             from common.jax_compile_cache import compile_cache_stats
+            from common.production_report import format_compile_summary
             cs = compile_cache_stats()
-            n_comp = int(cs.get("compiles", 0) or 0)
-            n_hits = int(cs.get("hits", 0) or 0)
-            t_comp = float(cs.get("compile_secs", 0.0) or 0.0)
-            if n_comp > 0 or n_hits > 0:
-                compile_str = f"{t_comp:.2f} s ({n_comp} compiled, {n_hits} cached)"
+            compile_str = format_compile_summary(cs)
         except Exception:                   # noqa: BLE001
             compile_str = None
             cs = None

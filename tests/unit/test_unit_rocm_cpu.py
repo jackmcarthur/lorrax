@@ -27,14 +27,108 @@ def dependency(tmp_path):
     if cc is None:
         pytest.skip('requires a C compiler for the dependency-scope ABI control')
     (tmp_path / 'dependency.c').write_text('''
-static int device = 6, failure = -1, count = 0, seen[16], gets = 0;
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { double x, y; } z128_t;
+
+static int device = 6, failure = -1, init_count = 0, init_seen[16], gets = 0;
+static int dgemm_count = 0, zgemm_count = 0, sync_count = 0;
+static int handles_open = 0, allocs_open = 0;
+static int dgemm_dev[64], dgemm_ta[64], dgemm_tb[64];
+static int zgemm_dev[64], zgemm_ta[64], zgemm_tb[64];
+static int sync_dev[16];
+static int fail_dgemm_at = -1, fail_sync = 0;
+
 int hipGetDevice(int *p) { ++gets; *p = device; return 0; }
 int hipSetDevice(int d) { if(d == failure) return 7; device = d; return 0; }
-void rocblas_initialize(void) { seen[count++] = device; }
+int hipMalloc(void **ptr, size_t nbytes) {
+    void *p = malloc(nbytes);
+    if (!p) return 2;
+    *ptr = p;
+    ++allocs_open;
+    return 0;
+}
+int hipMemset(void *ptr, int val, size_t nbytes) {
+    if (!ptr) return 1;
+    memset(ptr, val, nbytes);
+    return 0;
+}
+int hipFree(void *ptr) {
+    if (!ptr) return 1;
+    free(ptr);
+    --allocs_open;
+    return 0;
+}
+int hipDeviceSynchronize(void) {
+    if (fail_sync) return 9;
+    if (sync_count < 16) sync_dev[sync_count] = device;
+    ++sync_count;
+    return 0;
+}
+int rocblas_create_handle(void **h) {
+    void *p = malloc(16);
+    if (!p) return 3;
+    *h = p;
+    ++handles_open;
+    return 0;
+}
+int rocblas_destroy_handle(void *h) {
+    if (!h) return 1;
+    free(h);
+    --handles_open;
+    return 0;
+}
+int rocblas_dgemm(void *h, int ta, int tb, int m, int n, int k,
+                  const double *alpha, const void *a, int lda,
+                  const void *b, int ldb, const double *beta,
+                  void *c, int ldc) {
+    (void)h; (void)alpha; (void)beta;
+    if (m != 16 || n != 16 || k != 16 || lda != 16 || ldb != 16 || ldc != 16) return 4;
+    if (!a || !b || !c || a == b || a == c || b == c) return 5;
+    if (dgemm_count == fail_dgemm_at) return 11;
+    if (dgemm_count < 64) {
+        dgemm_dev[dgemm_count] = device;
+        dgemm_ta[dgemm_count] = ta;
+        dgemm_tb[dgemm_count] = tb;
+    }
+    ++dgemm_count;
+    return 0;
+}
+int rocblas_zgemm(void *h, int ta, int tb, int m, int n, int k,
+                  const z128_t *alpha, const void *a, int lda,
+                  const void *b, int ldb, const z128_t *beta,
+                  void *c, int ldc) {
+    (void)h; (void)alpha; (void)beta;
+    if (m != 16 || n != 16 || k != 16 || lda != 16 || ldb != 16 || ldc != 16) return 4;
+    if (!a || !b || !c || a == b || a == c || b == c) return 5;
+    if (zgemm_count < 64) {
+        zgemm_dev[zgemm_count] = device;
+        zgemm_ta[zgemm_count] = ta;
+        zgemm_tb[zgemm_count] = tb;
+    }
+    ++zgemm_count;
+    return 0;
+}
+void rocblas_initialize(void) { init_seen[init_count++] = device; }
 void fail_device(int d) { failure = d; }
+void set_fail_dgemm_at(int idx) { fail_dgemm_at = idx; }
+void set_fail_sync(int flag) { fail_sync = flag; }
 int current_device(void) { return device; }
-int call_count(void) { return count; }
-int call_device(int i) { return seen[i]; }
+int call_count(void) { return init_count; }
+int call_device(int i) { return init_seen[i]; }
+int get_dgemm_count(void) { return dgemm_count; }
+int get_zgemm_count(void) { return zgemm_count; }
+int get_sync_count(void) { return sync_count; }
+int get_sync_device(int i) { return sync_dev[i]; }
+int get_dgemm_device(int i) { return dgemm_dev[i]; }
+int get_dgemm_ta(int i) { return dgemm_ta[i]; }
+int get_dgemm_tb(int i) { return dgemm_tb[i]; }
+int get_zgemm_ta(int i) { return zgemm_ta[i]; }
+int get_zgemm_tb(int i) { return zgemm_tb[i]; }
+int get_handles_open(void) { return handles_open; }
+int get_allocs_open(void) { return allocs_open; }
 ''')
     (tmp_path / 'provider.c').write_text('int provider(void) { return 15; }\n')
     dep_name = 'libpreload_test_' + hashlib.sha256(str(tmp_path).encode()).hexdigest()[:12] + '.so'
@@ -47,13 +141,17 @@ int call_device(int i) { return seen[i]; }
     return ctypes.CDLL(str(provider), mode=os.RTLD_LOCAL)
 
 
-def _configure(monkeypatch, dependency):
+def _configure(monkeypatch, dependency, *, preload_mode=None):
     import jax
     from ffi.common import ffi_loader
     from runtime import vendor_kernels as owner
     monkeypatch.setattr(owner, '_WARMUP', {})
+    if preload_mode is None:
+        monkeypatch.delenv('LORRAX_ROCM_BLAS_PRELOAD', raising=False)
+    else:
+        monkeypatch.setenv('LORRAX_ROCM_BLAS_PRELOAD', preload_mode)
     monkeypatch.setattr(owner, '_process_leg',
-                        lambda: SimpleNamespace(key='ROCM', blas_host_warmup=('float64', 'complex128')))
+                        lambda: SimpleNamespace(key='ROCM', blas_host_warmup=True))
     monkeypatch.setattr(jax, 'local_devices', lambda: [
         SimpleNamespace(local_hardware_id=i, platform='gpu',
                         device_kind='AMD Instinct MI250X') for i in (3, 1, 3)])
@@ -64,47 +162,103 @@ def _configure(monkeypatch, dependency):
         assert leg == 'ROCM'
         return dependency
     monkeypatch.setattr(ffi_loader, 'get_lib', existing_provider)
-    # The provider's actual DT_NEEDED scope resolves all three native symbols;
+    # The provider's actual DT_NEEDED scope resolves all native symbols;
     # a second dlopen by a bare library name would escape that attestation.
     monkeypatch.setattr(ctypes, 'CDLL', lambda *a, **kw: pytest.fail('second native open'))
     return owner
 
 
-def test_preload_uses_provider_dependency_scope_synchronously_and_restores_device(monkeypatch, dependency):
+def test_preload_default_lazy_warms_fp64_cf64_synchronously_and_restores_device(monkeypatch, dependency):
     owner = _configure(monkeypatch, dependency)
-    result = owner.start_blas_host_warmup(say=lambda text: None)
-    assert dependency.call_count() == 2
+    logs = []
+    result = owner.start_blas_host_warmup(say=logs.append)
+    # Default mode is lazy: zero rocblas_initialize() calls; 4 dgemm + 9 zgemm per device.
+    assert dependency.call_count() == 0
+    assert dependency.get_dgemm_count() == 8
+    assert dependency.get_zgemm_count() == 18
+    assert dependency.get_sync_count() == 2
+    assert [dependency.get_sync_device(i) for i in range(2)] == [1, 3]
+    assert [(dependency.get_dgemm_ta(i), dependency.get_dgemm_tb(i)) for i in range(4)] == [
+        (111, 111), (111, 112), (112, 111), (112, 112),
+    ]
+    assert [(dependency.get_zgemm_ta(i), dependency.get_zgemm_tb(i)) for i in range(9)] == [
+        (111, 111), (111, 112), (112, 111), (112, 112),
+        (113, 111), (111, 113), (113, 113), (113, 112), (112, 113),
+    ]
+    assert dependency.get_handles_open() == 0
+    assert dependency.get_allocs_open() == 0
+    assert dependency.current_device() == 6
     assert result['done'] and result['error'] is None
-    assert result['method'] == 'rocblas_initialize' and result['devices'] == [1, 3]
+    assert result['mode'] == 'lazy' and result['method'] == 'rocblas_lazy_gemm_warmup'
+    assert result['devices'] == [1, 3]
+    assert result['dtypes'] == ('float64', 'complex128')
     assert result['run_s'] >= 0
-    assert dependency.rocblas_initialize.argtypes == []
-    assert dependency.rocblas_initialize.restype is None
+    assert any('mode=lazy' in ln for ln in logs)
+    assert owner.receipt()['blas_warmup'] == result
+    # Idempotent repeat call does not re-run warmup.
+    assert owner.start_blas_host_warmup() == result
+    assert dependency.get_dgemm_count() == 8 and dependency.get_zgemm_count() == 18
+
+
+def test_preload_eager_and_off_modes_and_invalid_env_refusal(monkeypatch, dependency):
+    # Explicit eager opt-in calls rocblas_initialize() per unique device.
+    owner = _configure(monkeypatch, dependency, preload_mode='eager')
+    logs = []
+    result = owner.start_blas_host_warmup(say=logs.append)
+    assert dependency.call_count() == 2
+    assert dependency.get_dgemm_count() == 0 and dependency.get_zgemm_count() == 0
+    assert result['done'] and result['error'] is None
+    assert result['mode'] == 'eager' and result['method'] == 'rocblas_initialize'
+    assert result['devices'] == [1, 3]
     assert [dependency.call_device(i) for i in range(2)] == [1, 3]
     assert dependency.current_device() == 6
-    assert owner.receipt()['blas_warmup'] == result
-    assert owner.start_blas_host_warmup() == result
-    assert dependency.call_count() == 2
+    assert any('mode=eager' in ln for ln in logs)
+
+    # Explicit off skips warmup completely without opening FFI lib.
+    owner = _configure(monkeypatch, dependency, preload_mode='off')
+    from ffi.common import ffi_loader
+    monkeypatch.setattr(ffi_loader, 'get_lib', lambda *a: pytest.fail('off mode must not open lib'))
+    logs_off = []
+    res_off = owner.start_blas_host_warmup(say=logs_off.append)
+    assert res_off['done'] and res_off['mode'] == 'off' and res_off['method'] == 'off'
+    assert any('mode=off' in ln for ln in logs_off)
+
+    # Invalid value refuses loudly.
+    owner = _configure(monkeypatch, dependency, preload_mode='bogus')
+    with pytest.raises(ValueError, match='LORRAX_ROCM_BLAS_PRELOAD'):
+        owner.start_blas_host_warmup()
 
 
-def test_hip_selection_failure_restores_device_and_never_silently_skips_preload(monkeypatch, dependency):
-    owner = _configure(monkeypatch, dependency)
+def test_hip_selection_and_gemm_failure_cleans_up_and_restores_device(monkeypatch, dependency):
+    owner = _configure(monkeypatch, dependency, preload_mode='lazy')
     dependency.fail_device(3)
     with pytest.raises(RuntimeError, match=r'hipSetDevice\(3\) failed'):
         owner.start_blas_host_warmup()
-    assert dependency.call_count() == 1 and dependency.call_device(0) == 1
+    assert dependency.get_sync_count() == 1 and dependency.get_sync_device(0) == 1
+    assert dependency.get_handles_open() == 0 and dependency.get_allocs_open() == 0
     assert dependency.current_device() == 6
     assert not owner.receipt()['blas_warmup']['done']
     with pytest.raises(RuntimeError, match=r'hipSetDevice\(3\) failed'):
         owner.start_blas_host_warmup()
-    assert dependency.call_count() == 1
+    assert dependency.get_sync_count() == 1
+
+    # dgemm failure cleans up handle & scratch and restores device.
+    dependency.fail_device(-1)
+    dependency.set_fail_dgemm_at(dependency.get_dgemm_count() + 1)
+    owner = _configure(monkeypatch, dependency, preload_mode='lazy')
+    with pytest.raises(RuntimeError, match=r'rocblas_dgemm\(NT\) failed'):
+        owner.start_blas_host_warmup()
+    assert dependency.get_handles_open() == 0 and dependency.get_allocs_open() == 0
+    assert dependency.current_device() == 6
 
 
 def test_restore_failure_refuses_and_other_legs_do_not_open_vendor_libraries(monkeypatch, dependency):
-    owner = _configure(monkeypatch, dependency)
+    owner = _configure(monkeypatch, dependency, preload_mode='lazy')
     dependency.fail_device(6)
     with pytest.raises(RuntimeError, match='restoring HIP device failed'):
         owner.start_blas_host_warmup()
-    assert dependency.call_count() == 2
+    assert dependency.get_sync_count() == 2
+    assert dependency.get_handles_open() == 0 and dependency.get_allocs_open() == 0
     from ffi.common import ffi_loader
     monkeypatch.setattr(ffi_loader, 'get_lib', lambda *a: pytest.fail('unused vendor open'))
     for key in ('CUDA', 'HOST'):
@@ -119,7 +273,7 @@ def test_actual_startup_preloads_after_attestation_and_before_first_mesh_collect
     from common import collectives, jax_compile_cache
     from ffi.common import ffi_loader
     from runtime import network_env
-    owner = _configure(monkeypatch, dependency)
+    owner = _configure(monkeypatch, dependency, preload_mode='lazy')
     monkeypatch.setattr(runtime, '_STACK', None)
     monkeypatch.setattr(runtime, '_print_rank0', lambda *a, **kw: None)
     for name in ('install_failfast_excepthook', 'bootstrap', '_enforce_supported_jax',
@@ -140,7 +294,9 @@ def test_actual_startup_preloads_after_attestation_and_before_first_mesh_collect
     def prepare_mesh(**kw):
         assert opens == [None, 'ROCM']
         assert owner.receipt()['blas_warmup']['done']
-        assert dependency.call_count() == 2 and dependency.current_device() == 6
+        assert owner.receipt()['blas_warmup']['mode'] == 'lazy'
+        assert dependency.call_count() == 0
+        assert dependency.get_sync_count() == 2 and dependency.current_device() == 6
         raise BeforeFirstCollective()
     monkeypatch.setattr(collectives, 'prepare_mesh', prepare_mesh)
     with pytest.raises(BeforeFirstCollective):
@@ -392,7 +548,14 @@ def test_measured_stack_placement_keeps_batches_and_unavailable_provider_local(m
         monkeypatch.setattr(pm, 'mesh_platform', lambda _mesh: platform)
         monkeypatch.setattr(pm, 'resolve_eigh_capacity', lambda *_a, **_k: (provider, None))
         for dtype in (np.float64, np.complex128):
-            for n in (8192, 16384):
+            big_ns = (
+                (12288, 16384)
+                if platform == 'ROCM' and dtype == np.complex128
+                else (18432, 20480)
+                if platform == 'ROCM'
+                else (8192, 16384)
+            )
+            for n in big_ns:
                 policy = pm.plan('eigh', mesh, backend='auto', n=n,
                                  budget_bytes=room, batched_route='auto')
                 assert policy.backend == provider
@@ -402,15 +565,12 @@ def test_measured_stack_placement_keeps_batches_and_unavailable_provider_local(m
                     assert result.route == pm.ROUTE_BATCH_RESHARD
                     assert result.program_bytes <= room
             if platform == 'ROCM':
-                for n in (256, 2048, 3120, 4096):
+                # Wave-44 ELPA speed profile keeps single-matrix ROCm solves on rocSOLVER
+                # through n=8192 (c128 crossover ~11264, f64 crossover ~16384 at P=4).
+                for n in (256, 2048, 3120, 4096, 5120, 6144, 8192):
                     policy = pm.plan('eigh', mesh, backend='auto', n=n,
                                      budget_bytes=room, batched_route='auto')
                     assert policy.stack_route((1,n,n), dtype).route == pm.ROUTE_BATCH_RESHARD
-                for n in (5120, 6144):
-                    policy = pm.plan('eigh', mesh, backend='auto', n=n,
-                                     budget_bytes=room, batched_route='auto')
-                    expected = pm.ROUTE_BATCH_RESHARD if dtype == np.float64 else pm.ROUTE_BACKEND_BATCHED
-                    assert policy.stack_route((1,n,n), dtype).route == expected
 
         # Time alone must not select a provider whose own quote is over the
         # room while the local quote fits. This is not an allocator bound.
@@ -445,11 +605,15 @@ def test_measured_stack_placement_keeps_batches_and_unavailable_provider_local(m
         before = len(provider_calls)
         assert policy.stack_route((1,8192,8192), dtype).route == pm.ROUTE_BATCH_RESHARD
         assert len(provider_calls) == before
-    # Unified analytic_op_bytes / decide_route agrees identically across CUDA, ROCm, and CPU.
-    for plat in ('CUDA', 'ROCM', 'cpu'):
+    # Unified analytic_op_bytes / decide_route: CUDA & CPU switch c128 at n=6144;
+    # ROCm applies the Wave-44 ELPA speed profile (c128 stays local at n=6144, switches at n=12288).
+    for plat in ('CUDA', 'cpu'):
         d_f64 = pm.decide_route('eigh', nb=1, n=6144, dtype=np.float64, ranks=4, room=room, platform=plat)
         d_c128 = pm.decide_route('eigh', nb=1, n=6144, dtype=np.complex128, ranks=4, room=room, platform=plat)
         assert d_f64.local_batch and not d_c128.local_batch
+    d_rocm_6k = pm.decide_route('eigh', nb=1, n=6144, dtype=np.complex128, ranks=4, room=room, platform='ROCM')
+    d_rocm_12k = pm.decide_route('eigh', nb=1, n=12288, dtype=np.complex128, ranks=4, room=room, platform='ROCM')
+    assert d_rocm_6k.local_batch and not d_rocm_12k.local_batch
 
 
 # ==========================================================================

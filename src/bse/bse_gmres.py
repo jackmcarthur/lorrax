@@ -2073,6 +2073,50 @@ def _r0_broadcast_pair_fn(mesh: Mesh):
     )
 
 
+def _eigh_local_psd_deflated(g_in):
+    """Deflate decoupled zero rows of a PSD Gram matrix with distinct negative sentinels before ``eigh_local``.
+
+    Prevents zero-padded or rank-deficient SVQB Gram matrices from sending a degenerate
+    zero-eigenvalue block into rocSOLVER ``zheevd`` (silent 4-30x Jacobi fallback on ROCm)
+    without perturbing active eigenvalues or eigenvectors.  Non-finite matrices pass through
+    untouched so NaN/Inf is never masked.
+    """
+    n_g = int(g_in.shape[-1])
+    if n_g == 0:
+        return eigh_local(g_in)
+    real_dtype = jnp.finfo(g_in.dtype).dtype
+    zero = jnp.asarray(0.0, dtype=real_dtype)
+    eps = jnp.asarray(float(jnp.finfo(real_dtype).eps), dtype=real_dtype)
+    abs_g = jnp.abs(g_in)
+    row_max = jnp.max(abs_g, axis=-1)
+    mat_max = jnp.max(row_max, axis=-1, keepdims=True)
+    finite = jnp.all(jnp.isfinite(abs_g), axis=(-2, -1))[..., None]
+    dead = finite & jnp.where(mat_max > zero, row_max <= eps * mat_max, row_max == zero)
+    has_dead = jnp.any(dead, axis=-1, keepdims=True)
+    row_sum = jnp.sum(abs_g, axis=-1)
+    bound = jnp.max(jnp.where(dead, zero, row_sum), axis=-1, keepdims=True)
+    bound = jnp.where(bound > zero, bound, jnp.asarray(1.0, dtype=real_dtype))
+    idx = jnp.arange(n_g, dtype=real_dtype)
+    sentinel = jnp.asarray(-2.0, dtype=real_dtype) * bound * (
+        jnp.asarray(1.0, dtype=real_dtype) + idx / jnp.asarray(float(n_g), dtype=real_dtype)
+    )
+    dead_rc = dead[..., :, None] | dead[..., None, :]
+    eye_mask = (
+        jax.lax.broadcasted_iota(jnp.int32, (n_g, n_g), 0)
+        == jax.lax.broadcasted_iota(jnp.int32, (n_g, n_g), 1)
+    )
+    dead_diag = dead[..., :, None] & eye_mask
+    cleaned = jnp.where(dead_rc, jnp.zeros((), dtype=g_in.dtype), g_in)
+    g_safe = jnp.where(dead_diag, sentinel[..., :, None].astype(g_in.dtype), cleaned)
+    lam_s, u_s = eigh_local(g_safe)
+    lam_s = jnp.where(
+        has_dead & (lam_s < jnp.asarray(-1.5, dtype=real_dtype) * bound),
+        jnp.zeros((), dtype=lam_s.dtype),
+        lam_s,
+    )
+    return lam_s, u_s
+
+
 def _block_qr_row_block(W_blk, mesh: Mesh | None = None):
     """2-pass CholQR2 for row-block ``W_blk (p, *vec_shape)`` with exact SVQB fallback.
 
@@ -2172,7 +2216,7 @@ def _block_qr_row_block(W_blk, mesh: Mesh | None = None):
     def _svqb_once(w_in):
         g = jnp.tensordot(jnp.conj(w_in), w_in, axes=(vec_axes, vec_axes))
         g = 0.5 * (g + jnp.conj(g.T))
-        lam, u = eigh_local(g)
+        lam, u = _eigh_local_psd_deflated(g)
         if _multi_rank:
             lam, u = _r0_broadcast_pair_fn(_mesh)(lam, u)
         lam_r = jnp.real(lam).astype(real_dtype)

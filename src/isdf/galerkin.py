@@ -1773,10 +1773,29 @@ def _normalize_gram_kernel(mesh: Mesh, n_nodes: int):
     @partial(jax.jit, out_shardings=(NamedSharding(mesh, P(None, 'x', 'y')),
                                      NamedSharding(mesh, P())), donate_argnums=(0,))
     def _normalize(g):
+        n_pad = int(g.shape[1])
         scale = jnp.sqrt(jnp.maximum(jnp.real(jnp.diagonal(g[0])), 1e-300))
-        live = jnp.arange(int(g.shape[1])) < n_nodes
+        idx = jnp.arange(n_pad)
+        live = idx < n_nodes
         unit = g / scale[None, :, None] / scale[None, None, :]
-        return jnp.where(live[:, None] & live[None, :], unit, 0), scale
+        unit_live = jnp.where(live[:, None] & live[None, :], unit, 0)
+        if n_nodes < n_pad:
+            # Stamp strictly distinct negative sentinels on pad diagonals (>= n_nodes)
+            # so direct eigh_local / rocSOLVER never sees a degenerate zero-eigenvalue
+            # block; every PSD live eigenvalue is >= 0 and sentinels are rejected by
+            # _gram_factor_kernel without perturbing active eigenpairs.
+            pad_bound = jnp.asarray(max(float(n_nodes), 1.0), dtype=unit.real.dtype)
+            pad_sentinel = -2.0 * pad_bound * (
+                1.0 + jnp.maximum(0, idx - n_nodes).astype(unit.real.dtype)
+                / float(max(n_pad, 1))
+            )
+            is_pad_diag = (idx[:, None] == idx[None, :]) & (~live[:, None])
+            unit_live = jnp.where(
+                is_pad_diag[None, :, :],
+                pad_sentinel[None, :, None].astype(unit.dtype),
+                unit_live,
+            )
+        return unit_live, scale
     return _normalize
 
 
@@ -1784,7 +1803,8 @@ def _normalize_gram_kernel(mesh: Mesh, n_nodes: int):
 def _gram_factor_kernel(mesh: Mesh, n_nodes: int):
     @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
     def _factor(lam, vec, scale, cut):
-        keep = lam[0] > cut * jnp.max(lam[0])
+        lam_max = jnp.maximum(jnp.max(lam[0]), 0.0)
+        keep = (lam[0] > 0.0) & (lam[0] > cut * lam_max)
         col = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam[0], 1.0)), 0.0)
         row = jnp.where(jnp.arange(int(vec.shape[1])) < n_nodes, 1.0 / scale, 0.0)
         return vec * row[None, :, None] * col[None, None, :]
@@ -2937,15 +2957,56 @@ def _psi_matrix(psi, mesh, bands):
     return _psi_matrix_shard_map(mesh)(psi)
 
 
+def _eigh_local_deflated(mat, eigh_fn):
+    """Deflate decoupled zero rows with distinct negative sentinels before ``eigh_local``."""
+    n = int(mat.shape[-1])
+    if n == 0:
+        return eigh_fn(mat)
+    real_dtype = jnp.real(jnp.zeros((), dtype=mat.dtype)).dtype
+    eps = float(jnp.finfo(real_dtype).eps)
+    abs_m = jnp.abs(mat)
+    row_max = jnp.max(abs_m, axis=-1)
+    mat_max = jnp.max(row_max, axis=-1, keepdims=True)
+    finite = jnp.all(jnp.isfinite(abs_m), axis=(-2, -1))[..., None]
+    dead = finite & jnp.where(mat_max > 0.0, row_max <= eps * mat_max, row_max == 0.0)
+    has_dead = jnp.any(dead, axis=-1, keepdims=True)
+    row_sum = jnp.sum(abs_m, axis=-1)
+    bound = jnp.max(jnp.where(dead, 0.0, row_sum), axis=-1, keepdims=True)
+    bound = jnp.where(bound > 0.0, bound, jnp.asarray(1.0, dtype=real_dtype))
+    idx = jnp.arange(n, dtype=real_dtype)
+    sentinel = -2.0 * bound * (1.0 + idx / float(n))
+    dead_rc = dead[..., :, None] | dead[..., None, :]
+    eye_mask = (
+        jax.lax.broadcasted_iota(jnp.int32, (n, n), 0)
+        == jax.lax.broadcasted_iota(jnp.int32, (n, n), 1)
+    )
+    dead_diag = dead[..., :, None] & eye_mask
+    cleaned = jnp.where(dead_rc, jnp.zeros((), dtype=mat.dtype), mat)
+    mat_safe = jnp.where(dead_diag, sentinel[..., :, None].astype(mat.dtype), cleaned)
+    vals, vecs = eigh_fn(mat_safe)
+    vals = jnp.where(has_dead & (vals < -1.5 * bound), jnp.zeros((), dtype=vals.dtype), vals)
+    need_reorder = jnp.any(has_dead & (vals < 0.0))
+
+    def _reorder(op):
+        w, v = op
+        order = jnp.argsort(w, axis=-1, stable=True)
+        return (
+            jnp.take_along_axis(w, order, axis=-1),
+            jnp.take_along_axis(v, order[..., None, :], axis=-1),
+        )
+
+    return jax.lax.cond(need_reorder, _reorder, lambda op: op, (vals, vecs))
+
+
 @lru_cache(maxsize=32)
 def _eigh_local_face_kernel(mesh: Mesh):
     """Fused rank-consistent local ``eigh`` for small ``(b, n, n)`` faces (``n <= 64``).
 
     Gathers the tiny face-sharded Hermitian matrix via leading-axis ``all_gather``
-    (Rule 5.2B compliant), symmetrizes, diagonalizes with ``distrib_la.eigh_local``,
-    broadcasts rank-(0,0)'s eigenvalues and eigenvectors via ``lxkit.ordered_psum``
-    for bit-identical cross-rank consensus, and slices eigenvectors back onto
-    ``P(None, 'x', 'y')``.
+    (Rule 5.2B compliant), symmetrizes, deflates any decoupled zero rows,
+    diagonalizes with ``distrib_la.eigh_local``, broadcasts rank-(0,0)'s
+    eigenvalues and eigenvectors via ``lxkit.ordered_psum`` for bit-identical
+    cross-rank consensus, and slices eigenvectors back onto ``P(None, 'x', 'y')``.
     """
     from distrib_la import eigh_local
     from lxkit import ordered_psum
@@ -2968,7 +3029,7 @@ def _eigh_local_face_kernel(mesh: Mesh):
                 0, 2,
             )
         a_full = 0.5 * (a_full + jnp.conj(jnp.swapaxes(a_full, 1, 2)))
-        vals, vecs = eigh_local(a_full)
+        vals, vecs = _eigh_local_deflated(a_full, eigh_local)
         if px * py > 1:
             is_r0 = (jax.lax.axis_index('x') == 0) & (jax.lax.axis_index('y') == 0)
             vals, vecs = ordered_psum(

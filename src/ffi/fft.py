@@ -138,7 +138,7 @@ KDFT_KBOX_CHI_AXIS_MAX = 40
 KDFT_KBOX_RSPACE_NK_MAX = 10240
 # Measured MI250X k-box arm thresholds (cpp/kdft/kbox_rspace_ffi.cc).
 KDFT_KBOX_WEDGE_MIN_COLS = 16
-KDFT_KBOX_PLANE_MIN_COLS = 32
+KDFT_KBOX_PLANE_MIN_COLS = 16
 KDFT_KBOX_CHI_SINGLE_MIN_LINES = 96
 KDFT_KBOX_CHI_2D_AXIS_MAX = 24
 
@@ -148,7 +148,9 @@ _ROCM_OUTER_TARGETS = {"kconv_klead_outer": KDFT_KCONV_KLEAD_OUTER_TARGET,
                        "kconv_klead_outer_decode": KDFT_KCONV_KLEAD_OUTER_DECODE_TARGET}
 KDFT_OUTER_AXIS_MAX = 40
 KDFT_OUTER_ACC_MAX = 32
-# Outer load routes to kdft only when an 8x8 box fits half LDS; decode stays XLA unless LORRAX_KDFT_OUTER=all.
+KDFT_OUTER_THREADS = 512
+KDFT_OUTER_MFMA_TILE_MAX = 10
+KDFT_OUTER_MAX_CBLOCKS = 2
 KDFT_OUTER_BOX_COLS = 64
 
 KDFT_KCONV_PLANE_TARGET = "lorrax_kdft_kconv_plane"
@@ -164,14 +166,24 @@ _ROCM_PAIR_TARGETS = {"kconv_plane": KDFT_KCONV_PLANE_TARGET,
 KDFT_PLANE_AXIS_MAX = 40
 
 
-def _kdft_outer_all() -> bool:
-    """``LORRAX_KDFT_OUTER``: unset or ``measured`` (the measured rule), ``all`` (every grid the
-    kernels fit: the gate's and the bench's A/B).  Anything else refuses."""
+def _kdft_outer_enabled() -> bool:
+    """``LORRAX_KDFT_OUTER``: unset/``measured``/``all``/``1``/``on``/``true`` enables native
+    ROCm ``kconv_outer`` & ``kconv_outer_dec`` for every supported grid/tile; ``0``/``off``/
+    ``false``/``disabled``/``none`` acts as an explicit disable kill-switch.  Anything else refuses."""
     import os
-    v = os.environ.get("LORRAX_KDFT_OUTER", "measured").strip().lower() or "measured"
-    if v not in ("measured", "all"):
-        raise ValueError(f"LORRAX_KDFT_OUTER={v!r}: want 'measured' (default) or 'all'")
-    return v == "all"
+    v = os.environ.get("LORRAX_KDFT_OUTER", "").strip().lower()
+    if v in ("", "measured", "all", "1", "on", "true"):
+        return True
+    if v in ("0", "off", "false", "disabled", "none"):
+        return False
+    raise ValueError(
+        f"LORRAX_KDFT_OUTER={v!r}: want unset/'measured'/'all'/'1'/'on' (enabled) "
+        "or '0'/'off'/'disabled' (disable kill-switch)")
+
+
+def _kdft_outer_all() -> bool:
+    """Backward-compatible helper: True unless ``LORRAX_KDFT_OUTER`` is explicitly disabled."""
+    return _kdft_outer_enabled()
 
 def ffi_fft_scale(kind: str, norm: str | None, nk: int) -> float:
     """Total scale matching jnp.fft's norm conventions exactly:
@@ -814,7 +826,10 @@ def kdft_kbox_arm(mode: int, kgrid, ns: int, nsr: int | None = None,
     single_rule = single_fits and (2 * tr * per_col <= lds and lines >= KDFT_KBOX_CHI_SINGLE_MIN_LINES
                                    if int(mode) == 11 else tr * group >= KDFT_KBOX_WEDGE_MIN_COLS)
     pr = (ny * (nz | 1)) | 1
+    grp = group * operands
     tile = max(1, lds // (pr * 16) // group) * group
+    if int(mode) == 11 and tile >= grp:
+        tile = (tile // grp) * grp
     split_fits = tile * pr * 16 <= lds
     force = os.environ.get("LORRAX_KDFT_KBOX_ARM", "")
     if single_fits if force == "single" else (not split_fits and single_rule) if force.startswith("split") \
@@ -823,6 +838,8 @@ def kdft_kbox_arm(mode: int, kgrid, ns: int, nsr: int | None = None,
     three = nz > 1 and (force == "split3" or (force != "split2" and (not split_fits or tile < KDFT_KBOX_PLANE_MIN_COLS)))
     if three:
         zt = max(1, lds // ((nz | 1) * 16) // group) * group
+        if int(mode) == 11 and zt >= grp:
+            zt = (zt // grp) * grp
         if zt * (nz | 1) * 16 <= lds and ((ny | 1) * 16) <= lds:
             return "split3", zt
     return ("split", tile) if split_fits else (None, 0)
@@ -1056,12 +1073,50 @@ def kconv_parent_supports_equal_windows(mesh: Mesh, kgrid, ns: int = 1) -> bool:
     return False
 
 
-def kdft_outer_tile(kgrid, lds: int = KDFT_KBOX_LDS) -> tuple[int, int]:
-    """``(xb, yb)`` of ROCM outer-load tile on ``kgrid`` (mirror of ``kconv_outer_rocm_ffi.cc``)."""
+def _kdft_outer_bank_rs(kgrid) -> tuple[int, int, int]:
+    """``(reg_mode, bank_xor, rs)`` mirroring ``kconv_outer_rocm_ffi.cc::select_reg_mode`` / ``bank_rs``."""
     nx, ny, nz = (int(v) for v in kgrid)
-    col = 16 * ((nx * ny * (nz | 1)) | 1)
+    nk = nx * ny * nz
+    reg_mode = 1 if nk <= 8 else 0
+    bank_xor = 1 if (reg_mode == 0 and nk == 64) else 0
+    if reg_mode == 1:
+        rs = nk | 1
+    elif bank_xor:
+        rs = nk
+    else:
+        rs = (nx * ny * (nz | 1)) | 1
+    return reg_mode, bank_xor, rs
+
+
+def kdft_outer_tile(
+    kgrid,
+    lds: int = KDFT_KBOX_LDS,
+    *,
+    use_mfma: bool = False,
+    prefer_half_lds: bool = False,
+) -> tuple[int, int]:
+    """``(xb, yb)`` of ROCM outer-load / decode tile on ``kgrid`` (exact mirror of ``kconv_outer_rocm_ffi.cc::plan_tile``)."""
+    nx, ny, nz = (int(v) for v in kgrid)
+    nk = nx * ny * nz
+    _, _, rs = _kdft_outer_bank_rs((nx, ny, nz))
+    col = 16 * rs
+    lines_min = nk // max(nx, ny, nz)
+    if use_mfma:
+        for xb, yb in ((4, 16), (4, 8), (4, 4)):
+            if xb * yb * col <= lds // 2 or xb * yb * col <= lds:
+                return xb, yb
+        return 0, 0
+    if 64 * col <= lds // 2:
+        return 8, 8
+    if 32 * col <= lds // 2:
+        if not prefer_half_lds and 32 * lines_min < KDFT_OUTER_THREADS and 64 * col <= lds:
+            return 8, 8
+        return 4, 8
+    for xb, yb in ((8, 8), (4, 8), (4, 4)):
+        if xb * yb * col <= lds:
+            return xb, yb
     for budget in (lds // 2, lds):
-        for yb, xb in ((8, 8), (8, 4), (8, 2), (8, 1), (4, 1), (2, 1), (1, 1)):
+        for xb, yb in ((2, 4), (1, 8), (1, 4), (1, 2), (1, 1)):
             if xb * yb * col <= budget:
                 return xb, yb
     return 0, 0
@@ -1069,45 +1124,74 @@ def kdft_outer_tile(kgrid, lds: int = KDFT_KBOX_LDS) -> tuple[int, int]:
 
 def kdft_outer_refusal(kgrid, lds: int = KDFT_KBOX_LDS) -> str:
     """Why the ROCM outer load cannot serve ``kgrid`` ("" when it can)."""
+    if not _kdft_outer_enabled():
+        return ("GATE kdft-kconv-outer-disabled: LORRAX_KDFT_OUTER is explicitly disabled; "
+                "unset LORRAX_KDFT_OUTER to restore ROCm native outer convolution")
     kg = tuple(int(v) for v in kgrid)
     if max(kg) > KDFT_OUTER_AXIS_MAX:
         return (f"GATE kdft-axis: got k-grid {kg}; want every axis <= {KDFT_OUTER_AXIS_MAX} "
                 "(the outer load's direct-DFT line transform)")
-    col = 16 * ((kg[0] * kg[1] * (kg[2] | 1)) | 1)
+    _, _, rs = _kdft_outer_bank_rs(kg)
+    col = 16 * rs
     if kdft_outer_tile(kg, lds)[0] == 0:
         return (f"GATE kdft-kconv-outer-tile: got k-grid {kg}, whose padded column needs "
                 f"{col} B; want it in a block's {lds // 1024} KiB of LDS")
-    if not _kdft_outer_all() and KDFT_OUTER_BOX_COLS * col > lds // 2:
-        return (f"GATE kdft-kconv-outer-box: got k-grid {kg}, whose 8 x 8 box needs {KDFT_OUTER_BOX_COLS * col} B; "
-                f"want it in half a block's LDS ({lds // 2048} KiB): a smaller box measured 0.74-1.07x the XLA "
-                "encode + kdft mode 2 (ffi.fft, kdft outer record; LORRAX_KDFT_OUTER=all overrides)")
     return ""
 
 
-def kdft_outer_decode_refusal(kgrid, n_c: int, lds: int = KDFT_KBOX_LDS) -> str:
-    """Why the ROCM outer-decode kernel cannot serve ``(kgrid, n_c)`` ("" when it can)."""
+def kdft_outer_decode_refusal(
+    kgrid, n_c: int, lds: int = KDFT_KBOX_LDS, *, mfma: bool = True
+) -> str:
+    """Why the ROCM outer-decode kernel cannot serve ``(kgrid, n_c)`` ("" when it can).
+
+    Exact mirror of ``kconv_outer_rocm_ffi.cc::build``: enabled by default on ROCm for
+    every grid/``n_c`` supported by half-LDS scalar decode (``n_c <= 8``), CDNA2+ MFMA
+    decode (``kw <= 10`` and ``cblk <= 2``), or YB-reusing scalar decode (``cand * yb <= 32``
+    at 512/1024 threads).  Set ``LORRAX_KDFT_OUTER=0`` or ``off`` to disable explicitly.
+    """
     why = kdft_outer_refusal(kgrid, lds)
     if why:
         return why
     kg = tuple(int(v) for v in kgrid)
-    cells = kg[0] * kg[1] * kg[2] * int(n_c) * kdft_outer_tile(kg, lds)[1]
-    threads = 512 if -(-cells // 512) <= KDFT_OUTER_ACC_MAX // 2 else 1024
-    acc = -(-cells // threads)
-    if acc > KDFT_OUTER_ACC_MAX:
-        return (f"GATE kdft-kconv-outer-decode-tile: got k-grid {kg} n_c={n_c}, {acc} decode accumulators "
+    nk = kg[0] * kg[1] * kg[2]
+    nc = int(n_c)
+    if nc < 1:
+        return f"GATE kdft-kconv-outer-decode-tile: got n_c={nc}; want >= 1"
+    _, _, rs = _kdft_outer_bank_rs(kg)
+    col = 16 * rs
+    if nc <= 8 and 32 * col <= lds // 2:
+        return ""
+    if mfma:
+        nw = KDFT_OUTER_THREADS // 64
+        kw = -(-nk // nw)
+        mb16 = -(-nc // 16)
+        if kw <= KDFT_OUTER_MFMA_TILE_MAX:
+            cand_mb = min(mb16, max(1, KDFT_OUTER_MFMA_TILE_MAX // kw))
+            cand_cblk = -(-mb16 // cand_mb)
+            if cand_cblk <= KDFT_OUTER_MAX_CBLOCKS:
+                mxb, myb = kdft_outer_tile(kg, lds, use_mfma=True)
+                if mxb >= 4 and myb >= 4:
+                    return ""
+    _, yb = kdft_outer_tile(kg, lds, use_mfma=False)
+    kc = nk * nc
+    threads = KDFT_OUTER_THREADS
+    cand = -(-kc // threads)
+    if cand * yb > KDFT_OUTER_ACC_MAX:
+        threads = 2 * KDFT_OUTER_THREADS
+        cand = -(-kc // threads)
+    if cand * yb > KDFT_OUTER_ACC_MAX:
+        return (f"GATE kdft-kconv-outer-decode-tile: got k-grid {kg} n_c={nc}, {cand * yb} decode accumulators "
                 f"per thread at {threads} threads; want <= {KDFT_OUTER_ACC_MAX}")
-    if not _kdft_outer_all():
-        return ("GATE kdft-kconv-outer-decode-slower: the fused decode measured 0.33-0.60x the outer load + "
-                "XLA decode einsum chain on MI250X (ffi.fft, kdft outer record); the XLA decode is kept "
-                "(LORRAX_KDFT_OUTER=all overrides)")
     return ""
 
 
 def kdft_plane_no(kgrid, ns: int, lds: int = KDFT_KBOX_LDS, *, equal_windows: bool = False) -> int:
     """Output columns per tile of ROCM mode 6 (mirror of ``kbox_plane_ffi.cc``)."""
     nx, ny, nz = (int(v) for v in kgrid)
+    nk = nx * ny * nz
+    rs = 64 if nk == 64 else ((nx * ny * (nz | 1)) | 1)
     n_sides = 1 if equal_windows else 2
-    per = n_sides * int(ns) ** 2 * 16 * ((nx * ny * (nz | 1)) | 1)
+    per = n_sides * int(ns) ** 2 * 16 * rs
     for budget in (lds // 2, lds):
         if budget // per >= 1:
             return min(16, budget // per)
@@ -1123,10 +1207,12 @@ def kdft_plane_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS, *, equal_window
     if int(ns) not in (1, 2, 4):
         return f"GATE kdft-kconv-plane-tile: got ns={ns}; want 1, 2 or 4"
     if kdft_plane_no(kg, ns, lds, equal_windows=equal_windows) == 0:
+        nk = kg[0] * kg[1] * kg[2]
+        rs = 64 if nk == 64 else ((kg[0] * kg[1] * (kg[2] | 1)) | 1)
         n_sides = 1 if equal_windows else 2
         return (f"GATE kdft-kconv-plane-tile: got k-grid {kg} ns={ns}"
                 f"{' eq_win=1' if equal_windows else ''}, whose output column needs "
-                f"{n_sides * int(ns) ** 2 * 16 * ((kg[0] * kg[1] * (kg[2] | 1)) | 1)} B; "
+                f"{n_sides * int(ns) ** 2 * 16 * rs} B; "
                 f"want it in a block's {lds // 1024} KiB of LDS")
     return ""
 
@@ -1161,8 +1247,9 @@ def rocm_parent_target(mesh: Mesh, kgrid, ns: int, *, close_conj: bool = False,
 
 KDFT_PLANE_FFT_FACTOR_MAX = 40
 KDFT_PLANE_FFT_PB_MAX = 8
-# Axes where rocFFT's radix-2 plan beats kdft mode 10 (measured on MI250X: 32^2 0.93x).
-KDFT_PLANE_FFT_SLOW_AXES = (32,)
+# All power-of-2 / composite axes <= 40^2 now use Cooley-Tukey 2-factor splits (e.g. 32 = 8x4)
+# on ROCm mode 10, achieving full-wavefront occupancy without VGPR pressure.
+KDFT_PLANE_FFT_SLOW_AXES: tuple[int, ...] = ()
 
 
 def _kdft_plane_fft_lds(nb: int, nc: int, rows: int, pb: int) -> int:
@@ -1180,10 +1267,10 @@ def kdft_plane_fft_pb(nb: int, nc: int, rows: int, lds: int = KDFT_KBOX_LDS) -> 
 def kdft_plane_fft_refusal(nb: int, nc: int, rows: int, lds: int = KDFT_KBOX_LDS) -> str:
     """Why ROCM mode 10 cannot serve plane ``(nb, nc)`` with ``rows`` occupied rows."""
     nb, nc = int(nb), int(nc)
-    if plane_fft_split(nb) is None or plane_fft_split(nc) is None:
-        return (f"GATE kdft-plane-split: got plane ({nb},{nc}); want each axis n = n1*n2 with gcd 1 and both "
-                f"factors <= {KDFT_PLANE_FFT_FACTOR_MAX}, or a prime power <= {KDFT_PLANE_FFT_FACTOR_MAX} "
-                "(the direct-DFT factor line)")
+    if plane_fft_split(nb, allow_noncoprime=True) is None or plane_fft_split(nc, allow_noncoprime=True) is None:
+        return (f"GATE kdft-plane-split: got plane ({nb},{nc}); want each axis n = n1*n2 with "
+                f"2 <= n1 <= {KDFT_PLANE_FFT_FACTOR_MAX} and 1 <= n2 <= {KDFT_PLANE_FFT_FACTOR_MAX} "
+                "(the mixed-radix factor line)")
     if kdft_plane_fft_pb(nb, nc, rows, lds) == 0:
         return (f"GATE kdft-plane-residency: got plane ({nb},{nc}), whose resident plane needs "
                 f"{_kdft_plane_fft_lds(nb, nc, rows, 1)} B; want it in a block's {lds // 1024} KiB of LDS")
@@ -2341,11 +2428,103 @@ def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
         pass
 
 
+def _rocm_cfunc(lib, base_name: str, argtypes: tuple):
+    """Resolve an optional ROCm C prebuild symbol (stripped or ``_rocm``-suffixed) with ctypes ABI."""
+    import ctypes
+    fn = getattr(lib, base_name, None)
+    if fn is None:
+        fn = getattr(lib, f"{base_name}_rocm", None)
+    if fn is not None and isinstance(fn, ctypes._CFuncPtr) and fn.argtypes is None:
+        fn.argtypes = list(argtypes)
+        fn.restype = ctypes.c_int
+    return fn
+
+
+def _spawn_rocm_c_prewarm(work_fn: Callable[[], None], *, name: str = "lorrax-rocm-prewarm") -> threading.Thread:
+    """Spawn one tracked daemon thread running pure-C hipRTC prebuild work (zero JAX/MPI/imports)."""
+    th = threading.Thread(target=work_fn, name=name, daemon=True)
+    with _ROCM_PREWARM_THREADS_LOCK:
+        _ROCM_PREWARM_THREADS.append(th)
+    th.start()
+    return th
+
+
+def _prewarm_plane_fft_rocm(
+    mesh: Mesh, nb: int, nc: int, rows: int, *, leader_rank: int | None = None,
+) -> bool:
+    """Leader-partitioned background hipRTC prewarm of ROCm mode-10 ``plane_fft_gather``.
+
+    Returns ``True`` when ``mesh`` is a ROCM mesh (handled), else ``False``.
+    """
+    import ctypes
+    from ffi.common import ffi_loader
+    from ffi.gate import mesh_ffi_platform
+    if _XLA_REFERENCE or mesh is None or not hasattr(mesh, "devices"):
+        return False
+    if mesh_ffi_platform(mesh) != "ROCM":
+        return False
+    eff_rows = max(1, int(rows))
+    if (_KDFT_DOWN or nb in KDFT_PLANE_FFT_SLOW_AXES or nc in KDFT_PLANE_FFT_SLOW_AXES
+            or kdft_plane_fft_refusal(nb, nc, eff_rows)):
+        return True
+    sb = plane_fft_split(nb, allow_noncoprime=True)
+    sc = plane_fft_split(nc, allow_noncoprime=True)
+    if sb is None or sc is None:
+        return True
+    lib = ffi_loader.loaded_lib("ROCM")
+    if lib is None:
+        lib = ffi_loader.get_lib("ROCM")
+    fn = _rocm_cfunc(
+        lib, "lrx_plane_gather_prebuild",
+        (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int),
+    )
+    if fn is None:
+        return True
+    dev = int(getattr(_local_mesh_dev(mesh), "local_hardware_id", 0) or 0)
+    cdir = cubin_cache_dir()
+    cdir_b = cdir.encode()
+
+    def _run_c() -> None:
+        why = ctypes.create_string_buffer(4096)
+        try:
+            fn(dev, int(nb), int(nc), int(sb[0]), int(sc[0]), eff_rows, cdir_b, why, len(why))
+        except Exception:  # noqa: BLE001
+            pass
+
+    n_proc = int(jax.process_count())
+    if n_proc <= 1:
+        _spawn_rocm_c_prewarm(_run_c, name="lorrax-rocm-plane-prewarm")
+        return True
+    _shared, eff_rank, eff_world, host_tag = _cubin_cache_locality(cdir)
+    owner = 0 if leader_rank is None else (int(leader_rank) % eff_world)
+    worker: threading.Thread | None = None
+    try:
+        if eff_rank == owner:
+            worker = _spawn_rocm_c_prewarm(_run_c, name="lorrax-rocm-plane-prewarm")
+    finally:
+        if leader_rank is None:
+            with _PREWARM_COORD_LOCK:
+                _PREWARM_PLANES.add((int(nb), int(nc)))
+            scope = _prewarm_scope_digest("plane_rocm", nb, nc, eff_rows, host_tag)
+            drain = (
+                (lambda _th=worker: _drain_rocm_prewarm_threads(_th))
+                if worker is not None else (lambda: None)
+            )
+            _register_prewarm_coordination(
+                scope, (owner,), drain_fn=drain, my_rank=eff_rank, platform="ROCM",
+            )
+    return True
+
+
 def prewarm_plane_fft(mesh: Mesh, nb: int, nc: int, rows: int, *, leader_rank: int | None = None) -> None:
-    """Best-effort background NVRTC precompile of mathdx mode-10 plane FFT (CUDA-only)."""
+    """Best-effort background RTC precompile of mode-10 ``plane_fft_gather`` (CUDA & ROCM)."""
     try:
         nb, nc = int(nb), int(nc)
-        if nb < 1 or nc < 1 or kconv_backend(mesh) != "mathdx":
+        if nb < 1 or nc < 1:
+            return
+        if kconv_backend(mesh) != "mathdx":
+            _prewarm_plane_fft_rocm(mesh, nb, nc, rows, leader_rank=leader_rank)
             return
         sb = plane_fft_split(nb, allow_noncoprime=True)
         sc = plane_fft_split(nc, allow_noncoprime=True)
@@ -2542,6 +2721,278 @@ def _prewarm_outer_decode(
         pass
 
 
+_ROCM_BSE_PREP_SEQ = [0]
+
+
+@lru_cache(maxsize=32)
+def _rocm_kfft_kminor_prewarm_program(kg: tuple[int, int, int], cubin_dir: str):
+    """Tiny 1-row ROCm ``kfft_kminor`` FFI program to warm the hipRTC ``.hsaco`` cache."""
+    nk = kg[0] * kg[1] * kg[2]
+    attrs = _kgrid_attrs(kg, scale=np.float64(1.0), forward=np.int64(0), cubin_dir=cubin_dir)
+
+    def _run():
+        x = jnp.zeros((1, nk), jnp.complex128)
+        return jax.ffi.ffi_call(
+            KDFT_KFFT_KMINOR_TARGET,
+            jax.ShapeDtypeStruct((1, nk), jnp.complex128),
+            input_output_aliases={0: 0},
+        )(x, **attrs)
+
+    return jax.jit(_run)
+
+
+@lru_cache(maxsize=32)
+def _rocm_kconv_klead_prewarm_program(kg: tuple[int, int, int], cubin_dir: str):
+    """Tiny 1-column ROCm ``kconv_klead`` FFI program to warm the hipRTC ``.hsaco`` cache."""
+    nk = kg[0] * kg[1] * kg[2]
+    attrs = _kgrid_attrs(kg, scale=np.float64(1.0 / float(nk)), cubin_dir=cubin_dir)
+
+    def _run():
+        t = jnp.zeros((nk, 1, 1, 1, 1), jnp.complex128)
+        v = jnp.zeros((nk, 1, 1), jnp.complex128)
+        return jax.ffi.ffi_call(
+            KDFT_KCONV_KLEAD_TARGET,
+            jax.ShapeDtypeStruct((nk, 1, 1, 1, 1), jnp.complex128),
+            input_output_aliases={0: 0},
+        )(t, v, **attrs)
+
+    return jax.jit(_run)
+
+
+@lru_cache(maxsize=32)
+def _rocm_kconv_outer_prewarm_program(
+    kg: tuple[int, int, int],
+    k_exact: int,
+    nc: int,
+    conj_r: int,
+    v_real: int,
+    cubin_dir: str,
+):
+    """Tiny ROCm ``kconv_outer`` / ``kconv_outer_dec`` FFI fallback when C prebuild is absent."""
+    nk = kg[0] * kg[1] * kg[2]
+    attrs = _kgrid_attrs(kg, scale=np.float64(1.0 / float(nk)), cubin_dir=cubin_dir)
+    v_dtype = jnp.float64 if v_real else jnp.complex128
+
+    def _run():
+        l = jnp.zeros((nk, 1, 1, k_exact), jnp.complex128)
+        r = jnp.zeros((nk, k_exact, 1, 1), jnp.complex128)
+        v = jnp.zeros((1, 1, nk), v_dtype)
+        if nc > 0:
+            pc = jnp.zeros((nk, nc, 1, 1), jnp.complex128)
+            return jax.ffi.ffi_call(
+                KDFT_KCONV_KLEAD_OUTER_DECODE_TARGET,
+                jax.ShapeDtypeStruct((nk, nc, 1, 1), jnp.complex128),
+            )(l, r, v, pc, conj_r=np.int64(bool(conj_r)), **attrs)
+        return jax.ffi.ffi_call(
+            KDFT_KCONV_KLEAD_OUTER_TARGET,
+            jax.ShapeDtypeStruct((nk, 1, 1, 1, 1), jnp.complex128),
+        )(l, r, v, conj_r=np.int64(bool(conj_r)), **attrs)
+
+    return jax.jit(_run)
+
+
+def _prepare_rocm_bse_ffi_prewarm(
+    mesh: Mesh,
+    ffi_targets: list[tuple],
+    cubin_dir: str,
+) -> dict[tuple, object]:
+    """Lockstep-compile tiny ROCm BSE prewarm FFI programs across all ranks (0 compile divergence)."""
+    if not ffi_targets:
+        return {}
+    ready = False
+    dev = None
+    try:
+        dev = _local_mesh_dev(mesh)
+        ready = bool(dev is not None and cubin_dir)
+    except Exception:  # noqa: BLE001
+        ready = False
+    if int(jax.process_count()) > 1 and _prewarm_kv_client() is not None:
+        try:
+            from ffi.common.broadcast import reduce_bytes_to_all
+            _ROCM_BSE_PREP_SEQ[0] += 1
+            agreed = reduce_bytes_to_all(
+                np.asarray([int(ready)], dtype=np.uint8),
+                key=f"lorrax/kconv/rocm_bse_prep/v1/{_ROCM_BSE_PREP_SEQ[0]}",
+                reduce=lambda rows: np.asarray(
+                    [int(all(int(r[0]) for r in rows))], dtype=np.uint8),
+            )
+            ready = bool(int(agreed[0]))
+        except Exception:  # noqa: BLE001
+            ready = False
+    if not ready:
+        return {}
+    try:
+        compiled: dict[tuple, object] = {}
+        with jax.default_device(dev):
+            for t in ffi_targets:
+                kind = t[0]
+                if kind == "kfft_kminor":
+                    fn = _rocm_kfft_kminor_prewarm_program((int(t[1]), int(t[2]), int(t[3])), cubin_dir)
+                elif kind == "kconv_klead":
+                    fn = _rocm_kconv_klead_prewarm_program((int(t[1]), int(t[2]), int(t[3])), cubin_dir)
+                else:
+                    fn = _rocm_kconv_outer_prewarm_program(
+                        (int(t[1]), int(t[2]), int(t[3])),
+                        int(t[4]), int(t[5]), int(bool(t[6])), int(bool(t[7])), cubin_dir,
+                    )
+                compiled[t] = fn.lower().compile()
+        return compiled
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _rocm_bse_prewarm_targets(
+    mesh: Mesh,
+    kg: tuple[int, int, int],
+    *,
+    n_val: int | None,
+    n_cond: int | None,
+    tda: bool,
+    v_real: bool | None,
+    include_grid: bool,
+    include_outer_decode: bool,
+    has_outer_cfunc: bool,
+) -> tuple[list[tuple], list[tuple]]:
+    """Return ``(c_targets, ffi_targets)`` for ROCm :func:`prewarm_bse_kgrid`."""
+    from ffi.common import ffi_loader
+    c_targets: list[tuple] = []
+    ffi_targets: list[tuple] = []
+    if include_grid:
+        if kdft_kminor_refusal(kg) == "" and ffi_loader.probe_target(KDFT_KFFT_KMINOR_TARGET, "ROCM")[0]:
+            ffi_targets.append(("kfft_kminor", *kg))
+        if kdft_refusal(kg) == "" and ffi_loader.probe_target(KDFT_KCONV_KLEAD_TARGET, "ROCM")[0]:
+            ffi_targets.append(("kconv_klead", *kg))
+    if include_outer_decode:
+        n_c = int(n_cond) if (n_cond is not None and int(n_cond) > 0) else 8
+        n_v = int(n_val) if (n_val is not None and int(n_val) > 0) else 4
+        shape = getattr(mesh, "shape", None)
+        px = int(shape.get("x", 1) or 1) if isinstance(shape, dict) else 1
+        py = int(shape.get("y", 1) or 1) if isinstance(shape, dict) else 1
+        n_c_pad = n_c + ((-n_c) % px)
+        n_v_pad = n_v + ((-n_v) % py)
+        kr = min(n_v_pad, n_c_pad) if tda else 2 * min(n_v_pad, n_c_pad)
+        k_exact = max(1, int(kr))
+        vr = 1 if v_real is None else int(bool(v_real))
+        outer_dst = c_targets if has_outer_cfunc else ffi_targets
+        if (kdft_outer_decode_refusal(kg, n_c_pad) == ""
+                and ffi_loader.probe_target(KDFT_KCONV_KLEAD_OUTER_DECODE_TARGET, "ROCM")[0]):
+            outer_dst.append(("outer_dec", *kg, k_exact, n_c_pad, 0, vr))
+            outer_dst.append(("outer_dec", *kg, k_exact, n_c_pad, 1, vr))
+        if (kdft_outer_refusal(kg) == ""
+                and ffi_loader.probe_target(KDFT_KCONV_KLEAD_OUTER_TARGET, "ROCM")[0]):
+            outer_dst.append(("outer", *kg, k_exact, 0, 0, vr))
+            outer_dst.append(("outer", *kg, k_exact, 0, 1, vr))
+    return c_targets, ffi_targets
+
+
+def _prewarm_bse_kgrid_rocm(
+    mesh: Mesh,
+    kg: tuple[int, int, int],
+    ns: int,
+    *,
+    leader_partition: bool,
+    n_val: int | None,
+    n_cond: int | None,
+    tda: bool,
+    v_real: bool | None,
+    include_grid: bool,
+    include_outer_decode: bool,
+) -> bool:
+    """Leader-partitioned ROCm BSE prewarm (``kfft_kminor``, ``kconv_klead``, ``kconv_outer``, ``kconv_outer_dec``).
+
+    Mirrors :func:`_prewarm_gw_kgrid_rocm`: ``kconv_outer`` / ``kconv_outer_dec`` compile on a
+    background daemon thread via ``lrx_kconv_outer_prebuild_rocm`` (pure C, zero XLA compiles),
+    while FFI-only targets (``kfft_kminor``, ``kconv_klead``, or outer fallback) lockstep-compile
+    across all ranks and execute only on their owning leader rank on the main thread.
+    Returns ``True`` when ``mesh`` is a ROCM mesh (handled), else ``False``.
+    """
+    import ctypes
+    from ffi.common import ffi_loader
+    from ffi.gate import mesh_ffi_platform
+    if _XLA_REFERENCE or mesh is None or not hasattr(mesh, "devices"):
+        return False
+    if mesh_ffi_platform(mesh) != "ROCM":
+        return False
+    if _KDFT_DOWN or not (len(kg) == 3 and min(kg) >= 1 and math.prod(kg) > 2):
+        return True
+    lib = ffi_loader.loaded_lib("ROCM")
+    if lib is None:
+        lib = ffi_loader.get_lib("ROCM")
+    outer_cfunc = _rocm_cfunc(
+        lib, "lrx_kconv_outer_prebuild",
+        (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+         ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int),
+    ) if lib is not None else None
+    c_targets, ffi_targets = _rocm_bse_prewarm_targets(
+        mesh, kg, n_val=n_val, n_cond=n_cond, tda=tda, v_real=v_real,
+        include_grid=include_grid, include_outer_decode=include_outer_decode,
+        has_outer_cfunc=(outer_cfunc is not None),
+    )
+    all_targets = [*c_targets, *ffi_targets]
+    if not all_targets:
+        return True
+    dev_obj = _local_mesh_dev(mesh)
+    dev_id = int(getattr(dev_obj, "local_hardware_id", 0) or 0)
+    cdir = cubin_cache_dir()
+    cdir_b = cdir.encode()
+
+    def _spawn_outer(sub_c: list[tuple]) -> threading.Thread:
+        def _worker() -> None:
+            why = ctypes.create_string_buffer(4096)
+            for _kind, nkx, nky, nkz, k_exact, nc, conj_r, vr in sub_c:
+                try:
+                    outer_cfunc(
+                        dev_id, int(nkx), int(nky), int(nkz),
+                        int(k_exact), int(bool(conj_r)), int(nc), int(bool(vr)),
+                        cdir_b, why, len(why),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+        return _spawn_rocm_c_prewarm(_worker, name="lorrax-rocm-bse-prewarm")
+
+    def _exec_ffi(sub_ffi: list[tuple], prepared: dict[tuple, object]) -> None:
+        if not sub_ffi or not prepared:
+            return
+        for t in sub_ffi:
+            comp = prepared.get(t)
+            if comp is not None:
+                out = comp()
+                jax.block_until_ready(out)
+
+    n_proc = int(jax.process_count())
+    if n_proc > 1 and leader_partition:
+        _shared, eff_rank, eff_world, host_tag = _cubin_cache_locality(cdir)
+        leaders = tuple(range(min(eff_world, len(all_targets))))
+        my_targets = [t for i, t in enumerate(all_targets) if (i % eff_world) == eff_rank]
+        c_set = set(c_targets)
+        my_c = [t for t in my_targets if t in c_set]
+        my_ffi = [t for t in my_targets if t not in c_set]
+        prepared = _prepare_rocm_bse_ffi_prewarm(mesh, ffi_targets, cdir) if ffi_targets else {}
+        worker: threading.Thread | None = None
+        try:
+            if my_c and outer_cfunc is not None:
+                worker = _spawn_outer(my_c)
+            _exec_ffi(my_ffi, prepared)
+        finally:
+            with _PREWARM_COORD_LOCK:
+                _PREWARM_KGRIDS.add(kg)
+            scope = _prewarm_scope_digest("bse_rocm", kg, int(ns), tuple(all_targets), host_tag)
+            drain = (
+                (lambda _th=worker: _drain_rocm_prewarm_threads(_th))
+                if worker is not None else (lambda: None)
+            )
+            _register_prewarm_coordination(
+                scope, leaders, drain_fn=drain, my_rank=eff_rank, platform="ROCM",
+            )
+        return True
+    prepared = _prepare_rocm_bse_ffi_prewarm(mesh, ffi_targets, cdir) if ffi_targets else {}
+    if c_targets and outer_cfunc is not None:
+        _spawn_outer(c_targets)
+    _exec_ffi(ffi_targets, prepared)
+    return True
+
+
 def prewarm_bse_kgrid(
     mesh: Mesh,
     kgrid,
@@ -2555,18 +3006,24 @@ def prewarm_bse_kgrid(
     include_grid: bool = True,
     include_outer_decode: bool = True,
 ) -> None:
-    """Best-effort background NVRTC prewarm of BSE k-FFT/k-conv + ``kconv_outer_dec`` cubins (CUDA-only).
+    """Best-effort background RTC prewarm of BSE k-FFT/k-conv + ``kconv_outer[_dec]`` images (CUDA & ROCM).
 
-    At ``P > 1`` with ``leader_partition=True``, partitions the BSE targets
-    (mode 5, mode 2, and ``kconv_outer_dec`` for ``conj_r=0`` and ``conj_r=1``
-    when eligible) round-robin across leader ranks ``0..min(P, K)-1`` (or per
-    node when the cubin cache is node-local) so non-leaders skip prewarm
-    completely and wait via the KV-store cold-cache coordination helper.
+    At ``P > 1`` with ``leader_partition=True``, partitions the BSE targets round-robin
+    across leader ranks ``0..min(P, K)-1`` (or per node when the cubin cache is node-local)
+    so non-leaders skip prewarm completely and wait via the KV-store cold-cache coordination helper.
     """
     try:
         kg = tuple(int(v) for v in kgrid)
-        if not (len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
-                and math.prod(kg) > 2 and kconv_backend(mesh, kg) == "mathdx"):
+        if not (len(kg) == 3 and min(kg) >= 1 and math.prod(kg) > 2):
+            return
+        if kconv_backend(mesh, kg) != "mathdx":
+            _prewarm_bse_kgrid_rocm(
+                mesh, kg, int(ns), leader_partition=leader_partition,
+                n_val=n_val, n_cond=n_cond, tda=tda, v_real=v_real,
+                include_grid=include_grid, include_outer_decode=include_outer_decode,
+            )
+            return
+        if max(kg) > KCONV_AXIS_MAX:
             return
         outer_specs = (
             _bse_outer_decode_specs(
@@ -3799,10 +4256,12 @@ def plane_fft_split(n: int, *, allow_noncoprime: bool = False) -> tuple[int, int
     """The 2-factor split ``n = n1·n2`` mode 10 transforms an axis of ``n`` points as.
 
     Prefers the most balanced coprime Good-Thomas split ``n1 >= n2 >= 2`` with
-    ``n1 <= KCONV_AXIS_MAX`` (zero twiddles); else ``(n, 1)`` for ``2 <= n <= KCONV_AXIS_MAX``
-    (one thread FFT); else, when ``allow_noncoprime=True`` (CUDA mode 10 Cooley-Tukey),
-    the most balanced composite split ``n = n1·n2`` with ``2 <= n2 <= n1 <= KCONV_AXIS_MAX``
-    (covering prime powers 64, 81, 125, 128 and supercell grids up to 40^2).
+    ``n1 <= KCONV_AXIS_MAX`` (zero twiddles); else, when ``allow_noncoprime=True``
+    (CUDA & ROCm mode 10 Cooley-Tukey) and ``n > 16``, the most balanced composite split
+    ``n = n1·n2`` with ``2 <= n2 <= n1 <= KCONV_AXIS_MAX`` (splitting ``32 = 8x4`` for full
+    wavefront occupancy and covering prime powers ``64 = 8x8``, ``81 = 9x9``, ``125 = 25x5``,
+    ``128 = 16x8`` and supercell grids up to ``40^2``); else ``(n, 1)`` for
+    ``2 <= n <= KCONV_AXIS_MAX``.
     """
     n = int(n)
     best = None
@@ -3810,13 +4269,13 @@ def plane_fft_split(n: int, *, allow_noncoprime: bool = False) -> tuple[int, int
         n2 = n // n1
         if n % n1 == 0 and 2 <= n2 <= n1 and math.gcd(n1, n2) == 1 and (best is None or n1 < best[0]):
             best = (n1, n2)
-    if best is None and 2 <= n <= KCONV_AXIS_MAX:
-        best = (n, 1)
-    if best is None and allow_noncoprime:
+    if best is None and allow_noncoprime and n > 16:
         for n1 in range(2, min(n, KCONV_AXIS_MAX + 1)):
             n2 = n // n1
             if n % n1 == 0 and 2 <= n2 <= n1 and (best is None or n1 < best[0]):
                 best = (n1, n2)
+    if best is None and 2 <= n <= KCONV_AXIS_MAX:
+        best = (n, 1)
     return best
 
 
@@ -4003,7 +4462,8 @@ def _plane_gather_call(target, attrs, n_col, nb, nc, gidx, rows) -> Callable:
 
 def _kdft_plane_fft_fn(target, pfc, n_col, nb, nc) -> Callable:
     rows, gidx = _plane_gather_tables(pfc, n_col, nb, nc)
-    sb, sc = plane_fft_split(nb), plane_fft_split(nc)
+    sb = plane_fft_split(nb, allow_noncoprime=True)
+    sc = plane_fft_split(nc, allow_noncoprime=True)
     attrs = dict(nb=np.int64(nb), nc=np.int64(nc), b1=np.int64(sb[0]), c1=np.int64(sc[0]),
                  cubin_dir=cubin_cache_dir())
     from ffi.gate import announce_once

@@ -203,6 +203,57 @@ def _should_share_w_fft(
     )
 
 
+def _should_batch_brackets_w_unfold(
+    *,
+    n_br: int,
+    use_fused_w: bool,
+    fused_w_capable: bool,
+    output_blocks: tuple,
+    pole_slab_spec: tuple | None,
+    n_parent: int,
+    ns: int,
+    R: int,
+    nu_eff: int,
+    partner: int,
+    base_pass_new_bytes: float,
+    budget_bytes: float | None,
+) -> tuple[bool, int]:
+    """Static O(1/P) memory-budget gate for rank-6 multi-bracket fused W-unfold.
+
+    When ``use_band_extrapolation=True`` (``2 <= n_br <= 4``) runs with fused
+    W-parent convolution (CUDA MathDx or ROCm ``kbox_wparent``), batching ``G``
+    into ``[n_br, n_parent, px*R, ns, py*nu_eff, ns]`` loads, unfolds, and IFFTs
+    ``W`` ONCE per tau node instead of ``n_br`` times (zero extra RTC compiles).
+    Always falls back cleanly to the 1-by-1 bracket loop when memory is tight.
+    """
+    n_br_i = int(n_br)
+    if (
+        not (2 <= n_br_i <= 4)
+        or not bool(use_fused_w)
+        or not bool(fused_w_capable)
+        or tuple(output_blocks) != (None,)
+        or pole_slab_spec is not None
+    ):
+        return False, 0
+    extra_bytes = (
+        (n_br_i - 1)
+        * (2 + int(bool(partner)))
+        * 16
+        * max(1, int(n_parent))
+        * max(1, int(ns)) ** 2
+        * max(1, int(R))
+        * max(1, int(nu_eff))
+    )
+    budget = 0.0 if budget_bytes is None else float(budget_bytes)
+    if budget <= 0.0:
+        return False, 0
+    if extra_bytes > 0.15 * budget:
+        return False, 0
+    if float(base_pass_new_bytes) + float(extra_bytes) > 0.60 * budget:
+        return False, 0
+    return True, int(extra_bytes)
+
+
 def _sigma_row_bytes(*, nk, n_parent, n_w, nb, nb_sig, ns, nu, partner, static, fused_w=False):
     """One local row's live set: the parent Green and its partner, mode 7's
     output, W_prep (zero when fused Mode 9->7 runs), the pass's slices of W and
@@ -1336,6 +1387,24 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         nu_override=(nu_eff if has_col_subtile else None),
         scratch=_pass_scratch)
     output_blocks, stored_rows = price.pop("blocks"), price["stored_rows"]
+    from common.gpu_utils import device_budget_bytes
+    batch_brackets, extra_batch_bytes = _should_batch_brackets_w_unfold(
+        n_br=n_br,
+        use_fused_w=use_fused_w,
+        fused_w_capable=fused_w_capable,
+        output_blocks=output_blocks,
+        pole_slab_spec=pole_slab_spec,
+        n_parent=n_parent,
+        ns=ns,
+        R=R,
+        nu_eff=nu_eff,
+        partner=sizes["partner"],
+        base_pass_new_bytes=float(price["new"]),
+        budget_bytes=float(device_budget_bytes()),
+    )
+    if batch_brackets:
+        price["new"] = float(price["new"]) + float(extra_batch_bytes)
+    price["batched_brackets"] = bool(batch_brackets)
     project = contract_bands_block_reshard(
         mesh_xy, channels="none", layout="axis", face_shape=(n_parent, nb, px * R, ns),
         right_face_shape=(n_parent, nb, n_right_global, ns), face_band_extent=face_band_extent,
@@ -1350,7 +1419,8 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         memory.book(memory.priced(price["new"],
                                   f"{label}, {len(windows)} row pass(es)", increment=True))
     log.debug(f"{label} stream: {len(windows)} row pass(es) of {R} local rows "
-          f"({local_rows} per rank, fused_w={use_fused_w}, n_brackets={n_br})")
+          f"({local_rows} per rank, fused_w={use_fused_w}, n_brackets={n_br}, "
+          f"batched_brackets={batch_brackets})")
     partial_spec = NamedSharding(mesh_xy, P(None, ("x", "y")))
     w_spec = P(None, "x", "y")
 
@@ -1479,6 +1549,59 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                 return jax.lax.with_sharding_constraint(
                     jax.lax.dynamic_update_slice_in_dim(accs_cur, acc_b, b_id, axis=0),
                     partial_spec)
+
+            if batch_brackets:
+                g_br_sh = NamedSharding(mesh_xy, P(None, None, "x", None, "y", None))
+                sigma_br_sh = NamedSharding(mesh_xy, P(None, None, "x", None, "y"))
+
+                def _eval_batched(accs_in):
+                    def _build_one_g(_carry, bounds_b):
+                        lo_b, hi_b = bounds_b
+                        g_b = build_G_parents(
+                            rows, g_right if sum_layout == "face" else None,
+                            phases=phases_all, layout=sum_layout, gemm=gemm,
+                            k_unfold_plan=k_unfold_plan, real_weights=static_rw,
+                            band_range=(lo_b, hi_b),
+                            right=g_right if sum_layout == "axis" else None,
+                            conj_right=use_conj_right, left_is_nmu=pass_left_nmu)
+                        return None, g_b
+
+                    _, g_stack = jax.lax.scan(
+                        _build_one_g,
+                        None,
+                        jax.lax.optimization_barrier((live_lo, live_hi)),
+                        unroll=1,
+                    )
+                    g_all = jax.lax.with_sharding_constraint(g_stack.G, g_br_sh)
+                    gt_all = (
+                        None if g_stack.transpose is None
+                        else jax.lax.with_sharding_constraint(g_stack.transpose, g_br_sh)
+                    )
+                    sigma_all = _call_conv(
+                        g_all, gt_all, conj_partner=g_stack.conj_partner, live_in=None)
+
+                    def _proj_step(j, accs_cur):
+                        b_id, sigma_j = jax.lax.optimization_barrier((
+                            jax.lax.dynamic_index_in_dim(live_idx, j, axis=0, keepdims=False),
+                            jax.lax.with_sharding_constraint(
+                                jax.lax.dynamic_index_in_dim(sigma_all, j, axis=0, keepdims=False),
+                                sigma_br_sh),
+                        ))
+                        acc_b = jax.lax.with_sharding_constraint(
+                            jax.lax.dynamic_slice_in_dim(accs_cur, b_id, 1, axis=0), partial_spec)
+                        acc_b = project.accumulate(faces, sigma_j, acc=acc_b)
+                        return jax.lax.with_sharding_constraint(
+                            jax.lax.dynamic_update_slice_in_dim(accs_cur, acc_b, b_id, axis=0),
+                            partial_spec)
+
+                    return jax.lax.fori_loop(0, n_live, _proj_step, accs_in)
+
+                return jax.lax.cond(
+                    jax.lax.optimization_barrier(n_live) > 1,
+                    _eval_batched,
+                    lambda a: jax.lax.fori_loop(0, n_live, _bracket_step, a),
+                    accs,
+                )
 
             return jax.lax.fori_loop(0, n_live, _bracket_step, accs)
 

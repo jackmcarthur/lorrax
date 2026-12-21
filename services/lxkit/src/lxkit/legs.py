@@ -30,8 +30,8 @@ differs between legs and that more than one service needs lives in
   own content and so outlive the compile-cache namespace, like LORRAX's own
   kconv image store (rocFFT's hipRTC kernels: a read-only snapshot through
   ``ROCFFT_RTC_SYS_CACHE_PATH``, new kernels through ``ROCFFT_RTC_CACHE_PATH``),
-  and ``blas_host_warmup``: synchronous native BLAS code-object initialization
-  before the first collective (rocBLAS/Tensile).
+  and ``blas_host_warmup``: synchronous dtype-scoped FP64/CF64 native BLAS
+  warmup before the first collective (rocBLAS/Tensile lazy adapter).
   :mod:`runtime.vendor_kernels` implements both (Cold-start lane, 2026-10-15);
 * the vendor facts the memory model, the network policy and the profiler
   guard implement (owner ``runtime``; Runtime-LEGS lane, 2026-10-15):
@@ -383,8 +383,8 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
         # process (several writers on one file on Lustre spin) and are folded
         # into the read-only snapshot at exit (Cold-start lane, 2026-10-15).
         runtime_kernel_stores=(("ROCFFT_RTC_CACHE_PATH", "ROCFFT_RTC_SYS_CACHE_PATH", "rocfft"),),
-        # Preload all current-architecture Tensile code objects before
-        # collectives, rather than racing later first-use GEMM module loads.
+        # Warm FP64/CF64 Tensile kernels synchronously before collectives while
+        # preserving tensile_lazy_load_enabled=true (LORRAX_ROCM_BLAS_PRELOAD=lazy|eager|off).
         blas_host_warmup=True,
         # XLA's ROCm FFT thunk takes the hipFFT plan workspace from the BFC
         # arena: on the seven c128 3D boxes probed the arena peak rose by

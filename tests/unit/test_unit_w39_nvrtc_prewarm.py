@@ -530,17 +530,20 @@ def test_w39_local_fourier_plan_in_gather_has_build_attr_and_waits_only_eager(mo
 
 
 def test_w39_compile_pool_workers_sole_writer_scaling(monkeypatch):
-    """Sole shared-FS cache writer at P > 1 with KV dedup scales up to min(8, cores),
-    while non-writers, node-local, P == 1, and disabled-agreement stay capped at 4."""
+    """Sole shared-FS cache writer at P > 1 with KV dedup caps at min(4, max(1, cores - 1))
+    (leaving a core free for the main Python/MPI thread on 7-core Frontier ranks), while
+    non-writers and unbound masks divide cleanly across local ranks."""
     import runtime as rt
     from common import jax_compile_cache as jcc
 
     assert jcc.COMPILE_THREADS_MAX == 4
-    assert jcc.COMPILE_THREADS_SOLE_WRITER_MAX == 8
+    assert jcc.COMPILE_THREADS_SOLE_WRITER_MAX == 4
 
     for env_key in jcc._LOCAL_RANK_ENV_VARS:
         monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setenv("SLURM_NTASKS_PER_NODE", "4")
+    # Simulate an unbound affinity mask so follower ranks divide by local_ranks=4.
+    monkeypatch.setattr(jcc, "_affinity_is_unbound_for_local_ranks", lambda _lr: True)
 
     s = jcc._STATE
     saved = (
@@ -548,7 +551,7 @@ def test_w39_compile_pool_workers_sole_writer_scaling(monkeypatch):
         s.compile_agreement_enabled, s._compile_client,
     )
     try:
-        # Active sole shared-FS writer at P=4 with KV dedup -> min(8, cores)!
+        # Active sole shared-FS writer at P=4 with KV dedup -> min(4, max(1, cores - 1))!
         s.enabled = True
         s.n_proc = 4
         s.is_cache_writer = True
@@ -557,9 +560,11 @@ def test_w39_compile_pool_workers_sole_writer_scaling(monkeypatch):
         s._compile_client = object()
 
         monkeypatch.setattr(rt, "_physical_cores_in_affinity", lambda: 16)
-        assert jcc._compile_pool_workers() == 8
+        assert jcc._compile_pool_workers() == 4
         monkeypatch.setattr(rt, "_physical_cores_in_affinity", lambda: 6)
-        assert jcc._compile_pool_workers() == 6
+        assert jcc._compile_pool_workers() == 4
+        monkeypatch.setattr(rt, "_physical_cores_in_affinity", lambda: 3)
+        assert jcc._compile_pool_workers() == 2
 
         # Follower rank (is_cache_writer=False) -> capped at min(4, cores // 4).
         monkeypatch.setattr(rt, "_physical_cores_in_affinity", lambda: 16)

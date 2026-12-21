@@ -49,6 +49,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.fft_helpers import make_kfft_kminor, make_local_kfft_kminor
 from common.ws_images import lattice_bohr, pair_ws_embed, pair_ws_images
+from distrib_la import svd_local
 
 from .bse_window import PAD_EPS_GUARD_RY
 from common.log import get_logger, message
@@ -2141,7 +2142,7 @@ def _on_grid_state_metrics_mesh_kernel(
             jnp.abs(gram - jnp.eye(nb_fit, dtype=gram.dtype)[None])
         )
         masked = jnp.where(mask_l[:, :, None], W_state, 0.0)
-        sigmas = jax.vmap(lambda m: jnp.linalg.svd(m, compute_uv=False))(masked)
+        sigmas = jax.vmap(lambda m: svd_local(m, compute_uv=False))(masked)
         state_dev = jnp.max(jnp.abs(sigmas - 1.0))
         return W, state_dev, defect
 
@@ -2215,7 +2216,7 @@ def _on_grid_state_metrics_jit(C, U, C_state, row_mask, *, has_state_c: bool):
     # Inserting zero rows preserves W_S^H W_S and all nb_fi singular values
     # because row_mask[n] always selects >= nb_fi rows.
     masked = jnp.where(row_mask[:, :, None], W_state, 0.0)
-    sigmas = jax.vmap(lambda m: jnp.linalg.svd(m, compute_uv=False))(masked)
+    sigmas = jax.vmap(lambda m: svd_local(m, compute_uv=False))(masked)
     state_dev = jnp.max(jnp.abs(sigmas - 1.0))
     return W, state_dev, defect
 

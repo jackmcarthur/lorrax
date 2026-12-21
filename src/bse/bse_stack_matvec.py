@@ -530,13 +530,18 @@ def _make_outer_router(mesh_xy, kgrid):
     return route
 
 
-def _w_route_tag(mesh_xy: Mesh, kgrid) -> tuple:
-    """Hashable cache tag capturing the active k-convolution backend and native-outer route."""
+def _w_route_tag(mesh_xy: Mesh, kgrid, n_c: int | None = None) -> tuple:
+    """Hashable cache tag capturing active k-conv backend, native-outer, and outer-decode routes."""
+    import os
     from ffi.gate import mesh_ffi_platform
     kg = tuple(int(v) for v in kgrid)
     backend = kconv_backend(mesh_xy, kg)
     plat = mesh_ffi_platform(mesh_xy)
-    return (backend, plat, klead_outer_refusal(mesh_xy, kg))
+    outer_refusal = klead_outer_refusal(mesh_xy, kg)
+    nc_probe = 1 if n_c is None else int(n_c)
+    decode_refusal = klead_outer_decode_refusal(mesh_xy, kg, nc_probe)
+    kdft_outer = os.environ.get("LORRAX_KDFT_OUTER", "measured").strip().lower() or "measured"
+    return (backend, plat, outer_refusal, decode_refusal, kdft_outer)
 
 
 def _w_route(route, rank, mesh_xy, kgrid, n_c, *, operand_dtypes):
@@ -563,6 +568,16 @@ def _w_route(route, rank, mesh_xy, kgrid, n_c, *, operand_dtypes):
 def _w_layout(name):
     """The route's view of a ``W_R`` block (μ_b, ν_b, kx, ky, kz): k-minor for fused, k-leading for XLA."""
     return _w_r_klead if name == "xla" else _w_r_kminor
+
+
+def _kconv_requires_complex_w(mesh_xy: Mesh, kgrid, kconv) -> bool:
+    """True when the fallback Mode-2 ``kconv`` handler requires complex ``V_R``."""
+    if getattr(kconv, "supports_real_vr", False) or getattr(kconv, "accepts_real_vr", False):
+        return False
+    fn_name = getattr(kconv, "__name__", "")
+    if fn_name in ("_gamma", "_xla"):
+        return False
+    return (kconv_backend(mesh_xy, kgrid) != "xla") or (fn_name == "_native")
 
 
 def _batch_legs_pair(psi_l, psi_r, X_b, *, swap_cv: bool, conj_r_val: bool = True):
@@ -1805,7 +1820,7 @@ def make_physical_w_term(mesh_xy: Mesh, nkx: int, nky: int, nkz: int):
     nk = int(nkx) * int(nky) * int(nkz)
     kgrid = (int(nkx), int(nky), int(nkz))
     kconv = make_local_kconv_klead(mesh_xy, kgrid, norm="ortho")
-    cast_real_w = (kconv_backend(mesh_xy, kgrid) != "xla") or (getattr(kconv, "__name__", "") == "_native")
+    cast_real_w = _kconv_requires_complex_w(mesh_xy, kgrid, kconv)
     outer_route = _make_outer_router(mesh_xy, kgrid)
 
     def _w_physical(X, Y, psi_c_X, psi_v_Y, psi_v_A_X, psi_c_A_Y, W_R):
@@ -1895,7 +1910,7 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
     nk = nkx * nky * nkz
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     kconv = make_local_kconv_klead(mesh_xy, (nkx, nky, nkz), norm="ortho")
-    cast_real_w = (kconv_backend(mesh_xy, (nkx, nky, nkz)) != "xla") or (getattr(kconv, "__name__", "") == "_native")
+    cast_real_w = _kconv_requires_complex_w(mesh_xy, (nkx, nky, nkz), kconv)
     outer_route = _make_outer_router(mesh_xy, (nkx, nky, nkz))
     # Hoist admit room OUTSIDE shard_map/jit tracing (Rule 10A) and keep
     # default _make_w / make_w_term collective-free so @lru_cache callers

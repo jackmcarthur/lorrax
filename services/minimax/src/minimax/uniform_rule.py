@@ -217,12 +217,13 @@ def _blas_threads(*, sys_cpu_root: str = "/sys/devices/system/cpu") -> int:
 
 
 def _openblas_controls():
-    """``(get, set)`` for each OpenBLAS already mapped in this process; empty if none.
+    """``(get, set)`` for each OpenBLAS/MKL library mapped in this process; empty if none.
 
     numpy's and scipy's wheels each bundle one (``scipy_openblas64_`` and
-    ``scipy_openblas``).  They are found by path in ``/proc/self/maps``
-    without cold-importing ``scipy.linalg``; if ``scipy.linalg`` is later
-    imported by a SciPy consumer, a single rescan picks up its copy too.
+    ``scipy_openblas``), and conda/system builds may link Intel MKL.  They are
+    found by path in ``/proc/self/maps`` without cold-importing ``scipy.linalg``;
+    if ``scipy.linalg`` is later imported by a SciPy consumer, a single rescan
+    picks up its copy too.
     """
     global _BLAS_CONTROLS, _BLAS_CONTROLS_SCIPY
     import sys
@@ -239,7 +240,8 @@ def _openblas_controls():
                     path = parts[5].strip()
                     if path.endswith("(deleted)"):
                         continue
-                    if "openblas" in path.rsplit("/", 1)[-1].lower():
+                    base = path.rsplit("/", 1)[-1].lower()
+                    if "openblas" in base or "libmkl_rt" in base or "libmkl_core" in base:
                         paths_set.add(path)
                 paths = sorted(paths_set)
         except OSError:
@@ -250,32 +252,51 @@ def _openblas_controls():
                 lib = ctypes.CDLL(path)
             except OSError:
                 continue
-            for suffix in ("64_", ""):
-                get = getattr(lib, f"scipy_openblas_get_num_threads{suffix}", None)
-                put = getattr(lib, f"scipy_openblas_set_num_threads{suffix}", None)
-                if get is None or put is None:
-                    get = getattr(lib, f"openblas_get_num_threads{suffix}", None)
-                    put = getattr(lib, f"openblas_set_num_threads{suffix}", None)
-                if get is not None and put is not None:
-                    get.restype, put.argtypes, put.restype = ctypes.c_int, [ctypes.c_int], None
-                    controls.append((get, put))
-                    break
+            base = path.rsplit("/", 1)[-1].lower()
+            found = False
+            if "openblas" in base:
+                for suffix in ("64_", ""):
+                    get = getattr(lib, f"scipy_openblas_get_num_threads{suffix}", None)
+                    put = getattr(lib, f"scipy_openblas_set_num_threads{suffix}", None)
+                    if get is None or put is None:
+                        get = getattr(lib, f"openblas_get_num_threads{suffix}", None)
+                        put = getattr(lib, f"openblas_set_num_threads{suffix}", None)
+                    if get is not None and put is not None:
+                        get.restype, put.argtypes, put.restype = ctypes.c_int, [ctypes.c_int], None
+                        controls.append((get, put))
+                        found = True
+                        break
+            if not found and "mkl" in base:
+                for get_name, put_name in (
+                    ("MKL_Get_Max_Threads", "MKL_Set_Num_Threads"),
+                    ("mkl_get_max_threads", "mkl_set_num_threads"),
+                ):
+                    get = getattr(lib, get_name, None)
+                    put = getattr(lib, put_name, None)
+                    if get is not None and put is not None:
+                        get.restype, put.argtypes, put.restype = ctypes.c_int, [ctypes.c_int], None
+                        controls.append((get, put))
+                        break
         _BLAS_CONTROLS = tuple(controls)
         _BLAS_CONTROLS_SCIPY = scipy_loaded
     return _BLAS_CONTROLS
 
 
 @contextmanager
-def _pinned_blas_threads():
-    """Run the enclosed rule build at :func:`_blas_threads`, then restore."""
-    controls, threads = _openblas_controls(), _blas_threads()
+def _pinned_blas_threads(threads: int | None = None):
+    """Run the enclosed block at ``threads`` (default :func:`_blas_threads`), then restore."""
+    controls = _openblas_controls()
+    target = _blas_threads() if threads is None else max(1, int(threads))
     saved = [get() for get, _put in controls]
-    for _get, put in controls:
-        put(threads)
+    changed = []
+    for (_get, put), count in zip(controls, saved):
+        if count != target:
+            put(target)
+            changed.append((put, count))
     try:
         yield
     finally:
-        for (_get, put), count in zip(controls, saved):
+        for put, count in changed:
             put(count)
 
 

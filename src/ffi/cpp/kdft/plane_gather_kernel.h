@@ -36,49 +36,95 @@ constexpr int ROWS = LRX_ROWS;
 constexpr int PB = LRX_PB;
 constexpr int PS = NB * LD, GS = ROWS * NC;
 
-// Good-Thomas output slot of frequency k (kconv_mathdx_cuda_ffi.cc slot()).
-template <int N, int N1, int N2>
-__device__ __forceinline__ int slot(int k) { return (N2 * (k % N1) + N1 * (k % N2)) % N; }
-
-// The factor-line transform, forward, in registers: delegates to kbox_stage.cuh's O(M log M)
-// mixed-radix Cooley-Tukey / Winograd / Rader line_fft (no O(M^2) direct DFTs).
-template <int M>
-__device__ __forceinline__ void line_fft(double* ix, double* iy) {
-    if constexpr (M <= 1) {
-        (void)ix;
-        (void)iy;
-        return;
-    } else {
-        lrx_c2 v[M];
-#pragma unroll
-        for (int e = 0; e < M; ++e) v[e] = lrx_c2{ix[e], iy[e]};
-        lrx_kbox::line_fft<M, 0, lrx_kbox::fft_direction::forward>(v, 1);
-#pragma unroll
-        for (int e = 0; e < M; ++e) { ix[e] = v[e].x; iy[e] = v[e].y; }
-    }
+// Good-Thomas when gcd(N1, N2) == 1 (zero twiddles): length-N DFT is the N1 x N2 DFT of
+// x[(N2 i1 + N1 i2) mod N], output frequency k at slot(k) = (N2 (k%N1) + N1 (k%N2)) mod N.
+// Cooley-Tukey when gcd(N1, N2) > 1 (prime powers 32=8*4, 64=8*8, 81=9*9, 128=16*8, ...):
+// pass 1 (N1 along j1*N2 + j2) * exp(-2pi i j2 k1 / N), pass 2 (N2 along k1*N2 + j2),
+// output frequency k = k2*N1 + k1 at slot(k) = (k%N1)*N2 + k/N1.
+__device__ constexpr bool lrx_coprime(int a, int b) {
+    while (b) { int t = a % b; a = b; b = t; }
+    return a == 1;
 }
 
-// One factor pass on one line: the M elements at positions (step e + off) mod N (element stride es) of
-// `base`, transformed forward in place by line_fft.  FIRST: M = N1, step = N2, off = N1 i; else
-// M = N2, step = N1, off = N2 i.  `live` (the first column pass only) reads a dead plane row as zero.
+template <int N, int N1, int N2>
+__device__ __forceinline__ int slot(int k) {
+    if constexpr (N2 == 1 || lrx_coprime(N1, N2))
+        return (N2 * (k % N1) + N1 * (k % N2)) % N;
+    else
+        return (k % N1) * N2 + (k / N1);
+}
+
+// Inline (sin(2*pi*dot), cos(2*pi*dot)) via exact quadrant reduction 4*dot = q + v
+// (v in [-0.5, 0.5]) + degree-17/16 Taylor with Cody-Waite (pi/2)_hi + (pi/2)_lo:
+// |err| < 1.2e-16 across [-1e4, 1e4], exact at quarter turns, ~8 VGPRs vs ~38+ for ocml sincospi.
+__device__ __forceinline__ void lrx_sincospi2(double dot, double* s_out, double* c_out) {
+    const double t = 4.0 * dot;
+    const double qd = rint(t);
+    const double v = t - qd;
+    const double v2 = v * v;
+    const long long q = static_cast<long long>(qd);
+    double ps = 6.06693573110619553e-12;
+    ps = fma(ps, v2, -6.68803510981146768e-10);
+    ps = fma(ps, v2,  5.69217292196792668e-08);
+    ps = fma(ps, v2, -3.59884323521208518e-06);
+    ps = fma(ps, v2,  1.60441184787359829e-04);
+    ps = fma(ps, v2, -4.68175413531868832e-03);
+    ps = fma(ps, v2,  7.96926262461670476e-02);
+    ps = fma(ps, v2, -6.45964097506246282e-01);
+    const double s = fma(v, 1.57079632679489656e+00, fma(v, 6.12323399573676604e-17, v * v2 * ps));
+    double pc = 6.56596311497947280e-11;
+    pc = fma(pc, v2, -6.38660308379185209e-09);
+    pc = fma(pc, v2,  4.71087477881817174e-07);
+    pc = fma(pc, v2, -2.52020423730606066e-05);
+    pc = fma(pc, v2,  9.19260274839426585e-04);
+    pc = fma(pc, v2, -2.08634807633529609e-02);
+    pc = fma(pc, v2,  2.53669507901048030e-01);
+    pc = fma(pc, v2, -1.23370055013616975e+00);
+    const double c = fma(pc, v2, 1.0);
+    const double r0 = (q & 1LL) ? -s : c;
+    const double i0 = (q & 1LL) ?  c : s;
+    const double neg = (q & 2LL) ? -1.0 : 1.0;
+    *c_out = r0 * neg;
+    *s_out = i0 * neg;
+}
+
+// One factor pass on one line of length M (N1 on FIRST, else N2) along `base` (element stride es):
+// delegates directly to kbox_stage.cuh's O(M log M) line_fft<M> in registers and applies the
+// Cooley-Tukey twiddle exp(-2*pi*i * i * e / N) on pass 1 when gcd(N1, N2) > 1.
+// `live` (the first column pass only) reads a dead plane row as zero.
 template <int N, int N1, int N2, bool FIRST>
 __device__ __forceinline__ void pfa_line(lrx_c2* base, int es, int i, const unsigned char* live) {
     constexpr int M = FIRST ? N1 : N2;
     if constexpr (M > 1) {
-        constexpr int step = FIRST ? N2 : N1;
-        const int off = (FIRST ? N1 : N2) * i;
-        double ix[M], iy[M];
+        constexpr bool pfa = (N2 == 1) || lrx_coprime(N1, N2);
+        lrx_c2 v[M];
 #pragma unroll
         for (int e = 0; e < M; ++e) {
-            const int p = (step * e + off) % N;
+            const int p = pfa ? (((FIRST ? N2 : N1) * e + (FIRST ? N1 : N2) * i) % N)
+                              : (FIRST ? (e * N2 + i) : (i * N2 + e));
             lrx_c2 z{0.0, 0.0};
             if (live == nullptr || live[p]) z = base[p * es];
-            ix[e] = z.x;
-            iy[e] = z.y;
+            v[e] = z;
         }
-        line_fft<M>(ix, iy);
+        lrx_kbox::line_fft<M, 0, lrx_kbox::fft_direction::forward>(v, 1);
 #pragma unroll
-        for (int e = 0; e < M; ++e) base[((step * e + off) % N) * es] = lrx_c2{ix[e], iy[e]};
+        for (int e = 0; e < M; ++e) {
+            const int p = pfa ? (((FIRST ? N2 : N1) * e + (FIRST ? N1 : N2) * i) % N)
+                              : (FIRST ? (e * N2 + i) : (i * N2 + e));
+            double rx = v[e].x, ry = v[e].y;
+            if constexpr (!pfa && FIRST) {
+                if (i > 0 && e > 0) {
+                    double sy, cx;
+                    lrx_sincospi2(-static_cast<double>(i * e) / static_cast<double>(N), &sy, &cx);
+                    const double nx = fma(rx, cx, -(ry * sy));
+                    ry = fma(rx, sy, ry * cx);
+                    rx = nx;
+                }
+            }
+            base[p * es] = lrx_c2{rx, ry};
+        }
+    } else {
+        (void)base; (void)es; (void)i; (void)live;
     }
 }
 

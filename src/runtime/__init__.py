@@ -961,6 +961,67 @@ def _cached_device_total_bytes(ordinal: int = 0) -> int | None:
     return val
 
 
+def _guard_bfc_mem_fraction(leg, *, allocator: str | None, prealloc: str | None) -> None:
+    """Warn on deprecated ``XLA_PYTHON_CLIENT_MEM_FRACTION`` and clamp unsafe BFC caps.
+
+    No-op when preallocation is disabled (``XLA_PYTHON_CLIENT_PREALLOCATE=false``)
+    or when the effective allocator is not BFC (e.g. ``cuda_async``). On BFC with
+    preallocation enabled:
+
+    * warns when deprecated ``XLA_PYTHON_CLIENT_MEM_FRACTION`` is exported;
+    * clamps any fraction above ``runtime.pool_fraction`` down to the leg's safe
+      policy fraction so BFC cannot starve outside-pool RCCL/ROCr memory;
+    * warns when a caller/module fraction sits below ``runtime.pool_fraction``,
+      which shrinks the hard BFC arena cap below LORRAX's normal reservation.
+    """
+    if prealloc in ("false", "False", "0"):
+        return
+    eff_alloc = (allocator or leg.xla_allocator or "default").lower()
+    if eff_alloc not in ("default", "bfc"):
+        return
+    frac_key = next((k for k in _FRACTION_ENVS if os.environ.get(k)), None)
+    if frac_key is None:
+        return
+    import warnings
+    if frac_key == "XLA_PYTHON_CLIENT_MEM_FRACTION":
+        warnings.warn(
+            "XLA_PYTHON_CLIENT_MEM_FRACTION is deprecated by jaxlib; unset it so "
+            "LORRAX's pool policy applies runtime.pool_fraction via "
+            "XLA_CLIENT_MEM_FRACTION.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    raw_val = (os.environ.get(frac_key) or "").strip()
+    try:
+        caller_f = float(raw_val)
+    except ValueError:
+        return
+    total = _cached_device_total_bytes(0)
+    policy_str = pool_fraction(total)
+    policy_f = float(policy_str)
+    if caller_f > policy_f + 1e-6:
+        os.environ[frac_key] = policy_str
+        warnings.warn(
+            f"BFC arena guard: clamped {frac_key} from {caller_f:.4f} to "
+            f"{policy_str} on {leg.key} to preserve outside-pool headroom "
+            f"(outside_allowance={leg.outside_allowance / 1e9:.2f} GB).",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    elif 0.0 < caller_f < policy_f - 1e-6:
+        extra = (
+            f" ({caller_f * total / 1e9:.2f} GB vs {policy_f * total / 1e9:.2f} GB)"
+            if total else ""
+        )
+        warnings.warn(
+            f"BFC arena cap {frac_key}={caller_f:.4f} is below {leg.key}'s "
+            f"pool_fraction={policy_str}{extra}; this shrinks the hard BFC "
+            f"arena limit. Unset {frac_key} to use LORRAX's full reservation.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
 def set_default_gpu_pool() -> None:
     """The one GPU memory-pool policy: cudaMallocAsync, reserved at :func:`pool_fraction`.
 
@@ -1025,6 +1086,8 @@ def set_default_gpu_pool() -> None:
         os.environ[_PREALLOCATE_ENV] = "true"
         if not any(os.environ.get(k) for k in _FRACTION_ENVS):
             os.environ[_FRACTION_ENVS[0]] = pool_fraction(_cached_device_total_bytes(0))
+        else:
+            _guard_bfc_mem_fraction(leg, allocator=leg.xla_allocator, prealloc="true")
         return
     if allocator is None and prealloc not in ("false", "False", "0"):
         coll = (leg.collective_library or "nccl").upper()
@@ -1048,6 +1111,7 @@ def set_default_gpu_pool() -> None:
             f"the policy (cuda_async, reserved at runtime.pool_fraction).  "
             f"A module or launcher exporting {_PREALLOCATE_ENV}=false is the "
             f"usual source.")
+    _guard_bfc_mem_fraction(leg, allocator=allocator, prealloc=prealloc)
 
 
 #: The six values jaxlib accepts for ``XLA_PYTHON_CLIENT_ALLOCATOR``.
@@ -2807,7 +2871,14 @@ def default_blas_threads() -> str | None:
     """
     if _BLAS_AUTO:
         return _BLAS_AUTO[0]
-    if os.environ.get("OPENBLAS_NUM_THREADS") or os.environ.get("OMP_NUM_THREADS"):
+    if os.environ.get("OPENBLAS_NUM_THREADS"):
+        return None
+    rank_threads = os.environ.get("LORRAX_RANK_THREADS", "")
+    omp_from_runtime = (
+        rank_threads.startswith("runtime:")
+        and "exported by the caller" not in rank_threads
+    )
+    if os.environ.get("OMP_NUM_THREADS") and not omp_from_runtime:
         return None
     cores = _physical_cores_in_affinity()
     if cores is None:
@@ -2815,24 +2886,32 @@ def default_blas_threads() -> str | None:
     os.environ["OPENBLAS_NUM_THREADS"] = str(cores)
     applied = "env only"
     try:
-        import ctypes
-        import glob
-        import numpy
-        base = os.path.dirname(numpy.__file__)
-        libs = glob.glob(os.path.join(base, "..", "numpy.libs", "*openblas*"))
-        for path in libs:
-            lib = ctypes.CDLL(path)
-            for name in ("scipy_openblas_set_num_threads64_",
-                         "openblas_set_num_threads64_", "openblas_set_num_threads"):
-                if hasattr(lib, name):
-                    getattr(lib, name)(ctypes.c_int(cores))
-                    applied = f"applied to {os.path.basename(path)}"
-                    break
-            else:
-                continue
-            break
+        from .blas_env import set_openblas_threads
+        updated = set_openblas_threads(cores)
+        if updated:
+            applied = f"applied to {', '.join(updated)}"
     except Exception:                                         # noqa: BLE001
         pass
+    if applied == "env only":
+        try:
+            import ctypes
+            import glob
+            import numpy
+            base = os.path.dirname(numpy.__file__)
+            libs = glob.glob(os.path.join(base, "..", "numpy.libs", "*openblas*"))
+            for path in libs:
+                lib = ctypes.CDLL(path)
+                for name in ("scipy_openblas_set_num_threads64_",
+                             "openblas_set_num_threads64_", "openblas_set_num_threads"):
+                    if hasattr(lib, name):
+                        getattr(lib, name)(ctypes.c_int(cores))
+                        applied = f"applied to {os.path.basename(path)}"
+                        break
+                else:
+                    continue
+                break
+        except Exception:                                     # noqa: BLE001
+            pass
     _BLAS_AUTO.append(f"{cores} (auto: physical cores of the affinity mask; {applied})")
     return _BLAS_AUTO[0]
 

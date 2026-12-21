@@ -145,7 +145,7 @@ def test_w41_rocm_env_strict_shell_safety(tmp_path):
     test_user = f"lorrax_w41_{os.getpid()}"
     base_env = {"PATH": f"{ok_bin}:/usr/bin:/bin", "USER": test_user}
     try:
-        # Writable HOME + idempotent double source under set -euo pipefail.
+        # Writable HOME + idempotent double source under set -euo pipefail -> node-local /tmp (never NFS $HOME).
         home_rw = tmp_path / "home_rw"
         home_rw.mkdir()
         out_rw = subprocess.check_output(
@@ -160,7 +160,8 @@ def test_w41_rocm_env_strict_shell_safety(tmp_path):
             text=True,
         ).strip()
         shim_rw = Path(out_rw.split(":")[0])
-        assert str(shim_rw).startswith(str(home_rw / ".cache" / "lorrax" / "rocr-hmem") + os.sep)
+        assert str(shim_rw).startswith(f"/tmp/lorrax-{test_user}/rocr-hmem/")
+        assert not str(shim_rw).startswith(str(home_rw))
         assert out_rw.split(":").count(str(shim_rw)) == 1
         assert Path(os.readlink(shim_rw / "libhsa-runtime64.so")) == fake_hsa
 

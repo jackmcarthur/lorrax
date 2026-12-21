@@ -123,85 +123,85 @@ A100_REFERENCES: dict[str, dict[str, Any]] = {
         "metric": "gb_s",
         "value": 1150.0,
         "unit": "GB/s",
-        "ms_est": 0.96,
+        "ms_est": 0.20,
         "source": "analytic_a100_roofline (~74% of A100-40G 1555 GB/s HBM; mathdx Mode 6)",
     },
     "kdft_m6/8x8x1_ns2_g8_c90_p40": {
         "metric": "gb_s",
         "value": 1150.0,
         "unit": "GB/s",
-        "ms_est": 1.11,
+        "ms_est": 0.23,
         "source": "analytic_a100_roofline (~74% of A100-40G 1555 GB/s HBM; mathdx Mode 6)",
     },
     "kdft_m7/4x4x4_ns2_single": {
         "metric": "gb_s",
         "value": 1100.0,
         "unit": "GB/s",
-        "ms_est": 0.08,
-        "source": "analytic_a100_roofline (mathdx Mode 7 m7f HBM target)",
+        "ms_est": 0.15,
+        "source": "analytic_a100_roofline (mathdx Mode 7 m7f HBM target at m=256, 167.8 MB)",
     },
     "kdft_m7/12x12x12_ns2_col": {
         "metric": "gb_s",
         "value": 1000.0,
         "unit": "GB/s",
-        "ms_est": 0.45,
-        "source": "analytic_a100_roofline (mathdx Mode 7 m7s split HBM target)",
+        "ms_est": 0.07,
+        "source": "analytic_a100_roofline (mathdx Mode 7 m7s split HBM target, 70.8 MB)",
     },
     "kdft_m7/20x20x20_ns1_split": {
         "metric": "gb_s",
         "value": 950.0,
         "unit": "GB/s",
-        "ms_est": 0.38,
-        "source": "analytic_a100_roofline (mathdx Mode 7 arm1 split HBM target)",
+        "ms_est": 0.05,
+        "source": "analytic_a100_roofline (mathdx Mode 7 arm1 split HBM target, 45.1 MB)",
     },
     "kdft_m7/4x4x4_ns1_wparent": {
         "metric": "gb_s",
         "value": 1100.0,
         "unit": "GB/s",
-        "ms_est": 0.03,
-        "source": "analytic_a100_roofline (mathdx Mode 7 fused W_wedge HBM target)",
+        "ms_est": 0.04,
+        "source": "analytic_a100_roofline (mathdx Mode 7 fused W_wedge HBM target at m=256, 41.9 MB)",
     },
     "kdft_m11/4x4x4_ns2_m11q": {
         "metric": "gb_s",
         "value": 1050.0,
         "unit": "GB/s",
-        "ms_est": 0.09,
-        "source": "analytic_a100_roofline (mathdx Mode 11 m11q HBM target)",
+        "ms_est": 0.14,
+        "source": "analytic_a100_roofline (mathdx Mode 11 m11q HBM target at m=256, 142.6 MB)",
     },
     "kdft_m11/12x12x12_ns2_m11q": {
         "metric": "gb_s",
         "value": 950.0,
         "unit": "GB/s",
-        "ms_est": 0.56,
-        "source": "analytic_a100_roofline (mathdx Mode 11 split/m11q HBM target)",
+        "ms_est": 0.06,
+        "source": "analytic_a100_roofline (mathdx Mode 11 split/m11q HBM target, 57.8 MB)",
     },
     "kconv_outer/5x5x1_outer": {
         "metric": "gb_s",
         "value": 1050.0,
         "unit": "GB/s",
-        "ms_est": 0.14,
-        "source": "analytic_a100_roofline (mathdx BSE outer DMMA+WarpFft3D target)",
+        "ms_est": 0.02,
+        "source": "analytic_a100_roofline (mathdx BSE outer DMMA+WarpFft3D target, 19.7 MB)",
     },
     "kconv_outer/5x5x1_outer_dec": {
-        "metric": "gb_s",
-        "value": 1050.0,
-        "unit": "GB/s",
-        "ms_est": 0.16,
-        "source": "analytic_a100_roofline (mathdx BSE fused outer decode target)",
+        "metric": "tflops",
+        "value": 12.0,
+        "unit": "TF/s",
+        "ms_est": 0.013,
+        "source": "analytic_a100_roofline (compute-bound 26.2 FLOP/B fused outer decode target, 0.161 GFLOP)",
     },
     "kconv_outer/4x4x4_outer": {
         "metric": "gb_s",
         "value": 1000.0,
         "unit": "GB/s",
-        "ms_est": 0.65,
-        "source": "analytic_a100_roofline (mathdx BSE outer 4x4x4 target)",
+        "ms_est": 0.09,
+        "source": "analytic_a100_roofline (mathdx BSE outer 4x4x4 target, 88.1 MB)",
     },
     "kconv_outer/4x4x4_outer_dec": {
-        "metric": "gb_s",
-        "value": 1000.0,
-        "unit": "GB/s",
-        "ms_est": 0.72,
-        "source": "analytic_a100_roofline (mathdx BSE fused outer decode 4x4x4 target)",
+        "metric": "tflops",
+        "value": 14.0,
+        "unit": "TF/s",
+        "ms_est": 0.056,
+        "source": "analytic_a100_roofline (compute-bound 31.3 FLOP/B fused outer decode target, 0.789 GFLOP)",
     },
     "la/batched_eigh_c128_16x312": {
         "metric": "ms",
@@ -228,15 +228,15 @@ A100_REFERENCES: dict[str, dict[str, Any]] = {
         "metric": "tflops",
         "value": 14.0,
         "unit": "TF/s/GPU",
-        "ms_est": 1.23,
-        "source": "analytic_a100_roofline (2-pass CholQR2 row-panel GEMM+TRSM)",
+        "ms_est": 0.92,
+        "source": "analytic_a100_roofline (2-pass CholQR2 row-slab GEMM+TRSM; P=1 ms_est)",
     },
     "la/face_chol_qr2_c128_4x4096x512": {
         "metric": "tflops",
         "value": 15.5,
         "unit": "TF/s/GPU",
-        "ms_est": 8.87,
-        "source": "analytic_a100_roofline (2-pass CholQR2 row-panel GEMM+TRSM)",
+        "ms_est": 6.65,
+        "source": "analytic_a100_roofline (2-pass CholQR2 row-slab GEMM+TRSM; P=1 ms_est)",
     },
     "la/dist_eigh_c128_2048": {
         "metric": "ms",
@@ -391,7 +391,9 @@ def render_markdown_table(meta: dict[str, Any], records: list[BenchRecord]) -> s
     for rec in records:
         ref = A100_REFERENCES.get(rec.key)
         ratio = _compute_ratio_vs_a100(rec, ref) if ref else None
-        if rec.achieved_tflops is not None:
+        if rec.achieved_tflops is not None and rec.achieved_gb_s is not None:
+            ach = f"{rec.achieved_tflops:.2f} TF/s ({rec.achieved_gb_s:.0f} GB/s)"
+        elif rec.achieved_tflops is not None:
             ach = f"{rec.achieved_tflops:.2f} TF/s"
         elif rec.achieved_gb_s is not None:
             ach = f"{rec.achieved_gb_s:.0f} GB/s"
@@ -440,18 +442,18 @@ def planned_dry_run_records(mode: str, families: set[str]) -> list[BenchRecord]:
     if "kdft_m7" in families:
         rows.extend([
             BenchRecord("kdft_m7/4x4x4_ns2_single", "kdft_m7",
-                        "kdft Mode 7 (4×4×4 single)", "4×4×4 ns=2 m=64", "kbox_unfold/single", "DRY_RUN"),
+                        "kdft Mode 7 (4×4×4 single)", "4×4×4 ns=2 m=256", "kbox_unfold/single", "DRY_RUN"),
             BenchRecord("kdft_m7/12x12x12_ns2_col", "kdft_m7",
                         "kdft Mode 7 (12³ ns=2 col)", "12×12×12 ns=2 m=32", "kbox_unfold/col", "DRY_RUN"),
             BenchRecord("kdft_m7/20x20x20_ns1_split", "kdft_m7",
                         "kdft Mode 7 (20³ ns=1 split)", "20×20×20 ns=1 m=16", "kbox_unfold/split", "DRY_RUN"),
             BenchRecord("kdft_m7/4x4x4_ns1_wparent", "kdft_m7",
-                        "kdft Mode 7 (4×4×4 wparent)", "4×4×4 ns=1 m=64 fused W", "kbox_wparent", "DRY_RUN"),
+                        "kdft Mode 7 (4×4×4 wparent)", "4×4×4 ns=1 m=256 fused W", "kbox_wparent", "DRY_RUN"),
         ])
     if "kdft_m11" in families:
         rows.extend([
             BenchRecord("kdft_m11/4x4x4_ns2_m11q", "kdft_m11",
-                        "kdft Mode 11 m11q (4×4×4)", "4×4×4 ns=2 m=64 nq_out=8", "kbox_chi_q", "DRY_RUN"),
+                        "kdft Mode 11 m11q (4×4×4)", "4×4×4 ns=2 m=256 nq_out=8", "kbox_chi_q", "DRY_RUN"),
             BenchRecord("kdft_m11/12x12x12_ns2_m11q", "kdft_m11",
                         "kdft Mode 11 m11q (12³)", "12×12×12 ns=2 m=32 nq_out=72", "kbox_chi_q", "DRY_RUN"),
         ])
@@ -785,10 +787,10 @@ def bench_kdft_mode7(mesh, platform: str, *, warmup: int, reps: int, rounds: int
     collective = (px * py) > 1
 
     cases = [
-        ("kdft_m7/4x4x4_ns2_single", "kdft Mode 7 (4×4×4 single)", (4, 4, 4), 2, 64, False),
+        ("kdft_m7/4x4x4_ns2_single", "kdft Mode 7 (4×4×4 single)", (4, 4, 4), 2, 256, False),
         ("kdft_m7/12x12x12_ns2_col", "kdft Mode 7 (12³ ns=2 col)", (12, 12, 12), 2, 32, False),
         ("kdft_m7/20x20x20_ns1_split", "kdft Mode 7 (20³ ns=1 split)", (20, 20, 20), 1, 16, False),
-        ("kdft_m7/4x4x4_ns1_wparent", "kdft Mode 7 (4×4×4 wparent)", (4, 4, 4), 1, 64, True),
+        ("kdft_m7/4x4x4_ns1_wparent", "kdft Mode 7 (4×4×4 wparent)", (4, 4, 4), 1, 256, True),
     ]
 
     records: list[BenchRecord] = []
@@ -904,7 +906,7 @@ def bench_kdft_mode11(mesh, platform: str, *, warmup: int, reps: int, rounds: in
     collective = (px * py) > 1
 
     cases = [
-        ("kdft_m11/4x4x4_ns2_m11q", "kdft Mode 11 m11q (4×4×4)", (4, 4, 4), 2, 64, 8),
+        ("kdft_m11/4x4x4_ns2_m11q", "kdft Mode 11 m11q (4×4×4)", (4, 4, 4), 2, 256, 8),
         ("kdft_m11/12x12x12_ns2_m11q", "kdft Mode 11 m11q (12³)", (12, 12, 12), 2, 32, 72),
     ]
 
@@ -1005,7 +1007,9 @@ def bench_kconv_outer(mesh, platform: str, *, warmup: int, reps: int, rounds: in
 
     dev = jax.local_devices()[0]
     rng = np.random.default_rng(4015)
-    peak_bw = float(_peak_profile(platform)["hbm_gb_s"])
+    peaks = _peak_profile(platform)
+    peak_bw = float(peaks["hbm_gb_s"])
+    peak_tf = float(peaks["fp64_tflops"])
     cases = [
         ("5x5x1", (5, 5, 1), 2, 96, 2, 96, 8, 8),
         ("4x4x4", (4, 4, 4), 2, 128, 2, 128, 8, 8),
@@ -1023,6 +1027,12 @@ def bench_kconv_outer(mesh, platform: str, *, warmup: int, reps: int, rounds: in
         # Compulsory HBM bytes: L+R+V read + U (nk, na, mx, nb, my) or A (nk, nc, nb, my) write
         gb_u = (L.size + R.size + V.size + nk * na * mx * nb * my) * 16.0 / 1e9
         gb_a = (L.size + R.size + V.size + Pc.size + nk * nc * nb * my) * 16.0 / 1e9
+        # Compulsory FLOPs for fused outer_dec: outer L@R^H + decode Pc@U + 2x 3D FFT over k
+        outer_elems = nk * na * mx * nb * my
+        flops_dec = (
+            8.0 * outer_elems * (k_dim + nc)
+            + 10.0 * math.log2(max(nk, 2)) * outer_elems
+        )
 
         try:
             with _temp_env("LORRAX_KDFT_OUTER", "all"):
@@ -1060,6 +1070,7 @@ def bench_kconv_outer(mesh, platform: str, *, warmup: int, reps: int, rounds: in
             ta_x = _timed_ms(ja_x, (L, R, V, Pc), warmup=warmup, reps=reps, rounds=rounds)
             err_a = _rel_err(ja_n(L, R, V, Pc), ja_x(L, R, V, Pc))
             bwa = gb_a / (ta_n / 1e3)
+            tfa = (flops_dec / 1e12) / (ta_n / 1e3)
             records.append(BenchRecord(
                 key=f"kconv_outer/{tag}_outer_dec",
                 family="kconv_outer",
@@ -1070,10 +1081,16 @@ def bench_kconv_outer(mesh, platform: str, *, warmup: int, reps: int, rounds: in
                 native_ms=ta_n,
                 xla_ms=ta_x,
                 speedup_vs_xla=ta_x / ta_n if ta_n > 0 else None,
+                achieved_tflops=tfa,
                 achieved_gb_s=bwa,
-                analytic_peak_pct=100.0 * bwa / peak_bw,
-                peak_kind="HBM",
+                analytic_peak_pct=100.0 * tfa / peak_tf,
+                peak_kind="FP64",
                 rel_err=err_a,
+                extra={
+                    "compulsory_gb": gb_a,
+                    "compulsory_gflops": flops_dec / 1e9,
+                    "arith_intensity_flop_per_b": flops_dec / (gb_a * 1e9),
+                },
             ))
         except Exception as exc:  # noqa: BLE001
             records.append(BenchRecord(
@@ -1396,6 +1413,11 @@ def main(argv: list[str] | None = None) -> int:
             runtime.finalize_process(2)
             return 2
 
+    # Resolve device memory budget collectively so planners (e.g. face_chol_qr2)
+    # reflect real device headroom instead of unset-budget fallback paths.
+    from common.gpu_utils import resolve_device_budget_gb
+    budget_gb = resolve_device_budget_gb()
+
     records: list[BenchRecord] = []
     if "active_gemm" in families:
         records.extend(bench_active_gemm(mesh, plat, warmup=args.warmup, reps=args.reps, rounds=args.rounds))
@@ -1416,6 +1438,7 @@ def main(argv: list[str] | None = None) -> int:
         "device_kind": dev_kind,
         "mesh_shape": [px, py],
         "process_count": nproc,
+        "budget_gb": round(float(budget_gb), 2),
         "jax_version": getattr(jax, "__version__", "unknown"),
         "git_sha": _git_sha(),
         "hostname": socket.gethostname(),

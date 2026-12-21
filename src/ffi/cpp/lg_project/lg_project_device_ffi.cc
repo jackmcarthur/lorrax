@@ -35,6 +35,12 @@ struct Kernels {
     rtc::Function z1 = nullptr;
     rtc::Function c0 = nullptr;
     rtc::Function c1 = nullptr;
+    rtc::Function z_ps0 = nullptr;
+    rtc::Function z_ps1 = nullptr;
+    rtc::Function c_ps0 = nullptr;
+    rtc::Function c_ps1 = nullptr;
+    rtc::Function z_cp = nullptr;
+    rtc::Function c_cp = nullptr;
 };
 
 static std::mutex g_mu;
@@ -59,7 +65,11 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     prog.src = kKernelSrc;
     prog.name = "lrx_lg_project";
     prog.kernel = "lrx_lg_project_z_pt0";
-    prog.entries = {"lrx_lg_project_z_pt1", "lrx_lg_project_c_pt0", "lrx_lg_project_c_pt1"};
+    prog.entries = {
+        "lrx_lg_project_z_pt1", "lrx_lg_project_c_pt0", "lrx_lg_project_c_pt1",
+        "lrx_lg_presum_z_pt0", "lrx_lg_presum_z_pt1", "lrx_lg_presum_c_pt0", "lrx_lg_presum_c_pt1",
+        "lrx_lg_copy_trim_z", "lrx_lg_copy_trim_c",
+    };
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch)};
 
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
@@ -83,13 +93,23 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     }
     Kernels ks;
     ks.z0 = img.fn;
-    if (img.fns.size() == 3) {
+    if (img.fns.size() == 9) {
         ks.z1 = img.fns[0];
         ks.c0 = img.fns[1];
         ks.c1 = img.fns[2];
+        ks.z_ps0 = img.fns[3];
+        ks.z_ps1 = img.fns[4];
+        ks.c_ps0 = img.fns[5];
+        ks.c_ps1 = img.fns[6];
+        ks.z_cp = img.fns[7];
+        ks.c_cp = img.fns[8];
     }
-    if (ks.z0 == nullptr || ks.z1 == nullptr || ks.c0 == nullptr || ks.c1 == nullptr) {
-        return fail("lg-project-build", "missing entry lrx_lg_project_{z,c}_pt{0,1}", ffi::ErrorCode::kInternal);
+    if (ks.z0 == nullptr || ks.z1 == nullptr || ks.c0 == nullptr || ks.c1 == nullptr ||
+        ks.z_ps0 == nullptr || ks.z_ps1 == nullptr || ks.c_ps0 == nullptr || ks.c_ps1 == nullptr ||
+        ks.z_cp == nullptr || ks.c_cp == nullptr) {
+        return fail("lg-project-build",
+                    "missing entry lrx_lg_{project,presum,copy_trim}_{z,c}",
+                    ffi::ErrorCode::kInternal);
     }
     g_cache.emplace(dev, ks);
     *out = ks;
@@ -165,7 +185,10 @@ static ffi::Error Dispatch(
     Kernels ks;
     FFI_RETURN_IF_ERROR(kernels(cubin_dir, &ks));
     const bool pt = (partner_transposed != 0);
-    rtc::Function fn = (dt == ffi::DataType::C128) ? (pt ? ks.z1 : ks.z0) : (pt ? ks.c1 : ks.c0);
+    const bool is_c128 = (dt == ffi::DataType::C128);
+    rtc::Function fn = is_c128 ? (pt ? ks.z1 : ks.z0) : (pt ? ks.c1 : ks.c0);
+    rtc::Function fn_ps = is_c128 ? (pt ? ks.z_ps1 : ks.z_ps0) : (pt ? ks.c_ps1 : ks.c_ps0);
+    rtc::Function fn_cp = is_c128 ? ks.z_cp : ks.c_cp;
 
     const void* p_plus = plus.untyped_data();
     const void* p_partner = partner.untyped_data();
@@ -186,22 +209,49 @@ static ffi::Error Dispatch(
     int ml_i = static_cast<int>(ml);
     int nl_i = static_cast<int>(nl);
     int mg_i = static_cast<int>(m_global);
+    // Use wt_out as zero-allocation scratch for pre-summed TRIM S = plus + partner
+    // whenever wt_out is distinct from plus, partner, and w_out (always true in XLA FFI).
+    const bool can_presum = (p_out_wt != p_plus && p_out_wt != p_partner && p_out_wt != p_out_w);
+    int use_presum_i = can_presum ? 1 : 0;
+
+    const unsigned gx = static_cast<unsigned>((nl + kBn - 1) / kBn);
+    const unsigned gy = static_cast<unsigned>((ml + kBm - 1) / kBm);
+    const unsigned gz = static_cast<unsigned>(b);
+    auto rstream = reinterpret_cast<rtc::Stream>(stream);
+
+    if (can_presum) {
+        void* ps_args[] = {&p_plus, &p_partner, &p_x, &p_y, &p_mode, &p_out_wt, &ml_i, &nl_i};
+        const rtc::Result r_ps = rtc::driver_api().LaunchKernel(
+            fn_ps, gx, gy, gz, kThreads, 1, 1, 0, rstream, ps_args, nullptr);
+        if (r_ps != rtc::kOk) {
+            return fail("lg-project-launch",
+                        LRX_MODULE_API "ModuleLaunchKernel (presum): " + rtc::err_string(r_ps),
+                        ffi::ErrorCode::kInternal);
+        }
+    }
 
     void* args[] = {
         &p_plus, &p_partner, &p_x, &p_y, &p_lx, &p_ly, &p_w,
         &p_off, &p_ids, &p_anti, &p_mode, &p_scale, &p_qf, &p_q2,
-        &p_out_w, &p_out_wt, &ml_i, &nl_i, &mg_i
+        &p_out_w, &p_out_wt, &ml_i, &nl_i, &mg_i, &use_presum_i
     };
-    const unsigned gx = static_cast<unsigned>((nl + kBn - 1) / kBn);
-    const unsigned gy = static_cast<unsigned>((ml + kBm - 1) / kBm);
-    const unsigned gz = static_cast<unsigned>(b);
     const rtc::Result r = rtc::driver_api().LaunchKernel(
-        fn, gx, gy, gz, kThreads, 1, 1, 0,
-        reinterpret_cast<rtc::Stream>(stream), args, nullptr);
+        fn, gx, gy, gz, kThreads, 1, 1, 0, rstream, args, nullptr);
     if (r != rtc::kOk) {
         return fail("lg-project-launch",
                     LRX_MODULE_API "ModuleLaunchKernel: " + rtc::err_string(r),
                     ffi::ErrorCode::kInternal);
+    }
+
+    if (can_presum) {
+        void* cp_args[] = {&p_mode, &p_out_w, &p_out_wt, &ml_i, &nl_i};
+        const rtc::Result r_cp = rtc::driver_api().LaunchKernel(
+            fn_cp, gx, gy, gz, kThreads, 1, 1, 0, rstream, cp_args, nullptr);
+        if (r_cp != rtc::kOk) {
+            return fail("lg-project-launch",
+                        LRX_MODULE_API "ModuleLaunchKernel (copy_trim): " + rtc::err_string(r_cp),
+                        ffi::ErrorCode::kInternal);
+        }
     }
     return ffi::Error::Success();
 }

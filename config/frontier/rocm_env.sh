@@ -5,29 +5,32 @@
 #   source config/frontier/rocm_env.sh      (after the venv is active)
 #
 # Sets:
-#   LD_LIBRARY_PATH  prepended with
-#                    ${LORRAX_ROCR_SHIM_DIR:-$HOME/.cache/lorrax/rocr-hmem}/<id>
-#                    (falling back to /tmp/lorrax-$USER/rocr-hmem/<id> only if
-#                    $HOME/.cache is not writable), one directory per wheel
-#                    (<id>: the md5 of its path, so two venvs never share a
-#                    link), holding libhsa-runtime64.so -> the ROCm wheel's
-#                    libhsa-runtime64.so.1.  Using shared $HOME/.cache ensures
-#                    sourcing gpu_env.sh once before srun works across all
-#                    -N >= 2 compute nodes.  libfabric's ROCr memory interface
-#                    dlopens that unversioned name; the wheel ships only the
-#                    .so.1, so without the link RCCL's OFI plugin cannot
-#                    register device memory and a multi-node step dies in its
-#                    first inter-node collective (site.toml [rccl]
-#                    launch_libraries; runtime.network_env refuses the step).
-#                    The link names the same file the PJRT plugin maps, so
-#                    the process keeps one HSA runtime.
+#   LD_LIBRARY_PATH  prepended with a NODE-LOCAL rocr-hmem/<id> directory
+#                    (${LORRAX_ROCR_SHIM_DIR:-...}, defaulting to
+#                    $BBPATH/lorrax/rocr-hmem or /mnt/bb/$USER/lorrax/rocr-hmem
+#                    when writable NVMe is mounted, else
+#                    /tmp/lorrax-$USER/rocr-hmem), never NFS/Lustre (every
+#                    directory on LD_LIBRARY_PATH is probed for every dlopen
+#                    and comgr/lld/hiprtc exec; a shared-FS entry costs tens of
+#                    seconds of failed opens). Holds libhsa-runtime64.so -> the
+#                    ROCm wheel's libhsa-runtime64.so.1 (<id>: md5 of target).
+#   LORRAX_ROCR_SHIM "<link>=<target>" exported so runtime.launch_env (and
+#                    runtime.network_env) materialize the exact same node-local
+#                    symlink on every compute node of a multi-node -N >= 2 step,
+#                    mirroring Perlmutter's LORRAX_CUDART_SHIM contract.
+#   ROCBLAS_TENSILE_LIBPATH
+#                    optional: when unset and node-local NVMe (/mnt/bb/$USER or
+#                    $BBPATH) is mounted and writable, stages the wheel's
+#                    rocBLAS Tensile library onto NVMe once per node under flock
+#                    so rocBLAS skips NFS reads and dl_iterate_phdr lookup.
+#                    Zero overhead when NVMe is absent.
 #
 # It sets no NCCL_*/FI_* variable: runtime.network_env applies the site's
 # [rccl.env] (OLCF rccl-net-plugin/1.0) to multi-node steps, a caller's
-# export winning.  Idempotent.
+# export winning.  Idempotent and safe under `set -euo pipefail`.
 # ============================================================================
 _lorrax_hsa="$(python3 - <<'PY' 2>/dev/null || true
-import glob, os, sys
+import glob, os
 import _rocm_sdk_core
 hits = sorted(glob.glob(os.path.join(os.path.dirname(_rocm_sdk_core.__file__), "lib", "libhsa-runtime64.so.1")))
 print(hits[0] if hits else "")
@@ -36,37 +39,86 @@ PY
 if [ -z "$_lorrax_hsa" ]; then
     echo "[rocm_env] WARNING: the active python has no ROCm wheel (_rocm_sdk_core); LD_LIBRARY_PATH unchanged." >&2
 else
+    _lorrax_user="${USER:-$(id -un)}"
     _lorrax_id="$(printf %s "$_lorrax_hsa" | md5sum | cut -c1-12)"
-    _lorrax_root="${LORRAX_ROCR_SHIM_DIR:-${HOME:-}/.cache/lorrax/rocr-hmem}"
-    _lorrax_shim=""
-    _lorrax_ok=0
-    if [ -n "${LORRAX_ROCR_SHIM_DIR:-${HOME:-}}" ]; then
-        _lorrax_shim="$_lorrax_root/$_lorrax_id"
-        _lorrax_link="$_lorrax_shim/libhsa-runtime64.so"
-        if mkdir -p "$_lorrax_shim" 2>/dev/null; then
-            if [ -L "$_lorrax_link" ] && [ "$(readlink "$_lorrax_link" 2>/dev/null || true)" = "$_lorrax_hsa" ]; then
-                _lorrax_ok=1
-            else
-                _lorrax_tmp="$_lorrax_shim/.libhsa-runtime64.so.tmp.$$"
-                if ln -sfn "$_lorrax_hsa" "$_lorrax_tmp" 2>/dev/null \
-                    && mv -f "$_lorrax_tmp" "$_lorrax_link" 2>/dev/null; then
-                    _lorrax_ok=1
-                else
-                    rm -f "$_lorrax_tmp" 2>/dev/null || true
-                fi
-            fi
+    _lorrax_nvme=""
+    if [ -n "${BBPATH:-}" ] && [ -d "${BBPATH}" ] && [ -w "${BBPATH}" ]; then
+        _lorrax_nvme="${BBPATH}"
+    elif [ -d "/mnt/bb/$_lorrax_user" ] && [ -w "/mnt/bb/$_lorrax_user" ]; then
+        _lorrax_nvme="/mnt/bb/$_lorrax_user"
+    fi
+    if [ -n "${LORRAX_ROCR_SHIM_DIR:-}" ]; then
+        _lorrax_root="$LORRAX_ROCR_SHIM_DIR"
+    elif [ -n "$_lorrax_nvme" ]; then
+        _lorrax_root="$_lorrax_nvme/lorrax/rocr-hmem"
+    else
+        _lorrax_base="/tmp/lorrax-$_lorrax_user"
+        mkdir -p -m 700 "$_lorrax_base" 2>/dev/null || true
+        _lorrax_root="$_lorrax_base/rocr-hmem"
+    fi
+    _lorrax_shim="$_lorrax_root/$_lorrax_id"
+    _lorrax_link="$_lorrax_shim/libhsa-runtime64.so"
+    mkdir -p "$_lorrax_shim" 2>/dev/null || true
+    if ! ([ -L "$_lorrax_link" ] && [ "$(readlink "$_lorrax_link" 2>/dev/null || true)" = "$_lorrax_hsa" ]); then
+        _lorrax_tmp="$_lorrax_shim/.libhsa-runtime64.so.tmp.$$"
+        if ln -sfn "$_lorrax_hsa" "$_lorrax_tmp" 2>/dev/null \
+            && mv -f "$_lorrax_tmp" "$_lorrax_link" 2>/dev/null; then
+            :
+        else
+            rm -f "$_lorrax_tmp" 2>/dev/null || true
+            ln -sfn "$_lorrax_hsa" "$_lorrax_link" 2>/dev/null || true
         fi
     fi
-    if [ "$_lorrax_ok" -ne 1 ]; then
-        _lorrax_base="/tmp/lorrax-${USER:-$(id -un)}"
-        _lorrax_shim="$_lorrax_base/rocr-hmem/$_lorrax_id"
-        mkdir -p -m 700 "$_lorrax_base" 2>/dev/null || true
-        mkdir -p "$_lorrax_shim"
-        ln -sfn "$_lorrax_hsa" "$_lorrax_shim/libhsa-runtime64.so"
-    fi
+    export LORRAX_ROCR_SHIM="$_lorrax_link=$_lorrax_hsa"
     case ":${LD_LIBRARY_PATH:-}:" in
         *":$_lorrax_shim:"*) ;;
         *) export LD_LIBRARY_PATH="$_lorrax_shim${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
     esac
+
+    # Optional node-local Tensile staging on Frontier NVMe (/mnt/bb/$USER or $BBPATH).
+    # Zero overhead when NVMe is absent or ROCBLAS_TENSILE_LIBPATH is already set.
+    if [ -z "${ROCBLAS_TENSILE_LIBPATH:-}" ] && [ -n "$_lorrax_nvme" ]; then
+        _lorrax_sp="$(dirname "$(dirname "$_lorrax_hsa")")/.."
+        _lorrax_tensile_src=""
+        for _lorrax_cand in \
+            "$_lorrax_sp/_rocm_sdk_libraries/lib/rocblas/library" \
+            "$_lorrax_sp"/_rocm_sdk_libraries_*/lib/rocblas/library; do
+            if [ -d "$_lorrax_cand" ]; then
+                _lorrax_tensile_src="$_lorrax_cand"
+                break
+            fi
+        done
+        if [ -n "$_lorrax_tensile_src" ]; then
+            _lorrax_tid="$(printf %s "$_lorrax_tensile_src" | md5sum | cut -c1-12)"
+            _lorrax_tensile_base="$_lorrax_nvme/lorrax/tensile"
+            _lorrax_tensile_dst="$_lorrax_tensile_base/$_lorrax_tid"
+            if [ -f "$_lorrax_tensile_dst/.ready" ]; then
+                export ROCBLAS_TENSILE_LIBPATH="$_lorrax_tensile_dst"
+            elif mkdir -p "$_lorrax_tensile_base" 2>/dev/null; then
+                _lorrax_stage_ok=0
+                (
+                    exec 9>"$_lorrax_tensile_base/.${_lorrax_tid}.lock"
+                    if command -v flock >/dev/null 2>&1; then
+                        flock -x 9
+                    fi
+                    if [ ! -f "$_lorrax_tensile_dst/.ready" ]; then
+                        _lorrax_stage_tmp="$_lorrax_tensile_dst.tmp.$$"
+                        rm -rf "$_lorrax_stage_tmp" 2>/dev/null || true
+                        mkdir -p "$_lorrax_stage_tmp"
+                        cp -a "$_lorrax_tensile_src/." "$_lorrax_stage_tmp/"
+                        : > "$_lorrax_stage_tmp/.ready"
+                        rm -rf "$_lorrax_tensile_dst" 2>/dev/null || true
+                        mv -f "$_lorrax_stage_tmp" "$_lorrax_tensile_dst"
+                    fi
+                ) 2>/dev/null && _lorrax_stage_ok=1 || _lorrax_stage_ok=0
+                if [ "$_lorrax_stage_ok" -eq 1 ] && [ -f "$_lorrax_tensile_dst/.ready" ]; then
+                    export ROCBLAS_TENSILE_LIBPATH="$_lorrax_tensile_dst"
+                fi
+            fi
+        fi
+    fi
 fi
-unset _lorrax_hsa _lorrax_id _lorrax_root _lorrax_shim _lorrax_link _lorrax_tmp _lorrax_ok _lorrax_base
+unset _lorrax_hsa _lorrax_user _lorrax_id _lorrax_nvme _lorrax_root _lorrax_base \
+      _lorrax_shim _lorrax_link _lorrax_tmp _lorrax_sp _lorrax_tensile_src \
+      _lorrax_cand _lorrax_tid _lorrax_tensile_base _lorrax_tensile_dst \
+      _lorrax_stage_ok _lorrax_stage_tmp

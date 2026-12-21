@@ -4011,6 +4011,18 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             mesh_xy, n=int(meta.n_rmu_padded), logical_n=int(meta.n_rmu),
             n_batch=int(mesh_xy.size), n_dense_fit=_dense_fit_cnt, recipe=_rec,
             native_eigh=None if _chg_plan is None else _chg_plan.native_fn)
+    elif (vertex is None and selection is not None and selection.execution == "face"
+            and getattr(meta, "tangential_recipe", None) is not None):
+        from .tangential_constructor import _precompile_face_constructor_entry_ahead
+        _rec = meta.tangential_recipe
+        _dense_fit_cnt = sum(1 for i in _rec["fit_ids"] if not p0 <= int(i) < p1)
+        _chg_plan = selection.plans.get("charge")
+        _precompile_face_constructor_entry_ahead(
+            mesh_xy, n=int(meta.n_rmu_padded), logical_n=int(meta.n_rmu),
+            n_batch=min(max(1, len(qids)), int(mesh_xy.size)),
+            n_dense_fit=_dense_fit_cnt, recipe=_rec,
+            eigh_plan=_chg_plan,
+            room_bytes=None if _chg_plan is None else getattr(_chg_plan, "budget_bytes", None))
 
     from runtime.aot_memory import compiled_new_bytes as _compiled_new_bytes
     _to_face_bytes_cache: dict = {}

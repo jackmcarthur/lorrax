@@ -56,13 +56,18 @@ def gate_cases(mesh):
     dev = jax.local_devices()[0]
     rng = np.random.default_rng(20261016)
     out = {}
-    # The measured rule's refusals by name (default routing), then every kernel arm (A/B all).
+    # Default measured routing now serves supported grids (>= 32 kpts & fused decode);
+    # LORRAX_KDFT_OUTER=off is the explicit kill-switch (GATE kdft-kconv-outer-disabled).
     os.environ.pop("LORRAX_KDFT_OUTER", None)
-    for kg, nc, gate in (((8, 8, 1), None, "kdft-kconv-outer-box"), ((5, 5, 1), 4, "kdft-kconv-outer-decode-slower")):
+    for kg, nc in (((5, 5, 1), None), ((8, 8, 1), None), ((5, 5, 1), 4), ((4, 4, 4), 4)):
         why = F.rocm_outer_refusal(mesh, kg, "kconv_klead_outer_decode" if nc else "kconv_klead_outer", nc)
-        out[f"default rule {kg} -> GATE {gate}"] = 0.0 if why and f"GATE {gate}" in why else float("inf")
-    out["default rule (5, 5, 1) outer load -> kdft"] = 0.0 if F.rocm_outer_refusal(
-        mesh, (5, 5, 1), "kconv_klead_outer") == "" else float("inf")
+        out[f"default rule {kg} nc={nc} -> kdft"] = 0.0 if why == "" else float("inf")
+    os.environ["LORRAX_KDFT_OUTER"] = "off"
+    for kg, nc in (((5, 5, 1), None), ((5, 5, 1), 4)):
+        why = F.rocm_outer_refusal(mesh, kg, "kconv_klead_outer_decode" if nc else "kconv_klead_outer", nc)
+        out[f"kill-switch {kg} nc={nc} -> GATE kdft-kconv-outer-disabled"] = (
+            0.0 if why and "GATE kdft-kconv-outer-disabled" in why else float("inf")
+        )
     os.environ["LORRAX_KDFT_OUTER"] = "all"
     #  kg            na  mx  nb  my   K  nc  conj
     cases = (((5, 5, 1), 2, 13, 2, 11, 3, 5, True),

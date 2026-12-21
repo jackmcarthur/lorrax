@@ -18,6 +18,7 @@ import sys
 __all__ = [
     "configure_line_buffering",
     "ensure_cudart_shim",
+    "ensure_rocr_shim",
     "parse_cpu_list",
     "deduplicate_smt_siblings",
     "prepare_launch_environment",
@@ -125,11 +126,11 @@ def _resolve_cache_root(env: Mapping[str, str]) -> str:
     return os.path.join(base, "lorrax")
 
 
-def ensure_cudart_shim(spec: str) -> bool:
-    """Idempotently create the ``<link>=<target>`` symlink for libfabric CUDA HMEM.
+def _ensure_hmem_shim(spec: str) -> bool:
+    """Idempotently create a node-local ``<link>=<target>`` HMEM symlink.
 
-    Matches ``src/ffi/cpp/select_gpu.sh`` semantics and uses a per-PID temporary
-    symlink + ``os.replace`` so concurrent ranks on the same node never race.
+    Uses a per-PID temporary symlink + ``os.replace`` so concurrent ranks on
+    the same node never race.
     """
     spec = (spec or "").strip()
     if "=" not in spec:
@@ -166,6 +167,25 @@ def ensure_cudart_shim(spec: str) -> bool:
         return True
     except OSError:
         return False
+
+
+def ensure_cudart_shim(spec: str) -> bool:
+    """Idempotently create the ``<link>=<target>`` symlink for libfabric CUDA HMEM.
+
+    Matches ``src/ffi/cpp/select_gpu.sh`` semantics and uses a per-PID temporary
+    symlink + ``os.replace`` so concurrent ranks on the same node never race.
+    """
+    return _ensure_hmem_shim(spec)
+
+
+def ensure_rocr_shim(spec: str) -> bool:
+    """Idempotently create the ``<link>=<target>`` symlink for libfabric ROCr HMEM.
+
+    Mirrors :func:`ensure_cudart_shim` for multi-node ROCm launches whose
+    ``config/frontier/rocm_env.sh`` puts node-local ``rocr-hmem`` on
+    ``LD_LIBRARY_PATH`` and exports ``LORRAX_ROCR_SHIM``.
+    """
+    return _ensure_hmem_shim(spec)
 
 
 def parse_cpu_list(text: str) -> set[int]:
@@ -330,7 +350,9 @@ def _bind_rank_gpu(
     return selected, f"{exported} (from {source_var})"
 
 
-def _tune_rank_threads(env: MutableMapping[str, str], *, live: bool) -> str:
+def _tune_rank_threads(
+    env: MutableMapping[str, str], *, live: bool, is_cpu: bool = False
+) -> str:
     """Apply physical-core affinity and OpenMP/BLAS thread hygiene in Slurm/MPI steps."""
     if not any(env.get(v, "").strip() for v in _STEP_ENVS):
         return "skipped (outside Slurm/MPI step)"
@@ -378,14 +400,26 @@ def _tune_rank_threads(env: MutableMapping[str, str], *, live: bool) -> str:
 
     omp = _compute_omp_threads(n_cores)
     env["OMP_NUM_THREADS"] = str(omp)
-    if not env.get("OPENBLAS_NUM_THREADS", "").strip():
-        env["OPENBLAS_NUM_THREADS"] = "1"
-    if not env.get("MKL_NUM_THREADS", "").strip():
-        env["MKL_NUM_THREADS"] = "1"
-    msg = (
-        f"runtime: {how}; OMP {env['OMP_NUM_THREADS']}, "
-        f"OpenBLAS {env['OPENBLAS_NUM_THREADS']}, MKL {env['MKL_NUM_THREADS']}"
-    )
+    if is_cpu:
+        # On CPU-only steps, do NOT pin OPENBLAS_NUM_THREADS=1: leave it unset
+        # when the caller made no choice so runtime.default_blas_threads() sets
+        # it to the rank's physical cores (both env and already-loaded OpenBLAS).
+        if not env.get("MKL_NUM_THREADS", "").strip():
+            env["MKL_NUM_THREADS"] = str(omp)
+        ob_desc = env.get("OPENBLAS_NUM_THREADS", "").strip() or "auto"
+        msg = (
+            f"runtime: {how}; OMP {env['OMP_NUM_THREADS']}, "
+            f"OpenBLAS {ob_desc}, MKL {env['MKL_NUM_THREADS']}"
+        )
+    else:
+        if not env.get("OPENBLAS_NUM_THREADS", "").strip():
+            env["OPENBLAS_NUM_THREADS"] = "1"
+        if not env.get("MKL_NUM_THREADS", "").strip():
+            env["MKL_NUM_THREADS"] = "1"
+        msg = (
+            f"runtime: {how}; OMP {env['OMP_NUM_THREADS']}, "
+            f"OpenBLAS {env['OPENBLAS_NUM_THREADS']}, MKL {env['MKL_NUM_THREADS']}"
+        )
     env["LORRAX_RANK_THREADS"] = msg
     return msg
 
@@ -458,7 +492,8 @@ def prepare_launch_environment(
 
     # 1. MPICH GPU support: on NVIDIA/CUDA/CPU systems (e.g. Perlmutter where
     # craype-accel-nvidia80 exports 1), force 0 because neither FFI leg links
-    # Cray GTL. Leave ROCm/Frontier GPU untouched.
+    # Cray GTL. On ROCm/Frontier GPU, default to 0 when unset while preserving
+    # an explicit caller value (gpu_env.sh exports 0 for Frontier steps).
     mpich_action = "unchanged"
     if is_cpu or not skip_cuda_defaults:
         if target_env.get("MPICH_GPU_SUPPORT_ENABLED") != "0":
@@ -466,6 +501,9 @@ def prepare_launch_environment(
             mpich_action = "set MPICH_GPU_SUPPORT_ENABLED=0"
         else:
             mpich_action = "already 0"
+    elif not target_env.get("MPICH_GPU_SUPPORT_ENABLED", "").strip():
+        target_env["MPICH_GPU_SUPPORT_ENABLED"] = "0"
+        mpich_action = "set MPICH_GPU_SUPPORT_ENABLED=0"
 
     # 2. CUDA JIT cache path: keep ~/.nv/ComputeCache off small home quotas.
     cuda_cache_path = target_env.get("CUDA_CACHE_PATH", "").strip() or None
@@ -473,12 +511,29 @@ def prepare_launch_environment(
         cuda_cache_path = os.path.join(_resolve_cache_root(target_env), "cuda_jit")
         target_env["CUDA_CACHE_PATH"] = cuda_cache_path
 
-    # 3. Node-local libcudart.so HMEM shim for multi-node libfabric.
+    # 3. Node-local HMEM shims (libcudart.so on CUDA, libhsa-runtime64.so on
+    # ROCm) for multi-node libfabric, plus remote-node Tensile path guard.
     cudart_shim_applied = False
+    rocr_shim_applied = False
     if live:
         shim_spec = target_env.get("LORRAX_CUDART_SHIM", "").strip()
         if shim_spec:
             cudart_shim_applied = ensure_cudart_shim(shim_spec)
+        rocr_spec = target_env.get("LORRAX_ROCR_SHIM", "").strip()
+        if rocr_spec:
+            rocr_shim_applied = ensure_rocr_shim(rocr_spec)
+        tensile_path = target_env.get("ROCBLAS_TENSILE_LIBPATH", "").strip()
+        if tensile_path:
+            _tensile_ok = os.path.isdir(tensile_path)
+            if _tensile_ok:
+                try:
+                    _tensile_ok = any(os.scandir(tensile_path))
+                except OSError:
+                    _tensile_ok = False
+                if _tensile_ok and "/lorrax/tensile/" in tensile_path:
+                    _tensile_ok = os.path.isfile(os.path.join(tensile_path, ".ready"))
+            if not _tensile_ok:
+                target_env.pop("ROCBLAS_TENSILE_LIBPATH", None)
 
     # 4. Per-rank 1-GPU binding inside multi-rank/Slurm/MPI steps.
     gpu_device: str | None = None
@@ -494,7 +549,7 @@ def prepare_launch_environment(
 
     # 5. Per-rank physical-core affinity + OpenMP/BLAS thread hygiene.
     if tune_threads:
-        thread_action = _tune_rank_threads(target_env, live=live)
+        thread_action = _tune_rank_threads(target_env, live=live, is_cpu=is_cpu)
     else:
         thread_action = "skipped (tune_threads=False)"
 
@@ -516,6 +571,7 @@ def prepare_launch_environment(
         "mpich_action": mpich_action,
         "cuda_cache_path": cuda_cache_path,
         "cudart_shim_applied": cudart_shim_applied,
+        "rocr_shim_applied": rocr_shim_applied,
         "gpu_device": gpu_device,
         "gpu_action": gpu_action,
         "rank_threads": target_env.get("LORRAX_RANK_THREADS"),

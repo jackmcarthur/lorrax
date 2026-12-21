@@ -12,6 +12,12 @@ fi
 export LORRAX_OLCF_VENV="$_lorrax_frontier_venv"
 source "$_lorrax_frontier_venv/bin/activate"
 export LORRAX_CHECKOUT="$_lorrax_frontier_root" LORRAX_ROOT="$_lorrax_frontier_root"
+# Parity with Perlmutter gpu_env.sh: neither FFI leg links Cray GTL (so
+# MPICH_GPU_SUPPORT_ENABLED=1 aborts MPI_Init), disable POSIX HDF5 file locking
+# on Lustre, and avoid NFS .pyc write storms across shared Frontier venvs.
+export MPICH_GPU_SUPPORT_ENABLED=0
+export HDF5_USE_FILE_LOCKING="${HDF5_USE_FILE_LOCKING:-FALSE}"
+export PYTHONDONTWRITEBYTECODE="${PYTHONDONTWRITEBYTECODE:-1}"
 # runtime.source_closure owns the service source roots; a clone needs src only.
 export PYTHONPATH="$_lorrax_frontier_root/src"
 if ! "$VIRTUAL_ENV/bin/python" - <<'PY'

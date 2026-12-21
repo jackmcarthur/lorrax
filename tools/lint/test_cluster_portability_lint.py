@@ -1,10 +1,10 @@
-"""AST lint gate (Wave 40): cross-cluster portability & ROCm/JAX 0.9.1 invariants (Rules P-1 to P-6).
+"""AST lint gate (Waves 40–44): cross-cluster portability & ROCm/JAX 0.9.1 invariants (Rules P-1 to P-10).
 
 Pure-stdlib login-node gate (zero JAX, NumPy, or ``src`` imports) runnable with
 plain ``python3 tools/lint/test_cluster_portability_lint.py``, under
 ``pytest tools/lint/``, and automatically discovered by ``tools/release_check.sh``.
 
-Enforces six permanent cross-cluster portability rules derived from Frontier
+Enforces ten permanent cross-cluster portability rules derived from Frontier
 MI250X / JAX 0.9.1 bring-up bugs (``docs/architecture/rocm_leg.md#portability``):
 
 1. **Rule P-1 — Zero ``jnp.argsort`` permutation inversion (strict 0):**
@@ -36,11 +36,29 @@ MI250X / JAX 0.9.1 bring-up bugs (``docs/architecture/rocm_leg.md#portability``)
      ``"SLURM_NTASKS_PER_NODE"`` lookups (use ``common.gpu_utils.local_ranks_per_node()``).
    - Inside those three owners, every scope referencing ``"SLURM_NTASKS_PER_NODE"``
      must also carry a ``"SLURM_TASKS_PER_NODE"`` fallback.
-6. **Rule P-6 — ``config/frontier/rocm_env.sh`` multi-node safety (strict 0):**
-   Asserts ``config/frontier/rocm_env.sh`` uses a shared/overridable
-   ``$HOME/.cache`` (``LORRAX_ROCR_SHIM_DIR``) primary path for the
-   ``rocr-hmem`` ``libhsa-runtime64.so`` symlink and confines any ``/tmp/``
-   path strictly to a conditional fallback branch.
+6. **Rule P-6 — No shared-FS paths on ``LD_LIBRARY_PATH`` & node-local ``LORRAX_ROCR_SHIM`` (strict 0):**
+   Forbids placing shared-FS paths (``$HOME/.cache``, ``$SCRATCH``, ``$PSCRATCH``,
+   ``$MEMBERWORK``, ``/lustre/``) on ``LD_LIBRARY_PATH`` in launch scripts
+   (``config/frontier/rocm_env.sh``, ``config/perlmutter/gpu_env.sh``), and
+   requires ``config/frontier/rocm_env.sh`` to place ``rocr-hmem`` on node-local
+   ``/tmp`` or ``/mnt/bb`` (``$BBPATH``) and export ``LORRAX_ROCR_SHIM`` for
+   per-node materialization in ``runtime.launch_env`` / ``runtime.network_env``.
+7. **Rule P-7 — No unconditional ``rocblas_initialize()`` outside explicit ``eager`` opt-in (strict 0):**
+   Forbids calling or referencing ``rocblas_initialize`` anywhere outside
+   ``src/runtime/vendor_kernels.py``, and inside ``vendor_kernels.py`` requires
+   it strictly inside an explicit ``eager`` opt-in helper/branch (never on the
+   default ``lazy`` startup path).
+8. **Rule P-8 — No unguarded double-division of affinity physical cores by ``local_ranks`` (strict 0):**
+   Forbids dividing ``_physical_cores_in_affinity()`` by ``local_ranks`` without
+   checking whether ``sched_getaffinity(0)`` is unbound across local ranks
+   (catches the Frontier ``-c 7`` ``7 // 8 -> 1`` regression).
+9. **Rule P-9 — ``config/frontier/gpu_env.sh`` Perlmutter launch-contract parity (strict 0):**
+   Asserts ``config/frontier/gpu_env.sh`` exports ``MPICH_GPU_SUPPORT_ENABLED=0``,
+   ``HDF5_USE_FILE_LOCKING`` (``FALSE``), and ``PYTHONDONTWRITEBYTECODE`` (``1``).
+10. **Rule P-10 — ROCm XLA flag defaults doc sync (strict 0):**
+    Verifies every flag declared in ``LEGS["ROCM"].xla_flag_defaults``
+    (``services/lxkit/src/lxkit/legs.py``) is documented in both
+    ``docs/architecture/rocm_leg.md`` and ``docs/architecture/compilation.md``.
 """
 from __future__ import annotations
 
@@ -52,6 +70,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ROCM_ENV_PATH = ROOT / "config" / "frontier" / "rocm_env.sh"
+FRONTIER_GPU_ENV_PATH = ROOT / "config" / "frontier" / "gpu_env.sh"
+PERLMUTTER_GPU_ENV_PATH = ROOT / "config" / "perlmutter" / "gpu_env.sh"
+LEGS_PATH = ROOT / "services" / "lxkit" / "src" / "lxkit" / "legs.py"
+ROCM_LEG_DOC_PATH = ROOT / "docs" / "architecture" / "rocm_leg.md"
+COMPILATION_DOC_PATH = ROOT / "docs" / "architecture" / "compilation.md"
 
 #: Canonical leg/CUDA modules permitted to name ``build_ffi_cuda.sh`` directly.
 _CUDA_BUILD_SCRIPT_OWNERS = frozenset({
@@ -779,74 +802,287 @@ def find_bare_slurm_ntasks_per_node_in_source(source: str, rel: str = "<mem>") -
 
 
 # ---------------------------------------------------------------------------
-# Rule P-6: config/frontier/rocm_env.sh multi-node safety
+# Rule P-6: No shared-FS paths on LD_LIBRARY_PATH & node-local LORRAX_ROCR_SHIM
 # ---------------------------------------------------------------------------
+
+_SHARED_FS_LD_RE = re.compile(
+    r"(?:\$HOME/\.cache|\$\{HOME(?::-[^}]*)?\}/\.cache|\$SCRATCH|\$\{SCRATCH\b"
+    r"|\$PSCRATCH|\$\{PSCRATCH\b|\$MEMBERWORK|\$\{MEMBERWORK\b|/lustre/|/global/cfs)"
+)
 
 
 def find_rocm_env_multinode_violations(text: str, rel: str = "config/frontier/rocm_env.sh") -> list[tuple[int, str]]:
-    """Rule P-6: ``rocm_env.sh`` must default ``rocr-hmem`` to shared ``$HOME/.cache`` / ``LORRAX_ROCR_SHIM_DIR`` with guarded ``/tmp`` fallback."""
+    """Rule P-6: ``rocm_env.sh`` must keep ``rocr-hmem`` node-local (``/tmp`` or ``/mnt/bb``),
+    never place shared-FS paths on ``LD_LIBRARY_PATH``, and export ``LORRAX_ROCR_SHIM``."""
     hits: list[tuple[int, str]] = []
-    shared_root_line: int | None = None
-    first_tmp_line: int | None = None
-    tmp_fallback_guarded = False
-    if_depth = 0
-    seen_shared_attempt_before_tmp = False
+    has_node_local_root = False
+    has_rocr_shim_export = False
 
     for lineno, raw in enumerate(text.splitlines(), 1):
-        # Strip full-line and trailing shell comments safely (ignoring # inside quotes/params).
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        code = stripped
-
-        # Track shell if/fi depth around executable lines.
-        starts_if = bool(re.match(r"^if\b", code))
-        ends_fi = bool(re.match(r"^fi\b", code))
-        if ends_fi:
-            if_depth = max(0, if_depth - 1)
-            continue
-
-        # Detect primary shared root using LORRAX_ROCR_SHIM_DIR / $HOME/.cache.
-        if (
-            ("LORRAX_ROCR_SHIM_DIR" in code or "$HOME/.cache" in code or "${HOME}/.cache" in code)
-            and "rocr-hmem" in code
+        if _SHARED_FS_LD_RE.search(stripped) and (
+            "LD_LIBRARY_PATH" in stripped or "rocr-hmem" in stripped or "_lorrax_root" in stripped or "_lorrax_shim" in stripped
         ):
-            if shared_root_line is None:
-                shared_root_line = lineno
-            if first_tmp_line is None:
-                seen_shared_attempt_before_tmp = True
+            hits.append((
+                lineno,
+                f"{rel}: shared-FS path placed in rocr-hmem / LD_LIBRARY_PATH (causes tens of seconds of failed opens); "
+                "use node-local /mnt/bb/$USER or /tmp/lorrax-$USER + LORRAX_ROCR_SHIM",
+            ))
+        if (
+            ("/tmp/lorrax-" in stripped or "/mnt/bb/" in stripped or "BBPATH" in stripped)
+            and ("rocr-hmem" in stripped or "_lorrax_base" in stripped or "_lorrax_root" in stripped or "_lorrax_nvme" in stripped)
+        ):
+            has_node_local_root = True
+        if re.search(r"\bexport\s+LORRAX_ROCR_SHIM=", stripped):
+            has_rocr_shim_export = True
 
-        # Detect any /tmp/ path assignment or use for rocr-hmem / shim.
-        if "/tmp/" in code and ("rocr-hmem" in code or "_lorrax_base" in code or "_lorrax_shim" in code or "_lorrax_root" in code):
-            if first_tmp_line is None:
-                first_tmp_line = lineno
-            if if_depth < 1:
-                hits.append((
-                    lineno,
-                    f"{rel}: unconditional node-local '/tmp/' path for rocr-hmem breaks multi-node srun (-N >= 2)",
-                ))
-            elif shared_root_line is None:
-                hits.append((
-                    lineno,
-                    f"{rel}: '/tmp/' path appears before shared $HOME/.cache / LORRAX_ROCR_SHIM_DIR primary root",
-                ))
-            else:
-                tmp_fallback_guarded = True
-
-        if starts_if:
-            if_depth += 1
-
-    if shared_root_line is None:
+    if not has_node_local_root:
         hits.append((
             1,
-            f"{rel}: missing shared primary root (${{LORRAX_ROCR_SHIM_DIR:-$HOME/.cache/lorrax/rocr-hmem}}) for multi-node rocr-hmem shim",
+            f"{rel}: missing node-local (/mnt/bb/$USER or /tmp/lorrax-$USER) root for rocr-hmem shim",
         ))
-    elif first_tmp_line is not None and not seen_shared_attempt_before_tmp and not tmp_fallback_guarded:
+    if not has_rocr_shim_export:
         hits.append((
-            first_tmp_line,
-            f"{rel}: '/tmp/' must only be a guarded fallback after shared $HOME/.cache root",
+            1,
+            f"{rel}: missing `export LORRAX_ROCR_SHIM=...` for per-node multi-node symlink materialization",
         ))
     return sorted(set(hits))
+
+
+def find_shared_fs_ld_library_path_violations(text: str, rel: str = "<shell>") -> list[tuple[int, str]]:
+    """Rule P-6b: forbid shared-FS paths directly assigned to ``LD_LIBRARY_PATH`` in launch scripts."""
+    hits: list[tuple[int, str]] = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "LD_LIBRARY_PATH" in stripped and _SHARED_FS_LD_RE.search(stripped):
+            hits.append((
+                lineno,
+                f"{rel}: shared-FS path on LD_LIBRARY_PATH causes severe failed-open overhead; stage node-locally",
+            ))
+    return sorted(set(hits))
+
+
+# ---------------------------------------------------------------------------
+# Rule P-7: No unconditional rocblas_initialize() outside explicit eager opt-in
+# ---------------------------------------------------------------------------
+
+_ROCBLAS_INIT_OWNER = "src/runtime/vendor_kernels.py"
+
+
+def find_unconditional_rocblas_initialize_in_source(source: str, rel: str = "<mem>") -> list[tuple[int, str]]:
+    """Rule P-7: forbid ``rocblas_initialize`` outside ``vendor_kernels.py``'s explicit ``eager`` opt-in."""
+    if "rocblas_initialize" not in source:
+        return []
+    tree = ast.parse(source, filename=rel)
+    doc_ids = _docstring_node_ids(tree)
+    parent_map: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[id(child)] = parent
+
+    def _enclosing_fn(n: ast.AST) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+        cur = parent_map.get(id(n))
+        while cur is not None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return cur
+            cur = parent_map.get(id(cur))
+        return None
+
+    def _is_eager_gated_in_owner(node: ast.AST) -> bool:
+        if rel != _ROCBLAS_INIT_OWNER:
+            return False
+        fn = _enclosing_fn(node)
+        if fn is not None and "eager" in fn.name.lower():
+            return True
+        # Allow string-literal method name metadata (e.g. method = ... if mode == "lazy" else "rocblas_initialize")
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            # Only allow string literal in owner when NOT passed to getattr/call outside an eager helper.
+            par = parent_map.get(id(node))
+            if isinstance(par, ast.Call):
+                cname = (
+                    par.func.id if isinstance(par.func, ast.Name)
+                    else (par.func.attr if isinstance(par.func, ast.Attribute) else "")
+                )
+                if cname in ("getattr", "_require_symbol"):
+                    return fn is not None and "eager" in fn.name.lower()
+            return True
+        return False
+
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        is_hit = False
+        if isinstance(node, ast.Attribute) and node.attr == "rocblas_initialize":
+            is_hit = True
+        elif isinstance(node, ast.Name) and node.id == "rocblas_initialize":
+            is_hit = True
+        elif (
+            isinstance(node, ast.Constant)
+            and node.value == "rocblas_initialize"
+            and id(node) not in doc_ids
+        ):
+            par = parent_map.get(id(node))
+            if isinstance(par, ast.Call):
+                cname = (
+                    par.func.id if isinstance(par.func, ast.Name)
+                    else (par.func.attr if isinstance(par.func, ast.Attribute) else "")
+                )
+                if cname in ("getattr", "_require_symbol"):
+                    is_hit = True
+        if is_hit and not _is_eager_gated_in_owner(node):
+            hits.append((
+                int(node.lineno),
+                "unconditional rocblas_initialize() defeats Tensile lazy loading (18-28 s + 1 GB HBM / 2.7 GB RSS leak) — "
+                "use dtype-scoped lazy FP64/CF64 warmup (LORRAX_ROCM_BLAS_PRELOAD=lazy) and confine rocblas_initialize to explicit eager opt-in",
+            ))
+    return sorted(set(hits))
+
+
+# ---------------------------------------------------------------------------
+# Rule P-8: No unguarded double-division of affinity physical cores by local_ranks
+# ---------------------------------------------------------------------------
+
+
+def find_double_core_division_in_source(source: str, rel: str = "<mem>") -> list[tuple[int, str]]:
+    """Rule P-8: flag dividing ``_physical_cores_in_affinity()`` by ``local_ranks`` without an unbound-mask guard."""
+    if "_physical_cores_in_affinity" not in source or "//" not in source:
+        return []
+    tree = ast.parse(source, filename=rel)
+    hits: list[tuple[int, str]] = []
+
+    def _is_rank_divisor(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name) and "local_rank" in node.id.lower():
+            return True
+        if isinstance(node, ast.Call) and node.args:
+            return _is_rank_divisor(node.args[0])
+        return False
+
+    def _fn_guards_unbound_affinity(fn: ast.AST) -> bool:
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Name) and sub.id in (
+                "_affinity_is_unbound_for_local_ranks", "node_log", "log_aff",
+            ):
+                return True
+            if isinstance(sub, ast.Attribute) and sub.attr in (
+                "_affinity_is_unbound_for_local_ranks", "cpu_count",
+            ):
+                # Require an actual multiplicative overlap test (`* local_ranks`) or helper call.
+                if sub.attr == "_affinity_is_unbound_for_local_ranks":
+                    return True
+        # Also recognize direct `log_aff * local_ranks > node_log` pattern in the function.
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mult):
+                if _is_rank_divisor(sub.left) or _is_rank_divisor(sub.right):
+                    return True
+        return False
+
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        calls_phys = any(
+            isinstance(sub, ast.Call)
+            and (
+                (isinstance(sub.func, ast.Name) and sub.func.id == "_physical_cores_in_affinity")
+                or (isinstance(sub.func, ast.Attribute) and sub.func.attr == "_physical_cores_in_affinity")
+            )
+            for sub in ast.walk(node)
+        )
+        if not calls_phys:
+            continue
+        div_lines = [
+            int(sub.lineno)
+            for sub in ast.walk(node)
+            if isinstance(sub, ast.BinOp)
+            and isinstance(sub.op, ast.FloorDiv)
+            and _is_rank_divisor(sub.right)
+        ]
+        if div_lines and not _fn_guards_unbound_affinity(node):
+            for ln in div_lines:
+                hits.append((
+                    ln,
+                    "unguarded `_physical_cores_in_affinity() // local_ranks` double-divides Slurm per-rank bound masks "
+                    "(e.g. Frontier -c7 -> 7 // 8 == 0 -> 1); guard on unbound affinity (log_aff * local_ranks > os.cpu_count())",
+                ))
+    return sorted(set(hits))
+
+
+# ---------------------------------------------------------------------------
+# Rule P-9: config/frontier/gpu_env.sh parity with Perlmutter launch contract
+# ---------------------------------------------------------------------------
+
+
+def find_frontier_gpu_env_parity_violations(text: str, rel: str = "config/frontier/gpu_env.sh") -> list[tuple[int, str]]:
+    """Rule P-9: assert Frontier ``gpu_env.sh`` exports MPICH/HDF5/bytecode parity settings."""
+    code_lines = [
+        raw.strip() for raw in text.splitlines()
+        if raw.strip() and not raw.strip().startswith("#")
+    ]
+    joined = "\n".join(code_lines)
+    hits: list[tuple[int, str]] = []
+    if not re.search(r"\bexport\s+MPICH_GPU_SUPPORT_ENABLED=0\b", joined):
+        hits.append((1, f"{rel}: missing `export MPICH_GPU_SUPPORT_ENABLED=0` (required: FFI legs do not link Cray GTL)"))
+    if not re.search(r"\bexport\s+HDF5_USE_FILE_LOCKING=.*FALSE", joined):
+        hits.append((1, f"{rel}: missing `export HDF5_USE_FILE_LOCKING=FALSE` (Lustre HDF5 locking parity)"))
+    if not re.search(r"\bexport\s+PYTHONDONTWRITEBYTECODE=.*1", joined):
+        hits.append((1, f"{rel}: missing `export PYTHONDONTWRITEBYTECODE=1` (avoids NFS venv .pyc write storms)"))
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# Rule P-10: ROCm XLA flag defaults doc sync
+# ---------------------------------------------------------------------------
+
+
+def extract_rocm_xla_flag_defaults(legs_source: str) -> list[tuple[str, str]]:
+    """Parse ``LEGS['ROCM'].xla_flag_defaults`` via AST (zero runtime imports)."""
+    tree = ast.parse(legs_source, filename="legs.py")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            fname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if fname != "PlatformLeg":
+                continue
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            key_node = kw_map.get("key")
+            if not (isinstance(key_node, ast.Constant) and key_node.value == "ROCM"):
+                continue
+            flags_node = kw_map.get("xla_flag_defaults")
+            if not isinstance(flags_node, ast.Tuple):
+                return []
+            out: list[tuple[str, str]] = []
+            for elt in flags_node.elts:
+                if (
+                    isinstance(elt, ast.Tuple)
+                    and len(elt.elts) == 2
+                    and isinstance(elt.elts[0], ast.Constant)
+                    and isinstance(elt.elts[1], ast.Constant)
+                ):
+                    out.append((str(elt.elts[0].value), str(elt.elts[1].value)))
+            return out
+    return []
+
+
+def find_rocm_xla_doc_sync_violations(
+    legs_source: str,
+    docs_by_rel: dict[str, str],
+) -> list[tuple[int, str]]:
+    """Rule P-10: verify every flag in ``LEGS['ROCM'].xla_flag_defaults`` appears in architecture docs."""
+    flags = extract_rocm_xla_flag_defaults(legs_source)
+    if not flags:
+        return [(1, "could not extract LEGS['ROCM'].xla_flag_defaults from legs.py")]
+    hits: list[tuple[int, str]] = []
+    for doc_rel, doc_text in sorted(docs_by_rel.items()):
+        for flag, val in flags:
+            needle = f"{flag}={val}"
+            if needle not in doc_text:
+                hits.append((
+                    1,
+                    f"{doc_rel}: missing ROCm default XLA flag `{needle}` declared in LEGS['ROCM'].xla_flag_defaults",
+                ))
+    return hits
 
 
 # ---------------------------------------------------------------------------
@@ -928,8 +1164,65 @@ def test_rule_p5_no_bare_slurm_ntasks_per_node() -> None:
 def test_rule_p6_rocm_env_multinode_safety() -> None:
     assert ROCM_ENV_PATH.is_file(), f"Missing {ROCM_ENV_PATH}"
     hits = find_rocm_env_multinode_violations(ROCM_ENV_PATH.read_text(encoding="utf-8"))
+    if PERLMUTTER_GPU_ENV_PATH.is_file():
+        hits += find_shared_fs_ld_library_path_violations(
+            PERLMUTTER_GPU_ENV_PATH.read_text(encoding="utf-8"),
+            rel="config/perlmutter/gpu_env.sh",
+        )
     assert not hits, (
-        "Rule P-6 violation — config/frontier/rocm_env.sh multi-node rocr-hmem shim safety:\n  "
+        "Rule P-6 violation — shared-FS LD_LIBRARY_PATH / node-local LORRAX_ROCR_SHIM safety:\n  "
+        + "\n  ".join(f"L{ln}: {msg}" for ln, msg in hits)
+    )
+
+
+def test_rule_p7_no_unconditional_rocblas_initialize() -> None:
+    sources = _repo_sources()
+    violations = _check_exact_ratchet(
+        "Rule P-7",
+        find_unconditional_rocblas_initialize_in_source,
+        {},
+        sources,
+        fast_needle="rocblas_initialize",
+    )
+    assert not violations, (
+        "Rule P-7 violation — unconditional rocblas_initialize() outside explicit eager opt-in:\n  "
+        + "\n  ".join(violations)
+    )
+
+
+def test_rule_p8_no_double_core_division() -> None:
+    sources = _repo_sources()
+    violations = _check_exact_ratchet(
+        "Rule P-8",
+        find_double_core_division_in_source,
+        {},
+        sources,
+        fast_needle="_physical_cores_in_affinity",
+    )
+    assert not violations, (
+        "Rule P-8 violation — unguarded _physical_cores_in_affinity() // local_ranks:\n  "
+        + "\n  ".join(violations)
+    )
+
+
+def test_rule_p9_frontier_gpu_env_parity() -> None:
+    assert FRONTIER_GPU_ENV_PATH.is_file(), f"Missing {FRONTIER_GPU_ENV_PATH}"
+    hits = find_frontier_gpu_env_parity_violations(FRONTIER_GPU_ENV_PATH.read_text(encoding="utf-8"))
+    assert not hits, (
+        "Rule P-9 violation — config/frontier/gpu_env.sh launch-contract parity:\n  "
+        + "\n  ".join(f"L{ln}: {msg}" for ln, msg in hits)
+    )
+
+
+def test_rule_p10_rocm_leg_doc_sync() -> None:
+    assert LEGS_PATH.is_file(), f"Missing {LEGS_PATH}"
+    docs = {
+        "docs/architecture/rocm_leg.md": ROCM_LEG_DOC_PATH.read_text(encoding="utf-8"),
+        "docs/architecture/compilation.md": COMPILATION_DOC_PATH.read_text(encoding="utf-8"),
+    }
+    hits = find_rocm_xla_doc_sync_violations(LEGS_PATH.read_text(encoding="utf-8"), docs)
+    assert not hits, (
+        "Rule P-10 violation — LEGS['ROCM'].xla_flag_defaults out of sync with architecture docs:\n  "
         + "\n  ".join(f"L{ln}: {msg}" for ln, msg in hits)
     )
 
@@ -1047,25 +1340,75 @@ def test_portability_lint_rules_catch_synthetic_regressions() -> None:
         "src/common/gpu_utils.py",
     )
 
-    # Rule P-6: unconditional /tmp/ rocr-hmem script caught; shared $HOME/.cache + guarded /tmp fallback allowed.
-    bad_rocm_env = (
-        '_lorrax_shim="/tmp/lorrax-${USER}/rocr-hmem/$_lorrax_id"\n'
-        'mkdir -p "$_lorrax_shim"\n'
-        'ln -sfn "$_lorrax_hsa" "$_lorrax_shim/libhsa-runtime64.so"\n'
-    )
-    assert find_rocm_env_multinode_violations(bad_rocm_env)
-    good_rocm_env = (
+    # Rule P-6: shared-FS $HOME/.cache rocr-hmem or missing LORRAX_ROCR_SHIM caught; node-local + LORRAX_ROCR_SHIM allowed.
+    bad_rocm_env_shared = (
         '_lorrax_root="${LORRAX_ROCR_SHIM_DIR:-$HOME/.cache/lorrax/rocr-hmem}"\n'
-        '_lorrax_ok=0\n'
-        'if mkdir -p "$_lorrax_root/$_lorrax_id" 2>/dev/null; then\n'
-        '    _lorrax_ok=1\n'
-        'fi\n'
-        'if [ "$_lorrax_ok" -ne 1 ]; then\n'
-        '    _lorrax_base="/tmp/lorrax-${USER:-$(id -un)}"\n'
-        '    _lorrax_shim="$_lorrax_base/rocr-hmem/$_lorrax_id"\n'
-        'fi\n'
+        'export LD_LIBRARY_PATH="$_lorrax_root:$LD_LIBRARY_PATH"\n'
+    )
+    assert find_rocm_env_multinode_violations(bad_rocm_env_shared)
+    bad_rocm_env_no_export = (
+        '_lorrax_base="/tmp/lorrax-${USER}"\n'
+        '_lorrax_shim="$_lorrax_base/rocr-hmem/$_lorrax_id"\n'
+        'export LD_LIBRARY_PATH="$_lorrax_shim:$LD_LIBRARY_PATH"\n'
+    )
+    assert find_rocm_env_multinode_violations(bad_rocm_env_no_export)
+    good_rocm_env = (
+        '_lorrax_base="/tmp/lorrax-${USER:-$(id -un)}"\n'
+        '_lorrax_root="$_lorrax_base/rocr-hmem"\n'
+        '_lorrax_shim="$_lorrax_root/$_lorrax_id"\n'
+        'export LORRAX_ROCR_SHIM="$_lorrax_shim/libhsa-runtime64.so=$_lorrax_hsa"\n'
+        'export LD_LIBRARY_PATH="$_lorrax_shim${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
     )
     assert not find_rocm_env_multinode_violations(good_rocm_env)
+    assert find_shared_fs_ld_library_path_violations(
+        'export LD_LIBRARY_PATH="$HOME/.cache/lorrax/shim:$LD_LIBRARY_PATH"\n', "config/x/gpu_env.sh"
+    )
+
+    # Rule P-7: unconditional rocblas_initialize caught; explicit eager helper in vendor_kernels.py allowed.
+    assert find_unconditional_rocblas_initialize_in_source(
+        "def warmup(lib):\n    lib.rocblas_initialize()\n",
+        "src/gw/foo.py",
+    )
+    assert find_unconditional_rocblas_initialize_in_source(
+        "def start_blas_host_warmup(lib):\n    lib.rocblas_initialize()\n",
+        "src/runtime/vendor_kernels.py",
+    )
+    assert not find_unconditional_rocblas_initialize_in_source(
+        "def _warmup_rocblas_eager_on_device(lib):\n    fn = _require_symbol(lib, 'rocblas_initialize')\n    fn()\n",
+        "src/runtime/vendor_kernels.py",
+    )
+
+    # Rule P-8: unguarded _physical_cores_in_affinity() // local_ranks caught; guarded unbound check allowed.
+    assert find_double_core_division_in_source(
+        "def workers():\n    cores = _physical_cores_in_affinity()\n    return max(1, cores // local_ranks)\n",
+        "src/common/foo.py",
+    )
+    assert not find_double_core_division_in_source(
+        "def workers():\n    cores = _physical_cores_in_affinity()\n"
+        "    if _affinity_is_unbound_for_local_ranks(local_ranks):\n"
+        "        cores = cores // local_ranks\n    return cores\n",
+        "src/common/foo.py",
+    )
+
+    # Rule P-9: missing Frontier gpu_env.sh parity exports caught; full parity allowed.
+    assert find_frontier_gpu_env_parity_violations("export LORRAX_ROOT=/repo\n")
+    assert not find_frontier_gpu_env_parity_violations(
+        "export MPICH_GPU_SUPPORT_ENABLED=0\n"
+        "export HDF5_USE_FILE_LOCKING=FALSE\n"
+        "export PYTHONDONTWRITEBYTECODE=1\n"
+    )
+
+    # Rule P-10: missing documented ROCm XLA flag caught; complete doc sync allowed.
+    fake_legs = (
+        'PlatformLeg(key="ROCM", xla_flag_defaults=(("--xla_gpu_autotune_level", "0"), '
+        '("--xla_gpu_enable_command_buffer", "")))\n'
+    )
+    assert find_rocm_xla_doc_sync_violations(
+        fake_legs, {"doc.md": "--xla_gpu_autotune_level=0 only"}
+    )
+    assert not find_rocm_xla_doc_sync_violations(
+        fake_legs, {"doc.md": "--xla_gpu_autotune_level=0 and --xla_gpu_enable_command_buffer="}
+    )
 
 
 def main() -> int:
@@ -1076,6 +1419,10 @@ def main() -> int:
         test_rule_p4_no_bare_pscratch,
         test_rule_p5_no_bare_slurm_ntasks_per_node,
         test_rule_p6_rocm_env_multinode_safety,
+        test_rule_p7_no_unconditional_rocblas_initialize,
+        test_rule_p8_no_double_core_division,
+        test_rule_p9_frontier_gpu_env_parity,
+        test_rule_p10_rocm_leg_doc_sync,
         test_portability_lint_rules_catch_synthetic_regressions,
     )
     for fn in tests:

@@ -1888,7 +1888,7 @@ def test_w17_response_pencil_threshold_and_rocm_safety(monkeypatch):
     from gw import response_pencil as rp
 
     assert rp._HOST_PENCIL_MAX_SIZE == 256
-    assert rp._ROCM_HOST_PENCIL_MAX_SIZE == 1024
+    assert rp._ROCM_HOST_PENCIL_MAX_SIZE == 256
 
     dp = rp.DevicePencils()
     compiles = _count_compiles(monkeypatch)
@@ -1914,12 +1914,12 @@ def test_w17_response_pencil_threshold_and_rocm_safety(monkeypatch):
     assert compiles == [], f"size<=256 must run on host SciPy with 0 XLA compiles, got {compiles}"
     assert rp._compile_key((260, 4, 70)) == ("bucket", 512, 512)
 
-    # ROCm leg stays safe: unbucketed exact shapes above 1024, 0 compiles <= 1024.
+    # W44: ROCm leg uses bucketed rank-k rSVD above 256 (matching CUDA), 0 compiles <= 256.
     monkeypatch.setattr(lxkit, "device_vendor", lambda _dev: "rocm")
-    assert rp._use_bucketed_pencil() is False
-    assert rp._host_pencil_max_size() == 1024
-    assert rp.DevicePencils().prepare([(512, 4, 16), (1024, 6, 20)]) == 0
-    assert rp._compile_key((1200, 8, 24)) == ("exact", 1200, 8, 24)
+    assert rp._use_bucketed_pencil() is True
+    assert rp._host_pencil_max_size() == 256
+    assert rp.DevicePencils().prepare([(128, 4, 16), (256, 6, 20)]) == 0
+    assert rp._compile_key((1200, 8, 24)) == ("bucket", 2048, 2048)
 
 
 # ---------------------------------------------------------------------------
