@@ -617,15 +617,17 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             a = transposed(a, transa)
         if transb != 'N':
             b = transposed(b, transb)
+        from jax.experimental.layout import Layout, with_layout_constraint
+        _lay3 = Layout(major_to_minor=(0, 1, 2))
         if a_spin > 0 or b_spin > 0:
             # Pin 4-D spin-centroid A/B row-major so XLA slices each width-wide
             # panel directly instead of hoisting a full-band transpose out of
             # the panel scan (+F/P per rank on face-layout Sigma).
-            from jax.experimental.layout import Layout, with_layout_constraint
+            _lay4 = Layout(major_to_minor=(0, 1, 2, 3))
             if a_spin > 0:
-                a = with_layout_constraint(a, Layout(major_to_minor=(0, 1, 2, 3)))
+                a = with_layout_constraint(a, _lay4)
             if b_spin > 0:
-                b = with_layout_constraint(b, Layout(major_to_minor=(0, 1, 2, 3)))
+                b = with_layout_constraint(b, _lay4)
 
         def gather(j):
             off = first(j)
@@ -655,6 +657,12 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
                 # Merge (ns, nu_loc) -> (nu_loc * ns) centroid-major on the small panel only.
                 right = (jnp.swapaxes(right, 2, 3).reshape(q, width, -1)
                          if b_spin > 1 else right.reshape(q, width, -1))
+            # Pin the width-wide panel slices row-major right before all_gather
+            # so XLA converts only the O(m*width) panel instead of propagating
+            # all_gather's gather-axis-major layout backward through dynamic_slice
+            # and hoisting full-matrix {1,0,2}/{2,0,1} copies out of the scan.
+            left = with_layout_constraint(left, _lay3)
+            right = with_layout_constraint(right, _lay3)
             return (lax.all_gather(left, 'y', axis=2, tiled=True),
                     lax.all_gather(right, 'x', axis=1, tiled=True))
 

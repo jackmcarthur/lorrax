@@ -1418,6 +1418,23 @@ def _unitary_inversion(plan):
     return rows[0] if rows else None
 
 
+def _unitary_identity(plan):
+    """The plan's spatial identity row (+I, identity centroid map, zero wrap), or ``None``."""
+    ops = np.asarray(plan.spatial_ops)
+    perm = np.asarray(plan.sym_perm)
+    wraps = np.asarray(plan.L_table)
+    permitted = set() if plan.sym is None else set(np.asarray(plan.sym.active_symmetry_rows).tolist())
+    eye = np.eye(3, dtype=ops.dtype)
+    ident_perm = np.arange(perm.shape[1], dtype=perm.dtype)
+    for r in range(int(plan.n_sym_spatial)):
+        if (r in permitted
+                and np.array_equal(ops[r], eye)
+                and np.array_equal(perm[r], ident_perm)
+                and not np.any(wraps[r])):
+            return r
+    return None
+
+
 @lru_cache(maxsize=8)
 def _photon_rows_order(families, mesh_xy, to_packed):
     """Cross ``[q, N, N]`` rows between canonical and packed photon orders."""
@@ -1520,20 +1537,34 @@ def _minus_q_mirror_photon(families, meta, mesh_xy):
 
 
 def _minus_q_mirror(plan, sym, meta, mesh_xy):
-    """``chi_{-q}`` rows from ``chi_q`` rows by a unitary inversion, or ``None``."""
+    """``chi_{-q}`` rows from ``chi_q`` rows by a unitary inversion, or ``None``.
+
+    Self-negative parents (``q ≡ -q mod G``, including ``q = 0`` and TRIM points)
+    already satisfy ``chi_{-q} ≡ chi_q`` identically and take the unitary identity
+    row instead of spatial inversion ``U_{-I}``, matching the unmirrored path
+    bit-for-bit without injecting finite-ISDF inversion residuals.
+    """
     from symmetry_maps import bgw_integer_q_to_fractional, unfold_isdf_operator
     n_spatial = int(plan.n_sym_spatial)
     inversion = _unitary_inversion(plan)
     if inversion is None:
         return None
+    identity = _unitary_identity(plan)
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
-    q_frac = np.asarray(bgw_integer_q_to_fractional(sym.q_irr_kgrid_int, kgrid))
+    q_int = np.asarray(sym.q_irr_kgrid_int, dtype=np.int64)
+    q_frac = np.asarray(bgw_integer_q_to_fractional(q_int, kgrid))
+    kgrid_arr = np.asarray(kgrid, dtype=np.int64)
+    self_neg = np.all((2 * q_int) % kgrid_arr == 0, axis=1)
 
     def mirror(fields, q0, q1):
         n = int(q1) - int(q0)
+        if identity is not None:
+            sym_idx = np.where(self_neg[q0:q1], identity, inversion).astype(np.int32)
+        else:
+            sym_idx = np.full(n, inversion, dtype=np.int32)
         return tuple(unfold_isdf_operator(
             rows, irr_idx=np.arange(n, dtype=np.int32),
-            sym_idx=np.full(n, inversion, dtype=np.int32),
+            sym_idx=sym_idx,
             sym_perm=plan.sym_perm, L_table=plan.L_table, q_irr_frac=q_frac[q0:q1],
             mesh_xy=mesh_xy, n_sym_spatial=n_spatial,
             axis_local_sym_perm=plan.centroid_local_perm) for rows in fields)

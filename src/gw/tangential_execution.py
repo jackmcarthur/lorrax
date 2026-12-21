@@ -769,13 +769,18 @@ def face_reduction_bytes(mesh, width, *, rows, side, carrier, retain_span=False,
         hvv = max(1, r // 2)
         c = hvv if carrier is None else min(hvv, max(1, int(carrier)))
         two = 2 * c
-        # Sequential pure-GEMM stages of _stage_programs:
-        #   Stage 1 (paired_members): 6*hvv^2 + 2*n*hvv (+ 2*n*r inputs)
-        #   Stage 2 (keep_stage): 2*two^2 + 2*c^2 + hvv*c + n*two
+        # Sequential pure-GEMM stages of _stage_programs (measured on P=16 X64 HLO
+        # with slice-pinned SUMMA in _panel_matmul):
+        #   Stage 1 (paired_members): 4 half-block SUMMA products + ppermute adjoints
+        #     + 6 output blocks (~18.8*hvv^2 + 2*n*hvv + 3*n*r including pack_panels)
+        #     -> 2 * (10*hvv^2 + 2*n*hvv + 2*n*r) bounds stage1 peak + arg staging.
+        #   Stage 2 (keep_stage): parent_rows sub-batch copy (7*hvv^2 + 2*n*hvv)
+        #     + slice-pinned keep_stage temp (~4.4*hvv^2) + restricted outputs
+        #     -> 2 * (6*hvv^2 + n*hvv + 2*two^2 + 2*c^2 + hvv*c + n*two).
         #   Stage 3 (paired_stage): 2*two^2 + n*two
         #   Stage 4 (output_stage): n*r + n*two (+ r*span if retain_span)
-        s1 = 6 * hvv * hvv + 2 * n * hvv + 2 * n * r
-        s2 = 2 * two * two + 2 * c * c + hvv * c + n * two
+        s1 = 10 * hvv * hvv + 2 * n * hvv + 2 * n * r
+        s2 = 6 * hvv * hvv + n * hvv + 2 * two * two + 2 * c * c + hvv * c + n * two
         s3 = 2 * two * two + n * two
         s4 = n * r + n * two
         if retain_span:
