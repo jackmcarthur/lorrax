@@ -4,7 +4,7 @@ Pure-stdlib login-node AST gate (no JAX, no numpy, no ``src`` imports) runnable
 with plain ``python3 tools/lint/test_thread_collective_safety_lint.py``, under
 ``pytest tools/lint/``, and automatically discovered by ``tools/release_check.sh``.
 
-Enforces three structural invariants across ``src/`` and ``services/*/src/``:
+Enforces five structural invariants across ``src/`` and ``services/*/src/``:
 
 1. **Rule 3A — No JAX / NCCL / MPI / collective SlabIO inside thread worker targets**:
    scans ``threading.Thread(target=fn)``, ``*.submit(fn, ...)``, and ``*.map(fn, ...)``
@@ -17,6 +17,16 @@ Enforces three structural invariants across ``src/`` and ``services/*/src/``:
 3. **Rule 3C — Reusable staging buffer lease & pool teardown hygiene**:
    forbids ``_get_reusable_stage_buf`` (un-leased staging buffer) and
    ``weakref.finalize(..., wait=False)`` on executors.
+4. **Rule 3D — No ``dl_iterate_phdr`` or ``ctypes.CFUNCTYPE`` callbacks (AB-BA deadlock ban)**:
+   forbids ``dl_iterate_phdr`` and ``ctypes.{C,PY,WIN}FUNCTYPE`` anywhere in ``src/`` or
+   ``services/*/src/`` (0 budget). Calling Python bytecode inside ``dl_iterate_phdr()``
+   inverts glibc's ``_dl_load_write_lock`` and the Python GIL against any background
+   ``dlopen`` / ``import`` thread.
+5. **Rule 3E — No ``import`` statements inside ``threading.Thread`` worker targets**:
+   scans ``threading.Thread(target=fn)`` bodies (and 1-hop intra-module helpers) and
+   forbids ``import`` / ``from ... import`` statements off the main thread (CPython's
+   import machinery invokes ``dlopen`` while holding the GIL). Hoist imports onto the
+   main thread before ``Thread.start()``.
 """
 from __future__ import annotations
 
@@ -44,6 +54,17 @@ _RULE_3B_RATCHET: dict[str, int] = {
 
 #: Monotonic legacy ratchet for Rule 3C (0 across repo).
 _RULE_3C_RATCHET: dict[str, int] = {}
+
+#: Exact bidirectional legacy ratchet for Rule 3E (pre-existing Thread-target imports;
+#: actual == budget; ``src/ffi/fft.py`` and all new code are held strictly at 0).
+_RULE_3E_RATCHET: dict[str, int] = {
+    "src/bse/exciton_bands.py": 4,
+    "src/common/jax_compile_cache.py": 3,
+    "src/gw/_bank_quadrature.py": 2,
+    "src/runtime/xla_memory.py": 1,
+}
+
+_BANNED_CTYPES_CALLBACKS = frozenset({"CFUNCTYPE", "PYFUNCTYPE", "WINFUNCTYPE"})
 
 _BANNED_THREAD_CALLS = frozenset({
     "device_put",
@@ -308,6 +329,134 @@ def scan_stage_buf_and_finalizer_hygiene(
     return sorted(set(hits))
 
 
+def scan_dl_iterate_and_ctypes_callbacks(
+    source: str, relpath: str,
+) -> list[tuple[int, str]]:
+    """Rule 3D: ban ``dl_iterate_phdr`` and ``ctypes.{C,PY,WIN}FUNCTYPE`` callbacks."""
+    tree = ast.parse(source, filename=relpath)
+    hits: list[tuple[int, str]] = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Attribute):
+            if n.attr == "dl_iterate_phdr":
+                hits.append((n.lineno, ast.unparse(n)))
+            elif n.attr in _BANNED_CTYPES_CALLBACKS:
+                hits.append((n.lineno, ast.unparse(n)))
+        elif isinstance(n, ast.Name):
+            if n.id == "dl_iterate_phdr":
+                hits.append((n.lineno, "dl_iterate_phdr"))
+            elif n.id in _BANNED_CTYPES_CALLBACKS:
+                hits.append((n.lineno, n.id))
+        elif isinstance(n, ast.Call):
+            for arg in n.args:
+                if isinstance(arg, ast.Constant) and arg.value == "dl_iterate_phdr":
+                    hits.append((n.lineno, f"{_call_name(n)}(..., 'dl_iterate_phdr')"))
+            for kw in n.keywords:
+                if isinstance(kw.value, ast.Constant) and kw.value.value == "dl_iterate_phdr":
+                    hits.append((n.lineno, f"{_call_name(n)}(..., {kw.arg}='dl_iterate_phdr')"))
+    return sorted(set(hits))
+
+
+def _check_worker_imports_3e(
+    fn_node: ast.AST,
+    module_defs: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]],
+    visited: set[int] | None = None,
+    depth: int = 0,
+) -> list[tuple[int, str]]:
+    if visited is None:
+        visited = set()
+    if id(fn_node) in visited or depth > 1:
+        return []
+    visited.add(id(fn_node))
+    hits: list[tuple[int, str]] = []
+    for n in ast.walk(fn_node):
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            hits.append((n.lineno, ast.unparse(n)))
+        elif depth == 0 and isinstance(n, ast.Call):
+            cn = _call_name(n)
+            if cn in module_defs:
+                for sub_fn in module_defs[cn]:
+                    hits.extend(_check_worker_imports_3e(sub_fn, module_defs, visited, depth + 1))
+    return hits
+
+
+def scan_thread_worker_imports(
+    source: str, relpath: str,
+) -> list[tuple[int, str]]:
+    """Rule 3E: return ``[(lineno, detail)]`` for ``import`` statements inside ``Thread`` workers."""
+    tree = ast.parse(source, filename=relpath)
+    module_defs: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    all_defs: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            module_defs.setdefault(stmt.name, []).append(stmt)
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            all_defs.setdefault(n.name, []).append(n)
+
+    hits: list[tuple[int, str]] = []
+
+    def _visit(node: ast.AST, scope_stack: list[dict[str, ast.FunctionDef | ast.AsyncFunctionDef]]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            local_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    local_defs[sub.name] = sub
+            next_stack = [*scope_stack, local_defs]
+            for child in ast.iter_child_nodes(node):
+                _visit(child, next_stack)
+            return
+
+        if isinstance(node, ast.Call) and _call_name(node) == "Thread":
+            target_expr: ast.AST | None = None
+            for kw in node.keywords:
+                if kw.arg == "target":
+                    target_expr = kw.value
+                    break
+            if target_expr is None and len(node.args) >= 2:
+                target_expr = node.args[1]
+
+            resolved: list[tuple[str, ast.AST]] = []
+            if isinstance(target_expr, ast.Lambda):
+                resolved.append(("lambda", target_expr))
+            elif isinstance(target_expr, ast.Name):
+                name = target_expr.id
+                found_local = None
+                for env in reversed(scope_stack):
+                    if name in env:
+                        found_local = env[name]
+                        break
+                if found_local is not None:
+                    resolved.append((name, found_local))
+                elif name in module_defs:
+                    for defn in module_defs[name]:
+                        resolved.append((name, defn))
+                elif name in all_defs:
+                    for defn in all_defs[name]:
+                        resolved.append((name, defn))
+            elif isinstance(target_expr, ast.Attribute):
+                attr = target_expr.attr
+                found_method = None
+                for env in reversed(scope_stack):
+                    if attr in env:
+                        found_method = env[attr]
+                        break
+                if found_method is not None:
+                    resolved.append((attr, found_method))
+                elif attr in all_defs:
+                    for defn in all_defs[attr]:
+                        resolved.append((attr, defn))
+
+            for label, fn_node in resolved:
+                for ln, detail in _check_worker_imports_3e(fn_node, module_defs):
+                    hits.append((node.lineno, f"{label} -> L{ln} {detail}"))
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, scope_stack)
+
+    _visit(tree, [])
+    return sorted(set(hits))
+
+
 # ===========================================================================
 # Repository-wide AST hygiene tests
 # ===========================================================================
@@ -413,6 +562,79 @@ def test_no_unleased_stage_buf_or_nowait_executor_finalizer():
     )
 
 
+def test_no_dl_iterate_phdr_or_ctypes_callbacks():
+    """Rule 3D: zero dl_iterate_phdr or ctypes.{C,PY,WIN}FUNCTYPE callbacks in src/ and services/."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if "/bench/" in rel:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if not any(k in text for k in ("dl_iterate_phdr", "CFUNCTYPE", "PYFUNCTYPE", "WINFUNCTYPE")):
+            continue
+        hits = scan_dl_iterate_and_ctypes_callbacks(text, rel)
+        if hits:
+            detail = "; ".join(f"L{ln}: {msg}" for ln, msg in hits)
+            violations.append(f"{rel} ({len(hits)} site(s)): {detail}")
+
+    assert not violations, (
+        "GATE thread-collective-safety (Rule 3D dl_iterate_phdr / CFUNCTYPE AB-BA deadlock): "
+        "got disallowed dl_iterate_phdr or ctypes callback ["
+        + " | ".join(violations)
+        + "]; want zero Python callbacks invoked from C dynamic-loader locks; why "
+        "dl_iterate_phdr acquires glibc _dl_load_write_lock after ctypes drops the GIL and "
+        "re-acquires the GIL inside the CFUNCTYPE callback, causing a fatal AB-BA deadlock "
+        "against any background dlopen/import thread; fix use lock-free os.pread() ELF64 "
+        "program-header inspection (lxkit.native_provider._elf_phdr_soname)."
+    )
+
+
+def test_no_imports_in_thread_workers():
+    """Rule 3E: zero new import statements inside threading.Thread worker targets (exact ratchet)."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    actual_counts: dict[str, int] = {}
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if "/bench/" in rel:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "Thread(" not in text:
+            continue
+        hits = scan_thread_worker_imports(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
+        budget = _RULE_3E_RATCHET.get(rel, 0)
+        if len(hits) > budget:
+            detail = "; ".join(f"L{ln}: {msg}" for ln, msg in hits)
+            violations.append(f"{rel} ({len(hits)} site(s), budget {budget}): {detail}")
+
+    assert not violations, (
+        "GATE thread-collective-safety (Rule 3E off-thread imports): got disallowed import "
+        "statement inside threading.Thread worker target ["
+        + " | ".join(violations)
+        + "]; want all imports hoisted onto the main thread before Thread.start(); why "
+        "CPython's import machinery calls dlopen while holding the GIL (taking _dl_load_write_lock "
+        "under the GIL and risking lock inversions / import-lock contention); fix hoist the "
+        "import above threading.Thread(...).start()."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_RULE_3E_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE thread-collective-safety (Rule 3E exact ratchet): stale _RULE_3E_RATCHET "
+        "entries have slack [" + " | ".join(stale) + "]; shrink or delete entries to lock in."
+    )
+
+
 # ===========================================================================
 # Negative & positive control self-tests
 # ===========================================================================
@@ -478,6 +700,44 @@ def test_control_rule_3c_stage_buf_and_finalizer():
     )
     hits = scan_stage_buf_and_finalizer_hygiene(sample, "src/gw/example.py")
     assert [ln for ln, _ in hits] == [3, 4], hits
+
+
+def test_control_rule_3d_dl_iterate_and_cfunc():
+    sample = (
+        "import ctypes\n"
+        "def bad(libc):\n"
+        "    cb = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)\n"
+        "    libc.dl_iterate_phdr(cb(lambda p: 0), None)\n"
+        "    getattr(libc, 'dl_iterate_phdr')\n"
+        "def good(fd):\n"
+        "    return os.pread(fd, 64, 0)\n"
+    )
+    hits = scan_dl_iterate_and_ctypes_callbacks(sample, "services/lxkit/src/lxkit/example.py")
+    assert [ln for ln, _ in hits] == [3, 4, 5], hits
+
+
+def test_control_rule_3e_thread_worker_imports():
+    sample = (
+        "import threading\n"
+        "def _helper_bad():\n"
+        "    import shutil\n"
+        "    return shutil\n"
+        "def launcher_bad():\n"
+        "    def _w1():\n"
+        "        from foo import bar\n"
+        "        return bar\n"
+        "    def _w2():\n"
+        "        return _helper_bad()\n"
+        "    threading.Thread(target=_w1, daemon=True).start()\n"
+        "    threading.Thread(target=_w2, daemon=True).start()\n"
+        "def launcher_good():\n"
+        "    from foo import bar\n"
+        "    def _w():\n"
+        "        return bar()\n"
+        "    threading.Thread(target=_w, daemon=True).start()\n"
+    )
+    hits = scan_thread_worker_imports(sample, "src/ffi/example.py")
+    assert [ln for ln, _ in hits] == [11, 12], hits
 
 
 def _main() -> int:

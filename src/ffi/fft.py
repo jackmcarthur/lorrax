@@ -13,14 +13,24 @@ Contract: ``docs/architecture/kconv.md``.
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import functools
 import math
+import os
+import secrets
+import shutil
 import sys
 import threading
+from collections import deque
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Callable, NamedTuple
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 import jax
 import jax.numpy as jnp
@@ -363,8 +373,6 @@ def _nvrtc_stage_key(src: str, cinc: str) -> str:
 
 def _parallel_copy_tree(pool, roots: list, extra_files: list = ()) -> None:
     """Parallel BFS directory scan + raw-byte file copy (avoids slow per-file copystat RPCs on DVS/CFS)."""
-    import os
-    from collections import deque
     pending = deque(roots)
     files = list(extra_files)
 
@@ -397,12 +405,6 @@ def _parallel_copy_tree(pool, roots: list, extra_files: list = ()) -> None:
 
 
 def _copy_nvrtc_headers(src: str, cinc: str, base: str, lock_fd: int | None = None) -> None:
-    import concurrent.futures
-    import fcntl
-    import os
-    import secrets
-    import shutil
-
     def _atomic_install_dir(src_dir: str, dst_dir: str) -> None:
         stale_dir = None
         if os.path.exists(dst_dir):
@@ -1766,10 +1768,12 @@ def _prewarm_kv_client():
         return None
 
 
-def _drain_rtc_prewarm(platform: str | None = None) -> None:
+def _drain_rtc_prewarm(platform: str | None = None, *, _ffi_loader=None) -> None:
     """Drain this process's local C++ RTC prewarm pool (CUDA or ROCM; best-effort, non-fatal)."""
     try:
-        from ffi.common import ffi_loader
+        ffi_loader = _ffi_loader
+        if ffi_loader is None:
+            from ffi.common import ffi_loader
         if platform is None:
             for cand in ("CUDA", "ROCM"):
                 if ffi_loader.loaded_lib(cand) is not None:
@@ -1824,7 +1828,12 @@ def _register_prewarm_coordination(
         _PREWARM_PENDING[kv_key] = (leaders, rank)
     if rank in leaders:
         n_leaders = len(leaders)
-        drain = (lambda: _drain_rtc_prewarm(platform)) if drain_fn is None else drain_fn
+        from ffi.common import ffi_loader as _ffi_loader
+        from ffi.common.broadcast import _arrive
+        drain = (
+            (lambda: _drain_rtc_prewarm(platform, _ffi_loader=_ffi_loader))
+            if drain_fn is None else drain_fn
+        )
 
         def _notify_leader() -> None:
             try:
@@ -1833,7 +1842,6 @@ def _register_prewarm_coordination(
                 pass
             finally:
                 try:
-                    from ffi.common.broadcast import _arrive
                     _arrive(client, kv_key, n_leaders)
                 except Exception:  # noqa: BLE001
                     pass

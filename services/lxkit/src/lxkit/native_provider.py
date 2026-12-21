@@ -1627,135 +1627,150 @@ def _same_path(a: Path, b: Path) -> bool:
 _SONAME_CACHE: dict[str, str] = {}
 
 _PT_LOAD, _PT_DYNAMIC, _DT_STRTAB = 1, 2, 5
+_PHDR_MAX_ENTRIES = 256
+_PHDR_MAX_ENTSIZE = 1024
+_DYN_MAX_FILESZ = 4 * 1024 * 1024
 
 
-class _Elf64Phdr(ctypes.Structure):
-    _fields_ = [
-        ("p_type", ctypes.c_uint32),
-        ("p_flags", ctypes.c_uint32),
-        ("p_offset", ctypes.c_uint64),
-        ("p_vaddr", ctypes.c_uint64),
-        ("p_paddr", ctypes.c_uint64),
-        ("p_filesz", ctypes.c_uint64),
-        ("p_memsz", ctypes.c_uint64),
-        ("p_align", ctypes.c_uint64),
-    ]
+def _read_at(fh, size: int, offset: int) -> bytes:
+    """Read up to ``size`` bytes at ``offset`` from an unbuffered file object, retrying short reads."""
+    if size <= 0 or offset < 0 or offset >= (1 << 63) or offset > ((1 << 63) - 1) - size:
+        return b""
+    fh.seek(offset)
+    chunk = fh.read(size)
+    if len(chunk) == size or not chunk:
+        return chunk
+    parts = [chunk]
+    got = len(chunk)
+    while got < size:
+        more = fh.read(size - got)
+        if not more:
+            break
+        parts.append(more)
+        got += len(more)
+    return b"".join(parts)
 
 
-class _DlPhdrInfo(ctypes.Structure):
-    _fields_ = [
-        ("dlpi_addr", ctypes.c_uint64),
-        ("dlpi_name", ctypes.c_char_p),
-        ("dlpi_phdr", ctypes.POINTER(_Elf64Phdr)),
-        ("dlpi_phnum", ctypes.c_uint16),
-    ]
+def _elf_phdr_soname(path: Path) -> str | None:
+    """Read ``DT_SONAME`` (or ``path.name`` if absent) via lock-free unbuffered reads of ELF64 phdrs.
 
+    Reads only page 0 (``Elf64_Ehdr`` + ``Elf64_Phdr``), ``PT_DYNAMIC``, and the
+    ``DT_STRTAB`` SONAME entry — pages ``ld.so`` already faulted into the kernel page
+    cache when mapping the DSO — avoiding both EOF section-header page faults and the
+    glibc ``_dl_load_write_lock`` <-> Python GIL AB-BA deadlock inherent to running a
+    ``ctypes.CFUNCTYPE`` callback inside ``dl_iterate_phdr()``.
 
-class _Elf64Dyn(ctypes.Structure):
-    _fields_ = [("d_tag", ctypes.c_int64), ("d_val", ctypes.c_uint64)]
-
-
-_DL_ITERATE_CB = ctypes.CFUNCTYPE(
-    ctypes.c_int, ctypes.POINTER(_DlPhdrInfo), ctypes.c_size_t, ctypes.c_void_p)
-
-
-def _dl_sonames() -> dict[str, str]:
-    """Read ``realpath -> DT_SONAME`` (or basename) from live memory via ``dl_iterate_phdr``.
-
-    Zero filesystem opens, zero ``mmap``s, zero EOF page faults on shared filesystems.
-    Returns empty dict if unavailable (non-Linux or non-64-bit little-endian).
+    Returns:
+        - ``DT_SONAME`` string when the ELF64 ``PT_DYNAMIC`` table names one.
+        - ``path.name`` when ELF64 ``PT_DYNAMIC`` was parsed cleanly and has no ``DT_SONAME``
+          (e.g. Python ``.cpython-*.so`` extensions), preventing spurious EOF fallbacks.
+        - ``None`` when the file is not a valid ELF64 LE shared object with parseable
+          ``PT_LOAD``/``PT_DYNAMIC`` headers (caller may fall back to :func:`_elf_dynamic`).
     """
-    if (not sys.platform.startswith("linux")
-            or struct.calcsize("P") != 8 or sys.byteorder != "little"):
-        return {}
     try:
-        libc = ctypes.CDLL(None)
-        iterate = libc.dl_iterate_phdr
-        iterate.argtypes = [_DL_ITERATE_CB, ctypes.c_void_p]
-        iterate.restype = ctypes.c_int
-    except (AttributeError, OSError):
-        return {}
-    out: dict[str, str] = {}
-
-    def _cb(info_p, _size, _data) -> int:
-        try:
-            info = info_p.contents
-            raw = info.dlpi_name
-            if not raw:
-                path_str = os.path.realpath("/proc/self/exe")
-            else:
-                decoded = os.fsdecode(raw)
-                if "/" not in decoded and not os.path.exists(decoded):
-                    return 0
-                path_str = os.path.realpath(decoded)
-            base = int(info.dlpi_addr)
-            loads: list[tuple[int, int]] = []
-            dyn_phdr = None
-            for i in range(int(info.dlpi_phnum)):
-                ph = info.dlpi_phdr[i]
-                if ph.p_type == _PT_LOAD:
-                    lo = base + int(ph.p_vaddr)
-                    loads.append((lo, lo + int(ph.p_memsz)))
-                elif ph.p_type == _PT_DYNAMIC:
-                    dyn_phdr = ph
-            soname = None
-            if dyn_phdr is not None and dyn_phdr.p_memsz >= 16:
-                dyn_addr = base + int(dyn_phdr.p_vaddr)
-                n_dyn = int(dyn_phdr.p_memsz) // 16
-                dyn_arr = (_Elf64Dyn * n_dyn).from_address(dyn_addr)
-                strtab = None
-                soname_off = None
-                for d in dyn_arr:
-                    tag = d.d_tag
-                    if tag == 0:
-                        break
-                    if tag == _DT_STRTAB:
-                        strtab = int(d.d_val)
-                    elif tag == _DT_SONAME:
-                        soname_off = int(d.d_val)
-                if strtab is not None and soname_off is not None:
-                    # Handle both relocated (glibc) and unrelocated (RO .dynamic) DT_STRTAB.
-                    st_addr = (strtab if any(lo <= strtab < hi for lo, hi in loads)
-                               else (base + strtab if any(lo <= base + strtab < hi for lo, hi in loads)
-                                     else None))
-                    if st_addr is not None:
-                        target = st_addr + soname_off
-                        if any(lo <= target < hi for lo, hi in loads):
-                            val = ctypes.c_char_p(target).value
-                            if val is not None:
-                                soname = val.decode("utf-8", "replace") or None
-            out[path_str] = soname or os.path.basename(path_str)
-        except Exception:                                     # noqa: BLE001
-            pass
-        return 0
-
-    try:
-        iterate(_DL_ITERATE_CB(_cb), None)
-    except Exception:                                         # noqa: BLE001
-        return {}
-    return out
+        with open(path, "rb", buffering=0) as fh:
+            ehdr = _read_at(fh, 64, 0)
+            if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF" or ehdr[4] != 2 or ehdr[5] != 1:
+                return None
+            e_phoff, = struct.unpack_from("<Q", ehdr, 0x20)
+            e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 0x36)
+            if (e_phoff == 0 or e_phentsize < 56 or e_phentsize > _PHDR_MAX_ENTSIZE
+                    or not (0 < e_phnum <= _PHDR_MAX_ENTRIES)):
+                return None
+            ph_total = e_phentsize * e_phnum
+            ph_buf = _read_at(fh, ph_total, e_phoff)
+            if len(ph_buf) != ph_total:
+                return None
+            loads: list[tuple[int, int, int]] = []
+            dyn_seg: tuple[int, int] | None = None
+            for i in range(e_phnum):
+                p_type, p_offset, p_vaddr, p_filesz = struct.unpack_from(
+                    "<I4xQQ8xQ", ph_buf, i * e_phentsize)
+                if p_type == _PT_LOAD:
+                    if p_filesz > 0:
+                        loads.append((p_vaddr, p_filesz, p_offset))
+                elif p_type == _PT_DYNAMIC and dyn_seg is None:
+                    dyn_seg = (p_offset, p_filesz)
+            if dyn_seg is None:
+                return None
+            dyn_off, dyn_filesz = dyn_seg
+            if not (16 <= dyn_filesz <= _DYN_MAX_FILESZ):
+                return None
+            dyn_buf = _read_at(fh, dyn_filesz, dyn_off)
+            if len(dyn_buf) != dyn_filesz:
+                return None
+            strtab_vaddr: int | None = None
+            soname_off: int | None = None
+            for off in range(0, (dyn_filesz // 16) * 16, 16):
+                d_tag, d_val = struct.unpack_from("<qQ", dyn_buf, off)
+                if d_tag == 0:
+                    break
+                if d_tag == _DT_STRTAB:
+                    strtab_vaddr = d_val
+                elif d_tag == _DT_SONAME:
+                    soname_off = d_val
+            if soname_off is None:
+                # Valid ELF64 PT_DYNAMIC with no DT_SONAME (e.g. Python C extensions):
+                # resolve directly to basename without triggering an EOF _elf_dynamic read.
+                return path.name
+            if strtab_vaddr is None:
+                return None
+            target_off: int | None = None
+            seg_file_end = 0
+            for p_vaddr, p_filesz, p_offset in loads:
+                if p_vaddr <= strtab_vaddr < p_vaddr + p_filesz:
+                    cand_off = p_offset + (strtab_vaddr - p_vaddr) + soname_off
+                    if p_offset <= cand_off < p_offset + p_filesz:
+                        target_off = cand_off
+                        seg_file_end = p_offset + p_filesz
+                    break
+            if target_off is None:
+                return None
+            max_avail = seg_file_end - target_off
+            raw = _read_at(fh, min(512, max_avail), target_off)
+            nul = raw.find(b"\0")
+            if nul < 0 and max_avail > len(raw):
+                raw = _read_at(fh, min(4096, max_avail), target_off)
+                nul = raw.find(b"\0")
+            if nul < 0:
+                return None
+            soname = raw[:nul].decode("utf-8", "replace")
+            return soname or path.name
+    except (OSError, OverflowError, ValueError, struct.error):
+        return None
 
 
 def _mapped_sonames(mapped: set[Path] | None = None) -> dict[Path, str]:
     """realpath -> DT_SONAME (file name when it has none) of every mapped object."""
     paths = _mapped_paths() if mapped is None else mapped
     with _STATE_LOCK:
-        missing = [p for p in paths if str(p) not in _SONAME_CACHE]
-        if missing:
-            dl_map = _dl_sonames()
-            for path in missing:
-                key = str(path)
-                name = dl_map.get(key)
-                if name is None:
-                    if _is_dso_map_path(key):
-                        try:
-                            name = (_elf_dynamic(path).get(_DT_SONAME) or [path.name])[0]
-                        except (OSError, ValueError, struct.error, IndexError):
-                            name = path.name
-                    else:
-                        name = path.name
-                _SONAME_CACHE[key] = name
-        return {path: _SONAME_CACHE[str(path)] for path in paths}
+        out: dict[Path, str] = {}
+        missing: list[Path] = []
+        for path in paths:
+            hit = _SONAME_CACHE.get(str(path))
+            if hit is not None:
+                out[path] = hit
+            else:
+                missing.append(path)
+    if not missing:
+        return out
+    resolved: dict[str, str] = {}
+    for path in missing:
+        key = str(path)
+        if _is_dso_map_path(key):
+            name = _elf_phdr_soname(path)
+            if name is None:
+                try:
+                    name = (_elf_dynamic(path).get(_DT_SONAME) or [path.name])[0]
+                except (OSError, ValueError, struct.error, IndexError):
+                    name = path.name
+        else:
+            name = path.name
+        resolved[key] = name
+        out[path] = name
+    with _STATE_LOCK:
+        _SONAME_CACHE.update(resolved)
+    return out
 
 
 def check_closure_mapping(records: Sequence[ClosureRecord],
@@ -2095,7 +2110,10 @@ def check_launch_libraries(names: Sequence[str], ld_library_path: str, *,
         if hit is None:
             continue                  # runtime.network_env refuses an absent name
         real = hit.resolve()
-        family = library_family((_elf_dynamic(real).get(_DT_SONAME) or [real.name])[0])
+        soname = _elf_phdr_soname(real)
+        if soname is None:
+            soname = (_elf_dynamic(real).get(_DT_SONAME) or [real.name])[0]
+        family = library_family(soname)
         want = recorded.get(family)
         if want is None or _same_file(real, Path(want)):
             continue
