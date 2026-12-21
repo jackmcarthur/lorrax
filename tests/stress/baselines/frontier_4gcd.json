@@ -1,0 +1,53 @@
+{
+  "benchmarks": {
+    "gpu_0_lazy_cusolvermp_tight_budget_factor": {
+      "compiles": 0,
+      "description": "Tight-budget 4.5 GB _factor_c_q_face (nq=16, n=1024) resident/host/disk on MI250X 4-GCD (Frontier 6208037 RSS ~32 MiB)",
+      "hbm_peak_mib": 128.0,
+      "warm_ms": 400.0
+    },
+    "gpu_1_distrib_la_local_batch_and_cusolvermp": {
+      "compiles": 0,
+      "description": "local-batch eigh/solve_lu (incl nb=5 zero-padded cut=1e-6) + ELPA distributed eigh n=2048/2064 & solve_lu n=2048 on MI250X 4-GCD",
+      "hbm_peak_mib": 256.0,
+      "warm_ms": 320.0
+    },
+    "gpu_3_kconv_and_sigma_subtile_throughput": {
+      "compiles": 0,
+      "description": "ROCm kdft kconv modes 0/1 (4x4x4 ns=2) + _sigma_subtile_kernel parity & throughput on MI250X 4-GCD",
+      "hbm_peak_mib": 16.0,
+      "warm_ms": 3.0
+    },
+    "gpu_4_slabio_phdf5_contig_suspend_resume": {
+      "compiles": 0,
+      "description": "P=4 MPI PHDF5 _finalize_model suspend/resume + async_contig + read_multi 20 panels on Frontier 4-GCD (job 6208037 ~13 ms)",
+      "hbm_peak_mib": 3.0,
+      "warm_ms": 13.0
+    },
+    "gpu_5_multitier_qspill_dyson_stationarity": {
+      "compiles": 0,
+      "description": "10-round dyson_sym_sweep_1q (nq=16, n=1024) across Device / QHostSpill / QDiskSpill on Frontier 4-GCD (job 6208037 ~110 ms)",
+      "hbm_peak_mib": 640.0,
+      "warm_ms": 110.0
+    }
+  },
+  "calibrated": false,
+  "git_sha": "161c70d84",
+  "platform": "frontier_4gcd",
+  "schema_version": 1,
+  "status": "provisional_w40_frontier_4gcd",
+  "tolerances": {
+    "extra_compiles_max": 0,
+    "hbm_leak_mib_max": 16.0,
+    "hbm_peak_ratio_max": 1.15,
+    "rss_leak_mib_max": 64.0,
+    "wall_ms_ratio_max": 1.25
+  },
+  "updated_utc": "2026-12-20T22:55:00Z",
+  "warn_tolerances": {
+    "hbm_leak_mib_warn": 4.0,
+    "hbm_peak_ratio_warn": 1.08,
+    "rss_leak_mib_warn": 32.0,
+    "wall_ms_ratio_warn": 1.15
+  }
+}

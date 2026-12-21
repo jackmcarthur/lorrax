@@ -46,16 +46,21 @@ plus hipRTC `lorrax_lg_project` and `lorrax_fourier_plan_rocm`.
   q_static is None and not stacked`, with Mode 1 slicing runtime `q_rows` via
   `jnp.take`) and stays on XLA otherwise.
 - **Mode 7 (`kbox_unfold`):** unfused `lorrax_kdft_kconv_klead_unfold` routes ROCm
-  via `rocm_kbox_target(..., "kconv_klead_unfold", ns)` / `kdft_kbox_refusal` on
-  **single arm (`arm 0`) only** (split arms are not ported to ROCm); fused `W_wedge`
-  (`KDftKconvKleadUnfoldWParentFfi` / `KDFT_KCONV_KLEAD_UNFOLD_WPARENT_TARGET`) is
-  wired via `rocm_kbox_wparent_target(mesh, kg, ns, 1, 1)` when `block is None`
-  (gated by `kdft_kbox_wparent_refusal` on `(G+W)` single-arm LDS residency), falling
-  back to XLA `W_prep` + `lorrax_kdft_kconv_klead_unfold` or XLA unfold + `kdft` Mode 2.
+  via `rocm_kbox_target(..., "kconv_klead_unfold", ns)` / `kdft_kbox_refusal` across
+  `single`, `col`, and `split` arms (accounting for `prune_static` and
+  `kdft_kbox_m7_scratch_bytes` capped at 1 GiB, unblocking `12³ ns=2` and
+  `20³ ns=1,2`); fused `W_wedge` (`KDftKconvKleadUnfoldWParentFfi` /
+  `KDFT_KCONV_KLEAD_UNFOLD_WPARENT_TARGET`) is advertised via platform-neutral
+  `ffi.fft.has_fused_w_parent(mesh, kg, ns)` -> `rocm_kbox_wparent_target(mesh, kg, ns, 1, 1)`
+  when `block is None` (across `single`, `col`, and 3-pass palindrome `split`
+  arms via `kdft_kbox_wparent_refusal` and `kdft_kbox_wparent_scratch_bytes`,
+  with multi-branch `B > 1` sharing `W` once across branches), falling back to
+  XLA `W_prep` + `lorrax_kdft_kconv_klead_unfold` or XLA unfold + `kdft` Mode 2.
 - **Mode 8 (four-current $\Sigma$):** wired via `rocm_kbox_wparent_target(mesh, kg, ns, na, nb)`
   (`KDFT_KCONV_KLEAD_UNFOLD_WPARENT_TARGET`) for `na > 1`, `nb > 1`, or identity scalar
-  vertices, falling back to XLA unfold + `kdft` Mode 3 above `(G+W)` single-arm LDS
-  residency or on non-identity scalar vertices.
+  vertices across `single` and 3-pass Lorentz `split` arms, falling back to XLA
+  unfold + `kdft` Mode 3 above split-arm LDS residency or on non-identity scalar
+  vertices.
 - **Modes 9 & 11 (`kbox_rspace`):** `kfft_klead_unfold`, `kconv_chi_unfold`, and
   `kconv_chi_vertex` run `single`/`split`/`split3` (prebuilt via
   `lrx_kbox_rspace_prebuild_rocm`; Mode 11 2-D cap `24`, native `float64` `acc` flag).
@@ -100,6 +105,45 @@ Do **not** "clean up" the protective ROCm workarounds below — each fences a li
   kernels + reflected `rocsolver_batched_eigh` (distributed CGS2 uses `ordered_psum`;
   `native_collectives=True` refuses with `GATE subspace_native_collectives`).
 
+## Frontier Portability & JAX 0.9.1 Rules {#portability}
+
+Enforced statically by `tools/lint/test_cluster_portability_lint.py` (Rules P-1–P-6)
+and at runtime by `lxkit.LEGS` / `runtime.jax_support`:
+
+- **Never set `JAX_PLATFORMS=rocm` alone:** hiding the `cpu` device breaks
+  `jax.debug.callback` and host-staged diagnostics. Export `JAX_PLATFORMS=rocm,cpu`
+  (or leave unset for `runtime` auto-selection) and route host callbacks and JAX
+  private-cache introspection through `runtime.jax_support.{jit_debug_callback,probe_lru_cache_internals,probe_cache_write_signature}`
+  so JAX 0.9.1 (ROCm) and JAX 0.12 (CUDA/CPU) stay compatible.
+- **Never invert permutations with `jnp.argsort(order)` (Rule P-1):** chained or
+  nested `jnp.argsort` triggers an upstream JAX 0.9.1 XLA ROCm
+  `permutation_sort_simplifier` `s32[] vs s64[]` HLO verification crash. Invert
+  in $O(n)$ with `.at[b_idx, order_i32].set(...)` scatter (zero violations allowed).
+- **Multi-node Frontier launch & storage contract (Rules P-4, P-5, P-6):**
+  - `config/frontier/rocm_env.sh` places `libhsa-runtime64.so` in shared
+    `${LORRAX_ROCR_SHIM_DIR:-$HOME/.cache/lorrax/rocr-hmem}/<id>` (falling back
+    to `/tmp` only when unwritable, with per-node materialization in
+    `runtime.network_env`) so sourcing once before `srun` works at `-N >= 2`.
+  - Ephemeral rank-local spills prefer node-local NVMe (`$BBPATH`, `/mnt/bb/$USER`,
+    `$SLURM_TMPDIR` via `common.gpu_utils.node_local_nvme_dir()`) ahead of generic
+    `$SCRATCH` / `$MEMBERWORK/$SLURM_JOB_ACCOUNT` (never bare `PSCRATCH`).
+  - Query local rank count via `common.gpu_utils.local_ranks_per_node()`, which
+    falls back from `SLURM_NTASKS_PER_NODE` to `SLURM_TASKS_PER_NODE` (omitted by
+    multi-node Frontier `srun -N 2 -n 16`).
+  - Launch with Cray MPICH native PMI (`--mpi=cray_shasta`, never `pmi2`/`pmix`)
+    on **square 2D meshes** only: `P=4` half-node (`2×2`) or `P=16` 2-node (`4×4`);
+    **NEVER `P=8`** (non-square `2×4` breaks square-mesh dense LA and ELPA contracts).
+- **`rocprofv3` `P=1`-only rule:** `rocprofv3 --kernel-trace` deadlocks RCCL at
+  `P > 1` (`LEGS["ROCM"].profiler = ("rocprofv3", "librocprofiler-sdk-tool", 1)`,
+  refused by `runtime.check_profiler_ranks`). Collect kernel traces on `P=1`
+  (`tools/frontier_profile_suite.py --mode micro`) and multi-rank wall/roofline
+  timings without `rocprofv3` at `P=4` / `P=16`.
+- **Capability-based routing (Rules P-2, P-3):** branch on `lxkit.LEGS[platform]`
+  (`PlatformLeg`: `distributed_context`, `has_distributed_cholesky`,
+  `eigh_workspace_external`, `build_script`), `ffi.fft.has_fused_w_parent(mesh, kgrid, ns)`,
+  and `ffi.fft.RTC_IMAGE_EXTS` (`(".cubin", ".hsaco")`) instead of raw
+  `== "CUDA"`, `== "mathdx"`, hardcoded `build_ffi_cuda.sh`, or `.endswith(".cubin")`.
+
 ## ROCm Gate Tests {#gates}
 
 | Kernel family | Verification gate(s) |
@@ -109,3 +153,4 @@ Do **not** "clean up" the protective ROCm workarounds below — each fences a li
 | `lorrax_lg_project` & `fourier_plan_rocm` | `tests/subsys/test_subsys_gw_sigma.py`, `tests/gates/test_fourier_plan_xla_gate.py` |
 | `rocsolver` batched `eigh` & $>2^{31}$ B LU | `tests/gates/test_rocsolver_eigh_gate.py`, `tests/gates/test_rocsolver_lu_gate.py` |
 | ELPA `eigh`, `active_devsize`, PHDF5 SlabIO | `tests/gates/test_distrib_la_elpa_gate.py`, `tests/subsys/test_subsys_distrib_la.py`, `tests/gates/test_subspace_native_gate.py`, `tests/subsys/test_subsys_io_phdf5_slab.py` |
+| Cross-cluster portability & hipRTC wiring | `tools/lint/test_cluster_portability_lint.py`, `tests/unit/test_unit_w40_{frontier_portability,rocm_kconv_and_hiprtc}.py`, `tools/frontier_profile_suite.py` |

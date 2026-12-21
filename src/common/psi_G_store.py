@@ -476,8 +476,69 @@ class PsiGStore:
         out[:, : b_hi - b_lo, :, :] = tile[:, b_lo:b_hi, :, :]
         return out
 
+    def _stage_band_chunk_direct(self, bc_idx: int):
+        """Stage band chunk ``bc_idx`` onto local devices via direct H2D (zero ``io_callback``)."""
+        from common.collectives import put_local_device_shards
+
+        nk, _bpd, ns, ngkmax = self.local_band_chunk_shape
+        global_shape = (nk, int(self.band_chunk_carrier), ns, ngkmax)
+        sharding = NamedSharding(self.mesh, band_sphere_spec())
+        coords = _mesh_device_coords(self.mesh)
+        local_pairs = [
+            (dev, self.read_local_band_chunk(coords[id(dev)][0], coords[id(dev)][1], bc_idx))
+            for dev in self.mesh.local_devices
+        ]
+        return put_local_device_shards(global_shape, sharding, local_pairs)
+
+    def _rchunk_kernel_direct(self, n_r_carrier: int):
+        """One cached direct-H2D → band-sharded r-carrier executable (zero ``io_callback``)."""
+        key = ("direct_rchunk", int(n_r_carrier))
+        fn = self._rchunk_kernel_cache.get(key)
+        if fn is not None:
+            return fn
+
+        from common.wfn_transforms import to_rchunk_inner
+
+        fft_grid = tuple(int(s) for s in self.meta.fft_grid)
+        sphere_tx = self._sphere_tx
+        mesh = self.mesh
+        n_r_i = int(n_r_carrier)
+
+        @partial(
+            shard_map,
+            mesh=self.mesh,
+            in_specs=(band_sphere_spec(), P(None, None), P(None, None), P()),
+            out_specs=band_sphere_spec(),
+            check_vma=False,
+        )
+        def _local(psi_G_bc, g_index_dev, kvecs_frac_dev, r_start):
+            return to_rchunk_inner(
+                psi_G_bc, g_index_dev, fft_grid,
+                r_start, n_r_i, norm="ortho",
+                kvecs_frac=kvecs_frac_dev,
+                sphere_tx=sphere_tx, mesh=mesh)
+
+        rep = NamedSharding(self.mesh, P())
+        layout = NamedSharding(self.mesh, band_sphere_spec())
+        fn = jax.jit(
+            _local,
+            in_shardings=(
+                layout,
+                NamedSharding(self.mesh, P(None, None)),
+                NamedSharding(self.mesh, P(None, None)), rep),
+            out_shardings=layout,
+        )
+        self._rchunk_kernel_cache[key] = fn
+        return fn
+
     def _rchunk_kernel(self, n_r_carrier: int):
         """One cached host-store → band-sharded r-carrier executable."""
+        from runtime.jax_support import has_local_cpu_device
+        if not has_local_cpu_device():
+            raise RuntimeError(
+                "GATE psi_g_store_io_callback: _rchunk_kernel requires a local CPU device "
+                "for io_callback; use iter_rchunk_bandwise() or include 'cpu' in JAX_PLATFORMS."
+            )
         n_r_carrier = int(n_r_carrier)
         fn = self._rchunk_kernel_cache.get(n_r_carrier)
         if fn is not None:
@@ -566,13 +627,25 @@ class PsiGStore:
             product_r_spec=product_r_spec,
         )
         from common.collectives import device_put_process_local_cached
+        from runtime.jax_support import jit_debug_callback_safe
         rep = NamedSharding(self.mesh, P())
-        kernel = self._rchunk_kernel(r_axis.carrier)
         r_start_dev = device_put_process_local_cached(np.int32(r_start), rep)
+        use_io_cb = jit_debug_callback_safe()
+        kernel = self._rchunk_kernel(r_axis.carrier) if use_io_cb else self._rchunk_kernel_direct(r_axis.carrier)
         for bc_idx, bc_range in enumerate(self.band_chunk_ranges):
-            psi_band_r = kernel(
-                self.g_index, self.kvecs_frac, r_start_dev,
-                device_put_process_local_cached(np.int32(bc_idx), rep))
+            if use_io_cb:
+                psi_band_r = kernel(
+                    self.g_index, self.kvecs_frac, r_start_dev,
+                    device_put_process_local_cached(np.int32(bc_idx), rep))
+            else:
+                psi_G_bc = self._stage_band_chunk_direct(bc_idx)
+                psi_band_r = None
+                try:
+                    psi_band_r = kernel(
+                        psi_G_bc, self.g_index, self.kvecs_frac, r_start_dev)
+                finally:
+                    if psi_band_r is not psi_G_bc and not psi_G_bc.is_deleted():
+                        psi_G_bc.delete()
             psi_product_r = finish_r_carrier(psi_band_r)
             yield tuple(int(v) for v in bc_range), psi_product_r
 
@@ -726,11 +799,60 @@ class PsiGStore:
         self._rchunk_kernel_cache[key] = fn
         return fn
 
+    def _bandchunk_fullr_kernel_direct(self, k_tile: int):
+        """One cached direct-H2D → band-sharded full-grid ψ(r) (zero ``io_callback``)."""
+        kt = int(k_tile)
+        key = ("direct_bandchunk", kt)
+        fn = self._rchunk_kernel_cache.get(key)
+        if fn is not None:
+            return fn
+        from common.wfn_transforms import to_rchunk_inner
+        nk, bpd, ns, _ngkmax = self.local_band_chunk_shape
+        if kt <= 0 or nk % kt:
+            raise ValueError(
+                f"_bandchunk_fullr_kernel_direct: k_tile={kt} must divide nk={nk}")
+        fft_grid = tuple(int(s) for s in self.meta.fft_grid)
+        n_rtot = int(self.meta.n_rtot)
+        sphere_tx = self._sphere_tx
+        mesh = self.mesh
+
+        @partial(
+            shard_map, mesh=self.mesh,
+            in_specs=(band_sphere_spec(), P(None, None), P(None, None)),
+            out_specs=band_sphere_spec(), check_vma=False)
+        def _local(psi_G, g_index, kvecs_frac):
+            def _tile(args):
+                psi_t, g_t, kv_t = args
+                return to_rchunk_inner(
+                    psi_t, g_t, fft_grid, 0, n_rtot, norm="ortho",
+                    kvecs_frac=kv_t, sphere_tx=sphere_tx, mesh=mesh)
+            split = lambda a: a.reshape(nk // kt, kt, *a.shape[1:])
+            out = jax.lax.map(
+                _tile, (split(psi_G), split(g_index), split(kvecs_frac)))
+            return out.reshape(nk, bpd, ns, n_rtot)
+
+        layout = NamedSharding(self.mesh, band_sphere_spec())
+        fn = jax.jit(
+            _local,
+            in_shardings=(
+                layout,
+                NamedSharding(self.mesh, P(None, None)),
+                NamedSharding(self.mesh, P(None, None))),
+            out_shardings=layout)
+        self._rchunk_kernel_cache[key] = fn
+        return fn
+
     def _bandchunk_fullr_kernel(self, k_tile: int):
         """One band chunk's host tile → band-sharded full-grid ψ(r).
 
         ``k_tile`` k rows share one FFT box; it must divide ``nk``.
         """
+        from runtime.jax_support import has_local_cpu_device
+        if not has_local_cpu_device():
+            raise RuntimeError(
+                "GATE psi_g_store_io_callback: _bandchunk_fullr_kernel requires a local CPU "
+                "device for io_callback; use iter_bandchunks_rchunks() or include 'cpu' in JAX_PLATFORMS."
+            )
         key = ("bandchunk", int(k_tile))
         fn = self._rchunk_kernel_cache.get(key)
         if fn is not None:
@@ -849,11 +971,22 @@ class PsiGStore:
             raise RuntimeError(
                 "PsiGStore.iter_bandchunks_rchunks: store is closed")
         from common.collectives import device_put_process_local_cached
+        from runtime.jax_support import jit_debug_callback_safe
         rep = NamedSharding(self.mesh, P())
-        kernel = self._bandchunk_fullr_kernel(int(k_tile))
+        use_io_cb = jit_debug_callback_safe()
+        kernel = self._bandchunk_fullr_kernel(int(k_tile)) if use_io_cb else self._bandchunk_fullr_kernel_direct(int(k_tile))
         for bc_idx, bc_range in enumerate(self.band_chunk_ranges):
-            psi_full = kernel(self.g_index, self.kvecs_frac,
-                              device_put_process_local_cached(np.int32(bc_idx), rep))
+            if use_io_cb:
+                psi_full = kernel(self.g_index, self.kvecs_frac,
+                                  device_put_process_local_cached(np.int32(bc_idx), rep))
+            else:
+                psi_G_bc = self._stage_band_chunk_direct(bc_idx)
+                psi_full = None
+                try:
+                    psi_full = kernel(psi_G_bc, self.g_index, self.kvecs_frac)
+                finally:
+                    if psi_full is not psi_G_bc and not psi_G_bc.is_deleted():
+                        psi_G_bc.delete()
             for r_idx, slab in self._iter_fullr_rchunks(
                     psi_full, r_chunk_ranges, product_r_spec):
                 yield tuple(int(v) for v in bc_range), r_idx, slab

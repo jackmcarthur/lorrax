@@ -41,8 +41,11 @@ __all__ = [
     "KDFT_KCONV_KLEAD_TARGET", "KDFT_KFFT_KLEAD_TARGET", "kdft_refusal", "rocm_klead_target",
     "KDFT_KCONV_KMINOR_TARGET", "KDFT_KFFT_KMINOR_TARGET", "kdft_kminor_refusal",
     "kminor_workspace_bytes",
-    "kconv_backend", "require_kconv", "has_valid_kconv_ready_stamp", "wait_nvrtc_headers_cufftdx",
-    "mathdx_root", "cubin_cache_dir", "conv_kpair_scale",
+    "kconv_backend", "require_kconv", "has_valid_kconv_ready_stamp", "has_valid_kdft_ready_stamp",
+    "wait_nvrtc_headers_cufftdx",
+    "mathdx_root", "cubin_cache_dir", "RTC_IMAGE_EXTS", "conv_kpair_scale",
+    "kconv_plane_supports_in_kernel_qsel", "kconv_plane_supports_equal_windows",
+    "kdft_kbox_m7_scratch_bytes", "kdft_kbox_wparent_scratch_bytes", "has_fused_w_parent",
     "make_fused_conv_kpair", "make_fused_conv_kparent", "make_fused_conv_kplane",
     "KCONV_PLANE_TARGET",
     "KConvStored", "make_kconv_klead", "make_kconv_klead_unfold", "KCONV_KLEAD_UNFOLD_TARGET",
@@ -62,6 +65,9 @@ __all__ = [
     "prewarm_gw_kgrid", "prewarm_bse_kgrid", "prewarm_plane_fft", "prewarm_fourier_pair",
     "prewarm_active_gemm", "prewarm_lg_project",
 ]
+
+#: Persistent RTC image file extensions across device legs (CUDA cubin, ROCm HSACO).
+RTC_IMAGE_EXTS: tuple[str, ...] = (".cubin", ".hsaco")
 
 #: NVIDIA mathdx targets (CUDA leg, ``cpp/cufft/kconv_{mathdx,outer}_cuda_ffi.cc``).
 KCONV_PAIR_TARGET = "lorrax_mathdx_kconv_pair"
@@ -277,12 +283,21 @@ _NVRTC_STAGE: list = []
 def _is_node_local_path(p: str) -> bool:
     import os
     rp = os.path.realpath(p)
-    return (
+    if (
         rp == "/tmp" or rp.startswith("/tmp/")
         or rp == "/dev/shm" or rp.startswith("/dev/shm/")
         or rp == "/local/scratch" or rp.startswith("/local/scratch/")
         or rp == "/lscratch" or rp.startswith("/lscratch/")
-    )
+        or rp == "/mnt/bb" or rp.startswith("/mnt/bb/")
+    ):
+        return True
+    for env_key in ("BBPATH", "SLURM_TMPDIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            er = os.path.realpath(raw).rstrip("/")
+            if er and (rp == er or rp.startswith(er + "/")):
+                return True
+    return False
 
 
 def stage_nvrtc_headers() -> str:
@@ -558,8 +573,12 @@ _MATHDX_DOWN: list = []
 #: True when startup deferred the cold-cache mathdx toolchain probe until the first kconv plan compile.
 _MATHDX_PROBE_DEFERRED: list[bool] = [False]
 _MATHDX_PROBE_LOCK = threading.RLock()
+#: True when startup deferred the cold-cache ROCM kdft probe until the first ROCM kconv plan build.
+_KDFT_PROBE_DEFERRED: list[bool] = [False]
+_KDFT_PROBE_LOCK = threading.RLock()
 #: Monotonic sequence counters for dedicated kconv startup/probe KV keys.
 _MATHDX_DEFER_SEQ: list[int] = [0]
+_KDFT_DEFER_SEQ: list[int] = [0]
 _KCONV_DEMOTE_SEQ: list[int] = [0]
 _KDFT_PROBE_SEQ: list[int] = [0]
 _OUTER_DECODE_PREP_SEQ: list[int] = [0]
@@ -703,22 +722,80 @@ def _kbox_single_arm(kgrid, group: int, operands: int, lds: int) -> tuple[int, i
     return (tr if tr * per_col <= lds else 0), per_col
 
 
+def _align16(n: int) -> int:
+    return ((int(n) + 15) // 16) * 16
+
+
+def _kdft_kbox_m7_plan(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> tuple[str | None, bool, bool, bool, int, int]:
+    """Mirror of ``kbox_unfold_ffi.cc::plan_m7``: ``(arm, single_fits, col_fits, split_fits, split_tile, pr_bytes)``."""
+    import os
+    nx, ny, nz = (int(v) for v in kgrid)
+    ss = int(ns) * int(ns)
+    lds_i = int(lds)
+    tr, per_col = _kbox_single_arm((nx, ny, nz), ss, 1, lds_i)
+    prune_static = _align16(2 * ny * nz) + _align16(2 * nz) + 32
+    single_fits = bool(tr) and (tr * ss >= 2) and (tr * per_col + prune_static <= lds_i)
+
+    pr_bytes = (((ny * (nz | 1)) | 1) * 16)
+    fwd_static = _align16(nz) + 16
+    split_avail = lds_i - fwd_static
+    split_tile = max(1, split_avail // pr_bytes // ss) * ss
+    split_fits = (split_tile * pr_bytes) <= split_avail
+    col_bytes = (((nx * ny * (nz | 1)) | 1) * 16)
+    col_fits = split_fits and (col_bytes + prune_static <= lds_i)
+
+    raw_force = os.environ.get("LORRAX_KDFT_KBOX_ARM", "")
+    force = 1 if raw_force == "single" else (2 if raw_force == "split" else (3 if raw_force == "col" else 0))
+    want_single = single_fits if force == 1 else (False if force >= 2 else single_fits)
+    if want_single:
+        arm: str | None = "single"
+    elif col_fits and force != 2:
+        arm = "col"
+    elif split_fits:
+        arm = "split"
+    else:
+        arm = None
+    return arm, single_fits, col_fits, split_fits, split_tile, pr_bytes
+
+
 def kdft_kbox_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
     """Why the ROCM k-box stage cannot serve mode 7 on ``kgrid`` at ``ns`` ("" when it can)."""
-    if max(int(v) for v in kgrid) > KDFT_KBOX_AXIS_MAX:
-        return (f"GATE kdft-axis: got k-grid {tuple(int(v) for v in kgrid)}; want every axis <= "
+    kg = tuple(int(v) for v in kgrid)
+    if max(kg) > KDFT_KBOX_AXIS_MAX:
+        return (f"GATE kdft-axis: got k-grid {kg}; want every axis <= "
                 f"{KDFT_KBOX_AXIS_MAX} (the k-box stage's direct-DFT line transform)")
-    why = kdft_refusal(kgrid)
+    why = kdft_refusal(kg)
     if why:
         return why
-    nx, ny, nz = (int(v) for v in kgrid)
-    group = int(ns) * int(ns)
-    tr, per_col = _kbox_single_arm(kgrid, group, 1, lds)
-    if tr and tr * group >= 2:
+    if int(ns) not in (1, 2, 4):
+        return f"GATE kdft-kbox-operands: got ns={ns}; want ns in (1, 2, 4)"
+    arm, _single_fits, _col_fits, _split_fits, split_tile, pr_bytes = _kdft_kbox_m7_plan(kg, ns, lds)
+    if arm is not None:
         return ""
-    return (f"GATE kdft-kbox-residency: got k-grid {(nx, ny, nz)} ns={ns}, a spin group of {group} padded "
-            f"columns ({per_col} B, two columns at ns=1); want it in a block's {lds // 1024} KiB of LDS "
-            "(the k-box single arm; the split arm is not ported to ROCM)")
+    ss = int(ns) * int(ns)
+    return (f"GATE kdft-kbox-residency: got k-grid {kg} ns={ns}, whose split plane tile of one "
+            f"spin group ({ss} columns) needs {split_tile * pr_bytes} B; want it in a block's "
+            f"{lds // 1024} KiB of LDS; the router keeps such grids on XLA")
+
+
+def kdft_kbox_m7_scratch_bytes(kgrid, ns: int, n_pairs: int, lds: int = KDFT_KBOX_LDS) -> int:
+    """Per-rank runtime scratch bytes for ROCM mode 7 (0 on single arm; 1 GiB cap on split/col arms).
+
+    Exact byte-for-byte mirror of ``kbox_unfold_ffi.cc::KleadUnfold``'s ``ScratchAllocator``
+    allocation (``chunk * per_pair`` with ``per_pair = nk * ns^2 * 16`` and ``kSplitScratchCap = 1 GiB``).
+    """
+    pairs = int(n_pairs)
+    if pairs <= 0 or kdft_kbox_refusal(kgrid, ns, lds):
+        return 0
+    arm, *_ = _kdft_kbox_m7_plan(kgrid, ns, lds)
+    if arm is None or arm == "single":
+        return 0
+    nx, ny, nz = (int(v) for v in kgrid)
+    nk = nx * ny * nz
+    per_pair = nk * int(ns) * int(ns) * 16
+    cap = 1 << 30
+    chunk = max(1, min(pairs, cap // per_pair))
+    return chunk * per_pair
 
 
 def kdft_kbox_arm(mode: int, kgrid, ns: int, nsr: int | None = None,
@@ -789,28 +866,90 @@ def kdft_kbox_chi_scratch_bytes(kgrid, ns: int, tile_bytes: int, lds: int = KDFT
     return max(nk * 2 * int(ns) * int(ns) * 16, min(int(tile_bytes), 1 << 30))
 
 
+def _kdft_kbox_wparent_plan(
+    kgrid, ns: int, wa: int = 1, wb: int = 1, lds: int = KDFT_KBOX_LDS
+) -> tuple[str | None, bool, bool, bool, int, int, int]:
+    """Mirror of ``kbox_unfold_ffi.cc::plan_wparent``:
+    ``(arm, single_fits, col_fits, split_fits, split_tile_g, split_tile_w, pr_bytes)``.
+    """
+    import os
+    nx, ny, nz = (int(v) for v in kgrid)
+    ss = int(ns) * int(ns)
+    ws = int(wa) * int(wb)
+    tgrp = ss + ws
+    lds_i = int(lds)
+    prune_static = _align16(2 * ny * nz) + _align16(2 * nz) + 32
+    avail = lds_i - prune_static
+    tr, per_col = _kbox_single_arm((nx, ny, nz), tgrp, 1, avail) if avail > 0 else (0, 0)
+    single_fits = (avail > 0) and (tr >= 1) and (tr * per_col <= avail)
+
+    pr_bytes = (((ny * (nz | 1)) | 1) * 16)
+    fwd_static = _align16(nz) + 16
+    split_avail = lds_i - fwd_static
+    split_tile_g = max(1, split_avail // pr_bytes // ss) * ss
+    split_tile_w = max(1, lds_i // pr_bytes // ws) * ws
+    split_fits = (split_tile_g * pr_bytes <= split_avail) and (split_tile_w * pr_bytes <= lds_i)
+    col_bytes = (((nx * ny * (nz | 1)) | 1) * 16)
+    col_fits = split_fits and (int(wa) == 1 and int(wb) == 1) and (col_bytes + prune_static <= lds_i)
+
+    raw_force = os.environ.get("LORRAX_KDFT_KBOX_ARM", "")
+    force = 1 if raw_force == "single" else (2 if raw_force == "split" else (3 if raw_force == "col" else 0))
+    want_single = single_fits if force == 1 else (False if force >= 2 else single_fits)
+    if want_single:
+        arm: str | None = "single"
+    elif col_fits and force != 2:
+        arm = "col"
+    elif split_fits:
+        arm = "split"
+    else:
+        arm = None
+    return arm, single_fits, col_fits, split_fits, split_tile_g, split_tile_w, pr_bytes
+
+
 def kdft_kbox_wparent_refusal(kgrid, ns: int, wa: int = 1, wb: int = 1,
                               lds: int = KDFT_KBOX_LDS) -> str:
     """Why ROCM mode-7 fused W-parent cannot serve ``kgrid`` at ``(ns, wa, wb)`` ("" when it can)."""
     kg = tuple(int(v) for v in kgrid)
-    if max(kg) > KDFT_KBOX_AXIS_MAX:
-        return (f"GATE kdft-axis: got k-grid {kg}; want every axis <= "
-                f"{KDFT_KBOX_AXIS_MAX} (the k-box stage's direct-DFT line transform)")
+    if len(kg) != 3 or min(kg) < 1 or max(kg) > KDFT_KBOX_AXIS_MAX:
+        return (f"GATE kdft-axis: got k-grid {kg}; want every axis in [1, "
+                f"{KDFT_KBOX_AXIS_MAX}] (the k-box stage's direct-DFT line transform)")
     why = kdft_refusal(kg)
     if why:
         return why
     if int(ns) not in (1, 2, 4) or not (1 <= int(wa) <= 4) or not (1 <= int(wb) <= 4):
         return (f"GATE kdft-kbox-operands: got ns={ns}, W=({wa},{wb}); "
                 "want ns in (1, 2, 4) and 1 <= wa, wb <= 4")
-    nx, ny, nz = kg
-    tgrp = int(ns) * int(ns) + int(wa) * int(wb)
-    prune_static = ((2 * ny * nz + 15) // 16) * 16 + ((2 * nz + 15) // 16) * 16 + 32
-    avail = int(lds) - prune_static
-    tr, per_col = _kbox_single_arm(kg, tgrp, 1, avail) if avail > 0 else (0, 0)
-    if avail > 0 and tr >= 1 and tr * per_col <= avail:
+    arm, _single_fits, _col_fits, _split_fits, split_tile_g, split_tile_w, pr_bytes = (
+        _kdft_kbox_wparent_plan(kg, ns, wa, wb, lds)
+    )
+    if arm is not None:
         return ""
-    return (f"GATE kdft-kbox-residency: got k-grid {kg} ns={ns} W=({wa},{wb}), whose (G+W) group of "
-            f"{tgrp} padded columns needs {per_col} B; want it in a block's {max(0, avail) // 1024} KiB of LDS")
+    return (f"GATE kdft-kbox-residency: got k-grid {kg} ns={ns} W=({wa},{wb}), whose split plane "
+            f"tile needs G={split_tile_g * pr_bytes} B, W={split_tile_w * pr_bytes} B; want each "
+            f"in a block's {int(lds) // 1024} KiB of LDS")
+
+
+def kdft_kbox_wparent_scratch_bytes(
+    kgrid, ns: int, n_pairs: int, wa: int = 1, wb: int = 1, lds: int = KDFT_KBOX_LDS
+) -> int:
+    """Per-rank runtime scratch bytes for ROCM mode-7 fused W-parent (0 on single arm; 1 GiB cap on split/col arms).
+
+    Exact byte-for-byte mirror of ``kbox_unfold_ffi.cc::KleadUnfoldWParent``'s ``ScratchAllocator``
+    allocation (``chunk * per_pair`` with ``per_pair = nk * (ns^2 + wa * wb) * 16`` and
+    ``kSplitScratchCap = 1 GiB``).
+    """
+    pairs = int(n_pairs)
+    if pairs <= 0 or kdft_kbox_wparent_refusal(kgrid, ns, wa, wb, lds):
+        return 0
+    arm, *_ = _kdft_kbox_wparent_plan(kgrid, ns, wa, wb, lds)
+    if arm is None or arm == "single":
+        return 0
+    nx, ny, nz = (int(v) for v in kgrid)
+    nk = nx * ny * nz
+    per_pair = nk * (int(ns) * int(ns) + int(wa) * int(wb)) * 16
+    cap = 1 << 30
+    chunk = min(pairs, max(1, cap // per_pair))
+    return chunk * per_pair
 
 
 _KBOX_REFUSAL = {
@@ -840,6 +979,47 @@ def rocm_kbox_wparent_target(mesh: Mesh, kgrid, ns: int, wa: int = 1, wb: int = 
                         ("kconv", "kbox_wparent", kg, int(ns), int(wa), int(wb)),
                         "kconv_klead_unfold_wparent",
                         fallback="XLA / split unfold + kdft, not fused W-parent", probe=True, stacklevel=3)
+
+
+def has_fused_w_parent(mesh: Mesh, kgrid, ns: int) -> bool:
+    """Platform-neutral capability query: True when scalar Mode-7 fused W-parent runs natively.
+
+    True on CUDA ``mathdx`` or on ROCm when ``rocm_kbox_wparent_target(mesh, kgrid, ns, 1, 1)``
+    is available; False on CPU, inside ``xla_reference()``, or when LDS residency refuses.
+    """
+    if _XLA_REFERENCE:
+        return False
+    if mesh is not None and hasattr(mesh, "devices"):
+        if kconv_backend(mesh, kgrid) == "mathdx":
+            return True
+        _ensure_kdft_probed(mesh)
+        return rocm_kbox_wparent_target(mesh, kgrid, ns, 1, 1) is not None
+    # Lightweight mock/analytical meshes without .devices (e.g. SimpleNamespace in planner tests).
+    try:
+        if kconv_backend(mesh, kgrid) == "mathdx":
+            return True
+    except (AttributeError, IndexError, TypeError):
+        pass
+    try:
+        from distrib_la import mesh_platform
+        plat = str(mesh_platform(mesh)).upper()
+        if plat == "CUDA":
+            return mathdx_refusal(kgrid) == ""
+        if plat == "ROCM" and not _KDFT_DOWN:
+            return kdft_kbox_wparent_refusal(kgrid, ns, 1, 1) == ""
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def kconv_plane_supports_in_kernel_qsel(mesh: Mesh, kgrid) -> bool:
+    """True iff Mode-6 ``make_fused_conv_kplane`` fuses ``q_sel`` pruning in-kernel (CUDA mathdx only)."""
+    return kconv_backend(mesh, kgrid) == "mathdx"
+
+
+def kconv_plane_supports_equal_windows(mesh: Mesh, kgrid) -> bool:
+    """True iff Mode-6 ``make_fused_conv_kplane`` natively accepts ``equal_windows=True`` (CUDA mathdx only)."""
+    return kconv_backend(mesh, kgrid) == "mathdx"
 
 
 def kdft_outer_tile(kgrid, lds: int = KDFT_KBOX_LDS) -> tuple[int, int]:
@@ -1009,13 +1189,20 @@ _KBOX_PREBUILT: set = set()
 
 
 def _kbox_prebuild(mesh: Mesh, mode: int, kg, ns: int, nsr: int, variant: int, live: bool) -> None:
-    """Prebuild/load ROCM k-box mode 9/11 image on this process's mesh devices at trace time."""
+    """Prebuild/load ROCM k-box mode 9/11 image on this process's mesh devices at trace time.
+
+    At ``P > 1`` with an active JAX KV client, coordinates per-node/global leader
+    (``eff_rank == 0`` via :func:`_cubin_cache_locality`) so the leader compiles the
+    ``.hsaco`` once and signals peers before peers call ``lrx_kbox_rspace_prebuild``
+    (eliminating concurrent ``.hsaco.lock`` contention storms).
+    """
     import ctypes
     import os
     devs = sorted({int(getattr(d, "local_hardware_id", d.id)) for d in mesh.devices.flat
                    if d.process_index == jax.process_index()})
-    key = (int(mode), tuple(int(v) for v in kg), int(ns), int(nsr), int(variant), bool(live),
-           os.environ.get("LORRAX_KDFT_KBOX_ARM", ""), tuple(devs))
+    kg_t = tuple(int(v) for v in kg)
+    arm_env = os.environ.get("LORRAX_KDFT_KBOX_ARM", "")
+    key = (int(mode), kg_t, int(ns), int(nsr), int(variant), bool(live), arm_env, tuple(devs))
     if key in _KBOX_PREBUILT:
         return
     from ffi.common import ffi_loader
@@ -1023,11 +1210,43 @@ def _kbox_prebuild(mesh: Mesh, mode: int, kg, ns: int, nsr: int, variant: int, l
     if fn is None:
         raise RuntimeError("GATE kdft-kbox-build: got a ROCM library without lrx_kbox_rspace_prebuild_rocm; want "
                            "the leg built from this tree (config/frontier/build_ffi_rocm.sh)")
+    cdir = cubin_cache_dir()
+    cdir_b = cdir.encode()
+    n_proc = int(jax.process_count())
+    full_world = int(getattr(mesh, "size", 0) or 0) == int(jax.device_count())
+    client = _prewarm_kv_client() if (n_proc > 1 and full_world) else None
+    prebuild_key = None
+    eff_rank = 0
+    if client is not None:
+        _shared, eff_rank, _eff_world, host_tag = _cubin_cache_locality(cdir)
+        scope = _prewarm_scope_digest(
+            "kbox_prebuild", int(mode), kg_t, int(ns), int(nsr),
+            int(variant), bool(live), arm_env, host_tag,
+        )
+        prebuild_key = f"lorrax/ffi/kbox_prebuild/{scope}/ready"
+        if eff_rank != 0:
+            try:
+                from ffi.common.broadcast import wait_for_key
+                wait_for_key(
+                    client, prebuild_key, _agreement_timeout_ms(),
+                    what="ROCm kbox prebuild",
+                )
+            except Exception as exc:  # noqa: BLE001
+                import logging
+                logging.getLogger(__name__).debug(
+                    "[ffi.fft] _kbox_prebuild(%s) KV wait skipped: %s", prebuild_key, exc)
     why = ctypes.create_string_buffer(4096)
-    for dev in devs:
-        if fn(dev, int(mode), *(int(v) for v in kg), int(ns), int(nsr), int(variant), int(bool(live)),
-              cubin_cache_dir().encode(), why, len(why)):
-            raise RuntimeError(f"GATE kdft-kbox-build: {why.value.decode(errors='replace')}")
+    try:
+        for dev in devs:
+            if fn(dev, int(mode), *kg_t, int(ns), int(nsr), int(variant), int(bool(live)),
+                  cdir_b, why, len(why)):
+                raise RuntimeError(f"GATE kdft-kbox-build: {why.value.decode(errors='replace')}")
+    finally:
+        if client is not None and prebuild_key is not None and eff_rank == 0:
+            try:
+                client.key_value_set_bytes(prebuild_key, b"1")
+            except Exception:  # noqa: BLE001
+                pass
     _KBOX_PREBUILT.add(key)
 
 
@@ -1114,12 +1333,25 @@ def _kdft_ready_stamp_payload(dev) -> dict | None:
     }
 
 
+def has_valid_kdft_ready_stamp(mesh: Mesh) -> bool:
+    """Return True iff the content-keyed ROCM kdft readiness stamp is already valid on disk."""
+    try:
+        dev = _local_mesh_dev(mesh)
+        cubin_dir = cubin_cache_dir()
+        stamp_payload = _kdft_ready_stamp_payload(dev)
+        return _has_valid_kconv_ready_stamp(cubin_dir, stamp_payload)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _probe_kdft(mesh: Mesh) -> None:
     dev = _local_mesh_dev(mesh)
     cubin_dir = cubin_cache_dir()
     stamp_payload = _kdft_ready_stamp_payload(dev)
     local_valid = _has_valid_kconv_ready_stamp(cubin_dir, stamp_payload)
-    if int(jax.process_count()) > 1:
+    n_proc = int(jax.process_count())
+    _shared, eff_rank, _eff_world, host_tag = _cubin_cache_locality(cubin_dir)
+    if n_proc > 1:
         from ffi.common.broadcast import reduce_bytes_to_all
         _KDFT_PROBE_SEQ[0] += 1
         agreed = reduce_bytes_to_all(
@@ -1134,16 +1366,69 @@ def _probe_kdft(mesh: Mesh) -> None:
     if not need_probe:
         return
     try:
+        client = _prewarm_kv_client() if n_proc > 1 else None
         with jax.default_device(dev):
-            y = np.asarray(_probe_kdft_jit(jnp.asarray([[1.0], [0.0]], jnp.complex128), cubin_dir))
+            if client is not None and hasattr(_probe_kdft_jit, "lower"):
+                # Lockstep lower+compile across all ranks keeps XLA compile-agreement
+                # identical; eff_rank == 0 executes first so only one rank per cache
+                # compiles the .hsaco while peers wait on KV (0 .hsaco.lock spin).
+                hsaco_key = f"lorrax/kconv/kdft_probe_hsaco/v1/{_KDFT_PROBE_SEQ[0]}{host_tag}/ready"
+                if eff_rank == 0:
+                    try:
+                        x_in = jnp.asarray([[1.0], [0.0]], jnp.complex128)
+                        compiled = _probe_kdft_jit.lower(x_in, cubin_dir).compile()
+                        y = np.asarray(compiled(x_in))
+                    finally:
+                        try:
+                            client.key_value_set_bytes(hsaco_key, b"1")
+                        except Exception:  # noqa: BLE001
+                            pass
+                else:
+                    x_in = jnp.asarray([[1.0], [0.0]], jnp.complex128)
+                    compiled = _probe_kdft_jit.lower(x_in, cubin_dir).compile()
+                    try:
+                        from ffi.common.broadcast import wait_for_key
+                        wait_for_key(
+                            client, hsaco_key, _agreement_timeout_ms(),
+                            what="kdft probe hsaco",
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    y = np.asarray(compiled(x_in))
+            else:
+                x_in = jnp.asarray([[1.0], [0.0]], jnp.complex128)
+                y = np.asarray(_probe_kdft_jit(x_in, cubin_dir))
         err = "" if np.allclose(y.ravel(), [1.0, 1.0]) else f"wrong result: FFT [1, 0] -> {y.ravel().tolist()}"
     except Exception as e:  # noqa: BLE001
         err = f"{type(e).__name__}: {e}"
     if err:
         raise RuntimeError(f"GATE kdft-probe: got a kdft probe failure on {dev.device_kind}; want the "
                            f"hipRTC-built k-leading transform to compile and run; cause: {err}")
-    if int(jax.process_count()) <= 1 or int(jax.process_index()) == 0:
+    if n_proc <= 1 or eff_rank == 0:
         _write_kconv_ready_stamp(cubin_dir, stamp_payload)
+
+
+def _ensure_kdft_probed(mesh: Mesh) -> None:
+    """Run deferred cold-cache ROCM kdft probe once on the first full-world ROCM kconv plan build."""
+    if not _KDFT_PROBE_DEFERRED[0] or mesh is None:
+        return
+    try:
+        from ffi.gate import mesh_ffi_platform
+        if _XLA_REFERENCE or mesh_ffi_platform(mesh) != "ROCM":
+            return
+        mesh_size = getattr(mesh, "size", None)
+        if mesh_size is None or int(mesh_size) != int(jax.device_count()):
+            return
+    except Exception:  # noqa: BLE001
+        return
+    with _KDFT_PROBE_LOCK:
+        if not _KDFT_PROBE_DEFERRED[0]:
+            return
+        _KDFT_PROBE_DEFERRED[0] = False
+        _demote_if_any_failed(
+            _probe_kdft, mesh, _KDFT_DOWN, "kdft",
+            "a peer process failed the kdft probe",
+            "the ROCm k-leading pair runs on the XLA backend.")
 
 
 def _demote_if_any_failed(probe_fn, mesh: Mesh, down_slot: list,
@@ -1241,15 +1526,31 @@ def require_kconv(mesh: Mesh, *, announce: bool = True, defer_probe: bool = Fals
                           "[kconv] k-convolution router: cpu -> FFTW3-ABI host plan route",
                           scope="rank0", emit=True)
     elif mesh_ffi_platform(mesh) == "ROCM" and not _XLA_REFERENCE:
-        _demote_if_any_failed(
-            _probe_kdft, mesh, _KDFT_DOWN, "kdft",
-            "a peer process failed the kdft probe",
-            "the ROCm k-leading pair runs on the XLA backend.")
-        if announce:
+        if defer_probe:
+            local_valid = has_valid_kdft_ready_stamp(mesh)
+            if int(jax.process_count()) <= 1:
+                _KDFT_PROBE_DEFERRED[0] = not local_valid
+            else:
+                from ffi.common.broadcast import reduce_bytes_to_all
+                _KDFT_DEFER_SEQ[0] += 1
+                agreed = reduce_bytes_to_all(
+                    np.asarray([int(not local_valid)], dtype=np.uint8),
+                    key=f"lorrax/kconv/kdft_defer/v1/{_KDFT_DEFER_SEQ[0]}",
+                    reduce=lambda rows: np.asarray(
+                        [int(any(int(r[0]) for r in rows))], dtype=np.uint8),
+                )
+                _KDFT_PROBE_DEFERRED[0] = bool(int(agreed[0]))
+        else:
+            _KDFT_PROBE_DEFERRED[0] = False
+            _demote_if_any_failed(
+                _probe_kdft, mesh, _KDFT_DOWN, "kdft",
+                "a peer process failed the kdft probe",
+                "the ROCm k-leading pair runs on the XLA backend.")
+        if announce and int(jax.process_index()) == 0:
             announce_once(("kconv", "backend", backend),
                           "[kconv] k-convolution router: ROCM -> XLA (jnp.fft k-axis transforms); "
                           + ("k-leading pair also XLA (kdft demoted)" if _KDFT_DOWN else
-                             f"k-leading pair -> kdft (hipRTC; cache {cubin_cache_dir()})"),
+                             f"k-leading pair -> kdft (hipRTC; cache {_cubin_cache_summary()})"),
                           scope="rank0", emit=True)
     else:
         if announce:
@@ -1619,7 +1920,7 @@ def _cubin_cache_summary() -> str:
     d = cubin_cache_dir()
     try:
         sizes = [e.stat().st_size for e in os.scandir(d)
-                 if e.is_file() and e.name.endswith(".cubin")]
+                 if e.is_file() and e.name.endswith(RTC_IMAGE_EXTS)]
     except FileNotFoundError:
         sizes = []
     linked = seed_cubin_cache(str(CUBIN_STORE), d)
@@ -1629,14 +1930,22 @@ def _cubin_cache_summary() -> str:
 
 def _require_target(target: str, platform: str) -> None:
     from ffi.common import ffi_loader
+    from lxkit import LEGS
     ok, why = ffi_loader.probe_target(target, platform)
     if not ok:
-        build = "build_ffi_host.sh" if platform == "cpu" else "build_ffi_cuda.sh"
+        leg = LEGS.get(platform)
+        so_name = leg.so_name if leg is not None else "liblorrax_ffi"
+        build_script = getattr(leg, "build_script", "") if leg is not None else ""
+        build_hint = build_script or ffi_loader._BUILD_HINTS.get(
+            platform,
+            "config/frontier/build_ffi_rocm.sh" if platform == "ROCM"
+            else ("config/frontier/build_ffi_host.sh" if platform == "cpu"
+                  else "config/perlmutter/build_ffi_cuda.sh"),
+        )
         raise RuntimeError(
-            f"GATE kconv-target: got a liblorrax_ffi without {target} on "
+            f"GATE kconv-target: got a {so_name} without {target} on "
             f"{platform} ({why}); want the handler this router selects; fix: "
-            "rebuild the native library (Perlmutter: "
-            f"config/perlmutter/{build}) from this tree.")
+            f"rebuild the native library ({build_hint}) from this tree.")
 
 
 def _check_kgrid(kgrid, backend: str) -> tuple[int, int, int]:
@@ -1705,8 +2014,10 @@ def _cubin_cache_locality(cache: str) -> tuple[bool, int, int, str]:
         ft = fstype_of_path(cache)
         if ft:
             is_shared = ft in _SHARED_FS_TYPES
+        elif _is_node_local_path(cache):
+            is_shared = False
     except Exception:  # noqa: BLE001
-        is_shared = True
+        is_shared = not _is_node_local_path(cache)
     if is_shared:
         return True, g_rank, n_proc, ""
 
@@ -1766,8 +2077,35 @@ def _prewarm_kv_client():
         return None
 
 
+_ROCM_PREWARM_THREADS_LOCK = threading.Lock()
+_ROCM_PREWARM_THREADS: list[threading.Thread] = []
+
+
+def _drain_rocm_prewarm_threads(only: threading.Thread | None = None) -> None:
+    """Join active Python background ROCM k-box prewarm threads (best-effort, non-fatal)."""
+    if only is not None:
+        try:
+            only.join()
+        except Exception:  # noqa: BLE001
+            pass
+        with _ROCM_PREWARM_THREADS_LOCK:
+            if only in _ROCM_PREWARM_THREADS:
+                _ROCM_PREWARM_THREADS.remove(only)
+        return
+    with _ROCM_PREWARM_THREADS_LOCK:
+        threads = list(_ROCM_PREWARM_THREADS)
+        _ROCM_PREWARM_THREADS.clear()
+    for th in threads:
+        try:
+            th.join()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _drain_rtc_prewarm(platform: str | None = None) -> None:
     """Drain this process's local C++ RTC prewarm pool (CUDA or ROCM; best-effort, non-fatal)."""
+    if platform in (None, "ROCM"):
+        _drain_rocm_prewarm_threads()
     try:
         from ffi.common import ffi_loader
         if platform is None:
@@ -2243,6 +2581,116 @@ def prewarm_lg_project(mesh: Mesh, *, leader_rank: int | None = None) -> bool:
     return False
 
 
+def _rocm_gw_kbox_targets(
+    kg: tuple[int, int, int],
+    ns: int,
+    *,
+    minimax: bool,
+    tangential: bool,
+    include_m7: bool,
+) -> list[tuple[int, int, int, int, int, int, int, int]]:
+    """Real ROCM ``lrx_kbox_rspace_prebuild`` targets for :func:`prewarm_gw_kgrid`."""
+    from ffi.common import ffi_loader
+    targets: list[tuple[int, int, int, int, int, int, int, int]] = []
+    chi_ok = (kdft_kbox_chi_refusal(kg, ns) == "")
+    if tangential and chi_ok:
+        ok_q, _ = ffi_loader.probe_target(KDFT_KCONV_CHI_UNFOLD_Q_TARGET, "ROCM")
+        if ok_q:
+            # Mode 11 universal q-store (complete=1 | m11q=4), live=0
+            targets.append((11, *kg, int(ns), int(ns), 1 | 4, 0))
+    if minimax and chi_ok:
+        # Mode 11 minimax (complete=1 | acc_f64=8 and complete=1 c128), live=0
+        targets.append((11, *kg, int(ns), int(ns), 1 | 8, 0))
+        targets.append((11, *kg, int(ns), int(ns), 1, 0))
+    if (include_m7 or minimax) and kdft_kbox_wedge_refusal(kg, 1, 1) == "":
+        # Mode 9 scalar W unfold IFFT, live=0
+        targets.append((9, *kg, 1, 1, 0, 0))
+    return targets
+
+
+def _spawn_rocm_kbox_prewarm(
+    fn, dev: int, cdir: str, targets: list[tuple[int, int, int, int, int, int, int, int]],
+) -> threading.Thread:
+    """Spawn one best-effort daemon thread running ``lrx_kbox_rspace_prebuild`` over ``targets``."""
+    import ctypes
+    cdir_b = cdir.encode()
+
+    def _worker() -> None:
+        why = ctypes.create_string_buffer(4096)
+        for mode, nkx, nky, nkz, t_ns, t_nsr, variant, live in targets:
+            try:
+                fn(dev, int(mode), int(nkx), int(nky), int(nkz),
+                   int(t_ns), int(t_nsr), int(variant), int(live),
+                   cdir_b, why, len(why))
+            except Exception:  # noqa: BLE001
+                pass
+
+    th = threading.Thread(target=_worker, name="lorrax-rocm-prewarm", daemon=True)
+    with _ROCM_PREWARM_THREADS_LOCK:
+        _ROCM_PREWARM_THREADS.append(th)
+    th.start()
+    return th
+
+
+def _prewarm_gw_kgrid_rocm(
+    mesh: Mesh,
+    kg: tuple[int, int, int],
+    ns: int,
+    *,
+    minimax: bool,
+    tangential: bool,
+    include_m7: bool,
+) -> bool:
+    """Leader-partitioned background hipRTC prewarm via ``lrx_kbox_rspace_prebuild_rocm``.
+
+    Returns ``True`` when ``mesh`` is a ROCM mesh (handled), else ``False``.
+    """
+    from ffi.common import ffi_loader
+    from ffi.gate import mesh_ffi_platform
+    if _XLA_REFERENCE or mesh is None or not hasattr(mesh, "devices"):
+        return False
+    if mesh_ffi_platform(mesh) != "ROCM":
+        return False
+    if _KDFT_DOWN or not (len(kg) == 3 and min(kg) >= 1 and math.prod(kg) > 2):
+        return True
+    lib = ffi_loader.loaded_lib("ROCM")
+    if lib is None:
+        lib = ffi_loader.get_lib("ROCM")
+    fn = getattr(lib, "lrx_kbox_rspace_prebuild", None)
+    if fn is None:
+        return True
+    rocm_targets = _rocm_gw_kbox_targets(
+        kg, int(ns), minimax=bool(minimax), tangential=bool(tangential), include_m7=bool(include_m7),
+    )
+    if not rocm_targets:
+        return True
+    dev = int(getattr(_local_mesh_dev(mesh), "local_hardware_id", 0) or 0)
+    cdir = cubin_cache_dir()
+    n_proc = int(jax.process_count())
+    if n_proc <= 1:
+        _spawn_rocm_kbox_prewarm(fn, dev, cdir, rocm_targets)
+        return True
+    _shared, eff_rank, eff_world, host_tag = _cubin_cache_locality(cdir)
+    leaders = tuple(range(min(eff_world, len(rocm_targets))))
+    my_targets = [t for i, t in enumerate(rocm_targets) if (i % eff_world) == eff_rank]
+    worker: threading.Thread | None = None
+    try:
+        if my_targets:
+            worker = _spawn_rocm_kbox_prewarm(fn, dev, cdir, my_targets)
+    finally:
+        with _PREWARM_COORD_LOCK:
+            _PREWARM_KGRIDS.add(kg)
+        scope = _prewarm_scope_digest(
+            "gw_rocm", kg, int(ns), bool(minimax), bool(tangential), bool(include_m7), host_tag,
+        )
+        _register_prewarm_coordination(
+            scope, leaders,
+            drain_fn=(lambda _th=worker: _drain_rocm_prewarm_threads(_th)),
+            my_rank=eff_rank, platform="ROCM",
+        )
+    return True
+
+
 def prewarm_gw_kgrid(
     mesh: Mesh,
     kgrid,
@@ -2257,14 +2705,12 @@ def prewarm_gw_kgrid(
     include_active_gemm: bool = False,
     include_lg_project: bool = False,
 ) -> None:
-    """Best-effort background NVRTC precompile of GWJAX kconv + zeta cubins.
+    """Best-effort background RTC precompile of GWJAX kconv + zeta images (CUDA & ROCM).
 
-    At ``P > 1``, partitions independent prewarm targets (mode-10 plane FFT,
-    cuBLASDx pair, and per-branch kconv modes prioritizing tangential mode-3/7
-    ahead of auxiliary minimax branches) round-robin across leader ranks
-    ``0..min(P, K)-1`` (or per node when the cubin cache is node-local) and
-    registers a KV-store cold-cache coordination token so follower ranks wait
-    with 0 Lustre MDS RPCs while leaders drain.
+    On CUDA, partitions independent NVRTC targets round-robin across leader ranks
+    and coordinates followers via the JAX KV store.  On ROCm, partitions real
+    ``lrx_kbox_rspace_prebuild_rocm`` (mode 9 / mode 11) targets across leader
+    ranks on background threads with the same KV-store coordination.
     """
     del include_active_gemm, include_lg_project
     try:
@@ -2274,6 +2720,12 @@ def prewarm_gw_kgrid(
             len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
             and math.prod(kg) > 2 and kconv_backend(mesh, kg) == "mathdx"
         )
+        if not kconv_ok:
+            if _prewarm_gw_kgrid_rocm(
+                mesh, kg, int(ns),
+                minimax=minimax, tangential=tangential, include_m7=include_m7,
+            ):
+                return
         staged_pair = False
         if kconv_ok:
             _pair_refusal = pair_resident_refusal(kg)
@@ -2442,11 +2894,29 @@ def prewarm_fourier_pair(
         pass
 
 
+def _frontier_nvme_cache_base() -> Path | None:
+    """Writable node-local NVMe base (``BBPATH`` -> ``/mnt/bb/$USER`` -> non-tmpfs ``SLURM_TMPDIR``)."""
+    from common.gpu_utils import node_local_nvme_dir
+    nvme = node_local_nvme_dir()
+    if nvme:
+        return Path(nvme) / "lorrax" / "kconv_mathdx"
+    return None
+
+
 def cubin_cache_dir() -> str:
-    """Per-user content-addressed disk cache directory for compiled RTC kernels."""
+    """Per-user content-addressed disk cache directory for compiled RTC kernels (.cubin / .hsaco)."""
     import os
     from lxkit import user_cache_dir
-    d = str(user_cache_dir("kconv_mathdx") / "images")
+    explicit = os.environ.get("LORRAX_CACHE_ROOT", "").strip()
+    scratch = os.environ.get("SCRATCH", "").strip()
+    scratch_ok = bool(scratch and os.path.isdir(scratch) and os.access(scratch, os.W_OK | os.X_OK))
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if explicit or scratch_ok or xdg:
+        base = user_cache_dir("kconv_mathdx")
+    else:
+        nvme = _frontier_nvme_cache_base()
+        base = nvme if nvme is not None else user_cache_dir("kconv_mathdx")
+    d = str(base / "images")
     prefix = os.environ.get("LORRAX_PREFIX", "").strip()
     if prefix:
         seed_cubin_cache(str(Path(prefix) / "share" / "lorrax" / "cubin_store"), d)
@@ -2459,11 +2929,12 @@ CUBIN_STORE = Path(__file__).resolve().parents[2] / "cubin_store"
 
 @lru_cache(maxsize=None)
 def seed_cubin_cache(store: str, cache: str) -> int:
-    """Symlink any missing ``.cubin`` files from ``store`` into ``cache`` atomically; returns count.
+    """Symlink any missing ``.cubin`` / ``.hsaco`` files from ``store`` into ``cache`` atomically; returns count.
 
-    At ``P > 1``, only process rank 0 scans ``store`` and populates ``cache`` and
-    publishes a KV-store readiness signal so peer ranks skip concurrent
-    ``os.scandir``/``os.symlink``/``os.replace`` storms on shared filesystems.
+    At ``P > 1``, only process rank 0 (or local rank 0 for node-local caches) scans
+    ``store`` and populates ``cache`` and publishes a KV-store readiness signal so
+    peer ranks skip concurrent ``os.scandir``/``os.symlink``/``os.replace`` storms
+    on shared filesystems.
     """
     import hashlib
     import os
@@ -2499,7 +2970,7 @@ def seed_cubin_cache(store: str, cache: str) -> int:
     n = 0
     try:
         try:
-            names = [e.name for e in os.scandir(store) if e.name.endswith(".cubin")]
+            names = [e.name for e in os.scandir(store) if e.name.endswith(RTC_IMAGE_EXTS)]
             os.makedirs(cache, exist_ok=True)
         except OSError:
             return 0
@@ -3045,7 +3516,7 @@ def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l=None, phase_l=None, perm_r
         if not _prewarm_scope_active(kg):
             _prewarm_mathdx(mesh, "grid", 6, *kg, ns, pair_variant)
         native_target, build_attrs = KCONV_PLANE_TARGET, _mathdx_common()
-    elif not equal_windows and q_static is None and not stacked:
+    elif not equal_windows and not stacked:
         target = rocm_plane_target(mesh, kgrid, ns, close_conj=close_conj)
         if target is not None:
             native_target = target
@@ -3057,11 +3528,13 @@ def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l=None, phase_l=None, perm_r
 
         def _native(D, F):
             c = _check_plane_operands(D, F, nk, ns, equal_windows=equal_windows)
+            if is_rocm_plane:
+                shape = (nk, c, D.shape[1] * D.shape[5])
+                out = jax.ffi.ffi_call(native_target, jax.ShapeDtypeStruct(shape, D.dtype))(D, F, **attrs)
+                return out if q_static is None else jnp.take(out, jnp.asarray(q_static, dtype=jnp.int32), axis=0)
             shape = ((n_vtx, n_q, c, D.shape[1] * D.shape[5]) if stacked
                      else (n_q, c, D.shape[1] * D.shape[5]))
-            if is_rocm_plane:
-                extra = ()
-            elif close_conj:
+            if close_conj:
                 q_buf = jnp.empty((0,), jnp.int32) if q_static is None else jnp.asarray(q_static, dtype=jnp.int32)
                 extra = (q_buf, jnp.ones((1,), jnp.int32))
             elif q_static is not None:
@@ -4025,7 +4498,10 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
         kbox_wparent = rocm_kbox_wparent_target(mesh, kg, ns, 1, 1) if fused_w else None
         kbox = rocm_kbox_target(mesh, kg, "kconv_klead_unfold", ns)
         if kbox is not None or kbox_wparent is not None:
-            stores_rows_in_kernel = (kbox is not None)
+            # KDftKconvKleadUnfoldWParentFfi does not take output_blocks (block is None
+            # only), so only advertise stores_rows_in_kernel when unfused kbox owns the
+            # call; otherwise sigma_pass_bytes could emit block != None and bypass wparent.
+            stores_rows_in_kernel = (kbox is not None) and (kbox_wparent is None)
             attrs = _kgrid_attrs(kg, scale=np.float64(si * sf * float(mult)), cubin_dir=cubin_cache_dir())
             empty_i64 = np.empty((0,), dtype=np.int64)
             wparent_attrs = _kgrid_attrs(
@@ -4042,27 +4518,30 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
         def apply_tables(g, gt, v_r, t, conj_src, block, live, wt=None, tw=None):
             if fused_w and kbox_wparent is not None and block is None:
                 wspin_r_arr = tw.spin if tw.spin_r is None else tw.spin_r
-
-                def _one_wp(g1, gt1):
-                    n_par, mx, _, my, _ = (int(v) for v in g1.shape)
+                multi_br = (g.ndim == 6)
+                if multi_br:
+                    n_br, n_par, mx, _, my, _ = (int(v) for v in g.shape)
+                    flat = lambda a: a.reshape(n_br, n_par, mx * ns, my * ns)
+                    out_shape = (n_br, n_out, ns, mx, ns, my)
+                else:
+                    n_par, mx, _, my, _ = (int(v) for v in g.shape)
                     flat = lambda a: a.reshape(n_par, mx * ns, my * ns)
-                    out = jax.ShapeDtypeStruct((n_out, ns, mx, ns, my), g1.dtype)
-                    return jax.ffi.ffi_call(kbox_wparent, out)(
-                        flat(g1), flat(gt1), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
-                        jnp.asarray(kout), v_r, wt, tw.row, tw.trs, tw.lsrc, tw.rsrc,
-                        tw.mph, tw.nph, tw.spin, wspin_r_arr,
-                        *(() if live is None else (live,)),
-                        conj_src=np.int64(bool(conj_src)), **wparent_attrs)
-
-                return jnp.stack([_one_wp(g[b], gt[b]) for b in range(int(g.shape[0]))], axis=0) if g.ndim == 6 else _one_wp(g, gt)
+                    out_shape = (n_out, ns, mx, ns, my)
+                out = jax.ShapeDtypeStruct(out_shape, g.dtype)
+                return jax.ffi.ffi_call(kbox_wparent, out)(
+                    flat(g), flat(gt), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
+                    jnp.asarray(kout), v_r, wt, tw.row, tw.trs, tw.lsrc, tw.rsrc,
+                    tw.mph, tw.nph, tw.spin, wspin_r_arr,
+                    *(() if live is None else (live,)),
+                    conj_src=np.int64(bool(conj_src)), **wparent_attrs)
             if fused_w:
                 Ow = apply_unfold_load_tables_local(
                     v_r, wt, tw, w_spin_l, None if w_tables.spin_r is None else w_spin_r)
                 v_r = w_prep_local(Ow.reshape(nk, int(v_r.shape[1]), int(v_r.shape[2])))
+            if kbox is not None:
+                return _call_m7(kbox, g, gt, t, v_r, block, live, (), int(bool(conj_src)), attrs)
 
             def _one(g1, gt1):
-                if kbox is not None:
-                    return _call_m7(kbox, g1, gt1, t, v_r, block, live, (), int(bool(conj_src)), attrs)
                 n_par, mx, _, my, _ = (int(v) for v in g1.shape)
                 flat = lambda a: a.reshape(n_par, mx * ns, my * ns)
                 O = apply_unfold_load_tables_local(flat(g1), flat(jnp.conj(g1) if conj_src else gt1), t, spin_host)
@@ -4989,6 +5468,8 @@ def _rocm_route_receipt(factory: Callable) -> Callable:
     def built(mesh, *args, **kwargs):
         if _MATHDX_PROBE_DEFERRED[0]:
             _ensure_mathdx_probed(mesh)
+        if _KDFT_PROBE_DEFERRED[0]:
+            _ensure_kdft_probed(mesh)
         from ffi.gate import announce_once, mesh_ffi_platform
         try:
             rocm = not _XLA_REFERENCE and mesh_ffi_platform(mesh) == "ROCM"

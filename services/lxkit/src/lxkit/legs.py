@@ -222,6 +222,12 @@ class PlatformLeg:
     #: tracer, how a process knows it runs under it, and the largest step it
     #: does not deadlock (0 = no limit).
     profiler: tuple = ()
+    #: Whether this leg provides a native distributed Cholesky provider (cuSOLVERMp on CUDA).
+    has_distributed_cholesky: bool = False
+    #: Whether vendor ``eigh`` workspace lives outside the XLA allocator (cuSOLVER on CUDA).
+    eigh_workspace_external: bool = False
+    #: Canonical site build script for this leg's native FFI library.
+    build_script: str = ""
 
 
 @dataclass(frozen=True)
@@ -242,7 +248,10 @@ HOST = PlatformLeg(
     so_name="liblorrax_ffi_host.so", so_env="LORRAX_FFI_HOST_SO",
     build_subdir="build_host", c_abi_suffix="_host",
     abi_symbol="lorrax_ffi_host_abi_version", accelerator=False,
-    jax_platforms=("cpu",), memory_reserve=0.18567)
+    jax_platforms=("cpu",), memory_reserve=0.18567,
+    distributed_context=(0.0, ""),
+    has_distributed_cholesky=False, eigh_workspace_external=False,
+    build_script="config/frontier/build_ffi_host.sh")
 
 #: Every leg, by XLA platform key.  The CUDA library keeps its historical
 #: file name and pin (``liblorrax_ffi.so``, ``LORRAX_FFI_SO``) so sealed
@@ -278,6 +287,9 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
         outside_pool_api="cuda_driver_mempool",
         collective_library="nccl", collective_net_plugin="libnccl-net.so",
         profiler=("nsys", "libToolsInjection", 0),
+        has_distributed_cholesky=True,
+        eigh_workspace_external=True,
+        build_script="config/perlmutter/build_ffi_cuda.sh",
         # 3.0 GB outside the pool (context, modules, XLA NCCL communicators, cuFFT
         # plans; sandbox claim 3978) x 1.2; 1.66 GB measured after warm-up, before the
         # Mp contexts (MEMORY_MODEL_AUDIT §2).
@@ -389,20 +401,26 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
         # largest scratch: outside the BFC arena (hipMemGetInfo total - free -
         # pool_bytes, sampled every 0.25 s) the max over P4 ranks was 4.07 GB in
         # hsuite kmeans (2.71 GB with HSA_NO_SCRATCH_RECLAIM=0) and 3.30 GB on Fe
-        # V2 (2.13 GB), resident from the first ISDF stage on; 3 GB (the CUDA
-        # figure) no longer covers it (comm lane 2026-10-16, pool logs comm_mhs_*,
-        # comm_mfe_*).  4.1 GB x 1.2; R = M - (4.92 + 3.6) GB: 60.18 of 68.70 GB.
+        # V2 (2.13 GB), resident from the first ISDF stage on; 4.1 GB x 1.2.
+        # ELPA pool lives inside the XLA BFC arena (distributed_context = 0).
         outside_allowance=4.92e9,
+        distributed_context=(
+            0.0,
+            "ELPA pool lives inside XLA BFC arena; RCCL comms bounded by reserve",
+        ),
         xla_peer_bytes=float(3 << 20),
         provider_peer_bytes=float(5 << 20),
-        # PROVISIONAL, as on CUDA: 0.228 / 1.228 of the BFC bytes_limit (48.99 of 60.18 GB).
+        # PROVISIONAL, as on CUDA: 0.228 / 1.228 of the BFC bytes_limit.
         memory_reserve=0.18567,
         node_devices=8,                  # Frontier node: 4 MI250X, 8 GCDs
         peak_reader="bfc",
         outside_pool_api="hip_runtime_arena",
         collective_library="rccl", collective_net_plugin="librccl-net.so",
         # rocprofv3 --kernel-trace deadlocks RCCL at P=4 (Screening lane, 2026-10-14).
-        profiler=("rocprofv3", "librocprofiler-sdk-tool", 1)),
+        profiler=("rocprofv3", "librocprofiler-sdk-tool", 1),
+        has_distributed_cholesky=False,
+        eigh_workspace_external=False,
+        build_script="config/frontier/build_ffi_rocm.sh"),
 })
 
 _BY_VENDOR = {leg.vendor: leg for leg in LEGS.values()}

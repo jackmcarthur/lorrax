@@ -238,7 +238,12 @@ def _emit_alpha_herm(name: str, alpha_im, alpha_re,
     dev = jnp.max(alpha_im)
     scale = jnp.max(alpha_re)
     worst = jnp.argmax(alpha_im)
-    jax.debug.callback(
+    if not isinstance(dev, jax.core.Tracer):
+        _report_alpha_herm(name, form, dev, scale, worst)
+        return
+    from runtime.jax_support import jit_debug_callback
+
+    jit_debug_callback(
         lambda d, s, w: _report_alpha_herm(name, form, d, s, w),
         dev, scale, worst)
 

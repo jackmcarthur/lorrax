@@ -10,8 +10,9 @@ lives here, applied in ONE fixed order — SEVEN steps, all at resolve time:
                       distributed library FIRST, then runs the whole
                       ladder as if it had been named explicitly)
     1b. size        — ``distributed`` on a leg with a size row
-                      (:data:`ONE_DEVICE_MAX_N`, ROCM; or a room on a
-                      :data:`ONE_DEVICE_BY_ROOM` leg, CUDA) and a known
+                      (:data:`ONE_DEVICE_MAX_N`) or a room on a
+                      :data:`ONE_DEVICE_BY_ROOM` leg (CUDA and ROCM, capped by
+                      :data:`ONE_DEVICE_CEILING_BY_RANKS`) and a known
                       ``n`` at or below the row's bound resolves to
                       ``one_device`` instead: the matrix fits one device,
                       where the library's fixed per-call cost is the whole
@@ -84,8 +85,10 @@ __all__ = [
     "NATIVE2D",
     "ONE_DEVICE",
     "ONE_DEVICE_MAX_N",
+    "ONE_DEVICE_CEILING_BY_RANKS",
     "ONE_DEVICE_BY_ROOM",
     "ONE_DEVICE_ROUND_N",
+    "one_device_ceiling_n",
     "one_device_round_n",
     "one_device_max_n",
     "size_route_note",
@@ -193,7 +196,40 @@ _DISTRIBUTED_DEFAULT = {
 }
 
 #: Leg-measured ceiling for ``distributed`` -> ``one_device`` when not room-bounded.
-ONE_DEVICE_MAX_N = {("eigh", "ROCM"): 16384}
+#: Empty now that every GPU leg (CUDA and ROCm, both ``eigh`` and ``solve_lu``) is
+#: room-driven via :data:`ONE_DEVICE_BY_ROOM` and capped by
+#: :data:`ONE_DEVICE_CEILING_BY_RANKS`.
+ONE_DEVICE_MAX_N: dict[tuple[str, str], int] = {}
+
+#: Scale-dependent upper caps on room-driven ``one_device`` selection where the leg's
+#: distributed solver beats single-device execution even when one whole matrix fits room.
+#: Ordered ``(min_ranks, max_n)`` pairs (descending ``min_ranks``):
+#:
+#: * ``("eigh", "ROCM")``: single-node Frontier (``P < 16``, <= 1 node of 8 GCDs) caps
+#:   at ``16384`` (ELPA 1-stage dominates above ``16384``; measured 5-8x faster at
+#:   ``n = 20480..30720``, ``ELPA_ROCM_REPORT.md``); multi-node Frontier (``P >= 16``,
+#:   2+ nodes) caps at ``10240`` (and ``8192`` at ``P >= 64``) where ELPA 1-stage
+#:   outpaces single-GCD rocSOLVER.
+ONE_DEVICE_CEILING_BY_RANKS: dict[tuple[str, str], tuple[tuple[int, int], ...]] = {
+    ("eigh", "ROCM"): (
+        (64, 8192),
+        (16, 10240),
+        (1, 16384),
+    ),
+}
+
+
+def one_device_ceiling_n(op: str, platform: str, ranks: int | None = None) -> int | None:
+    """Scale-dependent upper cap on ``one_device`` matrix extent for ``(op, platform)``."""
+    rows = ONE_DEVICE_CEILING_BY_RANKS.get((op, str(platform)))
+    if not rows:
+        return None
+    p = 1 if ranks is None else max(1, int(ranks))
+    for min_p, cap_n in rows:
+        if p >= int(min_p):
+            return int(cap_n)
+    return int(rows[-1][1])
+
 
 #: Per-round element allowance for ``one_device`` stacks (caps per-rank peak).
 ONE_DEVICE_ROUND_N = {
@@ -208,7 +244,18 @@ def one_device_round_n(op: str, platform: str, bound: int) -> int:
     return int(bound) if r is None else min(int(bound), int(r))
 
 #: (op, leg) pairs whose ``one_device`` bound is derived from the caller's per-rank room.
-ONE_DEVICE_BY_ROOM = frozenset({("eigh", "CUDA"), ("solve_lu", "CUDA"), ("solve_lu", "ROCM")})
+#: Both CUDA and ROCm derive ``eigh`` and ``solve_lu`` bounds from ``room`` via
+#: ``analytic_op_bytes`` (never over-committing tight budgets <= 16 GB); ``("eigh", "ROCM")``
+#: is additionally capped by :data:`ONE_DEVICE_CEILING_BY_RANKS` for ELPA 1-stage crossover.
+#: Existing ROCm safety contracts remain untouched: ``local_eigh.BATCHED_EIGH_ROUTE``
+#: (``n >= 128`` c128 stopgap), ``local_lu.LOCAL_LU_ROUTE`` (``> 2^31`` B rocSOLVER LU),
+#: and ``_elpa`` (``ELPA_SOLVER_1STAGE``).
+ONE_DEVICE_BY_ROOM = frozenset({
+    ("eigh", "CUDA"),
+    ("eigh", "ROCM"),
+    ("solve_lu", "CUDA"),
+    ("solve_lu", "ROCM"),
+})
 #: ``auto`` cholesky / solve_lu: the leg's FFI candidate on a true-2-D mesh
 #: (else native).  CUDA only: cuSOLVERMp.  A leg without a row resolves
 #: ``auto`` to native as its documented policy (no probe, no notice) -- the
@@ -744,20 +791,34 @@ def resolve_backend(op: str, requested: str, mesh_xy, *,
 _SIZE_DECISIONS: dict = {}
 
 
-def one_device_max_n(op: str, platform: str, room: int | None = None) -> int | None:
+def one_device_max_n(
+    op: str,
+    platform: str,
+    room: int | None = None,
+    *,
+    ranks: int | None = None,
+) -> int | None:
     """The leg's ``one_device`` bound for ``op``, or None (the leg's library).
 
-    A size row (:data:`ONE_DEVICE_MAX_N`) is the bound.  A room leg
+    A size row (:data:`ONE_DEVICE_MAX_N`) is the bound when present.  A room leg
     (:data:`ONE_DEVICE_BY_ROOM`) derives it from the caller's per-rank ``room``: the
-    largest ``n`` with ``analytic_op_bytes(op, n) <= room``; no room, no bound.  A shape
+    largest ``n`` with ``analytic_op_bytes(op, n) <= room``, capped by any scale ceiling
+    in :data:`ONE_DEVICE_CEILING_BY_RANKS` for ``ranks``; no room, no bound.  A shape
     rule on a value every rank shares: no exchange, no sync."""
-    bound = ONE_DEVICE_MAX_N.get((op, str(platform)))
+    plat_s = str(platform)
+    ceil_n = one_device_ceiling_n(op, plat_s, ranks)
+    bound = ONE_DEVICE_MAX_N.get((op, plat_s))
     if bound is not None:
-        return bound
-    if (op, str(platform)) in ONE_DEVICE_BY_ROOM and room is not None:
+        return min(int(bound), ceil_n) if ceil_n is not None else int(bound)
+    if (op, plat_s) in ONE_DEVICE_BY_ROOM and room is not None:
         from distrib_la.plan import analytic_op_bytes, room_test
         unit = analytic_op_bytes(op, 1)
-        n = room_test(lambda r, u=unit: math.isqrt(int(r) // u) if int(r) > 0 else 0, room)
+
+        def _bound_for_room(r, u=unit, c=ceil_n):
+            n = math.isqrt(int(r) // u) if int(r) > 0 else 0
+            return min(n, c) if c is not None else n
+
+        n = room_test(_bound_for_room, room)
         return n if n >= 1 else None
     return None
 
@@ -765,28 +826,49 @@ def one_device_max_n(op: str, platform: str, room: int | None = None) -> int | N
 def _size_route(op: str, mesh_xy, n, room: int | None = None) -> str | None:
     """Guard 1b: delegate single-matrix HBM admission to :func:`distrib_la.plan.decide_route`."""
     platform = mesh_platform(mesh_xy)
-    bound = one_device_max_n(op, platform, room)
+    px, py = _mesh_shape(mesh_xy)
+    ranks = px * py
+    bound = one_device_max_n(op, platform, room, ranks=ranks)
     if bound is None or n is None:
         return None
-    px, py = _mesh_shape(mesh_xy)
     n_i = int(n)
     by_room = (op, platform) in ONE_DEVICE_BY_ROOM
     library = _DISTRIBUTED_DEFAULT.get((op, platform)) or "no library (refused)"
-    from distrib_la.plan import analytic_op_bytes, decide_route
+    from distrib_la.plan import analytic_op_bytes, decide_route, record_routing_decision
     need = analytic_op_bytes(op, n_i)
-    # Pass the exact caller room on room legs so room_class records tests on that room;
-    # on fixed-cap legs, cap at bound_bytes when room is absent or n exceeds bound.
-    eff_room = (room if (by_room or (room is not None and n_i <= bound))
-                else analytic_op_bytes(op, int(bound)))
-    dec = decide_route(
-        op, nb=px * py, n=n_i, mesh=mesh_xy, room=eff_room,
-        workspace_bytes=need, platform=platform,
-        stage=f"distrib_la.resolve.{op}", record=True,
-    )
-    chosen = ONE_DEVICE if (dec.local_batch and n_i <= bound) else library
-    priced = ("" if room is None else
-              f"; one whole matrix {need / 1e9:.2f} GB/rank "
-              f"{'within' if chosen == ONE_DEVICE else 'over'} room {int(room) / 1e9:.2f} GB")
+    ceiling_capped = (room is not None and n_i > bound and need <= int(room))
+    if ceiling_capped:
+        chosen = library
+        record_routing_decision(
+            stage=f"distrib_la.resolve.{op}",
+            op=op,
+            shape=f"({ranks}, {n_i}, {n_i}) complex128",
+            workspace_bytes=int(need),
+            room_bytes=int(room),
+            route="distributed-face",
+            reason=f"n={n_i} > P={ranks} crossover ceiling {bound} -> {library}",
+            platform=platform,
+        )
+    else:
+        # Pass the exact caller room on room legs so room_class records tests on that room;
+        # on fixed-cap legs, cap at bound_bytes when room is absent or n exceeds bound.
+        eff_room = (room if (by_room or (room is not None and n_i <= bound))
+                    else analytic_op_bytes(op, int(bound)))
+        dec = decide_route(
+            op, nb=ranks, n=n_i, mesh=mesh_xy, room=eff_room,
+            workspace_bytes=need, platform=platform,
+            stage=f"distrib_la.resolve.{op}", record=True,
+        )
+        chosen = ONE_DEVICE if (dec.local_batch and n_i <= bound) else library
+    if room is None:
+        priced = ""
+    elif chosen == ONE_DEVICE:
+        priced = f"; one whole matrix {need / 1e9:.2f} GB/rank within room {int(room) / 1e9:.2f} GB"
+    elif ceiling_capped:
+        priced = (f"; above P={ranks} crossover ceiling n={bound} "
+                  f"(one whole matrix {need / 1e9:.2f} GB/rank <= room {int(room) / 1e9:.2f} GB)")
+    else:
+        priced = f"; one whole matrix {need / 1e9:.2f} GB/rank over room {int(room) / 1e9:.2f} GB"
     src = "room" if by_room else "ONE_DEVICE_MAX_N"
     _SIZE_DECISIONS.setdefault(
         (op, platform, px, py, n_i, None if room is None else int(room)),
@@ -807,7 +889,8 @@ def size_route_note(op: str, requested: str, mesh_xy, n, backend: str,
     if str(requested).strip().lower() != "distributed":
         return None
     platform = mesh_platform(mesh_xy)
-    bound = one_device_max_n(op, platform, room)
+    px, py = _mesh_shape(mesh_xy)
+    bound = one_device_max_n(op, platform, room, ranks=px * py)
     if bound is None or n is None:
         return None
     rel = "<=" if int(n) <= bound else ">"
@@ -819,7 +902,8 @@ def _resolve_one_device(op: str, mesh_xy, n, spelling: str, room: int | None = N
     """The ``one_device`` guards: a leg row (its bound plans the rounds), the bound,
     and divisibility (route (c) moves face tiles).  Refusals name GATE one_device."""
     platform = mesh_platform(mesh_xy)
-    bound = one_device_max_n(op, platform, room)
+    px, py = _mesh_shape(mesh_xy)
+    bound = one_device_max_n(op, platform, room, ranks=px * py)
     via = "" if spelling == ONE_DEVICE else f" (requested as {spelling!r})"
     if bound is None:
         raise ValueError(
@@ -828,7 +912,6 @@ def _resolve_one_device(op: str, mesh_xy, n, spelling: str, room: int | None = N
             f"{sorted(ONE_DEVICE_MAX_N)}) and no room for a room leg "
             f"(ONE_DEVICE_BY_ROOM: {sorted(ONE_DEVICE_BY_ROOM)}); its per-device bound is "
             f"a measured leg fact or the caller's room.  Use 'off' (native) or 'distributed'.")
-    px, py = _mesh_shape(mesh_xy)
     if n is not None and int(n) > bound:
         raise ValueError(
             f"GATE one_device: {op} backend '{ONE_DEVICE}'{via} at n={int(n)} exceeds "

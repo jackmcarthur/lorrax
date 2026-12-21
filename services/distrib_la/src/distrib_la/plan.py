@@ -544,11 +544,21 @@ def room_class(cache, key, room, build):
     return value
 
 
+def _platform_leg(platform: str | None):
+    """Resolve the :class:`lxkit.PlatformLeg` for a platform key (case-insensitive)."""
+    from lxkit import LEGS, leg_for_platform
+    key = str(platform or "").strip()
+    up = key.upper()
+    if up in LEGS:
+        return LEGS[up]
+    return leg_for_platform(key.lower() if up == "CPU" else key)
+
+
 def _effective_per_node(platform: str = "") -> int:
     """Resolve GPUs/node for intra- vs multi-node routing without breaking CPU/test mocks."""
     from lxkit import memory
-    plat = str(platform or "").strip().upper()
-    default_pn = 8 if plat == "ROCM" else 4
+    leg = _platform_leg(platform)
+    default_pn = int(getattr(leg, "node_devices", 4)) if getattr(leg, "accelerator", False) else 4
     run_info = memory.run()
     run_pn = run_info.get("per_node")
     if run_pn is not None:
@@ -726,15 +736,24 @@ def decide_route(
         )
 
     def _unopened_ctx_bytes() -> int:
-        if mesh is None or str(plat or "").strip().upper() != "CUDA":
+        if mesh is None:
+            return 0
+        leg = _platform_leg(plat)
+        if not getattr(leg, "accelerator", False):
+            return 0
+        leg_ctx = float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0)
+        if leg_ctx <= 0.0 or getattr(leg, "xla_allocator", "") == "bfc":
             return 0
         if str(op or "").strip().lower() == "matmul":
             return 0
         if backend in (NATIVE, ONE_DEVICE, NATIVE2D):
             return 0
-        from distrib_la import _cusolvermp
-        if _cusolvermp.has_context(mesh):
+        if _lx_memory.run().get("distributed_context_open", False):
             return 0
+        if getattr(leg, "has_distributed_cholesky", leg.key == "CUDA"):
+            from distrib_la import _cusolvermp
+            if _cusolvermp.has_context(mesh):
+                return 0
         return int(_lx_memory.contexts().at(ranks_eff))
 
     def _choose_when_fits(rounds: int, tried: int, price: int, fit_why: str) -> RouteDecision:
@@ -1246,7 +1265,8 @@ def _measured_rounds(p, A, args, single: bool = False):
             nb=nb, ranks=ranks, rounds=r, width=width_eff,
             mesh=p.mesh, include_face=not single, phase="first",
         )
-        if platform == "CUDA":
+        leg = _platform_leg(platform)
+        if getattr(leg, "eigh_workspace_external", leg.key == "CUDA"):
             from distrib_la import workspace as _ws
             if p.op == "solve_lu":
                 c_r += int(_ws.local_lu_workspace(p.mesh, n, dtypes[0]))
@@ -1678,11 +1698,13 @@ class Plan:
             if rounds is None:
                 from distrib_la import _one_device as od, resolve as _resolve
                 n = int(A.shape[-1])
+                ranks_m = od._ranks(self.mesh)
                 bound = od._bound(self.op, self.mesh, n, _resolve.one_device_max_n(
-                    self.op, _resolve.mesh_platform(self.mesh), self.budget_bytes))
+                    self.op, _resolve.mesh_platform(self.mesh), self.budget_bytes,
+                    ranks=ranks_m))
                 # one_device's own round rule: against the leg's round row (ONE_DEVICE_ROUND_N,
                 # resolve.one_device_round_n), exactly as _one_device computes it without rounds=.
-                rounds = od.rounds_for(int(A.shape[0]), n, od._ranks(self.mesh),
+                rounds = od.rounds_for(int(A.shape[0]), n, ranks_m,
                                        _resolve.one_device_round_n(
                                            self.op, _resolve.mesh_platform(self.mesh), bound),
                                        int(args[0].shape[-1]) if self.op == "solve_lu" else None)
@@ -1873,7 +1895,7 @@ class Plan:
         if self.backend == ONE_DEVICE:
             from distrib_la import _one_device as od, resolve as _resolve
             platform = _resolve.mesh_platform(self.mesh)
-            bound = _resolve.one_device_max_n(op, platform, self.budget_bytes) or n
+            bound = _resolve.one_device_max_n(op, platform, self.budget_bytes, ranks=ranks) or n
             return od.held_per_rank(nb, n, ranks, _resolve.one_device_round_n(
                 op, platform, bound)) * analytic_op_bytes("eigh", n, dtype)
         face_out = -(-(nb * n * n * item) // ranks)
@@ -1994,8 +2016,9 @@ class Plan:
             # plan was resolved against (resolve.one_device_max_n), so both agree.
             import functools
             from distrib_la import resolve as _resolve
+            ranks_m = int(self.mesh.shape["x"]) * int(self.mesh.shape["y"])
             call = functools.partial(call, max_n=_resolve.one_device_max_n(
-                self.op, _resolve.mesh_platform(self.mesh), self.budget_bytes))
+                self.op, _resolve.mesh_platform(self.mesh), self.budget_bytes, ranks=ranks_m))
             if rounds is not None and key == "many":
                 call = functools.partial(call, rounds=int(rounds))      # Plan._decide's
         if call is not None and self.op == "eigh" and self.backend == "cusolvermp" and key in ("one", "many"):
@@ -2735,11 +2758,12 @@ def _size_routed_library(op: str, requested: str, mesh_xy: Mesh, n, resolved: st
         return False
     from lxkit import memory
     platform = _resolve.mesh_platform(mesh_xy)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     budget = memory.run().get("budget")
-    bound = _resolve.one_device_max_n(op, platform, None if budget is None else int(budget))
+    bound = _resolve.one_device_max_n(
+        op, platform, None if budget is None else int(budget), ranks=px * py)
     if bound is None:
         return False
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     n_i = int(n)
     dec = decide_route(
         op, nb=px * py, n=n_i, mesh=mesh_xy, room=analytic_op_bytes(op, int(bound)),

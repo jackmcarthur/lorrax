@@ -1040,24 +1040,26 @@ def as_q_spill_view(spill) -> QSpillBase:
 
 
 def _verified_local_nvme_dir() -> str | None:
-    from file_io._rank_local_scratch import _SHARED_FS_TYPES, fstype_of_path
-    for env_key in ("BBPATH", "SLURM_TMPDIR"):
-        raw = os.environ.get(env_key, "").strip()
-        if raw and os.path.isdir(raw) and os.access(raw, os.W_OK | os.X_OK):
-            fs = str(fstype_of_path(raw) or "").strip().lower()
-            if fs and fs not in ("tmpfs", "ramfs") and fs not in _SHARED_FS_TYPES:
-                return os.path.abspath(raw)
-    return None
+    from common.gpu_utils import node_local_nvme_dir
+    return node_local_nvme_dir()
 
 
 def _prefer_verified_local_nvme(chosen: str) -> str:
     if not (nvme := _verified_local_nvme_dir()):
         return chosen
     from file_io._rank_local_scratch import _SHARED_FS_TYPES, fstype_of_path
-    chosen_abs, pscratch = os.path.abspath(chosen), os.environ.get("PSCRATCH", "").strip()
-    ps_abs = (os.path.abspath(pscratch).rstrip("/") or "/") if pscratch else ""
+    chosen_abs = os.path.abspath(chosen)
+    shared_roots = []
+    for env_key in ("PSCRATCH", "SCRATCH", "MEMBERWORK"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            shared_roots.append(os.path.abspath(raw).rstrip("/") or "/")
+    under_shared_env = any(
+        chosen_abs == root or chosen_abs.startswith(root + "/")
+        for root in shared_roots
+    )
     fs_c = str(fstype_of_path(chosen_abs) or "").strip().lower()
-    return nvme if ((ps_abs and (chosen_abs == ps_abs or chosen_abs.startswith(ps_abs + "/"))) or (fs_c and fs_c in _SHARED_FS_TYPES)) else chosen
+    return nvme if (under_shared_env or (fs_c and fs_c in _SHARED_FS_TYPES)) else chosen
 
 
 def resolve_scratch_dir(*objs, fallback=None, prefer_non_dvs: bool = False) -> str | None:

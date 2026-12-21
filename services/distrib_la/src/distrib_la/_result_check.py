@@ -1143,6 +1143,33 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
 _HOST_CALLBACK_SITES: set = set()
 
 
+def _traced_notice_callback_safe() -> bool:
+    """Standalone guard for diagnostic ``jax.debug.callback`` inside ``raise_if_failed``.
+
+    Requires a local CPU device (otherwise JAX raises ``RuntimeError``) and skips
+    diagnostic host callbacks on non-CPU, non-CUDA accelerators running JAX ``< 0.10``
+    (e.g. Frontier ROCm JAX 0.9.1) so persistent compilation caching stays intact.
+    """
+    try:
+        if not jax.local_devices(backend="cpu"):
+            return False
+    except Exception:                                      # noqa: BLE001
+        return False
+    try:
+        if str(jax.default_backend()).lower() == "cpu":
+            return True
+        from lxkit import device_vendor
+        local = jax.local_devices()
+        vendor = device_vendor(local[0]) if local else "cpu"
+        if vendor in ("cpu", "cuda"):
+            return True
+        import jax.version as jv
+        vi = tuple(getattr(jv, "__version_info__", ()))
+        return vi >= (0, 10)
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
 def raise_if_failed(status, op, n, dtype, site):
     """An eager call's notices and refusal: raise by name when any matrix failed every attempt.
 
@@ -1165,8 +1192,9 @@ def raise_if_failed(status, op, n, dtype, site):
                       f"distrib_la.checked_program",
                       file=sys.stderr, flush=True)
             _HOST_CALLBACK_SITES.add(site)
-            jax.debug.callback(lambda failed, errors: _notices((failed, errors), op, int(n), dtype, site,
-                                                               final=True), *status)
+            if _traced_notice_callback_safe():
+                jax.debug.callback(lambda failed, errors: _notices((failed, errors), op, int(n), dtype, site,
+                                                                   final=True), *status)
         return
     failed = _flag(status, n, dtype)          # every rank: the failure and notice bits, one read
     _notices(status, op, n, dtype, site, final=True)

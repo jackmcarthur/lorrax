@@ -196,15 +196,17 @@ def _haydock_scan_steps(
             still_alive.reshape(bcast), r / safe_b.reshape(bcast), 0.0))
         s_prev_next = constrain(jnp.where(still_alive.reshape(bcast), s_curr, 0.0))
         if stride > 0:
-            step1 = step0 + local_idx + jnp.int32(1)
-            should_log = ((step1 % jnp.int32(stride)) == 0) | (step1 == tot)
+            from runtime.jax_support import jit_debug_callback, jit_debug_callback_safe
+            if jit_debug_callback_safe():
+                step1 = step0 + local_idx + jnp.int32(1)
+                should_log = ((step1 % jnp.int32(stride)) == 0) | (step1 == tot)
 
-            def _emit(cb_args):
-                s_v, t_v, b_v = cb_args
-                jax.debug.callback(_haydock_progress_cb, s_v, t_v, b_v, ordered=False)
-                return ()
+                def _emit(cb_args):
+                    s_v, t_v, b_v = cb_args
+                    jit_debug_callback(_haydock_progress_cb, s_v, t_v, b_v, ordered=False)
+                    return ()
 
-            lax.cond(should_log, _emit, lambda _: (), (step1, tot, jnp.max(b_next)))
+                lax.cond(should_log, _emit, lambda _: (), (step1, tot, jnp.max(b_next)))
         return (s_next, s_prev_next, b_next, still_alive), (a, b_next)
 
     def _step_noop(args):

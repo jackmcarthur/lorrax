@@ -503,6 +503,14 @@ def _install_atomic_lru_cache_put_patch() -> None:
     Writing to a unique sibling ``.<name>.tmp.<host>.<pid>.<tid>`` and
     publishing with ``os.replace`` eliminates torn reads completely.
     """
+    from runtime.jax_support import probe_lru_cache_internals
+
+    ok, reason = probe_lru_cache_internals()
+    if not ok:
+        _debug_say(
+            f"atomic LRUCache.put patch skipped ({reason}); using stock LRUCache.put."
+        )
+        return
     try:
         from jax._src import lru_cache as _lru
     except ImportError:
@@ -533,7 +541,18 @@ def _install_atomic_lru_cache_put_patch() -> None:
 
     @functools.wraps(orig_put)
     def _atomic_put(self, key: str, value: bytes) -> None:
-        if not getattr(self, "_is_local", True):
+        if (
+            not getattr(self, "_is_local", True)
+            or not hasattr(self, "path")
+            or not hasattr(self, "eviction_enabled")
+            or not callable(getattr(self, "_evict_if_needed", None))
+        ):
+            return orig_put(self, key, value)
+        if self.eviction_enabled and not (
+            hasattr(self, "max_size")
+            and hasattr(self, "lock")
+            and hasattr(self, "lock_timeout_secs")
+        ):
             return orig_put(self, key, value)
         if not key:
             raise ValueError("key cannot be empty")
@@ -761,6 +780,14 @@ def _install_node_local_cache_writer_patch() -> None:
     When ``cache_path`` is node-local (e.g., ``/tmp`` on multi-node runs), Nodes 1..N-1
     otherwise never write and cold-compile every module on every warm run.
     """
+    from runtime.jax_support import probe_cache_write_signature
+
+    ok, reason = probe_cache_write_signature()
+    if not ok:
+        _debug_say(
+            f"node-local cache writer patch skipped ({reason}); using process-0-only writes."
+        )
+        return
     from jax._src import compilation_cache as _cc
     from jax._src import compiler as _compiler
     from jax._src import config as _jax_config
@@ -773,10 +800,14 @@ def _install_node_local_cache_writer_patch() -> None:
 
     @functools.wraps(orig_write)
     def _node_local_cache_write(cache_key, compile_time_secs, module_name,
-                                backend, executable):
+                                backend, executable, *extra, **kwargs):
         if _STATE.proc_idx == 0 or not _STATE.is_cache_writer:
             return orig_write(cache_key, compile_time_secs, module_name,
-                              backend, executable)
+                              backend, executable, *extra, **kwargs)
+        # JAX 0.9.1 passes ``host_callbacks`` as a 6th parameter and skips caching when non-empty.
+        host_callbacks = extra[0] if extra else kwargs.get("host_callbacks")
+        if host_callbacks:
+            return
         min_compile_time = _jax_config.persistent_cache_min_compile_time_secs.value
         if compile_time_secs < min_compile_time:
             return
@@ -795,6 +826,7 @@ def _install_node_local_cache_writer_patch() -> None:
                 f"'{module_name}': {type(exc).__name__}: {exc}")
 
     _compiler._cache_write = _node_local_cache_write
+    _compiler._lorrax_node_local_writer_orig = orig_write
     _compiler._lorrax_node_local_writer_installed = True
 
 

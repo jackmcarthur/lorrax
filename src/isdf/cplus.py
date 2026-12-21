@@ -90,8 +90,18 @@ def _pad_eigenmode_exclude(lam, V, *, pad_mask=None, n_logical: int | None = Non
         axis=-2,
     )
     n_pad = jnp.sum(pad_m.astype(jnp.int32))
-    order = jnp.argsort(-w_pad, axis=-1)
-    rank_pos = jnp.argsort(order, axis=-1)
+    order = jnp.argsort(-w_pad, axis=-1).astype(jnp.int32)
+    n_ord = int(order.shape[-1])
+    flat_b = int(np.prod(order.shape[:-1])) if order.ndim > 1 else 1
+    b_idx = jnp.arange(flat_b, dtype=jnp.int32)[:, None]
+    # O(n) scatter avoids jnp.argsort(order), which triggers XLA 0.9.1 ROCm
+    # permutation_sort_simplifier HLO verification crash (s32[] vs s64[]).
+    rank_pos = (
+        jnp.zeros((flat_b, n_ord), dtype=jnp.int32)
+        .at[b_idx, order.reshape(flat_b, n_ord)]
+        .set(jnp.arange(n_ord, dtype=jnp.int32)[None, :])
+        .reshape(order.shape)
+    )
     return rank_pos < n_pad
 
 

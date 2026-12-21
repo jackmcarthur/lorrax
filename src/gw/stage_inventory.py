@@ -543,13 +543,22 @@ def _sigma_platform_spec(d: Deck, P: int, *, static: bool, platform: str = "CUDA
                          mesh_shape: tuple[int, int] | None = None,
                          nb_override: int | None = None):
     """Shared analytical Sigma sizes, orbit cuts, and kconv scratch builder for ``d`` at ``P``."""
-    from ffi.fft import kdft_kbox_refusal, kdft_refusal, klead_unfold_scratch_bytes
+    from ffi.fft import (
+        kdft_kbox_m7_scratch_bytes,
+        kdft_kbox_refusal,
+        kdft_kbox_wparent_refusal,
+        kdft_kbox_wparent_scratch_bytes,
+        kdft_refusal,
+        klead_unfold_scratch_bytes,
+    )
     px, py = _mesh_shape(P, mesh_shape)
     u = _units(d, P, mesh_shape=mesh_shape)
     plat_u = str(platform or "CUDA").strip().upper()
-    fused_w = plat_u == "CUDA"
+    is_cuda = (plat_u == "CUDA")
+    rocm_wparent_ok = (plat_u == "ROCM") and (kdft_kbox_wparent_refusal(d.kgrid, d.ns, 1, 1) == "")
+    fused_w = is_cuda or rocm_wparent_ok
     rocm_kbox_ok = (plat_u == "ROCM") and (kdft_kbox_refusal(d.kgrid, d.ns) == "")
-    stores_rows_in_kernel = fused_w or rocm_kbox_ok
+    stores_rows_in_kernel = is_cuda or (rocm_kbox_ok and not rocm_wparent_ok)
     rocm_hipfft_fallback = (
         (plat_u == "ROCM") and (not rocm_kbox_ok) and (kdft_refusal(d.kgrid) != "")
     )
@@ -568,9 +577,15 @@ def _sigma_platform_spec(d: Deck, P: int, *, static: bool, platform: str = "CUDA
     cuts_fn = lambda: range(g, mu_loc, g)
 
     def scratch_for(nu_val: int):
-        if fused_w:
+        if is_cuda:
             return lambda rows: klead_unfold_scratch_bytes(
                 d.kgrid, d.ns, int(rows) * int(nu_val), optin=OPTIN_SMEM, fused_w=True)
+        if rocm_wparent_ok:
+            return lambda rows: kdft_kbox_wparent_scratch_bytes(
+                d.kgrid, d.ns, int(rows) * int(nu_val))
+        if rocm_kbox_ok:
+            return lambda rows: kdft_kbox_m7_scratch_bytes(
+                d.kgrid, d.ns, int(rows) * int(nu_val))
         if rocm_hipfft_fallback:
             return lambda rows: klead_unfold_scratch_bytes(
                 d.kgrid, d.ns, int(rows) * int(nu_val), optin=0, fused_w=False)

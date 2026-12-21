@@ -506,8 +506,8 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     ``lorrax_kdft_kconv_parent`` engages with dynamic ``q_rows``; CUDA keeps
     ``equal_windows`` on ``lorrax_mathdx_kconv_parent`` and CPU uses ``fftw``.
     """
-    from distrib_la import gemm_plan, mesh_platform
-    from common.fft_helpers import make_fused_conv_kparent
+    from distrib_la import gemm_plan
+    from common.fft_helpers import kconv_backend, make_fused_conv_kparent
     mesh = plan.mesh_xy
     r_plan = plan if right_plan is None else right_plan
     np_, ns, mu_l, nb_l = map(int, shape)
@@ -554,10 +554,11 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     in_kernel_qsel = (not complete) or bool(fft_close)
     in_kernel_close = bool(complete) and bool(fft_close)
     # equal_windows in Mode 1 requires coef_l == coef_r (true for ns <= 2) and is
-    # gated to CUDA so ROCm stays on lorrax_kdft_kconv_parent (which requires
-    # not equal_windows and q_static is None and not stacked).
+    # gated on mathdx backend capability (matching make_fused_conv_kparent) so ROCm
+    # stays on lorrax_kdft_kconv_parent (which requires not equal_windows and
+    # q_static is None and not stacked), while CUDA mathdx keeps equal_windows=True.
     eq_hoist = bool(equal_windows) and (not separate_lr)
-    m1_eq_win = eq_hoist and (ns != 4) and (mesh_platform(mesh) == "CUDA")
+    m1_eq_win = eq_hoist and (ns != 4) and (kconv_backend(mesh, kgrid) == "mathdx")
     pair = make_fused_conv_kparent(
         mesh, kgrid, hs, (ml, width),
         perm_l=np.arange(hs), phase_l=np.ones(hs),
@@ -1807,8 +1808,17 @@ def _close_the_cut(spectrum, keep, *, where: str, exclude=None):
         interior = (c > n_pad) & (c < n)
         c_new = jnp.where(interior, first_gap + 1, c)
         keep_ord_new = (jnp.arange(n) >= c_new[..., None]) & (~excl_ord)
-        inv_order_p = jnp.argsort(order_p, axis=-1)
-        keep_new = jnp.take_along_axis(keep_ord_new, inv_order_p, axis=-1)
+        order_p_i32 = order_p.astype(jnp.int32)
+        flat_b = int(np.prod(order_p.shape[:-1])) if order_p.ndim > 1 else 1
+        b_idx = jnp.arange(flat_b, dtype=jnp.int32)[:, None]
+        # O(n) scatter avoids jnp.argsort(order_p), which triggers XLA 0.9.1 ROCm
+        # permutation_sort_simplifier HLO verification crash (s32[] vs s64[]).
+        keep_new = (
+            jnp.zeros((flat_b, n), dtype=jnp.bool_)
+            .at[b_idx, order_p_i32.reshape(flat_b, n)]
+            .set(keep_ord_new.reshape(flat_b, n))
+            .reshape(order_p.shape)
+        )
         n_post = jnp.sum(keep_new, axis=-1)
         return keep_new, {"closure": (n_pre, n_post)}
     n_pre = jnp.sum(keep, axis=-1)

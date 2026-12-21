@@ -45,6 +45,16 @@ def _tile_bytes_default() -> float:
         return DEFAULT_TILE_BYTES
 
 
+def _platform_leg(platform: str | None):
+    """Resolve the :class:`lxkit.PlatformLeg` for a platform/backend string."""
+    from lxkit import LEGS, leg_for_platform
+    key = str(platform or "").strip()
+    up = key.upper()
+    if up in LEGS:
+        return LEGS[up]
+    return leg_for_platform(key.lower() if up == "CPU" else key)
+
+
 def fmt_gb(nbytes: float) -> str:
     """Decimal GB string (``0.47 GB``, ``18.42 GB``)."""
     return f"{max(0.0, float(nbytes)) / GB:.2f} GB"
@@ -202,16 +212,19 @@ def device_memory_limits(
         b = 0.8 * tot
     if lim <= 0.0 and b > 0.0:
         lim = b
+    from lxkit import LEGS as _LEGS, accelerator_legs as _accel_legs
+    accel_keys = {leg.key.upper() for leg in _accel_legs()}
+    known_keys = {k.upper() for k in _LEGS}
     ffi_plat = str(facts.get("ffi_platform") or "").strip().upper()
     raw_backend = str(facts.get("backend") or "").strip().upper()
     live_mesh = getattr(runtime, "mesh", None) if runtime is not None else None
-    if ffi_plat in ("ROCM", "CUDA"):
+    if ffi_plat in accel_keys:
         backend = ffi_plat
     elif live_mesh is not None and hasattr(live_mesh, "devices"):
         try:
             from distrib_la import mesh_platform as _mesh_platform
             _mp = str(_mesh_platform(live_mesh)).strip().upper()
-            backend = _mp if _mp in ("CUDA", "ROCM", "CPU") else (raw_backend or "CPU")
+            backend = _mp if _mp in known_keys else (raw_backend or "CPU")
         except Exception:  # noqa: BLE001
             backend = raw_backend or "CPU"
     elif raw_backend == "GPU":
@@ -679,15 +692,23 @@ def _evaluate_gw_stage_model(
     bisp_extra_f = (2.0 * c128 * n_par * int(u["nb_face"]) * max(ns, 2) * mu_t / ranks) if bispinor else 0.0
     bisp_extra_v = (6.0 * c128 * nq * mu_t * mu_t / ranks) if bispinor else 0.0
     plat_u = str(backend or "CUDA").strip().upper()
+    leg = _platform_leg(plat_u)
+    is_accel = bool(getattr(leg, "accelerator", False))
+    is_cpu = not is_accel
+    # Capabilities from lxkit.LEGS:
+    # - has_donated_dist_la: native distributed LA provider with in-place buffer
+    #   donation (cuSOLVERMp on CUDA: 4*M vs 6*M 1-q face eigh, 3*M vs 4*M donated LU).
+    # - dist_ctx_withheld: BFC arenas withhold outside/peer allowances in pool_reservation
+    #   (first_withheld=True), and legs with distributed_context[0] == 0 (ROCm ELPA pool
+    #   inside the XLA BFC arena) never incur a pending external context charge.
+    has_donated_dist_la = bool(getattr(leg, "has_distributed_cholesky", leg.key == "CUDA"))
+    dist_ctx_base = (
+        float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0) if is_accel else 0.0
+    )
+    dist_ctx_withheld = (getattr(leg, "xla_allocator", "") == "bfc") or (dist_ctx_base <= 0.0)
     ctx1, ctx2 = inv._platform_contexts(plat_u, ranks=ranks)
-    is_cpu = plat_u == "CPU"
-    is_rocm = plat_u == "ROCM"
-    is_cuda_plat = plat_u == "CUDA"
-    # On P=1 (no distributed communicator), distributed/second contexts are 0.
-    # On ROCm/Frontier (BFC arena), pool_reservation already withheld distributed_context
-    # outside bytes_limit, so ctx1 is never pending at stage time.
-    ctx1_pending = 0.0 if (ranks <= 1 or is_rocm) else ctx1
-    ctx2_eff = 0.0 if ranks <= 1 else ctx2
+    ctx1_pending = 0.0 if (ranks <= 1 or is_cpu or dist_ctx_withheld) else ctx1
+    ctx2_eff = 0.0 if (ranks <= 1 or is_cpu) else ctx2
     tiles_mesh = (mu % px == 0 and mu % py == 0)
     trace = "Wave 24 calibrated inventory"
     st_inv: dict[str, tuple[tuple[str, object], ...]] = {}
@@ -752,7 +773,7 @@ def _evaluate_gw_stage_model(
     _query_lu_ws = None
     if mode != "x_only":
         qc = dyson_q_chunk(mu, n_q_scr, ranks, budget, contexts=dyson_contexts,
-                           allocator_room=alloc_room_est, donate_lu=is_cuda_plat)
+                           allocator_room=alloc_room_est, donate_lu=has_donated_dist_la)
 
         def _query_lu_ws(tier: int, *, ar_override: float | None = None):
             if ranks <= 1:
@@ -820,10 +841,11 @@ def _evaluate_gw_stage_model(
         coul_local_ws = float(max(1, q_per_rank)) * single_eigh_ws
         fac_core_loc = coul_base_res + coul_local_ws
     cpu_eigh_pool = (2.5 * M) if is_cpu else 0.0
-    # Wave 28F: CUDA cuSOLVERMp in-place buffer donation eliminates the 2*M
-    # C++ transpose scratch on 1-q face eigh (4*M vs 6*M on ROCm/CPU).
+    # Wave 28F: legs with donated distributed LA (cuSOLVERMp) eliminate the 2*M
+    # C++ transpose scratch on 1-q face eigh (4*M vs 6*M on non-donated legs).
     dist_eigh_extra = (
-        ((3.0 * M if nq > 1 else 4.0 * M) if is_cuda_plat else (5.0 * M if nq > 1 else 6.0 * M))
+        ((3.0 * M if nq > 1 else 4.0 * M) if has_donated_dist_la
+         else (5.0 * M if nq > 1 else 6.0 * M))
         + ctx1_pending
         + cpu_eigh_pool
     )
@@ -924,7 +946,7 @@ def _evaluate_gw_stage_model(
                 z_plan,
                 n_q_selected=nq,
                 is_cpu=is_cpu,
-                is_cuda=is_cuda_plat,
+                is_cuda=has_donated_dist_la,
                 psi_face_bytes=F,
                 m_bytes=M,
                 budget_bytes=budget,
@@ -1242,10 +1264,10 @@ def _evaluate_gw_stage_model(
                     (dist_eigh_extra + M) if fac_dist_1q_host else dist_eigh_extra,
                     ("F vacated (C/B 1-q host)" if fac_vacate_f
                      else ("faces (C/B 1-q host)" if fac_dist_1q_host else "faces + C/B")),
-                    ("1-q host-staged face eigh 4*M + contexts" if is_cuda_plat
+                    ("1-q host-staged face eigh 4*M + contexts" if has_donated_dist_la
                      else "1-q host-staged face eigh 6*M + contexts")
                      if fac_dist_1q_host else
-                    ("1-q in-place face eigh (Q+3) M + contexts" if is_cuda_plat
+                    ("1-q in-place face eigh (Q+3) M + contexts" if has_donated_dist_la
                      else "1-q in-place face eigh (Q+5) M + contexts"),
                     ranks)),
             )
@@ -1326,7 +1348,7 @@ def _evaluate_gw_stage_model(
         dyson_room_res = max(0.0, alloc_room_est)
         loc_p, dist_p = dyson_route_prices(
             mu, n_q_scr, ranks, ctx_term, lu_ws, q_chunk=qc,
-            donate_cuda=is_cuda_plat, room_bytes=dyson_room_res,
+            donate_cuda=has_donated_dist_la, room_bytes=dyson_room_res,
         )
         beside_b = F + bisp_extra_f + bisp_extra_v
         dyson_local_total = float(loc_p.bytes()) + beside_b
@@ -1393,10 +1415,10 @@ def _evaluate_gw_stage_model(
                 vac_budget = max(0.0, budget - bisp_extra_f - bisp_extra_v)
                 dyson_room_vac = float(dyson_room(
                     mu, n_q_scr, ranks, vac_budget, dyson_contexts, vac_budget,
-                    q_chunk=1, host_staged_tier=2, donate_lu=is_cuda_plat,
+                    q_chunk=1, host_staged_tier=2, donate_lu=has_donated_dist_la,
                 ))
                 panel_cap_t2 = float(dyson_panel_cap_bytes(M, dyson_room_vac, width=1))
-                if is_cuda_plat:
+                if has_donated_dist_la:
                     dyson_t2_core_vac = max(3.0 * M + lu_new, 3.0 * M + panel_cap_t2)
                 else:
                     dyson_t2_static_vac = max(4.0 * M + lu_new, 4.0 * M + panel_cap_t2)
@@ -2117,20 +2139,21 @@ def build_gw_memory_plan(
     kgrid_ok = bool(kgrid and len(kgrid) == 3 and all(int(x) > 0 for x in kgrid))
     ranks = max(1, int(mesh_shape[0])) * max(1, int(mesh_shape[1]))
     plat_u = str(backend or "CUDA").strip().upper()
-    is_cpu_plan = plat_u == "CPU"
+    leg = _platform_leg(plat_u)
+    is_cpu_plan = not bool(getattr(leg, "accelerator", False))
     if is_cpu_plan:
         rpn_eff = None
         node_tot_eff = None
         host_budget_eff = None
         eval_host_budget = None
     else:
-        default_rpn = 8 if plat_u == "ROCM" else 4
+        default_rpn = max(1, int(getattr(leg, "node_devices", 4)))
         rpn_eff = (
             max(1, int(ranks_per_node))
             if (ranks_per_node is not None and int(ranks_per_node) > 0)
             else min(ranks, default_rpn)
         )
-        default_node_tot = (512.0 * float(1024 ** 3)) if plat_u == "ROCM" else (256.0 * GB)
+        default_node_tot = (float(inv.host_share_for_platform(plat_u)) / 0.8) * float(default_rpn)
         if host_node_total_bytes is not None and float(host_node_total_bytes) > 0.0:
             node_tot_eff = float(host_node_total_bytes)
             host_budget_eff = (
@@ -2832,8 +2855,12 @@ def build_kmeans_memory_plan(
     del refine_step
     lim_ref = float(limit_bytes or total_bytes or budget_bytes or (80e9))
     backend_u = str(backend).upper()
-    is_cuda = backend_u == "CUDA"
-    is_rocm = backend_u == "ROCM"
+    leg = _platform_leg(backend_u)
+    is_accel = bool(getattr(leg, "accelerator", False))
+    has_dist_chol = bool(getattr(leg, "has_distributed_cholesky", leg.key == "CUDA"))
+    dist_ctx_base = (
+        float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0) if is_accel else 0.0
+    )
 
     def _face_refine_bytes(p: int) -> tuple[float, float, str, str]:
         from centroid.refine_face import (
@@ -2861,15 +2888,15 @@ def build_kmeans_memory_plan(
         n_pad_own = -(-nc // lcm) * lcm
         on_mesh = _owners_matrix_bytes(n_pad_own, n_q_eff, nd) > (0.5 * lim_ref)
         route = "mesh" if on_mesh else "owners"
-        use_chol = on_mesh and (m_px == m_py) and (is_cuda or is_rocm)
+        use_chol = on_mesh and (m_px == m_py) and is_accel
         ws_b = 0.0
         ctx_b = 0.0
         n_pad_m = -(-nc // nd) * nd
-        if on_mesh and is_cuda:
+        if on_mesh and has_dist_chol:
             local = max(1, n_pad_m // m_px)
             ws_b = float(max(512 << 20, 10 * (local + 256) * 256 * 16))
-            ctx_b = float(1.0e9 if use_chol else 2.0e9)
-        elif on_mesh and is_rocm:
+            ctx_b = float(1.0e9 if use_chol else 2.0e9) if dist_ctx_base > 0.0 else 0.0
+        elif on_mesh and is_accel:
             face_tile = c128 * (n_pad_m // m_px) * (n_pad_m // m_py)
             ws_b = float(2.0 * face_tile) if use_chol else 0.0
             ctx_b = 0.0
@@ -3152,8 +3179,9 @@ def build_downfold_memory_plan(
     n_lr = max(1, int(n_lr_channels)) if w0_lr_on else 0
     ng = max(0, int(ngkmax))
     backend_u = str(backend).strip().upper()
-    is_cpu = (backend_u == "CPU")
-    is_cuda = (backend_u == "CUDA")
+    leg = _platform_leg(backend_u)
+    is_cpu = not bool(getattr(leg, "accelerator", False))
+    has_donated_eigh = bool(getattr(leg, "has_distributed_cholesky", leg.key == "CUDA"))
     lin_norm = str(linalg or "auto").strip().lower()
     single_dist_thresh = _single_dist_bytes()
     strip_bytes = float(64 << 20)
@@ -3162,7 +3190,7 @@ def build_downfold_memory_plan(
     def _eigh_price(n_mat: int, p: int) -> tuple[float, str, str, str]:
         m_face = c128 * n_mat * n_mat / p
         local_ws = 5.5 * c128 * n_mat * n_mat
-        dist_ws = (4.0 if is_cuda else 6.0) * m_face
+        dist_ws = (4.0 if has_donated_eigh else 6.0) * m_face
         if lin_norm == "distributed":
             return dist_ws, "O(1)", "distributed-face", "linalg=distributed"
         if lin_norm == "local":

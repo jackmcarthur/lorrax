@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,7 +12,12 @@ from typing import Any
 
 import numpy as np
 
-DEFAULT_BASELINE_PATH = Path(__file__).resolve().parent / "baselines" / "perlmutter_1n40g.json"
+_BASELINES_DIR = Path(__file__).resolve().parent / "baselines"
+DEFAULT_BASELINE_PATH = _BASELINES_DIR / "perlmutter_1n40g.json"
+FRONTIER_BASELINE_PATH = _BASELINES_DIR / "frontier_4gcd.json"
+_MASKED_VISIBILITY = frozenset({"", "-1", "nodevfiles", "none"})
+_ROCM_DEVICE_TOKENS = ("rocm", "mi250", "mi300", "mi210", "amd", "instinct", "radeon", "gfx")
+_CUDA_DEVICE_TOKENS = ("cuda", "nvidia", "a100", "h100", "b200")
 
 DEFAULT_TOLERANCES: dict[str, float | int] = {
     "hbm_peak_ratio_max": 1.15,
@@ -34,8 +40,6 @@ _MIB = float(1 << 20)
 def is_rank0() -> bool:
     """Return True on rank 0 without forcing premature JAX backend initialization."""
     try:
-        import sys
-
         if getattr(sys.modules.get("jax._src.xla_bridge"), "_backends", None):
             import jax
 
@@ -47,6 +51,120 @@ def is_rank0() -> bool:
         if raw.isdigit():
             return int(raw) == 0
     return True
+
+
+def _vendor_from_devices(devs) -> str:
+    """Return ``'rocm'``, ``'cuda'``, or ``''`` from a sequence of JAX devices."""
+    if not devs:
+        return ""
+    try:
+        from lxkit import device_vendor
+    except Exception:  # noqa: BLE001
+        device_vendor = None
+    for dev in devs:
+        if device_vendor is not None:
+            try:
+                vendor = str(device_vendor(dev) or "").lower()
+                if vendor in ("rocm", "cuda"):
+                    return vendor
+            except Exception:  # noqa: BLE001
+                pass
+        client = getattr(dev, "client", None)
+        text = " ".join(
+            str(s or "")
+            for s in (
+                getattr(dev, "device_kind", ""),
+                getattr(client, "platform", ""),
+                getattr(client, "platform_version", ""),
+                getattr(dev, "platform", ""),
+            )
+        ).lower()
+        if any(tok in text for tok in _ROCM_DEVICE_TOKENS):
+            return "rocm"
+        if any(tok in text for tok in _CUDA_DEVICE_TOKENS):
+            return "cuda"
+    return ""
+
+
+def _detect_live_vendor(mesh=None) -> str:
+    """Detect ``'rocm'`` vs ``'cuda'`` without forcing premature JAX backend initialization."""
+    if mesh is not None:
+        devs = (
+            list(mesh.local_devices)
+            if hasattr(mesh, "local_devices")
+            else list(getattr(mesh, "devices", np.empty(0)).flat)
+        )
+        vendor = _vendor_from_devices(devs)
+        if vendor:
+            return vendor
+
+    if getattr(sys.modules.get("jax._src.xla_bridge"), "_backends", None):
+        try:
+            import jax
+
+            vendor = _vendor_from_devices(list(jax.local_devices()))
+            if vendor:
+                return vendor
+        except Exception:  # noqa: BLE001
+            pass
+
+    first_plat = (os.environ.get("JAX_PLATFORMS") or "").split(",")[0].strip().lower()
+    if first_plat == "cpu":
+        return "cpu"
+
+    try:
+        from lxkit import installed_plugin_leg, leg_for_jax_platform, process_accelerator_leg
+
+        leg = process_accelerator_leg()
+        if leg is not None:
+            return str(leg.vendor).lower()
+        if first_plat:
+            leg = leg_for_jax_platform(first_plat)
+            if leg is not None:
+                return str(leg.vendor).lower()
+    except Exception:  # noqa: BLE001
+        installed_plugin_leg = None
+
+    for var in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+        val = (os.environ.get(var) or "").strip().lower()
+        if val not in _MASKED_VISIBILITY:
+            return "rocm"
+    cuda_vis = (os.environ.get("CUDA_VISIBLE_DEVICES") or "").strip().lower()
+    if cuda_vis not in _MASKED_VISIBILITY:
+        return "cuda"
+
+    if installed_plugin_leg is not None:
+        try:
+            leg = installed_plugin_leg()
+            if leg is not None:
+                return str(leg.vendor).lower()
+        except Exception:  # noqa: BLE001
+            pass
+    return ""
+
+
+def resolve_baseline_path(
+    baseline_path: str | Path | None = None,
+    *,
+    mesh=None,
+) -> Path:
+    """Resolve the stress baseline JSON from explicit arg, ``LORRAX_STRESS_BASELINE``, or live platform."""
+    if baseline_path is not None:
+        return Path(baseline_path)
+    env_override = (os.environ.get("LORRAX_STRESS_BASELINE") or "").strip()
+    if env_override:
+        cand = Path(env_override)
+        if cand.is_file() or cand.is_absolute() or os.sep in env_override:
+            return cand
+        named = _BASELINES_DIR / (
+            env_override if env_override.endswith(".json") else f"{env_override}.json"
+        )
+        if named.is_file():
+            return named
+        return cand
+    if _detect_live_vendor(mesh=mesh) == "rocm":
+        return FRONTIER_BASELINE_PATH
+    return DEFAULT_BASELINE_PATH
 
 
 def _local_gpu_devices(mesh=None) -> list:
@@ -143,7 +261,6 @@ def trim_host_heap() -> None:
     """
     try:
         import ctypes
-        import sys
 
         if sys.platform.startswith("linux"):
             libc = ctypes.CDLL("libc.so.6")
@@ -284,13 +401,14 @@ class BaselineLedger:
         self,
         baseline_path: str | Path | None = None,
         *,
+        mesh=None,
         hbm_peak_ratio_max: float | None = None,
         wall_ms_ratio_max: float | None = None,
         hbm_leak_mib_max: float | None = None,
         rss_leak_mib_max: float | None = None,
         extra_compiles_max: int | None = None,
     ) -> None:
-        self.baseline_path = Path(baseline_path) if baseline_path is not None else DEFAULT_BASELINE_PATH
+        self.baseline_path = resolve_baseline_path(baseline_path, mesh=mesh)
         self.suite_start_s = time.perf_counter()
         self.records: dict[str, MetricRecord] = {}
         self._baseline: dict[str, Any] = self._load_baseline()
@@ -326,7 +444,7 @@ class BaselineLedger:
         if not self.baseline_path.is_file():
             return {
                 "schema_version": 1,
-                "platform": "perlmutter_1n40g",
+                "platform": self.baseline_path.stem,
                 "calibrated": False,
                 "tolerances": dict(DEFAULT_TOLERANCES),
                 "benchmarks": {},
@@ -336,6 +454,10 @@ class BaselineLedger:
         if not isinstance(data, dict):
             raise ValueError(f"Invalid baseline JSON in {self.baseline_path}")
         return data
+
+    @property
+    def platform(self) -> str:
+        return str(self._baseline.get("platform") or self.baseline_path.stem)
 
     @property
     def calibrated(self) -> bool:
@@ -487,7 +609,7 @@ class BaselineLedger:
         sep = "-" * len(hdr)
         lines = [
             "",
-            f"=== LORRAX Stress Scorecard (calibrated={self.calibrated}, elapsed={self.elapsed_s:.2f}s) ===",
+            f"=== LORRAX Stress Scorecard (platform={self.platform}, calibrated={self.calibrated}, elapsed={self.elapsed_s:.2f}s) ===",
             hdr,
             sep,
         ]
@@ -516,7 +638,7 @@ class BaselineLedger:
         try:
             return subprocess.check_output(
                 ["git", "rev-parse", "--short", "HEAD"],
-                cwd=str(self.baseline_path.parents[3]),
+                cwd=str(Path(__file__).resolve().parents[2]),
                 text=True,
                 stderr=subprocess.DEVNULL,
             ).strip()
@@ -527,7 +649,7 @@ class BaselineLedger:
         """Merge recorded benchmarks into ``self.baseline_path`` (rank 0 only)."""
         merged = dict(self._baseline)
         merged["schema_version"] = int(merged.get("schema_version", 1))
-        merged["platform"] = str(merged.get("platform", "perlmutter_1n40g"))
+        merged["platform"] = str(merged.get("platform") or self.baseline_path.stem)
         merged["tolerances"] = dict(self.tolerances)
         merged["warn_tolerances"] = dict(self.warn_tolerances)
         merged["updated_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -548,6 +670,8 @@ class BaselineLedger:
                 saw_gpu = True
         if saw_gpu:
             merged["calibrated"] = True
+            if "status" in merged:
+                merged["status"] = "calibrated"
         merged["benchmarks"] = benches
         self.baseline_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.baseline_path.with_suffix(".json.tmp")
@@ -563,6 +687,8 @@ class BaselineLedger:
         out_path = out_dir / "stress_report.json"
         payload = {
             "schema_version": 1,
+            "platform": self.platform,
+            "baseline_path": str(self.baseline_path),
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "git_sha": self._git_sha(),
             "calibrated": self.calibrated,

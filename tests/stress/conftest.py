@@ -73,18 +73,43 @@ def _existing_runtime_mesh():
     return None
 
 
+def _launcher_world_size() -> int:
+    """Return MPI/Slurm world size from launcher env (defaults to 1)."""
+    for var in ("SLURM_NTASKS", "OMPI_COMM_WORLD_SIZE", "PMI_SIZE"):
+        raw = (os.environ.get(var) or "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    return 1
+
+
+def _non_square_skip_msg(world: int, n_dev: int) -> str:
+    return (
+        f"stress_gpu requires a square device mesh matching world size "
+        f"(got world={world}, devices={n_dev}). "
+        "Frontier 8-GCD node requires square launch: "
+        "srun -N1 -n4 --gpus-per-task=1 or -N2 -n16 --gpus-per-task=1"
+    )
+
+
 def _ensure_square_mesh(mesh):
-    """Ensure ``mesh`` has square 2D ``('x', 'y')`` axes of side ``sqrt(P)``."""
+    """Ensure ``mesh`` has square 2D ``('x', 'y')`` axes of side ``sqrt(P)`` matching ``world``."""
     import jax
     from jax.sharding import Mesh
 
     devs = list(mesh.devices.flat) if mesh is not None else list(jax.devices())
     n_dev = len(devs)
-    side = math.isqrt(n_dev)
-    if side * side != n_dev or side < 1:
-        # Use largest square prefix (e.g., 4 devices on a 4-GPU node).
-        side = max(1, side)
-        devs = devs[: side * side]
+    try:
+        world = int(jax.process_count())
+    except Exception:  # noqa: BLE001
+        world = n_dev
+    if world > 1:
+        side = int(math.isqrt(world))
+        if side < 1 or side * side != world or n_dev != world:
+            pytest.skip(_non_square_skip_msg(world, n_dev))
+    else:
+        side = int(math.isqrt(n_dev))
+        if side < 1 or side * side != n_dev:
+            pytest.skip(_non_square_skip_msg(world, n_dev))
     if (
         mesh is not None
         and tuple(getattr(mesh, "axis_names", ())) == ("x", "y")
@@ -125,6 +150,12 @@ def stress_gpu_mesh():
             pytest.fail(msg)
         pytest.skip(msg)
 
+    world_env = _launcher_world_size()
+    if world_env > 1:
+        side_env = int(math.isqrt(world_env))
+        if side_env * side_env != world_env:
+            pytest.skip(_non_square_skip_msg(world_env, world_env))
+
     stack = runtime.initialize_communicator_stack(platform="gpu")
     mesh = stack.mesh
     if not any(_is_accel_device(d) for d in mesh.devices.flat):
@@ -143,12 +174,7 @@ def stress_shared_dir(tmp_path_factory):
     """Shared scratch directory agreed across all ranks (safe for multi-rank PHDF5 tests)."""
     from common.collectives import all_gather_processes, barrier, process_count
 
-    ntasks_env = int(
-        os.environ.get("SLURM_NTASKS")
-        or os.environ.get("OMPI_COMM_WORLD_SIZE")
-        or os.environ.get("PMI_SIZE")
-        or "1"
-    )
+    ntasks_env = _launcher_world_size()
     if ntasks_env > 1 and int(process_count()) <= 1:
         # Ensure multi-rank runtime is initialized before querying process_count().
         import runtime

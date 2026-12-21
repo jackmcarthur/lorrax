@@ -57,20 +57,37 @@ def potrf_padded_extent(n: int, mesh: Mesh, *, for_mesh: bool = True) -> int:
     return int(n_pad)
 
 
+def _platform_leg(platform: str):
+    """Resolve the :class:`lxkit.PlatformLeg` for a platform key (case-insensitive)."""
+    from lxkit import LEGS, leg_for_platform
+    key = str(platform or "").strip()
+    up = key.upper()
+    if up in LEGS:
+        return LEGS[up]
+    return leg_for_platform(key.lower() if up == "CPU" else key)
+
+
+def _has_distributed_cholesky(platform: str) -> bool:
+    """True when ``platform``'s leg provides a native distributed Cholesky provider."""
+    leg = _platform_leg(platform)
+    return bool(getattr(leg, "has_distributed_cholesky", leg.key == "CUDA"))
+
+
 def resolve_cholesky_face_backend(mesh: Mesh, requested: str = "auto") -> str:
     """Resolve the face Cholesky + ``potrs`` backend for ``mesh``."""
     req = str(requested or "auto").lower()
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    plat = mesh_platform(mesh)
+    has_dist_chol = _has_distributed_cholesky(plat)
     if req in ("auto", "distributed"):
-        if (mesh_platform(mesh) == "CUDA" and px == py and px >= 2
-                and px * py == jax.process_count()):
+        if has_dist_chol and px == py and px >= 2 and px * py == jax.process_count():
             from distrib_la.loader import probe_target
             for target in (_POTRF_TARGET, _POTRS_TARGET):
-                usable, why = probe_target(target, "CUDA")
+                usable, why = probe_target(target, plat)
                 if not usable:
                     raise RuntimeError(
                         f"GATE cholesky_face_cusolvermp_unavailable: cuSOLVERMp FFI handler "
-                        f"{target!r} is not usable on {px}x{py} CUDA mesh ({why}); "
+                        f"{target!r} is not usable on {px}x{py} {plat} mesh ({why}); "
                         "production never silently falls back to native2d "
                         "(pass backend='native2d' explicitly for diagnostics/tests)."
                     )
@@ -78,17 +95,17 @@ def resolve_cholesky_face_backend(mesh: Mesh, requested: str = "auto") -> str:
         return "native2d"
     if req in ("cusolvermp", "native2d"):
         if req == "cusolvermp":
-            plat = mesh_platform(mesh)
-            if plat != "CUDA":
+            if not has_dist_chol:
                 raise ValueError(
-                    f"cholesky_factor(backend='cusolvermp') requires a CUDA mesh; got {plat!r}")
+                    f"cholesky_factor(backend='cusolvermp') requires a CUDA mesh with "
+                    f"distributed Cholesky support; got {plat!r}")
             if px != py or px < 2:
                 raise ValueError(
                     f"cholesky_factor(backend='cusolvermp') requires a square true-2D mesh "
                     f"(px == py >= 2); got {px}x{py}")
             from distrib_la.loader import probe_target
             for target in (_POTRF_TARGET, _POTRS_TARGET):
-                usable, why = probe_target(target, "CUDA")
+                usable, why = probe_target(target, plat)
                 if not usable:
                     raise RuntimeError(
                         f"cholesky_factor(backend='cusolvermp') requested but FFI handler "
@@ -106,9 +123,10 @@ def resolve_cholesky_face_backend(mesh: Mesh, requested: str = "auto") -> str:
 def cholesky_workspace_bytes(mesh: Mesh, n_pad: int, backend: str = "auto", *, itemsize: int = 16) -> float:
     """Conservative per-rank device workspace estimate for distributed ``potrf`` + ``potrs``."""
     plat = mesh_platform(mesh)
+    leg = _platform_leg(plat)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     elem_b = max(1, int(itemsize))
-    if plat == "CUDA":
+    if _has_distributed_cholesky(plat):
         bk = resolve_cholesky_face_backend(mesh, backend)
         if bk == "cusolvermp":
             if px != py:
@@ -118,9 +136,9 @@ def cholesky_workspace_bytes(mesh: Mesh, n_pad: int, backend: str = "auto", *, i
             # Relabeled cuSOLVERMp potrf workspace scales O((local + mb) * mb); floor at 512 MiB
             # to cover cuSOLVERMp internal descriptors/scratch buffers on A100-80GB.
             return float(max(512 << 20, int(10 * (local + mb) * mb * elem_b)))
-    if plat in ("CUDA", "ROCM"):
-        # native2d Cholesky (ROCm Frontier / non-cuSOLVERMp): dense_to_tiles + L_tiles + tiles_to_dense
-        # holds ~2 extra face tiles alongside the dense operand during potrf.
+    if getattr(leg, "accelerator", False):
+        # native2d Cholesky (ROCm Frontier / non-cuSOLVERMp accelerator): dense_to_tiles +
+        # L_tiles + tiles_to_dense holds ~2 extra face tiles alongside the dense operand during potrf.
         tile = float(elem_b) * (int(n_pad) // max(1, px)) * (int(n_pad) // max(1, py))
         return float(2.0 * tile)
     return 0.0

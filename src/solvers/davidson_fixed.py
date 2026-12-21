@@ -244,12 +244,14 @@ def _make_step(apply_h, precondition, subspace, normalizer, block, capacity, dat
         it_next = st.iterations + 1
         mv_next = st.matvecs + rank
         if progress_holder is not None:
-            n_conv = jnp.sum(passes[:n_test]).astype(jnp.int32)
-            def _emit_progress(it_v, nc_v, wr_v, mv_v, st_v):
-                fn = progress_holder[0]
-                if fn is not None:
-                    fn(it_v, nc_v, wr_v, mv_v, st_v)
-            jax.debug.callback(_emit_progress, it_next, n_conv, worst, mv_next, status)
+            from runtime.jax_support import jit_debug_callback, jit_debug_callback_safe
+            if jit_debug_callback_safe():
+                n_conv = jnp.sum(passes[:n_test]).astype(jnp.int32)
+                def _emit_progress(it_v, nc_v, wr_v, mv_v, st_v):
+                    fn = progress_holder[0]
+                    if fn is not None:
+                        fn(it_v, nc_v, wr_v, mv_v, st_v)
+                jit_debug_callback(_emit_progress, it_next, n_conv, worst, mv_next, status)
         return _State(v, hv, h, base+rank, it_next, status, x, e, norms,
                       mv_next, st.restarts+restart.astype(jnp.int32), best, stalled)
     return step

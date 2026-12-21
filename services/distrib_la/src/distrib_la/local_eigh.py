@@ -342,13 +342,15 @@ def _retry_nonfinite_with_jacobi_body(b, w, v, *, leg: str, jacobi_fn):
 
     def _retry(_):
         if leg == "CUDA":
-            jax.debug.callback(
-                lambda flag, _leg=leg, _sh=shape_t, _dt=dtype_b: (
-                    _warn_jacobi_fallback_once(_leg, _sh, _dt)
-                    if bool(np.asarray(flag).any()) else None
-                ),
-                any_retry,
-            )
+            from distrib_la._result_check import _traced_notice_callback_safe
+            if _traced_notice_callback_safe():
+                jax.debug.callback(
+                    lambda flag, _leg=leg, _sh=shape_t, _dt=dtype_b: (
+                        _warn_jacobi_fallback_once(_leg, _sh, _dt)
+                        if bool(np.asarray(flag).any()) else None
+                    ),
+                    any_retry,
+                )
         if b.ndim == 2:
             return tuple(jacobi_fn(b))
         return _jacobi_repair_batch(b, w, v, need_retry, jacobi_fn=jacobi_fn)

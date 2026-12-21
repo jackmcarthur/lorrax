@@ -449,6 +449,10 @@ def _prepare_route_g_planes_spec(
     from common.fft_helpers import make_fused_conv_kplane
     from common.fourier_plan import LocalFourierPlan
     from common.gamma_matrices import gamma_perm_phase
+    from ffi.fft import (
+        kconv_plane_supports_equal_windows,
+        kconv_plane_supports_in_kernel_qsel,
+    )
     from runtime.tiles import TILE_BYTES
 
     P_ = _mesh_size(mesh)
@@ -479,7 +483,15 @@ def _prepare_route_g_planes_spec(
     n_lr = 1 if equal_windows else 2
     fft_close = (q_neg is not None) and _is_fft_negation(q_neg, kgrid)
     in_kernel_close = (stop_at != 'kconv') and fft_close
-    in_kernel_qsel = q_sel if (stop_at != 'kconv' and (q_neg is None or fft_close)) else None
+    # Gate Mode-6 equal_windows and in-kernel q_sel on backend capability so ROCm
+    # stays on native lorrax_kdft_kconv_plane[_conj] (mirrors isdf.core Mode 1)
+    # while Stage 0 / cylinder / plane_fft retain n_lr=1 savings for equal_windows.
+    kplane_equal_windows = equal_windows and kconv_plane_supports_equal_windows(mesh, kgrid)
+    in_kernel_qsel = (
+        q_sel if (stop_at != 'kconv' and (q_neg is None or fft_close)
+                  and kconv_plane_supports_in_kernel_qsel(mesh, kgrid))
+        else None
+    )
     if vertex_terms is None:
         vertex_terms = tuple(((1.0, v, v),) for v in vertices)
     vertex_terms = tuple(tuple((complex(w), int(i), int(j)) for w, i, j in t)
@@ -499,11 +511,11 @@ def _prepare_route_g_planes_spec(
             p_i, ph_i, p_j, ph_j = vspecs[0]
             kfn = make_fused_conv_kplane(
                 mesh, kgrid, ns, perm_l=p_i, phase_l=ph_i, perm_r=p_j, phase_r=ph_j,
-                close_conj=in_kernel_close, equal_windows=equal_windows, q_sel=in_kernel_qsel)
+                close_conj=in_kernel_close, equal_windows=kplane_equal_windows, q_sel=in_kernel_qsel)
         else:
             kfn = make_fused_conv_kplane(
                 mesh, kgrid, ns, vertices=vspecs,
-                close_conj=in_kernel_close, equal_windows=equal_windows, q_sel=in_kernel_qsel)
+                close_conj=in_kernel_close, equal_windows=kplane_equal_windows, q_sel=in_kernel_qsel)
         batch_kernels.append((pb, kfn))
     n_v = len(vertices)
     ib = (np.arange(ps) // n_c).astype(np.float64)
@@ -540,7 +552,7 @@ def _prepare_route_g_planes_spec(
         None if q_neg is None else hash(q_neg.tobytes()), hash(qv.tobytes()),
         int(n_col), int(n_s), hash(pfc.tobytes()), int(n_pg), int(axis), int(n_src),
         vertices, vertex_terms, int(c_out), int(n_blk), int(TILE_BYTES), int(k_ch),
-        equal_windows,
+        equal_windows, kplane_equal_windows, in_kernel_qsel is not None,
         None if zc_compact is None else hash(zc_compact.tobytes()), stop_at,
     )
     return dict(
@@ -548,7 +560,8 @@ def _prepare_route_g_planes_spec(
         n_a=n_a, n_b=n_b, n_c=n_c, b_ax=b_ax, c_ax=c_ax, ps=ps,
         n_pg=int(n_pg), n_blk=n_blk, n_gb=n_gb, n_pb=n_pb,
         q_sel=q_sel, Q=Q, q_neg=q_neg, qv=qv, vertices=vertices,
-        vertex_terms=vertex_terms, equal_windows=equal_windows, n_lr=n_lr,
+        vertex_terms=vertex_terms, equal_windows=equal_windows,
+        kplane_equal_windows=kplane_equal_windows, n_lr=n_lr,
         in_kernel_close=in_kernel_close, in_kernel_qsel=in_kernel_qsel,
         batch_kernels=batch_kernels, n_v=n_v, ib=ib, ic=ic,
         plane_fft=plane_fft, adj_plane_fft=adj_plane_fft,
@@ -584,6 +597,8 @@ def _build_route_g_planes_local(spec: dict):
     q_neg = spec['q_neg']
     qv = spec['qv']
     vertex_terms = spec['vertex_terms']
+    equal_windows = spec['equal_windows']
+    kplane_equal_windows = spec['kplane_equal_windows']
     n_lr = spec['n_lr']
     in_kernel_close = spec['in_kernel_close']
     in_kernel_qsel = spec['in_kernel_qsel']
@@ -723,12 +738,14 @@ def _build_route_g_planes_local(spec: dict):
                                                 + za.astype(jnp.float64)[None, None, :])
                                 * a0[None, :, None] / n_a) * on[None, :, None]   # (Q, n_pg, n_za)
                     d = d.reshape(nk, n_pg, ns, n_lr * c_out, ns, ps)
+                    d_kfn = (jnp.concatenate((d, d), axis=3)
+                             if (equal_windows and not kplane_equal_windows) else d)
                     out = []
                     zp = {}
                     for pb, kfn in batch_kernels:
                         # Mode 6 applies Bloch phase, L|R split, multi-vertex (<=4), exact
                         # conjugation-closure 2*Re(accum), and q_sel IBZ pruning in one pass!
-                        Zb = kfn(d, bl)
+                        Zb = kfn(d_kfn, bl)
                         if len(pb) == 1:
                             items = [(pb[0], Zb)]
                         else:

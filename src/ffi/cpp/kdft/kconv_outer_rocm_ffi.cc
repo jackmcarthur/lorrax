@@ -1,32 +1,29 @@
 // kconv_outer_rocm_ffi.cc -- the ROCM leg's outer-product k-convolution (the BSE W term): the port of
 // cufft/kconv_outer_cuda_ffi.cc on the k-box stage (kdft/kconv_outer_kernel.h on cufft/kbox_stage.cuh,
-// its line transform the kdft direct DFT under hipRTC).
+// its line transform the O(N log N) kdft FFT / WarpFft3D64 under hipRTC).
 //
 //   lorrax_kdft_kconv_klead_outer          U = s * fftn(ifftn(T) * V),  T = sum_K L R'  (never stored)
 //   lorrax_kdft_kconv_klead_outer_decode   A = sum_{a,x} conj(Pc) U                     (U never stored)
 //
 // The operation, layouts and attributes of lorrax_mathdx_kconv_klead_outer: L (nk, na, mx, K),
 // R (nk, K, nb, my), V (mx, my, nk) k-MINOR, U (nk, na, mx, nb, my), conj_r; less mathdx_root and
-// the K padding (the FMA K sum takes any K).  The decode takes Pc (nk, nc, na, mx) as the BSE holds
-// psi^X_c (no fragment tiling: the CUDA prep's Lr/Rr/Pcr serve the m8n8k4 fragments) and returns
-// A (nk, nc, nb, my), the CUDA decode's output.  Work items, the V-reuse order, the (phase, item)
-// combos, the slots and the counter are the CUDA kernels' (plan_phases is the CUDA rule).
+// the K padding (the coalesced wave-broadcast K sum takes any K).  The decode takes Pc (nk, nc, na, mx)
+// natively as the BSE holds psi^X_c and returns A ([bt,] nk, nc, nb, my).
 //
-// Tile (the one decision that differs): the CUDA bank is 8 x 8 columns in up to 227 KB of opt-in
-// shared memory; a gfx90a block has 64 KiB of LDS, so the host takes the largest XB x YB box (YB = 8
-// first, then XB = 8, 4, 2, 1, then YB = 4, 2, 1) whose bank fits half the LDS (two blocks per CU),
-// else the whole LDS.  A grid whose single padded column does not fit (nk above ~4000) is refused
-// (GATE kdft-kconv-outer-tile) and ffi.fft.klead_outer_refusal keeps it on the unfused chain
-// (XLA encode + kdft mode 2) by the same rule.  Routing is measured, not just fit: ffi.fft sends a
-// grid here only where the 8 x 8 box fits half the LDS and keeps the XLA decode (GATE
-// kdft-kconv-outer-box / -decode-slower; the record beside ffi.fft.KDFT_OUTER_BOX_COLS).  Swept
-// on one GCD (pool log kcv_sweep1): 512 threads beat 128 and 256; a 4 x 8 or 8 x 4 box at the full
-// LDS (one block per CU) and filling every block slot with decode phases did not pay.  The decode also refuses an accumulator above
-// kAccMax complex per thread (GATE kdft-kconv-outer-decode-tile).  Every call is gated against the
-// XLA route on the same GCD (ffi.fft.xla_reference; tests/test_kdft_outer_gate.py).
+// MI250X (gfx90a / CDNA2+) upgrades:
+//   * WarpFft3D64 (reg_mode == 2 for 8 < NK <= 64, pow2 axes <= 8: 4x4x4, 8x8x1, etc.) removes
+//     z/y/row padding via XOR bank swizzle (RS = 64 -> 1024 B/col -> full 64-col tile fits exact
+//     64 KiB LDS with zero bank conflicts and zero LDS sweeps during the 3-D FFT).
+//   * General grids (reg_mode == 0: 5x5x1, 6x6x1, 12x12x1, 6x6x6, ...) use conv3_fused_x (4 fewer
+//     LDS sweeps and 2 fewer barriers) and balanced 4x4/4x8/8x8 tiles (4x-8x R reuse vs old 1x8).
+//   * Coalesced wave-broadcast load_t (64-256 B coalesced L/R fetches, zero redundant loads).
+//   * CDNA2 v_mfma_f64_16x16x4f64 decode (LRX_DECODE_MFMA == 1) on 4x16 tiles (100% N=16 MFMA fill,
+//     16x Pc reuse, software-pipelined Pc loads, <= 160 AGPRs -> 0 spills, 2-pass c-chunking for
+//     NC = 17..32 at NK = 64, t_groups trial parallelism, 0 static LDS), plus YB-reusing scalar
+//     decode fallback for large NK > 80 (12x12x1, 6x6x6, 8x8x8, 12x12x12) or non-MFMA targets.
 //
 // Leg-neutral host code (lrx::gpu, rtc); CMake lists it in the ROCM leg.  Images: one per (k-grid,
-// K, tile, conj, decode nc, device architecture), disk-cached as kconv_outer_*_<arch>_<key>.hsaco.
+// K, conj, decode nc, vreal, device architecture), disk-cached as kconv_outer_*_<arch>_<key>.hsaco.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -37,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 
 #include "../common/ffi_helpers.h"
 #include "../common/gpu_runtime.h"
@@ -51,9 +49,10 @@ namespace lorrax_ffi::kconv_outer_rocm {
 static constexpr long long kLds = LRX_LEG_BLOCK_LDS;   // the leg's block LDS (common/leg.h; 64 KiB on ROCM)
 static constexpr int kAxisMax = 40;                     // the stage's direct-DFT line (KDFT_KBOX_AXIS_MAX)
 static constexpr int kCUs = 110;                        // MI250X GCD compute units (kbox_unfold_ffi.cc kGridCap)
-static constexpr int kThreads = 512;                    // U kernel; the decode takes 512 or 1024 (kAccMax)
-                                                        // (swept 128/256/512: 512 fastest, pool log kcv_sweep1)
-static constexpr int kAccMax = 32;                      // decode accumulators per thread (complex): 64 VGPR pairs
+static constexpr int kThreads = 512;                    // primary block size (8 wavefronts = 2 waves/SIMD on gfx90a)
+static constexpr int kAccMax = 32;                      // scalar decode accumulators per thread (complex)
+static constexpr int kMfmaTileMax = 10;                 // <= 160 AGPRs/lane at 512 threads (<= 256 total regs, 0 spills)
+static constexpr int kMaxCBlocks = 2;                   // max c-chunks in MFMA decode (1 for NC<=16, 2 for NC<=32 at NK=64)
 
 static ffi::Error fail(const char* gate, const std::string& why,
                        ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
@@ -67,35 +66,113 @@ struct OuterGeo {
     long long ngrp, per;
     long long items, combos;
     long long nc;
-    long long bt, l_stride, r_stride, a_stride;
+    long long bt, t_groups, n_cblk, work;
+    long long l_stride, r_stride, a_stride;
     double scale;
 };
 
-struct Tile { int xb = 0, yb = 0, bpc = 0; long long smem = 0; };
+struct Tile {
+    int xb = 0, yb = 0, bpc = 0;
+    long long smem = 0;
+};
 
-// The tile rule (docstring above; ffi.fft.kdft_outer_tile mirrors it).  xb = 0: no tile fits.
-static Tile plan_tile(int nkx, int nky, int nkz) {
-    const long long col = 16LL * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+static bool is_pow2_le8(int n) { return n >= 1 && n <= 8 && (n & (n - 1)) == 0; }
+
+static int select_reg_mode(int nkx, int nky, int nkz) {
+    const int nk = nkx * nky * nkz;
+    if (nk <= 8) return 1;
+    if (nk <= 64 && is_pow2_le8(nkx) && is_pow2_le8(nky) && is_pow2_le8(nkz)) return 2;
+    return 0;
+}
+
+static long long bank_rs(int nkx, int nky, int nkz, int reg_mode, int bank_xor) {
+    const long long nk = static_cast<long long>(nkx) * nky * nkz;
+    if (reg_mode == 0) return lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+    if (reg_mode == 1) return nk | 1LL;
+    return bank_xor ? nk : (nk | 1LL);
+}
+
+// Targets with FP64 MFMA (v_mfma_f64_16x16x4f64): CDNA2 gfx90a, CDNA3 gfx94x, CDNA4 gfx950.
+static bool mfma_target(const std::string& arch) {
+#if defined(LRX_LEG_ROCM)
+    return arch.rfind("gfx90a", 0) == 0 || arch.rfind("gfx94", 0) == 0 ||
+           arch.rfind("gfx950", 0) == 0;
+#else
+    (void)arch;
+    return false;
+#endif
+}
+
+// Tile selection:
+//   * MFMA decode (use_mfma == true): prefers 4x16 (100% N=16 MFMA fill, 16x Pc reuse, 1 k4 step)
+//     in half LDS then full LDS, else 4x8, else 4x4.
+//   * U kernel and scalar decode: prefers 8x8 or 4x8 in half LDS (2+ blocks/CU), else balanced
+//     8x8 / 4x8 / 4x4 in full LDS (4x-8x L/R reuse and 64-128 B coalesced stores; unblocks
+//     4x4x4, 8x8x1, 12x12x1, 6x6x6), else smaller fallback tiles (2x4, 1x8, 1x4, 1x2, 1x1).
+static Tile plan_tile(int nkx, int nky, int nkz, int reg_mode, int bank_xor, bool use_mfma) {
+    const long long col = 16LL * bank_rs(nkx, nky, nkz, reg_mode, bank_xor);
+    auto make_tile = [&](int xb, int yb) -> Tile {
+        const long long bytes = static_cast<long long>(xb) * yb * col;
+        return Tile{xb, yb, static_cast<int>(std::max(1LL, kLds / bytes)), bytes};
+    };
+    if (use_mfma) {
+        const std::pair<int, int> mfma_cands[] = {{4, 16}, {4, 8}, {4, 4}};
+        for (const auto& [xb, yb] : mfma_cands) {
+            if (static_cast<long long>(xb) * yb * col <= kLds / 2) return make_tile(xb, yb);
+            if (static_cast<long long>(xb) * yb * col <= kLds) return make_tile(xb, yb);
+        }
+        return Tile{};
+    }
+    const std::pair<int, int> half_big[] = {{8, 8}, {4, 8}};
+    for (const auto& [xb, yb] : half_big)
+        if (static_cast<long long>(xb) * yb * col <= kLds / 2) return make_tile(xb, yb);
+    const std::pair<int, int> full_bal[] = {{8, 8}, {4, 8}, {4, 4}};
+    for (const auto& [xb, yb] : full_bal)
+        if (static_cast<long long>(xb) * yb * col <= kLds) return make_tile(xb, yb);
+    const std::pair<int, int> tail[] = {{2, 4}, {1, 8}, {1, 4}, {1, 2}, {1, 1}};
     for (long long budget : {kLds / 2, kLds})
-        for (int yb : {8, 4, 2, 1})
-            for (int xb : {8, 4, 2, 1})
-                if ((yb == 8 || xb == 1) && xb * yb * col <= budget)
-                    return Tile{xb, yb, static_cast<int>(std::max(1LL, kLds / (xb * yb * col))), xb * yb * col};
+        for (const auto& [xb, yb] : tail)
+            if (static_cast<long long>(xb) * yb * col <= budget) return make_tile(xb, yb);
     return Tile{};
 }
 
-// The CUDA decode's phase count (kconv_outer_cuda_ffi.cc plan_phases), unchanged.
-static long long plan_phases(long long items, long long pairs, long long slots_resident, long long slot_bytes,
-                             long long u_bytes) {
-    long long best = 1, best_cost = -1;
-    const long long cap = std::max(items * slot_bytes, u_bytes / 16);
-    for (long long ngrp = 1; ngrp <= pairs; ++ngrp) {
-        const long long per = (pairs + ngrp - 1) / ngrp, n = (pairs + per - 1) / per;
-        if (n != ngrp) continue;
-        if (items * n * slot_bytes > cap) break;
-        const long long waves = (items * n + slots_resident - 1) / slots_resident;
-        const long long cost = waves * (per + 1);
-        if (best_cost < 0 || cost < best_cost) { best = n; best_cost = cost; }
+struct DecodePlan {
+    long long ngrp = 1;
+    long long t_groups = 1;
+};
+
+// Joint 2-D (t_groups, ngrp) search over base = n_cblk * nb * nyb items and `pairs` (a, xb) pairs:
+// prefers zero-scratch trial parallelism (t_groups > 1, ngrp == 1) when bt > 1 before splitting
+// pairs across phases (ngrp > 1), while capping scratch at <= min(256 MiB, max(1 slot, U / 16)).
+static DecodePlan plan_decode_grid(long long base, long long pairs, long long bt,
+                                   long long slots_resident, long long slot_bytes, long long u_bytes) {
+    DecodePlan best{1, 1};
+    double best_cost = 1e30;
+    const long long slots = std::max(1LL, slots_resident);
+    const long long max_scratch =
+        std::min(256LL << 20, std::max(bt * base * slot_bytes, (bt * u_bytes) / 16));
+    for (long long t_grp = 1; t_grp <= bt; ++t_grp) {
+        const long long tb_max = (bt + t_grp - 1) / t_grp;
+        const long long actual_tg = (bt + tb_max - 1) / tb_max;
+        if (actual_tg != t_grp) continue;
+        const double trial_factor = 1.0 + 0.08 / static_cast<double>(tb_max);
+        for (long long ngrp = 1; ngrp <= pairs; ++ngrp) {
+            const long long per = (pairs + ngrp - 1) / ngrp;
+            const long long actual_ng = (pairs + per - 1) / per;
+            if (actual_ng != ngrp) continue;
+            if (ngrp > 1 && bt * base * ngrp * slot_bytes > max_scratch) break;
+            const long long total_blocks = base * ngrp * t_grp;
+            const long long waves = (total_blocks + slots - 1) / slots;
+            const double flush_pen = (ngrp > 1) ? (3.5 * static_cast<double>(tb_max)) : 0.5;
+            const double cost = static_cast<double>(waves) *
+                                (static_cast<double>(per * tb_max) * trial_factor + flush_pen);
+            if (cost < best_cost) {
+                best_cost = cost;
+                best.ngrp = ngrp;
+                best.t_groups = t_grp;
+            }
+            if (ngrp > 1 && total_blocks >= 4 * slots) break;
+        }
     }
     return best;
 }
@@ -104,6 +181,10 @@ struct Built {
     rtc::Function fn = nullptr;
     Tile tile;
     int threads = 0;
+    int reg_mode = 0;
+    int use_mfma = 0;
+    int n_cblk = 1;
+    int nc_chunk = 1;
 };
 using Key = std::tuple<int, int, int, int, int, int, int, int>;   // dev, nkx, nky, nkz, K, conj, decode nc (0: U), vreal
 static std::mutex g_mu;
@@ -115,36 +196,73 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
     int dev = 0;
     LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
     const Key key{dev, nkx, nky, nkz, K, conj, nc, vreal};
-    std::lock_guard<std::mutex> lock(g_mu);
-    if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
-    if (auto it = g_fail.find(key); it != g_fail.end())
-        return fail("kdft-kconv-outer-build", "(cached failure) " + it->second);
-    const Tile t = plan_tile(nkx, nky, nkz);
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
+        if (auto it = g_fail.find(key); it != g_fail.end())
+            return fail("kdft-kconv-outer-build", "(cached failure) " + it->second);
+    }
+    std::string arch;
+    LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
+
+    const int nk = nkx * nky * nkz;
+    const int reg_mode = select_reg_mode(nkx, nky, nkz);
+    const int bank_xor = (reg_mode == 2 && nk == 64) ? 1 : 0;
+
+    int use_mfma = 0, mb_chunk = 1, n_cblk = 1, nc_chunk = std::max(nc, 1);
+    if (nc > 0 && mfma_target(arch)) {
+        constexpr int nw = kThreads / 64;
+        const int kw = (nk + nw - 1) / nw;
+        const int mb16 = (nc + 15) / 16;
+        if (kw <= kMfmaTileMax) {
+            const int cand_mb = std::min(mb16, std::max(1, kMfmaTileMax / kw));
+            const int cand_cblk = (mb16 + cand_mb - 1) / cand_mb;
+            if (cand_cblk <= kMaxCBlocks) {
+                const Tile mt = plan_tile(nkx, nky, nkz, reg_mode, bank_xor, /*use_mfma=*/true);
+                if (mt.xb >= 4 && mt.yb >= 4) {
+                    use_mfma = 1;
+                    mb_chunk = cand_mb;
+                    n_cblk = cand_cblk;
+                    nc_chunk = (n_cblk == 1) ? nc : (mb_chunk * 16);
+                }
+            }
+        }
+    }
+
+    const Tile t = plan_tile(nkx, nky, nkz, reg_mode, bank_xor, use_mfma != 0);
     if (t.xb == 0) {
         std::ostringstream os;
         os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") whose padded column needs "
-           << 16LL * lrx_kbox::Geometry{nkx, nky, nkz}.rs() << " B; want it in a block's " << kLds / 1024
+           << 16LL * bank_rs(nkx, nky, nkz, reg_mode, bank_xor) << " B; want it in a block's " << kLds / 1024
            << " KiB of LDS (the outer load's resident k-box tile); the router keeps such grids on the XLA "
               "encode + kdft mode 2 chain (ffi.fft.klead_outer_refusal)";
         return fail("kdft-kconv-outer-tile", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
-    const int nk = nkx * nky * nkz;
-    int threads = kThreads, acc = 0;
-    if (nc > 0) {
-        const long long cells = static_cast<long long>(nk) * nc * t.yb;
-        threads = std::max(threads, (cells + threads - 1) / threads <= kAccMax / 2 ? threads : 2 * threads);
-        acc = static_cast<int>((cells + threads - 1) / threads);
-        if (acc > kAccMax) {
+
+    int threads = kThreads;
+    int e_kc = 1;
+    if (nc == 0) {
+        threads = (t.bpc >= 2 && t.xb * t.yb < 64) ? 256 : kThreads;
+    } else if (use_mfma) {
+        threads = kThreads;
+    } else {
+        const long long kc = static_cast<long long>(nk) * nc;
+        long long cand = (kc + threads - 1) / threads;
+        if (cand * t.yb > kAccMax) {
+            threads = 2 * kThreads;
+            cand = (kc + threads - 1) / threads;
+        }
+        if (cand * t.yb > kAccMax) {
             std::ostringstream os;
-            os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") nc=" << nc << ", " << acc
+            os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") nc=" << nc << ", " << cand * t.yb
                << " decode accumulators per thread at " << threads << " threads; want <= " << kAccMax
                << " (registers); the router keeps such shapes on the outer conv + XLA decode "
                   "(ffi.fft.klead_outer_decode_refusal)";
             return fail("kdft-kconv-outer-decode-tile", os.str(), ffi::ErrorCode::kInvalidArgument);
         }
+        e_kc = static_cast<int>(cand);
     }
-    std::string arch;
-    LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
+
     rtc::Program prog;
     prog.src = kKernelSrc;
     prog.name = "lrx_kconv_outer";
@@ -156,7 +274,12 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
                  "-DLRX_XB=" + std::to_string(t.xb), "-DLRX_YB=" + std::to_string(t.yb),
                  "-DLRX_NT=" + std::to_string(threads), "-DLRX_CONJ=" + std::to_string(conj),
                  "-DLRX_DECODE=" + std::to_string(nc > 0 ? 1 : 0), "-DLRX_NC=" + std::to_string(std::max(nc, 1)),
-                 "-DLRX_E=" + std::to_string(std::max(acc, 1)), "-DLRX_VREAL=" + std::to_string(vreal)};
+                 "-DLRX_VREAL=" + std::to_string(vreal), "-DLRX_REGMODE=" + std::to_string(reg_mode),
+                 "-DLRX_BANK_XOR=" + std::to_string(bank_xor),
+                 "-DLRX_DECODE_MFMA=" + std::to_string(use_mfma),
+                 "-DLRX_MB_CHUNK=" + std::to_string(mb_chunk),
+                 "-DLRX_NC_CHUNK=" + std::to_string(nc_chunk),
+                 "-DLRX_E_KC=" + std::to_string(e_kc)};
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
@@ -164,26 +287,39 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
         std::ostringstream name;
         name << dir << "/kconv_outer_" << (nc > 0 ? "decode_" : "") << nkx << "x" << nky << "x" << nkz << "_K" << K
              << (nc > 0 ? "_nc" + std::to_string(nc) : std::string()) << (conj ? "_conj" : "")
-             << (vreal ? "_vr" : "") << "_" << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
+             << (vreal ? "_vr" : "") << (use_mfma ? "_mfma" : "") << "_r" << reg_mode
+             << "_" << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
         path = name.str();
     }
     rtc::Image img;
     std::string where, err;
     if (!rtc::build(prog, dir, path, key_hex, &img, &where, &err)) {
+        std::lock_guard<std::mutex> lock(g_mu);
         g_fail.emplace(key, where + " -- " + err);
         return fail("kdft-kconv-outer-build", where + " -- " + err);
     }
     if (!img.from_disk)
-        std::fprintf(stderr, "[kconv_outer] " LRX_RTC_API " %s %s kgrid=(%d,%d,%d) K=%d%s%s %s tile=%dx%d threads=%d"
-                     " lds=%lld B in %.1f ms%s\n", img.rebuilt_bad ? "rebuilt (cached image refused)" : "built",
+        std::fprintf(stderr, "[kconv_outer] " LRX_RTC_API " %s %s kgrid=(%d,%d,%d) K=%d%s%s%s%s %s tile=%dx%d "
+                     "reg=%d threads=%d lds=%lld B in %.1f ms%s\n",
+                     img.rebuilt_bad ? "rebuilt (cached image refused)" : "built",
                      nc > 0 ? "decode" : "U", nkx, nky, nkz, K, conj ? " conj" : "",
-                     nc > 0 ? (" nc=" + std::to_string(nc)).c_str() : "", arch.c_str(), t.xb, t.yb, threads,
-                     t.smem, img.ms, img.stored ? " (stored)" : "");
+                     vreal ? " vr" : "", use_mfma ? " mfma" : "",
+                     nc > 0 ? (" nc=" + std::to_string(nc)).c_str() : "", arch.c_str(), t.xb, t.yb,
+                     reg_mode, threads, t.smem, img.ms, img.stored ? " (stored)" : "");
     Built b;
     b.fn = img.fn;
     b.tile = t;
     b.threads = threads;
-    *out = &g_cache.emplace(key, b).first->second;
+    b.reg_mode = reg_mode;
+    b.use_mfma = use_mfma;
+    b.n_cblk = n_cblk;
+    b.nc_chunk = nc_chunk;
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto [it, inserted] = g_cache.emplace(key, b);
+    if (!inserted && img.mod != nullptr && rtc::driver_api().ModuleUnload != nullptr) {
+        (void)rtc::driver_api().ModuleUnload(img.mod);
+    }
+    *out = &it->second;
     return ffi::Error::Success();
 }
 
@@ -255,7 +391,8 @@ static ffi::Error KleadOuter(lrx::gpu::Stream stream, ffi::AnyBuffer L, ffi::Any
     g.items = base * g.ngrp;
     g.combos = g.items;
     g.nc = 0;
-    g.bt = 1; g.l_stride = 0; g.r_stride = 0; g.a_stride = 0;
+    g.bt = 1; g.t_groups = 1; g.n_cblk = 1; g.work = g.items;
+    g.l_stride = 0; g.r_stride = 0; g.a_stride = 0;
     g.scale = scale;
     const void* lp = L.untyped_data();
     const void* rp = R.untyped_data();
@@ -266,7 +403,7 @@ static ffi::Error KleadOuter(lrx::gpu::Stream stream, ffi::AnyBuffer L, ffi::Any
 }
 
 // L ([bl,] nk, na, mx, K), R ([br,] nk, K, nb, my), V (mx, my, nk) [c128 or f64], Pc (nk, nc, na, mx)
-// -> A ([bt,] nk, nc, nb, my), complex128.  Scratch: the combo slots and one counter per (t, item)
+// -> A ([bt,] nk, nc, nb, my), complex128.  Scratch: the combo slots and one counter per (t, c_blk, item)
 // (only when an item is split into phases).
 static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer L,
                                    ffi::AnyBuffer R, ffi::AnyBuffer V, ffi::AnyBuffer Pc,
@@ -305,29 +442,38 @@ static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocato
     g.nxb = (g.mx + b->tile.xb - 1) / b->tile.xb;
     g.nyb = (g.my + b->tile.yb - 1) / b->tile.yb;
     const long long items = g.nb * g.nyb, pairs = g.na * g.nxb;
-    const long long slot_bytes = nk * g.nc * b->tile.yb * 16;
-    const long long resident = static_cast<long long>(kCUs) * b->tile.bpc;
-    g.ngrp = plan_phases(items, pairs, resident, bt * slot_bytes, nk * g.na * g.mx * g.nb * g.my * 16);
+    const long long n_cblk = b->n_cblk;
+    const long long citems = n_cblk * items;
+    const long long slot_bytes = nk * b->nc_chunk * b->tile.yb * 16;
+    // MFMA decode runs at 512 threads (~200 regs/lane -> 1 resident block/CU on gfx90a).
+    const int eff_bpc = b->use_mfma ? 1 : b->tile.bpc;
+    const long long resident = static_cast<long long>(kCUs) * eff_bpc;
+    const DecodePlan dp = plan_decode_grid(
+        citems, pairs, bt, resident, slot_bytes, nk * g.na * g.mx * g.nb * g.my * 16);
+    g.ngrp = dp.ngrp;
+    g.t_groups = dp.t_groups;
+    g.n_cblk = n_cblk;
     g.per = (pairs + g.ngrp - 1) / g.ngrp;
     g.items = items;
-    g.combos = items * g.ngrp;
+    g.combos = citems * g.ngrp;
+    g.work = g.combos * g.t_groups;
     g.bt = bt;
     g.l_stride = bl > 1 ? nk * g.na * g.mx * K : 0;
     g.r_stride = br > 1 ? nk * K * g.nb * g.my : 0;
     g.a_stride = nk * g.nc * g.nb * g.my;
     g.scale = scale;
-    if (g.combos >= (int64_t(1) << 31) || bt * items >= (int64_t(1) << 31))
-        return fail("kdft-kconv-outer-operands", "too many (phase, item) combos");
+    if (g.work >= (int64_t(1) << 31) || bt * citems >= (int64_t(1) << 31))
+        return fail("kdft-kconv-outer-operands", "too many (trial_group, phase, c_blk, item) blocks");
     void* sp = nullptr;
     void* np = nullptr;
     if (g.ngrp > 1) {
         std::optional<void*> sl = scratch.Allocate(static_cast<size_t>(bt * g.combos * slot_bytes));
-        std::optional<void*> cn = scratch.Allocate(static_cast<size_t>(bt * items * sizeof(int)));
+        std::optional<void*> cn = scratch.Allocate(static_cast<size_t>(bt * citems * sizeof(int)));
         if (!sl.has_value() || !cn.has_value())
             return fail("kdft-kconv-outer-scratch", "scratch allocation (slots, counters)");
         sp = *sl;
         np = *cn;
-        LORRAX_GPU_CHECK(lrx::gpu::memset_async(np, 0, static_cast<size_t>(bt * items * sizeof(int)), stream));
+        LORRAX_GPU_CHECK(lrx::gpu::memset_async(np, 0, static_cast<size_t>(bt * citems * sizeof(int)), stream));
     }
     const void* lp = L.untyped_data();
     const void* rp = R.untyped_data();
@@ -335,7 +481,7 @@ static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocato
     const void* cp = Pc.untyped_data();
     void* ap = A->untyped_data();
     void* args[] = {(void*)&lp, (void*)&rp, (void*)&vp, (void*)&cp, (void*)&ap, (void*)&sp, (void*)&np, (void*)&g};
-    return launch(b, std::min<long long>(g.combos, resident), stream, args);
+    return launch(b, std::min<long long>(g.work, resident), stream, args);
 }
 
 }  // namespace lorrax_ffi::kconv_outer_rocm
@@ -360,11 +506,11 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     xla::ffi::Ffi::Bind()
         .Ctx<xla::ffi::PlatformStream<lrx::gpu::Stream>>()
         .Ctx<xla::ffi::ScratchAllocator>()   // the combo slots and the item counters
-        .Arg<xla::ffi::AnyBuffer>()     // L (nk, na, mx, K)
-        .Arg<xla::ffi::AnyBuffer>()     // R (nk, K, nb, my)
+        .Arg<xla::ffi::AnyBuffer>()     // L ([bl,] nk, na, mx, K)
+        .Arg<xla::ffi::AnyBuffer>()     // R ([br,] nk, K, nb, my)
         .Arg<xla::ffi::AnyBuffer>()     // V (mx, my, nk), R space, k-minor
         .Arg<xla::ffi::AnyBuffer>()     // Pc (nk, nc, na, mx)
-        .Ret<xla::ffi::AnyBuffer>()     // A (nk, nc, nb, my)
+        .Ret<xla::ffi::AnyBuffer>()     // A ([bt,] nk, nc, nb, my)
         .Attr<int64_t>("nkx")
         .Attr<int64_t>("nky")
         .Attr<int64_t>("nkz")

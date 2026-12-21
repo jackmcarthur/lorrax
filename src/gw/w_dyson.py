@@ -1623,29 +1623,41 @@ def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
     return local_price, mesh_price
 
 
+def _platform_leg(platform="CUDA"):
+    """Resolve the :class:`lxkit.PlatformLeg` for ``platform`` (case-insensitive)."""
+    from lxkit import LEGS, leg_for_platform
+    key = str(platform or "CUDA").strip()
+    up = key.upper()
+    if up in LEGS:
+        return LEGS[up]
+    return leg_for_platform(key.lower() if up == "CPU" else key)
+
+
 def dyson_lu_workspace(n, px, py, platform="CUDA", room=None):
     """The distributed W Dyson's solve workspace outside XLA per rank (:class:`lxkit.memory.Term`)
-    on a ``px x py`` mesh: cuSOLVERMp's on CUDA, ``distrib_la.workspace.lu_workspace_model``
-    at the layout its solve plan runs in ``room`` (:func:`dyson_room`; the shapes against the
-    leg's measured rows; the source names the row); ROCm ``native2d`` panel buffers on ROCm;
-    nothing for CPU/other providers.  Raises ``lu_layout``'s ValueError where cuSOLVERMp
-    refuses the mesh (non-square, one tile over the room)."""
+    on a ``px x py`` mesh: cuSOLVERMp's on legs with a native distributed solver (CUDA),
+    ``distrib_la.workspace.lu_workspace_model`` at the layout its solve plan runs in ``room``
+    (:func:`dyson_room`; the shapes against the leg's measured rows; the source names the row);
+    ``native2d`` panel buffers on accelerator legs without cuSOLVERMp (ROCm); nothing for
+    CPU/host providers.  Raises ``lu_layout``'s ValueError where cuSOLVERMp refuses the mesh
+    (non-square, one tile over the room)."""
     from lxkit import memory
     plat_u = str(platform or "CUDA").strip().upper()
-    if plat_u == "ROCM":
+    leg = _platform_leg(plat_u)
+    if not getattr(leg, "accelerator", False):
+        return memory.Term(source=f"{plat_u} solve_lu: workspace inside the program")
+    if not getattr(leg, "has_distributed_cholesky", leg.key == "CUDA"):
         n_i = max(0, int(n))
         px_i, py_i = max(1, int(px)), max(1, int(py))
         if px_i * py_i <= 1 or n_i <= 0:
-            return memory.Term(source="ROCM single-rank solve_lu: no distributed panel workspace")
+            return memory.Term(source=f"{leg.key} single-rank solve_lu: no distributed panel workspace")
         panel_w = min(128, n_i)
         # native2d panel copies across row/col communicators: 16 * w * n * (2/px + 2/py) per rank.
         spread = 16.0 * float(panel_w) * float(n_i) * float(2 * py_i + 2 * px_i)
         return memory.Term(
             spread=spread,
-            source="ROCM native2d solve_lu panel workspace",
+            source=f"{leg.key} native2d solve_lu panel workspace",
         )
-    if plat_u != "CUDA":
-        return memory.Term(source=f"{plat_u} solve_lu: workspace inside the program")
     from ffi import _services
     _services.ensure_on_path()
     from distrib_la import lu_workspace_model
@@ -1653,11 +1665,18 @@ def dyson_lu_workspace(n, px, py, platform="CUDA", room=None):
 
 
 def dyson_contexts(platform="CUDA"):
-    """The provider contexts the distributed W Dyson prices outside the pool: on CUDA both
-    cuSOLVERMp grids a GW process holds (``distrib_la.provider_contexts``), else the leg's."""
+    """The provider contexts the distributed W Dyson prices outside the pool, derived from
+    ``lxkit.LEGS`` capabilities (``distributed_context`` / ``second_context``)."""
     from lxkit import memory
-    plat_u = str(platform or "CUDA").strip().upper()
-    return memory.contexts(layouts=2 if plat_u == "CUDA" else 1)
+    leg = _platform_leg(platform)
+    if not getattr(leg, "accelerator", False):
+        return memory.Term()
+    dist_ctx = float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0)
+    sec_ctx = float(getattr(leg, "second_context", (0.0, ""))[0] or 0.0)
+    if dist_ctx <= 0.0 and sec_ctx <= 0.0:
+        return memory.Term()
+    layouts = 2 if (sec_ctx > 0.0 or getattr(leg, "has_distributed_cholesky", leg.key == "CUDA")) else 1
+    return memory.contexts(layouts=layouts)
 
 
 def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *,
@@ -1703,22 +1722,30 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
     if ranks <= 1:
         return ("distributed", None, None) if dyson == "distributed" else ("local", None, None)
     platform = str(mesh_platform(mesh_xy) or "CUDA").strip().upper()
+    leg = _platform_leg(platform)
     contexts = dyson_contexts(platform)
     # Account for vendor contexts already deducted from room() outside budget
     # (lazy distributed_context once opened, plus any withheld second_context).
     run_info = memory.run()
-    sec_ctx = float(run_info.get("second_context", 0.0)) if platform == "CUDA" else 0.0
-    opened_ctx = float(run_info.get("distributed_context_bytes", 0.0)) if platform == "CUDA" else 0.0
+    has_ext_ctx = bool(
+        getattr(leg, "accelerator", False)
+        and (
+            float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0) > 0.0
+            or float(getattr(leg, "second_context", (0.0, ""))[0] or 0.0) > 0.0
+        )
+    )
+    sec_ctx = float(run_info.get("second_context", 0.0)) if has_ext_ctx else 0.0
+    opened_ctx = float(run_info.get("distributed_context_bytes", 0.0)) if has_ext_ctx else 0.0
     dyson_budget = max(0.0, budget - sec_ctx - opened_ctx)
     effective_budget = max(0.0, budget - opened_ctx)
     from common.stage_plan import resolve_room
     _, alloc_room = resolve_room("w_dyson.route", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)
-    donate_cuda = platform == "CUDA"
+    donate_lu = bool(getattr(leg, "has_distributed_cholesky", leg.key == "CUDA"))
     qc = (1 if tier > 0 else
           dyson_q_chunk(n, stack, ranks, dyson_budget, contexts=contexts.fixed,
-                        allocator_room=alloc_room, donate_lu=donate_cuda))
+                        allocator_room=alloc_room, donate_lu=donate_lu))
     room = dyson_room(n, stack, ranks, dyson_budget, contexts.fixed, alloc_room,
-                      q_chunk=qc, host_staged_tier=tier, donate_lu=donate_cuda)
+                      q_chunk=qc, host_staged_tier=tier, donate_lu=donate_lu)
     try:
         lu_ws, refused = dyson_lu_workspace(n, mesh_xy.shape['x'], mesh_xy.shape['y'],
                                             platform, room), None
@@ -1730,7 +1757,7 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
         return "distributed", room, qc
     local_price, mesh_price = dyson_route_prices(
         n, stack, ranks, contexts, lu_ws, q_chunk=qc, host_staged_tier=tier,
-        keep_v_live=bool(keep_v_live), donate_cuda=donate_cuda,
+        keep_v_live=bool(keep_v_live), donate_cuda=donate_lu,
         room_bytes=room)
 
     def probe():

@@ -993,13 +993,12 @@ def _current_rank() -> int:
 
 
 def _fallback_local_ranks_env() -> int | None:
-    from common.gpu_utils import _parse_slurm_int
+    from common.gpu_utils import _parse_slurm_int, parse_slurm_tasks_per_node
 
-    for var in ("MV2_COMM_WORLD_LOCAL_SIZE", "SLURM_TASKS_PER_NODE"):
-        val = _parse_slurm_int(os.environ.get(var))
-        if val is not None:
-            return val
-    return None
+    val = parse_slurm_tasks_per_node(os.environ.get("SLURM_TASKS_PER_NODE"))
+    if val is not None:
+        return val
+    return _parse_slurm_int(os.environ.get("MV2_COMM_WORLD_LOCAL_SIZE"))
 
 
 def _local_ranks_per_node() -> int:
@@ -1008,8 +1007,34 @@ def _local_ranks_per_node() -> int:
     if world <= 1:
         return 1
     from common.gpu_utils import local_ranks_per_node
+    from lxkit import detect_node_devices, startup_gpu_leg
 
-    return min(world, max(1, int(local_ranks_per_node() or _fallback_local_ranks_env() or 4)))
+    return min(
+        world,
+        max(1, int(local_ranks_per_node() or _fallback_local_ranks_env() or detect_node_devices(startup_gpu_leg()))),
+    )
+
+
+def _default_scratch_dir() -> str:
+    """Default scratch dir when caller passes ``scratch_dir=None``: verified NVMe, shared scratch, else tempdir."""
+    from common.gpu_utils import node_local_nvme_dir
+
+    nvme = node_local_nvme_dir()
+    if nvme:
+        return nvme
+    for env_key in ("PSCRATCH", "SCRATCH"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw and os.path.isdir(raw) and os.access(raw, os.W_OK | os.X_OK):
+            return os.path.abspath(raw)
+    mw = os.environ.get("MEMBERWORK", "").strip()
+    if mw:
+        acct = os.environ.get("SLURM_JOB_ACCOUNT", "").strip()
+        cand = os.path.join(mw, acct) if acct else mw
+        if os.path.isdir(cand) and os.access(cand, os.W_OK | os.X_OK):
+            return os.path.abspath(cand)
+        if acct and os.path.isdir(mw) and os.access(mw, os.W_OK | os.X_OK):
+            return os.path.abspath(mw)
+    return os.path.abspath(tempfile.gettempdir())
 
 
 def _dev_of_path(path) -> int | None:
@@ -1156,7 +1181,7 @@ def check_scratch_free_space(
             f"{free / (1 << 20):.1f} MiB free ({source_lbl}), insufficient for "
             f"{need / (1 << 20):.1f} MiB spill + {promised_other / (1 << 20):.1f} MiB promised "
             f"(x{scale} rank(s) = {projected / (1 << 20):.1f} MiB); fix: free scratch space "
-            f"or move scratch_dir to a larger filesystem (Perlmutter: $PSCRATCH).",
+            f"or move scratch_dir to a larger filesystem (Perlmutter: $PSCRATCH; Frontier: /mnt/bb/$USER or $MEMBERWORK/$SLURM_JOB_ACCOUNT).",
         )
 
 
@@ -1171,7 +1196,7 @@ def validate_scratch_dir(
     existing_tmpfs_bytes: int = 0,
 ) -> str:
     """Resolve and guard ``scratch_dir`` against RAM-backed ``tmpfs``/``ramfs`` and DVS spills."""
-    base_dir = os.path.abspath(str(scratch_dir)) if scratch_dir else os.path.abspath(tempfile.gettempdir())
+    base_dir = os.path.abspath(str(scratch_dir)) if scratch_dir else _default_scratch_dir()
     nbytes = max(0, int(expected_bytes))
     fstype = fstype_of_path(base_dir, mounts=mounts)
     if fstype in ("tmpfs", "ramfs"):
@@ -1191,7 +1216,7 @@ def validate_scratch_dir(
                 f"RAM-backed filesystem {fstype!r} for {nbytes / (1 << 20):.1f} MiB spill "
                 f"(cap {_TMPFS_REFUSE_BYTES // (1 << 20)} MiB on tmpfs/ramfs); spilling into "
                 f"/tmp RAM silently OOM-kills compute nodes; fix: set scratch_dir to striped "
-                f"disk scratch (Perlmutter: $PSCRATCH)."
+                f"disk scratch (Perlmutter: $PSCRATCH; Frontier: /mnt/bb/$USER or $MEMBERWORK/$SLURM_JOB_ACCOUNT)."
             )
         if nbytes > 0:
             mem_avail = _read_mem_available_bytes() if mem_available_bytes is None else int(mem_available_bytes)
@@ -1208,7 +1233,7 @@ def validate_scratch_dir(
                         f"x ({promised_tmpfs_other / (1 << 20):.1f} promised + "
                         f"{nbytes / (1 << 20):.1f} new) MiB) exceeds 50% of MemAvailable "
                         f"({mem_avail / (1 << 20):.1f} MiB); fix: set scratch_dir to striped "
-                        f"disk scratch (Perlmutter: $PSCRATCH)."
+                        f"disk scratch (Perlmutter: $PSCRATCH; Frontier: /mnt/bb/$USER or $MEMBERWORK/$SLURM_JOB_ACCOUNT)."
                     )
     if nbytes > DVS_COLLECTIVE_LIMIT:
         dvs = dvs_reason(base_dir, mounts=mounts, site=site)
@@ -1217,7 +1242,7 @@ def validate_scratch_dir(
                 f"GATE rank_local_scratch_on_dvs: scratch_dir={base_dir!r} is on DVS ({dvs}) "
                 f"for {nbytes / 1e9:.2f} GB rank-local scratch (limit "
                 f"{DVS_COLLECTIVE_LIMIT / 1e9:.1f} GB); fix: put scratch_dir on striped "
-                f"scratch (Perlmutter: $PSCRATCH)."
+                f"scratch (Perlmutter: $PSCRATCH; Frontier: /mnt/bb/$USER or $MEMBERWORK/$SLURM_JOB_ACCOUNT)."
             )
     return base_dir
 

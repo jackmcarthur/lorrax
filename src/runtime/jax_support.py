@@ -113,6 +113,11 @@ __all__ = [
     "release_version_info",
     "check_private_params",
     "check_private_symbols",
+    "has_local_cpu_device",
+    "jit_debug_callback_safe",
+    "jit_debug_callback",
+    "probe_lru_cache_internals",
+    "probe_cache_write_signature",
 ]
 
 # --------------------------------------------------------------------------
@@ -699,7 +704,6 @@ def check_private_params() -> list[tuple[str, str]]:
 def check_private_symbols() -> list[str]:
     """Verify privates that must merely exist. Returns problems."""
     import importlib
-    import inspect
 
     problems: list[str] = []
     for modname, attr in REQUIRED_PRIVATE_SYMBOLS:
@@ -780,3 +784,188 @@ def enforce(*, announce=None) -> None:
         fix="use the certified JAX/JAXLIB 0.12 environment; the compile-cache "
             "patches cannot safely run against this private surface",
     )
+
+
+# --------------------------------------------------------------------------
+# Version/CPU-aware host callbacks & optional compile-cache private probes
+# --------------------------------------------------------------------------
+
+_CACHE_WRITE_BASE_PARAMS: tuple[str, ...] = (
+    "cache_key",
+    "compile_time_secs",
+    "module_name",
+    "backend",
+    "executable",
+)
+_CACHE_WRITE_SUPPORTED_SIGNATURES: tuple[tuple[str, ...], ...] = (
+    _CACHE_WRITE_BASE_PARAMS,
+    _CACHE_WRITE_BASE_PARAMS + ("host_callbacks",),
+)
+_PUT_EXEC_BASE_PARAMS: tuple[str, ...] = (
+    "cache_key",
+    "module_name",
+    "executable",
+    "backend",
+    "compile_time",
+)
+
+
+def has_local_cpu_device() -> bool:
+    """True iff JAX exposes at least one local CPU device for host callbacks."""
+    try:
+        import jax
+        return bool(jax.local_devices(backend="cpu"))
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
+def jit_debug_callback_safe(*, allow_non_cacheable: bool = False) -> bool:
+    """True iff host callbacks inside ``jax.jit`` are safe and persistent-cache-compatible.
+
+    Host callbacks (``jax.debug.callback``, ``io_callback``) require a local CPU
+    device to stage inputs on; without one (e.g. ``JAX_PLATFORMS=rocm`` without
+    ``cpu``), JAX raises ``RuntimeError: ... failed to find a local CPU device``.
+    On non-CPU, non-CUDA accelerators (ROCm) running JAX ``< 0.10`` (such as
+    Frontier's JAX 0.9.1), host callbacks also prevent ``compiler._cache_write``
+    from persisting executables, so diagnostic/progress callbacks are skipped
+    unless ``allow_non_cacheable=True``.
+    """
+    if not has_local_cpu_device():
+        return False
+    if allow_non_cacheable:
+        return True
+    try:
+        import jax
+        from lxkit import device_vendor
+
+        if str(jax.default_backend()).lower() == "cpu":
+            return True
+        local = jax.local_devices()
+        vendor = device_vendor(local[0]) if local else "cpu"
+        if vendor in ("cpu", "cuda"):
+            return True
+        vi = tuple(describe().get("version_info", ()))
+        return vi >= (0, 10)
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
+def jit_debug_callback(fn, *args, ordered: bool = False, **kwargs) -> bool:
+    """Stage ``jax.debug.callback`` when :func:`jit_debug_callback_safe`, else no-op cleanly."""
+    if not jit_debug_callback_safe():
+        return False
+    import jax
+    jax.debug.callback(fn, *args, ordered=ordered, **kwargs)
+    return True
+
+
+def probe_lru_cache_internals(*, lru_mod=None) -> tuple[bool, str]:
+    """Probe ``jax._src.lru_cache.LRUCache`` private internals before atomic-put patching.
+
+    Returns ``(True, "ok")`` when ``LRUCache`` exposes the expected ``put(self, key, value)``
+    and ``_evict_if_needed(..., additional_size=...)`` surface, else ``(False, reason)``
+    so callers degrade cleanly to stock ``LRUCache.put``.
+    """
+    import importlib
+    import inspect
+
+    if lru_mod is None:
+        try:
+            lru_mod = importlib.import_module("jax._src.lru_cache")
+        except Exception as exc:                           # noqa: BLE001
+            return False, f"jax._src.lru_cache unavailable ({type(exc).__name__}: {exc})"
+    cls = getattr(lru_mod, "LRUCache", None)
+    if not isinstance(cls, type):
+        return False, "jax._src.lru_cache.LRUCache is missing"
+    orig_put = getattr(cls, "_lorrax_atomic_put_orig", None) or getattr(cls, "put", None)
+    if not callable(orig_put):
+        return False, "LRUCache.put is missing"
+    try:
+        put_params = tuple(inspect.signature(orig_put).parameters)
+    except (TypeError, ValueError) as exc:
+        return False, f"LRUCache.put signature unreadable ({exc})"
+    if put_params != ("self", "key", "value"):
+        return False, f"LRUCache.put has unexpected parameters {put_params!r}"
+    evict_fn = getattr(cls, "_evict_if_needed", None)
+    if not callable(evict_fn):
+        return False, "LRUCache._evict_if_needed is missing"
+    try:
+        evict_sig = inspect.signature(evict_fn)
+    except (TypeError, ValueError) as exc:
+        return False, f"LRUCache._evict_if_needed signature unreadable ({exc})"
+    has_add_sz = (
+        "additional_size" in evict_sig.parameters
+        or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in evict_sig.parameters.values())
+    )
+    if not has_add_sz:
+        return False, (
+            f"LRUCache._evict_if_needed lacks additional_size parameter "
+            f"({tuple(evict_sig.parameters)!r})"
+        )
+    init_fn = getattr(cls, "__init__", None)
+    if callable(init_fn):
+        try:
+            src = inspect.getsource(init_fn)
+        except (OSError, TypeError):
+            src = None
+        if src is not None:
+            for attr in ("self.path", "self.eviction_enabled"):
+                if attr not in src:
+                    return False, f"LRUCache.__init__ does not initialize {attr}"
+    return True, "ok"
+
+
+def probe_cache_write_signature(
+    *, compiler_mod=None, cc_mod=None, config_mod=None,
+) -> tuple[bool, str]:
+    """Probe ``jax._src.compiler._cache_write`` and ``put_executable_and_time`` signatures.
+
+    Supports both JAX 0.12 (5-arg ``_cache_write``) and JAX 0.9.1 (6-arg with
+    ``host_callbacks``). Returns ``(False, reason)`` on any incompatible private surface
+    so node-local writer patching degrades gracefully to process-0-only writes.
+    """
+    import importlib
+    import inspect
+
+    if compiler_mod is None:
+        try:
+            compiler_mod = importlib.import_module("jax._src.compiler")
+        except Exception as exc:                           # noqa: BLE001
+            return False, f"jax._src.compiler unavailable ({type(exc).__name__}: {exc})"
+    if cc_mod is None:
+        try:
+            cc_mod = importlib.import_module("jax._src.compilation_cache")
+        except Exception as exc:                           # noqa: BLE001
+            return False, f"jax._src.compilation_cache unavailable ({type(exc).__name__}: {exc})"
+    if config_mod is None:
+        try:
+            config_mod = importlib.import_module("jax._src.config")
+        except Exception as exc:                           # noqa: BLE001
+            return False, f"jax._src.config unavailable ({type(exc).__name__}: {exc})"
+
+    orig_write = getattr(compiler_mod, "_lorrax_node_local_writer_orig", None) or getattr(
+        compiler_mod, "_cache_write", None
+    )
+    if not callable(orig_write):
+        return False, "jax._src.compiler._cache_write is missing"
+    try:
+        write_params = tuple(inspect.signature(orig_write).parameters)
+    except (TypeError, ValueError) as exc:
+        return False, f"_cache_write signature unreadable ({exc})"
+    if write_params not in _CACHE_WRITE_SUPPORTED_SIGNATURES:
+        return False, f"_cache_write has unsupported parameters {write_params!r}"
+
+    put_fn = getattr(cc_mod, "put_executable_and_time", None)
+    if not callable(put_fn):
+        return False, "jax._src.compilation_cache.put_executable_and_time is missing"
+    try:
+        put_params = tuple(inspect.signature(put_fn).parameters)
+    except (TypeError, ValueError) as exc:
+        return False, f"put_executable_and_time signature unreadable ({exc})"
+    if put_params[:5] != _PUT_EXEC_BASE_PARAMS:
+        return False, f"put_executable_and_time has unexpected parameters {put_params!r}"
+
+    min_time_cfg = getattr(config_mod, "persistent_cache_min_compile_time_secs", None)
+    if min_time_cfg is None or not hasattr(min_time_cfg, "value"):
+        return False, "jax._src.config.persistent_cache_min_compile_time_secs.value is missing"
+    return True, "ok"

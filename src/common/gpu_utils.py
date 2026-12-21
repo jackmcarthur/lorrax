@@ -8,6 +8,7 @@ helpers (``MemAvailable`` shares, host holds) stay here.
 """
 
 import os
+import re
 
 
 def minimum_process_budget_gb(local_gb: float) -> float:
@@ -125,6 +126,58 @@ def _parse_slurm_int(raw: str | None) -> int | None:
     return val if val > 0 else None
 
 
+_SLURM_TPN_ITEM_RE = re.compile(r"^\s*(\d+)(?:\s*\(\s*x\s*(\d+)\s*\))?\s*$")
+
+
+def _parse_slurm_nonneg_int(raw: str | None) -> int | None:
+    """Parse a non-negative integer (e.g. ``SLURM_NODEID``)."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return val if val >= 0 else None
+
+
+def parse_slurm_tasks_per_node(
+    raw: str | None, *, node_id: int | None = None,
+) -> int | None:
+    """Parse Slurm ``SLURM_TASKS_PER_NODE`` specs (e.g. ``'8'``, ``'8(x2)'``, ``'4,4'``, ``'8(x4),4'``).
+
+    When ``node_id`` is provided and within range, returns that node's task count;
+    otherwise returns the maximum per-node task count across the allocation.
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    runs: list[tuple[int, int]] = []
+    for part in text.split(","):
+        m = _SLURM_TPN_ITEM_RE.match(part)
+        if not m:
+            return None
+        count = int(m.group(1))
+        mult = int(m.group(2)) if m.group(2) is not None else 1
+        if count <= 0 or mult <= 0:
+            return None
+        runs.append((count, mult))
+    if not runs:
+        return None
+    if node_id is not None and int(node_id) >= 0:
+        idx = int(node_id)
+        cursor = 0
+        for count, mult in runs:
+            if cursor <= idx < cursor + mult:
+                return count
+            cursor += mult
+    return max(count for count, _ in runs)
+
+
 def slurm_mem_limit_bytes() -> int | None:
     """Per-node memory limit from SLURM env (``SLURM_MEM_PER_NODE`` / ``SLURM_MEM_PER_CPU``)."""
     per_node = _parse_slurm_mem_bytes(os.environ.get("SLURM_MEM_PER_NODE"))
@@ -136,6 +189,11 @@ def slurm_mem_limit_bytes() -> int | None:
         if cpus is None:
             cpt = _parse_slurm_int(os.environ.get("SLURM_CPUS_PER_TASK"))
             tpn = _parse_slurm_int(os.environ.get("SLURM_NTASKS_PER_NODE"))
+            if tpn is None:
+                tpn = parse_slurm_tasks_per_node(
+                    os.environ.get("SLURM_TASKS_PER_NODE"),
+                    node_id=_parse_slurm_nonneg_int(os.environ.get("SLURM_NODEID")),
+                )
             if cpt is not None and tpn is not None:
                 cpus = cpt * tpn
         if cpus is not None and cpus > 0:
@@ -245,11 +303,63 @@ def statvfs_free_bytes(directory) -> int | None:
         return None
 
 
+def node_local_nvme_dir(
+    *,
+    environ=None,
+    bb_root: str = "/mnt/bb",
+    fstype_fn=None,
+) -> str | None:
+    """Return a verified writable node-local NVMe scratch directory, or ``None``.
+
+    Checks ``$BBPATH``, ``/mnt/bb/$USER`` (Frontier node-local NVMe), and
+    ``$SLURM_TMPDIR`` in priority order, rejecting RAM-backed ``tmpfs``/``ramfs``
+    and shared network filesystems (Lustre/GPFS/NFS/DVS).
+    """
+    from file_io._rank_local_scratch import _SHARED_FS_TYPES, fstype_of_path
+
+    env = os.environ if environ is None else environ
+    fs_probe = fstype_of_path if fstype_fn is None else fstype_fn
+    candidates: list[str] = []
+    bbpath = str(env.get("BBPATH", "") or "").strip()
+    if bbpath:
+        candidates.append(bbpath)
+    user = str(env.get("USER") or env.get("LOGNAME") or "").strip()
+    if not user and environ is None:
+        try:
+            import pwd
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except (ImportError, KeyError, OSError, AttributeError):
+            user = ""
+    if user and bb_root:
+        mnt_bb = os.path.join(bb_root, user)
+        if mnt_bb not in candidates:
+            candidates.append(mnt_bb)
+    slurm_tmp = str(env.get("SLURM_TMPDIR", "") or "").strip()
+    if slurm_tmp and slurm_tmp not in candidates:
+        candidates.append(slurm_tmp)
+
+    for raw in candidates:
+        if raw and os.path.isdir(raw) and os.access(raw, os.W_OK | os.X_OK):
+            fs = str(fs_probe(raw) or "").strip().lower()
+            if fs and fs not in ("tmpfs", "ramfs") and fs not in _SHARED_FS_TYPES:
+                return os.path.abspath(raw)
+    return None
+
+
 def local_ranks_per_node() -> int | None:
     """Best-effort local rank count sharing this node (purely local, zero collectives)."""
+    val = _parse_slurm_int(os.environ.get("SLURM_NTASKS_PER_NODE"))
+    if val is not None:
+        return val
+    val = parse_slurm_tasks_per_node(
+        os.environ.get("SLURM_TASKS_PER_NODE"),
+        node_id=_parse_slurm_nonneg_int(os.environ.get("SLURM_NODEID")),
+    )
+    if val is not None:
+        return val
     for key in (
-        "SLURM_NTASKS_PER_NODE",
         "OMPI_COMM_WORLD_LOCAL_SIZE",
+        "MV2_COMM_WORLD_LOCAL_SIZE",
         "PMI_LOCAL_SIZE",
         "MPI_LOCALNRANKS",
         "PALS_LOCAL_SIZE",
@@ -360,6 +470,7 @@ __all__ = ["detect_host_ram_budget", "device_budget_bytes",
            "format_host_mem_line",
            "get_host_memory_available_gb", "get_host_memory_total_gb",
            "host_bytes_per_process", "local_ranks_per_node",
-           "minimum_process_budget_gb", "rank_local_host_avail_bytes",
+           "minimum_process_budget_gb", "node_local_nvme_dir",
+           "parse_slurm_tasks_per_node", "rank_local_host_avail_bytes",
            "resolve_device_budget_gb",
            "shared_device_room", "slurm_mem_limit_bytes"]

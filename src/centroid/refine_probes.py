@@ -325,6 +325,25 @@ def _load_psi_slice(read_psi_G, idx_d, nk: int, shape_t: tuple[int, int, int], m
                     in_flight.pop(ki, None)
                 ev.set()
 
+    from runtime.jax_support import jit_debug_callback_safe
+
+    if not jit_debug_callback_safe():
+        global_shape = (int(idx_d.shape[0]), *shape_t)
+        try:
+            local_pairs = []
+            for sh in idx_d.addressable_shards:
+                ks_loc = np.asarray(sh.data, dtype=np.int64).reshape(-1)
+                if ks_loc.size == 0:
+                    buf = np.empty((0, *shape_t), dtype=np.complex128)
+                else:
+                    buf = np.stack([_fetch(int(k)) for k in ks_loc], axis=0)
+                local_pairs.append((sh.device, buf))
+            out = put_local_device_shards(global_shape, NamedSharding(mesh, spec), local_pairs)
+            jax.block_until_ready(out)
+            return out
+        finally:
+            local_cache.clear()
+
     with _IO_SLOT_LOCK:
         slot_id = next(i for i in range(len(_IO_FETCH_SLOTS) + 1) if i not in _IO_FETCH_SLOTS)
         _IO_FETCH_SLOTS[slot_id] = _fetch
@@ -613,6 +632,14 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
     mr_out = int(np.prod([len(a) for a in r_sups]))
     splan_w, splan_l, plan_w, plan_ul, plan_r = _probe_sphere_plans(grid, w_sups, l_sups, r_sups, mesh)
     need_io_r, need_io_l = not dev_cr, (not hoist_ul) and (not hoist_ul_blk) and (not dev_cl)
+    if need_io_r or need_io_l:
+        from runtime.jax_support import has_local_cpu_device
+        if not has_local_cpu_device():
+            raise RuntimeError(
+                "GATE refine_probes_io_callback: streamed probe projection requires "
+                "jax.experimental.io_callback, which needs a local CPU device; "
+                "include 'cpu' in JAX_PLATFORMS (e.g. JAX_PLATFORMS=rocm,cpu)."
+            )
     sds_r = jax.ShapeDtypeStruct((nb, ns, ng), jnp.complex128) if need_io_r else None
     sds_l1 = jax.ShapeDtypeStruct((nl, ns, ng), jnp.complex128) if need_io_l else None
     zero_r = np.zeros((nb, ns, ng), dtype=np.complex128) if need_io_r else None

@@ -1,4 +1,4 @@
-"""Real-GPU 1N-40G (4xA100-40GB) micro-stress & memory-workspace regression suite.
+"""Real-GPU micro-stress & memory-workspace regression suite (CUDA 4xA100 & ROCm 4-GCD MI250X).
 
 Imports ``runtime`` before ``numpy``/``jax``/``h5py`` to satisfy
 ``tools/lint/test_runtime_first.py`` and OpenBLAS spin policy.
@@ -40,6 +40,24 @@ def _cross_rank_max_scalars(*vals: float) -> tuple[float, ...]:
     """Agree worst-case scalar telemetry across all MPI ranks before asserting/recording."""
     arr = _cross_rank_max(np.asarray(vals, dtype=np.float64))
     return tuple(float(v) for v in arr)
+
+
+def _mesh_leg(mesh):
+    """Return the canonical ``lxkit.PlatformLeg`` for ``mesh`` (CUDA, ROCM, or cpu)."""
+    import distrib_la
+    from lxkit import LEGS
+
+    plat = distrib_la.mesh_platform(mesh)
+    return LEGS.get(plat, LEGS["cpu"])
+
+
+def _distributed_eigh_backend(leg) -> str:
+    """Return the explicit distributed ``eigh`` FFI backend for ``leg``."""
+    if leg.key == "CUDA":
+        return "cusolvermp"
+    if leg.key == "ROCM":
+        return "elpa"
+    return "auto"
 
 
 def _put_face(arr: np.ndarray, mesh) -> jax.Array:
@@ -117,7 +135,8 @@ def test_gpu_0_lazy_cusolvermp_and_tight_budget_factor(
     from common import gpu_utils
     from isdf import core as isdf_core
 
-    is_cuda = distrib_la.mesh_platform(stress_gpu_mesh) == "CUDA"
+    leg = _mesh_leg(stress_gpu_mesh)
+    is_cuda = leg.key == "CUDA"
     if is_cuda:
         assert not _cusolvermp.has_context(stress_gpu_mesh, col_major=False), (
             "cuSOLVERMp context was already open before test_gpu_0!"
@@ -205,6 +224,7 @@ def test_gpu_0_lazy_cusolvermp_and_tight_budget_factor(
 
         # Steady-state leak check across 2 repeat QHostSpill calls (warm RSS baseline).
         gc.collect()
+        trim_host_heap()
         live_s0, _ = gpu_hbm_stats(stress_gpu_mesh)
         rss_s0, _ = host_rss_mib()
         for _ in range(2):
@@ -215,6 +235,7 @@ def test_gpu_0_lazy_cusolvermp_and_tight_budget_factor(
             jax.block_until_ready(bh)
             bh.delete()
         gc.collect()
+        trim_host_heap()
         live_end, peak_mib = sample_gpu_interval_peak_mib(stress_gpu_mesh)
         rss1, _ = host_rss_mib()
         hbm_leak = max(0.0, live_end - live_s0)
@@ -248,7 +269,7 @@ def test_gpu_0_lazy_cusolvermp_and_tight_budget_factor(
 
 
 def test_gpu_1_distrib_la_lazy_and_adversarial_roofline(stress_gpu_mesh, stress_ledger):
-    """Verify local-batch (incl nb=5 zero-padded tail cut=1e-6) stays lazy, then roofline cuSOLVERMp."""
+    """Verify local-batch (incl nb=5 zero-padded tail cut=1e-6) stays lazy, then roofline distributed eigh/LU."""
     import distrib_la
     from distrib_la import _cusolvermp, workspace
     from distrib_la._result_check import eigh_errors
@@ -256,8 +277,12 @@ def test_gpu_1_distrib_la_lazy_and_adversarial_roofline(stress_gpu_mesh, stress_
     from runtime.aot_memory import compiled_price
 
     gpu_utils.resolve_device_budget_gb()
-    platform = distrib_la.mesh_platform(stress_gpu_mesh)
+    leg = _mesh_leg(stress_gpu_mesh)
+    platform = leg.key
     is_cuda = platform == "CUDA"
+    is_rocm = platform == "ROCM"
+    eigh_backend = _distributed_eigh_backend(leg)
+    lu_backend = "cusolvermp" if is_cuda else "auto"
 
     # Part A: local-batch eigh/solve_lu + compiled_price/workspace MUST NOT open cuSOLVERMp.
     if is_cuda:
@@ -310,13 +335,22 @@ def test_gpu_1_distrib_la_lazy_and_adversarial_roofline(stress_gpu_mesh, stress_
     x16.delete()
     ax16.delete()
 
-    # compiled_price & workspace_bytes_per_rank on cusolvermp plan before opening context.
+    # compiled_price & workspace_bytes_per_rank on distributed eigh plan before opening context.
     face_2d = NamedSharding(stress_gpu_mesh, P("x", "y"))
     n_big = 2048
-    p_eigh_dist = distrib_la.plan("eigh", stress_gpu_mesh, backend=("cusolvermp" if is_cuda else "auto"), n=n_big)
-    p_lu_dist = distrib_la.plan("solve_lu", stress_gpu_mesh, backend=("cusolvermp" if is_cuda else "auto"), n=n_big)
+    p_eigh_dist = distrib_la.plan("eigh", stress_gpu_mesh, backend=eigh_backend, n=n_big)
+    if is_cuda or is_rocm:
+        assert p_eigh_dist.backend == eigh_backend, (
+            f"Expected distributed eigh backend={eigh_backend!r} on {platform}, got {p_eigh_dist.backend!r}"
+        )
+    p_lu_dist = distrib_la.plan("solve_lu", stress_gpu_mesh, backend=lu_backend, n=n_big)
     ws_big = workspace.workspace_bytes_per_rank(p_eigh_dist, "eigh", ((n_big, n_big),), np.complex128)
-    assert ws_big > 0
+    if is_cuda:
+        assert ws_big > 0
+    else:
+        # On ROCm (BFC allocator), ELPA's pool lives inside the XLA BFC arena and
+        # rocsolver batched eigh returns 0 external workspace outside compiled buffers.
+        assert ws_big >= 0
     price_probe = compiled_price(
         jax.jit(lambda x: x * 2.0, in_shardings=(face_2d,), out_shardings=face_2d),
         jax.ShapeDtypeStruct((n_big, n_big), jnp.complex128, sharding=face_2d),
@@ -330,7 +364,7 @@ def test_gpu_1_distrib_la_lazy_and_adversarial_roofline(stress_gpu_mesh, stress_
             "local-batch / pricing opened cuSOLVERMp prematurely!"
         )
 
-    # Part B: real distributed cuSOLVERMp eigh (n=2048 + padded degenerate n=2064) & solve_lu (n=2048).
+    # Part B: real distributed eigh (cuSOLVERMp on CUDA, ELPA on ROCm; n=2048 + padded n=2064) & solve_lu (n=2048).
     gc.collect()
     reset_gpu_peak_marker(stress_gpu_mesh)
 
@@ -347,7 +381,9 @@ def test_gpu_1_distrib_la_lazy_and_adversarial_roofline(stress_gpu_mesh, stress_
     n_pad = 2064
     mat_pad = np.zeros((n_pad, n_pad), dtype=np.complex128)
     mat_pad[:n_big, :n_big] = mat_2048
-    p_eigh_pad = distrib_la.plan("eigh", stress_gpu_mesh, backend=("cusolvermp" if is_cuda else "auto"), n=n_pad)
+    p_eigh_pad = distrib_la.plan("eigh", stress_gpu_mesh, backend=eigh_backend, n=n_pad)
+    if is_cuda or is_rocm:
+        assert p_eigh_pad.backend == eigh_backend
     a_pad = _put_face(mat_pad, stress_gpu_mesh)
     w_pad, v_pad = p_eigh_pad(a_pad)
     jax.block_until_ready((w_pad, v_pad))
@@ -397,7 +433,7 @@ def test_gpu_1_distrib_la_lazy_and_adversarial_roofline(stress_gpu_mesh, stress_
     )
     extra_comp = int(extra_comp_f)
 
-    assert extra_comp == 0, f"Extra compiles during steady-state cuSOLVERMp eigh: {extra_comp}"
+    assert extra_comp == 0, f"Extra compiles during steady-state {p_eigh_dist.backend} eigh: {extra_comp}"
     assert hbm_leak <= 16.0, f"HBM leak {hbm_leak:.2f} MiB > 16.0 MiB"
 
     stress_ledger.record(
@@ -407,7 +443,11 @@ def test_gpu_1_distrib_la_lazy_and_adversarial_roofline(stress_gpu_mesh, stress_
         compiles=extra_comp,
         hbm_leak_mib=hbm_leak,
         rss_leak_mib=rss_leak,
-        extra={"platform": platform, "cusolvermp_open": bool(_cusolvermp.has_context(stress_gpu_mesh))},
+        extra={
+            "platform": platform,
+            "eigh_backend": p_eigh_dist.backend,
+            "cusolvermp_open": bool(_cusolvermp.has_context(stress_gpu_mesh)) if is_cuda else False,
+        },
     )
     stress_ledger.assert_within_baseline("gpu_1_distrib_la_local_batch_and_cusolvermp")
 
@@ -689,7 +729,6 @@ def test_gpu_4_slabio_real_phdf5_contig_suspend_resume_and_read_multi(
     stress_gpu_mesh, stress_shared_dir, stress_ledger
 ):
     """Real P=4 MPI PHDF5 _finalize_model torture sequence + 20-panel read_multi + 0 pending controls."""
-    import distrib_la
     from ffi.common import ffi_loader
     from file_io.slab_io import SlabIO
 
@@ -803,43 +842,46 @@ def test_gpu_4_slabio_real_phdf5_contig_suspend_resume_and_read_multi(
         return read_multi_ms
 
     # Round 0 warmup: initialize all one-time lazy PHDF5/h5py/contig/read_multi runtime state,
-    # drain any background NVRTC prewarm threads (e.g. from test_gpu_3), then verify ZERO
+    # drain any background NVRTC/hipRTC prewarm threads (e.g. from test_gpu_3), then verify ZERO
     # file descriptors remain open against stress_shared_dir.
+    plat = _mesh_leg(stress_gpu_mesh).key
     from ffi import fft as _ffi_fft
-    if hasattr(_ffi_fft, "prewarm_drain"):
-        _ffi_fft.prewarm_drain()
+    if hasattr(_ffi_fft, "_drain_rtc_prewarm"):
+        _ffi_fft._drain_rtc_prewarm(platform=plat)
     _run_phdf5_cycle("warm")
     gc.collect()
     trim_host_heap()
 
-    def _non_nvrtc_fds() -> dict[int, str]:
+    _rtc_fd_tokens = ("nvrtc-include", "nvidia/mathdx/", ".cubin", ".hsaco")
+
+    def _non_rtc_fds() -> dict[int, str]:
         return {
             fd: tgt
             for fd, tgt in open_fd_snapshot().items()
-            if ("nvrtc-include" not in tgt and "nvidia/mathdx/" not in tgt)
+            if not any(tok in tgt for tok in _rtc_fd_tokens)
         }
 
-    fds_warm = _non_nvrtc_fds()
+    fds_warm = _non_rtc_fds()
     dangling_warm = {fd: tgt for fd, tgt in fds_warm.items() if str(stress_shared_dir) in tgt}
     (n_dangling_warm,) = _cross_rank_max_scalars(float(len(dangling_warm)))
     assert n_dangling_warm == 0.0, f"Dangling SlabIO scratch FD after warm cycle: {dangling_warm}"
 
     # Round 1 steady-state measurement: exact 0 FD delta, 0 pending controls, steady warm_ms & RSS.
     fd_before = len(fds_warm)
+    trim_host_heap()
     rss0, _ = host_rss_mib()
     reset_gpu_peak_marker(stress_gpu_mesh)
     t0 = time.perf_counter()
     warm_ms = _run_phdf5_cycle("steady")
 
     # Verify zero pending PHDF5 async controls and zero open fd leaks.
-    plat = distrib_la.mesh_platform(stress_gpu_mesh)
     assert ffi_loader.phdf5_pending_controls(platform=plat) == 0, (
         "PHDF5 pending async controls leaked after SlabIO close!"
     )
 
     gc.collect()
     trim_host_heap()
-    fds_after = _non_nvrtc_fds()
+    fds_after = _non_rtc_fds()
     dangling_steady = {fd: tgt for fd, tgt in fds_after.items() if str(stress_shared_dir) in tgt}
     new_fds = {fd: tgt for fd, tgt in fds_after.items() if fd not in fds_warm}
     fd_after = len(fds_after)
@@ -1061,4 +1103,6 @@ def test_gpu_6_scorecard_and_total_time_budget(stress_gpu_mesh, stress_ledger):
     assert hasattr(runtime, "initialize_communicator_stack")
     (elapsed_s,) = _cross_rank_max_scalars(stress_ledger.elapsed_s)
     stress_ledger.assert_within_baseline()
-    assert elapsed_s <= 300.0, f"GPU 1N-40G stress suite exceeded 300 s budget: {elapsed_s:.2f} s"
+    assert elapsed_s <= 300.0, (
+        f"GPU stress suite ({stress_ledger.platform}) exceeded 300 s budget: {elapsed_s:.2f} s"
+    )

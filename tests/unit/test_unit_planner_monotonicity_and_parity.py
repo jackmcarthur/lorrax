@@ -201,22 +201,41 @@ def _mock_platform(platform: str):
             return "kbox" if F.kdft_kbox_chi_refusal(kgrid, ns) == "" else None
         return None
 
+    def _rocm_kbox_wp(_mesh, kgrid, ns, wa=1, wb=1):
+        if plat_u != "ROCM":
+            return None
+        return "kbox_wparent" if F.kdft_kbox_wparent_refusal(kgrid, ns, wa, wb) == "" else None
+
     with patch.object(distrib_la, "mesh_platform", return_value=plat_u), \
          patch.object(F, "kconv_backend", side_effect=_kconv_be), \
          patch.object(FH, "kconv_backend", side_effect=_kconv_be), \
          patch.object(F, "rocm_kbox_target", side_effect=_rocm_kbox), \
+         patch.object(F, "rocm_kbox_wparent_target", side_effect=_rocm_kbox_wp), \
+         patch.object(F, "_KDFT_DOWN", []), \
          patch.object(F, "_optin_smem_bytes", return_value=(OPTIN_A100 if is_cuda else None)):
         yield
 
 
 def _platform_sigma_scratch(kgrid: tuple[int, int, int], ns: int, platform: str, fused_w: bool):
-    from ffi.fft import kdft_kbox_refusal, kdft_refusal, klead_unfold_scratch_bytes
+    from ffi.fft import (
+        kdft_kbox_m7_scratch_bytes,
+        kdft_kbox_refusal,
+        kdft_kbox_wparent_refusal,
+        kdft_kbox_wparent_scratch_bytes,
+        kdft_refusal,
+        klead_unfold_scratch_bytes,
+    )
     plat_u = platform.upper()
     if plat_u == "CUDA":
         return lambda pairs: klead_unfold_scratch_bytes(
             kgrid, ns, int(pairs), optin=OPTIN_A100, fused_w=bool(fused_w),
         )
+    rocm_wparent_ok = (plat_u == "ROCM") and (kdft_kbox_wparent_refusal(kgrid, ns, 1, 1) == "")
+    if rocm_wparent_ok and fused_w:
+        return lambda pairs: kdft_kbox_wparent_scratch_bytes(kgrid, ns, int(pairs))
     rocm_kbox_ok = (plat_u == "ROCM") and (kdft_kbox_refusal(kgrid, ns) == "")
+    if rocm_kbox_ok:
+        return lambda pairs: kdft_kbox_m7_scratch_bytes(kgrid, ns, int(pairs))
     if plat_u == "ROCM" and (not rocm_kbox_ok) and (kdft_refusal(kgrid) != ""):
         return lambda pairs: klead_unfold_scratch_bytes(
             kgrid, ns, int(pairs), optin=0, fused_w=False,
@@ -249,7 +268,10 @@ def test_invariant_1a_sigma_3axis_budget_monotonicity_and_084_default():
             lo_bg = 0.05 if reg.n_mu <= 2000 else 0.5
             budgets = sorted(set((lo_bg, *reg.budgets_gb, 120.0)))
             for plat in ("CUDA", "ROCM"):
-                fused_w = (plat == "CUDA")
+                from ffi.fft import kdft_kbox_wparent_refusal
+                fused_w = (plat == "CUDA") or (
+                    plat == "ROCM" and kdft_kbox_wparent_refusal(reg.kgrid, reg.ns, 1, 1) == ""
+                )
                 scr_fn = _platform_sigma_scratch(reg.kgrid, reg.ns, plat, fused_w)
                 prev_feasible = False
                 prev_cost = None
@@ -855,8 +877,9 @@ def test_invariant_4b_sigma_analytical_vs_runtime_parity_and_1x1_r1d():
                             ana_peak = base_b + float(ana["poles_sub"]) + float(ana["pass_new"])
                             mw_rt = 2.0 * 16.0 * reg.nq * rt.S_rows * rt.S_cols
                             psi_rt = 16.0 * reg.n_parent * reg.ns * (nb + nb_sig) * (rt.S_rows + rt.S_cols)
+                            from ffi.fft import has_fused_w_parent
                             from gw.ppm_tau_kernel import _tangential_micro_row_bytes
-                            fused_w = (plat == "CUDA")
+                            fused_w = (plat == "CUDA") or has_fused_w_parent(mesh, reg.kgrid, reg.ns)
                             rb_rt = _tangential_micro_row_bytes(
                                 reg.nk, reg.nq, reg.ns, rt.S_cols,
                                 n_parent=reg.n_parent, partner=(1 if reg.trs else 0),

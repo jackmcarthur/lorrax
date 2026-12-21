@@ -118,11 +118,89 @@ def _sockets_refusal(site, nodes, cause, step_network, leg):
             'NCCL_NET unset or set to an OFI provider.')
 
 
+def _find_wheel_hsa_runtime() -> str | None:
+    """Locate ``libhsa-runtime64.so.1`` in an installed ``_rocm_sdk_core`` wheel without importing it."""
+    import importlib.util
+    import sys
+
+    roots: list[Path] = []
+    loaded = sys.modules.get("_rocm_sdk_core")
+    if loaded is not None:
+        loaded_file = getattr(loaded, "__file__", None)
+        if loaded_file:
+            roots.append(Path(loaded_file).resolve().parent)
+        for p in getattr(loaded, "__path__", ()) or ():
+            roots.append(Path(p).resolve())
+    if not roots:
+        try:
+            spec = importlib.util.find_spec("_rocm_sdk_core")
+        except (ImportError, ValueError, AttributeError):
+            spec = None
+        if spec is not None:
+            if spec.origin:
+                roots.append(Path(spec.origin).resolve().parent)
+            for p in spec.submodule_search_locations or ():
+                roots.append(Path(p).resolve())
+    for root in roots:
+        cand = root / "lib" / "libhsa-runtime64.so.1"
+        if cand.is_file():
+            return os.fspath(cand)
+    return None
+
+
+def _ensure_rocm_hsa_shim(env, *, hsa_target: str | None = None) -> str | None:
+    """Materialize ``libhsa-runtime64.so`` inside an existing ``rocr-hmem/`` LD_LIBRARY_PATH entry.
+
+    Belt-and-suspenders for multi-node ROCm launches whose ``LD_LIBRARY_PATH`` points at a
+    node-local ``rocr-hmem/<id>`` shim created only on the launch node: because ``dlopen``
+    searches directories already present in ``LD_LIBRARY_PATH``, creating the symlink before
+    RCCL's OFI plugin loads lets remote compute nodes resolve ``libhsa-runtime64.so`` locally.
+    """
+    ld_path = [d for d in env.get('LD_LIBRARY_PATH', '').split(':') if d]
+    for d in ld_path:
+        existing = os.path.join(d, 'libhsa-runtime64.so')
+        if os.path.isfile(existing):
+            return existing
+    shim_dirs = [d for d in ld_path if 'rocr-hmem' in Path(d).parts]
+    if not shim_dirs:
+        return None
+    target = hsa_target if hsa_target is not None else _find_wheel_hsa_runtime()
+    if not target or not os.path.isfile(target):
+        return None
+    for d in shim_dirs:
+        if os.path.islink(d):
+            continue
+        link_path = os.path.join(d, 'libhsa-runtime64.so')
+        tmp_path = os.path.join(d, f'.libhsa-runtime64.so.tmp.{os.getpid()}')
+        try:
+            os.makedirs(d, exist_ok=True)
+            if os.path.isfile(link_path):
+                return link_path
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            os.symlink(target, tmp_path)
+            os.replace(tmp_path, link_path)
+            return link_path
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            if os.path.isfile(link_path):
+                return link_path
+    return None
+
+
 def _require_launch_libraries(section, env, site, leg, lib, is_file):
     """Refuse a profiled multi-node step whose LD_LIBRARY_PATH lacks a library the site's
     transport dlopens by an unversioned name (fixed when Python starts: refuse, not repair)."""
+    required = section.get('launch_libraries', ())
+    if is_file is None and leg.key == 'ROCM' and 'libhsa-runtime64.so' in required:
+        _ensure_rocm_hsa_shim(env)
     ld_path = [d for d in env.get('LD_LIBRARY_PATH', '').split(':') if d]
-    for name in section.get('launch_libraries', ()):
+    for name in required:
         if not any((is_file or os.path.isfile)(os.path.join(d, name)) for d in ld_path):
             raise RuntimeError(
                 f"GATE launch_libraries: refusing multi-node {site} "

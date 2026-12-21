@@ -475,12 +475,12 @@ def test_runtime_image_deterministic_venv_digest_and_stage(tmp_path):
     ).strip()
     assert out_env == "SHIM=UNSET", f"run-venv failed to unset LORRAX_CUDART_SHIM: {out_env!r}"
 
-    # Default stage-venv base is user-private /tmp/lorrax-$(_user)/venv, and rocm_env.sh uses /tmp/lorrax-*/rocr-hmem
+    # Default stage-venv base is user-private /tmp/lorrax-$(_user)/venv, and rocm_env.sh uses shared $HOME/.cache/lorrax/rocr-hmem (with /tmp fallback)
     script_text = script.read_text(encoding="utf-8")
     assert "/tmp/lorrax-$(_user)/venv" in script_text
     rocm_env_text = (_REPO / "config" / "frontier" / "rocm_env.sh").read_text(encoding="utf-8")
+    assert "$HOME/.cache/lorrax/rocr-hmem" in rocm_env_text
     assert "/tmp/lorrax-" in rocm_env_text and "rocr-hmem" in rocm_env_text
-    assert "$HOME/.cache" not in rocm_env_text
 
 
 def test_prewarm_gw_kgrid_drops_phantom_targets_and_rocm_drain(monkeypatch):

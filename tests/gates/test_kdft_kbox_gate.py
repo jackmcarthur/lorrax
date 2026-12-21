@@ -85,9 +85,9 @@ def gate_cases(mesh):
             a = _gather(jax.block_until_ready(f_kbox(G, gt, W, **kw)))
             b = _gather(jax.block_until_ready(f_xla(G, gt, W, **kw)))
             out[f"{tag} {name}"] = _rel(a, b)
-    # a grid the single arm cannot hold goes to XLA with the named gate (12^3 ns 2: 119.9 KB group)
-    why = F.kdft_kbox_refusal((12, 12, 12), 2)
-    out["refusal 12^3 ns2 -> GATE kdft-kbox-residency"] = 0.0 if why.startswith("GATE kdft-kbox-residency") else 1.0
+    # a grid whose split plane tile overflows 64 KiB LDS goes to XLA with the named gate (20^3 ns 4: 107.8 KB)
+    why = F.kdft_kbox_refusal((20, 20, 20), 4)
+    out["refusal 20^3 ns4 -> GATE kdft-kbox-residency"] = 0.0 if why.startswith("GATE kdft-kbox-residency") else 1.0
     return out
 
 

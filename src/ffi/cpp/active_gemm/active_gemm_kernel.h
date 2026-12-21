@@ -198,8 +198,10 @@ __device__ __forceinline__ lrx_d4 lrx_mfma(double a, double b, lrx_d4 c) {
     return __builtin_amdgcn_mfma_f64_16x16x4f64(a, b, c, 0, 0, 0);
 }
 // One k4 step for a wave's NT x NT MFMA tiles into accumulator set kp.  Real: one MFMA per
-// tile; complex: four (exact 4M form), issued in four passes over the tiles.
-template <int NT, int KP>
+// tile; complex: four (exact 4M form), issued in four passes over the tiles.  When CJ is true
+// (B conjugated on load: B.im -> -B.im), the sign flips fold directly into the MFMA operands
+// (Dre += Are Bre + Aim Bim, Dim += Are (-Bim) + Aim Bre), keeping fetch() free of post-load ALU.
+template <int NT, int KP, bool CJ>
 __device__ __forceinline__ void lrx_mfma_step(lrx_d4 (&cr)[KP][NT][NT], lrx_d4 (&)[KP][NT][NT], int kp,
                                               const double (&a)[NT], const double (&b)[NT]) {
 #pragma unroll
@@ -207,7 +209,7 @@ __device__ __forceinline__ void lrx_mfma_step(lrx_d4 (&cr)[KP][NT][NT], lrx_d4 (
 #pragma unroll
         for (int ct = 0; ct < NT; ++ct) cr[kp][rt][ct] = lrx_mfma(a[rt], b[ct], cr[kp][rt][ct]);
 }
-template <int NT, int KP>
+template <int NT, int KP, bool CJ>
 __device__ __forceinline__ void lrx_mfma_step(lrx_d4 (&cr)[KP][NT][NT], lrx_d4 (&ci)[KP][NT][NT], int kp,
                                               const lrx_z (&a)[NT], const lrx_z (&b)[NT]) {
 #pragma unroll
@@ -217,11 +219,13 @@ __device__ __forceinline__ void lrx_mfma_step(lrx_d4 (&cr)[KP][NT][NT], lrx_d4 (
 #pragma unroll
     for (int rt = 0; rt < NT; ++rt)
 #pragma unroll
-        for (int ct = 0; ct < NT; ++ct) ci[kp][rt][ct] = lrx_mfma(a[rt].re, b[ct].im, ci[kp][rt][ct]);
+        for (int ct = 0; ct < NT; ++ct)
+            ci[kp][rt][ct] = lrx_mfma(a[rt].re, CJ ? -b[ct].im : b[ct].im, ci[kp][rt][ct]);
 #pragma unroll
     for (int rt = 0; rt < NT; ++rt)
 #pragma unroll
-        for (int ct = 0; ct < NT; ++ct) cr[kp][rt][ct] = lrx_mfma(-a[rt].im, b[ct].im, cr[kp][rt][ct]);
+        for (int ct = 0; ct < NT; ++ct)
+            cr[kp][rt][ct] = lrx_mfma(CJ ? a[rt].im : -a[rt].im, b[ct].im, cr[kp][rt][ct]);
 #pragma unroll
     for (int rt = 0; rt < NT; ++rt)
 #pragma unroll
@@ -289,39 +293,43 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
     constexpr int EA = BM * LRX_TK / LRX_NT, EB = LRX_TK * BN / LRX_NT;
     static_assert(EA * LRX_NT == BM * LRX_TK && EB * LRX_NT == LRX_TK * BN, "slab / thread split");
     const int a_kc = t % LRX_TK;
-    T ra[EA], rb[EB];
+    T ra[EA], rb[EB], wv = zero;
+    // Issue pure global loads with zero post-load ALU so LLVM emits no s_waitcnt vmcnt before
+    // the MFMA loop; Wq weighting happens in store_lds() after MFMA completes and CJ folds into
+    // lrx_mfma_step() operands.
     auto fetch = [&](int k0) {
-        // Hoist Wq[k0 + a_kc] once per thread across all EA rows of this thread's k-column.
         const int kk_a = k0 + a_kc;
-        const T wv = (Wq != nullptr && kk_a < hi) ? Wq[kk_a] : zero;
+        wv = zero;
+        if (Wq != nullptr && kk_a < hi) wv = Wq[kk_a];
 #pragma unroll
         for (int x = 0; x < EA; ++x) {
             const int e = t + x * LRX_NT;
             const int r = e / LRX_TK, i = row0 + r;
-            T v = zero;
-            if (i < m && kk_a < hi) {
-                v = Aq[(long long)i * k + kk_a];
-                if (Wq != nullptr) v = lrx_mul(v, wv);
-            }
-            ra[x] = v;
+            ra[x] = zero;
+            if (i < m && kk_a < hi) ra[x] = Aq[(long long)i * k + kk_a];
         }
 #pragma unroll
         for (int x = 0; x < EB; ++x) {
             const int e = t + x * LRX_NT;
             const int kr = e / BN, jc = e - kr * BN, jj = col0 + jc, kk = k0 + kr;
-            T v = zero;
-            if (kk < hi && jj < n) {
-                v = Bq[(long long)kk * n + jj];
-                if constexpr (CJ) v = lrx_conj(v);
-            }
-            rb[x] = v;
+            rb[x] = zero;
+            if (kk < hi && jj < n) rb[x] = Bq[(long long)kk * n + jj];
         }
     };
     auto store_lds = [&](int buf) {
+        if (Wq != nullptr) {
 #pragma unroll
-        for (int x = 0; x < EA; ++x) {
-            const int e = t + x * LRX_NT, r = e / LRX_TK;
-            As[buf][a_kc][lrx_mfma_swiz_a<T>(a_kc, r)] = ra[x];
+            for (int x = 0; x < EA; ++x) {
+                const int e = t + x * LRX_NT, r = e / LRX_TK;
+                const T v = (row0 + r < m) ? lrx_mul(ra[x], wv) : zero;
+                As[buf][a_kc][lrx_mfma_swiz_a<T>(a_kc, r)] = v;
+            }
+        } else {
+#pragma unroll
+            for (int x = 0; x < EA; ++x) {
+                const int e = t + x * LRX_NT, r = e / LRX_TK;
+                As[buf][a_kc][lrx_mfma_swiz_a<T>(a_kc, r)] = ra[x];
+            }
         }
 #pragma unroll
         for (int x = 0; x < EB; ++x) {
@@ -347,7 +355,7 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
 #pragma unroll
                 for (int ct = 0; ct < NT; ++ct)
                     b[ct] = Bs[cur][kc][lrx_mfma_swiz_b<T>(kc, wc * WT + ct * 16 + li)];
-                lrx_mfma_step<NT, KP>(cr, ci, (ks / 4) % KP, a, b);
+                lrx_mfma_step<NT, KP, CJ>(cr, ci, (ks / 4) % KP, a, b);
             }
             if (k_next < hi) {
                 store_lds(cur ^ 1);                            // disjoint buffer: zero WAR hazard
@@ -696,6 +704,16 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
 #define LRX_LAUNCH_BOUNDS_64 __launch_bounds__(LRX_NT, 2)
 #endif
 #define LRX_LAUNCH_BOUNDS_32 __launch_bounds__(LRX_NT, 4)
+#elif LRX_MFMA
+// CDNA2/3 (gfx90a/gfx94x, wave64, 4 SIMDs/CU, 512 unified VGPRs/SIMD):
+//   256 threads = 4 waves/block = 1 wave/SIMD per block; HIP __launch_bounds__(256, W) sets
+//   amdgpu-waves-per-eu = W (= W blocks/CU).
+//   * 64x64 c128: 32 KiB LDS (max 2 blocks/CU), 64 AccVGPR + ~64..88 ArchVGPR = ~128..152 <= 256
+//     (2 waves/SIMD budget = 256 total VGPRs -> ~100 VGPR headroom, 0 spill).
+//   * 32x32 c128: 16 KiB LDS (max 4 blocks/CU), 32 AccVGPR + ~48..64 ArchVGPR = ~80..96 <= 128
+//     (4 waves/SIMD budget = 128 total VGPRs -> ~32..48 VGPR headroom, 0 spill).
+#define LRX_LAUNCH_BOUNDS_64 __launch_bounds__(LRX_NT, 2)
+#define LRX_LAUNCH_BOUNDS_32 __launch_bounds__(LRX_NT, 4)
 #else
 #define LRX_LAUNCH_BOUNDS_64 __launch_bounds__(LRX_NT)
 #define LRX_LAUNCH_BOUNDS_32 __launch_bounds__(LRX_NT)
@@ -719,9 +737,9 @@ LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_d, double, (LRX_GEMM_BODY(double, false)))
 LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_zc, lrx_z, (LRX_GEMM_BODY(lrx_z, true)))
 #if LRX_MFMA
 // 32 x 32 block tile (matrix-core paths only; the host requests it where it pads less).
-LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_z32, lrx_z, (lrx_active_gemm_mfma<lrx_z, 16, false>))
-LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_d32, double, (lrx_active_gemm_mfma<double, 16, false>))
-LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_z32c, lrx_z, (lrx_active_gemm_mfma<lrx_z, 16, true>))
+LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_z32, lrx_z, (lrx_active_gemm_mfma<lrx_z, 16, false>), LRX_LAUNCH_BOUNDS_32)
+LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_d32, double, (lrx_active_gemm_mfma<double, 16, false>), LRX_LAUNCH_BOUNDS_32)
+LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_z32c, lrx_z, (lrx_active_gemm_mfma<lrx_z, 16, true>), LRX_LAUNCH_BOUNDS_32)
 #elif LRX_DMMA
 LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_z32, lrx_z, (lrx_active_gemm_dmma<lrx_z, 32, 32, false>), LRX_LAUNCH_BOUNDS_32)
 LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_d32, double, (lrx_active_gemm_dmma<double, 32, 32, false>), LRX_LAUNCH_BOUNDS_32)

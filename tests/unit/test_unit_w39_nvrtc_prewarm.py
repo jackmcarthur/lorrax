@@ -434,7 +434,7 @@ def test_w39_sigma_subtile_kernel_use_fused_w_and_live_in_none(monkeypatch):
     # 4. Verify live_in=None expression on output_blocks == (None,) and wait_prewarm_ready()
     #    invocation at _get_sigma_kij_kernel entry.
     src = (_REPO / "src" / "gw" / "ppm_tau_kernel.py").read_text(encoding="utf-8")
-    assert 'live_in=(None if (backend == "mathdx" and use_fused_w) else rows_live)' in src
+    assert 'live_in=(None if (fused_w_capable and use_fused_w) else rows_live)' in src
     assert "live_in=stored_live" in src  # output_blocks != (None,) untouched!
 
     waits: list[int] = []

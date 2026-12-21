@@ -1,7 +1,7 @@
 # Quality patterns
 
 Five LORRAX-specific runtime traps, GPU data-movement micro-patterns ([§11](#gpu-data-movement)),
-and the **10 systemic bug classes** ([`#systemic-bug-classes`](#systemic-bug-classes)). Together
+and the **11 systemic bug classes** ([`#systemic-bug-classes`](#systemic-bug-classes)). Together
 with [`AGENTS.md`](../../AGENTS.md), these form the mandatory pre-code checklist. Binding rulings
 live in [decisions](../architecture/decisions.md) and module levels in
 [layers](../architecture/layers.md).
@@ -59,9 +59,9 @@ GPU loops are bandwidth-bound; judge every hot kernel by optimized HLO (`--xla_d
 
 ## Systemic Bug Classes {#systemic-bug-classes}
 
-`bash tools/release_check.sh` runs **33 auto-discovered static/AST lint suites**
-(`tools/lint/test_*.py`) covering the structural and API rules in Classes 1–8 and 10. **Not all
-10 classes are 100% AST-enforced:** runtime crossover predicates, fast-path preservation,
+`bash tools/release_check.sh` runs **34 auto-discovered static/AST lint suites**
+(`tools/lint/test_*.py`) covering the structural and API rules in Classes 1–8, 10, and 11. **Not all
+11 classes are 100% AST-enforced:** runtime crossover predicates, fast-path preservation,
 hot-loop hoisting (Class 9), `MemAvailable` double-subtraction math (Class 4), numerical
 convergence / Haydock `0/0` guards (Class 7), bit-exact tier/`P` invariance (Class 6), and
 forced scale-only branch coverage (Class 10) are enforced by **unit, gate, and stress tests**
@@ -79,6 +79,7 @@ forced scale-only branch coverage (Class 10) are enforced by **unit, gate, and s
 | <a id="bug-class-8"></a>**8. Cold-start & compile storms** | **JIT/shard_map:** zero module-level/inline uncached `jax.jit` and zero loop-local `shard_map`. **Cache keys:** never put unbucketed live `room` in `static_argnames`/keys (quantize via `room_cap_bytes`/`static_cap_bytes`) and never recycle `id()` keys. **NVRTC:** scope multi-node KV keys via `_cubin_cache_locality`; disable unused CUTLASS headers. | AST (`test_startup_hygiene_lint`, `test_compile_hygiene_lint`, `test_no_device_array_global_caches`, `test_wave32_canonical_guards_lint`) + stress (compile counts) | `lxkit.memory.room_cap_bytes`, `ffi.fft`, `common.jax_compile_cache` | [compilation](../architecture/compilation.md#4-where-the-time-goes) |
 | <a id="bug-class-9"></a>**9. Fast-path taxes & hot loops** | Preserve zero-tax Tier-1/Tier-2 fast paths (gate spills/pools on `choose_q_tier` / `screening_host_staging_plan`); gate algorithmic rewrites on analytic crossovers (`ZetaG._use_2gemm_face`); hoist invariant projections in TDGW/QSGW loops and check refresh predicates before `gather_to_host`. | **Unit/stress-enforced** (only transfer/compile hygiene is AST-linted) | `common.stage_plan`, `gw._screening_plan`, `isdf.zeta_mubatch`, `tdagw` | [memory model](../architecture/memory-model.md#decision-seams) |
 | <a id="bug-class-10"></a>**10. Rank-0 consensus & provenance** | **Consensus:** wrap rank-0 I/O before collectives in `rank0_transaction`; open `WfnLoader`/`SlabIO` in `with` blocks; use `ordered_psum` for Grams and `broadcast_from_process` for local `eigh` feeding `P()`. **Provenance/guards:** stamp logical `BandSlices.b4_logical`/`b_id_4_user`; enforce `None if is_face_stack(...) else real`; force-test scale-only branches; zero broken lazy imports or raw `make_array_from_callback` slice lookups. | AST (`test_collective_determinism_lint`, `test_no_raw_device_put`, `test_wave32_canonical_guards_lint` 10D/10E.1, `test_internal_imports_and_callbacks_lint` 10M) + unit (forced scale branches) | `common.collectives`, `lxkit.placement`, `gw.tangential_execution` | [determinism](../architecture/determinism.md#tier-invariance) |
+| <a id="bug-class-11"></a>**11. Cross-cluster portability & JAX versions** | **JAX 0.9.1/0.12:** zero `jnp.argsort(order)` permutation inversion (XLA 0.9.1 ROCm `permutation_sort_simplifier` crash -> $O(n)$ scatter); never set `JAX_PLATFORMS=rocm` alone (breaks `cpu` callbacks -> `rocm,cpu` + `jit_debug_callback`). **Cluster/leg neutrality:** route by `PlatformLeg` capabilities, `has_fused_w_parent`, and `RTC_IMAGE_EXTS` (`.cubin`/`.hsaco`), never raw `build_ffi_cuda.sh` or `.endswith(".cubin")`; prefer `node_local_nvme_dir()` + generic `SCRATCH`/`MEMBERWORK` (never bare `PSCRATCH`); fall back from `SLURM_NTASKS_PER_NODE` to `SLURM_TASKS_PER_NODE`; keep `rocm_env.sh` `rocr-hmem` on shared `$HOME/.cache` and `rocprofv3` at `P=1` only. | AST (`test_cluster_portability_lint` P-1–P-6) + unit (`test_unit_w40_*`) | `lxkit.legs`, `runtime.jax_support`, `common.gpu_utils`, `ffi.fft` | [ROCm leg](../architecture/rocm_leg.md#portability) |
 
 ### Concrete Failure Signatures (BAD vs GOOD) {#failure-signatures}
 
@@ -133,6 +134,15 @@ The highest-ROI traps from live `80 Ry` / `60k` / Frontier / Fe 20³ root causes
   - *GOOD:* bucket caps with `lxkit.memory.room_cap_bytes(...)`; let heartbeats log active rank/phase while
     the step supervisor owns whole-step walltime; wrap rank-0 side effects in `rank0_transaction` and
     worker/file exits in `CollectiveIOGuard` / `agree_io_error`.
+- **Cross-cluster portability & multi-version JAX assumptions (Class 11, Rules P-1–P-6):**
+  - *BAD:* `inv = jnp.argsort(order)` (crashes JAX 0.9.1 XLA ROCm `permutation_sort_simplifier`);
+    `JAX_PLATFORMS=rocm` (hides `cpu` needed by `jax.debug.callback`); `e.name.endswith(".cubin")` (drops
+    hipRTC `.hsaco`); hardcoded `build_ffi_cuda.sh`, bare `os.environ.get("PSCRATCH")`, or bare
+    `SLURM_NTASKS_PER_NODE` (unset on Frontier `-N 2`); node-local `/tmp/` `rocr-hmem` shim or `rocprofv3` at `P > 1`.
+  - *GOOD:* $O(n)$ scatter `jnp.zeros_like(order).at[b_idx, order].set(arange)`; `JAX_PLATFORMS=rocm,cpu` +
+    `jit_debug_callback`; `e.name.endswith(RTC_IMAGE_EXTS)`, `LEGS[platform].build_script`, `has_fused_w_parent(...)`;
+    `node_local_nvme_dir()` + `SCRATCH`/`MEMBERWORK`; `local_ranks_per_node()` (`SLURM_TASKS_PER_NODE` fallback);
+    shared `$HOME/.cache/lorrax/rocr-hmem` shim and `P=1`-only `rocprofv3` ([ROCm leg](../architecture/rocm_leg.md#portability)).
 
 ```python
 # BAD: NaN-swallowing exit + discarded _info + leaky face-stack real_rows + rank-local FS

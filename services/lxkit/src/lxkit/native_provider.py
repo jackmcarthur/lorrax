@@ -146,15 +146,58 @@ def _is_dso_map_path(raw: str) -> bool:
     return base.endswith(".so") or ".so." in base
 
 
+_SHARED_FS_TYPES = frozenset({
+    "lustre", "gpfs", "nfs", "nfs4", "beegfs", "ceph", "panfs", "cifs", "dvs",
+})
+
+
+def _linux_mount_fstype(rp: str) -> str | None:
+    """Best-effort Linux filesystem type for ``rp`` from ``/proc/self/mounts`` (stdlib-only)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    best_len = -1
+    best_fs: str | None = None
+    try:
+        with open("/proc/self/mounts", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mp = parts[1].replace("\\040", " ").replace("\\011", "\t")
+                mp_norm = mp.rstrip("/") or "/"
+                if mp_norm == "/" or rp == mp_norm or rp.startswith(mp_norm + "/"):
+                    if len(mp_norm) > best_len:
+                        best_len = len(mp_norm)
+                        best_fs = parts[2].strip().lower()
+    except OSError:
+        return None
+    return best_fs
+
+
 def _is_node_local_path(path: Path) -> bool:
-    """True when ``path`` resolves under a node-local mount (``/tmp``, ``/dev/shm``, local scratch)."""
+    """True when ``path`` resolves under a node-local mount (``/tmp``, ``/dev/shm``, local scratch, Frontier NVMe)."""
     rp = os.path.realpath(path)
-    return (
+    if (
         rp == "/tmp" or rp.startswith("/tmp/")
         or rp == "/dev/shm" or rp.startswith("/dev/shm/")
         or rp == "/local/scratch" or rp.startswith("/local/scratch/")
         or rp == "/lscratch" or rp.startswith("/lscratch/")
-    )
+        or rp == "/mnt/bb" or rp.startswith("/mnt/bb/")
+    ):
+        return True
+    bbpath = os.environ.get("BBPATH", "").strip()
+    if bbpath:
+        base = os.path.realpath(bbpath).rstrip("/")
+        if base and (rp == base or rp.startswith(base + "/")):
+            return True
+    slurm_tmp = os.environ.get("SLURM_TMPDIR", "").strip()
+    if slurm_tmp:
+        base = os.path.realpath(slurm_tmp).rstrip("/")
+        if base and (rp == base or rp.startswith(base + "/")):
+            fs = _linux_mount_fstype(base)
+            if fs is None or fs not in _SHARED_FS_TYPES:
+                return True
+    return False
 
 
 @contextlib.contextmanager

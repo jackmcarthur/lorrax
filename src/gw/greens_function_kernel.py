@@ -773,9 +773,11 @@ def sigma_kconv_scratch(*, kgrid, ns, rows, n_right, mesh):
     if F.kconv_backend(mesh, kgrid) == "mathdx":
         return F.klead_unfold_scratch_bytes(kgrid, ns, int(rows) * int(n_right))
     if str(mesh_platform(mesh)).upper() == "ROCM":
-        from ffi.fft import kdft_kbox_refusal, kdft_refusal
+        from ffi.fft import kdft_kbox_m7_scratch_bytes, kdft_kbox_refusal, kdft_refusal
         rocm_kbox_ok = (kdft_kbox_refusal(kgrid, ns) == "")
-        if (not rocm_kbox_ok) and (kdft_refusal(kgrid) != ""):
+        if rocm_kbox_ok:
+            return int(kdft_kbox_m7_scratch_bytes(kgrid, ns, int(rows) * int(n_right)))
+        if kdft_refusal(kgrid) != "":
             return F.klead_unfold_scratch_bytes(
                 kgrid, ns, int(rows) * int(n_right), optin=0, fused_w=False)
     return 0

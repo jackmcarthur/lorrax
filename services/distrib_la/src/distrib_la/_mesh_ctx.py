@@ -90,6 +90,8 @@ def get_or_init_context(mesh: Mesh) -> int:
             p=shape[0], q=shape[1], platform=plat))
         _KEYS[key] = loader.bind_context(plat, _ctx_config(shape, plat), h)
         _CACHE[key] = (h, plat)
+        from lxkit import memory
+        memory.note_distributed_context_open()
         return h
 
 
