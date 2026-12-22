@@ -16,9 +16,14 @@ Mirrors ``nvtx_driver.py`` for AMD ROCm / Frontier:
 
 Usage on Frontier (P=1 only, after ``source config/frontier/gpu_env.sh``):
     srun -N 1 -n 1 -c 7 --gpus-per-task=1 --gpu-bind=closest --mpi=cray_shasta \\
-      rocprofv3 --kernel-trace --marker-trace --memory-copy-trace --stats \\
+      rocprofv3 --kernel-trace --marker-trace --memory-copy-trace \\
       --output-format rocpd -d ./rocprof_gw -- \\
       python3 -u tools/roctx_driver.py gw.gw_jax -- -i gw.toml
+
+Note: on Frontier ROCm 7.14.1, omit ``--stats`` when capturing ``--output-format rocpd``
+on full ``gw_jax`` runs to avoid a rocprofiler-sdk teardown hang in
+``queue_interposition.cpp:374`` (``tools/rocprof_analyze.py`` computes complete kernel,
+register/scratch, and ROCTX summaries directly from ``*_results.db``).
 """
 from __future__ import annotations
 

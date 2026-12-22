@@ -178,6 +178,12 @@ _copy_tensile_arch_filtered() {
     fi
 }
 
+_SBCAST_TMP_PACK=""
+_SBCAST_TAR_TMP=""
+_sbcast_cleanup() {
+    rm -rf -- "${_SBCAST_TMP_PACK:-}" "${_SBCAST_TAR_TMP:-}" 2>/dev/null || true
+}
+
 do_pack() {
     local venv_dir rocm_so host_so tensile_src tmp_pack tar_tmp
     venv_dir="$(_discover_venv)"
@@ -200,7 +206,8 @@ do_pack() {
 
     mkdir -p "$(dirname "$TARBALL")"
     tmp_pack="$(mktemp -d "${TMPDIR:-/tmp}/lorrax-sbcast-pack.XXXXXXXX")"
-    trap 'rm -rf -- "$tmp_pack" "${tar_tmp:-}" 2>/dev/null || true' EXIT
+    _SBCAST_TMP_PACK="$tmp_pack"
+    trap _sbcast_cleanup EXIT
 
     mkdir -p "$tmp_pack/ffi" "$tmp_pack/tensile"
     say "staging FFI legs, closure records, and verification markers..."
@@ -221,8 +228,10 @@ do_pack() {
         fi
     done
     shopt -u nullglob
-    printf 'ORIG_VENV=%q\nVENV_NAME=%q\nHSA_REL=%q\nGFX=%q\n' \
-        "$venv_dir" "$(basename "$venv_dir")" "$hsa_rel" "$GFX" > "$tmp_pack/stage_manifest.sh"
+    local orig_venv_real
+    orig_venv_real="$(readlink -f "$venv_dir" 2>/dev/null || printf '%s' "$venv_dir")"
+    printf 'ORIG_VENV=%q\nORIG_VENV_REAL=%q\nVENV_NAME=%q\nHSA_REL=%q\nGFX=%q\n' \
+        "$venv_dir" "$orig_venv_real" "$(basename "$venv_dir")" "$hsa_rel" "$GFX" > "$tmp_pack/stage_manifest.sh"
 
     if [[ -n "$tensile_src" && -d "$tensile_src" ]]; then
         say "filtering Tensile tables (*${GFX}* + non-gfx metadata) from $tensile_src..."
@@ -234,20 +243,26 @@ do_pack() {
 
     # Exclude multi-arch gfx* Tensile binaries inside the venv copy (~3-5x smaller tarball
     # across 512 nodes; active-arch Tensile lives in top-level tensile/ via ROCBLAS_TENSILE_LIBPATH).
+    # Place stage_manifest.sh FIRST so --stage reads it via `tar --occurrence=1` in milliseconds
+    # instead of streaming the entire multi-GB archive on the launcher node.
     say "packing venv + FFI + ${GFX} Tensile into $TARBALL..."
     tar_tmp="${TARBALL}.tmp.$$"
+    _SBCAST_TAR_TMP="$tar_tmp"
     tar -cf - \
         --exclude='__pycache__' \
         --exclude='*.pyc' \
         --exclude='*/rocblas/library/*gfx*' \
-        -C "$tmp_pack" ffi tensile stage_manifest.sh \
+        -C "$tmp_pack" stage_manifest.sh ffi tensile \
         -C "$(dirname "$venv_dir")" "$(basename "$venv_dir")" \
         | gzip -1 > "$tar_tmp"
     mv -f "$tar_tmp" "$TARBALL"
+    _SBCAST_TAR_TMP=""
     local _sz_bytes
     _sz_bytes="$(stat -c%s "$TARBALL" 2>/dev/null || printf 0)"
     say "packed ${_sz_bytes} bytes -> $TARBALL"
     say "venv_basename=$(basename "$venv_dir")"
+    rm -rf -- "$tmp_pack"
+    _SBCAST_TMP_PACK=""
 }
 
 do_stage() {
@@ -274,10 +289,13 @@ do_stage() {
 
     # Read stage_manifest.sh from tarball on the launcher node so salloc login nodes
     # never rely on a local /mnt/bb/$USER glob when emitting staged_env.sh.
+    # Use GNU tar --occurrence=1 to stop immediately after the first archive member
+    # instead of decompressing the entire multi-GB tarball (~5 ms vs ~15-20 s).
     local manifest_tmp
     manifest_tmp="$(mktemp "${TMPDIR:-/tmp}/lorrax-manifest.XXXXXXXX")"
-    local ORIG_VENV="" VENV_NAME="$venv_name" HSA_REL=""
-    if tar -xzOf "$TARBALL" stage_manifest.sh > "$manifest_tmp" 2>/dev/null; then
+    local ORIG_VENV="" ORIG_VENV_REAL="" VENV_NAME="$venv_name" HSA_REL=""
+    if tar -xzOf "$TARBALL" --occurrence=1 stage_manifest.sh > "$manifest_tmp" 2>/dev/null \
+        || tar -xzOf "$TARBALL" stage_manifest.sh > "$manifest_tmp" 2>/dev/null; then
         # shellcheck disable=SC1090
         source "$manifest_tmp"
         venv_name="${VENV_NAME:-$venv_name}"
@@ -302,7 +320,8 @@ do_stage() {
         venv_name="$3"
         tar_sig="$4"
         orig_venv="$5"
-        hsa_rel="$6"
+        orig_venv_real="$6"
+        hsa_rel="$7"
         ready_file="$stage_dir/.stage_ready"
         cur_sig=""
         [[ -f "$ready_file" ]] && cur_sig="$(cat "$ready_file" 2>/dev/null || true)"
@@ -329,6 +348,40 @@ if raw.startswith(b\"#!\" + old):
                 done
                 shopt -u nullglob
             fi
+            # Relocate venv library paths inside staged ffi/*.closure.json to local NVMe so
+            # native_provider preloads ROCm/LLVM DSOs from NVMe (zero NFS storm and zero
+            # duplicate libLLVM.so/libclang-cpp.so dlopen while preserving SHA-256 attestation).
+            if [[ -d "$stage_dir/ffi" && -x "$new_venv/bin/python" ]]; then
+                "$new_venv/bin/python" -c "
+import json, os, pathlib, sys
+ffi_dir = pathlib.Path(sys.argv[1])
+new_venv = sys.argv[2].rstrip(\"/\")
+prefixes = [p.rstrip(\"/\") for p in sys.argv[3:] if p and p.rstrip(\"/\") != new_venv]
+if prefixes:
+    for cpath in sorted(ffi_dir.glob(\"*.closure.json\")):
+        try:
+            doc = json.loads(cpath.read_text(encoding=\"utf-8\"))
+        except Exception:
+            continue
+        libs = doc.get(\"libraries\")
+        if not isinstance(libs, list):
+            continue
+        changed = False
+        for lib in libs:
+            p = lib.get(\"path\")
+            if not isinstance(p, str):
+                continue
+            for pref in prefixes:
+                if p.startswith(pref + \"/\"):
+                    cand = new_venv + p[len(pref):]
+                    if os.path.isfile(cand):
+                        lib[\"path\"] = cand
+                        changed = True
+                    break
+        if changed:
+            cpath.write_text(json.dumps(doc, indent=1) + \"\n\", encoding=\"utf-8\")
+" "$stage_dir/ffi" "$new_venv" "$orig_venv" "$orig_venv_real"
+            fi
             # Materialize node-local libhsa-runtime64.so symlink for libfabric ROCr HMEM.
             hsa_lib=""
             if [[ -n "$hsa_rel" && -f "$new_venv/$hsa_rel" ]]; then
@@ -354,7 +407,7 @@ if raw.startswith(b\"#!\" + old):
             printf "%s\n" "$tar_sig" > "$ready_file"
         fi
         rm -f "$remote_tar"
-    ' _ "$STAGE_DIR" "$remote_tar" "$venv_name" "$tar_sig" "$ORIG_VENV" "$HSA_REL"
+    ' _ "$STAGE_DIR" "$remote_tar" "$venv_name" "$tar_sig" "$ORIG_VENV" "$ORIG_VENV_REAL" "$HSA_REL"
 
     local staged_venv="${STAGE_DIR}/${venv_name}"
     local staged_tensile="${STAGE_DIR}/tensile"
@@ -375,6 +428,19 @@ if raw.startswith(b\"#!\" + old):
         shopt -u nullglob
     fi
 
+    local staged_pypath="$LORRAX_ROOT/src"
+    local _svc_dir
+    for _svc_dir in \
+        "$LORRAX_ROOT"/services/distrib_la/src \
+        "$LORRAX_ROOT"/services/lxkit/src \
+        "$LORRAX_ROOT"/services/minimax/src \
+        "$LORRAX_ROOT"/services/symmetry_maps/src \
+        "$LORRAX_ROOT"/services/vcoul/src \
+        "$LORRAX_ROOT"/services/wfn_loader/src \
+        "$LORRAX_ROOT"/services/zeta_loader/src; do
+        [[ -d "$_svc_dir" ]] && staged_pypath="${staged_pypath}:${_svc_dir}"
+    done
+
     mkdir -p "$(dirname "$env_out")"
     cat > "$env_out" <<EOF
 # Auto-generated by config/frontier/sbcast_stage_frontier.sh --stage
@@ -388,7 +454,7 @@ export VIRTUAL_ENV="$staged_venv"
 export PATH="$staged_venv/bin:\$PATH"
 export LORRAX_CHECKOUT="$LORRAX_ROOT"
 export LORRAX_ROOT="$LORRAX_ROOT"
-export PYTHONPATH="$LORRAX_ROOT/src"
+export PYTHONPATH="$staged_pypath"
 export LORRAX_FFI_ROCM_SO="$staged_rocm_so"
 export LORRAX_FFI_HOST_SO="$staged_host_so"
 export LORRAX_ELPA_GFX="$GFX"

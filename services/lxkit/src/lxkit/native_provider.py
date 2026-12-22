@@ -2216,11 +2216,13 @@ def _preload_closure(record: ClosureRecord, unusable_cls: Type[OSError]) -> None
     family an already-enforced leg answers for (merged by the same rule the gate
     applies).  Handles stay open for the life of the process.
 
-    Before ``dlopen``, inspects live mapped objects: for any ``role == "process"``
-    entry whose family is already mapped at a different path with byte-identical
-    SHA-256 (e.g. a node-local ``stage-venv`` copy), skips the duplicate ``dlopen``
-    so ``check_closure_mapping`` sees the single valid copy (still refusing if
-    SHA-256 differs or >1 copy exists).
+    Before ``dlopen``, inspects live mapped objects: for any ``role in ("process",
+    "rpath")`` entry whose family is already mapped at a different path with
+    byte-identical SHA-256 (e.g. a node-local ``stage-venv`` / ``sbcast`` copy,
+    including transitive ``$ORIGIN`` deps such as ``libLLVM.so`` / ``libclang-cpp.so``
+    under ``_rocm_sdk_core/lib/llvm/lib``), skips the duplicate ``dlopen`` so
+    ``check_closure_mapping`` sees the single valid copy (still refusing if
+    SHA-256 differs or >1 copy exists) and C++/LLVM singletons are never loaded twice.
 
     When any unmapped library lives on a shared/non-node-local filesystem (e.g.
     CFS/DVS), serializes ONLY the first cold-node pass via a node-local ``flock``
@@ -2237,7 +2239,7 @@ def _preload_closure(record: ClosureRecord, unusable_cls: Type[OSError]) -> None
             e for e in record.entries
             if e.family not in prior and e.role != "attest"
         ]
-        has_process_role = any(e.role == "process" for e in raw_to_open)
+        has_relocatable_role = any(e.role in ("process", "rpath") for e in raw_to_open)
         has_shared_entry = any(not _is_node_local_path(e.path) for e in raw_to_open)
         cache_path = _disk_sha_cache_path() if has_shared_entry else None
         warm_marker = (
@@ -2250,12 +2252,12 @@ def _preload_closure(record: ClosureRecord, unusable_cls: Type[OSError]) -> None
         live_by_family: dict[str, list[Path]] = {}
         live_realpaths: set[str] = set()
         # Skip the pre-preload /proc/self/maps + realpath walk when no entry
-        # can be relocated (role == "process") and cold-node lock detection is
-        # already satisfied by the warm marker (or all entries are node-local).
+        # can be relocated (role in ("process", "rpath")) and cold-node lock
+        # detection is already satisfied by the warm marker (or all entries are node-local).
         if (
             sys.platform.startswith("linux")
             and raw_to_open
-            and (has_process_role or (has_shared_entry and not warm_already))
+            and (has_relocatable_role or (has_shared_entry and not warm_already))
         ):
             live_sonames = _mapped_sonames()
             for mpath, soname in live_sonames.items():
@@ -2265,7 +2267,7 @@ def _preload_closure(record: ClosureRecord, unusable_cls: Type[OSError]) -> None
 
         to_open: list[ClosureEntry] = []
         for e in raw_to_open:
-            if e.role == "process":
+            if e.role in ("process", "rpath"):
                 mapped_copies = live_by_family.get(e.family, ())
                 if len(mapped_copies) == 1:
                     got = mapped_copies[0]

@@ -321,27 +321,36 @@ and exports `JAX_PLATFORMS=cpu`, `JAX_CPU_COLLECTIVES_IMPLEMENTATION=mpi`,
 `rocprofv3` deadlocks RCCL collectives above `P = 1` (`runtime.check_profiler_ranks`
 refuses `P > 1`). At `P = 1`, `runtime.finalize_process` detects active
 `rocprofv3` / `nsys` / `ncu`, synchronizes the GPU via `RTLD_NOLOAD`, restores
-`fd 2`, and exits cleanly via `sys.exit(rc)` so C++ `.fini_array` flushes
-`.db` / `.csv` / `.pftrace` files completely.
+`fd 2`, and exits cleanly via `libc exit(rc)` (running C++ `.fini_array` without
+`Py_FinalizeEx` background-thread stalls) so `.db` / `.csv` / `.pftrace` files
+flush completely.
+
+> **ROCm 7.14.1 `--stats` teardown caveat on `gw_jax`:** On Frontier ROCm 7.14.1,
+> passing `--stats` together with `--output-format rocpd` on full `gw_jax` (`P = 1`)
+> can hang during process teardown inside rocprofiler-sdk
+> (`queue_interposition.cpp:374`). Omit `--stats` when capturing `rocpd` SQLite
+> databases on full drivers (`tools/rocprof_analyze.py` computes full kernel,
+> register/scratch, and ROCTX stage summaries directly from `*_results.db` without
+> `--stats`).
 
 ```bash
-# 1. Generate the 3-pass gfx90a hardware PMU input file:
-python3 tools/rocprof_analyze.py --emit-pmc-input gfx90a_pmc.txt
+# 1. Generate the 3-pass gfx90a hardware PMU input file (YAML/JSON/TXT):
+python3 tools/rocprof_analyze.py --emit-pmc-input gfx90a_pmc.yaml
 
 # 2. Micro-benchmark suite + true hardware PMU counters at P = 1:
 srun -N 1 -n 1 -c 7 --gpus-per-task=1 --mpi=cray_shasta \
-  rocprofv3 -i gfx90a_pmc.txt --kernel-trace --memory-copy-trace \
-  --output-format sqlite csv -d ./rocprof_micro -- \
+  rocprofv3 -i gfx90a_pmc.yaml --kernel-trace --memory-copy-trace \
+  --output-format rocpd csv -d ./rocprof_micro -- \
   python3 -u tools/frontier_profile_suite.py --mode micro --out-json micro.json --out-md micro.md
 
-# 3. Full driver run with zero-source-edit ROCTX stage hooks (P = 1 only):
+# 3. Full driver run with zero-source-edit ROCTX stage hooks (P = 1 only; omit --stats):
 srun -N 1 -n 1 -c 7 --gpus-per-task=1 --mpi=cray_shasta \
-  rocprofv3 --kernel-trace --roctx-trace --memory-copy-trace --stats \
-  --output-format sqlite -d ./rocprof_gw -- \
+  rocprofv3 --kernel-trace --marker-trace --memory-copy-trace \
+  --output-format rocpd -d ./rocprof_gw -- \
   python3 -u tools/roctx_driver.py gw_jax -- -i lorrax.in
 
 # 4. Compute true MFMA FP64 TF/s (% 47.9 TF/s), VALU TF/s (% 23.9 TF/s),
-#    HBM2e GB/s (% 1,638.4 GB/s), L2 hit %, and interval-union GPU busy %:
+#    HBM2e GB/s (% 1,638.4 GB/s), L2 hit %, register/scratch bytes, and GPU busy %:
 python3 tools/rocprof_analyze.py --db ./rocprof_micro --csv ./rocprof_micro \
   --out-json roofline.json --out-md roofline.md
 ```

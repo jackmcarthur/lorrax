@@ -260,14 +260,18 @@ Every native ROCm kernel and performance audit on Frontier MI250X (`gfx90a`,
   least 2 workgroups co-reside per CU while keeping VGPR+AGPR within SIMD limits
   (avoiding register spills on `gfx90a`).
 - **3-pass hardware-PMU roofline (`tools/rocprof_analyze.py` + `tools/roctx_driver.py`):**
-  measure true hardware FLOPs and HBM traffic via `rocprofv3 -i <pmc.txt>` at
+  measure true hardware FLOPs and HBM traffic via `rocprofv3 -i <pmc.yaml>` at
   `P = 1` (Pass 1: `SQ_INSTS_VALU_MFMA_MOPS_F64` × `512` + VALU `ADD`/`MUL`/`2×FMA` × `64`;
   Pass 2: `(FETCH_SIZE + WRITE_SIZE) × 1024 B`; Pass 3: `TCC_HIT`/`TCC_MISS`,
-  `GRBM_GUI_ACTIVE`, `SQ_WAVES`), plus exact interval-union GPU-busy % over
-  `rocpd_kernel_dispatch` / `rocpd_memory_copy` / `rocpd_region`. `runtime.finalize_process`
+  `GRBM_GUI_ACTIVE`, `SQ_WAVES`), plus exact interval-union GPU-busy % and
+  `scratch_bytes` / VGPR / AGPR / LDS attribution over `rocpd_kernel_dispatch` /
+  `rocpd_kernel_symbol` / `rocpd_memory_copy` / `regions`. `runtime.finalize_process`
   automatically flushes `rocprofv3` / `nsys` / `ncu` cleanly at `P = 1` via
-  `RTLD_NOLOAD` GPU sync + restored stderr + `sys.exit(rc)` (with opt-in
-  `LORRAX_PROFILER_LIBC_EXIT=1` for `P > 1`).
+  `RTLD_NOLOAD` GPU sync + restored stderr + `libc exit(rc)` (with opt-in
+  `LORRAX_PROFILER_LIBC_EXIT=1` for `P > 1`). Note: on Frontier ROCm 7.14.1,
+  omit `--stats` when capturing `--output-format rocpd` on full `gw_jax` (`P = 1`)
+  to avoid a rocprofiler-sdk teardown hang in `queue_interposition.cpp:374`;
+  `tools/rocprof_analyze.py` computes complete summaries directly from `*_results.db`.
 
 ## ROCm Gate Tests {#gates}
 
