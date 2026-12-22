@@ -281,6 +281,8 @@ _CUDA_OPTIONAL_C_SIGS = {
 _ROCM_OPTIONAL_C_SIGS = {
     "hiprtcVersion": ([_P32, _P32], _I32),
     "lrx_kbox_rspace_prebuild": ([_I32] * 9 + [_STR, _STR, _I32], _I32),
+    "lrx_plane_gather_prebuild": ([_I32] * 6 + [_STR, _STR, _I32], _I32),
+    "lrx_kconv_outer_prebuild": ([_I32] * 8 + [_STR, _STR, _I32], _I32),
     "lrx_kminor_workspace_bytes": ([_I32] * 5 + [_I64] * 2 + [_I32], _I64),
     "lrx_fourier_plan_workspace_bytes": (
         [_I32, _I64] + [_P64] * 8 + [_PF64, _P64, _I64, _I64, _PU64, _PTR, _SIZE],
@@ -289,6 +291,8 @@ _ROCM_OPTIONAL_C_SIGS = {
 }
 _SHARED_EXTRA_C_SIGS = {
     "lrx_kbox_rspace_prebuild": _ROCM_OPTIONAL_C_SIGS["lrx_kbox_rspace_prebuild"],
+    "lrx_plane_gather_prebuild": _ROCM_OPTIONAL_C_SIGS["lrx_plane_gather_prebuild"],
+    "lrx_kconv_outer_prebuild": _ROCM_OPTIONAL_C_SIGS["lrx_kconv_outer_prebuild"],
     "lrx_kminor_workspace_bytes": _ROCM_OPTIONAL_C_SIGS["lrx_kminor_workspace_bytes"],
     "lrx_fourier_plan_workspace_bytes": _ROCM_OPTIONAL_C_SIGS["lrx_fourier_plan_workspace_bytes"],
 }

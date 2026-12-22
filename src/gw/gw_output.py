@@ -611,7 +611,11 @@ class DirectW0SlabWriter:
             if self._name == "W0_qmunu"
             else self._shape_attrs
         )
-        if self._external_io is None and self._use_posix_pwrite:
+        use_posix = bool(
+            self._use_posix_pwrite
+            and SlabIO.direct_posix_contig_write_allowed(self._filename, mesh=self._mesh)
+        )
+        if self._external_io is None and use_posix:
             io = SlabIO.open_contig_writer(
                 self._filename,
                 {self._name: (self._shape, self._dtype)},
@@ -630,7 +634,7 @@ class DirectW0SlabWriter:
         )
         self._io = io
         try:
-            create_kw = {"early_alloc": True} if self._use_posix_pwrite else {}
+            create_kw = {"early_alloc": True} if use_posix else {}
             io.create_dataset(
                 self._name,
                 shape=self._shape,
@@ -638,7 +642,7 @@ class DirectW0SlabWriter:
                 attrs=create_attrs,
                 **create_kw,
             )
-            if self._use_posix_pwrite:
+            if use_posix:
                 io.prepare_contig_write((self._name,))
         except BaseException:
             self._io = None
@@ -1091,6 +1095,7 @@ def _stream_write_w0_slab(
         elif (not is_spill and basis is None and q_chunk >= nq
               and q_bytes_per_rank <= int(chunk_bytes)):
             io.write_slab(name, W_src)
+            io.sync_writes()
         else:
             from common import timing
             from common.progress import LoopProgress

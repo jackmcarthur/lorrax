@@ -90,7 +90,7 @@ static std::map<Key, std::string> g_fail;
 
 struct ArmPlan {
     int arm = 0, trc = 0, threads = 0, threads2 = 0, try_ = 0, qtp = 1, m11f = 0;
-    int bank_xor = 0, smem_spin = 0, zero_static = 0, minb = 1, qminb = 1;
+    int bank_xor = 0, smem_spin = 0, zero_static = 0, minb = 1, qminb = 1, minw = 1;
     long long smem = 0, smem_y = 0, smem_q = 0;
 };
 
@@ -206,11 +206,11 @@ static std::string plan(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
         return "";
     }
     // gfx90a-register-calibrated 3-tier plane thread count:
-    //   1024 threads (4 waves/SIMD, <=128 VGPR ceiling): small axes max(ny,nz) <= 8 (single-stage).
+    //   1024 threads (4 waves/SIMD, <=128 VGPR ceiling): smooth axes max(ny,nz) <= 12 (no Rader).
     //    512 threads (2 waves/SIMD, <=256 VGPR ceiling): smooth composite axes <= 16 (no Rader).
     //    256 threads (1 wave/SIMD,  unconstrained):      Rader prime factors (>=11) or axes > 16.
     const int max_yz = std::max(nky, nkz);
-    const int threads = (ss <= 4 && max_yz <= 8) ? 1024
+    const int threads = (ss <= 4 && max_yz <= 12 && !has_rader_factor(nky) && !has_rader_factor(nkz)) ? 1024
         : (ss <= 4 && max_yz <= 16 && !has_rader_factor(nky) && !has_rader_factor(nkz)) ? 512
         : 256;
     const bool three = three_ok && (force == 4 || (force != 3 && (!split_fits || tile < kPlaneMinCols)));
@@ -224,6 +224,7 @@ static std::string plan(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
             ap.arm = 2; ap.trc = zt; ap.threads = threads; ap.threads2 = kPencilThreads;
             ap.try_ = yt; ap.qtp = qtp; ap.qminb = qminb;
             ap.smem = zt * zl; ap.smem_y = yt * yl; ap.smem_q = smem_q;
+            ap.minw = std::clamp((ap.smem <= kLds / 2) ? (2 * threads / 256) : (threads / 256), 1, 4);
             *out = ap;
             return "";
         }
@@ -233,6 +234,7 @@ static std::string plan(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
         ap.arm = 1; ap.trc = tile; ap.threads = threads; ap.threads2 = kPencilThreads;
         ap.qtp = qtp; ap.qminb = qminb;
         ap.smem = static_cast<long long>(tile) * g.pr() * 16; ap.smem_q = smem_q;
+        ap.minw = std::clamp((ap.smem <= kLds / 2) ? (2 * threads / 256) : (threads / 256), 1, 4);
         *out = ap;
         return "";
     }
@@ -291,7 +293,7 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
                  "-DLRX_NZ=" + std::to_string(nkz), "-DLRX_NS=" + std::to_string(ns),
                  "-DLRX_NSR=" + std::to_string(nsr), "-DLRX_TR=" + std::to_string(ap.trc),
                  "-DLRX_NT=" + std::to_string(ap.threads), "-DLRX_MINB=" + std::to_string(ap.minb),
-                 "-DLRX_QMINB=" + std::to_string(ap.qminb),
+                 "-DLRX_MINW=" + std::to_string(ap.minw), "-DLRX_QMINB=" + std::to_string(ap.qminb),
                  "-DLRX_BANK_XOR=" + std::to_string(ap.bank_xor),
                  "-DLRX_M11F_SMEM_SPIN=" + std::to_string(ap.smem_spin),
                  "-DLRX_M11F_ZERO_STATIC_LDS=" + std::to_string(ap.zero_static),
@@ -309,7 +311,7 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
         prog.defs.push_back("-DLRX_ACC_F64=" + std::to_string(acc_f64 ? 1 : 0));
         if (ap.arm >= 1 && m11q) prog.defs.push_back("-DLRX_QTP=" + std::to_string(ap.qtp));
     }
-    prog.extra_key = "kbox-rspace-v2";
+    prog.extra_key = "kbox-rspace-v3";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;

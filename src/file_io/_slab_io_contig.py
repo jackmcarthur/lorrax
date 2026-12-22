@@ -95,12 +95,17 @@ def direct_posix_contig_write_allowed(
     mesh=None,
     world_size: int | None = None,
     mounts=None,
+    agree: bool = False,
 ) -> bool:
     """Return False when unaggregated direct-POSIX contiguous writes would thrash shared Lustre locks.
 
     At ``P >= 256`` on a shared parallel filesystem (Lustre/GPFS/BeeGFS/etc.),
     routing contiguous HDF5 writes through collective PHDF5/ROMIO aggregation
     avoids 4,096-way OST LDLM extent-lock ping-pong.
+
+    Pass ``agree=True`` from collective SPMD entry points so every rank agrees
+    via ``all_gather_processes`` when ``world >= 256`` (preventing any node-local
+    mount-table discrepancy from splitting POSIX vs PHDF5 across ranks).
     """
     from ._rank_local_scratch import _SHARED_FS_TYPES, _world_size, fstype_of_path
 
@@ -115,7 +120,14 @@ def direct_posix_contig_write_allowed(
         world = int(world_size)
     if world < _SHARED_FS_DIRECT_POSIX_WRITE_MAX_RANKS:
         return True
-    return not (fstype_of_path(path, mounts=mounts) in _SHARED_FS_TYPES)
+    local_ok = not (fstype_of_path(path, mounts=mounts) in _SHARED_FS_TYPES)
+    if agree and world_size is None and mounts is None:
+        from common.collectives import all_gather_processes, mesh_is_emulated, process_count
+
+        if process_count() > 1 and (mesh is None or not mesh_is_emulated(mesh)):
+            gathered = all_gather_processes(np.asarray([1 if local_ok else 0], dtype=np.int32))
+            return bool(np.all(np.asarray(gathered, dtype=np.int32) != 0))
+    return local_ok
 
 
 def _agree_host_avail_bytes(host_avail_bytes: float | None, mesh) -> float | None:
@@ -268,8 +280,10 @@ def create_early_alloc_dataset_on_h5(
                     is_empty_late_contig = False
                 if reused_off >= 0:
                     if reuse_matching:
+                        from ._slab_io_ffi import _host_attr_value
+
                         for k, v in attrs_dict.items():
-                            existing.attrs[k] = np.asarray(v) if isinstance(v, (tuple, list)) else v
+                            existing.attrs[k] = _host_attr_value(v)
                         f.flush()
                         return reused_off
                     if not overwrite_mismatch:
@@ -283,8 +297,10 @@ def create_early_alloc_dataset_on_h5(
                 else:
                     # Matching shape/dtype but chunked/filtered/non-contiguous storage:
                     # preserve existing data and signal caller to fall back to PHDF5.
+                    from ._slab_io_ffi import _host_attr_value
+
                     for k, v in attrs_dict.items():
-                        existing.attrs[k] = np.asarray(v) if isinstance(v, (tuple, list)) else v
+                        existing.attrs[k] = _host_attr_value(v)
                     f.flush()
                     return -1
 
@@ -311,8 +327,11 @@ def create_early_alloc_dataset_on_h5(
         )
     off = int(raw_off)
     ds = f[dataset_name]
-    for k, v in attrs_dict.items():
-        ds.attrs[k] = np.asarray(v) if isinstance(v, (tuple, list)) else v
+    if attrs_dict:
+        from ._slab_io_ffi import _host_attr_value
+
+        for k, v in attrs_dict.items():
+            ds.attrs[k] = _host_attr_value(v)
     f.flush()
     return off
 
@@ -618,10 +637,20 @@ def create_contiguous_datasets_early_alloc(
     allow_non_contig: bool = False,
 ) -> dict[str, int]:
     """Rank-0 pre-allocate (or reuse in place) contiguous N-D HDF5 datasets with ``ALLOC_TIME_EARLY``."""
+    from ._slab_io_ffi import _host_attr_value
     from .hdf5_owner import STACK_H5PY, open_scope
 
     path_s = os.fspath(path)
-    attrs_map = dict(attrs_by_name or {})
+    # Materialize any device/mutable attrs collectively across all ranks BEFORE
+    # rank0_read_payload invokes _create() on rank 0 only.
+    attrs_map = (
+        {
+            str(nm): {k: _host_attr_value(v) for k, v in (d or {}).items()}
+            for nm, d in attrs_by_name.items()
+        }
+        if attrs_by_name
+        else {}
+    )
     norm_specs: list[tuple[str, tuple[int, ...], np.dtype]] = []
     for name, (shape, dtype) in specs.items():
         sh = tuple(int(s) for s in shape)

@@ -89,11 +89,21 @@ static int arm_override() {
 
 struct M7Plan {
     int arm = 0, tr = 0, trw = 0, threads = 0, threads2 = 0;
-    int m7f = 0, smem_kout = 0, smem_spin = 0, bank_xor = 0, minb = 1;
+    int m7f = 0, smem_kout = 0, smem_spin = 0, bank_xor = 0, minb = 1, minw = 1;
     long long smem = 0, smem2 = 0, smem_w = 0;
 };
 
 static long long align16(long long n) { return ((n + 15) / 16) * 16; }
+
+// True when n has any prime factor >= 11 (Rader prime butterfly in dft::bfly).
+static constexpr bool has_rader_factor(int n) {
+    if (n <= 1) return false;
+    while ((n % 2) == 0) n /= 2;
+    while ((n % 3) == 0) n /= 3;
+    while ((n % 5) == 0) n /= 5;
+    while ((n % 7) == 0) n /= 7;
+    return n > 1;
+}
 
 static std::string plan_m7(int nkx, int nky, int nkz, int ns, int force, M7Plan* out) {
     const int ss = ns * ns;
@@ -165,6 +175,9 @@ static std::string plan_m7(int nkx, int nky, int nkz, int ns, int force, M7Plan*
     }
     // For ns >= 2 on MI250X, m7_col reads k-leading W_R at 16 KiB stride x ss spin columns and
     // stores U at 64 KiB stride; route ns >= 2 to arm 1 (100% coalesced W_R & U) unless forced.
+    const int max_yz = std::max(nky, nkz);
+    const int plane_threads = (ns <= 2 && max_yz <= 16 && !has_rader_factor(nky) && !has_rader_factor(nkz)) ? 512 : 256;
+    const int minw_cap = (max_yz <= 12) ? 8 : 2;
     const bool want_col = col_fits && (force == 3 || (force != 2 && ns == 1));
     if (want_col) {
         const int full_col_tile = static_cast<int>(std::max<long long>(1, kLds / pr_bytes / ss)) * ss;
@@ -172,10 +185,11 @@ static std::string plan_m7(int nkx, int nky, int nkz, int ns, int force, M7Plan*
         M7Plan p{};
         p.arm = 2;
         p.tr = col_plane_tile;
-        p.threads = 256;
+        p.threads = plane_threads;
         p.threads2 = 256;
         p.smem = static_cast<long long>(col_plane_tile) * pr_bytes;
         p.smem2 = col_bytes;
+        p.minw = std::clamp((p.smem <= kLds / 2) ? (2 * p.threads / 256) : (p.threads / 256), 1, minw_cap);
         *out = p;
         return "";
     }
@@ -183,9 +197,10 @@ static std::string plan_m7(int nkx, int nky, int nkz, int ns, int force, M7Plan*
         M7Plan p{};
         p.arm = 1;
         p.tr = split_tile;
-        p.threads = 256;
+        p.threads = plane_threads;
         p.threads2 = 256;
         p.smem = static_cast<long long>(split_tile) * pr_bytes;
+        p.minw = std::clamp((p.smem + fwd_static <= kLds / 2) ? (2 * p.threads / 256) : (p.threads / 256), 1, minw_cap);
         *out = p;
         return "";
     }
@@ -247,6 +262,9 @@ static std::string plan_wparent(int nkx, int nky, int nkz, int ns, int wa, int w
         *out = p;
         return "";
     }
+    const int max_yz = std::max(nky, nkz);
+    const int plane_threads = (ns <= 2 && max_yz <= 16 && !has_rader_factor(nky) && !has_rader_factor(nkz)) ? 512 : 256;
+    const int minw_cap = (max_yz <= 12) ? 8 : 2;
     const bool want_col = col_fits && (force == 3 || (force != 2 && ns == 1));
     if (want_col) {
         const int full_col_tile_g = static_cast<int>(std::max<long long>(1, kLds / pr_bytes / ss)) * ss;
@@ -255,11 +273,12 @@ static std::string plan_wparent(int nkx, int nky, int nkz, int ns, int wa, int w
         p.arm = 2;
         p.tr = col_tile_g;
         p.trw = split_tile_w;
-        p.threads = 256;
+        p.threads = plane_threads;
         p.threads2 = 256;
         p.smem = static_cast<long long>(col_tile_g) * pr_bytes;
         p.smem2 = col_bytes;
         p.smem_w = static_cast<long long>(split_tile_w) * pr_bytes;
+        p.minw = std::clamp((p.smem <= kLds / 2) ? (2 * p.threads / 256) : (p.threads / 256), 1, minw_cap);
         *out = p;
         return "";
     }
@@ -268,10 +287,11 @@ static std::string plan_wparent(int nkx, int nky, int nkz, int ns, int wa, int w
         p.arm = 1;
         p.tr = split_tile_g;
         p.trw = split_tile_w;
-        p.threads = 256;
+        p.threads = plane_threads;
         p.threads2 = 256;
         p.smem = static_cast<long long>(split_tile_g) * pr_bytes;
         p.smem_w = static_cast<long long>(split_tile_w) * pr_bytes;
+        p.minw = std::clamp((p.smem + fwd_static <= kLds / 2) ? (2 * p.threads / 256) : (p.threads / 256), 1, minw_cap);
         *out = p;
         return "";
     }
@@ -328,7 +348,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int wa, int wb, bool 
                  "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky),
                  "-DLRX_NZ=" + std::to_string(nkz), "-DLRX_NS=" + std::to_string(ns),
                  "-DLRX_TR=" + std::to_string(mp.tr), "-DLRX_NT=" + std::to_string(mp.threads),
-                 "-DLRX_MINB=" + std::to_string(mp.minb),
+                 "-DLRX_MINB=" + std::to_string(mp.minb), "-DLRX_MINW=" + std::to_string(mp.minw),
                  "-DLRX_BANK_XOR=" + std::to_string(mp.bank_xor),
                  "-DLRX_ARM=" + std::to_string(mp.arm), "-DLRX_M7F=" + std::to_string(mp.m7f),
                  "-DLRX_M7F_SMEM_KOUT=" + std::to_string(mp.smem_kout),
@@ -337,7 +357,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int wa, int wb, bool 
                  std::string("-DLRX_LIVE=") + (live ? "1" : "0")};
     if (mp.arm >= 1) prog.defs.push_back("-DLRX_NT2=" + std::to_string(mp.threads2));
     if (wa > 0 && mp.arm >= 1) prog.defs.push_back("-DLRX_TRW=" + std::to_string(mp.trw));
-    prog.extra_key = "kbox-unfold-v2";
+    prog.extra_key = "kbox-unfold-v3";
 
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);

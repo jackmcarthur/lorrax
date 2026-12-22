@@ -314,7 +314,7 @@ def test_w42_kbox_rspace_three_tier_threads_and_host_tus(tmp_path):
     ffi_cc = _read("kdft/kbox_rspace_ffi.cc")
     assert "static constexpr bool has_rader_factor(int n)" in ffi_cc
     assert "nky <= 20 && nkz <= 20 ? 1024" not in ffi_cc
-    assert "(ss <= 4 && max_yz <= 8) ? 1024" in ffi_cc
+    assert "(ss <= 4 && max_yz <= 12 && !has_rader_factor(nky) && !has_rader_factor(nkz)) ? 1024" in ffi_cc
     assert "(ss <= 4 && max_yz <= 16 && !has_rader_factor(nky) && !has_rader_factor(nkz)) ? 512" in ffi_cc
 
     if _CXX is None:
@@ -347,7 +347,7 @@ static constexpr bool has_rader_factor(int n) {
 }
 static int plan_threads(int ss, int nky, int nkz) {
     const int max_yz = std::max(nky, nkz);
-    return (ss <= 4 && max_yz <= 8) ? 1024
+    return (ss <= 4 && max_yz <= 12 && !has_rader_factor(nky) && !has_rader_factor(nkz)) ? 1024
         : (ss <= 4 && max_yz <= 16 && !has_rader_factor(nky) && !has_rader_factor(nkz)) ? 512
         : 256;
 }
@@ -367,7 +367,7 @@ int main() {
     struct Case { int ss, ny, nz, want; };
     Case cases[] = {
         {1, 8, 8, 1024}, {4, 8, 8, 1024}, {4, 6, 8, 1024},
-        {4, 9, 9, 512}, {4, 10, 10, 512}, {4, 12, 12, 512}, {4, 14, 14, 512},
+        {4, 9, 9, 1024}, {4, 10, 10, 1024}, {4, 12, 12, 1024}, {4, 14, 14, 512},
         {4, 15, 15, 512}, {4, 16, 16, 512}, {1, 10, 16, 512},
         {4, 11, 11, 256}, {4, 13, 13, 256}, {4, 10, 11, 256}, {4, 13, 8, 256},
         {4, 17, 17, 256}, {4, 18, 18, 256}, {4, 20, 20, 256}, {1, 20, 20, 256},

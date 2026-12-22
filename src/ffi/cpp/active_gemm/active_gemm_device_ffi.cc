@@ -47,8 +47,8 @@ static ffi::Error fail(const char* gate, const std::string& why,
 struct Kernels {
     rtc::Function z = nullptr, d = nullptr, z32 = nullptr, d32 = nullptr, d128 = nullptr;
     rtc::Function zc = nullptr, z32c = nullptr;    // conj_b: B conjugated on load
-    unsigned smem_z = 0, smem_d = 0, smem_z32 = 0, smem_d32 = 0;  // dynamic SMEM bytes (DMMA)
-    int tm = kTm, tn = kTn;                                        // primary block tile
+    unsigned smem_z = 0, smem_d = 0, smem_z32 = 0, smem_d32 = 0, smem_d128 = 0;  // dynamic SMEM bytes (DMMA)
+    int tm = kTm, tn = kTn;                                                      // primary block tile
 };
 
 // Targets with FP64 MFMA (v_mfma_f64_16x16x4f64): CDNA2 gfx90a, CDNA3 gfx94x, CDNA4 gfx950.
@@ -103,8 +103,10 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     // 16x16x4; CUDA sm_80 / sm_90 / sm_100: DMMA m8n8k4 f64); every other target takes the FMA path.
     const int mfma = mfma_target(arch) ? 1 : 0;
     const int dmma = dmma_target(arch) ? 1 : 0;
+    constexpr int kTkD = 16;   // CUDA DMMA f64 K-slab width (128 B/row, matching c128 TK=8)
     int tm = kTm, tn = kTn;
     int dmma_stages = 2;
+    int dmma_d128_stages = 2;
 #if defined(LRX_LEG_CUDA)
     if (dmma) {
         const int sm = parse_cuda_sm(arch);
@@ -132,9 +134,20 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
                     if (need3 <= optin && 2 * (need3 + rsv) <= sm_sm) dmma_stages = 3;
                 }
             } else {
-                // A100 sm_80: 3-stage TK=8 for 64x64 c128: 49152 B (keeps 2 blocks/SM).
+                // A100 sm_80: 3-stage TK=8 for 64x64 c128 (and 3-stage TK_D=16 for 64x64 f64):
+                // 49152 B (keeps 2 blocks/SM).
                 const int need3 = 3 * kTk * (tm + tn) * 16;
                 if (need3 <= optin && 2 * (need3 + rsv) <= sm_sm) dmma_stages = 3;
+            }
+            // 128x128x16 f64 DMMA (32 KiB/stage): 4 stages (128 KiB) on sm_80, up to 6 (192 KiB) on sm_90/100.
+            const int stage_bytes_d128 = kTkD * (128 + 128) * 8;
+            const int max_d128_stages = (sm == 80) ? 4 : 6;
+            for (int s = max_d128_stages; s >= 2; --s) {
+                const int need = s * stage_bytes_d128;
+                if (need <= optin && (need + rsv) <= sm_sm) {
+                    dmma_d128_stages = s;
+                    break;
+                }
             }
         }
     }
@@ -145,13 +158,17 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
         prog.extra_key = "mfma-d128-v2";
     } else if (dmma) {
         prog.entries = {"lrx_active_gemm_d", "lrx_active_gemm_zc", "lrx_active_gemm_z32",
-                        "lrx_active_gemm_d32", "lrx_active_gemm_z32c"};
+                        "lrx_active_gemm_d32", "lrx_active_gemm_z32c", "lrx_active_gemm_d128"};
+        prog.extra_key = "dmma-d128-v1";
     }
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch),
                  "-DLRX_TM=" + std::to_string(tm), "-DLRX_TN=" + std::to_string(tn),
                  "-DLRX_TK=" + std::to_string(kTk), "-DLRX_MFMA=" + std::to_string(mfma),
                  "-DLRX_DMMA=" + std::to_string(dmma)};
-    if (dmma) prog.defs.push_back("-DLRX_DMMA_STAGES=" + std::to_string(dmma_stages));
+    if (dmma) {
+        prog.defs.push_back("-DLRX_DMMA_STAGES=" + std::to_string(dmma_stages));
+        prog.defs.push_back("-DLRX_DMMA_D128_STAGES=" + std::to_string(dmma_d128_stages));
+    }
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
@@ -190,13 +207,14 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     if (img.fns.size() >= 6) k.d128 = img.fns[5];
     if (k.d == nullptr || k.zc == nullptr)
         return fail("active-gemm-build", "entry lrx_active_gemm_d or lrx_active_gemm_zc missing", ffi::ErrorCode::kInternal);
-    if (mfma && k.d128 == nullptr)
+    if ((mfma || dmma) && k.d128 == nullptr)
         return fail("active-gemm-build", "entry lrx_active_gemm_d128 missing", ffi::ErrorCode::kInternal);
     if (dmma) {
         k.smem_z = static_cast<unsigned>(dmma_stages * kTk * (tm + tn) * 16);
-        k.smem_d = static_cast<unsigned>(dmma_stages * kTk * (tm + tn) * 8);
+        k.smem_d = static_cast<unsigned>(dmma_stages * kTkD * (tm + tn) * 8);
         k.smem_z32 = static_cast<unsigned>(3 * 2 * kTk * 32 * 16);
-        k.smem_d32 = static_cast<unsigned>(3 * 2 * kTk * 32 * 8);
+        k.smem_d32 = static_cast<unsigned>(3 * 2 * kTkD * 32 * 8);
+        k.smem_d128 = static_cast<unsigned>(dmma_d128_stages * kTkD * (128 + 128) * 8);
 #if defined(LRX_LEG_CUDA)
         const rtc::DriverApi& api = rtc::driver_api();
         auto set_optin = [&](rtc::Function f, unsigned bytes) -> ffi::Error {
@@ -223,6 +241,7 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
         FFI_RETURN_IF_ERROR(set_optin(k.z32, k.smem_z32));
         FFI_RETURN_IF_ERROR(set_optin(k.z32c, k.smem_z32));
         FFI_RETURN_IF_ERROR(set_optin(k.d32, k.smem_d32));
+        FFI_RETURN_IF_ERROR(set_optin(k.d128, k.smem_d128));
 #endif
     }
     mod_guard.mod = nullptr;
@@ -241,7 +260,7 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
     const auto bad = [](const std::string& why) { return fail("active-gemm-operands", why); };
     if (nq < 1 || m < 1 || k < 1 || n < 1)
         return bad("want positive nq, m, K, n");
-    if (nq > 65535 || m > 65535LL * kTm || n > 2147483647LL || k > INT32_MAX - 64 ||
+    if (nq > 65535 || m > 65535LL * kTm || n > 2147483647LL || k > INT32_MAX - 128 ||
         m * k > (1LL << 62) / nq || k * n > (1LL << 62) / nq || m * n > (1LL << 62) / nq)
         return fail("active-gemm-grid", "got nq=" + std::to_string(nq) + ", m=" + std::to_string(m) +
                     "; want nq <= 65535 and m <= " + std::to_string(65535LL * kTm) +
@@ -287,8 +306,8 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
                        (useful(32) > useful(64) + 0.05 ||
                         (ks.tm != kTm && useful(32) > useful_rect(ks.tm, ks.tn) + 0.15)) &&
                        (m + 31) / 32 <= 65535;
-    // Large f64 on MFMA: 128 x 128 lifts arithmetic intensity from 8 to 16 FLOP/B when enough
-    // blocks exist to saturate the device's CUs at 2 blocks/CU without material edge padding.
+    // Large f64 on MFMA/DMMA: 128 x 128 lifts arithmetic intensity from 8 to 16 FLOP/B when enough
+    // blocks exist to saturate the device's CUs/SMs without material edge padding.
     int dev = 0;
     LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
     const bool d_big = dt == ffi::DataType::F64 && ks.d128 != nullptr && !small &&
@@ -316,7 +335,7 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
     const unsigned gy = static_cast<unsigned>((m + bt_m - 1) / bt_m);
     const unsigned smem = dt == ffi::DataType::C128
         ? (small ? ks.smem_z32 : ks.smem_z)
-        : (small ? ks.smem_d32 : ks.smem_d);
+        : (d_big ? ks.smem_d128 : (small ? ks.smem_d32 : ks.smem_d));
     const rtc::Result r = rtc::driver_api().LaunchKernel(
         fn, gx, gy, static_cast<unsigned>(nq), kThreads, 1, 1, smem,
         reinterpret_cast<rtc::Stream>(stream), args, nullptr);

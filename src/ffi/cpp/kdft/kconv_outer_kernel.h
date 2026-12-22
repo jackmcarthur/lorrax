@@ -36,11 +36,35 @@
 // LRX_MINB, LRX_CONJ, LRX_DECODE, LRX_NC, LRX_VREAL, LRX_REGMODE, LRX_BANK_XOR, LRX_DECODE_MFMA,
 // LRX_MB_CHUNK, LRX_NC_CHUNK, LRX_E_KC.
 
+// Prevent LLVM from unrolling multi-pass direct-DFT axis_pass loops inside kbox_stage.cuh
+// (guarded by LRX_KBOX_NO_UNROLL_DFT in kbox_stage.cuh), trimming VGPR pressure on CDNA2.
+#ifndef LRX_KBOX_NO_UNROLL_DFT
+#define LRX_KBOX_NO_UNROLL_DFT 1
+#endif
 #include "kbox_stage.cuh"
 
 #ifndef LRX_MINB
 #define LRX_MINB 1
 #endif
+
+#if defined(__AMDGCN__)
+// On HIP/AMDGCN (CDNA2/3/4, wave64, 4 SIMDs/CU), the 2nd arg of __launch_bounds__ is
+// min_waves_per_eu (waves/SIMD), NOT blocks/CU. Convert desired blocks/CU (LRX_MINB) to
+// waves/SIMD = LRX_MINB * (LRX_NT / 256):
+//   (512,  minb=1) -> (512,  2) [2 waves/SIMD = 256 VGPR+AGPR]
+//   (512,  minb=2) -> (512,  4) [4 waves/SIMD = 128 VGPR+AGPR, 2 blocks/CU]
+//   (1024, minb=1) -> (1024, 4) [4 waves/SIMD = 128 VGPR+AGPR, 1 block/CU]
+#define LRX_WAVES_PER_EU ((LRX_MINB) * ((LRX_NT) >= 256 ? ((LRX_NT) / 256) : 1))
+#define LRX_LAUNCH_BOUNDS __launch_bounds__(LRX_NT, LRX_WAVES_PER_EU)
+#else
+#define LRX_LAUNCH_BOUNDS __launch_bounds__(LRX_NT, LRX_MINB)
+#endif
+
+__device__ __forceinline__ void lrx_sched_barrier() {
+#if defined(__AMDGCN__)
+    __builtin_amdgcn_sched_barrier(0);
+#endif
+}
 
 struct alignas(16) lrx_c2 { double x, y; };
 
@@ -392,6 +416,7 @@ __device__ __forceinline__ void load_t(lrx_c2* bank, const lrx_c2* __restrict__ 
         const bool y1_in = (yi1 < ylim);
         const long long l_a_off = ((long long)a * g.mx + x0) * KK;
         const long long r_b_off = (long long)b * g.my + y0;
+#pragma unroll 1
         for (int k0 = wave * KPW; k0 < NK; k0 += k_stride) {
             const int k = k0 + sub;
             if (k < NK) {
@@ -401,11 +426,11 @@ __device__ __forceinline__ void load_t(lrx_c2* bank, const lrx_c2* __restrict__ 
                 double re10 = 0.0, im10 = 0.0, re11 = 0.0, im11 = 0.0;
                 const lrx_c2* lp0 = lb_k + (long long)xi0 * KK;
                 const lrx_c2* lp1 = lb_k + (long long)xi1 * KK;
-#pragma unroll 4
+                const lrx_c2* rq = rb_k;
+#pragma unroll 1
                 for (int q = 0; q < KK; ++q) {
                     const lrx_c2 l0 = x0_in ? lp0[q] : lrx_c2{0.0, 0.0};
                     const lrx_c2 l1 = x1_in ? lp1[q] : lrx_c2{0.0, 0.0};
-                    const lrx_c2* rq = rb_k + (long long)q * rk;
                     const lrx_c2 r0 = y0_in ? rq[yi0] : lrx_c2{0.0, 0.0};
                     const lrx_c2 r1 = y1_in ? rq[yi1] : lrx_c2{0.0, 0.0};
 #if LRX_CONJ
@@ -427,6 +452,7 @@ __device__ __forceinline__ void load_t(lrx_c2* bank, const lrx_c2* __restrict__ 
                     re11 = fma(l1.x, r1.x, re11); re11 = fma(-l1.y, r1.y, re11);
                     im11 = fma(l1.x, r1.y, im11); im11 = fma(l1.y, r1.x, im11);
 #endif
+                    rq += rk;
                 }
                 const int bk = bank_k(k);
                 bank[bank_idx(xi0 * YB + yi0, bk)] = (x0_in && y0_in) ? lrx_c2{re00, im00} : lrx_c2{0.0, 0.0};
@@ -436,15 +462,16 @@ __device__ __forceinline__ void load_t(lrx_c2* bank, const lrx_c2* __restrict__ 
             }
         }
     } else {
+#pragma unroll 1
         for (int i = threadIdx.x; i < TR * NK; i += blockDim.x) {
             const int j = i % TR, k = i / TR, xi = j / YB, yi = j % YB;
             double re = 0.0, im = 0.0;
             if (xi < xlim && yi < ylim) {
                 const lrx_c2* lp = L + (((long long)k * g.na + a) * g.mx + x0 + xi) * KK;
-                const lrx_c2* rp = R + (long long)k * KK * rk + (long long)b * g.my + y0 + yi;
-#pragma unroll 4
+                const lrx_c2* rq = R + (long long)k * KK * rk + (long long)b * g.my + y0 + yi;
+#pragma unroll 1
                 for (int q = 0; q < KK; ++q) {
-                    const lrx_c2 lv = lp[q], rv = rp[q * rk];
+                    const lrx_c2 lv = lp[q], rv = *rq;
 #if LRX_CONJ
                     re = fma(lv.x, rv.x, re); re = fma(lv.y, rv.y, re);
                     im = fma(lv.y, rv.x, im); im = fma(-lv.x, rv.y, im);
@@ -452,6 +479,7 @@ __device__ __forceinline__ void load_t(lrx_c2* bank, const lrx_c2* __restrict__ 
                     re = fma(lv.x, rv.x, re); re = fma(-lv.y, rv.y, re);
                     im = fma(lv.x, rv.y, im); im = fma(lv.y, rv.x, im);
 #endif
+                    rq += rk;
                 }
             }
             bank[bank_idx(j, bank_k(k))] = lrx_c2{re, im};
@@ -471,6 +499,7 @@ __device__ __forceinline__ void axis_pass_xor(lrx_c2* bank) {
     constexpr int n = (NX_ * NY_ * NZ_) / N;
     if constexpr (N > 1) {
         int j, li;
+#pragma unroll 1
         for (int l = (int)threadIdx.x; l < TR_ * n; l += (int)blockDim.x) {
             lrx_kbox::line_of<TR_>(l, n, j, li);
             const int sw = j & 7;
@@ -508,12 +537,53 @@ __device__ __forceinline__ void axis_pass_xor(lrx_c2* bank) {
 // One pair's convolution in the bank: load, inverse 3-D FFT, Mid with V k-minor, forward 3-D FFT.
 // On LRX_REGMODE == 0, fuses X-inv + MidV + X-fwd in registers with li-fastest unit-stride V[x,y,k]
 // reads (and 0-conflict BANK_XOR on NK==64), eliminating 4 LDS sweeps and 2 barriers per pair.
+// Optional `before_fwd` hook fires right before Y-fwd/Z-fwd (e.g., to overlap initial Pc HBM load
+// behind forward FFT LDS passes).
+template <class BeforeFwd = lrx_kbox::NoOp>
 __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R,
                                           const lrx_v_t* __restrict__ V, const OuterGeo& g, int a, int b, int x0,
-                                          int y0, int xlim, int ylim) {
+                                          int y0, int xlim, int ylim, const BeforeFwd& before_fwd = BeforeFwd{}) {
     load_t(bank, L, R, g, a, b, x0, y0, xlim, ylim);
     const lrx_v_t* vb = V + ((long long)x0 * g.my + y0) * NK;
 #if LRX_REGMODE == 0
+    constexpr int n = NY * NZ;
+    constexpr bool kLiFast = !BANK_XOR || (n >= 8 && (n % 8 == 0));
+#if LRX_VREAL
+    // 1-line/thread real-V prefetch before Z-inv/Y-inv: overlaps ~400-600 cycles of V HBM latency
+    // behind inverse FFT LDS passes. Under 4 waves/SIMD with KW*MB_CHUNK >= 4 (64 AGPRs, 64 ArchVGPR
+    // ceiling on gfx90a), cap at NX <= 4 (8 VGPRs) so NX in {5,6} never spills.
+#if LRX_DECODE && LRX_DECODE_MFMA
+    constexpr int kKwPref = (NK + NW - 1) / NW;
+    constexpr int kWpePref = LRX_MINB * (LRX_NT >= 256 ? (LRX_NT / 256) : 1);
+    constexpr int kPrefetchMaxNx = (kKwPref * LRX_MB_CHUNK >= 4 && kWpePref >= 4) ? 4 : 6;
+#else
+    constexpr int kPrefetchMaxNx = 6;
+#endif
+    constexpr bool kPrefetchV = (TR * n <= LRX_NT) && (NX <= kPrefetchMaxNx);
+    double v_pref[kPrefetchV ? NX : 1];
+    if constexpr (kPrefetchV) {
+        const int lp = static_cast<int>(threadIdx.x);
+        if (lp < TR * n) {
+            int jp, lip;
+            if constexpr (kLiFast) {
+                lip = lp % n;
+                jp = lp / n;
+            } else {
+                lrx_kbox::line_of<TR>(lp, n, jp, lip);
+            }
+            const int xip = jp / YB, yip = jp - xip * YB;
+            if (xip < xlim && yip < ylim) {
+                const double* vjp = vb + ((long long)xip * g.my + yip) * NK + lip;
+#pragma unroll
+                for (int kx = 0; kx < NX; ++kx) v_pref[kx] = vjp[kx * n];
+            } else {
+#pragma unroll
+                for (int kx = 0; kx < NX; ++kx) v_pref[kx] = 0.0;
+            }
+        }
+        lrx_sched_barrier();
+    }
+#endif
 #if LRX_BANK_XOR
     axis_pass_xor<NX, NY, NZ, TR, fft_direction::inverse, 2>(bank);
     axis_pass_xor<NX, NY, NZ, TR, fft_direction::inverse, 1>(bank);
@@ -524,8 +594,7 @@ __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict
     {
         // Fused X-inv + MidV + X-fwd in registers: li-fastest gives unit-stride coalesced V[x,y,k]
         // reads (V is k-minor) and 0-conflict BANK_XOR when NY*NZ is a multiple of 8 (4x4x4, 8x8x1).
-        constexpr int n = NY * NZ;
-        constexpr bool kLiFast = !BANK_XOR || (n >= 8 && (n % 8 == 0));
+#pragma unroll 1
         for (int l = static_cast<int>(threadIdx.x); l < TR * n; l += static_cast<int>(blockDim.x)) {
             int j, li;
             if constexpr (kLiFast) {
@@ -543,13 +612,26 @@ __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict
 #pragma unroll
                 for (int kx = 0; kx < NX; ++kx) v[kx] = bj[(kx * n + li) ^ sw];
                 if constexpr (NX > 1) lrx_kbox::line_fft<NX, 0, fft_direction::inverse>(v, 1);
-                if (valid_xy) {
-                    const lrx_v_t* vj = vb + ((long long)xi * g.my + yi) * NK + li;
+#if LRX_VREAL
+                if constexpr (kPrefetchV) {
+                    if (valid_xy) {
 #pragma unroll
-                    for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_vmul(v[kx], vj[kx * n]);
-                } else {
+                        for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_vmul(v[kx], v_pref[kx]);
+                    } else {
 #pragma unroll
-                    for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_c2{0.0, 0.0};
+                        for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_c2{0.0, 0.0};
+                    }
+                } else
+#endif
+                {
+                    if (valid_xy) {
+                        const lrx_v_t* vj = vb + ((long long)xi * g.my + yi) * NK + li;
+#pragma unroll
+                        for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_vmul(v[kx], vj[kx * n]);
+                    } else {
+#pragma unroll
+                        for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_c2{0.0, 0.0};
+                    }
                 }
                 if constexpr (NX > 1) lrx_kbox::line_fft<NX, 0, fft_direction::forward>(v, 1);
 #pragma unroll
@@ -559,13 +641,26 @@ __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict
 #pragma unroll
                 for (int kx = 0; kx < NX; ++kx) v[kx] = p[kx * NY * GK::ZP];
                 if constexpr (NX > 1) lrx_kbox::line_fft<NX, 0, fft_direction::inverse>(v, 1);
-                if (valid_xy) {
-                    const lrx_v_t* vj = vb + ((long long)xi * g.my + yi) * NK + li;
+#if LRX_VREAL
+                if constexpr (kPrefetchV) {
+                    if (valid_xy) {
 #pragma unroll
-                    for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_vmul(v[kx], vj[kx * n]);
-                } else {
+                        for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_vmul(v[kx], v_pref[kx]);
+                    } else {
 #pragma unroll
-                    for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_c2{0.0, 0.0};
+                        for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_c2{0.0, 0.0};
+                    }
+                } else
+#endif
+                {
+                    if (valid_xy) {
+                        const lrx_v_t* vj = vb + ((long long)xi * g.my + yi) * NK + li;
+#pragma unroll
+                        for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_vmul(v[kx], vj[kx * n]);
+                    } else {
+#pragma unroll
+                        for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_c2{0.0, 0.0};
+                    }
                 }
                 if constexpr (NX > 1) lrx_kbox::line_fft<NX, 0, fft_direction::forward>(v, 1);
 #pragma unroll
@@ -574,6 +669,7 @@ __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict
         }
         __syncthreads();
     }
+    before_fwd();
 #if LRX_BANK_XOR
     axis_pass_xor<NX, NY, NZ, TR, fft_direction::forward, 1>(bank);
     axis_pass_xor<NX, NY, NZ, TR, fft_direction::forward, 2>(bank);
@@ -632,6 +728,7 @@ __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict
 #pragma unroll
         for (int k = 0; k < NK; ++k) bank[j * RS + k] = v[k];
     }
+    before_fwd();
     __syncthreads();
 #else  // LRX_REGMODE == 2
     constexpr auto bm_mid = WFFT::bm_mid_ct();
@@ -666,12 +763,13 @@ __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict
             for (int e = 0; e < WFFT::E_REG; ++e) bj[e * WFFT::S_LANE] = r[e];
         }
     }
+    before_fwd();
     __syncthreads();
 #endif
 }
 
 #if !LRX_DECODE
-extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINB) lrx_kconv_outer(
+extern "C" __global__ void LRX_LAUNCH_BOUNDS lrx_kconv_outer(
     const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R, const lrx_v_t* __restrict__ V,
     lrx_c2* __restrict__ U, OuterGeo g) {
     extern __shared__ lrx_c2 bank[];
@@ -719,7 +817,7 @@ static_assert(YB <= 16, "MFMA decode tile YB must be <= 16");
 
 // Pc (nk, nc, na, mx) -> A ([bt,] nk, nc, nb, my); slots (bt, combos, NK, NC_CHUNK, YB);
 // count (bt, n_cblk * items) zeroed.  Zero static LDS: `last` reuses bank[0] once bank is dead.
-extern "C" __global__ void __launch_bounds__(LRX_NT, 1) lrx_kconv_outer_decode(
+extern "C" __global__ void LRX_LAUNCH_BOUNDS lrx_kconv_outer_decode(
     const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R, const lrx_v_t* __restrict__ V,
     const lrx_c2* __restrict__ Pc, lrx_c2* __restrict__ A, lrx_c2* __restrict__ slots, int* __restrict__ count,
     OuterGeo g) {
@@ -731,14 +829,6 @@ extern "C" __global__ void __launch_bounds__(LRX_NT, 1) lrx_kconv_outer_decode(
     const int nt_cb = nb * n_cblk * t_groups;
     const int per_ph = (int)g.nyb * nt_cb;
     const long long pairs = g.na * g.nxb;
-
-    const int wave = threadIdx.x >> 6;
-    const int lane = threadIdx.x & 63;
-    const int li = lane & 15;                              // y column in [0, 16)
-    const int lk = lane >> 4;                              // x k4 step in [0, 4)
-    // Measured CDNA2 v_mfma_f64_16x16x4f64 A-row mapping (active_gemm_kernel.h):
-    //   A[rho(li)][lk], B[lk][li] -> D[4*lk + r][li] (r = 0..3).
-    const int arow = ((li & 3) << 2) | (li >> 2);
 
     for (long long blk = blockIdx.x; blk < g.work; blk += gridDim.x) {
         const int ph = (int)(blk / per_ph);
@@ -773,15 +863,37 @@ extern "C" __global__ void __launch_bounds__(LRX_NT, 1) lrx_kconv_outer_decode(
                         acc_re[kk][mb][r] = 0.0;
                         acc_im[kk][mb][r] = 0.0;
                     }
+            const long long pc_c_stride = (long long)na * g.mx;
+            const long long pc_k_stride = (long long)NC * pc_c_stride;
             for (long long p = p0; p < p1; ++p) {
                 const int a = (int)(p % na), x0 = (int)(p / na) * XB;
                 const int xlim = min(XB, (int)g.mx - x0);
-                conv_pair(bank, Lt, Rt, V, g, a, b, x0, y0, xlim, ylim);
+                // Overlap initial Pc(k = wave, mb = 0) global load behind Y-fwd + Z-fwd LDS passes.
+                lrx_c2 pv_pref{0.0, 0.0};
+                auto prefetch_pc0 = [&]() {
+                    const int w_p = static_cast<int>(threadIdx.x >> 6);
+                    const int ln_p = static_cast<int>(threadIdx.x & 63);
+                    const int lc_p = ln_p >> 2;
+                    const int lx_p = ln_p & 3;
+                    const int c_p = c_base + lc_p;
+                    if (w_p < NK && c_p < NC && lx_p < xlim) {
+                        pv_pref = Pc[(long long)w_p * pc_k_stride + (long long)c_p * pc_c_stride +
+                                     (long long)a * g.mx + x0 + lx_p];
+                    }
+                    lrx_sched_barrier();
+                };
+                conv_pair(bank, Lt, Rt, V, g, a, b, x0, y0, xlim, ylim, prefetch_pc0);
                 // Decode: A[k, c, y] += sum_x conj(Pc[k, c, a, x0 + x]) * U[k, x, y] on MFMA.
+                // Recompute lane coords inside decode block (not held live across load_t/conv_pair).
                 // Coalesced Pc loads: Pc(k, c, a, mx) has mx innermost, so 4 adjacent lanes
                 // (lc = lane >> 2, lx = lane & 3) fetch 4 contiguous x elements (64 B = 1 full
                 // cache line per c_row -> zero 4x BW amplification), then permute 1-to-1 within
                 // the wavefront to MFMA's (arow, lk) via pc_src_lane = (arow << 2) | lk.
+                const int wave = static_cast<int>(threadIdx.x >> 6);
+                const int lane = static_cast<int>(threadIdx.x & 63);
+                const int li = lane & 15;
+                const int lk = lane >> 4;
+                const int arow = ((li & 3) << 2) | (li >> 2);
                 const int lc = lane >> 2;
                 const int lx = lane & 3;
                 const int pc_src_lane = (arow << 2) | lk;
@@ -791,9 +903,7 @@ extern "C" __global__ void __launch_bounds__(LRX_NT, 1) lrx_kconv_outer_decode(
                     const bool u_ok = (lk < xlim && li < ylim);
                     const int j_u = lk * YB + li;
                     const long long pc_off_coal = ((long long)c_load * na + a) * g.mx + x0 + lx;
-                    const long long pc_k_stride = (long long)NC * na * g.mx;
-                    lrx_c2 pv_coal_cur{0.0, 0.0};
-                    if (p_load_ok && wave < NK) pv_coal_cur = Pc[(long long)wave * pc_k_stride + pc_off_coal];
+                    lrx_c2 pv_coal_cur = pv_pref;
 #pragma unroll
                     for (int kk = 0; kk < KW; ++kk) {
                         const int k = wave + kk * NW;
@@ -813,9 +923,9 @@ extern "C" __global__ void __launch_bounds__(LRX_NT, 1) lrx_kconv_outer_decode(
                             acc_im[kk][0] = lrx_mfma(-pv_cur.y, uv.x, acc_im[kk][0]);
                             if (kk + 1 < KW) pv_coal_cur = pv_coal_nxt;
                         }
+                        lrx_sched_barrier();
                     }
                 } else {
-                    const long long pc_k_stride = (long long)NC * na * g.mx;
 #pragma unroll
                     for (int xs = 0; xs < XB; xs += 4) {
                         const int xi = xs + lk;
@@ -823,26 +933,48 @@ extern "C" __global__ void __launch_bounds__(LRX_NT, 1) lrx_kconv_outer_decode(
                         const bool x_load_ok = (x_load < xlim);
                         const bool u_ok = (xi < xlim && li < ylim);
                         const int j_u = xi * YB + li;
+                        const long long pc_ax_off = (long long)a * g.mx + x0 + x_load;
+                        lrx_c2 pv_coal_cur{0.0, 0.0};
+                        if (xs == 0) {
+                            pv_coal_cur = pv_pref;
+                        } else {
+                            const int c0 = c_base + lc;
+                            if (wave < NK && x_load_ok && c0 < NC) {
+                                pv_coal_cur = Pc[(long long)wave * pc_k_stride + (long long)c0 * pc_c_stride + pc_ax_off];
+                            }
+                        }
 #pragma unroll
                         for (int kk = 0; kk < KW; ++kk) {
                             const int k = wave + kk * NW;
-                            if (k < NK) {
-                                const lrx_c2 uv = u_ok ? bank[bank_idx(j_u, bank_k(k))] : lrx_c2{0.0, 0.0};
-                                const lrx_c2* pk = Pc + (long long)k * pc_k_stride + (long long)a * g.mx + x0 + x_load;
+                            const lrx_c2 uv = (k < NK && u_ok) ? bank[bank_idx(j_u, bank_k(k))] : lrx_c2{0.0, 0.0};
 #pragma unroll
-                                for (int mb = 0; mb < MB_CHUNK; ++mb) {
-                                    const int c_load = c_base + mb * 16 + lc;
-                                    const lrx_c2 pv_coal = (x_load_ok && c_load < NC)
-                                        ? pk[(long long)c_load * na * g.mx]
-                                        : lrx_c2{0.0, 0.0};
+                            for (int mb = 0; mb < MB_CHUNK; ++mb) {
+                                lrx_c2 pv_coal_nxt{0.0, 0.0};
+                                if (mb + 1 < MB_CHUNK) {
+                                    const int c_nxt = c_base + (mb + 1) * 16 + lc;
+                                    if (k < NK && x_load_ok && c_nxt < NC) {
+                                        pv_coal_nxt = Pc[(long long)k * pc_k_stride +
+                                                         (long long)c_nxt * pc_c_stride + pc_ax_off];
+                                    }
+                                } else if (kk + 1 < KW) {
+                                    const int k_nxt = k + NW;
+                                    const int c_nxt = c_base + lc;
+                                    if (k_nxt < NK && x_load_ok && c_nxt < NC) {
+                                        pv_coal_nxt = Pc[(long long)k_nxt * pc_k_stride +
+                                                         (long long)c_nxt * pc_c_stride + pc_ax_off];
+                                    }
+                                }
+                                if (k < NK) {
                                     const lrx_c2 pv{
-                                        __shfl(pv_coal.x, pc_src_lane, 64),
-                                        __shfl(pv_coal.y, pc_src_lane, 64)};
+                                        __shfl(pv_coal_cur.x, pc_src_lane, 64),
+                                        __shfl(pv_coal_cur.y, pc_src_lane, 64)};
                                     acc_re[kk][mb] = lrx_mfma( pv.x, uv.x, acc_re[kk][mb]);
                                     acc_im[kk][mb] = lrx_mfma( pv.x, uv.y, acc_im[kk][mb]);
                                     acc_re[kk][mb] = lrx_mfma( pv.y, uv.y, acc_re[kk][mb]);
                                     acc_im[kk][mb] = lrx_mfma(-pv.y, uv.x, acc_im[kk][mb]);
                                 }
+                                if (mb + 1 < MB_CHUNK || kk + 1 < KW) pv_coal_cur = pv_coal_nxt;
+                                lrx_sched_barrier();
                             }
                         }
                     }
@@ -850,25 +982,29 @@ extern "C" __global__ void __launch_bounds__(LRX_NT, 1) lrx_kconv_outer_decode(
                 __syncthreads();                                       // bank reloaded on next pair
             }
             // Epilogue: write directly to A[t] when ngrp == 1, else to this combo's slot.
+            const int wave_e = static_cast<int>(threadIdx.x >> 6);
+            const int lane_e = static_cast<int>(threadIdx.x & 63);
+            const int li_e = lane_e & 15;
+            const int lk_e = lane_e >> 4;
             const unsigned long long t_off = (unsigned long long)t * (unsigned long long)g.combos;
             lrx_c2* sb = (ngrp > 1) ? (slots + (t_off + (unsigned long long)cb) * SLOT) : nullptr;
 #pragma unroll
             for (int kk = 0; kk < KW; ++kk) {
-                const int k = wave + kk * NW;
+                const int k = wave_e + kk * NW;
                 if (k < NK) {
 #pragma unroll
                     for (int mb = 0; mb < MB_CHUNK; ++mb) {
 #pragma unroll
                         for (int r = 0; r < 4; ++r) {
-                            const int c_loc = mb * 16 + 4 * lk + r;
+                            const int c_loc = mb * 16 + 4 * lk_e + r;
                             const int c = c_base + c_loc;
-                            if (c < NC && li < YB) {
+                            if (c < NC && li_e < YB) {
                                 const lrx_c2 w{acc_re[kk][mb][r] * g.scale, acc_im[kk][mb][r] * g.scale};
                                 if (ngrp == 1) {
-                                    if (li < ylim)
-                                        At[(((long long)k * NC + c) * nb + b) * g.my + y0 + li] = w;
+                                    if (li_e < ylim)
+                                        At[(((long long)k * NC + c) * nb + b) * g.my + y0 + li_e] = w;
                                 } else {
-                                    sb[((long long)k * NC_CHUNK + c_loc) * YB + li] = w;
+                                    sb[((long long)k * NC_CHUNK + c_loc) * YB + li_e] = w;
                                 }
                             }
                         }
@@ -914,7 +1050,7 @@ extern "C" __global__ void __launch_bounds__(LRX_NT, 1) lrx_kconv_outer_decode(
 constexpr int E_KCY = LRX_E_KC;
 constexpr long long SLOT = (long long)NK * NC * YB;
 
-extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINB) lrx_kconv_outer_decode(
+extern "C" __global__ void LRX_LAUNCH_BOUNDS lrx_kconv_outer_decode(
     const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R, const lrx_v_t* __restrict__ V,
     const lrx_c2* __restrict__ Pc, lrx_c2* __restrict__ A, lrx_c2* __restrict__ slots, int* __restrict__ count,
     OuterGeo g) {

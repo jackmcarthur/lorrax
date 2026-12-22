@@ -39,6 +39,18 @@ CASES = (
     ("wide fusedx 3x3x1 t3", (3, 3, 1), 8, 8, 1, 37, 3600, 3, "f64", True),
     ("wide fusedx 6x6x1",    (6, 6, 1), 16, 16, 1, 37, 3600, 1, "f64", True),
     ("wide shfl 4x4x1",      (4, 4, 1), 64, 64, 1, 37, 3600, 1, "f64", True),
+    # W47 dual-cluster in-kernel c_blk chunking: 4x4x4 & 8x8x1 nc >= 20, tail chunks, bt=1/4/8, conj_r=0/1.
+    ("cblk 4x4x4 nc24 t1",   (4, 4, 4), 24, 12, 1, 37, 21, 1, "f64", True),
+    ("cblk 4x4x4 nc32 t4",   (4, 4, 4), 32, 12, 1, 37, 21, 4, "f64", True),
+    ("cblk 4x4x4 nc32 c0",   (4, 4, 4), 32, 8,  2, 29, 19, 4, "c128", False),
+    ("cblk 4x4x4 nc48 t8",   (4, 4, 4), 48, 8,  1, 29, 21, 8, "f64", True),
+    ("cblk 4x4x4 odd nc20",  (4, 4, 4), 20, 8,  1, 37, 21, 1, "f64", False),
+    ("cblk 4x4x4 odd nc28",  (4, 4, 4), 28, 8,  1, 29, 21, 4, "f64", True),
+    ("cblk 4x4x4 odd nc36",  (4, 4, 4), 36, 8,  1, 29, 21, 8, "f64", True),
+    ("cblk 8x8x1 nc24 t1",   (8, 8, 1), 24, 12, 1, 37, 21, 1, "f64", True),
+    ("cblk 8x8x1 nc32 t4",   (8, 8, 1), 32, 8,  1, 29, 21, 4, "f64", False),
+    ("cblk 8x8x1 nc32 t8",   (8, 8, 1), 32, 8,  2, 29, 19, 8, "c128", True),
+    ("wide cblk 4x4x4 nc32", (4, 4, 4), 32, 8,  1, 37, 1024, 4, "f64", True),
 )
 
 

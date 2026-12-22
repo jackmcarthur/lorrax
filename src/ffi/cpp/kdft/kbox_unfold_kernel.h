@@ -45,6 +45,14 @@ struct alignas(16) lrx_c2 { double x, y; };
 #ifndef LRX_MINB
 #define LRX_MINB 1
 #endif
+#ifndef LRX_MINW
+#define LRX_MINW 1
+#endif
+#if LRX_KBOX_DIRECT_DFT
+constexpr bool kPlaneTileMajor = false;
+#else
+constexpr bool kPlaneTileMajor = true;
+#endif
 #ifndef LRX_BANK_XOR
 #define LRX_BANK_XOR 0
 #endif
@@ -458,34 +466,56 @@ __device__ void lrx_pruned_plane_fwd_store(
     __shared__ unsigned char akz_sm[NZ];
     __shared__ int n_akz;
     const long long b = lv.b(), e = lv.e(ncols), nct = (e - b + TP - 1) / TP;
+    int last_kx = -1;
     for (long long w = blockIdx.x; w < static_cast<long long>(NX) * nct; w += gridDim.x) {
         const int kx = static_cast<int>(w / nct);
         const long long c0 = b + (w % nct) * TP;
-        for (int kz = threadIdx.x; kz < NZ; kz += blockDim.x) {
-            unsigned char any = (kout == nullptr) ? 1u : 0u;
-            if (!any) {
-                const int base = kx * NY * NZ + kz;
+        if (kx != last_kx) {
+            last_kx = kx;
+            for (int kz = threadIdx.x; kz < NZ; kz += blockDim.x) {
+                unsigned char any = (kout == nullptr) ? 1u : 0u;
+                if (!any) {
+                    const int base = kx * NY * NZ + kz;
 #pragma unroll 1
-                for (int ky = 0; ky < NY; ++ky) {
-                    if (kout[base + ky * NZ] >= 0) { any = 1u; break; }
+                    for (int ky = 0; ky < NY; ++ky) {
+                        if (kout[base + ky * NZ] >= 0) { any = 1u; break; }
+                    }
+                }
+                akz_sm[kz] = any;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                int nz = 0;
+                for (int kz = 0; kz < NZ; ++kz)
+                    if (akz_sm[kz]) akz_sm[nz++] = static_cast<unsigned char>(kz);
+                n_akz = nz;
+            }
+            __syncthreads();
+        }
+        if (n_akz == 0) continue;
+        // Batch 4 yb global loads into registers before LDS stores (disjoint live range from
+        // line_fft, 4x memory-level parallelism without vmcnt(0) serialization).
+        constexpr int kStageElems = NY * NZ * TP;
+        constexpr int kBatch = 4;
+        const int step = static_cast<int>(blockDim.x);
+        for (int base = static_cast<int>(threadIdx.x); base < kStageElems; base += kBatch * step) {
+            lrx_c2 tmp[kBatch];
+#pragma unroll
+            for (int u = 0; u < kBatch; ++u) {
+                const int i = base + u * step;
+                if (i < kStageElems) {
+                    const int t = i % TP, p = i / TP, k = kx * NY * NZ + p;
+                    tmp[u] = (c0 + t < e) ? *ld.stage(k, c0 + t) : lrx_c2{0.0, 0.0};
                 }
             }
-            akz_sm[kz] = any;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            int nz = 0;
-            for (int kz = 0; kz < NZ; ++kz)
-                if (akz_sm[kz]) akz_sm[nz++] = static_cast<unsigned char>(kz);
-            n_akz = nz;
-        }
-        __syncthreads();
-        if (n_akz == 0) continue;
-        for (int i = threadIdx.x; i < NY * NZ * TP; i += blockDim.x) {
-            const int t = i % TP, p = i / TP, k = kx * NY * NZ + p;
-            lrx_c2* dst = sm + t * G::PR + G::plane_at(p);
-            if (c0 + t < e) *dst = *ld.stage(k, c0 + t);
-            else { dst->x = 0.0; dst->y = 0.0; }
+#pragma unroll
+            for (int u = 0; u < kBatch; ++u) {
+                const int i = base + u * step;
+                if (i < kStageElems) {
+                    const int t = i % TP, p = i / TP;
+                    sm[t * G::PR + G::plane_at(p)] = tmp[u];
+                }
+            }
         }
         __syncthreads();
         if constexpr (NZ > 1) {
@@ -511,9 +541,12 @@ __device__ void lrx_pruned_plane_fwd_store(
         const int n_pts = NY * n_akz;
         for (int i = threadIdx.x; i < n_pts * TP; i += blockDim.x) {
             const int t = i % TP, q = i / TP;
+            if (c0 + t >= e) continue;
             const int ky = q / n_akz, kz = static_cast<int>(akz_sm[q - ky * n_akz]);
             const int p = ky * NZ + kz, k = kx * NY * NZ + p;
-            if (c0 + t < e) st.put(k, c0 + t, sm[t * G::PR + G::plane_at(p)]);
+            const int ko = (kout != nullptr) ? kout[k] : k;
+            if (ko < 0) continue;
+            st.put_ko(static_cast<long long>(ko), c0 + t, sm[t * G::PR + G::plane_at(p)]);
         }
         __syncthreads();
     }
@@ -575,12 +608,16 @@ struct M7Store {                               // U[(ko, a, rx, b, y)], full-k r
     long long rows, my;
     double scale;
     long long c0;
-    __device__ void put(int k, long long col, lrx_c2 v) const {
-        const long long ko = lrx_out_row(*t, k);
-        if (ko < 0) return;
+    __device__ __forceinline__ void put_ko(long long ko, long long col, lrx_c2 v) const {
         const long long pr = (c0 + col) / SS, rx = pr / my, yy = pr - rx * my;
         const int m = static_cast<int>((c0 + col) % SS), a = m / NS, b = m % NS;
-        y[((ko * NS + a) * rows + rx) * (my * NS) + b * my + yy] = lrx_c2{v.x * scale, v.y * scale};
+        lrx_kbox::store_nt(y + ((ko * NS + a) * rows + rx) * (my * NS) + b * my + yy,
+                           lrx_c2{v.x * scale, v.y * scale});
+    }
+    __device__ __forceinline__ void put(int k, long long col, lrx_c2 v) const {
+        const long long ko = lrx_out_row(*t, k);
+        if (ko < 0) return;
+        put_ko(ko, col, v);
     }
 };
 
@@ -858,6 +895,8 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const lrx_c2* 
             for (int e = 0; e < SS; ++e) bank[lrx_ubank_idx(row0 + e, k)] = lrx_c2{0.0, 0.0};
             continue;
         }
+        const int trs_k = t.trs[k];
+        const int row_k = t.row[k];
         int ls[NS], rs[NS];
         lrx_kbox::load_ns<NS>(t.lsrc + static_cast<long long>(k) * t.ml + static_cast<long long>(p.xx) * NS, ls);
         lrx_kbox::load_ns<NS>(t.rsrc + static_cast<long long>(k) * t.nl + static_cast<long long>(p.yy) * NS, rs);
@@ -872,10 +911,10 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const lrx_c2* 
             for (int e = 0; e < SS; ++e) bank[lrx_ubank_idx(row0 + e, k)] = lrx_c2{0.0, 0.0};
             continue;
         }
-        const bool anti = t.trs[k] != 0;
+        const bool anti = trs_k != 0;
         const bool conj_row = anti && t.conj_trs == 1;
         const bool conj_src = anti && t.conj_trs == 2;
-        const lrx_c2* src = ((anti && t.conj_trs == 0) ? gt : gp) + static_cast<long long>(t.row[k]) * ml_nl;
+        const lrx_c2* src = ((anti && t.conj_trs == 0) ? gt : gp) + static_cast<long long>(row_k) * ml_nl;
         lrx_c2 nph_v[NS], g[NS][NS], out[NS][NS];
         const long long rbase = static_cast<long long>(k) * t.nl + static_cast<long long>(p.yy) * NS;
 #pragma unroll
@@ -1533,11 +1572,11 @@ extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kbox_m7w_wplane(M7WS_AR
     const long long my = tw.nl / WB, nw = npairs * WS;
     const M7WOnlyLoad wld{wa.wp, wa.wt, &tw, my, xb.rows * my, pb0};
 #if LRX_ARM == 2
-    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRW, true, true>(
-        sm, nw, wld, lrx_kbox::PlainK<lrx_c2>{yw, static_cast<long long>(NK)}, M7WS_WLIVE());
+    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRW, true, kPlaneTileMajor>(
+        sm, nw, wld, lrx_kbox::PlainK<lrx_c2, true>{yw, static_cast<long long>(NK)}, M7WS_WLIVE());
 #else
-    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRW, false, true>(
-        sm, nw, wld, lrx_kbox::Plain<lrx_c2>{yw, nw}, M7WS_WLIVE());
+    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRW, false, kPlaneTileMajor>(
+        sm, nw, wld, lrx_kbox::Plain<lrx_c2, true>{yw, nw}, M7WS_WLIVE());
 #endif
 }
 
@@ -1572,18 +1611,18 @@ extern "C" __global__ void __launch_bounds__(LRX_NT2) lrx_kbox_m7w_wpencil(M7WS_
 #endif
 }
 
-extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kbox_m7w_gplane(M7WS_ARGS) {
+extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINW) lrx_kbox_m7w_gplane(M7WS_ARGS) {
     extern __shared__ lrx_c2 sm[];
     (void)y; (void)tw; (void)wa; (void)scale; (void)yw;
     const XBlock xb = lrx_x_block(t);
     const long long my = t.nl / NS, nc = npairs * SS;
     const M7Load ld{gp, gt, &t, my, xb.rows * my, pb0};
 #if LRX_ARM == 2
-    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRC, true, true>(
-        sm, nc, ld, lrx_kbox::PlainK<lrx_c2>{yb, static_cast<long long>(NK)}, M7WS_LIVE(false));
+    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRC, true, kPlaneTileMajor>(
+        sm, nc, ld, lrx_kbox::PlainK<lrx_c2, true>{yb, static_cast<long long>(NK)}, M7WS_LIVE(false));
 #else
-    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRC, false, true>(
-        sm, nc, ld, lrx_kbox::Plain<lrx_c2>{yb, nc}, M7WS_LIVE(false));
+    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRC, false, kPlaneTileMajor>(
+        sm, nc, ld, lrx_kbox::Plain<lrx_c2, true>{yb, nc}, M7WS_LIVE(false));
 #endif
 }
 
@@ -1678,7 +1717,7 @@ extern "C" __global__ void __launch_bounds__(LRX_NT2) lrx_kbox_m7w_mid(M7WS_ARGS
 #endif
 }
 
-extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kbox_m7w_pass(M7WS_ARGS) {
+extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINW) lrx_kbox_m7w_pass(M7WS_ARGS) {
     extern __shared__ lrx_c2 sm[];
     (void)gp; (void)gt; (void)tw; (void)wa; (void)yw;
     const XBlock xb = lrx_x_block(t);
@@ -1791,18 +1830,18 @@ lrx_kbox_m7(const lrx_c2* __restrict__ gp, const lrx_c2* __restrict__ gt, const 
     lrx_c2* yb, long long pb0, long long npairs, int phase, const int* __restrict__ live
 #define M7S_LIVE(zero) lrx_kbox::Live::rows(live, (t.nl / NS) * SS, pb0 * SS, zero)
 
-extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kbox_m7_plane(M7S_ARGS) {
+extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINW) lrx_kbox_m7_plane(M7S_ARGS) {
     extern __shared__ lrx_c2 sm[];
     (void)kern; (void)y; (void)scale; (void)phase;
     const XBlock xb = lrx_x_block(t);
     const long long my = t.nl / NS, nc = npairs * SS;
     const M7Load ld{gp, gt, &t, my, xb.rows * my, pb0};
 #if LRX_ARM == 2
-    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRC, true, true>(
-        sm, nc, ld, lrx_kbox::PlainK<lrx_c2>{yb, static_cast<long long>(NK)}, M7S_LIVE(false));
+    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRC, true, kPlaneTileMajor>(
+        sm, nc, ld, lrx_kbox::PlainK<lrx_c2, true>{yb, static_cast<long long>(NK)}, M7S_LIVE(false));
 #else
-    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRC, false, true>(
-        sm, nc, ld, lrx_kbox::Plain<lrx_c2>{yb, nc}, M7S_LIVE(false));
+    lrx_kbox::plane_pass<NX, NY, NZ, 0, lrx_kbox::fft_direction::inverse, TRC, false, kPlaneTileMajor>(
+        sm, nc, ld, lrx_kbox::Plain<lrx_c2, true>{yb, nc}, M7S_LIVE(false));
 #endif
 }
 
@@ -1823,7 +1862,7 @@ extern "C" __global__ void __launch_bounds__(LRX_NT2) lrx_kbox_m7_mid(M7S_ARGS) 
     lrx_kbox::pencil_pass<NX, NY, NZ, 0, true, lrx_kbox::fft_direction::inverse>(
         yb, npairs * SS, M7Mid{kern, xb, t.nl / NS, pb0}, M7S_LIVE(false));
 }
-extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kbox_m7_pass(M7S_ARGS) {
+extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINW) lrx_kbox_m7_pass(M7S_ARGS) {
     extern __shared__ lrx_c2 sm[];
     (void)gp; (void)gt; (void)kern; (void)phase;
     const XBlock xb = lrx_x_block(t);

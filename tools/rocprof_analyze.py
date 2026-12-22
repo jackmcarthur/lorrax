@@ -140,6 +140,27 @@ def merge_intervals(intervals: Iterable[tuple[int, int]]) -> int:
     return total
 
 
+def merge_intervals_by_source(
+    intervals_by_src: dict[Any, Iterable[tuple[int, int]]],
+) -> int:
+    """Exact union duration summed independently per trace source ``src_idx``.
+
+    Prevents cross-pass / cross-file interval overlap when multi-pass traces use
+    per-pass relative timestamps or separate clock epochs.
+    """
+    return sum(merge_intervals(ivs) for ivs in intervals_by_src.values())
+
+
+def _canon_kernel_name(name: str) -> str:
+    """Canonicalize a ROCm/HSA kernel name across SQLite (``foo.kd`` / ``foo [clone .kd]``) and CSV."""
+    s = str(name or "").strip()
+    if s.endswith(" [clone .kd]"):
+        s = s[: -len(" [clone .kd]")]
+    elif s.endswith(".kd"):
+        s = s[:-3]
+    return s
+
+
 def _clip_intervals(
     intervals: Sequence[tuple[int, int]], lo: int, hi: int
 ) -> list[tuple[int, int]]:
@@ -364,8 +385,8 @@ def compute_kernel_metrics(
 def _new_state() -> dict[str, Any]:
     return {
         "dispatches": [],             # list[dict(id, name, start, end, src_idx)]
-        "dma_intervals": [],          # list[tuple[int, int]]
-        "regions": [],                # list[tuple[str, int, int]]
+        "dma_intervals": [],          # list[tuple[int, int, int]] (start, end, src_idx)
+        "regions": [],                # list[tuple[str, int, int, int]] (name, start, end, src_idx)
         "kernel_counters": {},        # name -> {counter_name -> float}
         "kernel_counter_dur_ns": {},  # name -> {counter_name -> int}
         "sqlite_counter_keys": set(), # set[(kernel_name, counter_name)] from SQLite
@@ -413,7 +434,9 @@ def _ingest_sqlite(path: Path, state: dict[str, Any]) -> None:
                     kid = _safe_int(row[0])
                     if kid is None:
                         continue
-                    kname = _resolve_str(row[1], string_map, default=f"kernel_{kid}")
+                    kname = _canon_kernel_name(
+                        _resolve_str(row[1], string_map, default=f"kernel_{kid}")
+                    ) or f"kernel_{kid}"
                     res: dict[str, Any] = {}
                     idx = 2
                     for label, col in (
@@ -466,14 +489,14 @@ def _ingest_sqlite(path: Path, state: dict[str, Any]) -> None:
                     eid = _safe_int(row[col_pos[ev_c]]) if ev_c else None
                     kname = ""
                     if name_c:
-                        kname = _resolve_str(row[col_pos[name_c]], string_map)
+                        kname = _canon_kernel_name(_resolve_str(row[col_pos[name_c]], string_map))
                     if not kname and kid_c:
                         kid = _safe_int(row[col_pos[kid_c]])
                         if kid is not None and kid in kernel_info_by_id:
                             kname = kernel_info_by_id[kid][0]
                         elif kid is not None:
                             kname = f"kernel_{kid}"
-                    kname = kname or "unknown_kernel"
+                    kname = _canon_kernel_name(kname) or "unknown_kernel"
                     if eid is not None:
                         dispatch_by_event_id[eid] = (kname, dur_ns)
                     if did is not None:
@@ -508,7 +531,7 @@ def _ingest_sqlite(path: Path, state: dict[str, Any]) -> None:
                     en = _safe_int(en_raw)
                     if st is not None and en is not None and en > st:
                         src_pts.extend((st, en))
-                        state["dma_intervals"].append((st, en))
+                        state["dma_intervals"].append((st, en, src_idx))
 
         # ROCTX regions (prefer resolved `regions` view when present in ROCm 7.x;
         # ROCm 7.14.1 stores `roctxRangeStartA` user strings in JSONB `extdata.message`
@@ -553,7 +576,7 @@ def _ingest_sqlite(path: Path, state: dict[str, Any]) -> None:
                                 pass
                         if not rname:
                             rname = _resolve_str(n_raw, string_map, default="roctx_region")
-                        state["regions"].append((rname, st, en))
+                        state["regions"].append((rname, st, en, src_idx))
 
         # PMC counter definitions (rocpd_info_pmc)
         pmc_name_by_id: dict[int, str] = {}
@@ -603,7 +626,7 @@ def _ingest_sqlite(path: Path, state: dict[str, Any]) -> None:
                     matched_dur = 0
                     matched_did: int | None = None
                     if kname_c:
-                        kname = _resolve_str(row[col_pos[kname_c]], string_map)
+                        kname = _canon_kernel_name(_resolve_str(row[col_pos[kname_c]], string_map))
                     if ev_c:
                         ev_i = _safe_int(row[col_pos[ev_c]])
                         if ev_i is not None:
@@ -624,7 +647,7 @@ def _ingest_sqlite(path: Path, state: dict[str, Any]) -> None:
                                 matched_did = did_i
                             elif not kname:
                                 kname = f"dispatch_{did_i}"
-                    kname = kname or "unknown_kernel"
+                    kname = _canon_kernel_name(kname) or "unknown_kernel"
                     bucket = state["kernel_counters"].setdefault(kname, {})
                     state["sqlite_counter_keys"].add((kname, cname))
                     if cname == "MeanOccupancyPerCU":
@@ -697,7 +720,7 @@ def _ingest_csv(path: Path, state: dict[str, Any]) -> None:
         sqlite_keys: set[tuple[str, str]] = state["sqlite_counter_keys"]
 
         for row in reader:
-            kname = (row.get(k_col) or "").strip() if k_col else "unknown_kernel"
+            kname = _canon_kernel_name(row.get(k_col) or "") if k_col else "unknown_kernel"
             if not kname:
                 kname = "unknown_kernel"
             st = _safe_int(row.get(s_col)) if s_col else None
@@ -746,6 +769,18 @@ def _ingest_csv(path: Path, state: dict[str, Any]) -> None:
     state["sources"].append(str(path))
 
 
+def _unpack_iv(item: tuple) -> tuple[int, int, int]:
+    if len(item) >= 3:
+        return int(item[0]), int(item[1]), int(item[2])
+    return int(item[0]), int(item[1]), 0
+
+
+def _unpack_reg(item: tuple) -> tuple[str, int, int, int]:
+    if len(item) >= 4:
+        return str(item[0]), int(item[1]), int(item[2]), int(item[3])
+    return str(item[0]), int(item[1]), int(item[2]), 0
+
+
 def _finalize_analysis(
     state: dict[str, Any],
     *,
@@ -754,27 +789,51 @@ def _finalize_analysis(
     peak_hbm_gb_s: float = MI250X_1GCD_HBM_GB_S,
 ) -> dict[str, Any]:
     dispatches = state["dispatches"]
-    dma_intervals: list[tuple[int, int]] = state["dma_intervals"]
-    regions: list[tuple[str, int, int]] = state["regions"]
+    dma_intervals = state["dma_intervals"]
+    regions = state["regions"]
 
-    kernel_intervals = [(d["start"], d["end"]) for d in dispatches]
+    kernel_by_src: dict[int, list[tuple[int, int]]] = {}
+    dispatches_by_src: dict[int, list[dict[str, Any]]] = {}
+    for d in dispatches:
+        sidx = int(d.get("src_idx", 0))
+        kernel_by_src.setdefault(sidx, []).append((int(d["start"]), int(d["end"])))
+        dispatches_by_src.setdefault(sidx, []).append(d)
+
+    dma_by_src: dict[int, list[tuple[int, int]]] = {}
+    for item in dma_intervals:
+        st, en, sidx = _unpack_iv(item)
+        dma_by_src.setdefault(sidx, []).append((st, en))
+
     spans: list[tuple[int, int]] = state.get("source_spans") or []
+    pts_by_src: dict[int, list[int]] = {}
     if len(spans) > 1:
         # Multi-pass DB/CSV ingestion: sum each pass's active wall span instead of spanning inter-pass dead time.
         wall_ns = sum(max(0, e - s) for s, e in spans)
+        source_count = len(spans)
     else:
-        all_pts: list[int] = []
-        for s, e in kernel_intervals:
-            all_pts.extend((s, e))
-        for s, e in dma_intervals:
-            all_pts.extend((s, e))
-        for _n, s, e in regions:
-            all_pts.extend((s, e))
-        wall_ns = (max(all_pts) - min(all_pts)) if len(all_pts) >= 2 else 0
+        for sidx, ivs in kernel_by_src.items():
+            pts = pts_by_src.setdefault(sidx, [])
+            for s, e in ivs:
+                pts.extend((s, e))
+        for sidx, ivs in dma_by_src.items():
+            pts = pts_by_src.setdefault(sidx, [])
+            for s, e in ivs:
+                pts.extend((s, e))
+        for item in regions:
+            _n, s, e, sidx = _unpack_reg(item)
+            pts_by_src.setdefault(sidx, []).extend((s, e))
+        wall_ns = sum(
+            (max(pts) - min(pts)) for pts in pts_by_src.values() if len(pts) >= 2
+        )
+        source_count = max(len(spans), len(pts_by_src), 1)
 
-    kernel_union_ns = merge_intervals(kernel_intervals)
-    dma_union_ns = merge_intervals(dma_intervals)
-    active_union_ns = merge_intervals(kernel_intervals + dma_intervals)
+    kernel_union_ns = merge_intervals_by_source(kernel_by_src)
+    dma_union_ns = merge_intervals_by_source(dma_by_src)
+    all_srcs = set(kernel_by_src) | set(dma_by_src)
+    active_union_ns = sum(
+        merge_intervals(kernel_by_src.get(s, []) + dma_by_src.get(s, []))
+        for s in all_srcs
+    )
 
     # Per-kernel dispatch aggregation
     by_kernel_dur: dict[str, int] = {}
@@ -804,31 +863,39 @@ def _finalize_analysis(
         ))
     kernels.sort(key=lambda r: (-r["total_dur_ns"], r["name"]))
 
-    # Per-ROCTX-stage breakdown using exact clipped interval unions
-    stage_groups: dict[str, list[tuple[int, int]]] = {}
-    for rname, rs, re_ in regions:
-        stage_groups.setdefault(rname, []).append((rs, re_))
+    # Per-ROCTX-stage breakdown using exact clipped interval unions grouped by src_idx
+    stage_groups: dict[str, dict[int, list[tuple[int, int]]]] = {}
+    for item in regions:
+        rname, rs, re_, sidx = _unpack_reg(item)
+        stage_groups.setdefault(rname, {}).setdefault(sidx, []).append((rs, re_))
     stages: list[dict[str, Any]] = []
-    for rname, r_intervals in stage_groups.items():
-        r_wall_ns = merge_intervals(r_intervals)
-        clipped_k: list[tuple[int, int]] = []
-        clipped_d: list[tuple[int, int]] = []
+    for rname, r_by_src in stage_groups.items():
+        r_count = sum(len(ivs) for ivs in r_by_src.values())
+        r_wall_ns = merge_intervals_by_source(r_by_src)
+        sk_union_ns = 0
+        sd_union_ns = 0
         stage_kernel_dur: dict[str, int] = {}
-        for rs, re_ in r_intervals:
-            clipped_k.extend(_clip_intervals(kernel_intervals, rs, re_))
-            clipped_d.extend(_clip_intervals(dma_intervals, rs, re_))
-            for d in dispatches:
-                if d["end"] <= rs or d["start"] >= re_:
-                    continue
-                ov = min(d["end"], re_) - max(d["start"], rs)
-                if ov > 0:
-                    stage_kernel_dur[d["name"]] = stage_kernel_dur.get(d["name"], 0) + ov
-        sk_union_ns = merge_intervals(clipped_k)
-        sd_union_ns = merge_intervals(clipped_d)
+        for sidx, s_r_ivs in r_by_src.items():
+            s_k_ivs = kernel_by_src.get(sidx, [])
+            s_d_ivs = dma_by_src.get(sidx, [])
+            s_disps = dispatches_by_src.get(sidx, [])
+            clipped_k: list[tuple[int, int]] = []
+            clipped_d: list[tuple[int, int]] = []
+            for rs, re_ in s_r_ivs:
+                clipped_k.extend(_clip_intervals(s_k_ivs, rs, re_))
+                clipped_d.extend(_clip_intervals(s_d_ivs, rs, re_))
+                for d in s_disps:
+                    if d["end"] <= rs or d["start"] >= re_:
+                        continue
+                    ov = min(d["end"], re_) - max(d["start"], rs)
+                    if ov > 0:
+                        stage_kernel_dur[d["name"]] = stage_kernel_dur.get(d["name"], 0) + ov
+            sk_union_ns += merge_intervals(clipped_k)
+            sd_union_ns += merge_intervals(clipped_d)
         top_k = sorted(stage_kernel_dur.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
         stages.append({
             "stage": rname,
-            "count": len(r_intervals),
+            "count": r_count,
             "wall_ms": r_wall_ns * 1e-6,
             "gpu_busy_ms": sk_union_ns * 1e-6,
             "dma_ms": sd_union_ns * 1e-6,
@@ -846,6 +913,7 @@ def _finalize_analysis(
             "hbm_gb_s": peak_hbm_gb_s,
         },
         "timeline": {
+            "source_count": source_count,
             "wall_ns": wall_ns,
             "wall_ms": wall_ns * 1e-6,
             "kernel_dispatch_count": len(dispatches),
@@ -864,6 +932,20 @@ def _finalize_analysis(
     }
 
 
+def _discover_bounded(root: Path, suffix: str) -> list[Path]:
+    """Strictly bounded depth<=2 discovery for flat, ``<hostname>/``, ``pass_*/``, and ``pass_*/<hostname>/``.
+
+    Never uses recursive ``rglob`` or ``os.walk`` (safe on shared Lustre/CFS).
+    """
+    pat = f"*.{suffix}"
+    found: set[Path] = set()
+    for glob_pat in (pat, f"*/{pat}", f"pass_*/*/{pat}"):
+        for p in root.glob(glob_pat):
+            if p.is_file():
+                found.add(p)
+    return sorted(found)
+
+
 def analyze_inputs(
     *,
     db_paths: Sequence[str | Path] = (),
@@ -877,10 +959,7 @@ def analyze_inputs(
     for p in db_paths:
         path = Path(p)
         if path.is_dir():
-            # Strictly bounded lookup: top-level *.db plus 1-level pass_*/*.db
-            # emitted by multi-pass `rocprofv3 -i pmc.yaml` (never recursive rglob).
-            found = sorted(set(path.glob("*.db")) | set(path.glob("pass_*/*.db")))
-            for child in found:
+            for child in _discover_bounded(path, "db"):
                 _ingest_sqlite(child, state)
         elif path.is_file():
             _ingest_sqlite(path, state)
@@ -889,8 +968,7 @@ def analyze_inputs(
     for p in csv_paths:
         path = Path(p)
         if path.is_dir():
-            found = sorted(set(path.glob("*.csv")) | set(path.glob("pass_*/*.csv")))
-            for child in found:
+            for child in _discover_bounded(path, "csv"):
                 _ingest_csv(child, state)
         elif path.is_file():
             _ingest_csv(path, state)

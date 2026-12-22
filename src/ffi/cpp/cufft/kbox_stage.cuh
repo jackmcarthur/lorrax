@@ -664,6 +664,9 @@ __device__ __forceinline__ void axis_pass(C* bank, int tid, int nthr, const Sync
     constexpr int N = AX == 2 ? NZ : (AX == 1 ? NY : NX), n = NX * NY * NZ / N;   // n: lines per row
     if constexpr (N > 1) {
         int j, li;
+#if defined(LRX_KBOX_NO_UNROLL_DFT) && LRX_KBOX_NO_UNROLL_DFT
+#pragma unroll 1
+#endif
         for (int l = tid; l < TR * n; l += nthr) {
             line_of<TR>(l, n, j, li);
             C* r = bank + j * RSTR;
@@ -742,24 +745,33 @@ __device__ __forceinline__ void plane_zy(C* sm) {
         for (int pass = 0; pass < 2; ++pass) {
             const int elem_stride = pass == 0 ? 1 : G::ZP;
             const int line_stride = pass == 0 ? G::ZP : 1;
+            int j, li;
 #pragma unroll 1
-            for (int l = threadIdx.x; l < TP * NY; l += blockDim.x)
-                line_fft<NY, Arch, Dir>(sm + (l / NY) * G::PR + (l % NY) * line_stride, elem_stride);
+            for (int l = threadIdx.x; l < TP * NY; l += blockDim.x) {
+                line_of<TP>(l, NY, j, li);
+                line_fft<NY, Arch, Dir>(sm + j * G::PR + li * line_stride, elem_stride);
+            }
             __syncthreads();
         }
         return;
     }
 #endif
     if constexpr (NZ > 1) {
+        int j, li;
 #pragma unroll 1
-        for (int l = threadIdx.x; l < TP * NY; l += blockDim.x)
-            line_fft<NZ, Arch, Dir>(sm + (l / NY) * G::PR + (l % NY) * G::ZP, 1);
+        for (int l = threadIdx.x; l < TP * NY; l += blockDim.x) {
+            line_of<TP>(l, NY, j, li);
+            line_fft<NZ, Arch, Dir>(sm + j * G::PR + li * G::ZP, 1);
+        }
     }
     __syncthreads();
     if constexpr (NY > 1) {
+        int j, li;
 #pragma unroll 1
-        for (int l = threadIdx.x; l < TP * NZ; l += blockDim.x)
-            line_fft<NY, Arch, Dir>(sm + (l / NZ) * G::PR + l % NZ, G::ZP);
+        for (int l = threadIdx.x; l < TP * NZ; l += blockDim.x) {
+            line_of<TP>(l, NZ, j, li);
+            line_fft<NY, Arch, Dir>(sm + j * G::PR + li, G::ZP);
+        }
     }
     __syncthreads();
 }
@@ -943,24 +955,58 @@ __device__ void store_tile_kfast(const C* bank, long long col0, long long ncols,
 }
 
 // ---- split arm ------------------------------------------------------------------------------
-// Plain k-leading access to the intermediate buffer between split passes.
+// Non-temporal (SLC) 16B/8B complex store on AMDGCN for write-only outputs & streaming scratch
+// buffers much larger than L2 so writes do not evict live parent tiles and symmetry tables.
+#if defined(__AMDGCN__) && defined(__HIP_DEVICE_COMPILE__)
+typedef double lrx_kbox_v2f64 __attribute__((ext_vector_type(2), __may_alias__));
+typedef float  lrx_kbox_v2f32 __attribute__((ext_vector_type(2), __may_alias__));
+static_assert(sizeof(lrx_kbox_v2f64) == 16 && alignof(lrx_kbox_v2f64) == 16,
+              "lrx_kbox_v2f64 must be 16B-aligned");
+static_assert(sizeof(lrx_kbox_v2f32) == 8 && alignof(lrx_kbox_v2f32) == 8,
+              "lrx_kbox_v2f32 must be 8B-aligned");
+#endif
 template <class C>
+__device__ __forceinline__ void store_nt(C* p, C v) {
+#if defined(__AMDGCN__) && defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (sizeof(C) == 16 && alignof(C) >= 16 && sizeof(decltype(C::x)) == 8) {
+        const lrx_kbox_v2f64 vec = {static_cast<double>(v.x), static_cast<double>(v.y)};
+        __builtin_nontemporal_store(vec, reinterpret_cast<lrx_kbox_v2f64*>(p));
+    } else if constexpr (sizeof(C) == 8 && alignof(C) >= 8 && sizeof(decltype(C::x)) == 4) {
+        const lrx_kbox_v2f32 vec = {static_cast<float>(v.x), static_cast<float>(v.y)};
+        __builtin_nontemporal_store(vec, reinterpret_cast<lrx_kbox_v2f32*>(p));
+    } else {
+        *p = v;
+    }
+#else
+    *p = v;
+#endif
+}
+
+// Plain k-leading access to the intermediate buffer between split passes.
+// NT = true issues non-temporal (SLC) stores on AMDGCN to protect L2 working sets.
+template <class C, bool NT = false>
 struct Plain {
     static constexpr bool kDirect = false, kFinish = false;
     C* p;
     long long ncols;
     __device__ const C* stage(int k, long long col) const { return p + (long long)k * ncols + col; }
-    __device__ void put(int k, long long col, C v) const { p[(long long)k * ncols + col] = v; }
+    __device__ void put(int k, long long col, C v) const {
+        if constexpr (NT) store_nt(p + (long long)k * ncols + col, v);
+        else p[(long long)k * ncols + col] = v;
+    }
 };
 // k-minor access: element (k, col) at col * nk + k, one contiguous run per column (what a
 // column-resident pass stages).
-template <class C>
+template <class C, bool NT = false>
 struct PlainK {
     static constexpr bool kDirect = false, kFinish = false;
     C* p;
     long long nk;
     __device__ const C* stage(int k, long long col) const { return p + col * nk + k; }
-    __device__ void put(int k, long long col, C v) const { p[col * nk + k] = v; }
+    __device__ void put(int k, long long col, C v) const {
+        if constexpr (NT) store_nt(p + col * nk + k, v);
+        else p[col * nk + k] = v;
+    }
 };
 
 // Plane pass: for each (kx, tile of TP columns) the (ky, kz) plane of every column in padded

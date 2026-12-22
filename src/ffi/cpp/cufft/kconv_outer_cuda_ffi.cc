@@ -192,6 +192,7 @@ using rtc::err_string;
 struct Built {
     CUfunction fn = nullptr;
     int smem = 0, smem_1v = 0, minb = 1, sms = 0, l2_bytes = 0, threads = kThreads, reg_mode = 0, bt_reg = 1;
+    int mb_chunk = 1;
 };
 struct CudaEnv {
     CUcontext ctx = nullptr;
@@ -248,7 +249,8 @@ static ffi::Error compile_outer_prog(const char* src, const char* prog_name,
                                      const char* kernel, std::vector<std::string> defs,
                                      const std::string& root, const std::string& cuda_inc,
                                      std::string_view cubin_dir, const std::string& file_stem,
-                                     int smem, int smem_optin, rtc::Image* img, std::string* path_out) {
+                                     int smem, int smem_optin, rtc::Image* img, std::string* path_out,
+                                     const char* extra_tag = nullptr) {
     rtc::Program prog;
     prog.src = src;
     prog.name = prog_name;
@@ -256,6 +258,10 @@ static ffi::Error compile_outer_prog(const char* src, const char* prog_name,
                     {kconv_abi_src::kHeaderName, kconv_abi_src::kHeaderSrc}};
     prog.defs = std::move(defs);
     rtc::mathdx_toolchain(root, cuda_inc, "cufftdx", &prog);
+    if (extra_tag != nullptr && extra_tag[0] != '\0') {
+        prog.extra_key += ":";
+        prog.extra_key += extra_tag;
+    }
     prog.kernel = kernel;
     std::string missing;
     const std::string key_hex = rtc::hex16(rtc::key(prog, &missing));
@@ -527,12 +533,17 @@ struct __align__(16) lrx_c2 { double x, y; };
 #include "kconv_abi.h"
 using lorrax_ffi::kconv_abi::DecodeGeo;
 
+#ifndef LRX_CCHUNK
+#define LRX_CCHUNK 0
+#endif
+
 constexpr int NX = LRX_NX, NY = LRX_NY, NZ = LRX_NZ, NK = NX * NY * NZ;
 constexpr int KK = LRX_K, H = KK / 4, MB = LRX_MB, TR = 64, NWARP = LRX_THREADS / 32;
 constexpr int GT = LRX_THREADS / 2, GW = NWARP / 2;   // 256 threads and 8 warps per group
 constexpr int KW = (NK + NWARP - 1) / NWARP;
 constexpr int REG_MODE = LRX_REGMODE;
 constexpr int BT_REG = LRX_BTREG;
+constexpr int CCHUNK = LRX_CCHUNK;
 constexpr unsigned SLOT = NK * MB * 64;               // one combo's partial, complex elements
 static_assert(KK % 4 == 0, "K is a multiple of the m8n8k4 chunk (the kconv call zero-pads)");
 static_assert(LRX_THREADS == 512, "two groups of 8 warps");
@@ -656,7 +667,9 @@ struct BlockState {
     int blk, yb, b, t_beg, t_end, xb0_ph, xb1_ph;
     int ch, xb0, xb1, it, c, first_ch, last_ch;
     int t_base, t_cur, last_sh;
+    int mb_base, cid;
 };
+static_assert(sizeof(BlockState) <= 128, "BlockState must fit kBlockStateSmem (128 B)");
 
 // Load: bank[pcol(x, y) * RS + bank_k(k)] = T[k, a, 8 xb + x, b, 8 yb + y] = sum_K L R.
 // Steps constant-offset pointers lp/rp from a fresh tid so nvcc emits [base + imm] loads and
@@ -1038,7 +1051,7 @@ __device__ __forceinline__ void decode_step_coords(int s, int& kk, int& h, int& 
 
 // Single-bank decode: A[k, c, nu] += conj(Pc[k, c, a, 8 xb + mu]) U[k, mu, nu].
 __device__ __forceinline__ void decode_bank(double (&acc)[KW][MB][4], const lrx_c2* bank,
-                                            const double2* pb) {
+                                            const double2* pb, int mb_base, int mb_tot) {
     const int tid_d = lrx_tid_fresh();
     const int warp = tid_d >> 5, lane_d = tid_d & 31;
     const int gr = lane_d >> 2, tk = lane_d & 3;
@@ -1046,10 +1059,20 @@ __device__ __forceinline__ void decode_bank(double (&acc)[KW][MB][4], const lrx_
     const int c1 = pcol(4 + tk, gr) * RS;
     constexpr int TOTAL = KW * 2 * MB;
     constexpr bool FULL_K = (NK % NWARP == 0);
+#if LRX_CCHUNK
+    const double2* const pb_k0 = pb + (unsigned)((warp * mb_tot + mb_base) * 64 + lane_d);
+    auto pc_at = [&](int kk, int h, int mb) -> double2 {
+        if (mb_base + mb >= mb_tot) return make_double2(0.0, 0.0);
+        return lrx_ldcs_pc(pb_k0 + ((kk * NWARP * mb_tot + mb) * 2 + h) * 32);
+    };
+#else
+    (void)mb_base;
+    (void)mb_tot;
     const double2* const pb_k0 = pb + (unsigned)(warp * MB * 64 + lane_d);
     auto pc_at = [&](int kk, int h, int mb) -> double2 {
         return lrx_ldcs_pc(pb_k0 + ((kk * NWARP * MB + mb) * 2 + h) * 32);
     };
+#endif
     if constexpr (FULL_K && TOTAL >= 2 && (MB == 1)) {
         double2 pc = pc_at(0, 0, 0);
 #pragma unroll
@@ -1101,7 +1124,8 @@ __device__ __forceinline__ void decode_bank(double (&acc)[KW][MB][4], const lrx_
 // (pc0, pc1) and double-buffers bank0/bank1 SMEM loads (u0, u1) across the 8 DMMAs.
 __device__ __forceinline__ void decode_bank_dual(double (&acc0)[KW][MB][4], double (&acc1)[KW][MB][4],
                                                  const lrx_c2* bank0, const lrx_c2* bank1,
-                                                 const double2* pb_k0, double2 pc_init) {
+                                                 const double2* pb_k0, double2 pc_init,
+                                                 int mb_base, int mb_tot) {
     const int tid_d = lrx_tid_fresh();
     const int warp = tid_d >> 5, lane_d = tid_d & 31;
     const int gr = lane_d >> 2, tk = lane_d & 3;
@@ -1109,9 +1133,18 @@ __device__ __forceinline__ void decode_bank_dual(double (&acc0)[KW][MB][4], doub
     const int c1 = pcol(4 + tk, gr) * RS;
     constexpr int TOTAL = KW * 2 * MB;
     constexpr bool FULL_K = (NK % NWARP == 0);
+#if LRX_CCHUNK
+    auto pc_at = [&](int kk, int h, int mb) -> double2 {
+        if (mb_base + mb >= mb_tot) return make_double2(0.0, 0.0);
+        return lrx_ldcs_pc(pb_k0 + ((kk * NWARP * mb_tot + mb) * 2 + h) * 32);
+    };
+#else
+    (void)mb_base;
+    (void)mb_tot;
     auto pc_at = [&](int kk, int h, int mb) -> double2 {
         return lrx_ldcs_pc(pb_k0 + ((kk * NWARP * MB + mb) * 2 + h) * 32);
     };
+#endif
     if constexpr (FULL_K && TOTAL >= 2) {
         double2 pc0 = pc_init;
         int kk1, h1, mb1;
@@ -1191,7 +1224,9 @@ __device__ __forceinline__ void run_single_trial(
     const lrx_c2* __restrict__ Lr, const lrx_c2* __restrict__ Rr,
     const lrx_v_t* __restrict__ V, const lrx_c2* __restrict__ Pcr, const DecodeGeo& g) {
     const unsigned l_step = (unsigned)(NK * H * 32);
-    const unsigned p_step = (unsigned)(NK * MB * 64);
+    const int mb_tot = CCHUNK ? (int)g.mb_total : MB;
+    const int mb_base = CCHUNK ? bs.mb_base : 0;
+    const unsigned p_step = (unsigned)(NK * mb_tot * 64);
     const int grp = lrx_tid_fresh() >> 8;
     const GroupSync gsync{BAR_G + grp};
     if ((int)g.na >= 2) {
@@ -1219,8 +1254,8 @@ __device__ __forceinline__ void run_single_trial(
                 __syncthreads();
                 {
                     const double2* P2 = reinterpret_cast<const double2*>(Pcr);
-                    decode_bank(acc, bank0, P2 + (unsigned)(a0 * (int)g.nxb + xb) * p_step);
-                    if (pair_a) decode_bank(acc, bank1, P2 + (unsigned)((a0 + 1) * (int)g.nxb + xb) * p_step);
+                    decode_bank(acc, bank0, P2 + (unsigned)(a0 * (int)g.nxb + xb) * p_step, mb_base, mb_tot);
+                    if (pair_a) decode_bank(acc, bank1, P2 + (unsigned)((a0 + 1) * (int)g.nxb + xb) * p_step, mb_base, mb_tot);
                 }
                 __syncthreads();
             }
@@ -1260,8 +1295,8 @@ __device__ __forceinline__ void run_single_trial(
             __syncthreads();
             {
                 const double2* P2 = reinterpret_cast<const double2*>(Pcr);
-                decode_bank(acc, bank0, P2 + (unsigned)xb * p_step);
-                if (two) decode_bank(acc, bank1, P2 + (unsigned)(xb + 1) * p_step);
+                decode_bank(acc, bank0, P2 + (unsigned)xb * p_step, mb_base, mb_tot);
+                if (two) decode_bank(acc, bank1, P2 + (unsigned)(xb + 1) * p_step, mb_base, mb_tot);
             }
             __syncthreads();
         }
@@ -1298,9 +1333,12 @@ __device__ __forceinline__ void flush_smem_slice(const lrx_c2* buf, int mb_beg, 
     const int tid = threadIdx.x;
     lrx_c2* At = A + (long long)t * g.a_stride;
     const int nc = (int)g.nc, nb = (int)g.nb, my = (int)g.my, y0 = bs.yb * 8;
-    const int b = bs.b, it = bs.it, c = bs.c;
+    const int b = bs.b, c = bs.c;
+    const int mb_base = CCHUNK ? bs.mb_base : 0;
+    const int cid = CCHUNK ? bs.cid : bs.it;
+    const int citems = CCHUNK ? ((int)g.n_cblk * (int)g.items) : (int)g.items;
     const bool first_ch = bs.first_ch != 0, last_ch = bs.last_ch != 0;
-    const int ngrp = (int)g.ngrp, items = (int)g.items;
+    const int ngrp = (int)g.ngrp;
     const int total = NK * MB_CNT * 64;
     if (ngrp == 1) {
         for (int e = tid; e < total; e += blockDim.x) {
@@ -1309,7 +1347,7 @@ __device__ __forceinline__ void flush_smem_slice(const lrx_c2* buf, int mb_beg, 
             const int km = e >> 6;
             const int mo = (MB_CNT == 1) ? 0 : (km & 1);
             const int k = (MB_CNT == 1) ? km : (km >> 1);
-            const int cc = (mb_beg + mo) * 8 + gr_e;
+            const int cc = (mb_base + mb_beg + mo) * 8 + gr_e;
             if (cc < nc && y0 + nu < my) {
                 lrx_c2 v = buf[e];
                 lrx_c2* ap = At + (((long long)k * nc + cc) * nb + b) * my + y0 + nu;
@@ -1335,19 +1373,22 @@ __device__ __forceinline__ void flush_smem_slice(const lrx_c2* buf, int mb_beg, 
         if (finish_ngrp) {
             __threadfence();
             __syncthreads();
-            if (tid == 0) bs.last_sh = atomicAdd(count + t * items + it, 1) == ngrp - 1;
+            if (tid == 0) bs.last_sh = atomicAdd(count + (long long)t * citems + cid, 1) == ngrp - 1;
             __syncthreads();
             if (bs.last_sh) {
                 __threadfence();
-                for (int e = tid; e < NK * nc * 8; e += blockDim.x) {
-                    const int nu = e & 7, cc = (e >> 3) % nc, k = (e >> 3) / nc;
+                const int c_base = mb_base * 8;
+                const int nc_chunk = CCHUNK ? max(0, min(MB * 8, nc - c_base)) : nc;
+                for (int e = tid; e < NK * nc_chunk * 8; e += blockDim.x) {
+                    const int nu = e & 7, c_loc = (e >> 3) % nc_chunk, k = (e >> 3) / nc_chunk;
+                    const int cc = c_base + c_loc;
                     if (y0 + nu < my) {
-                        const unsigned o = (unsigned)((k * MB * 8 + cc) * 8 + nu);
+                        const unsigned o = (unsigned)((k * MB * 8 + c_loc) * 8 + nu);
                         double2 s_val = __ldcg(reinterpret_cast<const double2*>(
-                            slots + (t_off + (unsigned long long)it) * SLOT + o));
+                            slots + (t_off + (unsigned long long)cid) * SLOT + o));
                         for (int q = 1; q < ngrp; ++q) {
                             const double2 tv = __ldcg(reinterpret_cast<const double2*>(
-                                slots + (t_off + (unsigned long long)q * items + it) * SLOT + o));
+                                slots + (t_off + (unsigned long long)q * (unsigned long long)citems + (unsigned long long)cid) * SLOT + o));
                             s_val.x += tv.x; s_val.y += tv.y;
                         }
                         At[(((long long)k * nc + cc) * nb + b) * my + y0 + nu] = {s_val.x, s_val.y};
@@ -1407,8 +1448,31 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
     __syncthreads();
     while (bs.blk < (int)g.work) {
         if (threadIdx.x == 0) {
-            // ph outer, yb middle, (b, tgrp) inner: concurrent SMs share one yb slice of W_R in L2.
+            // ph outer, yb middle, (b, c_blk, tgrp) inner: concurrent SMs share V/Lr/Rr in L2.
             const int blk = bs.blk;
+#if LRX_CCHUNK
+            const int n_cblk = (int)g.n_cblk;
+            const int nt_c = n_cblk * (int)g.t_groups;
+            const int nt_cb = (int)g.nb * nt_c;
+            const int per_ph = (int)g.nyb * nt_cb;
+            const int ph = blk / per_ph;
+            const int rem = blk - ph * per_ph;
+            const int yb = rem / nt_cb;
+            const int rem2 = rem - yb * nt_cb;
+            const int b = rem2 / nt_c;
+            const int rem3 = rem2 - b * nt_c;
+            const int c_blk = rem3 / (int)g.t_groups;
+            const int tgrp = rem3 - c_blk * (int)g.t_groups;
+            const int it = yb * (int)g.nb + b;
+            const int cid = c_blk * (int)g.items + it;
+            const int citems = n_cblk * (int)g.items;
+            bs.yb = yb;
+            bs.b = b;
+            bs.it = it;
+            bs.cid = cid;
+            bs.mb_base = c_blk * MB;
+            bs.c = ph * citems + cid;
+#else
             const int nt_b = (int)g.nb * (int)g.t_groups;
             const int per_ph = (int)g.nyb * nt_b;
             const int ph = blk / per_ph;
@@ -1420,7 +1484,10 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
             bs.yb = yb;
             bs.b = b;
             bs.it = yb * (int)g.nb + b;
+            bs.cid = bs.it;
+            bs.mb_base = 0;
             bs.c = ph * (int)g.items + bs.it;
+#endif
             bs.t_beg = (tgrp * (int)g.bt) / (int)g.t_groups;
             bs.t_end = ((tgrp + 1) * (int)g.bt) / (int)g.t_groups;
             bs.xb0_ph = ph * (int)g.per;
@@ -1493,13 +1560,16 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
                                         // behind the inter-group barrier wait!
                                         const int tid_p = lrx_tid_fresh();
                                         const int warp_p = tid_p >> 5;
+                                        const int mb_tot = CCHUNK ? (int)g.mb_total : MB;
+                                        const int mb_base = CCHUNK ? bs.mb_base : 0;
                                         const double2* const pb_k0 = reinterpret_cast<const double2*>(Pcr) +
-                                            (unsigned)(a * (int)g.nxb + xb) * (unsigned)(NK * MB * 64) +
-                                            (unsigned)(warp_p * MB * 64 + (tid_p & 31));
+                                            (unsigned)(a * (int)g.nxb + xb) * (unsigned)(NK * mb_tot * 64) +
+                                            (unsigned)((warp_p * mb_tot + mb_base) * 64 + (tid_p & 31));
                                         double2 pc_init = make_double2(0.0, 0.0);
                                         if (FULL_K || warp_p < NK) pc_init = lrx_ldcs_pc(pb_k0);
                                         __syncthreads();
-                                        decode_bank_dual(acc[ti], acc[ti + 1], bank_of(0), bank_of(1), pb_k0, pc_init);
+                                        decode_bank_dual(acc[ti], acc[ti + 1], bank_of(0), bank_of(1),
+                                                         pb_k0, pc_init, mb_base, mb_tot);
                                         __syncthreads();
                                     }
                                 }
@@ -1563,8 +1633,8 @@ static int select_reg_mode(int nkx, int nky, int nkz) {
     return 0;
 }
 
-// ctx, nkx, nky, nkz, K, MB, conj_r, fma, vstage, vreal
-using DKey = std::tuple<CUcontext, int, int, int, int, int, int, int, int, int>;
+// ctx, nkx, nky, nkz, K, mb_chunk, cchunk, conj_r, fma, vstage, vreal
+using DKey = std::tuple<CUcontext, int, int, int, int, int, int, int, int, int, int>;
 static std::map<DKey, Built> g_dcache;
 static std::map<DKey, std::string> g_dfail;
 
@@ -1592,22 +1662,31 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     const long long smem_1v = (vstage >= 1) ? smemv : smem2;
 
     const long long kw = (nk + (threads / 32) - 1) / (threads / 32);
+    const int max_axis = std::max({nkx, nky, nkz});
+    // E_REG == 8 (reg_mode == 2, max_axis == 8, e.g. 8x8x1) spills at MB >= 2 on sm_80;
+    // capping mb_cap = 1 keeps 0 spills (127 regs) and unlocks BT_REG = 2 dual-trial decode.
+    const int mb_cap = (kw > 0 && kw <= 8)
+        ? ((reg_mode == 2 && max_axis == 8) ? 1 : std::max(1, static_cast<int>(8 / kw)))
+        : 1;
+    const int mb_chunk = std::max(1, std::min(mb, mb_cap));
+    const int n_cblk = (mb > 0) ? ((mb + mb_chunk - 1) / mb_chunk) : 1;
+    const int cchunk = (n_cblk > 1) ? 1 : 0;
+
     int bt_reg = 1;
-    if (kw * mb <= 8) {
+    if (kw * mb_chunk <= 8) {
         if (reg_mode > 0) {
-            const int max_axis = std::max({nkx, nky, nkz});
-            // E_REG == 8 (8x8x1: KW=4, MB=1) fits BT_REG=2 (8 acc blocks + 32 FFT regs <= 128);
-            // keep MB >= 2 capped at BT_REG=1 so register count stays spill-free.
-            const int max_acc_blocks = (reg_mode == 2 && max_axis == 8 && kw * mb > 4) ? 4 : 8;
-            const int raw_bt = static_cast<int>(max_acc_blocks / std::max(1LL, kw * mb));
+            // E_REG == 8 (8x8x1: KW=4, MB=1) fits BT_REG=2 when V is staged (vstage >= 1: 8 acc
+            // blocks + 32 FFT regs <= 128); cap at BT_REG=1 when vstage == 0 or kw * mb_chunk > 4.
+            const int max_acc_blocks = (reg_mode == 2 && max_axis == 8 && (kw * mb_chunk > 4 || vstage == 0)) ? 4 : 8;
+            const int raw_bt = static_cast<int>(max_acc_blocks / std::max(1LL, kw * mb_chunk));
             bt_reg = raw_bt >= 4 ? 4 : (raw_bt >= 2 ? 2 : 1);
         } else {
-            bt_reg = (kw * mb <= 4 && nkx <= 12) ? 2 : 1;
+            bt_reg = (kw * mb_chunk <= 4 && nkx <= 12) ? 2 : 1;
         }
     }
 
     const int eff_fma = (fma != 0 || !has_full_rate_dmma(env.cc_major, env.cc_minor)) ? 1 : 0;
-    const DKey key{env.ctx, nkx, nky, nkz, K, mb, conj_r, eff_fma, vstage, vreal};
+    const DKey key{env.ctx, nkx, nky, nkz, K, mb_chunk, cchunk, conj_r, eff_fma, vstage, vreal};
     {
         std::lock_guard<std::mutex> lock(g_mu);
         if (auto it = g_dcache.find(key); it != g_dcache.end()) { *out = &it->second; return ffi::Error::Success(); }
@@ -1622,11 +1701,11 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     };
     std::string cuda_inc, root;
     if (ffi::Error e = check_nvrtc_env(env, mathdx_root, &cuda_inc, &root); !e.success()) return sticky(e);
-    if (smem2 + kBlockStateSmem > env.smem_optin || kw * mb > 8) {
+    if (smem2 + kBlockStateSmem > env.smem_optin || kw > 8 || mb < 1) {
         std::ostringstream os;
         os << "GATE mathdx-kconv-outer-decode-tile: got k-grid (" << nkx << "," << nky << "," << nkz << "), "
            << mb << " c blocks: two banks " << smem2 << " B (want <= " << env.smem_optin << " B of opt-in shared "
-              "memory) and " << kw * mb << " accumulator blocks per lane (want <= 8, the register file); fix: none "
+              "memory) and kw=" << kw << " k-blocks per lane (want <= 8, the register file); fix: none "
               "here -- ffi.fft.klead_outer_decode_refusal routes such a shape to the outer conv + XLA decode";
         return sticky(fail("tile", os.str(), ffi::ErrorCode::kInvalidArgument));
     }
@@ -1636,13 +1715,15 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
         "-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY",
         "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
         "-DLRX_K=" + std::to_string(K), "-DLRX_THREADS=" + std::to_string(threads),
-        "-DLRX_MINB=" + std::to_string(minb), "-DLRX_MB=" + std::to_string(mb),
+        "-DLRX_MINB=" + std::to_string(minb), "-DLRX_MB=" + std::to_string(mb_chunk),
+        "-DLRX_CCHUNK=" + std::to_string(cchunk),
         "-DLRX_CONJ=" + std::to_string(conj_r), "-DLRX_FMA=" + std::to_string(eff_fma),
         "-DLRX_VSTAGE=" + std::to_string(vstage), "-DLRX_VREAL=" + std::to_string(vreal),
         "-DLRX_REGMODE=" + std::to_string(reg_mode), "-DLRX_BTREG=" + std::to_string(bt_reg),
         "-DLRX_SM=" + std::to_string(env.cc_major * 100 + env.cc_minor * 10)};
     std::ostringstream stem;
-    stem << "kconv_outer_dec_" << nkx << "x" << nky << "x" << nkz << "_K" << K << "_mb" << mb
+    stem << "kconv_outer_dec_" << nkx << "x" << nky << "x" << nkz << "_K" << K << "_mb" << mb_chunk
+         << (cchunk ? "_cc1" : "")
          << "_c" << conj_r << (eff_fma ? "_fma" : "") << (vstage == 2 ? "_vs2" : (vstage ? "_vs" : "_vl2"))
          << (vreal ? "_vr" : "") << "_r" << reg_mode << "_b" << bt_reg
          << "_sm" << env.cc_major << env.cc_minor;
@@ -1650,12 +1731,13 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     std::string path;
     if (ffi::Error e = compile_outer_prog(kDecodeSrc, "lrx_kconv_outer_decode.cu", "lrx_kconv_outer_decode",
                                           std::move(defs), root, cuda_inc, cubin_dir, stem.str(),
-                                          static_cast<int>(smem), env.smem_optin, &img, &path); !e.success())
+                                          static_cast<int>(smem), env.smem_optin, &img, &path,
+                                          "kconv-outer-dec-v2"); !e.success())
         return sticky(e);
     Built b;
     b.fn = img.fn; b.smem = static_cast<int>(smem); b.smem_1v = static_cast<int>(smem_1v);
     b.minb = minb; b.sms = env.sms; b.l2_bytes = env.l2_bytes; b.threads = threads;
-    b.reg_mode = reg_mode; b.bt_reg = bt_reg;
+    b.reg_mode = reg_mode; b.bt_reg = bt_reg; b.mb_chunk = mb_chunk;
     if (mklpin::announce_here() || mklpin::debug_print_here()) {
         const char* build_kind = img.from_disk
             ? (img.lock_wait_ms > 0.0 ? "peer-lock-wait + disk-cache hit" : "disk-cache hit")
@@ -1663,10 +1745,10 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
         const std::string wait_note = img.lock_wait_ms > 0.0
             ? (" [lock_wait=" + std::to_string(static_cast<long long>(img.lock_wait_ms + 0.5)) + " ms]")
             : std::string();
-        mklpin::diag_fprintf("[kconv_outer] decode %s kgrid=(%d,%d,%d) K=%d c-blocks=%d conj_r=%d K-sum=%s "
+        mklpin::diag_fprintf("[kconv_outer] decode %s kgrid=(%d,%d,%d) K=%d c-blocks=%d/%d cchunk=%d conj_r=%d K-sum=%s "
                      "V=%s/%s mode=%s bt_reg=%d sm_%d%d in %.1f ms%s (%d threads, %d blocks/SM, smem=%d B of %d, "
                      "cubin %s)\n",
-                     build_kind, nkx, nky, nkz, K, mb, conj_r,
+                     build_kind, nkx, nky, nkz, K, mb_chunk, mb, cchunk, conj_r,
                      eff_fma ? "fma" : "dmma", vstage == 2 ? "staged2" : (vstage ? "staged" : "L2"), vreal ? "f64" : "c128",
                      reg_mode == 2 ? "reg-shfl" : (reg_mode == 1 ? "reg-1lane" : "smem-fusedx"), bt_reg,
                      env.cc_major, env.cc_minor, img.ms, wait_note.c_str(), threads, minb, b.smem, env.smem_optin,
@@ -1696,7 +1778,7 @@ static DecodePlan plan_decode_grid(long long items, long long work_units, long l
                                    long long slots_resident, long long slot_bytes, long long u_bytes,
                                    long long l2_bytes, long long nb, long long nyb, long long v_unit_bytes,
                                    long long a_tile_bytes, long long na = 1, int bt_reg = 1,
-                                   bool is_reg_mode = true) {
+                                   bool is_reg_mode = true, long long n_cblk = 1) {
     (void)na; (void)is_reg_mode;
     DecodePlan best{1, 1, 1, work_units};
     double best_cost = 1e30;
@@ -1738,9 +1820,11 @@ static DecodePlan plan_decode_grid(long long items, long long work_units, long l
     const long long passes_per_block = (tb_max + reg_cap - 1) / reg_cap;
     const long long x_tiles = work_units;
     if (best.ngrp == 1 && passes_per_block > 1 && l2_bytes > 0 && x_tiles > 1) {
-        // With yb-outer, (b, tgrp) inner: at most ceil(slots / (nb * t_groups)) distinct yb tiles
-        // are active concurrently in L2.
-        const long long active_yb = std::min(nyb, (slots + nb * best.t_groups - 1) / (nb * best.t_groups));
+        // With yb-outer, (b, c_blk, tgrp) inner: at most ceil(slots / (nb * n_cblk * t_groups))
+        // distinct yb tiles are active concurrently in L2.
+        const long long eff_cblk = std::max(1LL, n_cblk);
+        const long long active_yb = std::min(
+            nyb, (slots + nb * eff_cblk * best.t_groups - 1) / (nb * eff_cblk * best.t_groups));
         const long long l2_budget = (l2_bytes * 3) / 5;
         const long long max_x = std::max(1LL, l2_budget / std::max(1LL, active_yb * v_unit_bytes));
         if (max_x < x_tiles) {
@@ -1820,16 +1904,19 @@ static ffi::Error KleadOuterDecode(cudaStream_t stream, ffi::ScratchAllocator sc
         !e.success())
         return e;
     const long long work_units = nxb;
-    const long long slot_bytes = nk * mb * 64 * 16;
+    const long long mb_chunk = k->mb_chunk;
+    const long long n_cblk = (mb + mb_chunk - 1) / mb_chunk;
+    const long long citems = n_cblk * items;
+    const long long slot_bytes = nk * mb_chunk * 64 * 16;
     const long long slots_resident = static_cast<long long>(k->sms) * k->minb;
     const long long v_unit_bytes = 64LL * nk * (vreal ? 8LL : 16LL);
-    const long long a_tile_bytes = nk * nc * 8LL * 16LL;
+    const long long a_tile_bytes = nk * std::min<long long>(nc, 8 * mb_chunk) * 8LL * 16LL;
     const DecodePlan plan = plan_decode_grid(
-        items, work_units, bt, slots_resident, slot_bytes, nk * na * mx * nb * my * 16,
-        k->l2_bytes, nb, nyb, v_unit_bytes, a_tile_bytes, na, k->bt_reg, k->reg_mode > 0);
+        citems, work_units, bt, slots_resident, slot_bytes, nk * na * mx * nb * my * 16,
+        k->l2_bytes, nb, nyb, v_unit_bytes, a_tile_bytes, na, k->bt_reg, k->reg_mode > 0, n_cblk);
     const long long ngrp = plan.ngrp;
     const long long t_groups = plan.t_groups;
-    const long long combos = items * ngrp;
+    const long long combos = citems * ngrp;
 
     DecodeGeo g{};
     g.na = na; g.nxb = nxb; g.nb = nb; g.nyb = nyb; g.mx = mx; g.my = my; g.nc = nc;
@@ -1841,17 +1928,19 @@ static ffi::Error KleadOuterDecode(cudaStream_t stream, ffi::ScratchAllocator sc
     g.l_stride = bl > 1 ? na * nxb * nk * H * 32 : 0;
     g.r_stride = br > 1 ? nb * nyb * nk * H * 32 : 0;
     g.a_stride = nk * nc * nb * my;
+    g.n_cblk = n_cblk;
+    g.mb_total = mb;
     g.scale = scale;
-    if (g.work >= (int64_t(1) << 31) || bt * items >= (int64_t(1) << 31))
-        return bad("too many (trial_group, phase, item) blocks for 32-bit indices");
+    if (g.work >= (int64_t(1) << 31) || bt * citems >= (int64_t(1) << 31))
+        return bad("too many (trial_group, phase, c_blk, item) blocks for 32-bit indices");
     void* sp = nullptr;
     void* np = nullptr;
     if (ngrp > 1) {
         auto sl = scratch.Allocate(static_cast<size_t>(bt * g.combos * slot_bytes));
-        auto cn = scratch.Allocate(static_cast<size_t>(bt * items * sizeof(int)));
+        auto cn = scratch.Allocate(static_cast<size_t>(bt * citems * sizeof(int)));
         if (!sl.has_value() || !cn.has_value())
             return fail("klead outer decode", "scratch allocation (slots, counters)");
-        if (cudaMemsetAsync(*cn, 0, static_cast<size_t>(bt * items * sizeof(int)), stream) != cudaSuccess)
+        if (cudaMemsetAsync(*cn, 0, static_cast<size_t>(bt * citems * sizeof(int)), stream) != cudaSuccess)
             return fail("klead outer decode", "cudaMemsetAsync(counters)");
         sp = *sl;
         np = *cn;

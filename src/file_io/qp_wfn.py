@@ -1639,13 +1639,13 @@ def _copy_inactive_band_strips(
     axes = tuple(mesh.axis_names)
     p = max(1, int(mesh.devices.size))
     spec = P(None, None, axes, None)
-    with SlabIO(src_path, mode="r", mesh=mesh) as src_io, \
-            SlabIO.open_contig_writer(
-                dst_path,
-                {"wfns/coeffs": ((int(nbands), int(nspinor), int(ngktot), 2), np.float64)},
-                mesh=mesh, mode="a", reuse_matching=True,
-                commit_on_close=False, require_committed=False,
-            ) as dst_w:
+    with SlabIO(src_path, mode="r", mesh=mesh) as src_io, SlabIO.open_contig_writer(
+        dst_path,
+        {"wfns/coeffs": ((int(nbands), int(nspinor), int(ngktot), 2), np.float64)},
+        mesh=mesh, mode="a", reuse_matching=True,
+        commit_on_close=False, require_committed=False,
+    ) as dst_w:
+        use_contig_w = bool(getattr(dst_w, "d2h_done_on_submit", False))
         for b_lo, b_hi in ranges:
             nb_seg = b_hi - b_lo
             col_bytes = max(1, nb_seg * int(nspinor) * 16)
@@ -1668,7 +1668,7 @@ def _copy_inactive_band_strips(
                     offset=(b_lo, 0, g0, 0),
                     valid_shape=(nb_seg, int(nspinor), w, 2),
                     require_finite=True,
-                    async_contig=True,
+                    async_contig=use_contig_w,
                     delete=True,
                 )
 
@@ -1978,6 +1978,7 @@ def write_complete_wfn_h5(output_path: str, wfn, energies_ry: np.ndarray,
             mesh=mesh, mode="a", reuse_matching=True,
             commit_on_close=False, require_committed=False,
         ) as dst:
+            use_contig_w = bool(getattr(dst, "d2h_done_on_submit", False))
             for ik in range(nk):
                 n_g = int(ngk[ik])
                 block = local_coefficients.get(ik)
@@ -1998,7 +1999,7 @@ def write_complete_wfn_h5(output_path: str, wfn, energies_ry: np.ndarray,
                         offset=(0, 0, int(kpt_starts[ik]) + g0, 0),
                         valid_shape=(nbands, nspinor, w, 2),
                         require_finite=True,
-                        async_contig=True,
+                        async_contig=use_contig_w,
                         delete=True,
                     )
         _commit_wfn_staging_file(staging_path, stamps=full_stamps)
@@ -2228,6 +2229,7 @@ def _write_rotated_active_coefficients(
                 commit_on_close=False, require_committed=False,
             )
         )
+        use_contig_w = bool(getattr(dst_w, "d2h_done_on_submit", False))
 
         if use_2d:
             axes = tuple(mesh.axis_names)
@@ -2390,7 +2392,7 @@ def _write_rotated_active_coefficients(
                             offset=(int(band_start), 0, int(kpt_starts[ik]) + g0, 0),
                             valid_shape=(int(nb_active), int(nspinor), w, 2),
                             require_finite=False,
-                            async_contig=True,
+                            async_contig=use_contig_w,
                             delete=True,
                             overlap=True,
                         )
@@ -2559,7 +2561,7 @@ def _write_rotated_active_coefficients(
                         offset=(int(band_start), 0, int(kpt_starts[ik]) + g0, 0),
                         valid_shape=(int(nb_active), int(nspinor), w, 2),
                         require_finite=False,
-                        async_contig=True,
+                        async_contig=use_contig_w,
                         delete=True,
                         overlap=True,
                     )

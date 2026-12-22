@@ -24,6 +24,7 @@ from ._slab_io_ffi import (
     _publish_metadata,
     _replace_inode_for_write,
     _shard_divisors,
+    _snapshot_deferred_attrs,
 )
 from .commit_state import open_h5_settled
 from .hdf5_owner import STACK_H5PY
@@ -183,10 +184,11 @@ class _SerialBackend(_DatasetGeometry):
         create_group: bool = False,
     ) -> None:
         """Queue HDF5 attributes on ``name`` (auto-creating a group when requested)."""
+        snapped = _snapshot_deferred_attrs(attrs)
         if create_group:
-            self._deferred_ds_attrs.append((str(name), dict(attrs), True))
+            self._deferred_ds_attrs.append((str(name), snapped, True))
         else:
-            self._deferred_ds_attrs.append((str(name), dict(attrs)))
+            self._deferred_ds_attrs.append((str(name), snapped))
 
     def _dataset_geom(self, name: str) -> tuple[tuple[int, ...], "np.dtype"]:
         got = self._ds_geom.get(str(name))
@@ -252,7 +254,7 @@ class _SerialBackend(_DatasetGeometry):
                                         dtype=want_dtype)
         self._remember_geom(name, want_shape, want_dtype)
         if attrs:
-            self._deferred_ds_attrs.append((name, dict(attrs)))
+            self._deferred_ds_attrs.append((name, _snapshot_deferred_attrs(attrs)))
 
     def write_slab(
         self,
@@ -451,7 +453,7 @@ class _SerialBackend(_DatasetGeometry):
 
         return jax.make_array_from_callback(out_shape, out_sharding, _block)
 
-    def close(self, *, publish_metadata: bool = True) -> None:
+    def close(self, *, publish_metadata: bool = True, commit: bool = True) -> None:
         """Close the h5py handle, release ownership claim, and publish deferred metadata."""
         if self._closed:
             return
@@ -474,5 +476,5 @@ class _SerialBackend(_DatasetGeometry):
         error = getattr(self, '_context_error', None) or getattr(self, '_write_error', None)
         if error is not None:
             raise error
-        if publish_metadata:
-            _publish_metadata(self.path, attrs, ds_attrs)
+        if publish_metadata and (commit or attrs or ds_attrs):
+            _publish_metadata(self.path, attrs, ds_attrs, commit=commit)

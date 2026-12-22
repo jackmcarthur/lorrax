@@ -159,8 +159,10 @@ _ROCM_OUTER_TARGETS = {"kconv_klead_outer": KDFT_KCONV_KLEAD_OUTER_TARGET,
 KDFT_OUTER_AXIS_MAX = 40
 KDFT_OUTER_ACC_MAX = 32
 KDFT_OUTER_THREADS = 512
-KDFT_OUTER_MFMA_TILE_MAX = 10
-KDFT_OUTER_MAX_CBLOCKS = 2
+KDFT_OUTER_THREADS_1024 = 1024
+KDFT_OUTER_MFMA_TILE_MAX = 8
+KDFT_OUTER_MFMA_TILE_MAX_1024 = 4
+KDFT_OUTER_MAX_CBLOCKS = 8
 KDFT_OUTER_BOX_COLS = 64
 
 KDFT_KCONV_PLANE_TARGET = "lorrax_kdft_kconv_plane"
@@ -1244,9 +1246,11 @@ def kdft_outer_decode_refusal(
     """Why the ROCM outer-decode kernel cannot serve ``(kgrid, n_c)`` ("" when it can).
 
     Exact mirror of ``kconv_outer_rocm_ffi.cc::build``: enabled by default on ROCm for
-    every grid/``n_c`` supported by half-LDS scalar decode (``n_c <= 8``), CDNA2+ MFMA
-    decode (``kw <= 10`` and ``cblk <= 2``), or YB-reusing scalar decode (``cand * yb <= 32``
-    at 512/1024 threads).  Set ``LORRAX_KDFT_OUTER=0`` or ``off`` to disable explicitly.
+    every grid/``n_c`` supported by half-LDS scalar decode (``n_c < 8``), CDNA2+ MFMA
+    decode (``kw <= 4`` at 1024 threads on full-LDS ``max_axis <= 6`` or ``kw <= 8`` at
+    512 threads, with ``cblk <= 8``), or coalesced ``(k, c, yi)`` scalar decode
+    (``ceil(nk * nc * yb / threads) <= 32`` at 512/1024 threads).  Set
+    ``LORRAX_KDFT_OUTER=0`` or ``off`` to disable explicitly.
     """
     why = kdft_outer_refusal(kgrid, lds)
     if why:
@@ -1258,28 +1262,36 @@ def kdft_outer_decode_refusal(
         return f"GATE kdft-kconv-outer-decode-tile: got n_c={nc}; want >= 1"
     _, _, rs = _kdft_outer_bank_rs(kg)
     col = 16 * rs
-    if nc <= 8 and 32 * col <= lds // 2:
+    if nc < 8 and 32 * col <= lds // 2:
         return ""
     if mfma:
-        nw = KDFT_OUTER_THREADS // 64
-        kw = -(-nk // nw)
-        mb16 = -(-nc // 16)
-        if kw <= KDFT_OUTER_MFMA_TILE_MAX:
-            cand_mb = min(mb16, max(1, KDFT_OUTER_MFMA_TILE_MAX // kw))
-            cand_cblk = -(-mb16 // cand_mb)
-            if cand_cblk <= KDFT_OUTER_MAX_CBLOCKS:
-                mxb, myb = kdft_outer_tile(kg, lds, use_mfma=True)
-                if mxb >= 4 and myb >= 4:
+        mxb, myb = kdft_outer_tile(kg, lds, use_mfma=True)
+        if mxb >= 4 and myb >= 4:
+            mb16 = -(-nc // 16)
+            bpc = max(1, lds // (mxb * myb * col))
+            cand_thr = KDFT_OUTER_THREADS
+            tile_max = KDFT_OUTER_MFMA_TILE_MAX
+            if bpc == 1 and max(kg) <= 6:
+                kw16 = -(-nk // (KDFT_OUTER_THREADS_1024 // 64))
+                if kw16 <= KDFT_OUTER_MFMA_TILE_MAX_1024:
+                    cand_thr = KDFT_OUTER_THREADS_1024
+                    tile_max = KDFT_OUTER_MFMA_TILE_MAX_1024
+            nw = cand_thr // 64
+            kw = -(-nk // nw)
+            if kw <= tile_max:
+                cand_mb = min(mb16, max(1, tile_max // kw))
+                cand_cblk = -(-mb16 // cand_mb)
+                if cand_cblk <= KDFT_OUTER_MAX_CBLOCKS:
                     return ""
     _, yb = kdft_outer_tile(kg, lds, use_mfma=False)
-    kc = nk * nc
+    kcy = nk * nc * yb
     threads = KDFT_OUTER_THREADS
-    cand = -(-kc // threads)
-    if cand * yb > KDFT_OUTER_ACC_MAX:
+    cand = -(-kcy // threads)
+    if cand > KDFT_OUTER_ACC_MAX:
         threads = 2 * KDFT_OUTER_THREADS
-        cand = -(-kc // threads)
-    if cand * yb > KDFT_OUTER_ACC_MAX:
-        return (f"GATE kdft-kconv-outer-decode-tile: got k-grid {kg} n_c={nc}, {cand * yb} decode accumulators "
+        cand = -(-kcy // threads)
+    if cand > KDFT_OUTER_ACC_MAX:
+        return (f"GATE kdft-kconv-outer-decode-tile: got k-grid {kg} n_c={nc}, {cand} decode accumulators "
                 f"per thread at {threads} threads; want <= {KDFT_OUTER_ACC_MAX}")
     return ""
 
@@ -2539,15 +2551,11 @@ def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
         pass
 
 
-def _rocm_cfunc(lib, base_name: str, argtypes: tuple):
-    """Resolve an optional ROCm C prebuild symbol (stripped or ``_rocm``-suffixed) with ctypes ABI."""
-    import ctypes
+def _rocm_cfunc(lib, base_name: str, _argtypes: tuple = ()):
+    """Resolve an optional ROCm C prebuild symbol (ABI declared once in ``ffi_loader``)."""
     fn = getattr(lib, base_name, None)
     if fn is None:
         fn = getattr(lib, f"{base_name}_rocm", None)
-    if fn is not None and isinstance(fn, ctypes._CFuncPtr) and fn.argtypes is None:
-        fn.argtypes = list(argtypes)
-        fn.restype = ctypes.c_int
     return fn
 
 
@@ -4961,6 +4969,16 @@ def make_local_kconv_klead_outer(mesh: Mesh, kgrid, *, norm: str | None = "ortho
     return _xla
 
 
+def _cuda_outer_decode_reg_mode(kg: tuple[int, int, int]) -> int:
+    """Mirror ``kconv_outer_cuda_ffi.cc::select_reg_mode``."""
+    nk = kg[0] * kg[1] * kg[2]
+    if nk <= 8:
+        return 1
+    if nk <= 64 and all(1 <= d <= 8 and (d & (d - 1)) == 0 for d in kg):
+        return 2
+    return 0
+
+
 def klead_outer_decode_refusal(mesh: Mesh, kgrid, n_c: int, optin: int | None = None) -> str | None:
     """``None`` when :func:`make_local_kconv_klead_outer_decode` serves this mesh, grid and ``n_c``."""
     why = klead_outer_refusal(mesh, kgrid, optin)
@@ -4978,13 +4996,18 @@ def klead_outer_decode_refusal(mesh: Mesh, kgrid, n_c: int, optin: int | None = 
         return f"no {KCONV_KLEAD_OUTER_DECODE_TARGET} handler ({why})"
     kg = _check_kgrid(kgrid, "mathdx")
     nk = kg[0] * kg[1] * kg[2]
+    nc = int(n_c)
+    if nc < 1:
+        return f"the decode band count n_c={nc} must be >= 1"
     have = _optin_smem_bytes() if optin is None else int(optin)
-    need = 2 * 64 * 16 * ((kg[0] * kg[1] * (kg[2] | 1)) | 1)
+    reg_mode = _cuda_outer_decode_reg_mode(kg)
+    rs = (nk | 1) if reg_mode > 0 else ((kg[0] * kg[1] * (kg[2] | 1)) | 1)
+    need = 2 * 64 * 16 * rs
     if have is None or need + 128 > have:
         return f"the two banks need {need} B (+ 128 B block state); the device has {have} B of opt-in shared memory"
-    blocks = -(-nk // 16) * -(-int(n_c) // 8)
-    if blocks > 8:
-        return f"the decode accumulator needs {blocks} m8n8 blocks per lane (nk {nk}, n_c {n_c}); the limit is 8"
+    kw = -(-nk // 16)
+    if kw > 8:
+        return f"the decode accumulator needs kw={kw} k-blocks per lane (nk {nk}); the limit is 8"
     return None
 
 

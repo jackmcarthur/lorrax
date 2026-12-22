@@ -2135,6 +2135,7 @@ class RankLocalScratchFile(CollectiveIOGuard):
             try:
                 self._validate_and_check_space(self._total_bytes)
                 os.makedirs(self._scratch_dir, exist_ok=True)
+                existed_before = os.path.lexists(self.path)
                 if self._total_bytes > 0:
                     try:
                         sc, ss = rank_local_stripe_policy()
@@ -2151,14 +2152,22 @@ class RankLocalScratchFile(CollectiveIOGuard):
                         pass
                 flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
                 direct_ok = False
-                if self._want_direct and hasattr(os, "O_DIRECT"):
-                    try:
-                        fd, direct_ok = os.open(self.path, flags | os.O_DIRECT, 0o600), True
-                    except OSError:
-                        record_io_health("o_direct_open_fallbacks")
+                try:
+                    if self._want_direct and hasattr(os, "O_DIRECT"):
+                        try:
+                            fd, direct_ok = os.open(self.path, flags | os.O_DIRECT, 0o600), True
+                        except OSError:
+                            record_io_health("o_direct_open_fallbacks")
+                            fd = os.open(self.path, flags, 0o600)
+                    else:
                         fd = os.open(self.path, flags, 0o600)
-                else:
-                    fd = os.open(self.path, flags, 0o600)
+                except BaseException:
+                    if not existed_before and os.path.lexists(self.path):
+                        try:
+                            os.unlink(self.path)
+                        except OSError:
+                            pass
+                    raise
                 unlinked = False
                 try:
                     reserved = self._reserve_or_truncate(fd, self._total_bytes)

@@ -1991,8 +1991,10 @@ def main(argv: list[str] | None = None) -> int:
         payload = {"meta": meta, "hardware_peaks": HARDWARE_PEAKS, "benchmarks": [r.to_dict() for r in records]}
         print(md, flush=True)
         if args.out_json:
+            Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out_json).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         if args.out_md:
+            Path(args.out_md).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out_md).write_text(md + "\n", encoding="utf-8")
         return 0
 

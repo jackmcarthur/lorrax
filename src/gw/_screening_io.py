@@ -415,8 +415,11 @@ def _resolve_direct_w0_spec(
         or float(host_plan.budget_bytes) <= 0.0
         or (float(host_plan.dyson_t2_bytes) + m_bytes) <= float(host_plan.budget_bytes)
     )
+    from file_io.slab_io import SlabIO
+
     has_host_stage_room = True if host_avail_bytes is None else (float(host_avail_bytes) >= 1.5 * m_can_bytes)
-    can_posix_geom = (n_can % ranks_i == 0) and ((n_can // ranks_i) >= 1)
+    can_posix_fs = SlabIO.direct_posix_contig_write_allowed(direct_w0_path, mesh=mesh_xy)
+    can_posix_geom = (n_can % ranks_i == 0) and ((n_can // ranks_i) >= 1) and can_posix_fs
     if _force_posix_io is False:
         use_posix_pwrite = False
     elif _force_posix_io is True:

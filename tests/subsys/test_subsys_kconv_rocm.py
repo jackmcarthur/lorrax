@@ -615,7 +615,6 @@ struct int2 { int x, y; }; struct int4 { int x, y, z, w; };
 inline void __syncthreads() {}
 inline int __syncthreads_and(int p) { return p; }
 inline double __shfl(double v, int, int) { return v; }
-inline double __shfl(double v, int, int) { return v; }
 inline float __shfl(float v, int, int) { return v; }
 inline void sincospi(double a, double* s, double* c) { *s = std::sin(3.14159265358979323846 * a); *c = std::cos(3.14159265358979323846 * a); }
 inline void sincospif(float a, float* s, float* c) { *s = std::sin(3.14159265f * a); *c = std::cos(3.14159265f * a); }
@@ -1023,7 +1022,7 @@ def test_kconv_abi_header_pure_pod_and_zero_exports():
                       "static_assert(sizeof(ParentTables) == 96);\n"
                       "static_assert(sizeof(ChiArgs) == 208);\n"
                       "static_assert(sizeof(OuterGeo) == 88);\n"
-                      "static_assert(sizeof(DecodeGeo) == 160);\n")
+                      "static_assert(sizeof(DecodeGeo) == 176);\n")
         subprocess.run(["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-c", str(cc), "-o", str(obj)], check=True)
         nm_out = subprocess.check_output(["nm", "-g", "--defined-only", str(obj)], text=True).strip()
@@ -1147,8 +1146,10 @@ def test_kconv_outer_roofline_invariants():
     assert "lrx_kbox::WarpFft3D" in src
     assert "--generate-line-info" not in src
     assert "const double2* const pb_k0 =" in src
-    # BT_REG=2 unlocked for 8x8x1 MB=1 (kw*mb == 4 <= 4).
-    assert "max_axis == 8 && kw * mb > 4" in src
+    # BT_REG=2 unlocked for 8x8x1 MB=1 staged (kw*mb_chunk == 4 <= 4) + in-kernel c_blk chunking.
+    assert "max_axis == 8 && (kw * mb_chunk > 4 || vstage == 0)" in src
+    assert "LRX_CCHUNK" in src
+    assert "kconv-outer-dec-v2" in src
     # 3-level vstage with dual V slots for na == 1 and smem_1v for na >= 2.
     assert "LRX_VSTAGE >= 2" in src
     assert "const int launch_smem = (na == 1) ? k->smem : k->smem_1v;" in src
@@ -1179,23 +1180,33 @@ def test_kconv_outer_roofline_invariants():
         ("kbox_stage.cuh", kbox_src),
         ("kconv_abi.h", abi_src),
     ]
-    for nx, ny, nz, kk, vreal, vstage in [
-        (4, 4, 4, 4, 1, 1),
-        (4, 4, 4, 8, 1, 1),
-        (4, 4, 4, 4, 0, 0),
-        (4, 4, 4, 8, 0, 0),
-        (8, 8, 1, 8, 1, 1),
+    for nx, ny, nz, kk, mb_chunk, cchunk, vreal, vstage, bt_reg in [
+        (4, 4, 4, 4, 1, 0, 1, 1, 2),
+        (4, 4, 4, 8, 1, 0, 1, 1, 2),
+        (4, 4, 4, 4, 1, 0, 0, 0, 2),
+        (4, 4, 4, 8, 1, 0, 0, 0, 2),
+        (8, 8, 1, 8, 1, 0, 1, 1, 2),
+        # In-kernel c_blk chunking (4x4x4 nc=24/32/48 -> mb_chunk=2, cchunk=1; 8x8x1 nc=24/32 -> mb_chunk=1, cchunk=1).
+        (4, 4, 4, 4, 2, 1, 1, 1, 1),
+        (4, 4, 4, 8, 2, 1, 1, 1, 1),
+        (4, 4, 4, 8, 2, 1, 0, 0, 1),
+        (8, 8, 1, 8, 1, 1, 1, 1, 2),
+        (8, 8, 1, 8, 1, 1, 0, 0, 1),
+        (8, 8, 1, 8, 1, 1, 0, 1, 2),
     ]:
         opts = [
             "--std=c++17", "--device-as-default-execution-space",
             "--gpu-architecture=compute_80", "-DLRX_SM=800",
             f"-DLRX_NX={nx}", f"-DLRX_NY={ny}", f"-DLRX_NZ={nz}",
             f"-DLRX_K={kk}", "-DLRX_THREADS=512", "-DLRX_MINB=1",
-            "-DLRX_MB=1", "-DLRX_CONJ=1", "-DLRX_FMA=0",
+            f"-DLRX_MB={mb_chunk}", f"-DLRX_CCHUNK={cchunk}", "-DLRX_CONJ=1", "-DLRX_FMA=0",
             f"-DLRX_VSTAGE={vstage}", f"-DLRX_VREAL={vreal}",
-            "-DLRX_REGMODE=2", "-DLRX_BTREG=2",
+            "-DLRX_REGMODE=2", f"-DLRX_BTREG={bt_reg}",
         ]
-        ptx = _nvrtc_compile_to_ptx(dec_src, f"kconv_outer_dec_{nx}x{ny}x{nz}_K{kk}_vr{vreal}.cu", opts, headers)
+        ptx = _nvrtc_compile_to_ptx(
+            dec_src, f"kconv_outer_dec_{nx}x{ny}x{nz}_K{kk}_mb{mb_chunk}_cc{cchunk}_vr{vreal}.cu",
+            opts, headers,
+        )
         if ptx is not None:
             _ptxas_sm80_assert_zero_spills(ptx, expected_entries=1)
 

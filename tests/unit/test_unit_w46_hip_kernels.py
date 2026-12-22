@@ -56,7 +56,7 @@ def test_w46_mode7_wparent_zero_lds_and_bank_xor() -> None:
     assert re.search(r"__launch_bounds__\(LRX_NT,\s*LRX_MINB\)\s+lrx_kbox_m7_wparent\(", kh) is not None
     assert '"-DLRX_BANK_XOR="' in cc
     assert '"-DLRX_MINB="' in cc
-    assert 'prog.extra_key = "kbox-unfold-v2"' in cc
+    assert 'prog.extra_key = "kbox-unfold-v3"' in cc
 
 
 # ---------------------------------------------------------------------------
@@ -110,7 +110,7 @@ def test_w46_mode6_plane_2bank_budget_and_source() -> None:
 def test_w46_kconv_outer_load_t_zero_shfl_and_fused_x() -> None:
     kh = _read("kdft/kconv_outer_kernel.h")
     cc = _read("kdft/kconv_outer_rocm_ffi.cc")
-    assert 'prog.extra_key = "kconv-outer-v4"' in cc
+    assert 'prog.extra_key = "kconv-outer-v5"' in cc
 
     # Extract load_t body and verify zero __shfl calls inside load_t (replaced by 2x2 L1 broadcast)
     m = re.search(r"void load_t\b.*?^\}", kh, flags=re.S | re.M)
@@ -170,7 +170,7 @@ def test_w46_kconv_outer_mfma_nc8_and_5x5x1_full_occupancy() -> None:
 def test_w46_mode11_m11q_fused_split_and_bank_xor_single() -> None:
     kh = _read("kdft/kbox_rspace_kernel.h")
     cc = _read("kdft/kbox_rspace_ffi.cc")
-    assert 'prog.extra_key = "kbox-rspace-v2"' in cc
+    assert 'prog.extra_key = "kbox-rspace-v3"' in cc
 
     # Split m11q fused to 3 passes: lrx_kbox_m11_qfft removed completely
     assert "lrx_kbox_m11_qfft" not in kh
@@ -270,7 +270,7 @@ def test_w46_lg_project_minb2_pingpong_and_empty_launch_guard() -> None:
     assert "const bool run_copy_trim = can_presum && !skip_copy_trim;" in cc
     assert "if (can_presum) {" in cc
     assert "if (run_copy_trim) {" in cc
-    assert 'prog.extra_key = "lg-project-v2"' in cc
+    assert 'prog.extra_key = "lg-project-v3"' in cc
 
 
 def test_w46_rtc_build_jittered_exponential_backoff() -> None:

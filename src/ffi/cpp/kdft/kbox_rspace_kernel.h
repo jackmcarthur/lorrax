@@ -32,6 +32,14 @@ struct alignas(16) lrx_c2 { double x, y; };
 #ifndef LRX_MINB
 #define LRX_MINB 1
 #endif
+#ifndef LRX_MINW
+#define LRX_MINW 1
+#endif
+#if LRX_KBOX_DIRECT_DFT
+constexpr bool kPlaneTileMajor = false;
+#else
+constexpr bool kPlaneTileMajor = true;
+#endif
 #ifndef LRX_QMINB
 #define LRX_QMINB 1
 #endif
@@ -373,7 +381,7 @@ lrx_kbox_m9(const lrx_c2* __restrict__ gp, const lrx_c2* __restrict__ gt, lrx_c2
 }
 #else
 #if LRX_ARM == 1
-extern "C" __global__ void __launch_bounds__(LRX_NT)
+extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINW)
 lrx_kbox_m9_plane(const lrx_c2* __restrict__ gp, const lrx_c2* __restrict__ gt, lrx_c2* __restrict__ y,
                   UnfoldTab t, double scale, const int* __restrict__ live) {
     (void)scale;
@@ -384,7 +392,7 @@ lrx_kbox_m9_plane(const lrx_c2* __restrict__ gp, const lrx_c2* __restrict__ gt, 
         sm, ncols, WedgeLoad{gp, gt, &t, my}, WedgeStore{y, &t, my, 1.0}, lrx_kbox::Live::rows(live, my * SS, 0, false));
 }
 #else
-extern "C" __global__ void __launch_bounds__(LRX_NT)
+extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINW)
 lrx_kbox_m9_plane(const lrx_c2* __restrict__ gp, const lrx_c2* __restrict__ gt, lrx_c2* __restrict__ y,
                   UnfoldTab t, double scale, const int* __restrict__ live) {
     (void)scale;
@@ -451,9 +459,10 @@ struct ChiLoad {
     const UnfoldTab* t;
     template <class View>
     __device__ void direct(const View& view, int k0, int k1, long long col0, int width, long long ncols) const {
+#if LRX_ARM == 0
         if constexpr (TRC % GRP == 0) {
-            // Merge op=0 (Gv) and op=1 (Gc) per thread: halves unfold table loads (row, trs,
-            // lsrc, rsrc, mph, nph, spin), drops dead spin_r load, and skips dead vm==0 pairs.
+            // Merge op=0 (Gv) and op=1 (Gc) per thread on single arm: halves unfold table loads,
+            // drops dead spin_r load, and skips dead vm==0 pairs (with hoisted trs/row loads).
             const lrx_c2* __restrict__ mph = reinterpret_cast<const lrx_c2*>(t->mph);
             const lrx_c2* __restrict__ nph = reinterpret_cast<const lrx_c2*>(t->nph);
             const lrx_c2* __restrict__ spin = reinterpret_cast<const lrx_c2*>(t->spin);
@@ -469,6 +478,8 @@ struct ChiLoad {
                 }
                 const long long pr = a->p0 + c0 / GRP;
                 const long long xx = pr / a->my, yy = pr - xx * a->my;
+                const int trs_k = t->trs[k];
+                const int row_k = t->row[k];
                 int ls[NS], rs[NS];
                 lrx_kbox::load_ns<NS>(t->lsrc + static_cast<long long>(k) * t->ml + xx * NS, ls);
                 lrx_kbox::load_ns<NS>(t->rsrc + static_cast<long long>(k) * t->nl + yy * NS, rs);
@@ -483,10 +494,10 @@ struct ChiLoad {
                     for (int e = 0; e < GRP; ++e) view(k, jp * GRP + e) = lrx_c2{0.0, 0.0};
                     continue;
                 }
-                const bool anti = t->trs[k] != 0;
+                const bool anti = trs_k != 0;
                 const bool conj_row = anti && t->conj_trs == 1;
                 const bool conj_src = anti && t->conj_trs == 2;
-                const long long roff = static_cast<long long>(t->row[k]) * t->ml * t->nl;
+                const long long roff = static_cast<long long>(row_k) * t->ml * t->nl;
                 lrx_c2 mp_v[NS], nph_v[NS], uu[NS][NS];
                 const long long lbase = static_cast<long long>(k) * t->ml + xx * NS;
                 const long long rbase = static_cast<long long>(k) * t->nl + yy * NS;
@@ -566,6 +577,95 @@ struct ChiLoad {
                 }
             }
         }
+#else
+        // Split arm (LRX_ARM >= 1): unmerge op=0 (Gv/Gvt) and op=1 (Gc/Gct) onto adjacent lanes
+        // (groups = width / SS) to double active gather threads (432 -> 864 on 1024-thread 12^3),
+        // halve wave64 k-divergence (22 -> 11), cut serial gather latency chain 4 -> 2, and hoist
+        // trs[k]/row[k] loads above the vm==0 skip to overlap with lsrc/rsrc fetches.
+        const lrx_c2* __restrict__ mph = reinterpret_cast<const lrx_c2*>(t->mph);
+        const lrx_c2* __restrict__ nph = reinterpret_cast<const lrx_c2*>(t->nph);
+        const lrx_c2* __restrict__ spin = reinterpret_cast<const lrx_c2*>(t->spin);
+        const long long ml_nl = t->ml * t->nl;
+        const int groups = width / SS;
+        constexpr bool kEvenGrp = (TRC % GRP == 0);
+        const long long col0_grp = col0 / GRP;
+#pragma unroll 1
+        for (int i = threadIdx.x; i < (k1 - k0) * groups; i += blockDim.x) {
+            const int k = k0 + i / groups, g = i % groups;
+            const long long c0 = col0 + static_cast<long long>(g) * SS;
+            if (c0 >= ncols) {
+#pragma unroll
+                for (int e = 0; e < SS; ++e) view(k, g * SS + e) = lrx_c2{0.0, 0.0};
+                continue;
+            }
+            const long long pr = kEvenGrp ? (a->p0 + col0_grp + (g >> 1)) : (a->p0 + c0 / GRP);
+            const int op = kEvenGrp ? (g & 1) : static_cast<int>((c0 % GRP) / SS);
+            const long long xx = pr / a->my, yy = pr - xx * a->my;
+            const int trs_k = t->trs[k];
+            const int row_k = t->row[k];
+            int ls[NS], rs[NS];
+            lrx_kbox::load_ns<NS>(t->lsrc + static_cast<long long>(k) * t->ml + xx * NS, ls);
+            lrx_kbox::load_ns<NS>(t->rsrc + static_cast<long long>(k) * t->nl + yy * NS, rs);
+            unsigned vm = 0u;
+#pragma unroll
+            for (int c = 0; c < NS; ++c)
+#pragma unroll
+                for (int d = 0; d < NS; ++d)
+                    if (ls[c] >= 0 && rs[d] >= 0) vm |= 1u << (c * NS + d);
+            if (vm == 0u) {
+#pragma unroll
+                for (int e = 0; e < SS; ++e) view(k, g * SS + e) = lrx_c2{0.0, 0.0};
+                continue;
+            }
+            const bool anti = trs_k != 0;
+            const bool conj_row = anti && t->conj_trs == 1;
+            const bool conj_src = anti && t->conj_trs == 2;
+            const long long roff = static_cast<long long>(row_k) * ml_nl;
+            const lrx_c2* base = op ? ((anti && t->conj_trs == 0) ? a->gct : a->gc)
+                                    : ((anti && t->conj_trs == 0) ? a->gvt : a->gv);
+            const lrx_c2* src = base + roff;
+            lrx_c2 mp_v[NS], nph_v[NS], uu[NS][NS];
+            const long long lbase = static_cast<long long>(k) * t->ml + xx * NS;
+            const long long rbase = static_cast<long long>(k) * t->nl + yy * NS;
+#pragma unroll
+            for (int c = 0; c < NS; ++c) mp_v[c] = mph[lbase + c];
+#pragma unroll
+            for (int d = 0; d < NS; ++d) nph_v[d] = nph[rbase + d];
+#pragma unroll
+            for (int aa = 0; aa < NS; ++aa)
+#pragma unroll
+                for (int bb = 0; bb < NS; ++bb)
+                    uu[aa][bb] = spin[(static_cast<long long>(k) * NS + aa) * NS + bb];
+            lrx_c2 gmat[NS][NS], out[NS][NS];
+#pragma unroll
+            for (int c = 0; c < NS; ++c) {
+#pragma unroll
+                for (int d = 0; d < NS; ++d) {
+                    lrx_c2 v{0.0, 0.0};
+                    if (vm & (1u << (c * NS + d))) {
+                        lrx_c2 sv = src[static_cast<long long>(ls[c]) * t->nl + rs[d]];
+                        if (conj_src) sv.y = -sv.y;
+                        v = lrx_mulf(lrx_mulf(mp_v[c], sv), nph_v[d]);
+                        if (conj_row) v.y = -v.y;
+                    }
+                    gmat[c][d] = v;
+                }
+            }
+            lrx_spin_apply_same<NS>(uu, gmat, out);
+#if LRX_VTX
+            const double sg = (op && a->sgn_c) ? a->sgn_c[k] : 1.0;
+#endif
+#pragma unroll
+            for (int r = 0; r < NS; ++r)
+#pragma unroll
+                for (int b = 0; b < NS; ++b) {
+#if LRX_VTX
+                    out[r][b].x *= sg; out[r][b].y *= sg;
+#endif
+                    view(k, g * SS + r * NS + b) = out[r][b];
+                }
+        }
+#endif
     }
 };
 
@@ -885,6 +985,8 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const ChiArgs&
             for (int e = 0; e < GRP; ++e) bank[lrx_rbank_idx(row0 + e, k)] = lrx_c2{0.0, 0.0};
             continue;
         }
+        const int trs_k = t.trs[k];
+        const int row_k = t.row[k];
         int ls[NS], rs[NS];
         lrx_kbox::load_ns<NS>(t.lsrc + static_cast<long long>(k) * t.ml + static_cast<long long>(p.xx) * NS, ls);
         lrx_kbox::load_ns<NS>(t.rsrc + static_cast<long long>(k) * t.nl + static_cast<long long>(p.yy) * NS, rs);
@@ -899,10 +1001,10 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const ChiArgs&
             for (int e = 0; e < GRP; ++e) bank[lrx_rbank_idx(row0 + e, k)] = lrx_c2{0.0, 0.0};
             continue;
         }
-        const bool anti = t.trs[k] != 0;
+        const bool anti = trs_k != 0;
         const bool conj_row = anti && t.conj_trs == 1;
         const bool conj_src = anti && t.conj_trs == 2;
-        const long long roff = static_cast<long long>(t.row[k]) * ml_nl;
+        const long long roff = static_cast<long long>(row_k) * ml_nl;
         lrx_c2 mp_v[NS], nph_v[NS];
         const long long lbase = static_cast<long long>(k) * t.ml + static_cast<long long>(p.xx) * NS;
         const long long rbase = static_cast<long long>(k) * t.nl + static_cast<long long>(p.yy) * NS;
@@ -1316,16 +1418,16 @@ struct ChiWarpMid {
     }
 };
 
-extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kbox_m11_plane(ChiArgs a, UnfoldTab t) {
+extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINW) lrx_kbox_m11_plane(ChiArgs a, UnfoldTab t) {
     extern __shared__ lrx_c2 sm[];
     const long long ncols = a.npairs * GRP;
     using lrx_kbox::fft_direction;
 #if LRX_ARM == 2
-    lrx_kbox::plane_pass<NX * NY, NZ, 1, 0, fft_direction::inverse, TRC, false, true>(
+    lrx_kbox::plane_pass<NX * NY, NZ, 1, 0, fft_direction::inverse, TRC, false, kPlaneTileMajor>(
 #else
-    lrx_kbox::plane_pass<NX, NY, NZ, 0, fft_direction::inverse, TRC, false, true>(
+    lrx_kbox::plane_pass<NX, NY, NZ, 0, fft_direction::inverse, TRC, false, kPlaneTileMajor>(
 #endif
-        sm, ncols, ChiLoad{&a, &t}, lrx_kbox::Plain<lrx_c2>{a.y, ncols},
+        sm, ncols, ChiLoad{&a, &t}, lrx_kbox::Plain<lrx_c2, true>{a.y, ncols},
         lrx_kbox::Live::rows(a.live, a.my * GRP, a.p0 * GRP, false));
 }
 #if LRX_ARM == 2

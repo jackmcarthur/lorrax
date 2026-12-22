@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import os
+import sys
 from typing import Sequence
 
 import jax
@@ -29,6 +30,7 @@ from . import h5_journal as _journal
 from .io_timing import DISABLED, SlabIOTiming, enabled as _timing_enabled, timed
 from ._disk_spill import QDiskSpill, ZDiskSpill
 from ._rank_local_scratch import detach_host_array
+from . import _slab_io_contig as _contig_mod
 from ._slab_io_contig import (
     PrefetchToken,
     SlabContigHandle,
@@ -39,6 +41,7 @@ from ._slab_io_contig import (
     _agree_host_avail_bytes,
     _is_native_byteorder,
     create_contiguous_datasets_early_alloc as _create_contig_early_alloc,
+    direct_posix_contig_write_allowed,
     iter_device_shard_strips,
     probe_contiguous_dataset as _probe_contig_one,
     probe_contiguous_nd_datasets as _probe_contig_nd,
@@ -49,6 +52,8 @@ from ._slab_io_ffi import (
     _assert_shared_directory,
     _normalize_window_tables,
     _publish_metadata,
+    _snapshot_deferred_attrs,
+    _snapshot_deferred_value,
     _validate_disjoint_ascending_windows,
     _with_expected_bytes,
     adaptive_chunk_bytes,
@@ -75,6 +80,7 @@ __all__ = [
     "assert_available",
     "descend_inner_axis_plan",
     "detach_host_array",
+    "direct_posix_contig_write_allowed",
     "iter_device_shard_strips",
     "mesh_divisible_shape",
     "prechecked_ro_open",
@@ -221,10 +227,13 @@ class SlabIO:
         mesh=None,
         expected_bytes: int | None = None,
         group: str = "",
+        skip_commit_check: bool = False,
+        commit_on_close: bool = True,
     ) -> None:
         self.path = str(path) if not isinstance(path, str) else path
         self.mode = mode
         self._group: str = _norm_group(group)
+        self._commit_on_close: bool = bool(commit_on_close)
         self.expected_bytes = (
             None if expected_bytes is None else max(0, int(expected_bytes))
         )
@@ -234,6 +243,7 @@ class SlabIO:
                 "collective over the device mesh the slabs are sharded on.  "
                 "Pass the run's mesh (drivers hold it as `mesh_xy`).")
         self.mesh = mesh
+        self._direct_posix_write_allowed: bool | None = None
         self._timing = (SlabIOTiming(self.path, mode)
                         if _timing_enabled() else DISABLED)
         if mesh_is_emulated(mesh):
@@ -252,12 +262,17 @@ class SlabIO:
                 self.expected_bytes if mode == "w" else None
             ):
                 if backend_cls is _FfiBackend:
+                    init_kw = {"expected_bytes": self.expected_bytes}
+                    if skip_commit_check:
+                        init_kw["skip_commit_check"] = True
                     self._backend = backend_cls(
-                        self.path, mesh=mesh, mode=mode,
-                        expected_bytes=self.expected_bytes,
+                        self.path, mesh=mesh, mode=mode, **init_kw,
                     )
                 else:
-                    self._backend = backend_cls(self.path, mesh=mesh, mode=mode)
+                    init_kw = {"skip_commit_check": True} if skip_commit_check else {}
+                    self._backend = backend_cls(
+                        self.path, mesh=mesh, mode=mode, **init_kw,
+                    )
         except BaseException as exc:
             _journal.fail("open", self.path, exc, stack=self._stack, mode=mode)
             self._timing.finish()
@@ -436,6 +451,12 @@ class SlabIO:
             )
         if self.mode == "r" or self._has_phdf5_prefetch:
             return False
+        if getattr(self, "_direct_posix_write_allowed", None) is None:
+            self._direct_posix_write_allowed = self.direct_posix_contig_write_allowed(
+                self.path, mesh=self.mesh, agree=True
+            )
+        if not self._direct_posix_write_allowed:
+            return False
         target_names = tuple(str(n) for n in target_names)
         if not target_names:
             return False
@@ -568,14 +589,22 @@ class SlabIO:
                     finally:
                         attrs, ds_attrs, slabs = self._backend_snapshot.take_deferred()
                     if not has_err and agreed_err is None and self.mode != "r":
-                        _barrier("slab_io.contig_commit")
-                        _publish_metadata(self.path, attrs, ds_attrs, slabs)
+                        if self._commit_on_close or attrs or ds_attrs or slabs:
+                            _barrier("slab_io.contig_commit")
+                            _publish_metadata(
+                                self.path, attrs, ds_attrs, slabs,
+                                commit=self._commit_on_close,
+                            )
                 elif self._backend_open:
                     self._backend_open = False
                     self._backend._context_error = exc
                     with _journal.op_scope("close", self.path, stack=self._stack,
                                            mode=self.mode, handle=self._handle()):
-                        native = self._backend.close()
+                        native = (
+                            self._backend.close()
+                            if self._commit_on_close
+                            else self._backend.close(commit=False)
+                        )
                 elif self.mode != "r":
                     attrs, ds_attrs, slabs = self._backend_snapshot.take_deferred()
                     # Always agree on 1-rank errors across ranks before barrier/metadata publish.
@@ -585,9 +614,12 @@ class SlabIO:
                         if exc is not None:
                             return
                         raise
-                    if exc is None:
+                    if exc is None and (self._commit_on_close or attrs or ds_attrs or slabs):
                         _barrier("slab_io.contig_commit")
-                        _publish_metadata(self.path, attrs, ds_attrs, slabs)
+                        _publish_metadata(
+                            self.path, attrs, ds_attrs, slabs,
+                            commit=self._commit_on_close,
+                        )
         finally:
             self._timing.finish(native)
 
@@ -636,7 +668,7 @@ class SlabIO:
                 offs = _create_contig_early_alloc(
                     self.path,
                     {qname: (want_shape, want_dtype)},
-                    attrs_by_name={qname: dict(attrs)} if attrs else None,
+                    attrs_by_name={qname: _snapshot_deferred_attrs(attrs)} if attrs else None,
                     mesh=self.mesh,
                     mode="a",
                     reuse_matching=True,
@@ -672,7 +704,9 @@ class SlabIO:
             if self._backend_open:
                 self._backend.write_attr(qname, value)
             else:
-                self._backend_snapshot.deferred_attrs.append((qname, value))
+                self._backend_snapshot.deferred_attrs.append(
+                    (qname, _snapshot_deferred_value(value))
+                )
 
     @timed("attr_stamp_enqueue")
     def stamp_dataset_attrs(
@@ -685,9 +719,10 @@ class SlabIO:
         """Queue HDF5 attributes on ``name`` for the rank-0 metadata commit at ``close()``."""
         qname = self._qual(name)
         auto_group = bool(create_group) or (bool(self._group) and str(name).strip("/") == "")
-        entry = (qname, dict(attrs), True) if auto_group else (qname, dict(attrs))
+        snapped = _snapshot_deferred_attrs(attrs)
+        entry = (qname, snapped, True) if auto_group else (qname, snapped)
         _journal.record("attr_w", self.path, stack=self._stack, ds=qname,
-                        cnt=len(attrs), mode=self.mode,
+                        cnt=len(snapped), mode=self.mode,
                         handle=self._handle())
         if self._backend_open:
             self._backend._deferred_ds_attrs.append(entry)
@@ -698,6 +733,10 @@ class SlabIO:
         """Wait for the single in-flight contig write without raising mid-loop."""
         if self._contig_writer is not None:
             self._contig_writer.flush()
+
+    def flush(self) -> None:
+        """Alias for ``flush_contig`` matching ``_ContigMultiDatasetWriter``."""
+        self.flush_contig()
 
     @timed("write_wait")
     def sync_writes(self) -> None:
@@ -965,6 +1004,20 @@ class SlabIO:
             require_committed=require_committed,
         )
 
+    @staticmethod
+    def direct_posix_contig_write_allowed(
+        path: str | os.PathLike,
+        *,
+        mesh=None,
+        world_size: int | None = None,
+        mounts=None,
+        agree: bool = True,
+    ) -> bool:
+        """Collectively agreed gate: False at ``P >= 256`` on shared Lustre/GPFS/BeeGFS."""
+        return _contig_mod.direct_posix_contig_write_allowed(
+            path, mesh=mesh, world_size=world_size, mounts=mounts, agree=agree,
+        )
+
     @classmethod
     def open_contig_local(
         cls,
@@ -980,8 +1033,15 @@ class SlabIO:
         """Open a rank-local pure-POSIX :class:`SlabContigHandle` for zero-bounce NumPy I/O.
 
         Returns ``None`` when any dataset in ``specs`` is chunked, compressed,
-        filtered, non-native endian, or short so callers fall back to ``SlabIO``.
+        filtered, non-native endian, short, or when direct POSIX writes are
+        disallowed on shared filesystems at ``P >= 256``, so callers fall back
+        to ``SlabIO``.
         """
+        path_s = os.fspath(path)
+        if mode != "r" and not cls.direct_posix_contig_write_allowed(
+            path_s, mesh=mesh, agree=True,
+        ):
+            return None
         g = _norm_group(group)
         qspecs = (
             {_qualify_h5_path(g, str(nm)): sp for nm, sp in specs.items()}
@@ -991,7 +1051,7 @@ class SlabIO:
             cached_infos
             if cached_infos is not None
             else _probe_contig_nd(
-                os.fspath(path),
+                path_s,
                 qspecs,
                 mesh=mesh,
                 require_committed=require_committed,
@@ -1000,7 +1060,7 @@ class SlabIO:
         if infos is None:
             return None
         return SlabContigHandle(
-            os.fspath(path),
+            path_s,
             mode=mode,
             dataset_infos=infos,
             mesh=mesh,
@@ -1024,12 +1084,15 @@ class SlabIO:
         commit_on_close: bool = True,
         require_committed: bool = True,
         group: str = "",
-    ) -> _ContigMultiDatasetWriter:
+    ) -> _ContigMultiDatasetWriter | "SlabIO":
         """Create/reuse early-alloc contiguous dataset(s) and return a standalone async POSIX writer.
 
         Avoids an unnecessary PHDF5 open/suspend cycle when the entire session
         writes exclusively to pre-allocated contiguous datasets (e.g.
         ``DirectW0SlabWriter(slab_io=None)`` or ``DiskPoleStore.open_write()``).
+        When :meth:`direct_posix_contig_write_allowed` is ``False`` (e.g.
+        ``P >= 256`` on shared Lustre/GPFS), every rank transparently takes the
+        collective PHDF5 :class:`SlabIO` fallback path instead.
         """
         path_s = os.fspath(path)
         g = _norm_group(group)
@@ -1037,19 +1100,19 @@ class SlabIO:
             _qualify_h5_path(g, str(nm)): (tuple(int(s) for s in sh), np.dtype(dt))
             for nm, (sh, dt) in specs.items()
         }
+        total_spec_bytes = sum(
+            math.prod(int(s) for s in sh) * int(dt.itemsize)
+            for sh, dt in norm_specs.values()
+        )
+        eff_bytes = max(
+            total_spec_bytes,
+            0 if expected_bytes is None else max(0, int(expected_bytes)),
+        )
         if mode != "r":
             from .paths import DVS_COLLECTIVE_LIMIT, dvs_reason
 
             dvs = dvs_reason(path_s)
             if dvs is not None:
-                total_spec_bytes = sum(
-                    math.prod(int(s) for s in sh) * int(dt.itemsize)
-                    for sh, dt in norm_specs.values()
-                )
-                eff_bytes = max(
-                    total_spec_bytes,
-                    0 if expected_bytes is None else max(0, int(expected_bytes)),
-                )
                 if eff_bytes > DVS_COLLECTIVE_LIMIT:
                     raise RuntimeError(
                         f"GATE collective_write_on_dvs: {path_s!r} is "
@@ -1069,8 +1132,48 @@ class SlabIO:
                     write=lambda: os.makedirs(parent_dir, exist_ok=True),
                 )
                 _assert_shared_directory(path_s)
+            if not cls.direct_posix_contig_write_allowed(path_s, mesh=mesh, agree=True):
+                if mesh_is_emulated(mesh):
+                    os.makedirs(os.path.dirname(path_s) or ".", exist_ok=True)
+                q_attrs_lookup = (
+                    {
+                        _qualify_h5_path(g, str(k)): _snapshot_deferred_attrs(v)
+                        for k, v in attrs_by_name.items()
+                    }
+                    if attrs_by_name is not None else {}
+                )
+                io = cls(
+                    path_s,
+                    mode=mode,
+                    mesh=mesh,
+                    expected_bytes=(
+                        eff_bytes
+                        if (mode == "w" and eff_bytes > 0)
+                        else expected_bytes
+                    ),
+                    group=g,
+                    skip_commit_check=(not require_committed),
+                    commit_on_close=bool(commit_on_close),
+                )
+                try:
+                    for nm, (sh, dt) in specs.items():
+                        ds_attrs = q_attrs_lookup.get(_qualify_h5_path(g, str(nm)))
+                        io.create_dataset(
+                            str(nm),
+                            shape=tuple(int(s) for s in sh),
+                            dtype=np.dtype(dt),
+                            attrs=ds_attrs,
+                            early_alloc=False,
+                        )
+                except BaseException:
+                    io.__exit__(*sys.exc_info())
+                    raise
+                return io
         q_attrs = (
-            {_qualify_h5_path(g, str(nm)): dict(v) for nm, v in attrs_by_name.items()}
+            {
+                _qualify_h5_path(g, str(nm)): _snapshot_deferred_attrs(v)
+                for nm, v in attrs_by_name.items()
+            }
             if attrs_by_name is not None else None
         )
         offsets = _create_contig_early_alloc(

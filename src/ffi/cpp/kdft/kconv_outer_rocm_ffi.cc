@@ -52,9 +52,11 @@ namespace lorrax_ffi::kconv_outer_rocm {
 static constexpr long long kLds = LRX_LEG_BLOCK_LDS;   // the leg's block LDS (common/leg.h; 64 KiB on ROCM)
 static constexpr int kAxisMax = 40;                     // the stage's direct-DFT line (KDFT_KBOX_AXIS_MAX)
 static constexpr int kThreads = 512;                    // primary block size (8 wavefronts = 2 waves/SIMD on gfx90a)
+static constexpr int kThreads1024 = 1024;               // high-occupancy full-LDS block size (16 waves = 4 waves/SIMD)
 static constexpr int kAccMax = 32;                      // scalar decode accumulators per thread (complex)
-static constexpr int kMfmaTileMax = 10;                 // <= 160 AGPRs/lane at 512 threads (<= 256 total regs, 0 spills)
-static constexpr int kMaxCBlocks = 2;                   // max c-chunks in MFMA decode (1 for NC<=16, 2 for NC<=32 at NK=64)
+static constexpr int kMfmaTileMax = 8;                  // <= 128 AGPRs/lane at 512 threads (<= 256 total regs, 0 spills)
+static constexpr int kMfmaTileMaxHighOcc = 4;           // <= 64 AGPRs/lane at 1024 thr or 2 blks/CU (<= 128 total regs)
+static constexpr int kMaxCBlocks = 8;                   // max c-chunks in MFMA decode (up to NC<=128 at NK=64)
 
 static ffi::Error fail(const char* gate, const std::string& why,
                        ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
@@ -148,21 +150,30 @@ struct DecodePlan {
 };
 
 // Joint 2-D (t_groups, ngrp) search over base = n_cblk * nb * nyb items and `pairs` (a, xb) pairs:
-// prefers zero-scratch trial parallelism (t_groups > 1, ngrp == 1) when bt > 1 before splitting
-// pairs across phases (ngrp > 1), while capping scratch at <= min(256 MiB, U, max(32 MiB, U / 4))
-// so small/medium BSE tiles saturate all 110 CUs without starving ngrp.
+// L2-aware co-scheduling across MI250X's 8 MiB L2: ROCm has BT_REG = 1 (zero register reuse across
+// sequential trials), so tb_max > 1 re-reads V/Pc/trial-invariant leg from HBM tb_max times when
+// active_v exceeds L2. Prefer t_groups = bt so all trials of the same yb tile run concurrently on
+// neighboring CUs and share V, Pc, and the trial-invariant leg in L2, before splitting pairs across
+// phases (ngrp > 1) when total blocks under-fill CUs.
 static DecodePlan plan_decode_grid(long long base, long long pairs, long long bt,
-                                   long long slots_resident, long long slot_bytes, long long u_bytes) {
+                                   long long slots_resident, long long slot_bytes, long long u_bytes,
+                                   long long v_unit_bytes = 0, long long nxb = 1,
+                                   long long nb_cblk = 1, long long nyb = 1) {
     DecodePlan best{1, 1};
     double best_cost = 1e30;
     const long long slots = std::max(1LL, slots_resident);
     const long long u_cap = std::max(bt * base * slot_bytes, std::min(256LL << 20, bt * u_bytes));
     const long long max_scratch = std::min(u_cap, std::max(32LL << 20, (bt * u_bytes) / 4));
+    constexpr long long kL2Budget = 6LL << 20;  // effective usable share of MI250X 8 MiB L2
+    const long long eff_nbc = std::max(1LL, nb_cblk);
+    const long long eff_nyb = std::max(1LL, nyb);
+    const long long eff_nxb = std::max(1LL, nxb);
     for (long long t_grp = 1; t_grp <= bt; ++t_grp) {
         const long long tb_max = (bt + t_grp - 1) / t_grp;
         const long long actual_tg = (bt + tb_max - 1) / tb_max;
         if (actual_tg != t_grp) continue;
-        const double trial_factor = 1.0 + 0.08 / static_cast<double>(tb_max);
+        const long long active_yb = std::min(
+            eff_nyb, (slots + eff_nbc * t_grp - 1) / (eff_nbc * t_grp));
         for (long long ngrp = 1; ngrp <= pairs; ++ngrp) {
             const long long per = (pairs + ngrp - 1) / ngrp;
             const long long actual_ng = (pairs + per - 1) / per;
@@ -170,7 +181,17 @@ static DecodePlan plan_decode_grid(long long base, long long pairs, long long bt
             if (ngrp > 1 && bt * base * ngrp * slot_bytes > max_scratch) break;
             const long long total_blocks = base * ngrp * t_grp;
             const long long waves = (total_blocks + slots - 1) / slots;
-            const double flush_pen = (ngrp > 1) ? (3.5 * static_cast<double>(tb_max)) : 0.5;
+            double trial_factor = 1.0;
+            if (tb_max > 1) {
+                const long long x_strip = std::min(eff_nxb, per);
+                const long long active_v = active_yb * x_strip * v_unit_bytes;
+                const double evict = (active_v > kL2Budget)
+                    ? 1.0
+                    : (0.15 * static_cast<double>(active_v) / static_cast<double>(kL2Budget));
+                trial_factor = 1.0 + (0.08 + 0.50 * evict) *
+                               static_cast<double>(tb_max - 1) / static_cast<double>(tb_max);
+            }
+            const double flush_pen = ((ngrp > 1) ? 3.5 : 0.5) * static_cast<double>(tb_max);
             const double cost = static_cast<double>(waves) *
                                 (static_cast<double>(per * tb_max) * trial_factor + flush_pen);
             if (cost < best_cost) {
@@ -223,18 +244,34 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
     // 2 blocks/CU (0 AGPRs, 100% active lanes on 5x5x1 and 4x4x4).
     const bool scalar_half_lds = (nc > 0 && nc < 8) && (32LL * col_bytes <= kLds / 2);
 
+    const int max_axis = std::max({nkx, nky, nkz});
     int use_mfma = 0, mb_chunk = 1, n_cblk = 1, nc_chunk = std::max(nc, 1);
+    int mfma_threads = kThreads;
     if (nc > 0 && !scalar_half_lds && mfma_target(arch)) {
-        constexpr int nw = kThreads / 64;
-        const int kw = (nk + nw - 1) / nw;
-        const int mb16 = (nc + 15) / 16;
-        if (kw <= kMfmaTileMax) {
-            const int cand_mb = std::min(mb16, std::max(1, kMfmaTileMax / kw));
-            const int cand_cblk = (mb16 + cand_mb - 1) / cand_mb;
-            if (cand_cblk <= kMaxCBlocks) {
-                const Tile mt = plan_tile(nkx, nky, nkz, reg_mode, bank_xor, /*use_mfma=*/true);
-                if (mt.xb >= 4 && mt.yb >= 4) {
+        const Tile mt = plan_tile(nkx, nky, nkz, reg_mode, bank_xor, /*use_mfma=*/true);
+        if (mt.xb >= 4 && mt.yb >= 4) {
+            const int mb16 = (nc + 15) / 16;
+            // Full-LDS MFMA grids with max_axis <= 6 (e.g. 4x4x4, 6x6x1, 4x4x3): unlock 1024
+            // threads (NW=16, 4 waves/SIMD = 16 waves/CU) when KW <= 4 (<= 64 AGPRs, <= 128 total
+            // regs -> 0 spills, 2x occupancy, 1-pass load_t and FFT).
+            int cand_thr = kThreads;
+            int tile_max = kMfmaTileMax;
+            if (mt.bpc == 1 && max_axis <= 6) {
+                constexpr int nw16 = kThreads1024 / 64;
+                const int kw16 = (nk + nw16 - 1) / nw16;
+                if (kw16 <= kMfmaTileMaxHighOcc) {
+                    cand_thr = kThreads1024;
+                    tile_max = kMfmaTileMaxHighOcc;
+                }
+            }
+            const int nw = cand_thr / 64;
+            const int kw = (nk + nw - 1) / nw;
+            if (kw <= tile_max) {
+                const int cand_mb = std::min(mb16, std::max(1, tile_max / kw));
+                const int cand_cblk = (mb16 + cand_mb - 1) / cand_mb;
+                if (cand_cblk <= kMaxCBlocks) {
                     use_mfma = 1;
+                    mfma_threads = cand_thr;
                     mb_chunk = cand_mb;
                     n_cblk = cand_cblk;
                     nc_chunk = (n_cblk == 1) ? nc : (mb_chunk * 16);
@@ -262,7 +299,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
         // keeps 512 threads on 4x4x4 (32*16 = 512, 16 waves/CU) and 5x5x1 (64*5 = 320, 1 pass).
         threads = (t.bpc >= 2 && t.xb * t.yb * lines_min <= 256) ? 256 : kThreads;
     } else if (use_mfma) {
-        threads = kThreads;
+        threads = mfma_threads;
     } else if (scalar_half_lds) {
         const long long kcy = static_cast<long long>(nk) * nc * t.yb;
         const int lines_min = nk / std::max({nkx, nky, nkz});
@@ -285,8 +322,22 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
         }
         e_kc = static_cast<int>(cand);
     }
-    const int max_axis = std::max({nkx, nky, nkz});
-    const int minb = (!use_mfma && t.bpc >= 2 && threads <= kThreads && max_axis <= 8) ? 2 : 1;
+    // Occupancy target (blocks/CU):
+    //   * MFMA half-LDS (bpc >= 2, threads <= 512): minb = 2 (16 waves/CU = 4 waves/SIMD, 128 reg cap)
+    //     when AGPRs fit with >= 64 VGPR headroom (<= 64 AGPR for max_axis <= 6, <= 32 AGPR for <= 8).
+    //   * MFMA full-LDS 1024-thr: minb = 1 (already 16 waves/CU = 4 waves/SIMD via LRX_WAVES_PER_EU).
+    //   * U / scalar decode: minb = 2 when half-LDS, threads <= 512, max_axis <= 8, and e_kc <= 12.
+    const int kw_used = use_mfma ? ((nk + (threads / 64) - 1) / (threads / 64)) : 0;
+    int minb = 1;
+    if (use_mfma) {
+        if (t.bpc >= 2 && threads <= kThreads &&
+            ((max_axis <= 6 && kw_used * mb_chunk <= kMfmaTileMaxHighOcc) ||
+             (max_axis <= 8 && kw_used * mb_chunk <= 2))) {
+            minb = 2;
+        }
+    } else if (t.bpc >= 2 && threads <= kThreads && max_axis <= 8 && (nc == 0 || e_kc <= 12)) {
+        minb = 2;
+    }
 
     rtc::Program prog;
     prog.src = kKernelSrc;
@@ -306,7 +357,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
                  "-DLRX_MB_CHUNK=" + std::to_string(mb_chunk),
                  "-DLRX_NC_CHUNK=" + std::to_string(nc_chunk),
                  "-DLRX_E_KC=" + std::to_string(e_kc)};
-    prog.extra_key = "kconv-outer-v4";
+    prog.extra_key = "kconv-outer-v5";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
@@ -328,12 +379,12 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
     }
     if (!img.from_disk)
         std::fprintf(stderr, "[kconv_outer] " LRX_RTC_API " %s %s kgrid=(%d,%d,%d) K=%d%s%s%s%s %s tile=%dx%d "
-                     "reg=%d bx=%d threads=%d lds=%lld B in %.1f ms%s\n",
+                     "reg=%d bx=%d threads=%d minb=%d cblk=%d lds=%lld B in %.1f ms%s\n",
                      img.rebuilt_bad ? "rebuilt (cached image refused)" : "built",
                      nc > 0 ? "decode" : "U", nkx, nky, nkz, K, conj ? " conj" : "",
                      vreal ? " vr" : "", use_mfma ? " mfma" : "",
                      nc > 0 ? (" nc=" + std::to_string(nc)).c_str() : "", arch.c_str(), t.xb, t.yb,
-                     reg_mode, bank_xor, threads, t.smem, img.ms, img.stored ? " (stored)" : "");
+                     reg_mode, bank_xor, threads, minb, n_cblk, t.smem, img.ms, img.stored ? " (stored)" : "");
     Built b;
     b.fn = img.fn;
     b.tile = t;
@@ -475,14 +526,16 @@ static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocato
     const long long n_cblk = b->n_cblk;
     const long long citems = n_cblk * items;
     const long long slot_bytes = nk * b->nc_chunk * b->tile.yb * 16;
-    // MFMA decode runs at 512 threads (~200 regs/lane -> 1 resident block/CU on gfx90a);
-    // scalar half-LDS decode with minb=2 achieves up to min(bpc, 1024/threads) blocks/CU.
+    // Half-LDS MFMA with minb=2 achieves 2 resident blocks/CU (16 waves/CU); full-LDS 1024-thr
+    // MFMA runs 1 block/CU (16 waves/CU); scalar half-LDS decode with minb=2 runs up to 1024/threads.
     const int eff_bpc = b->use_mfma
-        ? 1
+        ? std::min(b->tile.bpc, b->minb)
         : std::min(b->tile.bpc, std::max(1, (b->minb >= 2 ? 1024 : 512) / b->threads));
     const long long resident = static_cast<long long>(lrx::gpu::current_device_multiprocessor_count()) * eff_bpc;
+    const long long v_unit_bytes = static_cast<long long>(b->tile.xb) * b->tile.yb * nk * (vreal ? 8LL : 16LL);
     const DecodePlan dp = plan_decode_grid(
-        citems, pairs, bt, resident, slot_bytes, nk * g.na * g.mx * g.nb * g.my * 16);
+        citems, pairs, bt, resident, slot_bytes, nk * g.na * g.mx * g.nb * g.my * 16,
+        v_unit_bytes, g.nxb, g.nb * n_cblk, g.nyb);
     g.ngrp = dp.ngrp;
     g.t_groups = dp.t_groups;
     g.n_cblk = n_cblk;
@@ -514,7 +567,9 @@ static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocato
     const void* cp = Pc.untyped_data();
     void* ap = A->untyped_data();
     void* args[] = {(void*)&lp, (void*)&rp, (void*)&vp, (void*)&cp, (void*)&ap, (void*)&sp, (void*)&np, (void*)&g};
-    return launch(b, std::min<long long>(g.work, resident), stream, args);
+    const long long grid = (g.ngrp == 1) ? std::min<long long>(g.work, 2147483647LL)
+                                         : std::min<long long>(g.work, resident);
+    return launch(b, grid, stream, args);
 }
 
 }  // namespace lorrax_ffi::kconv_outer_rocm

@@ -41,8 +41,16 @@
 
 #if defined(__CUDA_ARCH__)
 #define LRX_LG_BOUNDS __launch_bounds__(LRX_LG_NT, 4)
+#define LRX_LG_BOUNDS_PT0 __launch_bounds__(LRX_LG_NT, 4)
+#define LRX_LG_BOUNDS_PT1 __launch_bounds__(LRX_LG_NT, 4)
 #else
 #define LRX_LG_BOUNDS __launch_bounds__(LRX_LG_NT, 2)
+#if defined(__AMDGCN__) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC_RTC__)
+#define LRX_LG_BOUNDS_PT0 __launch_bounds__(LRX_LG_NT, 6)
+#else
+#define LRX_LG_BOUNDS_PT0 __launch_bounds__(LRX_LG_NT, 2)
+#endif
+#define LRX_LG_BOUNDS_PT1 __launch_bounds__(LRX_LG_NT, 2)
 #endif
 
 struct alignas(16) lrx_z64 { double re, im; };
@@ -85,6 +93,34 @@ __device__ __forceinline__ lrx_z32 lrx_from_z64(lrx_z64 v, const lrx_z32*) {
 __device__ __forceinline__ void lrx_store_z(lrx_z64* p, long long idx, lrx_z64 v) { p[idx] = v; }
 __device__ __forceinline__ void lrx_store_z(lrx_z32* p, long long idx, lrx_z64 v) {
     p[idx] = lrx_z32{static_cast<float>(v.re), static_cast<float>(v.im)};
+}
+
+#if defined(__AMDGCN__) && defined(__HIP_DEVICE_COMPILE__)
+typedef double lrx_nt_v2f64 __attribute__((ext_vector_type(2), __may_alias__));
+typedef float  lrx_nt_v2f32 __attribute__((ext_vector_type(2), __may_alias__));
+static_assert(sizeof(lrx_nt_v2f64) == sizeof(lrx_z64) && alignof(lrx_nt_v2f64) == alignof(lrx_z64),
+              "lrx_nt_v2f64 must match lrx_z64 size and 16B alignment");
+static_assert(sizeof(lrx_nt_v2f32) == sizeof(lrx_z32) && alignof(lrx_nt_v2f32) == alignof(lrx_z32),
+              "lrx_nt_v2f32 must match lrx_z32 size and 8B alignment");
+#endif
+
+// Non-temporal (SLC) complex stores for write-only w_out/wt_out in lrx_lg_project_impl ONLY
+// (never in lrx_lg_presum_impl, whose sum_out is immediately read by project).
+__device__ __forceinline__ void lrx_store_z_nt(lrx_z64* p, long long idx, lrx_z64 v) {
+#if defined(__AMDGCN__) && defined(__HIP_DEVICE_COMPILE__)
+    const lrx_nt_v2f64 vec = {v.re, v.im};
+    __builtin_nontemporal_store(vec, reinterpret_cast<lrx_nt_v2f64*>(p + idx));
+#else
+    p[idx] = v;
+#endif
+}
+__device__ __forceinline__ void lrx_store_z_nt(lrx_z32* p, long long idx, lrx_z64 v) {
+#if defined(__AMDGCN__) && defined(__HIP_DEVICE_COMPILE__)
+    const lrx_nt_v2f32 vec = {static_cast<float>(v.re), static_cast<float>(v.im)};
+    __builtin_nontemporal_store(vec, reinterpret_cast<lrx_nt_v2f32*>(p + idx));
+#else
+    p[idx] = lrx_z32{static_cast<float>(v.re), static_cast<float>(v.im)};
+#endif
 }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -468,14 +504,14 @@ __device__ __forceinline__ void lrx_lg_run_ops(
             if (i < ml) {
                 const long long dst = static_cast<long long>(i) * nl + j;
                 const lrx_z64 ow{acc_w[r].re * scale, acc_w[r].im * scale};
-                lrx_store_z(o_w, dst, ow);
+                lrx_store_z_nt(o_w, dst, ow);
                 if constexpr (!PRESUM) {
                     if (!skip_wt) {
                         if constexpr (MODE == 0) {
                             const lrx_z64 owt{acc_wt[r].re * scale, acc_wt[r].im * scale};
-                            lrx_store_z(o_wt, dst, owt);
+                            lrx_store_z_nt(o_wt, dst, owt);
                         } else {
-                            lrx_store_z(o_wt, dst, ow);
+                            lrx_store_z_nt(o_wt, dst, ow);
                         }
                     }
                 }
@@ -672,12 +708,12 @@ __device__ __forceinline__ void lrx_lg_project_impl(
             auto emit = [&](bool ok, long long dst, lrx_z64 vp, lrx_z64 vt) {
                 if (!ok) return;
                 if (mode == 3) {
-                    lrx_store_z(o_w, dst, vp);
-                    if (!skip_wt) lrx_store_z(o_wt, dst, vt);
+                    lrx_store_z_nt(o_w, dst, vp);
+                    if (!skip_wt) lrx_store_z_nt(o_wt, dst, vt);
                 } else {
                     const lrx_z64 avg{0.5 * (vp.re + vt.re), 0.5 * (vp.im + vt.im)};
-                    lrx_store_z(o_w, dst, avg);
-                    if (!skip_wt) lrx_store_z(o_wt, dst, avg);
+                    lrx_store_z_nt(o_w, dst, avg);
+                    if (!skip_wt) lrx_store_z_nt(o_wt, dst, avg);
                 }
             };
             emit(ok0, d0, vp0, vt0);
@@ -717,8 +753,8 @@ __device__ __forceinline__ void lrx_lg_project_impl(
 #undef LRX_LG_DISPATCH
 }
 
-#define LRX_LG_ENTRY(NAME, T, PART_T)                                                          \
-    extern "C" __global__ void LRX_LG_BOUNDS NAME(                                             \
+#define LRX_LG_ENTRY(NAME, T, PART_T, BOUNDS)                                                  \
+    extern "C" __global__ void BOUNDS NAME(                                                    \
         const T* __restrict__ plus, const T* __restrict__ partner,                             \
         const int* __restrict__ x_idx_ptr, const int* __restrict__ y_idx_ptr,                  \
         const int* __restrict__ local_x, const int* __restrict__ local_y,                      \
@@ -734,8 +770,8 @@ __device__ __forceinline__ void lrx_lg_project_impl(
             w_out, wt_out, ml, nl, m_global, use_presum);                                      \
     }
 
-#define LRX_LG_PRESUM_ENTRY(NAME, T, PART_T)                                                   \
-    extern "C" __global__ void LRX_LG_BOUNDS NAME(                                             \
+#define LRX_LG_PRESUM_ENTRY(NAME, T, PART_T, BOUNDS)                                           \
+    extern "C" __global__ void BOUNDS NAME(                                                    \
         const T* __restrict__ plus, const T* __restrict__ partner,                             \
         const int* __restrict__ x_idx_ptr, const int* __restrict__ y_idx_ptr,                  \
         const int* __restrict__ parent_mode, T* __restrict__ sum_out,                          \
@@ -745,20 +781,20 @@ __device__ __forceinline__ void lrx_lg_project_impl(
     }
 
 #define LRX_LG_COPY_ENTRY(NAME, T)                                                             \
-    extern "C" __global__ void LRX_LG_BOUNDS NAME(                                             \
+    extern "C" __global__ void LRX_LG_BOUNDS_PT0 NAME(                                         \
         const int* __restrict__ parent_mode, const T* __restrict__ w_out,                      \
         T* __restrict__ wt_out, int ml, int nl) {                                              \
         lrx_lg_copy_trim_impl<T>(parent_mode, w_out, wt_out, ml, nl);                          \
     }
 
-LRX_LG_ENTRY(lrx_lg_project_z_pt0, lrx_z64, false)
-LRX_LG_ENTRY(lrx_lg_project_z_pt1, lrx_z64, true)
-LRX_LG_ENTRY(lrx_lg_project_c_pt0, lrx_z32, false)
-LRX_LG_ENTRY(lrx_lg_project_c_pt1, lrx_z32, true)
-LRX_LG_PRESUM_ENTRY(lrx_lg_presum_z_pt0, lrx_z64, false)
-LRX_LG_PRESUM_ENTRY(lrx_lg_presum_z_pt1, lrx_z64, true)
-LRX_LG_PRESUM_ENTRY(lrx_lg_presum_c_pt0, lrx_z32, false)
-LRX_LG_PRESUM_ENTRY(lrx_lg_presum_c_pt1, lrx_z32, true)
+LRX_LG_ENTRY(lrx_lg_project_z_pt0, lrx_z64, false, LRX_LG_BOUNDS_PT0)
+LRX_LG_ENTRY(lrx_lg_project_z_pt1, lrx_z64, true,  LRX_LG_BOUNDS_PT1)
+LRX_LG_ENTRY(lrx_lg_project_c_pt0, lrx_z32, false, LRX_LG_BOUNDS_PT0)
+LRX_LG_ENTRY(lrx_lg_project_c_pt1, lrx_z32, true,  LRX_LG_BOUNDS_PT1)
+LRX_LG_PRESUM_ENTRY(lrx_lg_presum_z_pt0, lrx_z64, false, LRX_LG_BOUNDS_PT0)
+LRX_LG_PRESUM_ENTRY(lrx_lg_presum_z_pt1, lrx_z64, true,  LRX_LG_BOUNDS_PT1)
+LRX_LG_PRESUM_ENTRY(lrx_lg_presum_c_pt0, lrx_z32, false, LRX_LG_BOUNDS_PT0)
+LRX_LG_PRESUM_ENTRY(lrx_lg_presum_c_pt1, lrx_z32, true,  LRX_LG_BOUNDS_PT1)
 LRX_LG_COPY_ENTRY(lrx_lg_copy_trim_z, lrx_z64)
 LRX_LG_COPY_ENTRY(lrx_lg_copy_trim_c, lrx_z32)
 #undef LRX_LG_COPY_ENTRY

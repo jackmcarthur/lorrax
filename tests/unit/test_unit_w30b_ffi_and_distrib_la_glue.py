@@ -445,11 +445,15 @@ def test_fft_smem_and_lds_slack_guards(monkeypatch):
     monkeypatch.setattr(F, "kconv_backend", lambda *_a, **_k: "mathdx")
     monkeypatch.setattr(ffi_loader, "probe_target", lambda *_a, **_k: (True, "available"))
 
-    need = 2 * 64 * 16 * ((kg[0] * kg[1] * (kg[2] | 1)) | 1)
+    need = 2 * 64 * 16 * ((kg[0] * kg[1] * kg[2]) | 1)
     assert F.klead_outer_decode_refusal(mesh, kg, 4, optin=need + 16) is not None
     assert F.klead_outer_decode_refusal(mesh, kg, 4, optin=need + 127) is not None
     assert "+ 128 B" in F.klead_outer_decode_refusal(mesh, kg, 4, optin=need + 127)
     assert F.klead_outer_decode_refusal(mesh, kg, 4, optin=need + 128) is None
+    kg_smem = (3, 3, 2)
+    need_smem = 2 * 64 * 16 * ((kg_smem[0] * kg_smem[1] * (kg_smem[2] | 1)) | 1)
+    assert F.klead_outer_decode_refusal(mesh, kg_smem, 4, optin=need_smem + 127) is not None
+    assert F.klead_outer_decode_refusal(mesh, kg_smem, 4, optin=need_smem + 128) is None
 
     # kdft_plane_fft_pb / _kdft_plane_fft_lds +32 B LDS slack boundary.
     nb, nc, rows = 8, 8, 6

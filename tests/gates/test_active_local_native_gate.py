@@ -22,6 +22,32 @@ BOUNDS = {
 # the pole axis (K 936 at the deck's cap) and the Green build c128[64,312,312] over bands.
 FE_SHAPES = {"fe_w": (64, 156, 936, 156), "fe_g": (64, 312, 36, 312)}   # Fe window module
 
+# Large & edge-case float64 shapes exercising all 3 DMMA/MFMA tiles (d128, d, d32),
+# 16B cp.async.cg fast paths (including odd-hi 8B zero-fill tail), and scalar alignment/odd fallbacks.
+F64_LARGE_CASES = (
+    # d128 fast path (4*16*16 = 1024 blocks >= 2*SM on A100/H100/B200/MI250X):
+    # full, even partial, odd-hi partial (cp.async.cg src_bytes=8 tail), and empty row.
+    ("f64_d128_2048", (4, 2048, 512, 2048),
+     np.array([[0, 512], [16, 480], [32, 495], [128, 128]], np.int32)),
+    # d128 odd M/N/K/lo/hi fallback (5*8*8 = 320 >= 2*SM, useful(128)==useful(64)):
+    # triggers !a_vec_ok, !b_vec_ok, !c_vec_ok, odd-q Wq alignment, and scalar epilogue tail.
+    ("f64_d128_odd", (5, 1021, 259, 1019),
+     np.array([[0, 259], [3, 250], [17, 18], [11, 11], [240, 259]], np.int32)),
+    # d128 even M/N/K with odd lo/hi (tests mixed fast-B/C + scalar-A/W path).
+    ("f64_d128_odd_lo", (5, 1024, 256, 1024),
+     np.array([[1, 255], [3, 19], [17, 18], [0, 256], [11, 11]], np.int32)),
+    # Medium f64 -> d tile (64x64x16 on sm_80, 128x64x16 on sm_90/100): even & odd K/M/N.
+    ("f64_d64_even", (2, 384, 128, 384),
+     np.array([[0, 128], [16, 117]], np.int32)),
+    ("f64_d64_odd", (2, 381, 131, 383),
+     np.array([[5, 126], [0, 131]], np.int32)),
+    # Small-pad f64 -> d32 tile (32x32x16): even & odd K/M/N.
+    ("f64_d32_even", (4, 156, 128, 156),
+     np.array([[0, 128], [16, 93], [4, 4], [32, 128]], np.int32)),
+    ("f64_d32_odd", (4, 155, 131, 157),
+     np.array([[0, 131], [7, 88], [19, 20], [5, 5]], np.int32)),
+)
+
 
 def _draw(rng, shape, dtype):
     x = rng.standard_normal(shape)
@@ -134,6 +160,44 @@ def raw_cases(platform):
                 X, B, C, active_bounds=pairs, alpha=alpha, beta=beta))(wa, B, C)
             ref_i = np.asarray(got["interval"])
             out[tag] = {k2: (_rel(v, ref), _rel(v, ref_i)) for k2, v in got.items()}
+    # Dedicated large & edge-case float64 suite (d128 / d / d32, weighted/unweighted, beta=0 with
+    # NaN-poisoned output buffer passed to _TARGET, beta=1 accumulate in-place & separate C_in).
+    for name, (nq, m, k, n), bounds in F64_LARGE_CASES:
+        rng = np.random.default_rng(20261222)
+        a0, b0, w0, c = _operands(rng, nq, m, k, n, np.float64)
+        a, b, w = _poison(a0, b0, w0, bounds)
+        alpha = np.float64(1.25)
+        A, B, W, C, BD = (put(x) for x in (a, b, w, c, bounds))
+        wa = jax.jit(lambda A, W: A * W[:, None, :])(A, W)
+        c_nan = put(np.full((nq, m, n), np.nan, dtype=np.float64))
+        for beta in (np.float64(0.0), np.float64(1.0)):
+            tag = f"{name}/float64/beta{'0' if beta == 0 else '1'}"
+            ref = _reference(a0, b0, w0, bounds, c, alpha, beta)
+            got = {}
+            got["device"] = jax.jit(lambda A, B, BD, W, C: dvc.active_local_device(
+                A, B, BD, W, C if beta != 0 else None, alpha=alpha, beta=beta))(A, B, BD, W, C)
+            got["device_unweighted"] = jax.jit(lambda X, B, BD, C: dvc.device_call(
+                X, B, BD, None, C if beta != 0 else None, alpha=alpha, beta=beta))(wa, B, BD, C)
+            if beta == 0:
+                # Pass NaN-poisoned C directly to _TARGET with beta=0 (verifies read_c==0 skips C_in).
+                got["device_beta0_nan_c"] = jax.jit(lambda A, B, BD, W, C: dvc.device_call(
+                    A, B, BD, W, C, alpha=alpha, beta=beta))(A, B, BD, W, c_nan)
+                got["device_beta0_nan_c_unweighted"] = jax.jit(lambda X, B, BD, C: dvc.device_call(
+                    X, B, BD, None, C, alpha=alpha, beta=beta))(wa, B, BD, c_nan)
+            else:
+                separate = jax.ffi.ffi_call(dvc._TARGET, jax.ShapeDtypeStruct(C.shape, C.dtype),
+                                            vmap_method="sequential")
+                got["device_separate"] = separate(
+                    A, B, W, BD, C, nq=nq, m=m, k=k, n=n, weighted=1, conj_b=0,
+                    alpha_re=float(alpha), alpha_im=0.0, beta_re=float(beta), beta_im=0.0,
+                    cubin_dir=dvc._cache_dir()).block_until_ready()
+                np.testing.assert_array_equal(np.asarray(C), c)
+            got["device_conj_b"] = jax.jit(lambda A, B, BD, W, C: dvc.active_local_device(
+                A, B, BD, W, C if beta != 0 else None, alpha=alpha, beta=beta,
+                conj_b=True))(A, B, BD, W, C)
+            conj_bitwise[tag] = bool(np.array_equal(np.asarray(got["device_conj_b"]),
+                                                    np.asarray(got["device"]), equal_nan=True))
+            out[tag] = {k2: (_rel(v, ref), _rel(v, ref)) for k2, v in got.items()}
     rng = np.random.default_rng(1)
     a, b, w, c = _operands(rng, NQ, M, K, N, np.complex128)
     A, B, W = (put(x) for x in (a, b, w))
@@ -148,6 +212,19 @@ def raw_cases(platform):
         g = np.asarray(jax.jit(lambda A, B, BD, W, C: dvc.active_local_device(
             A, B, BD, W, C, alpha=np.complex128(1), beta=np.complex128(0.5)))(A, B, BD, W, put(c)))
         inval[f"device_withC{bad}"] = bool(np.all(np.isnan(g)))
+    # Invalid bounds all-NaN contract on f64 d128 (5*8*8 = 320 >= 2*SM) for both beta=0 and beta=1.
+    af, bf, wf, cf = _operands(rng, 5, 1024, 64, 1024, np.float64)
+    Af, Bf, Wf, Cf = (put(x) for x in (af, bf, wf, cf))
+    for bad in ([-1, 4], [10, 3], [0, 65]):
+        BD = np.array([bad] * 5, np.int32)
+        BD[0] = (0, 32)
+        BD = put(BD)
+        g = np.asarray(jax.jit(lambda A, B, BD, W: dvc.active_local_device(
+            A, B, BD, W, alpha=np.float64(1.0), beta=np.float64(0.0)))(Af, Bf, BD, Wf))
+        inval[f"device_f64_d128{bad}"] = bool(np.all(np.isnan(g)))
+        g = np.asarray(jax.jit(lambda A, B, BD, W, C: dvc.active_local_device(
+            A, B, BD, W, C, alpha=np.float64(1.0), beta=np.float64(1.0)))(Af, Bf, BD, Wf, Cf))
+        inval[f"device_f64_d128_withC{bad}"] = bool(np.all(np.isnan(g)))
     for tag, v in conj_bitwise.items():
         inval[f"device_conj_b_bitwise {tag}"] = v
     return out, inval

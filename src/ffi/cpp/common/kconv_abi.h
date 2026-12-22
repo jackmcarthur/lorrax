@@ -116,6 +116,7 @@ struct DecodeGeo {
     long long items, per, combos;
     long long bt, t_groups, work, ngrp, n_chunks, chunk_xb;
     long long l_stride, r_stride, a_stride;
+    long long n_cblk, mb_total;
     double scale;
 };
 
@@ -131,6 +132,6 @@ static_assert(sizeof(RowGeo)       == 80,  "RowGeo ABI size mismatch");
 static_assert(sizeof(ChiArgs)      == 208, "ChiArgs ABI size mismatch");
 static_assert(sizeof(PlaneGather)  == 72,  "PlaneGather ABI size mismatch");
 static_assert(sizeof(OuterGeo)     == 88,  "OuterGeo ABI size mismatch");
-static_assert(sizeof(DecodeGeo)    == 160, "DecodeGeo ABI size mismatch");
+static_assert(sizeof(DecodeGeo)    == 176, "DecodeGeo ABI size mismatch");
 
 }  // namespace lorrax_ffi::kconv_abi

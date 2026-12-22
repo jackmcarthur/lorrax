@@ -2193,11 +2193,7 @@ class _DatasetGeometry:
 
     def write_attr(self, name: str, value) -> None:
         """Queue a small replicated dataset for rank-0 publication at close()."""
-        if isinstance(value, jax.Array):
-            value = value.copy()
-        elif isinstance(value, np.ndarray):
-            value = np.array(value, copy=True)
-        self._deferred_attrs.append((name, value))
+        self._deferred_attrs.append((name, _snapshot_deferred_value(value)))
 
     def padded_shape_for(self, name: str, *, mesh: Mesh, partition_spec: P
                          ) -> tuple[int, ...]:
@@ -2630,11 +2626,43 @@ def _get_write_sm_cached(mesh, in_specs, *,
 # ---------------------------------------------------------------------------
 # Dataset attributes (deferred to rank-0 h5py commit on close)
 # ---------------------------------------------------------------------------
+def _snapshot_deferred_value(value):
+    """Return an owned copy of mutable/deletable values queued for deferred commit.
+
+    Detaches ``jax.Array`` (owned device copy, no host sync) and ``np.ndarray``
+    (owned host copy) so callers may safely mutate or ``.delete()`` the source
+    before ``SlabIO.close()`` runs ``_publish_metadata``.
+    """
+    if isinstance(value, jax.Array):
+        return value.copy()
+    if isinstance(value, np.ndarray):
+        return np.array(value, copy=True)
+    if isinstance(value, list):
+        return [_snapshot_deferred_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot_deferred_value(v) for v in value)
+    if isinstance(value, bytearray):
+        return bytes(value)
+    return value
+
+
+def _snapshot_deferred_attrs(attrs: dict) -> dict:
+    """Return a new attrs dict with all mutable/deletable array values snapshotted."""
+    return {k: _snapshot_deferred_value(v) for k, v in attrs.items()}
+
+
 def _host_attr_value(value):
     """Return host value for h5py attribute assignment (preserving Python str)."""
     if isinstance(value, (str, bytes, bool, int, float,
                           np.generic, np.ndarray)):
         return value
+    if isinstance(value, jax.Array):
+        return np.asarray(jax.device_get(value))
+    if isinstance(value, (list, tuple)):
+        items = [_host_attr_value(v) for v in value]
+        if items and all(isinstance(x, str) for x in items):
+            return items
+        return np.asarray(items)
     return np.asarray(jax.device_get(value))
 
 
@@ -2672,13 +2700,13 @@ def _materialize_replicated_host(value) -> np.ndarray:
     return np.asarray(value)
 
 
-def _publish_metadata(path, attrs, ds_attrs, slab_writes=()) -> None:
+def _publish_metadata(path, attrs, ds_attrs, slab_writes=(), *, commit: bool = True) -> None:
     """Publish deferred small metadata, replicated slabs, and the receipt after data close.
 
     Both transports call this only after closing and releasing their data
     handle successfully. Device metadata and deferred replicated slabs are
     materialized and finite-checked on every rank before rank 0 reopens the
-    file; the completion receipt is written last.
+    file; the completion receipt is written last when ``commit=True``.
     """
     from common.collectives import rank0_transaction
     from .commit_state import open_h5_settled, set_commit_state
@@ -2728,7 +2756,8 @@ def _publish_metadata(path, attrs, ds_attrs, slab_writes=()) -> None:
                 h5.create_dataset(name, data=host)
             _apply_dataset_attrs(h5, dataset_attr_hosts)
             h5.flush()
-            set_commit_state(h5, True)
+            if commit:
+                set_commit_state(h5, True)
 
     rank0_transaction(path, stage="SlabIO.metadata_commit",
                       validate=materialize, write=publish)
@@ -2923,7 +2952,9 @@ class _FfiBackend(_DatasetGeometry):
             from ffi.io import assert_writable_open_available
             assert_writable_open_available(path)
             _assert_shared_directory(path)
-        if (mode == "a" and not skip_commit_check) or (mode == "r" and not _is_prechecked_ro(path)):
+        if (mode == "a" and not skip_commit_check) or (
+            mode == "r" and not skip_commit_check and not _is_prechecked_ro(path)
+        ):
             # Invalidate an append before MPI-IO can mutate old committed data.
             # A reader checks before opening the collective handle as well,
             # unless the caller (e.g. WfnLoader) already opened and commit-checked
@@ -3110,7 +3141,7 @@ class _FfiBackend(_DatasetGeometry):
         self._ds_ids[name] = ds_id
         self._remember_geom(name, shape, jnp.dtype(dtype))
         if attrs:
-            self._deferred_ds_attrs.append((name, dict(attrs)))
+            self._deferred_ds_attrs.append((name, _snapshot_deferred_attrs(attrs)))
 
     # ------------------------------------------------------------------
     def _drain_pending(self) -> int:
@@ -3431,7 +3462,7 @@ class _FfiBackend(_DatasetGeometry):
         if host_in is not None:
             if math.prod(vshape) > 0:
                 self._deferred_slab_writes.append(
-                    (name, off, vshape, np.array(host_in, copy=True), bool(require_finite)))
+                    (name, off, vshape, _snapshot_deferred_value(host_in), bool(require_finite)))
                 self._deferred_slab_bytes += int(host_in.nbytes)
                 self._deferred_slab_names.add(name)
             return
@@ -3447,7 +3478,7 @@ class _FfiBackend(_DatasetGeometry):
                 # ``gw_output.py`` freeing ``W_full`` after ``_stream_write_w0_slab``
                 # at P=1 where ``W_full`` is fully replicated).
                 self._deferred_slab_writes.append(
-                    (name, off, vshape, A.copy(), bool(require_finite)))
+                    (name, off, vshape, _snapshot_deferred_value(A), bool(require_finite)))
                 self._deferred_slab_bytes += int(A.nbytes)
                 self._deferred_slab_names.add(name)
             return
@@ -4032,7 +4063,7 @@ class _FfiBackend(_DatasetGeometry):
         return result
 
     # ------------------------------------------------------------------
-    def close(self, *, publish_metadata: bool = True):
+    def close(self, *, publish_metadata: bool = True, commit: bool = True):
         if not self.fh:
             return
         native_timing = None
@@ -4158,5 +4189,6 @@ class _FfiBackend(_DatasetGeometry):
         # make ranks take different collective sequences.
         if _ctx_error is not None or self.mode == "r" or not publish_metadata:
             return native_timing
-        _publish_metadata(self.path, attrs, ds_attrs, slab_writes)
+        if commit or attrs or ds_attrs or slab_writes:
+            _publish_metadata(self.path, attrs, ds_attrs, slab_writes, commit=commit)
         return native_timing

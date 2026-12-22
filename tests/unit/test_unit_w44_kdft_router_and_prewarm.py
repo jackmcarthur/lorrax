@@ -77,12 +77,15 @@ def test_kdft_outer_tile_and_refusal_default_unlock_and_kill_switch(monkeypatch)
     assert F.kdft_outer_decode_refusal((4, 4, 4), 8, mfma=False) == ""
     assert F.kdft_outer_decode_refusal((5, 5, 1), 8, mfma=False) == ""
 
-    # Hardware/tile limits are still refused by exact GATE name.
+    # Hardware/tile limits are still refused by exact GATE name (kMaxCBlocks=8 unlocks up to nc=128 on 4x4x4).
     assert "GATE kdft-kconv-outer-tile" in F.kdft_outer_refusal((16, 16, 16))
     assert "GATE kdft-axis" in F.kdft_outer_refusal((41, 1, 1))
     assert "GATE kdft-kconv-outer-decode-tile" in F.kdft_outer_decode_refusal((8, 8, 8), 64)
     assert "GATE kdft-kconv-outer-decode-tile" in F.kdft_outer_decode_refusal((4, 4, 4), 0)
-    assert "GATE kdft-kconv-outer-decode-tile" in F.kdft_outer_decode_refusal((4, 4, 4), 65)
+    assert F.kdft_outer_decode_refusal((4, 4, 4), 48) == ""
+    assert F.kdft_outer_decode_refusal((4, 4, 4), 128) == ""
+    assert "GATE kdft-kconv-outer-decode-tile" in F.kdft_outer_decode_refusal((4, 4, 4), 129)
+    assert "GATE kdft-kconv-outer-decode-tile" in F.kdft_outer_decode_refusal((4, 4, 4), 65, mfma=False)
 
     # Explicit enabled values keep native routing enabled.
     for val in ("", "measured", "all", "1", "on", "true", "ALL"):
@@ -356,10 +359,10 @@ def test_cpp_kdft_constants_and_structural_parity():
     assert "lrx_kbox_m11_qgather" not in rspace_h
     assert "if constexpr (TRC % GRP == 0)" in rspace_h
 
-    # BSE kconv_outer: fused X-inv+MidV+X-fwd (W46), half-LDS nc<8 scalar decode, prebuild symbol.
+    # BSE kconv_outer: fused X-inv+MidV+X-fwd (W46), W47 1024-thr/minb=2/t_groups co-sched, prebuild symbol.
     assert "conv3_fused_x_xor" not in outer_h
     assert "LRX_C_ENTRY(lrx_kconv_outer_prebuild)" in outer_cc
-    assert 'prog.extra_key = "kconv-outer-v4"' in outer_cc
+    assert 'prog.extra_key = "kconv-outer-v5"' in outer_cc
     assert "scalar_half_lds" in outer_cc
 
     # Mode 6: unpadded XOR RS=64 at NK==64, LRX_EQ_WIN preserved.

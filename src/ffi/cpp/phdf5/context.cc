@@ -169,20 +169,18 @@ static void populate_stripe_hints(int world_size, int mode_flag, MPI_Info info, 
                 "Pass a positive count, or unset it.");
         }
         stripe_count = parsed;
-        info_set("striping_factor", sc);
-    } else {
+    }
+
+    if (stripe_count > 0) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%ld", stripe_count);
         info_set("striping_factor", buf);
-    }
 
-    long stripe_bytes = stripe_policy_unit(world_size);
-    if (const char* fs = std::getenv("LORRAX_PHDF5_STRIPE_SIZE_FS"); fs && *fs) {
-        stripe_bytes = parse_byte_size_env("LORRAX_PHDF5_STRIPE_SIZE_FS", fs);
-    }
-    if (stripe_bytes <= 0) stripe_bytes = stripe_policy_unit(world_size);
-    {
-        char buf[32];
+        long stripe_bytes = stripe_policy_unit(world_size);
+        if (const char* fs = std::getenv("LORRAX_PHDF5_STRIPE_SIZE_FS"); fs && *fs) {
+            stripe_bytes = parse_byte_size_env("LORRAX_PHDF5_STRIPE_SIZE_FS", fs);
+        }
+        if (stripe_bytes <= 0) stripe_bytes = stripe_policy_unit(world_size);
         std::snprintf(buf, sizeof(buf), "%ld", stripe_bytes);
         info_set("striping_unit", buf);
     }

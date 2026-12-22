@@ -39,6 +39,9 @@
 #ifndef LRX_DMMA_STAGES
 #define LRX_DMMA_STAGES 2
 #endif
+#ifndef LRX_DMMA_D128_STAGES
+#define LRX_DMMA_D128_STAGES 4
+#endif
 
 struct alignas(16) lrx_z { double re, im; };
 
@@ -624,6 +627,16 @@ __device__ __forceinline__ void lrx_cp_async(T* smem_dst, const T* gmem_src, boo
                      :: "r"(s), "l"(gmem_src), "r"(pred ? 8 : 0) : "memory");
     }
 }
+__device__ __forceinline__ void lrx_cp_async_cg16(void* smem_dst, const void* gmem_src, int src_bytes) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(s), "l"(gmem_src), "r"(src_bytes) : "memory");
+}
+__device__ __forceinline__ void lrx_cp_async_ca8(void* smem_dst, const void* gmem_src, bool pred) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+                 :: "r"(s), "l"(gmem_src), "r"(pred ? 8 : 0) : "memory");
+}
 __device__ __forceinline__ void lrx_cp_commit() {
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
@@ -879,6 +892,361 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
             }
         }
 }
+
+// Dedicated real-f64 DMMA multi-stage cp.async.cg loop (fixed TK_D = 16 = 128 B/row):
+//   * Untransposed As[stage][BM][16] + Bs[stage][16][BN] with 16B-preserving XOR swizzle
+//     c ^ ((r & 3) << 2): verified 0 bank conflicts on all 5 SMEM accesses (As/Bs cp.async.cg 16B,
+//     As Wq LDS.128/STS.128, As/Bs DMMA LDS.64) across 32x32, 64x64, 128x64, and 128x128 tiles.
+//   * 16 B L1-bypass cp.async.cg (including hardware zero-fill src_bytes=8 on odd hi tails) with
+//     exact scalar 8 B cp.async.ca fallback whenever pointers are unaligned or inner strides/lo odd.
+//   * Zero-multiply address stepping, in-place double2 Wq weighting before the single slab barrier,
+//     and SMEM->RF double-buffered DMMA inner loop (single-buffered on 32x32 to stay <= 64 regs).
+template <int BM, int BN, int RT, int CT, int STAGES>
+__device__ __forceinline__ void lrx_dmma_loop_f64_cpasync(
+    double (&cr)[RT][CT][2], double* __restrict__ smem_base,
+    const double* __restrict__ Aq, const double* __restrict__ Bq, const double* __restrict__ Wq,
+    int row0, int col0, int m, int k, int n, int lo, int hi, int t, int row_base, int col_base,
+    int g, int kq) {
+    constexpr int kTkD = 16;
+    static_assert(STAGES >= 2 && STAGES <= 6, "DMMA f64 pipeline supports 2..6 stages");
+    static_assert((BM % 32) == 0 && (BN % 32) == 0, "DMMA f64 tile must be a multiple of 32");
+    using StageAs = double[BM][kTkD];
+    using StageBs = double[kTkD][BN];
+    StageAs* As = reinterpret_cast<StageAs*>(smem_base);
+    StageBs* Bs = reinterpret_cast<StageBs*>(As + STAGES);
+
+    constexpr int EA2 = BM / 32;
+    constexpr int BN2 = BN / 2;
+    constexpr int kBRowStep = LRX_NT / BN2;
+    constexpr int EB2 = kTkD / kBRowStep;
+    static_assert(EA2 * 32 == BM && BN2 * kBRowStep == LRX_NT && EB2 * kBRowStep == kTkD,
+                  "DMMA f64 cp.async loader geometry");
+
+    const int c0 = 2 * (t & 7);
+    const int r0 = t >> 3;
+    const int a_sw_col = c0 ^ ((r0 & 3) << 2);
+    const int kr0 = t / BN2;
+    const int jc0 = 2 * (t & (BN2 - 1));
+    const int b_sw_col = jc0 ^ ((kr0 & 3) << 2);
+
+    const bool a_vec_ok = ((reinterpret_cast<unsigned long long>(Aq) & 15ULL) == 0ULL) &&
+                          ((k & 1) == 0) && ((lo & 1) == 0);
+    const bool b_vec_ok = ((reinterpret_cast<unsigned long long>(Bq) & 15ULL) == 0ULL) &&
+                          ((n & 1) == 0);
+    const bool w_vec_ok = (Wq != nullptr) &&
+                          ((reinterpret_cast<unsigned long long>(Wq) & 15ULL) == 0ULL) &&
+                          ((lo & 1) == 0);
+
+    unsigned a_row_mask = 0u;
+#pragma unroll
+    for (int x = 0; x < EA2; ++x) {
+        if (row0 + r0 + x * 32 < m) a_row_mask |= (1u << x);
+    }
+    const int jj0 = col0 + jc0;
+    const bool b_col0_ok = jj0 < n;
+    const bool b_col1_ok = (jj0 + 1) < n;
+
+    const long long a_row_step = (long long)k << 5;
+    const long long b_row_step = (long long)n * kBRowStep;
+    const long long b_slab_step = (long long)n << 4;
+    (void)a_row_step;
+    (void)b_row_step;
+    long long a_off_issue = ((long long)row0 + r0) * k + lo + c0;
+    long long b_off_issue = ((long long)lo + kr0) * n + jj0;
+
+    // Loop-invariant SMEM offsets for zero-ALU LDS.64 DMMA fragment loads.
+    const int a_off0 = (row_base + g) * kTkD + (((0 ^ (g & 3)) << 2) | kq);
+    const int a_off1 = (row_base + g) * kTkD + (((1 ^ (g & 3)) << 2) | kq);
+    const int a_off2 = (row_base + g) * kTkD + (((2 ^ (g & 3)) << 2) | kq);
+    const int a_off3 = (row_base + g) * kTkD + (((3 ^ (g & 3)) << 2) | kq);
+    const int b_base_even = kq * BN + ((col_base + g) ^ (kq << 2));
+    const int b_base_odd = (CT > 1) ? (kq * BN + ((col_base + 8 + g) ^ (kq << 2))) : 0;
+
+    auto issue_ab = [&](int stage, int k_slab) {
+        const int kk = k_slab + c0;
+        if (a_vec_ok) {
+            const int k_bytes = (kk < hi) ? ((kk + 1 < hi) ? 16 : 8) : 0;
+            long long ao = a_off_issue;
+#pragma unroll
+            for (int x = 0; x < EA2; ++x) {
+                const int src_bytes = ((a_row_mask >> x) & 1u) ? k_bytes : 0;
+                lrx_cp_async_cg16(&As[stage][r0 + x * 32][a_sw_col],
+                                  src_bytes ? (Aq + ao) : Aq, src_bytes);
+                if constexpr (EA2 > 1) ao += a_row_step;
+            }
+        } else {
+            const bool k0_ok = kk < hi;
+            const bool k1_ok = (kk + 1) < hi;
+            long long ao = a_off_issue;
+#pragma unroll
+            for (int x = 0; x < EA2; ++x) {
+                const bool rok = ((a_row_mask >> x) & 1u) != 0u;
+                const bool ok0 = rok && k0_ok;
+                const bool ok1 = rok && k1_ok;
+                lrx_cp_async_ca8(&As[stage][r0 + x * 32][a_sw_col],
+                                 ok0 ? (Aq + ao) : Aq, ok0);
+                lrx_cp_async_ca8(&As[stage][r0 + x * 32][a_sw_col + 1],
+                                 ok1 ? (Aq + ao + 1) : Aq, ok1);
+                if constexpr (EA2 > 1) ao += a_row_step;
+            }
+        }
+        if (b_vec_ok) {
+            long long bo = b_off_issue;
+#pragma unroll
+            for (int x = 0; x < EB2; ++x) {
+                const int kr = kr0 + x * kBRowStep;
+                const bool ok = (k_slab + kr < hi) && b_col0_ok;
+                lrx_cp_async_cg16(&Bs[stage][kr][b_sw_col],
+                                  ok ? (Bq + bo) : Bq, ok ? 16 : 0);
+                if constexpr (EB2 > 1) bo += b_row_step;
+            }
+        } else {
+            long long bo = b_off_issue;
+#pragma unroll
+            for (int x = 0; x < EB2; ++x) {
+                const int kr = kr0 + x * kBRowStep;
+                const bool kok = (k_slab + kr) < hi;
+                const bool ok0 = kok && b_col0_ok;
+                const bool ok1 = kok && b_col1_ok;
+                lrx_cp_async_ca8(&Bs[stage][kr][b_sw_col],
+                                 ok0 ? (Bq + bo) : Bq, ok0);
+                lrx_cp_async_ca8(&Bs[stage][kr][b_sw_col + 1],
+                                 ok1 ? (Bq + bo + 1) : Bq, ok1);
+                if constexpr (EB2 > 1) bo += b_row_step;
+            }
+        }
+        a_off_issue += kTkD;
+        b_off_issue += b_slab_step;
+        lrx_cp_commit();
+    };
+
+    auto compute_frag = [&](const double (&a_src)[RT], const double (&b_src)[CT]) {
+#pragma unroll
+        for (int rt = 0; rt < RT; ++rt) {
+            if (rt & 1) {
+#pragma unroll
+                for (int ct = CT - 1; ct >= 0; --ct) lrx_dmma(cr[rt][ct], a_src[rt], b_src[ct]);
+            } else {
+#pragma unroll
+                for (int ct = 0; ct < CT; ++ct) lrx_dmma(cr[rt][ct], a_src[rt], b_src[ct]);
+            }
+        }
+    };
+
+    // Prologue: pre-fill up to STAGES - 1 slabs.
+    int in_flight = 0;
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        const int kp = lo + s * kTkD;
+        if (kp < hi) {
+            issue_ab(s, kp);
+            ++in_flight;
+        }
+    }
+
+    constexpr bool kPrefetchFrag = (BM >= 64);
+    int cur = 0;
+    for (int k0 = lo; k0 < hi; k0 += kTkD) {
+        lrx_cp_wait_n<STAGES - 2>(in_flight - 1);
+        --in_flight;
+
+        // In-place double2 Wq weighting on each thread's own As[cur] pairs before __syncthreads().
+        if (Wq != nullptr) {
+            const int kk = k0 + c0;
+            if (kk < hi) {
+                double w0, w1;
+                if (w_vec_ok && (kk + 1 < hi)) {
+                    const double2 w2 = __ldg(reinterpret_cast<const double2*>(Wq + kk));
+                    w0 = w2.x;
+                    w1 = w2.y;
+                } else {
+                    w0 = __ldg(Wq + kk);
+                    w1 = (kk + 1 < hi) ? __ldg(Wq + kk + 1) : 0.0;
+                }
+#pragma unroll
+                for (int x = 0; x < EA2; ++x) {
+                    if ((a_row_mask >> x) & 1u) {
+                        double2* slot = reinterpret_cast<double2*>(&As[cur][r0 + x * 32][a_sw_col]);
+                        double2 v = *slot;
+                        v.x *= w0;
+                        v.y *= w1;
+                        *slot = v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        const double* a_cur = &As[cur][0][0];
+        const double* b_cur = &Bs[cur][0][0];
+        const double* b_e = b_cur + b_base_even;
+        const double* b_o = (CT > 1) ? (b_cur + b_base_odd) : b_e;
+        (void)b_o;
+
+        auto load_frag = [&](int a_base_off, int ks_idx, double (&a_dst)[RT], double (&b_dst)[CT]) {
+            const double* a_k = a_cur + a_base_off;
+#pragma unroll
+            for (int rt = 0; rt < RT; ++rt) a_dst[rt] = a_k[rt * (8 * kTkD)];
+            const int b_ks = ks_idx * (4 * BN);
+#pragma unroll
+            for (int ct = 0; ct < CT; ++ct) {
+                if constexpr (CT > 1) {
+                    b_dst[ct] = ((ct & 1) ? b_o : b_e)[b_ks + (ct >> 1) * 16];
+                } else {
+                    b_dst[ct] = b_e[b_ks];
+                }
+            }
+        };
+
+        const long long k_nxt = (long long)k0 + (STAGES - 1) * kTkD;
+        if constexpr (kPrefetchFrag) {
+            double a_reg[2][RT];
+            double b_reg[2][CT];
+            // Preload ks = 0 before issuing the next slab so LDS.64 latency overlaps cp.async.cg.
+            load_frag(a_off0, 0, a_reg[0], b_reg[0]);
+            if (k_nxt < hi) {
+                const int nxt = (cur == 0) ? (STAGES - 1) : (cur - 1);
+                issue_ab(nxt, static_cast<int>(k_nxt));
+                ++in_flight;
+            }
+            load_frag(a_off1, 1, a_reg[1], b_reg[1]);
+            compute_frag(a_reg[0], b_reg[0]);
+            load_frag(a_off2, 2, a_reg[0], b_reg[0]);
+            compute_frag(a_reg[1], b_reg[1]);
+            load_frag(a_off3, 3, a_reg[1], b_reg[1]);
+            compute_frag(a_reg[0], b_reg[0]);
+            compute_frag(a_reg[1], b_reg[1]);
+        } else {
+            if (k_nxt < hi) {
+                const int nxt = (cur == 0) ? (STAGES - 1) : (cur - 1);
+                issue_ab(nxt, static_cast<int>(k_nxt));
+                ++in_flight;
+            }
+            double a_reg[RT], b_reg[CT];
+            load_frag(a_off0, 0, a_reg, b_reg);
+            compute_frag(a_reg, b_reg);
+            load_frag(a_off1, 1, a_reg, b_reg);
+            compute_frag(a_reg, b_reg);
+            load_frag(a_off2, 2, a_reg, b_reg);
+            compute_frag(a_reg, b_reg);
+            load_frag(a_off3, 3, a_reg, b_reg);
+            compute_frag(a_reg, b_reg);
+        }
+
+        cur = (cur + 1 == STAGES) ? 0 : (cur + 1);
+    }
+}
+
+// Dedicated spill-free real-f64 DMMA block tile (128x128x16, 128x64x16, 64x64x16, or 32x32x16):
+// zero imaginary accumulator storage, 8-row grouped CTA swizzle, and vectorized double2 epilogue.
+template <int BM, int BN, int STAGES>
+__device__ __forceinline__ void lrx_active_gemm_dmma_f64(
+    const double* __restrict__ A, const double* __restrict__ B, const double* __restrict__ W,
+    const int* __restrict__ bounds, int bstride, int nb, const double* C_in, double* C,
+    int m, int k, int n, double alpha_re, double /*alpha_im*/, double beta_re, double /*beta_im*/,
+    int read_c) {
+    extern __shared__ unsigned char lrx_dmma_smem_raw[];
+    constexpr int kWarpM = (BM > BN) ? 4 : 2;
+    constexpr int kWarpN = 8 / kWarpM;
+    constexpr int WM = BM / kWarpM, WN = BN / kWarpN, RT = WM / 8, CT = WN / 8;
+    static_assert(RT * 8 * kWarpM == BM && CT * 8 * kWarpN == BN, "DMMA f64 warp grid");
+    static_assert((WM % 4) == 0 && (CT == 1 || (WN % 16) == 0), "DMMA f64 swizzle alignment");
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int wr = warp / kWarpN, wc = warp % kWarpN, g = lane >> 2, kq = lane & 3;
+    const long long q = blockIdx.z;
+
+    // 8-row grouped CTA swizzle improves L2 reuse of B panels at large M, N (>= 4096).
+    constexpr unsigned kGroupM = 8u;
+    const unsigned gx = gridDim.x, gy = gridDim.y;
+    const unsigned lin = blockIdx.y * gx + blockIdx.x;
+    const unsigned grp_sz = kGroupM * gx;
+    const unsigned grp = lin / grp_sz;
+    const unsigned rem = lin - grp * grp_sz;
+    const unsigned by0 = grp * kGroupM;
+    const unsigned gm = (gy - by0 < kGroupM) ? (gy - by0) : kGroupM;
+    const unsigned sw_bx = rem / gm;
+    const unsigned sw_by = by0 + (rem - sw_bx * gm);
+    const int row0 = static_cast<int>(sw_by) * BM;
+    const int col0 = static_cast<int>(sw_bx) * BN;
+
+    const bool valid = lrx_bounds_valid(bounds, nb, k, t, nullptr);
+    const int lo = valid ? bounds[q * bstride] : 0;
+    const int hi = valid ? bounds[q * bstride + 1] : 0;
+
+    double cr[RT][CT][2];
+#pragma unroll
+    for (int rt = 0; rt < RT; ++rt)
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct) { cr[rt][ct][0] = 0.0; cr[rt][ct][1] = 0.0; }
+
+    const double* Aq = A + q * (long long)m * k;
+    const double* Bq = B + q * (long long)k * n;
+    const double* Wq = W ? W + q * (long long)k : nullptr;
+    const int row_base = wr * WM, col_base = wc * WN;
+    if (lo < hi) {
+        double* smem_base = reinterpret_cast<double*>(lrx_dmma_smem_raw);
+        lrx_dmma_loop_f64_cpasync<BM, BN, RT, CT, STAGES>(
+            cr, smem_base, Aq, Bq, Wq, row0, col0, m, k, n, lo, hi, t, row_base, col_base, g, kq);
+    }
+
+    const long long offset = q * (long long)m * n;
+    const double* Cinq = C_in + offset;
+    double* Cq = C + offset;
+    const bool c_vec_ok = ((reinterpret_cast<unsigned long long>(Cq) & 15ULL) == 0ULL) &&
+                          (!read_c || ((reinterpret_cast<unsigned long long>(Cinq) & 15ULL) == 0ULL)) &&
+                          ((n & 1) == 0);
+#pragma unroll
+    for (int rt = 0; rt < RT; ++rt) {
+        const int i = row0 + row_base + rt * 8 + g;
+        if (i >= m) continue;
+        const long long row_o = (long long)i * n;
+        if (c_vec_ok) {
+#pragma unroll
+            for (int ct = 0; ct < CT; ++ct) {
+                const int j0 = col0 + col_base + ct * 8 + 2 * kq;
+                if (j0 >= n) continue;
+                const long long o = row_o + j0;
+                double2 out2;
+                if (!valid) {
+                    const double qn = lrx_qnan();
+                    out2.x = qn;
+                    out2.y = qn;
+                } else {
+                    out2.x = alpha_re * cr[rt][ct][0];
+                    out2.y = alpha_re * cr[rt][ct][1];
+                    if (read_c) {
+                        const double2 cin2 = *reinterpret_cast<const double2*>(Cinq + o);
+                        out2.x += beta_re * cin2.x;
+                        out2.y += beta_re * cin2.y;
+                    }
+                }
+                *reinterpret_cast<double2*>(Cq + o) = out2;
+            }
+        } else {
+#pragma unroll
+            for (int ct = 0; ct < CT; ++ct) {
+                const int j0 = col0 + col_base + ct * 8 + 2 * kq;
+                if (j0 >= n) continue;
+                const long long o = row_o + j0;
+                if (!valid) {
+                    const double qn = lrx_qnan();
+                    Cq[o] = qn;
+                    if (j0 + 1 < n) Cq[o + 1] = qn;
+                } else {
+                    double v0 = alpha_re * cr[rt][ct][0];
+                    if (read_c) v0 += beta_re * Cinq[o];
+                    Cq[o] = v0;
+                    if (j0 + 1 < n) {
+                        double v1 = alpha_re * cr[rt][ct][1];
+                        if (read_c) v1 += beta_re * Cinq[o + 1];
+                        Cq[o + 1] = v1;
+                    }
+                }
+            }
+        }
+    }
+}
 #endif
 #if LRX_MFMA
 #elif LRX_DMMA
@@ -894,6 +1262,7 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
 #define LRX_LAUNCH_BOUNDS_64 __launch_bounds__(LRX_NT, 2)
 #endif
 #define LRX_LAUNCH_BOUNDS_32 __launch_bounds__(LRX_NT, 4)
+#define LRX_LAUNCH_BOUNDS_D128 __launch_bounds__(LRX_NT, 1)
 #elif LRX_MFMA
 // CDNA2/3 (gfx90a/gfx94x, wave64, 4 SIMDs/CU, 512 unified VGPRs/SIMD):
 //   256 threads = 4 waves/block = 1 wave/SIMD per block; HIP __launch_bounds__(256, W) sets
@@ -928,6 +1297,8 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
 LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_z, lrx_z, (LRX_GEMM_BODY(lrx_z, false)))
 #if LRX_MFMA
 LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_d, double, (LRX_GEMM_BODY(double, false)), LRX_LAUNCH_BOUNDS_32)
+#elif LRX_DMMA
+LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_d, double, (lrx_active_gemm_dmma_f64<LRX_TM, LRX_TN, LRX_DMMA_STAGES>))
 #else
 LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_d, double, (LRX_GEMM_BODY(double, false)))
 #endif
@@ -941,7 +1312,9 @@ LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_z32, lrx_z, (lrx_active_gemm_mfma<lrx_z
 LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_d32, double, (lrx_active_gemm_mfma<double, 16, false>), LRX_LAUNCH_BOUNDS_32)
 LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_z32c, lrx_z, (lrx_active_gemm_mfma<lrx_z, 16, true>), LRX_LAUNCH_BOUNDS_32)
 #elif LRX_DMMA
+// 128 x 128 x 16 f64 block tile (Ampere/Hopper/Blackwell DMMA: 16 FLOP/B, 1 block/SM, 0 spill).
+LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_d128, double, (lrx_active_gemm_dmma_f64<128, 128, LRX_DMMA_D128_STAGES>), LRX_LAUNCH_BOUNDS_D128)
 LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_z32, lrx_z, (lrx_active_gemm_dmma<lrx_z, 32, 32, false>), LRX_LAUNCH_BOUNDS_32)
-LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_d32, double, (lrx_active_gemm_dmma<double, 32, 32, false>), LRX_LAUNCH_BOUNDS_32)
+LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_d32, double, (lrx_active_gemm_dmma_f64<32, 32, 3>), LRX_LAUNCH_BOUNDS_32)
 LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_z32c, lrx_z, (lrx_active_gemm_dmma<lrx_z, 32, 32, true>), LRX_LAUNCH_BOUNDS_32)
 #endif

@@ -50,7 +50,7 @@ else
     _lorrax_id="$(printf %s "$_lorrax_hsa" | md5sum | cut -c1-12)"
     _lorrax_nvme_disabled=0
     case "${LORRAX_DISABLE_NVME:-0}" in
-        1|on|ON|true|TRUE|yes|YES) _lorrax_nvme_disabled=1 ;;
+        1|[oO][nN]|[tT][rR][uU][eE]|[yY][eE][sS]) _lorrax_nvme_disabled=1 ;;
     esac
     _lorrax_nvme=""
     if [ "$_lorrax_nvme_disabled" -eq 0 ]; then

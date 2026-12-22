@@ -699,27 +699,49 @@ def write_tangential_model(path, b, poles2, K, *, q_span, meta, tables,
         # directly via SlabIO.open_contig_writer (preserving Lustre prestripe on
         # mode="w" with zero PHDF5 open/close or late->early delete/recreate cycle),
         # zero-pad extent > written inline, and compute SHA-256 digests in-flight.
-        with SlabIO.open_contig_writer(
-            path,
-            {"factor": (factor_shape, np.complex128)},
-            mesh=mesh,
-            mode="w" if is_first else "a",
-            expected_bytes=expected_bytes,
-            reuse_matching=(not is_first),
-            commit_on_close=False,
-            require_committed=(not is_first),
-        ) as cw:
-            with timing.section("write_slab"):
-                written_poles = _write_final_batch(
-                    cw, mesh, basis, header, canonical, poles2, K, lo, extent,
-                    device_counts=device_counts, row_hash_out=row_hash_out,
+        # At P >= 256 on shared Lustre/GPFS, fall back to collective PHDF5 SlabIO.
+        use_posix_contig = SlabIO.direct_posix_contig_write_allowed(path, mesh=mesh)
+        if use_posix_contig:
+            with SlabIO.open_contig_writer(
+                path,
+                {"factor": (factor_shape, np.complex128)},
+                mesh=mesh,
+                mode="w" if is_first else "a",
+                expected_bytes=expected_bytes,
+                reuse_matching=(not is_first),
+                commit_on_close=False,
+                require_committed=(not is_first),
+            ) as cw:
+                with timing.section("write_slab"):
+                    written_poles = _write_final_batch(
+                        cw, mesh, basis, header, canonical, poles2, K, lo, extent,
+                        device_counts=device_counts, row_hash_out=row_hash_out,
+                    )
+                if row_hash_out:
+                    # write_4d_face finished all D2H staging and populated row_hash_out,
+                    # so free the unpacked GPU temporary BEFORE cw.__exit__ flush/barrier/fsync.
+                    if isinstance(canonical, jax.Array) and canonical is not b and not canonical.is_deleted():
+                        canonical.delete()
+                    canonical = None
+        else:
+            with SlabIO(
+                path,
+                mode="w" if is_first else "a",
+                mesh=mesh,
+                expected_bytes=expected_bytes,
+                commit_on_close=False,
+            ) as io:
+                io.create_dataset("factor", shape=factor_shape, dtype=np.complex128)
+                io.create_dataset(
+                    "poles2_ry2",
+                    shape=(int(header["n_q_irr"]), int(extent)),
+                    dtype=np.float64,
                 )
-            if row_hash_out:
-                # write_4d_face finished all D2H staging and populated row_hash_out,
-                # so free the unpacked GPU temporary BEFORE cw.__exit__ flush/barrier/fsync.
-                if isinstance(canonical, jax.Array) and canonical is not b and not canonical.is_deleted():
-                    canonical.delete()
-                canonical = None
+                with timing.section("write_slab"):
+                    written_poles = _write_final_batch(
+                        io, mesh, basis, header, canonical, poles2, K, lo, extent,
+                        device_counts=device_counts,
+                    )
         with timing.section("host_digest_hashing"):
             _record_inflight_batch(
                 path, extent, lo, hi, canonical, np.asarray(written_poles),
