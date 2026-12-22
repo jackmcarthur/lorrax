@@ -1301,7 +1301,7 @@ wheels = [
 
 [[package]]
 name = "lorrax"
-version = "1.0.7"
+version = "1.0.8"
 source = { editable = "." }
 dependencies = [
     { name = "distrib-la" },

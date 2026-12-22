@@ -15,7 +15,7 @@
 
 ## CLI entry point (`pyproject.toml`)
 
-- Single installed entry point: `lorrax` (`cli:main`, version `1.0.7`) — run `lorrax --help` or `lorrax --version`.
+- Single installed entry point: `lorrax` (`cli:main`, version `1.0.8`) — run `lorrax --help` or `lorrax --version`.
 
 ## The 5 N_q^0 workspace heuristics
 
