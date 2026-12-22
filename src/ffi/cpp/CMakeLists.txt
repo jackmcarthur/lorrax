@@ -247,10 +247,10 @@ set(CUSOLVERMP_LIB_DIR "" CACHE PATH
 
 set(CUSOLVERMP_INCLUDE "")
 set(CUSOLVERMP_LIBDIR  "")
-set(CUSOLVERMP_LIBRARY "")
-set(CUBLASMP_INCLUDE   "")
 set(CUBLASMP_LIBDIR    "")
-set(CUBLASMP_LIBRARY   "")
+# Do NOT set normal variables for CUSOLVERMP_LIBRARY / CUBLASMP_INCLUDE /
+# CUBLASMP_LIBRARY: normal vars shadow the cache entries populated by
+# find_library / find_path below.
 
 if(LORRAX_FFI_MPI)
 # Autodetection ladder — first match wins:
