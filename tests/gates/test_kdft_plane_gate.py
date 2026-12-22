@@ -48,7 +48,7 @@ def gate_cases(mesh):
     out = {}
     for kg, ns, g, c, p in (((4, 4, 4), 2, 3, 7, 11), ((5, 5, 1), 2, 2, 9, 13), ((3, 2, 2), 1, 2, 5, 7),
                             ((2, 2, 2), 4, 2, 3, 5), ((1, 1, 1), 2, 2, 4, 3), ((6, 6, 6), 2, 1, 3, 5),
-                            ((8, 8, 1), 2, 2, 5, 9)):
+                            ((8, 8, 1), 2, 2, 5, 9), ((8, 8, 8), 2, 1, 2, 3)):
         tag = f"{kg[0]}x{kg[1]}x{kg[2]} ns{ns} g{g} c{c} p{p}"
         if F_.rocm_plane_target(mesh, kg, ns) is None:
             out[f"{tag} ROUTE"] = float("inf")
@@ -58,7 +58,7 @@ def gate_cases(mesh):
         with F_.xla_reference():
             f_x = F_.make_fused_conv_kplane(mesh, kg, ns, **tabs)
         out[tag] = _rel(jax.jit(f_k)(D, Fp), jax.jit(f_x)(D, Fp))
-    # Native LRX_EQ_WIN=1 equal-window cases (incl. newly unblocked 8x8x8 ns=2).
+    # Native LRX_EQ_WIN=1 equal-window cases (incl. 8x8x8 ns=2).
     for kg, ns, g, c, p, cc in (((4, 4, 4), 2, 3, 7, 11, False), ((4, 4, 4), 2, 3, 7, 11, True),
                                 ((6, 6, 6), 2, 1, 3, 5, False), ((8, 8, 1), 2, 2, 5, 9, False),
                                 ((8, 8, 8), 2, 1, 2, 3, False), ((8, 8, 8), 2, 1, 2, 3, True),
@@ -72,11 +72,13 @@ def gate_cases(mesh):
         with F_.xla_reference():
             f_x = F_.make_fused_conv_kplane(mesh, kg, ns, close_conj=cc, equal_windows=True, **tabs)
         out[tag] = _rel(jax.jit(f_k)(D, Fp), jax.jit(f_x)(D, Fp))
-    for kg, ns, gate in (((41, 1, 1), 2, "kdft-axis"), ((10, 10, 10), 4, "kdft-kconv-plane-tile"),
-                         ((8, 8, 8), 2, "kdft-kconv-plane-tile")):
+    # With 2-bank spin-pair streaming, LDS scales as 2*16*rs (independent of ns^2):
+    # (10,10,10) ns=4 and (8,8,8) ns=2 now fit natively; grids with 2*16*rs > 64 KiB refuse.
+    for kg, ns, gate in (((41, 1, 1), 2, "kdft-axis"), ((14, 14, 14), 2, "kdft-kconv-plane-tile"),
+                         ((13, 13, 13), 4, "kdft-kconv-plane-tile")):
         why = F_.kdft_plane_refusal(kg, ns)
         out[f"refusal {kg} ns{ns} -> GATE {gate}"] = 0.0 if f"GATE {gate}" in why else float("inf")
-    out["eq_win unblocks (8,8,8) ns2"] = 0.0 if F_.kdft_plane_refusal((8, 8, 8), 2, equal_windows=True) == "" else float("inf")
+    out["eq_win unblocks (14,14,14) ns1"] = 0.0 if F_.kdft_plane_refusal((14, 14, 14), 1, equal_windows=True) == "" else float("inf")
     return out
 
 
