@@ -2193,6 +2193,10 @@ class _DatasetGeometry:
 
     def write_attr(self, name: str, value) -> None:
         """Queue a small replicated dataset for rank-0 publication at close()."""
+        if isinstance(value, jax.Array):
+            value = value.copy()
+        elif isinstance(value, np.ndarray):
+            value = np.array(value, copy=True)
         self._deferred_attrs.append((name, value))
 
     def padded_shape_for(self, name: str, *, mesh: Mesh, partition_spec: P
@@ -3438,8 +3442,12 @@ class _FfiBackend(_DatasetGeometry):
                 and int(A.nbytes) <= _DEFERRED_REPL_WRITE_BYTES
                 and self._deferred_slab_bytes + int(A.nbytes) <= _DEFERRED_REPL_WRITE_TOTAL):
             if math.prod(vshape) > 0:
+                # Snapshot an owned device copy (no host sync) so callers may
+                # immediately call ``A.delete()`` before ``io.close()`` (e.g.
+                # ``gw_output.py`` freeing ``W_full`` after ``_stream_write_w0_slab``
+                # at P=1 where ``W_full`` is fully replicated).
                 self._deferred_slab_writes.append(
-                    (name, off, vshape, A, bool(require_finite)))
+                    (name, off, vshape, A.copy(), bool(require_finite)))
                 self._deferred_slab_bytes += int(A.nbytes)
                 self._deferred_slab_names.add(name)
             return

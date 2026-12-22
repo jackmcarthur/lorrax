@@ -830,3 +830,108 @@ def test_frontier_scripts_syntax_hygiene_and_site_toml():
     assert rccl_env["FI_CXI_REQ_BUF_SIZE"] == "12582912"
     assert rccl_env["FI_CXI_REQ_BUF_MIN_POSTED"] == "10"
     assert "/ccs/home" in site_doc["filesystems"]["compute_dvs_roots"]
+
+
+def test_w46_aqlprofile_sibling_shim_roctx_loader_and_multipass_yaml(tmp_path, monkeypatch):
+    """Verify live Frontier profiler fixes:
+    1. rocm_env.sh, select_gpu.sh, and launch_env.ensure_rocr_shim all materialize
+       unversioned libhsa-amd-aqlprofile64.so -> .so.1 alongside libhsa-runtime64.so
+       so rocprofv3 --pmc resolves kAqlProfileLib from ROCm wheels.
+    2. roctx_driver.py searches librocprofiler-sdk-roctx.so.1 first and discovers
+       ROCM_PATH/lib and _rocm_sdk_core/lib.
+    3. rocprof_analyze.py emits YAML/JSON/TXT and ingests 1-level pass_*/*.db + regions view.
+    """
+    from runtime import launch_env
+
+    # 1. Fake ROCm wheel with sibling libhsa-amd-aqlprofile64.so.1
+    sp = tmp_path / "sp"
+    core_lib = sp / "_rocm_sdk_core" / "lib"
+    core_lib.mkdir(parents=True)
+    fake_hsa = core_lib / "libhsa-runtime64.so.1"
+    fake_aql = core_lib / "libhsa-amd-aqlprofile64.so.1"
+    fake_hsa.write_bytes(b"ELF_HSA")
+    fake_aql.write_bytes(b"ELF_AQL")
+    (sp / "_rocm_sdk_core" / "__init__.py").write_text("", encoding="utf-8")
+
+    shim_dir = tmp_path / "rocr_shim"
+    rocm_env = REPO_ROOT / "config" / "frontier" / "rocm_env.sh"
+    out = subprocess.check_output(
+        [
+            "bash", "-euo", "pipefail", "-c",
+            f'source "{rocm_env}" && printf "%s\\n" "$LORRAX_ROCR_SHIM"',
+        ],
+        env={
+            "PATH": f"{os.path.dirname(sys.executable)}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "PYTHONPATH": str(sp),
+            "LORRAX_ROCR_SHIM_DIR": str(shim_dir),
+            "USER": "w46aql",
+            "HOME": str(tmp_path / "home"),
+        },
+        text=True,
+    ).strip()
+    link_path = Path(out.split("=", 1)[0])
+    aql_link = link_path.parent / "libhsa-amd-aqlprofile64.so"
+    assert link_path.is_symlink() and os.readlink(link_path) == str(fake_hsa)
+    assert aql_link.is_symlink() and os.readlink(aql_link) == str(fake_aql)
+
+    # Same sibling check in launch_env.ensure_rocr_shim & select_gpu.sh
+    shim2 = tmp_path / "shim_py" / "libhsa-runtime64.so"
+    assert launch_env.ensure_rocr_shim(f"{shim2}={fake_hsa}") is True
+    assert os.readlink(shim2.parent / "libhsa-amd-aqlprofile64.so") == str(fake_aql)
+
+    shim3 = tmp_path / "shim_sel" / "libhsa-runtime64.so"
+    select_gpu = REPO_ROOT / "src" / "ffi" / "cpp" / "select_gpu.sh"
+    subprocess.check_call(
+        ["bash", str(select_gpu), "true"],
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "OMP_NUM_THREADS": "1",
+            "SLURM_LOCALID": "0",
+            "LORRAX_ROCR_SHIM": f"{shim3}={fake_hsa}",
+        },
+    )
+    assert os.readlink(shim3.parent / "libhsa-amd-aqlprofile64.so") == str(fake_aql)
+
+    # 2. roctx_driver.py searches .so.1 first and includes ROCM_PATH/lib
+    drv = _load_tool("roctx_driver")
+    assert drv._ROCTX_CANDIDATES[0] == "librocprofiler-sdk-roctx.so.1"
+    fake_rocm = tmp_path / "opt_rocm"
+    (fake_rocm / "lib").mkdir(parents=True)
+    monkeypatch.setenv("ROCM_PATH", str(fake_rocm))
+    tracer = drv.RoctxTracer(lib=SimpleNamespace(roctxRangeStartA=lambda b: 1, roctxRangeStop=lambda i: 0))
+    assert (fake_rocm / "lib") in tracer._candidate_search_dirs()
+
+    # 3. rocprof_analyze.py emits YAML/JSON/TXT and ingests 1-level pass_*/*.db + regions view
+    ana = _load_tool("rocprof_analyze")
+    yml = ana.emit_pmc_input(tmp_path / "pmc.yaml")
+    js = ana.emit_pmc_input(tmp_path / "pmc.json")
+    assert "jobs:" in yml.read_text(encoding="utf-8") and "SQ_INSTS_VALU_MFMA_MOPS_F64" in yml.read_text(encoding="utf-8")
+    assert len(json.loads(js.read_text(encoding="utf-8"))["jobs"]) == 3
+
+    mp_root = tmp_path / "mp_out"
+    p1 = mp_root / "pass_1"
+    p2 = mp_root / "pass_2"
+    p1.mkdir(parents=True)
+    p2.mkdir(parents=True)
+    for idx, (pdir, cname, cval) in enumerate([(p1, "SQ_INSTS_VALU_MFMA_MOPS_F64", 1_000_000.0), (p2, "FETCH_SIZE", 1024.0)], 1):
+        db = pdir / f"p{idx}_results.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE rocpd_info_kernel (id INT, name TEXT)")
+        conn.execute("CREATE TABLE rocpd_kernel_dispatch (id INT, event_id INT, kernel_id INT, start INT, end INT)")
+        conn.execute("CREATE TABLE rocpd_info_pmc (id INT, name TEXT)")
+        conn.execute("CREATE TABLE rocpd_pmc_event (id INT, event_id INT, pmc_id INT, value REAL)")
+        conn.execute("CREATE TABLE regions (id INT, name TEXT, start INT, end INT)")
+        conn.execute("INSERT INTO rocpd_info_kernel VALUES (1, 'k_mfma')")
+        conn.execute("INSERT INTO rocpd_kernel_dispatch VALUES (1, 10, 1, 1000, 1001000)")
+        conn.execute("INSERT INTO rocpd_info_pmc VALUES (1, ?)", (cname,))
+        conn.execute("INSERT INTO rocpd_pmc_event VALUES (1, 10, 1, ?)", (cval,))
+        if idx == 1:
+            conn.execute("INSERT INTO regions VALUES (1, 'lorrax:bse_diag', 500, 1002000)")
+        conn.commit()
+        conn.close()
+    rep = ana.analyze_inputs(db_paths=[mp_root])
+    assert rep["timeline"]["roctx_region_count"] == 1
+    assert rep["roctx_stages"][0]["stage"] == "lorrax:bse_diag"
+    k0 = rep["kernels"][0]
+    assert k0["name"] == "k_mfma"
+    assert k0["mfma_fp64_tflops"] is not None and k0["hbm_total_gb_s"] is not None

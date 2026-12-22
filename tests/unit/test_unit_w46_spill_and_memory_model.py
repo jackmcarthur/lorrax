@@ -631,3 +631,59 @@ int main() {
         assert res_c.returncode == 0, f"g++ compile failed:\n{res_c.stderr}"
         res_r = subprocess.run([bin_f], capture_output=True, text=True, check=False)
         assert res_r.returncode == 0, f"probe_hints failed rc={res_r.returncode}"
+
+
+def test_w46_slab_io_deferred_replicated_write_survives_caller_delete(tmp_path):
+    """P0 regression (caught live on Frontier P=1 gw_jax): deferred replicated
+    ``write_slab`` and ``write_attr`` must snapshot an owned copy of ``jax.Array``
+    inputs so caller ``arr.delete()`` before ``io.close()`` never crashes
+    ``SlabIO.metadata_commit`` with ``Array has been deleted``.
+    """
+    import h5py
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from file_io._slab_io_ffi import _FfiBackend, _publish_metadata
+
+    devs = jax.devices()[:1]
+    mesh = Mesh(np.array(devs).reshape(1, 1), ("x", "y"))
+    sh = NamedSharding(mesh, P(None, None, None))
+    sh1 = NamedSharding(mesh, P(None))
+
+    arr_val = (np.arange(9 * 6 * 6, dtype=np.float64) + 1j * 0.5).reshape(9, 6, 6)
+    attr_val = np.array([1.0 + 2.0j, -3.5 + 0.25j], dtype=np.complex128)
+    A = jax.device_put(jnp.asarray(arr_val), sh)
+    B = jax.device_put(jnp.asarray(attr_val), sh1)
+
+    # Exercise exact _FfiBackend deferred-write & write_attr snapshotting without requiring PHDF5 C++.
+    backend = object.__new__(_FfiBackend)
+    backend.mode = "a"
+    backend.mesh = mesh
+    backend.fh = 0
+    backend._geom_init()
+    backend._remember_geom("W0_qmunu", (9, 6, 6), np.complex128)
+    backend._phdf5_written_names = set()
+    backend._deferred_slab_writes = []
+    backend._deferred_slab_bytes = 0
+    backend._deferred_slab_names = set()
+    backend._deferred_attrs = []
+    backend._deferred_ds_attrs = []
+
+    backend.write_slab("W0_qmunu", A, offset=(0, 0, 0), valid_shape=(9, 6, 6), require_finite=True)
+    backend.write_attr("whead", B)
+    assert len(backend._deferred_slab_writes) == 1
+    assert len(backend._deferred_attrs) == 1
+
+    # Caller frees original JAX arrays BEFORE close/metadata commit (exact gw_output.py:1905 pattern).
+    A.delete()
+    B.delete()
+    assert A.is_deleted() and B.is_deleted()
+
+    h5_path = str(tmp_path / "interactions_p1.h5")
+    with h5py.File(h5_path, "w") as f:
+        f.create_dataset("W0_qmunu", shape=(9, 6, 6), dtype=np.complex128)
+
+    _publish_metadata(h5_path, backend._deferred_attrs, backend._deferred_ds_attrs, backend._deferred_slab_writes)
+    with h5py.File(h5_path, "r") as f:
+        np.testing.assert_allclose(f["W0_qmunu"][:], arr_val, rtol=0, atol=0)
+        np.testing.assert_allclose(f["whead"][:], attr_val, rtol=0, atol=0)

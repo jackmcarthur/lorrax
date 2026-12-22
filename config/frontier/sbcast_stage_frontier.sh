@@ -346,6 +346,10 @@ if raw.startswith(b\"#!\" + old):
             if [[ -n "$hsa_lib" ]]; then
                 mkdir -p "$stage_dir/rocr-hmem"
                 ln -sfn "$hsa_lib" "$stage_dir/rocr-hmem/libhsa-runtime64.so"
+                aql_lib="${hsa_lib%/*}/libhsa-amd-aqlprofile64.so.1"
+                if [[ -f "$aql_lib" ]]; then
+                    ln -sfn "$aql_lib" "$stage_dir/rocr-hmem/libhsa-amd-aqlprofile64.so"
+                fi
             fi
             printf "%s\n" "$tar_sig" > "$ready_file"
         fi

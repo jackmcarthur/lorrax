@@ -260,6 +260,24 @@ for _select_gpu_shim in "${LORRAX_CUDART_SHIM:-}" "${LORRAX_ROCR_SHIM:-}"; do
             fi
             unset -v _select_gpu_dir _select_gpu_tmp
         fi
+        # Sibling unversioned libhsa-amd-aqlprofile64.so -> .so.1 for rocprofv3 --pmc.
+        if [[ "$_select_gpu_link" == */libhsa-runtime64.so ]]; then
+            _select_gpu_aql_target="${_select_gpu_target%/*}/libhsa-amd-aqlprofile64.so.1"
+            _select_gpu_aql_link="${_select_gpu_link%/*}/libhsa-amd-aqlprofile64.so"
+            if [[ -f "$_select_gpu_aql_target" &&
+                  "$(readlink "$_select_gpu_aql_link" 2>/dev/null)" != "$_select_gpu_aql_target" ]]; then
+                _select_gpu_aql_tmp="${_select_gpu_aql_link}.tmp.$$"
+                if ln -sfn "$_select_gpu_aql_target" "$_select_gpu_aql_tmp" 2>/dev/null &&
+                   mv -f "$_select_gpu_aql_tmp" "$_select_gpu_aql_link" 2>/dev/null; then
+                    :
+                else
+                    rm -f "$_select_gpu_aql_tmp" 2>/dev/null || true
+                    ln -sfn "$_select_gpu_aql_target" "$_select_gpu_aql_link" 2>/dev/null || true
+                fi
+                unset -v _select_gpu_aql_tmp
+            fi
+            unset -v _select_gpu_aql_target _select_gpu_aql_link
+        fi
         unset -v _select_gpu_link _select_gpu_target
     fi
 done

@@ -58,6 +58,34 @@ pmc: FETCH_SIZE WRITE_SIZE
 pmc: TCC_HIT TCC_MISS GRBM_GUI_ACTIVE SQ_WAVES
 """
 
+#: Non-deprecated 3-pass YAML input for ROCm 7.x ``rocprofv3 -i <pmc.yaml>``.
+GFX90A_PMC_YAML_TEXT = """\
+# 3-pass AMD MI250X (gfx90a) hardware PMU roofline counters for `rocprofv3 -i <file.yaml>`
+jobs:
+  - pmc:
+      - SQ_INSTS_VALU_MFMA_MOPS_F64
+      - SQ_INSTS_VALU_ADD_F64
+      - SQ_INSTS_VALU_MUL_F64
+      - SQ_INSTS_VALU_FMA_F64
+  - pmc:
+      - FETCH_SIZE
+      - WRITE_SIZE
+  - pmc:
+      - TCC_HIT
+      - TCC_MISS
+      - GRBM_GUI_ACTIVE
+      - SQ_WAVES
+"""
+
+#: Non-deprecated 3-pass JSON structure for ROCm 7.x ``rocprofv3 -i <pmc.json>``.
+GFX90A_PMC_JSON_JOBS: dict[str, Any] = {
+    "jobs": [
+        {"pmc": ["SQ_INSTS_VALU_MFMA_MOPS_F64", "SQ_INSTS_VALU_ADD_F64", "SQ_INSTS_VALU_MUL_F64", "SQ_INSTS_VALU_FMA_F64"]},
+        {"pmc": ["FETCH_SIZE", "WRITE_SIZE"]},
+        {"pmc": ["TCC_HIT", "TCC_MISS", "GRBM_GUI_ACTIVE", "SQ_WAVES"]},
+    ]
+}
+
 _COUNTER_ALIASES: dict[str, str] = {
     "SQ_INSTS_VALU_MFMA_MOPS_F64": "SQ_INSTS_VALU_MFMA_MOPS_F64",
     "SQ_INSTS_VALU_ADD_F64": "SQ_INSTS_VALU_ADD_F64",
@@ -77,10 +105,20 @@ _COUNTER_ALIASES: dict[str, str] = {
 
 
 def emit_pmc_input(path: str | Path) -> Path:
-    """Write the 3-pass ``gfx90a`` ``rocprofv3 -i`` counter file to ``path``."""
+    """Write the 3-pass ``gfx90a`` ``rocprofv3 -i`` counter file to ``path``.
+
+    Emits non-deprecated YAML for ``.yaml``/``.yml``, JSON for ``.json``, and
+    the legacy ``pmc:`` text format for ``.txt`` or other suffixes.
+    """
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(GFX90A_PMC_INPUT_TEXT, encoding="utf-8")
+    suf = out.suffix.lower()
+    if suf in (".yaml", ".yml"):
+        out.write_text(GFX90A_PMC_YAML_TEXT, encoding="utf-8")
+    elif suf == ".json":
+        out.write_text(json.dumps(GFX90A_PMC_JSON_JOBS, indent=2) + "\n", encoding="utf-8")
+    else:
+        out.write_text(GFX90A_PMC_INPUT_TEXT, encoding="utf-8")
     return out
 
 
@@ -472,8 +510,8 @@ def _ingest_sqlite(path: Path, state: dict[str, Any]) -> None:
                         src_pts.extend((st, en))
                         state["dma_intervals"].append((st, en))
 
-        # ROCTX regions
-        reg_tbl = _find_table(tables, ("rocpd_region", "rocpd_roctx", "regions"))
+        # ROCTX regions (prefer resolved `regions` view when present in ROCm 7.x)
+        reg_tbl = _find_table(tables, ("regions", "rocpd_region", "rocpd_roctx"))
         if reg_tbl:
             cols = _table_columns(conn, reg_tbl)
             name_c = _pick_col(cols, ("name", "message", "region_name", "name_id", "message_id"))
@@ -812,7 +850,10 @@ def analyze_inputs(
     for p in db_paths:
         path = Path(p)
         if path.is_dir():
-            for child in sorted(path.glob("*.db")):
+            # Strictly bounded lookup: top-level *.db plus 1-level pass_*/*.db
+            # emitted by multi-pass `rocprofv3 -i pmc.yaml` (never recursive rglob).
+            found = sorted(set(path.glob("*.db")) | set(path.glob("pass_*/*.db")))
+            for child in found:
                 _ingest_sqlite(child, state)
         elif path.is_file():
             _ingest_sqlite(path, state)
@@ -821,7 +862,8 @@ def analyze_inputs(
     for p in csv_paths:
         path = Path(p)
         if path.is_dir():
-            for child in sorted(path.glob("*.csv")):
+            found = sorted(set(path.glob("*.csv")) | set(path.glob("pass_*/*.csv")))
+            for child in found:
                 _ingest_csv(child, state)
         elif path.is_file():
             _ingest_csv(path, state)

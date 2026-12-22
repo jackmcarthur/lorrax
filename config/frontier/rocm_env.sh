@@ -82,6 +82,23 @@ else
             ln -sfn "$_lorrax_hsa" "$_lorrax_link" 2>/dev/null || true
         fi
     fi
+    # Also materialize unversioned libhsa-amd-aqlprofile64.so -> .so.1 in the
+    # same node-local shim dir (ROCm pip wheels strip unversioned .so symlinks,
+    # causing rocprofv3 --pmc to abort with "aqlprofile API table load failed").
+    _lorrax_aql="$(dirname "$_lorrax_hsa")/libhsa-amd-aqlprofile64.so.1"
+    if [ -f "$_lorrax_aql" ]; then
+        _lorrax_aql_link="$_lorrax_shim/libhsa-amd-aqlprofile64.so"
+        if ! ([ -L "$_lorrax_aql_link" ] && [ "$(readlink "$_lorrax_aql_link" 2>/dev/null || true)" = "$_lorrax_aql" ]); then
+            _lorrax_aql_tmp="$_lorrax_shim/.libhsa-amd-aqlprofile64.so.tmp.$$"
+            if ln -sfn "$_lorrax_aql" "$_lorrax_aql_tmp" 2>/dev/null \
+                && mv -f "$_lorrax_aql_tmp" "$_lorrax_aql_link" 2>/dev/null; then
+                :
+            else
+                rm -f "$_lorrax_aql_tmp" 2>/dev/null || true
+                ln -sfn "$_lorrax_aql" "$_lorrax_aql_link" 2>/dev/null || true
+            fi
+        fi
+    fi
     export LORRAX_ROCR_SHIM="$_lorrax_link=$_lorrax_hsa"
     case ":${LD_LIBRARY_PATH:-}:" in
         *":$_lorrax_shim:"*) ;;

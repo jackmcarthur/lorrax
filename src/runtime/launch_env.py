@@ -184,9 +184,20 @@ def ensure_rocr_shim(spec: str) -> bool:
 
     Mirrors :func:`ensure_cudart_shim` for multi-node ROCm launches whose
     ``config/frontier/rocm_env.sh`` puts node-local ``rocr-hmem`` on
-    ``LD_LIBRARY_PATH`` and exports ``LORRAX_ROCR_SHIM``.
+    ``LD_LIBRARY_PATH`` and exports ``LORRAX_ROCR_SHIM``. Also materializes the
+    sibling unversioned ``libhsa-amd-aqlprofile64.so`` symlink when the ROCm
+    wheel ships ``libhsa-amd-aqlprofile64.so.1`` alongside ``libhsa-runtime64.so.1``
+    so ``rocprofv3 --pmc`` hardware counters resolve ``kAqlProfileLib``.
     """
-    return _ensure_hmem_shim(spec)
+    ok = _ensure_hmem_shim(spec)
+    if ok and "=" in spec:
+        link, target = spec.split("=", 1)
+        link, target = link.strip(), target.strip()
+        aql_target = os.path.join(os.path.dirname(target), "libhsa-amd-aqlprofile64.so.1")
+        if os.path.isfile(aql_target):
+            aql_link = os.path.join(os.path.dirname(link), "libhsa-amd-aqlprofile64.so")
+            _ensure_hmem_shim(f"{aql_link}={aql_target}")
+    return ok
 
 
 def _nvme_disabled(env: Mapping[str, str]) -> bool:

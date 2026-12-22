@@ -36,10 +36,11 @@ from typing import Any, Callable
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _ROCTX_CANDIDATES = (
+    "librocprofiler-sdk-roctx.so.1",
     "librocprofiler-sdk-roctx.so",
     "librocprofiler-sdk-roctx.so.0",
-    "libroctx64.so",
     "libroctx64.so.4",
+    "libroctx64.so",
 )
 
 _WORLD_SIZE_ENVS = (
@@ -104,7 +105,28 @@ class RoctxTracer:
                     mark_fn.restype = None
                 self._mark_fn = mark_fn
 
+    def _candidate_search_dirs(self) -> list[Path]:
+        dirs: list[Path] = []
+        try:
+            import _rocm_sdk_core  # type: ignore[import-not-found]
+
+            sdk_lib = Path(_rocm_sdk_core.__file__).resolve().parent / "lib"
+            if sdk_lib.is_dir():
+                dirs.append(sdk_lib)
+        except Exception:  # noqa: BLE001
+            pass
+        rocm_path = str(os.environ.get("ROCM_PATH", "") or "").strip()
+        if rocm_path:
+            p = Path(rocm_path) / "lib"
+            if p.is_dir() and p not in dirs:
+                dirs.append(p)
+        opt_rocm = Path("/opt/rocm/lib")
+        if opt_rocm.is_dir() and opt_rocm not in dirs:
+            dirs.append(opt_rocm)
+        return dirs
+
     def _load_roctx(self) -> ctypes.CDLL | None:
+        # 1. Standard dynamic loader search (LD_LIBRARY_PATH / RPATH / system).
         for cand in _ROCTX_CANDIDATES:
             try:
                 lib = ctypes.CDLL(cand, mode=ctypes.RTLD_LOCAL)
@@ -112,6 +134,19 @@ class RoctxTracer:
                 return lib
             except OSError:
                 continue
+        # 2. Wheel-bundled _rocm_sdk_core/lib and $ROCM_PATH/lib (explicit
+        #    single-path joins; no filesystem walk).
+        for base in self._candidate_search_dirs():
+            for cand in _ROCTX_CANDIDATES:
+                full = base / cand
+                if not full.is_file():
+                    continue
+                try:
+                    lib = ctypes.CDLL(str(full), mode=ctypes.RTLD_LOCAL)
+                    self.lib_name = str(full)
+                    return lib
+                except OSError:
+                    continue
         return None
 
     @property
@@ -282,6 +317,14 @@ def main(argv: list[str] | None = None) -> int:
     import runtime
 
     tracer = RoctxTracer(prefix=args.prefix)
+    if tracer.active:
+        print(f"[roctx_driver] ROCTX active via {tracer.lib_name}", file=sys.stderr, flush=True)
+    else:
+        print(
+            "[roctx_driver] WARNING: no ROCTX shared library found (probed LD_LIBRARY_PATH, "
+            "_rocm_sdk_core/lib, $ROCM_PATH/lib); ROCTX ranges will be no-op.",
+            file=sys.stderr, flush=True,
+        )
     install_timing_hooks(tracer)
     if args.hooks:
         specs = json.loads(Path(args.hooks).read_text(encoding="utf-8"))
