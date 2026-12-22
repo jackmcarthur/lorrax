@@ -55,10 +55,9 @@ def test_w47_lg_project_bounds_split_nt_stores_and_cache_key() -> None:
     # Headerless NVRTC/hipRTC invariant preserved.
     assert "#include" not in kh
 
-    # Split bounds: CUDA keeps (256, 4), ROCm gets PT0=(256, 6) and PT1=(256, 2).
-    assert "#define LRX_LG_BOUNDS_PT0 __launch_bounds__(LRX_LG_NT, 4)" in kh
+    # Split bounds: CUDA keeps (256, 4), ROCm gets PT0=(256, 4) (0 B scratch spill) and PT1=(256, 2).
+    assert kh.count("#define LRX_LG_BOUNDS_PT0 __launch_bounds__(LRX_LG_NT, 4)") == 2
     assert "#define LRX_LG_BOUNDS_PT1 __launch_bounds__(LRX_LG_NT, 4)" in kh
-    assert "#define LRX_LG_BOUNDS_PT0 __launch_bounds__(LRX_LG_NT, 6)" in kh
     assert "#define LRX_LG_BOUNDS_PT1 __launch_bounds__(LRX_LG_NT, 2)" in kh
 
     # Every pt0 / copy_trim entrypoint uses LRX_LG_BOUNDS_PT0; every pt1 uses LRX_LG_BOUNDS_PT1.
@@ -105,7 +104,7 @@ def test_w47_lg_project_bounds_split_nt_stores_and_cache_key() -> None:
     assert "lrx_store_z(p_sum, d1," in presum_body
 
     # Cache key bumped for fresh Frontier HSACO rebuild.
-    assert 'prog.extra_key = "lg-project-v3";' in cc
+    assert 'prog.extra_key = "lg-project-v4";' in cc
 
 
 # ---------------------------------------------------------------------------

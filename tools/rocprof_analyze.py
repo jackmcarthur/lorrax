@@ -426,9 +426,10 @@ def _ingest_sqlite(path: Path, state: dict[str, Any]) -> None:
             agpr_c = _pick_col(cols, ("accum_vgpr_count", "agpr_count", "agpr"))
             sgpr_c = _pick_col(cols, ("sgpr_count", "sgpr"))
             lds_c = _pick_col(cols, ("group_segment_size", "lds_size", "static_lds_size"))
+            scratch_c = _pick_col(cols, ("private_segment_size", "scratch_size", "scratch_bytes"))
             wg_c = _pick_col(cols, ("workgroup_size", "workgroup_size_x"))
             if id_c and name_c:
-                sel = [id_c, name_c] + [c for c in (vgpr_c, agpr_c, sgpr_c, lds_c, wg_c) if c]
+                sel = [id_c, name_c] + [c for c in (vgpr_c, agpr_c, sgpr_c, lds_c, scratch_c, wg_c) if c]
                 q = "SELECT " + ", ".join(f'"{c}"' for c in sel) + f' FROM "{kinfo_tbl}"'
                 for row in conn.execute(q):
                     kid = _safe_int(row[0])
@@ -444,6 +445,7 @@ def _ingest_sqlite(path: Path, state: dict[str, Any]) -> None:
                         ("agpr", agpr_c),
                         ("sgpr", sgpr_c),
                         ("lds_bytes", lds_c),
+                        ("scratch_bytes", scratch_c),
                         ("workgroup_size", wg_c),
                     ):
                         if col:

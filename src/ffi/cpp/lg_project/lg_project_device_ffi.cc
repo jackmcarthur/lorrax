@@ -71,7 +71,7 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
         "lrx_lg_copy_trim_z", "lrx_lg_copy_trim_c",
     };
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch)};
-    prog.extra_key = "lg-project-v3";
+    prog.extra_key = "lg-project-v4";
 
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);

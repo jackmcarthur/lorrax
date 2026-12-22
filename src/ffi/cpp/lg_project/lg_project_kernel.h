@@ -46,7 +46,8 @@
 #else
 #define LRX_LG_BOUNDS __launch_bounds__(LRX_LG_NT, 2)
 #if defined(__AMDGCN__) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC_RTC__)
-#define LRX_LG_BOUNDS_PT0 __launch_bounds__(LRX_LG_NT, 6)
+// 4 waves/SIMD (128 VGPR cap -> 0 B scratch spill on gfx90a; 6 waves/SIMD spilled 76 B/thr).
+#define LRX_LG_BOUNDS_PT0 __launch_bounds__(LRX_LG_NT, 4)
 #else
 #define LRX_LG_BOUNDS_PT0 __launch_bounds__(LRX_LG_NT, 2)
 #endif

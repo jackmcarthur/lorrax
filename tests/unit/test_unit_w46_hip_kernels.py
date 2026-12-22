@@ -270,7 +270,7 @@ def test_w46_lg_project_minb2_pingpong_and_empty_launch_guard() -> None:
     assert "const bool run_copy_trim = can_presum && !skip_copy_trim;" in cc
     assert "if (can_presum) {" in cc
     assert "if (run_copy_trim) {" in cc
-    assert 'prog.extra_key = "lg-project-v3"' in cc
+    assert 'prog.extra_key = "lg-project-v4"' in cc
 
 
 def test_w46_rtc_build_jittered_exponential_backoff() -> None:
