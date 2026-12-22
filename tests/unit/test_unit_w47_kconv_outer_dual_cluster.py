@@ -292,7 +292,7 @@ def test_rocm_kconv_outer_v5_occupancy_vgpr_trim_and_tgroups_cosched(tmp_path):
         "static constexpr int kMfmaTileMax = 8;",
         "static constexpr int kMfmaTileMaxHighOcc = 4;",
         "static constexpr int kMaxCBlocks = 8;",
-        'prog.extra_key = "kconv-outer-v5";',
+        'prog.extra_key = "kconv-outer-v6";',
         "std::min(b->tile.bpc, b->minb)",
     ):
         assert tok in rocm_cc, f"missing {tok!r} in kconv_outer_rocm_ffi.cc"
@@ -301,7 +301,7 @@ def test_rocm_kconv_outer_v5_occupancy_vgpr_trim_and_tgroups_cosched(tmp_path):
     )
 
     # Device kernel invariants: LRX_KBOX_NO_UNROLL_DFT before kbox_stage.cuh, HIP waves/EU
-    # launch bounds, VGPR trims, V prefetch, Pc prefetch & pipelining, sched barriers.
+    # launch bounds, zero-spill LICM barrier (lrx_tid_in_phase), saddr32, sched barriers.
     no_unroll_pos = rocm_h.find("#define LRX_KBOX_NO_UNROLL_DFT 1")
     kbox_inc_pos = rocm_h.find('#include "kbox_stage.cuh"')
     assert 0 <= no_unroll_pos < kbox_inc_pos
@@ -309,12 +309,13 @@ def test_rocm_kconv_outer_v5_occupancy_vgpr_trim_and_tgroups_cosched(tmp_path):
         "#define LRX_WAVES_PER_EU",
         "#define LRX_LAUNCH_BOUNDS __launch_bounds__(LRX_NT, LRX_WAVES_PER_EU)",
         "__builtin_amdgcn_sched_barrier(0)",
-        "constexpr bool kPrefetchV = (TR * n <= LRX_NT) && (NX <= kPrefetchMaxNx);",
-        "auto prefetch_pc0 = [&]()",
+        "int lrx_tid_in_phase(int salt)",
+        "lrx_ld_c2_u32(",
         "rq += rk;",
         "lrx_sched_barrier();",
     ):
         assert tok in rocm_h, f"missing {tok!r} in kconv_outer_kernel.h"
+    assert "auto prefetch_pc0" not in rocm_h
     assert "__launch_bounds__(LRX_NT, 1)" not in rocm_h
     assert "#pragma unroll 4" not in rocm_h
 

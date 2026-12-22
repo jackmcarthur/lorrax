@@ -884,7 +884,7 @@ def probe_lru_cache_internals(*, lru_mod=None) -> tuple[bool, str]:
         put_params = tuple(inspect.signature(orig_put).parameters)
     except (TypeError, ValueError) as exc:
         return False, f"LRUCache.put signature unreadable ({exc})"
-    if put_params != ("self", "key", "value"):
+    if put_params not in (("self", "key", "value"), ("self", "key", "val")):
         return False, f"LRUCache.put has unexpected parameters {put_params!r}"
     evict_fn = getattr(cls, "_evict_if_needed", None)
     if not callable(evict_fn):

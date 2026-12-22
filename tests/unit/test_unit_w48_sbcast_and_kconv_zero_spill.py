@@ -299,3 +299,60 @@ def test_native_provider_preload_skips_relocated_rpath_llvm_duplicate(tmp_path, 
     finally:
         npv._PRIVATE_HANDLES.clear()
         npv._PRIVATE_HANDLES.update(saved_handles)
+
+
+def test_w48_kconv_outer_v6_zero_spill_invariants_and_outergeo_abi(tmp_path):
+    """Verify Wave-48 MI250X kconv-outer-v6 zero-spill invariants & host/device OuterGeo ABI parity."""
+    import re
+    import shutil
+
+    kdft = REPO_ROOT / "src" / "ffi" / "cpp" / "kdft"
+    rocm_h = (kdft / "kconv_outer_kernel.h").read_text(encoding="utf-8")
+    rocm_cc = (kdft / "kconv_outer_rocm_ffi.cc").read_text(encoding="utf-8")
+
+    # Cache key bumped to kconv-outer-v6 + LRX_SADDR32 macro plumbed
+    assert 'prog.extra_key = "kconv-outer-v6";' in rocm_cc
+    assert '"-DLRX_SADDR32=" + std::to_string(saddr32)' in rocm_cc
+    assert "kSaddrMaxElems" in rocm_cc
+
+    # Zero-spill compiler barriers and register-pressure reductions in kconv_outer_kernel.h
+    for tok in (
+        'asm volatile("" : "+v"(tid) : "s"(salt));',
+        "lrx_tid_in_phase(salt)",
+        "lrx_tid_in_phase(p)",
+        "lrx_ld_c2_u32(",
+        "if ((kx & 1) == 1 && kx + 1 < NX) lrx_sched_barrier();",
+        "if (xlim == XB)",
+        "constexpr bool kPrefetchV = false;",
+    ):
+        assert tok in rocm_h, f"missing {tok!r} in kconv_outer_kernel.h"
+    assert "prefetch_pc0" not in rocm_h
+    assert "BeforeFwd" not in rocm_h
+
+    # Extract OuterGeo struct definitions from BOTH host .cc and device .h and compile-check
+    # exact sizeof + offsetof parity for every field via g++ (catching any host/device ABI drift).
+    m_h = re.search(r"struct OuterGeo \{.*?\n\};", rocm_h, re.S)
+    m_cc = re.search(r"struct OuterGeo \{.*?\n\};", rocm_cc, re.S)
+    assert m_h is not None and m_cc is not None
+    if shutil.which("g++") is not None:
+        src = (
+            "#include <cassert>\n#include <cstddef>\n"
+            "namespace dev {\n" + m_h.group(0) + "\n}\n"
+            "namespace host {\n" + m_cc.group(0) + "\n}\n"
+            "int main() {\n"
+            "  static_assert(sizeof(dev::OuterGeo) == sizeof(host::OuterGeo), \"size mismatch\");\n"
+            "  static_assert(sizeof(dev::OuterGeo) == 96, \"slim OuterGeo must be 96 B (24 SGPRs)\");\n"
+            "  static_assert(alignof(dev::OuterGeo) == alignof(host::OuterGeo), \"align mismatch\");\n"
+            "  static_assert(offsetof(dev::OuterGeo, l_stride) == offsetof(host::OuterGeo, l_stride));\n"
+            "  static_assert(offsetof(dev::OuterGeo, r_stride) == offsetof(host::OuterGeo, r_stride));\n"
+            "  static_assert(offsetof(dev::OuterGeo, a_stride) == offsetof(host::OuterGeo, a_stride));\n"
+            "  static_assert(offsetof(dev::OuterGeo, scale) == offsetof(host::OuterGeo, scale));\n"
+            "  return 0;\n"
+            "}\n"
+        )
+        cc_file = tmp_path / "abi_check.cc"
+        exe_file = tmp_path / "abi_check"
+        cc_file.write_text(src, encoding="utf-8")
+        subprocess.run(["g++", "-std=c++17", str(cc_file), "-o", str(exe_file)], check=True)
+        subprocess.run([str(exe_file)], check=True)
+

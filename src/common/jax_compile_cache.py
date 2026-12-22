@@ -688,7 +688,13 @@ def _install_atomic_lru_cache_put_patch() -> None:
             raise
 
     @functools.wraps(orig_put)
-    def _atomic_put(self, key: str, value: bytes) -> None:
+    def _atomic_put(self, key: str, value: bytes | None = None, *, val: bytes | None = None) -> None:
+        if value is not None and val is not None:
+            raise TypeError("LRUCache.put() received both 'value' and 'val'")
+        if value is None:
+            value = val
+        if value is None:
+            raise TypeError("LRUCache.put() missing required bytes argument 'value'/'val'")
         if (
             not getattr(self, "_is_local", True)
             or not hasattr(self, "path")

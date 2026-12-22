@@ -110,7 +110,7 @@ def test_w46_mode6_plane_2bank_budget_and_source() -> None:
 def test_w46_kconv_outer_load_t_zero_shfl_and_fused_x() -> None:
     kh = _read("kdft/kconv_outer_kernel.h")
     cc = _read("kdft/kconv_outer_rocm_ffi.cc")
-    assert 'prog.extra_key = "kconv-outer-v5"' in cc
+    assert 'prog.extra_key = "kconv-outer-v6"' in cc
 
     # Extract load_t body and verify zero __shfl calls inside load_t (replaced by 2x2 L1 broadcast)
     m = re.search(r"void load_t\b.*?^\}", kh, flags=re.S | re.M)

@@ -65,15 +65,17 @@ static ffi::Error fail(const char* gate, const std::string& why,
 
 // The device struct of kconv_outer_kernel.h, field for field.
 struct OuterGeo {
-    long long na, mx, nb, my;
-    long long nxb, nyb;
-    long long ngrp, per;
-    long long items, combos;
-    long long nc;
-    long long bt, t_groups, n_cblk, work;
+    int na, mx, nb, my;
+    int nxb, nyb;
+    int ngrp, per;
+    int items, combos;
+    int nc;
+    int bt, t_groups, n_cblk, work;
+    int _pad;
     long long l_stride, r_stride, a_stride;
     double scale;
 };
+static constexpr int64_t kSaddrMaxElems = (1LL << 28) - (1LL << 20);  // < 4 GiB / 16 B with partial-tile margin
 
 struct Tile {
     int xb = 0, yb = 0, bpc = 0;
@@ -215,16 +217,16 @@ struct Built {
     int n_cblk = 1;
     int nc_chunk = 1;
 };
-using Key = std::tuple<int, int, int, int, int, int, int, int>;   // dev, nkx, nky, nkz, K, conj, decode nc (0: U), vreal
+using Key = std::tuple<int, int, int, int, int, int, int, int, int>;  // dev, nkx, nky, nkz, K, conj, decode nc (0: U), vreal, saddr32
 static std::mutex g_mu;
 static std::map<Key, Built> g_cache;
 static std::map<Key, std::string> g_fail;
 
-static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int vreal, std::string_view cache_dir,
-                        const Built** out) {
+static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int vreal, int saddr32,
+                        std::string_view cache_dir, const Built** out) {
     int dev = 0;
     LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
-    const Key key{dev, nkx, nky, nkz, K, conj, nc, vreal};
+    const Key key{dev, nkx, nky, nkz, K, conj, nc, vreal, saddr32};
     {
         std::lock_guard<std::mutex> lock(g_mu);
         if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
@@ -356,8 +358,9 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
                  "-DLRX_DECODE_MFMA=" + std::to_string(use_mfma),
                  "-DLRX_MB_CHUNK=" + std::to_string(mb_chunk),
                  "-DLRX_NC_CHUNK=" + std::to_string(nc_chunk),
-                 "-DLRX_E_KC=" + std::to_string(e_kc)};
-    prog.extra_key = "kconv-outer-v5";
+                 "-DLRX_E_KC=" + std::to_string(e_kc),
+                 "-DLRX_SADDR32=" + std::to_string(saddr32)};
+    prog.extra_key = "kconv-outer-v6";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
@@ -366,7 +369,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
         name << dir << "/kconv_outer_" << (nc > 0 ? "decode_" : "") << nkx << "x" << nky << "x" << nkz << "_K" << K
              << (nc > 0 ? "_nc" + std::to_string(nc) : std::string()) << (conj ? "_conj" : "")
              << (vreal ? "_vr" : "") << (use_mfma ? "_mfma" : "") << "_r" << reg_mode
-             << (bank_xor ? "_bx" : "")
+             << (bank_xor ? "_bx" : "") << (saddr32 ? "" : "_a64")
              << "_" << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
         path = name.str();
     }
@@ -427,7 +430,11 @@ static ffi::Error check(ffi::AnyBuffer L, ffi::AnyBuffer R, ffi::AnyBuffer V, in
     const int64_t na = ld[lo + 1], mx = ld[lo + 2], k = ld[lo + 3], nb = rd[ro + 2], my = rd[ro + 3];
     if (ld[lo + 0] != nk || rd[ro + 0] != nk || rd[ro + 1] != k || vd[0] != mx || vd[1] != my || vd[2] != nk || k < 1)
         return bad("want L ([bl,]nk,na,mx,K), R ([br,]nk,K,nb,my), V (mx,my,nk) with nk = nkx*nky*nkz, K >= 1");
-    g->na = na; g->mx = mx; g->nb = nb; g->my = my;
+    if (na >= (1LL << 31) || mx >= (1LL << 31) || nb >= (1LL << 31) || my >= (1LL << 31) ||
+        k >= (1LL << 31) || bl >= (1LL << 31) || br >= (1LL << 31))
+        return bad("operand dimensions exceed int32 OuterGeo range");
+    g->na = static_cast<int>(na); g->mx = static_cast<int>(mx);
+    g->nb = static_cast<int>(nb); g->my = static_cast<int>(my);
     *K = k;
     *bl_out = bl;
     *br_out = br;
@@ -457,20 +464,28 @@ static ffi::Error KleadOuter(lrx::gpu::Stream stream, ffi::AnyBuffer L, ffi::Any
     if (U->element_type() != ffi::DataType::C128 || ud.size() != 5 || ud[0] != nk || ud[1] != g.na ||
         ud[2] != g.mx || ud[3] != g.nb || ud[4] != g.my)
         return fail("kdft-kconv-outer-operands", "want U (nk,na,mx,nb,my) c128", ffi::ErrorCode::kInvalidArgument);
-    if (g.na * g.mx * g.nb * g.my == 0) return ffi::Error::Success();
+    if (g.na == 0 || g.mx == 0 || g.nb == 0 || g.my == 0) return ffi::Error::Success();
+    const int saddr32 = (nk * g.na * g.mx * K < kSaddrMaxElems && nk * K * g.nb * g.my < kSaddrMaxElems) ? 1 : 0;
     const Built* b = nullptr;
     FFI_RETURN_IF_ERROR(build(static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz), static_cast<int>(K),
-                              conj_r ? 1 : 0, 0, vreal, cubin_dir, &b));
-    g.nxb = (g.mx + b->tile.xb - 1) / b->tile.xb;
-    g.nyb = (g.my + b->tile.yb - 1) / b->tile.yb;
+                              conj_r ? 1 : 0, 0, vreal, saddr32, cubin_dir, &b));
+    const long long nxb = ((long long)g.mx + b->tile.xb - 1) / b->tile.xb;
+    const long long nyb = ((long long)g.my + b->tile.yb - 1) / b->tile.yb;
     // Groups of (x block, a) pairs per (y block, b): about eight resident waves of items (the CUDA rule).
     const long long slots = static_cast<long long>(lrx::gpu::current_device_multiprocessor_count()) * b->tile.bpc;
-    const long long base = g.nb * g.nyb, pairs = g.na * g.nxb;
-    g.ngrp = std::max(1LL, std::min(pairs, (8 * slots + base - 1) / base));
-    g.per = (pairs + g.ngrp - 1) / g.ngrp;
-    g.ngrp = std::max(1LL, (pairs + g.per - 1) / g.per);
-    g.items = base * g.ngrp;
-    g.combos = g.items;
+    const long long base = (long long)g.nb * nyb, pairs = (long long)g.na * nxb;
+    long long ngrp = std::max(1LL, std::min(pairs, (8 * slots + base - 1) / base));
+    const long long per = (pairs + ngrp - 1) / ngrp;
+    ngrp = std::max(1LL, (pairs + per - 1) / per);
+    const long long items = base * ngrp;
+    if (pairs >= (1LL << 31) || items >= (1LL << 31))
+        return fail("kdft-kconv-outer-operands", "too many (pair, item) blocks for int32 OuterGeo");
+    g.nxb = static_cast<int>(nxb);
+    g.nyb = static_cast<int>(nyb);
+    g.ngrp = static_cast<int>(ngrp);
+    g.per = static_cast<int>(per);
+    g.items = static_cast<int>(items);
+    g.combos = static_cast<int>(items);
     g.nc = 0;
     g.bt = 1; g.t_groups = 1; g.n_cblk = 1; g.work = g.items;
     g.l_stride = 0; g.r_stride = 0; g.a_stride = 0;
@@ -510,19 +525,25 @@ static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocato
         pd[1] < 1)
         return fail("kdft-kconv-outer-operands", "want Pc (nk,nc,na,mx) and A ([bt,]nk,nc,nb,my) c128",
                     ffi::ErrorCode::kInvalidArgument);
-    g.nc = pd[1];
-    if (bt * g.na * g.mx * g.nb * g.my == 0) {
+    if (pd[1] >= (1LL << 31) || bt >= (1LL << 31))
+        return fail("kdft-kconv-outer-operands", "nc or bt exceeds int32 OuterGeo range",
+                    ffi::ErrorCode::kInvalidArgument);
+    g.nc = static_cast<int>(pd[1]);
+    if (bt == 0 || g.na == 0 || g.mx == 0 || g.nb == 0 || g.my == 0) {
         if (A->size_bytes() > 0) {
             LORRAX_GPU_CHECK(lrx::gpu::memset_async(A->untyped_data(), 0, A->size_bytes(), stream));
         }
         return ffi::Error::Success();
     }
+    const int saddr32 = (nk * g.na * g.mx * K < kSaddrMaxElems &&
+                         nk * K * g.nb * g.my < kSaddrMaxElems &&
+                         nk * g.nc * g.na * g.mx < kSaddrMaxElems) ? 1 : 0;
     const Built* b = nullptr;
     FFI_RETURN_IF_ERROR(build(static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz), static_cast<int>(K),
-                              conj_r ? 1 : 0, static_cast<int>(g.nc), vreal, cubin_dir, &b));
-    g.nxb = (g.mx + b->tile.xb - 1) / b->tile.xb;
-    g.nyb = (g.my + b->tile.yb - 1) / b->tile.yb;
-    const long long items = g.nb * g.nyb, pairs = g.na * g.nxb;
+                              conj_r ? 1 : 0, g.nc, vreal, saddr32, cubin_dir, &b));
+    const long long nxb = ((long long)g.mx + b->tile.xb - 1) / b->tile.xb;
+    const long long nyb = ((long long)g.my + b->tile.yb - 1) / b->tile.yb;
+    const long long items = (long long)g.nb * nyb, pairs = (long long)g.na * nxb;
     const long long n_cblk = b->n_cblk;
     const long long citems = n_cblk * items;
     const long long slot_bytes = nk * b->nc_chunk * b->tile.yb * 16;
@@ -534,22 +555,27 @@ static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocato
     const long long resident = static_cast<long long>(lrx::gpu::current_device_multiprocessor_count()) * eff_bpc;
     const long long v_unit_bytes = static_cast<long long>(b->tile.xb) * b->tile.yb * nk * (vreal ? 8LL : 16LL);
     const DecodePlan dp = plan_decode_grid(
-        citems, pairs, bt, resident, slot_bytes, nk * g.na * g.mx * g.nb * g.my * 16,
-        v_unit_bytes, g.nxb, g.nb * n_cblk, g.nyb);
-    g.ngrp = dp.ngrp;
-    g.t_groups = dp.t_groups;
-    g.n_cblk = n_cblk;
-    g.per = (pairs + g.ngrp - 1) / g.ngrp;
-    g.items = items;
-    g.combos = citems * g.ngrp;
-    g.work = g.combos * g.t_groups;
-    g.bt = bt;
-    g.l_stride = bl > 1 ? nk * g.na * g.mx * K : 0;
-    g.r_stride = br > 1 ? nk * K * g.nb * g.my : 0;
-    g.a_stride = nk * g.nc * g.nb * g.my;
-    g.scale = scale;
-    if (g.work >= (int64_t(1) << 31) || bt * citems >= (int64_t(1) << 31))
+        citems, pairs, bt, resident, slot_bytes, nk * (long long)g.na * g.mx * g.nb * g.my * 16,
+        v_unit_bytes, nxb, (long long)g.nb * n_cblk, nyb);
+    const long long per = (pairs + dp.ngrp - 1) / dp.ngrp;
+    const long long combos = citems * dp.ngrp;
+    const long long work = combos * dp.t_groups;
+    if (pairs >= (int64_t(1) << 31) || work >= (int64_t(1) << 31) || bt * citems >= (int64_t(1) << 31))
         return fail("kdft-kconv-outer-operands", "too many (trial_group, phase, c_blk, item) blocks");
+    g.nxb = static_cast<int>(nxb);
+    g.nyb = static_cast<int>(nyb);
+    g.ngrp = static_cast<int>(dp.ngrp);
+    g.t_groups = static_cast<int>(dp.t_groups);
+    g.n_cblk = static_cast<int>(n_cblk);
+    g.per = static_cast<int>(per);
+    g.items = static_cast<int>(items);
+    g.combos = static_cast<int>(combos);
+    g.work = static_cast<int>(work);
+    g.bt = static_cast<int>(bt);
+    g.l_stride = bl > 1 ? nk * (long long)g.na * g.mx * K : 0;
+    g.r_stride = br > 1 ? nk * K * (long long)g.nb * g.my : 0;
+    g.a_stride = nk * (long long)g.nc * g.nb * g.my;
+    g.scale = scale;
     void* sp = nullptr;
     void* np = nullptr;
     if (g.ngrp > 1) {
@@ -589,7 +615,7 @@ extern "C" int LRX_C_ENTRY(lrx_kconv_outer_prebuild)(int dev, int nkx, int nky, 
         return say("could not select device " + std::to_string(dev));
     const lorrax_ffi::kconv_outer_rocm::Built* b = nullptr;
     const xla::ffi::Error e = lorrax_ffi::kconv_outer_rocm::build(
-        nkx, nky, nkz, K, conj ? 1 : 0, nc, vreal ? 1 : 0, cache_dir ? cache_dir : "", &b);
+        nkx, nky, nkz, K, conj ? 1 : 0, nc, vreal ? 1 : 0, /*saddr32=*/1, cache_dir ? cache_dir : "", &b);
     if (dev >= 0) lrx::gpu::set_device(prev);
     return e.success() ? 0 : say(e.message());
 }
