@@ -920,13 +920,16 @@ def test_w46_aqlprofile_sibling_shim_roctx_loader_and_multipass_yaml(tmp_path, m
         conn.execute("CREATE TABLE rocpd_kernel_dispatch (id INT, event_id INT, kernel_id INT, start INT, end INT)")
         conn.execute("CREATE TABLE rocpd_info_pmc (id INT, name TEXT)")
         conn.execute("CREATE TABLE rocpd_pmc_event (id INT, event_id INT, pmc_id INT, value REAL)")
-        conn.execute("CREATE TABLE regions (id INT, name TEXT, start INT, end INT)")
+        conn.execute("CREATE TABLE regions (id INT, name TEXT, start INT, end INT, extdata TEXT)")
         conn.execute("INSERT INTO rocpd_info_kernel VALUES (1, 'k_mfma')")
         conn.execute("INSERT INTO rocpd_kernel_dispatch VALUES (1, 10, 1, 1000, 1001000)")
         conn.execute("INSERT INTO rocpd_info_pmc VALUES (1, ?)", (cname,))
         conn.execute("INSERT INTO rocpd_pmc_event VALUES (1, 10, 1, ?)", (cval,))
         if idx == 1:
-            conn.execute("INSERT INTO regions VALUES (1, 'lorrax:bse_diag', 500, 1002000)")
+            conn.execute(
+                "INSERT INTO regions VALUES (1, 'roctxProcessRangeA', 500, 1002000, ?)",
+                (json.dumps({"message": "lorrax:bse_diag"}),),
+            )
         conn.commit()
         conn.close()
     rep = ana.analyze_inputs(db_paths=[mp_root])

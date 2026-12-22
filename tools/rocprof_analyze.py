@@ -510,22 +510,49 @@ def _ingest_sqlite(path: Path, state: dict[str, Any]) -> None:
                         src_pts.extend((st, en))
                         state["dma_intervals"].append((st, en))
 
-        # ROCTX regions (prefer resolved `regions` view when present in ROCm 7.x)
+        # ROCTX regions (prefer resolved `regions` view when present in ROCm 7.x;
+        # ROCm 7.14.1 stores `roctxRangeStartA` user strings in JSONB `extdata.message`
+        # while `name` is the generic API symbol `roctxProcessRangeA`).
         reg_tbl = _find_table(tables, ("regions", "rocpd_region", "rocpd_roctx"))
         if reg_tbl:
             cols = _table_columns(conn, reg_tbl)
             name_c = _pick_col(cols, ("name", "message", "region_name", "name_id", "message_id"))
             s_c = _pick_col(cols, ("start", "start_timestamp", "begin_timestamp"))
             e_c = _pick_col(cols, ("end", "end_timestamp", "complete_timestamp"))
+            ext_c = _pick_col(cols, ("extdata",))
             if name_c and s_c and e_c:
-                for n_raw, st_raw, en_raw in conn.execute(
-                    f'SELECT "{name_c}", "{s_c}", "{e_c}" FROM "{reg_tbl}"'
-                ):
+                rows_iter = None
+                if ext_c:
+                    try:
+                        rows_iter = conn.execute(
+                            f'SELECT "{name_c}", "{s_c}", "{e_c}", json("{ext_c}") FROM "{reg_tbl}"'
+                        )
+                    except sqlite3.OperationalError:
+                        rows_iter = conn.execute(
+                            f'SELECT "{name_c}", "{s_c}", "{e_c}", "{ext_c}" FROM "{reg_tbl}"'
+                        )
+                else:
+                    rows_iter = conn.execute(
+                        f'SELECT "{name_c}", "{s_c}", "{e_c}", NULL FROM "{reg_tbl}"'
+                    )
+                for n_raw, st_raw, en_raw, ext_raw in rows_iter:
                     st = _safe_int(st_raw)
                     en = _safe_int(en_raw)
                     if st is not None and en is not None and en > st:
                         src_pts.extend((st, en))
-                        rname = _resolve_str(n_raw, string_map, default="roctx_region")
+                        rname = ""
+                        if ext_raw:
+                            try:
+                                ext_txt = ext_raw.decode("utf-8", errors="replace") if isinstance(ext_raw, (bytes, bytearray)) else str(ext_raw)
+                                ext_obj = json.loads(ext_txt)
+                                if isinstance(ext_obj, dict):
+                                    msg = str(ext_obj.get("message") or "").strip()
+                                    if msg:
+                                        rname = msg
+                            except (ValueError, TypeError):
+                                pass
+                        if not rname:
+                            rname = _resolve_str(n_raw, string_map, default="roctx_region")
                         state["regions"].append((rname, st, en))
 
         # PMC counter definitions (rocpd_info_pmc)

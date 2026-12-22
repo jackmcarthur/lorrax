@@ -16,8 +16,8 @@ Mirrors ``nvtx_driver.py`` for AMD ROCm / Frontier:
 
 Usage on Frontier (P=1 only, after ``source config/frontier/gpu_env.sh``):
     srun -N 1 -n 1 -c 7 --gpus-per-task=1 --gpu-bind=closest --mpi=cray_shasta \\
-      rocprofv3 --kernel-trace --roctx-trace --memory-copy-trace --stats \\
-      --output-format sqlite -d ./rocprof_gw -- \\
+      rocprofv3 --kernel-trace --marker-trace --memory-copy-trace --stats \\
+      --output-format rocpd -d ./rocprof_gw -- \\
       python3 -u tools/roctx_driver.py gw.gw_jax -- -i gw.toml
 """
 from __future__ import annotations
@@ -82,11 +82,11 @@ class RoctxTracer:
 
     def __init__(self, *, lib: Any | None = None, prefix: str = "lorrax:") -> None:
         self.prefix = prefix
+        self.lib_name: str = "injected" if lib is not None else ""
         self._lib = lib if lib is not None else self._load_roctx()
         self._start_fn = None
         self._stop_fn = None
         self._mark_fn = None
-        self.lib_name: str = "injected" if lib is not None else ""
         if self._lib is not None:
             start_fn = getattr(self._lib, "roctxRangeStartA", None)
             stop_fn = getattr(self._lib, "roctxRangeStop", None)
