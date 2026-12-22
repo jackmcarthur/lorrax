@@ -16,8 +16,9 @@
 //                  - LRX_VTX: na x nb four-current vertex channels with per-k sgn_c.
 //
 // Compile-time constants (keyed options): LRX_MODE, LRX_ARM, LRX_NX, LRX_NY, LRX_NZ, LRX_NS,
-// LRX_NSR, LRX_TR, LRX_NT, LRX_NT2, LRX_TRY, LRX_QTP, LRX_LIVE, LRX_COMPLETE, LRX_VTX,
-// LRX_ACC_F64, LRX_M11F, LRX_M11Q.
+// LRX_NSR, LRX_TR, LRX_NT, LRX_NT2, LRX_MINB, LRX_QMINB, LRX_BANK_XOR, LRX_M11F_SMEM_SPIN,
+// LRX_M11F_ZERO_STATIC_LDS, LRX_TRY, LRX_QTP, LRX_LIVE, LRX_COMPLETE, LRX_VTX, LRX_ACC_F64,
+// LRX_M11F, LRX_M11Q.
 
 #include "kbox_stage.cuh"
 
@@ -27,6 +28,21 @@ struct alignas(16) lrx_c2 { double x, y; };
 #endif
 #ifndef LRX_NT2
 #define LRX_NT2 LRX_NT
+#endif
+#ifndef LRX_MINB
+#define LRX_MINB 1
+#endif
+#ifndef LRX_QMINB
+#define LRX_QMINB 1
+#endif
+#ifndef LRX_BANK_XOR
+#define LRX_BANK_XOR 0
+#endif
+#ifndef LRX_M11F_SMEM_SPIN
+#define LRX_M11F_SMEM_SPIN 0
+#endif
+#ifndef LRX_M11F_ZERO_STATIC_LDS
+#define LRX_M11F_ZERO_STATIC_LDS 0
 #endif
 #ifndef LRX_NSR
 #define LRX_NSR LRX_NS
@@ -51,8 +67,26 @@ struct alignas(16) lrx_c2 { double x, y; };
 #endif
 
 constexpr int NX = LRX_NX, NY = LRX_NY, NZ = LRX_NZ, NS = LRX_NS, NR = LRX_NSR, SS = NS * NR, TRC = LRX_TR;
+constexpr int BANK_XOR = LRX_BANK_XOR;
 using KG = lrx_kbox::Geo<NX, NY, NZ>;
 constexpr int NK = KG::NK;
+constexpr int RS = BANK_XOR ? NK : KG::RS;
+static_assert(!BANK_XOR || (NK % 8 == 0), "kbox_rspace BANK_XOR requires NK a multiple of 8");
+
+__device__ __forceinline__ int lrx_rbank_idx(int j, int k) {
+    if constexpr (BANK_XOR) return j * RS + (k ^ (j & 7));
+    else                    return j * RS + KG::at(k);
+}
+
+__device__ __forceinline__ int lrx_smem_atomic_add(int* p, int v) {
+#if (defined(__AMDGCN__) && defined(__HIP_DEVICE_COMPILE__)) || defined(__CUDA_ARCH__)
+    return atomicAdd(p, v);
+#else
+    const int old = *p;
+    *p = old + v;
+    return old;
+#endif
+}
 
 // The host's UnfoldTab (kbox_rspace_ffi.cc), merged endpoints ml = mx*NS, nl = my*NR.
 struct UnfoldTab {
@@ -628,6 +662,7 @@ struct ChiMid {
 namespace m11f {
 constexpr int TPP = TRC / GRP;
 static_assert(TRC % GRP == 0 && TPP >= 1, "m11f tiles hold whole pairs");
+constexpr long long BANK_BYTES = static_cast<long long>(TRC) * RS * 16;
 struct Span { long long cb, ce, lo; int nrow, my; };
 struct PInfo { int xx, yy; };
 __device__ __forceinline__ PInfo pair_of(const Span& s, long long col) {
@@ -640,20 +675,214 @@ __device__ __forceinline__ void fill_pinfo(PInfo* pi, const Span& sp, long long 
     for (int jp = threadIdx.x; jp < TPP; jp += blockDim.x)
         pi[jp] = pair_of(sp, col0 + static_cast<long long>(jp) * GRP);
 }
-// Universal gather for NS in {1, 2, 4}: aligned load_ns, hoisted nph, spin fast-paths, dead skip.
+__device__ __forceinline__ PInfo get_pinfo(const Span& sp, long long col0, const PInfo* __restrict__ pi, int jp) {
+    if constexpr (LRX_M11F_ZERO_STATIC_LDS != 0) {
+        (void)pi;
+        return pair_of(sp, col0 + static_cast<long long>(jp) * GRP);
+    } else {
+        (void)sp; (void)col0;
+        return pi[jp];
+    }
+}
+
+// Classify spin matrix U_k into: 0 = +-I (skip spin reads), 1 = diagonal, 2 = antidiagonal, 3 = general.
+template <int SL = NS>
+__device__ __forceinline__ unsigned char classify_spin(const lrx_c2* __restrict__ spin_g, int k) {
+    unsigned char tag = 3u;
+    if constexpr (SL == 1) {
+        const lrx_c2 u0 = spin_g[k];
+        tag = (u0.y == 0.0 && (u0.x == 1.0 || u0.x == -1.0)) ? 0u : 1u;
+    } else if constexpr (SL == 2) {
+        const lrx_c2* uk = spin_g + static_cast<long long>(k) * 4;
+        const lrx_c2 u00 = uk[0], u01 = uk[1], u10 = uk[2], u11 = uk[3];
+        if (u01.x == 0.0 && u01.y == 0.0 && u10.x == 0.0 && u10.y == 0.0) {
+            tag = (u00.y == 0.0 && u11.y == 0.0 &&
+                   ((u00.x == 1.0 && u11.x == 1.0) || (u00.x == -1.0 && u11.x == -1.0))) ? 0u : 1u;
+        } else if (u00.x == 0.0 && u00.y == 0.0 && u11.x == 0.0 && u11.y == 0.0) {
+            tag = 2u;
+        }
+    } else {
+        const lrx_c2* uk = spin_g + static_cast<long long>(k) * SL * SL;
+        bool diag = true;
+#pragma unroll
+        for (int aa = 0; aa < SL; ++aa)
+#pragma unroll
+            for (int bb = 0; bb < SL; ++bb)
+                if (aa != bb && (uk[aa * SL + bb].x != 0.0 || uk[aa * SL + bb].y != 0.0)) diag = false;
+        if (diag) {
+            bool pm_id = (uk[0].y == 0.0 && (uk[0].x == 1.0 || uk[0].x == -1.0));
+            if (pm_id) {
+                const double s0 = uk[0].x;
+#pragma unroll
+                for (int aa = 1; aa < SL; ++aa)
+                    if (uk[aa * SL + aa].x != s0 || uk[aa * SL + aa].y != 0.0) pm_id = false;
+            }
+            tag = pm_id ? 0u : 1u;
+        }
+    }
+    return tag;
+}
+
+template <int SL = NS>
+__device__ __forceinline__ void apply_spin_by_tag(const lrx_c2* __restrict__ spin_g, unsigned char tag,
+                                                  int k, const lrx_c2 (&g)[SL][SL], lrx_c2 (&out)[SL][SL]) {
+    if (tag == 0u) {
+#pragma unroll
+        for (int aa = 0; aa < SL; ++aa)
+#pragma unroll
+            for (int bb = 0; bb < SL; ++bb) out[aa][bb] = g[aa][bb];
+        return;
+    }
+    if constexpr (SL == 1) {
+        const lrx_c2 u0 = spin_g[k];
+        const double s = fma(u0.x, u0.x, u0.y * u0.y);
+        out[0][0] = lrx_c2{g[0][0].x * s, g[0][0].y * s};
+    } else if constexpr (SL == 2) {
+        const lrx_c2* uk = spin_g + static_cast<long long>(k) * 4;
+        if (tag == 1u) {
+            const lrx_c2 u00 = uk[0], u11 = uk[3];
+            const double s00 = fma(u00.x, u00.x, u00.y * u00.y);
+            const double s11 = fma(u11.x, u11.x, u11.y * u11.y);
+            const lrx_c2 p01{fma(u00.x, u11.x, u00.y * u11.y), fma(u00.y, u11.x, -(u00.x * u11.y))};
+            const lrx_c2 p10{p01.x, -p01.y};
+            out[0][0] = lrx_c2{g[0][0].x * s00, g[0][0].y * s00};
+            out[1][1] = lrx_c2{g[1][1].x * s11, g[1][1].y * s11};
+            out[0][1] = lrx_mulf(p01, g[0][1]);
+            out[1][0] = lrx_mulf(p10, g[1][0]);
+            return;
+        }
+        if (tag == 2u) {
+            const lrx_c2 u01 = uk[1], u10 = uk[2];
+            const double s01 = fma(u01.x, u01.x, u01.y * u01.y);
+            const double s10 = fma(u10.x, u10.x, u10.y * u10.y);
+            const lrx_c2 p01{fma(u01.x, u10.x, u01.y * u10.y), fma(u01.y, u10.x, -(u01.x * u10.y))};
+            const lrx_c2 p10{p01.x, -p01.y};
+            out[0][0] = lrx_c2{g[1][1].x * s01, g[1][1].y * s01};
+            out[1][1] = lrx_c2{g[0][0].x * s10, g[0][0].y * s10};
+            out[0][1] = lrx_mulf(p01, g[1][0]);
+            out[1][0] = lrx_mulf(p10, g[0][1]);
+            return;
+        }
+        lrx_c2 uu[2][2];
+        uu[0][0] = uk[0]; uu[0][1] = uk[1]; uu[1][0] = uk[2]; uu[1][1] = uk[3];
+        lrx_spin_row<2, 2>(uu, uu, g, 0, out[0]);
+        lrx_spin_row<2, 2>(uu, uu, g, 1, out[1]);
+    } else {
+        const lrx_c2* uk = spin_g + static_cast<long long>(k) * SL * SL;
+        if (tag == 1u) {
+#pragma unroll
+            for (int aa = 0; aa < SL; ++aa) {
+                const lrx_c2 ua = uk[aa * SL + aa];
+#pragma unroll
+                for (int bb = 0; bb < SL; ++bb) {
+                    const lrx_c2 ub = uk[bb * SL + bb];
+                    const lrx_c2 pab{fma(ua.x, ub.x, ua.y * ub.y), fma(ua.y, ub.x, -(ua.x * ub.y))};
+                    out[aa][bb] = lrx_mulf(pab, g[aa][bb]);
+                }
+            }
+            return;
+        }
+        lrx_c2 uu[SL][SL];
+#pragma unroll
+        for (int aa = 0; aa < SL; ++aa)
+#pragma unroll
+            for (int bb = 0; bb < SL; ++bb) uu[aa][bb] = uk[aa * SL + bb];
+#pragma unroll
+        for (int aa = 0; aa < SL; ++aa) lrx_spin_row<SL, SL>(uu, uu, g, aa, out[aa]);
+    }
+}
+
+template <int SL = NS>
+__device__ __forceinline__ void apply_spin_cached(const lrx_c2* __restrict__ spin_g,
+                                                  const lrx_c2* __restrict__ spin_sm,
+                                                  const unsigned char* __restrict__ stag_sm,
+                                                  unsigned long long tag_b0, unsigned long long tag_b1,
+                                                  int k, const lrx_c2 (&g)[SL][SL],
+                                                  lrx_c2 (&out)[SL][SL]) {
+    (void)spin_g; (void)spin_sm; (void)stag_sm; (void)tag_b0; (void)tag_b1;
+#if LRX_M11F_SMEM_SPIN == 1
+    lrx_c2 uu[SL][SL];
+    const lrx_c2* uk = spin_sm + static_cast<long long>(k) * SL * SL;
+#pragma unroll
+    for (int aa = 0; aa < SL; ++aa)
+#pragma unroll
+        for (int bb = 0; bb < SL; ++bb) uu[aa][bb] = uk[aa * SL + bb];
+    lrx_spin_apply_same<SL>(uu, g, out);
+#elif LRX_M11F_SMEM_SPIN == 2
+    apply_spin_by_tag<SL>(spin_g, stag_sm[k], k, g, out);
+#elif LRX_M11F_ZERO_STATIC_LDS && defined(__AMDGCN__) && defined(__HIP_DEVICE_COMPILE__)
+    const unsigned char tag = static_cast<unsigned char>(((tag_b0 >> k) & 1ULL) | (((tag_b1 >> k) & 1ULL) << 1));
+    apply_spin_by_tag<SL>(spin_g, tag, k, g, out);
+#else
+    lrx_c2 uu[SL][SL];
+#pragma unroll
+    for (int aa = 0; aa < SL; ++aa)
+#pragma unroll
+        for (int bb = 0; bb < SL; ++bb) uu[aa][bb] = spin_g[(static_cast<long long>(k) * SL + aa) * SL + bb];
+    lrx_spin_apply_same<SL>(uu, g, out);
+#endif
+}
+
+#if LRX_BANK_XOR
+template <int TR_, lrx_kbox::fft_direction Dir, int AX>
+__device__ __forceinline__ void axis_pass_xor(lrx_c2* __restrict__ bank) {
+    constexpr int N = AX == 2 ? NZ : (AX == 1 ? NY : NX);
+    constexpr int n = NK / N;
+    if constexpr (N > 1) {
+        int j, li;
+        for (int l = static_cast<int>(threadIdx.x); l < TR_ * n; l += static_cast<int>(blockDim.x)) {
+            lrx_kbox::line_of<TR_>(l, n, j, li);
+            const int sw = j & 7;
+            lrx_c2* bj = bank + j * RS;
+            lrx_c2 v[N];
+            if constexpr (AX == 2) {
+                const int base = li * NZ;
+#pragma unroll
+                for (int e = 0; e < NZ; ++e) v[e] = bj[(base + e) ^ sw];
+                lrx_kbox::line_fft<NZ, 0, Dir>(v, 1);
+#pragma unroll
+                for (int e = 0; e < NZ; ++e) bj[(base + e) ^ sw] = v[e];
+            } else if constexpr (AX == 1) {
+                const int base = (li / NZ) * (NY * NZ) + (li % NZ);
+#pragma unroll
+                for (int e = 0; e < NY; ++e) v[e] = bj[(base + e * NZ) ^ sw];
+                lrx_kbox::line_fft<NY, 0, Dir>(v, 1);
+#pragma unroll
+                for (int e = 0; e < NY; ++e) bj[(base + e * NZ) ^ sw] = v[e];
+            } else {
+#pragma unroll
+                for (int e = 0; e < NX; ++e) v[e] = bj[(e * n + li) ^ sw];
+                lrx_kbox::line_fft<NX, 0, Dir>(v, 1);
+#pragma unroll
+                for (int e = 0; e < NX; ++e) bj[(e * n + li) ^ sw] = v[e];
+            }
+        }
+        __syncthreads();
+    } else {
+        (void)bank;
+    }
+}
+#endif
+
+// Universal gather for NS in {1, 2, 4}: aligned load_ns, hoisted nph, cached spin/tag fast-paths, dead skip.
 __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const ChiArgs& a, const UnfoldTab& t,
-                                       const PInfo* __restrict__ pi) {
+                                       const Span& sp, long long col0, const PInfo* __restrict__ pi,
+                                       const lrx_c2* __restrict__ spin_sm,
+                                       const unsigned char* __restrict__ stag_sm,
+                                       unsigned long long tag_b0, unsigned long long tag_b1) {
+    (void)sp; (void)col0; (void)pi;
     const lrx_c2* __restrict__ mph = reinterpret_cast<const lrx_c2*>(t.mph);
     const lrx_c2* __restrict__ nph = reinterpret_cast<const lrx_c2*>(t.nph);
     const lrx_c2* __restrict__ spin = reinterpret_cast<const lrx_c2*>(t.spin);
+    const long long ml_nl = t.ml * t.nl;
     constexpr int GITEMS = NK * TPP;
     for (int i = threadIdx.x; i < GITEMS; i += blockDim.x) {
         const int k = i / TPP, jp = i - k * TPP;
-        const PInfo p = pi[jp];
-        lrx_c2* cell = bank + (jp * GRP) * KG::RS + KG::at(k);
+        const PInfo p = get_pinfo(sp, col0, pi, jp);
+        const int row0 = jp * GRP;
         if (p.xx < 0) {
 #pragma unroll
-            for (int e = 0; e < GRP; ++e) cell[e * KG::RS] = lrx_c2{0.0, 0.0};
+            for (int e = 0; e < GRP; ++e) bank[lrx_rbank_idx(row0 + e, k)] = lrx_c2{0.0, 0.0};
             continue;
         }
         int ls[NS], rs[NS];
@@ -667,24 +896,20 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const ChiArgs&
                 if (ls[c] >= 0 && rs[d] >= 0) vm |= 1u << (c * NS + d);
         if (vm == 0u) {
 #pragma unroll
-            for (int e = 0; e < GRP; ++e) cell[e * KG::RS] = lrx_c2{0.0, 0.0};
+            for (int e = 0; e < GRP; ++e) bank[lrx_rbank_idx(row0 + e, k)] = lrx_c2{0.0, 0.0};
             continue;
         }
         const bool anti = t.trs[k] != 0;
         const bool conj_row = anti && t.conj_trs == 1;
         const bool conj_src = anti && t.conj_trs == 2;
-        const long long roff = static_cast<long long>(t.row[k]) * t.ml * t.nl;
-        lrx_c2 mp_v[NS], nph_v[NS], uu[NS][NS];
+        const long long roff = static_cast<long long>(t.row[k]) * ml_nl;
+        lrx_c2 mp_v[NS], nph_v[NS];
         const long long lbase = static_cast<long long>(k) * t.ml + static_cast<long long>(p.xx) * NS;
         const long long rbase = static_cast<long long>(k) * t.nl + static_cast<long long>(p.yy) * NS;
 #pragma unroll
         for (int c = 0; c < NS; ++c) mp_v[c] = mph[lbase + c];
 #pragma unroll
         for (int d = 0; d < NS; ++d) nph_v[d] = nph[rbase + d];
-#pragma unroll
-        for (int aa = 0; aa < NS; ++aa)
-#pragma unroll
-            for (int bb = 0; bb < NS; ++bb) uu[aa][bb] = spin[(static_cast<long long>(k) * NS + aa) * NS + bb];
 #pragma unroll
         for (int op = 0; op < 2; ++op) {
             const lrx_c2* base = op ? ((anti && t.conj_trs == 0) ? a.gct : a.gc)
@@ -705,51 +930,157 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const ChiArgs&
                     g[c][d] = v;
                 }
             }
-            lrx_spin_apply_same<NS>(uu, g, out);
-            lrx_c2* oc = cell + op * SS * KG::RS;
+            apply_spin_cached<NS>(spin, spin_sm, stag_sm, tag_b0, tag_b1, k, g, out);
+            const int orow = row0 + op * SS;
 #pragma unroll
             for (int aa = 0; aa < NS; ++aa)
 #pragma unroll
-                for (int bb = 0; bb < NS; ++bb) oc[(aa * NS + bb) * KG::RS] = out[aa][bb];
+                for (int bb = 0; bb < NS; ++bb) bank[lrx_rbank_idx(orow + aa * NS + bb, k)] = out[aa][bb];
         }
     }
     __syncthreads();
 }
 
-__device__ __forceinline__ void mid(lrx_c2* __restrict__ bank, const ChiArgs& a, const PInfo* __restrict__ pi) {
+__device__ __forceinline__ void mid(lrx_c2* __restrict__ bank, const ChiArgs& a,
+                                    const Span& sp, long long col0, const PInfo* __restrict__ pi) {
+    (void)sp; (void)col0; (void)pi;
     for (int i = threadIdx.x; i < TPP * NK; i += blockDim.x) {
         const int jp = i % TPP, k = i / TPP;
-        const PInfo p = pi[jp];
+        const PInfo p = get_pinfo(sp, col0, pi, jp);
         if (p.xx < 0) continue;
         const long long pr = static_cast<long long>(p.xx) * a.my + p.yy;
         const lrx_c2 v = lrx_chi_value(
-            [&](int q) -> lrx_c2& { return bank[(jp * GRP + q) * KG::RS + KG::at(k)]; }, a.si);
+            [&](int q) -> lrx_c2& { return bank[lrx_rbank_idx(jp * GRP + q, k)]; }, a.si);
         lrx_chi_acc(a, k, pr, v);
     }
     __syncthreads();
 }
 
 #if LRX_M11Q
-__device__ __forceinline__ void mid_q(lrx_c2* __restrict__ bank, const ChiArgs& a, const PInfo* __restrict__ pi) {
-    for (int i = threadIdx.x; i < TPP * NK; i += blockDim.x) {
-        const int jp = i % TPP, k = i / TPP;
-        const PInfo p = pi[jp];
-        lrx_c2* c0 = bank + (jp * GRP) * KG::RS + KG::at(k);
-        if (p.xx >= 0) {
-            const lrx_c2 v = lrx_chi_value([&](int q) -> lrx_c2& { return c0[q * KG::RS]; }, a.si);
-            *c0 = lrx_alpha_mul_c2(a.alpha[0], v);
-        } else {
-            *c0 = lrx_c2{0.0, 0.0};
+// Pruned 3-D forward FFT on contiguous bank rows [0, TPP) using 64-bit register masks
+// (zero static LDS) when NY*NZ <= 64, skipping dead ky and kx lines not present in qsel.
+__device__ __forceinline__ void chi_q_pruned_fwd3(lrx_c2* __restrict__ bank,
+                                                  unsigned long long apnt_mask,
+                                                  unsigned long long akz_mask) {
+    constexpr bool kUseMask = (NY * NZ <= 64);
+    if constexpr (kUseMask) {
+        if constexpr (NZ > 1) {
+            constexpr int n = NX * NY;
+            int j, li;
+            for (int l = static_cast<int>(threadIdx.x); l < TPP * n; l += static_cast<int>(blockDim.x)) {
+                lrx_kbox::line_of<TPP>(l, n, j, li);
+                if constexpr (BANK_XOR) {
+                    const int sw = j & 7, base = li * NZ;
+                    lrx_c2* bj = bank + j * RS;
+                    lrx_c2 v[NZ];
+#pragma unroll
+                    for (int e = 0; e < NZ; ++e) v[e] = bj[(base + e) ^ sw];
+                    lrx_kbox::line_fft<NZ, 0, lrx_kbox::fft_direction::forward>(v, 1);
+#pragma unroll
+                    for (int e = 0; e < NZ; ++e) bj[(base + e) ^ sw] = v[e];
+                } else {
+                    lrx_kbox::line_fft<NZ, 0, lrx_kbox::fft_direction::forward>(
+                        bank + j * KG::RS + li * KG::ZP, 1);
+                }
+            }
+            __syncthreads();
+        }
+        if constexpr (NY > 1) {
+            constexpr int n = NX * NZ;
+            int j, li;
+            for (int l = static_cast<int>(threadIdx.x); l < TPP * n; l += static_cast<int>(blockDim.x)) {
+                lrx_kbox::line_of<TPP>(l, n, j, li);
+                const int kz = li % NZ;
+                if (((akz_mask >> kz) & 1ULL) == 0ULL) continue;
+                const int kx = li / NZ;
+                if constexpr (BANK_XOR) {
+                    const int sw = j & 7, base = kx * NY * NZ + kz;
+                    lrx_c2* bj = bank + j * RS;
+                    lrx_c2 v[NY];
+#pragma unroll
+                    for (int e = 0; e < NY; ++e) v[e] = bj[(base + e * NZ) ^ sw];
+                    lrx_kbox::line_fft<NY, 0, lrx_kbox::fft_direction::forward>(v, 1);
+#pragma unroll
+                    for (int e = 0; e < NY; ++e) bj[(base + e * NZ) ^ sw] = v[e];
+                } else {
+                    lrx_kbox::line_fft<NY, 0, lrx_kbox::fft_direction::forward>(
+                        bank + j * KG::RS + kx * NY * KG::ZP + kz, KG::ZP);
+                }
+            }
+            __syncthreads();
+        }
+        if constexpr (NX > 1) {
+            constexpr int n = NY * NZ;
+            int j, li;
+            for (int l = static_cast<int>(threadIdx.x); l < TPP * n; l += static_cast<int>(blockDim.x)) {
+                lrx_kbox::line_of<TPP>(l, n, j, li);
+                if (((apnt_mask >> li) & 1ULL) == 0ULL) continue;
+                if constexpr (BANK_XOR) {
+                    const int sw = j & 7;
+                    lrx_c2* bj = bank + j * RS;
+                    lrx_c2 v[NX];
+#pragma unroll
+                    for (int e = 0; e < NX; ++e) v[e] = bj[(e * n + li) ^ sw];
+                    lrx_kbox::line_fft<NX, 0, lrx_kbox::fft_direction::forward>(v, 1);
+#pragma unroll
+                    for (int e = 0; e < NX; ++e) bj[(e * n + li) ^ sw] = v[e];
+                } else {
+                    lrx_kbox::line_fft<NX, 0, lrx_kbox::fft_direction::forward>(
+                        bank + j * KG::RS + KG::plane_at(li), NY * KG::ZP);
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        (void)apnt_mask; (void)akz_mask;
+#if LRX_BANK_XOR
+        axis_pass_xor<TPP, lrx_kbox::fft_direction::forward, 2>(bank);
+        axis_pass_xor<TPP, lrx_kbox::fft_direction::forward, 1>(bank);
+        axis_pass_xor<TPP, lrx_kbox::fft_direction::forward, 0>(bank);
+#else
+        lrx_kbox::transform3<NX, NY, NZ, TPP, 0, lrx_kbox::fft_direction::forward>(bank);
+#endif
+    }
+}
+
+__device__ __forceinline__ void mid_q(lrx_c2* __restrict__ bank, const ChiArgs& a,
+                                      const Span& sp, long long col0, const PInfo* __restrict__ pi,
+                                      unsigned long long apnt_mask, unsigned long long akz_mask) {
+    (void)sp; (void)col0; (void)pi;
+    constexpr int QR = (TPP * NK + LRX_NT - 1) / LRX_NT;
+    lrx_c2 qv[QR];
+#pragma unroll
+    for (int e = 0; e < QR; ++e) {
+        const int i = static_cast<int>(threadIdx.x) + e * LRX_NT;
+        qv[e] = lrx_c2{0.0, 0.0};
+        if (i < TPP * NK) {
+            const int jp = i % TPP, k = i / TPP;
+            const PInfo p = get_pinfo(sp, col0, pi, jp);
+            if (p.xx >= 0) {
+                const lrx_c2 v = lrx_chi_value(
+                    [&](int q) -> lrx_c2& { return bank[lrx_rbank_idx(jp * GRP + q, k)]; }, a.si);
+                qv[e] = lrx_alpha_mul_c2(a.alpha[0], v);
+            }
         }
     }
     __syncthreads();
-    lrx_kbox::transform3<NX, NY, NZ, TPP, 0, lrx_kbox::fft_direction::forward, GRP * KG::RS>(bank);
+    // Compact alpha * chi into contiguous bank rows [0, TPP) for conflict-free pruned forward 3-D FFT.
+#pragma unroll
+    for (int e = 0; e < QR; ++e) {
+        const int i = static_cast<int>(threadIdx.x) + e * LRX_NT;
+        if (i < TPP * NK) {
+            const int jp = i % TPP, k = i / TPP;
+            bank[lrx_rbank_idx(jp, k)] = qv[e];
+        }
+    }
+    __syncthreads();
+    chi_q_pruned_fwd3(bank, apnt_mask, akz_mask);
     for (int i = threadIdx.x; i < TPP * a.nsel; i += blockDim.x) {
         const int jp = i % TPP, r = i / TPP;
-        const PInfo p = pi[jp];
+        const PInfo p = get_pinfo(sp, col0, pi, jp);
         if (p.xx < 0) continue;
         const long long pr = static_cast<long long>(p.xx) * a.my + p.yy;
-        const lrx_c2 v = bank[jp * GRP * KG::RS + KG::at(a.qsel[r])];
+        const lrx_c2 v = bank[lrx_rbank_idx(jp, a.qsel[r])];
         a.y[static_cast<long long>(r) * a.pairs + pr] = lrx_c2{v.x * a.sf, v.y * a.sf};
     }
     __syncthreads();
@@ -782,25 +1113,73 @@ __device__ __forceinline__ void zero_dead(const ChiArgs& a, long long pb, long l
 #endif
 
 #if LRX_ARM == 0
-extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kbox_m11(ChiArgs a, UnfoldTab t) {
+extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINB) lrx_kbox_m11(ChiArgs a, UnfoldTab t) {
     extern __shared__ lrx_c2 sm[];
     const long long ncols = a.npairs * GRP;
     const lrx_kbox::Live lv = lrx_kbox::Live::rows(a.live, a.my * GRP, a.p0 * GRP, false);
     const long long cb = lv.b(), ce = lv.e(ncols);
     using lrx_kbox::fft_direction;
 #if LRX_M11F && !LRX_VTX
+#if LRX_M11F_ZERO_STATIC_LDS
+    m11f::PInfo* const pinfo = nullptr;
+#else
     __shared__ m11f::PInfo pinfo[m11f::TPP];
+#endif
+    lrx_c2* spin_sm = nullptr;
+    unsigned char* stag_sm = nullptr;
+    unsigned long long tag_b0 = 0ULL, tag_b1 = 0ULL;
+    const lrx_c2* __restrict__ spin_g = reinterpret_cast<const lrx_c2*>(t.spin);
+#if LRX_M11F_SMEM_SPIN == 1
+    spin_sm = reinterpret_cast<lrx_c2*>(reinterpret_cast<char*>(sm) + m11f::BANK_BYTES);
+    for (int i = threadIdx.x; i < NK * SS; i += blockDim.x) spin_sm[i] = spin_g[i];
+    __syncthreads();
+#elif LRX_M11F_SMEM_SPIN == 2
+    stag_sm = reinterpret_cast<unsigned char*>(reinterpret_cast<char*>(sm) + m11f::BANK_BYTES);
+    for (int k = threadIdx.x; k < NK; k += blockDim.x) stag_sm[k] = m11f::classify_spin<NS>(spin_g, k);
+    __syncthreads();
+#elif LRX_M11F_ZERO_STATIC_LDS && defined(__AMDGCN__) && defined(__HIP_DEVICE_COMPILE__)
+    static_assert(NK == 64, "zero-static-LDS ballot spin tags require NK == 64");
+    {
+        const unsigned char my_tag = m11f::classify_spin<NS>(spin_g, static_cast<int>(threadIdx.x & 63));
+        tag_b0 = __ballot((my_tag & 1u) != 0);
+        tag_b1 = __ballot((my_tag & 2u) != 0);
+    }
+#else
+    (void)spin_g;
+#endif
+#if LRX_M11Q
+    unsigned long long apnt_mask = 0ULL, akz_mask = 0ULL;
+    if constexpr (NY * NZ <= 64) {
+        constexpr int PL = NY * NZ;
+        for (int r = 0; r < a.nsel; ++r) {
+            const int q = a.qsel[r];
+            if (q >= 0 && q < NK) {
+                const int pnt = q % PL;
+                apnt_mask |= (1ULL << pnt);
+                akz_mask |= (1ULL << (pnt % NZ));
+            }
+        }
+    }
+#endif
     const m11f::Span sp{cb, ce, cb / (a.my * GRP), static_cast<int>((ce - cb) / (a.my * GRP)), static_cast<int>(a.my)};
     const long long cstep = static_cast<long long>(gridDim.x) * TRC;
     for (long long col0 = cb + static_cast<long long>(blockIdx.x) * TRC; col0 < ce; col0 += cstep) {
-        m11f::fill_pinfo(pinfo, sp, col0);
-        __syncthreads();
-        m11f::gather(sm, a, t, pinfo);
-        lrx_kbox::transform3<NX, NY, NZ, TRC, 0, fft_direction::inverse>(sm);
-#if LRX_M11Q
-        m11f::mid_q(sm, a, pinfo);
+        if constexpr (!LRX_M11F_ZERO_STATIC_LDS) {
+            m11f::fill_pinfo(pinfo, sp, col0);
+            __syncthreads();
+        }
+        m11f::gather(sm, a, t, sp, col0, pinfo, spin_sm, stag_sm, tag_b0, tag_b1);
+#if LRX_BANK_XOR
+        m11f::axis_pass_xor<TRC, fft_direction::inverse, 2>(sm);
+        m11f::axis_pass_xor<TRC, fft_direction::inverse, 1>(sm);
+        m11f::axis_pass_xor<TRC, fft_direction::inverse, 0>(sm);
 #else
-        m11f::mid(sm, a, pinfo);
+        lrx_kbox::transform3<NX, NY, NZ, TRC, 0, fft_direction::inverse>(sm);
+#endif
+#if LRX_M11Q
+        m11f::mid_q(sm, a, sp, col0, pinfo, apnt_mask, akz_mask);
+#else
+        m11f::mid(sm, a, sp, col0, pinfo);
 #endif
     }
 #if LRX_M11Q
@@ -849,6 +1228,7 @@ __device__ __forceinline__ int lrx_after(const lrx_c2&) { return 0; }
 struct ChiWarpMid {
     const ChiArgs* a;
     int ch, chv;
+    unsigned long long kx_mask;
     mutable lrx_c2 last{0.0, 0.0};
     template <class Get>
     __device__ lrx_c2 value(int, long long, int, const Get& get) const {
@@ -866,7 +1246,7 @@ struct ChiWarpMid {
         constexpr long long PL = static_cast<long long>(NY) * NZ;
 #if LRX_VTX
         const long long pr = a->p0 + inst;
-        (void)member;
+        (void)member; (void)kx_mask;
         if (!live || ch >= a->vna * a->vnb) return;
         constexpr int CH = 4;
         for (int o = 0; o < a->n_out; ++o) {
@@ -883,20 +1263,24 @@ struct ChiWarpMid {
             }
         }
 #elif LRX_M11Q
-        // Universal split-arm m11q: write alpha[0] * chi_value into k-leading qbuf (nk, npairs).
-        constexpr int J = (NX + GRP - 1) / GRP;
-        lrx_c2 mine[J];
-#pragma unroll
-        for (int kx = 0; kx < NX; ++kx)
-            if (kx % GRP == member) mine[kx / GRP] = v[kx];
+        // Fused 3-pass split-arm m11q: alpha[0] * chi + forward line_fft<NX> in registers +
+        // kx_mask-pruned store to qbuf (eliminating the 4th m11_qfft pass and ~85 MB scratch traffic).
         if (!live) return;
+        lrx_c2 f[NX];
+#pragma unroll
+        for (int kx = 0; kx < NX; ++kx) f[kx] = lrx_alpha_mul_c2(a->alpha[0], v[kx]);
+        if constexpr (NX > 1) lrx_kbox::line_fft<NX, 0, lrx_kbox::fft_direction::forward>(f, 1);
         lrx_c2* qb = a->qbuf + p * a->npairs + inst;
+        constexpr int J = (NX + GRP - 1) / GRP;
 #pragma unroll
         for (int j = 0; j < J; ++j) {
             const int kx = member + j * GRP;
-            if (kx < NX) qb[static_cast<long long>(kx) * PL * a->npairs] = lrx_alpha_mul_c2(a->alpha[0], mine[j]);
+            if (kx < NX && ((kx_mask >> kx) & 1ULL)) {
+                qb[static_cast<long long>(kx) * PL * a->npairs] = f[kx];
+            }
         }
 #else
+        (void)kx_mask;
         const long long pr = a->p0 + inst;
         constexpr int J = (NX + GRP - 1) / GRP;
         lrx_c2 mine[J];
@@ -955,173 +1339,146 @@ extern "C" __global__ void __launch_bounds__(LRX_NT2) lrx_kbox_m11_pencil(ChiArg
     (void)t;
     const long long ncols = a.npairs * GRP;
     const int ch = a.vch0 + static_cast<int>(threadIdx.x % GRP), nch = a.vna * a.vnb;
+    unsigned long long kx_mask = ~0ULL;
+#if LRX_M11Q
+    static_assert(NX <= 64, "kx_mask uses a 64-bit bitmask");
+    __shared__ unsigned char kx_act[NX];
+    constexpr int PL = NY * NZ;
+    for (int x = threadIdx.x; x < NX; x += blockDim.x) kx_act[x] = 0;
+    __syncthreads();
+    for (int r = threadIdx.x; r < a.nsel; r += blockDim.x) {
+        const int q = a.qsel[r];
+        if (q >= 0 && q < NK) kx_act[q / PL] = 1;
+    }
+    __syncthreads();
+    kx_mask = 0ULL;
+#pragma unroll
+    for (int x = 0; x < NX; ++x)
+        if (kx_act[x]) kx_mask |= (1ULL << x);
+#endif
     lrx_kbox::pencil_group_warp_pass<NX, NY, NZ, 0, GRP, LRX_NT2>(
-        a.y, ncols, a.npairs, ChiWarpMid{&a, ch, ch < nch ? ch : (nch > 0 ? nch - 1 : 0)},
+        a.y, ncols, a.npairs, ChiWarpMid{&a, ch, ch < nch ? ch : (nch > 0 ? nch - 1 : 0), kx_mask},
         lrx_kbox::Live::rows(a.live, a.my, a.p0, false));
 }
 
 #if LRX_M11Q
-// Split-arm m11q forward FFT + fused qsel store on qbuf (nk, npairs) -> qout (nsel, pairs).
-// Two stream-ordered kernels:
-//   1. lrx_kbox_m11_qplane: forward Z + qsel-pruned forward Y, storing only active (qy, qz) points.
-//   2. lrx_kbox_m11_qfft:   qsel-pruned forward X + scaled qsel store (eliminating m11_qgather and
-//                           full-qbuf writeback) + dead-row zeroing, supporting arbitrary nsel.
-extern "C" __global__ void __launch_bounds__(LRX_NT2) lrx_kbox_m11_qplane(ChiArgs a, UnfoldTab t) {
+// Fused Pass 3 of split-arm m11q (m11_plane -> m11_pencil[inv X + chi + alpha + fwd X + kx_mask]
+// -> m11_qplane[fwd Z + pruned fwd Y + parallel qsel store + dead-pair zeroing]):
+// Eliminates the serial thread-0 O(nsel) scan and the 4th m11_qfft scratch pass completely.
+extern "C" __global__ void __launch_bounds__(LRX_NT2, LRX_QMINB) lrx_kbox_m11_qplane(ChiArgs a, UnfoldTab t) {
     (void)t;
-    static_assert(NZ <= 255, "akz uses unsigned char indices");
-    extern __shared__ lrx_c2 sm[];
-    __shared__ unsigned short apnt[NY * NZ];
-    __shared__ unsigned char akz[NZ];
-    __shared__ int n_apnt, n_akz;
+    static_assert(NX <= 255 && NZ <= 255, "qx_list/akz use unsigned char indices");
     constexpr int PL = NY * NZ;
-    for (int p = threadIdx.x; p < PL; p += blockDim.x) apnt[p] = 0;
+    constexpr int kQChunk = 256;
+    extern __shared__ lrx_c2 sm[];
+    __shared__ unsigned char qx_list[NX];
+    __shared__ unsigned char akz[NZ];
+    __shared__ int match_r[kQChunk];
+    __shared__ unsigned short match_p[kQChunk];
+    __shared__ int n_qx, n_akz, n_match;
+
+    for (int x = threadIdx.x; x < NX; x += blockDim.x) qx_list[x] = 0;
     __syncthreads();
     for (int r = threadIdx.x; r < a.nsel; r += blockDim.x) {
         const int q = a.qsel[r];
-        if (q >= 0 && q < NK) apnt[q % PL] = 1;
+        if (q >= 0 && q < NK) qx_list[q / PL] = 1;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        for (int kz = 0; kz < NZ; ++kz) akz[kz] = 0;
-        int np = 0;
-        for (int p = 0; p < PL; ++p) {
-            if (apnt[p]) {
-                apnt[np++] = static_cast<unsigned short>(p);
-                akz[p % NZ] = 1;
-            }
-        }
-        n_apnt = np;
-        int nz = 0;
-        for (int kz = 0; kz < NZ; ++kz)
-            if (akz[kz]) akz[nz++] = static_cast<unsigned char>(kz);
-        n_akz = nz;
+        int nx_act = 0;
+        for (int x = 0; x < NX; ++x)
+            if (qx_list[x]) qx_list[nx_act++] = static_cast<unsigned char>(x);
+        n_qx = nx_act;
     }
     __syncthreads();
-    if (n_apnt == 0) return;
+    if (n_qx == 0) return;
+
     using G = lrx_kbox::Geo<NX, NY, NZ>;
     const lrx_kbox::Live lv = lrx_kbox::Live::rows(a.live, a.my, a.p0, false);
-    const long long b = lv.b(), e = lv.e(a.npairs), nct = (e - b + LRX_QTP - 1) / LRX_QTP;
-    for (long long w = blockIdx.x; w < static_cast<long long>(NX) * nct; w += gridDim.x) {
-        const int kx = static_cast<int>(w / nct);
-        const long long c0 = b + (w % nct) * LRX_QTP;
-        for (int i = threadIdx.x; i < PL * LRX_QTP; i += blockDim.x) {
-            const int tt = i % LRX_QTP, p = i / LRX_QTP, k = kx * PL + p;
-            lrx_c2* dst = sm + tt * G::PR + G::plane_at(p);
-            if (c0 + tt < e) *dst = a.qbuf[static_cast<long long>(k) * a.npairs + c0 + tt];
-            else { dst->x = 0.0; dst->y = 0.0; }
-        }
-        __syncthreads();
-        if constexpr (NZ > 1) {
-            for (int l = threadIdx.x; l < LRX_QTP * NY; l += blockDim.x) {
-                int j, li;
-                lrx_kbox::line_of<LRX_QTP>(l, NY, j, li);
-                lrx_kbox::line_fft<NZ, 0, lrx_kbox::fft_direction::forward>(
-                    sm + j * G::PR + li * G::ZP, 1);
-            }
-            __syncthreads();
-        }
-        if constexpr (NY > 1) {
-            const int n_lines = n_akz;
-            for (int l = threadIdx.x; l < LRX_QTP * n_lines; l += blockDim.x) {
-                int j, li;
-                lrx_kbox::line_of<LRX_QTP>(l, n_lines, j, li);
-                const int kz = static_cast<int>(akz[li]);
-                lrx_kbox::line_fft<NY, 0, lrx_kbox::fft_direction::forward>(
-                    sm + j * G::PR + kz, G::ZP);
-            }
-            __syncthreads();
-        }
-        const int n_pts = n_apnt;
-        for (int i = threadIdx.x; i < n_pts * LRX_QTP; i += blockDim.x) {
-            const int tt = i % LRX_QTP;
-            const int p = static_cast<int>(apnt[i / LRX_QTP]);
-            const int k = kx * PL + p;
-            if (c0 + tt < e)
-                a.qbuf[static_cast<long long>(k) * a.npairs + c0 + tt] = sm[tt * G::PR + G::plane_at(p)];
-        }
-        __syncthreads();
-    }
-}
-
-extern "C" __global__ void __launch_bounds__(LRX_NT2) lrx_kbox_m11_qfft(ChiArgs a, UnfoldTab t) {
-    (void)t;
-    constexpr int PL = NY * NZ;
-    const lrx_kbox::Live lv = lrx_kbox::Live::rows(a.live, a.my, a.p0, false);
     const long long b = lv.b(), e = lv.e(a.npairs);
+    const long long nct = (a.npairs + LRX_QTP - 1) / LRX_QTP;
     lrx_c2* qout = reinterpret_cast<lrx_c2*>(a.acc);
-    const long long nct = (a.npairs + LRX_NT2 - 1) / LRX_NT2;
-    __shared__ int match_r[64];
-    __shared__ int match_kx[64];
-    __shared__ int n_match;
-    __shared__ int r_next;
-    for (long long w = blockIdx.x; w < static_cast<long long>(PL) * nct; w += gridDim.x) {
-        const int p = static_cast<int>(w / nct);
-        const long long lp = (w % nct) * LRX_NT2 + threadIdx.x;
-        const bool in_range = (lp < a.npairs);
-        const bool is_live = (lp >= b && lp < e);
-        if (threadIdx.x == 0) {
-            int nm = 0, r = 0;
-            for (; r < a.nsel && nm < 64; ++r) {
+    for (long long w = blockIdx.x; w < static_cast<long long>(n_qx) * nct; w += gridDim.x) {
+        const int qx = static_cast<int>(qx_list[w / nct]);
+        const long long c0 = (w % nct) * LRX_QTP;
+        const bool tile_live = (c0 < e && c0 + LRX_QTP > b);
+        if (tile_live) {
+            for (int kz = threadIdx.x; kz < NZ; kz += blockDim.x) akz[kz] = 0;
+            __syncthreads();
+            for (int r = threadIdx.x; r < a.nsel; r += blockDim.x) {
                 const int q = a.qsel[r];
-                if (q >= 0 && q < NK && (q % PL) == p) {
-                    match_r[nm] = r;
-                    match_kx[nm] = q / PL;
-                    ++nm;
-                }
+                if (q >= 0 && q < NK && (q / PL) == qx) akz[(q - qx * PL) % NZ] = 1;
             }
-            n_match = nm;
-            r_next = r;
-        }
-        __syncthreads();
-        if (n_match > 0) {
-            lrx_c2 v[NX];
-            if (is_live) {
-                const lrx_c2* base = a.qbuf + static_cast<long long>(p) * a.npairs + lp;
-#pragma unroll
-                for (int kx = 0; kx < NX; ++kx)
-                    v[kx] = base[static_cast<long long>(kx) * PL * a.npairs];
-                if constexpr (NX > 1)
-                    lrx_kbox::line_fft<NX, 0, lrx_kbox::fft_direction::forward>(v, 1);
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                int nz = 0;
+                for (int kz = 0; kz < NZ; ++kz)
+                    if (akz[kz]) akz[nz++] = static_cast<unsigned char>(kz);
+                n_akz = nz;
             }
-            const long long pr = a.p0 + lp;
-            for (;;) {
-                const int nm = n_match;
-                if (in_range) {
-                    for (int m = 0; m < nm; ++m) {
-                        const int r = match_r[m];
-                        if (is_live) {
-                            const int tkx = match_kx[m];
-                            lrx_c2 val{0.0, 0.0};
-#pragma unroll
-                            for (int kx = 0; kx < NX; ++kx)
-                                if (kx == tkx) val = v[kx];
-                            qout[static_cast<long long>(r) * a.pairs + pr] =
-                                lrx_c2{val.x * a.sf, val.y * a.sf};
-                        } else {
-                            qout[static_cast<long long>(r) * a.pairs + pr] = lrx_c2{0.0, 0.0};
-                        }
-                    }
-                }
-                if (r_next >= a.nsel) break;
-                __syncthreads();
-                if (threadIdx.x == 0) {
-                    int nm2 = 0, r = r_next;
-                    for (; r < a.nsel && nm2 < 64; ++r) {
-                        const int q = a.qsel[r];
-                        if (q >= 0 && q < NK && (q % PL) == p) {
-                            match_r[nm2] = r;
-                            match_kx[nm2] = q / PL;
-                            ++nm2;
-                        }
-                    }
-                    n_match = nm2;
-                    r_next = r;
+            __syncthreads();
+            for (int i = threadIdx.x; i < PL * LRX_QTP; i += blockDim.x) {
+                const int tt = i % LRX_QTP, p = i / LRX_QTP, k = qx * PL + p;
+                const long long lp = c0 + tt;
+                lrx_c2* dst = sm + tt * G::PR + G::plane_at(p);
+                if (lp >= b && lp < e) *dst = a.qbuf[static_cast<long long>(k) * a.npairs + lp];
+                else { dst->x = 0.0; dst->y = 0.0; }
+            }
+            __syncthreads();
+            if constexpr (NZ > 1) {
+                for (int l = threadIdx.x; l < LRX_QTP * NY; l += blockDim.x) {
+                    int j, li;
+                    lrx_kbox::line_of<LRX_QTP>(l, NY, j, li);
+                    lrx_kbox::line_fft<NZ, 0, lrx_kbox::fft_direction::forward>(
+                        sm + j * G::PR + li * G::ZP, 1);
                 }
                 __syncthreads();
-                if (n_match == 0) break;
+            }
+            if constexpr (NY > 1) {
+                const int n_lines = n_akz;
+                for (int l = threadIdx.x; l < LRX_QTP * n_lines; l += blockDim.x) {
+                    int j, li;
+                    lrx_kbox::line_of<LRX_QTP>(l, n_lines, j, li);
+                    const int kz = static_cast<int>(akz[li]);
+                    lrx_kbox::line_fft<NY, 0, lrx_kbox::fft_direction::forward>(
+                        sm + j * G::PR + kz, G::ZP);
+                }
+                __syncthreads();
             }
         }
-        __syncthreads();
+        // Parallel chunked qsel filter + direct scaled store to qout (handles arbitrary nsel & duplicates).
+        for (int r0 = 0; r0 < a.nsel; r0 += kQChunk) {
+            if (threadIdx.x == 0) n_match = 0;
+            __syncthreads();
+            for (int rr = threadIdx.x; rr < kQChunk && r0 + rr < a.nsel; rr += blockDim.x) {
+                const int r = r0 + rr;
+                const int q = a.qsel[r];
+                if (q >= 0 && q < NK && (q / PL) == qx) {
+                    const int slot = lrx_smem_atomic_add(&n_match, 1);
+                    match_r[slot] = r;
+                    match_p[slot] = static_cast<unsigned short>(q - qx * PL);
+                }
+            }
+            __syncthreads();
+            const int nm = n_match;
+            for (int i = threadIdx.x; i < nm * LRX_QTP; i += blockDim.x) {
+                const int tt = i % LRX_QTP;
+                const int m = i / LRX_QTP;
+                const long long lp = c0 + tt;
+                if (lp < a.npairs) {
+                    const int mr = match_r[m];
+                    const int mp = static_cast<int>(match_p[m]);
+                    const long long pr = a.p0 + lp;
+                    if (lp >= b && lp < e) {
+                        const lrx_c2 v = sm[tt * G::PR + G::plane_at(mp)];
+                        qout[static_cast<long long>(mr) * a.pairs + pr] = lrx_c2{v.x * a.sf, v.y * a.sf};
+                    } else {
+                        qout[static_cast<long long>(mr) * a.pairs + pr] = lrx_c2{0.0, 0.0};
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
 }
 #endif

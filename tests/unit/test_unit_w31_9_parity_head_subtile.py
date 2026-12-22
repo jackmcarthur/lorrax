@@ -791,7 +791,7 @@ def test_w31_9_memory_plan_peer_outside_dyson_sync_and_disk_estimates():
     peer_dist_576 = lx_mem._peer_outside_bytes(leg_cuda, "distributed", ranks=576)
     peer_loc_576 = lx_mem._peer_outside_bytes(leg_cuda, "local", ranks=576)
     reserve_cuda = float(getattr(leg_cuda, "memory_reserve", 0.0) or 0.0)
-    assert peer_dist_576 > 4.5e9  # ~5.17 GB/rank at P=576!
+    assert 0.35e9 < peer_dist_576 < 1.20e9  # sublinear O(log P + sqrt(P)) peer overhead at P=576
     b576 = inv.default_budget_for_platform("CUDA", "distributed", ranks=576)
     assert b576 == pytest.approx(63.4e9 - peer_dist_576 * (1.0 - reserve_cuda))
 
@@ -801,7 +801,7 @@ def test_w31_9_memory_plan_peer_outside_dyson_sync_and_disk_estimates():
 
     # 5b & 5c: source-level contract verification in memory_plan._evaluate_gw_stage_model
     src_eval = inspect.getsource(mp._evaluate_gw_stage_model)
-    assert "donate_lu=is_cuda_plat" in src_eval
+    assert "donate_lu=has_donated_dist_la" in src_eval
     assert "room_bytes=dyson_room_res" in src_eval
     assert "dyson_a_build_q_block(" in src_eval
     assert "dyson_panel_cap_bytes(" in src_eval

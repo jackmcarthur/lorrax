@@ -974,7 +974,13 @@ def _guard_bfc_mem_fraction(leg, *, allocator: str | None, prealloc: str | None)
       policy fraction so BFC cannot starve outside-pool RCCL/ROCr memory;
     * warns when a caller/module fraction sits below ``runtime.pool_fraction``,
       which shrinks the hard BFC arena cap below LORRAX's normal reservation.
+
+    Set ``LORRAX_ALLOW_MEM_FRACTION_OVERRIDE=1`` to bypass the clamping guard
+    explicitly for calibrated override experiments.
     """
+    from .env_flags import env_bool
+    if env_bool("LORRAX_ALLOW_MEM_FRACTION_OVERRIDE", False):
+        return
     if prealloc in ("false", "False", "0"):
         return
     eff_alloc = (allocator or leg.xla_allocator or "default").lower()
@@ -1582,10 +1588,13 @@ def _resolve_coordinator_address() -> str | None:
 
 def _under_tool(marker: str, environ=None, maps_text: str | None = None) -> bool:
     """This process runs under the tracer whose library name contains ``marker``:
-    it is preloaded (``LD_PRELOAD``, or rocprofv3's ``ROCP_TOOL_LIBRARIES``) or
-    already mapped."""
+    it is preloaded (``LD_PRELOAD``, or rocprofv3's ``ROCP_TOOL_LIBRARIES`` /
+    ``ROCPROF_TOOL_LIBRARY``) or already mapped."""
     env = os.environ if environ is None else environ
-    if any(marker in env.get(v, "") for v in ("LD_PRELOAD", "ROCP_TOOL_LIBRARIES")):
+    if any(
+        marker in env.get(v, "")
+        for v in ("LD_PRELOAD", "ROCP_TOOL_LIBRARIES", "ROCPROF_TOOL_LIBRARY")
+    ):
         return True
     if maps_text is None:
         try:
@@ -1594,6 +1603,107 @@ def _under_tool(marker: str, environ=None, maps_text: str | None = None) -> bool
         except OSError:
             return False
     return marker in maps_text
+
+
+def _active_profiler(*, environ=None, maps_text: str | None = None) -> str | None:
+    """Detect whether this process runs under ``rocprofv3``, ``nsys``, or ``ncu``.
+
+    Inspects vendor profiler environment hooks first (zero I/O in the common
+    unprofiled case when ``maps_text`` is provided, or a single ``/proc/self/maps``
+    read as fallback on Linux).  Returns ``"rocprofv3"``, ``"nsys"``, ``"ncu"``,
+    or ``None``.
+    """
+    env = os.environ if environ is None else environ
+    ld_preload = str(env.get("LD_PRELOAD") or "")
+    ld_preload_low = ld_preload.lower()
+
+    if (
+        str(env.get("ROCPROF_TOOL_LIBRARY") or "").strip()
+        or str(env.get("ROCP_TOOL_LIBRARIES") or "").strip()
+        or "librocprofiler-sdk-tool" in ld_preload_low
+        or "rocprof" in ld_preload_low
+    ):
+        return "rocprofv3"
+
+    if (
+        str(env.get("NSYS_PROFILING_SESSION_ID") or "").strip()
+        or str(env.get("NVTX_INJECTION64_PATH") or "").strip()
+        or "libtoolsinjection" in ld_preload_low
+        or "nsys" in ld_preload_low
+    ):
+        return "nsys"
+
+    if (
+        str(env.get("NV_COMPUTE_SANITIZER_LOCAL_CONNECTION_OVERRIDE") or "").strip()
+        or any(
+            str(k).startswith("NCU_") and str(v or "").strip()
+            for k, v in env.items()
+        )
+        or "libcupti" in ld_preload_low
+        or "ncu" in ld_preload_low
+    ):
+        return "ncu"
+
+    if maps_text is None:
+        try:
+            with open("/proc/self/maps", encoding="utf-8", errors="replace") as fh:
+                maps_text = fh.read()
+        except OSError:
+            return None
+    if "librocprofiler-sdk-tool" in maps_text:
+        return "rocprofv3"
+    if "libToolsInjection" in maps_text:
+        return "nsys"
+    return None
+
+
+def _sync_gpu_for_profiler_exit() -> None:
+    """Synchronize an already-loaded HIP or CUDA runtime before profiler exit flush.
+
+    Uses ``os.RTLD_NOLOAD`` strictly so this helper NEVER ``dlopen``s a second
+    GPU runtime or initializes a device context on CPU-only runs.
+    """
+    noload = getattr(os, "RTLD_NOLOAD", None)
+    if noload is None:
+        return
+    import ctypes
+    mode = ctypes.RTLD_LOCAL | noload
+    for lib_name in ("libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"):
+        try:
+            hip = ctypes.CDLL(lib_name, mode=mode)
+        except OSError:
+            continue
+        fn = getattr(hip, "hipDeviceSynchronize", None)
+        if fn is not None:
+            try:
+                fn.argtypes = []
+                fn.restype = ctypes.c_int
+                fn()
+            except Exception:                                 # noqa: BLE001
+                pass
+        break
+    for lib_name in ("libcudart.so.13", "libcudart.so.12", "libcudart.so"):
+        try:
+            cudart = ctypes.CDLL(lib_name, mode=mode)
+        except OSError:
+            continue
+        sync_fn = getattr(cudart, "cudaDeviceSynchronize", None)
+        if sync_fn is not None:
+            try:
+                sync_fn.argtypes = []
+                sync_fn.restype = ctypes.c_int
+                sync_fn()
+            except Exception:                                 # noqa: BLE001
+                pass
+        stop_fn = getattr(cudart, "cudaProfilerStop", None)
+        if stop_fn is not None:
+            try:
+                stop_fn.argtypes = []
+                stop_fn.restype = ctypes.c_int
+                stop_fn()
+            except Exception:                                 # noqa: BLE001
+                pass
+        break
 
 
 def check_profiler_ranks(*, environ=None, maps_text: str | None = None) -> None:
@@ -1682,7 +1792,7 @@ def _ensure_rlimit_nofile(
     """Raise soft ``RLIMIT_NOFILE`` up to ``min(hard, max(soft, 65536))`` before socket bringup.
 
     At ``P >= 256``, fails closed with ``GATE rlimit_nofile`` if the resulting soft
-    limit is still below ``P + 512``; warns on rank 0 when ``P < 256``.
+    limit is still below ``max(2 * P + 2048, 16384)``; warns on rank 0 when ``P < 256``.
     """
     try:
         import resource
@@ -1695,7 +1805,8 @@ def _ensure_rlimit_nofile(
     except (OSError, ValueError):
         return None
     rlim_inf = getattr(resource, "RLIM_INFINITY", -1)
-    target = 65536
+    need = max(2 * p + 2048, 16384)
+    target = max(65536, need)
     if hard == rlim_inf:
         want_soft = soft if soft == rlim_inf else max(int(soft), target)
     else:
@@ -1707,13 +1818,12 @@ def _ensure_rlimit_nofile(
             new_soft = want_soft
         except (OSError, ValueError):
             new_soft = soft
-    need = p + 512
     if new_soft != rlim_inf and int(new_soft) < need:
         msg = (
             f"GATE rlimit_nofile: got soft RLIMIT_NOFILE={new_soft} (hard={hard}) "
-            f"for P={p} ranks; want >= {need} (P + 512); "
-            "why: gRPC coordination, RCCL/NCCL sockets, MPI, and rank-local scratch "
-            "fds exhaust low open-file ceilings with EMFILE at scale; "
+            f"for P={p} ranks; want >= {need} (max(2*P + 2048, 16384)); "
+            "why: gRPC coordination, RCCL/NCCL sockets, CXI, MPI, HDF5, and rank-local "
+            "scratch fds exhaust low open-file ceilings with EMFILE at scale; "
             f"fix: raise open-file limits (`ulimit -n {max(65536, need)}`) in your batch job."
         )
         if p >= 256:
@@ -1868,21 +1978,39 @@ def nccl_warmup(mesh_xy) -> None:
         return
     from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from common.collectives import device_put_process_local
+    from lxkit import device_put_process_tiles
+    from .env_flags import env_bool
 
     ax_names = tuple(mesh_xy.axis_names)
     p_total = int(mesh_xy.size)
     full_shape = tuple(int(mesh_xy.shape[ax]) for ax in ax_names) + (p_total,)
     full_spec = P(*ax_names, None)
-    x_in = device_put_process_local(
-        np.zeros(full_shape, dtype=np.float64),
-        NamedSharding(mesh_xy, full_spec))
+
+    def _local_zero_shard(idx):
+        shard_shape = tuple(
+            len(range(*slc.indices(dim)))
+            for slc, dim in zip(idx, full_shape)
+        )
+        return np.zeros(shard_shape, dtype=np.float64)
+
+    # Allocate ONLY each process's local (1, ..., 1, P) shard (32 KiB at P=4096)
+    # rather than a global (px, py, P) host array (128 MiB/rank = 512 GiB aggregate).
+    x_in = device_put_process_tiles(
+        full_shape,
+        NamedSharding(mesh_xy, full_spec),
+        _local_zero_shard,
+    )
+    # At P >= 64, avoid forcing a full-mesh P-way all_to_all P2P channel setup
+    # at boot (O(P^2) connections at P=4096) unless explicitly requested; still
+    # warm full-mesh psum plus per-axis ('x', 'y') psum and all_to_all.
+    warm_full_a2a = (p_total < 64) or env_bool("LORRAX_WARMUP_ALL_TO_ALL", False)
 
     def _local_warm(a):
         last = a.ndim - 1
         acc = jax.lax.psum(a, ax_names)  # exact-reduce: nccl warmup of zeros
-        acc = acc + jax.lax.all_to_all(
-            a, ax_names, split_axis=last, concat_axis=last, tiled=True)
+        if warm_full_a2a:
+            acc = acc + jax.lax.all_to_all(
+                a, ax_names, split_axis=last, concat_axis=last, tiled=True)
         for ax in ax_names:
             if int(mesh_xy.shape[ax]) > 1:
                 acc = acc + jax.lax.psum(a, ax)  # exact-reduce: nccl warmup of zeros
@@ -2162,7 +2290,24 @@ class RuntimeStack:
                 f"proc={self.process_index}/{self.process_count})")
 
 
-def _open_device_leg_before_collectives() -> None:
+def _warm_blas_host_before_collectives() -> None:
+    """Preload vendor BLAS host code objects (e.g. ROCm Tensile) before collectives.
+
+    Timed separately from ``native_closure`` so BLAS code-object preloading is
+    never misbilled to ELF/closure attestation.
+    """
+    import jax
+    if jax.default_backend() == "cpu":
+        return
+    from lxkit import device_vendor, leg_for_vendor
+    _local_devs = jax.local_devices()
+    _leg = leg_for_vendor(device_vendor(_local_devs[0])) if _local_devs else None
+    if _leg is not None and _leg.blas_host_warmup:
+        from .vendor_kernels import start_blas_host_warmup
+        start_blas_host_warmup(proc_idx=int(jax.process_index()), say=_print_rank0)
+
+
+def _open_device_leg_before_collectives(*, warm_blas: bool = True) -> None:
     """Step 5e of :func:`initialize_communicator_stack`: open this process's
     device FFI leg before the first collective communicator exists.
 
@@ -2203,12 +2348,8 @@ def _open_device_leg_before_collectives() -> None:
     # The explicit preload must precede both the first Tensile adapter and
     # RCCL execution. Short-circuit legs (e.g. CUDA) that declare no
     # ``blas_host_warmup`` without importing ``runtime.vendor_kernels``.
-    from lxkit import device_vendor, leg_for_vendor
-    _local_devs = jax.local_devices()
-    _leg = leg_for_vendor(device_vendor(_local_devs[0])) if _local_devs else None
-    if _leg is not None and _leg.blas_host_warmup:
-        from .vendor_kernels import start_blas_host_warmup
-        start_blas_host_warmup(proc_idx=int(jax.process_index()), say=_print_rank0)
+    if warm_blas:
+        _warm_blas_host_before_collectives()
 
 
 def initialize_communicator_stack(*, platform: str = "gpu",
@@ -2376,8 +2517,11 @@ def initialize_communicator_stack(*, platform: str = "gpu",
     # -- 5d -----------------------------------------------------------------
     from common.jax_compile_cache import install_compile_agreement
     install_compile_agreement()
+    _t_placement = time.perf_counter()
     # -- 5e -----------------------------------------------------------------
-    _open_device_leg_before_collectives()
+    _open_device_leg_before_collectives(warm_blas=False)
+    _t_closure = time.perf_counter()
+    _warm_blas_host_before_collectives()
     _t_boot = time.perf_counter()
     # -- 6 ------------------------------------------------------------------
     # Arm the persistent compile cache BEFORE prepare_mesh() / nccl_warmup()
@@ -2460,7 +2604,9 @@ def initialize_communicator_stack(*, platform: str = "gpu",
         "jax_import": _jax_import,
         "dist_init": (_t_dist - _t0) - _jax_import,
         "jax_support": _t_jax_support - _t_dist,
-        "native_closure": _t_boot - _t_jax_support,
+        "gpu_placement": _t_placement - _t_jax_support,
+        "native_closure": _t_closure - _t_placement,
+        "blas_warmup": _t_boot - _t_closure,
         "compile_cache": _t_cache_arm - _t_boot,
         "nccl_warmup": _t_mesh - _t_cache_arm,
         "ffi_gates": _t_cache - _t_mesh,
@@ -2737,9 +2883,14 @@ def finalize_process(rc: int = 0):
         # again): the first call owns the teardown and ends the process.
         return
     _FINALIZE_STARTED = True
+    _proc_count = _STACK.process_count if _STACK is not None else _resolve_proc_count()
     if _STACK is not None or "jax" in sys.modules:
         try:
             import jax
+            try:
+                _proc_count = max(int(_proc_count), int(jax.process_count()))
+            except Exception:                                 # noqa: BLE001
+                pass
             try:
                 jax.effects_barrier()
             except Exception as exc:                          # noqa: BLE001
@@ -2789,6 +2940,62 @@ def finalize_process(rc: int = 0):
     except Exception as exc:                              # noqa: BLE001
         _print_rank0(f"  [finalize] an atexit hook failed "
                      f"({type(exc).__name__}: {exc}); continuing")
+
+    profiler = _active_profiler()
+    if profiler is not None and _proc_count <= 1:
+        _sync_gpu_for_profiler_exit()
+        sys.stderr.flush()
+        # Keep fd 2 restored (open) so the profiler's C++ .fini_array teardown
+        # can flush its SQLite / CSV / pftrace output and diagnostics cleanly.
+        pjrt_notices = _stop_pjrt_log_filter(restore=True)
+        if pjrt_notices:
+            debug_print(
+                f"[runtime] filtered {pjrt_notices} exact known-benign JAX "
+                "runtime notice line(s) on rank 0; "
+                "all other stderr was forwarded unchanged.")
+        debug_print(
+            f"[runtime] profiler ({profiler}) active at P=1: GPU synced via "
+            "RTLD_NOLOAD, stderr restored, ending via libc exit() so C++ "
+            ".fini_array flushes profiler traces without Py_FinalizeEx teardown.")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        try:
+            import ctypes
+            libc_exit = ctypes.CDLL(None).exit
+            libc_exit.argtypes = [ctypes.c_int]
+            libc_exit.restype = None
+            libc_exit(int(rc))
+        except (OSError, AttributeError):
+            pass
+        sys.exit(int(rc))
+
+    if profiler is not None and _proc_count > 1:
+        from .env_flags import env_bool
+        if env_bool("LORRAX_PROFILER_LIBC_EXIT", False):
+            _sync_gpu_for_profiler_exit()
+            sys.stderr.flush()
+            pjrt_notices = _stop_pjrt_log_filter(restore=True)
+            if pjrt_notices:
+                debug_print(
+                    f"[runtime] filtered {pjrt_notices} exact known-benign JAX "
+                    "runtime notice line(s) on rank 0; "
+                    "all other stderr was forwarded unchanged.")
+            debug_print(
+                f"[runtime] profiler ({profiler}) active at P={_proc_count} with "
+                "LORRAX_PROFILER_LIBC_EXIT=1: ending via libc exit() so C++ "
+                ".fini_array runs without Py_FinalizeEx.")
+            sys.stdout.flush()
+            sys.stderr.flush()
+            try:
+                import ctypes
+                libc_exit = ctypes.CDLL(None).exit
+                libc_exit.argtypes = [ctypes.c_int]
+                libc_exit.restype = None
+                libc_exit(int(rc))
+            except (OSError, AttributeError):
+                pass
+            os._exit(int(rc))
+
     sys.stderr.flush()
     pjrt_notices = _stop_pjrt_log_filter(restore=False)
     if pjrt_notices:
@@ -3710,7 +3917,8 @@ def format_startup_report(f: dict) -> list:
     el = f.get("elapsed")
     if el:
         parts = [f"{k}={el[k]:.2f}s" for k in (
-            "jax_import", "jax_support", "dist_init", "native_closure",
+            "jax_import", "jax_support", "dist_init", "gpu_placement",
+            "native_closure", "blas_warmup",
             "env_and_distributed", "compile_cache", "nccl_warmup",
             "mesh_and_warmup", "ffi_gates", "measurement", "total") if el.get(k) is not None]
         add("Startup timing | " + " | ".join(parts))
@@ -3881,7 +4089,9 @@ def format_production_startup_report(f: dict) -> list:
             ("import", "jax_import"),
             ("jax_support", "jax_support"),
             ("dist_init", "dist_init"),
+            ("gpu_placement", "gpu_placement"),
             ("native_closure", "native_closure"),
+            ("blas_warmup", "blas_warmup"),
             ("env_dist", "env_and_distributed"),
             ("compile_cache", "compile_cache"),
             ("nccl_warmup", "nccl_warmup"),

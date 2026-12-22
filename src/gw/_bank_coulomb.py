@@ -566,12 +566,49 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
         try:
             p = plan("eigh", mesh_xy, n=n_packed, backend=req_backend,
                      budget_bytes=0, price_only=True,
-                     **({} if req_backend == "auto" else dict(batched_route="auto")))
+                     batched_route="auto")
         except (RuntimeError, ValueError):
             return None
-        if p.capacity_refusal is not None or p.is_native or p.backend == ONE_DEVICE:
+        if (
+            p.capacity_refusal is not None
+            or p.is_native
+            or p.backend == ONE_DEVICE
+            or getattr(p, "batched_route", None) == ROUTE_BATCH_RESHARD
+        ):
             return None
-        return dataclasses.replace(p, budget_bytes=None, price_only=False)
+        return dataclasses.replace(
+            p, budget_bytes=None, price_only=False, requested_batched_route="auto",
+        )
+
+    def _distributed_eigh_fallback():
+        if world > 1:
+            for req_be in ("distributed", "auto"):
+                mesh_eig = _whole_mesh_eigh(req_be)
+                if mesh_eig is not None:
+                    return mesh_eig
+            try:
+                p = plan(
+                    "eigh", mesh_xy, backend="distributed", batched_route="auto",
+                    n=n_packed, budget_bytes=0, price_only=False,
+                )
+                if (
+                    p.capacity_refusal is None
+                    and p.backend != ONE_DEVICE
+                    and getattr(p, "batched_route", None) != ROUTE_BATCH_RESHARD
+                ):
+                    return p
+            except (RuntimeError, ValueError):
+                pass
+            exhausted = RoomExhausted(
+                stage="tangential bank Coulomb root eigh (distributed)",
+                priced_bytes=int(ws_coul),
+                available_bytes=0,
+            )
+            return plan(
+                "eigh", mesh_xy, backend="auto", batched_route="auto",
+                n=n_packed, budget_bytes=exhausted,
+            )
+        return plan("eigh", mesh_xy, backend="auto", n=n_packed, budget_bytes=plan_room)
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     world = px * py
@@ -616,15 +653,8 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
     )
 
     if layout == "distributed":
-        if world > 1:
-            mesh_eig = _whole_mesh_eigh("auto")
-            if mesh_eig is not None:
-                _record("distributed-face", "explicit distributed layout", room)
-                kernel = _build_checked(mesh_eig, "distributed", gemm_route="auto")
-                kernel.eigh_plan = mesh_eig
-                return kernel
-        eig = plan("eigh", mesh_xy, backend="auto", n=n_packed, budget_bytes=plan_room)
-        _record("distributed-face", f"distributed layout fallback ({eig.backend})", room)
+        eig = _distributed_eigh_fallback()
+        _record("distributed-face", f"explicit distributed layout ({eig.backend})", room)
         kernel = _build_checked(eig, "distributed", gemm_route="auto")
         kernel.eigh_plan = eig
         return kernel
@@ -637,7 +667,7 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
         _record("local-batch", dec.reason, room, dec.workspace_bytes)
         return _local_coulomb_kernel(dec.rounds)
     if single_ws_coul <= int(room) and world > 1:
-        mesh_eig = _whole_mesh_eigh("auto")
+        mesh_eig = _whole_mesh_eigh("distributed") or _whole_mesh_eigh("auto")
         if mesh_eig is not None:
             _record("distributed-face", dec.reason, room, dec.workspace_bytes)
             kernel = _build_checked(mesh_eig, "distributed", gemm_route="auto")
@@ -646,7 +676,7 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
         _record("local-batch", f"{dec.reason} (no whole-mesh library; local-batch fallback)", room)
         return _local_coulomb_kernel(dec.rounds)
     _record("distributed-face", dec.reason, room, dec.workspace_bytes)
-    eig = plan("eigh", mesh_xy, backend="auto", n=n_packed, budget_bytes=plan_room)
+    eig = _distributed_eigh_fallback()
     kernel = _build_checked(eig, "distributed", gemm_route="auto")
     kernel.eigh_plan = eig
     return kernel
@@ -668,7 +698,8 @@ def _coulomb_local_floor_bytes(proposed, batch: int, n: int, dtype, mesh_xy) -> 
     b = int(batch)
     local_b = -(-b // ranks)
     if isinstance(proposed, _LocalCoulombProgram):
-        return 2 * b * face_bytes + 2 * local_b * mat_bytes
+        eigh_ws_lb = int(local_eigh_workspace(mesh_xy, local_b, int(n), dt, batched=True))
+        return 2 * b * face_bytes + 2 * local_b * mat_bytes + eigh_ws_lb
     eig_plan = getattr(proposed, "eigh_plan", None)
     uses_batch_reshard = (
         eig_plan is not None
@@ -721,6 +752,16 @@ def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout, roo
             native = dense_ws_fn(mesh_xy, n, batch, candidate,
                 with_eigh=not isinstance(kernel, _LocalCoulombProgram),
                 eigh_plan=eig_plan)
+            if isinstance(kernel, _LocalCoulombProgram):
+                local_b = -(-batch // max(1, ranks))
+                loc_eigh = int(distrib_la.local_eigh_workspace(
+                    mesh_xy, local_b, int(n), values.dtype, batched=True,
+                ))
+                native = dict(
+                    native,
+                    eigh=int(native.get("eigh", 0)) + loc_eigh,
+                    total=int(native["total"]) + loc_eigh,
+                )
         source = f"compiled {candidate} Coulomb roots plus native workspace"
         return replace(compiled_price(compiled=executable, extra=native["total"],
                          ranks=ranks, face=True, source=source,
@@ -844,10 +885,15 @@ def _bucket_coulomb_eigh_room(
     from common.gpu_utils import device_budget_bytes
     from distrib_la import room_or_exhausted
 
-    _, room_q = _stage_plan_mod.resolve_room(
-        stage, mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes,
+    eff_plan = (
+        stage_plan.with_updates(entry_room_bytes=max(0, int(room_bytes)))
+        if (stage_plan is not None and room_bytes is not None)
+        else stage_plan
     )
-    budget = int(stage_plan.budget_bytes) if stage_plan is not None else int(device_budget_bytes())
+    _, room_q = _stage_plan_mod.resolve_room(
+        stage, mesh_xy=mesh_xy, stage_plan=eff_plan, room_bytes=room_bytes,
+    )
+    budget = int(eff_plan.budget_bytes) if eff_plan is not None else int(device_budget_bytes())
     return room_or_exhausted(room_q, stage=stage, priced_bytes=max(0, budget - room_q), available_bytes=budget)
 
 
@@ -1925,7 +1971,9 @@ class _CoulombRootHolder:
                 self._span_aliases_face.add(key)
         return placed
 
-    def ensure_for_dyson(self, planned_spans=(), *, on_face_roots=None) -> None:
+    def ensure_for_dyson(
+        self, planned_spans=(), *, on_face_roots=None, room_bytes: int | None = None,
+    ) -> None:
         """Load or restore Coulomb roots after chi0 without holding duplicate GPU copies."""
         if self.vertex is not None:
             return
@@ -1934,10 +1982,27 @@ class _CoulombRootHolder:
         if not self._loaded:
             batch_fn = self._coulomb_batch_fn or _rb_attr("_coulomb_batch", _coulomb_batch)
             spill_fn = self._spill_cache_fn or _rb_attr("_spill_coulomb_cache_gpu", _spill_coulomb_cache_gpu)
+            eff_stage_plan = self.stage_plan
+            if room_bytes is not None:
+                _rb_eff = max(0, int(room_bytes))
+                if eff_stage_plan is not None:
+                    eff_stage_plan = eff_stage_plan.with_updates(entry_room_bytes=_rb_eff)
+            elif eff_stage_plan is not None:
+                # Refresh agreed live room once before Coulomb root allocation so
+                # post-chi0 resident allocations (e.g. raw_group) are visible here.
+                from lxkit import memory as _lx_m
+                if "budget" in _lx_m.run():
+                    _live_r = max(0, int(_lx_m.room(bucketed=False)))
+                    eff_stage_plan = eff_stage_plan.with_updates(entry_room_bytes=_live_r)
+            _batch_kw = dict(
+                allow_staged=True, need_inv=False, cache_inv=True, wfns=self.wfns,
+                stage_plan=eff_stage_plan,
+            )
+            if room_bytes is not None and eff_stage_plan is None:
+                _batch_kw["room_bytes"] = max(0, int(room_bytes))
             h_loaded, inverse, _ = batch_fn(
                 self.meta, self.config, self.bank_io, self.mesh_xy, (0, self.n_q), self.execute,
-                allow_staged=True, need_inv=False, cache_inv=True, wfns=self.wfns,
-                stage_plan=self.stage_plan,
+                **_batch_kw,
             )
             del inverse
             self.roots_staged = bool(is_v_source(h_loaded) and not h_loaded.is_resident)

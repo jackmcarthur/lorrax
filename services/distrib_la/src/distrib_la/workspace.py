@@ -18,8 +18,12 @@ def _mesh_plat(mesh):
         return mesh_platform(mesh)
     import sys
     mod = sys.modules.get("distrib_la")
-    fn = getattr(mod, "mesh_platform", mesh_platform) if mod is not None else mesh_platform
-    return fn(mesh)
+    # Inspect __dict__ directly so we NEVER trigger distrib_la.__getattr__ and
+    # accidentally cache a transient resolve.mesh_platform monkeypatch onto distrib_la.
+    fn = mod.__dict__.get("mesh_platform") if mod is not None else None
+    if fn is not None and fn is not _ORIG_MESH_PLATFORM:
+        return fn(mesh)
+    return mesh_platform(mesh)
 
 
 def _resolve_leg(mesh_or_platform):

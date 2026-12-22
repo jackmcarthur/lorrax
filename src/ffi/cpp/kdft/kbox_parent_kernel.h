@@ -33,6 +33,9 @@
 #ifndef LRX_EQ_WIN
 #define LRX_EQ_WIN 0
 #endif
+#ifndef LRX_MINB
+#define LRX_MINB 1
+#endif
 
 struct alignas(16) lrx_c2 { double x, y; };
 constexpr int NX = LRX_NX, NY = LRX_NY, NZ = LRX_NZ, NK = NX * NY * NZ, NS = LRX_NS, SS = NS * NS;
@@ -58,6 +61,40 @@ __device__ __forceinline__ lrx_c2 lrx_iq(lrx_c2 v, int q) {      // v * i^q, exa
     return q == 0 ? v : q == 1 ? lrx_c2{-v.y, v.x} : q == 2 ? lrx_c2{-v.x, -v.y} : lrx_c2{v.y, -v.x};
 }
 
+// Inline (sin(2*pi*dot), cos(2*pi*dot)) via exact quadrant reduction 4*dot = q + v
+// (v in [-0.5, 0.5]) + degree-17/16 Taylor with Cody-Waite (pi/2)_hi + (pi/2)_lo:
+// |err| < 1.2e-16 across [-1e4, 1e4], exact at quarter turns, ~8 VGPRs vs ~38+ for ocml sincospi.
+__device__ __forceinline__ void lrx_sincospi2(double dot, double* s_out, double* c_out) {
+    const double t = 4.0 * dot;
+    const double qd = rint(t);
+    const double v = t - qd;
+    const double v2 = v * v;
+    const long long q = static_cast<long long>(qd);
+    double ps = 6.06693573110619553e-12;
+    ps = fma(ps, v2, -6.68803510981146768e-10);
+    ps = fma(ps, v2,  5.69217292196792668e-08);
+    ps = fma(ps, v2, -3.59884323521208518e-06);
+    ps = fma(ps, v2,  1.60441184787359829e-04);
+    ps = fma(ps, v2, -4.68175413531868832e-03);
+    ps = fma(ps, v2,  7.96926262461670476e-02);
+    ps = fma(ps, v2, -6.45964097506246282e-01);
+    const double s = fma(v, 1.57079632679489656e+00, fma(v, 6.12323399573676604e-17, v * v2 * ps));
+    double pc = 6.56596311497947280e-11;
+    pc = fma(pc, v2, -6.38660308379185209e-09);
+    pc = fma(pc, v2,  4.71087477881817174e-07);
+    pc = fma(pc, v2, -2.52020423730606066e-05);
+    pc = fma(pc, v2,  9.19260274839426585e-04);
+    pc = fma(pc, v2, -2.08634807633529609e-02);
+    pc = fma(pc, v2,  2.53669507901048030e-01);
+    pc = fma(pc, v2, -1.23370055013616975e+00);
+    const double c = fma(pc, v2, 1.0);
+    const double r0 = (q & 1LL) ? -s : c;
+    const double i0 = (q & 1LL) ?  c : s;
+    const double neg = (q & 2LL) ? -1.0 : 1.0;
+    *c_out = r0 * neg;
+    *s_out = i0 * neg;
+}
+
 // Element (p, c, lm, e, rn) of a parent projector in its physical layout.
 __device__ __forceinline__ long long lrx_d_at(const ParentGeo& g, long long p, int c, long long lm, int e,
                                               long long rn) {
@@ -68,7 +105,7 @@ __device__ __forceinline__ long long lrx_d_at(const ParentGeo& g, long long p, i
 #endif
 }
 
-extern "C" __global__ void __launch_bounds__(LRX_NT)
+extern "C" __global__ void __launch_bounds__(LRX_NT, LRX_MINB)
 lrx_kbox_m1(const lrx_c2* __restrict__ Dl, const lrx_c2* __restrict__ Dr, lrx_c2* __restrict__ U, ParentGeo g) {
 #if LRX_EQ_WIN
     (void)Dr;
@@ -88,15 +125,12 @@ lrx_kbox_m1(const lrx_c2* __restrict__ Dl, const lrx_c2* __restrict__ Dr, lrx_c2
             const long long m = q / g.nu, n = q - m * g.nu;
             const int p = g.irr[k], op = g.sym[k];
             const long long lm = g.left[op * g.mu + m], rn = g.right[op * g.nu + n];
-            double dl = 0.0, dr = 0.0;
-#pragma unroll
-            for (int a = 0; a < 3; ++a) {
-                dl += g.q[3 * p + a] * g.L[3 * (op * g.mu + m) + a];
-                dr += g.q[3 * p + a] * g.R[3 * (op * g.nu + n) + a];
-            }
-            lrx_c2 phl, phr;
-            sincospi(2.0 * dl, &phl.y, &phl.x);
-            sincospi(-2.0 * dr, &phr.y, &phr.x);
+            const long long l3 = 3 * (op * g.mu + m), r3 = 3 * (op * g.nu + n);
+            const double dot = g.q[3 * p + 0] * (g.L[l3 + 0] - g.R[r3 + 0])
+                             + g.q[3 * p + 1] * (g.L[l3 + 1] - g.R[r3 + 1])
+                             + g.q[3 * p + 2] * (g.L[l3 + 2] - g.R[r3 + 2]);
+            lrx_c2 ph{1.0, 0.0};
+            if (dot != 0.0) lrx_sincospi2(dot, &ph.y, &ph.x);
             const bool anti = g.trs[k] != 0;
 #pragma unroll
             for (int side = 0; side < NSIDES; ++side) {
@@ -112,7 +146,7 @@ lrx_kbox_m1(const lrx_c2* __restrict__ Dl, const lrx_c2* __restrict__ Dr, lrx_c2
                 for (int c = 0; c < NS; ++c)
 #pragma unroll
                     for (int e = 0; e < NS; ++e) {
-                        lrx_c2 t = lrx_mul(lrx_mul(phl, D[lrx_d_at(g, p, c, lm, e, rn)]), phr);
+                        lrx_c2 t = lrx_mul(ph, D[lrx_d_at(g, p, c, lm, e, rn)]);
                         if (anti) t.y = -t.y;
                         v[c * NS + e] = t;
                     }
@@ -131,7 +165,7 @@ lrx_kbox_m1(const lrx_c2* __restrict__ Dl, const lrx_c2* __restrict__ Dr, lrx_c2
         }
         __syncthreads();
         lrx_kbox::transform3<NX, NY, NZ, TR, 0, fft_direction::inverse>(bank);
-        __syncthreads();
+        // transform3 ends with __syncthreads() whenever NK > 1 (and line above syncs when NK == 1).
         // The phased pair product, a then b in order (the XLA route's sum order), into registers.
         lrx_c2 z[ZR];
 #pragma unroll
@@ -173,7 +207,7 @@ lrx_kbox_m1(const lrx_c2* __restrict__ Dl, const lrx_c2* __restrict__ Dr, lrx_c2
         }
         __syncthreads();
         lrx_kbox::transform3<NX, NY, NZ, NO, 0, fft_direction::forward>(bank);
-        __syncthreads();
+        // transform3 ends with __syncthreads() whenever NK > 1 (and line above syncs when NK == 1).
         for (int i = threadIdx.x; i < NO * NK; i += blockDim.x) {
             const int o = i % NO, k = i / NO;
             const long long q = col0 + o;

@@ -1642,7 +1642,7 @@ def _report_environment_body(report, args, np, build_bse_memory_plan,
                 _ffi_fft.prewarm_bse_kgrid(
                     RUNTIME.mesh, _pw_kgrid, ns=_ns_pw, leader_partition=True,
                     n_val=int(args.n_val), n_cond=int(args.n_cond), tda=bool(args.tda),
-                    include_outer_decode=False,
+                    include_outer_decode=True,
                 )
         except Exception as _pw_exc:  # noqa: BLE001
             log.debug(f"[bse] NVRTC k-grid prewarm skipped: {_pw_exc}")

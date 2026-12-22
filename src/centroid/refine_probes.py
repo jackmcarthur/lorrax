@@ -22,12 +22,13 @@ import numpy as np
 
 from common.collectives import (
     device_put_process_local, device_put_process_local_cached,
-    ordered_psum, ordered_psum_scatter, put_local_device_shards,
+    ordered_psum_scatter, put_local_device_shards,
 )
 from common.sphere_fft import SphereBoxPlan
 
 RIDGE_REL, _G_PACK_OFF, _STREAM = 1e-9, np.int64(1 << 20), 777
 _BATCH_BYTES, _BLOCK_BYTES, _SHARDED_STAGE_BYTES = 5_000_000_000, 12e9, 256 << 20
+_SHARDED_CPART_BYTES, _SHARDED_UPDATE_GATHER_BYTES = 256 << 20, 64 << 20
 _W_HOIST_HBM_FRACTION, _UL_HOIST_HBM_FRACTION, _UL_BLK_HOIST_HBM_FRACTION = 0.15, 0.20, 0.15
 _CL_DEV_HBM_FRACTION, _CR_DEV_HBM_FRACTION = 0.10, 0.15
 
@@ -696,6 +697,19 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
 
         if verts != (0,):
             out_loc = out_loc.reshape(out_loc.shape[0], nq, n_p, nl, n_v, nb).transpose(0, 4, 1, 2, 3, 5).reshape(out_loc.shape[0], nq_tot, n_p, nl, nb)
+        if n_dev > 1 and nq_tot < n_dev:
+            # P > nq_tot (so nq_loc == 1, nq_pad == n_dev): gather one q at a time
+            # with O(nq_tot) memory/traffic instead of padding axis 1 to O(P) zeros.
+            rank = _mesh_flat_rank(mesh, axes)
+            init = jnp.zeros((out_loc.shape[0] * n_dev, n_p, nl, nb), dtype=out_loc.dtype)
+
+            def _gather_q(q_i, buf):
+                q_sl = lax.dynamic_index_in_dim(out_loc, q_i, axis=1, keepdims=False)
+                full_k = lax.all_gather(q_sl, axes, axis=0, tiled=True)
+                return jnp.where(rank == q_i, full_k, buf)
+
+            my_q = lax.fori_loop(0, nq_tot, _gather_q, init)
+            return jnp.transpose(my_q[kq_loc[0]], (1, 0, 2, 3))[None]
         if nq_pad > nq_tot:
             out_loc = jnp.pad(out_loc, ((0, 0), (0, nq_pad - nq_tot), (0, 0), (0, 0), (0, 0)))
         by_q_loc = lax.all_to_all(out_loc, axes, split_axis=1, concat_axis=0, tiled=True) if n_dev > 1 else out_loc
@@ -758,24 +772,42 @@ def _sharded_probe_kernels(mesh, grid, supports, ns: int, ng: int, ng_pad: int, 
     def _build():
         axes, n_dev, n_v = tuple(mesh.axis_names), int(mesh.devices.size), len(verts)
         ng_loc, lb_tot, m_r, mr_out = int(ng_pad) // n_dev, int(lb_loc) * n_dev, int(np.prod(grid)), int(np.prod([len(a) for a in r_sups]))
+        nr_tot = n_v * int(nr)
+        nr_step = max(1, min(nr_tot, int(_SHARDED_CPART_BYTES // max(1, int(pb) * lb_tot * 16))))
+        n_rblk = -(-nr_tot // nr_step)
+        nr_pad = n_rblk * nr_step
         splan_w, splan_l, plan_w, plan_ul, plan_r = _probe_sphere_plans(grid, w_sups, l_sups, r_sups, mesh)
         sh_sp, g_sp, rep_sp = PartitionSpec(axes), PartitionSpec(None, None, axes), PartitionSpec()
+        proj_out_sp = PartitionSpec(None, axes, None) if verts == (0,) else PartitionSpec(None, None, axes, None)
         def _make_w(xb, i_s): return plan_w(splan_w.scatter_to_compact(xb, i_s, compact_index=True))
         def _make_ul(cl_loc, il_k): return plan_ul(splan_l.scatter_to_compact(cl_loc, il_k, compact_index=True))
         def _proj_q(u_l, w_q, ir_j, crc_loc):
             crc_mat = _pack_crc_vertices(crc_loc, nr, ns * ng_loc, verts)
+            crc_tiles = (
+                (jnp.pad(crc_mat, ((0, nr_pad - nr_tot), (0, 0))) if nr_pad > nr_tot else crc_mat)
+                .reshape(n_rblk, nr_step, ns * ng_loc)
+                if n_rblk > 1 else None
+            )
             def one_b(w_b):
                 t_g = jnp.take(plan_r(w_b[:, None, None] * u_l[None]).reshape(pb * lb_loc, ns, mr_out), ir_j, axis=2, mode="clip").reshape(pb, lb_loc, ns, ng)
                 if ng_pad > ng:
                     t_g = jnp.pad(t_g, ((0, 0), (0, 0), (0, 0), (0, ng_pad - ng)))
                 t_g_sh = lax.all_to_all(t_g, axes, split_axis=3, concat_axis=1, tiled=True) if n_dev > 1 else t_g
-                c_part = m_r * lax.dot_general(t_g_sh.reshape(pb * lb_tot, ns * ng_loc), crc_mat, (((1,), (1,)), ((), ()))).reshape(pb, lb_tot, n_v * nr)
-                return ordered_psum(c_part, axes) if n_dev > 1 else c_part
-            out = (lax.map(one_b, w_q) if nbt > 1 else one_b(w_q[0])[None]).reshape(nbt * pb, lb_tot, n_v * nr)[:n_p]
-            return out if verts == (0,) else out.reshape(n_p, lb_tot, n_v, nr).transpose(2, 0, 1, 3)
+                t_flat = t_g_sh.reshape(pb * lb_tot, ns * ng_loc)
+                if n_rblk == 1:
+                    c_part = m_r * lax.dot_general(t_flat, crc_mat, (((1,), (1,)), ((), ()))).reshape(pb, lb_tot, nr_tot)
+                    return ordered_psum_scatter(c_part, axes, scatter_dimension=1, tiled=True) if n_dev > 1 else c_part
+                def _one_r(crc_r):
+                    cp_r = m_r * lax.dot_general(t_flat, crc_r, (((1,), (1,)), ((), ()))).reshape(pb, lb_tot, nr_step)
+                    return ordered_psum_scatter(cp_r, axes, scatter_dimension=1, tiled=True) if n_dev > 1 else cp_r
+                # (n_rblk, pb, lb_loc, nr_step) -> (pb, lb_loc, nr_tot), sharded P(None, axes, None)
+                c_blks = lax.map(_one_r, crc_tiles)
+                return jnp.moveaxis(c_blks, 0, 2).reshape(pb, lb_loc, nr_pad)[:, :, :nr_tot]
+            out = (lax.map(one_b, w_q) if nbt > 1 else one_b(w_q[0])[None]).reshape(nbt * pb, lb_loc, nr_tot)[:n_p]
+            return out if verts == (0,) else out.reshape(n_p, lb_loc, n_v, nr).transpose(2, 0, 1, 3)
         return (_jitted_smap(mesh, _make_w, (rep_sp, rep_sp), rep_sp),
                 _jitted_smap(mesh, _make_ul, (sh_sp, rep_sp), sh_sp),
-                _jitted_smap(mesh, _proj_q, (sh_sp, rep_sp, rep_sp, g_sp), rep_sp))
+                _jitted_smap(mesh, _proj_q, (sh_sp, rep_sp, rep_sp, g_sp), proj_out_sp))
 
     return _sharded_cached(key, _build)
 
@@ -847,32 +879,91 @@ def _window_slice_update(c_loc, c_v, q_idx, k_idx, q0, nq_loc, start, src_idx, v
     upd = jnp.where(is_owner & valid[None, None, None, :, None], jnp.take(c_v, src_idx, axis=1)[None, :, None, :, :], cur)
     return lax.dynamic_update_slice(c_loc, upd, (qi, z0, k_idx, start, z0))
 
-def _update_c_q_mesh(mesh):
+def _window_slice_update_sharded(c_loc, c_v_loc, q_idx, k_idx, q0, nq_loc, start, src_idx, valid, w: int, axes, n_dev: int):
+    """Stream ``lb``-sharded ``c_v_loc (n_p, lb_loc, nr)`` into ``c_loc`` with bounded <= 64 MiB gathers."""
+    if n_dev <= 1:
+        return _window_slice_update(c_loc, c_v_loc, q_idx, k_idx, q0, nq_loc, start, src_idx, valid, w)
+    n_p_i, lb_loc_i, nr_i = int(c_v_loc.shape[0]), int(c_v_loc.shape[1]), int(c_v_loc.shape[2])
+    lb_tot_i = lb_loc_i * int(n_dev)
+    z0, is_owner = jnp.int32(0), (q_idx >= q0) & (q_idx < q0 + nq_loc)
+    qi = jnp.where(is_owner, q_idx - q0, z0)
+    one_p_bytes = lb_tot_i * nr_i * 16
+    if one_p_bytes <= _SHARDED_UPDATE_GATHER_BYTES:
+        p_step = max(1, min(n_p_i, int(_SHARDED_UPDATE_GATHER_BYTES // max(1, one_p_bytes))))
+        n_pt = -(-n_p_i // p_step)
+
+        def _p_tile(ti, acc):
+            p0 = jnp.minimum(ti * p_step, n_p_i - p_step)
+            tile_loc = jnp.swapaxes(lax.dynamic_slice_in_dim(c_v_loc, p0, p_step, axis=0), 0, 1)
+            tile_full = jnp.swapaxes(lax.all_gather(tile_loc, axes, axis=0, tiled=True), 0, 1)
+            cur = lax.dynamic_slice(acc, (qi, p0, k_idx, start, z0), (1, p_step, 1, w, nr_i))
+            upd = jnp.where(is_owner & valid[None, None, None, :, None], jnp.take(tile_full, src_idx, axis=1)[None, :, None, :, :], cur)
+            return lax.dynamic_update_slice(acc, upd, (qi, p0, k_idx, start, z0))
+
+        return lax.fori_loop(0, n_pt, _p_tile, c_loc)
+
+    r_step = max(1, min(nr_i, int(_SHARDED_UPDATE_GATHER_BYTES // max(1, lb_tot_i * 16))))
+    n_rt = -(-nr_i // r_step)
+
+    def _pr_tile(pi, acc_p):
+        p_sl = lax.dynamic_slice_in_dim(c_v_loc, pi, 1, axis=0)
+
+        def _r_tile(ri, acc_r):
+            r0 = jnp.minimum(ri * r_step, nr_i - r_step)
+            tile_loc = jnp.swapaxes(lax.dynamic_slice_in_dim(p_sl, r0, r_step, axis=2), 0, 1)
+            tile_full = jnp.swapaxes(lax.all_gather(tile_loc, axes, axis=0, tiled=True), 0, 1)
+            cur = lax.dynamic_slice(acc_r, (qi, pi, k_idx, start, r0), (1, 1, 1, w, r_step))
+            upd = jnp.where(is_owner & valid[None, None, None, :, None], jnp.take(tile_full, src_idx, axis=1)[None, :, None, :, :], cur)
+            return lax.dynamic_update_slice(acc_r, upd, (qi, pi, k_idx, start, r0))
+
+        return lax.fori_loop(0, n_rt, _r_tile, acc_p)
+
+    return lax.fori_loop(0, n_p_i, _pr_tile, c_loc)
+
+def _update_c_q_mesh(mesh, *, sharded_lb: bool = False):
     """Lockstep donated ``shard_map`` slice update into ``c_pad (nq_pad, n_p, n_k, nl, nr)`` sharded ``P(axes)``."""
+    sh_flag = bool(sharded_lb)
+
     def _build():
-        axes = tuple(mesh.axis_names)
+        axes, n_dev = tuple(mesh.axis_names), int(mesh.devices.size)
         by_q, rep_sp = PartitionSpec(axes), PartitionSpec()
+        blk_sp = PartitionSpec(None, axes, None) if sh_flag else rep_sp
         def _upd(c_loc, c_blk, q_idx, k_idx, m0_idx, m_real_idx):
             nq_loc = c_loc.shape[0]
-            w, start, src_idx, valid = _window_clamp(int(c_loc.shape[3]), int(c_blk.shape[1]), m0_idx, m_real_idx)
-            return _window_slice_update(c_loc, c_blk, q_idx, k_idx, _mesh_flat_rank(mesh, axes) * nq_loc, nq_loc, start, src_idx, valid, w)
-        return _jitted_smap(mesh, _upd, (by_q, rep_sp, rep_sp, rep_sp, rep_sp, rep_sp), by_q, donate=(0,))
-    return _sharded_cached(("upd_c_q_mesh", mesh), _build)
+            lb_w = int(c_blk.shape[1]) * (n_dev if sh_flag else 1)
+            w, start, src_idx, valid = _window_clamp(int(c_loc.shape[3]), lb_w, m0_idx, m_real_idx)
+            q0 = _mesh_flat_rank(mesh, axes) * nq_loc
+            if sh_flag:
+                return _window_slice_update_sharded(c_loc, c_blk, q_idx, k_idx, q0, nq_loc, start, src_idx, valid, w, axes, n_dev)
+            return _window_slice_update(c_loc, c_blk, q_idx, k_idx, q0, nq_loc, start, src_idx, valid, w)
+        return _jitted_smap(mesh, _upd, (by_q, blk_sp, rep_sp, rep_sp, rep_sp, rep_sp), by_q, donate=(0,))
+    cache_key = ("upd_c_q_mesh", mesh, True) if sh_flag else ("upd_c_q_mesh", mesh)
+    return _sharded_cached(cache_key, _build)
 
-def _update_c_qv_mesh(mesh):
+def _update_c_qv_mesh(mesh, *, sharded_lb: bool = False):
     """Lockstep donated ``shard_map`` multi-vertex slice update into ``c_pad`` via one fused ``lax.scan``."""
+    sh_flag = bool(sharded_lb)
+
     def _build():
-        axes = tuple(mesh.axis_names)
+        axes, n_dev = tuple(mesh.axis_names), int(mesh.devices.size)
         by_q, rep_sp = PartitionSpec(axes), PartitionSpec()
+        blk_sp = PartitionSpec(None, None, axes, None) if sh_flag else rep_sp
         def _upd_v(c_loc, c_blk, q_idx, nq_idx, k_idx, m0_idx, m_real_idx):
             nq_loc, q0 = c_loc.shape[0], _mesh_flat_rank(mesh, axes) * c_loc.shape[0]
-            w, start, src_idx, valid = _window_clamp(int(c_loc.shape[3]), int(c_blk.shape[2]), m0_idx, m_real_idx)
+            lb_w = int(c_blk.shape[2]) * (n_dev if sh_flag else 1)
+            w, start, src_idx, valid = _window_clamp(int(c_loc.shape[3]), lb_w, m0_idx, m_real_idx)
+            if sh_flag:
+                return lax.scan(
+                    lambda c, args: (_window_slice_update_sharded(c, args[1], args[0] * nq_idx + q_idx, k_idx, q0, nq_loc, start, src_idx, valid, w, axes, n_dev), None),
+                    c_loc, (jnp.arange(int(c_blk.shape[0]), dtype=jnp.int32), c_blk),
+                )[0]
             return lax.scan(
                 lambda c, args: (_window_slice_update(c, args[1], args[0] * nq_idx + q_idx, k_idx, q0, nq_loc, start, src_idx, valid, w), None),
                 c_loc, (jnp.arange(int(c_blk.shape[0]), dtype=jnp.int32), c_blk),
             )[0]
-        return _jitted_smap(mesh, _upd_v, (by_q, rep_sp, rep_sp, rep_sp, rep_sp, rep_sp, rep_sp), by_q, donate=(0,))
-    return _sharded_cached(("upd_c_qv_mesh", mesh), _build)
+        return _jitted_smap(mesh, _upd_v, (by_q, blk_sp, rep_sp, rep_sp, rep_sp, rep_sp, rep_sp), by_q, donate=(0,))
+    cache_key = ("upd_c_qv_mesh", mesh, True) if sh_flag else ("upd_c_qv_mesh", mesh)
+    return _sharded_cached(cache_key, _build)
 
 def _trim_c_pad(c_pad, nq: int, nq_pad: int, n_k: int, n_p: int, mesh, *, keep_padded: bool):
     if nq_pad == nq or keep_padded:
@@ -1026,7 +1117,10 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
     g_step_cl = max(1, min(n_g_sph, int(_SHARDED_STAGE_BYTES // max(1, lb_tot * n_s * 16))))
     hoist_w_all = (nq * nbt * pb * m_r * 16) <= int(0.18 * budget)
     hoist_cr_all = (n_k * nr * n_s * (ng_pad // n_dev) * 16) <= int(0.20 * budget)
-    upd_fn, nq_d = (_update_c_qv_mesh(mesh), _i32(nq)) if multi_v else (_update_c_q_mesh(mesh), None)
+    upd_fn, nq_d = (
+        (_update_c_qv_mesh(mesh, sharded_lb=True), _i32(nq))
+        if multi_v else (_update_c_q_mesh(mesh, sharded_lb=True), None)
+    )
 
     i_s_d = dummy_g_idx_d = c_pad = result = None
     w_q_list, cr_all = [], []

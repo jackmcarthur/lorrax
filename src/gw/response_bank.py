@@ -1202,6 +1202,17 @@ def _bank_execution(
                 native = response_dense_workspace(mesh_xy, args[0].shape[-1], args[0].shape[0], layout,
                     with_eigh=(stage == "coulomb_sqrt" and not isinstance(kernel, _LocalCoulombProgram)),
                     eigh_plan=getattr(kernel, "eigh_plan", None))
+                if stage == "coulomb_sqrt" and isinstance(kernel, _LocalCoulombProgram):
+                    from distrib_la import local_eigh_workspace as _local_eigh_ws
+                    _loc_b = -(-int(args[0].shape[0]) // max(1, int(mesh_xy.size)))
+                    _loc_eigh = int(_local_eigh_ws(
+                        mesh_xy, _loc_b, int(args[0].shape[-1]), args[0].dtype, batched=True,
+                    ))
+                    native = dict(
+                        native,
+                        eigh=int(native.get("eigh", 0)) + _loc_eigh,
+                        total=int(native["total"]) + _loc_eigh,
+                    )
                 receipt.setdefault("native_queries", []).append(dict(stage=stage, **native))
                 new += native["total"]
                 lu = getattr(kernel, "lu", None)
@@ -3051,10 +3062,12 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 )
             return None
 
-        from common.collectives import disk_q_spill_policy
+        from common.collectives import disk_q_spill_policy, tier_pin_policy
         _force_disk_stream = (disk_q_spill_policy() == "on")
+        _force_host_stream = (not _force_disk_stream and tier_pin_policy() == "host")
         _subtile_is_host_spill = bool(
             _force_disk_stream
+            or _force_host_stream
             or root_holder.roots_staged
             or plan_cap * carry_per_sample > _room_amb
         )
@@ -3081,18 +3094,62 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 if vertex is not None:
                     coulomb_phase = (0, 0)
                 else:
-                    from distrib_la import analytic_op_bytes as _analytic_op_bytes
-                    if dyson_is_local:
-                        _coul_ws = int(_analytic_op_bytes("eigh", int(n), np.complex128))
+                    from distrib_la import (
+                        analytic_op_bytes as _analytic_op_bytes,
+                        decide_route as _decide_route,
+                        local_eigh_workspace as _local_eigh_ws,
+                        mesh_platform as _mesh_platform,
+                        plan as _dla_plan,
+                    )
+                    _coul_ranks = max(1, int(mesh_xy.size))
+                    _coul_nb = len(qids)
+                    _coul_mat = int(n) * int(n) * 16
+                    _coul_local_b = -(-_coul_nb // _coul_ranks)
+                    _coul_layout = dense_layout(meta, config, mesh_xy, int(n))
+                    _dist_plan = None
+                    if _coul_ranks > 1:
+                        try:
+                            _dist_plan = _dla_plan(
+                                "eigh", mesh_xy, n=int(n), backend="distributed",
+                                batched_route="auto", budget_bytes=0, price_only=True,
+                            )
+                        except (RuntimeError, ValueError):
+                            _dist_plan = None
+                    _dist_mesh_b = 0
+                    if (
+                        _dist_plan is not None
+                        and _dist_plan.backend not in ("native", "native2d", "one_device")
+                        and (_mesh_platform(mesh_xy) != "cpu" or int(n) >= 256)
+                    ):
+                        _dist_mesh_b = int(_dist_plan.mesh_bytes("eigh", _coul_nb, int(n), np.complex128) or 0)
+                    _dist_dense_b = int(response_dense_workspace(
+                        mesh_xy, int(n), _coul_nb, receipt["algebra"]["execution"],
+                        with_eigh=True, eigh_plan=_dist_plan,
+                    )["total"])
+                    _dist_coul_ws = max(_dist_mesh_b, _dist_dense_b + 4 * face_bytes)
+                    if _coul_layout == "distributed":
+                        _coul_ws = _dist_coul_ws
                     else:
-                        _coul_ws = (
-                            int(response_dense_workspace(
-                                mesh_xy, int(n), len(qids), receipt["algebra"]["execution"],
-                                with_eigh=True,
-                            )["total"])
-                            + 4 * face_bytes
+                        _room_coul = max(0, int(ledger.room_bytes_per_rank(dyson_ambient)))
+                        _coul_dec = _decide_route(
+                            "eigh", nb=_coul_nb, n=int(n), dtype=np.complex128, mesh=mesh_xy,
+                            room=_room_coul,
+                            whole_mesh_available=(_coul_ranks > 1 and _dist_plan is not None),
+                            provider_bytes=_dist_coul_ws if _dist_coul_ws > 0 else None,
+                            record=False,
                         )
-                    coulomb_phase = (len(qids) * face_bytes, _coul_ws)
+                        if _coul_dec.local_batch:
+                            _loc_eigh_b = int(_local_eigh_ws(
+                                mesh_xy, _coul_local_b, int(n), np.complex128, batched=True,
+                            ))
+                            _coul_ws = max(
+                                int(_coul_dec.workspace_bytes or 0),
+                                int(_analytic_op_bytes("eigh", int(n), np.complex128)),
+                                2 * _coul_local_b * _coul_mat + _loc_eigh_b,
+                            )
+                        else:
+                            _coul_ws = max(int(_coul_dec.workspace_bytes or 0), _dist_coul_ws)
+                    coulomb_phase = (_coul_nb * face_bytes, _coul_ws)
                 d_lb = _dyson_phase_lower_bound(
                     r_abs, h_abs, mesh_xy,
                     nq=len(qids), n=n,
@@ -3179,6 +3236,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         check = None
         if segments is not None and (
             _force_disk_stream
+            or _force_host_stream
             or plan_cap * carry_per_sample > _plan_room(dyson_ambient)
             or (subtile_2d is not None and bool(getattr(subtile_2d, "out_host_spill", False)))
         ):
@@ -3204,6 +3262,12 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 residence_receipt = dict(
                     residence_receipt,
                     reason="streamed; LORRAX_DISK_Q_SPILL=1 forces per-rank disk tier",
+                )
+            elif _force_host_stream and residence != "host":
+                residence = "host"
+                residence_receipt = dict(
+                    residence_receipt,
+                    reason="streamed; LORRAX_TIER_PIN=host forces per-rank host tier",
                 )
             # If subtile_2d was initially planned as device-resident (carrying full acc_full + acc_sub),
             # re-plan it for host-spill streaming BEFORE comparing peak_bytes against 0.90 * room_q so
@@ -3233,6 +3297,12 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     residence_receipt = dict(
                         residence_receipt,
                         reason="streamed; LORRAX_DISK_Q_SPILL=1 forces per-rank disk tier",
+                    )
+                elif _force_host_stream and residence != "host" and segments is not None:
+                    residence = "host"
+                    residence_receipt = dict(
+                        residence_receipt,
+                        reason="streamed; LORRAX_TIER_PIN=host forces per-rank host tier",
                     )
 
             while True:
@@ -3532,10 +3602,20 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     _sweep_kw["dchi_span_fn"] = _dchi_span
                 if "output_layout" in _sweep_params and layout == "batch":
                     _sweep_kw["output_layout"] = "batch"
-                if "stage_plan" in _sweep_params and _sample_stage_plan is not None:
-                    _sweep_kw["stage_plan"] = _sample_stage_plan
-                elif "room_bytes" in _sweep_params and _sample_stage_plan is not None:
-                    _sweep_kw["room_bytes"] = int(_sample_stage_plan.entry_room_bytes)
+                _eff_dyson_stage_plan = _sample_stage_plan
+                if _eff_dyson_stage_plan is not None and stream_bank is None:
+                    _led_cur_r = getattr(ledger, "room_bytes", None)
+                    if _led_cur_r is not None:
+                        _eff_dyson_stage_plan = _eff_dyson_stage_plan.with_updates(
+                            entry_room_bytes=min(
+                                int(_eff_dyson_stage_plan.entry_room_bytes),
+                                max(0, int(_led_cur_r)),
+                            ),
+                        )
+                if "stage_plan" in _sweep_params and _eff_dyson_stage_plan is not None:
+                    _sweep_kw["stage_plan"] = _eff_dyson_stage_plan
+                elif "room_bytes" in _sweep_params and _eff_dyson_stage_plan is not None:
+                    _sweep_kw["room_bytes"] = int(_eff_dyson_stage_plan.entry_room_bytes)
                 try:
                     from . import w_dyson as _wd_mod
                     _use_v_1q_sweep = False
@@ -3547,8 +3627,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         from distrib_la import Plan as _DlaPlan, ROUTE_BATCH_RESHARD as _RBR, plan as _dla_plan
                         from lxkit import memory as _lx_m_bq
                         _eff_room_b = (
-                            int(_sample_stage_plan.entry_room_bytes)
-                            if _sample_stage_plan is not None else None
+                            int(_eff_dyson_stage_plan.entry_room_bytes)
+                            if _eff_dyson_stage_plan is not None else None
                         )
                         _room_key_b = (
                             None if _eff_room_b is None
@@ -4074,6 +4154,15 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         _wait_arrays(arrays)
         receipt["seconds"][key] = receipt["seconds"].get(key, 0.0) + time.monotonic() - _wt0
 
+    def _ledger_at_phase(*, refresh: bool = False) -> None:
+        if refresh:
+            try:
+                ledger.at_phase(refresh=True)
+                return
+            except TypeError:
+                pass
+        ledger.at_phase()
+
     n_groups = len(rules["groups"])
     try:
         for g_idx, group in enumerate(rules["groups"], start=1):
@@ -4088,7 +4177,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     _vacate_roots_for_chi0()
                 v_plus_cache.vacate_gpu()
             ledger.live_stages = ambient
-            ledger.at_phase()
+            _ledger_at_phase(refresh=(g_idx > 1))
             name, _ = _reserve(meta, "bank_outputs", rules["slots"] * carry_per_sample if stream_bank is None
                                else receipt["bank_residence"]["device_bytes_per_rank"])
             ledger.live_stages = ambient + (name,)
@@ -4144,9 +4233,27 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 take = ((lambda row: next(raw_group)) if finish is None
                         else (lambda row: finish(next(raw_group))))
             ledger.live_stages = dyson_ambient + (name,)
+            _ledger_at_phase(refresh=True)
+            _dyson_live_room = None
+            _led_room_now = getattr(ledger, "room_bytes", None)
+            if stream_bank is None:
+                _raw_carry_b = int(rules["slots"] * carry_per_sample)
+                _sub_room = (
+                    max(0, int(_sample_stage_plan.entry_room_bytes) - _raw_carry_b)
+                    if _sample_stage_plan is not None else None
+                )
+                if _led_room_now is not None and _sub_room is not None:
+                    _dyson_live_room = min(max(0, int(_led_room_now)), _sub_room)
+                elif _led_room_now is not None:
+                    _dyson_live_room = max(0, int(_led_room_now))
+                elif _sub_room is not None:
+                    _dyson_live_room = _sub_room
+            elif _led_room_now is not None:
+                _dyson_live_room = max(0, int(_led_room_now))
             _ensure_roots_for_dyson(
                 _planned_root_spans(),
                 on_face_roots=_measure_trim_roots_once if certify_trim else None,
+                room_bytes=_dyson_live_room,
             )
             io_started = time.monotonic()
             from .screening import psi_face_bytes_per_rank as _psi_f_b, vacate_psi_faces_for_class2 as _vacate_f

@@ -65,7 +65,7 @@ def choose_q_batch_width(
     allow_batch_reshard: bool = True,
     force_1q: bool = False,
     max_mult: int = 16,
-    room_fraction: float = 0.25,
+    room_fraction: float = 0.55,
     max_stage_bytes: int | None = None,
     stage: str | None = None,
 ) -> int:

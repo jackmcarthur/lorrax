@@ -2246,12 +2246,10 @@ def _cholqr2_panel_or_svqb(blk, *, ref_scale=None, col_eps: float = 1.0e-14,
     so each matrix stays independent of batch peers.
     """
     _agree = reduce_axis if agree_axes is None else agree_axes
-    herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
     p_w = int(blk.shape[-1])
     real_dtype = jnp.real(jnp.zeros((), dtype=blk.dtype)).dtype
     eps_f = float(jnp.finfo(real_dtype).eps)
     tol1 = min(0.25, max(1.0e-6, 10.0 * math.sqrt(max(p_w, 1) * eps_f)))
-    eye_p = jnp.eye(p_w, dtype=blk.dtype)
 
     if reduce_axis is not None:
         col_sq = jnp.sum(blk.real * blk.real + blk.imag * blk.imag, axis=-2)
@@ -2266,53 +2264,23 @@ def _cholqr2_panel_or_svqb(blk, *, ref_scale=None, col_eps: float = 1.0e-14,
     inv_col = jnp.where(col_active, 1.0 / jnp.where(col_active, col_norm, 1.0), 0.0)
     y = blk * inv_col[..., None, :]
 
-    # Pass 1: G1 = Y^H Y = L1 L1^H, Q1 = Y L1^{-H}.
-    g1 = herm(y) @ y
-    if reduce_axis is not None:
-        g1 = ordered_psum(g1, reduce_axis)
-    g1 = 0.5 * (g1 + herm(g1))
-    l1 = jnp.linalg.cholesky(g1)
-    d1 = jnp.real(jnp.diagonal(l1, axis1=-2, axis2=-1))
-    d1_max = jnp.max(d1, axis=-1)
-    d1_min = jnp.min(d1, axis=-1)
-    ok1 = (
-        all_cols_active
-        & jnp.all(jnp.isfinite(l1), axis=(-2, -1))
-        & (d1_max > 0.0)
-        & (d1_min > tol1 * d1_max)
-    )
-    if _agree is not None:
-        ok1 = lax.pmin(ok1.astype(jnp.int32), _agree) != 0
-    l1_safe = jnp.where(ok1[..., None, None], l1, eye_p)
-    q1 = lax.linalg.triangular_solve(
-        l1_safe, y, left_side=False, lower=True,
-        transpose_a=True, conjugate_a=True,
-    )
-    if proj_fn is not None:
-        q1 = proj_fn(q1)
+    # Delegate 2-pass CholQR2 (with packed Hermitian psum on row-sharded panels and
+    # zero geqrf in HLO) to distrib_la.batched_chol_qr2; fall back to SVQB on failure.
+    from distrib_la import batched_chol_qr2
 
-    # Pass 2: G2 = Q1^H Q1 = L2 L2^H, Q2 = Q1 L2^{-H}.
-    g2 = herm(q1) @ q1
-    if reduce_axis is not None:
-        g2 = ordered_psum(g2, reduce_axis)
-    g2 = 0.5 * (g2 + herm(g2))
-    l2 = jnp.linalg.cholesky(g2)
-    d2 = jnp.real(jnp.diagonal(l2, axis1=-2, axis2=-1))
-    d2_min = jnp.min(d2, axis=-1)
-    ortho_defect = jnp.max(jnp.abs(g2 - eye_p), axis=(-2, -1))
-    ok2 = (
-        ok1
-        & jnp.all(jnp.isfinite(l2), axis=(-2, -1))
-        & (d2_min > 0.5)
-        & (ortho_defect < 1.0e-2)
+    q2, ok_chol = batched_chol_qr2(
+        y,
+        rcond=tol1,
+        return_r=False,
+        return_ok=True,
+        fallback_qr=False,
+        reduce_axis=reduce_axis,
+        agree_axes=_agree,
+        proj_fn=proj_fn,
     )
+    ok2 = all_cols_active & ok_chol
     if _agree is not None:
         ok2 = lax.pmin(ok2.astype(jnp.int32), _agree) != 0
-    l2_safe = jnp.where(ok2[..., None, None], l2, eye_p)
-    q2 = lax.linalg.triangular_solve(
-        l2_safe, q1, left_side=False, lower=True,
-        transpose_a=True, conjugate_a=True,
-    )
 
     def _svqb_fallback(_):
         q_fb = _svqb_polar_pass(

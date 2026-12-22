@@ -417,6 +417,37 @@ def sum_over_grid(x, grid_axis):
     return ordered_psum(x, axis_name=grid_axis)
 
 
+@lru_cache(maxsize=64)
+def _cached_grid_parallel_loop(
+    mesh: Mesh,
+    iterate,
+    grid_axis,
+    extra_replicated_ndims: tuple[int, ...],
+):
+    """Cached compiled ``shard_map`` wrapper for :func:`grid_parallel_loop`."""
+    extra_specs = tuple(PartitionSpec(*([None] * int(nd))) for nd in extra_replicated_ndims)
+    in_specs = (
+        PartitionSpec(grid_axis, None),   # positions
+        PartitionSpec(None, None),        # centroids
+        PartitionSpec(grid_axis),         # rho
+        PartitionSpec(None, None),        # metric
+        *extra_specs,
+    )
+    out_specs = (
+        PartitionSpec(None, None),        # centroids
+        PartitionSpec(),                  # steps
+        PartitionSpec(),                  # max movement^2
+    )
+
+    @jax.jit
+    def run(positions, centroids, rho, metric, *extra):
+        return shard_map(
+            iterate, mesh=mesh, in_specs=in_specs, out_specs=out_specs,
+            check_vma=False,
+        )(positions, centroids, rho, metric, *extra)
+    return run
+
+
 def grid_parallel_loop(mesh: Mesh, iterate, *, grid_axis=MESH_AXES,
                        who: str = "grid_parallel_loop",
                        extra_replicated_ndims: tuple[int, ...] = ()):
@@ -440,28 +471,27 @@ def grid_parallel_loop(mesh: Mesh, iterate, *, grid_axis=MESH_AXES,
     """
     grid_axis = require_axes(mesh, grid_axis, who)
     grid_axis = grid_axis[0] if len(grid_axis) == 1 else grid_axis
+    extra_ndims = tuple(int(nd) for nd in extra_replicated_ndims)
+    try:
+        return _cached_grid_parallel_loop(mesh, iterate, grid_axis, extra_ndims)
+    except TypeError:
+        extra_specs = tuple(PartitionSpec(*([None] * nd)) for nd in extra_ndims)
+        in_specs = (
+            PartitionSpec(grid_axis, None),
+            PartitionSpec(None, None),
+            PartitionSpec(grid_axis),
+            PartitionSpec(None, None),
+            *extra_specs,
+        )
+        out_specs = (PartitionSpec(None, None), PartitionSpec(), PartitionSpec())
 
-    extra_specs = tuple(PartitionSpec(*([None] * int(nd))) for nd in extra_replicated_ndims)
-    in_specs = (
-        PartitionSpec(grid_axis, None),   # positions
-        PartitionSpec(None, None),        # centroids
-        PartitionSpec(grid_axis),         # rho
-        PartitionSpec(None, None),        # metric
-        *extra_specs,
-    )
-    out_specs = (
-        PartitionSpec(None, None),        # centroids
-        PartitionSpec(),                  # steps
-        PartitionSpec(),                  # max movement^2
-    )
-
-    @jax.jit
-    def run(positions, centroids, rho, metric, *extra):
-        return shard_map(
-            iterate, mesh=mesh, in_specs=in_specs, out_specs=out_specs,
-            check_vma=False,
-        )(positions, centroids, rho, metric, *extra)
-    return run
+        @jax.jit
+        def run(positions, centroids, rho, metric, *extra):
+            return shard_map(
+                iterate, mesh=mesh, in_specs=in_specs, out_specs=out_specs,
+                check_vma=False,
+            )(positions, centroids, rho, metric, *extra)
+        return run
 
 
 # ─────────────────────────────────────────────────────────────────────────

@@ -383,11 +383,13 @@ def test_p0_4_peer_outside_scaling_live_room_and_bucket(monkeypatch):
         # P=16 and P=36 grow gently (within ~0.35 GB of baseline).
         assert 0.0 < memory._outside(leg, "distributed", ranks=16) - base_dist < 0.20e9
         assert 0.0 < memory._outside(leg, "distributed", ranks=36) - base_dist < 0.35e9
-        # P=144 and P=576 reserve multi-GB peer communicator headroom without dropping below 0.5*total.
+        # P=144 and P=576 reserve sublinear O(log P + sqrt(P)) peer communicator headroom
+        # without collapsing usable HBM at P=4096 (bounded and monotonic).
         delta_144 = memory._outside(leg, "distributed", ranks=144) - base_dist
         delta_576 = memory._outside(leg, "distributed", ranks=576) - base_dist
-        assert 1.0e9 < delta_144 < 2.0e9
-        assert 4.5e9 < delta_576 < 6.0e9
+        assert 0.15e9 < delta_144 < 0.60e9
+        assert 0.35e9 < delta_576 < 1.20e9
+        assert delta_576 > delta_144
         res_prev = float("inf")
         for ranks in ALL_P:
             res = memory.pool_reservation(total, leg, ranks=ranks)

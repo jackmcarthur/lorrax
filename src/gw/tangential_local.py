@@ -1520,11 +1520,13 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
         if is_face(check_model[0]):
             from gw.tangential_execution import face_passivity_program
             prog = face_passivity_program(mesh_xy, bool(ordered))
-            rows = []
+            dev_rows = []
             for slot in range(int(real)):
                 pick = partial(_leading_row, slot=slot)
-                out = prog(jax.tree.map(pick, check_model), pick(inverse_coulomb_sqrt), eta)
-                rows.append(jax.tree.map(np.asarray, out))
+                dev_rows.append(
+                    prog(jax.tree.map(pick, check_model), pick(inverse_coulomb_sqrt), eta)
+                )
+            rows = host_tree(dev_rows) if dev_rows else []
             passive = jax.tree.map(lambda *v: np.concatenate(v, axis=0), *rows)
             passive = _resolve_uncertified_passivity_host(
                 passive, check_model, inverse_coulomb_sqrt,
@@ -1573,6 +1575,7 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
                 # The same deck eigh request as the round's own face plan, hoisted out of the slot loop.
                 eigh_plan, room = face_eigh(mesh_xy, n, room=room(check_price), backend=eigh_plan.requested), None
         plan_budget = None if eigh_plan is None else eigh_plan.budget_bytes
+        dev_rows = []
         for slot in range(int(real)):
             pick = partial(_leading_row, slot=slot)
             args = (jax.tree.map(pick, check_model), jax.tree.map(pick, signed),
@@ -1581,7 +1584,8 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
                     *(pick(m) for m in moments), pick(infinity_directions))
             executable, run = face_compiled(("check", mesh_xy, bool(ordered), bool(held_omitted), eigh_plan), plan_budget,
                                             lambda _, plan=eigh_plan: program(plan), args)
-            rows.append(jax.tree.map(np.asarray, run(*args)))
+            dev_rows.append(run(*args))
+        rows = host_tree(dev_rows) if dev_rows else []
         passive, held_err, rec, defects = jax.tree.map(lambda *v: np.concatenate(v, axis=0), *rows)
         passive = _resolve_uncertified_passivity_host(
             passive, check_model, inverse_coulomb_sqrt,

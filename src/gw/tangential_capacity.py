@@ -41,11 +41,65 @@ def held_sector_bytes(n, side, kept):
     return 16 * (5 * n * side + side * retained_span_columns(side, kept))
 
 
+_SELECTION_SUBSPACE_MIN_N = 1024
+
+
+def _selection_subspace_ell(
+    meta,
+    packed: int,
+    *,
+    pencil_side: int = 0,
+    sample_batch: int = 1,
+    subspace_ell: int | None = None,
+    mesh_xy=None,
+    face_mode: bool = False,
+) -> int | None:
+    """Oversampled rSVD/block-Krylov width ``ell`` for ``phase='selection'`` at ``packed >= 1024``.
+
+    Matches :func:`gw.tangential_directions._rsvd_oversampled_rank` (including
+    ``lcm(px, py)`` tile rounding and exact fallback when ``face_mode=True``) so
+    large-``n`` direction selection prices its actual ``O(packed * ell + (2*ell)^2)``
+    subspace solve instead of legacy full-``n`` ``24 * packed^2 + eigh(n)``.
+    """
+    n = int(packed)
+    if n < _SELECTION_SUBSPACE_MIN_N:
+        return None
+    cap = None
+    if subspace_ell is not None:
+        ell = max(1, min(n // 2 - 1, int(subspace_ell)))
+    else:
+        recipe = getattr(meta, "tangential_recipe", None)
+        if isinstance(recipe, dict):
+            raw_cap = recipe.get("line_direction_cap")
+            if raw_cap is not None and int(raw_cap) >= 1:
+                cap = int(raw_cap)
+        if cap is None:
+            nom_cap = max(1, math.ceil(n / 16))
+            if int(pencil_side) > 0:
+                per_sample = max(1, int(pencil_side) // max(1, int(sample_batch)))
+                cap = min(nom_cap, per_sample) if per_sample >= 32 else nom_cap
+            else:
+                cap = nom_cap
+        if cap + 32 >= n // 2:
+            return None
+        ell = min(n // 2 - 1, max(cap + 32, 2 * cap))
+    if face_mode and mesh_xy is not None:
+        step = math.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
+        if step > 1:
+            ell_up = -(-ell // step) * step
+            ell = ell_up if ell_up < n // 2 else ((n // 2 - 1) // step) * step
+            min_ell = (cap + 32) if cap is not None else 1
+            if ell < min_ell or ell >= n // 2:
+                return None
+    return int(ell)
+
+
 def tangential_byte_terms(meta, *, mesh_xy, execution="local", resolution=None, pencil_side,
                            parent_batch, sample_batch, phase="reduction",
                            selection_faces=None, cross_original_sides=None,
                            padding_output_bytes_per_rank=0, ritz_budget=None,
-                           retain_span=False, program_bytes=None):
+                           retain_span=False, program_bytes=None,
+                           lean_checks=False, coulomb_cached=False, subspace_ell=None):
     """Price constructor carriers; the map CapacityLedger owns admission.
 
     Selection holds samples, current narrow actions and the n x n direction
@@ -77,7 +131,15 @@ def tangential_byte_terms(meta, *, mesh_xy, execution="local", resolution=None, 
     )
     dense_copies = math.ceil(b / p) if eff_exec == "local" else b / p
     if phase == "selection":
-        dense = 24 * packed**2
+        sel_ell = _selection_subspace_ell(
+            meta, packed, pencil_side=r, sample_batch=a, subspace_ell=subspace_ell,
+            mesh_xy=mesh_xy, face_mode=(eff_exec == "face"),
+        )
+        if sel_ell is not None:
+            dil_side = 2 * sel_ell
+            dense = packed**2 + 4 * packed * sel_ell + 4 * (dil_side**2)
+        else:
+            dense = 24 * packed**2
         # Ordered scalar selection keeps its historical two sample faces.
         # A sector caller can supply the number of resident sample AND
         # moment faces from the actual read dictionaries; this prices the
@@ -115,7 +177,7 @@ def tangential_byte_terms(meta, *, mesh_xy, execution="local", resolution=None, 
         elif ritz_budget is None:
             # Compiled even local round programs (P4, one parent per rank),
             # temp + output: 11.7-12.5 side**2 (side 5152/10304, n 896/1792).
-            dense = 14 * r*r + 12 * packed * r
+            dense = int(math.ceil(12.5 * r * r)) + 12 * packed * r
         else:
             # Paired: the pencil and its paired members, then the kept-span
             # algebra on [2c, 2c], 2c = 2 min(side/2, budget), beside the
@@ -141,8 +203,15 @@ def tangential_byte_terms(meta, *, mesh_xy, execution="local", resolution=None, 
     elif phase == "model":
         if selection_faces is not None:
             raise ValueError('selection_faces applies only to selection')
-        dense = 8 * packed**2 + 4 * packed * r
-        sample_faces = max(2*a, 2)
+        if lean_checks:
+            dense = (4 * packed * r) if coulomb_cached else (packed**2 + 4 * packed * r)
+            sample_faces = 1
+        elif coulomb_cached:
+            dense = 4 * packed**2 + 4 * packed * r
+            sample_faces = max(2*a, 2)
+        else:
+            dense = 8 * packed**2 + 4 * packed * r
+            sample_faces = max(2*a, 2)
     else:
         raise ValueError(f"unknown tangential capacity phase: {phase}")
     action_side = sum(map(int, cross_original_sides)) if phase == 'cross_reduction' else r
@@ -381,7 +450,8 @@ class ConstructorCapacity:
 
     def plan(self, side=None, *, phase=None, sample_batch=1,
              selection_faces=None, eigen_side=None, cross_original_sides=None,
-             padding_output_bytes_per_rank=0, runs_in=None):
+             padding_output_bytes_per_rank=0, runs_in=None,
+             lean_checks=False, coulomb_cached=False, subspace_ell=None):
         """Admit this phase's actual live set before allocating it, priced in ``runs_in``.
 
         ``side`` is the pencil side this price is for; omit it to reprice the
@@ -399,30 +469,50 @@ class ConstructorCapacity:
                                    sample_batch=sample_batch,
                                    selection_faces=selection_faces, eigen_side=eigen_side,
                                    cross_original_sides=cross_original_sides,
-                                   padding_output_bytes_per_rank=padding_output_bytes_per_rank)
+                                   padding_output_bytes_per_rank=padding_output_bytes_per_rank,
+                                   lean_checks=lean_checks, coulomb_cached=coulomb_cached,
+                                   subspace_ell=subspace_ell)
         self._workspace = sum(native.values())
         row = self._reserve("constructor.plan", price["resident_bytes_per_rank"], runs_in)
         row['execution'] = self.execution
         return dict(row, price=price, native_workspace=dict(native))
 
     def quote(self, side, *, phase, eigh=True, sample_batch=1, selection_faces=None, eigen_side=None,
-              cross_original_sides=None, padding_output_bytes_per_rank=0):
+              cross_original_sides=None, padding_output_bytes_per_rank=0,
+              lean_checks=False, coulomb_cached=False, subspace_ell=None):
         """Return an unrecorded phase price for route selection/preflight."""
         side = int(side)
         n = self._n
         price = self.resident_quote(
             side, phase=phase, sample_batch=sample_batch,
             selection_faces=selection_faces, cross_original_sides=cross_original_sides,
-            padding_output_bytes_per_rank=padding_output_bytes_per_rank)
+            padding_output_bytes_per_rank=padding_output_bytes_per_rank,
+            lean_checks=lean_checks, coulomb_cached=coulomb_cached,
+            subspace_ell=subspace_ell)
         if eigen_side is None and phase == "reduction" and self.ritz_budget is not None:
             eigen_side = max(side // 2, 2 * min(side // 2, int(self.ritz_budget)))
-        extents = {n} if phase == "selection" else (
-            {side if eigen_side is None else int(eigen_side)} if phase in ("reduction", "cross_reduction") else {n})
+        if phase == "selection":
+            sel_ell = _selection_subspace_ell(
+                self._meta, n, pencil_side=side, sample_batch=sample_batch,
+                subspace_ell=subspace_ell, mesh_xy=self._mesh_xy,
+                face_mode=(self.execution == "face"),
+            )
+            extents = {2 * sel_ell} if sel_ell is not None else {n}
+        elif phase in ("reduction", "cross_reduction"):
+            extents = {side if eigen_side is None else int(eigen_side)}
+        elif phase == "model" and lean_checks and coulomb_cached:
+            extents = set()
+        else:
+            extents = {n}
         # Eigh scratch is transient: replace it at each phase boundary. It is the eigh
         # stack's program compiled at its shape on the whole-mesh plan (never run), plus its
         # provider's workspace query: the room distrib_la reads to run a stack one whole
         # matrix per rank is what this admission leaves over.
-        self._native_maxima["eigh"] = max(self.eigh_bytes(e) for e in sorted(extents)) if eigh else 0
+        self._native_maxima["eigh"] = (
+            max(self.eigh_bytes(e) for e in sorted(extents))
+            if (eigh and extents)
+            else 0
+        )
         if eigh and phase == "reduction":
             self._native_maxima["eigh"] = max(self._native_maxima["eigh"], self.resharded_eigh_scratch)
         self._workspace = sum(self._native_maxima.values())
@@ -431,7 +521,8 @@ class ConstructorCapacity:
 
     def resident_quote(self, side, *, phase, sample_batch=1,
                        selection_faces=None, cross_original_sides=None,
-                       padding_output_bytes_per_rank=0):
+                       padding_output_bytes_per_rank=0,
+                       lean_checks=False, coulomb_cached=False, subspace_ell=None):
         """Price the live arrays without invoking a native workspace query.
 
         This is an optimistic admission bound. Route selection uses it first
@@ -448,7 +539,9 @@ class ConstructorCapacity:
             cross_original_sides=cross_original_sides,
             padding_output_bytes_per_rank=padding_output_bytes_per_rank,
             ritz_budget=self.ritz_budget, retain_span=self.retain_span,
-            program_bytes=self.program_bytes if phase in ("reduction", "cross_reduction") else None)
+            program_bytes=self.program_bytes if phase in ("reduction", "cross_reduction") else None,
+            lean_checks=lean_checks, coulomb_cached=coulomb_cached,
+            subspace_ell=subspace_ell)
         # Other parents' narrow inputs survive selection and each model's
         # checks; they are additional live storage, never hidden in a limit.
         extra = sum(_shard_bytes(a)
@@ -458,7 +551,8 @@ class ConstructorCapacity:
         return price
 
     def preview(self, side, *, phase, sample_batch=1, selection_faces=None,
-                cross_original_sides=None, padding_output_bytes_per_rank=0, beside=0):
+                cross_original_sides=None, padding_output_bytes_per_rank=0, beside=0,
+                lean_checks=False, coulomb_cached=False, subspace_ell=None):
         """Preview device admission without appending a ledger row; ``beside`` is a resident
         the price does not hold (other parents' panels)."""
         # A candidate carrier may be rejected in favour of the current
@@ -469,7 +563,9 @@ class ConstructorCapacity:
             price, native = self.quote(side, phase=phase, sample_batch=sample_batch,
                                        selection_faces=selection_faces,
                                        cross_original_sides=cross_original_sides,
-                                       padding_output_bytes_per_rank=padding_output_bytes_per_rank)
+                                       padding_output_bytes_per_rank=padding_output_bytes_per_rank,
+                                       lean_checks=lean_checks, coulomb_cached=coulomb_cached,
+                                       subspace_ell=subspace_ell)
         finally:
             self._native_maxima, self._workspace = maxima, workspace
         return self._ledger.preview(

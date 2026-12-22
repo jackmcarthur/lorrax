@@ -35,6 +35,7 @@ from ._rank_local_scratch import (
     _is_native_byteorder,
     acquire_shared_stripe_pool,
     align_bytes as _qspill_align,
+    choose_rank_local_scratch_dir,
     fadvise_dontneed as _qspill_fadvise_dontneed,
     fadvise_willneed as _qspill_fadvise_willneed,
     release_shared_stripe_pool,
@@ -345,8 +346,11 @@ class QDiskSpill(RankLocalScratchMixin):
         shape_t, dt = _validate_qspill_layout_args(shape, dtype, sharding)
         self._configure_layout(shape_t, dt, sharding)
         safe_tag = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in str(tag or "qspill"))[:24]
+        resolved_dir = choose_rank_local_scratch_dir(
+            scratch_dir, self._total_file_bytes, mesh=getattr(sharding, "mesh", None),
+        )
         self._scratch = RankLocalScratchFile(
-            scratch_dir=scratch_dir,
+            scratch_dir=resolved_dir,
             tag=safe_tag,
             agree_prefix="q_disk_spill",
             filename_prefix=f".lorrax_{safe_tag}",
@@ -1117,8 +1121,8 @@ class _ZDiskSpillTilePrefetcher(CollectiveIOGuard):
     def submit_tile(self, t: int, *, q_idx: int | None = None) -> tuple:
         return self._spill.submit_tile(t, q_idx=q_idx)
 
-    def get_tile(self, token: tuple, *, agree: bool = True) -> dict:
-        return self._spill.get_tile(token, agree=agree)
+    def get_tile(self, token: tuple, *, agree: bool = True, raise_err: bool = True) -> dict:
+        return self._spill.get_tile(token, agree=agree, raise_err=raise_err)
 
     def close(
         self, *, context_error: BaseException | None = None, agree: bool | None = None,
@@ -1168,6 +1172,7 @@ class ZDiskSpill(RankLocalScratchMixin):
         stripe_workers: int = 4,
         async_write: bool = True,
         unlink_on_open: bool = True,
+        mesh=None,
     ) -> None:
         self.n_batch, self.n_Gt, self.Q, self.c, self.g_tile = int(n_batch), int(n_Gt), int(Q), int(c), int(g_tile)
         if min(self.n_batch, self.n_Gt, self.Q, self.c, self.g_tile) <= 0:
@@ -1192,8 +1197,11 @@ class ZDiskSpill(RankLocalScratchMixin):
         self._total_file_bytes = self.n_batch * self.batch_stride_bytes
 
         safe_tag = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in str(tag or "zstore"))[:32]
+        resolved_dir = choose_rank_local_scratch_dir(
+            scratch_dir, self._total_file_bytes, mesh=mesh,
+        )
         self._scratch = RankLocalScratchFile(
-            scratch_dir=scratch_dir,
+            scratch_dir=resolved_dir,
             tag=safe_tag,
             agree_prefix="z_disk_spill",
             filename_prefix=f".lorrax_zstore_{safe_tag}",
@@ -1462,7 +1470,13 @@ class ZDiskSpill(RankLocalScratchMixin):
             wait(futs)
 
     def read_tile_host(
-        self, t: int, q_idx: int | None = None, *, io_threads: int | None = None, agree: bool = True,
+        self,
+        t: int,
+        q_idx: int | None = None,
+        *,
+        io_threads: int | None = None,
+        agree: bool = True,
+        raise_err: bool = True,
     ) -> dict:
         """Read G-tile ``t`` (all ``Q`` or single ``q_idx``) across all ``n_batch`` batches via shared pool."""
         if self._scratch.closed:
@@ -1474,7 +1488,8 @@ class ZDiskSpill(RankLocalScratchMixin):
         fd = self._scratch.fd
         if fd is None or (not any(self._batch_written)):
             buf_map = {dev: np.zeros(tile_shape, dtype=self.dtype, order="C") for dev in self.local_devices}
-            self.check_errors(agree=agree, stage="z_disk_spill.read_tile")
+            if agree or raise_err:
+                self.check_errors(agree=agree, stage="z_disk_spill.read_tile")
             return buf_map
 
         is_1q = q_i is not None
@@ -1511,7 +1526,12 @@ class ZDiskSpill(RankLocalScratchMixin):
         except BaseException as exc:  # noqa: BLE001
             self._scratch.record_err(exc)
         self._evict_tile_dontneed(t_i, q_i, 1)
-        self.check_errors(agree=agree, stage="z_disk_spill.read_tile")
+        if agree or raise_err:
+            self.check_errors(agree=agree, stage="z_disk_spill.read_tile")
+        if len(raw_map) < len(self.local_devices):
+            for dev in self.local_devices:
+                if dev not in raw_map:
+                    raw_map[dev] = np.zeros(alloc_shape, dtype=self.dtype, order="C")
         if is_1q:
             return {dev: arr.reshape(1, self.n_batch, self.c, self.g_tile) for dev, arr in raw_map.items()}
         return raw_map
@@ -1598,7 +1618,7 @@ class ZDiskSpill(RankLocalScratchMixin):
         self._tile_pf_pending[seq] = (futs, buf_map, t_i)
         return ("prefetched", seq, t_i, q_i)
 
-    def get_tile(self, token: tuple, *, agree: bool = True) -> dict:
+    def get_tile(self, token: tuple, *, agree: bool = True, raise_err: bool = True) -> dict:
         """Complete a :meth:`submit_tile` token and return ``{dev: np.ndarray}``."""
         kind, key_or_seq, t_i, q_i = token
         if kind == "window":
@@ -1609,7 +1629,8 @@ class ZDiskSpill(RankLocalScratchMixin):
                     self._drain_tile_futures(futs)
                     entry[0], entry[3] = [], True
                     self._coalesced_windows_read += 1
-                self.check_errors(agree=agree, stage="z_disk_spill.read_tile")
+                if agree or raise_err:
+                    self.check_errors(agree=agree, stage="z_disk_spill.read_tile")
                 wq, wt0, wk = key_or_seq
                 out = self._extract_tile_from_window(win_buf_map, wk, t_i - wt0)
                 remaining.discard(t_i)
@@ -1624,10 +1645,14 @@ class ZDiskSpill(RankLocalScratchMixin):
                 futs, buf_map, tile_idx = entry_p
                 self._drain_tile_futures(futs)
                 self._evict_tile_dontneed(tile_idx, None, 1)
-                self.check_errors(agree=agree, stage="z_disk_spill.read_tile")
+                if agree or raise_err:
+                    self.check_errors(agree=agree, stage="z_disk_spill.read_tile")
                 self._tiles_served_from_prefetch += 1
                 return buf_map
-        return self.read_tile_host(t_i, q_idx=q_i, io_threads=self._tile_pf_io_threads, agree=agree)
+        return self.read_tile_host(
+            t_i, q_idx=q_i, io_threads=self._tile_pf_io_threads,
+            agree=agree, raise_err=raise_err,
+        )
 
     def close_tile_prefetcher(
         self,

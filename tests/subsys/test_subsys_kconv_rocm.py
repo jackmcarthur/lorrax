@@ -456,6 +456,7 @@ struct dim3_s { unsigned x, y, z; };
 inline dim3_s threadIdx{0,0,0}, blockIdx{0,0,0}, blockDim{256,1,1}, gridDim{1,1,1};
 inline void __syncthreads() {}
 inline int __syncthreads_and(int p) { return p; }
+inline double __shfl(double v, int, int) { return v; }
 typedef double lrx_d4_stub __attribute__((vector_size(32)));
 inline lrx_d4_stub __builtin_amdgcn_mfma_f64_16x16x4f64(double a, double b, lrx_d4_stub c, int, int, int) {
     lrx_d4_stub r = c; for (int i = 0; i < 4; ++i) r[i] += a * b; return r;
@@ -613,6 +614,7 @@ inline dim3_s threadIdx{0,0,0}, blockIdx{0,0,0}, blockDim{256,1,1}, gridDim{1,1,
 struct int2 { int x, y; }; struct int4 { int x, y, z, w; };
 inline void __syncthreads() {}
 inline int __syncthreads_and(int p) { return p; }
+inline double __shfl(double v, int, int) { return v; }
 inline double __shfl(double v, int, int) { return v; }
 inline float __shfl(float v, int, int) { return v; }
 inline void sincospi(double a, double* s, double* c) { *s = std::sin(3.14159265358979323846 * a); *c = std::cos(3.14159265358979323846 * a); }

@@ -227,6 +227,48 @@ and at runtime by `lxkit.LEGS` / `runtime.jax_support`:
   **7** on Frontier 8-GCD nodes (vs **16** on Perlmutter) to eliminate SMT
   oversubscription stalls in `bank.rule_construction`.
 
+## Generalized HIP / CDNA2 (`gfx90a`) Kernel Craft & Hardware-PMU Roofline {#cdna2-craft}
+
+Every native ROCm kernel and performance audit on Frontier MI250X (`gfx90a`,
+110 CUs @ 1.70 GHz per GCD) follows these hardware-calibrated design rules:
+
+- **True 1-GCD FP64 peaks (never confuse MFMA with VALU):**
+  - **FP64 MFMA (`v_mfma_f64_16x16x4f64`):** `256 FLOPs/CU/cycle × 110 CUs × 1.70 GHz = 47.9 TF/s`
+    per GCD (`95.7 TF/s` per 2-GCD MI250X package). All MFMA compute kernels
+    (`active_gemm`, `active_subspace`, `kconv_outer_dec` at `nc >= 16`, `face_chol_qr2`,
+    `ELPA`, `native2d_calu`) are evaluated against **`47.9 TF/s`**.
+  - **FP64 VALU (vector FMA):** `128 FLOPs/CU/cycle × 110 CUs × 1.70 GHz = 23.9 TF/s`
+    per GCD (`47.9 TF/s` per 2-GCD package). Vector-bound kernels (scalar
+    `kconv_outer_dec` at `nc=8`, small batched `eigh` reductions) divide by
+    **`23.9 TF/s`**.
+  - **HBM2e bandwidth:** `1,638.4 GB/s` per GCD (`3,276.8 GB/s` per package).
+- **Zero-LDS reductions:** never call `__syncthreads_and()` / `__syncthreads_or()`
+  in tight LDS budgets (HIP inserts a hidden `+256 B` LDS buffer); use
+  wavefront-64 DPP/shuffle reductions or reuse already-allocated LDS scratch.
+- **`BANK_XOR` swizzle with `NK=64`:** XOR-swizzle LDS tile addresses across
+  CDNA2's 32 LDS banks so 64-lane wavefront reads/writes for `NK=64` slices
+  incur zero bank conflicts without padding waste.
+- **2-bank double-buffered LDS streaming:** ping-pong two LDS banks so global
+  prefetch overlaps MFMA execution with a single `__syncthreads()` per K-slab.
+- **`2×2` register-blocking:** accumulate `2×2` MFMA / output subtiles per lane
+  to cut LDS read pressure in half and saturate dual-issue VALU+MFMA pipelines.
+- **`128-bit` vectorized `double2` LD/ST:** align and vectorize global memory
+  loads/stores as `double2` (`complex128`, 16 B per lane) for full HBM2e cache
+  line coalescing (`64 × 16 B = 1024 B` per wavefront transaction).
+- **`minB=2` occupancy (`<= 32 KiB` LDS):** size workgroup LDS `<= 32 KiB`
+  (CDNA2 has 64 KiB LDS/CU) and annotate `__launch_bounds__(threads, 2)` so at
+  least 2 workgroups co-reside per CU while keeping VGPR+AGPR within SIMD limits
+  (avoiding register spills on `gfx90a`).
+- **3-pass hardware-PMU roofline (`tools/rocprof_analyze.py` + `tools/roctx_driver.py`):**
+  measure true hardware FLOPs and HBM traffic via `rocprofv3 -i <pmc.txt>` at
+  `P = 1` (Pass 1: `SQ_INSTS_VALU_MFMA_MOPS_F64` × `512` + VALU `ADD`/`MUL`/`2×FMA` × `64`;
+  Pass 2: `(FETCH_SIZE + WRITE_SIZE) × 1024 B`; Pass 3: `TCC_HIT`/`TCC_MISS`,
+  `GRBM_GUI_ACTIVE`, `SQ_WAVES`), plus exact interval-union GPU-busy % over
+  `rocpd_kernel_dispatch` / `rocpd_memory_copy` / `rocpd_region`. `runtime.finalize_process`
+  automatically flushes `rocprofv3` / `nsys` / `ncu` cleanly at `P = 1` via
+  `RTLD_NOLOAD` GPU sync + restored stderr + `sys.exit(rc)` (with opt-in
+  `LORRAX_PROFILER_LIBC_EXIT=1` for `P > 1`).
+
 ## ROCm Gate Tests {#gates}
 
 | Kernel family | Verification gate(s) |

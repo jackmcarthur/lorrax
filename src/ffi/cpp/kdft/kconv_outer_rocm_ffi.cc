@@ -217,11 +217,11 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
     const int reg_mode = select_reg_mode(nkx, nky, nkz);
     const int bank_xor = (reg_mode == 0 && nk == 64) ? 1 : 0;
     const long long col_bytes = 16LL * bank_rs(nkx, nky, nkz, reg_mode, bank_xor);
-    // For nc <= 8, MFMA 4x16 wastes >= 50% of its 16 M-rows (effective 11.95 TF/s == scalar FP64
-    // VALU) while occupying 64 KiB LDS + 128 AGPRs (1 block/CU, 96/110 CU fill). When a half-LDS
-    // balanced tile (8x8 or 4x8, <= 32 KiB) fits, scalar decode keeps 0 AGPRs, e_kc = 1 (32 VGPRs)
-    // and runs at 2 blocks/CU filling all 110 CUs.
-    const bool scalar_half_lds = (nc > 0 && nc <= 8) && (32LL * col_bytes <= kLds / 2);
+    // Unlock 4x16 MFMA at nc >= 8 (50%+ MFMA fill = 23.9 TF/s = 2x scalar FP64 VALU plus 16x Pc
+    // reuse and coalesced 64-byte Pc loads).  For nc < 8 (e.g. nc <= 4), when a half-LDS balanced
+    // tile (8x8 or 4x8, <= 32 KiB) fits, keep coalesced full-occupancy (k, c, yi) scalar decode at
+    // 2 blocks/CU (0 AGPRs, 100% active lanes on 5x5x1 and 4x4x4).
+    const bool scalar_half_lds = (nc > 0 && nc < 8) && (32LL * col_bytes <= kLds / 2);
 
     int use_mfma = 0, mb_chunk = 1, n_cblk = 1, nc_chunk = std::max(nc, 1);
     if (nc > 0 && !scalar_half_lds && mfma_target(arch)) {
@@ -264,19 +264,20 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
     } else if (use_mfma) {
         threads = kThreads;
     } else if (scalar_half_lds) {
-        const long long kc = static_cast<long long>(nk) * nc;
-        threads = (kc <= 256) ? 256 : kThreads;
-        e_kc = static_cast<int>((kc + threads - 1) / threads);
+        const long long kcy = static_cast<long long>(nk) * nc * t.yb;
+        const int lines_min = nk / std::max({nkx, nky, nkz});
+        threads = (kcy <= 256 && t.xb * t.yb * lines_min <= 256) ? 256 : kThreads;
+        e_kc = static_cast<int>((kcy + threads - 1) / threads);
     } else {
-        const long long kc = static_cast<long long>(nk) * nc;
-        long long cand = (kc + threads - 1) / threads;
-        if (cand * t.yb > kAccMax) {
+        const long long kcy = static_cast<long long>(nk) * nc * t.yb;
+        long long cand = (kcy + threads - 1) / threads;
+        if (cand > kAccMax) {
             threads = 2 * kThreads;
-            cand = (kc + threads - 1) / threads;
+            cand = (kcy + threads - 1) / threads;
         }
-        if (cand * t.yb > kAccMax) {
+        if (cand > kAccMax) {
             std::ostringstream os;
-            os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") nc=" << nc << ", " << cand * t.yb
+            os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") nc=" << nc << ", " << cand
                << " decode accumulators per thread at " << threads << " threads; want <= " << kAccMax
                << " (registers); the router keeps such shapes on the outer conv + XLA decode "
                   "(ffi.fft.klead_outer_decode_refusal)";
@@ -305,7 +306,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
                  "-DLRX_MB_CHUNK=" + std::to_string(mb_chunk),
                  "-DLRX_NC_CHUNK=" + std::to_string(nc_chunk),
                  "-DLRX_E_KC=" + std::to_string(e_kc)};
-    prog.extra_key = "kconv-outer-v3";
+    prog.extra_key = "kconv-outer-v4";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;

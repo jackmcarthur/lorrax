@@ -1343,15 +1343,44 @@ def _make_kshard_eigh(mesh_xy: Mesh, *, eigvalsh_only: bool,
 
     placement = (None if u_spec == band_rotation_spec() else NamedSharding(
         mesh_xy, P(None, None, None) if u_spec is None else u_spec))
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    ndev = px * py
 
     def _f(H):
-        E, U = distributed_eigh_bands(
-            H, mesh=mesh_xy, distrib_la_backend="off",
-            distrib_la_batched_route="batch_reshard",
-            eigenvalues_only=eigvalsh_only)
+        nk_cur = int(H.shape[0])
+        nb_cur = int(H.shape[1])
+        underfilled = ndev >= 64 and nk_cur < max(1, ndev // 4)
+        E = U = None
+        if underfilled:
+            try:
+                E, U = distributed_eigh_bands(
+                    H, mesh=mesh_xy, distrib_la_backend="distributed",
+                    distrib_la_batched_route="auto",
+                    eigenvalues_only=eigvalsh_only)
+            except (RuntimeError, ValueError) as exc:
+                if "GATE " in str(exc):
+                    raise
+                E = U = None
+        if E is None:
+            E, U = distributed_eigh_bands(
+                H, mesh=mesh_xy, distrib_la_backend="off",
+                distrib_la_batched_route="batch_reshard",
+                eigenvalues_only=eigvalsh_only)
         if eigvalsh_only:
             return E
-        return E, (U if placement is None else _place(U, mesh_xy, u_spec))
+        if placement is None:
+            return E, U
+        # When u_spec is None and the full (nk, nb, nb) rotation stack is large (>256 MiB),
+        # keep U sharded on the 2-D band face instead of replicating it across every rank.
+        if (
+            u_spec is None
+            and ndev > 1
+            and nb_cur % px == 0
+            and nb_cur % py == 0
+            and nk_cur * nb_cur * nb_cur * int(np.dtype(U.dtype).itemsize) > (256 << 20)
+        ):
+            return E, U
+        return E, _place(U, mesh_xy, u_spec)
     return _f
 
 
@@ -1483,6 +1512,19 @@ def _resolve_sc_eigh(nb: int, mesh_xy: Mesh, config, *, print_fn, nk: int = 1) -
         from distrib_la import resolve_backend
         resolve_backend("eigh", "distributed", mesh_xy, n=nb_solve)
 
+    if ndev >= 64 and int(nk) < max(1, ndev // 4):
+        try:
+            probe()
+            return "distributed"
+        except (RuntimeError, ValueError) as exc:
+            if "GATE " in str(exc):
+                raise
+            print_fn(
+                f"  [sc_iteration] {site}: underfilled batch_reshard guard "
+                f"(nk={int(nk)} < {max(1, ndev // 4)} on P={ndev}) could not resolve "
+                f"distributed eigh ({type(exc).__name__}: {exc}); falling back to budget admission."
+            )
+
     c128 = 16.0
     budget_b = float(getattr(getattr(config, "memory", None),
                              "per_device_gb", 0.0)) * 1e9
@@ -1516,6 +1558,15 @@ def _sc_eigh_bands(H: jax.Array, *, kind: str, mesh_xy: Mesh, config):
             H, mesh=mesh_xy, distrib_la_backend="distributed",
             distrib_la_batched_route="auto")
     if kind == "native":
+        ndev = int(mesh_xy.size)
+        if ndev >= 64 and int(H.shape[0]) < max(1, ndev // 4):
+            try:
+                return distributed_eigh_bands(
+                    H, mesh=mesh_xy, distrib_la_backend="distributed",
+                    distrib_la_batched_route="auto")
+            except (RuntimeError, ValueError) as exc:
+                if "GATE " in str(exc):
+                    raise
         return distributed_eigh_bands(
             H, mesh=mesh_xy, distrib_la_backend="off",
             distrib_la_batched_route="batch_reshard")

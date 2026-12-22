@@ -24,9 +24,9 @@ Usage: bash config/frontier/setup_venv.sh [options]
 
 Options:
   --venv DIR          Target virtual environment directory.
-                      Default: $LORRAX_VENV_DIR, else $LORRAX_OLCF_VENV, else
-                      $MEMBERWORK/${SLURM_JOB_ACCOUNT:-mat280}/lorrax/envs/lx-jax091-rocm7141,
-                      else $SCRATCH/lorrax/envs/lx-jax091-rocm7141,
+                      Default: $LORRAX_VENV_DIR, else $LORRAX_OLCF_VENV, else $VENV, else
+                      $MEMBERWORK/${SLURM_JOB_ACCOUNT:-mat280}/lorrax_envs/lx-jax091-rocm7141,
+                      else $SCRATCH/lorrax_envs/lx-jax091-rocm7141,
                       else /lustre/orion/... (avoids 50 GB NFS $HOME quota).
   --gfx ARCH          ROCm GPU device wheel extra (default: gfx90a).
   --python BIN        Base Python >= 3.12 interpreter (default: python3).
@@ -72,12 +72,14 @@ elif [[ -n "${LORRAX_VENV_DIR:-}" ]]; then
     VENV_DIR="$LORRAX_VENV_DIR"
 elif [[ -n "${LORRAX_OLCF_VENV:-}" ]]; then
     VENV_DIR="$LORRAX_OLCF_VENV"
+elif [[ -n "${VENV:-}" ]]; then
+    VENV_DIR="$VENV"
 elif [[ -n "${MEMBERWORK:-}" ]]; then
-    VENV_DIR="${MEMBERWORK}/${SLURM_JOB_ACCOUNT:-mat280}/lorrax/envs/lx-jax091-rocm7141"
+    VENV_DIR="${MEMBERWORK}/${SLURM_JOB_ACCOUNT:-mat280}/lorrax_envs/lx-jax091-rocm7141"
 elif [[ -n "${SCRATCH:-}" ]]; then
-    VENV_DIR="${SCRATCH}/lorrax/envs/lx-jax091-rocm7141"
+    VENV_DIR="${SCRATCH}/lorrax_envs/lx-jax091-rocm7141"
 elif [[ -d "/lustre/orion/${SLURM_JOB_ACCOUNT:-mat280}/scratch/${USER:-$(id -un)}" ]]; then
-    VENV_DIR="/lustre/orion/${SLURM_JOB_ACCOUNT:-mat280}/scratch/${USER:-$(id -un)}/lorrax/envs/lx-jax091-rocm7141"
+    VENV_DIR="/lustre/orion/${SLURM_JOB_ACCOUNT:-mat280}/scratch/${USER:-$(id -un)}/lorrax_envs/lx-jax091-rocm7141"
 else
     echo "[frontier setup_venv] WARNING: LORRAX_VENV_DIR, MEMBERWORK, and SCRATCH are unset; falling back to \$HOME (watch Frontier's 50 GB NFS quota)." >&2
     VENV_DIR="$HOME/envs/lx-jax091-rocm7141"

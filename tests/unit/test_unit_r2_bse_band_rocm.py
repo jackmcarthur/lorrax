@@ -151,7 +151,7 @@ def test_p0_3_bse_jax_v_real_matches_w_r_dtype_and_defers_outer_decode(monkeypat
     assert len(pw_calls) == 1
     kw = {k.arg: k.value for k in pw_calls[0].keywords}
     assert "include_outer_decode" in kw
-    assert isinstance(kw["include_outer_decode"], ast.Constant) and kw["include_outer_decode"].value is False
+    assert isinstance(kw["include_outer_decode"], ast.Constant) and kw["include_outer_decode"].value is True
 
 
 # ===========================================================================
@@ -796,5 +796,5 @@ def test_p2_jax_compile_cache_refresh_dir_dentry_uses_stat_not_listdir(tmp_path,
         state._compile_local.current = None
 
     assert exe == "HIT"
-    expected_target = os.path.join(str(cache_dir), target_key)
+    expected_target = os.path.join(str(cache_dir), f"{target_key}-cache")
     assert expected_target in stat_paths, f"expected os.stat({expected_target!r}), got {stat_paths}"

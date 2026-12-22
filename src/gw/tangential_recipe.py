@@ -402,6 +402,7 @@ class CapacityLedger:
         self._accepted = {}
         self._ephemeral_peaks = {}
         self._live_stages = None
+        self._room_snapshot_stages: frozenset[str] = frozenset()
         self.measured_peak = gate_receipt('capacity', reason='measured peak not supplied')
         self.stream_peak = gate_receipt('stream_peak', reason='same-deck incumbent comparison not supplied')
         self.sigma_peak = gate_receipt('sigma_peak', reason='same-deck/window incumbent comparison not supplied')
@@ -511,15 +512,19 @@ class CapacityLedger:
         """Bind or reuse the quantized device room at an agreed phase point without inner-loop probes."""
         from common.stage_plan import resolve_room
         from lxkit import memory
+        snap_live = frozenset(self._live_stages or ())
         if stage_plan is not None:
             self._stage_plan = stage_plan
         if stage_plan is not None or room_bytes is not None:
             self.room_bytes = resolve_room("tangential_ledger", stage_plan=stage_plan, room_bytes=room_bytes)[1]
+            self._room_snapshot_stages = snap_live
         elif not refresh and (self._stage_plan is not None or self.room_bytes is not None):
-            if self._stage_plan is not None:
+            if self._stage_plan is not None and self.room_bytes is None:
                 self.room_bytes = int(self._stage_plan.bucketed_room_bytes)
+                self._room_snapshot_stages = snap_live
         elif "budget" in memory.run():
             self.room_bytes = int(memory.bucket(memory.room(bucketed=True)))
+            self._room_snapshot_stages = snap_live
 
     def price(self, row):
         """A ledger row as THE Price admission, receipt and sizing use: its own bytes and its
@@ -554,14 +559,22 @@ class CapacityLedger:
             live.add(name)
         resident = self._bytes(resident_bytes_per_rank)
         workspace = self._bytes(workspace_bytes_per_rank)
-        total = resident + workspace + sum(
-            self._accepted[name]['resident_bytes_per_rank']
-            + self._accepted[name]['workspace_bytes_per_rank'] for name in live)
+        def _stage_bytes(name: str) -> int:
+            return (
+                self._accepted[name]['resident_bytes_per_rank']
+                + self._accepted[name]['workspace_bytes_per_rank']
+            )
+        live_bytes = sum(_stage_bytes(name) for name in live)
+        total = resident + workspace + live_bytes
         scaling_passed = total <= self.limit_bytes_per_rank
-        # The room read at the last agreed phase point (at_phase) with the live rows it already
-        # holds handed back; a standalone ledger (no room read) prices against its budget.
-        available = (max(0, self.device_budget_bytes_per_rank - self.baseline_bytes_per_rank)
-                     if self.room_bytes is None else self.room_bytes + total - resident - workspace)
+        # Credit back ONLY stages that were already live when self.room_bytes was snapshotted.
+        # Stages reserved AFTER the snapshot (live - self._room_snapshot_stages) are NOT yet
+        # reflected in self.room_bytes and therefore reduce headroom rather than cancelling out.
+        if self.room_bytes is None:
+            available = max(0, self.device_budget_bytes_per_rank - self.baseline_bytes_per_rank)
+        else:
+            snap_credit = sum(_stage_bytes(name) for name in (live & self._room_snapshot_stages))
+            available = max(0, int(self.room_bytes) + snap_credit)
         passed = total <= available
         g = self.geometry
         max_ranks = math.floor(self.limit_bytes_per_rank * g['px'] * g['py'] / total) if total else None

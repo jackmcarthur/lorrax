@@ -1101,6 +1101,8 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
         if timeout_ms is None else int(timeout_ms)
     )
     probe_file = None
+    vis_dir: str | None = None
+    peers_acked_summary = False
     try:
         if proc_idx == 0:
             nonce = uuid.uuid4().hex[:16]
@@ -1146,32 +1148,81 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
             dir_id = f"{host}:{st.st_dev}:{st.st_ino}"
         except OSError:
             dir_id = f"{host}:{cache_path}"
+        dir_hash = hashlib.blake2b(
+            dir_id.encode("utf-8", errors="replace"), digest_size=8,
+        ).hexdigest()
 
-        vis_dir = f"{_CACHE_SCOPE_KV}/{nonce}/vis"
-        rec_bytes = json.dumps(
-            {"r": int(proc_idx), "h": host, "d": dir_id, "s": int(sees_rank0)},
-            separators=(",", ":"),
-        ).encode("utf-8")
-        publish_rank_record(client, vis_dir, proc_idx, n_proc, rec_bytes)
-        raw_recs = collect_rank_records(
-            client, vis_dir, n_proc, wait_ms,
-            what="compile-cache visibility probe arrivals")
+        local_rec = {"r": int(proc_idx), "h": host, "dh": dir_hash, "s": int(sees_rank0)}
 
-        parsed = [json.loads(r.decode("utf-8")) for r in raw_recs]
-        node_local = any(not item["s"] for item in parsed)
+        def _summarize(parsed_recs: list[dict]) -> dict:
+            nl = any(not item["s"] for item in parsed_recs)
+            r0_h = next((item["h"] for item in parsed_recs if int(item["r"]) == 0), "")
+            if not nl:
+                n0 = sorted(int(item["r"]) for item in parsed_recs if item["h"] == r0_h)
+                return {"nl": 0, "r0h": r0_h, "n0": n0 or [0]}
+            wd: dict[str, int] = {}
+            for item in parsed_recs:
+                if not item["s"]:
+                    dh = str(item["dh"])
+                    rk = int(item["r"])
+                    if dh not in wd or rk < wd[dh]:
+                        wd[dh] = rk
+            return {"nl": 1, "r0h": r0_h, "wd": wd}
+
+        mpi_comm = None
+        if n_proc >= 64:
+            try:
+                from common.collectives import _host_mpi_comm
+                mpi_comm = _host_mpi_comm(n_proc, proc_idx)
+            except Exception:                              # noqa: BLE001
+                mpi_comm = None
+
+        if mpi_comm is not None:
+            gathered = mpi_comm.gather(local_rec, root=0)
+            summary = _summarize(gathered) if proc_idx == 0 else None
+            summary = mpi_comm.bcast(summary, root=0)
+            peers_acked_summary = True
+        else:
+            vis_dir = f"{_CACHE_SCOPE_KV}/{nonce}/vis"
+            rec_bytes = json.dumps(local_rec, separators=(",", ":")).encode("utf-8")
+            publish_rank_record(client, vis_dir, proc_idx, n_proc, rec_bytes)
+            summary_key = f"{vis_dir}/summary"
+            if proc_idx == 0:
+                raw_recs = collect_rank_records(
+                    client, vis_dir, n_proc, wait_ms,
+                    what="compile-cache visibility probe arrivals")
+                parsed = [json.loads(r.decode("utf-8")) for r in raw_recs]
+                summary = _summarize(parsed)
+                client.key_value_set_bytes(
+                    summary_key,
+                    json.dumps(summary, separators=(",", ":")).encode("utf-8"),
+                )
+                wait_for_key(
+                    client, f"{vis_dir}/read/complete", wait_ms,
+                    what="compile-cache visibility summary acks")
+                peers_acked_summary = True
+            else:
+                summary_bytes = wait_for_key(
+                    client, summary_key, wait_ms,
+                    what="compile-cache visibility summary")
+                if client.key_value_increment(f"{vis_dir}/read/arrived", 1) == (n_proc - 1):
+                    client.key_value_set_bytes(f"{vis_dir}/read/complete", b"1")
+                summary = json.loads(summary_bytes.decode("utf-8"))
+
+        node_local = bool(summary.get("nl", 0))
         if not node_local:
             is_writer = (proc_idx == 0)
-            r0_host = next((item["h"] for item in parsed if int(item["r"]) == 0), "")
+            r0_host = str(summary.get("r0h", ""))
             node_writer_rank = 0 if host == r0_host else -1
-            node0 = sorted(int(item["r"]) for item in parsed if item["h"] == r0_host)
+            node0 = [int(r) for r in summary.get("n0", (0,))]
             _STATE.node0_ranks = tuple(node0) if node0 else (0,)
         elif sees_rank0:
             is_writer = (proc_idx == 0)
             node_writer_rank = 0
             _STATE.node0_ranks = (0,)
         else:
-            same_dir = [int(item["r"]) for item in parsed if not item["s"] and item["d"] == dir_id]
-            node_writer_rank = min(same_dir) if same_dir else int(proc_idx)
+            wd_map = summary.get("wd", {})
+            node_writer_rank = int(wd_map.get(dir_hash, proc_idx))
             is_writer = (int(proc_idx) == node_writer_rank)
             _STATE.node0_ranks = (0,)
         return is_writer, node_local, node_writer_rank
@@ -1187,6 +1238,15 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
                 probe_file.unlink(missing_ok=True)
             except OSError:
                 pass
+        if proc_idx == 0 and peers_acked_summary:
+            kv_delete = getattr(client, "key_value_delete", None)
+            if callable(kv_delete):
+                for _k in (vis_dir, f"{_CACHE_SCOPE_KV}/nonce"):
+                    if _k:
+                        try:
+                            kv_delete(_k)
+                        except Exception:                  # noqa: BLE001
+                            pass
 
 
 def _detect_cache_writer(cache_path: Path, proc_idx: int, n_proc: int,
@@ -2373,26 +2433,30 @@ def _check_cross_rank_hit_divergence(
         "watermark": int(watermark),
         "warm_digest": warm_digest,
     }, sort_keys=True).encode("utf-8")
+    receipt_timeout_ms = max(5_000, min(60_000, 5_000 + 15 * int(s.n_proc)))
+    kv_delete = getattr(s._compile_client, "key_value_delete", None)
+    recs = None
     try:
         publish_rank_record(s._compile_client, prefix, s.proc_idx, s.n_proc, payload)
         if s.proc_idx != 0:
             return None
         raw = collect_rank_records(
-            s._compile_client, prefix, s.n_proc, 5_000,
+            s._compile_client, prefix, s.n_proc, receipt_timeout_ms,
             what=f"compile-cache receipt stats for {label}")
         recs = [json.loads(r.decode("utf-8")) for r in raw]
     except Exception:                                      # noqa: BLE001
         return None
+    finally:
+        if s.proc_idx == 0 and callable(kv_delete):
+            try:
+                kv_delete(prefix)
+            except Exception:                              # noqa: BLE001
+                pass
     watermarks = [
         int(r["watermark"]) for r in recs
         if "watermark" in r and r["watermark"] is not None
     ]
-    kv_delete = getattr(s._compile_client, "key_value_delete", None)
     if callable(kv_delete):
-        try:
-            kv_delete(prefix)
-        except Exception:                                  # noqa: BLE001
-            pass
         if len(watermarks) == len(recs) and watermarks:
             safe_gc_occ = min(watermarks)
             with s._compile_event_lock:
@@ -2888,20 +2952,45 @@ def _arm_runtime_kernel_caches(cache_base: Path, proc_idx: int) -> list:
         leg = leg_for_vendor(device_vendor(_jax.local_devices()[0]))
     except Exception:                                      # noqa: BLE001
         return []
+    nvme_dir: Path | None = None
+    try:
+        from common.gpu_utils import node_local_nvme_dir
+        raw_nvme = node_local_nvme_dir()
+        if raw_nvme:
+            nvme_dir = Path(raw_nvme)
+    except Exception:                                      # noqa: BLE001
+        nvme_dir = None
+
     armed = []
     for env, name, scope in (leg.runtime_kernel_caches if leg is not None else ()):
         if os.environ.get(env):
             continue
         base = cache_base / "vendor"
-        path = base / (f"{name}.p{proc_idx}.db" if scope == "process-file" else name)
-        try:
-            (path if scope != "process-file" else base).mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
+        if scope == "process-file":
+            candidates = [(base / f"{name}.p{proc_idx}.db", base)]
+        elif nvme_dir is not None:
+            # Prefer verified node-local NVMe (e.g. Frontier -C nvme) over a
+            # flat shared Lustre directory contended by up to 4,096 ranks.
+            # Namespace by uid so shared-local TMPDIR clusters never collide across users.
+            nvme_sub = nvme_dir / "lorrax" / f"u{os.getuid()}" / name
+            candidates = [(nvme_sub, nvme_sub), (base / name, base / name)]
+        else:
+            candidates = [(base / name, base / name)]
+        placed: Path | None = None
+        last_exc: OSError | None = None
+        for cand_path, mk_dir in candidates:
+            try:
+                mk_dir.mkdir(parents=True, exist_ok=True)
+                placed = cand_path
+                break
+            except OSError as exc:
+                last_exc = exc
+        if placed is None:
             if proc_idx == 0:
-                _say(f"{env} not set: cannot create {path} ({exc}); {leg.key} "
+                _say(f"{env} not set: cannot create {candidates[-1][0]} ({last_exc}); {leg.key} "
                      f"run-time kernels compile again in every process.")
             continue
-        os.environ[env] = str(path)
+        os.environ[env] = str(placed)
         armed.append(env)
     _STATE.vendor_caches = armed
     return armed

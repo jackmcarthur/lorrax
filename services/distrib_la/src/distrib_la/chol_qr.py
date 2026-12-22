@@ -50,13 +50,123 @@ def _sym(a):
     return 0.5 * (a + _herm(a))
 
 
+def _pack_tril_rfp(m):
+    """Pack the lower triangle of ``m (..., ell, ell)`` into exact ``ell*(ell+1)//2`` RFP layout.
+
+    Uses zero constant index tables (pure rectangular slice/transpose/where ops
+    that XLA fuses into coalesced GPU transfers), cutting collective bytes for
+    Hermitian Grams ``G`` and lower-triangular Cholesky factors ``L`` by ~2x.
+    """
+    ell = int(m.shape[-1])
+    if ell <= 1:
+        return m
+    h = ell // 2
+    if ell % 2 == 0:
+        l11 = m[..., :h, :h]
+        l21 = m[..., h:, :h]
+        l22 = m[..., h:, h:]
+        idx = jnp.arange(h, dtype=jnp.int32)
+        j_prev = jnp.maximum(idx - 1, 0)
+        l22_t_shift = jnp.swapaxes(l22, -1, -2)[..., :, j_prev]
+        t_blk = jnp.where(idx[:, None] >= idx[None, :], l11, l22_t_shift)
+        last_row = l22[..., h - 1 : h, :]
+        return jnp.concatenate((t_blk, last_row, l21), axis=-2)
+    m_sz = h + 1
+    l11 = m[..., :h, :h]
+    l21 = m[..., h:, :h]
+    l22 = m[..., h:, h:]
+    idx_m = jnp.arange(m_sz, dtype=jnp.int32)
+    i_c = jnp.minimum(idx_m, h - 1)
+    j_p = jnp.maximum(idx_m - 1, 0)
+    l11_t = jnp.swapaxes(l11, -1, -2)
+    l11_t_shift = l11_t[..., i_c[:, None], j_p[None, :]]
+    t_blk = jnp.where(idx_m[:, None] >= idx_m[None, :], l22, l11_t_shift)
+    return jnp.concatenate((t_blk, l21), axis=-1)
+
+
+def _unpack_tril_rfp(packed, ell: int, *, hermitian: bool = False):
+    """Inverse of :func:`_pack_tril_rfp` reconstructing lower-triangular or Hermitian ``(..., ell, ell)``."""
+    ell = int(ell)
+    if ell <= 1:
+        if hermitian and jnp.iscomplexobj(packed):
+            return jnp.real(packed).astype(packed.dtype)
+        return packed
+    h = ell // 2
+    is_cpx = bool(jnp.iscomplexobj(packed))
+    if ell % 2 == 0:
+        t_blk = packed[..., :h, :]
+        last_row = packed[..., h : h + 1, :]
+        l21 = packed[..., h + 1 :, :]
+        idx = jnp.arange(h, dtype=jnp.int32)
+        tril_h = idx[:, None] >= idx[None, :]
+        l11_lo = jnp.where(tril_h, t_blk, jnp.zeros((), dtype=packed.dtype))
+        l22_raw = jnp.concatenate((jnp.swapaxes(t_blk[..., :, 1:], -1, -2), last_row), axis=-2)
+        l22_lo = jnp.where(tril_h, l22_raw, jnp.zeros((), dtype=packed.dtype))
+        if not hermitian:
+            top = jnp.concatenate((l11_lo, jnp.zeros_like(l11_lo)), axis=-1)
+            bot = jnp.concatenate((l21, l22_lo), axis=-1)
+            return jnp.concatenate((top, bot), axis=-2)
+        strict_h = idx[:, None] > idx[None, :]
+        diag_h = idx[:, None] == idx[None, :]
+        if is_cpx:
+            l11_lo = jnp.where(diag_h, jnp.real(l11_lo).astype(packed.dtype), l11_lo)
+            l22_lo = jnp.where(diag_h, jnp.real(l22_lo).astype(packed.dtype), l22_lo)
+        g11 = l11_lo + _herm(jnp.where(strict_h, l11_lo, jnp.zeros((), dtype=packed.dtype)))
+        g22 = l22_lo + _herm(jnp.where(strict_h, l22_lo, jnp.zeros((), dtype=packed.dtype)))
+        top = jnp.concatenate((g11, _herm(l21)), axis=-1)
+        bot = jnp.concatenate((l21, g22), axis=-1)
+        return jnp.concatenate((top, bot), axis=-2)
+    m_sz = h + 1
+    t_blk = packed[..., :, :m_sz]
+    l21 = packed[..., :, m_sz:]
+    idx_m = jnp.arange(m_sz, dtype=jnp.int32)
+    idx_h = jnp.arange(h, dtype=jnp.int32)
+    tril_m = idx_m[:, None] >= idx_m[None, :]
+    tril_h = idx_h[:, None] >= idx_h[None, :]
+    l22_lo = jnp.where(tril_m, t_blk, jnp.zeros((), dtype=packed.dtype))
+    l11_raw = jnp.swapaxes(t_blk[..., :h, 1:], -1, -2)
+    l11_lo = jnp.where(tril_h, l11_raw, jnp.zeros((), dtype=packed.dtype))
+    if not hermitian:
+        top = jnp.concatenate((l11_lo, jnp.zeros(l11_lo.shape[:-1] + (m_sz,), dtype=packed.dtype)), axis=-1)
+        bot = jnp.concatenate((l21, l22_lo), axis=-1)
+        return jnp.concatenate((top, bot), axis=-2)
+    strict_h = idx_h[:, None] > idx_h[None, :]
+    strict_m = idx_m[:, None] > idx_m[None, :]
+    if is_cpx:
+        l11_lo = jnp.where(idx_h[:, None] == idx_h[None, :], jnp.real(l11_lo).astype(packed.dtype), l11_lo)
+        l22_lo = jnp.where(idx_m[:, None] == idx_m[None, :], jnp.real(l22_lo).astype(packed.dtype), l22_lo)
+    g11 = l11_lo + _herm(jnp.where(strict_h, l11_lo, jnp.zeros((), dtype=packed.dtype)))
+    g22 = l22_lo + _herm(jnp.where(strict_m, l22_lo, jnp.zeros((), dtype=packed.dtype)))
+    top = jnp.concatenate((g11, _herm(l21)), axis=-1)
+    bot = jnp.concatenate((l21, g22), axis=-1)
+    return jnp.concatenate((top, bot), axis=-2)
+
+
+def _packed_herm_psum(g_loc, axes):
+    """Reduce Hermitian ``g_loc (..., ell, ell)`` across ``axes`` using ~2x smaller RFP packing."""
+    ell = int(g_loc.shape[-1])
+    packed = _pack_tril_rfp(_sym(g_loc))
+    red = ordered_psum(packed, axes)
+    return _unpack_tril_rfp(red, ell, hermitian=True)
+
+
 def _default_chol_rcond(n: int, real_dtype) -> float:
     """Safe lower bound on ``min(diag(L1)) / max(diag(L1))`` for 2-pass CholQR."""
     eps = float(jnp.finfo(real_dtype).eps)
     return max(1e-6, 10.0 * math.sqrt(max(int(n), 1) * eps))
 
 
-def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
+def batched_chol_qr2(
+    A,
+    *,
+    rcond: float | None = None,
+    return_r: bool = True,
+    return_ok: bool = False,
+    fallback_qr: bool = True,
+    reduce_axis: str | tuple[str, ...] | None = None,
+    agree_axes: str | tuple[str, ...] | None = None,
+    proj_fn=None,
+):
     """2-pass Cholesky-QR on ``A (..., m, n)`` with automatic exact QR fallback.
 
     On well-conditioned matrices (``kappa(A) <= ~1/rcond``), performs two
@@ -64,43 +174,62 @@ def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
     and triangular solves, zero ``geqr2`` launches) to reach full FP64
     ``~1e-15`` orthogonality ``||Q^H Q - I||`` and reconstruction
     ``||A - Q R|| / ||A||``.  Exact zero matrices return ``(I_{m,n}, 0)``
-    directly without falling back.  Any individual matrix whose Cholesky factor
-    is non-finite, ill-conditioned, or fails Pass-1 orthogonality verification
-    triggers exact ``jnp.linalg.qr`` inside a ``lax.cond`` branch (zero
-    overhead on the fast path).
-
-    Parameters
-    ----------
-    A : jax.Array, shape ``(..., m, n)``
-        Real or complex floating matrix or batch of matrices.
-    rcond : float or None, optional
-        Minimum allowed ratio ``min(diag(L1)) / max(diag(L1))`` on Pass 1.
-        Defaults to ``max(1e-6, 10 * sqrt(n * eps))``.
-    return_r : bool, default True
-        When True return ``(Q, R)``; when False return ``Q`` only.
+    directly without falling back (when ``fallback_qr=True``).  Any individual
+    matrix whose Cholesky factor is non-finite, ill-conditioned, or fails
+    Pass-1 orthogonality verification triggers exact ``jnp.linalg.qr`` inside
+    a ``lax.cond`` branch (zero overhead on the fast path).  Callers supplying
+    their own null-safe fallback (e.g. SVQB in ``fh_interp`` / ``bse_gmres``)
+    may pass ``fallback_qr=False, return_ok=True`` so zero ``geqrf`` is traced
+    in HLO, and optionally ``reduce_axis`` / ``agree_axes`` / ``proj_fn`` for
+    row-sharded panel CholQR2 inside ``shard_map``.
     """
     A = jnp.asarray(A)
     if A.ndim < 2:
         raise ValueError(f"batched_chol_qr2: expected rank >= 2, got shape {A.shape}")
     m, n = int(A.shape[-2]), int(A.shape[-1])
+    batch_shape = A.shape[:-2]
     if n == 0:
         q0 = jnp.zeros(A.shape, dtype=A.dtype)
-        if not return_r:
-            return q0
-        return q0, jnp.zeros(A.shape[:-2] + (0, 0), dtype=A.dtype)
-    if m < n:
+        ok0 = jnp.ones(batch_shape, dtype=jnp.bool_)
+        if return_r and return_ok:
+            return q0, jnp.zeros(batch_shape + (0, 0), dtype=A.dtype), ok0
+        if return_r:
+            return q0, jnp.zeros(batch_shape + (0, 0), dtype=A.dtype)
+        return (q0, ok0) if return_ok else q0
+    if m < n and reduce_axis is None:
+        if not fallback_qr:
+            q0 = jnp.zeros(A.shape, dtype=A.dtype)
+            ok0 = jnp.zeros(batch_shape, dtype=jnp.bool_)
+            if return_r and return_ok:
+                return q0, jnp.zeros(batch_shape + (n, n), dtype=A.dtype), ok0
+            if return_r:
+                return q0, jnp.zeros(batch_shape + (n, n), dtype=A.dtype)
+            return (q0, ok0) if return_ok else q0
         q, r = jnp.linalg.qr(A, mode="reduced")
-        return (q, r) if return_r else q
+        ok_qr = jnp.ones(batch_shape, dtype=jnp.bool_)
+        if return_r and return_ok:
+            return q, r, ok_qr
+        if return_r:
+            return q, r
+        return (q, ok_qr) if return_ok else q
 
-    batch_shape = A.shape[:-2]
     tol1 = _default_chol_rcond(n, A.real.dtype) if rcond is None else float(rcond)
     eye_n = jnp.eye(n, dtype=A.dtype)
     eye_mn = jnp.eye(m, n, dtype=A.dtype)
+    _agree = reduce_axis if agree_axes is None else agree_axes
 
     is_zero = jnp.all(A == 0, axis=(-2, -1))
+    if reduce_axis is not None:
+        is_zero = jax.lax.pmin(is_zero.astype(jnp.int32), reduce_axis) != 0
+
+    def _gram(x):
+        g_loc = jnp.matmul(_herm(x), x)
+        if reduce_axis is not None:
+            return _packed_herm_psum(g_loc, reduce_axis)
+        return _sym(g_loc)
 
     # Pass 1: G1 = A^H A = L1 L1^H, Q1 = A L1^{-H}
-    g1 = _sym(jnp.matmul(_herm(A), A))
+    g1 = _gram(A)
     l1 = jnp.linalg.cholesky(g1)
     d1 = jnp.real(jnp.diagonal(l1, axis1=-2, axis2=-1))
     d1_max = jnp.max(d1, axis=-1)
@@ -110,15 +239,19 @@ def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
         & (d1_max > 0.0)
         & (d1_min > tol1 * d1_max)
     )
+    if _agree is not None:
+        ok1 = jax.lax.pmin(ok1.astype(jnp.int32), _agree) != 0
     l1_safe = jnp.where(ok1[..., None, None], l1, eye_n)
     q1 = jax.lax.linalg.triangular_solve(
         l1_safe, A, left_side=False, lower=True, transpose_a=True, conjugate_a=True,
     )
+    if proj_fn is not None:
+        q1 = proj_fn(q1)
 
     # Pass 2: G2 = Q1^H Q1 = L2 L2^H, Q2 = Q1 L2^{-H}.
     # Yamamoto et al. (2015): ||G2 - I||_F < 1e-2 strictly implies ||G2 - I||_2 < 1e-2
     # and guarantees ||Q2^H Q2 - I|| = O(eps).
-    g2 = _sym(jnp.matmul(_herm(q1), q1))
+    g2 = _gram(q1)
     l2 = jnp.linalg.cholesky(g2)
     d2 = jnp.real(jnp.diagonal(l2, axis1=-2, axis2=-1))
     d2_min = jnp.min(d2, axis=-1)
@@ -129,10 +262,18 @@ def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
         & (d2_min > 0.5)
         & (ortho_defect < 1e-2)
     )
+    if _agree is not None:
+        ok2 = jax.lax.pmin(ok2.astype(jnp.int32), _agree) != 0
     l2_safe = jnp.where(ok2[..., None, None], l2, eye_n)
     q2 = jax.lax.linalg.triangular_solve(
         l2_safe, q1, left_side=False, lower=True, transpose_a=True, conjugate_a=True,
     )
+
+    if not fallback_qr:
+        if return_r:
+            r2 = jnp.matmul(_herm(l2_safe), _herm(l1_safe))
+            return (q2, r2, ok2) if return_ok else (q2, r2)
+        return (q2, ok2) if return_ok else q2
 
     q_fast = jnp.where(is_zero[..., None, None], eye_mn, q2)
     handled = ok2 | is_zero
@@ -142,18 +283,20 @@ def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
 
     if not batch_shape:
         if return_r:
-            return jax.lax.cond(
+            q_out, r_out = jax.lax.cond(
                 handled,
                 lambda _: (q_fast, r_fast),
                 lambda _: tuple(jnp.linalg.qr(A, mode="reduced")),
                 None,
             )
-        return jax.lax.cond(
+            return (q_out, r_out, handled) if return_ok else (q_out, r_out)
+        q_out = jax.lax.cond(
             handled,
             lambda _: q_fast,
             lambda _: jnp.linalg.qr(A, mode="reduced")[0],
             None,
         )
+        return (q_out, handled) if return_ok else q_out
 
     n_batch = math.prod(batch_shape)
     a_flat = A.reshape(n_batch, m, n)
@@ -170,12 +313,13 @@ def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
             rf = jnp.where(h_flat[:, None, None], r_flat, rf_qr)
             return qf.reshape(A.shape), rf.reshape(batch_shape + (n, n))
 
-        return jax.lax.cond(
+        q_out, r_out = jax.lax.cond(
             jnp.all(handled),
             lambda _: (q_fast, r_fast),
             _fallback_qr_both,
             None,
         )
+        return (q_out, r_out, handled) if return_ok else (q_out, r_out)
 
     def _fallback_qr_only(_):
         a_safe = jnp.where(h_flat[:, None, None], eye_mn[None, :, :], a_flat)
@@ -183,12 +327,13 @@ def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
         qf = jnp.where(h_flat[:, None, None], q_flat, qf_qr)
         return qf.reshape(A.shape)
 
-    return jax.lax.cond(
+    q_out = jax.lax.cond(
         jnp.all(handled),
         lambda _: q_fast,
         _fallback_qr_only,
         None,
     )
+    return (q_out, handled) if return_ok else q_out
 
 
 #: Alias for :func:`batched_chol_qr2` (accepts single 2D ``(m, n)`` or batched ``(..., m, n)``).
@@ -435,9 +580,8 @@ def distributed_chol_qr2(rows, axes, *, fallback_qr=None, rcond: float | None = 
     eye_b = jnp.eye(width, dtype=rows.dtype)
     tol1 = _default_chol_rcond(width, rows.real.dtype) if rcond is None else float(rcond)
 
-    # Pass 1: G1 = A^H A = P^* P^T (reduced in rank order across axes).
-    g1 = ordered_psum(jnp.matmul(jnp.conj(flat), flat.T), axes)
-    g1 = 0.5 * (g1 + jnp.conj(g1.T))
+    # Pass 1: G1 = A^H A = P^* P^T (packed Hermitian lower triangle -> ~2x fewer bytes).
+    g1 = _packed_herm_psum(jnp.matmul(jnp.conj(flat), flat.T), axes)
     l1 = jnp.linalg.cholesky(g1)
     d1 = jnp.real(jnp.diag(l1))
     d1_max = jnp.max(d1)
@@ -448,8 +592,7 @@ def distributed_chol_qr2(rows, axes, *, fallback_qr=None, rcond: float | None = 
     q1 = tri_solve_local(jnp.conj(l1_safe), flat, transpose=False, conjugate=False)
 
     # Pass 2: re-orthogonalize Q1 for full FP64 ~1e-15 orthogonality.
-    g2 = ordered_psum(jnp.matmul(jnp.conj(q1), q1.T), axes)
-    g2 = 0.5 * (g2 + jnp.conj(g2.T))
+    g2 = _packed_herm_psum(jnp.matmul(jnp.conj(q1), q1.T), axes)
     l2 = jnp.linalg.cholesky(g2)
     d2 = jnp.real(jnp.diag(l2))
     d2_min = jnp.min(d2)
@@ -635,37 +778,51 @@ def face_chol_qr2(
                     tr_g = None
                     shift = None
 
+                def _factor_batch(g_batch, s_batch):
+                    if mode == "shifted":
+                        g_batch = g_batch + s_batch[:, None, None].astype(g_batch.dtype) * eye_ell[None]
+                    return jnp.linalg.cholesky(g_batch)
+
                 def _factor_2d(g_mat, s_val):
                     if mode == "shifted":
                         g_mat = g_mat + s_val.astype(g_mat.dtype) * eye_ell
                     return jnp.linalg.cholesky(g_mat)
 
                 if p_tot == 1:
-                    if b == 1:
-                        l_raw = _factor_2d(g[0], shift[0] if mode == "shifted" else None)[None]
-                    elif mode == "shifted":
-                        l_raw = jax.lax.map(lambda args: _factor_2d(args[0], args[1]), (g, shift))
-                    else:
-                        l_raw = jax.lax.map(jnp.linalg.cholesky, g)
+                    l_raw = _factor_batch(g, shift)
                 elif b < p_tot:
+                    # Distribute across active ranks only, pack lower triangles (~2x fewer
+                    # bytes), and use 2D factored psum('y') + psum('x') instead of a flat
+                    # full-mesh psum over all P=4096 ranks.
+                    if ell <= 1:
+                        tri_shape = (ell, ell)
+                    elif ell % 2 == 0:
+                        tri_shape = (ell + 1, ell // 2)
+                    else:
+                        tri_shape = (ell // 2 + 1, ell)
+                    active_rank = (ix == 0) & (iy < b) if b <= py else (rank_id < b)
+                    my_slot = iy if b <= py else rank_id
+
                     def _do_one(g_in):
                         if b == 1:
                             s0 = shift[0] if mode == "shifted" else None
-                            return _factor_2d(g_in[0], s0)[None]
-                        idx = jnp.minimum(rank_id, b - 1)
+                            return _pack_tril_rfp(_factor_2d(g_in[0], s0))[None]
+                        idx = jnp.minimum(my_slot, b - 1)
                         g_r = jax.lax.dynamic_index_in_dim(g_in, idx, axis=0, keepdims=False)
                         s_r = (
                             jax.lax.dynamic_index_in_dim(shift, idx, axis=0, keepdims=False)
                             if mode == "shifted" else None
                         )
-                        l_r = _factor_2d(g_r, s_r)
-                        return jnp.zeros(g_in.shape, dtype=g_in.dtype).at[idx].set(l_r)
+                        l_r_pack = _pack_tril_rfp(_factor_2d(g_r, s_r))
+                        return jnp.zeros((b,) + tri_shape, dtype=g_in.dtype).at[idx].set(l_r_pack)
 
                     def _zeros_b(g_in):
-                        return jnp.zeros(g_in.shape, dtype=g_in.dtype)
+                        return jnp.zeros((b,) + tri_shape, dtype=g_in.dtype)
 
-                    l_part = jax.lax.cond(rank_id < b, _do_one, _zeros_b, g)
-                    l_raw = jax.lax.psum(l_part, ("x", "y"))  # exact-reduce: rank-partitioned cholesky broadcast
+                    l_pack_part = jax.lax.cond(active_rank, _do_one, _zeros_b, g)
+                    l_pack = jax.lax.psum(l_pack_part, "y")  # exact-reduce: active y-slot cholesky
+                    l_pack = jax.lax.psum(l_pack, "x")  # exact-reduce: active x-row cholesky broadcast
+                    l_raw = _unpack_tril_rfp(l_pack, ell, hermitian=False)
                 else:
                     b_loc = -(-b // p_tot)
                     b_pad = b_loc * p_tot
@@ -679,19 +836,14 @@ def face_chol_qr2(
                         g_pad = g
                         s_pad = shift
                     g_loc = jax.lax.dynamic_slice_in_dim(g_pad, rank_id * b_loc, b_loc, axis=0)
-                    if b_loc == 1:
-                        s_r = (
-                            jax.lax.dynamic_index_in_dim(s_pad, rank_id, axis=0, keepdims=False)
-                            if mode == "shifted" else None
-                        )
-                        l_loc = _factor_2d(g_loc[0], s_r)[None]
-                    elif mode == "shifted":
-                        s_loc = jax.lax.dynamic_slice_in_dim(s_pad, rank_id * b_loc, b_loc, axis=0)
-                        l_loc = jax.lax.map(lambda args: _factor_2d(args[0], args[1]), (g_loc, s_loc))
-                    else:
-                        l_loc = jax.lax.map(jnp.linalg.cholesky, g_loc)
-                    l_all = jax.lax.all_gather(l_loc, ("x", "y"), axis=0, tiled=True)
-                    l_raw = jax.lax.dynamic_slice_in_dim(l_all, 0, b, axis=0) if pad_b > 0 else l_all
+                    s_loc = (
+                        jax.lax.dynamic_slice_in_dim(s_pad, rank_id * b_loc, b_loc, axis=0)
+                        if mode == "shifted" else None
+                    )
+                    l_loc_pack = _pack_tril_rfp(_factor_batch(g_loc, s_loc))
+                    l_all_pack = jax.lax.all_gather(l_loc_pack, ("x", "y"), axis=0, tiled=True)
+                    l_pack = jax.lax.dynamic_slice_in_dim(l_all_pack, 0, b, axis=0) if pad_b > 0 else l_all_pack
+                    l_raw = _unpack_tril_rfp(l_pack, ell, hermitian=False)
 
                 # Compute ok locally from the identical gathered (g, l_raw); avoids a second global psum.
                 d = jnp.real(jnp.diagonal(l_raw, axis1=-2, axis2=-1))
@@ -721,22 +873,63 @@ def face_chol_qr2(
                 return l_safe, ok
 
             def _eigh_r0(g):
-                def _do_eigh(g_in):
-                    return _dla.checked_local_eigh(g_in)
-
+                """Distribute Gram eigensolve fallback across min(b, P) ranks (never stalls rank 0)."""
                 if p_tot == 1:
-                    return _do_eigh(g)
+                    return _dla.checked_local_eigh(g)
+                if b == 1:
+                    def _do_1(g_in):
+                        return _dla.checked_local_eigh(g_in)
 
-                def _zeros_eigh(g_in):
-                    return (
-                        jnp.zeros((b, ell), dtype=g_in.real.dtype),
-                        jnp.zeros(g_in.shape, dtype=g_in.dtype),
-                    )
+                    def _zeros_1(g_in):
+                        return (
+                            jnp.zeros((1, ell), dtype=g_in.real.dtype),
+                            jnp.zeros(g_in.shape, dtype=g_in.dtype),
+                        )
 
-                w_part, v_part = jax.lax.cond(is_r0, _do_eigh, _zeros_eigh, g)
-                w_b = jax.lax.psum(w_part, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-                v_b = jax.lax.psum(v_part, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-                return w_b, v_b
+                    w_part, v_part = jax.lax.cond(is_r0, _do_1, _zeros_1, g)
+                    w_b = jax.lax.psum(jax.lax.psum(w_part, "y"), "x")  # exact-reduce: rank-(0,0) eigh broadcast
+                    v_b = jax.lax.psum(jax.lax.psum(v_part, "y"), "x")  # exact-reduce: rank-(0,0) eigh broadcast
+                    return w_b, v_b
+                if b < p_tot:
+                    active_rank = (ix == 0) & (iy < b) if b <= py else (rank_id < b)
+                    my_slot = iy if b <= py else rank_id
+
+                    def _do_one(g_in):
+                        idx = jnp.minimum(my_slot, b - 1)
+                        g_sl = jax.lax.dynamic_slice_in_dim(g_in, idx, 1, axis=0)
+                        w_sl, v_sl = _dla.checked_local_eigh(g_sl)
+                        return (
+                            jnp.zeros((b, ell), dtype=g_in.real.dtype).at[idx].set(w_sl[0]),
+                            jnp.zeros(g_in.shape, dtype=g_in.dtype).at[idx].set(v_sl[0]),
+                        )
+
+                    def _zeros_b(g_in):
+                        return (
+                            jnp.zeros((b, ell), dtype=g_in.real.dtype),
+                            jnp.zeros(g_in.shape, dtype=g_in.dtype),
+                        )
+
+                    w_part, v_part = jax.lax.cond(active_rank, _do_one, _zeros_b, g)
+                    w_b = jax.lax.psum(jax.lax.psum(w_part, "y"), "x")  # exact-reduce: active-rank eigh
+                    v_b = jax.lax.psum(jax.lax.psum(v_part, "y"), "x")  # exact-reduce: active-rank eigh
+                    return w_b, v_b
+
+                eye_ell = jnp.eye(ell, dtype=g.dtype)
+                b_loc = -(-b // p_tot)
+                b_pad = b_loc * p_tot
+                pad_b = b_pad - b
+                g_pad = (
+                    jnp.concatenate([g, jnp.broadcast_to(eye_ell[None], (pad_b, ell, ell))], axis=0)
+                    if pad_b > 0 else g
+                )
+                g_loc = jax.lax.dynamic_slice_in_dim(g_pad, rank_id * b_loc, b_loc, axis=0)
+                w_loc, v_loc = _dla.checked_local_eigh(g_loc)
+                w_all = jax.lax.all_gather(w_loc, ("x", "y"), axis=0, tiled=True)
+                v_all = jax.lax.all_gather(v_loc, ("x", "y"), axis=0, tiled=True)
+                if pad_b > 0:
+                    w_all = jax.lax.dynamic_slice_in_dim(w_all, 0, b, axis=0)
+                    v_all = jax.lax.dynamic_slice_in_dim(v_all, 0, b, axis=0)
+                return w_all, v_all
 
             if n_panel == 1:
                 # Single-panel disjoint row-slab fast path: one all_to_all("y") into (b, ceil(m_loc/py), ell),
@@ -768,7 +961,7 @@ def face_chol_qr2(
                     if pad_mask is not None:
                         cur_slab = jnp.where(pad_mask, cur_slab, jnp.zeros((), cur_slab.dtype))
                     g_loc = jnp.matmul(_herm(cur_slab), cur_slab)
-                    return _sym(g_loc if p_tot == 1 else ordered_psum(g_loc, ("x", "y")))
+                    return _sym(g_loc) if p_tot == 1 else _packed_herm_psum(g_loc, ("x", "y"))
 
                 def _apply_chol_inv(cur_slab, l_safe):
                     # Right-side Q L^H = Y -> Q = Y L^{-H} locally on disjoint n/P rows (0 collectives).
@@ -898,7 +1091,7 @@ def face_chol_qr2(
                     return g_acc + jnp.matmul(_herm(y_p), y_p), None
 
                 g_loc, _ = jax.lax.scan(_step, g0, panel_idx, unroll=1)
-                return _sym(g_loc if p_tot == 1 else ordered_psum(g_loc, ("x", "y")))
+                return _sym(g_loc) if p_tot == 1 else _packed_herm_psum(g_loc, ("x", "y"))
 
             def _apply_and_gram_face(cur_face, l_safe):
                 q0 = jnp.zeros_like(cur_face)
@@ -920,7 +1113,7 @@ def face_chol_qr2(
                     return (q_acc, g_acc), None
 
                 (q_face, g_loc), _ = jax.lax.scan(_step, (q0, g0), panel_idx, unroll=1)
-                return q_face, _sym(g_loc if p_tot == 1 else ordered_psum(g_loc, ("x", "y")))
+                return q_face, (_sym(g_loc) if p_tot == 1 else _packed_herm_psum(g_loc, ("x", "y")))
 
             def _apply_only_face(cur_face, l_safe):
                 q0 = jnp.zeros_like(cur_face)
@@ -1000,7 +1193,7 @@ def face_chol_qr2(
                         return (q_acc, g_acc), None
 
                     (q_face, g_loc), _ = jax.lax.scan(_step_g, (q0, g0), panel_idx, unroll=1)
-                    return q_face, _sym(g_loc if p_tot == 1 else ordered_psum(g_loc, ("x", "y")))
+                    return q_face, (_sym(g_loc) if p_tot == 1 else _packed_herm_psum(g_loc, ("x", "y")))
 
                 def _ortho_eigh_fallback_p(_):
                     # Pass 0 reuses g1; pass 1 polishes orthogonality to O(eps).
@@ -1171,23 +1364,69 @@ def face_chol_qr2(
 
     if fallback_eigh:
         def _solve_eigh_r0(g):
-            def _do_eigh(g_in):
-                return _dla.checked_local_eigh(g_in)
-
-            if px * py == 1:
-                return _do_eigh(g)
-
-            def _zeros_eigh(g_in):
-                return (
-                    jnp.zeros((b, ell), dtype=g_in.real.dtype),
-                    jnp.zeros(g_in.shape, dtype=g_in.dtype),
+            p_tot_s = px * py
+            if p_tot_s == 1:
+                return _dla.checked_local_eigh(g)
+            ix_s = jax.lax.axis_index("x")
+            iy_s = jax.lax.axis_index("y")
+            rank_s = ix_s * py + iy_s
+            if b == 1:
+                is_r0 = (ix_s == 0) & (iy_s == 0)
+                w_part, v_part = jax.lax.cond(
+                    is_r0,
+                    lambda g_in: _dla.checked_local_eigh(g_in),
+                    lambda g_in: (
+                        jnp.zeros((1, ell), dtype=g_in.real.dtype),
+                        jnp.zeros(g_in.shape, dtype=g_in.dtype),
+                    ),
+                    g,
                 )
+                return (
+                    jax.lax.psum(jax.lax.psum(w_part, "y"), "x"),  # exact-reduce: rank-(0,0) eigh broadcast
+                    jax.lax.psum(jax.lax.psum(v_part, "y"), "x"),  # exact-reduce: rank-(0,0) eigh broadcast
+                )
+            if b < p_tot_s:
+                active_r = (ix_s == 0) & (iy_s < b) if b <= py else (rank_s < b)
+                my_slot = iy_s if b <= py else rank_s
 
-            is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
-            w_part, v_part = jax.lax.cond(is_r0, _do_eigh, _zeros_eigh, g)
-            w_b = jax.lax.psum(w_part, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-            v_b = jax.lax.psum(v_part, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-            return w_b, v_b
+                def _do_one(g_in):
+                    idx = jnp.minimum(my_slot, b - 1)
+                    g_sl = jax.lax.dynamic_slice_in_dim(g_in, idx, 1, axis=0)
+                    w_sl, v_sl = _dla.checked_local_eigh(g_sl)
+                    return (
+                        jnp.zeros((b, ell), dtype=g_in.real.dtype).at[idx].set(w_sl[0]),
+                        jnp.zeros(g_in.shape, dtype=g_in.dtype).at[idx].set(v_sl[0]),
+                    )
+
+                w_part, v_part = jax.lax.cond(
+                    active_r,
+                    _do_one,
+                    lambda g_in: (
+                        jnp.zeros((b, ell), dtype=g_in.real.dtype),
+                        jnp.zeros(g_in.shape, dtype=g_in.dtype),
+                    ),
+                    g,
+                )
+                return (
+                    jax.lax.psum(jax.lax.psum(w_part, "y"), "x"),  # exact-reduce: active-rank eigh
+                    jax.lax.psum(jax.lax.psum(v_part, "y"), "x"),  # exact-reduce: active-rank eigh
+                )
+            eye_ell = jnp.eye(ell, dtype=g.dtype)
+            b_loc = -(-b // p_tot_s)
+            b_pad = b_loc * p_tot_s
+            pad_b = b_pad - b
+            g_pad = (
+                jnp.concatenate([g, jnp.broadcast_to(eye_ell[None], (pad_b, ell, ell))], axis=0)
+                if pad_b > 0 else g
+            )
+            g_loc = jax.lax.dynamic_slice_in_dim(g_pad, rank_s * b_loc, b_loc, axis=0)
+            w_loc, v_loc = _dla.checked_local_eigh(g_loc)
+            w_all = jax.lax.all_gather(w_loc, ("x", "y"), axis=0, tiled=True)
+            v_all = jax.lax.all_gather(v_loc, ("x", "y"), axis=0, tiled=True)
+            if pad_b > 0:
+                w_all = jax.lax.dynamic_slice_in_dim(w_all, 0, b, axis=0)
+                v_all = jax.lax.dynamic_slice_in_dim(v_all, 0, b, axis=0)
+            return w_all, v_all
 
         _eigh_r0_bcast = shard_map(
             _solve_eigh_r0, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()), check_vma=False

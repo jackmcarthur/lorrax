@@ -346,7 +346,8 @@ static ffi::Error Dispatch(
     if (b < 1 || ml < 1 || nl < 1) {
         return bad("want positive (B, ml, nl)");
     }
-    if (partner_transposed && ml != nl) {
+    const bool pt = (partner_transposed & 1) != 0;
+    if (pt && ml != nl) {
         return bad("partner_transposed=1 requires square local shards (ml == nl)");
     }
     const auto lxd = local_x.dimensions(), lyd = local_y.dimensions(), wd = wraps.dimensions();
@@ -382,7 +383,7 @@ static ffi::Error Dispatch(
             q_frac.typed_data(), q2_int.typed_data(),
             static_cast<std::complex<double>*>(w_out->untyped_data()),
             static_cast<std::complex<double>*>(wt_out->untyped_data()),
-            b, ml, nl, m_global, partner_transposed != 0);
+            b, ml, nl, m_global, pt);
     } else {
         run_host<float>(
             static_cast<const std::complex<float>*>(plus.untyped_data()),
@@ -394,7 +395,7 @@ static ffi::Error Dispatch(
             q_frac.typed_data(), q2_int.typed_data(),
             static_cast<std::complex<float>*>(w_out->untyped_data()),
             static_cast<std::complex<float>*>(wt_out->untyped_data()),
-            b, ml, nl, m_global, partner_transposed != 0);
+            b, ml, nl, m_global, pt);
     }
     return ffi::Error::Success();
 }

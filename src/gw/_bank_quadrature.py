@@ -462,10 +462,92 @@ def _rule_round(trees, known, world):
     return plan
 
 
+def _rule_gather_chunk_bytes(world: int) -> int:
+    """Per-rank byte chunk for rule-tree gathers (bounded >= 4 KiB so P=4096 never drops to 16 B)."""
+    w = max(1, int(world))
+    return max(4096, min(65536, (16 << 20) // w))
+
+
+def _gather_rule_shards(
+    local: list,
+    rank: int,
+    world: int,
+    *,
+    all_gather_fn=None,
+    broadcast_fn=None,
+) -> list[list]:
+    """Gather per-rank rule-tree attempts scalably across ``world`` processes.
+
+    Avoids empty-rank pickle traffic, caps ``chunk_bytes >= 4096`` (preventing the
+    ``65536 // 4096 = 16 B`` 33.5M-RPC cliff at ``P = 4096``), and uses O(n_active)
+    ``broadcast_from_process`` transfers when ``<= 16`` sparse ranks have large payloads
+    at ``world >= 32``.
+    """
+    import pickle
+    from common.collectives import all_gather_processes, broadcast_from_process
+
+    if world <= 1:
+        return [local]
+    ag = all_gather_processes if all_gather_fn is None else all_gather_fn
+    payload = (
+        np.frombuffer(pickle.dumps(local, protocol=pickle.HIGHEST_PROTOCOL), np.uint8)
+        if local else np.empty(0, np.uint8)
+    )
+    lengths = np.asarray(ag(np.asarray(payload.size, np.int32)), np.int64).reshape(-1)
+    max_len = int(lengths.max())
+    if max_len == 0:
+        return [[] for _ in range(world)]
+
+    non_empty = [r for r in range(world) if int(lengths[r]) > 0]
+    can_sparse_bcast = (
+        len(non_empty) <= 16
+        and world >= 32
+        and max_len > 4096
+        and (
+            broadcast_fn is not None
+            or (all_gather_fn is None and int(jax.process_count()) == world)
+        )
+    )
+    if can_sparse_bcast:
+        bcast = broadcast_from_process if broadcast_fn is None else broadcast_fn
+        shards: list[list] = [[] for _ in range(world)]
+        for src in non_empty:
+            n_src = int(lengths[src])
+            buf = payload if rank == src else np.empty(n_src, np.uint8)
+            got = np.asarray(bcast(buf, src_rank=src), np.uint8).reshape(-1)
+            shards[src] = pickle.loads(np.ascontiguousarray(got[:n_src]).tobytes())
+        return shards
+
+    chunk_bytes = _rule_gather_chunk_bytes(world)
+    if max_len <= chunk_bytes:
+        padded = np.zeros(max_len, np.uint8)
+        if payload.size > 0:
+            padded[:payload.size] = payload
+        gathered = np.asarray(ag(padded), np.uint8)
+        return [
+            (pickle.loads(np.ascontiguousarray(gathered[r, :int(n)]).tobytes()) if int(n) > 0 else [])
+            for r, n in enumerate(lengths)
+        ]
+
+    chunks_per_rank: list[list[np.ndarray]] = [[] for _ in range(world)]
+    for off in range(0, max_len, chunk_bytes):
+        width = min(chunk_bytes, max_len - off)
+        buf = np.zeros(width, np.uint8)
+        if off < payload.size:
+            take = min(width, payload.size - off)
+            buf[:take] = payload[off:off + take]
+        part = np.asarray(ag(buf), np.uint8)
+        for r in non_empty:
+            chunks_per_rank[r].append(part[r])
+    return [
+        (pickle.loads(np.concatenate(chunks_per_rank[r])[:int(n)].tobytes()) if int(n) > 0 else [])
+        for r, n in enumerate(lengths)
+    ]
+
+
 def _gather_group_rules(requests, tree):
     """Build every request's rule tree across hosts; replicate the small rules."""
-    import pickle
-    from common.collectives import all_gather_processes, process_count, process_rank
+    from common.collectives import process_count, process_rank
     rank, world = int(process_rank()), int(process_count())
     trees = [tree(members) for members in requests]
     known = [dict() for _ in trees]
@@ -483,34 +565,7 @@ def _gather_group_rules(requests, tree):
                 local.append((i, node, trees[i].attempt(node), None))
             except Exception as error:
                 local.append((i, node, None, f"{type(error).__name__}: {error}"))
-        if world == 1:
-            shards = [local]
-        else:
-            payload = np.frombuffer(pickle.dumps(local, protocol=pickle.HIGHEST_PROTOCOL), np.uint8)
-            lengths = np.asarray(all_gather_processes(np.asarray(payload.size, np.int32)), np.int64).reshape(-1)
-            max_len = int(lengths.max())
-            chunk_bytes = max(1, 65536 // world)
-            if max_len == 0:
-                shards = [[] for _ in range(world)]
-            elif max_len <= chunk_bytes:
-                padded = np.zeros(max_len, np.uint8)
-                padded[:payload.size] = payload
-                gathered = np.asarray(all_gather_processes(padded), np.uint8)
-                shards = [pickle.loads(np.ascontiguousarray(gathered[r, :int(n)]).tobytes())
-                          for r, n in enumerate(lengths)]
-            else:
-                chunks_per_rank = [[] for _ in range(world)]
-                for off in range(0, max_len, chunk_bytes):
-                    width = min(chunk_bytes, max_len - off)
-                    buf = np.zeros(width, np.uint8)
-                    if off < payload.size:
-                        take = min(width, payload.size - off)
-                        buf[:take] = payload[off:off + take]
-                    part = np.asarray(all_gather_processes(buf), np.uint8)
-                    for r in range(world):
-                        chunks_per_rank[r].append(part[r])
-                shards = [pickle.loads(np.concatenate(chunks_per_rank[r])[:int(n)].tobytes())
-                          for r, n in enumerate(lengths)]
+        shards = _gather_rule_shards(local, rank, world)
         for shard in shards:
             for i, node, rules, error in shard:
                 known[i][node] = _REFUSED if error is not None else rules
@@ -1153,6 +1208,38 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
         _in_layout = getattr(wfns, "layout", "face")
         _secs = receipt.setdefault("seconds", {})
         if bank is not None:
+            from common.host_spill import prefetch_small_shards_to_host_async
+
+            _sub_bytes = int(n_out_g) * len(q_ids) * int(grid_2d.S_rows) * int(grid_2d.S_cols) * 16
+            _total_tiles = int(grid_2d.n_row_slabs) * int(grid_2d.n_col_slabs)
+            _all_gpu = all(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
+            _peak_est = float(getattr(grid_2d, "peak_bytes", 0.0) or 0.0)
+            _room_q_ov = _tangential_subtile_room_bytes(wfns, meta, mesh_xy)[2]
+            _overlap_ok = bool(
+                _all_gpu
+                and _total_tiles > 1
+                and 0 < _sub_bytes <= (256 << 20)
+                and _room_q_ov > 0.0
+                and (_peak_est + float(_sub_bytes)) <= 0.85 * float(_room_q_ov)
+            )
+            _pending_tile: list[tuple[int, jax.Array] | None] = [None]
+
+            def _drain_pending_tile(*, commit: bool) -> None:
+                item = _pending_tile[0]
+                if item is None:
+                    return
+                _pending_tile[0] = None
+                p_seg, p_arr = item
+                try:
+                    if commit:
+                        _wt0 = time.monotonic()
+                        jax.block_until_ready(p_arr)
+                        _secs["direct_dispatch"] = _secs.get("direct_dispatch", 0.0) + time.monotonic() - _wt0
+                        bank.put(p_seg, p_arr, outputs)
+                finally:
+                    if isinstance(p_arr, jax.Array) and not p_arr.is_deleted():
+                        p_arr.delete()
+
             def _on_tile_bank(
                 c_idx, b_idx, psi_left_b, psi_right_c, rw_d, cspec_d, **_kw,
             ):
@@ -1162,10 +1249,22 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
                     t_d, w_d, psi_left_b, psi_right_c, source.enk,
                     tail[0], tail[1], refs_d, poly_d, rw_d, cspec_d,
                 )
-                # bank.put immediately blocks for D2H staging, so waiting here costs
-                # zero overlap while keeping direct_dispatch separate from bank_write.
+                if _overlap_ok:
+                    _secs["direct_dispatch"] = _secs.get("direct_dispatch", 0.0) + time.monotonic() - _t0
+                    # Overlap completed prior tile's D2H + bank.put with current GPU subtile.
+                    if _pending_tile[0] is not None:
+                        try:
+                            _drain_pending_tile(commit=True)
+                        except BaseException:
+                            if isinstance(sub_out, jax.Array) and not sub_out.is_deleted():
+                                sub_out.delete()
+                            raise
+                    prefetch_small_shards_to_host_async(sub_out)
+                    _pending_tile[0] = (seg_idx, sub_out)
+                    return
                 jax.block_until_ready(sub_out)
                 _secs["direct_dispatch"] = _secs.get("direct_dispatch", 0.0) + time.monotonic() - _t0
+                prefetch_small_shards_to_host_async(sub_out)
                 try:
                     bank.put(seg_idx, sub_out, outputs)
                 except BaseException:
@@ -1176,12 +1275,17 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
 
             with timing.section("bank.dispatch.direct", announce=True,
                                 label="tangential bank direct dispatch"):
-                run_chi_subtile_2d_axis(
-                    psi_mun, psi_nmu, grid_2d,
-                    mesh_xy=mesh_xy, ns=ns,
-                    on_tile_fn=_on_tile_bank,
-                    input_layout=_in_layout,
-                )
+                try:
+                    run_chi_subtile_2d_axis(
+                        psi_mun, psi_nmu, grid_2d,
+                        mesh_xy=mesh_xy, ns=ns,
+                        on_tile_fn=_on_tile_bank,
+                        input_layout=_in_layout,
+                    )
+                    _drain_pending_tile(commit=True)
+                except BaseException:
+                    _drain_pending_tile(commit=False)
+                    raise
             return None
 
         acc_box = [_get_chi_direct_resident_zeros_fn(mesh_xy, n_out_g, len(q_ids), int(n))()]
@@ -1428,17 +1532,24 @@ def response_group_size(meta, mesh_xy, *, n_samples, carry_per_sample, stream_wo
 
 def response_bank_residence(meta, *, segments, n_samples, carry_per_sample, group_size, host_reserved=0):
     """Where this map's chi bank (value and slope of every sample) lives."""
-    from common.collectives import disk_q_spill_policy
+    from common.collectives import disk_q_spill_policy, tier_pin_policy
     from common.gpu_utils import host_bytes_per_process
     total = int(n_samples) * int(carry_per_sample)
     receipt = dict(bytes_per_rank=total, group_size=int(group_size))
+    disk_pol = disk_q_spill_policy()
+    tpin = tier_pin_policy()
+    if segments is not None:
+        if disk_pol == "on":
+            receipt["half_host_budget_bytes_per_rank"] = 0
+            return "file", dict(receipt, reason="streamed; LORRAX_DISK_Q_SPILL=1 forces per-rank disk tier")
+        if tpin == "host":
+            hr = max(0, int(host_reserved))
+            receipt["half_host_budget_bytes_per_rank"] = max(0, int(host_bytes_per_process() - hr) // 2)
+            return "host", dict(receipt, reason="streamed; LORRAX_TIER_PIN=host forces per-rank host tier")
     if int(group_size) >= int(n_samples):
         return "device", dict(receipt, reason="every sample fits one group on the devices")
     if segments is None:
         return "device", dict(receipt, reason="no row-pass engine on this stream; sample groups")
-    if disk_q_spill_policy() == "on":
-        receipt["half_host_budget_bytes_per_rank"] = 0
-        return "file", dict(receipt, reason="streamed; LORRAX_DISK_Q_SPILL=1 forces per-rank disk tier")
     hr = max(0, int(host_reserved))
     # StreamedBank(kind="host") uses populate=False, so 0% of hr has left MemAvailable yet;
     # subtract hr before halving to cap combined host bank + chi bank below host budget.

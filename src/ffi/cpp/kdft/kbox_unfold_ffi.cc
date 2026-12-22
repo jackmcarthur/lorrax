@@ -89,7 +89,7 @@ static int arm_override() {
 
 struct M7Plan {
     int arm = 0, tr = 0, trw = 0, threads = 0, threads2 = 0;
-    int m7f = 0, smem_kout = 0, smem_spin = 0;
+    int m7f = 0, smem_kout = 0, smem_spin = 0, bank_xor = 0, minb = 1;
     long long smem = 0, smem2 = 0, smem_w = 0;
 };
 
@@ -126,18 +126,23 @@ static std::string plan_m7(int nkx, int nky, int nkz, int ns, int force, M7Plan*
     const bool want_single = (force == 1) ? single_fits : (force >= 2 ? false : single_fits);
     if (want_single) {
         const int tr = kp.tr * ss;
-        const long long bank_bytes = static_cast<long long>(tr) * g.rs() * 16;
+        const int max_axis = std::max({nkx, nky, nkz});
+        const int bx_cand = (nk == 64 && (tr % 8) == 0) ? 1 : 0;
+        const long long bank_bytes_pad = static_cast<long long>(tr) * g.rs() * 16;
+        const long long bank_bytes_m7f = static_cast<long long>(tr) * (bx_cand ? 64LL : g.rs()) * 16;
         const long long apnt_bytes = align16(2LL * nky * nkz);
         const long long m7f_static = align16(2LL * kp.tr * 16) + align16(2LL * nkz) + 32;
         M7Plan p{};
         p.arm = 0;
         p.tr = tr;
         p.threads = kp.threads;
-        p.smem = bank_bytes;
-        if (bank_bytes + apnt_bytes + m7f_static <= kLds && (tr % ss) == 0 && (kp.threads % 64) == 0) {
+        p.smem = bank_bytes_pad;
+        p.minb = (bank_bytes_pad + prune_static <= kLds / 2 && kp.threads <= 512 && max_axis <= 8) ? 2 : 1;
+        if (bank_bytes_m7f + apnt_bytes + m7f_static <= kLds && (tr % ss) == 0 && (kp.threads % 64) == 0) {
             p.m7f = 1;
-            const long long occ_cap = (2 * (bank_bytes + apnt_bytes + m7f_static) <= kLds) ? (kLds / 2) : kLds;
-            long long used = bank_bytes + apnt_bytes + m7f_static;
+            p.bank_xor = bx_cand;
+            const long long occ_cap = (2 * (bank_bytes_m7f + apnt_bytes + m7f_static) <= kLds) ? (kLds / 2) : kLds;
+            long long used = bank_bytes_m7f + apnt_bytes + m7f_static;
             const long long kout_b = align16(4LL * nk);
             if (used + kout_b <= occ_cap) {
                 p.smem_kout = 1;
@@ -153,6 +158,7 @@ static std::string plan_m7(int nkx, int nky, int nkz, int ns, int force, M7Plan*
                 used += tag_b;
             }
             p.smem = used - m7f_static;
+            p.minb = (used <= kLds / 2 && kp.threads <= 512 && max_axis <= 8) ? 2 : 1;
         }
         *out = p;
         return "";
@@ -226,11 +232,18 @@ static std::string plan_wparent(int nkx, int nky, int nkz, int ns, int wa, int w
 
     const bool want_single = (force == 1) ? single_fits : (force >= 2 ? false : single_fits);
     if (want_single) {
+        const long long nk = static_cast<long long>(nkx) * nky * nkz;
+        const int max_axis = std::max({nkx, nky, nkz});
+        const int bx = (nk == 64) ? 1 : 0;
+        const long long rs = bx ? 64LL : g.rs();
+        const long long smem = static_cast<long long>(kp.tr) * tgrp * rs * 16;
         M7Plan p{};
         p.arm = 0;
         p.tr = kp.tr * tgrp;
         p.threads = kp.threads;
-        p.smem = kp.smem;
+        p.bank_xor = bx;
+        p.smem = smem;
+        p.minb = (smem + prune_static <= kLds / 2 && kp.threads <= 512 && max_axis <= 8) ? 2 : 1;
         *out = p;
         return "";
     }
@@ -315,6 +328,8 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int wa, int wb, bool 
                  "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky),
                  "-DLRX_NZ=" + std::to_string(nkz), "-DLRX_NS=" + std::to_string(ns),
                  "-DLRX_TR=" + std::to_string(mp.tr), "-DLRX_NT=" + std::to_string(mp.threads),
+                 "-DLRX_MINB=" + std::to_string(mp.minb),
+                 "-DLRX_BANK_XOR=" + std::to_string(mp.bank_xor),
                  "-DLRX_ARM=" + std::to_string(mp.arm), "-DLRX_M7F=" + std::to_string(mp.m7f),
                  "-DLRX_M7F_SMEM_KOUT=" + std::to_string(mp.smem_kout),
                  "-DLRX_M7F_SMEM_SPIN=" + std::to_string(mp.smem_spin),
@@ -322,6 +337,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int wa, int wb, bool 
                  std::string("-DLRX_LIVE=") + (live ? "1" : "0")};
     if (mp.arm >= 1) prog.defs.push_back("-DLRX_NT2=" + std::to_string(mp.threads2));
     if (wa > 0 && mp.arm >= 1) prog.defs.push_back("-DLRX_TRW=" + std::to_string(mp.trw));
+    prog.extra_key = "kbox-unfold-v2";
 
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);

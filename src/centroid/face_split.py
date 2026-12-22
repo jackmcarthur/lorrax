@@ -353,8 +353,15 @@ def _schedule_a_fits(face, x, c_b, n_ranks: int, q_per_rank: int, room: float) -
     return math.isfinite(room) and room > 0.0 and peak <= 0.70 * room
 
 
-def _schedule_b_fits(face, x, c_b, n_ranks: int, room: float) -> bool:
-    """Admit Schedule B (P > n_q probe-parallel split) inside live agreed room."""
+def _schedule_b_fits(face, x, c_b, n_ranks: int, room: float, *, n_q: int | None = None) -> bool:
+    """Admit Schedule B (P > n_q probe-parallel split) inside live agreed room.
+
+    At extreme rank counts (``P > max(64, 4 * n_q)``, e.g. ``P = 4096`` with
+    ``n_q = 16``), Schedule B's ``all_to_all`` would replicate full ``G`` matrices
+    onto thousands of idle ranks (multi-TB dummy traffic); gate it off there.
+    """
+    if n_q is not None and int(n_ranks) > max(64, 4 * int(n_q)):
+        return False
     size = int(face.shape[-1])
     mat = 16.0 * float(size * size)
     # face shard + send (1 mat) + recv/G_mine (1 mat) + chol/solve work (2.5 mat) + 8*x + 4*c_b.
@@ -606,6 +613,7 @@ def try_split(problem, mesh, x, face, t: dict, ridge, card: float, n: int, *, re
     room = _face_room_bytes(mesh, card)
 
     # Schedule A: remainder-1 real-TRIM split (n_q % P == 1, q = 0 is Gamma).
+    sched = ""
     if (real_trim_q and n_q >= 2 and (n_q % n_ranks == 1)
             and np.array_equal(kq_h[0], np.arange(nk, dtype=np.int32))):
         q_per_rank = (n_q - 1) // n_ranks
@@ -615,9 +623,11 @@ def try_split(problem, mesh, x, face, t: dict, ridge, card: float, n: int, *, re
         if key not in _PROGRAMS:
             _PROGRAMS[key] = _program_rem1(mesh, left, right, n_occ, int(n), n_q, n_probes, has_vertex=has_v)
         prog = _PROGRAMS[key]
-    # Schedule B: P > n_q probe-parallel owner split (eliminates idle GPUs).
-    elif n_q < n_ranks and n_probes >= 2:
-        if not _schedule_b_fits(face, x, c_b, n_ranks, room):
+        sched = "A"
+    # Schedule B: P > n_q probe-parallel owner split (eliminates idle GPUs while
+    # staying gated on P <= max(64, 4 * n_q) to prevent multi-TB dummy all_to_all at P=4096).
+    elif n_q < n_ranks <= max(64, 4 * n_q) and n_probes >= 2:
+        if not _schedule_b_fits(face, x, c_b, n_ranks, room, n_q=n_q):
             return None
         trim_mask_h = (
             np.asarray(t["trim_h"], dtype=bool)
@@ -641,6 +651,7 @@ def try_split(problem, mesh, x, face, t: dict, ridge, card: float, n: int, *, re
                 has_vertex=has_v,
             )
         prog = _PROGRAMS[key]
+        sched = "B"
     else:
         return None
 
@@ -648,6 +659,11 @@ def try_split(problem, mesh, x, face, t: dict, ridge, card: float, n: int, *, re
         j, gx, ok = prog(x, face, t["kq_b"], c_b, t["wv_b"], t["wx_b"], t["qv_b"], ridge)
     else:
         j, gx, ok = prog(x, face, t["kq_b"], c_b, t["wv_b"], t["wx_b"], ridge)
+    if sched == "B":
+        # Schedule B handles non-real TRIM faces in-device via lax.cond, and the
+        # caller checks finiteness of j immediately after pull; skip the redundant host sync.
+        _safe_delete_arr(ok)
+        return (j, gx)
     accepted = False
     try:
         accepted = bool(np.asarray(ok.addressable_data(0)))

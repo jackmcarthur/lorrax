@@ -2091,7 +2091,7 @@ def _loewdin(gram, *, mesh_xy=None, n_bands=None):
     """
     from common.collectives import single_device_mesh
     from common.gpu_utils import shared_device_room
-    from distrib_la import plan as linalg_plan
+    from distrib_la import decide_route, plan as linalg_plan
     from lxkit import memory as lx_memory
     mesh_xy = mesh_xy or getattr(getattr(gram, 'sharding', None), 'mesh', None)
     mesh_xy = mesh_xy if mesh_xy is not None else single_device_mesh()
@@ -2103,7 +2103,15 @@ def _loewdin(gram, *, mesh_xy=None, n_bands=None):
     has_pad = 0 < nb < n_pad
     gram_solve = _loewdin_spread_pad_kernel(mesh_xy, nb)(gram) if has_pad else gram
     pad_nb = nb if has_pad else None
+    _run_l = lx_memory.run()
+    _room_l = int(lx_memory.room(bucketed=False)) if (_run_l and 'budget' in _run_l) else None
+    _dec_l = decide_route(
+        'eigh', nb=int(gram_solve.shape[0]), n=n_pad, dtype=gram_solve.dtype,
+        mesh=mesh_xy, room=_room_l, whole_mesh_available=(int(mesh_xy.size) > 1),
+        stage='galerkin.loewdin', record=True,
+    )
     use_local = (n_pad <= _LOEWDIN_LOCAL_MAX_N
+                 and _dec_l.local_batch
                  and not lx_memory.force_distributed_la())
     if use_local:
         inv_half, vals = _loewdin_local_kernel(mesh_xy, pad_nb)(gram_solve)
@@ -2117,7 +2125,8 @@ def _loewdin(gram, *, mesh_xy=None, n_bands=None):
                 f"roundoff floor {float(floor.max()):.3e}); "
                 "the centroid set does not resolve the fitted window")
         return inv_half, float(np.max(np.abs(vals_phys - 1.0)))
-    vals, vecs = linalg_plan('eigh', mesh_xy, backend='distributed',
+    vals, vecs = linalg_plan(
+        'eigh', mesh_xy, backend=('auto' if _dec_l.local_batch else 'distributed'),
         n=n_pad, batched_route='auto',
         budget_bytes=shared_device_room('nodal band Gram eigh')).batched(gram_solve)
     vals_host = np.asarray(gather_to_host(vals))
@@ -2605,7 +2614,7 @@ def fit_galerkin_basis(
         expand_nodes_fn=None,
         node_lattice=None,
         log_fn=None,
-        band_chunk_size: int = 64,
+        band_chunk_size: int | None = None,
         bispinor: bool = False,
         refit_rcond: float = 1.0e-3,
         extra_rank_pad: int = 0,
@@ -2632,6 +2641,14 @@ def fit_galerkin_basis(
     t0 = time.perf_counter()
     b_start, b_end = (int(v) for v in band_range)
     nb = b_end - b_start
+    if band_chunk_size is None:
+        _p_mesh = int(mesh_xy.size)
+        band_chunk_size = (
+            max(64, _p_mesh)
+            if (_p_mesh >= 256 and nb >= _p_mesh)
+            else max(64, int(mesh_xy.shape["x"]))
+        )
+    band_chunk_size = max(1, int(band_chunk_size))
     nspinor = int(meta.nspinor)
     fft_grid = tuple(int(v) for v in meta.fft_grid)
     cent_lat = (fft_grid if centroid_lattice is None
@@ -3079,7 +3096,14 @@ def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
         gram = _run_priced('Galerkin refit node Gram', add_gram,
                            (block, gram), mesh_xy, room_bytes=_gram_room)
     unit, scale = _normalize_gram_kernel(mesh_xy, n_nodes)(gram)
-    if n <= _LOEWDIN_LOCAL_MAX_N and not lx_memory.force_distributed_la():
+    from distrib_la import decide_route
+    _dec_ng = decide_route(
+        'eigh', nb=int(unit.shape[0]), n=n, dtype=unit.dtype,
+        mesh=mesh_xy, room=(_gram_room if _gram_room > 0 else None),
+        whole_mesh_available=(int(mesh_xy.size) > 1),
+        stage='galerkin.node_gram', record=True,
+    )
+    if n <= _LOEWDIN_LOCAL_MAX_N and _dec_ng.local_batch and not lx_memory.force_distributed_la():
         lam, vec = _eigh_local_face_kernel(mesh_xy)(unit)
     else:
         _eigh_budget = (
@@ -3092,9 +3116,11 @@ def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
             if room_bytes is not None
             else shared_device_room('Galerkin node Gram eigh')
         )
-        lam, vec = linalg_plan('eigh', mesh_xy, backend='distributed', n=n,
-                               batched_route='auto',
-                               budget_bytes=_eigh_budget).batched(unit)
+        lam, vec = linalg_plan(
+            'eigh', mesh_xy,
+            backend=('auto' if _dec_ng.local_batch else 'distributed'),
+            n=n, batched_route='auto',
+            budget_bytes=_eigh_budget).batched(unit)
     cut = jnp.asarray(float(basis.refit_rcond) ** 2, dtype=jnp.float64)
     return _gram_factor_kernel(mesh_xy, n_nodes)(lam, vec, scale, cut)
 

@@ -13,7 +13,7 @@ from typing import Callable, NamedTuple
 import numpy as np
 
 L_BFGS_MEMORY, _MAX_LS_EVALS, _MAX_LS_EVALS_FACE, _C1, _C2 = 20, 10, 16, 1e-4, 0.9
-_CMD_DONE, _CMD_EVAL, _CMD_MET, _CMD_ITER, _CMD_ERR = 0, 1, 2, 3, 4
+_CMD_DONE, _CMD_EVAL, _CMD_MET, _CMD_ITER, _CMD_ERR, _CMD_ITER_MET = 0, 1, 2, 3, 4, 5
 _REASON_TABLE = ("rule", "tolerance", "zero projected gradient", "line search: no decrease", "no free coordinate", "cap")
 _REASON_TO_CODE = {name: idx for idx, name in enumerate(_REASON_TABLE)}
 
@@ -317,16 +317,53 @@ def _refine_points_host_single(
     m_f64, window, rel, nf, n_pts = m.astype(np.float64), int(stop[0]), float(stop[1]), int(active.sum()), int(rows0.shape[0])
     max_ls, (rank, world) = (_MAX_LS_EVALS_FACE if face else _MAX_LS_EVALS), _rank_world(mesh)
     distributed, peers_aborted = int(world) > 1, [False]
+    mpi_comm = None
     if distributed:
-        from common.collectives import all_gather_processes, broadcast_from_process
+        from common.collectives import _host_mpi_comm, all_gather_processes, broadcast_from_process
+        mpi_comm = _host_mpi_comm(int(world), int(rank))
         if _has_duplicate_rows(rows0):
             _refuse("refine_point_count", "an input set with coinciding rows", "distinct rows",
                     "the set would lose points", "rerun the selection with another --seed, or use --refine none")
 
-    _bcast = lambda arr, dt=np.int64: np.asarray(broadcast_from_process(arr, src_rank=0, mesh=mesh), dtype=dt)
-    _cmd = lambda op, ex=0: _bcast(np.array([op, ex], np.int64))
-    _gather = lambda code: (np.asarray(all_gather_processes(np.array([code], np.int64)), np.int64).reshape(-1)
-                            if distributed else np.array([code], np.int64))
+    def _bcast(arr, dt=np.int64):
+        arr_c = np.ascontiguousarray(arr, dtype=dt)
+        if mpi_comm is not None:
+            from mpi4py import MPI as _MPI
+            buf = arr_c.copy()
+            mpi_comm.Bcast([buf.view(np.uint8).reshape(-1), _MPI.BYTE], root=0)
+            return buf
+        return np.asarray(broadcast_from_process(arr_c, src_rank=0, mesh=mesh), dtype=dt)
+
+    # Single fixed-shape (n_pts + 2, 3) int64 RPC packet coalescing header + float64
+    # payload + integer point rows into ONE collective (and ONE compiled broadcast shape).
+    _pkt_buf = np.zeros((n_pts + 2, 3), np.int64)
+
+    def _send_pkt(op: int, ex: int = 0, aux0: int = 0, aux1: int = 0, rows_p: np.ndarray | None = None) -> np.ndarray:
+        _pkt_buf[0, 0], _pkt_buf[0, 1], _pkt_buf[0, 2] = int(op), int(ex), int(aux0)
+        _pkt_buf[1, 0], _pkt_buf[1, 1], _pkt_buf[1, 2] = int(aux1), 0, 0
+        if rows_p is not None:
+            _pkt_buf[2:] = rows_p
+        return _bcast(_pkt_buf, np.int64)
+
+    def _recv_pkt() -> np.ndarray:
+        return _bcast(_pkt_buf, np.int64)
+
+    def _f64_to_i64(val: float) -> int:
+        return int(np.array([float(val)], dtype=np.float64).view(np.int64)[0])
+
+    def _i64_to_f64(val: int) -> float:
+        return float(np.array([int(val)], dtype=np.int64).view(np.float64)[0])
+
+    def _gather(code: int) -> np.ndarray:
+        if not distributed:
+            return np.array([int(code)], np.int64)
+        if mpi_comm is not None:
+            from mpi4py import MPI as _MPI
+            send_v = np.array([int(code)], dtype=np.int64)
+            recv_v = np.empty(int(world), dtype=np.int64)
+            mpi_comm.Allgather([send_v, _MPI.INT64_T], [recv_v, _MPI.INT64_T])
+            return recv_v
+        return np.asarray(all_gather_processes(np.array([int(code)], np.int64)), np.int64).reshape(-1)
 
     def _abort_bad(statuses: np.ndarray, code: int) -> int | None:
         if not np.any(statuses == code):
@@ -349,6 +386,17 @@ def _refine_points_host_single(
             err_local = err
         _raise_if_failed(_gather(int(err_local is not None)), 1, err_local, "failed inside collective callback")
         return out
+
+    def _agree_iter_and_met(it_idx: int, hist_copy: list[float], r_now: np.ndarray) -> bool:
+        """Run ``on_iter`` and ``met`` with collective failure isolation.
+
+        Invoked exclusively for ``_CMD_ITER_MET`` (emitted when rank 0 holds both
+        callbacks): every rank MUST participate in both ``_agree_cb`` collectives
+        using no-op fallbacks when a callback is rank-0-only so followers never
+        skip ``on_iter`` and deadlock against rank 0.
+        """
+        _agree_cb(on_iter or (lambda *_a: None), it_idx, hist_copy, int(max_iters))
+        return bool(_agree_cb(met or (lambda _r: None), r_now))
 
     def _eval_collective(trial_rows: np.ndarray, is_first: bool):
         status, val, g_red, err_local = 0, 0.0, np.zeros(nf), None
@@ -379,20 +427,25 @@ def _refine_points_host_single(
         return True, val, g_red
 
     if distributed and int(rank) != 0:
-        hdr_z, rows_z, j_z, f_hist = np.zeros(2, np.int64), np.zeros((n_pts, 3), np.int64), np.zeros(1, np.float64), []
+        f_hist: list[float] = []
         while True:
-            cmd, extra = (int(v) for v in _bcast(hdr_z).reshape(-1))
+            pkt = _recv_pkt()
+            cmd, extra, aux0 = int(pkt[0, 0]), int(pkt[0, 1]), int(pkt[0, 2])
             if cmd == _CMD_EVAL:
-                _eval_collective(_bcast(rows_z), is_first=(extra != 0))
+                _eval_collective(pkt[2:].copy(), is_first=(extra != 0))
             elif cmd == _CMD_MET:
-                _agree_cb(met or (lambda _r: None), _bcast(rows_z))
+                _agree_cb(met or (lambda _r: None), pkt[2:].copy())
             elif cmd == _CMD_ITER:
-                f_hist.append(float(_bcast(j_z, np.float64).reshape(-1)[0]))
+                f_hist.append(_i64_to_f64(aux0))
                 if extra != 0:
                     _agree_cb(on_iter or (lambda *_a: None), len(f_hist) - 1, f_hist.copy(), int(max_iters))
+            elif cmd == _CMD_ITER_MET:
+                f_hist.append(_i64_to_f64(aux0))
+                _agree_iter_and_met(len(f_hist) - 1, f_hist.copy(), pkt[2:].copy())
             elif cmd == _CMD_DONE:
-                n_ev_f, h_len = (int(v) for v in _bcast(hdr_z).reshape(-1))
-                r_fin, h_fin = _bcast(rows_z), _bcast(np.zeros(_hist_bucket(h_len), np.float64), np.float64)[:h_len].copy()
+                n_ev_f, h_len = int(aux0), int(pkt[1, 0])
+                r_fin = pkt[2:].copy()
+                h_fin = _bcast(np.zeros(_hist_bucket(h_len), np.float64), np.float64)[:h_len].copy()
                 return _finalize_result(r_fin, fine, Rinv_arr, tau_arr, sizes, h_fin, n_ev_f, _REASON_TABLE[extra], window, rel, max_iters, accept_cap)
             elif cmd == _CMD_ERR:
                 raise RuntimeError("refine_descent: rank 0 aborted descent; see rank 0 traceback")
@@ -405,8 +458,7 @@ def _refine_points_host_single(
     def _emit_on_iter(j_val: float, hist_now: list[float], *, invoke: bool = True) -> None:
         if on_iter is not None:
             if distributed:
-                _cmd(_CMD_ITER, int(invoke))
-                _bcast(np.array([float(j_val)], np.float64), np.float64)
+                _send_pkt(_CMD_ITER, int(invoke), _f64_to_i64(j_val))
             if invoke:
                 _agree_cb(on_iter, len(hist_now) - 1, hist_now.copy(), int(max_iters))
 
@@ -415,8 +467,22 @@ def _refine_points_host_single(
             return False
         if not distributed:
             return bool(met(r_now))
-        _cmd(_CMD_MET)
-        return bool(_agree_cb(met, _bcast(np.ascontiguousarray(r_now, np.int64))))
+        r_sync = _send_pkt(_CMD_MET, rows_p=np.ascontiguousarray(r_now, np.int64))[2:].copy()
+        return bool(_agree_cb(met, r_sync))
+
+    def _emit_iter_and_check_met(j_val: float, hist_now: list[float], r_now: np.ndarray) -> bool:
+        """Coalesce accepted-step ``on_iter`` + ``met`` into 1 broadcast + 1 status gather."""
+        if on_iter is not None and met is not None:
+            if distributed:
+                r_sync = _send_pkt(
+                    _CMD_ITER_MET, 1, _f64_to_i64(j_val),
+                    rows_p=np.ascontiguousarray(r_now, np.int64),
+                )[2:].copy()
+                return _agree_iter_and_met(len(hist_now) - 1, hist_now.copy(), r_sync)
+            on_iter(len(hist_now) - 1, hist_now.copy(), int(max_iters))
+            return bool(met(r_now))
+        _emit_on_iter(j_val, hist_now)
+        return _check_met(r_now)
 
     def _eval_raw(x: np.ndarray):
         nonlocal n_evals
@@ -428,8 +494,7 @@ def _refine_points_host_single(
             return True, trial_cache[key][0], trial_cache[key][1].copy(), trial_c
         is_first = (n_evals == 0)
         if distributed:
-            _cmd(_CMD_EVAL, int(is_first))
-            trial_sync = _bcast(trial_c)
+            trial_sync = _send_pkt(_CMD_EVAL, int(is_first), rows_p=trial_c)[2:].copy()
         else:
             trial_sync = trial_c
         ok_ev, val, g_red = _eval_collective(trial_sync, is_first=is_first)
@@ -490,7 +555,6 @@ def _refine_points_host_single(
                             head, m_hist = (head + 1) % L_BFGS_MEMORY, min(m_hist + 1, L_BFGS_MEMORY)
                         x, j_cur, f_cur, g_raw, g_cur, rows_cur = x_new, j_new, f_new, gr_new, g_new, r_new
                         history_l.append(j_cur)
-                        _emit_on_iter(j_cur, history_l)
                         accepted = True
                         break
                     if m_hist == 0 or attempt == 1:
@@ -499,7 +563,7 @@ def _refine_points_host_single(
                 if not accepted:
                     reason = "line search: no decrease"
                     break
-                if _check_met(rows_cur):
+                if _emit_iter_and_check_met(j_cur, history_l, rows_cur):
                     reason = "tolerance"
                     break
                 if len(history_l) > window and history_l[-1 - window] - history_l[-1] < rel * history_l[-1 - window]:
@@ -508,13 +572,15 @@ def _refine_points_host_single(
         if distributed:
             hist_pad = np.zeros(_hist_bucket(len(history_l)), np.float64)
             hist_pad[:len(history_l)] = history_l
-            _cmd(_CMD_DONE, _REASON_TO_CODE[reason])
-            _bcast(np.array([int(n_evals), len(history_l)], np.int64))
-            _bcast(np.ascontiguousarray(rows_cur, np.int64))
+            _send_pkt(
+                _CMD_DONE, _REASON_TO_CODE[reason],
+                aux0=int(n_evals), aux1=len(history_l),
+                rows_p=np.ascontiguousarray(rows_cur, np.int64),
+            )
             _bcast(hist_pad, np.float64)
             peers_aborted[0] = True
         return _finalize_result(rows_cur, fine, Rinv_arr, tau_arr, sizes, np.asarray(history_l), n_evals, reason, window, rel, max_iters, accept_cap)
     except BaseException:
         if distributed and not peers_aborted[0]:
-            _cmd(_CMD_ERR)
+            _send_pkt(_CMD_ERR)
         raise

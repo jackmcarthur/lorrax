@@ -142,6 +142,77 @@ def make_dynsig_kernels(mesh_xy: Mesh, kgrid) -> DynsigKernels:
     return _kernels(mesh_xy, kgrid, kconv_backend(mesh_xy))
 
 
+@jax.jit
+def _real_diag_jit(r):
+    """Real diagonal of a batched matrix array along its last two axes."""
+    return jnp.real(jnp.diagonal(r, axis1=-2, axis2=-1))
+
+
+@functools.lru_cache(maxsize=64)
+def _take_k_slice_bands_kernel(nbf: int, out_sharding):
+    """Cached k-row gather + band-slice kernel keyed by ``(nbf, out_sharding)``."""
+    nb = int(nbf)
+
+    @functools.partial(jax.jit, out_shardings=out_sharding)
+    def _take(a, rows):
+        return jnp.take(a, rows, axis=0)[:, :nb]
+
+    return _take
+
+
+def _freeze_static_tree(obj):
+    """Convert plain host metadata (dicts/lists/ndarrays/scalars) into a hashable tuple."""
+    if isinstance(obj, np.ndarray):
+        arr = np.ascontiguousarray(obj)
+        return ("ndarray", arr.shape, str(arr.dtype), arr.tobytes())
+    if isinstance(obj, dict):
+        return ("dict", tuple((k, _freeze_static_tree(v)) for k, v in sorted(obj.items())))
+    if isinstance(obj, (list, tuple)):
+        return (type(obj).__name__, tuple(_freeze_static_tree(v) for v in obj))
+    return obj
+
+
+def _thaw_static_tree(obj):
+    """Inverse of :func:`_freeze_static_tree`."""
+    if isinstance(obj, tuple) and obj:
+        tag = obj[0]
+        if tag == "ndarray":
+            _, shape, dtype, raw = obj
+            return np.frombuffer(raw, dtype=np.dtype(dtype)).reshape(shape).copy()
+        if tag == "dict":
+            return {k: _thaw_static_tree(v) for k, v in obj[1]}
+        if tag == "list":
+            return [_thaw_static_tree(v) for v in obj[1]]
+        if tag == "tuple":
+            return tuple(_thaw_static_tree(v) for v in obj[1])
+    return obj
+
+
+@functools.lru_cache(maxsize=32)
+def _dchi_map_kernel(
+    mesh_xy: Mesh,
+    kgrid: tuple[int, ...],
+    backend: str,
+    static_frozen,
+    rule_frozen,
+    odd_same_side: bool,
+    same_side_gamma: float,
+):
+    """Cached ``delta_chi0`` JIT keyed by static metadata (zero device arrays)."""
+    kern = _kernels(mesh_xy, kgrid, backend)
+    static = _thaw_static_tree(static_frozen)
+    rule = _thaw_static_tree(rule_frozen)
+
+    @jax.jit
+    def _apply(A, U, e, f):
+        return delta_chi0(
+            {**static, **A}, kern, U, e, f, rule=rule,
+            odd_same_side=odd_same_side, same_side_gamma=same_side_gamma,
+        )
+
+    return _apply
+
+
 # ===========================================================================
 # The bundle
 # ===========================================================================
@@ -212,9 +283,9 @@ def assemble_dynsig_bundle(td_model: dict, psi_full, e_full, f_full, W0_q, *, me
                 "pass the run's full-q W0 on the model's μ carrier")
     sh = make_bse_shardings(mesh_xy)
     px = int(mesh_xy.shape["x"])
-    psi_X = jax.jit(lambda a: pad_axis(a[:, :nbf], px, axis=1).array,
-                    out_shardings=sh.psi_x)(psi_full)
-    psi_Y = jax.jit(lambda a: a, out_shardings=sh.psi_y)(psi_X)
+    from tdagw.model import _reshard_kernel, _slice_pad_band_kernel
+    psi_X = _slice_pad_band_kernel(nbf, px, sh.psi_x)(psi_full)
+    psi_Y = _reshard_kernel(sh.psi_y)(psi_X)
     rep = NamedSharding(mesh_xy, P())
     from common.collectives import device_put_process_local
     put = lambda a: device_put_process_local(np.asarray(a), rep)
@@ -1048,9 +1119,11 @@ def collision_screening(source: dict, *, mesh: Mesh, b_lo: int, n_active: int,
                        else np.asarray(q_p.alpha_odd, np.float64)),
                  omega_p=float(z.imag), max_error=float(q_p.max_error),
                  provenance=q_p.provenance)
-    take = jax.jit(lambda a: jnp.take(a, jnp.asarray(flat_rows), axis=0)[:, :nbf],
-                   out_shardings=NamedSharding(mesh, P(None, None, None, "x")))
-    psi_flat = take(carrier.psi_nmu)
+    rep_ = NamedSharding(mesh, P())
+    flat_rows_d = device_put_process_local(np.ascontiguousarray(flat_rows, dtype=np.int32), rep_)
+    psi_flat = _take_k_slice_bands_kernel(
+        nbf, NamedSharding(mesh, P(None, None, None, "x"))
+    )(carrier.psi_nmu, flat_rows_d)
     W0 = tuple(source["W_supports"])
     td_min = dict(kgrid=kgrid, band_lo=int(b_lo), n_bands=int(n_active), n_rmu=int(meta.n_rmu))
     dyn = assemble_dynsig_bundle(td_min, psi_flat, e_all, f_all, W0[0], mesh_xy=mesh,
@@ -1059,14 +1132,19 @@ def collision_screening(source: dict, *, mesh: Mesh, b_lo: int, n_active: int,
     kern = make_dynsig_kernels(mesh, kgrid)
     arrays, static = split_bundle(dyn)
     win = slice(int(b_lo), int(b_lo) + int(n_active))
-    rep_ = NamedSharding(mesh, P())
     put = lambda a: device_put_process_local(np.ascontiguousarray(a), rep_)
+
+    from ffi.fft import kconv_backend
+    _dchi_backend = kconv_backend(mesh)
+    _dchi_kgrid = tuple(int(n) for n in kgrid)
+    _static_frozen = _freeze_static_tree(static)
 
     def dchi_map(r):
         g = float(gamma_ry) if r is None else 0.0
-        return jax.jit(lambda A, U, e, f: delta_chi0(
-            {**static, **A}, kern, U, e, f, rule=r, odd_same_side=odd_same_side,
-            same_side_gamma=g))
+        return _dchi_map_kernel(
+            mesh, _dchi_kgrid, _dchi_backend, _static_frozen,
+            _freeze_static_tree(r), bool(odd_same_side), g,
+        )
 
     @jax.jit
     def census(om, valid, valid_prev, w_t0, w_tp, om0, valid0, w00, w0p):
@@ -2089,7 +2167,7 @@ def window_collision(source: dict, ops, *, mesh: Mesh, k_frac, b_lo: int, ntr: i
         e_g_td = to_td(e_g)
         rho_eq_td = np.asarray(gather_to_host(ops.rho_eq))[:nk]
         slow_apply = model.apply if hermitian == "none" else with_held_term(model, None).apply
-        f_eq_dev = jax.jit(lambda r: jnp.real(jnp.diagonal(r, axis1=-2, axis2=-1)))(ops.rho_eq)
+        f_eq_dev = _real_diag_jit(ops.rho_eq)
         step = slow_basis_step(slow_apply, ops.rho_eq, ops.e_qp, f_eq_dev)
 
     def basis_at(rho_dev, params, t):
@@ -2323,7 +2401,7 @@ def window_collision(source: dict, ops, *, mesh: Mesh, k_frac, b_lo: int, ntr: i
     put = lambda a: tp.place_window_blocks(a, mesh, nk_pad)
     stack = lambda key, parts: np.stack([p[key] for p in parts]) * half
     program = tp.collision_program(mesh, raw=(form == "raw"))
-    pops = jax.jit(lambda r: jnp.real(jnp.diagonal(r, axis1=-2, axis2=-1)))
+    pops = _real_diag_jit
     fs = 1000.0 / 24.188843265857                       # a.u. of time per fs
 
     def number_balance(result):

@@ -875,6 +875,16 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
         if (!cache_path.empty() && make_dirs(cache_dir)) {
             const auto t_lock0 = Clock::now();
             const auto deadline = t_lock0 + std::chrono::seconds(120);
+            // Jittered exponential backoff (25 -> 50 -> 100 -> 250 -> 500 -> 1000 ms, plus
+            // deterministic per-rank/PID/host jitter in [0, base_ms / 2]) prevents 4096 cold
+            // ranks from hammering Lustre MDT with 163,800 stat/open RPCs/sec.
+            static constexpr int kBackoffMs[] = {25, 50, 100, 250, 500, 1000};
+            static constexpr int kBackoffSteps = static_cast<int>(sizeof(kBackoffMs) / sizeof(kBackoffMs[0]));
+            uint64_t jitter_state = fnv1a(
+                cache_path,
+                static_cast<uint64_t>(getpid()) * 2654435761ULL ^ fnv1a(host_name()));
+            if (jitter_state == 0) jitter_state = 0x9e3779b97f4a7c15ULL;
+            int backoff_idx = 0;
             while (!from_disk) {
                 const int fd = open(lf.path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0664);
                 if (fd >= 0) {
@@ -913,7 +923,18 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
                     lock_wait_ms = ms_between(t_lock0, now);
                     break;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                const int base_ms = kBackoffMs[std::min(backoff_idx, kBackoffSteps - 1)];
+                if (backoff_idx + 1 < kBackoffSteps) ++backoff_idx;
+                jitter_state ^= jitter_state >> 12;
+                jitter_state ^= jitter_state << 25;
+                jitter_state ^= jitter_state >> 27;
+                const uint64_t jval = jitter_state * 2685821657736338717ULL;
+                const int jitter_ms = static_cast<int>(jval % static_cast<uint64_t>(base_ms / 2 + 1));
+                const auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+                const auto sleep_ms = std::min<std::chrono::milliseconds>(
+                    std::chrono::milliseconds(base_ms + jitter_ms),
+                    std::max(std::chrono::milliseconds(1), remain));
+                std::this_thread::sleep_for(sleep_ms);
             }
         }
         if (!from_disk) {

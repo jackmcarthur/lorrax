@@ -104,13 +104,10 @@ static double now_s() {
 //  The pool & per-Handle persistent small-buffer slab: first-fit with coalescing.
 // ---------------------------------------------------------------------------
 constexpr std::size_t kAlign = 256;
-//: Allocations below max(kSmallMin, n * kSmallPerRow * itemsize) are served from
-//: the Handle's persistent SmallSlab (outside XLA's per-call workspace), never from
-//: per-call pool blocks.  ELPA keeps buffers allocated inside a solve live past it,
-//: cached on the handle: measured 262144 B at n = 1024 and n * 32 elements at n = 20480
-//: (10 MiB complex128, 5 MiB float64; ELPA 2026.02.001, one-stage).  Serving them from
-//: a Handle-owned persistent slab keeps cached allocations valid across solves while
-//: eliminating per-solve raw hipMalloc/hipFree (implicit hipDeviceSynchronize) stalls.
+// Allocations below compute_small_cap(n, local, itemsize) are served from the Handle's
+// persistent SmallSlab (outside XLA's per-call workspace), never from per-call pool blocks.
+// Capping small_cap by max(kSmallMin, local_matrix_bytes / 4) prevents large-P (e.g. P=4096)
+// small local tiles from bypassing XLA's workspace pool and leaking multi-GB slabs.
 constexpr std::size_t kSmallMin = std::size_t(1) << 20;
 constexpr std::size_t kSmallPerRow = 64;
 constexpr std::size_t kSmallSlabMin = std::size_t(16) << 20;
@@ -123,6 +120,32 @@ static bool checked_mul_size(std::size_t a, std::size_t b, std::size_t* out) {
     if (a > std::numeric_limits<std::size_t>::max() / b) return false;
     *out = a * b;
     return true;
+}
+
+static std::size_t compute_small_cap(int64_t n, int64_t local, std::size_t itemsize) {
+    std::size_t small_cap = kSmallMin;
+    std::size_t row_cap = 0;
+    if (checked_mul_size(static_cast<std::size_t>(n), kSmallPerRow * itemsize, &row_cap)) {
+        small_cap = std::max(kSmallMin, row_cap);
+    }
+    std::size_t local_elems = 0, local_matrix_bytes = 0;
+    if (checked_mul_size(static_cast<std::size_t>(local),
+                         static_cast<std::size_t>(local), &local_elems) &&
+        checked_mul_size(local_elems, itemsize, &local_matrix_bytes)) {
+        small_cap = std::min(small_cap, std::max(kSmallMin, local_matrix_bytes / 4));
+    }
+    return small_cap;
+}
+
+// Synchronize the device before reclaiming quarantined pending_free_ spans mid-solve.
+// ELPA owns internal RCCL and custom HIP streams outside XLA's stream and H->rb handles;
+// reclaiming on a partial stream set risks GPU use-before-complete corruption. Reclaim is a
+// cold-path fallback only when the workspace pool needs coalescing under pressure.
+static lrx::gpu::Error sync_reclaim_streams(
+    const std::vector<lrx::blas::Handle>* rb_handles, lrx::gpu::Stream xla_stream) {
+    (void)rb_handles;
+    (void)xla_stream;
+    return LRX_GPU_SYM(DeviceSynchronize)();
 }
 
 static void coalesce_span(std::map<std::size_t, std::size_t>& free_map,
@@ -233,14 +256,15 @@ struct SmallSlab {
         return nullptr;
     }
 
-    void* alloc(std::size_t want) {
+    void* alloc(std::size_t want, const std::vector<lrx::blas::Handle>* rb_handles = nullptr,
+                lrx::gpu::Stream xla_stream = nullptr) {
         if (base == nullptr || want > size) {
             ++misses;
             return nullptr;
         }
         if (void* p = take_free(want)) return p;
-        if (!pending_free_.empty()) {
-            if (LRX_GPU_SYM(DeviceSynchronize)() != lrx::gpu::kSuccess) {
+        if (!pending_free_.empty() && want <= size - used) {
+            if (sync_reclaim_streams(rb_handles, xla_stream) != lrx::gpu::kSuccess) {
                 ++misses;
                 return nullptr;
             }
@@ -295,16 +319,19 @@ struct Pool {
     char* base = nullptr;
     std::size_t size = 0;
     SmallSlab* small_slab = nullptr;
+    const std::vector<lrx::blas::Handle>* rb_handles = nullptr;
+    lrx::gpu::Stream stream = nullptr;
     std::map<std::size_t, std::size_t> free_;      // offset -> length
-    // Freed pooled spans awaiting one device sync before reuse (avoids per-free DeviceSynchronize).
+    // Freed pooled spans awaiting one stream sync before reuse (avoids per-free DeviceSynchronize).
     std::vector<std::pair<std::size_t, std::size_t>> pending_free_;
     std::map<void*, std::pair<std::size_t, bool>> live;   // ptr -> (bytes, pooled)
     std::size_t used = 0, hw = 0, fb_bytes = 0, fb_hw = 0, small = 0, small_hw = 0;
     long fallbacks = 0, allocs = 0;
     std::size_t small_cap = kSmallMin;
     std::mutex mu;
-    Pool(void* b, std::size_t n, std::size_t cap, SmallSlab* slab = nullptr)
-        : base(static_cast<char*>(b)), size(n), small_slab(slab),
+    Pool(void* b, std::size_t n, std::size_t cap, SmallSlab* slab = nullptr,
+         const std::vector<lrx::blas::Handle>* rb = nullptr, lrx::gpu::Stream s = nullptr)
+        : base(static_cast<char*>(b)), size(n), small_slab(slab), rb_handles(rb), stream(s),
           small_cap(std::max(kSmallMin, cap)) {
         if (n) free_[0] = n;
     }
@@ -338,7 +365,7 @@ static int pool_alloc(void** out, std::size_t bytes, void* vp) {
     ++P->allocs;
     if (want < P->small_cap) {
         if (P->small_slab != nullptr) {
-            if (void* p = P->small_slab->alloc(want)) {
+            if (void* p = P->small_slab->alloc(want, P->rb_handles, P->stream)) {
                 *out = p;
                 return 1;
             }
@@ -355,9 +382,9 @@ static int pool_alloc(void** out, std::size_t bytes, void* vp) {
         *out = p;
         return 1;
     }
-    // Only synchronize once when reclaiming quarantined pooled frees is needed to satisfy `want`.
-    if (!P->pending_free_.empty()) {
-        if (LRX_GPU_SYM(DeviceSynchronize)() != lrx::gpu::kSuccess) return 0;
+    // Only synchronize active stream(s) when reclaiming quarantined pooled frees can fit `want`.
+    if (!P->pending_free_.empty() && want <= P->size - P->used) {
+        if (sync_reclaim_streams(P->rb_handles, P->stream) != lrx::gpu::kSuccess) return 0;
         for (const auto& span : P->pending_free_) coalesce_free_locked(P, span.first, span.second);
         P->pending_free_.clear();
         if (void* p = take_free_locked(P, want)) {
@@ -421,18 +448,38 @@ struct PoolScope {
 
 // ---------------------------------------------------------------------------
 //  ELPA handles: one per (context, N, nb, complex), created collectively on
-//  first use and bounded per-MeshCtx* by a collective-safe LRU cap (default 8,
-//  env LORRAX_ELPA_HANDLE_CACHE_MAX >= 1).
+//  first use and bounded per-MeshCtx* by a collective-safe LRU cap (default 8
+//  at P < 64, 4 at 64 <= P < 1024, 2 at P >= 1024; env LORRAX_ELPA_HANDLE_CACHE_MAX >= 1).
 // ---------------------------------------------------------------------------
 static constexpr std::size_t kMaxHandlesPerCtx = 8;
 
-static std::size_t max_handles_per_ctx() {
+static std::size_t default_max_handles_per_ctx(int nprocs) {
+    if (nprocs >= 1024) return 2;
+    if (nprocs >= 64) return 4;
+    return kMaxHandlesPerCtx;
+}
+
+static std::size_t max_handles_per_ctx(int nprocs = 1) {
+    const std::size_t base = default_max_handles_per_ctx(nprocs);
     const char* env = std::getenv("LORRAX_ELPA_HANDLE_CACHE_MAX");
-    if (!env || !*env) return kMaxHandlesPerCtx;
+    if (!env || !*env) return base;
     char* end = nullptr;
     const long v = std::strtol(env, &end, 10);
-    if (end == env || (end && *end != '\0')) return kMaxHandlesPerCtx;
+    if (end == env || (end && *end != '\0')) return base;
     return static_cast<std::size_t>(std::max<long>(1L, v));
+}
+
+static bool has_openmp_build() {
+#ifdef LORRAX_ELPA_HAS_OPENMP
+    return (LORRAX_ELPA_HAS_OPENMP) != 0;
+#else
+    return true;
+#endif
+}
+
+static void try_set_int(elpa_t h, const char* k, int v) {
+    int err = ELPA_OK;
+    elpa_set(h, k, v, &err);
 }
 
 static bool agree_any_error(MPI_Comm comm, bool local_fail, int* mpi_rc_out = nullptr) {
@@ -614,9 +661,13 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
     }
 
     std::call_once(g_init, [] { g_init_status = elpa_init(ELPA_API_VERSION); });
-    if (g_init_status != ELPA_OK)
-        return ffi::Error(ffi::ErrorCode::kInternal,
-                          "elpa.eigh: elpa_init(ELPA_API_VERSION) failed (library/header mismatch)");
+    if (agree_any_error(ctx->comm, g_init_status != ELPA_OK)) {
+        return ffi::Error(
+            ffi::ErrorCode::kInternal,
+            g_init_status != ELPA_OK
+                ? "elpa.eigh: elpa_init(ELPA_API_VERSION) failed (library/header mismatch)"
+                : "elpa.eigh: peer rank failed elpa_init(ELPA_API_VERSION)");
+    }
     auto c = g_comms.find(ctx_ptr);
     if (c == g_comms.end()) {
         MPI_Comm jc = MPI_COMM_NULL;    // the context's ranks in JAX order
@@ -629,7 +680,8 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
     // g_call_mu -> g_mu): strictly scoped to ctx_ptr, ordered by rank-identical logical
     // clock g_ctx_seq[ctx_ptr] with deterministic (n, nb, cplx) tie-break, and guarded by
     // !finalized + slab_teardown_free during elpa_deallocate.
-    const std::size_t max_cap = max_handles_per_ctx();
+    const int nprocs = std::max(1, ctx->p * ctx->q);
+    const std::size_t max_cap = max_handles_per_ctx(nprocs);
     const bool finalized = mpi_is_finalized();
     for (;;) {
         std::size_t ctx_count = 0;
@@ -711,6 +763,16 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
         const std::pair<const char*, int> post[] = {
             {"solver", ELPA_SOLVER_1STAGE}, {"amd-gpu", 1}, {"use_gpu_id", dev}};
         for (const auto& kv : post) if (e.empty()) e = set_int(h, kv.first, kv.second);
+        if (e.empty()) {
+            // Explicitly request GPU execution for all 1-stage phases + GPU CCL (RCCL).
+            try_set_int(h, "gpu_tridiag", 1);
+            try_set_int(h, "gpu_solve_tridi", 1);
+            try_set_int(h, "gpu_trans_ev", 1);
+            if (!has_openmp_build()) {
+                try_set_int(h, "gpu_ccl", 1);
+                try_set_int(h, "use_ccl", 1);
+            }
+        }
     }
     // omp_threads is only mutable when ELPA is built with OpenMP (LORRAX_ELPA_OPENMP=1).
     // In non-OpenMP RCCL builds (--disable-openmp), "omp_threads" may be absent or read-only
@@ -767,6 +829,13 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
             get_int_opt(h, "gpu_ccl", get_int_opt(h, "use_gpu_ccl", get_int_opt(h, "rccl"))));
         if (got_amd_gpu == 0) {
             e = "the handle's amd-gpu reads back as 0 after elpa_setup_gpu (host fallback refused)";
+        } else if (got_tridiag == 0 || got_solve_tridi == 0 || got_trans_ev == 0) {
+            e = "1-stage GPU phase disabled after elpa_setup_gpu (gpu_tridiag=" +
+                std::to_string(got_tridiag) + " gpu_solve_tridi=" +
+                std::to_string(got_solve_tridi) + " gpu_trans_ev=" +
+                std::to_string(got_trans_ev) + "; host fallback refused)";
+        } else if (!has_openmp_build() && (p * q > 1) && got_gpu_ccl == 0) {
+            e = "gpu_ccl reads back as 0 on RCCL build (host-MPI collective fallback refused)";
         }
     }
     H.h = h;
@@ -788,12 +857,8 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
                 ? "elpa.eigh: rocblas_set_workspace(h, nullptr, 0) failed at setup"
                 : "elpa.eigh: peer rank failed handle initialization");
     }
-    std::size_t small_cap = kSmallMin;
-    std::size_t row_cap = 0;
     const std::size_t itemsize = cplx ? sizeof(std::complex<double>) : sizeof(double);
-    if (checked_mul_size(static_cast<std::size_t>(n), kSmallPerRow * itemsize, &row_cap)) {
-        small_cap = std::max(kSmallMin, row_cap);
-    }
+    const std::size_t small_cap = compute_small_cap(n, local, itemsize);
     std::size_t slab_bytes = kSmallSlabMin;
     std::size_t two_cap = 0;
     if (checked_mul_size(small_cap, std::size_t(2), &two_cap)) {
@@ -913,7 +978,16 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
     // Serialize the full ELPA call (global allocator hook, Handle* H, rocBLAS attachments).
     std::lock_guard<std::mutex> call_lk(g_call_mu);
 
-    // Agree on rank-local preflight checks before entering collective get_handle().
+    // Check whether the handle is already cached (rank-identical under collective LRU):
+    // on cache hits, hoist pre-solve + setup error agreement into ONE MPI_Allreduce
+    // instead of three separate barriers.
+    bool cache_hit = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        cache_hit = g_handles.count(std::make_tuple(static_cast<const void*>(ctx), n, nb, cplx)) > 0;
+    }
+
+    // Rank-local preflight checks (env override + XLA stream sync).
     ffi::Error pre_err = ffi::Error::Success();
     if (const std::string f = forced_option(); !f.empty()) {
         pre_err = ffi::Error(ffi::ErrorCode::kInvalidArgument,
@@ -928,7 +1002,7 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
                                  lrx::gpu::error_string(ce));
         }
     }
-    if (agree_any_error(ctx->comm, pre_err.failure())) {
+    if (!cache_hit && agree_any_error(ctx->comm, pre_err.failure())) {
         if (pre_err.failure()) return pre_err;
         return ffi::Error(ffi::ErrorCode::kInternal,
                           "elpa.eigh: peer rank failed pre-handle check (env/stream sync)");
@@ -936,18 +1010,13 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
 
     Handle* H = nullptr;
     ffi::Error handle_err = get_handle(ctx, n, nb, cplx, &H);
-    if (agree_any_error(ctx->comm, handle_err.failure())) {
-        if (handle_err.failure()) return handle_err;
-        return ffi::Error(ffi::ErrorCode::kInternal,
-                          "elpa.eigh: peer rank failed handle initialization");
-    }
-    elpa_t h = H->h;
+    elpa_t h = (!handle_err.failure() && H != nullptr) ? H->h : nullptr;
 
     // ELPA destroys its input: A_io is A's buffer (input_output_aliases); copy only if XLA
     // did not alias them (no extra memory: A_io is a separate output then).
-    ffi::Error setup_err = ffi::Error::Success();
+    ffi::Error setup_err = pre_err.failure() ? pre_err : handle_err;
     bool rb_attached = false;
-    if (static_cast<const void*>(d_Aio) != static_cast<const void*>(d_A)) {
+    if (!setup_err.failure() && static_cast<const void*>(d_Aio) != static_cast<const void*>(d_A)) {
         auto ce = lrx::gpu::memcpy_async(d_Aio, d_A, total_abytes,
                                          lrx::gpu::kDeviceToDevice, stream);
         if (ce == lrx::gpu::kSuccess) ce = lrx::gpu::stream_synchronize(stream);
@@ -982,13 +1051,15 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
         }
         rb_attached = !setup_err.failure();
     }
-    if (agree_any_error(H->comm, setup_err.failure())) {
-        if (rb_attached) {
+    // Single batched pre-solve collective agreement on ctx->comm (valid on all ranks
+    // even if get_handle failed on a subset of ranks; covers pre_err + handle_err + setup_err).
+    if (agree_any_error(ctx->comm, setup_err.failure())) {
+        if (rb_attached && H != nullptr) {
             for (auto rh : H->rb) (void)rb_detach(rh);
         }
         if (setup_err.failure()) return setup_err;
         return ffi::Error(ffi::ErrorCode::kInternal,
-                          "elpa.eigh: peer rank failed pre-solve copy/rocBLAS workspace setup");
+                          "elpa.eigh: peer rank failed pre-solve check/handle/rocBLAS workspace setup");
     }
 
     std::vector<lrx::blas::Handle> reg_before;
@@ -998,12 +1069,8 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
     int last0 = 0, last1 = 0;
     lorrax_elpa_gpu_status(&f0, &d0, &last0);
 
-    std::size_t small_cap = kSmallMin;
-    std::size_t row_cap = 0;
-    if (checked_mul_size(static_cast<std::size_t>(n), kSmallPerRow * sizeof(T), &row_cap)) {
-        small_cap = std::max(kSmallMin, row_cap);
-    }
-    Pool pool(d_ws, wa.pool, small_cap, &H->small_slab);
+    const std::size_t small_cap = compute_small_cap(n, local, sizeof(T));
+    Pool pool(d_ws, wa.pool, small_cap, &H->small_slab, &H->rb, stream);
     const double t0 = now_s();
     int err = ELPA_OK;
     int fail_any = 0;
@@ -1022,8 +1089,9 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
                 if (compute_evecs) elpa_eigenvectors_double(h, A_q, W_q, Q_q, &err);
                 else               elpa_eigenvalues_double(h, A_q, W_q, &err);
             }
-            // Agree across ranks on EVERY slice (including nq == 1 and final slice).
-            if (agree_any_error(H->comm, err != ELPA_OK)) {
+            // Agree mid-batch only before entering another collective slice; the final
+            // slice (including nq == 1) folds err != ELPA_OK into the post-solve agreement.
+            if (q + 1 < nq && agree_any_error(H->comm, err != ELPA_OK)) {
                 fail_any = 1;
                 fail_q = q;
                 break;

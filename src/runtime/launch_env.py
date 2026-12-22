@@ -195,6 +195,99 @@ def _nvme_disabled(env: Mapping[str, str]) -> bool:
     )
 
 
+def _active_tensile_arch(env: Mapping[str, str]) -> str:
+    """Return active ROCm GPU arch for Tensile filtering, or '' when unknown (full copy)."""
+    explicit = (env.get("LORRAX_ELPA_GFX", "") or "").strip()
+    if explicit:
+        return explicit
+    site = (env.get("LORRAX_SITE_PROFILE") or env.get("LMOD_SYSTEM_NAME") or "").strip().lower()
+    if site == "frontier":
+        return "gfx90a"
+    return ""
+
+
+def _writable_nvme_dir(env: Mapping[str, str]) -> str | None:
+    """Return writable node-local NVMe root (``BBPATH`` or ``/mnt/bb/$USER``), else ``None``."""
+    if _nvme_disabled(env):
+        return None
+    bbpath = (env.get("BBPATH", "") or "").strip()
+    if bbpath and os.path.isdir(bbpath) and os.access(bbpath, os.W_OK | os.X_OK):
+        return bbpath
+    user = (env.get("USER", "") or "").strip()
+    if not user:
+        try:
+            import pwd
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except Exception:                                     # noqa: BLE001
+            user = ""
+    if user:
+        mnt = os.path.join("/mnt/bb", user)
+        if os.path.isdir(mnt) and os.access(mnt, os.W_OK | os.X_OK):
+            return mnt
+    return None
+
+
+def _discover_tensile_src(env: Mapping[str, str]) -> str | None:
+    """Locate the wheel's ``rocblas/library`` directory without recursive traversal."""
+    explicit = (env.get("LORRAX_TENSILE_SRC", "") or "").strip()
+    if explicit and os.path.isdir(explicit):
+        return explicit
+    import glob
+    prefixes: list[str] = []
+    venv = (env.get("VIRTUAL_ENV", "") or "").strip()
+    if venv:
+        prefixes.append(venv)
+    if sys.prefix and sys.prefix not in prefixes:
+        prefixes.append(sys.prefix)
+    for prefix in prefixes:
+        for pat in (
+            os.path.join(prefix, "lib", "python*", "site-packages", "_rocm_sdk_libraries", "lib", "rocblas", "library"),
+            os.path.join(prefix, "lib", "python*", "site-packages", "_rocm_sdk_libraries_*", "lib", "rocblas", "library"),
+        ):
+            for hit in sorted(glob.glob(pat)):
+                if os.path.isdir(hit):
+                    return hit
+    cur = (env.get("ROCBLAS_TENSILE_LIBPATH", "") or "").strip()
+    if cur and os.path.isdir(cur) and "/lorrax/tensile/" not in cur:
+        return cur
+    return None
+
+
+def _copy_tensile_filtered(src: str, dst: str, *, arch: str = "gfx90a") -> None:
+    """Stage only active-arch (``*<arch>*``) + non-``gfx*`` metadata entries from ``src`` into ``dst``.
+
+    Falls back to copying the full ``src`` directory when zero entries match ``arch``
+    so non-standard or minimal Tensile layouts are never broken.
+    """
+    import re
+    import shutil
+
+    gfx_re = re.compile(r"gfx[0-9][0-9a-f]{2,}", re.IGNORECASE)
+    arch_low = arch.lower()
+    matched_arch = False
+    keep: list[os.DirEntry] = []
+    with os.scandir(src) as it:
+        for entry in it:
+            name = entry.name
+            if arch_low and arch_low in name.lower():
+                keep.append(entry)
+                matched_arch = True
+            elif not gfx_re.search(name):
+                keep.append(entry)
+    if not matched_arch or not keep:
+        shutil.copytree(src, dst, symlinks=True)
+        return
+    os.makedirs(dst, exist_ok=True)
+    for entry in keep:
+        target = os.path.join(dst, entry.name)
+        if entry.is_symlink():
+            os.symlink(os.readlink(entry.path), target)
+        elif entry.is_dir(follow_symlinks=False):
+            shutil.copytree(entry.path, target, symlinks=True)
+        else:
+            shutil.copy2(entry.path, target)
+
+
 def ensure_tensile_stage(
     spec: str,
     *,
@@ -204,9 +297,11 @@ def ensure_tensile_stage(
     """Idempotently stage rocBLAS Tensile files per node from ``<dst>=<src>``.
 
     Uses non-blocking ``fcntl.flock(LOCK_EX | LOCK_NB)`` with bounded retry up to
-    ``timeout_s`` (default 120 s), an atomic temp dir, and a ``.ready`` marker so
-    concurrent ranks on remote compute nodes stage Tensile once per node without
-    NFS storms. Honors ``LORRAX_DISABLE_NVME=1`` (returns ``False``).
+    ``timeout_s`` (default 120 s), an atomic temp dir, arch-filtered staging
+    (active ``*gfx90a*`` + non-arch metadata, falling back to full copy if zero
+    arch files match), and a ``.ready`` marker so concurrent ranks on remote
+    compute nodes stage Tensile once per node without NFS storms. Honors
+    ``LORRAX_DISABLE_NVME=1`` (returns ``False``).
     """
     target_env = os.environ if env is None else env
     if _nvme_disabled(target_env):
@@ -258,7 +353,7 @@ def ensure_tensile_stage(
         try:
             if os.path.lexists(tmp_dir):
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-            shutil.copytree(src, tmp_dir, symlinks=True)
+            _copy_tensile_filtered(src, tmp_dir, arch=_active_tensile_arch(target_env))
             with open(os.path.join(tmp_dir, ".ready"), "wb"):
                 pass
             if os.path.lexists(dst):
@@ -618,9 +713,24 @@ def prepare_launch_environment(
         if rocr_spec:
             rocr_shim_applied = ensure_rocr_shim(rocr_spec)
         tensile_spec = target_env.get("LORRAX_TENSILE_STAGE", "").strip()
+        auto_tensile = False
+        if not tensile_spec and is_rocm_env and not is_cpu and not _nvme_disabled(target_env):
+            nvme_root = _writable_nvme_dir(target_env)
+            if nvme_root:
+                tensile_src = _discover_tensile_src(target_env)
+                if tensile_src:
+                    import hashlib
+                    arch_tag = _active_tensile_arch(target_env)
+                    tid = hashlib.md5(f"{tensile_src}\0{arch_tag}".encode("utf-8")).hexdigest()[:12]
+                    dst_auto = os.path.join(nvme_root, "lorrax", "tensile", tid)
+                    tensile_spec = f"{dst_auto}={tensile_src}"
+                    target_env["LORRAX_TENSILE_STAGE"] = tensile_spec
+                    auto_tensile = True
         if tensile_spec:
             tensile_stage_applied = ensure_tensile_stage(tensile_spec, env=target_env)
-            if tensile_stage_applied and not target_env.get("ROCBLAS_TENSILE_LIBPATH", "").strip():
+            if tensile_stage_applied and (
+                auto_tensile or not target_env.get("ROCBLAS_TENSILE_LIBPATH", "").strip()
+            ):
                 dst_staged = tensile_spec.split("=", 1)[0].strip()
                 if dst_staged and os.path.isfile(os.path.join(dst_staged, ".ready")):
                     target_env["ROCBLAS_TENSILE_LIBPATH"] = dst_staged

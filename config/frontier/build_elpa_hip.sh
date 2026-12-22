@@ -72,8 +72,63 @@ JOBS="${LORRAX_ELPA_MAKE_J:-16}"
 # LORRAX_ELPA_OPENMP=1 to opt into the OpenMP host-MPI fallback build.
 OPENMP="${LORRAX_ELPA_OPENMP:-0}"
 if [[ $OPENMP == 1 ]]; then CCL_OPT="--disable-gpu-ccl"; CCL_LIB=""; else CCL_OPT="--enable-gpu-ccl=rccl"; CCL_LIB="-lrccl"; fi
-VENV="${LORRAX_OLCF_VENV:-$HOME/envs/lx-jax091-rocm7141}"
-BLAS_DIR="${LORRAX_ROCM_BLAS_DIR:-$HOME/software/openblas_seq/install}"
+_ACCT="${SLURM_JOB_ACCOUNT:-mat280}"
+_USER="${USER:-$(id -un)}"
+if [[ -n "${LORRAX_OLCF_VENV:-}" ]]; then
+    VENV="$LORRAX_OLCF_VENV"
+elif [[ -n "${VENV:-}" ]]; then
+    VENV="$VENV"
+elif [[ -n "${VIRTUAL_ENV:-}" ]]; then
+    VENV="$VIRTUAL_ENV"
+else
+    VENV=""
+    for _cand in \
+        "${MEMBERWORK:+${MEMBERWORK}/${_ACCT}/lorrax_envs/lx-jax091-rocm7141}" \
+        "${MEMBERWORK:+${MEMBERWORK}/${_ACCT}/lorrax/envs/lx-jax091-rocm7141}" \
+        "${SCRATCH:+${SCRATCH}/lorrax_envs/lx-jax091-rocm7141}" \
+        "/lustre/orion/${_ACCT}/scratch/${_USER}/lorrax_envs/lx-jax091-rocm7141" \
+        "$HOME/envs/lx-jax091-rocm7141"; do
+        if [[ -n "$_cand" && -x "$_cand/bin/python" ]]; then
+            VENV="$_cand"
+            break
+        fi
+    done
+    if [[ -z "$VENV" ]]; then
+        if [[ -n "${MEMBERWORK:-}" ]]; then
+            VENV="${MEMBERWORK}/${_ACCT}/lorrax_envs/lx-jax091-rocm7141"
+        elif [[ -n "${SCRATCH:-}" ]]; then
+            VENV="${SCRATCH}/lorrax_envs/lx-jax091-rocm7141"
+        else
+            VENV="$HOME/envs/lx-jax091-rocm7141"
+        fi
+    fi
+fi
+if [[ -n "${LORRAX_ROCM_BLAS_DIR:-}" ]]; then
+    BLAS_DIR="$LORRAX_ROCM_BLAS_DIR"
+elif [[ -n "${LORRAX_OPENBLAS_ROOT:-}" ]]; then
+    BLAS_DIR="$LORRAX_OPENBLAS_ROOT/install"
+else
+    BLAS_DIR=""
+    for _cand in \
+        "${MEMBERWORK:+${MEMBERWORK}/${_ACCT}/lorrax_envs/openblas_seq/install}" \
+        "${SCRATCH:+${SCRATCH}/lorrax_envs/openblas_seq/install}" \
+        "/lustre/orion/${_ACCT}/scratch/${_USER}/lorrax_envs/openblas_seq/install" \
+        "$HOME/software/openblas_seq/install"; do
+        if [[ -n "$_cand" && -f "$_cand/lib/libopenblas.so" ]]; then
+            BLAS_DIR="$_cand"
+            break
+        fi
+    done
+    if [[ -z "$BLAS_DIR" ]]; then
+        if [[ -n "${MEMBERWORK:-}" ]]; then
+            BLAS_DIR="${MEMBERWORK}/${_ACCT}/lorrax_envs/openblas_seq/install"
+        elif [[ -n "${SCRATCH:-}" ]]; then
+            BLAS_DIR="${SCRATCH}/lorrax_envs/openblas_seq/install"
+        else
+            BLAS_DIR="$HOME/software/openblas_seq/install"
+        fi
+    fi
+fi
 BLAS_LIB="$BLAS_DIR/lib/libopenblas.so"
 
 if ! type module >/dev/null 2>&1; then

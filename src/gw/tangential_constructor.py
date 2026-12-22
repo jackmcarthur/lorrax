@@ -1488,10 +1488,22 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 live_model = _live_panel_bytes(
                     *budget.retained_panels, *round_model, *round_signed, qi,
                 )
+                from gw import _bank_coulomb as _bc_cap
+                _coul_res = bank.get("coulomb") if isinstance(bank, dict) else None
+                _coul_tok = _coul_res.get("operator") if isinstance(_coul_res, dict) else None
+                _coul_cached = bool(
+                    _coul_tok is not None
+                    and any(
+                        isinstance(k, tuple) and len(k) >= 1 and k[0] == _coul_tok
+                        for k in _bc_cap._COULOMB_ROOTS
+                    )
+                )
                 with _restored_ledger_room(ledger, live_model):
                     model_row = budget.plan(
                         model_width, phase="model",
                         sample_batch=(1 if held_omitted else len(held_ids)),
+                        lean_checks=bool(lean_checks),
+                        coulomb_cached=_coul_cached,
                     )
                 budget.live((*round_model, *round_signed, qi))
                 # V^-1/2 of the round's parents: one owner call per contiguous run of ids, rows in slot order.
@@ -1656,7 +1668,11 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     *budget.retained_panels, *round_model, *round_signed, qi,
                 )
                 with _restored_ledger_room(ledger, live_receipts):
-                    price = budget.plan(model_width, phase="model")
+                    price = budget.plan(
+                        model_width, phase="model",
+                        lean_checks=bool(lean_checks),
+                        coulomb_cached=True,
+                    )
                 counts = active.sum(axis=-1, dtype=np.int64)
                 for slot, q in enumerate(ids[:real]):
                     row_of = lambda tree: {key: value[slot:slot + 1] for key, value in tree.items()}

@@ -1933,6 +1933,215 @@ def _run_analytic_q0_stage(
     return velocity, pt_path, already_written
 
 
+_HALL_PER_K_KERNEL_CACHE: dict[tuple, object] = {}
+
+
+def _raw_hall_per_k_kernel(mesh, *, nb_logical: int):
+    """Cached per-k occupied-state Berry-overlap contraction over a star wedge.
+
+    Matches :func:`gw.qsgw_head._raw_hall_kernel` per k-point while scanning
+    ``k`` in-device and issuing one ``ordered_psum`` + one host sync for the
+    entire wedge instead of ``2 * n_wedge`` host syncs.
+    """
+    _load_deps()
+    from common.collectives import mesh_key, partition_spec
+    from lxkit import ordered_psum
+
+    ax_x, ax_y = tuple(mesh.axis_names[:2])
+    key = ("static_gauge_raw_hall_per_k", mesh_key(mesh), int(nb_logical))
+    hit = _HALL_PER_K_KERNEL_CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    def _local(gamma_local, e_bra, e_ket, f_bra, f_ket, deps_tol):
+        nx, ny = gamma_local.shape[-2:]
+        ix = jax.lax.axis_index(ax_x) * nx + jnp.arange(nx)
+        iy = jax.lax.axis_index(ax_y) * ny + jnp.arange(ny)
+        logical = (ix[:, None] < nb_logical) & (iy[None, :] < nb_logical)
+
+        def _body(unsafe_acc, xs):
+            g_k, eb, ek, fb, fk = xs
+            dE = eb[:, None] - ek[None, :]
+            separated = jnp.abs(dE) > deps_tol
+            inv_dE2 = jnp.where(
+                logical & separated,
+                1.0 / jnp.square(jnp.where(separated, dE, 1.0)),
+                0.0,
+            )
+            weight = fb[:, None] * inv_dE2
+            gx, gy, gz = g_k[0], g_k[1], g_k[2]
+            cross = jnp.stack((
+                gy * jnp.conj(gz) - gz * jnp.conj(gy),
+                gz * jnp.conj(gx) - gx * jnp.conj(gz),
+                gx * jnp.conj(gy) - gy * jnp.conj(gx),
+            ))
+            cB_k = jnp.einsum("aij,ij->a", cross, weight, optimize=True)
+            unsafe_k = jnp.any(
+                logical
+                & (~separated)
+                & (jnp.abs(fb[:, None] - fk[None, :]) > 1.0e-12)
+            )
+            return unsafe_acc | unsafe_k, cB_k
+
+        unsafe_any, cB_raw_k = jax.lax.scan(
+            _body, jnp.bool_(False), (gamma_local, e_bra, e_ket, f_bra, f_ket),
+        )
+        return (
+            ordered_psum(cB_raw_k, (ax_x, ax_y)),
+            jax.lax.psum(unsafe_any.astype(jnp.int32), (ax_x, ax_y)),  # exact-reduce: int32 counts
+        )
+
+    sm = jax.shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(
+            partition_spec(None, None, ax_x, ax_y),
+            partition_spec(None, ax_x),
+            partition_spec(None, ax_y),
+            partition_spec(None, ax_x),
+            partition_spec(None, ax_y),
+            partition_spec(),
+        ),
+        out_specs=(partition_spec(None, None), partition_spec()),
+        check_vma=False,
+    )
+    kernel = jax.jit(sm)
+    _HALL_PER_K_KERNEL_CACHE[key] = kernel
+    return kernel
+
+
+def _pad_gamma_per_k_kernel(pad_r: int, pad_c: int, out_sharding):
+    """Cached padding helper for unaligned ``gamma_raw`` inputs."""
+    _load_deps()
+    from common.collectives import mesh_key
+
+    key = (
+        "pad_gamma_per_k",
+        int(pad_r),
+        int(pad_c),
+        mesh_key(out_sharding.mesh),
+        tuple(out_sharding.spec),
+    )
+    hit = _HALL_PER_K_KERNEL_CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    @functools.partial(jax.jit, out_shardings=out_sharding)
+    def _pad(g):
+        return jnp.pad(g, ((0, 0), (0, 0), (0, int(pad_r)), (0, int(pad_c))))
+
+    _HALL_PER_K_KERNEL_CACHE[key] = _pad
+    return _pad
+
+
+def _raw_hall_pseudovector_per_k_sharded(
+    gamma_raw,
+    energies_kn_ry,
+    occupations_kn,
+    *,
+    mesh,
+    nb_logical: int,
+    cell_volume: float,
+    nspin: int,
+    nspinor_wfn: int,
+    degeneracy_tolerance_ry: float = 1.0e-10,
+):
+    """Batched per-k raw Hall pseudovector over ``(n_wedge, 3, nb, nb)`` in one host sync."""
+    _load_deps()
+    from common.bispinor_init import HALFALPHA
+    from common.collectives import device_put_process_local, named_sharding, partition_spec
+    from runtime.padding import padded_axis
+
+    if gamma_raw.ndim != 4 or int(gamma_raw.shape[1]) != 3:
+        raise ValueError(
+            "gamma_raw must be (nk,3,nb,nb) from "
+            f"sweep_uniform_current_matrix_elements; got {gamma_raw.shape}"
+        )
+    if int(gamma_raw.shape[2]) != int(gamma_raw.shape[3]):
+        raise ValueError("gamma_raw band matrices must be square")
+    nk = int(gamma_raw.shape[0])
+    nb_stored = int(gamma_raw.shape[2])
+    nb_log = int(nb_logical)
+    if not (0 < nb_log <= nb_stored):
+        raise ValueError(
+            f"need 0 < nb_logical <= stored nb={nb_stored}; got {nb_log}"
+        )
+    if not np.isfinite(float(cell_volume)) or float(cell_volume) <= 0.0:
+        raise ValueError("cell_volume must be positive")
+    if int(nspin) <= 0 or int(nspinor_wfn) <= 0:
+        raise ValueError("nspin and nspinor_wfn must be positive")
+    if float(degeneracy_tolerance_ry) <= 0.0:
+        raise ValueError("degeneracy_tolerance_ry must be positive")
+    if nk == 0:
+        return np.empty((0, 3), dtype=np.float64)
+
+    e_h = np.asarray(energies_kn_ry, dtype=np.float64)
+    f_h = np.asarray(occupations_kn, dtype=np.float64)
+    if e_h.shape != f_h.shape or tuple(e_h.shape) not in ((nk, nb_log), (nk, nb_stored)):
+        raise ValueError(
+            f"energy/occupation shapes {e_h.shape}/{f_h.shape} do not match "
+            f"gamma_raw {gamma_raw.shape} (nb_logical={nb_log})"
+        )
+
+    ax_x, ax_y = tuple(mesh.axis_names[:2])
+    width = padded_axis(
+        nb_stored, mesh, name="QSGW head band carrier",
+        specs=((partition_spec(None, None, ax_x, None), 2), (partition_spec(None, None, None, ax_y), 3)),
+    ).carrier
+    g_sh = named_sharding(mesh, None, None, ax_x, ax_y)
+    pad_b = int(width) - nb_stored
+    if isinstance(gamma_raw, np.ndarray):
+        g_arr = np.asarray(gamma_raw, dtype=np.complex128)
+        if pad_b > 0:
+            g_arr = np.pad(g_arr, ((0, 0), (0, 0), (0, pad_b), (0, pad_b)))
+        gamma_dev = device_put_process_local(np.ascontiguousarray(g_arr), g_sh)
+    else:
+        gamma_dev = gamma_raw.astype(jnp.complex128) if gamma_raw.dtype != jnp.complex128 else gamma_raw
+        if pad_b > 0:
+            if getattr(getattr(gamma_dev, "sharding", None), "mesh", None) == mesh:
+                gamma_dev = _pad_gamma_per_k_kernel(pad_b, pad_b, g_sh)(gamma_dev)
+            else:
+                gamma_dev = device_put_process_local(
+                    jnp.pad(gamma_dev, ((0, 0), (0, 0), (0, pad_b), (0, pad_b))),
+                    g_sh,
+                )
+        elif getattr(gamma_dev, "sharding", None) != g_sh:
+            gamma_dev = device_put_process_local(gamma_dev, g_sh)
+
+    pad_e = int(width) - int(e_h.shape[1])
+    if pad_e > 0:
+        e_pad = np.pad(e_h, ((0, 0), (0, pad_e)))
+        f_pad = np.pad(f_h, ((0, 0), (0, pad_e)))
+    else:
+        e_pad = np.ascontiguousarray(e_h)
+        f_pad = np.ascontiguousarray(f_h)
+    sh_x = named_sharding(mesh, None, ax_x)
+    sh_y = named_sharding(mesh, None, ax_y)
+    e_bra = device_put_process_local(e_pad, sh_x)
+    e_ket = device_put_process_local(e_pad, sh_y)
+    f_bra = device_put_process_local(f_pad, sh_x)
+    f_ket = device_put_process_local(f_pad, sh_y)
+
+    cB_raw_k, unsafe = _raw_hall_per_k_kernel(mesh, nb_logical=nb_log)(
+        gamma_dev,
+        e_bra,
+        e_ket,
+        f_bra,
+        f_ket,
+        jnp.asarray(float(degeneracy_tolerance_ry), dtype=jnp.float64),
+    )
+    cB_raw_k_h, unsafe_h = jax.device_get((cB_raw_k, unsafe))
+    if int(np.asarray(unsafe_h)):
+        raise ValueError(
+            "GATE static_gauge_raw_hall_degenerate: differently occupied "
+            "states are degenerate within degeneracy_tolerance_ry; the "
+            "insulating occupied-state Berry SOS formula is undefined"
+        )
+    capacity = 2.0 / (float(nspin) * float(nspinor_wfn))
+    prefactor = -capacity / (float(cell_volume) * float(HALFALPHA))
+    return np.asarray(prefactor * np.imag(np.asarray(cB_raw_k_h)), dtype=np.float64)
+
+
 def _reduce_star_wedge_hall(
     uniform_gauge, *, wfn, sym, nb, mesh, vnl_setup, geom_wedge, current_lift,
     star, wedge_labels,
@@ -1941,7 +2150,6 @@ def _reduce_star_wedge_hall(
     from common.mtxel_sweep import _uniform_gauge_sweep_fingerprint
     from gw.qsgw_head import (
         _static_gauge_hall_transaction_from_artifact,
-        raw_hall_pseudovector_sharded,
         static_gauge_hall_transaction,
     )
 
@@ -1977,15 +2185,12 @@ def _reduce_star_wedge_hall(
     energies_w = energies_file[wedge_labels]
     occupations_w = occupations_file[wedge_labels]
     gamma_w = uniform_gauge.gamma_raw
-    n_wedge = int(wedge_labels.size)
-    hall_ibz = np.empty((n_wedge, 3), dtype=np.float64)
-    for i in range(n_wedge):
-        hall_i = raw_hall_pseudovector_sharded(
-            gamma_w[i:i + 1], energies_w[i:i + 1], occupations_w[i:i + 1],
-            mesh=mesh, nb_logical=nb,
-            cell_volume=float(wfn.cell_volume), nk_tot=1,
-            nspin=int(wfn.nspin), nspinor_wfn=int(wfn.nspinor))
-        hall_ibz[i] = np.asarray(jax.device_get(hall_i), dtype=np.float64)
+    hall_ibz = _raw_hall_pseudovector_per_k_sharded(
+        gamma_w, energies_w, occupations_w,
+        mesh=mesh, nb_logical=nb,
+        cell_volume=float(wfn.cell_volume),
+        nspin=int(wfn.nspin), nspinor_wfn=int(wfn.nspinor),
+    )
     hall_by_k = unfold_vector(
         sym, hall_ibz, wedge="ibz_star",
         axial=True, time_odd=True, component_axis=-1)

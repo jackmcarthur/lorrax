@@ -421,8 +421,8 @@ _NODE_PROCESS_COUNT_CACHE: dict[tuple[int, int, str], int] = {}
 def _processes_on_this_node() -> int:
     """How many processes of the run share this node (one small gather on first
     call per ``(process_index, process_count, hostname)``; every process must enter)."""
+    import hashlib
     import socket
-    import zlib
     import jax
     import numpy as np
     from common.collectives import all_gather_processes
@@ -432,7 +432,11 @@ def _processes_on_this_node() -> int:
     cached = _NODE_PROCESS_COUNT_CACHE.get(key)
     if cached is not None:
         return cached
-    host = zlib.crc32(hostname.encode())
+    host = int.from_bytes(
+        hashlib.blake2b(hostname.encode("utf-8"), digest_size=8).digest(),
+        "little",
+        signed=True,
+    )
     hosts = np.asarray(all_gather_processes(np.asarray(host, dtype=np.int64)))
     count = max(1, int(np.sum(hosts == host)))
     _NODE_PROCESS_COUNT_CACHE[key] = count

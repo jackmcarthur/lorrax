@@ -1,28 +1,39 @@
 #!/usr/bin/env python3
 """Frontier MI250X kernel roofline & ``rocprofv3`` benchmark suite (with Perlmutter A100 comparison).
 
-Standalone benchmark and profiling driver covering LORRAX's six hot GPU kernel
+Standalone benchmark and profiling driver covering LORRAX's ten hot GPU kernel
 families across ``P=1`` (``--mode micro``, safe under ``rocprofv3``) and square
 multi-GCD meshes (``--mode p4`` 2×2 half-node, ``--mode p16`` 4×4 2-node;
 **never** non-square ``P=8``):
 
 1. ``active_gemm`` — ``active_gemm_device`` at ``M=N=2048, K=512`` (f64 + c128,
    full-K & 50%-active bounds) and Fe ``Sigma(tau)`` shape ``64×156×936×156`` vs
-   XLA, compared against MI250X 1-GCD ``23.9 TF/s`` FP64 MFMA peak and
-   Perlmutter A100 ``19.5 TF/s`` peak (``19.3 TF/s`` measured).
-2. ``kdft_m6`` — ``kdft`` Mode 6 (``kbox_plane`` via ``make_fused_conv_kplane``)
+   XLA, compared against MI250X 1-GCD ``47.9 TF/s`` FP64 MFMA peak (``23.9 TF/s``
+   VALU) and Perlmutter A100 ``19.5 TF/s`` DMMA peak (``19.3 TF/s`` measured).
+2. ``active_subspace`` — CDNA2 MFMA active-prefix subspace GEMMs (``project``,
+   ``reconstruct``, ``orthogonalize``) vs ``XlaSubspacePlan``.
+3. ``kdft_m6`` — ``kdft`` Mode 6 (``kbox_plane`` via ``make_fused_conv_kplane``)
    vs XLA on ``4×4×4`` and ``8×8×1``.
-3. ``kdft_m7`` — ``kdft`` Mode 7 (``kbox_unfold`` single ``4×4×4 ns=2``,
+4. ``kdft_m7`` — ``kdft`` Mode 7 (``kbox_unfold`` single ``4×4×4 ns=2``,
    col/split ``12×12×12 ns=2`` and ``20×20×20 ns=1``, plus fused ``kbox_wparent``
-   on ``4×4×4 ns=1``) vs XLA.
-4. ``kdft_m11`` — ``kdft`` Mode 11 ``m11q`` (``make_kconv_chi_unfold(..., rows=q)``)
-   vs XLA on ``4×4×4`` and ``12×12×12``.
-5. ``kconv_outer`` — BSE outer load & fused decode (``kconv_outer`` /
-   ``kconv_outer_dec``) vs XLA on ``5×5×1`` and ``4×4×4``.
-6. ``la`` — ``rocsolver`` batched ``eigh`` (``c128[16,312,312]``,
+   on ``4×4×4 ns=1``) vs XLA, reporting both ``compulsory_gb`` and
+   ``algorithmic_pass_gb``.
+5. ``kdft_m11`` — ``kdft`` Mode 11 ``m11q`` (``make_kconv_chi_unfold(..., rows=q)``)
+   vs XLA on ``4×4×4`` and ``12×12×12``, reporting both ``compulsory_gb`` and
+   ``algorithmic_pass_gb``.
+6. ``kconv_outer`` — BSE outer load & fused decode (``kconv_outer`` /
+   ``kconv_outer_dec`` at ``nc=8`` VALU and ``nc=16, 32`` CDNA2 MFMA) vs XLA on
+   ``5×5×1`` and ``4×4×4``.
+7. ``lg_project`` — native fused shard-local little-group Reynolds projector
+   (``ffi.lg_project.lg_project_local``) vs exact reference.
+8. ``plane_gather`` — route-G 2D plane FFT gather (``make_plane_fft_gather``)
+   vs XLA on ``(32, 30)`` and ``(45, 36)``.
+9. ``la`` — ``rocsolver`` batched ``eigh`` (``c128[16,312,312]``,
    ``c128[4,600,600]``, ``f64[16,312,312]``), ``face_chol_qr2``
    (``n=2048,4096``), and distributed ``ELPA`` ``eigh`` (``P=4``/``P=16``,
    ``n=2048,4096``; falls back to ``cusolvermp`` when executed on CUDA).
+10. ``native2d_calu`` — distributed blocked-panel CALU solve
+    (``distrib_la._native2d.batched_distributed_solve_lu``) on ``P=4``/``P=16``.
 
 Launch examples on Frontier (after ``source config/frontier/gpu_env.sh``):
 
@@ -48,7 +59,6 @@ login nodes or constrained VMs without loading JAX or GPU libraries.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import dataclasses
 import datetime as _dt
 import json
@@ -64,23 +74,32 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-#: Single-device hardware roofline peaks (FP64 matrix/tensor & HBM2e bandwidth).
-#: MI250X values are per GCD (1/2 of a dual-GCD MI250X package; gfx90a).
+#: Single-device hardware roofline peaks (FP64 matrix/tensor, FP64 vector ALU,
+#: and HBM2e bandwidth).
+#: MI250X values are per 1 GCD (1/2 of a dual-GCD MI250X package; gfx90a, 110 CUs @ 1.70 GHz):
+#:   - FP64 MFMA: 256 FLOPs/CU/cycle * 110 CUs * 1.70 GHz = 47.87 -> 47.9 TF/s (2-GCD card = 95.7 TF/s)
+#:   - FP64 VALU: 128 FLOPs/CU/cycle * 110 CUs * 1.70 GHz = 23.94 -> 23.9 TF/s (2-GCD card = 47.9 TF/s)
 HARDWARE_PEAKS: dict[str, dict[str, float | str]] = {
     "MI250X_1GCD": {
-        "label": "AMD MI250X (1 GCD, gfx90a)",
-        "fp64_tflops": 23.9,
+        "label": "AMD MI250X (1 GCD, gfx90a, 110 CUs @ 1.70 GHz)",
+        "fp64_mfma_tflops": 47.9,
+        "fp64_vec_tflops": 23.9,
+        "fp64_tflops": 47.9,
         "hbm_gb_s": 1638.4,
         "hbm_gib": 64.0,
     },
     "A100_SXM4_40GB": {
         "label": "NVIDIA A100-SXM4-40GB (Perlmutter)",
+        "fp64_mfma_tflops": 19.5,
+        "fp64_vec_tflops": 9.7,
         "fp64_tflops": 19.5,
         "hbm_gb_s": 1555.0,
         "hbm_gib": 40.0,
     },
     "A100_SXM4_80GB": {
         "label": "NVIDIA A100-SXM4-80GB (Perlmutter)",
+        "fp64_mfma_tflops": 19.5,
+        "fp64_vec_tflops": 9.7,
         "fp64_tflops": 19.5,
         "hbm_gb_s": 2039.0,
         "hbm_gib": 80.0,
@@ -187,7 +206,21 @@ A100_REFERENCES: dict[str, dict[str, Any]] = {
         "value": 12.0,
         "unit": "TF/s",
         "ms_est": 0.013,
-        "source": "analytic_a100_roofline (compute-bound 26.2 FLOP/B fused outer decode target, 0.161 GFLOP)",
+        "source": "analytic_a100_roofline (compute-bound 26.2 FLOP/B fused outer decode nc=8 target, 0.161 GFLOP)",
+    },
+    "kconv_outer/5x5x1_outer_dec_nc16": {
+        "metric": "tflops",
+        "value": 14.0,
+        "unit": "TF/s",
+        "ms_est": 0.017,
+        "source": "analytic_a100_roofline (MFMA/DMMA fused outer decode nc=16 target)",
+    },
+    "kconv_outer/5x5x1_outer_dec_nc32": {
+        "metric": "tflops",
+        "value": 15.5,
+        "unit": "TF/s",
+        "ms_est": 0.025,
+        "source": "analytic_a100_roofline (MFMA/DMMA fused outer decode nc=32 target)",
     },
     "kconv_outer/4x4x4_outer": {
         "metric": "gb_s",
@@ -201,7 +234,84 @@ A100_REFERENCES: dict[str, dict[str, Any]] = {
         "value": 14.0,
         "unit": "TF/s",
         "ms_est": 0.056,
-        "source": "analytic_a100_roofline (compute-bound 31.3 FLOP/B fused outer decode target, 0.789 GFLOP)",
+        "source": "analytic_a100_roofline (compute-bound 31.3 FLOP/B fused outer decode nc=8 target, 0.789 GFLOP)",
+    },
+    "kconv_outer/4x4x4_outer_dec_nc16": {
+        "metric": "tflops",
+        "value": 15.5,
+        "unit": "TF/s",
+        "ms_est": 0.075,
+        "source": "analytic_a100_roofline (MFMA/DMMA fused outer decode nc=16 target)",
+    },
+    "kconv_outer/4x4x4_outer_dec_nc32": {
+        "metric": "tflops",
+        "value": 16.5,
+        "unit": "TF/s",
+        "ms_est": 0.115,
+        "source": "analytic_a100_roofline (MFMA/DMMA fused outer decode nc=32 target)",
+    },
+    "active_subspace/project_c128_cap128_b32_d16384": {
+        "metric": "tflops",
+        "value": 14.5,
+        "unit": "TF/s",
+        "ms_est": 0.019,
+        "source": "analytic_a100_roofline (cuBLASLt active-prefix subspace projection DMMA target)",
+    },
+    "active_subspace/reconstruct_c128_cap128_b32_d16384": {
+        "metric": "tflops",
+        "value": 15.0,
+        "unit": "TF/s",
+        "ms_est": 0.036,
+        "source": "analytic_a100_roofline (cuBLASLt active-prefix subspace reconstruct DMMA target)",
+    },
+    "active_subspace/ortho_c128_cap128_b32_d16384": {
+        "metric": "tflops",
+        "value": 14.0,
+        "unit": "TF/s",
+        "ms_est": 0.077,
+        "source": "analytic_a100_roofline (2-pass CGS active-prefix orthogonalize DMMA target)",
+    },
+    "lg_project/c128_b16_256x256_ops8": {
+        "metric": "gb_s",
+        "value": 950.0,
+        "unit": "GB/s",
+        "ms_est": 0.070,
+        "source": "analytic_a100_roofline (fused little-group Reynolds projector HBM target, 67.1 MB)",
+    },
+    "lg_project/c128_b32_512x512_ops8": {
+        "metric": "gb_s",
+        "value": 1050.0,
+        "unit": "GB/s",
+        "ms_est": 0.51,
+        "source": "analytic_a100_roofline (fused little-group Reynolds projector HBM target, 536.9 MB)",
+    },
+    "plane_gather/c128_b128_32x30": {
+        "metric": "gb_s",
+        "value": 1050.0,
+        "unit": "GB/s",
+        "ms_est": 0.003,
+        "source": "analytic_a100_roofline (mode-10 route-G plane FFT gather HBM target)",
+    },
+    "plane_gather/c128_b128_45x36": {
+        "metric": "gb_s",
+        "value": 1050.0,
+        "unit": "GB/s",
+        "ms_est": 0.005,
+        "source": "analytic_a100_roofline (mode-10 route-G plane FFT gather HBM target)",
+    },
+    "native2d_calu/solve_lu_c128_q4_n1024_rhs128": {
+        "metric": "tflops",
+        "value": 8.0,
+        "unit": "TF/s/GPU",
+        "ms_est": 0.45,
+        "source": "analytic_a100_roofline (blocked-panel CALU on P=4/16 square mesh)",
+    },
+    "native2d_calu/solve_lu_c128_q4_n2048_rhs256": {
+        "metric": "tflops",
+        "value": 11.0,
+        "unit": "TF/s/GPU",
+        "ms_est": 2.4,
+        "source": "analytic_a100_roofline (blocked-panel CALU on P=4/16 square mesh)",
     },
     "la/batched_eigh_c128_16x312": {
         "metric": "ms",
@@ -268,7 +378,18 @@ A100_REFERENCES: dict[str, dict[str, Any]] = {
     },
 }
 
-ALL_FAMILIES = ("active_gemm", "kdft_m6", "kdft_m7", "kdft_m11", "kconv_outer", "la")
+ALL_FAMILIES = (
+    "active_gemm",
+    "active_subspace",
+    "kdft_m6",
+    "kdft_m7",
+    "kdft_m11",
+    "kconv_outer",
+    "lg_project",
+    "plane_gather",
+    "la",
+    "native2d_calu",
+)
 
 
 @dataclasses.dataclass
@@ -373,9 +494,12 @@ def render_markdown_table(meta: dict[str, Any], records: list[BenchRecord]) -> s
         f"**rocprofv3:** `{meta['rocprof_active']}` | **UTC:** `{meta['timestamp_utc']}`"
     )
     lines.append(
-        f"- **Peak Reference (analytic):** MI250X 1-GCD = `{HARDWARE_PEAKS['MI250X_1GCD']['fp64_tflops']} TF/s` FP64 MFMA / "
-        f"`{HARDWARE_PEAKS['MI250X_1GCD']['hbm_gb_s']:.0f} GB/s` HBM2e; "
-        f"Perlmutter A100 = `{HARDWARE_PEAKS['A100_SXM4_40GB']['fp64_tflops']} TF/s` FP64 DMMA / "
+        f"- **Peak Reference (analytic):** MI250X 1-GCD = "
+        f"`{HARDWARE_PEAKS['MI250X_1GCD']['fp64_mfma_tflops']} TF/s` FP64 MFMA / "
+        f"`{HARDWARE_PEAKS['MI250X_1GCD']['fp64_vec_tflops']} TF/s` FP64 VALU / "
+        f"`{HARDWARE_PEAKS['MI250X_1GCD']['hbm_gb_s']:.1f} GB/s` HBM2e; "
+        f"Perlmutter A100 = `{HARDWARE_PEAKS['A100_SXM4_40GB']['fp64_mfma_tflops']} TF/s` FP64 DMMA / "
+        f"`{HARDWARE_PEAKS['A100_SXM4_40GB']['fp64_vec_tflops']} TF/s` FP64 VALU / "
         f"`{HARDWARE_PEAKS['A100_SXM4_40GB']['hbm_gb_s']:.0f} GB/s` (40G) or "
         f"`{HARDWARE_PEAKS['A100_SXM4_80GB']['hbm_gb_s']:.0f} GB/s` (80G)."
     )
@@ -432,6 +556,15 @@ def planned_dry_run_records(mode: str, families: set[str]) -> list[BenchRecord]:
             BenchRecord("active_gemm/c128_fe_64x156x936x156_half", "active_gemm",
                         "active_gemm Fe Sigma(tau)", "nq=64, M=N=156, K_act~468/936 c128", "device_mfma", "DRY_RUN"),
         ])
+    if "active_subspace" in families:
+        rows.extend([
+            BenchRecord("active_subspace/project_c128_cap128_b32_d16384", "active_subspace",
+                        "active_subspace project c128", "cap=128 act=64 blk=32 D=16384 c128", "active_subspace_mfma", "DRY_RUN"),
+            BenchRecord("active_subspace/reconstruct_c128_cap128_b32_d16384", "active_subspace",
+                        "active_subspace reconstruct c128", "cap=128 act=64 cols=32 D=16384 c128", "active_subspace_mfma", "DRY_RUN"),
+            BenchRecord("active_subspace/ortho_c128_cap128_b32_d16384", "active_subspace",
+                        "active_subspace ortho c128", "cap=128 act=64 blk=32 D=16384 c128", "active_subspace_mfma", "DRY_RUN"),
+        ])
     if "kdft_m6" in families:
         rows.extend([
             BenchRecord("kdft_m6/4x4x4_ns2_g8_c78_p40", "kdft_m6",
@@ -462,11 +595,33 @@ def planned_dry_run_records(mode: str, families: set[str]) -> list[BenchRecord]:
             BenchRecord("kconv_outer/5x5x1_outer", "kconv_outer",
                         "BSE kconv_outer (5×5×1)", "5×5×1 na=nb=2 mx=my=96 K=8", "kdft_outer", "DRY_RUN"),
             BenchRecord("kconv_outer/5x5x1_outer_dec", "kconv_outer",
-                        "BSE kconv_outer_dec (5×5×1)", "5×5×1 na=nb=2 mx=my=96 K=8 nc=8", "kdft_outer_dec", "DRY_RUN"),
+                        "BSE kconv_outer_dec (5×5×1 nc=8)", "5×5×1 na=nb=2 mx=my=96 K=8 nc=8", "kdft_outer_dec/valu", "DRY_RUN"),
+            BenchRecord("kconv_outer/5x5x1_outer_dec_nc16", "kconv_outer",
+                        "BSE kconv_outer_dec (5×5×1 nc=16 MFMA)", "5×5×1 na=nb=2 mx=my=96 K=8 nc=16", "kdft_outer_dec/mfma", "DRY_RUN"),
+            BenchRecord("kconv_outer/5x5x1_outer_dec_nc32", "kconv_outer",
+                        "BSE kconv_outer_dec (5×5×1 nc=32 MFMA)", "5×5×1 na=nb=2 mx=my=96 K=8 nc=32", "kdft_outer_dec/mfma", "DRY_RUN"),
             BenchRecord("kconv_outer/4x4x4_outer", "kconv_outer",
                         "BSE kconv_outer (4×4×4)", "4×4×4 na=nb=2 mx=my=128 K=8", "kdft_outer", "DRY_RUN"),
             BenchRecord("kconv_outer/4x4x4_outer_dec", "kconv_outer",
-                        "BSE kconv_outer_dec (4×4×4)", "4×4×4 na=nb=2 mx=my=128 K=8 nc=8", "kdft_outer_dec", "DRY_RUN"),
+                        "BSE kconv_outer_dec (4×4×4 nc=8)", "4×4×4 na=nb=2 mx=my=128 K=8 nc=8", "kdft_outer_dec/valu", "DRY_RUN"),
+            BenchRecord("kconv_outer/4x4x4_outer_dec_nc16", "kconv_outer",
+                        "BSE kconv_outer_dec (4×4×4 nc=16 MFMA)", "4×4×4 na=nb=2 mx=my=128 K=8 nc=16", "kdft_outer_dec/mfma", "DRY_RUN"),
+            BenchRecord("kconv_outer/4x4x4_outer_dec_nc32", "kconv_outer",
+                        "BSE kconv_outer_dec (4×4×4 nc=32 MFMA)", "4×4×4 na=nb=2 mx=my=128 K=8 nc=32", "kdft_outer_dec/mfma", "DRY_RUN"),
+        ])
+    if "lg_project" in families:
+        rows.extend([
+            BenchRecord("lg_project/c128_b16_256x256_ops8", "lg_project",
+                        "lg_project c128 (16×256²)", "B=16 ml=nl=256 n_ops=8 c128", "lorrax_lg_project", "DRY_RUN"),
+            BenchRecord("lg_project/c128_b32_512x512_ops8", "lg_project",
+                        "lg_project c128 (32×512²)", "B=32 ml=nl=512 n_ops=8 c128", "lorrax_lg_project", "DRY_RUN"),
+        ])
+    if "plane_gather" in families:
+        rows.extend([
+            BenchRecord("plane_gather/c128_b128_32x30", "plane_gather",
+                        "plane_gather c128 (32×30)", "B=128 plane=32×30 c128", "kdft_plane_gather", "DRY_RUN"),
+            BenchRecord("plane_gather/c128_b128_45x36", "plane_gather",
+                        "plane_gather c128 (45×36)", "B=128 plane=45×36 c128", "kdft_plane_gather", "DRY_RUN"),
         ])
     if "la" in families:
         rows.extend([
@@ -492,6 +647,23 @@ def planned_dry_run_records(mode: str, families: set[str]) -> list[BenchRecord]:
                 BenchRecord("la/dist_eigh_f64_4096", "la",
                             "ELPA dist eigh f64 n=4096", f"4096×4096 f64 (P={p_est})", "elpa_1stage", "DRY_RUN"),
             ])
+    if "native2d_calu" in families:
+        if p_est >= 4:
+            rows.extend([
+                BenchRecord("native2d_calu/solve_lu_c128_q4_n1024_rhs128", "native2d_calu",
+                            "native2d CALU solve (n=1024)", f"q=4 1024×1024 rhs=128 c128 (P={p_est})", "native2d_calu", "DRY_RUN"),
+                BenchRecord("native2d_calu/solve_lu_c128_q4_n2048_rhs256", "native2d_calu",
+                            "native2d CALU solve (n=2048)", f"q=4 2048×2048 rhs=256 c128 (P={p_est})", "native2d_calu", "DRY_RUN"),
+            ])
+        else:
+            rows.extend([
+                BenchRecord("native2d_calu/solve_lu_c128_q4_n1024_rhs128", "native2d_calu",
+                            "native2d CALU solve (n=1024)", f"q=4 1024×1024 rhs=128 c128 (P={p_est})", "native2d_calu",
+                            "DRY_RUN (P<4 skip; use --mode p4/p16)"),
+                BenchRecord("native2d_calu/solve_lu_c128_q4_n2048_rhs256", "native2d_calu",
+                            "native2d CALU solve (n=2048)", f"q=4 2048×2048 rhs=256 c128 (P={p_est})", "native2d_calu",
+                            "DRY_RUN (P<4 skip; use --mode p4/p16)"),
+            ])
     return rows
 
 
@@ -512,22 +684,6 @@ def _ensure_repo_pythonpath() -> None:
                 s = str(svc_src)
                 if s not in sys.path:
                     sys.path.insert(0, s)
-
-
-@contextlib.contextmanager
-def _temp_env(name: str, value: str | None):
-    old = os.environ.get(name)
-    if value is None:
-        os.environ.pop(name, None)
-    else:
-        os.environ[name] = value
-    try:
-        yield
-    finally:
-        if old is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = old
 
 
 def _rel_err(a, b) -> float:
@@ -623,7 +779,7 @@ def bench_active_gemm(mesh, platform: str, *, warmup: int, reps: int, rounds: in
     dev = jax.local_devices()[0]
     rng = np.random.default_rng(4001)
     peaks = _peak_profile(platform)
-    peak_tf = float(peaks["fp64_tflops"])
+    peak_tf = float(peaks["fp64_mfma_tflops"])
 
     cases = [
         ("active_gemm/f64_2048x2048x512_full", "active_gemm f64 2048²×512 (full)",
@@ -686,7 +842,7 @@ def bench_active_gemm(mesh, platform: str, *, warmup: int, reps: int, rounds: in
                 speedup_vs_xla=t_xla / t_dev if t_dev > 0 else None,
                 achieved_tflops=tflops,
                 analytic_peak_pct=pct,
-                peak_kind="FP64",
+                peak_kind="FP64-MFMA",
                 rel_err=err,
                 extra={"flops": total_flops, "mean_k_active": mean_k_act},
             ))
@@ -697,6 +853,166 @@ def bench_active_gemm(mesh, platform: str, *, warmup: int, reps: int, rounds: in
             ))
         finally:
             del A, B, W, BD
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Benchmark Family 1b: active_subspace (CDNA2 MFMA subspace GEMMs vs XLA)
+# ---------------------------------------------------------------------------
+
+
+def bench_active_subspace(mesh, platform: str, *, warmup: int, reps: int, rounds: int) -> list[BenchRecord]:
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from distrib_la.active_subspace import plan_local_subspace
+    from distrib_la.subspace import XlaSubspacePlan
+
+    dev = jax.local_devices()[0]
+    rng = np.random.default_rng(4003)
+    peaks = _peak_profile(platform)
+    peak_mfma = float(peaks["fp64_mfma_tflops"])
+
+    cap, b, act, dim = 128, 32, 64, 16384
+    rnd = lambda *s: (rng.standard_normal(s) + 1j * rng.standard_normal(s)).astype(np.complex128)
+    v_np = rnd(cap, dim)
+    v_np /= np.maximum(np.linalg.norm(v_np, axis=1, keepdims=True), 1e-12)
+    hv_np = rnd(cap, dim)
+    p_np = rnd(b, dim)
+    c_np = rnd(cap, b)
+    h0_np = np.zeros((cap, cap), dtype=np.complex128)
+    tmpl_np = np.zeros((b, dim), dtype=np.complex128)
+
+    V = jax.device_put(jnp.asarray(v_np), dev)
+    HV = jax.device_put(jnp.asarray(hv_np), dev)
+    P_blk = jax.device_put(jnp.asarray(p_np), dev)
+    C = jax.device_put(jnp.asarray(c_np), dev)
+    H0 = jax.device_put(jnp.asarray(h0_np), dev)
+    TMPL = jax.device_put(jnp.asarray(tmpl_np), dev)
+
+    records: list[BenchRecord] = []
+    try:
+        nat = plan_local_subspace(capacity=cap, n_eig=b, max_block_size=b)
+        xla = XlaSubspacePlan(capacity=cap, n_eig=b)
+        route = f"active_subspace/{nat.handlers}"
+
+        # 1. project: active (act x b) Gram block of V^H @ HV
+        try:
+            f_n = jax.jit(lambda v, hv, h: nat.project(v, hv, act, h, act - b, b))
+            f_x = jax.jit(lambda v, hv, h: xla.project(v, hv, act, h, act - b, b))
+            tn = _timed_ms(f_n, (V, HV, H0), warmup=warmup, reps=reps, rounds=rounds)
+            tx = _timed_ms(f_x, (V, HV, H0), warmup=warmup, reps=reps, rounds=rounds)
+            err = _rel_err(f_n(V, HV, H0), f_x(V, HV, H0))
+            flops = 8.0 * act * b * dim
+            tf = (flops / 1e12) / (tn / 1e3)
+            records.append(BenchRecord(
+                key="active_subspace/project_c128_cap128_b32_d16384",
+                family="active_subspace",
+                label="active_subspace project c128",
+                shape_desc=f"cap={cap} act={act} blk={b} D={dim} c128",
+                route=route,
+                status="OK" if err <= 1e-11 else "WARN_ERR",
+                native_ms=tn,
+                xla_ms=tx,
+                speedup_vs_xla=tx / tn if tn > 0 else None,
+                achieved_tflops=tf,
+                analytic_peak_pct=100.0 * tf / peak_mfma,
+                peak_kind="FP64-MFMA",
+                rel_err=err,
+                extra={"flops": flops},
+            ))
+        except Exception as exc:  # noqa: BLE001
+            records.append(BenchRecord(
+                key="active_subspace/project_c128_cap128_b32_d16384",
+                family="active_subspace",
+                label="active_subspace project c128",
+                shape_desc=f"cap={cap} act={act} blk={b} D={dim} c128",
+                route=route,
+                status=f"ERROR: {type(exc).__name__}: {str(exc)[:80]}",
+            ))
+
+        # 2. reconstruct: X = C^T V, HX = C^T HV over active prefix
+        try:
+            f_n = jax.jit(lambda v, hv, c, t: nat.reconstruct(v, hv, c, act, t, columns=b, compute_image=True))
+            f_x = jax.jit(lambda v, hv, c, t: xla.reconstruct(v, hv, c, act, t, columns=b, compute_image=True))
+            tn = _timed_ms(f_n, (V, HV, C, TMPL), warmup=warmup, reps=reps, rounds=rounds)
+            tx = _timed_ms(f_x, (V, HV, C, TMPL), warmup=warmup, reps=reps, rounds=rounds)
+            on = f_n(V, HV, C, TMPL)
+            ox = f_x(V, HV, C, TMPL)
+            err = max(_rel_err(on[0], ox[0]), _rel_err(on[1], ox[1]))
+            flops = 2.0 * 8.0 * act * b * dim
+            tf = (flops / 1e12) / (tn / 1e3)
+            records.append(BenchRecord(
+                key="active_subspace/reconstruct_c128_cap128_b32_d16384",
+                family="active_subspace",
+                label="active_subspace reconstruct c128",
+                shape_desc=f"cap={cap} act={act} cols={b} D={dim} c128",
+                route=route,
+                status="OK" if err <= 1e-11 else "WARN_ERR",
+                native_ms=tn,
+                xla_ms=tx,
+                speedup_vs_xla=tx / tn if tn > 0 else None,
+                achieved_tflops=tf,
+                analytic_peak_pct=100.0 * tf / peak_mfma,
+                peak_kind="FP64-MFMA",
+                rel_err=err,
+                extra={"flops": flops},
+            ))
+        except Exception as exc:  # noqa: BLE001
+            records.append(BenchRecord(
+                key="active_subspace/reconstruct_c128_cap128_b32_d16384",
+                family="active_subspace",
+                label="active_subspace reconstruct c128",
+                shape_desc=f"cap={cap} act={act} cols={b} D={dim} c128",
+                route=route,
+                status=f"ERROR: {type(exc).__name__}: {str(exc)[:80]}",
+            ))
+
+        # 3. orthogonalize: 2-pass CGS (2 * (V^H P + P -= V G))
+        try:
+            f_n = jax.jit(lambda v, p: nat.orthogonalize(v, p, act))
+            f_x = jax.jit(lambda v, p: xla.orthogonalize(v, p, act))
+            tn = _timed_ms(f_n, (V, P_blk), warmup=warmup, reps=reps, rounds=rounds)
+            tx = _timed_ms(f_x, (V, P_blk), warmup=warmup, reps=reps, rounds=rounds)
+            err = _rel_err(f_n(V, P_blk), f_x(V, P_blk))
+            flops = 4.0 * 8.0 * act * b * dim
+            tf = (flops / 1e12) / (tn / 1e3)
+            records.append(BenchRecord(
+                key="active_subspace/ortho_c128_cap128_b32_d16384",
+                family="active_subspace",
+                label="active_subspace ortho c128",
+                shape_desc=f"cap={cap} act={act} blk={b} D={dim} c128",
+                route=route,
+                status="OK" if err <= 1e-11 else "WARN_ERR",
+                native_ms=tn,
+                xla_ms=tx,
+                speedup_vs_xla=tx / tn if tn > 0 else None,
+                achieved_tflops=tf,
+                analytic_peak_pct=100.0 * tf / peak_mfma,
+                peak_kind="FP64-MFMA",
+                rel_err=err,
+                extra={"flops": flops},
+            ))
+        except Exception as exc:  # noqa: BLE001
+            records.append(BenchRecord(
+                key="active_subspace/ortho_c128_cap128_b32_d16384",
+                family="active_subspace",
+                label="active_subspace ortho c128",
+                shape_desc=f"cap={cap} act={act} blk={b} D={dim} c128",
+                route=route,
+                status=f"ERROR: {type(exc).__name__}: {str(exc)[:80]}",
+            ))
+    except Exception as exc:  # noqa: BLE001
+        records.append(BenchRecord(
+            key="active_subspace/project_c128_cap128_b32_d16384",
+            family="active_subspace",
+            label="active_subspace (plan)",
+            shape_desc=f"cap={cap} act={act} blk={b} D={dim} c128",
+            route="active_subspace",
+            status=f"ERROR: {type(exc).__name__}: {str(exc)[:80]}",
+        ))
+    finally:
+        del V, HV, P_blk, C, H0, TMPL
     return records
 
 
@@ -853,6 +1169,20 @@ def bench_kdft_mode7(mesh, platform: str, *, warmup: int, reps: int, rounds: int
             out_xla = jax.block_until_ready(f_xla(*call_args))
             err = _rel_err(out_nat.addressable_shards[0].data, out_xla.addressable_shards[0].data)
             gb_s = compulsory_gb / (t_nat / 1e3)
+            # Multi-pass scratch traffic: single/wparent are 1-pass fused (0 extra scratch);
+            # col/split stream intermediate scratch between passes (1 write + 1 read per pass).
+            if fused_w or arm == "single":
+                scratch_traffic_gb = 0.0
+            elif scratch_b > 0:
+                pass_mult = 4.0 if arm == "split" else 2.0
+                scratch_traffic_gb = pass_mult * float(scratch_b) / 1e9
+            else:
+                scratch_traffic_gb = (
+                    (4.0 if arm == "split" else 2.0) * nk * (ns * m_loc) ** 2 * 16.0 / 1e9
+                    if arm in ("col", "split") else 0.0
+                )
+            algorithmic_pass_gb = compulsory_gb + scratch_traffic_gb
+            alg_gb_s = algorithmic_pass_gb / (t_nat / 1e3)
             records.append(BenchRecord(
                 key=key,
                 family="kdft_m7",
@@ -871,7 +1201,11 @@ def bench_kdft_mode7(mesh, platform: str, *, warmup: int, reps: int, rounds: int
                     "arm": arm,
                     "scratch_bytes": int(scratch_b),
                     "has_fused_w_parent": bool(F.has_fused_w_parent(mesh, kg, ns)) if fused_w else None,
+                    "compulsory_gb": compulsory_gb,
                     "compulsory_gb_per_rank": compulsory_gb,
+                    "algorithmic_pass_gb": algorithmic_pass_gb,
+                    "algorithmic_pass_gb_s": alg_gb_s,
+                    "algorithmic_peak_pct": 100.0 * alg_gb_s / peak_bw,
                 },
             ))
         except Exception as exc:  # noqa: BLE001
@@ -969,6 +1303,23 @@ def bench_kdft_mode11(mesh, platform: str, *, warmup: int, reps: int, rounds: in
                 ) * 16.0 / 1e9
 
             gb_s = compulsory_gb / (t_nat / 1e3)
+            # Multi-pass scratch traffic for Mode 11: small grids (e.g. 4^3) run fused 1-pass;
+            # large grids (e.g. 12^3) stage intermediate (nk, m_loc, m_loc) scratch across passes.
+            m11_scratch_fn = getattr(F, "kdft_kbox_m11_scratch_bytes", None)
+            m11_scratch_b = 0
+            if callable(m11_scratch_fn) and platform == "ROCM":
+                try:
+                    m11_scratch_b = int(m11_scratch_fn(kg, ns, m_loc * m_loc))
+                except Exception:  # noqa: BLE001
+                    m11_scratch_b = 0
+            if m11_scratch_b > 0:
+                m11_scratch_traffic_gb = 2.0 * float(m11_scratch_b) / 1e9
+            elif nk > 512:
+                m11_scratch_traffic_gb = 2.0 * nk * (m_loc * m_loc) * 16.0 / 1e9
+            else:
+                m11_scratch_traffic_gb = 0.0
+            algorithmic_pass_gb = compulsory_gb + m11_scratch_traffic_gb
+            alg_gb_s = algorithmic_pass_gb / (t_nat / 1e3)
             records.append(BenchRecord(
                 key=key,
                 family="kdft_m11",
@@ -983,7 +1334,15 @@ def bench_kdft_mode11(mesh, platform: str, *, warmup: int, reps: int, rounds: in
                 analytic_peak_pct=100.0 * gb_s / peak_bw,
                 peak_kind="HBM",
                 rel_err=err,
-                extra={"q_store": bool(getattr(fn_nat, "q_store", False)), "compulsory_gb_per_rank": compulsory_gb},
+                extra={
+                    "q_store": bool(getattr(fn_nat, "q_store", False)),
+                    "scratch_bytes": int(m11_scratch_b),
+                    "compulsory_gb": compulsory_gb,
+                    "compulsory_gb_per_rank": compulsory_gb,
+                    "algorithmic_pass_gb": algorithmic_pass_gb,
+                    "algorithmic_pass_gb_s": alg_gb_s,
+                    "algorithmic_peak_pct": 100.0 * alg_gb_s / peak_bw,
+                },
             ))
         except Exception as exc:  # noqa: BLE001
             records.append(BenchRecord(
@@ -1009,35 +1368,29 @@ def bench_kconv_outer(mesh, platform: str, *, warmup: int, reps: int, rounds: in
     rng = np.random.default_rng(4015)
     peaks = _peak_profile(platform)
     peak_bw = float(peaks["hbm_gb_s"])
-    peak_tf = float(peaks["fp64_tflops"])
+    peak_mfma = float(peaks["fp64_mfma_tflops"])
+    peak_vec = float(peaks["fp64_vec_tflops"])
     cases = [
-        ("5x5x1", (5, 5, 1), 2, 96, 2, 96, 8, 8),
-        ("4x4x4", (4, 4, 4), 2, 128, 2, 128, 8, 8),
+        ("5x5x1", (5, 5, 1), 2, 96, 2, 96, 8, (8, 16, 32)),
+        ("4x4x4", (4, 4, 4), 2, 128, 2, 128, 8, (8, 16, 32)),
     ]
     records: list[BenchRecord] = []
-    for tag, kg, na, mx, nb, my, k_dim, nc in cases:
+    for tag, kg, na, mx, nb, my, k_dim, nc_list in cases:
         nk = math.prod(kg)
         rnd = lambda *s: (rng.standard_normal(s) + 1j * rng.standard_normal(s)).astype(np.complex128)
         L = jax.device_put(rnd(nk, na, mx, k_dim), dev)
         R = jax.device_put(rnd(nk, k_dim, nb, my), dev)
         V = jax.device_put(rnd(mx, my, nk), dev)
-        Pc = jax.device_put(rnd(nk, nc, na, mx), dev)
         desc_u = f"{tag} na={na} nb={nb} mx={mx} my={my} K={k_dim}"
-        desc_a = f"{desc_u} nc={nc}"
-        # Compulsory HBM bytes: L+R+V read + U (nk, na, mx, nb, my) or A (nk, nc, nb, my) write
+        # Compulsory HBM bytes: L+R+V read + U (nk, na, mx, nb, my) write
         gb_u = (L.size + R.size + V.size + nk * na * mx * nb * my) * 16.0 / 1e9
-        gb_a = (L.size + R.size + V.size + Pc.size + nk * nc * nb * my) * 16.0 / 1e9
-        # Compulsory FLOPs for fused outer_dec: outer L@R^H + decode Pc@U + 2x 3D FFT over k
         outer_elems = nk * na * mx * nb * my
-        flops_dec = (
-            8.0 * outer_elems * (k_dim + nc)
-            + 10.0 * math.log2(max(nk, 2)) * outer_elems
-        )
 
         try:
-            with _temp_env("LORRAX_KDFT_OUTER", "all"):
-                f_u_nat = F.make_local_kconv_klead_outer(mesh, kg, norm="ortho")
-                p_nat, a_nat = F.make_local_kconv_klead_outer_decode(mesh, kg, norm="ortho")
+            # Default LORRAX_KDFT_OUTER="measured" routes both outer and outer_dec
+            # natively with zero post-init environment mutation (respecting GATE env-frozen).
+            f_u_nat = F.make_local_kconv_klead_outer(mesh, kg, norm="ortho")
+            p_nat, a_nat = F.make_local_kconv_klead_outer_decode(mesh, kg, norm="ortho")
             with F.xla_reference():
                 f_u_xla = F.make_local_kconv_klead_outer(mesh, kg, norm="ortho")
                 p_xla, a_xla = F.make_local_kconv_klead_outer_decode(mesh, kg, norm="ortho")
@@ -1066,32 +1419,54 @@ def bench_kconv_outer(mesh, platform: str, *, warmup: int, reps: int, rounds: in
 
             ja_n = jax.jit(lambda l, r, v, pc: a_nat(l, r, v, p_nat(pc), conj_r=True))
             ja_x = jax.jit(lambda l, r, v, pc: a_xla(l, r, v, p_xla(pc), conj_r=True))
-            ta_n = _timed_ms(ja_n, (L, R, V, Pc), warmup=warmup, reps=reps, rounds=rounds)
-            ta_x = _timed_ms(ja_x, (L, R, V, Pc), warmup=warmup, reps=reps, rounds=rounds)
-            err_a = _rel_err(ja_n(L, R, V, Pc), ja_x(L, R, V, Pc))
-            bwa = gb_a / (ta_n / 1e3)
-            tfa = (flops_dec / 1e12) / (ta_n / 1e3)
-            records.append(BenchRecord(
-                key=f"kconv_outer/{tag}_outer_dec",
-                family="kconv_outer",
-                label=f"BSE kconv_outer_dec ({tag})",
-                shape_desc=desc_a,
-                route="kdft_outer_dec" if platform == "ROCM" else "mathdx_outer_dec",
-                status="OK" if err_a <= 1e-12 else "WARN_ERR",
-                native_ms=ta_n,
-                xla_ms=ta_x,
-                speedup_vs_xla=ta_x / ta_n if ta_n > 0 else None,
-                achieved_tflops=tfa,
-                achieved_gb_s=bwa,
-                analytic_peak_pct=100.0 * tfa / peak_tf,
-                peak_kind="FP64",
-                rel_err=err_a,
-                extra={
-                    "compulsory_gb": gb_a,
-                    "compulsory_gflops": flops_dec / 1e9,
-                    "arith_intensity_flop_per_b": flops_dec / (gb_a * 1e9),
-                },
-            ))
+            for nc in nc_list:
+                Pc = jax.device_put(rnd(nk, nc, na, mx), dev)
+                try:
+                    desc_a = f"{desc_u} nc={nc}"
+                    gb_a = (L.size + R.size + V.size + Pc.size + nk * nc * nb * my) * 16.0 / 1e9
+                    flops_dec = (
+                        8.0 * outer_elems * (k_dim + nc)
+                        + 10.0 * math.log2(max(nk, 2)) * outer_elems
+                    )
+                    ta_n = _timed_ms(ja_n, (L, R, V, Pc), warmup=warmup, reps=reps, rounds=rounds)
+                    ta_x = _timed_ms(ja_x, (L, R, V, Pc), warmup=warmup, reps=reps, rounds=rounds)
+                    err_a = _rel_err(ja_n(L, R, V, Pc), ja_x(L, R, V, Pc))
+                    bwa = gb_a / (ta_n / 1e3)
+                    tfa = (flops_dec / 1e12) / (ta_n / 1e3)
+                    use_mfma = (nc >= 8) or (platform != "ROCM")
+                    denom_tf = peak_mfma if use_mfma else peak_vec
+                    peak_kind = "FP64-MFMA" if use_mfma else "FP64-VALU"
+                    key_suffix = "" if nc == 8 else f"_nc{nc}"
+                    lbl_suffix = f"nc={nc} MFMA" if use_mfma else f"nc={nc}"
+                    route_dec = (
+                        f"kdft_outer_dec/{'mfma' if nc >= 8 else 'valu'}"
+                        if platform == "ROCM"
+                        else "mathdx_outer_dec"
+                    )
+                    records.append(BenchRecord(
+                        key=f"kconv_outer/{tag}_outer_dec{key_suffix}",
+                        family="kconv_outer",
+                        label=f"BSE kconv_outer_dec ({tag} {lbl_suffix})",
+                        shape_desc=desc_a,
+                        route=route_dec,
+                        status="OK" if err_a <= 1e-12 else "WARN_ERR",
+                        native_ms=ta_n,
+                        xla_ms=ta_x,
+                        speedup_vs_xla=ta_x / ta_n if ta_n > 0 else None,
+                        achieved_tflops=tfa,
+                        achieved_gb_s=bwa,
+                        analytic_peak_pct=100.0 * tfa / denom_tf,
+                        peak_kind=peak_kind,
+                        rel_err=err_a,
+                        extra={
+                            "nc": int(nc),
+                            "compulsory_gb": gb_a,
+                            "compulsory_gflops": flops_dec / 1e9,
+                            "arith_intensity_flop_per_b": flops_dec / (gb_a * 1e9),
+                        },
+                    ))
+                finally:
+                    del Pc
         except Exception as exc:  # noqa: BLE001
             records.append(BenchRecord(
                 key=f"kconv_outer/{tag}_outer", family="kconv_outer",
@@ -1099,7 +1474,171 @@ def bench_kconv_outer(mesh, platform: str, *, warmup: int, reps: int, rounds: in
                 route="kdft_outer", status=f"ERROR: {type(exc).__name__}: {str(exc)[:80]}",
             ))
         finally:
-            del L, R, V, Pc
+            del L, R, V
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Benchmark Family 5b: lg_project (native little-group Reynolds projector)
+# ---------------------------------------------------------------------------
+
+
+def bench_lg_project(mesh, platform: str, *, warmup: int, reps: int, rounds: int) -> list[BenchRecord]:
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from ffi import lg_project as lgp
+
+    dev = jax.local_devices()[0]
+    rng = np.random.default_rng(4017)
+    peak_bw = float(_peak_profile(platform)["hbm_gb_s"])
+    cases = [
+        ("lg_project/c128_b16_256x256_ops8", "lg_project c128 (16×256²)", 16, 256, 8),
+        ("lg_project/c128_b32_512x512_ops8", "lg_project c128 (32×512²)", 32, 512, 8),
+    ]
+    records: list[BenchRecord] = []
+    for key, label, b_cnt, side, n_ops in cases:
+        shape_desc = f"B={b_cnt} ml=nl={side} n_ops={n_ops} c128"
+        rnd = lambda *s: (rng.standard_normal(s) + 1j * rng.standard_normal(s)).astype(np.complex128)
+        plus_np = rnd(b_cnt, side, side)
+        partner_np = rnd(b_cnt, side, side)
+        local_x_np = np.stack([rng.permutation(side) for _ in range(n_ops)], axis=0).astype(np.int32)
+        local_y_np = np.stack([rng.permutation(side) for _ in range(n_ops)], axis=0).astype(np.int32)
+        wraps_np = rng.integers(-1, 2, size=(n_ops, side, 3), dtype=np.int32)
+        op_offsets_np = (np.arange(b_cnt + 1, dtype=np.int32) * n_ops)
+        op_ids_np = np.tile(np.arange(n_ops, dtype=np.int32), b_cnt)
+        op_anti_np = rng.integers(0, 2, size=(b_cnt * n_ops,), dtype=np.int32)
+        # Exercise modes 0 (complex phase), 1 (parity sign), 2 (real), 4 (TRS avg)
+        parent_mode_np = np.asarray([0, 1, 2, 4] * (b_cnt // 4), dtype=np.int32)
+        parent_scale_np = np.full((b_cnt,), 1.0 / n_ops, dtype=np.float64)
+        q_frac_np = rng.uniform(-0.5, 0.5, size=(b_cnt, 3)).astype(np.float64)
+        q2_int_np = rng.integers(0, 2, size=(b_cnt, 3), dtype=np.int32)
+
+        plus = jax.device_put(jnp.asarray(plus_np), dev)
+        partner = jax.device_put(jnp.asarray(partner_np), dev)
+        x_idx = jax.device_put(jnp.asarray(0, dtype=jnp.int32), dev)
+        y_idx = jax.device_put(jnp.asarray(0, dtype=jnp.int32), dev)
+        local_x = jax.device_put(jnp.asarray(local_x_np), dev)
+        local_y = jax.device_put(jnp.asarray(local_y_np), dev)
+        wraps = jax.device_put(jnp.asarray(wraps_np), dev)
+        op_offsets = jax.device_put(jnp.asarray(op_offsets_np), dev)
+        op_ids = jax.device_put(jnp.asarray(op_ids_np), dev)
+        op_anti = jax.device_put(jnp.asarray(op_anti_np), dev)
+        parent_mode = jax.device_put(jnp.asarray(parent_mode_np), dev)
+        parent_scale = jax.device_put(jnp.asarray(parent_scale_np), dev)
+        q_frac = jax.device_put(jnp.asarray(q_frac_np), dev)
+        q2_int = jax.device_put(jnp.asarray(q2_int_np), dev)
+        # Compulsory HBM traffic: read plus + partner + write w_out + wt_out (4 tensors * 16 B)
+        compulsory_gb = 4.0 * b_cnt * side * side * 16.0 / 1e9
+
+        try:
+            lgp.require_lg_project(mesh)
+            f_nat = jax.jit(
+                lambda pl, pa, xi, yi, lx, ly, wr, oo, oi, oa, pm, ps, qf, q2: lgp.lg_project_local(
+                    pl, pa, xi, yi, lx, ly, wr, oo, oi, oa, pm, ps, qf, q2,
+                    partner_transposed=False,
+                )
+            )
+            args_nat = (
+                plus, partner, x_idx, y_idx, local_x, local_y, wraps,
+                op_offsets, op_ids, op_anti, parent_mode, parent_scale,
+                q_frac, q2_int,
+            )
+            t_nat = _timed_ms(f_nat, args_nat, warmup=warmup, reps=reps, rounds=rounds)
+            w_out, wt_out = jax.block_until_ready(f_nat(*args_nat))
+            finite_ok = bool(np.isfinite(np.asarray(w_out)).all() and np.isfinite(np.asarray(wt_out)).all())
+            gb_s = compulsory_gb / (t_nat / 1e3)
+            records.append(BenchRecord(
+                key=key,
+                family="lg_project",
+                label=label,
+                shape_desc=shape_desc,
+                route="lorrax_lg_project",
+                status="OK" if finite_ok else "WARN_NAN",
+                native_ms=t_nat,
+                achieved_gb_s=gb_s,
+                analytic_peak_pct=100.0 * gb_s / peak_bw,
+                peak_kind="HBM",
+                extra={"compulsory_gb": compulsory_gb, "n_ops": n_ops},
+            ))
+        except Exception as exc:  # noqa: BLE001
+            records.append(BenchRecord(
+                key=key, family="lg_project", label=label, shape_desc=shape_desc,
+                route="lorrax_lg_project", status=f"ERROR: {type(exc).__name__}: {str(exc)[:80]}",
+            ))
+        finally:
+            del plus, partner, local_x, local_y, wraps, op_offsets, op_ids, op_anti
+            del parent_mode, parent_scale, q_frac, q2_int
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Benchmark Family 5c: plane_gather (route-G 2D plane FFT gather vs XLA)
+# ---------------------------------------------------------------------------
+
+
+def bench_plane_gather(mesh, platform: str, *, warmup: int, reps: int, rounds: int) -> list[BenchRecord]:
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from ffi import fft as F
+
+    dev = jax.local_devices()[0]
+    rng = np.random.default_rng(4019)
+    peak_bw = float(_peak_profile(platform)["hbm_gb_s"])
+    cases = [
+        ("plane_gather/c128_b128_32x30", "plane_gather c128 (32×30)", 128, (32, 30)),
+        ("plane_gather/c128_b128_45x36", "plane_gather c128 (45×36)", 128, (45, 36)),
+    ]
+    records: list[BenchRecord] = []
+    for key, label, batch, (nb, nc) in cases:
+        n_cells = nb * nc
+        # ~60% occupied cylinder cells (representative of spherical PW cutoff)
+        occ = rng.random(n_cells) < 0.6
+        if not occ.any():
+            occ[0] = True
+        n_col = int(occ.sum())
+        pfc = np.full(n_cells, n_col, dtype=np.int64)
+        pfc[occ] = np.arange(n_col, dtype=np.int64)
+        f_host = (rng.standard_normal((batch, n_col)) + 1j * rng.standard_normal((batch, n_col))).astype(np.complex128)
+        F_in = jax.device_put(jnp.asarray(f_host), dev)
+        shape_desc = f"B={batch} plane={nb}×{nc} n_col={n_col} c128"
+        compulsory_gb = batch * (n_col + n_cells) * 16.0 / 1e9
+        route = "kdft_plane_gather" if platform == "ROCM" else "mathdx_plane_gather"
+        try:
+            fn_nat = F.make_plane_fft_gather(mesh, pfc, n_col, (nb, nc))
+            route = str(getattr(fn_nat, "route", route))
+            with F.xla_reference():
+                fn_xla = F.make_plane_fft_gather(mesh, pfc, n_col, (nb, nc))
+            j_nat = jax.jit(fn_nat)
+            j_xla = jax.jit(fn_xla)
+            t_nat = _timed_ms(j_nat, (F_in,), warmup=warmup, reps=reps, rounds=rounds)
+            t_xla = _timed_ms(j_xla, (F_in,), warmup=warmup, reps=reps, rounds=rounds)
+            err = _rel_err(j_nat(F_in), j_xla(F_in))
+            gb_s = compulsory_gb / (t_nat / 1e3)
+            records.append(BenchRecord(
+                key=key,
+                family="plane_gather",
+                label=label,
+                shape_desc=shape_desc,
+                route=route,
+                status="OK" if err <= 1e-12 else "WARN_ERR",
+                native_ms=t_nat,
+                xla_ms=t_xla,
+                speedup_vs_xla=t_xla / t_nat if t_nat > 0 else None,
+                achieved_gb_s=gb_s,
+                analytic_peak_pct=100.0 * gb_s / peak_bw,
+                peak_kind="HBM",
+                rel_err=err,
+                extra={"compulsory_gb": compulsory_gb, "n_col": n_col},
+            ))
+        except Exception as exc:  # noqa: BLE001
+            records.append(BenchRecord(
+                key=key, family="plane_gather", label=label, shape_desc=shape_desc,
+                route=route, status=f"ERROR: {type(exc).__name__}: {str(exc)[:80]}",
+            ))
+        finally:
+            del F_in
     return records
 
 
@@ -1122,7 +1661,9 @@ def bench_linear_algebra(mesh, platform: str, mode: str, *, warmup: int, reps: i
     ndev = px * py
     collective = ndev > 1
     rng = np.random.default_rng(4020)
-    peak_tf = float(_peak_profile(platform)["fp64_tflops"])
+    peaks = _peak_profile(platform)
+    peak_mfma = float(peaks["fp64_mfma_tflops"])
+    peak_vec = float(peaks["fp64_vec_tflops"])
     records: list[BenchRecord] = []
 
     # 6a. rocSOLVER / local batched eigh vs jnp.linalg.eigh
@@ -1163,8 +1704,8 @@ def bench_linear_algebra(mesh, platform: str, mode: str, *, warmup: int, reps: i
                 xla_ms=t_xla,
                 speedup_vs_xla=t_xla / t_nat if t_nat > 0 else None,
                 achieved_tflops=tf,
-                analytic_peak_pct=100.0 * tf / peak_tf,
-                peak_kind="FP64",
+                analytic_peak_pct=100.0 * tf / peak_vec,
+                peak_kind="FP64-VALU",
                 rel_err=err,
             ))
         except Exception as exc:  # noqa: BLE001
@@ -1209,8 +1750,8 @@ def bench_linear_algebra(mesh, platform: str, mode: str, *, warmup: int, reps: i
                     status="OK" if orth_err <= 1e-12 else "WARN_ORTH",
                     native_ms=t_ms,
                     achieved_tflops=per_gpu_tf,
-                    analytic_peak_pct=100.0 * per_gpu_tf / peak_tf,
-                    peak_kind="FP64/GPU",
+                    analytic_peak_pct=100.0 * per_gpu_tf / peak_mfma,
+                    peak_kind="FP64-MFMA/GPU",
                     rel_err=orth_err,
                     extra={"aggregate_tflops": per_gpu_tf * ndev},
                 ))
@@ -1269,8 +1810,8 @@ def bench_linear_algebra(mesh, platform: str, mode: str, *, warmup: int, reps: i
                     status="OK" if res <= 1e-11 else "WARN_RES",
                     native_ms=t_ms,
                     achieved_tflops=per_gpu_tf,
-                    analytic_peak_pct=100.0 * per_gpu_tf / peak_tf,
-                    peak_kind="FP64/GPU",
+                    analytic_peak_pct=100.0 * per_gpu_tf / peak_mfma,
+                    peak_kind="FP64-MFMA/GPU",
                     rel_err=res,
                     extra={"aggregate_tflops": per_gpu_tf * ndev},
                 ))
@@ -1281,6 +1822,81 @@ def bench_linear_algebra(mesh, platform: str, mode: str, *, warmup: int, reps: i
                 ))
             finally:
                 del A
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Benchmark Family 7: native2d_calu (P=4/P=16 blocked-panel distributed CALU)
+# ---------------------------------------------------------------------------
+
+
+def bench_native2d_calu(mesh, platform: str, *, warmup: int, reps: int, rounds: int) -> list[BenchRecord]:
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from distrib_la._native2d import batched_distributed_solve_lu
+    from lxkit import device_put_process_local
+
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ndev = px * py
+    peak_mfma = float(_peak_profile(platform)["fp64_mfma_tflops"])
+    rng = np.random.default_rng(4025)
+    cases = [
+        ("native2d_calu/solve_lu_c128_q4_n1024_rhs128", "native2d CALU solve (n=1024)", 4, 1024, 128),
+        ("native2d_calu/solve_lu_c128_q4_n2048_rhs256", "native2d CALU solve (n=2048)", 4, 2048, 256),
+    ]
+    records: list[BenchRecord] = []
+    if ndev < 4 or px != py:
+        for key, label, q, n, nrhs in cases:
+            records.append(BenchRecord(
+                key=key,
+                family="native2d_calu",
+                label=label,
+                shape_desc=f"q={q} {n}×{n} rhs={nrhs} c128 (P={ndev})",
+                route="native2d_calu",
+                status="SKIP (P<4; use --mode p4/p16)",
+            ))
+        return records
+
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    for key, label, q, n, nrhs in cases:
+        shape_desc = f"q={q} {n}×{n} rhs={nrhs} c128 (P={ndev})"
+        a_host = (rng.standard_normal((q, n, n)) + 1j * rng.standard_normal((q, n, n))) / np.sqrt(float(n))
+        a_host = (a_host + 4.0 * np.eye(n, dtype=np.complex128)[None, :, :]).astype(np.complex128)
+        b_host = (rng.standard_normal((q, n, nrhs)) + 1j * rng.standard_normal((q, n, nrhs))).astype(np.complex128)
+        A = device_put_process_local(a_host, face3)
+        B = device_put_process_local(b_host, face3)
+        # Complex LU (8/3 n^3) + fwd/bwd triangular solves (8 n^2 nrhs)
+        flops = float(q) * ((8.0 / 3.0) * (n ** 3) + 8.0 * (n ** 2) * nrhs)
+        try:
+            f_lu = lambda a, b: batched_distributed_solve_lu(a, b, mesh=mesh, block_size=128)
+            t_ms = _timed_ms(f_lu, (A, B), warmup=1, reps=max(2, reps // 3),
+                             rounds=max(2, rounds), collective=True)
+            X = jax.block_until_ready(f_lu(A, B))
+            res = float(jax.jit(lambda a, x, b: jnp.max(jnp.abs(a[0] @ x[0] - b[0])) / jnp.maximum(jnp.max(jnp.abs(b[0])), 1e-300))(A, X, B))
+            per_gpu_tf = (flops / 1e12) / (t_ms / 1e3) / ndev
+            records.append(BenchRecord(
+                key=key,
+                family="native2d_calu",
+                label=label,
+                shape_desc=shape_desc,
+                route="native2d_calu",
+                status="OK" if res <= 1e-11 else "WARN_RES",
+                native_ms=t_ms,
+                achieved_tflops=per_gpu_tf,
+                analytic_peak_pct=100.0 * per_gpu_tf / peak_mfma,
+                peak_kind="FP64-MFMA/GPU",
+                rel_err=res,
+                extra={"aggregate_tflops": per_gpu_tf * ndev, "flops": flops},
+            ))
+        except Exception as exc:  # noqa: BLE001
+            records.append(BenchRecord(
+                key=key, family="native2d_calu", label=label, shape_desc=shape_desc,
+                route="native2d_calu", status=f"ERROR: {type(exc).__name__}: {str(exc)[:80]}",
+            ))
+        finally:
+            del A, B
     return records
 
 
@@ -1421,6 +2037,8 @@ def main(argv: list[str] | None = None) -> int:
     records: list[BenchRecord] = []
     if "active_gemm" in families:
         records.extend(bench_active_gemm(mesh, plat, warmup=args.warmup, reps=args.reps, rounds=args.rounds))
+    if "active_subspace" in families:
+        records.extend(bench_active_subspace(mesh, plat, warmup=args.warmup, reps=args.reps, rounds=args.rounds))
     if "kdft_m6" in families:
         records.extend(bench_kdft_mode6(mesh, plat, warmup=args.warmup, reps=args.reps, rounds=args.rounds))
     if "kdft_m7" in families:
@@ -1429,8 +2047,14 @@ def main(argv: list[str] | None = None) -> int:
         records.extend(bench_kdft_mode11(mesh, plat, warmup=args.warmup, reps=args.reps, rounds=args.rounds))
     if "kconv_outer" in families:
         records.extend(bench_kconv_outer(mesh, plat, warmup=args.warmup, reps=args.reps, rounds=args.rounds))
+    if "lg_project" in families:
+        records.extend(bench_lg_project(mesh, plat, warmup=args.warmup, reps=args.reps, rounds=args.rounds))
+    if "plane_gather" in families:
+        records.extend(bench_plane_gather(mesh, plat, warmup=args.warmup, reps=args.reps, rounds=args.rounds))
     if "la" in families:
         records.extend(bench_linear_algebra(mesh, plat, mode, warmup=args.warmup, reps=args.reps, rounds=args.rounds))
+    if "native2d_calu" in families:
+        records.extend(bench_native2d_calu(mesh, plat, warmup=args.warmup, reps=args.reps, rounds=args.rounds))
 
     meta = {
         "mode": mode,
@@ -1466,10 +2090,6 @@ def main(argv: list[str] | None = None) -> int:
 
     had_err = any(r.status.startswith("ERROR") for r in records)
     rc = 1 if had_err else 0
-    if rocprof_active and nproc == 1:
-        # Allow rocprofv3 atexit/destructor hooks to flush CSV/trace output cleanly
-        # instead of hard-exiting via os._exit().
-        return rc
     runtime.finalize_process(rc)
     return rc
 

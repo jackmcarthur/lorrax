@@ -62,6 +62,15 @@ static int plan_pb(int nb, int nc, int rows) {
     return pb;
 }
 
+// Max static row capacity independent of runtime `rows` so different occupied row counts reuse
+// one compiled image (plane_gather_kernel.h reads runtime `g.rows` <= LRX_ROWS as a kernel arg).
+static int max_rows_cap(int nb, int nc) {
+    const long long fixed = 16LL * nb * (nc | 1) + nb + 8LL + 32;
+    if (fixed >= kLds) return 0;
+    const long long cap = (kLds - fixed) / 4;
+    return static_cast<int>(std::min<long long>(std::max(1, nb), cap));
+}
+
 // Accept any 2-factor split n = n1 * n2 with 1 <= n1, n2 <= kFactorMax (Good-Thomas when
 // gcd(n1, n2) == 1, Cooley-Tukey when gcd(n1, n2) > 1: 32=8*4, 64=8*8, 81=9*9, 128=16*8, ...).
 static bool split_ok(int64_t n, int64_t n1) {
@@ -70,8 +79,8 @@ static bool split_ok(int64_t n, int64_t n1) {
     return n1 <= kFactorMax && n2 <= kFactorMax && (n == 1 || n1 >= 2);
 }
 
-struct Built { rtc::Function fn = nullptr; int pb = 0; long long smem = 0; };
-using Key = std::tuple<int, int, int, int, int, int>;   // dev, nb, nc, b1, c1, rows
+struct Built { rtc::Function fn = nullptr; int pb = 0; int rows_cap = 0; long long smem = 0; };
+using Key = std::tuple<int, int, int, int, int>;        // dev, nb, nc, b1, c1 (rows is runtime g.rows)
 static std::mutex g_mu;
 static std::map<Key, Built> g_cache;
 static std::map<Key, std::string> g_fail;
@@ -79,18 +88,19 @@ static std::map<Key, std::string> g_fail;
 static ffi::Error build(int nb, int nc, int b1, int c1, int rows, std::string_view cache_dir, const Built** out) {
     int dev = 0;
     LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
-    const Key key{dev, nb, nc, b1, c1, rows};
-    std::lock_guard<std::mutex> lock(g_mu);
-    if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
-    if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kdft-plane-build", "(cached failure) " + it->second);
-    const int pb = plan_pb(nb, nc, rows);
-    if (pb == 0) {
+    const int rows_cap = max_rows_cap(nb, nc);
+    if (rows_cap < std::max(1, rows) || plan_pb(nb, nc, rows_cap) == 0) {
         std::ostringstream os;
         os << "got plane (" << nb << "," << nc << ") whose resident plane needs " << lds_bytes(nb, nc, rows, 1)
            << " B (16*n_b*(n_c|1) + static tables); want it in a block's " << kLds / 1024 << " KiB of LDS; the router "
               "keeps such planes on XLA (ffi.fft.kdft_plane_fft_refusal)";
         return fail("kdft-plane-residency", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
+    const Key key{dev, nb, nc, b1, c1};
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
+    if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kdft-plane-build", "(cached failure) " + it->second);
+    const int pb = plan_pb(nb, nc, rows_cap);
     std::string arch;
     LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
     rtc::Program prog;
@@ -101,15 +111,15 @@ static ffi::Error build(int nb, int nc, int b1, int c1, int rows, std::string_vi
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch),
                  "-DLRX_NB=" + std::to_string(nb), "-DLRX_NC=" + std::to_string(nc),
                  "-DLRX_B1=" + std::to_string(b1), "-DLRX_C1=" + std::to_string(c1),
-                 "-DLRX_ROWS=" + std::to_string(std::max(1, rows)), "-DLRX_PB=" + std::to_string(pb),
+                 "-DLRX_ROWS=" + std::to_string(rows_cap), "-DLRX_PB=" + std::to_string(pb),
                  "-DLRX_NT=" + std::to_string(kThreads)};
-    prog.extra_key = "plane-gather-v2";
+    prog.extra_key = "plane-gather-v3";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
     if (!dir.empty()) {
         std::ostringstream name;
-        name << dir << "/plane_m10_" << nb << "x" << nc << "_r" << rows << "_" << rtc::arch_tag(arch) << "_" << key_hex
+        name << dir << "/plane_m10_" << nb << "x" << nc << "_" << rtc::arch_tag(arch) << "_" << key_hex
              << rtc::kImageExt;
         path = name.str();
     }
@@ -122,11 +132,12 @@ static ffi::Error build(int nb, int nc, int b1, int c1, int rows, std::string_vi
     Built b;
     b.fn = img.fn;
     b.pb = pb;
+    b.rows_cap = rows_cap;
     b.smem = 16LL * nb * (nc | 1) * pb;                 // dynamic LDS; the static tables are the kernel's own
     if (!img.from_disk)
-        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=10 plane=(%d,%d) splits=(%d,%d) rows=%d %s pb=%d "
+        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=10 plane=(%d,%d) splits=(%d,%d) rows_cap=%d %s pb=%d "
                      "threads=%d lds=%lld B in %.1f ms%s\n", img.rebuilt_bad ? "rebuilt (cached image refused)" : "built",
-                     nb, nc, b1, c1, rows, arch.c_str(), pb, kThreads, b.smem, img.ms, img.stored ? " (stored)" : "");
+                     nb, nc, b1, c1, rows_cap, arch.c_str(), pb, kThreads, b.smem, img.ms, img.stored ? " (stored)" : "");
     *out = &g_cache.emplace(key, b).first->second;
     return ffi::Error::Success();
 }

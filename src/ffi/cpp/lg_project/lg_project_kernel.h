@@ -42,7 +42,7 @@
 #if defined(__CUDA_ARCH__)
 #define LRX_LG_BOUNDS __launch_bounds__(LRX_LG_NT, 4)
 #else
-#define LRX_LG_BOUNDS __launch_bounds__(LRX_LG_NT)
+#define LRX_LG_BOUNDS __launch_bounds__(LRX_LG_NT, 2)
 #endif
 
 struct alignas(16) lrx_z64 { double re, im; };
@@ -171,6 +171,45 @@ struct lrx_lg_single_buf<T, false> {
     unsigned char unused;
 };
 
+#if !LRX_LG_HAS_CP_ASYNC
+// Software-pipelined ping-pong global prefetch -> register -> disjoint LDS store for ROCm
+// (where cp.async is unavailable): overlaps ko+1 global loads with ko LDS reads + phase/CMAC.
+template <typename T>
+__device__ __forceinline__ void lrx_lg_prefetch_part(
+    T (&pref)[2], const T* __restrict__ p_part,
+    const int (&sm_lx)[LRX_LG_KO][LRX_LG_BM], const int (&sm_ly)[LRX_LG_KO][LRX_LG_BN],
+    int ko, int i0, int j0, int ml, int nl, int t) {
+    const int di_l = t & 15;
+    const int dj_base = t >> 4;
+    if (i0 + di_l < ml) {
+        const int lx_l = sm_lx[ko][di_l];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int dj = dj_base + 16 * r;
+            if (j0 + dj < nl) {
+                const int ly_l = sm_ly[ko][dj];
+                const long long off = static_cast<long long>(ly_l) * ml + lx_l;
+                pref[r] = lrx_from_z64(lrx_load_z(p_part, off), p_part);
+            }
+        }
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void lrx_lg_store_part(
+    T (&dst)[LRX_LG_BN][LRX_LG_BM], const T (&pref)[2],
+    int i0, int j0, int ml, int nl, int t) {
+    const int di_l = t & 15;
+    const int dj_base = t >> 4;
+    if (i0 + di_l < ml) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int dj = dj_base + 16 * r;
+            if (j0 + dj < nl) dst[dj][di_l ^ (dj & 15)] = pref[r];
+        }
+    }
+}
+#else
 // Stage 32x16 transposed partner tile for op `ko` into XOR-swizzled SMEM:
 // element (dj, di) lives at dst[dj][di ^ (dj & 15)] -> 0 bank conflicts on both c64 & c128.
 // Each half-warp (16 lanes, di = t & 15) reads 16 adjacent lx elements of one ly row (coalesced).
@@ -189,18 +228,13 @@ __device__ __forceinline__ void lrx_lg_issue_part(
             if (j0 + dj < nl) {
                 const int ly_l = sm_ly[ko][dj];
                 const long long off = static_cast<long long>(ly_l) * ml + lx_l;
-#if LRX_LG_HAS_CP_ASYNC
                 lrx_lg_cp_async(&dst[dj][di_l ^ (dj & 15)], p_part + off);
-#else
-                dst[dj][di_l ^ (dj & 15)] = lrx_from_z64(lrx_load_z(p_part, off), p_part);
-#endif
             }
         }
     }
-#if LRX_LG_HAS_CP_ASYNC
     lrx_lg_cp_commit();
-#endif
 }
+#endif
 
 struct lrx_lg_meta {
     int lx[LRX_LG_KO][LRX_LG_BM];
@@ -384,12 +418,11 @@ __device__ __forceinline__ void lrx_lg_run_ops(
         __syncthreads();
 
         if constexpr (PART_T) {
+#if LRX_LG_HAS_CP_ASYNC
             lrx_lg_issue_part(sm_part.buf[0], p_part, sm.lx, sm.ly, 0, i0, j0, ml, nl, t);
             for (int ko = 0; ko < k_cnt; ++ko) {
                 const int cur = ko & 1;
-#if LRX_LG_HAS_CP_ASYNC
                 lrx_lg_cp_wait_all();
-#endif
                 __syncthreads();
                 if (ko + 1 < k_cnt)
                     lrx_lg_issue_part(sm_part.buf[cur ^ 1], p_part, sm.lx, sm.ly, ko + 1, i0, j0, ml, nl, t);
@@ -397,6 +430,25 @@ __device__ __forceinline__ void lrx_lg_run_ops(
                 accum_op(ko, sp_row);
             }
             if (k0 + LRX_LG_KO < k_end) __syncthreads();
+#else
+            // Ping-pong software-pipelined LDS staging on ROCm (23.6 KiB <= 32 KiB -> 2 blocks/CU):
+            // issue ko+1 global loads into registers BEFORE accum_op(ko), then store into disjoint
+            // buf[cur ^ 1] right before the next iteration's single __syncthreads().
+            T pref[2];
+            lrx_lg_prefetch_part(pref, p_part, sm.lx, sm.ly, 0, i0, j0, ml, nl, t);
+            lrx_lg_store_part(sm_part.buf[0], pref, i0, j0, ml, nl, t);
+            for (int ko = 0; ko < k_cnt; ++ko) {
+                const int cur = ko & 1;
+                __syncthreads();
+                if (ko + 1 < k_cnt)
+                    lrx_lg_prefetch_part(pref, p_part, sm.lx, sm.ly, ko + 1, i0, j0, ml, nl, t);
+                const T* const sp_row = &sm_part.buf[0][0][0] + cur * (LRX_LG_BN * LRX_LG_BM) + tx * LRX_LG_BM;
+                accum_op(ko, sp_row);
+                if (ko + 1 < k_cnt)
+                    lrx_lg_store_part(sm_part.buf[cur ^ 1], pref, i0, j0, ml, nl, t);
+            }
+            if (k0 + LRX_LG_KO < k_end) __syncthreads();
+#endif
         } else {
             (void)sm_part;
 #pragma unroll 1

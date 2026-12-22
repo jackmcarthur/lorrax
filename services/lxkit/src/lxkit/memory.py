@@ -642,6 +642,8 @@ def unpriced(what: str, then: str = "priced 0") -> None:
 # --- limit, budget, room ---------------------------------------------------------------------------
 _DEFAULT_XLA_PEER_BYTES = float(3 << 20)
 _DEFAULT_PROVIDER_PEER_BYTES = float(5 << 20)
+_MAX_XLA_PEER_BYTES = 6.0e9
+_MAX_PROVIDER_PEER_BYTES = 4.0e9
 
 
 def force_distributed_la() -> bool:
@@ -669,19 +671,29 @@ def _peer_outside_bytes(leg, linalg: str = "local", *, ranks: Optional[int] = No
     """Incremental peer communicator bytes outside the allocator above the P=4 baseline.
 
     For P <= 4 the leg's measured ``outside_allowance`` and ``distributed_context`` already
-    cover intra-node communicators. For larger meshes (P = 16..576) XLA collectives and
-    distributed LA providers hold per-peer ring/sub-clique buffers across ``P + 2*sqrt(P)``
-    peers (~3 MiB/peer XLA + ~5 MiB/peer provider).
+    cover intra-node communicators. For larger 2D ``sqrt(P) x sqrt(P)`` meshes:
+      * XLA collectives (NCCL/RCCL ring/tree + 2D sub-communicators) scale sublinearly as
+        ``O(sqrt(P) + log2(P))`` effective peers (capped at ``_MAX_XLA_PEER_BYTES``);
+      * distributed LA providers (ELPA/cuSOLVERMp) open row/column sub-communicators of size
+        ``sqrt(P)`` each (``2*sqrt(P) - 4`` effective peers above P=4, capped at
+        ``_MAX_PROVIDER_PEER_BYTES``).
     """
     if not getattr(leg, "accelerator", False):
         return 0.0
     p_eff = _detect_process_count() if ranks is None else max(1, int(ranks))
     if p_eff <= 4:
         return 0.0
-    extra_peers = max(0.0, (float(p_eff) + 2.0 * math.sqrt(float(p_eff))) - 8.0)
+    pf = float(p_eff)
+    sqrt_p = math.sqrt(pf)
+    xla_eff_peers = max(0.0, (2.0 * sqrt_p + 4.0 * math.log2(pf)) - 12.0)
     xla_per_peer = float(getattr(leg, "xla_peer_bytes", _DEFAULT_XLA_PEER_BYTES))
+    xla_bytes = min(_MAX_XLA_PEER_BYTES, xla_eff_peers * xla_per_peer)
+    if linalg != "distributed":
+        return xla_bytes
+    prov_eff_peers = max(0.0, 2.0 * sqrt_p - 4.0)
     prov_per_peer = float(getattr(leg, "provider_peer_bytes", _DEFAULT_PROVIDER_PEER_BYTES))
-    return extra_peers * (xla_per_peer + (prov_per_peer if linalg == "distributed" else 0.0))
+    prov_bytes = min(_MAX_PROVIDER_PEER_BYTES, prov_eff_peers * prov_per_peer)
+    return xla_bytes + prov_bytes
 
 
 def _outside(leg, linalg: str = "local", *, ranks: Optional[int] = None) -> float:
@@ -751,16 +763,18 @@ def contexts(layouts: int = 1) -> Term:
     size, src = getattr(leg, "distributed_context", (0.0, "")) if (leg is not None and leg.accelerator) else (0.0, "")
     more, more_src = getattr(leg, "second_context", (0.0, "")) if (leg is not None and leg.accelerator) else (0.0, "")
     peer_prov = (
-        _peer_outside_bytes(leg, "distributed") - _peer_outside_bytes(leg, "local")
+        max(0.0, _peer_outside_bytes(leg, "distributed") - _peer_outside_bytes(leg, "local"))
         if (leg is not None and leg.accelerator) else 0.0
     )
     already_first = bool(_RUN.get("first_withheld", False) or _RUN.get("distributed_context_open", False))
-    first = 0.0 if already_first else (float(size) + peer_prov)
+    first_size = float(size or 0.0)
+    first = 0.0 if already_first else (first_size + peer_prov)
+    first_src = src if first_size > 0.0 else (src or "distributed LA row/col sub-communicator peers")
     already_withheld = float(_RUN.get("second_context", 0.0)) > 0.0
     extra = 0.0 if already_withheld else max(0, int(layouts) - 1) * float(more)
     if not extra:
-        return Term(first, source=src if first else "")
-    return Term(first + extra, source=(f"{src} + " if first else "") + f"{int(layouts) - 1} x {more_src}")
+        return Term(first, source=first_src if first else "")
+    return Term(first + extra, source=(f"{first_src} + " if first else "") + f"{int(layouts) - 1} x {more_src}")
 
 
 def _agree(value: float) -> float:
@@ -815,7 +829,7 @@ def resolve(deck_bytes: float = 0.0, linalg: str = "auto", *, total: Optional[fl
             initial_outside = max(float(outside or 0.0), _outside(leg))
     else:
         initial_outside = max(float(outside or 0.0), _outside(leg))
-        lim = float(total) - initial_outside
+        lim = max(0.0, float(total) - initial_outside)
     rule = lim * (1.0 - float(getattr(leg, "memory_reserve", 0.0)))
     lim, rule, deck = _agree(lim), _agree(max(0.0, rule - float(ordered_transient_bytes()))), float(deck_bytes or 0)
     if deck > rule and _rank0():

@@ -427,12 +427,19 @@ class DiskPoleStore(RankLocalScratchMixin):
         self._read_strip_cap = min(self.read_strip_cap_bytes, self._max_stage_bytes)
         self.read_strip_cap_bytes = self._read_strip_cap
 
+        from file_io._rank_local_scratch import choose_rank_local_scratch_dir
+
         logical_path = os.path.abspath(str(path))
         base_name = os.path.basename(logical_path)
         stem = base_name.split(".", 1)[0] or "disk_poles"
         safe_stem = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in stem)[:32]
+        resolved_dir = choose_rank_local_scratch_dir(
+            os.path.dirname(logical_path) or ".",
+            self._total_local_bytes,
+            mesh=mesh_xy,
+        )
         self._scratch = RankLocalScratchFile(
-            scratch_dir=os.path.dirname(logical_path) or ".",
+            scratch_dir=resolved_dir,
             tag=safe_stem,
             agree_prefix="disk_poles",
             filename_prefix=f".{safe_stem}",
@@ -479,6 +486,28 @@ class DiskPoleStore(RankLocalScratchMixin):
             extra_error=err,
             full_stage=stage,
         )
+
+    def _handle_read_error(
+        self,
+        err: BaseException | None,
+        *,
+        stage: str,
+        agree: bool,
+        context_error: BaseException | None = None,
+    ) -> None:
+        if err is not None:
+            self._scratch.record_err(err)
+        if agree:
+            self._scratch.agree_io(
+                stage,
+                context_error=context_error,
+                extra_error=err,
+                full_stage=stage,
+            )
+
+    def agree_reads(self, stage: str = "disk_poles.read") -> None:
+        """Collectively agree any latched deferred read error across all ranks."""
+        self._scratch.agree_io(stage, full_stage=stage)
 
     def _is_io_err(self, exc: BaseException) -> bool:
         return isinstance(exc, (OSError, MemoryError)) or exc is self._scratch.worker_err
@@ -950,6 +979,7 @@ class DiskPoleStore(RankLocalScratchMixin):
         p_lo: int = 0,
         p_hi: int | None = None,
         q_indices: Sequence[int] | None = None,
+        agree: bool = True,
     ) -> jax.Array:
         """Coalesced rank-local POSIX read of ``[p_lo:p_hi, q_indices, rs:rs+S_mu, cs:cs+S_nu]``."""
         del io
@@ -978,7 +1008,7 @@ class DiskPoleStore(RankLocalScratchMixin):
                 cached = self._row_slab_cache.get(name)
                 if cached is not None and cached[0] == cache_key:
                     dev_slabs = cached[1]
-                    self._agree_error(None, stage=f"disk_poles.read_subtile.{name}")
+                    self._handle_read_error(None, stage=f"disk_poles.read_subtile.{name}", agree=agree)
                     pairs = [
                         (dev, np.ascontiguousarray(dev_slabs[dev_idx][:, :, :, cs_i : cs_i + sn]))
                         for dev_idx, dev in enumerate(self._local_devs)
@@ -1014,13 +1044,20 @@ class DiskPoleStore(RankLocalScratchMixin):
                 except BaseException as exc:  # noqa: BLE001
                     read_err = exc
                 non_io = read_err is not None and not self._is_io_err(read_err)
-                self._agree_error(
+                self._handle_read_error(
                     read_err,
                     stage=f"disk_poles.read_subtile.{name}",
+                    agree=agree,
                     context_error=(read_err if non_io else None),
                 )
-                if non_io:
+                if non_io and agree:
                     raise read_err
+                if read_err is not None:
+                    pairs = [
+                        (dev, np.zeros((np_out, nq_out, sm, sn), dtype=dt, order="C"))
+                        for dev in self._local_devs
+                    ]
+                    return _coll.put_local_device_shards(dst_shape, self.sharding_4d, pairs)
                 pairs = [
                     (dev, np.ascontiguousarray(dev_slabs[dev_idx][:, :, :, cs_i : cs_i + sn]))
                     for dev_idx, dev in enumerate(self._local_devs)
@@ -1044,13 +1081,20 @@ class DiskPoleStore(RankLocalScratchMixin):
             except BaseException as exc:  # noqa: BLE001
                 alloc_err = exc
             non_io_alloc = alloc_err is not None and not self._is_io_err(alloc_err)
-            self._agree_error(
+            self._handle_read_error(
                 alloc_err,
                 stage=f"disk_poles.read_subtile.{name}",
+                agree=agree,
                 context_error=(alloc_err if non_io_alloc else None),
             )
-            if non_io_alloc:
+            if non_io_alloc and agree:
                 raise alloc_err
+            if row_scratch is None:
+                pairs = [
+                    (dev, np.zeros((np_out, nq_out, sm, sn), dtype=dt, order="C"))
+                    for dev in self._local_devs
+                ]
+                return _coll.put_local_device_shards(dst_shape, self.sharding_4d, pairs)
             scratch_bytes = int(row_scratch.nbytes)
         buf_cap = max(4096, strip_cap - scratch_bytes)
 
@@ -1071,13 +1115,19 @@ class DiskPoleStore(RankLocalScratchMixin):
             except BaseException as exc:  # noqa: BLE001
                 read_err = exc
             non_io_direct = read_err is not None and not self._is_io_err(read_err)
-            self._agree_error(
+            self._handle_read_error(
                 read_err,
                 stage=f"disk_poles.read_subtile.{name}",
+                agree=agree,
                 context_error=(read_err if non_io_direct else None),
             )
-            if non_io_direct:
+            if non_io_direct and agree:
                 raise read_err
+            if read_err is not None:
+                pairs = [
+                    (dev, np.zeros((np_out, nq_out, sm, sn), dtype=dt, order="C"))
+                    for dev in self._local_devs
+                ]
             return _coll.put_local_device_shards(dst_shape, self.sharding_4d, pairs)
 
         dst = _sharded_zeros_program(self.mesh_xy, dst_shape, dt)()
@@ -1193,22 +1243,26 @@ class DiskPoleStore(RankLocalScratchMixin):
                         log.debug("DiskPoleStore prefetch drain suppressed %r", drain_exc)
                     next_fut = None
             non_io_strip = first_err is not None and not self._is_io_err(first_err)
-            self._agree_error(
+            self._handle_read_error(
                 first_err,
                 stage=f"disk_poles.read_subtile.{name}",
+                agree=agree,
                 context_error=(first_err if non_io_strip else None),
             )
-            if non_io_strip:
+            if non_io_strip and agree:
                 raise first_err
             return dst
         except BaseException:
             _delete_array(dst)
             raise
 
-    def read_1q_field(self, io, name: str, q_idx: int, *, p_idx: int = 0) -> jax.Array:
+    def read_1q_field(
+        self, io, name: str, q_idx: int, *, p_idx: int = 0, agree: bool = True,
+    ) -> jax.Array:
         """Read one ``(1, n_mu_pad, n_mu_pad)`` ``P(None, 'x', 'y')`` slice."""
         arr_4d = self.read_subtile_field(
-            io, name, 0, self.ml, 0, self.nl, p_lo=p_idx, p_hi=p_idx + 1, q_indices=(int(q_idx),),
+            io, name, 0, self.ml, 0, self.nl, p_lo=p_idx, p_hi=p_idx + 1,
+            q_indices=(int(q_idx),), agree=agree,
         )
         try:
             return arr_4d[0]
@@ -1216,7 +1270,7 @@ class DiskPoleStore(RankLocalScratchMixin):
             _delete_array(arr_4d)
 
     def read_strip_3d_for_invalid_static(
-        self, io, q_idx: int, r0: int, h: int, c0: int, w: int,
+        self, io, q_idx: int, r0: int, h: int, c0: int, w: int, *, agree: bool = True,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Read one bounded ``(1, px*h, py*w)`` GPU strip of ``(Omega, B, valid_mask)``."""
         del io
@@ -1280,7 +1334,13 @@ class DiskPoleStore(RankLocalScratchMixin):
                     read_err = exc
                 else:
                     raise
-            self._agree_error(read_err, stage="disk_poles.read_strip_invalid_static")
+            self._handle_read_error(
+                read_err, stage="disk_poles.read_strip_invalid_static", agree=agree,
+            )
+            if read_err is not None:
+                om_pairs = [(dev, np.zeros((1, h_i, w_i), dtype=self.omega_dtype, order="C")) for dev in self._local_devs]
+                b_pairs = [(dev, np.zeros((1, h_i, w_i), dtype=self.b_dtype, order="C")) for dev in self._local_devs]
+                v_pairs = [(dev, np.zeros((1, h_i, w_i), dtype=np.bool_, order="C")) for dev in self._local_devs]
             om_s = b_s = val_s = None
             try:
                 om_s = _coll.put_local_device_shards(shape_3d, self.sharding_3d, om_pairs)
@@ -1334,9 +1394,10 @@ class DiskPoleStore(RankLocalScratchMixin):
                     for arr in (v_c, b_c, om_c):
                         _delete_array(arr)
             non_io = first_err is not None and not self._is_io_err(first_err)
-            self._agree_error(
+            self._handle_read_error(
                 first_err,
                 stage="disk_poles.read_strip_invalid_static",
+                agree=agree,
                 context_error=(first_err if non_io else None),
             )
             if non_io:
@@ -1736,8 +1797,13 @@ class DiskPoleSource:
             out_summaries.append((p_i, merged))
         return tuple(out_summaries)
 
+    def agree_reads(self, stage: str = "disk_poles.read") -> None:
+        """Collectively agree any latched deferred read error across all ranks."""
+        self._store.agree_reads(stage=stage)
+
     def read_subtile_2d(
-        self, rs: int, S_mu: int, cs: int, S_nu: int, *, include_odd: bool = True, consume: bool = False, pole_slice=None,
+        self, rs: int, S_mu: int, cs: int, S_nu: int, *, include_odd: bool = True,
+        consume: bool = False, pole_slice=None, agree: bool = True,
     ):
         """Stream one 2D sub-tile ``[rs:rs+S_mu, cs:cs+S_nu]`` from rank-local POSIX to devices."""
         del consume
@@ -1746,12 +1812,20 @@ class DiskPoleSource:
         lo, hi = _pole_range(self.ledger, pole_slice, "DiskPoleSource.read_subtile_2d")
         om_s = b_s = d_s = None
         try:
-            om_s = self._store.read_subtile_field(None, "Omega", rs, S_mu, cs, S_nu, p_lo=lo, p_hi=hi)
-            b_s = self._store.read_subtile_field(None, "B", rs, S_mu, cs, S_nu, p_lo=lo, p_hi=hi)
+            om_s = self._store.read_subtile_field(
+                None, "Omega", rs, S_mu, cs, S_nu, p_lo=lo, p_hi=hi, agree=False,
+            )
+            b_s = self._store.read_subtile_field(
+                None, "B", rs, S_mu, cs, S_nu, p_lo=lo, p_hi=hi, agree=False,
+            )
             d_s = (
-                self._store.read_subtile_field(None, "B_odd", rs, S_mu, cs, S_nu, p_lo=lo, p_hi=hi)
+                self._store.read_subtile_field(
+                    None, "B_odd", rs, S_mu, cs, S_nu, p_lo=lo, p_hi=hi, agree=False,
+                )
                 if (include_odd and self._store.ordered) else None
             )
+            if agree:
+                self._store.agree_reads(stage="disk_poles.read_subtile")
             return om_s, b_s, d_s
         except BaseException:
             for arr in (d_s, b_s, om_s):
@@ -1759,17 +1833,18 @@ class DiskPoleSource:
             raise
 
     def read_row_slab(
-        self, slab_start: int, slab_rows: int, *, include_odd: bool = True, consume: bool = False, pole_slice=None,
+        self, slab_start: int, slab_rows: int, *, include_odd: bool = True,
+        consume: bool = False, pole_slice=None, agree: bool = True,
     ):
         return self.read_subtile_2d(
             int(slab_start), int(slab_rows), 0, self._nl,
-            include_odd=include_odd, consume=consume, pole_slice=pole_slice,
+            include_odd=include_odd, consume=consume, pole_slice=pole_slice, agree=agree,
         )
 
-    def read_1q(self, q_idx: int, *, field: str, p_idx: int = 0) -> jax.Array:
+    def read_1q(self, q_idx: int, *, field: str, p_idx: int = 0, agree: bool = True) -> jax.Array:
         if self._released:
             raise RuntimeError("DiskPoleSource: poles were already released")
-        return self._store.read_1q_field(None, field, int(q_idx), p_idx=int(p_idx))
+        return self._store.read_1q_field(None, field, int(q_idx), p_idx=int(p_idx), agree=agree)
 
     def read(
         self, pole_slice=None, *, unfold: bool = False, return_sharded: bool = False,
@@ -1821,7 +1896,7 @@ class DiskPoleSource:
                     for fname in fields_to_pack:
                         sl = pk = None
                         try:
-                            sl = self._store.read_1q_field(None, fname, q, p_idx=p_idx)
+                            sl = self._store.read_1q_field(None, fname, q, p_idx=p_idx, agree=False)
                             pk = mu_basis.pack_operator(sl, consume=True)
                             if pk is not sl:
                                 _delete_array(sl)
@@ -1833,6 +1908,7 @@ class DiskPoleSource:
                                 _delete_array(pk)
                             if sl is not None:
                                 _delete_array(sl)
+            self._store.agree_reads(stage="disk_poles.pack_read")
             dst_store.finish_writes()
         except BaseException as exc:
             dst_store.release(unlink=True, context_error=exc)
@@ -2330,22 +2406,34 @@ def finalize_disk_gn_ppm_fit(
 
                 if p_rows is not None:
                     is_involution = p_perm is None and bool(np.array_equal(p_rows[p_rows], np.arange(nq, dtype=np.int32)))
+
+                    def _zero_flags_1q():
+                        zf = {
+                            dev: np.zeros((1, store.ml, store.nl), dtype=np.uint8, order="C")
+                            for dev in store._local_devs
+                        }
+                        zi = {
+                            dev: (False, i64_max, 0, empty_i64, empty_f64)
+                            for dev in store._local_devs
+                        }
+                        return zf, zi
+
                     for q in range(nq):
                         mq = int(p_rows[q])
                         if is_involution and mq < q:
                             continue
                         perm_q = None if p_perm is None else p_perm[q]
-                        read_err: BaseException | None = None
                         fq = fmq = info_q = info_mq = None
                         try:
                             fq, info_q = _build_flags_1q(q)
                             fmq, info_mq = (fq, info_q) if mq == q else _build_flags_1q(mq)
                         except Exception as exc:  # noqa: BLE001
                             if store._is_io_err(exc):
-                                read_err = exc
+                                store._scratch.record_err(exc)
+                                fq, info_q = _zero_flags_1q()
+                                fmq, info_mq = (fq, info_q) if mq == q else _zero_flags_1q()
                             else:
                                 raise
-                        store._agree_error(read_err, stage=f"disk_poles.finalize.flags_q{q}")
                         inter = _orbit_interior_1q_host_or_stream(
                             fq, fmq, is_self=(mq == q), perm=perm_q,
                             xy_mesh=xy_mesh, sharding_3d=store.sharding_3d, n_mu=n_mu,
@@ -2354,6 +2442,7 @@ def finalize_disk_gn_ppm_fit(
                         if is_involution and mq != q:
                             _absorb_q(mq, inter, info_mq)
                         del fq, fmq, info_q, info_mq, inter
+                    store.agree_reads(stage="disk_poles.finalize.flags")
                 else:
                     _q_partner_fallback(
                         store, nq=nq, n_mu=n_mu, xy_mesh=xy_mesh, q_partner=q_partner,

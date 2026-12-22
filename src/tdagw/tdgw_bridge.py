@@ -51,9 +51,9 @@ def make_tdgw_dsigma(apply, model: dict, mesh_xy, k_rows: np.ndarray, *,
     """
     import jax
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from tdagw.model import pad_td_state, strip_td_state, td_state_sharding
+    from tdagw.model import _reshard_kernel, pad_td_state, strip_td_state, td_state_sharding
     st = td_state_sharding(mesh_xy)
-    rep = jax.jit(lambda a: a, out_shardings=NamedSharding(mesh_xy, P()))
+    rep = _reshard_kernel(NamedSharding(mesh_xy, P()))
     k_rows = np.asarray(k_rows, dtype=np.int64)
 
     nv = None if tda_n_val is None else int(tda_n_val)

@@ -70,6 +70,51 @@ ZETA_G_SPEC = P(None, ("x", "y"))
 V_G_SPEC = P(("x", "y"))
 
 
+@functools.lru_cache(maxsize=64)
+def _reshard_kernel(out_sharding):
+    """Cached reshard identity kernel keyed by ``NamedSharding``."""
+    @functools.partial(jax.jit, out_shardings=out_sharding)
+    def _copy(a):
+        return a
+
+    return _copy
+
+
+@functools.lru_cache(maxsize=32)
+def _v_bar_from_zeta_kernel(out_sharding):
+    """Cached ``V_bar = zeta^H diag(v_G) zeta`` kernel keyed by ``NamedSharding``."""
+    @functools.partial(jax.jit, out_shardings=out_sharding)
+    def _v_bar(z, v):
+        return jnp.einsum("uG,G,vG->uv", jnp.conj(z), v, z)
+
+    return _v_bar
+
+
+@functools.lru_cache(maxsize=64)
+def _slice_pad_band_kernel(n_bands: int, mult: int, out_sharding):
+    """Cached band slice + pad kernel keyed by ``(n_bands, mult, out_sharding)``."""
+    nb = int(n_bands)
+    m = int(mult)
+
+    @functools.partial(jax.jit, out_shardings=out_sharding)
+    def _slice_pad(a):
+        return pad_axis(a[:, :nb], m, axis=1).array
+
+    return _slice_pad
+
+
+@functools.lru_cache(maxsize=64)
+def _concat_vc_band_kernel(n_val: int, n_cond: int, out_sharding):
+    """Cached valence/conduction concatenation kernel keyed by static extents."""
+    nv, nc = int(n_val), int(n_cond)
+
+    @functools.partial(jax.jit, out_shardings=out_sharding)
+    def _concat(v, c):
+        return jnp.concatenate([v[:, :nv], c[:, :nc]], axis=1)
+
+    return _concat
+
+
 #: Why each gate refuses: one reason per gate name, read by :func:`_refuse`.
 _WHY = {
     "td_model_terms": "an operator with neither term is identically zero",
@@ -369,10 +414,7 @@ def assemble_td_model(psi, W_R, V_bar, _deprecated_v_G=None, *, mesh_xy: Mesh, k
             _refuse("td_model_mu_axis", f"zeta_G μ extent {zeta_G.shape[0]}",
                     f"{nmu_pad} (n_rmu={n_rmu} padded to the mesh)",
                     "pad μ with zeros to padded_mu_extent before assembly")
-        V_bar = jax.jit(
-            lambda z, v: jnp.einsum("uG,G,vG->uv", jnp.conj(z), v, z),
-            out_shardings=sh.V,
-        )(zeta_G, v_G)
+        V_bar = _v_bar_from_zeta_kernel(sh.V)(zeta_G, v_G)
     for name, a, ax in (("psi", psi, 3), ("W_R", W_R, 0), ("W_R", W_R, 1),
                         ("V_bar", V_bar, 0), ("V_bar", V_bar, 1)):
         if int(a.shape[ax]) != nmu_pad:
@@ -383,12 +425,11 @@ def assemble_td_model(psi, W_R, V_bar, _deprecated_v_G=None, *, mesh_xy: Mesh, k
         _refuse("td_model_w_grid", f"W_R k grid {tuple(W_R.shape[2:])}",
                 f"{kgrid}", "densify W to the model's k grid first")
     band_mult = math.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
-    psi_X = jax.jit(lambda a: pad_axis(a[:, :int(n_bands)], band_mult, axis=1).array,
-                    out_shardings=sh.psi_x)(psi)
-    psi_Y = jax.jit(lambda a: a, out_shardings=sh.psi_y)(psi_X)
+    psi_X = _slice_pad_band_kernel(int(n_bands), band_mult, sh.psi_x)(psi)
+    psi_Y = _reshard_kernel(sh.psi_y)(psi_X)
     V_bar_sh = (
         V_bar if getattr(V_bar, "sharding", None) == sh.V
-        else jax.jit(lambda a: a, out_shardings=sh.V)(V_bar)
+        else _reshard_kernel(sh.V)(V_bar)
     )
     return dict(psi_X=psi_X, psi_Y=psi_Y, W_R=W_R, V_bar=V_bar_sh,
                 kgrid=kgrid, nspinor=int(psi.shape[2]), n_bands=int(n_bands),
@@ -449,7 +490,7 @@ def dense_td_kernel(apply, model: dict, *, mesh_xy: Mesh, batch: int = 64) -> np
     nb = int(model["n_bands"])
     n = nk * nb * nb
     st = td_state_sharding(mesh_xy)
-    rep = jax.jit(lambda a: a, out_shardings=NamedSharding(mesh_xy, P()))
+    rep = _reshard_kernel(NamedSharding(mesh_xy, P()))
     K = np.zeros((n, n), dtype=np.complex128)
     for j0 in range(0, n, batch):
         cols = np.arange(j0, min(j0 + batch, n))
@@ -652,9 +693,9 @@ def load_td_model(input_file: str, mesh_xy: Mesh, *, bands, wfn_file: str | None
                     _w_r_td.delete()
     kgrid = (int(data["nkx"]), int(data["nky"]), int(data["nkz"]))
     n_rmu, n_rmu_pad = int(data["n_rmu"]), int(data["n_rmu_pad"])
-    psi_restart = jax.jit(lambda v, c: jnp.concatenate([v[:, :n_val], c[:, :n_cond]], axis=1),
-                          out_shardings=NamedSharding(mesh_xy, P(None, None, None, "x")))(
-        data["psi_v_X"], data["psi_c_X"])
+    psi_restart = _concat_vc_band_kernel(
+        int(n_val), int(n_cond), NamedSharding(mesh_xy, P(None, None, None, "x"))
+    )(data["psi_v_X"], data["psi_c_X"])
     cfg = LorraxConfig.from_input_file(input_file)
     deck_wfn = WfnLoader(cfg.paths.wfn_file)
     try:

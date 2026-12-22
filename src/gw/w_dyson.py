@@ -54,16 +54,21 @@ def solve_local_hpd_or_lu(a, b):
     eps = float(jnp.finfo(real_dtype).eps)
     a_scale = jnp.max(jnp.abs(a), axis=(-2, -1))
     herm_err = jnp.max(jnp.abs(a - jnp.conj(jnp.swapaxes(a, -1, -2))), axis=(-2, -1))
-    tol = (16.0 * math.sqrt(float(max(1, n))) * eps) * a_scale
+    tol_rel = 16.0 * math.sqrt(float(max(1, n))) * eps
+    tol = tol_rel * a_scale
     is_herm = jnp.all(jnp.isfinite(a_scale) & (a_scale > 0.0) & (herm_err <= tol))
     is_complex = bool(jnp.iscomplexobj(a))
+    # Tie Cholesky diagonal floor to precision/hermiticity tolerance so lightly damped
+    # or f32/c64 near-singular operators always fall back to exact LU (physical static/imag
+    # Dyson I - X >= I has diag_l >= 1.0, unaffected by this guard).
+    min_diag_rel = max(1e-5, 1e2 * math.sqrt(tol_rel))
 
     def _try_hpd(_):
         a_h = 0.5 * (a + jnp.conj(jnp.swapaxes(a, -1, -2)))
         chol = jnp.linalg.cholesky(a_h)
         diag_l = jnp.real(jnp.diagonal(chol, axis1=-2, axis2=-1))
         min_diag = (
-            jnp.asarray(1e-10, dtype=real_dtype)
+            jnp.asarray(min_diag_rel, dtype=real_dtype)
             * jnp.sqrt(a_scale)[..., None]
         )
         chol_ok = jnp.all(jnp.isfinite(chol)) & jnp.all(diag_l > min_diag)
@@ -233,12 +238,10 @@ def _fused_batch_sym_dyson_program(
 
     Replaces 7 distributed SUMMA ``panel_matmul`` calls + resharded LU solve with
     ONE fused ``all_to_all`` over ``('x', 'y')``, rank-local ``dyson_sym_wc`` /
-    ``dyson_sym_pair`` (using ``jnp.matmul`` + ``distrib_la.solve_local``), and
+    ``dyson_sym_pair`` (using ``jnp.matmul`` + :func:`solve_local_hpd_or_lu`), and
     ONE fused return ``all_to_all`` (or zero return collective when
     ``output_layout == 'batch'``).
     """
-    from distrib_la import solve_local
-
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     p_size = px * py
     face_spec = P(None, "x", "y")
@@ -261,6 +264,11 @@ def _fused_batch_sym_dyson_program(
         if p_size == 1:
             return arrs
         b_pad, m_loc, n_loc = arrs[0].shape
+        if int(b_pad) < p_size or int(b_pad) % p_size != 0:
+            raise ValueError(
+                f"_fused_batch_sym_dyson_program._to_batch: padded batch b_pad={b_pad} "
+                f"must be a positive multiple of mesh size P={p_size}"
+            )
         k_loc = b_pad // p_size
         n_in = len(arrs)
         cat = jax.lax.all_to_all(
@@ -276,6 +284,11 @@ def _fused_batch_sym_dyson_program(
         if p_size == 1:
             return arrs
         k_loc, m_full, n_full = arrs[0].shape
+        if int(k_loc) < 1 or int(m_full) % px != 0 or int(n_full) % py != 0:
+            raise ValueError(
+                f"_fused_batch_sym_dyson_program._to_face: local shape {(k_loc, m_full, n_full)} "
+                f"is incompatible with {px}x{py} mesh"
+            )
         m_loc, n_loc = m_full // px, n_full // py
         packed = [
             jnp.transpose(
@@ -297,12 +310,12 @@ def _fused_batch_sym_dyson_program(
         if has_dchi:
             wc_loc, dwc_loc = dyson_sym_pair(
                 mats[0], mats[1], mats[2],
-                n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local, eye=eye,
+                n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local_hpd_or_lu, eye=eye,
             )
             return _to_face((wc_loc, dwc_loc)) if on_face else (wc_loc, dwc_loc)
         wc_loc = dyson_sym_wc(
             mats[0], mats[1],
-            n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local, eye=eye,
+            n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local_hpd_or_lu, eye=eye,
         )
         return _to_face((wc_loc,))[0] if on_face else wc_loc
 
@@ -313,6 +326,21 @@ def _fused_batch_sym_dyson_program(
     )
 
 
+_SYM_DYSON_PANEL_K_TARGET = 512
+_SYM_DYSON_PANEL_CAP_MAX = 256 << 20
+
+
+def _sym_dyson_panel_cap_bytes(mesh_xy: Mesh, n_ext: int, batch_width: int = 1) -> int:
+    """SUMMA panel budget targeting ``K_TARGET = 512`` columns/step (capped at 256 MiB)."""
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    m_loc = max(1, int(n_ext) // px)
+    n_loc = max(1, int(n_ext) // py)
+    tile_bytes = 16 * max(m_loc * n_loc, m_loc + n_loc)
+    k_target_bytes = 16 * _SYM_DYSON_PANEL_K_TARGET * (m_loc + n_loc)
+    bw = max(1, int(batch_width))
+    return max(1, min(bw * max(tile_bytes, k_target_bytes), _SYM_DYSON_PANEL_CAP_MAX))
+
+
 @lru_cache(maxsize=32)
 def _sym_dyson_prep_1q_program(
     mesh_xy: Mesh, n_ext: int, donate_chi: bool = True, batch_width: int = 1,
@@ -321,8 +349,7 @@ def _sym_dyson_prep_1q_program(
     from distrib_la import cuda_lhs_jit, panel_matmul
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
-    panel_cap = max(1, min(max(1, int(batch_width)) * int(tile_bytes), 256 << 20))
+    panel_cap = _sym_dyson_panel_cap_bytes(mesh_xy, n_ext, batch_width)
     nat = NamedSharding(mesh_xy, P(None, "x", "y"))
 
     @partial(jax.shard_map, mesh=mesh_xy, in_specs=P(None, "x", "y"),
@@ -354,9 +381,7 @@ def _sym_dyson_finish_wc_1q_program(mesh_xy: Mesh, n_ext: int, batch_width: int 
     """Compute ``W_c = H @ Y @ H`` on ``P(None, 'x', 'y')``, donating ``Y``."""
     from distrib_la import cuda_lhs_jit, panel_matmul
 
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
-    panel_cap = max(1, min(max(1, int(batch_width)) * int(tile_bytes), 256 << 20))
+    panel_cap = _sym_dyson_panel_cap_bytes(mesh_xy, n_ext, batch_width)
     nat = NamedSharding(mesh_xy, P(None, "x", "y"))
 
     @cuda_lhs_jit(
@@ -378,9 +403,7 @@ def _sym_dyson_add_hh_1q_program(
     """Compute ``W = W_c + H @ H`` on ``P(None, 'x', 'y')``."""
     from distrib_la import cuda_lhs_jit, panel_matmul
 
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
-    panel_cap = max(1, min(max(1, int(batch_width)) * int(tile_bytes), 256 << 20))
+    panel_cap = _sym_dyson_panel_cap_bytes(mesh_xy, n_ext, batch_width)
     nat = NamedSharding(mesh_xy, P(None, "x", "y"))
 
     @cuda_lhs_jit(
@@ -414,9 +437,7 @@ def _sym_dyson_slope_1q_program(
     """Compute ``dW_c/ds = W @ (pref * dchi) @ W`` on ``P(None, 'x', 'y')``."""
     from distrib_la import cuda_lhs_jit, panel_matmul
 
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
-    panel_cap = max(1, min(max(1, int(batch_width)) * int(tile_bytes), 256 << 20))
+    panel_cap = _sym_dyson_panel_cap_bytes(mesh_xy, n_ext, batch_width)
     nat = NamedSharding(mesh_xy, P(None, "x", "y"))
     donate = (0,) if donate_w else ((1,) if donate_dchi else ())
 
@@ -693,10 +714,13 @@ def dyson_sym_sweep_1q(
     except Exception:
         avail_room = 0.0
 
+    _underfilled_batch = ranks >= 64 and n_q_list < max(1, ranks // 4)
     b_q = choose_q_batch_width(
         n_q_list, n_ext, mesh_xy, avail_room,
         matrices_per_q=6.0, max_mult=16,
-        allow_batch_reshard=bool(isinstance(p, _DlaPlan) and eff_route != "distributed"),
+        allow_batch_reshard=bool(
+            isinstance(p, _DlaPlan) and eff_route != "distributed" and not _underfilled_batch
+        ),
     )
     lu_ws_est = (
         int(p.external_lu_workspace(n_ext, np.complex128))

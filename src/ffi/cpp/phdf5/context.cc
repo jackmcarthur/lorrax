@@ -4,7 +4,7 @@
 //   LORRAX_PHDF5_STRIPE_SIZE_FS   Lustre striping_unit (default: 1->4 MiB ramp)
 //   LORRAX_PHDF5_CB_BUFFER_SIZE   ROMIO cb_buffer_size (default: 33554432 = 32 MiB)
 //   LORRAX_PHDF5_CB_NODES         ROMIO cb_nodes (default: clamp(stripe_count,1,P), never 0)
-//   LORRAX_PHDF5_RO_COLL_METADATA Opt-in collective metadata on read-only opens (default: 0)
+//   LORRAX_PHDF5_RO_COLL_METADATA Collective metadata on read-only opens (default: 0 for P<64, 1 for P>=64)
 //   LORRAX_DEBUG_PRINT            native diagnostic/timing output
 
 #include <algorithm>
@@ -145,7 +145,7 @@ static long parse_byte_size_env(const char* name, const char* raw)
     return bytes;
 }
 
-static void populate_stripe_hints(int world_size, int mode_flag, MPI_Info info)
+static void populate_stripe_hints(int world_size, int mode_flag, MPI_Info info, int nnodes = 0)
 {
     auto info_set = [&](const char* key, const char* val) {
         MPI_Info_set(info, const_cast<char*>(key), const_cast<char*>(val));
@@ -220,6 +220,20 @@ static void populate_stripe_hints(int world_size, int mode_flag, MPI_Info info)
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%ld", cb_nodes);
             info_set("cb_nodes", buf);
+        }
+        // At P >= 64 across multiple nodes, spread ROMIO aggregators evenly across nodes
+        // (*:<ceil(cb_nodes / nnodes)>) so cb_nodes / LORRAX_PHDF5_CB_NODES is honored
+        // without clustering aggregators onto the first few nodes or collapsing 1-node jobs.
+        if (world_size >= 64) {
+            if (nnodes > 1) {
+                const long per_node = std::max(1L, (cb_nodes + nnodes - 1) / nnodes);
+                char cfg[32];
+                std::snprintf(cfg, sizeof(cfg), "*:%ld", per_node);
+                info_set("cb_config_list", cfg);
+            } else if (nnodes <= 0 && world_size >= 512) {
+                // Fallback when called without MPI topology (e.g. unit harness at P >= 512).
+                info_set("cb_config_list", "*:1");
+            }
         }
     }
 }
@@ -506,6 +520,38 @@ static void abandon_partial_ctx(PhdfCtx* ctx, MPI_Info* info) noexcept
     delete ctx;
 }
 
+static int detect_node_count(MPI_Comm comm, int world_size)
+{
+    if (world_size <= 1) return 1;
+    static std::mutex g_node_mu;
+    static int g_cached_world = -1;
+    static int g_cached_nodes = 1;
+    {
+        std::lock_guard<std::mutex> lk(g_node_mu);
+        if (g_cached_world == world_size) return g_cached_nodes;
+    }
+    int is_node_root = 1;
+    MPI_Comm shm = MPI_COMM_NULL;
+    if (MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &shm) == MPI_SUCCESS &&
+        shm != MPI_COMM_NULL) {
+        int shm_rank = 0;
+        MPI_Comm_rank(shm, &shm_rank);
+        is_node_root = (shm_rank == 0) ? 1 : 0;
+        MPI_Comm_free(&shm);
+    }
+    int nodes = 1;
+    if (MPI_Allreduce(&is_node_root, &nodes, 1, MPI_INT, MPI_SUM, comm) != MPI_SUCCESS) {
+        nodes = 1;
+    }
+    nodes = std::max(1, nodes);
+    {
+        std::lock_guard<std::mutex> lk(g_node_mu);
+        g_cached_world = world_size;
+        g_cached_nodes = nodes;
+    }
+    return nodes;
+}
+
 static PhdfCtx* open_ctx_impl(const std::string& path, int p, int q,
                               int rank, int world_size, int mode_flag,
                               PhdfCtx** ctx_out, MPI_Info* info_out)
@@ -522,11 +568,14 @@ static PhdfCtx* open_ctx_impl(const std::string& path, int p, int q,
     ctx->timing_enabled = env_flag("LORRAX_DEBUG_PRINT", false);
     ctx->use_collective_read  = true;
     ctx->use_collective_write = true;
-    // Collective metadata for writable opens avoids MDS storms; read-only stays
-    // independent by default so Cray MPICH ROMIO does not stall on read-only opens
-    // (opt-in via LORRAX_PHDF5_RO_COLL_METADATA=1 for large-P read-only MDS relief).
-    ctx->coll_metadata        = (mode_flag != 2) ||
-                                env_flag("LORRAX_PHDF5_RO_COLL_METADATA", false);
+    // Collective metadata for writable opens avoids MDS storms; at P >= 64 default
+    // read-only opens to collective metadata too (opt-out via LORRAX_PHDF5_RO_COLL_METADATA=0),
+    // while smaller jobs stay independent by default (opt-in via LORRAX_PHDF5_RO_COLL_METADATA=1).
+    const bool ro_coll_metadata =
+        (ctx->world_size >= 64)
+            ? env_flag("LORRAX_PHDF5_RO_COLL_METADATA", true)
+            : env_flag("LORRAX_PHDF5_RO_COLL_METADATA", false);
+    ctx->coll_metadata        = (mode_flag != 2) || ro_coll_metadata;
     ctx->align_threshold      = size_t{4} << 20;
     ctx->align_length         = ctx->align_threshold;
     // HDF5's MPI-IO VFD internally dups MPI_COMM_WORLD; no outer dup needed.
@@ -536,7 +585,8 @@ static PhdfCtx* open_ctx_impl(const std::string& path, int p, int q,
     MPI_Info info = MPI_INFO_NULL;
     MPI_Info_create(&info);
     *info_out = info;
-    populate_stripe_hints(ctx->world_size, mode_flag, info);
+    const int nnodes = detect_node_count(ctx->comm, ctx->world_size);
+    populate_stripe_hints(ctx->world_size, mode_flag, info, nnodes);
 
     ctx->fapl_id = H5Pcreate(H5P_FILE_ACCESS);
     throw_if(ctx->fapl_id, "H5Pcreate(FILE_ACCESS)");

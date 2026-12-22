@@ -2145,21 +2145,21 @@ def _block_qr_row_block(W_blk, mesh: Mesh | None = None):
     zero = jnp.asarray(0.0, dtype=real_dtype)
     eps_f = float(jnp.finfo(real_dtype).eps)
     eps = jnp.asarray(eps_f, dtype=real_dtype)
-    tol1 = jnp.asarray(
-        min(0.25, max(1.0e-6, 10.0 * math.sqrt(max(p, 1) * eps_f))),
-        dtype=real_dtype,
-    )
+    tol1_f = min(0.25, max(1.0e-6, 10.0 * math.sqrt(max(p, 1) * eps_f)))
+    tol1 = jnp.asarray(tol1_f, dtype=real_dtype)
     tiny_norm = jnp.asarray(
         math.sqrt(float(jnp.finfo(real_dtype).tiny)) * 100.0,
         dtype=real_dtype,
     )
     eye_p = jnp.eye(p, dtype=W_blk.dtype)
 
-    # Pass 1: column-equilibrated Gram G_Y = D^{-1} (A^H A) D^{-1} = L1 L1^H.
-    g_raw = jnp.tensordot(jnp.conj(W_blk), W_blk, axes=(vec_axes, vec_axes))
-    g_raw = 0.5 * (g_raw + jnp.conj(g_raw.T))
-    d_sq = jnp.maximum(jnp.real(jnp.diag(g_raw)).astype(real_dtype), zero)
-    d_col = jnp.sqrt(d_sq)
+    # Column equilibration for multi-RHS blocks spanning wide residual norms.
+    d_sq = jnp.sum(
+        W_blk.real * W_blk.real + W_blk.imag * W_blk.imag, axis=vec_axes,
+    ).astype(real_dtype) if jnp.iscomplexobj(W_blk) else jnp.sum(
+        W_blk * W_blk, axis=vec_axes,
+    ).astype(real_dtype)
+    d_col = jnp.sqrt(jnp.maximum(d_sq, zero))
     d_max = jnp.max(d_col)
     col_cut = jnp.maximum(jnp.asarray(100.0 * eps_f, dtype=real_dtype) * d_max, tiny_norm)
     col_active = d_col > col_cut
@@ -2169,49 +2169,66 @@ def _block_qr_row_block(W_blk, mesh: Mesh | None = None):
         jnp.asarray(1.0, dtype=real_dtype) / jnp.where(col_active, d_col, jnp.asarray(1.0, dtype=real_dtype)),
         zero,
     )
-    g1 = (inv_d[:, None] * g_raw) * inv_d[None, :]
-    g1 = 0.5 * (g1 + jnp.conj(g1.T))
-    l1 = jnp.linalg.cholesky(g1)
-    d1 = jnp.real(jnp.diag(l1)).astype(real_dtype)
-    d1_max = jnp.max(d1)
-    d1_min = jnp.min(d1)
-    ok1 = (
-        all_cols_active
-        & jnp.all(jnp.isfinite(l1))
-        & (d1_max > zero)
-        & (d1_min > tol1 * d1_max)
-    )
-    from distrib_la import tri_solve_local
 
-    l1_safe = jnp.where(ok1, l1, eye_p)
-    inv_l1_conj = tri_solve_local(
-        jnp.conj(l1_safe), eye_p, transpose=False, conjugate=False,
-    )
-    t1 = (inv_l1_conj * inv_d[None, :]).astype(W_blk.dtype)
-    q1 = jnp.tensordot(t1, W_blk, axes=(1, 0))
+    if not _multi_rank:
+        from distrib_la import batched_chol_qr2
 
-    # Pass 2: G2 = Q1_col^H Q1_col = L2 L2^H, Q2 = (L2^*)^{-1} Q1, R = L2^H L1^H D.
-    g2 = jnp.tensordot(jnp.conj(q1), q1, axes=(vec_axes, vec_axes))
-    g2 = 0.5 * (g2 + jnp.conj(g2.T))
-    l2 = jnp.linalg.cholesky(g2)
-    d2 = jnp.real(jnp.diag(l2)).astype(real_dtype)
-    d2_min = jnp.min(d2)
-    ortho_defect = jnp.max(jnp.abs(g2 - eye_p)).astype(real_dtype)
-    ok2 = (
-        ok1
-        & jnp.all(jnp.isfinite(l2))
-        & (d2_min > jnp.asarray(0.5, dtype=real_dtype))
-        & (ortho_defect < jnp.asarray(1.0e-2, dtype=real_dtype))
-    )
-    l2_safe = jnp.where(ok2, l2, eye_p)
-    inv_l2_conj = tri_solve_local(
-        jnp.conj(l2_safe), eye_p, transpose=False, conjugate=False,
-    )
-    q2 = jnp.tensordot(inv_l2_conj.astype(W_blk.dtype), q1, axes=(1, 0))
-    r_fast = (
-        jnp.matmul(jnp.conj(l2_safe.T), jnp.conj(l1_safe.T))
-        * d_col[None, :]
-    ).astype(W_blk.dtype)
+        bcast_d = (slice(None),) + (None,) * len(vec_axes)
+        y_col = (W_blk * inv_d[bcast_d]).reshape(p, -1).T
+        q_col, r_y, ok_chol = batched_chol_qr2(
+            y_col, rcond=tol1_f, return_r=True, return_ok=True, fallback_qr=False,
+        )
+        ok2 = all_cols_active & ok_chol
+        q2 = q_col.T.reshape(W_blk.shape)
+        r_fast = (r_y * d_col[None, :]).astype(W_blk.dtype)
+    else:
+        # Sharded multi-device path: keep all vector contractions in tensordot so
+        # W_blk is never reshaped/gathered onto one rank before Gram reduction.
+        g_raw = jnp.tensordot(jnp.conj(W_blk), W_blk, axes=(vec_axes, vec_axes))
+        g_raw = 0.5 * (g_raw + jnp.conj(g_raw.T))
+        g1 = (inv_d[:, None] * g_raw) * inv_d[None, :]
+        g1 = 0.5 * (g1 + jnp.conj(g1.T))
+        l1 = jnp.linalg.cholesky(g1)
+        d1 = jnp.real(jnp.diag(l1)).astype(real_dtype)
+        d1_max = jnp.max(d1)
+        d1_min = jnp.min(d1)
+        ok1 = (
+            all_cols_active
+            & jnp.all(jnp.isfinite(l1))
+            & (d1_max > zero)
+            & (d1_min > tol1 * d1_max)
+        )
+        from distrib_la import tri_solve_local
+
+        l1_safe = jnp.where(ok1, l1, eye_p)
+        inv_l1_conj = tri_solve_local(
+            jnp.conj(l1_safe), eye_p, transpose=False, conjugate=False,
+        )
+        t1 = (inv_l1_conj * inv_d[None, :]).astype(W_blk.dtype)
+        q1 = jnp.tensordot(t1, W_blk, axes=(1, 0))
+
+        # Pass 2: G2 = Q1_col^H Q1_col = L2 L2^H, Q2 = (L2^*)^{-1} Q1, R = L2^H L1^H D.
+        g2 = jnp.tensordot(jnp.conj(q1), q1, axes=(vec_axes, vec_axes))
+        g2 = 0.5 * (g2 + jnp.conj(g2.T))
+        l2 = jnp.linalg.cholesky(g2)
+        d2 = jnp.real(jnp.diag(l2)).astype(real_dtype)
+        d2_min = jnp.min(d2)
+        ortho_defect = jnp.max(jnp.abs(g2 - eye_p)).astype(real_dtype)
+        ok2 = (
+            ok1
+            & jnp.all(jnp.isfinite(l2))
+            & (d2_min > jnp.asarray(0.5, dtype=real_dtype))
+            & (ortho_defect < jnp.asarray(1.0e-2, dtype=real_dtype))
+        )
+        l2_safe = jnp.where(ok2, l2, eye_p)
+        inv_l2_conj = tri_solve_local(
+            jnp.conj(l2_safe), eye_p, transpose=False, conjugate=False,
+        )
+        q2 = jnp.tensordot(inv_l2_conj.astype(W_blk.dtype), q1, axes=(1, 0))
+        r_fast = (
+            jnp.matmul(jnp.conj(l2_safe.T), jnp.conj(l1_safe.T))
+            * d_col[None, :]
+        ).astype(W_blk.dtype)
 
     def _svqb_once(w_in):
         g = jnp.tensordot(jnp.conj(w_in), w_in, axes=(vec_axes, vec_axes))
@@ -2245,14 +2262,78 @@ def _block_qr_row_block(W_blk, mesh: Mesh | None = None):
     return jax.lax.cond(ok2, lambda _: (q2, r_fast), _svqb_fallback, None)
 
 
+_GMRES_ORTHO_PLAN_CACHE: dict = {}
+
+
+def _resolve_gmres_ortho_plan(
+    m_rows: int, p: int, b, rhs_axis: int, mesh: Mesh | None,
+):
+    """Resolve and cache ``distrib_la.plan_orthogonalization`` for concrete complex128 GMRES."""
+    if (
+        isinstance(b, jax.core.Tracer)
+        or b.ndim < 2
+        or b.dtype != jnp.complex128
+        or not jax.config.x64_enabled
+        or int(m_rows) < 1
+        or int(p) < 1
+    ):
+        return None, None
+    vec_sh = None
+    sh = getattr(b, "sharding", None)
+    if isinstance(sh, NamedSharding):
+        m_sh = sh.mesh
+        if int(m_sh.size) > 1:
+            spec_b = tuple(sh.spec) + (None,) * (b.ndim - len(sh.spec))
+            rhs_ax = int(rhs_axis) % b.ndim
+            p_spec = (spec_b[rhs_ax],) + spec_b[:rhs_ax] + spec_b[rhs_ax + 1:]
+            if p_spec[0] is not None:
+                return None, None
+            used = {
+                ax for item in p_spec[1:] if item is not None
+                for ax in (item if isinstance(item, tuple) else (item,))
+            }
+            required = {ax for ax, sz in m_sh.shape.items() if sz > 1}
+            if not required.issubset(used):
+                return None, None
+            vec_sh = NamedSharding(m_sh, P(*p_spec))
+    elif isinstance(mesh, Mesh) and int(mesh.size) > 1:
+        return None, None
+
+    from distrib_la import mesh_key, plan_orthogonalization
+
+    sh_key = (
+        None if vec_sh is None
+        else (mesh_key(vec_sh.mesh), tuple(vec_sh.spec))
+    )
+    cache_key = (int(m_rows), int(p), sh_key)
+    ortho_fn = _GMRES_ORTHO_PLAN_CACHE.get(cache_key)
+    if ortho_fn is None:
+        try:
+            ortho_fn = plan_orthogonalization(
+                capacity=int(m_rows),
+                max_block_size=int(p),
+                vector_sharding=vec_sh,
+            )
+            _GMRES_ORTHO_PLAN_CACHE[cache_key] = ortho_fn
+        except (ValueError, RuntimeError, TypeError) as exc:
+            if "GATE " in str(exc):
+                raise
+            return None, None
+    return ortho_fn, vec_sh
+
+
 @partial(
     jax.jit,
-    static_argnames=("matvec", "max_iter", "rhs_axis", "resid_relative_to", "mesh"),
+    static_argnames=(
+        "matvec", "max_iter", "rhs_axis", "resid_relative_to",
+        "mesh", "ortho_fn", "ortho_sharding",
+    ),
 )
 def _gmres_solve_block_jit(matvec, b, diag_h, z, operands, max_iter, tol, *,
                            rhs_axis: int = 0, x0=None,
                            resid_relative_to: str = "b", deflation=None,
-                           mesh: Mesh | None = None):
+                           mesh: Mesh | None = None,
+                           ortho_fn=None, ortho_sharding=None):
     if resid_relative_to not in ("b", "r0"):
         raise ValueError(
             f"resid_relative_to must be 'b' or 'r0', got {resid_relative_to!r}")
@@ -2340,7 +2421,18 @@ def _gmres_solve_block_jit(matvec, b, diag_h, z, operands, max_iter, tol, *,
             return w2, jnp.pad(h_tot, ((0, m_rows - bsize * p), (0, 0)))
         return _run
 
+    def _proj_h_branch(bsize):
+        def _run(args):
+            delta_in, V_in = args
+            Vs = V_in[:bsize]  # (bsize, p, *vec_shape)
+            h_tot = jnp.tensordot(
+                jnp.conj(Vs), delta_in, axes=(k_vec_axes, vec_axes),
+            ).reshape(bsize * p, p)
+            return jnp.pad(h_tot, ((0, m_rows - bsize * p), (0, 0)))
+        return _run
+
     cgs2_branches = tuple(_cgs2_branch(bs) for bs in v_buckets)
+    proj_h_branches = tuple(_proj_h_branch(bs) for bs in v_buckets)
 
     def cond(state):
         k, rel, *_ = state
@@ -2356,8 +2448,24 @@ def _gmres_solve_block_jit(matvec, b, diag_h, z, operands, max_iter, tol, *,
         W_orig = _apply_shifted_matvec(matvec, Z_orig, z, operands).astype(b.dtype)
         W_blk = jnp.moveaxis(W_orig, rhs_axis, 0)
 
-        # Active-prefix block CGS2 over V[:bsize].
-        if len(cgs2_branches) == 1:
+        # Active-subspace CGS2 via distrib_la.plan_orthogonalization when planned,
+        # else bucketed block CGS2 over V[:bsize].
+        if ortho_fn is not None:
+            V_flat = V.reshape((m_rows,) + vec_shape)
+            W_in_o = W_blk
+            if ortho_sharding is not None:
+                V_flat = jax.lax.with_sharding_constraint(V_flat, ortho_sharding)
+                W_in_o = jax.lax.with_sharding_constraint(W_in_o, ortho_sharding)
+            active_rows = (k + jnp.int32(1)) * jnp.int32(p)
+            W_orth = ortho_fn(V_flat, W_in_o, active_rows)
+            delta_w = W_blk - W_orth
+            if len(proj_h_branches) == 1:
+                h_panel = proj_h_branches[0]((delta_w, V))
+            else:
+                bidx = sum(((k + 1) > bs).astype(jnp.int32) for bs in v_buckets[:-1])
+                h_panel = jax.lax.switch(bidx, proj_h_branches, (delta_w, V))
+            W_blk = W_orth
+        elif len(cgs2_branches) == 1:
             W_blk, h_panel = cgs2_branches[0]((W_blk, V))
         else:
             bidx = sum(((k + 1) > bs).astype(jnp.int32) for bs in v_buckets[:-1])
@@ -2519,9 +2627,16 @@ def gmres_solve_block(matvec, b, diag_h, z, operands, max_iter, tol, *,
         if not isinstance(_cand, Mesh):
             _cand = getattr(getattr(diag_h, "sharding", None), "mesh", None)
         mesh = _cand if isinstance(_cand, Mesh) else None
+    max_it_i = int(max_iter)
+    p_blk = int(b.shape[int(rhs_axis) % b.ndim]) if b.ndim >= 1 else 0
+    ortho_fn, ortho_sh = (
+        _resolve_gmres_ortho_plan((max_it_i + 1) * p_blk, p_blk, b, rhs_axis, mesh)
+        if max_it_i >= 1 else (None, None)
+    )
     return _gmres_solve_block_jit(
         matvec, b, diag_h, z, operands, max_iter, tol,
         rhs_axis=rhs_axis, x0=x0, resid_relative_to=resid_relative_to,
         deflation=deflation, mesh=mesh,
+        ortho_fn=ortho_fn, ortho_sharding=ortho_sh,
     )
 

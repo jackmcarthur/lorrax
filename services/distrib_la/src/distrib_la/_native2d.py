@@ -348,37 +348,34 @@ def _lu_kernel(mesh, n, nrhs, width):
     """Tournament-pivoted blocked CALU ``P A = L U`` and ``U X = L^-1 P B`` on x/y faces.
 
     Replaces column-by-column GEPP collectives with communication-avoiding tournament
-    pivoting (CALU): each panel runs local candidate selection, ONE ``lax.all_gather('x')``
-    of packed candidate rows, deterministic pure-JAX global tournament selection, an exact
-    bijective row permutation composition, ONE fused ``lax.psum('x')`` swap across
-    ``(a, b, panel)`` (which also yields ``a_rows``, eliminating ``row_panel``), BLAS-3
-    ``solve_triangular`` (non-conjugate ``trans='T'``) for ``L_21``, and local trailing
-    GEMMs.  Storage consists of local faces and fixed-width row/column panels, never a
-    replicated full matrix.
+    pivoting (CALU): each panel runs BLAS-3/LAPACK ``jax.lax.linalg.lu`` local candidate
+    selection (skipping fully factored ranks), an ``O(width^2)`` binary-tree ``ppermute``
+    tournament reduction along ``'x'`` (zero ``all_gather``, ``O(log sqrt(P))`` depth),
+    an exact bijective row permutation composition, ONE fused pytree ``lax.psum('x')`` swap
+    across ``(a, b, panel)`` (which also yields ``a_rows``, eliminating ``row_panel``), a
+    single ``jax.lax.linalg.lu`` diagonal factorization composing its local pivot ``P_loc``
+    into ``(a, b)`` with explicit scale-aware singular->NaN poisoning, BLAS-3
+    ``solve_triangular`` (non-conjugate ``trans='T'``) for ``L_21``, and a single full-tile
+    trailing GEMM ``A_22 -= L_21 @ U_12``.  Storage consists of local faces and fixed-width
+    row/column panels, never a replicated full matrix.
     """
     key = ("solve_lu", mesh_key(mesh), n, nrhs, width)
     if key in _KERNEL_CACHE:
         return _KERNEL_CACHE[key]
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    m, nc, rc = n // px, n // py, nrhs // py
+    m, nc = n // px, n // py
     panels = -(-n // width)
-    k_cand = min(m, width)
 
     @partial(shard_map, mesh=mesh,
              in_specs=(P(None, "x", "y"), P(None, "x", "y")),
              out_specs=P(None, "x", "y"), check_vma=False)
     def local(a, rhs):
         x, y = lax.axis_index("x"), lax.axis_index("y")
+        is_r0 = (x == 0) & (y == 0)
         local_idx_m = jnp.arange(m, dtype=jnp.int32)
         rows = (x * m + local_idx_m).astype(jnp.int32)
         columns = (y * nc + jnp.arange(nc, dtype=jnp.int32)).astype(jnp.int32)
         slots = jnp.arange(width, dtype=jnp.int32)
-        # Active-slab blocking skips already-factored regions in trailing GEMMs
-        # and triangular substitutions (~2.7x fewer trailing FLOPs, bounded temps).
-        nr_slabs = min(8, max(1, m // 64))
-        nc_slabs = min(8, max(1, nc // 64))
-        rb, rem_r = divmod(m, nr_slabs)
-        cb, rem_c = divmod(nc, nc_slabs)
 
         def column_panel(a, start):
             col = start + slots
@@ -413,189 +410,126 @@ def _lu_kernel(mesh, n, nrhs, width):
                              jnp.eye(width, dtype=panel.dtype))
 
         def update_trailing(a, lower, upper, start):
-            r0 = jnp.clip(start + width - x * m, 0, m)
-            c0 = jnp.clip(start + width - y * nc, 0, nc)
-
-            def _apply(a_in):
-                if nr_slabs == 1 and nc_slabs == 1:
-                    return a_in - lower @ upper
-                ri0 = jnp.minimum(r0 // rb, nr_slabs)
-                ci0 = jnp.minimum(c0 // cb, nc_slabs)
-
-                def _rect(mat, r_off, r_sz, c_off, c_sz):
-                    r_off = jnp.int32(r_off)
-                    c_off = jnp.int32(c_off)
-                    l_sl = lax.dynamic_slice_in_dim(lower, r_off, r_sz, axis=0)
-                    u_sl = lax.dynamic_slice_in_dim(upper, c_off, c_sz, axis=1)
-                    a_sl = lax.dynamic_slice(mat, (r_off, c_off), (r_sz, c_sz))
-                    return lax.dynamic_update_slice(mat, a_sl - l_sl @ u_sl, (r_off, c_off))
-
-                def _row_slab(ri, mat):
-                    r_off = ri * rb
-                    mat = lax.fori_loop(
-                        ci0, nc_slabs,
-                        lambda ci, cur: _rect(cur, r_off, rb, ci * cb, cb),
-                        mat)
-                    if rem_c > 0:
-                        mat = _rect(mat, r_off, rb, nc_slabs * cb, rem_c)
-                    return mat
-
-                a_out = lax.fori_loop(ri0, nr_slabs, _row_slab, a_in)
-                if rem_r > 0:
-                    r_off = nr_slabs * rb
-                    a_out = lax.fori_loop(
-                        ci0, nc_slabs,
-                        lambda ci, cur: _rect(cur, r_off, rem_r, ci * cb, cb),
-                        a_out)
-                    if rem_c > 0:
-                        a_out = _rect(a_out, r_off, rem_r, nc_slabs * cb, rem_c)
-                return a_out
-
-            return lax.cond((r0 < m) & (c0 < nc), _apply, lambda a_in: a_in, a)
+            del start
+            # Single full-tile GEMM (lower/upper are already zeroed on factored prefix);
+            # XLA fuses `a - lower @ upper` in place without carrying `a` through lax.cond
+            # (Rule K-2), keeping HBM minimal and zero critical-path penalty at panel sync.
+            return a - lower @ upper
 
         def update_rhs(b, panel, z, start, *, backward):
-            if backward:
-                r1 = jnp.clip(start - x * m, 0, m)
-
-                def _apply_bwd(b_in):
-                    if nr_slabs == 1:
-                        return b_in - panel @ z
-                    ri_end = jnp.minimum((r1 + rb - 1) // rb, nr_slabs)
-
-                    def _slab(ri, cur):
-                        r_off = ri * rb
-                        p_sl = lax.dynamic_slice_in_dim(panel, r_off, rb, axis=0)
-                        b_sl = lax.dynamic_slice_in_dim(cur, r_off, rb, axis=0)
-                        return lax.dynamic_update_slice_in_dim(cur, b_sl - p_sl @ z, r_off, axis=0)
-
-                    b_out = lax.fori_loop(0, ri_end, _slab, b_in)
-                    if rem_r > 0:
-                        r_off = nr_slabs * rb
-                        b_out = lax.cond(
-                            r1 > r_off,
-                            lambda cur: lax.dynamic_update_slice_in_dim(
-                                cur,
-                                lax.dynamic_slice_in_dim(cur, r_off, rem_r, axis=0)
-                                - lax.dynamic_slice_in_dim(panel, r_off, rem_r, axis=0) @ z,
-                                r_off, axis=0),
-                            lambda cur: cur,
-                            b_out)
-                    return b_out
-
-                return lax.cond(r1 > 0, _apply_bwd, lambda b_in: b_in, b)
-
-            r0 = jnp.clip(start + width - x * m, 0, m)
-
-            def _apply_fwd(b_in):
-                if nr_slabs == 1:
-                    return b_in - panel @ z
-                ri0 = jnp.minimum(r0 // rb, nr_slabs)
-
-                def _slab(ri, cur):
-                    r_off = ri * rb
-                    p_sl = lax.dynamic_slice_in_dim(panel, r_off, rb, axis=0)
-                    b_sl = lax.dynamic_slice_in_dim(cur, r_off, rb, axis=0)
-                    return lax.dynamic_update_slice_in_dim(cur, b_sl - p_sl @ z, r_off, axis=0)
-
-                b_out = lax.fori_loop(ri0, nr_slabs, _slab, b_in)
-                if rem_r > 0:
-                    r_off = nr_slabs * rb
-                    b_out = lax.dynamic_update_slice_in_dim(
-                        b_out,
-                        lax.dynamic_slice_in_dim(b_out, r_off, rem_r, axis=0)
-                        - lax.dynamic_slice_in_dim(panel, r_off, rem_r, axis=0) @ z,
-                        r_off, axis=0)
-                return b_out
-
-            return lax.cond(r0 < m, _apply_fwd, lambda b_in: b_in, b)
+            del start, backward
+            return b - panel @ z
 
         def one(pair):
             a, b = pair
             dtype = a.dtype
             eye_w = jnp.eye(width, dtype=dtype)
             zero_s = jnp.zeros((), dtype=dtype)
-            one_s = jnp.ones((), dtype=dtype)
             nan_s = jnp.asarray(jnp.nan, dtype=dtype)
             real_dtype = jnp.abs(zero_s).dtype
-            neg_one = jnp.asarray(-1.0, dtype=real_dtype)
-            zero_r = jnp.asarray(0.0, dtype=real_dtype)
-            real_max = jnp.asarray(jnp.finfo(real_dtype).max, dtype=real_dtype)
             n_i32 = jnp.int32(n)
             width_i32 = jnp.int32(width)
-            cand_idx = jnp.arange(px * k_cand, dtype=jnp.int32)
+            a_scale = jnp.max(jnp.abs(a))
+            if px * py > 1:
+                a_scale = lax.pmax(a_scale, ("x", "y"))
+            sing_tol = jnp.asarray(
+                max(16.0, min(64.0, 2.0 * math.sqrt(float(n)))) * float(jnp.finfo(real_dtype).eps),
+                dtype=real_dtype,
+            ) * a_scale
 
             def local_select(panel, start):
-                def step(j, carry):
-                    work, used, c_rows, c_vals = carry
-                    valid_j = (start + j) < n_i32
-                    col = work[:, j]
-                    mag_raw = jnp.abs(col)
-                    mag = jnp.where(
-                        ~used,
-                        jnp.nan_to_num(mag_raw, nan=zero_r, posinf=real_max),
-                        neg_one,
-                    )
-                    r_loc = jnp.argmax(mag).astype(jnp.int32)
-                    has_cand = valid_j & jnp.any(~used)
-                    piv_row = work[r_loc]
-                    piv_val = piv_row[j]
-                    used_next = used | (has_cand & (local_idx_m == r_loc))
-                    nonzero = has_cand & (piv_val != zero_s)
-                    safe_piv = jnp.where(nonzero, piv_val, one_s)
-                    mult = jnp.where((~used_next) & nonzero, col / safe_piv, zero_s)
-                    upd = mult[:, None] * jnp.where(slots > j, piv_row, zero_s)[None, :]
-                    work = work - upd
-                    c_rows = c_rows.at[j].set(
-                        jnp.where(has_cand, rows[r_loc], n_i32)
-                    )
-                    c_vals = c_vals.at[j].set(
-                        jnp.where(has_cand, panel[r_loc], jnp.zeros(width, dtype=dtype))
-                    )
-                    return work, used_next, c_rows, c_vals
+                r_start_loc = jnp.clip(start - x * m, jnp.int32(0), jnp.int32(m))
+                n_active = jnp.int32(m) - r_start_loc
 
-                init_used = rows < start
-                init_rows = jnp.full((k_cand,), n_i32, dtype=jnp.int32)
-                init_vals = jnp.zeros((k_cand, width), dtype=dtype)
-                _, _, c_rows, c_vals = lax.fori_loop(
-                    0, k_cand, step, (panel, init_used, init_rows, init_vals)
-                )
-                return c_vals, c_rows
-
-            def global_select(all_vals, all_rows, start):
-                def step(j, carry):
-                    work, used, pivots = carry
-                    valid_j = (start + j) < n_i32
-                    col = work[:, j]
-                    mag_raw = jnp.abs(col)
-                    mag = jnp.where(
-                        ~used,
-                        jnp.nan_to_num(mag_raw, nan=zero_r, posinf=real_max),
-                        neg_one,
+                def _do_local(p_in):
+                    src_i = jnp.minimum(local_idx_m + r_start_loc, jnp.int32(m - 1))
+                    is_act_row = local_idx_m < n_active
+                    raw_shifted = p_in[src_i]
+                    work_panel = jnp.where(
+                        is_act_row[:, None] & jnp.isfinite(raw_shifted), raw_shifted, zero_s
                     )
-                    max_mag = jnp.max(mag)
-                    is_max = (~used) & (mag == max_mag)
-                    c_win = jnp.argmin(
-                        jnp.where(is_max, all_rows, jnp.int32(n + 1))
-                    ).astype(jnp.int32)
-                    piv_row = work[c_win]
-                    piv_val = piv_row[j]
-                    used_next = used | (valid_j & (cand_idx == c_win))
-                    nonzero = valid_j & (piv_val != zero_s)
-                    safe_piv = jnp.where(nonzero, piv_val, one_s)
-                    mult = jnp.where((~used_next) & nonzero, col / safe_piv, zero_s)
-                    upd = mult[:, None] * jnp.where(slots > j, piv_row, zero_s)[None, :]
-                    work = work - upd
-                    pivots = pivots.at[j].set(
-                        jnp.where(valid_j, all_rows[c_win], (start + j).astype(jnp.int32))
+                    _, _, perm = lax.linalg.lu(work_panel)
+                    # Stably compact active indices (< n_active) ahead of padded zero rows
+                    # so even an all-zero panel can never emit an inactive row index < start.
+                    is_act_p = perm < n_active
+                    pos_p = jnp.cumsum(is_act_p.astype(jnp.int32)) - jnp.int32(1)
+                    dst_p = jnp.where(is_act_p, pos_p, width_i32)
+                    sel_loc = jnp.zeros((width,), dtype=jnp.int32).at[dst_p].set(perm, mode="drop")
+                    orig_loc = jnp.clip(r_start_loc + sel_loc, jnp.int32(0), jnp.int32(m - 1))
+                    has_cand = (slots < n_active) & ((start + slots) < n_i32)
+                    c_rows = jnp.where(has_cand, rows[orig_loc], n_i32)
+                    c_vals = jnp.where(
+                        has_cand[:, None], p_in[orig_loc], jnp.zeros((width, width), dtype=dtype)
                     )
-                    return work, used_next, pivots
+                    return c_vals, c_rows
 
-                init_used = all_rows >= n_i32
-                init_pivots = (start + slots).astype(jnp.int32)
-                _, _, pivots = lax.fori_loop(
-                    0, width, step, (all_vals, init_used, init_pivots)
-                )
-                return pivots
+                def _empty_local(_):
+                    return (
+                        jnp.zeros((width, width), dtype=dtype),
+                        jnp.full((width,), n_i32, dtype=jnp.int32),
+                    )
+
+                return lax.cond(n_active > jnp.int32(0), _do_local, _empty_local, panel)
+
+            def global_select(cand_vals, cand_rows, start):
+                valid_slot = (start + slots) < n_i32
+                if px == 1:
+                    piv = jnp.where(valid_slot, cand_rows, (start + slots).astype(jnp.int32))
+                    if py > 1:
+                        piv = lax.psum(
+                            jnp.where(y == 0, piv, jnp.zeros((width,), dtype=jnp.int32)), "y"
+                        )  # exact-reduce: rank-y0 int32 pivot broadcast
+                    return piv
+
+                m2 = 2 * width
+
+                def _merge_pair(pair_m):
+                    cv, cr, pv, pr = pair_m
+                    av = jnp.concatenate((cv, pv), axis=0)
+                    ar = jnp.concatenate((cr, pr), axis=0)
+                    valid_c = ar < n_i32
+                    n_valid_c = jnp.sum(valid_c.astype(jnp.int32))
+                    c_pos = jnp.cumsum(valid_c.astype(jnp.int32)) - jnp.int32(1)
+                    c_dst = jnp.where(valid_c, c_pos, jnp.int32(m2))
+                    comp_rows = jnp.full((m2,), n_i32, dtype=jnp.int32).at[c_dst].set(
+                        ar, mode="drop"
+                    )
+                    comp_vals = jnp.zeros((m2, width), dtype=dtype).at[c_dst].set(
+                        av, mode="drop"
+                    )
+                    comp_safe = jnp.where(jnp.isfinite(comp_vals), comp_vals, zero_s)
+                    _, _, perm_g = lax.linalg.lu(comp_safe)
+                    is_act_g = perm_g < n_valid_c
+                    pos_g = jnp.cumsum(is_act_g.astype(jnp.int32)) - jnp.int32(1)
+                    dst_g = jnp.where(is_act_g, pos_g, width_i32)
+                    sel_g = jnp.zeros((width,), dtype=jnp.int32).at[dst_g].set(perm_g, mode="drop")
+                    out_valid = slots < n_valid_c
+                    out_rows = jnp.where(out_valid, comp_rows[sel_g], n_i32)
+                    out_vals = jnp.where(
+                        out_valid[:, None], comp_vals[sel_g], jnp.zeros((width, width), dtype=dtype)
+                    )
+                    return out_vals, out_rows
+
+                # O(width^2) binary-tree tournament along 'x' (ceil(log2(px)) ppermute steps,
+                # zero all_gather, bounded memory independent of P up to P=4096).
+                cur_vals, cur_rows = cand_vals, cand_rows
+                for s in range((px - 1).bit_length()):
+                    step = 1 << s
+                    perm_x = tuple((r, (r - step) % px) for r in range(px))
+                    partner_vals = lax.ppermute(cur_vals, "x", perm=perm_x)
+                    partner_rows = lax.ppermute(cur_rows, "x", perm=perm_x)
+                    do_merge = ((x % (2 * step)) == 0) & ((x + step) < px) & (y == 0)
+                    cur_vals, cur_rows = lax.cond(
+                        do_merge,
+                        _merge_pair,
+                        lambda p_in: (p_in[0], p_in[1]),
+                        (cur_vals, cur_rows, partner_vals, partner_rows),
+                    )
+                piv_r0 = jnp.where(valid_slot, cur_rows, (start + slots).astype(jnp.int32))
+                return lax.psum(
+                    jnp.where(is_r0, piv_r0, jnp.zeros((width,), dtype=jnp.int32)),
+                    ("x", "y"),
+                )  # exact-reduce: rank-(0,0) int32 pivot broadcast
 
             def compose_tournament(pivots, start):
                 # Exact bijective row permutation (targets <- origins) of length
@@ -637,59 +571,85 @@ def _lu_kernel(mesh, n, nrhs, width):
                 start = lax.optimization_barrier(jnp.int32(i * width))
                 panel = column_panel(a, start)
 
-                # 1. Local tournament candidate selection + ONE all_gather across 'x'.
+                # 1. Local tournament candidate selection + O(width^2) binary-tree reduction along 'x'.
                 cand_vals, cand_rows = local_select(panel, start)
-                packed_local = jnp.concatenate(
-                    (cand_vals, cand_rows.astype(dtype)[:, None]), axis=1
-                )
-                gathered = lax.all_gather(packed_local, "x", axis=0, tiled=True)
-                all_vals = gathered[:, :width]
-                all_rows = jnp.round(gathered[:, width].real).astype(jnp.int32)
 
-                # 2. Deterministic replicated global tournament + exact bijective composition.
-                pivots = global_select(all_vals, all_rows, start)
+                # 2. Rank-(0,0)-agreed global tournament + exact bijective composition.
+                pivots = global_select(cand_vals, cand_rows, start)
                 targets, origins = compose_tournament(pivots, start)
 
-                # 3. Fused (a, b, panel) row permutation in ONE psum('x'); head rows
-                #    values[:width, :nc] yield a_rows directly (eliminating row_panel).
+                # 3. Fused pytree (a, b, panel) row gather in ONE psum('x') without
+                #    concatenating panel onto (a, b); head rows a_vals[:width] yield a_rows.
                 idx = jnp.clip(origins - x * m, 0, m - 1)
                 owned = (origins < n_i32) & (origins // m == x)
-                values = jnp.concatenate((a[idx], b[idx], panel[idx]), axis=1)
-                values = lax.psum(
-                    jnp.where(owned[:, None], values, 0), "x"
+                ab_part = jnp.concatenate((a[idx], b[idx]), axis=1)
+                ab_vals, p_vals = lax.psum(
+                    (
+                        jnp.where(owned[:, None], ab_part, 0),
+                        jnp.where(owned[:, None], panel[idx], 0),
+                    ),
+                    "x",
                 )  # exact-reduce: disjoint row owners along x
-                a_vals = values[:, :nc]
-                b_vals = values[:, nc:nc + rc]
-                p_vals = values[:, nc + rc:]
+                a_vals = ab_vals[:, :nc]
+                b_vals = ab_vals[:, nc:]
+
+                # 4. Single LAPACK/cuSOLVER/rocSOLVER LU of the diagonal block P_11:
+                #    P_loc @ P_11 = L_11 @ U_11, composing P_loc into head rows of
+                #    (a_vals, b_vals, p_vals) and preserving singular -> NaN refusal.
+                valid = (start + slots) < n_i32
+                w_valid = jnp.minimum(width_i32, n_i32 - start)
+                lu11_init = jnp.where(valid[:, None] & valid[None, :], p_vals[:width], eye_w)
+
+                def _factor_diag_block(mat):
+                    lu_f, _, perm_f = lax.linalg.lu(mat)
+                    diag_f = jnp.diagonal(lu_f)
+                    # Preserve singular -> nonfinite refusal even when BLAS-3/LAPACK FMA
+                    # leaves O(eps * ||A||_max) rounding residue on a rank-deficient pivot
+                    # or when U_11[j, j] == 0 at the final valid column.
+                    singular_f = (~jnp.isfinite(a_scale)) | jnp.any(
+                        valid & ((jnp.abs(diag_f) <= sing_tol) | ~jnp.isfinite(diag_f))
+                    )
+                    perm_bad_f = jnp.any(valid & (perm_f >= w_valid))
+                    bad_f = singular_f | perm_bad_f
+                    lu_out = jnp.where(bad_f, nan_s, lu_f)
+                    perm_out = jnp.where(bad_f, slots, perm_f.astype(jnp.int32))
+                    return lu_out, perm_out
+
+                if px * py == 1:
+                    lu11, perm11 = _factor_diag_block(lu11_init)
+                else:
+                    def _r0_diag(mat):
+                        lu_o, perm_o = _factor_diag_block(mat)
+                        return jnp.concatenate((lu_o, perm_o.astype(dtype)[:, None]), axis=1)
+
+                    packed_diag = lax.cond(
+                        is_r0,
+                        _r0_diag,
+                        lambda _: jnp.zeros((width, width + 1), dtype=dtype),
+                        lu11_init,
+                    )
+                    packed_diag = lax.psum(packed_diag, ("x", "y"))  # exact-reduce: rank-(0,0) diag LU broadcast
+                    lu11 = packed_diag[:, :width]
+                    perm11 = jnp.round(packed_diag[:, width].real).astype(jnp.int32)
+
+                # Compose P_loc into head rows [start, start + w_valid) before writing
+                # (a, b, panel); tail rows [width:] are displaced >= start + w_valid and untouched.
+                a_head = a_vals[:width][perm11]
+                b_head = b_vals[:width][perm11]
+                p_head = p_vals[:width][perm11]
+                a_vals = jnp.concatenate((a_head, a_vals[width:]), axis=0)
+                b_vals = jnp.concatenate((b_head, b_vals[width:]), axis=0)
+                p_vals = jnp.concatenate((p_head, p_vals[width:]), axis=0)
+
                 dest = targets - x * m
                 dest = jnp.where((dest >= 0) & (dest < m) & (targets < n_i32), dest, m)
                 a = a.at[dest].set(a_vals, mode="drop")
                 b = b.at[dest].set(b_vals, mode="drop")
                 panel = panel.at[dest].set(p_vals, mode="drop")
 
-                # 4. Exact unpivoted LU of the tournament-ordered diagonal block P_11.
-                valid = (start + slots) < n_i32
-                lu11_init = jnp.where(valid[:, None] & valid[None, :], p_vals[:width], eye_w)
-
-                def factor_diag(j, lu):
-                    piv = lu[j, j]
-                    # Preserve singular -> nonfinite refusal even when U_11[j, j] == 0
-                    # at the final valid column (j == w_valid - 1).
-                    piv_bad = ((start + j) < n_i32) & (piv == zero_s)
-                    piv_eff = jnp.where(piv_bad, nan_s, piv)
-                    lu = lu.at[j, j].set(piv_eff)
-                    below_j = slots > j
-                    mult = jnp.where(below_j, lu[:, j] / piv_eff, zero_s)
-                    row_u = jnp.where(below_j, lu[j], zero_s)
-                    lu = lu - mult[:, None] * row_u[None, :]
-                    lu = lu.at[:, j].set(jnp.where(below_j, mult, lu[:, j]))
-                    return lu
-
-                lu11 = lax.fori_loop(0, width, factor_diag, lu11_init)
-
                 # 5. BLAS-3 triangular solves:
                 #    L_21 @ U_11 = A_21  <=>  U_11^T @ L_21^T = A_21^T (non-conjugate trans="T")
-                #    L_11 @ U_12 = A_12  (using a_rows = a_vals[:width], zero extra collective).
+                #    L_11 @ U_12 = P_loc @ A_12  (using a_head, zero extra collective).
                 below_panel = (rows >= start + width_i32)[:, None]
                 a21 = jnp.where(below_panel, panel, zero_s)
                 l21 = solve_triangular(
@@ -703,7 +663,7 @@ def _lu_kernel(mesh, n, nrhs, width):
                     jnp.where(in_diag[:, None], lu11[diag_idx], panel),
                 )
 
-                a_rows = a_vals[:width]
+                a_rows = a_head
                 upper_raw = solve_triangular(lu11, a_rows, lower=True, unit_diagonal=True)
                 trailing = (columns >= start + width_i32)[None, :]
                 upper = jnp.where(trailing, upper_raw, zero_s)
@@ -774,23 +734,30 @@ def batched_distributed_solve_lu(A, B, *, mesh, block_size=None):
 def _potrs_kernel(mesh, n: int, nrhs: int, width: int):
     """Pure-JAX distributed Cholesky triangular solve ``L L^H X = B`` on ``P(None, 'x', 'y')``.
 
-    Works on any 2D mesh (square or rectangular, CPU or ROCm/CUDA) with O(width * n) panel
-    workspace per rank and zero matrix replication.
+    Works on any 2D mesh (square or rectangular, CPU or ROCm/CUDA) with O(width * n / sqrt(P))
+    panel workspace per rank and zero matrix or full-row replication (uses transpose-partner
+    ``lax.ppermute`` on square meshes and bounded ``(width, n/px)`` ``lax.psum('y')`` on
+    rectangular meshes).
     """
     key = ("potrs", mesh_key(mesh), int(n), int(nrhs), int(width))
     if key in _KERNEL_CACHE:
         return _KERNEL_CACHE[key]
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    m, nc, rc = n // px, n // py, nrhs // py
+    m, nc = n // px, n // py
     panels = -(-n // width)
+    across = (
+        tuple((r * py + c, c * py + r) for r in range(px) for c in range(py))
+        if px == py and px > 1
+        else None
+    )
 
     @partial(shard_map, mesh=mesh,
              in_specs=(P(None, "x", "y"), P(None, "x", "y")),
              out_specs=P(None, "x", "y"), check_vma=False)
     def local(L_stack, B_stack):
         x, y = lax.axis_index("x"), lax.axis_index("y")
-        rows = x * m + jnp.arange(m)
-        slots = jnp.arange(width)
+        rows = (x * m + jnp.arange(m, dtype=jnp.int32)).astype(jnp.int32)
+        slots = jnp.arange(width, dtype=jnp.int32)
 
         def column_panel(mat, start):
             col = start + slots
@@ -818,11 +785,23 @@ def _potrs_kernel(mesh, n: int, nrhs: int, width: int):
             return jnp.where(valid[:, None] & valid[None, :], block,
                              jnp.eye(width, dtype=panel.dtype))
 
+        def diag_block_from_row(l_row, start):
+            col = start + slots
+            c_idx = col - y * nc
+            c_owned = (c_idx >= 0) & (c_idx < nc) & (col < n)
+            block_part = jnp.take(l_row, jnp.clip(c_idx, 0, nc - 1), axis=1)
+            block_raw = lax.psum(
+                jnp.where(c_owned[None, :], block_part, 0), "y"
+            )  # exact-reduce: disjoint column owners along y
+            valid = col < n
+            return jnp.where(valid[:, None] & valid[None, :], block_raw,
+                             jnp.eye(width, dtype=l_row.dtype))
+
         def one(pair):
             L, b = pair
 
             def fwd_step(i, b_cur):
-                start = lax.optimization_barrier(i * width)
+                start = lax.optimization_barrier(jnp.int32(i * width))
                 panel = column_panel(L, start)
                 block = diag_block(panel, start)
                 z = solve_triangular(block, row_panel_x(b_cur, start), lower=True, unit_diagonal=False)
@@ -831,19 +810,25 @@ def _potrs_kernel(mesh, n: int, nrhs: int, width: int):
                 return store_rows(b_cur, z, start)
 
             def bwd_step(i, b_cur):
-                start = lax.optimization_barrier((panels - 1 - i) * width)
-                # Gather row slab L[start:start+w, :] across 'y', then slice local row range [x*m:(x+1)*m]
-                # to form (L^H)[rows, start:start+w] = conj(L[start:start+w, rows])^T.
-                l_row = row_panel_x(L, start)                              # (width, nc)
-                l_full = lax.all_gather(l_row, "y", axis=1, tiled=True)    # (width, n)
-                # Diagonal block L[start:start+w, start:start+w]
-                col_idx = jnp.clip(start + slots, 0, n - 1)
-                valid = start + slots < n
-                block = jnp.where(valid[:, None] & valid[None, :], l_full[:, col_idx],
-                                  jnp.eye(width, dtype=L.dtype))
+                start = lax.optimization_barrier(jnp.int32((panels - 1 - i) * width))
+                # Row slab L[start:start+w, y*nc:(y+1)*nc], shape (width, nc) = O(width * n / sqrt(P)).
+                l_row = row_panel_x(L, start)
+                block = diag_block_from_row(l_row, start)
                 z = solve_triangular(block, row_panel_x(b_cur, start), lower=True,
                                      trans="C", unit_diagonal=False)
-                l_for_x = lax.dynamic_slice_in_dim(l_full, x * m, m, axis=1)
+                # Transport ONLY the (width, m) slice L[start:start+w, x*m:(x+1)*m] needed by
+                # this rank (O(1/sqrt(P)) memory, zero full-row all_gather('y')).
+                if px == py:
+                    l_for_x = l_row if across is None else lax.ppermute(l_row, ("x", "y"), perm=across)
+                else:
+                    loc_c = rows - y * nc
+                    owned_c = (loc_c >= 0) & (loc_c < nc)
+                    l_part = jnp.where(
+                        owned_c[None, :],
+                        jnp.take(l_row, jnp.clip(loc_c, 0, nc - 1), axis=1),
+                        0,
+                    )
+                    l_for_x = lax.psum(l_part, "y")  # exact-reduce: disjoint column owners along y
                 panel_uh = jnp.conj(l_for_x).T                             # (m, width)
                 above = (rows < start)[:, None]
                 b_cur = b_cur - jnp.where(above, panel_uh, 0) @ z
@@ -869,7 +854,10 @@ def batched_distributed_potrs(L, B, *, mesh, block_size=None):
     n, nrhs = int(L.shape[-1]), int(B.shape[-1])
     if n < 1 or nrhs < 1 or n % px or n % py or nrhs % py:
         raise ValueError("native2d potrs requires positive mesh-padded n and nrhs")
-    width = min(128, n, 128 if block_size is None else int(block_size))
+    if block_size is not None and int(block_size) < 1:
+        raise ValueError(f"native2d potrs requires block_size >= 1, got {block_size}")
+    default_width = 64 if px > 8 else 128
+    width = min(default_width, n, default_width if block_size is None else int(block_size))
     face = NamedSharding(mesh, P(None, "x", "y"))
     return _potrs_kernel(mesh, n, nrhs, width)(
         lax.with_sharding_constraint(L, face), lax.with_sharding_constraint(B, face))

@@ -47,8 +47,21 @@ from distrib_la.local_lu import solve_local
 from distrib_la.resolve import mesh_key
 
 __all__ = ["batch_layout", "batch_layout_eigh_call", "batch_reshard_call",
-           "is_batch_layout", "local_batch", "reshard_program", "reshard_rounds_call",
+           "batch_reshard_underfilled", "is_batch_layout", "local_batch",
+           "reshard_program", "reshard_rounds_call",
            "validate_batch_reshard_operands"]
+
+
+def batch_reshard_underfilled(nb: int, ranks: int) -> bool:
+    """True when padding ``nb`` batches to ``ranks`` devices causes catastrophic blowup.
+
+    At large meshes (``P >= 64``), batch-resharding a tiny stack (``nb < P // 4``, e.g.
+    ``nb = 8..64`` on ``P = 4096``) pads the leading batch by 4x-512x and triggers
+    multi-TB dummy ``all_to_all`` exchanges. Preserves small-mesh (``P < 64``) behavior
+    where ``nb = 8, P = 16`` is efficient.
+    """
+    ranks_i = int(ranks)
+    return ranks_i >= 64 and int(nb) < max(1, ranks_i // 4)
 
 
 _JIT_CACHE: dict = {}

@@ -90,13 +90,14 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 _LOG = logging.getLogger("lorrax.distrib_la")
 
+from distrib_la._batch_reshard import batch_reshard_underfilled
 from distrib_la._result_check import (_flag, _notices, deflate_zero_rows, in_checked_retry, native_eigh,
                                       traced_phase)
 from distrib_la.resolve import (NATIVE, NATIVE2D, ONE_DEVICE, OPS, backend_module,
                                 mesh_key, mesh_platform, resolve_backend,
                                 resolve_eigh_capacity, size_route_note)
 
-__all__ = ["Plan", "plan", "StackRoute", "RouteDecision", "RoutingDecision",
+__all__ = ["Plan", "plan", "eigh", "StackRoute", "RouteDecision", "RoutingDecision",
            "ANALYTIC_TILE_BYTES", "SINGLE_MATRIX_DISTRIBUTE_BYTES",
            "BATCH_EIGH_TILES", "BATCH_EIGH_BASE_TILES", "ONE_DEVICE_LU_TILES", "CHOLESKY_LOCAL_TILES",
            "analytic_op_bytes", "analytic_single_matrix_bytes", "decide_route",
@@ -723,6 +724,12 @@ def decide_route(
         return _finish("distributed-face", False, 1, 0,
                        workspace_bytes if workspace_bytes is not None else _eval_provider(),
                        "LORRAX_FORCE_DISTRIBUTED_LA=1")
+    if whole_mesh_available and tiles_mesh and batch_reshard_underfilled(nb_i, ranks_eff):
+        return _finish(
+            "distributed-face", False, 1, 0,
+            workspace_bytes if workspace_bytes is not None else _eval_provider(),
+            f"batch_reshard underfilled at P={ranks_eff}: nb={nb_i} < {max(1, ranks_eff // 4)}",
+        )
 
     per_node_eff = _effective_per_node(plat) if per_node is None else max(1, int(per_node))
     speed_backend = backend
@@ -1189,28 +1196,89 @@ _AGREE_GEN: dict = {}
 
 
 def _exchange(tag: str, payload: dict) -> list:
-    """Every process's ``payload`` (JSON), in process order, through the coordination service's
-    key-value store: a host exchange, no device work and no device sync. Each process reads
-    the completed rank directory once, not P individual keys. One process: itself."""
+    """Every process's ``payload`` (JSON), in process order, through host MPI or the
+    coordination service's key-value store: no device work and no device sync.
+
+    For large meshes (``P >= 64``), prefers an already-initialized host MPI
+    ``COMM_WORLD.allgather`` (O(log P)) and otherwise aggregates via rank 0
+    (O(P) total KV pulls instead of O(P^2)). Deletes KV keys after all ranks
+    have consumed the exchange when the client supports ``key_value_delete``.
+    """
     import json
-    if jax.process_count() == 1:
+    import sys
+    count = int(jax.process_count())
+    if count == 1:
         return [payload]
+    me = int(jax.process_index())
+    if count >= 64:
+        try:
+            mpi_live = "mpi4py.MPI" in sys.modules
+            if not mpi_live:
+                import ctypes
+                fn = getattr(ctypes.CDLL(None), "MPI_Initialized", None)
+                if fn is not None:
+                    flag = ctypes.c_int(0)
+                    mpi_live = (int(fn(ctypes.byref(flag))) == 0 and int(flag.value) != 0)
+            if mpi_live:
+                import mpi4py
+                saved_rc = None
+                if "mpi4py.MPI" not in sys.modules:
+                    saved_rc = (mpi4py.rc.initialize, mpi4py.rc.finalize)
+                    mpi4py.rc.initialize = False
+                    mpi4py.rc.finalize = False
+                try:
+                    from mpi4py import MPI as _MPI
+                finally:
+                    if saved_rc is not None:
+                        mpi4py.rc.initialize, mpi4py.rc.finalize = saved_rc
+                if _MPI.Is_initialized() and not _MPI.Is_finalized():
+                    _comm = _MPI.COMM_WORLD
+                    if int(_comm.Get_size()) == count:
+                        pairs = _comm.allgather((me, payload))
+                        by_rank = {int(r): p for r, p in pairs}
+                        if len(by_rank) == count and set(by_rank) == set(range(count)):
+                            return [by_rank[r] for r in range(count)]
+        except Exception as exc:  # noqa: BLE001
+            _LOG.debug("distrib_la._exchange MPI fast-path unavailable: %s", exc)
     from jax._src.distributed import global_state
     from distrib_la._collectives import _wait_for_bootstrap
     client = global_state.client
     gen = _AGREE_GEN[tag] = _AGREE_GEN.get(tag, -1) + 1
     base = f"distrib_la/measured/{tag}/{gen}"
-    me = int(jax.process_index())
-    count = int(jax.process_count())
     client.key_value_set_bytes(f"{base}/rank/{me}", json.dumps(payload).encode())
     if client.key_value_increment(f"{base}/arrived", 1) == count:
         client.key_value_set_bytes(f"{base}/complete", b"1")
-    _wait_for_bootstrap(client, f"{base}/complete", me, "every rank's measured route costs")
-    rows = {int(key.rsplit('/',1)[-1]): value
-            for key, value in client.key_value_dir_get_bytes(f"{base}/rank")}
-    if set(rows) != set(range(count)):
-        raise RuntimeError('distrib_la measured route costs: completed directory has missing ranks')
-    return [json.loads(rows[r]) for r in range(count)]
+    if count >= 64:
+        if me == 0:
+            _wait_for_bootstrap(client, f"{base}/complete", me, "every rank's measured route costs")
+            rows = {int(key.rsplit('/', 1)[-1]): value
+                    for key, value in client.key_value_dir_get_bytes(f"{base}/rank")}
+            if set(rows) != set(range(count)):
+                client.key_value_set_bytes(f"{base}/packed", b"ERR:missing_ranks")
+                raise RuntimeError('distrib_la measured route costs: completed directory has missing ranks')
+            result = [json.loads(rows[r]) for r in range(count)]
+            client.key_value_set_bytes(f"{base}/packed", json.dumps(result).encode())
+        else:
+            packed = _wait_for_bootstrap(client, f"{base}/packed", me, "rank 0's packed measured route costs")
+            packed_str = packed.decode("utf-8", errors="replace") if isinstance(packed, (bytes, bytearray)) else str(packed)
+            if packed_str == "ERR:missing_ranks":
+                raise RuntimeError('distrib_la measured route costs: completed directory has missing ranks')
+            result = json.loads(packed_str)
+    else:
+        _wait_for_bootstrap(client, f"{base}/complete", me, "every rank's measured route costs")
+        rows = {int(key.rsplit('/', 1)[-1]): value
+                for key, value in client.key_value_dir_get_bytes(f"{base}/rank")}
+        if set(rows) != set(range(count)):
+            raise RuntimeError('distrib_la measured route costs: completed directory has missing ranks')
+        result = [json.loads(rows[r]) for r in range(count)]
+    kv_delete = getattr(client, "key_value_delete", None)
+    if callable(kv_delete):
+        if client.key_value_increment(f"{base}/done", 1) == count:
+            try:
+                kv_delete(base)
+            except (AttributeError, RuntimeError) as exc:
+                _LOG.debug("distrib_la._exchange KV cleanup for %s skipped: %s", base, exc)
+    return result
 
 
 def _measured_rounds(p, A, args, single: bool = False):
@@ -1802,6 +1870,25 @@ class Plan:
         nb = shape[0] if len(shape) == 3 else 1
         ranks = int(self.mesh.shape["x"]) * int(self.mesh.shape["y"])
         if static == ROUTE_BATCH_RESHARD:
+            px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
+            if (
+                batch_reshard_underfilled(nb, ranks)
+                and not self.is_native
+                and self.backend != ONE_DEVICE
+                and self.capacity_refusal is None
+                and shape[-1] % px == 0
+                and shape[-1] % py == 0
+            ):
+                whole_static = (
+                    ROUTE_BACKEND_BATCHED
+                    if _IMPL[(self.op, self.backend)]["many"] is not None
+                    else ROUTE_SCAN
+                )
+                if self.op == "eigh":
+                    whole_static = self._whole_mesh_eigh_route(
+                        nb, shape[-1], dtype, _static=whole_static,
+                    )
+                return StackRoute(whole_static)
             return StackRoute(static, -(-nb // ranks))
         capacity = self.capacity_refusal is None
         if (self.requested_batched_route != "auto" or self.budget_bytes is None
@@ -1870,11 +1957,31 @@ class Plan:
         else this plan's provider route: a pure query, with no compile and no
         exchange, for pricing (``distrib_la.workspace``)."""
         static = self.batched_route
-        if (static == ROUTE_BATCH_RESHARD or self.budget_bytes is None
-                or (self.is_native and self.capacity_refusal is None)):
-            return static
         shape = tuple(int(v) for v in shape)
         nb = shape[0] if len(shape) == 3 else 1
+        px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
+        if static == ROUTE_BATCH_RESHARD:
+            if (
+                batch_reshard_underfilled(nb, px * py)
+                and not self.is_native
+                and self.backend != ONE_DEVICE
+                and self.capacity_refusal is None
+                and shape[-1] % px == 0
+                and shape[-1] % py == 0
+            ):
+                whole_static = (
+                    ROUTE_BACKEND_BATCHED
+                    if _IMPL[(self.op, self.backend)]["many"] is not None
+                    else ROUTE_SCAN
+                )
+                if self.op == "eigh":
+                    whole_static = self._whole_mesh_eigh_route(
+                        nb, shape[-1], dtype, _static=whole_static,
+                    )
+                return whole_static
+            return static
+        if self.budget_bytes is None or (self.is_native and self.capacity_refusal is None):
+            return static
         for traced in (True, False):
             decided = _STACK_ROUTES.get(self._stack_key("eigh", nb, shape[-1], dtype, traced))
             if decided is not None:
@@ -1948,7 +2055,7 @@ class Plan:
         )
         return dec.local_batch, dec.reason
 
-    def _whole_mesh_eigh_route(self, nb: int, n: int, dtype) -> str:
+    def _whole_mesh_eigh_route(self, nb: int, n: int, dtype, *, _static: str | None = None) -> str:
         """Whole-mesh route for an ``eigh`` stack ``(nb, n, n)``: ``ROUTE_BACKEND_BATCHED``
         for small stacks vs ``ROUTE_SCAN`` (O(1) single-matrix scratch) for large multi-matrix
         stacks where whole-stack wrapper copies would bloat HBM.
@@ -1956,7 +2063,7 @@ class Plan:
         Pure, deterministic, cross-rank agreed from ``(op, backend, mesh, nb, n, dtype,
         budget_bytes)`` with zero live room reads and zero host exchanges.
         """
-        static = self.batched_route
+        static = self.batched_route if _static is None else _static
         nb_i, n_i = int(nb), int(n)
         if (
             self.op != "eigh"
@@ -2426,13 +2533,45 @@ class Plan:
         return executable(*ops)
 
     def _checked_eigh(self, call, post):
-        from distrib_la._result_check import checked, checked_eigh, eigh_layout, shifted
+        from distrib_la._result_check import _all_ranks, checked, checked_eigh, eigh_layout, shifted
         from distrib_la.matmul import matmul
         backend = self.backend
 
         def safe(A, *, mesh, _phase="all", cut=None, **kwargs):
             # ``cut``: check what you use (checked_eigh), on every attempt of the chain.
             req_donate = bool(kwargs.pop("donate", False))
+            compute_evecs = bool(kwargs.pop("compute_evecs", True))
+            if not compute_evecs and backend == "elpa":
+                pin = eigh_layout(mesh, A.ndim)
+                deflate = partial(deflate_zero_rows, constrain=pin, mesh=mesh)
+
+                def solve_vals(a, **extra):
+                    return post(backend, *call(a, mesh=mesh, compute_evecs=False, **kwargs, **extra))
+
+                def solve_full(a, **extra):
+                    return post(backend, *call(a, mesh=mesh, compute_evecs=True, **kwargs, **extra))
+
+                def _vals_only_errors(r):
+                    w_val = r[0]
+                    finite = _all_ranks(jnp.all(jnp.isfinite(w_val)), mesh)
+                    zero = jnp.zeros((), dtype=w_val.dtype)
+                    return (jnp.where(finite, zero, jnp.inf), zero)
+
+                attempts = [deflate(solve_vals), deflate(solve_full)]
+                if _phase != "first" and _gathered_admitted(mesh, A.shape[-2:], A.dtype, self.budget_bytes):
+                    attempts.append(partial(_gathered_eigh, mesh=mesh))
+                attempts = {"first": attempts[:1], "retry": attempts[1:], "all": attempts}[_phase]
+                (values, vectors), failed = checked(
+                    "eigh",
+                    attempts,
+                    _vals_only_errors,
+                    (A,),
+                    constrain=pin,
+                    final=_phase != "first",
+                    mesh=mesh,
+                )
+                return values, vectors, failed
+
             use_donate = bool(req_donate and backend == "cusolvermp" and _phase == "first")
             if use_donate:
                 def solve_don(a, **extra):
@@ -2527,7 +2666,8 @@ class Plan:
         safe._raw_call = call
         return safe
 
-    def __call__(self, A, *args, _rounds: int | None = None, donate: bool = False, **kwargs):
+    def __call__(self, A, *args, _rounds: int | None = None, donate: bool = False,
+                 compute_evecs: bool = True, **kwargs):
         """Run the op on ONE tile (no batch axis).
 
         ``A`` (and any further matrix operands, e.g. ``solve_lu``'s RHS)
@@ -2536,7 +2676,11 @@ class Plan:
         where one exists (``eigh``) and raises otherwise, naming what owns
         that route.  ``donate=True`` enables in-place CUDA cuSOLVERMp buffer
         donation when supported and gracefully falls back on all other backends.
+        ``compute_evecs=False`` skips eigenvector back-transformation on ELPA
+        while preserving the ``(W, Q)`` return contract.
         """
+        if not compute_evecs and self.op != "eigh":
+            raise TypeError(f"compute_evecs is only supported for op='eigh', got op={self.op!r}")
         if self.is_native:
             fn = _NATIVE_CALLABLE.get(self.op)
             if fn is None:
@@ -2550,7 +2694,7 @@ class Plan:
             return fn(A, *args, **kwargs)
         if (_rounds is None and self.op == "eigh" and self._measured_applies()
                 and _measured_rounds(self, A, args, True) == 0):
-            return self._library_plan()(A, *args, donate=donate, **kwargs)
+            return self._library_plan()(A, *args, donate=donate, compute_evecs=compute_evecs, **kwargs)
         one, post = self._entry("one")
         if one is None:
             raise NotImplementedError(
@@ -2564,6 +2708,8 @@ class Plan:
             or (self.backend == "scalapack" and self.op == "solve_lu")
         ):
             kwargs = {**kwargs, "donate": True}
+        if self.op == "eigh" and not compute_evecs and self.backend == "elpa":
+            kwargs = {**kwargs, "compute_evecs": False}
         if self._is_checked():
             from distrib_la._result_check import call_site
             site = call_site()
@@ -2571,8 +2717,20 @@ class Plan:
         out = one(*ops, mesh=self.mesh, **kwargs)
         return post(self.backend, *out) if post is not None else out
 
+    def eigh(self, A, *, compute_evecs: bool = True, donate: bool = False, **kwargs):
+        """Solve a 2D ``(n, n)`` or 3D ``(nb, n, n)`` Hermitian eigenproblem on this plan.
+
+        Set ``compute_evecs=False`` for spectrum-only solves (skips eigenvector
+        back-transformation on ELPA while preserving the ``(W, Q)`` return contract).
+        """
+        if self.op != "eigh":
+            raise ValueError(f"Plan.eigh requires an 'eigh' plan, got op={self.op!r}")
+        if A.ndim == 3:
+            return self.batched(A, donate=donate, compute_evecs=compute_evecs, **kwargs)
+        return self(A, donate=donate, compute_evecs=compute_evecs, **kwargs)
+
     def batched(self, A, *args, _route: str | None = None, _rounds: int | None = None,
-                donate: bool = False, **kwargs):
+                donate: bool = False, compute_evecs: bool = True, **kwargs):
         """Run the op on a STACK ``(nb, n, n)`` — uniform across backends.
 
         The same call for every backend, whatever the library underneath
@@ -2591,6 +2749,8 @@ class Plan:
         ``backend=`` on a call and only on :func:`plan`.
 
         """
+        if not compute_evecs and self.op != "eigh":
+            raise TypeError(f"compute_evecs is only supported for op='eigh', got op={self.op!r}")
         if (self.op == "eigh" and _route is None and not isinstance(A, jax.core.Tracer)
                 and _is_batch_layout(A, self.mesh)):
             # Whole matrices already live on their ranks: only the local kernel can
@@ -2636,11 +2796,13 @@ class Plan:
                     f"batched entry is {ROUTE_BACKEND_BATCHED!r}, and the "
                     f"only public alternative is "
                     f"{ROUTE_BATCH_RESHARD!r}.")
-            return self(A, *args, **kwargs)
+            return self(A, *args, compute_evecs=compute_evecs, **kwargs)
 
         rounds = _rounds if _rounds is not None else self._decide(A, args, traced, route)[2]
         if rounds == 0:
-            return self._library_plan().batched(A, *args, donate=donate, **kwargs)
+            return self._library_plan().batched(
+                A, *args, donate=donate, compute_evecs=compute_evecs, **kwargs,
+            )
         ops = tuple(ensure_sharding(x, self.batch_in_sharding)
                     for x in (A, *args))
         if self.op == "solve_lu" and self.backend == "cusolvermp":
@@ -2651,6 +2813,8 @@ class Plan:
             or (self.backend == "scalapack" and self.op == "solve_lu")
         ):
             kwargs = {**kwargs, "donate": True}
+        if self.op == "eigh" and not compute_evecs and self.backend == "elpa":
+            kwargs = {**kwargs, "compute_evecs": False}
         if route == ROUTE_BACKEND_BATCHED:
             many, post = self._entry("many", rounds=rounds, nb=int(A.shape[0]))
             if many is None:
@@ -3093,3 +3257,30 @@ def plan(op: str, mesh_xy: Mesh, *, backend: str = "auto",
                 budget_bytes=budget_bytes, capacity_refusal=capacity_refusal,
                 size_route=size_route_note(op, backend, mesh_xy, n, resolved, budget_bytes),
                 room_exhausted=exhausted, price_only=bool(price_only))
+
+
+def eigh(
+    A,
+    *,
+    mesh: Mesh,
+    backend: str = "auto",
+    batched_route: str | None = None,
+    budget_bytes: int | RoomExhausted | None = None,
+    compute_evecs: bool = True,
+    donate: bool = False,
+    **kwargs,
+):
+    """Solve a 2D ``(n, n)`` or 3D ``(nb, n, n)`` Hermitian eigenproblem via :func:`plan`.
+
+    Set ``compute_evecs=False`` for spectrum-only solves (skips eigenvector
+    back-transformation on ELPA while preserving the ``(W, Q)`` return contract).
+    """
+    p = plan(
+        "eigh",
+        mesh,
+        backend=backend,
+        n=int(A.shape[-1]),
+        batched_route=batched_route,
+        budget_bytes=budget_bytes,
+    )
+    return p.eigh(A, compute_evecs=compute_evecs, donate=donate, **kwargs)

@@ -86,6 +86,36 @@ from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, PJRT_H2D_CHUNK_BYTES
 
 _DEFAULT_STRIP_BYTES = PJRT_DOUBLE_BUF_BYTES    # 256 MiB GPU H2D/D2H strip cap
 _MAX_CONTIG_STRIP_BYTES = PJRT_H2D_CHUNK_BYTES  # 512 MiB hard staging strip ceiling
+_SHARED_FS_DIRECT_POSIX_WRITE_MAX_RANKS = 256
+
+
+def direct_posix_contig_write_allowed(
+    path: str | os.PathLike,
+    *,
+    mesh=None,
+    world_size: int | None = None,
+    mounts=None,
+) -> bool:
+    """Return False when unaggregated direct-POSIX contiguous writes would thrash shared Lustre locks.
+
+    At ``P >= 256`` on a shared parallel filesystem (Lustre/GPFS/BeeGFS/etc.),
+    routing contiguous HDF5 writes through collective PHDF5/ROMIO aggregation
+    avoids 4,096-way OST LDLM extent-lock ping-pong.
+    """
+    from ._rank_local_scratch import _SHARED_FS_TYPES, _world_size, fstype_of_path
+
+    if world_size is None:
+        world = int(_world_size())
+        if mesh is not None and hasattr(mesh, "devices"):
+            try:
+                world = max(world, int(mesh.devices.size))
+            except (TypeError, ValueError):
+                world = int(_world_size())
+    else:
+        world = int(world_size)
+    if world < _SHARED_FS_DIRECT_POSIX_WRITE_MAX_RANKS:
+        return True
+    return not (fstype_of_path(path, mounts=mounts) in _SHARED_FS_TYPES)
 
 
 def _agree_host_avail_bytes(host_avail_bytes: float | None, mesh) -> float | None:
@@ -603,6 +633,8 @@ def create_contiguous_datasets_early_alloc(
         norm_specs.append((str(name), sh, dt))
 
     def _create() -> dict[str, int]:
+        if allow_non_contig and not direct_posix_contig_write_allowed(path_s, mesh=mesh):
+            return {name: -1 for name, _, _ in norm_specs}
         os.makedirs(os.path.dirname(path_s) or ".", exist_ok=True)
         existed_before = os.path.lexists(path_s)
         eff_expected = (

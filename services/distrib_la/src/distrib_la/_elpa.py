@@ -227,23 +227,59 @@ def workspace_bytes(side: int, p: int, dtype, threads: int | None = None) -> int
     return pool_bytes(side, p, dtype) + rocblas_bytes(side, p, dtype, threads)
 
 
-def _last_row_coupled(solve, *, mesh=None):
+def _last_row_coupled(solve, *, mesh=None, compute_evecs: bool = True):
     """``solve`` (an eigh returning ``(W, Q)``, Q's rows the operand's) with the operand's last row coupled.
 
     Rank-agnostic over ``(..., side, side)`` so batched solves run ONE batched
-    ``ordered_sum`` across the entire stack.  ELPA (2026.02.001, 1-stage, AMD GPU)
-    returns wrong pairs when the LAST row is decoupled (a zero-row or sentinel block
-    at the global tail; standalone reproducer, upstream report ELPA_TAIL_BLOCK_UPSTREAM.md,
-    largenmu 2026-10-19), and not when the same block sits at the head or in the middle:
-    swap the last row/column with the last coupled one (O(n) movement) and the vectors'
-    rows back. One swap suffices: the block then ends one row before the tail, where ELPA solves it.
+    check across the entire stack.  When ``mesh`` is supplied, the coupled-row
+    predicate runs strictly INSIDE ``shard_map`` on each rank's local tile
+    (reduces only a replicated ``int32`` max-row index via ``pmax``, NEVER
+    materializing a global ``(side, side)`` predicate array).  ELPA
+    (2026.02.001, 1-stage, AMD GPU) returns wrong pairs when the LAST row is
+    decoupled (a zero-row or sentinel block at the global tail); swap the last
+    row/column with the last coupled one (O(n) movement) and, when
+    ``compute_evecs=True``, the vectors' rows back.
     """
     def run(a):
-        side = a.shape[-1]
-        i = jnp.arange(side)
-        coupled = jnp.any((a != 0) & (i[:, None] != i[None, :]), axis=-1)
-        j = jnp.where(jnp.any(coupled, axis=-1),
-                      side - 1 - jnp.argmax(coupled[..., ::-1], axis=-1), side - 1)
+        side = int(a.shape[-1])
+        use_sharded = (
+            mesh is not None
+            and a.ndim in (2, 3)
+            and side % int(mesh.shape["x"]) == 0
+            and side % int(mesh.shape["y"]) == 0
+        )
+        if use_sharded:
+            px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+            r_loc, c_loc = side // px, side // py
+            spec = P(*((None,) * (a.ndim - 2)), "x", "y")
+
+            @partial(shard_map, mesh=mesh, in_specs=spec, out_specs=P(), check_vma=False)
+            def _find_last_coupled(a_loc):
+                ix = jax.lax.axis_index("x")
+                iy = jax.lax.axis_index("y")
+                row_idx = ix * r_loc + jnp.arange(r_loc, dtype=jnp.int32)
+                col_idx = iy * c_loc + jnp.arange(c_loc, dtype=jnp.int32)
+                off_diag = row_idx[:, None] != col_idx[None, :]
+                row_coupled = jnp.any((a_loc != 0) & off_diag, axis=-1)
+                max_row_loc = jnp.max(
+                    jnp.where(row_coupled, row_idx, jnp.int32(-1)), axis=-1
+                )
+                max_row = (
+                    max_row_loc
+                    if px * py == 1
+                    else jax.lax.pmax(max_row_loc, ("x", "y"))
+                )
+                return jnp.where(max_row >= 0, max_row, jnp.int32(side - 1))
+
+            j = _find_last_coupled(a)
+        else:
+            i = jnp.arange(side, dtype=jnp.int32)
+            coupled = jnp.any((a != 0) & (i[:, None] != i[None, :]), axis=-1)
+            j = jnp.where(
+                jnp.any(coupled, axis=-1),
+                jnp.int32(side - 1) - jnp.argmax(coupled[..., ::-1], axis=-1).astype(jnp.int32),
+                jnp.int32(side - 1),
+            )
         no_swap = jnp.all(j == side - 1)
         a_in = jax.lax.cond(
             no_swap,
@@ -252,6 +288,8 @@ def _last_row_coupled(solve, *, mesh=None):
             a,
         )
         W, Q = solve(a_in)
+        if not compute_evecs:
+            return W, Q
         Q_out = jax.lax.cond(
             no_swap,
             lambda q: q,
@@ -264,22 +302,87 @@ def _last_row_coupled(solve, *, mesh=None):
 
 def _swap(a, j, axis, *, mesh=None):
     """``a`` ``(..., side, side)`` with index ``j`` and the last index exchanged along ``axis``
-    (rows ``-2``/``0`` or columns ``-1``/``1``), by selects on the operand's own tiles (no gather):
-    the two lines are masked sums."""
+    (rows ``-2``/``0`` or columns ``-1``/``1``).
+
+    On a 2D face mesh, runs strictly INSIDE ``shard_map`` transporting ONLY the
+    two local line slices via ``lax.all_gather`` (zero global ``(side, side)``
+    masks and zero floating-point ``all-reduce``).
+    """
     ax = axis if axis >= 0 else a.ndim + axis
-    n = a.shape[ax]
+    n = int(a.shape[ax])
+    if (
+        mesh is not None
+        and a.ndim in (2, 3)
+        and ax in (a.ndim - 2, a.ndim - 1)
+        and int(a.shape[-2]) % int(mesh.shape["x"]) == 0
+        and int(a.shape[-1]) % int(mesh.shape["y"]) == 0
+    ):
+        spec = P(*((None,) * (a.ndim - 2)), "x", "y")
+        is_row = ax == a.ndim - 2
+        mesh_ax = "x" if is_row else "y"
+        p_ax = int(mesh.shape[mesh_ax])
+        loc_dim = n // p_ax
+        nd = a.ndim
+
+        @partial(shard_map, mesh=mesh, in_specs=(spec, P()), out_specs=spec, check_vma=False)
+        def _swap_sharded(a_loc, j_in):
+            rank_ax = jax.lax.axis_index(mesh_ax)
+            g_start = rank_ax * loc_dim
+            j_arr = jnp.asarray(j_in, dtype=jnp.int32)
+            last_idx = jnp.int32(n - 1)
+            j_rel = jnp.clip(j_arr - g_start, 0, loc_dim - 1)
+            last_rel = jnp.int32(loc_dim - 1)
+            owner_j = j_arr // loc_dim
+
+            if nd == 2:
+                cand_j = a_loc[j_rel, :] if is_row else a_loc[:, j_rel]
+                cand_last = a_loc[last_rel, :] if is_row else a_loc[:, last_rel]
+                if p_ax == 1:
+                    line_j, line_last = cand_j, cand_last
+                else:
+                    pair = jnp.stack((cand_j, cand_last), axis=0)
+                    gathered = jax.lax.all_gather(pair, mesh_ax, axis=0)
+                    line_j = gathered[owner_j, 0]
+                    line_last = gathered[p_ax - 1, 1]
+                loc_i = g_start + jnp.arange(loc_dim, dtype=jnp.int32)
+                if is_row:
+                    at_j = (loc_i == j_arr)[:, None]
+                    at_last = (loc_i == last_idx)[:, None]
+                    return jnp.where(at_j, line_last[None, :], jnp.where(at_last, line_j[None, :], a_loc))
+                at_j = (loc_i == j_arr)[None, :]
+                at_last = (loc_i == last_idx)[None, :]
+                return jnp.where(at_j, line_last[:, None], jnp.where(at_last, line_j[:, None], a_loc))
+
+            nq_loc = int(a_loc.shape[0])
+            q_idx = jnp.arange(nq_loc, dtype=jnp.int32)
+            j_vec = jnp.broadcast_to(j_arr, (nq_loc,))
+            j_rel_v = jnp.clip(j_vec - g_start, 0, loc_dim - 1)
+            owner_j_v = j_vec // loc_dim
+            cand_j = a_loc[q_idx, j_rel_v, :] if is_row else a_loc[q_idx, :, j_rel_v]
+            cand_last = a_loc[:, last_rel, :] if is_row else a_loc[:, :, last_rel]
+            if p_ax == 1:
+                line_j, line_last = cand_j, cand_last
+            else:
+                pair = jnp.stack((cand_j, cand_last), axis=0)  # (2, nq, other)
+                gathered = jax.lax.all_gather(pair, mesh_ax, axis=0)  # (p_ax, 2, nq, other)
+                line_j = gathered[owner_j_v, 0, q_idx, :]
+                line_last = gathered[p_ax - 1, 1, :, :]
+            loc_i = g_start + jnp.arange(loc_dim, dtype=jnp.int32)
+            if is_row:
+                at_j = loc_i[None, :, None] == j_vec[:, None, None]
+                at_last = (loc_i == last_idx)[None, :, None]
+                return jnp.where(at_j, line_last[:, None, :], jnp.where(at_last, line_j[:, None, :], a_loc))
+            at_j = loc_i[None, None, :] == j_vec[:, None, None]
+            at_last = (loc_i == last_idx)[None, None, :]
+            return jnp.where(at_j, line_last[:, :, None], jnp.where(at_last, line_j[:, :, None], a_loc))
+
+        return _swap_sharded(a, jnp.asarray(j, dtype=jnp.int32))
+
     i = jnp.arange(n).reshape((1,) * ax + (n,) + (1,) * (a.ndim - ax - 1))
     at = lambda k: i == jnp.asarray(k)[..., None, None]
-    spec = P(*((None,) * (a.ndim - 2)), "x", "y")
     def line(k):
         selected = jnp.where(at(k), a, jnp.zeros((), a.dtype))
-        if mesh is None:
-            return jnp.sum(selected, axis=ax, keepdims=True)
-        # One owner supplies each line entry. Reuse the bounded ordered owner
-        # rather than leaving another floating collective to SPMD propagation.
-        from lxkit import ordered_sum
-        return ordered_sum(selected, axis=ax, keepdims=True,
-                           mesh=mesh, spec=spec)
+        return jnp.sum(selected, axis=ax, keepdims=True)
     return jnp.where(at(j), line(n - 1), jnp.where(at(n - 1), line(j), a))
 
 
@@ -346,12 +449,14 @@ def distributed_eigh(A: jax.Array, *, mesh: Mesh, compute_evecs: bool = True,
                 jnp.transpose(local_A, (1, 0)), **attrs)[:2]
             # Q_T's rows are Q's columns (the eigenvalue index, over 'y'), block-cyclic at
             # nb < N/p: into W's ascending order, then untranspose (Q at P('x','y')).
-            if compute_evecs and nb != local:
+            if not compute_evecs:
+                return W, Q_T
+            if nb != local:
                 Q_T = cyclic_to_block(Q_T, n=side, p=q, mb=nb, axis="y")
             return W, jnp.transpose(Q_T, (1, 0))
 
         face = NamedSharding(mesh, P("x", "y"))
-        _call = _last_row_coupled(_call, mesh=mesh)  # the padded side's sentinel tail included
+        _call = _last_row_coupled(_call, mesh=mesh, compute_evecs=bool(compute_evecs))  # the padded side's sentinel tail included
 
         def _padded(a):
             whole = jax.lax.with_sharding_constraint(pad_with_sentinels(a, side), face)
@@ -413,8 +518,11 @@ def batched_distributed_eigh(
                                       input_output_aliases={0: 3})(
                 jnp.transpose(local_A, (0, 2, 1)), **attrs)[:2]
 
+            if not compute_evecs:
+                return W, Q_T
+
             def _postprocess_slice(q_tile):
-                if compute_evecs and nb != local:
+                if nb != local:
                     q_tile = cyclic_to_block(q_tile, n=side, p=q, mb=nb, axis="y")
                 return jnp.transpose(q_tile, (1, 0))
 
@@ -432,7 +540,7 @@ def batched_distributed_eigh(
             return W, Q
 
         face = NamedSharding(mesh, P(None, "x", "y"))
-        _call = _last_row_coupled(_call, mesh=mesh)
+        _call = _last_row_coupled(_call, mesh=mesh, compute_evecs=bool(compute_evecs))
 
         def _padded(a):
             whole = jax.lax.with_sharding_constraint(

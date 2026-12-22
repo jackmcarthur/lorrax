@@ -75,10 +75,10 @@ struct ChiArgs {
 };
 
 // One image: single arm (fn), or split arm (plane fn, pencil fn2, optional ypass fn3,
-// optional split m11q qplane fn_qp and fused qfft+qsel fn_qf).
+// optional split m11q fused qplane+qsel fn_qp).
 struct Built {
     rtc::Function fn = nullptr, fn2 = nullptr, fn3 = nullptr;
-    rtc::Function fn_qp = nullptr, fn_qf = nullptr;
+    rtc::Function fn_qp = nullptr;
     int arm = 0, tr = 0, threads = 0, threads2 = 0, try_ = 0, qtp = 1, m11f = 0;
     long long smem = 0, smem_y = 0, smem_q = 0;
 };
@@ -90,6 +90,7 @@ static std::map<Key, std::string> g_fail;
 
 struct ArmPlan {
     int arm = 0, trc = 0, threads = 0, threads2 = 0, try_ = 0, qtp = 1, m11f = 0;
+    int bank_xor = 0, smem_spin = 0, zero_static = 0, minb = 1, qminb = 1;
     long long smem = 0, smem_y = 0, smem_q = 0;
 };
 
@@ -125,18 +126,83 @@ static std::string plan(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
     if (mode == 11 && tile >= grp) tile = (tile / grp) * grp;
     const bool split_fits = static_cast<long long>(tile) * g.pr() * 16 <= kLds;
     const bool three_ok = nkz > 1;
-    // Account for lrx_kbox_m11_qplane's static pruning tables (apnt[NY*NZ], akz[NZ]) and prefer
-    // half LDS (2 blocks/CU = 2 waves/SIMD at 256 threads) whenever at least 1 column fits.
-    const long long q_static = align16(2LL * nky * nkz) + align16(nkz) + 32;
+    // Account for fused lrx_kbox_m11_qplane's static tables (qx_list[NX], akz[NZ],
+    // match_r[256], match_p[256]) and prefer half LDS (2 blocks/CU at 256 threads, minB=2)
+    // whenever at least 1 column fits (e.g. 12^3: qtp=12 in 31.8 KiB <= 32 KiB).
+    const long long q_static = align16(nkx) + align16(nkz) + 1024 + 512 + 64;
     const long long q_half = kLds / 2 - q_static;
     const long long q_full = kLds - q_static;
     const long long q_budget = (q_half >= g.pr() * 16) ? q_half : q_full;
     const int qtp = static_cast<int>(std::max<long long>(1, q_budget / (g.pr() * 16)));
     const long long smem_q = static_cast<long long>(qtp) * g.pr() * 16;
     const bool q_fits = (smem_q + q_static <= kLds);
+    const int qminb = (smem_q + q_static <= kLds / 2) ? 2 : 1;
     if (force == 1 ? single_fits : force >= 2 ? !split_fits && single_rule : single_rule) {
+        const long long nk = static_cast<long long>(nkx) * nky * nkz;
+        const int max_axis = std::max({nkx, nky, nkz});
         const int use_m11f = (mode == 11 && !vtx && kp.smem + pinfo_b <= kLds) ? 1 : 0;
-        *out = ArmPlan{0, kp.tr * ss * operands, kp.threads, 0, 0, qtp, use_m11f, kp.smem, 0, smem_q};
+        ArmPlan ap{};
+        ap.arm = 0;
+        ap.trc = kp.tr * ss * operands;
+        ap.threads = kp.threads;
+        ap.qtp = qtp;
+        ap.m11f = use_m11f;
+        ap.qminb = qminb;
+        ap.smem = kp.smem;
+        ap.smem_q = smem_q;
+        if (use_m11f) {
+            // At NK==64 (4x4x4, 8x8x1, ...), unpadded BANK_XOR (RS=64 -> 1024 B/col) lifts ns=2
+            // TPP=2 -> TPP=4 (exact 32 KiB -> 2 blocks/CU = 8 pairs/CU with zero static LDS via
+            // wave64 __ballot spin tags) and ns=4 TPP=1 -> exact 32 KiB (2 blocks/CU).
+            if (nk == 64) {
+                const long long per_pair_xor = static_cast<long long>(grp) * 64 * 16;
+                int tpp = static_cast<int>(std::max<long long>(1, (kLds / 2) / per_pair_xor));
+                if (tpp > 12) tpp = 12;
+                while (tpp > 1 && ((tpp * grp) % 8) != 0) --tpp;
+                const int trc_xor = tpp * grp;
+                if ((trc_xor % 8) == 0 && static_cast<long long>(trc_xor) * 64 * 16 <= kLds / 2) {
+                    const long long bank_b = static_cast<long long>(trc_xor) * 64 * 16;
+                    ap.trc = trc_xor;
+                    ap.bank_xor = 1;
+                    ap.threads = 256;
+                    ap.minb = (max_axis <= 8) ? 2 : 1;
+                    if (bank_b == kLds / 2) {
+                        ap.zero_static = 1;
+                        ap.smem = bank_b;
+                    } else {
+                        const long long pi_b = align16(static_cast<long long>(tpp) * 8);
+                        const long long spin_b = 16LL * nk * ss;
+                        const long long tag_b = align16(nk);
+                        long long used = bank_b + pi_b;
+                        if (used + spin_b <= kLds / 2) {
+                            ap.smem_spin = 1;
+                            used += spin_b;
+                        } else if (used + tag_b <= kLds / 2) {
+                            ap.smem_spin = 2;
+                            used += tag_b;
+                        }
+                        ap.smem = used - pi_b;
+                    }
+                }
+            } else {
+                const long long occ_cap = (2 * (kp.smem + pinfo_b) <= kLds) ? (kLds / 2) : kLds;
+                long long used = kp.smem + pinfo_b;
+                const long long spin_b = 16LL * nk * ss;
+                const long long tag_b = align16(nk);
+                if (used + spin_b <= occ_cap) {
+                    ap.smem_spin = 1;
+                    used += spin_b;
+                } else if (used + tag_b <= occ_cap) {
+                    ap.smem_spin = 2;
+                    used += tag_b;
+                }
+                ap.smem = used - pinfo_b;
+                ap.minb = (used <= kLds / 2 && ap.threads <= 512 && max_axis <= 8) ? 2 : 1;
+            }
+        } else {
+            ap.minb = (kp.smem <= kLds / 2 && kp.threads <= 512 && max_axis <= 8) ? 2 : 1;
+        }
+        *out = ap;
         return "";
     }
     // gfx90a-register-calibrated 3-tier plane thread count:
@@ -154,13 +220,20 @@ static std::string plan(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
         if (mode == 11 && zt >= grp) zt = (zt / grp) * grp;
         const int yt = static_cast<int>(std::max<long long>(1, kLds / yl));
         if (zt * zl <= kLds && yt * yl <= kLds && (!m11q || q_fits)) {
-            *out = ArmPlan{2, zt, threads, kPencilThreads, yt, qtp, 0, zt * zl, yt * yl, smem_q};
+            ArmPlan ap{};
+            ap.arm = 2; ap.trc = zt; ap.threads = threads; ap.threads2 = kPencilThreads;
+            ap.try_ = yt; ap.qtp = qtp; ap.qminb = qminb;
+            ap.smem = zt * zl; ap.smem_y = yt * yl; ap.smem_q = smem_q;
+            *out = ap;
             return "";
         }
     }
     if (split_fits && (!m11q || q_fits)) {
-        *out = ArmPlan{1, tile, threads, kPencilThreads, 0, qtp, 0,
-                       static_cast<long long>(tile) * g.pr() * 16, 0, smem_q};
+        ArmPlan ap{};
+        ap.arm = 1; ap.trc = tile; ap.threads = threads; ap.threads2 = kPencilThreads;
+        ap.qtp = qtp; ap.qminb = qminb;
+        ap.smem = static_cast<long long>(tile) * g.pr() * 16; ap.smem_q = smem_q;
+        *out = ap;
         return "";
     }
     std::ostringstream os;
@@ -211,14 +284,18 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
     if (ap.arm == 2) prog.entries = {kPencil[mode == 11], kYpass[mode == 11]};
     if (ap.arm >= 1 && m11q) {
         prog.entries.push_back("lrx_kbox_m11_qplane");
-        prog.entries.push_back("lrx_kbox_m11_qfft");
     }
     prog.headers = {{lorrax_ffi::kbox::kHeaderName, lorrax_ffi::kbox::kHeaderSrc}};
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch), "-DLRX_MODE=" + std::to_string(mode),
                  "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky),
                  "-DLRX_NZ=" + std::to_string(nkz), "-DLRX_NS=" + std::to_string(ns),
                  "-DLRX_NSR=" + std::to_string(nsr), "-DLRX_TR=" + std::to_string(ap.trc),
-                 "-DLRX_NT=" + std::to_string(ap.threads), std::string("-DLRX_LIVE=") + (live ? "1" : "0")};
+                 "-DLRX_NT=" + std::to_string(ap.threads), "-DLRX_MINB=" + std::to_string(ap.minb),
+                 "-DLRX_QMINB=" + std::to_string(ap.qminb),
+                 "-DLRX_BANK_XOR=" + std::to_string(ap.bank_xor),
+                 "-DLRX_M11F_SMEM_SPIN=" + std::to_string(ap.smem_spin),
+                 "-DLRX_M11F_ZERO_STATIC_LDS=" + std::to_string(ap.zero_static),
+                 std::string("-DLRX_LIVE=") + (live ? "1" : "0")};
     if (ap.arm >= 1) {
         prog.defs.push_back("-DLRX_ARM=" + std::to_string(ap.arm));
         prog.defs.push_back("-DLRX_NT2=" + std::to_string(ap.threads2));
@@ -232,6 +309,7 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
         prog.defs.push_back("-DLRX_ACC_F64=" + std::to_string(acc_f64 ? 1 : 0));
         if (ap.arm >= 1 && m11q) prog.defs.push_back("-DLRX_QTP=" + std::to_string(ap.qtp));
     }
+    prog.extra_key = "kbox-rspace-v2";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
@@ -264,7 +342,7 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
     b.fn = img.fn;
     size_t idx = 0;
     if (ap.arm >= 1) {
-        const size_t need = static_cast<size_t>(ap.arm) + (m11q ? 2u : 0u);
+        const size_t need = static_cast<size_t>(ap.arm) + (m11q ? 1u : 0u);
         if (img.fns.size() != need) {
             g_fail.emplace(key, "split arm entry count mismatch");
             return fail("kdft-kbox-build", "split arm entry count mismatch");
@@ -277,9 +355,8 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, int nsr, in
         }
         if (m11q) {
             b.fn_qp = img.fns[idx++];
-            b.fn_qf = img.fns[idx++];
-            if (!b.fn_qp || !b.fn_qf)
-                return fail("kdft-kbox-build", "split m11q entries missing");
+            if (!b.fn_qp)
+                return fail("kdft-kbox-build", "split m11q qplane entry missing");
         }
     }
     b.try_ = ap.try_;
@@ -586,8 +663,6 @@ static ffi::Error ChiUnfoldQ(lrx::gpu::Stream stream, ffi::ScratchAllocator scra
         FFI_RETURN_IF_ERROR(launch_fn(b->fn2, items, b->threads2, 0, stream, args));
         const long long qp_blocks = nkx * ((a.npairs + b->qtp - 1) / b->qtp);
         FFI_RETURN_IF_ERROR(launch_fn(b->fn_qp, qp_blocks, b->threads2, b->smem_q, stream, args));
-        const long long qf_blocks = nky * nkz * ((a.npairs + b->threads2 - 1) / b->threads2);
-        FFI_RETURN_IF_ERROR(launch_fn(b->fn_qf, qf_blocks, b->threads2, 0, stream, args));
     }
     return ffi::Error::Success();
 }

@@ -123,15 +123,29 @@ class BundleAttestation:
 
 
 _RACY_NS = 50_000_000  # 50 ms: wider than Linux coarse timer tick (~4-10 ms)
-_DISK_SHA_MIN_BYTES = 1 << 20  # 1 MiB: cache large native .so libs, skip tiny test files
+_DISK_SHA_MIN_BYTES = 64 * 1024  # 64 KiB: cache native .so libs, skip tiny files
 _DISK_SHA_MAX_ENTRIES = 512
+_DISK_SONAME_MAX_ENTRIES = 4096
 _SHA_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_PYEXT_SO_RE = re.compile(r"(?:\.cpython-[^.]+|\.abi3)\.so$")
 _SHA_LOCK = threading.Lock()
 _SHA256_CACHE: dict[tuple[str, int, int, int, int, int], str] = {}
 _DISK_SHA_CACHE: dict[str, str] = {}
 _DISK_SHA_LOADED = False
+_SONAME_DISK_LOCK = threading.Lock()
+_DISK_SONAME_CACHE: dict[str, str] = {}
+_DISK_SONAME_LOADED = False
+_SONAME_BATCH_LOCAL = threading.local()
+_LINUX_MOUNTS_LOCK = threading.Lock()
+_LINUX_MOUNTS_CACHE: tuple[tuple[str, str], ...] | None = None
+_LINUX_MOUNTS_LOADED = False
 _KV_SHA_SYNCED: set[str] = set()
 _BUNDLE_CACHE: dict[tuple[str, int], tuple[tuple[tuple[Path, tuple], ...], BundleAttestation]] = {}
+
+
+def _is_python_extension_so(name: str) -> bool:
+    """True for Python C extension modules (``.cpython-*.so``, ``.abi3.so``) that never carry BLAS/MPI/FFI ``DT_SONAME``s."""
+    return bool(_PYEXT_SO_RE.search(name))
 
 
 def _is_dso_map_path(raw: str) -> bool:
@@ -151,32 +165,51 @@ _SHARED_FS_TYPES = frozenset({
 })
 
 
-def _linux_mount_fstype(rp: str) -> str | None:
-    """Best-effort Linux filesystem type for ``rp`` from ``/proc/self/mounts`` (stdlib-only)."""
+def _read_linux_mounts() -> tuple[tuple[str, str], ...] | None:
+    """Parse ``/proc/self/mounts`` once per process into ``((mountpoint, fstype), ...)``."""
+    global _LINUX_MOUNTS_CACHE, _LINUX_MOUNTS_LOADED
     if not sys.platform.startswith("linux"):
+        return None
+    if _LINUX_MOUNTS_LOADED:
+        return _LINUX_MOUNTS_CACHE
+    with _LINUX_MOUNTS_LOCK:
+        if _LINUX_MOUNTS_LOADED:
+            return _LINUX_MOUNTS_CACHE
+        entries: list[tuple[str, str]] = []
+        try:
+            with open("/proc/self/mounts", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) < 3:
+                        continue
+                    mp = parts[1].replace("\\040", " ").replace("\\011", "\t")
+                    mp_norm = mp.rstrip("/") or "/"
+                    entries.append((mp_norm, parts[2].strip().lower()))
+            _LINUX_MOUNTS_CACHE = tuple(entries)
+        except OSError:
+            _LINUX_MOUNTS_CACHE = None
+        _LINUX_MOUNTS_LOADED = True
+        return _LINUX_MOUNTS_CACHE
+
+
+def _linux_mount_fstype(rp: str) -> str | None:
+    """Best-effort Linux filesystem type for ``rp`` from cached ``/proc/self/mounts`` (stdlib-only)."""
+    mounts = _read_linux_mounts()
+    if not mounts:
         return None
     best_len = -1
     best_fs: str | None = None
-    try:
-        with open("/proc/self/mounts", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) < 3:
-                    continue
-                mp = parts[1].replace("\\040", " ").replace("\\011", "\t")
-                mp_norm = mp.rstrip("/") or "/"
-                if mp_norm == "/" or rp == mp_norm or rp.startswith(mp_norm + "/"):
-                    if len(mp_norm) > best_len:
-                        best_len = len(mp_norm)
-                        best_fs = parts[2].strip().lower()
-    except OSError:
-        return None
+    for mp_norm, fstype in mounts:
+        if mp_norm == "/" or rp == mp_norm or rp.startswith(mp_norm + "/"):
+            if len(mp_norm) > best_len:
+                best_len = len(mp_norm)
+                best_fs = fstype
     return best_fs
 
 
 def _is_node_local_path(path: Path) -> bool:
     """True when ``path`` resolves under a node-local mount (``/tmp``, ``/dev/shm``, local scratch, Frontier NVMe)."""
-    rp = os.path.realpath(path)
+    rp = os.fspath(_resolve_realpath_path(path))
     if (
         rp == "/tmp" or rp.startswith("/tmp/")
         or rp == "/dev/shm" or rp.startswith("/dev/shm/")
@@ -187,12 +220,12 @@ def _is_node_local_path(path: Path) -> bool:
         return True
     bbpath = os.environ.get("BBPATH", "").strip()
     if bbpath:
-        base = os.path.realpath(bbpath).rstrip("/")
+        base = os.fspath(_resolve_realpath_path(bbpath)).rstrip("/")
         if base and (rp == base or rp.startswith(base + "/")):
             return True
     slurm_tmp = os.environ.get("SLURM_TMPDIR", "").strip()
     if slurm_tmp:
-        base = os.path.realpath(slurm_tmp).rstrip("/")
+        base = os.fspath(_resolve_realpath_path(slurm_tmp)).rstrip("/")
         if base and (rp == base or rp.startswith(base + "/")):
             fs = _linux_mount_fstype(base)
             if fs is None or fs not in _SHARED_FS_TYPES:
@@ -270,7 +303,7 @@ def _stat_sig(path: Path) -> tuple[str, int, int, int, int, int] | None:
     st = path.stat()
     if time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns) < _RACY_NS:
         return None
-    return (os.path.realpath(path), st.st_dev, st.st_ino,
+    return (os.fspath(_resolve_realpath_path(path)), st.st_dev, st.st_ino,
             st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
@@ -375,6 +408,91 @@ def _write_disk_sha_locked(cache_path: Path, updates: Mapping[str, str]) -> None
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _disk_soname_cache_path() -> Path | None:
+    """User-private node-local SONAME cache under ``/tmp/lorrax-<uid>/native_soname_v1.json``, or None."""
+    sha_path = _disk_sha_cache_path()
+    return sha_path.with_name("native_soname_v1.json") if sha_path is not None else None
+
+
+def _soname_stat_key(path: Path) -> str | None:
+    """Stat-validated cache key ``(realpath, st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)``.
+
+    Skips caching files modified within ``_RACY_NS`` of ``time.time_ns()`` to
+    prevent coarse-timer same-size overwrite races (matching :func:`_stat_sig`).
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if abs(time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns)) < _RACY_NS:
+        return None
+    rp = os.fspath(_resolve_realpath_path(path))
+    return f"{rp}\0{st.st_dev}\0{st.st_ino}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}"
+
+
+def _read_disk_soname_file(path: Path) -> dict[str, str]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or doc.get("schema") != 1:
+            return {}
+        entries = doc.get("entries")
+        if not isinstance(entries, dict):
+            return {}
+        return {
+            k: v for k, v in entries.items()
+            if isinstance(k, str) and isinstance(v, str) and v
+        }
+    except (OSError, ValueError):
+        return {}
+
+
+def _ensure_disk_soname_loaded(*, force_reload: bool = False) -> None:
+    global _DISK_SONAME_LOADED
+    if _DISK_SONAME_LOADED and not force_reload:
+        return
+    cache_path = _disk_soname_cache_path()
+    data = _read_disk_soname_file(cache_path) if cache_path is not None else {}
+    with _SONAME_DISK_LOCK:
+        if force_reload or not _DISK_SONAME_LOADED:
+            _DISK_SONAME_CACHE.update(data)
+            _DISK_SONAME_LOADED = True
+
+
+def _write_disk_soname_locked(cache_path: Path, updates: Mapping[str, str]) -> None:
+    """Merge ``updates`` into ``native_soname_v1.json`` atomically (caller holds flock)."""
+    if not updates:
+        return
+    merged = _read_disk_soname_file(cache_path)
+    if all(merged.get(k) == v for k, v in updates.items()):
+        return
+    merged.update(updates)
+    if len(merged) > _DISK_SONAME_MAX_ENTRIES:
+        merged = dict(list(merged.items())[-_DISK_SONAME_MAX_ENTRIES:])
+    tmp = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        tmp.write_text(
+            json.dumps({"schema": 1, "entries": merged}, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(tmp, cache_path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _flush_disk_soname_entries(updates: Mapping[str, str]) -> None:
+    if not updates:
+        return
+    cache_path = _disk_soname_cache_path()
+    if cache_path is None:
+        return
+    with _disk_sha_flock(cache_path) as locked:
+        if locked:
+            _write_disk_soname_locked(cache_path, updates)
 
 
 def _flush_disk_sha_entries(updates: Mapping[str, str]) -> None:
@@ -1707,7 +1825,7 @@ def _merge_expectations(records: Sequence[ClosureRecord],
 
 
 def _same_path(a: Path, b: Path) -> bool:
-    return a == b or os.path.realpath(a) == os.path.realpath(b)
+    return a == b or _resolve_realpath_path(a) == _resolve_realpath_path(b)
 
 
 _SONAME_CACHE: dict[str, str] = {}
@@ -1737,22 +1855,8 @@ def _read_at(fh, size: int, offset: int) -> bytes:
     return b"".join(parts)
 
 
-def _elf_phdr_soname(path: Path) -> str | None:
-    """Read ``DT_SONAME`` (or ``path.name`` if absent) via lock-free unbuffered reads of ELF64 phdrs.
-
-    Reads only page 0 (``Elf64_Ehdr`` + ``Elf64_Phdr``), ``PT_DYNAMIC``, and the
-    ``DT_STRTAB`` SONAME entry — pages ``ld.so`` already faulted into the kernel page
-    cache when mapping the DSO — avoiding both EOF section-header page faults and the
-    glibc ``_dl_load_write_lock`` <-> Python GIL AB-BA deadlock inherent to running a
-    ``ctypes.CFUNCTYPE`` callback inside ``dl_iterate_phdr()``.
-
-    Returns:
-        - ``DT_SONAME`` string when the ELF64 ``PT_DYNAMIC`` table names one.
-        - ``path.name`` when ELF64 ``PT_DYNAMIC`` was parsed cleanly and has no ``DT_SONAME``
-          (e.g. Python ``.cpython-*.so`` extensions), preventing spurious EOF fallbacks.
-        - ``None`` when the file is not a valid ELF64 LE shared object with parseable
-          ``PT_LOAD``/``PT_DYNAMIC`` headers (caller may fall back to :func:`_elf_dynamic`).
-    """
+def _elf_phdr_soname_uncached(path: Path) -> str | None:
+    """Lock-free unbuffered ELF64 ``PT_DYNAMIC`` ``DT_SONAME`` reader (uncached)."""
     try:
         with open(path, "rb", buffering=0) as fh:
             ehdr = _read_at(fh, 64, 0)
@@ -1796,8 +1900,8 @@ def _elf_phdr_soname(path: Path) -> str | None:
                 elif d_tag == _DT_SONAME:
                     soname_off = d_val
             if soname_off is None:
-                # Valid ELF64 PT_DYNAMIC with no DT_SONAME (e.g. Python C extensions):
-                # resolve directly to basename without triggering an EOF _elf_dynamic read.
+                # Valid ELF64 PT_DYNAMIC with no DT_SONAME: resolve directly to
+                # basename without triggering an EOF _elf_dynamic read.
                 return path.name
             if strtab_vaddr is None:
                 return None
@@ -1826,6 +1930,47 @@ def _elf_phdr_soname(path: Path) -> str | None:
         return None
 
 
+def _elf_phdr_soname(path: Path) -> str | None:
+    """Read ``DT_SONAME`` (or ``path.name`` if absent) via lock-free unbuffered reads of ELF64 phdrs.
+
+    Skips Python C extension modules (``.cpython-*.so``, ``.abi3.so``) that never
+    carry native BLAS/MPI/FFI ``DT_SONAME``s, and consults the process-safe,
+    atomic, stat-validated cache at ``/tmp/lorrax-<uid>/native_soname_v1.json``
+    keyed by ``(realpath, st_dev, st_ino, st_size, st_mtime_ns)``.
+
+    On cache misses, reads only page 0 (``Elf64_Ehdr`` + ``Elf64_Phdr``),
+    ``PT_DYNAMIC``, and the ``DT_STRTAB`` SONAME entry — pages ``ld.so`` already
+    faulted into the kernel page cache when mapping the DSO — avoiding both EOF
+    section-header page faults and the glibc ``_dl_load_write_lock`` <-> Python
+    GIL AB-BA deadlock inherent to ``dl_iterate_phdr()`` / ``CFUNCTYPE``.
+
+    Returns:
+        - ``DT_SONAME`` string when the ELF64 ``PT_DYNAMIC`` table names one.
+        - ``path.name`` for Python C extensions or valid ELF64 ``PT_DYNAMIC`` with no ``DT_SONAME``.
+        - ``None`` when the file is not a valid ELF64 LE shared object with parseable
+          ``PT_LOAD``/``PT_DYNAMIC`` headers (never cached; caller may fall back to :func:`_elf_dynamic`).
+    """
+    if _is_python_extension_so(path.name):
+        return path.name
+    skey = _soname_stat_key(path)
+    if skey is not None:
+        _ensure_disk_soname_loaded()
+        with _SONAME_DISK_LOCK:
+            hit = _DISK_SONAME_CACHE.get(skey)
+        if hit is not None:
+            return hit
+    soname = _elf_phdr_soname_uncached(path)
+    if soname is not None and skey is not None:
+        with _SONAME_DISK_LOCK:
+            _DISK_SONAME_CACHE[skey] = soname
+        batch = getattr(_SONAME_BATCH_LOCAL, "pending", None)
+        if batch is not None:
+            batch[skey] = soname
+        else:
+            _flush_disk_soname_entries({skey: soname})
+    return soname
+
+
 def _mapped_sonames(mapped: set[Path] | None = None) -> dict[Path, str]:
     """realpath -> DT_SONAME (file name when it has none) of every mapped object."""
     paths = _mapped_paths() if mapped is None else mapped
@@ -1841,19 +1986,32 @@ def _mapped_sonames(mapped: set[Path] | None = None) -> dict[Path, str]:
     if not missing:
         return out
     resolved: dict[str, str] = {}
-    for path in missing:
-        key = str(path)
-        if _is_dso_map_path(key):
-            name = _elf_phdr_soname(path)
-            if name is None:
-                try:
-                    name = (_elf_dynamic(path).get(_DT_SONAME) or [path.name])[0]
-                except (OSError, ValueError, struct.error, IndexError):
+    prev_batch = getattr(_SONAME_BATCH_LOCAL, "pending", None)
+    batch: dict[str, str] = {} if prev_batch is None else prev_batch
+    if prev_batch is None:
+        _SONAME_BATCH_LOCAL.pending = batch
+    try:
+        for path in missing:
+            key = str(path)
+            if _is_dso_map_path(key):
+                if _is_python_extension_so(path.name):
                     name = path.name
-        else:
-            name = path.name
-        resolved[key] = name
-        out[path] = name
+                else:
+                    name = _elf_phdr_soname(path)
+                    if name is None:
+                        try:
+                            name = (_elf_dynamic(path).get(_DT_SONAME) or [path.name])[0]
+                        except (OSError, ValueError, struct.error, IndexError):
+                            name = path.name
+            else:
+                name = path.name
+            resolved[key] = name
+            out[path] = name
+    finally:
+        if prev_batch is None:
+            _SONAME_BATCH_LOCAL.pending = None
+            if batch:
+                _flush_disk_soname_entries(batch)
     with _STATE_LOCK:
         _SONAME_CACHE.update(resolved)
     return out
@@ -2234,8 +2392,9 @@ def _reverify_locked() -> dict[str, tuple[Path, str]]:
     """Re-run closure verification against live ``/proc/self/maps`` (caller holds ``_STATE_LOCK``)."""
     if not _ENFORCED:
         return {}
-    mapped = _mapped_sonames()
-    verified = check_closure_mapping(_enforced_records(), mapped)
+    with _ScopedRealpathMemo():
+        mapped = _mapped_sonames()
+        verified = check_closure_mapping(_enforced_records(), mapped)
     all_reverified = True
     for enf in _ENFORCED.values():
         mine = {e.family for e in enf.record.entries}

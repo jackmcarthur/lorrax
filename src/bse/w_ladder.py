@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache, partial
+import math
 from typing import Callable, Iterable, Optional
 
 import numpy as np
@@ -1212,17 +1213,19 @@ def _extract_line_q1_probes(
 ) -> tuple[jax.Array, jax.Array]:
     """Slice top ``r_cap`` right singular vectors of ``W_surr`` into ``(Q_1, G_1)``.
 
-    ``evecs_li`` is ``(n_pad, n_pad)`` on ``P('x','y')`` in ascending eigenvalue
-    order. Returns ``Q_1`` on ``P('x','y')`` ``(n_pad, r_pad)`` and probe block
-    ``G_1 = Q_1.T`` on ``sh.S_k0`` ``(r_pad, n_pad)``.
+    ``evecs_li`` is ``(n_pad, n_cols)`` (full ``n_pad`` or thin rSVD ``ell >= r_cap``)
+    on ``P('x','y')`` in ascending singular-value order. Returns ``Q_1`` on
+    ``P('x','y')`` ``(n_pad, r_pad)`` and probe block ``G_1 = Q_1.T`` on
+    ``sh.S_k0`` ``(r_pad, n_pad)``.
     """
     n_pad = int(evecs_li.shape[0])
-    key = (n_pad, int(nlog), int(r_cap), int(r_pad), sh.V, sh.S_k0)
+    n_cols = int(evecs_li.shape[1])
+    key = (n_pad, n_cols, int(nlog), int(r_cap), int(r_pad), sh.V, sh.S_k0)
     fn = _LINE_EXTRACT_CACHE.get(key)
     if fn is None:
         @jax.jit(out_shardings=(sh.V, sh.S_k0))
         def _extract(ev, r_act):
-            q_top = ev[:, n_pad - int(r_cap):][:, ::-1]
+            q_top = ev[:, n_cols - int(r_cap):][:, ::-1]
             if int(r_pad) > int(r_cap):
                 q_raw = jnp.pad(q_top, ((0, 0), (0, int(r_pad) - int(r_cap))))
             else:
@@ -1237,6 +1240,106 @@ def _extract_line_q1_probes(
         _LINE_EXTRACT_CACHE[key] = fn
     from .bse_gmres import _put_replicated
     return fn(evecs_li, _put_replicated(np.asarray(int(r_active), dtype=np.int32), evecs_li))
+
+
+def _build_surrogate_eigh_plan(mesh_xy: Mesh, n_dim: int, nb: int):
+    """Route surrogate ``eigh`` via ``distrib_la.decide_route`` (zero hardcoded batch_reshard)."""
+    import distrib_la
+    from lxkit import memory as _lx_mem
+
+    run_state = _lx_mem.run()
+    room_val = int(_lx_mem.room(bucketed=False)) if (run_state and "budget" in run_state) else None
+    room_budget = (
+        room_val
+        if (room_val is not None and room_val > 0)
+        else (
+            distrib_la.room_or_exhausted(
+                0, stage="w_ladder.line_surrogate_eigh",
+                priced_bytes=int(run_state.get("budget", 0)),
+                available_bytes=int(run_state.get("budget", 0)),
+            )
+            if room_val is not None else None
+        )
+    )
+    dec = distrib_la.decide_route(
+        "eigh",
+        nb=max(1, int(nb)),
+        n=int(n_dim),
+        dtype=np.complex128,
+        mesh=mesh_xy,
+        room=room_val,
+        whole_mesh_available=(int(mesh_xy.size) > 1),
+        stage="w_ladder.line_surrogate",
+        record=True,
+    )
+    if dec.local_batch:
+        return distrib_la.plan(
+            "eigh", mesh_xy, backend="auto", n=int(n_dim),
+            batched_route="batch_reshard", budget_bytes=room_budget,
+        )
+    try:
+        return distrib_la.plan(
+            "eigh", mesh_xy, backend="distributed", n=int(n_dim),
+            batched_route="auto", budget_bytes=room_budget,
+        )
+    except (ValueError, RuntimeError) as exc:
+        if "GATE " in str(exc):
+            raise
+        return distrib_la.plan(
+            "eigh", mesh_xy, backend="auto", n=int(n_dim),
+            batched_route="auto", budget_bytes=room_budget,
+        )
+
+
+@lru_cache(maxsize=32)
+def _line_surrogate_rsvd_basis_fn(
+    mesh_xy: Mesh, n_li: int, n_pad: int, ell: int, nlog: int,
+):
+    """2-power-iteration distributed face rSVD subspace ``(Q_R, H_R = Y_R^H Y_R)``."""
+    import distrib_la
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    m_loc = int(n_pad) // px
+    c_loc = int(ell) // py
+    face_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+    panel_cap = max(
+        16 << 20,
+        min(256 << 20, 16 * int(n_li) * 512 * (m_loc + max(m_loc, c_loc))),
+    )
+
+    @partial(jax.shard_map, mesh=mesh_xy, in_specs=(),
+             out_specs=P(None, "x", "y"), check_vma=False)
+    def _omega():
+        rx = jax.lax.axis_index("x")
+        ry = jax.lax.axis_index("y")
+        key = jax.random.fold_in(jax.random.PRNGKey(0x574C4144), rx * py + ry)
+        kr, ki = jax.random.split(key)
+        re = jax.random.normal(kr, (int(n_li), m_loc, c_loc), dtype=jnp.float64)
+        im = jax.random.normal(ki, (int(n_li), m_loc, c_loc), dtype=jnp.float64)
+        om = (re + 1j * im).astype(jnp.complex128)
+        rows = rx * m_loc + jnp.arange(m_loc, dtype=jnp.int32)
+        return jnp.where((rows < int(nlog))[None, :, None], om, jnp.zeros((), jnp.complex128))
+
+    @distrib_la.cuda_lhs_jit(mesh_xy, out_shardings=(face_sh, face_sh))
+    def _rsvd_basis(w_stack):
+        om = _omega()
+        z0 = distrib_la.panel_matmul(w_stack, om, mesh=mesh_xy, panel_bytes=panel_cap)
+        q0 = distrib_la.face_chol_qr2(
+            distrib_la.panel_matmul(w_stack, z0, mesh=mesh_xy, panel_bytes=panel_cap, transa="C"),
+            mesh_xy,
+        )
+        z1 = distrib_la.panel_matmul(w_stack, q0, mesh=mesh_xy, panel_bytes=panel_cap)
+        q_r = distrib_la.face_chol_qr2(
+            distrib_la.panel_matmul(w_stack, z1, mesh=mesh_xy, panel_bytes=panel_cap, transa="C"),
+            mesh_xy,
+        )
+        y_r = distrib_la.panel_matmul(w_stack, q_r, mesh=mesh_xy, panel_bytes=panel_cap)
+        h_r = distrib_la.hermitian_part(
+            distrib_la.panel_matmul(y_r, y_r, mesh=mesh_xy, panel_bytes=panel_cap, transa="C")
+        )
+        return q_r, h_r
+
+    return _rsvd_basis
 
 
 def _assemble_line_panel5(
@@ -1511,13 +1614,8 @@ def sweep_q_wedge(
             mesh_xy, data, include_w=include_w, include_v=True)
     else:
         matvec_moments = matvec
-    eigh_plan_surr = None
-    if line_panel_spec is not None:
-        import distrib_la
-        eigh_plan_surr = distrib_la.plan(
-            "eigh", mesh_xy, n=int(data["V_q0"].shape[0]),
-            batched_route="batch_reshard",
-        )
+    eigh_plan_surr_cache: dict[tuple[int, int], object] = {}
+    eigh_plan_rsvd_cache: dict[tuple[int, int], object] = {}
     dense_z_set = None if dense_z_indices is None else set(int(i) for i in dense_z_indices)
     line_p0, line_p1 = (
         tuple(int(v) for v in line_panel_spec["sample_span"])
@@ -1838,29 +1936,6 @@ def sweep_q_wedge(
             multiplet_tol = float(line_panel_spec.get("multiplet_tol", 1e-3))
             w_x = exchange_spin_weight(int(dq["psi_c_X"].shape[2]), "singlet")
 
-            _ts1 = _time.perf_counter()
-            with _timing.section("w_ladder.line_surrogate"):
-                t_surr_stack = jax.lax.with_sharding_constraint(
-                    jnp.stack(t_surr_q, axis=0).astype(jnp.complex128),
-                    NamedSharding(mesh_xy, P(None, "x", "y")))
-                del t_surr_q
-                if lift and dyson_close_fn is not None:
-                    w_surr_stack = dyson_close_fn(t_surr_stack, dq["V_q0"])
-                else:
-                    w_surr_stack = t_surr_stack
-                del t_surr_stack
-                w_surr_stack = _mask_canonical_pad_stack(w_surr_stack, nlog_q)
-                g_surr = distrib_la.hermitian_part(
-                    distrib_la.matmul(w_surr_stack, w_surr_stack, transa="C",
-                                      mesh=mesh_xy, batched_route="auto"))
-                del w_surr_stack
-                evals_surr, evecs_surr = eigh_plan_surr.batched(g_surr)
-                del g_surr
-                s_surr_host = _broadcast_rank0_host(
-                    np.sqrt(np.maximum(np.asarray(gather_to_host(evals_surr), dtype=np.float64), 0.0)))
-                del evals_surr
-            tel["times"]["precond"] += _time.perf_counter() - _ts1
-
             # Oversample Solve 1 by r_ov = 12..16 (asymptotically O(1) extra
             # cols on large N_mu) and trim down to a clean multiplet-closed
             # boundary of W_surr so Q_1_raw spans an exact little-group
@@ -1874,9 +1949,71 @@ def sweep_q_wedge(
                 min(n_pad, ((r_probe_cap + py_mesh - 1) // py_mesh) * py_mesh),
             )
             n_li = len(line_items)
+            px_surr, py_surr = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+            tile_ell = math.lcm(px_surr, py_surr)
+            r_over_rsvd = min(64, max(16, r_probe_cap // 2))
+            ell_rsvd = ((r_probe_cap + r_over_rsvd + tile_ell - 1) // tile_ell) * tile_ell
+            use_rsvd = (
+                px_surr == py_surr
+                and n_pad % px_surr == 0
+                and ell_rsvd < n_pad // 2
+                and ell_rsvd >= r_probe_cap + 1
+            )
+
+            _ts1 = _time.perf_counter()
+            with _timing.section("w_ladder.line_surrogate"):
+                t_surr_stack = jax.lax.with_sharding_constraint(
+                    jnp.stack(t_surr_q, axis=0).astype(jnp.complex128),
+                    NamedSharding(mesh_xy, P(None, "x", "y")))
+                del t_surr_q
+                if lift and dyson_close_fn is not None:
+                    w_surr_stack = dyson_close_fn(t_surr_stack, dq["V_q0"])
+                else:
+                    w_surr_stack = t_surr_stack
+                del t_surr_stack
+                w_surr_stack = _mask_canonical_pad_stack(w_surr_stack, nlog_q)
+                evecs_surr = None
+                s_surr_host = None
+                if use_rsvd:
+                    q_r, h_r = _line_surrogate_rsvd_basis_fn(
+                        mesh_xy, n_li, n_pad, ell_rsvd, nlog_q,
+                    )(w_surr_stack)
+                    rsvd_key = (int(ell_rsvd), int(n_li))
+                    rsvd_plan = eigh_plan_rsvd_cache.get(rsvd_key)
+                    if rsvd_plan is None:
+                        rsvd_plan = _build_surrogate_eigh_plan(mesh_xy, ell_rsvd, n_li)
+                        eigh_plan_rsvd_cache[rsvd_key] = rsvd_plan
+                    evals_r, u_r = rsvd_plan.batched(h_r)
+                    del h_r
+                    s_cand = _broadcast_rank0_host(
+                        np.sqrt(np.maximum(np.asarray(gather_to_host(evals_r), dtype=np.float64), 0.0)))
+                    del evals_r
+                    if np.all(np.isfinite(s_cand)):
+                        evecs_surr = distrib_la.matmul(
+                            q_r, u_r, mesh=mesh_xy, batched_route="auto",
+                        )
+                        s_surr_host = s_cand
+                    del q_r, u_r
+                if evecs_surr is None:
+                    surr_key = (int(n_pad), int(n_li))
+                    surr_plan = eigh_plan_surr_cache.get(surr_key)
+                    if surr_plan is None:
+                        surr_plan = _build_surrogate_eigh_plan(mesh_xy, n_pad, n_li)
+                        eigh_plan_surr_cache[surr_key] = surr_plan
+                    g_surr = distrib_la.hermitian_part(
+                        distrib_la.matmul(w_surr_stack, w_surr_stack, transa="C",
+                                          mesh=mesh_xy, batched_route="auto"))
+                    evals_surr, evecs_surr = surr_plan.batched(g_surr)
+                    del g_surr
+                    s_surr_host = _broadcast_rank0_host(
+                        np.sqrt(np.maximum(np.asarray(gather_to_host(evals_surr), dtype=np.float64), 0.0)))
+                    del evals_surr
+                del w_surr_stack
+            tel["times"]["precond"] += _time.perf_counter() - _ts1
+
             r_surr_list = [
                 _close_surr_probe_count(
-                    s_surr_host[li, ::-1][:nlog_q],
+                    s_surr_host[li, ::-1][:min(nlog_q, s_surr_host.shape[1])],
                     r_min=r_cap_q,
                     r_max=r_probe_cap,
                     multiplet_tol=max(multiplet_tol, 1e-4),

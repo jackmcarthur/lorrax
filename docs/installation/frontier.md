@@ -8,8 +8,12 @@ separate parts of the installation. No container or CUDA environment is used.
 ## 1. Select the Python environment {#environment}
 
 Use the validated Frontier environment with JAX/jaxlib 0.9.1 and the
-`rocm-sdk` 7.14.1 wheels. The existing installation used by the site scripts
-is `$HOME/envs/lx-jax091-rocm7141`.
+`rocm-sdk` 7.14.1 wheels. All Frontier scripts (`setup_venv.sh`, `gpu_env.sh`,
+`build_elpa_hip.sh`) default off Frontier's 50 GB NFS `$HOME` quota to
+`${MEMBERWORK}/${SLURM_JOB_ACCOUNT:-mat280}/lorrax_envs/lx-jax091-rocm7141`
+when unset (falling back to existing installs such as
+`$HOME/envs/lx-jax091-rocm7141` if present), while honoring explicit
+`LORRAX_OLCF_VENV=...` or `VENV=...` overrides.
 
 From the checkout:
 
@@ -17,29 +21,32 @@ From the checkout:
 source config/frontier/gpu_env.sh
 ```
 
-The helper selects `LORRAX_OLCF_VENV` when set, otherwise the active
-`VIRTUAL_ENV`, otherwise the default above. To choose another validated
-ROCm environment, set `LORRAX_OLCF_VENV` before sourcing it. It activates that
-environment, checks for the ROCm JAX plugin without starting a device client,
-supplies the pinned host-library paths and ROCm launch setup, and selects
-this checkout's Python source. Runtime adds the matching service packages.
+The helper selects `LORRAX_OLCF_VENV` when set, otherwise `VENV`, otherwise
+the active `VIRTUAL_ENV`, otherwise the Lustre default above. To choose another
+validated ROCm environment, set `LORRAX_OLCF_VENV` (or `VENV`) before sourcing
+it. It activates that environment, checks for the ROCm JAX plugin without
+starting a device client, supplies the pinned host-library paths and ROCm
+launch setup (including exporting `LORRAX_TENSILE_SRC` even on login nodes so
+compute ranks auto-stage `*gfx90a*` Tensile files onto `/mnt/bb/$USER`), and
+selects this checkout's Python source. Runtime adds the matching service packages.
 
 ### Fresh Python installation
 
 Run `config/frontier/setup_venv.sh` from the checkout on a login node. It loads
 `cray-python/3.12.12`, defaults off Frontier's 50 GB NFS `$HOME` quota whenever
 `$MEMBERWORK`, `$SCRATCH`, or `/lustre/orion` is available (override with
-`LORRAX_VENV_DIR` or `--venv`), pins JAX 0.9.1 and the `rocm-sdk` 7.14.1 wheels
-through `config/frontier/constraints.txt`, installs every workspace service in
-editable mode from `pyproject.toml`, and writes a freeze manifest:
+`LORRAX_VENV_DIR`, `VENV`, or `--venv`), pins JAX 0.9.1 and the `rocm-sdk`
+7.14.1 wheels through `config/frontier/constraints.txt`, installs every
+workspace service in editable mode from `pyproject.toml`, and writes a freeze
+manifest:
 
 ```bash
 bash config/frontier/setup_venv.sh
 # Or choose an explicit Lustre path:
-LORRAX_VENV_DIR="$MEMBERWORK/${SLURM_JOB_ACCOUNT:-mat280}/lorrax/envs/lx-jax091-rocm7141" \
+LORRAX_VENV_DIR="$MEMBERWORK/${SLURM_JOB_ACCOUNT:-mat280}/lorrax_envs/lx-jax091-rocm7141" \
   bash config/frontier/setup_venv.sh
 
-export LORRAX_OLCF_VENV="$MEMBERWORK/${SLURM_JOB_ACCOUNT:-mat280}/lorrax/envs/lx-jax091-rocm7141"
+export LORRAX_OLCF_VENV="$MEMBERWORK/${SLURM_JOB_ACCOUNT:-mat280}/lorrax_envs/lx-jax091-rocm7141"
 source config/frontier/gpu_env.sh
 ```
 
@@ -91,7 +98,7 @@ bash config/frontier/build_openblas_seq.sh
 
 | Shared dependency | Default prefix |
 |---|---|
-| Sequential, locking OpenBLAS | `$HOME/software/openblas_seq/install` (override via `LORRAX_OPENBLAS_ROOT` / `LORRAX_ROCM_BLAS_DIR`) |
+| Sequential, locking OpenBLAS | `${MEMBERWORK}/${SLURM_JOB_ACCOUNT:-mat280}/lorrax_envs/openblas_seq/install` (falls back to existing `$HOME/software/openblas_seq/install`; override via `LORRAX_ROCM_BLAS_DIR` / `LORRAX_OPENBLAS_ROOT`) |
 | ELPA (`OPENMP=0` RCCL default -> `libelpa.so.19`) | Content-keyed prefix under `${LORRAX_ELPA_ROOT:-${MEMBERWORK}/${SLURM_JOB_ACCOUNT:-mat280}/lorrax/elpa_builds}` (falls back to `$SCRATCH` or `/lustre/orion/...`; refuses to silently fill the 50 GB NFS `$HOME` quota) |
 
 `build_ffi_rocm.sh` builds ELPA if its matching completed prefix is absent;
@@ -245,3 +252,96 @@ Sealing copies ELPA, while MPI, HDF5, OpenBLAS and the ROCm wheel libraries
 remain attested machine dependencies. It preserves their recorded identities
 and does not make the bundle portable to a different library stack. See
 [the sealing contract](ffi-build.md#seal) for source provenance and refusal rules.
+
+## 5. Large-Scale Multi-Node Launches (up to 512 Nodes / 4,096 GCDs) {#scale-512}
+
+At 64–512 nodes (`P = 512–4096` GCDs), reading Python wheels, native `.so`
+files, and `rocblas/library` Tensile code objects directly from shared NFS or
+Lustre creates a multi-minute metadata storm. Use Frontier's per-node NVMe
+burst buffer (`#SBATCH -C nvme`) and `config/frontier/sbcast_stage_frontier.sh`:
+
+```bash
+# Once on a login node (after building venv + FFI legs):
+bash config/frontier/sbcast_stage_frontier.sh --pack \
+  --tarball "$MEMBERWORK/${SLURM_JOB_ACCOUNT:-mat280}/lorrax_envs/lorrax_frontier_stage.tar.gz"
+
+# Inside your 512-node Slurm job (`#SBATCH -N 512 -C nvme`):
+ulimit -n 65536
+bash config/frontier/sbcast_stage_frontier.sh --stage \
+  --tarball "$MEMBERWORK/${SLURM_JOB_ACCOUNT:-mat280}/lorrax_envs/lorrax_frontier_stage.tar.gz" \
+  --emit-env "/mnt/bb/$USER/lorrax_stage/staged_env.sh"
+source "/mnt/bb/$USER/lorrax_stage/staged_env.sh"
+
+srun -N 512 -n 4096 -c 7 --threads-per-core=1 --gpus-per-task=1 \
+  --network=disable_rdzv_get --mpi=cray_shasta --kill-on-bad-exit=1 \
+  lorrax gw
+```
+
+Key 512-node launch contracts enforced by LORRAX:
+
+- **`-C nvme` + `sbcast` staging:** broadcasts the packed venv, LORRAX legs,
+  and `*gfx90a*`-filtered Tensile library once per allocation onto
+  `/mnt/bb/$USER`, cutting 4,096-rank boot from 15+ min to `< 60 s`. Even
+  without `sbcast`, `rocm_env.sh` exports `LORRAX_TENSILE_SRC` on login nodes
+  so `select_gpu.sh` and `runtime.launch_env` auto-stage only `*gfx90a*` +
+  metadata onto writable `/mnt/bb/$USER` under `flock`.
+- **`--network=disable_rdzv_get` + Slingshot CXI buffers:** `config/frontier/site.toml`
+  pins `NCCL_NET_PLUGIN = "/sw/frontier/rccl-plugins/aws-ofi-nccl/1.19.2/rocm/7.13.0/lib/librccl-net.so"`
+  alongside OLCF's large-scale CXI overflow hardening (`FI_CXI_OFLOW_BUF_COUNT=6`,
+  `FI_CXI_REQ_BUF_SIZE=12582912`, `FI_CXI_REQ_BUF_MIN_POSTED=10`).
+- **Open-file & warmup scaling:** `runtime` raises soft `RLIMIT_NOFILE` up to
+  `65536` (refusing below `max(2*P + 2048, 16384)` at `P >= 256`), allocates
+  only the local `(1, 1, P)` shard (`32 KiB` at `P = 4096`) in `nccl_warmup`,
+  and skips forced full-mesh `all_to_all` at `P >= 64` unless
+  `LORRAX_WARMUP_ALL_TO_ALL=1`.
+
+## 6. CPU-MPI Setup on Frontier (Cray MPICH + LibSci ScaLAPACK) {#cpu-mpi}
+
+For pure-CPU MPI jobs (e.g. reference verification or CPU-only allocations),
+build the unmodified Cray-MPICH `MPIwrapper` adapter once and source the
+Frontier CPU prelude before Python:
+
+```bash
+bash config/frontier/build_mpiwrapper.sh
+
+# Inside a Frontier CPU Slurm step:
+source config/frontier/cpu_mpi_env.sh
+srun -N 1 -n 4 -c 14 --threads-per-core=1 --cpu-bind=cores --mpi=cray_shasta \
+  lorrax gw
+```
+
+`config/frontier/cpu_mpi_env.sh` verifies the immutable read-only adapter
+manifest, preloads `/opt/cray/pe/lib64/libpmi.so.0`, places the pinned Cray
+MPICH (`9.0.1`) and Cray LibSci (`25.09.0`) libraries on `LD_LIBRARY_PATH`,
+and exports `JAX_PLATFORMS=cpu`, `JAX_CPU_COLLECTIVES_IMPLEMENTATION=mpi`,
+`MPICH_MAX_THREAD_SAFETY=multiple`, and `MPICH_ASYNC_PROGRESS=1`.
+
+## 7. Hardware-PMU Roofline & `rocprofv3` Profiling (`P = 1` Only) {#profiling}
+
+`rocprofv3` deadlocks RCCL collectives above `P = 1` (`runtime.check_profiler_ranks`
+refuses `P > 1`). At `P = 1`, `runtime.finalize_process` detects active
+`rocprofv3` / `nsys` / `ncu`, synchronizes the GPU via `RTLD_NOLOAD`, restores
+`fd 2`, and exits cleanly via `sys.exit(rc)` so C++ `.fini_array` flushes
+`.db` / `.csv` / `.pftrace` files completely.
+
+```bash
+# 1. Generate the 3-pass gfx90a hardware PMU input file:
+python3 tools/rocprof_analyze.py --emit-pmc-input gfx90a_pmc.txt
+
+# 2. Micro-benchmark suite + true hardware PMU counters at P = 1:
+srun -N 1 -n 1 -c 7 --gpus-per-task=1 --mpi=cray_shasta \
+  rocprofv3 -i gfx90a_pmc.txt --kernel-trace --memory-copy-trace \
+  --output-format sqlite csv -d ./rocprof_micro -- \
+  python3 -u tools/frontier_profile_suite.py --mode micro --out-json micro.json --out-md micro.md
+
+# 3. Full driver run with zero-source-edit ROCTX stage hooks (P = 1 only):
+srun -N 1 -n 1 -c 7 --gpus-per-task=1 --mpi=cray_shasta \
+  rocprofv3 --kernel-trace --roctx-trace --memory-copy-trace --stats \
+  --output-format sqlite -d ./rocprof_gw -- \
+  python3 -u tools/roctx_driver.py gw_jax -- -i lorrax.in
+
+# 4. Compute true MFMA FP64 TF/s (% 47.9 TF/s), VALU TF/s (% 23.9 TF/s),
+#    HBM2e GB/s (% 1,638.4 GB/s), L2 hit %, and interval-union GPU busy %:
+python3 tools/rocprof_analyze.py --db ./rocprof_micro --csv ./rocprof_micro \
+  --out-json roofline.json --out-md roofline.md
+```

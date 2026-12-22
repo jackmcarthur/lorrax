@@ -143,8 +143,9 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from common.collectives import (gather_to_host, process_count, process_rank, psum_replicate,
-                                replicate_to_mesh)
+from common.collectives import (_host_mpi_comm, gather_to_host, process_count, process_rank,
+                                psum_replicate, replicate_to_mesh)
+_DEFAULT_PSUM_REPLICATE = psum_replicate
 from common.log import block, get_logger
 from distrib_la import plan_subspace
 from solvers.davidson import _gather_replicated_tree
@@ -783,6 +784,7 @@ def _algebra(n_block, capacity, vector_shape, sharding, paired=True):
         buffers=jit(buffers, (sharding, sharding)),
         first=jit(first, (sharding, rep)),
         ortho=jit(ortho, (sharding, rep), donate=(1,)),
+        ortho_raw=ortho,
         extend=jit(extend, (sharding, sharding, rep), donate=(0, 1)),
         restart=jit(restart, (sharding, sharding), donate=(0, 1)),
         sigma_gram=jit(sigma_gram, rep),
@@ -888,8 +890,45 @@ def _operator_kernels(alg, apply_pair, precondition, n_block, vector_shape, shar
     def zero_block():
         return blockp.constrain(jnp.zeros((2 * nb,) + vector_shape, jnp.complex128))
 
-    return SimpleNamespace(ritz=alg.jit(ritz if paired else ritz_pencil,
+    ritz_raw = ritz if paired else ritz_pencil
+
+    def ritz_ortho(data, W, MW, Cc_om, m, room, template, tol_d, margin_lock_d, n_tested_d, lock_conv_d):
+        """Fused Ritz + convergence check + conditional orthonormalization (1 host sync/iter)."""
+        X, Y, Pc, resid = ritz_raw(data, W, MW, Cc_om, m, template)
+        om = Cc_om[-1, :nb]
+        present = jnp.real(Cc_om[-1, nb:]) > 0.5
+        gate = tol_d * jnp.maximum(1.0, jnp.abs(om))
+        passes = present & (resid < gate)
+        tested = jnp.arange(nb, dtype=jnp.int32) < n_tested_d
+        all_pass = jnp.all(jnp.where(tested, passes, True))
+        finite_ok = jnp.all(jnp.where(present, jnp.isfinite(resid), True))
+        open_ = present & jnp.where(lock_conv_d, ~passes, True)
+        margin_drop = lock_conv_d & (margin_lock_d != 1.0) & (~tested) & (resid < margin_lock_d * gate)
+        open_ = open_ & (~margin_drop)
+        open_mask = (
+            jnp.concatenate([open_, open_]) if paired
+            else jnp.concatenate([open_, jnp.zeros_like(open_)])
+        )
+        should_ortho = (~all_pass) & finite_ok & jnp.any(open_)
+        op_mesh = getattr(alg.rep, "mesh", None)
+        if op_mesh is not None:
+            should_ortho = jax.shard_map(
+                lambda flg: jax.lax.pmax(flg.astype(jnp.int32), tuple(op_mesh.axis_names)) != 0,
+                mesh=op_mesh, in_specs=P(), out_specs=P(), check_vma=False,
+            )(should_ortho)
+        Pb_out, rank_out = jax.lax.cond(
+            should_ortho,
+            lambda args: alg.ortho_raw(args[0], args[1], args[2], m, room),
+            lambda args: (args[3], jnp.int32(0)),
+            (W, Pc, open_mask, template),
+        )
+        meta = jnp.concatenate([resid, rank_out.astype(jnp.float64)[None]], axis=0)
+        return X, Y, Pb_out, meta
+
+    return SimpleNamespace(ritz=alg.jit(ritz_raw,
                                         (x_sharding, x_sharding, sharding, alg.rep)),
+                           ritz_ortho=alg.jit(ritz_ortho,
+                                              (x_sharding, x_sharding, sharding, alg.rep)),
                            apply=apply, zero_block=alg.jit(zero_block, sharding))
 
 
@@ -973,7 +1012,19 @@ def _from_rank0(arrays, mesh):
         for a in arrays
     ]
     flat = np.concatenate(parts) if parts else np.empty((0,), dtype=np.float64)
-    flat = psum_replicate(flat if process_rank() == 0 else np.zeros_like(flat), mesh)
+    world = int(process_count())
+    rank = int(process_rank())
+    mpi_comm = (
+        _host_mpi_comm(world)
+        if psum_replicate is _DEFAULT_PSUM_REPLICATE else None
+    )
+    if mpi_comm is not None and flat.size > 0:
+        from mpi4py import MPI as _MPI
+        buf = np.ascontiguousarray(flat, dtype=np.float64)
+        mpi_comm.Bcast([buf, _MPI.DOUBLE], root=0)
+        flat = buf
+    else:
+        flat = psum_replicate(flat if rank == 0 else np.zeros_like(flat), mesh)
     out, at = [], 0
     for a in arrays:
         if np.iscomplexobj(a):
@@ -1369,15 +1420,28 @@ def sp_davidson(
             n_tested = min(nb, n_special + n_test)
 
             # ── Ritz vectors, residuals, the gate, Eqs. (4)-(5) ──────────────
-            # (capacity + 1, 2 n_block): pack [C, conj C] and omega into ONE H2D
-            # transfer per iteration (unpaired: [C, 0] + omega).
+            # (capacity + 1, 2 n_block): pack [C, conj C], omega, and present into
+            # ONE H2D transfer per iteration (unpaired: [C, 0] + omega + present).
             Cc_om = np.empty((cap + 1, nb2), dtype=np.complex128)
             Cc_om[:cap, :nb] = C
             Cc_om[:cap, nb:] = np.conj(C) if paired else 0.0
             Cc_om[cap, :nb] = om
-            Cc_om[cap, nb:] = 0.0
-            X, Y, Pc, res = ops.ritz(data, W, MW, device(Cc_om), np.int32(m), Pb)
-            resid = host(res)
+            Cc_om[cap, nb:] = present.astype(np.float64)
+            fused_step = (not need_rot) and (it < max_iter)
+            rank_fused: int | None = None
+            if fused_step:
+                X, Y, Pb, meta_d = ops.ritz_ortho(
+                    data, W, MW, device(Cc_om), np.int32(m), np.int32(cap - m), Pb,
+                    np.float64(tol), np.float64(margin_lock), np.int32(n_tested),
+                    np.bool_(lock_converged),
+                )
+                meta_h = host(meta_d)
+                resid = meta_h[:nb]
+                rank_fused = int(round(float(meta_h[nb])))
+                Pc = None
+            else:
+                X, Y, Pc, res = ops.ritz(data, W, MW, device(Cc_om), np.int32(m), Pb)
+                resid = host(res)
             omega = np.where(present, om, np.inf)
             if not np.all(np.isfinite(resid[present])):
                 status = NONFINITE
@@ -1409,24 +1473,27 @@ def sp_davidson(
             if lock_converged and float(margin_lock) != 1.0:
                 open_ &= ~((resid < float(margin_lock) * gate) & (np.arange(nb) >= n_tested))
             corrections += open_
-            if m + per_root * int(np.sum(open_)) > cap:
-                # Restart on the real form of the Ritz block, Eq. (7) (unpaired:
-                # on the Ritz pairs themselves, a unitary rotation).
-                W, MW = alg.restart(W, MW, device(Qp.astype(complex)), np.int32(m), np.int32(r), Pb)
-                Qm = Qp[:m, :r]
-                Mr_new, S_new = np.zeros_like(Mr), np.zeros_like(S)
-                Mr_new[:r, :r] = Qm.conj().T @ A_ @ Qm
-                S_new[:r, :r] = Qm.conj().T @ S_ @ Qm
-                Mr, S, m = Mr_new, S_new, r
-                restarts += 1
-                if verbose:
-                    log.debug(f"full-BSE Davidson: restart {restarts} at iteration {it}, "
-                              f"basis {r} {'real-form' if paired else 'pair'} vectors",
-                              extra=block("sp_davidson"))
-            Pb, rank = alg.ortho(W, Pc, device(np.concatenate(
-                [open_, open_ if paired else np.zeros_like(open_)])), np.int32(m), np.int32(cap - m))
-            Pc = None
-            rank = int(host(rank))
+            if fused_step:
+                rank = int(rank_fused)
+            else:
+                if m + per_root * int(np.sum(open_)) > cap:
+                    # Restart on the real form of the Ritz block, Eq. (7) (unpaired:
+                    # on the Ritz pairs themselves, a unitary rotation).
+                    W, MW = alg.restart(W, MW, device(Qp.astype(complex)), np.int32(m), np.int32(r), Pb)
+                    Qm = Qp[:m, :r]
+                    Mr_new, S_new = np.zeros_like(Mr), np.zeros_like(S)
+                    Mr_new[:r, :r] = Qm.conj().T @ A_ @ Qm
+                    S_new[:r, :r] = Qm.conj().T @ S_ @ Qm
+                    Mr, S, m = Mr_new, S_new, r
+                    restarts += 1
+                    if verbose:
+                        log.debug(f"full-BSE Davidson: restart {restarts} at iteration {it}, "
+                                  f"basis {r} {'real-form' if paired else 'pair'} vectors",
+                                  extra=block("sp_davidson"))
+                Pb, rank = alg.ortho(W, Pc, device(np.concatenate(
+                    [open_, open_ if paired else np.zeros_like(open_)])), np.int32(m), np.int32(cap - m))
+                Pc = None
+                rank = int(host(rank))
             if rank == 0:
                 status = NO_DIRECTIONS
                 break

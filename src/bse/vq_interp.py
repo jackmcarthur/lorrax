@@ -2048,7 +2048,7 @@ def _prepare_coarse_split_kernel(
     fallback to ``eigh`` whenever Lanczos does not certify ``lam_max``,
     ``eps_tik <= 0``, ``solve_lu`` is unavailable, or ``S_q`` is non-finite.
     """
-    from distrib_la import (LU_BACKENDS, analytic_op_bytes, cuda_lhs_jit,
+    from distrib_la import (LU_BACKENDS, cuda_lhs_jit, decide_route,
                             matmul as _face_mm)
     from lxkit import memory as _lx_mem
 
@@ -2071,16 +2071,24 @@ def _prepare_coarse_split_kernel(
     if float(eps_tik) >= 1.0e-6 and (be_req == "native" or be_req in LU_BACKENDS):
         try:
             if be_req in ("auto", "off", "native"):
-                local_lu_need = analytic_op_bytes(
-                    "solve_lu", n_mu, np.complex128, nb=nb,
-                    mesh=mesh_xy, include_face=True,
-                )
                 _room_int = int(room_eigh_b)
+                _room_eff = int(0.84 * _room_int) if _room_int > 0 else 0
+                _lu_dec = decide_route(
+                    "solve_lu",
+                    nb=nb,
+                    n=n_mu,
+                    dtype=np.complex128,
+                    mesh=mesh_xy,
+                    room=(_room_eff if _room_eff > 0 else None),
+                    whole_mesh_available=(int(mesh_xy.size) > 1),
+                    stage="vq_interp.prepare_coarse",
+                    record=True,
+                )
                 if (
                     rt_req in ("auto", "batch_reshard")
                     and not _force_distrib
-                    and _room_int > 0
-                    and local_lu_need <= int(0.84 * _room_int)
+                    and _room_eff > 0
+                    and _lu_dec.local_batch
                 ):
                     lu_plan = linalg_plan(
                         "solve_lu", mesh_xy, backend="off", n=n_mu,

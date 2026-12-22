@@ -156,7 +156,7 @@ if (( _select_gpu_is_rocm == 0 )); then
 fi
 
 if (( _select_gpu_is_rocm == 1 )); then
-    if [[ "${_select_gpu_from}" == "HIP_VISIBLE_DEVICES" && -z "${ROCR_VISIBLE_DEVICES:-}" ]]; then
+    if [[ "${_select_gpu_from}" == HIP_VISIBLE_DEVICES* && -z "${ROCR_VISIBLE_DEVICES:-}" ]]; then
         export HIP_VISIBLE_DEVICES="${_select_gpu_device}"
         _select_gpu_exported="HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES}"
     else
@@ -266,21 +266,65 @@ done
 unset -v _select_gpu_shim
 
 # Per-node Tensile NVMe staging for multi-node ROCm steps ("<dst>=<src>"):
-# rocm_env.sh stages Tensile on the launch node and exports LORRAX_TENSILE_STAGE;
-# each remote node materializes the exact same path once under flock before exec.
+# rocm_env.sh exports LORRAX_TENSILE_STAGE when sourced on a compute node with
+# NVMe, and exports LORRAX_TENSILE_SRC even on login nodes (where /mnt/bb/$USER
+# is absent). When LORRAX_TENSILE_STAGE is unset on a ROCm compute node with
+# writable NVMe ($BBPATH or /mnt/bb/$USER), auto-discover rocblas/library from
+# LORRAX_TENSILE_SRC / VIRTUAL_ENV / ROCBLAS_TENSILE_LIBPATH (zero `find`) and
+# stage ONLY active arch (*${LORRAX_ELPA_GFX:-gfx90a}*) + non-gfx metadata once
+# per node under flock before exec.
 _select_gpu_nvme_off=0
 case "${LORRAX_DISABLE_NVME:-0}" in
     1|[oO][nN]|[tT][rR][uU][eE]|[yY][eE][sS]) _select_gpu_nvme_off=1 ;;
 esac
-if [[ -n "${LORRAX_TENSILE_STAGE:-}" ]]; then
+_select_gpu_tstage="${LORRAX_TENSILE_STAGE:-}"
+if (( _select_gpu_nvme_off == 0 && _select_gpu_is_rocm == 1 )) && [[ -z "$_select_gpu_tstage" ]]; then
+    _select_gpu_user="${USER:-$(id -un 2>/dev/null || printf root)}"
+    _select_gpu_nvme=""
+    if [[ -n "${BBPATH:-}" && -d "${BBPATH}" && -w "${BBPATH}" ]]; then
+        _select_gpu_nvme="${BBPATH}"
+    elif [[ -d "/mnt/bb/${_select_gpu_user}" && -w "/mnt/bb/${_select_gpu_user}" ]]; then
+        _select_gpu_nvme="/mnt/bb/${_select_gpu_user}"
+    fi
+    if [[ -n "$_select_gpu_nvme" ]]; then
+        _select_gpu_auto_src=""
+        if [[ -n "${LORRAX_TENSILE_SRC:-}" && -d "${LORRAX_TENSILE_SRC}" ]]; then
+            _select_gpu_auto_src="${LORRAX_TENSILE_SRC}"
+        elif [[ -n "${VIRTUAL_ENV:-}" ]]; then
+            for _select_gpu_cand in \
+                "${VIRTUAL_ENV}"/lib/python*/site-packages/_rocm_sdk_libraries/lib/rocblas/library \
+                "${VIRTUAL_ENV}"/lib/python*/site-packages/_rocm_sdk_libraries_*/lib/rocblas/library; do
+                if [[ -d "$_select_gpu_cand" ]]; then
+                    _select_gpu_auto_src="$_select_gpu_cand"
+                    break
+                fi
+            done
+            unset -v _select_gpu_cand
+        fi
+        if [[ -z "$_select_gpu_auto_src" && -n "${ROCBLAS_TENSILE_LIBPATH:-}" &&
+              -d "${ROCBLAS_TENSILE_LIBPATH}" &&
+              "${ROCBLAS_TENSILE_LIBPATH}" != *"/lorrax/tensile/"* ]]; then
+            _select_gpu_auto_src="${ROCBLAS_TENSILE_LIBPATH}"
+        fi
+        if [[ -n "$_select_gpu_auto_src" ]] && command -v md5sum >/dev/null 2>&1; then
+            _select_gpu_auto_tid=$(printf '%s' "$_select_gpu_auto_src" | md5sum | cut -c1-12)
+            _select_gpu_tstage="${_select_gpu_nvme}/lorrax/tensile/${_select_gpu_auto_tid}=${_select_gpu_auto_src}"
+            export LORRAX_TENSILE_STAGE="$_select_gpu_tstage"
+            unset -v _select_gpu_auto_tid
+        fi
+        unset -v _select_gpu_auto_src
+    fi
+    unset -v _select_gpu_user _select_gpu_nvme
+fi
+if [[ -n "$_select_gpu_tstage" ]]; then
     if (( _select_gpu_nvme_off == 1 )); then
         if [[ "${ROCBLAS_TENSILE_LIBPATH:-}" == *"/lorrax/tensile/"* ]]; then
             unset ROCBLAS_TENSILE_LIBPATH
         fi
     else
-        _select_gpu_tdst=${LORRAX_TENSILE_STAGE%%=*}
-        _select_gpu_tsrc=${LORRAX_TENSILE_STAGE#*=}
-        if [[ -n "$_select_gpu_tdst" && -n "$_select_gpu_tsrc" && "$_select_gpu_tdst" != "${LORRAX_TENSILE_STAGE}" ]]; then
+        _select_gpu_tdst=${_select_gpu_tstage%%=*}
+        _select_gpu_tsrc=${_select_gpu_tstage#*=}
+        if [[ -n "$_select_gpu_tdst" && -n "$_select_gpu_tsrc" && "$_select_gpu_tdst" != "$_select_gpu_tstage" ]]; then
             if [[ ! -f "$_select_gpu_tdst/.ready" ]]; then
                 _select_gpu_tbase=${_select_gpu_tdst%/*}
                 _select_gpu_tid=${_select_gpu_tdst##*/}
@@ -296,7 +340,30 @@ if [[ -n "${LORRAX_TENSILE_STAGE:-}" ]]; then
                         if [[ ! -f "$_select_gpu_tdst/.ready" ]]; then
                             rm -rf "$_tmp" 2>/dev/null || true
                             mkdir -p "$_tmp"
-                            cp -a "$_select_gpu_tsrc/." "$_tmp/"
+                            _tarch="${LORRAX_ELPA_GFX:-gfx90a}"
+                            _matched=0
+                            _keep=()
+                            shopt -s nullglob dotglob
+                            for _f in "$_select_gpu_tsrc"/*; do
+                                _b="${_f##*/}"
+                                [[ "$_b" == "." || "$_b" == ".." ]] && continue
+                                case "$_b" in
+                                    *"${_tarch}"*)
+                                        _keep+=("$_f")
+                                        _matched=1
+                                        ;;
+                                    *gfx[0-9][0-9a-fA-F][0-9a-fA-F]*)
+                                        ;;
+                                    *)
+                                        _keep+=("$_f")
+                                        ;;
+                                esac
+                            done
+                            if (( _matched == 1 && ${#_keep[@]} > 0 )); then
+                                cp -a "${_keep[@]}" "$_tmp/"
+                            else
+                                cp -a "$_select_gpu_tsrc/." "$_tmp/"
+                            fi
                             : > "$_tmp/.ready"
                             rm -rf "$_select_gpu_tdst" 2>/dev/null || true
                             mv -f "$_tmp" "$_select_gpu_tdst"
@@ -316,7 +383,7 @@ if [[ -n "${LORRAX_TENSILE_STAGE:-}" ]]; then
         unset -v _select_gpu_tdst _select_gpu_tsrc
     fi
 fi
-unset -v _select_gpu_nvme_off
+unset -v _select_gpu_nvme_off _select_gpu_tstage
 
 case "${LORRAX_DEBUG_PRINT:-0}" in
     1|on|ON|true|TRUE|yes|YES)

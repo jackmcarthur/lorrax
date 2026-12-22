@@ -23,9 +23,11 @@ import atexit
 import ctypes
 import errno
 import fcntl
+import hashlib
 import itertools
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -39,7 +41,6 @@ from typing import Callable, Sequence
 import numpy as np
 
 from runtime.tiles import (
-    CPU_SCAN_CHUNK_BYTES,
     IO_STRIPE_BYTES,
     PJRT_DOUBLE_BUF_BYTES,
     PJRT_H2D_CHUNK_BYTES,
@@ -48,7 +49,7 @@ from runtime.tiles import (
 from .commit_state import prestripe_new_file, rank_local_stripe_policy
 from .paths import DVS_COLLECTIVE_LIMIT, _mount_table, _rank0_fs_read, _under, dvs_reason
 
-_POSIX_IO_CHUNK_BYTES = CPU_SCAN_CHUNK_BYTES  # 16 MiB per syscall (16x Lustre 1 MiB stripe)
+_POSIX_IO_CHUNK_BYTES = IO_STRIPE_BYTES       # 64 MiB per syscall (1 syscall per 49-64 MiB piece)
 _DEFAULT_STRIPE_BYTES = IO_STRIPE_BYTES       # 64 MiB per parallel POSIX stripe
 _DEFAULT_STAGE_BYTES = PJRT_H2D_CHUNK_BYTES   # 512 MiB host staging & WILLNEED ceiling
 _TMPFS_REFUSE_BYTES = PJRT_DOUBLE_BUF_BYTES   # > 256 MiB on tmpfs/ramfs refused; <= 64 MiB unit tests ok
@@ -135,6 +136,7 @@ _POOL_LOCK = threading.Lock()
 _SHARED_STRIPE_POOL: ThreadPoolExecutor | None = None
 _SHARED_STRIPE_POOL_WORKERS: int = 0
 _SHARED_NVME_STRIPE_POOL: ThreadPoolExecutor | None = None
+_SHARED_NVME_STRIPE_POOL_WORKERS: int = 0
 _SHARED_IO_POOL: ThreadPoolExecutor | None = None
 _SHARED_IO_POOL_WORKERS: int = 0
 _SHARED_HINT_EXEC: ThreadPoolExecutor | None = None
@@ -260,28 +262,28 @@ def _ensure_pool_locked(attr: str, max_workers: int, prefix: str) -> ThreadPoolE
 
 
 def _ensure_capped_pool_locked(
-    attr: str, workers_attr: str, prefix: str,
+    attr: str, workers_attr: str, prefix: str, *, want: int | None = None,
 ) -> ThreadPoolExecutor:
-    """Return module-global pool ``attr`` sized to ``capped_stripe_workers(4)``; caller holds ``_POOL_LOCK``.
+    """Return module-global pool ``attr`` sized to ``want`` (default ``capped_stripe_workers(4)``); caller holds ``_POOL_LOCK``.
 
-    When ``capped_stripe_workers(4)`` changes across world-size transitions, the
+    When ``want`` changes across world-size or node-size transitions, the
     superseded executor is moved to ``_RETIRED_POOLS`` rather than shut down
     synchronously so active borrowers holding refcounts or ``SerialLane`` workers
     never crash or self-join deadlock; retired pools are drained only when idle
     in ``_release_idle_shared_executors()`` / ``_shutdown_shared_executors()``.
     """
     g = globals()
-    want = capped_stripe_workers(4)
+    want_i = capped_stripe_workers(4) if want is None else max(1, int(want))
     pool = g[attr]
-    if pool is not None and int(g[workers_attr]) != want:
+    if pool is not None and int(g[workers_attr]) != want_i:
         _RETIRED_POOLS.append(pool)
         pool = None
         g[attr] = None
         g[workers_attr] = 0
     if pool is None:
-        pool = ThreadPoolExecutor(max_workers=want, thread_name_prefix=prefix)
+        pool = ThreadPoolExecutor(max_workers=want_i, thread_name_prefix=prefix)
         g[attr] = pool
-        g[workers_attr] = want
+        g[workers_attr] = want_i
         _maybe_register_stage_hook()
     return pool
 
@@ -293,9 +295,20 @@ def _get_shared_stripe_pool() -> ThreadPoolExecutor:
         )
 
 
-def _get_shared_nvme_stripe_pool() -> ThreadPoolExecutor:
+def _nvme_stripe_pool_workers(path=None, *, mounts=None) -> int:
+    if path is not None:
+        return capped_stripe_workers(2, path=path, mounts=mounts)
+    rpn = max(1, int(_local_ranks_per_node()))
+    return max(1, min(2, _NVME_MAX_NODE_THREADS // rpn))
+
+
+def _get_shared_nvme_stripe_pool(path=None, *, mounts=None) -> ThreadPoolExecutor:
+    want = _nvme_stripe_pool_workers(path=path, mounts=mounts)
     with _POOL_LOCK:
-        return _ensure_pool_locked("_SHARED_NVME_STRIPE_POOL", 4, "lorrax-nvme-stripe")
+        return _ensure_capped_pool_locked(
+            "_SHARED_NVME_STRIPE_POOL", "_SHARED_NVME_STRIPE_POOL_WORKERS",
+            "lorrax-nvme-stripe", want=want,
+        )
 
 
 def _get_shared_io_pool() -> ThreadPoolExecutor:
@@ -318,12 +331,12 @@ def _shutdown_pools(pools: tuple[ThreadPoolExecutor | None, ...]) -> None:
 
 def _detach_pools_locked() -> tuple[ThreadPoolExecutor | None, ...]:
     global _SHARED_STRIPE_POOL, _SHARED_NVME_STRIPE_POOL, _SHARED_IO_POOL, _SHARED_HINT_EXEC
-    global _SHARED_STRIPE_POOL_WORKERS, _SHARED_IO_POOL_WORKERS
+    global _SHARED_STRIPE_POOL_WORKERS, _SHARED_NVME_STRIPE_POOL_WORKERS, _SHARED_IO_POOL_WORKERS
     retired = tuple(_RETIRED_POOLS)
     _RETIRED_POOLS.clear()
     pools = (_SHARED_IO_POOL, _SHARED_STRIPE_POOL, _SHARED_NVME_STRIPE_POOL, _SHARED_HINT_EXEC, *retired)
     _SHARED_IO_POOL = _SHARED_STRIPE_POOL = _SHARED_NVME_STRIPE_POOL = _SHARED_HINT_EXEC = None
-    _SHARED_STRIPE_POOL_WORKERS = _SHARED_IO_POOL_WORKERS = 0
+    _SHARED_STRIPE_POOL_WORKERS = _SHARED_NVME_STRIPE_POOL_WORKERS = _SHARED_IO_POOL_WORKERS = 0
     return pools
 
 def _shutdown_shared_executors() -> None:
@@ -350,8 +363,11 @@ def _release_pool_ref(ref_attr: str) -> None:
 def acquire_shared_stripe_pool() -> ThreadPoolExecutor:
     return _acquire_pool_ref("_STRIPE_POOL_REFS", _get_shared_stripe_pool)
 
-def acquire_shared_nvme_stripe_pool() -> ThreadPoolExecutor:
-    return _acquire_pool_ref("_STRIPE_POOL_REFS", _get_shared_nvme_stripe_pool)
+def acquire_shared_nvme_stripe_pool(path=None, *, mounts=None) -> ThreadPoolExecutor:
+    return _acquire_pool_ref(
+        "_STRIPE_POOL_REFS",
+        lambda: _get_shared_nvme_stripe_pool(path=path, mounts=mounts),
+    )
 
 def release_shared_stripe_pool() -> None:
     _release_pool_ref("_STRIPE_POOL_REFS")
@@ -930,7 +946,9 @@ def _world_size() -> int:
 
 
 _LUSTRE_MAX_TOTAL_OST_THREADS = 256
-_NVME_MAX_NODE_THREADS = 32
+_NVME_MAX_NODE_THREADS = 12
+_LUSTRE_SHARD_MIN_RANKS = 64
+_LUSTRE_SHARD_BUCKET_SIZE = 64
 _DIRTY_EXTENT_GAP_BYTES = 4 << 20   # Coalesce only adjacent/nearby dirty extents (gap <= 4 MiB)
 _MAX_DIRTY_EXTENTS = 256            # Hard upper bound on tracked disjoint dirty extents
 
@@ -942,13 +960,13 @@ def capped_stripe_workers(
     path=None,
     mounts=None,
 ) -> int:
-    """Cap per-rank parallel I/O stripe workers for Lustre OSTs (<= 256/P) or node-local NVMe (<= 32/local_ranks).
+    """Cap per-rank parallel I/O stripe workers for Lustre OSTs (<= 256/P) or node-local NVMe (<= 12/local_ranks).
 
     When ``path`` resides on a non-shared filesystem (``fstype not in _SHARED_FS_TYPES``),
-    caps against per-node NVMe concurrency ``32 // _local_ranks_per_node()`` (e.g. ``4``
-    on Frontier 8-GCD nodes even at ``P = 1024``). Otherwise caps aggregate shared-FS
-    OST concurrency to ``<= 256 // P`` (``4`` for ``P <= 64``, ``2`` at ``P = 128``,
-    ``1`` at ``P >= 256``).
+    caps against per-node NVMe concurrency ``12 // _local_ranks_per_node()`` (e.g. ``1``
+    per rank = 8 total/node on Frontier 8-GCD nodes, ``3`` per rank = 12 total/node on
+    4-GPU nodes). Otherwise caps aggregate shared-FS OST concurrency to ``<= 256 // P``
+    (``4`` for ``P <= 64``, ``2`` at ``P = 128``, ``1`` at ``P >= 256``).
     """
     if path is not None:
         fs_t = fstype_of_path(path, mounts=mounts)
@@ -1037,13 +1055,8 @@ def _local_ranks_per_node() -> int:
     )
 
 
-def _default_scratch_dir() -> str:
-    """Default scratch dir when caller passes ``scratch_dir=None``: verified NVMe, shared scratch, else tempdir."""
-    from common.gpu_utils import node_local_nvme_dir
-
-    nvme = node_local_nvme_dir()
-    if nvme:
-        return nvme
+def _shared_scratch_fallback_dir() -> str | None:
+    """Return a writable shared scratch root (``PSCRATCH``/``SCRATCH``/``MEMBERWORK``) if present."""
     for env_key in ("PSCRATCH", "SCRATCH"):
         raw = os.environ.get(env_key, "").strip()
         if raw and os.path.isdir(raw) and os.access(raw, os.W_OK | os.X_OK):
@@ -1056,7 +1069,164 @@ def _default_scratch_dir() -> str:
             return os.path.abspath(cand)
         if acct and os.path.isdir(mw) and os.access(mw, os.W_OK | os.X_OK):
             return os.path.abspath(mw)
+    return None
+
+
+def _default_scratch_dir() -> str:
+    """Default scratch dir when caller passes ``scratch_dir=None``: verified NVMe, shared scratch, else tempdir."""
+    from common.gpu_utils import node_local_nvme_dir
+
+    nvme = node_local_nvme_dir()
+    if nvme:
+        return nvme
+    shared = _shared_scratch_fallback_dir()
+    if shared:
+        return shared
     return os.path.abspath(tempfile.gettempdir())
+
+
+def stable_host_id(hostname: str | None = None) -> int:
+    """Return a deterministic 62-bit non-negative host hash via BLAKE2b (zero 32-bit CRC32 collisions)."""
+    name = socket.gethostname() if hostname is None else str(hostname)
+    digest = hashlib.blake2b(name.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "little") & ((1 << 62) - 1)
+
+
+def sharded_scratch_subdir(
+    base_dir: str,
+    *,
+    rank: int | None = None,
+    world: int | None = None,
+    is_shared: bool | None = None,
+    mounts=None,
+) -> str:
+    """Shard shared-Lustre rank-local scratch into 2-level ``b{rank // 64:02d}`` buckets at ``P >= 64``."""
+    base_abs = os.path.abspath(os.fspath(base_dir))
+    w = _world_size() if world is None else max(1, int(world))
+    if w < _LUSTRE_SHARD_MIN_RANKS:
+        return base_abs
+    shared = (
+        bool(fstype_of_path(base_abs, mounts=mounts) in _SHARED_FS_TYPES)
+        if is_shared is None else bool(is_shared)
+    )
+    if not shared:
+        return base_abs
+    r = _current_rank() if rank is None else max(0, int(rank))
+    bucket = f"b{r // _LUSTRE_SHARD_BUCKET_SIZE:02d}"
+    if os.path.basename(base_abs) == bucket:
+        return base_abs
+    return os.path.join(base_abs, bucket)
+
+
+def _nvme_nodes_fit(
+    agreed: np.ndarray,
+    *,
+    has_col: int,
+    free_col: int,
+    promised_col: int,
+    host_col: int,
+    need_col: int | None = None,
+    per_dev_bytes: int = 0,
+    devs_col: int | None = None,
+) -> bool:
+    """Return True iff every rank has NVMe and every node's NVMe holds ``promised + new`` bytes."""
+    rows = np.asarray(agreed, dtype=np.int64)
+    if rows.ndim != 2 or rows.shape[0] == 0 or not bool(rows[:, has_col].all()):
+        return False
+    by_host: dict[int, list] = {}
+    for row in rows:
+        by_host.setdefault(int(row[host_col]), []).append(row)
+    for host_rows in by_host.values():
+        node_frees = [int(r[free_col]) for r in host_rows if int(r[free_col]) >= 0]
+        node_free = min(node_frees) if node_frees else -1
+        node_promised = sum(int(r[promised_col]) for r in host_rows)
+        if need_col is not None:
+            node_need = sum(int(r[need_col]) for r in host_rows)
+        elif devs_col is not None:
+            node_need = int(per_dev_bytes) * sum(int(r[devs_col]) for r in host_rows)
+        else:
+            node_need = int(per_dev_bytes) * len(host_rows)
+        if node_free < 0 or (node_need + node_promised > node_free):
+            return False
+    return True
+
+
+def choose_rank_local_scratch_dir(
+    requested_dir: str | None,
+    required_bytes: int,
+    *,
+    mesh=None,
+    allow_nvme: bool = True,
+    mounts=None,
+    free_bytes_fn: Callable[[str], int | None] | None = None,
+    shard_shared: bool = True,
+) -> str:
+    """Capacity-checked symmetric NVMe->Lustre routing with 2-level Lustre sharding at ``P >= 64``.
+
+    Shared by :class:`QDiskSpill`, :class:`ZDiskSpill`, and :class:`DiskPoleStore`.
+    Probes verified node-local NVMe on every rank, agrees per-node free/promised/required
+    bytes via a single 5-column ``all_gather_processes`` round-trip when NVMe routing is
+    active or ``world > 1``, falls back symmetrically to shared Lustre if any node lacks
+    NVMe space, and shards shared-FS fallback directories into ``b{rank // 64:02d}/`` at
+    ``P >= 64`` so 4,096 files never land in one flat Lustre directory.
+    """
+    from common.collectives import all_gather_processes, mesh_is_emulated
+    from common.gpu_utils import node_local_nvme_dir
+    from common.host_spill import _prefer_verified_local_nvme
+
+    req_abs = os.path.abspath(os.fspath(requested_dir)) if requested_dir else _default_scratch_dir()
+    need = max(0, int(required_bytes))
+    probe_free = statvfs_free_bytes if free_bytes_fn is None else free_bytes_fn
+
+    nvme_abs = req_abs
+    fallback_abs = req_abs
+    has_nvme = False
+    if allow_nvme:
+        nvme_cand = os.path.abspath(_prefer_verified_local_nvme(req_abs))
+        if nvme_cand != req_abs:
+            nvme_abs = nvme_cand
+            fallback_abs = req_abs
+            has_nvme = True
+        else:
+            cfg_nvme = node_local_nvme_dir()
+            if cfg_nvme and os.path.abspath(cfg_nvme) == req_abs:
+                shared_fb = _shared_scratch_fallback_dir()
+                if shared_fb and os.path.abspath(shared_fb) != req_abs:
+                    nvme_abs = req_abs
+                    fallback_abs = os.path.abspath(shared_fb)
+                    has_nvme = True
+
+    world = _world_size()
+    emulated = bool(mesh is not None and mesh_is_emulated(mesh))
+    do_gather = (world > 1 and not emulated) or has_nvme
+    chosen = req_abs
+    world_eff = world
+
+    if do_gather:
+        if has_nvme:
+            nvme_free_raw = probe_free(nvme_abs)
+            nvme_free_local = -1 if nvme_free_raw is None else int(nvme_free_raw)
+            nvme_promised_local = int(promised_scratch_bytes(nvme_abs))
+        else:
+            nvme_free_local = -1
+            nvme_promised_local = 0
+        host_id = stable_host_id()
+        probe = np.asarray(
+            (1 if has_nvme else 0, nvme_free_local, nvme_promised_local, host_id, need),
+            dtype=np.int64,
+        )
+        agreed = np.asarray(all_gather_processes(probe), dtype=np.int64).reshape(-1, 5)
+        world_eff = max(world, int(agreed.shape[0]))
+        if _nvme_nodes_fit(
+            agreed, has_col=0, free_col=1, promised_col=2, host_col=3, need_col=4,
+        ):
+            chosen = nvme_abs
+        else:
+            chosen = fallback_abs
+
+    if shard_shared:
+        return sharded_scratch_subdir(chosen, world=world_eff, mounts=mounts)
+    return chosen
 
 
 def _dev_of_path(path) -> int | None:
@@ -1887,10 +2057,16 @@ class RankLocalScratchFile(CollectiveIOGuard):
                 return None
             already_held = bool(self._fd_state[8])
         if already_held:
-            return _get_shared_nvme_stripe_pool() if use_nvme else _get_shared_stripe_pool()
+            return (
+                _get_shared_nvme_stripe_pool(path=self._scratch_dir, mounts=self._mounts)
+                if use_nvme else _get_shared_stripe_pool()
+            )
         # Acquire shared stripe pool OUTSIDE self._fd_lock to avoid AB-BA lock
         # inversion with worker threads calling _switch_to_buffered(fd).
-        pool = acquire_shared_nvme_stripe_pool() if use_nvme else acquire_shared_stripe_pool()
+        pool = (
+            acquire_shared_nvme_stripe_pool(path=self._scratch_dir, mounts=self._mounts)
+            if use_nvme else acquire_shared_stripe_pool()
+        )
         release_extra = False
         with self._fd_lock:
             if self._closed:
@@ -2549,19 +2725,22 @@ __all__ = [
     "CollectiveIOGuard", "RankLocalScratchFile", "RankLocalScratchMixin", "SerialLane",
     "_ALIGN_BYTES", "_DEFAULT_STAGE_BYTES", "_DEFAULT_STRIPE_BYTES", "_IO_HEALTH",
     "_IO_HEALTH_KEYS", "_IO_HEALTH_LOCK", "_LFS_QUOTA_CACHE",
-    "_LFS_QUOTA_LOCK", "_LFS_QUOTA_TTL_S", "_POSIX_IO_CHUNK_BYTES",
+    "_LFS_QUOTA_LOCK", "_LFS_QUOTA_TTL_S", "_LUSTRE_SHARD_BUCKET_SIZE", "_LUSTRE_SHARD_MIN_RANKS",
+    "_NVME_MAX_NODE_THREADS", "_POSIX_IO_CHUNK_BYTES",
     "_PROMISED", "_PROMISED_BY_DEV", "_PROMISED_TMPFS", "_PROMISE_LOCK", "_SHARED_FS_TYPES",
     "_TMPFS_REFUSE_BYTES", "_UNEVICTED_DIRTY_CAP_BYTES", "_adjust_dev_promised_locked", "_base_pread_exact", "_base_pwrite_exact",
     "_cached_lfs_quota_info", "_cached_lfs_quota_room", "_dev_of_path", "_dispatch_fadvise_dontneed", "_dispatch_fadvise_willneed",
     "_dispatch_pread_exact", "_dispatch_pread_parallel", "_dispatch_prestripe",
     "_dispatch_pwrite_exact", "_dispatch_pwrite_parallel", "_get_shared_hint_exec",
     "_get_shared_io_pool", "_get_shared_nvme_stripe_pool", "_get_shared_stripe_pool", "_is_native_byteorder",
-    "_should_evict_page_cache", "_under_page_cache_pressure", "acquire_shared_io_pool_ref",
+    "_nvme_nodes_fit", "_should_evict_page_cache", "_under_page_cache_pressure", "acquire_shared_io_pool_ref",
     "acquire_shared_nvme_stripe_pool", "acquire_shared_stripe_pool", "advise_dontneed_ranges", "advise_willneed_bounded",
-    "align_bytes", "capped_stripe_workers", "check_scratch_free_space", "detach_host_array", "evict_written_range",
+    "align_bytes", "capped_stripe_workers", "check_scratch_free_space", "choose_rank_local_scratch_dir",
+    "detach_host_array", "evict_written_range",
     "fadvise_dontneed", "fadvise_willneed", "fallocate_fd", "fstype_of_path",
     "gather_io_health_stats", "io_health_stats", "pread_exact", "pread_parallel", "preflight_storage_dir",
     "promised_scratch_bytes", "promised_tmpfs_bytes",
     "pwrite_exact", "pwrite_parallel", "record_io_health", "release_shared_io_pool_ref", "release_shared_stripe_pool",
-    "reset_io_health_stats", "scratch_evict_policy", "statvfs_free_bytes", "sync_file_range_flush", "sync_file_range_kick", "validate_scratch_dir",
+    "reset_io_health_stats", "scratch_evict_policy", "sharded_scratch_subdir", "stable_host_id",
+    "statvfs_free_bytes", "sync_file_range_flush", "sync_file_range_kick", "validate_scratch_dir",
 ]

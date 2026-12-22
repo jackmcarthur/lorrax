@@ -154,12 +154,13 @@ def test_kbox_plane_xor_and_rspace_plane_min_cols_parity(monkeypatch):
     # Mode 9 16^3 ns=1 has tile=15 < 16 -> split3.
     assert F.kdft_kbox_arm(9, (16, 16, 16), 1, 1)[0] == "split3"
 
-    # Mode 6 unpadded XOR RS=64 at NK==64 fits no=4 (64 B aligned) in exact 32 KiB LDS.
-    assert F.kdft_plane_no((4, 4, 4), 2) == 4
-    assert F.kdft_plane_no((8, 8, 1), 2) == 4
-    assert F.kdft_plane_no((4, 4, 4), 2, equal_windows=True) == 8
-    assert F.kdft_plane_no((4, 4, 4), 4) == 1
-    assert F.kdft_plane_no((4, 4, 4), 4, equal_windows=True) == 2
+    # Mode 6 2-bank spin-pair streaming (W46 kbox-plane-v3): fits no=16 in <= 32 KiB LDS
+    # regardless of ns (4x larger batch than legacy ns=2 no=4, 16x larger than ns=4 no=1).
+    assert F.kdft_plane_no((4, 4, 4), 2) == 16
+    assert F.kdft_plane_no((8, 8, 1), 2) == 16
+    assert F.kdft_plane_no((4, 4, 4), 2, equal_windows=True) == 16
+    assert F.kdft_plane_no((4, 4, 4), 4) == 16
+    assert F.kdft_plane_no((4, 4, 4), 4, equal_windows=True) == 16
     assert F.kdft_plane_refusal((4, 4, 4), 2) == ""
 
 
@@ -355,11 +356,10 @@ def test_cpp_kdft_constants_and_structural_parity():
     assert "lrx_kbox_m11_qgather" not in rspace_h
     assert "if constexpr (TRC % GRP == 0)" in rspace_h
 
-    # BSE kconv_outer: coalesced k-fastest MidV, half-LDS nc<=8 scalar decode, prebuild symbol.
-    assert "const int k = i % NK, j = i / NK" in outer_h
+    # BSE kconv_outer: fused X-inv+MidV+X-fwd (W46), half-LDS nc<8 scalar decode, prebuild symbol.
     assert "conv3_fused_x_xor" not in outer_h
     assert "LRX_C_ENTRY(lrx_kconv_outer_prebuild)" in outer_cc
-    assert 'prog.extra_key = "kconv-outer-v3"' in outer_cc
+    assert 'prog.extra_key = "kconv-outer-v4"' in outer_cc
     assert "scalar_half_lds" in outer_cc
 
     # Mode 6: unpadded XOR RS=64 at NK==64, LRX_EQ_WIN preserved.

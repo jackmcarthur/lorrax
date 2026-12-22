@@ -71,6 +71,7 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
         "lrx_lg_copy_trim_z", "lrx_lg_copy_trim_c",
     };
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch)};
+    prog.extra_key = "lg-project-v2";
 
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
@@ -159,7 +160,10 @@ static ffi::Error Dispatch(
     if (b < 1 || ml < 1 || nl < 1) {
         return bad("want positive (B, ml, nl)");
     }
-    if (partner_transposed && ml != nl) {
+    const bool pt = (partner_transposed & 1) != 0;
+    const bool no_trim_parents = (partner_transposed & 2) != 0;   // caller guarantees n_mode1==0 && n_mode2==0
+    const bool skip_copy_trim = (partner_transposed & 4) != 0;    // caller guarantees SKIP_WT_BIT on TRIM parents
+    if (pt && ml != nl) {
         return bad("partner_transposed=1 requires square local shards (ml == nl)");
     }
     const auto lxd = local_x.dimensions(), lyd = local_y.dimensions(), wd = wraps.dimensions();
@@ -184,7 +188,6 @@ static ffi::Error Dispatch(
 
     Kernels ks;
     FFI_RETURN_IF_ERROR(kernels(cubin_dir, &ks));
-    const bool pt = (partner_transposed != 0);
     const bool is_c128 = (dt == ffi::DataType::C128);
     rtc::Function fn = is_c128 ? (pt ? ks.z1 : ks.z0) : (pt ? ks.c1 : ks.c0);
     rtc::Function fn_ps = is_c128 ? (pt ? ks.z_ps1 : ks.z_ps0) : (pt ? ks.c_ps1 : ks.c_ps0);
@@ -209,9 +212,15 @@ static ffi::Error Dispatch(
     int ml_i = static_cast<int>(ml);
     int nl_i = static_cast<int>(nl);
     int mg_i = static_cast<int>(m_global);
-    // Use wt_out as zero-allocation scratch for pre-summed TRIM S = plus + partner
-    // whenever wt_out is distinct from plus, partner, and w_out (always true in XLA FFI).
-    const bool can_presum = (p_out_wt != p_plus && p_out_wt != p_partner && p_out_wt != p_out_w);
+    // Use wt_out as zero-allocation scratch for pre-summed TRIM S = plus + partner whenever
+    // wt_out is distinct from plus/partner/w_out AND there may be multi-op mode 1/2 parents.
+    // Skip launching both empty presum/copy_trim kernels when no_trim_parents (n_mode1==0 &&
+    // n_mode2==0) or when total CSR entries <= 2 (all-identity or <=2-op batches where direct
+    // 1-launch projection does strictly less HBM traffic with 0 extra launches).
+    const int64_t s_tot = op_ids.dimensions()[0];
+    const bool can_presum = !no_trim_parents && (s_tot > 2) &&
+                            (p_out_wt != p_plus && p_out_wt != p_partner && p_out_wt != p_out_w);
+    const bool run_copy_trim = can_presum && !skip_copy_trim;
     int use_presum_i = can_presum ? 1 : 0;
 
     const unsigned gx = static_cast<unsigned>((nl + kBn - 1) / kBn);
@@ -243,7 +252,7 @@ static ffi::Error Dispatch(
                     ffi::ErrorCode::kInternal);
     }
 
-    if (can_presum) {
+    if (run_copy_trim) {
         void* cp_args[] = {&p_mode, &p_out_w, &p_out_wt, &ml_i, &nl_i};
         const rtc::Result r_cp = rtc::driver_api().LaunchKernel(
             fn_cp, gx, gy, gz, kThreads, 1, 1, 0, rstream, cp_args, nullptr);

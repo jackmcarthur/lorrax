@@ -808,10 +808,13 @@ def _evaluate_gw_stage_model(
         scr_host_staged = (scr_plan.mode == "host_staged")
 
     # 2. Stage 1: ISDF load, zeta C, zeta factor B (eigh), mu-batch, 1-q V(q), Coulomb check
-    # Unified coulomb_sqrt (eigh) route shared between Stage 2 zeta B and the LA route table.
-    # Model round-chunked local-batch (k_fit <= q_per_rank matrices/rank per round, 0 B
-    # cuSOLVERMp ctx) instead of forcing 1-round q_per_rank * 5.5 * n^2.
-    single_eigh_ws = float(5.5 * n2)
+    # Unified coulomb_sqrt (eigh) route shared between Stage 2 zeta B and the LA route table,
+    # aligned directly with distrib_la.analytic_op_bytes & distrib_la.decide_route.
+    # Subtract the 2.5*n^2 input/output tiles already accounted for in coul_base_res (F + 2*QM)
+    # so incremental per-matrix workspace matches calibrated zeta-factor-B peaks (5.5*n^2).
+    from distrib_la import analytic_op_bytes as _dla_op_bytes, decide_route as _dla_decide_route
+
+    single_eigh_ws = max(0.0, float(_dla_op_bytes("eigh", mu, "complex128")) - 2.5 * n2)
     coul_base_res = F + 2.0 * QM
     coul_res_avail = budget - coul_base_res
     coul_res_k_fit = (
@@ -823,15 +826,21 @@ def _evaluate_gw_stage_model(
     if coul_res_k_fit >= 1:
         coul_local_ws = float(coul_res_k_fit) * single_eigh_ws
         fac_core_loc = coul_base_res + coul_local_ws
+        coul_room_for_dec = max(0, int(coul_res_avail))
+        _coul_per_k = single_eigh_ws
     elif (not is_cpu) and (nq > 1) and (F + single_eigh_ws + 2.0 * n2 <= budget):
         _host_per_k = single_eigh_ws + 2.0 * n2
         _k_host = max(1, min(max(1, q_per_rank), int((budget - F) // max(_host_per_k, 1.0))))
         coul_local_ws = float(_k_host) * single_eigh_ws
         fac_core_loc = F + float(_k_host) * _host_per_k
         coul_local_host = True
+        coul_room_for_dec = max(0, int(budget - F))
+        _coul_per_k = _host_per_k
     else:
         coul_local_ws = float(max(1, q_per_rank)) * single_eigh_ws
         fac_core_loc = coul_base_res + coul_local_ws
+        coul_room_for_dec = max(0, int(coul_res_avail))
+        _coul_per_k = single_eigh_ws
     cpu_eigh_pool = (2.5 * M) if is_cpu else 0.0
     dist_eigh_extra = (
         distributed_tile_multiplier(leg, "eigh", n_q=nq) * M
@@ -843,11 +852,30 @@ def _evaluate_gw_stage_model(
     fac_core_dist = (
         (F + dist_eigh_extra + M) if fac_dist_1q_host else fac_core_dist_res
     )
+
+    def _coul_local_price(_rounds: int, tried: int) -> int:
+        # coul_room_for_dec already excludes resident 2*QM (or uses budget - F with
+        # per-matrix 2*n2 staging when host-staged), so charge only per-round work.
+        return int(tried * _coul_per_k)
+
+    _coul_dec = _dla_decide_route(
+        "eigh",
+        nb=nq,
+        n=mu,
+        dtype="complex128",
+        ranks=ranks,
+        room=coul_room_for_dec,
+        whole_mesh_available=(ranks > 1 and tiles_mesh),
+        provider_bytes=int(max(0.0, dist_eigh_extra)),
+        local_price_fn=_coul_local_price,
+        platform=("cpu" if is_cpu else plat_u),
+        record=False,
+    )
     coul_local_ok = (
         layout != "distributed"
         and tiles_mesh
         and fac_core_loc <= budget
-        and not (nq < ranks and single_eigh_ws > single_dist_thresh)
+        and bool(_coul_dec.local_batch)
     )
     if coul_local_ok:
         if coul_local_host:
@@ -861,10 +889,10 @@ def _evaluate_gw_stage_model(
         coul_reason = "linalg=distributed"
     elif not tiles_mesh:
         coul_reason = "mu not divisible by mesh"
-    elif nq < ranks and single_eigh_ws > single_dist_thresh:
-        coul_reason = "nq < P, ws > 3 GiB"
-    else:
+    elif fac_core_loc > budget:
         coul_reason = f"ws {fmt_gb(single_eigh_ws)} > budget"
+    else:
+        coul_reason = str(_coul_dec.reason or f"ws {fmt_gb(single_eigh_ws)} > budget")
     coul_route = "local-batch" if coul_local_ok else "distributed-face"
     coul_ws_shown = coul_local_ws if coul_local_ok else max(0.0, fac_core_dist - F)
 

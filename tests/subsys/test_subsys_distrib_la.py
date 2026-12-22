@@ -2000,16 +2000,16 @@ def test_decide_route_pareto_table_and_speed_crossover():
         #   while solve_lu eta_mp > u=7/36 -> distributed-face (SPEED!)
         ("148-at P36 80GB eigh",  "eigh",      7,  16384,  36, 56, "local-batch",      "u="),
         ("148-at P36 80GB lu",    "solve_lu",  7,  16384,  36, 56, "distributed-face", "speed crossover"),
-        #   P64 80GB (56 GiB room): fits HBM; calibrated multi-node eigh eta_mp < u=7/64 -> local-batch,
-        #   while solve_lu eta_mp > u=7/64 -> distributed-face (SPEED!)
-        ("148-at P64 80GB eigh",  "eigh",      7,  16384,  64, 56, "local-batch",      "u="),
-        ("148-at P64 80GB lu",    "solve_lu",  7,  16384,  64, 56, "distributed-face", "speed crossover"),
+        #   P64 80GB (56 GiB room): nb=7 < 64//4=16 triggers W46 batch_reshard underfill guard
+        #   (avoids idling 89% of ranks at P >= 64) -> distributed-face across all platforms.
+        ("148-at P64 80GB eigh",  "eigh",      7,  16384,  64, 56, "distributed-face", "underfilled"),
+        ("148-at P64 80GB lu",    "solve_lu",  7,  16384,  64, 56, "distributed-face", "underfilled"),
         # 250-at / 500-at / 1000-at: HBM wall -> distributed-face
         ("250-at P36 80GB eigh",  "eigh",      4,  28000,  36, 60, "distributed-face", "room"),
         ("250-at P36 80GB lu",    "solve_lu",  4,  30000,  36, 60, "distributed-face", "room"),
-        ("500-at P64 80GB eigh",  "eigh",      2,  50000,  64, 60, "distributed-face", "room"),
-        ("500-at P64 80GB lu",    "solve_lu",  2,  50000,  64, 60, "distributed-face", "room"),
-        ("1000-at P144 80GB",     "eigh",      1, 100000, 144, 60, "distributed-face", "room"),
+        ("500-at P64 80GB eigh",  "eigh",      2,  50000,  64, 60, "distributed-face", "underfilled"),
+        ("500-at P64 80GB lu",    "solve_lu",  2,  50000,  64, 60, "distributed-face", "underfilled"),
+        ("1000-at P144 80GB",     "eigh",      1, 100000, 144, 60, "distributed-face", "underfilled"),
     ]
     for label, op, nb, n, ranks, room_gib, want_route, want_why in pareto:
         per_plat = {}
@@ -3065,12 +3065,12 @@ int main(int argc, char** argv) {
     assert(g_elpa.device_syncs == 1);           // ONCE after loop!
     assert(g_elpa.alloc_hook_sets == 1);        // ONE PoolScope for the batch!
     assert(*p_attach == 2);                     // 2 handles attached ONCE, not 2*nq!
-    assert(g_elpa.mpi_allreduce_calls == nq + 7);  // 3 pre/handle/setup + 3 handle-creation collective gates + per-slice + post-solve
+    assert(g_elpa.mpi_allreduce_calls == nq + 6);  // cold: 1 pre + 1 init + 3 handle gates + 1 setup + (nq-1) mid-batch + 1 post
     for (int64_t q = 0; q < nq; ++q)
         for (int64_t i = 0; i < n; ++i)
             assert(std::abs(W[q * n + i] - double(10 * q + i + 1)) < 1e-14);
 
-    // 2) Unaliased copy copies nq * abytes ONCE! (warm handle reuse -> nq + 4 allreduces)
+    // 2) Unaliased copy copies nq * abytes ONCE! (warm handle reuse -> nq + 1 allreduces: setup + (nq-1) + post)
     std::vector<double> A_io(nq * n * n, 0.0);
     g_elpa = MockElpaState{};
     *p_attach = 0; *p_detach = 0;
@@ -3082,7 +3082,7 @@ int main(int argc, char** argv) {
     assert(g_elpa.memcpy_calls == 1);
     assert(g_elpa.last_memcpy_bytes == size_t(nq * n * n) * sizeof(double));
     assert(*p_attach == 2 && *p_detach == 2);
-    assert(g_elpa.mpi_allreduce_calls == nq + 4);
+    assert(g_elpa.mpi_allreduce_calls == nq + 1);
 
     // 3) Multi-rank deadlock guard: peer rank fails at q=1 -> local rank breaks cleanly after q=1!
     g_elpa = MockElpaState{};
@@ -3094,16 +3094,16 @@ int main(int argc, char** argv) {
                                ws.data(), ws.size(), wa);
     assert(e3.failure());
     assert(g_elpa.elpa_calls == 2);             // executed q=0, q=1 then broke before q=2,3!
-    assert(g_elpa.mpi_allreduce_calls == 6);    // 3 pre/handle/setup + q=0 (ok) + q=1 (remote fail -> break) + post-solve
+    assert(g_elpa.mpi_allreduce_calls == 4);    // 1 batched setup + q=0 (ok) + q=1 (remote fail -> break) + 1 post-solve
     assert(*p_detach == 2);                     // rocBLAS handles cleanly detached!
 
-    // 4) Single-matrix nq=1 also agrees pre/handle/setup, slice, and post-solve across ranks.
+    // 4) Single-matrix nq=1 agrees batched setup + post-solve across ranks (2 allreduces, zero redundant mid-batch).
     g_elpa = MockElpaState{};
     auto e4 = EighImpl<double>(1, n, nb, true, nullptr, &ctx,
                                A.data(), size_t(n * n), A.data(), size_t(n * n),
                                W.data(), size_t(n), Q.data(), size_t(n * n),
                                ws.data(), ws.size(), wa);
-    assert(e4.success() && g_elpa.elpa_calls == 1 && g_elpa.mpi_allreduce_calls == 5);
+    assert(e4.success() && g_elpa.elpa_calls == 1 && g_elpa.mpi_allreduce_calls == 2);
 
     std::printf("ELPA_BATCHED_EIGH_CPP_OK\n");
     return 0;

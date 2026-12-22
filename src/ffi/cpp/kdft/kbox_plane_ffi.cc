@@ -62,11 +62,12 @@ static long long bank_rs(int nkx, int nky, int nkz) {
     return use_bank_xor(nkx, nky, nkz) ? 64LL : lrx_kbox::Geometry{nkx, nky, nkz}.rs();
 }
 
-// Output columns per tile (ffi.fft.kdft_plane_no mirrors it): the most (<= kNoMax) whose
-// (eq_win ? 1 : 2) * ns^2 columns (unpadded XOR-swizzled RS=64 at NK==64 -> no=4 in 32 KiB)
-// each fit half the LDS, else all of it; 0 when one does not fit.
+// Output columns per tile using 2-bank spin-pair streaming (1 bank when eq_win && ns == 1,
+// else 2 banks for abank L_{a,b} + bbank R_{pl[a],pr[b]}): at NK==64 BANK_XOR RS=64, fits
+// NO=16 (256-byte coalesced D/F/U) in exact 32 KiB LDS (2 blocks/CU) for ALL ns in {1, 2, 4}!
 static int plan_no(int nkx, int nky, int nkz, int ns, int eq_win) {
-    const long long per = (eq_win ? 1LL : 2LL) * ns * ns * 16 * bank_rs(nkx, nky, nkz);
+    const long long nbanks = (eq_win && ns == 1) ? 1LL : 2LL;
+    const long long per = nbanks * 16 * bank_rs(nkx, nky, nkz);
     for (long long budget : {kLds / 2, kLds}) {
         const long long no = std::min<long long>(kNoMax, budget / per);
         if (no >= 1) return static_cast<int>(no);
@@ -93,24 +94,26 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int conj_close, int e
     const int no = plan_no(nkx, nky, nkz, ns, ew);
     const int bx = use_bank_xor(nkx, nky, nkz);
     const long long rs = bank_rs(nkx, nky, nkz);
+    const long long nbanks = (ew && ns == 1) ? 1LL : 2LL;
     if (no == 0) {
         std::ostringstream os;
         os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") ns=" << ns
            << (ew ? " eq_win=1" : "") << ", whose output column needs "
-           << (ew ? 1LL : 2LL) * ns * ns * 16 * rs
-           << " B (" << (ew ? "" : "2 ") << "ns^2 padded columns); want it in a "
+           << nbanks * 16 * rs
+           << " B (" << nbanks << " padded bank columns); want it in a "
            << "block's " << kLds / 1024 << " KiB of LDS; the router keeps such grids on XLA (ffi.fft.kdft_plane_refusal)";
         return fail("kdft-kconv-plane-tile", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
     const int nk = nkx * nky * nkz;
     const int max_axis = std::max({nkx, nky, nkz});
-    const int tr = no * (ew ? 1 : 2) * ns * ns;
+    const int tr_max = no * static_cast<int>(nbanks);
     const int lines_min = nk / max_axis;
-    const long long smem = (ew ? 1LL : 2LL) * ns * ns * no * 16 * rs;
-    // On NK==64 BANK_XOR grids with max_axis <= 8 (4x4x4, 8x8x1), run 512 threads at 2 blocks/CU
-    // (16 waves/CU = 4 waves/SIMD) in exact <= 32 KiB LDS to hide HBM latency on D & F reads.
-    const int threads = (bx && max_axis <= 8 && tr * lines_min >= 256) ? kThreads512 : kThreads256;
-    const int minb = (bx && max_axis <= 8 && smem <= kLds / 2) ? 2 : 1;
+    const long long smem = nbanks * no * 16 * rs;
+    // On NK==64 BANK_XOR grids with max_axis <= 4 (4x4x4: 32*16 = 512 lines), run 512 threads at
+    // 2 blocks/CU (16 waves/CU = 4 waves/SIMD, ZR=2) in exact <= 32 KiB LDS; on 8x8x1 (256 lines)
+    // and general grids, 256 threads keeps 100% line occupancy and low VGPR pressure at 2 blocks/CU.
+    const int threads = (bx && max_axis <= 4 && tr_max * lines_min >= 512) ? kThreads512 : kThreads256;
+    const int minb = (max_axis <= 8 && smem <= kLds / 2) ? 2 : 1;
     const int zr = (no * nk + threads - 1) / threads;
     std::string arch;
     LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
@@ -127,7 +130,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int conj_close, int e
                  "-DLRX_CONJ_CLOSE=" + std::to_string(cc),
                  "-DLRX_EQ_WIN=" + std::to_string(ew),
                  "-DLRX_BANK_XOR=" + std::to_string(bx)};
-    prog.extra_key = "kbox-plane-v2";
+    prog.extra_key = "kbox-plane-v3";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;

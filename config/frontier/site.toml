@@ -67,3 +67,14 @@ FI_CXI_RDZV_THRESHOLD = "0"
 FI_CXI_RDZV_GET_MIN = "0"
 FI_CXI_DEFAULT_TX_SIZE = "2048"
 FI_CXI_RX_MATCH_MODE = "hybrid"
+# Large-scale (up to 512-node / 4,096-GCD) OLCF Frontier Slingshot CXI overflow
+# and request-buffer hardening to avoid unexpected-message starvation at scale.
+FI_CXI_OFLOW_BUF_COUNT = "6"
+FI_CXI_REQ_BUF_SIZE = "12582912"
+FI_CXI_REQ_BUF_MIN_POSTED = "10"
+
+[filesystems]
+# Shared DVS/NFS roots mounted on Frontier compute nodes: never traverse
+# recursively or put on LD_LIBRARY_PATH; stage venv/Tensile to /mnt/bb/$USER
+# via config/frontier/sbcast_stage_frontier.sh for large multi-node jobs.
+compute_dvs_roots = ["/ccs/home", "/sw/frontier"]

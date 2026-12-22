@@ -210,8 +210,17 @@ __device__ __forceinline__ void lrx_active_gemm(
 #error "the MFMA path is laid out for 256 threads and TK a multiple of 8"
 #endif
 typedef double lrx_d4 __attribute__((ext_vector_type(4)));
+struct alignas(16) lrx_d2 { double x, y; };
 __device__ __forceinline__ lrx_d4 lrx_mfma(double a, double b, lrx_d4 c) {
     return __builtin_amdgcn_mfma_f64_16x16x4f64(a, b, c, 0, 0, 0);
+}
+__device__ __forceinline__ double lrx_mfma_shfl_xor1(double v, int lane) {
+#if defined(__clang__) && defined(__AMDGCN__) && defined(__HIP_DEVICE_COMPILE__)
+    (void)lane;
+    return __shfl_xor(v, 1, 64);
+#else
+    return __shfl(v, lane ^ 1, 64);
+#endif
 }
 // One k4 step for a wave's NT x NT MFMA tiles into accumulator set kp.  Real: one MFMA per
 // tile; complex: four (exact 4M form), issued in four passes over the tiles.  When CJ is true
@@ -283,8 +292,8 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
     constexpr int NT = WT / 16, KP = NT == 1 ? 2 : 1, BM = 2 * WT, BN = 2 * WT;
     static_assert((BM % 16) == 0 && (BN % 16) == 0, "MFMA XOR swizzle tile alignment");
     static_assert((LRX_NT % LRX_TK) == 0, "LRX_NT must be a multiple of LRX_TK for hoisted Wq");
-    __shared__ T As[2][LRX_TK][BM];
-    __shared__ T Bs[2][LRX_TK][BN];
+    __shared__ alignas(16) T As[2][LRX_TK][BM];
+    __shared__ alignas(16) T Bs[2][LRX_TK][BN];
     const T zero = lrx_zero(T());
     const int t = threadIdx.x, lane = t & 63, wave = t >> 6;
     const int wr = wave >> 1, wc = wave & 1, li = lane & 15, lk = lane >> 4;
@@ -309,49 +318,142 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
     const T* Wq = W ? W + q * (long long)k : nullptr;
     constexpr int EA = BM * LRX_TK / LRX_NT, EB = LRX_TK * BN / LRX_NT;
     static_assert(EA * LRX_NT == BM * LRX_TK && EB * LRX_NT == LRX_TK * BN, "slab / thread split");
+    // 128-bit double2 vectorization (global_load_dwordx4 / ds_write_b128 / global_store_dwordx4)
+    // for float64 128x128 (d128) and 64x64 (d64) whenever pointers are 16-byte aligned and inner
+    // strides are even, with clean scalar fallback for odd M/N/K/lo/hi or misaligned pointers.
+    constexpr int TK2 = LRX_TK / 2;
+    constexpr bool kVecF64 = (sizeof(T) == 8) && (EA >= 2) && (EB >= 2) && ((EA % 2) == 0) &&
+                             ((EB % 2) == 0) && ((LRX_NT % TK2) == 0);
+    constexpr int EA2 = kVecF64 ? (EA / 2) : 1;
+    constexpr int EB2 = kVecF64 ? (EB / 2) : 1;
     const int a_kc = t % LRX_TK;
-    T ra[EA], rb[EB], wv = zero;
+    const int a_kc0 = (t % TK2) << 1;
+    const bool a_vec_ok = kVecF64 && ((reinterpret_cast<unsigned long long>(Aq) & 15ULL) == 0ULL) &&
+                          ((k & 1) == 0) && ((lo & 1) == 0);
+    const bool b_vec_ok = kVecF64 && ((reinterpret_cast<unsigned long long>(Bq) & 15ULL) == 0ULL) &&
+                          ((n & 1) == 0);
+    const bool w_vec_ok = kVecF64 && (Wq != nullptr) &&
+                          ((reinterpret_cast<unsigned long long>(Wq) & 15ULL) == 0ULL) && ((lo & 1) == 0);
+    T ra[kVecF64 ? 1 : EA], rb[kVecF64 ? 1 : EB], wv = zero;
+    lrx_d2 ra2[EA2], rb2[EB2], wv2{0.0, 0.0};
     // Issue pure global loads with zero post-load ALU so LLVM emits no s_waitcnt vmcnt before
     // the MFMA loop; Wq weighting happens in store_lds() after MFMA completes and CJ folds into
     // lrx_mfma_step() operands.
     auto fetch = [&](int k0) {
-        const int kk_a = k0 + a_kc;
-        wv = zero;
-        if (Wq != nullptr && kk_a < hi) wv = Wq[kk_a];
+        if constexpr (kVecF64) {
+            (void)a_kc; (void)ra; (void)rb; (void)wv;
+            const double* Aq_d = reinterpret_cast<const double*>(Aq);
+            const double* Bq_d = reinterpret_cast<const double*>(Bq);
+            const double* Wq_d = reinterpret_cast<const double*>(Wq);
+            const int kk_a = k0 + a_kc0;
+            wv2 = lrx_d2{0.0, 0.0};
+            if (Wq_d != nullptr && kk_a < hi) {
+                if (w_vec_ok && kk_a + 1 < hi) {
+                    wv2 = *reinterpret_cast<const lrx_d2*>(Wq_d + kk_a);
+                } else {
+                    wv2.x = Wq_d[kk_a];
+                    if (kk_a + 1 < hi) wv2.y = Wq_d[kk_a + 1];
+                }
+            }
 #pragma unroll
-        for (int x = 0; x < EA; ++x) {
-            const int e = t + x * LRX_NT;
-            const int r = e / LRX_TK, i = row0 + r;
-            ra[x] = zero;
-            if (i < m && kk_a < hi) ra[x] = Aq[(long long)i * k + kk_a];
-        }
+            for (int x2 = 0; x2 < EA2; ++x2) {
+                const int r = (t / TK2) + x2 * (LRX_NT / TK2);
+                const int i = row0 + r;
+                ra2[x2] = lrx_d2{0.0, 0.0};
+                if (i < m && kk_a < hi) {
+                    const long long aoff = (long long)i * k + kk_a;
+                    if (a_vec_ok && kk_a + 1 < hi) {
+                        ra2[x2] = *reinterpret_cast<const lrx_d2*>(Aq_d + aoff);
+                    } else {
+                        ra2[x2].x = Aq_d[aoff];
+                        if (kk_a + 1 < hi) ra2[x2].y = Aq_d[aoff + 1];
+                    }
+                }
+            }
 #pragma unroll
-        for (int x = 0; x < EB; ++x) {
-            const int e = t + x * LRX_NT;
-            const int kr = e / BN, jc = e - kr * BN, jj = col0 + jc, kk = k0 + kr;
-            rb[x] = zero;
-            if (kk < hi && jj < n) rb[x] = Bq[(long long)kk * n + jj];
+            for (int x2 = 0; x2 < EB2; ++x2) {
+                const int e2 = t + x2 * LRX_NT;
+                const int kr = e2 / (BN >> 1);
+                const int jc0 = (e2 - kr * (BN >> 1)) << 1;
+                const int jj = col0 + jc0, kk = k0 + kr;
+                rb2[x2] = lrx_d2{0.0, 0.0};
+                if (kk < hi && jj < n) {
+                    const long long boff = (long long)kk * n + jj;
+                    if (b_vec_ok && jj + 1 < n) {
+                        rb2[x2] = *reinterpret_cast<const lrx_d2*>(Bq_d + boff);
+                    } else {
+                        rb2[x2].x = Bq_d[boff];
+                        if (jj + 1 < n) rb2[x2].y = Bq_d[boff + 1];
+                    }
+                }
+            }
+        } else {
+            (void)a_kc0; (void)a_vec_ok; (void)b_vec_ok; (void)w_vec_ok;
+            (void)ra2; (void)rb2; (void)wv2;
+            const int kk_a = k0 + a_kc;
+            wv = zero;
+            if (Wq != nullptr && kk_a < hi) wv = Wq[kk_a];
+#pragma unroll
+            for (int x = 0; x < EA; ++x) {
+                const int e = t + x * LRX_NT;
+                const int r = e / LRX_TK, i = row0 + r;
+                ra[x] = zero;
+                if (i < m && kk_a < hi) ra[x] = Aq[(long long)i * k + kk_a];
+            }
+#pragma unroll
+            for (int x = 0; x < EB; ++x) {
+                const int e = t + x * LRX_NT;
+                const int kr = e / BN, jc = e - kr * BN, jj = col0 + jc, kk = k0 + kr;
+                rb[x] = zero;
+                if (kk < hi && jj < n) rb[x] = Bq[(long long)kk * n + jj];
+            }
         }
     };
     auto store_lds = [&](int buf) {
-        if (Wq != nullptr) {
+        if constexpr (kVecF64) {
+            double* As_d = reinterpret_cast<double*>(&As[buf][0][0]);
+            double* Bs_d = reinterpret_cast<double*>(&Bs[buf][0][0]);
 #pragma unroll
-            for (int x = 0; x < EA; ++x) {
-                const int e = t + x * LRX_NT, r = e / LRX_TK;
-                const T v = (row0 + r < m) ? lrx_mul(ra[x], wv) : zero;
-                As[buf][a_kc][lrx_mfma_swiz_a<T>(a_kc, r)] = v;
+            for (int x2 = 0; x2 < EA2; ++x2) {
+                const int r = (t / TK2) + x2 * (LRX_NT / TK2);
+                double v0 = ra2[x2].x, v1 = ra2[x2].y;
+                if (Wq != nullptr) {
+                    if (row0 + r < m) { v0 *= wv2.x; v1 *= wv2.y; }
+                    else { v0 = 0.0; v1 = 0.0; }
+                }
+                As_d[a_kc0 * BM + lrx_mfma_swiz_a<double>(a_kc0, r)] = v0;
+                As_d[(a_kc0 + 1) * BM + lrx_mfma_swiz_a<double>(a_kc0 + 1, r)] = v1;
+            }
+            // swiz_b<double>(kr, jc0) = jc0 ^ ((kr & 7) << 1) is always even (16-byte aligned)
+            // and preserves adjacent pair (jc0, jc0 + 1) -> conflict-free 128-bit ds_write_b128.
+#pragma unroll
+            for (int x2 = 0; x2 < EB2; ++x2) {
+                const int e2 = t + x2 * LRX_NT;
+                const int kr = e2 / (BN >> 1);
+                const int jc0 = (e2 - kr * (BN >> 1)) << 1;
+                const int sw = lrx_mfma_swiz_b<double>(kr, jc0);
+                *reinterpret_cast<lrx_d2*>(Bs_d + kr * BN + sw) = rb2[x2];
             }
         } else {
+            if (Wq != nullptr) {
 #pragma unroll
-            for (int x = 0; x < EA; ++x) {
-                const int e = t + x * LRX_NT, r = e / LRX_TK;
-                As[buf][a_kc][lrx_mfma_swiz_a<T>(a_kc, r)] = ra[x];
+                for (int x = 0; x < EA; ++x) {
+                    const int e = t + x * LRX_NT, r = e / LRX_TK;
+                    const T v = (row0 + r < m) ? lrx_mul(ra[x], wv) : zero;
+                    As[buf][a_kc][lrx_mfma_swiz_a<T>(a_kc, r)] = v;
+                }
+            } else {
+#pragma unroll
+                for (int x = 0; x < EA; ++x) {
+                    const int e = t + x * LRX_NT, r = e / LRX_TK;
+                    As[buf][a_kc][lrx_mfma_swiz_a<T>(a_kc, r)] = ra[x];
+                }
             }
-        }
 #pragma unroll
-        for (int x = 0; x < EB; ++x) {
-            const int e = t + x * LRX_NT, kr = e / BN, jc = e - kr * BN;
-            Bs[buf][kr][lrx_mfma_swiz_b<T>(kr, jc)] = rb[x];
+            for (int x = 0; x < EB; ++x) {
+                const int e = t + x * LRX_NT, kr = e / BN, jc = e - kr * BN;
+                Bs[buf][kr][lrx_mfma_swiz_b<T>(kr, jc)] = rb[x];
+            }
         }
     };
     if (lo < hi) {
@@ -385,29 +487,100 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
     const long long offset = q * (long long)m * n;
     const T* Cinq = C_in + offset;
     T* Cq = C + offset;
+    if constexpr (sizeof(T) == 8) {
+        (void)alpha; (void)beta;
+        const double* Cinq_d = reinterpret_cast<const double*>(Cinq);
+        double* Cq_d = reinterpret_cast<double*>(Cq);
+        const bool c_vec_ok = ((reinterpret_cast<unsigned long long>(Cq_d) & 15ULL) == 0ULL) &&
+                              (!read_c || ((reinterpret_cast<unsigned long long>(Cinq_d) & 15ULL) == 0ULL)) &&
+                              ((n & 1) == 0);
+        const bool is_odd = (li & 1) != 0;
 #pragma unroll
-    for (int rt = 0; rt < NT; ++rt)
+        for (int rt = 0; rt < NT; ++rt)
 #pragma unroll
-        for (int ct = 0; ct < NT; ++ct) {
-            const int j = col0 + wc * WT + ct * 16 + li;
+            for (int ct = 0; ct < NT; ++ct) {
+                const int j_tile = col0 + wc * WT + ct * 16;
+                if (c_vec_ok && j_tile + 15 < n) {
+                    double vr[4];
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const int i = row0 + wr * WT + rt * 16 + 4 * lk + r;
-                if (i >= m || j >= n) continue;
-                double re = 0.0, im = 0.0;
+                    for (int r = 0; r < 4; ++r) {
+                        if (!valid) {
+                            vr[r] = lrx_qnan();
+                        } else {
+                            double re = 0.0;
 #pragma unroll
-                for (int kp = 0; kp < KP; ++kp) { re += cr[kp][rt][ct][r]; im += ci[kp][rt][ct][r]; }
-                const long long o = (long long)i * n + j;
-                T v;
-                if (!valid) {
-                    v = lrx_nan(T());
+                            for (int kp = 0; kp < KP; ++kp) re += cr[kp][rt][ct][r];
+                            vr[r] = alpha_re * re;
+                        }
+                    }
+                    // Exchange rows (2,3) of even lane with rows (0,1) of odd lane via 128-bit double2
+                    // stores (global_store_dwordx4): even lanes store rows 0..1, odd lanes store rows 2..3.
+                    const double peer0 = lrx_mfma_shfl_xor1(is_odd ? vr[0] : vr[2], lane);
+                    const double peer1 = lrx_mfma_shfl_xor1(is_odd ? vr[1] : vr[3], lane);
+                    const int j_pair = j_tile + (li & ~1);
+                    const int i_base = row0 + wr * WT + rt * 16 + 4 * lk + (is_odd ? 2 : 0);
+                    lrx_d2 pv[2];
+                    pv[0] = is_odd ? lrx_d2{peer0, vr[2]} : lrx_d2{vr[0], peer0};
+                    pv[1] = is_odd ? lrx_d2{peer1, vr[3]} : lrx_d2{vr[1], peer1};
+#pragma unroll
+                    for (int dr = 0; dr < 2; ++dr) {
+                        const int i = i_base + dr;
+                        if (i < m) {
+                            const long long o = (long long)i * n + j_pair;
+                            if (read_c && valid) {
+                                const lrx_d2 cin2 = *reinterpret_cast<const lrx_d2*>(Cinq_d + o);
+                                pv[dr].x += beta_re * cin2.x;
+                                pv[dr].y += beta_re * cin2.y;
+                            }
+                            *reinterpret_cast<lrx_d2*>(Cq_d + o) = pv[dr];
+                        }
+                    }
                 } else {
-                    v = lrx_mul(alpha, lrx_acc(re, im, T()));
-                    if (read_c) v = lrx_add(v, lrx_mul(beta, Cinq[o]));
+                    const int j = j_tile + li;
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int i = row0 + wr * WT + rt * 16 + 4 * lk + r;
+                        if (i >= m || j >= n) continue;
+                        double re = 0.0;
+#pragma unroll
+                        for (int kp = 0; kp < KP; ++kp) re += cr[kp][rt][ct][r];
+                        const long long o = (long long)i * n + j;
+                        double v;
+                        if (!valid) {
+                            v = lrx_qnan();
+                        } else {
+                            v = alpha_re * re;
+                            if (read_c) v += beta_re * Cinq_d[o];
+                        }
+                        Cq_d[o] = v;
+                    }
                 }
-                Cq[o] = v;
             }
-        }
+    } else {
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+            for (int ct = 0; ct < NT; ++ct) {
+                const int j = col0 + wc * WT + ct * 16 + li;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int i = row0 + wr * WT + rt * 16 + 4 * lk + r;
+                    if (i >= m || j >= n) continue;
+                    double re = 0.0, im = 0.0;
+#pragma unroll
+                    for (int kp = 0; kp < KP; ++kp) { re += cr[kp][rt][ct][r]; im += ci[kp][rt][ct][r]; }
+                    const long long o = (long long)i * n + j;
+                    T v;
+                    if (!valid) {
+                        v = lrx_nan(T());
+                    } else {
+                        v = lrx_mul(alpha, lrx_acc(re, im, T()));
+                        if (read_c) v = lrx_add(v, lrx_mul(beta, Cinq[o]));
+                    }
+                    Cq[o] = v;
+                }
+            }
+    }
 }
 #define LRX_GEMM_BODY(T, CJ) lrx_active_gemm_mfma<T, 32, CJ>
 #endif

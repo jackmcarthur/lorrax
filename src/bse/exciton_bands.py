@@ -1177,30 +1177,47 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                   n_cond_pad=nc_pad, n_val_pad=nv_pad, exchange_channel=exchange_channel)
     rep = NamedSharding(mesh_xy, P())
 
-    def _solve_full(payload, row_tol, iQ):
-        """One Q of the full BSE; returns the roots and the residuals in meV
-        (None on the dense route, which has no iteration)."""
+    def _solve_full(payload, row_tol, iQ, *, x0_transform=None, keep_raw_x: bool = False):
+        """One Q of the full BSE; returns ``(roots, residuals_mev, raw_X_or_None)``
+        (residuals are None on the dense route, which has no iteration)."""
         from . import bse_nontda
         if full["solver"] == "dense":
             ev, _, _ = solve_bse_sharded(payload, mesh_xy, n_eig=n_eig, tda=False,
                                          full_solver="dense")
             stability.append((float("nan"), 0))
-            return ev, None
+            return ev, None, None
+        from ffi.fft import wait_prewarm_ready
+        wait_prewarm_ready()
+        full_opts = dict(tuning)
+        if "davidson_margin_tol_Ry" in full_opts:
+            m_tol_ry = full_opts.pop("davidson_margin_tol_Ry")
+            full_opts["davidson_margin_tol_mev"] = (
+                None if m_tol_ry is None else float(m_tol_ry) * RY_TO_MEV
+            )
         try:
-            ev, _, _ = solve_bse_sharded(
-                payload, mesh_xy, n_eig=n_eig, max_iter=max_iter, tda=False,
-                full_solver="davidson", full_on_indefinite=full["on_indefinite"],
-                davidson_tol_Ry=row_tol / RY_TO_MEV,
-                davidson_plan_key="exciton_bands_full", **tuning)
+            ev, _, _ = bse_nontda.solve_bse_nontda_sharded(
+                payload, mesh_xy, n_eig=n_eig,
+                include_W=payload.get("W_R") is not None,
+                solver="davidson",
+                davidson_tol_mev=float(row_tol),
+                davidson_max_iter=int(max_iter),
+                on_indefinite=full["on_indefinite"],
+                davidson_plan_key="exciton_bands_full",
+                X0_transform=x0_transform,
+                davidson_margin_lock_default=10.0,
+                return_raw_eigenvectors=bool(keep_raw_x),
+                **full_opts,
+            )
         except (RuntimeError, ValueError) as exc:
             raise type(exc)(f"{exc}  (exciton_bands: full BSE at Q row {iQ}; no exciton band "
                             "file was written.)") from exc
         last = bse_nontda.LAST_DAVIDSON
-        stability.append((float(last["lam_min_ry"]), int(last["n_special"])))
+        n_sp = int(last["n_special"])
+        stability.append((float(last["lam_min_ry"]), n_sp))
         info = last["info"]
-        lo = int(last["n_special"])
+        raw_x = last.get("raw_X") if (keep_raw_x and n_sp == 0) else None
         bse_nontda.release_last_davidson_vectors()
-        return ev, np.asarray(info["residuals"])[lo:lo + n_eig] * RY_TO_MEV
+        return ev, np.asarray(info["residuals"])[n_sp:n_sp + n_eig] * RY_TO_MEV, raw_x
 
     def solve_path(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q,
                    psi_v_X, psi_v_Y, eps_v, W_R, D_head=None, M_Q=None, partner=None):
@@ -1286,16 +1303,6 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                         psi_v_X=sliced[pos], psi_v_Y=sliced[pos + 1],
                         eps_v=sliced[pos + 2])
                 for attempt in range(2):
-                    if full is not None:
-                        ev, residual = _solve_full(payload, row_tol, iQ)
-                        if cert_tol_mev is None or iQ not in cert_rows or residual is None:
-                            break
-                        if np.all(np.isfinite(residual)) and np.max(residual) <= cert_tol_mev:
-                            break
-                        scale = max(1.0, float(np.max(np.abs(_gather_host(ev)))))
-                        row_tol = min(row_tol, cert_tol_mev / (2 * scale))
-                        del stability[-1]
-                        continue
                     if row_warm is not None and attempt == 0:
                         _a_prev, _c_prev = row_warm
                         _n_rand = int(tuning.get("davidson_n_random_init", 5))
@@ -1310,6 +1317,29 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                             )(_ap, c_X, _cp, x0_cold)
                     else:
                         x0_transform = None
+                    if full is not None:
+                        ev, residual, raw_x = _solve_full(
+                            payload, row_tol, iQ,
+                            x0_transform=x0_transform,
+                            keep_raw_x=bool(warm_start and iQ < n_path),
+                        )
+                        if warm_start and iQ < n_path:
+                            if raw_x is not None:
+                                warm_prev = (raw_x, c_X)
+                                q_prev = (q_coords[iQ]
+                                          if (q_coords is not None and iQ < len(q_coords))
+                                          else None)
+                            else:
+                                warm_prev = None
+                                q_prev = None
+                        if cert_tol_mev is None or iQ not in cert_rows or residual is None:
+                            break
+                        if np.all(np.isfinite(residual)) and np.max(residual) <= cert_tol_mev:
+                            break
+                        scale = max(1.0, float(np.max(np.abs(_gather_host(ev)))))
+                        row_tol = min(row_tol, cert_tol_mev / (2 * scale))
+                        del stability[-1]
+                        continue
 
                     ev, evecs, n_it = solve_bse_sharded(
                         payload, mesh_xy, n_eig=n_eig, max_iter=max_iter,
@@ -3202,7 +3232,7 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
             n_cond=int(args.n_cond) if getattr(args, "n_cond", None) is not None else None,
             tda=not bool(getattr(args, "full_bse", False)),
             include_grid=True,
-            include_outer_decode=False,
+            include_outer_decode=True,
         )
     from common.input_preflight import InputFileSpec, validate_input_files
     from common.report_blocks import symmetry_inline_text

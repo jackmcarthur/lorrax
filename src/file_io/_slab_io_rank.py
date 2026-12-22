@@ -34,12 +34,10 @@ import errno
 import mmap
 import os
 import shutil
-import socket
 import sys
 import threading
 import time
 import traceback
-import zlib
 from collections import deque
 from concurrent.futures import wait as _futures_wait
 from functools import lru_cache
@@ -64,6 +62,7 @@ from ._rank_local_scratch import (
     _adjust_dev_promised_locked,
     _cached_lfs_quota_room,
     _dev_of_path,
+    _nvme_nodes_fit,
     _should_evict_page_cache,
     acquire_shared_nvme_stripe_pool,
     acquire_shared_stripe_pool,
@@ -72,6 +71,8 @@ from ._rank_local_scratch import (
     fadvise_dontneed,
     fstype_of_path,
     release_shared_stripe_pool,
+    sharded_scratch_subdir,
+    stable_host_id,
 )
 
 log = get_logger(__name__)
@@ -82,7 +83,7 @@ log = get_logger(__name__)
 PIECE = 64 << 20        # bytes per write/read call
 IO_THREADS = 4
 IN_FLIGHT = 2           # segment carries alive (one computing, one draining)
-PIECES_IN_FLIGHT = 4    # pieces staged per rank before the next is moved
+PIECES_IN_FLIGHT = 8    # pieces staged per rank before the next is moved
 # Single-buffered D2H cap for kind="host" direct transfers (128 MiB; avoids 64 MiB _piece storms
 # while strictly bounding temporary host RAM peak per rank to <= 128 MiB).
 _HOST_DIRECT_CAP_BYTES = 128 << 20
@@ -240,7 +241,9 @@ class _Store:
     the bytes and offsets are unchanged.
     """
 
-    def __init__(self, path, nbytes, kind, *, record_bytes: int | None = None):
+    def __init__(
+        self, path, nbytes, kind, *, record_bytes: int | None = None, shared_fs: bool | None = None,
+    ):
         self.path, self.host, self.view = Path(path), None, None
         self._scratch: RankLocalScratchFile | None = None
         self.hugepage_advised = False
@@ -251,7 +254,21 @@ class _Store:
             self.view = np.frombuffer(self.host, dtype=np.uint8)
             self.reserved = False
             return
-        use_direct = bool(int(nbytes) >= int(_UNEVICTED_DIRTY_CAP_BYTES) or _should_evict_page_cache())
+        is_shared = (
+            bool(fstype_of_path(self.path) in _SHARED_FS_TYPES)
+            if shared_fs is None else bool(shared_fs)
+        )
+        if is_shared:
+            use_direct = bool(int(nbytes) >= int(_UNEVICTED_DIRTY_CAP_BYTES) or _should_evict_page_cache())
+            use_fallocate = True
+        else:
+            # Node-local NVMe (XFS/ext4): never run fallocate(2) (eliminates O_DIRECT
+            # unwritten-extent journal conversion stalls; capacity was already verified
+            # via statvfs + ftruncate), and stay buffered with zero-copy detach +
+            # non-blocking sync_file_range_kick unless host RAM is under pressure or
+            # LORRAX_SCRATCH_EVICT=always requests O_DIRECT.
+            use_fallocate = False
+            use_direct = bool(_should_evict_page_cache())
         self._scratch = RankLocalScratchFile(
             explicit_path=str(self.path),
             tag=self.path.name,
@@ -260,7 +277,7 @@ class _Store:
             stripe_workers=1,
             unlink_on_open=True,
             direct=use_direct,
-            use_fallocate=True,
+            use_fallocate=use_fallocate,
             track_promised=False,
             check_free_space=False,
             collective_close=False,
@@ -416,7 +433,7 @@ class StreamedBank(CollectiveIOGuard):
             bool(fstype_of_path(root) in _SHARED_FS_TYPES)
             if kind == "file" else False
         )
-        host_id = zlib.crc32(socket.gethostname().encode())
+        host_id = stable_host_id()
         local_free = (
             _free_bytes(root)
             if (kind == "file" and ((not is_shared_local) or jax.process_index() == 0))
@@ -459,27 +476,29 @@ class StreamedBank(CollectiveIOGuard):
         self.starts = tuple(int(s) for s in np.cumsum((0,) + self.records[:-1]))
         self.S = int(sum(self.records))
         self.nbytes = self.n_out * self.S
-        use_nvme = False
-        if kind == "file" and bool(agreed[:, 6].all()):
-            by_host_nvme: dict[int, list] = {}
-            for row in agreed:
-                by_host_nvme.setdefault(int(row[4]), []).append(row)
-            nvme_fits_all = True
-            for host_rows in by_host_nvme.values():
-                node_frees = [int(r[7]) for r in host_rows if int(r[7]) >= 0]
-                node_free = min(node_frees) if node_frees else -1
-                node_promised = sum(int(r[8]) for r in host_rows)
-                node_devs = sum(int(r[5]) for r in host_rows)
-                node_need = self.nbytes * node_devs
-                if node_free < 0 or (node_need + node_promised > node_free):
-                    nvme_fits_all = False
-                    break
-            use_nvme = nvme_fits_all
+        use_nvme = (
+            kind == "file"
+            and _nvme_nodes_fit(
+                agreed,
+                has_col=6,
+                free_col=7,
+                promised_col=8,
+                host_col=4,
+                per_dev_bytes=self.nbytes,
+                devs_col=5,
+            )
+        )
         if use_nvme:
             self.dir = Path(nvme_cand) / "streamed_bank"
             self._io_path = str(self.dir)
             self._promised_dev = nvme_dev
             shared_fs = False
+        self._shared_fs = bool(shared_fs)
+        world_eff = max(int(mesh.devices.size), int(agreed.shape[0]))
+        self._store_dir = (
+            Path(sharded_scratch_subdir(str(self.dir), world=world_eff, is_shared=shared_fs))
+            if kind == "file" else self.dir
+        )
         self.seconds, self.bounced, self.rereads = dict(write=0., read=0., wait=0.), 0, 0
         self._ahead, self._free, self._checks, self._read_error = {}, [], [], None
         self.digests = {d: np.zeros((self.n_out, len(self.shapes), self.q), np.uint64) for d in self.devices}
@@ -490,7 +509,7 @@ class StreamedBank(CollectiveIOGuard):
         self._row_scratch_pool: list[mmap.mmap] = []
         self._pool = None
         self._pool_acquired = False
-        self._io_threads = capped_stripe_workers(IO_THREADS, path=(self.dir if kind == "file" else None))
+        self._io_threads = capped_stripe_workers(IO_THREADS, path=(self._store_dir if kind == "file" else None))
         error = None
         try:
             if kind == "file":
@@ -521,10 +540,14 @@ class StreamedBank(CollectiveIOGuard):
                                     f"({node_devs} local device(s)), {node_free} free less "
                                     f"{node_promised} promised",
                                 )
-                os.makedirs(self.dir, exist_ok=True)
+                os.makedirs(self._store_dir, exist_ok=True)
             for d in self.devices:
                 self.stores[d] = _Store(
-                    self.dir / f"{label}.{d.id:05d}", self.nbytes, kind, record_bytes=self.S,
+                    self._store_dir / f"{label}.{d.id:05d}",
+                    self.nbytes,
+                    kind,
+                    record_bytes=self.S,
+                    shared_fs=shared_fs,
                 )
         except BaseException as exc:
             error = exc
@@ -540,7 +563,7 @@ class StreamedBank(CollectiveIOGuard):
             try:
                 use_nvme_pool = (kind == "file") and (not shared_fs)
                 self._pool = (
-                    acquire_shared_nvme_stripe_pool()
+                    acquire_shared_nvme_stripe_pool(path=self._store_dir)
                     if use_nvme_pool
                     else acquire_shared_stripe_pool()
                 )
@@ -750,18 +773,40 @@ class StreamedBank(CollectiveIOGuard):
         length16 = self.q * self.shapes[p][0] * self.shapes[p][1]
         step16, record16, work = self.piece // 16, self.records[p] // 16, []
         shape, sharding = tuple(carry.shape), carry.sharding
-        if len(self.shapes) == 1 and 16 * record16 <= self.piece // 2:
-            # Small records of a one-segment store: consecutive outputs are
-            # consecutive in the file, so runs of them move as one piece.
-            per, i = max(1, self.piece // (16 * record16)), 0
+        rec_bytes = 16 * record16
+        run_cap = max(int(self.piece), 256 << 20)
+        has_contig = any(
+            outputs[k][0] == outputs[k - 1][0] + 1 and outputs[k][1] == outputs[k - 1][1] + 1
+            for k in range(1, len(outputs))
+        )
+        if len(self.shapes) == 1 and rec_bytes > 0 and (
+            rec_bytes <= self.piece // 2
+            or (has_contig and rec_bytes <= run_cap // 2)
+        ):
+            # Coalesce contiguous records of a one-segment store up to 256 MiB
+            # (e.g. eight 49-52 MB Wc/dWc_ds records -> two balanced 4-record runs).
+            per = max(1, run_cap // rec_bytes)
+            i = 0
             while i < len(outputs):
-                j = i + 1
-                while (j < len(outputs) and j - i < per and outputs[j][0] == outputs[j - 1][0] + 1
-                       and outputs[j][1] == outputs[j - 1][1] + 1):
-                    j += 1
-                work.append((_compiled_program(_record_run, self.mesh, shape, sharding, 1,
-                                               j - i, record16), outputs[i][0], outputs[i][1], None))
-                i = j
+                run_end = i + 1
+                while (
+                    run_end < len(outputs)
+                    and outputs[run_end][0] == outputs[run_end - 1][0] + 1
+                    and outputs[run_end][1] == outputs[run_end - 1][1] + 1
+                ):
+                    run_end += 1
+                run_len = run_end - i
+                n_chunks = -(-run_len // per)
+                step_rows = -(-run_len // n_chunks)
+                pos = i
+                while pos < run_end:
+                    cnt = min(step_rows, run_end - pos)
+                    work.append((
+                        _compiled_program(_record_run, self.mesh, shape, sharding, 1, cnt, record16),
+                        outputs[pos][0], outputs[pos][1], None,
+                    ))
+                    pos += cnt
+                i = run_end
             return work
         for row, o in outputs:
             for a in range(0, length16, step16):
@@ -792,7 +837,10 @@ class StreamedBank(CollectiveIOGuard):
         """Stage every piece on the main thread and submit pure-host writes to ``_pool``."""
         stage_ok = self.current_io_error() is None
         try:
-            max_inflight = max(1, min(int(PIECES_IN_FLIGHT), int(self._io_threads)))
+            piece_cap = max(1, int(self.piece))
+            if len(self.shapes) == 1 and work and work[0][3] is None:
+                piece_cap = max(piece_cap, min(256 << 20, max(1, len(outputs)) * self.S))
+            max_inflight = max(2, min(int(PIECES_IN_FLIGHT), max(2, (512 << 20) // piece_cap)))
             for program, row, o, a in work:
                 # Bound staged host RAM and concurrent OST writes per rank.
                 while len(self._inflight) >= max_inflight:
@@ -897,25 +945,49 @@ class StreamedBank(CollectiveIOGuard):
             self.record_io_error(exc)
         self.agree_io("commit", extra_error=extra_err)
 
-    def reader(self, spans, run=None):
+    def agree_reads(self, stage: str = "read") -> None:
+        """Collectively agree any latched deferred read error across all ranks."""
+        err = self.check_reads()
+        if err is not None:
+            self.record_io_error(err)
+        self.agree_io(stage)
+
+    def reader(self, spans, run=None, *, agree: bool = True):
         """Each ``(o0, o1)`` or ``(o0, o1, (qa, qb))`` of ``spans`` in turn as one device array
-        ``[o1-o0, q, ...]`` (``q = qb - qa`` for a q span), verified and agreed on every rank
-        (one control-store round per span), the next span's preads started behind it.
+        ``[o1-o0, q, ...]`` (``q = qb - qa`` for a q span), verified and agreed on every rank.
+
+        When ``agree=True`` (default), agrees after every span (one control-store round per
+        span, with single-span retry on transient read errors). When ``agree=False``, latches
+        any local failure on intermediate spans and agrees once on the final span of the batch
+        (and on :meth:`agree_reads` / :meth:`release`), cutting per-span KV collectives.
         ``run(program, *args)``, if given, runs each span's unpack program (the caller prices it)."""
         spans = [(((int(s[0]), int(s[1])),), None if len(s) < 3 or s[2] is None
                   else (int(s[2][0]), int(s[2][1]))) for s in spans]
+        n_spans = len(spans)
         for i, (runs, q_span) in enumerate(spans):
             started = time.monotonic()
-            value = self.read_runs(runs, q_span, then=spans[i + 1] if i + 1 < len(spans) else None, run=run)
-            try:
-                agree_io_error(self.check_reads(), path=self.dir, stage="streamed_bank.read")
-            except RuntimeError:
-                # One agreed re-read, with no read-ahead, before refusing: a stale or
-                # transient read recovers; bytes that never landed refuse again.
-                self.rereads += 1
-                self._drop_ahead()
-                value = self.read_runs(runs, q_span, run=run)
-                agree_io_error(self.check_reads(), path=self.dir, stage="streamed_bank.reread")
+            value = self.read_runs(runs, q_span, then=spans[i + 1] if i + 1 < n_spans else None, run=run)
+            if agree:
+                try:
+                    agree_io_error(self.check_reads(), path=self.dir, stage="streamed_bank.read")
+                except RuntimeError:
+                    # One agreed re-read, with no read-ahead, before refusing: a stale or
+                    # transient read recovers; bytes that never landed refuse again.
+                    self.rereads += 1
+                    self._drop_ahead()
+                    value = self.read_runs(runs, q_span, run=run)
+                    agree_io_error(self.check_reads(), path=self.dir, stage="streamed_bank.reread")
+            else:
+                local_err = self.check_reads()
+                if local_err is not None:
+                    self.record_io_error(local_err)
+                if i + 1 == n_spans:
+                    batch_err = self.current_io_error()
+                    try:
+                        agree_io_error(batch_err, path=self.dir, stage="streamed_bank.read")
+                    finally:
+                        if batch_err is not None:
+                            self.clear_io_error(batch_err)
             self.seconds["read"] += time.monotonic() - started
             # Handed over, not kept: a suspended frame holding ``value`` kept each span
             # alive beside the caller's next phase (3.6 GB/rank of moments at N_mu 30k).

@@ -969,11 +969,21 @@ constexpr int MPI_SUCCESS = 0;
 constexpr int MPI_THREAD_MULTIPLE = 3;
 constexpr int MPI_INT = 1;
 constexpr int MPI_BYTE = 2;
+constexpr int MPI_SUM = 1;
+constexpr int MPI_COMM_TYPE_SHARED = 1;
 constexpr int MPI_MAX_INFO_KEY = 255;
 inline int MPI_Initialized(int* f) { *f = 1; return MPI_SUCCESS; }
 inline int MPI_Init_thread(int*, char***, int, int* p) { *p = MPI_THREAD_MULTIPLE; return MPI_SUCCESS; }
 inline int MPI_Query_thread(int* p) { *p = MPI_THREAD_MULTIPLE; return MPI_SUCCESS; }
 inline int MPI_Comm_rank(MPI_Comm, int* r) { *r = 0; return MPI_SUCCESS; }
+inline int MPI_Comm_size(MPI_Comm, int* s) { *s = 1; return MPI_SUCCESS; }
+inline int MPI_Comm_split_type(MPI_Comm, int, int, MPI_Info, MPI_Comm* out) { *out = MPI_COMM_WORLD; return MPI_SUCCESS; }
+inline int MPI_Allreduce(const void* sendbuf, void* recvbuf, int count, int, int, MPI_Comm) {
+    const int* s = static_cast<const int*>(sendbuf);
+    int* r = static_cast<int*>(recvbuf);
+    for (int i = 0; i < count; ++i) r[i] = s[i];
+    return MPI_SUCCESS;
+}
 inline int MPI_Comm_free(MPI_Comm* c) { *c = MPI_COMM_NULL; return MPI_SUCCESS; }
 inline int MPI_Abort(MPI_Comm, int) { return MPI_SUCCESS; }
 inline int MPI_Bcast(void*, int, int, int, MPI_Comm) { return MPI_SUCCESS; }

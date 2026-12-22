@@ -18,11 +18,18 @@
 #                    runtime.network_env) materialize the exact same node-local
 #                    symlink on every compute node of a multi-node -N >= 2 step,
 #                    mirroring Perlmutter's LORRAX_CUDART_SHIM contract.
+#   LORRAX_TENSILE_SRC
+#                    wheel rocBLAS Tensile library source directory exported
+#                    even on login nodes (where /mnt/bb/$USER is absent) so
+#                    compute-node wrappers (select_gpu.sh, runtime.launch_env)
+#                    auto-stage active-arch (*gfx90a*) + metadata files onto
+#                    node-local NVMe under flock instead of reading NFS.
 #   ROCBLAS_TENSILE_LIBPATH
 #                    optional: when unset and node-local NVMe (/mnt/bb/$USER or
-#                    $BBPATH) is mounted and writable, stages the wheel's
-#                    rocBLAS Tensile library onto NVMe once per node under flock
-#                    so rocBLAS skips NFS reads and dl_iterate_phdr lookup.
+#                    $BBPATH) is mounted and writable, stages only the active
+#                    architecture (*${LORRAX_ELPA_GFX:-gfx90a}*) + non-arch
+#                    metadata files onto NVMe once per node under flock so
+#                    rocBLAS skips NFS reads and dl_iterate_phdr lookup.
 #                    Zero overhead when NVMe is absent.
 #
 # It sets no NCCL_*/FI_* variable: runtime.network_env applies the site's
@@ -81,49 +88,80 @@ else
         *) export LD_LIBRARY_PATH="$_lorrax_shim${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
     esac
 
+    # Always discover and export the wheel's Tensile source directory (even on
+    # login nodes where /mnt/bb/$USER is absent) so compute-node ranks can stage
+    # onto NVMe automatically via select_gpu.sh / runtime.launch_env.
+    _lorrax_sp="$(dirname "$(dirname "$(dirname "$_lorrax_hsa")")")"
+    _lorrax_tensile_src=""
+    for _lorrax_cand in \
+        "$_lorrax_sp/_rocm_sdk_libraries/lib/rocblas/library" \
+        "$_lorrax_sp"/_rocm_sdk_libraries_*/lib/rocblas/library; do
+        if [ -d "$_lorrax_cand" ]; then
+            _lorrax_tensile_src="$_lorrax_cand"
+            break
+        fi
+    done
+    if [ -n "$_lorrax_tensile_src" ]; then
+        export LORRAX_TENSILE_SRC="$_lorrax_tensile_src"
+    fi
+
     # Optional node-local Tensile staging on Frontier NVMe (/mnt/bb/$USER or $BBPATH).
-    # Zero overhead when NVMe is absent or ROCBLAS_TENSILE_LIBPATH is already set.
-    if [ -z "${ROCBLAS_TENSILE_LIBPATH:-}" ] && [ -n "$_lorrax_nvme" ]; then
-        _lorrax_sp="$(dirname "$(dirname "$(dirname "$_lorrax_hsa")")")"
-        _lorrax_tensile_src=""
-        for _lorrax_cand in \
-            "$_lorrax_sp/_rocm_sdk_libraries/lib/rocblas/library" \
-            "$_lorrax_sp"/_rocm_sdk_libraries_*/lib/rocblas/library; do
-            if [ -d "$_lorrax_cand" ]; then
-                _lorrax_tensile_src="$_lorrax_cand"
-                break
-            fi
-        done
-        if [ -n "$_lorrax_tensile_src" ]; then
-            _lorrax_tid="$(printf %s "$_lorrax_tensile_src" | md5sum | cut -c1-12)"
-            _lorrax_tensile_base="$_lorrax_nvme/lorrax/tensile"
-            _lorrax_tensile_dst="$_lorrax_tensile_base/$_lorrax_tid"
-            if [ -f "$_lorrax_tensile_dst/.ready" ]; then
+    # Stages only active arch (*${LORRAX_ELPA_GFX:-gfx90a}*) + non-gfx metadata files
+    # (fallback to full copy if 0 arch matches). Zero overhead when NVMe is absent.
+    if [ -z "${ROCBLAS_TENSILE_LIBPATH:-}" ] && [ -n "$_lorrax_nvme" ] && [ -n "$_lorrax_tensile_src" ]; then
+        _lorrax_tid="$(printf %s "$_lorrax_tensile_src" | md5sum | cut -c1-12)"
+        _lorrax_tensile_base="$_lorrax_nvme/lorrax/tensile"
+        _lorrax_tensile_dst="$_lorrax_tensile_base/$_lorrax_tid"
+        if [ -f "$_lorrax_tensile_dst/.ready" ]; then
+            export ROCBLAS_TENSILE_LIBPATH="$_lorrax_tensile_dst"
+            export LORRAX_TENSILE_STAGE="${_lorrax_tensile_dst}=${_lorrax_tensile_src}"
+        elif mkdir -p "$_lorrax_tensile_base" 2>/dev/null; then
+            _lorrax_stage_ok=0
+            (
+                set -e
+                exec 9>"$_lorrax_tensile_base/.${_lorrax_tid}.lock"
+                if command -v flock >/dev/null 2>&1; then
+                    flock -x -w 120 9
+                fi
+                if [ ! -f "$_lorrax_tensile_dst/.ready" ]; then
+                    _lorrax_stage_tmp="$_lorrax_tensile_dst.tmp.$$"
+                    trap 'rm -rf "$_lorrax_stage_tmp" 2>/dev/null || true' EXIT
+                    rm -rf "$_lorrax_stage_tmp" 2>/dev/null || true
+                    mkdir -p "$_lorrax_stage_tmp"
+                    _lorrax_tarch="${LORRAX_ELPA_GFX:-gfx90a}"
+                    _lorrax_matched=0
+                    _lorrax_keep=()
+                    shopt -s nullglob dotglob
+                    for _lorrax_f in "$_lorrax_tensile_src"/*; do
+                        _lorrax_b="${_lorrax_f##*/}"
+                        if [ "$_lorrax_b" = "." ] || [ "$_lorrax_b" = ".." ]; then
+                            continue
+                        fi
+                        case "$_lorrax_b" in
+                            *"${_lorrax_tarch}"*)
+                                _lorrax_keep+=("$_lorrax_f")
+                                _lorrax_matched=1
+                                ;;
+                            *gfx[0-9][0-9a-fA-F][0-9a-fA-F]*)
+                                ;;
+                            *)
+                                _lorrax_keep+=("$_lorrax_f")
+                                ;;
+                        esac
+                    done
+                    if [ "$_lorrax_matched" -eq 1 ] && [ "${#_lorrax_keep[@]}" -gt 0 ]; then
+                        cp -a "${_lorrax_keep[@]}" "$_lorrax_stage_tmp/"
+                    else
+                        cp -a "$_lorrax_tensile_src/." "$_lorrax_stage_tmp/"
+                    fi
+                    : > "$_lorrax_stage_tmp/.ready"
+                    rm -rf "$_lorrax_tensile_dst" 2>/dev/null || true
+                    mv -f "$_lorrax_stage_tmp" "$_lorrax_tensile_dst"
+                fi
+            ) 2>/dev/null && _lorrax_stage_ok=1 || _lorrax_stage_ok=0
+            if [ "$_lorrax_stage_ok" -eq 1 ] && [ -f "$_lorrax_tensile_dst/.ready" ]; then
                 export ROCBLAS_TENSILE_LIBPATH="$_lorrax_tensile_dst"
                 export LORRAX_TENSILE_STAGE="${_lorrax_tensile_dst}=${_lorrax_tensile_src}"
-            elif mkdir -p "$_lorrax_tensile_base" 2>/dev/null; then
-                _lorrax_stage_ok=0
-                (
-                    set -e
-                    exec 9>"$_lorrax_tensile_base/.${_lorrax_tid}.lock"
-                    if command -v flock >/dev/null 2>&1; then
-                        flock -x -w 120 9
-                    fi
-                    if [ ! -f "$_lorrax_tensile_dst/.ready" ]; then
-                        _lorrax_stage_tmp="$_lorrax_tensile_dst.tmp.$$"
-                        trap 'rm -rf "$_lorrax_stage_tmp" 2>/dev/null || true' EXIT
-                        rm -rf "$_lorrax_stage_tmp" 2>/dev/null || true
-                        mkdir -p "$_lorrax_stage_tmp"
-                        cp -a "$_lorrax_tensile_src/." "$_lorrax_stage_tmp/"
-                        : > "$_lorrax_stage_tmp/.ready"
-                        rm -rf "$_lorrax_tensile_dst" 2>/dev/null || true
-                        mv -f "$_lorrax_stage_tmp" "$_lorrax_tensile_dst"
-                    fi
-                ) 2>/dev/null && _lorrax_stage_ok=1 || _lorrax_stage_ok=0
-                if [ "$_lorrax_stage_ok" -eq 1 ] && [ -f "$_lorrax_tensile_dst/.ready" ]; then
-                    export ROCBLAS_TENSILE_LIBPATH="$_lorrax_tensile_dst"
-                    export LORRAX_TENSILE_STAGE="${_lorrax_tensile_dst}=${_lorrax_tensile_src}"
-                fi
             fi
         fi
     fi

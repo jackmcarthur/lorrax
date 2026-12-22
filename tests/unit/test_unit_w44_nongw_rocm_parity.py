@@ -504,8 +504,8 @@ def test_w44_exciton_bands_invokes_prewarm_bse_kgrid(tmp_path, monkeypatch):
         fake_plan, "G-X", 4,
     )
     assert len(calls) == 2
-    assert calls[0] == (fake_mesh, (4, 4, 4), 2, True, 4, 6, False, None, True, False)
-    assert calls[1] == (fake_mesh, (6, 6, 6), 2, True, 4, 6, False, None, True, False)
+    assert calls[0] == (fake_mesh, (4, 4, 4), 2, True, 4, 6, False, None, True, True)
+    assert calls[1] == (fake_mesh, (6, 6, 6), 2, True, 4, 6, False, None, True, True)
 
     # 6b. _band_solver prewarms outer-decode with v_real derived from W_R dtype.
     calls.clear()

@@ -23,8 +23,7 @@ from common.parallel_transport import (
     band_storage_extent,
     build_g_table_index,
     build_neighbor_table,
-    link_connection,
-    link_covariant_derivative_diagonal,
+    inverse_neighbor_table,
     link_stencil,
     g_wrap_for_step,
     lookup_g_wrap_indexed,
@@ -61,6 +60,271 @@ HUBBARD_PROVENANCE_ATTR = "hubbard_provenance_utf8"
 COLLAPSED_POSITION_DATASET = "collapsed_position_reduced"
 ENERGIES_DATASET = "dft_energies_ry_full"
 OCCUPATIONS_DATASET = "dft_occupations_full"
+
+@lru_cache(maxsize=8)
+def _to_cart_hermitian_fn(mesh):
+    """Cached JIT converting reduced Berry connection to Hermitian Cartesian coordinates."""
+    from gw.qsgw_head import reduced_covector_to_cartesian
+    block_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=block_sharding)
+    def _to_cart(A, reciprocal):
+        out = reduced_covector_to_cartesian(A, reciprocal)
+        out = jax.lax.with_sharding_constraint(out, block_sharding)
+        return 0.5 * (out + _sharded_dagger(out, mesh))
+
+    return _to_cart
+
+
+@lru_cache(maxsize=16)
+def _link_connection_scan_fn(
+    mesh,
+    nb: int,
+    orders_key: tuple[int, ...],
+    axis_rules: tuple[str, ...],
+    has_position: bool,
+):
+    """Cached ``@cuda_lhs_jit`` link-connection kernel using ``lax.scan`` over directions.
+
+    Avoids Python-unrolling 6 separate SUMMA ``panel_matmul`` graphs across stencil
+    directions while preserving exact bitwise parity with :func:`link_connection`.
+    """
+    from distrib_la import cuda_lhs_jit
+
+    band_matmul, _ = _pt_face_matmuls(mesh, nb)
+    dag_fn = partial(_sharded_dagger, mesh=mesh)
+    block_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    idx_o2 = tuple(d for d, o in enumerate(orders_key) if int(o) == 2)
+    idx_o4 = tuple(d for d, o in enumerate(orders_key) if int(o) != 2)
+
+    def _run(links, plus_t, minus_t, km2_t, coeff_t, position=None):
+        acc = jnp.zeros((3,) + links.shape[1:], dtype=links.dtype)
+        acc = jax.lax.with_sharding_constraint(acc, block_sharding)
+
+        if idx_o2:
+            sel2 = jnp.asarray(idx_o2, dtype=jnp.int32)
+
+            def _step2(carry, xs):
+                lp1, km1, c_d = xs
+                lm1 = dag_fn(lp1[km1])
+                Ad = 0.5j * (lp1 - lm1)
+                return carry + c_d[:, None, None, None] * Ad[None, :, :, :], None
+
+            acc, _ = jax.lax.scan(
+                _step2, acc, (links[sel2], minus_t[sel2], coeff_t[sel2]),
+            )
+
+        if idx_o4:
+            sel4 = jnp.asarray(idx_o4, dtype=jnp.int32)
+
+            def _step4(carry, xs):
+                lp1, kp1, km1, km2, c_d = xs
+                lm1 = dag_fn(lp1[km1])
+                lp2 = band_matmul(lp1, lp1[kp1])
+                lm2 = dag_fn(lp2[km2])
+                Ad = (1.0j / 12.0) * (-lp2 + 8.0 * lp1 - 8.0 * lm1 + lm2)
+                return carry + c_d[:, None, None, None] * Ad[None, :, :, :], None
+
+            acc, _ = jax.lax.scan(
+                _step4, acc,
+                (links[sel4], plus_t[sel4], minus_t[sel4], km2_t[sel4], coeff_t[sel4]),
+            )
+
+        components = []
+        for a in range(3):
+            A = position[a] if (has_position and axis_rules[a] == COLLAPSED_AXIS) else acc[a]
+            components.append(0.5 * (A + dag_fn(A)))
+        return jnp.stack(components, axis=0)
+
+    if has_position:
+        @cuda_lhs_jit(
+            mesh,
+            in_shardings=(block_sharding, rep, rep, rep, rep, block_sharding),
+            out_shardings=block_sharding,
+        )
+        def _exec(links, plus_t, minus_t, km2_t, coeff_t, position):
+            return _run(links, plus_t, minus_t, km2_t, coeff_t, position)
+        return _exec
+
+    @cuda_lhs_jit(
+        mesh,
+        in_shardings=(block_sharding, rep, rep, rep, rep),
+        out_shardings=block_sharding,
+    )
+    def _exec(links, plus_t, minus_t, km2_t, coeff_t):
+        return _run(links, plus_t, minus_t, km2_t, coeff_t, None)
+    return _exec
+
+
+@lru_cache(maxsize=16)
+def _covariant_velocity_cart_scan_fn(
+    mesh,
+    nb: int,
+    orders_key: tuple[int, ...],
+    axis_rules: tuple[str, ...],
+    has_position: bool,
+):
+    """Cached ``@cuda_lhs_jit`` covariant diagonal-velocity kernel using ``lax.scan`` over directions.
+
+    Replaces Python-unrolled direction loops (up to 30 SUMMA calls on 6-direction
+    order-4 stencils) with one scanned direction body, cutting cold XLA compile time
+    on ``na_onebody`` and ``na_sc`` while preserving exact mathematical parity.
+    """
+    from distrib_la import cuda_lhs_jit
+    from gw.qsgw_head import reduced_covector_to_cartesian
+
+    band_matmul, band_matmul_adj = _pt_face_matmuls(mesh, nb)
+    dag_fn = partial(_sharded_dagger, mesh=mesh)
+    block_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    can_shard_2d = (nb % px == 0 and nb % py == 0)
+    idx_o2 = tuple(d for d, o in enumerate(orders_key) if int(o) == 2)
+    idx_o4 = tuple(d for d, o in enumerate(orders_key) if int(o) != 2)
+
+    if can_shard_2d:
+        nbx, nby = nb // px, nb // py
+
+        def _scale_cols_loc(l_loc, e_rep):
+            y0 = jax.lax.axis_index("y") * nby
+            e_loc = jax.lax.dynamic_slice_in_dim(e_rep, y0, nby, axis=1)
+            return l_loc * e_loc[:, None, :]
+
+        scale_cols = jax.shard_map(
+            _scale_cols_loc, mesh=mesh,
+            in_specs=(P(None, "x", "y"), P()),
+            out_specs=P(None, "x", "y"), check_vma=False)
+
+        def _collapsed_comm_loc(z_loc, e_rep):
+            x0 = jax.lax.axis_index("x") * nbx
+            y0 = jax.lax.axis_index("y") * nby
+            e_m = jax.lax.dynamic_slice_in_dim(e_rep, x0, nbx, axis=1)
+            e_n = jax.lax.dynamic_slice_in_dim(e_rep, y0, nby, axis=1)
+            return (-1.0j) * z_loc * (e_n[:, None, :] - e_m[:, :, None])
+
+        collapsed_comm = jax.shard_map(
+            _collapsed_comm_loc, mesh=mesh,
+            in_specs=(P(None, "x", "y"), P()),
+            out_specs=P(None, "x", "y"), check_vma=False)
+    else:
+        def scale_cols(l_arr, e_arr):
+            return l_arr * e_arr[:, None, :]
+
+        def collapsed_comm(z_arr, e_arr):
+            return (-1.0j) * z_arr * (e_arr[:, None, :] - e_arr[:, :, None])
+
+    def _transport_diag(transport, e_shifted):
+        scaled = scale_cols(transport, e_shifted)
+        if band_matmul_adj is not None:
+            return band_matmul_adj(scaled, transport)
+        return band_matmul(scaled, dag_fn(transport))
+
+    def _run(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, reciprocal, pos=None):
+        energies_rep = jax.lax.with_sharding_constraint(
+            e_k.astype(links.real.dtype), rep)
+        acc = jnp.zeros((3,) + links.shape[1:], dtype=links.dtype)
+        acc = jax.lax.with_sharding_constraint(acc, block_sharding)
+
+        if idx_o2:
+            sel2 = jnp.asarray(idx_o2, dtype=jnp.int32)
+
+            def _step2(carry, xs):
+                lp1, kp1, km1, c_d = xs
+                lm1 = dag_fn(lp1[km1])
+                tp1 = _transport_diag(lp1, energies_rep[kp1])
+                tm1 = _transport_diag(lm1, energies_rep[km1])
+                Dd = 0.5 * (tp1 - tm1)
+                return carry + c_d[:, None, None, None] * Dd[None, :, :, :], None
+
+            acc, _ = jax.lax.scan(
+                _step2, acc,
+                (links[sel2], plus_t[sel2], minus_t[sel2], coeff_t[sel2]),
+            )
+
+        if idx_o4:
+            sel4 = jnp.asarray(idx_o4, dtype=jnp.int32)
+
+            def _step4(carry, xs):
+                lp1, kp1, km1, kp2, km2, c_d = xs
+                lm1 = dag_fn(lp1[km1])
+                tp1 = _transport_diag(lp1, energies_rep[kp1])
+                tm1 = _transport_diag(lm1, energies_rep[km1])
+                lp2 = band_matmul(lp1, lp1[kp1])
+                lm2 = dag_fn(lp2[km2])
+                tp2 = _transport_diag(lp2, energies_rep[kp2])
+                tm2 = _transport_diag(lm2, energies_rep[km2])
+                Dd = (-tp2 + 8.0 * tp1 - 8.0 * tm1 + tm2) / 12.0
+                return carry + c_d[:, None, None, None] * Dd[None, :, :, :], None
+
+            acc, _ = jax.lax.scan(
+                _step4, acc,
+                (links[sel4], plus_t[sel4], minus_t[sel4], kp2_t[sel4], km2_t[sel4], coeff_t[sel4]),
+            )
+
+        rows = []
+        for a in range(3):
+            if has_position and axis_rules[a] == COLLAPSED_AXIS:
+                rows.append(collapsed_comm(pos[a], energies_rep))
+            else:
+                rows.append(acc[a])
+        red = jnp.stack(rows, axis=0)
+        return reduced_covector_to_cartesian(red, reciprocal)
+
+    if has_position:
+        @cuda_lhs_jit(mesh, out_shardings=block_sharding)
+        def _exec(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, reciprocal, pos):
+            return _run(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, reciprocal, pos)
+        return _exec
+
+    @cuda_lhs_jit(mesh, out_shardings=block_sharding)
+    def _exec(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, reciprocal):
+        return _run(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, reciprocal, None)
+    return _exec
+
+
+@jax.jit
+def _velocity_error_metrics_jit(rec, ex, atol, rtol):
+    """Cached reduction of reconstructed vs exact velocity gate metrics."""
+    error = jnp.abs(rec - ex)
+    ex_abs = jnp.abs(ex)
+    scale = jnp.maximum(ex_abs, atol)
+    relative = error / scale
+    idx = jnp.arange(ex.shape[-1], dtype=jnp.int32)
+    diagonal = (idx[:, None] == idx[None, :])[None, None]
+    return (
+        jnp.max(error),
+        jnp.max(relative),
+        jnp.max(jnp.where(diagonal, error, 0.0)),
+        jnp.max(jnp.where(~diagonal, error, 0.0)),
+        jnp.all(error <= atol + rtol * ex_abs),
+    )
+
+
+def _prepare_stencil_scan_tables(forward_neighbors: np.ndarray, stencil, mesh):
+    """Build replicated ``(nd, nk)`` neighbor/order tables for scanned stencil kernels."""
+    from common.collectives import device_put_process_local
+
+    plus = np.asarray(forward_neighbors, dtype=np.int32)
+    minus = np.asarray(inverse_neighbor_table(plus), dtype=np.int32)
+    nd = int(stencil.ndir)
+    plus_t = np.ascontiguousarray(plus.T, dtype=np.int32)
+    minus_t = np.ascontiguousarray(minus.T, dtype=np.int32)
+    kp2_t = np.empty_like(plus_t)
+    km2_t = np.empty_like(minus_t)
+    for d in range(nd):
+        kp2_t[d] = plus[plus[:, d], d]
+        km2_t[d] = minus[minus[:, d], d]
+    coeff_t = np.ascontiguousarray(np.asarray(stencil.coefficients, dtype=np.float64))
+    rep = NamedSharding(mesh, P())
+    return (
+        device_put_process_local(plus_t, rep),
+        device_put_process_local(minus_t, rep),
+        device_put_process_local(kp2_t, rep),
+        device_put_process_local(km2_t, rep),
+        device_put_process_local(coeff_t, rep),
+    )
+
 
 @lru_cache(maxsize=8)
 def _moveaxis_k_dir_fn(mesh):
@@ -1942,35 +2206,43 @@ def _write_connection_stage(
                     mesh=mesh, nk=int(sym.nk_tot), nb_storage=nb_storage,
                     nb_logical=nb, sym=sym)
 
-        position_sharding = block_sharding if position is not None else None
-        @cuda_lhs_jit(mesh, in_shardings=(block_sharding, position_sharding),
-                      out_shardings=block_sharding)
-        def _connection(links, position):
-            return link_connection(
-                links, full_plus, stencil, band_matmul=band_matmul,
-                collapsed_position=position, dagger_fn=dag_fn)
+        from common.collectives import device_put_process_local
+        from common.parallel_transport import _check_stencil_inputs
 
-        connection_reduced = _connection(full_links, position)
+        _check_stencil_inputs(full_links, full_plus, stencil, position)
+        plus_t_d, minus_t_d, _kp2_t_d, km2_t_d, coeff_t_d = _prepare_stencil_scan_tables(
+            full_plus, stencil, mesh,
+        )
+        conn_fn = _link_connection_scan_fn(
+            mesh, int(nb_storage),
+            tuple(int(o) for o in stencil.orders),
+            tuple(str(r) for r in stencil.axis_rules),
+            position is not None,
+        )
+        if position is not None:
+            connection_reduced = conn_fn(
+                full_links, plus_t_d, minus_t_d, km2_t_d, coeff_t_d, position)
+        else:
+            connection_reduced = conn_fn(
+                full_links, plus_t_d, minus_t_d, km2_t_d, coeff_t_d)
         connection_reduced = jax.lax.with_sharding_constraint(
             connection_reduced, block_sharding)
 
         reciprocal = (
             np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat))
         try:
-            from gw.qsgw_head import reduced_covector_to_cartesian
+            from gw.qsgw_head import reduced_covector_to_cartesian  # noqa: F401
         except (ImportError, AttributeError) as exc:
             raise RuntimeError(
                 "parallel-transport connection conversion requires "
                 "gw.qsgw_head.reduced_covector_to_cartesian; merge the QSGW "
                 "head service lane") from exc
 
-        @partial(jax.jit, out_shardings=block_sharding)
-        def _to_cart(A):
-            out = reduced_covector_to_cartesian(A, reciprocal)
-            out = jax.lax.with_sharding_constraint(out, block_sharding)
-            return 0.5 * (out + _sharded_dagger(out, mesh))
-
-        connection_cart = _to_cart(connection_reduced)
+        recip_d = device_put_process_local(
+            np.ascontiguousarray(reciprocal, dtype=np.float64),
+            NamedSharding(mesh, P()),
+        )
+        connection_cart = _to_cart_hermitian_fn(mesh)(connection_reduced, recip_d)
         cart_scale = float(jax.device_get(jnp.max(jnp.abs(connection_cart))))
         if not np.isfinite(cart_scale) or cart_scale == 0.0:
             raise ValueError(
@@ -2459,22 +2731,33 @@ def complete_velocity_validation(
     if plus.shape != (nk, nd):
         raise ValueError(
             f"forward_neighbors must be ({nk}, {nd}); got {plus.shape}")
-    from distrib_la import cuda_lhs_jit
-    band_matmul, band_matmul_adj = _pt_face_matmuls(mesh, nb)
-    dag_fn = partial(_sharded_dagger, mesh=mesh)
-    block_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
+    from common.collectives import device_put_process_local
+    from common.parallel_transport import _check_stencil_inputs
+
+    _check_stencil_inputs(links, plus, stencil, collapsed_position)
     orders = link_stencil_orders(grid)
-
-    @cuda_lhs_jit(mesh, out_shardings=block_sharding)
-    def _covariant_velocity_cart(e_k, lnks, pos):
-        red = link_covariant_derivative_diagonal(
-            e_k, lnks, plus, stencil, mesh=mesh, band_matmul=band_matmul,
-            band_matmul_adj=band_matmul_adj, collapsed_position=pos,
-            dagger_fn=dag_fn)
-        return reduced_covector_to_cartesian(red, reciprocal)
-
-    reconstructed = _covariant_velocity_cart(
-        energies.astype(links.real.dtype), links, collapsed_position)
+    plus_t_d, minus_t_d, kp2_t_d, km2_t_d, coeff_t_d = _prepare_stencil_scan_tables(
+        plus, stencil, mesh,
+    )
+    recip_d = device_put_process_local(
+        np.ascontiguousarray(reciprocal, dtype=np.float64),
+        NamedSharding(mesh, P()),
+    )
+    cov_vel_fn = _covariant_velocity_cart_scan_fn(
+        mesh, int(nb),
+        tuple(int(o) for o in stencil.orders),
+        tuple(str(r) for r in stencil.axis_rules),
+        collapsed_position is not None,
+    )
+    e_cast = energies.astype(links.real.dtype)
+    if collapsed_position is not None:
+        reconstructed = cov_vel_fn(
+            e_cast, links, plus_t_d, minus_t_d, kp2_t_d, km2_t_d,
+            coeff_t_d, recip_d, collapsed_position)
+    else:
+        reconstructed = cov_vel_fn(
+            e_cast, links, plus_t_d, minus_t_d, kp2_t_d, km2_t_d,
+            coeff_t_d, recip_d)
     outer_reconstructed = reconstructed
     judged = int(nb if head_nbands is None else head_nbands)
     if not 0 < judged <= nb:
@@ -2877,24 +3160,12 @@ def _velocity_error_metrics(
             f"reconstructed/exact shapes differ: {reconstructed.shape} "
             f"vs {exact.shape}")
 
-    @jax.jit
-    def _reduce(rec, ex):
-        error = jnp.abs(rec - ex)
-        ex_abs = jnp.abs(ex)
-        scale = jnp.maximum(ex_abs, float(atol))
-        relative = error / scale
-        idx = jnp.arange(ex.shape[-1], dtype=jnp.int32)
-        diagonal = (idx[:, None] == idx[None, :])[None, None]
-        return (
-            jnp.max(error),
-            jnp.max(relative),
-            jnp.max(jnp.where(diagonal, error, 0.0)),
-            jnp.max(jnp.where(~diagonal, error, 0.0)),
-            jnp.all(error <= float(atol) + float(rtol) * ex_abs),
-        )
-
     max_abs_h, max_rel_h, max_diag_h, max_off_h, passed_h = jax.device_get(
-        _reduce(reconstructed, exact))
+        _velocity_error_metrics_jit(
+            reconstructed, exact,
+            jnp.asarray(float(atol), dtype=jnp.float64),
+            jnp.asarray(float(rtol), dtype=jnp.float64),
+        ))
     return {
         "passed": bool(passed_h),
         "atol": float(atol),

@@ -1930,7 +1930,9 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
         # The stages live beside this Σ call, as the admitted schedule named them.
         ambient = (tuple(schedule["capacity_receipt"]["concurrent_with"])
                    if "capacity_receipt" in schedule else None)
+        from contextlib import nullcontext
         from common import collectives as _coll_st
+        from file_io.tangential_store import face_width as _face_width
         panel_factors, panel_poles = [], []
         _zero_i32 = np.int32(0)
 
@@ -1939,96 +1941,161 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 _coll_st.release_host_spill(old_arr)
             return new_arr
 
-        if local:
-            # Both faces store the same physical b: read per panel (one panel on
-            # local route) and free raw/intermediate arrays immediately before
-            # batch_layout so VRAM never retains redundant full-Q copies.
-            from distrib_la import batch_layout
-            for panel in panels:
-                lo, hi = panel["span"]
-                x_raw, _, p_raw, _ = read_tangential_faces(
-                    io, (lo, hi), meta=meta, header=header,
-                    column_span=None,
-                    orientations=("x",))
-                x_sq = _squeeze_component_zero(mesh_xy)(x_raw)
-                if x_sq is not x_raw:
-                    _coll_st.release_host_spill(x_raw)
-                del x_raw
-                x_p = _swap_rel(batch_layout(x_sq, mesh_xy), x_sq)
-                del x_sq
-                pp = _swap_rel(batch_layout(p_raw, mesh_xy), p_raw)
-                del p_raw
-                panel_factors.append((x_p, None))
-                panel_poles.append(pp)
-        else:
-            from lxkit import memory
-            # Read panel-by-panel and delete each raw face immediately after placement /
-            # pole-major formatting so Stage-5 tangential Sigma never holds 3x full-Q
-            # copies in VRAM simultaneously.
-            for panel in panels:
-                lo, hi = panel["span"]
-                width_p = int(panel["pad_count"])
-                needs_pad = width_p > (int(hi) - int(lo))
-                x_raw, y_raw, pp, _ = read_tangential_faces(
-                    io, (lo, hi), meta=meta, header=header,
-                    column_span=(0, kmax) if chunked else None,
-                    orientations=("x", "y"))
-                memory.book(memory.priced(sum(
-                    math.prod(NamedSharding(mesh_xy, spec).shard_shape(a.shape)) * a.dtype.itemsize
-                    for spec, a in zip(factor_specs, (x_raw, y_raw))),
-                    "factor faces placed beside the read faces", increment=True))
-                if layout == "face" and not chunked:
-                    if needs_pad:
-                        x_raw = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[0], width_p, 0.0)(x_raw), x_raw)
-                        y_raw = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[1], width_p, 0.0)(y_raw), y_raw)
-                        pp = _swap_rel(_pad_panel_axis0(mesh_xy, P(), width_p, 1.0)(pp), pp)
-                    fx_x = _face_factor_panel(mesh_xy, factor_specs[0], width_p)(x_raw, _zero_i32)
-                    if fx_x is not x_raw:
+        class _PrefetchedFactorIO:
+            """Depth-1 lookahead proxy feeding prefetched ``factor`` slabs into ``read_tangential_faces``."""
+
+            def __init__(self, inner, pf):
+                object.__setattr__(self, "_inner", inner)
+                object.__setattr__(self, "_pf", pf)
+                object.__setattr__(self, "_cur_token", None)
+
+            def set_token(self, tok) -> None:
+                object.__setattr__(self, "_cur_token", tok)
+
+            def read_slab(self, dataset_name, *args, **kwargs):
+                tok = object.__getattribute__(self, "_cur_token")
+                if dataset_name == "factor" and tok is not None:
+                    object.__setattr__(self, "_cur_token", None)
+                    return object.__getattribute__(self, "_pf").get(tok)
+                return object.__getattribute__(self, "_inner").read_slab(dataset_name, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(object.__getattribute__(self, "_inner"), name)
+
+            def __setattr__(self, name, value):
+                setattr(object.__getattribute__(self, "_inner"), name, value)
+
+        _hdr_kmax = int(header.get("Kmax", 0))
+        _pf_col_span = (0, kmax) if ((not local) and chunked) else None
+        _pf_can_open = (
+            len(panels) > 1
+            and _hdr_kmax > 0
+            and hasattr(io, "open_prefetch")
+            and getattr(meta, "mu_basis", None) is not None
+        )
+        _pf_cm = (
+            io.open_prefetch("factor", partition_spec=P(None, "x", None, "y"), max_inflight=2)
+            if _pf_can_open else nullcontext(None)
+        )
+        with _pf_cm as _factor_pf:
+            _pf_active = bool(_factor_pf is not None and getattr(_factor_pf, "is_contig", False))
+            _io_eff = _PrefetchedFactorIO(io, _factor_pf) if _pf_active else io
+            _pf_components = int(header.get("factor_components", 1))
+            _pf_c1 = int(_pf_col_span[1]) if _pf_col_span is not None else _hdr_kmax
+            _pf_width = _face_width(io.mesh, _hdr_kmax, _pf_col_span) if _pf_active else 0
+
+            def _submit_panel_pf(panel_obj):
+                lo_p, hi_p = panel_obj["span"]
+                n_q_p = int(hi_p) - int(lo_p)
+                return _factor_pf.submit(
+                    offset=(int(lo_p), 0, 0, 0),
+                    shape=(n_q_p, int(meta.mu_basis.n_canonical), _pf_components, int(_pf_width)),
+                    valid_shape=(n_q_p, int(meta.mu_basis.n_logical), _pf_components, int(_pf_c1)),
+                )
+
+            _next_pf_tok = _submit_panel_pf(panels[0]) if _pf_active else None
+            if local:
+                # Both faces store the same physical b: read per panel (one panel on
+                # local route) and free raw/intermediate arrays immediately before
+                # batch_layout so VRAM never retains redundant full-Q copies.
+                from distrib_la import batch_layout
+                for p_idx, panel in enumerate(panels):
+                    if _pf_active:
+                        _io_eff.set_token(_next_pf_tok)
+                        _next_pf_tok = (
+                            _submit_panel_pf(panels[p_idx + 1])
+                            if p_idx + 1 < len(panels) else None
+                        )
+                    lo, hi = panel["span"]
+                    x_raw, _, p_raw, _ = read_tangential_faces(
+                        _io_eff, (lo, hi), meta=meta, header=header,
+                        column_span=None,
+                        orientations=("x",))
+                    x_sq = _squeeze_component_zero(mesh_xy)(x_raw)
+                    if x_sq is not x_raw:
                         _coll_st.release_host_spill(x_raw)
                     del x_raw
-                    fx_y = _face_factor_panel(mesh_xy, factor_specs[1], width_p)(y_raw, _zero_i32)
-                    if fx_y is not y_raw:
-                        _coll_st.release_host_spill(y_raw)
-                    del y_raw
-                    fx = (fx_x, fx_y)
-                else:
-                    is_axis_y = (layout == "axis")
-                    x_p = _placer(mesh_xy, factor_specs[0])(x_raw)
-                    if x_p is not x_raw:
-                        _coll_st.release_host_spill(x_raw)
-                    del x_raw
-                    y_placer = (
-                        _axis_y_placer(mesh_xy, factor_specs[1])
-                        if (is_axis_y and not needs_pad and not chunked)
-                        else _placer(mesh_xy, factor_specs[1])
-                    )
-                    y_p = y_placer(y_raw)
-                    if y_p is not y_raw:
-                        _coll_st.release_host_spill(y_raw)
-                    del y_raw
-                    if needs_pad:
-                        x_p = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[0], width_p, 0.0)(x_p), x_p)
-                        y_p = _swap_rel(
-                            _pad_panel_axis0(
-                                mesh_xy, factor_specs[1], width_p, 0.0,
-                                axis_y_layout=(is_axis_y and not chunked),
-                            )(y_p),
-                            y_p,
+                    x_p = _swap_rel(batch_layout(x_sq, mesh_xy), x_sq)
+                    del x_sq
+                    pp = _swap_rel(batch_layout(p_raw, mesh_xy), p_raw)
+                    del p_raw
+                    panel_factors.append((x_p, None))
+                    panel_poles.append(pp)
+            else:
+                from lxkit import memory
+                # Read panel-by-panel and delete each raw face immediately after placement /
+                # pole-major formatting so Stage-5 tangential Sigma never holds 3x full-Q
+                # copies in VRAM simultaneously.
+                for p_idx, panel in enumerate(panels):
+                    if _pf_active:
+                        _io_eff.set_token(_next_pf_tok)
+                        _next_pf_tok = (
+                            _submit_panel_pf(panels[p_idx + 1])
+                            if p_idx + 1 < len(panels) else None
                         )
-                        pp = _swap_rel(_pad_panel_axis0(mesh_xy, P(), width_p, 1.0)(pp), pp)
-                    if chunked:
-                        x_p = _swap_rel(_chunk_major(mesh_xy, factor_specs[0], n_chunks, width)(x_p), x_p)
-                        y_p = _swap_rel(
-                            _chunk_major(
-                                mesh_xy, factor_specs[1], n_chunks, width,
-                                axis_y_layout=is_axis_y,
-                            )(y_p),
-                            y_p,
+                    lo, hi = panel["span"]
+                    width_p = int(panel["pad_count"])
+                    needs_pad = width_p > (int(hi) - int(lo))
+                    x_raw, y_raw, pp, _ = read_tangential_faces(
+                        _io_eff, (lo, hi), meta=meta, header=header,
+                        column_span=(0, kmax) if chunked else None,
+                        orientations=("x", "y"))
+                    memory.book(memory.priced(sum(
+                        math.prod(NamedSharding(mesh_xy, spec).shard_shape(a.shape)) * a.dtype.itemsize
+                        for spec, a in zip(factor_specs, (x_raw, y_raw))),
+                        "factor faces placed beside the read faces", increment=True))
+                    if layout == "face" and not chunked:
+                        if needs_pad:
+                            x_raw = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[0], width_p, 0.0)(x_raw), x_raw)
+                            y_raw = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[1], width_p, 0.0)(y_raw), y_raw)
+                            pp = _swap_rel(_pad_panel_axis0(mesh_xy, P(), width_p, 1.0)(pp), pp)
+                        fx_x = _face_factor_panel(mesh_xy, factor_specs[0], width_p)(x_raw, _zero_i32)
+                        if fx_x is not x_raw:
+                            _coll_st.release_host_spill(x_raw)
+                        del x_raw
+                        fx_y = _face_factor_panel(mesh_xy, factor_specs[1], width_p)(y_raw, _zero_i32)
+                        if fx_y is not y_raw:
+                            _coll_st.release_host_spill(y_raw)
+                        del y_raw
+                        fx = (fx_x, fx_y)
+                    else:
+                        is_axis_y = (layout == "axis")
+                        x_p = _placer(mesh_xy, factor_specs[0])(x_raw)
+                        if x_p is not x_raw:
+                            _coll_st.release_host_spill(x_raw)
+                        del x_raw
+                        y_placer = (
+                            _axis_y_placer(mesh_xy, factor_specs[1])
+                            if (is_axis_y and not needs_pad and not chunked)
+                            else _placer(mesh_xy, factor_specs[1])
                         )
-                        pp = _swap_rel(_chunk_major(mesh_xy, P(), n_chunks, width)(pp), pp)
-                    fx = (x_p, y_p)
-                panel_factors.append(tuple(fx))
-                panel_poles.append(pp)
+                        y_p = y_placer(y_raw)
+                        if y_p is not y_raw:
+                            _coll_st.release_host_spill(y_raw)
+                        del y_raw
+                        if needs_pad:
+                            x_p = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[0], width_p, 0.0)(x_p), x_p)
+                            y_p = _swap_rel(
+                                _pad_panel_axis0(
+                                    mesh_xy, factor_specs[1], width_p, 0.0,
+                                    axis_y_layout=(is_axis_y and not chunked),
+                                )(y_p),
+                                y_p,
+                            )
+                            pp = _swap_rel(_pad_panel_axis0(mesh_xy, P(), width_p, 1.0)(pp), pp)
+                        if chunked:
+                            x_p = _swap_rel(_chunk_major(mesh_xy, factor_specs[0], n_chunks, width)(x_p), x_p)
+                            y_p = _swap_rel(
+                                _chunk_major(
+                                    mesh_xy, factor_specs[1], n_chunks, width,
+                                    axis_y_layout=is_axis_y,
+                                )(y_p),
+                                y_p,
+                            )
+                            pp = _swap_rel(_chunk_major(mesh_xy, P(), n_chunks, width)(pp), pp)
+                        fx = (x_p, y_p)
+                    panel_factors.append(tuple(fx))
+                    panel_poles.append(pp)
         panel_factors, panel_poles = tuple(panel_factors), tuple(panel_poles)
         timing.stage_wait(panel_factors, panel_poles)
         if ambient is not None:

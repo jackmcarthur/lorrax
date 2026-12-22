@@ -99,6 +99,8 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int cm, int conj_clos
     }
     const int nk = nkx * nky * nkz;
     const int zr = (no * nk + kThreads - 1) / kThreads;
+    const long long smem = (ew ? 1LL : 2LL) * ns * ns * no * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+    const int minb = (smem <= kLds / 2 && std::max({nkx, nky, nkz}) <= 8) ? 2 : 1;
     std::string arch;
     LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
     rtc::Program prog;
@@ -109,10 +111,12 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int cm, int conj_clos
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch),
                  "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
                  "-DLRX_NS=" + std::to_string(ns), "-DLRX_NO=" + std::to_string(no),
-                 "-DLRX_NT=" + std::to_string(kThreads), "-DLRX_ZR=" + std::to_string(zr),
+                 "-DLRX_NT=" + std::to_string(kThreads), "-DLRX_MINB=" + std::to_string(minb),
+                 "-DLRX_ZR=" + std::to_string(zr),
                  "-DLRX_CM=" + std::to_string(cm_bit),
                  "-DLRX_CONJ_CLOSE=" + std::to_string(cc),
                  "-DLRX_EQ_WIN=" + std::to_string(ew)};
+    prog.extra_key = "kbox-parent-v2";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
@@ -131,7 +135,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int cm, int conj_clos
     Built b;
     b.fn = img.fn;
     b.no = no;
-    b.smem = (ew ? 1LL : 2LL) * ns * ns * no * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
+    b.smem = smem;
     if (!img.from_disk)
         std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=1 kgrid=(%d,%d,%d) ns=%d cm=%d%s%s %s no=%d threads=%d "
                      "lds=%lld B in %.1f ms%s\n", img.rebuilt_bad ? "rebuilt (cached image refused)" : "built", nkx, nky,

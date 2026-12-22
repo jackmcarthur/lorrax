@@ -973,6 +973,25 @@ def replicate_to_mesh(host_array, mesh):
     return device_put_process_local(host_array, NamedSharding(mesh, spec))
 
 
+def mesh_key(mesh) -> tuple:
+    """Hashable identity key for a JAX ``Mesh`` (zero raw ``id()``)."""
+    return (tuple(int(d.id) for d in mesh.devices.ravel()), tuple(mesh.axis_names))
+
+
+def partition_spec(*axes):
+    """Build a ``jax.sharding.PartitionSpec`` without exposing ``jax.sharding`` to drivers."""
+    from jax.sharding import PartitionSpec as P
+
+    return P(*axes)
+
+
+def named_sharding(mesh, *axes):
+    """Build a ``jax.sharding.NamedSharding(mesh, P(*axes))`` for driver-free sharding."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    return NamedSharding(mesh, P(*axes))
+
+
 # ---------------------------------------------------------------------------
 # Reductions and gathers over PROCESSES
 # ---------------------------------------------------------------------------
@@ -1359,15 +1378,83 @@ def _unpack_host_gather_header(rec) -> tuple[int, int, int, str]:
     return int(dhash), int(nbytes), int(shash), site_label
 
 
+_HOST_GATHER_MPI_MIN_WORLD = 64
+_HOST_MPI_AGREED_WORLD: dict[tuple[int, int, int], bool] = {}
+
+
+def _mpi_is_already_initialized_without_dlopen() -> bool:
+    """Return True iff MPI is already initialized in-process without dlopening a foreign libmpi."""
+    if "mpi4py.MPI" in sys.modules:
+        return True
+    try:
+        import ctypes
+        fn = getattr(ctypes.CDLL(None), "MPI_Initialized", None)
+        if fn is None:
+            return False
+        flag = ctypes.c_int(0)
+        rc = int(fn(ctypes.byref(flag)))
+        return rc == 0 and int(flag.value) != 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _host_mpi_comm(world: int, rank: int | None = None):
+    """Return ``MPI.COMM_WORLD`` iff host MPI is already initialized and unanimously matches JAX.
+
+    Never initializes or finalizes MPI itself, never ``dlopen``s ``mpi4py.MPI`` when MPI
+    is not yet initialized (avoiding foreign-MPI closure pollution and ``mpi4py.rc`` mutation),
+    and caches one unanimous ``MPI.LAND`` rank-ordering check so ranks can never split-brain
+    between MPI and the JAX KV store.
+    """
+    w = int(world)
+    if w <= 1:
+        return None
+    if not _mpi_is_already_initialized_without_dlopen():
+        return None
+    try:
+        import mpi4py
+        saved_rc = None
+        if "mpi4py.MPI" not in sys.modules:
+            saved_rc = (mpi4py.rc.initialize, mpi4py.rc.finalize)
+            mpi4py.rc.initialize = False
+            mpi4py.rc.finalize = False
+        try:
+            from mpi4py import MPI
+        finally:
+            if saved_rc is not None:
+                mpi4py.rc.initialize, mpi4py.rc.finalize = saved_rc
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        if not MPI.Is_initialized() or MPI.Is_finalized():
+            return None
+        comm = MPI.COMM_WORLD
+        if int(comm.Get_size()) != w:
+            return None
+        eff_rank = process_rank() if rank is None else int(rank)
+        mpi_rank = int(comm.Get_rank())
+        cache_key = (w, eff_rank, mpi_rank)
+        agreed = _HOST_MPI_AGREED_WORLD.get(cache_key)
+        if agreed is None:
+            import numpy as np
+            local_ok = np.array([1 if mpi_rank == eff_rank else 0], dtype=np.int32)
+            all_ok = np.zeros(1, dtype=np.int32)
+            comm.Allreduce(local_ok, all_ok, op=MPI.LAND)
+            agreed = bool(int(all_ok[0]) != 0)
+            _HOST_MPI_AGREED_WORLD[cache_key] = agreed
+        return comm if agreed else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _host_gather(arr, tiled, *, site: str | None = None):
-    """Every rank's equal-shape host ``arr`` through the host control store.
+    """Every rank's equal-shape host ``arr`` through host MPI (at high P) or the control store.
 
     Prepends an 80-byte ``(dtype_hash, nbytes, site_hash, site_label)`` header
-    per rank inside :func:`reduce_bytes_to_all` and verifies all ranks arrived
-    from the same call site (``GATE host-gather-site-mismatch``) with identical
-    ``(dtype_hash, nbytes)`` (``GATE host-gather-mismatch``) before
-    concatenation, while attaching the caller ``file:line`` to every 60 s
-    control-plane heartbeat.
+    per rank and verifies all ranks arrived from the same call site
+    (``GATE host-gather-site-mismatch``) with identical ``(dtype_hash, nbytes)``
+    (``GATE host-gather-mismatch``) before concatenation, while attaching the
+    caller ``file:line`` to every 60 s control-plane heartbeat.
     """
     import numpy as np
     from ffi.common.broadcast import reduce_bytes_to_all
@@ -1422,24 +1509,48 @@ def _host_gather(arr, tiled, *, site: str | None = None):
             payloads.append(rec[_HOST_GATHER_HEADER_BYTES:])
         return np.concatenate(payloads) if payloads else np.empty((0,), dtype=np.uint8)
 
-    try:
-        raw = reduce_bytes_to_all(
-            framed,
-            key=key,
-            reduce=_reduce_checked,
-            max_bytes=_host_gather_limit(world) + _HOST_GATHER_HEADER_BYTES * max(1, world),
-            what_detail=site_tag,
-            allow_variable_sizes=True,
-        )
-    except RuntimeError as exc:
-        msg = str(exc)
-        if (
-            "ranks published sizes" in msg
-            and "GATE host-gather-mismatch" not in msg
-            and "GATE host-gather-site-mismatch" not in msg
-        ):
-            raise RuntimeError(f"GATE host-gather-mismatch: {msg}") from exc
-        raise
+    mpi_comm = (
+        _host_mpi_comm(world, process_rank())
+        if world >= _HOST_GATHER_MPI_MIN_WORLD else None
+    )
+    if mpi_comm is not None:
+        rec_u8 = np.ascontiguousarray(framed, dtype=np.uint8)
+        if hasattr(mpi_comm, "Allreduce") and hasattr(mpi_comm, "Allgather"):
+            from mpi4py import MPI as _MPI
+            loc_len = np.array([rec_u8.nbytes, -rec_u8.nbytes], dtype=np.int64)
+            glob_len = np.empty(2, dtype=np.int64)
+            mpi_comm.Allreduce(loc_len, glob_len, op=_MPI.MAX)
+            max_len, min_len = int(glob_len[0]), int(-glob_len[1])
+            if max_len == min_len:
+                recv_buf = np.empty((world, max_len), dtype=np.uint8)
+                mpi_comm.Allgather([rec_u8, _MPI.BYTE], [recv_buf, _MPI.BYTE])
+                records = [recv_buf[i] for i in range(world)]
+            else:
+                gathered = mpi_comm.allgather(rec_u8.tobytes())
+                records = [np.frombuffer(b, dtype=np.uint8) for b in gathered]
+        else:
+            gathered = mpi_comm.allgather(rec_u8.tobytes())
+            records = [np.frombuffer(b, dtype=np.uint8) for b in gathered]
+        raw = _reduce_checked(records)
+    else:
+        try:
+            raw = reduce_bytes_to_all(
+                framed,
+                key=key,
+                reduce=_reduce_checked,
+                max_bytes=_host_gather_limit(world) + _HOST_GATHER_HEADER_BYTES * max(1, world),
+                what_detail=site_tag,
+                allow_variable_sizes=True,
+            )
+        except RuntimeError as exc:
+            msg = str(exc)
+            if (
+                "ranks published sizes" in msg
+                and "GATE host-gather-mismatch" not in msg
+                and "GATE host-gather-site-mismatch" not in msg
+            ):
+                raise RuntimeError(f"GATE host-gather-mismatch: {msg}") from exc
+            raise
     expected_total = world * nbytes
     if int(raw.nbytes) != expected_total:
         raise RuntimeError(
@@ -2049,26 +2160,32 @@ def warm_mesh_cliques(mesh, *, print_fn=print) -> float:
     return dt
 
 
-# Fixed-size host control receipts, never tensor payloads. Only rank zero
-# collects P records; every rank receives one bounded result.
+# Compact host control receipts, never tensor payloads. Healthy receipts are
+# 1 byte (b"1"); error receipts carry bounded compact JSON (<= 4096 B).
+_IO_OK_RECEIPT = b"1"
+
+
 def _io_error_receipt(error):
     import json
     import numpy as np
 
-    receipt = (error is not None, process_rank(),
-               type(error).__name__[:80] if error is not None else '',
-               str(error)[:240] if error is not None else '')
-    data = json.dumps(receipt, ensure_ascii=True).encode('ascii')
-    result = np.zeros(4096, dtype=np.uint8)
-    result[:len(data)] = np.frombuffer(data, dtype=np.uint8)
-    return result
+    if error is None:
+        return np.frombuffer(_IO_OK_RECEIPT, dtype=np.uint8).copy()
+    receipt = (True, process_rank(),
+               type(error).__name__[:80],
+               str(error)[:240])
+    data = json.dumps(receipt, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return np.frombuffer(data[:4096], dtype=np.uint8).copy()
 
 
 def _raise_io_receipts(receipts, *, path, stage):
     import json
 
     for data in receipts:
-        failed, rank, kind, message = json.loads(bytes(data).rstrip(b'\0'))
+        raw = bytes(data).rstrip(b"\0")
+        if not raw or raw == _IO_OK_RECEIPT:
+            continue
+        failed, rank, kind, message = json.loads(raw)
         if failed:
             raise RuntimeError(
                 f"GATE io_global_commit: path={path}; stage={stage}; "
@@ -2094,12 +2211,12 @@ def _io_control_key(path, stage):
     return f"lorrax/io-control/v1/{digest}/{occurrence}"
 
 
-def _reduce_io_control(data, *, path, stage, reduce):
+def _reduce_io_control(data, *, path, stage, reduce, allow_variable_sizes: bool = False):
     from ffi.common.broadcast import reduce_bytes_to_all
 
     return reduce_bytes_to_all(
         data, key=_io_control_key(path, stage), reduce=reduce,
-        max_bytes=4096)
+        max_bytes=4096, allow_variable_sizes=allow_variable_sizes)
 
 
 def _first_io_error(receipts):
@@ -2107,8 +2224,10 @@ def _first_io_error(receipts):
     import json
 
     for receipt in receipts:
-        failed, _rank, _kind, _message = json.loads(
-            bytes(receipt).rstrip(b'\0'))
+        raw = bytes(receipt).rstrip(b"\0")
+        if not raw or raw == _IO_OK_RECEIPT:
+            continue
+        failed, _rank, _kind, _message = json.loads(raw)
         if failed:
             return receipt
     return receipts[0]
@@ -2126,12 +2245,27 @@ def agree_io_error(error, *, path, stage):
     stage : str
         Replicated action name. The lowest failing rank supplies the error.
     """
+    # Fast path at world > 1: when host MPI is already initialized, run a 1-int
+    # MPI_Allreduce(LAND) over the HSN (< 20 us at P=4096, zero KV traffic!).
+    # Only if at least one rank failed do all ranks fall through together to
+    # exchange the error receipt payload over the host control store.
+    world = int(process_count())
+    if world > 1:
+        mpi_comm = _host_mpi_comm(world, process_rank())
+        if mpi_comm is not None:
+            import numpy as np
+            from mpi4py import MPI as _MPI
+            local_ok = np.array([1 if error is None else 0], dtype=np.int32)
+            all_ok = np.empty(1, dtype=np.int32)
+            mpi_comm.Allreduce(local_ok, all_ok, op=_MPI.LAND)
+            if int(all_ok[0]) != 0:
+                return
     # Error agreement must still work when a device collective is failed or
-    # busy.  Route this bounded receipt through the distributed host control
-    # store rather than compiling/launching a GPU process_allgather.
+    # busy.  Route this compact receipt (1 B healthy / bounded JSON on error)
+    # through the distributed host control store rather than GPU collectives.
     receipt = _reduce_io_control(
         _io_error_receipt(error), path=path, stage=stage,
-        reduce=_first_io_error)
+        reduce=_first_io_error, allow_variable_sizes=True)
     _raise_io_receipts([receipt], path=path, stage=stage)
 
 

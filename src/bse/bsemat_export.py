@@ -1180,8 +1180,26 @@ def head_split_keys(keys, z_keys, V_flat=None, W_flat=None, *, zeta_path, zeta_l
     conjugate = _j(mesh_xy, (("x", "y"),), jnp.conj)
     herm_2d = partial(_j(mesh_xy, ("x", "y"), _herm_2d_op, ("mesh_xy",)), mesh_xy=mesh_xy)
 
-    plan = dla.plan("eigh", mesh_xy, backend="distributed" if jax.process_count() > 1 else "native",
-                    n=n_rmu_pad, budget_bytes=shared_device_room("bsemat head eigh"))
+    _head_room = shared_device_room("bsemat head eigh")
+    _head_room_int = int(_head_room) if isinstance(_head_room, (int, np.integer)) else 0
+    _head_dec = dla.decide_route(
+        "eigh",
+        nb=1,
+        n=n_rmu_pad,
+        dtype=np.complex128,
+        mesh=mesh_xy,
+        room=(_head_room_int if _head_room_int > 0 else None),
+        whole_mesh_available=(jax.process_count() > 1),
+        stage="bsemat_export.head_eigh",
+        record=True,
+    )
+    _head_backend = (
+        "native"
+        if jax.process_count() <= 1
+        else ("auto" if _head_dec.local_batch else "distributed")
+    )
+    plan = dla.plan("eigh", mesh_xy, backend=_head_backend,
+                    n=n_rmu_pad, budget_bytes=_head_room)
 
     abar, s_par, rank_par, par_fig = {}, {}, {}, {}
     t_eigh = 0.0

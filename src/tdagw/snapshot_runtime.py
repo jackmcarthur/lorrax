@@ -25,6 +25,56 @@ from tdagw.dynsig import (collision_basis_state, collision_snapshot_state,
 from tdagw.self_energy import held_term, with_held_term
 
 
+@jax.jit
+def _real_diag_jit(r):
+    """Real diagonal of a batched matrix array along its last two axes."""
+    return jnp.real(jnp.diagonal(r, axis1=-2, axis2=-1))
+
+
+@functools.lru_cache(maxsize=64)
+def _slice_pad_psi_mu_kernel(nb: int, pad_mu: int, out_sharding):
+    """Cached band-slice + centroid-pad kernel for ``prepare_projected_source``."""
+    n_b, p_mu = int(nb), int(pad_mu)
+
+    @functools.partial(jax.jit, out_shardings=out_sharding)
+    def _fn(p):
+        return jnp.pad(p[:, :n_b], ((0, 0), (0, 0), (0, 0), (0, p_mu)))
+
+    return _fn
+
+
+@functools.lru_cache(maxsize=64)
+def _pad_v_q_kernel(pad_mu: int, out_sharding=None):
+    """Cached symmetric ``(mu, nu)`` zero-padding kernel for ``V_q``."""
+    p_mu = int(pad_mu)
+    if out_sharding is None:
+        @jax.jit
+        def _fn(v):
+            return jnp.pad(v, ((0, 0), (0, p_mu), (0, p_mu)))
+
+        return _fn
+
+    @functools.partial(jax.jit, out_shardings=out_sharding)
+    def _fn_sh(v):
+        return jnp.pad(v, ((0, 0), (0, p_mu), (0, p_mu)))
+
+    return _fn_sh
+
+
+@functools.lru_cache(maxsize=32)
+def _w_R_sharded_kernel(mesh, kgrid: tuple[int, ...], backend: str):
+    """Cached ``_w_R`` transform keyed by ``(mesh, kgrid, kconv_backend)``."""
+    from tdagw.dynsig import make_dynsig_kernels, _w_R, WR_SPEC
+
+    kern = make_dynsig_kernels(mesh, kgrid)
+
+    @functools.partial(jax.jit, out_shardings=NamedSharding(mesh, WR_SPEC))
+    def _fn(v):
+        return _w_R(v, kern)
+
+    return _fn
+
+
 def prepare_projected_source(source, mesh, *, rank=8):
     """Prepare distributed Coulomb factors and a streaming q vertex factory.
 
@@ -89,10 +139,8 @@ def prepare_projected_source(source, mesh, *, rank=8):
     v_sh = NamedSharding(mesh, P(None, "x", "y"))
     factor_sh = NamedSharding(mesh, P(axes, None))
     rep = NamedSharding(mesh, P())
-    psi = jax.jit(lambda p: jnp.pad(p[:, :nb],
-        ((0, 0), (0, 0), (0, 0), (0, nmu_pad - nmu))), out_shardings=psi_sh)(faces)
-    V = jax.jit(lambda v: jnp.pad(v,
-        ((0, 0), (0, nmu_pad - nmu), (0, nmu_pad - nmu))), out_shardings=v_sh)(V)
+    psi = _slice_pad_psi_mu_kernel(nb, nmu_pad - nmu, psi_sh)(faces)
+    V = _pad_v_q_kernel(nmu_pad - nmu, v_sh)(V)
     rng = np.random.default_rng(1729)
     # One real sketch for every q preserves conjugate q/-q pairing.  Use
     # the principal inverse square root below rather than eigenvector
@@ -267,7 +315,6 @@ def bare_hf_coherent_model(model, prepared, rho_eq, baseline, *, bare_head_ha=0.
     array models whose bare-HF contract is owned by their caller.
     """
     from tdagw.self_energy import SelfEnergyModel, _isdf_apply
-    from tdagw.dynsig import make_dynsig_kernels, _w_R, WR_SPEC
     if explicit_hf_model is not None:
         bare = explicit_hf_model
     else:
@@ -286,11 +333,13 @@ def bare_hf_coherent_model(model, prepared, rho_eq, baseline, *, bare_head_ha=0.
         V = prepared["V_q"]
         if extent > V.shape[-1]:
             extra = extent - int(V.shape[-1])
-            V = jax.jit(lambda v: jnp.pad(v, ((0, 0), (0, extra), (0, extra))))(V)
+            V = _pad_v_q_kernel(extra)(V)
         V = V[:, :extent, :extent]
-        kern = make_dynsig_kernels(prepared["mesh"], prepared["kgrid"])
-        bare_R = jax.jit(lambda v: _w_R(v, kern),
-            out_shardings=NamedSharding(prepared["mesh"], WR_SPEC))(V)
+        from ffi.fft import kconv_backend
+        kgrid_t = tuple(int(n) for n in prepared["kgrid"])
+        bare_R = _w_R_sharded_kernel(
+            prepared["mesh"], kgrid_t, kconv_backend(prepared["mesh"])
+        )(V)
         bare_operands = list(operands)
         bare_operands[3] = bare_R
         bare_static = (*static[:7], True, True, None)
@@ -641,7 +690,7 @@ def snapshot_collision(source, ops, *, mesh, k_frac, b_lo, ntr, model,
     held0 = None if hermitian == "none" else put(np.zeros((ntr, nk, na, na), complex))
     rho0 = put(np.broadcast_to(rho_eq_h, (ntr, nk, na, na)))
     slow_apply = model.apply if hermitian == "none" else with_held_term(model, None).apply
-    occupations_dev = jax.jit(lambda r: jnp.real(jnp.diagonal(r, axis1=-2, axis2=-1)))(ops.rho_eq)
+    occupations_dev = _real_diag_jit(ops.rho_eq)
     step = slow_basis_step(slow_apply, ops.rho_eq, ops.e_qp, occupations_dev)
 
     def bases_at(rho, params, t):
@@ -686,7 +735,7 @@ def snapshot_collision(source, ops, *, mesh, k_frac, b_lo, ntr, model,
     jax.block_until_ready(initial["diss"])
     fs = 1000.0 / 24.188843265857
     policy = options.get("policy") or C.RefreshPolicy()
-    pops = jax.jit(lambda r: jnp.diagonal(r, axis1=-2, axis2=-1).real)
+    pops = _real_diag_jit
 
     def diagnostics(out):
         outgoing, incoming = np.asarray(out["out"]) * fs, np.asarray(out["inn"]) * fs

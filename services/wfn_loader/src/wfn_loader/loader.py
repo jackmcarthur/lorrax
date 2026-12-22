@@ -1101,12 +1101,69 @@ class WfnLoader:
             mesh=self._mesh,
         )
 
+    _GVEC_MPI_BCAST_MIN_WORLD = 16
+    _GVEC_MPI_BCAST_CHUNK_BYTES = 128 << 20
+
     def _broadcast_gvecs_all_rank0(self) -> np.ndarray:
-        """Broadcast ``wfns/gvecs`` from rank 0 in bounded <= 64 MiB chunks."""
+        """Broadcast ``wfns/gvecs`` from rank 0 via host MPI HSN (at P>=16) or bounded <= 64 MiB KV chunks."""
+        from common.collectives import _host_mpi_comm, agree_io_error
         from file_io.commit_state import open_h5_settled, rank0_read_payload
 
         shape = self._gvecs_shape
         dtype = self._gvecs_dtype
+        world = int(jax.process_count())
+        rank = int(jax.process_index())
+        mpi_comm = _host_mpi_comm(world) if world >= self._GVEC_MPI_BCAST_MIN_WORLD else None
+        if mpi_comm is not None:
+            from mpi4py import MPI as _MPI
+
+            if shape is None or dtype is None:
+                meta = None
+                read_err: BaseException | None = None
+                if rank == 0:
+                    try:
+                        with open_h5_settled(self._path, "r") as handle:
+                            ds = handle["wfns/gvecs"]
+                            meta = (tuple(int(s) for s in ds.shape), np.dtype(ds.dtype).str)
+                    except BaseException as exc:  # noqa: BLE001
+                        read_err = exc
+                agree_io_error(read_err, path=self._path, stage="wfn_loader.gvecs/shape")
+                meta = mpi_comm.bcast(meta, root=0)
+                shape, dtype = tuple(int(s) for s in meta[0]), np.dtype(meta[1])
+                self._gvecs_shape, self._gvecs_dtype = shape, dtype
+            total_rows = int(shape[0]) if shape else 0
+            row_bytes = max(
+                1,
+                int(np.dtype(dtype).itemsize) * int(np.prod(shape[1:]) if len(shape) > 1 else 1),
+            )
+            # Chunk <= 128 MiB for MPI int32 count safety (well under 2 GiB).
+            chunk_rows = max(1, self._GVEC_MPI_BCAST_CHUNK_BYTES // row_bytes)
+            out = np.empty(shape, dtype=dtype)
+            h5_handle = None
+            open_err: BaseException | None = None
+            if rank == 0 and total_rows > 0:
+                try:
+                    h5_handle = open_h5_settled(self._path, "r")
+                except BaseException as exc:  # noqa: BLE001
+                    open_err = exc
+            try:
+                agree_io_error(open_err, path=self._path, stage="wfn_loader.gvecs/open")
+                for r0 in range(0, total_rows, chunk_rows):
+                    r1 = min(r0 + chunk_rows, total_rows)
+                    chunk_err: BaseException | None = None
+                    if rank == 0:
+                        try:
+                            out[r0:r1] = np.asarray(h5_handle["wfns/gvecs"][r0:r1], dtype=dtype)
+                        except BaseException as exc:  # noqa: BLE001
+                            chunk_err = exc
+                    agree_io_error(chunk_err, path=self._path, stage=f"wfn_loader.gvecs/{r0}:{r1}")
+                    view = out[r0:r1].view(np.uint8).reshape(-1)
+                    mpi_comm.Bcast([view, _MPI.BYTE], root=0)
+            finally:
+                if h5_handle is not None:
+                    h5_handle.close()
+            return out
+
         if shape is None or dtype is None:
             def _read_meta():
                 with open_h5_settled(self._path, "r") as handle:
@@ -2618,6 +2675,14 @@ class WfnLoader:
                 self._slab_io = SlabIO(self._path, mode="r", mesh=self._mesh)
         return self._slab_io
 
+    def _skip_contig_for_shared_scale(self, world: int) -> bool:
+        """True at world >= 256 on shared filesystems (Lustre/GPFS/NFS) to route to collective PHDF5."""
+        if int(world) < 256:
+            return False
+        from file_io._rank_local_scratch import _SHARED_FS_TYPES, fstype_of_path
+        fs = (fstype_of_path(self._path) or "").lower()
+        return fs in _SHARED_FS_TYPES
+
     def _ensure_contig_handle(self):
         """Lazily probe & open a rank-local :class:`SlabContigHandle` for ``wfns/coeffs``.
 
@@ -2625,6 +2690,9 @@ class WfnLoader:
         probe + rank-local POSIX ``os.O_RDONLY`` fd) so contiguous native-endian
         ``WFN.h5`` files completely bypass PHDF5 ``read_ffi.cc``'s ``700 MiB``
         pinned-buffer thrash and single-threaded 4D ``H5S_SELECT_OR`` reads.
+        Skipped at ``world >= 256`` on shared parallel filesystems (Lustre/GPFS/NFS)
+        so large-scale runs route through collective PHDF5 / ROMIO two-phase
+        aggregation instead of opening 256-4,096 independent POSIX read streams.
         Returns ``None`` on chunked, compressed, filtered, non-native, or short
         datasets so callers fall back transparently to PHDF5 / eager.
         """
@@ -2632,6 +2700,9 @@ class WfnLoader:
             return self._contig_handle
         self._contig_probed = True
         if self._closed or self._mesh is None:
+            return None
+        world = int(self._mesh.shape["x"]) * int(self._mesh.shape["y"])
+        if self._skip_contig_for_shared_scale(world):
             return None
         ngktot = (
             int(self._kpt_starts[-1]) + int(self.ngk[-1])
@@ -2890,36 +2961,37 @@ class WfnLoader:
                 f"_phdf5_build: b_lo={b_lo_logical} >= mnband={mnband_file}; "
                 "entire band window past file extent")
 
-        if nb == nb_out or not unfold:
-            psi_contig = self._contig_build(
-                b_lo=b_lo_logical,
-                b_hi=b_hi_logical,
-                k_idxs=k_idxs,
-                unfold=unfold,
-                nb_padded=nb_out,
-                out_sharding=out_sharding,
-            )
-            if psi_contig is not None:
-                return psi_contig
-        else:
-            full_band_sharding = NamedSharding(
-                self._mesh, P(None, ("x", "y"), None, None))
-            psi_contig = self._contig_build(
-                b_lo=b_lo_logical,
-                b_hi=b_hi_logical,
-                k_idxs=k_idxs,
-                unfold=unfold,
-                nb_padded=nb,
-                out_sharding=full_band_sharding,
-            )
-            if psi_contig is not None:
-                psi_out = _phdf5_reshard_and_slice_kernel(
-                    self._mesh, out_sharding.spec, nb_out)(psi_contig)
-                if (psi_out is not psi_contig
-                        and hasattr(psi_contig, "delete")
-                        and not psi_contig.is_deleted()):
-                    psi_contig.delete()
-                return psi_out
+        if not self._skip_contig_for_shared_scale(world):
+            if nb == nb_out or not unfold:
+                psi_contig = self._contig_build(
+                    b_lo=b_lo_logical,
+                    b_hi=b_hi_logical,
+                    k_idxs=k_idxs,
+                    unfold=unfold,
+                    nb_padded=nb_out,
+                    out_sharding=out_sharding,
+                )
+                if psi_contig is not None:
+                    return psi_contig
+            else:
+                full_band_sharding = NamedSharding(
+                    self._mesh, P(None, ("x", "y"), None, None))
+                psi_contig = self._contig_build(
+                    b_lo=b_lo_logical,
+                    b_hi=b_hi_logical,
+                    k_idxs=k_idxs,
+                    unfold=unfold,
+                    nb_padded=nb,
+                    out_sharding=full_band_sharding,
+                )
+                if psi_contig is not None:
+                    psi_out = _phdf5_reshard_and_slice_kernel(
+                        self._mesh, out_sharding.spec, nb_out)(psi_contig)
+                    if (psi_out is not psi_contig
+                            and hasattr(psi_contig, "delete")
+                            and not psi_contig.is_deleted()):
+                        psi_contig.delete()
+                    return psi_out
 
         self._ensure_phdf5_static()
 

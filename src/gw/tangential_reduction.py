@@ -98,6 +98,12 @@ def _reinterleave_axis(a, sizes, p: int, axis: int):
     return jnp.concatenate(parts, axis=ax + 1).reshape(*pre, sum(int(s) for s in sizes), *post)
 
 
+def _local_batch_underfilled(nb: int, ranks: int) -> bool:
+    """True when padding ``nb`` pencils to ``ranks`` devices causes catastrophic blowup."""
+    ranks_i = int(ranks)
+    return ranks_i >= 64 and int(nb) < max(1, ranks_i // 4)
+
+
 def _pad_batch_clone(a, nb: int, pad: int):
     """Pad axis 0 by repeating the last real row so padded slots hold valid pencils."""
     if pad == 0:
@@ -198,6 +204,11 @@ def _reduce_even_local_batch(pencil, active_columns, *, mesh, gates, keep_budget
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     ranks = px * py
     nb = int(g.shape[0])
+    if _local_batch_underfilled(nb, ranks):
+        raise ValueError(
+            f"_reduce_even_local_batch: refusing underfilled batch_reshard padding "
+            f"(nb={nb} < {max(1, ranks // 4)} on P={ranks}); use 2D distributed reduction"
+        )
     pad = (-nb) % ranks
 
     g_p = _pad_batch_clone(g, nb, pad)
@@ -305,6 +316,11 @@ def _reduce_ordered_local_batch(pencil, active_columns, *, mesh, gates, keep_bud
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     ranks = px * py
     nb = int(g.shape[0])
+    if _local_batch_underfilled(nb, ranks):
+        raise ValueError(
+            f"_reduce_ordered_local_batch: refusing underfilled batch_reshard padding "
+            f"(nb={nb} < {max(1, ranks // 4)} on P={ranks}); use 2D distributed reduction"
+        )
     side = int(g.shape[-1])
     finite = int(points.shape[-1])
     half = finite // 2
@@ -1105,7 +1121,14 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
                 share = -(-nb // ranks)
                 item = int(g.dtype.itemsize)
                 ws = share * (10 * side * side + 4 * n_out * side) * item + (32 << 20)
-                admitted, reason = plan.admits_local_batch(ws, nb=nb, n=side, dtype=g.dtype)
+                if _local_batch_underfilled(nb, ranks):
+                    admitted = False
+                    reason = (
+                        f"batch_reshard underfilled at P={ranks}: "
+                        f"nb={nb} < {max(1, ranks // 4)}"
+                    )
+                else:
+                    admitted, reason = plan.admits_local_batch(ws, nb=nb, n=side, dtype=g.dtype)
                 Plan.record_routing_decision(
                     stage="spole.gram_reduction",
                     op="even_ritz",
@@ -1546,7 +1569,14 @@ def reduce_ordered_tangential_pencil(pencil, active_columns, *, eigh, matmul, ga
                     share = -(-nb // ranks)
                     item = int(g.dtype.itemsize)
                     ws = share * (16 * side * side + 6 * n_out * side) * item + (32 << 20)
-                    admitted, reason = plan.admits_local_batch(ws, nb=nb, n=side, dtype=g.dtype)
+                    if _local_batch_underfilled(nb, ranks):
+                        admitted = False
+                        reason = (
+                            f"batch_reshard underfilled at P={ranks}: "
+                            f"nb={nb} < {max(1, ranks // 4)}"
+                        )
+                    else:
+                        admitted, reason = plan.admits_local_batch(ws, nb=nb, n=side, dtype=g.dtype)
                     Plan.record_routing_decision(
                         stage="spole.gram_reduction",
                         op="ordered_ritz",

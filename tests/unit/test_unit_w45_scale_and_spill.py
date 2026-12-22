@@ -77,25 +77,28 @@ def test_w45_shared_io_pool_fixed4_and_nvme_stripe_pool(tmp_path, monkeypatch):
         io_pool = rls._get_shared_io_pool()
         assert io_pool._max_workers == 4
 
-        # Lustre remains strictly capped (256 // 1024 -> 1), while NVMe allows 32 // 8 == 4.
+        # Lustre remains strictly capped (256 // 1024 -> 1); NVMe caps to 12 // local_ranks (1 at rpn=8).
         assert rls.capped_stripe_workers(4) == 1
         assert rls.capped_stripe_workers(4, path=str(lustre_dir), mounts=mounts) == 1
-        assert rls.capped_stripe_workers(4, path=str(nvme_dir), mounts=mounts) == 4
+        assert rls.capped_stripe_workers(4, path=str(nvme_dir), mounts=mounts) == 1
         assert rls._get_shared_stripe_pool()._max_workers == 1
 
-        # RankLocalScratchFile on NVMe selects separate 4-worker _SHARED_NVME_STRIPE_POOL.
+        # On a 4-GPU node (rpn=4), NVMe allows 12 // 4 == 3 workers/rank and selects _SHARED_NVME_STRIPE_POOL (capped <= 2).
+        mp.setattr(rls, "_local_ranks_per_node", lambda: 4)
+        assert rls.capped_stripe_workers(4, path=str(nvme_dir), mounts=mounts) == 3
+
         base_refs = int(rls._STRIPE_POOL_REFS)
         sc_nvme = rls.RankLocalScratchFile(
             scratch_dir=str(nvme_dir), tag="w45_nvme", total_bytes=1 << 20,
             stripe_workers=4, mounts=mounts, collective_close=False, agree=False,
         )
         try:
-            assert sc_nvme._stripe_workers == 4
+            assert sc_nvme._stripe_workers == 3
             pool_nvme = sc_nvme.stripe_pool(op_bytes=0)
             assert pool_nvme is not None
             assert pool_nvme is rls._SHARED_NVME_STRIPE_POOL
             assert pool_nvme is not rls._SHARED_STRIPE_POOL
-            assert pool_nvme._max_workers == 4
+            assert pool_nvme._max_workers == 2
             assert int(rls._STRIPE_POOL_REFS) == base_refs + 1
         finally:
             sc_nvme.close(agree=False)

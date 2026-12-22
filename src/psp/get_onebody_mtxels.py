@@ -968,7 +968,6 @@ def _reduce_hall_from_wedge_gamma(
     from common.mtxel_sweep import _uniform_gauge_sweep_fingerprint
     from gw.qsgw_head import (
         _static_gauge_hall_transaction_from_artifact,
-        raw_hall_pseudovector_sharded,
         static_gauge_hall_transaction,
     )
     from common.mtxel_sweep import UniformGaugeCurrentMatrixElements
@@ -1004,16 +1003,13 @@ def _reduce_hall_from_wedge_gamma(
     )
     energies_w = energies_file[wedge_labels]
     occupations_w = occupations_file[wedge_labels]
-    n_wedge = int(wedge_labels.size)
-    hall_ibz = np.empty((n_wedge, 3), dtype=np.float64)
-    for i in range(n_wedge):
-        hall_i = raw_hall_pseudovector_sharded(
-            gamma_w[i:i + 1], energies_w[i:i + 1], occupations_w[i:i + 1],
-            mesh=mesh, nb_logical=nb,
-            cell_volume=float(wfn.cell_volume), nk_tot=1,
-            nspin=int(wfn.nspin), nspinor_wfn=int(wfn.nspinor),
-        )
-        hall_ibz[i] = np.asarray(jax.device_get(hall_i), dtype=np.float64)
+    from psp.get_dipole_mtxels import _raw_hall_pseudovector_per_k_sharded
+    hall_ibz = _raw_hall_pseudovector_per_k_sharded(
+        gamma_w, energies_w, occupations_w,
+        mesh=mesh, nb_logical=nb,
+        cell_volume=float(wfn.cell_volume),
+        nspin=int(wfn.nspin), nspinor_wfn=int(wfn.nspinor),
+    )
     hall_by_k = unfold_vector(
         sym, hall_ibz, wedge="ibz_star", axial=True, time_odd=True, component_axis=-1,
     )
