@@ -24,7 +24,7 @@ def _timed(fn, *args, reps=10):
     return (time.perf_counter() - t0) / reps * 1e3
 
 
-def _case(rng, kg, ns, g, c, p, dev, *, equal_windows: bool = False):
+def _case(rng, kg, ns, g, c, p, dev, *, equal_windows: bool = False, close_conj: bool = False):
     import jax
     import numpy as np
     nk = int(np.prod(kg))
@@ -33,8 +33,20 @@ def _case(rng, kg, ns, g, c, p, dev, *, equal_windows: bool = False):
     D = jax.device_put(rnd(nk, g, ns, c_in, ns, p), dev)
     F = jax.device_put(np.exp(2j * np.pi * rng.random((nk, g, p))), dev)
     q = np.asarray([1, 1j, -1, -1j])
-    tabs = dict(perm_l=rng.permutation(ns), phase_l=q[rng.integers(0, 4, ns)],
-                perm_r=rng.permutation(ns), phase_r=q[rng.integers(0, 4, ns)])
+    while True:
+        pl, pr = rng.permutation(ns), rng.permutation(ns)
+        phl, phr = q[rng.integers(0, 4, ns)], q[rng.integers(0, 4, ns)]
+        if equal_windows and close_conj:
+            # Skip anti-real vertices where Re(Z) == 0 identically (0/0 relative error).
+            nonzero = any(
+                pl[pl[a]] != a or pr[pr[b]] != b
+                or (phl[a] * phr[b] + np.conj(phl[pl[a]] * phr[pr[b]])) != 0
+                for a in range(ns) for b in range(ns)
+            )
+            if not nonzero:
+                continue
+        break
+    tabs = dict(perm_l=pl, phase_l=phl, perm_r=pr, phase_r=phr)
     return D, F, tabs
 
 
@@ -67,7 +79,7 @@ def gate_cases(mesh):
         if F_.rocm_plane_target(mesh, kg, ns, close_conj=cc, equal_windows=True) is None:
             out[f"{tag} ROUTE"] = float("inf")
             continue
-        D, Fp, tabs = _case(rng, kg, ns, g, c, p, dev, equal_windows=True)
+        D, Fp, tabs = _case(rng, kg, ns, g, c, p, dev, equal_windows=True, close_conj=cc)
         f_k = F_.make_fused_conv_kplane(mesh, kg, ns, close_conj=cc, equal_windows=True, **tabs)
         with F_.xla_reference():
             f_x = F_.make_fused_conv_kplane(mesh, kg, ns, close_conj=cc, equal_windows=True, **tabs)
