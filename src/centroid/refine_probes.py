@@ -893,14 +893,14 @@ def _window_slice_update_sharded(c_loc, c_v_loc, q_idx, k_idx, q0, nq_loc, start
         n_pt = -(-n_p_i // p_step)
 
         def _p_tile(ti, acc):
-            p0 = jnp.minimum(ti * p_step, n_p_i - p_step)
+            p0 = jnp.minimum(ti * jnp.int32(p_step), jnp.int32(n_p_i - p_step))
             tile_loc = jnp.swapaxes(lax.dynamic_slice_in_dim(c_v_loc, p0, p_step, axis=0), 0, 1)
             tile_full = jnp.swapaxes(lax.all_gather(tile_loc, axes, axis=0, tiled=True), 0, 1)
             cur = lax.dynamic_slice(acc, (qi, p0, k_idx, start, z0), (1, p_step, 1, w, nr_i))
             upd = jnp.where(is_owner & valid[None, None, None, :, None], jnp.take(tile_full, src_idx, axis=1)[None, :, None, :, :], cur)
             return lax.dynamic_update_slice(acc, upd, (qi, p0, k_idx, start, z0))
 
-        return lax.fori_loop(0, n_pt, _p_tile, c_loc)
+        return lax.fori_loop(jnp.int32(0), jnp.int32(n_pt), _p_tile, c_loc)
 
     r_step = max(1, min(nr_i, int(_SHARDED_UPDATE_GATHER_BYTES // max(1, lb_tot_i * 16))))
     n_rt = -(-nr_i // r_step)
@@ -909,16 +909,16 @@ def _window_slice_update_sharded(c_loc, c_v_loc, q_idx, k_idx, q0, nq_loc, start
         p_sl = lax.dynamic_slice_in_dim(c_v_loc, pi, 1, axis=0)
 
         def _r_tile(ri, acc_r):
-            r0 = jnp.minimum(ri * r_step, nr_i - r_step)
+            r0 = jnp.minimum(ri * jnp.int32(r_step), jnp.int32(nr_i - r_step))
             tile_loc = jnp.swapaxes(lax.dynamic_slice_in_dim(p_sl, r0, r_step, axis=2), 0, 1)
             tile_full = jnp.swapaxes(lax.all_gather(tile_loc, axes, axis=0, tiled=True), 0, 1)
             cur = lax.dynamic_slice(acc_r, (qi, pi, k_idx, start, r0), (1, 1, 1, w, r_step))
             upd = jnp.where(is_owner & valid[None, None, None, :, None], jnp.take(tile_full, src_idx, axis=1)[None, :, None, :, :], cur)
             return lax.dynamic_update_slice(acc_r, upd, (qi, pi, k_idx, start, r0))
 
-        return lax.fori_loop(0, n_rt, _r_tile, acc_p)
+        return lax.fori_loop(jnp.int32(0), jnp.int32(n_rt), _r_tile, acc_p)
 
-    return lax.fori_loop(0, n_p_i, _pr_tile, c_loc)
+    return lax.fori_loop(jnp.int32(0), jnp.int32(n_p_i), _pr_tile, c_loc)
 
 def _update_c_q_mesh(mesh, *, sharded_lb: bool = False):
     """Lockstep donated ``shard_map`` slice update into ``c_pad (nq_pad, n_p, n_k, nl, nr)`` sharded ``P(axes)``."""

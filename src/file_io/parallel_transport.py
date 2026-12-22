@@ -61,15 +61,38 @@ COLLAPSED_POSITION_DATASET = "collapsed_position_reduced"
 ENERGIES_DATASET = "dft_energies_ry_full"
 OCCUPATIONS_DATASET = "dft_occupations_full"
 
+def _invert_reciprocal_basis(bvec_cart) -> np.ndarray:
+    """Validate and invert LORRAX's row-vector reciprocal basis ``B`` on host.
+
+    Matches :func:`gw.qsgw_head.reduced_covector_to_cartesian` exactly
+    (``D_cart[i] = sum_j (B^-1)[i, j] D_kappa[j]``), keeping ``np.linalg.inv``
+    and the singularity refusal outside JAX JIT traces.
+    """
+    B = np.asarray(bvec_cart, dtype=np.float64)
+    if B.shape != (3, 3) or abs(float(np.linalg.det(B))) < 1.0e-14:
+        raise ValueError(
+            f"bvec_cart must be a nonsingular (3,3) matrix, got {B.shape}."
+        )
+    return np.ascontiguousarray(np.linalg.inv(B), dtype=np.float64)
+
+
 @lru_cache(maxsize=8)
 def _to_cart_hermitian_fn(mesh):
-    """Cached JIT converting reduced Berry connection to Hermitian Cartesian coordinates."""
-    from gw.qsgw_head import reduced_covector_to_cartesian
+    """Cached JIT converting reduced Berry connection to Hermitian Cartesian coordinates.
+
+    Expects ``recip_inv`` to be pre-inverted ``(3, 3)`` ``float64`` ``inv(B)`` from
+    :func:`_invert_reciprocal_basis`.
+    """
     block_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
 
     @partial(jax.jit, out_shardings=block_sharding)
-    def _to_cart(A, reciprocal):
-        out = reduced_covector_to_cartesian(A, reciprocal)
+    def _to_cart(A, recip_inv):
+        if A.ndim < 1 or int(A.shape[0]) != 3:
+            raise ValueError(
+                "reduced covector must have a leading Cartesian-component "
+                f"axis of extent 3, got {A.shape}."
+            )
+        out = jnp.einsum("ij,j...->i...", recip_inv, A, optimize=True)
         out = jax.lax.with_sharding_constraint(out, block_sharding)
         return 0.5 * (out + _sharded_dagger(out, mesh))
 
@@ -81,7 +104,7 @@ def _link_connection_scan_fn(
     mesh,
     nb: int,
     orders_key: tuple[int, ...],
-    axis_rules: tuple[str, ...],
+    axis_rules: tuple[int, ...],
     has_position: bool,
 ):
     """Cached ``@cuda_lhs_jit`` link-connection kernel using ``lax.scan`` over directions.
@@ -162,7 +185,7 @@ def _covariant_velocity_cart_scan_fn(
     mesh,
     nb: int,
     orders_key: tuple[int, ...],
-    axis_rules: tuple[str, ...],
+    axis_rules: tuple[int, ...],
     has_position: bool,
 ):
     """Cached ``@cuda_lhs_jit`` covariant diagonal-velocity kernel using ``lax.scan`` over directions.
@@ -172,7 +195,6 @@ def _covariant_velocity_cart_scan_fn(
     on ``na_onebody`` and ``na_sc`` while preserving exact mathematical parity.
     """
     from distrib_la import cuda_lhs_jit
-    from gw.qsgw_head import reduced_covector_to_cartesian
 
     band_matmul, band_matmul_adj = _pt_face_matmuls(mesh, nb)
     dag_fn = partial(_sharded_dagger, mesh=mesh)
@@ -220,7 +242,7 @@ def _covariant_velocity_cart_scan_fn(
             return band_matmul_adj(scaled, transport)
         return band_matmul(scaled, dag_fn(transport))
 
-    def _run(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, reciprocal, pos=None):
+    def _run(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, recip_inv, pos=None):
         energies_rep = jax.lax.with_sharding_constraint(
             e_k.astype(links.real.dtype), rep)
         acc = jnp.zeros((3,) + links.shape[1:], dtype=links.dtype)
@@ -269,17 +291,18 @@ def _covariant_velocity_cart_scan_fn(
             else:
                 rows.append(acc[a])
         red = jnp.stack(rows, axis=0)
-        return reduced_covector_to_cartesian(red, reciprocal)
+        out = jnp.einsum("ij,j...->i...", recip_inv, red, optimize=True)
+        return jax.lax.with_sharding_constraint(out, block_sharding)
 
     if has_position:
         @cuda_lhs_jit(mesh, out_shardings=block_sharding)
-        def _exec(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, reciprocal, pos):
-            return _run(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, reciprocal, pos)
+        def _exec(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, recip_inv, pos):
+            return _run(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, recip_inv, pos)
         return _exec
 
     @cuda_lhs_jit(mesh, out_shardings=block_sharding)
-    def _exec(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, reciprocal):
-        return _run(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, reciprocal, None)
+    def _exec(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, recip_inv):
+        return _run(e_k, links, plus_t, minus_t, kp2_t, km2_t, coeff_t, recip_inv, None)
     return _exec
 
 
@@ -2216,7 +2239,7 @@ def _write_connection_stage(
         conn_fn = _link_connection_scan_fn(
             mesh, int(nb_storage),
             tuple(int(o) for o in stencil.orders),
-            tuple(str(r) for r in stencil.axis_rules),
+            tuple(int(r) for r in stencil.axis_rules),
             position is not None,
         )
         if position is not None:
@@ -2238,11 +2261,11 @@ def _write_connection_stage(
                 "gw.qsgw_head.reduced_covector_to_cartesian; merge the QSGW "
                 "head service lane") from exc
 
-        recip_d = device_put_process_local(
-            np.ascontiguousarray(reciprocal, dtype=np.float64),
+        recip_inv_d = device_put_process_local(
+            _invert_reciprocal_basis(reciprocal),
             NamedSharding(mesh, P()),
         )
-        connection_cart = _to_cart_hermitian_fn(mesh)(connection_reduced, recip_d)
+        connection_cart = _to_cart_hermitian_fn(mesh)(connection_reduced, recip_inv_d)
         cart_scale = float(jax.device_get(jnp.max(jnp.abs(connection_cart))))
         if not np.isfinite(cart_scale) or cart_scale == 0.0:
             raise ValueError(
@@ -2739,25 +2762,25 @@ def complete_velocity_validation(
     plus_t_d, minus_t_d, kp2_t_d, km2_t_d, coeff_t_d = _prepare_stencil_scan_tables(
         plus, stencil, mesh,
     )
-    recip_d = device_put_process_local(
-        np.ascontiguousarray(reciprocal, dtype=np.float64),
+    recip_inv_d = device_put_process_local(
+        _invert_reciprocal_basis(reciprocal),
         NamedSharding(mesh, P()),
     )
     cov_vel_fn = _covariant_velocity_cart_scan_fn(
         mesh, int(nb),
         tuple(int(o) for o in stencil.orders),
-        tuple(str(r) for r in stencil.axis_rules),
+        tuple(int(r) for r in stencil.axis_rules),
         collapsed_position is not None,
     )
     e_cast = energies.astype(links.real.dtype)
     if collapsed_position is not None:
         reconstructed = cov_vel_fn(
             e_cast, links, plus_t_d, minus_t_d, kp2_t_d, km2_t_d,
-            coeff_t_d, recip_d, collapsed_position)
+            coeff_t_d, recip_inv_d, collapsed_position)
     else:
         reconstructed = cov_vel_fn(
             e_cast, links, plus_t_d, minus_t_d, kp2_t_d, km2_t_d,
-            coeff_t_d, recip_d)
+            coeff_t_d, recip_inv_d)
     outer_reconstructed = reconstructed
     judged = int(nb if head_nbands is None else head_nbands)
     if not 0 < judged <= nb:

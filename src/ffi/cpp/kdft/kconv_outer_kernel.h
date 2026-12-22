@@ -368,12 +368,15 @@ __device__ __forceinline__ int bank_idx(int j, int kb) {
 __device__ __forceinline__ void load_t(lrx_c2* bank, const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R,
                                        const OuterGeo& g, int a, int b, int x0, int y0, int xlim, int ylim) {
     const long long rk = g.nb * g.my;                              // R stride between K rows
+    // Guard against non-template C++17 `if constexpr` eager evaluation of `64 / (TR / 4)` when TR < 4 (e.g. 1x1 on 12^3).
+    constexpr int kRawLpw = TR / 4;
+    constexpr int kSafeLpw = (kRawLpw > 0) ? kRawLpw : 1;
     if constexpr (XB >= 2 && YB >= 2 && (XB % 2 == 0) && (YB % 2 == 0) &&
-                  ((TR / 4) <= 64) && (64 % (TR / 4) == 0)) {
-        constexpr int LPW = TR / 4;
+                  kRawLpw >= 1 && kRawLpw <= 64 && (64 % kSafeLpw == 0)) {
+        constexpr int LPW = kSafeLpw;
         constexpr int KPW = 64 / LPW;
-        constexpr int XH = XB / 2;
-        constexpr int YH = YB / 2;
+        constexpr int XH = (XB / 2) > 0 ? (XB / 2) : 1;
+        constexpr int YH = (YB / 2) > 0 ? (YB / 2) : 1;
         const int wave = static_cast<int>(threadIdx.x >> 6);
         const int lane = static_cast<int>(threadIdx.x & 63);
         const int sub = lane / LPW;

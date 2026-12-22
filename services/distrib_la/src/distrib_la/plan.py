@@ -2164,7 +2164,14 @@ class Plan:
             bound = _resolve.one_device_max_n(op, platform, self.budget_bytes, ranks=ranks, nb=nb) or n
             return od.held_per_rank(nb, n, ranks, _resolve.one_device_round_n(
                 op, platform, bound)) * analytic_op_bytes("eigh", n, dtype)
-        route = self._whole_mesh_eigh_route(nb, n, dtype)
+        static_route = self.batched_route
+        if static_route == ROUTE_BATCH_RESHARD and batch_reshard_underfilled(nb, ranks):
+            static_route = ROUTE_BACKEND_BATCHED
+        route = (
+            self._whole_mesh_eigh_route(nb, n, dtype, _static=static_route)
+            if static_route != self.batched_route
+            else self._whole_mesh_eigh_route(nb, n, dtype)
+        )
         return self._mesh_bytes_for_route(op, nb, n, dtype, route)
 
     @property
@@ -2770,8 +2777,12 @@ class Plan:
         if self.op == "eigh" and _route is None and in_checked_retry():
             _rounds = None       # an outer first-route choice never changes its checked backup
         route = self.route_for(A.shape, A.dtype, traced) if _route is None else _route
-        if _route is None and route == ROUTE_BACKEND_BATCHED and A.ndim == 3:
-            route = self._whole_mesh_eigh_route(int(A.shape[0]), int(A.shape[-1]), A.dtype)
+        if _route is None and self.op == "eigh" and route == ROUTE_BACKEND_BATCHED and A.ndim == 3:
+            route = (
+                self._whole_mesh_eigh_route(int(A.shape[0]), int(A.shape[-1]), A.dtype, _static=route)
+                if route != self.batched_route
+                else self._whole_mesh_eigh_route(int(A.shape[0]), int(A.shape[-1]), A.dtype)
+            )
         if route not in BATCHED_ROUTES:
             raise ValueError(
                 f"unknown batched route {route!r} "

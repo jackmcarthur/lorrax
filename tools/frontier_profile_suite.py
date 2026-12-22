@@ -1420,9 +1420,28 @@ def bench_kconv_outer(mesh, platform: str, *, warmup: int, reps: int, rounds: in
             ja_n = jax.jit(lambda l, r, v, pc: a_nat(l, r, v, p_nat(pc), conj_r=True))
             ja_x = jax.jit(lambda l, r, v, pc: a_xla(l, r, v, p_xla(pc), conj_r=True))
             for nc in nc_list:
+                desc_a = f"{desc_u} nc={nc}"
+                use_mfma = (nc >= 8) or (platform != "ROCM")
+                key_suffix = "" if nc == 8 else f"_nc{nc}"
+                lbl_suffix = f"nc={nc} MFMA" if use_mfma else f"nc={nc}"
+                route_dec = (
+                    f"kdft_outer_dec/{'mfma' if nc >= 8 else 'valu'}"
+                    if platform == "ROCM"
+                    else "mathdx_outer_dec"
+                )
+                refusal = F.klead_outer_decode_refusal(mesh, kg, nc)
+                if refusal is not None:
+                    records.append(BenchRecord(
+                        key=f"kconv_outer/{tag}_outer_dec{key_suffix}",
+                        family="kconv_outer",
+                        label=f"BSE kconv_outer_dec ({tag} {lbl_suffix})",
+                        shape_desc=desc_a,
+                        route=route_dec,
+                        status=f"SKIP ({refusal[:72]})",
+                    ))
+                    continue
                 Pc = jax.device_put(rnd(nk, nc, na, mx), dev)
                 try:
-                    desc_a = f"{desc_u} nc={nc}"
                     gb_a = (L.size + R.size + V.size + Pc.size + nk * nc * nb * my) * 16.0 / 1e9
                     flops_dec = (
                         8.0 * outer_elems * (k_dim + nc)
@@ -1433,16 +1452,8 @@ def bench_kconv_outer(mesh, platform: str, *, warmup: int, reps: int, rounds: in
                     err_a = _rel_err(ja_n(L, R, V, Pc), ja_x(L, R, V, Pc))
                     bwa = gb_a / (ta_n / 1e3)
                     tfa = (flops_dec / 1e12) / (ta_n / 1e3)
-                    use_mfma = (nc >= 8) or (platform != "ROCM")
                     denom_tf = peak_mfma if use_mfma else peak_vec
                     peak_kind = "FP64-MFMA" if use_mfma else "FP64-VALU"
-                    key_suffix = "" if nc == 8 else f"_nc{nc}"
-                    lbl_suffix = f"nc={nc} MFMA" if use_mfma else f"nc={nc}"
-                    route_dec = (
-                        f"kdft_outer_dec/{'mfma' if nc >= 8 else 'valu'}"
-                        if platform == "ROCM"
-                        else "mathdx_outer_dec"
-                    )
                     records.append(BenchRecord(
                         key=f"kconv_outer/{tag}_outer_dec{key_suffix}",
                         family="kconv_outer",
@@ -1465,13 +1476,23 @@ def bench_kconv_outer(mesh, platform: str, *, warmup: int, reps: int, rounds: in
                             "arith_intensity_flop_per_b": flops_dec / (gb_a * 1e9),
                         },
                     ))
+                except Exception as exc:  # noqa: BLE001
+                    records.append(BenchRecord(
+                        key=f"kconv_outer/{tag}_outer_dec{key_suffix}",
+                        family="kconv_outer",
+                        label=f"BSE kconv_outer_dec ({tag} {lbl_suffix})",
+                        shape_desc=desc_a,
+                        route=route_dec,
+                        status=f"ERROR: {type(exc).__name__}: {str(exc)[:80]}",
+                    ))
                 finally:
                     del Pc
         except Exception as exc:  # noqa: BLE001
             records.append(BenchRecord(
                 key=f"kconv_outer/{tag}_outer", family="kconv_outer",
                 label=f"BSE kconv_outer ({tag})", shape_desc=desc_u,
-                route="kdft_outer", status=f"ERROR: {type(exc).__name__}: {str(exc)[:80]}",
+                route="kdft_outer" if platform == "ROCM" else "mathdx_outer",
+                status=f"ERROR: {type(exc).__name__}: {str(exc)[:80]}",
             ))
         finally:
             del L, R, V

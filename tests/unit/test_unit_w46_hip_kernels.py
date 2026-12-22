@@ -117,7 +117,9 @@ def test_w46_kconv_outer_load_t_zero_shfl_and_fused_x() -> None:
     assert m is not None, "load_t function not found"
     load_t_body = m.group(0)
     assert "__shfl" not in load_t_body, "load_t still uses __shfl instead of 2x2 register blocking"
-    assert "constexpr int LPW = TR / 4;" in load_t_body
+    assert "constexpr int kRawLpw = TR / 4;" in load_t_body
+    assert "constexpr int kSafeLpw = (kRawLpw > 0) ? kRawLpw : 1;" in load_t_body
+    assert "constexpr int KPW = 64 / LPW;" in load_t_body
     assert "re11 = fma(" in load_t_body
 
     # Extract conv_pair body and verify fused X-inv + MidV + X-fwd in registers

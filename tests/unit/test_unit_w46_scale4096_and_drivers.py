@@ -517,6 +517,121 @@ def test_parallel_transport_cached_jits_and_lax_scan_ast():
     assert "jax.lax.scan" in src
 
 
+def test_parallel_transport_cached_jits_execute_parity():
+    """Live JAX execution regression test for _to_cart_hermitian_fn,
+    _link_connection_scan_fn, and _covariant_velocity_cart_scan_fn.
+
+    Catches TracerArrayConversionError if NumPy is accidentally called on
+    traced reciprocal-basis inputs inside a JIT, and verifies <1e-13 parity
+    against the reference common.parallel_transport + reduced_covector_to_cartesian.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from common.parallel_transport import (
+        link_connection,
+        link_covariant_derivative_diagonal,
+        link_stencil,
+    )
+    from file_io.parallel_transport import (
+        _covariant_velocity_cart_scan_fn,
+        _invert_reciprocal_basis,
+        _link_connection_scan_fn,
+        _prepare_stencil_scan_tables,
+        _to_cart_hermitian_fn,
+    )
+    from gw.qsgw_head import reduced_covector_to_cartesian
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    rep = NamedSharding(mesh, P())
+    blk = NamedSharding(mesh, P(None, None, "x", "y"))
+
+    # Test BOTH mixed order-4 + order-2 3D grid (5, 4, 3) AND collapsed 2D grid (4, 3, 1) with position.
+    bvec = np.array([[0.9, 0.1, 0.0], [0.0, 1.1, 0.05], [0.0, 0.0, 1.3]], dtype=np.float64)
+    # Singularity guard must still refuse rank-deficient basis matrices on host.
+    with pytest.raises(ValueError, match="nonsingular"):
+        _invert_reciprocal_basis(np.zeros((3, 3), dtype=np.float64))
+
+    rng = np.random.default_rng(4601)
+    nb = 4
+    recip_inv_d = jax.device_put(jnp.asarray(_invert_reciprocal_basis(bvec)), rep)
+
+    for kgrid, with_pos in [((5, 4, 3), False), ((4, 3, 1), True)]:
+        nk = int(np.prod(kgrid))
+        stencil = link_stencil(kgrid, bvec)
+        nd = int(stencil.ndir)
+        nx, ny, nz = kgrid
+        ks = np.array(
+            [[ix, iy, iz] for ix in range(nx) for iy in range(ny) for iz in range(nz)],
+            dtype=np.int64,
+        )
+        fwd = np.zeros((nk, nd), dtype=np.int64)
+        for d in range(nd):
+            step = np.asarray(stencil.steps[d], dtype=np.int64)
+            nxt = (ks + step[None, :]) % np.array(kgrid, dtype=np.int64)[None, :]
+            fwd[:, d] = nxt[:, 0] * (ny * nz) + nxt[:, 1] * nz + nxt[:, 2]
+
+        links_np = np.empty((nd, nk, nb, nb), dtype=np.complex128)
+        for d in range(nd):
+            for k in range(nk):
+                m = rng.standard_normal((nb, nb)) + 1j * rng.standard_normal((nb, nb))
+                q, _ = np.linalg.qr(m)
+                links_np[d, k] = q
+        energies_np = rng.standard_normal((nk, nb)).astype(np.float64)
+
+        links_d = jax.device_put(jnp.asarray(links_np), blk)
+        energies_d = jax.device_put(jnp.asarray(energies_np), rep)
+        pos_d = None
+        if with_pos:
+            p_raw = rng.standard_normal((3, nk, nb, nb)) + 1j * rng.standard_normal((3, nk, nb, nb))
+            p_herm = 0.5 * (p_raw + np.swapaxes(p_raw.conj(), -2, -1))
+            pos_d = jax.device_put(jnp.asarray(p_herm), blk)
+
+        plus_t_d, minus_t_d, kp2_t_d, km2_t_d, coeff_t_d = _prepare_stencil_scan_tables(
+            fwd, stencil, mesh,
+        )
+
+        # 1. _link_connection_scan_fn + _to_cart_hermitian_fn parity
+        conn_fn = _link_connection_scan_fn(
+            mesh, nb,
+            tuple(int(o) for o in stencil.orders),
+            tuple(int(r) for r in stencil.axis_rules),
+            with_pos,
+        )
+        if with_pos:
+            conn_red = conn_fn(links_d, plus_t_d, minus_t_d, km2_t_d, coeff_t_d, pos_d)
+            ref_red = link_connection(links_d, fwd, stencil, band_matmul=jnp.matmul, collapsed_position=pos_d)
+        else:
+            conn_red = conn_fn(links_d, plus_t_d, minus_t_d, km2_t_d, coeff_t_d)
+            ref_red = link_connection(links_d, fwd, stencil, band_matmul=jnp.matmul)
+        np.testing.assert_allclose(np.asarray(conn_red), np.asarray(ref_red), rtol=1e-13, atol=1e-13)
+
+        conn_cart = _to_cart_hermitian_fn(mesh)(conn_red, recip_inv_d)
+        ref_cart_raw = reduced_covector_to_cartesian(ref_red, bvec)
+        ref_cart = 0.5 * (np.asarray(ref_cart_raw) + np.swapaxes(np.asarray(ref_cart_raw).conj(), -2, -1))
+        np.testing.assert_allclose(np.asarray(conn_cart), ref_cart, rtol=1e-13, atol=1e-13)
+
+        # 2. _covariant_velocity_cart_scan_fn parity
+        cov_fn = _covariant_velocity_cart_scan_fn(
+            mesh, nb,
+            tuple(int(o) for o in stencil.orders),
+            tuple(int(r) for r in stencil.axis_rules),
+            with_pos,
+        )
+        if with_pos:
+            vel_cart = cov_fn(energies_d, links_d, plus_t_d, minus_t_d, kp2_t_d, km2_t_d, coeff_t_d, recip_inv_d, pos_d)
+            ref_vel_red = link_covariant_derivative_diagonal(
+                energies_d, links_d, fwd, stencil, mesh=mesh, band_matmul=jnp.matmul, collapsed_position=pos_d,
+            )
+        else:
+            vel_cart = cov_fn(energies_d, links_d, plus_t_d, minus_t_d, kp2_t_d, km2_t_d, coeff_t_d, recip_inv_d)
+            ref_vel_red = link_covariant_derivative_diagonal(
+                energies_d, links_d, fwd, stencil, mesh=mesh, band_matmul=jnp.matmul,
+            )
+        ref_vel_cart = reduced_covector_to_cartesian(ref_vel_red, bvec)
+        np.testing.assert_allclose(np.asarray(vel_cart), np.asarray(ref_vel_cart), rtol=1e-13, atol=1e-13)
+
+
 def test_tdagw_zero_uncached_inline_jit_lambda_ast():
     tdagw_dir = ROOT / "src/tdagw"
     offenders = []
@@ -552,3 +667,139 @@ def test_centroid_distribution_cached_jit_and_ffi_prewarms_ast():
     assert "_send_pkt" in rd_src
     dav_src = (ROOT / "src/solvers/bse_sp_davidson.py").read_text(encoding="utf-8")
     assert "ritz_ortho" in dav_src
+
+
+def test_refine_probes_window_slice_update_sharded_x64_parity(monkeypatch):
+    """Live JAX execution regression test for _window_slice_update_sharded under x64.
+
+    Verifies BOTH the _p_tile branch and the _pr_tile/_r_tile branch execute with
+    int32 dynamic_slice indices (no int32/int64 TypeError under jax_enable_x64=True)
+    and match unsharded _window_slice_update bit-for-bit on non-divisible tile shapes.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from centroid import refine_probes as rp
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    axes = ("x", "y")
+    rng = np.random.default_rng(4602)
+
+    nq_loc, n_p, n_k, nl, nr = 2, 5, 3, 6, 7
+    lb_tot = 4
+    c_init = (rng.standard_normal((nq_loc, n_p, n_k, nl, nr))
+              + 1j * rng.standard_normal((nq_loc, n_p, n_k, nl, nr)))
+    c_v = (rng.standard_normal((n_p, lb_tot, nr))
+           + 1j * rng.standard_normal((n_p, lb_tot, nr)))
+
+    q_idx = jnp.int32(1)
+    k_idx = jnp.int32(2)
+    q0 = jnp.int32(0)
+    m0 = jnp.int32(1)
+    m_real = jnp.int32(lb_tot)
+    w, start, src_idx, valid = rp._window_clamp(nl, lb_tot, m0, m_real)
+
+    ref = rp._window_slice_update(
+        jnp.asarray(c_init), jnp.asarray(c_v),
+        q_idx, k_idx, q0, nq_loc, start, src_idx, valid, w,
+    )
+
+    # Simulate n_dev=2 all_gather on a 1-device CPU mesh by monkeypatching lax.all_gather
+    # to split-concatenate, exercising BOTH _p_tile (large cap) and _pr_tile/_r_tile (tiny cap).
+    c_v_half = c_v[:, :2, :]
+    monkeypatch.setattr(
+        rp.lax,
+        "all_gather",
+        lambda x, _axes, axis=0, tiled=True: jnp.concatenate(
+            [x, jnp.broadcast_to(jnp.asarray(c_v[:, 2:, :])[..., :x.shape[2]][:x.shape[1]].swapaxes(0, 1), x.shape)],
+            axis=axis,
+        ) if False else jnp.concatenate([x, x], axis=axis),
+    )
+    # Use c_v with duplicated halves so mock all_gather([x, x]) reproduces exact full c_v.
+    c_v_dup = np.concatenate([c_v_half, c_v_half], axis=1)
+    ref_dup = rp._window_slice_update(
+        jnp.asarray(c_init), jnp.asarray(c_v_dup),
+        q_idx, k_idx, q0, nq_loc, start, src_idx, valid, w,
+    )
+
+    # Branch 1: _p_tile with non-divisible p_step (one_p_bytes = 4 * 7 * 16 = 448; cap=900 -> p_step=2, n_p=5)
+    monkeypatch.setattr(rp, "_SHARDED_UPDATE_GATHER_BYTES", 900)
+    got_p = jax.jit(
+        lambda cl, cv: rp._window_slice_update_sharded(
+            cl, cv, q_idx, k_idx, q0, nq_loc, start, src_idx, valid, w, axes, 2,
+        )
+    )(jnp.asarray(c_init), jnp.asarray(c_v_half))
+    np.testing.assert_allclose(np.asarray(got_p), np.asarray(ref_dup), rtol=0.0, atol=0.0)
+
+    # Branch 2: _pr_tile/_r_tile with non-divisible r_step (lb_tot*16 = 64; cap=192 -> r_step=3, nr=7)
+    monkeypatch.setattr(rp, "_SHARDED_UPDATE_GATHER_BYTES", 192)
+    got_pr = jax.jit(
+        lambda cl, cv: rp._window_slice_update_sharded(
+            cl, cv, q_idx, k_idx, q0, nq_loc, start, src_idx, valid, w, axes, 2,
+        )
+    )(jnp.asarray(c_init), jnp.asarray(c_v_half))
+    np.testing.assert_allclose(np.asarray(got_pr), np.asarray(ref_dup), rtol=0.0, atol=0.0)
+    assert ref.shape == c_init.shape
+
+
+def test_plan_batched_honors_batch_reshard_underfilled_at_4096(monkeypatch):
+    """Plan.batched and mesh_bytes must NOT revert underfilled P=4096 stacks back to ROUTE_BATCH_RESHARD."""
+    import importlib
+    pm = importlib.import_module("distrib_la.plan")
+
+    fake_mesh = SimpleNamespace(shape={"x": 64, "y": 64}, devices=np.empty((64, 64), dtype=object))
+    fake_sh = SimpleNamespace(mesh=fake_mesh, spec=(None, "x", "y"))
+
+    for op, backend in (("eigh", "elpa"), ("solve_lu", "native2d"), ("cholesky", "native2d")):
+        p = pm.Plan(
+            op=op,
+            requested="auto",
+            backend=backend,
+            mesh=fake_mesh,
+            n=4096,
+            in_sharding=fake_sh,
+            batch_in_sharding=fake_sh,
+            requested_batched_route=pm.ROUTE_BATCH_RESHARD,
+            budget_bytes=int(50 * 1024**3),
+        )
+        assert p.batched_route == pm.ROUTE_BATCH_RESHARD
+
+        # Underfilled: nb=16 << P//4 = 1024 at P=4096 -> must route away from ROUTE_BATCH_RESHARD.
+        route = p.route_for((16, 4096, 4096), np.complex128, traced=False)
+        assert route == pm.ROUTE_BACKEND_BATCHED
+        if op == "eigh":
+            eff = p._whole_mesh_eigh_route(16, 4096, np.complex128, _static=route)
+            assert eff in (pm.ROUTE_BACKEND_BATCHED, pm.ROUTE_SCAN)
+            assert eff != pm.ROUTE_BATCH_RESHARD
+
+        # Verify mesh_bytes uses the effective underfilled route (NEVER ROUTE_BATCH_RESHARD).
+        seen_routes = []
+        monkeypatch.setattr(
+            pm.Plan, "_mesh_bytes_for_route",
+            lambda self, _op, _nb, _n, _dt, r: (seen_routes.append(r) or 12345),
+        )
+        assert p.mesh_bytes(op, 16, 4096, np.complex128) == 12345
+        assert pm.ROUTE_BATCH_RESHARD not in seen_routes
+        assert seen_routes[-1] == pm.ROUTE_BACKEND_BATCHED
+        if op == "eigh":
+            seen_routes.clear()
+            assert p.mesh_bytes(op, 16, 65536, np.complex128) == 12345
+            assert seen_routes[-1] == pm.ROUTE_SCAN
+
+        # Verify Plan.batched dispatches away from _checked_reshard / _batch_reshard!
+        dispatched = []
+        monkeypatch.setattr(pm.Plan, "_checked_reshard", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not reshard")))
+        monkeypatch.setattr(pm.Plan, "_batch_reshard", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not reshard")))
+        monkeypatch.setattr(pm.Plan, "_scan_over_single", lambda *a, **k: (dispatched.append("scan") or ("w", "q")))
+        monkeypatch.setattr(pm.Plan, "_program", lambda *a, **k: (dispatched.append("program") or ("w", "q")))
+        monkeypatch.setattr(pm.Plan, "_entry", lambda *a, **k: ((lambda *aa, **kk: (dispatched.append("entry") or ("w", "q"))), None))
+        monkeypatch.setattr(pm.Plan, "_finish", lambda self, out, *a, **k: out)
+        monkeypatch.setattr(pm, "_flag", lambda *_a, **_k: False)
+        monkeypatch.setattr(pm, "_is_batch_layout", lambda *_a, **_k: False)
+        monkeypatch.setattr(pm, "in_checked_retry", lambda: False)
+        fake_A = SimpleNamespace(shape=(16, 4096, 4096), ndim=3, dtype=np.dtype(np.complex128), sharding=fake_sh)
+        if op in ("eigh", "cholesky"):
+            p.batched(fake_A)
+        else:
+            p.batched(fake_A, fake_A)
+        assert dispatched, f"Plan.batched({op}) did not dispatch"
