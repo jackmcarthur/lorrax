@@ -616,6 +616,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
             lb: int, nlb: int, hoist_w: bool, hoist_ul: bool, dev_cr: bool, dev_cl: bool,
             hoist_ul_blk: bool = False, supports=None, vertices: tuple[int, ...] = (0,)):
     """Jitted ``shard_map`` computing ``c_pad (nq_pad, n_p, nk, L, B)`` sharded ``by_q`` via ``lax.all_to_all``."""
+    import lxkit
     verts = tuple(int(v) for v in vertices)
     n_v, nq_tot, (n_k, _, ns, ng) = len(verts), len(verts) * int(nq), shapes
     (l0, l1), (r0, r1) = left, right
@@ -712,7 +713,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
             return jnp.transpose(my_q[kq_loc[0]], (1, 0, 2, 3))[None]
         if nq_pad > nq_tot:
             out_loc = jnp.pad(out_loc, ((0, 0), (0, nq_pad - nq_tot), (0, 0), (0, 0), (0, 0)))
-        by_q_loc = lax.all_to_all(out_loc, axes, split_axis=1, concat_axis=0, tiled=True) if n_dev > 1 else out_loc
+        by_q_loc = lxkit.all_to_all(out_loc, axes, split_axis=1, concat_axis=0, tiled=True) if n_dev > 1 else out_loc
         return jax.vmap(lambda q_i, kq_q: jnp.transpose(by_q_loc[kq_q, q_i], (1, 0, 2, 3)))(jnp.arange(kq_loc.shape[0], dtype=jnp.int32), kq_loc)
 
     sh, rep = PartitionSpec(axes), PartitionSpec()
@@ -763,6 +764,7 @@ def _plan_sharded_probe_batches(nl: int, nr: int, n_p: int, n_s: int, m_r: int, 
 def _sharded_probe_kernels(mesh, grid, supports, ns: int, ng: int, ng_pad: int, lb_loc: int, pb: int, nbt: int,
                            n_p: int, nr: int, xi_stage_p: int | None = None, vertices: tuple[int, ...] = (0,)):
     """Compiled constant-shape lockstep ``shard_map`` kernels for G-sharded :func:`project_probes_sharded`."""
+    import lxkit
     verts, xi_p = tuple(int(v) for v in vertices), int(pb) if xi_stage_p is None else int(xi_stage_p)
     w_sups, l_sups, r_sups = supports
     sup_key = tuple(tuple(a.tobytes() for a in s) for s in (w_sups, l_sups, r_sups))
@@ -792,7 +794,7 @@ def _sharded_probe_kernels(mesh, grid, supports, ns: int, ng: int, ng_pad: int, 
                 t_g = jnp.take(plan_r(w_b[:, None, None] * u_l[None]).reshape(pb * lb_loc, ns, mr_out), ir_j, axis=2, mode="clip").reshape(pb, lb_loc, ns, ng)
                 if ng_pad > ng:
                     t_g = jnp.pad(t_g, ((0, 0), (0, 0), (0, 0), (0, ng_pad - ng)))
-                t_g_sh = lax.all_to_all(t_g, axes, split_axis=3, concat_axis=1, tiled=True) if n_dev > 1 else t_g
+                t_g_sh = lxkit.all_to_all(t_g, axes, split_axis=3, concat_axis=1, tiled=True) if n_dev > 1 else t_g
                 t_flat = t_g_sh.reshape(pb * lb_tot, ns * ng_loc)
                 if n_rblk == 1:
                     c_part = m_r * lax.dot_general(t_flat, crc_mat, (((1,), (1,)), ((), ()))).reshape(pb, lb_tot, nr_tot)
@@ -820,6 +822,7 @@ def _trs_mask_g(arr, g_idx, g_valid, ns_i: int, conj_b: bool, *, conj_data: bool
     return jnp.where(g_valid[None, None, :], val, jnp.zeros_like(val))
 
 def _crc_scatter_g_mesh(mesh, ns: int, ng: int, ng_pad: int, is_conj: bool):
+    import lxkit
     ns_i, ng_i, ngp_i, conj_b = int(ns), int(ng), int(ng_pad), bool(is_conj)
     def _build():
         axes, n_dev = tuple(mesh.axis_names), int(mesh.devices.size)
@@ -827,7 +830,7 @@ def _crc_scatter_g_mesh(mesh, ns: int, ng: int, ng_pad: int, is_conj: bool):
         def _scatter(crc_loc, buf_loc, all_j_idx, all_valid, g_idx, g_valid):
             val = _trs_mask_g(buf_loc[0], g_idx, g_valid, ns_i, conj_b, conj_data=False)
             val_pad = jnp.pad(val, ((0, 0), (0, 0), (0, ngp_i - ng_i))) if ngp_i > ng_i else val
-            g_part = lax.all_to_all(val_pad, axes, split_axis=2, concat_axis=0, tiled=True) if n_dev > 1 else val_pad
+            g_part = lxkit.all_to_all(val_pad, axes, split_axis=2, concat_axis=0, tiled=True) if n_dev > 1 else val_pad
             return crc_loc.at[all_j_idx].add(jnp.where(all_valid[:, None, None], g_part, jnp.zeros_like(g_part)))
         return _jitted_smap(mesh, _scatter, (g_sp, dev_sp, rep_sp, rep_sp, rep_sp, rep_sp), g_sp, donate=(0,))
     return _sharded_cached(("crc_scatter_g", mesh, ns_i, ng_i, ngp_i, conj_b), _build)

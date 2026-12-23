@@ -90,6 +90,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from ffi import _services      # noqa: F401  (path bootstrap; see candidates)
 
 _services.ensure_on_path()
+import lxkit
 
 import distrib_la                                               # noqa: E402
 from lxkit import ordered_psum                                  # noqa: E402
@@ -553,7 +554,7 @@ def _sketch_star_kernel(mesh: Mesh, nb_r: int, ns: int, m_pad: int, n_rows_pad: 
                     if need_a2a:
                         z_pad = (jnp.pad(z_pv, ((0, pair_pad - n_pair), (0, 0)))
                                  if pair_pad > n_pair else z_pv)
-                        z_slab = lax.all_to_all(
+                        z_slab = lxkit.all_to_all(
                             z_pad, CAND, split_axis=0, concat_axis=1, tiled=True)
                     else:
                         z_slab = z_pv
@@ -571,7 +572,7 @@ def _sketch_star_kernel(mesh: Mesh, nb_r: int, ns: int, m_pad: int, n_rows_pad: 
                             s_trs[m_i], jnp.conj(img_slab), img_slab)
                         img_slab = s_sw[m_i] * img_slab
                         if need_a2a:
-                            img = lax.all_to_all(
+                            img = lxkit.all_to_all(
                                 img_slab, CAND, split_axis=1, concat_axis=0,
                                 tiled=True)[:n_pair]
                         else:
@@ -623,7 +624,7 @@ def _sketch_star_kernel(mesh: Mesh, nb_r: int, ns: int, m_pad: int, n_rows_pad: 
                 jnp.pad(u_p, ((0, width_pad - int(width)), (0, 0)))
                 if width_pad > int(width) else u_p
             )
-            u_slab = lax.all_to_all(
+            u_slab = lxkit.all_to_all(
                 u_in, CAND, split_axis=0, concat_axis=1, tiled=True)
             my_rows = (start + lax.axis_index(CAND) * jnp.int32(width_loc)
                        + jnp.arange(width_loc, dtype=jnp.int32))
@@ -644,7 +645,7 @@ def _sketch_star_kernel(mesh: Mesh, nb_r: int, ns: int, m_pad: int, n_rows_pad: 
         acc_slab = lax.fori_loop(
             jnp.int32(0), s_len, one_member, jnp.zeros_like(u_slab))
         if need_a2a:
-            out = lax.all_to_all(
+            out = lxkit.all_to_all(
                 acc_slab, CAND, split_axis=1, concat_axis=0, tiled=True)
             return out[:int(width)] if width_pad > int(width) else out
         return acc_slab

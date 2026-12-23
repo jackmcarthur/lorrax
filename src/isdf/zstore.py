@@ -1587,6 +1587,7 @@ def _concat_q_mush(mesh, Q):
 
 def _rows_to_q_local(mesh, P_, n_batch, c, mu_pad, q_axis):
     """Rank-local rows ``(Q, P·n_batch·c, g)`` (μ in rank-major order) → q-local."""
+    import lxkit
     key = ('rows_to_q_local', _mesh_id(mesh), P_, n_batch, c, mu_pad, q_axis)
     fn = _kernel_cache.get(key)
     if fn is None:
@@ -1594,7 +1595,7 @@ def _rows_to_q_local(mesh, P_, n_batch, c, mu_pad, q_axis):
                  out_specs=P(_XY, None, None), check_vma=False)
         def _f(x):                                        # (Q, n_batch·c, g)
             x = pad_to_axis(x, q_axis, axis=0)
-            x = jax.lax.all_to_all(x, _XY, split_axis=0, concat_axis=1,
+            x = lxkit.all_to_all(x, _XY, split_axis=0, concat_axis=1,
                                    tiled=True)            # (Q_pad/P, P·n_b·c, g)
             return _reorder_rank_major(x, P_, n_batch, c, mu_pad, axis=1)
         fn = jax.jit(_f)
@@ -1605,6 +1606,7 @@ def _rows_to_q_local(mesh, P_, n_batch, c, mu_pad, q_axis):
 def _rows_to_face_slots(mesh, Q, slots, g_tile):
     """μ-sharded ``(Q, slots, g_tile)`` at ``P(None, _XY, None)`` → ``P(None, 'x', 'y')``
     in ONE ``'y'`` all-to-all (strictly ``O(1/P)`` per rank for every ``Q`` including ``Q = 1``)."""
+    import lxkit
     key = ('rows_to_face_slots', _mesh_id(mesh), int(Q), int(slots), int(g_tile))
     fn = _kernel_cache.get(key)
     if fn is None:
@@ -1615,7 +1617,7 @@ def _rows_to_face_slots(mesh, Q, slots, g_tile):
         def _f(x):
             if py == 1:
                 return x
-            return jax.lax.all_to_all(x, 'y', split_axis=2, concat_axis=1, tiled=True)
+            return lxkit.all_to_all(x, 'y', split_axis=2, concat_axis=1, tiled=True)
         fn = jax.jit(_f)
         _kernel_cache[key] = fn
     return fn
@@ -1630,6 +1632,7 @@ def _face_slots_to_packed(mesh, Q, slots, mu_pad, g_tile, *, x_local: bool = Fal
     zero ``'x'`` all-to-alls.  Otherwise falls back to the general ``O(1/P)``
     two-``'x'``-all-to-all permute.
     """
+    import lxkit
     x_local = bool(x_local)
     key = ('face_slots_to_packed', _mesh_id(mesh), int(Q), int(slots), int(mu_pad),
            int(g_tile), x_local)
@@ -1658,10 +1661,10 @@ def _face_slots_to_packed(mesh, Q, slots, mu_pad, g_tile, *, x_local: bool = Fal
             flat = jnp.moveaxis(x, 1, 0).reshape(slots_x, M)
             if M_pad > M:
                 flat = jnp.pad(flat, ((0, 0), (0, M_pad - M)))
-            flat = jax.lax.all_to_all(flat, 'x', split_axis=1, concat_axis=0, tiled=True)
+            flat = lxkit.all_to_all(flat, 'x', split_axis=1, concat_axis=0, tiled=True)
             gathered = jnp.take(flat, jnp.clip(pfs, 0, None), axis=0)
             gathered = jnp.where((pfs >= 0)[:, None], gathered, 0)
-            out = jax.lax.all_to_all(gathered, 'x', split_axis=0, concat_axis=1, tiled=True)
+            out = lxkit.all_to_all(gathered, 'x', split_axis=0, concat_axis=1, tiled=True)
             if M_pad > M:
                 out = out[:, :M]
             return jnp.moveaxis(out.reshape(mu_x, int(Q), m_y), 0, 1)

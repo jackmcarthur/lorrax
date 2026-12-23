@@ -74,6 +74,7 @@ formula with an op that maps the parent to itself and asks whether the
 tile comes back.
 """
 from __future__ import annotations
+import lxkit
 
 from dataclasses import dataclass, field
 import logging
@@ -480,11 +481,11 @@ def _covariance_residual_sharded_fn(mesh, ax_x: str, ax_y: str, *, is_local: boo
                 def step(i, devs):
                     row = V_loc.at[p_arr[i]].get(mode="promise_in_bounds")
                     if a2a_x:
-                        row_x = jax.lax.all_to_all(
+                        row_x = lxkit.all_to_all(
                             row, ax_x, split_axis=1, concat_axis=0, tiled=True)
                         row_x = row_x.at[ax_full[i]].get(
                             mode="promise_in_bounds", unique_indices=True)
-                        img_x = jax.lax.all_to_all(
+                        img_x = lxkit.all_to_all(
                             row_x, ax_x, split_axis=0, concat_axis=1, tiled=True)
                     elif px > 1:
                         row_x = jax.lax.all_gather(row, ax_x, axis=0, tiled=True)
@@ -494,11 +495,11 @@ def _covariance_residual_sharded_fn(mesh, ax_x: str, ax_y: str, *, is_local: boo
                         img_x = row.at[ax_loc[i]].get(
                             mode="promise_in_bounds", unique_indices=True)
                     if a2a_y:
-                        img_y = jax.lax.all_to_all(
+                        img_y = lxkit.all_to_all(
                             img_x, ax_y, split_axis=0, concat_axis=1, tiled=True)
                         img_y = img_y.at[:, ay_full[i]].get(
                             mode="promise_in_bounds", unique_indices=True)
-                        img = jax.lax.all_to_all(
+                        img = lxkit.all_to_all(
                             img_y, ax_y, split_axis=1, concat_axis=0, tiled=True)
                     elif py > 1:
                         img_y = jax.lax.all_gather(img_x, ax_y, axis=1, tiled=True)

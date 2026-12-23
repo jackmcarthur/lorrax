@@ -327,6 +327,7 @@ def _mix_programs(mesh, k_chunk: int, n_rows: int, n_s: int, n_g: int, r_blk: in
     return _PROGRAMS[key]
 
 def _mix_sharded_g_programs(mesh, k_chunk: int, n_rows_pad: int, n_s: int, n_g: int, r_blk: int, r_step: int | None = None):
+    import lxkit
     n_dev = int(mesh.devices.size)
     rpd = int(n_rows_pad) // n_dev
     rs = rpd if r_step is None else max(1, min(rpd, int(r_step)))
@@ -338,10 +339,10 @@ def _mix_sharded_g_programs(mesh, k_chunk: int, n_rows_pad: int, n_s: int, n_g: 
         ng_loc, g_sp, row_sp, rep_sp = ng_pad // n_dev, P(None, None, None, axes), P(None, axes, None, None), P()
         def _b2g(arr):
             x = jnp.pad(arr, ((0, 0), (0, 0), (0, 0), (0, ng_pad - ng_i))) if ng_pad > ng_i else arr
-            return lax.all_to_all(x, axes, split_axis=3, concat_axis=1, tiled=True) if n_dev > 1 else x
+            return lxkit.all_to_all(x, axes, split_axis=3, concat_axis=1, tiled=True) if n_dev > 1 else x
         def _g2r(acc, r0):
             sl = lax.dynamic_slice_in_dim(acc.reshape(acc.shape[0], n_dev, rpd, ns_i, ng_loc), r0, rs, axis=2).reshape(acc.shape[0], n_dev * rs, ns_i, ng_loc)
-            return (lax.all_to_all(sl, axes, split_axis=1, concat_axis=3, tiled=True) if n_dev > 1 else sl)[:, :, :, :ng_i]
+            return (lxkit.all_to_all(sl, axes, split_axis=1, concat_axis=3, tiled=True) if n_dev > 1 else sl)[:, :, :, :ng_i]
         _PROGRAMS[key] = (
             jax.jit(lambda: jnp.zeros((int(k_chunk), int(n_rows_pad), ns_i, ng_pad), jnp.complex128), out_shardings=NamedSharding(mesh, g_sp)),
             _smap_jit(mesh, _b2g, (row_sp,), g_sp),

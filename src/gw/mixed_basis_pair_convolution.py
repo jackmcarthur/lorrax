@@ -1072,6 +1072,7 @@ class MixedBasisPairConvolution:
         )
 
     def _build(self):
+        import lxkit
         mesh, ns, nk, nr, P_ = self.mesh, self.ns, self.nk, self.nr, self.P
         c = self.chunks
         fg = self.fft_grid
@@ -1090,7 +1091,7 @@ class MixedBasisPairConvolution:
 
         # ---- 1: 2-D tile → slab ----------------------------------------------
         def slab(a):
-            return jax.lax.all_to_all(a, "y", split_axis=1, concat_axis=3, tiled=True)
+            return lxkit.all_to_all(a, "y", split_axis=1, concat_axis=3, tiled=True)
         self._slab = jax.jit(shard_map(slab, mesh=mesh, in_specs=P(None, "x", None, "y", None),
                                        out_specs=P(None, _XY, None, None, None), check_vma=False))
 
@@ -1226,7 +1227,7 @@ class MixedBasisPairConvolution:
                 # out the loop's whole T M-major, one full copy of T held through the loop.  The
                 # transpose here stops that constraint at the chunk.
                 Tq = jnp.swapaxes(jax.lax.dynamic_slice_in_dim(T, i * qc, qc, axis=0), 0, 1)
-                Tq = jnp.swapaxes(jax.lax.all_to_all(Tq, _XY, split_axis=0, concat_axis=4, tiled=True), 0, 1)
+                Tq = jnp.swapaxes(lxkit.all_to_all(Tq, _XY, split_axis=0, concat_axis=4, tiled=True), 0, 1)
                 q_i = jax.lax.dynamic_slice_in_dim(qf, i * qc, qc, axis=0)
                 # the columns in box order: a slice, or the orbit-packed view's gather
                 Tq = jnp.take(Tq, c2p, axis=4) if wedge else Tq[..., :nr]
@@ -1243,10 +1244,10 @@ class MixedBasisPairConvolution:
             _, X = jax.lax.scan(step, None, jnp.arange(n_qc), unroll=1)
             X = X.reshape(nq_o, mo_loc, nx, nx, -1)
             if not scalar:                  # χ: (q, M, M)
-                return jax.lax.all_to_all(X.reshape(nq_o, mo_loc, -1), "y", split_axis=2,
+                return lxkit.all_to_all(X.reshape(nq_o, mo_loc, -1), "y", split_axis=2,
                                           concat_axis=1, tiled=True)
             X = jnp.transpose(X, (0, 1, 2, 4, 3))                        # Σ: (q, m, α, M, β)
-            return jax.lax.all_to_all(X, "y", split_axis=3, concat_axis=1, tiled=True)
+            return lxkit.all_to_all(X, "y", split_axis=3, concat_axis=1, tiled=True)
 
         self._out_spec = P(None, "x", "y") if not scalar else P(None, "x", None, "y", None)
         self._final = jax.jit(shard_map(final, mesh=mesh, in_specs=(hspec, rep, rep, rep),
@@ -1309,6 +1310,7 @@ class MixedBasisPairConvolution:
         """Steps 2–4 for one operand at the k-parents: ``fns[partner](S, St, j, *tabs) -> H`` for
         r' chunk ``j`` (module docstring, "The expand at the k-parents"), with ``tabs`` its
         device tables (``self._dev_exp``)."""
+        import lxkit
         mesh, nk, nr, P_ = self.mesh, self.nk, self.nr, self.P
         ns = int(np.asarray(t["spin"]).shape[-1])            # this operand's spin width
         fg = self.fft_grid
@@ -1352,7 +1354,7 @@ class MixedBasisPairConvolution:
                 v = jnp.stack([sum(v[:, :, d] * uc[:, b, d][None, None, :, None] for d in range(ns))
                                for b in range(ns)], axis=2)                     # (m, γ, β, kc, cols)
                 v = jnp.transpose(v, (3, 0, 1, 2, 4)).reshape(kc, m_loc, ns, ns, P_, cols_chunk)
-                v = jax.lax.all_to_all(v, _XY, split_axis=4, concat_axis=1, tiled=True)
+                v = lxkit.all_to_all(v, _XY, split_axis=4, concat_axis=1, tiled=True)
                 H = H.at[kidx[i]].set(v.reshape(kc, m_carrier, ns, ns, cols_chunk),
                                       mode="drop", unique_indices=True)       # a padded child: dropped
                 return H, None

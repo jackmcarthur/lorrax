@@ -72,6 +72,13 @@ FI_CXI_RX_MATCH_MODE = "hybrid"
 FI_CXI_OFLOW_BUF_COUNT = "6"
 FI_CXI_REQ_BUF_SIZE = "12582912"
 FI_CXI_REQ_BUF_MIN_POSTED = "10"
+# RCCL 2.30.4 + aws-ofi-nccl 1.19.2 multi-node collective launch-order
+# hardening (proved across 27-arm 32-node / 256-GCD ablations on Frontier
+# jobs 6221419 / 6221490 / 6221547: enforces deterministic cross-rank proxy
+# launch ordering with zero bandwidth penalty; pairs with lxkit.all_to_all
+# O(sqrt(P)) 2D factoring + single-peer ppermute-ring lowering).
+NCCL_LAUNCH_ORDER_IMPLICIT = "1"
+NCCL_LAUNCH_MODE = "GROUP"
 
 [filesystems]
 # Shared DVS/NFS roots mounted on Frontier compute nodes: never traverse

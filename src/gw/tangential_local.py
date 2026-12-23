@@ -46,6 +46,7 @@ def _batch_to_face_full(mesh_xy, out_width: int):
     ``width=r``, and every unaligned width sharing the same ``py``-aligned
     carrier reuse ONE compiled collective executable.
     """
+    import lxkit
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
@@ -62,9 +63,9 @@ def _batch_to_face_full(mesh_xy, out_width: int):
         mask = jnp.arange(out_w, dtype=jnp.int32)[None, None, :] < cut_w
         a = jnp.where(mask, a, jnp.zeros((), dtype=a.dtype))
         if py > 1:
-            a = jax.lax.all_to_all(a, 'y', split_axis=2, concat_axis=0, tiled=True)
+            a = lxkit.all_to_all(a, 'y', split_axis=2, concat_axis=0, tiled=True)
         if px > 1:
-            a = jax.lax.all_to_all(a, 'x', split_axis=1, concat_axis=0, tiled=True)
+            a = lxkit.all_to_all(a, 'x', split_axis=1, concat_axis=0, tiled=True)
         return a
 
     mapped = shard_map(restore, mesh=mesh_xy, in_specs=(P(BATCH), P()),
@@ -116,6 +117,7 @@ def batch_stack_to_face(mesh_xy, nq):
     stacked fields (each padded to its own Py-divisible width first) instead
     of once per field; the result's rows are the first ``nq`` batch rows.
     """
+    import lxkit
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -125,9 +127,9 @@ def batch_stack_to_face(mesh_xy, nq):
 
     def restore(a):
         if py > 1:
-            a = jax.lax.all_to_all(a, 'y', split_axis=3, concat_axis=0, tiled=True)
+            a = lxkit.all_to_all(a, 'y', split_axis=3, concat_axis=0, tiled=True)
         if px > 1:
-            a = jax.lax.all_to_all(a, 'x', split_axis=2, concat_axis=0, tiled=True)
+            a = lxkit.all_to_all(a, 'x', split_axis=2, concat_axis=0, tiled=True)
         return a
     move = shard_map(restore, mesh=mesh_xy, in_specs=P(BATCH), out_specs=P(None, None, 'x', 'y'),
                      check_vma=False)
@@ -862,6 +864,7 @@ def _pack_place(mesh_xy, layout, slots, extent, shapes, width):
     block y of the x-tile, every column of the panel in global order), the
     same bytes as the tile; the scatter is then local.
     """
+    import lxkit
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
@@ -884,7 +887,7 @@ def _pack_place(mesh_xy, layout, slots, extent, shapes, width):
                     panel = jnp.pad(panel, ((0, 0), (0, pad), (0, 0)))
                 # Face tile -> slab: split the rows over y, join the column blocks in y order.
                 if py > 1:
-                    panel = jax.lax.all_to_all(panel, 'y', split_axis=1, concat_axis=2, tiled=True)
+                    panel = lxkit.all_to_all(panel, 'y', split_axis=1, concat_axis=2, tiled=True)
                 placed.append(_place_rows(acc, panel, dest, extent))
             return tuple(placed)
         slab = P(None, BATCH)
@@ -909,6 +912,7 @@ def _pack_finish(mesh_xy, layout, slots, extent, shapes):
     """The packed accumulators as ``[B, n_k, F]`` in the panels' layout: each rank turns its rows
     back to columns (one local transpose per field), the accumulators donated; the face then
     takes the inverse all_to_all (slab -> tile) and drops its row padding."""
+    import lxkit
     import jax
     from jax.sharding import PartitionSpec as P
     from jax import shard_map
@@ -928,7 +932,7 @@ def _pack_finish(mesh_xy, layout, slots, extent, shapes):
         for acc, (rows, dt) in zip(accs, shapes):
             columns = _held_columns(acc, dt, extent)
             if py > 1:
-                columns = jax.lax.all_to_all(columns, 'y', split_axis=2, concat_axis=1, tiled=True)
+                columns = lxkit.all_to_all(columns, 'y', split_axis=2, concat_axis=1, tiled=True)
             out.append(columns[:, :rows // px])
         return tuple(out)
     return jax.jit(shard_map(body, mesh=mesh_xy, in_specs=((P(None, BATCH),) * len(shapes),),

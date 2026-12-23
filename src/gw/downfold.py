@@ -1047,13 +1047,14 @@ def _floor_selection_to_orbits(
 @lru_cache(maxsize=16)
 def _face_to_row_sharded_program(mesh_xy, select_axis):
     """Convert 2D ``(M_pad, M_pad)`` at ``P('x', 'y')`` to ``P(select_axis, None)`` via ``all_to_all('y')``."""
+    import lxkit
     from jax import shard_map
 
     py = int(mesh_xy.shape["y"])
     out_sh = NamedSharding(mesh_xy, P(select_axis, None))
     if select_axis == ("x", "y") and py > 1:
         def _local(s_loc):
-            return jax.lax.all_to_all(s_loc, "y", split_axis=0, concat_axis=1, tiled=True)
+            return lxkit.all_to_all(s_loc, "y", split_axis=0, concat_axis=1, tiled=True)
 
         sm = shard_map(
             _local, mesh=mesh_xy,

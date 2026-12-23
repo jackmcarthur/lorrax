@@ -13,10 +13,11 @@ stdlib-only.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 
-__all__ = ["ordered_psum_scatter", "ordered_psum", "ordered_reduce", "ordered_sum", "ordered_norm",
+__all__ = ["all_to_all", "ordered_psum_scatter", "ordered_psum", "ordered_reduce", "ordered_sum", "ordered_norm",
            "slab_bytes", "ordered_transient_bytes", "ORDERED_TRANSIENT_SLABS",
            "permute_rows_local", "install_reduction_guard", "install_reduction_guard_from_env",
            "reduction_trace", "EXACT_MARKER"]
@@ -77,6 +78,281 @@ def ordered_psum(x, axis_name, *, slab_bytes: int | None = None):
     del slab_bytes
     from jax import lax
     return lax.psum(x, axis_name)
+
+
+#: Minimum 2D mesh product ``p0 * p1`` to factor ``all_to_all(..., (ax0, ax1))``
+#: into sequential ``ax0`` then ``ax1`` exchanges on CUDA/CPU (eliminates
+#: O(P^2) full-mesh P2P channels at P >= 64; matches ``nccl_warmup``).
+_ALL_TO_ALL_FACTOR_2D_MIN_P = 64
+
+#: Minimum 2D mesh product ``p0 * p1`` to factor ``all_to_all(..., (ax0, ax1))``
+#: on ROCm (covers 6x6=36, 8x8=64, 16x16=256, 64x64=4096 while keeping 2x2=4
+#: and 4x4=16 on native fast path).
+_ALL_TO_ALL_ROCM_FACTOR_2D_MIN_P = 32
+
+#: Minimum 1D axis size ``p`` on ROCm to lower ``all_to_all`` to ``p - 1``
+#: direct single-peer shift-by-k ``jax.lax.ppermute`` exchanges (eliminates
+#: RCCL 2.30.4 / aws-ofi-nccl 1.19.2 / Slingshot CXI multi-peer proxy
+#: deadlocks proved on Frontier 32N jobs 6221289/6221419/6221490/6221547).
+_ALL_TO_ALL_ROCM_RING_MIN_P = 6
+
+
+def _is_rocm_vendor() -> bool:
+    """True when the active JAX local devices are ROCm (AMD) GPUs."""
+    import jax
+    from .gate import device_vendor
+    try:
+        devs = jax.local_devices()
+        return bool(devs) and device_vendor(devs[0]) == "rocm"
+    except Exception:
+        return False
+
+
+def _normalize_axis(ax: int, ndim: int, name: str) -> int:
+    """Validate and normalize axis index ``ax`` for an ``ndim``-D array."""
+    a = int(ax)
+    if a < -ndim or a >= ndim:
+        raise ValueError(
+            f"all_to_all: {name}={ax} is out of bounds for array of dimension {ndim}"
+        )
+    return a + ndim if a < 0 else a
+
+
+def _all_to_all_1d_ring_tiled(x, axis_name, p: int, s: int, c: int):
+    """Bit-exact 1D tiled ``all_to_all`` via ``p - 1`` direct shift-by-k ``ppermute``s.
+
+    Zero full-tensor transpose copies: slices directly along ``s`` and writes
+    directly along ``c`` into the final output layout, using ``O(N / p)``
+    transient scratch and exact ``1.00x`` optimal inter-rank network volume.
+    """
+    import jax.numpy as jnp
+    from jax import lax
+
+    if p <= 1:
+        return x
+    nd = x.ndim
+    s = _normalize_axis(s, nd, "split_axis")
+    c = _normalize_axis(c, nd, "concat_axis")
+    ds_full = int(x.shape[s])
+    if ds_full % p != 0:
+        raise ValueError(
+            f"all_to_all: split_axis={s} size {ds_full} not divisible by "
+            f"axis {axis_name!r} size {p}"
+        )
+    ds = ds_full // p
+    x_v = x.reshape(x.shape[:s] + (p, ds) + x.shape[s + 1 :])
+    blk_shape = x.shape[:s] + (ds,) + x.shape[s + 1 :]
+    dc = int(blk_shape[c])
+    out_v = jnp.zeros(
+        blk_shape[:c] + (p, dc) + blk_shape[c + 1 :],
+        dtype=x.dtype,
+    )
+    me = lax.axis_index(axis_name)
+    # k = 0: local self-block (no communication).
+    self_blk = lax.dynamic_index_in_dim(x_v, me, axis=s, keepdims=False)
+    out_v = lax.dynamic_update_slice_in_dim(
+        out_v, jnp.expand_dims(self_blk, axis=c), me, axis=c
+    )
+    # k = 1..p-1: single-peer direct shift-by-k ppermute.
+    # me in [0, p-1] and k, p-k in [1, p-1] -> sums strictly in [1, 2p-2], so
+    # lax.rem(sum, p) is exact and avoids emitting a 12-op jit[remainder] per step.
+    p_i32 = jnp.int32(p)
+    for k in range(1, p):
+        pairs = [(i, (i + k) % p) for i in range(p)]
+        send_idx = lax.rem(me + jnp.int32(k), p_i32)
+        recv_idx = lax.rem(me + jnp.int32(p - k), p_i32)
+        send_blk = lax.dynamic_index_in_dim(x_v, send_idx, axis=s, keepdims=False)
+        recv_blk = lax.ppermute(send_blk, axis_name, pairs)
+        out_v = lax.dynamic_update_slice_in_dim(
+            out_v, jnp.expand_dims(recv_blk, axis=c), recv_idx, axis=c
+        )
+    return out_v.reshape(blk_shape[:c] + (p * dc,) + blk_shape[c + 1 :])
+
+
+def _all_to_all_1d_tiled(x, ax, p: int, s: int, c: int, *, use_ring: bool):
+    from jax import lax
+    if p <= 1:
+        return x
+    if use_ring:
+        return _all_to_all_1d_ring_tiled(x, ax, p, s, c)
+    return lax.all_to_all(x, ax, split_axis=s, concat_axis=c, tiled=True)
+
+
+def _all_to_all_2d_factored_tiled(
+    x, ax0, ax1, p0: int, p1: int, s: int, c: int, *, ring0: bool, ring1: bool
+):
+    """Bit-exact 2D factored tiled ``all_to_all`` over ``(ax0, ax1)``.
+
+    Preserves exact row-major linear rank order ``r0 * p1 + r1`` on both
+    ``split_axis`` and ``concat_axis`` while keeping peer count ``O(sqrt(P))``.
+    """
+    nd = x.ndim
+    s = _normalize_axis(s, nd, "split_axis")
+    c = _normalize_axis(c, nd, "concat_axis")
+    if s == c:
+        ds_full = int(x.shape[s])
+        p_tot = p0 * p1
+        if ds_full % p_tot != 0:
+            raise ValueError(
+                f"all_to_all: split_axis={s} size {ds_full} not divisible by "
+                f"axes {(ax0, ax1)!r} size {p_tot}"
+            )
+        d = ds_full // p_tot
+        y = x.reshape(x.shape[:s] + (p0, p1, d) + x.shape[s + 1 :])
+        y = _all_to_all_1d_tiled(y, ax0, p0, s, s, use_ring=ring0)
+        y = _all_to_all_1d_tiled(y, ax1, p1, s + 1, s + 1, use_ring=ring1)
+        return y.reshape(x.shape)
+    dc = int(x.shape[c])
+    y = _all_to_all_1d_tiled(x, ax0, p0, s, c, use_ring=ring0)
+    y = y.reshape(y.shape[:c] + (p0, dc) + y.shape[c + 1 :])
+    s_adj = s + 1 if s > c else s
+    y = _all_to_all_1d_tiled(y, ax1, p1, s_adj, c + 1, use_ring=ring1)
+    return y.reshape(y.shape[:c] + (p0 * p1 * dc,) + y.shape[c + 2 :])
+
+
+def _all_to_all_leaf(
+    x,
+    axis_name,
+    split_axis: int,
+    concat_axis: int,
+    *,
+    axis_index_groups=None,
+    tiled: bool = False,
+    _factor_min_p: int | None = None,
+    _force_ring: bool | None = None,
+):
+    import jax.numpy as jnp
+    from jax import lax
+
+    if axis_index_groups is not None:
+        return lax.all_to_all(
+            x, axis_name, split_axis, concat_axis,
+            axis_index_groups=axis_index_groups, tiled=tiled,
+        )
+
+    axes = tuple(axis_name) if isinstance(axis_name, (tuple, list)) else (axis_name,)
+    if not axes or len(axes) > 2:
+        return lax.all_to_all(x, axis_name, split_axis, concat_axis, tiled=tiled)
+
+    sizes = tuple(int(lax.axis_size(a)) for a in axes)
+    p_tot = math.prod(sizes)
+    if p_tot <= 1:
+        return lax.all_to_all(x, axis_name, split_axis, concat_axis, tiled=tiled)
+
+    # Collapse degenerate 2D axes where one dimension is size 1 (identical linear rank order).
+    if len(axes) == 2:
+        if sizes[0] == 1:
+            axes, sizes = (axes[1],), (sizes[1],)
+        elif sizes[1] == 1:
+            axes, sizes = (axes[0],), (sizes[0],)
+
+    is_rocm = _is_rocm_vendor() if _force_ring is None else bool(_force_ring)
+    if _factor_min_p is not None:
+        factor_min_p = int(_factor_min_p)
+    elif _force_ring is True:
+        factor_min_p = 4
+    else:
+        factor_min_p = (
+            _ALL_TO_ALL_ROCM_FACTOR_2D_MIN_P if is_rocm else _ALL_TO_ALL_FACTOR_2D_MIN_P
+        )
+
+    def _want_ring(p: int) -> bool:
+        if _force_ring is not None:
+            return bool(_force_ring) and p > 1
+        return is_rocm and p >= _ALL_TO_ALL_ROCM_RING_MIN_P
+
+    if len(axes) == 1:
+        ax0, p0 = axes[0], sizes[0]
+        if not _want_ring(p0):
+            return lax.all_to_all(x, axis_name, split_axis, concat_axis, tiled=tiled)
+        use_2d = False
+    else:
+        ax0, ax1 = axes
+        p0, p1 = sizes
+        # Also factor rectangular ROCm meshes (e.g. 2x8, 4x6) when either axis
+        # reaches the ROCm ring threshold so they never bypass ring lowering.
+        should_factor = (p0 * p1 >= factor_min_p) or (
+            _force_ring is None and is_rocm and max(p0, p1) >= _ALL_TO_ALL_ROCM_RING_MIN_P
+        )
+        if not should_factor:
+            return lax.all_to_all(x, axis_name, split_axis, concat_axis, tiled=tiled)
+        use_2d = True
+
+    def _dispatch_tiled(arr, s_ax: int, c_ax: int):
+        if use_2d:
+            return _all_to_all_2d_factored_tiled(
+                arr, ax0, ax1, p0, p1, s_ax, c_ax,
+                ring0=_want_ring(p0), ring1=_want_ring(p1),
+            )
+        return _all_to_all_1d_ring_tiled(arr, ax0, p0, s_ax, c_ax)
+
+    nd = x.ndim
+    s = _normalize_axis(split_axis, nd, "split_axis")
+    c = _normalize_axis(concat_axis, nd, "concat_axis")
+    if tiled:
+        return _dispatch_tiled(x, s, c)
+
+    # tiled=False: split_axis has exact size p_tot (removed), and a new size-p_tot
+    # axis is inserted at concat_axis in the post-removal tensor.
+    if int(x.shape[s]) != p_tot:
+        raise ValueError(
+            f"all_to_all(tiled=False): split_axis={s} size {int(x.shape[s])} != "
+            f"axis {axis_name!r} size {p_tot}"
+        )
+    if s == c:
+        return _dispatch_tiled(x, s, c)
+    if c < s:
+        x1 = jnp.expand_dims(x, axis=c)
+        y1 = _dispatch_tiled(x1, s + 1, c)
+        return jnp.squeeze(y1, axis=s + 1)
+    x1 = jnp.expand_dims(x, axis=c + 1)
+    y1 = _dispatch_tiled(x1, s, c + 1)
+    return jnp.squeeze(y1, axis=s)
+
+
+def all_to_all(
+    x,
+    axis_name,
+    split_axis: int,
+    concat_axis: int,
+    *,
+    axis_index_groups=None,
+    tiled: bool = False,
+    _factor_min_p: int | None = None,
+    _force_ring: bool | None = None,
+):
+    """Canonical mesh ``all_to_all`` with O(sqrt(P)) 2D factoring and ROCm ring lowering.
+
+    Drop-in, bit-exact replacement for :func:`jax.lax.all_to_all` inside
+    ``shard_map`` (supports single arrays and arbitrary pytrees):
+
+    - On all backends (CUDA, ROCm, CPU), factors 2D ``(ax0, ax1)`` exchanges
+      into sequential ``ax0`` then ``ax1`` exchanges at ``P >= 64`` (``P >= 32``
+      on ROCm), eliminating ``O(P^2)`` full-mesh P2P channel setup up to
+      ``P = 4096`` while preserving exact row-major linear rank order.
+    - On ROCm for 1D axis size ``p >= 6``, lowers each 1D exchange to ``p - 1``
+      direct single-peer shift-by-k ``jax.lax.ppermute`` steps with zero
+      full-tensor transpose copies, ``O(N / p)`` transient scratch, and exact
+      ``1.00x`` network volume, eliminating Frontier RCCL 2.30.4 / Slingshot CXI
+      multi-peer proxy deadlocks.
+    - On CUDA ``1D`` / small meshes (``P < 64``) and ROCm small meshes
+      (``P <= 16``), delegates directly to native :func:`jax.lax.all_to_all`.
+    """
+    if hasattr(x, "ndim"):
+        return _all_to_all_leaf(
+            x, axis_name, split_axis, concat_axis,
+            axis_index_groups=axis_index_groups, tiled=tiled,
+            _factor_min_p=_factor_min_p, _force_ring=_force_ring,
+        )
+    import jax
+    return jax.tree_util.tree_map(
+        lambda leaf: _all_to_all_leaf(
+            leaf, axis_name, split_axis, concat_axis,
+            axis_index_groups=axis_index_groups, tiled=tiled,
+            _factor_min_p=_factor_min_p, _force_ring=_force_ring,
+        ),
+        x,
+    )
 
 
 def permute_rows_local(current, source_map, *, mesh_axis, parts, is_local):

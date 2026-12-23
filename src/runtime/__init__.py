@@ -1978,7 +1978,7 @@ def nccl_warmup(mesh_xy) -> None:
         return
     from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from lxkit import device_put_process_tiles
+    from lxkit import all_to_all as lx_all_to_all, device_put_process_tiles
     from .env_flags import env_bool
 
     ax_names = tuple(mesh_xy.axis_names)
@@ -2009,12 +2009,12 @@ def nccl_warmup(mesh_xy) -> None:
         last = a.ndim - 1
         acc = jax.lax.psum(a, ax_names)  # exact-reduce: nccl warmup of zeros
         if warm_full_a2a:
-            acc = acc + jax.lax.all_to_all(
+            acc = acc + lx_all_to_all(
                 a, ax_names, split_axis=last, concat_axis=last, tiled=True)
         for ax in ax_names:
             if int(mesh_xy.shape[ax]) > 1:
                 acc = acc + jax.lax.psum(a, ax)  # exact-reduce: nccl warmup of zeros
-                acc = acc + jax.lax.all_to_all(
+                acc = acc + lx_all_to_all(
                     a, ax, split_axis=last, concat_axis=last, tiled=True)
         return jnp.sum(acc)
 

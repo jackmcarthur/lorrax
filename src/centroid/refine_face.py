@@ -509,22 +509,25 @@ def _put_striped_dev(arr: np.ndarray, dev, *, axis: int, upd_fn, out_dtype=None)
     return dst
 
 def _slots_to_points(vals, nk_s: int, nb: int, ns: int, n_pad: int, axes, n_dev: int, layout: str = "contiguous"):
+    import lxkit
     n_ch, n = int(nb) * int(ns), vals.shape[2]; _, ch_loc, n_ch_pad, _ = _kb_grid_layout(nk_s, n_ch, n_dev)
     if int(n_pad) > n:
         vals = jnp.pad(vals, ((0, 0), (0, 0), (0, int(n_pad) - n)))
-    all_s = lax.all_to_all(vals, axes, split_axis=2, concat_axis=0, tiled=True) if n_dev > 1 else vals
+    all_s = lxkit.all_to_all(vals, axes, split_axis=2, concat_axis=0, tiled=True) if n_dev > 1 else vals
     if layout == "by_k":
         all_s = jnp.transpose(all_s.reshape(n_dev, int(nk_s), ch_loc, all_s.shape[2]), (1, 0, 2, 3))
     return all_s.reshape(int(nk_s), n_ch_pad, all_s.shape[2])[:, :n_ch, :].reshape(int(nk_s), int(nb), int(ns), all_s.shape[2])
 
 def _points_to_slots(arr, nk_s: int, nb: int, ns: int, n: int, axes, n_dev: int, layout: str = "contiguous"):
+    import lxkit
     n_ch, n_loc = int(nb) * int(ns), arr.shape[3]; _, ch_loc, n_ch_pad, n_slots = _kb_grid_layout(nk_s, n_ch, n_dev)
     flat = jnp.pad(arr.reshape(int(nk_s), n_ch, n_loc), ((0, 0), (0, n_ch_pad - n_ch), (0, 0))) if n_ch_pad > n_ch else arr.reshape(int(nk_s), n_ch, n_loc)
     sl = jnp.transpose(flat.reshape(int(nk_s), n_dev, ch_loc, n_loc), (1, 0, 2, 3)).reshape(n_slots, ch_loc, n_loc) if layout == "by_k" else flat.reshape(n_slots, ch_loc, n_loc)
-    return (lax.all_to_all(sl, axes, split_axis=0, concat_axis=2, tiled=True) if n_dev > 1 else sl)[..., :n]
+    return (lxkit.all_to_all(sl, axes, split_axis=0, concat_axis=2, tiled=True) if n_dev > 1 else sl)[..., :n]
 
 def _x_direct_eval_program(mesh, point_chunk: int, n_pad: int, point_sharded: bool):
     """Values-only direct PW sum in ``<= _EXACT_PHASE_BYTES`` point chunks (Rule-3 site 1/2)."""
+    import lxkit
     key = ("x_values", mesh, int(point_chunk)) if (int(n_pad) == 0 and not point_sharded) else ("x_direct_eval", mesh, int(point_chunk), int(n_pad), bool(point_sharded))
     def _build():
         axes, n_dev = tuple(mesh.axis_names), int(mesh.devices.size)
@@ -540,12 +543,13 @@ def _x_direct_eval_program(mesh, point_chunk: int, n_pad: int, point_sharded: bo
             if not point_sharded:
                 return xk
             xk = jnp.pad(xk, ((0, 0), (0, 0), (0, 0), (0, int(n_pad) - n))) if int(n_pad) > n else xk
-            return lax.all_to_all(xk, axes, split_axis=3, concat_axis=0, tiled=True) if n_dev > 1 else xk
+            return lxkit.all_to_all(xk, axes, split_axis=3, concat_axis=0, tiled=True) if n_dev > 1 else xk
         return jax.jit(shard_map(local, mesh=mesh, in_specs=(P(axes),) * 4 + (P(),), out_specs=P(None, None, None, axes) if point_sharded else P(axes), check_vma=False))
     return _cached(key, _build)
 
 def _x_direct_pull_program(mesh, point_chunk: int, nk_stored: int, nk_pad: int, point_sharded: bool):
     """Exact direct PW pullback ``dJ/du (N, 3)`` in ``<= _EXACT_PHASE_BYTES`` point chunks (Rule-3 site 2/2)."""
+    import lxkit
     key = ("x_direct_pull", mesh, int(point_chunk), int(nk_stored), int(nk_pad), bool(point_sharded))
     def _build():
         axes, n_dev = tuple(mesh.axis_names), int(mesh.devices.size)
@@ -553,7 +557,7 @@ def _x_direct_pull_program(mesh, point_chunk: int, nk_stored: int, nk_pad: int, 
             n = u.shape[0]
             if point_sharded:
                 gx = jnp.pad(gx, ((0, int(nk_pad) - int(nk_stored)), (0, 0), (0, 0), (0, 0))) if int(nk_pad) > int(nk_stored) else gx
-                gx_k = (lax.all_to_all(gx, axes, split_axis=0, concat_axis=3, tiled=True) if n_dev > 1 else gx)[..., :n]
+                gx_k = (lxkit.all_to_all(gx, axes, split_axis=0, concat_axis=3, tiled=True) if n_dev > 1 else gx)[..., :n]
             else:
                 gx_k = gx
             pc = max(1, min(int(point_chunk), n)); nt = -(-n // pc)

@@ -13,6 +13,7 @@ import math
 import numpy as np
 import jax
 import jax.numpy as jnp
+import lxkit
 from lxkit import device_put_process_local, device_put_process_local_cached
 from lxkit import permute_rows_local as _permute_isdf_rows_local
 from .directed_edges import apply_band_matrix_symmetry
@@ -840,12 +841,12 @@ def _permute_isdf_operator_axes_local(
             operator_local, local_left[:, :, None], axis=1,
             mode='promise_in_bounds')
     elif mesh_x > 1:
-        left_full = jax.lax.all_to_all(
+        left_full = lxkit.all_to_all(
             operator_local, 'x', split_axis=2, concat_axis=1, tiled=True)
         gathered_left = jnp.take_along_axis(
             left_full, left_source_map[:, :, None], axis=1,
             mode='promise_in_bounds')
-        permuted_left = jax.lax.all_to_all(
+        permuted_left = lxkit.all_to_all(
             gathered_left, 'x', split_axis=1, concat_axis=2, tiled=True)
     else:
         permuted_left = jnp.take_along_axis(
@@ -862,12 +863,12 @@ def _permute_isdf_operator_axes_local(
     if right_source_map is None:
         return permuted_left
     if mesh_y > 1:
-        right_full = jax.lax.all_to_all(
+        right_full = lxkit.all_to_all(
             permuted_left, 'y', split_axis=1, concat_axis=2, tiled=True)
         gathered_right = jnp.take_along_axis(
             right_full, right_source_map[:, None, :], axis=2,
             mode='promise_in_bounds')
-        return jax.lax.all_to_all(
+        return lxkit.all_to_all(
             gathered_right, 'y', split_axis=2, concat_axis=1, tiled=True)
     return jnp.take_along_axis(
         permuted_left, right_source_map[:, None, :], axis=2,

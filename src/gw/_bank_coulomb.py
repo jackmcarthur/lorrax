@@ -398,6 +398,7 @@ class _LocalCoulombProgram:
 @lru_cache(maxsize=8)
 def _build_local_coulomb_cached(mesh_xy, n_packed: int, n_logical: int, dense_layout_name: str):
     """Cached local-batch H=V^(1/2) program, independent of transient room buckets."""
+    import lxkit
     from distrib_la import checked_local_eigh
     from jax import shard_map
 
@@ -421,7 +422,7 @@ def _build_local_coulomb_cached(mesh_xy, n_packed: int, n_logical: int, dense_la
 
         def _body(t):
             if world > 1:
-                u = jax.lax.all_to_all(
+                u = lxkit.all_to_all(
                     t.reshape(world, local_b, m_loc, n_loc),
                     ("x", "y"), split_axis=0, concat_axis=0, tiled=False)
                 v_loc = u.reshape(px, py, local_b, m_loc, n_loc).transpose(
@@ -490,7 +491,7 @@ def _build_local_coulomb_cached(mesh_xy, n_packed: int, n_logical: int, dense_la
                 pair = jnp.stack((h_loc, hi_loc), axis=1).reshape(
                     local_b, 2, px, m_loc, py, n_loc
                 ).transpose(2, 4, 0, 1, 3, 5).reshape(world, local_b, 2, m_loc, n_loc)
-                pair_f = jax.lax.all_to_all(
+                pair_f = lxkit.all_to_all(
                     pair, ("x", "y"), split_axis=0, concat_axis=0, tiled=False
                 ).reshape(nb + pad, 2, m_loc, n_loc)
                 if pad:

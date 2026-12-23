@@ -1258,6 +1258,7 @@ def _gslot_face_kernel_cached(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, n
                               single_face: bool = False, force_mode: str | None = None,
                               sphere_tx=None):
     """Cached implementation of :func:`_gslot_face_kernel` on canonical 4-tuple families."""
+    import lxkit
     from common.gvec_fft_box import refuse_residue_overflow
     from common.sphere_fft import SphereBoxPlan, active_sphere_plan
 
@@ -1393,7 +1394,7 @@ def _gslot_face_kernel_cached(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, n
                     X_band = u_i * bloch_i[None, None, :]
                     Xs = (
                         X_band if P_ == 1
-                        else jax.lax.all_to_all(X_band, XY, split_axis=2, concat_axis=0, tiled=True)
+                        else lxkit.all_to_all(X_band, XY, split_axis=2, concat_axis=0, tiled=True)
                     )
                     Xy = to_transpose_partner(Xs, px)
                     if ns_o > ns_s:
@@ -1495,7 +1496,7 @@ def _gslot_face_kernel_cached(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, n
                     X_band = u_i * bloch_i[None, None, :]
                     Xs = (
                         X_band if P_ == 1
-                        else jax.lax.all_to_all(X_band, XY, split_axis=2, concat_axis=0, tiled=True)
+                        else lxkit.all_to_all(X_band, XY, split_axis=2, concat_axis=0, tiled=True)
                     )
                     Xy = to_transpose_partner(Xs, px)
                     if ns_o > ns_s:
@@ -1520,7 +1521,7 @@ def _gslot_face_kernel_cached(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, n
         if ngk_src < ngk_c:
             psi = jnp.pad(psi, ((0, 0), (0, 0), (0, 0), (0, ngk_c - ngk_src)))
         # (nk, bc_w/P, ns, ngk_c) → (nk, bc_w, ns, ngk_l): the one all-to-all.
-        g = jax.lax.all_to_all(psi, XY, split_axis=3, concat_axis=1, tiled=True)
+        g = lxkit.all_to_all(psi, XY, split_axis=3, concat_axis=1, tiled=True)
         return (g, *accs_list)
 
     rep = P()
@@ -1580,6 +1581,7 @@ def _gslot_faces_kernel(mesh: Mesh, single_face: bool = False):
     ``PSI_MUNT_SPEC`` fused inside the ``k`` scan so no full-face intermediate
     ``fx`` or non-leading ``all_to_all`` repack buffer is materialized.
     """
+    import lxkit
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
 
     def _stream_ay(ay):
@@ -1589,7 +1591,7 @@ def _gslot_faces_kernel(mesh: Mesh, single_face: bool = False):
 
         def _one_k(_, k):
             ak = jax.lax.dynamic_slice_in_dim(ay, k, 1, axis=0)[0]
-            return None, jax.lax.all_to_all(ak, "x", split_axis=0, concat_axis=2, tiled=True)
+            return None, lxkit.all_to_all(ak, "x", split_axis=0, concat_axis=2, tiled=True)
 
         _, fy = jax.lax.scan(_one_k, None, jnp.arange(nk, dtype=jnp.int32), unroll=1)
         return fy
@@ -1601,7 +1603,7 @@ def _gslot_faces_kernel(mesh: Mesh, single_face: bool = False):
             ak = jax.lax.dynamic_slice_in_dim(ax_, k, 1, axis=0)[0]
             fk = (
                 ak if py == 1
-                else jax.lax.all_to_all(ak, "y", split_axis=0, concat_axis=2, tiled=True)
+                else lxkit.all_to_all(ak, "y", split_axis=0, concat_axis=2, tiled=True)
             )
             return None, jnp.transpose(fk, (2, 0, 1))
 

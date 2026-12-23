@@ -165,6 +165,7 @@ backend-neutral; the FFI dial is CPU-only and refused elsewhere).
 """
 
 from __future__ import annotations
+import lxkit
 
 import functools
 from typing import Callable
@@ -224,7 +225,7 @@ def bands_to_contraction_slabs(a, *, band_axis: int, slab_axis: int,
     a = with_layout_constraint(a, Layout(major_to_minor=tuple(range(a.ndim))))
     pad = [(0, 0)] * a.ndim
     pad[slab_axis] = (0, int(carrier) - int(a.shape[slab_axis]))
-    return jax.lax.all_to_all(jnp.pad(a, pad), axes, split_axis=slab_axis,
+    return lxkit.all_to_all(jnp.pad(a, pad), axes, split_axis=slab_axis,
                               concat_axis=band_axis, tiled=True)
 
 
@@ -634,7 +635,7 @@ def _face_project_kernel(mesh_xy: Mesh, face_shape, axes, *,
         lt = jax.lax.ppermute(psi_l, both, transpose)     # (m_y, s, μ_x)
         rt = jax.lax.ppermute(psi_r, both, transpose)     # (s', ν_y, n_x)
         lt = jnp.pad(lt, ((0, 0), (0, 0), (0, 0), (0, slab_pad)))
-        slab = jnp.conj(jax.lax.all_to_all(
+        slab = jnp.conj(lxkit.all_to_all(
             lt, ax_y, split_axis=3, concat_axis=1, tiled=True))
         return slab, rt
 

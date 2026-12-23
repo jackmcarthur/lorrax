@@ -95,6 +95,7 @@ mixing, and is small exactly when that mixing is.
 """
 
 from __future__ import annotations
+import lxkit
 
 from functools import lru_cache
 from typing import NamedTuple
@@ -770,12 +771,12 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
         # (``runs/runtime/density_scan_20260923``, legs b02/b05).
         a = with_layout_constraint(psi_t, Layout(major_to_minor=(0, 1, 2, 3)))
         a = jnp.pad(a, ((0, 0), (0, 0), (0, 0), (0, plan.g_carrier - ngkmax)))
-        a = jax.lax.all_to_all(a, band_axes, split_axis=3, concat_axis=1,
+        a = lxkit.all_to_all(a, band_axes, split_axis=3, concat_axis=1,
                                tiled=True)
         u = jax.lax.all_gather(U_t, "x", axis=1, tiled=True)
         u = jax.lax.all_gather(u, "y", axis=2, tiled=True)[:, :, :plan.n_rot]
         b = jnp.einsum("kmn,kmsg->knsg", u, a, optimize=True)
-        b = jax.lax.all_to_all(b, band_axes, split_axis=1, concat_axis=3,
+        b = lxkit.all_to_all(b, band_axes, split_axis=1, concat_axis=3,
                                tiled=True)
         return b[..., :ngkmax], jax.lax.axis_index(band_axes) * n_loc
 

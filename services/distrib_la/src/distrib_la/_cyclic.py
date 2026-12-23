@@ -17,6 +17,7 @@ Only the eigenvalue index comes back block-cyclic; one ``all_to_all``
 (:func:`cyclic_to_block`, ``n^2/P`` per rank) puts it in ascending order.
 """
 from __future__ import annotations
+import lxkit
 
 import math
 
@@ -81,7 +82,7 @@ def cyclic_to_block(Q, *, n: int, p: int, mb: int, axis: str = "x"):
                 send[src, t * q_full + j] = c
                 recv[t, s] = src * q_full + j
         bulk = jnp.take(blocks, jnp.asarray(send)[a], axis=0)
-        bulk = jax.lax.all_to_all(bulk, axis, 0, 0, tiled=True)
+        bulk = lxkit.all_to_all(bulk, axis, 0, 0, tiled=True)
         parts.append(jnp.take(bulk, jnp.asarray(recv)[a], axis=0))
     if rem > 0:
         d = math.gcd(rem, p)

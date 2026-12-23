@@ -1682,6 +1682,7 @@ def _nodal_face_kernel(mesh: Mesh, nb_pad: int, physical: int, carrier: int):
 
 @lru_cache(maxsize=None)
 def _compact_rows_kernel(mesh: Mesh, nb: int):
+    import lxkit
     from common.collectives import to_transpose_partner
     p = int(mesh.shape['x'])
     rows = NamedSharding(mesh, P(None, None, ('x', 'y')))
@@ -1690,7 +1691,7 @@ def _compact_rows_kernel(mesh: Mesh, nb: int):
              out_specs=rows.spec, check_vma=False)
     def _body(a):
         if p > 1:
-            a = jax.lax.all_to_all(a, 'x', split_axis=2, concat_axis=1, tiled=True)
+            a = lxkit.all_to_all(a, 'x', split_axis=2, concat_axis=1, tiled=True)
         return to_transpose_partner(a[:, :nb], p)
     return jax.jit(_body, out_shardings=rows)
 
@@ -1731,6 +1732,7 @@ def _slice_pad_bands_kernel(mesh: Mesh, lo: int, hi: int, pad_hi: int):
 
 @lru_cache(maxsize=None)
 def _uncompact_kernel(mesh: Mesh):
+    import lxkit
     from common.collectives import to_transpose_partner
     p = int(mesh.shape['x'])
     face = NamedSharding(mesh, P(None, 'x', 'y'))
@@ -1739,7 +1741,7 @@ def _uncompact_kernel(mesh: Mesh):
              out_specs=face.spec, check_vma=False)
     def _uncompact(a):
         a = to_transpose_partner(a, p)
-        return jax.lax.all_to_all(a, 'x', split_axis=1, concat_axis=2, tiled=True) if p > 1 else a
+        return lxkit.all_to_all(a, 'x', split_axis=1, concat_axis=2, tiled=True) if p > 1 else a
     return jax.jit(_uncompact, out_shardings=face)
 
 
@@ -1813,6 +1815,7 @@ def _gram_factor_kernel(mesh: Mesh, n_nodes: int):
 
 @lru_cache(maxsize=None)
 def _rows_kernel(mesh: Mesh, n_nodes: int, rank: int, nspinor: int):
+    import lxkit
     from distrib_la import cuda_lhs_jit, panel_matmul
     from runtime.tiles import TILE_BYTES
     p = int(mesh.shape['x'])
@@ -1822,7 +1825,7 @@ def _rows_kernel(mesh: Mesh, n_nodes: int, rank: int, nspinor: int):
              out_specs=P(None, ('y', 'x')), check_vma=False)
     def _compact(z):
         if p > 1:
-            z = jax.lax.all_to_all(z, 'x', split_axis=2, concat_axis=1, tiled=True)
+            z = lxkit.all_to_all(z, 'x', split_axis=2, concat_axis=1, tiled=True)
         return z[0, :n_nodes]
 
     @cuda_lhs_jit(mesh, out_shardings=(NamedSharding(mesh, P(None, None, ('y', 'x'))),
@@ -2953,12 +2956,13 @@ def _coefficient_matrix(ctilde, *, n_nodes, nspinor, mesh, band_range=None,
 @lru_cache(maxsize=16)
 def _psi_matrix_shard_map(mesh: Mesh):
     """Cached ``shard_map`` turning product-r samples into a contracted-state/r face."""
+    import lxkit
     p = int(mesh.shape['x'])
     spec = P(None, None, None, ('y', 'x'))
 
     def body(a):
         if p > 1:
-            a = jax.lax.all_to_all(a, 'x', split_axis=1, concat_axis=3,
+            a = lxkit.all_to_all(a, 'x', split_axis=1, concat_axis=3,
                                    tiled=True)
         return a.reshape(1, -1, a.shape[-1])
 

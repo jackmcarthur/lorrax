@@ -7,6 +7,7 @@ connection construction. No wavefunction survives the streamed link stage,
 and every HDF5 payload or metadata item crosses the SlabIO public API.
 """
 from __future__ import annotations
+import lxkit
 
 from contextlib import nullcontext
 from functools import lru_cache, partial
@@ -697,7 +698,7 @@ def _apply_sparse_sewing_sharded_fn(mesh, nb_storage: int, d_max: int):
             l_k = l_k * ph_k[:, None, None]
             # Left multiply B_L @ l_k along axis 1 (volume-preserving all_to_all).
             l_x = (l_k if px == 1 else
-                   jax.lax.all_to_all(l_k, "x", split_axis=2, concat_axis=1, tiled=True))
+                   lxkit.all_to_all(l_k, "x", split_axis=2, concat_axis=1, tiled=True))
             idx_l = col_idx_tbl[lid_k]                       # (nd, nb_storage, d_max)
             w_l = w_tbl[lid_k]                               # (nd, nb_storage, d_max)
             acc_l = jnp.zeros_like(l_x)
@@ -705,11 +706,11 @@ def _apply_sparse_sewing_sharded_fn(mesh, nb_storage: int, d_max: int):
                 gathered = jnp.take_along_axis(l_x, idx_l[:, :, r:r + 1], axis=1)
                 acc_l = acc_l + w_l[:, :, r:r + 1] * gathered
             l_k = (acc_l if px == 1 else
-                   jax.lax.all_to_all(acc_l, "x", split_axis=1, concat_axis=2, tiled=True))
+                   lxkit.all_to_all(acc_l, "x", split_axis=1, concat_axis=2, tiled=True))
 
             # Right multiply l_k @ B_R^H along axis 2 (volume-preserving all_to_all).
             l_y = (l_k if py == 1 else
-                   jax.lax.all_to_all(l_k, "y", split_axis=1, concat_axis=2, tiled=True))
+                   lxkit.all_to_all(l_k, "y", split_axis=1, concat_axis=2, tiled=True))
             idx_r = col_idx_tbl[rid_k]                       # (nd, nb_storage, d_max)
             w_r = jnp.conj(w_tbl[rid_k])                     # (nd, nb_storage, d_max)
             acc_r = jnp.zeros_like(l_y)
@@ -717,7 +718,7 @@ def _apply_sparse_sewing_sharded_fn(mesh, nb_storage: int, d_max: int):
                 gathered = jnp.take_along_axis(l_y, idx_r[:, None, :, r], axis=2)
                 acc_r = acc_r + w_r[:, None, :, r] * gathered
             l_out = (acc_r if py == 1 else
-                     jax.lax.all_to_all(acc_r, "y", split_axis=2, concat_axis=1, tiled=True))
+                     lxkit.all_to_all(acc_r, "y", split_axis=2, concat_axis=1, tiled=True))
             return None, l_out
 
         _, out_loc = jax.lax.scan(_one_k, None, (links_loc, phase_kd, left_id_kd, right_id_kd))

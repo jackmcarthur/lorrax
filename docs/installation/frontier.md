@@ -285,13 +285,24 @@ Key 512-node launch contracts enforced by LORRAX:
   without `sbcast`, `rocm_env.sh` exports `LORRAX_TENSILE_SRC` on login nodes
   so `select_gpu.sh` and `runtime.launch_env` auto-stage only `*gfx90a*` +
   metadata onto writable `/mnt/bb/$USER` under `flock`.
-- **`--network=disable_rdzv_get` + Slingshot CXI buffers:** `config/frontier/site.toml`
-  pins `NCCL_NET_PLUGIN = "/sw/frontier/rccl-plugins/aws-ofi-nccl/1.19.2/rocm/7.14.1/lib/librccl-net.so"`
+- **`--network=disable_rdzv_get` + Slingshot CXI & RCCL launch-order hardening:**
+  `config/frontier/site.toml` pins
+  `NCCL_NET_PLUGIN = "/sw/frontier/rccl-plugins/aws-ofi-nccl/1.19.2/rocm/7.14.1/lib/librccl-net.so"`
   alongside OLCF's large-scale CXI overflow hardening (`FI_CXI_OFLOW_BUF_COUNT=6`,
-  `FI_CXI_REQ_BUF_SIZE=12582912`, `FI_CXI_REQ_BUF_MIN_POSTED=10`), and both
-  `config/frontier/rocm_env.sh` and `sbcast_stage_frontier.sh`'s `staged_env.sh`
-  default `SLURM_NETWORK=disable_rdzv_get` outside numeric Slurm steps (preserving
-  any caller override) so CXI `alt_read` always matches `rdzv_get_en=0`.
+  `FI_CXI_REQ_BUF_SIZE=12582912`, `FI_CXI_REQ_BUF_MIN_POSTED=10`) and RCCL
+  launch-order serialization (`NCCL_LAUNCH_ORDER_IMPLICIT=1`,
+  `NCCL_LAUNCH_MODE=GROUP`). Both `config/frontier/rocm_env.sh` and
+  `sbcast_stage_frontier.sh`'s `staged_env.sh` default
+  `SLURM_NETWORK=disable_rdzv_get` outside numeric Slurm steps (preserving any
+  caller override) so CXI `alt_read` always matches `rdzv_get_en=0`.
+- **Canonical `lxkit.all_to_all` `O(sqrt(P))` 2D factoring & single-peer ring lowering:**
+  all mesh `all_to_all` collectives route through `lxkit.all_to_all`, which
+  factors 2D `('x', 'y')` exchanges into sequential `'x'` then `'y'` steps at
+  large scale (eliminating `O(P^2)` full-mesh P2P channels up to `P = 4096`)
+  and lowers 1D ROCm exchanges (`p >= 6`) to direct single-peer shift-by-`k`
+  `ppermute` steps (`1.00x` network volume, `O(N / p)` transient scratch),
+  eliminating RCCL 2.30.4 / Slingshot CXI multi-peer proxy deadlocks at
+  `P = 64..4096`.
 - **Open-file & warmup scaling:** `runtime` raises soft `RLIMIT_NOFILE` up to
   `65536` (refusing below `max(2*P + 2048, 16384)` at `P >= 256`), allocates
   only the local `(1, 1, P)` shard (`32 KiB` at `P = 4096`) in `nccl_warmup`,

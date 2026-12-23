@@ -53,6 +53,7 @@ log = get_logger(__name__)
 from common.collectives import transpose_xy, xy_tile_mesh
 
 _services.ensure_on_path()
+import lxkit
 
 import minimax as _mm                                        # noqa: E402
 from .minimax_config import MinimaxConfig                     # noqa: E402
@@ -1657,11 +1658,11 @@ def _orbit_interior_1q_perm_program(mesh):
     def _local(fq, fmq, gp):
         ml, nl = int(fmq.shape[1]), int(fmq.shape[2])
         if p > 1 and nl % p == 0:
-            full_x = jax.lax.all_to_all(
+            full_x = lxkit.all_to_all(
                 fmq, "x", split_axis=2, concat_axis=1, tiled=True)
             gathered_x = jnp.take_along_axis(
                 full_x, gp[None, :, None], axis=1, mode="promise_in_bounds")
-            permuted_x = jax.lax.all_to_all(
+            permuted_x = lxkit.all_to_all(
                 gathered_x, "x", split_axis=1, concat_axis=2, tiled=True)
         elif p > 1:
             full_x = jax.lax.all_gather(fmq, "x", axis=1, tiled=True)
@@ -1674,11 +1675,11 @@ def _orbit_interior_1q_perm_program(mesh):
                 fmq, gp[None, :, None], axis=1, mode="promise_in_bounds")
 
         if p > 1 and ml % p == 0:
-            full_y = jax.lax.all_to_all(
+            full_y = lxkit.all_to_all(
                 permuted_x, "y", split_axis=1, concat_axis=2, tiled=True)
             gathered_y = jnp.take_along_axis(
                 full_y, gp[None, None, :], axis=2, mode="promise_in_bounds")
-            partner = jax.lax.all_to_all(
+            partner = lxkit.all_to_all(
                 gathered_y, "y", split_axis=2, concat_axis=1, tiled=True)
         elif p > 1:
             full_y = jax.lax.all_gather(permuted_x, "y", axis=2, tiled=True)

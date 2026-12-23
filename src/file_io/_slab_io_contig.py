@@ -813,6 +813,7 @@ def _device_row_blocks(mesh_xy: Mesh, mu_p: int) -> tuple[int, list[tuple[object
 @functools.lru_cache(maxsize=64)
 def _contig_strip_scatter_y_program(mesh_xy: Mesh, s_chunk: int, r_loc: int):
     """Scatter one ``P(None, ('x', 'y'), None)`` strip into ``P(None, 'x', 'y')`` via ``'y'`` only."""
+    import lxkit
     from jax import shard_map
 
     py = int(mesh_xy.shape["y"])
@@ -821,7 +822,7 @@ def _contig_strip_scatter_y_program(mesh_xy: Mesh, s_chunk: int, r_loc: int):
 
     def _local(dst, strip, step_eff):
         if py > 1:
-            y_tile = jax.lax.all_to_all(strip, "y", split_axis=2, concat_axis=1, tiled=True)
+            y_tile = lxkit.all_to_all(strip, "y", split_axis=2, concat_axis=1, tiled=True)
             for k in range(py):
                 sub = jax.lax.dynamic_slice_in_dim(y_tile, k * sc, sc, axis=1)
                 dst = jax.lax.dynamic_update_slice_in_dim(dst, sub, k * rl + step_eff, axis=1)
@@ -845,6 +846,7 @@ def _contig_strip_scatter_y_program(mesh_xy: Mesh, s_chunk: int, r_loc: int):
 @functools.lru_cache(maxsize=64)
 def _contig_strip_gather_y_program(mesh_xy: Mesh, s_chunk: int, r_loc: int):
     """Gather one ``P(None, ('x', 'y'), None)`` strip from ``P(None, 'x', 'y')`` via ``'y'`` only."""
+    import lxkit
     from jax import shard_map
 
     py = int(mesh_xy.shape["y"])
@@ -858,7 +860,7 @@ def _contig_strip_gather_y_program(mesh_xy: Mesh, s_chunk: int, r_loc: int):
                 for k in range(py)
             ]
             y_tile = jax.lax.concatenate(parts, dimension=1)
-            return jax.lax.all_to_all(y_tile, "y", split_axis=1, concat_axis=2, tiled=True)
+            return lxkit.all_to_all(y_tile, "y", split_axis=1, concat_axis=2, tiled=True)
         return jax.lax.dynamic_slice_in_dim(face, step_eff, sc, axis=1)
 
     sm = shard_map(
@@ -921,6 +923,7 @@ def _slice_1k_4d_program(mesh_xy: Mesh):
 @functools.lru_cache(maxsize=64)
 def _contig_strip_gather_y_4d_program(mesh_xy: Mesh, s_chunk: int, r_loc: int, b_loc: int):
     """Gather one ``P(None, ('x', 'y'), None, None)`` strip from 4D ``P(None, 'x', None, 'y')`` via ``'y'`` only."""
+    import lxkit
     from jax import shard_map
 
     py = int(mesh_xy.shape["y"])
@@ -940,7 +943,7 @@ def _contig_strip_gather_y_4d_program(mesh_xy: Mesh, s_chunk: int, r_loc: int, b
                 for k in range(py)
             ]
             y_tile = jax.lax.concatenate(parts, dimension=1)
-            return jax.lax.all_to_all(y_tile, "y", split_axis=1, concat_axis=3, tiled=True)
+            return lxkit.all_to_all(y_tile, "y", split_axis=1, concat_axis=3, tiled=True)
         return jax.lax.dynamic_slice_in_dim(face_1k, step_eff, sc, axis=1)
 
     sm = shard_map(
@@ -972,6 +975,7 @@ def _face4d_zeros_program(mesh_xy: Mesh, nk: int, nb_pad_global: int, ns: int, m
 @functools.lru_cache(maxsize=64)
 def _contig_strip_scatter_y_4d_program(mesh_xy: Mesh, s_chunk: int, r_loc: int):
     """Scatter one 4D ``P(None, ('x', 'y'), None, None)`` strip into ``P(None, 'x', None, 'y')`` via ``'y'`` only."""
+    import lxkit
     from jax import shard_map
 
     py = int(mesh_xy.shape["y"])
@@ -980,7 +984,7 @@ def _contig_strip_scatter_y_4d_program(mesh_xy: Mesh, s_chunk: int, r_loc: int):
 
     def _local(dst, strip, k_eff, step_eff):
         if py > 1:
-            y_tile = jax.lax.all_to_all(strip, "y", split_axis=3, concat_axis=1, tiled=True)
+            y_tile = lxkit.all_to_all(strip, "y", split_axis=3, concat_axis=1, tiled=True)
             for idx_y in range(py):
                 sub = jax.lax.dynamic_slice_in_dim(y_tile, idx_y * sc, sc, axis=1)
                 dst = jax.lax.dynamic_update_slice(

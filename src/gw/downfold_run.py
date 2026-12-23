@@ -1242,6 +1242,7 @@ def _warn_if_auto_mu_small_large(
 @lru_cache(maxsize=16)
 def _band_to_g_sharded(mesh_xy, ngk_pad: int):
     """Cached JIT: ``P(None, ('x','y'), None, None)`` -> ``P(None, None, None, ('x','y'))``."""
+    import lxkit
     _load_deps()
     from jax import shard_map
 
@@ -1251,7 +1252,7 @@ def _band_to_g_sharded(mesh_xy, ngk_pad: int):
         pad_g = ngk_p - int(psi_b.shape[3])
         if pad_g > 0:
             psi_b = jnp.pad(psi_b, ((0, 0), (0, 0), (0, 0), (0, pad_g)))
-        return jax.lax.all_to_all(
+        return lxkit.all_to_all(
             psi_b, ("x", "y"), split_axis=3, concat_axis=1, tiled=True
         )
 
@@ -1270,13 +1271,14 @@ def _band_to_g_sharded(mesh_xy, ngk_pad: int):
 @lru_cache(maxsize=16)
 def _g_to_band_sharded(mesh_xy, ngkmax: int):
     """Cached JIT: ``P(None, None, None, ('x','y'))`` -> ``P(None, ('x','y'), None, None)``."""
+    import lxkit
     _load_deps()
     from jax import shard_map
 
     ngk_m = int(ngkmax)
 
     def _local(psi_g):
-        psi_b = jax.lax.all_to_all(
+        psi_b = lxkit.all_to_all(
             psi_g, ("x", "y"), split_axis=1, concat_axis=3, tiled=True
         )
         return psi_b[:, :, :, :ngk_m]

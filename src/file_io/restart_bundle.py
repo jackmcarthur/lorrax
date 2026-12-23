@@ -3356,10 +3356,11 @@ from ._slab_io_contig import _face_zeros_1q_program
 @functools.lru_cache(maxsize=32)
 def _strip_alltoall_whole_program(mesh_xy):
     """One-strip ``P(None, ('x', 'y'), None) -> P(None, 'x', 'y')`` via ``all_to_all('y')``."""
+    import lxkit
     from jax import shard_map
 
     def _local(strip):
-        return jax.lax.all_to_all(strip, "y", split_axis=2, concat_axis=1, tiled=True)
+        return lxkit.all_to_all(strip, "y", split_axis=2, concat_axis=1, tiled=True)
 
     sm = shard_map(
         _local, mesh=mesh_xy,
@@ -3373,13 +3374,14 @@ def _strip_alltoall_whole_program(mesh_xy):
 @functools.lru_cache(maxsize=64)
 def _strip_scatter_1q_program(mesh_xy, take_rows: int | None = None):
     """Scatter one contiguous row strip into a pre-allocated ``P(None, 'x', 'y')`` 1-q face."""
+    import lxkit
     from jax import shard_map
 
     tr = None if take_rows is None else int(take_rows)
 
     def _local(dst, strip, target_ix, local_r0):
         # strip: (1, s, mu_pad) at P(None, ('x', 'y'), None) -> y_tile: (1, py * s, mu_pad / py)
-        y_tile = jax.lax.all_to_all(strip, "y", split_axis=2, concat_axis=1, tiled=True)
+        y_tile = lxkit.all_to_all(strip, "y", split_axis=2, concat_axis=1, tiled=True)
         # Gather strip rows along 'x' -> (1, px * py * s, mu_pad / py) bounded by strip_bytes
         x_tile = jax.lax.all_gather(y_tile, "x", axis=1, tiled=True)
         if tr is not None:
@@ -3537,11 +3539,12 @@ def _is_face_xy_spec(spec, ndim: int) -> bool:
 @functools.lru_cache(maxsize=32)
 def _strip_alltoall_whole_write_program(mesh_xy):
     """Re-tile a whole ``P(None, 'x', 'y')`` 1-q face to ``P(None, ('x', 'y'), None)``."""
+    import lxkit
     from jax import shard_map
 
     def _local(face):
         # face: (1, ml, nl) with ml % py == 0 -> (1, ml // py, py * nl)
-        return jax.lax.all_to_all(face, "y", split_axis=1, concat_axis=2, tiled=True)
+        return lxkit.all_to_all(face, "y", split_axis=1, concat_axis=2, tiled=True)
 
     sm = shard_map(
         _local, mesh=mesh_xy,
@@ -3555,6 +3558,7 @@ def _strip_alltoall_whole_write_program(mesh_xy):
 @functools.lru_cache(maxsize=64)
 def _strip_gather_1q_program(mesh_xy, strip_rows: int, pad_rows: int | None = None):
     """Extract one contiguous ``P``-aligned row strip from a ``P(None, 'x', 'y')`` 1-q face."""
+    import lxkit
     from jax import shard_map
     from lxkit import ordered_psum_scatter
 
@@ -3578,7 +3582,7 @@ def _strip_gather_1q_program(mesh_xy, strip_rows: int, pad_rows: int | None = No
         else:
             y_tile = x_tile
         # Exchange 'y' -> (1, s, nu_pad) at P(None, ('x', 'y'), None)
-        return jax.lax.all_to_all(y_tile, "y", split_axis=1, concat_axis=2, tiled=True)
+        return lxkit.all_to_all(y_tile, "y", split_axis=1, concat_axis=2, tiled=True)
 
     sm = shard_map(
         _local, mesh=mesh_xy,
@@ -4244,10 +4248,11 @@ def is_disk_v_source(x) -> bool:
 @functools.lru_cache(maxsize=32)
 def _strip_alltoall_whole_psi_program(mesh_xy):
     """Re-tile a 4D ``P(None, 'x', None, 'y')`` psi slab to ``P(None, ('x', 'y'), None, None)``."""
+    import lxkit
     from jax import shard_map
 
     def _local(psi_k):
-        return jax.lax.all_to_all(psi_k, "y", split_axis=1, concat_axis=3, tiled=True)
+        return lxkit.all_to_all(psi_k, "y", split_axis=1, concat_axis=3, tiled=True)
 
     sm = shard_map(
         _local, mesh=mesh_xy,
@@ -4261,6 +4266,7 @@ def _strip_alltoall_whole_psi_program(mesh_xy):
 @functools.lru_cache(maxsize=64)
 def _strip_gather_psi_y_program(mesh_xy, take_bands: int, pad_bands: int):
     """Gather one ``'y'``-only band strip from ``P(None, 'x', None, 'y')`` with zero ``'x'`` comm."""
+    import lxkit
     from jax import shard_map
 
     tb = int(take_bands)
@@ -4272,7 +4278,7 @@ def _strip_gather_psi_y_program(mesh_xy, take_bands: int, pad_bands: int):
         if pb > tb:
             sl = jnp.pad(sl, ((0, 0), (0, pb - tb), (0, 0), (0, 0)))
         if py > 1:
-            return jax.lax.all_to_all(sl, "y", split_axis=1, concat_axis=3, tiled=True)
+            return lxkit.all_to_all(sl, "y", split_axis=1, concat_axis=3, tiled=True)
         return sl
 
     sm = shard_map(
@@ -4287,6 +4293,7 @@ def _strip_gather_psi_y_program(mesh_xy, take_bands: int, pad_bands: int):
 @functools.lru_cache(maxsize=64)
 def _strip_gather_psi_1k_program(mesh_xy, strip_bands: int, pad_bands: int | None = None):
     """Fallback PHDF5 ``P``-aligned band strip gather from a 1-k ``P(None, 'x', None, 'y')`` psi slab."""
+    import lxkit
     from jax import shard_map
     from lxkit import ordered_psum_scatter
 
@@ -4307,7 +4314,7 @@ def _strip_gather_psi_1k_program(mesh_xy, strip_bands: int, pad_bands: int | Non
             y_tile = ordered_psum_scatter(masked, "x", scatter_dimension=1, tiled=True)
         else:
             y_tile = x_tile
-        return jax.lax.all_to_all(y_tile, "y", split_axis=1, concat_axis=3, tiled=True)
+        return lxkit.all_to_all(y_tile, "y", split_axis=1, concat_axis=3, tiled=True)
 
     sm = shard_map(
         _local, mesh=mesh_xy,
@@ -7396,6 +7403,7 @@ def validate_kin_ion_against_run(
 @functools.lru_cache(maxsize=None)
 def _slice_band_submatrix_fn(mesh: Mesh, out_spec: P, nb: int):
 	"""Trim padded ``(nk, nb_pad_x, nb_pad_y)`` to ``(nk, nb, nb)`` on ``out_spec``."""
+	import lxkit
 	out_sh = NamedSharding(mesh, out_spec)
 	nb_i = int(nb)
 	names = tuple(mesh.axis_names)
@@ -7411,9 +7419,9 @@ def _slice_band_submatrix_fn(mesh: Mesh, out_spec: P, nb: int):
 
 		def _staged_trim(x):
 			if px > 1:
-				x = jax.lax.all_to_all(x, "x", split_axis=0, concat_axis=1, tiled=True)
+				x = lxkit.all_to_all(x, "x", split_axis=0, concat_axis=1, tiled=True)
 			if py > 1:
-				x = jax.lax.all_to_all(x, "y", split_axis=0, concat_axis=2, tiled=True)
+				x = lxkit.all_to_all(x, "y", split_axis=0, concat_axis=2, tiled=True)
 			return x[:, :nb_i, :nb_i]
 
 		return jax.jit(

@@ -7,6 +7,7 @@ centroid packing belongs exclusively to these I/O boundaries. All entry points
 are collective over the supplied mesh, including validation and publication.
 """
 from __future__ import annotations
+import lxkit
 
 import hashlib
 from functools import lru_cache, partial
@@ -1299,7 +1300,7 @@ def _gather_k_rows_for_hash(mesh):
         pad_m = (-int(a.shape[1])) % py
         if pad_m:
             a = jnp.pad(a, ((0, 0), (0, pad_m), (0, 0), (0, 0)))
-        return jax.lax.all_to_all(a, "y", split_axis=1, concat_axis=3, tiled=True)
+        return lxkit.all_to_all(a, "y", split_axis=1, concat_axis=3, tiled=True)
 
     return jax.jit(shard_map(body, mesh=mesh, in_specs=in_spec, out_specs=out_spec, check_vma=False))
 
@@ -2961,7 +2962,7 @@ def _resident_batch_read_pack(mesh, ndim, lead_shape, full_lead, pack_kind, comm
             start = tuple(lead[i] for i in range(ndim - 2)) + (zero, zero)
             x = jax.lax.dynamic_slice(tile, start, tuple(lead_shape) + tuple(tile.shape[-2:]))
         if p > 1:
-            x = jax.lax.all_to_all(x, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
+            x = lxkit.all_to_all(x, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
             if ndim == 3:
                 b, m, n = x.shape
                 x = jnp.transpose(

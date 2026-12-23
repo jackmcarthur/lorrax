@@ -829,6 +829,8 @@ def test_frontier_scripts_syntax_hygiene_and_site_toml():
     assert rccl_env["FI_CXI_OFLOW_BUF_COUNT"] == "6"
     assert rccl_env["FI_CXI_REQ_BUF_SIZE"] == "12582912"
     assert rccl_env["FI_CXI_REQ_BUF_MIN_POSTED"] == "10"
+    assert rccl_env["NCCL_LAUNCH_ORDER_IMPLICIT"] == "1"
+    assert rccl_env["NCCL_LAUNCH_MODE"] == "GROUP"
     assert "/ccs/home" in site_doc["filesystems"]["compute_dvs_roots"]
 
     # Verify rocm_env.sh defaults SLURM_NETWORK=disable_rdzv_get outside a numeric step

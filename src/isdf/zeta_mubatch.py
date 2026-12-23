@@ -25,6 +25,7 @@ and re-exports all public and tested symbols from :mod:`isdf.zstore` and
 :mod:`isdf.route_g`.
 """
 from __future__ import annotations
+import lxkit
 
 import contextlib
 import math
@@ -1391,7 +1392,7 @@ class ZetaG:
             gemm = partial(matmul, mesh=mesh, batched_route="auto", budget_bytes=_face_room(room_hint))
 
             def _to_mush_local(z_loc):
-                return jax.lax.all_to_all(z_loc, 'y', split_axis=1, concat_axis=2, tiled=True)
+                return lxkit.all_to_all(z_loc, 'y', split_axis=1, concat_axis=2, tiled=True)
 
             to_mush_sm = shard_map(
                 _to_mush_local, mesh=mesh,
@@ -2401,7 +2402,7 @@ def _to_mu_owner(mesh, Q, split):
     @partial(shard_map, mesh=mesh, in_specs=(_ACC_SPEC,),
              out_specs=out, check_vma=False)
     def f(x):                        # (Q_pad/P, a, b): the q block this rank owns
-        x = jax.lax.all_to_all(blocks(x), _XY, 0, 0, tiled=True)
+        x = lxkit.all_to_all(blocks(x), _XY, 0, 0, tiled=True)
         x = x.reshape((-1,) + x.shape[2:])             # q blocks in rank order
         return x[:Q]
     fn = jax.jit(f)

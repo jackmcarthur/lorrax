@@ -7,6 +7,7 @@ the signed model for the ordered route (W 27).
 """
 
 from __future__ import annotations
+import lxkit
 
 import jax
 import jax.numpy as jnp
@@ -48,7 +49,7 @@ def _f2b_tile(a, px: int, py: int):
     """Single all_to_all over ('x','y'): face tile (B, M/px, N/py) -> whole (B/P, M, N)."""
     p = px * py
     b, m, n = a.shape
-    a = jax.lax.all_to_all(a, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
+    a = lxkit.all_to_all(a, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
     a = a.reshape(px, py, b // p, m, n)
     return jnp.transpose(a, (2, 0, 3, 1, 4)).reshape(b // p, px * m, py * n)
 
@@ -59,7 +60,7 @@ def _b2f_tile(a, px: int, py: int):
     b, m, n = a.shape
     a = a.reshape(b, px, m // px, py, n // py)
     a = jnp.transpose(a, (1, 3, 0, 2, 4)).reshape(p * b, m // px, n // py)
-    return jax.lax.all_to_all(a, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
+    return lxkit.all_to_all(a, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
 
 
 def _uninterleave_axis(a, sizes, p: int, axis: int):

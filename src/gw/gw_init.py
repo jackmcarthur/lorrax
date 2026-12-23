@@ -70,6 +70,7 @@ from ffi import _services      # noqa: F401  (path bootstrap; dies with the
                                # owner's workspace fix -- see _services.py)
 
 _services.ensure_on_path()
+import lxkit
 
 from zeta_loader import (probe_zeta_file)
 from file_io.restart_bundle import (open_zeta as ZetaLoader)
@@ -2639,7 +2640,7 @@ def _gslot_to_band_hartree_kernel(mesh, nb_hartree: int, nb_pad: int, ngk_in: in
                 (1, nb_pad_i, int(psi_g.shape[2]), int(psi_g.shape[3])),
             )[0]
             xk = jnp.where(b_mask, xk, jnp.zeros((), dtype=xk.dtype))
-            gk = jax.lax.all_to_all(xk, XY, split_axis=0, concat_axis=2, tiled=True)
+            gk = lxkit.all_to_all(xk, XY, split_axis=0, concat_axis=2, tiled=True)
             if int(gk.shape[2]) != ngk_i:
                 gk = jax.lax.dynamic_slice_in_dim(gk, 0, ngk_i, axis=2)
             return None, gk

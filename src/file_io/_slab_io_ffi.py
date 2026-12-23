@@ -1206,6 +1206,7 @@ def _file_order_take(mesh, shape, dtype, k, sizes, height, spec, schedule):
     with a file-row output constraint can replicate the entire input before
     cutting the piece. Each explicit exchange preserves one piece per rank.
     """
+    import lxkit
     n = len(shape)
     axes = tuple(mesh.axis_names)
     target = NamedSharding(mesh, P(*([None] * k), axes, *([None] * (n - k - 1))))
@@ -1235,13 +1236,13 @@ def _file_order_take(mesh, shape, dtype, k, sizes, height, spec, schedule):
             # order on both axes. Splitting the same source dimension one
             # mesh axis at a time would permute that order. Only the owned
             # bounded piece participates, never the full resident operand.
-            return jax.lax.all_to_all(
+            return lxkit.all_to_all(
                 out, remaining, split_axis=k, concat_axis=combined_src,
                 tiled=True)
         for ax in remaining:
             src = next((d for d in range(n) if source[d] == (ax,)), None)
             if src is not None:
-                out = jax.lax.all_to_all(out, ax, split_axis=k,
+                out = lxkit.all_to_all(out, ax, split_axis=k,
                                          concat_axis=src, tiled=True)
             else:
                 # Replicated mesh axes already contain the same piece;
@@ -1539,6 +1540,7 @@ def _sharded_strip_take(mesh, shape, dtype, k, steps, strip_rows, spec, file_axe
     has exact linear rank order ``file_axes = present + remaining`` matching
     native C++ ``shard_index.h`` with 1.00x inter-node volume.
     """
+    import lxkit
     n = len(shape)
     source = _spec_axes(spec, n)
     present = source[k]
@@ -1558,21 +1560,21 @@ def _sharded_strip_take(mesh, shape, dtype, k, steps, strip_rows, spec, file_axe
         t = jax.lax.dynamic_slice(a, [starts[d] for d in range(n)], local_sizes)
         # Prepend slot axis 0 of size 1 -> all_to_all(present) fills p_pres slots.
         t = t[None, ...]
-        t = jax.lax.all_to_all(t, present, split_axis=k + 1, concat_axis=0, tiled=True)
+        t = lxkit.all_to_all(t, present, split_axis=k + 1, concat_axis=0, tiled=True)
         combined_src = next(
             (d for d in range(k + 1, n)
              if source[d] == remaining and len(remaining) > 1),
             None,
         )
         if combined_src is not None:
-            t = jax.lax.all_to_all(
+            t = lxkit.all_to_all(
                 t, remaining, split_axis=k + 1,
                 concat_axis=combined_src + 1, tiled=True)
         else:
             for ax in remaining:
                 src = next((d for d in range(k + 1, n) if source[d] == (ax,)), None)
                 if src is not None:
-                    t = jax.lax.all_to_all(
+                    t = lxkit.all_to_all(
                         t, ax, split_axis=k + 1, concat_axis=src + 1, tiled=True)
                 else:
                     sz = int(mesh.shape[ax])
@@ -1597,6 +1599,7 @@ def _sharded_strip_take(mesh, shape, dtype, k, steps, strip_rows, spec, file_axe
 def _sharded_strip_insert(mesh, shape, dtype, spec, k, steps, strip_rows,
                           compact_tail, file_axes, schedule):
     """Exact inverse of :func:`_sharded_strip_take`: scatter ``p_pres`` strips into ``dst``."""
+    import lxkit
     n = len(shape)
     source = _spec_axes(spec, n)
     present = source[k]
@@ -1621,18 +1624,18 @@ def _sharded_strip_insert(mesh, shape, dtype, spec, k, steps, strip_rows,
             None,
         )
         if combined_src is not None:
-            t = jax.lax.all_to_all(
+            t = lxkit.all_to_all(
                 t, remaining, split_axis=combined_src + 1,
                 concat_axis=k + 1, tiled=True)
         else:
             for ax in reversed(remaining):
                 src = next((d for d in range(k + 1, n) if source[d] == (ax,)), None)
                 if src is not None:
-                    t = jax.lax.all_to_all(
+                    t = lxkit.all_to_all(
                         t, ax, split_axis=src + 1, concat_axis=k + 1, tiled=True)
                 else:
                     t = jax.lax.all_gather(t, ax, axis=k + 1, tiled=True)
-        t = jax.lax.all_to_all(t, present, split_axis=0, concat_axis=k + 1, tiled=True)
+        t = lxkit.all_to_all(t, present, split_axis=0, concat_axis=k + 1, tiled=True)
         t = t[0]
         return jax.lax.dynamic_update_slice(dst, t, [starts[d] for d in range(n)]), counter + 1
 
@@ -1856,6 +1859,7 @@ def _file_order_read_insert(mesh, shape, dtype, spec, k, compact_shape,
     matrix extent. The resident output is global_bytes/P. Both CPU and GPU
     use the existing FFI read and the same native XLA collectives.
     """
+    import lxkit
     n = len(shape)
     axes = tuple(mesh.axis_names)
     source = _spec_axes(spec, n)
@@ -1871,12 +1875,12 @@ def _file_order_read_insert(mesh, shape, dtype, spec, k, compact_shape,
         combined = next((d for d in range(k + 1, n)
                          if source[d] == remaining and len(remaining) > 1), None)
         if combined is not None:
-            piece = jax.lax.all_to_all(piece, remaining, split_axis=combined,
+            piece = lxkit.all_to_all(piece, remaining, split_axis=combined,
                                       concat_axis=k, tiled=True)
         else:
             for ax in reversed(remaining):
                 d = next(d for d in range(k + 1, n) if source[d] == (ax,))
-                piece = jax.lax.all_to_all(piece, ax, split_axis=d,
+                piece = lxkit.all_to_all(piece, ax, split_axis=d,
                                           concat_axis=k, tiled=True)
         if not present:
             piece = jax.lax.slice_in_dim(piece, 0, real_rows, axis=k)

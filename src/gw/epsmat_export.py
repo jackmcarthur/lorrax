@@ -17,6 +17,7 @@ rank), so per rank the μ-space state is ``16 μ_pad²/P`` B per matrix and the
 block ``16 n²/P`` B; only vectors and scalars are replicated.
 """
 from __future__ import annotations
+import lxkit
 
 import contextlib
 import functools
@@ -188,7 +189,7 @@ def _zeta_face_program(mesh, n_pad, mu_pad, ng_disk):
     def tile(zt, slots):
         z = jnp.pad(zt, ((0, 0), (0, 0), (0, 1)))
         z = jnp.take(z, slots, axis=2)                       # (1, μ/P, n)
-        return jax.lax.all_to_all(z, "y", 2, 1, tiled=True)  # (1, μ/p, n/p)
+        return lxkit.all_to_all(z, "y", 2, 1, tiled=True)  # (1, μ/p, n/p)
 
     smap = shard_map(tile, mesh=mesh, in_specs=(P(None, _XY, None), P()),
                      out_specs=P(None, "x", "y"), check_vma=False)

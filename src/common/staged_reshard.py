@@ -168,12 +168,13 @@ _PRODUCT_R_RESHARD: dict[tuple, tuple[Mesh, Callable]] = {}
 
 def _band_to_product_r_body(a, axes, sizes):
     """Manual-region band-product → reversed r-product move, one local tile."""
+    import lxkit
     ax_x, ax_y = axes
     p_x, p_y = sizes
     if p_y > 1:
-        a = jax.lax.all_to_all(a, ax_y, split_axis=3, concat_axis=1, tiled=True)
+        a = lxkit.all_to_all(a, ax_y, split_axis=3, concat_axis=1, tiled=True)
     if p_x > 1:
-        a = jax.lax.all_to_all(a, ax_x, split_axis=3, concat_axis=1, tiled=True)
+        a = lxkit.all_to_all(a, ax_x, split_axis=3, concat_axis=1, tiled=True)
     return a
 
 
@@ -415,6 +416,7 @@ def face_to_batch_reshard(mesh: Mesh, *,
     created from an intra-op pool worker dies on jaxlib's
     ``MPI_Is_thread_main`` guard.
     """
+    import lxkit
     who = "face_to_batch_reshard"
     ax_x, ax_y, p_x, p_y = _staged_mesh_axes(mesh, axes, who)
     b_ax = int(lead)
@@ -428,13 +430,13 @@ def face_to_batch_reshard(mesh: Mesh, *,
         # laid down along ``concat_axis`` in peer order — so afterwards rank
         # (x, y) holds B-chunk x, all of M, and its own N tile.
         if p_x > 1:
-            a = jax.lax.all_to_all(a, ax_x, split_axis=b_ax, concat_axis=b_ax + 1,
+            a = lxkit.all_to_all(a, ax_x, split_axis=b_ax, concat_axis=b_ax + 1,
                                    tiled=True)                # (B/px, M, N/py)
         # Stage 2, over ax_y: cut that B-chunk again in p_y pieces and
         # collect N.  Rank (x, y) ends holding B-block x·py + y whole —
         # which is what P((ax_x, ax_y), None, None) means.
         if p_y > 1:
-            a = jax.lax.all_to_all(a, ax_y, split_axis=b_ax, concat_axis=b_ax + 2,
+            a = lxkit.all_to_all(a, ax_y, split_axis=b_ax, concat_axis=b_ax + 2,
                                    tiled=True)             # (B/(px·py), M, N)
         return a
 
@@ -467,6 +469,7 @@ def batch_to_face_reshard(mesh: Mesh, *,
     full rematerialization", tile multisets {px·py, 1, 1} vs {1, px, py}).
     Memoized per (mesh, axes, lead); same warm-up contract as the forward.
     """
+    import lxkit
     who = "batch_to_face_reshard"
     ax_x, ax_y, p_x, p_y = _staged_mesh_axes(mesh, axes, who)
     b_ax = int(lead)
@@ -474,10 +477,10 @@ def batch_to_face_reshard(mesh: Mesh, *,
     def _body_concat_b(a):
         # a: (lead..., B/(px·py), M, N) — this rank's whole B-block.
         if p_y > 1:
-            a = jax.lax.all_to_all(a, ax_y, split_axis=b_ax + 2, concat_axis=b_ax,
+            a = lxkit.all_to_all(a, ax_y, split_axis=b_ax + 2, concat_axis=b_ax,
                                    tiled=True)             # (B/px, M, N/py)
         if p_x > 1:
-            a = jax.lax.all_to_all(a, ax_x, split_axis=b_ax + 1, concat_axis=b_ax,
+            a = lxkit.all_to_all(a, ax_x, split_axis=b_ax + 1, concat_axis=b_ax,
                                    tiled=True)             # (B, M/px, N/py)
         return a
 
@@ -504,6 +507,7 @@ def concatenate_sharded_axis(arrays, axis, mesh, spec):
 def _permute_axis_local(x, axis, indices, axis_name, n_shards, *,
                         pad_to=None, crop_to=None):
     """The vector-index two-all-to-all arm on an already manual shard."""
+    import lxkit
     ndim = x.ndim
     split = max((i for i in range(ndim) if i != axis),
                 key=lambda i: x.shape[i])
@@ -516,11 +520,11 @@ def _permute_axis_local(x, axis, indices, axis_name, n_shards, *,
     x = jnp.pad(x, widths)
     from jax.experimental.layout import Layout, with_layout_constraint
     x = with_layout_constraint(x, Layout(major_to_minor=tuple(range(ndim))))
-    x = jax.lax.all_to_all(x, axis_name, split_axis=split,
+    x = lxkit.all_to_all(x, axis_name, split_axis=split,
                           concat_axis=axis, tiled=True)
     x = jnp.take(x, indices, axis=axis)
     x = with_layout_constraint(x, Layout(major_to_minor=tuple(range(ndim))))
-    x = jax.lax.all_to_all(x, axis_name, split_axis=axis,
+    x = lxkit.all_to_all(x, axis_name, split_axis=axis,
                           concat_axis=split, tiled=True)
     if n_split_pad != n_split:
         x = jax.lax.slice_in_dim(x, 0, n_split, axis=split)
@@ -548,6 +552,7 @@ def _reindex_sharded_axis_kernel(
     crop_to: int | None,
 ) -> Callable:
     """Cached ``jax.jit(shard_map(...))`` program for :func:`_reindex_sharded_axis`."""
+    import lxkit
     mesh_sig = (
         tuple(mesh.axis_names),
         tuple(mesh.devices.shape),
@@ -598,11 +603,11 @@ def _reindex_sharded_axis_kernel(
         x = xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=axis)
         if n_split_pad != n_split:
             x = _pad(x, split, n_split_pad)
-        x = jax.lax.all_to_all(x, axis_name, split_axis=split,
+        x = lxkit.all_to_all(x, axis_name, split_axis=split,
                                concat_axis=axis, tiled=True)
         x = _reindex(x, indices, _block_major_order(
             [int(a.shape[axis]) for a in xs], n_shards))
-        x = jax.lax.all_to_all(x, axis_name, split_axis=axis,
+        x = lxkit.all_to_all(x, axis_name, split_axis=axis,
                                concat_axis=split, tiled=True)
         if n_split_pad != n_split:
             x = jax.lax.slice_in_dim(x, 0, n_split, axis=split)

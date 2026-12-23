@@ -14,6 +14,7 @@ symbol is re-exported here):
 - :mod:`gw._bank_moments`: 8-unique-G moment kernels, bare moments, diagnostics,
   streamed moment totals, and :func:`compute_moment_bank`.
 """
+import lxkit
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
@@ -1848,7 +1849,7 @@ def _batch_to_face_stack(mesh_xy, nb: int):
         b, m, n = a.shape
         t = a.reshape(b, px, m // px, py, n // py).transpose(1, 3, 0, 2, 4).reshape(
             p * b, m // px, n // py)
-        gathered = jax.lax.all_to_all(
+        gathered = lxkit.all_to_all(
             t, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
         if p * b == nb:
             return gathered
@@ -1893,7 +1894,7 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int, with_v: bo
             packed = jnp.stack((c_both, dc_both), axis=1)
             if pad:
                 packed = jnp.pad(packed, ((0, pad), (0, 0), (0, 0), (0, 0)))
-            u = jax.lax.all_to_all(
+            u = lxkit.all_to_all(
                 packed, ("x", "y"), split_axis=0, concat_axis=0, tiled=False)
             loc = u.reshape(px, py, 2, m_loc, n_loc).transpose(
                 2, 0, 3, 1, 4).reshape(2, 1, n, n)
@@ -1938,7 +1939,7 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int, with_v: bo
                 packed = jnp.stack((cp, dcp, cm, dcm), axis=1)
                 if pad:
                     packed = jnp.pad(packed, ((0, pad), (0, 0), (0, 0), (0, 0)))
-                u = jax.lax.all_to_all(
+                u = lxkit.all_to_all(
                     packed, ("x", "y"), split_axis=0, concat_axis=0, tiled=False)
                 loc = u.reshape(px, py, 4, m_loc, n_loc).transpose(
                     2, 0, 3, 1, 4).reshape(4, 1, n, n)

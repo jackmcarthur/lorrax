@@ -22,6 +22,7 @@ tile sizes or matrix shapes:
 """
 
 from __future__ import annotations
+import lxkit
 
 import math
 
@@ -949,12 +950,12 @@ def face_chol_qr2(
                         jnp.pad(cur_face, ((0, 0), (0, pad_rows), (0, 0)))
                         if pad_rows > 0 else cur_face
                     )
-                    return jax.lax.all_to_all(padded, "y", split_axis=1, concat_axis=2, tiled=True)
+                    return lxkit.all_to_all(padded, "y", split_axis=1, concat_axis=2, tiled=True)
 
                 def _slab_to_face(cur_slab):
                     if py == 1:
                         return cur_slab
-                    unslab = jax.lax.all_to_all(cur_slab, "y", split_axis=2, concat_axis=1, tiled=True)
+                    unslab = lxkit.all_to_all(cur_slab, "y", split_axis=2, concat_axis=1, tiled=True)
                     return jax.lax.dynamic_slice_in_dim(unslab, 0, m_loc, axis=1) if pad_rows > 0 else unslab
 
                 def _gram_slab(cur_slab):
@@ -1064,12 +1065,12 @@ def face_chol_qr2(
                     jnp.pad(y_tile, ((0, 0), (0, pad_panel_rows), (0, 0)))
                     if pad_panel_rows > 0 else y_tile
                 )
-                return jax.lax.all_to_all(padded, "y", split_axis=1, concat_axis=2, tiled=True)
+                return lxkit.all_to_all(padded, "y", split_axis=1, concat_axis=2, tiled=True)
 
             def _slab_to_panel(cur_slab):
                 if py == 1:
                     return cur_slab
-                unslab = jax.lax.all_to_all(cur_slab, "y", split_axis=2, concat_axis=1, tiled=True)
+                unslab = lxkit.all_to_all(cur_slab, "y", split_axis=2, concat_axis=1, tiled=True)
                 return jax.lax.dynamic_slice_in_dim(unslab, 0, h_row, axis=1) if pad_panel_rows > 0 else unslab
 
             def _mask_panel_slab(slab, j, off):

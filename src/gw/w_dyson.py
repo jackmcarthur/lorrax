@@ -1,6 +1,7 @@
 """Symmetric-root Dyson primitives, unified W solve (local/distributed), and host-staged 1-q Dyson."""
 from ffi import _services
 _services.ensure_on_path()
+import lxkit
 from distrib_la import mesh_key as _mesh_key
 import math
 import sys
@@ -271,7 +272,7 @@ def _fused_batch_sym_dyson_program(
             )
         k_loc = b_pad // p_size
         n_in = len(arrs)
-        cat = jax.lax.all_to_all(
+        cat = lxkit.all_to_all(
             jnp.concatenate(arrs, axis=2),
             ("x", "y"), split_axis=0, concat_axis=0, tiled=True,
         ).reshape(px, py, k_loc, m_loc, n_in, n_loc)
@@ -297,7 +298,7 @@ def _fused_batch_sym_dyson_program(
             ).reshape(p_size * k_loc, m_loc, n_loc)
             for a in arrs
         ]
-        cat = jax.lax.all_to_all(
+        cat = lxkit.all_to_all(
             jnp.concatenate(packed, axis=2),
             ("x", "y"), split_axis=0, concat_axis=0, tiled=True,
         )

@@ -966,6 +966,7 @@ def parent_rows(mesh, tree, index):
 @lru_cache(maxsize=32)
 def face4_to_batch(mesh):
     """Volume-preserving face->batch reshard for 4-D stacks ``(B, S, M_x, N_y)``."""
+    import lxkit
     from jax import shard_map
     px, py = int(mesh.shape['x']), int(mesh.shape['y'])
     p = px * py
@@ -978,7 +979,7 @@ def face4_to_batch(mesh):
         if p == 1:
             return a
         local_b = (b + pad) // p
-        t = jax.lax.all_to_all(
+        t = lxkit.all_to_all(
             a.reshape(p, local_b, s, m_loc, n_loc),
             ('x', 'y'), split_axis=0, concat_axis=0, tiled=False,
         )

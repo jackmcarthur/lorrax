@@ -24,6 +24,7 @@ Also owns the pure L2 zero-``N x pairs`` contractions (``_forms``, ``_rhs``,
 ``_analytic_grad_one_q``) and local owner Cholesky solver (``_solve_owner_q``).
 """
 from __future__ import annotations
+import lxkit
 
 import math
 
@@ -405,7 +406,7 @@ def _program_rem1(mesh, left, right, n_occ: int, n_log: int, n_q: int, n_probes:
         re = jnp.max(checks[:, 1])
         real_ok = jnp.all(jnp.isfinite(checks)) & (im < _REAL_TOL * re)
 
-        raw_cx = lax.all_to_all(face[1:], axes, split_axis=0, concat_axis=0, tiled=True)
+        raw_cx = lxkit.all_to_all(face[1:], axes, split_axis=0, concat_axis=0, tiled=True)
         gcx = raw_cx.reshape(px, py, q_per_rank, tx, ty).transpose(2, 0, 3, 1, 4).reshape(
             q_per_rank, n_pad_x, n_pad_y)
         raw_re = lax.all_gather(mat.real, axes, axis=0, tiled=False)
@@ -507,7 +508,7 @@ def _program_probe_parallel(mesh, left, right, n_occ: int, n_log: int, n_q: int,
         # Each source rank sends its (rx, ry) tile of G_{q_of_rank[dst]} directly to dst:
         # 1 matrix sent & 1 matrix received per GPU in a single all_to_all!
         send = jnp.take(face, q_of_rank_j, axis=0)
-        recv = lax.all_to_all(send, axes, split_axis=0, concat_axis=0, tiled=True)
+        recv = lxkit.all_to_all(send, axes, split_axis=0, concat_axis=0, tiled=True)
         g_mine = recv.reshape(px, py, tx, ty).transpose(0, 2, 1, 3).reshape(n_pad_x, n_pad_y)
 
         kq = lax.all_gather(kp, axes, axis=0, tiled=True)

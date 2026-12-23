@@ -84,6 +84,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "device_put_process_tiles": ("lxkit.placement", "device_put_process_tiles"),
     "placement_cache_stats": ("lxkit.placement", "placement_cache_stats"),
     # collectives
+    "all_to_all": ("lxkit.collectives", "all_to_all"),
     "install_reduction_guard": ("lxkit.collectives", "install_reduction_guard"),
     "install_reduction_guard_from_env": ("lxkit.collectives", "install_reduction_guard_from_env"),
     "ordered_norm": ("lxkit.collectives", "ordered_norm"),
@@ -151,6 +152,7 @@ __all__ = [
     # JAX utilities
     "device_put_process_local", "device_put_process_local_cached",
     "device_put_process_tiles", "placement_cache_stats", "mark_varying", "varying_axes",
+    "all_to_all",
     "ordered_psum", "ordered_psum_scatter", "ordered_reduce", "ordered_sum", "ordered_norm",
     "permute_rows_local",
     "ordered_transient_bytes", "install_reduction_guard",

@@ -26,6 +26,7 @@ unfold's own (constants folded the same way) and
 is still one definition of the typed action: ``maps.py``.
 """
 from __future__ import annotations
+import lxkit
 
 import dataclasses
 from typing import NamedTuple
@@ -449,11 +450,11 @@ class QirrOperator:
                 else:
                     gp = jnp.asarray(global_perm_host).astype(jnp.int32)
                     if Px > 1 and nl % Px == 0:
-                        full_x = jax.lax.all_to_all(
+                        full_x = lxkit.all_to_all(
                             at_rows, "x", split_axis=2, concat_axis=1, tiled=True)
                         gathered_x = jnp.take_along_axis(
                             full_x, gp[:, :, None], axis=1, mode="promise_in_bounds")
-                        permuted_x = jax.lax.all_to_all(
+                        permuted_x = lxkit.all_to_all(
                             gathered_x, "x", split_axis=1, concat_axis=2, tiled=True)
                     elif Px > 1:
                         full_x = jax.lax.all_gather(at_rows, "x", axis=1, tiled=True)
@@ -473,11 +474,11 @@ class QirrOperator:
                         permuted_x, ly[:, None, :], axis=2, mode="promise_in_bounds")
                 gp_y = jnp.asarray(global_perm_host).astype(jnp.int32)
                 if Py > 1 and ml % Py == 0:
-                    full_y = jax.lax.all_to_all(
+                    full_y = lxkit.all_to_all(
                         permuted_x, "y", split_axis=1, concat_axis=2, tiled=True)
                     gathered_y = jnp.take_along_axis(
                         full_y, gp_y[:, None, :], axis=2, mode="promise_in_bounds")
-                    return jax.lax.all_to_all(
+                    return lxkit.all_to_all(
                         gathered_y, "y", split_axis=2, concat_axis=1, tiled=True)
                 if Py > 1:
                     full_y = jax.lax.all_gather(permuted_x, "y", axis=2, tiled=True)
@@ -971,13 +972,13 @@ def _get_q_conjugate_pair_stats_jit(
                         perm_x_tbl, i, 1, axis=0
                     ).astype(jnp.int32)
                     if Px > 1 and nl % Px == 0:
-                        full_x = jax.lax.all_to_all(
+                        full_x = lxkit.all_to_all(
                             src_q, "x", split_axis=2, concat_axis=1, tiled=True
                         )
                         gath_x = jnp.take_along_axis(
                             full_x, gp_x[:, :, None], axis=1, mode="promise_in_bounds"
                         )
-                        perm_left = jax.lax.all_to_all(
+                        perm_left = lxkit.all_to_all(
                             gath_x, "x", split_axis=1, concat_axis=2, tiled=True
                         )
                     elif Px > 1:
@@ -1001,13 +1002,13 @@ def _get_q_conjugate_pair_stats_jit(
                         perm_y_tbl, i, 1, axis=0
                     ).astype(jnp.int32)
                     if Py > 1 and ml % Py == 0:
-                        full_y = jax.lax.all_to_all(
+                        full_y = lxkit.all_to_all(
                             perm_left, "y", split_axis=1, concat_axis=2, tiled=True
                         )
                         gath_y = jnp.take_along_axis(
                             full_y, gp_y[:, None, :], axis=2, mode="promise_in_bounds"
                         )
-                        mirror_q = jax.lax.all_to_all(
+                        mirror_q = lxkit.all_to_all(
                             gath_y, "y", split_axis=2, concat_axis=1, tiled=True
                         )
                     elif Py > 1:

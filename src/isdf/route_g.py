@@ -5,6 +5,7 @@ L1 submodule of the route-G μ-batch ζ-fit stack (see
 :mod:`isdf.zstore` (zero back-edges to :mod:`isdf.zeta_mubatch`).
 """
 from __future__ import annotations
+import lxkit
 
 import time
 import weakref
@@ -1325,7 +1326,7 @@ def _route_g_stage0_scatter_kernel(
                      out_specs=D_OWN, check_vma=False)
             def _sc(d_l):
                 d = d_l.reshape(n_pc_i, ns_i, P_ * c_i, ns_i, -1)
-                d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
+                d = lxkit.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
                 return jnp.pad(d, ((0, 0), (0, 0), (0, 0), (0, 0), (0, 1)))
         else:
             @partial(shard_map, mesh=mesh, in_specs=(D_LOC, D_LOC),
@@ -1333,7 +1334,7 @@ def _route_g_stage0_scatter_kernel(
             def _sc(d_l, d_r):
                 d = jnp.stack((d_l, d_r), axis=2).reshape(n_pc_i, ns_i, 2, P_, c_i, ns_i, -1)
                 d = jnp.moveaxis(d, 3, 2).reshape(n_pc_i, ns_i, P_ * 2 * c_i, ns_i, -1)
-                d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
+                d = lxkit.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
                 return jnp.pad(d, ((0, 0), (0, 0), (0, 0), (0, 0), (0, 1)))
         fn = jax.jit(_sc)
     else:
@@ -1342,7 +1343,7 @@ def _route_g_stage0_scatter_kernel(
                      out_specs=D_OWN, check_vma=False)
             def _sc(D, d_l, p0):
                 d = d_l.reshape(n_pc_i, ns_i, P_ * c_i, ns_i, -1)
-                d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
+                d = lxkit.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
                 return jax.lax.dynamic_update_slice_in_dim(D, d, p0, axis=0)
         else:
             @partial(shard_map, mesh=mesh, in_specs=(D_OWN, D_LOC, D_LOC, P()),
@@ -1350,7 +1351,7 @@ def _route_g_stage0_scatter_kernel(
             def _sc(D, d_l, d_r, p0):
                 d = jnp.stack((d_l, d_r), axis=2).reshape(n_pc_i, ns_i, 2, P_, c_i, ns_i, -1)
                 d = jnp.moveaxis(d, 3, 2).reshape(n_pc_i, ns_i, P_ * 2 * c_i, ns_i, -1)
-                d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
+                d = lxkit.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
                 return jax.lax.dynamic_update_slice_in_dim(D, d, p0, axis=0)
         fn = jax.jit(_sc, donate_argnums=(0,))
 
@@ -2280,7 +2281,7 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
             else:
                 d = jnp.stack(Ds, axis=2).reshape(n_pc_eff, ns, 2, P_, c, ns, -1)
                 d = jnp.moveaxis(d, 3, 2).reshape(n_pc_eff, ns, P_ * 2 * c, ns, -1)
-            d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
+            d = lxkit.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
             return jax.lax.dynamic_update_slice_in_dim(D, d, p0, axis=0), None
 
         # The owner's D̃, with the empty sphere slot's zero column built in.
