@@ -825,11 +825,33 @@ def test_frontier_scripts_syntax_hygiene_and_site_toml():
     # Verify site.toml parses cleanly and preserves NCCL_NET_PLUGIN + 512-node CXI keys.
     site_doc = tomllib.loads((frontier_dir / "site.toml").read_text(encoding="utf-8"))
     rccl_env = site_doc["rccl"]["env"]
-    assert rccl_env["NCCL_NET_PLUGIN"] == "/sw/frontier/rccl-plugins/aws-ofi-nccl/1.19.2/rocm/7.13.0/lib/librccl-net.so"
+    assert rccl_env["NCCL_NET_PLUGIN"] == "/sw/frontier/rccl-plugins/aws-ofi-nccl/1.19.2/rocm/7.14.1/lib/librccl-net.so"
     assert rccl_env["FI_CXI_OFLOW_BUF_COUNT"] == "6"
     assert rccl_env["FI_CXI_REQ_BUF_SIZE"] == "12582912"
     assert rccl_env["FI_CXI_REQ_BUF_MIN_POSTED"] == "10"
     assert "/ccs/home" in site_doc["filesystems"]["compute_dvs_roots"]
+
+    # Verify rocm_env.sh defaults SLURM_NETWORK=disable_rdzv_get outside a numeric step
+    # and preserves explicit caller overrides (including empty string).
+    rocm_env = frontier_dir / "rocm_env.sh"
+    out_def = subprocess.check_output(
+        ["bash", "-euo", "pipefail", "-c",
+         f'unset SLURM_NETWORK SLURM_STEP_ID SLURM_STEPID; source "{rocm_env}" >/dev/null 2>&1; printf "%s" "${{SLURM_NETWORK:-UNSET}}"'],
+        text=True,
+    )
+    assert out_def == "disable_rdzv_get"
+    out_empty = subprocess.check_output(
+        ["bash", "-euo", "pipefail", "-c",
+         f'export SLURM_NETWORK=""; unset SLURM_STEP_ID SLURM_STEPID; source "{rocm_env}" >/dev/null 2>&1; printf "%s" "${{SLURM_NETWORK-UNSET}}"'],
+        text=True,
+    )
+    assert out_empty == ""
+    out_step = subprocess.check_output(
+        ["bash", "-euo", "pipefail", "-c",
+         f'unset SLURM_NETWORK; export SLURM_STEP_ID=3; source "{rocm_env}" >/dev/null 2>&1; printf "%s" "${{SLURM_NETWORK-UNSET}}"'],
+        text=True,
+    )
+    assert out_step == "UNSET"
 
 
 def test_w46_aqlprofile_sibling_shim_roctx_loader_and_multipass_yaml(tmp_path, monkeypatch):

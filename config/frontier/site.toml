@@ -43,17 +43,17 @@ mpi_before_collectives = true
 # started, and NCCL_NET so a plugin that does not load fails RCCL's init by name
 # instead of falling back to sockets.  A caller who exports either chooses the
 # transport; the other settings here are still filled in (runtime.network_env,
-# explicit transport).  The plugin is the ROCm 7.13.0 build, the newest beside
-# the wheel's ROCm 7.14.1; it links libamdhip64.so.7, which resolves to the HIP
-# runtime the ROCm PJRT plugin already mapped, and libfabric 2.3.1 from the Cray
-# PE library path.  Measured at P=16 (2 nodes x 8 GCDs, 512 MiB per rank, one rank
+# explicit transport).  The plugin is the ROCm 7.14.1 build matching the wheel's
+# ROCm 7.14.1 HIP ABI (officially listed in `module show rccl-net-plugin/1.0`,
+# linking libamdhip64.so.7 against the wheel's HIP runtime and Cray PE's
+# libfabric 2.3.1; measured 2-5x faster all_to_all than 7.13.0 on P=64).  Measured at P=16 (2 nodes x 8 GCDs, 512 MiB per rank, one rank
 # per node in each group): without this section RCCL ran NET/Socket over bond0
 # and hsn0-3, psum 1.25 GB/s and all_to_all 1.11 GB/s (bus bandwidth); with it
 # NET/AWS Libfabric/GDRDMA, all_to_all 11.4-11.6 GB/s and psum 11.6-22.0 GB/s
 # (bimodal from run to run, with or without async collectives; 8 runs).
 [rccl.env]
 NCCL_NET = "AWS Libfabric"
-NCCL_NET_PLUGIN = "/sw/frontier/rccl-plugins/aws-ofi-nccl/1.19.2/rocm/7.13.0/lib/librccl-net.so"
+NCCL_NET_PLUGIN = "/sw/frontier/rccl-plugins/aws-ofi-nccl/1.19.2/rocm/7.14.1/lib/librccl-net.so"
 NCCL_CROSS_NIC = "1"
 NCCL_NET_GDR_LEVEL = "PHB"
 NCCL_SOCKET_IFNAME = "hsn0,hsn1,hsn2,hsn3"

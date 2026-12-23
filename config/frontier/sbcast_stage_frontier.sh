@@ -462,6 +462,9 @@ export ROCBLAS_TENSILE_LIBPATH="$staged_tensile"
 export LORRAX_TENSILE_STAGE="${staged_tensile}=${staged_tensile}"
 export LORRAX_TENSILE_SRC="$staged_tensile"
 export MPICH_GPU_SUPPORT_ENABLED=0
+if [[ ! \${SLURM_STEP_ID-} =~ ^[0-9]+$ && ! \${SLURM_STEPID-} =~ ^[0-9]+$ ]]; then
+    export SLURM_NETWORK="\${SLURM_NETWORK-disable_rdzv_get}"
+fi
 export HDF5_USE_FILE_LOCKING="\${HDF5_USE_FILE_LOCKING:-FALSE}"
 export PYTHONDONTWRITEBYTECODE="\${PYTHONDONTWRITEBYTECODE:-1}"
 EOF

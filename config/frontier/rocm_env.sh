@@ -34,8 +34,13 @@
 #
 # It sets no NCCL_*/FI_* variable: runtime.network_env applies the site's
 # [rccl.env] (OLCF rccl-net-plugin/1.0) to multi-node steps, a caller's
-# export winning.  Idempotent and safe under `set -euo pipefail`.
+# export winning.  It does default SLURM_NETWORK=disable_rdzv_get outside a
+# numeric Slurm step (required for CXI alt_read; preserves any caller value,
+# including empty).  Idempotent and safe under `set -euo pipefail`.
 # ============================================================================
+if [[ ! ${SLURM_STEP_ID-} =~ ^[0-9]+$ && ! ${SLURM_STEPID-} =~ ^[0-9]+$ ]]; then
+    export SLURM_NETWORK="${SLURM_NETWORK-disable_rdzv_get}"
+fi
 _lorrax_hsa="$(python3 - <<'PY' 2>/dev/null || true
 import glob, os
 import _rocm_sdk_core
