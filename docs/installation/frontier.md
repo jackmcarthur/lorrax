@@ -309,6 +309,37 @@ Key 512-node launch contracts enforced by LORRAX:
   and skips forced full-mesh `all_to_all` at `P >= 64` unless
   `LORRAX_WARMUP_ALL_TO_ALL=1`.
 
+### Verified Scale Matrix & Post-v1.0.9 Follow-ups {#scale-status-v109}
+
+Verified live on Frontier MI250X silicon as of `v1.0.9`:
+
+- **`1N (P = 1..4)`:** zero-spill `kconv-outer-v7` (`0 B` scratch, `1.14×–1.93×`
+  speedup) and 3-pass `rocprofv3` hardware-PMU roofline.
+- **`8N (P = 64)`:** full `zno_b3` `gw_jax` cold (`325.57 s`) + warm (`251.61 s`),
+  `HEALTH OK`, `12.56 GB/rank` peak HBM, exact `eqp1.dat` gap parity (`2.285 eV`)
+  against `P = 16`.
+- **`32N (P = 256)`:** NVMe `sbcast` boot (`19.1 s`), `PHDF5` (`SlabIO` fallback,
+  `0.00e+00` error), `CALU` (`n = 4096..24576`, `rel_res <= 7.84e-15`), `ELPA`
+  (`n = 8192, 16384`, `max_dw = 0.000e+00`), stock `site.toml` + `lxkit.all_to_all`
+  (`ppermute`-ring + 2D factoring), and `zno_b3` ISDF basis (`2.6 s` warm,
+  `0.79 GB/rank` peak HBM).
+
+Remaining Frontier post-`v1.0.9` TODOs (tracked in
+[open seams](../architecture/open_seams.md#scaling-seams)):
+
+1. **Close the `32N (P = 256)` `zeta_mubatch.py:952` (`use_2gemm = False`,
+   `_face_step_kernel`) `recvProxyProgress` hang** by isolating `_b_bh` vs
+   `_face_coulomb_gram` (`panel_matmul(..., transb="T", c=V, beta=1.0)`) vs
+   `_gather_shell_from_face` on `(8, 7424, 2560)` at `16×16`, then capture full
+   `32N` `zno_b3` cold+warm + `eqp1.dat` parity.
+2. **Benchmark `128N–512N (P = 1024–4096)`** `lxkit.all_to_all` compile and wall
+   time (`64×64` `ppermute`-ring, `126` shift steps per 2D exchange) on live
+   Frontier silicon.
+3. **Re-pack NVMe `sbcast` tarball after any future C++/HIP FFI rebuild**
+   (`config/frontier/sbcast_stage_frontier.sh --pack`; Python-only edits on
+   `PYTHONPATH` do not need repacking) and run `python -m runtime.perfcheck`
+   once per install on a 1-node GPU allocation.
+
 ## 6. CPU-MPI Setup on Frontier (Cray MPICH + LibSci ScaLAPACK) {#cpu-mpi}
 
 For pure-CPU MPI jobs (e.g. reference verification or CPU-only allocations),

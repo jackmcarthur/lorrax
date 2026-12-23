@@ -25,7 +25,30 @@ architecture or theory pages. Related: [Memory model](memory-model.md#scaling-ce
   for split-arm scratch with no Python override knob.
 - **Frontier ROCm LA donation & workspace:** ROCm dense-LA donation (`6M → 4M`) and
   ROCm local LU workspace query (`services/distrib_la/src/distrib_la/workspace.py`)
-  remain open alongside full Frontier/Frontera verification matrix closure ([ROCm leg](rocm_leg.md)).
+  remain open alongside full Frontera verification matrix closure ([ROCm leg](rocm_leg.md)).
+- **Frontier `32N–512N` (`P = 256–4096`) post-`v1.0.9` scale TODOs:** `v1.0.9`
+  is live-verified on Frontier through `8N (P = 64)` full `zno_b3` `gw_jax`
+  cold+warm + `eqp1.dat` parity and `32N (P = 256)` `sbcast`, `PHDF5`, `CALU`
+  (`n = 4096..24576`), `ELPA` (`n = 8192, 16384`), `lxkit.all_to_all`, and ISDF
+  ([Frontier guide](../installation/frontier.md#scale-status-v109)). Remaining
+  Frontier silicon TODOs:
+  1. **Close `32N (P = 256)` `_face_step_kernel` (`src/isdf/zeta_mubatch.py:952`,
+     `use_2gemm = False`) `recvProxyProgress` hang & capture full `32N` `zno_b3`
+     cold+warm + `eqp1.dat` parity:** run a 3-substep `32N` micro-probe on
+     `(8, 7424, 2560)` at `16×16` isolating `_b_bh` vs `_face_coulomb_gram`
+     (`panel_matmul(..., transb="T", c=V, beta=1.0)`) vs `_gather_shell_from_face`
+     (0 hidden XLA `all-to-all`s already confirmed in local post-SPMD HLO), fix
+     the stalling collective, and run full `32N` `zno_b3` cold+warm parity.
+  2. **Benchmark `128N–512N` (`P = 1024–4096`) `lxkit.all_to_all` compile & wall
+     time:** verify the `64×64` `ppermute`-ring lowering (`126` shift steps,
+     `~16 MB` StableHLO per 2D `all_to_all`) on live Frontier silicon and test
+     `opt-barrier` serialization if multi-call loops overlap across sub-communicators
+     on ROCm.
+  3. **NVMe `sbcast` repack & `runtime.perfcheck` stamp:** re-run
+     `config/frontier/sbcast_stage_frontier.sh --pack` after any future
+     `src/ffi/cpp/` C++/HIP FFI rebuild (Python-only changes on `PYTHONPATH` do
+     not require repacking), and run `python -m runtime.perfcheck` once per
+     install on a 1-node GPU allocation.
 
 ## Physics, Feature & Prototype Limits {#physics-seams}
 
