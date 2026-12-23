@@ -30,6 +30,7 @@
 #include <string_view>
 #include <utility>
 
+#include "../common/c_abi.h"
 #include "../common/ffi_helpers.h"
 #include "../common/gpu_runtime.h"
 #include "../common/rtc_build.h"
@@ -38,6 +39,7 @@
 namespace lorrax_ffi::active_gemm {
 
 constexpr int kTm = 64, kTn = 64, kTk = 8, kThreads = 256;   // = active_gemm_kernel.h defaults
+constexpr int kTkD = 16;   // CUDA DMMA f64 K-slab width (128 B/row, matching c128 TK=8)
 
 static ffi::Error fail(const char* gate, const std::string& why,
                        ffi::ErrorCode code = ffi::ErrorCode::kInvalidArgument) {
@@ -85,13 +87,15 @@ static std::mutex g_mu;
 static std::map<int, Kernels> g_cache;
 static std::map<int, std::string> g_fail;
 
-static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
-    int dev = 0;
-    LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
-    std::lock_guard<std::mutex> lock(g_mu);
-    if (auto it = g_cache.find(dev); it != g_cache.end()) { *out = it->second; return ffi::Error::Success(); }
-    if (auto it = g_fail.find(dev); it != g_fail.end())
-        return fail("active-gemm-build", "(cached failure) " + it->second, ffi::ErrorCode::kInternal);
+struct Prepared {
+    rtc::Program prog;
+    std::string arch, dir, path, key_hex;
+    int mfma = 0, dmma = 0;
+    int tm = kTm, tn = kTn;
+    int dmma_stages = 2, dmma_d128_stages = 2;
+};
+
+static ffi::Error prepare_program(int dev, std::string_view cache_dir, Prepared* out) {
     std::string arch;
     LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
     rtc::Program prog;
@@ -103,7 +107,6 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     // 16x16x4; CUDA sm_80 / sm_90 / sm_100: DMMA m8n8k4 f64); every other target takes the FMA path.
     const int mfma = mfma_target(arch) ? 1 : 0;
     const int dmma = dmma_target(arch) ? 1 : 0;
-    constexpr int kTkD = 16;   // CUDA DMMA f64 K-slab width (128 B/row, matching c128 TK=8)
     int tm = kTm, tn = kTn;
     int dmma_stages = 2;
     int dmma_d128_stages = 2;
@@ -179,9 +182,35 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
              << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
         path = name.str();
     }
+    out->prog = std::move(prog);
+    out->arch = std::move(arch);
+    out->dir = dir;
+    out->path = std::move(path);
+    out->key_hex = key_hex;
+    out->mfma = mfma;
+    out->dmma = dmma;
+    out->tm = tm;
+    out->tn = tn;
+    out->dmma_stages = dmma_stages;
+    out->dmma_d128_stages = dmma_d128_stages;
+    return ffi::Error::Success();
+}
+
+static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
+    int dev = 0;
+    LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (auto it = g_cache.find(dev); it != g_cache.end()) { *out = it->second; return ffi::Error::Success(); }
+    if (auto it = g_fail.find(dev); it != g_fail.end())
+        return fail("active-gemm-build", "(cached failure) " + it->second, ffi::ErrorCode::kInternal);
+    Prepared prep;
+    FFI_RETURN_IF_ERROR(prepare_program(dev, cache_dir, &prep));
+    const int mfma = prep.mfma, dmma = prep.dmma;
+    const int tm = prep.tm, tn = prep.tn;
+    const int dmma_stages = prep.dmma_stages, dmma_d128_stages = prep.dmma_d128_stages;
     rtc::Image img;
     std::string where, err;
-    if (!rtc::build(prog, dir, path, key_hex, &img, &where, &err)) {
+    if (!rtc::build(prep.prog, prep.dir, prep.path, prep.key_hex, &img, &where, &err)) {
         g_fail.emplace(dev, where + " -- " + err);
         return fail("active-gemm-build", where + " -- " + err, ffi::ErrorCode::kInternal);
     }
@@ -195,7 +224,7 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     if (!img.from_disk)
         std::fprintf(stderr, "[active_gemm] " LRX_RTC_API " %s tile %dx%dx%d%s %s in %.1f ms%s\n",
                      img.rebuilt_bad ? "rebuilt (cached image refused)" : "built", tm, tn, kTk,
-                     mfma ? " mfma" : (dmma ? " dmma" : ""), arch.c_str(), img.ms,
+                     mfma ? " mfma" : (dmma ? " dmma" : ""), prep.arch.c_str(), img.ms,
                      img.stored ? " (stored)" : "");
     Kernels k;
     k.tm = tm;
@@ -365,6 +394,23 @@ static ffi::Error OutDispatch(lrx::gpu::Stream s, ffi::AnyBuffer a, ffi::AnyBuff
 }
 
 }  // namespace lorrax_ffi::active_gemm
+
+extern "C" int LRX_C_ENTRY(lrx_active_gemm_prebuild)(
+    int dev, const char* cache_dir, char* why, int why_len) {
+    auto say = [&](const std::string& m) {
+        if (why && why_len > 0) std::snprintf(why, static_cast<size_t>(why_len), "%s", m.c_str());
+        return 1;
+    };
+    if (!cache_dir || !*cache_dir) return say("cache_dir is empty");
+    if (dev < 0 && lrx::gpu::get_device(&dev) != lrx::gpu::kSuccess)
+        return say("could not query device");
+    lorrax_ffi::active_gemm::Prepared prep;
+    const xla::ffi::Error e = lorrax_ffi::active_gemm::prepare_program(dev, cache_dir, &prep);
+    if (!e.success()) return say(e.message());
+    if (!prep.path.empty() && !lorrax_ffi::rtc::exists(prep.path))
+        (void)lorrax_ffi::rtc::try_precompile(prep.prog, prep.dir, prep.path, prep.key_hex);
+    return 0;
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     ActiveGemmDeviceFfi, lorrax_ffi::active_gemm::Dispatch,

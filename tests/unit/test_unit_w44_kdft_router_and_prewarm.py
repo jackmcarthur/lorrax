@@ -359,10 +359,10 @@ def test_cpp_kdft_constants_and_structural_parity():
     assert "lrx_kbox_m11_qgather" not in rspace_h
     assert "if constexpr (TRC % GRP == 0)" in rspace_h
 
-    # BSE kconv_outer: fused X-inv+MidV+X-fwd (W46), W47 1024-thr/minb=2/t_groups co-sched, W48 zero-spill v6, prebuild symbol.
+    # BSE kconv_outer: fused X-inv+MidV+X-fwd (W46), W47 t_groups co-sched, W48 zero-spill v7, prebuild symbol.
     assert "conv3_fused_x_xor" not in outer_h
     assert "LRX_C_ENTRY(lrx_kconv_outer_prebuild)" in outer_cc
-    assert 'prog.extra_key = "kconv-outer-v6"' in outer_cc
+    assert 'prog.extra_key = "kconv-outer-v7"' in outer_cc
     assert "scalar_half_lds" in outer_cc
 
     # Mode 6: unpadded XOR RS=64 at NK==64, LRX_EQ_WIN preserved.

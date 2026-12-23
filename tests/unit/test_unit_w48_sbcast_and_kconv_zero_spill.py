@@ -301,8 +301,8 @@ def test_native_provider_preload_skips_relocated_rpath_llvm_duplicate(tmp_path, 
         npv._PRIVATE_HANDLES.update(saved_handles)
 
 
-def test_w48_kconv_outer_v6_zero_spill_invariants_and_outergeo_abi(tmp_path):
-    """Verify Wave-48 MI250X kconv-outer-v6 zero-spill invariants & host/device OuterGeo ABI parity."""
+def test_w48_kconv_outer_v7_zero_spill_invariants_and_outergeo_abi(tmp_path):
+    """Verify Wave-48 MI250X kconv-outer-v7 zero-spill + speedup invariants & OuterGeo ABI parity."""
     import re
     import shutil
 
@@ -310,24 +310,43 @@ def test_w48_kconv_outer_v6_zero_spill_invariants_and_outergeo_abi(tmp_path):
     rocm_h = (kdft / "kconv_outer_kernel.h").read_text(encoding="utf-8")
     rocm_cc = (kdft / "kconv_outer_rocm_ffi.cc").read_text(encoding="utf-8")
 
-    # Cache key bumped to kconv-outer-v6 + LRX_SADDR32 macro plumbed
-    assert 'prog.extra_key = "kconv-outer-v6";' in rocm_cc
+    # Cache key bumped to kconv-outer-v7, WPE=2 MFMA policy (512 thr, HighOcc=2), and LRX_SADDR32 plumbed
+    assert 'prog.extra_key = "kconv-outer-v7";' in rocm_cc
+    assert "kThreads1024" not in rocm_cc
+    assert "static constexpr int kMfmaTileMaxHighOcc = 2;" in rocm_cc
     assert '"-DLRX_SADDR32=" + std::to_string(saddr32)' in rocm_cc
     assert "kSaddrMaxElems" in rocm_cc
 
-    # Zero-spill compiler barriers and register-pressure reductions in kconv_outer_kernel.h
+    # Zero-spill + speedup invariants in kconv_outer_kernel.h:
+    # 1. Known-bits range-preserving LICM barrier (prevents dead-loop / pow2-div regression)
+    # 2. Byte-offset saddr32 loads with immediate folding (lrx_ld_c2_b32)
+    # 3. Uniform full_tile fast path in load_t (saves ~16 SGPRs & enables load clumping)
+    # 4. Zero MidV sched barriers (allows parallel HBM V bursts)
+    # 5. Restored zero-VGPR-capture prefetch_pc0 before Y-fwd/Z-fwd
+    # 6. Unconditional MFMA (no inner-diamond SSA PHIs blocking AGPR allocation) & hoisted epilogue
     for tok in (
         'asm volatile("" : "+v"(tid) : "s"(salt));',
+        "tid &= static_cast<unsigned int>(LRX_NT - 1);",
         "lrx_tid_in_phase(salt)",
         "lrx_tid_in_phase(p)",
-        "lrx_ld_c2_u32(",
-        "if ((kx & 1) == 1 && kx + 1 < NX) lrx_sched_barrier();",
-        "if (xlim == XB)",
-        "constexpr bool kPrefetchV = false;",
+        "lrx_ld_c2_b32(",
+        "const bool full_tile = (xlim == XB && ylim == YB);",
+        "template <class BeforeFwd = lrx_kbox::NoOp>",
+        "auto prefetch_pc0 = [&]() {",
+        "constexpr bool kFullC = (NC % (MB_CHUNK * 16) == 0);",
+        "acc_re[kk][mb] = lrx_d4{0.0, 0.0, 0.0, 0.0};",
+        "lrx_c2* const dst_base = (ngrp == 1)",
     ):
         assert tok in rocm_h, f"missing {tok!r} in kconv_outer_kernel.h"
-    assert "prefetch_pc0" not in rocm_h
-    assert "BeforeFwd" not in rocm_h
+    assert "if ((kx & 1) == 1 && kx + 1 < NX) lrx_sched_barrier();" not in rocm_h
+    assert "lrx_ld_c2_u32" not in rocm_h
+
+    # Verify conv_pair has zero lrx_sched_barrier() inside the fused X-inv+MidV+X-fwd loop
+    m_cp = re.search(r"void conv_pair\b.*?^\}", rocm_h, flags=re.S | re.M)
+    assert m_cp is not None
+    cp_body = m_cp.group(0)
+    # Only the optional kPrefetchV barrier before Z-inv/Y-inv is allowed in conv_pair
+    assert cp_body.count("lrx_sched_barrier();") == 1
 
     # Extract OuterGeo struct definitions from BOTH host .cc and device .h and compile-check
     # exact sizeof + offsetof parity for every field via g++ (catching any host/device ABI drift).
@@ -355,4 +374,142 @@ def test_w48_kconv_outer_v6_zero_spill_invariants_and_outergeo_abi(tmp_path):
         cc_file.write_text(src, encoding="utf-8")
         subprocess.run(["g++", "-std=c++17", str(cc_file), "-o", str(exe_file)], check=True)
         subprocess.run([str(exe_file)], check=True)
+
+
+def test_w48_pure_c_rtc_prebuild_source_contracts():
+    """Verify CUDA+ROCm pure-C RTC prebuild entry points & removal of JAX prewarm programs."""
+    cpp = REPO_ROOT / "src" / "ffi" / "cpp"
+    for rel, sym in (
+        ("active_gemm/active_gemm_device_ffi.cc", "lrx_active_gemm_prebuild"),
+        ("lg_project/lg_project_device_ffi.cc", "lrx_lg_project_prebuild"),
+        ("active_subspace/active_devsize.cc", "lrx_active_subspace_prebuild"),
+    ):
+        txt = (cpp / rel).read_text(encoding="utf-8")
+        assert '#include "../common/c_abi.h"' in txt, rel
+        assert f"extern \"C\" int LRX_C_ENTRY({sym})(" in txt, rel
+        assert "prepare_program(" in txt, rel
+        assert "rtc::try_precompile(" in txt, rel
+        # Prebuild must never touch GPU primary context / set_device / ModuleLoadData.
+        pre_blk = txt[txt.index(f"LRX_C_ENTRY({sym})"):]
+        pre_fn = pre_blk[:pre_blk.index("\n}") + 2]
+        assert "set_device" not in pre_fn, rel
+        assert "rtc::build(" not in pre_fn, rel
+
+    rtc_cc = (cpp / "common" / "rtc_build.cc").read_text(encoding="utf-8")
+    assert "static std::mutex rocm_rtc_mu;" in rtc_cc
+
+    fft_py = (REPO_ROOT / "src" / "ffi" / "fft.py").read_text(encoding="utf-8")
+    for dead in (
+        "_RTC_FFI_PREP_SEQ",
+        "def _has_cached_rtc_image(",
+        "def _active_gemm_prewarm_program(",
+        "def _lg_project_prewarm_program(",
+        "def _active_subspace_prewarm_program(",
+    ):
+        assert dead not in fft_py, f"Legacy JAX prewarm {dead!r} must be removed"
+    for live in (
+        'c_symbol="lrx_active_gemm_prebuild"',
+        'c_symbol="lrx_lg_project_prebuild"',
+        'c_symbol="lrx_active_subspace_prebuild"',
+    ):
+        assert live in fft_py
+
+
+def test_w48_pure_c_rtc_prebuild_zero_jax_compile_cuda_and_rocm(monkeypatch, tmp_path):
+    """Verify prewarm_active_gemm / prewarm_lg_project / prewarm_active_subspace invoke pure-C
+    background prebuild with ZERO jax.jit / jax.default_device / _compile_sequence mutations
+    across both CUDA and ROCM at P=1 and P=8 (cold, warm, non-owner, and older .so fallback).
+    """
+    from types import SimpleNamespace
+    import numpy as np
+    import jax
+    import lxkit
+    from common import jax_compile_cache as jcc
+    from ffi import fft as F
+    from ffi.common import ffi_loader
+    import ffi.gate as ffi_gate
+
+    dev = SimpleNamespace(process_index=0, local_hardware_id=3)
+    mesh = SimpleNamespace(devices=np.array([[dev]]), shape={"x": 1, "y": 1})
+
+    # Hard guard: NONE of these prewarms may ever call jax.jit or jax.default_device!
+    monkeypatch.setattr(jax, "jit", lambda *a, **k: (_ for _ in ()).throw(AssertionError("jax.jit forbidden")))
+    monkeypatch.setattr(
+        jax, "default_device",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("jax.default_device forbidden")),
+    )
+    monkeypatch.setattr(F, "_XLA_REFERENCE", False)
+    monkeypatch.setattr(ffi_loader, "probe_target", lambda *_a, **_k: (True, "ok"))
+    monkeypatch.setattr(F, "_probe_distrib_la_target", lambda *_a, **_k: True)
+    monkeypatch.setattr(lxkit, "user_cache_dir", lambda sub: tmp_path / sub)
+
+    seq_before = getattr(jcc._STATE, "_compile_sequence", 0)
+
+    for plat, suffix in (("CUDA", ""), ("ROCM", "_rocm")):
+        monkeypatch.setattr(ffi_gate, "mesh_ffi_platform", lambda _m, _p=plat: _p)
+        calls: list[tuple[str, int, bytes]] = []
+
+        def _mk_fn(sym_name: str):
+            def _fn(dev_id: int, cdir_b: bytes, why_buf, why_len: int) -> int:
+                calls.append((sym_name, dev_id, cdir_b))
+                return 0
+            return _fn
+
+        fake_lib = SimpleNamespace(**{
+            f"lrx_active_gemm_prebuild{suffix}": _mk_fn("active_gemm"),
+            f"lrx_lg_project_prebuild{suffix}": _mk_fn("lg_project"),
+            f"lrx_active_subspace_prebuild{suffix}": _mk_fn("active_subspace"),
+        })
+        monkeypatch.setattr(ffi_loader, "loaded_lib", lambda _p, _l=fake_lib: _l)
+
+        # 1) P=1 -> spawns background pure-C thread (even if a stale image file exists on disk;
+        # exact keyed rtc::exists(prep.path) check lives in C++, preventing false-warm skips)
+        monkeypatch.setattr(jax, "process_count", lambda: 1)
+        assert F.prewarm_active_gemm(mesh) is True
+        assert F.prewarm_lg_project(mesh) is True
+        assert F.prewarm_active_subspace(mesh) is True
+        F._drain_rtc_prewarm(platform=plat, _ffi_loader=SimpleNamespace(loaded_lib=lambda _p: fake_lib, get_lib=lambda _p: fake_lib))
+        assert sorted(c[0] for c in calls) == ["active_gemm", "active_subspace", "lg_project"]
+        assert all(c[1] == 3 for c in calls)
+
+        # 2) P=8 -> ONLY owner rank executes pure-C prebuild; ALL 8 ranks register coordination
+        # and perform ZERO Python-side os.makedirs / os.scandir filesystem RPCs.
+        calls.clear()
+        monkeypatch.setattr(os, "makedirs", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no Python makedirs")))
+        monkeypatch.setattr(os, "scandir", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no Python scandir")))
+        monkeypatch.setattr(jax, "process_count", lambda: 8)
+        coords: list[tuple[str, tuple[int, ...], int, str]] = []
+
+        def _fake_reg(scope, leaders, *, drain_fn=None, my_rank=None, platform=None):
+            if drain_fn is not None:
+                drain_fn()
+            coords.append((scope, leaders, my_rank, platform))
+            return scope
+
+        monkeypatch.setattr(F, "_register_prewarm_coordination", _fake_reg)
+        for r in range(8):
+            monkeypatch.setattr(F, "_cubin_cache_locality", lambda _d, _r=r: (False, _r, 8, "|node0"))
+            got_ag = F.prewarm_active_gemm(mesh, leader_rank=2)
+            got_lg = F.prewarm_lg_project(mesh, leader_rank=3)
+            got_as = F.prewarm_active_subspace(mesh, leader_rank=1)
+            assert got_ag is (r == 2)
+            assert got_lg is (r == 3)
+            assert got_as is (r == 1)
+
+        assert sorted(c[0] for c in calls) == ["active_gemm", "active_subspace", "lg_project"]
+        assert len(coords) == 24  # 8 ranks * 3 targets all registered coordination
+        assert all(c[3] == plat for c in coords)
+
+        # 3) Older .so lacking prebuild symbols -> clean False, no JAX fallback
+        calls.clear()
+        empty_lib = SimpleNamespace()
+        monkeypatch.setattr(ffi_loader, "loaded_lib", lambda _p, _l=empty_lib: _l)
+        monkeypatch.setattr(ffi_loader, "get_lib", lambda _p, _l=empty_lib: _l)
+        assert F.prewarm_active_gemm(mesh, leader_rank=2) is False
+        assert F.prewarm_lg_project(mesh, leader_rank=3) is False
+        assert F.prewarm_active_subspace(mesh, leader_rank=1) is False
+        assert calls == []
+
+    assert getattr(jcc._STATE, "_compile_sequence", 0) == seq_before
+
 

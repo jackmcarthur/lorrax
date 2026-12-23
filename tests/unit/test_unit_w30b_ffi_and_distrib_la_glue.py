@@ -574,6 +574,9 @@ def test_ffi_loader_thread_safety_accelerator_guard_and_single_argtypes(monkeypa
         ("lrx_kconv_prewarm_drain", None),
         ("lrx_fourier_plan_prewarm_pair", None),
         ("lrx_fourier_plan_prewarm_pair_ex", None),
+        ("lrx_active_gemm_prebuild", ctypes.c_int),
+        ("lrx_lg_project_prebuild", ctypes.c_int),
+        ("lrx_active_subspace_prebuild", ctypes.c_int),
     ):
         assert getattr(fake_cuda, s).argtypes is not None
         assert getattr(fake_cuda, s).restype == expected_ret
@@ -585,6 +588,9 @@ def test_ffi_loader_thread_safety_accelerator_guard_and_single_argtypes(monkeypa
     fake_rocm = SimpleNamespace(**{s: SimpleNamespace(argtypes=None, restype=None) for s in rocm_syms})
     ffi_loader._set_argtypes(fake_rocm, "ROCM")
     assert fake_rocm.lrx_kbox_rspace_prebuild.restype == ctypes.c_int
+    assert fake_rocm.lrx_active_gemm_prebuild.restype == ctypes.c_int
+    assert fake_rocm.lrx_lg_project_prebuild.restype == ctypes.c_int
+    assert fake_rocm.lrx_active_subspace_prebuild.restype == ctypes.c_int
     assert fake_rocm.lrx_kminor_workspace_bytes.restype == ctypes.c_int64
     assert fake_rocm.lrx_fourier_plan_workspace_bytes.restype == ctypes.c_int
     assert fake_rocm.hiprtcVersion.restype == ctypes.c_int
@@ -598,6 +604,10 @@ def test_ffi_loader_thread_safety_accelerator_guard_and_single_argtypes(monkeypa
     assert fake_rocm2.lrx_kminor_workspace_bytes.restype == ctypes.c_int64
     assert fake_rocm2.lrx_fourier_plan_workspace_bytes.restype == ctypes.c_int
     assert fake_rocm2.lrx_kbox_rspace_prebuild.restype == ctypes.c_int
+    for pre_sym in ("lrx_active_gemm_prebuild", "lrx_lg_project_prebuild", "lrx_active_subspace_prebuild"):
+        fn = getattr(fake_rocm2, pre_sym)
+        assert fn.argtypes == [ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+        assert fn.restype == ctypes.c_int
 
     # 4. AST check: ZERO runtime .argtypes or .restype mutations remain in src/ffi/fft.py!
     fft_src = (_REPO_ROOT / "src" / "ffi" / "fft.py").read_text(encoding="utf-8")

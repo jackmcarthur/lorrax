@@ -6,7 +6,7 @@ Pure-Python + lightweight g++ checks (no GPU or heavy XLA execution required):
    SMEM parity for ``reg_mode > 0`` vs padded ``reg_mode == 0``.
 2. ROCm ``kdft_outer_decode_refusal`` 1:1 parity with ``kconv_outer_rocm_ffi.cc::build`` across
    420 ``(kgrid, nc, mfma)`` combinations (``kMaxCBlocks = 8``, ``kMfmaTileMax = 8``,
-   ``kMfmaTileMaxHighOcc = 4``, ``LRX_NT = 1024`` on full-LDS ``max_axis <= 6``, ``nc < 8``
+   ``kMfmaTileMaxHighOcc = 2``, ``LRX_NT = 512`` WPE=2 MFMA decode, ``nc < 8``
    half-LDS scalar boundary, and ``ceil(nk * nc * yb / threads) <= 32``).
 3. ``DecodeGeo`` ABI layout (``sizeof == 176``, 8-byte aligned ``n_cblk`` / ``mb_total``, 0 exports)
    and CUDA ``plan_decode_grid`` ``n_cblk`` co-scheduling behavior.
@@ -93,9 +93,8 @@ def test_rocm_kdft_outer_decode_refusal_parity_with_cpp(monkeypatch, tmp_path):
     monkeypatch.delenv("LORRAX_KDFT_OUTER", raising=False)
 
     assert F.KDFT_OUTER_THREADS == 512
-    assert F.KDFT_OUTER_THREADS_1024 == 1024
     assert F.KDFT_OUTER_MFMA_TILE_MAX == 8
-    assert F.KDFT_OUTER_MFMA_TILE_MAX_1024 == 4
+    assert F.KDFT_OUTER_MFMA_TILE_MAX_HIGH_OCC == 2
     assert F.KDFT_OUTER_MAX_CBLOCKS == 8
 
     # Key W47 unlocks & boundaries.
@@ -140,38 +139,29 @@ def test_rocm_kdft_outer_decode_refusal_parity_with_cpp(monkeypatch, tmp_path):
         f'#include "{_CUFFT / "kbox_stage.cuh"}"\n'
         "static constexpr long long kLds = 64LL * 1024;\n"
         "static constexpr int kThreads = 512;\n"
-        "static constexpr int kThreads1024 = 1024;\n"
         "static constexpr int kAccMax = 32;\n"
         "static constexpr int kMfmaTileMax = 8;\n"
-        "static constexpr int kMfmaTileMaxHighOcc = 4;\n"
+        "static constexpr int kMfmaTileMaxHighOcc = 2;\n"
         "static constexpr int kMaxCBlocks = 8;\n"
         + m_funcs.group(1)
         + """
 struct Case { int nx, ny, nz, nc, mfma; };
 static int cpp_accepts(int nkx, int nky, int nkz, int nc, int has_mfma) {
     (void)&mfma_target;
+    (void)kMfmaTileMaxHighOcc;
     const int nk = nkx * nky * nkz;
     const int reg_mode = select_reg_mode(nkx, nky, nkz);
     const int bank_xor = (reg_mode == 0 && nk == 64) ? 1 : 0;
     const long long col_bytes = 16LL * bank_rs(nkx, nky, nkz, reg_mode, bank_xor);
     const bool scalar_half_lds = (nc > 0 && nc < 8) && (32LL * col_bytes <= kLds / 2);
-    const int max_axis = std::max({nkx, nky, nkz});
     int use_mfma = 0;
     if (nc > 0 && !scalar_half_lds && has_mfma) {
         const Tile mt = plan_tile(nkx, nky, nkz, reg_mode, bank_xor, true);
         if (mt.xb >= 4 && mt.yb >= 4) {
             const int mb16 = (nc + 15) / 16;
-            int cand_thr = kThreads;
-            int tile_max = kMfmaTileMax;
-            if (mt.bpc == 1 && max_axis <= 6) {
-                constexpr int nw16 = kThreads1024 / 64;
-                const int kw16 = (nk + nw16 - 1) / nw16;
-                if (kw16 <= kMfmaTileMaxHighOcc) {
-                    cand_thr = kThreads1024;
-                    tile_max = kMfmaTileMaxHighOcc;
-                }
-            }
-            const int nw = cand_thr / 64;
+            constexpr int cand_thr = kThreads;
+            constexpr int tile_max = kMfmaTileMax;
+            constexpr int nw = cand_thr / 64;
             const int kw = (nk + nw - 1) / nw;
             if (kw <= tile_max) {
                 const int cand_mb = std::min(mb16, std::max(1, tile_max / kw));
@@ -288,20 +278,21 @@ def test_rocm_kconv_outer_v5_occupancy_vgpr_trim_and_tgroups_cosched(tmp_path):
 
     # Host planner / cache key / constant invariants.
     for tok in (
-        "static constexpr int kThreads1024 = 1024;",
+        "static constexpr int kThreads = 512;",
         "static constexpr int kMfmaTileMax = 8;",
-        "static constexpr int kMfmaTileMaxHighOcc = 4;",
+        "static constexpr int kMfmaTileMaxHighOcc = 2;",
         "static constexpr int kMaxCBlocks = 8;",
-        'prog.extra_key = "kconv-outer-v6";',
+        'prog.extra_key = "kconv-outer-v7";',
         "std::min(b->tile.bpc, b->minb)",
     ):
         assert tok in rocm_cc, f"missing {tok!r} in kconv_outer_rocm_ffi.cc"
+    assert "kThreads1024" not in rocm_cc, "1024-thr WPE=4 MFMA override must stay removed"
     assert "0.08 / static_cast<double>(tb_max)" not in rocm_cc, (
         "old trial_factor penalty forcing t_groups=1 must be removed"
     )
 
     # Device kernel invariants: LRX_KBOX_NO_UNROLL_DFT before kbox_stage.cuh, HIP waves/EU
-    # launch bounds, zero-spill LICM barrier (lrx_tid_in_phase), saddr32, sched barriers.
+    # launch bounds, zero-spill LICM barrier with known-bits mask, byte-offset saddr32, sched barriers.
     no_unroll_pos = rocm_h.find("#define LRX_KBOX_NO_UNROLL_DFT 1")
     kbox_inc_pos = rocm_h.find('#include "kbox_stage.cuh"')
     assert 0 <= no_unroll_pos < kbox_inc_pos
@@ -310,12 +301,13 @@ def test_rocm_kconv_outer_v5_occupancy_vgpr_trim_and_tgroups_cosched(tmp_path):
         "#define LRX_LAUNCH_BOUNDS __launch_bounds__(LRX_NT, LRX_WAVES_PER_EU)",
         "__builtin_amdgcn_sched_barrier(0)",
         "int lrx_tid_in_phase(int salt)",
-        "lrx_ld_c2_u32(",
+        "tid &= static_cast<unsigned int>(LRX_NT - 1);",
+        "lrx_ld_c2_b32(",
         "rq += rk;",
         "lrx_sched_barrier();",
+        "auto prefetch_pc0 = [&]() {",
     ):
         assert tok in rocm_h, f"missing {tok!r} in kconv_outer_kernel.h"
-    assert "auto prefetch_pc0" not in rocm_h
     assert "__launch_bounds__(LRX_NT, 1)" not in rocm_h
     assert "#pragma unroll 4" not in rocm_h
 

@@ -312,9 +312,13 @@ def test_w40_kconv_plane_capability_queries(monkeypatch):
     assert F.kconv_plane_supports_equal_windows(mesh, (4, 4, 4), ns=2) is True
     assert F.kconv_plane_supports_equal_windows(mesh, (8, 8, 8), ns=2) is True
     assert F.kconv_parent_supports_equal_windows(mesh, (8, 8, 8), ns=2) is True
-    assert F.kdft_plane_refusal((8, 8, 8), 2, equal_windows=False) != ""
+    # Wave-46 2-bank streaming unlocks (8,8,8) ns=2 for both equal_windows=False/True;
+    # the 1-bank equal_windows=True ns=1 boundary is at (12,12,16) (rs=2449: 78 KiB vs 39 KiB).
+    assert F.kdft_plane_refusal((8, 8, 8), 2, equal_windows=False) == ""
     assert F.kdft_plane_refusal((8, 8, 8), 2, equal_windows=True) == ""
-    assert F.kconv_plane_supports_equal_windows(mesh, (10, 10, 10), ns=4) is False
+    assert F.kdft_plane_refusal((12, 12, 16), 1, equal_windows=False) != ""
+    assert F.kdft_plane_refusal((12, 12, 16), 1, equal_windows=True) == ""
+    assert F.kconv_plane_supports_equal_windows(mesh, (12, 12, 16), ns=4) is False
 
     # CPU/FFTW: equal_windows native support is False.
     monkeypatch.setattr(distrib_la, "mesh_platform", lambda _m: "CPU")

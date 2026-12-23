@@ -159,9 +159,8 @@ _ROCM_OUTER_TARGETS = {"kconv_klead_outer": KDFT_KCONV_KLEAD_OUTER_TARGET,
 KDFT_OUTER_AXIS_MAX = 40
 KDFT_OUTER_ACC_MAX = 32
 KDFT_OUTER_THREADS = 512
-KDFT_OUTER_THREADS_1024 = 1024
 KDFT_OUTER_MFMA_TILE_MAX = 8
-KDFT_OUTER_MFMA_TILE_MAX_1024 = 4
+KDFT_OUTER_MFMA_TILE_MAX_HIGH_OCC = 2
 KDFT_OUTER_MAX_CBLOCKS = 8
 KDFT_OUTER_BOX_COLS = 64
 
@@ -1247,10 +1246,9 @@ def kdft_outer_decode_refusal(
 
     Exact mirror of ``kconv_outer_rocm_ffi.cc::build``: enabled by default on ROCm for
     every grid/``n_c`` supported by half-LDS scalar decode (``n_c < 8``), CDNA2+ MFMA
-    decode (``kw <= 4`` at 1024 threads on full-LDS ``max_axis <= 6`` or ``kw <= 8`` at
-    512 threads, with ``cblk <= 8``), or coalesced ``(k, c, yi)`` scalar decode
-    (``ceil(nk * nc * yb / threads) <= 32`` at 512/1024 threads).  Set
-    ``LORRAX_KDFT_OUTER=0`` or ``off`` to disable explicitly.
+    decode (``kw <= 8`` at 512 threads / WPE=2 with ``cblk <= 8``), or coalesced
+    ``(k, c, yi)`` scalar decode (``ceil(nk * nc * yb / threads) <= 32`` at 512/1024
+    threads).  Set ``LORRAX_KDFT_OUTER=0`` or ``off`` to disable explicitly.
     """
     why = kdft_outer_refusal(kgrid, lds)
     if why:
@@ -1268,18 +1266,10 @@ def kdft_outer_decode_refusal(
         mxb, myb = kdft_outer_tile(kg, lds, use_mfma=True)
         if mxb >= 4 and myb >= 4:
             mb16 = -(-nc // 16)
-            bpc = max(1, lds // (mxb * myb * col))
-            cand_thr = KDFT_OUTER_THREADS
-            tile_max = KDFT_OUTER_MFMA_TILE_MAX
-            if bpc == 1 and max(kg) <= 6:
-                kw16 = -(-nk // (KDFT_OUTER_THREADS_1024 // 64))
-                if kw16 <= KDFT_OUTER_MFMA_TILE_MAX_1024:
-                    cand_thr = KDFT_OUTER_THREADS_1024
-                    tile_max = KDFT_OUTER_MFMA_TILE_MAX_1024
-            nw = cand_thr // 64
+            nw = KDFT_OUTER_THREADS // 64
             kw = -(-nk // nw)
-            if kw <= tile_max:
-                cand_mb = min(mb16, max(1, tile_max // kw))
+            if kw <= KDFT_OUTER_MFMA_TILE_MAX:
+                cand_mb = min(mb16, max(1, KDFT_OUTER_MFMA_TILE_MAX // kw))
                 cand_cblk = -(-mb16 // cand_mb)
                 if cand_cblk <= KDFT_OUTER_MAX_CBLOCKS:
                     return ""
@@ -2355,7 +2345,7 @@ def _drain_rocm_prewarm_threads(only: threading.Thread | None = None) -> None:
 
 def _drain_rtc_prewarm(platform: str | None = None, *, _ffi_loader=None) -> None:
     """Drain this process's local C++ RTC prewarm pool (CUDA or ROCM; best-effort, non-fatal)."""
-    if platform in (None, "ROCM"):
+    if platform in (None, "CUDA", "ROCM"):
         _drain_rocm_prewarm_threads()
     try:
         if _ffi_loader is None:
@@ -2551,12 +2541,17 @@ def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
         pass
 
 
-def _rocm_cfunc(lib, base_name: str, _argtypes: tuple = ()):
-    """Resolve an optional ROCm C prebuild symbol (ABI declared once in ``ffi_loader``)."""
+def _rtc_cfunc(lib, base_name: str, plat: str):
+    """Resolve an optional CUDA/ROCm C prebuild symbol (ABI declared once in ``ffi_loader``)."""
     fn = getattr(lib, base_name, None)
-    if fn is None:
+    if fn is None and str(plat).upper() == "ROCM":
         fn = getattr(lib, f"{base_name}_rocm", None)
     return fn
+
+
+def _rocm_cfunc(lib, base_name: str, _argtypes: tuple = ()):
+    """Resolve an optional ROCm C prebuild symbol (ABI declared once in ``ffi_loader``)."""
+    return _rtc_cfunc(lib, base_name, "ROCM")
 
 
 def _spawn_rocm_c_prewarm(work_fn: Callable[[], None], *, name: str = "lorrax-rocm-prewarm") -> threading.Thread:
@@ -3194,119 +3189,32 @@ def prewarm_bse_kgrid(
         logging.getLogger(__name__).debug("[ffi.fft] prewarm_bse_kgrid skipped: %s", exc)
 
 
-_RTC_FFI_PREP_SEQ = [0]
-
-
-def _has_cached_rtc_image(cdir: str, prefix: str) -> bool:
-    """Return True iff ``cdir`` already contains a non-empty cached RTC image matching ``prefix``."""
-    if not cdir:
-        return False
-    try:
-        with os.scandir(cdir) as it:
-            for entry in it:
-                if (
-                    entry.is_file()
-                    and entry.name.startswith(prefix)
-                    and entry.name.endswith(RTC_IMAGE_EXTS)
-                ):
-                    try:
-                        if entry.stat().st_size > 0:
-                            return True
-                    except OSError:
-                        continue
-    except OSError:
-        return False
-    return False
-
-
-@lru_cache(maxsize=8)
-def _active_gemm_prewarm_program(cubin_dir: str):
-    """Tiny 1x1 ``lorrax_active_gemm_device_out`` FFI program to warm its RTC image cache."""
-    def _run():
-        a = jnp.zeros((1, 1, 1), jnp.complex128)
-        b = jnp.zeros((1, 1, 1), jnp.complex128)
-        w = jnp.zeros((1,), jnp.complex128)
-        bounds = jnp.zeros((1, 2), jnp.int32)
-        out = jax.ShapeDtypeStruct((1, 1, 1), jnp.complex128)
-        return jax.ffi.ffi_call(
-            "lorrax_active_gemm_device_out", out, vmap_method="sequential",
-        )(
-            a, b, w, bounds,
-            nq=1, m=1, k=1, n=1, weighted=0,
-            alpha_re=1.0, alpha_im=0.0, conj_b=0,
-            cubin_dir=cubin_dir,
-        )
-
-    return jax.jit(_run)
-
-
-@lru_cache(maxsize=8)
-def _lg_project_prewarm_program(cubin_dir: str):
-    """Tiny 1x1x1 ``lorrax_lg_project`` FFI program to warm its RTC image cache."""
-    def _run():
-        z1 = jnp.zeros((1, 1, 1), jnp.complex128)
-        out_spec = jax.ShapeDtypeStruct((1, 1, 1), jnp.complex128)
-        return jax.ffi.ffi_call(
-            "lorrax_lg_project", (out_spec, out_spec), vmap_method="sequential",
-        )(
-            z1, z1,
-            jnp.int32(0), jnp.int32(0),
-            jnp.zeros((1, 1), jnp.int32), jnp.zeros((1, 1), jnp.int32),
-            jnp.zeros((1, 1, 3), jnp.int32),
-            jnp.asarray([0, 1], dtype=jnp.int32),
-            jnp.asarray([0], dtype=jnp.int32),
-            jnp.asarray([0], dtype=jnp.int32),
-            jnp.asarray([0], dtype=jnp.int32),
-            jnp.asarray([1.0], dtype=jnp.float64),
-            jnp.zeros((1, 3), jnp.float64),
-            jnp.zeros((1, 3), jnp.int32),
-            partner_transposed=0,
-            cubin_dir=cubin_dir,
-        )
-
-    return jax.jit(_run)
-
-
-@lru_cache(maxsize=8)
-def _active_subspace_prewarm_program(cubin_dir: str):
-    """Tiny 1x1 ``lorrax_active_subspace_store`` FFI program to warm its RTC image cache."""
-    def _run():
-        v = jnp.zeros((1, 1), jnp.complex128)
-        hv = jnp.zeros((1, 1), jnp.complex128)
-        p = jnp.zeros((1, 1), jnp.complex128)
-        hp = jnp.zeros((1, 1), jnp.complex128)
-        rng = jnp.zeros((2,), jnp.int32)
-        spec = jax.ShapeDtypeStruct((1, 1), jnp.complex128)
-        return jax.ffi.ffi_call(
-            "lorrax_active_subspace_store", (spec, spec),
-            input_layouts=[(0, 1), (0, 1), (0, 1), (0, 1), (0,)],
-            output_layouts=[(0, 1), (0, 1)],
-            input_output_aliases={0: 0, 1: 1},
-            vmap_method="sequential",
-        )(v, hv, p, hp, rng, cubin_dir=cubin_dir)
-
-    return jax.jit(_run)
-
-
 def _prewarm_rtc_ffi_target(
     mesh: Mesh,
     *,
     tag: str,
     target: str,
     cache_subdir: str,
-    prefix: str,
-    build_program,
+    c_symbol: str,
     leader_rank: int | None = None,
     probe_fn=None,
 ) -> bool:
-    """Cache-warm-fast, lockstep-compiled RTC FFI prewarm for CUDA & ROCm targets.
+    """Pure-C background RTC prebuild for CUDA & ROCm targets (zero JAX compiles).
 
-    Returns ``True`` when this process compiled/executed a cold prewarm, and
-    ``False`` on CPU, unsupported legs, or the zero-cost cache-warm fast path.
+    Spawns a tracked daemon thread running ``c_symbol(dev_id, cache_dir, why, len)``
+    via pure-CPU ``rtc::try_precompile`` on the owning leader rank.  Exact keyed
+    cache existence (``rtc::exists(prep.path)``) and directory creation happen in
+    C++ on the owner thread only, so non-owner ranks perform zero filesystem I/O,
+    stale/cross-arch images never cause false-warm skips, and ``finally:`` always
+    registers KV-store coordination at ``P > 1``.
+
+    Returns ``True`` when this process spawned a background prebuild, and
+    ``False`` on CPU, unsupported/older legs, or non-owner ranks.
     """
     if _XLA_REFERENCE or mesh is None or not hasattr(mesh, "devices"):
         return False
     try:
+        import ctypes
         from ffi.common import ffi_loader
         from ffi.gate import mesh_ffi_platform
         from lxkit import user_cache_dir
@@ -3320,82 +3228,68 @@ def _prewarm_rtc_ffi_target(
             ok, _why = ffi_loader.probe_target(target, plat)
         if not ok:
             return False
-        cdir = str(user_cache_dir(cache_subdir))
-        try:
-            os.makedirs(cdir, exist_ok=True)
-        except OSError:
+        lib = ffi_loader.loaded_lib(plat) or ffi_loader.get_lib(plat)
+        c_prebuild = _rtc_cfunc(lib, c_symbol, plat)
+        if c_prebuild is None:
             return False
-        local_warm = _has_cached_rtc_image(cdir, prefix)
+        cdir = str(user_cache_dir(cache_subdir))
+
+        dev_id = int(getattr(_local_mesh_dev(mesh), "local_hardware_id", 0) or 0)
+        cdir_b = cdir.encode()
+
+        def _run_rtc_prebuild() -> None:
+            why = ctypes.create_string_buffer(4096)
+            try:
+                c_prebuild(dev_id, cdir_b, why, len(why))
+            except Exception:  # noqa: BLE001
+                pass
+
         n_proc = int(jax.process_count())
         if n_proc <= 1:
-            if local_warm:
-                return False
-            dev = _local_mesh_dev(mesh)
-            with jax.default_device(dev):
-                out = build_program(cdir)()
-                jax.block_until_ready(out)
+            _spawn_rocm_c_prewarm(_run_rtc_prebuild, name=f"lorrax-rtc-{tag}-prewarm")
             return True
-
-        need_prewarm = not local_warm
-        if _prewarm_kv_client() is not None:
-            from ffi.common.broadcast import reduce_bytes_to_all
-            _RTC_FFI_PREP_SEQ[0] += 1
-            agreed = reduce_bytes_to_all(
-                np.asarray([int(need_prewarm)], dtype=np.uint8),
-                key=f"lorrax/rtc_prewarm/{tag}/v1/{_RTC_FFI_PREP_SEQ[0]}",
-                reduce=lambda rows: np.asarray(
-                    [int(any(int(r[0]) for r in rows))], dtype=np.uint8),
-            )
-            need_prewarm = bool(int(agreed[0]))
-        if not need_prewarm:
-            return False
 
         _shared, eff_rank, eff_world, host_tag = _cubin_cache_locality(cdir)
         owner = 0 if leader_rank is None else (int(leader_rank) % max(1, eff_world))
-        dev = _local_mesh_dev(mesh)
         scope = _prewarm_scope_digest(f"rtc_{tag}", plat, cdir, host_tag)
-        ran_ok = False
-        # Lockstep lower/compile across every rank (0 compile-agreement divergence),
-        # then execute only on the owning leader rank; always register coordination
-        # in finally: so an owner error never hangs peer ranks in wait_prewarm_ready().
+        worker: threading.Thread | None = None
         try:
-            with jax.default_device(dev):
-                compiled = build_program(cdir).lower().compile()
-                if eff_rank == owner:
-                    out = compiled()
-                    jax.block_until_ready(out)
-                    ran_ok = True
+            if eff_rank == owner:
+                worker = _spawn_rocm_c_prewarm(_run_rtc_prebuild, name=f"lorrax-rtc-{tag}-prewarm")
         finally:
-            _register_prewarm_coordination(
-                scope, (owner,), drain_fn=(lambda: None), my_rank=eff_rank, platform=plat,
+            drain = (
+                (lambda _th=worker: _drain_rocm_prewarm_threads(_th))
+                if worker is not None
+                else (lambda: None)
             )
-        return ran_ok
+            _register_prewarm_coordination(
+                scope, (owner,), drain_fn=drain, my_rank=eff_rank, platform=plat,
+            )
+        return worker is not None
     except Exception:  # noqa: BLE001
         return False
 
 
 def prewarm_active_gemm(mesh: Mesh, *, leader_rank: int | None = None) -> bool:
-    """Warm the ``lorrax_active_gemm_device`` NVRTC/hipRTC image cache (zero-cost when warm)."""
+    """Warm the ``lorrax_active_gemm_device`` NVRTC/hipRTC image cache via pure-C prebuild."""
     return _prewarm_rtc_ffi_target(
         mesh,
         tag="active_gemm",
         target="lorrax_active_gemm_device_out",
         cache_subdir="active_gemm",
-        prefix="active_gemm_",
-        build_program=_active_gemm_prewarm_program,
+        c_symbol="lrx_active_gemm_prebuild",
         leader_rank=leader_rank,
     )
 
 
 def prewarm_lg_project(mesh: Mesh, *, leader_rank: int | None = None) -> bool:
-    """Warm the ``lorrax_lg_project`` NVRTC/hipRTC image cache (zero-cost when warm)."""
+    """Warm the ``lorrax_lg_project`` NVRTC/hipRTC image cache via pure-C prebuild."""
     return _prewarm_rtc_ffi_target(
         mesh,
         tag="lg_project",
         target="lorrax_lg_project",
         cache_subdir="lg_project",
-        prefix="lg_project_",
-        build_program=_lg_project_prewarm_program,
+        c_symbol="lrx_lg_project_prebuild",
         leader_rank=leader_rank,
     )
 
@@ -3410,14 +3304,13 @@ def _probe_distrib_la_target(target: str, plat: str) -> bool:
 
 
 def prewarm_active_subspace(mesh: Mesh, *, leader_rank: int | None = None) -> bool:
-    """Warm the ``lorrax_active_subspace`` NVRTC/hipRTC image cache (zero-cost when warm)."""
+    """Warm the ``lorrax_active_subspace`` NVRTC/hipRTC image cache via pure-C prebuild."""
     return _prewarm_rtc_ffi_target(
         mesh,
         tag="active_subspace",
         target="lorrax_active_subspace_store",
         cache_subdir="active_subspace",
-        prefix="active_dev_",
-        build_program=_active_subspace_prewarm_program,
+        c_symbol="lrx_active_subspace_prebuild",
         leader_rank=leader_rank,
         probe_fn=_probe_distrib_la_target,
     )
@@ -3641,6 +3534,7 @@ def prewarm_gw_kgrid(
                     targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 1))
                 targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 2))
         if not any(t is not None for t in targets):
+            _prewarm_aux_rtc()
             return
         leaders = tuple(sorted({i % eff_world for i, t in enumerate(targets) if t is not None}))
         my_targets = [

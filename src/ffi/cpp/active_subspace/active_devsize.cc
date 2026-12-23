@@ -14,12 +14,15 @@
 // the shifted, reflected capacity matrix through lorrax_rocsolver_batched_eigh (no size read).
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 
+#include "../common/c_abi.h"
 #include "../common/ffi_helpers.h"
 #include "../common/gpu_runtime.h"
 #include "../common/rtc_build.h"
@@ -53,15 +56,12 @@ static ffi::Error fail(const char* gate, const std::string& why,
 
 struct Fns { rtc::Function f[kCount]; };
 
-static ffi::Error kernels(std::string_view cache_dir, const Fns** out) {
-    static std::mutex mu;
-    static std::map<int, Fns> cache;
-    static std::map<int, std::string> failed;
-    int dev = 0;
-    LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
-    std::lock_guard<std::mutex> lock(mu);
-    if (auto it = cache.find(dev); it != cache.end()) { *out = &it->second; return ffi::Error::Success(); }
-    if (auto it = failed.find(dev); it != failed.end()) return fail("active-dev-build", "(cached failure) " + it->second);
+struct Prepared {
+    rtc::Program prog;
+    std::string dir, path, key_hex;
+};
+
+static ffi::Error prepare_program(int dev, std::string_view cache_dir, Prepared* out) {
     std::string arch;
     LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
     rtc::Program prog;
@@ -74,9 +74,27 @@ static ffi::Error kernels(std::string_view cache_dir, const Fns** out) {
     const std::string dir(cache_dir);
     std::string path;
     if (!dir.empty()) path = dir + "/active_dev_" + rtc::arch_tag(arch) + "_" + key_hex + rtc::kImageExt;
+    out->prog = std::move(prog);
+    out->dir = dir;
+    out->path = std::move(path);
+    out->key_hex = key_hex;
+    return ffi::Error::Success();
+}
+
+static ffi::Error kernels(std::string_view cache_dir, const Fns** out) {
+    static std::mutex mu;
+    static std::map<int, Fns> cache;
+    static std::map<int, std::string> failed;
+    int dev = 0;
+    LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
+    std::lock_guard<std::mutex> lock(mu);
+    if (auto it = cache.find(dev); it != cache.end()) { *out = &it->second; return ffi::Error::Success(); }
+    if (auto it = failed.find(dev); it != failed.end()) return fail("active-dev-build", "(cached failure) " + it->second);
+    Prepared prep;
+    FFI_RETURN_IF_ERROR(prepare_program(dev, cache_dir, &prep));
     rtc::Image img;
     std::string where, err;
-    if (!rtc::build(prog, dir, path, key_hex, &img, &where, &err)) {
+    if (!rtc::build(prep.prog, prep.dir, prep.path, prep.key_hex, &img, &where, &err)) {
         failed.emplace(dev, where + " -- " + err);
         return fail("active-dev-build", where + " -- " + err);
     }
@@ -299,6 +317,23 @@ static ffi::Error store(lrx::gpu::Stream s, B v, B hv, B p, B hp, I range, R out
 }
 
 }  // namespace lorrax_ffi::active_dev
+
+extern "C" int LRX_C_ENTRY(lrx_active_subspace_prebuild)(
+    int dev, const char* cache_dir, char* why, int why_len) {
+    auto say = [&](const std::string& m) {
+        if (why && why_len > 0) std::snprintf(why, static_cast<size_t>(why_len), "%s", m.c_str());
+        return 1;
+    };
+    if (!cache_dir || !*cache_dir) return say("cache_dir is empty");
+    if (dev < 0 && lrx::gpu::get_device(&dev) != lrx::gpu::kSuccess)
+        return say("could not query device");
+    lorrax_ffi::active_dev::Prepared prep;
+    const xla::ffi::Error e = lorrax_ffi::active_dev::prepare_program(dev, cache_dir, &prep);
+    if (!e.success()) return say(e.message());
+    if (!prep.path.empty() && !lorrax_ffi::rtc::exists(prep.path))
+        (void)lorrax_ffi::rtc::try_precompile(prep.prog, prep.dir, prep.path, prep.key_hex);
+    return 0;
+}
 
 using namespace lorrax_ffi::active_dev;
 namespace xffi = ::xla::ffi;

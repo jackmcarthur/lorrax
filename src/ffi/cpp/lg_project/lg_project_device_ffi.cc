@@ -13,7 +13,9 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 
+#include "../common/c_abi.h"
 #include "../common/ffi_helpers.h"
 #include "../common/gpu_runtime.h"
 #include "../common/rtc_build.h"
@@ -47,17 +49,12 @@ static std::mutex g_mu;
 static std::map<int, Kernels> g_cache;
 static std::map<int, std::string> g_fail;
 
-static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
-    int dev = 0;
-    LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
-    std::lock_guard<std::mutex> lock(g_mu);
-    if (auto it = g_cache.find(dev); it != g_cache.end()) {
-        *out = it->second;
-        return ffi::Error::Success();
-    }
-    if (auto it = g_fail.find(dev); it != g_fail.end()) {
-        return fail("lg-project-build", "(cached failure) " + it->second, ffi::ErrorCode::kInternal);
-    }
+struct Prepared {
+    rtc::Program prog;
+    std::string arch, dir, path, key_hex;
+};
+
+static ffi::Error prepare_program(int dev, std::string_view cache_dir, Prepared* out) {
     std::string arch;
     LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
 
@@ -81,16 +78,37 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
         name << dir << "/lg_project_" << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
         path = name.str();
     }
+    out->prog = std::move(prog);
+    out->arch = std::move(arch);
+    out->dir = dir;
+    out->path = std::move(path);
+    out->key_hex = key_hex;
+    return ffi::Error::Success();
+}
+
+static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
+    int dev = 0;
+    LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (auto it = g_cache.find(dev); it != g_cache.end()) {
+        *out = it->second;
+        return ffi::Error::Success();
+    }
+    if (auto it = g_fail.find(dev); it != g_fail.end()) {
+        return fail("lg-project-build", "(cached failure) " + it->second, ffi::ErrorCode::kInternal);
+    }
+    Prepared prep;
+    FFI_RETURN_IF_ERROR(prepare_program(dev, cache_dir, &prep));
     rtc::Image img;
     std::string where, err;
-    if (!rtc::build(prog, dir, path, key_hex, &img, &where, &err)) {
+    if (!rtc::build(prep.prog, prep.dir, prep.path, prep.key_hex, &img, &where, &err)) {
         g_fail.emplace(dev, where + " -- " + err);
         return fail("lg-project-build", where + " -- " + err, ffi::ErrorCode::kInternal);
     }
     if (!img.from_disk) {
         std::fprintf(stderr, "[lg_project] " LRX_RTC_API " %s %s in %.1f ms%s\n",
                      img.rebuilt_bad ? "rebuilt (cached image refused)" : "built",
-                     arch.c_str(), img.ms, img.stored ? " (stored)" : "");
+                     prep.arch.c_str(), img.ms, img.stored ? " (stored)" : "");
     }
     Kernels ks;
     ks.z0 = img.fn;
@@ -266,6 +284,23 @@ static ffi::Error Dispatch(
 }
 
 }  // namespace lorrax_ffi::lg_project
+
+extern "C" int LRX_C_ENTRY(lrx_lg_project_prebuild)(
+    int dev, const char* cache_dir, char* why, int why_len) {
+    auto say = [&](const std::string& m) {
+        if (why && why_len > 0) std::snprintf(why, static_cast<size_t>(why_len), "%s", m.c_str());
+        return 1;
+    };
+    if (!cache_dir || !*cache_dir) return say("cache_dir is empty");
+    if (dev < 0 && lrx::gpu::get_device(&dev) != lrx::gpu::kSuccess)
+        return say("could not query device");
+    lorrax_ffi::lg_project::Prepared prep;
+    const xla::ffi::Error e = lorrax_ffi::lg_project::prepare_program(dev, cache_dir, &prep);
+    if (!e.success()) return say(e.message());
+    if (!prep.path.empty() && !lorrax_ffi::rtc::exists(prep.path))
+        (void)lorrax_ffi::rtc::try_precompile(prep.prog, prep.dir, prep.path, prep.key_hex);
+    return 0;
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     LgProjectFfi, lorrax_ffi::lg_project::Dispatch,

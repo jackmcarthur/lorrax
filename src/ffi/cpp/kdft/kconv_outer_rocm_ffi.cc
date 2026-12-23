@@ -51,11 +51,10 @@ namespace lorrax_ffi::kconv_outer_rocm {
 
 static constexpr long long kLds = LRX_LEG_BLOCK_LDS;   // the leg's block LDS (common/leg.h; 64 KiB on ROCM)
 static constexpr int kAxisMax = 40;                     // the stage's direct-DFT line (KDFT_KBOX_AXIS_MAX)
-static constexpr int kThreads = 512;                    // primary block size (8 wavefronts = 2 waves/SIMD on gfx90a)
-static constexpr int kThreads1024 = 1024;               // high-occupancy full-LDS block size (16 waves = 4 waves/SIMD)
+static constexpr int kThreads = 512;                    // primary block size (8 wavefronts = 2 waves/SIMD on gfx90a -> 256 unified regs)
 static constexpr int kAccMax = 32;                      // scalar decode accumulators per thread (complex)
-static constexpr int kMfmaTileMax = 8;                  // <= 128 AGPRs/lane at 512 threads (<= 256 total regs, 0 spills)
-static constexpr int kMfmaTileMaxHighOcc = 4;           // <= 64 AGPRs/lane at 1024 thr or 2 blks/CU (<= 128 total regs)
+static constexpr int kMfmaTileMax = 8;                  // <= 128 AGPRs/lane at 512 threads, minb=1 (<= 256 total regs, 0 spills)
+static constexpr int kMfmaTileMaxHighOcc = 2;           // <= 32 AGPRs/lane at 512 threads, minb=2 (<= 128 total regs, >= 96 VGPR headroom)
 static constexpr int kMaxCBlocks = 8;                   // max c-chunks in MFMA decode (up to NC<=128 at NK=64)
 
 static ffi::Error fail(const char* gate, const std::string& why,
@@ -253,20 +252,12 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
         const Tile mt = plan_tile(nkx, nky, nkz, reg_mode, bank_xor, /*use_mfma=*/true);
         if (mt.xb >= 4 && mt.yb >= 4) {
             const int mb16 = (nc + 15) / 16;
-            // Full-LDS MFMA grids with max_axis <= 6 (e.g. 4x4x4, 6x6x1, 4x4x3): unlock 1024
-            // threads (NW=16, 4 waves/SIMD = 16 waves/CU) when KW <= 4 (<= 64 AGPRs, <= 128 total
-            // regs -> 0 spills, 2x occupancy, 1-pass load_t and FFT).
-            int cand_thr = kThreads;
-            int tile_max = kMfmaTileMax;
-            if (mt.bpc == 1 && max_axis <= 6) {
-                constexpr int nw16 = kThreads1024 / 64;
-                const int kw16 = (nk + nw16 - 1) / nw16;
-                if (kw16 <= kMfmaTileMaxHighOcc) {
-                    cand_thr = kThreads1024;
-                    tile_max = kMfmaTileMaxHighOcc;
-                }
-            }
-            const int nw = cand_thr / 64;
+            // Always run MFMA decode at 512 threads (NW=8, WPE=2 when minb=1 -> 256 unified
+            // VGPR+AGPR regs on gfx90a).  1024 threads forces WPE=4 (128 unified regs), which
+            // spilled 372-464 B/thread across conv_pair + 64 MFMA acc regs on 4x4x4.
+            constexpr int cand_thr = kThreads;
+            constexpr int tile_max = kMfmaTileMax;
+            constexpr int nw = cand_thr / 64;
             const int kw = (nk + nw - 1) / nw;
             if (kw <= tile_max) {
                 const int cand_mb = std::min(mb16, std::max(1, tile_max / kw));
@@ -325,16 +316,16 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
         e_kc = static_cast<int>(cand);
     }
     // Occupancy target (blocks/CU):
-    //   * MFMA half-LDS (bpc >= 2, threads <= 512): minb = 2 (16 waves/CU = 4 waves/SIMD, 128 reg cap)
-    //     when AGPRs fit with >= 64 VGPR headroom (<= 64 AGPR for max_axis <= 6, <= 32 AGPR for <= 8).
-    //   * MFMA full-LDS 1024-thr: minb = 1 (already 16 waves/CU = 4 waves/SIMD via LRX_WAVES_PER_EU).
+    //   * MFMA decode (512 thr): minb = 2 (WPE=4, 128 unified regs) ONLY when half-LDS AND
+    //     kw*mb <= kMfmaTileMaxHighOcc (<= 32 AGPRs -> >= 96 ArchVGPR headroom, matching
+    //     active_gemm); all larger grids (5x5x1, 4x4x4, 6x6x1, 8x8x1) use minb = 1 (WPE=2,
+    //     256 unified regs = 8 waves/CU) for zero scratch spill.
     //   * U / scalar decode: minb = 2 when half-LDS, threads <= 512, max_axis <= 8, and e_kc <= 12.
     const int kw_used = use_mfma ? ((nk + (threads / 64) - 1) / (threads / 64)) : 0;
     int minb = 1;
     if (use_mfma) {
-        if (t.bpc >= 2 && threads <= kThreads &&
-            ((max_axis <= 6 && kw_used * mb_chunk <= kMfmaTileMaxHighOcc) ||
-             (max_axis <= 8 && kw_used * mb_chunk <= 2))) {
+        if (t.bpc >= 2 && threads <= kThreads && max_axis <= 8 &&
+            kw_used * mb_chunk <= kMfmaTileMaxHighOcc) {
             minb = 2;
         }
     } else if (t.bpc >= 2 && threads <= kThreads && max_axis <= 8 && (nc == 0 || e_kc <= 12)) {
@@ -360,7 +351,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int 
                  "-DLRX_NC_CHUNK=" + std::to_string(nc_chunk),
                  "-DLRX_E_KC=" + std::to_string(e_kc),
                  "-DLRX_SADDR32=" + std::to_string(saddr32)};
-    prog.extra_key = "kconv-outer-v6";
+    prog.extra_key = "kconv-outer-v7";
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
@@ -547,8 +538,9 @@ static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocato
     const long long n_cblk = b->n_cblk;
     const long long citems = n_cblk * items;
     const long long slot_bytes = nk * b->nc_chunk * b->tile.yb * 16;
-    // Half-LDS MFMA with minb=2 achieves 2 resident blocks/CU (16 waves/CU); full-LDS 1024-thr
-    // MFMA runs 1 block/CU (16 waves/CU); scalar half-LDS decode with minb=2 runs up to 1024/threads.
+    // Half-LDS MFMA with minb=2 (kw*mb <= 2) achieves 2 resident blocks/CU (16 waves/CU);
+    // 512-thr MFMA with minb=1 (WPE=2, 0 spills) runs 1 block/CU (8 waves/CU);
+    // scalar half-LDS decode with minb=2 runs up to 1024/threads blocks/CU.
     const int eff_bpc = b->use_mfma
         ? std::min(b->tile.bpc, b->minb)
         : std::min(b->tile.bpc, std::max(1, (b->minb >= 2 ? 1024 : 512) / b->threads));

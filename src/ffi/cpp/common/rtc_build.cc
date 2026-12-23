@@ -611,6 +611,12 @@ static bool disk_store(const std::string& dir, const std::string& path, const st
 static bool compile(const Program& p, std::vector<char>* image, std::string* where, std::string* err) {
     const RtcApi& rtc = rtc_api();
     if (!rtc.ok) { *where = LRX_RTC_API " resolve"; *err = rtc.err; return false; }
+#if defined(LRX_LEG_ROCM)
+    // Serialize in-process hipRTC/libamd_comgr compiles across background prewarm threads;
+    // cross-rank parallelism uses separate OS processes so multi-rank prewarm stays fully parallel.
+    static std::mutex rocm_rtc_mu;
+    std::lock_guard<std::mutex> rocm_lk(rocm_rtc_mu);
+#endif
     std::vector<std::string> o = p.defs;
     for (const auto& inc : p.includes) o.push_back("-I" + inc);
     std::vector<const char*> opts;
