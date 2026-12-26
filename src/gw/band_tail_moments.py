@@ -207,49 +207,51 @@ def nonlocal_powers(beta_r, coupling, v_loc, *, cart, index):
     return np.concatenate([np.asarray(x[:, idx]) for x in b]), c
 
 
-def _atom_kernel(orbitals_on_sphere, points, *, n_k, n_r, e_ref):
-    """``K_kappa(s, s')`` (3, n_s, n_s), real, of one atom."""
+def _atom_kernel(orbitals_on_sphere, points, *, n_k, n_r, e_ref, tol):
+    """``(basis (n_s, r), kernel (3, r, r))``, real, of one atom.
+
+    The orbitals are first expanded in a few local functions, ``psi = sum_a g_a phi_a``;
+    every kernel then lives in the span of the products ``phi_a(s) b_x(s)``.  No matrix
+    over pairs of grid points is formed.
+    """
     _, pos, b, c = points
-    ns, m = c.shape[1], len(pos)
     x, w = [], []
     for k_crys, u_s, f, eps in orbitals_on_sphere:
         x.append(u_s * np.exp(2j * np.pi * (pos @ np.asarray(k_crys))))
         w.append(np.asarray(f)[None] * (e_ref - np.asarray(eps))[None] ** np.arange(3)[:, None])
     x, w = np.concatenate(x), np.concatenate(w, axis=1) / n_k          # (i, spin, s), (3, i)
-    out = np.zeros((3, m, m))
-    for s1 in range(ns):
-        for s2 in range(ns):
-            rho = [(x[:, s1].conj() * w[p][:, None]).T @ x[:, s2] for p in range(3)]
-            n_m = [b.T @ (c[q, s1, s2] @ b.conj()) for q in range(3)]
-            for kappa in (1, 2, 3):
-                for q in range(1, kappa + 1):
-                    out[kappa - 1] += comb(kappa, q) * (rho[kappa - q] * n_m[q - 1]).real
-    return out / n_r**2
-
-
-def _common_range(k3, tol: float, sketch: int = 192) -> np.ndarray:
-    """Orthonormal real basis of the joint range of the three symmetric kernels."""
-    m = k3.shape[-1]
-    scaled = [k / s for k, s in zip(k3, np.linalg.norm(k3.reshape(3, -1), axis=1)) if s > 0]
+    n_i, ns, m = x.shape
+    rows = (x * np.sqrt(w[0])[:, None, None]).reshape(n_i * ns, m)
+    rows = np.concatenate([rows.real, rows.imag])
+    ev, u = np.linalg.eigh(rows @ rows.T)
+    keep = ev > tol**2 * ev[-1]
+    phi = (u[:, keep] / np.sqrt(ev[keep])).T @ rows                    # (n_phi, n_s), orthonormal
+    g = x @ phi.T                                                      # (i, spin, n_phi)
+    # Real up to the unpaired Nyquist plane of an even grid.
+    if np.abs(b.imag).max() > 1.0e-3 * np.abs(b.real).max():
+        raise ValueError("band tail: projectors on the grid must be real functions")
+    products = (phi[:, None, :] * b.real[None]).reshape(-1, m)
+    q, r = np.linalg.qr(products.T)
+    n_f = products.shape[0]
+    small = np.zeros((3, q.shape[1], q.shape[1]))
+    for kappa in (1, 2, 3):
+        core = np.zeros((n_f, n_f))
+        for p in range(1, kappa + 1):
+            theta = np.einsum("i,isa,itb->stab", w[kappa - p], g.conj(), g, optimize=True)
+            core += comb(kappa, p) * np.einsum(
+                "stab,stxy->axby", theta, c[p - 1], optimize=True).real.reshape(n_f, n_f)
+        small[kappa - 1] = r @ (0.5 * (core + core.T)) @ r.T / n_r**2
+    scaled = [k / s for k, s in zip(small, np.linalg.norm(small.reshape(3, -1), axis=1)) if s > 0]
     if not scaled:
-        return np.zeros((m, 1))
-    rng = np.random.default_rng(0)
-    while True:
-        # Randomized range finder: the kernels have rank ~100 on ~1000 points.
-        n_y = min(m, sketch)
-        y = np.concatenate([k @ rng.standard_normal((m, n_y)) for k in scaled], axis=1)
-        q = np.linalg.qr(y)[0] if n_y < m else np.eye(m)
-        small = [q.T @ k @ q for k in scaled]
-        ev, u = np.linalg.eigh(sum(k @ k.T for k in small))
-        keep = ev > tol**2 * ev[-1]
-        if n_y == m or keep.sum() < 0.8 * n_y:
-            return q @ u[:, keep]
-        sketch *= 2
+        return np.zeros((m, 1)), np.zeros((3, 1, 1))
+    ev, u = np.linalg.eigh(sum(k @ k for k in scaled))
+    u = u[:, ev > tol**2 * ev[-1]]
+    return q @ u, np.stack([u.T @ k @ u for k in small])
 
 
 def sphere_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float,
                    tol: float = 1.0e-6) -> SphereKernels:
-    """Assemble and compress ``K_kappa`` of every atom from the occupied orbitals.
+    """Assemble ``K_kappa`` of every atom, in a small basis, from the occupied orbitals.
 
     ``atoms`` is a list of ``(index, position, b, c)``: the points of
     :func:`sphere_points` with the powers of :func:`nonlocal_powers` (``b`` at those
@@ -258,18 +260,17 @@ def sphere_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float,
     ``(n_occ, n_spin, n_s)``, the periodic parts at the points of atom ``a``, normalized
     to ``mean |u|^2 = 1``.  ``tol`` is the relative weight dropped by the basis.
     """
-    raw = [_atom_kernel([(k, u[a], f, eps) for k, u, f, eps in orbitals], pts,
-                        n_k=n_k, n_r=n_r, e_ref=e_ref) for a, pts in enumerate(atoms)]
-    bases = [_common_range(k3, tol) for k3 in raw]
-    n_s, r = max(len(a[0]) for a in atoms), max(u.shape[1] for u in bases)
+    built = [_atom_kernel([(k, u[a], f, eps) for k, u, f, eps in orbitals], pts,
+                          n_k=n_k, n_r=n_r, e_ref=e_ref, tol=tol) for a, pts in enumerate(atoms)]
+    n_s, r = max(len(a[0]) for a in atoms), max(u.shape[1] for u, _ in built)
     index = np.zeros((len(atoms), n_s), np.int32)
     position = np.zeros((len(atoms), n_s, 3))
     basis = np.zeros((len(atoms), n_s, r))
     kernel = np.zeros((3, len(atoms), r, r))
-    for a, (pts, k3, u) in enumerate(zip(atoms, raw, bases)):
+    for a, (pts, (u, k3)) in enumerate(zip(atoms, built)):
         m, q = u.shape
         index[a, :m], position[a, :m], basis[a, :m, :q] = pts[0], pts[1], u
-        kernel[:, a, :q, :q] = np.stack([u.T @ k @ u for k in k3])
+        kernel[:, a, :q, :q] = k3
     return SphereKernels(index, position, basis, kernel)
 
 
