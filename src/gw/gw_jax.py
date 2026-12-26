@@ -1359,6 +1359,20 @@ def _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_res
     emit_milestone("Certified packed 4x4 static photon screening", details=details)
 
 
+def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, mode, sym, wfn, wfns, mesh_xy):
+    """The W model on the tail-weakened Coulomb matrix, then the tail's common poles."""
+    from .band_tail import build_band_tail, finish_band_tail, validate_band_tail
+    validate_band_tail(config, meta, sym, mode, self_consistent=False)
+    tail = build_band_tail(
+        wfns, wfn, meta, config, sym=sym, V_q=V_q,
+        zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
+    _close_hl_zeta_source(isdf)
+    W_by_role = screen(V_q_scr=tail.v_screen)
+    finish_band_tail(tail, W_by_role["tangential"], meta, config, sym=sym, mesh_xy=mesh_xy)
+    W_by_role["_band_tail"] = tail
+    return W_by_role
+
+
 def _run_oneshot_screening(
         V_q, bispinor_v_q_path, centroid_indices, config, e_ref, green_parent_carrier,
         head_resolver, isdf, material_class, mesh_xy, meta, mode, oneshot_head_response,
@@ -1457,7 +1471,13 @@ def _run_oneshot_screening(
                     W_by_role = {}
                 _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_response, report)
             else:
-                W_by_role = _screen()
+                from .band_tail import band_tail_enabled
+                if band_tail_enabled(config):
+                    W_by_role = _screen_with_band_tail(
+                        _screen, V_q, isdf, config=config, meta=meta, mode=mode, sym=sym,
+                        wfn=wfn, wfns=wfns_screening, mesh_xy=mesh_xy)
+                else:
+                    W_by_role = _screen()
             # Any screening rules not yet shown (e.g. probe rules) and the stage result.
             from .production_report import log_chi_rules
             log_chi_rules()

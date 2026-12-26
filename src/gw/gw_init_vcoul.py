@@ -936,8 +936,11 @@ def _compute_scalar_vq(
     )
     _cm_raw = getattr(cfg, "compute_mode", None)
     _is_hl_ppm = str(getattr(_cm_raw, "value", _cm_raw) or "").strip().lower() == "hl_ppm"
+    # The HL-PPM projection and the band tail of W read zeta(G) after this stage.
+    _want_zeta_later = _is_hl_ppm or bool(
+        getattr(getattr(cfg, "screening", None), "w_band_tail", False))
     _retain_hl_zeta = bool(
-        _is_hl_ppm
+        _want_zeta_later
         and hasattr(zeta_h5_path, "contract_v")
         and getattr(zeta_h5_path, "pending_file", None) is None
     )
@@ -1184,7 +1187,7 @@ def _compute_scalar_vq(
                     centroid_indices=_cent_idx_np,
                     vcoul_cutoff_ry=bare_ry,
                     print_fn=print_fn)
-                if extra_out is not None and _is_hl_ppm:
+                if extra_out is not None and _want_zeta_later:
                     if _retain_hl_zeta:
                         # Free GPU HBM of retained ZetaG.L_q before Stage 2 Screening
                         # and Stage 3 Sigma_x so HL-PPM matches gn_ppm HBM envelope.

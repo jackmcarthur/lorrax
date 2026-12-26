@@ -1410,6 +1410,8 @@ _DEFAULTS = {
     "screening_diagrams": "w_rpa",
     # WHERE THE W THAT SIGMA CONSUMES COMES FROM: ``compute`` | ``bgw_epsmat``.
     "screening_source": "compute",
+    # The bands above number_bands in W, from closure moments (gw.band_tail).
+    "w_band_tail": False,
     # BerkeleyGW-compatible first-order Methfessel-Paxton width, in eV.
     "occ_broadening": 0.0,
     "minimax_target_error": 1.0e-6,
@@ -2416,6 +2418,7 @@ def _input_response(
         diagrams=coerce_screening_diagrams(params["screening_diagrams"]),
         ladder_probe_chunk=env_ladder_probe_chunk(),
         source=str(params["screening_source"]).strip().lower(),
+        w_band_tail=bool(params["w_band_tail"]),
     )
     ppm = PPMConfig(
         model=("hl" if _cmode == ComputeMode.HL_PPM.value else "gn"),
@@ -3901,6 +3904,9 @@ class ScreeningConfig:
     # "bgw_epsmat" (BerkeleyGW's epsilon projected into the restart file
     # by gw.epsmat_cli mode = project).  Deck key: screening_source.
     source: str = "compute"
+    # Complete W with the bands above ``number_bands`` (gw.band_tail): static part in
+    # the Coulomb matrix, the rest as three common poles.  Deck key: w_band_tail.
+    w_band_tail: bool = False
 
     def __post_init__(self):
         if self.occ_broadening_ev < 0.0:

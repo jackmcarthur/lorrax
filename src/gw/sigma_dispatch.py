@@ -1857,6 +1857,13 @@ def _compute_mpa_sigma(
             wfns, fit_path, meta, mesh_xy, sigma_w_model=sigma_w_model,
             fit_identity=fit_identity, fit_digest=fit_digest,
             **body_options)
+    band_tail = W_by_role.get("_band_tail")
+    if band_tail is not None:
+        # W above number_bands: the same states, windows and band counts, so the
+        # extrapolation below sees one Sigma_c.
+        from .band_tail import add_band_tail_sigma
+        body = add_band_tail_sigma(
+            body, band_tail, wfns, meta, mesh_xy, config=config, options=body_options)
     head_diag = None
     if head is not None:
         if iteration_head is None:

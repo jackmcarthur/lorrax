@@ -5124,7 +5124,8 @@ def _prepare_restart_isdf(
         state_out["V_q_hyb_sr"] = V_q_hyb_sr
         state_out["zeta_backfilled"] = bool(zeta_backfilled)
         _cm_r = getattr(cfg, "compute_mode", None)
-        if str(getattr(_cm_r, "value", _cm_r) or "").strip().lower() == "hl_ppm":
+        if (str(getattr(_cm_r, "value", _cm_r) or "").strip().lower() == "hl_ppm"
+                or bool(getattr(getattr(cfg, "screening", None), "w_band_tail", False))):
             from file_io.paths import resolve_zeta_path
             _z_hl_disk = resolve_zeta_path(tmp_dir, for_write=False)
             _z_hl_exists = rank0_read_payload(
