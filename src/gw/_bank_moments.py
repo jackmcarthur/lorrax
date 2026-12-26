@@ -34,11 +34,15 @@ def _rb_attr(name: str, default=None):
 EVEN_MOMENT_TERMS = (((-1., 1, 0), (1., 0, 1)),
                      ((-1., 3, 0), (3., 2, 1), (-3., 1, 2), (1., 0, 3)))
 ODD_MOMENT_TERMS = (((1., 0, 0),), ((1., 2, 0), (-2., 1, 1), (1., 0, 2)))
+#: ``(E_u - E_f)^kappa`` for kappa = 0..3, all summed like the even totals. Used with
+#: weight 1 on every stored band for ``u`` (:func:`stored_band_moments`).
+CLOSURE_MOMENT_TERMS = (((1., 0, 0),), EVEN_MOMENT_TERMS[0],
+                        ((1., 2, 0), (-2., 1, 1), (1., 0, 2)), EVEN_MOMENT_TERMS[1])
 
 _MOMENT_PASS_PLANS: dict = {}
 
 
-def _charge_moment_passes(wfns, meta, mesh_xy, ordered: bool):
+def _charge_moment_passes(wfns, meta, mesh_xy, ordered: bool, n_even: int = 2):
     """Row passes of the 8-unique-G charge moment engine (``gw.subtile_stream.plan_passes``)."""
     parent = wfns.green_parent
     if parent is None:
@@ -49,14 +53,14 @@ def _charge_moment_passes(wfns, meta, mesh_xy, ordered: bool):
     n_rmu = int(meta.mu_basis.n_packed)
     ns = int(meta.nspinor)
     n_band = int(wfns.slices.nb_full)
-    key = (mesh_xy, kgrid, plan_obj, n_rmu, ns, n_band, bool(ordered))
+    key = (mesh_xy, kgrid, plan_obj, n_rmu, ns, n_band, bool(ordered), int(n_even))
     hit = _MOMENT_PASS_PLANS.get(key)
     if hit is not None:
         return hit
     py = int(mesh_xy.shape["y"])
     nk, n_parent = int(np.prod(kgrid)), int(plan_obj.n_parent)
     nu = n_rmu // py
-    acc_planes = 5 if ordered else 3
+    acc_planes = int(n_even) + (3 if ordered else 1)
     row_bytes = 16 * (2 * n_parent * ns * nu * ns + acc_planes * nk * nu
                       + n_parent * ns * n_band)
     plan = plan_passes(plan_obj.unfold_load_tables(), mesh_xy, ns=ns,
@@ -96,6 +100,7 @@ def _moment_band_ranges(f, u):
 def _build_charge_moment_kernel(
     mesh_xy, kgrid, face_shape, *, k_unfold_plan, layout, selected_q, ordered,
     band_ranges, stream_pass, sum_layout, plan, left_is_nmu: bool = False,
+    even_terms=EVEN_MOMENT_TERMS,
 ):
     """Build the 8-unique-G raw-parent charge moment jitted program."""
     from common.fft_helpers import make_flat_k_fftn
@@ -113,7 +118,8 @@ def _build_charge_moment_kernel(
     nk = int(np.prod(grid))
     nk_shape, nb_full, n_rmu, ns = (int(v) for v in face_shape)
     ordered = bool(ordered)
-    n_out = 4 if ordered else 2
+    n_even = len(even_terms)
+    n_out = n_even + (2 if ordered else 0)
     px = int(mesh_xy.shape["x"])
     R = int(plan.rows)
     selected_q = tuple(int(q) for q in selected_q)
@@ -137,13 +143,13 @@ def _build_charge_moment_kernel(
     neg_q_idx_np = _inv[nq:].astype(np.int32)
 
     by_b = [[] for _ in range(4)]
-    for o, terms in enumerate(EVEN_MOMENT_TERMS):
+    for o, terms in enumerate(even_terms):
         for c, a, b in terms:
             by_b[int(b)].append((int(a), int(o), float(c), False))
     if ordered:
         for o, terms in enumerate(ODD_MOMENT_TERMS):
             for c, a, b in terms:
-                by_b[int(b)].append((int(a), 2 + int(o), float(c), True))
+                by_b[int(b)].append((int(a), n_even + int(o), float(c), True))
     max_pairs = max(len(entries) for entries in by_b)
     pair_count_np = np.asarray([len(entries) for entries in by_b], dtype=np.int32)
     pair_a_np = np.zeros((4, max_pairs), dtype=np.int32)
@@ -321,14 +327,14 @@ def _build_charge_moment_kernel(
 
             acc_r, _ = jax.lax.scan(
                 step_b, acc_init, (b_idx_tbl, wu_stack), unroll=1)
-            even_r = (2.0 * jnp.real(acc_r[:2])).astype(jnp.complex128)
-            combined_r = jnp.concatenate((even_r, acc_r[2:]), axis=0) if ordered else even_r
+            even_r = (2.0 * jnp.real(acc_r[:n_even])).astype(jnp.complex128)
+            combined_r = jnp.concatenate((even_r, acc_r[n_even:]), axis=0) if ordered else even_r
             combined_q = jnp.swapaxes(
                 chi_fftn_batch(jnp.swapaxes(combined_r, 0, 1)), 0, 1)
             sel_q_d = jnp.asarray(selected_q_arr)
-            even_q = jnp.take(combined_q[:2], sel_q_d, axis=1)
+            even_q = jnp.take(combined_q[:n_even], sel_q_d, axis=1)
             if ordered:
-                odd_v = combined_q[2:]
+                odd_v = combined_q[n_even:]
                 odd_q = (jnp.conj(jnp.take(odd_v, jnp.asarray(gather_q_arr), axis=1))
                          - jnp.take(odd_v, jnp.asarray(reverse_q_arr), axis=1))
                 out = jnp.concatenate((even_q, odd_q), axis=0)
@@ -370,7 +376,7 @@ def _build_charge_moment_kernel(
 
 def _charge_moment_kernel(
     wfns, meta, *, mesh_xy, q_ids, ordered, band_ranges, stream_pass=False,
-    _force_sum_layout=None,
+    _force_sum_layout=None, even_terms=EVEN_MOMENT_TERMS,
 ):
     """Cached 8-unique-G charge moment program (raw-parent transport) with axis/face selection."""
     from ffi import ffi_dial_key
@@ -386,7 +392,7 @@ def _charge_moment_kernel(
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     face_shape = (int(parent.n_parent), int(wfns.slices.nb_full),
                   int(meta.mu_basis.n_packed), int(meta.nspinor))
-    plan = _charge_moment_passes(wfns, meta, mesh_xy, ordered)
+    plan = _charge_moment_passes(wfns, meta, mesh_xy, ordered, len(even_terms))
     selected_q = tuple(int(q) for q in q_ids)
     native = scratch_fn(wfns, meta, mesh_xy, None, rows=int(plan.rows))
     left_is_nmu = (wfns.green_parent.psi_mun is None)
@@ -397,7 +403,7 @@ def _charge_moment_kernel(
     key = ("charge_moments_8g", mesh_xy, kgrid, face_shape, parent_key,
            wfns.layout, selected_q, bool(ordered), band_ranges, bool(stream_pass),
            ffi_dial_key(), kconv_backend(mesh_xy, kgrid), int(native), _force_sum_layout,
-           left_is_nmu)
+           left_is_nmu, even_terms)
     kernel = stream_kernels.get(key)
     if kernel is None:
         def build(sum_layout):
@@ -405,7 +411,8 @@ def _charge_moment_kernel(
                 mesh_xy, kgrid, face_shape, k_unfold_plan=parent,
                 layout=wfns.layout, selected_q=selected_q, ordered=bool(ordered),
                 band_ranges=band_ranges, stream_pass=bool(stream_pass),
-                sum_layout=sum_layout, plan=plan, left_is_nmu=left_is_nmu)
+                sum_layout=sum_layout, plan=plan, left_is_nmu=left_is_nmu,
+                even_terms=even_terms)
         initial = _force_sum_layout or "axis"
         kernel = build(initial)
         stream_kernels[key] = kernel
@@ -503,6 +510,45 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
             total = term if total is None else total + term
         totals.append(total)
     return (*totals, census)
+
+
+def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute):
+    """``(1/N_k) sum f_i (E_a - E_i)^kappa`` over ALL stored bands ``a``, kappa = 0..3.
+
+    The occupied bands are among the final states: this is the stored part of a
+    completeness sum (:mod:`gw.band_tail`), which knows no Pauli factor.  Returns four
+    ``(nq, mu, mu)`` faces ``X`` in the orientation of chi0, so that ``H X H`` is the
+    moment between Coulomb-orthonormal fields.  Energies in Ry; time-reversal pairs
+    q and -q are averaged.
+    """
+    from common.collectives import device_put_process_local_cached
+    from ._bank_quadrature import _stream_scratch, response_weights, stream_weights
+    from .w_isdf import _w_solve_pref_scalar
+
+    energy, f, u, reference, _ = response_weights(wfns, meta)
+    if wfns.green_parent is None:
+        raise ValueError(
+            "GATE band_tail_parent: got: a wavefunction bundle without raw parents; want: the "
+            "production charge bundle; why: the stored-band moments use its row-pass kernel; "
+            "fix: band_tail = off.")
+    erel = energy - reference
+    stored = np.where(f + u > 0.0, 1.0, 0.0)
+    wf_stack = stream_weights(wfns, np.stack([f * erel ** a for a in range(4)]),
+                              mesh_xy, dtype=np.float64)
+    wu_stack = stream_weights(wfns, np.stack([stored * erel ** b for b in range(4)]),
+                              mesh_xy, dtype=np.float64)
+    # The Dyson prefactor turns the kernel's sum into 2 g_s / N_k times it; drop 2 g_s.
+    g_s = 2.0 / (max(1, int(getattr(meta, "nspin", 1))) * max(1, int(meta.nspinor_wfnfile)))
+    pref = device_put_process_local_cached(
+        np.asarray(_w_solve_pref_scalar(meta) / (2.0 * g_s), dtype=np.float64),
+        NamedSharding(mesh_xy, P()))
+    kernel, fixed, plan = _charge_moment_kernel(
+        wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(q_ids), ordered=False,
+        band_ranges=_moment_band_ranges(f, stored), stream_pass=False,
+        even_terms=CLOSURE_MOMENT_TERMS)
+    raw = execute(kernel, (*fixed, wf_stack, wu_stack, pref), "moment_correlation",
+                  runtime_bytes=_stream_scratch(wfns, meta, mesh_xy, None, rows=int(plan.rows)))
+    return tuple(raw[o] for o in range(len(CLOSURE_MOMENT_TERMS)))
 
 
 def _odd_moment_ratios(M0, M1, M2, M3):

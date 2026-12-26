@@ -141,16 +141,21 @@ def _closure(toy, g, coef, q, *, radius=3.3, nonlocal_part=True):
             idx, pos = btm.sphere_points(TAU[a], radius, (N,) * 3, AVEC)
             # The kernels want functions normalized like u: mean |u|^2 = 1.
             b, c = btm.nonlocal_powers(_ifft(_beta_g(np.zeros(3), a)), toy.e[a],
-                                       jnp.asarray(toy.v - e_ref), cart=CART)
-            atoms.append((idx, pos, b[:, idx], c))
+                                       jnp.asarray(toy.v - e_ref), cart=CART, index=idx)
+            atoms.append((idx, pos, b, c))
         us = []
         for k, gk, ck, f, eps in toy.states:
             u = toy.periodic(gk, ck).reshape(len(f), toy.ns, -1)
             us.append((k, [u[:, :, a[0]] for a in atoms], f, eps))
         kern = btm.sphere_kernels(us, atoms, n_k=len(us), n_r=N**3, e_ref=e_ref)
     plan = SphereBoxPlan.from_gvecs(g[:, 0], g[:, 1], g[:, 2], (N,) * 3)
+    # Pad the G list as the zeta sphere does: zero coefficients, a sentinel vector.
+    pad = 7
+    mask = np.arange(len(g) + pad) < len(g)
+    g = np.concatenate([g, np.full((pad, 3), 10**6)])
+    coef = np.pad(coef, ((0, 0), (0, pad)))
     left, right = btm.closure_rows(
-        jnp.asarray(coef), jnp.asarray(g), jnp.asarray(q), theta=theta,
+        jnp.asarray(coef), jnp.asarray(g), jnp.asarray(q), theta=theta, mask=jnp.asarray(mask),
         sphere=None if kern is None else tuple(
             jnp.asarray(x) for x in (kern.index, kern.position, kern.basis, kern.kernel)),
         grid=(N,) * 3, cart=jnp.asarray(CART), plan=plan)

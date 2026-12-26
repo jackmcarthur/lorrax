@@ -18,7 +18,7 @@ Nothing else about the measure is known.  This module turns the moments into
 
 Everything acts on stacks ``(b, n, n)``.  The dense operations come from the
 caller (:class:`DenseOps`), so the same formulas run on one device and on
-``P(None, 'x', 'y')`` faces.  Energies are in units of the edge: the caller passes
+``P(None, 'x', 'y')`` faces without ever replicating a matrix.  Energies are in units of the edge: the caller passes
 ``M_k / edge**k``, for which the edge is 1.
 """
 from __future__ import annotations
@@ -39,28 +39,34 @@ COMMON_NODES = (0.0, 0.62, 2.675)
 
 @dataclass(frozen=True)
 class DenseOps:
-    """The dense operations on ``(b, n, n)`` stacks: ``mm(a, b)``, ``solve(a, b)``
-    (``a x = b``, general ``a``) and ``eigh(a) -> (w, v)`` (ascending, columns)."""
+    """The dense operations on ``(b, n, n)`` stacks.
+
+    ``mm(a, b)``; ``solve(a, b)`` with ``a x = b`` for general ``a`` (operands stay
+    valid); ``eigh(a) -> (w, v)``, ascending, vectors as columns; ``dagger(a)``;
+    ``shift(a, c)`` = ``a + c * 1``.
+    """
 
     mm: Callable
     solve: Callable
     eigh: Callable
+    dagger: Callable
+    shift: Callable
 
 
 def local_ops() -> DenseOps:
     """Single-device operations (tests, and stacks that fit on one device)."""
-    return DenseOps(mm=jnp.matmul, solve=jnp.linalg.solve, eigh=jnp.linalg.eigh)
+    return DenseOps(
+        mm=jnp.matmul, solve=jnp.linalg.solve, eigh=jnp.linalg.eigh,
+        dagger=lambda a: jnp.conj(jnp.swapaxes(a, -1, -2)),
+        shift=lambda a, c: a + c * jnp.eye(a.shape[-1], dtype=a.dtype)[None])
 
 
-def _dagger(a):
-    return jnp.conj(jnp.swapaxes(a, -1, -2))
+def hermitian(ops: DenseOps, a):
+    """``(a + a^dagger) / 2``."""
+    return 0.5 * (a + ops.dagger(a))
 
 
-def _eye_like(a):
-    return jnp.eye(a.shape[-1], dtype=a.dtype)[None]
-
-
-def shifted_sum(ops: DenseOps, moments, shift, *, floor: float = 1.0e-11, dagger=_dagger):
+def shifted_sum(ops: DenseOps, moments, shift, *, floor: float = 1.0e-11):
     """Rayleigh-Ritz value of ``int dmu(x) / (x + shift)`` from ``M_0..M_3``.
 
     The trial space is ``{1, x}`` for every direction.  With ``K_pq = M_{p+q+1} +
@@ -71,18 +77,15 @@ def shifted_sum(ops: DenseOps, moments, shift, *, floor: float = 1.0e-11, dagger
     """
     m0, m1, m2, m3 = moments
     x = jnp.asarray(shift, dtype=m0.dtype)
-    ridge = floor * _eye_like(m0)
-    k11 = m1 + x * m0 + ridge
+    k11 = ops.shift(m1 + x * m0, floor)
     k12 = m2 + x * m1
     # Eliminate the first block, then the Schur complement of the second.
     y0 = ops.solve(k11, m0)
     y1 = ops.solve(k11, k12)
-    schur = m3 + x * m2 - ops.mm(k12, y1) + ridge
+    schur = ops.shift(m3 + x * m2 - ops.mm(k12, y1), floor)
     z = ops.solve(schur, m1 - ops.mm(k12, y0))
     out = ops.mm(m0, y0) + ops.mm(m1 - ops.mm(m0, y1), z)
-    if not jnp.iscomplexobj(shift):
-        out = 0.5 * (out + dagger(out))
-    return out
+    return out if jnp.iscomplexobj(shift) else hermitian(ops, out)
 
 
 def _psd_inverse_sqrt(ops: DenseOps, a, floor: float):
@@ -93,7 +96,7 @@ def _psd_inverse_sqrt(ops: DenseOps, a, floor: float):
     return v * jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, w, 1.0)), 0.0)[:, None, :]
 
 
-def confine_zeroth(ops: DenseOps, moments, *, floor: float = 1.0e-10, dagger=_dagger):
+def confine_zeroth(ops: DenseOps, moments, *, floor: float = 1.0e-10):
     """Move ``M_0`` into the interval ``L <= M_0 <= U`` set by ``M_1..M_3`` and the edge 1.
 
     Truncated Stieltjes problem in matrix form::
@@ -107,22 +110,22 @@ def confine_zeroth(ops: DenseOps, moments, *, floor: float = 1.0e-10, dagger=_da
     m0, m1, m2, m3 = moments
     r = _psd_inverse_sqrt(ops, m2, floor)
     lo = ops.mm(m1, r)
-    lo = ops.mm(lo, dagger(lo))
+    lo = ops.mm(lo, ops.dagger(lo))
     r = _psd_inverse_sqrt(ops, m3 - m2, floor)
     up = ops.mm(m2 - m1, r)
-    up = m1 - ops.mm(up, dagger(up))
+    up = m1 - ops.mm(up, ops.dagger(up))
     # Clip in the frame where U - L is the unit matrix.
-    w, v = ops.eigh(0.5 * (up - lo + dagger(up - lo)))
+    w, v = ops.eigh(hermitian(ops, up - lo))
     w = jnp.maximum(w, floor * jnp.maximum(jnp.max(w, axis=-1, keepdims=True),
                                            jnp.finfo(w.dtype).tiny))
     to_unit = v / jnp.sqrt(w)[:, None, :]
     from_unit = v * jnp.sqrt(w)[:, None, :]
-    inner = ops.mm(ops.mm(dagger(to_unit), m0 - lo), to_unit)
-    t, u = ops.eigh(0.5 * (inner + dagger(inner)))
+    inner = ops.mm(ops.mm(ops.dagger(to_unit), m0 - lo), to_unit)
+    t, u = ops.eigh(hermitian(ops, inner))
     g = ops.mm(from_unit, u)
-    new = lo + ops.mm(g * jnp.clip(t, 0.0, 1.0)[:, None, :], dagger(g))
+    new = lo + ops.mm(g * jnp.clip(t, 0.0, 1.0)[:, None, :], ops.dagger(g))
     moved = (jnp.sum(t < -1.0e-6, axis=-1), jnp.sum(t > 1.0 + 1.0e-6, axis=-1))
-    return 0.5 * (new + dagger(new)), moved
+    return hermitian(ops, new), moved
 
 
 def common_pole_weights(poles=COMMON_POLES, nodes=COMMON_NODES) -> np.ndarray:

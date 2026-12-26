@@ -172,12 +172,13 @@ def sphere_points(tau_crys, radius: float, grid, avec_cart):
     return flat.astype(np.int32), m / grid
 
 
-def nonlocal_powers(beta_r, coupling, v_loc, *, cart):
+def nonlocal_powers(beta_r, coupling, v_loc, *, cart, index):
     """``N_m = H_0^m - h_0^m`` of one atom as ``sum_xy b_x C_m b_y^dagger``.
 
     ``beta_r`` (n_beta, *grid): the projectors as periodic grid functions (K = 0);
-    ``coupling`` (ns, ns, n_beta, n_beta) in Ry.  Returns ``b`` (3 n_beta, N_r) =
-    ``(beta, h_0 beta, h_0^2 beta)`` and ``C`` (3, ns, ns, 3 n_beta, 3 n_beta).
+    ``coupling`` (ns, ns, n_beta, n_beta) in Ry; ``index`` the atom's sphere points.
+    Returns ``b`` (3 n_beta, n_s) = ``(beta, h_0 beta, h_0^2 beta)`` at those points and
+    ``C`` (3, ns, ns, 3 n_beta, 3 n_beta).
     """
     grid = tuple(int(n) for n in v_loc.shape)
     full = SphereBoxPlan.full(grid)
@@ -188,11 +189,11 @@ def nonlocal_powers(beta_r, coupling, v_loc, *, cart):
     for _ in range(2):
         g = full.rbox_to_compact(b[-1], norm="forward")
         b.append(full.compact_to_rbox(t * g, norm="forward") + v_loc * b[-1])
-    b = [np.asarray(x).reshape(len(beta_r), n_r) for x in b]
+    b = [x.reshape(int(beta_r.shape[0]), n_r) for x in b]
     e = np.asarray(coupling)
     ns, nb = e.shape[0], e.shape[2]
     # <beta | h_0^p | beta>, spin diagonal; products run over (projector, spin).
-    gam = [b[0].conj() @ b[p].T / n_r for p in range(2)]
+    gam = [np.asarray(jnp.conj(b[0]) @ b[p].T) / n_r for p in range(2)]
     flat = e.transpose(2, 0, 3, 1).reshape(nb * ns, nb * ns)
     g0, g1 = (np.kron(x, np.eye(ns)) for x in gam)
     t1 = flat @ g0 @ flat
@@ -202,7 +203,8 @@ def nonlocal_powers(beta_r, coupling, v_loc, *, cart):
                   np.block([[t1, flat, zero], [flat, zero, zero], [zero] * 3]),
                   np.block([[t2, t1, flat], [t1, flat, zero], [flat, zero, zero]])])
     c = c.reshape(3, 3 * nb, ns, 3 * nb, ns).transpose(0, 2, 4, 1, 3)
-    return np.concatenate(b), c
+    idx = jnp.asarray(index)
+    return np.concatenate([np.asarray(x[:, idx]) for x in b]), c
 
 
 def _atom_kernel(orbitals_on_sphere, points, *, n_k, n_r, e_ref):
@@ -225,6 +227,26 @@ def _atom_kernel(orbitals_on_sphere, points, *, n_k, n_r, e_ref):
     return out / n_r**2
 
 
+def _common_range(k3, tol: float, sketch: int = 192) -> np.ndarray:
+    """Orthonormal real basis of the joint range of the three symmetric kernels."""
+    m = k3.shape[-1]
+    scaled = [k / s for k, s in zip(k3, np.linalg.norm(k3.reshape(3, -1), axis=1)) if s > 0]
+    if not scaled:
+        return np.zeros((m, 1))
+    rng = np.random.default_rng(0)
+    while True:
+        # Randomized range finder: the kernels have rank ~100 on ~1000 points.
+        n_y = min(m, sketch)
+        y = np.concatenate([k @ rng.standard_normal((m, n_y)) for k in scaled], axis=1)
+        q = np.linalg.qr(y)[0] if n_y < m else np.eye(m)
+        small = [q.T @ k @ q for k in scaled]
+        ev, u = np.linalg.eigh(sum(k @ k.T for k in small))
+        keep = ev > tol**2 * ev[-1]
+        if n_y == m or keep.sum() < 0.8 * n_y:
+            return q @ u[:, keep]
+        sketch *= 2
+
+
 def sphere_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float,
                    tol: float = 1.0e-6) -> SphereKernels:
     """Assemble and compress ``K_kappa`` of every atom from the occupied orbitals.
@@ -238,12 +260,7 @@ def sphere_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float,
     """
     raw = [_atom_kernel([(k, u[a], f, eps) for k, u, f, eps in orbitals], pts,
                         n_k=n_k, n_r=n_r, e_ref=e_ref) for a, pts in enumerate(atoms)]
-    bases = []
-    for k3 in raw:
-        scale = np.linalg.norm(k3.reshape(3, -1), axis=1)
-        gram = sum((k / s) @ (k / s).T for k, s in zip(k3, scale) if s > 0)
-        ev, u = np.linalg.eigh(gram)
-        bases.append(u[:, ev > tol**2 * ev[-1]])
+    bases = [_common_range(k3, tol) for k3 in raw]
     n_s, r = max(len(a[0]) for a in atoms), max(u.shape[1] for u in bases)
     index = np.zeros((len(atoms), n_s), np.int32)
     position = np.zeros((len(atoms), n_s, 3))
@@ -272,10 +289,12 @@ def _field_weights(q_cart):
     return first, jnp.stack(second)
 
 
-def closure_rows(f_g, g_int, q_crys, *, theta, sphere, grid, cart, plan: SphereBoxPlan):
+def closure_rows(f_g, g_int, q_crys, *, theta, sphere, grid, cart, plan: SphereBoxPlan,
+                 mask=None):
     """Left and right factors of the four moments for a block of fields.
 
-    ``f_g`` ``(b, n_G)`` are plane-wave coefficients ``F(r) = sum_G f_g e^{i(q+G)r}``.
+    ``f_g`` ``(b, n_G)`` are plane-wave coefficients ``F(r) = sum_G f_g e^{i(q+G)r}``;
+    ``mask`` marks the live entries of a padded ``g_int`` (``f_g`` is zero elsewhere).
     ``sphere`` is ``None`` or the four arrays of :class:`SphereKernels`.  Returns ``left``
     ``(b, n_G + n_sph)`` and ``right`` ``(4, b, n_G + n_sph)`` with
 
@@ -284,16 +303,19 @@ def closure_rows(f_g, g_int, q_crys, *, theta, sphere, grid, cart, plan: SphereB
     Traceable; every rank runs it on its own fields.
     """
     n_r = int(np.prod(grid))
+    if mask is not None:
+        g_int = jnp.where(mask[:, None], g_int, 0)
     gx, gy, gz = g_int[:, 0], g_int[:, 1], g_int[:, 2]
     q_cart = ((g_int + q_crys[None, :]) @ cart).T
     first, second = _field_weights(q_cart)
 
     def to_r(x):
-        return plan.to_rbox(x, Gx=gx, Gy=gy, Gz=gz, norm="forward").reshape(*x.shape[:-1], n_r)
+        return plan.to_rbox(x, Gx=gx, Gy=gy, Gz=gz, mask=mask,
+                            norm="forward").reshape(*x.shape[:-1], n_r)
 
     def to_g(x):
         return plan.from_rbox(x.reshape(*x.shape[:-1], *grid), Gx=gx, Gy=gy, Gz=gz,
-                              norm="forward")
+                              mask=mask, norm="forward")
     # The table's column J holds psi, h psi, d psi, ... ; the fields follow that order.
     e1 = to_r(first[:, None, :] * f_g[None])                     # (5, b, N_r)
     s0 = theta[0, 0] * e1[1]
