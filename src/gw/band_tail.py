@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
+from importlib.util import find_spec
 import dataclasses
 import time
 
@@ -210,6 +211,11 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
     from psp.vnl_ops import build_dense_E_super, build_vnl_kdata_from_kvec, build_vnl_setup
     from vcoul import CoulombGeometry
 
+    if find_spec("jax_xc") is None:
+        raise ValueError(
+            "GATE w_band_tail_xc: got: no jax_xc package; want: the patched jax_xc 0.0.11; why: the "
+            "moments need the Kohn-Sham potential of the WFN; fix: install it with "
+            "config/<site>/install_deps.sh --with-xc, or set w_band_tail = false.")
     base = getattr(config, "input_dir", None) or "."
     pseudos, _ = load_pseudopotentials_agreed(
         getattr(config, "_pseudo_dir", None) or base, base, mesh=mesh_xy)
