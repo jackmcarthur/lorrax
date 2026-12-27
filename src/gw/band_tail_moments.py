@@ -68,10 +68,25 @@ N_MOMENTS = 4
 @lru_cache(maxsize=8)
 def _orbital_table_program(grid: tuple[int, int, int]):
     """``Theta += weight * sum_{i, spin} f_i Re conj(g_I) g_J`` for one k point."""
-    full = SphereBoxPlan.full(grid)
+    functions = _orbital_functions(grid)
 
     @jax.jit
     def add(theta, c_box, k_cart, f, eps, v_loc):
+        # The spin sum is part of the orbital sum.
+        g = functions(c_box, k_cart, eps, v_loc).reshape(N_ORB, -1, int(np.prod(grid)))
+        w = jnp.repeat(f, c_box.shape[1])
+        left = g[:N_LEFT] * w[None, :, None]
+        return theta + jnp.real(jnp.einsum("Iir,Jir->IJr", jnp.conj(left), g))
+
+    return add
+
+
+@lru_cache(maxsize=8)
+def _orbital_functions(grid: tuple[int, int, int]):
+    """:data:`ORBITAL_FUNCTIONS` of a block of orbitals: ``(N_ORB, nb, ns, N_r)``."""
+    full = SphereBoxPlan.full(grid)
+
+    def functions(c_box, k_cart, eps, v_loc):
         # c_box (nb, ns, *grid): plane-wave coefficients; k_cart (3, *grid) = (k+G).
         def to_r(x):
             return full.compact_to_rbox(x, norm="forward")
@@ -91,13 +106,23 @@ def _orbital_table_program(grid: tuple[int, int, int]):
         for a in range(3):
             funcs.append(to_r(ik[a] * h_g + (t - e) * ik[a] * c_box) + v_loc * grads[a])
         funcs += [to_r(ik[a] * ik[b] * c_box) for a, b in _PAIRS]
-        # (N_ORB, nb*ns, N_r); the spin sum is part of the orbital sum.
-        g = jnp.stack([x.reshape(-1, int(np.prod(grid))) for x in funcs])
-        w = jnp.repeat(f, c_box.shape[1])
-        left = g[:N_LEFT] * w[None, :, None]
-        return theta + jnp.real(jnp.einsum("Iir,Jir->IJr", jnp.conj(left), g))
+        return jnp.stack([x.reshape(*c_box.shape[:2], int(np.prod(grid))) for x in funcs])
 
-    return add
+    return functions
+
+
+@lru_cache(maxsize=8)
+def _orbital_value_program(grid: tuple[int, int, int]):
+    """``sum_IJr pull[e, I, J, r] Re conj(g_I) g_J`` orbital by orbital: ``(e, nb)``."""
+    functions = _orbital_functions(grid)
+
+    @jax.jit
+    def values(pull, c_box, k_cart, eps, v_loc):
+        g = functions(c_box, k_cart, eps, v_loc)
+        return jax.lax.map(lambda t: jnp.sum(jnp.real(
+            jnp.conj(g[:N_LEFT]) * jnp.einsum("IJr,Jnsr->Insr", t, g)), axis=(0, 2, 3)), pull)
+
+    return values
 
 
 def orbital_tables(orbitals, v_loc, *, cart, n_k: int, block: int = 16):
@@ -134,17 +159,11 @@ def state_values(pull, orbitals, v_loc, *, cart, block: int = 16):
     ``f = N_k = 1``, so this is that function's transpose.  ``orbitals`` as there.
     """
     grid = tuple(int(n) for n in v_loc.shape)
-    add = _orbital_table_program(grid)
+    values = _orbital_value_program(grid)
     axes = [np.fft.fftfreq(n, 1.0 / n) for n in grid]
     g_box = np.stack(np.meshgrid(*axes, indexing="ij"))
     v, pull = jnp.asarray(v_loc, dtype=jnp.float64), jnp.asarray(pull)
-    zero = jnp.zeros((N_LEFT, N_ORB, int(np.prod(grid))), dtype=jnp.float64)
     full = SphereBoxPlan.full(grid)
-
-    @jax.jit
-    def values(pull, box, k_cart, eps):
-        read = jax.linear_transpose(lambda f: add(zero, box, k_cart, f, eps, v), eps)
-        return jax.lax.map(lambda x: read(x)[0], pull)
     out = []
     for k_crys, g_int, coeff, _, eps in orbitals:
         k_cart = jnp.asarray(np.einsum("cxyz,cd->dxyz",
@@ -157,7 +176,7 @@ def state_values(pull, orbitals, v_loc, *, cart, block: int = 16):
         for lo in range(0, n + pad, block):
             box = full.scatter_gvecs(jnp.asarray(c[lo:lo + block], dtype=jnp.complex128),
                                      g_int[:, 0], g_int[:, 1], g_int[:, 2])
-            got.append(np.asarray(values(pull, box, k_cart, jnp.asarray(e[lo:lo + block]))))
+            got.append(np.asarray(values(pull, box, k_cart, jnp.asarray(e[lo:lo + block]), v)))
         out.append(np.concatenate(got, axis=1)[:, :n])
     return np.stack(out, axis=1)
 
@@ -513,22 +532,39 @@ def closure_pull(y, f_g, g_int, q_crys, *, sphere, grid, cart, plan: SphereBoxPl
         sum_kappa Tr[S_kappa M_kappa] = <table, Theta> + <kernel, K>
 
     summed over the blocks of ``nu``.  Returns ``table`` ``(e, N_LEFT, N_ORB, N_r)`` and
-    ``kernel`` ``(e, 3, n_at, r, r)`` (or None).  Exact by construction: it is the linear
-    transpose of the forward routine.
+    ``kernel`` ``(e, 3, n_at, r, r)`` (or None).  Line by line the transpose of that
+    routine: a transform to G becomes the transform to r of ``y``.
     """
-    n_r = int(np.prod(grid))
-    zero = (jnp.zeros((N_LEFT, N_ORB, n_r), jnp.float64),)
-    if sphere is not None:
-        zero += (jnp.zeros((3, sphere[0].shape[0], sphere[2].shape[2], sphere[2].shape[2]),
-                           jnp.float64),)
+    n_r, n_g = int(np.prod(grid)), f_g.shape[1]
+    if mask is not None:
+        g_int = jnp.where(mask[:, None], g_int, 0)
+    gx, gy, gz = g_int[:, 0], g_int[:, 1], g_int[:, 2]
+    q_cart = ((g_int + q_crys[None, :]) @ cart).T
+    first, second = _field_weights(q_cart)
 
-    def rows(theta, *kernel):
-        return closure_rows(f_g, g_int, q_crys, theta=theta, grid=grid, cart=cart, plan=plan,
-                            sphere=None if sphere is None else (*sphere[:3], *kernel), mask=mask)[1]
+    def to_r(x):
+        return plan.to_rbox(x, Gx=gx, Gy=gy, Gz=gz, mask=mask,
+                            norm="forward").reshape(*x.shape[:-1], n_r)
+    e1 = to_r(first[:, None, :] * f_g[None])
+    e2 = to_r(second[:, None, :] * f_g[None])
+    if sphere is not None:
+        index, position, basis = sphere[:3]
+        phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, q_crys))
+        on_b = jnp.einsum("asr,bas->bar", basis, e1[1][:, index] * phase[None])
 
     def pull(y_e):
-        def value(*tables):
-            return jnp.sum(jnp.real(jnp.conj(y_e) * rows(*tables)))
-        return jax.linear_transpose(value, *zero)(jnp.ones((), jnp.float64))
+        y0, y1, y2, y3 = y_e[..., :n_g]
+        t0, t1 = jnp.conj(to_r(jnp.stack([y0, y1])))
+        t2 = jnp.conj(to_r(first[:, None, :] * y2[None]))
+        t3 = jnp.conj(to_r(first[:, None, :] * y3[None]))
+        table = jnp.real(jnp.einsum("Ibr,Jbr->IJr", t3, e2))
+        low = jnp.real(jnp.einsum("Ibr,Jbr->IJr", t2, e1))
+        low = low.at[0].add(jnp.real(jnp.einsum("br,Jbr->Jr", t1, e1)))
+        low = low.at[0, 0].add(jnp.real(jnp.sum(t0 * e1[1], axis=0)))
+        table = table.at[:, :N_LEFT].add(low) / n_r
+        if sphere is None:
+            return (table,)
+        y_on = y_e[1:, :, n_g:].reshape(3, *on_b.shape)
+        return table, jnp.real(jnp.einsum("pbar,bas->pars", jnp.conj(y_on), on_b))
     out = jax.lax.map(pull, y)
     return out[0], (out[1] if sphere is not None else None)
