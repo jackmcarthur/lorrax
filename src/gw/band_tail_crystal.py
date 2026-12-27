@@ -150,8 +150,10 @@ class Crystal:
     #: cutoff momentum.  Products of an orbital with what lies beyond the cutoff are
     #: shorter waves than that.
     long_waves: float
-    #: ``(_Share, _ProjectorRows, own atoms)`` as the kernels were built from them, for derivatives.
+    #: What derivatives go back to: ``(_Share, _ProjectorRows, own atoms)`` as the kernels were built
+    #: from them, and ``(density on the grid, pseudopotentials, slab truncation)`` of the potential.
     projector_source: tuple | None = None
+    mean_field: tuple | None = None
 
     def to_host(self) -> int:
         """Free the devices for the W model; the tables are not needed again.  Bytes parked."""
@@ -414,4 +416,4 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
             k))))
     return Crystal(grid, levels, blocks, ham,
                    jax.tree.map(lambda x: everywhere(x, mesh_xy), atoms), sets, atom_states,
-                   long_waves, source)
+                   long_waves, source, (np.asarray(rho), pseudos, slab))

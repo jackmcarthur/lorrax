@@ -134,6 +134,15 @@ def box_momenta(grid, cart) -> np.ndarray:
     return np.asarray(cart, float).T @ np.stack(np.meshgrid(*axes, indexing="ij")).reshape(3, -1)
 
 
+def nonlocal_action(psi, k_crys, projectors: Projectors):
+    """``V_NL`` on the periodic parts ``psi`` ``(nb, ns, n_r)`` of orbitals on the FFT grid."""
+    at, position, beta, coupling, cover = projectors
+    phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, k_crys))
+    on = psi[..., at] * phase / psi.shape[-1]
+    on = jnp.einsum("astxy,ayr,ntar->nsax", coupling, beta, on)
+    return spread(jnp.einsum("nsax,axr->nsar", on, beta) * jnp.conj(phase), cover)
+
+
 def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian):
     """:data:`ORBITAL_FUNCTIONS` of a block of orbitals: ``(N_ORB, nb, ns, n_r)``.
 
@@ -153,14 +162,10 @@ def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian):
     t = jnp.sum(k_cart * k_cart, axis=0) - eps[:, None, None, None, None]
     ik = 1j * k_cart
     psi = to_r(c_box)
-    p = jnp.zeros((*c_box.shape[:2], n_r), c_box.dtype)
+    p = jnp.zeros_like(psi)
     if ham.projectors is not None:
-        at, position, beta, coupling, cover = ham.projectors
-        phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, k_crys))
-        on = psi.reshape(p.shape)[..., at] * phase / n_r
-        on = jnp.einsum("astxy,ayr,ntar->nsax", coupling, beta, on)
-        p = -spread(jnp.einsum("nsax,axr->nsar", on, beta) * jnp.conj(phase), cover)
-    p = p.reshape(c_box.shape)
+        p = -nonlocal_action(psi.reshape(*psi.shape[:2], n_r), k_crys, ham.projectors
+                             ).reshape(psi.shape)
     p_g = to_g(p)
     grads = [to_r(ik[a] * c_box) for a in range(3)]
     out = [psi, p, *grads, to_r(t * p_g) + ham.v_loc * p]

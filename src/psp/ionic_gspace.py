@@ -67,8 +67,9 @@ def species_structure_factors(
                 return current + phase
             return jax.lax.cond(i < natoms, add_atom, lambda current: current, S), None
 
-        # Guard the expensive phase, preserving scan's reverse-mode support.
-        S_sp, _ = jax.lax.scan(_one_atom, jnp.zeros(N, jnp.complex128),
+        # Guard the expensive phase, preserving scan's reverse-mode support; backwards the
+        # phases are made again instead of being kept for all atoms.
+        S_sp, _ = jax.lax.scan(jax.checkpoint(_one_atom), jnp.zeros(N, jnp.complex128),
                              jnp.arange(max_atoms), unroll=1)
         return None, S_sp
 
@@ -177,32 +178,8 @@ def build_fft_G_data(fft_grid, bvec, blat):
     return G_crys_flat, G_norm_flat
 
 
-# ---------------------------------------------------------------------------
-# High-level builder: V_loc(r) and ρ_core(r) in one pass
-# ---------------------------------------------------------------------------
-
-def build_ionic_and_core(
-    wfn,
-    pseudos: dict,
-    fft_grid,
-    *,
-    truncation_2d: bool = False,
-    n_q: int | None = None,
-    need_core: bool = True,
-) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-    """Build V_loc(r) and optionally ρ_core(r) from pseudopotentials on the FFT grid.
-
-    Returns ``(V_loc_r, rho_core_r, rho_core_G_scaled)`` (with the last two
-    ``None`` when ``need_core=False``, skipping NLCC accumulation, its 3D IFFT,
-    and the ``float(jnp.sum(rho_core_r))`` host sync).
-
-    n_q : int, optional — radial-table node count.  ``None`` (default)
-        scales it with ``q_max`` for 4-point cubic Lagrange interpolation at
-        ecut-independent spacing ``dq ≈ 5e-3 bohr⁻¹`` (floor 400 nodes,
-        matching ``psp.vnl_ops.build_vnl_setup``), achieving ``<= 1e-12``
-        accuracy while shrinking the Hankel-table HBM footprint by ~10x.
-        Pass an explicit ``n_q`` to override.
-    """
+def _ionic_inputs(wfn, pseudos: dict, fft_grid, *, truncation_2d: bool, n_q: int | None) -> tuple:
+    """``(arrays, static sizes, atoms with a core density)`` of :func:`_ionic_gspace_jit`."""
     from psp.species import extract_species, build_atom_species_map
     from psp.radial_tables import build_all_tables, alpha_z
 
@@ -248,7 +225,7 @@ def build_ionic_and_core(
     z_vals_np = np.asarray([sp.z_valence for sp in species_list], dtype=np.float64)
     B_cart = blat * bvec
 
-    V_loc_r, rho_core_r, rho_core_G_scaled = _ionic_gspace_jit(
+    arrays = (
         jnp.asarray(G_crys_flat, dtype=jnp.float64),
         jnp.asarray(G_norm_flat, dtype=jnp.float64),
         jnp.asarray(species_tau, dtype=jnp.float64),
@@ -265,14 +242,69 @@ def build_ionic_and_core(
         jnp.asarray(float(vol), dtype=jnp.float64),
         jnp.asarray(sqrtN, dtype=jnp.float64),
         jnp.asarray(float(N), dtype=jnp.float64),
-        max_atoms=int(max_atoms),
-        nx=nx, ny=ny, nz=nz,
-        truncation_2d=bool(truncation_2d),
-        need_core=bool(need_core),
     )
+    return (arrays, dict(max_atoms=int(max_atoms), nx=nx, ny=ny, nz=nz,
+                         truncation_2d=bool(truncation_2d)),
+            int(np.sum(species_natoms[tables["has_nlcc"]])))
+
+
+def ionic_gradient(wfn, pseudos: dict, fft_grid, potential_bar, core_bar, *,
+                   truncation_2d: bool = False, n_q: int | None = None) -> np.ndarray:
+    """``dE/dR`` ``(n_at, 3)`` in WFN atom order, per bohr, from the ionic potential on the grid.
+
+    ``dE = sum_r potential_bar dV_loc + core_bar drho_core`` with plain sums over the grid points.
+    """
+    from psp.species import extract_species
+    args, sizes, _ = _ionic_inputs(wfn, pseudos, fft_grid, truncation_2d=truncation_2d, n_q=n_q)
+
+    def pairing(tau):
+        v, core, _ = _ionic_gspace_jit(*args[:2], tau, *args[3:], **sizes, need_core=True)
+        return jnp.sum(v * potential_bar) + jnp.sum(core * core_bar)
+    crystal = np.asarray(jax.grad(pairing)(args[2]))
+    z_to_species = {int(sp.z_atomic): i for i, sp in enumerate(extract_species(pseudos))}
+    out, seen = np.zeros((len(wfn.atom_types), 3)), {}
+    for a, z in enumerate(np.asarray(wfn.atom_types, int)):
+        species = z_to_species.get(int(z))
+        if species is not None:
+            seen[species] = seen.get(species, -1) + 1
+            out[a] = crystal[species, seen[species]]
+    # tau = R @ inv(lattice), and the reciprocal vectors are 2 pi inv(lattice)^T.
+    return out @ (float(wfn.blat) * np.asarray(wfn.bvec, float)) / (2.0 * np.pi)
+
+
+# ---------------------------------------------------------------------------
+# High-level builder: V_loc(r) and ρ_core(r) in one pass
+# ---------------------------------------------------------------------------
+
+def build_ionic_and_core(
+    wfn,
+    pseudos: dict,
+    fft_grid,
+    *,
+    truncation_2d: bool = False,
+    n_q: int | None = None,
+    need_core: bool = True,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+    """Build V_loc(r) and optionally ρ_core(r) from pseudopotentials on the FFT grid.
+
+    Returns ``(V_loc_r, rho_core_r, rho_core_G_scaled)`` (with the last two
+    ``None`` when ``need_core=False``, skipping NLCC accumulation, its 3D IFFT,
+    and the ``float(jnp.sum(rho_core_r))`` host sync).
+
+    n_q : int, optional — radial-table node count.  ``None`` (default)
+        scales it with ``q_max`` for 4-point cubic Lagrange interpolation at
+        ecut-independent spacing ``dq ≈ 5e-3 bohr⁻¹`` (floor 400 nodes,
+        matching ``psp.vnl_ops.build_vnl_setup``), achieving ``<= 1e-12``
+        accuracy while shrinking the Hankel-table HBM footprint by ~10x.
+        Pass an explicit ``n_q`` to override.
+    """
+    args, sizes, n_nlcc_atoms = _ionic_inputs(
+        wfn, pseudos, fft_grid, truncation_2d=truncation_2d, n_q=n_q)
+    V_loc_r, rho_core_r, rho_core_G_scaled = _ionic_gspace_jit(
+        *args, **sizes, need_core=bool(need_core))
 
     if need_core:
-        n_nlcc_atoms = int(np.sum(species_natoms[tables["has_nlcc"]]))
+        vol, N = float(wfn.cell_volume), int(np.prod(fft_grid))
         log.info(f"  Core density integral: {float(jnp.sum(rho_core_r)) * vol / N:.4f} e "
                  f"(from NLCC, {n_nlcc_atoms} atoms)")
 
@@ -335,5 +367,6 @@ __all__ = [
     "accumulate_species_on_G",
     "build_fft_G_data",
     "build_ionic_and_core",
+    "ionic_gradient",
     "species_structure_factors",
 ]
