@@ -227,9 +227,10 @@ def _atom_kernel(orbitals_on_sphere, points, *, n_k, n_r, e_ref, tol):
     keep = ev > tol**2 * ev[-1]
     phi = (u[:, keep] / np.sqrt(ev[keep])).T @ rows                    # (n_phi, n_s), orthonormal
     g = x @ phi.T                                                      # (i, spin, n_phi)
-    # Real up to the unpaired Nyquist plane of an even grid.
-    if np.abs(b.imag).max() > 1.0e-3 * np.abs(b.real).max():
+    beta = b[: b.shape[0] // 3]
+    if np.abs(beta.imag).max() > 1.0e-6 * np.abs(beta.real).max():
         raise ValueError("band tail: projectors on the grid must be real functions")
+    # h_0 beta and h_0^2 beta are real too, up to |G|^2 on the Nyquist planes of a skew cell.
     products = (phi[:, None, :] * b.real[None]).reshape(-1, m)
     q, r = np.linalg.qr(products.T)
     n_f = products.shape[0]
