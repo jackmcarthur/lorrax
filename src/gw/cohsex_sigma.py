@@ -1254,8 +1254,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     f"_occ_diag_full: nb_sigma={nb_sig} exceeds nb_full={nb_full}")
             g_np = np.asarray(jax.device_get(Gij) if isinstance(Gij, jax.Array) else Gij)
             diag = g_np if g_np.ndim == 2 else np.diagonal(g_np, axis1=1, axis2=2)
-            pad_w = (np.pad(diag, ((0, 0), (0, nb_full - nb_sig)))
-                     if nb_full > nb_sig else np.ascontiguousarray(diag))
+            # Weights of the Sigma window, or of every stored band (gw.band_tail_electrons).
+            pad_w = np.pad(diag, ((0, 0), (0, nb_full - diag.shape[1])))
             return np.ascontiguousarray(k_unfold_plan.parent_rows(pad_w))
 
         def coh_weights(wfns, *, ri_bands=None):

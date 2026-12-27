@@ -40,7 +40,7 @@ refuses magnetic runs.  Spinor orbitals and spin-orbit projectors are supported.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from math import comb
 
 import jax
@@ -127,6 +127,41 @@ def orbital_tables(orbitals, v_loc, *, cart, n_k: int, block: int = 16):
     return theta / float(n_k)
 
 
+def state_values(pull, orbitals, v_loc, *, cart, block: int = 16):
+    """``sum_IJr pull[e, I, J, r] theta_n[I, J, r]`` of single orbitals ``n``: ``(e, k, n)``.
+
+    ``theta_n`` is the table :func:`orbital_tables` builds from orbital ``n`` alone with
+    ``f = N_k = 1``, so this is that function's transpose.  ``orbitals`` as there.
+    """
+    grid = tuple(int(n) for n in v_loc.shape)
+    add = _orbital_table_program(grid)
+    axes = [np.fft.fftfreq(n, 1.0 / n) for n in grid]
+    g_box = np.stack(np.meshgrid(*axes, indexing="ij"))
+    v = jnp.asarray(v_loc, dtype=jnp.float64)
+    zero = jnp.zeros((N_LEFT, N_ORB, int(np.prod(grid))), dtype=jnp.float64)
+    full = SphereBoxPlan.full(grid)
+
+    @jax.jit
+    def values(pull, box, k_cart, eps):
+        read = jax.linear_transpose(lambda f: add(zero, box, k_cart, f, eps, v), eps)
+        return jax.lax.map(lambda x: read(x)[0], pull)
+    out = []
+    for k_crys, g_int, coeff, _, eps in orbitals:
+        k_cart = jnp.asarray(np.einsum("cxyz,cd->dxyz",
+                                       g_box + np.asarray(k_crys)[:, None, None, None], cart))
+        g_int, n = np.asarray(g_int), int(coeff.shape[0])
+        pad = -n % block
+        c = np.pad(np.asarray(coeff), ((0, pad), (0, 0), (0, 0)))
+        e = np.pad(np.asarray(eps, float), (0, pad))
+        got = []
+        for lo in range(0, n + pad, block):
+            box = full.scatter_gvecs(jnp.asarray(c[lo:lo + block], dtype=jnp.complex128),
+                                     g_int[:, 0], g_int[:, 1], g_int[:, 2])
+            got.append(np.asarray(values(pull, box, k_cart, jnp.asarray(e[lo:lo + block]))))
+        out.append(np.concatenate(got, axis=1)[:, :n])
+    return np.stack(out, axis=1)
+
+
 # ---------------------------------------------------------------------------
 # Nonlocal part: one matrix per atom and power
 # ---------------------------------------------------------------------------
@@ -207,125 +242,176 @@ def nonlocal_powers(beta_r, coupling, v_loc, *, cart, index):
     return np.concatenate([np.asarray(x[:, idx]) for x in b]), c
 
 
-@jax.jit
-def _row_gram(rows, metric):
-    return (rows * metric) @ rows.T
+# Sizes of the per-atom program.  Fixed numbers, not data dependent: every rank must
+# compile the same programs.
+_N_LOCAL = 40                       # local orbital functions per sphere
+_N_PROBE = 64                       # random vectors per kernel
+_RANK = 192                         # basis functions kept before the common cut
 
 
-@jax.jit
-def _local_orbitals(coeff, rows, x, metric):
-    """``phi = coeff rows`` and the expansion ``g`` of the orbitals ``x`` in it."""
-    phi = coeff @ rows
-    return phi, (x * metric) @ phi.T
+def _kernel_action(theta, c, y):
+    """``core_kappa y`` for every orbital set and kappa = 1, 2, 3; ``y`` ``(a, x, v)``.
+
+    ``theta`` ``(set, power, s, t, a, b)``, ``c`` ``(3, s, t, x, y)``.  Returns
+    ``(set, 3, a, x, v)``, real.
+    """
+    cy = jnp.einsum("mstxy,byv->mstbxv", c, y)
+    out = []
+    for kappa in (1, 2, 3):
+        out.append(sum(comb(kappa, m) * jnp.einsum(
+            "pstab,stbxv->paxv", theta[:, kappa - m], cy[m - 1]).real
+            for m in range(1, kappa + 1)))
+    return jnp.stack(out, axis=1)
 
 
-@jax.jit
-def _product_gram(phi, b):
-    f = (phi[:, None, :] * b[None]).reshape(-1, b.shape[-1])
-    return f @ f.T
+@partial(jax.jit, static_argnames=("n_local", "n_probe", "rank"))
+def _atom_program(x, w_basis, w, b, c, n_r, *, n_local, n_probe, rank):
+    """``K_kappa`` of one atom for several orbital sets, in one common basis.
 
-
-@jax.jit
-def _product_basis(u, phi, b):
-    f = (phi[:, None, :] * b[None]).reshape(-1, b.shape[-1])
-    return f.T @ u
-
-
-def _up(n: int, step: int) -> int:
-    return -(-int(n) // step) * step
-
-
-def _kept_factor(gram, tol: float, step: int):
-    """``u ev^-1/2`` of the directions above ``tol``, zero padded to a multiple of ``step``."""
+    ``x`` ``(i, spin, s)`` are the orbitals on the sphere, ``w`` ``(set, 3, i)`` their
+    weights ``f (-eps)^p`` and ``w_basis`` ``(i,)`` the weights that select the basis.
+    The orbitals are first expanded in a few local functions, ``psi = sum_a g_a phi_a``;
+    every kernel then lives in the span of the products ``phi_a(s) b_x(s)``.  Both
+    spaces are found with random vectors, so all shapes are fixed.
+    """
     from distrib_la import eigh_local
-    ev, u = (np.asarray(x) for x in eigh_local(gram))
-    keep = np.flatnonzero(ev > max(tol, 1.0e-7) ** 2 * ev[-1])
-    out = np.zeros((len(ev), min(_up(len(keep), step), len(ev))))
-    out[:, : len(keep)] = u[:, keep] / np.sqrt(ev[keep])
+    n_s = x.shape[-1]
+    keys = jax.random.split(jax.random.key(7), 2)
+
+    def inverse_root(gram, keep):
+        ev, u = eigh_local(gram)
+        ev, u = ev[::-1][:keep], u[:, ::-1][:, :keep]
+        ok = ev > 1.0e-13 * jnp.maximum(ev[0], jnp.finfo(ev.dtype).tiny)
+        return u * jnp.where(ok, 1.0 / jnp.sqrt(jnp.where(ok, ev, 1.0)), 0.0)
+    # Every term carries a projector, so the orbitals matter where the projectors are:
+    # phi is orthonormal in the metric of their envelope.
+    norm = jnp.linalg.norm(b, axis=1, keepdims=True)
+    metric = jnp.sum((b / jnp.where(norm > 0, norm, 1.0)) ** 2, axis=0)
+    rows = (x * jnp.sqrt(w_basis)[:, None, None]).reshape(-1, n_s)
+    rows = jnp.concatenate([rows.real, rows.imag])
+    phi = jax.random.normal(keys[0], (n_local, rows.shape[0]), rows.dtype) @ rows
+    for _ in range(3):
+        phi = inverse_root((phi * metric) @ phi.T, n_local).T @ phi
+        phi = ((rows * metric) @ phi.T).T @ rows
+    phi = inverse_root((phi * metric) @ phi.T, n_local).T @ phi
+    caught = jnp.sum(((rows * metric) @ phi.T) ** 2)
+    left_out = 1.0 - caught / jnp.maximum(jnp.sum(rows**2 * metric), jnp.finfo(rows.dtype).tiny)
+    g = (x * metric) @ phi.T
+    theta = jnp.einsum("pqi,isa,itb->pqstab", w, jnp.conj(g), g)
+    f = (phi[:, None, :] * b[None]).reshape(-1, n_s)                    # (a x, s)
+    shape = (n_local, b.shape[0], -1)
+    gram = f @ f.T
+    probe = f @ jax.random.normal(keys[1], (n_s, n_probe), f.dtype)
+    h = _kernel_action(theta, c, probe.reshape(shape))                  # (set, 3, a, x, v)
+    size = jnp.sqrt(jnp.sum(h**2, axis=(2, 3, 4), keepdims=True))
+    h = h / jnp.where(size > 0, size, 1.0)
+    h = jnp.moveaxis(h, (2, 3), (0, 1)).reshape(f.shape[0], -1)
+    dual = h @ inverse_root(h.T @ gram @ h, rank)                       # basis = f^T dual
+    fold = gram @ dual                                                  # f = fold basis^T
+    small = jnp.einsum("axr,pkaxq->pkrq", fold.reshape(shape),
+                       _kernel_action(theta, c, fold.reshape(shape))) / n_r**2
+    small = 0.5 * (small + jnp.swapaxes(small, -1, -2))
+    size = jnp.sqrt(jnp.sum(small**2, axis=(2, 3), keepdims=True))
+    k = (small / jnp.where(size > 0, size, 1.0)).reshape(-1, *small.shape[2:])
+    ev, u = eigh_local(jnp.sum(k @ k, axis=0))
+    ev, u = ev[::-1], u[:, ::-1]
+    return dict(basis=(f.T @ dual) @ u, kernel=jnp.einsum("ar,pkab,bq->pkrq", u, small, u),
+                weight=ev, fold=(fold @ u).reshape(shape), g=g, left_out=left_out)
+
+
+@dataclass(frozen=True)
+class AtomStates:
+    """What a rank keeps of its own atoms to evaluate single states later."""
+
+    own: tuple                      # global atom numbers
+    g: list                         # (i, spin, a): the states in the local functions
+    fold: list                      # (a, x, r): products phi_a b_x in the kernel basis
+    c: list                         # (3, spin, spin, x, y)
+    shift: np.ndarray               # (i,): e_ref - eps
+    n_r: int
+
+
+def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, weights,
+                   n_s: int, tol: float = 1.0e-6, reduce=None):
+    """``K_kappa`` of every atom for each orbital set, and what single states need.
+
+    ``atoms`` is a list of ``(number, index, position, b, c)`` for the atoms THIS rank
+    works on (number None: computed to keep the ranks in step, not counted): the points of :func:`sphere_points` with the powers of
+    :func:`nonlocal_powers` (``b`` at those points) built with ``v_loc - e_ref``.
+    ``orbitals`` is ``(k_crys (n_k, 3), k_of (i,), eps (i,), u)``; ``u[a]`` ``(i, n_spin,
+    n_s)`` are the periodic parts at the points of own atom ``a``, zero padded to ``n_s``
+    points and normalized to ``mean |u|^2 = 1``.  ``weights`` ``(set, i)`` are the
+    occupations over ``N_k`` of each set; the basis serves all sets.  ``tol`` is the
+    relative weight the common basis size may drop.  ``reduce(array, op)`` combines the
+    ranks (``op`` 'sum' or 'max'); None on a single process.
+
+    Returns ``(SphereKernels per set, AtomStates, worst orbital weight left out)``.
+    """
+    reduce = reduce or (lambda a, op: a)
+    k_crys, k_of, eps, u = orbitals
+    weights = np.asarray(weights, float)
+    shift = e_ref - np.asarray(eps)
+    w = weights[:, None, :] * shift[None, None, :] ** np.arange(3)[None, :, None]
+    w_basis = np.max(weights / weights.sum(axis=1, keepdims=True), axis=0)
+    built = []
+    for a, (_, index, position, b, c) in enumerate(atoms):
+        if np.abs(b[: b.shape[0] // 3].imag).max() > 1.0e-6 * np.abs(b.real).max():
+            raise ValueError("band tail: projectors on the grid must be real functions")
+        # h_0 beta and h_0^2 beta are real too, up to |G|^2 on the Nyquist planes of a skew cell.
+        pad = n_s - len(index)
+        pos = np.pad(position, ((0, pad), (0, 0)))
+        phase = np.exp(2j * np.pi * (np.asarray(k_crys) @ pos.T))
+        built.append(_atom_program(
+            jnp.asarray(u[a]) * jnp.asarray(phase)[jnp.asarray(k_of)][:, None, :],
+            jnp.asarray(w_basis), jnp.asarray(w), jnp.asarray(np.pad(b.real, ((0, 0), (0, pad)))),
+            jnp.asarray(c), float(n_r), n_local=_N_LOCAL, n_probe=_N_PROBE, rank=_RANK))
+    need = [int(np.sum(np.asarray(x["weight"]) > tol**2 * float(x["weight"][0]))) for x in built]
+    r = int(reduce(np.asarray(max(need, default=1), np.int64), "max"))
+    r = min(-(-r // 8) * 8, _RANK)
+    left_out = float(reduce(np.asarray(max([float(x["left_out"]) for x in built], default=0.0)),
+                            "max"))
+    n_set = weights.shape[0]
+    index = np.zeros((n_atoms, n_s), np.int64)
+    position = np.zeros((n_atoms, n_s, 3))
+    basis = np.zeros((n_atoms, n_s, r))
+    kernel = np.zeros((n_set, 3, n_atoms, r, r))
+    for (number, idx, pos, _, _), x in zip(atoms, built):
+        if number is None:
+            continue
+        index[number, : len(idx)], position[number, : len(idx)] = idx, pos
+        basis[number] = np.asarray(x["basis"][:, :r])
+        kernel[:, :, number] = np.asarray(x["kernel"][:, :, :r, :r])
+    index, position, basis, kernel = (reduce(x, "sum") for x in (index, position, basis, kernel))
+    own = [(at, x) for at, x in zip(atoms, built) if at[0] is not None]
+    states = AtomStates(tuple(at[0] for at, _ in own), [x["g"] for _, x in own],
+                        [x["fold"][:, :, :r] for _, x in own],
+                        [jnp.asarray(at[4]) for at, _ in own], shift, n_r)
+    return ([SphereKernels(index.astype(np.int32), position, basis, kernel[k])
+             for k in range(n_set)], states, left_out)
+
+
+@jax.jit
+def _atom_values(pull, fold, c, g, shift):
+    p = jnp.einsum("axr,ekrq,byq->ekaxby", fold, pull, fold)
+    out = 0.0
+    for kappa in (1, 2, 3):
+        for m in range(1, kappa + 1):
+            q = comb(kappa, m) * jnp.einsum("stxy,eaxby->estab", c[m - 1], p[:, kappa - 1])
+            out = out + shift ** (kappa - m) * jnp.einsum(
+                "isa,estab,itb->ei", jnp.conj(g), q, g).real
     return out
 
 
-def _atom_kernel(x, w, b, c, *, n_r: int, tol: float):
-    """``(basis (n_s, r), kernel (3, r, r))``, real, of one atom.
+def atom_state_values(pull, states: AtomStates):
+    """Nonlocal part of :func:`state_values` from this rank's atoms: ``(e, i)``.
 
-    ``x`` ``(i, spin, s)`` are the orbitals on the sphere, ``w`` ``(3, i)`` their weights
-    ``f (-eps)^p / N_k``.  The orbitals are first expanded in a few local functions,
-    ``psi = sum_a g_a phi_a``; every kernel then lives in the span of the products
-    ``phi_a(s) b_x(s)``.  No matrix over pairs of grid points is formed.
+    ``pull`` ``(e, 3, n_at, r, r)`` is the kernel part of :func:`closure_pull`.
     """
-    beta = b[: b.shape[0] // 3]
-    if np.abs(beta.imag).max() > 1.0e-6 * np.abs(beta.real).max():
-        raise ValueError("band tail: projectors on the grid must be real functions")
-    # h_0 beta and h_0^2 beta are real too, up to |G|^2 on the Nyquist planes of a skew cell.
-    b = b.real
-    n_i, ns, m = x.shape
-    # Every term carries a projector, so the orbitals matter where the projectors are:
-    # phi is orthonormal in the metric of their envelope.  The kernels are quadratic in
-    # the orbitals: an amplitude dropped at sqrt(tol) costs tol.
-    metric = jnp.asarray(np.sum((b / np.linalg.norm(b, axis=1, keepdims=True)) ** 2, axis=0))
-    rows = (x * np.sqrt(w[0])[:, None, None]).reshape(n_i * ns, m)
-    rows = jnp.asarray(np.concatenate([rows.real, rows.imag]))
-    coeff = _kept_factor(_row_gram(rows, metric), tol**0.5, 16).T
-    b_dev = jnp.asarray(b)
-    phi, g = _local_orbitals(jnp.asarray(coeff), rows, jnp.asarray(x), metric)
-    g = np.asarray(g)
-    gram = _product_gram(phi, b_dev)
-    whiten = _kept_factor(gram, 0.01 * tol, 32)                        # f^T whiten: orthonormal
-    coeff = np.asarray(gram) @ whiten                                  # f = coeff (f^T whiten)^T
-    n_f = coeff.shape[0]
-    small = np.zeros((3, coeff.shape[1], coeff.shape[1]))
-    for kappa in (1, 2, 3):
-        core = np.zeros((n_f, n_f))
-        for p in range(1, kappa + 1):
-            theta = np.einsum("i,isa,itb->stab", w[kappa - p], g.conj(), g, optimize=True)
-            core += comb(kappa, p) * np.einsum(
-                "stab,stxy->axby", theta, c[p - 1], optimize=True).real.reshape(n_f, n_f)
-        small[kappa - 1] = coeff.T @ (0.5 * (core + core.T)) @ coeff / n_r**2
-    scaled = [k / s for k, s in zip(small, np.linalg.norm(small.reshape(3, -1), axis=1)) if s > 0]
-    if not scaled:
-        return np.zeros((m, 1)), np.zeros((3, 1, 1))
-    ev, u = np.linalg.eigh(sum(k @ k for k in scaled))
-    u = u[:, ev > tol**2 * ev[-1]]
-    lift = np.zeros((n_f, _up(u.shape[1], 32)))
-    lift[:, : u.shape[1]] = whiten @ u
-    basis = np.asarray(_product_basis(jnp.asarray(lift), phi, b_dev))[:, : u.shape[1]]
-    return basis, np.stack([u.T @ k @ u for k in small])
-
-
-def sphere_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float,
-                   tol: float = 1.0e-6) -> SphereKernels:
-    """Assemble ``K_kappa`` of every atom, in a small basis, from the occupied orbitals.
-
-    ``atoms`` is a list of ``(index, position, b, c)``: the points of
-    :func:`sphere_points` with the powers of :func:`nonlocal_powers` (``b`` at those
-    points) built with ``v_loc - e_ref``.  ``orbitals`` is a sequence of
-    ``(k_crys, u, f, eps)`` per k point of the full grid; ``u[a]`` is
-    ``(n_occ, n_spin, n_s)``, the periodic parts at the points of atom ``a``, normalized
-    to ``mean |u|^2 = 1``.  ``tol`` is the relative weight dropped by the basis.
-
-    Every rank builds every atom: the array shapes depend on the data, and ranks that
-    compile different programs deadlock.  Spheres are padded to one size.
-    """
-    w = np.concatenate([np.asarray(f)[None] * (e_ref - np.asarray(eps))[None]
-                        ** np.arange(3)[:, None] for _, _, f, eps in orbitals], axis=1) / n_k
-    n_s = max(len(a[0]) for a in atoms)
-    built = []
-    for a, (idx, pos, b, c) in enumerate(atoms):
-        x = np.concatenate([u[a] * np.exp(2j * np.pi * (pos @ np.asarray(k)))
-                            for k, u, _, _ in orbitals])
-        pad = n_s - len(idx)
-        built.append(_atom_kernel(np.pad(x, ((0, 0), (0, 0), (0, pad))), w,
-                                  np.pad(b, ((0, 0), (0, pad))), c, n_r=n_r, tol=tol))
-    r = max(u.shape[1] for u, _ in built)
-    index = np.zeros((len(atoms), n_s), np.int32)
-    position = np.zeros((len(atoms), n_s, 3))
-    basis = np.zeros((len(atoms), n_s, r))
-    kernel = np.zeros((3, len(atoms), r, r))
-    for a, (points, (u, k3)) in enumerate(zip(atoms, built)):
-        m, q = len(points[0]), u.shape[1]
-        index[a, :m], position[a, :m], basis[a, :, :q] = points[0], points[1], u
-        kernel[:, a, :q, :q] = k3
-    return SphereKernels(index, position, basis, kernel)
+    total = np.zeros((int(pull.shape[0]), len(states.shift)))
+    shift = jnp.asarray(states.shift)
+    for a, g, fold, c in zip(states.own, states.g, states.fold, states.c):
+        total += np.asarray(_atom_values(pull[:, :, a], fold, c, g, shift))
+    return total / states.n_r**2
 
 
 # ---------------------------------------------------------------------------
@@ -396,3 +482,47 @@ def closure_rows(f_g, g_int, q_crys, *, theta, sphere, grid, cart, plan: SphereB
     right = jnp.concatenate(
         [right, jnp.concatenate([zero, k_on.reshape(3, b, -1)])], axis=-1)
     return left, right
+
+
+def closure_left(f_g, g_int, q_crys, *, sphere, grid, plan: SphereBoxPlan, mask=None):
+    """The ``left`` factor of :func:`closure_rows` alone."""
+    if sphere is None:
+        return f_g
+    if mask is not None:
+        g_int = jnp.where(mask[:, None], g_int, 0)
+    index, position, basis = sphere[:3]
+    f_r = plan.to_rbox(f_g, Gx=g_int[:, 0], Gy=g_int[:, 1], Gz=g_int[:, 2], mask=mask,
+                       norm="forward").reshape(f_g.shape[0], int(np.prod(grid)))
+    phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, q_crys))
+    on_b = jnp.einsum("asr,bas->bar", basis, f_r[:, index] * phase[None])
+    return jnp.concatenate([f_g, on_b.reshape(f_g.shape[0], -1)], axis=-1)
+
+
+def closure_pull(y, f_g, g_int, q_crys, *, sphere, grid, cart, plan: SphereBoxPlan, mask=None):
+    """The transpose of :func:`closure_rows`: tables that evaluate traces for any orbital.
+
+    For matrices ``S[e, kappa]`` and ``y[e, kappa, nu, x] = sum_mu S[mu, nu] left[mu, x]``
+    (``S`` Hermitian; ``left`` of :func:`closure_left`)
+
+        sum_kappa Tr[S_kappa M_kappa] = <table, Theta> + <kernel, K>
+
+    summed over the blocks of ``nu``.  Returns ``table`` ``(e, N_LEFT, N_ORB, N_r)`` and
+    ``kernel`` ``(e, 3, n_at, r, r)`` (or None).  Exact by construction: it is the linear
+    transpose of the forward routine.
+    """
+    n_r = int(np.prod(grid))
+    zero = (jnp.zeros((N_LEFT, N_ORB, n_r), jnp.float64),)
+    if sphere is not None:
+        zero += (jnp.zeros((3, sphere[0].shape[0], sphere[2].shape[2], sphere[2].shape[2]),
+                           jnp.float64),)
+
+    def rows(theta, *kernel):
+        return closure_rows(f_g, g_int, q_crys, theta=theta, grid=grid, cart=cart, plan=plan,
+                            sphere=None if sphere is None else (*sphere[:3], *kernel), mask=mask)[1]
+
+    def pull(y_e):
+        def value(*tables):
+            return jnp.sum(jnp.real(jnp.conj(y_e) * rows(*tables)))
+        return jax.linear_transpose(value, *zero)(jnp.ones((), jnp.float64))
+    out = jax.lax.map(pull, y)
+    return out[0], (out[1] if sphere is not None else None)

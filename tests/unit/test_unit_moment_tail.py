@@ -9,7 +9,7 @@ jax.config.update("jax_enable_x64", True)
 
 from solvers.moment_tail import (          # noqa: E402
     COMMON_NODES, COMMON_POLES, common_pole_residues, confine_zeroth, local_ops,
-    shifted_sum)
+    ritz_vectors, shifted_sum, stationary_moments)
 
 
 def _measure(n=12, lines=400, seed=0, top=6.0):
@@ -68,13 +68,13 @@ def test_confine_zeroth_leaves_exact_data_and_repairs_contamination(top, bound):
     x, b = _measure(top=top)
     m = _moments(x, b)
     same, moved = confine_zeroth(local_ops(), m)
-    assert int(moved[0][0]) == int(moved[1][0]) == 0
+    assert float(moved[0]) < 1e-9
     np.testing.assert_allclose(np.asarray(same), np.asarray(m[0]), atol=1e-9)
     # Weight at x = 0 (an occupied pair, badly subtracted) enters M_0 only.
     v = np.random.default_rng(1).standard_normal((12, 1))
     bad = [m[0] + 5.0 * jnp.asarray(v @ v.T)[None], *m[1:]]
     fixed, moved = confine_zeroth(local_ops(), bad)
-    assert int(moved[1][0]) == 1
+    assert float(moved[0]) > 0.1
     ref = _exact(x, b, 0.0)
 
     def error(mm):
@@ -90,3 +90,44 @@ def test_common_poles_reproduce_one_transition(x):
     for shift in (-0.2, 0.0, 0.4, 1.0):
         got = sum(dk * g / (2.0 * (shift + g)) for dk, g in zip(d, COMMON_POLES))
         assert abs(got - x / (2.0 * (shift + x))) < 0.01 * 0.5
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_stationary_moments_serve_other_measures(seed):
+    """One set of matrices from an average measure, evaluated on measures close to it."""
+    ops, rng, n = local_ops(), np.random.default_rng(seed), 10
+    lines = 500
+    x = 1.0 + rng.gamma(2.0, 0.5, lines)
+    amp = np.exp(-0.3 * x)[:, None] / np.sqrt(lines)
+
+    def draw():
+        return amp * (rng.standard_normal((lines, n)) + 1j * rng.standard_normal((lines, n)))
+    common = draw()
+    states = [common + 0.35 * draw() for _ in range(6)]
+    average = [sum(m) / 6 for m in zip(*(_moments(x, b) for b in states))]
+    trials = [ritz_vectors(ops, average, g) for g in COMMON_POLES]
+    # An interaction with poles between 0.2 and 3 edges and Hermitian common residues.
+    v = (rng.standard_normal((n, 25)) + 1j * rng.standard_normal((n, 25))) / 5
+    w = rng.uniform(0.2, 3.0, 25)
+    d = [0.2 * (a + a.conj().T) for a in (rng.standard_normal((n, n))
+                                          + 1j * rng.standard_normal((n, n)) for _ in range(3))]
+    pad = np.zeros((n, 3))                                          # empty columns, energy 0
+    s = stationary_moments(
+        ops, trials, COMMON_POLES, vectors=jnp.asarray(np.hstack([v, pad]))[None],
+        energies=jnp.asarray(np.r_[w, 0, 0, 0])[None], residues=[jnp.asarray(a)[None] for a in d])
+
+    def exact(b):
+        out = sum(np.sum(np.abs(b @ v[:, p]) ** 2 / (2 * w[p] * (x + w[p]))) for p in range(25))
+        return out + sum(np.sum(np.einsum("tm,mn,tn->t", b, a, b.conj()).real * g / (2 * (x + g)))
+                         for a, g in zip(d, COMMON_POLES))
+
+    def traces(b, matrices):
+        return sum(np.trace(np.asarray(m[0]) @ np.asarray(k[0])).real
+                   for m, k in zip(matrices, _moments(x, b)))
+    # <n|F^+|j> B <j|F|n> = Tr[B M]: b_t is the row <j|F|n>, M = b^+ b.
+    ref = np.array([exact(b) for b in states])
+    got = np.array([traces(b, s) for b in states])
+    assert np.abs(got - ref).max() < 0.01 * np.abs(ref).max(), (got, ref)
+    # Control: closing with the first two moments only is not enough.
+    two = np.array([traces(b, s[:2]) for b in states])
+    assert np.abs(two - ref).max() > 0.05 * np.abs(ref).max()

@@ -38,7 +38,7 @@ from common.log import get_logger
 from common.units import RYD_TO_EV
 from solvers.moment_tail import (
     COMMON_NODES, COMMON_POLES, DenseOps, common_pole_residues, confine_zeroth,
-    hermitian, shifted_sum)
+    hermitian, ritz_vectors, shifted_sum)
 
 from . import band_tail_moments as btm
 
@@ -52,6 +52,8 @@ _EDGE_OCCUPATION = 1.0e-3
 _HAMILTONIAN_TOL_RY = 5.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
+#: External states within this distance of the gap shape the trial functions.
+_TRIAL_WINDOW_EV = 10.0
 #: The projectors are switched off smoothly between this fraction of the density cutoff
 #: radius and the cutoff itself (a sharp end rings far outside the projector sphere), and
 #: their spheres reach this many wavelengths of that cutoff beyond the pseudopotential's
@@ -64,6 +66,11 @@ _SPHERE_MARGIN = 5.0 / 3.0
 def band_tail_enabled(config) -> bool:
     """Whether the deck asks for the tail (``w_band_tail = true``)."""
     return bool(getattr(getattr(config, "screening", None), "w_band_tail", False))
+
+
+def internal_electrons_enabled(config) -> bool:
+    """Whether the band sum of G is closed as well (``sigma_band_tail = true``)."""
+    return bool(getattr(getattr(config, "sigma", None), "band_tail", False))
 
 
 def validate_band_tail(config, meta, sym, mode, *, self_consistent: bool) -> None:
@@ -98,20 +105,52 @@ class BandTail:
     edge_ry: float
     v_screen: object                    # V~ in the container of V
     wedge: object                       # that container without values
-    root: jax.Array                     # H = V^(1/2), (nq, mu, mu), packed
-    root_inv: jax.Array
-    weak: jax.Array                     # C = [1 + K_t(0)]^-1 in the frame of H
-    kernel_change: tuple                # K_t(i nu_s) - K_t(0), s = 1, 2
+    #: Matrices ``(nq, mu, mu)`` the second stage needs: ``root`` = H = V^(1/2) (packed),
+    #: ``root_inv``, ``weak`` = C = [1 + K_t(0)]^-1 in the frame of H, ``change`` =
+    #: K_t(i nu_s) - K_t(0) for s = 1, 2, and the ``trials`` of the internal electrons.
+    held: dict = field(default_factory=dict)
     residues: jax.Array | None = None   # B_k (3, nq, mu, mu) Ry: W ~ 2 B g / (z^2 - g^2)
+    fields: object = None               # kept open for the internal electrons
+    electrons: object = None            # their Sigma_c (band_tail_electrons.ElectronTail)
+    n_external: int = 0
     receipt: dict = field(default_factory=dict)
 
     @property
     def poles_ry(self) -> np.ndarray:
         return self.edge_ry * np.asarray(COMMON_POLES)
 
+    def to_host(self) -> None:
+        """Hand the device memory back to the W model."""
+        self.held = jax.tree.map(_HostFace.of, self.held)
+
+    def from_host(self) -> dict:
+        held, self.held = self.held, {}
+        return jax.tree.map(lambda x: x.device(), held, is_leaf=lambda x: isinstance(x, _HostFace))
+
     def release_work(self) -> None:
-        self.root = self.root_inv = self.weak = None
-        self.kernel_change = ()
+        self.held = {}
+        if self.fields is not None:
+            self.fields.close()
+            self.fields = None
+
+
+@dataclass
+class _HostFace:
+    """The local tiles of a mesh array, in host memory."""
+
+    shape: tuple
+    sharding: object
+    tiles: list
+
+    @classmethod
+    def of(cls, a) -> "_HostFace":
+        out = cls(a.shape, a.sharding, [(s.device, np.asarray(s.data)) for s in a.addressable_shards])
+        a.delete()
+        return out
+
+    def device(self):
+        return jax.make_array_from_single_device_arrays(
+            self.shape, self.sharding, [jax.device_put(x, d) for d, x in self.tiles])
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +169,6 @@ def face_ops(mesh_xy, n: int, *, local: bool) -> DenseOps:
     lu = distrib_la.plan("solve_lu", mesh_xy, n=int(n), batched_route=route,
                          backend="auto" if local else "distributed",
                          cpu_absent_fallback=not local)
-    eig = distrib_la.plan("eigh", mesh_xy, n=int(n), batched_route=route)
 
     def shift(a, c):
         ones = jnp.full((a.shape[0], a.shape[-1]), float(c), dtype=jnp.float64)
@@ -138,7 +176,6 @@ def face_ops(mesh_xy, n: int, *, local: bool) -> DenseOps:
     return DenseOps(
         mm=partial(distrib_la.matmul, mesh=mesh_xy, batched_route=route),
         solve=lambda a, b: lu.batched(a, b),
-        eigh=lambda a: eig.batched(a),
         dagger=lambda a: jnp.conj(transpose_xy(a, mesh_xy)),
         shift=shift)
 
@@ -148,16 +185,21 @@ def face_ops(mesh_xy, n: int, *, local: bool) -> DenseOps:
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
-class _Occupied:
-    """Occupied orbitals of the full k grid in G space, and the edge of the tail."""
+class _Orbitals:
+    """The lowest orbitals of the full k grid in G space, and the edge of the tail."""
 
-    orbitals: list                      # (k_crys, g_int, coeff, f, eps) per k
+    states: list                        # (k_crys, g_int, coeff, f, eps) per k
+    window: np.ndarray | None           # (n_k, n) weights of the external states
     edge_ry: float
     top_ry: float                       # highest occupied level
     n_stored: int
 
+    def weighted(self, weights) -> list:
+        return [(k, g, c, w, e) for (k, g, c, _, e), w in zip(self.states, weights)]
 
-def _occupied(wfns, wfn, meta) -> _Occupied:
+
+def _orbitals(wfns, wfn, meta, *, n_external: int) -> _Orbitals:
+    """Occupied orbitals, plus the first ``n_external`` bands when single states are needed."""
     from ._bank_quadrature import response_weights
     energy, f, _, _, census = response_weights(wfns, meta)
     if int(census["band_start"]) != 0:
@@ -174,25 +216,43 @@ def _occupied(wfns, wfn, meta) -> _Occupied:
             f"GATE w_band_tail_edge: got: {count} stored bands reaching {edge * RYD_TO_EV:.1f} eV "
             "above the occupied states; want: at least 15 eV (about 40 eV for 1 % accuracy); "
             "why: the tail is treated as fast; fix: raise number_bands.")
+    n = max(n_occ, int(n_external))
+    window = None
+    if n_external:
+        # The trial functions of the internal electrons are averages over the states
+        # whose Sigma is wanted: those within 10 eV of the gap (or of the Fermi level).
+        e, empty = energy[:, :n_external], f[:, :n_external] < 0.5
+        bottom = float(e[empty].min()) if empty.any() else top
+        reach = _TRIAL_WINDOW_EV / RYD_TO_EV
+        near = (e >= top - reach) & (e <= bottom + reach)
+        window = np.pad(near.astype(float), ((0, 0), (0, n - n_external)))
+        window *= energy.shape[0] / window.sum()
     g_all = np.asarray(wfn.gvecs(k="full_bz"))
     ngk = np.asarray(wfn.ngk_valid(k="full_bz"))
     k_all = np.asarray(wfn.kvecs(k="full_bz"))
-    orbitals = []
+    states = []
     for ik in range(int(k_all.shape[0])):
-        c = np.asarray(wfn.load_process_local(bands=(0, n_occ), k=[ik]))[0]
-        n = int(ngk[ik])
-        orbitals.append((k_all[ik], g_all[ik, :n], c[..., :n], f[ik, :n_occ], energy[ik, :n_occ]))
-    return _Occupied(orbitals, edge, top, count)
+        c = np.asarray(wfn.load_process_local(bands=(0, n), k=[ik]))[0]
+        n_g = int(ngk[ik])
+        states.append((k_all[ik], g_all[ik, :n_g], c[..., :n_g], f[ik, :n], energy[ik, :n]))
+    return _Orbitals(states, window, edge, top, count)
 
 
 @dataclass(frozen=True)
 class _Crystal:
-    """Everything the closure moments need that does not depend on q."""
+    """Everything the closure moments need that does not depend on q.
+
+    ``tables`` and ``spheres`` have one entry per orbital set: the occupied states and,
+    with internal electrons, the average over the external window.
+    """
 
     grid: tuple
     cart: np.ndarray                    # crystal -> Cartesian momentum (1/bohr)
-    theta: np.ndarray                   # orbital tables
-    sphere: btm.SphereKernels | None
+    tables: list
+    spheres: list                       # empty without projectors
+    potential: np.ndarray               # local Kohn-Sham potential on the grid, Ry
+    orbitals: _Orbitals
+    atom_states: btm.AtomStates | None
 
 
 def _sphere_radii(wfn, pseudos, tau, avec) -> np.ndarray:
@@ -216,7 +276,61 @@ def _sphere_radii(wfn, pseudos, tau, avec) -> np.ndarray:
     return np.minimum(radii, 0.5 * images.min() - 1.0e-6)
 
 
-def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Crystal:
+def _rank_reduce(mesh_xy):
+    """``reduce(array, 'sum' | 'max')`` over the processes, for :func:`btm.sphere_kernels`."""
+    from common.collectives import all_gather_processes, process_count, psum_replicate
+    if process_count() == 1:
+        return None
+
+    def reduce(a, op):
+        if op == "max":
+            return np.max(np.asarray(all_gather_processes(np.atleast_1d(a))), axis=0).reshape(
+                np.shape(a))
+        return np.asarray(psum_replicate(np.ascontiguousarray(a, np.float64), mesh_xy))
+    return reduce
+
+
+def _own_atoms(n_atoms: int) -> list:
+    """``(atom, counted)`` for this rank; every rank gets the same number.
+
+    Ranks that ran different numbers of programs, or programs of different shapes, would
+    wait for each other's compilations forever; a rank short of atoms repeats one.
+    """
+    from common.collectives import process_count, process_rank
+    p, r = process_count(), process_rank()
+    share = -(-n_atoms // p)
+    mine = [(a, True) for a in range(r, n_atoms, p)]
+    return mine + [(0, False)] * (share - len(mine))
+
+
+@lru_cache(maxsize=4)
+def _gather_points_program(grid):
+    from common.fft_helpers import SphereBoxPlan
+    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
+
+    @jax.jit
+    def gather(box, index):
+        u = full.compact_to_rbox(box, norm="forward").reshape(*box.shape[:2], n_r)
+        return u[:, :, index]
+    return gather
+
+
+def _states_on_atoms(states, grid, index, *, block: int = 16) -> np.ndarray:
+    """Periodic parts ``(n_own, k*n, n_spin, n_s)`` at the points ``index`` of the own atoms."""
+    from common.fft_helpers import SphereBoxPlan
+    full, gather = SphereBoxPlan.full(grid), _gather_points_program(grid)
+    idx, out = jnp.asarray(index), []
+    for _, g, coeff, _, _ in states:
+        n = int(coeff.shape[0])
+        c = np.pad(np.asarray(coeff), ((0, -n % block), (0, 0), (0, 0)))
+        parts = [np.asarray(gather(full.scatter_gvecs(
+            jnp.asarray(c[lo:lo + block], dtype=jnp.complex128), g[:, 0], g[:, 1], g[:, 2]), idx))
+            for lo in range(0, c.shape[0], block)]
+        out.append(np.concatenate(parts)[:n])
+    return np.moveaxis(np.concatenate(out), 2, 0)
+
+
+def _crystal(wfn, sym, meta, config, orb: _Orbitals, *, mesh_xy, receipt) -> _Crystal:
     from common.fft_helpers import SphereBoxPlan
     from file_io.qe_save_reader import dft_sys_dim
     from psp.pseudos import load_pseudopotentials_agreed
@@ -232,6 +346,7 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
     base = getattr(config, "input_dir", None) or "."
     pseudos, _ = load_pseudopotentials_agreed(
         getattr(config, "_pseudo_dir", None) or base, base, mesh=mesh_xy)
+    laps = [time.monotonic()]
     rho = build_rho_val_from_wfn(wfn, sym, meta, int(wfn.nelec))
     v_scf, _, _ = build_dft_potentials(
         wfn, pseudos, rho,
@@ -240,13 +355,16 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
         raise ValueError(
             "GATE w_band_tail_magnetic: got: a spin-dependent Kohn-Sham potential; want: a scalar "
             "one; why: the tables assume a nonmagnetic start; fix: set w_band_tail = false.")
+    jax.block_until_ready(v_scf)
+    laps.append(time.monotonic())
     grid = tuple(int(n) for n in v_scf.shape)
-    n_r, n_k = int(np.prod(grid)), len(occ.orbitals)
+    n_r, n_k = int(np.prod(grid)), len(orb.states)
     cart = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
     avec = 2.0 * np.pi * np.linalg.inv(cart).T
-    laps = [time.monotonic()]
-    theta = btm.orbital_tables(occ.orbitals, v_scf, cart=cart, n_k=n_k)
-    jax.block_until_ready(theta)
+    occupations = np.stack([s[3] for s in orb.states])
+    sets = [occupations] + ([] if orb.window is None else [orb.window])
+    tables = [btm.orbital_tables(orb.weighted(w), v_scf, cart=cart, n_k=n_k) for w in sets]
+    jax.block_until_ready(tables)
     laps.append(time.monotonic())
 
     # Projectors on the FFT grid.  Their table must reach the density sphere, not the
@@ -255,101 +373,75 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
     e_max = 4.0 * float(wfn.ecutwfc)
     setup = build_vnl_setup(wfn, pseudos=pseudos, nspinor=int(wfn.nspinor),
                             q_max=1.02 * np.sqrt(e_max), derivatives=False)
-    if int(setup.total_R) == 0:
-        return _Crystal(grid, cart, theta, None)
-    axes = [np.fft.fftfreq(n, 1.0 / n).astype(int) for n in grid]
-    g = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
-    g = g[((g @ cart) ** 2).sum(1) <= e_max]
-    z = build_vnl_kdata_from_kvec(np.zeros(3), g, setup).Z
-    reach = np.sqrt(((g @ cart) ** 2).sum(1) / e_max)
-    ramp = np.clip((reach - _PROJECTOR_TAPER) / max(1.0 - _PROJECTOR_TAPER, 1.0e-9), 0.0, 1.0)
-    z = z * jnp.asarray(np.cos(0.5 * np.pi * ramp) ** 2)[None]
-    coupling = np.asarray(build_dense_E_super(setup))
-    owner = np.asarray(setup.row_atom_idx)
-    v0 = v_scf - occ.top_ry
-    tau_all = np.asarray(setup.atom_tau)
-    radii = _sphere_radii(wfn, pseudos, tau_all, avec)
-    atoms = []
-    for a in range(int(tau_all.shape[0])):
-        rows = np.flatnonzero(owner == a)
-        beta = full.compact_to_rbox(
-            full.scatter_gvecs(z[rows], g[:, 0], g[:, 1], g[:, 2]), norm="forward")
-        e = coupling[:, :, rows][:, :, :, rows]
-        index, position = btm.sphere_points(tau_all[a], radii[a], grid, avec)
-        b, c = btm.nonlocal_powers(beta, e, v0, cart=cart, index=index)
-        atoms.append((index, position, b, c))
-    laps.append(time.monotonic())
-    on_atoms = []
-    for k, g_int, coeff, f, eps in occ.orbitals:
-        u = full.compact_to_rbox(full.scatter_gvecs(
-            jnp.asarray(coeff), g_int[:, 0], g_int[:, 1], g_int[:, 2]), norm="forward")
-        u = u.reshape(*u.shape[:2], n_r)
-        on_atoms.append((k, [np.asarray(u[:, :, jnp.asarray(at[0])]) for at in atoms], f, eps))
-    sphere = btm.sphere_kernels(on_atoms, atoms, n_k=n_k, n_r=n_r, e_ref=occ.top_ry,
-                                tol=_KERNEL_TOL)
+    spheres, atom_states, left_out = [], None, 0.0
+    nonlocal_ = 0.0
+    if int(setup.total_R) > 0:
+        axes = [np.fft.fftfreq(n, 1.0 / n).astype(int) for n in grid]
+        g = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
+        g = g[((g @ cart) ** 2).sum(1) <= e_max]
+        z = build_vnl_kdata_from_kvec(np.zeros(3), g, setup).Z
+        reach = np.sqrt(((g @ cart) ** 2).sum(1) / e_max)
+        ramp = np.clip((reach - _PROJECTOR_TAPER) / max(1.0 - _PROJECTOR_TAPER, 1.0e-9), 0.0, 1.0)
+        z = z * jnp.asarray(np.cos(0.5 * np.pi * ramp) ** 2)[None]
+        coupling = np.asarray(build_dense_E_super(setup))
+        owner = np.asarray(setup.row_atom_idx)
+        tau = np.asarray(setup.atom_tau)
+        n_atoms = int(tau.shape[0])
+        radii = _sphere_radii(wfn, pseudos, tau, avec)
+        points = [btm.sphere_points(tau[a], radii[a], grid, avec) for a in range(n_atoms)]
+        n_s = max(len(p[0]) for p in points)
+        n_beta = int(np.bincount(owner, minlength=n_atoms).max())
+        v0 = v_scf - orb.top_ry
+        atoms, own = [], _own_atoms(n_atoms)
+        index = np.stack([np.pad(points[a][0], (0, n_s - len(points[a][0]))) for a, _ in own])
+        for (a, counted), idx in zip(own, index):
+            # One shape for every atom: missing projectors are zero rows without coupling.
+            rows = np.flatnonzero(owner == a)
+            pad = n_beta - len(rows)
+            z_a = jnp.concatenate([z[rows], jnp.zeros((pad, z.shape[1]), z.dtype)]) if pad else z[rows]
+            beta = full.compact_to_rbox(
+                full.scatter_gvecs(z_a, g[:, 0], g[:, 1], g[:, 2]), norm="forward")
+            e = np.pad(coupling[:, :, rows][:, :, :, rows], ((0, 0), (0, 0), (0, pad), (0, pad)))
+            b, c = btm.nonlocal_powers(beta, e, v0, cart=cart, index=idx)
+            b[:, len(points[a][0]):] = 0.0
+            pos = np.pad(points[a][1], ((0, n_s - len(points[a][0])), (0, 0)))
+            atoms.append((a if counted else None, idx, pos, b, c))
+        laps.append(time.monotonic())
+        n = int(occupations.shape[1])
+        orbitals = (np.stack([s[0] for s in orb.states]), np.repeat(np.arange(n_k), n),
+                    np.concatenate([s[4] for s in orb.states]),
+                    _states_on_atoms(orb.states, grid, index))
+        spheres, atom_states, left_out = btm.sphere_kernels(
+            orbitals, atoms, n_atoms=n_atoms, n_r=n_r, e_ref=orb.top_ry, n_s=n_s,
+            weights=np.stack([w.reshape(-1) for w in sets]) / n_k, tol=_KERNEL_TOL,
+            reduce=_rank_reduce(mesh_xy))
+        on_b = np.sum(spheres[0].basis, axis=1)                         # F = 1 on every sphere
+        nonlocal_ = float(np.einsum("ar,ars,as->", on_b, spheres[0].kernel[0], on_b))
+        receipt.update(sphere_points=n_s, sphere_rank=int(spheres[0].basis.shape[2]),
+                       sphere_radius_bohr=float(max(radii)), orbital_weight_left_out=left_out)
+        if left_out > _KERNEL_TOL:
+            raise ValueError(
+                f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
+                f"projector sphere left out; want: below {_KERNEL_TOL:g}; why: the local basis is "
+                "too small for these orbitals; fix: raise band_tail_moments._N_LOCAL.")
 
     # <psi | H - eps | psi> = 0 state by state; its sum must vanish.  This catches a
     # potential that is not the one the orbitals belong to.
-    local = float(np.asarray(jnp.mean(theta[0, 1])))
-    on_b = np.sum(sphere.basis, axis=1)                                 # F = 1 on every sphere
-    nonlocal_ = float(np.einsum("ar,ars,as->", on_b, sphere.kernel[0], on_b))
-    electrons = float(sum(np.sum(o[3]) for o in occ.orbitals)) / n_k
+    local = float(np.asarray(jnp.mean(tables[0][0, 1])))
+    electrons = float(occupations.sum()) / n_k
     residual = (local + nonlocal_) / max(electrons, 1.0e-12)
     laps.append(time.monotonic())
-    receipt["seconds"].update(zip(("  tables", "  projectors", "  atom kernels"), np.diff(laps)))
-    receipt.update(sphere_points=int(sphere.index.shape[1]), sphere_rank=int(sphere.basis.shape[2]),
-                   sphere_radius_bohr=float(max(radii)), hamiltonian_residual_ry=residual,
+    names = ("  potential", "  tables", "  projectors", "  atom kernels")
+    receipt["seconds"].update(zip(names, np.diff(laps)))
+    receipt.update(hamiltonian_residual_ry=residual,
                    nonlocal_energy_ry=nonlocal_ / max(electrons, 1.0e-12))
     if abs(residual) > _HAMILTONIAN_TOL_RY:
         raise ValueError(
             f"GATE w_band_tail_hamiltonian: got: mean <H - eps> = {residual:.2e} Ry per occupied "
-            f"band; want: below {_HAMILTONIAN_TOL_RY:g}; why: the rebuilt DFT Hamiltonian is not the one of the WFN "
-            "(functional, pseudopotential, +U or hybrid exchange); fix: w_band_tail = false.")
-    return _Crystal(grid, cart, theta, sphere)
-
-
-# ---------------------------------------------------------------------------
-# Closure moments between the potentials of the interpolation vectors
-# ---------------------------------------------------------------------------
-
-@lru_cache(maxsize=8)
-def _rows_program(mesh_xy, grid, plan, block: int, with_sphere: bool):
-    """Each rank filters and transforms its own interpolation vectors."""
-    def local(z, v, g, mask, q, theta, sphere, cart):
-        f = z[0] * v[None, :]
-        n, n_g = f.shape
-        n_b = -(-n // block)
-        f = jnp.pad(f, ((0, n_b * block - n), (0, 0))).reshape(n_b, block, n_g)
-        left, right = jax.lax.map(
-            lambda x: btm.closure_rows(x, g, q, theta=theta, grid=grid, cart=cart, plan=plan,
-                                       sphere=sphere if with_sphere else None, mask=mask), f)
-        n_x = left.shape[-1]
-        right = jnp.moveaxis(right, 1, 0).reshape(btm.N_MOMENTS, 1, n_b * block, n_x)
-        return left.reshape(1, n_b * block, n_x)[:, :n], right[:, :, :n]
-    rep = P()
-    body = jax.shard_map(
-        local, mesh=mesh_xy,
-        in_specs=(_BY_MU, rep, rep, rep, rep, rep, rep, rep),
-        out_specs=(_BY_MU, P(None, None, ("x", "y"), None)), check_vma=False)
-    return jax.jit(body)
-
-
-def _contract(left, right, mesh_xy):
-    """``sum_x conj(left[mu, x]) right[nu, x]`` as a ``(1, mu, mu)`` face."""
-    from common.collectives import device_put_process_local_cached
-    from .v_q_g_flat import _make_q_tile_kernel, _plan_vq_tiles
-    n_mu, n_x = int(left.shape[1]), int(left.shape[2])
-    _, panel, _ = _plan_vq_tiles(
-        n_q=1, n_rmu_L=n_mu, n_rmu_R=n_mu, ngkmax=n_x, same_zeta=False, n_sub=0,
-        mesh_xy=mesh_xy, g_chunk=None, budget_bytes=None)
-    kernel = _make_q_tile_kernel(mesh_xy, n_mu, n_mu, n_x, panel, 1,
-                                 write_g0=False, same_zeta=False)
-    carry = jnp.zeros((1, n_mu, n_mu), jnp.complex128, device=NamedSharding(mesh_xy, _FACE))
-    unused = jnp.zeros((1, n_mu), jnp.complex128, device=NamedSharding(mesh_xy, P(None, "x")))
-    ones = device_put_process_local_cached(
-        np.ones((1, n_x), dtype=np.complex128), NamedSharding(mesh_xy, P(None, None)))
-    out, _ = kernel(carry, unused, left, right, ones, jnp.int32(0))
-    return out
+            f"band; want: below {_HAMILTONIAN_TOL_RY:g}; why: the rebuilt DFT Hamiltonian is not "
+            "the one of the WFN (functional, pseudopotential, +U or hybrid exchange); fix: "
+            "w_band_tail = false.")
+    return _Crystal(grid, cart, tables, spheres, v_scf, orb, atom_states)
 
 
 def _zeta_reader(zeta_source, meta, mesh_xy):
@@ -371,26 +463,122 @@ def _zeta_reader(zeta_source, meta, mesh_xy):
             lambda: loader.__exit__(None, None, None))
 
 
-def closure_matrices(crystal: _Crystal, op, wfn, meta, config, *, zeta_source, mesh_xy):
-    """The four closure moments between ``v zeta_mu``: ``(nq, mu, mu)`` faces, Ry units."""
-    from common.collectives import device_put_process_local, device_put_process_local_cached
-    from common.fft_helpers import SphereBoxPlan
-    from vcoul import CoulombGeometry
-    from .compute_vcoul import compute_v_q_per_G
-    from .v_q_g_flat import v_head_fn_in_V
+# ---------------------------------------------------------------------------
+# The potentials of the interpolation vectors against the orbital tables
+# ---------------------------------------------------------------------------
+#
+# Both programs below hold one row ``zeta_q`` (N_mu/P, N_G) and small blocks.  Each
+# rank transforms its own fields; the products over mu are formed block by block with
+# one all-gather (forward) or one reduce-scatter (transpose).
 
-    read, g_all, ngk, close = _zeta_reader(zeta_source, meta, mesh_xy)
-    try:
-        n_q = int(op.values.shape[0])
-        if int(g_all.shape[0]) != n_q:
+_AXES = ("x", "y")
+
+
+def _split_blocks(z, block: int):
+    n = z.shape[0]
+    n_b = -(-n // block)
+    return jnp.pad(z, ((0, n_b * block - n), (0, 0))).reshape(n_b, block, -1), n_b
+
+
+@lru_cache(maxsize=8)
+def _moment_program(mesh_xy, grid, plan, block: int, n_sets: int, with_sphere: bool):
+    """``M_kappa[mu, nu]`` of every orbital set, as rows ``(set, kappa, mu_local, nu)``."""
+    def local(zeta, v, g, mask, q, tables, spheres, cart):
+        z = zeta[0]
+        n, n_g = z.shape
+        kw = dict(grid=grid, plan=plan, mask=mask)
+        blocks, n_b = _split_blocks(z, block)
+        shared = spheres[0] if with_sphere else None
+        on_b = jax.lax.map(lambda x: btm.closure_left(
+            x * v, g, q, sphere=shared, **kw)[:, n_g:], blocks).reshape(n_b * block, -1)[:n]
+
+        def one(x):
+            out = []
+            for s in range(n_sets):
+                right = btm.closure_rows(x * v, g, q, theta=tables[s], cart=cart,
+                                         sphere=spheres[s] if with_sphere else None, **kw)[1]
+                for kappa in range(btm.N_MOMENTS):
+                    r = jax.lax.all_gather(right[kappa], _AXES, axis=0, tiled=False)
+                    r = r.reshape(-1, r.shape[-1])                       # (P * block, x)
+                    # left = (v zeta, on_b); v goes with the right factor.
+                    m = jnp.conj(z) @ (r[:, :n_g] * v).T + jnp.conj(on_b) @ r[:, n_g:].T
+                    out.append(m.reshape(n, -1, block))
+            return jnp.stack(out)                                        # (set kappa, n, P, block)
+        m = jax.lax.map(one, blocks)                                     # (n_b, sk, n, P, block)
+        m = jnp.moveaxis(m, 0, 3).reshape(m.shape[1], n, m.shape[3], -1)[..., :n]
+        return m.reshape(n_sets, btm.N_MOMENTS, 1, n, -1)
+    rep = P()
+    return jax.jit(jax.shard_map(
+        local, mesh=mesh_xy, in_specs=(_BY_MU, rep, rep, rep, rep, rep, rep, rep),
+        out_specs=P(None, None, None, _AXES, None), check_vma=False))
+
+
+@lru_cache(maxsize=8)
+def _pull_program(mesh_xy, grid, plan, block: int, with_sphere: bool):
+    """The transpose: tables that turn ``sum_kappa Tr[S_kappa M_kappa]`` into orbital sums."""
+    def local(zeta, s_rows, v, g, mask, q, sphere, cart):
+        z = zeta[0]
+        n, n_g = z.shape
+        kw = dict(grid=grid, plan=plan, mask=mask)
+        blocks, n_b = _split_blocks(z, block)
+        n_p = s_rows.shape[-1] // n
+        on_b = jax.lax.map(lambda x: btm.closure_left(
+            x * v, g, q, sphere=sphere if with_sphere else None, **kw)[:, n_g:],
+            blocks).reshape(n_b * block, -1)[:n]
+        # (kappa, n, P, n_b, block): S[mu local, nu] with nu cut like the fields.
+        s = s_rows.reshape(btm.N_MOMENTS, n, n_p, n)
+        s = jnp.pad(s, ((0, 0), (0, 0), (0, 0), (0, n_b * block - n)))
+        s = jnp.moveaxis(s.reshape(btm.N_MOMENTS, n, n_p, n_b, block), 3, 0)
+
+        def one(carry, args):
+            x, s_b = args
+            y = []
+            for kappa in range(btm.N_MOMENTS):
+                a = s_b[kappa].reshape(n, -1).T                          # (P * block, mu)
+                part = jnp.concatenate([(a @ z) * v, a @ on_b], axis=-1)
+                y.append(jax.lax.psum_scatter(part.reshape(n_p, block, -1), _AXES,
+                                              scatter_dimension=0, tiled=False))
+            y = jnp.stack(y).reshape(btm.N_MOMENTS, block, -1)
+            # Value: S_m with M_m.  Slope d/dx of sum_l x^l S_l: (m + 1) S_(m+1) with M_m.
+            slope = jnp.stack([(m + 1.0) * y[m + 1] if m + 1 < btm.N_MOMENTS
+                               else jnp.zeros_like(y[0]) for m in range(btm.N_MOMENTS)])
+            out = btm.closure_pull(jnp.stack([y, slope]), x * v, g, q, cart=cart,
+                                   sphere=sphere if with_sphere else None, **kw)
+            return jax.tree.map(jnp.add, carry, tuple(t for t in out if t is not None)), None
+        zero = (jnp.zeros((2, btm.N_LEFT, btm.N_ORB, int(np.prod(grid)))),)
+        if with_sphere:
+            r = sphere[2].shape[2]
+            zero += (jnp.zeros((2, 3, sphere[0].shape[0], r, r)),)
+        total, _ = jax.lax.scan(one, zero, (blocks, s))
+        return jax.lax.psum(total, _AXES)
+    rep = P()
+    return jax.jit(jax.shard_map(
+        local, mesh=mesh_xy,
+        in_specs=(_BY_MU, P(None, _AXES, None), rep, rep, rep, rep, rep, rep),
+        out_specs=rep, check_vma=False))
+
+
+class _Fields:
+    """``F_mu = v zeta_mu`` for every row of V, and the two programs that use them."""
+
+    def __init__(self, crystal: _Crystal, op, wfn, meta, config, *, zeta_source, mesh_xy):
+        from common.collectives import device_put_process_local, device_put_process_local_cached
+        from common.fft_helpers import SphereBoxPlan
+        from vcoul import CoulombGeometry
+        from .compute_vcoul import compute_v_q_per_G
+        from .v_q_g_flat import v_head_fn_in_V
+        self.crystal, self.mesh, self.n_q = crystal, mesh_xy, int(op.values.shape[0])
+        self._read, g_all, ngk, self._close = _zeta_reader(zeta_source, meta, mesh_xy)
+        if int(g_all.shape[0]) != self.n_q:
             raise ValueError(
-                f"GATE w_band_tail_zeta_rows: got: {g_all.shape[0]} zeta rows for {n_q} rows of V; "
-                "want: one per q; why: fields and Coulomb matrix must share q; fix: rebuild zeta.")
-        q_frac = _wedge_q(op, meta)
+                f"GATE w_band_tail_zeta_rows: got: {g_all.shape[0]} zeta rows for {self.n_q} rows "
+                "of V; want: one per q; why: fields and Coulomb matrix must share q; fix: rebuild "
+                "zeta.")
+        self.q = _wedge_q(op, meta)
         geometry = CoulombGeometry.from_wfn(wfn)
         bare = config.head.bare_coulomb_cutoff
-        v = np.asarray(compute_v_q_per_G(
-            q_frac, g_all, bvec=geometry.bvec, cell_volume=float(meta.cell_volume),
+        self.v = np.asarray(compute_v_q_per_G(
+            self.q, g_all, bvec=geometry.bvec, cell_volume=float(meta.cell_volume),
             sys_dim=int(meta.sys_dim),
             vcoul_cutoff_ry=float(wfn.ecutwfc if bare is None else bare),
             bdot=np.asarray(wfn.bdot, float) if int(meta.sys_dim) == 0 else None,
@@ -399,31 +587,70 @@ def closure_matrices(crystal: _Crystal, op, wfn, meta, config, *, zeta_source, m
                 mc_average_vcoul_body=bool(getattr(config.head, "mc_average_vcoul_body", False)),
                 sys_dim=int(meta.sys_dim), kgrid=tuple(int(n) for n in meta.kgrid),
                 bvec=geometry.bvec, cell_volume=float(meta.cell_volume))), dtype=np.float64)
-        n_g = int(g_all.shape[-1])
-        live = np.arange(n_g)[None] < ngk[:, None]
-        g_live = np.where(live[:, None, :], g_all, 0)
-        plan = SphereBoxPlan.from_gvecs(g_live[:, 0], g_live[:, 1], g_live[:, 2],
-                                        crystal.grid, mask=live)
+        self.live = np.arange(int(g_all.shape[-1]))[None] < ngk[:, None]
+        self.g = np.where(self.live[:, None, :], g_all, 0)
+        self.plan = SphereBoxPlan.from_gvecs(self.g[:, 0], self.g[:, 1], self.g[:, 2],
+                                             crystal.grid, mask=self.live)
         rep = NamedSharding(mesh_xy, P())
-        put = partial(device_put_process_local_cached, sharding=rep)
-        theta = device_put_process_local(np.asarray(crystal.theta), rep)
-        s = crystal.sphere
-        sphere = () if s is None else tuple(put(np.asarray(x)) for x in (
+        self._put = partial(device_put_process_local_cached, sharding=rep)
+        self._put_large = partial(device_put_process_local, sharding=rep)
+        n_x = int(g_all.shape[-1]) + (crystal.spheres[0].rows if crystal.spheres else 0)
+        # At most about 1 GiB of the 27 complex fields per interpolation vector, and of
+        # one gathered factor (P * block, x).
+        self.block = int(np.clip(min(2**30 // (27 * 16 * int(np.prod(crystal.grid))),
+                                     2**30 // (16 * int(mesh_xy.size) * n_x)), 1, 32))
+
+    def close(self):
+        self._close()
+
+    def _row(self, iq: int):
+        return (self._put(self.v[iq]), self._put(self.g[iq].T.astype(np.int32)),
+                self._put(self.live[iq]), self._put(self.q[iq]))
+
+    def _sphere(self, s):
+        return tuple(self._put_large(np.asarray(x)) for x in (
             s.index, s.position, s.basis, s.kernel))
-        # 27 complex fields per interpolation vector in flight; about 1 GiB of them.
-        block = int(np.clip(2**30 // (27 * 16 * int(np.prod(crystal.grid))), 1, 32))
-        rows = _rows_program(mesh_xy, crystal.grid, plan, block, s is not None)
-        out = [[] for _ in range(btm.N_MOMENTS)]
-        for iq in range(n_q):
-            zeta = read(iq)
-            left, right = rows(zeta, put(v[iq]), put(g_live[iq].T.astype(np.int32)), put(live[iq]),
-                               put(q_frac[iq]), theta, sphere, put(crystal.cart))
-            for kappa in range(btm.N_MOMENTS):
-                out[kappa].append(_contract(left, right[kappa], mesh_xy))
-            del zeta, left, right
-        return [_stack_q(parts, mesh_xy) for parts in out]
-    finally:
-        close()
+
+    def moments(self):
+        """``out[set][kappa]``: ``(nq, mu, mu)`` faces of the closure moments, Ry units."""
+        c = self.crystal
+        spheres = tuple(self._sphere(s) for s in c.spheres)
+        program = _moment_program(self.mesh, c.grid, self.plan, self.block, len(c.tables),
+                                  bool(spheres))
+        cart, parts = self._put(c.cart), []
+        for iq in range(self.n_q):
+            rows = program(self._read(iq), *self._row(iq), tuple(c.tables), spheres, cart)
+            parts.append(_rows_to_faces(self.mesh)(rows))
+            del rows
+        c.tables.clear()                                    # not needed again; free the device
+        n_sets = len(parts[0])
+        return [[_stack_q([p[s, k] for p in parts], self.mesh) for k in range(btm.N_MOMENTS)]
+                for s in range(n_sets)]
+
+    def pull(self, s_kappa, weights):
+        """Tables of ``sum_q weights[q] sum_kappa Tr[S_kappa M_kappa]`` and of its slope."""
+        c = self.crystal
+        sphere = self._sphere(c.spheres[0]) if c.spheres else ()
+        program = _pull_program(self.mesh, c.grid, self.plan, self.block, bool(sphere))
+        cart, total = self._put(c.cart), None
+        for iq in range(self.n_q):
+            s = _faces_to_rows(self.mesh)([x[iq] for x in s_kappa], float(weights[iq]))
+            part = program(self._read(iq), s, *self._row(iq), sphere, cart)
+            total = part if total is None else jax.tree.map(jnp.add, total, part)
+            jax.block_until_ready(total)
+        return total
+
+
+@lru_cache(maxsize=4)
+def _rows_to_faces(mesh_xy):
+    return jax.jit(lambda a: a, out_shardings=NamedSharding(mesh_xy, P(None, None, None, "x", "y")),
+                   donate_argnums=0)
+
+
+@lru_cache(maxsize=4)
+def _faces_to_rows(mesh_xy):
+    return jax.jit(lambda parts, w: w * jnp.stack(parts),
+                   out_shardings=NamedSharding(mesh_xy, P(None, _AXES, None)))
 
 
 def _wedge_q(op, meta) -> np.ndarray:
@@ -492,6 +719,16 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored):
     return samples
 
 
+def _frame_moments(ops: DenseOps, closure, stored, root, root_inv, edge: float) -> list:
+    """Closure minus stored bands between Coulomb-orthonormal fields, energies over the edge."""
+    out = []
+    for kappa in range(btm.N_MOMENTS):
+        m = ops.mm(ops.mm(root_inv, closure[kappa]), root_inv)
+        m = m - ops.mm(ops.mm(root, stored[kappa]), root)
+        out.append(hermitian(ops, m) / edge**kappa)
+    return out
+
+
 def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> BandTail:
     """Stage 1, before the W model: moments, static response, ``V~``."""
     from symmetry_maps import QirrOperator
@@ -505,6 +742,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
             "GATE w_band_tail_zeta: got: no interpolation vectors in G space; want: the live zeta or "
             "zeta_q.h5; why: the moments are integrals over their potentials; fix: do not restart "
             "without the zeta file, or set write_zeta_file = true.")
+    line = internal_electrons_enabled(config)
     started = time.monotonic()
     receipt: dict = dict(seconds={})
     walls = receipt["seconds"]
@@ -519,21 +757,23 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
             f"GATE w_band_tail_wedge: got: V on {op.values.shape[0]} q rows, screening on {qids.size}; "
             "want: the same irreducible rows; why: the tail is built once per row of V; fix: use an "
             "orbit-closed centroid set.")
-    with timing.section("band_tail.occupied", announce=True, label="band tail: occupied tables"):
-        occ = _occupied(wfns, wfn, meta)
-        crystal = _crystal(wfn, sym, meta, config, occ, mesh_xy=mesh_xy, receipt=receipt)
-        t = lap("occupied tables", started)
+    with timing.section("band_tail.orbitals", announce=True, label="band tail: orbital tables"):
+        orb = _orbitals(wfns, wfn, meta,
+                        n_external=int(wfns.slices.nb_sigma) if line else 0)
+        crystal = _crystal(wfn, sym, meta, config, orb, mesh_xy=mesh_xy, receipt=receipt)
+        t = lap("orbital tables", started)
     with timing.section("band_tail.closure", announce=True, label="band tail: closure moments"):
-        full = closure_matrices(crystal, op, wfn, meta, config, zeta_source=zeta_source,
-                                mesh_xy=mesh_xy)
+        fields = _Fields(crystal, op, wfn, meta, config, zeta_source=zeta_source, mesh_xy=mesh_xy)
+        full = fields.moments()
         jax.block_until_ready(full)
         t = lap("closure moments", t)
     meta.tangential_capacity.live_stages = ()
     bank_receipt = dict(seconds={}, memory=[], compiled=[])
     with timing.section("band_tail.stored", announce=True, label="band tail: stored bands"):
-        stored = stored_band_moments(
-            wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(int(q) for q in qids),
+        stored = [stored_band_moments(
+            wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(int(q) for q in qids), left=left,
             execute=_bank_execution(meta, mesh_xy, bank_receipt, config))
+            for left in ([None, orb.window] if line else [None])]
         jax.block_until_ready(stored)
         t = lap("stored bands", t)
     with timing.section("band_tail.algebra", announce=True, label="band tail: static response"):
@@ -543,31 +783,37 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
             meta, config, mesh_xy=mesh_xy, bank_io=bank, q_span=(0, int(qids.size)))
         n = int(meta.mu_basis.n_packed)
         ops = face_ops(mesh_xy, n, local=dense_layout(meta, config, mesh_xy, n) == "local")
-        edge = occ.edge_ry
-        moments = []
-        for kappa in range(btm.N_MOMENTS):
-            m = ops.mm(ops.mm(root_inv, full[kappa]), root_inv)
-            m = m - ops.mm(ops.mm(root, stored[kappa]), root)
-            moments.append(hermitian(ops, m) / edge**kappa)
-        del full, stored
-        moments[0], moved = confine_zeroth(ops, moments)
+        edge = orb.edge_ry
+        moments = _frame_moments(ops, full[0], stored[0], root, root_inv, edge)
+        moments[0], outside = confine_zeroth(ops, moments)
         g_s = 2.0 / max(1, int(meta.nspinor_wfnfile))
         weak, change = tail_kernels(ops, moments, g_s, edge)
         v_screen = _project_symmetry(
             hermitian(ops, ops.mm(ops.mm(root, weak), root)), op, meta, sym)
         jax.block_until_ready(v_screen)
-        receipt["moved_directions"] = [np.asarray(x).tolist() for x in moved]
+        receipt["zeroth_moment_moved"] = np.round(np.asarray(outside), 5).tolist()
         receipt["weakest"] = float(jnp.min(_diagonal(weak, mesh_xy)))
-        lap("static response", t)
-    receipt.update(edge_ev=edge * RYD_TO_EV, n_stored=occ.n_stored, n_mu=n, n_q=int(qids.size))
-    walls["total before W"] = time.monotonic() - started
+        t = lap("static response", t)
     tail = BandTail(
-        edge_ry=edge, v_screen=op.with_values(v_screen), wedge=op, root=root,
-        root_inv=root_inv, weak=weak, kernel_change=change, receipt=receipt)
+        edge_ry=edge, v_screen=op.with_values(v_screen), wedge=op, receipt=receipt,
+        n_external=int(wfns.slices.nb_sigma) if line else 0,
+        held=dict(root=root, root_inv=root_inv, weak=weak, change=tuple(change)))
+    if line:
+        with timing.section("band_tail.trial", announce=True, label="band tail: trial functions"):
+            window = _frame_moments(ops, full[1], stored[1], root, root_inv, edge)
+            del full, stored, moments
+            tail.held["trials"] = [ritz_vectors(ops, window, g) for g in COMMON_POLES]
+            tail.fields = fields
+            jax.block_until_ready(tail.held["trials"])
+            t = lap("trial functions", t)
+    else:
+        fields.close()
+    tail.to_host()
+    receipt.update(edge_ev=edge * RYD_TO_EV, n_stored=orb.n_stored, n_mu=n, n_q=int(qids.size))
+    walls["total before W"] = time.monotonic() - started
     log.info(
-        f"  W above band {occ.n_stored}: edge {edge * RYD_TO_EV:.1f} eV; Coulomb matrix weakened to "
-        f">= {receipt['weakest']:.3f}; {int(np.sum(receipt['moved_directions']))} of "
-        f"{n * int(qids.size)} directions confined; {walls['total before W']:.1f} s")
+        f"  W above band {orb.n_stored}: edge {edge * RYD_TO_EV:.1f} eV; Coulomb matrix weakened to "
+        f">= {receipt['weakest']:.3f}; {walls['total before W']:.1f} s")
     return tail
 
 
@@ -583,34 +829,50 @@ def _diagonal(a, mesh_xy):
     return _diagonal_program(mesh_xy)(a)
 
 
-def finish_band_tail(tail: BandTail, handle, meta, config, *, sym, mesh_xy) -> None:
-    """Stage 2, after the W model: two Dyson solves fix the residues of the common poles."""
+def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy) -> None:
+    """Stage 2, after the W model: two Dyson solves fix the residues of the common poles.
+
+    With internal electrons the same data give ``Sigma_c`` from the bands above
+    ``number_bands`` in the sum over G (:mod:`gw.band_tail_electrons`).
+    """
     from file_io.tangential_store import (
         open_tangential_model, read_tangential_matrix, validate_tangential_model)
     from .response_bank import dense_layout
     started = time.monotonic()
+    walls = tail.receipt["seconds"]
     with timing.section("band_tail.common_poles", announce=True, label="band tail: common poles"):
+        held = tail.from_host()
+        root, root_inv, weak = held["root"], held["root_inv"], held["weak"]
         header = validate_tangential_model(
             handle["path"], expected_identity=handle["identity"], mesh_xy=mesh_xy,
             capacity=meta.tangential_capacity)
-        n_q, n = int(tail.root.shape[0]), int(tail.root.shape[1])
+        n_q, n = int(root.shape[0]), int(root.shape[1])
         with open_tangential_model(handle["path"], mesh_xy=mesh_xy) as io:
             b, poles2, _ = read_tangential_matrix(io, (0, n_q), meta=meta, header=header)
         ops = face_ops(mesh_xy, n, local=dense_layout(meta, config, mesh_xy, n) == "local")
-        hb = ops.mm(tail.root_inv, b)
+        hb = ops.mm(root_inv, b)
         # The poles just built give W_A on the imaginary axis.
         stored = [ops.mm(hb * (1.0 / (poles2 + (nu * tail.edge_ry) ** 2))[:, None, :],
                          ops.dagger(hb)) for nu in COMMON_NODES[1:]]
-        samples = common_pole_samples(ops, tail.weak, tail.kernel_change, stored)
+        parts = [hermitian(ops, d) for d in common_pole_residues(
+            common_pole_samples(ops, weak, held["change"], stored))]
+        del stored
         residues = []
-        for d, g in zip(common_pole_residues(samples), tail.poles_ry):
-            r = hermitian(ops, ops.mm(ops.mm(tail.root, d), tail.root)) * (0.5 * g)
+        for d, g in zip(parts, tail.poles_ry):
+            r = hermitian(ops, ops.mm(ops.mm(root, d), root)) * (0.5 * g)
             residues.append(_project_symmetry(r, tail.wedge, meta, sym))
         spec = NamedSharding(mesh_xy, P(None, None, "x", "y"))
         tail.residues = _stack_program(spec)(residues)
         jax.block_until_ready(tail.residues)
-        tail.release_work()
-    tail.receipt["seconds"]["common poles"] = time.monotonic() - started
+        del residues
+    walls["common poles"] = time.monotonic() - started
+    if tail.fields is not None:
+        from .band_tail_electrons import internal_electron_sigma
+        tail.electrons = internal_electron_sigma(
+            tail, ops, wfns, meta, mesh_xy, root=root, root_inv=root_inv, trials=held["trials"],
+            vectors=hb / tail.edge_ry, residues=parts,
+            energies=jnp.sqrt(jnp.maximum(poles2, 0.0)) / tail.edge_ry, sym=sym)
+    tail.release_work()
 
 
 @lru_cache(maxsize=4)
@@ -618,10 +880,15 @@ def _stack_program(sharding):
     return jax.jit(lambda parts: jnp.stack(parts), out_shardings=sharding)
 
 
-def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, options: dict):
-    """``Sigma_c`` of the common poles, evaluated and laid out exactly like ``body``."""
+def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, options: dict,
+                        efermi_ry: float):
+    """``Sigma_c`` of the common poles, evaluated and laid out exactly like ``body``.
+
+    With internal electrons their band-diagonal term is added too.
+    """
     from .mpa.sigma import compute_sigma_c_mpa_omega_grid
     from .mpa.sigma_pole_source import SharedPoleSource
+    from .ppm_sigma import OnShellSigma
     if tail.residues is None:
         raise ValueError("band tail: finish_band_tail was not run before Sigma_c")
     started = time.monotonic()
@@ -638,6 +905,13 @@ def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, op
             wfns, source, meta, mesh_xy, sigma_w_model="mpa", odd_reference=False,
             **dict(options, fixed_quadrature_session=None))
         total = body.sigma_c_kij + extra.sigma_c_kij
+        if tail.electrons is not None:
+            if not isinstance(total, OnShellSigma):
+                raise ValueError(
+                    f"GATE sigma_band_tail_shell: got: Sigma_c as {type(total).__name__}; want: the "
+                    "on-shell pair of one band count; why: the term is known at each state's own "
+                    "energy; fix: use_band_extrapolation = false, sigma_omega_grid_debug = false.")
+            total = total.with_head(tail.electrons.relative_to(efermi_ry))
         jax.block_until_ready(jax.tree.leaves(
             getattr(total, "matrices", None) or getattr(total, "pair", total)))
     tail.receipt["seconds"]["Sigma_c"] = time.monotonic() - started

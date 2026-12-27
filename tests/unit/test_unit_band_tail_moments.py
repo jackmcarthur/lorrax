@@ -132,34 +132,53 @@ def _fields(rng, q, n=5):
     return g, coef, _ifft(box)
 
 
-def _closure(toy, g, coef, q, *, radius=3.3, nonlocal_part=True):
-    e_ref = 0.1
-    theta = btm.orbital_tables(toy.states, jnp.asarray(toy.v), cart=CART, n_k=len(toy.states))
-    kern = None
-    if nonlocal_part:
-        atoms = []
-        for a in range(2):
-            idx, pos = btm.sphere_points(TAU[a], radius, (N,) * 3, AVEC)
-            # The kernels want functions normalized like u: mean |u|^2 = 1.
-            b, c = btm.nonlocal_powers(_ifft(_beta_g(np.zeros(3), a)), toy.e[a],
-                                       jnp.asarray(toy.v - e_ref), cart=CART, index=idx)
-            atoms.append((idx, pos, b, c))
-        us = []
-        for k, gk, ck, f, eps in toy.states:
-            u = toy.periodic(gk, ck).reshape(len(f), toy.ns, -1)
-            us.append((k, [u[:, :, a[0]] for a in atoms], f, eps))
-        kern = btm.sphere_kernels(us, atoms, n_k=len(us), n_r=N**3, e_ref=e_ref)
+E_REF = 0.1
+
+
+def _spheres(toy, weights, radius=3.3):
+    """The nonlocal kernels for the orbital sets ``weights`` (set, k, n), and the state data."""
+    points = [btm.sphere_points(TAU[a], radius, (N,) * 3, AVEC) for a in range(2)]
+    n_s = max(len(x[0]) for x in points)
+    atoms, u = [], []
+    for a, (idx, pos) in enumerate(points):
+        # The kernels want functions normalized like u: mean |u|^2 = 1.
+        b, c = btm.nonlocal_powers(_ifft(_beta_g(np.zeros(3), a)), toy.e[a],
+                                   jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
+        atoms.append((a, idx, pos, b, c))
+        x = np.concatenate([toy.periodic(gk, ck).reshape(len(f), toy.ns, -1)[:, :, idx]
+                            for _, gk, ck, f, _ in toy.states])
+        u.append(np.pad(x, ((0, 0), (0, 0), (0, n_s - len(idx)))))
+    n = len(toy.f)
+    orbitals = (np.array(toy.kpts), np.repeat(np.arange(len(toy.kpts)), n),
+                np.concatenate([st[4] for st in toy.states]), u)
+    return btm.sphere_kernels(orbitals, atoms, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
+                              weights=np.asarray(weights).reshape(len(weights), -1))
+
+
+def _padded(g, coef, pad=7):
+    """Pad the G list as the zeta sphere does: zero coefficients, a sentinel vector."""
     plan = SphereBoxPlan.from_gvecs(g[:, 0], g[:, 1], g[:, 2], (N,) * 3)
-    # Pad the G list as the zeta sphere does: zero coefficients, a sentinel vector.
-    pad = 7
     mask = np.arange(len(g) + pad) < len(g)
     g = np.concatenate([g, np.full((pad, 3), 10**6)])
-    coef = np.pad(coef, ((0, 0), (0, pad)))
-    left, right = btm.closure_rows(
-        jnp.asarray(coef), jnp.asarray(g), jnp.asarray(q), theta=theta, mask=jnp.asarray(mask),
-        sphere=None if kern is None else tuple(
-            jnp.asarray(x) for x in (kern.index, kern.position, kern.basis, kern.kernel)),
-        grid=(N,) * 3, cart=jnp.asarray(CART), plan=plan)
+    return (jnp.asarray(np.pad(coef, ((0, 0), (0, pad)))), jnp.asarray(g),
+            dict(mask=jnp.asarray(mask), plan=plan, grid=(N,) * 3))
+
+
+def _arrays(kern):
+    return None if kern is None else tuple(
+        jnp.asarray(x) for x in (kern.index, kern.position, kern.basis, kern.kernel))
+
+
+def _closure(toy, g, coef, q, *, f=None, nonlocal_part=True):
+    f = np.broadcast_to(toy.f if f is None else f, (len(toy.kpts), len(toy.f)))
+    states = [(*st[:3], f[k], st[4]) for k, st in enumerate(toy.states)]
+    theta = btm.orbital_tables(states, jnp.asarray(toy.v), cart=CART, n_k=len(states))
+    # A second set rides along: the basis must serve both.
+    sets = np.stack([f, np.ones_like(f)]) / len(states)
+    kern = _spheres(toy, sets)[0][0] if nonlocal_part else None
+    coef, g, kw = _padded(g, coef)
+    left, right = btm.closure_rows(coef, g, jnp.asarray(q), theta=theta, sphere=_arrays(kern),
+                                   cart=jnp.asarray(CART), **kw)
     return np.asarray(jnp.einsum("mx,knx->kmn", jnp.conj(left), right))
 
 
@@ -177,3 +196,38 @@ def test_closure_moments_match_brute_force(ns, q):
     bare = _closure(toy, g, coef, q, nonlocal_part=False)
     off = [np.linalg.norm(bare[m] - ref[m]) / np.linalg.norm(ref[m]) for m in range(1, 4)]
     assert min(off) > 50 * max(err[1:]), (off, err)
+
+
+@pytest.mark.parametrize("ns", [1, 2])
+def test_single_states_from_the_transposed_closure(ns):
+    """``sum_kappa Tr[S_kappa M_kappa]`` of every orbital by itself, from tables without mu."""
+    toy, q = Toy(ns), np.array([0.31, -0.12, 0.22])
+    rng = np.random.default_rng(11)
+    g, coef, fields = _fields(rng, q)
+    m = len(fields)
+    s = rng.standard_normal((2, 4, m, m)) + 1j * rng.standard_normal((2, 4, m, m))
+    s = s + np.conj(np.swapaxes(s, -1, -2))
+    s *= np.array([1.0, 0.3, 0.05, 0.01])[None, :, None, None]
+    n, ref = len(toy.f), np.zeros((2, len(toy.f)))
+    for i in range(n):
+        alone = Toy(ns)
+        for k, st in enumerate(alone.states):
+            alone.states[k] = (*st[:3], (np.arange(n) == i) * 1.0, st[4])
+        ref[:, i] = np.einsum("ekvm,kmv->e", s, alone.brute(fields, q)).real
+    sets = np.stack([np.broadcast_to(toy.f, (2, n)), np.ones((2, n))]) / 2
+    (kern, _), states, left_out = _spheres(toy, sets)
+    assert left_out < 1e-6
+    coef, g_int, kw = _padded(g, coef)
+    sphere = _arrays(kern)
+    left = btm.closure_left(coef, g_int, jnp.asarray(q), sphere=sphere, **kw)
+    y = jnp.einsum("ekmv,mx->ekvx", jnp.asarray(s), left)
+    table, kernel = btm.closure_pull(y, coef, g_int, jnp.asarray(q), sphere=sphere,
+                                     cart=jnp.asarray(CART), **kw)
+    got = btm.state_values(table, toy.states, jnp.asarray(toy.v), cart=CART)
+    local = got.mean(axis=1)
+    got = got + btm.atom_state_values(kernel, states).reshape(got.shape)
+    # The tables hold the time-reversal average, i.e. the mean over k and -k.
+    err = np.abs(got.mean(axis=1) - ref).max() / np.abs(ref).max()
+    assert err < 2e-4, (err, got.mean(axis=1), ref)
+    # Control: the nonlocal part is needed.
+    assert np.abs(local - ref).max() / np.abs(ref).max() > 50 * err

@@ -1863,7 +1863,8 @@ def _compute_mpa_sigma(
         # extrapolation below sees one Sigma_c.
         from .band_tail import add_band_tail_sigma
         body = add_band_tail_sigma(
-            body, band_tail, wfns, meta, mesh_xy, config=config, options=body_options)
+            body, band_tail, wfns, meta, mesh_xy, config=config, options=body_options,
+            efermi_ry=sigma_efermi_ry)
     head_diag = None
     if head is not None:
         if iteration_head is None:

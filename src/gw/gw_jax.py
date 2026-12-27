@@ -1366,9 +1366,11 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, mode, sym, wfn, w
     tail = build_band_tail(
         wfns, wfn, meta, config, sym=sym, V_q=V_q,
         zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
-    _close_hl_zeta_source(isdf)
+    if tail.fields is None:
+        _close_hl_zeta_source(isdf)
     W_by_role = screen(V_q_scr=tail.v_screen)
-    finish_band_tail(tail, W_by_role["tangential"], meta, config, sym=sym, mesh_xy=mesh_xy)
+    finish_band_tail(tail, W_by_role["tangential"], wfns, meta, config, sym=sym, mesh_xy=mesh_xy)
+    _close_hl_zeta_source(isdf)
     W_by_role["_band_tail"] = tail
     return W_by_role
 

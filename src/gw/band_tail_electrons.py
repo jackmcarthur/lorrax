@@ -1,0 +1,160 @@
+"""Internal electrons above ``number_bands``: the band sum of G closed by moments.
+
+For an external state ``n`` with energy ``E`` the bands ``j > P`` give
+
+    Sigma_n(E) = -(1/N_k) sum_q sum_{j>P} <n|F^+ |j> B(eps_j - E) <j| F |n>,
+    B(X) = int_0^inf dnu/pi  X / (X^2 + nu^2)  S(i nu),       S = 1 - V^-1/2 W V^-1/2,
+
+``F`` being the Coulomb-orthonormal fields of :mod:`gw.band_tail`.  At fixed ``n`` this
+is the integral of a resolvent over a positive measure.  Its first four moments are
+closures minus stored bands, as for W, but a separate problem for every state would be
+hopeless.  The stationary functional (:func:`solvers.moment_tail.stationary_moments`)
+needs only traces: with the Ritz vectors of the AVERAGE external state as trial, four
+matrices ``S_l`` serve all states and the error is of second order,
+
+    Sigma_n(E) = -(1/N_k) sum_q sum_l Tr[ S_l(q) M_l^n(q; E) ],
+    M_l^n = <F psi_n| (H - E)^l |F psi_n> - sum_{j<=P} <F psi_n|j> (eps_j - E)^l <j|F psi_n> .
+
+* First term: the closure of :mod:`gw.band_tail_moments` transposed.  Contracted with
+  ``S_l`` it leaves tables on the FFT grid and one small matrix per atom, summed over q
+  once and then read by every state.
+* Second term: Sigma_x with ``H S_l H`` for the Coulomb matrix and powers of the band
+  energies for the occupations.
+
+Charge outside the span of the interpolation vectors is not included, as everywhere in
+the ISDF Sigma.  Theory and tests: docs/theory/band-tail.md.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from math import comb
+import time
+
+import jax
+import jax.numpy as jnp
+from jax.sharding import NamedSharding, PartitionSpec as P
+import numpy as np
+
+from common import timing
+from solvers.moment_tail import COMMON_POLES, hermitian, stationary_moments
+
+from . import band_tail_moments as btm
+
+
+@dataclass(frozen=True)
+class ElectronTail:
+    """The band-diagonal term, linear in the energy around each state's own (Ry)."""
+
+    value: np.ndarray                   # (n_k, n_band) at E = energy
+    slope: np.ndarray                   # dSigma/dE
+    energy: np.ndarray
+
+    def relative_to(self, efermi_ry: float) -> "ElectronTail":
+        """The same term for energies counted from ``efermi_ry``."""
+        return replace(self, energy=self.energy - float(efermi_ry))
+
+    def on_shell(self, omega_kn_ry):
+        """``(value, derivative)`` at per-state energies (``OnShellSigma.with_head``)."""
+        omega = np.asarray(omega_kn_ry, dtype=np.float64)
+        return self.value + self.slope * (omega - self.energy), self.slope
+
+
+def star_average(x, energy, irr_idx, *, tol: float = 1.0e-6):
+    """Average ``x`` ``(..., k, n)`` over degenerate levels and over the star of each k.
+
+    The closures are summed over the irreducible q only; averaging over the star of k
+    restores the sum over the zone, and the trace over a multiplet its symmetry.
+    """
+    x = np.array(x, dtype=np.float64)
+    for k in range(energy.shape[0]):
+        cut = np.flatnonzero(np.diff(energy[k]) > tol) + 1
+        for level in np.split(np.arange(energy.shape[1]), cut):
+            x[..., k, level] = x[..., k, level].mean(axis=-1, keepdims=True)
+    out = np.empty_like(x)
+    for star in np.unique(irr_idx):
+        rows = irr_idx == star
+        out[..., rows, :] = x[..., rows, :].mean(axis=-2, keepdims=True)
+    return out
+
+
+def _closure_part(tail, s_l, irr_idx, mesh_xy):
+    """``(1/N_k) sum_q sum_l Tr[S_l <F psi_n|(H-E)^l|F psi_n>]`` and its derivative in X."""
+    crystal, orb = tail.fields.crystal, tail.fields.crystal.orbitals
+    n_ext = int(np.flatnonzero(orb.window.any(axis=0)).max()) + 1
+    n_ext = max(n_ext, tail.n_external)
+    states = [(k, g, c[:n_ext], f[:n_ext], e[:n_ext]) for k, g, c, f, e in orb.states]
+    tables = tail.fields.pull(s_l, tail.wedge.star_sizes())
+    x = btm.state_values(tables[0], states, crystal.potential, cart=crystal.cart)
+    if crystal.spheres:
+        from .band_tail import _rank_reduce
+        reduce = _rank_reduce(mesh_xy) or (lambda a, op: a)
+        part = reduce(btm.atom_state_values(tables[1], crystal.atom_states), "sum")
+        x = x + part.reshape(2, len(states), -1)[:, :, :n_ext]
+    energy = np.stack([s[4] for s in states])
+    return star_average(x, energy, irr_idx)[:, :, : tail.n_external] / len(states)
+
+
+def _stored_part(tail, s_l, wfns, meta, mesh_xy):
+    """The same traces over the stored bands, through the kernel of the bare exchange."""
+    from ._bank_quadrature import response_weights
+    from .cohsex_sigma import compute_sigma_x
+    energy, f, u, _, _ = response_weights(wfns, meta)
+    stored = np.where(f + u > 0.0, 1.0, 0.0)
+    e0 = tail.fields.crystal.orbitals.top_ry
+    n = tail.n_external
+    read = jax.jit(lambda a: jnp.real(jnp.diagonal(a, axis1=1, axis2=2)),
+                   out_shardings=NamedSharding(mesh_xy, P()))
+    back = e0 - energy[:, :n]                                           # e0 - E_n
+    value, slope = np.zeros_like(back), np.zeros_like(back)
+    for power, s in enumerate(s_l):
+        interaction = tail.wedge.with_values(s)
+        for m in range(power + 1):
+            sx = compute_sigma_x(wfns, interaction, meta, mesh_xy,
+                                 Gij=stored * (energy - e0) ** m, receipt_label=None)
+            d = -np.asarray(read(sx))[:, :n]
+            value += comb(power, m) * back ** (power - m) * d
+            if m < power:
+                slope += power * comb(power - 1, m) * back ** (power - 1 - m) * d
+    return np.stack([value, slope])
+
+
+def internal_electron_sigma(tail, ops, wfns, meta, mesh_xy, *, root, root_inv, trials, vectors,
+                            energies, residues, sym) -> ElectronTail:
+    """``Sigma_c`` of every external state from the bands that are not stored."""
+    from ._bank_quadrature import response_weights
+    from .band_tail import _project_symmetry
+    started = time.monotonic()
+    walls = tail.receipt["seconds"]
+    with timing.section("band_tail.electron_matrices", announce=True,
+                        label="band tail: internal electrons, matrices"):
+        s = stationary_moments(ops, trials, COMMON_POLES, vectors=vectors, energies=energies,
+                               residues=residues)
+        # The fields F are not orthonormal and carry Ry^l: undo the frame and the units.
+        closure, stored = [], []
+        for power, x in enumerate(s):
+            x = x / tail.edge_ry**power
+            closure.append(hermitian(ops, ops.mm(ops.mm(root_inv, x), root_inv)))
+            stored.append(_project_symmetry(
+                hermitian(ops, ops.mm(ops.mm(root, x), root)), tail.wedge, meta, sym))
+        del s
+        jax.block_until_ready((closure, stored))
+        t = time.monotonic()
+        walls["electron matrices"] = t - started
+    with timing.section("band_tail.electron_closure", announce=True,
+                        label="band tail: internal electrons, closure"):
+        full = _closure_part(tail, closure, np.asarray(sym.irr_idx_k), mesh_xy)
+        del closure
+        walls["electron closure"] = time.monotonic() - t
+        t = time.monotonic()
+    with timing.section("band_tail.electron_stored", announce=True,
+                        label="band tail: internal electrons, stored bands"):
+        low = _stored_part(tail, stored, wfns, meta, mesh_xy)
+        walls["electron stored bands"] = time.monotonic() - t
+    energy = np.asarray(response_weights(wfns, meta)[0][:, : tail.n_external], dtype=np.float64)
+    # Sigma = -trace(X), X = eps_j - E: the derivative in E is plus that in X.
+    value, slope = -(full[0] - low[0]), full[1] - low[1]
+    near = np.abs(energy - tail.fields.crystal.orbitals.top_ry) < 10.0 / 13.605693
+    tail.receipt.update(
+        electron_term_mev=[round(1000 * 13.605693 * float(f(value[near]))) for f in (np.min, np.max)],
+        electron_closure_ev=round(13.605693 * float(np.mean(full[0][near])), 3))
+    return ElectronTail(value, slope, energy)

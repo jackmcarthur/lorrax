@@ -1412,6 +1412,9 @@ _DEFAULTS = {
     "screening_source": "compute",
     # The bands above number_bands in W, from closure moments (gw.band_tail).
     "w_band_tail": False,
+    # The same bands in the sum over G (gw.band_tail_electrons); needs w_band_tail and
+    # takes the place of use_band_extrapolation.
+    "sigma_band_tail": False,
     # BerkeleyGW-compatible first-order Methfessel-Paxton width, in eV.
     "occ_broadening": 0.0,
     "minimax_target_error": 1.0e-6,
@@ -1920,6 +1923,26 @@ def resolve_band_extrapolation(use_val, alias_val=None, *, print_fn=None) -> tup
             f"this deck.")
     # Both named and AGREEING is fine, and lands here on either value.
     return bool(next(iter(named.values()))), True
+
+
+def _band_tail_extrapolation(params) -> tuple:
+    """``use_band_extrapolation`` as :func:`resolve_band_extrapolation` reads it.
+
+    ``sigma_band_tail`` sums the bands the extrapolation estimates: one or the other."""
+    use = params["use_band_extrapolation"]
+    if not bool(params["sigma_band_tail"]):
+        return use, None
+    if not bool(params["w_band_tail"]):
+        raise ValueError(
+            "GATE sigma_band_tail_needs_w: got: sigma_band_tail = true without w_band_tail; want: "
+            "both; why: the term is built from the moments and poles of that stage; fix: set "
+            "w_band_tail = true.")
+    if use is not None and bool(use):
+        raise ValueError(
+            "GATE sigma_band_tail_extrapolation: got: sigma_band_tail and use_band_extrapolation "
+            "both true; want: one of them; why: both add the bands above number_bands to Sigma_c; "
+            "fix: remove use_band_extrapolation.")
+    return False, None
 
 
 def sigma_stage_modes(config, fallback=None) -> tuple:
@@ -2482,11 +2505,11 @@ def _input_response(
             "band_extrapolation_bracket_scheme" in _named_keys),
         band_extrapolation_checkpoints=parse_band_checkpoints(
             params["band_extrapolation_checkpoints"]),
+        band_tail=bool(params["sigma_band_tail"]),
         **dict(zip(
             ("band_extrapolation", "band_extrapolation_explicit"),
             resolve_band_extrapolation(
-                params["use_band_extrapolation"],
-                None,
+                *_band_tail_extrapolation(params),
                 print_fn=_print_deck_report))),
     )
     _occ_width = params["occ_smearing_width_ry"]
@@ -4055,6 +4078,9 @@ class DynamicSigmaConfig:
     #: see ``band_extrapolation_explicit``) by ``gw.sigma_dispatch``: the
     #: static Coulomb hole anti-converges, and a bispinor MPA fit is unmeasured.
     band_extrapolation: bool = USE_BAND_EXTRAPOLATION_DEFAULT
+    #: Close the band sum of G with moments instead (``sigma_band_tail``,
+    #: gw.band_tail_electrons); turns the extrapolation off.
+    band_tail: bool = False
     #: Did a deck NAME either spelling?  Selects between auto-disabling and
     #: refusing on a non-PPM mode; see :func:`resolve_band_extrapolation`.
     band_extrapolation_explicit: bool = False
