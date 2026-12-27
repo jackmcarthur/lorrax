@@ -51,8 +51,12 @@ _EDGE_OCCUPATION = 1.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
 #: The projectors are switched off smoothly between this fraction of the density cutoff
-#: radius and the cutoff itself; a sharp end rings far outside the projector sphere.
-_PROJECTOR_TAPER = 0.8
+#: radius and the cutoff itself (a sharp end rings far outside the projector sphere), and
+#: their spheres reach this many wavelengths of that cutoff beyond the pseudopotential's
+#: radius.  Measured on Si at 25 Ry (3.0 bohr) against brute force on the same grid:
+#: M_1, M_2, M_3 of all transitions to 5e-5, 2e-4, 1e-3 at finite q.
+_PROJECTOR_TAPER = 0.7
+_SPHERE_MARGIN = 5.0 / 3.0
 
 
 def band_tail_enabled(config) -> bool:
@@ -193,9 +197,8 @@ def _sphere_radii(wfn, pseudos, tau, avec) -> np.ndarray:
     """Radius (bohr) of each atom's projector sphere.
 
     The projectors end at the cutoff radius of the pseudopotential.  On the FFT grid
-    they are band limited at the density cutoff ``2 sqrt(E_cut)``, so one wavelength of
-    that is added.  Measured on Si at 25 Ry (1.95 + 0.63 bohr): the moments of the
-    nonlocal part move by less than 0.4 % against the largest sphere the cell holds.
+    they are band limited at the density cutoff ``2 sqrt(E_cut)``, which adds a few
+    wavelengths of that cutoff.
     """
     from psp.species import extract_species
     reach = {int(sp.z_atomic): float(sp.r[(int(sp.kkbeta) or len(sp.r)) - 1])
@@ -203,7 +206,8 @@ def _sphere_radii(wfn, pseudos, tau, avec) -> np.ndarray:
     d = np.asarray(tau)[:, None] - np.asarray(wfn.atom_crys, float)[None]
     d -= np.rint(d)
     kind = np.asarray(wfn.atom_types, int)[np.argmin((d**2).sum(-1), axis=1)]
-    radii = np.array([reach[int(z)] for z in kind]) + np.pi / np.sqrt(float(wfn.ecutwfc))
+    radii = (np.array([reach[int(z)] for z in kind])
+             + _SPHERE_MARGIN * np.pi / np.sqrt(float(wfn.ecutwfc)))
     # A sphere must not meet its own periodic image.
     shifts = np.stack(np.meshgrid(*[(-1, 0, 1)] * 3, indexing="ij"), -1).reshape(-1, 3)
     images = np.linalg.norm(shifts[np.any(shifts != 0, axis=1)] @ avec, axis=1)
