@@ -336,22 +336,24 @@ flops, and two fields share one FFT. In a supercell at Γ that is everything.
 matrices of its own q; else every product runs on the mesh, one q at a time.
 
 **Measured**. Silicon supercells at Γ, 17 stored bands and 182 interpolation vectors per atom,
-Perlmutter A100, wall seconds, both closures; the two small cells are second runs, a first one
-compiles for 6 to 15 s more:
+Perlmutter A100, wall seconds, both closures; second runs except at 64 atoms, a first one
+compiles for 5 to 15 s more:
 
 | atoms | $N_\mu$ | GPUs | LorraX itself | closures | on top |
 |---|---|---|---|---|---|
 | 16 | 2912 | 4 | 42 | 8 | 19 % |
 | 32 | 5824 | 4 | 87 | 15 | 17 % |
 | 64 | 11648 | 4 | 453 | 54 | 12 % |
-| 128 | 23296 | 16 | 1109 | 77 | 7 % |
+| 128 | 23296 | 16 | 1101 | 70 | 6 % |
 
-At 128 atoms: tables 11, stored bands 5, fields 4, closures 15, matrix algebra 28, Σ_c of the
-common poles 3, files and host copies 12. Rates per GPU: products 14 TF/s, inverses 3.6, FFTs with
-their tables 1.4. The first stage peaks at 16 GB per GPU, the χ₀ sweep of the same run at 71 GB.
-Small cells with a k grid pay more, because matrices are complex at a general q and the tables do
-not get cheaper: on 4 GPUs GaAs $4^3$ 27 s on top of 105, MoS$_2$ $6\times6$ with spin–orbit coupling 20 s
-on top of 32.
+At 128 atoms: tables 9, stored bands 4, fields 3, closures 12, matrix algebra 28, Σ_c of the
+common poles 3, files and host copies 11 (6 of them the checksum of the W model, which Σ_c would
+compute otherwise). Rates per GPU: products 14 TF/s, inverses 3.6, FFTs with their tables 1.4.
+The first stage peaks at 16 GB per GPU, the χ₀ sweep of the same run at 71 GB.
+
+Small cells with a k grid pay more, because matrices are complex at a general q and the tables
+do not get cheaper. Second runs on 4 GPUs: GaAs $4^3$ 27 s on top of 105, silicon $4^3$ 13 on 47,
+MoS$_2$ $6\times6$ with spin–orbit coupling 15 on 33.
 
 ## 7 Limits
 
