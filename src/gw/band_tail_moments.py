@@ -221,33 +221,41 @@ def _atom_kernel(orbitals_on_sphere, points, *, n_k, n_r, e_ref, tol):
         w.append(np.asarray(f)[None] * (e_ref - np.asarray(eps))[None] ** np.arange(3)[:, None])
     x, w = np.concatenate(x), np.concatenate(w, axis=1) / n_k          # (i, spin, s), (3, i)
     n_i, ns, m = x.shape
-    rows = (x * np.sqrt(w[0])[:, None, None]).reshape(n_i * ns, m)
-    rows = np.concatenate([rows.real, rows.imag])
-    ev, u = np.linalg.eigh(rows @ rows.T)
-    keep = ev > tol**2 * ev[-1]
-    phi = (u[:, keep] / np.sqrt(ev[keep])).T @ rows                    # (n_phi, n_s), orthonormal
-    g = x @ phi.T                                                      # (i, spin, n_phi)
     beta = b[: b.shape[0] // 3]
     if np.abs(beta.imag).max() > 1.0e-6 * np.abs(beta.real).max():
         raise ValueError("band tail: projectors on the grid must be real functions")
     # h_0 beta and h_0^2 beta are real too, up to |G|^2 on the Nyquist planes of a skew cell.
-    products = (phi[:, None, :] * b.real[None]).reshape(-1, m)
-    q, r = np.linalg.qr(products.T)
-    n_f = products.shape[0]
-    small = np.zeros((3, q.shape[1], q.shape[1]))
+    rows = (x * np.sqrt(w[0])[:, None, None]).reshape(n_i * ns, m)
+    phi, _ = _orthonormal_rows(jnp.asarray(np.concatenate([rows.real, rows.imag])), tol)
+    g = np.asarray(jnp.asarray(x) @ phi.T)                             # (i, spin, n_phi)
+    products = (phi[:, None, :] * jnp.asarray(b.real)[None]).reshape(-1, m)
+    span, coeff = _orthonormal_rows(products, 0.01 * tol)              # products = coeff @ span
+    n_f, coeff = int(products.shape[0]), np.asarray(coeff)
+    small = np.zeros((3, coeff.shape[1], coeff.shape[1]))
     for kappa in (1, 2, 3):
         core = np.zeros((n_f, n_f))
         for p in range(1, kappa + 1):
             theta = np.einsum("i,isa,itb->stab", w[kappa - p], g.conj(), g, optimize=True)
             core += comb(kappa, p) * np.einsum(
                 "stab,stxy->axby", theta, c[p - 1], optimize=True).real.reshape(n_f, n_f)
-        small[kappa - 1] = r @ (0.5 * (core + core.T)) @ r.T / n_r**2
+        small[kappa - 1] = coeff.T @ (0.5 * (core + core.T)) @ coeff / n_r**2
     scaled = [k / s for k, s in zip(small, np.linalg.norm(small.reshape(3, -1), axis=1)) if s > 0]
     if not scaled:
         return np.zeros((m, 1)), np.zeros((3, 1, 1))
     ev, u = np.linalg.eigh(sum(k @ k for k in scaled))
     u = u[:, ev > tol**2 * ev[-1]]
-    return q @ u, np.stack([u.T @ k @ u for k in small])
+    return np.asarray(span.T @ jnp.asarray(u)), np.stack([u.T @ k @ u for k in small])
+
+
+def _orthonormal_rows(rows, tol: float):
+    """``(q, c)`` with ``rows = c @ q``, ``q`` orthonormal rows, relative tolerance ``tol``.
+
+    Through the Gram matrix: a few hundred rows on ten thousand points.
+    """
+    ev, u = np.linalg.eigh(np.asarray(rows @ rows.T))
+    keep = ev > max(tol, 1.0e-7) ** 2 * ev[-1]
+    root = np.sqrt(ev[keep])
+    return jnp.asarray((u[:, keep] / root).T) @ rows, u[:, keep] * root
 
 
 def sphere_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float,

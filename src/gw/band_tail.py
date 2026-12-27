@@ -231,7 +231,10 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
     n_r, n_k = int(np.prod(grid)), len(occ.orbitals)
     cart = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
     avec = 2.0 * np.pi * np.linalg.inv(cart).T
+    laps = [time.monotonic()]
     theta = btm.orbital_tables(occ.orbitals, v_scf, cart=cart, n_k=n_k)
+    jax.block_until_ready(theta)
+    laps.append(time.monotonic())
 
     # Projectors on the FFT grid.  Their table must reach the density sphere, not the
     # wavefunction sphere: F psi has components beyond the latter.
@@ -248,7 +251,7 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
     coupling = np.asarray(build_dense_E_super(setup))
     owner = np.asarray(setup.row_atom_idx)
     v0 = v_scf - occ.top_ry
-    atoms, lost = [], 0.0
+    atoms, lost, radii = [], 0.0, []
     for a, tau in enumerate(np.asarray(setup.atom_tau)):
         rows = np.flatnonzero(owner == a)
         beta = full.compact_to_rbox(
@@ -259,9 +262,11 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
                                        jnp.abs(beta) ** 2)).reshape(-1)
         radius, rest = _sphere_radius(weight, tau, grid, avec)
         lost = max(lost, rest)
+        radii.append(radius)
         index, position = btm.sphere_points(tau, radius, grid, avec)
         b, c = btm.nonlocal_powers(beta, e, v0, cart=cart, index=index)
         atoms.append((index, position, b, c))
+    laps.append(time.monotonic())
     on_atoms = []
     for k, g_int, coeff, f, eps in occ.orbitals:
         u = full.compact_to_rbox(full.scatter_gvecs(
@@ -280,7 +285,10 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
     nonlocal_ = float(np.einsum("ar,ars,as->", on_b, sphere.kernel[0], on_b))
     electrons = float(sum(np.sum(o[3]) for o in occ.orbitals)) / n_k
     residual = (local + nonlocal_) / max(electrons, 1.0e-12)
+    laps.append(time.monotonic())
+    receipt["seconds"].update(zip(("  tables", "  projectors", "  atom kernels"), np.diff(laps)))
     receipt.update(sphere_points=int(sphere.index.shape[1]), sphere_rank=int(sphere.basis.shape[2]),
+                   sphere_radius_bohr=float(max(radii)),
                    projector_weight_outside=lost, hamiltonian_residual_ry=residual,
                    nonlocal_energy_ry=nonlocal_ / max(electrons, 1.0e-12))
     if abs(residual) > 5.0e-3:
@@ -612,4 +620,9 @@ def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, op
         jax.block_until_ready(jax.tree.leaves(
             getattr(total, "matrices", None) or getattr(total, "pair", total)))
     tail.receipt["seconds"]["Sigma_c"] = time.monotonic() - started
+    r = tail.receipt
+    log.info("  band tail: " + ", ".join(f"{k} = {v:.4g}" if isinstance(v, float) else f"{k} = {v}"
+                                         for k, v in r.items() if k != "seconds"))
+    log.info("  band tail seconds: " + ", ".join(
+        f"{k.strip()} {v:.1f}" for k, v in r["seconds"].items()))
     return dataclasses.replace(body, sigma_c_kij=total)
