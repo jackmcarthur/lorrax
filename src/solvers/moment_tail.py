@@ -174,6 +174,19 @@ def shifted_sum(ops: DenseOps, moments, shift: float = 0.0):
                        ops.lin((1.0, m3), (x, m2)), m0, m1)
 
 
+def dynamic_vectors(ops: DenseOps, moments, static, nu: float):
+    """``(T_0, T_1)`` with :func:`dynamic_sum` ``= M_0 T_0 + M_1 T_1``.
+
+    They are the real part (the part even in ``nu``) of the Ritz vectors at the shift ``i nu``;
+    the odd part is ``-nu (R_0 T_0 + T_1, R_1 T_0)`` with ``R = ritz_vectors(ops, moments, 0)``.
+    """
+    m0, m1, m2, m3 = moments
+    x = float(nu) ** 2
+    y, phi, _, t0 = _reduced(ops, ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)),
+                             ops.lin((1.0, m3), (x, m1)), m0, m1)
+    return t0, ops.mm(y, t0, c=phi, alpha=-1.0)
+
+
 def dynamic_sum(ops: DenseOps, moments, static, nu: float):
     """The same for ``int dmu(x) x / (x^2 + nu^2)``; ``static`` is :func:`shifted_sum` at 0.
 
