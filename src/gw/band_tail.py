@@ -48,8 +48,8 @@ _FACE = P(None, "x", "y")
 _BY_MU = P(None, ("x", "y"), None)
 #: Occupations below this do not define the edge (smearing tails).
 _EDGE_OCCUPATION = 1.0e-3
-#: Weight of a projector allowed outside its sphere (relative, squared norm).
-_SPHERE_TOL = 1.0e-7
+#: Relative weight the per-atom bases of the nonlocal kernels may drop.
+_KERNEL_TOL = 1.0e-3
 
 
 def band_tail_enabled(config) -> bool:
@@ -186,21 +186,40 @@ class _Crystal:
     sphere: btm.SphereKernels | None
 
 
-def _sphere_radius(weight, tau, grid, avec) -> tuple[float, float]:
-    """Smallest radius that holds all but ``_SPHERE_TOL`` of ``weight``; the rest."""
-    x = np.stack(np.meshgrid(*[np.arange(n) / n for n in grid], indexing="ij"), -1).reshape(-1, 3)
-    d = x - np.asarray(tau)
+def _sphere_radii(wfn, pseudos, tau, avec) -> np.ndarray:
+    """Radius (bohr) of each atom's projector sphere.
+
+    The projectors end at the cutoff radius of the pseudopotential.  On the FFT grid
+    they are band limited at the density cutoff ``2 sqrt(E_cut)``, so one wavelength of
+    that is added.  Measured on Si at 25 Ry (1.95 + 0.63 bohr): the moments of the
+    nonlocal part move by less than 0.4 % against the largest sphere the cell holds.
+    """
+    from psp.species import extract_species
+    reach = {int(sp.z_atomic): float(sp.r[(int(sp.kkbeta) or len(sp.r)) - 1])
+             for sp in extract_species(pseudos)}
+    d = np.asarray(tau)[:, None] - np.asarray(wfn.atom_crys, float)[None]
     d -= np.rint(d)
+    kind = np.asarray(wfn.atom_types, int)[np.argmin((d**2).sum(-1), axis=1)]
+    radii = np.array([reach[int(z)] for z in kind]) + np.pi / np.sqrt(float(wfn.ecutwfc))
+    # A sphere must not meet its own periodic image.
     shifts = np.stack(np.meshgrid(*[(-1, 0, 1)] * 3, indexing="ij"), -1).reshape(-1, 3)
-    r = np.min([np.linalg.norm((d + s) @ avec, axis=1) for s in shifts], axis=0)
-    order = np.argsort(r)
-    outside = 1.0 - np.cumsum(weight[order]) / weight.sum()
-    # A sphere must not meet its own image.
     images = np.linalg.norm(shifts[np.any(shifts != 0, axis=1)] @ avec, axis=1)
-    cap = 0.5 * images.min() - 1.0e-6
-    hit = int(np.argmax(outside < _SPHERE_TOL))
-    radius = min(float(r[order][hit]) if outside[hit] < _SPHERE_TOL else cap, cap)
-    return radius, float(max(0.0, outside[np.searchsorted(r[order], radius, "right") - 1]))
+    return np.minimum(radii, 0.5 * images.min() - 1.0e-6)
+
+
+def _gather_atoms(mine: dict, n_atoms: int) -> btm.SphereKernels:
+    """Every rank built some atoms; return all of them, padded to one shape."""
+    from common.collectives import all_gather_processes, process_count
+    if process_count() == 1:
+        return btm.pad_atoms([mine[a] for a in range(n_atoms)])
+    size = np.array([max([len(v[0]) for v in mine.values()], default=1),
+                     max([v[2].shape[1] for v in mine.values()], default=1)], np.int64)
+    n_s, r = (int(x) for x in np.max(np.asarray(all_gather_processes(size)), axis=0))
+    empty = (np.zeros(1, np.int32), np.zeros((1, 3)), np.zeros((1, 1)), np.zeros((3, 1, 1)))
+    part = btm.pad_atoms([mine.get(a, empty) for a in range(n_atoms)], n_s=n_s, r=r)
+    return btm.SphereKernels(*(
+        np.sum(np.asarray(all_gather_processes(np.ascontiguousarray(x))), axis=0).astype(x.dtype)
+        for x in (part.index, part.position, part.basis, part.kernel)))
 
 
 def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Crystal:
@@ -251,19 +270,17 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
     coupling = np.asarray(build_dense_E_super(setup))
     owner = np.asarray(setup.row_atom_idx)
     v0 = v_scf - occ.top_ry
-    atoms, lost, radii = [], 0.0, []
-    for a, tau in enumerate(np.asarray(setup.atom_tau)):
+    tau_all = np.asarray(setup.atom_tau)
+    radii = _sphere_radii(wfn, pseudos, tau_all, avec)
+    n_atoms = int(tau_all.shape[0])
+    mine = list(range(jax.process_index(), n_atoms, jax.process_count()))
+    atoms = []
+    for a in mine:
         rows = np.flatnonzero(owner == a)
         beta = full.compact_to_rbox(
             full.scatter_gvecs(z[rows], g[:, 0], g[:, 1], g[:, 2]), norm="forward")
         e = coupling[:, :, rows][:, :, :, rows]
-        strength = np.abs(np.einsum("ssrr->r", e))
-        weight = np.asarray(jnp.einsum("r,rxyz->xyz", jnp.asarray(strength),
-                                       jnp.abs(beta) ** 2)).reshape(-1)
-        radius, rest = _sphere_radius(weight, tau, grid, avec)
-        lost = max(lost, rest)
-        radii.append(radius)
-        index, position = btm.sphere_points(tau, radius, grid, avec)
+        index, position = btm.sphere_points(tau_all[a], radii[a], grid, avec)
         b, c = btm.nonlocal_powers(beta, e, v0, cart=cart, index=index)
         atoms.append((index, position, b, c))
     laps.append(time.monotonic())
@@ -273,23 +290,20 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
             jnp.asarray(coeff), g_int[:, 0], g_int[:, 1], g_int[:, 2]), norm="forward")
         u = u.reshape(*u.shape[:2], n_r)
         on_atoms.append((k, [np.asarray(u[:, :, jnp.asarray(at[0])]) for at in atoms], f, eps))
-    sphere = btm.sphere_kernels(on_atoms, atoms, n_k=n_k, n_r=n_r, e_ref=occ.top_ry)
+    built = btm.atom_kernels(on_atoms, atoms, n_k=n_k, n_r=n_r, e_ref=occ.top_ry, tol=_KERNEL_TOL)
+    sphere = _gather_atoms(dict(zip(mine, built)), n_atoms)
 
     # <psi | H - eps | psi> = 0 state by state; its sum must vanish.  This catches a
     # potential that is not the one the orbitals belong to.
     local = float(np.asarray(jnp.mean(theta[0, 1])))
-    ones = np.zeros(sphere.index.shape)
-    for a, at in enumerate(atoms):
-        ones[a, : len(at[0])] = 1.0
-    on_b = np.einsum("as,asr->ar", ones, sphere.basis)
+    on_b = np.sum(sphere.basis, axis=1)                                 # F = 1 on every sphere
     nonlocal_ = float(np.einsum("ar,ars,as->", on_b, sphere.kernel[0], on_b))
     electrons = float(sum(np.sum(o[3]) for o in occ.orbitals)) / n_k
     residual = (local + nonlocal_) / max(electrons, 1.0e-12)
     laps.append(time.monotonic())
     receipt["seconds"].update(zip(("  tables", "  projectors", "  atom kernels"), np.diff(laps)))
     receipt.update(sphere_points=int(sphere.index.shape[1]), sphere_rank=int(sphere.basis.shape[2]),
-                   sphere_radius_bohr=float(max(radii)),
-                   projector_weight_outside=lost, hamiltonian_residual_ry=residual,
+                   sphere_radius_bohr=float(max(radii)), hamiltonian_residual_ry=residual,
                    nonlocal_energy_ry=nonlocal_ / max(electrons, 1.0e-12))
     if abs(residual) > 5.0e-3:
         raise ValueError(

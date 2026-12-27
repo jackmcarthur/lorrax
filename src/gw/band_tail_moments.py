@@ -266,9 +266,8 @@ def _orthonormal_rows(rows, tol: float, metric=None):
     return jnp.asarray((u[:, keep] / root).T) @ rows, u[:, keep] * root
 
 
-def sphere_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float,
-                   tol: float = 1.0e-6) -> SphereKernels:
-    """Assemble ``K_kappa`` of every atom, in a small basis, from the occupied orbitals.
+def atom_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float, tol: float = 1.0e-6):
+    """``(index, position, basis, kernel)`` of each atom of ``atoms``.
 
     ``atoms`` is a list of ``(index, position, b, c)``: the points of
     :func:`sphere_points` with the powers of :func:`nonlocal_powers` (``b`` at those
@@ -277,16 +276,25 @@ def sphere_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float,
     ``(n_occ, n_spin, n_s)``, the periodic parts at the points of atom ``a``, normalized
     to ``mean |u|^2 = 1``.  ``tol`` is the relative weight dropped by the basis.
     """
-    built = [_atom_kernel([(k, u[a], f, eps) for k, u, f, eps in orbitals], pts,
-                          n_k=n_k, n_r=n_r, e_ref=e_ref, tol=tol) for a, pts in enumerate(atoms)]
-    n_s, r = max(len(a[0]) for a in atoms), max(u.shape[1] for u, _ in built)
-    index = np.zeros((len(atoms), n_s), np.int32)
-    position = np.zeros((len(atoms), n_s, 3))
-    basis = np.zeros((len(atoms), n_s, r))
-    kernel = np.zeros((3, len(atoms), r, r))
-    for a, (pts, (u, k3)) in enumerate(zip(atoms, built)):
+    out = []
+    for a, points in enumerate(atoms):
+        basis, kernel = _atom_kernel([(k, u[a], f, eps) for k, u, f, eps in orbitals], points,
+                                     n_k=n_k, n_r=n_r, e_ref=e_ref, tol=tol)
+        out.append((points[0], points[1], basis, kernel))
+    return out
+
+
+def pad_atoms(built, *, n_s: int | None = None, r: int | None = None) -> SphereKernels:
+    """One :class:`SphereKernels` from the results of :func:`atom_kernels`, zero padded."""
+    n_s = max(len(x[0]) for x in built) if n_s is None else n_s
+    r = max(x[2].shape[1] for x in built) if r is None else r
+    index = np.zeros((len(built), n_s), np.int32)
+    position = np.zeros((len(built), n_s, 3))
+    basis = np.zeros((len(built), n_s, r))
+    kernel = np.zeros((3, len(built), r, r))
+    for a, (idx, pos, u, k3) in enumerate(built):
         m, q = u.shape
-        index[a, :m], position[a, :m], basis[a, :m, :q] = pts[0], pts[1], u
+        index[a, :m], position[a, :m], basis[a, :m, :q] = idx, pos, u
         kernel[:, a, :q, :q] = k3
     return SphereKernels(index, position, basis, kernel)
 
