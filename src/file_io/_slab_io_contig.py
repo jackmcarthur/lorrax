@@ -408,6 +408,11 @@ def iter_device_shard_strips(
     ranges = [range(0, full_shape[d], sizes_t[d]) for d in range(ndim)]
     n_chunks = int(math.prod(len(r) for r in ranges))
     s_sharding = getattr(sdata, "sharding", None)
+    starts_sharding = (
+        jax.sharding.NamedSharding(s_sharding.mesh, jax.sharding.PartitionSpec())
+        if isinstance(s_sharding, jax.sharding.NamedSharding)
+        else s_sharding
+    )
     for c_idx, pos_t in enumerate(itertools.product(*ranges)):
         sub_cnt = tuple(min(sizes_t[d], full_shape[d] - pos_t[d]) for d in range(ndim))
         if chunk_filter is not None and not chunk_filter(pos_t, sub_cnt):
@@ -415,9 +420,9 @@ def iter_device_shard_strips(
         clamped = tuple(min(pos_t[d], full_shape[d] - sizes_t[d]) for d in range(ndim))
         inner_off = tuple(pos_t[d] - clamped[d] for d in range(ndim))
         starts_np = np.asarray(clamped, dtype=np.int32)
-        if s_sharding is not None:
+        if starts_sharding is not None:
             from common.collectives import device_put_process_local as _dppl
-            starts_dev = _dppl(starts_np, s_sharding)
+            starts_dev = _dppl(starts_np, starts_sharding)
         else:
             starts_dev = starts_np
         sub_dev = slice_fn(sdata, starts_dev)
