@@ -137,7 +137,7 @@ def state_values(pull, orbitals, v_loc, *, cart, block: int = 16):
     add = _orbital_table_program(grid)
     axes = [np.fft.fftfreq(n, 1.0 / n) for n in grid]
     g_box = np.stack(np.meshgrid(*axes, indexing="ij"))
-    v = jnp.asarray(v_loc, dtype=jnp.float64)
+    v, pull = jnp.asarray(v_loc, dtype=jnp.float64), jnp.asarray(pull)
     zero = jnp.zeros((N_LEFT, N_ORB, int(np.prod(grid))), dtype=jnp.float64)
     full = SphereBoxPlan.full(grid)
 

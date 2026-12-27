@@ -93,3 +93,63 @@ def test_common_residues_are_hermitian_and_sum_to_the_static_part():
     np.testing.assert_allclose(sum(d), np.eye(len(c)) - c, atol=1e-10)
     for x in d:
         np.testing.assert_allclose(x, x.conj().T, atol=1e-12)
+
+
+def _toy_rows(rng, n_mu, grid):
+    """Random fields, tables and one projector sphere on a small FFT grid."""
+    from common.fft_helpers import SphereBoxPlan
+    freq = [np.fft.fftfreq(n, 1.0 / n).astype(int) for n in grid]
+    g = np.stack(np.meshgrid(*freq, indexing="ij"), -1).reshape(-1, 3)
+    g = g[(g**2).sum(1) <= 5]
+    n_r, n_s, r = int(np.prod(grid)), 11, 5
+    zeta = rng.standard_normal((1, n_mu, len(g))) + 1j * rng.standard_normal((1, n_mu, len(g)))
+
+    def sphere():
+        k = rng.standard_normal((3, 2, r, r))
+        return (index, position, basis, jnp.asarray(k + np.swapaxes(k, -1, -2)))
+    index = jnp.asarray(rng.integers(0, n_r, (2, n_s)))
+    position, basis = jnp.asarray(rng.uniform(size=(2, n_s, 3))), jnp.asarray(
+        rng.standard_normal((2, n_s, r)))
+    return dict(
+        zeta=jnp.asarray(zeta), v=jnp.asarray(rng.uniform(0.1, 1.0, len(g))),
+        g=jnp.asarray(g, jnp.int32), mask=jnp.ones(len(g), bool), q=jnp.asarray([0.1, -0.2, 0.3]),
+        cart=jnp.asarray(np.eye(3) + 0.1),
+        tables=[jnp.asarray(rng.standard_normal((5, 15, n_r))) for _ in range(2)],
+        spheres=[sphere(), sphere()],
+        plan=SphereBoxPlan.from_gvecs(g[:, 0], g[:, 1], g[:, 2], grid))
+
+
+@pytest.mark.parametrize("n_mu, block", [(16, 4), (12, 2), (20, 3)])
+def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block):
+    """The chunked all-gather / reduce-scatter programs, in mu order and in value."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw import band_tail_moments as btm
+    from gw.band_tail import _moment_program, _pull_program
+    grid, rng = (6, 5, 6), np.random.default_rng(n_mu)
+    t = _toy_rows(rng, n_mu, grid)
+    kw = dict(grid=grid, cart=t["cart"], plan=t["plan"], mask=t["mask"])
+    f = t["zeta"][0] * t["v"]
+    rows = [btm.closure_rows(f, t["g"], t["q"], theta=th, sphere=sp, **kw)
+            for th, sp in zip(t["tables"], t["spheres"])]
+    want = np.stack([np.einsum("mx,knx->kmn", np.conj(l), r) for l, r in rows])
+
+    def put(x, spec=P()):
+        return jax.device_put(x, NamedSharding(cpu_mesh_2x2, spec))
+    zeta = put(t["zeta"], P(None, ("x", "y"), None))
+    common = [put(t[k]) for k in ("v", "g", "mask", "q")]
+    spheres = tuple(tuple(put(x) for x in s) for s in t["spheres"])
+    got = _moment_program(cpu_mesh_2x2, grid, t["plan"], block, 2, True)(
+        zeta, *common, tuple(put(x) for x in t["tables"]), spheres, put(t["cart"]))
+    np.testing.assert_allclose(np.asarray(got)[:, :, 0], want, rtol=1e-11, atol=1e-11)
+
+    s = rng.standard_normal((4, n_mu, n_mu)) + 1j * rng.standard_normal((4, n_mu, n_mu))
+    s = s + np.conj(np.swapaxes(s, -1, -2))
+    table, kernel = _pull_program(cpu_mesh_2x2, grid, t["plan"], block, True)(
+        zeta, put(jnp.asarray(s), P(None, ("x", "y"), None)), *common, spheres[0], put(t["cart"]))
+    # <table, Theta> + <kernel, K> is the trace with the forward moments; the slope entry
+    # is the trace with (m + 1) S_(m+1).
+    slope = np.stack([(m + 1) * s[m + 1] if m < 3 else 0 * s[0] for m in range(4)])
+    for e, mats in enumerate((s, slope)):
+        trace = np.einsum("knm,kmn->", mats, want[0]).real
+        pulled = float(jnp.sum(table[e] * t["tables"][0]) + jnp.sum(kernel[e] * t["spheres"][0][3]))
+        assert abs(pulled - trace) < 1e-9 * abs(trace)

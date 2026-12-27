@@ -618,11 +618,12 @@ class _Fields:
         program = _moment_program(self.mesh, c.grid, self.plan, self.block, len(c.tables),
                                   bool(spheres))
         cart, parts = self._put(c.cart), []
+        tables = tuple(self._put_large(np.asarray(t)) for t in c.tables)
+        c.tables.clear()                                    # not needed again
         for iq in range(self.n_q):
-            rows = program(self._read(iq), *self._row(iq), tuple(c.tables), spheres, cart)
+            rows = program(self._read(iq), *self._row(iq), tables, spheres, cart)
             parts.append(_rows_to_faces(self.mesh)(rows))
             del rows
-        c.tables.clear()                                    # not needed again; free the device
         n_sets = len(parts[0])
         return [[_stack_q([p[s, k] for p in parts], self.mesh) for k in range(btm.N_MOMENTS)]
                 for s in range(n_sets)]
@@ -638,7 +639,7 @@ class _Fields:
             part = program(self._read(iq), s, *self._row(iq), sphere, cart)
             total = part if total is None else jax.tree.map(jnp.add, total, part)
             jax.block_until_ready(total)
-        return total
+        return [np.asarray(x) for x in total]               # replicated -> this rank's host copy
 
 
 @lru_cache(maxsize=4)
