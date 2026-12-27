@@ -21,6 +21,15 @@ functions ``g_I`` of :data:`ORBITAL_FUNCTIONS` and the filtered fields ``w_J F``
 
 The tables ``Theta`` are built once; they do not depend on q.
 
+The orbitals count as eigenstates.  In a finite plane-wave sphere they leave
+``r = (H - eps) psi`` beyond it, which is no transition.  ``(H - eps) F psi`` is
+therefore replaced by ``c = [H, F] psi = (H - eps) F psi - F r``:
+
+    M_1 = <F psi|c>,   M_2 = <c|c>,   M_3 = <c|H - eps|c> .
+
+A constant potential then does nothing, and ``M_2`` is a Gram matrix.  In the tables
+``-V_NL psi`` takes the place of ``h psi``; the matrices below get products with ``r``.
+
 Nonlocal part.  ``V_NL`` acts inside spheres around the atoms.  There
 
     (H - eps)^kappa - (h)^kappa = sum_m binom(kappa, m) (-eps)^(kappa-m) N_m,
@@ -31,7 +40,7 @@ sphere, again independent of q and of low rank:
 
     K_kappa(s, s') = sum_m binom(kappa, m) [sum_ik f (-eps)^(kappa-m) conj(psi(s)) psi(s')] N_m(s, s').
 
-Nothing is stored or summed for pairs (k, q).  Cost per q: 27 FFTs per field and one
+Nothing is stored or summed for pairs (k, q).  Cost per q: 35 FFTs per field and one
 product ``N_mu^2 (N_G + N_sphere)`` per moment.
 
 Time-reversal symmetry is assumed (the tables and kernels are real); the caller
@@ -546,15 +555,11 @@ def _field_weights(q_cart):
 def constant_field_rows(theta, sphere, grid, cart, long_waves: float):
     """What the tables give for a constant potential: ``c`` ``(3, N_r)``, kappa = 1, 2, 3.
 
-    ``(H - eps)^kappa`` annihilates ``F psi`` when ``F`` is constant, so every function
-    ``c_kappa(r) = Re conj(psi) (H - eps)^kappa psi`` must vanish.  It does not quite,
-    because the projector spheres are cut.  At small q a field is nearly constant and
-    large (1/q), and the leftover would swamp ``M_3``.  :func:`closure_rows` subtracts
-    ``int conj(F_mu) F_nu c_kappa``.
-
-    Only the part of ``c_kappa`` with ``|G| < long_waves`` (1/bohr, :func:`_low_pass`) is
-    kept.  The short waves hold something else: the orbitals end at a plane-wave cutoff,
-    beyond which they are no eigenstates, and that belongs to the moments.
+    ``[H, F] psi`` vanishes when ``F`` is constant, so every function ``c_kappa(r)`` must
+    vanish.  It does not quite, because the projector spheres are cut.  At small q a field
+    is nearly constant and large (1/q), and the leftover would swamp ``M_3``.
+    :func:`closure_rows` subtracts ``int conj(F_mu) F_nu c_kappa``, with the part of
+    ``c_kappa`` below ``long_waves`` (1/bohr, :func:`_low_pass`).
     """
     full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
     first = _field_weights(_box_momenta(grid, cart))[0].reshape(N_LEFT, *grid)

@@ -949,7 +949,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
     walls["total before W"] = time.monotonic() - started
     log.info(
         f"  W above band {orb.n_stored}: edge {edge * RYD_TO_EV:.1f} eV; Coulomb matrix weakened to "
-        f">= {receipt['weakest']:.3f}; {walls['total before W']:.1f} s")
+        f">= {receipt['weakest']:.3f}; (H - e) psi beyond the cutoff "
+        f"{receipt['orbital_remainder_ry']:.2f} Ry; {walls['total before W']:.1f} s")
     return tail
 
 

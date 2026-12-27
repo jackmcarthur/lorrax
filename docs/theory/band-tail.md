@@ -51,7 +51,7 @@ $M^{\rm all}_0$ is the density between two fields and $M^{\rm all}_1$ the f-sum 
 wave shifts the momentum and nothing else,
 $(p^2+V-\varepsilon)\,e^{iQr}\psi=e^{iQr}(h+2Q\!\cdot\!p+Q^2)\psi$, so for the local potential
 every power is a polynomial in $Q$ times derivatives of the orbital. The orbital sum goes
-into 75 real tables on the FFT grid that do not depend on q. The nonlocal potential acts
+into 80 real tables on the FFT grid that do not depend on q. The nonlocal potential acts
 inside spheres around the atoms; with $N_m=H_0^m-h_0^m$ (energies measured from the
 band edge)
 
@@ -67,12 +67,25 @@ The projectors are the DFT ones up to the wavefunction cutoff and fade out from 
 the density cutoff. An earlier or sharper end rings in real space, outside the spheres, and
 the error lands in $M_3$ of the long waves.
 
-**Sum rule.** A constant potential does nothing: $(H_{\rm KS}-\varepsilon_i)^\kappa F\psi_i=0$ for constant
-$F$ and $\kappa\ge1$. The cut spheres break this by a little, and at small q the field with $G=0$ is
+**Stored orbitals count as eigenstates** {#eigenstates}. In a finite plane-wave sphere they are not quite:
+$(H_{\rm KS}-\varepsilon_i)\psi_i=r_i$ is zero inside the sphere and not beyond it (2 Ry for a Ga 3d
+orbital at 40 Ry). $r_i$ is no transition. It is left out, that is $(H_{\rm KS}-\varepsilon_i)F\psi_i$ becomes
+the commutator $c_i=[H_{\rm KS},F]\,\psi_i=(H_{\rm KS}-\varepsilon_i)F\psi_i-Fr_i$:
+
+$$
+M_1=\langle F\psi\vert c\rangle,\qquad M_2=\langle c\vert c\rangle,\qquad M_3=\langle c\vert H_{\rm KS}-\varepsilon\vert c\rangle .
+\tag{BT 2a}
+$$
+
+$M_2$ is then positive by construction, and a constant potential does nothing: $c=0$. In the
+tables this puts $-V_{\rm NL}\psi$ for $h\psi$; in the atomic matrices it adds products with $r$. With
+$r$ kept, GaAs has 16 negative directions in $M_2$ and the corrected Coulomb matrix is not
+positive.
+
+**Sum rule.** The cut spheres leave a small violation, and at small q the field with $G=0$ is
 nearly constant and of size $1/q$. What the tables give for $F=1$ is a function $c_\kappa(r)$,
 computed once per orbital set. Its long waves ($\vert G\vert$ below half the cutoff momentum) are
-taken out as $\int F_\mu^*F_\nu\,c_\kappa$. Its short waves are not an error of the spheres: beyond the
-plane-wave cutoff the orbitals are no eigenstates.
+taken out as $\int F_\mu^*F_\nu\,c_\kappa$.
 
 **Subtraction.** The stored bands are taken out at the interpolation points,
 $M_\kappa=M^{\rm all}_\kappa-H X_\kappa H$ with
@@ -191,7 +204,7 @@ M^n_l=\langle F\psi_n\vert(H_{\rm KS}-E)^l\vert F\psi_n\rangle-\sum_{j\le P}b_{j
 $$
 
 - **Closure.** The first term is (BT 2) with one orbital. Contracted with $S_l$ first, it leaves
-  75 tables on the FFT grid and one matrix per atom, summed over q once; every state then
+  80 tables on the FFT grid and one matrix per atom, summed over q once; every state then
   reads its number from them. The program is the transpose of the one in section 2.
 - **Stored bands.** The second term is the bare exchange with $HS_lH$ for the Coulomb matrix
   and $(\varepsilon_j-E_F)^m$, $m\le l$, for the occupations: ten calls of `compute_sigma_x`.
