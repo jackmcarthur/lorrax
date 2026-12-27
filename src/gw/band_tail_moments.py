@@ -358,13 +358,14 @@ def _kernel_action(density, c, y):
 
 
 @partial(jax.jit, static_argnames=("n_local", "n_probe", "rank"))
-def _atom_program(x, w_basis, w, shift, b, c, n_r, *, n_local, n_probe, rank):
+def _atom_program(x, w_basis, w, shift, b, c, n_r, unit, *, n_local, n_probe, rank):
     """``K_kappa`` of one atom for several orbital sets, in one common basis.
 
     ``x`` ``(2, i, spin, s)`` are the orbitals ``psi`` and their remainders
     ``(H - eps) psi`` (Ry) on the sphere, ``w`` ``(set, i)`` their weights, ``shift``
     ``(i,)`` is ``e_ref - eps`` and ``w_basis`` ``(i,)`` selects the basis.  Both are
-    first expanded in a few local functions, ``psi = sum_a g_a phi_a``;
+    first expanded in a few local functions, ``psi = sum_a g_a phi_a``.  The remainder
+    counts in units of ``unit``, the energy that divides it in the moments;
     every kernel then lives in the span of the products ``phi_a(s) b_x(s)``.  Both
     spaces are found with random vectors, so all shapes are fixed.
     """
@@ -381,7 +382,8 @@ def _atom_program(x, w_basis, w, shift, b, c, n_r, *, n_local, n_probe, rank):
     # phi is orthonormal in the metric of their envelope.
     norm = jnp.linalg.norm(b, axis=1, keepdims=True)
     metric = jnp.sum((b / jnp.where(norm > 0, norm, 1.0)) ** 2, axis=0)
-    rows = (x * jnp.sqrt(w_basis)[None, :, None, None]).reshape(-1, n_s)
+    size = jnp.array([1.0, 1.0 / unit])
+    rows = (x * jnp.sqrt(w_basis)[None, :, None, None] * size[:, None, None, None]).reshape(-1, n_s)
     rows = jnp.concatenate([rows.real, rows.imag])
     phi = jax.random.normal(keys[0], (n_local, rows.shape[0]), rows.dtype) @ rows
     for _ in range(3):
@@ -430,7 +432,7 @@ class AtomStates:
 
 
 def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, weights,
-                   n_s: int, tol: float = 1.0e-6, reduce=None):
+                   n_s: int, unit: float = 1.0, tol: float = 1.0e-6, reduce=None):
     """``K_kappa`` of every atom for each orbital set, and what single states need.
 
     ``atoms`` is a list of ``(number, index, position, b, c)`` for the atoms THIS rank
@@ -440,8 +442,8 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     n_s)`` are ``psi`` and ``(H - eps) psi`` (periodic parts, :func:`states_at_points`) at the
     points of own atom ``a``, zero padded to ``n_s`` points and normalized to
     ``mean |psi|^2 = 1``.  ``weights`` ``(set, i)`` are the
-    occupations over ``N_k`` of each set; the basis serves all sets.  ``tol`` is the
-    relative weight the common basis size may drop.  ``reduce(array, op)`` combines the
+    occupations over ``N_k`` of each set; the basis serves all sets.  ``unit`` (Ry) is the
+    edge, in which the remainders count.  ``tol`` is the relative weight a basis may drop.  ``reduce(array, op)`` combines the
     ranks (``op`` 'sum' or 'max'); None on a single process.
 
     Returns ``(SphereKernels per set, AtomStates, worst orbital weight left out)``.
@@ -462,7 +464,8 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
         inputs.append((
             jnp.asarray(u[a]) * jnp.asarray(phase)[jnp.asarray(k_of)][None, :, None, :],
             jnp.asarray(w_basis), jnp.asarray(weights), jnp.asarray(shift),
-            jnp.asarray(np.pad(b.real, ((0, 0), (0, pad)))), jnp.asarray(c), float(n_r)))
+            jnp.asarray(np.pad(b.real, ((0, 0), (0, pad)))), jnp.asarray(c), float(n_r),
+            float(unit)))
     for n_local, n_probe, rank in _SIZES:
         # Host arrays from here on: an array operation on some ranks and not on others
         # would be a rank-divergent compilation.

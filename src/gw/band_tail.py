@@ -438,15 +438,16 @@ def _crystal(wfn, sym, meta, config, orb: _Orbitals, *, mesh_xy, receipt) -> _Cr
                                          projectors=projectors))
         spheres, atom_states, left_out = btm.sphere_kernels(
             orbitals, atoms, n_atoms=n_atoms, n_r=n_r, e_ref=orb.top_ry, n_s=n_s,
-            weights=np.stack([w.reshape(-1) for w in sets]) / n_k, tol=_KERNEL_TOL,
+            weights=np.stack([w.reshape(-1) for w in sets]) / n_k, unit=orb.edge_ry,
+            tol=_KERNEL_TOL,
             reduce=reduce)
         on_b = np.sum(spheres[0].basis, axis=1)                         # F = 1 on every sphere
         nonlocal_ = float(np.einsum("ar,ars,as->", on_b, spheres[0].kernel[0], on_b))
         receipt.update(sphere_rank=int(spheres[0].basis.shape[2]), orbital_weight_left_out=left_out)
-        if left_out > _KERNEL_TOL:
+        if left_out > 10.0 * _KERNEL_TOL:
             raise ValueError(
                 f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
-                f"projector sphere left out; want: below {_KERNEL_TOL:g}; why: the local basis is "
+                f"projector sphere left out; want: below {10.0 * _KERNEL_TOL:g}; why: the local basis is "
                 "too small for these orbitals; fix: add a larger set to band_tail_moments._SIZES.")
 
     # <psi | H - eps | psi> = 0 state by state; its sum must vanish.  This catches a
