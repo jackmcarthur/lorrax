@@ -53,7 +53,8 @@ _HAMILTONIAN_TOL_RY = 5.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
 #: Weights of the two smooth measures in :func:`_trial_moments`.
-_PRIOR_IMPULSE, _PRIOR_STORED = 0.3, 0.1
+_PRIOR_IMPULSE, _PRIOR_STORED = 0.3, 0.0
+_CONFINE_TRIAL = True
 #: External states within this distance of the gap shape the trial functions.
 _TRIAL_WINDOW_EV = 10.0
 #: The projectors are switched off smoothly between this fraction of the density cutoff
@@ -197,6 +198,7 @@ class _Orbitals:
     n_stored: int
     n_internal: int                     # bands in the sum over G (number_bands_sigma)
     internal_edge_ry: float             # its edge
+    first_ry: float = 0.0               # lowest energy from the window to an omitted band
 
     def weighted(self, weights) -> list:
         return [(k, g, c, w, e) for (k, g, c, _, e), w in zip(self.states, weights)]
@@ -224,7 +226,7 @@ def _orbitals(wfns, wfn, meta, *, n_external: int) -> _Orbitals:
     # The sum over G may stop at another band than chi0.
     n_internal = int(meta.b_id_4_sigma_user)
     internal_edge = float(energy[:, n_internal - 1].min()) - top
-    window = None
+    window, first = None, internal_edge
     if n_external:
         # The trial functions of the internal electrons are averages over the states
         # whose Sigma is wanted: those within 10 eV of the gap (or of the Fermi level).
@@ -234,6 +236,7 @@ def _orbitals(wfns, wfn, meta, *, n_external: int) -> _Orbitals:
         near = (e >= top - reach) & (e <= bottom + reach)
         window = np.pad(near.astype(float), ((0, 0), (0, n - n_external)))
         window *= energy.shape[0] / window.sum()
+        first = internal_edge - float(energy[:, :n][window > 0.0].max() - top)
     g_all = np.asarray(wfn.gvecs(k="full_bz"))
     ngk = np.asarray(wfn.ngk_valid(k="full_bz"))
     k_all = np.asarray(wfn.kvecs(k="full_bz"))
@@ -242,7 +245,7 @@ def _orbitals(wfns, wfn, meta, *, n_external: int) -> _Orbitals:
         c = np.asarray(wfn.load_process_local(bands=(0, n), k=[ik]))[0]
         n_g = int(ngk[ik])
         states.append((k_all[ik], g_all[ik, :n_g], c[..., :n_g], f[ik, :n], energy[ik, :n]))
-    return _Orbitals(states, window, edge, top, count, n_internal, internal_edge)
+    return _Orbitals(states, window, edge, top, count, n_internal, internal_edge, first)
 
 
 @dataclass(frozen=True)
@@ -770,17 +773,21 @@ def _trial_moments(ops: DenseOps, closure, stored, root, root_inv, edge: float,
                    first: float) -> list:
     """The measure whose Ritz vectors serve as trial functions of the internal electrons.
 
-    It is the average external state's: closure minus stored bands.  In directions
-    where the omitted bands carry little weight that difference is ISDF noise and
-    would leave the trial arbitrary.  Two smooth measures keep it defined: the impulse
-    approximation (already added to ``closure``) and a fraction of the weight that was
-    subtracted, put at 1.2 and 3 times ``first``, the edge of the internal sum.  The
+    It is the average external state's: closure minus stored bands, plus a part of the
+    impulse approximation (already in ``closure``).  The largest term that is subtracted
+    is the state itself (``j = n``, excitation energy 0, weight 1/q^2), so the error of
+    the subtraction sits in ``M_0``; :func:`confine_zeroth` repairs it as for W, with
+    the lowest excitation energy ``first`` of the external window as the edge.  The
     trial enters to second order only (docs/theory/band-tail.md).
     """
     flat = _PRIOR_STORED * np.mean(
         (np.array([1.2, 3.0]) * first)[None] ** np.arange(btm.N_MOMENTS)[:, None], axis=1)
-    return _frame_moments(ops, closure, [x - float(c) * stored[0] for x, c in zip(stored, flat)],
-                          root, root_inv, edge)
+    moments = _frame_moments(ops, closure, [x - float(c) * stored[0] for x, c in zip(stored, flat)],
+                             root, root_inv, edge)
+    if _CONFINE_TRIAL:
+        r = edge / first
+        moments[0], _ = confine_zeroth(ops, [m * r**k for k, m in enumerate(moments)])
+    return moments
 
 
 def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> BandTail:
@@ -855,7 +862,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
     if line:
         with timing.section("band_tail.trial", announce=True, label="band tail: trial functions"):
             window = _trial_moments(ops, full[1], stored[1], root, root_inv, edge,
-                                    orb.internal_edge_ry)
+                                    orb.first_ry)
             del full, stored, moments
             tail.held["trials"] = [ritz_vectors(ops, window, g) for g in COMMON_POLES]
             tail.fields = fields
