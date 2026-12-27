@@ -222,13 +222,27 @@ The result is band diagonal and linear in $E$ around each state's own energy.
 | sums cut at the stored bands | +313 ± 37 / −144 | +611 ± 59 / −223 |
 | extrapolated G | +115 ± 16 / −58 | +244 ± 28 / −109 |
 | W tail, extrapolated G | −37 ± 4.8 / +6.7 | +8 ± 20 / −59 |
-| W tail, internal electrons | −11.0 ± 0.6 / +1.7 | −9.8 ± 1.2 / +2.8 |
+| W tail, internal electrons | −11.1 ± 0.6 / +2.0 | −9.8 ± 1.1 / +2.9 |
 
 The closure also counts what the reference leaves out, the states above its 25 Ry basis. The
 test that needs no reference is the cut itself: with W from 34 bands and its tail, and the
-explicit sum over G carried to 536 bands, the closure of the rest gives −11.3 ± 0.7, gap +2.3.
-Against that value the error is 0.2 ± 0.5 meV at 64 bands and 1.5 ± 0.8 meV at 34, gap below
-1 meV in both.
+explicit sum over G carried to 536 bands, the closure of the rest gives −11.1 ± 0.7, gap +2.3.
+Against that value the mean is right to 0.1 meV at 64 bands and 1.3 meV at 34, the gap to
+0.7 meV in both.
+
+GaAs $4^3$, 40 Ry, Ga 3d in the valence, 3057 interpolation vectors, states within 5 eV of
+midgap; meV, against a run with all 1276 bands stored and closed:
+
+| bands in W / in G | edges | Σ_c, mean ± std / gap |
+|---|---|---|
+| 39 / 39 | 34 / 34 eV | −2.6 ± 3.4 / −6.5 |
+| 39 / 77 | 34 / 67 eV | −1.8 ± 1.7 / −1.6 |
+| 39 / 1276 | 34 / 519 eV | −1.0 ± 1.5 / −0.3 |
+| 113 / 113 | 87 / 87 eV | −5.1 ± 0.4 / −0.1 |
+
+W needs fewer bands than G here. States of Ga 4s character are the hard ones: with 39 bands in
+G those about 7 eV below the gap are off by 20 meV, with 77 all states within 10 eV are within
+6 meV. Bands in G alone are cheap; set `number_bands_sigma` above `number_bands_chi`.
 
 ## 6 Scaling {#scaling}
 
@@ -251,8 +265,10 @@ the fields $N_\mu\times N_G$ are split over the interpolation vectors, one q in 
 
 - One-shot, scalar charge RPA, time reversal, nonmagnetic semilocal DFT start. QSGW needs the
   stored bands subtracted as eigenstates of the DFT Hamiltonian; not implemented.
-- The stored bands should reach about 40 eV above the occupied states. Vacuum lowers the edge
-  at a fixed band count.
+- The stored bands should reach about 40 eV above the occupied states in W, and 60 to 70 eV in
+  G when semicore d shells are in the valence. Vacuum lowers the edge at a fixed band count.
+- Stored semicore orbitals far from plane-wave convergence limit the accuracy (the log prints
+  $\vert r\vert$ of [section 2](#eigenstates)).
 - The moments are complete in the plane-wave sense. A reference that sums all bands of a finite
   basis lacks the states above its cutoff.
 - The q → 0 head and wings use the stored bands. The tail's share there is of order
