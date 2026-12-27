@@ -15,7 +15,9 @@ an internal state ``j`` contributes ``-S`` at distance ``X = E_j - E`` (empty) o
 ``X = E - E_j`` (occupied) through ``int dnu/pi X/(X^2 + nu^2) S(i nu)``.  For an excitation ``w`` of the
 screening that is ``1/(X + w)``, a smooth function as long as ``X > -w``.  So states up to one gap inside
 the bands need neither residues nor W on the real axis: :func:`make_line` fits ``1/(X + w)`` by
-decaying exponentials of ``X`` times the sampled ``2w/(w^2 + nu^2)``.
+decaying exponentials of ``X`` times the sampled ``2w/(w^2 + nu^2)``.  A state deeper inside can emit
+the lowest excitations of the screening.  They carry little weight; the fit is then exact for the
+others and gives these a bounded function in place of a pole.
 
 **The backward pass** is that of the RPA energy with other matrices put in.  With ``L(nu)`` the
 internal Green's function contracted with ``P``, ``J_c = sum_nu Tr[S L]`` and
@@ -52,8 +54,11 @@ from .rpa_stored import (
 
 log = get_logger(__name__)
 
-#: Largest part of the gap by which an external state may lie inside the bands.
+#: An external state may lie inside the bands by this part of the lowest excitation the fit is
+#: exact for: up to this part of the gap nothing is approximated.
 _REACH = 0.75
+#: Weight of the excitations below that one in the fit.
+_LOW_WEIGHT = 0.1
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +79,7 @@ class Line:
     even: np.ndarray
     odd: np.ndarray
     error: float
+    lowest: float                       # Ry, the lowest excitation the fit is exact for
 
     @property
     def key(self) -> tuple:
@@ -89,24 +95,23 @@ def make_line(rule, *, reach: float, lowest: float, x_max: float, edge: float,
     """``reach``: how far (Ry) external states lie inside the bands; ``lowest``: the lowest excitation
     of the screening; ``x_max``: largest ``X`` of a stored band; ``edge``: smallest of an omitted one."""
     from minimax.levelled import noncrossing_levelled
-    if not reach < _REACH * lowest:
-        raise ValueError(
-            f"GATE sigma_density_reach: got: external states {reach * RYD_TO_EV:.2f} eV inside the "
-            f"bands; want: less than {_REACH * lowest * RYD_TO_EV:.2f}, {_REACH:g} of the gap; why: "
-            "deeper states emit real excitations, and W is then needed on the real axis; fix: leave "
-            "those states out of the density.")
-    w_max, start = 20.0 * edge, lowest - reach
+    low = max(lowest, reach / _REACH)
+    w_max, start = 20.0 * edge, low - reach
     x = -reach + (x_max + reach) * np.linspace(0.0, 1.0, 400) ** 2
-    w = lowest * (w_max / lowest) ** np.linspace(0.0, 1.0, 400)
+    w = low * (w_max / low) ** np.linspace(0.0, 1.0, 400)
+    if low > lowest:
+        w = np.concatenate([np.linspace(lowest, low, 40, endpoint=False), w])
+    share = np.where(w < low, _LOW_WEIGHT * w / low, 1.0)
     nu2 = rule.nu[None] ** 2
     # Residues of S grow at most like w / 2: measured against that, the targets are bounded.
-    samples = w[:, None] ** 2 / (w[:, None] ** 2 + nu2)
-    target = 0.5 * w[None] / (x[:, None] + w[None])
+    samples = (0.5 * share * w)[:, None] * 2.0 * w[:, None] / (w[:, None] ** 2 + nu2)
+    target = 0.5 * share * w / np.maximum(x[:, None] + w[None], start)
     y, wy = (a.ravel() for a in np.meshgrid(
         edge * 12.0 ** np.linspace(0.0, 1.0, 12), w[::8], indexing="ij"))
-    s = 2.0 * wy[:, None] ** 2 / (wy[:, None] ** 2 + nu2) * y[:, None] / (y[:, None] ** 2 + nu2)
+    size = np.tile(share[::8], 12) * wy * y
+    s = size[:, None] * 2.0 * wy[:, None] / (wy[:, None] ** 2 + nu2) / (y[:, None] ** 2 + nu2)
     pairs = np.concatenate([s * y[:, None], -s * rule.nu[None]], axis=1)
-    pair_target = (wy * y / (y + wy))[None] / (x[:, None] + wy[None])
+    pair_target = (size / (y + wy))[None] / np.maximum(x[:, None] + wy[None], start)
     best = None
     for eps in (1e-4, 1e-5, 1e-6, 1e-7, 1e-8):
         found = noncrossing_levelled((x_max + w_max) / start, eps)
@@ -115,14 +120,14 @@ def make_line(rule, *, reach: float, lowest: float, x_max: float, edge: float,
         basis = np.exp(-(x[:, None] + reach) * tau[None])
         left = np.linalg.pinv(basis, rcond=1e-10)
         c = left @ target @ np.linalg.pinv(samples, rcond=1e-10).T
-        error = float(np.abs(basis @ c @ samples.T - target).max())
+        error = float(np.abs(basis @ c @ samples.T - target)[:, w >= low].max())
         if best is None or error < best.error:
             p = left @ pair_target @ np.linalg.pinv(pairs, rcond=1e-9).T
             n = len(rule.nu)
             back = np.exp(-reach * tau)[:, None]
             scale = 0.5 / rule.weight[None]
             best = Line(tau, (back * c).T, (back * p[:, :n] * scale).T,
-                        (back * p[:, n:] * scale).T, error)
+                        (back * p[:, n:] * scale).T, error, low)
         if error <= tol:
             break
     return best
@@ -412,7 +417,13 @@ def density_energy(preparation: Preparation, density, *, energy=None) -> Density
         if store is not None:
             store.release()
     out.correlation, out.exchange = value, exchange
-    prep.receipt.update(line_error=line.error, n_line=n_line, reach_ev=reach * RYD_TO_EV)
+    prep.receipt.update(line_error=line.error, n_line=n_line, reach_ev=reach * RYD_TO_EV,
+                        line_lowest_ev=line.lowest * RYD_TO_EV)
+    if line.lowest > gap:
+        log.warning(
+            f"density against Sigma: states lie {reach * RYD_TO_EV:.2f} eV inside the bands, more "
+            f"than {_REACH:g} of the gap.  Excitations of the screening below "
+            f"{line.lowest * RYD_TO_EV:.2f} eV get a bounded weight in place of a pole.")
     log.info(f"  density against Sigma: correlation {value * RYD_TO_EV:.6f} eV, exchange "
              f"{exchange * RYD_TO_EV:.6f} eV; {n_line} times (error {line.error:.1e}), states up to "
              f"{reach * RYD_TO_EV:.2f} eV inside the bands")
