@@ -64,6 +64,15 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `band_tail_fields.py` | Potentials of the interpolation vectors against the band tail's orbital tables, one q at a time: the moment matrices, and the transpose that turns matrices into tables. |
 | `band_tail_moments.py` | What the band tail's closure moments need that does not depend on q: orbital tables on the FFT grid and per-atom nonlocal kernels. |
 | `band_tail_orbitals.py` | The band tail's orbitals split over the ranks: density, tables, and the values of single states. |
+| `forces.py` | The deck keys `rpa_forces` and `gw_density_file`: reads the density matrix, runs both gradients, writes the force files ([theory](theory/rpa-forces.md)). |
+| `rpa_energy.py` | RPA correlation energy from stored bands and closure; what both gradients share, built once per ground state. |
+| `rpa_algebra.py` | Dense algebra of the RPA energy for a group of q and the matrices of its derivative; frequency and time rules. |
+| `rpa_rows.py` | Kernels on plane-wave rows split over all ranks: products with matrices, overlaps, products on the FFT grid with the convolution over k, H. |
+| `rpa_stored.py` | The stored bands' part of a many-body gradient: one response orbital per band. |
+| `rpa_closure.py` | The band tail's closure run backwards: gradient with respect to orbitals, potential and projector positions; closure tables of states that are not bands. |
+| `rpa_relaxation.py` | Response of the occupied orbitals and of the self-consistent potential for all atoms at once, and the ionic contraction. |
+| `rpa_forces.py` | Gradient of the RPA energy; average over the space group. |
+| `sigma_density.py` | A density matrix against the GW Hamiltonian, every state at its own energy, and the gradient for all atoms. |
 | `_bank_quadrature.py` | Response quadrature rules, frequency stream binding, SubTile2D selection, and group integration extracted from `response_bank.py`. |
 | `_screening_io.py` | 1-q host/disk screening I/O, SlabIO/SlabPrefetcher pooling, and operator staging helpers extracted from `screening.py`. |
 | `_screening_plan.py` | Automatic host-staging planner, memory peak estimators, and Class II ψ-face vacation extracted from `screening.py`. |
