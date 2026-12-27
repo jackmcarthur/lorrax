@@ -61,6 +61,7 @@ def species_structure_factors(
     def _one_species(_, inputs):
         tau_padded, natoms = inputs   # (max_atoms, 3), scalar
 
+        @jax.checkpoint
         def _one_atom(S, i):
             def add_atom(current):
                 phase = jnp.exp(-2j * jnp.pi * (G_crys_flat @ tau_padded[i]))
@@ -69,7 +70,7 @@ def species_structure_factors(
 
         # Guard the expensive phase, preserving scan's reverse-mode support; backwards the
         # phases are made again instead of being kept for all atoms.
-        S_sp, _ = jax.lax.scan(jax.checkpoint(_one_atom), jnp.zeros(N, jnp.complex128),
+        S_sp, _ = jax.lax.scan(_one_atom, jnp.zeros(N, jnp.complex128),
                              jnp.arange(max_atoms), unroll=1)
         return None, S_sp
 
