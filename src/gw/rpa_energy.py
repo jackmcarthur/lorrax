@@ -23,6 +23,8 @@ from .rpa_algebra import N_POWERS, energy_stage, make_rule
 
 log = get_logger(__name__)
 
+#: Above this error of the frequency integral a run says so.
+_FREQUENCY_ERROR = 1.0e-2
 #: Complex matrices one q occupies at most in an algebra stage.
 _MATRICES_PER_Q = 160
 
@@ -52,7 +54,13 @@ class Preparation:
                 "resolve transitions from the gap up, and a Fermi surface moves with the atoms; "
                 "fix: a system with a gap.")
         self.rule = make_rule(self.gap_ry, float(band.max() - band.min()), n_nu=n_nu)
+        if self.rule.frequency_error > _FREQUENCY_ERROR:
+            log.warning(
+                f"RPA: {n_nu} frequencies integrate a pair of transitions at the gap of "
+                f"{self.gap_ry * RYD_TO_EV:.3f} eV with an error of "
+                f"{self.rule.frequency_error:.0e}; raise force_frequencies.")
         self.receipt = dict(seconds={}, n_tau=len(self.rule.tau), rule_error=self.rule.error,
+                            frequency_error=self.rule.frequency_error,
                             edge_ev=levels.edge_ry * RYD_TO_EV)
         self.lap = bt.Laps(self.receipt["seconds"])
         with timing.section("rpa.orbitals", announce=True, label="RPA: orbital tables"):

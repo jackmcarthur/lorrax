@@ -58,6 +58,7 @@ class Rule:
     even: np.ndarray                    # (n_nu, n_tau + 4)
     odd: np.ndarray
     error: float                        # largest error, relative to the maximum over x
+    frequency_error: float              # that of the frequency integral for two transitions
 
     @property
     def key(self) -> tuple:
@@ -66,10 +67,23 @@ class Rule:
                      for v, w, e, o in zip(self.nu, self.weight, self.even, self.odd))
 
 
-def frequency_rule(n: int, scale: float = 1.4) -> tuple:
-    """``(nu, weight / 2 pi)``: Gauss-Legendre points mapped to ``nu = scale (1+t)/(1-t)``."""
+#: Transitions (Ry) the frequencies are made for, from the gap up to here.
+_HIGHEST_TRANSITION = 60.0
+
+
+def frequency_rule(n: int, lowest: float) -> tuple:
+    """``(nu, weight / 2 pi, error)``: Gauss-Legendre points mapped to ``nu = c (1+t)/(1-t)``.
+
+    ``c = sqrt(lowest highest)`` gives the smallest error of ``int dnu/2pi 4ab / [(a^2+nu^2)(b^2+nu^2)]
+    = 1/(a+b)``, two transitions between those energies.  That largest relative error is returned.
+    """
     t, w = np.polynomial.legendre.leggauss(int(n))
-    return scale * (1 + t) / (1 - t), w * scale / (1 - t) ** 2 / np.pi
+    c = np.sqrt(lowest * _HIGHEST_TRANSITION)
+    nu, weight = c * (1 + t) / (1 - t), w * c / (1 - t) ** 2 / np.pi
+    a = lowest * (_HIGHEST_TRANSITION / lowest) ** np.linspace(0.0, 1.0, 60)
+    line = 2.0 * a[:, None] / (a[:, None] ** 2 + nu[None] ** 2)
+    value = (line * weight) @ line.T * (a[:, None] + a[None])
+    return nu, weight, float(np.abs(value - 1.0).max())
 
 
 def make_rule(lowest: float, highest: float, *, n_nu: int, tol: float = 1.0e-3) -> Rule:
@@ -79,7 +93,7 @@ def make_rule(lowest: float, highest: float, *, n_nu: int, tol: float = 1.0e-3) 
     weights are fitted for every frequency.
     """
     from minimax.levelled import noncrossing_levelled
-    nu, weight = frequency_rule(n_nu)
+    nu, weight, frequency_error = frequency_rule(n_nu, float(lowest))
     ratio = max(float(highest) / float(lowest), 1.5)
     x = lowest * ratio ** (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, 600)))
     best = None
@@ -100,7 +114,7 @@ def make_rule(lowest: float, highest: float, *, n_nu: int, tol: float = 1.0e-3) 
                 full[:, len(tau) + p] = c[:, len(tau) + i] / highest**p
             weights.append(full)
         if best is None or error < best.error:
-            best = Rule(nu, weight, tau, *weights, error)
+            best = Rule(nu, weight, tau, *weights, error, frequency_error)
         if best.error <= tol:
             break
     return best

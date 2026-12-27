@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from gw.gw_config import LorraxConfig
-from gw.rpa_algebra import N_POWERS, energy_stage, make_rule
+from gw.rpa_algebra import N_POWERS, energy_stage, frequency_rule, make_rule
 from solvers.moment_tail import local_ops
 
 GAP, TOP, EDGE = 0.05, 4.0, 3.0
@@ -22,6 +22,15 @@ GAP, TOP, EDGE = 0.05, 4.0, 3.0
 # ---------------------------------------------------------------------------
 # Quadratures
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("gap, n, bound", [(0.005, 32, 5e-3), (0.03, 24, 6e-4), (0.12, 16, 2e-3)])
+def test_the_frequencies_follow_the_gap(gap, n, bound):
+    nu, weight, error = frequency_rule(n, gap)
+    assert error < bound
+    a, b = gap, 30.0
+    exact = np.sum(weight * 4 * a * b / ((a * a + nu**2) * (b * b + nu**2)))
+    assert exact == pytest.approx(1.0 / (a + b), rel=2 * bound)
+
 
 @pytest.mark.parametrize("n_nu", [12, 24])
 def test_the_weights_of_chi0(n_nu):
@@ -151,7 +160,8 @@ def test_the_gradient_of_the_rpa_energy(tail, exact_moments):
         assert found == pytest.approx(_slope(value, operands, d), rel=2e-3)
 
 
-def test_the_gradient_of_a_density_against_sigma(exact_moments):
+def test_the_gradient_of_a_density_against_sigma(exact_moments, monkeypatch):
+    from gw import band_tail_algebra
     from gw.sigma_density import density_stage, make_line
     with jax.enable_x64(True):
         rule = make_rule(GAP, TOP, n_nu=12)
@@ -182,16 +192,17 @@ def test_the_gradient_of_a_density_against_sigma(exact_moments):
                  + _pairing(res["main"][:len(rule.tau)], d[at[2]:at[3]])
                  + _pairing(res["line"], d[at[3]:at[4]]))
         assert found == pytest.approx(_slope(value, operands, d), rel=2e-3)
-        # Changes of the external moments, the same for both signs as in the density.
-        d = _directions(operands)
+        # The external moments.  With states of one sign and next to no regular part the trial
+        # is their own, and the value stationary in it.
+        monkeypatch.setattr(band_tail_algebra, "_REGULAR_CHOICES", ((1.0, 1.0e-7, 0.0),))
+        for k in (*range(at[5] + 4, at[6]), *range(at[6] + 4, at[7])):
+            operands[k] = 0.0 * operands[k]
+        res, d = run(operands), _directions(operands)
         for k in range(at[5]):
             d[k] = 0.0 * d[k]
-        for k in range(4):
-            d[at[5] + 4 + k] = 0.0 * d[at[5] + 4 + k]               # electrons alone
-            d[at[6] + 4 + k] = 0.0 * d[at[6] + 4 + k]
         found = (_pairing(res["ext_pull"], d[at[5]:at[5] + 4])
                  + _pairing(res["ext_main"][n_line:], d[at[6]:at[6] + 4]))
-        assert found == pytest.approx(_slope(value, operands, d), rel=5e-2)
+        assert found == pytest.approx(_slope(value, operands, d), rel=2e-3)
 
 
 # ---------------------------------------------------------------------------
