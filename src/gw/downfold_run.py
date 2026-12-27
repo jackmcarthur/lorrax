@@ -3414,6 +3414,10 @@ def run_downfold(
             _lr_ser = lr_meta.get("screening_diagrams")
             if _parent_w0_ser and _lr_ser and str(_lr_ser) != str(_parent_w0_ser):
                 _lr_bad.append(f"screening_diagrams={_lr_ser!r} != parent {_parent_w0_ser!r}")
+            _parent_w0_bt = ((geom.get("w0_provenance") or {}).get("w_band_tail")) or "off"
+            _lr_bt = lr_meta.get("w_band_tail") or "off"
+            if str(_lr_bt) != str(_parent_w0_bt):
+                _lr_bad.append(f"w_band_tail={_lr_bt!r} != parent {_parent_w0_bt!r}")
             if lr_meta.get("centroid_md5") and str(lr_meta["centroid_md5"]) != str(parent_cent_md5_live):
                 _lr_bad.append(f"centroid_md5={lr_meta['centroid_md5']!r} != {parent_cent_md5_live!r}")
             if lr_meta.get("wfn_fingerprint") and live_wfn_fp and str(lr_meta["wfn_fingerprint"]) != live_wfn_fp:
@@ -3620,6 +3624,7 @@ def run_downfold(
         norms = {n: (np.full(n_q_disk, np.nan), np.full(n_q_disk, np.nan)) for n in res_names}
 
         w0_series = geom.get("w0_provenance", {}).get("W0_qmunu")
+        w0_band_tail = (geom.get("w0_provenance") or {}).get("w_band_tail")
         expected_out_bytes = (
             len(geom["present"]) * n_q_disk * mu_S * mu_S * 16
             + nk_parent * nb_parent * ns * mu_S * 16
@@ -3770,6 +3775,8 @@ def run_downfold(
                         t_attrs["W0_ready"] = True
                         if w0_series is not None:
                             t_attrs[W_SERIES_ATTR] = str(w0_series)
+                        if w0_band_tail is not None:
+                            t_attrs["w_band_tail"] = str(w0_band_tail)
                     dst_io.create_dataset(name, shape=(n_q_disk, mu_S, mu_S),
                                           dtype=np.complex128, attrs=t_attrs, early_alloc=True)
                     _contig_targets.append(name)
@@ -4479,6 +4486,9 @@ def run_downfold(
                         lr_series = lr_meta.get("screening_diagrams") or w0_series
                         if lr_series is not None:
                             lr_attrs[W_SERIES_ATTR] = str(lr_series)
+                        lr_bt = lr_meta.get("w_band_tail") or w0_band_tail
+                        if lr_bt is not None:
+                            lr_attrs["w_band_tail"] = str(lr_bt)
                         dst_io.stamp_dataset_attrs(LR_CHANNELS_GROUP, lr_attrs)
                     if vq_lr_meta is not None:
                         dst_io.write_attr(
@@ -5421,9 +5431,11 @@ def reconstruct_w0_lr_sidecar(
     parent_gw_cfg = LorraxConfig.from_input_file(parent_input_file)
     if parent_gw_cfg.screening.w_band_tail:
         raise ValueError(
-            "GATE downfold_w0_lr_band_tail: got: a w_band_tail parent without W0_lr; want: the "
-            "W0_lr its GW run wrote; why: this rebuild takes chi0 from the stored bands alone and "
-            "would dress it with a W0 that has the omitted ones; fix: rerun the GW stage.")
+            "GATE downfold_w0_lr_band_tail: got: a w_band_tail parent without W0_lr; want: a "
+            "parent GW bundle without w_band_tail; why: W0_lr is not written under w_band_tail "
+            "and this rebuild takes chi0 from the stored bands alone, which disagrees with a W0 "
+            "containing omitted bands; fix: rerun GW with w_band_tail = false, or run BSE on "
+            "the coarse grid without srlr.")
     wfn = WfnLoader(parent_gw_cfg.paths.wfn_file, mesh=mesh_xy)
     try:
         from bse.bse_window import refuse_metallic_bse_wfn

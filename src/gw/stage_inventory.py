@@ -256,29 +256,186 @@ BAND_TAIL_TABLES = 83
 BAND_TAIL_BASES = 250
 
 
-def band_tail_bytes(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None,
-                    tile_bytes: float = 2.0**30) -> tuple[float, str]:
-    """Floor per rank of the band tail's first stage beside psi and V, and its largest part.
+def band_tail_plan(
+    d: Deck,
+    P: int,
+    *,
+    mesh_shape: tuple[int, int] | None = None,
+    tile_bytes: float = 2.0**30,
+    budget_bytes: float = 0.0,
+    resident_bytes: float = 0.0,
+    host_budget_bytes: float | None = None,
+    is_cpu: bool = False,
+) -> dict:
+    """Per-rank HBM, Host RAM, and total scratch-disk estimate for ``gw.band_tail``.
 
-    Counted from the arrays of ``gw.band_tail``, not measured, for one q at a time; a group
-    of small q and a batch of stored-band moments take what room is left.  The dense algebra
-    of one q (``band_tail_algebra.FACES_PER_Q``, real where q = -q) and its right factors
-    ``N_mu x N_G`` do not live together.  The functions on the FFT grid are whole on every
-    rank: they do not shrink with P.  V~ stays on the devices until the static W is written.
+    Models both Stage 1 (``build_band_tail``: orbital tables, stored-band moments,
+    closure + ``static_stage``, ``v_screen`` store, parked ``held``/``fields``) and
+    Stage 2 (``finish_band_tail``: ``pole_stage``, 3 common-pole residue stores + 4
+    ``low`` stores when ``band_tail_sets == 2``, and restored ``crystal``).
+
+    The orbital tables on the FFT grid are whole on every rank (``O(N_r)``, not
+    ``O(1)`` with cell volume), while dense ``(mu, mu)`` faces and right factors
+    ``(mu, G)`` shrink as ``1 / P``.
     """
     from .band_tail_algebra import FACES_PER_Q
+
+    n_sets = max(1, int(d.band_tail_sets))
     u = _units(d, P, mesh_shape=mesh_shape)
     real = 0.5 if all(int(n) <= 2 for n in d.kgrid) else 1.0
-    dense = max(FACES_PER_Q * real, 5.0) * u["M"]
-    factors = C16 * real * u["mu"] * int(d.ng_zeta or d.ng) * (4.0 * d.band_tail_sets + 3.0) / P
-    parts = {
-        "dense algebra, 1 q": dense if dense > factors else 0.0,
-        "right factors [mu,G]/P": 0.0 if dense > factors else factors,
-        "functions on the FFT grid, each rank": 8.0 * math.prod(d.fft) * (
-            BAND_TAIL_TABLES * d.band_tail_sets + BAND_TAIL_BASES),
-        "weakened V": u["QM"],
-    }
-    return sum(parts.values()) + 2.0 * float(tile_bytes), max(parts, key=parts.get)
+    M, QM, mu = float(u["M"]), float(u["QM"]), float(u["mu"])
+    ng_z = int(d.ng_zeta or d.ng)
+    n_r = float(math.prod(d.fft))
+
+    fft_tables = 8.0 * n_r * (BAND_TAIL_TABLES * n_sets + BAND_TAIL_BASES)
+    crystal_keep = 8.0 * n_r * (BAND_TAIL_BASES + 10.0) if n_sets >= 2 else 0.0
+    acc_bytes = 106.0 * 8.0 * n_r if n_sets >= 2 else 0.0
+
+    # Host RAM caps and remaining HBM budget.
+    eff_budget = float(budget_bytes) if float(budget_bytes) > 0.0 else float(32 << 30)
+    avail_hbm = max(0.0, eff_budget - max(0.0, float(resident_bytes)))
+    finite_host = (
+        (not is_cpu)
+        and host_budget_bytes is not None
+        and math.isfinite(float(host_budget_bytes))
+        and float(host_budget_bytes) > 0.0
+    )
+    h_cap_75 = 0.75 * float(host_budget_bytes) if finite_host else None
+    # Matches band_tail._should_park_to_disk: half of the 0.75 host-spill headroom (0.375).
+    h_cap_park = 0.50 * h_cap_75 if h_cap_75 is not None else None
+
+    # Match band_tail.matrix_store(..., waits=False): V~ stays on device only when
+    # < 6% of remaining HBM; else spills to host or disk.
+    v_on_device = (avail_hbm > 0.0) and (QM < 0.06 * avail_hbm)
+    if v_on_device:
+        v_screen_tier = "device"
+    elif h_cap_75 is not None and QM > h_cap_75:
+        v_screen_tier = "disk"
+    else:
+        v_screen_tier = "host"
+    v_screen_dev = QM if v_on_device else 0.0
+    v_scr_host = QM if v_screen_tier == "host" else 0.0
+    v_scr_disk = QM if v_screen_tier == "disk" else 0.0
+
+    # Stage 1 host/disk stores: stored-band moments and parked held/field intermediates.
+    stored_b = 4.0 * float(n_sets) * QM
+    stored_on_disk = h_cap_75 is not None and stored_b > h_cap_75
+    stored_host = 0.0 if stored_on_disk else stored_b
+    stored_disk = stored_b if stored_on_disk else 0.0
+
+    # Runtime allocates _held_store as complex128 (16 B/elem, no real-matrix halving).
+    n_held = 5 + (8 if n_sets >= 2 else 0)
+    park_b = float(n_held) * QM + (C16 * float(d.nq) * mu * ng_z / float(P) if n_sets >= 2 else 0.0)
+    park_to_disk = h_cap_park is not None and (park_b + v_scr_host) > h_cap_park
+    park_host = 0.0 if park_to_disk else park_b
+    park_disk = park_b if park_to_disk else 0.0
+
+    s1_host = stored_host + v_scr_host + park_host + crystal_keep
+    s1_disk = stored_disk + v_scr_disk + park_disk
+
+    # Stage 2 coordinated allocation of 3 common-pole residues (waits=True -> host/disk)
+    # plus 4 low-moment stores when n_sets >= 2 (waits=False -> device if < 6% dev_left,
+    # else host/disk).  park_host is still resident at Stage 2 entry.
+    cum_h = park_host
+    s2_stores_host = 0.0
+    s2_stores_disk = 0.0
+    low_dev = 0.0
+    for _ in range(3):
+        if h_cap_75 is not None and (cum_h + QM) > h_cap_75:
+            s2_stores_disk += QM
+        else:
+            cum_h += QM
+            s2_stores_host += QM
+    if n_sets >= 2:
+        dev_left = max(0.0, avail_hbm - crystal_keep - acc_bytes)
+        for _ in range(4):
+            if dev_left > 0.0 and QM < 0.06 * dev_left:
+                low_dev += QM
+                dev_left = max(0.0, dev_left - QM)
+            elif h_cap_75 is not None and (cum_h + QM) > h_cap_75:
+                s2_stores_disk += QM
+            else:
+                cum_h += QM
+                s2_stores_host += QM
+    s2_host = park_host + s2_stores_host
+    s2_disk = park_disk + s2_stores_disk
+
+    # Stage 1 live peaks (no false dense-vs-factors exclusion: h_sub/h_inv/parts
+    # stay live alongside right factors during the q loop, and fft_tables stays
+    # live through static_stage; moment_program row-super-tiles r_s at <= 512 MiB).
+    s1_dense = max(FACES_PER_Q * real, 5.0) * M + (8.0 * real * M if n_sets >= 2 else 0.0)
+    untiled_r = C16 * real * mu * ng_z * (4.0 * n_sets) / float(P)
+    r_super_cap = float(512 << 20)
+    if float(tile_bytes) > 0.0:
+        r_super_cap = min(r_super_cap, float(tile_bytes))
+    f_local = 3.0 * C16 * real * mu * ng_z / float(P)
+    s1_factors = (
+        (2.0 + 4.0 * n_sets) * real * M
+        + min(untiled_r, r_super_cap) + f_local
+        + 2.0 * float(tile_bytes)
+    )
+    s1_work = max(s1_dense, s1_factors)
+    s1_hbm = fft_tables + v_screen_dev + s1_work
+
+    # Stage 2 (finish_band_tail): restored crystal + acc + device-resident low stores
+    # plus max(pole_stage, pull) when n_sets == 2.
+    s2_dense = (FACES_PER_Q * real + (10.0 * real if n_sets >= 2 else 2.0)) * M
+    s2_pull = (
+        4.0 * real * M + 2.0 * float(tile_bytes) + C16 * real * mu * ng_z / float(P)
+        if n_sets >= 2 else 0.0
+    )
+    s2_hbm = crystal_keep + acc_bytes + low_dev + max(s2_dense, s2_pull)
+    hbm_bytes = max(s1_hbm, s2_hbm)
+
+    if s1_hbm >= s2_hbm:
+        parts = {
+            "dense algebra, 1 q": s1_dense,
+            "right factors [mu,G]/P": s1_factors,
+            "functions on the FFT grid, each rank": fft_tables,
+            "weakened V": v_screen_dev,
+        }
+    else:
+        parts = {
+            "dense algebra, 1 q": s2_dense,
+            "electron pull [mu,G]/P": s2_pull,
+            "functions on the FFT grid, each rank": crystal_keep + acc_bytes,
+            "low-moment stores": low_dev,
+        }
+    bottleneck = max(parts, key=parts.get)
+
+    host_bytes = max(s1_host, s2_host)
+    disk_bytes_total = max(s1_disk, s2_disk) * float(P)
+    return dict(
+        hbm_bytes=float(hbm_bytes),
+        s1_hbm_bytes=float(s1_hbm),
+        s2_hbm_bytes=float(s2_hbm),
+        low_dev_bytes=float(low_dev),
+        bottleneck=bottleneck,
+        host_bytes=float(host_bytes),
+        s2_host_bytes=float(s2_host),
+        disk_bytes=float(disk_bytes_total),
+        screening_disk_bytes=float((park_disk + v_scr_disk) * float(P)),
+        scaling="O(N_r)",
+        v_screen_tier=v_screen_tier,
+        park_to_disk=bool(park_to_disk),
+    )
+
+
+def band_tail_bytes(
+    d: Deck,
+    P: int,
+    *,
+    mesh_shape: tuple[int, int] | None = None,
+    tile_bytes: float = 2.0**30,
+    budget_bytes: float = 0.0,
+    resident_bytes: float = 0.0,
+) -> tuple[float, str]:
+    """Per-rank HBM floor of the band tail beside resident psi and V, and its largest part."""
+    est = band_tail_plan(
+        d, P, mesh_shape=mesh_shape, tile_bytes=tile_bytes,
+        budget_bytes=budget_bytes, resident_bytes=resident_bytes,
+    )
+    return float(est["hbm_bytes"]), str(est["bottleneck"])
 
 
 #: The all-q Coulomb validation's program per q (Wave 22 gw_init._canonical_coulomb_stats:

@@ -2060,6 +2060,34 @@ def _evaluate_gw_stage_model(
             host_policies.append("host-ZStore")
         if scr_host_staged and not any(p in host_policies for p in ("DiskPoleSource", "disk-V", "direct-W0")):
             host_policies.append("host-staged")
+    band_tail_disk_total = 0.0
+    band_tail_screening_disk_total = 0.0
+    if getattr(deck, "band_tail_sets", 0):
+        # Runs between the ISDF and screening stages (with Stage 2 before Sigma_c).
+        tail_sets = int(deck.band_tail_sets)
+        tail_plan = inv.band_tail_plan(
+            deck, ranks, mesh_shape=(px, py), tile_bytes=tile,
+            budget_bytes=budget, resident_bytes=s1_bytes,
+            host_budget_bytes=host_share, is_cpu=is_cpu,
+        )
+        tail_stage_name = "Band tail (W + Sigma_c)" if tail_sets >= 2 else "Band tail of W"
+        tail_host_extra = float(tail_plan["host_bytes"])
+        if not is_cpu:
+            host_extra = max(host_extra, tail_host_extra)
+            band_tail_disk_total = float(tail_plan["disk_bytes"])
+            band_tail_screening_disk_total = float(tail_plan.get("screening_disk_bytes", 0.0))
+            if band_tail_disk_total > 0.0 and "QDiskSpill" not in host_policies:
+                host_policies.append("QDiskSpill")
+        stages.insert(
+            2,
+            StageEstimate(
+                tail_stage_name,
+                s1_bytes + float(tail_plan["hbm_bytes"]),
+                str(tail_plan["scaling"]),
+                str(tail_plan["bottleneck"]),
+                host_peak_bytes=(None if is_cpu else float(host_base + tail_host_extra)),
+            ),
+        )
     h_peak_stage = None
     if not is_cpu and stages:
         hs = [(idx, s) for idx, s in enumerate(stages) if s.host_peak_bytes is not None]
@@ -2070,10 +2098,6 @@ def _evaluate_gw_stage_model(
             else:
                 _, best_s = max(hs, key=lambda item: float(item[1].host_peak_bytes))
             h_peak_stage = _short_stage(best_s.name)
-    if getattr(deck, "band_tail_sets", 0):
-        # Runs between the ISDF and screening stages, whose numbers it does not change.
-        tail_b, tail_lbl = inv.band_tail_bytes(deck, ranks, mesh_shape=(px, py), tile_bytes=tile)
-        stages.insert(2, StageEstimate("Band tail of W", res_s1_bytes + tail_b, "O(1)", tail_lbl))
     disk_poles_bytes = (
         float((25.0 if mode == "hl_ppm" else ((1.5 if trs_allowed else 2.5) + 0.008)) * qm_pole * float(ranks))
         if (not is_cpu and disk_backed_poles and is_ppm) else 0.0
@@ -2092,7 +2116,8 @@ def _evaluate_gw_stage_model(
         z_disk_total + c_q_disk_total,
         chi_disk_total + disk_poles_bytes + (
             c_q_disk_total if (v_host_staged and not v_is_disk_backed) else 0.0
-        ),
+        ) + band_tail_screening_disk_total,
+        band_tail_disk_total,
     )
     return _GWStageModel(
         stages=tuple(stages),

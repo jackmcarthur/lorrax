@@ -12,7 +12,7 @@ The virtual-state sum in $\Sigma^c$ converges slowly with band count. Enabled by
 
 ## Scope and BerkeleyGW comparison {: #trunc-scope }
 
-<span id="trunc-compare"></span>LORRAX extrapolates the intermediate sum $n'\le N$ in $\Sigma^c_\bR(t)=i\,G^{\gtrless}_\bR(t)\,W^c_\bR(t)$ on dynamic pole-sum routes (`tangential`, `gn_ppm`, `hl_ppm`). Bare exchange $\Sigma^x$, $\chi^0$, and $W$ are never extrapolated (`number_bands_chi` controls screening). Static `cohsex` and `hf` skip extrapolation (a static Coulomb hole anti-converges under empty-band fits), and `"cd"` requires `band_extrapolation = false`.
+<span id="trunc-compare"></span>LORRAX extrapolates the intermediate sum $n'\le N$ in $\Sigma^c_\bR(t)=i\,G^{\gtrless}_\bR(t)\,W^c_\bR(t)$ on dynamic pole-sum routes (`tangential`, `gn_ppm`, `hl_ppm`). `band_extrapolation` applies to $\Sigma^c$ only and does not extrapolate $\Sigma^x$, $\chi^0$, or $W$ (`number_bands_chi` controls the explicit screening sum); on one-shot tangential RPA runs, `[gw] w_band_tail = true` completes $\chi^0$ and $W$ above `number_bands_chi` via closure moments, and `[gw] sigma_band_tail = true` closes $\Sigma^c$'s own band sum by the same moments in place of `band_extrapolation`. Static `cohsex` and `hf` skip extrapolation (a static Coulomb hole anti-converges under empty-band fits), and `"cd"` requires `band_extrapolation = false`.
 
 Whereas BerkeleyGW's static remainder [1] (or extrapolar closure [2]) adds half the static COHSEX closure error, $\tfrac{1}{2}(\Sigma^{\mathrm{COH},\infty}-\Sigma^{\mathrm{COH},N})$, LORRAX builds a dynamical Hermitian tail directly from $\Sigma^c(\omega;N)$:
 
@@ -48,7 +48,7 @@ Past `WFN.h5`, energies extend via Weyl's law $E_{n'}=E_0+C(n'+n_0)^{2/3}$ fitte
 | $78$ | 29.2 / 68 / −90 meV | 9.0 / 27 / −2.6 meV |
 | $64\text{–}142$ | — | std $\le$ 12.6 meV, \|gap\| $\le$ 10.7 meV |
 
-When $W$ is also truncated at $N$, `number_bands_chi` dominates residual error ([GW keywords](../drivers/gw/keywords.md#band_extrapolation)).
+When $W$ is also truncated at $N$, `number_bands_chi` dominates residual error unless `[gw] w_band_tail = true` is enabled ([GW keywords](../drivers/gw/keywords.md#w_band_tail)).
 
 ## References
 

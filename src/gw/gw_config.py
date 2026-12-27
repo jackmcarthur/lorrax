@@ -774,45 +774,66 @@ def refuse_unsupported_band_tail(config) -> None:
     if config.compute_mode is not ComputeMode.TANGENTIAL:
         bad.append(("w_band_tail_scope", f"compute_mode = {config.compute_mode.value}",
                     "compute_mode = tangential",
-                    "the tail enters through that route's Coulomb matrix and pole sweep"))
+                    "the tail enters through that route's Coulomb matrix and pole sweep",
+                    'set compute_mode = tangential (TOML: frequency_dependence = "tangential"), '
+                    "or set w_band_tail = false"))
     if config.qp_solver is not QPSolver.ONE_SHOT_DFT:
         bad.append(("w_band_tail_scope", f"qp_solver = {config.qp_solver.value}",
                     "qp_solver = one_shot_dft",
-                    "the stored bands are subtracted as eigenstates of the DFT Hamiltonian"))
+                    "the stored bands are subtracted as eigenstates of the DFT Hamiltonian",
+                    'set qp_solver = one_shot_dft (TOML: calculation = "g0w0"), '
+                    "or set w_band_tail = false"))
     if config.bispinor:
         bad.append(("w_band_tail_scope", "bispinor = true", "bispinor = false",
-                    "the moments are those of scalar or two-component orbitals"))
+                    "the moments are those of scalar or two-component orbitals",
+                    'set bispinor = false (TOML: relativity = "scalar" or "2c"), '
+                    "or set w_band_tail = false"))
     if config.screening.diagrams is not ScreeningDiagrams.W_RPA:
         bad.append(("w_band_tail_scope",
                     f"screening_diagrams = {config.screening.diagrams.value}",
-                    "screening_diagrams = w_rpa", "the moments are those of the RPA bubble"))
+                    "screening_diagrams = w_rpa", "the moments are those of the RPA bubble",
+                    'set screening_diagrams = w_rpa (TOML: screening = "rpa"), '
+                    "or set w_band_tail = false"))
     if config.hubbard_input.strip():
         bad.append(("w_band_tail_hamiltonian", f"hubbard_input = {config.hubbard_input}",
                     "a DFT start without +U",
-                    "the moments are built with the semilocal Kohn-Sham Hamiltonian"))
+                    "the moments are built with the semilocal Kohn-Sham Hamiltonian",
+                    "remove hubbard_input, or set w_band_tail = false"))
     if head.screened_coulomb_cutoff not in (None, head.bare_coulomb_cutoff):
         bad.append(("w_band_tail_coulomb",
                     f"screened_coulomb_cutoff = {head.screened_coulomb_cutoff:g}",
-                    "no screened_coulomb_cutoff",
+                    "no distinct screened_coulomb_cutoff",
                     "the W model would be built with the tail's Coulomb matrix, which has the "
-                    "bare cutoff, and the key would do nothing"))
+                    "bare cutoff, and the key would do nothing",
+                    "unset screened_coulomb_cutoff (or match bare_coulomb_cutoff), "
+                    "or set w_band_tail = false"))
     if head.use_bgw_vcoul:
         bad.append(("w_band_tail_coulomb", "use_bgw_vcoul = true", "use_bgw_vcoul = false",
-                    "the tail's potentials are built with this run's own v(q+G)"))
+                    "the tail's potentials are built with this run's own v(q+G)",
+                    "set use_bgw_vcoul = false, or set w_band_tail = false"))
+    if str(getattr(head, "mc_average_placement", "off") or "off").strip().lower() != "off":
+        bad.append(("w_band_tail_coulomb",
+                    f"mc_average_placement = {head.mc_average_placement}",
+                    "mc_average_placement = off",
+                    "the tail's potentials are built from the single bare v(q+G), not a "
+                    "post-Dyson head-channel placement",
+                    "set mc_average_placement = off, or set w_band_tail = false"))
     for key, on in (("write_poles", config.write_poles), ("write_w", config.debug.write_w)):
         if on:
             bad.append(("w_band_tail_export", f"{key} = true", f"{key} = false",
                         "the exported W model belongs to the weakened Coulomb matrix, and a "
                         "reader that adds the bare V gets a wrong W (W0_qmunu holds the "
-                        "static W with the tail)"))
+                        "static W with the tail)",
+                        f"set {key} = false, or set w_band_tail = false"))
     if config.sigma.band_tail and config.debug.sigma_omega_grid_debug:
         bad.append(("sigma_band_tail_shell", "sigma_omega_grid_debug = true",
                     "sigma_omega_grid_debug = false",
-                    "the term is known at each state's own energy, not on a grid"))
+                    "the term is known at each state's own energy, not on a grid",
+                    "set sigma_omega_grid_debug = false, or set sigma_band_tail = false"))
     if bad:
         raise ValueError("; ".join(
-            f"GATE {gid}: got {got}; want {want}; why: {why}; fix: {want}, or "
-            f"{gid.split('_tail')[0]}_tail = false" for gid, got, want, why in bad))
+            f"GATE {gid}: got: {got}; want: {want}; why: {why}; fix: {fix}"
+            for gid, got, want, why, fix in bad))
 
 
 def refuse_unsupported_head_dense(config) -> None:
@@ -1995,15 +2016,17 @@ def _band_tail_extrapolation(params) -> tuple:
             "w_band_tail = true.")
     if use is not None and bool(use):
         raise ValueError(
-            "GATE sigma_band_tail_extrapolation: got: sigma_band_tail and use_band_extrapolation "
-            "both true; want: one of them; why: both add the bands above number_bands to Sigma_c; "
-            "fix: remove use_band_extrapolation.")
+            "GATE sigma_band_tail_extrapolation: got: sigma_band_tail and "
+            "use_band_extrapolation (TOML: band_extrapolation) both true; want: one of them; "
+            "why: both add the bands above number_bands to Sigma_c; fix: set "
+            "band_extrapolation = false / use_band_extrapolation = false (or omit it), or set "
+            "sigma_band_tail = false.")
     return False, None
 
 
 #: Version of the band tail's numerical scheme (:mod:`gw.band_tail`).  Raise it when the same
 #: deck gives other numbers: it is part of every identity below, so nothing crosses schemes.
-BAND_TAIL_SCHEME = 2
+BAND_TAIL_SCHEME = 3
 
 
 def _band_tail_keys(config) -> tuple:
@@ -2015,16 +2038,22 @@ def _band_tail_keys(config) -> tuple:
 def band_tail_identity(config, *, sigma_sum: bool = True) -> dict:
     """What the band tail adds to an artifact's identity; ``{}`` without the keys.
 
-    ``sigma_sum = False`` leaves out ``number_bands_sigma``: the W model does not depend
-    on that count, and a restart may change it freely (``restart_bundle``, window receipt).
+    ``sigma_sum = False`` leaves out ``sigma_band_tail`` and ``number_bands_sigma``:
+    the W model and stored static W0 depend only on ``w_band_tail``, so a restart may
+    toggle ``sigma_band_tail`` or change ``number_bands_sigma`` while reusing
+    ``tangential_w.h5`` cleanly (``restart_bundle``, ``tagged_arrays``, window receipt).
     """
     w, sigma = _band_tail_keys(config)
+    if not sigma_sum:
+        return dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=True) if w else {}
     if not (w or sigma):
         return {}
-    out = dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=w, sigma_band_tail=sigma)
-    if sigma_sum:
-        out["number_bands_sigma"] = int(config.bands.sigma)
-    return out
+    return dict(
+        band_tail_scheme=BAND_TAIL_SCHEME,
+        w_band_tail=w,
+        sigma_band_tail=sigma,
+        number_bands_sigma=int(config.bands.sigma),
+    )
 
 
 def band_tail_stamp(config) -> str | None:

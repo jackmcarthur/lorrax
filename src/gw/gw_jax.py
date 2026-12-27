@@ -432,6 +432,17 @@ def _report_head_and_photon_policy(config, report):
                                "production calculation"),
                         fix="head_correction = full"))
             log.debug(f"  Photon head: {_head_record}")
+    if (bool(getattr(getattr(config, "screening", None), "w_band_tail", False))
+            and bool(getattr(config, "write_restart_tensors", True))
+            and not bool(getattr(config, "write_zeta_file", False))):
+        log.warning(
+            "w_band_tail = true with write_zeta = false: restart runs will not be able to "
+            "rebuild the band tail without tmp/zeta.h5",
+            extra=message(
+                "w_band_tail_restart_zeta",
+                found=("write_zeta", "false while w_band_tail = true and write_restart_tensors = true"),
+                needs="tmp/zeta.h5 for any later restart = true run with w_band_tail = true",
+                fix="set write_zeta = true (INI: write_zeta_file = true) if you plan to restart"))
 
 
 def _derive_zeta_prewarm_specs(
@@ -1376,7 +1387,10 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
             "GATE w_band_tail_scope: got: a GW run TD-aGW takes its screening from; want: a GW "
             "run of its own; why: the collision term reads the pole model alone, without the "
             "tail; fix: set w_band_tail = false.")
-    validate_band_tail(meta, sym)
+    validate_band_tail(
+        meta, sym,
+        sigma_band_tail=bool(getattr(getattr(config, "sigma", None), "band_tail", False)),
+    )
     if occupation_state is not None:
         # A metal: the fixed-N occupations of the W model and of Sigma, not the step table.
         import dataclasses
@@ -1386,11 +1400,15 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
     tail = build_band_tail(
         wfns, wfn, meta, config, sym=sym, V_q=V_q,
         zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
-    _close_hl_zeta_source(isdf)                                     # its last reader
-    W_by_role = screen(V_q_scr=tail.v_screen)
-    W_by_role.update(_band_tail=tail, _band_tail_finish=partial(
-        finish_band_tail, tail, W_by_role["tangential"], wfns, meta, config, sym=sym,
-        mesh_xy=mesh_xy))
+    try:
+        _close_hl_zeta_source(isdf)                                     # its last reader
+        W_by_role = screen(V_q_scr=tail.v_screen)
+        W_by_role.update(_band_tail=tail, _band_tail_finish=partial(
+            finish_band_tail, tail, W_by_role["tangential"], wfns, meta, config, sym=sym,
+            mesh_xy=mesh_xy))
+    except BaseException:
+        tail.release_all()
+        raise
     return W_by_role
 
 
@@ -1492,8 +1510,7 @@ def _run_oneshot_screening(
                     W_by_role = {}
                 _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_response, report)
             else:
-                from .band_tail import band_tail_enabled
-                if band_tail_enabled(config):
+                if bool(getattr(getattr(config, "screening", None), "w_band_tail", False)):
                     W_by_role = _screen_with_band_tail(
                         _screen, V_q, isdf, config=config, meta=meta, sym=sym, wfn=wfn,
                         wfns=wfns_screening, mesh_xy=mesh_xy,

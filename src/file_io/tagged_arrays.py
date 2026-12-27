@@ -1011,7 +1011,7 @@ def _extract_screening_section(cfg, meta, extra: dict) -> dict:
     }
     if getattr(scr, "w_band_tail", False):
         from gw.gw_config import band_tail_identity
-        base.update(band_tail_identity(cfg))
+        base.update(band_tail_identity(cfg, sigma_sum=False))
     for k, v in extra.items():
         base[k] = v
     return _canon_json_value(base)

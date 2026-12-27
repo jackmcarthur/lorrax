@@ -106,7 +106,7 @@ nav:
       - Quasiparticle-window screening: theory/quasiparticle-window-screening.md
       - The Sigma(omega) quadrature problem: theory/sigma-quadrature-problem.md
       - Sigma_c band extrapolation: theory/band-extrapolation.md
-      - Bands above number_bands in W: theory/band-tail.md
+      - Bands above number_bands: theory/band-tail.md
       - On-shell Sigma_c: theory/sigma-on-shell.md
       - Metallic screening: theory/metallic-mpa-screening.md
       - The metallic q→0 head: theory/metal-q0-head.md

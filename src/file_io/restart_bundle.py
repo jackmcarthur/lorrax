@@ -2304,12 +2304,14 @@ def _series_attr(obj, key="screening_diagrams"):
 
 
 def _read_w0_provenance_from_open_h5(f) -> dict:
-    """Read screened-interaction series labels from an already-open HDF5 handle."""
+    """Read screened-interaction series and ``w_band_tail`` labels from an open HDF5 handle."""
     out = {name: (_series_attr(f[name]) if name in f else None)
            for name in W_SERIES_MEMBERS}
     out["present"] = tuple(name for name in W_SERIES_MEMBERS if name in f)
     out["gw"] = _series_attr(f, "gw_screening_diagrams")
     out["gw_compute_mode"] = _series_attr(f, "gw_compute_mode")
+    out["w_band_tail"] = _series_attr(f["W0_qmunu"], "w_band_tail") if "W0_qmunu" in f else None
+    out["w0_lr_band_tail"] = _series_attr(f["W0_lr"], "w_band_tail") if "W0_lr" in f else None
     out["ladder_stored"] = bool(
         LADDER_W0 in f and f[LADDER_W0].attrs.get("W0_ready", False)
         and LADDER_WHEAD in f)
@@ -2322,10 +2324,12 @@ def read_w0_provenance(filename) -> dict:
     Returns ``{"W0_qmunu", "whead", "W0_lr"}`` (each the member's own
     ``screening_diagrams`` stamp, ``None`` if absent or unstamped), ``"gw"``
     (the producing run's Sigma series, file attribute
-    ``gw_screening_diagrams``) and ``"gw_compute_mode"``.  ``None`` means the
-    file predates the stamp; every LORRAX producer up to the stamp stored an
-    RPA-series W(0) (the Dyson route, the tangential model at omega = 0, the
-    ladder's RPA rung, or BerkeleyGW's projected epsilon).
+    ``gw_screening_diagrams``), ``"gw_compute_mode"``, and ``"w_band_tail"`` /
+    ``"w0_lr_band_tail"`` (each member's ``w_band_tail`` stamp, ``None`` if
+    absent or unstamped).  ``None`` means the file predates the stamp; every
+    LORRAX producer up to the stamp stored an RPA-series W(0) (the Dyson route,
+    the tangential model at omega = 0, the ladder's RPA rung, or BerkeleyGW's
+    projected epsilon).
     """
     with open_h5_settled(filename, "r") as f:
         return _read_w0_provenance_from_open_h5(f)
@@ -2339,6 +2343,9 @@ def describe_w0_provenance(prov, *, consumer) -> str:
                if w0 is not None else
                "RPA W(0) (unstamped: written before the series stamp; every "
                "producer of that era stored an RPA-series W(0))"))
+    bt = prov.get("w_band_tail")
+    if bt is not None and bt != "off":
+        text += f" with w_band_tail ({bt})"
     gw = prov.get("gw")
     if gw is not None and gw != (w0 or "w_rpa"):
         text += (f"; the producing GW run's Sigma used screening_diagrams = {gw} "
@@ -2359,8 +2366,10 @@ def require_w0_series(filename, want="w_rpa", *, consumer, print_fn=None) -> dic
     BerkeleyGW epsilon export (``epsmat.h5`` is an RPA epsilon), the downfold
     (cRPA) and the resolvent cross-check CLI.  An unstamped file is read as
     RPA (see :func:`read_w0_provenance`) and says so.  The members of one
-    file must agree with each other: a W0 body and a head of different series
-    are a torn file, refused for every ``want``.  Returns the provenance.
+    file must agree with each other: a W0 body and a head or long-range
+    channel of different series (or differing ``w_band_tail`` stamps between
+    ``W0_qmunu`` and ``W0_lr``) are a torn file, refused for every ``want``.
+    Returns the provenance.
     """
     prov = read_w0_provenance(filename)
     stamped = {name: prov[name] for name in prov["present"] if prov[name] is not None}
@@ -2371,6 +2380,16 @@ def require_w0_series(filename, want="w_rpa", *, consumer, print_fn=None) -> dic
             f"and W0_lr; why: the body and its q->0 head or long-range channels "
             f"would describe two different W; fix: regenerate the ISDF tensor "
             f"file with one GW run.")
+    if "W0_qmunu" in prov["present"] and "W0_lr" in prov["present"]:
+        w0_bt = prov.get("w_band_tail") or "off"
+        lr_bt = prov.get("w0_lr_band_tail") or "off"
+        if w0_bt != lr_bt:
+            raise ValueError(
+                f"GATE w0_band_tail_torn: got: {filename} has W0_qmunu w_band_tail = {w0_bt!r} "
+                f"and W0_lr w_band_tail = {lr_bt!r}; want: matching w_band_tail stamps on "
+                f"W0_qmunu and W0_lr (or no W0_lr when w_band_tail is active); why: W0_qmunu "
+                f"and W0_lr would describe two different screened interactions; fix: regenerate "
+                f"the ISDF tensor file with one GW run.")
     got = prov["W0_qmunu"] or "w_rpa"
     want = str(want).strip().lower()
     if got != want:
@@ -2804,19 +2823,33 @@ def read_lr_channels(filename, *, mesh):
             meta = {k: g[k][()] for k in ("P", "gvec", "v", "q_frac")}
             sh, dt = tuple(int(s) for s in g["Ft"].shape), g["Ft"].dtype
             meta["n_mu_logical"] = int(sh[-1])
+            has_w0 = "W0_qmunu" in f
             meta.update(n_z=int(g.attrs["n_z"]), sys_dim=int(g.attrs["sys_dim"]),
-                        head_kernel=str(g.attrs["head_kernel"]))
+                        head_kernel=str(g.attrs["head_kernel"]),
+                        w_band_tail=_series_attr(g, "w_band_tail"),
+                        w0_band_tail=(_series_attr(f["W0_qmunu"], "w_band_tail")
+                                      if has_w0 else None))
             from symmetry_maps import dataset_q_storage, read_tables
             tbl = (read_tables(f, "W0_qmunu")
-                   if dataset_q_storage(f["W0_qmunu"]) == "ibz" else None)
-            return meta, sh, dt, _pack_qirr_tables(tbl)
+                   if has_w0 and dataset_q_storage(f["W0_qmunu"]) == "ibz" else None)
+            return meta, sh, dt, _pack_qirr_tables(tbl), has_w0
 
     loaded = rank0_read_payload(
         filename, stage="restart.read_lr_channels/meta",
         read=_read_lr_meta, mesh=mesh)
     if loaded is None:
         return None
-    out, shape, dtype, packed_tbl = loaded
+    out, shape, dtype, packed_tbl, has_w0 = loaded
+    if has_w0:
+        w0_bt = out.get("w0_band_tail") or "off"
+        lr_bt = out.get("w_band_tail") or "off"
+        if w0_bt != lr_bt:
+            raise ValueError(
+                f"GATE w0_band_tail_torn: got: {filename} has W0_qmunu w_band_tail = {w0_bt!r} "
+                f"but W0_lr w_band_tail = {lr_bt!r}; want: matching w_band_tail provenance across "
+                "W0_qmunu and W0_lr; why: a torn restart file mixes screened interactions from "
+                "different band-tail configurations; fix: rerun GW cleanly to regenerate W0_qmunu "
+                "and W0_lr together.")
     out["tables"] = _unpack_qirr_tables(packed_tbl)
     from runtime.padding import padded_mu_extent
     from .slab_io import SlabIO
@@ -4698,6 +4731,7 @@ def _read_lr_channels_meta_from_open_h5(f):
     hk = g.attrs["head_kernel"]
     meta["head_kernel"] = hk.decode("utf-8") if isinstance(hk, bytes) else str(hk)
     meta["screening_diagrams"] = _series_attr(g)
+    meta["w_band_tail"] = _series_attr(g, "w_band_tail")
     if "bvec" in g.attrs:
         meta["bvec"] = np.asarray(g.attrs["bvec"], dtype=np.float64)
     elif "bvec" in g:

@@ -87,7 +87,13 @@ Approximate error target (meV) in $\Sigma^{xc}_{mn\bk}$ used to size the orbit-c
 Explicit interpolation point count overriding `eqp_tolerance` ([`lorrax interp-points`](../../utilities/centroids.md)).
 
 ### `[gw] band_extrapolation` {: .kw data-type="bool" data-default="true" #band_extrapolation }
-Extrapolates dynamical $\Sigma^c$ to the complete Coulomb-hole sum limit past `number_bands_sigma` (requires $\ge 2 n_{\mathrm{occ}}$; automatically off on static modes and `false` for `"cd"`).
+Extrapolates dynamical $\Sigma^c$ to the complete Coulomb-hole sum limit past `number_bands_sigma` (requires $\ge 2 n_{\mathrm{occ}}$; automatically off on static modes, `false` for `"cd"`, and disabled automatically when `sigma_band_tail = true`).
+
+### `[gw] w_band_tail` {: .kw data-type="bool" data-default="false" #w_band_tail }
+Completes $\chi^0$ and $W$ with the bands above `number_bands_chi` using four Kohn–Sham closure moments without computing empty states or adding poles to the tangential $W$ model. Supported on one-shot $G_0W_0$ RPA runs with `frequency_dependence = "tangential"`, `relativity = "scalar"` or `"2c"`, nonmagnetic time-reversal-symmetric semilocal DFT starts (requires `jax_xc`). Set `write_zeta = true` if you plan to restart with `w_band_tail = true`. The persisted `W0_qmunu` includes the tail and omits `W0_lr` (fine-grid BSE `srlr` requires `w_band_tail = false`).
+
+### `[gw] sigma_band_tail` {: .kw data-type="bool" data-default="false" #sigma_band_tail }
+Closes $\Sigma^c$'s own empty-band sum above `number_bands_sigma` with the same four closure moments in place of `band_extrapolation`. Requires `w_band_tail = true` and a $G_q$-closed $\bk$-grid on reduced $\bq$-wedges; refuses when `band_extrapolation = true` is also set explicitly.
 
 ### `[gw] head_correction` {: .kw data-type='"full" | "off" | path' data-default='"full"' #head_correction }
 $\bq \to 0$ head treatment: `"full"` includes the optical head, wings, and local-field fold; `"off"` disables head corrections; a file path loads a dense-$\bk$ head HDF5 file.
@@ -105,7 +111,7 @@ Screening diagrams: standard `"rpa"`, or `"bse_ladder"` for electron–hole ladd
 QSGW controls: `max_iter`, `tol_ev`, `semicore` (`"dft"` pins states below `nval`; `"qp"` updates them), `frozen_core_bands` (`0`), `initial_qp_rotations_file`, and `head_update` (`"berry"`, `"interband_commutator"`, `"dft_velocity"`, or `"off"`; `"berry"` auto-enables when `/parallel_transport` links exist in `onebody.h5`).
 
 ### `[gw] write_zeta`, `write_wfn`, `write_poles`, `write_qsgw_datasets` {: .kw data-type="bool" data-default="false" #write_zeta }
-<span id="write_wfn"></span><span id="write_poles"></span>Optional extra outputs: `write_zeta` writes `tmp/zeta.h5` (only needed for `lorrax epsmat`/`bsemat`), `write_wfn` writes `WFN_qp.h5`, `write_poles` writes `tmp/screening/<label>_poles.h5`, and `write_qsgw_datasets` writes extra QSGW matrices to `sigma_mnk.h5`.
+<span id="write_wfn"></span><span id="write_poles"></span>Optional extra outputs: `write_zeta` writes `tmp/zeta.h5` (needed for `lorrax epsmat`/`bsemat` and for `restart = true` runs with `w_band_tail = true`), `write_wfn` writes `WFN_qp.h5`, `write_poles` writes `tmp/screening/<label>_poles.h5`, and `write_qsgw_datasets` writes extra QSGW matrices to `sigma_mnk.h5`.
 
 ### `[system] wfn_file`, `pseudo_dir`, `verbose` {: .kw data-type="path, path, bool" data-default='"WFN.h5", auto, false' #wfn_file }
 <span id="pseudo_dir"></span><span id="verbose"></span><span id="interp_points_file"></span><span id="onebody_file"></span>Override the wavefunction path, `*.upf` pseudopotential directory (needed for kinetic, ionic, and dipole matrix elements), or verbose log output (`[gw] interp_points_file`, `onebody_file`, `hubbard_input`, and `hubbard_occupations` override default preprocessing paths).

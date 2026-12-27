@@ -132,6 +132,8 @@ def stored_w0_row(config) -> str | None:
         return "RPA W(0) in W0_qmunu; ladder W(0) in W0_ladder_qmunu"
     if diagrams == "w_rpa_resolvent":
         return "RPA W(0) in W0_qmunu (resolvent W not stored)"
+    if bool(getattr(getattr(config, "screening", None), "w_band_tail", False)):
+        return "RPA W(0) + band tail in W0_qmunu (W0_lr omitted)"
     return None
 
 
@@ -201,7 +203,10 @@ def method_rows(config) -> list[tuple[str, str]]:
                     "hl_ppm": "HL-PPM",
                     "cohsex": "static z = 0",
                     "tangential": "tangential pole model" + (
-                        " + band tail" if getattr(config.screening, "w_band_tail", False) else ""),
+                        " + band tail (W + sigma_band_tail)"
+                        if (getattr(config.screening, "w_band_tail", False)
+                            and getattr(getattr(config, "sigma", None), "band_tail", False))
+                        else (" + band tail" if getattr(config.screening, "w_band_tail", False) else "")),
                 }.get(mode, mode)
                 screening = f"{diag_tag} ({suffix})"
         rows.append(("screening", screening))
@@ -599,6 +604,7 @@ def memory_budget_table_lines(
     persist_w0: bool = True,
     include_hartree: bool = False,
     screening_diagrams: str = "w_rpa",
+    band_tail_sets: int = 0,
 ) -> tuple[list[str], list[dict]]:
     """Build decimal-GB MEMORY & ROUTING PLAN tables (<= 92 cols) via ``common.memory_plan``."""
     from common.memory_plan import build_gw_memory_plan, memory_plan_lines
@@ -614,6 +620,7 @@ def memory_budget_table_lines(
         trs_allowed=trs_allowed, n_pole=n_pole, persist_w0=persist_w0,
         include_hartree=include_hartree,
         screening_diagrams=screening_diagrams,
+        band_tail_sets=band_tail_sets,
     )
     lines = memory_plan_lines(plan, verbose=True)
     planned_routes = [
@@ -2987,9 +2994,10 @@ class GWProductionReport(ProductionReport):
             if counts:
                 tail += " on bands " + " / ".join(str(int(v)) for v in counts)
             rows.append(("band tail", tail))
+        elif closed and (final or self._verbose()):
+            rows.append(("band tail", "closed by moments (sigma_band_tail)"))
         elif self._verbose():
-            rows.append(("band tail", "closed by moments (sigma_band_tail)" if closed else
-                         "off: Sigma_c is the band sum truncated at the Sigma window"))
+            rows.append(("band tail", "off: Sigma_c is the band sum truncated at the Sigma window"))
         log.debug("Sigma coverage", extra=record("sigma.coverage", **fields))
         if not rows:
             return

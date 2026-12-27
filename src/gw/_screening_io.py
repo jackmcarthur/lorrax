@@ -73,6 +73,12 @@ def release_screening_spills(W_by_role, *, keep_static: bool = False) -> None:
         for g_val in gamma_rows.values():
             q_store.release_non_resident(g_val)
         gamma_rows.clear()
+    band_tail = W_by_role.get("_band_tail")
+    if band_tail is not None:
+        if hasattr(band_tail, "release_all"):
+            band_tail.release_all()
+        elif hasattr(band_tail, "release_work"):
+            band_tail.release_work()
     W_by_role.pop("_folded_head_terms", None)
 
 

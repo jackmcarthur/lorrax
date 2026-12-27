@@ -11,7 +11,9 @@ import pytest
 
 from common import report_blocks as blocks
 from gw.gw_config import LorraxConfig
-from gw.production_report import GWProductionReport, method_rows, parameter_rows
+from gw.production_report import (
+    GWProductionReport, memory_budget_table_lines, method_rows, parameter_rows, stored_w0_row,
+)
 
 S, G = "gw_jax.screening", "gw_jax.sigma"
 RUNTIME = NS(process_index=0, facts={})
@@ -94,21 +96,28 @@ def test_the_tail_has_its_own_timing_rows(tmp_path, verbose):
 
 
 # ---------------------------------------------------------------------------
-# METHOD, PARAMETERS
+# METHOD, PARAMETERS, stored W(0)
 # ---------------------------------------------------------------------------
 
 def test_method_and_parameters_name_the_tail(tmp_path):
     def read(extra):
         config = _config(tmp_path, extra)
         rows = {r.name: (r.value, r.source) for r in parameter_rows(config, compact=True)}
-        return dict(method_rows(config))["screening"], rows
-    method, rows = read("")
-    assert "tail" not in method and "band tail" not in rows
+        return dict(method_rows(config)), rows, stored_w0_row(config)
+
+    method, rows, w0 = read("")
+    assert "tail" not in method["screening"] and "band tail" not in rows
+    assert w0 is None
     assert rows["band_extrapolation"] == ("on", "default")
-    method, rows = read("w_band_tail = true\n")
-    assert method == "RPA (tangential pole model + band tail)"
+
+    method, rows, w0 = read("w_band_tail = true\n")
+    assert method["screening"] == "RPA (tangential pole model + band tail)"
+    assert w0 is not None and "band tail" in w0 and "W0_lr omitted" in w0
+    assert method["stored W(0)"] == w0
     assert rows["band tail"] == ("W", "deck") and rows["band_extrapolation"] == ("on", "default")
-    _, rows = read("w_band_tail = true\nsigma_band_tail = true\n")
+
+    method, rows, w0 = read("w_band_tail = true\nsigma_band_tail = true\n")
+    assert "sigma_band_tail" in method["screening"]
     assert rows["band tail"] == ("W and Sigma_c", "deck")
     assert rows["band_extrapolation"] == ("off (sigma_band_tail)", "deck")
 
@@ -160,13 +169,15 @@ def test_the_rules_of_the_common_poles_are_labelled(tmp_path):
         quadrature_log.reset()
 
 
-@pytest.mark.parametrize("extra, said", [
-    ("use_band_extrapolation = false\n", "off: Sigma_c is the band sum truncated"),
-    ("w_band_tail = true\nsigma_band_tail = true\n", "closed by moments (sigma_band_tail)")])
-def test_the_coverage_record_does_not_call_a_closed_sum_truncated(tmp_path, extra, said):
+@pytest.mark.parametrize("extra, debug, said", [
+    ("use_band_extrapolation = false\n", True, "off: Sigma_c is the band sum truncated"),
+    ("w_band_tail = true\nsigma_band_tail = true\n", True, "closed by moments (sigma_band_tail)"),
+    ("w_band_tail = true\nsigma_band_tail = true\n", False, "closed by moments (sigma_band_tail)"),
+])
+def test_the_coverage_record_does_not_call_a_closed_sum_truncated(tmp_path, extra, debug, said):
     config = _config(tmp_path, extra)
     out = tmp_path / "gw.out"
-    report = GWProductionReport(str(out), runtime=RUNTIME, debug=True, stdout=lambda *_: None)
+    report = GWProductionReport(str(out), runtime=RUNTIME, debug=debug, stdout=lambda *_: None)
     report.sigma_coverage(
         config=config, band_slices=NS(b0=0, b1=0, b2=2, b3=4), final=True,
         enk_dft_ry=np.linspace(-0.2, 0.2, 4)[None],
@@ -179,7 +190,7 @@ def test_the_coverage_record_does_not_call_a_closed_sum_truncated(tmp_path, extr
 
 
 # ---------------------------------------------------------------------------
-# MEMORY PLAN
+# MEMORY PLAN & stage_inventory (HBM, Host RAM, Disk scratch for sets in 0, 1, 2)
 # ---------------------------------------------------------------------------
 
 def test_the_memory_plan_prices_the_tail():
@@ -187,18 +198,131 @@ def test_the_memory_plan_prices_the_tail():
     sizes = dict(nk=64, nq_irr=8, nb_sigma=16, nb_chi=77, n_mu=3057, nspinor=1, n_parent=8,
                  budget_bytes=31.47e9, ngkmax=1800, kgrid=(4, 4, 4), compute_mode="tangential")
 
-    def plan(sets, side=2, fft=(48, 48, 48)):
+    def plan(sets, side=2, fft=(48, 48, 48), **extra):
         return build_gw_memory_plan(**sizes, mesh_shape=(side, side), fft_grid=fft,
-                                    band_tail_sets=sets)
+                                    band_tail_sets=sets, **extra)
 
-    def peak(p):
-        return next(s.peak_bytes for s in p.stages if s.name == "Band tail of W")
-    names = [[s.name for s in plan(n).stages] for n in (0, 1)]
+    def tail_stage(p):
+        return next(s for s in p.stages if s.name.startswith("Band tail"))
+
+    names = [[s.name for s in plan(n).stages] for n in (0, 1, 2)]
     assert names[1] == names[0][:2] + ["Band tail of W"] + names[0][2:]
-    assert peak(plan(2)) > peak(plan(1))
-    assert any(line.strip().startswith("Band tail of W") for line in memory_plan_lines(plan(1)))
+    assert names[2] == names[0][:2] + ["Band tail (W + Sigma_c)"] + names[0][2:]
+
+    p0, p1, p2 = plan(0), plan(1), plan(2)
+    s1, s2 = tail_stage(p1), tail_stage(p2)
+    assert s1.scaling == "O(N_r)" and s2.scaling == "O(N_r)"
+    assert s2.peak_bytes > s1.peak_bytes
+    assert s1.host_peak_bytes is not None and s2.host_peak_bytes is not None
+    assert s2.host_peak_bytes > s1.host_peak_bytes
+    assert p2.host_peak_bytes >= p1.host_peak_bytes >= p0.host_peak_bytes
+    assert p2.host_peak_bytes >= s2.host_peak_bytes
+    assert any(line.strip().startswith("Band tail of W") for line in memory_plan_lines(p1))
+    assert any(line.strip().startswith("Band tail (W +") for line in memory_plan_lines(p2))
+
+    # Forward band_tail_sets through memory_budget_table_lines too.
+    lines_bt, _ = memory_budget_table_lines(**sizes, mesh_shape=(2, 2), fft_grid=(48, 48, 48),
+                                            band_tail_sets=2)
+    assert any("Band tail (W +" in line for line in lines_bt)
+
     # The dense part shrinks with the ranks; the orbital tables are whole on each of them.
     large = (240, 240, 240)
-    assert peak(plan(2, side=4)) < peak(plan(2))
-    assert peak(plan(2, 4, large)) - peak(plan(2, 4)) == pytest.approx(
-        peak(plan(2, 2, large)) - peak(plan(2, 2)))
+    mid = (160, 160, 160)
+    assert tail_stage(plan(2, side=4)).peak_bytes < tail_stage(plan(2, side=2)).peak_bytes
+    assert (tail_stage(plan(1, 4, large)).peak_bytes - tail_stage(plan(1, 4)).peak_bytes
+            == pytest.approx(tail_stage(plan(1, 2, large)).peak_bytes - tail_stage(plan(1, 2)).peak_bytes))
+    assert (tail_stage(plan(2, 4, large)).peak_bytes - tail_stage(plan(2, 4, mid)).peak_bytes
+            == pytest.approx(tail_stage(plan(2, 2, large)).peak_bytes - tail_stage(plan(2, 2, mid)).peak_bytes))
+
+    # Tight host budget triggers rank-local disk scratch accounting & QDiskSpill policy.
+    tight = plan(2, host_budget_bytes=1.0e9)
+    assert tight.scratch_disk_bytes is not None and tight.scratch_disk_bytes > 0.0
+    assert "QDiskSpill" in tight.host_policies
+    assert tight.host_peak_stage is not None
+
+
+def test_band_tail_plan_parity_with_runtime_and_concurrent_disk():
+    import math
+    from common.memory_plan import build_gw_memory_plan
+    from gw.stage_inventory import Deck, band_tail_plan
+
+    # 1. Complex128 _held_store (no real=0.5 halving even on kgrid=(1,1,1)) & 0.375 threshold.
+    d_gamma = Deck(
+        nk=1, n_parent=1, nq=1, ns=1, nb=64, nb_qp=16, ng=2000,
+        fft=(32, 32, 32), nmu=2000, kgrid=(1, 1, 1),
+        compute_mode="tangential", band_tail_sets=1,
+    )
+    qm = 16.0 * 1 * 2000 * 2000 / 4.0  # 16 MB
+    # n_held = 5 (complex128, NOT halved by real=0.5) => park_b = 5 * QM = 80 MB.
+    # Choose budget small enough that v_screen goes to host (QM >= 0.06 * avail_hbm).
+    park_plus_v = 6.0 * qm  # 96 MB
+    # Just below 0.375 * host_budget => stays in host; just above => spills to disk.
+    est_host = band_tail_plan(
+        d_gamma, 4, budget_bytes=200e6, resident_bytes=0.0,
+        host_budget_bytes=(park_plus_v / 0.375) * 1.05,
+    )
+    est_disk = band_tail_plan(
+        d_gamma, 4, budget_bytes=200e6, resident_bytes=0.0,
+        host_budget_bytes=(park_plus_v / 0.375) * 0.95,
+    )
+    assert est_host["v_screen_tier"] == "host"
+    assert est_host["park_to_disk"] is False
+    assert est_disk["park_to_disk"] is True
+    # Confirm old 0.50 threshold or real=0.5 halving would have missed est_disk:
+    assert park_plus_v < 0.50 * ((park_plus_v / 0.375) * 0.95)
+    assert est_disk["screening_disk_bytes"] == pytest.approx(5.0 * qm * 4.0)
+
+    # 2. acc (106 * 8 * prod(fft)) and device-resident low stores priced in s2_hbm.
+    fft_big = (64, 64, 64)
+    d_s2 = Deck(
+        nk=8, n_parent=4, nq=4, ns=1, nb=64, nb_qp=16, ng=2000,
+        fft=fft_big, nmu=1000, kgrid=(4, 4, 4),
+        compute_mode="tangential", band_tail_sets=2,
+    )
+    qm_s2 = 16.0 * 4 * 1000 * 1000 / 4.0  # 16 MB
+    est_dev_low = band_tail_plan(d_s2, 4, budget_bytes=32e9, resident_bytes=0.0)
+    est_host_low = band_tail_plan(d_s2, 4, budget_bytes=100e6, resident_bytes=0.0)
+    assert est_dev_low["low_dev_bytes"] == pytest.approx(4.0 * qm_s2)
+    assert est_host_low["low_dev_bytes"] == 0.0
+    assert est_dev_low["s2_hbm_bytes"] - est_host_low["s2_hbm_bytes"] == pytest.approx(4.0 * qm_s2)
+    # Verify acc contributes 106 * 8 * n_r to s2_hbm (alongside crystal_keep = 260 * 8 * n_r).
+    d_s2_2x = Deck(**{**d_s2.__dict__, "fft": (64, 64, 128)})
+    est_2x = band_tail_plan(d_s2_2x, 4, budget_bytes=100e6, resident_bytes=0.0)
+    delta_nr = float(math.prod((64, 64, 128)) - math.prod(fft_big))
+    assert est_2x["s2_hbm_bytes"] - est_host_low["s2_hbm_bytes"] == pytest.approx(
+        8.0 * delta_nr * (260.0 + 106.0)
+    )
+
+    # 3. Stage 2 store tiering starts cum_h = park_host (when park_host stays in RAM,
+    #    s2_host_bytes includes both park_host and the 3 residue stores).
+    est_s2_h = band_tail_plan(d_gamma, 4, budget_bytes=32e9, resident_bytes=0.0, host_budget_bytes=20.0 * qm)
+    assert est_s2_h["park_to_disk"] is False
+    assert est_s2_h["s2_host_bytes"] == pytest.approx(8.0 * qm)
+
+    # 4. Row-super-tile 512 MiB cap on moment_program r_s inside s1_factors.
+    d_large_g = Deck(
+        nk=1, n_parent=1, nq=1, ns=1, nb=64, nb_qp=16, ng=200000, ng_zeta=200000,
+        fft=(32, 32, 32), nmu=4000, kgrid=(4, 4, 4),
+        compute_mode="tangential", band_tail_sets=2,
+    )
+    est_cap1 = band_tail_plan(d_large_g, 4, budget_bytes=64e9, resident_bytes=0.0)
+    d_large_g2 = Deck(**{**d_large_g.__dict__, "ng_zeta": 400000})
+    est_cap2 = band_tail_plan(d_large_g2, 4, budget_bytes=64e9, resident_bytes=0.0)
+    # Untiled r_s would grow by 16*4000*200000*8/4 = 25.6 GB; capped at 512 MiB, only f_local grows
+    # by 3*16*4000*200000/4 = 9.6 GB.
+    expected_f_local_delta = 3.0 * 16.0 * 4000.0 * 200000.0 / 4.0
+    assert est_cap2["s1_hbm_bytes"] - est_cap1["s1_hbm_bytes"] == pytest.approx(expected_f_local_delta)
+
+    # 5. Concurrent park_disk + v_scr_disk alongside screening disk scratch in memory_plan.
+    common_kw = dict(
+        nk=16, nq_irr=16, nb_sigma=16, nb_chi=128, n_mu=8000, nspinor=1, n_parent=16,
+        budget_bytes=31.47e9, ngkmax=4000, fft_grid=(32, 32, 32), kgrid=(4, 4, 1),
+        mesh_shape=(2, 2), compute_mode="tangential", host_budget_bytes=1.0e9,
+    )
+    p_no_tail = build_gw_memory_plan(**common_kw, band_tail_sets=0)
+    p_tail = build_gw_memory_plan(**common_kw, band_tail_sets=1)
+    assert p_no_tail.scratch_disk_bytes is not None and p_no_tail.scratch_disk_bytes > 0.0
+    assert p_tail.scratch_disk_bytes is not None
+    # park_disk (5 * QM_tot) + v_scr_disk (1 * QM_tot) stay on disk during screening alongside chi0/C_q disk.
+    qm_tot = 16.0 * 16 * 8000 * 8000  # 16.384 GB total across 4 ranks
+    assert p_tail.scratch_disk_bytes >= p_no_tail.scratch_disk_bytes + 6.0 * qm_tot - 1.0

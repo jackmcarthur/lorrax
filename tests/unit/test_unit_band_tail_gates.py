@@ -1,4 +1,4 @@
-"""The band tail outside its numerics: deck refusals, identities, stamps and driver order.
+"""The band tail outside its numerics: deck refusals, identities, stamps, I/O, compiles and driver order.
 
 ``w_band_tail`` / ``sigma_band_tail`` belong to one route.  Every other route would ignore
 them without a word, so the deck is refused when it is parsed.  A stored artifact must tell
@@ -6,6 +6,8 @@ a run with the tail from one without it, and nothing may change for runs without
 """
 from __future__ import annotations
 
+import logging
+import os
 import re
 import sys
 import types
@@ -32,8 +34,28 @@ def _config(tmp_path, extra="", mode="tangential", bands="number_bands = 30\n"):
         str(deck), resolve_hardware=False, runtime_platform="cpu", print_fn=lambda *_: None)
 
 
+def _toml_config(tmp_path, gw_extra="", sys_extra=""):
+    deck = tmp_path / "lorrax.in"
+    deck.write_text(
+        "[system]\n"
+        'coulomb_truncation = "none"\n'
+        "kgrid = [4, 4, 4]\n"
+        'wfn_file = "WFN.h5"\n'
+        f"{sys_extra}\n"
+        "[gw]\n"
+        'calculation = "g0w0"\n'
+        'frequency_dependence = "tangential"\n'
+        "number_bands = 30\n"
+        "nval = 4\n"
+        "ncond = 4\n"
+        f"{gw_extra}\n"
+    )
+    return LorraxConfig.from_input_file(
+        str(deck), resolve_hardware=False, runtime_platform="cpu", print_fn=lambda *_: None)
+
+
 # ---------------------------------------------------------------------------
-# Refusals
+# Refusals & canonical TOML lorrax.in
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("keys, tail, gate, got", [
@@ -56,6 +78,8 @@ def _config(tmp_path, extra="", mode="tangential", bands="number_bands = 30\n"):
      "screened_coulomb_cutoff = 15"),
     ("use_bgw_vcoul = true\nbgw_vcoul_file = vcoul\n", W, "w_band_tail_coulomb",
      "use_bgw_vcoul = true"),
+    ("mc_average_placement = bgw\n", W, "w_band_tail_coulomb",
+     "mc_average_placement = bgw"),
     ("write_poles = true\n", W, "w_band_tail_export", "write_poles = true"),
     ("write_w = true\n", W, "w_band_tail_export", "write_w = true"),
     ("sigma_omega_grid_debug = true\n", BOTH, "sigma_band_tail_shell",
@@ -67,8 +91,8 @@ def test_a_deck_the_tail_does_not_serve_is_refused_when_parsed(tmp_path, keys, t
     with pytest.raises(ValueError) as refused:
         _config(tmp_path, keys + tail, mode)
     text = str(refused.value)
-    assert text.startswith(f"GATE {gate}: got {got};"), text
-    assert all(part in text for part in ("; want ", "; why: ", "; fix: ")), text
+    assert text.startswith(f"GATE {gate}: got: {got};"), text
+    assert all(part in text for part in ("; want: ", "; why: ", "; fix: ")), text
 
 
 def test_the_packed_photon_route_and_every_fault_of_a_deck_are_named(tmp_path):
@@ -78,7 +102,8 @@ def test_the_packed_photon_route_and_every_fault_of_a_deck_are_named(tmp_path):
         _config(tmp_path, packed + W, "cohsex")
     text = str(refused.value)
     assert text.count("GATE w_band_tail_scope") == 2
-    assert "got compute_mode = cohsex" in text and "got bispinor = true" in text
+    assert "got: compute_mode = cohsex" in text and "got: bispinor = true" in text
+    assert text.count("; want: ") == 2 and text.count("; why: ") == 2 and text.count("; fix: ") == 2
 
 
 @pytest.mark.parametrize("keys, gate", [
@@ -86,8 +111,40 @@ def test_the_packed_photon_route_and_every_fault_of_a_deck_are_named(tmp_path):
     (BOTH + "use_band_extrapolation = true\n", "sigma_band_tail_extrapolation"),
 ])
 def test_the_two_keys_and_the_extrapolation(tmp_path, keys, gate):
-    with pytest.raises(ValueError, match=f"GATE {gate}:"):
+    with pytest.raises(ValueError) as refused:
         _config(tmp_path, keys)
+    text = str(refused.value)
+    assert text.startswith(f"GATE {gate}: got: "), text
+    assert all(part in text for part in ("; want: ", "; why: ", "; fix: ")), text
+
+
+def test_canonical_toml_lorrax_in_supports_band_tail_keys(tmp_path):
+    cfg_w = _toml_config(tmp_path, "w_band_tail = true\n")
+    assert cfg_w.screening.w_band_tail is True
+    assert cfg_w.sigma.band_tail is False
+    assert cfg_w.sigma.band_extrapolation is True
+
+    cfg_both = _toml_config(tmp_path, "w_band_tail = true\nsigma_band_tail = true\n")
+    assert cfg_both.screening.w_band_tail is True
+    assert cfg_both.sigma.band_tail is True
+    assert cfg_both.sigma.band_extrapolation is False
+
+    # Explicit band_extrapolation = false is accepted with sigma_band_tail = true.
+    cfg_both_off = _toml_config(
+        tmp_path, "w_band_tail = true\nsigma_band_tail = true\nband_extrapolation = false\n"
+    )
+    assert cfg_both_off.sigma.band_tail is True and not cfg_both_off.sigma.band_extrapolation
+
+    # Explicit band_extrapolation = true + sigma_band_tail = true refuses with GATE sigma_band_tail_extrapolation.
+    with pytest.raises(ValueError) as refused:
+        _toml_config(tmp_path, "w_band_tail = true\nsigma_band_tail = true\nband_extrapolation = true\n")
+    text = str(refused.value)
+    assert "GATE sigma_band_tail_extrapolation:" in text
+    assert "band_extrapolation" in text
+
+    # Non-boolean value in TOML refuses cleanly.
+    with pytest.raises(ValueError, match="GATE toml_invalid_value"):
+        _toml_config(tmp_path, 'w_band_tail = "yes"\n')
 
 
 def test_decks_the_tail_serves(tmp_path):
@@ -111,12 +168,277 @@ def test_wfns_the_closure_is_not_derived_for_refuse(trs, nspin, refused):
         validate_band_tail(NS(nspin=nspin), NS(trs_allowed=trs))
 
 
+def test_sigma_band_tail_refuses_shifted_non_gq_closed_kgrid_on_reduced_wedge():
+    from gw.band_tail import validate_band_tail
+    # 90-deg rotation around z: (x, y, z) -> (-y, x, z)
+    rot_z = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], dtype=np.int64)
+    ident = np.eye(3, dtype=np.int64)
+    sym_mats_k = np.stack([ident, rot_z, -ident, -rot_z])
+    meta = NS(nspin=1, kgrid=(4, 4, 4))
+
+    def _sym(k0, *, reduced=True):
+        grid = np.stack(np.meshgrid(np.arange(4), np.arange(4), np.arange(4), indexing="ij"), -1).reshape(-1, 3)
+        kpts = (grid / 4.0) + np.asarray(k0, dtype=np.float64)[None, :]
+        return NS(
+            trs_allowed=True,
+            nk_tot=64,
+            q_irr_full_idx=np.arange(10 if reduced else 64, dtype=np.int64),
+            sym_idx_q=np.array([0, 1, 2, 3], dtype=np.int64),
+            sym_mats_k=sym_mats_k,
+            unfolded_kpts=kpts,
+        )
+
+    # Unshifted and symmetric half-shifted (1/8, 1/8, 1/8) grids pass.
+    validate_band_tail(meta, _sym([0.0, 0.0, 0.0]), sigma_band_tail=True)
+    validate_band_tail(meta, _sym([0.125, 0.125, 0.125]), sigma_band_tail=True)
+
+    # Asymmetric shift (0.125, 0.0, 0.0) fails rot_z closure on reduced q wedge.
+    with pytest.raises(ValueError, match="GATE sigma_band_tail_kgrid: got: "):
+        validate_band_tail(meta, _sym([0.125, 0.0, 0.0]), sigma_band_tail=True)
+
+    # Generic shift (0.1, 0.0, 0.0) fails TRS (-I) closure on reduced q wedge.
+    with pytest.raises(ValueError, match="GATE sigma_band_tail_kgrid: got: "):
+        validate_band_tail(meta, _sym([0.1, 0.0, 0.0]), sigma_band_tail=True)
+
+    # Whole-zone q (no reduction) does not trigger the reduced-wedge gate.
+    validate_band_tail(meta, _sym([0.1, 0.0, 0.0], reduced=False), sigma_band_tail=True)
+    # W-only band tail does not trigger the sigma_band_tail k-grid gate.
+    validate_band_tail(meta, _sym([0.1, 0.0, 0.0]), sigma_band_tail=False)
+
+
 def test_a_static_w_is_not_rebuilt_without_the_tail(tmp_path, monkeypatch):
     from gw import static_screening
     monkeypatch.setattr(static_screening, "LorraxConfig",
                         NS(from_input_file=lambda *_a, **_k: _config(tmp_path, W)))
     with pytest.raises(ValueError, match="GATE bse_static_w_band_tail"):
         static_screening.build_static_w_from_restart("isdf.h5", "gw.in", None)
+
+
+def test_downfold_w0_lr_band_tail_refusal_has_valid_fix(tmp_path, monkeypatch):
+    import jax
+    from jax.sharding import Mesh
+    from gw import downfold_run
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    deck = tmp_path / "gw.in"
+    deck.write_text("[cohsex]\nsys_dim = 3\nwfn_file = WFN.h5\nnumber_bands = 30\n"
+                    "nval = 4\nncond = 4\ncompute_mode = tangential\nw_band_tail = true\n")
+    monkeypatch.setattr(downfold_run, "resolve_restart_file", lambda p, **_k: str(p))
+    monkeypatch.setattr(
+        downfold_run, "read_downfold_geometry",
+        lambda *_a, **_k: dict(
+            n_rmu_logical=4, kgrid=(2, 2, 2), nb=30, nspinor=1,
+            parent_k_rows=np.arange(8, dtype=np.int64), nq_disk=8, v_q_storage="full",
+        ),
+    )
+    monkeypatch.setattr(downfold_run, "read_interaction_orbits", lambda *_a, **_k: None)
+    with pytest.raises(ValueError) as refused:
+        downfold_run.reconstruct_w0_lr_sidecar(
+            "parent.h5", str(deck), str(tmp_path / "lr.h5"), mesh_xy=mesh,
+        )
+    text = str(refused.value)
+    assert "GATE downfold_w0_lr_band_tail:" in text
+    assert "w_band_tail = false" in text
+    assert "coarse grid without srlr" in text
+
+
+def test_band_tail_negative_control_gates(tmp_path, monkeypatch):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from gw import band_tail
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+
+    # GATE w_band_tail_zeta: zeta_source=None refuses cleanly.
+    with pytest.raises(ValueError) as exc:
+        band_tail.build_band_tail(
+            wfns=None, wfn=None, meta=NS(mu_basis=NS(n_packed=2)), config=_config(tmp_path, W),
+            sym=NS(q_irr_full_idx=np.array([0])), V_q=np.eye(2)[None], zeta_source=None, mesh_xy=mesh,
+        )
+    assert "GATE w_band_tail_zeta:" in str(exc.value)
+    assert "write_zeta = true" in str(exc.value)
+
+    # GATE w_band_tail_wedge: q_irr_full_idx is None.
+    with pytest.raises(ValueError, match="GATE w_band_tail_wedge: got: sym.q_irr_full_idx is None"):
+        band_tail.build_band_tail(
+            wfns=None, wfn=None, meta=NS(mu_basis=NS(n_packed=2)), config=_config(tmp_path, W),
+            sym=NS(q_irr_full_idx=None), V_q=np.eye(2)[None], zeta_source="zeta.h5", mesh_xy=mesh,
+        )
+
+    # GATE w_band_tail_wedge: V row count disagrees with q_irr_full_idx.
+    with pytest.raises(ValueError, match="GATE w_band_tail_wedge: got: V on 2 q rows, screening on 1"):
+        band_tail.build_band_tail(
+            wfns=None, wfn=None, meta=NS(mu_basis=NS(n_packed=2)), config=_config(tmp_path, W),
+            sym=NS(q_irr_full_idx=np.array([0])), V_q=np.zeros((2, 2, 2)), zeta_source="zeta.h5",
+            mesh_xy=mesh,
+        )
+
+    # GATE w_band_tail_zeta_rows + collective-safe loader.__exit__ with exception forwarding.
+    exits: list = []
+
+    class _FakeLoader:
+        gvec_components = np.zeros((3, 3, 2), dtype=np.int32)
+        ngk_per_q = np.array([2, 2, 2], dtype=np.int32)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            exits.append((exc_type, str(exc_val) if exc_val is not None else None))
+            return False
+
+    monkeypatch.setattr("file_io.restart_bundle.open_zeta", lambda *_a, **_k: _FakeLoader())
+    monkeypatch.setattr("file_io.isdf_header.off_box_lattice", lambda *_a, **_k: (1, 1, 1))
+    fake_op = NS(values=np.zeros((2, 2, 2)))
+    fake_crystal = NS(sets=[None], atoms=None, grid=(2, 2, 2))
+    fake_meta = NS(mu_basis=NS(lattice=(1, 1, 1), n_canonical=2, n_packed=2), fft_grid=(2, 2, 2))
+    with pytest.raises(ValueError, match="GATE w_band_tail_zeta_rows: got: 3 zeta rows for 2 rows"):
+        band_tail.Potentials(
+            fake_crystal, fake_op, None, fake_meta, _config(tmp_path, W),
+            zeta_source="fake_zeta.h5", mesh_xy=mesh,
+        )
+    assert len(exits) == 1 and exits[0][0] is ValueError and "w_band_tail_zeta_rows" in exits[0][1]
+
+    # GATE w_band_tail_moments: NaN in algebra output refuses.
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    nan_arr = jax.device_put(jnp.full((1, 2, 2), jnp.nan, dtype=jnp.complex128), face)
+    with pytest.raises(ValueError, match="GATE w_band_tail_moments:"):
+        band_tail._refuse_unsound(mesh, nan_arr)
+
+    # GATE band_tail_order: add_band_tail_sigma without finish_band_tail refuses.
+    empty_tail = band_tail.BandTail(edge_ry=1.0, wedge=None)
+    with pytest.raises(ValueError, match="GATE band_tail_order:"):
+        band_tail.add_band_tail_sigma(
+            body=None, tail=empty_tail, wfns=None, meta=None, mesh_xy=mesh,
+            config=_config(tmp_path, W), options={}, efermi_ry=0.0,
+        )
+
+
+def test_w_band_tail_coulomb_nonpositive_v_refuses(tmp_path, monkeypatch):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from common.q_store import wrap_q_store
+    from gw import band_tail
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    bad_v = jax.device_put(jnp.asarray([[[-1.0, 0.0], [0.0, -1.0]]], dtype=jnp.complex128), face)
+    coulomb = wrap_q_store(bad_v, mesh_xy=mesh)
+    monkeypatch.setattr(
+        band_tail.algebra, "run_stage",
+        lambda *_a, **_k: dict(
+            h=jnp.full_like(bad_v, jnp.nan),
+            h_sub=jnp.full_like(bad_v, jnp.nan),
+            h_inv=jnp.full_like(bad_v, jnp.nan),
+        ),
+    )
+    fields = NS(mesh=mesh, fixed=lambda _iq: True, n_q=1)
+    tail = band_tail.BandTail(edge_ry=1.0, wedge=NS(is_whole_zone=lambda: True))
+    with pytest.raises(ValueError, match="GATE w_band_tail_coulomb:"):
+        band_tail._first_stage(
+            range(1), tail, fields, coulomb, stored=None, levels=None, meta=None, sym=None,
+            lap=band_tail.Laps({}), whole=False, left_out_all=[],
+        )
+
+
+def test_w_band_tail_left_out_warning_is_aggregated_across_groups(tmp_path, monkeypatch, caplog):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from symmetry_maps import QirrOperator
+    from gw import band_tail
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    v_arr = jax.device_put(jnp.broadcast_to(jnp.eye(2, dtype=jnp.complex128), (3, 2, 2)), face)
+    op = QirrOperator.whole_zone(v_arr)
+    cfg = _config(tmp_path, W)
+    meta = NS(
+        nspin=1, nspinor_wfnfile=1, kgrid=(3, 1, 1),
+        mu_basis=NS(n_packed=2, canonical_indices=np.zeros((2, 3), int)),
+        tangential_capacity=NS(live_stages=("ambient",)),
+    )
+    sym = NS(trs_allowed=True, q_irr_full_idx=np.arange(3, dtype=np.int64))
+    wfns = NS(slices=NS(nb_sigma=2))
+
+    class _FakeCrystal:
+        released = False
+        sets = [None]
+        atoms = None
+        grid = (2, 2, 2)
+
+        def release(self):
+            self.released = True
+
+    fake_crystal = _FakeCrystal()
+
+    class _FakePotentials:
+        n_q = 3
+        g = np.zeros((3, 3, 2), dtype=np.int32)
+
+        def __init__(self, *_a, **_k):
+            self.mesh = mesh
+
+        def close(self, *_a):
+            pass
+
+    monkeypatch.setattr(band_tail, "read_levels", lambda *_a, **_k: NS(
+        edge_ry=2.0, first_ry=1.5, n_stored=10, sets=[None], window=None, n_internal=10,
+    ))
+    monkeypatch.setattr(band_tail, "build_crystal", lambda *_a, **kw: (
+        kw["receipt"].update(orbital_remainder_ry=0.1) or fake_crystal
+    ))
+    monkeypatch.setattr(band_tail, "_stored_moments", lambda *_a, **_k: NS(release=lambda: None))
+    monkeypatch.setattr(band_tail, "Potentials", _FakePotentials)
+    monkeypatch.setattr(band_tail.algebra, "group_width", lambda *_a, **_k: 1)
+
+    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all):
+        tail.receipt["weakest"] = 1.0
+        left_out_all.extend(int(iq) for iq in rows)
+        tail._v_screen_store.put_device(rows.start, v_arr[rows.start:rows.stop], delete=False)
+        return band_tail._Group(rows)
+
+    monkeypatch.setattr(band_tail, "_first_stage", _fake_first)
+
+    with caplog.at_level(logging.WARNING, logger="lorrax.gw.band_tail"):
+        tail = band_tail.build_band_tail(
+            wfns, None, meta, cfg, sym=sym, V_q=op, zeta_source="zeta.h5", mesh_xy=mesh,
+        )
+    # Aggregated into ONE warning naming all 3 q rows, not 3 separate warnings!
+    left_out_recs = [
+        r for r in caplog.records
+        if isinstance(getattr(r, "lorrax", None), dict) and r.lorrax.get("id") == "w_band_tail_left_out"
+    ]
+    assert len(left_out_recs) == 1
+    assert left_out_recs[0].lorrax["found"] == ("q rows", "0, 1, 2")
+    # Also verify crystal.release() ran (sigma_band_tail=False), live_stages was NOT clobbered,
+    # and BandTail.wedge stripped bare V_q (values is None, n_wedge == 3).
+    assert fake_crystal.released is True
+    assert meta.tangential_capacity.live_stages == ("ambient",)
+    assert tail.wedge.values is None
+    assert tail.wedge.n_wedge == 3
+    tail.release_all()
+
+    # Regression: a real unbound CapacityLedger raises ValueError when
+    # .live_stages is read before binding; build_band_tail must bind it to () cleanly.
+    from gw.tangential_recipe import CapacityLedger
+    real_ledger = CapacityLedger(
+        NS(nk_tot=3, nspinor=1, n_rmu=2), mesh_xy=mesh, device_budget_bytes=4 << 30,
+    )
+    with pytest.raises(ValueError, match="GATE tangential_capacity_lifetimes"):
+        _ = real_ledger.live_stages
+    meta_real = NS(
+        nspin=1, nspinor_wfnfile=1, kgrid=(3, 1, 1),
+        mu_basis=NS(n_packed=2, canonical_indices=np.zeros((2, 3), int)),
+        tangential_capacity=real_ledger,
+    )
+    tail2 = band_tail.build_band_tail(
+        wfns, None, meta_real, cfg, sym=sym, V_q=op, zeta_source="zeta.h5", mesh_xy=mesh,
+    )
+    assert real_ledger.live_stages == ()
+    tail2.release_all()
 
 
 def _documented_gates():
@@ -137,10 +459,15 @@ def _documented_gates():
 def test_every_gate_of_the_feature_is_documented():
     used = set()
     for path in (REPO / "src").rglob("*.py"):
-        used.update(re.findall(r"GATE (\w*band_tail_\w+)", path.read_text(encoding="utf-8")))
+        used.update(re.findall(r"GATE (\w*band_tail\w*)(?![\w*])", path.read_text(encoding="utf-8")))
     source = (REPO / "src" / "gw" / "gw_config.py").read_text(encoding="utf-8")
     used.update(re.findall(r'"((?:w|sigma)_band_tail_[a-z]+)", f?"', source))
-    assert {"w_band_tail_scope", "w_band_tail_export", "sigma_band_tail_shell"} <= used
+    assert {
+        "w_band_tail_scope", "w_band_tail_export", "sigma_band_tail_shell",
+        "bse_static_w_band_tail", "downfold_w0_lr_band_tail",
+        "w0_band_tail_torn", "srlr_w_band_tail", "sigma_band_tail_kgrid",
+        "band_tail_order",
+    } <= used
     assert used <= _documented_gates(), sorted(used - _documented_gates())
 
 
@@ -201,14 +528,22 @@ def test_identities_change_with_the_keys_and_only_then(tmp_path, monkeypatch):
         "compute_mode", "screening_diagrams", "w_series", "n_poles", "eta_ev", "recipe_hash",
         "w0_lr_n_z"}
 
+    assert BAND_TAIL_SCHEME == 3
+    # Sigma sweep checkpoint binds BOTH w_band_tail, sigma_band_tail, and number_bands_sigma.
     keys = dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=True, sigma_band_tail=True)
-    for kind in ("sweep", "artifact"):
-        assert {k: ids["both"][kind][k] for k in keys} == keys
-        assert ids["w"][kind]["sigma_band_tail"] is False
-        assert [ids[n][kind]["number_bands_sigma"] for n in ("both", "count")] == [30, 24]
-    # W does not depend on the number of bands in the sum over G: a restart may change it.
-    assert {k: ids["both"]["model"][k] for k in keys} == keys
-    assert ids["both"]["model"] == ids["count"]["model"] != ids["w"]["model"]
+    assert {k: ids["both"]["sweep"][k] for k in keys} == keys
+    assert ids["w"]["sweep"]["sigma_band_tail"] is False
+    assert [ids[n]["sweep"]["number_bands_sigma"] for n in ("both", "count")] == [30, 24]
+
+    # W model and screening artifact section depend ONLY on w_band_tail (sigma_sum=False),
+    # so toggling sigma_band_tail or changing number_bands_sigma reuses tangential_w.h5 cleanly!
+    w_only_keys = dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=True)
+    for kind in ("model", "artifact"):
+        assert "sigma_band_tail" not in ids["w"][kind]
+        assert "sigma_band_tail" not in ids["both"][kind]
+        assert "number_bands_sigma" not in ids["both"][kind]
+        assert {k: ids["w"][kind][k] for k in w_only_keys} == w_only_keys
+        assert ids["w"][kind] == ids["both"][kind] == ids["count"][kind]
 
     monkeypatch.setattr(gw_config, "BAND_TAIL_SCHEME", BAND_TAIL_SCHEME + 1)
     bumped = identities()
@@ -219,11 +554,12 @@ def test_identities_change_with_the_keys_and_only_then(tmp_path, monkeypatch):
 
 def test_a_config_without_the_fields_has_no_tail():
     assert band_tail_identity(None) == {} and band_tail_identity(NS()) == {}
+    assert band_tail_identity(None, sigma_sum=False) == {}
     assert band_tail_stamp(NS(screening=NS(), sigma=NS())) is None
 
 
 # ---------------------------------------------------------------------------
-# Stamps
+# Stamps, stale W0_lr deletion & W0_qmunu / W0_lr provenance checks
 # ---------------------------------------------------------------------------
 
 def test_text_headers_name_the_tail(tmp_path):
@@ -263,6 +599,23 @@ def test_the_driver_declares_the_stamp(tmp_path, monkeypatch):
         provenance.set_run_provenance()
 
 
+def test_gw_jax_warns_when_w_band_tail_restart_lacks_write_zeta(tmp_path, caplog):
+    from gw import gw_jax
+    gw_jax._load_deps()
+    cfg_warn = _config(tmp_path, W + "write_restart_tensors = true\nwrite_zeta_file = false\n")
+    with caplog.at_level(logging.WARNING, logger="lorrax.gw.gw_jax"):
+        gw_jax._report_head_and_photon_policy(cfg_warn, None)
+    ids = [r.lorrax.get("id") for r in caplog.records if isinstance(getattr(r, "lorrax", None), dict)]
+    assert "w_band_tail_restart_zeta" in ids
+
+    caplog.clear()
+    cfg_ok = _config(tmp_path, W + "write_restart_tensors = true\nwrite_zeta_file = true\n")
+    with caplog.at_level(logging.WARNING, logger="lorrax.gw.gw_jax"):
+        gw_jax._report_head_and_photon_policy(cfg_ok, None)
+    ids_ok = [r.lorrax.get("id") for r in caplog.records if isinstance(getattr(r, "lorrax", None), dict)]
+    assert "w_band_tail_restart_zeta" not in ids_ok
+
+
 def test_the_stored_static_w_says_whether_the_tail_is_in_it(tmp_path):
     import h5py
     from gw.gw_output import _stamp_screening_diagrams
@@ -278,6 +631,373 @@ def test_the_stored_static_w_says_whether_the_tail_is_in_it(tmp_path):
             assert "w_band_tail" not in f["whead"].attrs           # the head sums stored bands
 
 
+@pytest.mark.parametrize("w0_already_written", [False, True])
+def test_persist_w0_deletes_stale_w0_lr_when_w_band_tail_is_active(
+    tmp_path, monkeypatch, w0_already_written,
+):
+    import h5py
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from file_io.commit_state import set_commit_state
+    from file_io.tagged_arrays import LR_CHANNELS_GROUP
+    from gw import gw_output
+    from gw.gw_output import persist_w0_and_head
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    path = str(tmp_path / "interactions.h5")
+    with h5py.File(path, "w") as f:
+        ds = f.create_dataset("W0_qmunu", data=np.zeros((1, 2, 2), dtype=np.complex128))
+        ds.attrs["W0_ready"] = True
+        ds.attrs["screening_diagrams"] = "w_rpa"
+        ds.attrs["w_band_tail"] = "off"
+        grp = f.create_group(LR_CHANNELS_GROUP)
+        grp.create_dataset("Ft", data=np.zeros((1, 1, 2), dtype=np.complex128))
+        grp.attrs["screening_diagrams"] = "w_rpa"
+        grp.attrs["w_band_tail"] = "off"
+        set_commit_state(f, True)
+
+    if not w0_already_written:
+        # Exercise the real need_slab_io=True pre-SlabIO stale W0_lr deletion hermetically
+        # (without requiring compiled liblorrax_ffi_host.so on CPU-only test runners).
+        import file_io.slab_io as slab_io_mod
+        seen_lr_present_at_slabio_open: list[bool] = []
+
+        class _FakeSlabIO:
+            def __init__(self, filename, mode="a", mesh=None):
+                self._filename = filename
+                self._attrs: list[tuple[str, dict]] = []
+                self._datasets: list[tuple[str, object]] = []
+                with h5py.File(filename, "r") as f:
+                    seen_lr_present_at_slabio_open.append(LR_CHANNELS_GROUP in f)
+
+            def stamp_dataset_attrs(self, name, attrs):
+                self._attrs.append((name, dict(attrs)))
+
+            def write_attr(self, name, data):
+                self._datasets.append((name, data))
+
+            def close(self):
+                with h5py.File(self._filename, "a") as f:
+                    for name, data in self._datasets:
+                        if name in f:
+                            del f[name]
+                        f.create_dataset(name, data=np.asarray(data))
+                    for name, attrs in self._attrs:
+                        if name in f:
+                            for k, v in attrs.items():
+                                f[name].attrs[k] = v
+                    set_commit_state(f, True)
+
+        monkeypatch.setattr(slab_io_mod, "SlabIO", _FakeSlabIO)
+        monkeypatch.setattr(gw_output, "_stream_write_w0_slab", lambda *a, **k: None)
+
+    cfg = _config(tmp_path, W + "write_restart_tensors = true\n")
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    w0 = jax.device_put(jnp.zeros((1, 2, 2), dtype=jnp.complex128), face)
+    meta = NS(n_rmu=2, mu_basis=None)
+    head_static = NS(
+        omega=0.0j, vc0=1.0 + 0j, wcoul0=0.5 + 0j, head_correction="full",
+        response_kind="rpa", source="s_tensor", S_cart=None,
+    )
+    persist_w0_and_head(
+        w0, tensors_filename=path, head_resolver=None,
+        static_head_only=True, static_head_sample=head_static,
+        meta=meta, mesh_xy=mesh, config=cfg, sym=None,
+        w0_already_written=w0_already_written,
+    )
+    if not w0_already_written:
+        assert seen_lr_present_at_slabio_open == [False], "stale W0_lr must be deleted before SlabIO opens"
+    with h5py.File(path, "r") as f:
+        assert LR_CHANNELS_GROUP not in f, "stale W0_lr must be deleted when w_band_tail is active"
+        assert f["W0_qmunu"].attrs["w_band_tail"] == f"scheme {BAND_TAIL_SCHEME}"
+
+
+def test_w0_band_tail_torn_provenance_and_bse_densify_refusals(tmp_path, monkeypatch):
+    import h5py
+    import jax
+    from jax.sharding import Mesh
+    from file_io.commit_state import set_commit_state
+    from file_io.restart_bundle import (
+        describe_w0_provenance, read_w0_provenance, require_w0_series,
+    )
+    from file_io.tagged_arrays import LR_CHANNELS_GROUP
+    from bse import bse_densify
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+
+    # 1. Torn file: W0_qmunu has w_band_tail = "scheme 3", W0_lr has "off".
+    torn = str(tmp_path / "torn.h5")
+    with h5py.File(torn, "w") as f:
+        ds = f.create_dataset("W0_qmunu", data=np.zeros((1, 2, 2), dtype=np.complex128))
+        ds.attrs["screening_diagrams"] = "w_rpa"
+        ds.attrs["w_band_tail"] = f"scheme {BAND_TAIL_SCHEME}"
+        wh = f.create_dataset("whead", data=np.zeros(1, dtype=np.complex128))
+        wh.attrs["screening_diagrams"] = "w_rpa"
+        grp = f.create_group(LR_CHANNELS_GROUP)
+        grp.create_dataset("Ft", data=np.zeros((1, 1, 2), dtype=np.complex128))
+        grp.create_dataset("P", data=np.zeros((1, 1, 1), dtype=np.complex128))
+        grp.create_dataset("gvec", data=np.zeros((1, 1, 3), dtype=np.int32))
+        grp.create_dataset("v", data=np.ones((1, 1), dtype=np.float64))
+        grp.create_dataset("q_frac", data=np.zeros((1, 3), dtype=np.float64))
+        grp.attrs["n_z"] = 1
+        grp.attrs["sys_dim"] = 3
+        grp.attrs["head_kernel"] = "none"
+        grp.attrs["screening_diagrams"] = "w_rpa"
+        grp.attrs["w_band_tail"] = "off"
+        set_commit_state(f, True)
+
+    prov = read_w0_provenance(torn)
+    assert prov["w_band_tail"] == f"scheme {BAND_TAIL_SCHEME}"
+    assert prov["w0_lr_band_tail"] == "off"
+    assert f"w_band_tail (scheme {BAND_TAIL_SCHEME})" in describe_w0_provenance(prov, consumer="test")
+
+    with pytest.raises(ValueError, match="GATE w0_band_tail_torn:"):
+        require_w0_series(torn, want="w_rpa", consumer="test")
+
+    # Fails fast via read_lr_channels before touching SlabIO.
+    with pytest.raises(ValueError, match="GATE w0_band_tail_torn:"):
+        bse_densify._srlr_terms(
+            torn, wfn=None, sym=None, meta=NS(sys_dim=3), params={}, input_file=None,
+            coarse_grid=(1, 1, 1), fine_grid=(2, 2, 2), centroid_frac=np.zeros((2, 3)),
+            n_rmu=2, n_rmu_pad=2, mesh_xy=mesh,
+        )
+
+    # Also verify bse_densify._srlr_terms's own defensive check if read_lr_channels returns torn metadata.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "file_io.restart_bundle.read_lr_channels",
+            lambda *_a, **_k: {"w0_band_tail": f"scheme {BAND_TAIL_SCHEME}", "w_band_tail": "off"},
+        )
+        with pytest.raises(ValueError, match="GATE w0_band_tail_torn:"):
+            bse_densify._srlr_terms(
+                torn, wfn=None, sym=None, meta=NS(sys_dim=3), params={}, input_file=None,
+                coarse_grid=(1, 1, 1), fine_grid=(2, 2, 2), centroid_frac=np.zeros((2, 3)),
+                n_rmu=2, n_rmu_pad=2, mesh_xy=mesh,
+            )
+
+    # 2. Untorn w_band_tail bundle without W0_lr: require_w0_series passes, srlr refuses with GATE srlr_w_band_tail.
+    tail_only = str(tmp_path / "tail_only.h5")
+    with h5py.File(tail_only, "w") as f:
+        ds = f.create_dataset("W0_qmunu", data=np.zeros((1, 2, 2), dtype=np.complex128))
+        ds.attrs["screening_diagrams"] = "w_rpa"
+        ds.attrs["w_band_tail"] = f"scheme {BAND_TAIL_SCHEME}"
+        wh = f.create_dataset("whead", data=np.zeros(1, dtype=np.complex128))
+        wh.attrs["screening_diagrams"] = "w_rpa"
+        set_commit_state(f, True)
+
+    ok_prov = require_w0_series(tail_only, want="w_rpa", consumer="test", print_fn=lambda *_: None)
+    assert ok_prov["w_band_tail"] == f"scheme {BAND_TAIL_SCHEME}"
+
+    with pytest.raises(ValueError, match="GATE srlr_w_band_tail:"):
+        bse_densify._srlr_terms(
+            tail_only, wfn=None, sym=None, meta=NS(sys_dim=3), params={}, input_file=None,
+            coarse_grid=(1, 1, 1), fine_grid=(2, 2, 2), centroid_frac=np.zeros((2, 3)),
+            n_rmu=2, n_rmu_pad=2, mesh_xy=mesh,
+        )
+
+
+def test_cohsex_sigma_occupied_weights_refuses_oversized_diag():
+    from gw.cohsex_sigma import _occ_diag_host_pad
+    with pytest.raises(ValueError, match="exceeds"):
+        _occ_diag_host_pad(np.ones((2, 5), dtype=np.float64), nb_sigma=2, nb_full=4)
+    out = _occ_diag_host_pad(np.ones((2, 3), dtype=np.float64), nb_sigma=2, nb_full=4)
+    assert out.shape == (2, 4) and np.all(out[:, 3] == 0.0)
+
+
+# ---------------------------------------------------------------------------
+# Tangential store digest cache hygiene
+# ---------------------------------------------------------------------------
+
+def test_tangential_store_digest_cache_invalidation_cap_and_rank0(tmp_path, monkeypatch):
+    from file_io import tangential_store as ts
+
+    ts._FINALIZED_DIGESTS.clear()
+    try:
+        # 1. Rank > 0 never populates _FINALIZED_DIGESTS.
+        p0 = tmp_path / "m0.h5"
+        p0.write_bytes(b"hello")
+        monkeypatch.setattr(ts, "process_rank", lambda: 1)
+        ts._record_finalized_digest(p0, "abc")
+        assert len(ts._FINALIZED_DIGESTS) == 0
+
+        # 2. Rank 0 records generation including st_ctime_ns and invalidates on overwrite / chmod.
+        monkeypatch.setattr(ts, "process_rank", lambda: 0)
+        ts._record_finalized_digest(p0, "abc")
+        assert len(ts._FINALIZED_DIGESTS) == 1
+        gen_before = ts._file_generation(p0)
+        assert len(gen_before) == 5  # (path, st_ino, st_size, st_mtime_ns, st_ctime_ns)
+        assert ts._finalized_digest_current(p0, "abc") is True
+
+        # Same-size overwrite with preserved mtime still bumps st_ctime_ns on next clock tick.
+        import time
+        st = p0.stat()
+        time.sleep(0.02)
+        p0.write_bytes(b"world")
+        os.utime(p0, ns=(st.st_atime_ns, st.st_mtime_ns))
+        assert ts._file_generation(p0) != gen_before
+        assert ts._finalized_digest_current(p0, "abc") is False
+
+        # 3. Cache caps strictly at _FINALIZED_DIGESTS_MAX (64) entries.
+        ts._FINALIZED_DIGESTS.clear()
+        for i in range(ts._FINALIZED_DIGESTS_MAX + 12):
+            fp = tmp_path / f"cap_{i}.h5"
+            fp.write_bytes(b"x")
+            ts._record_finalized_digest(fp, f"d{i}")
+        assert len(ts._FINALIZED_DIGESTS) == ts._FINALIZED_DIGESTS_MAX
+    finally:
+        ts._FINALIZED_DIGESTS.clear()
+
+
+# ---------------------------------------------------------------------------
+# _bank_moments single-compile-count across equal-width q_ids batches
+# ---------------------------------------------------------------------------
+
+def test_charge_moment_kernel_compiles_once_across_equal_width_q_batches(monkeypatch):
+    import jax
+    from jax.sharding import Mesh
+    from ffi import fft as F
+    from gw import response_bank as owner
+    from gw._bank_moments import (
+        CLOSURE_MOMENT_TERMS, _charge_moment_kernel, exact_bare_moments, stored_band_moments,
+    )
+    from gw.subtile_stream import _STREAM_KERNELS
+    from lxkit import memory as _lx_mem
+    import tests.unit.test_unit_response_and_minimax as fixture
+
+    # Pin steady host/device room so prior in-process tests' CPU RSS does not flip
+    # axis/face layout mid-batch while testing _charge_moment_kernel compile reuse.
+    monkeypatch.setattr(_lx_mem, "room", lambda *a, **kw: 4 << 30)
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    wfns, meta, _, _ = fixture.system(mesh, fractional=False)
+    nk = int(meta.nk_tot)
+
+    before_keys = set(_STREAM_KERNELS)
+    try:
+        with F.xla_reference():
+            k0, _, _ = _charge_moment_kernel(
+                wfns, meta, mesh_xy=mesh, q_ids=(0, 1), ordered=False,
+                band_ranges=((0, 2), (0, int(wfns.slices.nb_full))), stream_pass=False,
+                even_terms=CLOSURE_MOMENT_TERMS,
+            )
+            k1, _, _ = _charge_moment_kernel(
+                wfns, meta, mesh_xy=mesh, q_ids=(2, 3), ordered=False,
+                band_ranges=((0, 2), (0, int(wfns.slices.nb_full))), stream_pass=False,
+                even_terms=CLOSURE_MOMENT_TERMS,
+            )
+            k2, _, _ = _charge_moment_kernel(
+                wfns, meta, mesh_xy=mesh, q_ids=(4, 5), ordered=False,
+                band_ranges=((0, 2), (0, int(wfns.slices.nb_full))), stream_pass=False,
+                even_terms=CLOSURE_MOMENT_TERMS,
+            )
+            assert k0 is k1 is k2, "equal-width q_ids batches must reuse ONE compiled kernel"
+            assert len(set(_STREAM_KERNELS) - before_keys) == 1
+
+            compile_hits = []
+
+            def _exec(fn, args, *_a, **_k):
+                exe = owner._compiled(fn, args)
+                compile_hits.append(exe)
+                return exe(*args)
+
+            # 1. stored_band_moments: 4 batches of width 2 compile ONCE and match full-zone bit-exact.
+            full = np.asarray(stored_band_moments(
+                wfns, meta, mesh_xy=mesh, q_ids=tuple(range(nk)), execute=_exec,
+            ))
+            compile_hits.clear()
+            parts = [
+                np.asarray(stored_band_moments(
+                    wfns, meta, mesh_xy=mesh, q_ids=(q0, q0 + 1), execute=_exec,
+                ))
+                for q0 in range(0, nk, 2)
+            ]
+            assert len({id(e) for e in compile_hits}) == 1, "expected 1 compiled executable across all width-2 batches"
+            np.testing.assert_allclose(np.concatenate(parts, axis=1), full, rtol=1e-12, atol=1e-12)
+
+            # 2. exact_bare_moments (ordered=True): batches compile ONCE and match full-zone bit-exact.
+            full_ord = exact_bare_moments(
+                wfns, meta, mesh_xy=mesh, q_ids=tuple(range(nk)), execute=_exec, ordered=True,
+            )[:-1]
+            compile_hits.clear()
+            ord_parts = [
+                exact_bare_moments(
+                    wfns, meta, mesh_xy=mesh, q_ids=(q0, q0 + 1), execute=_exec, ordered=True,
+                )[:-1]
+                for q0 in range(0, nk, 2)
+            ]
+            assert len({id(e) for e in compile_hits}) == 1, "expected 1 compiled executable across ordered width-2 batches"
+            for o in range(4):
+                stitched = np.concatenate([np.asarray(p[o]) for p in ord_parts], axis=0)
+                np.testing.assert_allclose(stitched, np.asarray(full_ord[o]), rtol=1e-12, atol=1e-12)
+    finally:
+        for k in list(_STREAM_KERNELS):
+            if k not in before_keys:
+                _STREAM_KERNELS.pop(k, None)
+
+
+# ---------------------------------------------------------------------------
+# BandTail.release_all() & release_screening_spills unwind + small helper guards
+# ---------------------------------------------------------------------------
+
+def test_band_tail_release_all_and_release_screening_spills_unwind(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from common import collectives
+    from common.q_store import allocate_q_store
+    from gw.band_tail import BandTail, _Group
+    from gw._screening_io import release_screening_spills
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    holds: list = []
+    monkeypatch.setattr("gw.band_tail.record_host_hold", lambda name, b: holds.append((name, float(b))))
+
+    v_store = allocate_q_store((1, 2, 2), np.complex128, face, tier="host", tag="test_v")
+    v_store.put_device(0, jax.device_put(jnp.eye(2, dtype=jnp.complex128)[None], face), delete=True)
+    res_store = allocate_q_store((1, 2, 2), np.complex128, face, tier="host", tag="test_res")
+    res_store.put_device(0, jax.device_put(jnp.eye(2, dtype=jnp.complex128)[None], face), delete=True)
+    held_spill = collectives.spill_to_host(jax.device_put(jnp.eye(2, dtype=jnp.complex128)[None], face))
+    field_spill = collectives.spill_to_host(jax.device_put(jnp.zeros((1, 2, 2), dtype=jnp.complex128), face))
+    events: list = []
+
+    tail = BandTail(
+        edge_ry=1.0,
+        wedge=NS(),
+        v_screen=NS(values=v_store.raw),
+        groups=[_Group(range(1), held={"h_sub": held_spill}, fields=[(field_spill, False)])],
+        residues=[res_store],
+        crystal=NS(release=lambda: events.append("crystal.release")),
+        potentials=NS(close=lambda: events.append("potentials.close")),
+        _v_screen_store=v_store,
+    )
+    release_screening_spills({"_band_tail": tail})
+    assert tail.v_screen is None and tail._v_screen_store is None
+    assert tail.groups == [] and tail.residues == []
+    assert tail.crystal is None and tail.potentials is None
+    assert v_store.is_deleted() and res_store.is_deleted()
+    assert held_spill.is_deleted() and field_spill.is_deleted()
+    assert events == ["potentials.close", "crystal.release"]
+    assert holds and holds[-1] == ("band tail", 0.0)
+    # Idempotent second call must not raise.
+    tail.release_all()
+
+
+def test_host_spill_sharding_guard_without_is_equivalent_to():
+    from common.host_spill import QHostSpill, _validate_q_host_write
+
+    class _MinimalSharding:
+        pass
+
+    s1, s2 = _MinimalSharding(), _MinimalSharding()
+    spill = QHostSpill(shape=(2, 2, 2), dtype=np.dtype(np.complex128), sharding=s1, q_shards=[None, None])
+    arr_ok = NS(shape=(1, 2, 2), dtype=np.complex128, sharding=s1, ndim=3)
+    assert _validate_q_host_write(spill, 0, arr_ok) == (0, 1)
+    arr_bad = NS(shape=(1, 2, 2), dtype=np.complex128, sharding=s2, ndim=3)
+    with pytest.raises(ValueError, match="write_q_host_slice sharding"):
+        _validate_q_host_write(spill, 0, arr_bad)
+
+
 # ---------------------------------------------------------------------------
 # Driver order: the second stage runs only when Sigma_c is swept
 # ---------------------------------------------------------------------------
@@ -290,6 +1010,9 @@ class _Tail:
 
     def release_work(self):
         self.calls.append("released")
+
+    def release_all(self):
+        self.calls.append("released_all")
 
 
 def _fake_band_tail(monkeypatch, calls):
@@ -318,6 +1041,256 @@ def test_screening_leaves_the_second_stage_to_sigma(monkeypatch):
     assert calls == ["validated", "built", "zeta closed", "screened V~"]
     roles["_band_tail_finish"]()
     assert calls[4:] == ["finished model"]
+
+
+def test_screen_with_band_tail_releases_tail_when_screen_raises(monkeypatch):
+    from gw import gw_jax
+
+    calls: list = []
+    _fake_band_tail(monkeypatch, calls)
+    isdf = NS(hl_zeta_source=NS(close=lambda: calls.append("zeta closed")))
+
+    def _boom(V_q_scr):
+        calls.append(f"screened {V_q_scr}")
+        raise RuntimeError("screening failed")
+
+    with pytest.raises(RuntimeError, match="screening failed"):
+        gw_jax._screen_with_band_tail(
+            _boom, "V", isdf, config=None, meta=None, sym=None,
+            wfn=None, wfns=None, mesh_xy=None, occupation_state=None,
+        )
+    assert calls == ["validated", "built", "zeta closed", "screened V~", "released_all"]
+
+    # Also unwinds if closing hl_zeta_source raises a non-OSError before screen() is reached.
+    calls.clear()
+
+    def _bad_close():
+        calls.append("zeta close boom")
+        raise RuntimeError("close failed")
+
+    isdf_bad = NS(hl_zeta_source=NS(close=_bad_close))
+    with pytest.raises(RuntimeError, match="close failed"):
+        gw_jax._screen_with_band_tail(
+            lambda V_q_scr: {"tangential": "model"}, "V", isdf_bad, config=None, meta=None,
+            sym=None, wfn=None, wfns=None, mesh_xy=None, occupation_state=None,
+        )
+    assert calls == ["validated", "built", "zeta close boom", "released_all"]
+
+    # Also unwinds if screen() omits the 'tangential' role before _band_tail is attached.
+    calls.clear()
+    isdf_ok = NS(hl_zeta_source=NS(close=lambda: calls.append("zeta closed")))
+    with pytest.raises(KeyError, match="tangential"):
+        gw_jax._screen_with_band_tail(
+            lambda V_q_scr: calls.append(f"screened {V_q_scr}") or {}, "V", isdf_ok,
+            config=None, meta=None, sym=None, wfn=None, wfns=None, mesh_xy=None,
+            occupation_state=None,
+        )
+    assert calls == ["validated", "built", "zeta closed", "screened V~", "released_all"]
+
+
+def test_resident_object_bytes_cycles_aliasing_and_vsource():
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from common.q_store import allocate_q_store
+    from gw.band_tail import _remaining_hbm, _resident_object_bytes
+    from gw.v_source import VSource
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    arr = jax.device_put(jnp.zeros((2, 4, 4), dtype=jnp.complex128), face)
+    expected = float(arr.nbytes)
+
+    # 1. Cyclic containers (list, dict, attr-graph) terminate cleanly without RecursionError.
+    cyc_list: list = [arr]
+    cyc_list.append(cyc_list)
+    assert _resident_object_bytes(cyc_list, mesh) == pytest.approx(expected)
+
+    cyc_dict: dict = {"a": arr, "b": arr}
+    cyc_dict["self"] = cyc_dict
+    assert _resident_object_bytes(cyc_dict, mesh) == pytest.approx(expected)
+
+    node_a = NS(values=arr)
+    node_b = NS(pair=node_a, matrices=arr)
+    node_a.pair = node_b
+    assert _resident_object_bytes(node_a, mesh) == pytest.approx(expected)
+
+    # 2. Aliased arrays across multiple residents are counted once in _remaining_hbm.
+    v_dev = VSource.of(arr, mesh_xy=mesh)
+    assert _resident_object_bytes(v_dev, mesh) == pytest.approx(expected)
+    assert _resident_object_bytes([v_dev, arr, v_dev.store], mesh) == pytest.approx(expected)
+    rem_one = _remaining_hbm(mesh, arr)
+    rem_aliased = _remaining_hbm(mesh, arr, v_dev, NS(psi_mun=arr, psi_nmu=arr))
+    assert rem_aliased == pytest.approx(rem_one)
+
+    # 3. Host-backed VSource contributes 0 device bytes.
+    h_store = allocate_q_store((2, 4, 4), np.complex128, face, tier="host", tag="test_vsrc_host")
+    h_store.put_device(0, arr, delete=False)
+    v_host = VSource.of(h_store, mesh_xy=mesh)
+    try:
+        assert _resident_object_bytes(v_host, mesh) == 0.0
+    finally:
+        h_store.release()
+        arr.delete()
+
+
+def test_band_tail_host_hold_and_stage2_acc_cleanup(tmp_path, monkeypatch):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from common.q_store import allocate_q_store
+    from symmetry_maps import QirrOperator
+    from gw import band_tail
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    holds: list = []
+    monkeypatch.setattr(band_tail, "record_host_hold", lambda name, b: holds.append((name, float(b))))
+
+    # 1. release_work preserves live host-resident residue bytes; release_all clears to 0.0.
+    res_store = allocate_q_store((2, 4, 4), np.complex128, face, tier="host", tag="test_res_hold")
+    res_store.put_device(0, jax.device_put(jnp.zeros((2, 4, 4), dtype=jnp.complex128), face), delete=True)
+    expected_res = float(res_store.host_resident_bytes())
+    assert expected_res > 0.0
+    tail = band_tail.BandTail(edge_ry=1.0, wedge=NS(), residues=[res_store])
+    tail.release_work()
+    assert holds[-1] == ("band tail", expected_res)
+    tail.release_all()
+    assert holds[-1] == ("band tail", 0.0)
+
+    # 1b. add_band_tail_sigma resets host hold to 0.0 once residues are consumed.
+    res_store2 = allocate_q_store((1, 2, 2), np.complex128, face, tier="host", tag="test_res_sigma")
+    res_store2.put_device(0, jax.device_put(jnp.zeros((1, 2, 2), dtype=jnp.complex128), face), delete=True)
+    tail_sig = band_tail.BandTail(
+        edge_ry=1.0,
+        wedge=QirrOperator.whole_zone(np.zeros((1, 2, 2), dtype=np.complex128)),
+        residues=[res_store2],
+    )
+    tail_sig.release_work()
+    assert holds[-1] == ("band tail", float(res_store2.host_resident_bytes()))
+    with monkeypatch.context() as mp:
+        mp.setattr("gw.mpa.sigma_pole_source.SharedPoleSource", lambda *_a, **_k: NS())
+        mp.setattr(band_tail, "_pole_matrices", lambda s, *_a, **_k: s)
+        mp.setattr("gw.mpa.sigma.compute_sigma_c_mpa_omega_grid",
+                   lambda *_a, **_k: NS(sigma_c_kij=2.0))
+        mp.setattr("common.production_report.emit_milestone", lambda *_a, **_k: None)
+        from dataclasses import dataclass as _dc
+
+        @_dc
+        class _Body:
+            sigma_c_kij: float
+
+        out_body = band_tail.add_band_tail_sigma(
+            _Body(1.0), tail_sig, wfns=None,
+            meta=NS(n_rmu=2, mu_basis=NS(active_mask=None)), mesh_xy=mesh,
+            config=NS(screening=NS(diagrams="w_rpa")), options={}, efermi_ry=0.0,
+        )
+    assert out_body.sigma_c_kij == 3.0
+    assert tail_sig.residues == []
+    assert holds[-1] == ("band tail", 0.0)
+    res_store2.release()
+
+    # 2. finish_band_tail accounts for acc in _remaining_hbm and releases acc on exception.
+    acc_leaf = jax.device_put(jnp.zeros((1, 106, 8), dtype=jnp.float64), NamedSharding(mesh, P(("x", "y"))))
+    op = QirrOperator.whole_zone(np.zeros((1, 2, 2), dtype=np.complex128))
+    wedge_no_vals = op.with_values(np.zeros((1, 2, 2), dtype=np.complex128))
+    import dataclasses
+    wedge_no_vals = dataclasses.replace(wedge_no_vals, values=None)
+    seen_extra: list[float] = []
+    orig_rem = band_tail._remaining_hbm
+
+    def _spy_rem(m, *res, extra_bytes=0.0):
+        seen_extra.append(float(extra_bytes))
+        return orig_rem(m, *res, extra_bytes=extra_bytes)
+
+    monkeypatch.setattr(band_tail, "_remaining_hbm", _spy_rem)
+    monkeypatch.setattr(
+        "file_io.tangential_store.validate_tangential_model",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("validate boom")),
+    )
+    crystal_released = []
+    tail2 = band_tail.BandTail(
+        edge_ry=1.0,
+        wedge=wedge_no_vals,
+        crystal=NS(
+            grid=(4, 4, 4),
+            to_device=lambda _m: None,
+            release=lambda: crystal_released.append(True),
+        ),
+        potentials=NS(empty_pull=lambda: (acc_leaf,), close=lambda: None),
+    )
+    meta = NS(mu_basis=NS(n_packed=2), tangential_capacity=None)
+    with pytest.raises(RuntimeError, match="validate boom"):
+        band_tail.finish_band_tail(
+            tail2, {"path": "fake.h5", "identity": {}}, wfns=None, meta=meta,
+            config=None, sym=None, mesh_xy=mesh,
+        )
+    assert seen_extra == [float(106 * 8 * (4 * 4 * 4))]
+    assert acc_leaf.is_deleted() is True
+    assert crystal_released == [True]
+    assert holds[-1] == ("band tail", 0.0)
+
+
+def test_build_band_tail_prices_planned_v_store_host_bytes(tmp_path, monkeypatch):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from common.q_store import allocate_q_store
+    from symmetry_maps import QirrOperator
+    from gw import band_tail
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    v_arr = jax.device_put(jnp.broadcast_to(jnp.eye(4, dtype=jnp.complex128), (3, 4, 4)), face)
+    op = QirrOperator.whole_zone(v_arr)
+    cfg = _config(tmp_path, W)
+    meta = NS(
+        nspin=1, nspinor_wfnfile=1, kgrid=(3, 1, 1),
+        mu_basis=NS(n_packed=4, canonical_indices=np.zeros((4, 3), int)),
+        tangential_capacity=None,
+    )
+    sym = NS(trs_allowed=True, q_irr_full_idx=np.arange(3, dtype=np.int64))
+    wfns = NS(slices=NS(nb_sigma=2))
+
+    # Force v_store onto host tier (0 host_resident_bytes before any row is written!).
+    host_v_store = allocate_q_store((3, 4, 4), np.complex128, face, tier="host", tag="test_v_planned")
+    assert host_v_store.tier == "host" and host_v_store.host_resident_bytes() == 0
+
+    seen_proposed: list[float] = []
+    monkeypatch.setattr(band_tail, "matrix_store", lambda *_a, **_k: host_v_store)
+    monkeypatch.setattr(band_tail, "read_levels", lambda *_a, **_k: NS(
+        edge_ry=2.0, first_ry=1.5, n_stored=10, sets=[None], window=None, n_internal=10,
+    ))
+    monkeypatch.setattr(band_tail, "build_crystal", lambda *_a, **kw: (
+        kw["receipt"].update(orbital_remainder_ry=0.1) or NS(sets=[None], atoms=None, grid=(2, 2, 2), release=lambda: None)
+    ))
+    monkeypatch.setattr(band_tail, "_stored_moments", lambda *_a, **_k: NS(release=lambda: None))
+    monkeypatch.setattr(band_tail, "Potentials", lambda *_a, **_k: NS(
+        mesh=mesh, n_q=3, g=np.zeros((3, 3, 2), dtype=np.int32), close=lambda *_x: None,
+    ))
+    monkeypatch.setattr(band_tail.algebra, "group_width", lambda *_a, **_k: 1)
+    monkeypatch.setattr(
+        band_tail, "_should_park_to_disk",
+        lambda b, _m: seen_proposed.append(float(b)) or False,
+    )
+
+    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all):
+        tail.receipt["weakest"] = 0.9
+        tail._v_screen_store.put_device(rows.start, v_arr[rows.start:rows.stop], delete=False)
+        return band_tail._Group(rows)
+
+    monkeypatch.setattr(band_tail, "_first_stage", _fake_first)
+    tail = band_tail.build_band_tail(
+        wfns, None, meta, cfg, sym=sym, V_q=op, zeta_source="zeta.h5", mesh_xy=mesh,
+    )
+    try:
+        # n_held = 5 (W-only), plus 1 planned host v_store => 6 * (3 * 4 * 4 * 16) bytes.
+        expected_proposed = float(6 * 3 * 4 * 4 * 16)
+        assert seen_proposed == [expected_proposed]
+        assert tail.wedge.values is None
+    finally:
+        tail.release_all()
+        v_arr.delete()
 
 
 def test_td_agw_does_not_take_its_screening_from_a_run_with_the_tail(monkeypatch):

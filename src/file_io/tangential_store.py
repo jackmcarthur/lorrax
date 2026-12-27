@@ -1274,14 +1274,16 @@ def _finalize_model(path, *, meta, header, basis=None, device_counts=None, pendi
         return json.loads(hdr_json_str)
 
 
-#: Payload digests this process computed while finalizing or validating a model
-#: file, keyed by the file's generation (resolved path, inode, size, mtime_ns).
+#: Payload digests rank 0 computed while finalizing or validating a model file,
+#: keyed by the file's generation (resolved path, inode, size, mtime_ns, ctime_ns).
+#: Bounded to ``_FINALIZED_DIGESTS_MAX`` entries (FIFO/LRU eviction).
 #: An SC map's Sigma validates the model its own constructor finalized seconds
 #: earlier; an unchanged generation reuses that digest instead of a second full
 #: payload read and hash (Na 8^3: ~0.8 s of idle devices per map; Si 128 atoms,
 #: 8.7 GB: 6 s).  A stage boundary clears the table, so after it the first reader
 #: hashes once more and the readers behind it (band tail, then Sigma) do not.
 #: Any rewrite changes the key, and a file from another process is hashed once.
+_FINALIZED_DIGESTS_MAX = 64
 _FINALIZED_DIGESTS: dict = {}
 #: Per-path in-flight canonical row digests accumulated during direct writes so
 #: ``_finalize_model`` never re-reads the factor dataset it just wrote.
@@ -1562,20 +1564,26 @@ def _finish_inflight_digest(header, batches_by_lo, mesh):
 
 def _file_generation(path):
     stat = Path(path).stat()
-    return (str(Path(path).resolve()), stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return (str(Path(path).resolve()), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 def _record_finalized_digest(path, digest):
-    """Remember the payload digest of the file generation this process just hashed."""
+    """Remember the payload digest on rank 0 for the file generation just finalized or validated."""
+    if process_rank() != 0:
+        return
     try:
         _maybe_register_tangential_cache_hook()
-        _FINALIZED_DIGESTS[_file_generation(path)] = digest
+        gen = _file_generation(path)
+        _FINALIZED_DIGESTS.pop(gen, None)
+        while len(_FINALIZED_DIGESTS) >= _FINALIZED_DIGESTS_MAX:
+            _FINALIZED_DIGESTS.pop(next(iter(_FINALIZED_DIGESTS)))
+        _FINALIZED_DIGESTS[gen] = digest
     except OSError:
         pass
 
 
 def _finalized_digest_current(path, digest):
-    """Whether ``path`` is still the generation finalized here with ``digest``.
+    """Whether ``path`` is still the generation finalized or validated here with ``digest``.
 
     Rank 0 decides and every rank takes its verdict, so the payload re-hash
     that follows a False is entered by all ranks or none (INVARIANTS 21).
@@ -1584,7 +1592,13 @@ def _finalized_digest_current(path, digest):
     verdict = np.zeros(1, dtype=np.int32)
     if process_rank() == 0:
         try:
-            verdict[0] = int(_FINALIZED_DIGESTS.get(_file_generation(path)) == digest)
+            gen = _file_generation(path)
+            hit = _FINALIZED_DIGESTS.get(gen) == digest
+            if hit:
+                # Refresh LRU position on hit.
+                val = _FINALIZED_DIGESTS.pop(gen)
+                _FINALIZED_DIGESTS[gen] = val
+            verdict[0] = int(hit)
         except OSError:
             verdict[0] = 0
     return bool(np.asarray(multihost_utils.broadcast_one_to_all(verdict))[0])
@@ -1809,7 +1823,7 @@ def validate_tangential_model(path, *, expected_identity, mesh_xy, capacity=None
     if isinstance(path, ResidentSectorModel):
         return header  # bound by object identity and final_commit above
     if _finalized_digest_current(path, header["digest"]):
-        return header  # this process hashed exactly this generation when it finalized it
+        return header  # rank 0 hashed exactly this file generation when finalized or previously validated
     if _model_digest(path, header, mesh_xy, capacity=capacity) != header["digest"]:
         _refuse("model payload/identity digest mismatch")
     _record_finalized_digest(path, header["digest"])

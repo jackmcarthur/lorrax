@@ -538,7 +538,7 @@ def compute_static_w(
                     precompile_solve_w(V_q_solve, chi0_q_solve, meta, mesh_xy)
                 if head_channel is None or str(getattr(head_channel, "mode", "off")) == "off":
                     lr = None
-                    if role == "static":
+                    if role == "static" and not bool(getattr(getattr(config, "screening", None), "w_band_tail", False)):
                         from . import lr_channels
                         with timing.section("W.lr_channels"):
                             lr = lr_channels.begin(
@@ -865,16 +865,18 @@ def _compute_static_w_host_staged(
             fchiw_slices: list = []
             W0_gamma_box: list = [None]
             try:
-                from . import lr_channels
-                _lr_restart_path = (
-                    direct_w0_path or tensors_filename or (disk_v.path if disk_v is not None else None)
-                )
-                with timing.section("W.lr_channels"):
-                    lr = lr_channels.begin(
-                        chi0_host, config=config, meta=meta, sym=sym,
-                        centroid_indices=centroid_indices, wedge=wedge,
-                        mesh_xy=mesh_xy, tensors_filename=_lr_restart_path, wfn=wfn,
+                lr = None
+                if not bool(getattr(getattr(config, "screening", None), "w_band_tail", False)):
+                    from . import lr_channels
+                    _lr_restart_path = (
+                        direct_w0_path or tensors_filename or (disk_v.path if disk_v is not None else None)
                     )
+                    with timing.section("W.lr_channels"):
+                        lr = lr_channels.begin(
+                            chi0_host, config=config, meta=meta, sym=sym,
+                            centroid_indices=centroid_indices, wedge=wedge,
+                            mesh_xy=mesh_xy, tensors_filename=_lr_restart_path, wfn=wfn,
+                        )
 
                 do_sanity = sanity.sanity_enabled()
                 checks = _Deferred1QChecks(wedge, sym, label=_w, active_cov=use_ibz_w, do_sanity=do_sanity)

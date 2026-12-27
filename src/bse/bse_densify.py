@@ -1035,7 +1035,8 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
     from ffi import _services
     _services.ensure_on_path()
     from vcoul import CoulombGeometry, inscribed_radius, lr_channels
-    from file_io.restart_bundle import read_downfold_provenance, read_lr_channels
+    from file_io.commit_state import rank0_read_payload
+    from file_io.restart_bundle import read_downfold_provenance, read_lr_channels, read_w0_provenance
     from gw import lr_channels as LC
     from gw.head_correction import resolve_head_S_cart
 
@@ -1045,6 +1046,19 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
         return bool(downfolded) or (read_downfold_provenance(restart_file) is not None)
     lr = read_lr_channels(restart_file, mesh=mesh_xy)
     if lr is None:
+        prov = rank0_read_payload(
+            restart_file, stage="srlr.w0_provenance",
+            read=lambda: read_w0_provenance(restart_file), mesh=mesh_xy,
+        )
+        w0_bt = (prov.get("w_band_tail") or "off") if isinstance(prov, dict) else "off"
+        if w0_bt != "off":
+            raise ValueError(
+                f"GATE srlr_w_band_tail: got: {restart_file} has W0_qmunu with "
+                f"w_band_tail = {w0_bt!r} and no W0_lr group; want: W0_qmunu and matching "
+                "W0_lr from a GW run without w_band_tail; why: W0_lr long-range channels "
+                "are not written under w_band_tail because the SR/LR split needs the "
+                "stored-band chi0; fix: rerun GW with w_band_tail = false, or run BSE on "
+                "the coarse grid without kgrid_fine.")
         if _is_downfolded():
             raise ValueError(
                 f"GATE srlr_downfold: {restart_file} is a downfolded bundle with "
@@ -1058,6 +1072,15 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
             "persists beside W0 (gw.lr_channels); fix: rerun GW with this "
             "tree (a static-Dyson W0, e.g. compute_mode = cohsex); srlr is "
             "the only W interpolation.")
+    w0_bt = lr.get("w0_band_tail") or "off"
+    lr_bt = lr.get("w_band_tail") or "off"
+    if w0_bt != lr_bt:
+        raise ValueError(
+            f"GATE w0_band_tail_torn: got: {restart_file} has W0_qmunu w_band_tail = {w0_bt!r} "
+            f"and W0_lr w_band_tail = {lr_bt!r}; want: matching w_band_tail stamps on "
+            "W0_qmunu and W0_lr (or no W0_lr when w_band_tail is active); why: W0_qmunu and "
+            "W0_lr would describe two different screened interactions; fix: regenerate the "
+            "ISDF tensor file with one GW run.")
     t = lr["tables"]
     sys_dim = int(lr["sys_dim"])
     if sys_dim != int(meta.sys_dim):

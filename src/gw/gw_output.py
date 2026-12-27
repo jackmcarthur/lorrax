@@ -1837,8 +1837,9 @@ def _persist_w0_and_head_body(
         del W_q, W_op
     else:
         del W_q, W_op, W_orig_values
+    _w0_band_tail_active = _w_series_attrs("W0_qmunu", config).get("w_band_tail", "off") != "off"
     _lr = take_lr_channels()
-    if _lr is not None and _w_series_attrs("W0_qmunu", config).get("w_band_tail", "off") != "off":
+    if _w0_band_tail_active and _lr is not None:
         # The split is exact only with the chi0 that W0 was solved with.  That has the bands
         # above number_bands, the channels do not: no W0_lr rather than one of another W0.
         from common.log import get_logger
@@ -1859,14 +1860,15 @@ def _persist_w0_and_head_body(
     need_slab_io = (not w0_already_written) or (_lr is not None and not _lr_inline_rank0)
 
     if need_slab_io:
-        if _lr is not None:
+        if _lr is not None or _w0_band_tail_active:
             # P0-10: match the _lr_inline_rank0=True overwrite contract — if an existing
-            # restart file holds W0_lr/Ft with a mismatched shape/dtype, drop W0_lr
-            # cleanly before SlabIO(mode="a") opens so create_dataset("W0_lr/Ft") never crashes.
+            # restart file holds W0_lr/Ft with a mismatched shape/dtype, OR holds a stale
+            # W0_lr from a prior non-w_band_tail run, drop W0_lr cleanly before SlabIO(mode="a")
+            # opens so create_dataset("W0_lr/Ft") never crashes and W0_qmunu / W0_lr stay consistent.
             from file_io.commit_state import open_h5_settled, rank0_read_payload, set_commit_state
             from file_io.tagged_arrays import LR_CHANNELS_GROUP
 
-            _ft_in = _lr.get("Ft")
+            _ft_in = _lr.get("Ft") if _lr is not None else None
             _want_lr_shape = (
                 tuple(int(s) for s in _ft_in.shape[:-1]) + (int(_lr["n_rmu_logical"]),)
                 if (_ft_in is not None and hasattr(_ft_in, "shape") and len(_ft_in.shape) == 3)
@@ -1874,10 +1876,12 @@ def _persist_w0_and_head_body(
             )
             _want_lr_dtype = np.dtype(_ft_in.dtype) if _ft_in is not None else None
 
-            def _check_lr_mismatch() -> bool:
+            def _check_lr_drop() -> bool:
                 with open_h5_settled(tensors_filename, "r") as f:
                     if LR_CHANNELS_GROUP not in f:
                         return False
+                    if _w0_band_tail_active and _lr is None:
+                        return True
                     ft_path = f"{LR_CHANNELS_GROUP}/Ft"
                     if ft_path not in f:
                         return True
@@ -1891,7 +1895,7 @@ def _persist_w0_and_head_body(
             if rank0_read_payload(
                 tensors_filename,
                 stage="persist_w0.check_lr_shape",
-                read=_check_lr_mismatch,
+                read=_check_lr_drop,
                 mesh=mesh_xy,
             ):
                 from common.collectives import rank0_transaction
@@ -1982,7 +1986,7 @@ def _persist_w0_and_head_body(
         with _tmg.section("persist_w0.write_head"):
             from common.collectives import rank0_transaction
             from file_io.commit_state import open_h5_settled, set_commit_state
-            from file_io.tagged_arrays import _stamp_qirr
+            from file_io.tagged_arrays import LR_CHANNELS_GROUP, _stamp_qirr
 
             _lr_host_payload = (
                 _validate_and_materialize_lr_channels_host(**_lr)
@@ -1994,6 +1998,8 @@ def _persist_w0_and_head_body(
                     set_commit_state(f, False)
                     if _lr_host_payload is not None:
                         _write_lr_channels_on_open_h5(f, _lr_host_payload)
+                    elif _w0_band_tail_active and LR_CHANNELS_GROUP in f:
+                        del f[LR_CHANNELS_GROUP]
                     if qirr is not None and qirr.store_wedge:
                         _stamp_qirr(f, qirr, int(meta.n_rmu), v_touched=False,
                                     w0_placeholder=False, w0_data=True, w0_name="W0_qmunu")

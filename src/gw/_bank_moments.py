@@ -97,6 +97,38 @@ def _moment_band_ranges(f, u):
     return ranges
 
 
+def _charge_moment_q_tables(kgrid, selected_q, *, ordered: bool, mesh_xy):
+    """Runtime ``int32`` q-selection tables for ``_charge_moment_kernel`` (fixed shape per ``nq``)."""
+    from common.collectives import device_put_process_local_cached
+
+    grid = tuple(int(v) for v in kgrid)
+    nk = int(np.prod(grid))
+    sel = np.asarray(tuple(int(q) for q in selected_q), dtype=np.int32)
+    nq = int(sel.shape[0])
+    coords = np.unravel_index(sel, grid)
+    neg = np.ravel_multi_index(tuple((-c) % n for c, n in zip(coords, grid)), grid).astype(np.int32)
+    gather_q = neg if ordered else sel
+    reverse_q = sel if ordered else neg
+
+    uniq, inv = np.unique(np.concatenate([sel, neg]), return_inverse=True)
+    uniq = uniq.astype(np.int32)
+    sel_idx = inv[:nq].astype(np.int32)
+    neg_idx = inv[nq:].astype(np.int32)
+    n_sel = min(2 * nq, nk)
+    if uniq.shape[0] < n_sel:
+        # Pad with unused distinct q indices so qsel stays duplicate-free (kconv q_out_idx)
+        # and fixed-shape across all equal-width q batches (single XLA compile).
+        used = np.zeros(nk, dtype=bool)
+        used[uniq] = True
+        extra = np.flatnonzero(~used)[: n_sel - uniq.shape[0]].astype(np.int32)
+        uniq = np.concatenate([uniq, extra])
+    rep = NamedSharding(mesh_xy, P())
+    return tuple(
+        device_put_process_local_cached(np.ascontiguousarray(a, dtype=np.int32), rep)
+        for a in (sel, gather_q, reverse_q, uniq, sel_idx, neg_idx)
+    )
+
+
 def _build_charge_moment_kernel(
     mesh_xy, kgrid, face_shape, *, k_unfold_plan, layout, selected_q, ordered,
     band_ranges, stream_pass, sum_layout, plan, left_is_nmu: bool = False,
@@ -122,25 +154,7 @@ def _build_charge_moment_kernel(
     n_out = n_even + (2 if ordered else 0)
     px = int(mesh_xy.shape["x"])
     R = int(plan.rows)
-    selected_q = tuple(int(q) for q in selected_q)
-    nq = len(selected_q)
-
-    def negate(rows):
-        coords = np.unravel_index(np.asarray(rows), grid)
-        return tuple(int(i) for i in np.ravel_multi_index(
-            tuple((-c) % n for c, n in zip(coords, grid)), grid))
-
-    gather_q = negate(selected_q) if ordered else selected_q
-    reverse_q = selected_q if ordered else negate(selected_q)
-    selected_q_arr = np.asarray(selected_q, np.int32)
-    neg_selected_q_arr = np.asarray(negate(selected_q), np.int32)
-    gather_q_arr = np.asarray(gather_q, np.int32)
-    reverse_q_arr = np.asarray(reverse_q, np.int32)
-    unique_q_arr, _inv = np.unique(
-        np.concatenate([selected_q_arr, neg_selected_q_arr]), return_inverse=True)
-    unique_q_arr = unique_q_arr.astype(np.int32)
-    sel_q_idx_np = _inv[:nq].astype(np.int32)
-    neg_q_idx_np = _inv[nq:].astype(np.int32)
+    nq = int(selected_q) if isinstance(selected_q, (int, np.integer)) else len(tuple(selected_q))
 
     by_b = [[] for _ in range(4)]
     for o, terms in enumerate(even_terms):
@@ -188,6 +202,7 @@ def _build_charge_moment_kernel(
     in_shardings = (
         NamedSharding(mesh_xy, LEFT_SPEC),
         NamedSharding(mesh_xy, PSI_NMU_SPEC),
+        (rep0,) * 6,
         rep3, rep3, rep0,
     ) + ((selected_shard, rep0) if stream_pass else ()) + (tail_shard,)
 
@@ -196,10 +211,11 @@ def _build_charge_moment_kernel(
     @partial(
         _mom_jit,
         in_shardings=in_shardings,
-        donate_argnums=(5,) if stream_pass else (),
+        donate_argnums=(6,) if stream_pass else (),
         out_shardings=selected_shard,
     )
-    def integrate(psi_mun, psi_nmu, wf_stack, wu_stack, pref, *rest):
+    def integrate(psi_mun, psi_nmu, q_tables, wf_stack, wu_stack, pref, *rest):
+        selected_q_d, gather_q_d, reverse_q_d, unique_q_d, sel_q_idx_d, neg_q_idx_d = q_tables
         if stream_pass:
             carry, pass_index, tables = rest
         else:
@@ -265,8 +281,6 @@ def _build_charge_moment_kernel(
                 acc_init = jax.lax.with_sharding_constraint(
                     jnp.zeros((n_out, nq, px * R, n_rmu), dtype=jnp.complex128),
                     selected_shard)
-                sel_q_idx = jnp.asarray(sel_q_idx_np)
-                neg_q_idx = jnp.asarray(neg_q_idx_np)
 
                 b_idx_tbl = jax.lax.optimization_barrier(jnp.arange(4, dtype=jnp.int32))
 
@@ -282,9 +296,9 @@ def _build_charge_moment_kernel(
                             jax.lax.dynamic_index_in_dim(wf_stack, a_idx, axis=0, keepdims=False))
                         Gf_a = build_parent(w_f, False).G
                         sel = kconv(None, Gf_a, Gu_b, c128_one, load=load,
-                                    rows=unique_q_arr, **live)[0]
-                        v_q = jnp.take(sel, sel_q_idx, axis=0)
-                        v_neg_q = jnp.take(sel, neg_q_idx, axis=0)
+                                    rows=unique_q_d, **live)[0]
+                        v_q = jnp.take(sel, sel_q_idx_d, axis=0)
+                        v_neg_q = jnp.take(sel, neg_q_idx_d, axis=0)
                         even_term = v_q + jnp.conj(v_neg_q)
                         if ordered:
                             odd_term = jnp.conj(v_neg_q) - v_q
@@ -331,12 +345,11 @@ def _build_charge_moment_kernel(
             combined_r = jnp.concatenate((even_r, acc_r[n_even:]), axis=0) if ordered else even_r
             combined_q = jnp.swapaxes(
                 chi_fftn_batch(jnp.swapaxes(combined_r, 0, 1)), 0, 1)
-            sel_q_d = jnp.asarray(selected_q_arr)
-            even_q = jnp.take(combined_q[:n_even], sel_q_d, axis=1)
+            even_q = jnp.take(combined_q[:n_even], selected_q_d, axis=1)
             if ordered:
                 odd_v = combined_q[n_even:]
-                odd_q = (jnp.conj(jnp.take(odd_v, jnp.asarray(gather_q_arr), axis=1))
-                         - jnp.take(odd_v, jnp.asarray(reverse_q_arr), axis=1))
+                odd_q = (jnp.conj(jnp.take(odd_v, gather_q_d, axis=1))
+                         - jnp.take(odd_v, reverse_q_d, axis=1))
                 out = jnp.concatenate((even_q, odd_q), axis=0)
             else:
                 out = even_q
@@ -394,6 +407,7 @@ def _charge_moment_kernel(
                   int(meta.mu_basis.n_packed), int(meta.nspinor))
     plan = _charge_moment_passes(wfns, meta, mesh_xy, ordered, len(even_terms))
     selected_q = tuple(int(q) for q in q_ids)
+    nq = len(selected_q)
     native = scratch_fn(wfns, meta, mesh_xy, None, rows=int(plan.rows))
     left_is_nmu = (wfns.green_parent.psi_mun is None)
     try:
@@ -401,7 +415,7 @@ def _charge_moment_kernel(
     except TypeError:
         parent_key = parent
     key = ("charge_moments_8g", mesh_xy, kgrid, face_shape, parent_key,
-           wfns.layout, selected_q, bool(ordered), band_ranges, bool(stream_pass),
+           wfns.layout, nq, bool(ordered), band_ranges, bool(stream_pass),
            ffi_dial_key(), kconv_backend(mesh_xy, kgrid), int(native), _force_sum_layout,
            left_is_nmu, even_terms)
     kernel = stream_kernels.get(key)
@@ -409,7 +423,7 @@ def _charge_moment_kernel(
         def build(sum_layout):
             return _build_charge_moment_kernel(
                 mesh_xy, kgrid, face_shape, k_unfold_plan=parent,
-                layout=wfns.layout, selected_q=selected_q, ordered=bool(ordered),
+                layout=wfns.layout, selected_q=nq, ordered=bool(ordered),
                 band_ranges=band_ranges, stream_pass=bool(stream_pass),
                 sum_layout=sum_layout, plan=plan, left_is_nmu=left_is_nmu,
                 even_terms=even_terms)
@@ -435,7 +449,8 @@ def _charge_moment_kernel(
             variants={initial: kernel}, last_layout=None)
         _release_evicted_programs()
     gp_mun = wfns.green_parent.psi_nmu if left_is_nmu else wfns.green_parent.psi_mun
-    return kernel, (gp_mun, wfns.green_parent.psi_nmu), plan
+    q_tables = _charge_moment_q_tables(kgrid, selected_q, ordered=bool(ordered), mesh_xy=mesh_xy)
+    return kernel, (gp_mun, wfns.green_parent.psi_nmu, q_tables), plan
 
 
 def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
