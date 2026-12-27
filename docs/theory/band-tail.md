@@ -1,19 +1,21 @@
-# Bands above `number_bands` in W {#band-tail}
+# Bands above `number_bands` {#band-tail}
 
 `w_band_tail = true` completes the screened interaction with the transitions into the
-bands that are not stored. It needs no empty states, no second ISDF fit and no extra
-poles in the W model. Σ_c's own band sum is a separate matter and keeps its
-[extrapolation](band-extrapolation.md).
+bands that are not stored. `sigma_band_tail = true` completes the sum over internal
+states $j$ in Σ_c as well, in place of its [extrapolation](band-extrapolation.md). Neither
+needs empty states, a second ISDF fit or extra poles in the W model.
 
-Code: `gw.band_tail` (the two stages around the W model), `gw.band_tail_moments` (closure
-moments), `solvers.moment_tail` (matrix algebra), `gw._bank_moments.stored_band_moments`
-(the subtraction). Deck key and refusals: [input reference](../input_reference.md).
+Code: `gw.band_tail` (the two stages around the W model), `gw.band_tail_electrons` (Σ_c from
+the bands $j>P$), `gw.band_tail_moments` (closure moments), `solvers.moment_tail` (matrix
+algebra), `gw._bank_moments.stored_band_moments` (the subtraction). Deck keys and refusals:
+[input reference](../input_reference.md).
 
 Notation, one meaning each:
 
 | symbol | meaning |
 |---|---|
 | $i$; $a$ | occupied state (band and k), occupation $f_i$; any final band |
+| $n$; $j$ | external state with energy $E$; internal state in the sum for Σ_c |
 | $P$, $\Delta$ | number of stored bands; edge: lowest energy of a transition into a band above $P$ |
 | $x$ | transition energy $\varepsilon_a-\varepsilon_i$ |
 | $H_q=V_q^{1/2}$ | Coulomb root, $V_q=\zeta^\dagger v\zeta$ between interpolation vectors (Ry) |
@@ -77,8 +79,9 @@ M_1M_2^{-1}M_1\;\preceq\;M_0\;\preceq\;M_1-(M_2-M_1)(M_3-M_2)^{-1}(M_2-M_1),
 \tag{BT 4}
 $$
 
-(truncated Stieltjes problem), and $M_0$ is clipped into that interval. Exact data are left
-alone.
+(truncated Stieltjes problem), and $M_0$ is clipped into that interval. The clip is a matrix
+function, $\tfrac12(1+\vert t\vert-\vert t-1\vert)$, evaluated with a few Newton steps for the matrix
+sign: linear solves, no eigenproblem. Exact data are left alone.
 
 ## 3 The tail's response {#response}
 
@@ -130,21 +133,89 @@ but not positive (they interpolate), so they are never factored into $bb^\dagger
 are residues $B_k=D_k\gamma_k/2$ of a shared-pole source. Their energies are far above every
 band, so this second sweep needs a handful of time nodes.
 
-## 5 Scaling {#scaling}
+## 5 Internal electrons above `number_bands_sigma` {#electrons}
+
+The bands $j>P$ in the sum over G give
+
+$$
+\Sigma^{>P}_n(E)=-\frac1{N_k}\sum_{q,\,j>P}b_{jn}\,B(\varepsilon_j-E)\,b_{jn}^\dagger,\qquad
+B(X)=\int_0^\infty\!\frac{d\nu}{\pi}\,\frac{X}{X^2+\nu^2}\,S(i\nu),\qquad
+S=1-H^{-1}WH^{-1},
+\tag{BT 9}
+$$
+
+with $b_{jn,\nu}=\langle\psi_j\vert F_\nu\vert\psi_n\rangle$. Section 4 gives $S$ as poles, so $B$ is a sum of
+resolvents: $S(i\nu)=\sum_p s_ps_p^\dagger/(\omega_p^2+\nu^2)+\sum_kD_k\gamma_k^2/(\gamma_k^2+\nu^2)$ gives
+$B(X)=\sum_p s_ps_p^\dagger/[2\omega_p(X+\omega_p)]+\sum_kD_k\gamma_k/[2(X+\gamma_k)]$.
+
+For one state this is the problem of section 3 with $\psi_n$ in place of the occupied sum,
+but one linear solve of size $N_\mu$ per state and q is out of the question. Only traces
+against $\psi_n$ are affordable. The stationary functional of a resolvent needs no more:
+
+$$
+v\,\frac1{X+\omega}\,v^\dagger\;\ge\;2\,{\rm Re}\,u\,v^\dagger-u\,(X+\omega)\,u^\dagger,
+\qquad u=b\,(T_0+X\,T_1)\,s,\quad v=b\,s ,
+\tag{BT 10}
+$$
+
+with an error of second order in the error of $u$. The matrices $T_0,T_1$ are the Ritz vectors
+of (BT 5), $K(\omega)\binom{T_0}{T_1}=\binom{M_0}{M_1}$, for the **average external state** (all states
+within 10 eV of the gap), at $\omega=\gamma_1,\gamma_2,\gamma_3$ and interpolated in $\omega/(\omega+\Delta)$ for the
+other poles. Collecting powers of $X$ leaves four matrices per q for all states:
+
+$$
+\Sigma^{>P}_n(E)=-\frac1{N_k}\sum_q\sum_{l=0}^{3}{\rm Tr}\big[S_l(q)\,M^{n}_l(q;E)\big],\qquad
+M^n_l=\langle F\psi_n\vert(H_{\rm KS}-E)^l\vert F\psi_n\rangle-\sum_{j\le P}b_{jn}^\dagger(\varepsilon_j-E)^l\,b_{jn}.
+\tag{BT 11}
+$$
+
+- **Closure.** The first term is (BT 2) with one orbital. Contracted with $S_l$ first, it leaves
+  75 tables on the FFT grid and one matrix per atom, summed over q once; every state then
+  reads its number from them. The program is the transpose of the one in section 2.
+- **Stored bands.** The second term is the bare exchange with $HS_lH$ for the Coulomb matrix
+  and $(\varepsilon_j-E_F)^m$, $m\le l$, for the occupations: ten calls of `compute_sigma_x`.
+- **Trial.** The average state's moments are a small difference in directions where the omitted
+  bands carry little weight. The state itself ($j=n$, $x=0$, weight $\propto1/q^2$) is the largest
+  term taken out, so the error sits in $M_0$ and (BT 4) repairs it, with the lowest excitation
+  of the window as the edge. A part (0.3) of the impulse approximation is added: a momentum
+  $Q$ lifts $\psi_n$ to a Gaussian around $Q^2$, cut at the first omitted band. It is positive and
+  involves no difference. Both act on the trial only, that is to second order.
+
+The result is band diagonal and linear in $E$ around each state's own energy.
+
+**Measured** (Si $4^3$, 25 Ry, scalar, 1612 interpolation vectors, W and G against sums over all
+536 bands; states within 5 eV of midgap; meV):
+
+| Σ_c, mean ± std / gap | 64 bands (edge 64 eV) | 34 bands (edge 37 eV) |
+|---|---|---|
+| sums cut at the stored bands | +313 ± 37 / −144 | +611 ± 59 / −223 |
+| extrapolated G | +115 ± 16 / −58 | +244 ± 28 / −109 |
+| W tail, extrapolated G | −37 ± 4.8 / +6.7 | +8 ± 20 / −59 |
+| W tail, internal electrons | −13.7 ± 1.1 / +2.4 | −16.7 ± 4.1 / +7.3 |
+
+The closure also counts what the reference leaves out, the states above its 25 Ry basis. With
+the explicit sum over G carried to 64, 142 and 536 bands (W from 34 bands and the tail) the
+total settles at −15.1, −13.8 and −13.6 meV, gap +4.2, +3.1 and +2.9. Against that limit the
+error is 0.1 ± 1 meV at 64 bands and −3 ± 4 meV, gap +4 meV, at 34.
+
+## 6 Scaling {#scaling}
 
 | step | work | k grid |
 |---|---|---|
 | occupied tables, atom matrices | $N_{\rm occ}N_G\log N_G$ per k; per atom | once |
 | 27 FFTs per interpolation vector | $N_\mu N_G\log N_G$ | per q |
-| four overlaps | $N_\mu^2N_G$ | per q |
+| four overlaps (BT 2) | $N_\mu^2N_G$ | per q |
 | stored bands | $N_\mu^2P$ per k, then k-FFT | $N_k\log N_k$ |
 | (BT 4)–(BT 7) | $N_\mu^3$ | per q |
 | common poles in Σ_c | a few time nodes of the existing sweep | $N_k\log N_k$ |
+| internal electrons: trial, four $S_l$ | $N_\mu^3$ | per q |
+| internal electrons: closure | eight overlaps $N_\mu^2N_G$ | per q |
+| internal electrons: stored bands | ten bare-exchange calls | $N_k\log N_k$ |
 
 No matrix in $G,G'$ or $r,r'$ is formed. Every $N_\mu^2$ object is a face on the process mesh;
-the fields $N_\mu\times N_G$ are split over the interpolation vectors.
+the fields $N_\mu\times N_G$ are split over the interpolation vectors, one q in memory.
 
-## 6 Limits
+## 7 Limits
 
 - One-shot, scalar charge RPA, time reversal, nonmagnetic semilocal DFT start. QSGW needs the
   stored bands subtracted as eigenstates of the DFT Hamiltonian; not implemented.
