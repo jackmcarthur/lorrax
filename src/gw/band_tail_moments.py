@@ -323,7 +323,7 @@ def _atom_program(x, w_basis, w, b, c, n_r, *, n_local, n_probe, rank):
 class AtomStates:
     """What a rank keeps of its own atoms to evaluate single states later."""
 
-    own: tuple                      # global atom numbers
+    own: tuple                      # global atom numbers (None: a repeat, not counted)
     g: list                         # (i, spin, a): the states in the local functions
     fold: list                      # (a, x, r): products phi_a b_x in the kernel basis
     c: list                         # (3, spin, spin, x, y)
@@ -365,7 +365,10 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
             jnp.asarray(u[a]) * jnp.asarray(phase)[jnp.asarray(k_of)][:, None, :],
             jnp.asarray(w_basis), jnp.asarray(w), jnp.asarray(np.pad(b.real, ((0, 0), (0, pad)))),
             jnp.asarray(c), float(n_r), n_local=_N_LOCAL, n_probe=_N_PROBE, rank=_RANK))
-    need = [int(np.sum(np.asarray(x["weight"]) > tol**2 * float(x["weight"][0]))) for x in built]
+    # From here on host arrays only: an array operation on some ranks and not on others
+    # would be a rank-divergent compilation.
+    built = [{k: np.asarray(v) for k, v in x.items()} for x in built]
+    need = [int(np.sum(x["weight"] > tol**2 * x["weight"][0])) for x in built]
     r = int(reduce(np.asarray(max(need, default=1), np.int64), "max"))
     r = min(-(-r // 8) * 8, _RANK)
     left_out = float(reduce(np.asarray(max([float(x["left_out"]) for x in built], default=0.0)),
@@ -379,13 +382,12 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
         if number is None:
             continue
         index[number, : len(idx)], position[number, : len(idx)] = idx, pos
-        basis[number] = np.asarray(x["basis"][:, :r])
-        kernel[:, :, number] = np.asarray(x["kernel"][:, :, :r, :r])
+        basis[number] = x["basis"][:, :r]
+        kernel[:, :, number] = x["kernel"][:, :, :r, :r]
     index, position, basis, kernel = (reduce(x, "sum") for x in (index, position, basis, kernel))
-    own = [(at, x) for at, x in zip(atoms, built) if at[0] is not None]
-    states = AtomStates(tuple(at[0] for at, _ in own), [x["g"] for _, x in own],
-                        [x["fold"][:, :, :r] for _, x in own],
-                        [jnp.asarray(at[4]) for at, _ in own], shift, n_r)
+    states = AtomStates(tuple(x[0] for x in atoms), [x["g"] for x in built],
+                        [x["fold"][:, :, :r] for x in built], [np.asarray(x[4]) for x in atoms],
+                        shift, n_r)
     return ([SphereKernels(index.astype(np.int32), position, basis, kernel[k])
              for k in range(n_set)], states, left_out)
 
@@ -407,10 +409,14 @@ def atom_state_values(pull, states: AtomStates):
 
     ``pull`` ``(e, 3, n_at, r, r)`` is the kernel part of :func:`closure_pull`.
     """
+    pull = np.asarray(pull)
     total = np.zeros((int(pull.shape[0]), len(states.shift)))
-    shift = jnp.asarray(states.shift)
     for a, g, fold, c in zip(states.own, states.g, states.fold, states.c):
-        total += np.asarray(_atom_values(pull[:, :, a], fold, c, g, shift))
+        # Every rank runs the program the same number of times.
+        part = np.asarray(_atom_values(*(jnp.asarray(x) for x in (
+            pull[:, :, a or 0], fold, c, g, states.shift))))
+        if a is not None:
+            total += part
     return total / states.n_r**2
 
 
