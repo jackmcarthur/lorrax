@@ -588,6 +588,15 @@ def test_p0_12c_fft_gamma_only_short_circuit_parity_and_zero_ffi(mesh_2x2, monke
         np.testing.assert_allclose(got_km, ref_km, atol=1e-14)
 
 
+def test_gamma_only_grid_is_refused_by_the_mathdx_router():
+    """The plane pair convolution (mode 6) cannot compile a length-1 FFT: (1,1,1) goes to XLA."""
+    from ffi import fft as F
+    smem = 163840
+    assert "length-1" in F.mathdx_refusal((1, 1, 1), optin=smem)
+    assert F.mathdx_refusal((4, 4, 1), optin=smem) == ""
+    assert F.mathdx_refusal((2, 1, 1), optin=smem) == ""
+
+
 # ---------------------------------------------------------------------------
 # Item 7: P0-13 (collectives._host_gather_limit + cached 1D broadcast mesh)
 # ---------------------------------------------------------------------------

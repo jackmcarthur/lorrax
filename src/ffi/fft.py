@@ -645,14 +645,17 @@ def mathdx_refusal(kgrid, *, kminor: bool = False, optin: int | None = None) -> 
 
     Decided from the grid and the device's opt-in shared memory per block
     (``optin``, default the attribute), so every rank of a job decides alike:
-    an axis above :data:`KCONV_AXIS_MAX`; a split-arm plane tile of 16
-    columns (every k-box mode's floor at ns <= 4) beyond the opt-in memory;
+    a one-point grid (cuFFTDx has no length-1 transform); an axis above
+    :data:`KCONV_AXIS_MAX`; a split-arm plane tile of 16 columns (every
+    k-box mode's floor at ns <= 4) beyond the opt-in memory;
     for the k-minor modes 4/5, which have no split arm, one k-box column
     beyond it; or a failed probe compile at startup.
     """
     if _MATHDX_DOWN:
         return _MATHDX_DOWN[0]
     nx, ny, nz = (int(v) for v in kgrid)
+    if nx * ny * nz == 1:
+        return "one k point needs no transform, and cuFFTDx has no length-1 FFT"
     if max(nx, ny, nz) > KCONV_AXIS_MAX:
         return f"an axis above {KCONV_AXIS_MAX}, the fp64 cuFFTDx thread-FFT limit"
     have = _optin_smem_bytes() if optin is None else int(optin)

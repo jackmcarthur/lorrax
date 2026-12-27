@@ -21,7 +21,7 @@ writing each operand once and cutting split-arm scratch to $\le 1$ GiB vs
 
 | Leg | Backend & routing rules |
 |---|---|
-| `CUDA` | `mathdx` (`liblorrax_ffi.so`): NVRTC cuFFTDx/headerless kernels. Falls back to `xla` (1 warning) when `mathdx_refusal` triggers: axis $> \texttt{KCONV\_AXIS\_MAX} = 40$, 16-col split plane tile $> \text{opt-in SMEM}$, 1-col k-minor tile $> \text{SMEM}$, or failed probe (`_MATHDX_DOWN`). |
+| `CUDA` | `mathdx` (`liblorrax_ffi.so`): NVRTC cuFFTDx/headerless kernels. Falls back to `xla` (1 warning) when `mathdx_refusal` triggers: a one-point grid, axis $> \texttt{KCONV\_AXIS\_MAX} = 40$, 16-col split plane tile $> \text{opt-in SMEM}$, 1-col k-minor tile $> \text{SMEM}$, or failed probe (`_MATHDX_DOWN`). |
 | `ROCM` | `kconv_backend` returns `'xla'` while supported factories route to hipRTC $O(N\log N)$ `kdft` (`liblorrax_ffi_rocm.so`): Modes 2–5 (axis $\le 128, N_k \le 10240$), Modes 7/9/11 (axis $\le 40, N_k \le 10240$, Mode 7 single arm, Mode 11 2-D $\le 24$), plain Modes 1/6, coprime Mode 10 (excl. 32), BSE outer (8×8 in half LDS). |
 | `cpu` | `plan`: XLA + FFTW3-ABI host handlers `lorrax_mklfft_{flat_k,gw_conv,kconv_klead,kconv_kminor}` ([Host FFTW3 binding](ffi_layout.md#3c-which-fft-engine-the-host-library-binds)). |
 | Other | `xla`: dense flat-k DFT GEMM up to `XLA_KDFT_MAX_NK` (`144` ROCm/CPU, `0` CUDA), `jnp.fft` above. |
