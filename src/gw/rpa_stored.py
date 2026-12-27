@@ -163,18 +163,20 @@ class Contraction:
                 continue
             v = combine(inner.matrix(term.f), inner.rows, mesh, conj=True)
             if "main" in rows:
-                outer = combine(to_bands * jnp.asarray(term.g)[:, None], s.bands.rows, mesh,
-                                conj=True)
-                t, y = s.run(rows["main"], v, outer)
-                del outer
-                self._rotate_bands(term, t)
                 if respond:
+                    outer = combine(to_bands * jnp.asarray(term.g)[:, None], s.bands.rows, mesh,
+                                    conj=True)
+                    t, y = s.run(rows["main"], v, outer)
                     self._rotate_occupied(term, inner, y)
+                    del outer, y
+                else:
+                    t = s.run.inner(rows["main"], v)
+                self._rotate_bands(term, t)
                 if np.any(term.g[:, :s.occupied.count]):
                     weight = states_weight(s.occupied, term.g[:, :n_occ]) / s.n_k
                     self.final = self.final + combine(s.occupied.points, t, mesh) * jnp.asarray(
                         weight)[..., None]
-                del t, y
+                del t
             g = jnp.asarray(empty * term.g / s.n_k)[..., None]
             if "first" in rows:
                 self._couple(0, s.run.inner(rows["first"], v), g)

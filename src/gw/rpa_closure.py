@@ -337,7 +337,7 @@ def _table_program(mesh, grid):
 
 
 def orbital_sets(preparation, states: ClosureStates, weights, spheres, *, unit: float) -> tuple:
-    """``(Atoms, [OrbitalSet])`` for ``weights`` ``(set, n_k, n)``, all of them positive.
+    """``(Atoms, [OrbitalSet])`` for ``weights`` ``(set, n_k, n)``, none negative.
 
     As :func:`gw.band_tail_crystal.build_crystal` does for occupied bands; ``states.weight`` and
     ``states.atoms`` are not read.  ``unit`` (Ry) is the edge of these states' transitions.
@@ -359,11 +359,15 @@ def orbital_sets(preparation, states: ClosureStates, weights, spheres, *, unit: 
         on = np.asarray(here(on))                                   # (n, k, 2, atom, point)
         u = [np.moveaxis(on[:, :, :, a or 0], 2, 0).transpose(0, 2, 1, 3).reshape(
             2, n_k * n, 1, -1) for a in share.own]
-        basis, kernels, _, left_out = btm.sphere_kernels(
+        flat = np.asarray(weights).reshape(len(weights), -1)
+        some = flat.sum(axis=1) > 0.0                               # a set may be empty
+        basis, found, _, left_out = btm.sphere_kernels(
             (spheres.k_crys, np.repeat(np.arange(n_k), n), states.energy.reshape(-1), u), own,
             n_atoms=share.n_atoms, n_r=int(np.prod(grid)), e_ref=levels.top_ry,
-            weights=np.asarray(weights).reshape(len(weights), -1), n_s=len(own[0][1]), unit=unit,
-            tol=_KERNEL_TOL, reduce=lambda x, _op: _largest(x), gather=share.gather)
+            weights=flat[some], n_s=len(own[0][1]), unit=unit, tol=_KERNEL_TOL,
+            reduce=lambda x, _op: _largest(x), gather=share.gather)
+        kernels = np.zeros((len(weights), *found.shape[1:]))
+        kernels[some] = found
         if not left_out <= 10.0 * _KERNEL_TOL:
             raise ValueError(
                 f"GATE sigma_density_orbitals: got: {left_out:.1e} of the external states' weight on "
