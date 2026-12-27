@@ -77,13 +77,13 @@ def star_average(x, energy, irr_idx, *, tol: float = 1.0e-6):
     return out
 
 
-def _closure_part(tail, s_l, irr_idx, mesh_xy):
+def _closure_part(tail, s_l, root_inv, irr_idx, mesh_xy):
     """``(1/N_k) sum_q sum_l Tr[S_l <F psi_n|(H-E)^l|F psi_n>]`` and its derivative in X."""
     crystal, orb = tail.fields.crystal, tail.fields.crystal.orbitals
     n_ext = int(np.flatnonzero(orb.window.any(axis=0)).max()) + 1
     n_ext = max(n_ext, tail.n_external)
     states = [(k, g, c[:n_ext], f[:n_ext], e[:n_ext]) for k, g, c, f, e in orb.states]
-    tables = tail.fields.pull(s_l, tail.wedge.star_sizes())
+    tables = tail.fields.pull(s_l, tail.wedge.star_sizes(), root_inv)
     x = btm.state_values(tables[0], states, crystal.potential, cart=crystal.cart)
     if crystal.spheres:
         from .band_tail import _rank_reduce
@@ -130,20 +130,16 @@ def internal_electron_sigma(tail, ops, wfns, meta, mesh_xy, *, root, root_inv, t
                         label="band tail: internal electrons, matrices"):
         s = stationary_moments(ops, trials, COMMON_POLES, vectors=vectors, energies=energies,
                                residues=residues)
-        # The fields F are not orthonormal and carry Ry^l: undo the frame and the units.
-        closure, stored = [], []
-        for power, x in enumerate(s):
-            x = x / tail.edge_ry**power
-            closure.append(hermitian(ops, ops.mm(ops.mm(root_inv, x), root_inv)))
-            stored.append(_project_symmetry(
-                hermitian(ops, ops.mm(ops.mm(root, x), root)), tail.wedge, meta, sym))
+        closure = [x / tail.edge_ry**power for power, x in enumerate(s)]
+        stored = [_project_symmetry(hermitian(ops, ops.mm(ops.mm(root, x), root)),
+                                    tail.wedge, meta, sym) for x in closure]
         del s
         jax.block_until_ready((closure, stored))
         t = time.monotonic()
         walls["electron matrices"] = t - started
     with timing.section("band_tail.electron_closure", announce=True,
                         label="band tail: internal electrons, closure"):
-        full = _closure_part(tail, closure, np.asarray(sym.irr_idx_k), mesh_xy)
+        full = _closure_part(tail, closure, root_inv, np.asarray(sym.irr_idx_k), mesh_xy)
         del closure
         walls["electron closure"] = time.monotonic() - t
         t = time.monotonic()

@@ -478,51 +478,82 @@ def _zeta_reader(zeta_source, meta, mesh_xy):
 # The potentials of the interpolation vectors against the orbital tables
 # ---------------------------------------------------------------------------
 #
-# Both programs below hold one row ``zeta_q`` (N_mu/P, N_G) and small blocks.  Each
-# rank transforms its own fields; the products over mu are formed block by block with
-# one all-gather (forward) or one reduce-scatter (transpose).
+# The programs below hold one row ``zeta_q`` (N_mu/P, N_G) and small blocks.  Each rank
+# transforms its own fields, ``block`` at a time.  The products over mu are formed for
+# ``per`` such blocks together, with one all-gather (forward) or one reduce-scatter
+# (transpose), so that they are wide enough to run at matrix-product speed.
 
 _AXES = ("x", "y")
 
 
-def _split_blocks(z, block: int):
+@lru_cache(maxsize=4)
+def _normalize_program(mesh_xy, panel: int):
+    """``sum_mu zeta_mu (H^-1)_(mu nu)``: Coulomb-orthonormal interpolation vectors."""
+    def local(zeta, r):                                 # r (nu local, mu) = (H^-1)^T
+        z = zeta[0]
+        return jnp.concatenate([
+            r @ jax.lax.all_gather(z[:, lo:lo + panel], _AXES, axis=0, tiled=True)
+            for lo in range(0, z.shape[1], panel)], axis=1)[None]
+    return jax.jit(jax.shard_map(local, mesh=mesh_xy, in_specs=(_BY_MU, P(_AXES, None)),
+                                 out_specs=_BY_MU, check_vma=False))
+
+
+@lru_cache(maxsize=4)
+def _transposed_rows(mesh_xy):
+    return jax.jit(lambda a: a.T, out_shardings=NamedSharding(mesh_xy, P(_AXES, None)))
+
+
+def _split_blocks(z, block: int, per: int):
+    """``(groups, per, block, G)`` with zero fields as padding."""
     n = z.shape[0]
-    n_b = -(-n // block)
-    return jnp.pad(z, ((0, n_b * block - n), (0, 0))).reshape(n_b, block, -1), n_b
+    n_p = -(-n // (block * per))
+    return jnp.pad(z, ((0, n_p * per * block - n), (0, 0))).reshape(n_p, per, block, -1), n_p
+
+
+def _fields_on_atoms(groups, v, g, q, sphere, n, kw):
+    """The nonlocal columns of ``left`` for all local fields, ``(n, n_at * r)``."""
+    n_g = groups.shape[-1]
+    return jax.lax.map(
+        lambda x: btm.closure_left(x * v, g, q, sphere=sphere, **kw)[:, n_g:],
+        groups.reshape(-1, *groups.shape[2:])).reshape(
+            groups.shape[0] * groups.shape[1] * groups.shape[2], -1)[:n]
 
 
 @lru_cache(maxsize=8)
-def _moment_program(mesh_xy, grid, plan, block: int, n_sets: int, with_sphere: bool):
+def _moment_program(mesh_xy, grid, plan, block: int, per: int, n_sets: int, with_sphere: bool):
     """``M_kappa[mu, nu]`` of every orbital set, as rows ``(set, kappa, mu_local, nu)``.
 
     The second set, the external window, gets the smooth measure of :meth:`_Fields.prior`
     on top, ``smooth`` ``(4, G)`` between the fields.
     """
+    n_k = n_sets * btm.N_MOMENTS
+
     def local(zeta, v, g, mask, q, tables, spheres, cart, smooth):
         z = zeta[0]
         n, n_g = z.shape
         kw = dict(grid=grid, plan=plan, mask=mask)
-        blocks, n_b = _split_blocks(z, block)
-        shared = spheres[0] if with_sphere else None
-        on_b = jax.lax.map(lambda x: btm.closure_left(
-            x * v, g, q, sphere=shared, **kw)[:, n_g:], blocks).reshape(n_b * block, -1)[:n]
+        groups, _ = _split_blocks(z, block, per)
+        on_b = _fields_on_atoms(groups, v, g, q, spheres[0] if with_sphere else None, n, kw)
 
-        def one(x):
+        def rights(x):
             out = []
             for s in range(n_sets):
-                right = btm.closure_rows(x * v, g, q, theta=tables[s], cart=cart,
-                                         sphere=spheres[s] if with_sphere else None, **kw)[1]
-                if s == 1:
-                    right = right.at[..., :n_g].add(smooth[:, None, :] * (x * v))
-                for kappa in range(btm.N_MOMENTS):
-                    r = jax.lax.all_gather(right[kappa], _AXES, axis=0, tiled=False)
-                    r = r.reshape(-1, r.shape[-1])                       # (P * block, x)
-                    # left = (v zeta, on_b); v goes with the right factor.
-                    m = jnp.conj(z) @ (r[:, :n_g] * v).T + jnp.conj(on_b) @ r[:, n_g:].T
-                    out.append(m.reshape(n, -1, block))
-            return jnp.stack(out)                                        # (set kappa, n, P, block)
-        m = jax.lax.map(one, blocks)                                     # (n_b, sk, n, P, block)
-        m = jnp.moveaxis(m, 0, 3).reshape(m.shape[1], n, m.shape[3], -1)[..., :n]
+                r = btm.closure_rows(x * v, g, q, theta=tables[s], cart=cart,
+                                     sphere=spheres[s] if with_sphere else None, **kw)[1]
+                out.append(r.at[..., :n_g].add(smooth[:, None, :] * (x * v)) if s == 1 else r)
+            return jnp.concatenate(out)                                  # (set kappa, block, x)
+
+        def one(xs):
+            r = jnp.moveaxis(jax.lax.map(rights, xs), 1, 0).reshape(n_k, per * block, -1)
+            out = []
+            for a in r:
+                a = jax.lax.all_gather(a, _AXES, axis=0, tiled=True)     # (P * per * block, x)
+                # left = (v zeta, on_b); v goes with the right factor.
+                m = jnp.conj(z) @ (a[:, :n_g] * v).T + jnp.conj(on_b) @ a[:, n_g:].T
+                out.append(m.reshape(n, -1, per * block))
+            return jnp.stack(out)                                        # (sk, n, P, panel)
+        m = jnp.moveaxis(jax.lax.map(one, groups), 0, 3)                 # (sk, n, P, groups, panel)
+        m = m.reshape(n_k, n, m.shape[2], -1)[..., :n]
         return m.reshape(n_sets, btm.N_MOMENTS, 1, n, -1)
     rep = P()
     return jax.jit(jax.shard_map(
@@ -531,7 +562,7 @@ def _moment_program(mesh_xy, grid, plan, block: int, n_sets: int, with_sphere: b
 
 
 @lru_cache(maxsize=8)
-def _pull_program(mesh_xy, grid, plan, block: int, with_sphere: bool):
+def _pull_program(mesh_xy, grid, plan, block: int, per: int, with_sphere: bool):
     """The transpose: tables that turn ``sum_kappa Tr[S_kappa M_kappa]`` into orbital sums."""
     from lxkit import ordered_psum, ordered_psum_scatter
 
@@ -539,36 +570,38 @@ def _pull_program(mesh_xy, grid, plan, block: int, with_sphere: bool):
         z = zeta[0]
         n, n_g = z.shape
         kw = dict(grid=grid, plan=plan, mask=mask)
-        blocks, n_b = _split_blocks(z, block)
-        n_p = s_rows.shape[-1] // n
-        on_b = jax.lax.map(lambda x: btm.closure_left(
-            x * v, g, q, sphere=sphere if with_sphere else None, **kw)[:, n_g:],
-            blocks).reshape(n_b * block, -1)[:n]
-        # (kappa, n, P, n_b, block): S[mu local, nu] with nu cut like the fields.
-        s = s_rows.reshape(btm.N_MOMENTS, n, n_p, n)
-        s = jnp.pad(s, ((0, 0), (0, 0), (0, 0), (0, n_b * block - n)))
-        s = jnp.moveaxis(s.reshape(btm.N_MOMENTS, n, n_p, n_b, block), 3, 0)
+        groups, n_p = _split_blocks(z, block, per)
+        sphere = sphere if with_sphere else None
+        on_b = _fields_on_atoms(groups, v, g, q, sphere, n, kw)
+        ranks, panel = s_rows.shape[-1] // n, per * block
+        # (groups, kappa, n, P, panel): S[mu local, nu] with nu cut like the fields.
+        s = jnp.pad(s_rows.reshape(btm.N_MOMENTS, n, ranks, n),
+                    ((0, 0), (0, 0), (0, 0), (0, n_p * panel - n)))
+        s = jnp.moveaxis(s.reshape(btm.N_MOMENTS, n, ranks, n_p, panel), 3, 0)
 
-        def one(carry, args):
-            x, s_b = args
-            y = []
-            for kappa in range(btm.N_MOMENTS):
-                a = s_b[kappa].reshape(n, -1).T                          # (P * block, mu)
-                part = jnp.concatenate([(a @ z) * v, a @ on_b], axis=-1)
-                y.append(ordered_psum_scatter(part.reshape(n_p, block, -1), _AXES,
-                                              scatter_dimension=0, tiled=False))
-            y = jnp.stack(y).reshape(btm.N_MOMENTS, block, -1)
+        def fft_block(carry, args):
+            x, y = args
             # Value: S_m with M_m.  Slope d/dx of sum_l x^l S_l: (m + 1) S_(m+1) with M_m.
             slope = jnp.stack([(m + 1.0) * y[m + 1] if m + 1 < btm.N_MOMENTS
                                else jnp.zeros_like(y[0]) for m in range(btm.N_MOMENTS)])
             out = btm.closure_pull(jnp.stack([y, slope]), x * v, g, q, cart=cart,
-                                   sphere=sphere if with_sphere else None, **kw)
+                                   sphere=sphere, **kw)
             return jax.tree.map(jnp.add, carry, tuple(t for t in out if t is not None)), None
+
+        def one(carry, args):
+            xs, s_b = args
+            y = []
+            for a in s_b:
+                a = a.reshape(n, -1).T                                   # (P * panel, mu)
+                part = jnp.concatenate([(a @ z) * v, a @ on_b], axis=-1)
+                y.append(ordered_psum_scatter(part, _AXES, scatter_dimension=0, tiled=True))
+            y = jnp.moveaxis(jnp.stack(y).reshape(btm.N_MOMENTS, per, block, -1), 1, 0)
+            return jax.lax.scan(fft_block, carry, (xs, y))[0], None
         zero = (jnp.zeros((2, btm.N_LEFT, btm.N_ORB, int(np.prod(grid)))),)
         if with_sphere:
             r = sphere[2].shape[2]
             zero += (jnp.zeros((2, 3, sphere[0].shape[0], r, r)),)
-        total, _ = jax.lax.scan(one, zero, (blocks, s))
+        total, _ = jax.lax.scan(one, zero, (groups, s))
         return ordered_psum(total, _AXES)
     rep = P()
     return jax.jit(jax.shard_map(
@@ -578,7 +611,10 @@ def _pull_program(mesh_xy, grid, plan, block: int, with_sphere: bool):
 
 
 class _Fields:
-    """``F_mu = v zeta_mu`` for every row of V, and the two programs that use them."""
+    """``F_nu = sum_mu v zeta_mu (H^-1)_(mu nu)`` for every row of V, and what is made of them.
+
+    ``root_inv`` = H^-1 = V^(-1/2) as ``(nq, mu, mu)`` faces is passed to each call.
+    """
 
     def __init__(self, crystal: _Crystal, op, wfn, meta, config, *, zeta_source, mesh_xy):
         from common.collectives import device_put_process_local, device_put_process_local_cached
@@ -615,9 +651,11 @@ class _Fields:
         self._put_large = partial(device_put_process_local, sharding=rep)
         n_x = int(g_all.shape[-1]) + (crystal.spheres[0].rows if crystal.spheres else 0)
         # At most about 1 GiB of the 27 complex fields per interpolation vector, and of
-        # one gathered factor (P * block, x).
-        self.block = int(np.clip(min(2**30 // (27 * 16 * int(np.prod(crystal.grid))),
-                                     2**30 // (16 * int(mesh_xy.size) * n_x)), 1, 32))
+        # the eight right factors of one panel.
+        ranks = int(mesh_xy.size)
+        self.block = int(np.clip(2**30 // (27 * 16 * int(np.prod(crystal.grid))), 1, 32))
+        panel = min(max(256 // ranks, 32), max(1, 2**30 // (8 * 16 * n_x)))
+        self.per = max(1, panel // self.block)
 
     def close(self):
         self._close()
@@ -625,6 +663,10 @@ class _Fields:
     def _row(self, iq: int):
         return (self._put(self.v[iq]), self._put(self.g[iq].T.astype(np.int32)),
                 self._put(self.live[iq]), self._put(self.q[iq]))
+
+    def _normalized(self, iq: int, root_inv):
+        return _normalize_program(self.mesh, 2048)(
+            self._read(iq), _transposed_rows(self.mesh)(root_inv[iq]))
 
     def _sphere(self, s):
         return tuple(self._put_large(np.asarray(x)) for x in (
@@ -651,18 +693,18 @@ class _Fields:
             q2, kinetic[on], orb.internal_edge_ry + orb.top_ry - energy[on],
             orb.window[on] / len(orb.states))
 
-    def moments(self):
+    def moments(self, root_inv):
         """``out[set][kappa]``: ``(nq, mu, mu)`` faces of the closure moments, Ry units."""
         c = self.crystal
         smooth = self.prior()
         spheres = tuple(self._sphere(s) for s in c.spheres)
-        program = _moment_program(self.mesh, c.grid, self.plan, self.block, len(c.tables),
-                                  bool(spheres))
+        program = _moment_program(self.mesh, c.grid, self.plan, self.block, self.per,
+                                  len(c.tables), bool(spheres))
         cart, parts = self._put(c.cart), []
         tables = tuple(self._put_large(np.asarray(t)) for t in c.tables)
         c.tables.clear()                                    # not needed again
         for iq in range(self.n_q):
-            rows = program(self._read(iq), *self._row(iq), tables, spheres, cart,
+            rows = program(self._normalized(iq, root_inv), *self._row(iq), tables, spheres, cart,
                            self._put(smooth[:, iq]))
             parts.append(_rows_to_faces(self.mesh)(rows))
             del rows
@@ -670,15 +712,15 @@ class _Fields:
         return [[_stack_q([p[s, k] for p in parts], self.mesh) for k in range(btm.N_MOMENTS)]
                 for s in range(n_sets)]
 
-    def pull(self, s_kappa, weights):
+    def pull(self, s_kappa, weights, root_inv):
         """Tables of ``sum_q weights[q] sum_kappa Tr[S_kappa M_kappa]`` and of its slope."""
         c = self.crystal
         sphere = self._sphere(c.spheres[0]) if c.spheres else ()
-        program = _pull_program(self.mesh, c.grid, self.plan, self.block, bool(sphere))
+        program = _pull_program(self.mesh, c.grid, self.plan, self.block, self.per, bool(sphere))
         cart, total = self._put(c.cart), None
         for iq in range(self.n_q):
             s = _faces_to_rows(self.mesh)([x[iq] for x in s_kappa], float(weights[iq]))
-            part = program(self._read(iq), s, *self._row(iq), sphere, cart)
+            part = program(self._normalized(iq, root_inv), s, *self._row(iq), sphere, cart)
             total = part if total is None else jax.tree.map(jnp.add, total, part)
             jax.block_until_ready(total)
         return [np.asarray(x) for x in total]               # replicated -> this rank's host copy
@@ -762,18 +804,13 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored):
     return samples
 
 
-def _frame_moments(ops: DenseOps, closure, stored, root, root_inv, edge: float) -> list:
-    """Closure minus stored bands between Coulomb-orthonormal fields, energies over the edge."""
-    out = []
-    for kappa in range(btm.N_MOMENTS):
-        m = ops.mm(ops.mm(root_inv, closure[kappa]), root_inv)
-        m = m - ops.mm(ops.mm(root, stored[kappa]), root)
-        out.append(hermitian(ops, m) / edge**kappa)
-    return out
+def _tail_moments(ops: DenseOps, closure, stored, root, edge: float) -> list:
+    """Closure minus stored bands, energies over the edge."""
+    return [hermitian(ops, m - ops.mm(ops.mm(root, x), root)) / edge**kappa
+            for kappa, (m, x) in enumerate(zip(closure, stored))]
 
 
-def _trial_moments(ops: DenseOps, closure, stored, root, root_inv, edge: float,
-                   first: float) -> list:
+def _trial_moments(ops: DenseOps, closure, stored, root, edge: float, first: float) -> list:
     """The measure whose Ritz vectors serve as trial functions of the internal electrons.
 
     It is the average external state's: closure minus stored bands, plus a part of the
@@ -783,7 +820,7 @@ def _trial_moments(ops: DenseOps, closure, stored, root, root_inv, edge: float,
     the lowest excitation energy ``first`` of the external window as the edge.  The
     trial enters to second order only (docs/theory/band-tail.md).
     """
-    moments = _frame_moments(ops, closure, stored, root, root_inv, edge)
+    moments = _tail_moments(ops, closure, stored, root, edge)
     r = edge / first
     moments[0], _ = confine_zeroth(ops, [m * r**k for k, m in enumerate(moments)])
     return moments
@@ -823,8 +860,12 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
         crystal = _crystal(wfn, sym, meta, config, orb, mesh_xy=mesh_xy, receipt=receipt)
         t = lap("orbital tables", started)
     with timing.section("band_tail.closure", announce=True, label="band tail: closure moments"):
+        bank = dict(coulomb=_coulomb_resource(V_q, meta, sym, mesh_xy),
+                    identity=dict(purpose="band_tail"))
+        root, root_inv, _ = response_coulomb_powers(
+            meta, config, mesh_xy=mesh_xy, bank_io=bank, q_span=(0, int(qids.size)))
         fields = _Fields(crystal, op, wfn, meta, config, zeta_source=zeta_source, mesh_xy=mesh_xy)
-        full = fields.moments()
+        full = fields.moments(root_inv)
         jax.block_until_ready(full)
         t = lap("closure moments", t)
     meta.tangential_capacity.live_stages = ()
@@ -837,14 +878,10 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
         jax.block_until_ready(stored)
         t = lap("stored bands", t)
     with timing.section("band_tail.algebra", announce=True, label="band tail: static response"):
-        bank = dict(coulomb=_coulomb_resource(V_q, meta, sym, mesh_xy),
-                    identity=dict(purpose="band_tail"))
-        root, root_inv, _ = response_coulomb_powers(
-            meta, config, mesh_xy=mesh_xy, bank_io=bank, q_span=(0, int(qids.size)))
         n = int(meta.mu_basis.n_packed)
         ops = face_ops(mesh_xy, n, local=dense_layout(meta, config, mesh_xy, n) == "local")
         edge = orb.edge_ry
-        moments = _frame_moments(ops, full[0], stored[0], root, root_inv, edge)
+        moments = _tail_moments(ops, full[0], stored[0], root, edge)
         moments[0], outside = confine_zeroth(ops, moments)
         g_s = 2.0 / max(1, int(meta.nspinor_wfnfile))
         weak, change = tail_kernels(ops, moments, g_s, edge)
@@ -860,8 +897,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
         held=dict(root=root, root_inv=root_inv, weak=weak, change=tuple(change)))
     if line:
         with timing.section("band_tail.trial", announce=True, label="band tail: trial functions"):
-            window = _trial_moments(ops, full[1], stored[1], root, root_inv, edge,
-                                    orb.first_ry)
+            window = _trial_moments(ops, full[1], stored[1], root, edge, orb.first_ry)
             del full, stored, moments
             tail.held["trials"] = [ritz_vectors(ops, window, g) for g in COMMON_POLES]
             tail.fields = fields
