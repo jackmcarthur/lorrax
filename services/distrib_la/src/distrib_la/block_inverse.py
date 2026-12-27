@@ -65,13 +65,13 @@ def block_inverse_local(a, *, hermitian: bool = True):
     again as the recursion, but a program of fixed small size, whatever ``n``.
     """
     n = int(a.shape[-1])
-    nb = min(_SWEEP_EXTENT, n)
-    steps = -(-n // nb)
-    pad = steps * nb - n
+    width = min(_SWEEP_EXTENT, n)
+    steps = -(-n // width)
+    pad = steps * width - n
     if pad:                                                         # ones on the new diagonal
         a = jnp.pad(a, ((0, 0), (0, pad), (0, pad)))
         a = a + jnp.diag(jnp.r_[jnp.zeros(n), jnp.ones(pad)]).astype(a.dtype)
-    one = jnp.broadcast_to(jnp.eye(nb, dtype=a.dtype), (a.shape[0], nb, nb))
+    one = jnp.broadcast_to(jnp.eye(width, dtype=a.dtype), (a.shape[0], width, width))
 
     def small(d):
         if not hermitian:
@@ -80,10 +80,10 @@ def block_inverse_local(a, *, hermitian: bool = True):
         return _dagger(low) @ low
 
     def sweep(m, k):
-        lo = k * nb
-        col = lax.dynamic_slice_in_dim(m, lo, nb, axis=2)
-        row = lax.dynamic_slice_in_dim(m, lo, nb, axis=1)
-        d = small(lax.dynamic_slice_in_dim(col, lo, nb, axis=1))
+        lo = k * width
+        col = lax.dynamic_slice_in_dim(m, lo, width, axis=2)
+        row = lax.dynamic_slice_in_dim(m, lo, width, axis=1)
+        d = small(lax.dynamic_slice_in_dim(col, lo, width, axis=1))
         right = d @ row
         left = col @ d
         m = m - col @ right

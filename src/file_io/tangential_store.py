@@ -1274,12 +1274,13 @@ def _finalize_model(path, *, meta, header, basis=None, device_counts=None, pendi
         return json.loads(hdr_json_str)
 
 
-#: Payload digests this process computed while finalizing a model file, keyed
-#: by the finalized file's generation (resolved path, inode, size, mtime_ns).
+#: Payload digests this process computed while finalizing or validating a model
+#: file, keyed by the file's generation (resolved path, inode, size, mtime_ns).
 #: An SC map's Sigma validates the model its own constructor finalized seconds
 #: earlier; an unchanged generation reuses that digest instead of a second full
-#: payload read and hash (Na 8^3: ~0.8 s of idle devices per map).  Any rewrite
-#: changes the key, and a file from another process is always re-hashed.
+#: payload read and hash (Na 8^3: ~0.8 s of idle devices per map; Si 128 atoms,
+#: 8.7 GB on Lustre, whose mtime still moves after the close: 6 s per reader).
+#: Any rewrite changes the key, and a file from another process is hashed once.
 _FINALIZED_DIGESTS: dict = {}
 #: Per-path in-flight canonical row digests accumulated during direct writes so
 #: ``_finalize_model`` never re-reads the factor dataset it just wrote.
@@ -1564,7 +1565,7 @@ def _file_generation(path):
 
 
 def _record_finalized_digest(path, digest):
-    """Remember the payload digest of the file generation this process just finalized."""
+    """Remember the payload digest of the file generation this process just hashed."""
     try:
         _maybe_register_tangential_cache_hook()
         _FINALIZED_DIGESTS[_file_generation(path)] = digest
@@ -1810,6 +1811,7 @@ def validate_tangential_model(path, *, expected_identity, mesh_xy, capacity=None
         return header  # this process hashed exactly this generation when it finalized it
     if _model_digest(path, header, mesh_xy, capacity=capacity) != header["digest"]:
         _refuse("model payload/identity digest mismatch")
+    _record_finalized_digest(path, header["digest"])
     return header
 
 
