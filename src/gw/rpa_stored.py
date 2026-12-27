@@ -126,7 +126,8 @@ def response_terms(states: States, rule):
 
 
 def empty_bands(states: States) -> np.ndarray:
-    return (np.arange(states.bands.energy.shape[1]) >= states.occupied.count) * 1.0
+    n_k, n = states.bands.energy.shape
+    return np.tile((np.arange(n) >= states.occupied.count) * 1.0, (n_k, 1))
 
 
 class Contraction:
