@@ -154,4 +154,5 @@ the fields $N_\mu\times N_G$ are split over the interpolation vectors.
   basis lacks the states above its cutoff.
 - The q → 0 head and wings use the stored bands. The tail's share there is of order
   $\vert p\vert^2/\Delta^3$.
-- The persisted `W0_qmunu` does not contain the tail.
+- The persisted static `W0_qmunu` is $\tilde V+W_c[\tilde V]$, the full static W with the tail; the
+  bare `V_qmunu` beside it is unchanged.

@@ -2207,6 +2207,11 @@ def restart_static_w(
         return None
     if not mode.is_pole_route:
         return W_by_role.get("static", V_q)
+    band_tail = W_by_role.get("_band_tail") if isinstance(W_by_role, dict) else None
+    if band_tail is not None:
+        # The static W with the bands above number_bands is V~ + W_c[V~], both built on
+        # the tail-weakened Coulomb matrix (docs/theory/band-tail.md, BT 6).
+        V_q = band_tail.v_screen
     from .gw_config import folds_scalar_head
 
     why = None
