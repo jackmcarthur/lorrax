@@ -35,8 +35,10 @@ _FACE = P(None, "x", "y")
 #: last entry leaves it out, a tail of zero.
 _REGULAR_CHOICES = ((1.0, 0.01, 0.0), (1.0, 0.01, 1.0e-4), (1.0, 0.01, 1.0e-3),
                     (1.0, 0.1, 1.0e-2), (0.0, 0.01, 1.0e-4))
-#: The static response of a tail is positive.  Below this negative value it is refused.
-_LEAST_RESPONSE = -1.0e-3
+#: The static response of a tail is positive.  Below this negative value it is refused
+#: (small noisy negative modes in ``(-0.1, 0)`` are projected cleanly to 0 by
+#: :func:`solvers.moment_tail.positive_part` instead of discarding the entire q-point's tail).
+_LEAST_RESPONSE = -0.1
 #: Energies (over the edge) and shares of the regular part.
 _REGULAR = ((1.0, 0.85), (7.0, 0.15))
 _REG_INV_SUM = sum(c / x for x, c in _REGULAR)
@@ -162,6 +164,14 @@ def _sound_program(mesh, count: int):
                    out_shardings=NamedSharding(mesh, P()))
 
 
+@lru_cache(maxsize=4)
+def _finite_rows_program(mesh):
+    def local(a):
+        return lax.pmin(jnp.all(jnp.isfinite(a), axis=(1, 2)).astype(jnp.int32), ("x", "y"))
+    return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
+                   out_shardings=NamedSharding(mesh, P()))
+
+
 @lru_cache(maxsize=2)
 def _pick_program(mesh):
     def local(done, old, new):
@@ -222,7 +232,8 @@ def face_ops(mesh) -> DenseOps:
                     cholesky=partial(distrib_la.block_cholesky, mesh=mesh), lin=lin, lift=lift,
                     herm=_herm_program(mesh), first_sound=first_sound, top=_top_program(mesh),
                     norm_bound=_norm_bound_program(mesh), col_scale=_col_scale_program(mesh),
-                    conj_mul_add=_conj_mul_add_program(mesh))
+                    conj_mul_add=_conj_mul_add_program(mesh),
+                    all_finite=_finite_rows_program(mesh))
 
 
 # ---------------------------------------------------------------------------

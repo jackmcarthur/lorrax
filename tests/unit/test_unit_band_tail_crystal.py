@@ -479,3 +479,57 @@ def test_orbital_blocks_and_share_on_2x2_mesh_and_crystal_spill(cpu_mesh_1x1, cp
     b_g = load_orbital_blocks(wfn_g, np.zeros((1, 16)), mesh=SimpleNamespace(size=4),
                               grid=wfn_g.grid, per_orbital_bytes=1.0)
     assert b_g.width == 4 and b_g.steps == 1
+
+
+def test_crystal_to_host_and_to_device_deduplicate_aliased_arrays(monkeypatch, cpu_mesh_1x1):
+    """Regression: both identical objects and distinct jax.Array wrappers sharing one underlying
+    PJRT buffer (like everywhere(projectors.cover, mesh) on 1-local-device ranks) must spill
+    cleanly before any device buffer is deleted, and restore once in to_device()."""
+    import common.collectives as collectives
+    from gw.band_tail_crystal import Crystal, Levels, everywhere
+
+    shared = jnp.arange(24, dtype=jnp.int32).reshape(12, 2)
+    # Distinct Python jax.Array wrapping the SAME underlying PJRT buffer via put_local_device_shards.
+    wrapped = everywhere(shared, cpu_mesh_1x1)
+    other = jnp.ones((4,), dtype=jnp.float64)
+    deleted_ptrs: set[int] = set()
+    consumed: set[int] = set()
+
+    class _FakeSpill:
+        def __init__(self, arr):
+            self.arr = np.asarray(arr)
+            self.shards = [(0, self.arr)]
+
+    def _buf_key(arr):
+        return int(arr.unsafe_buffer_pointer()) if hasattr(arr, "unsafe_buffer_pointer") else id(arr)
+
+    def _fake_spill(arr, *, delete=True):
+        if arr.is_deleted() or _buf_key(arr) in deleted_ptrs:
+            raise RuntimeError(f"Array has been deleted with shape={arr.shape}")
+        if delete:
+            deleted_ptrs.add(_buf_key(arr))
+        return _FakeSpill(arr)
+
+    def _fake_restore(handle, *, consume=False):
+        if id(handle) in consumed:
+            raise RuntimeError("HostSpill already consumed")
+        if consume:
+            consumed.add(id(handle))
+        return jnp.asarray(handle.arr)
+
+    monkeypatch.setattr(collectives, "spill_to_host", _fake_spill)
+    monkeypatch.setattr(collectives, "restore_from_host", _fake_restore)
+    monkeypatch.setattr(collectives, "is_host_spill", lambda x: isinstance(x, _FakeSpill))
+
+    levels = Levels(np.zeros((1, 2)), np.zeros((1, 2)), np.ones((1, 2)), np.ones((1, 2)),
+                    None, 1.0, 2.0, 2, 2, 2.0)
+    other_nbytes = int(other.nbytes)
+    crys = Crystal((2, 2, 2), levels, None, [shared, other], [wrapped, wrapped], [], None, 1.0)
+    parked = crys.to_host()
+    assert shared.is_deleted() and wrapped.is_deleted() and other.is_deleted()
+    assert crys.atoms[0] is crys.atoms[1]
+    assert parked > other_nbytes
+    crys.to_device(cpu_mesh_1x1)
+    assert crys.atoms[0] is crys.atoms[1]
+    np.testing.assert_array_equal(np.asarray(crys.hamiltonian[0]), np.arange(24).reshape(12, 2))
+    np.testing.assert_array_equal(np.asarray(crys.atoms[0]), np.arange(24).reshape(12, 2))

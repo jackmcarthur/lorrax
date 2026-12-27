@@ -300,7 +300,24 @@ class Laps:
 
 
 def _to_host(tree):
-    return jax.tree.map(collectives.spill_to_host, tree)
+    spilled: dict[int, object] = {}
+    to_delete: list[jax.Array] = []
+
+    def _one(leaf):
+        key = id(leaf)
+        if key not in spilled:
+            res = collectives.spill_to_host(leaf, delete=False)
+            spilled[key] = res
+            if (isinstance(leaf, jax.Array)
+                    and not any(isinstance(buf, jax.Array) for _, buf in getattr(res, "shards", ()))):
+                to_delete.append(leaf)
+        return spilled[key]
+
+    out = jax.tree.map(_one, tree, is_leaf=_is_spill)
+    for arr in to_delete:
+        if not arr.is_deleted():
+            arr.delete()
+    return out
 
 
 def _is_spill(x) -> bool:
@@ -308,8 +325,15 @@ def _is_spill(x) -> bool:
 
 
 def _to_device(tree):
-    return jax.tree.map(partial(collectives.restore_from_host, consume=True), tree,
-                        is_leaf=_is_spill)
+    restored: dict[int, object] = {}
+
+    def _one(leaf):
+        key = id(leaf)
+        if key not in restored:
+            restored[key] = collectives.restore_from_host(leaf, consume=True)
+        return restored[key]
+
+    return jax.tree.map(_one, tree, is_leaf=_is_spill)
 
 
 def _device_budget() -> float:

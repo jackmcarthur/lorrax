@@ -535,15 +535,17 @@ def test_identities_change_with_the_keys_and_only_then(tmp_path, monkeypatch):
     assert ids["w"]["sweep"]["sigma_band_tail"] is False
     assert [ids[n]["sweep"]["number_bands_sigma"] for n in ("both", "count")] == [30, 24]
 
-    # W model and screening artifact section depend ONLY on w_band_tail (sigma_sum=False),
-    # so toggling sigma_band_tail or changing number_bands_sigma reuses tangential_w.h5 cleanly!
-    w_only_keys = dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=True)
+    # W model and screening artifact section bind w_band_tail + sigma_band_tail (because
+    # sphere_kernels builds a shared sphere SVD over occupied + external sets when
+    # sigma_band_tail=True, changing V~ / coulomb_sha256), while omitting number_bands_sigma.
     for kind in ("model", "artifact"):
-        assert "sigma_band_tail" not in ids["w"][kind]
-        assert "sigma_band_tail" not in ids["both"][kind]
+        assert ids["w"][kind]["band_tail_scheme"] == BAND_TAIL_SCHEME
+        assert ids["w"][kind]["w_band_tail"] is True
+        assert ids["w"][kind]["sigma_band_tail"] is False
+        assert ids["both"][kind]["sigma_band_tail"] is True
         assert "number_bands_sigma" not in ids["both"][kind]
-        assert {k: ids["w"][kind][k] for k in w_only_keys} == w_only_keys
-        assert ids["w"][kind] == ids["both"][kind] == ids["count"][kind]
+        assert ids["both"][kind] == ids["count"][kind]
+        assert ids["w"][kind] != ids["both"][kind]
 
     monkeypatch.setattr(gw_config, "BAND_TAIL_SCHEME", BAND_TAIL_SCHEME + 1)
     bumped = identities()

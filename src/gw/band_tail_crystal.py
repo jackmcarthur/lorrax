@@ -248,16 +248,37 @@ class Crystal:
                 leaf.delete()
         self.sets = []
 
+        # Phase 1: copy all unique live arrays to host BEFORE deleting any device buffer.
+        # ``everywhere(projectors.cover, mesh)`` on a 1-local-device rank wraps the same
+        # underlying PJRT buffer into a distinct ``jax.Array`` object, so eager deletion
+        # during tree_map would free a buffer still aliased by another leaf.
+        spilled: dict[int, object] = {}
+        to_delete: list[jax.Array] = []
+
         def _spill(leaf):
             if isinstance(leaf, jax.Array):
-                return spill_to_host(leaf, delete=True)
+                key = id(leaf)
+                if key not in spilled:
+                    res = spill_to_host(leaf, delete=False)
+                    spilled[key] = res
+                    if not any(isinstance(buf, jax.Array) for _, buf in getattr(res, "shards", ())):
+                        to_delete.append(leaf)
+                return spilled[key]
             return leaf
 
         self.hamiltonian, self.atoms = jax.tree.map(
             _spill, (self.hamiltonian, self.atoms), is_leaf=is_host_spill)
+        for arr in to_delete:
+            if not arr.is_deleted():
+                arr.delete()
 
         parked = 0
+        seen: set[int] = set()
         for leaf in jax.tree.leaves((self.hamiltonian, self.atoms), is_leaf=is_host_spill):
+            key = id(leaf)
+            if key in seen:
+                continue
+            seen.add(key)
             if is_host_spill(leaf):
                 parked += sum(int(buf.nbytes) for _, buf in leaf.shards if buf is not None)
             elif hasattr(leaf, "nbytes"):
@@ -271,15 +292,31 @@ class Crystal:
         """Restore ``hamiltonian`` and ``atoms`` to device via strip-chunked H2D."""
         from common.collectives import is_host_spill, restore_from_host
 
+        restored_spill: dict[int, object] = {}
+        restored_local: dict[int, object] = {}
+        restored_rep: dict[int, object] = {}
+
         def _restore_local(leaf):
             if is_host_spill(leaf):
-                return restore_from_host(leaf, consume=True)
-            return jnp.asarray(leaf)
+                key = id(leaf)
+                if key not in restored_spill:
+                    restored_spill[key] = restore_from_host(leaf, consume=True)
+                return restored_spill[key]
+            key = id(leaf)
+            if key not in restored_local:
+                restored_local[key] = jnp.asarray(leaf)
+            return restored_local[key]
 
         def _restore_replicated(leaf):
             if is_host_spill(leaf):
-                return restore_from_host(leaf, consume=True)
-            return everywhere(leaf, mesh)
+                key = id(leaf)
+                if key not in restored_spill:
+                    restored_spill[key] = restore_from_host(leaf, consume=True)
+                return restored_spill[key]
+            key = id(leaf)
+            if key not in restored_rep:
+                restored_rep[key] = everywhere(leaf, mesh)
+            return restored_rep[key]
 
         self.hamiltonian = jax.tree.map(
             _restore_local, self.hamiltonian, is_leaf=is_host_spill)

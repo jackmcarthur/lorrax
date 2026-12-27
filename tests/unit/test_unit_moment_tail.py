@@ -305,50 +305,59 @@ def test_stationary_moments_trial_nodes_accurate_at_low_pole():
 
 
 def test_cap_psd_preserves_dominant_mode_next_to_1e_10_bound_and_masks_tiny_bound():
-    """Critic 1 P0-1: bounded-c QDWH cap_psd preserves out[0,0]==0.5 to 1e-8 next to 1e-10
-    and masks target before whitening when alpha < 1e-14 * t_scale (no 0*NaN)."""
-    ops = local_ops()
+    """Critic 1 P0-1: both eigh_local and bounded-c QDWH cap_psd preserve out[0,0]==0.5 to 1e-8
+    next to 1e-10 and mask target before whitening when alpha < 1e-14 * t_scale (no 0*NaN)."""
+    import dataclasses
+    qdwh_ops = dataclasses.replace(local_ops(), eigh=None)
     bound = jnp.asarray(np.diag([1.0, 1.0e-10]))[None]
     target = jnp.asarray(np.diag([0.5, 0.5]))[None]
-    out = np.asarray(cap_psd(ops, bound, target))[0]
-    assert np.isfinite(out).all()
-    assert abs(out[0, 0] - 0.5) < 1.0e-8, out
-    assert np.linalg.eigvalsh(out).min() >= -1.0e-14
-    assert np.linalg.eigvalsh(np.asarray(bound)[0] - out).min() >= -1.0e-14
+    outs = []
+    for ops in (local_ops(), qdwh_ops):
+        out = np.asarray(cap_psd(ops, bound, target))[0]
+        assert np.isfinite(out).all()
+        assert abs(out[0, 0] - 0.5) < 1.0e-8, out
+        assert np.linalg.eigvalsh(out).min() >= -1.0e-14
+        assert np.linalg.eigvalsh(np.asarray(bound)[0] - out).min() >= -1.0e-14
+        outs.append(out)
 
-    # alpha < 1e-14 * max(t_scale, 1.0): returns exact 0.0 with no 0*NaN even for huge target.
-    tiny_b = jnp.asarray(np.diag([1.0e-15, 0.0]))[None]
-    huge_t = jnp.asarray(np.diag([1.0e200, 1.0e200]))[None]
-    zero_out = np.asarray(cap_psd(ops, tiny_b, huge_t))[0]
-    assert np.isfinite(zero_out).all()
-    np.testing.assert_array_equal(zero_out, np.zeros((2, 2)))
+        # alpha < 1e-14 * max(t_scale, 1.0): returns exact 0.0 with no 0*NaN even for huge target.
+        tiny_b = jnp.asarray(np.diag([1.0e-15, 0.0]))[None]
+        huge_t = jnp.asarray(np.diag([1.0e200, 1.0e200]))[None]
+        zero_out = np.asarray(cap_psd(ops, tiny_b, huge_t))[0]
+        assert np.isfinite(zero_out).all()
+        np.testing.assert_array_equal(zero_out, np.zeros((2, 2)))
+    np.testing.assert_allclose(outs[0], outs[1], atol=1.0e-9)
 
 
 def test_clip_unit_and_confine_zeroth_1e7_outlier_and_jit_residue_interpolation():
     """Critic 1 P1-1 & P2-2: _clip_unit/confine_zeroth preserve [-1, -0.9, 0, 0.9, 1] next to
-    1e7 outliers with no M_0 < L violation, and stationary_moments jits cleanly on non-matching
-    residue_nodes."""
+    1e7 outliers on both eigh_local and bounded-c QDWH routes, and stationary_moments jits
+    cleanly on non-matching residue_nodes."""
+    import dataclasses
     from solvers.moment_tail import _clip_unit
 
-    ops, rng = local_ops(), np.random.default_rng(29)
+    rng = np.random.default_rng(29)
     e_vals = np.array([-1.0, -0.9, 0.0, 0.9, 1.0, 1.0e7, -1.0e7])
     q7 = np.linalg.qr(rng.standard_normal((7, 7)))[0]
-    clipped = np.asarray(_clip_unit(ops, jnp.asarray((q7 * e_vals) @ q7.T)[None]))[0]
     want = (q7 * np.clip(e_vals, -1.0, 1.0)) @ q7.T
-    np.testing.assert_allclose(clipped, want, atol=1.0e-8)
-
-    # Full confine_zeroth with a 1e7 perturbation in one rotated mode keeps clean modes inside [L, U].
     u2 = np.linalg.qr(rng.standard_normal((2, 2)))[0]
     m_clean = [0.5 * 1.3**k + 0.5 * 3.5**k for k in range(4)]
     m_pert = [0.5 * 1.4**k + 0.5 * 4.0**k for k in range(4)]
     m_exact = [u2 @ np.diag([m_clean[k], m_pert[k]]) @ u2.T for k in range(4)]
     m_bad0 = m_exact[0] + 1.0e7 * (u2[:, 1:2] @ u2[:, 1:2].T)
-    repaired = np.asarray(confine_zeroth(
-        ops, [jnp.asarray(m_bad0)[None], *(jnp.asarray(a)[None] for a in m_exact[1:])]))[0]
     low = m_exact[1] @ np.linalg.inv(m_exact[2]) @ m_exact[1]
-    assert np.linalg.eigvalsh(repaired - low).min() >= -1.0e-9
-    rep_rot = u2.T @ repaired @ u2
-    assert abs(rep_rot[0, 0] - m_clean[0]) / m_clean[0] < 1.0e-5, rep_rot
+
+    for ops in (local_ops(), dataclasses.replace(local_ops(), eigh=None)):
+        clipped = np.asarray(_clip_unit(ops, jnp.asarray((q7 * e_vals) @ q7.T)[None]))[0]
+        np.testing.assert_allclose(clipped, want, atol=1.0e-8)
+
+        repaired = np.asarray(confine_zeroth(
+            ops, [jnp.asarray(m_bad0)[None], *(jnp.asarray(a)[None] for a in m_exact[1:])]))[0]
+        assert np.linalg.eigvalsh(repaired - low).min() >= -1.0e-9
+        rep_rot = u2.T @ repaired @ u2
+        assert abs(rep_rot[0, 0] - m_clean[0]) / m_clean[0] < 1.0e-5, rep_rot
+
+    ops = local_ops()
 
     # Critic 1 P2-2: stationary_moments under jax.jit with residue_nodes not in nodes.
     x, b = _measure(n=6, lines=60, seed=5)

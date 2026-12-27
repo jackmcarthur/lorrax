@@ -76,6 +76,8 @@ class DenseOps:
     norm_bound: Callable | None = None
     col_scale: Callable | None = None
     conj_mul_add: Callable | None = None
+    eigh: Callable | None = None
+    all_finite: Callable | None = None
 
 
 def _dagger(a):
@@ -150,11 +152,12 @@ def _local_first_sound(f, values, like=None, x=1.0):
 
 def local_ops() -> DenseOps:
     """Whole matrices on one device: tests, and the kernels of ``distrib_la.local_batch``."""
-    from distrib_la import block_inverse_local
+    from distrib_la import block_inverse_local, eigh_local
     return DenseOps(mm=_local_mm, inv=block_inverse_local, cholesky=_local_cholesky,
                     lin=_local_lin, lift=_local_lift, herm=lambda a: 0.5 * (a + _dagger(a)),
                     first_sound=_local_first_sound, top=_local_top, norm_bound=_local_norm_bound,
-                    col_scale=_local_col_scale, conj_mul_add=_local_conj_mul_add)
+                    col_scale=_local_col_scale, conj_mul_add=_local_conj_mul_add,
+                    eigh=eigh_local)
 
 
 def _ops_norm_bound(ops: DenseOps, a):
@@ -288,13 +291,42 @@ def _polar_sign(ops: DenseOps, a):
     return x
 
 
-def positive_part(ops: DenseOps, a):
-    """Positive semidefinite part ``(A)_+`` of a Hermitian stack via QDWH polar sign (no ``eigh``).
+def _free_device(*arrs):
+    for a in arrs:
+        if isinstance(a, jax.Array) and not isinstance(a, jax.core.Tracer) and not a.is_deleted():
+            a.delete()
 
-    Uses the congruence form ``Q_+ A Q_+`` with ``Q_+ = (I + sign(A)) / 2`` so negative
-    modes are quadratically suppressed to ``O(eps^2)`` and ``0 -> 0`` identically
-    (preserving empty/padded rows and columns).
+
+def _eigh_spectral_map(ops: DenseOps, a, fn):
+    """Apply scalar spectral map ``fn(w)`` to Hermitian stack ``a`` via ``ops.eigh``, NaN-safe."""
+    h = ops.herm(a)
+    finite = jnp.all(jnp.isfinite(h), axis=(-2, -1))
+    safe = jnp.where(finite[:, None, None], h, 0.0)
+    w, v = ops.eigh(safe)
+    mapped = fn(jnp.real(w))
+    out = ops.herm(ops.mm(_ops_col_scale(ops, v, mapped), v, tb="C"))
+    return jnp.where(finite[:, None, None], out, jnp.nan)
+
+
+def positive_part(ops: DenseOps, a):
+    """Positive semidefinite part ``(A)_+`` of a Hermitian stack.
+
+    On local whole matrices (:attr:`DenseOps.eigh`), projects directly via
+    ``distrib_la.eigh_local`` (NaN-safe).  On distributed 2D faces, checks a fast Cholesky
+    PSD certificate first (zero QDWH iterations when already PSD) and falls back to bounded-``c``
+    QDWH polar-sign congruence ``Q_+ A Q_+`` so negative modes are quadratically suppressed
+    to ``O(eps^2)`` and ``0 -> 0`` identically.
     """
+    if ops.eigh is not None:
+        return _eigh_spectral_map(ops, a, lambda w: jnp.maximum(w, 0.0))
+    if ops.all_finite is not None and not isinstance(a, jax.core.Tracer):
+        alpha = _ops_norm_bound(ops, a)
+        eps = jnp.maximum(1.0e-13 * alpha, 1.0e-30)
+        l_chk, linv_chk = ops.cholesky(ops.lin((1.0, a), one=eps))
+        ok = bool(np.all(np.asarray(ops.all_finite(l_chk))))
+        _free_device(l_chk, linv_chk)
+        if ok:
+            return ops.herm(a)
     s = _polar_sign(ops, a)
     q_pos = ops.lin((0.5, s), one=0.5)
     del s
@@ -302,19 +334,29 @@ def positive_part(ops: DenseOps, a):
 
 
 def cap_psd(ops: DenseOps, bound, target):
-    """Project Hermitian ``target`` into ``0 <= out <= bound`` for PSD ``bound`` (no ``eigh``).
+    """Project Hermitian ``target`` into ``0 <= out <= bound`` for PSD ``bound``.
 
     Whitens by ``L L^dagger = bound + delta I`` with ``H = bound L^-dagger`` and nullspace-safe
     ``H_inv = Herm(L^-1 H) L^-1`` so ``H H^dagger <= bound`` identically and nullspace noise
-    cannot blow up ``W_t = H_inv target H_inv^dagger``.  Clips ``W_t`` to ``[0, I]`` directly
-    with bounded-``c`` QDWH polar signs ``S_0 = sign(W_t)``, ``S_1 = sign(W_t - I)`` via
-    ``W_clip = Herm(Q_01 W_t Q_01 + Q_1 (I + Q_01))`` (exact on ``[0, 1]`` including endpoints,
-    quadratically suppressing ``W_t >> 1`` with zero cancellation) and maps back
-    ``H W_clip H^dagger``.  Guarantees ``0 <= out <= bound`` even when ``bound`` and ``target``
-    do not commute.
+    cannot blow up ``W_t = H_inv target H_inv^dagger``.  Clips ``W_t`` to ``[0, I]`` via
+    ``ops.eigh`` on local whole matrices, or on distributed 2D faces via a fast two-Cholesky
+    passivity/monotonicity certificate falling back to bounded-``c`` QDWH polar signs
+    ``W_clip = Herm(Q_01 W_t Q_01 + Q_1 (I + Q_01))``.  Guarantees ``0 <= out <= bound`` even
+    when ``bound`` and ``target`` do not commute.
     """
     alpha = _ops_norm_bound(ops, bound)
     t_scale = _ops_norm_bound(ops, target)
+    if ops.eigh is None and ops.all_finite is not None and not isinstance(bound, jax.core.Tracer):
+        eps = jnp.maximum(1.0e-12 * jnp.maximum(alpha, t_scale), 1.0e-30)
+        l1, linv1 = ops.cholesky(ops.lin((1.0, target), one=eps))
+        ok1 = bool(np.all(np.asarray(ops.all_finite(l1))))
+        _free_device(l1, linv1)
+        if ok1:
+            l2, linv2 = ops.cholesky(ops.lin((1.0, bound), (-1.0, target), one=eps))
+            ok2 = bool(np.all(np.asarray(ops.all_finite(l2))))
+            _free_device(l2, linv2)
+            if ok2:
+                return ops.herm(target)
     live = alpha > 1.0e-14 * jnp.maximum(t_scale, 1.0)
     mask = jnp.where(live, 1.0, 0.0)
     b_live = ops.lin((mask, bound))
@@ -328,13 +370,17 @@ def cap_psd(ops: DenseOps, bound, target):
     del p_proj, l_inv
     w_t = ops.herm(ops.mm(ops.mm(h_inv, t_live), h_inv, tb="C"))
     del h_inv, t_live
-    s0 = _polar_sign(ops, w_t)
-    s1 = _polar_sign(ops, ops.lin((1.0, w_t), one=-1.0))
-    q01 = ops.lin((0.5, s0), (-0.5, s1))
-    q1 = ops.lin((0.5, s1), one=0.5)
-    del s0, s1
-    w_clip = ops.herm(ops.mm(ops.mm(q01, w_t), q01, c=ops.mm(q1, ops.lin((1.0, q01), one=1.0))))
-    del w_t, q01, q1
+    if ops.eigh is not None:
+        w_clip = _eigh_spectral_map(ops, w_t, lambda w: jnp.clip(w, 0.0, 1.0))
+        del w_t
+    else:
+        s0 = _polar_sign(ops, w_t)
+        s1 = _polar_sign(ops, ops.lin((1.0, w_t), one=-1.0))
+        q01 = ops.lin((0.5, s0), (-0.5, s1))
+        q1 = ops.lin((0.5, s1), one=0.5)
+        del s0, s1
+        w_clip = ops.herm(ops.mm(ops.mm(q01, w_t), q01, c=ops.mm(q1, ops.lin((1.0, q01), one=1.0))))
+        del w_t, q01, q1
     out = ops.herm(ops.mm(ops.mm(h, w_clip), h, tb="C"))
     del h, w_clip
     return ops.lin((mask, out))
@@ -459,13 +505,16 @@ _CLIP_ROOMS = ((0.0, 1.0), (0.02, 1.0), (0.10, 0.9), (0.50, 0.5))
 
 
 def _clip_unit(ops: DenseOps, e):
-    """Monotone spectral clip ``clip_{[-1, 1]}(E)`` via bounded-``c`` QDWH polar signs (no ``eigh``).
+    """Monotone spectral clip ``clip_{[-1, 1]}(E)`` via ``ops.eigh`` or bounded-``c`` QDWH.
 
-    Evaluates ``Herm(Q_mid E Q_mid + Q_diff (I + Q_mid))`` from ``S_+/- = sign(E +/- I)`` with
+    On distributed 2D faces (``ops.eigh is None``), evaluates
+    ``Herm(Q_mid E Q_mid + Q_diff (I + Q_mid))`` from ``S_+/- = sign(E +/- I)`` with
     ``Q_mid = (S_+ - S_-) / 2`` and ``Q_diff = (S_+ + S_-) / 2``.  Exact on ``[-1, 1]``
     including both endpoints ``+/- 1``, strictly monotone with zero fold-back, and free of
     large-minus-large cancellation even next to ``10^7`` outliers.
     """
+    if ops.eigh is not None:
+        return _eigh_spectral_map(ops, e, lambda w: jnp.clip(w, -1.0, 1.0))
     sp = _polar_sign(ops, ops.lin((1.0, e), one=1.0))
     sm = _polar_sign(ops, ops.lin((1.0, e), one=-1.0))
     qmid = ops.lin((0.5, sp), (-0.5, sm))
@@ -484,8 +533,7 @@ def confine_zeroth(ops: DenseOps, moments):
 
     Whitens ``W = U - L = R R^dagger`` by Cholesky, forms
     ``E~ = Herm(R^-1 (2 M_0 - L - U) R^-dagger)``, applies the monotone spectral clip
-    ``clip_{[-1, 1]}(E~) = (E~ + I)_+ - (E~ - I)_+ - I``, and maps back
-    ``M_0 = (L + U + R clip(E~) R^dagger) / 2``.
+    ``clip_{[-1, 1]}(E~)``, and maps back ``M_0 = (L + U + R clip(E~) R^dagger) / 2``.
     """
     m0, m1, m2, m3 = moments
     low = ops.herm(ops.mm(m1, ops.mm(_definite(ops, (1.0, m2)), m1)))
@@ -499,9 +547,25 @@ def confine_zeroth(ops: DenseOps, moments):
         up = ops.lin((1.0, top), (room, m1))
         width = ops.lift(ops.lin((1.0, up), (-1.0, low)), FLOOR)
         r_chol, r_inv = ops.cholesky(width)
+        if ops.all_finite is not None and not isinstance(m0, jax.core.Tracer):
+            if not bool(np.any(np.asarray(ops.all_finite(r_chol)))):
+                _free_device(r_inv)
+                return r_chol
         e = ops.lin((2.0, m0), (-1.0, low), (-1.0, up))
         e_tilde = ops.herm(ops.mm(r_inv, ops.mm(e, r_inv, tb="C")))
         del r_inv, e
+        if (ops.eigh is None and ops.all_finite is not None
+                and not isinstance(e_tilde, jax.core.Tracer)):
+            lp, lip = ops.cholesky(ops.lin((1.0, e_tilde), one=1.0 + 1.0e-12))
+            ok_p = bool(np.all(np.asarray(ops.all_finite(lp))))
+            _free_device(lp, lip)
+            if ok_p:
+                lm, lim = ops.cholesky(ops.lin((-1.0, e_tilde), one=1.0 + 1.0e-12))
+                ok_m = bool(np.all(np.asarray(ops.all_finite(lm))))
+                _free_device(lm, lim)
+                if ok_m:
+                    _free_device(e_tilde, r_chol)
+                    return ops.herm(m0)
         clipped = _clip_unit(ops, e_tilde)
         del e_tilde
         return ops.herm(ops.mm(ops.mm(r_chol, clipped), r_chol, tb="C",

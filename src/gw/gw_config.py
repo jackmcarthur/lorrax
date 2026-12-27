@@ -2038,14 +2038,16 @@ def _band_tail_keys(config) -> tuple:
 def band_tail_identity(config, *, sigma_sum: bool = True) -> dict:
     """What the band tail adds to an artifact's identity; ``{}`` without the keys.
 
-    ``sigma_sum = False`` leaves out ``sigma_band_tail`` and ``number_bands_sigma``:
-    the W model and stored static W0 depend only on ``w_band_tail``, so a restart may
-    toggle ``sigma_band_tail`` or change ``number_bands_sigma`` while reusing
-    ``tangential_w.h5`` cleanly (``restart_bundle``, ``tagged_arrays``, window receipt).
+    ``sigma_sum = False`` leaves out ``number_bands_sigma`` (the Sigma band-sum extent),
+    while keeping ``w_band_tail`` and ``sigma_band_tail``: when ``sigma_band_tail`` is
+    enabled, the shared sphere SVD basis in :func:`gw.band_tail_moments.sphere_kernels`
+    includes the external band window alongside occupied states, so ``V~`` (and therefore
+    ``coulomb_sha256`` of ``model.h5``) depends on ``sigma_band_tail``.
     """
     w, sigma = _band_tail_keys(config)
     if not sigma_sum:
-        return dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=True) if w else {}
+        return (dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=True,
+                     sigma_band_tail=sigma) if w else {})
     if not (w or sigma):
         return {}
     return dict(
