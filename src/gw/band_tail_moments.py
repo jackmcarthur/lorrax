@@ -445,15 +445,16 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     """``K_kappa`` of every atom for each orbital set, and what single states need.
 
     ``atoms`` is a list of ``(number, index, position, b, c)`` for the atoms THIS rank
-    works on (number None: computed to keep the ranks in step, not counted): the points of :func:`sphere_points` with the powers of
-    :func:`nonlocal_powers` (``b`` at those points) built with ``v_loc - e_ref``.
-    ``orbitals`` is ``(k_crys (n_k, 3), k_of (i,), eps (i,), u)``; ``u[a]`` ``(2, i, n_spin,
-    n_s)`` are ``psi`` and ``(H - eps) psi`` (periodic parts, :func:`states_at_points`) at the
-    points of own atom ``a``, zero padded to ``n_s`` points and normalized to
-    ``mean |psi|^2 = 1``.  ``weights`` ``(set, i)`` are the
-    occupations over ``N_k`` of each set; the basis serves all sets.  ``unit`` (Ry) is the
-    edge, in which the remainders count.  ``tol`` is the relative weight a basis may drop.  ``reduce(array, op)`` combines the
-    ranks (``op`` 'sum' or 'max'); None on a single process.
+    works on (number None: computed to keep the ranks in step, not counted): the points
+    of :func:`sphere_points` with the powers of :func:`nonlocal_powers` (``b`` at those
+    points) built with ``v_loc - e_ref``.  ``orbitals`` is ``(k_crys (n_k, 3), k_of (i,),
+    eps (i,), u)``; ``u[a]`` ``(2, i, n_spin, n_s)`` are ``psi`` and ``(H - eps) psi``
+    (periodic parts, :func:`states_at_points`) at the points of own atom ``a``, zero
+    padded to ``n_s`` points and normalized to ``mean |psi|^2 = 1``.  ``weights``
+    ``(set, i)`` are the occupations over ``N_k`` of each set; the basis serves all sets.
+    ``unit`` (Ry) is the edge, in which the remainders count.  ``tol`` is the relative
+    weight a basis may drop.  ``reduce(array, op)`` combines the ranks (``op`` 'sum' or
+    'max'); None on a single process.
 
     Returns ``(SphereKernels per set, AtomStates, worst orbital weight left out)``.
     """

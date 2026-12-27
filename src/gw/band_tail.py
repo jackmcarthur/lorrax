@@ -62,9 +62,8 @@ _REGULAR_ENERGIES, _REGULAR_SHARES = (1.0, 7.0), (0.85, 0.15)
 #: radius and the cutoff itself.  0.5 is the wavefunction cutoff: the orbitals see the
 #: same projectors as in the DFT run, and the fade-out is as wide as it can be, which
 #: keeps the projectors short in real space.  Their spheres reach this many wavelengths
-#: of the density cutoff beyond the pseudopotential's radius.  A constant potential must
-#: give M_3 = 0; on Si at 25 Ry (3.6 bohr) the occupied states give -0.05 Ry^3 per electron,
-#: against +1.1 with a fade-out from 0.7 and 3.0 bohr.
+#: of the density cutoff beyond the pseudopotential's radius (Si at 25 Ry: 3.6 bohr).  What
+#: lies outside breaks the rule that a constant potential does nothing, first in M_3.
 _PROJECTOR_TAPER = 0.5
 _SPHERE_MARGIN = 8.0 / 3.0
 
@@ -866,7 +865,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
     from symmetry_maps import QirrOperator
     from ._bank_moments import stored_band_moments
     from .response_bank import _bank_execution, dense_layout
-    from . import band_tail_electrons  # noqa: F401  (loaded now: a run uses one version)
+    from . import band_tail_electrons  # noqa: F401  (loaded now: one version per run)
     from .tangential_screening import _coulomb_resource
     from .w_dyson import response_coulomb_powers
 
