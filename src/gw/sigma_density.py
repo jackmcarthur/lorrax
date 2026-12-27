@@ -60,6 +60,8 @@ log = get_logger(__name__)
 _REACH = 0.75
 #: Weight of the excitations below that one in the fit.
 _LOW_WEIGHT = 0.1
+#: Share of the density matrix in states deeper than all others, read at the energy of those.
+_LEFT_OUT = 5.0e-3
 #: Deeper inside (eV) the bounded function would replace plasmons, not a few weak excitations.
 _DEEPEST_EV = 6.0
 
@@ -145,37 +147,40 @@ def make_line(rule, *, reach: float, lowest: float, x_max: float, edge: float,
 # Algebra of one q
 # ---------------------------------------------------------------------------
 
-#: Part of the average occupied state in the trial of the external ones, the first that works.
-_ADMIXTURES = (0.02, 0.1, 0.5, 5.0)
+#: ``(regular part in the weight that was subtracted, isotropic part of that)`` of the external
+#: trial, the first that works; as :data:`gw.band_tail_algebra._REGULAR_CHOICES`.
+_TRIAL_CHOICES = ((0.01, 0.0), (0.01, 1.0e-4), (0.01, 1.0e-3), (0.1, 1.0e-2), (1.0, 0.1))
 
 
-def external_trial(ops: DenseOps, everything, removed, base, unit: float, highest: float) -> list:
+def external_trial(ops: DenseOps, everything, removed, unit: float, highest: float) -> list:
     """Moments of the omitted bands next to a few states, fit to be inverted at any frequency.
 
-    ``everything`` minus ``removed`` is a small difference for single states, and noise may leave no
-    positive measure.  ``base``, the same moments of the average occupied state over powers of
-    ``unit``, has the right distribution of energies and is safe: a small part of it is added.
+    :func:`gw.band_tail_algebra.omitted_moments` for a trial, and more careful: ``everything`` minus
+    ``removed`` is a small difference for single states, and noise may leave no positive measure.
     """
     bare = [ops.herm(ops.lin((unit**-k, a), (-(unit**-k), b)))
             for k, (a, b) in enumerate(zip(everything, removed))]
 
-    def mixed(part):
-        m = [ops.lin((1.0, a), (part, b)) for a, b in zip(bare, base)]
+    def made(choice):
+        weight, isotropic = choice[0], choice[1]
+        regular = ops.lin((weight, ops.lift(removed[0], isotropic / weight)))
+        m = [ops.lin((1.0, a), (sum(c * x**k for x, c in algebra._REGULAR), regular))
+             for k, a in enumerate(bare)]
         m[3] = consistent_third(ops, m)
         m[0] = confine_zeroth(ops, m)
         static = shifted_sum(ops, m)
         return (*m, static, dynamic_sum(ops, m, static, highest / unit))
-    return list(ops.first_sound(mixed, _ADMIXTURES)[:4])
+    return list(ops.first_sound(made, _TRIAL_CHOICES)[:4])
 
 
 def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tuple, n_tau: int,
-                  tail: bool, line: tuple, unit: float, exchange: float, share: float) -> dict:
+                  tail: bool, line: tuple, unit: float, exchange: float) -> dict:
     """``operands``: what :class:`gw.rpa_algebra.Response` takes; the stored sums ``L_l`` between
     interpolation points and fields, one per time; if ``tail`` the closure moments of the two
     sets of external states (positive and negative weights) and their stored parts, 4 each; ``h``.
 
-    ``share`` is the number of external states over that of the occupied ones.  ``value``: its
-    elements sum to ``J_c``; ``exchange``: those of ``J_x``, ``exchange`` times the last stored sum.  The families of chi0, those of the external states (``ext_``) and, as
+    ``value``: its elements sum to ``J_c``; ``exchange``: those of ``J_x``, ``exchange`` times the
+    last stored sum.  The families of chi0, those of the external states (``ext_``) and, as
     ``line``, ``h S_l^+`` per time.
     """
     n_line, c, even_l, odd_l = line
@@ -200,9 +205,8 @@ def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tup
                    for k in range(4)]
         everything = [ops.lin((1.0, outer[k]), (1.0, outer[4 + k])) for k in range(4)]
         signed = [ops.lin((1.0, a), (-1.0, b)) for a, b in zip(*moments)]
-        base = [ops.lin((share * (edge / unit) ** k, m)) for k, m in enumerate(response.tail.trial)]
-        outside = Tail(ops, external_trial(ops, everything, removed, base, unit, rule[-1][0]), unit)
-        del moments, removed, everything, base
+        outside = Tail(ops, external_trial(ops, everything, removed, unit, rule[-1][0]), unit)
+        del moments, removed, everything
     del outer
     n_c = n_line + N_POWERS
     first, second, times, pull = [None] * n_c, [None] * n_c, [None] * n_line, [None] * 4
@@ -259,12 +263,11 @@ class External:
                                       mesh, scale=1.0 / np.sqrt(np.prod(spheres.grid)))
         self.rows, pad = self.orbitals.rows, self.orbitals.rows.shape[1] - n
         self.density = np.pad(density, ((0, 0), (0, pad), (0, pad)))
-        # Exponentials of the energy overflow for deep states, so states without weight get the
-        # energy of those with it.
-        self.used = np.abs(self.density).sum(axis=2) > 1.0e-12 * np.abs(density).max()
         given = np.pad(bands if energy is None else np.asarray(energy, float),
                        ((0, 0), (0, pad)), mode="edge") - self.top
-        self.energy = np.where(self.used, given, given[self.used].mean())
+        self.reach = _reach_of(given, np.abs(np.einsum("knn->kn", self.density)), prep.gap_ry)
+        # The few states beyond are read at the end of that window: their exponentials overflow.
+        self.energy = np.clip(given, -self.reach, prep.gap_ry + self.reach)
         self._by_point = None
         # Eigenstates of P, the energy each is read at, and (H - E) of them.
         self.weight, u = np.linalg.eigh(self.density)
@@ -283,11 +286,6 @@ class External:
             self.extra = tuple(
                 combine(_face(_everywhere(np.swapaxes(u * off**p, 1, 2), mesh), mesh), self.rows,
                         mesh) for p in (1, 2))
-
-    def reach(self, gap: float) -> tuple:
-        """``(how far states with weight lie inside the bands, their lowest and highest energy)``."""
-        low, high = float(self.energy.min()), float(self.energy.max())
-        return max(high - gap, -low, 0.0), low + self.top, high + self.top
 
     def closure_weights(self) -> np.ndarray:
         """``(2, n_k, n)``: positive and negative eigenvalues of ``P``, both as positive numbers."""
@@ -308,6 +306,14 @@ class External:
         v = f(self.energy)
         p = self.density * 0.5 * (v[:, :, None] + v[:, None, :]) * len(v)
         return _weighted_points(_everywhere(p, self.mesh), self.orbitals.points, self.mesh)
+
+
+def _reach_of(energy, weight, gap: float) -> float:
+    """How far (Ry) states lie inside the bands, the deepest ones with little weight left out."""
+    depth = np.maximum(np.maximum(energy - gap, -energy), 0.0).ravel()
+    order = np.argsort(depth)
+    beyond = weight.sum() - np.cumsum(weight.ravel()[order])
+    return float(depth[order][np.argmax(beyond <= _LEFT_OUT * weight.sum())])
 
 
 @lru_cache(maxsize=2)
@@ -402,7 +408,7 @@ def density_energy(preparation: Preparation, density, *, energy=None) -> Density
     ext = External(prep, states, density, energy)
     levels, gap, lap = prep.levels, prep.gap_ry, prep.lap
     band = levels.band_energy[:, :levels.n_stored]
-    reach, low, high = ext.reach(gap)
+    reach, low, high = ext.reach, levels.top_ry - ext.reach, levels.top_ry + gap + ext.reach
     unit = levels.edge_ry + levels.top_ry - high
     line = make_line(prep.rule, reach=reach, lowest=gap, edge=unit,
                      x_max=float(max(band.max() - low, high - band.min())))
@@ -430,9 +436,8 @@ def density_energy(preparation: Preparation, density, *, energy=None) -> Density
         closed = moments_of_sets(prep, out.atoms, sets)
         inside = _stored_powers(prep, states, ext, weights, to_bands)
         lap("external closure")
-    value, exchange, static = 0.0, 0.0, dict(
-        line=line.key, unit=unit, exchange=-1.0, share=float(np.abs(ext.weight).sum()) / prep.n_occ,
-        **prep.response_options())
+    value, exchange, static = 0.0, 0.0, dict(line=line.key, unit=unit, exchange=-1.0,
+                                             **prep.response_options())
     for rows in prep.groups():
         operands = prep.operands(rows) + prep.rows(sums, n_line + 1, rows)
         if prep.tail:

@@ -167,7 +167,7 @@ def test_the_gradient_of_a_density_against_sigma(exact_moments, monkeypatch):
     from gw.sigma_density import density_stage, make_line
     monkeypatch.setattr(sigma_density, "consistent_third", lambda ops, m: m[3])
     monkeypatch.setattr(sigma_density, "confine_zeroth", lambda ops, m: m[0])
-    monkeypatch.setattr(sigma_density, "_ADMIXTURES", (1.0e-8,))    # else it follows chi0's moments
+    monkeypatch.setattr(sigma_density, "_TRIAL_CHOICES", ((1.0e-7, 0.0),))
     with jax.enable_x64(True):
         rule = make_rule(GAP, TOP, n_nu=12)
         line = make_line(rule, reach=0.0, lowest=GAP, x_max=TOP, edge=EDGE)
@@ -178,7 +178,7 @@ def test_the_gradient_of_a_density_against_sigma(exact_moments, monkeypatch):
         operands = [*closure, *stored, *exponentials, *sums, sums[0],
                     *electron[0], *hole[0], *electron[1], *hole[1]]
         static = dict(g_s=2.0, edge=EDGE, rule=rule.key, n_tau=len(rule.tau), tail=True,
-                      line=line.key, unit=unit, exchange=-1.0, share=0.3)
+                      line=line.key, unit=unit, exchange=-1.0)
 
         def run(a):
             return density_stage(local_ops(), [*map(jax.numpy.asarray, a), np.eye(n)[None] + 0j],
@@ -249,6 +249,15 @@ def test_an_exciton_as_electrons_minus_holes():
     one = np.zeros((1, 2, 4))
     one[0, 1, 0] = 1.0
     np.testing.assert_allclose(np.diag(exciton_density(one, 5)[0]).real, [0, -1, 0, 0, 0, 0, 1])
+
+
+def test_deep_states_with_little_weight_do_not_widen_the_window():
+    from gw.sigma_density import _reach_of
+    energy = np.array([[-0.6, -0.02, 0.0, 0.1, 0.13], [-0.5, -0.3, -0.05, 0.12, 0.4]])
+    weight = np.array([[1e-3, 0.0, 1.0, 1.0, 0.0], [0.0, 1e-3, 0.0, 0.3, 1e-3]])
+    assert _reach_of(energy, weight, 0.1) == pytest.approx(0.02)    # the state at 0.12
+    weight[1, 1] = 0.2
+    assert _reach_of(energy, weight, 0.1) == pytest.approx(0.3)
 
 
 def test_a_density_needs_every_q_or_time_reversal():
