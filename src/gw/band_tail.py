@@ -145,9 +145,11 @@ class _HostFace:
     tiles: list
 
     @classmethod
-    def of(cls, a) -> "_HostFace":
+    def of(cls, a, *, consume: bool = True) -> "_HostFace":
+        """The host copy; ``consume`` frees the device array."""
         out = cls(a.shape, a.sharding, [(s.device, np.asarray(s.data)) for s in a.addressable_shards])
-        a.delete()
+        if consume:
+            a.delete()
         return out
 
     def device(self):
