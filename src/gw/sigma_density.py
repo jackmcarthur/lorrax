@@ -240,8 +240,9 @@ class External:
             self.natural_energy, np.ones(n + pad, bool))
         self.extra = None
         if np.abs(off * u * (np.abs(self.weight)[:, None] > 0)).max() > 1.0e-9:
-            self.extra = combine(_face(_everywhere(np.swapaxes(u * off, 1, 2), mesh), mesh),
-                                 self.rows, mesh)
+            self.extra = tuple(
+                combine(_face(_everywhere(np.swapaxes(u * off**p, 1, 2), mesh), mesh), self.rows,
+                        mesh) for p in (1, 2))
 
     def reach(self, gap: float) -> tuple:
         """``(how far states with weight lie inside the bands, their lowest and highest energy)``."""
