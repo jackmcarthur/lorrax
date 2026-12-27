@@ -169,7 +169,8 @@ def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tup
                    for k in range(4)]
         everything = [ops.lin((1.0, outer[k]), (1.0, outer[4 + k])) for k in range(4)]
         signed = [ops.lin((1.0, a), (-1.0, b)) for a, b in zip(*moments)]
-        trial, _, _ = algebra.omitted_moments(ops, everything, removed, None, unit)
+        trial, _, _ = algebra.omitted_moments(ops, everything, removed, None, unit,
+                                              invertible=True)
         outside = Tail(ops, trial, unit)
         del moments, removed, everything, trial
     del outer
@@ -412,6 +413,12 @@ def density_energy(preparation: Preparation, density, *, energy=None) -> Density
     for store in (sums, closed, inside):
         if store is not None:
             store.release()
+    if not np.isfinite(value):
+        raise ValueError(
+            "GATE sigma_density_finite: got: a self-energy that is not finite; want: moments of the "
+            "omitted bands that belong to a positive measure; why: the stored bands are subtracted "
+            "from a closure, and an error of the interpolation exceeds what is left; fix: more "
+            "interpolation points, or raise number_bands.")
     out.correlation, out.exchange = value, exchange
     prep.receipt.update(line_error=line.error, n_line=n_line, reach_ev=reach * RYD_TO_EV,
                         line_lowest_ev=line.lowest * RYD_TO_EV)
