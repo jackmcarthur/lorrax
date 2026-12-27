@@ -322,6 +322,19 @@ def _own_atoms(n_atoms: int) -> list:
     return mine + [(0, False)] * (share - len(mine))
 
 
+def _atom_projectors(owner: np.ndarray, coupling: np.ndarray, atom: int, n_beta: int) -> tuple:
+    """Projector rows of one atom and their coupling, filled up to ``n_beta``.
+
+    The ranks work on different atoms at the same time, and all ranks must run the same
+    programs, so every species gets the same shapes: missing projectors point to the row
+    of zeros behind the last projector and have no coupling.
+    """
+    rows = np.flatnonzero(owner == atom)
+    pad = n_beta - len(rows)
+    e = np.pad(coupling[:, :, rows][:, :, :, rows], ((0, 0), (0, 0), (0, pad), (0, pad)))
+    return np.pad(rows, (0, pad), constant_values=len(owner)), e
+
+
 @lru_cache(maxsize=4)
 def _gather_points_program(grid):
     from common.fft_helpers import SphereBoxPlan
@@ -402,6 +415,7 @@ def _crystal(wfn, sym, meta, config, orb: _Orbitals, *, mesh_xy, receipt) -> _Cr
         reach = np.sqrt(((g @ cart) ** 2).sum(1) / e_max)
         ramp = np.clip((reach - _PROJECTOR_TAPER) / max(1.0 - _PROJECTOR_TAPER, 1.0e-9), 0.0, 1.0)
         z = z * jnp.asarray(np.cos(0.5 * np.pi * ramp) ** 2)[None]
+        z = jnp.concatenate([z, jnp.zeros_like(z[:1])])                 # the row of zeros
         coupling = np.asarray(build_dense_E_super(setup))
         owner = np.asarray(setup.row_atom_idx)
         tau = np.asarray(setup.atom_tau)
@@ -414,13 +428,9 @@ def _crystal(wfn, sym, meta, config, orb: _Orbitals, *, mesh_xy, receipt) -> _Cr
         atoms, own = [], _own_atoms(n_atoms)
         index = np.stack([np.pad(points[a][0], (0, n_s - len(points[a][0]))) for a, _ in own])
         for (a, counted), idx in zip(own, index):
-            # One shape for every atom: missing projectors are zero rows without coupling.
-            rows = np.flatnonzero(owner == a)
-            pad = n_beta - len(rows)
-            z_a = jnp.concatenate([z[rows], jnp.zeros((pad, z.shape[1]), z.dtype)]) if pad else z[rows]
+            rows, e = _atom_projectors(owner, coupling, a, n_beta)
             beta = full.compact_to_rbox(
-                full.scatter_gvecs(z_a, g[:, 0], g[:, 1], g[:, 2]), norm="forward")
-            e = np.pad(coupling[:, :, rows][:, :, :, rows], ((0, 0), (0, 0), (0, pad), (0, pad)))
+                full.scatter_gvecs(z[rows], g[:, 0], g[:, 1], g[:, 2]), norm="forward")
             b, c = btm.nonlocal_powers(beta, e, v0, cart=cart, index=idx)
             b[:, len(points[a][0]):] = 0.0
             pos = np.pad(points[a][1], ((0, n_s - len(points[a][0])), (0, 0)))

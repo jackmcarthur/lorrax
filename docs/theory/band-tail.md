@@ -63,12 +63,16 @@ $$
 which leaves one small real matrix per atom and power, also independent of q. The k sum is
 done once, in the tables and in these matrices: nothing is summed over pairs (k, q).
 
+The projectors are the DFT ones up to the wavefunction cutoff and fade out from there to
+the density cutoff. An earlier or sharper end rings in real space, outside the spheres, and
+the error lands in $M_3$ of the long waves.
+
 **Sum rule.** A constant potential does nothing: $(H_{\rm KS}-\varepsilon_i)^\kappa F\psi_i=0$ for constant
-$F$ and $\kappa\ge1$. The projector spheres are cut, so the tables break this by a little. At
-small q a field is nearly constant and of size $1/q$, and the leftover exceeded $M_3$ itself (Si
-$4^3$, 34 bands: $M_3$ of the wrong sign in the head direction). What the tables give for
-$F=1$ is a function $c_\kappa(r)$, computed once per orbital set. Subtracting
-$\int F_\mu^*F_\nu\,c_\kappa$ makes the rule exact.
+$F$ and $\kappa\ge1$. The cut spheres break this by a little, and at small q the field with $G=0$ is
+nearly constant and of size $1/q$. What the tables give for $F=1$ is a function $c_\kappa(r)$,
+computed once per orbital set. Its long waves ($\vert G\vert$ below half the cutoff momentum) are
+taken out as $\int F_\mu^*F_\nu\,c_\kappa$. Its short waves are not an error of the spheres: beyond the
+plane-wave cutoff the orbitals are no eigenstates.
 
 **Subtraction.** The stored bands are taken out at the interpolation points,
 $M_\kappa=M^{\rm all}_\kappa-H X_\kappa H$ with
@@ -77,18 +81,27 @@ The occupied bands are among the $a$: (BT 2) has no Pauli factor. This is the
 exact-moment kernel of the [response bank](tangential-w-model.md#3-high-frequency-moments)
 with weight 1 on every stored band.
 
-**Repair.** The interpolation error of pairs with $x\approx0$ enters $M_0$ undamped and can
-exceed the tail itself (small q, localized shells). $M_1\ldots M_3$ carry it with powers of
-$x/\Delta$. In units of the edge they confine $M_0$ to
+**Weak directions** {#regular}. In a long wave the stored pairs weigh hundreds of times more
+than the omitted ones, and the difference is mostly error. Solving with it gives arbitrary
+numbers, because $M_1M_3-M_2^2$ can vanish. Two steps make every direction safe:
+
+1. *A regular part.* One per cent of what was subtracted, $0.01\,HX_0H$, is added as a known
+   measure at $x=\Delta$ (share 0.85) and $7\Delta$ (0.15), spread like the tail of a long wave.
+   Its own resolvent sum is known and is taken out of (BT 5) again, so exact data are left
+   without bias.
+2. *Confinement of* $M_0$. The error of the pairs with $x\approx0$, the largest ones, enters
+   $M_0$ undamped and $M_1\ldots M_3$ with powers of $x/\Delta$. In units of the edge these confine
+   $M_0$ to
 
 $$
-M_1M_2^{-1}M_1\;\preceq\;M_0\;\preceq\;M_1-(M_2-M_1)(M_3-M_2)^{-1}(M_2-M_1),
+M_1M_2^{-1}M_1\;\preceq\;M_0\;\preceq\;M_1-(M_2-M_1)(M_3-M_2)^{-1}(M_2-M_1)
 \tag{BT 4}
 $$
 
 (truncated Stieltjes problem), and $M_0$ is clipped into that interval. The clip is a matrix
 function, $\tfrac12(1+\vert t\vert-\vert t-1\vert)$, evaluated with a few Newton steps for the matrix
-sign: linear solves, no eigenproblem. Exact data are left alone.
+sign: linear solves, no eigenproblem. Silicon does not need it; localized shells do (MgO with
+1 % error in the stored pairs: 115 meV without, 1 meV with).
 
 ## 3 The tail's response {#response}
 
@@ -101,7 +114,8 @@ A(X)=\begin{pmatrix}M_0&M_1\end{pmatrix}
 \tag{BT 5}
 $$
 
-exact in the four moments and variational for $X\ge0$. Then $K_t(0)=2g_sA(0)$ and
+exact in the four moments and variational for $X\ge0$, less the resolvent sum of the
+[regular part](#regular). Then $K_t(0)=2g_sA(0)$ and
 $K_t(i\nu)=g_s[A(i\nu)+A(i\nu)^\dagger]$.
 
 ## 4 Into W: static part and three common poles {#w}
@@ -181,12 +195,9 @@ $$
   reads its number from them. The program is the transpose of the one in section 2.
 - **Stored bands.** The second term is the bare exchange with $HS_lH$ for the Coulomb matrix
   and $(\varepsilon_j-E_F)^m$, $m\le l$, for the occupations: ten calls of `compute_sigma_x`.
-- **Trial.** The average state's moments are a small difference in directions where the omitted
-  bands carry little weight. The state itself ($j=n$, $x=0$, weight $\propto1/q^2$) is the largest
-  term taken out, so the error sits in $M_0$ and (BT 4) repairs it, with the lowest excitation
-  of the window as the edge. A part (0.1) of the impulse approximation is added: a momentum
-  $Q$ lifts $\psi_n$ to a Gaussian around $Q^2$, cut at the first omitted band. It is positive and
-  involves no difference. Both act on the trial only, that is to second order.
+- **Trial.** The moments of the average state are made safe like those for W, with the lowest
+  excitation of the window as the edge. Here the regular part stays in: it acts on the trial
+  only, that is to second order.
 
 The result is band diagonal and linear in $E$ around each state's own energy.
 
@@ -198,19 +209,20 @@ The result is band diagonal and linear in $E$ around each state's own energy.
 | sums cut at the stored bands | +313 ± 37 / −144 | +611 ± 59 / −223 |
 | extrapolated G | +115 ± 16 / −58 | +244 ± 28 / −109 |
 | W tail, extrapolated G | −37 ± 4.8 / +6.7 | +8 ± 20 / −59 |
-| W tail, internal electrons | −13.7 ± 1.1 / +2.4 | −16.7 ± 4.1 / +7.3 |
+| W tail, internal electrons | −11.0 ± 0.6 / +1.7 | −9.8 ± 1.2 / +2.8 |
 
-The closure also counts what the reference leaves out, the states above its 25 Ry basis. With
-the explicit sum over G carried to 64, 142 and 536 bands (W from 34 bands and the tail) the
-total settles at −15.1, −13.8 and −13.6 meV, gap +4.2, +3.1 and +2.9. Against that limit the
-error is 0.1 ± 1 meV at 64 bands and −3 ± 4 meV, gap +4 meV, at 34.
+The closure also counts what the reference leaves out, the states above its 25 Ry basis. The
+test that needs no reference is the cut itself: with W from 34 bands and its tail, and the
+explicit sum over G carried to 536 bands, the closure of the rest gives −11.3 ± 0.7, gap +2.3.
+Against that value the error is 0.2 ± 0.5 meV at 64 bands and 1.5 ± 0.8 meV at 34, gap below
+1 meV in both.
 
 ## 6 Scaling {#scaling}
 
 | step | work | k grid |
 |---|---|---|
 | occupied tables, atom matrices | $N_{\rm occ}N_G\log N_G$ per k; per atom | once |
-| 27 FFTs per interpolation vector | $N_\mu N_G\log N_G$ | per q |
+| about 35 FFTs per interpolation vector, 50 with the internal electrons | $N_\mu N_G\log N_G$ | per q |
 | four overlaps (BT 2) | $N_\mu^2N_G$ | per q |
 | stored bands | $N_\mu^2P$ per k, then k-FFT | $N_k\log N_k$ |
 | (BT 4)–(BT 7) | $N_\mu^3$ | per q |
