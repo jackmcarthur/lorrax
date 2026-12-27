@@ -115,7 +115,7 @@ def _absolute(ops: DenseOps, a, one, steps: int):
     return ops.mm(a, s)
 
 
-def confine_zeroth(ops: DenseOps, moments, *, floor: float = 1.0e-11, steps: int = 6):
+def confine_zeroth(ops: DenseOps, moments, *, floor: float = 1.0e-11, steps: int = 5):
     """Move ``M_0`` into the interval ``L <= M_0 <= U`` set by ``M_1..M_3`` and the edge 1.
 
     Truncated Stieltjes problem in matrix form::

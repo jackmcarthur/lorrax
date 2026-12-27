@@ -153,8 +153,8 @@ class _HostFace:
         return out
 
     def device(self):
-        return jax.make_array_from_single_device_arrays(
-            self.shape, self.sharding, [jax.device_put(x, d) for d, x in self.tiles])
+        from common.collectives import put_local_device_shards
+        return put_local_device_shards(self.shape, self.sharding, self.tiles)
 
 
 # ---------------------------------------------------------------------------
