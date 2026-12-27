@@ -206,8 +206,8 @@ def _averages(toy, sets, radius=3.3, nonlocal_part=True):
     atoms = []
     for a, (idx, pos) in enumerate(points):
         # The kernels want functions normalized like u: mean |u|^2 = 1.
-        b, c = btm.nonlocal_powers(_ifft(_beta_g(np.zeros(3), a)), toy.e[a],
-                                   jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
+        b, c = btm.nonlocal_powers(_beta_g(np.zeros(3), a).reshape(4, -1), np.arange(N**3),
+                                   toy.e[a], jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
         atoms.append((a, idx, pos, b, c))
         u[a, ..., len(idx):] = 0.0
     n = len(toy.f)

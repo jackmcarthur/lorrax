@@ -17,16 +17,22 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from common.log import get_logger
 from common.units import RYD_TO_EV
 
 from . import band_tail_moments as btm
 from .band_tail_fields import Atoms, OrbitalSet, constant_field_rows
 from .band_tail_orbitals import OrbitalBlocks, load_orbital_blocks
 
+log = get_logger(__name__)
+
 #: Occupations below this do not define the edge (smearing tails).
 _EDGE_OCCUPATION = 1.0e-3
-#: Largest mean ``<H - eps>`` per occupied electron the rebuilt Hamiltonian may show.
-_HAMILTONIAN_TOL_RY = 5.0e-3
+#: Largest mean ``<H - eps>`` per occupied state the rebuilt Hamiltonian may show, in units of
+#: the edge.  The potential is that of the WFN's own k grid, which may be coarser than the one
+#: of the SCF run (Si, SCF on 8^3: 0.0005 Ry on 6^3, 0.004 on 4^3, 0.024 on 2^3).  A local
+#: potential commutes with the fields; an error of it enters only M_3, relative to the edge.
+_HAMILTONIAN_TOL = 0.01
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
 #: External states within this distance of the gap shape the trial functions.
@@ -53,7 +59,8 @@ class Levels:
 
     band_energy: np.ndarray             # (n_k, stored bands)
     energy: np.ndarray                  # (n_k, n): the lowest orbitals the tables need
-    occupation: np.ndarray              # (n_k, n)
+    occupation: np.ndarray              # (n_k, n), as in the W model and in Sigma
+    scf_occupation: np.ndarray          # (n_k, n), as in the DFT run: those of its density
     window: np.ndarray | None           # (n_k, n) weights of the external states
     top_ry: float                       # highest occupied level
     edge_ry: float
@@ -66,7 +73,7 @@ class Levels:
         return [self.occupation] + ([] if self.window is None else [self.window])
 
 
-def read_levels(wfns, meta, *, n_external: int) -> Levels:
+def read_levels(wfns, wfn, meta, *, n_external: int) -> Levels:
     """The occupied levels, plus the first ``n_external`` bands when single states are needed."""
     from ._bank_quadrature import response_weights
     energy, f, _, _, census = response_weights(wfns, meta)
@@ -84,7 +91,13 @@ def read_levels(wfns, meta, *, n_external: int) -> Levels:
             f"GATE w_band_tail_edge: got: {count} stored bands reaching {edge * RYD_TO_EV:.1f} eV "
             "above the occupied states; want: at least 15 eV (about 40 eV for 1 % accuracy); "
             "why: the tail is treated as fast; fix: raise number_bands.")
-    n = max(n_occ, int(n_external))
+    scf = np.asarray(wfn.physical_density_occupations(k="full_bz"), float)
+    n = max(n_occ, int(n_external), scf.shape[1])
+    if n > energy.shape[1]:
+        raise ValueError(
+            f"GATE w_band_tail_bands: got: {energy.shape[1]} stored bands for {n} bands with "
+            "electrons in the DFT run; want: all of them; why: its density fixes the potential; "
+            "fix: raise number_bands.")
     # The sum over G may stop at another band than chi0.
     n_internal = int(meta.b_id_4_sigma_user)
     window, first = None, float(energy[:, n_internal - 1].min()) - top
@@ -95,11 +108,19 @@ def read_levels(wfns, meta, *, n_external: int) -> Levels:
         bottom = float(e[empty].min()) if empty.any() else top
         reach = TRIAL_WINDOW_EV / RYD_TO_EV
         near = (e >= top - reach) & (e <= bottom + reach)
+        far = e - top > 0.5 * first
+        if far.any():
+            log.warning(
+                f"  G above band {n_internal}: {int(far.any(axis=0).sum())} bands with Sigma lie "
+                f"more than half way ({0.5 * first * RYD_TO_EV:.0f} eV) from the occupied states to "
+                "the first omitted band; what the omitted bands add there is off by tens of meV "
+                "and more: raise number_bands_sigma for them")
         window = np.pad(near.astype(float), ((0, 0), (0, n - n_external)))
         window *= energy.shape[0] / window.sum()
         first -= float(energy[:, :n][window > 0.0].max() - top)
     return Levels(np.asarray(energy, float), np.asarray(energy[:, :n], float),
-                  np.asarray(f[:, :n], float), window, top, edge, count, n_internal, first)
+                  np.asarray(f[:, :n], float), np.pad(scf, ((0, 0), (0, n - scf.shape[1]))),
+                  window, top, edge, count, n_internal, first)
 
 
 # ---------------------------------------------------------------------------
@@ -250,30 +271,27 @@ class _Share:
 
     def gather(self, values, _numbers=None):
         """One block per atom from all ranks: ``(n_atoms, ...)``."""
-        from common.collectives import process_count, gather_indexed_blocks
-        n_padded = len(self.places) * process_count()
+        from common.collectives import gather_indexed_blocks
+        rows = np.asarray(self.places)
         return np.asarray(gather_indexed_blocks(
-            np.stack(values), np.asarray(self.places), n_padded))[: self.n_atoms]
+            np.stack(values), np.where(rows < self.n_atoms, rows, -1), self.n_atoms))
 
 
 def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart):
     """All projectors on their spheres, and this rank's atoms for :func:`btm.sphere_kernels`."""
-    from common.fft_helpers import SphereBoxPlan
-    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
-    avec = 2.0 * np.pi * np.linalg.inv(cart).T
+    n_r, avec = int(np.prod(grid)), 2.0 * np.pi * np.linalg.inv(cart).T
     tau = np.asarray(setup.atom_tau)
     radii = _sphere_radii(wfn, pseudos, tau, avec)
     rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(wfn.ecutwfc))
     points = [btm.sphere_points(tau[a or 0], radii[a or 0], grid, avec) for a in share.own]
     n_s = int(_largest(max(len(p[0]) for p in points)))
+    cells = np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid)
     own, couplings, counts = [], [], []
     for a, (index, position) in zip(share.own, points):
         pad, count = n_s - len(index), 0 if a is None else len(index)
         index = np.pad(index, (0, pad))
         z, e = rows.atom(a)
-        beta = full.compact_to_rbox(
-            full.scatter_gvecs(z, rows.g[:, 0], rows.g[:, 1], rows.g[:, 2]), norm="forward")
-        b, c = btm.nonlocal_powers(beta, e, v0, cart=cart, index=index)
+        b, c = btm.nonlocal_powers(z, cells, e, v0, cart=cart, index=index)
         b[:, count:] = 0.0
         own.append((a, index, np.pad(position, ((0, pad), (0, 0))), b, c))
         couplings.append(e)
@@ -289,6 +307,7 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart):
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Crystal:
     """Potential of the WFN's own density, projectors, tables; and the test of all three."""
     from file_io.qe_save_reader import dft_sys_dim
+    from psp.operator_checks import DENSE_H_FUNCTIONALS, validate_operator_inputs
     from psp.pseudos import load_pseudopotentials_agreed
     from psp.scf_potential import build_dft_potentials
     from psp.vnl_ops import build_vnl_setup
@@ -303,6 +322,15 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
     base = getattr(config, "input_dir", None) or "."
     pseudos, _ = load_pseudopotentials_agreed(
         getattr(config, "_pseudo_dir", None) or base, base, mesh=mesh_xy)
+    slab = validate_operator_inputs(
+        pseudos, wfn, int(dft_sys_dim(wfn, fallback=int(meta.sys_dim))),
+        caller="band tail").truncation_2d
+    start = wfn.hybrid_metadata
+    if start.is_hybrid or start.dft_functional not in ("", *DENSE_H_FUNCTIONALS):
+        raise ValueError(
+            f"GATE w_band_tail_hamiltonian: got: a {start.dft_functional or 'hybrid'} start; want: "
+            f"{', '.join(DENSE_H_FUNCTIONALS)}; why: the moments need the Kohn-Sham potential of "
+            "the WFN, and no other is rebuilt; fix: set w_band_tail = false.")
     grid = tuple(int(n) for n in meta.fft_grid)
     n_r, n_k, ns = int(np.prod(grid)), len(levels.energy), int(wfn.nspinor)
     cart = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
@@ -310,14 +338,8 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
         wfn, levels.energy, mesh=mesh_xy, grid=grid,
         per_orbital_bytes=16.0 * _FUNCTIONS_PER_ORBITAL * n_r * ns)
     laps.append(time.monotonic())
-    rho = blocks.density(levels.occupation, float(wfn.cell_volume), 2.0 if ns == 1 else 1.0)
-    v_scf, _, _ = build_dft_potentials(
-        wfn, pseudos, jnp.asarray(rho),
-        truncation_2d=int(dft_sys_dim(wfn, fallback=int(meta.sys_dim))) == 2)
-    if v_scf.ndim != 3:
-        raise ValueError(
-            "GATE w_band_tail_magnetic: got: a spin-dependent Kohn-Sham potential; want: a scalar "
-            "one; why: the tables assume a nonmagnetic start; fix: set w_band_tail = false.")
+    rho = blocks.density(levels.scf_occupation, float(wfn.cell_volume), 2.0 if ns == 1 else 1.0)
+    v_scf, _, _ = build_dft_potentials(wfn, pseudos, jnp.asarray(rho), truncation_2d=slab)
     jax.block_until_ready(v_scf)
     laps.append(time.monotonic())
 
@@ -370,12 +392,13 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
         np.diff(laps)))
     receipt.update(hamiltonian_residual_ry=residual, nonlocal_energy_ry=nonlocal_ / electrons,
                    orbital_remainder_ry=float(np.sqrt(spill[0] / electrons)))
-    if not abs(residual) <= _HAMILTONIAN_TOL_RY:
+    if not abs(residual) <= _HAMILTONIAN_TOL * levels.edge_ry:
         raise ValueError(
             f"GATE w_band_tail_hamiltonian: got: mean <H - eps> = {residual:.2e} Ry per occupied "
-            f"band; want: below {_HAMILTONIAN_TOL_RY:g}; why: the rebuilt DFT Hamiltonian is not "
-            "the one of the WFN (functional, pseudopotential, +U or hybrid exchange); fix: "
-            "w_band_tail = false.")
+            f"band; want: below {_HAMILTONIAN_TOL * levels.edge_ry:.2g}; why: the rebuilt DFT "
+            "Hamiltonian is not the one of the WFN: a k grid much coarser than that of the SCF "
+            "run, another pseudopotential, or +U; fix: a denser k grid, the pseudopotentials of "
+            "the DFT run, or w_band_tail = false.")
     long_waves, sets = 0.5 * float(np.sqrt(wfn.ecutwfc)), []
     for t, k in zip(table, kernels):
         k = None if k is None else jnp.asarray(k)

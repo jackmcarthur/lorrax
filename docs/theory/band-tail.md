@@ -101,15 +101,22 @@ numbers, because $M_1M_3-M_2^2$ can vanish. Three steps make every direction saf
 
 1. *A regular part.* One per cent of what was subtracted, $0.01\,HX_0H$, is added as a known
    measure at $x=\Delta$ (share 0.85) and $7\Delta$ (0.15), spread like the tail of a long wave.
-   Its own resolvent sum is known and is taken out of (BT 5) again, so exact data are left
-   without bias.
+   Its own resolvent sum is known and is taken out of (BT 5) again. What stays is of second
+   order, because these lines share the two trial functions with the tail: $K_t(0)$ comes out
+   about 1 % too small, 0.5 meV in silicon. Fields in a vacuum hardly couple to the electrons at all; what is left of them
+   can be smaller than the error of the subtraction, $10^{-5}$ to $10^{-4}$ of the largest weight. If
+   the moments of a q therefore belong to no positive measure, an isotropic part of $10^{-4}$, then
+   $10^{-3}$ and $10^{-2}$ of that weight is added in the same way (monolayer MoS$_2$ needs the first).
+   Above nearly complete stored bands the remainder is all error; then no tail is added at
+   that q, and the log says so.
 2. *A consistent* $M_3$ {#consistent}. A positive measure has $t=1-M_3^{-1}M_2M_1^{-1}M_2\ge0$ (the relative
    spread of its energies). Orbitals that are far from eigenstates break it: with Ga 3d at 40 Ry
    one direction per q has $t=-0.06$, and (BT 5) gives it a response of the wrong sign. There
-   $M_3$ is raised, by $0.09\,c\,[c/(c+t)]^8$ of itself with $c=0.15$ (0.4, 1 if $t$ is lower still):
-   less than 0.2 % for $t>0.1$, enough to take the second trial function out for $t<0$. (BT 5)
-   falls back to $M_0M_1^{-1}M_0$, a lower bound for any measure. GaAs with 39 bands in W and 77 in
-   G: $-0.7\pm1.1$ meV with this step, $-1.8\pm1.7$ without; silicon does not change.
+   $M_3$ is raised, by $\tfrac12c\,[c/(c+t)]^8$ of itself with $c=0.05$: 0.01 % at $t=0.05$, 2.5 % at
+   $t=0$, 15 % at $-0.01$ and six times $M_3$ at $-0.025$. Where some direction lies lower still, it is
+   $0.09\,c\,[c/(c+t)]^8$ with $c=0.15$ (0.4, 1, 3). That takes the second trial function out, and
+   (BT 5) falls back to $M_0M_1^{-1}M_0$, a lower bound for any measure. GaAs with 39 bands in W and 77 in
+   G: $-1.8\pm1.1$ meV with this step, $-2.8\pm1.8$ without; silicon does not change.
 3. *Confinement of* $M_0$. The error of the pairs with $x\approx0$, the largest ones, enters
    $M_0$ undamped and $M_1\ldots M_3$ with powers of $x/\Delta$. In units of the edge these confine
    $M_0$ to
@@ -122,7 +129,7 @@ $$
 (truncated Stieltjes problem), and $M_0$ is clipped into that interval $[L,U]$. With $w=U-L$ and
 the distance from the centre $s=(2M_0-L-U)\,w^{-1}$, the clipped moment is
 $\tfrac12(L+U+f(s)\,w)$: $f(s)=s$ inside, bounded by 1 outside. $f$ is one inverse,
-$s_1=s/(1+0.24\,s^2)$, and an odd polynomial of degree 9 in $s_1$ (within 0.002 of $s$ for
+$s_1=s/(1+0.24\,s^2)$, and an odd polynomial of degree 9 in $s_1$ (within 0.003 of $s$ for
 $\vert s\vert\le0.9$). $U$ gets 2 % of $M_1$ as room, because errors of the higher moments can put
 it below $L$; if it still is, 10 % and then 50 %. Silicon does not need the clip; localized
 shells do (MgO with 1 % error in the stored pairs: 115 meV without, 1 meV with).
@@ -179,9 +186,12 @@ T(z)=\sum_{k=1}^{3}D_k\,\frac{\gamma_k^2}{\gamma_k^2-z^2},\qquad
 $$
 
 and the $D_k$ follow from $T$ at $\nu/\Delta=0,\;0.62,\;2.675$: two Dyson inverses per q, with
-$W_A(i\nu)$ evaluated from its poles. These numbers are universal. They minimize the error of
-the self-energy integral for one tail transition at any $x\in[\Delta,9\Delta]$ beside a low
-pole; the worst error is 0.6 % of the tail's own contribution, the rms error 0.16 %.
+$W_A(i\nu)$ evaluated from its poles. These numbers are universal. They were chosen for the
+self-energy integral of one tail transition at $x$ with an internal state at
+$\varepsilon_j-E=X$, $-0.25\le X/\Delta\le1.3$: the error is at most 0.7 % of the tail's own contribution
+for $x\le3\Delta$ and 1.2 % up to $9\Delta$, rms 0.2 and 0.3 %. For the omitted internal electrons of
+[section 5](#electrons), $X\approx3\Delta$, single transitions are off by up to 4 %; in silicon that adds up to
+less than 1 meV.
 
 So $W-V=[W_A-\tilde V]-T$, all orders in the tail's time dependence. The $D_k$ are Hermitian
 but not positive (they interpolate), so they are never factored into $bb^\dagger$. In Σ_c they
@@ -242,28 +252,44 @@ The result is band diagonal and linear in $E$ around each state's own energy.
 |---|---|---|
 | sums cut at the stored bands | +313 ± 37 / −144 | +611 ± 59 / −223 |
 | extrapolated G | +115 ± 16 / −58 | +244 ± 28 / −109 |
-| W tail, extrapolated G | −37 ± 4.8 / +6.7 | +8 ± 20 / −59 |
-| W tail, internal electrons | −11.1 ± 0.6 / +2.0 | −9.8 ± 1.1 / +2.9 |
+| W tail, extrapolated G | −36 ± 4.9 / +6.6 | +8 ± 20 / −56 |
+| W tail, internal electrons | −11.3 ± 0.6 / +1.8 | −9.9 ± 1.0 / +2.6 |
 
 The closure also counts what the reference leaves out, the states above its 25 Ry basis. The
 test that needs no reference is the cut itself: with W from 34 bands and its tail, and the
-explicit sum over G carried to 536 bands, the closure of the rest gives −11.1 ± 0.7, gap +2.3.
-Against that value the mean is right to 0.1 meV at 64 bands and 1.3 meV at 34, the gap to
-0.7 meV in both.
+explicit sum over G carried to 536 bands, the closure of the rest gives −11.2 ± 0.7, gap +2.0.
+Against that value the mean is right to 0.1 meV at 64 bands and 1.2 meV at 34, the gap to
+0.3 and 0.6 meV.
 
 GaAs $4^3$, 40 Ry, Ga 3d in the valence, 3057 interpolation vectors, states within 5 eV of
 midgap; meV, against a run with all 1276 bands stored and closed:
 
 | bands in W / in G | edges | Σ_c, mean ± std / gap |
 |---|---|---|
-| 39 / 39 | 34 / 34 eV | −2.6 ± 3.4 / −6.5 |
-| 39 / 77 | 34 / 67 eV | −1.8 ± 1.7 / −1.6 |
-| 39 / 1276 | 34 / 519 eV | −1.0 ± 1.5 / −0.3 |
-| 113 / 113 | 87 / 87 eV | −5.1 ± 0.4 / −0.1 |
+| 39 / 39 | 34 / 34 eV | −4.6 ± 3.6 / −8.7 |
+| 39 / 77 | 34 / 67 eV | −1.8 ± 1.1 / −1.8 |
+| 39 / 1276 | 34 / 519 eV | −0.8 ± 0.9 / −0.6 |
+| 113 / 113 | 87 / 87 eV | −6.0 ± 0.6 / −1.2 |
 
 W needs fewer bands than G here. States of Ga 4s character are the hard ones: with 39 bands in
-G those about 7 eV below the gap are off by 20 meV, with 77 all states within 10 eV are within
-6 meV. Bands in G alone are cheap; set `number_bands_sigma` above `number_bands_chi`.
+G those about 7 eV below the gap are off by 29 meV, with 77 all states within 10 eV are within
+7 meV. Bands in G alone are cheap; set `number_bands_sigma` above `number_bands_chi`.
+
+Monolayer MoS$_2$ with spin–orbit coupling, two-component orbitals, 50 Ry, $6\times6$, slab truncation,
+1145 interpolation vectors, states within 5 eV of midgap; meV, against 600 bands and the
+closure above them:
+
+| bands in W and G | edge | Σ_c, mean ± std / gap |
+|---|---|---|
+| 600, sums cut there | 98 eV | +579 ± 135 / +131 |
+| 300, extrapolated G | 62 eV | +541 ± 144 / +121 |
+| 300, closed | 62 eV | −5.3 ± 1.8 / −0.4 |
+| 160, closed | 39 eV | +1.8 ± 2.1 / −1.6 |
+
+The same monolayer in a scalar run at 30 Ry, where Mo 4s and 4p are far from converged
+($\vert r\vert=0.8$ Ry): closed at 64, 117 and 220 bands (31, 48, 77 eV) the means agree within 5 meV,
+the gaps within 14. The sums over all 844 bands of that basis miss $-247\pm76$ meV, and $-60$ meV
+in the gap: what they lack lies above the 30 Ry cutoff.
 
 ## 6 Scaling and execution {#scaling}
 
@@ -281,10 +307,11 @@ G those about 7 eV below the gap are off by 20 meV, with 77 all states within 10
 No matrix in $G,G'$ or $r,r'$ is formed, and nothing is stored for pairs $(k,q)$.
 
 **What each rank holds** {#memory}. Its share of the orbitals (split by k and bands), of the atoms, and of
-the rows of $F$ (split over the interpolation vectors); one tile of every $N_\mu^2$ matrix. Whole
-on every rank are only objects linear in the cell: the tables (80 real functions on the FFT
-grid per orbital set) and a small basis on every atom's sphere. $\zeta$ is read once per q. While
-the W model is built, all of this waits in host memory.
+the rows of $F$ and their right factors (split over the interpolation vectors, multiplied in
+chunks of plane waves); one tile of every $N_\mu^2$ matrix. Whole on every rank are only objects
+linear in the cell: the tables (80 real functions on the FFT grid per orbital set) and a small
+basis on every atom's sphere; for silicon at 25 Ry 1.1 and 1.6 GB per 128 atoms. $\zeta$ is read
+once per q. While the W model is built, all of this waits in host memory.
 
 **Frame.** Any factor $V=hh^\dagger$ serves in place of $H$ above, with $F=v\zeta\,h^{-\dagger}$,
 $X_\kappa\to h^\dagger X_\kappa h$ and $\tilde V=h\,C\,h^\dagger$. The code takes a Cholesky factor.
@@ -304,10 +331,15 @@ matrices of its own q; else every product runs on the mesh, one q at a time.
 
 ## 7 Limits
 
-- One-shot, scalar charge RPA, time reversal, nonmagnetic semilocal DFT start. QSGW needs the
+- One-shot, scalar charge RPA, time reversal, nonmagnetic PBE start. QSGW needs the
   stored bands subtracted as eigenstates of the DFT Hamiltonian; not implemented.
 - The stored bands should reach about 40 eV above the occupied states in W, and 60 to 70 eV in
   G when semicore d shells are in the valence. Vacuum lowers the edge at a fixed band count.
+- With `sigma_band_tail`, states with Sigma should lie in the lower half of the way from the
+  occupied states to the first omitted band; the log warns otherwise. In a silicon model with
+  every band known (34 stored, edge 37 eV) the term of [section 5](#electrons) is off by 3 meV for states
+  25 to 30 eV below that band, 13 meV at 15 to 20 eV, 100 meV right below it, and it is not usable
+  above it.
 - Stored semicore orbitals far from plane-wave convergence limit the accuracy (the log prints
   $\vert r\vert$ of [section 2](#eigenstates)).
 - The moments are complete in the plane-wave sense. A reference that sums all bands of a finite
@@ -315,4 +347,6 @@ matrices of its own q; else every product runs on the mesh, one q at a time.
 - The q → 0 head and wings use the stored bands. The tail's share there is of order
   $\vert p\vert^2/\Delta^3$.
 - The persisted static `W0_qmunu` is $\tilde V+W_c[\tilde V]$, the full static W with the tail; the
-  bare `V_qmunu` beside it is unchanged.
+  bare `V_qmunu` beside it is unchanged. Its long-range channels `W0_lr` are not written: they
+  are split off with the response of the stored bands, which is not the one in this W. A
+  fine-grid BSE that needs them refuses; one on the same grid does not.

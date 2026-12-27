@@ -15,7 +15,8 @@ part acts on the atoms' grid points and goes back through the same transforms.  
 ``q = -q`` every field, table and result is real: two fields share one complex transform, and
 the overlaps are products of real matrices, a quarter of the flops.  Matrices are formed as
 ``M^dagger``, because then only one operand crosses nodes, once: the rows of ``F`` go to the
-mirrored rank and every other gather stays on the ``y`` axis.
+mirrored rank and every other gather stays on the ``y`` axis.  The products run over chunks of
+plane waves, so that no rank ever holds more rows of ``F`` than its own for all of them.
 """
 from __future__ import annotations
 
@@ -37,8 +38,6 @@ _ROWS = P(("x", "y"), None)
 _FIRST = (1, 5, 6, 7, 8)
 _HALF = (0.5, 1.0, 1.0, 1.0, 1.0)
 _PAIRS = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))
-#: Plane waves per step of the normalization.
-_G_CHUNK = 4096
 
 
 class Atoms(NamedTuple):
@@ -346,80 +345,100 @@ def _mirrored(rows, p: int):
     return to_transpose_partner(lax.all_gather(rows, "y", axis=0, tiled=True), p)
 
 
+def _wave_chunks(n_g: int, bytes_per_wave: float) -> tuple:
+    """``(width, starts)`` of equal chunks of plane waves that fill a tile; the last one is padded."""
+    from runtime.tiles import tile_units
+    width = tile_units(bytes_per_wave, n_g, balanced=True)
+    return width, jnp.arange(0, n_g, width)
+
+
+def _padded(a, width: int):
+    """Zeros behind the last axis up to a multiple of ``width``."""
+    return jnp.pad(a, [(0, 0)] * (a.ndim - 1) + [(0, -a.shape[-1] % width)])
+
+
 def _compiled(mesh, fn, in_specs, out_specs, **options):
     from distrib_la import cuda_lhs_jit
+    shardings = jax.tree.map(lambda spec: NamedSharding(mesh, spec), out_specs,
+                             is_leaf=lambda x: isinstance(x, P))
     return cuda_lhs_jit(mesh, shard_map(fn, mesh=mesh, in_specs=in_specs, out_specs=out_specs,
-                                        check_vma=False),
-                        out_shardings=NamedSharding(mesh, out_specs), **options)
+                                        check_vma=False), out_shardings=shardings, **options)
 
 
 @lru_cache(maxsize=4)
 def field_program(mesh):
-    """``F = v sum_mu zeta_mu (V^-1/2)_(mu nu)`` as rows ``(1, nu, n_G)`` like ``zeta``'s."""
+    """``F = v sum_mu zeta_mu (h^-1)^+_(mu nu)`` as rows ``(1, nu, n_G)`` like ``zeta``'s."""
     from lxkit import ordered_psum_scatter
     p = int(mesh.shape["x"])
 
-    def local(zeta, root_inv, v):
-        z, h = zeta[0], jnp.conj(root_inv[0])
-        n_g = z.shape[1]
+    def local(zeta, h_inv, v):
+        z, h = zeta[0], jnp.conj(h_inv[0])
+        n, n_g = z.shape
+        width, starts = _wave_chunks(n_g, 32.0 * p * n)
+        z = _padded(z, width)
 
         def product(c):
             if jnp.iscomplexobj(h):
                 return h @ c
             both = h @ jnp.concatenate([c.real, c.imag], axis=1)    # one real product
             return lax.complex(*jnp.split(both, 2, axis=1))
-        n_c = -(-n_g // _G_CHUNK)
-        chunks = jnp.pad(z, ((0, 0), (0, n_c * _G_CHUNK - n_g))).reshape(z.shape[0], n_c, _G_CHUNK)
 
-        def one(_, c):
+        def one(_, start):
+            c = lax.dynamic_slice_in_dim(z, start, width, axis=1)
             return None, ordered_psum_scatter(product(_mirrored(c, p)), "y", scatter_dimension=0,
                                               tiled=True)
-        _, out = lax.scan(one, None, jnp.moveaxis(chunks, 1, 0))
-        return (jnp.moveaxis(out, 0, 1).reshape(z.shape[0], -1)[:, :n_g] * v)[None]
+        _, out = lax.scan(one, None, starts)
+        return (jnp.moveaxis(out, 0, 1).reshape(n, -1)[:, :n_g] * v)[None]
     return _compiled(mesh, local, (_BY_ROW, _FACE, P()), _BY_ROW)
 
 
 @lru_cache(maxsize=4)
-def oddness_program(mesh):
-    """How far the rows ``F`` are from ``F(-G-2q) = conj F(G)``: relative, largest row."""
+def even_program(mesh):
+    """The part of ``F`` with ``F(-G-2q) = conj F(G)``, and the largest relative odd part of a row.
+
+    Where V is real the odd part is rounding error of ``zeta``, blown up by ``h^-1`` in the
+    directions where V is small.  Without it the matrices are the real parts of the complex ones.
+    """
     def local(field, partner):
         f = field[0]
-        odd = jnp.sum(jnp.abs(jnp.take(f, partner, axis=-1) - jnp.conj(f)) ** 2, axis=-1)
+        mirror = jnp.conj(jnp.take(f, partner, axis=-1))
+        odd = jnp.sum(jnp.abs(f - mirror) ** 2, axis=-1)
         size = jnp.sum(jnp.abs(f) ** 2, axis=-1)
-        return lax.pmax(jnp.sqrt(jnp.max(odd / jnp.where(size > 0, size, 1.0))), ("x", "y"))
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=(_BY_ROW, P()), out_specs=P(),
-                             check_vma=False))
+        worst = jnp.sqrt(jnp.max(odd / jnp.where(size > 0, size, 1.0)))
+        return (0.5 * (f + mirror))[None], lax.pmax(worst, ("x", "y"))
+    return _compiled(mesh, local, (_BY_ROW, P()), (_BY_ROW, P()))
 
 
 @lru_cache(maxsize=8)
-def moment_program(mesh, plan, block: int, per: int, paired: bool, n_sets: int, with_atoms: bool):
+def moment_program(mesh, plan, block: int, paired: bool, n_sets: int, with_atoms: bool):
     """``M_kappa^dagger`` of every orbital set as faces ``(set kappa, nu, mu)``.
 
-    ``block`` complex fields per transform, ``per`` such blocks per overlap product.  Real
-    faces where ``paired``.
+    ``block`` complex fields per transform.  Real faces where ``paired``.
     """
     p = int(mesh.shape["x"])
-    many = 2 if paired else 1
+    many, count = 2 if paired else 1, 4 * n_sets
 
     def local(field, waves, sets, atoms):
         f = field[0]
         n, n_g = f.shape
-        rows = many * block * per
-        n_p = -(-n // rows)
-        x = jnp.pad(f, ((0, n_p * rows - n), (0, 0))).reshape(n_p, per, many * block, n_g)
+        rows, n_b = many * block, -(-n // (many * block))
+        width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * n * (count + 1))
+        x = jnp.pad(f, ((0, n_b * rows - n), (0, 0))).reshape(n_b, rows, n_g)
         x = _pair(x) if paired else x
-        left = _mirrored(real_rows(f) if paired else f, p)
 
-        def panel(_, xs):
-            r = lax.map(lambda v: right_factors(v, waves, sets, atoms, plan), xs)
-            r = r.reshape(per, -1, block, n_g)                      # (per, set kappa, block, G)
+        def right(v):                                               # (rows, set kappa, G)
+            r = right_factors(v, waves, sets, atoms, plan).reshape(count, block, n_g)
             r = _unpair(r, waves.partner) if paired else jnp.conj(r)
-            r = jnp.moveaxis(r, 1, 2).reshape(rows, -1, n_g)        # fields first
-            g = lax.all_gather(r, "y", axis=0, tiled=True)
-            return None, (g.reshape(-1, n_g) @ left.T).reshape(p, rows, r.shape[1], -1)
-        _, m = lax.scan(panel, None, x)                             # (panel, y, row, sk, mu)
-        m = jnp.transpose(m, (3, 1, 0, 2, 4))
-        return m.reshape(*m.shape[:2], n_p * rows, -1)[:, :, :n].reshape(m.shape[0], p * n, -1)
+            return jnp.moveaxis(_padded(r, width), 1, 0)
+        r = lax.map(right, x).reshape(n_b * rows, count, -1)[:n]
+        left = _padded(real_rows(f) if paired else f, width)
+
+        def add(m, start):
+            a, b = (lax.dynamic_slice_in_dim(t, start, width, axis=-1) for t in (r, left))
+            a = lax.all_gather(a.reshape(-1, width), "y", axis=0, tiled=True)
+            return m + a @ _mirrored(b, p).T, None
+        m, _ = lax.scan(add, jnp.zeros((p * n * count, p * n), left.dtype), starts)
+        return jnp.moveaxis(m.reshape(p * n, count, p * n), 1, 0)
     rep = P()
     return _compiled(mesh, local, (_BY_ROW, rep, rep, rep), _FACE)
 
@@ -447,12 +466,17 @@ def pull_program(mesh, plan, block: int, paired: bool, with_atoms: bool):
     def local(acc, field, s, waves, atoms):
         f = field[0]
         n, n_g = f.shape
-        left = _mirrored(real_rows(f) if paired else f, p)
-        y = jnp.stack([ordered_psum_scatter((k if paired else jnp.conj(k)) @ left, "y",
-                                            scatter_dimension=0, tiled=True) for k in s])
-        del left
-        rows = many * block
-        n_b = -(-n // rows)
+        rows, n_b = many * block, -(-n // (many * block))
+        width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * n * 5)
+        left = _padded(real_rows(f) if paired else f, width)
+
+        def product(_, start):
+            c = _mirrored(lax.dynamic_slice_in_dim(left, start, width, axis=-1), p)
+            return None, jnp.stack([ordered_psum_scatter(
+                (k if paired else jnp.conj(k)) @ c, "y", scatter_dimension=0, tiled=True)
+                for k in s])
+        _, y = lax.scan(product, None, starts)
+        y = jnp.moveaxis(y, 0, 2).reshape(4, n, -1)[..., :n_g]
 
         def cut(a):                                                 # (blocks, ..., rows, n_G)
             a = jnp.pad(a, [(0, 0)] * (a.ndim - 2) + [(0, n_b * rows - n), (0, 0)])

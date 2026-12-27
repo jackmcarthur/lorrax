@@ -35,11 +35,12 @@ def _density_step(rho, coeff, index, weights, *, grid):
                          axis=(0, 1))
 
 
-@jax.jit
+@partial(jax.jit, donate_argnums=(0, 1))
 def _table_step(theta, spill, coeff, index, k_crys, eps, weights, ham, at):
     """One block into the tables; its ``psi`` and ``(H - eps) psi`` at the points ``at``."""
     g = btm.orbital_functions(coeff, index, k_crys, eps, ham)
-    theta, spill = btm.add_tables(theta, spill, g, weights)
+    new, spill = btm.add_tables(theta[0], spill, g, weights)
+    theta = new[None]
     if at is None:
         return theta, spill, None
     values = jnp.stack([g[0], btm.remainder(g)])[..., at]           # (2, nb, ns, n_at, n_s)
@@ -139,9 +140,10 @@ class OrbitalBlocks:
         """
         sets = np.asarray(sets, float) / len(self.k_crys)
         weights, eps = self.per_slot(sets), self.per_slot(self.energy)
-        theta = jnp.zeros((len(sets), btm.N_LEFT, btm.N_ORB, int(np.prod(self.grid))))
-        spill, u = jnp.zeros(len(sets)), []
+        theta = jnp.zeros((1, len(sets), btm.N_LEFT, btm.N_ORB, int(np.prod(self.grid))))
+        spill, u = jnp.zeros(len(sets)), None
         at = None if n_at_padded is None else ham.projectors.index
+        slots = int(self.mesh.size) * self.width
         for step, coeff, index, k in self._blocks():
             own = self.own_slots(step)
             theta, spill, values = _table_step(
@@ -150,9 +152,11 @@ class OrbitalBlocks:
             if at is not None:
                 pad = int(n_at_padded) - int(values.shape[0])
                 values = jnp.pad(values, ((0, pad), (0, 0), (0, 0), (0, 0), (0, 0)))
-                u.append(_tile(_to_atom_owners(self.mesh)(_global(values, 2, self.mesh))))
-        return (_reduced(theta, self.mesh), _summed(spill, self.mesh),
-                None if at is None else np.concatenate(u, axis=2))
+                part = _tile(_to_atom_owners(self.mesh)(_global(values, 2, self.mesh)))
+                if u is None:
+                    u = np.empty((*part.shape[:2], self.steps * slots, *part.shape[3:]), part.dtype)
+                u[:, :, step * slots:(step + 1) * slots] = part
+        return _reduced(theta, self.mesh), _summed(spill, self.mesh), u
 
     def values(self, pull, ham: btm.Hamiltonian) -> np.ndarray:
         """:func:`band_tail_moments.table_values` of every orbital: ``(e, n_k, n)``."""
@@ -171,16 +175,16 @@ class OrbitalBlocks:
 def _sum_program(mesh):
     from lxkit import ordered_psum
     return jax.jit(shard_map(lambda a: ordered_psum(a[0], ("x", "y")), mesh=mesh,
-                             in_specs=_RANKS, out_specs=P(), check_vma=False))
+                             in_specs=_RANKS, out_specs=P(), check_vma=False), donate_argnums=0)
 
 
 def _reduced(a, mesh):
-    """A per-rank array summed over the ranks, on every device."""
-    return a if int(mesh.size) == 1 else _sum_program(mesh)(_global(a[None], 0, mesh))
+    """Per-rank arrays ``(1, ...)`` summed over the ranks, on every device; ``a`` is consumed."""
+    return a[0] if int(mesh.size) == 1 else _sum_program(mesh)(_global(a, 0, mesh))
 
 
 def _summed(a, mesh) -> np.ndarray:
-    return np.asarray(a) if int(mesh.size) == 1 else _tile(_reduced(a, mesh))
+    return np.asarray(a) if int(mesh.size) == 1 else _tile(_reduced(a[None], mesh))
 
 
 def load_orbital_blocks(wfn, energy, *, mesh, grid, per_orbital_bytes: float) -> OrbitalBlocks:

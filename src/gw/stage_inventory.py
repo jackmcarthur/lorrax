@@ -248,9 +248,12 @@ def _units(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None) -> dic
                 PsiG=C16 * d.n_parent * nb_g * d.ns * d.ng / P)
 
 
-#: Real functions on the FFT grid per orbital set of the band tail: 5 x 16 tables and the
-#: three of a constant potential (``gw.band_tail_fields.OrbitalSet``).
+#: Real functions on the FFT grid that the band tail holds whole on every rank: per orbital
+#: set 5 x 16 tables and the three of a constant potential (``gw.band_tail_fields.OrbitalSet``);
+#: and the atoms' bases and projectors, about 170 functions on spheres that cover the cell
+#: one and a half times (``gw.band_tail_fields.Atoms``).
 BAND_TAIL_TABLES = 83
+BAND_TAIL_BASES = 250
 
 
 def band_tail_bytes(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None,
@@ -258,21 +261,22 @@ def band_tail_bytes(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = Non
     """Floor per rank of the band tail's first stage beside psi and V, and its largest part.
 
     Counted from the arrays of ``gw.band_tail``, not measured, for one q at a time; a group
-    of small q takes what room is left.  The dense algebra of one q
-    (``band_tail_algebra.MATRICES_PER_Q`` faces, real where q = -q) and the four stored-band
-    moments of all q do not live together.  The fields ``N_mu x N_G`` are split over the
-    ranks and gathered along one mesh axis for the overlaps.  The orbital tables are whole
-    on every rank: they do not shrink with P.
+    of small q and a batch of stored-band moments take what room is left.  The dense algebra
+    of one q (``band_tail_algebra.FACES_PER_Q``, real where q = -q) and its right factors
+    ``N_mu x N_G`` do not live together.  The functions on the FFT grid are whole on every
+    rank: they do not shrink with P.  V~ stays on the devices until the static W is written.
     """
-    from .band_tail_algebra import MATRICES_PER_Q
-    u, (px, _) = _units(d, P, mesh_shape=mesh_shape), _mesh_shape(P, mesh_shape)
+    from .band_tail_algebra import FACES_PER_Q
+    u = _units(d, P, mesh_shape=mesh_shape)
     real = 0.5 if all(int(n) <= 2 for n in d.kgrid) else 1.0
-    dense, stored = MATRICES_PER_Q * real * u["M"], 4.0 * u["QM"]
+    dense = max(FACES_PER_Q * real, 5.0) * u["M"]
+    factors = C16 * real * u["mu"] * int(d.ng_zeta or d.ng) * (4.0 * d.band_tail_sets + 3.0) / P
     parts = {
-        "dense algebra, 1 q": dense if dense > stored else 0.0,
-        "stored-band moments": 0.0 if dense > stored else stored,
-        "orbital tables, each rank": 8.0 * BAND_TAIL_TABLES * d.band_tail_sets * math.prod(d.fft),
-        "fields [mu,G]/P": C16 * real * u["mu"] * int(d.ng_zeta or d.ng) * (1.0 / px + 2.0 / P),
+        "dense algebra, 1 q": dense if dense > factors else 0.0,
+        "right factors [mu,G]/P": 0.0 if dense > factors else factors,
+        "functions on the FFT grid, each rank": 8.0 * math.prod(d.fft) * (
+            BAND_TAIL_TABLES * d.band_tail_sets + BAND_TAIL_BASES),
+        "weakened V": u["QM"],
     }
     return sum(parts.values()) + 2.0 * float(tile_bytes), max(parts, key=parts.get)
 

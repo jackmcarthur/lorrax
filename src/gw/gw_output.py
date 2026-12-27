@@ -1838,6 +1838,13 @@ def _persist_w0_and_head_body(
     else:
         del W_q, W_op, W_orig_values
     _lr = take_lr_channels()
+    if _lr is not None and _w_series_attrs("W0_qmunu", config).get("w_band_tail", "off") != "off":
+        # The split is exact only with the chi0 that W0 was solved with.  That has the bands
+        # above number_bands, the channels do not: no W0_lr rather than one of another W0.
+        from common.log import get_logger
+        get_logger(__name__).info(
+            "  W0_lr (long-range channels for a fine-grid BSE) is not written with w_band_tail")
+        _lr = None
     stamp_members = ("W0_qmunu", "whead") + (("W0_lr",) if _lr is not None else ())
     # Wave 28C: when W0_qmunu was already direct-streamed (w0_already_written=True)
     # and W0_lr/Ft is small (<= 256 MiB total; ~30-100 MB on 80 Ry 2D MoS2), write

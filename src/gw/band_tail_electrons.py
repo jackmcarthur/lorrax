@@ -61,11 +61,14 @@ def symmetrized(x, energy, irr_idx) -> np.ndarray:
     """Average ``x`` ``(..., k, n)`` over degenerate levels and over the star of each k.
 
     The closures are summed over the irreducible q only; averaging over the star of k
-    restores the sum over the zone, and the trace over a multiplet its symmetry.
+    restores the sum over the zone, and the trace over a multiplet its symmetry.  Levels
+    count as one multiplet within the 1 meV that also guards the edge of the band window:
+    a multiplet missed here would keep the values of the wedge.
     """
+    from common.band_degeneracy import DEGENERACY_TOL_RY
     from .degen_average import average_within_degenerate_sets
     from .fermi_surface import star_symmetrize_weights
-    x = average_within_degenerate_sets(np.asarray(x, float), energy)
+    x = average_within_degenerate_sets(np.asarray(x, float), energy, DEGENERACY_TOL_RY)
     return np.stack([star_symmetrize_weights(part, irr_idx) for part in x])
 
 
@@ -94,10 +97,8 @@ def _stored_part(tail, low, wfns, meta, mesh_xy):
     stored = (np.arange(energy.shape[1]) < levels.n_internal)[None] * 1.0
     back = e0 - energy[:, :n]                                           # e0 - E_n
     value, slope = np.zeros_like(back), np.zeros_like(back)
-    n_q = int(low.shape[0]) // btm.N_MOMENTS
-    for power in range(btm.N_MOMENTS):
-        interaction = tail.wedge.with_values(
-            low.get_device(power * n_q, (power + 1) * n_q, consume=True))
+    for power, store in enumerate(low):
+        interaction = tail.wedge.with_values(store.materialize_device(consume=True))
         for m in range(power + 1):
             sx = compute_sigma_x(wfns, interaction, meta, mesh_xy,
                                  Gij=stored * (energy - e0) ** m, receipt_label="")
@@ -105,6 +106,7 @@ def _stored_part(tail, low, wfns, meta, mesh_xy):
             value += comb(power, m) * back ** (power - m) * d
             if m < power:
                 slope += power * comb(power - 1, m) * back ** (power - 1 - m) * d
+        store.release()
     return np.stack([value, slope])
 
 
@@ -112,7 +114,7 @@ def internal_electron_sigma(tail, acc, low, wfns, meta, mesh_xy, *, sym, lap) ->
     """``Sigma_c`` of every external state from the bands that are not stored.
 
     ``acc`` are the accumulated tables of the first term (:meth:`gw.band_tail.Potentials.pull`),
-    ``low`` the store of the four matrices of the second.
+    ``low`` the stores of the four matrices of the second.
     """
     with timing.section("band_tail.electron_closure", announce=True,
                         label="band tail: internal electrons, closure"):

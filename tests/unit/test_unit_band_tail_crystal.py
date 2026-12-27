@@ -137,3 +137,59 @@ def test_orbital_blocks_add_up(cpu_mesh_1x1, width):
     # The transpose of the tables: <pull, theta> = sum of the weighted single values.
     np.testing.assert_allclose(float(jnp.sum(pull[0] * theta[0])),
                                np.sum(values[0] * occupation) / 2, rtol=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# A metal
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def sodium():
+    """Na, 3^3 k points, 14 bands, 9 electrons with smeared occupations."""
+    from wfn_loader import WfnLoader
+    wfn = WfnLoader(str(FIXTURES / "fixture_na" / "WFN.h5"), backend="eager")
+    scf = np.asarray(wfn.physical_density_occupations(k="full_bz"))
+    rows = np.asarray(wfn.symmetry().irr_idx_k)
+    return wfn, np.asarray(wfn.energies)[0][rows], scf
+
+
+def test_levels_of_a_metal(sodium, monkeypatch):
+    """The response has the occupations of the run, the density those of the DFT run."""
+    from gw import _bank_quadrature
+    from gw.band_tail_crystal import read_levels
+    wfn, energy, scf = sodium
+    energy = energy + 1.0 * (np.arange(energy.shape[1]) == energy.shape[1] - 1)   # edge above 15 eV
+    f = np.where(scf > 0.5, 1.0, scf)                               # another smearing
+    f = np.where(f < 1e-12, 0.0, f)
+    monkeypatch.setattr(_bank_quadrature, "response_weights", lambda *_: (
+        energy, f, 1.0 - f, 0.0, dict(band_start=0, band_stop=energy.shape[1])))
+    meta = SimpleNamespace(b_id_4_sigma_user=energy.shape[1])
+    levels = read_levels(None, wfn, meta, n_external=0)
+    n = levels.energy.shape[1]
+    np.testing.assert_array_equal(levels.occupation, f[:, :n])
+    np.testing.assert_array_equal(levels.scf_occupation[:, :scf.shape[1]], scf)
+    assert 2.0 * levels.scf_occupation.sum() / len(scf) == pytest.approx(wfn.num_electrons)
+    assert levels.top_ry == energy[f > 1e-3].max() and levels.edge_ry > 15.0 / 13.6057
+    with pytest.raises(ValueError, match="GATE w_band_tail_bands: got: .* bands with electrons"):
+        monkeypatch.setattr(_bank_quadrature, "response_weights", lambda *_: (
+            energy[:, :9] + 2.0 * (np.arange(9) == 8), f[:, :9] * (np.arange(9) < 6), f[:, :9], 0.0,
+            dict(band_start=0, band_stop=9)))
+        read_levels(None, wfn, SimpleNamespace(b_id_4_sigma_user=9), n_external=0)
+
+
+def test_a_metal_is_rebuilt_from_the_density_of_its_dft_run(sodium, cpu_mesh_1x1):
+    """``<H - eps>`` vanishes with the smeared density and not with one electron too many."""
+    pytest.importorskip("jax_xc")
+    from gw.band_tail_crystal import Levels, build_crystal
+    wfn, energy, scf = sodium
+    meta = SimpleNamespace(sys_dim=3, fft_grid=tuple(int(n) for n in wfn.fft_grid))
+    config = SimpleNamespace(input_dir=str(FIXTURES / "fixture_na"),
+                             _pseudo_dir=str(FIXTURES / "fixture_na"))
+    n, residual = scf.shape[1], []
+    for density in (scf, (np.arange(n) < 5) * np.ones_like(scf)):
+        levels = Levels(energy, energy[:, :n], scf, density, None, float(energy[scf > 1e-3].max()),
+                        3.0, energy.shape[1], energy.shape[1], 3.0)
+        receipt = dict(seconds={})
+        build_crystal(wfn, meta, config, levels, mesh_xy=cpu_mesh_1x1, receipt=receipt)
+        residual.append(abs(receipt["hamiltonian_residual_ry"]))
+    assert residual[0] < 5e-4 and residual[1] > 5.0 * residual[0], residual

@@ -17,10 +17,11 @@ from jax.sharding import NamedSharding, PartitionSpec as P         # noqa: E402
 from gw import band_tail_algebra as algebra, band_tail_fields as btf, band_tail_moments as btm  # noqa: E402
 from gw.band_tail_algebra import common_pole_samples, omitted_moments, tail_kernels  # noqa: E402
 from solvers.moment_tail import (                                   # noqa: E402
-    COMMON_NODES, COMMON_POLES, common_pole_residues, local_ops)
+    COMMON_NODES, COMMON_POLES, common_pole_residues, local_ops, shifted_sum)
 
 G_S = 2.0
 EDGE = 4.7                                                          # Ry
+FACTOR = 2.0 * G_S / EDGE
 
 
 def _poles(b, d):
@@ -45,7 +46,8 @@ def _scheme(low, high):
     ops = local_ops()
     (b_l, d_l), (b_h, d_h) = low, high
     moments = [jnp.asarray((b_h * (d_h / EDGE) ** k) @ b_h.conj().T)[None] for k in range(4)]
-    weak, change = tail_kernels(ops, moments, G_S, EDGE)
+    weak, change = tail_kernels(ops, moments, 0.0 * moments[0],
+                                FACTOR * shifted_sum(ops, moments), FACTOR)
     c = np.asarray(weak)[0]
     ev, u = np.linalg.eigh(c)
     root = (u * np.sqrt(ev)) @ u.conj().T
@@ -98,6 +100,47 @@ def test_common_residues_are_hermitian_and_sum_to_the_static_part():
         np.testing.assert_allclose(x, x.conj().T, atol=1e-12)
 
 
+@pytest.mark.parametrize("whole", [None, True, False])
+def test_a_remainder_that_is_all_error_does_no_harm(cpu_mesh_2x2, whole):
+    """Nearly complete stored bands: closure minus stored has any sign; no tail is added."""
+    rng, n = np.random.default_rng(11), 12
+    x = np.exp(rng.uniform(np.log(0.05), np.log(2.0), 400))         # all below the edge
+    f = (rng.standard_normal((n, 400)) + 1j * rng.standard_normal((n, 400))) / 10
+    stored = [((f * (EDGE * x) ** k) @ f.conj().T)[None] for k in range(4)]
+    def noise(size):
+        e = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+        return size * np.linalg.norm(stored[0][0], 2) * (e + e.conj().T)[None] / n
+    closure = [m + EDGE**k * noise(0.03) for k, m in enumerate(stored)]
+    operands = [jnp.asarray(a) for a in (*closure, *stored, np.eye(n)[None] + 0j)]
+    static = dict(n_sets=1, g_s=G_S, edge=EDGE, first=1.0)
+    if whole is None:
+        out = algebra.static_stage(local_ops(), operands, **static)
+    else:
+        face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+        out = algebra.run_stage(algebra.static_stage, cpu_mesh_2x2,
+                                [jax.device_put(a, face) for a in operands], whole=whole, **static)
+    np.testing.assert_allclose(np.asarray(out["weak"])[0], np.eye(n), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out["change"]), 0.0, atol=1e-5)
+
+
+def test_fields_in_a_vacuum_leave_the_others_alone():
+    """Directions with 1e-9 of the weight and an error of 1e-5: the first one keeps its value."""
+    ops, rng, n = local_ops(), np.random.default_rng(2), 9
+    x = 1.0 + rng.gamma(1.2, 0.8, 500)
+    b = (rng.standard_normal((n, 500)) + 1j * rng.standard_normal((n, 500))) * np.exp(-0.2 * x) / 40
+    b[4:] *= np.logspace(-2, -4.5, n - 4)[:, None]
+    subtracted = np.diag([0.8] * 4 + [1e-4] * (n - 4)) + 0j
+    noise = -2e-5 * np.diag([0.0] * 4 + [1.0] * (n - 4))
+    closure = [jnp.asarray(((b * x**k) @ b.conj().T + subtracted + (noise if k else 0.0)) * EDGE**k)[None]
+               for k in range(4)]
+    stored = [jnp.asarray(subtracted * EDGE**k)[None] for k in range(4)]
+    m, _, k0 = omitted_moments(ops, closure, stored, jnp.eye(n)[None] + 0j, EDGE, factor=FACTOR)
+    assert all(np.isfinite(np.asarray(a)).all() for a in (*m, k0))
+    exact = FACTOR * (b / x) @ b.conj().T
+    error = np.asarray(k0)[0] - exact
+    assert np.linalg.norm(error, 2) < 0.04 * np.linalg.norm(exact, 2)   # that of four moments
+
+
 def test_the_regular_part_removes_noise_and_leaves_no_bias():
     """A long wave: large weight at zero energy, a tail hundreds of times smaller, and an
     error in M_3 that makes M_1 M_3 - M_2^2 vanish.  Solved as they are, the moments give
@@ -110,15 +153,15 @@ def test_the_regular_part_removes_noise_and_leaves_no_bias():
     exact = [(b * x**k) @ b.conj().T for k in range(4)]
     weak = np.linalg.inv(np.eye(n) + 2 * G_S / EDGE * (b / x) @ b.conj().T)
 
-    def static(moments, regular=None):
-        c, _ = tail_kernels(ops, [jnp.asarray(m)[None] for m in moments], G_S, EDGE, regular)
-        return np.asarray(c)[0]
+    def static(moments):
+        a = shifted_sum(ops, [jnp.asarray(m)[None] for m in moments])
+        return np.linalg.inv(np.eye(n) + FACTOR * np.asarray(a)[0])
 
     def with_regular(moments):
         closure = [jnp.asarray((m + subtracted) * EDGE**k)[None] for k, m in enumerate(moments)]
         stored = [jnp.asarray(subtracted * EDGE**k)[None] for k in range(4)]
-        m, regular = omitted_moments(ops, closure, stored, jnp.eye(n)[None] + 0j, EDGE)
-        return static([np.asarray(a)[0] for a in m], regular)
+        _, _, k0 = omitted_moments(ops, closure, stored, jnp.eye(n)[None] + 0j, EDGE, factor=FACTOR)
+        return np.linalg.inv(np.eye(n) + np.asarray(k0)[0])
     size = np.linalg.norm(weak - np.eye(n))
     # Exact data: no bias beyond the variational error.
     assert np.linalg.norm(with_regular(exact) - weak) < 0.03 * size
@@ -178,6 +221,12 @@ def test_both_stages_give_the_same_on_faces_and_on_whole_matrices(cpu_mesh_2x2, 
             np.testing.assert_allclose(np.asarray(y), np.asarray(x), atol=1e-8 * np.abs(x).max())
         return want
     out = both(algebra.static_stage, operands, **static)
+    from gw.band_tail import _check_trial
+    lo, hi = _check_trial(*(jax.device_put(a, face) for a in out["check"]), 0.8 + COMMON_POLES[0],
+                          cpu_mesh_2x2)
+    assert 0.0 < lo <= hi < 1.0
+    with pytest.raises(ValueError, match="GATE sigma_band_tail_trial"):    # not a number: refused
+        _check_trial(*(jax.device_put(np.nan * a, face) for a in out["check"]), 1.0, cpu_mesh_2x2)
     h = operands[-1]
     trials = [t for pair in out["trials"] for t in pair]
     second = both(algebra.pole_stage, [h, np.linalg.inv(h), out["weak"], *out["change"], vectors,
@@ -257,9 +306,14 @@ def _toy(rng, n_mu, grid, q):
 
 
 @pytest.mark.parametrize("q", [(0.5, 0.0, 0.0), (0.1, -0.2, 0.3)])
-@pytest.mark.parametrize("n_mu, block, per", [(16, 2, 2), (12, 2, 1), (20, 1, 3)])
-def test_mesh_programs_equal_one_device(cpu_mesh_2x2, q, n_mu, block, per):
-    """Fields, overlaps and their transpose, with real arithmetic where ``q = -q``."""
+@pytest.mark.parametrize("n_mu, block", [(16, 2), (12, 2), (20, 3)])
+def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, block):
+    """Fields, overlaps and their transpose, with real arithmetic where ``q = -q``; the plane
+    waves in several chunks."""
+    import runtime.tiles
+    for program in (btf.field_program, btf.moment_program, btf.pull_program):
+        program.cache_clear()
+    monkeypatch.setattr(runtime.tiles, "TILE_BYTES", 32 * n_mu * 30)
     rng, grid = np.random.default_rng(n_mu), (8, 7, 8)
     f, plan, atoms, sets, waves, paired = _toy(rng, n_mu, grid, np.asarray(q))
     assert paired == (q[0] == 0.5)
@@ -276,14 +330,18 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, q, n_mu, block, per):
     zeta = np.linalg.solve(np.conj(h_inv), f / v)
     field = btf.field_program(mesh)(put(zeta[None], by_row), put(h_inv[None], face), put(v))
     np.testing.assert_allclose(np.asarray(field)[0], f, atol=1e-9)
-    odd = float(btf.oddness_program(mesh)(field, put(waves.partner)))
-    assert (odd < 1e-9) if paired else (odd > 0.1)
+    if paired:                                                      # an odd error is taken out
+        noise = 1e-3 * (rng.standard_normal(f.shape) + 1j * rng.standard_normal(f.shape))
+        noise = noise - np.conj(noise[:, waves.partner])
+        even, odd = btf.even_program(mesh)(field + put(noise[None], by_row), put(waves.partner))
+        assert 1e-5 < float(odd) < 1e-1
+        np.testing.assert_allclose(np.asarray(even)[0], f, atol=1e-9)
 
     on = put(waves)
     right = np.asarray(btf.right_factors(jnp.asarray(f), jax.tree.map(jnp.asarray, waves), sets,
                                          atoms, plan))
     want = np.einsum("mx,sknx->skmn", np.conj(f), right).reshape(8, n_mu, n_mu)
-    got = btf.moment_program(mesh, plan, block, per, paired, 2, True)(
+    got = btf.moment_program(mesh, plan, block, paired, 2, True)(
         field, on, tuple(put(s) for s in sets), put(atoms))
     assert got.dtype == (jnp.float64 if paired else jnp.complex128)
     np.testing.assert_allclose(np.asarray(got), np.conj(np.swapaxes(want, 1, 2)), rtol=1e-9,

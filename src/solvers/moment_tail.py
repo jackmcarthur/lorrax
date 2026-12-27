@@ -29,17 +29,17 @@ passes ``M_k / edge**k``, for which the edge is 1.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
 from typing import Callable
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-#: Pole energies and imaginary-axis sample points in units of the edge.  They
-#: minimize the error of ``sum_k D_k g_k / (2 (X + g_k))`` for one tail transition at
-#: any ``x`` in [1, 9] next to a low pole, for ``-0.25 <= X <= 1.3``: worst 0.6 %, rms
-#: 0.16 % of the tail's own contribution (docs/theory/band-tail.md).
+#: Pole energies and imaginary-axis sample points in units of the edge, chosen for a small
+#: error of ``sum_k D_k g_k / (2 (X + g_k))`` for one tail transition at ``x`` next to a low
+#: pole, ``-0.25 <= X <= 1.3``: at most 0.7 % of the tail's own contribution for ``x <= 3``
+#: and 1.2 % up to 9, rms 0.2 and 0.3 % (docs/theory/band-tail.md).
 COMMON_POLES = (1.09, 2.465, 6.939)
 COMMON_NODES = (0.0, 0.62, 2.675)
 
@@ -53,8 +53,9 @@ class DenseOps:
     ``cholesky(a)`` = ``(l, l^-1)`` with ``l l^dagger = a``;
     ``lin((x, a), (y, b), ..., one=z)`` = ``x a + y b + ... + z 1``; ``lift(a, x)`` =
     ``a + x (largest diagonal element of a) 1``; ``herm(a)`` = ``(a + a^dagger) / 2``;
-    ``first_sound(functions, like, x)`` calls them in turn until a result is finite and its
-    largest diagonal element at most ``x`` times that of ``like``.
+    ``first_sound(f, values, like=None, x=)``, matrix by matrix, is ``f(value)`` for the first
+    value that gives finite results and, with ``like``, a first result whose largest diagonal
+    element is at most ``x`` times that of ``like``; else for the last value.
     """
 
     mm: Callable
@@ -72,7 +73,7 @@ def _dagger(a):
 
 def _local_mm(a, b, *, ta="N", tb="N", c=None, alpha=1.0):
     out = jnp.matmul(_dagger(a) if ta == "C" else a, _dagger(b) if tb == "C" else b)
-    out = out if alpha == 1.0 else alpha * out
+    out = out if isinstance(alpha, float) and alpha == 1.0 else alpha * out
     return out if c is None else c + out
 
 
@@ -96,12 +97,20 @@ def _local_cholesky(a):
     return low, tri_solve_local(low, jnp.broadcast_to(jnp.eye(a.shape[-1], dtype=a.dtype), a.shape))
 
 
-def _local_first_sound(functions, like, x):
-    out, most = functions[0](), x * _local_top(like)
-    for f in functions[1:]:
-        sound = jnp.all(jnp.isfinite(out)) & jnp.all(_local_top(out) <= most)
-        out = lax.cond(sound, lambda a: a, lambda _, f=f: f(), out)
-    return out
+def _local_first_sound(f, values, like=None, x=1.0):
+    table, most = jnp.asarray(values), jnp.inf if like is None else x * _local_top(like)
+
+    def step(state):
+        i, done, kept = state
+        out = f(table[i])
+        leaves = jax.tree.leaves(out)
+        sound = jnp.all(jnp.stack([jnp.all(jnp.isfinite(a), axis=(1, 2)) for a in leaves]), axis=0)
+        kept = jax.tree.map(lambda new, old: jnp.where(done[:, None, None], old, new), out, kept)
+        return i + 1, done | (sound & (_local_top(leaves[0]) <= most)), kept
+    empty = jax.tree.map(lambda a: jnp.zeros(a.shape, a.dtype), jax.eval_shape(f, table[0]))
+    done = jnp.zeros(jax.tree.leaves(empty)[0].shape[0], bool)
+    return lax.while_loop(lambda s: ~jnp.all(s[1]) & (s[0] < len(values)), step,
+                          (jnp.zeros((), jnp.int32), done, empty))[2]
 
 
 def local_ops() -> DenseOps:
@@ -180,10 +189,11 @@ def dynamic_sum(ops: DenseOps, moments, static, nu: float):
                        ops.lin((1.0, m3), (x, m1)), m0, m1)
 
 
-#: :func:`consistent_third`: how negative ``t`` may be, tried in turn, and the size of what is
-#: added there, twice the least that keeps ``t + a c (c / (c + t))^8`` positive for all ``t > -c``.
-_REPAIR_REACH = (0.15, 0.4, 1.0)
-_REPAIR_SIZE = 0.0866
+#: :func:`consistent_third`: ``(c, a)``, tried in turn: how negative ``t`` may be and the size of
+#: what is added there.  ``t + a c (c / (c + t))^8`` is positive for all ``t > -c`` if ``a > 0.0433``.
+#: The first takes out what is within an error of zero.  The others are for single directions
+#: far below, and touch the rest of the matrix as little as possible.
+_REPAIRS = ((0.05, 0.5), (0.15, 0.0866), (0.4, 0.0866), (1.0, 0.0866), (3.0, 0.0866))
 
 
 def consistent_third(ops: DenseOps, moments):
@@ -192,24 +202,26 @@ def consistent_third(ops: DenseOps, moments):
     They do if ``t = 1 - M_3^-1 M_2 M_1^-1 M_2 >= 0``, the relative spread of the energies.  An
     orbital that is far from an eigenstate (an unconverged d shell) violates it by several
     per cent in single directions, and there :func:`shifted_sum` would even have the wrong
-    sign.  ``M_3 t`` gets ``a c M_3 (c / (c + t))^8`` added: less than 0.2 % of ``M_3`` for
-    ``t > 0.1``, and several times ``M_3`` at ``t = -c / 2``.  That takes the second trial
-    function out, and the sum falls back to ``M_0 M_1^-1 M_0``, a lower bound for any measure.
+    sign.  ``M_3 t`` gets ``a c M_3 (c / (c + t))^8`` added, for ``c = 0.05`` 0.01 % of ``M_3`` at
+    ``t = c``, 2.5 % at ``t = 0`` and six times ``M_3`` at ``t = -c / 2``.  That takes the second
+    trial function out, and the sum falls back to ``M_0 M_1^-1 M_0``, a lower bound for any
+    measure.
     """
     _, m1, m2, m3 = moments
     rest = ops.herm(ops.mm(m2, ops.mm(_definite(ops, (1.0, m1)), m2), c=ops.lin((1.0, m3)),
                            alpha=-1.0))
 
-    def raised(c):
+    def raised(repair):
+        c, a = repair[0], repair[1]
         z = ops.mm(_definite(ops, (1.0, rest), (c, m3)), m3, alpha=c)
         z = ops.mm(z, z)
         z = ops.mm(z, z)
-        return ops.herm(ops.mm(ops.mm(m3, z), z, alpha=_REPAIR_SIZE * c, c=ops.lin((1.0, m3))))
-    return ops.first_sound([partial(raised, c) for c in _REPAIR_REACH], m3, 30.0)
+        return ops.herm(ops.mm(ops.mm(m3, z), z, alpha=a * c, c=ops.lin((1.0, m3))))
+    return ops.first_sound(raised, _REPAIRS, m3, 30.0)
 
 
 #: ``p(s_1)`` with ``s_1 = s / (1 + eta s^2)`` over its largest value: equal to ``s`` within
-#: 0.002 for ``|s| <= 0.9`` and never beyond 1 for any ``s`` (a linear program).
+#: 0.003 for ``|s| <= 0.9`` and never beyond 1 for any ``s`` (a linear program).
 _CLIP_ETA = 0.24
 _CLIP_COEFFICIENTS = (0.99556, 0.85275, -3.83353, 9.75413, -7.76892)
 #: Room above the upper bound, in units of ``M_1``: that bound only sharpens ``M_0``, and
@@ -251,7 +263,7 @@ def confine_zeroth(ops: DenseOps, moments):
         inner = ops.mm(s4, ops.lin((a3, s2), (a4, s4), one=a2), c=ops.lin((a1, s2), one=a0))
         return ops.herm(ops.mm(ops.mm(s1, inner), width, alpha=0.5,
                                c=ops.lin((0.5, low), (0.5, up))))
-    return ops.first_sound([partial(confined, room) for room in _CLIP_ROOMS], m1, 2.0)
+    return ops.first_sound(confined, _CLIP_ROOMS, m1, 2.0)
 
 
 def common_pole_weights(poles=COMMON_POLES, nodes=COMMON_NODES) -> np.ndarray:

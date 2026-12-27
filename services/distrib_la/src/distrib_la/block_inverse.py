@@ -21,7 +21,7 @@ definite comes back as NaN; the caller tests its final result once.  ``hermitian
 serves matrices whose leading blocks are safely invertible without pivoting: a positive
 definite Hermitian part, or ``|1 - A| < 1``.
 
-:func:`block_cholesky` returns ``(L, L^-1)`` with ``L L^H = A`` from the same four products::
+:func:`block_cholesky` returns ``(L, L^-1)`` with ``L L^H = A`` from six products::
 
     Y = L11^-1 A12,   L22 L22^H = A22 - Y^H Y,   (L^-1)_21 = -L22^-1 (Y^H L11^-1).
 """
@@ -188,6 +188,9 @@ def block_cholesky(a, *, mesh) -> tuple:
     a11, a12, _, a22 = _split_program(mesh, (int(a.shape[-1]) // p) // 2)(a)
     l1, x1 = block_cholesky(a11, mesh=mesh)
     y = mm(x1, a12)
+    # x1 is an explicit inverse.  One step of refinement brings the error of the Schur
+    # complement back to that of a triangular solve; near-singular matrices need it.
+    y = mm(x1, mm(l1, y, c=a12, alpha=-1.0, beta=1.0), c=y, beta=1.0)
     l2, x2 = block_cholesky(mm(y, y, transa="C", c=a22, alpha=-1.0, beta=1.0), mesh=mesh)
     x21 = mm(x2, mm(y, x1, transa="C"), alpha=-1.0)
     return _join_cholesky_program(mesh)(l1, x1, y, l2, x2, x21)

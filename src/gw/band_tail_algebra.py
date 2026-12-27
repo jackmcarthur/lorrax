@@ -26,14 +26,24 @@ from solvers.moment_tail import (
     consistent_third, dynamic_sum, local_ops, ritz_vectors, shifted_sum, stationary_moments)
 
 _FACE = P(None, "x", "y")
-#: Regular part (:func:`omitted_moments`): this fraction of the weight that was subtracted, at
-#: these energies (over the edge) and shares.
-_REGULAR_WEIGHT = 0.01
+#: What :func:`omitted_moments` tries in turn, for each q the first that works: ``(share of
+#: the remainder kept, regular part in the weight that was subtracted, isotropic regular part in
+#: the largest diagonal element of that weight)``.  Fields in a vacuum hardly couple to the
+#: electrons at all, and the error of the subtraction, 1e-5 to 1e-4 of the largest weight, may
+#: exceed what is left.  Above nearly complete stored bands the remainder is all error; the
+#: last entry leaves it out, a tail of zero.
+_REGULAR_CHOICES = ((1.0, 0.01, 0.0), (1.0, 0.01, 1.0e-4), (1.0, 0.01, 1.0e-3),
+                    (1.0, 0.1, 1.0e-2), (0.0, 0.01, 1.0e-4))
+#: The static response of a tail is positive.  Below this negative value it is refused.
+_LEAST_RESPONSE = -0.1
+#: Energies (over the edge) and shares of the regular part.
 _REGULAR = ((1.0, 0.85), (7.0, 0.15))
 #: Eigenvalues of V below this fraction of its largest diagonal element are no potentials.
 _COULOMB_FLOOR = 1.0e-10
-#: Whole matrices one q occupies at most in a stage, for the width of a group.
-MATRICES_PER_Q = 50
+#: Matrices one q occupies at most in a stage: compiled as one program per device, which sets
+#: the width of a group, and on faces.
+MATRICES_PER_Q = 80
+FACES_PER_Q = 30
 
 
 # ---------------------------------------------------------------------------
@@ -79,20 +89,28 @@ def _herm_program(mesh):
     return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=_FACE, check_vma=False))
 
 
-@lru_cache(maxsize=4)
-def _sound_program(mesh):
-    def local(a, like, x):
-        finite = lax.pmin(jnp.all(jnp.isfinite(a)).astype(jnp.int32), ("x", "y"))
-        return finite * jnp.all(_top(a) <= x * _top(like))
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=(_FACE, _FACE, P()), out_specs=P(),
-                             check_vma=False))
+@lru_cache(maxsize=8)
+def _sound_program(mesh, count: int):
+    """Which matrices of a stack are finite and not too large, the same answer on every rank."""
+    def local(like, x, *tiles):
+        finite = jnp.all(jnp.stack([jnp.all(jnp.isfinite(a), axis=(1, 2)) for a in tiles]), axis=0)
+        return (lax.pmin(finite.astype(jnp.int32), ("x", "y"))
+                * (_top(tiles[0]) <= x * _top(like)))
+    return jax.jit(shard_map(local, mesh=mesh, in_specs=(_FACE, P(), *([_FACE] * count)),
+                             out_specs=P(), check_vma=False))
+
+
+@lru_cache(maxsize=2)
+def _pick_program(mesh):
+    return jax.jit(lambda done, old, new: jnp.where(done[:, None, None], old, new),
+                   out_shardings=NamedSharding(mesh, _FACE))
 
 
 @lru_cache(maxsize=4)
 def face_ops(mesh) -> DenseOps:
     """:class:`DenseOps` on faces; no operation replicates a matrix."""
     import distrib_la
-    from common.collectives import device_put_process_local_cached
+    from common.collectives import device_put_process_local, device_put_process_local_cached
     rep = NamedSharding(mesh, P())
     product = partial(distrib_la.matmul, mesh=mesh, batched_route="auto")
 
@@ -108,13 +126,21 @@ def face_ops(mesh) -> DenseOps:
     def lift(a, x):
         return _lift_program(mesh)(a, device_put_process_local_cached(np.float64(x), rep))
 
-    def first_sound(functions, like, x):
+    def first_sound(f, values, like=None, x=1.0):
         limit = device_put_process_local_cached(np.float64(x), rep)
-        for f in functions:
-            out = f()
-            if int(_sound_program(mesh)(out, like, limit)):
+        kept, done = None, False
+        for value in values:
+            out = f(value)
+            leaves = jax.tree.leaves(out)
+            sound = np.asarray(_sound_program(mesh, len(leaves))(
+                leaves[0] if like is None else like, limit, *leaves)).astype(bool)
+            if kept is not None and np.any(done):
+                mask = device_put_process_local(done, rep)
+                out = jax.tree.map(lambda new, old: _pick_program(mesh)(mask, old, new), out, kept)
+            kept, done = out, done | sound
+            if np.all(done):
                 break
-        return out
+        return kept
     return DenseOps(mm=mm, inv=partial(distrib_la.block_inverse, mesh=mesh),
                     cholesky=partial(distrib_la.block_cholesky, mesh=mesh), lin=lin, lift=lift,
                     herm=_herm_program(mesh), first_sound=first_sound)
@@ -138,52 +164,60 @@ def frame_stage(ops: DenseOps, operands) -> dict:
     return dict(h=h, h_inv=ops.mm(ops.mm(l_inv, h), l_inv))
 
 
-def omitted_moments(ops: DenseOps, closure, stored, h, unit: float) -> tuple:
+def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=None) -> tuple:
     """Moments of the omitted bands, energies over ``unit``, ready to be inverted.
 
     ``closure[kappa]`` counts all bands, between orthonormal fields; ``stored[kappa]`` the
-    stored ones, between centroids.  Where the omitted bands carry almost no weight (long
-    waves) the difference is mostly error, and a resolvent built from it alone is arbitrary.
-    A small part of what was subtracted, spread over energies like the tail of a long wave,
-    makes every direction definite.  Returns the moments and that ``regular`` weight, whose
-    contribution :func:`tail_kernels` takes out again; as a trial it enters to second order
-    only.  Then ``M_3`` is made consistent with ``M_1`` and ``M_2``, and ``M_0``, which carries
-    the error of the pairs with zero energy, is confined to the interval these allow.
+    stored ones, between centroids; both lists are emptied.  Where the omitted bands carry
+    almost no weight (long waves) the difference is mostly error, and a resolvent built from
+    it alone is arbitrary.  A small part of what was subtracted, spread over energies like the
+    tail of a long wave, makes every direction definite (:data:`_REGULAR_CHOICES`).  Then
+    ``M_3`` is made consistent with ``M_1`` and ``M_2``, and ``M_0``, which carries the error of the
+    pairs with zero energy, is confined to the interval these allow.
+
+    Returns the moments, that ``regular`` weight and the static response without its known
+    contribution.  ``factor`` turns ``int dmu / x`` into the response; without it the moments only
+    serve as a trial, which the regular part changes to second order, and none is returned.
     """
-    out, regular = [], None
+    bare, removed = [], None
     for kappa in range(4):
-        low = ops.mm(h, ops.mm(stored[kappa], h), ta="C")
-        if regular is None:
-            regular = ops.herm(ops.lin((_REGULAR_WEIGHT, low)))
+        low = ops.herm(ops.mm(h, ops.mm(stored.pop(0), h), ta="C"))
+        removed = low if removed is None else removed
         scale = 1.0 / unit**kappa
-        out.append(ops.herm(ops.lin(
-            (scale, closure[kappa]), (-scale, low),
-            (sum(c * x**kappa for x, c in _REGULAR), regular))))
-    out[3] = consistent_third(ops, out)
-    out[0] = confine_zeroth(ops, out)
-    return out, regular
+        bare.append(ops.herm(ops.lin((scale, closure.pop(0)), (-scale, low))))
+
+    def safe(choice):
+        kept, weight, isotropic = (choice[i] for i in range(3))
+        regular = ops.lin((weight, ops.lift(removed, isotropic / weight)))
+        m = [ops.lin((kept, a), (sum(c * x**kappa for x, c in _REGULAR), regular))
+             for kappa, a in enumerate(bare)]
+        m[3] = consistent_third(ops, m)
+        m[0] = confine_zeroth(ops, m)
+        if factor is None:
+            return (*m, regular)
+        response = ops.lin((factor, shifted_sum(ops, m)),
+                           (-factor * sum(c / x for x, c in _REGULAR), regular))
+        # Not a number unless the response is above the bound.
+        return (*m, regular, response, ops.inv(ops.lin((1.0, response), one=-_LEAST_RESPONSE)))
+    out = ops.first_sound(safe, _REGULAR_CHOICES)
+    return list(out[:4]), out[4], None if factor is None else out[5]
 
 
-def tail_kernels(ops: DenseOps, moments, g_s: float, edge: float, regular=None) -> tuple:
-    """``C = [1 + K_t(0)]^-1`` and ``K_t(i nu_s) - K_t(0)`` from scaled tail moments.
+def tail_kernels(ops: DenseOps, moments, regular, k0, factor: float) -> tuple:
+    """``C = [1 + K_t(0)]^-1`` and ``K_t(i nu_s) - K_t(0)`` from :func:`omitted_moments`.
 
     ``moments[kappa]`` is ``M_kappa / edge**kappa`` between orthonormal fields and
-    ``K_t(z) = 2 g_s int dmu x / (x^2 - z^2)``.  ``regular`` is the known part of the
-    measure that is not the tail's (:func:`omitted_moments`).
+    ``K_t(z) = factor int dmu x / (x^2 - z^2)``, ``factor = 2 g_s / edge``; ``k0`` its static value.
     """
-    unit = 2.0 * g_s / edge
-    a0 = shifted_sum(ops, moments)
-
-    def kernel(a, nu):
-        terms = [(unit, a)]
-        if regular is not None:
-            terms.append((-unit * sum(c * x / (x * x + nu * nu) for x, c in _REGULAR), regular))
-        return ops.lin(*terms)
-    k0 = kernel(a0, 0.0)
-    weak = ops.herm(ops.inv(ops.lin((1.0, k0), one=1.0)))
-    change = [ops.lin((1.0, kernel(dynamic_sum(ops, moments, a0, nu), nu)), (-1.0, k0))
-              for nu in COMMON_NODES[1:]]
-    return weak, change
+    # The static sum of these very moments: what the dynamic one is built on.
+    a0 = ops.lin((1.0 / factor, k0), (sum(c / x for x, c in _REGULAR), regular))
+    change = []
+    for nu in COMMON_NODES[1:]:
+        a = dynamic_sum(ops, moments, a0, nu)
+        change.append(ops.lin(
+            (factor, a), (-factor * sum(c * x / (x * x + nu * nu) for x, c in _REGULAR), regular),
+            (-1.0, k0)))
+    return ops.herm(ops.inv(ops.lin((1.0, k0), one=1.0))), change
 
 
 def static_stage(ops: DenseOps, operands, *, n_sets: int, g_s: float, edge: float,
@@ -193,17 +227,22 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int, g_s: float, edge: floa
     The second set, if there is one, is the average external state; its lowest excitation is
     ``first`` times the edge.
     """
-    closure, stored, h = operands[:4 * n_sets], operands[4 * n_sets:-1], operands[-1]
-    moments, regular = omitted_moments(ops, closure[:4], stored[:4], h, edge)
-    weak, change = tail_kernels(ops, moments, g_s, edge, regular)
+    h, factor = operands[-1], 2.0 * g_s / edge
+    closure, stored = ([operands[4 * (n + i):4 * (n + i + 1)] for i in range(n_sets)]
+                       for n in (0, n_sets))
+    operands.clear()                                                # each is used once
+    moments, regular, k0 = omitted_moments(ops, closure[0], stored[0], h, edge, factor=factor)
+    weak, change = tail_kernels(ops, moments, regular, k0, factor)
+    del moments, regular, k0
     out = dict(weak=weak, change=change,
                v_screen=ops.herm(ops.mm(ops.mm(h, weak), h, tb="C")), trials=[], check=[])
     if n_sets == 2:
-        window, _ = omitted_moments(ops, closure[4:], stored[4:], h, first * edge)
+        window, _, _ = omitted_moments(ops, closure[1], stored[1], h, first * edge)
         window = [ops.lin((first**kappa, m)) for kappa, m in enumerate(window)]
         out["trials"] = [ritz_vectors(ops, window, g) for g in COMMON_POLES]
         t0, t1 = out["trials"][0]
-        out["check"] = [ops.mm(window[1], t1, c=ops.mm(window[0], t0)), window[0]]
+        # The columns of the first add up to the diagonal of M_0 T_0 + M_1 T_1.
+        out["check"] = [jnp.conj(window[0]) * t0 + jnp.conj(window[1]) * t1, window[0]]
     return out
 
 
@@ -282,8 +321,10 @@ def group_width(n_q: int, n: int, mesh) -> int:
     """How many q a group takes: a multiple of the ranks (whole matrices), or one (faces)."""
     from common.stage_plan import choose_q_batch_width
     from lxkit import memory
-    room = memory.room() if "budget" in memory.run() else 32 << 30
-    return choose_q_batch_width(n_q, n, mesh, room, matrices_per_q=MATRICES_PER_Q)
+    # From the budget of the run, not from what happens to be free: the two routes differ in the
+    # last bits, and a restart must find the same Coulomb matrix.
+    return choose_q_batch_width(n_q, n, mesh, 0.8 * memory.run().get("budget", 32 << 30),
+                                matrices_per_q=MATRICES_PER_Q)
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +350,16 @@ def _all_finite_program(mesh, count: int):
 
 def all_finite(arrays, mesh) -> bool:
     return bool(_all_finite_program(mesh, len(arrays))(*arrays))
+
+
+@lru_cache(maxsize=2)
+def _column_sum_program(mesh):
+    return jax.jit(lambda a: jnp.sum(jnp.real(a), axis=1), out_shardings=NamedSharding(mesh, P()))
+
+
+def column_sums(a, mesh) -> np.ndarray:
+    """Real parts of the column sums ``(q, n)`` of faces, on the host of every rank."""
+    return np.asarray(_column_sum_program(mesh)(a))
 
 
 def diagonal(a, mesh) -> np.ndarray:
@@ -342,16 +393,17 @@ def in_field(a, mesh, *, real: bool):
 @lru_cache(maxsize=2)
 def _imaginary_program(mesh):
     def local(a):
-        return lax.pmax(jnp.stack([jnp.max(jnp.abs(a.imag)), jnp.max(jnp.abs(a))]), ("x", "y"))
+        return lax.pmax(jnp.stack([jnp.max(jnp.abs(x), axis=(1, 2)) for x in (a.imag, a)]),
+                        ("x", "y"))
     return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False))
 
 
-def is_real(a, mesh, tol: float) -> bool:
-    """Whether the imaginary parts of faces stay below ``tol`` times the largest element."""
+def real_matrices(a, mesh, tol: float) -> np.ndarray:
+    """Which matrices of a stack have imaginary parts below ``tol`` times the largest element."""
     if not jnp.iscomplexobj(a):
-        return True
+        return np.ones(a.shape[0], bool)
     imaginary, largest = np.asarray(_imaginary_program(mesh)(a))
-    return bool(imaginary <= tol * largest)
+    return imaginary <= tol * largest
 
 
 @lru_cache(maxsize=2)
@@ -367,7 +419,7 @@ def real_columns(b, poles2, mesh, *, tol: float = 1.0e-12):
     Real and imaginary part of a column become two columns with the same pole, unless the
     vectors are real already.
     """
-    if is_real(b, mesh, tol):
+    if real_matrices(b, mesh, tol).all():
         return in_field(b, mesh, real=True), poles2
     p = int(mesh.shape["y"])
     table = np.asarray(poles2).reshape(poles2.shape[0], p, -1)

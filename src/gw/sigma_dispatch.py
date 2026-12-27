@@ -1816,7 +1816,10 @@ def _compute_mpa_sigma(
     sweep_started = time.monotonic()
     if band_tail is not None:
         # The second stage of the tail (gw_jax._screen_with_band_tail), now that Sigma_c
-        # is really swept.  Its solver workspace goes back before the sweep.
+        # is really swept.  Like the sweep it does not need the bare V any more; its solver
+        # workspace goes back before the sweep.
+        from .ppm_pipeline import _maybe_release_v_after_fit
+        _maybe_release_v_after_fit()
         W_by_role.pop("_band_tail_finish")()
         release_la_workspace(mesh_xy)
     if sector_handle.get("representation") == "sector-ordered-ph":

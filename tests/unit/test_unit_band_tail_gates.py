@@ -307,7 +307,8 @@ def _screened(calls):
     isdf = NS(hl_zeta_source=NS(close=lambda: calls.append("zeta closed")))
     return gw_jax._screen_with_band_tail(
         lambda V_q_scr: calls.append(f"screened {V_q_scr}") or {"tangential": "model"}, "V", isdf,
-        config=None, meta=None, sym=None, wfn=None, wfns=None, mesh_xy=None)
+        config=None, meta=None, sym=None, wfn=None, wfns=None, mesh_xy=None,
+        occupation_state=None)
 
 
 def test_screening_leaves_the_second_stage_to_sigma(monkeypatch):

@@ -51,8 +51,15 @@ log = get_logger(__name__)
 
 _FACE = P(None, "x", "y")
 _BY_MU = P(None, ("x", "y"), None)
-#: Fields whose part odd under ``q = -q`` is smaller than this are treated as real.
+#: A static response below this is none: the tail was left out (``omitted_moments``).
+_NO_TAIL = 1.0e-5
+#: V with imaginary parts below this fraction is real.
 _REAL_TOL = 1.0e-6
+
+
+#: Share of the device budget one block of transforms may take (at most 4 GiB).  Every block
+#: reads the tables and the atoms' bases once, more than a GiB in large cells.
+_FFT_TILE = 0.14
 
 
 def band_tail_enabled(config) -> bool:
@@ -110,7 +117,7 @@ class BandTail:
     wedge: object                       # the container of V without values
     v_screen: object = None             # V~ in that container (a store while it is built)
     groups: list = field(default_factory=list)
-    residues: object = None             # host store (3 nq, mu, mu) Ry: W ~ 2 B g / (z^2 - g^2)
+    residues: list = field(default_factory=list)   # B_k: stores (nq, mu, mu) Ry of the poles
     crystal: Crystal | None = None      # kept, with ``potentials``, for the internal electrons
     potentials: object = None
     electrons: object = None            # their Sigma_c (band_tail_electrons.ElectronTail)
@@ -120,6 +127,12 @@ class BandTail:
     @property
     def poles_ry(self) -> np.ndarray:
         return self.edge_ry * np.asarray(COMMON_POLES)
+
+    def release_v_screen(self) -> None:
+        """Free ``V~`` once the W model and the static W are written."""
+        if self.v_screen is not None:
+            collectives.release_host_spill(self.v_screen.values)
+            self.v_screen = None
 
     def release_work(self) -> None:
         self.groups, self.crystal, self.potentials = [], None, None
@@ -152,16 +165,24 @@ def _to_device(tree):
                         is_leaf=_is_spill)
 
 
+def _device_share(n_matrices: int, n: int, mesh_xy) -> float:
+    """What complex matrices take on each device, as a share of the run's budget."""
+    from lxkit import memory
+    return 16.0 * n_matrices * n * n / int(mesh_xy.size) / memory.run().get("budget", 32 << 30)
+
+
 def matrix_store(n_rows: int, n: int, mesh_xy, *, waits: bool):
     """An empty stack ``(n_rows, n, n)`` of complex faces.
 
-    In host memory if it ``waits`` for another stage or is larger than a few tiles.
+    On the devices if it is small and does not have to wait for another stage; else in host
+    memory, or on disk where the run's policy or the host budget say so.
     """
     from common.q_store import allocate_q_store
-    from runtime.tiles import static_cap_bytes
-    host = waits or 16 * n_rows * n * n > int(mesh_xy.size) * static_cap_bytes(0.06)
-    return allocate_q_store((n_rows, n, n), np.complex128, NamedSharding(mesh_xy, _FACE),
-                            tier="host" if host else "device", tag="band_tail")
+    from common.q_sweep import allocate_q_spill_output
+    shape, face = (n_rows, n, n), NamedSharding(mesh_xy, _FACE)
+    if not waits and _device_share(n_rows, n, mesh_xy) < 0.06:
+        return allocate_q_store(shape, np.complex128, face, tier="device", tag="band_tail")
+    return allocate_q_spill_output(shape, np.complex128, face, tag="band_tail", as_q_store=True)
 
 
 # ---------------------------------------------------------------------------
@@ -206,11 +227,11 @@ class Potentials:
 
     def __init__(self, crystal: Crystal, op, wfn, meta, config, *, zeta_source, mesh_xy):
         from common.fft_helpers import SphereBoxPlan
-        from runtime.tiles import static_cap_bytes, tile_units
         from vcoul import CoulombGeometry
         from .compute_vcoul import compute_v_q_per_G
         from .v_q_g_flat import v_head_fn_in_V
         self.crystal, self.mesh, self.n_q = crystal, mesh_xy, int(op.values.shape[0])
+        self._n_sets = len(crystal.sets)
         self._read, g_all, ngk, self.close = _zeta_reader(zeta_source, meta, mesh_xy)
         if int(g_all.shape[0]) != self.n_q:
             raise ValueError(
@@ -239,14 +260,7 @@ class Potentials:
                                              crystal.grid, mask=self.live)
         self._position = (None if crystal.atoms is None
                           else np.asarray(crystal.atoms.position.addressable_data(0)))
-        # One tile holds the transforms of ``block`` complex fields (15 + 5 weighted fields,
-        # 12 products per orbital set), another the ``rows`` right factors of one product.  Every
-        # block reads the tables and the atoms' bases once, more than a GiB in large cells.
-        n_sets, ranks_y = len(crystal.sets), int(mesh_xy.shape["y"])
-        cap = static_cap_bytes(0.06)
-        self.block = tile_units(16.0 * (20 + 24 * n_sets) * int(np.prod(crystal.grid)), 16,
-                                cap_bytes=cap)
-        self.rows = tile_units(16.0 * 4 * n_sets * (ranks_y + 1) * n_g, 256)
+        self._n_local = -(-int(meta.mu_basis.n_packed) // int(mesh_xy.size))
 
     def fixed(self, iq: int) -> bool:
         """Whether ``q = -q`` up to a reciprocal lattice vector."""
@@ -263,22 +277,32 @@ class Potentials:
                                        plan=self.plan, position=self._position)
         return self._everywhere(waves), paired
 
-    def make(self, iq: int, h_inv):
-        """``(F, waves, paired)`` of one q; ``h_inv`` ``(1, nu, mu)``."""
+    def block(self, paired: bool) -> int:
+        """Complex fields per transform: as many as fill a tile, never more than a rank has.
+
+        One field needs 15 + 5 weighted copies and 12 products per orbital set.
+        """
+        from runtime.tiles import static_cap_bytes, tile_units
+        size = 16.0 * (20 + 24 * self._n_sets) * int(np.prod(self.crystal.grid))
+        return tile_units(size, -(-self._n_local // (2 if paired else 1)), balanced=True,
+                          cap_bytes=static_cap_bytes(_FFT_TILE))
+
+    def make(self, iq: int, h_inv, *, real: bool) -> tuple:
+        """``(F, waves, paired, odd part taken out)`` of one q; ``h_inv`` ``(1, nu, mu)``."""
         waves, paired = self.waves(iq)
-        zeta = self._read(iq)
+        zeta, odd = self._read(iq), 0.0
         f = btf.field_program(self.mesh)(zeta, h_inv, self._everywhere(self.v[iq]))
         zeta.delete()
+        paired = paired and real
         if paired:
-            paired = float(btf.oddness_program(self.mesh)(f, waves.partner)) < _REAL_TOL
-        return f, waves, paired
+            f, odd = btf.even_program(self.mesh)(f, waves.partner)
+        return f, waves, paired, float(odd)
 
     def closure(self, f, waves, paired: bool):
         """Closure moments of every orbital set, ``(set kappa, nu, mu)``, real where paired."""
-        c, many = self.crystal, 2 if paired else 1
-        per = max(1, self.rows // (many * self.block))
+        c = self.crystal
         return btf.moment_program(
-            self.mesh, self.plan, self.block, per, paired, len(c.sets), c.atoms is not None)(
+            self.mesh, self.plan, self.block(paired), paired, len(c.sets), c.atoms is not None)(
                 f, waves, tuple(c.sets), c.atoms)
 
     def empty_pull(self):
@@ -288,7 +312,7 @@ class Potentials:
 
     def pull(self, acc, iq: int, f, s, paired: bool):
         """Add ``sum_kappa Tr[S_kappa M_kappa]`` of one q; ``s`` ``(4, nu, mu)``."""
-        return btf.pull_program(self.mesh, self.plan, self.block, paired,
+        return btf.pull_program(self.mesh, self.plan, self.block(paired), paired,
                                 self.crystal.atoms is not None)(
             acc, f, s, self.waves(iq)[0], self.crystal.atoms)
 
@@ -308,33 +332,44 @@ def _project_symmetry(x, op, span, meta, sym):
     return out
 
 
-def _stored_moments(wfns, meta, config, levels, qids, mesh_xy) -> list:
-    """Host stores of ``stored_band_moments``: kappa = 0..3 of every orbital set in turn."""
-    from common.q_store import wrap_q_store
+def _stored_moments(wfns, meta, config, levels, qids, mesh_xy):
+    """Store of ``stored_band_moments``: row ``(4 set + kappa) n_q + iq``.
+
+    As many q at a time as fit a quarter of the devices, with the copies that go to the host.
+    """
     from ._bank_moments import stored_band_moments
     from .response_bank import _bank_execution
     receipt = dict(seconds={}, memory=[], compiled=[])
     sets = [{}] + ([] if levels.window is None
                    else [dict(left=levels.window, n_final=levels.n_internal)])
-    out = []
-    for kw in sets:
-        moments = stored_band_moments(
-            wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(int(q) for q in qids),
-            execute=_bank_execution(meta, mesh_xy, receipt, config), **kw)
-        out += [wrap_q_store(collectives.spill_to_q_host(x)) for x in moments]
-    return out
+    n_q, n = len(qids), int(meta.mu_basis.n_packed)
+    store = matrix_store(4 * len(sets) * n_q, n, mesh_xy, waits=True)
+    width = min(n_q, max(1, int(0.25 / _device_share(5, n, mesh_xy))))
+    for i, kw in enumerate(sets):
+        # Equal batches, the last one shifted back: one compiled program.
+        for q0 in (min(q, n_q - width) for q in range(0, n_q, width)):
+            moments = stored_band_moments(
+                wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(int(q) for q in qids[q0:q0 + width]),
+                execute=_bank_execution(meta, mesh_xy, receipt, config), **kw)
+            for kappa in range(4):
+                store.put_device((4 * i + kappa) * n_q + q0, moments[kappa])
+            moments.delete()
+    return store
 
 
-def _check_trial(resolvent, zeroth, lowest: float, mesh_xy) -> tuple:
+def _check_trial(products, zeroth, lowest: float, mesh_xy) -> tuple:
     """Refuse trial functions that no positive measure could give.
 
     For a positive measure on ``x >= x_0`` every diagonal element of its resolvent sum
     ``A = M_0 T_0 + M_1 T_1`` at shift ``w`` lies between 0 and ``M_0 / (x_0 + w)``;
-    ``lowest = x_0 + w``.  Returns the extreme ratios to that bound.
+    ``lowest = x_0 + w``.  ``products`` are the terms of those elements, column by column.
+    Returns the extreme ratios to that bound.
     """
-    a, m0 = algebra.diagonal(resolvent, mesh_xy), algebra.diagonal(zeroth, mesh_xy)
-    ratio = np.where(m0 > 1.0e-8 * m0.max(), a * lowest / np.where(m0 > 0, m0, 1.0), 0.5)
-    lo, hi = float(ratio.min()), float(ratio.max())
+    a, m0 = algebra.column_sums(products, mesh_xy), algebra.diagonal(zeroth, mesh_xy)
+    lo = hi = np.nan
+    if np.isfinite(m0).all():
+        ratio = np.where(m0 > 1.0e-8 * m0.max(), a * lowest / np.where(m0 > 0, m0, 1.0), 0.5)
+        lo, hi = float(ratio.min()), float(ratio.max())
     if not (lo >= -0.05 and hi <= 1.05):
         raise ValueError(
             f"GATE sigma_band_tail_trial: got: averaged moments whose resolvent is {lo:.2f} to "
@@ -363,12 +398,20 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     group, parts = _Group(rows), []
     fit = partial(algebra.in_field, mesh=mesh)
     v = coulomb.get_device(*group.span, mesh_xy=mesh)
-    real = all(fields.fixed(iq) for iq in rows) and algebra.is_real(v, mesh, _REAL_TOL)
+    fixed = [fields.fixed(iq) and bool(r)
+             for iq, r in zip(rows, algebra.real_matrices(v, mesh, _REAL_TOL))]
+    real = all(fixed)
     out = algebra.run_stage(algebra.frame_stage, mesh, [fit(v, real=real)], whole=whole)
     h, h_inv = out["h"], out["h_inv"]
+    if not algebra.all_finite([h, h_inv], mesh):
+        raise ValueError(
+            "GATE w_band_tail_coulomb: got: a Coulomb matrix between interpolation vectors that is "
+            "not positive; want: V_q = zeta^+ v zeta; why: the potentials are normalized with it; "
+            "fix: rebuild zeta and V.")
     lap("Coulomb frame", h, h_inv)
     for i, iq in enumerate(rows):
-        f, waves, paired = fields.make(iq, slice_q_span(h_inv, i, 1, mesh))
+        f, waves, paired, odd = fields.make(iq, slice_q_span(h_inv, i, 1, mesh), real=fixed[i])
+        tail.receipt["odd_part"] = max(tail.receipt.get("odd_part", 0.0), odd)
         lap("fields", f)
         parts.append(fields.closure(f, waves, paired))
         lap("closure moments", parts[-1])
@@ -379,8 +422,10 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
             f.delete()
     group.real = real
     h, h_inv = fit(h, real=real), fit(h_inv, real=real)
+    row = range(rows.start, stored.n_q, fields.n_q)                 # of each stored moment
     operands = [*algebra.by_moment(parts, mesh, real=real),
-                *(fit(x.get_device(*group.span), real=real) for x in stored), h]
+                *(fit(stored.get_device(i, i + len(rows), consume=True), real=real) for i in row),
+                h]
     del parts, v
     first = levels.first_ry / tail.edge_ry
     out = algebra.run_stage(
@@ -388,9 +433,14 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
         g_s=2.0 / max(1, int(meta.nspinor_wfnfile)), edge=tail.edge_ry, first=first)
     del operands
     _refuse_unsound(mesh, out["weak"], out["change"])
-    receipt = tail.receipt
-    receipt["weakest"] = min(receipt.get("weakest", np.inf),
-                             float(algebra.diagonal(out["weak"], mesh).min()))
+    receipt, weakest = tail.receipt, algebra.diagonal(out["weak"], mesh).min(axis=1)
+    receipt["weakest"] = min(receipt.get("weakest", np.inf), float(weakest.min()))
+    left_out = [iq for iq, w in zip(rows, weakest) if w > 1.0 - _NO_TAIL]
+    if left_out:
+        receipt["q_without_tail"] = receipt.get("q_without_tail", 0) + len(left_out)
+        log.warning(
+            f"  W above band {levels.n_stored}: the omitted bands are lost in the error of the "
+            f"subtraction at q rows {left_out}; no tail is added there")
     if line:
         lo, hi = _check_trial(*out["check"], first + COMMON_POLES[0], mesh)
         old = receipt.get("trial_range", (lo, hi))
@@ -425,7 +475,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
             "want: the same irreducible rows; why: the tail is built once per row of V; fix: use "
             "an orbit-closed centroid set.")
     line = internal_electrons_enabled(config)
-    levels = read_levels(wfns, meta, n_external=int(wfns.slices.nb_sigma) if line else 0)
+    levels = read_levels(wfns, wfn, meta, n_external=int(wfns.slices.nb_sigma) if line else 0)
     tail = BandTail(edge_ry=levels.edge_ry, wedge=op,
                     v_screen=matrix_store(n_q, n, mesh_xy, waits=False),
                     n_external=int(wfns.slices.nb_sigma) if line else 0)
@@ -447,8 +497,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
             range(q0, min(q0 + width, n_q)), tail, fields, coulomb, stored, levels, meta, sym, lap,
             whole=width > 1) for q0 in range(0, n_q, width)]
         fields.close()
-        for x in stored:
-            x.release()
+        stored.release()
         store, tail.v_screen = tail.v_screen, op.with_values(
             tail.v_screen.materialize_device(consume=True))
         store.release()
@@ -481,9 +530,10 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
     del config
     lap = Laps(tail.receipt["seconds"])
     n_q, n = int(tail.wedge.values.shape[0]), int(meta.mu_basis.n_packed)
-    n_poles, line = len(COMMON_POLES), tail.crystal is not None
-    residues = matrix_store(n_poles * n_q, n, mesh_xy, waits=True)
-    low = matrix_store(4 * n_q, n, mesh_xy, waits=False) if line else None
+    line = tail.crystal is not None
+    # W ~ 2 B_k g_k / (z^2 - g_k^2), and the matrices that wait for the stored bands' part.
+    tail.residues = [matrix_store(n_q, n, mesh_xy, waits=True) for _ in COMMON_POLES]
+    low = [matrix_store(n_q, n, mesh_xy, waits=False) for _ in range(4)] if line else []
     acc, weights = None, tail.wedge.star_sizes()
     if line:
         tail.crystal.to_device(mesh_xy)
@@ -509,12 +559,11 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
             del operands, held, b
             _refuse_unsound(mesh_xy, out)
             lap("common poles", out)
-            for store, stack in ((residues, out["residues"]), (low, out["low"])):
-                for k, x in enumerate(stack):
-                    x = algebra.in_field(x, mesh_xy, real=False)
-                    if not group.real:
-                        x = _project_symmetry(x, tail.wedge, group.span, meta, sym)
-                    store.put_device(k * n_q + q0, x)
+            for store, x in zip((*tail.residues, *low), (*out["residues"], *out["low"])):
+                x = algebra.in_field(x, mesh_xy, real=False)
+                if not group.real:
+                    x = _project_symmetry(x, tail.wedge, group.span, meta, sym)
+                store.put_device(q0, x)
             lap("to the host")
             for i, (iq, (f, paired)) in enumerate(zip(group.rows, group.fields)):
                 s = _weighted_program(mesh_xy, paired)(
@@ -523,12 +572,10 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                     acc, iq, collectives.restore_from_host(f, consume=True), s, paired)
             lap("electron closure", acc)
             del out
-    tail.residues = residues
     if line:
         from .band_tail_electrons import internal_electron_sigma
         tail.electrons = internal_electron_sigma(tail, acc, low, wfns, meta, mesh_xy, sym=sym,
                                                  lap=lap)
-        low.release()
     tail.release_work()
 
 
@@ -547,6 +594,21 @@ def _by_pole_program(mesh_xy, n_poles: int):
                    out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
 
 
+def _pole_matrices(stores: list, mesh_xy):
+    """The residues for ``SharedPoleSource``: one device array ``(pole, nq, mu, mu)``, or the
+    stores themselves where that would take a large part of the devices."""
+    from common.q_store import allocate_q_store
+    n_q, n, _ = stores[0].shape
+    if _device_share(len(stores) * n_q, n, mesh_xy) > 0.2:
+        return stores
+    out = allocate_q_store((len(stores) * n_q, n, n), np.complex128, NamedSharding(mesh_xy, _FACE),
+                           tier="device", tag="band_tail")
+    for k, store in enumerate(stores):
+        out.put_device(k * n_q, store.materialize_device(consume=True))
+        store.release()
+    return _by_pole_program(mesh_xy, len(stores))(out.materialize_device(consume=True))
+
+
 def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, options: dict,
                         efermi_ry: float):
     """``Sigma_c`` of the common poles, evaluated and laid out exactly like ``body``.
@@ -555,15 +617,13 @@ def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, op
     """
     from .mpa.sigma import compute_sigma_c_mpa_omega_grid
     from .mpa.sigma_pole_source import SharedPoleSource
-    if tail.residues is None:
+    if not tail.residues:
         raise ValueError("band tail: finish_band_tail was not run before Sigma_c")
     lap = Laps(tail.receipt["seconds"])
     diagrams = config.screening.diagrams
     basis = meta.mu_basis
-    stacked = tail.residues.materialize_device(consume=True)
-    tail.residues.release()
     source = SharedPoleSource(
-        tail.poles_ry, _by_pole_program(mesh_xy, len(COMMON_POLES))(stacked),
+        tail.poles_ry, _pole_matrices(tail.residues, mesh_xy),
         n_mu_logical=int(meta.n_rmu), mesh_xy=mesh_xy, consume=True,
         provenance=dict(pole_model="band_tail_common_poles",
                         screening_diagrams=str(getattr(diagrams, "value", diagrams))),
@@ -578,6 +638,7 @@ def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, op
             total = total.with_head(tail.electrons.relative_to(efermi_ry))
         lap("Sigma_c", jax.tree.leaves(
             getattr(total, "matrices", None) or getattr(total, "pair", total)))
+    tail.residues = []
     r = tail.receipt
     log.info("  band tail: " + ", ".join(f"{k} = {v:.4g}" if isinstance(v, float) else f"{k} = {v}"
                                          for k, v in r.items() if k != "seconds"))

@@ -1362,7 +1362,8 @@ def _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_res
     emit_milestone("Certified packed 4x4 static photon screening", details=details)
 
 
-def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, mesh_xy):
+def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, mesh_xy,
+                           occupation_state):
     """The W model on the tail-weakened Coulomb matrix.
 
     The tail's second stage (its common poles and internal electrons) is left to the
@@ -1376,6 +1377,12 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
             "run of its own; why: the collision term reads the pole model alone, without the "
             "tail; fix: set w_band_tail = false.")
     validate_band_tail(meta, sym)
+    if occupation_state is not None:
+        # A metal: the fixed-N occupations of the W model and of Sigma, not the step table.
+        import dataclasses
+        from common.collectives import replicate_to_mesh
+        wfns = dataclasses.replace(wfns, occ=replicate_to_mesh(
+            np.asarray(occupation_state.f_kn, np.float64), mesh_xy))
     tail = build_band_tail(
         wfns, wfn, meta, config, sym=sym, V_q=V_q,
         zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
@@ -1489,7 +1496,8 @@ def _run_oneshot_screening(
                 if band_tail_enabled(config):
                     W_by_role = _screen_with_band_tail(
                         _screen, V_q, isdf, config=config, meta=meta, sym=sym, wfn=wfn,
-                        wfns=wfns_screening, mesh_xy=mesh_xy)
+                        wfns=wfns_screening, mesh_xy=mesh_xy,
+                        occupation_state=oneshot_occupation_state)
                 else:
                     W_by_role = _screen()
             # Any screening rules not yet shown (e.g. probe rules) and the stage result.
@@ -3168,6 +3176,8 @@ def _run_oneshot_screening_and_sigma(
                 oneshot_head_requests, oneshot_head_response, oneshot_host_staging,
                 oneshot_occupation_state, photon_response, print0, qp_solver, quad, sym,
                 tensors_filename, wfn, wfns_screening, material_class=material_class)
+            if W_by_role.get("_band_tail") is not None:             # its last reader was the static W
+                W_by_role["_band_tail"].release_v_screen()
         del wfns, wfns_screening, oneshot_head_response, oneshot_host_staging, green_parent_carrier
         static_head_terms = _prepare_static_head(
             config, do_screened, head_resolver, meta, mode, qp_solver,

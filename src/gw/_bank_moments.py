@@ -519,9 +519,9 @@ def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None, n_fin
     ``n_final`` the number of final bands.
 
     The occupied bands are among the final states: this is the stored part of a
-    completeness sum (:mod:`gw.band_tail`), which knows no Pauli factor.  Returns four
-    ``(nq, mu, mu)`` faces ``X`` in the orientation of chi0, so that ``H X H`` is the
-    moment between Coulomb-orthonormal fields.  Energies in Ry; time-reversal pairs
+    completeness sum (:mod:`gw.band_tail`), which knows no Pauli factor.  Returns faces ``X``
+    ``(kappa, nq, mu, mu)`` in the orientation of chi0, so that ``H X H`` is the moment
+    between Coulomb-orthonormal fields.  Energies in Ry; time-reversal pairs
     q and -q are averaged.
     """
     from common.collectives import device_put_process_local_cached
@@ -556,7 +556,7 @@ def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None, n_fin
         even_terms=CLOSURE_MOMENT_TERMS)
     raw = execute(kernel, (*fixed, wf_stack, wu_stack, pref), "moment_correlation",
                   runtime_bytes=_stream_scratch(wfns, meta, mesh_xy, None, rows=int(plan.rows)))
-    return tuple(raw[o] for o in range(len(CLOSURE_MOMENT_TERMS)))
+    return raw
 
 
 def _odd_moment_ratios(M0, M1, M2, M3):
