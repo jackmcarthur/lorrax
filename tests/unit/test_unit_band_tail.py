@@ -132,6 +132,10 @@ def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block):
     rows = [btm.closure_rows(f, t["g"], t["q"], theta=th, sphere=sp, **kw)
             for th, sp in zip(t["tables"], t["spheres"])]
     want = np.stack([np.einsum("mx,knx->kmn", np.conj(l), r) for l, r in rows])
+    # The external window (second set) carries a smooth measure on top.
+    smooth, flat = rng.uniform(size=(4, f.shape[1])), rng.uniform(size=4)
+    full = want + np.stack([0 * want[0], flat[:, None, None] * want[1, :1] + np.einsum(
+        "mx,kx,nx->kmn", np.conj(f), smooth, f)])
 
     def put(x, spec=P()):
         return jax.device_put(x, NamedSharding(cpu_mesh_2x2, spec))
@@ -139,8 +143,9 @@ def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block):
     common = [put(t[k]) for k in ("v", "g", "mask", "q")]
     spheres = tuple(tuple(put(x) for x in s) for s in t["spheres"])
     got = _moment_program(cpu_mesh_2x2, grid, t["plan"], block, 2, True)(
-        zeta, *common, tuple(put(x) for x in t["tables"]), spheres, put(t["cart"]))
-    np.testing.assert_allclose(np.asarray(got)[:, :, 0], want, rtol=1e-11, atol=1e-11)
+        zeta, *common, tuple(put(x) for x in t["tables"]), spheres, put(t["cart"]),
+        put(jnp.asarray(smooth)), put(jnp.asarray(flat)))
+    np.testing.assert_allclose(np.asarray(got)[:, :, 0], full, rtol=1e-11, atol=1e-11)
 
     s = rng.standard_normal((4, n_mu, n_mu)) + 1j * rng.standard_normal((4, n_mu, n_mu))
     s = s + np.conj(np.swapaxes(s, -1, -2))
@@ -153,3 +158,17 @@ def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block):
         trace = np.einsum("knm,kmn->", mats, want[0]).real
         pulled = float(jnp.sum(table[e] * t["tables"][0]) + jnp.sum(kernel[e] * t["spheres"][0][3]))
         assert abs(pulled - trace) < 1e-9 * abs(trace)
+
+
+def test_impulse_moments_are_those_of_the_cut_gaussian():
+    from gw.band_tail_moments import impulse_moments
+    q2, kinetic, floor = np.array([0.5, 4.0, 9.0]), np.array([1.1, 0.6]), np.array([3.0, 4.0])
+    w = np.array([0.25, 0.75])
+    got = impulse_moments(q2, kinetic, floor, w, spread=1.0)
+    x = np.linspace(0, 80, 400001)
+    for i, q in enumerate(q2):
+        rho = [np.exp(-(x - q) ** 2 / (2 * (4 / 3) * t * q)) / np.sqrt(2 * np.pi * (4 / 3) * t * q)
+               * (x > c) for t, c in zip(kinetic, floor)]
+        for k in range(4):
+            ref = sum(a * np.sum(x**k * r) for a, r in zip(w, rho)) * (x[1] - x[0])
+            assert abs(got[k, i] - ref) < 2e-3 * ref + 1e-6

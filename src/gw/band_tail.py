@@ -482,8 +482,12 @@ def _split_blocks(z, block: int):
 
 @lru_cache(maxsize=8)
 def _moment_program(mesh_xy, grid, plan, block: int, n_sets: int, with_sphere: bool):
-    """``M_kappa[mu, nu]`` of every orbital set, as rows ``(set, kappa, mu_local, nu)``."""
-    def local(zeta, v, g, mask, q, tables, spheres, cart):
+    """``M_kappa[mu, nu]`` of every orbital set, as rows ``(set, kappa, mu_local, nu)``.
+
+    The second set, the external window, gets the smooth measure of :meth:`_Fields.prior`
+    on top: ``smooth`` ``(4, G)`` between the fields plus ``flat`` ``(4,)`` times ``M_0``.
+    """
+    def local(zeta, v, g, mask, q, tables, spheres, cart, smooth, flat):
         z = zeta[0]
         n, n_g = z.shape
         kw = dict(grid=grid, plan=plan, mask=mask)
@@ -497,6 +501,9 @@ def _moment_program(mesh_xy, grid, plan, block: int, n_sets: int, with_sphere: b
             for s in range(n_sets):
                 right = btm.closure_rows(x * v, g, q, theta=tables[s], cart=cart,
                                          sphere=spheres[s] if with_sphere else None, **kw)[1]
+                if s == 1:
+                    right = right + flat[:, None, None] * right[:1]
+                    right = right.at[..., :n_g].add(smooth[:, None, :] * (x * v))
                 for kappa in range(btm.N_MOMENTS):
                     r = jax.lax.all_gather(right[kappa], _AXES, axis=0, tiled=False)
                     r = r.reshape(-1, r.shape[-1])                       # (P * block, x)
@@ -509,7 +516,7 @@ def _moment_program(mesh_xy, grid, plan, block: int, n_sets: int, with_sphere: b
         return m.reshape(n_sets, btm.N_MOMENTS, 1, n, -1)
     rep = P()
     return jax.jit(jax.shard_map(
-        local, mesh=mesh_xy, in_specs=(_BY_MU, rep, rep, rep, rep, rep, rep, rep),
+        local, mesh=mesh_xy, in_specs=(_BY_MU, rep, rep, rep, rep, rep, rep, rep, rep, rep),
         out_specs=P(None, None, None, _AXES, None), check_vma=False))
 
 
@@ -611,9 +618,35 @@ class _Fields:
         return tuple(self._put_large(np.asarray(x)) for x in (
             s.index, s.position, s.basis, s.kernel))
 
+    def prior(self):
+        """A smooth positive measure for the average external state: ``(4, nq, G)``, ``(4,)``.
+
+        In directions where the omitted bands carry little weight the difference closure
+        minus stored bands is ISDF noise, and trial functions built from it alone are
+        arbitrary.  The impulse approximation knows the energies there without any
+        subtraction; a tenth of the total weight at 1.2 and 3 edges keeps the smallest
+        momenta defined.  The trial enters to second order, so this costs little where
+        the difference is good (docs/theory/band-tail.md).
+        """
+        orb = self.crystal.orbitals
+        if orb.window is None:
+            return np.zeros((btm.N_MOMENTS, *self.v.shape)), np.zeros(btm.N_MOMENTS)
+        kinetic = np.stack([np.einsum(
+            "nsg,g->n", np.abs(c) ** 2, (((g + k) @ self.crystal.cart) ** 2).sum(-1))
+            for k, g, c, _, _ in orb.states])
+        energy = np.stack([s[4] for s in orb.states])
+        on = orb.window > 0.0
+        q2 = np.einsum("qgc->qg", (
+            (np.moveaxis(self.g, 1, 2) + self.q[:, None, :]) @ self.crystal.cart) ** 2)
+        smooth = btm.impulse_moments(q2, kinetic[on], orb.edge_ry + orb.top_ry - energy[on],
+                                     orb.window[on] / len(orb.states))
+        flat = 0.05 * (np.array([1.2, 3.0])[None] ** np.arange(btm.N_MOMENTS)[:, None]).sum(1)
+        return smooth * self.live, flat * orb.edge_ry ** np.arange(btm.N_MOMENTS)
+
     def moments(self):
         """``out[set][kappa]``: ``(nq, mu, mu)`` faces of the closure moments, Ry units."""
         c = self.crystal
+        smooth, flat = self.prior()
         spheres = tuple(self._sphere(s) for s in c.spheres)
         program = _moment_program(self.mesh, c.grid, self.plan, self.block, len(c.tables),
                                   bool(spheres))
@@ -621,7 +654,8 @@ class _Fields:
         tables = tuple(self._put_large(np.asarray(t)) for t in c.tables)
         c.tables.clear()                                    # not needed again
         for iq in range(self.n_q):
-            rows = program(self._read(iq), *self._row(iq), tables, spheres, cart)
+            rows = program(self._read(iq), *self._row(iq), tables, spheres, cart,
+                           self._put(smooth[:, iq]), self._put(flat))
             parts.append(_rows_to_faces(self.mesh)(rows))
             del rows
         n_sets = len(parts[0])
