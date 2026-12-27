@@ -177,7 +177,7 @@ $$
 - **Trial.** The average state's moments are a small difference in directions where the omitted
   bands carry little weight. The state itself ($j=n$, $x=0$, weight $\propto1/q^2$) is the largest
   term taken out, so the error sits in $M_0$ and (BT 4) repairs it, with the lowest excitation
-  of the window as the edge. A part (0.3) of the impulse approximation is added: a momentum
+  of the window as the edge. A part (0.1) of the impulse approximation is added: a momentum
   $Q$ lifts $\psi_n$ to a Gaussian around $Q^2$, cut at the first omitted band. It is positive and
   involves no difference. Both act on the trial only, that is to second order.
 

@@ -53,7 +53,7 @@ _HAMILTONIAN_TOL_RY = 5.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
 #: Weight of the impulse approximation in the trial measure (:func:`_trial_moments`).
-_PRIOR_IMPULSE = 0.3
+_PRIOR_IMPULSE = 0.1
 #: External states within this distance of the gap shape the trial functions.
 _TRIAL_WINDOW_EV = 10.0
 #: The projectors are switched off smoothly between this fraction of the density cutoff
