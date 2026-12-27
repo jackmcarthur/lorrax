@@ -191,10 +191,16 @@ def _to_waves(y, waves, plan):
     return plan.gather_from_compact(box, waves.index, compact_index=True)
 
 
-def _on_atoms(f_r, waves, atoms):
-    """``basis^T F`` atom by atom: ``(b, n_r)`` to real ``(n_at, 2 b, r)``, re and im apart."""
+def _on_atoms(f_r, waves, atoms, *, every_point: bool = False):
+    """``basis^T F`` atom by atom: ``(b, n_r)`` to real ``(n_at, 2 b, r)``, re and im apart.
+
+    ``every_point`` leaves out the basis: ``F`` itself on the spheres, ``(n_at, 2 b, n_s)``.
+    """
     s = jnp.take(f_r, atoms.index, axis=1) * waves.phase
-    return jnp.einsum("bas,asr->abr", jnp.concatenate([s.real, s.imag]), atoms.basis)
+    s = jnp.concatenate([s.real, s.imag])
+    if every_point:
+        return jnp.moveaxis(s * _live_points(atoms), 1, 0)
+    return jnp.einsum("bas,asr->abr", s, atoms.basis)
 
 
 def _off_atoms(c, waves, atoms):
@@ -246,21 +252,26 @@ class Pulled(NamedTuple):
     t1: jax.Array                       # (5, n_r)
     t2: list                            # 5 x (5, n_r)
     t3: list                            # 5 x (15, n_r)
-    kernel: jax.Array | None            # (3, n_at, r, r)
+    kernel: jax.Array | None            # (3, n_at, r, r), or (3, n_at, n_s, r) for derivatives
 
 
-def empty_pull(n_r: int, atoms: Atoms | None) -> Pulled:
+def empty_pull(n_r: int, atoms: Atoms | None, *, every_point: bool = False) -> Pulled:
     kernel = None
     if atoms is not None:
-        n_at, r = int(atoms.basis.shape[0]), int(atoms.basis.shape[2])
-        kernel = jnp.zeros((3, n_at, r, r))
+        n_at, n_s, r = (int(n) for n in atoms.basis.shape)
+        kernel = jnp.zeros((3, n_at, n_s if every_point else r, r))
     return Pulled(jnp.zeros(n_r), jnp.zeros((N_LEFT, n_r)),
                   [jnp.zeros((N_LEFT, n_r)) for _ in range(N_LEFT)],
                   [jnp.zeros((len(SECOND_POWER), n_r)) for _ in range(N_LEFT)], kernel)
 
 
-def pull_block(acc: Pulled, y, x, waves: Waves, atoms: Atoms | None, plan) -> Pulled:
-    """Add the fields ``x (b, n_G)`` with ``y (4, b, n_G)``, ``y_kappa = conj(S_kappa) F``."""
+def pull_block(acc: Pulled, y, x, waves: Waves, atoms: Atoms | None, plan, *,
+               every_point: bool = False) -> Pulled:
+    """Add the fields ``x (b, n_G)`` with ``y (4, b, n_G)``, ``y_kappa = conj(S_kappa) F``.
+
+    ``every_point`` keeps the left leg of the atomic matrices on all points of the spheres.  Then
+    they also serve functions there that the basis was not made for (:mod:`gw.rpa_closure`).
+    """
     e2 = _to_grid(waves.second[:, None] * x[None], waves, plan)
     e1 = _first(e2)
     first = jnp.stack([h * waves.second[j] for j, h in zip(_FIRST, _HALF)])[:, None]
@@ -275,8 +286,9 @@ def pull_block(acc: Pulled, y, x, waves: Waves, atoms: Atoms | None, plan) -> Pu
     kernel = acc.kernel
     if atoms is not None:
         c = _on_atoms(e1[1], waves, atoms)
-        kernel = kernel + jnp.stack([jnp.einsum("abr,abq->arq", _on_atoms(z, waves, atoms), c)
-                                     for z in (t[1], t2[1], t3[1])])
+        kernel = kernel + jnp.stack([jnp.einsum(
+            "abr,abq->arq", _on_atoms(z, waves, atoms, every_point=every_point), c)
+            for z in (t[1], t2[1], t3[1])])
     return Pulled(acc.t0 + dot(t[0], e1[1]), acc.t1 + rows(t[1], e1),
                   [old + rows(t2[i], e1) for i, old in enumerate(acc.t2)],
                   [old + rows(t3[i], e2) for i, old in enumerate(acc.t3)], kernel)
@@ -447,17 +459,19 @@ _ACC = P(("x", "y"))
 
 
 @lru_cache(maxsize=4)
-def empty_pull_program(mesh, n_r: int, atoms_shape):
-    """Zero accumulators, one per rank."""
+def empty_pull_program(mesh, n_r: int, atoms_shape, every_point: bool = False):
+    """Zero accumulators, one per rank.  ``atoms_shape`` ``(n_at, r)``, or ``(n_at, n_s, r)``."""
     def local():
         atoms = None if atoms_shape is None else Atoms(
-            None, None, jnp.zeros((atoms_shape[0], 1, atoms_shape[1])), None)
-        return jax.tree.map(lambda a: a[None], empty_pull(n_r, atoms))
+            None, None, jnp.zeros((atoms_shape[0], *((1,) if len(atoms_shape) == 2 else ()),
+                                   *atoms_shape[1:])), None)
+        return jax.tree.map(lambda a: a[None], empty_pull(n_r, atoms, every_point=every_point))
     return jax.jit(shard_map(local, mesh=mesh, in_specs=(), out_specs=_ACC, check_vma=False))
 
 
 @lru_cache(maxsize=8)
-def pull_program(mesh, plan, block: int, paired: bool, with_atoms: bool):
+def pull_program(mesh, plan, block: int, paired: bool, with_atoms: bool,
+                 every_point: bool = False):
     """Add one q to the per-rank accumulators; ``s`` ``(4, nu, mu)`` are Hermitian faces."""
     from lxkit import ordered_psum_scatter
     p = int(mesh.shape["x"])
@@ -486,7 +500,7 @@ def pull_program(mesh, plan, block: int, paired: bool, with_atoms: bool):
             x, yy = args
             if paired:
                 x, yy = _pair(x), _pair_real(yy, waves.partner)
-            return pull_block(carry, yy, x, waves, atoms, plan), None
+            return pull_block(carry, yy, x, waves, atoms, plan, every_point=every_point), None
         out, _ = lax.scan(one, jax.tree.map(lambda a: a[0], acc), (cut(f), cut(y)))
         return jax.tree.map(lambda a: a[None], out)
     rep = P()

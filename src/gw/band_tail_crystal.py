@@ -150,6 +150,8 @@ class Crystal:
     #: cutoff momentum.  Products of an orbital with what lies beyond the cutoff are
     #: shorter waves than that.
     long_waves: float
+    #: ``(_Share, _ProjectorRows, own atoms)`` as the kernels were built from them, for derivatives.
+    projector_source: tuple | None = None
 
     def to_host(self) -> int:
         """Free the devices for the W model; the tables are not needed again.  Bytes parked."""
@@ -305,7 +307,7 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart):
     projectors = btm.Projectors(*(jnp.asarray(x) for x in (
         index, share.gather([x[2] for x in own]),
         share.gather([x[3][: rows.n_beta].real for x in own]), share.gather(couplings), cover)))
-    return projectors, own, dict(sphere_points=n_s, sphere_radius_bohr=float(radii.max()))
+    return projectors, own, rows, dict(sphere_points=n_s, sphere_radius_bohr=float(radii.max()))
 
 
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Crystal:
@@ -351,12 +353,13 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
     # F psi has components beyond the latter.
     setup = build_vnl_setup(wfn, pseudos=pseudos, nspinor=ns, derivatives=False,
                             q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
-    projectors, own, share = None, [], None
+    projectors, own, share, source = None, [], None, None
     if int(setup.total_R) > 0:
         share = _Share.of(int(setup.atom_tau.shape[0]), mesh_xy)
-        projectors, own, found = _build_projectors(
+        projectors, own, rows, found = _build_projectors(
             wfn, pseudos, setup, share, v_scf - levels.top_ry, grid=grid, cart=cart)
         receipt.update(found)
+        source = (share, rows, own)
     ham = btm.Hamiltonian(jnp.asarray(btm.box_momenta(grid, cart)), jnp.asarray(cart), v_scf,
                           projectors)
     laps.append(time.monotonic())
@@ -411,4 +414,4 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
             k))))
     return Crystal(grid, levels, blocks, ham,
                    jax.tree.map(lambda x: everywhere(x, mesh_xy), atoms), sets, atom_states,
-                   long_waves)
+                   long_waves, source)
