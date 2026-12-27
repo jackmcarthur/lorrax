@@ -57,6 +57,8 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `__init__.py` | Package marker for GW and COHSEX drivers. |
 | `_bank_coulomb.py` | Coulomb resource authentication, root algebra, staged roots, and multi-group root holder extracted from `response_bank.py`. |
 | `_bank_moments.py` | High-frequency exact bare moments and moment-bank stage extracted from `response_bank.py`. |
+| `band_tail.py` | Bands above `number_bands` in W (`w_band_tail`): the two stages around the tangential W model and the common-pole Σ_c sweep ([theory](theory/band-tail.md)). |
+| `band_tail_moments.py` | Closure moments of the density response from occupied orbitals: local tables, per-atom nonlocal kernels, rows for the G contraction. |
 | `_bank_quadrature.py` | Response quadrature rules, frequency stream binding, SubTile2D selection, and group integration extracted from `response_bank.py`. |
 | `_screening_io.py` | 1-q host/disk screening I/O, SlabIO/SlabPrefetcher pooling, and operator staging helpers extracted from `screening.py`. |
 | `_screening_plan.py` | Automatic host-staging planner, memory peak estimators, and Class II ψ-face vacation extracted from `screening.py`. |
@@ -406,6 +408,7 @@ Level L2: none of these modules knows what a band or a k point is.
 | `davidson_fixed.py` | Planned block Davidson with local or distributed vector storage. |
 | `lanczos.py` | `simple_lanczos_eig` (spectral bounds) and the physical-support start block. |
 | `bse_sp_davidson.py` | Structure-preserving block Davidson for the full BSE problem over a pair applier: paired eigenvectors, stability margin, unstable roots; `paired=False` is the form for $\mathcal K z = \Omega\Sigma z$ at a finite pair momentum, and the preconditioner can apply the Olsen correction. |
+| `moment_tail.py` | Positive spectral tail from four moments: Ritz sum, confinement of the zeroth moment, common-pole residues. |
 | `subspace_numerics.py` | Scale-relative rank discovery shared by the eigensolvers. |
 | `chebyshev.py` | Chebyshev expansion and KPM utilities. |
 | `dos.py` | Matrix-free density of states by KPM. |
