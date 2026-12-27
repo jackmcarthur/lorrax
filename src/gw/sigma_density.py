@@ -54,10 +54,6 @@ log = get_logger(__name__)
 
 #: Largest part of the gap by which an external state may lie inside the bands.
 _REACH = 0.75
-#: As :data:`gw.band_tail_algebra._REGULAR_CHOICES`, for the trial of the external states.  The
-#: regular part changes the energy to second order but its derivative to first: it is kept small.
-_TRIAL_CHOICES = tuple((1.0, float(__import__("os").environ.get("EXTREG", 1e-3)), x) for x in (0.0, 1.0e-5, 1.0e-4)) + (
-    (1.0, 0.01, 0.0), (1.0, 0.01, 1.0e-3), (1.0, 0.1, 1.0e-2))
 
 
 # ---------------------------------------------------------------------------
@@ -168,8 +164,7 @@ def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tup
                    for k in range(4)]
         everything = [ops.lin((1.0, outer[k]), (1.0, outer[4 + k])) for k in range(4)]
         signed = [ops.lin((1.0, a), (-1.0, b)) for a, b in zip(*moments)]
-        trial, _, _ = algebra.omitted_moments(ops, everything, removed, None, unit,
-                                              choices=_TRIAL_CHOICES)
+        trial, _, _ = algebra.omitted_moments(ops, everything, removed, None, unit)
         outside = Tail(ops, trial, unit)
         del moments, removed, everything, trial
     del outer
