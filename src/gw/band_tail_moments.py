@@ -226,7 +226,8 @@ def _atom_kernel(orbitals_on_sphere, points, *, n_k, n_r, e_ref, tol):
         raise ValueError("band tail: projectors on the grid must be real functions")
     # h_0 beta and h_0^2 beta are real too, up to |G|^2 on the Nyquist planes of a skew cell.
     rows = (x * np.sqrt(w[0])[:, None, None]).reshape(n_i * ns, m)
-    phi, _ = _orthonormal_rows(jnp.asarray(np.concatenate([rows.real, rows.imag])), tol)
+    # The kernels are quadratic in the orbitals: an amplitude dropped at sqrt(tol) costs tol.
+    phi, _ = _orthonormal_rows(jnp.asarray(np.concatenate([rows.real, rows.imag])), tol**0.5)
     g = np.asarray(jnp.asarray(x) @ phi.T)                             # (i, spin, n_phi)
     products = (phi[:, None, :] * jnp.asarray(b.real)[None]).reshape(-1, m)
     span, coeff = _orthonormal_rows(products, 0.01 * tol)              # products = coeff @ span
