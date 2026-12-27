@@ -1279,7 +1279,8 @@ def _finalize_model(path, *, meta, header, basis=None, device_counts=None, pendi
 #: An SC map's Sigma validates the model its own constructor finalized seconds
 #: earlier; an unchanged generation reuses that digest instead of a second full
 #: payload read and hash (Na 8^3: ~0.8 s of idle devices per map; Si 128 atoms,
-#: 8.7 GB on Lustre, whose mtime still moves after the close: 6 s per reader).
+#: 8.7 GB: 6 s).  A stage boundary clears the table, so after it the first reader
+#: hashes once more and the readers behind it (band tail, then Sigma) do not.
 #: Any rewrite changes the key, and a file from another process is hashed once.
 _FINALIZED_DIGESTS: dict = {}
 #: Per-path in-flight canonical row digests accumulated during direct writes so

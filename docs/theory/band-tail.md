@@ -291,6 +291,12 @@ The same monolayer in a scalar run at 30 Ry, where Mo 4s and 4p are far from con
 the gaps within 14. The sums over all 844 bands of that basis miss $-247\pm76$ meV, and $-60$ meV
 in the gap: what they lack lies above the 30 Ry cutoff.
 
+Aluminium, a metal, $4^3$ k points without symmetry, spinors, 80 Ry, 396 interpolation vectors; meV,
+against 58 bands (edge 66 eV) and the closure above them, for the 72 states with
+$\vert{\rm Im}\,\Sigma_c\vert<0.02$ eV: 40 bands (42 eV) −1.5 ± 1.2, 24 bands (25 eV) +5.2 ± 4.0; with the
+sums cut at 58 bands +220. States with a larger imaginary part scatter by 5 to 27 meV between any
+two of these runs, because on this coarse grid they sit on single poles of W.
+
 ## 6 Scaling and execution {#scaling}
 
 | step | work | k grid |
@@ -328,6 +334,24 @@ flops, and two fields share one FFT. In a supercell at Γ that is everything.
 
 **Many q or large matrices.** With at least half as many q as ranks, each device takes whole
 matrices of its own q; else every product runs on the mesh, one q at a time.
+
+**Measured**. Silicon supercells at Γ, 17 stored bands and 182 interpolation vectors per atom,
+Perlmutter A100, wall seconds, both closures; the two small cells are second runs, a first one
+compiles for 6 to 15 s more:
+
+| atoms | $N_\mu$ | GPUs | LorraX itself | closures | on top |
+|---|---|---|---|---|---|
+| 16 | 2912 | 4 | 42 | 8 | 19 % |
+| 32 | 5824 | 4 | 87 | 15 | 17 % |
+| 64 | 11648 | 4 | 453 | 54 | 12 % |
+| 128 | 23296 | 16 | 1109 | 77 | 7 % |
+
+At 128 atoms: tables 11, stored bands 5, fields 4, closures 15, matrix algebra 28, Σ_c of the
+common poles 3, files and host copies 12. Rates per GPU: products 14 TF/s, inverses 3.6, FFTs with
+their tables 1.4. The first stage peaks at 16 GB per GPU, the χ₀ sweep of the same run at 71 GB.
+Small cells with a k grid pay more, because matrices are complex at a general q and the tables do
+not get cheaper: on 4 GPUs GaAs $4^3$ 27 s on top of 105, MoS$_2$ $6\times6$ with spin–orbit coupling 20 s
+on top of 32.
 
 ## 7 Limits
 
