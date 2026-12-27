@@ -48,7 +48,7 @@ from .rpa_energy import Preparation
 from .rpa_forces import occupied_closure
 from .rpa_relaxation import Relaxation, moved_projectors
 from .rpa_rows import (
-    _FACE, _REP, Orbitals, _compiled, _everywhere, combine, load_orbitals, overlaps)
+    _FACE, _REP, Orbitals, _compiled, _everywhere, combine, grid_place, load_orbitals, overlaps)
 from .rpa_stored import (
     Contraction, Inner, Term, empty_bands, load_states, power_terms, response_terms, states_weight)
 
@@ -363,12 +363,8 @@ def density_energy(preparation: Preparation, density, *, energy=None) -> Density
     """
     from common.collectives import transpose_xy
     prep = preparation
-    if np.ptp(prep.q_weight) > 1e-12 and not _time_even(density, prep):
-        raise ValueError(
-            "GATE sigma_density_symmetry: got: q points with symmetry partners and a density that "
-            "does not share the symmetry; want: every q of the zone; why: partners are summed by "
-            "weight; fix: a WFN without symmetry.")
     states = load_states(prep)
+    _refuse_partners(density, prep, states.spheres)
     ext = External(prep, states, density, energy)
     levels, gap, lap = prep.levels, prep.gap_ry, prep.lap
     band = levels.band_energy[:, :levels.n_stored]
@@ -430,9 +426,23 @@ def density_energy(preparation: Preparation, density, *, energy=None) -> Density
     return out
 
 
-def _time_even(density, prep) -> bool:
-    """Whether every q stands for itself and -q at most, and ``P`` is even under time reversal."""
-    return bool(np.allclose(density, 0.0))
+def _refuse_partners(density, prep, spheres) -> None:
+    """Every q counts with its weight, so its partners must give the same for this density.
+
+    They do without crystal symmetry if ``P`` is even under time reversal: ``psi_-k = psi_k^*``.
+    """
+    if np.ptp(prep.q_weight) < 1.0e-12 and prep.n_q == len(spheres.k_crys):
+        return
+    opposite = grid_place(-spheres.k_crys, spheres.kgrid)
+    at = np.argsort(spheres.place)[opposite]
+    density = np.asarray(density)
+    odd = np.abs(density[at] - np.conj(density)).max() / max(np.abs(density).max(), 1.0e-300)
+    if int(prep.wfn.ntran) != 1 or odd > 1.0e-6:
+        raise ValueError(
+            f"GATE sigma_density_symmetry: got: {prep.n_q} of {len(spheres.k_crys)} q points, "
+            f"{int(prep.wfn.ntran)} symmetry operations, a density {odd:.0e} odd in time; want: "
+            "every q, or time reversal alone and an even density; why: q points that symmetry "
+            "relates act differently on a single state; fix: a WFN without symmetry (nosym, noinv).")
 
 
 def _stored_powers(prep, states, ext, weights, to_bands):

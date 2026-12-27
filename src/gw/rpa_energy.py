@@ -45,6 +45,12 @@ class Preparation:
         band = levels.band_energy[:, :levels.n_stored]
         self.n_occ = int(np.flatnonzero((levels.occupation > 1e-10).any(axis=0)).max()) + 1
         self.gap_ry = float(band[:, self.n_occ:].min()) - levels.top_ry
+        if np.abs(levels.occupation[:, :self.n_occ] - 1.0).max() > 1e-6 or not self.gap_ry > 0.0:
+            raise ValueError(
+                f"GATE rpa_insulator: got: partly filled bands or a gap of "
+                f"{self.gap_ry * RYD_TO_EV:.3f} eV; want: every band full or empty; why: the times "
+                "resolve transitions from the gap up, and a Fermi surface moves with the atoms; "
+                "fix: a system with a gap.")
         self.rule = make_rule(self.gap_ry, float(band.max() - band.min()), n_nu=n_nu)
         self.receipt = dict(seconds={}, n_tau=len(self.rule.tau), rule_error=self.rule.error,
                             edge_ev=levels.edge_ry * RYD_TO_EV)

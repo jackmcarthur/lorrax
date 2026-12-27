@@ -180,6 +180,10 @@ def load_orbitals(wfn, spheres: Spheres, energy, count: int, meta, mesh, *, scal
     vectors were fitted with.
     """
     from common.collectives import process_rank, put_local_device_shards
+    if int(wfn.nspinor) != 1:
+        raise ValueError(
+            "GATE rpa_forces_spinor: got: two-component orbitals; want: scalar ones; why: products "
+            "on the grid carry no spin index yet; fix: run the forces without spin-orbit coupling.")
     ranks, rank = int(mesh.size), int(process_rank())
     n = -(-count // ranks) * ranks
     own = range(rank * n // ranks, (rank + 1) * n // ranks)

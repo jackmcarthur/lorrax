@@ -16,7 +16,8 @@ log = get_logger(__name__)
 def rpa_gradient(energy) -> tuple:
     """``dE_c/dR`` ``(n_at, 3)`` in Ry / bohr, and its parts by name.
 
-    ``energy`` is a :class:`gw.rpa_energy.RpaEnergy` made with ``derivative = True``.
+    ``energy`` is a :class:`gw.rpa_energy.RpaEnergy` made with ``derivative = True``.  With a WFN
+    that uses crystal symmetry the parts belong to its q points; their sum is symmetrized.
     """
     prep, families = energy.preparation, energy.families
     lap, mesh = prep.lap, prep.mesh
@@ -44,7 +45,7 @@ def rpa_gradient(energy) -> tuple:
                  occupied=g_occupied, relaxation=g_relaxed)
     if closure.projector.size:
         parts["closure projectors"] = closure.projector
-    gradient = sum(x for x in parts.values() if x.size)
+    gradient = symmetrize(sum(x for x in parts.values() if x.size), prep.wfn)
     lap("ionic contraction")
     prep.receipt.update(relaxation_steps=steps, relaxation_residual=residual,
                         net_mev=float(np.abs(gradient.sum(axis=0)).max() * RYD_TO_EV * 1000))
@@ -52,6 +53,27 @@ def rpa_gradient(energy) -> tuple:
              f"component {np.abs(gradient).max() * RYD_TO_EV * 1000:.2f} meV/bohr, net "
              f"{prep.receipt['net_mev']:.3f}")
     return gradient, parts
+
+
+def symmetrize(vectors, wfn, tol: float = 1.0e-5) -> np.ndarray:
+    """Mean over the space group of one polar vector per atom, ``(n_at, 3)`` Cartesian."""
+    n = int(wfn.ntran)
+    x, kind = np.asarray(wfn.atom_crys, float), np.asarray(wfn.atom_types)
+    turn = np.rint(np.linalg.inv(np.asarray(wfn.sym_matrices[:n], float)))
+    shift = np.asarray(wfn.translations[:n], float) / (2.0 * np.pi)
+    cell = np.asarray(wfn.avec, float).T                            # columns: lattice vectors
+    out = np.zeros_like(vectors)
+    for r, t in zip(turn, shift):
+        d = (x @ r.T + t)[:, None] - x[None]
+        d = np.abs(d - np.rint(d)).max(axis=2) + (kind[:, None] != kind[None])
+        image = d.argmin(axis=1)
+        if d.min(axis=1).max() > tol or len(set(image)) != len(x):
+            raise ValueError(
+                f"GATE rpa_forces_symmetry: got: an atom {d.min(axis=1).max():.1e} from the image of "
+                f"another one; want: below {tol:g} in crystal units; why: forces are averaged over "
+                "the symmetry operations of the WFN; fix: symmetrize the positions of the DFT run.")
+        out[image] += vectors @ (cell @ r @ np.linalg.inv(cell)).T
+    return out / n
 
 
 def occupied_closure(preparation, states) -> ClosureStates:

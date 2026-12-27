@@ -1383,6 +1383,10 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
         from common.collectives import replicate_to_mesh
         wfns = dataclasses.replace(wfns, occ=replicate_to_mesh(
             np.asarray(occupation_state.f_kn, np.float64), mesh_xy))
+    from .forces import forces_enabled, run_forces
+    if forces_enabled(config):
+        run_forces(wfns, wfn, meta, config, sym=sym, V_q=V_q,
+                   zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
     tail = build_band_tail(
         wfns, wfn, meta, config, sym=sym, V_q=V_q,
         zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
