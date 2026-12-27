@@ -52,9 +52,8 @@ _EDGE_OCCUPATION = 1.0e-3
 _HAMILTONIAN_TOL_RY = 5.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
-#: Weights of the two smooth measures in :func:`_trial_moments`.
-_PRIOR_IMPULSE, _PRIOR_STORED = 0.3, 0.0
-_CONFINE_TRIAL = True
+#: Weight of the impulse approximation in the trial measure (:func:`_trial_moments`).
+_PRIOR_IMPULSE = 0.3
 #: External states within this distance of the gap shape the trial functions.
 _TRIAL_WINDOW_EV = 10.0
 #: The projectors are switched off smoothly between this fraction of the density cutoff
@@ -198,7 +197,7 @@ class _Orbitals:
     n_stored: int
     n_internal: int                     # bands in the sum over G (number_bands_sigma)
     internal_edge_ry: float             # its edge
-    first_ry: float = 0.0               # lowest energy from the window to an omitted band
+    first_ry: float                     # lowest energy from the window to an omitted band
 
     def weighted(self, weights) -> list:
         return [(k, g, c, w, e) for (k, g, c, _, e), w in zip(self.states, weights)]
@@ -780,13 +779,9 @@ def _trial_moments(ops: DenseOps, closure, stored, root, root_inv, edge: float,
     the lowest excitation energy ``first`` of the external window as the edge.  The
     trial enters to second order only (docs/theory/band-tail.md).
     """
-    flat = _PRIOR_STORED * np.mean(
-        (np.array([1.2, 3.0]) * first)[None] ** np.arange(btm.N_MOMENTS)[:, None], axis=1)
-    moments = _frame_moments(ops, closure, [x - float(c) * stored[0] for x, c in zip(stored, flat)],
-                             root, root_inv, edge)
-    if _CONFINE_TRIAL:
-        r = edge / first
-        moments[0], _ = confine_zeroth(ops, [m * r**k for k, m in enumerate(moments)])
+    moments = _frame_moments(ops, closure, stored, root, root_inv, edge)
+    r = edge / first
+    moments[0], _ = confine_zeroth(ops, [m * r**k for k, m in enumerate(moments)])
     return moments
 
 
