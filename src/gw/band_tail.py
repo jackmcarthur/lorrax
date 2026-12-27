@@ -40,7 +40,7 @@ import numpy as np
 
 from common import collectives, timing
 from common.gpu_utils import record_host_hold
-from common.log import get_logger
+from common.log import get_logger, message
 from common.units import RYD_TO_EV
 from solvers.moment_tail import COMMON_POLES
 
@@ -439,8 +439,13 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     if left_out:
         receipt["q_without_tail"] = receipt.get("q_without_tail", 0) + len(left_out)
         log.warning(
-            f"  W above band {levels.n_stored}: the omitted bands are lost in the error of the "
-            f"subtraction at q rows {left_out}; no tail is added there")
+            "the bands left out of W are lost in the error of the subtraction at some q; "
+            "no tail is added there",
+            extra=message(
+                "w_band_tail_left_out",
+                found=("q rows", ", ".join(str(iq) for iq in left_out)),
+                needs="omitted bands that weigh more than the error of the stored ones",
+                fix="none if number_bands is close to the size of the basis; else more centroids"))
     if line:
         lo, hi = _check_trial(*out["check"], first + COMMON_POLES[0], mesh)
         old = receipt.get("trial_range", (lo, hi))

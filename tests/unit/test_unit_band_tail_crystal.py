@@ -153,7 +153,7 @@ def sodium():
     return wfn, np.asarray(wfn.energies)[0][rows], scf
 
 
-def test_levels_of_a_metal(sodium, monkeypatch):
+def test_levels_of_a_metal(sodium, monkeypatch, caplog):
     """The response has the occupations of the run, the density those of the DFT run."""
     from gw import _bank_quadrature
     from gw.band_tail_crystal import read_levels
@@ -170,6 +170,14 @@ def test_levels_of_a_metal(sodium, monkeypatch):
     np.testing.assert_array_equal(levels.scf_occupation[:, :scf.shape[1]], scf)
     assert 2.0 * levels.scf_occupation.sum() / len(scf) == pytest.approx(wfn.num_electrons)
     assert levels.top_ry == energy[f > 1e-3].max() and levels.edge_ry > 15.0 / 13.6057
+    # States with Sigma in the upper half of the way to the first omitted band are named.
+    with caplog.at_level("WARNING"):
+        for n_external in (6, energy.shape[1] - 1):
+            caplog.clear()
+            read_levels(None, wfn, meta, n_external=n_external)
+            reach = bool(energy[:, n_external - 1].max() - levels.top_ry > 0.5 * levels.edge_ry)
+            assert [r.lorrax["id"] for r in caplog.records] == ["sigma_band_tail_high_states"] * reach
+    assert reach
     with pytest.raises(ValueError, match="GATE w_band_tail_bands: got: .* bands with electrons"):
         monkeypatch.setattr(_bank_quadrature, "response_weights", lambda *_: (
             energy[:, :9] + 2.0 * (np.arange(9) == 8), f[:, :9] * (np.arange(9) < 6), f[:, :9], 0.0,

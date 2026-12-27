@@ -17,7 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from common.log import get_logger
+from common.log import get_logger, message
 from common.units import RYD_TO_EV
 
 from . import band_tail_moments as btm
@@ -108,13 +108,17 @@ def read_levels(wfns, wfn, meta, *, n_external: int) -> Levels:
         bottom = float(e[empty].min()) if empty.any() else top
         reach = TRIAL_WINDOW_EV / RYD_TO_EV
         near = (e >= top - reach) & (e <= bottom + reach)
-        far = e - top > 0.5 * first
+        far = (e - top > 0.5 * first).any(axis=0)
         if far.any():
             log.warning(
-                f"  G above band {n_internal}: {int(far.any(axis=0).sum())} bands with Sigma lie "
-                f"more than half way ({0.5 * first * RYD_TO_EV:.0f} eV) from the occupied states to "
-                "the first omitted band; what the omitted bands add there is off by tens of meV "
-                "and more: raise number_bands_sigma for them")
+                "states with Sigma lie close to the first band left out of the sum over G",
+                extra=message(
+                    "sigma_band_tail_high_states",
+                    found=("bands", f"{int(np.flatnonzero(far)[0]) + 1} to {n_external}, up to "
+                           f"{(e.max() - top) * RYD_TO_EV:.0f} eV above the occupied states"),
+                    needs=f"at most half the way to that band, {0.5 * first * RYD_TO_EV:.0f} eV; "
+                          "above, what the omitted bands add is off by tens of meV and more",
+                    fix="raise number_bands_sigma, or do not use these bands"))
         window = np.pad(near.astype(float), ((0, 0), (0, n - n_external)))
         window *= energy.shape[0] / window.sum()
         first -= float(energy[:, :n][window > 0.0].max() - top)
