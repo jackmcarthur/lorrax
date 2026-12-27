@@ -49,7 +49,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.scipy.linalg import solve_triangular
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-from lxkit import mark_varying
+from lxkit import mark_varying, to_transpose_partner
 
 from jax import shard_map
 from distrib_la.resolve import mesh_key
@@ -170,7 +170,6 @@ def _chol_2d_single(mesh: Mesh, J: int, b: int):
         row_offsets = jnp.arange(J_row)
         col_offsets = jnp.arange(J_col)
         eye_b = jnp.eye(b, dtype=dtype)
-        across = tuple((r * Pc + c, c * Pc + r) for r in range(Pr) for c in range(Pc))
 
         def right_solve_LH(block, L):
             """Solve X @ L^H = block for X."""
@@ -216,7 +215,7 @@ def _chol_2d_single(mesh: Mesh, J: int, b: int):
 
             if Pr == Pc:
                 L_col = (L_row if Pr == 1
-                         else lax.ppermute(mark_varying(L_row, "y"), ("x", "y"), perm=across))
+                         else to_transpose_partner(mark_varying(L_row, "y"), Pr))
             else:
                 g = my_col_start + col_offsets
                 owned = (g >= my_row_start) & (g < my_row_start + J_row)
@@ -745,11 +744,6 @@ def _potrs_kernel(mesh, n: int, nrhs: int, width: int):
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     m, nc = n // px, n // py
     panels = -(-n // width)
-    across = (
-        tuple((r * py + c, c * py + r) for r in range(px) for c in range(py))
-        if px == py and px > 1
-        else None
-    )
 
     @partial(shard_map, mesh=mesh,
              in_specs=(P(None, "x", "y"), P(None, "x", "y")),
@@ -819,7 +813,7 @@ def _potrs_kernel(mesh, n: int, nrhs: int, width: int):
                 # Transport ONLY the (width, m) slice L[start:start+w, x*m:(x+1)*m] needed by
                 # this rank (O(1/sqrt(P)) memory, zero full-row all_gather('y')).
                 if px == py:
-                    l_for_x = l_row if across is None else lax.ppermute(l_row, ("x", "y"), perm=across)
+                    l_for_x = to_transpose_partner(l_row, px)
                 else:
                     loc_c = rows - y * nc
                     owned_c = (loc_c >= 0) & (loc_c < nc)

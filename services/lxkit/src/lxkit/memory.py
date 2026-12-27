@@ -1009,6 +1009,24 @@ def room_cap_bytes(fraction: float = 0.10, *, floor: int = 64 << 20, ceil: int =
     return snap_pow2_bucket(raw, floor=lo, ceil=hi, sub_octave=sub_octave) if snap else max(lo, min(hi, int(raw)))
 
 
+def panel_budget_bytes(
+    fraction: float = 0.10, *, floor: int = 64 << 20, ceil: int = 512 << 20,
+) -> int:
+    """Compile-safe static panel budget from ``memory.run().get('budget')`` (never calls ``room()``)."""
+    lo, hi = max(1, int(floor)), max(max(1, int(floor)), int(ceil))
+    raw_b = run().get("budget")
+    if isinstance(raw_b, bool):
+        b: Optional[float] = None
+    else:
+        try:
+            b = None if raw_b is None else float(raw_b)
+        except (TypeError, ValueError):
+            b = None
+    if b is None or math.isnan(b) or b <= 0.0 or math.isinf(b):
+        return hi
+    return snap_pow2_bucket(float(fraction) * b, floor=lo, ceil=hi)
+
+
 # --- admission: the one policy point, route completeness, sizing ----------------
 def record_route(site, route, reason, *, warning=None) -> None:
     """Record one route decision; rank 0 logs it the first time (DEBUG and the ``routes`` record; a
@@ -1222,6 +1240,6 @@ __all__ = [
     "set_sink", "vendor", "unpriced", "force_distributed_la",
     "pool_reservation", "note_distributed_context_open", "contexts", "enforced",
     "set_outside_reader", "resolve", "set_budget", "run", "room", "bucket",
-    "snap_pow2_bucket", "room_or_none", "room_cap_bytes",
+    "snap_pow2_bucket", "room_or_none", "room_cap_bytes", "panel_budget_bytes",
     "record_route", "routes", "admit", "set_nmu", "require_backup", "sizing", "reset",
 ]

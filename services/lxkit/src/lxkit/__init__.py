@@ -95,6 +95,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "ordered_transient_bytes": ("lxkit.collectives", "ordered_transient_bytes"),
     "permute_rows_local": ("lxkit.collectives", "permute_rows_local"),
     "reduction_trace": ("lxkit.collectives", "reduction_trace"),
+    "to_transpose_partner": ("lxkit.collectives", "to_transpose_partner"),
     # probe
     "AVAILABLE": ("lxkit.probe", "AVAILABLE"),
     "LibraryNotBuilt": ("lxkit.probe", "LibraryNotBuilt"),
@@ -154,7 +155,7 @@ __all__ = [
     "device_put_process_tiles", "placement_cache_stats", "mark_varying", "varying_axes",
     "all_to_all",
     "ordered_psum", "ordered_psum_scatter", "ordered_reduce", "ordered_sum", "ordered_norm",
-    "permute_rows_local",
+    "permute_rows_local", "to_transpose_partner",
     "ordered_transient_bytes", "install_reduction_guard",
     "install_reduction_guard_from_env", "reduction_trace",
     # the platform legs of the native-provider ABI

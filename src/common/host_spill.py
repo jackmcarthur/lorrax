@@ -62,11 +62,25 @@ def _process_count() -> int: return int(_coll_fn("process_count")())
 def _device_put_cached(arr, sharding): return _coll_fn("device_put_process_local_cached")(arr, sharding)
 
 
-def _safe_delete(*objs) -> None:
-    """Delete any live device arrays in ``objs`` (idempotent, ignores None/deleted)."""
-    for obj in objs:
-        if obj is not None and hasattr(obj, "delete") and not obj.is_deleted():
+def safe_delete(*arrs) -> None:
+    """Delete any live, non-tracer ``jax.Array`` in ``arrs`` (ignores ``None``, deleted arrays, NumPy, tracers)."""
+    if not arrs or "jax" not in sys.modules:
+        return
+    import jax
+    for obj in arrs:
+        if isinstance(obj, jax.Array) and not isinstance(obj, jax.core.Tracer) and not obj.is_deleted():
             obj.delete()
+
+
+def safe_delete_owned(arr, *borrowed) -> None:
+    """Delete ``arr`` if it is a live, non-tracer ``jax.Array`` not aliased to any ``borrowed`` object."""
+    if not any(arr is b for b in borrowed):
+        safe_delete(arr)
+
+
+def _safe_delete(*objs) -> None:
+    """Delete any live device arrays in ``objs`` (delegates to :func:`safe_delete`)."""
+    safe_delete(*objs)
 
 
 def _delete_subs(subs) -> None:
@@ -810,6 +824,53 @@ def restore_from_host(spill: HostSpill, *, consume: bool = False):
     if consume and isinstance(spill.shards, list):
         spill.shards.clear()
     return out
+
+
+def spill_tree_to_host(tree, *, is_leaf=None):
+    """Two-phase alias-safe spill-then-delete over a pytree of ``jax.Array`` leaves."""
+    import jax
+
+    is_spill_fn = _coll_attr("is_host_spill", is_host_spill)
+    spill_fn = _coll_attr("spill_to_host", spill_to_host)
+    leaf_pred = is_spill_fn if is_leaf is None else (lambda x: is_spill_fn(x) or bool(is_leaf(x)))
+    spilled: dict[int, Any] = {}
+    to_delete: list[Any] = []
+
+    def _one(leaf):
+        if isinstance(leaf, jax.Array) and not isinstance(leaf, jax.core.Tracer) and not leaf.is_deleted():
+            key = id(leaf)
+            if key not in spilled:
+                res = spill_fn(leaf, delete=False)
+                spilled[key] = res
+                if not any(isinstance(buf, jax.Array) for _, buf in getattr(res, "shards", ())):
+                    to_delete.append(leaf)
+            return spilled[key]
+        return leaf
+
+    out = jax.tree.map(_one, tree, is_leaf=leaf_pred)
+    safe_delete(*to_delete)
+    return out
+
+
+def restore_tree_from_host(tree, *, consume: bool = True, is_leaf=None):
+    """Restore every :class:`HostSpill` leaf in ``tree``, deduplicating aliased leaves by ``id``."""
+    import jax
+
+    is_spill_fn = _coll_attr("is_host_spill", is_host_spill)
+    restore_fn = _coll_attr("restore_from_host", restore_from_host)
+    leaf_pred = is_spill_fn if is_leaf is None else (lambda x: is_spill_fn(x) or bool(is_leaf(x)))
+    custom_spill = is_spill_fn is not is_host_spill
+    restored: dict[int, Any] = {}
+
+    def _one(leaf):
+        if isinstance(leaf, HostSpill) or (custom_spill and bool(is_spill_fn(leaf))):
+            key = id(leaf)
+            if key not in restored:
+                restored[key] = restore_fn(leaf, consume=consume)
+            return restored[key]
+        return leaf
+
+    return jax.tree.map(_one, tree, is_leaf=leaf_pred)
 
 
 # ---------------------------------------------------------------------------
@@ -2388,9 +2449,7 @@ def release_host_spill(obj) -> None:
         if freed >= _HOST_HEAP_TRIM_MIN_BYTES:
             _maybe_trim_host_heap(freed)
     else:
-        import jax
-        if isinstance(obj, jax.Array) and not isinstance(obj, jax.core.Tracer) and not obj.is_deleted():
-            obj.delete()
+        safe_delete(obj)
 
 
 # ---------------------------------------------------------------------------
@@ -2526,7 +2585,8 @@ _EXPORTED_NAMES = (
     "_strip_schedule", "_plan_d2h_strips", "_plan_2d_subtile_strips", "_slice_d2h_strip", "_dynamic_slice_dim",
     "_dynamic_slice_1q", "_dynamic_slice_subtile_3d", "_dynamic_slice_nd_strip", "_get_single_dev_update_dim_fn",
     "_alloc_single_dev_zeros", "_spill_shard_strip_chunked", "_restore_shard_strip_chunked", "_spec_axis_factor",
-    "_assert_leading_q_unsharded", "_ordered_local_devices", "spill_to_host", "restore_from_host",
+    "_assert_leading_q_unsharded", "_ordered_local_devices", "safe_delete", "safe_delete_owned",
+    "spill_to_host", "restore_from_host", "spill_tree_to_host", "restore_tree_from_host",
     "disk_q_spill_policy", "tier_pin_policy", "should_use_disk_q_spill", "is_disk_spill", "is_q_spill",
     "is_host_spill", "allocate_q_disk_spill", "spill_to_q_disk", "as_q_spill_view", "view_q_spill_rows",
     "_verified_local_nvme_dir", "_prefer_verified_local_nvme", "resolve_scratch_dir", "can_stream_host_disjoint",

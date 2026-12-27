@@ -74,7 +74,7 @@ layout='face', enable_active_range=False) -> GemmPlan``
     ``a^H b`` for row slabs split over ``axes``, on every rank, the partials
     added in rank order; inside a caller's ``shard_map`` (``mesh=None``) or in
     global view at ``P(axes, None)``.
-``hermitian_part(a)``, ``hermitian_block(block, off, corner)``, ``join_columns(a, b)``, ``diagonal_like(values, like)``, ``on_face(fn, out, *operands, **static)``
+``hermitian_part(a)``, ``adjoint_face(a)``, ``hermitian_block(block, off, corner)``, ``join_columns(a, b)``, ``diagonal_like(values, like)``, ``on_face(fn, out, *operands, **static)``
     Block glue for stacked ``[b, R, R]`` operators and ``[b, n, R]`` panels
     that keeps each result on its operand's ``('x','y')`` face. Eager
     concatenation and ``a + a^H`` of face-sharded arrays come out replicated;
@@ -125,16 +125,21 @@ import types
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # blocks
+    "adjoint_face": ("distrib_la.blocks", "adjoint_face"),
     "diagonal_like": ("distrib_la.blocks", "diagonal_like"),
     "face_sharding": ("distrib_la.blocks", "face_sharding"),
     "hermitian_block": ("distrib_la.blocks", "hermitian_block"),
     "hermitian_part": ("distrib_la.blocks", "hermitian_part"),
     "join_columns": ("distrib_la.blocks", "join_columns"),
     "on_face": ("distrib_la.blocks", "on_face"),
-    # block recursion
+    # block recursion & blocked 2D face Cholesky/TRSM
     "block_cholesky": ("distrib_la.block_inverse", "block_cholesky"),
+    "block_cholesky_factor": ("distrib_la.block_inverse", "block_cholesky_factor"),
+    "block_cho_solve": ("distrib_la.block_inverse", "block_cho_solve"),
+    "block_hpd_check": ("distrib_la.block_inverse", "block_hpd_check"),
     "block_inverse": ("distrib_la.block_inverse", "block_inverse"),
     "block_inverse_local": ("distrib_la.block_inverse", "block_inverse_local"),
+    "block_tri_solve": ("distrib_la.block_inverse", "block_tri_solve"),
     # subspace & active_subspace
     "plan_orthogonalization": ("distrib_la.subspace", "plan_orthogonalization"),
     "plan_subspace": ("distrib_la.subspace", "plan_subspace"),
@@ -327,11 +332,12 @@ __all__ = [
     "svd_local", "lstsq_local", "lstsq_hessenberg_local",
     "solve_local", "lu_solve_local", "tri_solve_local", "local_lu_routes", "LOCAL_LU_ROUTE",
     "local_batch", "batch_layout", "is_batch_layout",
-    "block_cholesky", "block_inverse", "block_inverse_local",
+    "block_cholesky", "block_cholesky_factor", "block_cho_solve", "block_hpd_check",
+    "block_inverse", "block_inverse_local", "block_tri_solve",
     "LocalSubspacePlan", "plan_local_subspace", "plan_subspace",
     "plan_orthogonalization", "subspace_route", "SUBSPACE_ROUTE",
     # face-pinned block glue for stacked [b, R, R] operators
-    "face_sharding", "on_face", "hermitian_part", "hermitian_block",
+    "face_sharding", "on_face", "hermitian_part", "adjoint_face", "hermitian_block",
     "join_columns", "diagonal_like",
     # plan & unified analytic byte-driven routing
     "Plan", "plan", "StackRoute", "RouteDecision", "RoutingDecision",

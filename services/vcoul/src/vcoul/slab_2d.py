@@ -21,7 +21,24 @@ from vcoul.geometry import CoulombGeometry
 from vcoul.minibz import (minibz_average, minibz_inscribed_sphere_r2,
                           minibz_voronoi_batches, slab_minibz_photon_cubature)
 
-__all__ = ["Slab2D", "SlabQ0Certificate", "Q0_RULE_EXACT"]
+__all__ = ["Slab2D", "SlabQ0Certificate", "Q0_RULE_EXACT",
+           "slab_2d_truncation_factor"]
+
+
+def slab_2d_truncation_factor(g_xy, g_z, zc, *, xp=None):
+    """Ismail-Beigi 2D slab truncation factor ``1 - exp(-zc * g_xy) * cos(g_z * zc)``.
+
+    Works on both NumPy and JAX arrays (and JAX tracers inside ``@jax.jit``).
+    When ``xp`` is omitted, dispatches to ``jax.numpy`` if any argument is a
+    JAX array or tracer and ``numpy`` otherwise.
+    """
+    if xp is None:
+        xp = (
+            jnp
+            if any(isinstance(a, (jax.Array, jax.core.Tracer)) for a in (g_xy, g_z, zc))
+            else np
+        )
+    return 1.0 - xp.exp(-zc * g_xy) * xp.cos(g_z * zc)
 
 #: The production q→0 cell-average rule: exact mini-lattice Wigner--Seitz
 #: polygon, Γ-to-edge Duffy triangulation, graded radial 16/24/32 Gauss ladder.
@@ -143,7 +160,7 @@ class Slab2D:
         denom_safe = np.where(denom_zero, 1.0, denom)
         kxy = np.sqrt(qG_cart[0]**2 + qG_cart[1]**2)
         kz = qG_cart[2]
-        f2d = 1.0 - np.exp(-zc * kxy) * np.cos(kz * zc)
+        f2d = slab_2d_truncation_factor(kxy, kz, zc, xp=np)
         v_reg = (8.0 * np.pi / denom_safe) * f2d
         v = np.where(denom_zero, 0.0, v_reg * fact)
         return v, denom

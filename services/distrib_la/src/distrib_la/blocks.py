@@ -23,10 +23,12 @@ from functools import lru_cache, partial
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import NamedSharding
+from jax import shard_map
+from jax.sharding import NamedSharding, PartitionSpec as P
+from lxkit import to_transpose_partner
 
-__all__ = ["face_sharding", "on_face", "hermitian_part", "hermitian_block",
-           "join_columns", "diagonal_like"]
+__all__ = ["face_sharding", "on_face", "hermitian_part", "adjoint_face",
+           "hermitian_block", "join_columns", "diagonal_like"]
 
 
 def face_sharding(array):
@@ -80,9 +82,71 @@ def _diagonal(values, *, n, dtype):
     return jnp.eye(n, dtype=dtype)[None] * values[:, None, :]
 
 
-def hermitian_part(a):
-    """``(a + a^H)/2`` for ``[b, R, R]``, on ``a``'s face."""
+def _square_face_sharding(array):
+    """Return ``(mesh, spec)`` if ``array`` is a concrete square-mesh ``(..., 'x', 'y')`` face."""
+    if isinstance(array, jax.core.Tracer) or int(getattr(array, "ndim", 0)) < 2:
+        return None
+    sh = getattr(array, "sharding", None)
+    if not isinstance(sh, NamedSharding):
+        return None
+    mesh = sh.mesh
+    if "x" not in mesh.axis_names or "y" not in mesh.axis_names:
+        return None
+    p = int(mesh.shape["x"])
+    if int(mesh.shape["y"]) != p:
+        return None
+    spec = tuple(sh.spec) + (None,) * (array.ndim - len(sh.spec))
+    if spec[-2:] != ("x", "y"):
+        return None
+    if any(ax in ("x", "y") for s in spec[:-2] for ax in (s if isinstance(s, tuple) else (s,))):
+        return None
+    if int(array.shape[-2]) % p or int(array.shape[-1]) % p:
+        return None
+    return mesh, P(*spec)
+
+
+def _explicit_square_face(array, mesh):
+    """Return ``(mesh, P(..., 'x', 'y'))`` when an explicit square ``('x', 'y')`` mesh tiles ``array``."""
+    if mesh is None or int(getattr(array, "ndim", 0)) < 2:
+        return None
+    if "x" not in mesh.axis_names or "y" not in mesh.axis_names:
+        return None
+    p = int(mesh.shape["x"])
+    if int(mesh.shape["y"]) != p:
+        return None
+    if int(array.shape[-2]) % p or int(array.shape[-1]) % p:
+        return None
+    return mesh, P(*((None,) * (int(array.ndim) - 2)), "x", "y")
+
+
+@lru_cache(maxsize=16)
+def _face_transpose_program(mesh, spec: P, hermitian: bool):
+    p = int(mesh.shape["x"])
+
+    def local(a):
+        adj = to_transpose_partner(_adjoint(a), p)
+        return 0.5 * (a + adj) if hermitian else adj
+
+    return jax.jit(
+        shard_map(local, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, spec),
+    )
+
+
+def hermitian_part(a, *, mesh=None):
+    """``(a + a^H)/2`` on ``a``'s face via ``to_transpose_partner`` (2D or stacked)."""
+    face = _explicit_square_face(a, mesh) if mesh is not None else _square_face_sharding(a)
+    if face is not None:
+        return _face_transpose_program(face[0], face[1], True)(a)
     return on_face(_hermitian, face_sharding(a), a)
+
+
+def adjoint_face(a, *, mesh=None):
+    """``a^H`` on ``a``'s face via ``to_transpose_partner`` (2D or stacked)."""
+    face = _explicit_square_face(a, mesh) if mesh is not None else _square_face_sharding(a)
+    if face is not None:
+        return _face_transpose_program(face[0], face[1], False)(a)
+    return on_face(_adjoint, face_sharding(a), a)
 
 
 def hermitian_block(block, off, corner):

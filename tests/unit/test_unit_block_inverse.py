@@ -161,3 +161,93 @@ def test_block_cholesky_x21_refinement_at_cond_1e8(cpu_mesh_2x2, monkeypatch):
     eps = np.finfo(float).eps
     # sqrt(1e8) = 1e4; bound well below eps * cond (1e8 * eps ~ 2.2e-8).
     assert err.max() < 200.0 * 1e4 * eps, err
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("n, gather", [(52, 16), (60, 12), (24, 64)])
+def test_block_cholesky_factor_tri_solve_cho_solve_and_hpd_check(
+    cpu_mesh_2x2, monkeypatch, n, gather, dtype
+):
+    """Blocked 2D Cholesky factor, N/C triangular solves, cho_solve, and hpd_check."""
+    from distrib_la import (
+        block_cholesky_factor, block_cho_solve, block_hpd_check, block_tri_solve,
+    )
+    _small(monkeypatch, gather, 5)
+    rng = np.random.default_rng(17 + n)
+    batch = 3
+    a = _definite(n, dtype, batch=batch, seed=11, decades=8.0)
+    k_rhs = n - 4
+    rhs = rng.standard_normal((batch, n, k_rhs)) + (
+        1j * rng.standard_normal((batch, n, k_rhs)) if dtype == np.complex128 else 0.0
+    )
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    a_d = jax.device_put(jnp.asarray(a), face)
+    rhs_d = jax.device_put(jnp.asarray(rhs), face)
+
+    # 1. block_hpd_check: per-row HPD certificate with mixed HPD / indefinite batch.
+    assert np.all(np.asarray(block_hpd_check(a_d, mesh=cpu_mesh_2x2)))
+    mixed = a.copy()
+    mixed[1] = -mixed[1]
+    mixed_d = jax.device_put(jnp.asarray(mixed), face)
+    flags = np.asarray(block_hpd_check(mixed_d, mesh=cpu_mesh_2x2))
+    np.testing.assert_array_equal(flags, np.array([True, False, True]))
+
+    # 2. block_cholesky_factor + block_tri_solve(N / C) + block_cho_solve.
+    low_d = block_cholesky_factor(a_d, mesh=cpu_mesh_2x2)
+    low = np.asarray(low_d)
+    assert low_d.sharding.is_equivalent_to(face, 3) and low_d.dtype == dtype
+    np.testing.assert_allclose(low @ np.conj(np.swapaxes(low, 1, 2)), a, atol=1e-13)
+
+    y_d = block_tri_solve(low_d, rhs_d, mesh=cpu_mesh_2x2, trans="N")
+    x_d = block_tri_solve(low_d, y_d, mesh=cpu_mesh_2x2, trans="C")
+    x_cho_d = block_cho_solve(a_d, rhs_d, mesh=cpu_mesh_2x2)
+    np.testing.assert_allclose(np.asarray(x_d), np.asarray(x_cho_d), atol=1e-12)
+    res = (np.linalg.norm(a @ np.asarray(x_cho_d) - rhs, 2, axis=(1, 2))
+           / np.linalg.norm(rhs, 2, axis=(1, 2)))
+    assert res.max() < 5e-7, res
+
+    # 3. Non-HPD row isolation: row 1 becomes NaN, rows 0 and 2 stay finite and accurate.
+    mixed_sol = np.asarray(block_cho_solve(mixed_d, rhs_d, mesh=cpu_mesh_2x2))
+    assert not np.isfinite(mixed_sol[1]).all()
+    assert np.isfinite(mixed_sol[0]).all() and np.isfinite(mixed_sol[2]).all()
+    np.testing.assert_allclose(mixed_sol[0], np.asarray(x_cho_d)[0], atol=1e-10)
+    np.testing.assert_allclose(mixed_sol[2], np.asarray(x_cho_d)[2], atol=1e-10)
+
+
+def test_panel_cholesky_batch_chunking_and_o1_panel_memory_bounds(cpu_mesh_2x2, monkeypatch):
+    """Panel batch chunking handles non-multiple b; panel bytes stay <= 64 MiB at N=46,592."""
+    import sys
+    from distrib_la import block_cholesky_factor, block_cho_solve, block_hpd_check
+    module = sys.modules["distrib_la.block_inverse"]
+
+    # O(1) panel memory across scaling ladder (Si32 -> 46k on P=64).
+    for n, p, item in [
+        (5824, 2, 8),
+        (5824, 2, 16),
+        (11648, 2, 16),
+        (23296, 4, 16),
+        (46592, 8, 16),
+    ]:
+        m = n // p
+        w = module._chol_panel_width(m, p, item)
+        assert p * w <= 1024
+        assert m * (p * w) * item <= 64 << 20
+
+    # Force b_chunk < b (b=5, b_chunk=2 -> 3 chunks) on the multi-stage panel path.
+    _small(monkeypatch, 12, 5)
+    n, batch = 32, 5
+    m = n // 2
+    w = module._chol_panel_width(m, 2, 16)
+    m_pad = (-(-m // w)) * w
+    monkeypatch.setattr(module, "_CHOL_PANEL_BYTES", 2 * m_pad * (2 * w) * 16)
+    a = _definite(n, np.complex128, batch=batch, seed=23, decades=4.0)
+    rhs = np.broadcast_to(np.eye(n, dtype=np.complex128), (batch, n, n))
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    a_d = jax.device_put(jnp.asarray(a), face)
+    rhs_d = jax.device_put(jnp.asarray(rhs), face)
+    assert np.all(np.asarray(block_hpd_check(a_d, mesh=cpu_mesh_2x2)))
+    low = np.asarray(block_cholesky_factor(a_d, mesh=cpu_mesh_2x2))
+    np.testing.assert_allclose(low @ np.conj(np.swapaxes(low, 1, 2)), a, atol=1e-12)
+    sol = np.asarray(block_cho_solve(a_d, rhs_d, mesh=cpu_mesh_2x2))
+    np.testing.assert_allclose(a @ sol, rhs, atol=1e-10)
+

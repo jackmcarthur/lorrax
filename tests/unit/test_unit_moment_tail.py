@@ -371,3 +371,72 @@ def test_clip_unit_and_confine_zeroth_1e7_outlier_and_jit_residue_interpolation(
         ops, tr, TRIAL_NODES, vectors=vec, energies=en, residues=rs, residue_nodes=off_nodes))(
             trials, v, e, res)
     assert all(np.isfinite(np.asarray(mat)).all() for mat in s_jit)
+
+
+def test_local_cholesky_fast_paths_skip_eigh_and_preserve_nan_and_1sided_qdwh():
+    """Traceable Cholesky fast paths skip eigh_local on valid inputs, preserve NaN, and
+    1-sided/2-sided QDWH cap_psd/confine_zeroth match eigh_local."""
+    import dataclasses
+
+    rng = np.random.default_rng(31)
+    n = 10
+    q = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
+    base_ops = local_ops()
+
+    eigh_calls = [0]
+
+    def _counting_eigh(a):
+        jax.debug.callback(lambda: eigh_calls.__setitem__(0, eigh_calls[0] + 1))
+        return base_ops.eigh(a)
+
+    counted_ops = dataclasses.replace(base_ops, eigh=_counting_eigh)
+    qdwh_ops = dataclasses.replace(base_ops, eigh=None)
+
+    # 1. Valid HPD inputs skip eigh_local inside jax.jit.
+    bound = jnp.asarray((q * np.linspace(0.5, 3.0, n)) @ q.conj().T)[None]
+    interior = jnp.asarray((q * np.linspace(0.1, 0.4, n)) @ q.conj().T)[None]
+    x_m, b_m = _measure(n=n, lines=300, seed=13)
+    moms = _moments(x_m, b_m)
+
+    p_out = jax.jit(lambda a: positive_part(counted_ops, a))(interior)
+    c_out = jax.jit(lambda b, t: cap_psd(counted_ops, b, t))(bound, interior)
+    z_out = jax.jit(lambda m: confine_zeroth(counted_ops, m))(moms)
+    jax.block_until_ready((p_out, c_out, z_out))
+    assert eigh_calls[0] == 0, f"expected 0 eigh_local calls on valid HPD fast paths, got {eigh_calls[0]}"
+    np.testing.assert_allclose(np.asarray(p_out), np.asarray(interior), atol=1e-13)
+    np.testing.assert_allclose(np.asarray(c_out), np.asarray(interior), atol=1e-13)
+    np.testing.assert_allclose(np.asarray(z_out), np.asarray(moms[0]), atol=1e-13)
+
+    # 2. NaN inputs are never silently bypassed (must return NaN on both local_ops and qdwh_ops).
+    nan_m = jnp.full_like(interior, jnp.nan)
+    for ops in (base_ops, qdwh_ops):
+        assert not np.isfinite(np.asarray(positive_part(ops, nan_m))).any()
+        assert not np.isfinite(np.asarray(cap_psd(ops, bound, nan_m))).any()
+        assert not np.isfinite(np.asarray(cap_psd(ops, nan_m, interior))).any()
+
+    # 3. 1-sided upper, 1-sided lower, and 2-sided cap_psd parity between QDWH and eigh_local.
+    q2 = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
+    b_pos = jnp.asarray((q * np.geomspace(1e-2, 2.0, n)) @ q.conj().T)[None]
+    for eigs in (
+        np.linspace(0.1, 5.0, n),                      # upper-only violation (w_t >= 0)
+        np.linspace(-2.0, 0.005, n),                   # lower-only violation (w_t <= I)
+        np.linspace(-2.0, 5.0, n),                     # two-sided violation
+    ):
+        targ = jnp.asarray((q2 * eigs) @ q2.conj().T)[None]
+        ref = np.asarray(cap_psd(base_ops, b_pos, targ))[0]
+        got = np.asarray(cap_psd(qdwh_ops, b_pos, targ))[0]
+        np.testing.assert_allclose(got, ref, atol=1e-8)
+        assert np.linalg.eigvalsh(got).min() >= -1e-12
+        assert np.linalg.eigvalsh(np.asarray(b_pos)[0] - got).min() >= -1e-12
+
+    # 4. Backwards compatibility: minimal custom DenseOps with all optional fields None.
+    minimal_ops = dataclasses.replace(
+        base_ops,
+        eigh=None, cho_factor=None, tri_solve=None, cho_solve=None, hpd_check=None, adj=None,
+    )
+    np.testing.assert_allclose(
+        np.asarray(shifted_sum(minimal_ops, moms, 0.25)),
+        np.asarray(shifted_sum(base_ops, moms, 0.25)),
+        atol=1e-9,
+    )
+

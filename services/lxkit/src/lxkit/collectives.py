@@ -19,7 +19,8 @@ import sys
 
 __all__ = ["all_to_all", "ordered_psum_scatter", "ordered_psum", "ordered_reduce", "ordered_sum", "ordered_norm",
            "slab_bytes", "ordered_transient_bytes", "ORDERED_TRANSIENT_SLABS",
-           "permute_rows_local", "install_reduction_guard", "install_reduction_guard_from_env",
+           "permute_rows_local", "to_transpose_partner",
+           "install_reduction_guard", "install_reduction_guard_from_env",
            "reduction_trace", "EXACT_MARKER"]
 
 #: The comment that exempts a raw library reduction: the sum is exact at any rank
@@ -385,6 +386,45 @@ def permute_rows_local(current, source_map, *, mesh_axis, parts, is_local):
     (_, output), _ = jax.lax.scan(step, (current, jnp.zeros_like(current)),
         jnp.arange(1 if is_local else parts), unroll=1)
     return output
+
+
+def to_transpose_partner(t, p: int):
+    """Inside a ``shard_map`` over the square ``('x', 'y')`` mesh: rank (i, j)'s block to rank (j, i).
+
+    One collective permute of this rank's block, no arithmetic; the body of
+    ``transpose_xy`` and of any kernel that needs an operand's other face
+    (a block held ``[.., a_X, b_Y]`` arrives as the partner's ``[.., a_Y, b_X]``).
+    Uses off-diagonal pairs only so diagonal ranks skip the NCCL/RCCL self-copy.
+    """
+    import jax.numpy as jnp
+    from jax import lax
+
+    p_i = int(p)
+    if p_i <= 0:
+        raise ValueError(f"to_transpose_partner: p must be >= 1, got {p_i}")
+    if p_i == 1:
+        try:
+            px = int(lax.axis_size("x"))
+            py = int(lax.axis_size("y"))
+        except (NameError, ValueError, KeyError):
+            px = py = 1
+        if px != py or px != 1:
+            raise ValueError(
+                f"to_transpose_partner requires a square ('x', 'y') mesh matching p={p_i}; "
+                f"got px={px}, py={py}"
+            )
+        return t
+    px = int(lax.axis_size("x"))
+    py = int(lax.axis_size("y"))
+    if px != py or px != p_i:
+        raise ValueError(
+            f"to_transpose_partner requires a square ('x', 'y') mesh matching p={p_i}; "
+            f"got px={px}, py={py}"
+        )
+    partner = [(i * p_i + j, j * p_i + i) for i in range(p_i) for j in range(p_i) if i != j]
+    moved = lax.ppermute(t, ("x", "y"), partner)
+    on_diagonal = lax.axis_index("x") == lax.axis_index("y")
+    return jnp.where(on_diagonal, t, moved)
 
 
 def _spec_axes(spec) -> tuple:

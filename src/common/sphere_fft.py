@@ -110,7 +110,7 @@ def _scatter_1d_gather(
     """Zero-sentinel gather scatter: ``(*lead, ng)`` + 1D ``flat_idx (ng,)`` -> ``(*lead, *box_shape)``.
 
     Out-of-box slots (``flat_idx >= box_size``) are dropped when building the tiny
-    1D int32 inverse table and map to the appended zero slot at index ``ng``.
+    1D int32 inverse table and map to the out-of-bounds zero-filled index ``ng``.
     """
     ng = int(coeff.shape[-1])
     lead = coeff.shape[:-1]
@@ -119,9 +119,7 @@ def _scatter_1d_gather(
     slots = jnp.arange(ng, dtype=jnp.int32)
     inv = jnp.full((box_size,), ng, dtype=jnp.int32).at[flat_idx].set(
         slots, mode="drop", unique_indices=True)
-    zero = jnp.zeros(lead + (1,), dtype=coeff.dtype)
-    coeff_pad = jnp.concatenate([coeff, zero], axis=-1)
-    gathered = jnp.take(coeff_pad, inv, axis=-1, mode="clip")
+    gathered = jnp.take(coeff, inv, axis=-1, mode="fill", fill_value=0)
     return gathered.reshape(lead + (bx, by, bz))
 
 
@@ -587,15 +585,11 @@ class SphereBoxPlan:
         cidx = sphere_index if (compact_index or self.is_full) else self.compact_box_index(sphere_index)
         vol = self.full_size if self.is_full else self.bbox_size
         flat_box = compact_box.reshape(*compact_box.shape[:-3], vol)
+        if cidx.ndim == 1:
+            idx_pos = jnp.where(cidx >= 0, cidx, jnp.int32(vol))
+            return jnp.take(flat_box, idx_pos, axis=-1, mode="fill", fill_value=0)
         valid = (cidx >= 0) & (cidx < vol)
         safe = jnp.where(valid, cidx, jnp.int32(0))
-        if cidx.ndim == 1:
-            ngk = int(cidx.shape[0])
-            out = jnp.take(flat_box, safe, axis=-1)
-            return jnp.where(
-                valid.reshape((1,) * (out.ndim - 1) + (ngk,)),
-                out, jnp.zeros((), dtype=out.dtype),
-            )
         n_k, ngk = int(cidx.shape[0]), int(cidx.shape[1])
         bshape = (n_k,) + (1,) * (flat_box.ndim - 2) + (ngk,)
         idx_b = jnp.broadcast_to(safe.reshape(bshape), flat_box.shape[:-1] + (ngk,))

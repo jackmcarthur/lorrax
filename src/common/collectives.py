@@ -92,7 +92,7 @@ from ffi import _services
 _services.ensure_on_path()
 from lxkit import (device_put_process_local, device_put_process_local_cached,
                    device_put_process_tiles, placement_cache_stats)
-from lxkit import ordered_psum, ordered_psum_scatter
+from lxkit import ordered_psum, ordered_psum_scatter, to_transpose_partner
 
 
 __all__ = [
@@ -140,8 +140,12 @@ __all__ = [
     "ensure_q_host_spill",
     "restore_any_host_spill",
     "release_host_spill",
+    "safe_delete",
+    "safe_delete_owned",
     "spill_to_host",
     "restore_from_host",
+    "spill_tree_to_host",
+    "restore_tree_from_host",
     "QSpillBase",
     "QHostSpill",
     "QDiskSpillRowView",
@@ -167,7 +171,9 @@ __all__ = [
     "transpose_xy",
     "to_transpose_partner",
     "xy_tile_mesh",
+    "all_gather_leading_device",
     "all_gather_processes",
+    "reduce_scalar_processes",
     "broadcast_from_process",
     "gather_contiguous_processes",
     "gather_to_host",
@@ -912,11 +918,15 @@ from common.host_spill import (  # noqa: E402
     restore_from_host,
     restore_q_host_spill,
     restore_q_host_spill_streaming,
+    restore_tree_from_host,
+    safe_delete,
+    safe_delete_owned,
     should_use_disk_q_spill,
     slice_host_spill,
     spill_to_host,
     spill_to_q_disk,
     spill_to_q_host,
+    spill_tree_to_host,
     stream_q_host_row_slab_4d,
     stream_q_host_subtile_4d,
     tier_pin_policy,
@@ -1048,49 +1058,6 @@ def transpose_xy(x, mesh):
             lambda t: to_transpose_partner(jnp.swapaxes(t, -1, -2), p),
             mesh=mesh, in_specs=spec, out_specs=spec)(x)
     return _transpose_xy_jit(int(x.ndim), mesh, bool(x.dtype == jnp.bool_))(x)
-
-
-def to_transpose_partner(t, p: int):
-    """Inside a ``shard_map`` over the square ``('x', 'y')`` mesh: rank (i, j)'s block to rank (j, i).
-
-    One collective permute of this rank's block, no arithmetic; the body of
-    :func:`transpose_xy` and of any kernel that needs an operand's other
-    face (a block held ``[.., a_X, b_Y]`` arrives as the partner's
-    ``[.., a_Y, b_X]``)."""
-    import jax
-    import jax.numpy as jnp
-
-    p_i = int(p)
-    if p_i <= 0:
-        raise ValueError(f"to_transpose_partner: p must be >= 1, got {p_i}")
-    if p_i == 1:
-        try:
-            px = int(jax.lax.axis_size("x"))
-            py = int(jax.lax.axis_size("y"))
-        except (NameError, ValueError, KeyError):
-            px = py = 1
-        if px != py or px != 1:
-            raise ValueError(
-                f"to_transpose_partner requires a square ('x', 'y') mesh matching p={p_i}; "
-                f"got px={px}, py={py}"
-            )
-        return t
-    px = int(jax.lax.axis_size("x"))
-    py = int(jax.lax.axis_size("y"))
-    if px != py or px != p_i:
-        raise ValueError(
-            f"to_transpose_partner requires a square ('x', 'y') mesh matching p={p_i}; "
-            f"got px={px}, py={py}"
-        )
-    # Off-diagonal pairs only; a diagonal rank IS its own partner and keeps
-    # its block.  A self pair is not free: RCCL executes it as a 0.50 ms copy
-    # of a 24.9 MB block on MI250X (P4 Fe W tile; 0.065 ms as this select,
-    # comm7 lane 2026-10-16), against 0.59-0.74 ms for the real exchange.
-    # The select fuses into the consumer; ranks still meet in one permute.
-    perm = [(i * p_i + j, j * p_i + i) for i in range(p_i) for j in range(p_i) if i != j]
-    moved = jax.lax.ppermute(t, ("x", "y"), perm)
-    on_diagonal = jax.lax.axis_index("x") == jax.lax.axis_index("y")
-    return jnp.where(on_diagonal, t, moved)
 
 
 def xy_tile_mesh(x):
@@ -1256,6 +1223,94 @@ def all_gather_processes(x, *, tiled: bool = False, site: str | None = None):
     if not is_jax_arr:
         x = jax.device_put(arr, jax.local_devices()[0])
     return np.asarray(_mh.process_allgather(x, tiled=tiled))
+
+
+def reduce_scalar_processes(value: float, op: str = "max") -> float:
+    """Reduce a per-process scalar across all processes using ``max``, ``min``, ``or``, or ``and``."""
+    if op not in ("max", "min", "or", "and"):
+        raise ValueError(
+            f"reduce_scalar_processes: unknown op {op!r}; expected 'max', 'min', 'or', or 'and'"
+        )
+    if process_count() <= 1:
+        return float(bool(value)) if op in ("or", "and") else float(value)
+    import numpy as np
+
+    if op in ("or", "and"):
+        g = np.asarray(all_gather_processes(np.asarray(int(bool(value)), dtype=np.int8)))
+        return float(np.any(g != 0) if op == "or" else np.all(g != 0))
+    g = np.asarray(
+        all_gather_processes(np.asarray(float(value), dtype=np.float64)),
+        dtype=np.float64,
+    )
+    return float(np.max(g) if op == "max" else np.min(g))
+
+
+@functools.lru_cache(maxsize=4)
+def _all_gather_leading_program(mesh):
+    """Gather a leading-axis-sharded 2D array ``(n_own, cols)`` across all ranks on device."""
+    import jax
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    axes = tuple(mesh.axis_names)
+
+    def _run(x):
+        return jax.lax.all_gather(x, axes, axis=0, tiled=True)
+
+    return jax.jit(shard_map(
+        _run, mesh=mesh,
+        in_specs=P(axes, None), out_specs=P(None, None), check_vma=False))
+
+
+def all_gather_leading_device(local_dev, n_total: int, mesh):
+    """Gather a leading-axis ``(n_own, ...)`` device array across ``mesh`` into ``(n_total, ...)``.
+
+    Chunks flattened trailing columns to ``<= PJRT_DOUBLE_BUF_BYTES``.  When
+    ``ranks = max(1, mesh.size // len(mesh.local_devices)) == 1`` (single-process runs,
+    including 4-device CPU tests), returns ``local_dev[:n_total]`` directly.
+    """
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from runtime.tiles import PJRT_DOUBLE_BUF_BYTES
+
+    n_tot = int(n_total)
+    local_devs = list(getattr(mesh, "local_devices", ()) or ())
+    n_local = max(1, len(local_devs))
+    ranks = max(1, int(mesh.size) // n_local)
+    if ranks == 1:
+        return local_dev[:n_tot]
+    n_own = int(local_dev.shape[0])
+    tail = tuple(int(d) for d in local_dev.shape[1:])
+    cols = int(math.prod(tail)) if tail else 1
+    elem_b = int(local_dev.dtype.itemsize)
+    flat = local_dev.reshape(n_own, cols)
+    bytes_per_col = max(1, ranks * n_own * elem_b)
+    col_chunk = max(1, int(PJRT_DOUBLE_BUF_BYTES // bytes_per_col))
+    prog = _all_gather_leading_program(mesh)
+    sh_in = NamedSharding(mesh, P(tuple(mesh.axis_names), None))
+
+    def _pack_leading(arr):
+        shape = (int(arr.shape[0]) * ranks, int(arr.shape[1]))
+        if n_local == 1:
+            return put_local_device_shards(shape, sh_in, [(local_devs[0], arr)])
+        if int(arr.shape[0]) % n_local != 0:
+            raise ValueError(
+                f"all_gather_leading_device: local axis 0 length {arr.shape[0]} is not "
+                f"divisible by {n_local} local devices"
+            )
+        chunks = np.split(np.asarray(arr), n_local, axis=0)
+        return put_local_device_shards(shape, sh_in, list(zip(local_devs, chunks)))
+
+    if col_chunk >= cols:
+        gathered = prog(_pack_leading(flat)).addressable_data(0)
+    else:
+        parts = [
+            prog(_pack_leading(flat[:, c0:min(c0 + col_chunk, cols)])).addressable_data(0)
+            for c0 in range(0, cols, col_chunk)
+        ]
+        gathered = jnp.concatenate(parts, axis=1)
+    return gathered[:n_tot].reshape(n_tot, *tail)
 
 
 #: Base gathered-byte floor for small host-control-store gathers; scales with

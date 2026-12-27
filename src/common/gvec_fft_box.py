@@ -53,6 +53,7 @@ Public API
                               — the consumer-side detector for a padded
                                 list that lost its mask.
 ``build_sphere_box_index``    — the per-k sphere → flat box cell list.
+``negate_box_cells``          — flat FFT-box cell index of ``-G`` for each cell.
 
 Everything here is pure numpy: the pad sentinel, padded-table build and
 inverse index are host-side facts about an FFT grid.  A host-side producer
@@ -73,6 +74,7 @@ __all__ = [
     "pad_mask",
     "pad_gvecs_to_sentinel",
     "build_sphere_box_index",
+    "negate_box_cells",
 ]
 
 
@@ -316,6 +318,27 @@ def box_cells_to_miller(cells, fft_grid, *, xp=np):
     comp = xp.stack([c // (ny * nz), (c // nz) % ny, c % nz], axis=-1)
     box = xp.asarray((nx, ny, nz), dtype=comp.dtype)
     return xp.where(2 * comp >= box, comp - box, comp).astype(xp.int32), live
+
+
+def negate_box_cells(
+    cells: np.ndarray,
+    fft_grid: tuple[int, int, int],
+) -> np.ndarray:
+    """Flat C-order FFT-box index of ``-G mod fft_grid`` for each flat cell in ``cells``.
+
+    Preserves the shape of ``cells``, returns ``int32``, and handles empty arrays cleanly.
+    """
+    nx, ny, nz = (int(v) for v in fft_grid)
+    if nx < 1 or ny < 1 or nz < 1:
+        raise ValueError(f"negate_box_cells: bad fft_grid {fft_grid!r}")
+    c = np.asarray(cells, dtype=np.int64)
+    if c.size == 0:
+        return np.empty(c.shape, dtype=np.int32)
+    cx = c // (ny * nz)
+    rem = c % (ny * nz)
+    cy = rem // nz
+    cz = rem % nz
+    return ((((-cx) % nx) * ny + ((-cy) % ny)) * nz + ((-cz) % nz)).astype(np.int32)
 
 
 def refuse_residue_overflow(fft_grid, lattice, who: str) -> None:

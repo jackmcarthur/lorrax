@@ -8,6 +8,7 @@ from jax import lax
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from jax import shard_map
+from lxkit import to_transpose_partner
 from .resolve import mesh_platform
 from ._active_local import active_local_route
 
@@ -590,9 +591,10 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     alpha_c = complex(*alpha)
     beta0_c = complex(*beta) if accumulate else 0j
     do_donate = bool(accumulate) if donate is None else bool(donate)
-    # In-place GEMM accumulation whenever active, accumulating into caller C
-    # (including 2x2 meshes where n_panel <= 2), or >= 3 panels (FP64/C128 for native device FFI).
-    in_place = active or (fp64 and (accumulate or n_panel >= 3))
+    # In-place GEMM accumulation whenever active, accumulating into caller C,
+    # or >= 2 panels (FP64/C128 for native device FFI; eliminates extra output tile
+    # + elementwise add on 2-panel SUMMA).
+    in_place = active or (fp64 and (accumulate or n_panel >= 2))
     contract = _panel_contraction(mesh, active, fp64=fp64) if in_place else None
     owner = np.arange(p, dtype=np.int32)[None, :]
     position = np.arange(width, dtype=np.int32)
@@ -600,11 +602,10 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     # A transposed operand arrives as op's transpose on the face: rank (x, y)
     # holds S[k-block x, m-block y]. The N-layout tile A[m-block x, k-block y]
     # is conj(S[k-block y, m-block x])^T, the tile of rank (y, x): one
-    # ppermute across the grid's diagonal, then a local (conjugate) transpose.
-    across = tuple((x * p + y, y * p + x) for x in range(p) for y in range(p))
-
+    # off-diagonal ppermute across the grid's diagonal (via lxkit.to_transpose_partner),
+    # then a local (conjugate) transpose.
     def transposed(t, mode):
-        t = lax.ppermute(t, ('x', 'y'), perm=across)
+        t = to_transpose_partner(t, p)
         t = jnp.swapaxes(t, -1, -2)
         return jnp.conj(t) if mode == 'C' else t
 
@@ -640,7 +641,7 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
                 left = (jnp.transpose(sl_a, (0, 3, 2, 1)).reshape(q, -1, width)
                         if a_spin > 1 else jnp.swapaxes(sl_a[:, :, 0, :], 1, 2))
                 if p > 1:
-                    left = lax.ppermute(left, ('x', 'y'), perm=across)
+                    left = to_transpose_partner(left, p)
             else:
                 left = lax.dynamic_slice_in_dim(a, off, width, axis=2)
             # K is padded to n_panel·w columns per block by inert zeros, with no padded copy of

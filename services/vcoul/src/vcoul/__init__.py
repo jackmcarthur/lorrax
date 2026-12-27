@@ -127,6 +127,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # the slab q->0 cell-average rule
     "Q0_RULE_EXACT": ("vcoul.slab_2d", "Q0_RULE_EXACT"),
     "SlabQ0Certificate": ("vcoul.slab_2d", "SlabQ0Certificate"),
+    "slab_2d_truncation_factor": ("vcoul.slab_2d", "slab_2d_truncation_factor"),
     # standalone host quadrature owner
     "GAUSS_LEGENDRE_INTERVAL_PROVENANCE": ("vcoul.quadrature", "GAUSS_LEGENDRE_INTERVAL_PROVENANCE"),
     "gauss_legendre_interval": ("vcoul.quadrature", "gauss_legendre_interval"),
@@ -153,7 +154,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_v_head_miniBZ_fn_3d": ("vcoul.minibz", "build_v_head_miniBZ_fn_3d"),
     "minibz_frac_to_cart": ("vcoul.minibz", "minibz_frac_to_cart"),
     "minibz_cell_affine": ("vcoul.minibz", "minibz_cell_affine"),
-    # the sphere predicate
+    # the sphere predicate & FFT-box geometry
+    "fft_box_axes": ("vcoul.sphere", "fft_box_axes"),
+    "fft_box_g2": ("vcoul.sphere", "fft_box_g2"),
+    "fft_box_g_cart": ("vcoul.sphere", "fft_box_g_cart"),
     "fft_box_miller": ("vcoul.sphere", "fft_box_miller"),
     "bare_coulomb_sphere_mask": ("vcoul.sphere", "bare_coulomb_sphere_mask"),
     "bare_coulomb_sphere_indices": ("vcoul.sphere", "bare_coulomb_sphere_indices"),
@@ -190,7 +194,7 @@ __all__ = [
     "Bulk3D", "Slab2D", "Box0D",
     "ShortRangeHSE", "hse_sr_coulomb_ry", "hse_sr_q0_value_ry",
     # the slab q->0 cell-average rule
-    "Q0_RULE_EXACT", "SlabQ0Certificate",
+    "Q0_RULE_EXACT", "SlabQ0Certificate", "slab_2d_truncation_factor",
     # standalone host quadrature owner
     "GAUSS_LEGENDRE_INTERVAL_PROVENANCE", "gauss_legendre_interval",
     # mini-BZ sampling / averaging
@@ -210,7 +214,8 @@ __all__ = [
     "validate_slab_minibz_photon_receipt",
     "build_miniBZ_dq_cart", "build_v_head_miniBZ_fn_3d",
     "minibz_frac_to_cart", "minibz_cell_affine",
-    # the sphere predicate
+    # the sphere predicate & FFT-box geometry
+    "fft_box_axes", "fft_box_g2", "fft_box_g_cart",
     "fft_box_miller", "bare_coulomb_sphere_mask",
     "bare_coulomb_sphere_indices",
     # 0-D cell box
