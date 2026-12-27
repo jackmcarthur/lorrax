@@ -319,11 +319,11 @@ def nonlocal_powers(beta_r, coupling, v_loc, *, cart, index):
     return np.concatenate([np.asarray(x[:, idx]) for x in b]), c
 
 
-# Sizes of the per-atom program.  Fixed numbers, not data dependent: every rank must
-# compile the same programs.
-_N_LOCAL = 40                       # local orbital functions per sphere
-_N_PROBE = 64                       # random vectors per kernel
-_RANK = 192                         # basis functions kept before the common cut
+# Sizes of the per-atom program: local orbital functions per sphere, random vectors per
+# kernel, basis functions kept before the common cut.  The first that reaches the
+# tolerance for every atom is used.  All ranks take the same one: they must compile the
+# same programs.
+_SIZES = ((40, 64, 192), (80, 128, 384), (160, 256, 768))
 
 
 #: ``K_kappa = sum_m D_(kappa, m) N_m``: the pairs (kappa, m) in the order of ``D``.
@@ -451,7 +451,7 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     weights = np.asarray(weights, float)
     shift = e_ref - np.asarray(eps)
     w_basis = np.max(weights / weights.sum(axis=1, keepdims=True), axis=0)
-    built = []
+    inputs = []
     for a, (_, index, position, b, c) in enumerate(atoms):
         if np.abs(b[: b.shape[0] // 3].imag).max() > 1.0e-6 * np.abs(b.real).max():
             raise ValueError("band tail: projectors on the grid must be real functions")
@@ -459,19 +459,22 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
         pad = n_s - len(index)
         pos = np.pad(position, ((0, pad), (0, 0)))
         phase = np.exp(2j * np.pi * (np.asarray(k_crys) @ pos.T))
-        built.append(_atom_program(
+        inputs.append((
             jnp.asarray(u[a]) * jnp.asarray(phase)[jnp.asarray(k_of)][None, :, None, :],
             jnp.asarray(w_basis), jnp.asarray(weights), jnp.asarray(shift),
-            jnp.asarray(np.pad(b.real, ((0, 0), (0, pad)))),
-            jnp.asarray(c), float(n_r), n_local=_N_LOCAL, n_probe=_N_PROBE, rank=_RANK))
-    # From here on host arrays only: an array operation on some ranks and not on others
-    # would be a rank-divergent compilation.
-    built = [{k: np.asarray(v) for k, v in x.items()} for x in built]
-    need = [int(np.sum(x["weight"] > tol**2 * x["weight"][0])) for x in built]
-    r = int(reduce(np.asarray(max(need, default=1), np.int64), "max"))
-    r = min(-(-r // 8) * 8, _RANK)
-    left_out = float(reduce(np.asarray(max([float(x["left_out"]) for x in built], default=0.0)),
-                            "max"))
+            jnp.asarray(np.pad(b.real, ((0, 0), (0, pad)))), jnp.asarray(c), float(n_r)))
+    for n_local, n_probe, rank in _SIZES:
+        # Host arrays from here on: an array operation on some ranks and not on others
+        # would be a rank-divergent compilation.
+        built = [{k: np.asarray(v) for k, v in _atom_program(
+            *x, n_local=n_local, n_probe=n_probe, rank=rank).items()} for x in inputs]
+        need = [int(np.sum(x["weight"] > tol**2 * x["weight"][0])) for x in built]
+        need = int(reduce(np.asarray(max(need, default=1), np.int64), "max"))
+        left_out = float(reduce(np.asarray(
+            max([float(x["left_out"]) for x in built], default=0.0)), "max"))
+        if left_out <= tol and need < rank:
+            break
+    r = min(-(-need // 8) * 8, rank)
     n_set = weights.shape[0]
     index = np.zeros((n_atoms, n_s), np.int64)
     position = np.zeros((n_atoms, n_s, 3))

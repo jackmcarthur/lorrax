@@ -12,6 +12,7 @@ import jax.numpy as jnp
 
 jax.config.update("jax_enable_x64", True)
 
+from gw import band_tail_moments as btm                           # noqa: E402
 from gw.band_tail import common_pole_samples, tail_kernels          # noqa: E402
 from solvers.moment_tail import (                                   # noqa: E402
     COMMON_NODES, COMMON_POLES, common_pole_residues, local_ops)
@@ -169,7 +170,7 @@ def _toy_rows(rng, n_mu, grid):
         zeta=jnp.asarray(zeta), v=jnp.asarray(rng.uniform(0.1, 1.0, len(g))),
         g=jnp.asarray(g, jnp.int32), mask=jnp.ones(len(g), bool), q=jnp.asarray([0.1, -0.2, 0.3]),
         cart=jnp.asarray(np.eye(3) + 0.1),
-        tables=[jnp.asarray(rng.standard_normal((5, 15, n_r))) for _ in range(2)],
+        tables=[jnp.asarray(rng.standard_normal((btm.N_LEFT, btm.N_ORB, n_r))) for _ in range(2)],
         spheres=[sphere(), sphere()],
         plan=SphereBoxPlan.from_gvecs(g[:, 0], g[:, 1], g[:, 2], grid))
 
@@ -178,7 +179,7 @@ def _toy_rows(rng, n_mu, grid):
 def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block, per):
     """The chunked all-gather / reduce-scatter programs, in mu order and in value."""
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from gw import band_tail_moments as btm
+
     from gw.band_tail import _moment_program, _normalize_program, _pull_program, _transposed_rows
     grid, rng = (6, 5, 6), np.random.default_rng(n_mu)
     t = _toy_rows(rng, n_mu, grid)

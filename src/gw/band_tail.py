@@ -447,7 +447,7 @@ def _crystal(wfn, sym, meta, config, orb: _Orbitals, *, mesh_xy, receipt) -> _Cr
             raise ValueError(
                 f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
                 f"projector sphere left out; want: below {_KERNEL_TOL:g}; why: the local basis is "
-                "too small for these orbitals; fix: raise band_tail_moments._N_LOCAL.")
+                "too small for these orbitals; fix: add a larger set to band_tail_moments._SIZES.")
 
     # <psi | H - eps | psi> = 0 state by state; its sum must vanish.  This catches a
     # potential that is not the one the orbitals belong to.
