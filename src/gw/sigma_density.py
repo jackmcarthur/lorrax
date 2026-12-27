@@ -506,6 +506,61 @@ def _stored_powers(prep, states, ext, weights, to_bands):
     return out
 
 
+def density_action(result: DensityEnergy):
+    """``Sigma_c`` on the states of the density matrix, for all plane waves of their spheres.
+
+    Rows ``W[k, n] = dJ_c / d<psi_n| = sum_m P_mn (1/2) [Sigma_c(E_m) + Sigma_c(E_n)] |psi_m>``: with
+    ``P = 1`` for one state it is ``Sigma_c(E_n) |psi_n>``, with its matrix elements to every other
+    state, however high.  The open leg is on the FFT grid and was never fitted; no sum over the
+    high states and no frequencies beyond those of ``J_c``.
+    """
+    from common.collectives import transpose_xy
+    prep, states, ext, families = result.preparation, result.states, result.external, result.families
+    mesh, n_k, n_line = prep.mesh, len(ext.weight), len(result.line.tau)
+    to_bands = transpose_xy(states.bands.points, mesh)
+    natural = ext.natural_inner()
+
+    def acted(family, terms, points, rows, weight):
+        """``sum_terms weight(f) F^+ X F`` of the bands in one term, on orbitals given by ``points``."""
+        total, channel, fields = 0.0, None, None
+        for term in terms:
+            store = family[term.channel]
+            if store is None:
+                continue
+            if channel != term.channel:
+                channel, fields = term.channel, combine(
+                    store.materialize_device(consume=False), states.fields, mesh, conj=True)
+            outer = combine(to_bands * jnp.asarray(term.g)[:, None], states.bands.rows, mesh,
+                            conj=True)
+            # The first output belongs to changes of the bands and is not used here.
+            y = states.run(fields, combine(rows(term.f), ext.rows, mesh, conj=True), outer)[1]
+            total = total + weight(term.f, combine(points, y, mesh))
+        return total
+
+    def pairs(f, x):
+        """``sum_m P_mn [f(E_m) + f(E_n)] / 2 x_m``."""
+        v = f(ext.energy)
+        p = ext.density * 0.5 * (v[:, :, None] + v[:, None, :])
+        return combine(_face(_everywhere(np.swapaxes(p, 1, 2), mesh), mesh), x, mesh)
+
+    def own(f, x):
+        return x * jnp.asarray(natural.weights(f) / n_k)[..., None]
+    out = acted(families["line"], line_terms(states, result.line, prep.gap_ry),
+                ext.orbitals.points, ext.matrix, pairs)
+    if prep.tail:
+        inside = acted(families["ext_main"], power_terms(states, n_line), ext.natural.points,
+                       natural.matrix, own)
+        closure = closure_response(prep, families["ext_pull"], ext.closure_states(result.atoms),
+                                   states.spheres)
+        # The closure takes (H - E) psi for given; it follows psi.
+        beside = states.hamiltonian(closure.beside, 0.0) - closure.beside * jnp.asarray(
+            ext.natural_energy)[..., None]
+        _, u = np.linalg.eigh(ext.density)
+        out = out + combine(_face(_everywhere(np.conj(u), mesh), mesh),
+                            inside + closure.rhs + beside, mesh)
+    return out
+
+
 def density_gradient(result: DensityEnergy, *, one_body: bool = True,
                      exchange: bool = True) -> tuple:
     """``dJ/dR`` ``(n_at, 3)`` in Ry / bohr and its parts by name.
