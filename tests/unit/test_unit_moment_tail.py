@@ -8,8 +8,9 @@ import jax.numpy as jnp
 jax.config.update("jax_enable_x64", True)
 
 from solvers.moment_tail import (          # noqa: E402
-    COMMON_NODES, COMMON_POLES, common_pole_residues, confine_zeroth, consistent_third,
-    dynamic_sum, local_ops, ritz_vectors, shifted_sum, stationary_moments)
+    COMMON_NODES, COMMON_POLES, TRIAL_NODES, _inv_sqrt_hpd, cap_psd, common_pole_residues,
+    confine_zeroth, consistent_third, dynamic_sum, local_ops, positive_part, ritz_vectors,
+    shifted_sum, stationary_moments)
 
 
 def _measure(n=12, lines=400, seed=0, top=6.0):
@@ -188,3 +189,176 @@ def test_consistent_third_repairs_single_directions():
         least = m0 @ np.linalg.inv(m1) @ m0
         assert np.linalg.eigvalsh(got - least)[0] > -1e-5 * np.linalg.norm(a, 2)
         assert np.linalg.eigvalsh(got - a)[-1] < 0.06 * np.linalg.norm(a, 2), violation
+
+
+def test_qdwh_inv_sqrt_positive_part_and_cap_psd():
+    """Matrix QDWH primitives: exact without eigh, PSD-preserving, zero rows untouched."""
+    ops, rng, n = local_ops(), np.random.default_rng(19), 8
+    q = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
+    eigs_pos = np.geomspace(1.0, 1.0e6, n)
+    hpd = (q * eigs_pos) @ q.conj().T
+    inv_sq = np.asarray(_inv_sqrt_hpd(ops, jnp.asarray(hpd)[None], lo=1.0))[0]
+    np.testing.assert_allclose(inv_sq @ hpd @ inv_sq, np.eye(n), atol=1e-10)
+
+    # positive_part on A = 0, A < 0, A > 0, mixed-sign Hermitian, and padded zero rows/cols.
+    zero = np.zeros((n, n), dtype=np.complex128)
+    np.testing.assert_allclose(np.asarray(positive_part(ops, jnp.asarray(zero)[None]))[0], 0.0,
+                               atol=1e-15)
+    neg = -((q * np.linspace(0.2, 2.0, n)) @ q.conj().T)
+    p_neg = np.asarray(positive_part(ops, jnp.asarray(neg)[None]))[0]
+    assert np.linalg.norm(p_neg, 2) < 1e-12
+    assert np.linalg.eigvalsh(p_neg).min() >= -1e-15
+
+    mixed_eigs = np.array([-3.0, -0.5, -1e-3, 0.0, 2e-3, 0.4, 1.5, 5.0])
+    mixed = (q * mixed_eigs) @ q.conj().T
+    padded = np.zeros((n + 2, n + 2), dtype=np.complex128)
+    padded[:n, :n] = mixed
+    p_mix = np.asarray(positive_part(ops, jnp.asarray(padded)[None]))[0]
+    want_mix = (q * np.maximum(mixed_eigs, 0.0)) @ q.conj().T
+    np.testing.assert_allclose(p_mix[:n, :n], want_mix, atol=1e-7)
+    assert np.abs(p_mix[n:]).max() == 0.0 and np.abs(p_mix[:, n:]).max() == 0.0
+    assert np.linalg.eigvalsh(p_mix).min() >= -1e-13
+
+    # cap_psd on non-commuting rank-deficient bound and large indefinite target.
+    q2 = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
+    bound = (q * np.array([0.0, 0.0, 1e-3, 0.05, 0.2, 0.5, 1.0, 2.0])) @ q.conj().T
+    target = (q2 * np.array([-2.0, -0.1, 0.1, 0.3, 1.5, 5.0, 50.0, 500.0])) @ q2.conj().T
+    capped = np.asarray(cap_psd(ops, jnp.asarray(bound)[None], jnp.asarray(target)[None]))[0]
+    assert np.linalg.eigvalsh(capped).min() >= -1e-12
+    assert np.linalg.eigvalsh(bound - capped).min() >= -1e-12
+
+
+def test_confine_zeroth_non_contamination_monotonicity_and_below_edge():
+    """Large outlier in one rotated mode does not contaminate an orthogonal clean mode;
+    clipping is monotone up to s=1000 and handles below-edge M_3 < M_2 smearing."""
+    ops = local_ops()
+    theta = 0.73
+    u = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+    # Two uncoupled spectral modes rotated into a dense 2x2 basis.
+    m_mode0 = [0.6 * 1.3**k + 0.4 * 3.5**k for k in range(4)]        # strictly interior M_0
+    m_mode1 = [0.5 * 1.4**k + 0.5 * 4.0**k for k in range(4)]
+    exact = [u @ np.diag([m_mode0[k], m_mode1[k]]) @ u.T for k in range(4)]
+    m_in = [jnp.asarray(a)[None] for a in exact]
+    # Perturb ONLY mode 1 by err0 = 1000 (huge outlier in M_0).
+    bad0 = exact[0] + 1000.0 * (u[:, 1:2] @ u[:, 1:2].T)
+    repaired = np.asarray(confine_zeroth(ops, [jnp.asarray(bad0)[None], *m_in[1:]]))[0]
+    rep_eig = u.T @ repaired @ u
+    assert abs(rep_eig[0, 0] - m_mode0[0]) / m_mode0[0] < 5e-3, rep_eig
+    assert abs(rep_eig[0, 1]) / m_mode0[0] < 5e-3, rep_eig
+
+    # Monotonicity on 1D scalar measure for s in [0, 1000]: zero fold-back.
+    m1d = [jnp.full((1, 1, 1), m_mode0[k]) for k in range(4)]
+    low = m_mode0[1] ** 2 / m_mode0[2]
+    up = m_mode0[1] - (m_mode0[2] - m_mode0[1]) ** 2 / (m_mode0[3] - m_mode0[2])
+    mid, half = 0.5 * (low + up), 0.5 * (up - low)
+    ss = np.array([0.0, 0.5, 0.9, 1.0, 2.0, 10.0, 100.0, 1000.0])
+    vals = [float(confine_zeroth(ops, [jnp.full((1, 1, 1), mid + s * half), *m1d[1:]])[0, 0, 0])
+            for s in ss]
+    assert np.diff(vals).min() >= -1e-11, vals
+    assert vals[-1] >= up - 1e-6
+
+    # Below-edge smearing tail where M_3 - M_2 < 0 (support at x = 0.75, 0.95): no NaN.
+    x_sm = np.array([0.75, 0.95])
+    w_sm = np.array([0.6, 0.4])
+    m_sm = [jnp.full((1, 1, 1), float(np.sum(w_sm * x_sm**k))) for k in range(4)]
+    assert float(m_sm[3][0, 0, 0] - m_sm[2][0, 0, 0]) < 0.0
+    fixed_sm = np.asarray(confine_zeroth(ops, m_sm))[0, 0, 0]
+    assert np.isfinite(fixed_sm) and abs(fixed_sm - float(m_sm[0][0, 0, 0])) < 0.05
+
+
+def test_stationary_moments_trial_nodes_accurate_at_low_pole():
+    """4-node TRIAL_NODES=(0, *COMMON_POLES) removes low-pole extrapolation error in value and slope."""
+    ops, rng, n = local_ops(), np.random.default_rng(7), 8
+    q0 = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
+    q1 = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
+    x = np.r_[1.1 + 0.3 * rng.random(n), 3.5 + 1.0 * rng.random(n)]
+    b_ref = np.vstack([q0, 0.6 * q1])
+    b_state = b_ref + 0.25 * np.vstack([q1, 0.4 * q0])
+    m_ref, m_state = _moments(x, b_ref), _moments(x, b_state)
+    v0 = (rng.standard_normal((n, 1)) + 1j * rng.standard_normal((n, 1))) / 3.0
+    w0 = 0.005
+    zeros_d = [jnp.zeros((1, n, n), dtype=jnp.complex128) for _ in range(3)]
+    trials_4 = [ritz_vectors(ops, m_ref, g) for g in TRIAL_NODES]
+    trials_3 = [ritz_vectors(ops, m_ref, g) for g in COMMON_POLES]
+    s4 = stationary_moments(
+        ops, trials_4, TRIAL_NODES, vectors=jnp.asarray(v0)[None],
+        energies=jnp.asarray([[w0]]), residues=zeros_d, residue_nodes=COMMON_POLES)
+    s3 = stationary_moments(
+        ops, trials_3, COMMON_POLES, vectors=jnp.asarray(v0)[None],
+        energies=jnp.asarray([[w0]]), residues=zeros_d)
+
+    def eval_vs(s_mats, moms):
+        val = sum(np.trace(np.asarray(s_mats[k][0]) @ np.asarray(moms[k][0])).real for k in range(4))
+        slp = sum((k + 1) * np.trace(np.asarray(s_mats[k + 1][0]) @ np.asarray(moms[k][0])).real
+                  for k in range(3))
+        return val, slp
+
+    exact_val = float(np.sum(np.abs(b_state @ v0[:, 0]) ** 2 / (2.0 * w0 * (x + w0))))
+    exact_slp = float(-np.sum(np.abs(b_state @ v0[:, 0]) ** 2 / (2.0 * w0 * (x + w0) ** 2)))
+    v4, d4 = eval_vs(s4, m_state)
+    v3, d3 = eval_vs(s3, m_state)
+    assert abs(v4 - exact_val) < 2e-3 * abs(exact_val), (v4, exact_val)
+    assert abs(d4 - exact_slp) < 8e-3 * abs(exact_slp), (d4, exact_slp)
+    # Control: 3-node extrapolation without 0.0 degrades both value and slope sharply.
+    assert abs(v3 - exact_val) > 5.0 * abs(v4 - exact_val)
+    assert abs(d3 - exact_slp) > 5.0 * abs(d4 - exact_slp)
+
+
+def test_cap_psd_preserves_dominant_mode_next_to_1e_10_bound_and_masks_tiny_bound():
+    """Critic 1 P0-1: bounded-c QDWH cap_psd preserves out[0,0]==0.5 to 1e-8 next to 1e-10
+    and masks target before whitening when alpha < 1e-14 * t_scale (no 0*NaN)."""
+    ops = local_ops()
+    bound = jnp.asarray(np.diag([1.0, 1.0e-10]))[None]
+    target = jnp.asarray(np.diag([0.5, 0.5]))[None]
+    out = np.asarray(cap_psd(ops, bound, target))[0]
+    assert np.isfinite(out).all()
+    assert abs(out[0, 0] - 0.5) < 1.0e-8, out
+    assert np.linalg.eigvalsh(out).min() >= -1.0e-14
+    assert np.linalg.eigvalsh(np.asarray(bound)[0] - out).min() >= -1.0e-14
+
+    # alpha < 1e-14 * max(t_scale, 1.0): returns exact 0.0 with no 0*NaN even for huge target.
+    tiny_b = jnp.asarray(np.diag([1.0e-15, 0.0]))[None]
+    huge_t = jnp.asarray(np.diag([1.0e200, 1.0e200]))[None]
+    zero_out = np.asarray(cap_psd(ops, tiny_b, huge_t))[0]
+    assert np.isfinite(zero_out).all()
+    np.testing.assert_array_equal(zero_out, np.zeros((2, 2)))
+
+
+def test_clip_unit_and_confine_zeroth_1e7_outlier_and_jit_residue_interpolation():
+    """Critic 1 P1-1 & P2-2: _clip_unit/confine_zeroth preserve [-1, -0.9, 0, 0.9, 1] next to
+    1e7 outliers with no M_0 < L violation, and stationary_moments jits cleanly on non-matching
+    residue_nodes."""
+    from solvers.moment_tail import _clip_unit
+
+    ops, rng = local_ops(), np.random.default_rng(29)
+    e_vals = np.array([-1.0, -0.9, 0.0, 0.9, 1.0, 1.0e7, -1.0e7])
+    q7 = np.linalg.qr(rng.standard_normal((7, 7)))[0]
+    clipped = np.asarray(_clip_unit(ops, jnp.asarray((q7 * e_vals) @ q7.T)[None]))[0]
+    want = (q7 * np.clip(e_vals, -1.0, 1.0)) @ q7.T
+    np.testing.assert_allclose(clipped, want, atol=1.0e-8)
+
+    # Full confine_zeroth with a 1e7 perturbation in one rotated mode keeps clean modes inside [L, U].
+    u2 = np.linalg.qr(rng.standard_normal((2, 2)))[0]
+    m_clean = [0.5 * 1.3**k + 0.5 * 3.5**k for k in range(4)]
+    m_pert = [0.5 * 1.4**k + 0.5 * 4.0**k for k in range(4)]
+    m_exact = [u2 @ np.diag([m_clean[k], m_pert[k]]) @ u2.T for k in range(4)]
+    m_bad0 = m_exact[0] + 1.0e7 * (u2[:, 1:2] @ u2[:, 1:2].T)
+    repaired = np.asarray(confine_zeroth(
+        ops, [jnp.asarray(m_bad0)[None], *(jnp.asarray(a)[None] for a in m_exact[1:])]))[0]
+    low = m_exact[1] @ np.linalg.inv(m_exact[2]) @ m_exact[1]
+    assert np.linalg.eigvalsh(repaired - low).min() >= -1.0e-9
+    rep_rot = u2.T @ repaired @ u2
+    assert abs(rep_rot[0, 0] - m_clean[0]) / m_clean[0] < 1.0e-5, rep_rot
+
+    # Critic 1 P2-2: stationary_moments under jax.jit with residue_nodes not in nodes.
+    x, b = _measure(n=6, lines=60, seed=5)
+    moms = _moments(x, b)
+    trials = [ritz_vectors(ops, moms, g) for g in TRIAL_NODES]
+    v = jnp.asarray((rng.standard_normal((6, 4)) + 1j * rng.standard_normal((6, 4))) / 4.0)[None]
+    e = jnp.asarray(rng.uniform(0.3, 2.0, (1, 4)))
+    res = [jnp.asarray(np.eye(6, dtype=np.complex128))[None] * 0.05 for _ in range(2)]
+    off_nodes = (0.5, 3.5)
+    s_jit = jax.jit(lambda tr, vec, en, rs: stationary_moments(
+        ops, tr, TRIAL_NODES, vectors=vec, energies=en, residues=rs, residue_nodes=off_nodes))(
+            trials, v, e, res)
+    assert all(np.isfinite(np.asarray(mat)).all() for mat in s_jit)

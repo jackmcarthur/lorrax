@@ -179,13 +179,32 @@ def _resolve_Gij(Gij, meta, mesh_xy: Mesh, occupation_state, *, compact: bool = 
 
 @partial(jax.jit, static_argnums=(1, 2))
 def _occ_diag_full(Gij, nb_sigma, nb_full):
-    """``(nk, nb_sigma)`` weights or ``(nk, nb_sigma, nb_sigma)`` diagonal matrix
-    -> ``(nk, nb_full)`` weight vector zero-padded beyond ``nb_sigma``."""
+    """``(nk, nb)`` weights or ``(nk, nb, nb)`` diagonal matrix
+    -> ``(nk, nb_full)`` weight vector zero-padded beyond ``nb``."""
     if nb_sigma > nb_full:
         raise ValueError(
             f"_occ_diag_full: nb_sigma={nb_sigma} exceeds nb_full={nb_full}")
     diag = Gij if Gij.ndim == 2 else jnp.diagonal(Gij, axis1=1, axis2=2)
-    return jnp.pad(diag, ((0, 0), (0, nb_full - nb_sigma)))
+    if diag.shape[1] > nb_full:
+        raise ValueError(
+            f"_occ_diag_full: diagonal band count {diag.shape[1]} "
+            f"exceeds nb_full={nb_full}")
+    return jnp.pad(diag, ((0, 0), (0, nb_full - diag.shape[1])))
+
+
+def _occ_diag_host_pad(Gij, nb_sigma: int, nb_full: int) -> np.ndarray:
+    """Host diagonal extraction + zero-padding to ``nb_full`` (refusing oversized ``Gij``)."""
+    if nb_sigma > nb_full:
+        raise ValueError(
+            f"_occ_diag_full: nb_sigma={nb_sigma} exceeds nb_full={nb_full}")
+    g_np = np.asarray(jax.device_get(Gij) if isinstance(Gij, jax.Array) else Gij)
+    diag = g_np if g_np.ndim == 2 else np.diagonal(g_np, axis1=1, axis2=2)
+    if diag.shape[1] > nb_full:
+        raise ValueError(
+            f"_occupied_weights_host: diagonal band count {diag.shape[1]} "
+            f"exceeds nb_full={nb_full}")
+    # Weights of the Sigma window, or of every stored band (gw.band_tail_electrons).
+    return np.pad(diag, ((0, 0), (0, nb_full - diag.shape[1])))
 
 
 def _face_kwargs(wfns) -> dict:
@@ -1248,14 +1267,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             return op.with_load(mesh_xy), sigma_kconv_tables(mesh_xy, k_unfold_plan)
 
         def _occupied_weights_host(wfns, Gij):
-            nb_sig = int(wfns.slices.nb_sigma)
-            if nb_sig > nb_full:
-                raise ValueError(
-                    f"_occ_diag_full: nb_sigma={nb_sig} exceeds nb_full={nb_full}")
-            g_np = np.asarray(jax.device_get(Gij) if isinstance(Gij, jax.Array) else Gij)
-            diag = g_np if g_np.ndim == 2 else np.diagonal(g_np, axis1=1, axis2=2)
-            # Weights of the Sigma window, or of every stored band (gw.band_tail_electrons).
-            pad_w = np.pad(diag, ((0, 0), (0, nb_full - diag.shape[1])))
+            pad_w = _occ_diag_host_pad(Gij, int(wfns.slices.nb_sigma), nb_full)
             return np.ascontiguousarray(k_unfold_plan.parent_rows(pad_w))
 
         def coh_weights(wfns, *, ri_bands=None):

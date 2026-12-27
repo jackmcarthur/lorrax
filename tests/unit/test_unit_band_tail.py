@@ -363,3 +363,306 @@ def test_mesh_programs_equal_one_device(cpu_mesh_2x2, monkeypatch, q, n_mu, bloc
         pulled = float(jnp.sum(table[e] * sets[0].theta) + jnp.sum(kernel[e] * sets[0].kernel)
                        + jnp.sum(constant[e] * sets[0].constant))
         assert abs(pulled - trace) < 1e-8 * abs(trace), (pulled, trace)
+
+
+def test_common_pole_samples_succeeds_with_indefinite_nonhermitian_and_zero_pivot(
+        cpu_mesh_2x2, monkeypatch):
+    """Non-commuting I + W_A dK with M[:h, :h] == 0 and indefinite Hermitian part fails unpivoted
+    block_inverse(hermitian=False) (both local sweep and recursive mesh) while Woodbury HPD
+    common_pole_samples succeeds on local_ops and face_ops."""
+    import sys
+    from distrib_la import block_inverse, block_inverse_local
+    bi_mod = sys.modules["distrib_la.block_inverse"]
+    monkeypatch.setattr(bi_mod, "_SWEEP_EXTENT", 1)
+    monkeypatch.setattr(bi_mod, "_GATHER_EXTENT", 2)
+
+    ops = local_ops()
+    w_a = np.array([[2.0, -3.0], [-3.0, 5.0]]) / 10.0
+    d_pos = np.array([[0.8, 0.2], [0.2, 0.06]]) * 10.0
+    m = np.eye(2) - w_a @ d_pos
+    assert abs(m[0, 0]) < 1e-14                                     # vanishing leading block
+    assert np.linalg.eigvalsh(0.5 * (m + m.T))[0] < -0.1            # indefinite Hermitian part
+    assert np.linalg.eigvals(m).real.min() > 0.2                    # strictly invertible
+    # Control: unpivoted block_inverse_local(hermitian=False) fails on the zero leading block.
+    bad_loc = np.asarray(block_inverse_local(jnp.asarray(m)[None], hermitian=False))[0]
+    assert not np.isfinite(bad_loc).all() or np.linalg.norm(bad_loc @ m - np.eye(2)) > 1.0
+    weak = w_a + 0.05 * np.eye(2)
+    s_a = weak - w_a
+    samples = common_pole_samples(
+        ops, jnp.asarray(weak)[None], [jnp.asarray(-d_pos)[None]], [jnp.asarray(s_a)[None]])
+    ref_w = np.linalg.solve(m, w_a)
+    ref_t = np.eye(2) - weak + w_a - ref_w
+    np.testing.assert_allclose(np.asarray(samples[1])[0], ref_t, atol=1e-9)
+
+    # Distributed 4x4 check (block-cyclic 2x2 tiles -> recursive split sees a11 = m[0,0]*I_2 == 0).
+    w_a4, d4, weak4, s_a4 = (np.kron(np.eye(2), a) for a in (w_a, d_pos, weak, s_a))
+    m4 = np.eye(4) - w_a4 @ d4
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    bad_dist = np.asarray(block_inverse(
+        jax.device_put(jnp.asarray(m4)[None], face), mesh=cpu_mesh_2x2, hermitian=False))[0]
+    assert not np.isfinite(bad_dist).all()
+    got_dist = common_pole_samples(
+        algebra.face_ops(cpu_mesh_2x2),
+        jax.device_put(jnp.asarray(weak4)[None], face),
+        [jax.device_put(jnp.asarray(-d4)[None], face)],
+        [jax.device_put(jnp.asarray(s_a4)[None], face)],
+    )
+    np.testing.assert_allclose(np.asarray(got_dist[1])[0], np.kron(np.eye(2), ref_t), atol=1e-9)
+
+
+def test_frame_stage_nullspace_power3_cancellation_and_exact_v_when_zero_tail():
+    """24x24 dense rank-16 singular V (cond=1e9): nullspace bounded, h_sub power-3 exact,
+    and static_stage with trailing v returns V~ == V identically when K_t = 0."""
+    ops, rng, n, rank = local_ops(), np.random.default_rng(42), 24, 16
+    q_mat, _ = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))
+    u_range, u_null = q_mat[:, :rank], q_mat[:, rank:]
+    eigs = np.geomspace(1.0, 1.0e-9, rank)
+    v = (u_range * eigs) @ u_range.conj().T
+    fr = algebra.frame_stage(ops, [jnp.asarray(v)[None]])
+    h, h_inv, h_sub = (np.asarray(fr[k])[0] for k in ("h", "h_inv", "h_sub"))
+    np.testing.assert_allclose(h @ h.conj().T, v, atol=1e-8 * np.abs(v).max())
+    assert np.linalg.norm(h_inv @ u_null, 2) < 5e-3
+    # Power-3 cancellation at lambda ~ 1e-8 * max(diag(V)): h_inv V B V h_inv^H == h_sub^H B h_sub.
+    idx = int(np.argmin(np.abs(eigs - 1.0e-8 * np.max(np.diag(v).real))))
+    u_small = u_range[:, idx : idx + 1]
+    b_mat = u_small @ u_small.conj().T
+    m_all = h_inv @ v @ b_mat @ v @ h_inv.conj().T
+    m_sto = h_sub.conj().T @ b_mat @ h_sub
+    assert np.linalg.norm(m_all - m_sto, 2) < 1e-10
+    # Trailing v in static_stage gives exact V~ == V when K_t == 0 (closure == stored).
+    stored = [jnp.asarray((0.1 * np.eye(n) + 0j) * EDGE**k)[None] for k in range(4)]
+    closure = [jnp.asarray((h_sub.conj().T @ (0.1 * np.eye(n)) @ h_sub) * EDGE**k)[None]
+               for k in range(4)]
+    out = algebra.static_stage(
+        ops, [*closure, *stored, jnp.asarray(h_sub)[None], jnp.asarray(v)[None]],
+        n_sets=1, g_s=G_S, edge=EDGE, first=1.0)
+    np.testing.assert_allclose(np.asarray(out["v_screen"])[0], v, atol=1e-12)
+
+
+def test_passive_tail_kernels_high_x_and_two_line_scalar_bias():
+    """Single lines up to x = 25 stay strictly passive & monotone; 2-line scalar bias < 0.5%."""
+    ops = local_ops()
+    h = jnp.ones((1, 1, 1))
+    for x in (1.5, 3.0, 10.0, 15.0, 25.0):
+        w_tail, w_sub = 0.05, 1.0
+        closure = [jnp.full((1, 1, 1), (w_sub + w_tail * x**k) * EDGE**k) for k in range(4)]
+        stored = [jnp.full((1, 1, 1), w_sub * EDGE**k) for k in range(4)]
+        m, reg, k0, a0 = omitted_moments(ops, closure, stored, h, EDGE, factor=FACTOR,
+                                         return_static=True)
+        weak, change = tail_kernels(ops, m, reg, k0, FACTOR, static_total=a0)
+        assert float(k0[0, 0, 0]) >= -1e-12
+        assert 0.0 < float(weak[0, 0, 0]) <= 1.0 + 1e-12
+        dk1, dk2 = float(change[0][0, 0, 0]), float(change[1][0, 0, 0])
+        assert dk1 <= 1e-12 and dk2 <= dk1 + 1e-12
+
+    # 2-line scalar benchmark: A_tot - J_reg(T_0) cuts bias below 0.5% (old A_tot - A_reg > 1.5%).
+    lines, w_sub = ((1.5, 0.5), (5.0, 0.5)), 10.0
+    closure = [jnp.full((1, 1, 1), (w_sub + sum(w * x**k for x, w in lines)) * EDGE**k)
+               for k in range(4)]
+    stored = [jnp.full((1, 1, 1), w_sub * EDGE**k) for k in range(4)]
+    _, reg, k0, a0 = omitted_moments(ops, closure, stored, h, EDGE, factor=FACTOR,
+                                     return_static=True)
+    exact = FACTOR * sum(w / x for x, w in lines)
+    err_new = abs(float(k0[0, 0, 0]) - exact) / exact
+    err_old = abs(float(FACTOR * (a0[0, 0, 0] - algebra._REG_INV_SUM * reg[0, 0, 0])) - exact) / exact
+    assert err_new < 0.005, (err_new, err_old)
+    assert err_old > 0.015
+
+
+def test_algebra_cache_hygiene_group_width_empty_cols_and_column_sums(cpu_mesh_2x2, monkeypatch):
+    """_local_program shares one cache entry across varying floats; group_width honors
+    available_bytes and LORRAX_FORCE_DISTRIBUTED_LA; empty columns and column_sums work."""
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    # 1. _local_program cache hit across varying edge/first/g_s.
+    algebra._local_program.cache_clear()
+    rng = np.random.default_rng(13)
+    operands, _, _ = _stage_operands(rng, 2, 8, 4, real=True)
+    sharded = [jax.device_put(jnp.asarray(a), face) for a in operands]
+    algebra.run_stage(algebra.static_stage, cpu_mesh_2x2, sharded, whole=True,
+                      n_sets=2, g_s=2.0, edge=4.7, first=0.8)
+    info1 = algebra._local_program.cache_info()
+    algebra.run_stage(algebra.static_stage, cpu_mesh_2x2, sharded, whole=True,
+                      n_sets=2, g_s=1.0, edge=5.3, first=0.6)
+    info2 = algebra._local_program.cache_info()
+    assert info2.currsize == info1.currsize == 1 and info2.hits == info1.hits + 1
+
+    # 2. group_width with explicit available_bytes and LORRAX_FORCE_DISTRIBUTED_LA.
+    assert algebra.group_width(8, 32, cpu_mesh_2x2, available_bytes=1 << 30) >= 4
+    assert algebra.group_width(8, 2048, cpu_mesh_2x2, available_bytes=1 << 20) == 1
+    monkeypatch.setenv("LORRAX_FORCE_DISTRIBUTED_LA", "1")
+    assert algebra.group_width(8, 32, cpu_mesh_2x2, available_bytes=1 << 34) == 1
+    monkeypatch.delenv("LORRAX_FORCE_DISTRIBUTED_LA")
+
+    # 3. real_columns / real_matrices with 0 columns.
+    empty_b = jax.device_put(jnp.zeros((2, 8, 0), dtype=jnp.complex128), face)
+    empty_w = jax.device_put(jnp.zeros((2, 0), dtype=jnp.float64), NamedSharding(cpu_mesh_2x2, P()))
+    assert algebra.real_matrices(empty_b, cpu_mesh_2x2, 1e-12).all()
+    out_b, out_w = algebra.real_columns(empty_b, empty_w, cpu_mesh_2x2)
+    assert out_b.shape == (2, 8, 0) and out_b.dtype == jnp.float64 and out_w.shape == (2, 0)
+
+    # 4. column_sums on 2x2 mesh matches exact real column sums.
+    mat = rng.standard_normal((3, 8, 8)) + 1j * rng.standard_normal((3, 8, 8))
+    got = algebra.column_sums(jax.device_put(jnp.asarray(mat), face), cpu_mesh_2x2)
+    np.testing.assert_allclose(got, mat.real.sum(axis=1), atol=1e-12)
+
+
+def test_electron_sigma_symmetric_degen_host_spill_streaming_and_near_window(
+        cpu_mesh_2x2, monkeypatch):
+    """band_tail_electrons: symmetric TOL_DEGENERACY_RY averaging on both full & subtracted
+    without boundary bleed, QHostSpill streaming without materialize_device + zero leak,
+    and empty-near fallback."""
+    from types import SimpleNamespace
+    from common import collectives
+    from common.q_store import HostQStore
+    from gw import band_tail_electrons as bte, cohsex_sigma, qsgw_utils
+    from gw.v_source import is_v_source
+
+    # 1. symmetrized averages exact degeneracies (< 1e-6 Ry) and NOT accidental 5e-4 Ry gaps.
+    energy = np.array([[0.0, 5e-7, 5e-4, 1.0, 1.0 + 2e-7]])         # n_external=4; band 4 is outside
+    irr_idx = np.array([0])
+    raw = np.array([[[1.0, 3.0, 5.0, 7.0, 100.0]]])                 # (1, k=1, n=5)
+    sym_sliced = bte.symmetrized(raw[..., :4], energy[:, :4], irr_idx)
+    np.testing.assert_allclose(sym_sliced[0, 0, :2], [2.0, 2.0])    # exact multiplet averaged
+    np.testing.assert_allclose(sym_sliced[0, 0, 2], 5.0)            # 5e-4 Ry gap NOT averaged
+    np.testing.assert_allclose(sym_sliced[0, 0, 3], 7.0)            # band 4 (100.0) did NOT bleed
+
+    # 2. _stored_part streams HostQStore via VSource without calling materialize_device, and
+    # releases all stores cleanly.
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    stores = []
+    for p in range(4):
+        arr = jax.device_put(jnp.full((2, 4, 4), float(p + 1), dtype=jnp.complex128), face)
+        st = HostQStore(collectives.spill_to_q_host(arr, delete=True), mesh_xy=cpu_mesh_2x2)
+
+        def _forbid_materialize(*args, **kwargs):
+            raise AssertionError("materialize_device must not be called on spilled stores")
+        st.materialize_device = _forbid_materialize
+        stores.append(st)
+
+    seen_vsource = []
+
+    class _FakeWedge:
+        def with_values(self, val):
+            seen_vsource.append(is_v_source(val))
+            return val
+
+    levels = SimpleNamespace(
+        band_energy=np.array([[0.1, 0.1 + 4e-7, 0.5, 0.9]]),
+        energy=np.array([[0.1, 0.1 + 4e-7, 0.5, 0.9]]),
+        occupation=np.array([[1.0, 1.0, 0.0, 0.0]]),
+        top_ry=0.1,
+        n_internal=4,
+    )
+    tail = SimpleNamespace(
+        crystal=SimpleNamespace(levels=levels),
+        n_external=4,
+        wedge=_FakeWedge(),
+        receipt={},
+    )
+    # Deterministic asymmetric raw diag across the degenerate pair (0, 1) to test cancellation.
+    monkeypatch.setattr(cohsex_sigma, "compute_sigma_x",
+                        lambda wfns, inter, meta, mesh, Gij=None, receipt_label="": np.array(
+                            [[-1.0, -3.0, -2.0, -4.0]]))
+    monkeypatch.setattr(qsgw_utils, "static_sigma_diag_to_host", lambda sx, mesh: sx)
+
+    sub = bte._stored_part(tail, stores, None, None, cpu_mesh_2x2)
+    assert sub.shape == (2, 1, 4)
+    assert seen_vsource == [True, True, True, True]
+    assert all(st.is_deleted() and st.host_resident_bytes() == 0 for st in stores)
+
+    # 3. internal_electron_sigma applies the exact same symmetrized to full & subtracted
+    # and handles an empty near window cleanly (fallback to all energy).
+    monkeypatch.setattr(bte, "_closure_part",
+                        lambda t, acc, irr, mesh: bte.symmetrized(
+                            np.array([[[1.0, 3.0, 2.0, 4.0]], [[0.1, 0.3, 0.2, 0.4]]]),
+                            t.crystal.levels.energy[:, :t.n_external], irr))
+    monkeypatch.setattr(bte, "_stored_part",
+                        lambda t, low, wfns, meta, mesh: np.array(
+                            [[[1.0, 3.0, 2.0, 4.0]], [[0.1, 0.3, 0.2, 0.4]]]))
+    # Make all energies far below top_ry - reach so initial `near` mask is empty.
+    far_levels = SimpleNamespace(
+        band_energy=np.array([[-50.0, -50.0 + 4e-7, -40.0, -30.0]]),
+        energy=np.array([[-50.0, -50.0 + 4e-7, -40.0, -30.0]]),
+        occupation=np.array([[1.0, 1.0, 1.0, 1.0]]),
+        top_ry=0.0,
+        n_internal=4,
+    )
+    tail_far = SimpleNamespace(crystal=SimpleNamespace(levels=far_levels), n_external=4, receipt={})
+    res = bte.internal_electron_sigma(
+        tail_far, None, [], None, None, cpu_mesh_2x2,
+        sym=SimpleNamespace(irr_idx_k=np.array([0])), lap=lambda _msg: None)
+    # Identical asymmetric inputs cancel identically to 0.0 on the degenerate pair!
+    np.testing.assert_allclose(res.value, 0.0, atol=1e-14)
+    np.testing.assert_allclose(res.slope, 0.0, atol=1e-14)
+    assert "electron_term_mev" in tail_far.receipt
+
+
+def test_common_pole_samples_tiny_dk_with_ulp_overshoot_and_static_panel_budget(
+        cpu_mesh_2x2, monkeypatch):
+    """Critic 1 P1-2, P2-3 & Critic 2 P2-1: common_pole_samples handles ||dK||=1e-7*||K_0||
+    with -1e-16*||K_0|| rounding overshoot cleanly; _panel_budget never calls memory.room()."""
+    import sys
+    from lxkit import memory
+
+    n = 4
+    k0 = np.diag([1.0, 0.8, 0.5, 0.2])
+    weak = np.linalg.inv(np.eye(n) + k0)
+    # ||dK|| = 1e-7 * ||K_0|| on modes 0..2, plus a -1e-16 * ||K_0|| rounding overshoot on mode 3.
+    d_true = np.diag([1.0e-7, 5.0e-8, 2.0e-8, -1.0e-16])
+    w_a = 0.7 * weak
+    s_a = weak - w_a
+
+    # Local ops
+    loc_samples = common_pole_samples(
+        local_ops(), jnp.asarray(weak)[None], [jnp.asarray(-d_true)[None]], [jnp.asarray(s_a)[None]])
+    assert all(np.isfinite(np.asarray(x)).all() for x in loc_samples)
+    ref_dw = w_a @ np.diag(np.maximum(np.diag(d_true), 0.0)) @ np.linalg.inv(
+        np.eye(n) - np.diag(np.maximum(np.diag(d_true), 0.0)) @ w_a) @ w_a
+    ref_t = np.eye(n) - weak - ref_dw
+    np.testing.assert_allclose(np.asarray(loc_samples[1])[0], ref_t, atol=1.0e-12)
+
+    # Distributed face_ops on 2x2 mesh
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    dist_samples = common_pole_samples(
+        algebra.face_ops(cpu_mesh_2x2),
+        jax.device_put(jnp.asarray(weak)[None], face),
+        [jax.device_put(jnp.asarray(-d_true)[None], face)],
+        [jax.device_put(jnp.asarray(s_a)[None], face)],
+    )
+    assert all(np.isfinite(np.asarray(x)).all() for x in dist_samples)
+    np.testing.assert_allclose(np.asarray(dist_samples[1])[0], ref_t, atol=1.0e-12)
+
+    # Critic 2 P2-1: block_inverse._panel_budget uses static memory.run()['budget'], never room().
+    import distrib_la  # noqa: F401
+    _ = distrib_la.block_inverse
+    bi_mod = sys.modules["distrib_la.block_inverse"]
+
+    def _forbid_room(*args, **kwargs):
+        raise AssertionError("memory.room() must not be called by block_inverse._panel_budget")
+
+    monkeypatch.setattr(memory, "room", _forbid_room)
+    monkeypatch.setattr(memory, "run", lambda: {"budget": 4 << 30})
+    cap = bi_mod._panel_budget(jnp.zeros((1, 4, 4)), cpu_mesh_2x2)
+    assert cap == 256 << 20
+
+
+def test_occ_diag_full_handles_wider_gij_and_refuses_oversized():
+    """Critic 1 P1-4: _occ_diag_full pads by nb_full - diag.shape[1] when diag.shape[1] > nb_sigma."""
+    from gw.cohsex_sigma import _occ_diag_full
+
+    nk, nb_sigma, n_internal, nb_full = 2, 4, 7, 10
+    occ_2d = jnp.ones((nk, n_internal), dtype=jnp.float64)
+    got_2d = np.asarray(_occ_diag_full(occ_2d, nb_sigma, nb_full))
+    assert got_2d.shape == (nk, nb_full)
+    np.testing.assert_array_equal(got_2d[:, :n_internal], 1.0)
+    np.testing.assert_array_equal(got_2d[:, n_internal:], 0.0)
+
+    occ_3d = jnp.broadcast_to(jnp.eye(n_internal, dtype=jnp.float64), (nk, n_internal, n_internal))
+    got_3d = np.asarray(_occ_diag_full(occ_3d, nb_sigma, nb_full))
+    assert got_3d.shape == (nk, nb_full)
+    np.testing.assert_array_equal(got_3d[:, :n_internal], 1.0)
+    np.testing.assert_array_equal(got_3d[:, n_internal:], 0.0)
+
+    too_wide = jnp.ones((nk, nb_full + 1), dtype=jnp.float64)
+    with pytest.raises(ValueError, match="exceeds nb_full"):
+        _occ_diag_full(too_wide, nb_sigma, nb_full)

@@ -81,10 +81,11 @@ layout='face', enable_active_range=False) -> GemmPlan``
     these run the same elementwise program with face output shardings, so
     values are bitwise equal. Traced or unsharded operands take the plain
     function.
-``block_inverse(a, *, mesh, hermitian=True)``, ``block_inverse_local(a, *, hermitian=True)``
-    Inverse of positive definite stacks by block recursion: products only, no
-    pivoting, no triangular solves.  The fast route for definite systems on
-    several nodes; not positive definite comes back as NaN.
+``block_inverse(a, *, mesh, hermitian=True)``, ``block_inverse_local(a, *, hermitian=True)``, ``block_cholesky(a, *, mesh)``
+    Inverse and ``(L, L^-1)`` Cholesky pair of positive definite stacks by
+    block recursion: products only, no pivoting, no triangular solves.  The
+    fast route for definite systems on several nodes; not positive definite
+    comes back as NaN.
 ``resolve_backend(op, requested, mesh, *, n=None) -> str``
     The raising probe.  ``n`` is decoupled from the operands on purpose:
     a caller that will pad can ask before it has built anything.

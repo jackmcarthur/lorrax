@@ -556,7 +556,7 @@ def batch_gram(
     )
     return kernel(*args)
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=256)
 def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, partner=False,
                         transa="N", transb="N", compiler_options=None, accumulate=False,
                         alpha=(1.0, 0.0), beta=(1.0, 0.0), donate=None, fp64=True,
