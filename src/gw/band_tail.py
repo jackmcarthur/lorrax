@@ -48,6 +48,8 @@ _FACE = P(None, "x", "y")
 _BY_MU = P(None, ("x", "y"), None)
 #: Occupations below this do not define the edge (smearing tails).
 _EDGE_OCCUPATION = 1.0e-3
+#: Largest mean ``<H - eps>`` per occupied electron the rebuilt Hamiltonian may show.
+_HAMILTONIAN_TOL_RY = 5.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
 #: The projectors are switched off smoothly between this fraction of the density cutoff
@@ -298,10 +300,10 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
     receipt.update(sphere_points=int(sphere.index.shape[1]), sphere_rank=int(sphere.basis.shape[2]),
                    sphere_radius_bohr=float(max(radii)), hamiltonian_residual_ry=residual,
                    nonlocal_energy_ry=nonlocal_ / max(electrons, 1.0e-12))
-    if abs(residual) > 5.0e-3:
+    if abs(residual) > _HAMILTONIAN_TOL_RY:
         raise ValueError(
             f"GATE w_band_tail_hamiltonian: got: mean <H - eps> = {residual:.2e} Ry per occupied "
-            "band; want: below 5e-3; why: the rebuilt DFT Hamiltonian is not the one of the WFN "
+            f"band; want: below {_HAMILTONIAN_TOL_RY:g}; why: the rebuilt DFT Hamiltonian is not the one of the WFN "
             "(functional, pseudopotential, +U or hybrid exchange); fix: w_band_tail = false.")
     return _Crystal(grid, cart, theta, sphere)
 
