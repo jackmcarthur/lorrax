@@ -39,7 +39,8 @@ from jax import lax
 
 from common.log import get_logger
 from common.units import RYD_TO_EV
-from solvers.moment_tail import DenseOps
+from solvers.moment_tail import (
+    DenseOps, confine_zeroth, consistent_third, dynamic_sum, shifted_sum)
 
 from . import band_tail_algebra as algebra
 from .rpa_algebra import N_POWERS, Response, Tail, add, half, screened
@@ -137,14 +138,37 @@ def make_line(rule, *, reach: float, lowest: float, x_max: float, edge: float,
 # Algebra of one q
 # ---------------------------------------------------------------------------
 
+#: Part of the average occupied state in the trial of the external ones, the first that works.
+_ADMIXTURES = (0.02, 0.1, 0.5, 5.0)
+
+
+def external_trial(ops: DenseOps, everything, removed, base, unit: float, highest: float) -> list:
+    """Moments of the omitted bands next to a few states, fit to be inverted at any frequency.
+
+    ``everything`` minus ``removed`` is a small difference for single states, and noise may leave no
+    positive measure.  ``base``, the same moments of the average occupied state over powers of
+    ``unit``, has the right distribution of energies and is safe: a small part of it is added.
+    """
+    bare = [ops.herm(ops.lin((unit**-k, a), (-(unit**-k), b)))
+            for k, (a, b) in enumerate(zip(everything, removed))]
+
+    def mixed(part):
+        m = [ops.lin((1.0, a), (part, b)) for a, b in zip(bare, base)]
+        m[3] = consistent_third(ops, m)
+        m[0] = confine_zeroth(ops, m)
+        static = shifted_sum(ops, m)
+        return (*m, static, dynamic_sum(ops, m, static, highest / unit))
+    return list(ops.first_sound(mixed, _ADMIXTURES)[:4])
+
+
 def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tuple, n_tau: int,
-                  tail: bool, line: tuple, unit: float, exchange: float) -> dict:
+                  tail: bool, line: tuple, unit: float, exchange: float, share: float) -> dict:
     """``operands``: what :class:`gw.rpa_algebra.Response` takes; the stored sums ``L_l`` between
     interpolation points and fields, one per time; if ``tail`` the closure moments of the two
     sets of external states (positive and negative weights) and their stored parts, 4 each; ``h``.
 
-    ``value``: its elements sum to ``J_c``; ``exchange``: those of ``J_x``, ``exchange`` times the
-    last stored sum.  The families of chi0, those of the external states (``ext_``) and, as
+    ``share`` is the number of external states over that of the occupied ones.  ``value``: its
+    elements sum to ``J_c``; ``exchange``: those of ``J_x``, ``exchange`` times the last stored sum.  The families of chi0, those of the external states (``ext_``) and, as
     ``line``, ``h S_l^+`` per time.
     """
     n_line, c, even_l, odd_l = line
@@ -169,10 +193,9 @@ def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tup
                    for k in range(4)]
         everything = [ops.lin((1.0, outer[k]), (1.0, outer[4 + k])) for k in range(4)]
         signed = [ops.lin((1.0, a), (-1.0, b)) for a, b in zip(*moments)]
-        trial, _, _ = algebra.omitted_moments(ops, everything, removed, None, unit,
-                                              invertible=True)
-        outside = Tail(ops, trial, unit)
-        del moments, removed, everything, trial
+        base = [ops.lin((share * (edge / unit) ** k, m)) for k, m in enumerate(response.tail.trial)]
+        outside = Tail(ops, external_trial(ops, everything, removed, base, unit, rule[-1][0]), unit)
+        del moments, removed, everything, base
     del outer
     n_c = n_line + N_POWERS
     first, second, times, pull = [None] * n_c, [None] * n_c, [None] * n_line, [None] * 4
@@ -397,8 +420,9 @@ def density_energy(preparation: Preparation, density, *, energy=None) -> Density
         closed = moments_of_sets(prep, out.atoms, sets)
         inside = _stored_powers(prep, states, ext, weights, to_bands)
         lap("external closure")
-    value, exchange, static = 0.0, 0.0, dict(line=line.key, unit=unit, exchange=-1.0,
-                                             **prep.response_options())
+    value, exchange, static = 0.0, 0.0, dict(
+        line=line.key, unit=unit, exchange=-1.0, share=float(np.abs(ext.weight).sum()) / prep.n_occ,
+        **prep.response_options())
     for rows in prep.groups():
         operands = prep.operands(rows) + prep.rows(sums, n_line + 1, rows)
         if prep.tail:

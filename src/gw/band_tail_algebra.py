@@ -164,8 +164,7 @@ def frame_stage(ops: DenseOps, operands) -> dict:
     return dict(h=h, h_inv=ops.mm(ops.mm(l_inv, h), l_inv))
 
 
-def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=None,
-                    invertible: bool = False) -> tuple:
+def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=None) -> tuple:
     """Moments of the omitted bands, energies over ``unit``, ready to be inverted.
 
     ``closure[kappa]`` counts all bands, between orthonormal fields; ``stored[kappa]`` the
@@ -179,8 +178,6 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
     Returns the moments, that ``regular`` weight and the static response without its known
     contribution.  ``factor`` turns ``int dmu / x`` into the response; without it the moments only
     serve as a trial, which the regular part changes to second order, and none is returned.
-    ``invertible``: a trial must also give a finite static sum, which noise may prevent for the
-    few states of a density matrix.
     """
     bare, removed = [], None
     for kappa in range(4):
@@ -198,7 +195,7 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
         m[3] = consistent_third(ops, m)
         m[0] = confine_zeroth(ops, m)
         if factor is None:
-            return (*m, regular, shifted_sum(ops, m)) if invertible else (*m, regular)
+            return (*m, regular)
         response = ops.lin((factor, shifted_sum(ops, m)),
                            (-factor * sum(c / x for x, c in _REGULAR), regular))
         # Not a number unless the response is above the bound.

@@ -161,8 +161,10 @@ def test_the_gradient_of_the_rpa_energy(tail, exact_moments):
 
 
 def test_the_gradient_of_a_density_against_sigma(exact_moments, monkeypatch):
-    from gw import band_tail_algebra
+    from gw import sigma_density
     from gw.sigma_density import density_stage, make_line
+    monkeypatch.setattr(sigma_density, "consistent_third", lambda ops, m: m[3])
+    monkeypatch.setattr(sigma_density, "confine_zeroth", lambda ops, m: m[0])
     with jax.enable_x64(True):
         rule = make_rule(GAP, TOP, n_nu=12)
         line = make_line(rule, reach=0.0, lowest=GAP, x_max=TOP, edge=EDGE)
@@ -173,7 +175,7 @@ def test_the_gradient_of_a_density_against_sigma(exact_moments, monkeypatch):
         operands = [*closure, *stored, *exponentials, *sums, sums[0],
                     *electron[0], *hole[0], *electron[1], *hole[1]]
         static = dict(g_s=2.0, edge=EDGE, rule=rule.key, n_tau=len(rule.tau), tail=True,
-                      line=line.key, unit=unit, exchange=-1.0)
+                      line=line.key, unit=unit, exchange=-1.0, share=0.3)
 
         def run(a):
             return density_stage(local_ops(), [*map(jax.numpy.asarray, a), np.eye(n)[None] + 0j],
@@ -192,9 +194,9 @@ def test_the_gradient_of_a_density_against_sigma(exact_moments, monkeypatch):
                  + _pairing(res["main"][:len(rule.tau)], d[at[2]:at[3]])
                  + _pairing(res["line"], d[at[3]:at[4]]))
         assert found == pytest.approx(_slope(value, operands, d), rel=2e-3)
-        # The external moments.  With states of one sign and next to no regular part the trial
+        # The external moments.  With states of one sign and next to nothing added the trial
         # is their own, and the value stationary in it.
-        monkeypatch.setattr(band_tail_algebra, "_REGULAR_CHOICES", ((1.0, 1.0e-7, 0.0),))
+        monkeypatch.setattr(sigma_density, "_ADMIXTURES", (1.0e-8,))
         for k in (*range(at[5] + 4, at[6]), *range(at[6] + 4, at[7])):
             operands[k] = 0.0 * operands[k]
         res, d = run(operands), _directions(operands)
