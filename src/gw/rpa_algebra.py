@@ -92,7 +92,7 @@ def make_rule(lowest: float, highest: float, *, n_nu: int, tol: float = 1.0e-3) 
     The times are the minimax times of ``1/x``, their number the first that meets ``tol``; the
     weights are fitted for every frequency.
     """
-    from minimax.levelled import noncrossing_levelled
+    from minimax import noncrossing_levelled
     nu, weight, frequency_error = frequency_rule(n_nu, float(lowest))
     ratio = max(float(highest) / float(lowest), 1.5)
     x = lowest * ratio ** (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, 600)))

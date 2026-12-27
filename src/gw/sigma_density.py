@@ -99,7 +99,7 @@ def make_line(rule, *, reach: float, lowest: float, x_max: float, edge: float,
               tol: float = 1.0e-3) -> Line:
     """``reach``: how far (Ry) external states lie inside the bands; ``lowest``: the lowest excitation
     of the screening; ``x_max``: largest ``X`` of a stored band; ``edge``: smallest of an omitted one."""
-    from minimax.levelled import noncrossing_levelled
+    from minimax import noncrossing_levelled
     if reach * RYD_TO_EV > _DEEPEST_EV:
         raise ValueError(
             f"GATE sigma_density_reach: got: external states {reach * RYD_TO_EV:.1f} eV inside the "
