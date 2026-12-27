@@ -1139,6 +1139,30 @@ class AtomStates:
     n_r: int
 
 
+@lru_cache(maxsize=2)
+def _sphere_tier_metrics_program():
+    """Fused cross-rank-identical tier convergence metrics (avoids rank-divergent eager compiles)."""
+    def _run(live_mask, weight, basis, kernel, lo, kerr, tol):
+        w_fin = jnp.all(jnp.where(live_mask[:, None], jnp.isfinite(weight), True))
+        b_fin = jnp.all(jnp.where(live_mask[:, None, None], jnp.isfinite(basis), True))
+        k_fin = jnp.all(jnp.where(live_mask[:, None, None, None, None], jnp.isfinite(kernel), True))
+        lo_fin = jnp.all(jnp.where(live_mask, jnp.isfinite(lo), True))
+        ke_fin = jnp.all(jnp.where(live_mask, jnp.isfinite(kerr), True))
+        finite_all = w_fin & b_fin & k_fin & lo_fin & ke_fin
+        need_per = jnp.sum(weight > (tol ** 2) * weight[:, :1], axis=1)
+        need_loc = jnp.max(jnp.where(live_mask, need_per, 1))
+        lo_loc = jnp.max(jnp.where(live_mask, lo, 0.0))
+        ke_loc = jnp.max(jnp.where(live_mask, kerr, 0.0))
+        return jnp.stack([
+            finite_all.astype(jnp.float64),
+            need_loc.astype(jnp.float64),
+            lo_loc.astype(jnp.float64),
+            ke_loc.astype(jnp.float64),
+        ])
+
+    return jax.jit(_run)
+
+
 def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, weights,
                    n_s: int, unit: float = 1.0, tol: float = 1.0e-6, reduce=None, gather=None,
                    gather_device=None, band_of=None):
@@ -1341,25 +1365,13 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     converged, need, left_out, k_err = False, 1, 0.0, 0.0
     basis_dev = kernel_dev = weight_dev = fold_dev = g_all_dev = None
     live_mask_dev = jnp.asarray(live_own)
+    tol_dev = jnp.asarray(float(tol), dtype=jnp.float64)
+    metrics_fn = _sphere_tier_metrics_program()
     for sizes in _SIZES:
         basis_dev, kernel_dev, weight_dev, fold_dev, g_all_dev, kerr_dev, lo_dev = _run_tier(sizes)
-        # Single scalar host sync per tier for finiteness + convergence metrics.
-        w_fin = jnp.all(jnp.where(live_mask_dev[:, None], jnp.isfinite(weight_dev), True))
-        b_fin = jnp.all(jnp.where(live_mask_dev[:, None, None], jnp.isfinite(basis_dev), True))
-        k_fin = jnp.all(jnp.where(live_mask_dev[:, None, None, None, None], jnp.isfinite(kernel_dev), True))
-        lo_fin = jnp.all(jnp.where(live_mask_dev, jnp.isfinite(lo_dev), True))
-        ke_fin = jnp.all(jnp.where(live_mask_dev, jnp.isfinite(kerr_dev), True))
-        finite_all = w_fin & b_fin & k_fin & lo_fin & ke_fin
-        need_per = jnp.sum(weight_dev > (tol ** 2) * weight_dev[:, :1], axis=1)
-        need_loc = jnp.max(jnp.where(live_mask_dev, need_per, 1)) if bool(live_own.any()) else jnp.asarray(1)
-        lo_loc = jnp.max(jnp.where(live_mask_dev, lo_dev, 0.0)) if bool(live_own.any()) else jnp.asarray(0.0)
-        ke_loc = jnp.max(jnp.where(live_mask_dev, kerr_dev, 0.0)) if bool(live_own.any()) else jnp.asarray(0.0)
-        metrics_np = np.asarray(jnp.stack([
-            finite_all.astype(jnp.float64),
-            need_loc.astype(jnp.float64),
-            lo_loc.astype(jnp.float64),
-            ke_loc.astype(jnp.float64),
-        ]))
+        # Single fused JIT + scalar sync per tier, identical across all ranks (even when live_own is all False).
+        metrics_np = np.asarray(metrics_fn(
+            live_mask_dev, weight_dev, basis_dev, kernel_dev, lo_dev, kerr_dev, tol_dev))
         finite_local = bool(metrics_np[0] > 0.5)
         if reduce(not finite_local, "or"):
             raise ValueError(

@@ -547,9 +547,9 @@ class Potentials:
                           cap_bytes=static_cap_bytes(_FFT_TILE))
 
     def pull_block_size(self, paired: bool) -> int:
-        """Complex fields per transform in :meth:`pull` (26 complex grids vs 68 in closure)."""
+        """Complex fields per transform in :meth:`pull` (26 batched grids + cuFFT workspace vs 68)."""
         from runtime.tiles import static_cap_bytes, tile_units
-        size = 16.0 * 27.0 * int(np.prod(self.crystal.grid))
+        size = 16.0 * 48.0 * int(np.prod(self.crystal.grid))
         return tile_units(size, -(-self._n_local // (2 if paired else 1)), balanced=True,
                           cap_bytes=static_cap_bytes(_FFT_TILE))
 
