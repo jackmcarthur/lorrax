@@ -528,7 +528,7 @@ def _moment_program(mesh_xy, grid, plan, block: int, per: int, n_sets: int, with
     """
     n_k = n_sets * btm.N_MOMENTS
 
-    def local(zeta, v, g, mask, q, tables, spheres, cart, smooth):
+    def local(zeta, v, g, mask, q, tables, constants, spheres, cart, smooth):
         z = zeta[0]
         n, n_g = z.shape
         kw = dict(grid=grid, plan=plan, mask=mask)
@@ -538,8 +538,8 @@ def _moment_program(mesh_xy, grid, plan, block: int, per: int, n_sets: int, with
         def rights(x):
             out = []
             for s in range(n_sets):
-                r = btm.closure_rows(x * v, g, q, theta=tables[s], cart=cart,
-                                     sphere=spheres[s] if with_sphere else None, **kw)[1]
+                r = btm.closure_rows(x * v, g, q, theta=tables[s], constant=constants[s],
+                                     cart=cart, sphere=spheres[s] if with_sphere else None, **kw)[1]
                 out.append(r.at[..., :n_g].add(smooth[:, None, :] * (x * v)) if s == 1 else r)
             return jnp.concatenate(out)                                  # (set kappa, block, x)
 
@@ -557,7 +557,7 @@ def _moment_program(mesh_xy, grid, plan, block: int, per: int, n_sets: int, with
         return m.reshape(n_sets, btm.N_MOMENTS, 1, n, -1)
     rep = P()
     return jax.jit(jax.shard_map(
-        local, mesh=mesh_xy, in_specs=(_BY_MU, rep, rep, rep, rep, rep, rep, rep, rep),
+        local, mesh=mesh_xy, in_specs=(_BY_MU, rep, rep, rep, rep, rep, rep, rep, rep, rep),
         out_specs=P(None, None, None, _AXES, None), check_vma=False))
 
 
@@ -586,7 +586,7 @@ def _pull_program(mesh_xy, grid, plan, block: int, per: int, with_sphere: bool):
                                else jnp.zeros_like(y[0]) for m in range(btm.N_MOMENTS)])
             out = btm.closure_pull(jnp.stack([y, slope]), x * v, g, q, cart=cart,
                                    sphere=sphere, **kw)
-            return jax.tree.map(jnp.add, carry, tuple(t for t in out if t is not None)), None
+            return jax.tree.map(jnp.add, carry, out[:len(carry)]), None
 
         def one(carry, args):
             xs, s_b = args
@@ -597,7 +597,8 @@ def _pull_program(mesh_xy, grid, plan, block: int, per: int, with_sphere: bool):
                 y.append(ordered_psum_scatter(part, _AXES, scatter_dimension=0, tiled=True))
             y = jnp.moveaxis(jnp.stack(y).reshape(btm.N_MOMENTS, per, block, -1), 1, 0)
             return jax.lax.scan(fft_block, carry, (xs, y))[0], None
-        zero = (jnp.zeros((2, btm.N_LEFT, btm.N_ORB, int(np.prod(grid)))),)
+        n_r = int(np.prod(grid))
+        zero = (jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)), jnp.zeros((2, 3, n_r)))
         if with_sphere:
             r = sphere[2].shape[2]
             zero += (jnp.zeros((2, 3, sphere[0].shape[0], r, r)),)
@@ -701,10 +702,16 @@ class _Fields:
         program = _moment_program(self.mesh, c.grid, self.plan, self.block, self.per,
                                   len(c.tables), bool(spheres))
         cart, parts = self._put(c.cart), []
+        # What a constant potential would give, set by set, on this rank's device.
+        constants = tuple(self._put_large(np.asarray(btm.constant_field_rows(
+            t, None if not c.spheres else tuple(jnp.asarray(x) for x in (
+                c.spheres[k].index, c.spheres[k].position, c.spheres[k].basis,
+                c.spheres[k].kernel)), c.grid, c.cart))) for k, t in enumerate(c.tables))
         tables = tuple(self._put_large(np.asarray(t)) for t in c.tables)
         c.tables.clear()                                    # not needed again
         for iq in range(self.n_q):
-            rows = program(self._normalized(iq, root_inv), *self._row(iq), tables, spheres, cart,
+            rows = program(self._normalized(iq, root_inv), *self._row(iq), tables, constants,
+                           spheres, cart,
                            self._put(smooth[:, iq]))
             parts.append(_rows_to_faces(self.mesh)(rows))
             del rows
@@ -713,7 +720,10 @@ class _Fields:
                 for s in range(n_sets)]
 
     def pull(self, s_kappa, weights, root_inv):
-        """Tables of ``sum_q weights[q] sum_kappa Tr[S_kappa M_kappa]`` and of its slope."""
+        """Tables of ``sum_q weights[q] sum_kappa Tr[S_kappa M_kappa]`` and of its slope.
+
+        ``(table, kernel)`` for :func:`btm.state_values` and :func:`btm.atom_state_values`.
+        """
         c = self.crystal
         sphere = self._sphere(c.spheres[0]) if c.spheres else ()
         program = _pull_program(self.mesh, c.grid, self.plan, self.block, self.per, bool(sphere))
@@ -723,7 +733,12 @@ class _Fields:
             part = program(self._normalized(iq, root_inv), s, *self._row(iq), sphere, cart)
             total = part if total is None else jax.tree.map(jnp.add, total, part)
             jax.block_until_ready(total)
-        return [np.asarray(x) for x in total]               # replicated -> this rank's host copy
+        # Replicated arrays: from here on each rank works with its own copy.
+        table, constant, *kernel = [jnp.asarray(np.asarray(x)) for x in total]
+        local = None if not c.spheres else tuple(jnp.asarray(x) for x in (
+            c.spheres[0].index, c.spheres[0].position, c.spheres[0].basis))
+        return btm.fold_constant(table, constant, kernel[0] if kernel else None, sphere=local,
+                                 grid=c.grid, cart=c.cart)
 
 
 @lru_cache(maxsize=4)

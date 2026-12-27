@@ -5,6 +5,8 @@ crystal has no inversion centre, two atoms with s and p projectors, complex Bloc
 states at +k and -k (time reversal is what makes the tables real) and fractional
 occupations.
 """
+import copy
+import functools
 import itertools
 
 import numpy as np
@@ -90,19 +92,18 @@ class Toy:
         return out
 
     def _solve(self, k):
-        t = (_cart(k)**2).sum(0)
-        sel = np.argwhere(t < 9.0)
-        g = FREQ[sel].astype(int)
-        vg = _fft(self.v)
-        d = (g[:, None] - g[None]) % N
-        h = np.kron(vg[d[..., 0], d[..., 1], d[..., 2]] + np.diag(t[tuple(sel.T)]), np.eye(self.ns))
-        for a in range(2):
-            b = _beta_g(k, a)[:, sel[:, 0], sel[:, 1], sel[:, 2]]
-            h += np.einsum("bg,stbc,ch->gsht", b, self.e[a], b.conj()).reshape(h.shape)
-        w, u = np.linalg.eigh(h)
-        n = len(self.f)
-        c = u[:, :n].T.reshape(n, len(g), self.ns).transpose(0, 2, 1)
-        return k, g, c, self.f, w[:n]
+        """Lowest eigenstates of the Hamiltonian on the full FFT grid.
+
+        A plane-wave sphere would not do: the sum rule for a constant potential needs
+        ``(H - eps) psi = 0`` at every grid point."""
+        from scipy.sparse.linalg import LinearOperator, eigsh
+        shape, n = (self.ns, N, N, N), len(self.f)
+        h = LinearOperator((self.ns * N**3,) * 2, dtype=complex, matvec=lambda x: _fft(
+            self.apply(_ifft(x.reshape(shape)), k, 0.0)).ravel())
+        v0 = (np.random.default_rng(1).standard_normal(shape) / (1 + (_cart(k)**2).sum(0))**2).ravel()
+        w, u = eigsh(h, k=n + 1, which="SA", tol=1e-13, v0=v0 + 0j, ncv=60)
+        c = u[:, np.argsort(w)[:n]].T.reshape(n, self.ns, N**3)
+        return k, G_BOX.reshape(3, -1).T.astype(int), c, self.f, np.sort(w)[:n]
 
     def periodic(self, g, c):
         box = np.zeros((*c.shape[:-1], N, N, N), complex)
@@ -120,6 +121,9 @@ class Toy:
                 for m, (p, r) in enumerate(((0, 0), (0, 1), (1, 1), (1, 2))):
                     out[m] += f[i] * np.einsum("msxyz,nsxyz->mn", x[p].conj(), x[r]) / N**3
         return out / len(self.states)
+
+
+_toy = functools.lru_cache(maxsize=None)(Toy)
 
 
 def _fields(rng, q, n=5):
@@ -169,15 +173,17 @@ def _arrays(kern):
         jnp.asarray(x) for x in (kern.index, kern.position, kern.basis, kern.kernel))
 
 
-def _closure(toy, g, coef, q, *, f=None, nonlocal_part=True):
+def _closure(toy, g, coef, q, *, f=None, nonlocal_part=True, radius=3.3, sum_rule=True):
     f = np.broadcast_to(toy.f if f is None else f, (len(toy.kpts), len(toy.f)))
     states = [(*st[:3], f[k], st[4]) for k, st in enumerate(toy.states)]
     theta = btm.orbital_tables(states, jnp.asarray(toy.v), cart=CART, n_k=len(states))
     # A second set rides along: the basis must serve both.
     sets = np.stack([f, np.ones_like(f)]) / len(states)
-    kern = _spheres(toy, sets)[0][0] if nonlocal_part else None
+    kern = _spheres(toy, sets, radius)[0][0] if nonlocal_part else None
     coef, g, kw = _padded(g, coef)
+    constant = btm.constant_field_rows(theta, _arrays(kern), (N,) * 3, CART)
     left, right = btm.closure_rows(coef, g, jnp.asarray(q), theta=theta, sphere=_arrays(kern),
+                                   constant=constant if sum_rule else 0.0 * constant,
                                    cart=jnp.asarray(CART), **kw)
     return np.asarray(jnp.einsum("mx,knx->kmn", jnp.conj(left), right))
 
@@ -185,7 +191,7 @@ def _closure(toy, g, coef, q, *, f=None, nonlocal_part=True):
 @pytest.mark.parametrize("ns", [1, 2])
 @pytest.mark.parametrize("q", [(0.31, -0.12, 0.22), (0.0, 0.0, 0.0)])
 def test_closure_moments_match_brute_force(ns, q):
-    toy, q = Toy(ns), np.asarray(q)
+    toy, q = _toy(ns), np.asarray(q)
     g, coef, fields = _fields(np.random.default_rng(7), q)
     ref = toy.brute(fields, q)
     got = _closure(toy, g, coef, q)
@@ -193,15 +199,38 @@ def test_closure_moments_match_brute_force(ns, q):
     assert err[0] < 1e-12
     assert max(err[1:]) < 2e-4, err                               # sphere of 3.3 bohr
     # Control: without the nonlocal kernels the moments must be visibly wrong.
-    bare = _closure(toy, g, coef, q, nonlocal_part=False)
+    bare = _closure(toy, g, coef, q, nonlocal_part=False, sum_rule=False)
     off = [np.linalg.norm(bare[m] - ref[m]) / np.linalg.norm(ref[m]) for m in range(1, 4)]
     assert min(off) > 50 * max(err[1:]), (off, err)
+
+
+def test_a_constant_potential_does_nothing():
+    """``M_1 .. M_3`` of a nearly constant field are tiny, and stay so with cut spheres.
+
+    At small q such a field has amplitude 1/q; without the sum rule the error of a sphere
+    that is too small would exceed the moments themselves."""
+    toy, q = _toy(1), np.array([0.02, 0.01, -0.015])
+    rng = np.random.default_rng(3)
+    g, coef, _ = _fields(rng, q)
+    coef = 0.02 * coef
+    coef[0], coef[0, np.flatnonzero((g == 0).all(axis=1))] = 0.0, 1.0           # e^{iqr}
+    box = np.zeros((len(coef), N, N, N), complex)
+    box[:, g[:, 0] % N, g[:, 1] % N, g[:, 2] % N] = coef
+    ref = toy.brute(_ifft(box), q)
+    small = _closure(toy, g, coef, q, radius=2.2)
+    without = _closure(toy, g, coef, q, radius=2.2, sum_rule=False)
+    for m in (2, 3):
+        good, bad = (abs(x[m, 0, 0] - ref[m, 0, 0]) / abs(ref[m, 0, 0]) for x in (small, without))
+        assert good < 0.1 * bad, (m, good, bad)
+        row = [np.linalg.norm(x[m, 0] - ref[m, 0]) / np.linalg.norm(ref[m, 0]) for x in (small, without)]
+        assert row[0] < 0.2 * row[1], (m, row)
+    np.testing.assert_allclose(small[0], ref[0], atol=1e-10)
 
 
 @pytest.mark.parametrize("ns", [1, 2])
 def test_single_states_from_the_transposed_closure(ns):
     """``sum_kappa Tr[S_kappa M_kappa]`` of every orbital by itself, from tables without mu."""
-    toy, q = Toy(ns), np.array([0.31, -0.12, 0.22])
+    toy, q = _toy(ns), np.array([0.31, -0.12, 0.22])
     rng = np.random.default_rng(11)
     g, coef, fields = _fields(rng, q)
     m = len(fields)
@@ -210,9 +239,8 @@ def test_single_states_from_the_transposed_closure(ns):
     s *= np.array([1.0, 0.3, 0.05, 0.01])[None, :, None, None]
     n, ref = len(toy.f), np.zeros((2, len(toy.f)))
     for i in range(n):
-        alone = Toy(ns)
-        for k, st in enumerate(alone.states):
-            alone.states[k] = (*st[:3], (np.arange(n) == i) * 1.0, st[4])
+        alone = copy.copy(toy)
+        alone.states = [(*st[:3], (np.arange(n) == i) * 1.0, st[4]) for st in toy.states]
         ref[:, i] = np.einsum("ekvm,kmv->e", s, alone.brute(fields, q)).real
     sets = np.stack([np.broadcast_to(toy.f, (2, n)), np.ones((2, n))]) / 2
     (kern, _), states, left_out = _spheres(toy, sets)
@@ -221,8 +249,9 @@ def test_single_states_from_the_transposed_closure(ns):
     sphere = _arrays(kern)
     left = btm.closure_left(coef, g_int, jnp.asarray(q), sphere=sphere, **kw)
     y = jnp.einsum("ekmv,mx->ekvx", jnp.asarray(s), left)
-    table, kernel = btm.closure_pull(y, coef, g_int, jnp.asarray(q), sphere=sphere,
-                                     cart=jnp.asarray(CART), **kw)
+    pulled = btm.closure_pull(y, coef, g_int, jnp.asarray(q), sphere=sphere,
+                              cart=jnp.asarray(CART), **kw)
+    table, kernel = btm.fold_constant(*pulled, sphere=sphere[:3], grid=(N,) * 3, cart=CART)
     got = btm.state_values(table, toy.states, jnp.asarray(toy.v), cart=CART)
     local = got.mean(axis=1)
     got = got + btm.atom_state_values(kernel, states).reshape(got.shape)

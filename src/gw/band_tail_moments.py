@@ -482,13 +482,44 @@ def _field_weights(q_cart):
     return first, jnp.stack(second)
 
 
-def closure_rows(f_g, g_int, q_crys, *, theta, sphere, grid, cart, plan: SphereBoxPlan,
+def constant_field_rows(theta, sphere, grid, cart):
+    """What the tables give for a constant potential: ``c`` ``(3, N_r)``, kappa = 1, 2, 3.
+
+    ``(H - eps)^kappa`` annihilates ``F psi`` when ``F`` is constant, so every function
+    ``c_kappa(r) = Re conj(psi) (H - eps)^kappa psi`` must vanish.  It does not quite,
+    because the projector spheres are cut.  At small q a field is nearly constant and
+    large (1/q), and the leftover would swamp ``M_3``.  :func:`closure_rows` subtracts
+    ``int conj(F_mu) F_nu c_kappa``, which makes the statement exact.
+    """
+    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
+    first = _field_weights(_box_momenta(grid, cart))[0].reshape(N_LEFT, *grid)
+
+    def divergence(t):                                  # int conj(w_I F) t_I = int conj(F) c
+        g = full.rbox_to_compact(t.reshape(N_LEFT, *grid) + 0j, norm="forward")
+        return jnp.real(full.compact_to_rbox(
+            jnp.sum(jnp.conj(first) * g, axis=0), norm="forward")).reshape(n_r)
+    c = jnp.stack([theta[0, 1], divergence(theta[:, 1]), divergence(theta[:, 5])])
+    if sphere is not None:
+        index, _, basis, kernel = sphere
+        on_s = jnp.einsum("asr,parq,aq->pas", basis, kernel, jnp.sum(basis, axis=1))
+        c = c.at[:, index.reshape(-1)].add(n_r * on_s.reshape(3, -1))
+    return c
+
+
+def _box_momenta(grid, cart):
+    axes = [np.fft.fftfreq(n, 1.0 / n) for n in grid]
+    g = np.stack(np.meshgrid(*axes, indexing="ij")).reshape(3, -1)
+    return jnp.asarray(cart).T @ jnp.asarray(g)
+
+
+def closure_rows(f_g, g_int, q_crys, *, theta, sphere, constant, grid, cart, plan: SphereBoxPlan,
                  mask=None):
     """Left and right factors of the four moments for a block of fields.
 
     ``f_g`` ``(b, n_G)`` are plane-wave coefficients ``F(r) = sum_G f_g e^{i(q+G)r}``;
     ``mask`` marks the live entries of a padded ``g_int`` (``f_g`` is zero elsewhere).
-    ``sphere`` is ``None`` or the four arrays of :class:`SphereKernels`.  Returns ``left``
+    ``sphere`` is ``None`` or the four arrays of :class:`SphereKernels`, ``constant`` the
+    table of :func:`constant_field_rows`.  Returns ``left``
     ``(b, n_G + n_sph)`` and ``right`` ``(4, b, n_G + n_sph)`` with
 
         M_kappa[mu, nu] = sum_x conj(left[mu, x]) right[kappa, nu, x] .
@@ -521,6 +552,7 @@ def closure_rows(f_g, g_int, q_crys, *, theta, sphere, grid, cart, plan: SphereB
     r2 = jnp.sum(conj_first * to_g(s2), axis=0)
     r3 = jnp.sum(conj_first * to_g(s3), axis=0)
     right = jnp.stack([r0, r1, r2, r3])
+    right = right.at[1:].add(-to_g(constant[:, None, :] * e1[1][None]))
     if sphere is None:
         return f_g, right
     index, position, basis, kernel = sphere
@@ -558,9 +590,10 @@ def closure_pull(y, f_g, g_int, q_crys, *, sphere, grid, cart, plan: SphereBoxPl
 
         sum_kappa Tr[S_kappa M_kappa] = <table, Theta> + <kernel, K>
 
-    summed over the blocks of ``nu``.  Returns ``table`` ``(e, N_LEFT, N_ORB, N_r)`` and
-    ``kernel`` ``(e, 3, n_at, r, r)`` (or None).  Line by line the transpose of that
-    routine: a transform to G becomes the transform to r of ``y``.
+    summed over the blocks of ``nu``.  Returns ``table`` ``(e, N_LEFT, N_ORB, N_r)``,
+    ``constant`` ``(e, 3, N_r)`` and ``kernel`` ``(e, 3, n_at, r, r)`` (or None).  Line by
+    line the transpose of that routine: a transform to G becomes the transform to r of
+    ``y``.  :func:`fold_constant` turns ``constant`` into parts of the other two.
     """
     n_r, n_g = int(np.prod(grid)), f_g.shape[1]
     if mask is not None:
@@ -589,9 +622,34 @@ def closure_pull(y, f_g, g_int, q_crys, *, sphere, grid, cart, plan: SphereBoxPl
         low = low.at[0].add(jnp.real(jnp.einsum("br,Jbr->Jr", t1, e1)))
         low = low.at[0, 0].add(jnp.real(jnp.sum(t0 * e1[1], axis=0)))
         table = table.at[:, :N_LEFT].add(low) / n_r
+        # first[1] = 1: the transforms of y_1, y_2, y_3 themselves.
+        constant = -jnp.real(jnp.sum(jnp.stack([t1, t2[1], t3[1]]) * e1[1][None], axis=1)) / n_r
         if sphere is None:
-            return (table,)
+            return table, constant
         y_on = y_e[1:, :, n_g:].reshape(3, *on_b.shape)
-        return table, jnp.real(jnp.einsum("pbar,bas->pars", jnp.conj(y_on), on_b))
+        return table, constant, jnp.real(jnp.einsum("pbar,bas->pars", jnp.conj(y_on), on_b))
     out = jax.lax.map(pull, y)
-    return out[0], (out[1] if sphere is not None else None)
+    return out[0], out[1], (out[2] if sphere is not None else None)
+
+
+def fold_constant(table, constant, kernel, *, sphere, grid, cart):
+    """``(table, kernel)`` with the ``constant`` part of :func:`closure_pull` folded in.
+
+    ``c_kappa`` is linear in the orbital tables and the kernels
+    (:func:`constant_field_rows`); this is the transpose of that map.
+    """
+    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
+    first = _field_weights(_box_momenta(grid, cart))[0].reshape(N_LEFT, *grid)
+
+    def gradient(x):
+        g = full.rbox_to_compact(x.reshape(grid) + 0j, norm="forward")
+        return jnp.real(full.compact_to_rbox(first * g[None], norm="forward")).reshape(N_LEFT, n_r)
+    table = jnp.stack([
+        t.at[0, 1].add(c[0]).at[:, 1].add(gradient(c[1])).at[:, 5].add(gradient(c[2]))
+        for t, c in zip(table, constant)])
+    if kernel is None:
+        return table, None
+    index, _, basis = sphere[:3]
+    a = n_r * jnp.einsum("asr,epas->epar", basis, constant[:, :, index])
+    one = jnp.einsum("epar,aq->eparq", a, jnp.sum(basis, axis=1))
+    return table, kernel + 0.5 * (one + jnp.swapaxes(one, -1, -2))

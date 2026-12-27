@@ -128,9 +128,10 @@ def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block, per):
     grid, rng = (6, 5, 6), np.random.default_rng(n_mu)
     t = _toy_rows(rng, n_mu, grid)
     kw = dict(grid=grid, cart=t["cart"], plan=t["plan"], mask=t["mask"])
+    constants = [jnp.asarray(rng.standard_normal((3, int(np.prod(grid))))) for _ in range(2)]
     f = t["zeta"][0] * t["v"]
-    rows = [btm.closure_rows(f, t["g"], t["q"], theta=th, sphere=sp, **kw)
-            for th, sp in zip(t["tables"], t["spheres"])]
+    rows = [btm.closure_rows(f, t["g"], t["q"], theta=th, sphere=sp, constant=co, **kw)
+            for th, sp, co in zip(t["tables"], t["spheres"], constants)]
     want = np.stack([np.einsum("mx,knx->kmn", np.conj(l), r) for l, r in rows])
     # The external window (second set) carries a smooth measure on top.
     smooth = rng.uniform(size=(4, f.shape[1]))
@@ -148,20 +149,22 @@ def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block, per):
     common = [put(t[k]) for k in ("v", "g", "mask", "q")]
     spheres = tuple(tuple(put(x) for x in s) for s in t["spheres"])
     got = _moment_program(cpu_mesh_2x2, grid, t["plan"], block, per, 2, True)(
-        zeta, *common, tuple(put(x) for x in t["tables"]), spheres, put(t["cart"]),
+        zeta, *common, tuple(put(x) for x in t["tables"]), tuple(put(x) for x in constants),
+        spheres, put(t["cart"]),
         put(jnp.asarray(smooth)))
     np.testing.assert_allclose(np.asarray(got)[:, :, 0], full, rtol=1e-9, atol=1e-9)
 
     s = rng.standard_normal((4, n_mu, n_mu)) + 1j * rng.standard_normal((4, n_mu, n_mu))
     s = s + np.conj(np.swapaxes(s, -1, -2))
-    table, kernel = _pull_program(cpu_mesh_2x2, grid, t["plan"], block, per, True)(
+    table, constant, kernel = _pull_program(cpu_mesh_2x2, grid, t["plan"], block, per, True)(
         zeta, put(jnp.asarray(s), P(None, ("x", "y"), None)), *common, spheres[0], put(t["cart"]))
     # <table, Theta> + <kernel, K> is the trace with the forward moments; the slope entry
     # is the trace with (m + 1) S_(m+1).
     slope = np.stack([(m + 1) * s[m + 1] if m < 3 else 0 * s[0] for m in range(4)])
     for e, mats in enumerate((s, slope)):
         trace = np.einsum("knm,kmn->", mats, want[0]).real
-        pulled = float(jnp.sum(table[e] * t["tables"][0]) + jnp.sum(kernel[e] * t["spheres"][0][3]))
+        pulled = float(jnp.sum(table[e] * t["tables"][0]) + jnp.sum(kernel[e] * t["spheres"][0][3])
+                       + jnp.sum(constant[e] * constants[0]))
         assert abs(pulled - trace) < 1e-8 * abs(trace)
 
 
