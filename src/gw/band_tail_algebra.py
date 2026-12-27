@@ -164,7 +164,8 @@ def frame_stage(ops: DenseOps, operands) -> dict:
     return dict(h=h, h_inv=ops.mm(ops.mm(l_inv, h), l_inv))
 
 
-def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=None) -> tuple:
+def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=None,
+                    choices=None) -> tuple:
     """Moments of the omitted bands, energies over ``unit``, ready to be inverted.
 
     ``closure[kappa]`` counts all bands, between orthonormal fields; ``stored[kappa]`` the
@@ -178,6 +179,7 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
     Returns the moments, that ``regular`` weight and the static response without its known
     contribution.  ``factor`` turns ``int dmu / x`` into the response; without it the moments only
     serve as a trial, which the regular part changes to second order, and none is returned.
+    ``choices`` replaces :data:`_REGULAR_CHOICES`.
     """
     bare, removed = [], None
     for kappa in range(4):
@@ -200,7 +202,7 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
                            (-factor * sum(c / x for x, c in _REGULAR), regular))
         # Not a number unless the response is above the bound.
         return (*m, regular, response, ops.inv(ops.lin((1.0, response), one=-_LEAST_RESPONSE)))
-    out = ops.first_sound(safe, _REGULAR_CHOICES)
+    out = ops.first_sound(safe, _REGULAR_CHOICES if choices is None else choices)
     return list(out[:4]), out[4], None if factor is None else out[5]
 
 
