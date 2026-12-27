@@ -259,8 +259,12 @@ class External:
                                       mesh, scale=1.0 / np.sqrt(np.prod(spheres.grid)))
         self.rows, pad = self.orbitals.rows, self.orbitals.rows.shape[1] - n
         self.density = np.pad(density, ((0, 0), (0, pad), (0, pad)))
-        self.energy = np.pad(bands if energy is None else np.asarray(energy, float),
-                             ((0, 0), (0, pad)), mode="edge") - self.top
+        # Exponentials of the energy overflow for deep states, so states without weight get the
+        # energy of those with it.
+        self.used = np.abs(self.density).sum(axis=2) > 1.0e-12 * np.abs(density).max()
+        given = np.pad(bands if energy is None else np.asarray(energy, float),
+                       ((0, 0), (0, pad)), mode="edge") - self.top
+        self.energy = np.where(self.used, given, given[self.used].mean())
         self._by_point = None
         # Eigenstates of P, the energy each is read at, and (H - E) of them.
         self.weight, u = np.linalg.eigh(self.density)
@@ -282,8 +286,7 @@ class External:
 
     def reach(self, gap: float) -> tuple:
         """``(how far states with weight lie inside the bands, their lowest and highest energy)``."""
-        used = np.abs(self.density).sum(axis=2) > 1.0e-12
-        low, high = float(self.energy[used].min()), float(self.energy[used].max())
+        low, high = float(self.energy.min()), float(self.energy.max())
         return max(high - gap, -low, 0.0), low + self.top, high + self.top
 
     def closure_weights(self) -> np.ndarray:
