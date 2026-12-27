@@ -63,6 +63,13 @@ $$
 which leaves one small real matrix per atom and power, also independent of q. The k sum is
 done once, in the tables and in these matrices: nothing is summed over pairs (k, q).
 
+**Sum rule.** A constant potential does nothing: $(H_{\rm KS}-\varepsilon_i)^\kappa F\psi_i=0$ for constant
+$F$ and $\kappa\ge1$. The projector spheres are cut, so the tables break this by a little. At
+small q a field is nearly constant and of size $1/q$, and the leftover exceeded $M_3$ itself (Si
+$4^3$, 34 bands: $M_3$ of the wrong sign in the head direction). What the tables give for
+$F=1$ is a function $c_\kappa(r)$, computed once per orbital set. Subtracting
+$\int F_\mu^*F_\nu\,c_\kappa$ makes the rule exact.
+
 **Subtraction.** The stored bands are taken out at the interpolation points,
 $M_\kappa=M^{\rm all}_\kappa-H X_\kappa H$ with
 $X_\kappa=\frac1{N_k}\sum_i f_i\sum_{a\le P}(\varepsilon_a-\varepsilon_i)^\kappa\,\rho_{ai}\rho_{ai}^\dagger$.
