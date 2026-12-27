@@ -52,6 +52,8 @@ _EDGE_OCCUPATION = 1.0e-3
 _HAMILTONIAN_TOL_RY = 5.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
+#: Weights of the two smooth measures in :func:`_trial_moments`.
+_PRIOR_IMPULSE, _PRIOR_STORED = 0.3, 0.1
 #: External states within this distance of the gap shape the trial functions.
 _TRIAL_WINDOW_EV = 10.0
 #: The projectors are switched off smoothly between this fraction of the density cutoff
@@ -193,6 +195,8 @@ class _Orbitals:
     edge_ry: float
     top_ry: float                       # highest occupied level
     n_stored: int
+    n_internal: int                     # bands in the sum over G (number_bands_sigma)
+    internal_edge_ry: float             # its edge
 
     def weighted(self, weights) -> list:
         return [(k, g, c, w, e) for (k, g, c, _, e), w in zip(self.states, weights)]
@@ -217,6 +221,9 @@ def _orbitals(wfns, wfn, meta, *, n_external: int) -> _Orbitals:
             "above the occupied states; want: at least 15 eV (about 40 eV for 1 % accuracy); "
             "why: the tail is treated as fast; fix: raise number_bands.")
     n = max(n_occ, int(n_external))
+    # The sum over G may stop at another band than chi0.
+    n_internal = int(meta.b_id_4_sigma_user)
+    internal_edge = float(energy[:, n_internal - 1].min()) - top
     window = None
     if n_external:
         # The trial functions of the internal electrons are averages over the states
@@ -235,7 +242,7 @@ def _orbitals(wfns, wfn, meta, *, n_external: int) -> _Orbitals:
         c = np.asarray(wfn.load_process_local(bands=(0, n), k=[ik]))[0]
         n_g = int(ngk[ik])
         states.append((k_all[ik], g_all[ik, :n_g], c[..., :n_g], f[ik, :n], energy[ik, :n]))
-    return _Orbitals(states, window, edge, top, count)
+    return _Orbitals(states, window, edge, top, count, n_internal, internal_edge)
 
 
 @dataclass(frozen=True)
@@ -485,9 +492,9 @@ def _moment_program(mesh_xy, grid, plan, block: int, n_sets: int, with_sphere: b
     """``M_kappa[mu, nu]`` of every orbital set, as rows ``(set, kappa, mu_local, nu)``.
 
     The second set, the external window, gets the smooth measure of :meth:`_Fields.prior`
-    on top: ``smooth`` ``(4, G)`` between the fields plus ``flat`` ``(4,)`` times ``M_0``.
+    on top, ``smooth`` ``(4, G)`` between the fields.
     """
-    def local(zeta, v, g, mask, q, tables, spheres, cart, smooth, flat):
+    def local(zeta, v, g, mask, q, tables, spheres, cart, smooth):
         z = zeta[0]
         n, n_g = z.shape
         kw = dict(grid=grid, plan=plan, mask=mask)
@@ -502,7 +509,6 @@ def _moment_program(mesh_xy, grid, plan, block: int, n_sets: int, with_sphere: b
                 right = btm.closure_rows(x * v, g, q, theta=tables[s], cart=cart,
                                          sphere=spheres[s] if with_sphere else None, **kw)[1]
                 if s == 1:
-                    right = right + flat[:, None, None] * right[:1]
                     right = right.at[..., :n_g].add(smooth[:, None, :] * (x * v))
                 for kappa in range(btm.N_MOMENTS):
                     r = jax.lax.all_gather(right[kappa], _AXES, axis=0, tiled=False)
@@ -516,7 +522,7 @@ def _moment_program(mesh_xy, grid, plan, block: int, n_sets: int, with_sphere: b
         return m.reshape(n_sets, btm.N_MOMENTS, 1, n, -1)
     rep = P()
     return jax.jit(jax.shard_map(
-        local, mesh=mesh_xy, in_specs=(_BY_MU, rep, rep, rep, rep, rep, rep, rep, rep, rep),
+        local, mesh=mesh_xy, in_specs=(_BY_MU, rep, rep, rep, rep, rep, rep, rep, rep),
         out_specs=P(None, None, None, _AXES, None), check_vma=False))
 
 
@@ -619,18 +625,15 @@ class _Fields:
             s.index, s.position, s.basis, s.kernel))
 
     def prior(self):
-        """A smooth positive measure for the average external state: ``(4, nq, G)``, ``(4,)``.
+        """A smooth positive measure for the average external state, ``(4, nq, G)``.
 
-        In directions where the omitted bands carry little weight the difference closure
-        minus stored bands is ISDF noise, and trial functions built from it alone are
-        arbitrary.  The impulse approximation knows the energies there without any
-        subtraction; a tenth of the total weight at 1.2 and 3 edges keeps the smallest
-        momenta defined.  The trial enters to second order, so this costs little where
-        the difference is good (docs/theory/band-tail.md).
+        The impulse approximation of the omitted transitions
+        (:func:`btm.impulse_moments`): positive, without any subtraction, and close to
+        the truth where the momentum transfer is large.  See :func:`_trial_moments`.
         """
         orb = self.crystal.orbitals
         if orb.window is None:
-            return np.zeros((btm.N_MOMENTS, *self.v.shape)), np.zeros(btm.N_MOMENTS)
+            return np.zeros((btm.N_MOMENTS, *self.v.shape))
         kinetic = np.stack([np.einsum(
             "nsg,g->n", np.abs(c) ** 2, (((g + k) @ self.crystal.cart) ** 2).sum(-1))
             for k, g, c, _, _ in orb.states])
@@ -638,15 +641,14 @@ class _Fields:
         on = orb.window > 0.0
         q2 = np.einsum("qgc->qg", (
             (np.moveaxis(self.g, 1, 2) + self.q[:, None, :]) @ self.crystal.cart) ** 2)
-        smooth = btm.impulse_moments(q2, kinetic[on], orb.edge_ry + orb.top_ry - energy[on],
-                                     orb.window[on] / len(orb.states))
-        flat = 0.05 * (np.array([1.2, 3.0])[None] ** np.arange(btm.N_MOMENTS)[:, None]).sum(1)
-        return smooth * self.live, flat * orb.edge_ry ** np.arange(btm.N_MOMENTS)
+        return _PRIOR_IMPULSE * self.live * btm.impulse_moments(
+            q2, kinetic[on], orb.internal_edge_ry + orb.top_ry - energy[on],
+            orb.window[on] / len(orb.states))
 
     def moments(self):
         """``out[set][kappa]``: ``(nq, mu, mu)`` faces of the closure moments, Ry units."""
         c = self.crystal
-        smooth, flat = self.prior()
+        smooth = self.prior()
         spheres = tuple(self._sphere(s) for s in c.spheres)
         program = _moment_program(self.mesh, c.grid, self.plan, self.block, len(c.tables),
                                   bool(spheres))
@@ -655,7 +657,7 @@ class _Fields:
         c.tables.clear()                                    # not needed again
         for iq in range(self.n_q):
             rows = program(self._read(iq), *self._row(iq), tables, spheres, cart,
-                           self._put(smooth[:, iq]), self._put(flat))
+                           self._put(smooth[:, iq]))
             parts.append(_rows_to_faces(self.mesh)(rows))
             del rows
         n_sets = len(parts[0])
@@ -764,6 +766,23 @@ def _frame_moments(ops: DenseOps, closure, stored, root, root_inv, edge: float) 
     return out
 
 
+def _trial_moments(ops: DenseOps, closure, stored, root, root_inv, edge: float,
+                   first: float) -> list:
+    """The measure whose Ritz vectors serve as trial functions of the internal electrons.
+
+    It is the average external state's: closure minus stored bands.  In directions
+    where the omitted bands carry little weight that difference is ISDF noise and
+    would leave the trial arbitrary.  Two smooth measures keep it defined: the impulse
+    approximation (already added to ``closure``) and a fraction of the weight that was
+    subtracted, put at 1.2 and 3 times ``first``, the edge of the internal sum.  The
+    trial enters to second order only (docs/theory/band-tail.md).
+    """
+    flat = _PRIOR_STORED * np.mean(
+        (np.array([1.2, 3.0]) * first)[None] ** np.arange(btm.N_MOMENTS)[:, None], axis=1)
+    return _frame_moments(ops, closure, [x - float(c) * stored[0] for x, c in zip(stored, flat)],
+                          root, root_inv, edge)
+
+
 def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> BandTail:
     """Stage 1, before the W model: moments, static response, ``V~``."""
     from symmetry_maps import QirrOperator
@@ -805,10 +824,10 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
     meta.tangential_capacity.live_stages = ()
     bank_receipt = dict(seconds={}, memory=[], compiled=[])
     with timing.section("band_tail.stored", announce=True, label="band tail: stored bands"):
+        sets = [{}] + ([dict(left=orb.window, n_final=orb.n_internal)] if line else [])
         stored = [stored_band_moments(
-            wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(int(q) for q in qids), left=left,
-            execute=_bank_execution(meta, mesh_xy, bank_receipt, config))
-            for left in ([None, orb.window] if line else [None])]
+            wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(int(q) for q in qids),
+            execute=_bank_execution(meta, mesh_xy, bank_receipt, config), **kw) for kw in sets]
         jax.block_until_ready(stored)
         t = lap("stored bands", t)
     with timing.section("band_tail.algebra", announce=True, label="band tail: static response"):
@@ -835,7 +854,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
         held=dict(root=root, root_inv=root_inv, weak=weak, change=tuple(change)))
     if line:
         with timing.section("band_tail.trial", announce=True, label="band tail: trial functions"):
-            window = _frame_moments(ops, full[1], stored[1], root, root_inv, edge)
+            window = _trial_moments(ops, full[1], stored[1], root, root_inv, edge,
+                                    orb.internal_edge_ry)
             del full, stored, moments
             tail.held["trials"] = [ritz_vectors(ops, window, g) for g in COMMON_POLES]
             tail.fields = fields

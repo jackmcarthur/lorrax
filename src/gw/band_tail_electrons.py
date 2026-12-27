@@ -98,9 +98,10 @@ def _stored_part(tail, s_l, wfns, meta, mesh_xy):
     """The same traces over the stored bands, through the kernel of the bare exchange."""
     from ._bank_quadrature import response_weights
     from .cohsex_sigma import compute_sigma_x
-    energy, f, u, _, _ = response_weights(wfns, meta)
-    stored = np.where(f + u > 0.0, 1.0, 0.0)
-    e0 = tail.fields.crystal.orbitals.top_ry
+    energy = response_weights(wfns, meta)[0]
+    orb = tail.fields.crystal.orbitals
+    stored = (np.arange(energy.shape[1]) < orb.n_internal)[None] * 1.0
+    e0 = orb.top_ry
     n = tail.n_external
     read = jax.jit(lambda a: jnp.real(jnp.diagonal(a, axis1=1, axis2=2)),
                    out_shardings=NamedSharding(mesh_xy, P()))

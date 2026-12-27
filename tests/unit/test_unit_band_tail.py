@@ -133,9 +133,8 @@ def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block):
             for th, sp in zip(t["tables"], t["spheres"])]
     want = np.stack([np.einsum("mx,knx->kmn", np.conj(l), r) for l, r in rows])
     # The external window (second set) carries a smooth measure on top.
-    smooth, flat = rng.uniform(size=(4, f.shape[1])), rng.uniform(size=4)
-    full = want + np.stack([0 * want[0], flat[:, None, None] * want[1, :1] + np.einsum(
-        "mx,kx,nx->kmn", np.conj(f), smooth, f)])
+    smooth = rng.uniform(size=(4, f.shape[1]))
+    full = want + np.stack([0 * want[0], np.einsum("mx,kx,nx->kmn", np.conj(f), smooth, f)])
 
     def put(x, spec=P()):
         return jax.device_put(x, NamedSharding(cpu_mesh_2x2, spec))
@@ -144,7 +143,7 @@ def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block):
     spheres = tuple(tuple(put(x) for x in s) for s in t["spheres"])
     got = _moment_program(cpu_mesh_2x2, grid, t["plan"], block, 2, True)(
         zeta, *common, tuple(put(x) for x in t["tables"]), spheres, put(t["cart"]),
-        put(jnp.asarray(smooth)), put(jnp.asarray(flat)))
+        put(jnp.asarray(smooth)))
     np.testing.assert_allclose(np.asarray(got)[:, :, 0], full, rtol=1e-11, atol=1e-11)
 
     s = rng.standard_normal((4, n_mu, n_mu)) + 1j * rng.standard_normal((4, n_mu, n_mu))

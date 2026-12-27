@@ -512,10 +512,11 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
     return (*totals, census)
 
 
-def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None):
+def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None, n_final=None):
     """``(1/N_k) sum f_i (E_a - E_i)^kappa`` over ALL stored bands ``a``, kappa = 0..3.
 
-    ``left`` ``(n_k, n)`` replaces the occupations ``f`` on the first ``n`` bands (0 above).
+    ``left`` ``(n_k, n)`` replaces the occupations ``f`` on the first ``n`` bands (0 above),
+    ``n_final`` the number of final bands.
 
     The occupied bands are among the final states: this is the stored part of a
     completeness sum (:mod:`gw.band_tail`), which knows no Pauli factor.  Returns four
@@ -535,6 +536,8 @@ def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None):
             "fix: band_tail = off.")
     erel = energy - reference
     stored = np.where(f + u > 0.0, 1.0, 0.0)
+    if n_final is not None:
+        stored = np.broadcast_to((np.arange(energy.shape[1]) < int(n_final)) * 1.0, energy.shape)
     if left is not None:
         f = np.zeros_like(f)
         f[:, : left.shape[1]] = left
