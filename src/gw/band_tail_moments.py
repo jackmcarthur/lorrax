@@ -498,21 +498,21 @@ def _box_momenta(grid, cart):
     return jnp.asarray(cart).T @ jnp.asarray(g)
 
 
-def closure_rows(f_g, g_int, q_crys, *, theta, sphere, constant, grid, cart, plan: SphereBoxPlan,
-                 mask=None):
+def closure_rows(f_g, g_int, q_crys, *, sets, grid, cart, plan: SphereBoxPlan, mask=None):
     """Left and right factors of the four moments for a block of fields.
 
     ``f_g`` ``(b, n_G)`` are plane-wave coefficients ``F(r) = sum_G f_g e^{i(q+G)r}``;
     ``mask`` marks the live entries of a padded ``g_int`` (``f_g`` is zero elsewhere).
-    ``sphere`` is ``None`` or the four arrays of :class:`SphereKernels`, ``constant`` the
-    table of :func:`constant_field_rows`.  Returns ``left``
-    ``(b, n_G + n_sph)`` and ``right`` ``(4, b, n_G + n_sph)`` with
+    ``sets`` lists one ``(theta, sphere, constant)`` per orbital set: the tables of
+    :func:`orbital_tables`, ``None`` or the four arrays of :class:`SphereKernels` (the
+    same points and basis for every set), and the table of :func:`constant_field_rows`.
+    Returns ``left`` ``(b, n_G + n_sph)`` and ``right`` ``(set, 4, b, n_G + n_sph)`` with
 
-        M_kappa[mu, nu] = sum_x conj(left[mu, x]) right[kappa, nu, x] .
+        M_kappa[mu, nu] = sum_x conj(left[mu, x]) right[set, kappa, nu, x] .
 
     Traceable; every rank runs it on its own fields.
     """
-    n_r = int(np.prod(grid))
+    n_r, b = int(np.prod(grid)), f_g.shape[0]
     if mask is not None:
         g_int = jnp.where(mask[:, None], g_int, 0)
     gx, gy, gz = g_int[:, 0], g_int[:, 1], g_int[:, 2]
@@ -528,30 +528,30 @@ def closure_rows(f_g, g_int, q_crys, *, theta, sphere, constant, grid, cart, pla
                               mask=mask, norm="forward")
     # The table's column J holds psi, h psi, d psi, ... ; the fields follow that order.
     e1 = to_r(first[:, None, :] * f_g[None])                     # (5, b, N_r)
-    s0 = theta[0, 0] * e1[1]
-    s1 = jnp.einsum("Jr,Jbr->br", theta[0, :N_LEFT], e1)
-    s2 = jnp.einsum("IJr,Jbr->Ibr", theta[:, :N_LEFT], e1)
     e2 = to_r(second[:, None, :] * f_g[None])                    # (15, b, N_r)
-    s3 = jnp.einsum("IJr,Jbr->Ibr", theta, e2)
-    r0, r1 = to_g(jnp.stack([s0, s1]))
     conj_first = jnp.conj(first)[:, None, :]
-    r2 = jnp.sum(conj_first * to_g(s2), axis=0)
-    r3 = jnp.sum(conj_first * to_g(s3), axis=0)
-    right = jnp.stack([r0, r1, r2, r3])
-    right = right.at[1:].add(-to_g(constant[:, None, :] * e1[1][None]))
-    if sphere is None:
-        return f_g, right
-    index, position, basis, kernel = sphere
-    phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, q_crys))
-    on_s = e1[1][:, index] * phase[None]                         # (b, n_at, n_s)
-    on_b = jnp.einsum("asr,bas->bar", basis, on_s)
-    k_on = jnp.einsum("pars,bas->pbar", kernel, on_b)
-    b = f_g.shape[0]
-    left = jnp.concatenate([f_g, on_b.reshape(b, -1)], axis=-1)
-    zero = jnp.zeros((1, b, on_b[0].size), dtype=f_g.dtype)
-    right = jnp.concatenate(
-        [right, jnp.concatenate([zero, k_on.reshape(3, b, -1)])], axis=-1)
-    return left, right
+    left, rights = f_g, []
+    if sets[0][1] is not None:
+        index, position, basis = sets[0][1][:3]
+        phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, q_crys))
+        on_b = jnp.einsum("asr,bas->bar", basis, e1[1][:, index] * phase[None])
+        left = jnp.concatenate([f_g, on_b.reshape(b, -1)], axis=-1)
+    for theta, sphere, constant in sets:
+        s0 = theta[0, 0] * e1[1]
+        s1 = jnp.einsum("Jr,Jbr->br", theta[0, :N_LEFT], e1)
+        s2 = jnp.einsum("IJr,Jbr->Ibr", theta[:, :N_LEFT], e1)
+        s3 = jnp.einsum("IJr,Jbr->Ibr", theta, e2)
+        r0, r1 = to_g(jnp.stack([s0, s1]))
+        r2 = jnp.sum(conj_first * to_g(s2), axis=0)
+        r3 = jnp.sum(conj_first * to_g(s3), axis=0)
+        right = jnp.stack([r0, r1, r2, r3])
+        right = right.at[1:].add(-to_g(constant[:, None, :] * e1[1][None]))
+        if sphere is not None:
+            k_on = jnp.einsum("pars,bas->pbar", sphere[3], on_b)
+            right = jnp.concatenate([right, jnp.concatenate(
+                [jnp.zeros((1, b, on_b[0].size), f_g.dtype), k_on.reshape(3, b, -1)])], axis=-1)
+        rights.append(right)
+    return left, jnp.stack(rights)
 
 
 def closure_left(f_g, g_int, q_crys, *, sphere, grid, plan: SphereBoxPlan, mask=None):

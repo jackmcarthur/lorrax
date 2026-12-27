@@ -183,10 +183,10 @@ def _closure(toy, g, coef, q, *, f=None, nonlocal_part=True, radius=3.3, sum_rul
     kern = _spheres(toy, sets, radius)[0][0] if nonlocal_part else None
     coef, g, kw = _padded(g, coef)
     constant = btm.constant_field_rows(theta, _arrays(kern), (N,) * 3, CART, LONG_WAVES)
-    left, right = btm.closure_rows(coef, g, jnp.asarray(q), theta=theta, sphere=_arrays(kern),
-                                   constant=constant if sum_rule else 0.0 * constant,
-                                   cart=jnp.asarray(CART), **kw)
-    return np.asarray(jnp.einsum("mx,knx->kmn", jnp.conj(left), right))
+    left, right = btm.closure_rows(
+        coef, g, jnp.asarray(q), cart=jnp.asarray(CART),
+        sets=[(theta, _arrays(kern), constant if sum_rule else 0.0 * constant)], **kw)
+    return np.asarray(jnp.einsum("mx,knx->kmn", jnp.conj(left), right[0]))
 
 
 @pytest.mark.parametrize("ns", [1, 2])

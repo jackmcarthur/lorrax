@@ -58,8 +58,6 @@ _TRIAL_WINDOW_EV = 10.0
 #: these energies (over the edge) and shares.
 _REGULAR_WEIGHT = 0.01
 _REGULAR_ENERGIES, _REGULAR_SHARES = (1.0, 7.0), (0.85, 0.15)
-#: Clip M_0 into its Stieltjes interval as well (:func:`confine_zeroth`).
-_CLIP = True
 #: The projectors are switched off smoothly between this fraction of the density cutoff
 #: radius and the cutoff itself.  0.5 is the wavefunction cutoff: the orbitals see the
 #: same projectors as in the DFT run, and the fade-out is as wide as it can be, which
@@ -543,10 +541,10 @@ def _moment_program(mesh_xy, grid, plan, block: int, per: int, n_sets: int, with
         on_b = _fields_on_atoms(groups, v, g, q, spheres[0] if with_sphere else None, n, kw)
 
         def rights(x):
-            return jnp.concatenate([                                     # (set kappa, block, x)
-                btm.closure_rows(x * v, g, q, theta=tables[s], constant=constants[s], cart=cart,
-                                 sphere=spheres[s] if with_sphere else None, **kw)[1]
-                for s in range(n_sets)])
+            r = btm.closure_rows(x * v, g, q, cart=cart, sets=[
+                (tables[s], spheres[s] if with_sphere else None, constants[s])
+                for s in range(n_sets)], **kw)[1]
+            return r.reshape(n_k, *r.shape[2:])                          # (set kappa, block, x)
 
         def one(xs):
             r = jnp.moveaxis(jax.lax.map(rights, xs), 1, 0).reshape(n_k, per * block, -1)
@@ -831,8 +829,7 @@ def _regularized(ops: DenseOps, moments, subtracted) -> tuple:
     weight = _REGULAR_WEIGHT * subtracted
     out = [m + sum(c * x**kappa for x, c in zip(_REGULAR_ENERGIES, _REGULAR_SHARES)) * weight
            for kappa, m in enumerate(moments)]
-    if _CLIP:
-        out[0], _ = confine_zeroth(ops, out)
+    out[0], _ = confine_zeroth(ops, out)
     return out, (weight, _REGULAR_ENERGIES, _REGULAR_SHARES)
 
 

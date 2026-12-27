@@ -95,6 +95,41 @@ def test_common_residues_are_hermitian_and_sum_to_the_static_part():
         np.testing.assert_allclose(x, x.conj().T, atol=1e-12)
 
 
+def test_the_regular_part_removes_noise_and_leaves_no_bias():
+    """A long wave: large weight at zero energy, a tail hundreds of times smaller, and an
+    error in M_3 that makes M_1 M_3 - M_2^2 vanish.  Solved as they are, the moments give
+    the long wave a response that is wrong many times over."""
+    from gw.band_tail import _regularized
+    ops, rng, n = local_ops(), np.random.default_rng(5), 8
+    x = 1.0 + rng.gamma(1.2, 0.8, 500)
+    b = (rng.standard_normal((n, 500)) + 1j * rng.standard_normal((n, 500))) * np.exp(-0.2 * x) / 40
+    b[0] *= 0.05                                                    # the long wave
+    subtracted = np.diag([1.0] + [0.05] * (n - 1)) + 0j
+    exact = [(b * x**k) @ b.conj().T for k in range(4)]
+    weak = np.linalg.inv(np.eye(n) + 2 * G_S / EDGE * (b / x) @ b.conj().T)
+
+    def static(moments, regular=None):
+        c, _ = tail_kernels(ops, [jnp.asarray(m)[None] for m in moments], G_S, EDGE, regular)
+        return np.asarray(c)[0]
+
+    def with_regular(moments):
+        m, regular = _regularized(ops, [jnp.asarray(m)[None] for m in moments],
+                                  jnp.asarray(subtracted)[None])
+        return static([np.asarray(a)[0] for a in m], regular)
+    size = np.linalg.norm(weak - np.eye(n))
+    # Exact data: no bias beyond the variational error.
+    assert np.linalg.norm(with_regular(exact) - weak) < 0.03 * size
+    long_wave, good, bad = abs(1.0 - weak[0, 0]), [], []
+    for scale in np.linspace(0.5, 1.5, 21):                         # through the singular point
+        noisy = [m.copy() for m in exact]
+        noisy[3][0, 0] -= scale * (exact[3][0, 0] - np.abs(exact[2][0, 0]) ** 2 / exact[1][0, 0]).real
+        change = with_regular(noisy) - weak
+        assert np.linalg.norm(change) < 0.03 * size
+        good.append(abs(change[0, 0]) / long_wave)
+        bad.append(abs((static(noisy) - weak)[0, 0]) / long_wave)
+    assert max(good) < 0.3 and max(bad) > 2.0, (good, bad)          # control: without it
+
+
 def _toy_rows(rng, n_mu, grid):
     """Random fields, tables and one projector sphere on a small FFT grid."""
     from common.fft_helpers import SphereBoxPlan
@@ -130,9 +165,9 @@ def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block, per):
     kw = dict(grid=grid, cart=t["cart"], plan=t["plan"], mask=t["mask"])
     constants = [jnp.asarray(rng.standard_normal((3, int(np.prod(grid))))) for _ in range(2)]
     f = t["zeta"][0] * t["v"]
-    rows = [btm.closure_rows(f, t["g"], t["q"], theta=th, sphere=sp, constant=co, **kw)
-            for th, sp, co in zip(t["tables"], t["spheres"], constants)]
-    want = np.stack([np.einsum("mx,knx->kmn", np.conj(l), r) for l, r in rows])
+    left, right = btm.closure_rows(f, t["g"], t["q"], sets=list(zip(
+        t["tables"], t["spheres"], constants)), **kw)
+    want = np.einsum("mx,sknx->skmn", np.conj(left), right)
 
     def put(x, spec=P()):
         return jax.device_put(x, NamedSharding(cpu_mesh_2x2, spec))
