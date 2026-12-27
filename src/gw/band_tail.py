@@ -531,6 +531,8 @@ def _moment_program(mesh_xy, grid, plan, block: int, n_sets: int, with_sphere: b
 @lru_cache(maxsize=8)
 def _pull_program(mesh_xy, grid, plan, block: int, with_sphere: bool):
     """The transpose: tables that turn ``sum_kappa Tr[S_kappa M_kappa]`` into orbital sums."""
+    from lxkit import ordered_psum, ordered_psum_scatter
+
     def local(zeta, s_rows, v, g, mask, q, sphere, cart):
         z = zeta[0]
         n, n_g = z.shape
@@ -551,7 +553,7 @@ def _pull_program(mesh_xy, grid, plan, block: int, with_sphere: bool):
             for kappa in range(btm.N_MOMENTS):
                 a = s_b[kappa].reshape(n, -1).T                          # (P * block, mu)
                 part = jnp.concatenate([(a @ z) * v, a @ on_b], axis=-1)
-                y.append(jax.lax.psum_scatter(part.reshape(n_p, block, -1), _AXES,
+                y.append(ordered_psum_scatter(part.reshape(n_p, block, -1), _AXES,
                                               scatter_dimension=0, tiled=False))
             y = jnp.stack(y).reshape(btm.N_MOMENTS, block, -1)
             # Value: S_m with M_m.  Slope d/dx of sum_l x^l S_l: (m + 1) S_(m+1) with M_m.
@@ -565,7 +567,7 @@ def _pull_program(mesh_xy, grid, plan, block: int, with_sphere: bool):
             r = sphere[2].shape[2]
             zero += (jnp.zeros((2, 3, sphere[0].shape[0], r, r)),)
         total, _ = jax.lax.scan(one, zero, (blocks, s))
-        return jax.lax.psum(total, _AXES)
+        return ordered_psum(total, _AXES)
     rep = P()
     return jax.jit(jax.shard_map(
         local, mesh=mesh_xy,
