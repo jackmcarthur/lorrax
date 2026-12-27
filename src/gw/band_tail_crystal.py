@@ -154,6 +154,16 @@ class Crystal:
     #: from them, and ``(density on the grid, pseudopotentials, slab truncation)`` of the potential.
     projector_source: tuple | None = None
     mean_field: tuple | None = None
+    #: Positions of the atoms in the order of the WFN and in that of the projectors (by species).
+    positions: tuple | None = None
+
+    def in_wfn_order(self, vectors) -> np.ndarray:
+        """One vector per atom with projectors, as ``(n_at, 3)`` in the atom order of the WFN."""
+        wanted, given = (np.asarray(x, float) for x in self.positions)
+        d = given[:, None] - wanted[None]
+        out = np.zeros_like(wanted)
+        out[np.abs(d - np.rint(d)).max(axis=2).argmin(axis=1)] = vectors
+        return out
 
     def to_host(self) -> int:
         """Free the devices for the W model; the tables are not needed again.  Bytes parked."""
@@ -416,4 +426,6 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
             k))))
     return Crystal(grid, levels, blocks, ham,
                    jax.tree.map(lambda x: everywhere(x, mesh_xy), atoms), sets, atom_states,
-                   long_waves, source, (np.asarray(rho), pseudos, slab))
+                   long_waves, source, (np.asarray(rho), pseudos, slab),
+                   None if source is None else (np.asarray(wfn.atom_crys),
+                                                np.asarray(setup.atom_tau)))

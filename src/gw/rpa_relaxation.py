@@ -284,7 +284,8 @@ class Relaxation:
         """
         density, grad = _pair_program(self.mesh, self.grid)(
             left, right, self.index, self.k_crys, self.ham.projectors, moved)
-        return np.asarray(here(density)), np.asarray(here(grad))
+        return np.asarray(here(density)), (
+            np.zeros((0, 3)) if moved is None else self.crystal.in_wfn_order(here(grad)))
 
     def local_gradient(self, density, charge=None) -> np.ndarray:
         """``dE/dR`` of ``sum_r (density + charge) dV``, ``V`` the local ionic potential.

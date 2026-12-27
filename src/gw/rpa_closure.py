@@ -226,7 +226,7 @@ def _projector_step(z, cells, momentum, t, v_loc, index, b_bar, g1_bar, *, grid)
 
 
 def _projector_part(crystal, b_bar, c_bar, mesh_xy) -> tuple:
-    """``(dE/dR (n_at, 3), dE/dV (n_r,))`` through the projectors, own atoms first, then summed."""
+    """``(dE/dR (n_at, 3), dE/dV (n_r,))`` through the projectors, in WFN order; summed over ranks."""
     share, rows, own = crystal.projector_source
     ham, grid = crystal.hamiltonian, crystal.grid
     v0 = jnp.asarray(ham.v_loc) - crystal.levels.top_ry
@@ -245,7 +245,7 @@ def _projector_part(crystal, b_bar, c_bar, mesh_xy) -> tuple:
         if a is not None:                                           # a repeat is not counted
             force[a] += np.asarray(df)
             potential = potential + dv
-    return (np.asarray(collectives.psum_replicate(force, mesh_xy)),
+    return (crystal.in_wfn_order(np.asarray(collectives.psum_replicate(force, mesh_xy))),
             _summed(potential, mesh_xy).reshape(-1))
 
 
