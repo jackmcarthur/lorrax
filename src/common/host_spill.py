@@ -1349,7 +1349,9 @@ def _validate_q_host_write(spill: QHostSpill, q0: int, arr) -> tuple[int, int]:
         raise ValueError(f"write_q_host_slice tail shape {tuple(arr.shape[1:])} != {spill.shape[1:]}")
     if np.dtype(arr.dtype) != np.dtype(spill.dtype):
         raise ValueError(f"write_q_host_slice dtype {np.dtype(arr.dtype)} != {np.dtype(spill.dtype)}")
-    if arr.sharding != spill.sharding:
+    # On a 1x1 mesh one layout has two spellings (P() and P(None, 'x', 'y')).
+    if arr.sharding != spill.sharding and not arr.sharding.is_equivalent_to(
+            spill.sharding, arr.ndim):
         raise ValueError(f"write_q_host_slice sharding {arr.sharding!r} != {spill.sharding!r}")
     return q0_i, w
 
