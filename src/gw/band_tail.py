@@ -843,6 +843,27 @@ def _trial_moments(ops: DenseOps, closure, stored, root, edge: float, first: flo
     return moments
 
 
+def _check_trial(ops: DenseOps, moments, trial, lowest: float, mesh_xy) -> tuple:
+    """Refuse trial functions that no positive measure could give.
+
+    For a positive measure on ``x >= x_0`` every diagonal element of its resolvent sum
+    ``A = M_0 T_0 + M_1 T_1`` at shift ``w`` lies between 0 and ``M_0 / (x_0 + w)``.
+    Returns the extreme ratios to that bound.
+    """
+    a = _diagonal(ops.mm(moments[0], trial[0]) + ops.mm(moments[1], trial[1]), mesh_xy)
+    m0 = _diagonal(moments[0], mesh_xy)
+    ratio = np.asarray(jnp.where(m0 > 1.0e-8 * jnp.max(m0), a * lowest / m0, 0.5))
+    lo, hi = float(ratio.min()), float(ratio.max())
+    if lo < -0.05 or hi > 1.05:
+        raise ValueError(
+            f"GATE sigma_band_tail_trial: got: averaged moments whose resolvent is {lo:.2f} to "
+            f"{hi:.2f} of its bound; want: 0 to 1; why: the omitted bands of the external window "
+            "are a small difference that is lost in the error of the subtraction, and Sigma_c of "
+            "single states would be arbitrary; fix: raise number_bands or the centroid count, or "
+            "set sigma_band_tail = false.")
+    return round(lo, 4), round(hi, 4)
+
+
 def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> BandTail:
     """Stage 1, before the W model: moments, static response, ``V~``."""
     from symmetry_maps import QirrOperator
@@ -917,6 +938,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
             window = _trial_moments(ops, full[1], stored[1], root, edge, orb.first_ry)
             del full, stored, moments
             tail.held["trials"] = [ritz_vectors(ops, window, g) for g in COMMON_POLES]
+            receipt["trial_range"] = _check_trial(
+                ops, window, tail.held["trials"][0], orb.first_ry / edge + COMMON_POLES[0], mesh_xy)
             tail.fields = fields
             jax.block_until_ready(tail.held["trials"])
             t = lap("trial functions", t)
