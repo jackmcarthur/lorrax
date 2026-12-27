@@ -629,3 +629,411 @@ def test_sphere_kernels_with_local_only_atom_alongside_nonlocal_atom():
     assert np.isfinite(left_out) and left_out <= tol, left_out
     assert np.isfinite(basis.basis).all() and np.isfinite(kernels).all()
     np.testing.assert_array_equal(kernels[:, :, 1], 0.0)
+
+
+def test_max_atom_projector_overlap_device_and_host_parity():
+    """Host sort-slice path and device segment_sum path match exact dense reference (< 1e-13)."""
+    rng = np.random.default_rng(77)
+    n_at, n_beta, n_s, n_r = 6, 4, 16, 48
+    beta = rng.standard_normal((n_at, n_beta, n_s))
+    # Build overlapping spheres with 3-way overlaps at several points.
+    indices = np.stack([np.arange(a * 6, a * 6 + n_s) % n_r for a in range(n_at)]).astype(np.int32)
+    counts = np.array([n_s, n_s - 2, n_s, n_s - 1, n_s, n_s - 3], dtype=int)
+    for a, c in enumerate(counts):
+        beta[a, :, c:] = 0.0
+    cover = btm.cover_table(indices, counts, n_r)
+    proj = btm.Projectors(
+        jnp.asarray(indices), jnp.zeros((n_at, n_s, 3)), jnp.asarray(beta),
+        jnp.zeros((n_at, 1, 1, n_beta, n_beta)), jnp.asarray(cover))
+
+    # Exact dense reference on full grid.
+    norms = np.linalg.norm(beta, axis=2, keepdims=True)
+    unit = np.where(norms > 1e-14, beta / np.where(norms > 1e-14, norms, 1.0), 0.0)
+    dense = np.zeros((n_at, n_beta, n_r), dtype=np.float64)
+    for a in range(n_at):
+        dense[a, :, indices[a, :counts[a]]] = unit[a, :, :counts[a]].T
+    want = 0.0
+    for a in range(n_at):
+        for b in range(a + 1, n_at):
+            want = max(want, float(np.linalg.norm(dense[a] @ dense[b].T, ord=2)))
+
+    got_host = btm.max_atom_projector_overlap(proj, beta_host=beta, cover_host=cover)
+    np.testing.assert_allclose(got_host, want, rtol=1e-13, atol=1e-13)
+
+    # Explicitly exercise the device chunked segment_sum path on CPU.
+    sentinel = n_at * n_s
+    rows = cover[cover[:, 1] < sentinel]
+    lo_as, hi_as, lo_ps, hi_ps = [], [], [], []
+    for i in range(rows.shape[1] - 1):
+        for j in range(i + 1, rows.shape[1]):
+            valid = rows[:, j] < sentinel
+            if not bool(valid.any()):
+                continue
+            a1, p1 = rows[valid, i] // n_s, rows[valid, i] % n_s
+            a2, p2 = rows[valid, j] // n_s, rows[valid, j] % n_s
+            swap = a1 > a2
+            lo_a, hi_a = np.where(swap, a2, a1), np.where(swap, a1, a2)
+            lo_p, hi_p = np.where(swap, p2, p1), np.where(swap, p1, p2)
+            diff = lo_a != hi_a
+            lo_as.append(lo_a[diff]); hi_as.append(hi_a[diff])
+            lo_ps.append(lo_p[diff]); hi_ps.append(hi_p[diff])
+    lo_a_all = np.concatenate(lo_as); hi_a_all = np.concatenate(hi_as)
+    lo_p_all = np.concatenate(lo_ps); hi_p_all = np.concatenate(hi_ps)
+    keys = lo_a_all * n_at + hi_a_all
+    order = np.argsort(keys)
+    keys_s = keys[order]
+    breaks = np.flatnonzero(keys_s[1:] != keys_s[:-1]) + 1
+    starts = np.concatenate(([0], breaks))
+    ends = np.concatenate((breaks, [keys_s.size]))
+    seg_ids = np.repeat(np.arange(starts.size, dtype=np.int32), ends - starts)
+    got_dev = btm._max_atom_projector_overlap_device(
+        jnp.asarray(beta), lo_a_all[order], lo_p_all[order],
+        hi_a_all[order], hi_p_all[order], seg_ids, int(starts.size))
+    np.testing.assert_allclose(got_dev, want, rtol=1e-13, atol=1e-13)
+
+
+def test_nonlocal_powers_real_paired_and_batched_parity():
+    """2-FFT real-paired and batched nonlocal_powers match 4-FFT complex reference (< 1e-13)."""
+    rng = np.random.default_rng(88)
+    grid = (8, 8, 8)
+    n_r = int(np.prod(grid))
+    cart_ortho = np.diag([0.7, 0.8, 0.9])
+    assert btm._is_t_even(grid, cart_ortho)
+    assert not btm._is_t_even(grid, CART)  # skew cell on even grid must NOT pair
+
+    v_loc = jnp.asarray(rng.standard_normal(grid))
+    # Build real-in-r-space projectors (strictly Hermitian on non-Nyquist cells).
+    n_at, n_beta = 3, 5
+    real_p = rng.standard_normal((n_at, n_beta, *grid))
+    z_full = np.fft.fftn(real_p, axes=(-3, -2, -1), norm="forward")
+    # Zero Nyquist planes so z(-G) = conj(z(G)) cleanly on cells.
+    z_full[:, :, grid[0] // 2, :, :] = 0.0
+    z_full[:, :, :, grid[1] // 2, :] = 0.0
+    z_full[:, :, :, :, grid[2] // 2] = 0.0
+    z_all = z_full.reshape(n_at, n_beta, n_r)
+    cells = np.arange(n_r, dtype=np.int32)
+    couplings = []
+    for _ in range(n_at):
+        m = rng.standard_normal((n_beta, n_beta))
+        couplings.append((0.5 * (m + m.T))[None, None].astype(np.complex128))
+    indices = np.stack([rng.choice(n_r, size=24, replace=False) for _ in range(n_at)]).astype(np.int32)
+    counts = np.array([24, 20, 18], dtype=np.int32)
+
+    # Compare z_is_real=True (2 FFTs) vs z_is_real=False (4 FFTs) on orthogonal cell.
+    b_ref_list, c_ref_list = [], []
+    for a in range(n_at):
+        b_c, c_c = btm.nonlocal_powers(
+            z_all[a], cells, couplings[a], v_loc, cart=cart_ortho, index=indices[a], z_is_real=False)
+        b_r, c_r = btm.nonlocal_powers(
+            z_all[a], cells, couplings[a], v_loc, cart=cart_ortho, index=indices[a], z_is_real=True)
+        np.testing.assert_allclose(b_r, b_c.real, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(c_r, c_c, rtol=1e-13, atol=1e-13)
+        b_c[:, counts[a]:] = 0.0
+        b_ref_list.append(b_c.real)
+        c_ref_list.append(c_c)
+
+    # Batched real-paired path matches per-atom complex reference to < 1e-13.
+    b_bat, c_bat = btm.nonlocal_powers_batch(
+        z_all, cells, couplings, v_loc, cart=cart_ortho,
+        indices=indices, counts=counts, z_is_real=True)
+    np.testing.assert_allclose(np.asarray(b_bat), np.stack(b_ref_list), rtol=1e-13, atol=1e-13)
+    for a in range(n_at):
+        np.testing.assert_allclose(c_bat[a], c_ref_list[a], rtol=1e-13, atol=1e-13)
+
+    # Skew cell on even grid safely runs 4-FFT complex path with exact parity.
+    b_sk_ref, c_sk_ref = btm.nonlocal_powers(
+        z_all[0], cells, couplings[0], v_loc, cart=CART, index=indices[0], z_is_real=False)
+    b_sk_got, c_sk_got = btm.nonlocal_powers(
+        z_all[0], cells, couplings[0], v_loc, cart=CART, index=indices[0], z_is_real=True)
+    np.testing.assert_allclose(b_sk_got, b_sk_ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(c_sk_got, c_sk_ref, rtol=1e-13, atol=1e-13)
+
+
+@pytest.mark.parametrize("nb,with_proj", [(4, True), (5, True), (5, False)])
+def test_orbital_functions_real_gamma_parity(nb, with_proj):
+    """2-for-1 real-orbital pairing at Gamma matches complex orbital_functions inside tables & values."""
+    rng = np.random.default_rng(101 + nb + int(with_proj))
+    grid = (8, 8, 8)
+    n_r = int(np.prod(grid))
+    # Build real orbitals strictly inside Nyquist (no Nyquist G-vectors).
+    gx = np.fft.fftfreq(grid[0], 1.0 / grid[0]).astype(int)
+    gy = np.fft.fftfreq(grid[1], 1.0 / grid[1]).astype(int)
+    gz = np.fft.fftfreq(grid[2], 1.0 / grid[2]).astype(int)
+    Gx, Gy, Gz = np.meshgrid(gx, gy, gz, indexing="ij")
+    inside = (np.abs(Gx) <= 2) & (np.abs(Gy) <= 2) & (np.abs(Gz) <= 2)
+    flat_idx = np.flatnonzero(inside.ravel()).astype(np.int32)
+    psi_r = rng.standard_normal((nb, 1, *grid))
+    coeff_box = np.fft.fftn(psi_r, axes=(-3, -2, -1), norm="forward")
+    coeff_box[:, :, ~inside] = 0.0
+    coeff = jnp.asarray(coeff_box.reshape(nb, 1, n_r)[:, :, flat_idx])
+    eps = jnp.asarray(rng.uniform(-1.0, 1.0, size=nb))
+
+    v_loc = jnp.asarray(rng.standard_normal(grid))
+    proj = None
+    if with_proj:
+        n_at, n_beta, n_s = 2, 3, 20
+        idx = np.stack([np.arange(0, n_s), np.arange(10, 10 + n_s)]).astype(np.int32)
+        beta = rng.standard_normal((n_at, n_beta, n_s))
+        m = rng.standard_normal((n_at, n_beta, n_beta))
+        coup = (0.5 * (m + np.swapaxes(m, -1, -2)))[:, None, None].astype(np.complex128)
+        proj = btm.Projectors(
+            jnp.asarray(idx), jnp.zeros((n_at, n_s, 3)), jnp.asarray(beta),
+            jnp.asarray(coup), jnp.asarray(btm.cover_table(idx, [n_s, n_s], n_r)))
+    # Test on skew CART even grid to verify exact Nyquist Hermitian symmetrization!
+    ham = btm.Hamiltonian(btm.box_momenta_device(grid, CART), jnp.asarray(CART), v_loc, proj)
+    index_dev = jnp.asarray(flat_idx)
+    g_c = btm.orbital_functions(coeff, index_dev, jnp.zeros(3), eps, ham)
+    g_r = btm.orbital_functions_real(coeff, index_dev, eps, ham)
+    g_r2 = btm.orbital_functions(coeff, index_dev, None, eps, ham, real_gamma=True)
+    assert not jnp.iscomplexobj(g_r)
+    np.testing.assert_array_equal(np.asarray(g_r), np.asarray(g_r2))
+
+    weights = jnp.asarray(rng.uniform(0.1, 1.0, size=(2, nb)))
+    th_c, sp_c = btm.add_tables(
+        jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)), jnp.zeros(2), g_c, weights)
+    th_r, sp_r = btm.add_tables(
+        jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)), jnp.zeros(2), g_r, weights)
+    np.testing.assert_allclose(np.asarray(th_r), np.asarray(th_c), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(sp_r), np.asarray(sp_c), rtol=1e-12, atol=1e-12)
+
+    pull = jnp.asarray(rng.standard_normal((2, btm.N_LEFT, btm.N_ORB, n_r)))
+    np.testing.assert_allclose(
+        np.asarray(btm.table_values(pull, g_r)),
+        np.asarray(btm.table_values(pull, g_c)),
+        rtol=1e-12, atol=1e-12,
+    )
+
+
+def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
+        cpu_mesh_2x2, monkeypatch):
+    """4-device parity (< 1e-11) for L2-tiled right_factors/pull_block (non-multiple n_r),
+    float64 real_rows(F), hoisted _mirrored(left), Gamma phase=None, and fused constant FFTs."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.sphere_fft import SphereBoxPlan
+    from gw import band_tail_fields as btf
+
+    rng = np.random.default_rng(20261227)
+    # Non-multiple n_r = 7 * 7 * 10 = 490 -> r_chunk = 256 exercises overlapping tail clamping!
+    grid = (7, 7, 10)
+    n_r = int(np.prod(grid))
+    g_raw = np.array([(i, j, k) for i in range(-2, 3) for j in range(-2, 3) for k in range(-2, 3)],
+                     dtype=np.int32)
+    n_g = len(g_raw)
+    pad = 3
+    g = np.concatenate([g_raw, np.zeros((pad, 3), dtype=np.int32)], axis=0)
+    live = np.concatenate([np.ones(n_g, dtype=bool), np.zeros(pad, dtype=bool)])
+    plan = SphereBoxPlan.from_gvecs(g_raw[:, 0], g_raw[:, 1], g_raw[:, 2], grid)
+
+    n_at, n_s, r = 2, 11, 3
+    at_idx = np.stack([rng.choice(n_r, size=n_s, replace=False) for _ in range(n_at)]).astype(np.int32)
+    at_pos = rng.uniform(-0.4, 0.4, size=(n_at, n_s, 3))
+    at_basis = rng.standard_normal((n_at, n_s, r))
+    atoms = btf.Atoms(
+        jnp.asarray(at_idx), jnp.asarray(at_pos), jnp.asarray(at_basis),
+        jnp.asarray(btm.cover_table(at_idx, [n_s, n_s], n_r)),
+    )
+    osets = []
+    for _ in range(2):
+        km = rng.standard_normal((3, n_at, r, r))
+        osets.append(btf.OrbitalSet(
+            jnp.asarray(rng.standard_normal((btm.N_LEFT, btm.N_ORB, n_r))),
+            jnp.asarray(rng.standard_normal((3, n_r))),
+            jnp.asarray(km + np.swapaxes(km, -1, -2)),
+        ))
+
+    def put(x, spec=P()):
+        return jax.tree.map(
+            lambda a: None if a is None else jax.device_put(jnp.asarray(a), NamedSharding(cpu_mesh_2x2, spec)),
+            x,
+        )
+
+    # 1. Fused constant_field_rows & fold_constant parity against un-fused reference + exact adjoint.
+    g_cart = jnp.asarray(btm.box_momenta(grid, CART))
+    cut = 2.1
+    got_const = np.asarray(btf.constant_field_rows(
+        osets[0].theta, osets[0].kernel, atoms, g_cart, grid=grid, long_waves=cut))
+    # Exact un-fused reference: compute divergence via separate FFTs then apply _low_pass.
+    first_box = np.asarray(btf._first_on_box(grid, g_cart))
+    def _div_ref(v_arr):
+        vg = np.fft.fftn(np.asarray(v_arr).reshape(btm.N_LEFT, *grid), axes=(-3, -2, -1))
+        return np.fft.ifftn(np.sum(np.conj(first_box) * vg, axis=0), axes=(-3, -2, -1)).real.reshape(n_r)
+    def _grad_ref(s_arr):
+        sg = np.fft.fftn(np.asarray(s_arr).reshape(*grid), axes=(-3, -2, -1))
+        return np.fft.ifftn(first_box * sg[None], axes=(-3, -2, -1)).real.reshape(btm.N_LEFT, n_r)
+    one_at = np.sum(at_basis, axis=1)
+    atom_c = n_r * np.asarray(btm.spread(
+        jnp.asarray(np.einsum("asr,parq,aq->pas", at_basis, np.asarray(osets[0].kernel), one_at)),
+        atoms.cover,
+    ))
+    c_raw_ref = np.stack([
+        np.asarray(osets[0].theta[0, 1]) + atom_c[0],
+        _div_ref(osets[0].theta[:, 1]) + atom_c[1],
+        _div_ref(osets[0].theta[:, 5]) + atom_c[2],
+    ], axis=0)
+    c_ref = np.asarray(btf._low_pass(jnp.asarray(c_raw_ref), grid, g_cart, cut))
+    np.testing.assert_allclose(got_const, c_ref, rtol=1e-12, atol=1e-12 * np.abs(c_ref).max())
+
+    # Exact un-fused fold_constant + exact linear adjoint test <const(th, K), c> == <(th, K), fold(c)>.
+    c_in = jnp.asarray(rng.standard_normal((2, 3, n_r)))
+    t0_in = jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r), dtype=jnp.float64)
+    k0_in = jnp.zeros((2, 3, n_at, r, r), dtype=jnp.float64)
+    got_t, got_k = btf.fold_constant(t0_in, c_in, k0_in, atoms, g_cart, grid=grid, long_waves=cut)
+    c_lp = np.asarray(btf._low_pass(c_in, grid, g_cart, cut))
+    ref_t = np.zeros_like(np.asarray(t0_in))
+    for e_i in range(2):
+        ref_t[e_i, 0, 1] += c_lp[e_i, 0]
+        ref_t[e_i, :, 1] += _grad_ref(c_lp[e_i, 1])
+        ref_t[e_i, :, 5] += _grad_ref(c_lp[e_i, 2])
+    np.testing.assert_allclose(np.asarray(got_t), ref_t, rtol=1e-12, atol=1e-12 * np.abs(ref_t).max())
+    lhs_adj = float(np.sum(got_const * np.asarray(c_in[0])))
+    rhs_adj = float(np.sum(np.asarray(osets[0].theta) * np.asarray(got_t[0]))
+                    + np.sum(np.asarray(osets[0].kernel) * np.asarray(got_k[0])))
+    np.testing.assert_allclose(lhs_adj, rhs_adj, rtol=1e-12, atol=1e-12 * abs(lhs_adj))
+
+    # 2. L2-tiled right_factors & pull_block on non-multiple n_r = 490 (r_chunk = 256 vs untiled).
+    n_mu = 8
+    block = 2
+    for q_crys, skip_zero in [(np.array([0.0, 0.0, 0.0]), True),
+                              (np.array([0.0, 0.0, 0.0]), False),
+                              (np.array([0.5, 0.0, 0.0]), False),
+                              (np.array([0.25, 0.0, 0.0]), False)]:
+        waves_np, paired = btf.make_waves(
+            q_crys, g, live, cart=CART, plan=plan, position=at_pos, skip_zero_phase=skip_zero)
+        if skip_zero and np.all(q_crys == 0.0):
+            assert waves_np.phase is None
+        waves_j = jax.tree.map(lambda a: None if a is None else jnp.asarray(a), waves_np)
+        f = (rng.standard_normal((n_mu, n_g + pad)) + 1j * rng.standard_normal((n_mu, n_g + pad))) * live
+        if paired:
+            f = 0.5 * (f + np.conj(f[:, waves_np.partner]))
+        s_mat = rng.standard_normal((4, n_mu, n_mu)) + (0.0 if paired else 1j * rng.standard_normal((4, n_mu, n_mu)))
+        y_ref = np.einsum("kmn,ng->kmg", np.conj(s_mat), f)
+
+        # Untiled vs multi-chunk tiled right_factors & pull_block (with atoms and without atoms)
+        for cur_atoms in (atoms, None):
+            with monkeypatch.context() as mp:
+                mp.setattr(btf, "_R_L2_TARGET_BYTES", 1 << 30)
+                rf_untiled = np.asarray(btf.right_factors(jnp.asarray(f), waves_j, osets, cur_atoms, plan))
+                pb_untiled = btf.pull_block(
+                    btf.empty_pull(n_r, cur_atoms), jnp.asarray(y_ref), jnp.asarray(f), waves_j, cur_atoms, plan)
+                mp.setattr(btf, "_R_L2_TARGET_BYTES", 1)
+                rf_tiled = np.asarray(btf.right_factors(jnp.asarray(f), waves_j, osets, cur_atoms, plan))
+                pb_tiled = btf.pull_block(
+                    btf.empty_pull(n_r, cur_atoms), jnp.asarray(y_ref), jnp.asarray(f), waves_j, cur_atoms, plan)
+            np.testing.assert_allclose(rf_tiled, rf_untiled, rtol=1e-13, atol=1e-13 * np.abs(rf_untiled).max())
+            np.testing.assert_allclose(np.asarray(pb_tiled.table), np.asarray(pb_untiled.table),
+                                       rtol=1e-13, atol=1e-13 * np.abs(np.asarray(pb_untiled.table)).max())
+            if cur_atoms is not None:
+                np.testing.assert_allclose(np.asarray(pb_tiled.kernel), np.asarray(pb_untiled.kernel),
+                                           rtol=1e-13, atol=1e-13 * np.abs(np.asarray(pb_untiled.kernel)).max())
+
+        # 3. 4-device moment_program & pull_program + finish_pull_program (real_rows f64 + complex128,
+        #    hoisted vs unhoisted _mirrored(left)).
+        w_on = put(waves_np)
+        s_on = tuple(put(s) for s in osets)
+        a_on = put(atoms)
+        rf_exact = np.asarray(btf.right_factors(jnp.asarray(f), waves_j, osets, atoms, plan))
+        want_m = np.conj(np.swapaxes(np.einsum("mx,sknx->skmn", np.conj(f), rf_exact), 2, 3)).reshape(
+            -1, n_mu, n_mu)
+        if paired:
+            want_m = want_m.real
+
+        f_inputs = [put(f[None], P(None, ("x", "y"), None))]
+        if paired:
+            # Verify field_even_real_program + from_real_rows_program on 4 devices!
+            z_raw = (rng.standard_normal((n_mu, n_g + pad)) + 1j * rng.standard_normal((n_mu, n_g + pad))) * live
+            v_sc = np.abs(rng.standard_normal(n_g + pad)) + 0.5
+            h_m = rng.standard_normal((n_mu, n_mu))
+            h_m = 0.5 * (h_m + h_m.T)
+            z_d = put(z_raw[None], P(None, ("x", "y"), None))
+            v_d = put(v_sc[None], P())
+            h_d = put(h_m[None], P(None, "x", "y"))
+            f_c = btf.field_program(cpu_mesh_2x2)(z_d, h_d, v_d)
+            f_ev, odd_ref = btf.even_program(cpu_mesh_2x2)(f_c, w_on.partner)
+            f_rr, odd_got = btf.field_even_real_program(cpu_mesh_2x2)(z_d, h_d, v_d, w_on.partner)
+            assert f_rr.dtype == jnp.float64
+            np.testing.assert_allclose(np.asarray(odd_got), np.asarray(odd_ref), rtol=1e-12, atol=1e-13)
+            f_back = btf.from_real_rows_program(cpu_mesh_2x2)(f_rr, w_on.partner)
+            np.testing.assert_allclose(np.asarray(f_back), np.asarray(f_ev), rtol=1e-12, atol=1e-12)
+            # Also feed float64 real_rows(f) directly into moment_program and pull_program!
+            f_r64 = put(btf.real_rows(f)[None], P(None, ("x", "y"), None))
+            f_inputs.append(f_r64)
+
+        for f_dev in f_inputs:
+            for cap_val in (1 << 30, 1):
+                btf.moment_program.cache_clear()
+                with monkeypatch.context() as mp:
+                    mp.setattr(btf, "_R_SUPER_TILE_BYTES", 1)  # force multi-super-tile
+                    mp.setattr(btf, "_R_L2_TARGET_BYTES", 1)   # force multi-r_chunk
+                    import runtime.tiles as _lxt
+                    mp.setattr(_lxt, "TILE_BYTES", cap_val)    # test hoisted vs unhoisted _mirrored(left)
+                    got_m = btf.moment_program(cpu_mesh_2x2, plan, block, paired, 2, True)(
+                        f_dev, w_on, s_on, a_on)
+                np.testing.assert_allclose(
+                    np.asarray(got_m), want_m, rtol=1e-11, atol=1e-11 * np.abs(want_m).max())
+
+        # pull_program + finish_pull_program on 4 devices
+        acc_ref = btf.pull_block(
+            btf.empty_pull(n_r, atoms), jnp.asarray(y_ref), jnp.asarray(f), waves_j, atoms, plan)
+        assert len(jax.tree.leaves(acc_ref)) == 2
+        assert acc_ref.t0.shape == (n_r,) and acc_ref.t1.shape == (5, n_r)
+        assert len(acc_ref.t2) == 5 and len(acc_ref.t3) == 5
+        ref_tabs = btf.pulled_tables(acc_ref)
+        s_dev = put(s_mat, P(None, "x", "y"))
+        for f_dev in f_inputs:
+            btf.pull_program.cache_clear()
+            with monkeypatch.context() as mp:
+                mp.setattr(btf, "_R_L2_TARGET_BYTES", 1)
+                acc_loc = btf.empty_pull_program(cpu_mesh_2x2, n_r, (n_at, r))()
+                acc_loc = btf.pull_program(cpu_mesh_2x2, plan, block, paired, True)(
+                    acc_loc, f_dev, s_dev, w_on, a_on)
+                got_tabs = btf.finish_pull_program(cpu_mesh_2x2)(acc_loc)
+            for g_t, r_t in zip(got_tabs, ref_tabs):
+                np.testing.assert_allclose(
+                    np.asarray(g_t), np.asarray(r_t),
+                    rtol=1e-11, atol=1e-11 * max(1.0, float(np.abs(np.asarray(r_t)).max())))
+    btf.moment_program.cache_clear()
+    btf.pull_program.cache_clear()
+
+
+def test_negate_box_cells_and_z_inversion_error_edge_cases():
+    """Verify negate_box_cells involution/empty handling and sparse z_inversion_error edge cases."""
+    from common.gvec_fft_box import negate_box_cells
+
+    # Empty array & arbitrary shape preservation
+    empty = negate_box_cells(np.empty((0, 3), dtype=np.int32), (6, 5, 4))
+    assert empty.shape == (0, 3) and empty.dtype == np.int32
+
+    # Even and odd grids: -(-G) == G, G=0 maps to 0, Nyquist self-negates.
+    for grid in ((6, 4, 8), (5, 7, 3)):
+        n_r = int(np.prod(grid))
+        all_c = np.arange(n_r, dtype=np.int32)
+        neg = negate_box_cells(all_c, grid)
+        assert neg.dtype == np.int32 and neg[0] == 0
+        np.testing.assert_array_equal(negate_box_cells(neg, grid), all_c)
+        c3 = np.unravel_index(all_c, grid)
+        n3 = np.unravel_index(neg, grid)
+        for ax, n in enumerate(grid):
+            np.testing.assert_array_equal((c3[ax] + n3[ax]) % n, 0)
+
+    # Sparse z_inversion_error: Hermitian -> ~0, broken -> >0.1, unclosed cells -> 1.0, empty -> 0.0.
+    grid = (6, 6, 6)
+    n_r = int(np.prod(grid))
+    rng = np.random.default_rng(42)
+    real_r = rng.standard_normal((2, 3, *grid))
+    z_box = np.fft.fftn(real_r, axes=(-3, -2, -1), norm="forward").reshape(2, 3, n_r)
+    all_c = np.arange(n_r, dtype=np.int32)
+    assert btm.z_inversion_error(z_box, all_c, grid) < 1.0e-13
+    assert btm.z_inversion_error(np.zeros((0, 3, n_r), np.complex128), all_c, grid) == 0.0
+    assert btm.z_inversion_error(np.zeros((2, 3, n_r), np.complex128), all_c, grid) == 0.0
+
+    # Non-Hermitian Z (imaginary real-space part) -> error > 0.1
+    z_bad = z_box + 0.5j * np.fft.fftn(rng.standard_normal((2, 3, *grid)),
+                                       axes=(-3, -2, -1), norm="forward").reshape(2, 3, n_r)
+    assert btm.z_inversion_error(z_bad, all_c, grid) > 0.1
+
+    # Cells not closed under -G -> returns 1.0 cleanly (disables real pairing).
+    unclosed = np.array([0, 1, 2], dtype=np.int32)  # -1 = 5 is missing
+    assert btm.z_inversion_error(z_box[:, :, unclosed], unclosed, grid) == 1.0
+    # Out-of-box pad cell -> returns 1.0 cleanly.
+    padded = np.array([0, n_r], dtype=np.int32)
+    assert btm.z_inversion_error(z_box[:, :, :2], padded, grid) == 1.0

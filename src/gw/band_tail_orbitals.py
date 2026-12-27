@@ -25,6 +25,21 @@ _RANKS = P(("x", "y"))
 _WIDTH = 16                             # bands per block at most
 
 
+def _scatter_u_step_host(u_view: np.ndarray, part_view: np.ndarray, step: int) -> None:
+    """Copy one step's ``(own_at, 2, ranks, width, ns, n_s)`` into ``u_view[:, :, :, step]``."""
+    # Parallelize across own_at via the shared bounded host pool when large enough to amortize dispatch.
+    n_at = int(part_view.shape[0])
+    if n_at >= 2 and int(part_view.nbytes) >= (4 << 20):
+        from common.collectives import _host_pool_map
+
+        def _copy_atom(a: int) -> None:
+            u_view[a, :, :, step] = part_view[a]
+
+        _host_pool_map(_copy_atom, range(n_at), workers=min(8, n_at))
+    else:
+        u_view[:, :, :, step] = part_view
+
+
 def process_world(mesh) -> int:
     """Number of host processes spanning ``mesh`` (1 on single-process multi-device meshes)."""
     local = getattr(mesh, "local_devices", None)
@@ -32,7 +47,7 @@ def process_world(mesh) -> int:
     return max(1, int(mesh.size) // max(1, n_local))
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
 def _density_program(plan):
     def _step(rho, coeff, index, weights):
         psi = plan.compact_to_rbox(plan.scatter_to_compact(coeff, index, compact_index=True),
@@ -43,14 +58,17 @@ def _density_program(plan):
     return jax.jit(_step, donate_argnums=(0,))
 
 
-@lru_cache(maxsize=8)
-def _table_program(plan, has_at: bool):
+@lru_cache(maxsize=16)
+def _table_program(plan, has_at: bool, pair_real: bool = False):
     def _step(theta, spill, diag_abs, diag_sq, coeff, index, k_crys, eps, weights, ham, at):
         """One block into the tables; its ``psi`` and ``(H - eps) psi`` at the points ``at``."""
-        g = btm.orbital_functions(coeff, index, k_crys, eps, ham, plan=plan)
+        g = btm.orbital_functions(coeff, index, k_crys, eps, ham, plan=plan, real_gamma=pair_real)
         new, spill = btm.add_tables(theta[0], spill, g, weights)
         left = btm.remainder(g)
-        diag = jnp.sum(jnp.mean(g[0].real * left.real + g[0].imag * left.imag, axis=-1), axis=-1)
+        if pair_real:
+            diag = jnp.sum(jnp.mean(g[0] * left, axis=-1), axis=-1)
+        else:
+            diag = jnp.sum(jnp.mean(g[0].real * left.real + g[0].imag * left.imag, axis=-1), axis=-1)
         abs_w = jnp.abs(weights)
         diag_abs = diag_abs + abs_w @ jnp.abs(diag)
         diag_sq = diag_sq + abs_w @ (diag * diag)
@@ -59,18 +77,18 @@ def _table_program(plan, has_at: bool):
             return theta, spill, diag_abs, diag_sq, None
         # Gather sphere points before stacking to avoid a full-grid 2x stack buffer.
         psi_at = jnp.take(g[0], at, axis=-1)                        # (nb, ns, n_at, n_s)
-        rem_at = 2.0 * (jnp.take(g[15], at, axis=-1) - jnp.take(g[1], at, axis=-1))
+        rem_at = jnp.take(left, at, axis=-1)
         values = jnp.stack([psi_at, rem_at], axis=0)                # (2, nb, ns, n_at, n_s)
         return theta, spill, diag_abs, diag_sq, jnp.transpose(values, (3, 0, 1, 2, 4))
 
     return jax.jit(_step, donate_argnums=(0, 1, 2, 3))
 
 
-@lru_cache(maxsize=8)
-def _value_program(plan):
+@lru_cache(maxsize=16)
+def _value_program(plan, pair_real: bool = False):
     def _step(pull, coeff, index, k_crys, eps, ham):
-        return btm.table_values(
-            pull, btm.orbital_functions(coeff, index, k_crys, eps, ham, plan=plan))
+        g = btm.orbital_functions(coeff, index, k_crys, eps, ham, plan=plan, real_gamma=pair_real)
+        return btm.table_values(pull, g)
 
     return jax.jit(_step)
 
@@ -131,6 +149,7 @@ class OrbitalBlocks:
     own: list = field(default_factory=list)      # (k, coeff (width, ns, n_G)) per step
     plan: object = None
     _compact_index: np.ndarray | None = field(default=None, repr=False)
+    _real_gamma_ok: bool | None = field(default=None, repr=False)
 
     def __post_init__(self):
         from common.fft_helpers import SphereBoxPlan
@@ -139,6 +158,61 @@ class OrbitalBlocks:
                 self.grid)
         if self._compact_index is None:
             self._compact_index = self.plan.compact_box_index_np(self.index)
+
+    def _can_pair_real_gamma(self, ham: btm.Hamiltonian | None = None) -> bool:
+        """Cross-rank agreed check for 2-for-1 real-orbital pairing at Gamma (``k = 0, ns = 1``)."""
+        if self._real_gamma_ok is None:
+            local_ok = False
+            if (self.width >= 2
+                    and self.k_crys.shape[0] == 1
+                    and float(np.max(np.abs(self.k_crys))) < 1.0e-12
+                    and len(self.own) > 0
+                    and int(self.own[0][1].shape[1]) == 1):
+                from common.gvec_fft_box import negate_box_cells
+                grid_t = tuple(int(x) for x in self.grid)
+                n_r = grid_t[0] * grid_t[1] * grid_t[2]
+                idx0 = np.asarray(self.index[0], dtype=np.int32)
+                live_g = (idx0 >= 0) & (idx0 < n_r)
+                g_live = idx0[live_g]
+                coords = np.unravel_index(g_live, grid_t)
+                has_nyq = any(
+                    n % 2 == 0 and bool(np.any(c == n // 2)) for c, n in zip(coords, grid_t))
+                if not has_nyq and g_live.size > 0:
+                    neg_g = negate_box_cells(g_live, grid_t)
+                    order = np.argsort(g_live)
+                    g_sorted = g_live[order]
+                    pos = np.searchsorted(g_sorted, neg_g)
+                    pos_c = np.minimum(pos, g_sorted.size - 1)
+                    matched = (pos < g_sorted.size) & (g_sorted[pos_c] == neg_g)
+                    inv_pos = order[pos_c]
+                    peak = 0.0
+                    max_odd = 0.0
+                    for _, coeff in self.own:
+                        c_live = np.asarray(coeff)[:, 0, live_g]
+                        if c_live.size == 0:
+                            continue
+                        peak = max(peak, float(np.max(np.abs(c_live))))
+                        if bool(matched.any()):
+                            diff = c_live[:, matched] - np.conj(c_live[:, inv_pos[matched]])
+                            max_odd = max(max_odd, float(np.max(np.abs(diff))))
+                        if not bool(matched.all()):
+                            max_odd = max(max_odd, float(np.max(np.abs(c_live[:, ~matched]))))
+                    local_ok = (peak <= 1.0e-30) or (max_odd <= 1.0e-10 * peak)
+            if self.ranks > 1:
+                from common.collectives import reduce_scalar_processes
+                self._real_gamma_ok = bool(
+                    reduce_scalar_processes(1.0 if local_ok else 0.0, op="min") > 0.5)
+            else:
+                self._real_gamma_ok = bool(local_ok)
+        if not self._real_gamma_ok:
+            return False
+        if ham is not None and ham.projectors is not None:
+            coup = ham.projectors.coupling
+            if jnp.iscomplexobj(coup):
+                c_max = float(jnp.max(jnp.abs(coup)))
+                if c_max > 0.0 and float(jnp.max(jnp.abs(coup.imag))) > 1.0e-12 * c_max:
+                    return False
+        return True
 
     @property
     def ranks(self) -> int:
@@ -170,7 +244,8 @@ class OrbitalBlocks:
             yield (step, jnp.asarray(coeff), jnp.asarray(self._compact_index[k]),
                    jnp.asarray(self.k_crys[k]))
 
-    def density(self, occupations, cell_volume: float, spin_factor: float) -> np.ndarray:
+    def density(self, occupations, cell_volume: float, spin_factor: float, *,
+                on_device: bool = False):
         """``rho(r)`` in e/bohr^3 on the FFT grid, on every rank."""
         weights = self.per_slot(occupations)
         rho = jnp.zeros(self.grid)
@@ -178,19 +253,25 @@ class OrbitalBlocks:
         for step, coeff, index, _ in self._blocks():
             rho = density_fn(rho, coeff, index, jnp.asarray(weights[self.own_slots(step)]))
         scale = float(spin_factor) / (len(self.k_crys) * float(cell_volume))
+        if on_device:
+            if process_world(self.mesh) == 1:
+                return rho * scale
+            red = _reduced(rho[None], self.mesh)
+            return red.addressable_data(0) * scale
         return _summed(rho, self.mesh) * scale
 
     def tables(self, sets, ham: btm.Hamiltonian, *, n_at_padded: int | None = None,
-               return_diag: bool = False):
+               return_diag: bool = False, u_on_device: bool = False):
         """Tables of the orbital sets ``(set, n_k, n)`` and the values on the own atoms.
 
         Returns ``theta (set, N_LEFT, N_ORB, n_r)`` and ``spill (set,)`` summed over the
-        ranks, divided by ``N_k``, and ``u (own atom, 2, slot, ns, n_s)`` on the host: the
-        periodic parts of ``psi`` and ``(H - eps) psi`` for the atoms of this rank's share of
+        ranks, divided by ``N_k``, and ``u (own atom, 2, slot, ns, n_s)`` on the host (or
+        on device when ``u_on_device=True`` and within device budget): the periodic parts
+        of ``psi`` and ``(H - eps) psi`` for the atoms of this rank's share of
         ``n_at_padded`` rows (None: no projectors).  When ``return_diag=True``, also appends
         ``(diag_abs, diag_sq)`` weighted per-band ``<H - eps>`` diagnostics.
         """
-        from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, tile_units
+        from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, static_cap_bytes, tile_units
         sets = np.asarray(sets, float) / len(self.k_crys)
         weights, eps = self.per_slot(sets), self.per_slot(self.energy)
         theta = jnp.zeros((1, len(sets), btm.N_LEFT, btm.N_ORB, int(np.prod(self.grid))))
@@ -198,10 +279,26 @@ class OrbitalBlocks:
         diag_abs = jnp.zeros(len(sets))
         diag_sq = jnp.zeros(len(sets))
         u = None
+        u_view = None
+        parts_dev = None
         at = None if n_at_padded is None else ham.projectors.index
         ranks = self.ranks
         slots = ranks * self.width
-        table_fn = _table_program(self.plan, at is not None)
+        pair_real = self._can_pair_real_gamma(ham)
+        table_fn = _table_program(self.plan, at is not None, pair_real=pair_real)
+
+        keep_u_dev = False
+        if at is not None and u_on_device:
+            own_atoms = int(n_at_padded) // ranks
+            ns_u = int(self.own[0][1].shape[1]) if self.own else 1
+            n_s_u = int(at.shape[1])
+            elem_b = 8 if pair_real else 16
+            total_u_bytes = own_atoms * 2 * (self.steps * slots) * ns_u * n_s_u * elem_b
+            dev_u_cap = min(int(static_cap_bytes(0.08, default=512 << 20)), 1 << 30)
+            keep_u_dev = (total_u_bytes <= dev_u_cap)
+            if keep_u_dev:
+                parts_dev = []
+
         for step, coeff, index, k in self._blocks():
             own = self.own_slots(step)
             theta, spill, diag_abs, diag_sq, values = table_fn(
@@ -212,16 +309,18 @@ class OrbitalBlocks:
                 if pad > 0:
                     values = jnp.pad(values, ((0, pad), (0, 0), (0, 0), (0, 0), (0, 0)))
                 if ranks == 1:
-                    part = np.asarray(values)
+                    part_dev = values
                 else:
                     own_atoms = int(n_at_padded) // ranks
+                    elem_f = 8.0 if pair_real else 16.0
                     bytes_per_own_atom = (
-                        16.0 * ranks * 2 * int(values.shape[2]) * int(values.shape[3])
+                        elem_f * ranks * 2 * int(values.shape[2]) * int(values.shape[3])
                         * int(values.shape[4]))
                     a_chunk = tile_units(bytes_per_own_atom, own_atoms,
                                          cap_bytes=PJRT_DOUBLE_BUF_BYTES, balanced=True)
                     if a_chunk >= own_atoms:
-                        part = _tile(_to_atom_owners(self.mesh)(_global(values, 2, self.mesh)))
+                        a2a = _to_atom_owners(self.mesh)(_global(values, 2, self.mesh))
+                        part_dev = a2a.addressable_shards[0].data
                     else:
                         v_by_rank = values.reshape(ranks, own_atoms, *values.shape[1:])
                         chunks = []
@@ -229,32 +328,62 @@ class OrbitalBlocks:
                             a1 = min(a0 + a_chunk, own_atoms)
                             sub = v_by_rank[:, a0:a1].reshape(
                                 ranks * (a1 - a0), *values.shape[1:])
-                            chunks.append(
-                                _tile(_to_atom_owners(self.mesh)(_global(sub, 2, self.mesh))))
-                        part = np.concatenate(chunks, axis=0)
-                if u is None:
-                    u = np.empty((*part.shape[:2], self.steps * slots, *part.shape[3:]), part.dtype)
-                for r in range(ranks):
-                    dst = (r * self.steps + step) * self.width
-                    u[:, :, dst:dst + self.width] = part[:, :, r * self.width:(r + 1) * self.width]
+                            a2a = _to_atom_owners(self.mesh)(_global(sub, 2, self.mesh))
+                            chunks.append(a2a.addressable_shards[0].data if keep_u_dev else _tile(a2a))
+                        part_dev = (jnp.concatenate(chunks, axis=0)
+                                    if keep_u_dev else np.concatenate(chunks, axis=0))
+                if keep_u_dev:
+                    parts_dev.append(part_dev)
+                else:
+                    part = np.asarray(part_dev)
+                    if self.steps == 1:
+                        u = part
+                    else:
+                        if u is None:
+                            u = np.empty((*part.shape[:2], self.steps * slots, *part.shape[3:]),
+                                         part.dtype)
+                            u_view = u.reshape(
+                                *part.shape[:2], ranks, self.steps, self.width, *part.shape[3:])
+                        part_view = part.reshape(
+                            *part.shape[:2], ranks, self.width, *part.shape[3:])
+                        _scatter_u_step_host(u_view, part_view, step)
+
+        if keep_u_dev and parts_dev:
+            if len(parts_dev) == 1:
+                u = parts_dev[0]
+            else:
+                p0 = parts_dev[0]
+                reshaped = [p.reshape(*p.shape[:2], ranks, self.width, *p.shape[3:])
+                            for p in parts_dev]
+                u = jnp.stack(reshaped, axis=3).reshape(
+                    *p0.shape[:2], self.steps * slots, *p0.shape[3:])
+
         theta_out = _reduced(theta, self.mesh)
-        spill_out = _summed(spill, self.mesh)
         if return_diag:
-            return (theta_out, spill_out, u,
-                    _summed(diag_abs, self.mesh), _summed(diag_sq, self.mesh))
+            # Stack [spill, diag_abs, diag_sq] into 1 scalar collective instead of 3.
+            scalars = _summed(jnp.stack([spill, diag_abs, diag_sq], axis=0), self.mesh)
+            return theta_out, scalars[0], u, scalars[1], scalars[2]
+        spill_out = _summed(spill, self.mesh)
         return theta_out, spill_out, u
 
     def values(self, pull, ham: btm.Hamiltonian) -> np.ndarray:
         """:func:`band_tail_moments.table_values` of every orbital: ``(e, n_k, n)``."""
         from common.collectives import gather_indexed_blocks
-        eps, out, places = self.per_slot(self.energy), [], []
-        value_fn = _value_program(self.plan)
+        pull_dev = jnp.asarray(pull)
+        eps, out_dev, places = self.per_slot(self.energy), [], []
+        pair_real = self._can_pair_real_gamma(ham)
+        value_fn = _value_program(self.plan, pair_real=pair_real)
         for step, coeff, index, k in self._blocks():
-            out.append(np.asarray(value_fn(pull, coeff, index, k,
-                                           jnp.asarray(eps[self.own_slots(step)]), ham)))
+            out_dev.append(value_fn(pull_dev, coeff, index, k,
+                                    jnp.asarray(eps[self.own_slots(step)]), ham))
             places.append(self.rank * self.steps + step)
-        n_blocks = self.steps * self.ranks
-        got = gather_indexed_blocks(np.stack(out), np.asarray(places), n_blocks)
+        # Single host sync after all steps complete on device.
+        local_np = np.asarray(jnp.stack(out_dev, axis=0))
+        if self.ranks == 1:
+            got = local_np
+        else:
+            n_blocks = self.steps * self.ranks
+            got = gather_indexed_blocks(local_np, np.asarray(places), n_blocks)
         return self.from_slots(np.moveaxis(got, 0, 1).reshape(got.shape[1], -1))
 
 
@@ -284,18 +413,23 @@ def _summed(a, mesh) -> np.ndarray:
     return np.asarray(a) if process_world(mesh) == 1 else _tile(_reduced(a[None], mesh))
 
 
-def load_orbital_blocks(wfn, energy, *, mesh, grid, per_orbital_bytes: float) -> OrbitalBlocks:
+def load_orbital_blocks(wfn, energy, *, mesh, grid, per_orbital_bytes: float,
+                        cap_bytes: float | None = None) -> OrbitalBlocks:
     """Read this rank's contiguous blocks of the lowest ``energy.shape[1]`` bands.
 
     ``per_orbital_bytes`` is what one orbital costs in the widest sweep; it sets the width
-    of the blocks, alike on every rank.
+    of the blocks, alike on every rank.  ``cap_bytes`` overrides the memory budget ceiling
+    (defaults to ``static_cap_bytes(0.08, default=TILE_BYTES)``).
     """
     from common.collectives import process_rank
-    from runtime.tiles import tile_units
+    from runtime.tiles import TILE_BYTES, static_cap_bytes, tile_units
     n_k, n = energy.shape
     ranks = process_world(mesh)
+    cap = float(static_cap_bytes(0.08, default=int(TILE_BYTES))
+                if cap_bytes is None else cap_bytes)
     # Cap width by ceil(n_k * n / ranks) so Gamma-only supercells utilize all GPUs.
-    width = min(_WIDTH, tile_units(per_orbital_bytes, n), max(1, -(-(n_k * n) // ranks)))
+    width = min(_WIDTH, tile_units(per_orbital_bytes, n, cap_bytes=cap),
+                max(1, -(-(n_k * n) // ranks)))
     blocks = [(k, lo) for k in range(n_k) for lo in range(0, n, width)]
     steps = -(-len(blocks) // ranks)
     blocks += [(-1, 0)] * (steps * ranks - len(blocks))

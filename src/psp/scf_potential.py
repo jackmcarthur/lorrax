@@ -90,17 +90,20 @@ def build_dft_potentials(
     nspinor = int(mf.nspinor)
     t0 = time.perf_counter()
 
+    from psp.species import extract_species
+    has_nlcc = any(sp.has_nlcc for sp in extract_species(pseudos))
     V_loc, rho_core, rho_core_G = build_ionic_and_core(
-        mf, pseudos, fft_grid, truncation_2d=truncation_2d)
+        mf, pseudos, fft_grid, truncation_2d=truncation_2d, need_core=has_nlcc)
     rho_val = jnp.asarray(rho_val, dtype=jnp.float64)
     nx, ny, nz = int(fft_grid[0]), int(fft_grid[1]), int(fft_grid[2])
     G_cart = build_G_cart(nx, ny, nz,
                           float(mf.blat) * np.asarray(mf.bvec, dtype=float))
+    blat_dev = jnp.asarray(float(mf.blat), dtype=jnp.float64)
     if magnetization is None:
         V_H, V_xc = compute_V_H_and_V_xc(
             rho_val, rho_core, rho_core_G, G_cart,
             jnp.asarray(mf.bdot, dtype=jnp.float64),
-            jnp.asarray(mf.bvec, dtype=jnp.float64), mf.blat,
+            jnp.asarray(mf.bvec, dtype=jnp.float64), blat_dev,
             truncation_2d=truncation_2d)
         V_scf = build_V_scf(V_loc, V_H, V_xc)
     else:
@@ -108,8 +111,9 @@ def build_dft_potentials(
             rho_val, rho_core, rho_core_G,
             jnp.asarray(magnetization, dtype=jnp.float64), G_cart,
             jnp.asarray(mf.bdot, dtype=jnp.float64),
-            jnp.asarray(mf.bvec, dtype=jnp.float64), mf.blat,
-            ecutrho=float(mf.ecutrho), truncation_2d=truncation_2d)
+            jnp.asarray(mf.bvec, dtype=jnp.float64), blat_dev,
+            ecutrho=jnp.asarray(float(mf.ecutrho), dtype=jnp.float64),
+            truncation_2d=truncation_2d)
         V_scf = build_V_scf(V_loc, V_H, V_xc, B_xc)
     # j-resolved vs j-averaged V_NL is read inside build_vnl_setup from
     # ``mf.spinorbit`` (QE <spinorbit>, from the .save or the schema that

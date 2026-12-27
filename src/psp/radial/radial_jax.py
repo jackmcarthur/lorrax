@@ -22,7 +22,6 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.scipy.special import erf
 from psp.radial_tables import erf_np, spherical_jn_np
 
 
@@ -131,6 +130,26 @@ def interp_uniform_np(
     return np.where(mask, out, 0.0)
 
 
+def _linear_interp_uniform_jax(
+    q: jax.Array,
+    q0: float,
+    dq: float,
+    table: jax.Array,
+    *,
+    zero_exterior: bool,
+) -> jax.Array:
+    n_q = int(table.shape[-1])
+    idx_f = (q / dq) if (isinstance(q0, (int, float)) and q0 == 0.0) else ((q - q0) / dq)
+    idx = jnp.clip(jnp.floor(idx_f).astype(jnp.int32), 0, max(n_q - 2, 0))
+    idx1 = jnp.minimum(idx + 1, max(n_q - 1, 0))
+    t = jnp.clip(idx_f - idx.astype(q.dtype), 0.0, 1.0)
+    out = (1.0 - t) * jnp.take(table, idx, axis=-1) + t * jnp.take(table, idx1, axis=-1)
+    if zero_exterior:
+        q_max = q0 + dq * (n_q - 1)
+        out = jnp.where((q >= q0) & (q <= q_max), out, 0.0)
+    return out
+
+
 @jax.jit
 def interp_uniform_jax(
     q: jax.Array,
@@ -145,18 +164,122 @@ def interp_uniform_jax(
     q : (...,)
     table : (...table_axes, n_q)
     """
-    n_q = table.shape[-1]
-    q_max = q0 + dq * (n_q - 1)
-    idx_f = (q - q0) / dq
-    idx = jnp.floor(idx_f).astype(jnp.int32)
-    idx = jnp.clip(idx, 0, n_q - 2)
-    t = jnp.clip(idx_f - idx, 0.0, 1.0)
+    return _linear_interp_uniform_jax(q, q0, dq, table, zero_exterior=True)
 
-    left = jnp.take(table, idx, axis=-1)
-    right = jnp.take(table, idx + 1, axis=-1)
-    out = (1.0 - t) * left + t * right
-    mask = (q >= q0) & (q <= q_max)
-    return jnp.where(mask, out, 0.0)
+
+def cubic_stencil_uniform_jax(
+    q: jax.Array,
+    q0: float,
+    dq: float,
+    n_q: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array] | None:
+    """Centered 4-point cubic Lagrange stencil ``(i0, w0, w1, w2, w3)`` on a uniform grid.
+
+    Returns ``None`` for degenerate tables with ``n_q < 4`` so callers fall back
+    to linear interpolation.
+    """
+    n_q = int(n_q)
+    if n_q < 4:
+        return None
+    x = (q / dq) if (isinstance(q0, (int, float)) and q0 == 0.0) else ((q - q0) / dq)
+    i0 = jnp.clip(jnp.floor(x).astype(jnp.int32) - 1, 0, n_q - 4)
+    u = jnp.clip(x - i0.astype(q.dtype), 0.0, 3.0)
+    um1 = 1.0 - u
+    um2 = 2.0 - u
+    um3 = 3.0 - u
+    w0 = (um1 * um2 * um3) / 6.0
+    w1 = (u * um2 * um3) / 2.0
+    w2 = (-u * um1 * um3) / 2.0
+    w3 = (u * um1 * um2) / 6.0
+    return i0, w0, w1, w2, w3
+
+
+def _apply_cubic_stencil_jax(table: jax.Array, stencil) -> jax.Array:
+    i0, w0, w1, w2, w3 = stencil
+    return (
+        w0 * jnp.take(table, i0, axis=-1)
+        + w1 * jnp.take(table, i0 + 1, axis=-1)
+        + w2 * jnp.take(table, i0 + 2, axis=-1)
+        + w3 * jnp.take(table, i0 + 3, axis=-1)
+    )
+
+
+def interp_uniform_cubic_jax(
+    q: jax.Array,
+    q0: float,
+    dq: float,
+    table: jax.Array,
+    *,
+    zero_exterior: bool = True,
+) -> jax.Array:
+    """4-point cubic Lagrange interpolation on a uniform q-grid (linear if ``n_q < 4``).
+
+    Parameters
+    ----------
+    q : (...,)
+    q0, dq : table origin and spacing
+    table : (...table_axes, n_q)
+    zero_exterior : bool
+        When True (default), zero outputs outside ``[q0, q0 + dq * (n_q - 1)]``;
+        when False, clamp to table endpoints.
+    """
+    n_q = int(table.shape[-1])
+    stencil = cubic_stencil_uniform_jax(q, q0, dq, n_q)
+    if stencil is None:
+        return _linear_interp_uniform_jax(q, q0, dq, table, zero_exterior=zero_exterior)
+    val = _apply_cubic_stencil_jax(table, stencil)
+    if zero_exterior:
+        q_max = q0 + dq * (n_q - 1)
+        val = jnp.where((q >= q0) & (q <= q_max), val, 0.0)
+    return val
+
+
+def interp_uniform_cubic_pair_jax(
+    q: jax.Array,
+    q0: float,
+    dq: float,
+    table_a: jax.Array,
+    table_b: jax.Array,
+    *,
+    zero_exterior: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Evaluate two uniform radial tables at ``q`` sharing ONE cubic stencil."""
+    n_q = int(table_a.shape[-1])
+    stencil = cubic_stencil_uniform_jax(q, q0, dq, n_q)
+    if stencil is not None:
+        a = _apply_cubic_stencil_jax(table_a, stencil)
+        b = _apply_cubic_stencil_jax(table_b, stencil)
+        if zero_exterior:
+            q_max = q0 + dq * (n_q - 1)
+            mask = (q >= q0) & (q <= q_max)
+            a = jnp.where(mask, a, 0.0)
+            b = jnp.where(mask, b, 0.0)
+        return a, b
+    return (
+        _linear_interp_uniform_jax(q, q0, dq, table_a, zero_exterior=zero_exterior),
+        _linear_interp_uniform_jax(q, q0, dq, table_b, zero_exterior=zero_exterior),
+    )
+
+
+def eigts_1d_tables(
+    tau_crys,
+    axes: tuple,
+    *,
+    xp=jnp,
+) -> tuple:
+    """Separable 1-D atomic phase tables ``exp(-2πi τ_d · g_d)`` for ``d = 0, 1, 2``.
+
+    Integer lattice shifts leave ``exp(-2πi τ · G)`` invariant for integer Miller
+    indices ``G``; wrapping ``tau_crys`` to ``[0, 1)`` avoids sin/cos argument-
+    reduction precision loss on large supercells or shifted coordinates.
+    """
+    tau = xp.asarray(tau_crys, dtype=xp.float64)
+    tau_frac = tau - xp.floor(tau)
+    phase = -2j * xp.pi
+    return tuple(
+        xp.exp(phase * (tau_frac[:, d : d + 1] * xp.asarray(axes[d], dtype=xp.float64)[None, :]))
+        for d in range(3)
+    )
 
 
 _BESSEL_SMALL_THRESH = (0.2, 0.4, 0.8, 1.3, 1.8, 2.3)
@@ -430,7 +553,11 @@ def make_core_charge_table(
 __all__ = [
     "RadialTable",
     "_spherical_hankel_table_np",
+    "cubic_stencil_uniform_jax",
     "differentiate_uniform_table",
+    "eigts_1d_tables",
+    "interp_uniform_cubic_jax",
+    "interp_uniform_cubic_pair_jax",
     "interp_uniform_jax",
     "interp_uniform_np",
     "make_core_charge_table",

@@ -57,9 +57,12 @@ import jax.numpy as jnp
 from common.fft_helpers import (  # 3-D fields: all three axes
     SphereBoxPlan,
     active_sphere_plan,
-    local_fftn3,
-    local_ifftn3,
 )
+from ffi import _services
+_services.ensure_on_path()
+from vcoul import fft_box_g2, fft_box_g_cart, slab_2d_truncation_factor
+from psp.gvec_utils import compute_ngkmax as _compute_ngkmax
+compute_ngkmax = _compute_ngkmax
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -106,21 +109,14 @@ def _poisson_reciprocal_geometry(
     fft_grid: tuple[int, int, int],
     bdot: jnp.ndarray,
     bvec: jnp.ndarray | None,
-    blat: float | None,
+    blat: float | jnp.ndarray | None,
     truncation_2d: bool,
     *,
     need_g_cart: bool = False,
 ):
     """One reciprocal-grid/G2 source for scalar and transverse Poisson."""
     nx2, ny2, nz2 = (int(s) for s in fft_grid)
-    fx = jnp.fft.fftfreq(nx2) * nx2
-    fy = jnp.fft.fftfreq(ny2) * ny2
-    fz = jnp.fft.fftfreq(nz2) * nz2
-    ix, iy, iz = fx[:, None, None], fy[None, :, None], fz[None, None, :]
-    M = jnp.asarray(bdot, dtype=jnp.float64)
-    G2 = (M[0, 0] * ix * ix + M[1, 1] * iy * iy + M[2, 2] * iz * iz
-          + 2 * M[0, 1] * ix * iy + 2 * M[0, 2] * ix * iz
-          + 2 * M[1, 2] * iy * iz)
+    G2 = fft_box_g2((nx2, ny2, nz2), bdot=bdot, device=True)
     zero_mask = ((jnp.arange(nx2)[:, None, None] == 0)
                  & (jnp.arange(ny2)[None, :, None] == 0)
                  & (jnp.arange(nz2)[None, None, :] == 0))
@@ -129,16 +125,12 @@ def _poisson_reciprocal_geometry(
     G_cart = None
     f2d = None
     if (truncation_2d or need_g_cart) and bvec is not None and blat is not None:
-        B = jnp.asarray(bvec, dtype=jnp.float64) * float(blat)
-        G_cart = jnp.stack(jnp.broadcast_arrays(
-            ix * B[0, 0] + iy * B[1, 0] + iz * B[2, 0],
-            ix * B[0, 1] + iy * B[1, 1] + iz * B[2, 1],
-            ix * B[0, 2] + iy * B[1, 2] + iz * B[2, 2],
-        ))
+        B = jnp.asarray(bvec, dtype=jnp.float64) * jnp.asarray(blat, dtype=jnp.float64)
+        G_cart = fft_box_g_cart((nx2, ny2, nz2), B, device=True, layout="channels_first")
         if truncation_2d:
             zc = jnp.pi / B[2, 2]
             kxy = jnp.sqrt(G_cart[0] ** 2 + G_cart[1] ** 2)
-            f2d = 1.0 - jnp.exp(-zc * kxy) * jnp.cos(G_cart[2] * zc)
+            f2d = slab_2d_truncation_factor(kxy, G_cart[2], zc)
     return G2_safe, zero_mask, G_cart, f2d
 
 
@@ -146,7 +138,7 @@ def poisson_potential_from_rhoG(
     rho_G: jnp.ndarray,
     bdot: jnp.ndarray,
     bvec: jnp.ndarray | None = None,
-    blat: float | None = None,
+    blat: float | jnp.ndarray | None = None,
     truncation_2d: bool = True,
     *,
     _geometry=None,
@@ -173,7 +165,8 @@ def poisson_potential_from_rhoG(
         V_G = V_G * jnp.where(zero_mask, 0.0, f2d)
 
     V_G = V_G.at[..., 0, 0, 0].set(0.0)
-    return jnp.real(local_ifftn3(V_G, axes=(-3, -2, -1), norm='ortho'))
+    full = SphereBoxPlan.full(fft_grid)
+    return jnp.real(full.compact_to_rbox(V_G.astype(jnp.complex128), norm='ortho'))
 
 
 def transverse_potential_from_current(
@@ -197,21 +190,23 @@ def transverse_potential_from_current(
     """
     if not bool(transverse_hartree):
         return jnp.zeros(jnp.shape(current_r), dtype=jnp.float64)
+    if not np.isfinite(float(tt_metric_sign)):
+        raise ValueError(
+            f"tt_metric_sign must be finite; got {tt_metric_sign!r}")
     return _transverse_potential_from_current(
-        current_r, bdot, bvec, blat, truncation_2d,
-        tt_metric_sign=tt_metric_sign)
+        current_r, bdot, bvec, jnp.asarray(blat, dtype=jnp.float64), truncation_2d,
+        tt_metric_sign=jnp.asarray(float(tt_metric_sign), dtype=jnp.float64))
 
 
-@functools.partial(jax.jit,
-                   static_argnames=("blat", "truncation_2d", "tt_metric_sign"))
+@functools.partial(jax.jit, static_argnames=("truncation_2d",))
 def _transverse_potential_from_current(
     current_r: jnp.ndarray,
     bdot: jnp.ndarray,
     bvec: jnp.ndarray,
-    blat: float,
+    blat: float | jnp.ndarray,
     truncation_2d: bool,
     *,
-    tt_metric_sign: float,
+    tt_metric_sign: float | jnp.ndarray,
 ) -> jnp.ndarray:
     r"""Periodic Coulomb-gauge direct field from ``J = j/c``.
 
@@ -237,13 +232,10 @@ def _transverse_potential_from_current(
         raise ValueError(
             "current_r must have shape (3,nx,ny,nz); "
             f"got {tuple(int(s) for s in J_r.shape)}")
-    if not np.isfinite(float(tt_metric_sign)):
-        raise ValueError(
-            f"tt_metric_sign must be finite; got {tt_metric_sign!r}")
 
+    fft_grid = tuple(int(s) for s in J_r.shape[-3:])
     geometry = _poisson_reciprocal_geometry(
-        tuple(int(s) for s in J_r.shape[-3:]),
-        bdot, bvec, blat, truncation_2d, need_g_cart=True)
+        fft_grid, bdot, bvec, blat, truncation_2d, need_g_cart=True)
     G2_safe, zero_mask, G_cart, _f2d = geometry
     if G_cart is None:
         raise ValueError(
@@ -253,7 +245,8 @@ def _transverse_potential_from_current(
     from ffi import _services
     _services.ensure_on_path()
     from vcoul import apply_transverse_projector
-    J_G = local_fftn3(J_r, axes=(-3, -2, -1), norm='ortho')
+    full = SphereBoxPlan.full(fft_grid)
+    J_G = full.rbox_to_compact(J_r.astype(jnp.complex128), norm='ortho')
     J_transverse_G = jnp.moveaxis(apply_transverse_projector(
         jnp.moveaxis(G_cart, 0, -1), jnp.moveaxis(J_G, 0, -1),
         jnp.where(zero_mask, 0.0, G2_safe)), -1, 0)
@@ -261,7 +254,7 @@ def _transverse_potential_from_current(
         (~zero_mask)[None, ...], J_transverse_G,
         jnp.zeros_like(J_transverse_G))
 
-    sign = jnp.asarray(float(tt_metric_sign), dtype=jnp.float64)
+    sign = jnp.asarray(tt_metric_sign, dtype=jnp.float64)
     return poisson_potential_from_rhoG(
         sign * J_transverse_G, bdot, bvec, blat, truncation_2d,
         _geometry=geometry)
@@ -410,14 +403,9 @@ def build_G_cart(nx: int, ny: int, nz: int, B: np.ndarray) -> jax.Array:
     """Cartesian G-vector grid from FFT frequencies and lattice matrix B.
 
     B = blat * bvec (rows = reciprocal lattice vectors in bohr⁻¹).
-    Returns (nx, ny, nz, 3) float64.
+    Returns (nx, ny, nz, 3) float64 on device (zero CPU meshgrid).
     """
-    gx = np.fft.fftfreq(nx, d=1.0 / nx).astype(int)
-    gy = np.fft.fftfreq(ny, d=1.0 / ny).astype(int)
-    gz = np.fft.fftfreq(nz, d=1.0 / nz).astype(int)
-    Gx, Gy, Gz = np.meshgrid(gx, gy, gz, indexing='ij')
-    G_crys = np.stack([Gx, Gy, Gz], axis=-1).astype(float)
-    return jnp.asarray(np.einsum('...i,ij->...j', G_crys, B), dtype=jnp.float64)
+    return fft_box_g_cart((int(nx), int(ny), int(nz)), B, device=True, layout="channels_last")
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -426,37 +414,6 @@ def build_G_cart(nx: int, ny: int, nz: int, B: np.ndarray) -> jax.Array:
 #
 # Each function constructs one piece of the Hamiltonian.
 # They are called by setup_H_k_from_kvec and also available individually.
-
-def compute_ngkmax(kpoints, bdot, ecutwfc, fft_grid):
-    """Maximum number of G-vectors across all k-points.
-
-    Pure integer counting — no large arrays stored.  Use this once at
-    startup so every ``setup_H_k_from_kvec`` call can pad to the same
-    ``ngkmax``, giving one JIT compilation for all k-points.
-
-    Parameters
-    ----------
-    kpoints : (nk, 3) — k-points in crystal coordinates
-    bdot : (3,3) — reciprocal metric in bohr⁻²
-    ecutwfc : float — PW cutoff (Ry)
-    fft_grid : (nx, ny, nz)
-    """
-    kpoints = np.asarray(kpoints, dtype=np.float64)
-    bdot = np.asarray(bdot, dtype=np.float64)
-    nx, ny, nz = int(fft_grid[0]), int(fft_grid[1]), int(fft_grid[2])
-
-    gx = np.fft.fftfreq(nx, d=1.0 / nx).astype(int)
-    gy = np.fft.fftfreq(ny, d=1.0 / ny).astype(int)
-    gz = np.fft.fftfreq(nz, d=1.0 / nz).astype(int)
-    Gx, Gy, Gz = np.meshgrid(gx, gy, gz, indexing="ij")
-    G_all = np.stack([Gx.ravel(), Gy.ravel(), Gz.ravel()], axis=-1).astype(np.float64)
-
-    ngk_max = 0
-    for ik in range(len(kpoints)):
-        KG = G_all + kpoints[ik][None, :]
-        KG_sq = np.einsum("gi,ij,gj->g", KG, bdot, KG)
-        ngk_max = max(ngk_max, int(np.sum(KG_sq <= ecutwfc)))
-    return ngk_max
 
 
 def build_T_diag_from_kvec(
@@ -516,35 +473,45 @@ def _T_diag_from_G(
     return T_diag, Gx, Gy, Gz
 
 
-@functools.partial(jax.jit, static_argnames=("truncation_2d", "blat"))
+@functools.partial(jax.jit, static_argnames=("truncation_2d",))
 def compute_V_H_and_V_xc(
     rho_val: jax.Array,
-    rho_core: jax.Array,
-    rhog_core: jax.Array,
+    rho_core: jax.Array | None,
+    rhog_core: jax.Array | None,
     G_cart: jax.Array,
     bdot: jax.Array,
     bvec: jax.Array,
-    blat: float,
+    blat: float | jax.Array,
     *,
     truncation_2d: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Compute V_H and V_xc.  Returns (V_H_r, V_xc_r) both (nx, ny, nz) in Ry.
 
     Uses PBE by default.  For a different functional, call compute_V_xc
-    from psp.xc directly.
+    from psp.xc directly.  When ``rho_core`` or ``rhog_core`` is ``None``
+    (no NLCC), skips the two core FFTs and reuses ``rho_G_ortho * sqrt(N)``.
     """
     from psp.xc import compute_V_xc, pbe_functional
 
+    fft_grid = tuple(int(s) for s in rho_val.shape)
+    full = SphereBoxPlan.full(fft_grid)
+    n_tot = float(fft_grid[0] * fft_grid[1] * fft_grid[2])
+
     # ── V_H via Poisson ──
-    rho_G_ortho = local_fftn3(rho_val, norm='ortho')
+    rho_G_ortho = full.rbox_to_compact(rho_val.astype(jnp.complex128), norm='ortho')
     V_H_r = jnp.real(poisson_potential_from_rhoG(
         rho_G_ortho, bdot, bvec, blat, truncation_2d=truncation_2d))
 
     # ── V_xc ──
-    rho_total = rho_val + rho_core
-    # Precise G-space total density (analytic core + FFT valence)
-    rho_core_gridded = jnp.real(local_ifftn3(rhog_core))
-    rho_G_total = local_fftn3(rho_total - rho_core_gridded) + rhog_core
+    if rho_core is None or rhog_core is None:
+        rho_total = rho_val
+        rho_G_total = rho_G_ortho * jnp.sqrt(jnp.asarray(n_tot, dtype=jnp.float64))
+    else:
+        rho_total = rho_val + rho_core
+        # Precise G-space total density (analytic core + FFT valence)
+        rho_core_gridded = jnp.real(full.compact_to_rbox(rhog_core.astype(jnp.complex128), norm='backward'))
+        rho_G_total = full.rbox_to_compact(
+            (rho_total - rho_core_gridded).astype(jnp.complex128), norm='backward') + rhog_core
 
     xc_fn, level = pbe_functional()
     V_xc_r = compute_V_xc(rho_total, rho_G_total, G_cart, xc_fn, level)
@@ -552,18 +519,18 @@ def compute_V_H_and_V_xc(
     return V_H_r, V_xc_r
 
 
-@functools.partial(jax.jit, static_argnames=("truncation_2d", "blat", "ecutrho"))
+@functools.partial(jax.jit, static_argnames=("truncation_2d",))
 def compute_V_H_and_V_xc_noncollinear(
     rho_val: jax.Array,
-    rho_core: jax.Array,
-    rhog_core: jax.Array,
+    rho_core: jax.Array | None,
+    rhog_core: jax.Array | None,
     mag: jax.Array,
     G_cart: jax.Array,
     bdot: jax.Array,
     bvec: jax.Array,
-    blat: float,
+    blat: float | jax.Array,
     *,
-    ecutrho: float,
+    ecutrho: float | jax.Array,
     truncation_2d: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """V_H, v_xc and B_xc for a noncollinear magnetic run (PBE, QE's general branch).
@@ -573,12 +540,21 @@ def compute_V_H_and_V_xc_noncollinear(
     """
     from psp.xc import compute_V_xc_noncollinear, pbe_functional_polarized
 
-    rho_G_ortho = local_fftn3(rho_val, norm='ortho')
+    fft_grid = tuple(int(s) for s in rho_val.shape)
+    full = SphereBoxPlan.full(fft_grid)
+    n_tot = float(fft_grid[0] * fft_grid[1] * fft_grid[2])
+
+    rho_G_ortho = full.rbox_to_compact(rho_val.astype(jnp.complex128), norm='ortho')
     V_H_r = jnp.real(poisson_potential_from_rhoG(
         rho_G_ortho, bdot, bvec, blat, truncation_2d=truncation_2d))
-    rho_total = rho_val + rho_core
-    rho_core_gridded = jnp.real(local_ifftn3(rhog_core))
-    rho_G_total = local_fftn3(rho_total - rho_core_gridded) + rhog_core
+    if rho_core is None or rhog_core is None:
+        rho_total = rho_val
+        rho_G_total = rho_G_ortho * jnp.sqrt(jnp.asarray(n_tot, dtype=jnp.float64))
+    else:
+        rho_total = rho_val + rho_core
+        rho_core_gridded = jnp.real(full.compact_to_rbox(rhog_core.astype(jnp.complex128), norm='backward'))
+        rho_G_total = full.rbox_to_compact(
+            (rho_total - rho_core_gridded).astype(jnp.complex128), norm='backward') + rhog_core
     v_xc, B_xc = compute_V_xc_noncollinear(
         rho_total, rho_G_total, mag, G_cart, pbe_functional_polarized(),
         ecutrho)

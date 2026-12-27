@@ -48,21 +48,36 @@ def select_gvecs_for_k(kvec, G_master, bdot, ecutwfc):
 
 def compute_ngkmax(kpoints, bdot, ecutwfc, fft_grid) -> int:
     """Max G-vector count across all k-points (for uniform JIT shapes)."""
-    kpoints = np.asarray(kpoints, dtype=np.float64)
-    bdot = np.asarray(bdot, dtype=np.float64)
-    nx, ny, nz = int(fft_grid[0]), int(fft_grid[1]), int(fft_grid[2])
+    from ffi import _services
+    _services.ensure_on_path()
+    from vcoul import fft_box_axes
 
-    gx = np.fft.fftfreq(nx, d=1.0 / nx).astype(int)
-    gy = np.fft.fftfreq(ny, d=1.0 / ny).astype(int)
-    gz = np.fft.fftfreq(nz, d=1.0 / nz).astype(int)
-    Gx, Gy, Gz = np.meshgrid(gx, gy, gz, indexing="ij")
-    G_all = np.stack([Gx.ravel(), Gy.ravel(), Gz.ravel()], axis=-1).astype(np.float64)
+    kpoints = np.asarray(kpoints, dtype=np.float64).reshape(-1, 3)
+    bdot = np.asarray(bdot, dtype=np.float64)
+    gx, gy, gz = fft_box_axes(fft_grid, xp=np)
+    m00, m11, m22 = float(bdot[0, 0]), float(bdot[1, 1]), float(bdot[2, 2])
+    m01 = float(bdot[0, 1] + bdot[1, 0])
+    m02 = float(bdot[0, 2] + bdot[2, 0])
+    m12 = float(bdot[1, 2] + bdot[2, 1])
+    cutoff = float(ecutwfc)
 
     ngk_max = 0
-    for ik in range(len(kpoints)):
-        KG = G_all + kpoints[ik][None, :]
-        KG_sq = np.einsum("gi,ij,gj->g", KG, bdot, KG)
-        ngk_max = max(ngk_max, int(np.sum(KG_sq <= ecutwfc)))
+    for kp in kpoints:
+        ux = gx + kp[0]
+        uy = gy + kp[1]
+        uz = gz + kp[2]
+        xy = (
+            (m00 * ux * ux)[:, None]
+            + (m11 * uy * uy)[None, :]
+            + m01 * (ux[:, None] * uy[None, :])
+        )
+        kg_sq = (
+            xy[:, :, None]
+            + (m22 * uz * uz)[None, None, :]
+            + (m02 * (ux[:, None] * uz[None, :]))[:, None, :]
+            + (m12 * (uy[:, None] * uz[None, :]))[None, :, :]
+        )
+        ngk_max = max(ngk_max, int(np.count_nonzero(kg_sq <= cutoff)))
     return ngk_max
 
 

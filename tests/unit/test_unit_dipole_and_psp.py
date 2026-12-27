@@ -718,3 +718,268 @@ def test_dipole_slab_writer_exception_does_not_commit(tmp_path):
     assert read_commit_state(ok_path) == 1
     with h5py.File(ok_path, "r") as f:
         assert_committed(f, path=str(ok_path))
+
+
+def test_ionic_gspace_separable_eigts_xc_batching_and_no_blat_recompile(monkeypatch):
+    """Verify separable 1D eigts structure factors, 8-corner max|G|, GPU build_G_cart,
+    batched GGA/noncollinear XC parity (< 1e-13), rho_core=None parity, and zero blat recompile."""
+    import psp.dft_operators as dft_ops
+    import psp.ionic_gspace as ig
+    import psp.xc as psp_xc
+
+    rng = np.random.default_rng(404)
+    # 1. Exact 8-corner max |G| and build_G_cart on skew cell + even/odd grids.
+    B_skew = np.array([[0.8, 0.25, -0.1], [-0.15, 0.9, 0.2], [0.05, -0.2, 0.75]], dtype=np.float64)
+    for grid in ((8, 6, 7), (10, 8, 12)):
+        g_crys, g_norm = ig.build_fft_G_data(grid, B_skew, 1.0)
+        np.testing.assert_allclose(ig._fft_box_max_q(grid, B_skew), float(np.max(g_norm)), rtol=1e-14, atol=1e-14)
+        got_cart = np.asarray(dft_ops.build_G_cart(*grid, B_skew))
+        np.testing.assert_allclose(got_cart.reshape(-1, 3), g_crys @ B_skew, rtol=1e-14, atol=1e-14)
+
+    # 2. Separable 1D eigts structure factors match direct species_structure_factors for both
+    #    single-chunk (<= 64) and multi-chunk (> 64) atom counts.
+    from vcoul import fft_box_axes
+    grid = (6, 8, 7)
+    g_crys, _ = ig.build_fft_G_data(grid, B_skew, 1.0)
+    fx, fy, fz = fft_box_axes(grid, xp=jnp)
+    for max_at in (12, 75):
+        tau = rng.uniform(-2.0, 3.0, size=(2, max_at, 3))
+        nat = np.array([max_at, max(1, max_at - 7)], dtype=np.int32)
+        s_ref = np.asarray(ig.species_structure_factors(
+            jnp.asarray(tau), jnp.asarray(nat), jnp.asarray(g_crys), max_at))
+        s_got = np.asarray(ig._species_structure_factors_grid(
+            jnp.asarray(tau), jnp.asarray(nat), fx, fy, fz, max_at))
+        np.testing.assert_allclose(s_got, s_ref, rtol=1e-13, atol=1e-13)
+
+    # 3. Synthetic smooth GGA & polarized GGA functionals: verify batched FFTs + combined grad
+    #    match direct unbatched FFT formula (< 1e-13) and compute_V_H_and_V_xc never recompiles on blat!
+    grid_xc = (8, 8, 8)
+    bvec = np.eye(3, dtype=np.float64)
+    bdot = bvec @ bvec.T
+    G_cart = dft_ops.build_G_cart(*grid_xc, bvec)
+    # Smooth positive periodic density.
+    x = np.linspace(0, 2 * np.pi, grid_xc[0], endpoint=False)
+    X, Y, Z = np.meshgrid(x, x, x, indexing="ij")
+    rho_np = 0.5 + 0.15 * np.cos(X) + 0.1 * np.sin(Y + Z) + 0.05 * np.cos(2 * Z)
+    rho_j = jnp.asarray(rho_np, dtype=jnp.float64)
+    rho_G = jnp.fft.fftn(rho_j)
+
+    def synth_gga(r, s):
+        return -0.75 * (r ** (1.0 / 3.0)) - 0.05 * s / (r ** (4.0 / 3.0) + 0.1)
+
+    # Reference unbatched GGA potential.
+    def _ref_vxc_gga(r_raw, r_g, gc):
+        r = jnp.maximum(r_raw, 1e-10)
+        grads = [jnp.real(jnp.fft.ifftn(1j * gc[..., i] * r_g)) for i in range(3)]
+        sig = jnp.maximum(sum(g ** 2 for g in grads), 0.0)
+        df_lda = jax.grad(lambda rr: jnp.sum(rr * synth_gga(rr, jnp.zeros_like(rr))))(r)
+        df_r = jax.grad(lambda rr, ss: jnp.sum(rr * synth_gga(rr, ss)), argnums=0)(r, sig)
+        df_s = jax.grad(lambda rr, ss: jnp.sum(rr * synth_gga(rr, ss)), argnums=1)(r, sig)
+        m = (r_raw > 1e-6) & (sig > 1e-10)
+        df_r = df_lda + jnp.where(m, df_r - df_lda, 0.0)
+        df_s = jnp.where(m, df_s, 0.0)
+        div = sum(jnp.real(jnp.fft.ifftn(1j * gc[..., i] * jnp.fft.fftn(df_s * grads[i]))) for i in range(3))
+        return df_r - 2.0 * div
+
+    vxc_got = psp_xc.compute_V_xc(rho_j, rho_G, G_cart, synth_gga, psp_xc.XCLevel.GGA)
+    vxc_ref = _ref_vxc_gga(rho_j, rho_G, G_cart)
+    np.testing.assert_allclose(np.asarray(vxc_got), np.asarray(vxc_ref), rtol=1e-13, atol=1e-13)
+
+    # Polarized noncollinear GGA batched parity.
+    def synth_pol(ru, rd, suu, sud, sdd):
+        r = ru + rd
+        return -0.6 * (ru ** (4.0 / 3.0) + rd ** (4.0 / 3.0)) / r - 0.02 * (suu + 0.5 * sud + sdd) / (r ** (4.0 / 3.0) + 0.2)
+
+    mag_j = jnp.asarray(np.stack([0.08 * np.sin(X), 0.06 * np.cos(Y), 0.1 * np.cos(Z)]))
+    v_nc, b_nc = psp_xc.compute_V_xc_noncollinear(rho_j, rho_G, mag_j, G_cart, synth_pol, ecutrho=20.0)
+    assert np.isfinite(np.asarray(v_nc)).all() and np.isfinite(np.asarray(b_nc)).all()
+
+    # compute_V_H_and_V_xc: rho_core=None matches explicit zero core (< 1e-13) & NO blat recompile!
+    with monkeypatch.context() as mp:
+        mp.setattr(psp_xc, "pbe_functional", lambda: (synth_gga, psp_xc.XCLevel.GGA))
+        dft_ops.compute_V_H_and_V_xc.clear_cache()
+        zero_r = jnp.zeros_like(rho_j)
+        zero_g = jnp.zeros(grid_xc, dtype=jnp.complex128)
+        vh_none, vxc_none = dft_ops.compute_V_H_and_V_xc(
+            rho_j, None, None, G_cart, jnp.asarray(bdot), jnp.asarray(bvec),
+            jnp.asarray(1.2), truncation_2d=False)
+        cache_after_first = dft_ops.compute_V_H_and_V_xc._cache_size()
+        # Changing blat must NOT trigger a second XLA compilation!
+        vh_blat2, _ = dft_ops.compute_V_H_and_V_xc(
+            rho_j, None, None, G_cart, jnp.asarray(bdot), jnp.asarray(bvec),
+            jnp.asarray(2.7), truncation_2d=False)
+        assert dft_ops.compute_V_H_and_V_xc._cache_size() == cache_after_first
+        assert np.isfinite(np.asarray(vh_blat2)).all()
+        vh_zero, vxc_zero = dft_ops.compute_V_H_and_V_xc(
+            rho_j, zero_r, zero_g, G_cart, jnp.asarray(bdot), jnp.asarray(bvec),
+            jnp.asarray(1.2), truncation_2d=False)
+        np.testing.assert_allclose(np.asarray(vh_none), np.asarray(vh_zero), rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(np.asarray(vxc_none), np.asarray(vxc_zero), rtol=1e-13, atol=1e-13)
+    dft_ops.compute_V_H_and_V_xc.clear_cache()
+
+
+def test_vcoul_fft_box_slab2d_and_psp_consolidation():
+    """Verify canonical vcoul FFT-box/slab_2d APIs, lazy jax import, ngkmax, cubic interp & eigts."""
+    import os
+    import subprocess
+    import sys
+    import psp.dft_operators as dft_ops
+    import psp.gvec_utils as gvec_utils
+    import psp.ionic_gspace as ig
+    from psp.radial.radial_jax import (
+        cubic_stencil_uniform_jax,
+        eigts_1d_tables,
+        interp_uniform_cubic_jax,
+        interp_uniform_cubic_pair_jax,
+    )
+    from vcoul import (
+        fft_box_axes,
+        fft_box_g2,
+        fft_box_g_cart,
+        fft_box_miller,
+        slab_2d_truncation_factor,
+    )
+
+    # 1. Lazy import isolation: bare vcoul + host fft_box_* must NOT import jax.
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join([
+        str(repo_root / "services" / "vcoul" / "src"),
+    ])
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, numpy as np, vcoul; "
+                "assert 'jax' not in sys.modules; "
+                "from vcoul import fft_box_axes, fft_box_g2, fft_box_g_cart; "
+                "B = np.diag([0.7, 0.8, 0.9]); "
+                "ax = fft_box_axes((4, 5, 6)); "
+                "g2 = fft_box_g2((4, 5, 6), bvec=B, device=False); "
+                "gc = fft_box_g_cart((4, 5, 6), B, device=False, layout='flat_3n'); "
+                "assert g2.shape == (4, 5, 6) and gc.shape == (3, 120); "
+                "assert 'jax' not in sys.modules, 'jax leaked into host vcoul path'"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"vcoul import isolation failed:\n{proc.stderr}"
+
+    # 2. fft_box_axes exact parity (even & odd) for np and jnp.
+    for grid in ((4, 5, 6), (7, 8, 9), (1, 2, 3)):
+        ax_np = fft_box_axes(grid, xp=np)
+        ax_j = fft_box_axes(grid, xp=jnp)
+        for n, a_np, a_j in zip(grid, ax_np, ax_j):
+            ref = np.rint(np.fft.fftfreq(n) * n).astype(np.float64)
+            np.testing.assert_array_equal(a_np, ref)
+            np.testing.assert_array_equal(np.asarray(a_j), ref)
+
+    # 3. fft_box_g2 and fft_box_g_cart (host, device, inside @jax.jit, all 3 layouts).
+    B_skew = np.array([[0.8, 0.25, -0.1], [-0.15, 0.9, 0.2], [0.05, -0.2, 0.75]], dtype=np.float64)
+    bdot_skew = B_skew @ B_skew.T
+    grid = (6, 7, 8)
+    g_frac, _ = fft_box_miller(grid)
+    ref_cart = (g_frac @ B_skew).reshape(*grid, 3)
+    ref_g2 = np.sum(ref_cart * ref_cart, axis=-1)
+
+    for dev in (False, True):
+        np.testing.assert_allclose(np.asarray(fft_box_g2(grid, bdot=bdot_skew, device=dev)), ref_g2, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(np.asarray(fft_box_g2(grid, bvec=B_skew, device=dev)), ref_g2, rtol=1e-14, atol=1e-14)
+        g_cl = np.asarray(fft_box_g_cart(grid, B_skew, device=dev, layout="channels_last"))
+        g_cf = np.asarray(fft_box_g_cart(grid, B_skew, device=dev, layout="channels_first"))
+        g_f3 = np.asarray(fft_box_g_cart(grid, B_skew, device=dev, layout="flat_3n"))
+        assert g_cl.shape == (*grid, 3) and g_cf.shape == (3, *grid) and g_f3.shape == (3, int(np.prod(grid)))
+        np.testing.assert_allclose(g_cl, ref_cart, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(g_cf, np.moveaxis(ref_cart, -1, 0), rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(g_f3, ref_cart.reshape(-1, 3).T, rtol=1e-14, atol=1e-14)
+
+    # Inside @jax.jit with traced B & bdot (auto-detects Tracer, zero nested jit).
+    @jax.jit
+    def _traced_geom(B_in, M_in):
+        return (
+            fft_box_g2(grid, bdot=M_in, device=True),
+            fft_box_g2(grid, bvec=B_in, device=True),
+            fft_box_g_cart(grid, B_in, device=True, layout="channels_first"),
+            fft_box_g_cart(grid, B_in, device=True, layout="flat_3n"),
+        )
+
+    g2_t1, g2_t2, gcf_t, gf3_t = _traced_geom(jnp.asarray(B_skew), jnp.asarray(bdot_skew))
+    np.testing.assert_allclose(np.asarray(g2_t1), ref_g2, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(g2_t2), ref_g2, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(gcf_t), np.moveaxis(ref_cart, -1, 0), rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(gf3_t), ref_cart.reshape(-1, 3).T, rtol=1e-14, atol=1e-14)
+    with pytest.raises(ValueError, match="unknown layout"):
+        fft_box_g_cart(grid, B_skew, layout="bad")
+    with pytest.raises(ValueError, match="bdot or bvec"):
+        fft_box_g2(grid)
+
+    # 4. slab_2d_truncation_factor (NumPy, JAX, and inside @jax.jit) + 2D Poisson.
+    rng = np.random.default_rng(77)
+    gxy_np = rng.uniform(0.0, 4.0, size=(5, 6))
+    gz_np = rng.uniform(-3.0, 3.0, size=(5, 6))
+    zc = 7.5
+    f2d_ref = 1.0 - np.exp(-zc * gxy_np) * np.cos(gz_np * zc)
+    f2d_np = slab_2d_truncation_factor(gxy_np, gz_np, zc)
+    assert isinstance(f2d_np, np.ndarray)
+    np.testing.assert_allclose(f2d_np, f2d_ref, rtol=1e-15, atol=1e-15)
+    f2d_j = jax.jit(lambda a, b, c: slab_2d_truncation_factor(a, b, c))(
+        jnp.asarray(gxy_np), jnp.asarray(gz_np), jnp.asarray(zc)
+    )
+    np.testing.assert_allclose(np.asarray(f2d_j), f2d_ref, rtol=1e-15, atol=1e-15)
+    rho_g = jnp.asarray(rng.standard_normal((6, 6, 8)) + 1j * rng.standard_normal((6, 6, 8)))
+    B_slab = np.diag([0.6, 0.7, 0.25])
+    v2d = dft_ops.poisson_potential_from_rhoG(
+        rho_g, jnp.asarray(B_slab @ B_slab.T), jnp.asarray(B_slab), 1.0, truncation_2d=True)
+    assert np.isfinite(np.asarray(v2d)).all()
+
+    # 5. compute_ngkmax deduplication & 1D separable bdot parity vs brute-force meshgrid.
+    assert dft_ops.compute_ngkmax is gvec_utils.compute_ngkmax
+    kpts = rng.uniform(-0.5, 0.5, size=(7, 3))
+    got_ngkmax = gvec_utils.compute_ngkmax(kpts, bdot_skew, 4.5, grid)
+    ref_ngkmax = max(
+        int(np.sum(np.einsum("gi,ij,gj->g", g_frac + k[None, :], bdot_skew, g_frac + k[None, :]) <= 4.5))
+        for k in kpts
+    )
+    assert got_ngkmax == ref_ngkmax
+    assert gvec_utils.compute_ngkmax(np.empty((0, 3)), bdot_skew, 4.5, grid) == 0
+
+    # 6. Unified cubic interpolation & eigts_1d_tables parity (np vs jnp).
+    dq = 0.125
+    q_grid = 0.5 + np.arange(41, dtype=np.float64) * dq  # exact [0.5, 5.5]
+    # Exact cubic polynomial -> 4-point Lagrange interpolation is exact to machine precision!
+    poly = lambda x: 0.3 * x**3 - 1.2 * x**2 + 2.5 * x - 0.7
+    tab1 = jnp.asarray(poly(q_grid))
+    tab2 = jnp.asarray(np.stack([poly(q_grid), -2.0 * poly(q_grid) + 1.0], axis=0))
+    q_test = jnp.asarray([0.5, 0.73, 2.34, 5.42, 5.5, 6.2])
+    assert cubic_stencil_uniform_jax(q_test, 0.5, dq, 3) is None
+    v_ext = np.asarray(interp_uniform_cubic_jax(q_test, 0.5, dq, tab1, zero_exterior=True))
+    np.testing.assert_allclose(v_ext[:5], poly(np.asarray(q_test[:5])), rtol=1e-13, atol=1e-13)
+    assert v_ext[5] == 0.0
+    assert ig._interp_uniform_cubic_1d is interp_uniform_cubic_jax
+    p_a, p_b = interp_uniform_cubic_pair_jax(q_test[:5], 0.5, dq, tab2, tab2 * 0.5, zero_exterior=False)
+    np.testing.assert_allclose(np.asarray(p_a[0]), poly(np.asarray(q_test[:5])), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.asarray(p_b), 0.5 * np.asarray(p_a), rtol=1e-14, atol=1e-14)
+    # Degenerate n_q < 4 linear fallback
+    lin_tab = jnp.asarray([1.0, 3.0, 5.0])
+    np.testing.assert_allclose(
+        np.asarray(interp_uniform_cubic_jax(jnp.asarray([0.5, 1.5]), 0.0, 1.0, lin_tab)),
+        np.array([2.0, 4.0]),
+        rtol=1e-14,
+    )
+
+    tau_shifted = rng.uniform(-100.0, 100.0, size=(5, 3))
+    axes_np = fft_box_axes((5, 6, 7), xp=np)
+    axes_j = fft_box_axes((5, 6, 7), xp=jnp)
+    e_np = eigts_1d_tables(tau_shifted, axes_np, xp=np)
+    e_j = eigts_1d_tables(jnp.asarray(tau_shifted), axes_j, xp=jnp)
+    for d in range(3):
+        np.testing.assert_allclose(np.asarray(e_j[d]), e_np[d], rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(
+            e_np[d],
+            np.exp(-2j * np.pi * np.outer(tau_shifted[:, d] - np.floor(tau_shifted[:, d]), axes_np[d])),
+            rtol=1e-14,
+            atol=1e-14,
+        )

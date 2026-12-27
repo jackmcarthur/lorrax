@@ -26,10 +26,14 @@ import jax.numpy as jnp
 from psp.radial.build_projectors_qe import (
     build_E_blocks_full, pseudo_has_j_channels, pseudo_soc_strength_ry,
 )
+from psp.radial.radial_jax import (
+    eigts_1d_tables,
+    interp_uniform_cubic_jax,
+    interp_uniform_cubic_pair_jax,
+)
 from psp.radial.solid_harmonics import (
     all_solid_harmonics as _all_solid_harmonics,
     all_solid_harmonics_and_grad as _all_solid_harmonics_and_grad,
-    solid_harmonics_jax as _solid_harmonics_jax,
 )
 from runtime.padding import padded_axis
 from common.log import block as log_block, get_logger, message
@@ -423,15 +427,9 @@ def _build_unique_atom_and_eigts(
         for d in range(3):
             half[d] = max(half[d], int(fft_grid[d]))
 
-    eigts = []
-    for d in range(3):
-        m_d = int(half[d])
-        g_vals = np.arange(-m_d, m_d + 1, dtype=np.float64)
-        # Integer lattice shifts leave exp(-2pi i g * tau) invariant; wrap tau to
-        # [0, 1) so large supercell/shifted coordinates avoid sin/cos arg-reduction loss.
-        tau_frac = atom_tau_np[:, d] - np.floor(atom_tau_np[:, d])
-        tab = np.exp(-2j * np.pi * np.outer(tau_frac, g_vals))
-        eigts.append(jnp.asarray(tab, dtype=jnp.complex128))
+    axes = tuple(np.arange(-int(m_d), int(m_d) + 1, dtype=np.float64) for m_d in half)
+    eigts = [jnp.asarray(tab, dtype=jnp.complex128)
+             for tab in eigts_1d_tables(atom_tau_np, axes, xp=np)]
 
     return (
         jnp.asarray(atom_tau_np, dtype=jnp.float64),
@@ -870,11 +868,13 @@ def build_vnl_setup(
     E_by_el = {el: build_E_blocks_full(pseudos[el], soc=soc_resolved)
                for el in live}
 
-    # Build channels and G_l/G'_l tables directly on device (no CPU q^l round-trip).
+    # Build channels and batched G_l/G'_l tables directly on device (one vectorized op).
     channels: list[ChannelMeta] = []
-    G_rows: list[jax.Array] = []
-    Gp_rows: list[jax.Array] = []
-    Gpp_rows: list[jax.Array] = []
+    F_blocks: list[jax.Array] = []
+    H_blocks: list[jax.Array] = []
+    Gpp_blocks: list[jax.Array] = []
+    l_list: list[int] = []
+    origin_list: list[float] = []
     beta_idx = 0
 
     for isp, sp in enumerate(species_list):
@@ -894,27 +894,14 @@ def build_vnl_setup(
             nbeta = len(proj_ids)
             msize = 2 * l + 1
             R = nbeta * msize
-            ql = None if l == 0 else (q_safe ** l)
-
-            for ip in proj_ids:
-                F_vals = tables["proj_tables"][isp][ip]
-                H_vals = tables["deriv_tables"][isp][ip] if need_derivs else None
-                Gpp_vals = (tables["second_deriv_tables"][isp][ip]
-                            if compute_contact else None)
-                if l == 0:
-                    G_vals = F_vals
-                    Gp_vals = -H_vals if need_derivs else None
-                else:
-                    origin_val = float(tables["reduced_origins"][isp][ip])
-                    G_vals = jnp.where(q_pos, F_vals / ql, origin_val)
-                    Gp_vals = (jnp.where(q_pos, -H_vals / ql, 0.0)
-                               if need_derivs else None)
-                G_rows.append(G_vals)
-                if need_derivs:
-                    Gp_rows.append(Gp_vals)
-                if compute_contact:
-                    Gpp_rows.append(Gpp_vals)
-
+            idx_arr = jnp.asarray(proj_ids, dtype=jnp.int32)
+            F_blocks.append(tables["proj_tables"][isp][idx_arr])
+            if need_derivs:
+                H_blocks.append(tables["deriv_tables"][isp][idx_arr])
+            if compute_contact:
+                Gpp_blocks.append(tables["second_deriv_tables"][isp][idx_arr])
+            l_list.extend([l] * nbeta)
+            origin_list.extend([float(tables["reduced_origins"][isp][ip]) for ip in proj_ids])
             channels.append(ChannelMeta(
                 l=l, nbeta=nbeta, msize=msize, R=R,
                 tau=tau, E=E_np, beta_table_start=beta_idx,
@@ -922,48 +909,69 @@ def build_vnl_setup(
             ))
             beta_idx += nbeta
 
-    G_table = (jnp.stack(G_rows, axis=0).astype(jnp.float64)
-               if G_rows else jnp.zeros((0, n_q), dtype=jnp.float64))
-    Gp_table = (
-        (jnp.stack(Gp_rows, axis=0).astype(jnp.float64)
-         if Gp_rows else jnp.zeros((0, n_q), dtype=jnp.float64))
-        if need_derivs else None
-    )
-    Gpp_table = (
-        (jnp.stack(Gpp_rows, axis=0).astype(jnp.float64)
-         if Gpp_rows else jnp.zeros((0, n_q), dtype=jnp.float64))
-        if compute_contact else None
-    )
+    if F_blocks:
+        F_all = jnp.concatenate(F_blocks, axis=0).astype(jnp.float64)
+        l_col = jnp.asarray(l_list, dtype=jnp.float64)[:, None]
+        is_l0 = (jnp.asarray(l_list, dtype=jnp.int32) == 0)[:, None]
+        ql_all = q_safe[None, :] ** l_col
+        origins_dev = jnp.asarray(origin_list, dtype=jnp.float64)[:, None]
+        G_table = jnp.where(
+            is_l0, F_all, jnp.where(q_pos[None, :], F_all / ql_all, origins_dev))
+        if need_derivs:
+            H_all = jnp.concatenate(H_blocks, axis=0).astype(jnp.float64)
+            Gp_table = jnp.where(
+                is_l0, -H_all, jnp.where(q_pos[None, :], -H_all / ql_all, 0.0))
+        else:
+            Gp_table = None
+        if compute_contact:
+            Gpp_table = jnp.concatenate(Gpp_blocks, axis=0).astype(jnp.float64)
+        else:
+            Gpp_table = None
+    else:
+        G_table = jnp.zeros((0, n_q), dtype=jnp.float64)
+        Gp_table = jnp.zeros((0, n_q), dtype=jnp.float64) if need_derivs else None
+        Gpp_table = jnp.zeros((0, n_q), dtype=jnp.float64) if compute_contact else None
+
     total_R = sum(ch.R * ch.natoms for ch in channels)
     l_max = max((ch.l for ch in channels), default=0)
 
-    # ── Pre-flatten per-row metadata for vectorized Z/dZ assembly ──
-    row_beta_idx = []
-    row_l = []
-    row_m = []
-    row_tau = []
-    coupled_row_blocks = []
+    # ── Vectorized per-row metadata build for Z/dZ assembly ──
+    beta_parts: list[np.ndarray] = []
+    l_parts: list[np.ndarray] = []
+    m_parts: list[np.ndarray] = []
+    tau_parts: list[np.ndarray] = []
+    coupled_row_blocks: list[tuple[int, int, int]] = []
     row_offset = 0
 
     for channel_index, ch in enumerate(channels):
-        for a in range(ch.natoms):
-            block_start = row_offset
-            for ib in range(ch.nbeta):
-                for im in range(ch.msize):
-                    row_beta_idx.append(ch.beta_table_start + ib)
-                    row_l.append(ch.l)
-                    row_m.append(im)
-                    row_tau.append(ch.tau[a])
-                    row_offset += 1
-            coupled_row_blocks.append(
-                (block_start, row_offset, channel_index))
+        n_ch = ch.natoms * ch.R
+        if n_ch == 0:
+            continue
+        b_one = np.repeat(np.arange(ch.beta_table_start, ch.beta_table_start + ch.nbeta, dtype=np.int32),
+                          ch.msize)
+        m_one = np.tile(np.arange(ch.msize, dtype=np.int32), ch.nbeta)
+        beta_parts.append(np.tile(b_one, ch.natoms))
+        m_parts.append(np.tile(m_one, ch.natoms))
+        l_parts.append(np.full(n_ch, ch.l, dtype=np.int32))
+        tau_parts.append(np.repeat(np.asarray(ch.tau, dtype=np.float64), ch.R, axis=0))
+        for _ in range(ch.natoms):
+            coupled_row_blocks.append((row_offset, row_offset + ch.R, channel_index))
+            row_offset += ch.R
+
+    if beta_parts:
+        row_beta_idx = np.concatenate(beta_parts)
+        row_l_np = np.concatenate(l_parts)
+        row_m_np = np.concatenate(m_parts)
+        row_tau_np = np.concatenate(tau_parts, axis=0)
+    else:
+        row_beta_idx = np.zeros((0,), dtype=np.int32)
+        row_l_np = np.zeros((0,), dtype=np.int32)
+        row_m_np = np.zeros((0,), dtype=np.int32)
+        row_tau_np = np.zeros((0, 3), dtype=np.float64)
 
     row_beta_idx_j = jnp.asarray(row_beta_idx, dtype=jnp.int32)
-    row_l_np = np.asarray(row_l, dtype=np.int32)
     row_l_j = jnp.asarray(row_l_np, dtype=jnp.int32)
-    row_m_j = jnp.asarray(row_m, dtype=jnp.int32)
-    row_tau_np = (np.array(row_tau, dtype=np.float64).reshape(-1, 3)
-                  if row_tau else np.zeros((0, 3), dtype=np.float64))
+    row_m_j = jnp.asarray(row_m_np, dtype=jnp.int32)
     row_tau_j = jnp.asarray(row_tau_np, dtype=jnp.float64)
 
     fft_grid = getattr(wfn, "fft_grid", None)
@@ -1042,7 +1050,7 @@ def build_vnl_setup(
             ("Gpp", Gpp_table_np),
             ("row_beta", np.asarray(row_beta_idx, dtype=np.int32)),
             ("row_l", row_l_np),
-            ("row_m", np.asarray(row_m, dtype=np.int32)),
+            ("row_m", row_m_np),
             ("row_tau", row_tau_np),
             ("coupled_blocks", np.asarray(coupled_row_blocks, dtype=np.int64)),
             ("E_compact_spans", np.asarray(setup.E_compact.spans, dtype=np.int64)),
@@ -1060,38 +1068,6 @@ def build_vnl_setup(
 # Table-lookup radial evaluation (4-point cubic Lagrange)
 # ---------------------------------------------------------------------------
 
-def _cubic_stencil(q, dq, n_q: int):
-    """Centered 4-point cubic Lagrange stencil indices & weights on uniform grid.
-
-    Returns ``(i0, w0, w1, w2, w3)`` with each weight of shape ``(nG,)``.
-    For degenerate tables with ``n_q < 4``, returns ``None`` so callers fall
-    back to linear interpolation.
-    """
-    if n_q < 4:
-        return None
-    x = q / dq
-    i0 = jnp.clip(jnp.floor(x).astype(jnp.int32) - 1, 0, n_q - 4)
-    u = jnp.clip(x - i0.astype(q.dtype), 0.0, 3.0)
-    um1 = 1.0 - u
-    um2 = 2.0 - u
-    um3 = 3.0 - u
-    w0 = (um1 * um2 * um3) / 6.0
-    w1 = (u * um2 * um3) / 2.0
-    w2 = (-u * um1 * um3) / 2.0
-    w3 = (u * um1 * um2) / 6.0
-    return i0, w0, w1, w2, w3
-
-
-def _apply_cubic_weights(table, stencil):
-    i0, w0, w1, w2, w3 = stencil
-    return (
-        w0[None, :] * table[:, i0]
-        + w1[None, :] * table[:, i0 + 1]
-        + w2[None, :] * table[:, i0 + 2]
-        + w3[None, :] * table[:, i0 + 3]
-    )
-
-
 @jax.jit
 def _table_interp(q, dq, table):
     """4-point cubic Lagrange interpolation on uniform q-grid (linear if n_q < 4).
@@ -1102,28 +1078,13 @@ def _table_interp(q, dq, table):
 
     Returns (nbeta, nG).
     """
-    n_q = int(table.shape[1])
-    stencil = _cubic_stencil(q, dq, n_q)
-    if stencil is not None:
-        return _apply_cubic_weights(table, stencil)
-    idx = jnp.clip(jnp.floor(q / dq).astype(jnp.int32), 0, max(n_q - 2, 0))
-    t = jnp.clip((q - idx * dq) / dq, 0.0, 1.0)
-    return (1.0 - t)[None, :] * table[:, idx] + t[None, :] * table[:, jnp.minimum(idx + 1, n_q - 1)]
+    return interp_uniform_cubic_jax(q, 0.0, dq, table, zero_exterior=False)
 
 
 def _table_interp_pair(q, dq, table_a, table_b):
     """Evaluate two radial tables at ``q`` sharing ONE cubic index/weight calculation."""
-    n_q = int(table_a.shape[1])
-    stencil = _cubic_stencil(q, dq, n_q)
-    if stencil is not None:
-        return _apply_cubic_weights(table_a, stencil), _apply_cubic_weights(table_b, stencil)
-    idx = jnp.clip(jnp.floor(q / dq).astype(jnp.int32), 0, max(n_q - 2, 0))
-    idx1 = jnp.minimum(idx + 1, n_q - 1)
-    t = jnp.clip((q - idx * dq) / dq, 0.0, 1.0)
-    om = 1.0 - t
-    a = om[None, :] * table_a[:, idx] + t[None, :] * table_a[:, idx1]
-    b = om[None, :] * table_b[:, idx] + t[None, :] * table_b[:, idx1]
-    return a, b
+    return interp_uniform_cubic_pair_jax(
+        q, 0.0, dq, table_a, table_b, zero_exterior=False)
 
 
 @jax.custom_jvp

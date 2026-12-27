@@ -533,3 +533,117 @@ def test_crystal_to_host_and_to_device_deduplicate_aliased_arrays(monkeypatch, c
     assert crys.atoms[0] is crys.atoms[1]
     np.testing.assert_array_equal(np.asarray(crys.hamiltonian[0]), np.arange(24).reshape(12, 2))
     np.testing.assert_array_equal(np.asarray(crys.atoms[0]), np.arange(24).reshape(12, 2))
+
+
+def test_gamma_real_pairing_device_u_host_cache_and_gather_device(monkeypatch, cpu_mesh_1x1, cpu_mesh_2x2):
+    """Verify Gamma real-orbital 2-for-1 pairing, u_on_device, on_device density,
+    _Share.gather_device (including chunked), and Crystal._host_cache zero-D2H spill."""
+    import common.collectives as collectives
+    from common.collectives import _all_gather_leading_program, all_gather_leading_device
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw.band_tail_crystal import Crystal, Levels, _Share
+    from gw.band_tail_orbitals import OrbitalBlocks
+
+    rng = np.random.default_rng(303)
+    grid = (8, 8, 8)
+    n_r = int(np.prod(grid))
+    gx = np.fft.fftfreq(grid[0], 1.0 / grid[0]).astype(int)
+    gy = np.fft.fftfreq(grid[1], 1.0 / grid[1]).astype(int)
+    gz = np.fft.fftfreq(grid[2], 1.0 / grid[2]).astype(int)
+    Gx, Gy, Gz = np.meshgrid(gx, gy, gz, indexing="ij")
+    inside = (np.abs(Gx) <= 2) & (np.abs(Gy) <= 2) & (np.abs(Gz) <= 2)
+    flat_idx = np.flatnonzero(inside.ravel()).astype(np.int32)
+    n_b, width = 6, 3
+    psi_r = rng.standard_normal((n_b, 1, *grid))
+    c_box = np.fft.fftn(psi_r, axes=(-3, -2, -1), norm="forward")
+    c_box[:, :, ~inside] = 0.0
+    coeff_all = c_box.reshape(n_b, 1, n_r)[:, :, flat_idx]
+    energy = rng.uniform(-1.0, 1.0, size=(1, n_b))
+    occ = rng.uniform(0.1, 1.0, size=(1, n_b))
+    sets = np.stack([occ, np.ones_like(occ)])
+
+    n_at, n_beta, n_s = 2, 3, 16
+    p_idx = np.stack([np.arange(0, n_s), np.arange(16, 16 + n_s)]).astype(np.int32)
+    beta = rng.standard_normal((n_at, n_beta, n_s))
+    m = rng.standard_normal((n_at, n_beta, n_beta))
+    coup = (0.5 * (m + np.swapaxes(m, -1, -2)))[:, None, None].astype(np.complex128)
+    proj = btm.Projectors(
+        jnp.asarray(p_idx), jnp.zeros((n_at, n_s, 3)), jnp.asarray(beta),
+        jnp.asarray(coup), jnp.asarray(btm.cover_table(p_idx, [n_s, n_s], n_r)))
+    cart = np.diag([0.7, 0.8, 0.9])
+    ham = btm.Hamiltonian(btm.box_momenta_device(grid, cart), jnp.asarray(cart),
+                          jnp.asarray(rng.standard_normal(grid)), proj)
+
+    def _make_blocks():
+        b = OrbitalBlocks(
+            cpu_mesh_1x1, grid, np.zeros((1, 3)), energy, flat_idx[None],
+            width, 2, np.zeros(n_b, dtype=int), np.arange(n_b, dtype=int))
+        b.own = [(0, coeff_all[:width]), (0, coeff_all[width:])]
+        return b
+
+    b_real = _make_blocks()
+    assert b_real._can_pair_real_gamma(ham) is True
+    b_cplx = _make_blocks()
+    b_cplx._real_gamma_ok = False  # force complex reference path
+
+    rho_r = b_real.density(occ, 12.0, 2.0)
+    rho_r_dev = b_real.density(occ, 12.0, 2.0, on_device=True)
+    rho_c = b_cplx.density(occ, 12.0, 2.0)
+    assert isinstance(rho_r_dev, jax.Array)
+    np.testing.assert_allclose(rho_r, rho_c, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(rho_r_dev), rho_c, rtol=1e-12, atol=1e-12)
+
+    th_r, sp_r, u_r_host, da_r, dq_r = b_real.tables(sets, ham, n_at_padded=n_at, return_diag=True, u_on_device=False)
+    th_rd, sp_rd, u_r_dev, da_rd, dq_rd = b_real.tables(sets, ham, n_at_padded=n_at, return_diag=True, u_on_device=True)
+    th_c, sp_c, u_c, da_c, dq_c = b_cplx.tables(sets, ham, n_at_padded=n_at, return_diag=True, u_on_device=False)
+    assert isinstance(u_r_dev, jax.Array) and not jnp.iscomplexobj(u_r_dev)
+    assert isinstance(u_r_host, np.ndarray) and not np.iscomplexobj(u_r_host)
+    np.testing.assert_allclose(np.asarray(th_r), np.asarray(th_c), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(sp_r, sp_c, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(da_r, da_c, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dq_r, dq_c, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(u_r_host, u_c.real, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(u_r_dev), u_r_host, rtol=1e-13, atol=1e-13)
+
+    pull = jnp.asarray(rng.standard_normal((2, btm.N_LEFT, btm.N_ORB, n_r)))
+    np.testing.assert_allclose(b_real.values(pull, ham), b_cplx.values(pull, ham), rtol=1e-12, atol=1e-12)
+
+    # _all_gather_leading_program & _Share.gather_device on 4-device CPU mesh match full array.
+    x_4 = rng.standard_normal((8, 12))
+    x_sh = jax.device_put(x_4, NamedSharding(cpu_mesh_2x2, P(("x", "y"), None)))
+    np.testing.assert_allclose(np.asarray(_all_gather_leading_program(cpu_mesh_2x2)(x_sh)), x_4, atol=1e-15)
+    np.testing.assert_allclose(
+        np.asarray(_Share(5, range(8)).gather_device(jnp.asarray(x_4), cpu_mesh_2x2)), x_4[:5], atol=1e-15)
+    np.testing.assert_allclose(
+        np.asarray(all_gather_leading_device(jnp.asarray(x_4), 5, cpu_mesh_2x2)), x_4[:5], atol=1e-15)
+
+    # Crystal._host_cache skips spill_to_host for cached leaves while still deleting device buffers.
+    host_meta = np.arange(16, dtype=np.int32).reshape(8, 2)
+    dev_meta = jnp.asarray(host_meta)
+    dev_dyn = jnp.ones((4,), dtype=jnp.float64)
+    spill_calls = []
+
+    class _Spill:
+        def __init__(self, a):
+            self.arr = np.asarray(a)
+            self.shards = [(0, self.arr)]
+
+    def _rec_spill(a, *, delete=True):
+        spill_calls.append(id(a))
+        return _Spill(a)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(collectives, "spill_to_host", _rec_spill)
+        mp.setattr(collectives, "restore_from_host", lambda h, *, consume=False: jnp.asarray(h.arr))
+        mp.setattr(collectives, "is_host_spill", lambda x: isinstance(x, _Spill))
+        levels = Levels(np.zeros((1, 2)), np.zeros((1, 2)), np.ones((1, 2)), np.ones((1, 2)),
+                        None, 1.0, 2.0, 2, 2, 2.0)
+        crys = Crystal((2, 2, 2), levels, None, [dev_meta, dev_dyn], None, [], None, 1.0,
+                       _host_cache={id(dev_meta): host_meta})
+        crys.to_host()
+        assert dev_meta.is_deleted() and dev_dyn.is_deleted()
+        assert spill_calls == [id(dev_dyn)]  # dev_meta skipped D2H!
+        assert crys.hamiltonian[0] is host_meta
+        crys.to_device(cpu_mesh_1x1)
+        np.testing.assert_array_equal(np.asarray(crys.hamiltonian[0]), host_meta)
+        np.testing.assert_array_equal(np.asarray(crys.hamiltonian[1]), np.ones(4))
