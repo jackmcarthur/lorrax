@@ -482,14 +482,18 @@ def _field_weights(q_cart):
     return first, jnp.stack(second)
 
 
-def constant_field_rows(theta, sphere, grid, cart):
+def constant_field_rows(theta, sphere, grid, cart, long_waves: float):
     """What the tables give for a constant potential: ``c`` ``(3, N_r)``, kappa = 1, 2, 3.
 
     ``(H - eps)^kappa`` annihilates ``F psi`` when ``F`` is constant, so every function
     ``c_kappa(r) = Re conj(psi) (H - eps)^kappa psi`` must vanish.  It does not quite,
     because the projector spheres are cut.  At small q a field is nearly constant and
     large (1/q), and the leftover would swamp ``M_3``.  :func:`closure_rows` subtracts
-    ``int conj(F_mu) F_nu c_kappa``, which makes the statement exact.
+    ``int conj(F_mu) F_nu c_kappa``.
+
+    Only the part of ``c_kappa`` with ``|G| < long_waves`` (1/bohr, :func:`_low_pass`) is
+    kept.  The short waves hold something else: the orbitals end at a plane-wave cutoff,
+    beyond which they are no eigenstates, and that belongs to the moments.
     """
     full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
     first = _field_weights(_box_momenta(grid, cart))[0].reshape(N_LEFT, *grid)
@@ -503,7 +507,16 @@ def constant_field_rows(theta, sphere, grid, cart):
         index, _, basis, kernel = sphere
         on_s = jnp.einsum("asr,parq,aq->pas", basis, kernel, jnp.sum(basis, axis=1))
         c = c.at[:, index.reshape(-1)].add(n_r * on_s.reshape(3, -1))
-    return c
+    return _low_pass(c, grid, cart, long_waves)
+
+
+def _low_pass(x, grid, cart, long_waves: float):
+    """Keep ``|G| < 0.7 long_waves``, fade out to ``long_waves``.  Its own transpose."""
+    full = SphereBoxPlan.full(grid)
+    g = jnp.sqrt(jnp.sum(_box_momenta(grid, cart) ** 2, axis=0)).reshape(grid)
+    w = jnp.cos(0.5 * jnp.pi * jnp.clip((g / long_waves - 0.7) / 0.3, 0.0, 1.0)) ** 2
+    y = full.rbox_to_compact(x.reshape(*x.shape[:-1], *grid) + 0j, norm="forward")
+    return jnp.real(full.compact_to_rbox(w * y, norm="forward")).reshape(x.shape)
 
 
 def _box_momenta(grid, cart):
@@ -632,7 +645,7 @@ def closure_pull(y, f_g, g_int, q_crys, *, sphere, grid, cart, plan: SphereBoxPl
     return out[0], out[1], (out[2] if sphere is not None else None)
 
 
-def fold_constant(table, constant, kernel, *, sphere, grid, cart):
+def fold_constant(table, constant, kernel, *, sphere, grid, cart, long_waves: float):
     """``(table, kernel)`` with the ``constant`` part of :func:`closure_pull` folded in.
 
     ``c_kappa`` is linear in the orbital tables and the kernels
@@ -640,6 +653,7 @@ def fold_constant(table, constant, kernel, *, sphere, grid, cart):
     """
     full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
     first = _field_weights(_box_momenta(grid, cart))[0].reshape(N_LEFT, *grid)
+    constant = _low_pass(constant, grid, cart, long_waves)
 
     def gradient(x):
         g = full.rbox_to_compact(x.reshape(grid) + 0j, norm="forward")

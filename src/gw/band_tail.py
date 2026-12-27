@@ -264,6 +264,10 @@ class _Crystal:
     potential: np.ndarray               # local Kohn-Sham potential on the grid, Ry
     orbitals: _Orbitals
     atom_states: btm.AtomStates | None
+    #: Up to this momentum the sum rule for a constant potential is enforced: half the
+    #: cutoff momentum.  Products of an orbital with what lies beyond the cutoff are
+    #: shorter waves than that.
+    long_waves: float
 
 
 def _sphere_radii(wfn, pseudos, tau, avec) -> np.ndarray:
@@ -452,7 +456,8 @@ def _crystal(wfn, sym, meta, config, orb: _Orbitals, *, mesh_xy, receipt) -> _Cr
             f"band; want: below {_HAMILTONIAN_TOL_RY:g}; why: the rebuilt DFT Hamiltonian is not "
             "the one of the WFN (functional, pseudopotential, +U or hybrid exchange); fix: "
             "w_band_tail = false.")
-    return _Crystal(grid, cart, tables, spheres, v_scf, orb, atom_states)
+    return _Crystal(grid, cart, tables, spheres, v_scf, orb, atom_states,
+                    long_waves=0.5 * float(np.sqrt(wfn.ecutwfc)))
 
 
 def _zeta_reader(zeta_source, meta, mesh_xy):
@@ -706,7 +711,8 @@ class _Fields:
         constants = tuple(self._put_large(np.asarray(btm.constant_field_rows(
             t, None if not c.spheres else tuple(jnp.asarray(x) for x in (
                 c.spheres[k].index, c.spheres[k].position, c.spheres[k].basis,
-                c.spheres[k].kernel)), c.grid, c.cart))) for k, t in enumerate(c.tables))
+                c.spheres[k].kernel)), c.grid, c.cart, c.long_waves)))
+            for k, t in enumerate(c.tables))
         tables = tuple(self._put_large(np.asarray(t)) for t in c.tables)
         c.tables.clear()                                    # not needed again
         for iq in range(self.n_q):
@@ -738,7 +744,7 @@ class _Fields:
         local = None if not c.spheres else tuple(jnp.asarray(x) for x in (
             c.spheres[0].index, c.spheres[0].position, c.spheres[0].basis))
         return btm.fold_constant(table, constant, kernel[0] if kernel else None, sphere=local,
-                                 grid=c.grid, cart=c.cart)
+                                 grid=c.grid, cart=c.cart, long_waves=c.long_waves)
 
 
 @lru_cache(maxsize=4)

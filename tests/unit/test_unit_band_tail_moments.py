@@ -137,6 +137,7 @@ def _fields(rng, q, n=5):
 
 
 E_REF = 0.1
+LONG_WAVES = 4.0                                                   # 1/bohr; the box reaches 6
 
 
 def _spheres(toy, weights, radius=3.3):
@@ -181,7 +182,7 @@ def _closure(toy, g, coef, q, *, f=None, nonlocal_part=True, radius=3.3, sum_rul
     sets = np.stack([f, np.ones_like(f)]) / len(states)
     kern = _spheres(toy, sets, radius)[0][0] if nonlocal_part else None
     coef, g, kw = _padded(g, coef)
-    constant = btm.constant_field_rows(theta, _arrays(kern), (N,) * 3, CART)
+    constant = btm.constant_field_rows(theta, _arrays(kern), (N,) * 3, CART, LONG_WAVES)
     left, right = btm.closure_rows(coef, g, jnp.asarray(q), theta=theta, sphere=_arrays(kern),
                                    constant=constant if sum_rule else 0.0 * constant,
                                    cart=jnp.asarray(CART), **kw)
@@ -251,7 +252,8 @@ def test_single_states_from_the_transposed_closure(ns):
     y = jnp.einsum("ekmv,mx->ekvx", jnp.asarray(s), left)
     pulled = btm.closure_pull(y, coef, g_int, jnp.asarray(q), sphere=sphere,
                               cart=jnp.asarray(CART), **kw)
-    table, kernel = btm.fold_constant(*pulled, sphere=sphere[:3], grid=(N,) * 3, cart=CART)
+    table, kernel = btm.fold_constant(*pulled, sphere=sphere[:3], grid=(N,) * 3, cart=CART,
+                                      long_waves=LONG_WAVES)
     got = btm.state_values(table, toy.states, jnp.asarray(toy.v), cart=CART)
     local = got.mean(axis=1)
     got = got + btm.atom_state_values(kernel, states).reshape(got.shape)
