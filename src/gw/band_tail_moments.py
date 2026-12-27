@@ -225,11 +225,16 @@ def _atom_kernel(orbitals_on_sphere, points, *, n_k, n_r, e_ref, tol):
     if np.abs(beta.imag).max() > 1.0e-6 * np.abs(beta.real).max():
         raise ValueError("band tail: projectors on the grid must be real functions")
     # h_0 beta and h_0^2 beta are real too, up to |G|^2 on the Nyquist planes of a skew cell.
+    # Every term carries a projector, so the orbitals matter where the projectors are:
+    # phi is orthonormal in the metric of their envelope.  The kernels are quadratic in
+    # the orbitals: an amplitude dropped at sqrt(tol) costs tol.
+    b = b.real
+    envelope = np.sum((b / np.linalg.norm(b, axis=1, keepdims=True)) ** 2, axis=0)
     rows = (x * np.sqrt(w[0])[:, None, None]).reshape(n_i * ns, m)
-    # The kernels are quadratic in the orbitals: an amplitude dropped at sqrt(tol) costs tol.
-    phi, _ = _orthonormal_rows(jnp.asarray(np.concatenate([rows.real, rows.imag])), tol**0.5)
-    g = np.asarray(jnp.asarray(x) @ phi.T)                             # (i, spin, n_phi)
-    products = (phi[:, None, :] * jnp.asarray(b.real)[None]).reshape(-1, m)
+    rows = jnp.asarray(np.concatenate([rows.real, rows.imag]))
+    phi, _ = _orthonormal_rows(rows, tol**0.5, metric=jnp.asarray(envelope))
+    g = np.asarray(jnp.asarray(x * envelope) @ phi.T)                  # (i, spin, n_phi)
+    products = (phi[:, None, :] * jnp.asarray(b)[None]).reshape(-1, m)
     span, coeff = _orthonormal_rows(products, 0.01 * tol)              # products = coeff @ span
     n_f, coeff = int(products.shape[0]), np.asarray(coeff)
     small = np.zeros((3, coeff.shape[1], coeff.shape[1]))
@@ -248,12 +253,14 @@ def _atom_kernel(orbitals_on_sphere, points, *, n_k, n_r, e_ref, tol):
     return np.asarray(span.T @ jnp.asarray(u)), np.stack([u.T @ k @ u for k in small])
 
 
-def _orthonormal_rows(rows, tol: float):
-    """``(q, c)`` with ``rows = c @ q``, ``q`` orthonormal rows, relative tolerance ``tol``.
+def _orthonormal_rows(rows, tol: float, metric=None):
+    """``(q, c)`` with ``rows = c @ q`` to relative tolerance ``tol``, ``q metric q^T = 1``.
 
     Through the Gram matrix: a few hundred rows on ten thousand points.
     """
-    ev, u = np.linalg.eigh(np.asarray(rows @ rows.T))
+    from distrib_la import eigh_local
+    ev, u = eigh_local((rows if metric is None else rows * metric) @ rows.T)
+    ev, u = np.asarray(ev), np.asarray(u)
     keep = ev > max(tol, 1.0e-7) ** 2 * ev[-1]
     root = np.sqrt(ev[keep])
     return jnp.asarray((u[:, keep] / root).T) @ rows, u[:, keep] * root

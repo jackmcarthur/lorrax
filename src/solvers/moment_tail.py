@@ -55,8 +55,9 @@ class DenseOps:
 
 def local_ops() -> DenseOps:
     """Single-device operations (tests, and stacks that fit on one device)."""
+    from distrib_la import eigh_local, solve_local
     return DenseOps(
-        mm=jnp.matmul, solve=jnp.linalg.solve, eigh=jnp.linalg.eigh,
+        mm=jnp.matmul, solve=solve_local, eigh=eigh_local,
         dagger=lambda a: jnp.conj(jnp.swapaxes(a, -1, -2)),
         shift=lambda a, c: a + c * jnp.eye(a.shape[-1], dtype=a.dtype)[None])
 
