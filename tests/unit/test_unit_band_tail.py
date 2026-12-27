@@ -1,0 +1,95 @@
+"""``gw.band_tail``: the tail of W against an exactly solvable response.
+
+Random stored transitions and random tail transitions couple to the same few density
+channels.  The full W comes from diagonalizing the RPA problem; the scheme sees only four
+moments of the tail and the pole model of the stored part.
+"""
+import numpy as np
+import pytest
+
+import jax
+import jax.numpy as jnp
+
+jax.config.update("jax_enable_x64", True)
+
+from gw.band_tail import common_pole_samples, tail_kernels          # noqa: E402
+from solvers.moment_tail import (                                   # noqa: E402
+    COMMON_NODES, COMMON_POLES, common_pole_residues, local_ops)
+
+G_S = 2.0
+EDGE = 4.7                                                          # Ry
+
+
+def _poles(b, d):
+    """Poles ``w`` and vectors ``s`` of ``1 - (1 + K)^-1``, ``K = 2 g_s sum b b^+ d / (d^2 - z^2)``."""
+    c = b * np.sqrt(2.0 * G_S * d)[None]
+    w2, u = np.linalg.eigh(np.diag(d**2) + c.conj().T @ c)
+    return np.sqrt(w2), c @ u
+
+
+def _model(seed=0, n=10, low=60, high=600, strength=0.05):
+    rng = np.random.default_rng(seed)
+
+    def lines(m, scale):
+        return scale * (rng.standard_normal((n, m)) + 1j * rng.standard_normal((n, m))) / np.sqrt(m)
+    d_low = rng.uniform(0.3, 0.8 * EDGE, low)
+    d_high = EDGE * (1.0 + rng.gamma(1.6, 0.45, high))
+    return (lines(low, 0.7), d_low), (lines(high, np.sqrt(strength * EDGE)), d_high)
+
+
+def _scheme(low, high):
+    """``(C, W_A poles, D_k)`` exactly as the driver builds them."""
+    ops = local_ops()
+    (b_l, d_l), (b_h, d_h) = low, high
+    moments = [jnp.asarray((b_h * (d_h / EDGE) ** k) @ b_h.conj().T)[None] for k in range(4)]
+    weak, change = tail_kernels(ops, moments, G_S, EDGE)
+    c = np.asarray(weak)[0]
+    ev, u = np.linalg.eigh(c)
+    root = (u * np.sqrt(ev)) @ u.conj().T
+    w_a, s_a = _poles(root @ b_l, d_l)
+    s_a = root @ s_a
+    stored = [jnp.asarray((s_a / (w_a**2 + (nu * EDGE) ** 2)) @ s_a.conj().T)[None]
+              for nu in COMMON_NODES[1:]]
+    d = common_pole_residues(common_pole_samples(ops, weak, change, stored))
+    return c, (w_a, s_a), [np.asarray(x)[0] for x in d]
+
+
+def _sigma(poles, x, sign):
+    """``sum |x s|^2 / (2 w)`` weighted with ``1 / (X + w)`` for internal states at X >= 0."""
+    w, s = poles
+    m = np.abs(x.conj() @ s) ** 2 / (2.0 * w)
+    return sum(m @ (1.0 / (shift + w)) for shift in sign)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_static_w_and_self_energy_of_the_tail(seed):
+    low, high = _model(seed)
+    n = low[0].shape[0]
+    exact = _poles(np.hstack([low[0], high[0]]), np.r_[low[1], high[1]])
+    bare = _poles(*low)
+    c, model, d = _scheme(low, high)
+    # Static limit: C - S_A(0) must be the full (1 + K)^-1.
+    k0 = 2.0 * G_S * sum((b / e) @ b.conj().T for b, e in (low, high))
+    static = np.linalg.inv(np.eye(n) + k0)
+    got = c - (model[1] / model[0] ** 2) @ model[1].conj().T
+    assert np.linalg.norm(got - static) < 0.02 * np.linalg.norm(
+        static - np.linalg.inv(np.eye(n) + 2.0 * G_S * (low[0] / low[1]) @ low[0].conj().T))
+    # The self-energy integral of internal states from the gap to the top stored band.
+    rng = np.random.default_rng(100 + seed)
+    x = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+    shifts = EDGE * np.linspace(0.0, 1.1, 7)
+    ref = _sigma(exact, x, shifts)
+    common = sum(0.5 * g * EDGE * np.real(x.conj() @ dk @ x) / (shift + g * EDGE)
+                 for dk, g in zip(d, COMMON_POLES) for shift in shifts)
+    missing = _sigma(bare, x, shifts) - ref
+    error = _sigma(model, x, shifts) + common - ref
+    assert abs(error) < 0.012 * abs(missing), (error, missing)
+    # Controls: without the common poles, or with the static part alone, the answer is wrong.
+    assert abs(_sigma(model, x, shifts) - ref) > 0.2 * abs(missing)
+
+
+def test_common_residues_are_hermitian_and_sum_to_the_static_part():
+    c, _, d = _scheme(*_model(3))
+    np.testing.assert_allclose(sum(d), np.eye(len(c)) - c, atol=1e-10)
+    for x in d:
+        np.testing.assert_allclose(x, x.conj().T, atol=1e-12)

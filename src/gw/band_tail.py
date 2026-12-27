@@ -474,6 +474,22 @@ def tail_kernels(ops: DenseOps, moments, g_s: float, edge: float):
     return weak, tuple(change)
 
 
+def common_pole_samples(ops: DenseOps, weak, kernel_change, stored):
+    """``T(i nu_s) = (V - V~) - (W - W_A)(i nu_s)`` at the common sample points, frame of H.
+
+    ``stored[s-1]`` is ``C - W_A(i nu_s)``, the pole sum of the W model at ``nu_s``,
+    s = 1, 2.  One general solve per point: ``W = (1 + W_A dK)^-1 W_A`` with
+    ``dK = K_t(i nu) - K_t(0)``.
+    """
+    one = ops.shift(0.0 * weak, 1.0)
+    samples = [one - weak]
+    for change, s_a in zip(kernel_change, stored):
+        w_a = weak - s_a
+        w = ops.solve(ops.mm(w_a, change) + one, w_a)
+        samples.append(hermitian(ops, one - weak - (w - w_a)))
+    return samples
+
+
 def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> BandTail:
     """Stage 1, before the W model: moments, static response, ``V~``."""
     from symmetry_maps import QirrOperator
@@ -580,14 +596,10 @@ def finish_band_tail(tail: BandTail, handle, meta, config, *, sym, mesh_xy) -> N
             b, poles2, _ = read_tangential_matrix(io, (0, n_q), meta=meta, header=header)
         ops = face_ops(mesh_xy, n, local=dense_layout(meta, config, mesh_xy, n) == "local")
         hb = ops.mm(tail.root_inv, b)
-        one = ops.shift(0.0 * tail.weak, 1.0)
-        samples = [one - tail.weak]
-        for nu, change in zip(COMMON_NODES[1:], tail.kernel_change):
-            # W_A(i nu) from the poles just built, then the tail's motion on top of it.
-            w = 1.0 / (poles2 + (nu * tail.edge_ry) ** 2)
-            w_a = tail.weak - ops.mm(hb * w[:, None, :], ops.dagger(hb))
-            w_full = ops.solve(ops.mm(w_a, change) + one, w_a)
-            samples.append(hermitian(ops, (one - tail.weak) - (w_full - w_a)))
+        # The poles just built give W_A on the imaginary axis.
+        stored = [ops.mm(hb * (1.0 / (poles2 + (nu * tail.edge_ry) ** 2))[:, None, :],
+                         ops.dagger(hb)) for nu in COMMON_NODES[1:]]
+        samples = common_pole_samples(ops, tail.weak, tail.kernel_change, stored)
         residues = []
         for d, g in zip(common_pole_residues(samples), tail.poles_ry):
             r = hermitian(ops, ops.mm(ops.mm(tail.root, d), tail.root)) * (0.5 * g)
