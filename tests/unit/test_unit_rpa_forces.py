@@ -165,6 +165,7 @@ def test_the_gradient_of_a_density_against_sigma(exact_moments, monkeypatch):
     from gw.sigma_density import density_stage, make_line
     monkeypatch.setattr(sigma_density, "consistent_third", lambda ops, m: m[3])
     monkeypatch.setattr(sigma_density, "confine_zeroth", lambda ops, m: m[0])
+    monkeypatch.setattr(sigma_density, "_ADMIXTURES", (1.0e-8,))    # else it follows chi0's moments
     with jax.enable_x64(True):
         rule = make_rule(GAP, TOP, n_nu=12)
         line = make_line(rule, reach=0.0, lowest=GAP, x_max=TOP, edge=EDGE)
@@ -194,9 +195,8 @@ def test_the_gradient_of_a_density_against_sigma(exact_moments, monkeypatch):
                  + _pairing(res["main"][:len(rule.tau)], d[at[2]:at[3]])
                  + _pairing(res["line"], d[at[3]:at[4]]))
         assert found == pytest.approx(_slope(value, operands, d), rel=2e-3)
-        # The external moments.  With states of one sign and next to nothing added the trial
-        # is their own, and the value stationary in it.
-        monkeypatch.setattr(sigma_density, "_ADMIXTURES", (1.0e-8,))
+        # The external moments.  With states of one sign the trial is their own, and the value
+        # stationary in it.
         for k in (*range(at[5] + 4, at[6]), *range(at[6] + 4, at[7])):
             operands[k] = 0.0 * operands[k]
         res, d = run(operands), _directions(operands)
