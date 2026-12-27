@@ -182,15 +182,15 @@ class Tail:
             return
         (first, second), (even, odd) = families, weights
         for c, (e, o) in enumerate(zip(even, odd)):
-            first[c] = add(ops, first[c], -2.0 * unit, (e, aw), (o, aiw))
-            second[c] = add(ops, second[c], -2.0, (e, bw), (o, biw))
+            first[c] = add(ops, first[c], -2.0, (e, aw), (o, aiw))
+            second[c] = add(ops, second[c], -2.0 / unit, (e, bw), (o, biw))
         p = len(even) - N_POWERS
-        for c, x, terms in ((0, 1.0, ((2.0, aa), (-2.0, bw), (-2.0 * n, ba_i))),
-                            (1, 1.0 / unit, ((4.0, ops.herm(ba)), (-4.0 * n, bb_i))),
-                            (2, unit**-2, ((2.0, bb),))):
-            first[p + c] = add(ops, first[p + c], x, *terms)
-        for c, x, terms in ((0, 1.0 / unit, ((2.0, ba),)), (1, unit**-2, ((2.0, bb),))):
-            second[p + c] = add(ops, second[p + c], x, *terms)
+        for c, terms in enumerate((((2.0, aa), (-2.0, bw), (-2.0 * n, ba_i)),
+                                   ((4.0, ops.herm(ba)), (-4.0 * n, bb_i)),
+                                   ((2.0, bb),))):
+            first[p + c] = add(ops, first[p + c], unit ** -(c + 1), *terms)
+        for c, terms in enumerate((((2.0, ba),), ((2.0, bb),))):
+            second[p + c] = add(ops, second[p + c], unit ** -(c + 2), *terms)
 
 
 class Response:
