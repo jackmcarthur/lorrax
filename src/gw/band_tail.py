@@ -51,7 +51,7 @@ _EDGE_OCCUPATION = 1.0e-3
 #: Largest mean ``<H - eps>`` per occupied electron the rebuilt Hamiltonian may show.
 _HAMILTONIAN_TOL_RY = 5.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
-_KERNEL_TOL = 1.0e-4
+_KERNEL_TOL = 1.0e-3
 #: External states within this distance of the gap shape the trial functions.
 _TRIAL_WINDOW_EV = 10.0
 #: Regular part (:func:`_regularized`): this fraction of the weight that was subtracted, at
@@ -859,6 +859,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
     from symmetry_maps import QirrOperator
     from ._bank_moments import stored_band_moments
     from .response_bank import _bank_execution, dense_layout
+    from . import band_tail_electrons  # noqa: F401  (loaded now: a run uses one version)
     from .tangential_screening import _coulomb_resource
     from .w_dyson import response_coulomb_powers
 

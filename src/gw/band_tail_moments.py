@@ -263,9 +263,9 @@ def nonlocal_powers(beta_r, coupling, v_loc, *, cart, index):
 
 # Sizes of the per-atom program.  Fixed numbers, not data dependent: every rank must
 # compile the same programs.
-_N_LOCAL = 56                       # local orbital functions per sphere
+_N_LOCAL = 40                       # local orbital functions per sphere
 _N_PROBE = 64                       # random vectors per kernel
-_RANK = 256                         # basis functions kept before the common cut
+_RANK = 192                         # basis functions kept before the common cut
 
 
 def _kernel_action(theta, c, y):
