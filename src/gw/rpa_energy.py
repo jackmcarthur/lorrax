@@ -37,8 +37,9 @@ class RpaEnergy:
     potentials: object = None
     fields: list = field(default_factory=list)      # (rows of F on the host, paired) per q
     pull: list = field(default_factory=list)        # per q: the four matrices of the closure
-    #: Per exponential and power a store ``(n_q, mu, nu)`` of ``h X``, or None.
-    stored: list = field(default_factory=list)
+    #: ``families[name][channel]``: a store ``(n_q, mu, nu)`` of ``h X^+`` per exponential and power,
+    #: or None (:mod:`gw.rpa_algebra`).
+    families: dict = field(default_factory=dict)
     receipt: dict = field(default_factory=dict)
 
 
@@ -102,7 +103,7 @@ def rpa_energy(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, n_nu:
     if derivative:
         n_c = len(rule.tau) + N_POWERS
         out.pull = [None] * n_q
-        out.stored = [None] * n_c
+        out.families = {name: [None] * n_c for name in ("main", "first", "second")}
     with timing.section("rpa.energy", announce=True, label="RPA: closure and determinants"):
         for q0 in range(0, n_q, width):
             rows = range(q0, min(q0 + width, n_q))
@@ -132,7 +133,8 @@ def rpa_energy(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, n_nu:
             del parts, v, frame, h_inv
             res = algebra.run_stage(
                 energy_stage, mesh_xy, operands, whole=whole, edge=levels.edge_ry, rule=rule.key,
-                g_s=2.0 / max(1, int(meta.nspinor_wfnfile)), tail=tail)
+                g_s=2.0 / max(1, int(meta.nspinor_wfnfile)), tail=tail, n_tau=len(rule.tau),
+                coupled=derivative)
             del operands, h
             by_q = algebra.diagonal(res["energy"], mesh_xy).sum(axis=1)
             if not np.isfinite(by_q).all():
@@ -167,12 +169,13 @@ def _keep(out: RpaEnergy, res: dict, rows, mesh_xy) -> None:
     """Weights of this group into host stores, with the weight of each q."""
     n_q, weight = len(out.by_q), out.q_weight[rows.start:rows.stop]
     scale = jnp.asarray(weight)[:, None, None]
-    for c, x in enumerate(res["stored"]):
-        if x is None:
-            continue
-        if out.stored[c] is None:
-            out.stored[c] = bt.matrix_store(n_q, int(x.shape[-1]), mesh_xy, waits=True)
-        out.stored[c].put_device(rows.start, algebra.in_field(x, mesh_xy, real=False) * scale)
+    for name, family in out.families.items():
+        for c, x in enumerate(res[name]):
+            if x is None:
+                continue
+            if family[c] is None:
+                family[c] = bt.matrix_store(n_q, int(x.shape[-1]), mesh_xy, waits=True)
+            family[c].put_device(rows.start, algebra.in_field(x, mesh_xy, real=False) * scale)
     pull = [x * scale for x in res["pull"]]
     for i, iq in enumerate(rows):
         out.pull[iq] = (i, pull)

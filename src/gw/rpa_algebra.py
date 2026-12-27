@@ -16,9 +16,19 @@ of occupied states cancel.  So everything is built from ``sum_ia w(E_a - E_i) rh
 **Tail.**  At fixed trial vectors ``t_0, t_1`` its value is a stationary functional of the moments,
 so its derivative is ``sum_kappa Tr[s_kappa dM_kappa]`` with four matrices ``s_kappa``.
 
-So the derivative needs, per q, one matrix per exponential and one per power 0 .. 3 for the
-stored bands, and the ``s_kappa`` for the closure.  The space of the stored bands counts as fixed;
-what that leaves out is a few tenths of a per cent of the force (docs/theory/rpa-forces.md).
+**Stored bands and tail together.**  Differentiating the propagator, not the bands, leaves one more
+coupling: a stored empty band ``a`` and the omitted part of ``F psi`` and of ``(H - E) F psi``.  Its
+weights are functions of ``E_a - E`` and take the same exponentials and powers.  No response of a
+stored band is needed, and no smooth border (docs/theory/rpa-forces.md).
+
+So the derivative needs, per q, three families of matrices ``X``, one member per exponential and one
+per power 0 .. 3 in each:
+
+    main:    pairs of stored bands;
+    first:   stored empty band  x  omitted part of  F psi;
+    second:  stored empty band  x  omitted part of  (H - E) F psi ;
+
+and the four ``s_kappa`` for the closure.
 """
 from __future__ import annotations
 
@@ -27,7 +37,7 @@ from dataclasses import dataclass
 import jax.numpy as jnp
 import numpy as np
 
-from solvers.moment_tail import DenseOps, dynamic_vectors, ritz_vectors
+from solvers.moment_tail import DenseOps, dynamic_sum, dynamic_vectors, ritz_vectors
 
 from .band_tail_algebra import _REGULAR, omitted_moments
 
@@ -96,87 +106,174 @@ def make_rule(lowest: float, highest: float, *, n_nu: int, tol: float = 1.0e-3) 
     return best
 
 
-def energy_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tuple,
-                 tail: bool) -> dict:
-    """``operands`` = closure moments (4, if ``tail``), stored powers (4), stored exponentials, ``h``.
+def add(ops: DenseOps, total, x: float, *terms):
+    """``total + x * terms``; terms with weight zero are skipped, ``None`` is an empty total."""
+    terms = [(x * c, a) for c, a in terms if x * c != 0.0]
+    if not terms:
+        return total
+    return ops.lin(*terms) if total is None else ops.lin((1.0, total), *terms)
 
-    The stored ones are ``(1/N_k) sum f_i w(E_a - E_i) rho rho^+`` between centroids, energies in Ry,
-    the powers over all stored bands, the exponentials over the empty ones.  Returns
 
-    * ``energy``: its diagonal sums to ``int dnu/2pi {ln det - Tr}``;
-    * ``pull[kappa]``: ``dE = sum Tr[pull_kappa dM_kappa]`` for the closure moments (Ry);
-    * ``stored[c]``: ``h X_c`` with ``dE = sum Tr[X_c d(h^+ Y_c h)]``, ``Y_c`` the stored exponentials
-      and then the powers (None where the energy does not depend on one).
+class Tail:
+    """Resolvent sums of the omitted bands on the imaginary axis, from four moments.
 
-    No weight of q is included.
+    ``trial`` are regularized moments (:func:`gw.band_tail_algebra.omitted_moments`), energies over
+    ``unit``.  Their Ritz vectors at ``z = +- i nu`` split into a part even in ``nu``, ``(a, b)``, and an
+    odd one, ``(a_i, b_i)``.  At fixed vectors the value is a stationary functional of the moments.
     """
-    h = operands[-1]
-    first_stored = 4 if tail else 0
-    closure = operands[:first_stored]
-    stored = operands[first_stored:first_stored + N_POWERS]
-    exponentials = operands[first_stored + N_POWERS:-1]
-    operands.clear()
-    n_tau, factor = len(exponentials), 2.0 * g_s / edge
 
-    def framed(x):
-        return ops.herm(ops.mm(ops.mm(h, x, ta="C"), h))
-    basis = [framed(x) for x in exponentials] + [None, framed(stored[1]), None, framed(stored[3])]
-    del exponentials
-    if tail:
-        moments, regular, k0 = omitted_moments(ops, closure, stored, h, edge, factor=factor)
-        a0 = ops.lin((1.0 / factor, k0), (sum(c / x for x, c in _REGULAR), regular))
-        r0, r1 = ritz_vectors(ops, moments, 0.0)
+    def __init__(self, ops: DenseOps, trial, unit: float):
+        from solvers.moment_tail import shifted_sum
+        self.ops, self.trial, self.unit = ops, trial, float(unit)
+        self.static = shifted_sum(ops, trial)
+        self.r0, self.r1 = ritz_vectors(ops, trial, 0.0)
 
-    def add(total, x, *terms):
-        """``total += x * terms`` where ``x`` is not zero."""
-        terms = [(x * c, a) for c, a in terms if x * c != 0.0]
-        if not terms:
-            return total
-        return ops.lin(*terms) if total is None else ops.lin((1.0, total), *terms)
-    energy, n_c = None, n_tau + N_POWERS
-    main = [None] * n_c
-    pull = [None] * 4
-    for nu, w, even, odd in rule:
-        n = nu / edge
-        terms = [(2.0 * g_s * c, b) for c, b in zip(even, basis) if b is not None]
-        if tail:
-            a, b = dynamic_vectors(ops, moments, a0, n)             # even in nu
-            value = ops.herm(ops.mm(moments[1], b, c=ops.mm(moments[0], a)))
-            terms += [(factor, value),
-                      (-factor * sum(c * x / (x * x + n * n) for x, c in _REGULAR), regular)]
-        k = ops.lin(*terms)
-        low, low_inv = ops.cholesky(ops.lin((1.0, k), one=1.0))
-        logs = 2.0 * jnp.log(jnp.where(low.real > 0.0, low.real, 1.0))
-        energy = add(energy, w, (1.0, logs - k))
-        # The cotangent of ``K`` in units of the resolvent 1 / (x / edge +- i n), one sign each.
-        s = ops.lin((1.0, ops.mm(low_inv, low_inv, ta="C")), one=-1.0)
-        del low, low_inv, k
-        size = 0.5 * w * factor                                     # W = size * s, negative
-        for c in range(n_c):
-            main[c] = add(main[c], 2.0 * edge * size * even[c], (1.0, s))
-        if not tail:
-            continue
-        # Odd in nu.
-        ai = ops.mm(r0, a, c=ops.lin((1.0, b)))
-        ai, bi = ops.lin((-n, ai)), ops.mm(r1, a, alpha=-n)
-        aw, aiw, bw, biw = (ops.mm(t, s, alpha=size) for t in (a, ai, b, bi))
+    def vectors(self, nu: float) -> tuple:
+        ops, n = self.ops, nu / self.unit
+        a, b = dynamic_vectors(ops, self.trial, self.static, n)
+        ai = ops.mm(self.r0, a, c=ops.lin((1.0, b)))
+        return a, b, ops.lin((-n, ai)), ops.mm(self.r1, a, alpha=-n)
+
+    def own_value(self, vectors):
+        """``int dmu x / (x^2 + nu^2)`` of the trial moments themselves, in units of ``1 / unit``."""
+        ops, (a, b, _, _) = self.ops, vectors
+        return ops.herm(ops.mm(self.trial[1], b, c=ops.mm(self.trial[0], a)))
+
+    def value(self, m, vectors, nu: float):
+        """The same for other moments ``m`` (over powers of ``unit``), with these vectors."""
+        ops, n, (a, b, ai, bi) = self.ops, nu / self.unit, vectors
+
+        def form(x, k, y):
+            return ops.mm(x, ops.mm(k, y), ta="C")
+        linear = ops.mm(m[1], b, c=ops.mm(m[0], a))
+        cross = ops.lin((1.0, form(a, m[2], b)), (-1.0, form(ai, m[2], bi)))
+        turned = ops.lin((1.0, form(a, m[0], ai)), (1.0, form(a, m[1], bi)), (1.0, form(ai, m[1], b)),
+                         (1.0, form(b, m[2], bi)))
+        return ops.lin(
+            (2.0, ops.herm(linear)), (-2.0, ops.herm(cross)), (2.0 * n, ops.herm(turned)),
+            (-1.0, form(a, m[1], a)), (1.0, form(ai, m[1], ai)),
+            (-1.0, form(b, m[3], b)), (1.0, form(bi, m[3], bi)))
+
+    def pull(self, w, vectors, nu: float, weights: tuple, pull, families=None) -> None:
+        """Add the cotangents of one frequency.
+
+        ``w`` is the Hermitian cotangent of ``1/(X + z)`` for each of ``z = +- i nu`` (Ry).  ``pull``
+        collects the four matrices of the moments.  ``families`` = ``(first, second)`` the coupling
+        to stored bands; ``weights`` ``(e, o)`` represent ``X/(X^2 + nu^2)`` and ``nu/(X^2 + nu^2)`` by the
+        exponentials and powers those lists stand for.
+        """
+        ops, unit, n, (a, b, ai, bi) = self.ops, self.unit, nu / self.unit, vectors
+        aw, aiw, bw, biw = (ops.mm(t, w, alpha=1.0 / unit) for t in (a, ai, b, bi))
         aa = ops.mm(aiw, ai, tb="C", alpha=-1.0, c=ops.mm(aw, a, tb="C"))
         ba = ops.mm(biw, ai, tb="C", alpha=-1.0, c=ops.mm(bw, a, tb="C"))
         bb = ops.mm(biw, bi, tb="C", alpha=-1.0, c=ops.mm(bw, b, tb="C"))
-        # x_i w y_r^+ + x_r w y_i^+ for (a, a), (b, a), (b, b); of the first and last twice the
+        # x_i w y^+ + x w y_i^+ for (a, a), (b, a), (b, b); of the first and last twice the
         # Hermitian part of one term.
         aa_i = ops.herm(ops.mm(aiw, a, tb="C"))
         ba_i = ops.mm(bw, ai, tb="C", c=ops.mm(biw, a, tb="C"))
         bb_i = ops.herm(ops.mm(biw, b, tb="C"))
-        parts = (((4.0, ops.herm(aw)), (4.0 * n, aa_i)),
-                 ((4.0, ops.herm(bw)), (-2.0, aa), (4.0 * n, ops.herm(ba_i))),
-                 ((-4.0, ops.herm(ba)), (4.0 * n, bb_i)),
-                 ((-2.0, bb),))
-        for kappa, terms in enumerate(parts):
-            pull[kappa] = add(pull[kappa], edge**-kappa, *terms)
-    if tail:
-        for kappa in range(4):
-            main[n_tau + kappa] = add(main[n_tau + kappa], -1.0, (1.0, pull[kappa]))
+        for kappa, terms in enumerate((
+                ((4.0, ops.herm(aw)), (4.0 * n, aa_i)),
+                ((4.0, ops.herm(bw)), (-2.0, aa), (4.0 * n, ops.herm(ba_i))),
+                ((-4.0, ops.herm(ba)), (4.0 * n, bb_i)),
+                ((-2.0, bb),))):
+            pull[kappa] = add(ops, pull[kappa], unit**-kappa, *terms)
+        if families is None:
+            return
+        (first, second), (even, odd) = families, weights
+        for c, (e, o) in enumerate(zip(even, odd)):
+            first[c] = add(ops, first[c], -2.0 * unit, (e, aw), (o, aiw))
+            second[c] = add(ops, second[c], -2.0, (e, bw), (o, biw))
+        p = len(even) - N_POWERS
+        for c, x, terms in ((0, 1.0, ((2.0, aa), (-2.0, bw), (-2.0 * n, ba_i))),
+                            (1, 1.0 / unit, ((4.0, ops.herm(ba)), (-4.0 * n, bb_i))),
+                            (2, unit**-2, ((2.0, bb),))):
+            first[p + c] = add(ops, first[p + c], x, *terms)
+        for c, x, terms in ((0, 1.0 / unit, ((2.0, ba),)), (1, unit**-2, ((2.0, bb),))):
+            second[p + c] = add(ops, second[p + c], x, *terms)
 
-    return dict(energy=energy, pull=pull if tail else [],
-                stored=[None if x is None else ops.mm(h, x) for x in main])
+
+class Response:
+    """``K(i nu)`` between orthonormal fields, and what its cotangent turns into."""
+
+    def __init__(self, ops: DenseOps, operands, n_tau: int, *, g_s: float, edge: float,
+                 tail: bool):
+        """``operands`` = closure moments (4, if ``tail``), stored powers (4), stored exponentials;
+        ``h`` is the last.  They are consumed."""
+        self.ops, self.g_s, self.edge, self.h = ops, g_s, edge, operands[-1]
+        closure = [operands.pop(0) for _ in range(4)] if tail else []
+        stored = [operands.pop(0) for _ in range(N_POWERS)]
+        exponentials = [operands.pop(0) for _ in range(n_tau)]
+        self.basis = [self.framed(x) for x in exponentials]
+        self.basis += [None, self.framed(stored[1]), None, self.framed(stored[3])]
+        self.tail, self.n = None, n_tau + N_POWERS
+        self.main, self.first, self.second = ([None] * self.n for _ in range(3))
+        self.pull = [None] * 4
+        if tail:
+            moments, self.regular, _ = omitted_moments(
+                ops, closure, stored, self.h, edge, factor=2.0 * g_s / edge)
+            self.tail = Tail(ops, moments, edge)
+
+    def framed(self, x):
+        ops = self.ops
+        return ops.herm(ops.mm(ops.mm(self.h, x, ta="C"), self.h))
+
+    def at(self, nu: float, even) -> tuple:
+        """``(K, vectors of the tail)`` at one frequency."""
+        terms = [(2.0 * self.g_s * c, b) for c, b in zip(even, self.basis) if b is not None]
+        vectors = None
+        if self.tail is not None:
+            factor, n = 2.0 * self.g_s / self.edge, nu / self.edge
+            vectors = self.tail.vectors(nu)
+            terms += [(factor, self.tail.own_value(vectors)),
+                      (-factor * sum(c * x / (x * x + n * n) for x, c in _REGULAR), self.regular)]
+        return self.ops.lin(*terms), vectors
+
+    def add_cotangent(self, k_bar, vectors, nu: float, even, odd, *, coupled: bool) -> None:
+        """``dE = Tr[k_bar dK(i nu)]``."""
+        for c in range(self.n):
+            self.main[c] = add(self.ops, self.main[c], 2.0 * self.g_s * even[c], (1.0, k_bar))
+        if self.tail is not None:
+            self.tail.pull(self.ops.lin((self.g_s, k_bar)), vectors, nu, (even, odd), self.pull,
+                           (self.first, self.second) if coupled else None)
+
+    def result(self) -> dict:
+        """``pull`` for the closure moments (Ry), and the families as ``h X^+`` per channel."""
+        ops, p = self.ops, self.n - N_POWERS
+        if self.tail is not None:
+            for kappa in range(4):
+                self.main[p + kappa] = add(ops, self.main[p + kappa], -1.0,
+                                           (1.0, self.pull[kappa]))
+        return dict(pull=self.pull if self.tail is not None else [],
+                    main=half(ops, self.h, self.main), first=half(ops, self.h, self.first),
+                    second=half(ops, self.h, self.second))
+
+
+def half(ops: DenseOps, h, family) -> list:
+    """``h X^+``: conjugated, it turns rows of ``F`` into rows of ``F X h^+``."""
+    return [None if x is None else ops.mm(h, x, tb="C") for x in family]
+
+
+def screened(ops: DenseOps, k) -> tuple:
+    """``(l, (1 + K)^-1)`` with ``l l^+ = 1 + K``."""
+    low, low_inv = ops.cholesky(ops.lin((1.0, k), one=1.0))
+    return low, ops.mm(low_inv, low_inv, ta="C")
+
+
+def energy_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tuple, n_tau: int,
+                 tail: bool, coupled: bool) -> dict:
+    """The RPA energy of a group of q.  ``operands`` as in :class:`Response`, then ``h``.
+
+    The stored ones are ``(1/N_k) sum f_i w(E_a - E_i) rho rho^+`` between centroids, energies in Ry,
+    the powers over all stored bands, the exponentials over the empty ones.  ``energy``: its diagonal
+    sums to ``int dnu/2pi {ln det - Tr}``; the rest is :meth:`Response.result`.  No weight of q.
+    """
+    response, energy = Response(ops, operands, n_tau, g_s=g_s, edge=edge, tail=tail), None
+    for nu, w, even, odd in rule:
+        k, vectors = response.at(nu, even)
+        low, inverse = screened(ops, k)
+        logs = 2.0 * jnp.log(jnp.where(low.real > 0.0, low.real, 1.0))
+        energy = add(ops, energy, w, (1.0, logs - k))
+        response.add_cotangent(ops.lin((w, inverse), one=-w), vectors, nu, even, odd,
+                               coupled=coupled)
+    return dict(energy=energy, **response.result())

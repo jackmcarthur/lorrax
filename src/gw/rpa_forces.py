@@ -9,7 +9,7 @@ from common.units import RYD_TO_EV
 from . import band_tail as bt
 from .rpa_closure import closure_response
 from .rpa_relaxation import Relaxation, moved_projectors
-from .rpa_stored import stored_response
+from .rpa_stored import Contraction, Occupied, load_states, response_terms
 
 log = get_logger(__name__)
 
@@ -20,18 +20,23 @@ def rpa_gradient(energy, wfn, meta, mesh_xy) -> tuple:
     ``energy`` is a :class:`gw.rpa_energy.RpaEnergy` made with ``derivative = True``.
     """
     lap = bt.Laps(energy.receipt["seconds"])
-    stored = stored_response(energy, wfn, meta, mesh_xy, lap=lap)
-    closure = closure_response(energy, stored.occupied, stored.spheres, mesh_xy, lap=lap)
-    problem = Relaxation(energy.crystal, stored.occupied, stored.spheres, wfn, mesh_xy)
+    states = load_states(energy, wfn, meta, mesh_xy)
+    lap("orbitals")
+    sums = Contraction(states)
+    sums.add(energy.families, response_terms(states, energy.rule), Occupied(states), respond=True)
+    chi_bands, chi_occupied, rhs = sums.result()
+    lap("stored bands", chi_bands, rhs)
+    closure = closure_response(energy, states.occupied, states.spheres, mesh_xy, lap=lap)
+    problem = Relaxation(energy.crystal, states, wfn, mesh_xy)
     moved = None if energy.crystal.atoms is None else moved_projectors(energy.crystal, mesh_xy)
-    chi_occupied = stored.chi_occupied + closure.chi
-    n_bands, g_bands = problem.pairs(stored.bands.rows, stored.chi, moved)
-    n_occupied, g_occupied = problem.pairs(stored.occupied.rows, chi_occupied, moved)
+    n_bands, g_bands = problem.pairs(states.bands.rows, chi_bands, moved)
+    n_occupied, g_occupied = problem.pairs(
+        states.occupied.rows, chi_occupied + closure.chi, moved)
     explicit = n_bands + n_occupied + closure.potential
     lap("explicit terms")
-    z, n_z, (steps, residual) = problem.solve(stored.rhs + closure.rhs, explicit)
+    z, n_z, (steps, residual) = problem.solve(rhs + closure.rhs, explicit)
     lap("occupied response")
-    n_relaxed, g_relaxed = problem.pairs(stored.occupied.rows, z, moved)
+    n_relaxed, g_relaxed = problem.pairs(states.occupied.rows, z, moved)
     parts = dict(local=problem.local_gradient(explicit + n_relaxed), bands=g_bands,
                  occupied=g_occupied, relaxation=g_relaxed)
     if closure.projector.size:

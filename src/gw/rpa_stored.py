@@ -1,17 +1,19 @@
-"""The stored bands' part of the RPA force: one response function per band.
+"""The stored bands' part of a many-body force: one response function per band.
 
-Everything the stored bands contribute to ``E_c`` is a sum of separable terms
+Everything the stored bands contribute is a sum of separable terms
 
     L = (1/N_k) sum_q sum_k sum_ia  f(E_i) g(E_a)  <a,k+q| F |i,k> X_q <F i,k|a,k+q> ,
 
 one per decaying exponential and, for the subtraction in the closure moments, one per power of
-``E_a - E_i`` (:mod:`gw.rpa_algebra`).  Its derivative has three parts:
+``E_a - E_i`` (:mod:`gw.rpa_algebra`).  For chi0 the inner states ``i`` are the occupied orbitals.  Its
+derivative has four parts:
 
 * ``f(E_i) sum_a g(E_a) ...`` acting on ``psi_i``: the right-hand side ``R_i`` of the response of an
   occupied orbital.  One leg of the pair is the varied orbital, whose products were never fitted
   by the interpolation vectors, so this leg is evaluated on the FFT grid;
-* the rotation of the stored bands among themselves, ``D``; the same for the occupied ones;
-* occupied bands as final states (powers only): the part of ``R`` outside the stored bands.
+* the rotation of the stored bands among themselves; the same for the occupied ones;
+* occupied bands as final states: the part of ``R`` outside the stored bands;
+* the coupling of a stored empty band to the omitted part of ``F psi_i`` and ``(H - E_i) F psi_i``.
 
 They are returned as orbitals: ``dE = sum_n 2 Re <psi_n|dH|chi_n> + sum_i 2 Re <dpsi_i|R_i>``.
 Cost per term: a few products ``N_mu N_G N_band`` and ``N_mu`` transforms of the k-grid times the FFT
@@ -26,95 +28,193 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from common import collectives, timing
+from common import collectives
 
 from . import band_tail as bt, band_tail_algebra as algebra
 from .rpa_algebra import N_POWERS
 from .rpa_rows import (
-    Orbitals, Sandwich, add_rotation, combine, grid_place, load_orbitals, overlaps, read_spheres)
+    Hamiltonian, Orbitals, Sandwich, add_rotation, combine, grid_place, load_orbitals, overlaps,
+    read_spheres)
 
 
 @dataclass
-class Response:
-    """Rows ``(n_k, n, n_G)`` that contract with a change of the Hamiltonian."""
+class States:
+    """The bands of one ground state as rows, and the fields of every q."""
 
     spheres: object
     occupied: Orbitals
     bands: Orbitals
-    chi_occupied: jax.Array             # of the occupied bands
-    chi: jax.Array                      # of all stored bands
-    rhs: jax.Array                      # R_i
-    value: float                        # sum of the terms, for a check
+    fields: jax.Array                   # (n_q, mu, n_G): the rows F_nu
+    run: Sandwich
+    hamiltonian: Hamiltonian
+    top_ry: float                       # energies in weights count from here
+    mesh: object
+
+    @property
+    def n_k(self) -> int:
+        return len(self.spheres.k_crys)
 
 
-def _terms(rule, levels, bands: Orbitals, occupied: Orbitals, n_occ: int):
-    """``(matrix, f, f', g, g')``: weights of the occupied and of the stored bands."""
-    e_i, e_a = occupied.energy - levels.top_ry, bands.energy - levels.top_ry
-    live_i, live_a = occupied.live[None] * 1.0, bands.live[None] * 1.0
-    empty = live_a * (np.arange(e_a.shape[1]) >= n_occ)
-    for j, tau in enumerate(rule.tau):
-        f = live_i * np.exp(np.minimum(e_i, 0.0) * tau)
-        g = empty * np.exp(-np.maximum(e_a, 0.0) * tau)
-        yield j, f, tau * f, g, -tau * g
-    for kappa in range(N_POWERS):
-        for m in range(kappa + 1):
-            c, p = float(comb(kappa, m)) * live_i, kappa - m
-            yield (len(rule.tau) + kappa, c * (-e_i) ** p, -p * c * (-e_i) ** max(p - 1, 0),
-                   live_a * e_a**m, m * live_a * e_a ** max(m - 1, 0))
-
-
-def stored_response(energy, wfn, meta, mesh_xy, *, lap=None) -> Response:
-    """``energy`` is a :class:`gw.rpa_energy.RpaEnergy` with its derivative weights."""
-    lap = lap or bt.Laps({})
-    levels, fields, n_k = energy.levels, energy.potentials, len(energy.levels.band_energy)
+def load_states(energy, wfn, meta, mesh_xy) -> States:
+    """``energy`` is a :class:`gw.rpa_energy.RpaEnergy` made with ``derivative = True``."""
+    levels, fields = energy.levels, energy.potentials
     n_occ = int(np.flatnonzero((levels.occupation > 1e-10).any(axis=0)).max()) + 1
     spheres = read_spheres(wfn, meta)
     scale = 1.0 / np.sqrt(np.prod(spheres.grid))
     occupied, bands = (load_orbitals(wfn, spheres, levels.band_energy, n, meta, mesh_xy, scale=scale)
                        for n in (n_occ, levels.n_stored))
-    to_points = [collectives.transpose_xy(o.points, mesh_xy) for o in (occupied, bands)]
-    f_rows = jnp.concatenate([collectives.restore_from_host(f) for f, _ in energy.fields])
+    rows = jnp.concatenate([collectives.restore_from_host(f) for f, _ in energy.fields])
     run = Sandwich(spheres, fields.q, np.moveaxis(fields.g, 1, 2), fields.live,
                    grid_place(fields.q, spheres.kgrid), mesh_xy)
-    lap("orbitals")
+    return States(spheres, occupied, bands, rows, run,
+                  Hamiltonian(energy.crystal.hamiltonian, spheres, mesh_xy), levels.top_ry, mesh_xy)
 
-    def zeros(like, n):
-        return jnp.zeros_like(like, shape=(like.shape[0], n, n))
-    d_bands = zeros(bands.points, bands.rows.shape[1])
-    d_occ = zeros(occupied.points, occupied.rows.shape[1])
-    rhs, final, value, loaded = 0.0, 0.0, 0.0, (None, None)
-    for c, f, df, g, dg in _terms(energy.rule, levels, bands, occupied, n_occ):
-        if energy.stored[c] is None:
-            continue
-        if loaded[0] != c:
-            half = energy.stored[c].materialize_device(consume=False)
-            loaded = c, combine(half, f_rows, mesh_xy, conj=True)
-            del half
-        inner = combine(to_points[0] * jnp.asarray(f)[:, None], occupied.rows, mesh_xy, conj=True)
-        outer = combine(to_points[1] * jnp.asarray(g)[:, None], bands.rows, mesh_xy, conj=True)
-        t, y = run(loaded[1], inner, outer)
-        del inner, outer
-        q_i = combine(occupied.points, y, mesh_xy)
-        t_a = combine(bands.points, t, mesh_xy)
-        o_i, o_a = overlaps(occupied.rows, q_i, mesh_xy), overlaps(bands.rows, t_a, mesh_xy)
-        d_occ = add_rotation(d_occ, o_i, occupied.energy, f, df, mesh_xy)
-        d_bands = add_rotation(d_bands, o_a, bands.energy, g, dg, mesh_xy)
-        value += float((algebra.diagonal(o_i, mesh_xy) * f).sum()) / n_k
-        rhs = rhs + q_i * (jnp.asarray(f) / n_k)[..., None]
-        if c >= len(energy.rule.tau):
-            weight = g[:, :occupied.rows.shape[1]] * occupied.live / n_k
-            final = final + combine(occupied.points, t, mesh_xy) * jnp.asarray(weight)[..., None]
-        del t, y, q_i, t_a, o_i, o_a
-    lap("stored bands", rhs, d_bands)
 
-    def response(d, orbitals):
-        return combine(algebra._herm_program(mesh_xy)(d), orbitals.rows, mesh_xy,
-                       conj=True) * (0.5 / n_k)
-    # Final states: what D holds already, their mixing with stored bands, is taken out.
-    inside = overlaps(final, bands.rows, mesh_xy)
-    rhs = rhs + final - combine(inside, bands.rows, mesh_xy, conj=True)
-    out = Response(spheres, occupied, bands, response(d_occ, occupied), response(d_bands, bands),
-                   rhs, value)
-    lap("response orbitals", out.chi, out.rhs)
-    return out
+class Occupied:
+    """The inner states of chi0."""
 
+    def __init__(self, states: States):
+        self.states, self.rows = states, states.occupied.rows
+        self.energy = states.occupied.energy - states.top_ry
+        self.points = collectives.transpose_xy(states.occupied.points, states.mesh)
+
+    def weights(self, f) -> np.ndarray:
+        return states_weight(self.states.occupied, f(self.energy))
+
+    def matrix(self, f):
+        """``M`` with ``sum_i psi_i f(E_i) psi_i(r_mu)^* = sum_i conj(M[mu, i]) psi_i``."""
+        return self.points * jnp.asarray(self.weights(f))[:, None]
+
+
+def states_weight(orbitals: Orbitals, values) -> np.ndarray:
+    return np.where(orbitals.live, values, 0.0)
+
+
+@dataclass(frozen=True)
+class Term:
+    """One separable term: matrix ``channel``, ``f(E_i)`` with its derivative, ``g(E_a)`` with its."""
+
+    channel: int
+    f: object
+    df: object
+    g: np.ndarray                       # (n_k, bands)
+    dg: np.ndarray
+
+
+def power_terms(states: States, first_channel: int):
+    """``(E_a - E_i)^kappa`` over all stored bands, in channels ``first_channel + kappa``."""
+    e = states.bands.energy - states.top_ry
+    for kappa in range(N_POWERS):
+        for m in range(kappa + 1):
+            c, p = float(comb(kappa, m)), kappa - m
+            yield Term(first_channel + kappa,
+                       lambda x, c=c, p=p: c * (-x) ** p,
+                       lambda x, c=c, p=p: -p * c * (-x) ** max(p - 1, 0),
+                       states_weight(states.bands, e**m),
+                       states_weight(states.bands, m * e ** max(m - 1, 0)))
+
+
+def response_terms(states: States, rule):
+    """The terms of chi0: exponentials over the empty bands, then the powers."""
+    e, empty = states.bands.energy - states.top_ry, empty_bands(states)
+    for j, tau in enumerate(rule.tau):
+        g = states_weight(states.bands, empty * np.exp(-np.maximum(e, 0.0) * tau))
+        yield Term(j, lambda x, t=tau: np.exp(np.minimum(x, 0.0) * t),
+                   lambda x, t=tau: t * np.exp(np.minimum(x, 0.0) * t), g, -tau * g)
+    yield from power_terms(states, len(rule.tau))
+
+
+def empty_bands(states: States) -> np.ndarray:
+    return (np.arange(states.bands.energy.shape[1]) >= states.occupied.count) * 1.0
+
+
+class Contraction:
+    """Collects the terms of one or several scalars; :meth:`result` gives the orbitals."""
+
+    def __init__(self, states: States):
+        self.states = states
+
+        def zeros(orbitals):
+            n = orbitals.rows.shape[1]
+            return jnp.zeros_like(orbitals.points, shape=(states.n_k, n, n))
+        self.d_bands, self.d_occupied = zeros(states.bands), zeros(states.occupied)
+        self.rhs = self.final = 0.0
+        self.right = [None, None, None]     # beside (H - e0)^0 of `first`, ^1 and ^0 of `second`
+        self.value = 0.0
+
+    def _fields(self, store):
+        half = store.materialize_device(consume=False)
+        return combine(half, self.states.fields, self.states.mesh, conj=True)
+
+    def add(self, families: dict, terms, inner, *, respond: bool) -> None:
+        """``respond``: the inner states are the occupied orbitals and follow the Hamiltonian."""
+        s, mesh, loaded = self.states, self.states.mesh, {}
+        to_bands = collectives.transpose_xy(s.bands.points, mesh)
+        empty, n_occ = empty_bands(s), s.occupied.rows.shape[1]
+        for term in terms:
+            stores = {name: family[term.channel] for name, family in families.items()}
+            if loaded.get("channel") != term.channel:
+                loaded = dict(channel=term.channel, rows={
+                    name: self._fields(x) for name, x in stores.items() if x is not None})
+            rows = loaded["rows"]
+            if not rows:
+                continue
+            v = combine(inner.matrix(term.f), inner.rows, mesh, conj=True)
+            if "main" in rows:
+                outer = combine(to_bands * jnp.asarray(term.g)[:, None], s.bands.rows, mesh,
+                                conj=True)
+                t, y = s.run(rows["main"], v, outer)
+                del outer
+                self._rotate_bands(term, t)
+                if respond:
+                    self._rotate_occupied(term, inner, y)
+                if np.any(term.g[:, :s.occupied.count]):
+                    weight = states_weight(s.occupied, term.g[:, :n_occ]) / s.n_k
+                    self.final = self.final + combine(s.occupied.points, t, mesh) * jnp.asarray(
+                        weight)[..., None]
+                del t, y
+            g = jnp.asarray(empty * term.g / s.n_k)[..., None]
+            if "first" in rows:
+                self._couple(0, s.run.inner(rows["first"], v), g)
+            if "second" in rows:
+                self._couple(1, s.run.inner(rows["second"], v), g)
+                v = combine(inner.matrix(lambda x, f=term.f: x * f(x)), inner.rows, mesh, conj=True)
+                self._couple(2, s.run.inner(rows["second"], v), g)
+
+    def _couple(self, slot: int, t, g) -> None:
+        x = combine(self.states.bands.points, t, self.states.mesh) * g
+        self.right[slot] = x if self.right[slot] is None else self.right[slot] + x
+
+    def _rotate_bands(self, term, t) -> None:
+        s = self.states
+        o = overlaps(s.bands.rows, combine(s.bands.points, t, s.mesh), s.mesh)
+        self.d_bands = add_rotation(self.d_bands, o, s.bands.energy, term.g, term.dg, s.mesh)
+        self.value += float((algebra.diagonal(o, s.mesh) * term.g).sum()) / s.n_k
+
+    def _rotate_occupied(self, term, inner, y) -> None:
+        s = self.states
+        q = combine(s.occupied.points, y, s.mesh)
+        f = inner.weights(term.f)
+        o = overlaps(s.occupied.rows, q, s.mesh)
+        self.d_occupied = add_rotation(self.d_occupied, o, s.occupied.energy, f,
+                                       inner.weights(term.df), s.mesh)
+        self.rhs = self.rhs + q * (jnp.asarray(f) / s.n_k)[..., None]
+
+    def result(self) -> tuple:
+        """``(chi of the bands, chi of the occupied, R of the occupied)`` as rows."""
+        s, mesh = self.states, self.states.mesh
+
+        def response(d, orbitals):
+            return combine(algebra._herm_program(mesh)(d), orbitals.rows, mesh,
+                           conj=True) * (0.5 / s.n_k)
+
+        def outside(x):                                             # the stored bands
+            return x - combine(overlaps(x, s.bands.rows, mesh), s.bands.rows, mesh, conj=True)
+        chi, rhs = response(self.d_bands, s.bands), self.rhs
+        first, second, second_e = self.right
+        if first is not None:
+            chi = chi + outside(first + s.hamiltonian(second, s.top_ry) - second_e)
+        if not isinstance(self.final, float):
+            # Their mixing with stored bands is in the rotation already.
+            rhs = rhs + outside(self.final)
+        return chi, response(self.d_occupied, s.occupied), rhs

@@ -32,7 +32,8 @@ from common import collectives
 
 from . import band_tail_moments as btm
 from .band_tail_crystal import here
-from .rpa_rows import _BY_ROW, _REP, _compiled, _everywhere, combine, overlaps
+from .rpa_rows import (
+    _BY_ROW, _REP, _compiled, _everywhere, _transforms, combine, overlaps)
 
 
 class Kernel(NamedTuple):
@@ -81,20 +82,6 @@ def linear_potential(change, kernel: Kernel, *, blat: float, slab: bool, only_xc
 # ---------------------------------------------------------------------------
 # Programs on the rows of the orbitals
 # ---------------------------------------------------------------------------
-
-def _transforms(grid):
-    from common.fft_helpers import SphereBoxPlan
-    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
-
-    def to_grid(c, index):
-        return full.compact_to_rbox(full.scatter_to_compact(c, index, compact_index=True),
-                                    norm="forward").reshape(*c.shape[:-1], n_r)
-
-    def to_sphere(u, index):
-        box = full.rbox_to_compact(u.reshape(*u.shape[:-1], *grid), norm="forward")
-        return full.gather_from_compact(box, index, compact_index=True)
-    return to_grid, to_sphere
-
 
 @lru_cache(maxsize=4)
 def _grid_program(mesh, grid):
@@ -214,19 +201,16 @@ def moved_projectors(crystal, mesh_xy):
 class Relaxation:
     """The linear problem of one ground state."""
 
-    def __init__(self, crystal, occupied, spheres, wfn, mesh_xy):
+    def __init__(self, crystal, states, wfn, mesh_xy):
+        occupied, spheres, h = states.occupied, states.spheres, states.hamiltonian
         self.mesh, self.crystal, self.occupied, self.wfn = mesh_xy, crystal, occupied, wfn
-        self.spheres, self.grid = spheres, crystal.grid
+        self.grid = crystal.grid
         self.blat, self.slab = float(wfn.blat), bool(crystal.mean_field[2])
         put = self.put = lambda a: _everywhere(np.asarray(a), mesh_xy)
-        self.index, self.k_crys = put(spheres.index), put(spheres.k_crys)
-        momentum = (spheres.g + spheres.k_crys[:, None]) @ np.asarray(crystal.hamiltonian.cart)
-        kinetic = np.sum(momentum**2, axis=2)
-        self.kinetic = put(kinetic)
+        self.index, self.k_crys, self.kinetic, self.ham = h.index, h.k_crys, h.kinetic, h.ham
         self.energy, self.live = put(occupied.energy), put(occupied.live * 1.0)
         # Close to the inverse for short waves, and never large.
-        self.inverse = put(np.where(spheres.live, 1.0 / (kinetic + 1.0), 0.0)[:, None])
-        self.ham = jax.tree.map(lambda a: put(here(a)), crystal.hamiltonian)
+        self.inverse = put(np.where(spheres.live, 1.0 / (h.kinetic_host + 1.0), 0.0)[:, None])
         self.kernel = make_kernel(crystal, wfn, mesh_xy)
         self.psi = _grid_program(mesh_xy, self.grid)(occupied.rows, self.index)
         n_r = int(np.prod(self.grid))

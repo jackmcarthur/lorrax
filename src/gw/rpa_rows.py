@@ -212,25 +212,27 @@ def _k_axes(kgrid, x, forward: bool):
     return y.reshape(x.shape)
 
 
-@lru_cache(maxsize=8)
-def _sandwich_program(mesh, plan, kgrid):
+@lru_cache(maxsize=12)
+def _sandwich_program(mesh, plan, kgrid, kind: str):
+    """``kind``: "both" ``(T, Y)`` from ``A, V, G``; "inner" ``T`` from ``A, V``; "pair" ``Z`` from ``V, G``."""
     from runtime.tiles import static_cap_bytes, tile_units
     n_r, n_grid = int(np.prod(plan.fft_grid)), int(np.prod(kgrid))
 
-    def local(field, inner, outer, waves, spheres):
-        (f_index, f_phase, f_place), (index, phase, place) = waves, spheres
-        n = field.shape[1]
-        # Four functions on the grid of every k, and the work space of their transforms.
+    def local(operands, waves, spheres):
+        n = operands[0].shape[1]
+        # Up to four functions on the grid of every k, and the work space of their transforms.
         few = tile_units(16.0 * 7 * n_grid * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.1))
 
-        def on_lattice(c, ix, ph, at):
+        def on_lattice(c, tables):
             """Bloch functions ``(k, point, G)`` on the grid points of all cells of the supercell."""
-            u = plan.compact_to_rbox(plan.scatter_to_compact(c, ix, compact_index=True),
+            index, phase, place = tables
+            u = plan.compact_to_rbox(plan.scatter_to_compact(c, index, compact_index=True),
                                      norm="forward").reshape(*c.shape[:2], n_r)
-            psi = jnp.zeros((n_grid, c.shape[1], n_r), c.dtype).at[at].set(u * ph[:, None])
+            psi = jnp.zeros((n_grid, c.shape[1], n_r), c.dtype).at[place].set(u * phase[:, None])
             return _k_axes(kgrid, psi, False)
 
-        def back(psi):
+        def back(psi, tables):
+            index, phase, place = tables
             u = _k_axes(kgrid, psi, True)[place] * jnp.conj(phase)[:, None]
             box = plan.rbox_to_compact(u.reshape(*u.shape[:2], *plan.fft_grid), norm="forward")
             return plan.gather_from_compact(box, index, compact_index=True)
@@ -240,12 +242,19 @@ def _sandwich_program(mesh, plan, kgrid):
             return jnp.moveaxis(x.reshape(x.shape[0], -1, few, x.shape[2]), 1, 0)
 
         def one(args):
-            a = on_lattice(args[0], f_index, f_phase, f_place)
-            t = back(on_lattice(args[1], index, phase, place) * a)
-            return t, back(on_lattice(args[2], index, phase, place) * jnp.conj(a))
-        out = lax.map(one, (cut(field), cut(inner), cut(outer)))
+            if kind == "pair":
+                v, g = (on_lattice(x, spheres) for x in args)
+                return (back(g * jnp.conj(v), waves),)
+            a, v = on_lattice(args[0], waves), on_lattice(args[1], spheres)
+            t = back(v * a, spheres)
+            if kind == "inner":
+                return (t,)
+            return t, back(on_lattice(args[2], spheres) * jnp.conj(a), spheres)
+        out = lax.map(one, tuple(map(cut, operands)))
         return tuple(jnp.moveaxis(x, 0, 1).reshape(x.shape[1], -1, x.shape[3])[:, :n] for x in out)
-    return _compiled(mesh, local, (_BY_ROW, _BY_ROW, _BY_ROW, _REP, _REP), (_BY_ROW, _BY_ROW))
+    count = 3 if kind == "both" else 2
+    return _compiled(mesh, local, ((_BY_ROW,) * count, _REP, _REP),
+                     (_BY_ROW,) * (2 if kind == "both" else 1))
 
 
 class Sandwich:
@@ -280,10 +289,87 @@ class Sandwich:
         self.spheres = tuple(map(put, (cells(spheres.g, spheres.live), phases(spheres.k_crys),
                                        np.asarray(spheres.place, np.int32))))
 
+    def _program(self, kind: str, *operands):
+        return _sandwich_program(self.mesh, self.plan, self.kgrid, kind)(
+            operands, self.waves, self.spheres)
+
     def __call__(self, field, inner, outer) -> tuple:
         """``(T, Y)`` from ``A, V, G``."""
-        return _sandwich_program(self.mesh, self.plan, self.kgrid)(
-            field, inner, outer, self.waves, self.spheres)
+        return self._program("both", field, inner, outer)
+
+    def inner(self, field, inner):
+        """``T`` alone."""
+        return self._program("inner", field, inner)[0]
+
+    def pair(self, inner, outer):
+        """``Z_q(r) = (1/N_k) sum_k G_(k+q)(r) V_k(r)^*`` on the spheres of the fields, ``(n_q, mu, n_G)``."""
+        return self._program("pair", inner, outer)[0] * (1.0 / int(np.prod(self.kgrid)))
+
+
+# ---------------------------------------------------------------------------
+# The Hamiltonian on rows
+# ---------------------------------------------------------------------------
+
+def _transforms(grid):
+    from common.fft_helpers import SphereBoxPlan
+    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
+
+    def to_grid(c, index):
+        return full.compact_to_rbox(full.scatter_to_compact(c, index, compact_index=True),
+                                    norm="forward").reshape(*c.shape[:-1], n_r)
+
+    def to_sphere(u, index):
+        box = full.rbox_to_compact(u.reshape(*u.shape[:-1], *grid), norm="forward")
+        return full.gather_from_compact(box, index, compact_index=True)
+    return to_grid, to_sphere
+
+
+@lru_cache(maxsize=4)
+def _hamiltonian_program(mesh, grid):
+    from runtime.tiles import static_cap_bytes, tile_units
+
+    from .band_tail_moments import nonlocal_action
+    to_grid, to_sphere = _transforms(grid)
+    n_r = int(np.prod(grid))
+
+    def local(rows, index, kinetic, k_crys, ham, origin):
+        n = rows.shape[1]
+        few = tile_units(16.0 * 5 * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.1))
+
+        def one(args):
+            c, ix, t, k = args
+
+            def some(c):
+                u = to_grid(c, ix)
+                v = ham.v_loc.reshape(-1) * u
+                if ham.projectors is not None:
+                    v = v + nonlocal_action(u[:, None], k, ham.projectors)[:, 0]
+                return (t - origin)[None] * c + to_sphere(v, ix)
+            c = jnp.pad(c, ((0, -n % few), (0, 0))).reshape(-1, few, c.shape[1])
+            return lax.map(some, c).reshape(-1, c.shape[2])[:n]
+        return lax.map(one, (rows, index, kinetic, k_crys))
+    return _compiled(mesh, local, (_BY_ROW, *([_REP] * 5)), _BY_ROW)
+
+
+class Hamiltonian:
+    """``H - origin`` of the ground state on rows, inside the spheres of the orbitals."""
+
+    def __init__(self, ham, spheres: Spheres, mesh):
+        put = partial(_everywhere, mesh=mesh)
+
+        def here(a):
+            return np.asarray(a.addressable_data(0) if isinstance(a, jax.Array) else a)
+        momentum = (spheres.g + spheres.k_crys[:, None]) @ here(ham.cart)
+        self.mesh, self.grid = mesh, spheres.grid
+        self.kinetic_host = np.sum(momentum**2, axis=2)
+        self.index, self.k_crys, self.kinetic = map(put, (
+            spheres.index, spheres.k_crys, self.kinetic_host))
+        self.ham = jax.tree.map(lambda a: put(here(a)), ham)
+
+    def __call__(self, rows, origin: float):
+        return _hamiltonian_program(self.mesh, self.grid)(
+            rows, self.index, self.kinetic, self.k_crys, self.ham,
+            _everywhere(np.float64(origin), self.mesh))
 
 
 # ---------------------------------------------------------------------------
