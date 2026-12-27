@@ -859,6 +859,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
                         n_external=int(wfns.slices.nb_sigma) if line else 0)
         crystal = _crystal(wfn, sym, meta, config, orb, mesh_xy=mesh_xy, receipt=receipt)
         t = lap("orbital tables", started)
+    meta.tangential_capacity.live_stages = ()
     with timing.section("band_tail.closure", announce=True, label="band tail: closure moments"):
         bank = dict(coulomb=_coulomb_resource(V_q, meta, sym, mesh_xy),
                     identity=dict(purpose="band_tail"))
@@ -868,7 +869,6 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
         full = fields.moments(root_inv)
         jax.block_until_ready(full)
         t = lap("closure moments", t)
-    meta.tangential_capacity.live_stages = ()
     bank_receipt = dict(seconds={}, memory=[], compiled=[])
     with timing.section("band_tail.stored", announce=True, label="band tail: stored bands"):
         sets = [{}] + ([dict(left=orb.window, n_final=orb.n_internal)] if line else [])
