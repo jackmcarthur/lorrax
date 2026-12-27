@@ -152,33 +152,6 @@ def orbital_tables(orbitals, v_loc, *, cart, n_k: int, block: int = 16):
     return theta / float(n_k)
 
 
-def impulse_moments(q2, kinetic, floor, weights, *, spread: float = 2.5):
-    """Moments of the energy a momentum transfer gives to an orbital, above a threshold.
-
-    Impulse approximation: ``e^{iQr} psi_n`` has energies ``Q^2 + 2 Q.p`` above ``psi_n``,
-    a Gaussian around ``Q^2`` with variance ``spread * (4/3) T_n Q^2``.  Returns
-    ``sum_n weights_n int_{floor_n}^inf x^l N(x) dx`` for l = 0..3: ``(4, *q2.shape)``, Ry.
-    ``spread`` above 1 stands for the momentum tails of localized orbitals.
-    """
-    from math import pi
-
-    from scipy.special import erfc
-    q2 = np.asarray(q2, float)
-    grid = np.linspace(0.0, float(np.sqrt(q2.max())) * 1.0001 + 1.0e-6, 600)[1:]
-    mu = (grid**2)[:, None]
-    kinetic, floor, weights = (np.asarray(x, float).reshape(1, -1)
-                               for x in (kinetic, floor, weights))
-    s = np.sqrt(spread * (4.0 / 3.0) * kinetic * mu)
-    z = (floor - mu) / s
-    p = np.exp(-0.5 * z * z) / np.sqrt(2.0 * pi)
-    q0, q1 = 0.5 * erfc(z / np.sqrt(2.0)), p
-    q2_, q3 = z * p + q0, (z * z + 2.0) * p
-    m = np.stack([q0, mu * q0 + s * q1, mu**2 * q0 + 2 * mu * s * q1 + s**2 * q2_,
-                  mu**3 * q0 + 3 * mu**2 * s * q1 + 3 * mu * s**2 * q2_ + s**3 * q3])
-    m = np.sum(m * weights, axis=-1)
-    return np.stack([np.interp(np.sqrt(q2), np.r_[0.0, grid], np.r_[0.0, x]) for x in m])
-
-
 def state_values(pull, orbitals, v_loc, *, cart, block: int = 16):
     """``sum_IJr pull[e, I, J, r] theta_n[I, J, r]`` of single orbitals ``n``: ``(e, k, n)``.
 
@@ -290,9 +263,9 @@ def nonlocal_powers(beta_r, coupling, v_loc, *, cart, index):
 
 # Sizes of the per-atom program.  Fixed numbers, not data dependent: every rank must
 # compile the same programs.
-_N_LOCAL = 40                       # local orbital functions per sphere
+_N_LOCAL = 56                       # local orbital functions per sphere
 _N_PROBE = 64                       # random vectors per kernel
-_RANK = 192                         # basis functions kept before the common cut
+_RANK = 256                         # basis functions kept before the common cut
 
 
 def _kernel_action(theta, c, y):

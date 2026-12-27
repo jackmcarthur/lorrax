@@ -51,18 +51,22 @@ _EDGE_OCCUPATION = 1.0e-3
 #: Largest mean ``<H - eps>`` per occupied electron the rebuilt Hamiltonian may show.
 _HAMILTONIAN_TOL_RY = 5.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
-_KERNEL_TOL = 1.0e-3
-#: Weight of the impulse approximation in the trial measure (:func:`_trial_moments`).
-_PRIOR_IMPULSE = 0.1
+_KERNEL_TOL = 1.0e-4
 #: External states within this distance of the gap shape the trial functions.
 _TRIAL_WINDOW_EV = 10.0
+#: Regular part of the trial measure (:func:`_trial_moments`): this fraction of the weight
+#: that was subtracted, at these energies (over the lowest excitation) and shares.
+_REGULAR_WEIGHT = 0.01
+_REGULAR_ENERGIES, _REGULAR_SHARES = (1.0, 7.0), (0.85, 0.15)
 #: The projectors are switched off smoothly between this fraction of the density cutoff
-#: radius and the cutoff itself (a sharp end rings far outside the projector sphere), and
-#: their spheres reach this many wavelengths of that cutoff beyond the pseudopotential's
-#: radius.  Measured on Si at 25 Ry (3.0 bohr) against brute force on the same grid:
-#: M_1, M_2, M_3 of all transitions to 5e-5, 2e-4, 1e-3 at finite q.
-_PROJECTOR_TAPER = 0.7
-_SPHERE_MARGIN = 5.0 / 3.0
+#: radius and the cutoff itself.  0.5 is the wavefunction cutoff: the orbitals see the
+#: same projectors as in the DFT run, and the fade-out is as wide as it can be, which
+#: keeps the projectors short in real space.  Their spheres reach this many wavelengths
+#: of the density cutoff beyond the pseudopotential's radius.  A constant potential must
+#: give M_3 = 0; on Si at 25 Ry (3.6 bohr) the occupied states give -0.05 Ry^3 per electron,
+#: against +1.1 with a fade-out from 0.7 and 3.0 bohr.
+_PROJECTOR_TAPER = 0.5
+_SPHERE_MARGIN = 8.0 / 3.0
 
 
 def band_tail_enabled(config) -> bool:
@@ -526,14 +530,10 @@ def _fields_on_atoms(groups, v, g, q, sphere, n, kw):
 
 @lru_cache(maxsize=8)
 def _moment_program(mesh_xy, grid, plan, block: int, per: int, n_sets: int, with_sphere: bool):
-    """``M_kappa[mu, nu]`` of every orbital set, as rows ``(set, kappa, mu_local, nu)``.
-
-    The second set, the external window, gets the smooth measure of :meth:`_Fields.prior`
-    on top, ``smooth`` ``(4, G)`` between the fields.
-    """
+    """``M_kappa[mu, nu]`` of every orbital set, as rows ``(set, kappa, mu_local, nu)``."""
     n_k = n_sets * btm.N_MOMENTS
 
-    def local(zeta, v, g, mask, q, tables, constants, spheres, cart, smooth):
+    def local(zeta, v, g, mask, q, tables, constants, spheres, cart):
         z = zeta[0]
         n, n_g = z.shape
         kw = dict(grid=grid, plan=plan, mask=mask)
@@ -541,12 +541,10 @@ def _moment_program(mesh_xy, grid, plan, block: int, per: int, n_sets: int, with
         on_b = _fields_on_atoms(groups, v, g, q, spheres[0] if with_sphere else None, n, kw)
 
         def rights(x):
-            out = []
-            for s in range(n_sets):
-                r = btm.closure_rows(x * v, g, q, theta=tables[s], constant=constants[s],
-                                     cart=cart, sphere=spheres[s] if with_sphere else None, **kw)[1]
-                out.append(r.at[..., :n_g].add(smooth[:, None, :] * (x * v)) if s == 1 else r)
-            return jnp.concatenate(out)                                  # (set kappa, block, x)
+            return jnp.concatenate([                                     # (set kappa, block, x)
+                btm.closure_rows(x * v, g, q, theta=tables[s], constant=constants[s], cart=cart,
+                                 sphere=spheres[s] if with_sphere else None, **kw)[1]
+                for s in range(n_sets)])
 
         def one(xs):
             r = jnp.moveaxis(jax.lax.map(rights, xs), 1, 0).reshape(n_k, per * block, -1)
@@ -562,7 +560,7 @@ def _moment_program(mesh_xy, grid, plan, block: int, per: int, n_sets: int, with
         return m.reshape(n_sets, btm.N_MOMENTS, 1, n, -1)
     rep = P()
     return jax.jit(jax.shard_map(
-        local, mesh=mesh_xy, in_specs=(_BY_MU, rep, rep, rep, rep, rep, rep, rep, rep, rep),
+        local, mesh=mesh_xy, in_specs=(_BY_MU, rep, rep, rep, rep, rep, rep, rep, rep),
         out_specs=P(None, None, None, _AXES, None), check_vma=False))
 
 
@@ -678,31 +676,9 @@ class _Fields:
         return tuple(self._put_large(np.asarray(x)) for x in (
             s.index, s.position, s.basis, s.kernel))
 
-    def prior(self):
-        """A smooth positive measure for the average external state, ``(4, nq, G)``.
-
-        The impulse approximation of the omitted transitions
-        (:func:`btm.impulse_moments`): positive, without any subtraction, and close to
-        the truth where the momentum transfer is large.  See :func:`_trial_moments`.
-        """
-        orb = self.crystal.orbitals
-        if orb.window is None:
-            return np.zeros((btm.N_MOMENTS, *self.v.shape))
-        kinetic = np.stack([np.einsum(
-            "nsg,g->n", np.abs(c) ** 2, (((g + k) @ self.crystal.cart) ** 2).sum(-1))
-            for k, g, c, _, _ in orb.states])
-        energy = np.stack([s[4] for s in orb.states])
-        on = orb.window > 0.0
-        q2 = np.einsum("qgc->qg", (
-            (np.moveaxis(self.g, 1, 2) + self.q[:, None, :]) @ self.crystal.cart) ** 2)
-        return _PRIOR_IMPULSE * self.live * btm.impulse_moments(
-            q2, kinetic[on], orb.internal_edge_ry + orb.top_ry - energy[on],
-            orb.window[on] / len(orb.states))
-
     def moments(self, root_inv):
         """``out[set][kappa]``: ``(nq, mu, mu)`` faces of the closure moments, Ry units."""
         c = self.crystal
-        smooth = self.prior()
         spheres = tuple(self._sphere(s) for s in c.spheres)
         program = _moment_program(self.mesh, c.grid, self.plan, self.block, self.per,
                                   len(c.tables), bool(spheres))
@@ -717,8 +693,7 @@ class _Fields:
         c.tables.clear()                                    # not needed again
         for iq in range(self.n_q):
             rows = program(self._normalized(iq, root_inv), *self._row(iq), tables, constants,
-                           spheres, cart,
-                           self._put(smooth[:, iq]))
+                           spheres, cart)
             parts.append(_rows_to_faces(self.mesh)(rows))
             del rows
         n_sets = len(parts[0])
@@ -834,14 +809,18 @@ def _tail_moments(ops: DenseOps, closure, stored, root, edge: float) -> list:
 def _trial_moments(ops: DenseOps, closure, stored, root, edge: float, first: float) -> list:
     """The measure whose Ritz vectors serve as trial functions of the internal electrons.
 
-    It is the average external state's: closure minus stored bands, plus a part of the
-    impulse approximation (already in ``closure``).  The largest term that is subtracted
-    is the state itself (``j = n``, excitation energy 0, weight 1/q^2), so the error of
-    the subtraction sits in ``M_0``; :func:`confine_zeroth` repairs it as for W, with
-    the lowest excitation energy ``first`` of the external window as the edge.  The
-    trial enters to second order only (docs/theory/band-tail.md).
+    It is the average external state's: closure minus stored bands, ``M_0`` confined as
+    for W with ``first``, the lowest excitation energy of the window, as the edge.  Where
+    the omitted bands carry almost no weight the difference is noise and the trial would
+    be arbitrary.  A small part of what was subtracted, spread over energies like the
+    tail of a long wave, defines it there.  The trial enters to second order only
+    (docs/theory/band-tail.md).
     """
-    moments = _tail_moments(ops, closure, stored, root, edge)
+    regular = [_REGULAR_WEIGHT * first**kappa * sum(
+        share * x**kappa for x, share in zip(_REGULAR_ENERGIES, _REGULAR_SHARES))
+        for kappa in range(btm.N_MOMENTS)]
+    moments = _tail_moments(
+        ops, closure, [x - c * stored[0] for x, c in zip(stored, regular)], root, edge)
     r = edge / first
     moments[0], _ = confine_zeroth(ops, [m * r**k for k, m in enumerate(moments)])
     return moments
