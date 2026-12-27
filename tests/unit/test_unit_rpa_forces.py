@@ -74,6 +74,8 @@ def test_states_deep_inside_the_bands_get_a_bounded_weight():
     s = 2.0 * w[None] / (w[None] ** 2 + rule.nu[:, None] ** 2)
     value = np.exp(-x[:, None] * line.tau[None]) @ line.c.T @ s
     assert np.abs(value).max() < 5.0 / (line.lowest - 4.0 * GAP)     # a pole would diverge here
+    with pytest.raises(ValueError, match="GATE sigma_density_reach"):
+        make_line(rule, reach=0.5, lowest=GAP, x_max=TOP, edge=EDGE)
 
 
 # ---------------------------------------------------------------------------

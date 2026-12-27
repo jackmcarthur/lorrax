@@ -60,6 +60,8 @@ log = get_logger(__name__)
 _REACH = 0.75
 #: Weight of the excitations below that one in the fit.
 _LOW_WEIGHT = 0.1
+#: Deeper inside (eV) the bounded function would replace plasmons, not a few weak excitations.
+_DEEPEST_EV = 6.0
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +98,11 @@ def make_line(rule, *, reach: float, lowest: float, x_max: float, edge: float,
     """``reach``: how far (Ry) external states lie inside the bands; ``lowest``: the lowest excitation
     of the screening; ``x_max``: largest ``X`` of a stored band; ``edge``: smallest of an omitted one."""
     from minimax.levelled import noncrossing_levelled
+    if reach * RYD_TO_EV > _DEEPEST_EV:
+        raise ValueError(
+            f"GATE sigma_density_reach: got: external states {reach * RYD_TO_EV:.1f} eV inside the "
+            f"bands; want: at most {_DEEPEST_EV:g}; why: their self-energy needs W on the real axis "
+            "at the energies of plasmons; fix: leave these states out of the density.")
     low = max(lowest, reach / _REACH)
     w_max, start = 20.0 * edge, low - reach
     x = -reach + (x_max + reach) * np.linspace(0.0, 1.0, 400) ** 2
