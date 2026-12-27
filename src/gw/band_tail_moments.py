@@ -207,36 +207,72 @@ def nonlocal_powers(beta_r, coupling, v_loc, *, cart, index):
     return np.concatenate([np.asarray(x[:, idx]) for x in b]), c
 
 
-def _atom_kernel(orbitals_on_sphere, points, *, n_k, n_r, e_ref, tol):
+@jax.jit
+def _row_gram(rows, metric):
+    return (rows * metric) @ rows.T
+
+
+@jax.jit
+def _local_orbitals(coeff, rows, x, metric):
+    """``phi = coeff rows`` and the expansion ``g`` of the orbitals ``x`` in it."""
+    phi = coeff @ rows
+    return phi, (x * metric) @ phi.T
+
+
+@jax.jit
+def _product_gram(phi, b):
+    f = (phi[:, None, :] * b[None]).reshape(-1, b.shape[-1])
+    return f @ f.T
+
+
+@jax.jit
+def _product_basis(u, phi, b):
+    f = (phi[:, None, :] * b[None]).reshape(-1, b.shape[-1])
+    return f.T @ u
+
+
+def _up(n: int, step: int) -> int:
+    return -(-int(n) // step) * step
+
+
+def _kept_factor(gram, tol: float, step: int):
+    """``u ev^-1/2`` of the directions above ``tol``, zero padded to a multiple of ``step``."""
+    from distrib_la import eigh_local
+    ev, u = (np.asarray(x) for x in eigh_local(gram))
+    keep = np.flatnonzero(ev > max(tol, 1.0e-7) ** 2 * ev[-1])
+    out = np.zeros((len(ev), min(_up(len(keep), step), len(ev))))
+    out[:, : len(keep)] = u[:, keep] / np.sqrt(ev[keep])
+    return out
+
+
+def _atom_kernel(x, w, b, c, *, n_r: int, tol: float):
     """``(basis (n_s, r), kernel (3, r, r))``, real, of one atom.
 
-    The orbitals are first expanded in a few local functions, ``psi = sum_a g_a phi_a``;
-    every kernel then lives in the span of the products ``phi_a(s) b_x(s)``.  No matrix
-    over pairs of grid points is formed.
+    ``x`` ``(i, spin, s)`` are the orbitals on the sphere, ``w`` ``(3, i)`` their weights
+    ``f (-eps)^p / N_k``.  The orbitals are first expanded in a few local functions,
+    ``psi = sum_a g_a phi_a``; every kernel then lives in the span of the products
+    ``phi_a(s) b_x(s)``.  No matrix over pairs of grid points is formed.
     """
-    _, pos, b, c = points
-    x, w = [], []
-    for k_crys, u_s, f, eps in orbitals_on_sphere:
-        x.append(u_s * np.exp(2j * np.pi * (pos @ np.asarray(k_crys))))
-        w.append(np.asarray(f)[None] * (e_ref - np.asarray(eps))[None] ** np.arange(3)[:, None])
-    x, w = np.concatenate(x), np.concatenate(w, axis=1) / n_k          # (i, spin, s), (3, i)
-    n_i, ns, m = x.shape
     beta = b[: b.shape[0] // 3]
     if np.abs(beta.imag).max() > 1.0e-6 * np.abs(beta.real).max():
         raise ValueError("band tail: projectors on the grid must be real functions")
     # h_0 beta and h_0^2 beta are real too, up to |G|^2 on the Nyquist planes of a skew cell.
+    b = b.real
+    n_i, ns, m = x.shape
     # Every term carries a projector, so the orbitals matter where the projectors are:
     # phi is orthonormal in the metric of their envelope.  The kernels are quadratic in
     # the orbitals: an amplitude dropped at sqrt(tol) costs tol.
-    b = b.real
-    envelope = np.sum((b / np.linalg.norm(b, axis=1, keepdims=True)) ** 2, axis=0)
+    metric = jnp.asarray(np.sum((b / np.linalg.norm(b, axis=1, keepdims=True)) ** 2, axis=0))
     rows = (x * np.sqrt(w[0])[:, None, None]).reshape(n_i * ns, m)
     rows = jnp.asarray(np.concatenate([rows.real, rows.imag]))
-    phi, _ = _orthonormal_rows(rows, tol**0.5, metric=jnp.asarray(envelope))
-    g = np.asarray(jnp.asarray(x * envelope) @ phi.T)                  # (i, spin, n_phi)
-    products = (phi[:, None, :] * jnp.asarray(b)[None]).reshape(-1, m)
-    span, coeff = _orthonormal_rows(products, 0.01 * tol)              # products = coeff @ span
-    n_f, coeff = int(products.shape[0]), np.asarray(coeff)
+    coeff = _kept_factor(_row_gram(rows, metric), tol**0.5, 16).T
+    b_dev = jnp.asarray(b)
+    phi, g = _local_orbitals(jnp.asarray(coeff), rows, jnp.asarray(x), metric)
+    g = np.asarray(g)
+    gram = _product_gram(phi, b_dev)
+    whiten = _kept_factor(gram, 0.01 * tol, 32)                        # f^T whiten: orthonormal
+    coeff = np.asarray(gram) @ whiten                                  # f = coeff (f^T whiten)^T
+    n_f = coeff.shape[0]
     small = np.zeros((3, coeff.shape[1], coeff.shape[1]))
     for kappa in (1, 2, 3):
         core = np.zeros((n_f, n_f))
@@ -250,24 +286,15 @@ def _atom_kernel(orbitals_on_sphere, points, *, n_k, n_r, e_ref, tol):
         return np.zeros((m, 1)), np.zeros((3, 1, 1))
     ev, u = np.linalg.eigh(sum(k @ k for k in scaled))
     u = u[:, ev > tol**2 * ev[-1]]
-    return np.asarray(span.T @ jnp.asarray(u)), np.stack([u.T @ k @ u for k in small])
+    lift = np.zeros((n_f, _up(u.shape[1], 32)))
+    lift[:, : u.shape[1]] = whiten @ u
+    basis = np.asarray(_product_basis(jnp.asarray(lift), phi, b_dev))[:, : u.shape[1]]
+    return basis, np.stack([u.T @ k @ u for k in small])
 
 
-def _orthonormal_rows(rows, tol: float, metric=None):
-    """``(q, c)`` with ``rows = c @ q`` to relative tolerance ``tol``, ``q metric q^T = 1``.
-
-    Through the Gram matrix: a few hundred rows on ten thousand points.
-    """
-    from distrib_la import eigh_local
-    ev, u = eigh_local((rows if metric is None else rows * metric) @ rows.T)
-    ev, u = np.asarray(ev), np.asarray(u)
-    keep = ev > max(tol, 1.0e-7) ** 2 * ev[-1]
-    root = np.sqrt(ev[keep])
-    return jnp.asarray((u[:, keep] / root).T) @ rows, u[:, keep] * root
-
-
-def atom_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float, tol: float = 1.0e-6):
-    """``(index, position, basis, kernel)`` of each atom of ``atoms``.
+def sphere_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float,
+                   tol: float = 1.0e-6) -> SphereKernels:
+    """Assemble ``K_kappa`` of every atom, in a small basis, from the occupied orbitals.
 
     ``atoms`` is a list of ``(index, position, b, c)``: the points of
     :func:`sphere_points` with the powers of :func:`nonlocal_powers` (``b`` at those
@@ -275,26 +302,28 @@ def atom_kernels(orbitals, atoms, *, n_k: int, n_r: int, e_ref: float, tol: floa
     ``(k_crys, u, f, eps)`` per k point of the full grid; ``u[a]`` is
     ``(n_occ, n_spin, n_s)``, the periodic parts at the points of atom ``a``, normalized
     to ``mean |u|^2 = 1``.  ``tol`` is the relative weight dropped by the basis.
+
+    Every rank builds every atom: the array shapes depend on the data, and ranks that
+    compile different programs deadlock.  Spheres are padded to one size.
     """
-    out = []
-    for a, points in enumerate(atoms):
-        basis, kernel = _atom_kernel([(k, u[a], f, eps) for k, u, f, eps in orbitals], points,
-                                     n_k=n_k, n_r=n_r, e_ref=e_ref, tol=tol)
-        out.append((points[0], points[1], basis, kernel))
-    return out
-
-
-def pad_atoms(built, *, n_s: int | None = None, r: int | None = None) -> SphereKernels:
-    """One :class:`SphereKernels` from the results of :func:`atom_kernels`, zero padded."""
-    n_s = max(len(x[0]) for x in built) if n_s is None else n_s
-    r = max(x[2].shape[1] for x in built) if r is None else r
-    index = np.zeros((len(built), n_s), np.int32)
-    position = np.zeros((len(built), n_s, 3))
-    basis = np.zeros((len(built), n_s, r))
-    kernel = np.zeros((3, len(built), r, r))
-    for a, (idx, pos, u, k3) in enumerate(built):
-        m, q = u.shape
-        index[a, :m], position[a, :m], basis[a, :m, :q] = idx, pos, u
+    w = np.concatenate([np.asarray(f)[None] * (e_ref - np.asarray(eps))[None]
+                        ** np.arange(3)[:, None] for _, _, f, eps in orbitals], axis=1) / n_k
+    n_s = max(len(a[0]) for a in atoms)
+    built = []
+    for a, (idx, pos, b, c) in enumerate(atoms):
+        x = np.concatenate([u[a] * np.exp(2j * np.pi * (pos @ np.asarray(k)))
+                            for k, u, _, _ in orbitals])
+        pad = n_s - len(idx)
+        built.append(_atom_kernel(np.pad(x, ((0, 0), (0, 0), (0, pad))), w,
+                                  np.pad(b, ((0, 0), (0, pad))), c, n_r=n_r, tol=tol))
+    r = max(u.shape[1] for u, _ in built)
+    index = np.zeros((len(atoms), n_s), np.int32)
+    position = np.zeros((len(atoms), n_s, 3))
+    basis = np.zeros((len(atoms), n_s, r))
+    kernel = np.zeros((3, len(atoms), r, r))
+    for a, (points, (u, k3)) in enumerate(zip(atoms, built)):
+        m, q = len(points[0]), u.shape[1]
+        index[a, :m], position[a, :m], basis[a, :, :q] = points[0], points[1], u
         kernel[:, a, :q, :q] = k3
     return SphereKernels(index, position, basis, kernel)
 

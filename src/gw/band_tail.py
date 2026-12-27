@@ -207,21 +207,6 @@ def _sphere_radii(wfn, pseudos, tau, avec) -> np.ndarray:
     return np.minimum(radii, 0.5 * images.min() - 1.0e-6)
 
 
-def _gather_atoms(mine: dict, n_atoms: int) -> btm.SphereKernels:
-    """Every rank built some atoms; return all of them, padded to one shape."""
-    from common.collectives import all_gather_processes, process_count
-    if process_count() == 1:
-        return btm.pad_atoms([mine[a] for a in range(n_atoms)])
-    size = np.array([max([len(v[0]) for v in mine.values()], default=1),
-                     max([v[2].shape[1] for v in mine.values()], default=1)], np.int64)
-    n_s, r = (int(x) for x in np.max(np.asarray(all_gather_processes(size)), axis=0))
-    empty = (np.zeros(1, np.int32), np.zeros((1, 3)), np.zeros((1, 1)), np.zeros((3, 1, 1)))
-    part = btm.pad_atoms([mine.get(a, empty) for a in range(n_atoms)], n_s=n_s, r=r)
-    return btm.SphereKernels(*(
-        np.sum(np.asarray(all_gather_processes(np.ascontiguousarray(x))), axis=0).astype(x.dtype)
-        for x in (part.index, part.position, part.basis, part.kernel)))
-
-
 def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Crystal:
     from common.fft_helpers import SphereBoxPlan
     from file_io.qe_save_reader import dft_sys_dim
@@ -272,10 +257,8 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
     v0 = v_scf - occ.top_ry
     tau_all = np.asarray(setup.atom_tau)
     radii = _sphere_radii(wfn, pseudos, tau_all, avec)
-    n_atoms = int(tau_all.shape[0])
-    mine = list(range(jax.process_index(), n_atoms, jax.process_count()))
     atoms = []
-    for a in mine:
+    for a in range(int(tau_all.shape[0])):
         rows = np.flatnonzero(owner == a)
         beta = full.compact_to_rbox(
             full.scatter_gvecs(z[rows], g[:, 0], g[:, 1], g[:, 2]), norm="forward")
@@ -290,8 +273,8 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
             jnp.asarray(coeff), g_int[:, 0], g_int[:, 1], g_int[:, 2]), norm="forward")
         u = u.reshape(*u.shape[:2], n_r)
         on_atoms.append((k, [np.asarray(u[:, :, jnp.asarray(at[0])]) for at in atoms], f, eps))
-    built = btm.atom_kernels(on_atoms, atoms, n_k=n_k, n_r=n_r, e_ref=occ.top_ry, tol=_KERNEL_TOL)
-    sphere = _gather_atoms(dict(zip(mine, built)), n_atoms)
+    sphere = btm.sphere_kernels(on_atoms, atoms, n_k=n_k, n_r=n_r, e_ref=occ.top_ry,
+                                tol=_KERNEL_TOL)
 
     # <psi | H - eps | psi> = 0 state by state; its sum must vanish.  This catches a
     # potential that is not the one the orbitals belong to.
