@@ -581,7 +581,9 @@ def test_f2_sharded_inflight_hash_nondiv_bloc_and_cache_hook_cleanup(mesh2x2, mo
         got_sha = ts._finish_inflight_digest(hdr, batches, mesh2x2)
     assert got_sha == expected_sha
 
-    # Stage-boundary cache hook MUST clear BOTH _FINALIZED_DIGESTS and _INFLIGHT_DIGEST_BATCHES
+    # Stage-boundary cache hook MUST clear _INFLIGHT_DIGEST_BATCHES while preserving
+    # bounded generation-keyed _FINALIZED_DIGESTS across screening -> Sigma;
+    # explicit include_finalized=True clears both.
     hooks: dict[str, object] = {}
     fake_rt = SimpleNamespace(register_stage_cache_hook=lambda name, fn: hooks.__setitem__(name, fn))
     ts._FINALIZED_DIGESTS[("f2_fake", 1, 2, 3)] = "deadbeef"
@@ -593,8 +595,10 @@ def test_f2_sharded_inflight_hash_nondiv_bloc_and_cache_hook_cleanup(mesh2x2, mo
             ts._maybe_register_tangential_cache_hook()
         assert "file_io.tangential_store_digests_cache" in hooks
         hooks["file_io.tangential_store_digests_cache"]()
-        assert ("f2_fake", 1, 2, 3) not in ts._FINALIZED_DIGESTS
+        assert ("f2_fake", 1, 2, 3) in ts._FINALIZED_DIGESTS
         assert "/f2/leaked_model.h5" not in ts._INFLIGHT_DIGEST_BATCHES
+        ts._clear_tangential_digests_cache(include_finalized=True)
+        assert ("f2_fake", 1, 2, 3) not in ts._FINALIZED_DIGESTS
     finally:
         ts._FINALIZED_DIGESTS.pop(("f2_fake", 1, 2, 3), None)
         ts._INFLIGHT_DIGEST_BATCHES.pop("/f2/leaked_model.h5", None)

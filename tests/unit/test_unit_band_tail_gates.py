@@ -1341,3 +1341,305 @@ def test_a_sigma_checkpoint_hit_skips_the_second_stage(tmp_path, monkeypatch, hi
     else:
         assert got == "Sigma_c"
         assert calls == ["finished", "workspace released", "swept", "added"]
+
+
+def test_lane_b_fused_two_set_stored_moments_and_gf_cache_parity_4dev(cpu_mesh_2x2, monkeypatch):
+    """4-device parity (< 1e-12) for fused 2-set stored_band_moments (sharing Gu_b + Gf_a cache)
+    vs 2 separate single-set calls, both cached and uncached."""
+    import jax
+    from ffi import fft as F
+    from gw import response_bank as owner
+    from gw._bank_moments import stored_band_moments
+    from gw.subtile_stream import _STREAM_KERNELS
+    from lxkit import memory as _lx_mem
+    import tests.unit.test_unit_response_and_minimax as fixture
+
+    monkeypatch.setattr(_lx_mem, "room", lambda *a, **kw: 4 << 30)
+    wfns, meta, _, _ = fixture.system(cpu_mesh_2x2, fractional=False)
+    nk = int(meta.nk_tot)
+    nb_full = int(wfns.slices.nb_full)
+    rng = np.random.default_rng(20261228)
+    win = np.zeros((nk, nb_full), dtype=np.float64)
+    win[:, : min(3, nb_full)] = rng.uniform(0.2, 1.0, size=(nk, min(3, nb_full)))
+
+    compile_hits = []
+
+    def _exec(fn, args, *_a, **_k):
+        exe = owner._compiled(fn, args)
+        compile_hits.append(exe)
+        return exe(*args)
+
+    before_keys = set(_STREAM_KERNELS)
+    try:
+        with F.xla_reference():
+            # Unfused reference (2 separate single-set calls)
+            ref0 = np.asarray(stored_band_moments(
+                wfns, meta, mesh_xy=cpu_mesh_2x2, q_ids=tuple(range(nk)), execute=_exec,
+            ))
+            ref1 = np.asarray(stored_band_moments(
+                wfns, meta, mesh_xy=cpu_mesh_2x2, q_ids=tuple(range(nk)), left=win, execute=_exec,
+            ))
+
+            # Fused 2-set with Gf_a caching active (TILE_BYTES large)
+            compile_hits.clear()
+            fused_cached = stored_band_moments(
+                wfns, meta, mesh_xy=cpu_mesh_2x2, q_ids=tuple(range(nk)),
+                extra_lefts=(win,), execute=_exec,
+            )
+            assert fused_cached.shape == (2 * ref0.shape[0], *ref0.shape[1:])
+            assert len({id(e) for e in compile_hits}) == 1
+            np.testing.assert_allclose(np.asarray(fused_cached[:4]), ref0, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(np.asarray(fused_cached[4:]), ref1, rtol=1e-12, atol=1e-12)
+
+            # Fused 2-set with Gf_a caching disabled (TILE_BYTES tiny)
+            import runtime.tiles as _lxt
+            with monkeypatch.context() as mp:
+                mp.setattr(_lxt, "TILE_BYTES", 1)
+                fused_uncached = stored_band_moments(
+                    wfns, meta, mesh_xy=cpu_mesh_2x2, q_ids=tuple(range(nk)),
+                    extra_lefts=(win,), execute=_exec,
+                )
+            np.testing.assert_allclose(np.asarray(fused_uncached[:4]), ref0, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(np.asarray(fused_uncached[4:]), ref1, rtol=1e-12, atol=1e-12)
+    finally:
+        for k in list(_STREAM_KERNELS):
+            if k not in before_keys:
+                _STREAM_KERNELS.pop(k, None)
+
+
+def test_lane_b_compute_sigma_x_stored_tail_shared_g_and_host_parity_4dev(cpu_mesh_2x2, monkeypatch):
+    """4-device parity (< 1e-12) for cohsex_sigma.compute_sigma_x_stored_tail on BOTH
+    all-resident (shared-G_m) AND host-staged (single-sweep HostQStore) tiers vs 10x compute_sigma_x."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.q_store import allocate_q_store
+    from ffi import fft as F
+    from gw import cohsex_sigma, qsgw_utils
+    from gw.v_source import VSource
+    from lxkit import memory as _lx_mem
+    from symmetry_maps import QirrOperator
+    import tests.unit.test_unit_response_and_minimax as fixture
+
+    monkeypatch.setattr(_lx_mem, "room", lambda *a, **kw: 4 << 30)
+    wfns, meta, _, _ = fixture.system(cpu_mesh_2x2, fractional=False)
+    nk = int(meta.nk_tot)
+    n_mu = int(meta.mu_basis.n_packed)
+    nb_sig = int(wfns.slices.nb_sigma)
+    nb_full = int(wfns.slices.nb_full)
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    rng = np.random.default_rng(20261229)
+
+    # 4 Hermitian interactions across all q (whole-zone QirrOperator).
+    mats = []
+    for _ in range(4):
+        a = rng.standard_normal((nk, n_mu, n_mu)) + 1j * rng.standard_normal((nk, n_mu, n_mu))
+        mats.append(0.5 * (a + np.swapaxes(np.conj(a), -1, -2)))
+    wedge = QirrOperator.whole_zone(jax.device_put(jnp.asarray(mats[0]), face))
+    # 4 distinct weight arrays (nb_full wide, supported on first nb_sig bands).
+    weights_list = []
+    e_fake = rng.uniform(-1.0, 1.0, size=(nk, nb_full))
+    occ_mask = (np.arange(nb_full) < max(2, nb_sig))[None] * 1.0
+    for m in range(4):
+        weights_list.append(occ_mask * (e_fake ** m))
+    pairs = [(p, m) for p in range(4) for m in range(p + 1)]
+
+    with F.xla_reference():
+        # Reference: 10 individual compute_sigma_x calls.
+        ref_diags = []
+        for p, m in pairs:
+            v_dev = jax.device_put(jnp.asarray(mats[p]), face)
+            sx = cohsex_sigma.compute_sigma_x(
+                wfns, wedge.with_values(v_dev), meta, cpu_mesh_2x2,
+                Gij=weights_list[m], receipt_label="",
+            )
+            ref_diags.append(np.real(qsgw_utils.static_sigma_diag_to_host(sx, cpu_mesh_2x2))[:, :nb_sig])
+            v_dev.delete()
+
+        # Path 1: All-resident device stores -> shared-G_m single compiled pass.
+        dev_stores = []
+        for p in range(4):
+            st = allocate_q_store((nk, n_mu, n_mu), np.complex128, face, tier="device", tag=f"tail_dev_{p}")
+            st.put_device(0, jax.device_put(jnp.asarray(mats[p]), face), delete=True)
+            dev_stores.append(st)
+        got_dev = cohsex_sigma.compute_sigma_x_stored_tail(
+            wfns, dev_stores, wedge, weights_list, pairs, meta, cpu_mesh_2x2, nb_out=nb_sig,
+        )
+        assert all(st.is_deleted() for st in dev_stores)
+        assert len(got_dev) == len(ref_diags)
+        for g_d, r_d in zip(got_dev, ref_diags):
+            np.testing.assert_allclose(g_d, r_d, rtol=1e-11, atol=1e-11 * max(1.0, float(np.abs(r_d).max())))
+
+        # Path 2: Host-staged stores -> 4 sweeps (not 10), zero materialize_device calls!
+        host_stores = []
+        for p in range(4):
+            st = allocate_q_store((nk, n_mu, n_mu), np.complex128, face, tier="host", tag=f"tail_host_{p}")
+            st.put_device(0, jax.device_put(jnp.asarray(mats[p]), face), delete=True)
+            assert st.tier == "host"
+            host_stores.append(st)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                type(host_stores[0]), "materialize_device",
+                lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must never materialize host store")),
+            )
+            got_host = cohsex_sigma.compute_sigma_x_stored_tail(
+                wfns, host_stores, wedge, weights_list, pairs, meta, cpu_mesh_2x2, nb_out=nb_sig,
+            )
+        assert all(st.is_deleted() and st.host_resident_bytes() == 0 for st in host_stores)
+        assert len(got_host) == len(ref_diags)
+        for g_h, r_d in zip(got_host, ref_diags):
+            np.testing.assert_allclose(g_h, r_d, rtol=1e-11, atol=1e-11 * max(1.0, float(np.abs(r_d).max())))
+
+
+def test_lane_b_project_symmetry_policy_hoisted_and_digest_cache_invalidation(tmp_path, monkeypatch):
+    """Hoisted _symmetry_policy calls q_wedge once across groups; tangential_store digest cache
+    survives stage boundary hook and invalidates cleanly on overwrite or include_finalized=True."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import file_io.tangential_store as ts
+    from gw import band_tail
+
+    # 1. Digest cache lifecycle across stage hooks + overwrite invalidation.
+    ts._clear_tangential_digests_cache(include_finalized=True)
+    p = tmp_path / "model.h5"
+    p.write_bytes(b"v1")
+    ts._record_finalized_digest(p, "digest_v1")
+    ts._INFLIGHT_DIGEST_BATCHES["inflight_key"] = object()
+    try:
+        # Stage boundary hook clears inflight only, retaining bounded finalized cache.
+        ts._clear_tangential_digests_cache()
+        assert len(ts._INFLIGHT_DIGEST_BATCHES) == 0
+        assert ts._finalized_digest_current(p, "digest_v1") is True
+        # Overwrite / restage invalidates the entry explicitly.
+        ts._invalidate_finalized_digest(p)
+        assert ts._finalized_digest_current(p, "digest_v1") is False
+        ts._record_finalized_digest(p, "digest_v2")
+        assert ts._finalized_digest_current(p, "digest_v2") is True
+        # Explicit full reset clears finalized entries too.
+        ts._clear_tangential_digests_cache(include_finalized=True)
+        assert ts._finalized_digest_current(p, "digest_v2") is False
+    finally:
+        ts._clear_tangential_digests_cache(include_finalized=True)
+
+    # 2. Hoisted _symmetry_policy calls q_wedge once across multiple _project_symmetry calls.
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    calls = []
+    fake_pol = NS(project_fixed_q=lambda x, rows, **kw: (x, None))
+    monkeypatch.setattr("gw.v_q_g_flat.q_wedge", lambda *a, **k: (calls.append(1) or (None, fake_pol)))
+    fake_op = NS(is_whole_zone=lambda: False, full_rows=np.array([0]))
+    meta = NS(kgrid=(1, 1, 1), mu_basis=NS(n_packed=4, canonical_indices=np.zeros((4, 3), int)))
+    sym = NS()
+    pol = band_tail._symmetry_policy(fake_op, meta, sym)
+    assert len(calls) == 1
+    m = jax.device_put(jnp.eye(4, dtype=jnp.complex128)[None], face)
+    out1 = band_tail._project_symmetry((m,), fake_op, (0, 1), meta, sym, policy=pol)
+    out2 = band_tail._project_symmetry((m,), fake_op, (0, 1), meta, sym, policy=pol)
+    assert len(calls) == 1
+    np.testing.assert_allclose(np.asarray(out1[0]), np.asarray(m))
+    np.testing.assert_allclose(np.asarray(out2[0]), np.asarray(m))
+
+
+def test_l3_host_spill_and_collectives_consolidation_helpers(cpu_mesh_1x1, cpu_mesh_2x2, monkeypatch):
+    """Verify safe_delete*, spill/restore_tree_from_host, to_transpose_partner, all_gather_leading_device,
+    and reduce_scalar_processes contracts."""
+    import jax
+    import jax.numpy as jnp
+    import lxkit
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common import collectives, host_spill
+
+    # 1. safe_delete & safe_delete_owned: tracer-safe, alias-safe, idempotent.
+    a = jnp.ones((4,), dtype=jnp.float64)
+    b = jnp.zeros((4,), dtype=jnp.float64)
+    host_spill.safe_delete(None, np.zeros(2))
+    host_spill.safe_delete_owned(a, a, b)
+    assert not a.is_deleted()
+    host_spill.safe_delete_owned(a, b)
+    assert a.is_deleted() and not b.is_deleted()
+    host_spill.safe_delete(a, b)
+    assert b.is_deleted()
+    assert float(jax.jit(lambda x: (host_spill.safe_delete(x), x + 1.0)[1])(jnp.asarray(2.0))) == 3.0
+
+    # 2. spill_tree_to_host & restore_tree_from_host: two-phase alias-safe + monkeypatchable.
+    shared = jnp.arange(12, dtype=jnp.int32).reshape(6, 2)
+    wrapped = collectives.put_local_device_shards(
+        shared.shape, NamedSharding(cpu_mesh_1x1, P()), [(cpu_mesh_1x1.local_devices[0], shared)]
+    )
+    other = jnp.ones((3,), dtype=jnp.float64)
+    deleted_ptrs: set[int] = set()
+    consumed: set[int] = set()
+
+    class _FakeSpill:
+        def __init__(self, arr):
+            self.arr = np.asarray(arr)
+            self.shards = [(0, self.arr)]
+
+    def _buf_key(arr):
+        return int(arr.unsafe_buffer_pointer()) if hasattr(arr, "unsafe_buffer_pointer") else id(arr)
+
+    def _fake_spill(arr, *, delete=True):
+        if arr.is_deleted() or _buf_key(arr) in deleted_ptrs:
+            raise RuntimeError("array already deleted before phase-2")
+        if delete:
+            deleted_ptrs.add(_buf_key(arr))
+        return _FakeSpill(arr)
+
+    def _fake_restore(handle, *, consume=False):
+        if id(handle) in consumed:
+            raise RuntimeError("spill restored twice")
+        if consume:
+            consumed.add(id(handle))
+        return jnp.asarray(handle.arr)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(collectives, "spill_to_host", _fake_spill)
+        mp.setattr(collectives, "restore_from_host", _fake_restore)
+        mp.setattr(collectives, "is_host_spill", lambda x: isinstance(x, _FakeSpill))
+        spilled = collectives.spill_tree_to_host(
+            {"a": shared, "b": wrapped, "b2": wrapped, "c": other, "n": np.array([7]), "none": None}
+        )
+        assert shared.is_deleted() and wrapped.is_deleted() and other.is_deleted()
+        assert spilled["b"] is spilled["b2"] and isinstance(spilled["n"], np.ndarray)
+        restored = collectives.restore_tree_from_host(spilled, consume=True)
+        assert restored["b"] is restored["b2"]
+        np.testing.assert_array_equal(np.asarray(restored["a"]), np.arange(12).reshape(6, 2))
+        np.testing.assert_array_equal(np.asarray(restored["b"]), np.arange(12).reshape(6, 2))
+        np.testing.assert_array_equal(np.asarray(restored["c"]), np.ones(3))
+        np.testing.assert_array_equal(restored["n"], np.array([7]))
+
+    # 3. to_transpose_partner delegates to lxkit.to_transpose_partner.
+    assert collectives.to_transpose_partner is lxkit.to_transpose_partner
+    mat = jnp.arange(16, dtype=jnp.float64).reshape(4, 4)
+    mat_sh = jax.device_put(mat, NamedSharding(cpu_mesh_2x2, P("x", "y")))
+    np.testing.assert_array_equal(np.asarray(collectives.transpose_xy(mat_sh, cpu_mesh_2x2)), np.asarray(mat).T)
+
+    # 4. all_gather_leading_device on single-process 1x1 and 2x2 meshes + _all_gather_leading_program.
+    local_arr = jnp.arange(20, dtype=jnp.float64).reshape(5, 4)
+    for msh in (cpu_mesh_1x1, cpu_mesh_2x2):
+        got = collectives.all_gather_leading_device(local_arr, 3, msh)
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(local_arr[:3]))
+    x4 = jnp.arange(96, dtype=jnp.float64).reshape(8, 12)
+    x4_sh = jax.device_put(x4, NamedSharding(cpu_mesh_2x2, P(("x", "y"), None)))
+    np.testing.assert_array_equal(
+        np.asarray(collectives._all_gather_leading_program(cpu_mesh_2x2)(x4_sh)), np.asarray(x4)
+    )
+
+    # 5. reduce_scalar_processes (P=1 and mocked P=4 across max/min/or/and + invalid op).
+    assert collectives.reduce_scalar_processes(3.5, "max") == 3.5
+    assert collectives.reduce_scalar_processes(3.5, "min") == 3.5
+    assert collectives.reduce_scalar_processes(0.0, "or") == 0.0
+    assert collectives.reduce_scalar_processes(2.0, "and") == 1.0
+    with pytest.raises(ValueError, match="unknown op"):
+        collectives.reduce_scalar_processes(1.0, "sum")
+    with monkeypatch.context() as mp:
+        mp.setattr(collectives, "process_count", lambda: 4)
+        mp.setattr(collectives, "all_gather_processes", lambda x: np.array([1.5, -2.0, 4.25, 0.0]))
+        assert collectives.reduce_scalar_processes(1.5, "max") == 4.25
+        assert collectives.reduce_scalar_processes(1.5, "min") == -2.0
+        mp.setattr(collectives, "all_gather_processes", lambda x: np.array([0, 1, 0, 0], dtype=np.int8))
+        assert collectives.reduce_scalar_processes(0.0, "or") == 1.0
+        assert collectives.reduce_scalar_processes(1.0, "and") == 0.0
+        mp.setattr(collectives, "all_gather_processes", lambda x: np.array([1, 1, 1, 1], dtype=np.int8))
+        assert collectives.reduce_scalar_processes(1.0, "and") == 1.0

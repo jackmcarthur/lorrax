@@ -1403,14 +1403,11 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
           f"batched_brackets={batch_brackets})")
     partial_spec = NamedSharding(mesh_xy, P(None, ("x", "y")))
     w_spec = P(None, "x", "y")
+    output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
+        (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
 
-    def _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                    E_A, mask_A, E_min, E_max, E_ref_A, t_node, load, g_load,
-                    pass_w_fn, slab_windows=None, col_spec=None,
-                    left_face_is_nmu: bool = False, pass_windows=None):
-        if load is None or g_load is None:
-            raise ValueError("Sigma tau: W on the q wedge and the Green kconv call need their device "
-                             "load tables (load, g_load = sigma_kconv_tables)")
+    def _constrain_operands(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                            left_face_is_nmu: bool):
         # Axis operands arrive preformed; face operands remain the borrowed
         # canonical arrays (1x psi_nmu or 2x psi_mun), including the right face's separate spin axis.
         if sum_layout == "axis":
@@ -1423,6 +1420,77 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         rows_all = jax.lax.with_sharding_constraint(psi_coh_xn, NamedSharding(mesh_xy, rows_spec))
         g_right = jax.lax.with_sharding_constraint(psi_coh_yr, NamedSharding(mesh_xy, right_spec))
         left_all, right_all = projection_complete(psi_proj_xr, psi_proj_yn, mesh_xy)
+        return rows_all, g_right, left_all, right_all, rows_spec
+
+    def _green_window(rows_all, rows_spec, left_face_is_nmu: bool, s=None):
+        if sum_layout == "axis":
+            return window_green_rows(rows_all, mesh_xy, s, None if s is None else R), False
+        if left_face_is_nmu:
+            if s is None:
+                return rows_all, True
+            return window_mun_rows_from_nmu(rows_all, mesh_xy, s, R, input_layout="face"), False
+        return (rows_all if s is None else window_rows(rows_all, mesh_xy, s, R, axis=2, spec=rows_spec)), False
+
+    def _call_conv(G_in, Gt_in, W, Wt, w_prep, w_load, g_pass, *, conj_partner,
+                   block_rows=None, live_in=None):
+        if use_fused_w:
+            return conv(G_in, Gt_in, W, Wt=Wt, conj_partner=conj_partner,
+                        rows=block_rows, load=g_pass, w_load=w_load, live=live_in)
+        return conv(G_in, Gt_in, w_prep, conj_partner=conj_partner,
+                    rows=block_rows, load=g_pass, live=live_in)
+
+    def _convolve_project(G, W, Wt, w_prep, w_load, g_pass, faces, acc, rows_live=None):
+        if output_blocks == (None,):
+            # On output_blocks == (None,), whole=True already passes rows_live=None
+            # and tiled/slabbed paths mask dead rows to lsrc=-1 in window_load(_2d)
+            # plus zero dead projection rows in window_rows(..., live=(lo, hi)).
+            # Passing live_in=None on mathdx / ROCm kbox_wparent fused-W hits the
+            # non-live (kLiveBit=0 / LRX_LIVE=0) image instead of cold-compiling a
+            # duplicate live=1 variant.
+            sigma = _call_conv(
+                G.G, G.transpose, W, Wt, w_prep, w_load, g_pass,
+                conj_partner=G.conj_partner,
+                live_in=(None if (fused_w_capable and use_fused_w) else rows_live))
+            return project.accumulate(faces, sigma, acc=acc)
+
+        out_idx_tbl = jax.lax.optimization_barrier(
+            jnp.arange(len(output_blocks), dtype=jnp.int32))
+
+        def body(total, j):
+            # The runtime live operand binds each convolution to
+            # its scan iteration, preventing loop-invariant lifting
+            # of all stored outputs beside the whole orbit Green.
+            total, j, bounds = jax.lax.optimization_barrier((
+                total, j, jax.lax.dynamic_index_in_dim(output_bounds, j, 0, keepdims=False)))
+            outer = (jnp.asarray((0, R), jnp.int32)
+                     if rows_live is None else rows_live)
+            lo_r = jnp.maximum(bounds[0], outer[0])
+            live_rows = jnp.stack((lo_r, jnp.maximum(lo_r, jnp.minimum(bounds[1], outer[1]))))
+
+            def block(total, block_rows):
+                # The window's live interval is in source rows;
+                # mode 7 masks positions of the selected output.
+                # x blocks list those source rows monotonically.
+                source_rows = jnp.asarray(x_block_rows(block_rows))
+                stored_live = jnp.stack((jnp.sum(source_rows < live_rows[0]),
+                                         jnp.sum(source_rows < live_rows[1]))).astype(jnp.int32)
+                sigma = _call_conv(G.G, G.transpose, W, Wt, w_prep, w_load, g_pass,
+                                   conj_partner=G.conj_partner,
+                                   block_rows=block_rows, live_in=stored_live)
+                return project.accumulate(faces, sigma, rows=block_rows, acc=total)
+            branches = tuple(partial(block, block_rows=b) for b in output_blocks)
+            return jax.lax.switch(j, branches, total), None
+        return jax.lax.scan(body, acc, out_idx_tbl, unroll=1)[0]
+
+    def _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                    E_A, mask_A, E_min, E_max, E_ref_A, t_node, load, g_load,
+                    pass_w_fn, slab_windows=None, col_spec=None,
+                    left_face_is_nmu: bool = False, pass_windows=None):
+        if load is None or g_load is None:
+            raise ValueError("Sigma tau: W on the q wedge and the Green kconv call need their device "
+                             "load tables (load, g_load = sigma_kconv_tables)")
+        rows_all, g_right, left_all, right_all, rows_spec = _constrain_operands(
+            psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn, left_face_is_nmu)
         # Compute tau-invariant compacted live bracket intervals once before
         # one_pass/scan_passes so XLA LICM hoists them out of the tau loop and row scan.
         n_live, live_idx, live_lo, live_hi = _compact_bracket_intervals(
@@ -1440,8 +1508,6 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
 
         rows = rows_all
         faces_right = right_all
-        output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
-            (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
 
         def one_pass(accs, W, Wt, rows, left, w_load, g_pass, rows_live=None,
                      pass_left_nmu: bool = False):
@@ -1452,13 +1518,6 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             w_prep = None if use_fused_w else kconv9(W, Wt, w_load, live=rows_live)
             faces = (left, faces_right)
 
-            def _call_conv(G_in, Gt_in, *, conj_partner, block_rows=None, live_in=None):
-                if use_fused_w:
-                    return conv(G_in, Gt_in, W, Wt=Wt, conj_partner=conj_partner,
-                                rows=block_rows, load=g_pass, w_load=w_load, live=live_in)
-                return conv(G_in, Gt_in, w_prep, conj_partner=conj_partner,
-                            rows=block_rows, load=g_pass, live=live_in)
-
             def _eval_bracket(acc, bounds_b):
                 G = build_G_parents(
                     rows, g_right if sum_layout == "face" else None,
@@ -1466,45 +1525,8 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                     k_unfold_plan=k_unfold_plan, real_weights=static_rw,
                     band_range=bounds_b, right=g_right if sum_layout == "axis" else None,
                     conj_right=use_conj_right, left_is_nmu=pass_left_nmu)
-                if output_blocks == (None,):
-                    # On output_blocks == (None,), whole=True already passes rows_live=None
-                    # and tiled/slabbed paths mask dead rows to lsrc=-1 in window_load(_2d)
-                    # plus zero dead projection rows in window_rows(..., live=(lo, hi)).
-                    # Passing live_in=None on mathdx / ROCm kbox_wparent fused-W hits the
-                    # non-live (kLiveBit=0 / LRX_LIVE=0) image instead of cold-compiling a
-                    # duplicate live=1 variant.
-                    sigma = _call_conv(
-                        G.G, G.transpose, conj_partner=G.conj_partner,
-                        live_in=(None if (fused_w_capable and use_fused_w) else rows_live))
-                    return project.accumulate(faces, sigma, acc=acc)
-
-                out_idx_tbl = jax.lax.optimization_barrier(
-                    jnp.arange(len(output_blocks), dtype=jnp.int32))
-
-                def body(total, j):
-                    # The runtime live operand binds each convolution to
-                    # its scan iteration, preventing loop-invariant lifting
-                    # of all stored outputs beside the whole orbit Green.
-                    total, j, bounds = jax.lax.optimization_barrier((
-                        total, j, jax.lax.dynamic_index_in_dim(output_bounds, j, 0, keepdims=False)))
-                    outer = (jnp.asarray((0, R), jnp.int32)
-                             if rows_live is None else rows_live)
-                    lo_r = jnp.maximum(bounds[0], outer[0])
-                    live_rows = jnp.stack((lo_r, jnp.maximum(lo_r, jnp.minimum(bounds[1], outer[1]))))
-
-                    def block(total, block_rows):
-                        # The window's live interval is in source rows;
-                        # mode 7 masks positions of the selected output.
-                        # x blocks list those source rows monotonically.
-                        source_rows = jnp.asarray(x_block_rows(block_rows))
-                        stored_live = jnp.stack((jnp.sum(source_rows < live_rows[0]),
-                                                 jnp.sum(source_rows < live_rows[1]))).astype(jnp.int32)
-                        sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
-                                           block_rows=block_rows, live_in=stored_live)
-                        return project.accumulate(faces, sigma, rows=block_rows, acc=total)
-                    branches = tuple(partial(block, block_rows=b) for b in output_blocks)
-                    return jax.lax.switch(j, branches, total), None
-                return jax.lax.scan(body, acc, out_idx_tbl, unroll=1)[0]
+                return _convolve_project(
+                    G, W, Wt, w_prep, w_load, g_pass, faces, acc, rows_live)
 
             if n_br == 1:
                 sel0 = selectors[0]
@@ -1558,7 +1580,8 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                         else jax.lax.with_sharding_constraint(g_stack.transpose, g_br_sh)
                     )
                     sigma_all = _call_conv(
-                        g_all, gt_all, conj_partner=g_stack.conj_partner, live_in=None)
+                        g_all, gt_all, W, Wt, w_prep, w_load, g_pass,
+                        conj_partner=g_stack.conj_partner, live_in=None)
 
                     def _proj_step(j, accs_cur):
                         b_id, sigma_j = jax.lax.optimization_barrier((
@@ -1586,13 +1609,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             return jax.lax.fori_loop(0, n_live, _bracket_step, accs)
 
         def green_window(s=None):
-            if sum_layout == "axis":
-                return window_green_rows(rows, mesh_xy, s, None if s is None else R), False
-            if left_face_is_nmu:
-                if s is None:
-                    return rows, True
-                return window_mun_rows_from_nmu(rows, mesh_xy, s, R, input_layout="face"), False
-            return (rows if s is None else window_rows(rows, mesh_xy, s, R, axis=2, spec=rows_spec)), False
+            return _green_window(rows, rows_spec, left_face_is_nmu, s)
 
         if slab_windows is not None:
             n_live_w = jnp.sum(slab_windows[:, 3] > slab_windows[:, 2]).astype(jnp.int32)
@@ -1758,6 +1775,96 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         if sum_layout == "face":
             kernel._pole_tau_kernel_nmu = _make_pole_tau_impl(True)
         kernel._has_col_subtile = has_col_subtile
+    elif static and pole_slab_spec is None:
+        from .qsgw_utils import _extract_diag_sharded_kernel
+        _diag_kernel = _extract_diag_sharded_kernel(mesh_xy)
+        _reduced_sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+
+        def _make_static_shared_g_impl(left_face_is_nmu: bool):
+            def _static_shared_g_impl(
+                psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                weights_m, w_tuple, load, g_load,
+            ):
+                """Evaluate upper-triangular ``(m, p >= m)`` real parent diagonals sharing ``G_m``."""
+                if load is None or g_load is None:
+                    raise ValueError(
+                        "Sigma static: W on the q wedge and the Green kconv call need "
+                        "their device load tables (load, g_load = sigma_kconv_tables)")
+                rows_all, g_right, left_all, right_all, rows_spec = _constrain_operands(
+                    psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn, left_face_is_nmu)
+                n_m, n_w = int(weights_m.shape[0]), len(w_tuple)
+
+                def _eval_m(carry, m_in):
+                    carry, m_idx, w_m = jax.lax.optimization_barrier((carry, m_in[0], m_in[1]))
+                    lo_b, hi_b = _support_band_interval(jnp.zeros(w_m.shape, jnp.float64), w_m)
+                    phases_m = w_m.astype(jnp.complex128)
+                    accs0 = jax.lax.with_sharding_constraint(
+                        jnp.zeros((n_w, px * py * n_parent, nb_sig, nb_sig), jnp.complex128),
+                        partial_spec,
+                    )
+
+                    def _one_pass(accs, s_win, left, w_pass, g_pass, rows_live, g_rows, g_nmu):
+                        G = build_G_parents(
+                            g_rows, g_right if sum_layout == "face" else None,
+                            phases=phases_m, layout=sum_layout, gemm=gemm,
+                            k_unfold_plan=k_unfold_plan, real_weights=True,
+                            band_range=(lo_b, hi_b),
+                            right=g_right if sum_layout == "axis" else None,
+                            conj_right=use_conj_right, left_is_nmu=g_nmu,
+                        )
+                        faces = (left, right_all)
+
+                        def _step_p(p_i, accs_cur):
+                            w_p = jax.lax.switch(p_i, [lambda _w=w: _w for w in w_tuple])
+                            if s_win is not None:
+                                w_p = window_rows(w_p, mesh_xy, s_win, R, axis=1, spec=w_spec)
+                            w_prep = None if use_fused_w else kconv9(w_p, None, w_pass, live=rows_live)
+                            acc_p = jax.lax.with_sharding_constraint(
+                                jax.lax.dynamic_slice_in_dim(accs_cur, p_i, 1, axis=0),
+                                partial_spec,
+                            )
+                            acc_p = _convolve_project(
+                                G, w_p, None, w_prep, w_pass, g_pass, faces, acc_p, rows_live,
+                            )
+                            return jax.lax.with_sharding_constraint(
+                                jax.lax.dynamic_update_slice_in_dim(accs_cur, acc_p, p_i, axis=0),
+                                partial_spec,
+                            )
+
+                        return jax.lax.fori_loop(m_idx, jnp.int32(n_w), _step_p, accs)
+
+                    if whole:
+                        g_rows, g_nmu = _green_window(rows_all, rows_spec, left_face_is_nmu)
+                        accs = _one_pass(
+                            accs0, None, jnp.conj(left_all), load, g_load, None, g_rows, g_nmu)
+                    else:
+                        def _win_step(s, lo, hi, accs_in):
+                            g_rows, g_nmu = _green_window(rows_all, rows_spec, left_face_is_nmu, s)
+                            return _one_pass(
+                                accs_in, s,
+                                jnp.conj(window_rows(left_all, mesh_xy, s, R, axis=3, live=(lo, hi))),
+                                window_load(load, mesh_xy, s, lo, hi, R),
+                                window_load(g_load, mesh_xy, s, lo, hi, R, ns),
+                                jnp.stack([lo, hi]).astype(jnp.int32),
+                                g_rows, g_nmu,
+                            )
+                        accs = scan_passes(windows, _win_step, accs0)
+
+                    reduced = jax.lax.with_sharding_constraint(
+                        finish(accs, stacked=True), _reduced_sh)
+                    return carry + jnp.int32(1), _diag_kernel(reduced).real
+
+                m_sched = jax.lax.optimization_barrier((
+                    jnp.arange(n_m, dtype=jnp.int32), weights_m,
+                ))
+                _, diags_par = jax.lax.scan(_eval_m, jnp.int32(0), m_sched, unroll=1)
+                return diags_par
+
+            return _static_shared_g_impl
+
+        kernel._static_shared_g_kernel = _make_static_shared_g_impl(False)
+        if sum_layout == "face":
+            kernel._static_shared_g_kernel_nmu = _make_static_shared_g_impl(True)
     kernel._pass_windows_host = (
         None if (whole or pole_slab_spec is not None)
         else np.asarray(windows, dtype=np.int32)

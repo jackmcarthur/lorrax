@@ -632,6 +632,10 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             return _windowed_left(psi_left), None
         return _windowed_pair(psi_left, psi_right)
 
+    from common.collectives import (device_put_process_local,
+                                    device_put_process_local_cached)
+    _rep_sh = NamedSharding(mesh_xy, P())
+
     if k_unfold_plan is not None:
         # The Σ τ node's own kernel (ppm_tau_kernel._sigma_subtile_kernel) at τ = 0
         # with the static interaction in place of W(τ): the parent Green on each
@@ -643,18 +647,68 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         # conj(G), read on the load: no partner tile.
         from ffi import _services
         _services.ensure_on_path()
-        from common.collectives import (device_put_process_local,
-                                        device_put_process_local_cached)
-        from symmetry_maps import unfold_file_wedge_band_operator
-        from .ppm_tau_kernel import _get_sigma_kij_kernel, sigma_kconv_tables
+        from symmetry_maps import unfold_file_wedge_band_operator, unfold_file_wedge_to_full_bz
+        from .ppm_tau_kernel import _get_sigma_kij_kernel, sigma_kconv_tables, sigma_pass_price
         _sym = k_unfold_plan.sym
         _face_shape = tuple(int(v) for v in face_shape)
-        _rep_sh = NamedSharding(mesh_xy, P())
         _nk_full = int(_sym.nk_tot)
 
         static_nodes = {}
         static_compiled = {}
         static_subtile_nodes = {}
+        static_shared_g_nodes = {}
+
+        def _compile_cached(node, args):
+            ckey = (node, _compile_arg_sig(args))
+            compiled = static_compiled.get(ckey)
+            if compiled is None:
+                compiled = static_compiled[ckey] = node.lower(*args).compile()
+            return compiled
+
+        def _static_kij_kernel(q_wedge_obj, eff_nb: int, chosen_sum_layout,
+                               pole_slab_spec=None):
+            return _get_sigma_kij_kernel(
+                mesh_xy=mesh_xy, kgrid=kgrid, layout=layout,
+                face_shape=(_face_shape[0], int(eff_nb), _face_shape[2], _face_shape[3]),
+                face_band_extent=(nb_full if band_extent is None else band_extent),
+                k_unfold_plan=k_unfold_plan, q_wedge=q_wedge_obj, static=True,
+                sum_layout=chosen_sum_layout, pole_slab_spec=pole_slab_spec,
+            )
+
+        def _get_shared_g_static_node(chosen_sum_layout, q_wedge_obj, eff_nb: int,
+                                      nb_fin: int, *, left_is_nmu: bool = False):
+            """Cached multi-interaction static Sigma kernel delegating to ``_sigma_subtile_kernel``."""
+            key = (chosen_sum_layout, bool(left_is_nmu), q_wedge_obj.wedge_key(), int(eff_nb), int(nb_fin))
+            hit = static_shared_g_nodes.get(key)
+            if hit is not None:
+                return hit
+            from distrib_la import cuda_lhs_jit
+            kernel = _static_kij_kernel(q_wedge_obj, eff_nb, chosen_sum_layout)
+            shared_fn = (
+                kernel._static_shared_g_kernel_nmu
+                if (left_is_nmu and hasattr(kernel, "_static_shared_g_kernel_nmu"))
+                else kernel._static_shared_g_kernel
+            )
+            _static_jit = (partial(cuda_lhs_jit, mesh_xy)
+                           if chosen_sum_layout == "face" else jax.jit)
+
+            def _node_body(operands, weights_m, w_tuple, w_load, g_load_a):
+                diags_par = shared_fn(*operands, weights_m, w_tuple, w_load, g_load_a)
+                par_k = jnp.moveaxis(diags_par[..., :nb_fin], 2, 0)
+                return jnp.moveaxis(unfold_file_wedge_to_full_bz(_sym, par_k), 0, 2)
+
+            node = _static_jit(_node_body, out_shardings=NamedSharding(mesh_xy, P()))
+            hit = static_shared_g_nodes[key] = (node, int(sigma_pass_price(kernel)["scratch"]))
+            return hit
+
+        def _resident_2d_plan(interaction, eff_nb: int, sum_layout, wfns, _force_subtile_2d):
+            if sum_layout == "face":
+                return None
+            plan = _choose_static_subtile_plan(
+                interaction, eff_nb, sum_layout, _force_subtile_2d=_force_subtile_2d,
+                has_psi_mun=_wfns_has_psi_mun(wfns), resident=True,
+            )
+            return plan if (plan is not None and plan.is_2d_axis) else None
 
         def _choose_static_subtile_plan(interaction, eff_nb: int, sum_layout, *,
                                         _force_subtile_2d: tuple[int, int] | None = None,
@@ -753,15 +807,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             )
             node = static_subtile_nodes.get(key)
             if node is None:
-                eff_fshape = (_face_shape[0], int(eff_nb), _face_shape[2], _face_shape[3])
-                kernel = _get_sigma_kij_kernel(
-                    mesh_xy=mesh_xy, kgrid=kgrid, layout=layout,
-                    face_shape=eff_fshape,
-                    face_band_extent=(nb_full if band_extent is None else band_extent),
-                    k_unfold_plan=k_unfold_plan, q_wedge=q_wedge_obj, static=True,
-                    sum_layout=chosen_sum_layout,
-                    pole_slab_spec=pole_slab_spec,
-                )
+                kernel = _static_kij_kernel(
+                    q_wedge_obj, eff_nb, chosen_sum_layout, pole_slab_spec=pole_slab_spec)
                 k_exec = kernel.for_left_nmu(left_is_nmu) if hasattr(kernel, "for_left_nmu") else kernel
                 from distrib_la import cuda_lhs_jit
                 _sjit = (partial(cuda_lhs_jit, mesh_xy)
@@ -814,46 +861,26 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             falls back to exact 1-q streaming when no orbit cuts exist — full ``(Q, μ, μ)``
             is NEVER materialized on GPU.
             """
-            from .ppm_tau_kernel import sigma_pass_price
             from .sigma_dispatch import _shares_buffer
             from .subtile_stream import (
                 prepare_green_operands,
                 prepare_subtile_2d_gather_programs,
             )
-            from .wavefunction_bundle import parent_sigma_operands
 
             eff_nb = nb_full if nb_sum is None else int(nb_sum)
             w_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
             src = _as_static_subtile_source(interaction.values, mesh_xy)
-            _has_mun = (
-                getattr(wfns.green_parent, "psi_mun", None) is not None
-                if getattr(wfns, "green_parent", None) is not None
-                else getattr(wfns, "psi_mun", None) is not None
-            )
             plan_2d = (
                 plan_2d_override if plan_2d_override is not None else
                 None
                 if (getattr(src, "prefer_1q_stream", False) and _force_subtile_2d is None)
                 else _choose_static_subtile_plan(
                     interaction, eff_nb, sum_layout, _force_subtile_2d=_force_subtile_2d,
-                    has_psi_mun=_has_mun,
+                    has_psi_mun=_wfns_has_psi_mun(wfns),
                 )
             )
-            g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
-            _in_layout_slice = getattr(wfns, "layout", "face")
-            sliced = None
-            if eff_nb < nb_full:
-                if g_mun is g_nmu:
-                    g_sl = _slice_green_faces_program(
-                        mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice, single_face=True,
-                    )(g_nmu)
-                    sliced = (g_sl,)
-                    g_mun = g_nmu = g_sl
-                else:
-                    sliced = _slice_green_faces_program(
-                        mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice
-                    )(g_mun, g_nmu)
-                    g_mun, g_nmu = sliced
+            g_mun, g_nmu, proj_nmu, proj_mun, sliced = _slice_green_faces_if_needed(
+                wfns, eff_nb, nb_full, mesh_xy)
 
             n_entries = len(entries)
             totals: list[jax.Array | None] = [None] * n_entries
@@ -1020,13 +1047,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                             lay_choice, q_wedge_1q, eff_nb, None, has_col_spec=False,
                             left_is_nmu=bool(lay_choice == "face" and is_psi_nmu_sharding(prepared_ops[0])),
                         )
-                        eff_fshape = (_face_shape[0], int(eff_nb), _face_shape[2], _face_shape[3])
-                        kern = _get_sigma_kij_kernel(
-                            mesh_xy=mesh_xy, kgrid=kgrid, layout=layout,
-                            face_shape=eff_fshape,
-                            face_band_extent=(nb_full if band_extent is None else band_extent),
-                            k_unfold_plan=k_unfold_plan, q_wedge=q_wedge_1q, static=True,
-                            sum_layout=lay_choice)
+                        kern = _static_kij_kernel(q_wedge_1q, eff_nb, lay_choice)
                         w_abs = jax.ShapeDtypeStruct(
                             (1, _face_shape[2], _face_shape[2]), jnp.complex128, sharding=w_sh)
                         w_dev0 = entries[0][0]
@@ -1102,12 +1123,9 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                           sum_layout=None, nb_sum=None, _force_subtile_2d=None,
                           receipt_label: str | None = None):
             """One admitted static node, sharing the dynamic sum-band layout chooser."""
-            from .wavefunction_bundle import parent_sigma_operands
-            from .ppm_tau_kernel import sigma_pass_price
             from .subtile_stream import prepare_green_operands
             nb_fin = None if finalize_nb is None else int(finalize_nb)
             eff_nb = nb_full if nb_sum is None else int(nb_sum)
-            eff_face_shape = (_face_shape[0], eff_nb, _face_shape[2], _face_shape[3])
             pref_dev = device_put_process_local_cached(np.float64(prefactor), _rep_sh)
             if nb_fin is None:
                 diag_dev = device_put_process_local_cached(np.empty((0, 0), np.complex128), _rep_sh)
@@ -1136,12 +1154,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 left_is_nmu = bool(chosen_sum_layout == "face" and is_psi_nmu_sharding(prepared[0]))
                 key = (chosen_sum_layout, left_is_nmu, interaction.wedge_key(), nb_fin, eff_nb)
                 if key not in static_nodes:
-                    kernel = _get_sigma_kij_kernel(
-                        mesh_xy=mesh_xy, kgrid=kgrid, layout=layout,
-                        face_shape=eff_face_shape,
-                        face_band_extent=(nb_full if band_extent is None else band_extent),
-                        k_unfold_plan=k_unfold_plan, q_wedge=interaction, static=True,
-                        sum_layout=chosen_sum_layout)
+                    kernel = _static_kij_kernel(interaction, eff_nb, chosen_sum_layout)
                     k_exec = kernel.for_left_nmu(left_is_nmu) if hasattr(kernel, "for_left_nmu") else kernel
                     from distrib_la import cuda_lhs_jit
                     _static_jit = (partial(cuda_lhs_jit, mesh_xy)
@@ -1178,12 +1191,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     static_nodes[key] = (node, int(sigma_pass_price(kernel)["scratch"]))
                 node, native = static_nodes[key]
                 args = (prepared, weights, interaction, g_load, pref_dev, diag_dev)
-                ckey = (node, jax.tree.structure(args),
-                        tuple((tuple(x.shape), str(x.dtype), getattr(x, "format", x.sharding))
-                              for x in jax.tree.leaves(args)))
-                compiled = static_compiled.get(ckey)
-                if compiled is None:
-                    compiled = static_compiled[ckey] = node.lower(*args).compile()
+                compiled = _compile_cached(node, args)
                 return compiled, [compiled], native
 
             cache_hit = (
@@ -1197,46 +1205,25 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 prepared = green_cache["prepared"]
                 return compiled(prepared, weights, interaction, g_load, pref_dev, diag_dev)
 
-            if sum_layout != "face":
-                _has_mun_r = (
-                    getattr(wfns.green_parent, "psi_mun", None) is not None
-                    if getattr(wfns, "green_parent", None) is not None
-                    else getattr(wfns, "psi_mun", None) is not None
-                )
-                _plan_res_2d = _choose_static_subtile_plan(
-                    interaction, eff_nb, sum_layout, _force_subtile_2d=_force_subtile_2d,
-                    has_psi_mun=_has_mun_r, resident=True,
-                )
-                if _plan_res_2d is not None and _plan_res_2d.is_2d_axis:
-                    _lbl = receipt_label if receipt_label is not None else "COHSEX"
-                    return _parent_sigma_host_batch(
-                        wfns,
-                        [(weights, float(prefactor), nb_fin, diag_dev)],
-                        interaction,
-                        g_load,
-                        sum_layout=sum_layout,
-                        nb_sum=eff_nb,
-                        _force_subtile_2d=_force_subtile_2d,
-                        receipt_label=_lbl,
-                        plan_2d_override=_plan_res_2d,
-                        resident_source=True,
-                    )[0]
+            _plan_res_2d = _resident_2d_plan(
+                interaction, eff_nb, sum_layout, wfns, _force_subtile_2d)
+            if _plan_res_2d is not None:
+                _lbl = receipt_label if receipt_label is not None else "COHSEX"
+                return _parent_sigma_host_batch(
+                    wfns,
+                    [(weights, float(prefactor), nb_fin, diag_dev)],
+                    interaction,
+                    g_load,
+                    sum_layout=sum_layout,
+                    nb_sum=eff_nb,
+                    _force_subtile_2d=_force_subtile_2d,
+                    receipt_label=_lbl,
+                    plan_2d_override=_plan_res_2d,
+                    resident_source=True,
+                )[0]
 
-            g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
-            _in_layout_slice = getattr(wfns, "layout", "face")
-            sliced = None
-            if eff_nb < nb_full:
-                if g_mun is g_nmu:
-                    g_sl = _slice_green_faces_program(
-                        mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice, single_face=True,
-                    )(g_nmu)
-                    sliced = (g_sl,)
-                    g_mun = g_nmu = g_sl
-                else:
-                    sliced = _slice_green_faces_program(
-                        mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice
-                    )(g_mun, g_nmu)
-                    g_mun, g_nmu = sliced
+            g_mun, g_nmu, proj_nmu, proj_mun, sliced = _slice_green_faces_if_needed(
+                wfns, eff_nb, nb_full, mesh_xy)
             try:
                 faces = (g_mun, g_nmu, *_windowed_eager(proj_nmu, proj_mun))
                 chosen_layout, prepared, compiled = prepare_green_operands(
@@ -1357,9 +1344,132 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 receipt_label=receipt_label,
             )
 
+        def warmed_stored_tail(wfns, stores, wedge, weights_list, pairs, *,
+                               nb_out: int, sum_layout=None, _force_subtile_2d=None):
+            """Evaluate ``(p, m)`` bare-exchange diagonals for ``band_tail_electrons._stored_part``.
+
+            * All-resident non-2D-subtiled ``stores``: ONE compiled pass sharing ``prepare_green_operands``
+              (1x), ``build_G_parents`` (4x instead of 10x), and host sync (1x).
+            * Host/disk-staged, mixed-tier, or 2D-subtiled ``stores``: sweeps each store ONCE across all
+              its ``m`` weights (4 sweeps instead of 10), releases each store immediately, and syncs
+              diagonals ONCE.
+            """
+            from .subtile_stream import is_psi_nmu_sharding, prepare_green_operands
+
+            try:
+                if not pairs:
+                    return []
+                n_w, nb_fin = len(stores), int(nb_out)
+                g_load = sigma_kconv_tables(mesh_xy, k_unfold_plan)
+                raw_weights = [_occupied_weights_host(wfns, g) for g in weights_list]
+                eff_nb = max(_active_band_ceiling(w_arr, nb_full, mesh_xy) for w_arr in raw_weights)
+                trim_weights = [
+                    np.ascontiguousarray(w_arr[:, :eff_nb]) if eff_nb < nb_full else w_arr
+                    for w_arr in raw_weights
+                ]
+                all_device = all(getattr(st, "tier", None) == "device" for st in stores)
+                is_upper_tri = (
+                    len(weights_list) == n_w
+                    and tuple(pairs) == tuple((p, m) for p in range(n_w) for m in range(p + 1))
+                )
+                if all_device and is_upper_tri:
+                    ops_dev = [interaction_operator(wedge.with_values(st.raw)) for st in stores]
+                    op0, _ = _with_tables(ops_dev[0])
+                    for op_p in ops_dev[1:]:
+                        if op_p.trs_rule != "conj":
+                            raise ValueError(
+                                f"static Sigma reads a Hermitian interaction by the conj rule; "
+                                f"got trs_rule={op_p.trs_rule!r}")
+                    if _resident_2d_plan(op0, eff_nb, sum_layout, wfns, _force_subtile_2d) is None:
+                        w_stack_d = device_put_process_local(
+                            np.ascontiguousarray(np.stack(trim_weights, axis=0)),
+                            NamedSharding(mesh_xy, P(None, None, None)),
+                        )
+                        w_tuple = tuple(op_p.values for op_p in ops_dev)
+                        g_mun, g_nmu, proj_nmu, proj_mun, sliced = _slice_green_faces_if_needed(
+                            wfns, eff_nb, nb_full, mesh_xy)
+
+                        def _build_shared(chosen_lay, prepared):
+                            left_nmu = bool(chosen_lay == "face" and is_psi_nmu_sharding(prepared[0]))
+                            node, native = _get_shared_g_static_node(
+                                chosen_lay, op0, eff_nb, nb_fin, left_is_nmu=left_nmu)
+                            compiled = _compile_cached(
+                                node, (prepared, w_stack_d, w_tuple, op0.load, g_load))
+                            return compiled, [compiled], native
+
+                        try:
+                            faces = (g_mun, g_nmu, *_windowed_eager(proj_nmu, proj_mun))
+                            _, prepared, compiled = prepare_green_operands(
+                                faces, mesh_xy, _build_shared, label="Sigma",
+                                _force_layout=sum_layout,
+                            )
+                            diags_mp_dev = compiled(prepared, w_stack_d, w_tuple, op0.load, g_load)
+                            diags_mp = np.asarray(jax.device_get(diags_mp_dev), dtype=np.float64)
+                            return [diags_mp[m, p] for p, m in pairs]
+                        finally:
+                            if sliced is not None:
+                                for arr in sliced:
+                                    if isinstance(arr, jax.Array) and not arr.is_deleted():
+                                        arr.delete()
+                            if isinstance(w_stack_d, jax.Array) and not w_stack_d.is_deleted():
+                                w_stack_d.delete()
+
+                # Host/disk-staged, mixed-tier, or 2D-subtiled fallback: sweep each store ONCE
+                # across all its m weights (4 sweeps instead of 10), release immediately, 1x sync.
+                w_devs = [device_put_process_local(w_arr, _rep_sh) for w_arr in trim_weights]
+                zero_diag = device_put_process_local_cached(
+                    np.zeros((_nk_full, nb_fin), np.complex128),
+                    NamedSharding(mesh_xy, P(None, None)),
+                )
+                diag_devs: list[jax.Array | None] = [None] * len(pairs)
+                green_cache: dict = {}
+
+                def _eval_store(items, raw_inter):
+                    inter, _ = _with_tables(interaction_operator(raw_inter))
+                    is_host = _is_host_interaction(inter)
+                    plan_res = None if is_host else _resident_2d_plan(
+                        inter, eff_nb, sum_layout, wfns, _force_subtile_2d)
+                    if is_host or plan_res is not None:
+                        entries = [(w_devs[m_idx], 1.0, nb_fin, zero_diag) for _, m_idx in items]
+                        sx_list = _parent_sigma_host_batch(
+                            wfns, entries, inter, g_load,
+                            sum_layout=sum_layout, nb_sum=eff_nb,
+                            _force_subtile_2d=_force_subtile_2d, receipt_label="",
+                            plan_2d_override=plan_res, resident_source=(plan_res is not None),
+                        )
+                    else:
+                        sx_list = [
+                            _parent_sigma(
+                                wfns, w_devs[m_idx], inter, 1.0, g_load,
+                                finalize_nb=nb_fin, head_diag=None,
+                                green_cache=green_cache, sum_layout=sum_layout,
+                                nb_sum=eff_nb, _force_subtile_2d=_force_subtile_2d,
+                                receipt_label="",
+                            )
+                            for _, m_idx in items
+                        ]
+                    for (out_i, _), sx in zip(items, sx_list):
+                        diag_devs[out_i] = _static_real_diag_device(sx, mesh_xy)
+                        if isinstance(sx, jax.Array) and not sx.is_deleted():
+                            sx.delete()
+
+                try:
+                    _sweep_stored_tail_stores(stores, wedge, pairs, mesh_xy, _eval_store)
+                    host_all = np.asarray(jax.device_get(jnp.stack(diag_devs, axis=0)), dtype=np.float64)
+                    return [host_all[i] for i in range(len(pairs))]
+                finally:
+                    green_cache.clear()
+                    for arr in (*w_devs, *diag_devs):
+                        if isinstance(arr, jax.Array) and not arr.is_deleted():
+                            arr.delete()
+            finally:
+                for st in stores:
+                    st.release()
+
         warmed_sx._supports_fused_finalize = True
         warmed_coh._supports_fused_finalize = True
         warmed_sx._host_batch = warmed_static_host_batch
+        warmed_sx._stored_tail = warmed_stored_tail
         return warmed_sx, warmed_coh
 
     # Full-k faces (no parent plan): the face Green and the static convolution.
@@ -1386,9 +1496,6 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         layout=layout, gemm=g_plan)
         return _project_bands(wfns, _convolve(G_occ, W_q, 1.0))
 
-    from common.collectives import device_put_process_local_cached
-    _rep_sh = NamedSharding(mesh_xy, P())
-
     @_fullk_jit
     def sigma_coh(wfns, W_q, V_q, band_lo, band_hi):
         nb_e = int(wfns.enk.shape[1])
@@ -1405,7 +1512,6 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
     # serves COH.
     def _fullk_1q_eval(op, run_fn):
         """1-q streaming fallback for full-k face callers passed a host-staged interaction."""
-        from common.collectives import device_put_process_local_cached
         w_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
         src = _as_static_subtile_source(op.values, mesh_xy)
         n_w_tot = int(op.n_wedge)
@@ -1445,7 +1551,6 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         w_1q.delete()
                     del w_1q, w_load_iq, row_1q, lsrc_1q
         if total is None:
-            from common.collectives import device_put_process_local
             nb_out = int(nb_full if band_extent is None else band_extent)
             total = device_put_process_local(
                 np.zeros((nk, nb_out, nb_out), dtype=np.complex128),
@@ -1754,13 +1859,73 @@ def _prepare_diag_head(diag, *, nk_tot: int, mesh_xy: Mesh):
     return device_put_process_local(arr, NamedSharding(mesh_xy, P(None, None)))
 
 
+def _wfns_has_psi_mun(wfns) -> bool:
+    """True when ``wfns`` carries an explicit ``psi_mun`` face (2x layout)."""
+    parent = getattr(wfns, "green_parent", None)
+    return getattr(parent if parent is not None else wfns, "psi_mun", None) is not None
+
+
+def _slice_green_faces_if_needed(wfns, eff_nb: int, nb_full: int, mesh_xy: Mesh):
+    """Return ``(g_mun, g_nmu, proj_nmu, proj_mun, sliced)`` with Green faces trimmed to ``eff_nb``."""
+    from .wavefunction_bundle import parent_sigma_operands
+    g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
+    if eff_nb >= nb_full:
+        return g_mun, g_nmu, proj_nmu, proj_mun, None
+    in_layout = getattr(wfns, "layout", "face")
+    if g_mun is g_nmu:
+        g_sl = _slice_green_faces_program(
+            mesh_xy, nb_full, eff_nb, input_layout=in_layout, single_face=True,
+        )(g_nmu)
+        return g_sl, g_sl, proj_nmu, proj_mun, (g_sl,)
+    sliced = _slice_green_faces_program(
+        mesh_xy, nb_full, eff_nb, input_layout=in_layout,
+    )(g_mun, g_nmu)
+    return sliced[0], sliced[1], proj_nmu, proj_mun, sliced
+
+
+def _static_real_diag_device(sx, mesh_xy: Mesh):
+    """Extract the replicated real ``(nk, nb)`` diagonal on device (1x host sync downstream)."""
+    from .qsgw_utils import _extract_diag_sharded_kernel, _is_band_sharded_static
+    if _is_band_sharded_static(sx):
+        arr4 = jax.lax.with_sharding_constraint(
+            jnp.expand_dims(sx, axis=0),
+            NamedSharding(mesh_xy, P(None, None, "x", "y")),
+        )
+        return _extract_diag_sharded_kernel(mesh_xy)(arr4)[0].real
+    return jnp.diagonal(sx, axis1=1, axis2=2).real
+
+
+def _sweep_stored_tail_stores(stores, wedge, pairs, mesh_xy: Mesh, eval_store):
+    """Group ``pairs`` by store, call ``eval_store(items, interaction)`` once per store, and release all."""
+    from .v_source import VSource
+    by_p: dict[int, list[tuple[int, int]]] = {}
+    for out_i, (p_idx, m_idx) in enumerate(pairs):
+        by_p.setdefault(int(p_idx), []).append((out_i, int(m_idx)))
+    try:
+        for p_idx, st in enumerate(stores):
+            items = by_p.get(p_idx)
+            if not items:
+                st.release()
+                continue
+            raw = inter = None
+            try:
+                raw = st.raw if st.tier == "device" else VSource.of(st, mesh_xy=mesh_xy)
+                inter = wedge.with_values(raw)
+                eval_store(items, inter)
+            finally:
+                inter = None
+                raw = None
+                st.release()
+    finally:
+        for st in stores:
+            st.release()
+
+
 def _add_diag_head(sig, diag, *, nk_tot: int, mesh_xy: Mesh):
     """Broadcast + add a 1-D ``(nb,)`` or 2-D ``(nk, nb)`` diagonal head onto ``sig``."""
+    from .qsgw_utils import _is_band_sharded_static
     diag_j = _prepare_diag_head(diag, nk_tot=nk_tot, mesh_xy=mesh_xy)
-    spec = getattr(getattr(sig, "sharding", None), "spec", None)
-    sharded = (spec is not None and len(tuple(spec)) >= 3
-               and (tuple(spec)[1] is not None or tuple(spec)[2] is not None))
-    return _add_diag_head_kernel(mesh_xy, sharded)(sig, diag_j)
+    return _add_diag_head_kernel(mesh_xy, _is_band_sharded_static(sig))(sig, diag_j)
 
 
 def _add_static_head(sig_sx, sig_coh, *, static_head_terms, meta, mesh_xy,
@@ -2025,3 +2190,63 @@ def compute_sigma_x(
     if return_transverse:
         return sig_x, sig_x_b
     return sig_x
+
+
+_CANONICAL_COMPUTE_SIGMA_X = compute_sigma_x
+
+
+def compute_sigma_x_stored_tail(
+    wfns,
+    stores,
+    wedge,
+    weights_list,
+    pairs,
+    meta,
+    mesh_xy: Mesh,
+    *,
+    nb_out: int | None = None,
+    _force_subtile_2d: tuple[int, int] | None = None,
+) -> list[np.ndarray]:
+    """Batched bare-exchange diagonal evaluation for :func:`gw.band_tail_electrons._stored_part`.
+
+    Shares ``prepare_green_operands`` (1x), builds each unique ``G_m`` once across ``p >= m``
+    (4x instead of 10x on resident stores), sweeps host/disk stores once across all their ``m``
+    weights (4x instead of 10x), releases every store in ``try/finally``, and syncs diagonals
+    to host once.
+    """
+    from ffi.fft import wait_prewarm_ready
+    from .qsgw_utils import static_sigma_diag_to_host
+
+    wait_prewarm_ready()
+    nb_sig = int(wfns.slices.nb_sigma)
+    nb_target = nb_sig if nb_out is None else int(nb_out)
+    fkw = _face_kwargs(wfns)
+    if nb_target > nb_sig:
+        nb_face = int(fkw["face_shape"][1])
+        if nb_target > nb_face:
+            raise ValueError(
+                f"compute_sigma_x_stored_tail: nb_out={nb_target} outside loaded band extent [1, {nb_face}]."
+            )
+        fkw["nb_window"] = nb_target
+    sigma_sx_k, _ = _make_cohsex_kernels(
+        mesh_xy, meta.kgrid, int(meta.nk_tot), **fkw)
+    stored_tail_fn = getattr(sigma_sx_k, "_stored_tail", None)
+    if stored_tail_fn is not None:
+        return stored_tail_fn(
+            wfns, stores, wedge, weights_list, pairs,
+            nb_out=nb_target, _force_subtile_2d=_force_subtile_2d,
+        )
+    # Full-k non-parent fallback (e.g. small synthetic fixtures without green_parent).
+    out_diags: list[np.ndarray | None] = [None] * len(pairs)
+
+    def _eval_fullk(items, inter):
+        for out_i, m_idx in items:
+            sx = compute_sigma_x(
+                wfns, inter, meta, mesh_xy, Gij=weights_list[m_idx],
+                nb_out=nb_target if nb_target > nb_sig else None,
+                receipt_label="", _force_subtile_2d=_force_subtile_2d,
+            )
+            out_diags[out_i] = np.real(static_sigma_diag_to_host(sx, mesh_xy))[:, :nb_target]
+
+    _sweep_stored_tail_stores(stores, wedge, pairs, mesh_xy, _eval_fullk)
+    return [d for d in out_diags if d is not None]

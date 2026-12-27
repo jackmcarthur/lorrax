@@ -100,13 +100,13 @@ def _moment_band_ranges(f, u):
 def _charge_moment_q_tables(kgrid, selected_q, *, ordered: bool, mesh_xy):
     """Runtime ``int32`` q-selection tables for ``_charge_moment_kernel`` (fixed shape per ``nq``)."""
     from common.collectives import device_put_process_local_cached
+    from common.gvec_fft_box import negate_box_cells
 
     grid = tuple(int(v) for v in kgrid)
     nk = int(np.prod(grid))
     sel = np.asarray(tuple(int(q) for q in selected_q), dtype=np.int32)
     nq = int(sel.shape[0])
-    coords = np.unravel_index(sel, grid)
-    neg = np.ravel_multi_index(tuple((-c) % n for c, n in zip(coords, grid)), grid).astype(np.int32)
+    neg = np.asarray(negate_box_cells(sel, grid), dtype=np.int32)
     gather_q = neg if ordered else sel
     reverse_q = sel if ordered else neg
 
@@ -132,9 +132,10 @@ def _charge_moment_q_tables(kgrid, selected_q, *, ordered: bool, mesh_xy):
 def _build_charge_moment_kernel(
     mesh_xy, kgrid, face_shape, *, k_unfold_plan, layout, selected_q, ordered,
     band_ranges, stream_pass, sum_layout, plan, left_is_nmu: bool = False,
-    even_terms=EVEN_MOMENT_TERMS,
+    even_terms=EVEN_MOMENT_TERMS, n_left_sets: int = 1,
 ):
     """Build the 8-unique-G raw-parent charge moment jitted program."""
+    import runtime.tiles as _tiles
     from common.fft_helpers import make_flat_k_fftn
     from common.wfn_layout import psi_specs
     from distrib_la import cuda_lhs_jit, gemm_plan
@@ -150,32 +151,65 @@ def _build_charge_moment_kernel(
     nk = int(np.prod(grid))
     nk_shape, nb_full, n_rmu, ns = (int(v) for v in face_shape)
     ordered = bool(ordered)
+    n_left_sets = int(n_left_sets)
+    if n_left_sets < 1:
+        raise ValueError(f"n_left_sets must be >= 1; got {n_left_sets}")
+    if n_left_sets > 1 and ordered:
+        raise ValueError("multi-set charge moment kernel supports unordered even moments only")
     n_even = len(even_terms)
-    n_out = n_even + (2 if ordered else 0)
-    px = int(mesh_xy.shape["x"])
+    n_out = n_left_sets * n_even + (2 if ordered else 0)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     R = int(plan.rows)
     nq = int(selected_q) if isinstance(selected_q, (int, np.integer)) else len(tuple(selected_q))
 
-    by_b = [[] for _ in range(4)]
+    base_by_b = [[] for _ in range(4)]
     for o, terms in enumerate(even_terms):
         for c, a, b in terms:
-            by_b[int(b)].append((int(a), int(o), float(c), False))
+            base_by_b[int(b)].append((int(a), int(o), float(c), False))
     if ordered:
         for o, terms in enumerate(ODD_MOMENT_TERMS):
             for c, a, b in terms:
-                by_b[int(b)].append((int(a), n_even + int(o), float(c), True))
-    max_pairs = max(len(entries) for entries in by_b)
-    pair_count_np = np.asarray([len(entries) for entries in by_b], dtype=np.int32)
-    pair_a_np = np.zeros((4, max_pairs), dtype=np.int32)
-    pair_o_np = np.zeros((4, max_pairs), dtype=np.int32)
-    pair_c_np = np.zeros((4, max_pairs), dtype=np.float64)
-    pair_odd_np = np.zeros((4, max_pairs), dtype=bool)
-    for b, entries in enumerate(by_b):
-        for j, (a, o, c, is_odd) in enumerate(entries):
-            pair_a_np[b, j] = a
-            pair_o_np[b, j] = o
-            pair_c_np[b, j] = c
-            pair_odd_np[b, j] = is_odd
+                base_by_b[int(b)].append((int(a), n_even + int(o), float(c), True))
+
+    # Cache only left-side Gf_a powers reused across multiple b values (at most a=0,1,2;
+    # a=3 only ever appears at b=0) when the cached stack fits within TILE_BYTES.
+    a_uses = [sum(1 for b in range(4) for a, *_ in base_by_b[b] if a == k) for k in range(4)]
+    cached_a = tuple(k for k in range(4) if a_uses[k] > 1)
+    g_per_rank_bytes = 16 * nk_shape * R * (n_rmu // py) * ns * ns
+    n_cached_g = len(cached_a) * n_left_sets
+    cache_gf = (n_cached_g > 0) and (n_cached_g * g_per_rank_bytes <= int(_tiles.TILE_BYTES))
+    cache_slot_of = {a: idx for idx, a in enumerate(cached_a)}
+    cached_wf_indices_np = np.asarray(
+        [s * 4 + a for s in range(n_left_sets) for a in cached_a], dtype=np.int32)
+
+    def _pack_tables(groups):
+        max_p = max((len(entries) for entries in groups), default=0)
+        cnt = np.asarray([len(entries) for entries in groups], dtype=np.int32)
+        pa = np.zeros((4, max(1, max_p)), dtype=np.int32)
+        po = np.zeros((4, max(1, max_p)), dtype=np.int32)
+        pc = np.zeros((4, max(1, max_p)), dtype=np.float64)
+        podd = np.zeros((4, max(1, max_p)), dtype=bool)
+        for b, entries in enumerate(groups):
+            for j, (a, o, c, is_odd) in enumerate(entries):
+                pa[b, j] = a
+                po[b, j] = o
+                pc[b, j] = c
+                podd[b, j] = is_odd
+        return cnt, pa, po, pc, podd, max_p
+
+    cached_by_b = [[] for _ in range(4)]
+    uncached_by_b = [[] for _ in range(4)]
+    for b in range(4):
+        for s in range(n_left_sets):
+            for a, o, c, is_odd in base_by_b[b]:
+                out_o = s * n_even + o if not is_odd else o
+                if cache_gf and a in cache_slot_of:
+                    cached_by_b[b].append((s * len(cached_a) + cache_slot_of[a], out_o, c, is_odd))
+                else:
+                    uncached_by_b[b].append((s * 4 + a, out_o, c, is_odd))
+    c_cnt_np, c_a_np, c_o_np, c_c_np, c_odd_np, _ = _pack_tables(cached_by_b)
+    u_cnt_np, u_a_np, u_o_np, u_c_np, u_odd_np, u_max = _pack_tables(uncached_by_b)
+    has_uncached = (u_max > 0)
 
     kconv, arrays = _charge_window_kconv(
         mesh_xy, grid, k_unfold_plan, R, n_out=1, complete=False)
@@ -195,6 +229,8 @@ def _build_charge_moment_kernel(
     PSI_NMU_SPEC, PSI_MUN_SPEC = psi_specs(layout)
     LEFT_SPEC = PSI_NMU_SPEC if left_is_nmu else PSI_MUN_SPEC
     selected_shard = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    g_shard = NamedSharding(mesh_xy, P(None, "x", None, "y", None))
+    g_cache_shard = NamedSharding(mesh_xy, P(None, None, "x", None, "y", None))
     rep3 = NamedSharding(mesh_xy, P(None, None, None))
     rep0 = NamedSharding(mesh_xy, P())
     tail_shard = tuple(NamedSharding(mesh_xy, a.sharding.spec) for a in arrays)
@@ -268,86 +304,91 @@ def _build_charge_moment_kernel(
                                 if sum_layout == "face" and band_ranges is not None else None),
                     right=right, left_is_nmu=pass_left_nmu)
 
-            p_cnt, p_a, p_o, p_c, p_odd = jax.lax.optimization_barrier((
-                jnp.asarray(pair_count_np),
-                jnp.asarray(pair_a_np),
-                jnp.asarray(pair_o_np),
-                jnp.asarray(pair_c_np),
-                jnp.asarray(pair_odd_np),
-            ))
-            c128_one = jnp.ones((1,), dtype=jnp.complex128)
+            gf_cached = None
+            if cache_gf:
+                wf_cache_in = jax.lax.optimization_barrier(
+                    jnp.take(wf_stack, jnp.asarray(cached_wf_indices_np), axis=0))
 
-            if use_q_store:
-                acc_init = jax.lax.with_sharding_constraint(
-                    jnp.zeros((n_out, nq, px * R, n_rmu), dtype=jnp.complex128),
-                    selected_shard)
+                def _build_gf_one(_, w_f):
+                    return None, build_parent(w_f, False).G
 
-                b_idx_tbl = jax.lax.optimization_barrier(jnp.arange(4, dtype=jnp.int32))
+                _, gf_cached = jax.lax.scan(_build_gf_one, None, wf_cache_in, unroll=1)
+                gf_cached = jax.lax.with_sharding_constraint(gf_cached, g_cache_shard)
 
-                def step_b(acc_q, b_in):
-                    acc_q, (b_idx, wu_b) = jax.lax.optimization_barrier((acc_q, b_in))
-                    Gu_b = build_parent(wu_b, True).G
-                    n_p = p_cnt[b_idx]
-
-                    def step_j(j, acc):
-                        a_idx, o_idx, c_val, is_odd = jax.lax.optimization_barrier((
-                            p_a[b_idx, j], p_o[b_idx, j], p_c[b_idx, j], p_odd[b_idx, j]))
-                        w_f = jax.lax.optimization_barrier(
-                            jax.lax.dynamic_index_in_dim(wf_stack, a_idx, axis=0, keepdims=False))
-                        Gf_a = build_parent(w_f, False).G
-                        sel = kconv(None, Gf_a, Gu_b, c128_one, load=load,
-                                    rows=unique_q_d, **live)[0]
-                        v_q = jnp.take(sel, sel_q_idx_d, axis=0)
-                        v_neg_q = jnp.take(sel, neg_q_idx_d, axis=0)
-                        even_term = v_q + jnp.conj(v_neg_q)
-                        if ordered:
-                            odd_term = jnp.conj(v_neg_q) - v_q
-                            term = jnp.where(is_odd, odd_term, even_term)
-                        else:
-                            term = even_term
-                        delta = term * (c_val * pref).astype(jnp.complex128)
-                        return _add_slice(acc, o_idx, delta)
-
-                    acc_q = jax.lax.fori_loop(jnp.int32(0), n_p, step_j, acc_q)
-                    return acc_q, None
-
-                out, _ = jax.lax.scan(
-                    step_b, acc_init, (b_idx_tbl, wu_stack), unroll=1)
-                return jax.lax.with_sharding_constraint(out, selected_shard)
-
-            acc_init = jax.lax.with_sharding_constraint(
-                jnp.zeros((n_out, nk, px * R, n_rmu), dtype=jnp.complex128),
-                selected_shard)
-
+            if cache_gf:
+                c_cnt, c_a, c_o, c_c, c_odd = jax.lax.optimization_barrier((
+                    jnp.asarray(c_cnt_np), jnp.asarray(c_a_np), jnp.asarray(c_o_np),
+                    jnp.asarray(c_c_np), jnp.asarray(c_odd_np),
+                ))
+            if has_uncached:
+                u_cnt, u_a, u_o, u_c, u_odd = jax.lax.optimization_barrier((
+                    jnp.asarray(u_cnt_np), jnp.asarray(u_a_np), jnp.asarray(u_o_np),
+                    jnp.asarray(u_c_np), jnp.asarray(u_odd_np),
+                ))
             b_idx_tbl = jax.lax.optimization_barrier(jnp.arange(4, dtype=jnp.int32))
 
-            def step_b(acc_r, b_in):
-                acc_r, (b_idx, wu_b) = jax.lax.optimization_barrier((acc_r, b_in))
-                Gu_b = build_parent(wu_b, True).G
-                n_p = p_cnt[b_idx]
+            def _run_b_scan(n_axis: int, accum_fn):
+                acc_init = jax.lax.with_sharding_constraint(
+                    jnp.zeros((n_out, n_axis, px * R, n_rmu), dtype=jnp.complex128),
+                    selected_shard)
 
-                def step_j(j, acc):
-                    a_idx, o_idx, c_val = jax.lax.optimization_barrier((
-                        p_a[b_idx, j], p_o[b_idx, j], p_c[b_idx, j]))
-                    w_f = jax.lax.optimization_barrier(
-                        jax.lax.dynamic_index_in_dim(wf_stack, a_idx, axis=0, keepdims=False))
-                    Gf_a = build_parent(w_f, False).G
-                    alpha = jnp.reshape((c_val * pref).astype(jnp.complex128), (1,))
-                    contrib = kconv(None, Gf_a, Gu_b, alpha, load=load, **live)[0]
-                    return _add_slice(acc, o_idx, contrib)
+                def step_b(acc_b, b_in):
+                    acc_b, (b_idx, wu_b) = jax.lax.optimization_barrier((acc_b, b_in))
+                    Gu_b = build_parent(wu_b, True).G
+                    if cache_gf:
+                        def step_c(j, acc):
+                            slot, o_idx, c_val, is_odd = jax.lax.optimization_barrier((
+                                c_a[b_idx, j], c_o[b_idx, j], c_c[b_idx, j], c_odd[b_idx, j]))
+                            Gf_a = jax.lax.with_sharding_constraint(
+                                jax.lax.dynamic_index_in_dim(gf_cached, slot, axis=0, keepdims=False),
+                                g_shard)
+                            return accum_fn(acc, Gf_a, Gu_b, o_idx, c_val, is_odd)
 
-                acc_r = jax.lax.fori_loop(jnp.int32(0), n_p, step_j, acc_r)
-                return acc_r, None
+                        acc_b = jax.lax.fori_loop(jnp.int32(0), c_cnt[b_idx], step_c, acc_b)
+                    if has_uncached:
+                        def step_u(j, acc):
+                            a_idx, o_idx, c_val, is_odd = jax.lax.optimization_barrier((
+                                u_a[b_idx, j], u_o[b_idx, j], u_c[b_idx, j], u_odd[b_idx, j]))
+                            w_f = jax.lax.optimization_barrier(
+                                jax.lax.dynamic_index_in_dim(wf_stack, a_idx, axis=0, keepdims=False))
+                            Gf_a = build_parent(w_f, False).G
+                            return accum_fn(acc, Gf_a, Gu_b, o_idx, c_val, is_odd)
 
-            acc_r, _ = jax.lax.scan(
-                step_b, acc_init, (b_idx_tbl, wu_stack), unroll=1)
-            even_r = (2.0 * jnp.real(acc_r[:n_even])).astype(jnp.complex128)
-            combined_r = jnp.concatenate((even_r, acc_r[n_even:]), axis=0) if ordered else even_r
+                        acc_b = jax.lax.fori_loop(jnp.int32(0), u_cnt[b_idx], step_u, acc_b)
+                    return acc_b, None
+
+                out, _ = jax.lax.scan(step_b, acc_init, (b_idx_tbl, wu_stack), unroll=1)
+                return out
+
+            if use_q_store:
+                c128_one = jnp.ones((1,), dtype=jnp.complex128)
+
+                def _accum_q(acc, Gf_a, Gu_b, o_idx, c_val, is_odd):
+                    sel = kconv(None, Gf_a, Gu_b, c128_one, load=load,
+                                rows=unique_q_d, **live)[0]
+                    v_q = jnp.take(sel, sel_q_idx_d, axis=0)
+                    v_neg_q = jnp.take(sel, neg_q_idx_d, axis=0)
+                    even_term = v_q + jnp.conj(v_neg_q)
+                    term = jnp.where(is_odd, jnp.conj(v_neg_q) - v_q, even_term) if ordered else even_term
+                    delta = term * (c_val * pref).astype(jnp.complex128)
+                    return _add_slice(acc, o_idx, delta)
+
+                return jax.lax.with_sharding_constraint(_run_b_scan(nq, _accum_q), selected_shard)
+
+            def _accum_r(acc, Gf_a, Gu_b, o_idx, c_val, _is_odd):
+                alpha = jnp.reshape((c_val * pref).astype(jnp.complex128), (1,))
+                contrib = kconv(None, Gf_a, Gu_b, alpha, load=load, **live)[0]
+                return _add_slice(acc, o_idx, contrib)
+
+            acc_r = _run_b_scan(nk, _accum_r)
+            n_even_tot = n_left_sets * n_even
+            even_r = (2.0 * jnp.real(acc_r[:n_even_tot])).astype(jnp.complex128)
+            combined_r = jnp.concatenate((even_r, acc_r[n_even_tot:]), axis=0) if ordered else even_r
             combined_q = jnp.swapaxes(
                 chi_fftn_batch(jnp.swapaxes(combined_r, 0, 1)), 0, 1)
-            even_q = jnp.take(combined_q[:n_even], selected_q_d, axis=1)
+            even_q = jnp.take(combined_q[:n_even_tot], selected_q_d, axis=1)
             if ordered:
-                odd_v = combined_q[n_even:]
+                odd_v = combined_q[n_even_tot:]
                 odd_q = (jnp.conj(jnp.take(odd_v, gather_q_d, axis=1))
                          - jnp.take(odd_v, reverse_q_d, axis=1))
                 out = jnp.concatenate((even_q, odd_q), axis=0)
@@ -389,7 +430,7 @@ def _build_charge_moment_kernel(
 
 def _charge_moment_kernel(
     wfns, meta, *, mesh_xy, q_ids, ordered, band_ranges, stream_pass=False,
-    _force_sum_layout=None, even_terms=EVEN_MOMENT_TERMS,
+    _force_sum_layout=None, even_terms=EVEN_MOMENT_TERMS, n_left_sets: int = 1,
 ):
     """Cached 8-unique-G charge moment program (raw-parent transport) with axis/face selection."""
     from ffi import ffi_dial_key
@@ -401,11 +442,12 @@ def _charge_moment_kernel(
     stream_programs = _rb_attr("_STREAM_PROGRAMS", _STREAM_PROGRAMS)
     scratch_fn = _rb_attr("_stream_scratch", _stream_scratch)
 
+    n_left_sets = int(n_left_sets)
     parent = wfns.green_parent.plan
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     face_shape = (int(parent.n_parent), int(wfns.slices.nb_full),
                   int(meta.mu_basis.n_packed), int(meta.nspinor))
-    plan = _charge_moment_passes(wfns, meta, mesh_xy, ordered, len(even_terms))
+    plan = _charge_moment_passes(wfns, meta, mesh_xy, ordered, n_left_sets * len(even_terms))
     selected_q = tuple(int(q) for q in q_ids)
     nq = len(selected_q)
     native = scratch_fn(wfns, meta, mesh_xy, None, rows=int(plan.rows))
@@ -417,7 +459,7 @@ def _charge_moment_kernel(
     key = ("charge_moments_8g", mesh_xy, kgrid, face_shape, parent_key,
            wfns.layout, nq, bool(ordered), band_ranges, bool(stream_pass),
            ffi_dial_key(), kconv_backend(mesh_xy, kgrid), int(native), _force_sum_layout,
-           left_is_nmu, even_terms)
+           left_is_nmu, even_terms, n_left_sets)
     kernel = stream_kernels.get(key)
     if kernel is None:
         def build(sum_layout):
@@ -426,7 +468,7 @@ def _charge_moment_kernel(
                 layout=wfns.layout, selected_q=nq, ordered=bool(ordered),
                 band_ranges=band_ranges, stream_pass=bool(stream_pass),
                 sum_layout=sum_layout, plan=plan, left_is_nmu=left_is_nmu,
-                even_terms=even_terms)
+                even_terms=even_terms, n_left_sets=n_left_sets)
         initial = _force_sum_layout or "axis"
         kernel = build(initial)
         stream_kernels[key] = kernel
@@ -527,16 +569,20 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
     return (*totals, census)
 
 
-def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None, n_final=None):
+def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None, n_final=None,
+                        extra_lefts=None):
     """``(1/N_k) sum f_i (E_a - E_i)^kappa`` over ALL stored bands ``a``, kappa = 0..3.
 
     ``left`` ``(n_k, n)`` replaces the occupations ``f`` on the first ``n`` bands (0 above),
-    ``n_final`` the number of final bands.
+    ``n_final`` the number of final bands.  Optional ``extra_lefts`` evaluates additional
+    left-weight sets sharing the same final-band mask in ONE fused compiled pass (reusing
+    all 4 heavy ``Gu_b`` empty-band Green functions), returning ``(4 * (1 + len(extra_lefts)),
+    nq, mu, mu)``.
 
     The occupied bands are among the final states: this is the stored part of a
     completeness sum (:mod:`gw.band_tail`), which knows no Pauli factor.  Returns faces ``X``
-    ``(kappa, nq, mu, mu)`` in the orientation of chi0, so that ``H X H`` is the moment
-    between Coulomb-orthonormal fields.  Energies in Ry; time-reversal pairs
+    ``(set * 4 + kappa, nq, mu, mu)`` in the orientation of chi0, so that ``H X H`` is the
+    moment between Coulomb-orthonormal fields.  Energies in Ry; time-reversal pairs
     q and -q are averaged.
     """
     from common.collectives import device_put_process_local_cached
@@ -553,11 +599,24 @@ def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None, n_fin
     stored = np.where(f + u > 0.0, 1.0, 0.0)
     if n_final is not None:
         stored = np.broadcast_to((np.arange(energy.shape[1]) < int(n_final)) * 1.0, energy.shape)
-    if left is not None:
-        f = np.zeros_like(f)
-        f[:, : left.shape[1]] = left
-    wf_stack = stream_weights(wfns, np.stack([f * erel ** a for a in range(4)]),
-                              mesh_xy, dtype=np.float64)
+
+    def _left_full(arr):
+        if arr is None:
+            return f
+        out = np.zeros_like(f)
+        out[:, : arr.shape[1]] = arr
+        return out
+
+    left_sets = [_left_full(left)]
+    if extra_lefts:
+        left_sets.extend(_left_full(arr) for arr in extra_lefts)
+    n_left_sets = len(left_sets)
+    f_union = left_sets[0] if n_left_sets == 1 else np.max(np.abs(np.stack(left_sets, axis=0)), axis=0)
+    wf_np = np.concatenate(
+        [np.stack([lf * erel ** a for a in range(4)], axis=0) for lf in left_sets],
+        axis=0,
+    )
+    wf_stack = stream_weights(wfns, wf_np, mesh_xy, dtype=np.float64)
     wu_stack = stream_weights(wfns, np.stack([stored * erel ** b for b in range(4)]),
                               mesh_xy, dtype=np.float64)
     # The Dyson prefactor turns the kernel's sum into 2 g_s / N_k times it; drop 2 g_s.
@@ -567,8 +626,8 @@ def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None, n_fin
         NamedSharding(mesh_xy, P()))
     kernel, fixed, plan = _charge_moment_kernel(
         wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(q_ids), ordered=False,
-        band_ranges=_moment_band_ranges(f, stored), stream_pass=False,
-        even_terms=CLOSURE_MOMENT_TERMS)
+        band_ranges=_moment_band_ranges(f_union, stored), stream_pass=False,
+        even_terms=CLOSURE_MOMENT_TERMS, n_left_sets=n_left_sets)
     raw = execute(kernel, (*fixed, wf_stack, wu_stack, pref), "moment_correlation",
                   runtime_bytes=_stream_scratch(wfns, meta, mesh_xy, None, rows=int(plan.rows)))
     return raw

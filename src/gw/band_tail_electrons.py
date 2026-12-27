@@ -90,7 +90,7 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
 
 def _stored_part(tail, low, wfns, meta, mesh_xy):
     """The same traces over the stored bands, through the kernel of the bare exchange."""
-    from .cohsex_sigma import compute_sigma_x
+    from . import cohsex_sigma
     from .qsgw_utils import static_sigma_diag_to_host
     from .v_source import VSource
     levels = tail.crystal.levels
@@ -98,6 +98,19 @@ def _stored_part(tail, low, wfns, meta, mesh_xy):
     stored = (np.arange(energy.shape[1]) < levels.n_internal)[None] * 1.0
     back = e0 - energy[:, :n]                                           # e0 - E_n
     value, slope = np.zeros_like(back), np.zeros_like(back)
+    if (wfns is not None and meta is not None and len(low) > 0
+            and cohsex_sigma.compute_sigma_x is cohsex_sigma._CANONICAL_COMPUTE_SIGMA_X):
+        weights_list = [stored * (energy - e0) ** m for m in range(len(low))]
+        pairs = [(p, m) for p in range(len(low)) for m in range(p + 1)]
+        diags = cohsex_sigma.compute_sigma_x_stored_tail(
+            wfns, low, tail.wedge, weights_list, pairs, meta, mesh_xy, nb_out=n,
+        )
+        for (power, m), d_raw in zip(pairs, diags):
+            d = -np.real(d_raw)[:, :n]
+            value += comb(power, m) * back ** (power - m) * d
+            if m < power:
+                slope += power * comb(power - 1, m) * back ** (power - 1 - m) * d
+        return np.stack([value, slope])
     try:
         for power, store in enumerate(low):
             raw = interaction = None
@@ -105,8 +118,9 @@ def _stored_part(tail, low, wfns, meta, mesh_xy):
                 raw = store.raw if store.tier == "device" else VSource.of(store, mesh_xy=mesh_xy)
                 interaction = tail.wedge.with_values(raw)
                 for m in range(power + 1):
-                    sx = compute_sigma_x(wfns, interaction, meta, mesh_xy,
-                                         Gij=stored * (energy - e0) ** m, receipt_label="")
+                    sx = cohsex_sigma.compute_sigma_x(
+                        wfns, interaction, meta, mesh_xy,
+                        Gij=stored * (energy - e0) ** m, receipt_label="")
                     d = -np.real(static_sigma_diag_to_host(sx, mesh_xy))[:, :n]
                     value += comb(power, m) * back ** (power - m) * d
                     if m < power:

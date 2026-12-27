@@ -680,12 +680,14 @@ def write_tangential_model(path, b, poles2, K, *, q_span, meta, tables,
         # A batch past the held extent: the direct datasets become one staged
         # batch (a rank-0 link move) and this and every later batch stages.
         _INFLIGHT_DIGEST_BATCHES.pop(str(Path(path).resolve()), None)
+        _invalidate_finalized_digest(path)
         _stage_direct(path, header)
         extent = None
     if extent:
         is_first = previous is None
         if is_first:
             _INFLIGHT_DIGEST_BATCHES.pop(str(Path(path).resolve()), None)
+            _invalidate_finalized_digest(path)
             header["direct_extent"] = extent
             est_cols = max(1, int(extent or 0), int(width or 0), int(live or 0))
             expected_bytes = (
@@ -782,6 +784,7 @@ def write_tangential_model(path, b, poles2, K, *, q_span, meta, tables,
         return header
     if previous is None:
         _INFLIGHT_DIGEST_BATCHES.pop(str(Path(path).resolve()), None)
+        _invalidate_finalized_digest(path)
         header["direct_extent"] = extent
         est_cols = max(1, int(extent or 0), int(width or 0), int(live or 0))
         expected_bytes = (
@@ -1268,6 +1271,15 @@ def _finalize_model(path, *, meta, header, basis=None, device_counts=None, pendi
             _put_h5_dataset(f, "header_json", hdr_bytes)
             _put_h5_dataset(f, "final_commit", np.bytes_(header["digest"]))
             set_commit_state(f, True)
+            f.flush()
+        try:
+            fd = os.open(os.fspath(path), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
     with timing.section("finalisation"):
         rank0_transaction(path, stage="tangential.finalize", write=finish)
         _record_finalized_digest(path, header["digest"])
@@ -1277,12 +1289,14 @@ def _finalize_model(path, *, meta, header, basis=None, device_counts=None, pendi
 #: Payload digests rank 0 computed while finalizing or validating a model file,
 #: keyed by the file's generation (resolved path, inode, size, mtime_ns, ctime_ns).
 #: Bounded to ``_FINALIZED_DIGESTS_MAX`` entries (FIFO/LRU eviction).
-#: An SC map's Sigma validates the model its own constructor finalized seconds
-#: earlier; an unchanged generation reuses that digest instead of a second full
-#: payload read and hash (Na 8^3: ~0.8 s of idle devices per map; Si 128 atoms,
-#: 8.7 GB: 6 s).  A stage boundary clears the table, so after it the first reader
-#: hashes once more and the readers behind it (band tail, then Sigma) do not.
-#: Any rewrite changes the key, and a file from another process is hashed once.
+#: An SC map's Sigma or band-tail stage validates the model its own constructor
+#: finalized seconds earlier; an unchanged generation reuses that digest instead
+#: of a second full payload read and hash (Si32: ~1.15 s; Si64: ~5 s; Si128: ~9 s).
+#: Stage-boundary hooks clear ``_INFLIGHT_DIGEST_BATCHES`` while retaining the
+#: bounded generation-keyed ``_FINALIZED_DIGESTS`` table so screening -> Sigma
+#: never pays a redundant CPU SHA-256 sweep. Any rewrite changes the generation
+#: key (and in-process overwrites explicitly invalidate it), and a file from
+#: another process is hashed once.
 _FINALIZED_DIGESTS_MAX = 64
 _FINALIZED_DIGESTS: dict = {}
 #: Per-path in-flight canonical row digests accumulated during direct writes so
@@ -1565,6 +1579,18 @@ def _finish_inflight_digest(header, batches_by_lo, mesh):
 def _file_generation(path):
     stat = Path(path).stat()
     return (str(Path(path).resolve()), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def _invalidate_finalized_digest(path) -> None:
+    """Drop any cached finalized digest entries for ``path`` when it is overwritten in-process."""
+    if not _FINALIZED_DIGESTS:
+        return
+    try:
+        resolved = str(Path(path).resolve())
+    except OSError:
+        return
+    for gen in [k for k in _FINALIZED_DIGESTS if isinstance(k, tuple) and k and k[0] == resolved]:
+        _FINALIZED_DIGESTS.pop(gen, None)
 
 
 def _record_finalized_digest(path, digest):
@@ -1951,9 +1977,11 @@ _FINALIZED_POLES_CACHE_MAX = 64
 _TANGENTIAL_CACHE_HOOK_REGISTERED = False
 
 
-def _clear_tangential_digests_cache() -> None:
-    _FINALIZED_DIGESTS.clear()
+def _clear_tangential_digests_cache(*, include_finalized: bool = False) -> None:
+    """Clear in-flight write digests at stage boundaries; keep bounded generation-keyed finalized digests."""
     _INFLIGHT_DIGEST_BATCHES.clear()
+    if include_finalized:
+        _FINALIZED_DIGESTS.clear()
 
 
 def _maybe_register_tangential_cache_hook() -> None:
