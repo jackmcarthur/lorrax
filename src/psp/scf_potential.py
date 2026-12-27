@@ -51,8 +51,9 @@ def build_dft_potentials(
     *,
     truncation_2d: bool,
     magnetization: jax.Array | None = None,
+    build_vnl: bool = True,
     verbose: bool = True,
-) -> tuple[jax.Array, jax.Array, vnl_ops.VNLSetup]:
+) -> tuple[jax.Array, jax.Array, vnl_ops.VNLSetup | None]:
     """Build (V_scf, V_loc, vnl_setup) on the FFT grid.
 
     Parameters
@@ -70,6 +71,8 @@ def build_dft_potentials(
     magnetization : (3, nx, ny, nz) float64, optional
         m(r) of a noncollinear magnetic run; V_scf is then the spin matrix
         (2, 2, nx, ny, nz) v δ + B_xc·σ (QE's general noncollinear GGA branch).
+    build_vnl : bool
+        When False, skip building ``VNLSetup`` and return ``(V_scf, V_loc, None)``.
     verbose : bool
         Print timing.
 
@@ -79,8 +82,9 @@ def build_dft_potentials(
         Combined local potential V_loc + V_H + V_xc (+ B_xc·σ).
     V_loc : (nx, ny, nz) float64
         Ionic local potential alone (kept separately for h_diag).
-    vnl_setup : vnl_ops.VNLSetup
-        Nonlocal-projector setup (radial tables + channel data).
+    vnl_setup : vnl_ops.VNLSetup or None
+        Nonlocal-projector setup (radial tables + channel data), or ``None``
+        when ``build_vnl=False``.
     """
     fft_grid = mf.fft_grid
     nspinor = int(mf.nspinor)
@@ -110,9 +114,12 @@ def build_dft_potentials(
     # j-resolved vs j-averaged V_NL is read inside build_vnl_setup from
     # ``mf.spinorbit`` (QE <spinorbit>, from the .save or the schema that
     # authenticates the WFN).
-    vnl_setup = vnl_ops.build_vnl_setup(
-        mf, pseudos=pseudos, nspinor=nspinor,
-        q_max=float(np.sqrt(float(mf.ecutwfc))) * 1.01)
+    if build_vnl:
+        vnl_setup = vnl_ops.build_vnl_setup(
+            mf, pseudos=pseudos, nspinor=nspinor,
+            q_max=float(np.sqrt(float(mf.ecutwfc))) * 1.01)
+    else:
+        vnl_setup = None
 
     if verbose:
         log.debug(f"  Potentials: {time.perf_counter()-t0:.2f}s")

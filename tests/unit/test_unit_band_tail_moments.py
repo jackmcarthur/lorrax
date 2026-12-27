@@ -389,3 +389,243 @@ def test_overlapping_spheres_add_up_on_the_grid():
             want[:, index[a, s]] += values[:, a, s]
     got = btm.spread(jnp.asarray(values), jnp.asarray(btm.cover_table(index, counts, 20)))
     np.testing.assert_allclose(np.asarray(got), want, atol=1e-13)
+
+
+def test_streamed_sphere_kernels_parity_mp_weights_p_invariance_and_nan_refusal(monkeypatch):
+    """P0-1 & P0-7: streamed chunks match single-chunk, MP negative weights, P-invariance, NaN & cap gates."""
+    import distrib_la
+    import runtime.tiles as tiles
+
+    toy = _toy(1)
+    ham, points = _hamiltonian(toy, 3.3, True)
+    n = len(toy.f)
+    weights = np.broadcast_to(toy.f, (2, n)).reshape(1, -1) / len(toy.states)
+    u_list = [np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index])
+              for g in _functions(toy, ham)]
+    u = np.moveaxis(np.concatenate(u_list, axis=1), 3, 0)
+    atoms = []
+    for a, (idx, pos) in enumerate(points):
+        b, c = btm.nonlocal_powers(_beta_g(np.zeros(3), a).reshape(4, -1), np.arange(N**3),
+                                   toy.e[a], jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
+        atoms.append((a, idx, pos, b, c))
+        u[a, ..., len(idx):] = 0.0
+    k_of = np.repeat(np.arange(len(toy.kpts)), n)
+    band_of = np.tile(np.arange(n), len(toy.kpts))
+    eps = np.concatenate([st[4] for st in toy.states])
+    orbitals = (np.array(toy.kpts), k_of, eps, u)
+    n_s = u.shape[-1]
+
+    # Single-chunk reference.
+    b_ref, k_ref, _, lo_ref = btm.sphere_kernels(
+        orbitals, atoms, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
+        weights=weights, band_of=band_of)
+    assert lo_ref < 1e-6
+
+    # Multi-chunk streamed (force block = 2 via tiny PJRT_DOUBLE_BUF_BYTES) + extra P-dependent padding.
+    pad_u = np.pad(u, ((0, 0), (0, 0), (0, 3), (0, 0), (0, 0)))
+    pad_orb = (np.array(toy.kpts), np.pad(k_of, (0, 3)), np.pad(eps, (0, 3)), pad_u)
+    pad_w = np.pad(weights, ((0, 0), (0, 3)))
+    pad_band = np.pad(band_of, (0, 3), constant_values=-1)
+    with monkeypatch.context() as mp:
+        mp.setattr(tiles, "PJRT_DOUBLE_BUF_BYTES", 16 * 2 * 1 * n_s * 2)  # block = 2
+        b_str, k_str, _, lo_str = btm.sphere_kernels(
+            pad_orb, atoms, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
+            weights=pad_w, band_of=pad_band)
+    assert lo_str < 1e-6
+    # Operator reconstruction B K B^T must match to high precision (block/P invariant).
+    for a in range(2):
+        for kappa in range(3):
+            m_ref = b_ref.basis[a] @ k_ref[0, kappa, a] @ b_ref.basis[a].T
+            m_str = b_str.basis[a] @ k_str[0, kappa, a] @ b_str.basis[a].T
+            np.testing.assert_allclose(m_str, m_ref, rtol=1e-8, atol=1e-9 * np.abs(m_ref).max())
+
+    # Methfessel-Paxton negative weights must remain finite (never sqrt(<0) -> NaN).
+    mp_weights = weights.copy()
+    mp_weights[0, -1] = -0.02
+    b_mp, k_mp, _, lo_mp = btm.sphere_kernels(
+        orbitals, atoms, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
+        weights=mp_weights, band_of=band_of)
+    assert np.isfinite(b_mp.basis).all() and np.isfinite(k_mp).all() and np.isfinite(lo_mp)
+
+    # NaN from eigh_local must be refused with GATE w_band_tail_orbitals (never silently swallowed).
+    with monkeypatch.context() as mp:
+        mp.setattr(distrib_la, "eigh_local",
+                   lambda a: (jnp.full(a.shape[:-1], jnp.nan), jnp.full_like(a, jnp.nan)))
+        btm._local_orth_program.cache_clear()
+        btm._atom_kernel_program.cache_clear()
+        with pytest.raises(ValueError, match="GATE w_band_tail_orbitals: got: non-finite"):
+            btm.sphere_kernels(orbitals, atoms, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
+                               weights=weights, band_of=band_of)
+    btm._local_orth_program.cache_clear()
+    btm._atom_kernel_program.cache_clear()
+
+    # Final-tier saturation must refuse with GATE w_band_tail_orbitals (never silently truncate).
+    with monkeypatch.context() as mp:
+        mp.setattr(btm, "_SIZES", ((4, 4, 4),))
+        with pytest.raises(ValueError, match="GATE w_band_tail_orbitals: got: nonlocal sphere"):
+            btm.sphere_kernels(orbitals, atoms, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
+                               weights=weights, band_of=band_of)
+
+
+def test_max_atom_projector_overlap():
+    """P0-2: inter-atomic normalized projector overlap matches exact dense reference."""
+    rng = np.random.default_rng(21)
+    n_r, n_s, n_beta = 64, 8, 3
+    beta = rng.standard_normal((2, n_beta, n_s))
+    # Disjoint spheres -> zero overlap.
+    idx_sep = np.array([np.arange(0, 8), np.arange(16, 24)], dtype=np.int32)
+    proj_sep = btm.Projectors(
+        jnp.asarray(idx_sep), jnp.zeros((2, n_s, 3)), jnp.asarray(beta),
+        jnp.zeros((2, 1, 1, n_beta, n_beta)), jnp.asarray(btm.cover_table(idx_sep, [n_s, n_s], n_r)))
+    assert btm.max_atom_projector_overlap(proj_sep) == 0.0
+
+    # Overlapping spheres sharing 5 grid points -> matches exact normalized spectral norm.
+    idx_ov = np.array([np.arange(0, 8), np.arange(3, 11)], dtype=np.int32)
+    proj_ov = btm.Projectors(
+        jnp.asarray(idx_ov), jnp.zeros((2, n_s, 3)), jnp.asarray(beta),
+        jnp.zeros((2, 1, 1, n_beta, n_beta)), jnp.asarray(btm.cover_table(idx_ov, [n_s, n_s], n_r)))
+    full_u = np.zeros((2, n_beta, n_r))
+    for a in range(2):
+        u_a = beta[a] / np.linalg.norm(beta[a], axis=1, keepdims=True)
+        full_u[a, :, idx_ov[a]] = u_a.T
+    want = float(np.linalg.norm(full_u[0] @ full_u[1].T, ord=2))
+    got = btm.max_atom_projector_overlap(proj_ov)
+    assert got == pytest.approx(want, rel=1e-12) and got > 1e-2
+
+
+@pytest.mark.parametrize("q", [(0.5, 0.0, 0.0), (0.1, -0.2, 0.3)])
+def test_moment_program_multi_row_tile_and_make_waves_edge_cases(cpu_mesh_2x2, monkeypatch, q):
+    """P0-8, P1-6 & P2-1: multi-row-tile moment_program parity, traced long_waves, make_waves edges."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    rng, grid, n_mu, block = np.random.default_rng(9), (8, 7, 8), 24, 2
+    cart = np.eye(3) + 0.1
+    freq = [np.arange(-(n // 2), n // 2 + 1) for n in grid]
+    g = np.stack(np.meshgrid(*freq, indexing="ij"), -1).reshape(-1, 3)
+    g = g[(((g + np.asarray(q)) @ cart) ** 2).sum(1) <= 5.5]
+    n_g, pad = len(g), 3
+    g, live = np.pad(g, ((0, pad), (0, 0))), np.arange(n_g + pad) < n_g
+    plan = SphereBoxPlan.from_gvecs(g[:, 0], g[:, 1], g[:, 2], grid, mask=live)
+    n_r, n_at, n_s, r = int(np.prod(grid)), 2, 11, 5
+    index = np.stack([rng.choice(n_r, n_s, replace=False) for _ in range(n_at)]).astype(np.int32)
+    position = np.stack(np.unravel_index(index, grid), -1) / np.asarray(grid)
+    atoms = btf.Atoms(*(jnp.asarray(x) for x in (
+        index, position, rng.standard_normal((n_at, n_s, r)),
+        btm.cover_table(index, [n_s, n_s], n_r))))
+    kmat = rng.standard_normal((3, n_at, r, r))
+    oset = btf.OrbitalSet(
+        jnp.asarray(rng.standard_normal((btm.N_LEFT, btm.N_ORB, n_r))),
+        jnp.asarray(rng.standard_normal((3, n_r))),
+        jnp.asarray(kmat + np.swapaxes(kmat, -1, -2)))
+    waves, paired = btf.make_waves(q, g, live, cart=cart, plan=plan, position=position)
+    f = (rng.standard_normal((n_mu, n_g + pad)) + 1j * rng.standard_normal((n_mu, n_g + pad))) * live
+    if paired:
+        f = f + np.conj(f[:, waves.partner])
+
+    def put(x, spec=P()):
+        return jax.tree.map(lambda a: jax.device_put(jnp.asarray(a), NamedSharding(cpu_mesh_2x2, spec)), x)
+
+    field = put(f[None], P(None, ("x", "y"), None))
+    w_on, s_on, a_on = put(waves), (put(oset),), put(atoms)
+    right = np.asarray(btf.right_factors(jnp.asarray(f), jax.tree.map(jnp.asarray, waves), [oset],
+                                         atoms, plan))
+    want = np.conj(np.swapaxes(np.einsum("mx,sknx->skmn", np.conj(f), right).reshape(4, n_mu, n_mu),
+                               1, 2))
+
+    # Force multi-row super-blocks (blocks_per_tile = 1 -> n_super >= 3 on 2x2 mesh).
+    btf.moment_program.cache_clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(btf, "_R_SUPER_TILE_BYTES", 1)
+        got = btf.moment_program(cpu_mesh_2x2, plan, block, paired, 1, True)(
+            field, w_on, s_on, a_on)
+    btf.moment_program.cache_clear()
+    np.testing.assert_allclose(np.asarray(got), want, rtol=1e-9, atol=1e-9 * np.abs(want).max())
+
+    # Traced long_waves: calling with two distinct cutoffs reuses 1 cache entry (no recompile).
+    btf._constant_field_rows_program.cache_clear()
+    g_cart = jnp.asarray(btm.box_momenta(grid, cart))
+    c1 = btf.constant_field_rows(oset.theta, oset.kernel, atoms, g_cart, grid=grid, long_waves=2.0)
+    c2 = btf.constant_field_rows(oset.theta, oset.kernel, atoms, g_cart, grid=grid, long_waves=3.5)
+    assert btf._constant_field_rows_program.cache_info().currsize == 1
+    assert not np.allclose(np.asarray(c1), np.asarray(c2))
+
+    # make_waves edge cases: large |2q| and empty live mask (all padded).
+    w_bigq, _ = btf.make_waves(np.array([1.5, -1.0, 0.5]), g, live, cart=cart, plan=plan)
+    assert w_bigq.partner.shape == (len(g),)
+    w_empty, paired_empty = btf.make_waves(
+        np.array([0.0, 0.0, 0.0]), g, np.zeros(len(g), dtype=bool), cart=cart, plan=plan)
+    assert not paired_empty and w_empty.partner.shape == (len(g),)
+
+
+def test_atom_kernel_program_cuda_hlo_has_no_vmap_unconditional_jacobi_or_callback(monkeypatch):
+    """Critic 2 P0: batched eigh_local in _atom_kernel_program keeps lax.cond as HLO conditional
+    with zero unconditional Jacobi eigensolves or debug_callbacks in ENTRY main."""
+    import re
+    import distrib_la._result_check as rc
+    import distrib_la.local_eigh as le
+
+    n_local, n_probe, rank = 8, 8, 12
+    n_s, n_i, ns, n_sets, n_b3 = 16, 6, 1, 2, 12
+    args = (
+        jax.ShapeDtypeStruct((n_local, n_s), jnp.float64),
+        jax.ShapeDtypeStruct((2, n_i, ns, n_local), jnp.complex128),
+        jax.ShapeDtypeStruct((n_sets, n_i), jnp.float64),
+        jax.ShapeDtypeStruct((n_i,), jnp.float64),
+        jax.ShapeDtypeStruct((n_b3, n_s), jnp.float64),
+        jax.ShapeDtypeStruct((3, ns, ns, n_b3, n_b3), jnp.complex128),
+        jax.ShapeDtypeStruct((), jnp.float64),
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(le, "_process_leg_key", lambda: "CUDA")
+        mp.setattr(rc, "_traced_notice_callback_safe", lambda: False)
+        btm._atom_kernel_program.cache_clear()
+        hlo_cuda = btm._atom_kernel_program(n_local, n_probe, rank).trace(*args).lower(
+            lowering_platforms=("cuda",)).as_text("hlo")
+    btm._atom_kernel_program.cache_clear()
+    entry_cuda = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_cuda, re.S).group(1)
+    assert entry_cuda.count("conditional(") >= 3
+    for tok in ("syevj", "heevj", "jacobi", "callback"):
+        assert tok not in entry_cuda.lower(), f"unexpected {tok} in ENTRY main"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(le, "_process_leg_key", lambda: "CUDA")
+        mp.setattr(rc, "_traced_notice_callback_safe", lambda: True)
+        mp.setattr(le, "eigh_local_jacobi", lambda a: jnp.linalg.eigh(a))
+        btm._atom_kernel_program.cache_clear()
+        hlo_cb = btm._atom_kernel_program(n_local, n_probe, rank).lower(*args).as_text("hlo")
+    btm._atom_kernel_program.cache_clear()
+    entry_cb = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_cb, re.S).group(1)
+    assert entry_cb.count("conditional(") >= 3
+    assert "callback" not in entry_cb.lower()
+
+
+def test_sphere_kernels_with_local_only_atom_alongside_nonlocal_atom():
+    """Critics 1 & 2 P1-3: a local-only atom (b==0, coupling==0) alongside a nonlocal atom
+    must yield left_out <= tol (not 1.0) and finite zero kernel on the local-only atom."""
+    toy = _toy(1)
+    ham, points = _hamiltonian(toy, 3.3, True)
+    n = len(toy.f)
+    weights = np.broadcast_to(toy.f, (2, n)).reshape(1, -1) / len(toy.states)
+    u_list = [np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index])
+              for g in _functions(toy, ham)]
+    u = np.moveaxis(np.concatenate(u_list, axis=1), 3, 0)
+    atoms = []
+    for a, (idx, pos) in enumerate(points):
+        b, c = btm.nonlocal_powers(_beta_g(np.zeros(3), a).reshape(4, -1), np.arange(N**3),
+                                   toy.e[a], jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
+        if a == 1:
+            b = np.zeros_like(b)
+            c = np.zeros_like(c)
+        atoms.append((a, idx, pos, b, c))
+        u[a, ..., len(idx):] = 0.0
+    k_of = np.repeat(np.arange(len(toy.kpts)), n)
+    eps = np.concatenate([st[4] for st in toy.states])
+    orbitals = (np.array(toy.kpts), k_of, eps, u)
+    tol = 1.0e-3
+    basis, kernels, _, left_out = btm.sphere_kernels(
+        orbitals, atoms, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=u.shape[-1],
+        weights=weights, tol=tol)
+    assert np.isfinite(left_out) and left_out <= tol, left_out
+    assert np.isfinite(basis.basis).all() and np.isfinite(kernels).all()
+    np.testing.assert_array_equal(kernels[:, :, 1], 0.0)

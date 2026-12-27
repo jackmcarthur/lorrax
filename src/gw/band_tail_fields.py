@@ -20,7 +20,7 @@ plane waves, so that no rank ever holds more rows of ``F`` than its own for all 
 """
 from __future__ import annotations
 
-from functools import lru_cache, partial
+from functools import lru_cache
 from typing import NamedTuple
 
 import jax
@@ -86,14 +86,17 @@ def make_waves(q_crys, g_int, live, *, cart, plan, position=None) -> tuple[Waves
     partner, twice = np.arange(n), np.rint(2.0 * q).astype(np.int64)
     paired = bool(np.abs(2.0 * q - twice).max() < 1.0e-9)
     if paired:
-        span = int(np.abs(g).max()) + 2                             # -G - 2q stays inside
-        key = np.ravel_multi_index(tuple((g + span).T), (2 * span + 1,) * 3)
-        back = np.ravel_multi_index(tuple((span - g - twice).T), (2 * span + 1,) * 3)
         real = np.flatnonzero(live)
-        order = real[np.argsort(key[real])]
-        found = order[np.minimum(np.searchsorted(key[order], back[real]), len(real) - 1)]
-        paired = bool((key[found] == back[real]).all())
-        partner[real] = found if paired else real
+        if len(real) == 0:
+            paired = False
+        else:
+            span = int(np.abs(g).max(initial=0)) + int(np.abs(twice).max()) + 2
+            key = np.ravel_multi_index(tuple((g + span).T), (2 * span + 1,) * 3)
+            back = np.ravel_multi_index(tuple((span - g - twice).T), (2 * span + 1,) * 3)
+            order = real[np.argsort(key[real])]
+            found = order[np.minimum(np.searchsorted(key[order], back[real]), len(real) - 1)]
+            paired = bool((key[found] == back[real]).all())
+            partner[real] = found if paired else real
     phase = None if position is None else np.exp(2j * np.pi * (np.asarray(position) @ q))
     return Waves(index.astype(np.int32), np.stack(second) * live, phase,
                  partner.astype(np.int32)), paired
@@ -110,17 +113,39 @@ def _first_on_box(grid, g_cart):
         N_LEFT, *grid)
 
 
-def _low_pass(x, grid, g_cart, long_waves: float):
+def _low_pass(x, grid, g_cart, long_waves):
     """Keep ``|G| < 0.7 long_waves``, fade out to ``long_waves``.  Its own transpose."""
     from common.fft_helpers import SphereBoxPlan
     full = SphereBoxPlan.full(grid)
     g = jnp.sqrt(jnp.sum(g_cart**2, axis=0)).reshape(grid)
-    w = jnp.cos(0.5 * jnp.pi * jnp.clip((g / long_waves - 0.7) / 0.3, 0.0, 1.0)) ** 2
+    lw = jnp.maximum(jnp.asarray(long_waves, dtype=jnp.float64), jnp.finfo(jnp.float64).tiny)
+    w = jnp.cos(0.5 * jnp.pi * jnp.clip((g / lw - 0.7) / 0.3, 0.0, 1.0)) ** 2
     y = full.rbox_to_compact(x.reshape(*x.shape[:-1], *grid) + 0j, norm="forward")
     return jnp.real(full.compact_to_rbox(w * y, norm="forward")).reshape(x.shape)
 
 
-@partial(jax.jit, static_argnames=("grid", "long_waves"))
+@lru_cache(maxsize=8)
+def _constant_field_rows_program(grid: tuple, has_atoms: bool):
+    from common.fft_helpers import SphereBoxPlan
+    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
+
+    def _run(theta, kernel, atoms, g_cart, long_waves):
+        first = _first_on_box(grid, g_cart)
+
+        def divergence(t):                                  # int conj(w_I F) t_I = int conj(F) c
+            g = full.rbox_to_compact(t.reshape(N_LEFT, *grid) + 0j, norm="forward")
+            return jnp.real(full.compact_to_rbox(
+                jnp.sum(jnp.conj(first) * g, axis=0), norm="forward")).reshape(n_r)
+        c = jnp.stack([theta[0, 1], divergence(theta[:, 1]), divergence(theta[:, 5])])
+        if has_atoms:
+            one = jnp.sum(atoms.basis, axis=1)
+            c = c + n_r * spread(jnp.einsum("asr,parq,aq->pas", atoms.basis, kernel, one),
+                                 atoms.cover)
+        return _low_pass(c, grid, g_cart, long_waves)
+
+    return jax.jit(_run)
+
+
 def constant_field_rows(theta, kernel, atoms: Atoms | None, g_cart, *, grid, long_waves: float):
     """What the tables give for a constant potential: ``c`` ``(3, n_r)``, kappa = 1, 2, 3.
 
@@ -131,50 +156,46 @@ def constant_field_rows(theta, kernel, atoms: Atoms | None, g_cart, *, grid, lon
     ``c_kappa`` below ``long_waves`` (1/bohr, :func:`_low_pass`).  ``g_cart`` ``(3, n_r)`` is
     :func:`gw.band_tail_moments.box_momenta`.
     """
+    grid_t = tuple(int(n) for n in grid)
+    return _constant_field_rows_program(grid_t, atoms is not None)(
+        theta, kernel, atoms, g_cart, jnp.asarray(long_waves, dtype=jnp.float64))
+
+
+@lru_cache(maxsize=8)
+def _fold_constant_program(grid: tuple, has_atoms: bool):
     from common.fft_helpers import SphereBoxPlan
     full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
-    first = _first_on_box(grid, g_cart)
 
-    def divergence(t):                                  # int conj(w_I F) t_I = int conj(F) c
-        g = full.rbox_to_compact(t.reshape(N_LEFT, *grid) + 0j, norm="forward")
-        return jnp.real(full.compact_to_rbox(
-            jnp.sum(jnp.conj(first) * g, axis=0), norm="forward")).reshape(n_r)
-    c = jnp.stack([theta[0, 1], divergence(theta[:, 1]), divergence(theta[:, 5])])
-    if atoms is not None:
-        one = jnp.sum(atoms.basis, axis=1)
-        c = c + n_r * spread(jnp.einsum("asr,parq,aq->pas", atoms.basis, kernel, one), atoms.cover)
-    return _low_pass(c, grid, g_cart, long_waves)
+    def _run(table, constant, kernel, atoms, g_cart, long_waves):
+        first = _first_on_box(grid, g_cart)
+        constant = _low_pass(constant, grid, g_cart, long_waves)
+
+        def gradient(x):
+            g = full.rbox_to_compact(x.reshape(grid) + 0j, norm="forward")
+            return jnp.real(full.compact_to_rbox(first * g[None], norm="forward")).reshape(
+                N_LEFT, n_r)
+        table = jnp.stack([
+            t.at[0, 1].add(c[0]).at[:, 1].add(gradient(c[1])).at[:, 5].add(gradient(c[2]))
+            for t, c in zip(table, constant)])
+        if not has_atoms:
+            return table, None
+        # atoms.basis is zero on padded sphere slots; no separate live-point mask needed.
+        a = n_r * jnp.einsum("asr,epas->epar", atoms.basis, constant[:, :, atoms.index])
+        one = jnp.einsum("epar,aq->eparq", a, jnp.sum(atoms.basis, axis=1))
+        return table, kernel + 0.5 * (one + jnp.swapaxes(one, -1, -2))
+
+    return jax.jit(_run)
 
 
-@partial(jax.jit, static_argnames=("grid", "long_waves"))
 def fold_constant(table, constant, kernel, atoms: Atoms | None, g_cart, *, grid, long_waves: float):
     """``(table, kernel)`` with the ``constant`` part of :func:`pulled_tables` folded in.
 
     ``c_kappa`` is linear in the orbital tables and the kernels
     (:func:`constant_field_rows`); this is the transpose of that map.
     """
-    from common.fft_helpers import SphereBoxPlan
-    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
-    first = _first_on_box(grid, g_cart)
-    constant = _low_pass(constant, grid, g_cart, long_waves)
-
-    def gradient(x):
-        g = full.rbox_to_compact(x.reshape(grid) + 0j, norm="forward")
-        return jnp.real(full.compact_to_rbox(first * g[None], norm="forward")).reshape(N_LEFT, n_r)
-    table = jnp.stack([
-        t.at[0, 1].add(c[0]).at[:, 1].add(gradient(c[1])).at[:, 5].add(gradient(c[2]))
-        for t, c in zip(table, constant)])
-    if atoms is None:
-        return table, None
-    a = n_r * jnp.einsum("asr,epas->epar", atoms.basis, constant[:, :, atoms.index]
-                         * _live_points(atoms))
-    one = jnp.einsum("epar,aq->eparq", a, jnp.sum(atoms.basis, axis=1))
-    return table, kernel + 0.5 * (one + jnp.swapaxes(one, -1, -2))
-
-
-def _live_points(atoms: Atoms):
-    """1 on the spheres' real points, 0 on their padding."""
-    return jnp.any(atoms.basis != 0.0, axis=2)
+    grid_t = tuple(int(n) for n in grid)
+    return _fold_constant_program(grid_t, atoms is not None)(
+        table, constant, kernel, atoms, g_cart, jnp.asarray(long_waves, dtype=jnp.float64))
 
 
 # ---------------------------------------------------------------------------
@@ -274,9 +295,13 @@ def pull_block(acc: Pulled, y, x, waves: Waves, atoms: Atoms | None, plan) -> Pu
         return jnp.stack([dot(a, b) for b in bs])
     kernel = acc.kernel
     if atoms is not None:
-        c = _on_atoms(e1[1], waves, atoms)
-        kernel = kernel + jnp.stack([jnp.einsum("abr,abq->arq", _on_atoms(z, waves, atoms), c)
-                                     for z in (t[1], t2[1], t3[1])])
+        # One batched _on_atoms pass streams atoms.basis once instead of 4x.
+        b_len = int(e1[1].shape[0])
+        stacked = jnp.concatenate([e1[1], t[1], t2[1], t3[1]], axis=0)
+        all_c = _on_atoms(stacked, waves, atoms).reshape(
+            atoms.basis.shape[0], 2, 4, b_len, atoms.basis.shape[2])
+        c, zs = all_c[:, :, 0], all_c[:, :, 1:]
+        kernel = kernel + jnp.einsum("adkbr,adbq->karq", zs, c)
     return Pulled(acc.t0 + dot(t[0], e1[1]), acc.t1 + rows(t[1], e1),
                   [old + rows(t2[i], e1) for i, old in enumerate(acc.t2)],
                   [old + rows(t3[i], e2) for i, old in enumerate(acc.t3)], kernel)
@@ -346,10 +371,11 @@ def _mirrored(rows, p: int):
 
 
 def _wave_chunks(n_g: int, bytes_per_wave: float) -> tuple:
-    """``(width, starts)`` of equal chunks of plane waves that fill a tile; the last one is padded."""
-    from runtime.tiles import tile_units
-    width = tile_units(bytes_per_wave, n_g, balanced=True)
-    return width, jnp.arange(0, n_g, width)
+    """``(width, starts)`` of equal chunks of plane waves bounded by ``<= 256 MiB``."""
+    import runtime.tiles as _tiles
+    cap = min(int(_tiles.TILE_BYTES), int(_tiles.PJRT_DOUBLE_BUF_BYTES))
+    width = _tiles.tile_units(bytes_per_wave, n_g, cap_bytes=cap, balanced=True)
+    return width, lax.optimization_barrier(jnp.arange(0, n_g, width))
 
 
 def _padded(a, width: int):
@@ -409,36 +435,62 @@ def even_program(mesh):
     return _compiled(mesh, local, (_BY_ROW, P()), (_BY_ROW, P()))
 
 
+#: Peak HBM cap for the row super-block buffer ``r_s`` in :func:`moment_program`.
+_R_SUPER_TILE_BYTES = 512 << 20
+
+
 @lru_cache(maxsize=8)
 def moment_program(mesh, plan, block: int, paired: bool, n_sets: int, with_atoms: bool):
     """``M_kappa^dagger`` of every orbital set as faces ``(set kappa, nu, mu)``.
 
-    ``block`` complex fields per transform.  Real faces where ``paired``.
+    ``block`` complex fields per transform.  Real faces where ``paired``.  Tiles over
+    row super-blocks so peak ``r`` HBM stays bounded ``<= 512 MiB`` with zero extra FFTs.
     """
+    import runtime.tiles as _tiles
     p = int(mesh.shape["x"])
     many, count = 2 if paired else 1, 4 * n_sets
+    elem_bytes = 8.0 if paired else 16.0
 
     def local(field, waves, sets, atoms):
         f = field[0]
         n, n_g = f.shape
         rows, n_b = many * block, -(-n // (many * block))
-        width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * n * (count + 1))
-        x = jnp.pad(f, ((0, n_b * rows - n), (0, 0))).reshape(n_b, rows, n_g)
+        r_cap = min(int(_tiles.TILE_BYTES), _R_SUPER_TILE_BYTES)
+        blocks_per_tile = _tiles.tile_units(
+            elem_bytes * rows * count * n_g, n_b, cap_bytes=r_cap, balanced=True)
+        n_super = -(-n_b // blocks_per_tile)
+        r_tile = blocks_per_tile * rows
+        width, starts = _wave_chunks(n_g, elem_bytes * p * (r_tile * count + n))
+        starts = lax.optimization_barrier(starts)
+        x = jnp.pad(f, ((0, n_super * r_tile - n), (0, 0))).reshape(n_super * blocks_per_tile,
+                                                                     rows, n_g)
         x = _pair(x) if paired else x
+        x_super = x.reshape(n_super, blocks_per_tile, block, n_g)
+        left = _padded(real_rows(f) if paired else f, width)
 
         def right(v):                                               # (rows, set kappa, G)
             r = right_factors(v, waves, sets, atoms, plan).reshape(count, block, n_g)
             r = _unpair(r, waves.partner) if paired else jnp.conj(r)
             return jnp.moveaxis(_padded(r, width), 1, 0)
-        r = lax.map(right, x).reshape(n_b * rows, count, -1)[:n]
-        left = _padded(real_rows(f) if paired else f, width)
 
-        def add(m, start):
-            a, b = (lax.dynamic_slice_in_dim(t, start, width, axis=-1) for t in (r, left))
-            a = lax.all_gather(a.reshape(-1, width), "y", axis=0, tiled=True)
-            return m + a @ _mirrored(b, p).T, None
-        m, _ = lax.scan(add, jnp.zeros((p * n * count, p * n), left.dtype), starts)
-        return jnp.moveaxis(m.reshape(p * n, count, p * n), 1, 0)
+        def super_step(m_out, args):
+            s_idx, x_s = args
+            r_s = lax.map(right, x_s).reshape(r_tile, count, -1)
+
+            def add(m_acc, start):
+                a = lax.dynamic_slice_in_dim(r_s, start, width, axis=-1)
+                b = lax.dynamic_slice_in_dim(left, start, width, axis=-1)
+                a = lax.all_gather(a.reshape(-1, width), "y", axis=0, tiled=True)
+                return m_acc + a @ _mirrored(b, p).T, None
+
+            m_s, _ = lax.scan(add, jnp.zeros((p * r_tile * count, p * n), left.dtype), starts)
+            m_blk = jnp.transpose(m_s.reshape(p, r_tile, count, p * n), (2, 0, 1, 3))
+            return lax.dynamic_update_slice_in_dim(m_out, m_blk, s_idx * r_tile, axis=2), None
+
+        m_init = jnp.zeros((count, p, n_super * r_tile, p * n), left.dtype)
+        super_starts = lax.optimization_barrier(jnp.arange(n_super, dtype=jnp.int32))
+        m_full, _ = lax.scan(super_step, m_init, (super_starts, x_super))
+        return m_full[:, :, :n, :].reshape(count, p * n, p * n)
     rep = P()
     return _compiled(mesh, local, (_BY_ROW, rep, rep, rep), _FACE)
 
@@ -469,12 +521,15 @@ def pull_program(mesh, plan, block: int, paired: bool, with_atoms: bool):
         rows, n_b = many * block, -(-n // (many * block))
         width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * n * 5)
         left = _padded(real_rows(f) if paired else f, width)
+        # Hoist conjugation and stack all 4 moments so each wave chunk runs 1 GEMM + 1 collective.
+        s_eff = s if paired else jnp.conj(s)
+        s_mat = jnp.transpose(s_eff.reshape(4, p, n, p * n), (1, 0, 2, 3)).reshape(
+            p * 4 * n, p * n)
 
         def product(_, start):
             c = _mirrored(lax.dynamic_slice_in_dim(left, start, width, axis=-1), p)
-            return None, jnp.stack([ordered_psum_scatter(
-                (k if paired else jnp.conj(k)) @ c, "y", scatter_dimension=0, tiled=True)
-                for k in s])
+            out = ordered_psum_scatter(s_mat @ c, "y", scatter_dimension=0, tiled=True)
+            return None, out.reshape(4, n, width)
         _, y = lax.scan(product, None, starts)
         y = jnp.moveaxis(y, 0, 2).reshape(4, n, -1)[..., :n_g]
 
@@ -494,10 +549,37 @@ def pull_program(mesh, plan, block: int, paired: bool, with_atoms: bool):
 
 
 @lru_cache(maxsize=4)
-def finish_pull_program(mesh):
-    """Sum the accumulators over the ranks and form :func:`pulled_tables`, replicated."""
+def _sum_pull_program(mesh):
+    """In-place donated ``ordered_psum`` of per-rank ``Pulled`` accumulators."""
     from lxkit import ordered_psum
 
     def local(acc):
-        return pulled_tables(jax.tree.map(lambda a: ordered_psum(a[0], ("x", "y")), acc))
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=(_ACC,), out_specs=P(), check_vma=False))
+        return jax.tree.map(lambda a: ordered_psum(a[0], ("x", "y"))[None], acc)
+
+    return jax.jit(shard_map(local, mesh=mesh, in_specs=(_ACC,), out_specs=P(), check_vma=False),
+                   donate_argnums=(0,))
+
+
+@lru_cache(maxsize=4)
+def _tables_from_pull_program(mesh):
+    def local(acc):
+        return pulled_tables(jax.tree.map(lambda a: a[0], acc))
+
+    return jax.jit(shard_map(local, mesh=mesh, in_specs=(P(),), out_specs=P(), check_vma=False))
+
+
+@lru_cache(maxsize=4)
+def finish_pull_program(mesh):
+    """Sum the accumulators over the ranks (donating ``acc``) and form :func:`pulled_tables`."""
+    sum_fn = _sum_pull_program(mesh)
+    tab_fn = _tables_from_pull_program(mesh)
+
+    def _run(acc):
+        summed = sum_fn(acc)
+        out = tab_fn(summed)
+        for leaf in jax.tree.leaves(summed):
+            if isinstance(leaf, jax.Array) and not leaf.is_deleted():
+                leaf.delete()
+        return out
+
+    return _run

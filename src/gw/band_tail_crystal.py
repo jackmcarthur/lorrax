@@ -22,12 +22,16 @@ from common.units import RYD_TO_EV
 
 from . import band_tail_moments as btm
 from .band_tail_fields import Atoms, OrbitalSet, constant_field_rows
-from .band_tail_orbitals import OrbitalBlocks, load_orbital_blocks
+from .band_tail_orbitals import OrbitalBlocks, load_orbital_blocks, process_world
 
 log = get_logger(__name__)
 
 #: Occupations below this do not define the edge (smearing tails).
 _EDGE_OCCUPATION = 1.0e-3
+#: Minimum separation (eV) from the external trial window to the first omitted Sigma band.
+_SIGMA_WINDOW_MIN_GAP_EV = 5.0
+#: Minimum separation (eV) from the occupied top to the first omitted band.
+_EDGE_MIN_EV = 15.0
 #: Largest mean ``<H - eps>`` per occupied state the rebuilt Hamiltonian may show, in units of
 #: the edge.  The potential is that of the WFN's own k grid, which may be coarser than the one
 #: of the SCF run (Si, SCF on 8^3: 0.0005 Ry on 6^3, 0.004 on 4^3, 0.024 on 2^3).  A local
@@ -45,8 +49,12 @@ TRIAL_WINDOW_EV = 10.0
 #: lies outside breaks the rule that a constant potential does nothing, first in M_3.
 _PROJECTOR_TAPER = 0.5
 _SPHERE_MARGIN = 8.0 / 3.0
-#: Complex grid functions one orbital needs in :func:`gw.band_tail_orbitals._table_step`.
+#: Complex grid functions one orbital needs in :func:`gw.band_tail_orbitals._table_program`.
 _FUNCTIONS_PER_ORBITAL = 40
+#: Inter-atomic normalized projector overlap above which cross-atom V_a V_b terms warrant a warning.
+_ATOM_OVERLAP_WARN = 1.0e-2
+#: UPF functional tokens corresponding to PBE (the sole V_xc evaluated by psp.dft_operators).
+_PBE_UPF_FUNCTIONALS = frozenset({"PBE", "SLA PW PBX PBC"})
 
 
 # ---------------------------------------------------------------------------
@@ -57,12 +65,12 @@ _FUNCTIONS_PER_ORBITAL = 40
 class Levels:
     """Energies (Ry) and occupations of the full k grid, and the edges of the tail."""
 
-    band_energy: np.ndarray             # (n_k, stored bands)
+    band_energy: np.ndarray             # (n_k, logical bands)
     energy: np.ndarray                  # (n_k, n): the lowest orbitals the tables need
     occupation: np.ndarray              # (n_k, n), as in the W model and in Sigma
     scf_occupation: np.ndarray          # (n_k, n), as in the DFT run: those of its density
     window: np.ndarray | None           # (n_k, n) weights of the external states
-    top_ry: float                       # highest occupied level
+    top_ry: float                       # highest occupied level (f > _EDGE_OCCUPATION)
     edge_ry: float
     n_stored: int
     n_internal: int                     # bands in the sum over G (number_bands_sigma)
@@ -82,33 +90,79 @@ def read_levels(wfns, wfn, meta, *, n_external: int) -> Levels:
             f"GATE w_band_tail_bands: got: first band {census['band_start']}; want: 0; why: "
             "every band left out below would be counted as part of the tail; fix: include all "
             "occupied bands of the WFN.")
+    # Gate strictly against logical (non-mesh-padded) WFN bands so carrier padding never bleeds in.
+    n_logical = int(energy.shape[1])
+    slices = getattr(wfns, "slices", None)
+    if slices is not None and getattr(slices, "b4_logical", None) is not None:
+        n_logical = min(n_logical, int(slices.b4_logical))
+    wfn_nbands = getattr(wfn, "nbands", None)
+    if wfn_nbands is not None:
+        n_logical = min(n_logical, int(wfn_nbands))
     count = int(census["band_stop"])
-    n_occ = int(np.flatnonzero((f > 1.0e-10).any(axis=0)).max()) + 1
-    top = float(energy[f > _EDGE_OCCUPATION].max())
-    edge = float(energy[:, count - 1].min()) - top
-    if n_occ >= count or not edge * RYD_TO_EV >= 15.0:
+    if count < 1 or count > n_logical:
+        raise ValueError(
+            f"GATE w_band_tail_bands: got: band_stop {count} outside {n_logical} logical WFN "
+            f"bands; want: 1 <= band_stop <= {n_logical}; why: mesh-padded carrier bands are not "
+            "physical states; fix: lower number_bands or rebuild the WFN.")
+    e_phys = np.asarray(energy[:, :n_logical], float)
+    f_phys = np.asarray(f[:, :n_logical], float)
+    occ_cols = np.flatnonzero((f_phys > 1.0e-10).any(axis=0))
+    edge_mask = f_phys > _EDGE_OCCUPATION
+    if occ_cols.size == 0 or not bool(edge_mask.any()):
+        raise ValueError(
+            "GATE w_band_tail_bands: got: no occupied bands above the occupation floor; "
+            f"want: at least one state with occupation > {_EDGE_OCCUPATION:g}; why: the closure "
+            "needs occupied states to define the tail edge; fix: check WFN occupations or set "
+            "w_band_tail = false.")
+    n_occ = int(occ_cols.max()) + 1
+    top = float(e_phys[edge_mask].max())
+    kept_top = float(e_phys[f_phys > 1.0e-10].max())
+    # Bound edge against the highest kept occupied state (including smearing tails > 1e-10)
+    # while keeping top_ry at the physical Fermi/VBM level (f > 1e-3).
+    edge = float(e_phys[:, count - 1].min()) - max(top, kept_top)
+    if n_occ >= count or not edge * RYD_TO_EV >= _EDGE_MIN_EV:
         raise ValueError(
             f"GATE w_band_tail_edge: got: {count} stored bands reaching {edge * RYD_TO_EV:.1f} eV "
-            "above the occupied states; want: at least 15 eV (about 40 eV for 1 % accuracy); "
-            "why: the tail is treated as fast; fix: raise number_bands.")
+            f"above the occupied states; want: at least {_EDGE_MIN_EV:g} eV (about 40 eV for 1 % "
+            "accuracy); why: the tail is treated as fast; fix: raise number_bands.")
     scf = np.asarray(wfn.physical_density_occupations(k="full_bz"), float)
     n = max(n_occ, int(n_external), scf.shape[1])
-    if n > energy.shape[1]:
+    if n > n_logical:
         raise ValueError(
-            f"GATE w_band_tail_bands: got: {energy.shape[1]} stored bands for {n} bands with "
+            f"GATE w_band_tail_bands: got: {n_logical} stored bands for {n} bands with "
             "electrons in the DFT run; want: all of them; why: its density fixes the potential; "
             "fix: raise number_bands.")
     # The sum over G may stop at another band than chi0.
     n_internal = int(meta.b_id_4_sigma_user)
-    window, first = None, float(energy[:, n_internal - 1].min()) - top
+    if n_internal < 1 or n_internal > n_logical:
+        gate = "sigma_band_tail_edge" if n_external else "w_band_tail_bands"
+        raise ValueError(
+            f"GATE {gate}: got: number_bands_sigma = {n_internal} outside {n_logical} logical WFN "
+            f"bands; want: 1 <= number_bands_sigma <= {n_logical}; why: mesh-padded carrier bands "
+            "are not physical states; fix: lower number_bands_sigma or raise WFN bands.")
+    sigma_edge_top = float(e_phys[:, n_internal - 1].min()) - top
+    window, first = None, sigma_edge_top
     if n_external:
+        if not sigma_edge_top * RYD_TO_EV >= _EDGE_MIN_EV:
+            raise ValueError(
+                f"GATE sigma_band_tail_edge: got: {n_internal} internal bands reaching "
+                f"{sigma_edge_top * RYD_TO_EV:.1f} eV above the occupied states; want: at least "
+                f"{_EDGE_MIN_EV:g} eV; why: omitted internal-electron bands are treated as fast; "
+                "fix: raise number_bands_sigma or set sigma_band_tail = false.")
         # The trial functions of the internal electrons are averages over the states
         # whose Sigma is wanted: those within 10 eV of the gap (or of the Fermi level).
-        e, empty = energy[:, :n_external], f[:, :n_external] < 0.5
+        e, empty = e_phys[:, :n_external], f_phys[:, :n_external] < 0.5
         bottom = float(e[empty].min()) if empty.any() else top
         reach = TRIAL_WINDOW_EV / RYD_TO_EV
         near = (e >= top - reach) & (e <= bottom + reach)
-        far = (e - top > 0.5 * first).any(axis=0)
+        if not bool(near.any()):
+            raise ValueError(
+                f"GATE sigma_band_tail_edge: got: 0 external states within {TRIAL_WINDOW_EV:g} eV "
+                "of the gap/Fermi level; want: at least one state in the external trial window; "
+                "why: averaged trial functions require states near the gap; fix: widen the "
+                "external Sigma band window around the gap or set sigma_band_tail = false.")
+        sigma_edge_kept = float(e_phys[:, n_internal - 1].min()) - max(top, kept_top)
+        far = (e - top > 0.5 * sigma_edge_kept).any(axis=0)
         if far.any():
             log.warning(
                 "states with Sigma lie close to the first band left out of the sum over G",
@@ -116,20 +170,36 @@ def read_levels(wfns, wfn, meta, *, n_external: int) -> Levels:
                     "sigma_band_tail_high_states",
                     found=("bands", f"{int(np.flatnonzero(far)[0]) + 1} to {n_external}, up to "
                            f"{(e.max() - top) * RYD_TO_EV:.0f} eV above the occupied states"),
-                    needs=f"at most half the way to that band, {0.5 * first * RYD_TO_EV:.0f} eV; "
+                    needs=f"at most half the way to that band, {0.5 * sigma_edge_kept * RYD_TO_EV:.0f} eV; "
                           "above, what the omitted bands add is off by tens of meV and more",
                     fix="raise number_bands_sigma, or do not use these bands"))
         window = np.pad(near.astype(float), ((0, 0), (0, n - n_external)))
-        window *= energy.shape[0] / window.sum()
-        first -= float(energy[:, :n][window > 0.0].max() - top)
-    return Levels(np.asarray(energy, float), np.asarray(energy[:, :n], float),
-                  np.asarray(f[:, :n], float), np.pad(scf, ((0, 0), (0, n - scf.shape[1]))),
+        window *= e_phys.shape[0] / window.sum()
+        first = float(e_phys[:, n_internal - 1].min()) - float(e_phys[:, :n][window > 0.0].max())
+        if not first * RYD_TO_EV >= _SIGMA_WINDOW_MIN_GAP_EV:
+            raise ValueError(
+                f"GATE sigma_band_tail_edge: got: lowest gap from the external trial window to "
+                f"band {n_internal} is {first * RYD_TO_EV:.1f} eV; want: at least "
+                f"{_SIGMA_WINDOW_MIN_GAP_EV:g} eV; why: the shifted resolvent requires a positive "
+                "separation between the external window and omitted bands; fix: raise "
+                "number_bands_sigma, narrow the external band window, or set sigma_band_tail = false.")
+    return Levels(np.asarray(e_phys, float), np.asarray(e_phys[:, :n], float),
+                  np.asarray(f_phys[:, :n], float), np.pad(scf, ((0, 0), (0, n - scf.shape[1]))),
                   window, top, edge, count, n_internal, first)
 
 
 # ---------------------------------------------------------------------------
 # The crystal
 # ---------------------------------------------------------------------------
+
+def _atom_states_nbytes(atom_states: btm.AtomStates | None) -> int:
+    if atom_states is None:
+        return 0
+    total = int(np.asarray(atom_states.shift).nbytes)
+    for seq in (atom_states.g, atom_states.fold, atom_states.c):
+        total += sum(int(np.asarray(arr).nbytes) for arr in seq)
+    return total
+
 
 @dataclass
 class Crystal:
@@ -142,7 +212,7 @@ class Crystal:
     grid: tuple
     levels: Levels
     blocks: OrbitalBlocks
-    hamiltonian: btm.Hamiltonian
+    hamiltonian: btm.Hamiltonian | None
     atoms: Atoms | None
     sets: list
     atom_states: btm.AtomStates | None
@@ -151,16 +221,70 @@ class Crystal:
     #: shorter waves than that.
     long_waves: float
 
-    def to_host(self) -> int:
-        """Free the devices for the W model; the tables are not needed again.  Bytes parked."""
+    def release(self) -> None:
+        """Delete all GPU arrays (and any spilled host buffers) without a D2H copy."""
+        from common.collectives import is_host_spill, release_host_spill
+
+        def _free(leaf):
+            if is_host_spill(leaf):
+                release_host_spill(leaf)
+            elif isinstance(leaf, jax.Array) and not leaf.is_deleted():
+                leaf.delete()
+
+        jax.tree.map(_free, (self.sets, self.hamiltonian, self.atoms), is_leaf=is_host_spill)
         self.sets = []
+        self.hamiltonian = None
+        self.atoms = None
+        self.atom_states = None
+        if self.blocks is not None:
+            self.blocks.own = []
+
+    def to_host(self) -> int:
+        """Free the devices for the W model via strip-chunked spill; return total host bytes."""
+        from common.collectives import is_host_spill, spill_to_host
+
+        for leaf in jax.tree.leaves(self.sets):
+            if isinstance(leaf, jax.Array) and not leaf.is_deleted():
+                leaf.delete()
+        self.sets = []
+
+        def _spill(leaf):
+            if isinstance(leaf, jax.Array):
+                return spill_to_host(leaf, delete=True)
+            return leaf
+
         self.hamiltonian, self.atoms = jax.tree.map(
-            lambda a: np.asarray(here(a)), (self.hamiltonian, self.atoms))
-        return sum(a.nbytes for a in jax.tree.leaves((self.hamiltonian, self.atoms)))
+            _spill, (self.hamiltonian, self.atoms), is_leaf=is_host_spill)
+
+        parked = 0
+        for leaf in jax.tree.leaves((self.hamiltonian, self.atoms), is_leaf=is_host_spill):
+            if is_host_spill(leaf):
+                parked += sum(int(buf.nbytes) for _, buf in leaf.shards if buf is not None)
+            elif hasattr(leaf, "nbytes"):
+                parked += int(leaf.nbytes)
+        if self.blocks is not None:
+            parked += sum(int(np.asarray(c).nbytes) for _, c in self.blocks.own)
+        parked += _atom_states_nbytes(self.atom_states)
+        return parked
 
     def to_device(self, mesh) -> None:
-        self.hamiltonian = jax.tree.map(jnp.asarray, self.hamiltonian)
-        self.atoms = jax.tree.map(lambda a: everywhere(a, mesh), self.atoms)
+        """Restore ``hamiltonian`` and ``atoms`` to device via strip-chunked H2D."""
+        from common.collectives import is_host_spill, restore_from_host
+
+        def _restore_local(leaf):
+            if is_host_spill(leaf):
+                return restore_from_host(leaf, consume=True)
+            return jnp.asarray(leaf)
+
+        def _restore_replicated(leaf):
+            if is_host_spill(leaf):
+                return restore_from_host(leaf, consume=True)
+            return everywhere(leaf, mesh)
+
+        self.hamiltonian = jax.tree.map(
+            _restore_local, self.hamiltonian, is_leaf=is_host_spill)
+        self.atoms = jax.tree.map(
+            _restore_replicated, self.atoms, is_leaf=is_host_spill)
 
 
 def here(a):
@@ -183,7 +307,51 @@ def _largest(value) -> float:
     return float(np.max(np.asarray(all_gather_processes(np.asarray([float(value)])))))
 
 
-def _sphere_radii(wfn, pseudos, tau, avec) -> np.ndarray:
+def _shortest_lattice_vector(avec: np.ndarray) -> float:
+    """Exact shortest nonzero lattice vector length ``min_{n != 0} ||n @ avec||`` (bohr)."""
+    b = np.asarray(avec, dtype=np.float64).copy()
+    # Unimodular greedy size-reduction keeps the exact lattice while shrinking search bounds.
+    for _ in range(64):
+        order = np.argsort(np.einsum("ij,ij->i", b, b))
+        b = b[order]
+        changed = False
+        for i in range(1, 3):
+            for j in range(i):
+                denom = float(np.dot(b[j], b[j]))
+                if denom > 0.0:
+                    mu = round(float(np.dot(b[i], b[j])) / denom)
+                    if mu != 0:
+                        b[i] = b[i] - mu * b[j]
+                        changed = True
+        if not changed:
+            break
+    d0 = float(np.min(np.linalg.norm(b, axis=1)))
+    bound = np.ceil(d0 * np.linalg.norm(np.linalg.inv(b), axis=0) + 1.0e-9).astype(int)
+    axes = [np.arange(-int(k), int(k) + 1) for k in bound]
+    shifts = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
+    shifts = shifts[np.any(shifts != 0, axis=1)]
+    return float(np.min(np.linalg.norm(shifts @ b, axis=1)))
+
+
+def _species_reach(sp) -> float:
+    """Outer radius (bohr) of a species' nonlocal projectors (0 for local-only species)."""
+    if int(sp.n_proj) == 0 or sp.beta_r.size == 0:
+        return 0.0
+    n_r = len(sp.r)
+    kb = int(sp.kkbeta)
+    if 0 < kb < n_r:
+        return float(sp.r[kb - 1])
+    # UPF omitted cutoff_radius_index (species.py defaults kkbeta to len(r)):
+    # find the last radial point where any projector is above 1e-12 * peak.
+    amp = np.max(np.abs(sp.beta_r), axis=0)
+    peak = float(amp.max())
+    if peak <= 0.0:
+        return 0.0
+    nz = np.flatnonzero(amp > 1.0e-12 * peak)
+    return float(sp.r[int(nz[-1])]) if nz.size > 0 else 0.0
+
+
+def _sphere_radii(wfn, pseudos, tau, avec, *, warn: bool = True) -> np.ndarray:
     """Radius (bohr) of each atom's projector sphere.
 
     The projectors end at the cutoff radius of the pseudopotential.  On the FFT grid
@@ -191,17 +359,36 @@ def _sphere_radii(wfn, pseudos, tau, avec) -> np.ndarray:
     wavelengths of that cutoff.
     """
     from psp.species import extract_species
-    reach = {int(sp.z_atomic): float(sp.r[(int(sp.kkbeta) or len(sp.r)) - 1])
-             for sp in extract_species(pseudos)}
+    reach_by_z = {int(sp.z_atomic): _species_reach(sp) for sp in extract_species(pseudos)}
     d = np.asarray(tau)[:, None] - np.asarray(wfn.atom_crys, float)[None]
     d -= np.rint(d)
     kind = np.asarray(wfn.atom_types, int)[np.argmin((d**2).sum(-1), axis=1)]
-    radii = (np.array([reach[int(z)] for z in kind])
-             + _SPHERE_MARGIN * np.pi / np.sqrt(float(wfn.ecutwfc)))
-    # A sphere must not meet its own periodic image.
-    shifts = np.stack(np.meshgrid(*[(-1, 0, 1)] * 3, indexing="ij"), -1).reshape(-1, 3)
-    images = np.linalg.norm(shifts[np.any(shifts != 0, axis=1)] @ avec, axis=1)
-    return np.minimum(radii, 0.5 * images.min() - 1.0e-6)
+    atom_reach = np.array([reach_by_z[int(z)] for z in kind], dtype=np.float64)
+    margin = _SPHERE_MARGIN * np.pi / np.sqrt(float(wfn.ecutwfc))
+    wanted = atom_reach + margin
+    # A sphere must not meet its own periodic image, nor clip inside a projector core.
+    d_min = _shortest_lattice_vector(avec)
+    limit = 0.5 * d_min - 1.0e-6
+    max_reach = float(atom_reach.max(initial=0.0))
+    if limit <= max_reach:
+        raise ValueError(
+            f"GATE band_tail_sphere: got: projector cutoff radius {max_reach:.2f} bohr >= half "
+            f"the shortest lattice vector {0.5 * d_min:.2f} bohr; want: projector spheres strictly "
+            "inside one unit cell (r_cut < 0.5 d_min); why: cutting a nonlocal projector inside "
+            "its core corrupts the closure moments; fix: use a larger supercell or harder "
+            "pseudopotentials, or set w_band_tail = false.")
+    radii = np.minimum(wanted, limit)
+    if warn and bool((radii < wanted - 1.0e-9).any()):
+        log.warning(
+            "projector sphere radius was clamped to fit half the shortest lattice vector",
+            extra=message(
+                "w_band_tail_sphere_clamped",
+                found=("clamped sphere radius", f"{float(radii.max()):.2f} bohr "
+                       f"(wanted {float(wanted.max()):.2f} bohr, core {max_reach:.2f} bohr)"),
+                needs=f"cell shortest vector > {2.0 * float(wanted.max()):.2f} bohr for full "
+                      "density-cutoff margin",
+                fix="none if accuracy is acceptable; else use a larger supercell"))
+    return radii
 
 
 @dataclass(frozen=True)
@@ -222,10 +409,18 @@ class _ProjectorRows:
             for _ in range(int(channel.natoms)):
                 block += [(c, row)] * int(channel.R)
                 row += int(channel.R)
-        axes = [np.fft.fftfreq(n, 1.0 / n).astype(int) for n in grid]
+        grid_arr = np.asarray(grid, dtype=int)
+        axes = [np.fft.fftfreq(int(n), 1.0 / int(n)).astype(int) for n in grid_arr]
         g = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
-        size = ((g @ cart) ** 2).sum(1) / e_max
-        g, size = g[size <= 1.0], np.sqrt(size[size <= 1.0])
+        # Cap e_max at the FFT box inscribed sphere and drop unpaired Nyquist planes on even axes
+        # so inversion symmetry holds and odd-l projectors stay strictly real on tight boxes.
+        nyquist = np.any(2 * np.abs(g) == grid_arr, axis=1)
+        inv_norms = np.linalg.norm(np.linalg.inv(np.asarray(cart, dtype=np.float64)), axis=0)
+        e_box = float(np.min((0.5 * grid_arr / inv_norms) ** 2))
+        e_eff = min(float(e_max), e_box)
+        size = ((g @ cart) ** 2).sum(1) / e_eff
+        keep = (~nyquist) & (size <= 1.0)
+        g, size = g[keep], np.sqrt(size[keep])
         fade = np.clip((size - _PROJECTOR_TAPER) / (1.0 - _PROJECTOR_TAPER), 0.0, 1.0)
         return cls(setup, owner, np.asarray(block).reshape(-1, 2),
                    int(np.bincount(owner).max()), g, np.cos(0.5 * np.pi * fade) ** 2)
@@ -234,20 +429,25 @@ class _ProjectorRows:
         """``(beta (n_beta, n_G), coupling (ns, ns, n_beta, n_beta))``, zero padded.
 
         The ranks work on different atoms at the same time and must run the same programs,
-        so every atom gets the same shapes; None is an atom without projectors.
+        so every atom gets the same shapes; None or a local-only atom has zero weights.
         """
         from psp.vnl_ops import build_vnl_kdata_from_kvec
-        s, ns, first = self.setup, int(self.setup.nspinor), a or 0
-        rows = np.flatnonzero(self.owner == first)
-        live = np.arange(self.n_beta) < (0 if a is None else len(rows))
-        at = np.pad(rows, (0, self.n_beta - len(rows)), mode="edge")
+        s, ns = self.setup, int(self.setup.nspinor)
+        first = 0 if a is None else int(a)
+        rows = np.empty(0, dtype=np.int64) if a is None else np.flatnonzero(self.owner == first)
+        live = np.arange(self.n_beta) < len(rows)
+        if len(rows) == 0:
+            at = np.zeros(self.n_beta, dtype=np.int64)
+        else:
+            at = np.pad(rows, (0, self.n_beta - len(rows)), mode="edge")
         one = dataclasses.replace(
             s, total_R=self.n_beta, row_beta_idx=s.row_beta_idx[at], row_l=s.row_l[at],
-            row_m=s.row_m[at], row_cil=s.row_cil[at] * live, row_atom_idx=jnp.zeros_like(at),
+            row_m=s.row_m[at], row_cil=s.row_cil[at] * live,
+            row_atom_idx=jnp.zeros(self.n_beta, dtype=jnp.int32),
             atom_tau=s.atom_tau[first:first + 1], eigts_x=s.eigts_x[first:first + 1],
             eigts_y=s.eigts_y[first:first + 1], eigts_z=s.eigts_z[first:first + 1])
         coupling = np.zeros((ns, ns, self.n_beta, self.n_beta), np.complex128)
-        if a is not None:
+        if len(rows) > 0:
             for c, start in np.unique(self.block[rows], axis=0):
                 on = np.flatnonzero((self.block[rows] == (c, start)).all(axis=1))
                 coupling[:, :, on[:, None], on[None]] = np.asarray(s.channels[c].E)[:ns, :ns]
@@ -265,7 +465,9 @@ class _Share:
     @classmethod
     def of(cls, n_atoms: int, mesh) -> "_Share":
         from common.collectives import process_rank
-        size, r = -(-n_atoms // int(mesh.size)), int(process_rank())
+        ranks = process_world(mesh)
+        size = -(-n_atoms // ranks)
+        r = 0 if ranks == 1 else int(process_rank())
         return cls(n_atoms, range(r * size, (r + 1) * size))
 
     @property
@@ -287,8 +489,23 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart):
     tau = np.asarray(setup.atom_tau)
     radii = _sphere_radii(wfn, pseudos, tau, avec)
     rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(wfn.ecutwfc))
-    points = [btm.sphere_points(tau[a or 0], radii[a or 0], grid, avec) for a in share.own]
-    n_s = int(_largest(max(len(p[0]) for p in points)))
+    # Agree any per-atom sphere_points refusal across all ranks before raising (no deadlock).
+    points, sphere_err = [], None
+    for a in share.own:
+        try:
+            points.append(btm.sphere_points(tau[a or 0], radii[a or 0], grid, avec))
+        except ValueError as exc:
+            if sphere_err is None:
+                sphere_err = str(exc)
+            points.append((np.empty(0, np.int32), np.empty((0, 3), np.float64)))
+    if _largest(1.0 if sphere_err is not None else 0.0) > 0.0:
+        raise ValueError(
+            sphere_err or (
+                f"GATE band_tail_sphere: got: projector sphere of {float(radii.max()):.2f} bohr "
+                "overlaps its own periodic image on a peer rank; want: a sphere inside one cell; "
+                "why: the nonlocal kernel is built per atom; fix: use a larger cell, or set "
+                "w_band_tail = false."))
+    n_s = int(_largest(max((len(p[0]) for p in points), default=0)))
     cells = np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid)
     own, couplings, counts = [], [], []
     for a, (index, position) in zip(share.own, points):
@@ -305,15 +522,105 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart):
     projectors = btm.Projectors(*(jnp.asarray(x) for x in (
         index, share.gather([x[2] for x in own]),
         share.gather([x[3][: rows.n_beta].real for x in own]), share.gather(couplings), cover)))
-    return projectors, own, dict(sphere_points=n_s, sphere_radius_bohr=float(radii.max()))
+    max_overlap = btm.max_atom_projector_overlap(projectors)
+    if max_overlap > _ATOM_OVERLAP_WARN:
+        log.warning(
+            "nonlocal projector spheres of neighboring atoms overlap; cross-atom V_a V_b "
+            "terms in M_2 and M_3 are omitted",
+            extra=message(
+                "w_band_tail_atom_overlap",
+                found=("max inter-atomic projector overlap", f"{max_overlap:.3g}"),
+                needs=f"below {_ATOM_OVERLAP_WARN:g} for negligible cross-atom nonlocal terms",
+                fix="verify accuracy on short covalent bonds, or use harder pseudopotentials"))
+    return projectors, own, dict(
+        sphere_points=n_s, sphere_radius_bohr=float(radii.max()), max_atom_overlap=max_overlap)
+
+
+def _qe_xc_extensions(wfn, start, mesh) -> tuple[str, ...]:
+    """Return any QE XML ``(hybrid, vdW, dftU)`` extensions agreed across ranks."""
+    explicit = getattr(start, "xc_extensions", None)
+    if explicit:
+        return tuple(str(x) for x in explicit)
+    import os
+    import xml.etree.ElementTree as ET
+    from file_io.commit_state import rank0_read_payload
+
+    start_xml = getattr(start, "xml_path", None)
+    label = str(start_xml) if start_xml else str(getattr(wfn, "filename", None) or "qe_xml")
+
+    def _read_ext():
+        xml_path = start_xml
+        if xml_path is None:
+            binding = getattr(wfn, "qe_symmetry_binding", None)
+            if binding is None:
+                resolve = getattr(wfn, "resolve_qe_symmetry", None)
+                binding = resolve() if callable(resolve) else None
+            if binding is not None:
+                xml_path = getattr(binding, "schema_path", None)
+        if not xml_path:
+            return ()
+        path_str = str(xml_path)
+        if not os.path.isfile(path_str):
+            return ()
+        root = ET.parse(path_str).getroot()
+        tags = {e.tag.split("}")[-1] for e in root.iter()}
+        return tuple(tag for tag in ("hybrid", "vdW", "dftU") if tag in tags)
+
+    return tuple(rank0_read_payload(
+        label, stage="band_tail.qe_xc_extensions", read=_read_ext, mesh=mesh))
+
+
+def _validate_hamiltonian_inputs(wfn, pseudos: dict, start, dft_dim: int, mesh) -> None:
+    """Refuse unsupported boundary, pseudopotential, functional, or QE XC extension setups."""
+    from psp.operator_checks import DENSE_H_FUNCTIONALS, _upf_flag
+
+    if dft_dim == 0:
+        raise ValueError(
+            "GATE w_band_tail_hamiltonian: got: 0D system (sys_dim = 0); want: 2D or 3D "
+            "DFT boundary; why: build_dft_potentials solves periodic 3D or 2D Poisson only and "
+            "does not rebuild isolated 0D potentials; fix: set w_band_tail = false.")
+    if start.is_hybrid or start.dft_functional not in ("", *DENSE_H_FUNCTIONALS):
+        raise ValueError(
+            f"GATE w_band_tail_hamiltonian: got: a {start.dft_functional or 'hybrid'} start; want: "
+            f"{', '.join(DENSE_H_FUNCTIONALS)}; why: the moments need the Kohn-Sham potential of "
+            "the WFN, and no other is rebuilt; fix: set w_band_tail = false.")
+    xc_ext = _qe_xc_extensions(wfn, start, mesh)
+    if xc_ext:
+        raise ValueError(
+            f"GATE w_band_tail_hamiltonian: got: QE run with {', '.join(xc_ext)}; want: plain "
+            f"{', '.join(DENSE_H_FUNCTIONALS)} without vdW, DFT+U, or hybrid extensions; why: "
+            "build_dft_potentials rebuilds semilocal PBE V_xc only; fix: set w_band_tail = false.")
+    for elem, pp in pseudos.items():
+        h = getattr(pp, "pp_header", None)
+        if h is None:
+            continue
+        raw_kind = getattr(h, "pseudo_type", None)
+        kind = str(getattr(raw_kind, "value", raw_kind) or "").strip().upper()
+        if ((raw_kind is not None and kind not in ("NC", "SL"))
+                or _upf_flag(getattr(h, "is_ultrasoft", False))
+                or _upf_flag(getattr(h, "is_paw", False))):
+            raise ValueError(
+                f"GATE w_band_tail_hamiltonian: got: {elem} UPF pseudo_type={kind or 'USPP/PAW'} "
+                "(ultrasoft or PAW); want: norm-conserving pseudopotential (NC/SL); why: the "
+                "closure moments assume overlap S = 1; fix: use norm-conserving UPFs or set "
+                "w_band_tail = false.")
+        if not start.dft_functional:
+            pp_func = " ".join(str(getattr(h, "functional", "") or "").strip().upper().split())
+            if pp_func and pp_func not in _PBE_UPF_FUNCTIONALS:
+                raise ValueError(
+                    f"GATE w_band_tail_hamiltonian: got: {elem} UPF functional {pp_func!r} with "
+                    f"no WFN functional tag; want: {', '.join(DENSE_H_FUNCTIONALS)}; why: "
+                    "build_dft_potentials evaluates PBE V_xc only; fix: use a PBE DFT start or "
+                    "set w_band_tail = false.")
 
 
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Crystal:
     """Potential of the WFN's own density, projectors, tables; and the test of all three."""
     from file_io.qe_save_reader import dft_sys_dim
-    from psp.operator_checks import DENSE_H_FUNCTIONALS, validate_operator_inputs
+    from psp.operator_checks import validate_operator_inputs
     from psp.pseudos import load_pseudopotentials_agreed
     from psp.scf_potential import build_dft_potentials
+    from psp.species import extract_species
     from psp.vnl_ops import build_vnl_setup
     from vcoul import CoulombGeometry
 
@@ -326,24 +633,33 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
     base = getattr(config, "input_dir", None) or "."
     pseudos, _ = load_pseudopotentials_agreed(
         getattr(config, "_pseudo_dir", None) or base, base, mesh=mesh_xy)
-    slab = validate_operator_inputs(
-        pseudos, wfn, int(dft_sys_dim(wfn, fallback=int(meta.sys_dim))),
-        caller="band tail").truncation_2d
+    dft_dim = int(dft_sys_dim(wfn, fallback=int(meta.sys_dim)))
     start = wfn.hybrid_metadata
-    if start.is_hybrid or start.dft_functional not in ("", *DENSE_H_FUNCTIONALS):
-        raise ValueError(
-            f"GATE w_band_tail_hamiltonian: got: a {start.dft_functional or 'hybrid'} start; want: "
-            f"{', '.join(DENSE_H_FUNCTIONALS)}; why: the moments need the Kohn-Sham potential of "
-            "the WFN, and no other is rebuilt; fix: set w_band_tail = false.")
+    _validate_hamiltonian_inputs(wfn, pseudos, start, dft_dim, mesh_xy)
+    slab = validate_operator_inputs(pseudos, wfn, dft_dim, caller="band tail").truncation_2d
     grid = tuple(int(n) for n in meta.fft_grid)
     n_r, n_k, ns = int(np.prod(grid)), len(levels.energy), int(wfn.nspinor)
     cart = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
+    ranks = process_world(mesh_xy)
+    has_nonlocal = any(int(sp.n_proj) > 0 for sp in extract_species(pseudos))
+    n_at_total = int(len(wfn.atom_types))
+    if has_nonlocal and n_at_total > 0:
+        avec = 2.0 * np.pi * np.linalg.inv(cart).T
+        radii_est = _sphere_radii(
+            wfn, pseudos, np.asarray(wfn.atom_crys, float), avec, warn=False)
+        n_at_pad_est = -(-n_at_total // ranks) * ranks
+        n_s_est = min(n_r, max(1, int(np.ceil(
+            (4.0 / 3.0) * np.pi * float(radii_est.max()) ** 3
+            / max(float(wfn.cell_volume), 1.0e-12) * n_r))))
+    else:
+        n_at_pad_est, n_s_est = 0, 0
+    per_orbital_bytes = 16.0 * (_FUNCTIONS_PER_ORBITAL * n_r + 2 * n_at_pad_est * n_s_est) * ns
     blocks = load_orbital_blocks(
-        wfn, levels.energy, mesh=mesh_xy, grid=grid,
-        per_orbital_bytes=16.0 * _FUNCTIONS_PER_ORBITAL * n_r * ns)
+        wfn, levels.energy, mesh=mesh_xy, grid=grid, per_orbital_bytes=per_orbital_bytes)
     laps.append(time.monotonic())
     rho = blocks.density(levels.scf_occupation, float(wfn.cell_volume), 2.0 if ns == 1 else 1.0)
-    v_scf, _, _ = build_dft_potentials(wfn, pseudos, jnp.asarray(rho), truncation_2d=slab)
+    v_scf, _, _ = build_dft_potentials(
+        wfn, pseudos, jnp.asarray(rho), truncation_2d=slab, build_vnl=False)
     jax.block_until_ready(v_scf)
     laps.append(time.monotonic())
 
@@ -360,8 +676,9 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
     ham = btm.Hamiltonian(jnp.asarray(btm.box_momenta(grid, cart)), jnp.asarray(cart), v_scf,
                           projectors)
     laps.append(time.monotonic())
-    n_padded = None if share is None else len(share.places) * int(mesh_xy.size)
-    theta, spill, u = blocks.tables(levels.sets, ham, n_at_padded=n_padded)
+    n_padded = None if share is None else len(share.places) * ranks
+    theta, spill, u, diag_abs, diag_sq = blocks.tables(
+        levels.sets, ham, n_at_padded=n_padded, return_diag=True)
     jax.block_until_ready(theta)
     laps.append(time.monotonic())
     atoms, kernels, atom_states, nonlocal_ = None, [None] * len(theta), None, 0.0
@@ -371,7 +688,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
             orbitals, own, n_atoms=share.n_atoms, n_r=n_r, e_ref=levels.top_ry,
             n_s=len(own[0][1]), weights=blocks.per_slot(np.stack(levels.sets)) / n_k,
             unit=levels.edge_ry, tol=_KERNEL_TOL, reduce=lambda x, _op: _largest(x),
-            gather=share.gather)
+            gather=share.gather, band_of=blocks.band_of)
         del u
         atoms = Atoms(*(jnp.asarray(x) for x in (basis.index, basis.position, basis.basis)),
                       projectors.cover)
@@ -386,23 +703,40 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
                 "band_tail_moments._SIZES.")
     laps.append(time.monotonic())
 
-    # <psi | H - eps | psi> = 0 state by state; its sum must vanish.  This catches a
-    # potential that is not the one the orbitals belong to.
+    # <psi | H - eps | psi> = 0 state by state; its sum and per-band RMS must vanish.  This
+    # catches a potential that is not the one the orbitals belong to, including sign-canceling
+    # mismatches (+U, wrong functional, mismatched pseudopotential).
     table = here(theta)
     electrons = max(float(levels.occupation.sum()) / n_k, 1.0e-12)
     residual = (float(jnp.mean(2.0 * table[0, 0, 15] - table[0, 0, 1])) + nonlocal_) / electrons
+    abs_residual = max(float(diag_abs[0]), 0.0) / electrons
+    rms_residual = float(np.sqrt(max(float(diag_sq[0]), 0.0) / electrons))
     receipt["seconds"].update(zip(
         ("  read orbitals", "  potential", "  projectors", "  tables", "  atom kernels"),
         np.diff(laps)))
-    receipt.update(hamiltonian_residual_ry=residual, nonlocal_energy_ry=nonlocal_ / electrons,
-                   orbital_remainder_ry=float(np.sqrt(spill[0] / electrons)))
-    if not abs(residual) <= _HAMILTONIAN_TOL * levels.edge_ry:
+    receipt.update(
+        hamiltonian_residual_ry=residual,
+        hamiltonian_residual_abs_ry=abs_residual,
+        hamiltonian_residual_rms_ry=rms_residual,
+        nonlocal_energy_ry=nonlocal_ / electrons,
+        orbital_remainder_ry=float(np.sqrt(max(float(spill[0]), 0.0) / electrons)))
+    tol_ry = _HAMILTONIAN_TOL * levels.edge_ry
+    if not abs(residual) <= tol_ry or not rms_residual <= 2.0 * tol_ry:
         raise ValueError(
-            f"GATE w_band_tail_hamiltonian: got: mean <H - eps> = {residual:.2e} Ry per occupied "
-            f"band; want: below {_HAMILTONIAN_TOL * levels.edge_ry:.2g}; why: the rebuilt DFT "
-            "Hamiltonian is not the one of the WFN: a k grid much coarser than that of the SCF "
-            "run, another pseudopotential, or +U; fix: a denser k grid, the pseudopotentials of "
-            "the DFT run, or w_band_tail = false.")
+            f"GATE w_band_tail_hamiltonian: got: mean <H - eps> = {residual:.2e} Ry, RMS = "
+            f"{rms_residual:.2e} Ry per occupied band; want: mean below {tol_ry:.2g} and RMS "
+            f"below {2.0 * tol_ry:.2g}; why: the rebuilt DFT Hamiltonian is not the one of the "
+            "WFN: a k grid much coarser than that of the SCF run, another pseudopotential, or +U; "
+            "fix: a denser k grid, the pseudopotentials of the DFT run, or w_band_tail = false.")
+    if abs_residual > tol_ry:
+        log.warning(
+            "per-band <H - eps> residuals exceed tolerance despite small signed mean (cancellation)",
+            extra=message(
+                "w_band_tail_hamiltonian_cancellation",
+                found=("mean |<H - eps>| / RMS",
+                       f"{abs_residual:.2e} / {rms_residual:.2e} Ry (mean {residual:.2e} Ry)"),
+                needs=f"mean |<H - eps>| <= {tol_ry:.2g} Ry",
+                fix="check that the WFN k-grid, pseudopotentials, and PBE functional match the SCF"))
     long_waves, sets = 0.5 * float(np.sqrt(wfn.ecutwfc)), []
     for t, k in zip(table, kernels):
         k = None if k is None else jnp.asarray(k)
