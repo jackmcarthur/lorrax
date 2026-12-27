@@ -50,6 +50,9 @@ _BY_MU = P(None, ("x", "y"), None)
 _EDGE_OCCUPATION = 1.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
+#: The projectors are switched off smoothly between this fraction of the density cutoff
+#: radius and the cutoff itself; a sharp end rings far outside the projector sphere.
+_PROJECTOR_TAPER = 0.8
 
 
 def band_tail_enabled(config) -> bool:
@@ -252,6 +255,9 @@ def _crystal(wfn, sym, meta, config, occ: _Occupied, *, mesh_xy, receipt) -> _Cr
     g = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
     g = g[((g @ cart) ** 2).sum(1) <= e_max]
     z = build_vnl_kdata_from_kvec(np.zeros(3), g, setup).Z
+    reach = np.sqrt(((g @ cart) ** 2).sum(1) / e_max)
+    ramp = np.clip((reach - _PROJECTOR_TAPER) / max(1.0 - _PROJECTOR_TAPER, 1.0e-9), 0.0, 1.0)
+    z = z * jnp.asarray(np.cos(0.5 * np.pi * ramp) ** 2)[None]
     coupling = np.asarray(build_dense_E_super(setup))
     owner = np.asarray(setup.row_atom_idx)
     v0 = v_scf - occ.top_ry
