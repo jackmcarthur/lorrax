@@ -244,9 +244,8 @@ class Response:
             for kappa in range(4):
                 self.main[p + kappa] = add(ops, self.main[p + kappa], -1.0,
                                            (1.0, self.pull[kappa]))
-        return dict(pull=self.pull if self.tail is not None else [],
-                    main=half(ops, self.h, self.main), first=half(ops, self.h, self.first),
-                    second=half(ops, self.h, self.second))
+        return dict(pull=self.pull, main=half(ops, self.h, self.main),
+                    first=half(ops, self.h, self.first), second=half(ops, self.h, self.second))
 
 
 def half(ops: DenseOps, h, family) -> list:

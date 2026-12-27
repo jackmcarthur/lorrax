@@ -168,7 +168,7 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
     """Moments of the omitted bands, energies over ``unit``, ready to be inverted.
 
     ``closure[kappa]`` counts all bands, between orthonormal fields; ``stored[kappa]`` the
-    stored ones, between centroids; both lists are emptied.  Where the omitted bands carry
+    stored ones, between centroids (between fields if ``h`` is None); both lists are emptied.  Where the omitted bands carry
     almost no weight (long waves) the difference is mostly error, and a resolvent built from
     it alone is arbitrary.  A small part of what was subtracted, spread over energies like the
     tail of a long wave, makes every direction definite (:data:`_REGULAR_CHOICES`).  Then
@@ -181,7 +181,8 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
     """
     bare, removed = [], None
     for kappa in range(4):
-        low = ops.herm(ops.mm(h, ops.mm(stored.pop(0), h), ta="C"))
+        low = stored.pop(0)
+        low = low if h is None else ops.herm(ops.mm(h, ops.mm(low, h), ta="C"))
         removed = low if removed is None else removed
         scale = 1.0 / unit**kappa
         bare.append(ops.herm(ops.lin((scale, closure.pop(0)), (-scale, low))))

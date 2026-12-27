@@ -58,14 +58,21 @@ def make_kernel(crystal, wfn, mesh_xy) -> Kernel:
         np.asarray(wfn.bvec, float))))
 
 
-def linear_potential(change, kernel: Kernel, *, blat: float, slab: bool, only_xc: bool = False):
-    """The first-order Hartree and xc potential (Ry) of a change of the density.
+def linear_potential(change, kernel: Kernel, *, blat: float, slab: bool, only: str = ""):
+    """The first-order Hartree and xc potential (Ry) of a change of the density; ``only`` one of
+    ``"hartree"`` and ``"xc"`` leaves out the other.
 
     Symmetric: ``sum_r a K[b] = sum_r b K[a]``.
     """
     from common.fft_helpers import local_fftn3, local_ifftn3
     from psp.dft_operators import poisson_potential_from_rhoG
     from psp.xc import compute_V_xc, pbe_functional
+
+    def hartree():
+        return jnp.real(poisson_potential_from_rhoG(
+            local_fftn3(change, norm="ortho"), kernel.bdot, kernel.bvec, blat, truncation_2d=slab))
+    if only == "hartree":
+        return hartree()
     functional, level = pbe_functional()
     core = jnp.real(local_ifftn3(kernel.core_g))
 
@@ -73,10 +80,7 @@ def linear_potential(change, kernel: Kernel, *, blat: float, slab: bool, only_xc
         return compute_V_xc(rho, local_fftn3(rho - core) + kernel.core_g, kernel.g_cart,
                             functional, level)
     _, xc = jax.jvp(v_xc, (kernel.density,), (change,))
-    if only_xc:
-        return xc
-    return xc + jnp.real(poisson_potential_from_rhoG(
-        local_fftn3(change, norm="ortho"), kernel.bdot, kernel.bvec, blat, truncation_2d=slab))
+    return xc if only == "xc" else xc + hartree()
 
 
 # ---------------------------------------------------------------------------
@@ -93,13 +97,15 @@ def _grid_program(mesh, grid):
 
 @lru_cache(maxsize=4)
 def _source_program(mesh, grid, blat: float, slab: bool):
-    """``scale K[density] psi``."""
+    """``scale (K[density] + v_H[charge]) psi``."""
     _, to_sphere = _transforms(grid)
 
-    def local(psi, density, index, kernel, scale):
-        v = scale * linear_potential(density, kernel, blat=blat, slab=slab).reshape(-1)
+    def local(psi, density, charge, index, kernel, scale):
+        v = linear_potential(density, kernel, blat=blat, slab=slab)
+        v = scale * (v + linear_potential(charge, kernel, blat=blat, slab=slab, only="hartree"))
+        v = v.reshape(-1)
         return lax.map(lambda x: to_sphere(v * x[0], x[1]), (psi, index))
-    return _compiled(mesh, local, (_BY_ROW, *([_REP] * 4)), _BY_ROW)
+    return _compiled(mesh, local, (_BY_ROW, *([_REP] * 5)), _BY_ROW)
 
 
 @lru_cache(maxsize=4)
@@ -231,13 +237,17 @@ class Relaxation:
             self.kernel, self.scale)
         return self.empty(y), density
 
-    def solve(self, rhs, density, *, tol: float = 1.0e-7, max_steps: int = 200) -> tuple:
+    def solve(self, rhs, density, charge=None, *, tol: float = 1.0e-7,
+              max_steps: int = 200) -> tuple:
         """``z`` as rows, its density ``n_z`` and ``(steps, relative residual)``.
 
         ``rhs`` are the rows ``R_i``, ``density`` is ``n_e`` on the grid (plain sums over points).
+        ``charge`` is the density of explicit terms that see the Hartree potential alone.
         """
+        charge = np.zeros(density.shape) if charge is None else charge
         source = _source_program(self.mesh, self.grid, self.blat, self.slab)(
-            self.psi, self.put(density.reshape(self.grid)), self.index, self.kernel, self.scale)
+            self.psi, self.put(density.reshape(self.grid)), self.put(charge.reshape(self.grid)),
+            self.index, self.kernel, self.scale)
         r = -1.0 * self.empty(rhs + source)
         x, size = jnp.zeros_like(r), self.dot(r, r)
         first, steps = size, 0
@@ -276,12 +286,15 @@ class Relaxation:
             left, right, self.index, self.k_crys, self.ham.projectors, moved)
         return np.asarray(here(density)), np.asarray(here(grad))
 
-    def local_gradient(self, density) -> np.ndarray:
-        """``dE/dR`` of ``sum_r density dV``, ``V`` the local ionic potential, and through the core
-        charge in the xc potential."""
+    def local_gradient(self, density, charge=None) -> np.ndarray:
+        """``dE/dR`` of ``sum_r (density + charge) dV``, ``V`` the local ionic potential.
+
+        The xc potential, which moves with the core charge, is seen by ``density`` alone."""
         from psp.ionic_gspace import ionic_gradient
         weight = jnp.asarray(density.reshape(self.grid))
         kernel = jax.tree.map(here, self.kernel)
-        core = linear_potential(weight, kernel, blat=self.blat, slab=self.slab, only_xc=True)
+        core = linear_potential(weight, kernel, blat=self.blat, slab=self.slab, only="xc")
+        if charge is not None:
+            weight = weight + jnp.asarray(charge.reshape(self.grid))
         return ionic_gradient(self.wfn, self.crystal.mean_field[1], self.grid, weight, core,
                               truncation_2d=self.slab)

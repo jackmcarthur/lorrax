@@ -143,11 +143,12 @@ def nonlocal_action(psi, k_crys, projectors: Projectors):
     return spread(jnp.einsum("nsax,axr->nsar", on, beta) * jnp.conj(phase), cover)
 
 
-def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian):
+def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian, extra=None):
     """:data:`ORBITAL_FUNCTIONS` of a block of orbitals: ``(N_ORB, nb, ns, n_r)``.
 
     ``coeff`` ``(nb, ns, n_G)`` are plane-wave coefficients, ``index`` ``(n_G,)`` their flat
-    cells in the box (pads outside it).
+    cells in the box (pads outside it).  ``extra`` ``(nb, ns, n_r)`` is ``(H - eps) psi`` of states
+    that are not eigenstates with energy ``eps``: ``p`` then stands for ``extra - V_nl psi``.
     """
     grid = ham.v_loc.shape
     full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
@@ -166,6 +167,8 @@ def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian):
     if ham.projectors is not None:
         p = -nonlocal_action(psi.reshape(*psi.shape[:2], n_r), k_crys, ham.projectors
                              ).reshape(psi.shape)
+    if extra is not None:
+        p = p + extra.reshape(psi.shape)
     p_g = to_g(p)
     grads = [to_r(ik[a] * c_box) for a in range(3)]
     out = [psi, p, *grads, to_r(t * p_g) + ham.v_loc * p]

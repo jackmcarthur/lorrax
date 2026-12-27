@@ -1,21 +1,25 @@
-"""The closure's part of the RPA force: the program of the closure moments, run backwards.
+"""The closure's part of a many-body force: the program of the closure moments, run backwards.
 
-The energy changes with the closure moments by ``dE = sum_q sum_kappa Tr[s_kappa dM_kappa]``
+The scalar changes with the closure moments by ``dE = sum_q sum_kappa Tr[s_kappa dM_kappa]``
 (:mod:`gw.rpa_algebra`).  Contracted with the ``s_kappa`` and summed over q, the fields leave tables
 on the FFT grid and matrices on the atoms' spheres (:func:`gw.band_tail_fields.pull_block`), so
 
-    L = (1/N_k) sum_ik f_ik  { sum_IJ int T_IJ(r) Re g_I^* g_J  +  sum_atoms <psi_ik| Q_atom |psi_ik> } .
+    L = sum_ik w_ik  { sum_IJ int T_IJ(r) Re g_I^* g_J  +  sum_atoms <psi_ik| Q_atom |psi_ik> } .
 
 This module differentiates L, exactly as the closure is computed: with respect to
 
 * the orbitals: right-hand sides ``R_i`` for the empty part of ``dpsi_i``, and the operator that
   belongs to rotations among the occupied orbitals, ``d/dE_i`` of the same form;
+* ``(H - E) psi``, which the closure takes to be zero.  States that do NOT follow the Hamiltonian,
+  the external states of a self-energy, see its change through this one;
 * the local potential on the grid;
 * the positions of the projectors.  The commutator ``[V_NL, F]`` does not vanish, so the closure
-  changes when an atom moves even if no orbital does: 1 to 2 % of the force in silicon.
+  changes when an atom moves even if no orbital does: 1 to 2 % of the RPA force in silicon.
 
 In the atomic matrices one leg of every pair is the varied function.  It lies outside the small
 basis made for the matrices themselves, so that leg is kept on all points of the sphere.
+
+:func:`orbital_sets` makes the tables of states that are not bands, for the way forwards.
 """
 from __future__ import annotations
 
@@ -30,21 +34,40 @@ from jax.sharding import PartitionSpec as P
 
 from common import collectives
 
-from . import band_tail as bt, band_tail_fields as btf, band_tail_moments as btm
+from . import band_tail_fields as btf, band_tail_moments as btm
 from .band_tail_crystal import here
 from .band_tail_orbitals import _summed
-from .rpa_rows import _BY_ROW, _REP, _compiled, _everywhere, combine, overlaps
+from .rpa_rows import _BY_ROW, _REP, _compiled, _everywhere, _transforms, combine, overlaps
+
+
+@dataclass
+class ClosureStates:
+    """The states a closure is taken over."""
+
+    rows: jax.Array                     # (n_k, n, n_G)
+    energy: np.ndarray                  # (n_k, n), Ry
+    weight: np.ndarray                  # (n_k, n), any sign, everything included
+    atoms: btf.Atoms | None             # the spheres with the basis made for these states
+    extra: jax.Array | None = None      # rows of (H - E) psi where it is not zero
 
 
 @dataclass
 class ClosureResponse:
-    """``dL = sum_i 2 Re <dpsi_i|rhs_i> + 2 Re <psi_i|dH|chi_i> + sum_r potential dV + projector dR``."""
+    """``dL = sum_i 2 Re <dpsi_i|rhs_i> + sum_ij 2 Re <psi_i|dH|psi_j> <psi_j|slope_i> / 2``
+    ``+ sum_i 2 Re <d[(H - E) psi_i]|beside_i> + sum_r potential dV + projector dR``."""
 
-    rhs: jax.Array                      # rows of the occupied orbitals
-    chi: jax.Array
+    rhs: jax.Array                      # rows
+    slope: jax.Array
+    beside: jax.Array
     potential: np.ndarray               # (n_r,)
     projector: np.ndarray               # (n_at, 3), Ry / bohr
     value: float                        # L itself
+
+    def rotation(self, rows, mesh_xy):
+        """``chi`` with ``sum_i 2 Re <psi_i|dH|chi_i>`` for rotations among these states."""
+        from .band_tail_algebra import _herm_program
+        mix = overlaps(rows, self.slope, mesh_xy)                   # <psi_m| dQ/dE |psi_n>
+        return 0.5 * combine(_herm_program(mesh_xy)(mix), rows, mesh_xy, conj=True)
 
 
 def _powers(d):
@@ -105,23 +128,27 @@ def _gradient_program(mesh, grid):
     from runtime.tiles import static_cap_bytes, tile_units
     n_r = int(np.prod(grid))
 
-    def local(rows, index, k_crys, energy, weight, ham, table, atoms, powers, half, e_ref):
+    def local(rows, extra, index, k_crys, energy, weight, ham, table, atoms, powers, half, e_ref):
         n_k, n, n_g = rows.shape
         own = lax.axis_index(("x", "y")) * n + jnp.arange(n)
         few = tile_units(16.0 * 4 * btm.N_ORB * n_r, n, balanced=True,
                          cap_bytes=static_cap_bytes(0.15))
         tables = jnp.stack([table, _slope_table(table)])
 
-        def orbitals(c, k, ix, eps):
-            def make(c, v_loc, beta):
+        to_grid, _ = _transforms(grid)
+
+        def orbitals(c, extra, k, ix, eps):
+            def make(c, extra, v_loc, beta):
                 projectors = None if beta is None else ham.projectors._replace(beta=beta)
                 return btm.orbital_functions(
-                    c[:, None], ix, k, eps, ham._replace(v_loc=v_loc, projectors=projectors))
-            return jax.vjp(make, c, ham.v_loc, None if atoms is None else ham.projectors.beta)
+                    c[:, None], ix, k, eps, ham._replace(v_loc=v_loc, projectors=projectors),
+                    extra=to_grid(extra, ix))
+            return jax.vjp(make, c, extra, ham.v_loc,
+                           None if atoms is None else ham.projectors.beta)
 
         def one(carry, args):
-            c, eps, w, k, ix = args
-            g, back = orbitals(c, k, ix, eps)
+            c, more, eps, w, k, ix = args
+            g, back = orbitals(c, more, k, ix, eps)
             spread = jnp.zeros((2, 2, few, 1, n_r), g.dtype)
             atomic, b_bar, c_bar = 0.0, carry[2], carry[3]
             if atoms is not None:
@@ -142,14 +169,14 @@ def _gradient_program(mesh, grid):
                     jnp.conj(g[0]) * x[0] + jnp.conj(btm.remainder(g)) * x[1]), axis=(1, 2))
                 return jnp.sum(w * (btm.table_values(t[None], g)[0] + linear))
             value = jnp.sum(w * (btm.table_values(table[None], g)[0] + atomic))
-            dc, dv, dbeta = back(jax.grad(form)(g, tables[0], spread[0]))
-            slope, _, _ = back(jax.grad(form)(g, tables[1], spread[1]))
+            dc, beside, dv, dbeta = back(jax.grad(form)(g, tables[0], spread[0]))
+            slope = back(jax.grad(form)(g, tables[1], spread[1]))[0]
             v_bar, beta_bar = carry[0] + dv, carry[1]
             if atoms is not None:
                 beta_bar = beta_bar + dbeta
             # dL = Re sum (dc) dcoeff = 2 Re <dcoeff|R>
             return ((v_bar, beta_bar, b_bar, c_bar, carry[4] + value),
-                    (0.5 * jnp.conj(dc), 0.5 * jnp.conj(slope)))
+                    tuple(0.5 * jnp.conj(x) for x in (dc, slope, beside)))
 
         def batches(a, axis=1):
             pad = [(0, 0)] * a.ndim
@@ -162,15 +189,13 @@ def _gradient_program(mesh, grid):
                 0.0 if atoms is None else jnp.zeros_like(powers[0]),
                 0.0 if atoms is None else jnp.zeros((
                     powers[0].shape[0], *(powers[0].shape[1] // 3,) * 2)), 0.0)
-        total, (rhs, slope) = lax.scan(one, zero, (
-            batches(rows), batches(energy[:, own]), batches(weight[:, own]),
+        total, out = lax.scan(one, zero, (
+            batches(rows), batches(extra), batches(energy[:, own]), batches(weight[:, own]),
             jnp.repeat(k_crys, m, axis=0), jnp.repeat(index, m, axis=0)))
-        rhs, slope = (x.reshape(n_k, m * few, n_g)[:, :n] for x in (rhs, slope))
-        return rhs, slope, jax.tree.map(
-            lambda a: ordered_psum(jnp.asarray(a), ("x", "y")), total)
-    rep = _REP
-    return _compiled(mesh, local, (_BY_ROW, *([rep] * 10)),
-                     (_BY_ROW, _BY_ROW, (rep, rep, rep, rep, rep)))
+        return (tuple(x.reshape(n_k, m * few, n_g)[:, :n] for x in out),
+                jax.tree.map(lambda a: ordered_psum(jnp.asarray(a), ("x", "y")), total))
+    return _compiled(mesh, local, (_BY_ROW, _BY_ROW, *([_REP] * 10)),
+                     ((_BY_ROW,) * 3, (_REP,) * 5))
 
 
 @partial(jax.jit, static_argnames=("grid",))
@@ -211,60 +236,54 @@ def _projector_part(crystal, b_bar, c_bar, mesh_xy) -> tuple:
             _summed(potential, mesh_xy).reshape(-1))
 
 
-def closure_response(energy, occupied, spheres, mesh_xy, *, lap=None) -> ClosureResponse:
-    """``energy`` a :class:`gw.rpa_energy.RpaEnergy` with its derivative weights, ``occupied`` the
-    :class:`gw.rpa_rows.Orbitals` the result refers to."""
-    lap = lap or bt.Laps({})
-    crystal, fields, levels = energy.crystal, energy.potentials, energy.levels
-    atoms, ham, grid, n_r = crystal.atoms, crystal.hamiltonian, crystal.grid, int(
-        np.prod(crystal.grid))
+def closure_response(preparation, pull, states: ClosureStates, spheres) -> ClosureResponse:
+    """``pull``: four stores ``(n_q, nu, mu)`` of ``s_kappa``, weights of q included."""
+    prep, mesh = preparation, preparation.mesh
+    crystal, fields, atoms = prep.crystal, prep.potentials, states.atoms
+    ham, grid, n_r = crystal.hamiltonian, crystal.grid, int(np.prod(crystal.grid))
     acc = btf.empty_pull_program(
-        mesh_xy, n_r, None if atoms is None else tuple(atoms.basis.shape), True)()
-    for iq, (f, paired) in enumerate(energy.fields):
-        i, pull = energy.pull[iq]
-        s = bt._weighted_program(mesh_xy, paired)(pull, np.int32(i), np.float64(1.0))
+        mesh, n_r, None if atoms is None else tuple(atoms.basis.shape), True)()
+    for iq, (f, paired) in enumerate(prep.fields):
+        s = _pull_matrices(mesh, paired)(*(x.get_device(iq, iq + 1) for x in pull))
         acc = btf.pull_program(
-            mesh_xy, fields.plan, fields.block(paired), paired, atoms is not None, True)(
+            mesh, fields.plan, fields.block(paired), paired, atoms is not None, True)(
                 acc, collectives.restore_from_host(f), s, fields.waves(iq)[0], atoms)
-    lap("closure: tables", acc)
-    table, constant, half = jax.tree.map(here, btf.finish_pull_program(mesh_xy)(acc))
+    table, constant, half = jax.tree.map(here, btf.finish_pull_program(mesh)(acc))
     del acc
     table = btf.fold_constant(table[:1], constant[:1], None, None, ham.g_cart, grid=grid,
                               long_waves=crystal.long_waves)[0][0]
-    powers = None
+    powers, put = None, partial(_everywhere, mesh=mesh)
     if atoms is not None:
-        share, rows, own = crystal.projector_source
-        local = btf.Atoms(*map(here, atoms))
-        half = _fold_constant_half(half[0], constant[0], local, ham.g_cart, n_r, grid=grid,
-                                   long_waves=crystal.long_waves)
-        powers = tuple(_everywhere(share.gather([np.real(np.asarray(x)) for x in part]), mesh_xy)
+        share, _, own = crystal.projector_source
+        half = _fold_constant_half(half[0], constant[0], btf.Atoms(*map(here, atoms)), ham.g_cart,
+                                   n_r, grid=grid, long_waves=crystal.long_waves)
+        powers = tuple(put(share.gather([np.real(np.asarray(x)) for x in part]))
                        for part in ([x[3] for x in own], [x[4][:, 0, 0] for x in own]))
-        half = _everywhere(np.asarray(half), mesh_xy)
-    put = partial(_everywhere, mesh=mesh_xy)
-    n, n_k = occupied.rows.shape[1], len(levels.energy)
-    weight = np.zeros((n_k, n))
-    m = min(n, levels.occupation.shape[1])
-    weight[:, :m] = levels.occupation[:, :m] / n_k
-    ham_everywhere = jax.tree.map(lambda a: put(np.asarray(here(a))), ham)
-    rhs, slope, (v_bar, beta_bar, b_bar, c_bar, value) = _gradient_program(mesh_xy, grid)(
-        occupied.rows, *(put(a) for a in (spheres.index, spheres.k_crys, occupied.energy,
-                                          weight * occupied.live)),
-        ham_everywhere, put(np.asarray(table)), atoms, powers, half,
-        put(np.float64(levels.top_ry)))
-    lap("closure: orbitals", rhs)
+        half = put(np.asarray(half))
+    extra = jnp.zeros_like(states.rows) if states.extra is None else states.extra
+    rows, (v_bar, beta_bar, b_bar, c_bar, value) = _gradient_program(mesh, grid)(
+        states.rows, extra, *(put(a) for a in (spheres.index, spheres.k_crys, states.energy,
+                                               states.weight)),
+        jax.tree.map(lambda a: put(np.asarray(here(a))), ham), put(np.asarray(table)), atoms,
+        powers, half, put(np.float64(crystal.levels.top_ry)))
     v_bar, projector = np.asarray(here(v_bar)).reshape(-1), np.zeros((0, 3))
     if atoms is not None:
-        b_bar = np.array(here(b_bar))
-        beta_bar = np.asarray(here(beta_bar))
+        b_bar, beta_bar = np.array(here(b_bar)), np.asarray(here(beta_bar))
         b_bar[:, :beta_bar.shape[1]] += beta_bar                    # the tables' V_NL psi
         b_bar *= np.asarray(btf._live_points(btf.Atoms(*map(here, atoms))))[:, None]
-        projector, more = _projector_part(crystal, jnp.asarray(b_bar), here(c_bar), mesh_xy)
+        projector, more = _projector_part(crystal, jnp.asarray(b_bar), here(c_bar), mesh)
         v_bar = v_bar + more
-        lap("closure: projectors")
-    mix = overlaps(occupied.rows, slope, mesh_xy)                   # <psi_m| dQ/dE |psi_n>
-    from .band_tail_algebra import _herm_program
-    chi = 0.5 * combine(_herm_program(mesh_xy)(mix), occupied.rows, mesh_xy, conj=True)
-    return ClosureResponse(rhs, chi, v_bar, projector, float(here(value)))
+    return ClosureResponse(*rows, v_bar, projector, float(here(value)))
+
+
+@lru_cache(maxsize=4)
+def _pull_matrices(mesh, real: bool):
+    from jax.sharding import NamedSharding
+
+    def stack(*parts):
+        x = jnp.concatenate(parts)
+        return jnp.real(x) if real else x + 0j
+    return jax.jit(stack, out_shardings=NamedSharding(mesh, P(None, "x", "y")))
 
 
 @partial(jax.jit, static_argnames=("n_r", "grid", "long_waves"))
@@ -276,3 +295,98 @@ def _fold_constant_half(half, constant, atoms, g_cart, n_r, *, grid, long_waves)
     return half + 0.5 * (
         a[..., None] * one[None, :, None, :]
         + live[None, ..., None] * jnp.einsum("kas,asr->kar", a, atoms.basis)[:, :, None, :])
+
+
+# ---------------------------------------------------------------------------
+# Tables of states that are not bands
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=4)
+def _table_program(mesh, grid):
+    from lxkit import ordered_psum
+    from runtime.tiles import static_cap_bytes, tile_units
+    n_r = int(np.prod(grid))
+
+    def local(rows, extra, index, k_crys, energy, weights, ham, at):
+        n_k, n, n_g = rows.shape
+        own = lax.axis_index(("x", "y")) * n + jnp.arange(n)
+        few = tile_units(16.0 * 2 * btm.N_ORB * n_r, n, balanced=True,
+                         cap_bytes=static_cap_bytes(0.15))
+        to_grid, _ = _transforms(grid)
+
+        def one(theta, args):
+            c, more, eps, w, k, ix = args
+            g = btm.orbital_functions(c[:, None], ix, k, eps, ham, extra=to_grid(more, ix))
+            theta, _ = btm.add_tables(theta, jnp.zeros(w.shape[1]), g, w.T)
+            on = None if at is None else jnp.stack([g[0], btm.remainder(g)])[:, :, 0][..., at]
+            return theta, None if at is None else jnp.moveaxis(on, 1, 0)
+
+        def batches(a):
+            a = jnp.pad(a, [(0, 0), (0, -n % few)] + [(0, 0)] * (a.ndim - 2))
+            return a.reshape(-1, few, *a.shape[2:])
+        m = -(-n // few)
+        zero = jnp.zeros((weights.shape[2], btm.N_LEFT, btm.N_ORB, n_r))
+        theta, on = lax.scan(one, zero, (
+            batches(rows), batches(extra), batches(energy[:, own]), batches(weights[:, own]),
+            jnp.repeat(k_crys, m, axis=0), jnp.repeat(index, m, axis=0)))
+        if at is not None:                                          # (own state, k, 2, atom, point)
+            on = on.reshape(n_k, m * few, *on.shape[2:])[:, :n]
+            on = lax.all_gather(jnp.moveaxis(on, 1, 0), ("x", "y"), axis=0, tiled=True)
+        return ordered_psum(theta, ("x", "y")), on
+    return _compiled(mesh, local, (_BY_ROW, _BY_ROW, *([_REP] * 6)), (_REP, _REP))
+
+
+def orbital_sets(preparation, states: ClosureStates, weights, spheres, *, unit: float) -> tuple:
+    """``(Atoms, [OrbitalSet])`` for ``weights`` ``(set, n_k, n)``, all of them positive.
+
+    As :func:`gw.band_tail_crystal.build_crystal` does for occupied bands; ``states.weight`` and
+    ``states.atoms`` are not read.  ``unit`` (Ry) is the edge of these states' transitions.
+    """
+    from .band_tail_crystal import _KERNEL_TOL, _largest, everywhere
+    prep, mesh = preparation, preparation.mesh
+    crystal, put = prep.crystal, partial(_everywhere, mesh=preparation.mesh)
+    grid, ham, levels = crystal.grid, crystal.hamiltonian, crystal.levels
+    n_k, n = states.energy.shape
+    extra = jnp.zeros_like(states.rows) if states.extra is None else states.extra
+    at = None if crystal.projector_source is None else put(np.asarray(here(ham.projectors.index)))
+    theta, on = _table_program(mesh, grid)(
+        states.rows, extra, *(put(a) for a in (
+            spheres.index, spheres.k_crys, states.energy, np.moveaxis(np.asarray(weights), 0, 2))),
+        jax.tree.map(lambda a: put(np.asarray(here(a))), ham), at)
+    theta, atoms, kernels = here(theta), None, [None] * len(weights)
+    if at is not None:
+        share, _, own = crystal.projector_source
+        on = np.asarray(here(on))                                   # (n, k, 2, atom, point)
+        u = [np.moveaxis(on[:, :, :, a or 0], 2, 0).transpose(0, 2, 1, 3).reshape(
+            2, n_k * n, 1, -1) for a in share.own]
+        basis, kernels, _, left_out = btm.sphere_kernels(
+            (spheres.k_crys, np.repeat(np.arange(n_k), n), states.energy.reshape(-1), u), own,
+            n_atoms=share.n_atoms, n_r=int(np.prod(grid)), e_ref=levels.top_ry,
+            weights=np.asarray(weights).reshape(len(weights), -1), n_s=len(own[0][1]), unit=unit,
+            tol=_KERNEL_TOL, reduce=lambda x, _op: _largest(x), gather=share.gather)
+        if not left_out <= 10.0 * _KERNEL_TOL:
+            raise ValueError(
+                f"GATE sigma_density_orbitals: got: {left_out:.1e} of the external states' weight on "
+                f"a projector sphere left out; want: below {10.0 * _KERNEL_TOL:g}; why: the local "
+                "basis is too small for them; fix: fewer external states.")
+        atoms = btf.Atoms(*(jnp.asarray(x) for x in (basis.index, basis.position, basis.basis)),
+                          jnp.asarray(here(ham.projectors.cover)))
+    out = []
+    for t, k in zip(theta, kernels):
+        k = None if k is None else jnp.asarray(k)
+        constant = btf.constant_field_rows(t, k, atoms, jnp.asarray(ham.g_cart), grid=grid,
+                                           long_waves=crystal.long_waves)
+        out.append(btf.OrbitalSet(*jax.tree.map(lambda x: everywhere(x, mesh), (t, constant, k))))
+    return jax.tree.map(lambda x: everywhere(x, mesh), atoms), out
+
+
+def moments_of_sets(preparation, atoms, sets) -> object:
+    """Closure moments of :func:`orbital_sets`: a store, row ``(4 set + kappa) n_q + iq``."""
+    prep, mesh, fields = preparation, preparation.mesh, preparation.potentials
+    store = prep.store(4 * len(sets) * prep.n_q)
+    for iq, (f, paired) in enumerate(prep.fields):
+        m = btf.moment_program(
+            mesh, fields.plan, fields.block(paired), paired, len(sets), atoms is not None)(
+                collectives.restore_from_host(f), fields.waves(iq)[0], tuple(sets), atoms)
+        prep.put_moments(store, iq, m)
+    return store

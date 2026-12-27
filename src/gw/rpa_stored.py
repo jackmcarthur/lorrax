@@ -30,7 +30,7 @@ import numpy as np
 
 from common import collectives
 
-from . import band_tail as bt, band_tail_algebra as algebra
+from . import band_tail_algebra as algebra
 from .rpa_algebra import N_POWERS
 from .rpa_rows import (
     Hamiltonian, Orbitals, Sandwich, add_rotation, combine, grid_place, load_orbitals, overlaps,
@@ -55,34 +55,35 @@ class States:
         return len(self.spheres.k_crys)
 
 
-def load_states(energy, wfn, meta, mesh_xy) -> States:
-    """``energy`` is a :class:`gw.rpa_energy.RpaEnergy` made with ``derivative = True``."""
-    levels, fields = energy.levels, energy.potentials
-    n_occ = int(np.flatnonzero((levels.occupation > 1e-10).any(axis=0)).max()) + 1
-    spheres = read_spheres(wfn, meta)
+def load_states(preparation) -> States:
+    """From a :class:`gw.rpa_energy.Preparation` made with ``keep_fields = True``."""
+    prep = preparation
+    levels, fields, mesh = prep.levels, prep.potentials, prep.mesh
+    spheres = read_spheres(prep.wfn, prep.meta)
     scale = 1.0 / np.sqrt(np.prod(spheres.grid))
-    occupied, bands = (load_orbitals(wfn, spheres, levels.band_energy, n, meta, mesh_xy, scale=scale)
-                       for n in (n_occ, levels.n_stored))
-    rows = jnp.concatenate([collectives.restore_from_host(f) for f, _ in energy.fields])
+    occupied, bands = (load_orbitals(prep.wfn, spheres, levels.band_energy, n, prep.meta, mesh,
+                                     scale=scale) for n in (prep.n_occ, levels.n_stored))
+    rows = jnp.concatenate([collectives.restore_from_host(f) for f, _ in prep.fields])
     run = Sandwich(spheres, fields.q, np.moveaxis(fields.g, 1, 2), fields.live,
-                   grid_place(fields.q, spheres.kgrid), mesh_xy)
+                   grid_place(fields.q, spheres.kgrid), mesh)
     return States(spheres, occupied, bands, rows, run,
-                  Hamiltonian(energy.crystal.hamiltonian, spheres, mesh_xy), levels.top_ry, mesh_xy)
+                  Hamiltonian(prep.crystal.hamiltonian, spheres, mesh), levels.top_ry, mesh)
 
 
-class Occupied:
-    """The inner states of chi0."""
+class Inner:
+    """Inner states of a sum, each with its own weight: ``sum_i |psi_i> w_i f(E_i) <psi_i|``."""
 
-    def __init__(self, states: States):
-        self.states, self.rows = states, states.occupied.rows
-        self.energy = states.occupied.energy - states.top_ry
-        self.points = collectives.transpose_xy(states.occupied.points, states.mesh)
+    def __init__(self, orbitals: Orbitals, top_ry: float, mesh, weight=None):
+        self.orbitals, self.rows = orbitals, orbitals.rows
+        self.energy = orbitals.energy - top_ry
+        self.weight = np.ones(self.energy.shape) if weight is None else np.asarray(weight, float)
+        self.points = collectives.transpose_xy(orbitals.points, mesh)
 
     def weights(self, f) -> np.ndarray:
-        return states_weight(self.states.occupied, f(self.energy))
+        return states_weight(self.orbitals, self.weight * f(self.energy))
 
     def matrix(self, f):
-        """``M`` with ``sum_i psi_i f(E_i) psi_i(r_mu)^* = sum_i conj(M[mu, i]) psi_i``."""
+        """``M`` with ``sum_i psi_i w_i f(E_i) psi_i(r_mu)^* = sum_i conj(M[mu, i]) psi_i``."""
         return self.points * jnp.asarray(self.weights(f))[:, None]
 
 
@@ -152,7 +153,8 @@ class Contraction:
         to_bands = collectives.transpose_xy(s.bands.points, mesh)
         empty, n_occ = empty_bands(s), s.occupied.rows.shape[1]
         for term in terms:
-            stores = {name: family[term.channel] for name, family in families.items()}
+            stores = {name: families[name][term.channel] for name in ("main", "first", "second")
+                      if name in families}
             if loaded.get("channel") != term.channel:
                 loaded = dict(channel=term.channel, rows={
                     name: self._fields(x) for name, x in stores.items() if x is not None})
