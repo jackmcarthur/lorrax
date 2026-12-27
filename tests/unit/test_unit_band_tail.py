@@ -12,8 +12,10 @@ import jax.numpy as jnp
 
 jax.config.update("jax_enable_x64", True)
 
-from gw import band_tail_moments as btm                           # noqa: E402
-from gw.band_tail import common_pole_samples, tail_kernels          # noqa: E402
+from jax.sharding import NamedSharding, PartitionSpec as P         # noqa: E402
+
+from gw import band_tail_algebra as algebra, band_tail_fields as btf, band_tail_moments as btm  # noqa: E402
+from gw.band_tail_algebra import common_pole_samples, omitted_moments, tail_kernels  # noqa: E402
 from solvers.moment_tail import (                                   # noqa: E402
     COMMON_NODES, COMMON_POLES, common_pole_residues, local_ops)
 
@@ -51,7 +53,7 @@ def _scheme(low, high):
     s_a = root @ s_a
     stored = [jnp.asarray((s_a / (w_a**2 + (nu * EDGE) ** 2)) @ s_a.conj().T)[None]
               for nu in COMMON_NODES[1:]]
-    d = common_pole_residues(common_pole_samples(ops, weak, change, stored))
+    d = common_pole_residues(ops, common_pole_samples(ops, weak, change, stored))
     return c, (w_a, s_a), [np.asarray(x)[0] for x in d]
 
 
@@ -100,7 +102,6 @@ def test_the_regular_part_removes_noise_and_leaves_no_bias():
     """A long wave: large weight at zero energy, a tail hundreds of times smaller, and an
     error in M_3 that makes M_1 M_3 - M_2^2 vanish.  Solved as they are, the moments give
     the long wave a response that is wrong many times over."""
-    from gw.band_tail import _regularized
     ops, rng, n = local_ops(), np.random.default_rng(5), 8
     x = 1.0 + rng.gamma(1.2, 0.8, 500)
     b = (rng.standard_normal((n, 500)) + 1j * rng.standard_normal((n, 500))) * np.exp(-0.2 * x) / 40
@@ -114,8 +115,9 @@ def test_the_regular_part_removes_noise_and_leaves_no_bias():
         return np.asarray(c)[0]
 
     def with_regular(moments):
-        m, regular = _regularized(ops, [jnp.asarray(m)[None] for m in moments],
-                                  jnp.asarray(subtracted)[None])
+        closure = [jnp.asarray((m + subtracted) * EDGE**k)[None] for k, m in enumerate(moments)]
+        stored = [jnp.asarray(subtracted * EDGE**k)[None] for k in range(4)]
+        m, regular = omitted_moments(ops, closure, stored, jnp.eye(n)[None] + 0j, EDGE)
         return static([np.asarray(a)[0] for a in m], regular)
     size = np.linalg.norm(weak - np.eye(n))
     # Exact data: no bias beyond the variational error.
@@ -127,94 +129,179 @@ def test_the_regular_part_removes_noise_and_leaves_no_bias():
         change = with_regular(noisy) - weak
         assert np.linalg.norm(change) < 0.03 * size
         good.append(abs(change[0, 0]) / long_wave)
-        bad.append(abs((static(noisy) - weak)[0, 0]) / long_wave)
+        wrong = abs((static(noisy) - weak)[0, 0]) / long_wave
+        bad.append(wrong if np.isfinite(wrong) else np.inf)
     assert max(good) < 0.3 and max(bad) > 2.0, (good, bad)          # control: without it
 
 
-def test_atoms_of_every_species_run_the_same_shapes():
-    """Two species with 4 and 7 projectors: ranks on different atoms must compile one program.
+# ---------------------------------------------------------------------------
+# On the mesh
+# ---------------------------------------------------------------------------
 
-    With shapes that followed the species, GaAs on four GPUs waited forever.  The filled-up
-    rows must still add up to the full nonlocal potential.
-    """
-    from gw.band_tail import _atom_projectors
-    rng = np.random.default_rng(3)
-    owner = np.array([0] * 4 + [1] * 7)
-    n, n_g = len(owner), 23
-    z = rng.standard_normal((n, n_g)) + 1j * rng.standard_normal((n, n_g))
-    e = rng.standard_normal((n, n)) * (owner[:, None] == owner[None])
-    e = (e + e.T)[None, None]
-    padded = np.concatenate([z, np.zeros((1, n_g))])
-    parts = [_atom_projectors(owner, e, a, 7) for a in (0, 1)]
-    assert {(r.shape, c.shape) for r, c in parts} == {((7,), (1, 1, 7, 7))}
-    total = sum(padded[r].conj().T @ c[0, 0] @ padded[r] for r, c in parts)
-    np.testing.assert_allclose(total, z.conj().T @ e[0, 0] @ z, atol=1e-12)
+def _stage_operands(rng, b, n, m, real):
+    """Moments of a positive measure plus stored bands, a frame ``h``, and a pole model."""
+    def draw(*shape):
+        x = rng.standard_normal(shape)
+        return x if real else x + 1j * rng.standard_normal(shape)
+    dagger = lambda a: np.conj(np.swapaxes(a, 1, 2))
+    h = np.linalg.cholesky(np.einsum("bij,bkj->bik", *[draw(b, n, 2 * n)] * 2 if real else (
+        lambda a: (a, a.conj()))(draw(b, n, 2 * n))) / n)
+    closure, stored = [], []
+    for _ in range(2):
+        x, low = 1.0 + rng.gamma(2.0, 0.5, 200), draw(b, n, 30)
+        f = draw(b, n, 200) * np.exp(-0.3 * x) / 8
+        closure += [((f * (EDGE * x) ** k) @ dagger(f)
+                     + dagger(h) @ (low @ dagger(low)) * 0.02**k @ h) for k in range(4)]
+        stored += [(low @ dagger(low)) * 0.02**k for k in range(4)]
+    vectors = np.einsum("bij,bjk->bik", h, draw(b, n, m)) * 0.4
+    return [*closure, *stored, h], vectors, rng.uniform(0.5, 6.0, (b, m)) ** 2
 
 
-def _toy_rows(rng, n_mu, grid):
-    """Random fields, tables and one projector sphere on a small FFT grid."""
+@pytest.mark.parametrize("real", [False, True])
+@pytest.mark.parametrize("whole", [False, True])
+def test_both_stages_give_the_same_on_faces_and_on_whole_matrices(cpu_mesh_2x2, real, whole):
+    """The distributed route and the one-device-per-q route against plain local algebra."""
+    b, n, m = 3, 12, 16
+    operands, vectors, poles2 = _stage_operands(np.random.default_rng(4), b, n, m, real)
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    static = dict(n_sets=2, g_s=G_S, edge=EDGE, first=0.8)
+
+    def both(stage, arrays, *tables, **kw):
+        want = stage(local_ops(), [jnp.asarray(a) for a in arrays],
+                     *(jnp.asarray(t) for t in tables), **kw)
+        rep = [jax.device_put(jnp.asarray(t), NamedSharding(cpu_mesh_2x2, P())) for t in tables]
+        got = algebra.run_stage(stage, cpu_mesh_2x2, [jax.device_put(jnp.asarray(a), face)
+                                                      for a in arrays], *rep, whole=whole, **kw)
+        assert jax.tree.structure(want) == jax.tree.structure(got)
+        for x, y in zip(jax.tree.leaves(want), jax.tree.leaves(got)):
+            assert y.dtype == (jnp.float64 if real else jnp.complex128)
+            np.testing.assert_allclose(np.asarray(y), np.asarray(x), atol=1e-8 * np.abs(x).max())
+        return want
+    out = both(algebra.static_stage, operands, **static)
+    h = operands[-1]
+    trials = [t for pair in out["trials"] for t in pair]
+    second = both(algebra.pole_stage, [h, np.linalg.inv(h), out["weak"], *out["change"], vectors,
+                                       *trials], poles2, edge=EDGE)
+    # The residues belong to V - V~ at zero frequency: sum_k 2 B_k / g_k = h (1 - C) h^+.
+    total = sum(2.0 * np.asarray(r) / (g * EDGE) for r, g in zip(second["residues"], COMMON_POLES))
+    h_d = np.conj(np.swapaxes(h, 1, 2))
+    np.testing.assert_allclose(total, h @ (np.eye(n) - np.asarray(out["weak"])) @ h_d, atol=1e-9)
+
+
+@pytest.mark.parametrize("real", [False, True])
+@pytest.mark.parametrize("whole", [False, True])
+def test_the_frame_of_a_singular_coulomb_matrix(cpu_mesh_2x2, real, whole):
+    """More centroids than plane waves: ``h h^+ = V``, and nothing where V vanishes."""
+    rng, b, n, rank = np.random.default_rng(8), 3, 16, 10
+    zeta = rng.standard_normal((b, n, rank)) + (0 if real else 1j) * rng.standard_normal((b, n, rank))
+    potential = np.logspace(0.0, 3.0, rank)
+    v = (zeta * potential) @ np.conj(np.swapaxes(zeta, 1, 2))
+    out = algebra.run_stage(
+        algebra.frame_stage, cpu_mesh_2x2,
+        [jax.device_put(jnp.asarray(v), NamedSharding(cpu_mesh_2x2, P(None, "x", "y")))],
+        whole=whole)
+    h, h_inv = np.asarray(out["h"]), np.asarray(out["h_inv"])
+    np.testing.assert_allclose(h @ np.conj(np.swapaxes(h, 1, 2)), v, atol=1e-8 * np.abs(v).max())
+    # The fields v^(1/2) zeta h_inv^+ are orthonormal on the support and vanish outside it, also
+    # when zeta carries an error of its own there.
+    noisy = zeta * np.sqrt(potential)
+    noisy = noisy + 1e-8 * np.linalg.norm(noisy, 2, axis=(1, 2))[:, None, None] * rng.standard_normal(
+        noisy.shape)
+    fields = h_inv @ noisy
+    ev = np.linalg.eigvalsh(fields @ np.conj(np.swapaxes(fields, 1, 2)))
+    np.testing.assert_allclose(ev[:, -rank:], 1.0, atol=1e-5)
+    assert np.abs(ev[:, :-rank]).max() < 1e-9
+
+
+def test_real_columns_keep_the_real_part_of_the_pole_sum(cpu_mesh_2x2):
+    rng = np.random.default_rng(1)
+    b = rng.standard_normal((2, 8, 6)) + 1j * rng.standard_normal((2, 8, 6))
+    w = rng.uniform(1.0, 2.0, (2, 6))
+    got, table = algebra.real_columns(
+        jax.device_put(jnp.asarray(b), NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))),
+        jax.device_put(jnp.asarray(w), NamedSharding(cpu_mesh_2x2, P())), cpu_mesh_2x2)
+    got, table = np.asarray(got), np.asarray(table)
+    want = np.einsum("qip,qp,qjp->qij", b, 1.0 / w, b.conj()).real
+    np.testing.assert_allclose(np.einsum("qip,qp,qjp->qij", got, 1.0 / table, got), want, atol=1e-12)
+
+
+def _toy(rng, n_mu, grid, q):
+    """Fields on a small sphere closed under ``G -> -G - 2q``, random tables and spheres."""
     from common.fft_helpers import SphereBoxPlan
-    freq = [np.fft.fftfreq(n, 1.0 / n).astype(int) for n in grid]
+    cart = np.eye(3) + 0.1
+    freq = [np.arange(-(n // 2), n // 2 + 1) for n in grid]
     g = np.stack(np.meshgrid(*freq, indexing="ij"), -1).reshape(-1, 3)
-    g = g[(g**2).sum(1) <= 5]
-    n_r, n_s, r = int(np.prod(grid)), 11, 5
-    zeta = rng.standard_normal((1, n_mu, len(g))) + 1j * rng.standard_normal((1, n_mu, len(g)))
+    g = g[(((g + q) @ cart) ** 2).sum(1) <= 5.5]
+    assert np.abs(2 * g + 1).max() < min(grid)                      # inside the box
+    n_g, pad = len(g), 3
+    g, live = np.pad(g, ((0, pad), (0, 0))), np.arange(n_g + pad) < n_g
+    plan = SphereBoxPlan.from_gvecs(g[:, 0], g[:, 1], g[:, 2], grid, mask=live)
+    n_r, n_at, n_s, r = int(np.prod(grid)), 2, 11, 5
+    index = np.stack([rng.choice(n_r, n_s, replace=False) for _ in range(n_at)]).astype(np.int32)
+    position = (np.stack(np.unravel_index(index, grid), -1) / np.asarray(grid)
+                + rng.integers(-1, 2, (n_at, n_s, 3)))
+    atoms = btf.Atoms(*(jnp.asarray(x) for x in (
+        index, position, rng.standard_normal((n_at, n_s, r)),
+        btm.cover_table(index, [n_s, n_s], n_r))))
 
-    def sphere():
-        k = rng.standard_normal((3, 2, r, r))
-        return (index, position, basis, jnp.asarray(k + np.swapaxes(k, -1, -2)))
-    index = jnp.asarray(rng.integers(0, n_r, (2, n_s)))
-    position, basis = jnp.asarray(rng.uniform(size=(2, n_s, 3))), jnp.asarray(
-        rng.standard_normal((2, n_s, r)))
-    return dict(
-        zeta=jnp.asarray(zeta), v=jnp.asarray(rng.uniform(0.1, 1.0, len(g))),
-        g=jnp.asarray(g, jnp.int32), mask=jnp.ones(len(g), bool), q=jnp.asarray([0.1, -0.2, 0.3]),
-        cart=jnp.asarray(np.eye(3) + 0.1),
-        tables=[jnp.asarray(rng.standard_normal((btm.N_LEFT, btm.N_ORB, n_r))) for _ in range(2)],
-        spheres=[sphere(), sphere()],
-        plan=SphereBoxPlan.from_gvecs(g[:, 0], g[:, 1], g[:, 2], grid))
+    def orbital_set():
+        k = rng.standard_normal((3, n_at, r, r))
+        return btf.OrbitalSet(*(jnp.asarray(x) for x in (
+            rng.standard_normal((btm.N_LEFT, btm.N_ORB, n_r)), rng.standard_normal((3, n_r)),
+            k + np.swapaxes(k, -1, -2))))
+    waves, paired = btf.make_waves(q, g, live, cart=cart, plan=plan, position=position)
+    f = (rng.standard_normal((n_mu, n_g + pad)) + 1j * rng.standard_normal((n_mu, n_g + pad))) * live
+    if paired:
+        f = f + np.conj(f[:, waves.partner])
+    return f, plan, atoms, [orbital_set(), orbital_set()], waves, paired
 
 
-@pytest.mark.parametrize("n_mu, block, per", [(16, 2, 2), (12, 2, 1), (20, 3, 2), (20, 1, 4)])
-def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block, per):
-    """The chunked all-gather / reduce-scatter programs, in mu order and in value."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
-    from gw.band_tail import _moment_program, _normalize_program, _pull_program, _transposed_rows
-    grid, rng = (6, 5, 6), np.random.default_rng(n_mu)
-    t = _toy_rows(rng, n_mu, grid)
-    kw = dict(grid=grid, cart=t["cart"], plan=t["plan"], mask=t["mask"])
-    constants = [jnp.asarray(rng.standard_normal((3, int(np.prod(grid))))) for _ in range(2)]
-    f = t["zeta"][0] * t["v"]
-    left, right = btm.closure_rows(f, t["g"], t["q"], sets=list(zip(
-        t["tables"], t["spheres"], constants)), **kw)
-    want = np.einsum("mx,sknx->skmn", np.conj(left), right)
+@pytest.mark.parametrize("q", [(0.5, 0.0, 0.0), (0.1, -0.2, 0.3)])
+@pytest.mark.parametrize("n_mu, block, per", [(16, 2, 2), (12, 2, 1), (20, 1, 3)])
+def test_mesh_programs_equal_one_device(cpu_mesh_2x2, q, n_mu, block, per):
+    """Fields, overlaps and their transpose, with real arithmetic where ``q = -q``."""
+    rng, grid = np.random.default_rng(n_mu), (8, 7, 8)
+    f, plan, atoms, sets, waves, paired = _toy(rng, n_mu, grid, np.asarray(q))
+    assert paired == (q[0] == 0.5)
+    by_row, face, mesh = P(None, ("x", "y"), None), P(None, "x", "y"), cpu_mesh_2x2
 
     def put(x, spec=P()):
-        return jax.device_put(x, NamedSharding(cpu_mesh_2x2, spec))
-    # The normalization: rows of sum_mu zeta_mu R[mu, nu], from a matrix on the face.
-    r = rng.standard_normal((n_mu, n_mu)) + 1j * rng.standard_normal((n_mu, n_mu))
-    raw = np.linalg.solve(r.T, np.asarray(t["zeta"][0]))[None]
-    zeta = _normalize_program(cpu_mesh_2x2, 7)(
-        put(jnp.asarray(raw), P(None, ("x", "y"), None)),
-        _transposed_rows(cpu_mesh_2x2)(put(jnp.asarray(r), P("x", "y"))))
-    np.testing.assert_allclose(np.asarray(zeta), np.asarray(t["zeta"]), atol=1e-9)
-    common = [put(t[k]) for k in ("v", "g", "mask", "q")]
-    spheres = tuple(tuple(put(x) for x in s) for s in t["spheres"])
-    got = _moment_program(cpu_mesh_2x2, grid, t["plan"], block, per, 2, True)(
-        zeta, *common, tuple(put(x) for x in t["tables"]), tuple(put(x) for x in constants),
-        spheres, put(t["cart"]))
-    np.testing.assert_allclose(np.asarray(got)[:, :, 0], want, rtol=1e-9, atol=1e-9)
+        return jax.tree.map(lambda a: jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec)), x)
+    # F = v sum_mu zeta_mu (h^-1)^+_(mu nu).
+    h_inv = rng.standard_normal((n_mu, n_mu)) + (0 if paired else 1j) * rng.standard_normal(
+        (n_mu, n_mu))
+    v = rng.uniform(0.1, 1.0, f.shape[1])
+    if paired:
+        v = 0.5 * (v + v[waves.partner])
+    zeta = np.linalg.solve(np.conj(h_inv), f / v)
+    field = btf.field_program(mesh)(put(zeta[None], by_row), put(h_inv[None], face), put(v))
+    np.testing.assert_allclose(np.asarray(field)[0], f, atol=1e-9)
+    odd = float(btf.oddness_program(mesh)(field, put(waves.partner)))
+    assert (odd < 1e-9) if paired else (odd > 0.1)
 
-    s = rng.standard_normal((4, n_mu, n_mu)) + 1j * rng.standard_normal((4, n_mu, n_mu))
+    on = put(waves)
+    right = np.asarray(btf.right_factors(jnp.asarray(f), jax.tree.map(jnp.asarray, waves), sets,
+                                         atoms, plan))
+    want = np.einsum("mx,sknx->skmn", np.conj(f), right).reshape(8, n_mu, n_mu)
+    got = btf.moment_program(mesh, plan, block, per, paired, 2, True)(
+        field, on, tuple(put(s) for s in sets), put(atoms))
+    assert got.dtype == (jnp.float64 if paired else jnp.complex128)
+    np.testing.assert_allclose(np.asarray(got), np.conj(np.swapaxes(want, 1, 2)), rtol=1e-9,
+                               atol=1e-9 * np.abs(want).max())
+
+    s = rng.standard_normal((4, n_mu, n_mu)) + (0 if paired else 1j) * rng.standard_normal(
+        (4, n_mu, n_mu))
     s = s + np.conj(np.swapaxes(s, -1, -2))
-    table, constant, kernel = _pull_program(cpu_mesh_2x2, grid, t["plan"], block, per, True)(
-        zeta, put(jnp.asarray(s), P(None, ("x", "y"), None)), *common, spheres[0], put(t["cart"]))
-    # <table, Theta> + <kernel, K> is the trace with the forward moments; the slope entry
-    # is the trace with (m + 1) S_(m+1).
+    acc = btf.empty_pull_program(mesh, int(np.prod(grid)), (2, 5))()
+    pull = btf.pull_program(mesh, plan, block, paired, True)
+    for part in (0.25, 0.75):                                       # it accumulates
+        acc = pull(acc, field, put(part * s, face), on, put(atoms))
+    table, constant, kernel = btf.finish_pull_program(mesh)(acc)
+    # <table, Theta> + <kernel, K> + <constant, c> is the trace with the forward moments; the
+    # slope entry is the trace with (m + 1) S_(m+1).
     slope = np.stack([(m + 1) * s[m + 1] if m < 3 else 0 * s[0] for m in range(4)])
     for e, mats in enumerate((s, slope)):
-        trace = np.einsum("knm,kmn->", mats, want[0]).real
-        pulled = float(jnp.sum(table[e] * t["tables"][0]) + jnp.sum(kernel[e] * t["spheres"][0][3])
-                       + jnp.sum(constant[e] * constants[0]))
-        assert abs(pulled - trace) < 1e-8 * abs(trace)
+        trace = np.einsum("knm,kmn->", mats, want[:4]).real
+        pulled = float(jnp.sum(table[e] * sets[0].theta) + jnp.sum(kernel[e] * sets[0].kernel)
+                       + jnp.sum(constant[e] * sets[0].constant))
+        assert abs(pulled - trace) < 1e-8 * abs(trace), (pulled, trace)

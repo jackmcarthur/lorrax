@@ -81,6 +81,10 @@ layout='face', enable_active_range=False) -> GemmPlan``
     these run the same elementwise program with face output shardings, so
     values are bitwise equal. Traced or unsharded operands take the plain
     function.
+``block_inverse(a, *, mesh, hermitian=True)``, ``block_inverse_local(a, *, hermitian=True)``
+    Inverse of positive definite stacks by block recursion: products only, no
+    pivoting, no triangular solves.  The fast route for definite systems on
+    several nodes; not positive definite comes back as NaN.
 ``resolve_backend(op, requested, mesh, *, n=None) -> str``
     The raising probe.  ``n`` is decoupled from the operands on purpose:
     a caller that will pad can ask before it has built anything.
@@ -126,6 +130,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "hermitian_part": ("distrib_la.blocks", "hermitian_part"),
     "join_columns": ("distrib_la.blocks", "join_columns"),
     "on_face": ("distrib_la.blocks", "on_face"),
+    # block recursion
+    "block_cholesky": ("distrib_la.block_inverse", "block_cholesky"),
+    "block_inverse": ("distrib_la.block_inverse", "block_inverse"),
+    "block_inverse_local": ("distrib_la.block_inverse", "block_inverse_local"),
     # subspace & active_subspace
     "plan_orthogonalization": ("distrib_la.subspace", "plan_orthogonalization"),
     "plan_subspace": ("distrib_la.subspace", "plan_subspace"),
@@ -318,6 +326,7 @@ __all__ = [
     "svd_local", "lstsq_local", "lstsq_hessenberg_local",
     "solve_local", "lu_solve_local", "tri_solve_local", "local_lu_routes", "LOCAL_LU_ROUTE",
     "local_batch", "batch_layout", "is_batch_layout",
+    "block_cholesky", "block_inverse", "block_inverse_local",
     "LocalSubspacePlan", "plan_local_subspace", "plan_subspace",
     "plan_orthogonalization", "subspace_route", "SUBSPACE_ROUTE",
     # face-pinned block glue for stacked [b, R, R] operators

@@ -112,6 +112,7 @@ Apply LORRAX's primitives in order (details in [`distrib_la`](../services/distri
 3. **Reuse & structure before full solves:**
    - Single-pass $V^{\pm 1/2}$ + `k=8` Frobenius probe + off-GPU `gw.response_bank._DysonVPlusCache`.
    - `distrib_la.polar_factor` $A^\dagger A$ fast path before $2n$ dilation (`_shifted_normal` avoids cuSOLVERMp STEDC `info=4`); shifted LU for rational filters (`vq_interp`); Cholesky (`distrib_la.cholesky_factor`) on HPD/SPD systems.
+   - Definite inverses across nodes: `distrib_la.block_inverse` / `block_cholesky` (products only, no panel latency; `gw.band_tail_algebra`).
 4. **Distributed dense solves:**
    - `distrib_la.decide_route` (`chunk = 1` default; batching only via `common.stage_plan.choose_q_batch_width` or shared-work `StreamedBank`), donated cuSOLVERMp LU capped at `mb <= 1020` with analytic `lu_workspace_model` ([`distrib_la` § quirks](../services/distrib_la.md#size-route)).
 

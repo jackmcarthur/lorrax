@@ -18,6 +18,7 @@ import jax.numpy as jnp
 jax.config.update("jax_enable_x64", True)
 
 from common.fft_helpers import SphereBoxPlan                     # noqa: E402
+from gw import band_tail_fields as btf                           # noqa: E402
 from gw import band_tail_moments as btm                          # noqa: E402
 
 N = 16
@@ -161,25 +162,48 @@ E_REF = 0.1
 LONG_WAVES = 4.0                                                   # 1/bohr; the box reaches 6
 
 
-def _projectors(toy, radius=3.3):
-    """The toy's nonlocal potential on spheres of FFT grid points."""
-    points = [btm.sphere_points(TAU[a], radius, (N,) * 3, AVEC) for a in range(2)]
+GRID = (N,) * 3
+G_CART = jnp.asarray(btm.box_momenta(GRID, CART))
+
+
+def _hamiltonian(toy, radius=3.3, nonlocal_part=True):
+    """The toy's Hamiltonian, its projectors on spheres of FFT grid points."""
+    points = [btm.sphere_points(TAU[a], radius, GRID, AVEC) for a in range(2)]
     n_s = max(len(x[0]) for x in points)
     index, position = np.zeros((2, n_s), np.int32), np.zeros((2, n_s, 3))
     beta = np.zeros((2, 4, n_s))
     for a, (idx, pos) in enumerate(points):
         index[a, :len(idx)], position[a, :len(idx)] = idx, pos
         beta[a, :, :len(idx)] = _ifft(_beta_g(np.zeros(3), a)).reshape(4, -1)[:, idx].real
-    return btm.Projectors(*(jnp.asarray(x) for x in (index, position, beta, np.stack(toy.e))))
+    cover = btm.cover_table(index, [len(x[0]) for x in points], N**3)
+    projectors = btm.Projectors(*(jnp.asarray(x) for x in (
+        index, position, beta, np.stack(toy.e), cover))) if nonlocal_part else None
+    return btm.Hamiltonian(G_CART, jnp.asarray(CART),
+                           jnp.asarray(toy.v), projectors), points
 
 
-def _spheres(toy, weights, radius=3.3):
-    """The nonlocal kernels for the orbital sets ``weights`` (set, k, n), and the state data."""
-    points = [btm.sphere_points(TAU[a], radius, (N,) * 3, AVEC) for a in range(2)]
-    n_s = max(len(x[0]) for x in points)
-    projectors, atoms = _projectors(toy, radius), []
-    u = btm.states_at_points(toy.states, jnp.asarray(toy.v), projectors.index, cart=CART,
-                             projectors=projectors)
+def _functions(toy, ham):
+    """:func:`btm.orbital_functions` k by k."""
+    for k, g, c, _, eps in toy.states:
+        index = np.ravel_multi_index(tuple((g % N).T), GRID)
+        yield btm.orbital_functions(jnp.asarray(c), jnp.asarray(index), jnp.asarray(k),
+                                    jnp.asarray(eps), ham)
+
+
+def _averages(toy, sets, radius=3.3, nonlocal_part=True):
+    """Tables, atoms and kernels of the orbital sets ``(set, k, n)``, as the driver builds them."""
+    ham, points = _hamiltonian(toy, radius, nonlocal_part)
+    weights = np.asarray(sets, float) / len(toy.states)
+    theta = jnp.zeros((len(weights), btm.N_LEFT, btm.N_ORB, N**3))
+    spill, u = jnp.zeros(len(weights)), []
+    for k, g in enumerate(_functions(toy, ham)):
+        theta, spill = btm.add_tables(theta, spill, g, jnp.asarray(weights[:, k]))
+        if nonlocal_part:
+            u.append(np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index]))
+    if not nonlocal_part:
+        return theta, spill, None, [None] * len(weights), None, ham
+    u = np.moveaxis(np.concatenate(u, axis=1), 3, 0)
+    atoms = []
     for a, (idx, pos) in enumerate(points):
         # The kernels want functions normalized like u: mean |u|^2 = 1.
         b, c = btm.nonlocal_powers(_ifft(_beta_g(np.zeros(3), a)), toy.e[a],
@@ -189,39 +213,36 @@ def _spheres(toy, weights, radius=3.3):
     n = len(toy.f)
     orbitals = (np.array(toy.kpts), np.repeat(np.arange(len(toy.kpts)), n),
                 np.concatenate([st[4] for st in toy.states]), u)
-    return btm.sphere_kernels(orbitals, atoms, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
-                              weights=np.asarray(weights).reshape(len(weights), -1))
+    basis, kernels, states, left_out = btm.sphere_kernels(
+        orbitals, atoms, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=u.shape[-1],
+        weights=weights.reshape(len(weights), -1))
+    assert left_out < 1e-6
+    on_grid = btf.Atoms(*(jnp.asarray(x) for x in (basis.index, basis.position, basis.basis)),
+                        ham.projectors.cover)
+    return theta, spill, on_grid, [jnp.asarray(k) for k in kernels], states, ham
 
 
-def _padded(g, coef, pad=7):
-    """Pad the G list as the zeta sphere does: zero coefficients, a sentinel vector."""
-    plan = SphereBoxPlan.from_gvecs(g[:, 0], g[:, 1], g[:, 2], (N,) * 3)
-    mask = np.arange(len(g) + pad) < len(g)
-    g = np.concatenate([g, np.full((pad, 3), 10**6)])
-    return (jnp.asarray(np.pad(coef, ((0, 0), (0, pad)))), jnp.asarray(g),
-            dict(mask=jnp.asarray(mask), plan=plan, grid=(N,) * 3))
-
-
-def _arrays(kern):
-    return None if kern is None else tuple(
-        jnp.asarray(x) for x in (kern.index, kern.position, kern.basis, kern.kernel))
+def _padded(g, coef, q, atoms, pad=7):
+    """Pad the G list as the zeta sphere does: zero coefficients behind the real ones."""
+    plan = SphereBoxPlan.from_gvecs(g[:, 0], g[:, 1], g[:, 2], GRID)
+    live = np.arange(len(g) + pad) < len(g)
+    waves, paired = btf.make_waves(
+        q, np.concatenate([g, np.full((pad, 3), 10**6)]), live, cart=CART, plan=plan,
+        position=None if atoms is None else atoms.position)
+    return jnp.asarray(np.pad(coef, ((0, 0), (0, pad)))), jax.tree.map(jnp.asarray, waves), paired, plan
 
 
 def _closure(toy, g, coef, q, *, f=None, nonlocal_part=True, radius=3.3, sum_rule=True):
     f = np.broadcast_to(toy.f if f is None else f, (len(toy.kpts), len(toy.f)))
-    states = [(*st[:3], f[k], st[4]) for k, st in enumerate(toy.states)]
-    theta, _ = btm.orbital_tables(
-        states, jnp.asarray(toy.v), cart=CART, n_k=len(states),
-        projectors=_projectors(toy, radius) if nonlocal_part else None)
     # A second set rides along: the basis must serve both.
-    sets = np.stack([f, np.ones_like(f)]) / len(states)
-    kern = _spheres(toy, sets, radius)[0][0] if nonlocal_part else None
-    coef, g, kw = _padded(g, coef)
-    constant = btm.constant_field_rows(theta, _arrays(kern), (N,) * 3, CART, LONG_WAVES)
-    left, right = btm.closure_rows(
-        coef, g, jnp.asarray(q), cart=jnp.asarray(CART),
-        sets=[(theta, _arrays(kern), constant if sum_rule else 0.0 * constant)], **kw)
-    return np.asarray(jnp.einsum("mx,knx->kmn", jnp.conj(left), right[0]))
+    theta, _, atoms, kernels, _, _ = _averages(toy, np.stack([f, np.ones_like(f)]), radius,
+                                               nonlocal_part)
+    coef, waves, _, plan = _padded(g, coef, q, atoms)
+    sets = [btf.OrbitalSet(t, btf.constant_field_rows(
+        t, k, atoms, G_CART, grid=GRID, long_waves=LONG_WAVES) * (1.0 if sum_rule else 0.0), k)
+        for t, k in zip(theta, kernels)]
+    right = btf.right_factors(coef, waves, sets, atoms, plan)
+    return np.asarray(jnp.einsum("mx,knx->kmn", jnp.conj(coef), right[0]))
 
 
 @pytest.mark.parametrize("ns", [1, 2])
@@ -263,41 +284,76 @@ def test_a_constant_potential_does_nothing():
     np.testing.assert_allclose(small[0], ref[0], atol=1e-10)
 
 
+def _real_fields(rng, q, n=6):
+    """Fields that are real functions of r: possible where q and -q differ by a G."""
+    g, coef, _ = _fields(rng, q, n)
+    slot = {tuple(x): i for i, x in enumerate(g)}
+    partner = np.array([slot[tuple(-x - np.rint(2 * np.asarray(q)).astype(int))] for x in g])
+    coef = 0.5 * (coef + coef[:, partner].conj())
+    return g, coef
+
+
+@pytest.mark.parametrize("q", [(0.0, 0.0, 0.0), (0.5, 0.0, -0.5)])
+def test_two_real_fields_share_one_transform(q):
+    """At q = -q pairs of fields give the same moments, as real numbers, and the same pull."""
+    toy, q, rng = _toy(1), np.asarray(q), np.random.default_rng(17)
+    f = np.broadcast_to(toy.f, (2, len(toy.f)))
+    theta, _, atoms, kernels, _, _ = _averages(toy, f[None])
+    g, coef = _real_fields(rng, q)
+    coef, waves, paired, plan = _padded(g, coef, q, atoms)
+    assert paired
+    sets = [btf.OrbitalSet(theta[0], jnp.zeros((3, N**3)), kernels[0])]
+    want = jnp.einsum("mx,knx->kmn", jnp.conj(coef), btf.right_factors(coef, waves, sets, atoms, plan)[0])
+    pairs = btf.right_factors(btf._pair(coef), waves, sets, atoms, plan)[0]
+    got = jnp.einsum("mx,knx->kmn", btf.real_rows(coef), btf._unpair(pairs, waves.partner))
+    assert got.dtype == jnp.float64
+    np.testing.assert_allclose(np.asarray(got), np.asarray(want), atol=1e-10 * np.abs(want).max())
+    s = rng.standard_normal((4, len(coef), len(coef)))
+    s = jnp.asarray(s + np.swapaxes(s, -1, -2))
+    full = btf.pull_block(btf.empty_pull(N**3, atoms), s @ coef, coef, waves, atoms, plan)
+    half = btf.pull_block(btf.empty_pull(N**3, atoms), btf._pair_real(
+        s @ btf.real_rows(coef), waves.partner), btf._pair(coef), waves, atoms, plan)
+    for a, b in zip(jax.tree.leaves(full), jax.tree.leaves(half)):
+        np.testing.assert_allclose(np.asarray(b), np.asarray(a), atol=1e-10 * np.abs(a).max())
+
+
 @pytest.mark.parametrize("ns", [1, 2])
 def test_single_states_from_the_transposed_closure(ns):
-    """``sum_kappa Tr[S_kappa M_kappa]`` of every orbital by itself, from tables without mu."""
+    """``sum_kappa Tr[S_kappa M_kappa]`` and its slope for every orbital by itself."""
     toy, q = _toy(ns).in_sphere(3.0), np.array([0.31, -0.12, 0.22])
     rng = np.random.default_rng(11)
     g, coef, fields = _fields(rng, q)
     m = len(fields)
-    s = rng.standard_normal((2, 4, m, m)) + 1j * rng.standard_normal((2, 4, m, m))
+    s = rng.standard_normal((4, m, m)) + 1j * rng.standard_normal((4, m, m))
     s = s + np.conj(np.swapaxes(s, -1, -2))
-    s *= np.array([1.0, 0.3, 0.05, 0.01])[None, :, None, None]
+    s *= np.array([1.0, 0.3, 0.05, 0.01])[:, None, None]
+    both = np.stack([s, np.stack([(k + 1) * s[k + 1] if k < 3 else 0 * s[0] for k in range(4)])])
     n, ref = len(toy.f), np.zeros((2, len(toy.f)))
     for i in range(n):
         alone = copy.copy(toy)
         alone.states = [(*st[:3], (np.arange(n) == i) * 1.0, st[4]) for st in toy.states]
-        ref[:, i] = np.einsum("ekvm,kmv->e", s, alone.brute(fields, q, eigenstates=True)).real
-    sets = np.stack([np.broadcast_to(toy.f, (2, n)), np.ones((2, n))]) / 2
-    (kern, _), states, left_out = _spheres(toy, sets)
-    assert left_out < 1e-6
-    coef, g_int, kw = _padded(g, coef)
-    sphere = _arrays(kern)
-    left = btm.closure_left(coef, g_int, jnp.asarray(q), sphere=sphere, **kw)
-    y = jnp.einsum("ekmv,mx->ekvx", jnp.asarray(s), left)
-    pulled = btm.closure_pull(y, coef, g_int, jnp.asarray(q), sphere=sphere,
-                              cart=jnp.asarray(CART), **kw)
-    table, kernel = btm.fold_constant(*pulled, sphere=sphere[:3], grid=(N,) * 3, cart=CART,
-                                      long_waves=LONG_WAVES)
-    got = btm.state_values(table, toy.states, jnp.asarray(toy.v), cart=CART,
-                           projectors=_projectors(toy))
+        ref[:, i] = np.einsum("ekvm,kmv->e", both, alone.brute(fields, q, eigenstates=True)).real
+    sets = np.stack([np.broadcast_to(toy.f, (2, n)), np.ones((2, n))])
+    _, _, atoms, _, states, ham = _averages(toy, sets)
+    coef, waves, _, plan = _padded(g, coef, q, atoms)
+
+    def pull(matrices):
+        y = jnp.einsum("kvm,mx->kvx", jnp.conj(jnp.asarray(matrices)), coef)
+        return btf.pulled_tables(btf.pull_block(btf.empty_pull(N**3, atoms), y, coef, waves,
+                                                atoms, plan))
+    pulled = pull(both[0])
+    # The slope comes out of the same accumulators; made by itself it is the same.
+    for a, b in zip(pulled, pull(both[1])):
+        np.testing.assert_allclose(np.asarray(a[1]), np.asarray(b[0]), atol=1e-11 * np.abs(b[0]).max())
+    table, kernel = btf.fold_constant(*pulled, atoms, G_CART, grid=GRID, long_waves=LONG_WAVES)
+    got = np.stack([np.asarray(btm.table_values(table, x)) for x in _functions(toy, ham)], axis=1)
     local = got.mean(axis=1)
     got = got + btm.atom_state_values(kernel, states).reshape(got.shape)
     # The tables hold the time-reversal average, i.e. the mean over k and -k.
-    err = np.abs(got.mean(axis=1) - ref).max() / np.abs(ref).max()
-    assert err < 2e-4, (err, got.mean(axis=1), ref)
+    err = np.abs(got.mean(axis=1) - ref).max(axis=1) / np.abs(ref).max(axis=1)
+    assert err.max() < 1e-3, (err, got.mean(axis=1), ref)
     # Control: the nonlocal part is needed.
-    assert np.abs(local - ref).max() / np.abs(ref).max() > 50 * err
+    assert np.abs(local - ref).max() / np.abs(ref).max() > 50 * err.max()
 
 
 @pytest.mark.parametrize("ns", [1, 2])
@@ -315,8 +371,21 @@ def test_orbitals_of_a_small_sphere_count_as_eigenstates(ns):
     assert max(err) < 1e-3, err
     raw = toy.brute(fields, q)                                      # control: r matters here
     assert min(np.linalg.norm(raw[m] - ref[m]) / np.linalg.norm(ref[m]) for m in (1, 2, 3)) > 10 * max(err)
-    _, spill = btm.orbital_tables(toy.states, jnp.asarray(toy.v), cart=CART, n_k=2,
-                                  projectors=_projectors(toy))
+    f = np.broadcast_to(toy.f, (2, len(toy.f)))
+    _, spill, *_ = _averages(toy, f[None])
     want = sum(f * np.sum(np.abs(toy.apply(u, k, e))**2) / N**3 for k, gk, c, fs, es in toy.states
                for f, e, u in zip(fs, es, toy.periodic(gk, c))) / 2
-    assert abs(spill - want) < 1e-3 * want
+    assert abs(float(spill[0]) - want) < 1e-3 * want
+
+
+def test_overlapping_spheres_add_up_on_the_grid():
+    """The gather table that replaces a scatter-add, spheres of different length included."""
+    rng = np.random.default_rng(0)
+    index, counts = rng.integers(0, 20, (3, 9)), np.array([9, 4, 7])
+    values = rng.standard_normal((2, 3, 9))
+    want = np.zeros((2, 20))
+    for a, n in enumerate(counts):
+        for s in range(n):
+            want[:, index[a, s]] += values[:, a, s]
+    got = btm.spread(jnp.asarray(values), jnp.asarray(btm.cover_table(index, counts, 20)))
+    np.testing.assert_allclose(np.asarray(got), want, atol=1e-13)

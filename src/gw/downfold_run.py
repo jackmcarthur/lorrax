@@ -5419,6 +5419,11 @@ def reconstruct_w0_lr_sidecar(
     n_q = int(q_slots_full.shape[0])
 
     parent_gw_cfg = LorraxConfig.from_input_file(parent_input_file)
+    if parent_gw_cfg.screening.w_band_tail:
+        raise ValueError(
+            "GATE downfold_w0_lr_band_tail: got: a w_band_tail parent without W0_lr; want: the "
+            "W0_lr its GW run wrote; why: this rebuild takes chi0 from the stored bands alone and "
+            "would dress it with a W0 that has the omitted ones; fix: rerun the GW stage.")
     wfn = WfnLoader(parent_gw_cfg.paths.wfn_file, mesh=mesh_xy)
     try:
         from bse.bse_window import refuse_metallic_bse_wfn

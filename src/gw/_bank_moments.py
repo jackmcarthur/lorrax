@@ -533,7 +533,7 @@ def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None, n_fin
         raise ValueError(
             "GATE band_tail_parent: got: a wavefunction bundle without raw parents; want: the "
             "production charge bundle; why: the stored-band moments use its row-pass kernel; "
-            "fix: band_tail = off.")
+            "fix: w_band_tail = false.")
     erel = energy - reference
     stored = np.where(f + u > 0.0, 1.0, 0.0)
     if n_final is not None:

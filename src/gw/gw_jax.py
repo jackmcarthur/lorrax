@@ -71,6 +71,7 @@ import gc
 import os
 import time
 import warnings
+from functools import partial
 
 from common import RYD_TO_EV
 from common.log import get_logger, message
@@ -353,10 +354,11 @@ def _open_production_report(args):
     # one diagnostic switch (common.bispinor_diag, refused on a
     # two-component run) are stamped beside the carrier; None drops a field.
     from common import bispinor_diag
-    from .gw_config import bispinor_transverse_terms_stamp
+    from .gw_config import band_tail_stamp, bispinor_transverse_terms_stamp
     bispinor_diag.refuse_on_two_component(bispinor=bool(config.bispinor))
-    # Which W built Sigma, when it is not the default RPA series: every eqp
-    # header and sigma_mnk.h5 of a w_bse run says so (w_rpa outputs unchanged).
+    # Which W built Sigma, when it is not the default RPA series, and whether the bands
+    # above number_bands are in it: every eqp header and sigma_mnk.h5 of such a run says
+    # so (the default outputs are unchanged).
     _diagrams = config.screening.diagrams
     set_run_provenance(
         four_current_carrier=(
@@ -366,7 +368,8 @@ def _open_production_report(args):
         screening_diagrams=(
             _diagrams.value if (config.compute_mode.needs_screening
                                 and _diagrams is not ScreeningDiagrams.W_RPA)
-            else None))
+            else None),
+        band_tail=band_tail_stamp(config))
     input_dir = config.input_dir
     qp_solver = config.qp_solver     # how QP energies are extracted from Σ
     mode = config.compute_mode       # the self-energy ansatz
@@ -1359,19 +1362,28 @@ def _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_res
     emit_milestone("Certified packed 4x4 static photon screening", details=details)
 
 
-def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, mode, sym, wfn, wfns, mesh_xy):
-    """The W model on the tail-weakened Coulomb matrix, then the tail's common poles."""
+def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, mesh_xy):
+    """The W model on the tail-weakened Coulomb matrix.
+
+    The tail's second stage (its common poles and internal electrons) is left to the
+    Sigma stage as ``_band_tail_finish``: a Sigma checkpoint already holds its result.
+    """
     from .band_tail import build_band_tail, finish_band_tail, validate_band_tail
-    validate_band_tail(config, meta, sym, mode, self_consistent=False)
+    from .ppm_pipeline import observing_window_source
+    if observing_window_source():
+        raise ValueError(
+            "GATE w_band_tail_scope: got: a GW run TD-aGW takes its screening from; want: a GW "
+            "run of its own; why: the collision term reads the pole model alone, without the "
+            "tail; fix: set w_band_tail = false.")
+    validate_band_tail(meta, sym)
     tail = build_band_tail(
         wfns, wfn, meta, config, sym=sym, V_q=V_q,
         zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
-    if tail.fields is None:
-        _close_hl_zeta_source(isdf)
+    _close_hl_zeta_source(isdf)                                     # its last reader
     W_by_role = screen(V_q_scr=tail.v_screen)
-    finish_band_tail(tail, W_by_role["tangential"], wfns, meta, config, sym=sym, mesh_xy=mesh_xy)
-    _close_hl_zeta_source(isdf)
-    W_by_role["_band_tail"] = tail
+    W_by_role.update(_band_tail=tail, _band_tail_finish=partial(
+        finish_band_tail, tail, W_by_role["tangential"], wfns, meta, config, sym=sym,
+        mesh_xy=mesh_xy))
     return W_by_role
 
 
@@ -1476,8 +1488,8 @@ def _run_oneshot_screening(
                 from .band_tail import band_tail_enabled
                 if band_tail_enabled(config):
                     W_by_role = _screen_with_band_tail(
-                        _screen, V_q, isdf, config=config, meta=meta, mode=mode, sym=sym,
-                        wfn=wfn, wfns=wfns_screening, mesh_xy=mesh_xy)
+                        _screen, V_q, isdf, config=config, meta=meta, sym=sym, wfn=wfn,
+                        wfns=wfns_screening, mesh_xy=mesh_xy)
                 else:
                     W_by_role = _screen()
             # Any screening rules not yet shown (e.g. probe rules) and the stage result.

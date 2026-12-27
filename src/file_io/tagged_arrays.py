@@ -1009,6 +1009,9 @@ def _extract_screening_section(cfg, meta, extra: dict) -> dict:
         "recipe_hash": str(extra.get("recipe_hash") or ""),
         "w0_lr_n_z": int(extra["w0_lr_n_z"]) if extra.get("w0_lr_n_z") is not None else None,
     }
+    if getattr(scr, "w_band_tail", False):
+        from gw.gw_config import band_tail_identity
+        base.update(band_tail_identity(cfg))
     for k, v in extra.items():
         base[k] = v
     return _canon_json_value(base)

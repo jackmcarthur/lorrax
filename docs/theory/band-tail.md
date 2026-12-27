@@ -5,10 +5,11 @@ bands that are not stored. `sigma_band_tail = true` completes the sum over inter
 states $j$ in Σ_c as well, in place of its [extrapolation](band-extrapolation.md). Neither
 needs empty states, a second ISDF fit or extra poles in the W model.
 
-Code: `gw.band_tail` (the two stages around the W model), `gw.band_tail_electrons` (Σ_c from
-the bands $j>P$), `gw.band_tail_moments` (closure moments), `solvers.moment_tail` (matrix
-algebra), `gw._bank_moments.stored_band_moments` (the subtraction). Deck keys and refusals:
-[input reference](../input_reference.md).
+Code: `gw.band_tail` (the two stages around the W model), `gw.band_tail_crystal` (potential,
+projectors, orbital tables), `gw.band_tail_moments` and `gw.band_tail_fields` (closure
+moments), `gw.band_tail_algebra` and `solvers.moment_tail` (matrix algebra),
+`gw.band_tail_electrons` (Σ_c from the bands $j>P$), `gw._bank_moments.stored_band_moments`
+(the subtraction). Deck keys and refusals: [input reference](../input_reference.md).
 
 Notation, one meaning each:
 
@@ -96,13 +97,20 @@ with weight 1 on every stored band.
 
 **Weak directions** {#regular}. In a long wave the stored pairs weigh hundreds of times more
 than the omitted ones, and the difference is mostly error. Solving with it gives arbitrary
-numbers, because $M_1M_3-M_2^2$ can vanish. Two steps make every direction safe:
+numbers, because $M_1M_3-M_2^2$ can vanish. Three steps make every direction safe:
 
 1. *A regular part.* One per cent of what was subtracted, $0.01\,HX_0H$, is added as a known
    measure at $x=\Delta$ (share 0.85) and $7\Delta$ (0.15), spread like the tail of a long wave.
    Its own resolvent sum is known and is taken out of (BT 5) again, so exact data are left
    without bias.
-2. *Confinement of* $M_0$. The error of the pairs with $x\approx0$, the largest ones, enters
+2. *A consistent* $M_3$ {#consistent}. A positive measure has $t=1-M_3^{-1}M_2M_1^{-1}M_2\ge0$ (the relative
+   spread of its energies). Orbitals that are far from eigenstates break it: with Ga 3d at 40 Ry
+   one direction per q has $t=-0.06$, and (BT 5) gives it a response of the wrong sign. There
+   $M_3$ is raised, by $0.09\,c\,[c/(c+t)]^8$ of itself with $c=0.15$ (0.4, 1 if $t$ is lower still):
+   less than 0.2 % for $t>0.1$, enough to take the second trial function out for $t<0$. (BT 5)
+   falls back to $M_0M_1^{-1}M_0$, a lower bound for any measure. GaAs with 39 bands in W and 77 in
+   G: $-0.7\pm1.1$ meV with this step, $-1.8\pm1.7$ without; silicon does not change.
+3. *Confinement of* $M_0$. The error of the pairs with $x\approx0$, the largest ones, enters
    $M_0$ undamped and $M_1\ldots M_3$ with powers of $x/\Delta$. In units of the edge these confine
    $M_0$ to
 
@@ -111,10 +119,13 @@ M_1M_2^{-1}M_1\;\preceq\;M_0\;\preceq\;M_1-(M_2-M_1)(M_3-M_2)^{-1}(M_2-M_1)
 \tag{BT 4}
 $$
 
-(truncated Stieltjes problem), and $M_0$ is clipped into that interval. The clip is a matrix
-function, $\tfrac12(1+\vert t\vert-\vert t-1\vert)$, evaluated with a few Newton steps for the matrix
-sign: linear solves, no eigenproblem. Silicon does not need it; localized shells do (MgO with
-1 % error in the stored pairs: 115 meV without, 1 meV with).
+(truncated Stieltjes problem), and $M_0$ is clipped into that interval $[L,U]$. With $w=U-L$ and
+the distance from the centre $s=(2M_0-L-U)\,w^{-1}$, the clipped moment is
+$\tfrac12(L+U+f(s)\,w)$: $f(s)=s$ inside, bounded by 1 outside. $f$ is one inverse,
+$s_1=s/(1+0.24\,s^2)$, and an odd polynomial of degree 9 in $s_1$ (within 0.002 of $s$ for
+$\vert s\vert\le0.9$). $U$ gets 2 % of $M_1$ as room, because errors of the higher moments can put
+it below $L$; if it still is, 10 % and then 50 %. Silicon does not need the clip; localized
+shells do (MgO with 1 % error in the stored pairs: 115 meV without, 1 meV with).
 
 ## 3 The tail's response {#response}
 
@@ -128,8 +139,18 @@ A(X)=\begin{pmatrix}M_0&M_1\end{pmatrix}
 $$
 
 exact in the four moments and variational for $X\ge0$, less the resolvent sum of the
-[regular part](#regular). Then $K_t(0)=2g_sA(0)$ and
-$K_t(i\nu)=g_s[A(i\nu)+A(i\nu)^\dagger]$.
+[regular part](#regular). On the imaginary axis $x/(x^2+\nu^2)=1/(x+\nu^2/x)$ is again a
+resolvent, and with $A(0)$ for the one moment more that it needs, $\int d\mu/x$,
+
+$$
+{\rm Re}\,A(i\nu)=\begin{pmatrix}M_0&M_1\end{pmatrix}
+\begin{pmatrix}M_1+\nu^2A(0)&M_2+\nu^2M_0\\M_2+\nu^2M_0&M_3+\nu^2M_1\end{pmatrix}^{-1}
+\begin{pmatrix}M_0\\M_1\end{pmatrix}
+\tag{BT 5a}
+$$
+
+is the value of the same two-point quadrature. Then $K_t(0)=2g_sA(0)$ and
+$K_t(i\nu)=2g_s\,{\rm Re}\,A(i\nu)$: every matrix is Hermitian, and real where $q=-q$.
 
 ## 4 Into W: static part and three common poles {#w}
 
@@ -157,7 +178,7 @@ T(z)=\sum_{k=1}^{3}D_k\,\frac{\gamma_k^2}{\gamma_k^2-z^2},\qquad
 \tag{BT 8}
 $$
 
-and the $D_k$ follow from $T$ at $\nu/\Delta=0,\;0.62,\;2.675$: two Dyson solves per q, with
+and the $D_k$ follow from $T$ at $\nu/\Delta=0,\;0.62,\;2.675$: two Dyson inverses per q, with
 $W_A(i\nu)$ evaluated from its poles. These numbers are universal. They minimize the error of
 the self-energy integral for one tail transition at any $x\in[\Delta,9\Delta]$ beside a low
 pole; the worst error is 0.6 % of the tail's own contribution, the rms error 0.16 %.
@@ -244,22 +265,42 @@ W needs fewer bands than G here. States of Ga 4s character are the hard ones: wi
 G those about 7 eV below the gap are off by 20 meV, with 77 all states within 10 eV are within
 6 meV. Bands in G alone are cheap; set `number_bands_sigma` above `number_bands_chi`.
 
-## 6 Scaling {#scaling}
+## 6 Scaling and execution {#scaling}
 
 | step | work | k grid |
 |---|---|---|
-| occupied tables, atom matrices | $N_{\rm occ}N_G\log N_G$ per k; per atom | once |
-| about 35 FFTs per interpolation vector, 50 with the internal electrons | $N_\mu N_G\log N_G$ | per q |
-| four overlaps (BT 2) | $N_\mu^2N_G$ | per q |
+| tables and atom matrices of the occupied (and external) orbitals | $N_{\rm occ}N_G\log N_G$ per k; per atom | once |
+| 27 FFTs per interpolation vector, 66 with the internal electrons | $N_\mu N_G\log N_G$ | per q |
+| four overlaps (BT 2), 12 with the internal electrons | $N_\mu^2N_G$ | per q |
 | stored bands | $N_\mu^2P$ per k, then k-FFT | $N_k\log N_k$ |
-| (BT 4)–(BT 7) | $N_\mu^3$ | per q |
+| frame, (BT 4)–(BT 7) | $N_\mu^3$ | per q |
 | common poles in Σ_c | a few time nodes of the existing sweep | $N_k\log N_k$ |
 | internal electrons: trial, four $S_l$ | $N_\mu^3$ | per q |
-| internal electrons: closure | eight overlaps $N_\mu^2N_G$ | per q |
 | internal electrons: stored bands | ten bare-exchange calls | $N_k\log N_k$ |
 
-No matrix in $G,G'$ or $r,r'$ is formed. Every $N_\mu^2$ object is a face on the process mesh;
-the fields $N_\mu\times N_G$ are split over the interpolation vectors, one q in memory.
+No matrix in $G,G'$ or $r,r'$ is formed, and nothing is stored for pairs $(k,q)$.
+
+**What each rank holds** {#memory}. Its share of the orbitals (split by k and bands), of the atoms, and of
+the rows of $F$ (split over the interpolation vectors); one tile of every $N_\mu^2$ matrix. Whole
+on every rank are only objects linear in the cell: the tables (80 real functions on the FFT
+grid per orbital set) and a small basis on every atom's sphere. $\zeta$ is read once per q. While
+the W model is built, all of this waits in host memory.
+
+**Frame.** Any factor $V=hh^\dagger$ serves in place of $H$ above, with $F=v\zeta\,h^{-\dagger}$,
+$X_\kappa\to h^\dagger X_\kappa h$ and $\tilde V=h\,C\,h^\dagger$. The code takes a Cholesky factor.
+
+**Products and inverses only.** Every matrix that is inverted is positive definite, or close to 1
+(the Dyson factor), so no pivoting is needed: inverses are 2×2 block recursions made of matrix
+products ([`distrib_la.block_inverse`](../services/distrib_la.md)). Directions without weight
+(padding; centroids in excess of the plane waves of $v$) are lifted by $10^{-6}$ of the largest
+diagonal element of the matrix; the recursion fails at about $10^{-9}$. In silicon this changes
+$A(0)$ by $2\cdot10^{-7}$, against $10^{-2}$ for the tail itself.
+
+**Real arithmetic at** $q=-q$. There $F_\mu e^{iqr}$ is real, so all matrices are real: a quarter of the
+flops, and two fields share one FFT. In a supercell at Γ that is everything.
+
+**Many q or large matrices.** With at least half as many q as ranks, each device takes whole
+matrices of its own q; else every product runs on the mesh, one q at a time.
 
 ## 7 Limits
 

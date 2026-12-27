@@ -87,6 +87,16 @@ override anything here.
   modes for run-level refusals. `omega_grid_ev` returns `sc_omega_grid_ev`
   once `gw.qp_support` grows it, else the requested grid/patches
   (`GATE sigma_coarse_window`); on shell only its extent is read.
+- **Band tail.** `refuse_unsupported_band_tail` refuses at parse time every
+  route that would ignore `w_band_tail` / `sigma_band_tail`
+  (`_band_tail_extrapolation` pairs the two keys and turns the extrapolation
+  off); `gw.band_tail` refuses what needs the WFN. `band_tail_identity` adds
+  the keys, `number_bands_sigma` and `BAND_TAIL_SCHEME` to the W-model,
+  Σ-checkpoint and artifact identities, and nothing when both keys are off.
+  The W model's identity leaves the Σ band count out, because a restart may
+  change it. `BAND_TAIL_SCHEME` goes up whenever the same deck gives other
+  numbers. `band_tail_stamp` names the tail in the eqp headers and
+  `sigma_mnk.h5`.
 
 ### Screening, layout & automatic linear algebra
 

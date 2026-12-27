@@ -200,7 +200,8 @@ def method_rows(config) -> list[tuple[str, str]]:
                     "gn_ppm": f"GN-PPM; z = 0, i {omega_p:.2f} eV",
                     "hl_ppm": "HL-PPM",
                     "cohsex": "static z = 0",
-                    "tangential": "tangential pole model",
+                    "tangential": "tangential pole model" + (
+                        " + band tail" if getattr(config.screening, "w_band_tail", False) else ""),
                 }.get(mode, mode)
                 screening = f"{diag_tag} ({suffix})"
         rows.append(("screening", screening))
@@ -422,11 +423,14 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
         extrap = bool(getattr(sig, "band_extrapolation", False))
         est = str(getattr(sig, "band_extrapolation_estimator", "spectral_shell") or "spectral_shell")
         extrap_val = ("on" if est == "spectral_shell" else f"on ({est})") if extrap else "off"
-        rows.append(ParameterRow(
-            "band_extrapolation",
-            extrap_val,
-            src("use_band_extrapolation", "band_extrapolation"),
-        ))
+        extrap_src = src("use_band_extrapolation", "band_extrapolation")
+        if bool(getattr(sig, "band_tail", False)):
+            extrap_val, extrap_src = "off (sigma_band_tail)", src("sigma_band_tail")
+        rows.append(ParameterRow("band_extrapolation", extrap_val, extrap_src))
+        if bool(getattr(scr, "w_band_tail", False)):
+            rows.append(ParameterRow(
+                "band tail", "W and Sigma_c" if bool(getattr(sig, "band_tail", False)) else "W",
+                src("w_band_tail")))
 
     occ_w = getattr(config, "occ_smearing_width_ry", None)
     if occ_w is not None:
@@ -1326,7 +1330,8 @@ def log_sigma_rules(geometry: dict, *, omega_grid_ry=None,
                     elapsed_s: float | None = None) -> None:
     """The Sigma rule plan under stage 3 as a timestamped milestone card."""
     from runtime import debug_print_enabled
-    if quadrature_log.sigma_plan()[1] != 1:
+    side = quadrature_log.side_name()
+    if side is None and quadrature_log.sigma_plan()[1] != 1:
         return
     energies = None
     if omega_grid_ry is not None and np.size(omega_grid_ry):
@@ -1345,12 +1350,13 @@ def log_sigma_rules(geometry: dict, *, omega_grid_ry=None,
     if elapsed_s is None and "planning_seconds" in geometry:
         elapsed_s = float(geometry["planning_seconds"])
     emit_milestone(
-        "Built self-energy quadrature integration rules",
+        "Built self-energy quadrature integration rules" + (f" ({side})" if side else ""),
         elapsed_s=elapsed_s,
         details=details,
         raw_lines=rows,
     )
-    quadrature_log.mark_shown("sigma")
+    if side is None:
+        quadrature_log.mark_shown("sigma")
 
 
 # ── stage rows ───────────────────────────────────────────────────────────────
@@ -2283,7 +2289,7 @@ _STAGE_OF = (
         "pole fit of W(q, omega)", "head-wing corrections",
         "static W(0) persist (BSE)", "screening setup",
         "spole ", "bank", "bank ", "screening support", "W persist + q0 head",
-        "SC W response", "SC screening W(q, omega)",
+        "SC W response", "SC screening W(q, omega)", "W band tail: ",
     )),
     ("Self-energy", (
         "bare exchange Sigma_x", "Hartree potential V_H",
@@ -2296,7 +2302,7 @@ _STAGE_OF = (
         "Sigma_c head, at-DFT & I/O", "Sigma finalize & I/O",
         "SC V_H density rebuild", "SC q->0 head update",
         "SC map assembly & mixing", "SC QP artifacts I/O",
-        "Sigma ", "SC Sigma ",
+        "Sigma ", "SC Sigma ", "Sigma_c band tail: ",
     )),
     ("QP eigensolve", ("mean-field load", "QP solve + diagonalize", "result writes")),
 )
@@ -2814,6 +2820,9 @@ class GWProductionReport(ProductionReport):
             nb_zeta_left=_nb_zeta_left,
             w_accuracy=w_acc,
             tangential_recipe=(rec or None),
+            band_tail_sets=(
+                0 if not bool(getattr(getattr(config, "screening", None), "w_band_tail", False))
+                else 2 if bool(getattr(getattr(config, "sigma", None), "band_tail", False)) else 1),
         )
         input_dir = getattr(config, "input_dir", None)
         if isinstance(input_dir, (str, os.PathLike)) and str(input_dir).strip():
@@ -2968,7 +2977,8 @@ class GWProductionReport(ProductionReport):
                   or config.sigma.band_extrapolation_bracket_scheme)
         counts = getattr(sigma_result, "band_extrapolation_counts", None)
         raw = getattr(sigma_result, "sigma_c_at_dft_diag_unextrap_ev", None) is not None
-        fields.update(band_tail=bool(config.sigma.band_extrapolation),
+        closed = bool(getattr(config.sigma, "band_tail", False))
+        fields.update(band_tail=bool(config.sigma.band_extrapolation), band_tail_closed=closed,
                       tail_estimator=str(estimator), tail_brackets=str(scheme),
                       tail_counts=[int(v) for v in counts] if counts else None,
                       raw_columns=bool(raw))
@@ -2978,7 +2988,8 @@ class GWProductionReport(ProductionReport):
                 tail += " on bands " + " / ".join(str(int(v)) for v in counts)
             rows.append(("band tail", tail))
         elif self._verbose():
-            rows.append(("band tail", "off: Sigma_c is the band sum truncated at the Sigma window"))
+            rows.append(("band tail", "closed by moments (sigma_band_tail)" if closed else
+                         "off: Sigma_c is the band sum truncated at the Sigma window"))
         log.debug("Sigma coverage", extra=record("sigma.coverage", **fields))
         if not rows:
             return
@@ -3158,9 +3169,13 @@ class GWProductionReport(ProductionReport):
             return
         self._timings_emitted = True
         rows = list(records)
+        # A band-tail section owns all that ran inside it (its own quadrature and tau
+        # sweep among them), so no other row counts those sections.
+        counted = [r for r in rows if not any(
+            str(p).startswith("band_tail.") for p in tuple(r.get("path", ()))[:-1])]
 
         def total(predicate):
-            chosen = [row for row in rows if predicate(row)]
+            chosen = [row for row in counted if predicate(row)]
             return _Band(sum(float(row["inclusive"]) for row in chosen),
                          plus=[tuple(row.get("path", (row["name"],))) for row in chosen])
 
@@ -3192,7 +3207,7 @@ class GWProductionReport(ProductionReport):
 
         def partition(parent, prefixes, label):
             """Replace an inclusive band by disjoint descendants and residuals."""
-            parents = [r for r in rows if r["name"] == parent]
+            parents = [r for r in counted if r["name"] == parent]
             result = []
             for owner in parents:
                 path = tuple(owner.get("path", (parent,)))
@@ -3261,7 +3276,7 @@ class GWProductionReport(ProductionReport):
             and not any(str(p).startswith(("spole.", "gw_jax.persist_w0", "gn_ppm.fit"))
                         for p in tuple(r.get("path", ()))[:-1]))
         w_screen = (w_screen - w_screen_gn_fit).floor()
-        spole_rows = [r for r in rows if r["name"].startswith("spole.")
+        spole_rows = [r for r in counted if r["name"].startswith("spole.")
                       and tuple(r.get("path", ()))[:1] == ("gw_jax.screening",)
                       and not any(str(p).startswith("spole.")
                                   for p in r.get("path", ())[:-1])]
@@ -3287,6 +3302,20 @@ class GWProductionReport(ProductionReport):
                 if bool(p)
                 and p[0] in ("gw_jax.sigma", "gw_jax.sc_driver")
                 and "sc.w_response" not in p[:-1]])
+
+        def tail_rows(label, in_sigma):
+            """One row per ``band_tail.*`` section, for those that ran in Sigma or the others."""
+            def here(row):
+                root = tuple(row.get("path", (row["name"],)))[0]
+                return (row["name"].startswith("band_tail.")
+                        and (root in ("gw_jax.sigma", "gw_jax.sc_driver")) is in_sigma)
+            return [(label + name.removeprefix("band_tail.").replace("_", " "),
+                     total(lambda r: here(r) and r["name"] == name))
+                    for name in dict.fromkeys(r["name"] for r in counted if here(r))]
+        tail_w = tail_rows("W band tail: ", False)
+        tail_sigma = tail_rows("Sigma_c band tail: ", True)
+        tail_w_total = sum((band for _, band in tail_w), _Band())
+        tail_sigma_total = sum((band for _, band in tail_sigma), _Band())
 
         sigma_total = top_level("gw_jax.sigma", "gw_jax.sc_driver")
         sc_w_response = outer_prefixed("sc.w_response")
@@ -3314,7 +3343,7 @@ class GWProductionReport(ProductionReport):
                     continue
                 elif label == "passivity_held":
                     label = "passivity + held (fused)"
-                if name == "spole.bank" and any(r["name"].startswith("bank.") for r in rows):
+                if name == "spole.bank" and any(r["name"].startswith("bank.") for r in counted):
                     screening_details.extend(partition("spole.bank", ("bank.",), "bank"))
                     continue
                 screening_details.append(("spole " + label,
@@ -3325,6 +3354,7 @@ class GWProductionReport(ProductionReport):
                                  - inside(minimax) - inside(head_dft) - inside(w_persist)
                                  - inside(sig_ppm_fit) - inside(sig_x)
                                  - inside(outer_prefixed("sigma.input_wait"))
+                                 - inside(tail_w_total)
                                  - sum(value for _, value in screening_details)).floor()
             sigma_refit = outer_prefixed("sigma.rule_refit")
             sigma_plan = outer_prefixed("sigma.rule_plan") - sigma_refit
@@ -3343,6 +3373,7 @@ class GWProductionReport(ProductionReport):
             ]
             sigma_other = (sigma_total - sc_w_response - inside_sigma(sigma_refit)
                            - inside_sigma(sigma_plan) - inside_sigma(sigma_sweep)
+                           - inside_sigma(tail_sigma_total)
                            - sum(inside_sigma(value) for _, value in sigma_details)).floor()
             stages = [
                 ("runtime bring-up", setup_rt),
@@ -3359,6 +3390,7 @@ class GWProductionReport(ProductionReport):
                 ("ISDF setup + I/O", isdf_support),
                 ("minimax tau-quadrature", minimax),
                 ("DFT head & wings (q->0)", head_dft),
+                *tail_w,
                 ("chi0", chi0),
                 ("W", w_screen),
                 *screening_details,
@@ -3368,6 +3400,7 @@ class GWProductionReport(ProductionReport):
                 ("Sigma rule plan", sigma_plan),
                 ("SC Sigma rule refit", sigma_refit),
                 ("Sigma tau sweep", sigma_sweep),
+                *tail_sigma,
                 *sigma_details,
                 ("Sigma other", sigma_other),
                 ("mean-field load", mean_field),
@@ -3407,7 +3440,7 @@ class GWProductionReport(ProductionReport):
                           - inside(head_corr_band) - inside(w0_persist_band)
                           - inside(w_ladder) - inside(ladder_head) - inside(bgw_import)
                           - inside(sig_ppm_fit) - inside(sig_x)
-                          - spole_model).floor()
+                          - inside(tail_w_total) - spole_model).floor()
             has_dyson = float(w_screen) >= 0.005 or float(spole_bank) >= 0.005
             has_other_scr = any(float(b) >= 0.005
                                 for b in (chi0_band, spole_model, head_corr_band,
@@ -3458,7 +3491,8 @@ class GWProductionReport(ProductionReport):
             sig_tau_prep = outer_prefixed("tau.synthesis_setup")
             sig_tau_int = (sig_tau_total - sig_tau_prep).floor()
             sig_named = (sig_x + sig_h + sc_vh + sc_head + sc_mix + sc_io
-                         + sig_cohsex + sig_cd + sig_quad + sig_ppm_fit + sig_tau_total)
+                         + sig_cohsex + sig_cd + sig_quad + sig_ppm_fit + sig_tau_total
+                         + tail_sigma_total)
             sig_named_in_sigma = inside_sigma(sig_named)
             use_sig_children = float(sig_named) >= 0.005 and (
                 float(sigma_net) >= 0.005
@@ -3498,6 +3532,7 @@ class GWProductionReport(ProductionReport):
                 ("minimax tau-quadrature", minimax),
                 ("DFT head & wings (q->0)", head_dft),
                 ("import BerkeleyGW epsmat", bgw_import),
+                *tail_w,
                 (chi0_label, chi0_band),
                 (dyson_label, dyson_band),
                 ("BSE ladder W(q, z) GMRES", w_ladder),
@@ -3517,6 +3552,7 @@ class GWProductionReport(ProductionReport):
                         (ppm_fit_label, sig_ppm_fit),
                         ("W(tau) pole synthesis setup", sig_tau_prep),
                         (corr_int_label, sig_tau_int),
+                        *tail_sigma,
                         ("Sigma_c contour deformation", sig_cd),
                         ("SC map assembly & mixing", sc_mix),
                         ("SC QP artifacts I/O", sc_io),

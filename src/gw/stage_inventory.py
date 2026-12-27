@@ -107,7 +107,8 @@ class Deck:
     ``"cd"``, ``"tangential"``, ``"x_only"``).  ``persist_w0``: whether ``W0_qmunu`` is
     written to the ISDF tensor file.  ``write_zeta_file``: whether ``tmp/zeta_q.h5`` is
     written (post-W21 ``af81f6017`` can skip it while retaining the tensor file).
-    ``ng_zeta``: ζ(G) sphere G-count (``None`` falls back to ``ng``)."""
+    ``ng_zeta``: ζ(G) sphere G-count (``None`` falls back to ``ng``).
+    ``band_tail_sets``: orbital sets of the band tail (0: off, 1: W, 2: W and Σ_c)."""
     nk: int
     n_parent: int
     nq: int
@@ -131,6 +132,7 @@ class Deck:
     screening_diagrams: str = "w_rpa"
     nb_zeta_left: int | None = None
     bispinor: bool = False
+    band_tail_sets: int = 0
 
 
 def _pad(n: int, p: int) -> int:
@@ -244,6 +246,35 @@ def _units(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None) -> dic
                 M=M, QM=d.nq * M, n2=C16 * mu * mu,
                 F=n_faces * F1, F1=F1, n_faces=n_faces, single_face=single_face,
                 PsiG=C16 * d.n_parent * nb_g * d.ns * d.ng / P)
+
+
+#: Real functions on the FFT grid per orbital set of the band tail: 5 x 16 tables and the
+#: three of a constant potential (``gw.band_tail_fields.OrbitalSet``).
+BAND_TAIL_TABLES = 83
+
+
+def band_tail_bytes(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None,
+                    tile_bytes: float = 2.0**30) -> tuple[float, str]:
+    """Floor per rank of the band tail's first stage beside psi and V, and its largest part.
+
+    Counted from the arrays of ``gw.band_tail``, not measured, for one q at a time; a group
+    of small q takes what room is left.  The dense algebra of one q
+    (``band_tail_algebra.MATRICES_PER_Q`` faces, real where q = -q) and the four stored-band
+    moments of all q do not live together.  The fields ``N_mu x N_G`` are split over the
+    ranks and gathered along one mesh axis for the overlaps.  The orbital tables are whole
+    on every rank: they do not shrink with P.
+    """
+    from .band_tail_algebra import MATRICES_PER_Q
+    u, (px, _) = _units(d, P, mesh_shape=mesh_shape), _mesh_shape(P, mesh_shape)
+    real = 0.5 if all(int(n) <= 2 for n in d.kgrid) else 1.0
+    dense, stored = MATRICES_PER_Q * real * u["M"], 4.0 * u["QM"]
+    parts = {
+        "dense algebra, 1 q": dense if dense > stored else 0.0,
+        "stored-band moments": 0.0 if dense > stored else stored,
+        "orbital tables, each rank": 8.0 * BAND_TAIL_TABLES * d.band_tail_sets * math.prod(d.fft),
+        "fields [mu,G]/P": C16 * real * u["mu"] * int(d.ng_zeta or d.ng) * (1.0 / px + 2.0 / P),
+    }
+    return sum(parts.values()) + 2.0 * float(tile_bytes), max(parts, key=parts.get)
 
 
 #: The all-q Coulomb validation's program per q (Wave 22 gw_init._canonical_coulomb_stats:

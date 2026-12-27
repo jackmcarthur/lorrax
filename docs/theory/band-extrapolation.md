@@ -9,12 +9,18 @@ deck keys are in the [input reference](../input_reference.md).
 ## Scope
 
 Only Σ's Green's-function band sum is extrapolated. The χ₀ band sum, and so
-W, stops at `number_bands` and is never extended past it. The ISDF basis is
+W, stops at `number_bands`, and this fit never extends it. The ISDF basis is
 fitted on pair products of bands inside the band set, so a pair that involves
-a band above `number_bands` has no fitted representation, and a tail model
-for χ₀ would put screening on unfitted pairs. W's band truncation is
+a band above `number_bands` has no fitted representation, and an extrapolated
+χ₀ would put screening on unfitted pairs. W's band truncation is
 converged by raising `number_bands`; its measured size is in
 [production QSGW](../how-to/production-qsgw.md#error-budget).
+
+A one-shot tangential run on scalar or two-component orbitals can complete W
+instead: the [band tail](band-tail.md) (`w_band_tail = true`) takes the omitted
+bands from moments of the occupied orbitals. It fits no band sum and needs no
+pair products with omitted bands. `sigma_band_tail = true` closes the sum in Σ_c
+the same way and turns this extrapolation off.
 
 ## Where it runs
 

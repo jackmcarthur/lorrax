@@ -10,12 +10,16 @@ Energies are in Ry.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 _CHI: dict[tuple, dict] = {}
 _SIGMA: dict = {"geometry": None, "plans": 0}
 #: The tables a stage already printed in the main log (``chi``, ``sigma``).
 _SHOWN: set = set()
 #: Individual chi0 rule keys already printed in the main log.
 _SHOWN_CHI_KEYS: set[tuple] = set()
+#: Names of the open :func:`side_sweep` blocks, innermost last.
+_SIDE: list[str] = []
 
 
 def reset() -> None:
@@ -93,8 +97,28 @@ def record_direct(*, z):
         "kind": "direct", "omega_ry": z.real, "varpi_ry": z.imag}
 
 
+@contextmanager
+def side_sweep(name: str):
+    """A second sweep that adds a term to the run's Sigma (the band tail's common poles).
+
+    Its rules are shown under ``name`` when they are built; the run's Sigma plan stays
+    the one recorded before.
+    """
+    _SIDE.append(str(name))
+    try:
+        yield
+    finally:
+        _SIDE.pop()
+
+
+def side_name() -> str | None:
+    return _SIDE[-1] if _SIDE else None
+
+
 def record_sigma_plan(geometry):
     """The geometry dict ``plan_sigma_windows`` returns, windows included."""
+    if _SIDE:
+        return
     _SIGMA["geometry"] = geometry
     _SIGMA["plans"] += 1
 

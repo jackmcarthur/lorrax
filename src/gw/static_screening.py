@@ -163,6 +163,11 @@ def build_static_w_from_restart(filename, input_file, mesh_xy, *, print_fn=print
             "charge W0 (a bispinor_gw = bare_transverse or full_tangential "
             "tangential run stores one); a scalar rebuild would omit the "
             "coupled sectors.")
+    if config.screening.w_band_tail:
+        raise ValueError(
+            "GATE bse_static_w_band_tail: got: a w_band_tail restart without its stored W0; want: "
+            "W0_qmunu as the GW run wrote it; why: a rebuild would leave out the bands above "
+            "number_bands; fix: rerun the GW stage with write_restart_tensors = true.")
     if config.qp_solver is QPSolver.SELF_CONSISTENT:
         raise ValueError(
             "GATE bse_static_w_sc_state: missing final-map W0 on a QSGW "

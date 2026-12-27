@@ -38,7 +38,9 @@ its stop rules in [self-consistency](../self_consistency.md); the W model in
   [self-consistency §2](../self_consistency.md#2-band-treatment).
 - **One band count.** `number_bands` = N serves both the χ₀/W sum and the Σ sum.
   Do not set `number_bands_chi` or `number_bands_sigma` apart from it. Choose
-  N for χ₀, which is not extrapolated.
+  N for χ₀, which is not extrapolated. The exception is a one-shot run with the
+  [band tail](../theory/band-tail.md#electrons): there `number_bands_sigma` may
+  exceed `number_bands_chi`. The tail is not available in QSGW.
 - **Band extrapolation.** On by default (`use_band_extrapolation`). Σ's G sum
   is extrapolated past N by the pooled `spectral_shell` fit, on the tangential
   Σ (scalar and both bispinor routes) as on GN/HL-PPM. The exponent is fixed at β = 3 and only the shell offset

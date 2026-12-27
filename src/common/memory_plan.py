@@ -2070,6 +2070,10 @@ def _evaluate_gw_stage_model(
             else:
                 _, best_s = max(hs, key=lambda item: float(item[1].host_peak_bytes))
             h_peak_stage = _short_stage(best_s.name)
+    if getattr(deck, "band_tail_sets", 0):
+        # Runs between the ISDF and screening stages, whose numbers it does not change.
+        tail_b, tail_lbl = inv.band_tail_bytes(deck, ranks, mesh_shape=(px, py), tile_bytes=tile)
+        stages.insert(2, StageEstimate("Band tail of W", res_s1_bytes + tail_b, "O(1)", tail_lbl))
     disk_poles_bytes = (
         float((25.0 if mode == "hl_ppm" else ((1.5 if trs_allowed else 2.5) + 0.008)) * qm_pole * float(ranks))
         if (not is_cpu and disk_backed_poles and is_ppm) else 0.0
@@ -2143,6 +2147,7 @@ def build_gw_memory_plan(
     nb_zeta_left: int | None = None,
     w_accuracy: str = "production",
     tangential_recipe: dict | None = None,
+    band_tail_sets: int = 0,
 ) -> MemoryPlan:
     """Build the universal GWJAX :class:`MemoryPlan`."""
     from gw import stage_inventory as inv
@@ -2206,7 +2211,7 @@ def build_gw_memory_plan(
         ng_zeta=(int(ng_zeta) if (ng_zeta is not None and int(ng_zeta) > 0) else None),
         screening_diagrams=str(screening_diagrams or "w_rpa").strip().lower(),
         nb_zeta_left=(int(nb_zeta_left) if (nb_zeta_left is not None and int(nb_zeta_left) > 0) else None),
-        bispinor=bool(bispinor),
+        bispinor=bool(bispinor), band_tail_sets=int(band_tail_sets),
     )
     eval_kw = dict(
         deck=deck, budget_bytes=budget_bytes, linalg=linalg, backend=backend,

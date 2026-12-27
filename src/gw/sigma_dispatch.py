@@ -52,9 +52,10 @@ log = get_logger(__name__)
 from common.collectives import device_put_process_local, device_put_process_local_cached
 from common.units import RYD_TO_EV
 from runtime.padding import PaddedAxis
+from . import quadrature_log
 from .gw_config import (
     BRACKET_SCHEME_DEFAULT, ComputeMode, SigmaChannel, coerce_compute_mode,
-    band_extrapolation_is_consumable,
+    band_extrapolation_is_consumable, band_tail_identity,
     mpa_sigma_runs_scalar_executor,
     mode_builds_channels, refuse_explicit_gij,
     refuse_unimplemented_compute_mode,
@@ -1070,7 +1071,8 @@ def _sweep_checkpoint(config, input_dir, fit_identity, fit_digest, head, lorentz
     checkpoint (``sc_seed/sc_checkpoint.h5``), and SC retention deletes
     earlier map directories.
     The identity binds the W model (its digest names its identity, the WFN
-    included), the energies Σ is read at, the ω grid and every sweep option.
+    included), the energies Σ is read at, the ω grid, every sweep option and
+    the band tail (its keys, scheme and the band count of the sum over G).
     On shell (``request``) the file is its own and the identity adds the
     evaluation and the request's tables: the grid and on-shell sweeps never
     read each other's, and moved on-shell energies recompute.
@@ -1122,7 +1124,7 @@ def _sweep_checkpoint(config, input_dir, fit_identity, fit_digest, head, lorentz
         e_qp_ev=np.asarray(e_qp_ev, np.float64), options=options,
         sigma_bands=[int(band_slices.b0), int(band_slices.b3), str(band_slices.sigma_range)],
         band_extrapolation=bool(config.sigma.band_extrapolation),
-        efermi_ry=float(efermi_ry), **on_shell)
+        efermi_ry=float(efermi_ry), **band_tail_identity(config), **on_shell)
 
 
 def _checkpoint_arrays(values, request):
@@ -1625,7 +1627,7 @@ def _compute_mpa_sigma(
     from .mpa.sigma import compute_sigma_c_mpa_omega_grid
     from .efermi import resolve_sigma_efermi_ry
     from .ppm_pipeline import (
-        band_count_point, extrapolate_sigma_body, plan_sigma_band_brackets)
+        band_count_point, extrapolate_sigma_body, plan_sigma_band_brackets, release_la_workspace)
     from .ppm_windows import sigma_regularization_for_config
     sigma_w_model = getattr(config.sigma, "w_model", "tangential")
     cd_handle = W_by_role.get("cd_stream")
@@ -1790,12 +1792,15 @@ def _compute_mpa_sigma(
             efermi_ry=sigma_efermi_ry,
             efermi_provenance=sigma_efermi_provenance)
 
+    band_tail = W_by_role.get("_band_tail")
     if checkpoint is not None and bool(getattr(config, "restart", False)):
         from file_io.sigma_checkpoint import read_sigma_checkpoint
         with timing.section("sigma.checkpoint_read", announce=True):
             restored = read_sigma_checkpoint(checkpoint[0], identity=checkpoint[1],
                                              mesh=mesh_xy, print_fn=print_fn)
         if restored[0] is not None:
+            if band_tail is not None:
+                band_tail.release_work()        # its Sigma_c is in the checkpoint
             from .ppm_pipeline import observing_window_source, publish_window_source
             if (sigma_w_model == "tangential" and observing_window_source()
                     and sector_handle.get("representation") != "sector-ordered-ph"):
@@ -1809,6 +1814,11 @@ def _compute_mpa_sigma(
             return finalize(_checkpoint_values(restored[0], request, mesh_xy), restored[1])
     import time
     sweep_started = time.monotonic()
+    if band_tail is not None:
+        # The second stage of the tail (gw_jax._screen_with_band_tail), now that Sigma_c
+        # is really swept.  Its solver workspace goes back before the sweep.
+        W_by_role.pop("_band_tail_finish")()
+        release_la_workspace(mesh_xy)
     if sector_handle.get("representation") == "sector-ordered-ph":
         from .mpa.sector_sigma import compute_sector_sigma
         if lorentz_output:
@@ -1857,14 +1867,14 @@ def _compute_mpa_sigma(
             wfns, fit_path, meta, mesh_xy, sigma_w_model=sigma_w_model,
             fit_identity=fit_identity, fit_digest=fit_digest,
             **body_options)
-    band_tail = W_by_role.get("_band_tail")
     if band_tail is not None:
         # W above number_bands: the same states, windows and band counts, so the
         # extrapolation below sees one Sigma_c.
         from .band_tail import add_band_tail_sigma
-        body = add_band_tail_sigma(
-            body, band_tail, wfns, meta, mesh_xy, config=config, options=body_options,
-            efermi_ry=sigma_efermi_ry)
+        with quadrature_log.side_sweep("band tail"):
+            body = add_band_tail_sigma(
+                body, band_tail, wfns, meta, mesh_xy, config=config, options=body_options,
+                efermi_ry=sigma_efermi_ry)
     head_diag = None
     if head is not None:
         if iteration_head is None:

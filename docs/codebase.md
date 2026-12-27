@@ -58,7 +58,12 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `_bank_coulomb.py` | Coulomb resource authentication, root algebra, staged roots, and multi-group root holder extracted from `response_bank.py`. |
 | `_bank_moments.py` | High-frequency exact bare moments and moment-bank stage extracted from `response_bank.py`. |
 | `band_tail.py` | Bands above `number_bands` in W (`w_band_tail`): the two stages around the tangential W model and the common-pole Σ_c sweep ([theory](theory/band-tail.md)). |
-| `band_tail_moments.py` | Closure moments of the density response from occupied orbitals: local tables, per-atom nonlocal kernels, rows for the G contraction. |
+| `band_tail_algebra.py` | Dense algebra of the band tail for a group of q: moments to the static response, pole model to the common-pole residues; on mesh faces, or whole matrices per device. |
+| `band_tail_crystal.py` | The band tail's q-independent part: the edge, the rebuilt Kohn-Sham potential, projectors and orbital tables. |
+| `band_tail_electrons.py` | The bands above `number_bands_sigma` in the sum over G (`sigma_band_tail`): one Ritz trial for all states, closures minus stored bands ([theory](theory/band-tail.md#electrons)). |
+| `band_tail_fields.py` | Potentials of the interpolation vectors against the band tail's orbital tables, one q at a time: the moment matrices, and the transpose that turns matrices into tables. |
+| `band_tail_moments.py` | What the band tail's closure moments need that does not depend on q: orbital tables on the FFT grid and per-atom nonlocal kernels. |
+| `band_tail_orbitals.py` | The band tail's orbitals split over the ranks: density, tables, and the values of single states. |
 | `_bank_quadrature.py` | Response quadrature rules, frequency stream binding, SubTile2D selection, and group integration extracted from `response_bank.py`. |
 | `_screening_io.py` | 1-q host/disk screening I/O, SlabIO/SlabPrefetcher pooling, and operator staging helpers extracted from `screening.py`. |
 | `_screening_plan.py` | Automatic host-staging planner, memory peak estimators, and Class II ψ-face vacation extracted from `screening.py`. |

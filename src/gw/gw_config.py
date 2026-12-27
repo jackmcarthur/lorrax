@@ -759,6 +759,62 @@ def refuse_unsupported_screening_source(config) -> None:
             f"screening_source = compute" for gid, got, want, why in bad))
 
 
+def refuse_unsupported_band_tail(config) -> None:
+    """``GATE w_band_tail_*``, ``sigma_band_tail_shell``: what the deck alone decides.
+
+    The band tail belongs to one route: a one-shot tangential RPA run on scalar or
+    two-component orbitals (:mod:`gw.band_tail`).  No other route reads the keys, and
+    ``sigma_band_tail`` has turned the extrapolation off, so Sigma_c would stop at the
+    stored bands without a word.  Conditions on the WFN (time reversal, spin, the band
+    edge) are refused when it is read.
+    """
+    if not config.screening.w_band_tail:      # GATE sigma_band_tail_needs_w covers the other key
+        return
+    bad, head = [], config.head
+    if config.compute_mode is not ComputeMode.TANGENTIAL:
+        bad.append(("w_band_tail_scope", f"compute_mode = {config.compute_mode.value}",
+                    "compute_mode = tangential",
+                    "the tail enters through that route's Coulomb matrix and pole sweep"))
+    if config.qp_solver is not QPSolver.ONE_SHOT_DFT:
+        bad.append(("w_band_tail_scope", f"qp_solver = {config.qp_solver.value}",
+                    "qp_solver = one_shot_dft",
+                    "the stored bands are subtracted as eigenstates of the DFT Hamiltonian"))
+    if config.bispinor:
+        bad.append(("w_band_tail_scope", "bispinor = true", "bispinor = false",
+                    "the moments are those of scalar or two-component orbitals"))
+    if config.screening.diagrams is not ScreeningDiagrams.W_RPA:
+        bad.append(("w_band_tail_scope",
+                    f"screening_diagrams = {config.screening.diagrams.value}",
+                    "screening_diagrams = w_rpa", "the moments are those of the RPA bubble"))
+    if config.hubbard_input.strip():
+        bad.append(("w_band_tail_hamiltonian", f"hubbard_input = {config.hubbard_input}",
+                    "a DFT start without +U",
+                    "the moments are built with the semilocal Kohn-Sham Hamiltonian"))
+    if head.screened_coulomb_cutoff not in (None, head.bare_coulomb_cutoff):
+        bad.append(("w_band_tail_coulomb",
+                    f"screened_coulomb_cutoff = {head.screened_coulomb_cutoff:g}",
+                    "no screened_coulomb_cutoff",
+                    "the W model would be built with the tail's Coulomb matrix, which has the "
+                    "bare cutoff, and the key would do nothing"))
+    if head.use_bgw_vcoul:
+        bad.append(("w_band_tail_coulomb", "use_bgw_vcoul = true", "use_bgw_vcoul = false",
+                    "the tail's potentials are built with this run's own v(q+G)"))
+    for key, on in (("write_poles", config.write_poles), ("write_w", config.debug.write_w)):
+        if on:
+            bad.append(("w_band_tail_export", f"{key} = true", f"{key} = false",
+                        "the exported W model belongs to the weakened Coulomb matrix, and a "
+                        "reader that adds the bare V gets a wrong W (W0_qmunu holds the "
+                        "static W with the tail)"))
+    if config.sigma.band_tail and config.debug.sigma_omega_grid_debug:
+        bad.append(("sigma_band_tail_shell", "sigma_omega_grid_debug = true",
+                    "sigma_omega_grid_debug = false",
+                    "the term is known at each state's own energy, not on a grid"))
+    if bad:
+        raise ValueError("; ".join(
+            f"GATE {gid}: got {got}; want {want}; why: {why}; fix: {want}, or "
+            f"{gid.split('_tail')[0]}_tail = false" for gid, got, want, why in bad))
+
+
 def refuse_unsupported_head_dense(config) -> None:
     """Refuse ``head_dense_file`` where the head is not the scalar DFT charge response, at PARSE time.
 
@@ -1945,6 +2001,39 @@ def _band_tail_extrapolation(params) -> tuple:
     return False, None
 
 
+#: Version of the band tail's numerical scheme (:mod:`gw.band_tail`).  Raise it when the same
+#: deck gives other numbers: it is part of every identity below, so nothing crosses schemes.
+BAND_TAIL_SCHEME = 2
+
+
+def _band_tail_keys(config) -> tuple:
+    """``(w_band_tail, sigma_band_tail)`` of a config, or of a stub without the fields."""
+    return (bool(getattr(getattr(config, "screening", None), "w_band_tail", False)),
+            bool(getattr(getattr(config, "sigma", None), "band_tail", False)))
+
+
+def band_tail_identity(config, *, sigma_sum: bool = True) -> dict:
+    """What the band tail adds to an artifact's identity; ``{}`` without the keys.
+
+    ``sigma_sum = False`` leaves out ``number_bands_sigma``: the W model does not depend
+    on that count, and a restart may change it freely (``restart_bundle``, window receipt).
+    """
+    w, sigma = _band_tail_keys(config)
+    if not (w or sigma):
+        return {}
+    out = dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=w, sigma_band_tail=sigma)
+    if sigma_sum:
+        out["number_bands_sigma"] = int(config.bands.sigma)
+    return out
+
+
+def band_tail_stamp(config) -> str | None:
+    """The tail as the output files name it, or None without the keys."""
+    named = [key for key, on in zip(("w_band_tail", "sigma_band_tail"), _band_tail_keys(config))
+             if on]
+    return f"{' + '.join(named)} (scheme {BAND_TAIL_SCHEME})" if named else None
+
+
 def sigma_stage_modes(config, fallback=None) -> tuple:
     """Every :class:`ComputeMode` this RUN will dispatch a Σ under, in order; see docs/dev/gw_config_contracts.md."""
     stages = getattr(getattr(config, "sc", None), "stages", None) or ()
@@ -2949,6 +3038,7 @@ def _apply_input_envelope(
     refuse_unsupported_screening_diagrams(resolved)
     refuse_unsupported_hl_ppm(resolved)
     refuse_unsupported_screening_source(resolved)
+    refuse_unsupported_band_tail(resolved)
     refuse_unsupported_head_dense(resolved)
     refuse_unsupported_bispinor_gw(resolved)
     refuse_unsupported_bispinor_transverse_terms(resolved)

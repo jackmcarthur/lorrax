@@ -86,7 +86,8 @@ store it (`gw.screening.driver_persists_w0`, `restart_static_w`):
 |---|---|
 | `cohsex`, `gn_ppm`, `hl_ppm` with `screening_diagrams = w_rpa` | the Dyson W(0) |
 | `compute_mode = tangential`, scalar store, one-shot | $V + W^c(0)$ of the model (`gw.mpa.sigma.tangential_static_wc`) |
-| the same, `qp_solver = self_consistent` | $V + W^c(0)$ of the accepted final map, evaluated once after the loop |
+| the same with `w_band_tail = true` | the static W with the bands above `number_bands`, $\tilde V + W^c[\tilde V](0)$ ([band tail](../theory/band-tail.md#w)); `V_qmunu` stays bare |
+| `compute_mode = tangential`, scalar store, `qp_solver = self_consistent` | $V + W^c(0)$ of the accepted final map, evaluated once after the loop |
 | `w_bse`, `w_rpa_resolvent` | the RPA W(0), written by the ladder stage before the ladder runs. A `w_bse` run under `cohsex` or `gn_ppm` also stores the ladder W(0) Σ used, as `W0_ladder_qmunu` with its head `whead_ladder` (`gw.gw_output.persist_ladder_w0`); the tangential route and `w_rpa_resolvent` store no resolvent W |
 | bispinor `compute_mode = tangential`, `bispinor_gw = bare_transverse`, one-shot or self-consistent | $V + W^c(0)$ of the four-component charge store on the charge V, the same evaluator (charge sector only) |
 | bispinor `compute_mode = tangential`, `bispinor_gw = full_tangential` | $V + W^c_{CC}(0)$ of the CC sector (`gw.mpa.sector_sigma.sector_static_wc`) |
@@ -94,7 +95,9 @@ store it (`gw.screening.driver_persists_w0`, `restart_static_w`):
 | tangential on a metal, or `head_correction = full` without an ω = 0 head sample | nothing; the log says why |
 
 **Which W the file holds.** `W0_qmunu`, `whead` and (when written) `W0_lr`
-carry `screening_diagrams`, the series of that object; the file attribute
+carry `screening_diagrams`, the series of that object. `W0_qmunu` and `W0_lr`
+also carry `w_band_tail`: `off`, or the scheme that put the bands above
+`number_bands` into them (the head sums the stored bands). The file attribute
 `gw_screening_diagrams` is the series of the W the producing run's Σ used
 (`gw.gw_output.stamp_w0_route`). After a `w_bse` run the two differ:
 `W0_qmunu`/`whead` say `w_rpa` (the ladder's rung), the file says `w_bse`,

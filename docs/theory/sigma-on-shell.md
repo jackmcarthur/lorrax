@@ -191,8 +191,11 @@ only"). The deck keys refuse by name at parse time (`GATE eqp2_retired`).
   (`tmp/sigma_checkpoint_oneshot_on_shell.h5`, `file_io.sigma_checkpoint`),
   under the payoff rule of the grid path. Its identity adds the evaluation
   and the request's tables (E_eval, E_DFT, coverage) to the grid's, so moved
-  energies recompute and neither evaluation reads the other's file. An SC
-  run continues at map granularity (`sc_seed/sc_checkpoint.h5`).
+  energies recompute and neither evaluation reads the other's file. With the
+  [band tail](band-tail.md) it also binds the tail's keys, its scheme and
+  `number_bands_sigma`; the checkpoint holds the tail's Σ_c, so a hit skips the
+  tail's second stage. An SC run continues at map granularity
+  (`sc_seed/sc_checkpoint.h5`).
 - `python -m gw.plane_wave_pipeline --deck` runs on shell only: the JSON keeps
   `sigc_at_e_ev` (the exact on-shell `dft0` diagonal) and has no `omega_ev`
   or `sigc_omega_ev` curve.

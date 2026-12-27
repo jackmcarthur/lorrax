@@ -363,18 +363,31 @@ def restart_tensor_writes_enabled(config, tensors_filename: str) -> bool:
     return False
 
 
+def _w_series_attrs(name: str, config) -> dict:
+    """The series stamps of one stored member of W, ``{}`` for a config without the axis.
+
+    ``screening_diagrams`` on every member; on the body and its long-range channels also
+    ``w_band_tail``, ``off`` or the scheme that put the bands above ``number_bands`` into
+    them (docs/theory/band-tail.md).  The head ``whead`` sums the stored bands only.
+    """
+    from .gw_config import band_tail_identity
+    diagrams = getattr(getattr(config, "screening", None), "diagrams", None)
+    if diagrams is None:
+        return {}
+    attrs = {"screening_diagrams": str(getattr(diagrams, "value", diagrams))}
+    if name != "whead":
+        tail = band_tail_identity(config, sigma_sum=False)
+        attrs["w_band_tail"] = f"scheme {tail['band_tail_scheme']}" if tail else "off"
+    return attrs
+
+
 def _stamp_screening_diagrams_on_open_h5(f, config, *, members=None) -> None:
-    """Stamp ``screening_diagrams`` onto an already-open writable HDF5 handle."""
+    """Stamp the series of W (:func:`_w_series_attrs`) onto an already-open writable HDF5 handle."""
     from file_io.restart_bundle import W_SERIES_MEMBERS
 
-    diagrams = getattr(
-        getattr(config, "screening", None), "diagrams", None)
-    if diagrams is None:
-        return
-    label = str(getattr(diagrams, "value", diagrams))
     for name in (W_SERIES_MEMBERS if members is None else members):
         if name in f:
-            f[name].attrs["screening_diagrams"] = label
+            f[name].attrs.update(_w_series_attrs(name, config))
 
 
 def _stamp_screening_diagrams(tensors_filename: str, config, *, members=None) -> None:
@@ -1789,10 +1802,6 @@ def _persist_w0_and_head_body(
         getattr(head_static, "response_kind", None), "value",
         getattr(head_static, "response_kind", None))
     head_src_attr = head_static.source
-    diagrams_obj = getattr(getattr(config, "screening", None), "diagrams", None)
-    diagrams_label = (
-        None if diagrams_obj is None else str(getattr(diagrams_obj, "value", diagrams_obj))
-    )
 
     from common import collectives as _coll
     from .cohsex_sigma import interaction_operator
@@ -1931,9 +1940,8 @@ def _persist_w0_and_head_body(
                         "convention": "cartesian_q2_coefficient",
                         "omega_ry": 0.0,
                     })
-                if diagrams_label is not None:
-                    for _m in stamp_members:
-                        io.stamp_dataset_attrs(_m, {"screening_diagrams": diagrams_label})
+                for _m in stamp_members:
+                    io.stamp_dataset_attrs(_m, _w_series_attrs(_m, config))
                 if wings_payload is not None:
                     S_direct_arr, L_arr, R_arr = wings_payload
                     for wname, wdata in (("S_cart_head_direct", S_direct_arr),
