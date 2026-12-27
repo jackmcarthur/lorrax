@@ -54,10 +54,12 @@ _HAMILTONIAN_TOL_RY = 5.0e-3
 _KERNEL_TOL = 1.0e-4
 #: External states within this distance of the gap shape the trial functions.
 _TRIAL_WINDOW_EV = 10.0
-#: Regular part of the trial measure (:func:`_trial_moments`): this fraction of the weight
-#: that was subtracted, at these energies (over the lowest excitation) and shares.
+#: Regular part (:func:`_regularized`): this fraction of the weight that was subtracted, at
+#: these energies (over the edge) and shares.
 _REGULAR_WEIGHT = 0.01
 _REGULAR_ENERGIES, _REGULAR_SHARES = (1.0, 7.0), (0.85, 0.15)
+#: Clip M_0 into its Stieltjes interval as well (:func:`confine_zeroth`).
+_CLIP = True
 #: The projectors are switched off smoothly between this fraction of the density cutoff
 #: radius and the cutoff itself.  0.5 is the wavefunction cutoff: the orbitals see the
 #: same projectors as in the DFT run, and the fade-out is as wide as it can be, which
@@ -767,19 +769,27 @@ def _project_symmetry(x, op, meta, sym):
     return out
 
 
-def tail_kernels(ops: DenseOps, moments, g_s: float, edge: float):
+def tail_kernels(ops: DenseOps, moments, g_s: float, edge: float, regular=None):
     """``C = [1 + K_t(0)]^-1`` and ``K_t(i nu_s) - K_t(0)`` from scaled tail moments.
 
     ``moments[kappa]`` is ``M_kappa / edge**kappa`` between Coulomb-orthonormal fields;
-    ``K_t(z) = 2 g_s int dmu x / (x^2 - z^2)``.
+    ``K_t(z) = 2 g_s int dmu x / (x^2 - z^2)``.  ``regular`` is the ``(weight, energies,
+    shares)`` of a known part of the measure that is not the tail's (:func:`_regularized`):
+    its exact resolvent sum is taken out again.
     """
-    a0 = shifted_sum(ops, moments, 0.0)
+    def value(shift):
+        a = shifted_sum(ops, moments, shift)
+        if regular is None:
+            return a
+        weight, energies, shares = regular
+        return a - sum(c / (x + shift) for x, c in zip(energies, shares)) * weight
+    a0 = value(0.0)
     k0 = (2.0 * g_s / edge) * a0
     one = ops.shift(0.0 * k0, 1.0)
     weak = hermitian(ops, ops.solve(k0 + one, one))
     change = []
     for nu in COMMON_NODES[1:]:
-        a = shifted_sum(ops, moments, 1j * nu)
+        a = value(1j * nu)
         change.append((g_s / edge) * (a + ops.dagger(a)) - k0)
     return weak, tuple(change)
 
@@ -800,30 +810,30 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored):
     return samples
 
 
-def _tail_moments(ops: DenseOps, closure, stored, root, edge: float) -> list:
-    """Closure minus stored bands, energies over the edge."""
-    return [hermitian(ops, m - ops.mm(ops.mm(root, x), root)) / edge**kappa
-            for kappa, (m, x) in enumerate(zip(closure, stored))]
+def _tail_moments(ops: DenseOps, closure, stored, root, unit: float) -> tuple:
+    """Closure minus stored bands, energies over ``unit``; and the stored ``M_0``."""
+    low = [ops.mm(ops.mm(root, x), root) for x in stored]
+    return [hermitian(ops, m - x) / unit**kappa
+            for kappa, (m, x) in enumerate(zip(closure, low))], hermitian(ops, low[0])
 
 
-def _trial_moments(ops: DenseOps, closure, stored, root, edge: float, first: float) -> list:
-    """The measure whose Ritz vectors serve as trial functions of the internal electrons.
+def _regularized(ops: DenseOps, moments, subtracted) -> tuple:
+    """Moments that can be solved with, and the regular part that was added to them.
 
-    It is the average external state's: closure minus stored bands, ``M_0`` confined as
-    for W with ``first``, the lowest excitation energy of the window, as the edge.  Where
-    the omitted bands carry almost no weight the difference is noise and the trial would
-    be arbitrary.  A small part of what was subtracted, spread over energies like the
-    tail of a long wave, defines it there.  The trial enters to second order only
-    (docs/theory/band-tail.md).
+    Where the omitted bands carry almost no weight (long waves), closure minus stored
+    bands is mostly error, and a resolvent built from it alone is arbitrary.  A small
+    part of what was subtracted, spread over energies like the tail of a long wave,
+    makes every direction definite.  :func:`tail_kernels` takes its contribution out
+    again; as a trial (:func:`ritz_vectors`) it enters to second order only.
+    ``M_0``, which also carries the error of the pairs with zero energy, is confined to
+    the interval the other three allow (docs/theory/band-tail.md).
     """
-    regular = [_REGULAR_WEIGHT * first**kappa * sum(
-        share * x**kappa for x, share in zip(_REGULAR_ENERGIES, _REGULAR_SHARES))
-        for kappa in range(btm.N_MOMENTS)]
-    moments = _tail_moments(
-        ops, closure, [x - c * stored[0] for x, c in zip(stored, regular)], root, edge)
-    r = edge / first
-    moments[0], _ = confine_zeroth(ops, [m * r**k for k, m in enumerate(moments)])
-    return moments
+    weight = _REGULAR_WEIGHT * subtracted
+    out = [m + sum(c * x**kappa for x, c in zip(_REGULAR_ENERGIES, _REGULAR_SHARES)) * weight
+           for kappa, m in enumerate(moments)]
+    if _CLIP:
+        out[0], _ = confine_zeroth(ops, out)
+    return out, (weight, _REGULAR_ENERGIES, _REGULAR_SHARES)
 
 
 def _check_trial(ops: DenseOps, moments, trial, lowest: float, mesh_xy) -> tuple:
@@ -902,14 +912,12 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
         n = int(meta.mu_basis.n_packed)
         ops = face_ops(mesh_xy, n, local=dense_layout(meta, config, mesh_xy, n) == "local")
         edge = orb.edge_ry
-        moments = _tail_moments(ops, full[0], stored[0], root, edge)
-        moments[0], outside = confine_zeroth(ops, moments)
+        moments, regular = _regularized(ops, *_tail_moments(ops, full[0], stored[0], root, edge))
         g_s = 2.0 / max(1, int(meta.nspinor_wfnfile))
-        weak, change = tail_kernels(ops, moments, g_s, edge)
+        weak, change = tail_kernels(ops, moments, g_s, edge, regular)
         v_screen = _project_symmetry(
             hermitian(ops, ops.mm(ops.mm(root, weak), root)), op, meta, sym)
         jax.block_until_ready(v_screen)
-        receipt["zeroth_moment_moved"] = np.round(np.asarray(outside), 5).tolist()
         receipt["weakest"] = float(jnp.min(_diagonal(weak, mesh_xy)))
         t = lap("static response", t)
     tail = BandTail(
@@ -918,8 +926,11 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
         held=dict(root=root, root_inv=root_inv, weak=weak, change=tuple(change)))
     if line:
         with timing.section("band_tail.trial", announce=True, label="band tail: trial functions"):
-            window = _trial_moments(ops, full[1], stored[1], root, edge, orb.first_ry)
-            del full, stored, moments
+            # The average external state; its lowest excitation is the edge here.
+            window, _ = _regularized(ops, *_tail_moments(ops, full[1], stored[1], root,
+                                                         orb.first_ry))
+            window = [m * (orb.first_ry / edge) ** kappa for kappa, m in enumerate(window)]
+            del full, stored, moments, regular
             tail.held["trials"] = [ritz_vectors(ops, window, g) for g in COMMON_POLES]
             receipt["trial_range"] = _check_trial(
                 ops, window, tail.held["trials"][0], orb.first_ry / edge + COMMON_POLES[0], mesh_xy)
