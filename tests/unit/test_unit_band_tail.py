@@ -130,6 +130,26 @@ def test_the_regular_part_removes_noise_and_leaves_no_bias():
     assert max(good) < 0.3 and max(bad) > 2.0, (good, bad)          # control: without it
 
 
+def test_atoms_of_every_species_run_the_same_shapes():
+    """Two species with 4 and 7 projectors: ranks on different atoms must compile one program.
+
+    With shapes that followed the species, GaAs on four GPUs waited forever.  The filled-up
+    rows must still add up to the full nonlocal potential.
+    """
+    from gw.band_tail import _atom_projectors
+    rng = np.random.default_rng(3)
+    owner = np.array([0] * 4 + [1] * 7)
+    n, n_g = len(owner), 23
+    z = rng.standard_normal((n, n_g)) + 1j * rng.standard_normal((n, n_g))
+    e = rng.standard_normal((n, n)) * (owner[:, None] == owner[None])
+    e = (e + e.T)[None, None]
+    padded = np.concatenate([z, np.zeros((1, n_g))])
+    parts = [_atom_projectors(owner, e, a, 7) for a in (0, 1)]
+    assert {(r.shape, c.shape) for r, c in parts} == {((7,), (1, 1, 7, 7))}
+    total = sum(padded[r].conj().T @ c[0, 0] @ padded[r] for r, c in parts)
+    np.testing.assert_allclose(total, z.conj().T @ e[0, 0] @ z, atol=1e-12)
+
+
 def _toy_rows(rng, n_mu, grid):
     """Random fields, tables and one projector sphere on a small FFT grid."""
     from common.fft_helpers import SphereBoxPlan

@@ -267,6 +267,7 @@ class _Crystal:
     spheres: list                       # empty without projectors
     potential: np.ndarray               # local Kohn-Sham potential on the grid, Ry
     orbitals: _Orbitals
+    projectors: btm.Projectors | None
     atom_states: btm.AtomStates | None
     #: Up to this momentum the sum rule for a constant potential is enforced: half the
     #: cutoff momentum.  Products of an orbital with what lies beyond the cutoff are
@@ -335,31 +336,20 @@ def _atom_projectors(owner: np.ndarray, coupling: np.ndarray, atom: int, n_beta:
     return np.pad(rows, (0, pad), constant_values=len(owner)), e
 
 
-@lru_cache(maxsize=4)
-def _gather_points_program(grid):
-    from common.fft_helpers import SphereBoxPlan
-    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
-
-    @jax.jit
-    def gather(box, index):
-        u = full.compact_to_rbox(box, norm="forward").reshape(*box.shape[:2], n_r)
-        return u[:, :, index]
-    return gather
-
-
-def _states_on_atoms(states, grid, index, *, block: int = 16) -> np.ndarray:
-    """Periodic parts ``(n_own, k*n, n_spin, n_s)`` at the points ``index`` of the own atoms."""
-    from common.fft_helpers import SphereBoxPlan
-    full, gather = SphereBoxPlan.full(grid), _gather_points_program(grid)
-    idx, out = jnp.asarray(index), []
-    for _, g, coeff, _, _ in states:
-        n = int(coeff.shape[0])
-        c = np.pad(np.asarray(coeff), ((0, -n % block), (0, 0), (0, 0)))
-        parts = [np.asarray(gather(full.scatter_gvecs(
-            jnp.asarray(c[lo:lo + block], dtype=jnp.complex128), g[:, 0], g[:, 1], g[:, 2]), idx))
-            for lo in range(0, c.shape[0], block)]
-        out.append(np.concatenate(parts)[:n])
-    return np.moveaxis(np.concatenate(out), 2, 0)
+def _all_projectors(atoms, couplings, n_atoms: int, reduce) -> btm.Projectors:
+    """The projectors of all atoms on their spheres, collected from the ranks."""
+    reduce = reduce or (lambda a, op: a)
+    n_s, n_beta = len(atoms[0][1]), atoms[0][3].shape[0] // 3
+    index, position = np.zeros((n_atoms, n_s)), np.zeros((n_atoms, n_s, 3))
+    beta = np.zeros((n_atoms, n_beta, n_s))
+    coupling = np.zeros((2, n_atoms, *couplings[0].shape))
+    for (a, idx, pos, b, _), e in zip(atoms, couplings):
+        if a is not None:
+            index[a], position[a], beta[a] = idx, pos, b[:n_beta].real
+            coupling[0, a], coupling[1, a] = np.real(e), np.imag(e)
+    index, position, beta, coupling = (reduce(x, "sum") for x in (index, position, beta, coupling))
+    return btm.Projectors(*(jnp.asarray(x) for x in (
+        np.rint(index).astype(np.int32), position, beta, coupling[0] + 1j * coupling[1])))
 
 
 def _crystal(wfn, sym, meta, config, orb: _Orbitals, *, mesh_xy, receipt) -> _Crystal:
@@ -395,9 +385,6 @@ def _crystal(wfn, sym, meta, config, orb: _Orbitals, *, mesh_xy, receipt) -> _Cr
     avec = 2.0 * np.pi * np.linalg.inv(cart).T
     occupations = np.stack([s[3] for s in orb.states])
     sets = [occupations] + ([] if orb.window is None else [orb.window])
-    tables = [btm.orbital_tables(orb.weighted(w), v_scf, cart=cart, n_k=n_k) for w in sets]
-    jax.block_until_ready(tables)
-    laps.append(time.monotonic())
 
     # Projectors on the FFT grid.  Their table must reach the density sphere, not the
     # wavefunction sphere: F psi has components beyond the latter.
@@ -405,8 +392,7 @@ def _crystal(wfn, sym, meta, config, orb: _Orbitals, *, mesh_xy, receipt) -> _Cr
     e_max = 4.0 * float(wfn.ecutwfc)
     setup = build_vnl_setup(wfn, pseudos=pseudos, nspinor=int(wfn.nspinor),
                             q_max=1.02 * np.sqrt(e_max), derivatives=False)
-    spheres, atom_states, left_out = [], None, 0.0
-    nonlocal_ = 0.0
+    projectors, atoms, reduce = None, [], _rank_reduce(mesh_xy)
     if int(setup.total_R) > 0:
         axes = [np.fft.fftfreq(n, 1.0 / n).astype(int) for n in grid]
         g = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
@@ -425,29 +411,38 @@ def _crystal(wfn, sym, meta, config, orb: _Orbitals, *, mesh_xy, receipt) -> _Cr
         n_s = max(len(p[0]) for p in points)
         n_beta = int(np.bincount(owner, minlength=n_atoms).max())
         v0 = v_scf - orb.top_ry
-        atoms, own = [], _own_atoms(n_atoms)
+        own, couplings = _own_atoms(n_atoms), []
         index = np.stack([np.pad(points[a][0], (0, n_s - len(points[a][0]))) for a, _ in own])
         for (a, counted), idx in zip(own, index):
             rows, e = _atom_projectors(owner, coupling, a, n_beta)
+            couplings.append(e)
             beta = full.compact_to_rbox(
                 full.scatter_gvecs(z[rows], g[:, 0], g[:, 1], g[:, 2]), norm="forward")
             b, c = btm.nonlocal_powers(beta, e, v0, cart=cart, index=idx)
             b[:, len(points[a][0]):] = 0.0
             pos = np.pad(points[a][1], ((0, n_s - len(points[a][0])), (0, 0)))
             atoms.append((a if counted else None, idx, pos, b, c))
-        laps.append(time.monotonic())
+        projectors = _all_projectors(atoms, couplings, n_atoms, reduce)
+        receipt.update(sphere_points=n_s, sphere_radius_bohr=float(max(radii)))
+    laps.append(time.monotonic())
+    tables, spill = zip(*(btm.orbital_tables(
+        orb.weighted(w), v_scf, cart=cart, n_k=n_k, projectors=projectors) for w in sets))
+    tables = list(tables)
+    laps.append(time.monotonic())
+    spheres, atom_states, nonlocal_ = [], None, 0.0
+    if atoms:
         n = int(occupations.shape[1])
         orbitals = (np.stack([s[0] for s in orb.states]), np.repeat(np.arange(n_k), n),
                     np.concatenate([s[4] for s in orb.states]),
-                    _states_on_atoms(orb.states, grid, index))
+                    btm.states_at_points(orb.states, v_scf, index, cart=cart,
+                                         projectors=projectors))
         spheres, atom_states, left_out = btm.sphere_kernels(
             orbitals, atoms, n_atoms=n_atoms, n_r=n_r, e_ref=orb.top_ry, n_s=n_s,
             weights=np.stack([w.reshape(-1) for w in sets]) / n_k, tol=_KERNEL_TOL,
-            reduce=_rank_reduce(mesh_xy))
+            reduce=reduce)
         on_b = np.sum(spheres[0].basis, axis=1)                         # F = 1 on every sphere
         nonlocal_ = float(np.einsum("ar,ars,as->", on_b, spheres[0].kernel[0], on_b))
-        receipt.update(sphere_points=n_s, sphere_rank=int(spheres[0].basis.shape[2]),
-                       sphere_radius_bohr=float(max(radii)), orbital_weight_left_out=left_out)
+        receipt.update(sphere_rank=int(spheres[0].basis.shape[2]), orbital_weight_left_out=left_out)
         if left_out > _KERNEL_TOL:
             raise ValueError(
                 f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
@@ -456,21 +451,22 @@ def _crystal(wfn, sym, meta, config, orb: _Orbitals, *, mesh_xy, receipt) -> _Cr
 
     # <psi | H - eps | psi> = 0 state by state; its sum must vanish.  This catches a
     # potential that is not the one the orbitals belong to.
-    local = float(np.asarray(jnp.mean(tables[0][0, 1])))
+    local = float(np.asarray(jnp.mean(2.0 * tables[0][0, 15] - tables[0][0, 1])))
     electrons = float(occupations.sum()) / n_k
     residual = (local + nonlocal_) / max(electrons, 1.0e-12)
     laps.append(time.monotonic())
-    names = ("  potential", "  tables", "  projectors", "  atom kernels")
+    names = ("  potential", "  projectors", "  tables", "  atom kernels")
     receipt["seconds"].update(zip(names, np.diff(laps)))
     receipt.update(hamiltonian_residual_ry=residual,
-                   nonlocal_energy_ry=nonlocal_ / max(electrons, 1.0e-12))
+                   nonlocal_energy_ry=nonlocal_ / max(electrons, 1.0e-12),
+                   orbital_remainder_ry=float(np.sqrt(spill[0] / max(electrons, 1.0e-12))))
     if abs(residual) > _HAMILTONIAN_TOL_RY:
         raise ValueError(
             f"GATE w_band_tail_hamiltonian: got: mean <H - eps> = {residual:.2e} Ry per occupied "
             f"band; want: below {_HAMILTONIAN_TOL_RY:g}; why: the rebuilt DFT Hamiltonian is not "
             "the one of the WFN (functional, pseudopotential, +U or hybrid exchange); fix: "
             "w_band_tail = false.")
-    return _Crystal(grid, cart, tables, spheres, v_scf, orb, atom_states,
+    return _Crystal(grid, cart, tables, spheres, v_scf, orb, projectors, atom_states,
                     long_waves=0.5 * float(np.sqrt(wfn.ecutwfc)))
 
 

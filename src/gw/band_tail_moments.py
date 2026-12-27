@@ -41,7 +41,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache, partial
-from math import comb
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -49,15 +49,18 @@ import numpy as np
 
 from common.fft_helpers import SphereBoxPlan
 
-#: The orbital functions, in table order.  ``d`` is the Cartesian gradient.
+#: The orbital functions, in table order.  ``d`` is the Cartesian gradient, ``h`` the local
+#: part of ``H - eps`` and ``p = -V_nl psi`` what ``h psi`` is for an eigenstate.
 ORBITAL_FUNCTIONS = (
-    "psi", "h psi", "d_x psi", "d_y psi", "d_z psi", "h h psi",
-    "{h, d_x} psi", "{h, d_y} psi", "{h, d_z} psi",
+    "psi", "p", "d_x psi", "d_y psi", "d_z psi", "h p",
+    "h d_x psi + d_x p", "h d_y psi + d_y p", "h d_z psi + d_z p",
     "d_x d_x psi", "d_x d_y psi", "d_x d_z psi",
-    "d_y d_y psi", "d_y d_z psi", "d_z d_z psi")
+    "d_y d_y psi", "d_y d_z psi", "d_z d_z psi", "(h psi + p) / 2")
 _PAIRS = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))
 N_LEFT = 5
 N_ORB = len(ORBITAL_FUNCTIONS)
+#: Columns behind the 15 weights of the second power; the first power uses 0 .. 4.
+SECOND_POWER = np.array([0, 15, *range(2, 15)])
 N_MOMENTS = 4
 
 
@@ -65,28 +68,26 @@ N_MOMENTS = 4
 # Tables of the occupied orbitals
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=8)
-def _orbital_table_program(grid: tuple[int, int, int]):
-    """``Theta += weight * sum_{i, spin} f_i Re conj(g_I) g_J`` for one k point."""
-    functions = _orbital_functions(grid)
+class Projectors(NamedTuple):
+    """The nonlocal potential of all atoms on their spheres of FFT grid points.
 
-    @jax.jit
-    def add(theta, c_box, k_cart, f, eps, v_loc):
-        # The spin sum is part of the orbital sum.
-        g = functions(c_box, k_cart, eps, v_loc).reshape(N_ORB, -1, int(np.prod(grid)))
-        w = jnp.repeat(f, c_box.shape[1])
-        left = g[:N_LEFT] * w[None, :, None]
-        return theta + jnp.real(jnp.einsum("Iir,Jir->IJr", jnp.conj(left), g))
+    ``index`` (n_at, n_s) points into the flattened grid and ``position`` (n_at, n_s, 3)
+    is the crystal position of the point (not wrapped).  ``beta`` (n_at, n_beta, n_s) are
+    real, ``coupling`` (n_at, ns, ns, n_beta, n_beta) in Ry.  Zero padded.
+    """
 
-    return add
+    index: np.ndarray
+    position: np.ndarray
+    beta: np.ndarray
+    coupling: np.ndarray
 
 
 @lru_cache(maxsize=8)
 def _orbital_functions(grid: tuple[int, int, int]):
     """:data:`ORBITAL_FUNCTIONS` of a block of orbitals: ``(N_ORB, nb, ns, N_r)``."""
-    full = SphereBoxPlan.full(grid)
+    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
 
-    def functions(c_box, k_cart, eps, v_loc):
+    def functions(c_box, k_crys, k_cart, eps, v_loc, projectors):
         # c_box (nb, ns, *grid): plane-wave coefficients; k_cart (3, *grid) = (k+G).
         def to_r(x):
             return full.compact_to_rbox(x, norm="forward")
@@ -98,17 +99,48 @@ def _orbital_functions(grid: tuple[int, int, int]):
         ik = 1j * k_cart
         psi = to_r(c_box)
         h_g = (t - e) * c_box + to_g(v_loc * psi)
-        h_r = to_r(h_g)
-        funcs = [psi, h_r]
+        p = jnp.zeros((*c_box.shape[:2], n_r), c_box.dtype)
+        if projectors is not None:
+            index, position, beta, coupling = projectors
+            phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, k_crys))
+            on = psi.reshape(p.shape)[..., index] * phase / n_r
+            on = jnp.einsum("astxy,ayr,ntar->nsax", coupling, beta, on)
+            on = jnp.einsum("nsax,axr->nsar", on, beta) * jnp.conj(phase)
+            p = p.at[..., index.reshape(-1)].add(-on.reshape(*p.shape[:2], -1))
+        p = p.reshape(c_box.shape)
+        p_g = to_g(p)
         grads = [to_r(ik[a] * c_box) for a in range(3)]
-        funcs += grads
-        funcs.append(to_r((t - e) * h_g) + v_loc * h_r)
+        funcs = [psi, p, *grads, to_r((t - e) * p_g) + v_loc * p]
         for a in range(3):
-            funcs.append(to_r(ik[a] * h_g + (t - e) * ik[a] * c_box) + v_loc * grads[a])
+            funcs.append(to_r(ik[a] * p_g + (t - e) * ik[a] * c_box) + v_loc * grads[a])
         funcs += [to_r(ik[a] * ik[b] * c_box) for a, b in _PAIRS]
-        return jnp.stack([x.reshape(*c_box.shape[:2], int(np.prod(grid))) for x in funcs])
+        funcs.append(0.5 * (to_r(h_g) + p))
+        return jnp.stack([x.reshape(*c_box.shape[:2], n_r) for x in funcs])
 
     return functions
+
+
+def _remainder(functions):
+    """``r = (H - eps) psi``: what an orbital in a finite plane-wave sphere leaves over."""
+    return 2.0 * (functions[15] - functions[1])
+
+
+@lru_cache(maxsize=8)
+def _orbital_table_program(grid: tuple[int, int, int]):
+    """``Theta += sum_{i, spin} f_i Re conj(g_I) g_J`` for one k point, and ``sum f |r|^2``."""
+    functions = _orbital_functions(grid)
+
+    @jax.jit
+    def add(theta, c_box, k_crys, k_cart, f, eps, v_loc, projectors):
+        # The spin sum is part of the orbital sum.
+        g = functions(c_box, k_crys, k_cart, eps, v_loc, projectors)
+        g = g.reshape(N_ORB, -1, theta.shape[-1])
+        w = jnp.repeat(f, c_box.shape[1])
+        left = g[:N_LEFT] * w[None, :, None]
+        spill = jnp.sum(w * jnp.mean(jnp.abs(_remainder(g)) ** 2, axis=-1))
+        return theta + jnp.real(jnp.einsum("Iir,Jir->IJr", jnp.conj(left), g)), spill
+
+    return add
 
 
 @lru_cache(maxsize=8)
@@ -117,68 +149,94 @@ def _orbital_value_program(grid: tuple[int, int, int]):
     functions = _orbital_functions(grid)
 
     @jax.jit
-    def values(pull, c_box, k_cart, eps, v_loc):
-        g = functions(c_box, k_cart, eps, v_loc)
+    def values(pull, c_box, k_crys, k_cart, eps, v_loc, projectors):
+        g = functions(c_box, k_crys, k_cart, eps, v_loc, projectors)
         return jax.lax.map(lambda t: jnp.sum(jnp.real(
             jnp.conj(g[:N_LEFT]) * jnp.einsum("IJr,Jnsr->Insr", t, g)), axis=(0, 2, 3)), pull)
 
     return values
 
 
-def orbital_tables(orbitals, v_loc, *, cart, n_k: int, block: int = 16):
-    """``Theta[I, J, r]`` (Ry units, float64) of all occupied orbitals.
+@lru_cache(maxsize=8)
+def _orbital_point_program(grid: tuple[int, int, int]):
+    """``psi`` and ``r = (H - eps) psi`` at grid points ``index``: ``(2, nb, ns, *index)``."""
+    functions = _orbital_functions(grid)
 
-    ``orbitals`` yields per k point ``(k_crys, g_int, coeff, f, eps)`` over the FULL
-    k grid: ``coeff`` is ``(n_occ, n_spin, n_G)`` on the integer vectors ``g_int``
-    (``n_G``, 3).  ``v_loc`` is the local Kohn-Sham potential on the FFT grid and
-    ``cart`` turns crystal into Cartesian momenta (``K_cart = K_crys @ cart``).
-    """
-    grid = tuple(int(n) for n in v_loc.shape)
-    add = _orbital_table_program(grid)
+    @jax.jit
+    def points(index, c_box, k_crys, k_cart, eps, v_loc, projectors):
+        g = functions(c_box, k_crys, k_cart, eps, v_loc, projectors)
+        return jnp.stack([g[0], _remainder(g)])[..., index]
+
+    return points
+
+
+def _orbital_blocks(orbitals, grid, cart, block: int):
+    """``(k, n, first, box, k_crys, k_cart, f, eps)`` block by block, every block one shape."""
     axes = [np.fft.fftfreq(n, 1.0 / n) for n in grid]
     g_box = np.stack(np.meshgrid(*axes, indexing="ij"))
-    theta = jnp.zeros((N_LEFT, N_ORB, int(np.prod(grid))), dtype=jnp.float64)
-    v = jnp.asarray(v_loc, dtype=jnp.float64)
     full = SphereBoxPlan.full(grid)
-    for k_crys, g_int, coeff, f, eps in orbitals:
-        k_cart = jnp.asarray(np.einsum("cxyz,cd->dxyz",
-                                       g_box + np.asarray(k_crys)[:, None, None, None], cart))
-        g_int = np.asarray(g_int)
-        for lo in range(0, coeff.shape[0], block):
-            c = jnp.asarray(coeff[lo:lo + block], dtype=jnp.complex128)
-            box = full.scatter_gvecs(c, g_int[:, 0], g_int[:, 1], g_int[:, 2])
-            theta = add(theta, box, k_cart, jnp.asarray(f[lo:lo + block], jnp.float64),
-                        jnp.asarray(eps[lo:lo + block], jnp.float64), v)
-    return theta / float(n_k)
-
-
-def state_values(pull, orbitals, v_loc, *, cart, block: int = 16):
-    """``sum_IJr pull[e, I, J, r] theta_n[I, J, r]`` of single orbitals ``n``: ``(e, k, n)``.
-
-    ``theta_n`` is the table :func:`orbital_tables` builds from orbital ``n`` alone with
-    ``f = N_k = 1``, so this is that function's transpose.  ``orbitals`` as there.
-    """
-    grid = tuple(int(n) for n in v_loc.shape)
-    values = _orbital_value_program(grid)
-    axes = [np.fft.fftfreq(n, 1.0 / n) for n in grid]
-    g_box = np.stack(np.meshgrid(*axes, indexing="ij"))
-    v, pull = jnp.asarray(v_loc, dtype=jnp.float64), jnp.asarray(pull)
-    full = SphereBoxPlan.full(grid)
-    out = []
-    for k_crys, g_int, coeff, _, eps in orbitals:
-        k_cart = jnp.asarray(np.einsum("cxyz,cd->dxyz",
-                                       g_box + np.asarray(k_crys)[:, None, None, None], cart))
-        g_int, n = np.asarray(g_int), int(coeff.shape[0])
+    for k, (k_crys, g_int, coeff, f, eps) in enumerate(orbitals):
+        k_crys, g_int, n = np.asarray(k_crys, float), np.asarray(g_int), int(coeff.shape[0])
+        k_cart = jnp.asarray(np.einsum("cxyz,cd->dxyz", g_box + k_crys[:, None, None, None], cart))
         pad = -n % block
         c = np.pad(np.asarray(coeff), ((0, pad), (0, 0), (0, 0)))
-        e = np.pad(np.asarray(eps, float), (0, pad))
-        got = []
+        f, e = (np.pad(np.asarray(x, float), (0, pad)) for x in (f, eps))
         for lo in range(0, n + pad, block):
             box = full.scatter_gvecs(jnp.asarray(c[lo:lo + block], dtype=jnp.complex128),
                                      g_int[:, 0], g_int[:, 1], g_int[:, 2])
-            got.append(np.asarray(values(pull, box, k_cart, jnp.asarray(e[lo:lo + block]), v)))
-        out.append(np.concatenate(got, axis=1)[:, :n])
-    return np.stack(out, axis=1)
+            yield (k, n, lo, box, jnp.asarray(k_crys), k_cart, jnp.asarray(f[lo:lo + block]),
+                   jnp.asarray(e[lo:lo + block]))
+
+
+def orbital_tables(orbitals, v_loc, *, cart, n_k: int, projectors: Projectors | None = None,
+                   block: int = 16):
+    """``Theta[I, J, r]`` (Ry units, float64) of all occupied orbitals, and ``|r|^2``.
+
+    ``orbitals`` yields per k point ``(k_crys, g_int, coeff, f, eps)`` over the FULL
+    k grid: ``coeff`` is ``(n_occ, n_spin, n_G)`` on the integer vectors ``g_int``
+    (``n_G``, 3).  ``v_loc`` is the local Kohn-Sham potential on the FFT grid,
+    ``projectors`` the nonlocal one (None: there is none) and ``cart`` turns crystal into
+    Cartesian momenta (``K_cart = K_crys @ cart``).  The second result is
+    ``sum_i f_i |(H - eps_i) psi_i|^2 / N_k`` in Ry^2: zero for eigenstates.
+    """
+    grid = tuple(int(n) for n in v_loc.shape)
+    add = _orbital_table_program(grid)
+    theta = jnp.zeros((N_LEFT, N_ORB, int(np.prod(grid))), dtype=jnp.float64)
+    v, spill = jnp.asarray(v_loc, dtype=jnp.float64), []
+    for _, _, _, box, k_crys, k_cart, f, eps in _orbital_blocks(orbitals, grid, cart, block):
+        theta, part = add(theta, box, k_crys, k_cart, f, eps, v, projectors)
+        spill.append(part)
+    return theta / float(n_k), float(np.sum([np.asarray(x) for x in spill])) / float(n_k)
+
+
+def state_values(pull, orbitals, v_loc, *, cart, projectors: Projectors | None = None,
+                 block: int = 16):
+    """``sum_IJr pull[e, I, J, r] theta_n[I, J, r]`` of single orbitals ``n``: ``(e, k, n)``.
+
+    ``theta_n`` is the table :func:`orbital_tables` builds from orbital ``n`` alone with
+    ``f = N_k = 1``, so this is that function's transpose.  Arguments as there.
+    """
+    grid = tuple(int(n) for n in v_loc.shape)
+    values = _orbital_value_program(grid)
+    v, pull = jnp.asarray(v_loc, dtype=jnp.float64), jnp.asarray(pull)
+    out: dict = {}
+    for k, n, _, box, k_crys, k_cart, _, eps in _orbital_blocks(orbitals, grid, cart, block):
+        out.setdefault((k, n), []).append(
+            np.asarray(values(pull, box, k_crys, k_cart, eps, v, projectors)))
+    return np.stack([np.concatenate(x, axis=1)[:, :n] for (_, n), x in out.items()], axis=1)
+
+
+def states_at_points(orbitals, v_loc, index, *, cart, projectors: Projectors, block: int = 16):
+    """Periodic parts of ``psi`` and ``(H - eps) psi`` at grid points ``index`` ``(a, n_s)``.
+
+    Returns ``(a, 2, i, n_spin, n_s)``; ``i`` runs over the orbitals of all k points.
+    """
+    grid = tuple(int(n) for n in v_loc.shape)
+    points = _orbital_point_program(grid)
+    v, idx, out = jnp.asarray(v_loc, dtype=jnp.float64), jnp.asarray(index), []
+    for _, n, lo, box, k_crys, k_cart, _, eps in _orbital_blocks(orbitals, grid, cart, block):
+        out.append(np.asarray(points(idx, box, k_crys, k_cart, eps, v, projectors))[:, :n - lo])
+    return np.moveaxis(np.concatenate(out, axis=1), 3, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -268,28 +326,45 @@ _N_PROBE = 64                       # random vectors per kernel
 _RANK = 192                         # basis functions kept before the common cut
 
 
-def _kernel_action(theta, c, y):
+#: ``K_kappa = sum_m D_(kappa, m) N_m``: the pairs (kappa, m) in the order of ``D``.
+_POWERS = ((1, 1), (2, 1), (2, 2), (3, 1), (3, 2), (3, 3))
+
+
+def _pair_coefficients(s):
+    """``D_(kappa, m)`` in ``(psi* psi, r* psi + psi* r, r* r)`` of one orbital: ``(6, 3, i)``.
+
+    ``s = e_ref - eps``.  The nonlocal parts of ``<c|c>`` and ``<c|H - eps|c>`` with
+    ``c = (H - eps) F psi - F r = [H, F] psi``, expanded in ``N_m``.
+    """
+    one, zero = jnp.ones_like(s), jnp.zeros_like(s)
+    return jnp.stack([jnp.stack(x) for x in (
+        (one, zero, zero),
+        (2.0 * s, -one, zero), (one, zero, zero),
+        (3.0 * s * s, -2.0 * s, one), (3.0 * s, -one, zero), (one, zero, zero))])
+
+
+def _kernel_action(density, c, y):
     """``core_kappa y`` for every orbital set and kappa = 1, 2, 3; ``y`` ``(a, x, v)``.
 
-    ``theta`` ``(set, power, s, t, a, b)``, ``c`` ``(3, s, t, x, y)``.  Returns
-    ``(set, 3, a, x, v)``, real.
+    ``density`` ``(set, pair of _POWERS, s, t, a, b)``, ``c`` ``(3, s, t, x, y)``.
+    Returns ``(set, 3, a, x, v)``, real.
     """
     cy = jnp.einsum("mstxy,byv->mstbxv", c, y)
-    out = []
-    for kappa in (1, 2, 3):
-        out.append(sum(comb(kappa, m) * jnp.einsum(
-            "pstab,stbxv->paxv", theta[:, kappa - m], cy[m - 1]).real
-            for m in range(1, kappa + 1)))
+    out = [0.0, 0.0, 0.0]
+    for n, (kappa, m) in enumerate(_POWERS):
+        out[kappa - 1] = out[kappa - 1] + jnp.einsum(
+            "pstab,stbxv->paxv", density[:, n], cy[m - 1]).real
     return jnp.stack(out, axis=1)
 
 
 @partial(jax.jit, static_argnames=("n_local", "n_probe", "rank"))
-def _atom_program(x, w_basis, w, b, c, n_r, *, n_local, n_probe, rank):
+def _atom_program(x, w_basis, w, shift, b, c, n_r, *, n_local, n_probe, rank):
     """``K_kappa`` of one atom for several orbital sets, in one common basis.
 
-    ``x`` ``(i, spin, s)`` are the orbitals on the sphere, ``w`` ``(set, 3, i)`` their
-    weights ``f (-eps)^p`` and ``w_basis`` ``(i,)`` the weights that select the basis.
-    The orbitals are first expanded in a few local functions, ``psi = sum_a g_a phi_a``;
+    ``x`` ``(2, i, spin, s)`` are the orbitals ``psi`` and their remainders
+    ``(H - eps) psi`` (Ry) on the sphere, ``w`` ``(set, i)`` their weights, ``shift``
+    ``(i,)`` is ``e_ref - eps`` and ``w_basis`` ``(i,)`` selects the basis.  Both are
+    first expanded in a few local functions, ``psi = sum_a g_a phi_a``;
     every kernel then lives in the span of the products ``phi_a(s) b_x(s)``.  Both
     spaces are found with random vectors, so all shapes are fixed.
     """
@@ -306,7 +381,7 @@ def _atom_program(x, w_basis, w, b, c, n_r, *, n_local, n_probe, rank):
     # phi is orthonormal in the metric of their envelope.
     norm = jnp.linalg.norm(b, axis=1, keepdims=True)
     metric = jnp.sum((b / jnp.where(norm > 0, norm, 1.0)) ** 2, axis=0)
-    rows = (x * jnp.sqrt(w_basis)[:, None, None]).reshape(-1, n_s)
+    rows = (x * jnp.sqrt(w_basis)[None, :, None, None]).reshape(-1, n_s)
     rows = jnp.concatenate([rows.real, rows.imag])
     phi = jax.random.normal(keys[0], (n_local, rows.shape[0]), rows.dtype) @ rows
     for _ in range(3):
@@ -315,20 +390,24 @@ def _atom_program(x, w_basis, w, b, c, n_r, *, n_local, n_probe, rank):
     phi = inverse_root((phi * metric) @ phi.T, n_local).T @ phi
     caught = jnp.sum(((rows * metric) @ phi.T) ** 2)
     left_out = 1.0 - caught / jnp.maximum(jnp.sum(rows**2 * metric), jnp.finfo(rows.dtype).tiny)
-    g = (x * metric) @ phi.T
-    theta = jnp.einsum("pqi,isa,itb->pqstab", w, jnp.conj(g), g)
+    g = (x * metric) @ phi.T                                            # (2, i, spin, a)
+    d = _pair_coefficients(shift)
+    mixed = d[:, 0, :, None, None] * g[0] + d[:, 1, :, None, None] * g[1]
+    rest = d[:, 1, :, None, None] * g[0] + d[:, 2, :, None, None] * g[1]
+    density = (jnp.einsum("pi,isa,nitb->pnstab", w, jnp.conj(g[0]), mixed)
+               + jnp.einsum("pi,isa,nitb->pnstab", w, jnp.conj(g[1]), rest))
     f = (phi[:, None, :] * b[None]).reshape(-1, n_s)                    # (a x, s)
     shape = (n_local, b.shape[0], -1)
     gram = f @ f.T
     probe = f @ jax.random.normal(keys[1], (n_s, n_probe), f.dtype)
-    h = _kernel_action(theta, c, probe.reshape(shape))                  # (set, 3, a, x, v)
+    h = _kernel_action(density, c, probe.reshape(shape))                # (set, 3, a, x, v)
     size = jnp.sqrt(jnp.sum(h**2, axis=(2, 3, 4), keepdims=True))
     h = h / jnp.where(size > 0, size, 1.0)
     h = jnp.moveaxis(h, (2, 3), (0, 1)).reshape(f.shape[0], -1)
     dual = h @ inverse_root(h.T @ gram @ h, rank)                       # basis = f^T dual
     fold = gram @ dual                                                  # f = fold basis^T
     small = jnp.einsum("axr,pkaxq->pkrq", fold.reshape(shape),
-                       _kernel_action(theta, c, fold.reshape(shape))) / n_r**2
+                       _kernel_action(density, c, fold.reshape(shape))) / n_r**2
     small = 0.5 * (small + jnp.swapaxes(small, -1, -2))
     size = jnp.sqrt(jnp.sum(small**2, axis=(2, 3), keepdims=True))
     k = (small / jnp.where(size > 0, size, 1.0)).reshape(-1, *small.shape[2:])
@@ -343,7 +422,7 @@ class AtomStates:
     """What a rank keeps of its own atoms to evaluate single states later."""
 
     own: tuple                      # global atom numbers (None: a repeat, not counted)
-    g: list                         # (i, spin, a): the states in the local functions
+    g: list                         # (2, i, spin, a): psi and (H - eps) psi in the local functions
     fold: list                      # (a, x, r): products phi_a b_x in the kernel basis
     c: list                         # (3, spin, spin, x, y)
     shift: np.ndarray               # (i,): e_ref - eps
@@ -357,9 +436,10 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     ``atoms`` is a list of ``(number, index, position, b, c)`` for the atoms THIS rank
     works on (number None: computed to keep the ranks in step, not counted): the points of :func:`sphere_points` with the powers of
     :func:`nonlocal_powers` (``b`` at those points) built with ``v_loc - e_ref``.
-    ``orbitals`` is ``(k_crys (n_k, 3), k_of (i,), eps (i,), u)``; ``u[a]`` ``(i, n_spin,
-    n_s)`` are the periodic parts at the points of own atom ``a``, zero padded to ``n_s``
-    points and normalized to ``mean |u|^2 = 1``.  ``weights`` ``(set, i)`` are the
+    ``orbitals`` is ``(k_crys (n_k, 3), k_of (i,), eps (i,), u)``; ``u[a]`` ``(2, i, n_spin,
+    n_s)`` are ``psi`` and ``(H - eps) psi`` (periodic parts, :func:`states_at_points`) at the
+    points of own atom ``a``, zero padded to ``n_s`` points and normalized to
+    ``mean |psi|^2 = 1``.  ``weights`` ``(set, i)`` are the
     occupations over ``N_k`` of each set; the basis serves all sets.  ``tol`` is the
     relative weight the common basis size may drop.  ``reduce(array, op)`` combines the
     ranks (``op`` 'sum' or 'max'); None on a single process.
@@ -370,7 +450,6 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     k_crys, k_of, eps, u = orbitals
     weights = np.asarray(weights, float)
     shift = e_ref - np.asarray(eps)
-    w = weights[:, None, :] * shift[None, None, :] ** np.arange(3)[None, :, None]
     w_basis = np.max(weights / weights.sum(axis=1, keepdims=True), axis=0)
     built = []
     for a, (_, index, position, b, c) in enumerate(atoms):
@@ -381,8 +460,9 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
         pos = np.pad(position, ((0, pad), (0, 0)))
         phase = np.exp(2j * np.pi * (np.asarray(k_crys) @ pos.T))
         built.append(_atom_program(
-            jnp.asarray(u[a]) * jnp.asarray(phase)[jnp.asarray(k_of)][:, None, :],
-            jnp.asarray(w_basis), jnp.asarray(w), jnp.asarray(np.pad(b.real, ((0, 0), (0, pad)))),
+            jnp.asarray(u[a]) * jnp.asarray(phase)[jnp.asarray(k_of)][None, :, None, :],
+            jnp.asarray(w_basis), jnp.asarray(weights), jnp.asarray(shift),
+            jnp.asarray(np.pad(b.real, ((0, 0), (0, pad)))),
             jnp.asarray(c), float(n_r), n_local=_N_LOCAL, n_probe=_N_PROBE, rank=_RANK))
     # From here on host arrays only: an array operation on some ranks and not on others
     # would be a rank-divergent compilation.
@@ -413,13 +493,15 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
 
 @jax.jit
 def _atom_values(pull, fold, c, g, shift):
+    pull = 0.5 * (pull + jnp.swapaxes(pull, -1, -2))
     p = jnp.einsum("axr,ekrq,byq->ekaxby", fold, pull, fold)
+    d = _pair_coefficients(shift)
     out = 0.0
-    for kappa in (1, 2, 3):
-        for m in range(1, kappa + 1):
-            q = comb(kappa, m) * jnp.einsum("stxy,eaxby->estab", c[m - 1], p[:, kappa - 1])
-            out = out + shift ** (kappa - m) * jnp.einsum(
-                "isa,estab,itb->ei", jnp.conj(g), q, g).real
+    for n, (kappa, m) in enumerate(_POWERS):
+        k_g = jnp.einsum("stxy,eaxby,zitb->ezisa", c[m - 1], p[:, kappa - 1], g)
+        pp, pr, rr = (jnp.einsum("isa,eisa->ei", jnp.conj(g[u]), k_g[:, v]).real
+                      for u, v in ((0, 0), (0, 1), (1, 1)))
+        out = out + d[n, 0] * pp + 2.0 * d[n, 1] * pr + d[n, 2] * rr
     return out
 
 
@@ -540,7 +622,7 @@ def closure_rows(f_g, g_int, q_crys, *, sets, grid, cart, plan: SphereBoxPlan, m
         s0 = theta[0, 0] * e1[1]
         s1 = jnp.einsum("Jr,Jbr->br", theta[0, :N_LEFT], e1)
         s2 = jnp.einsum("IJr,Jbr->Ibr", theta[:, :N_LEFT], e1)
-        s3 = jnp.einsum("IJr,Jbr->Ibr", theta, e2)
+        s3 = jnp.einsum("IJr,Jbr->Ibr", theta[:, SECOND_POWER], e2)
         r0, r1 = to_g(jnp.stack([s0, s1]))
         r2 = jnp.sum(conj_first * to_g(s2), axis=0)
         r3 = jnp.sum(conj_first * to_g(s3), axis=0)
@@ -603,7 +685,8 @@ def closure_pull(y, f_g, g_int, q_crys, *, sphere, grid, cart, plan: SphereBoxPl
         t0, t1 = jnp.conj(to_r(jnp.stack([y0, y1])))
         t2 = jnp.conj(to_r(first[:, None, :] * y2[None]))
         t3 = jnp.conj(to_r(first[:, None, :] * y3[None]))
-        table = jnp.real(jnp.einsum("Ibr,Jbr->IJr", t3, e2))
+        table = jnp.zeros((N_LEFT, N_ORB, n_r)).at[:, SECOND_POWER].set(
+            jnp.real(jnp.einsum("Ibr,Jbr->IJr", t3, e2)))
         low = jnp.real(jnp.einsum("Ibr,Jbr->IJr", t2, e1))
         low = low.at[0].add(jnp.real(jnp.einsum("br,Jbr->Jr", t1, e1)))
         low = low.at[0, 0].add(jnp.real(jnp.sum(t0 * e1[1], axis=0)))

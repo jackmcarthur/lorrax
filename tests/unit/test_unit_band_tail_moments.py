@@ -110,14 +110,35 @@ class Toy:
         box[..., g[:, 0] % N, g[:, 1] % N, g[:, 2] % N] = c
         return _ifft(box)
 
-    def brute(self, fields, q):
+    def in_sphere(self, cut):
+        """The same crystal with orbitals from the plane waves ``|k+G|^2 < cut`` only."""
+        new = copy.copy(self)
+        new.states = []
+        for k in self.kpts:
+            inside = ((_cart(k)**2).sum(0) < cut).ravel()
+            g = G_BOX.reshape(3, -1).T[inside].astype(int)
+            n = len(g) * self.ns
+            basis = np.zeros((n, self.ns, N**3), complex)
+            basis[np.arange(n), np.repeat(np.arange(self.ns), len(g)),
+                  np.tile(np.flatnonzero(inside), self.ns)] = 1.0
+            h = np.stack([_fft(self.apply(_ifft(b.reshape(self.ns, N, N, N)), k, 0.0)).reshape(
+                self.ns, -1)[:, inside].ravel() for b in basis])
+            w, u = np.linalg.eigh(0.5 * (h.T + h.conj()))
+            c = u[:, :len(self.f)].T.reshape(len(self.f), self.ns, len(g))
+            new.states.append((k, g, c, self.f, w[:len(self.f)]))
+        return new
+
+    def brute(self, fields, q, *, eigenstates=False):
+        """The moments; ``eigenstates``: with ``[H, F] psi`` for ``(H - eps) F psi``."""
         out = np.zeros((4, len(fields), len(fields)), complex)
         for k, g, c, f, eps in self.states:
             u = self.periodic(g, c)
             for i in range(len(f)):
                 x = [np.stack([fr * u[i] for fr in fields])]
-                for _ in range(2):
-                    x.append(np.stack([self.apply(y, k + q, eps[i]) for y in x[-1]]))
+                left = self.apply(u[i], k, eps[i]) if eigenstates else 0.0 * u[i]
+                x.append(np.stack([self.apply(y, k + q, eps[i]) - fr * left
+                                   for y, fr in zip(x[0], fields)]))
+                x.append(np.stack([self.apply(y, k + q, eps[i]) for y in x[1]]))
                 for m, (p, r) in enumerate(((0, 0), (0, 1), (1, 1), (1, 2))):
                     out[m] += f[i] * np.einsum("msxyz,nsxyz->mn", x[p].conj(), x[r]) / N**3
         return out / len(self.states)
@@ -140,19 +161,31 @@ E_REF = 0.1
 LONG_WAVES = 4.0                                                   # 1/bohr; the box reaches 6
 
 
+def _projectors(toy, radius=3.3):
+    """The toy's nonlocal potential on spheres of FFT grid points."""
+    points = [btm.sphere_points(TAU[a], radius, (N,) * 3, AVEC) for a in range(2)]
+    n_s = max(len(x[0]) for x in points)
+    index, position = np.zeros((2, n_s), np.int32), np.zeros((2, n_s, 3))
+    beta = np.zeros((2, 4, n_s))
+    for a, (idx, pos) in enumerate(points):
+        index[a, :len(idx)], position[a, :len(idx)] = idx, pos
+        beta[a, :, :len(idx)] = _ifft(_beta_g(np.zeros(3), a)).reshape(4, -1)[:, idx].real
+    return btm.Projectors(*(jnp.asarray(x) for x in (index, position, beta, np.stack(toy.e))))
+
+
 def _spheres(toy, weights, radius=3.3):
     """The nonlocal kernels for the orbital sets ``weights`` (set, k, n), and the state data."""
     points = [btm.sphere_points(TAU[a], radius, (N,) * 3, AVEC) for a in range(2)]
     n_s = max(len(x[0]) for x in points)
-    atoms, u = [], []
+    projectors, atoms = _projectors(toy, radius), []
+    u = btm.states_at_points(toy.states, jnp.asarray(toy.v), projectors.index, cart=CART,
+                             projectors=projectors)
     for a, (idx, pos) in enumerate(points):
         # The kernels want functions normalized like u: mean |u|^2 = 1.
         b, c = btm.nonlocal_powers(_ifft(_beta_g(np.zeros(3), a)), toy.e[a],
                                    jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
         atoms.append((a, idx, pos, b, c))
-        x = np.concatenate([toy.periodic(gk, ck).reshape(len(f), toy.ns, -1)[:, :, idx]
-                            for _, gk, ck, f, _ in toy.states])
-        u.append(np.pad(x, ((0, 0), (0, 0), (0, n_s - len(idx)))))
+        u[a, ..., len(idx):] = 0.0
     n = len(toy.f)
     orbitals = (np.array(toy.kpts), np.repeat(np.arange(len(toy.kpts)), n),
                 np.concatenate([st[4] for st in toy.states]), u)
@@ -177,7 +210,9 @@ def _arrays(kern):
 def _closure(toy, g, coef, q, *, f=None, nonlocal_part=True, radius=3.3, sum_rule=True):
     f = np.broadcast_to(toy.f if f is None else f, (len(toy.kpts), len(toy.f)))
     states = [(*st[:3], f[k], st[4]) for k, st in enumerate(toy.states)]
-    theta = btm.orbital_tables(states, jnp.asarray(toy.v), cart=CART, n_k=len(states))
+    theta, _ = btm.orbital_tables(
+        states, jnp.asarray(toy.v), cart=CART, n_k=len(states),
+        projectors=_projectors(toy, radius) if nonlocal_part else None)
     # A second set rides along: the basis must serve both.
     sets = np.stack([f, np.ones_like(f)]) / len(states)
     kern = _spheres(toy, sets, radius)[0][0] if nonlocal_part else None
@@ -231,7 +266,7 @@ def test_a_constant_potential_does_nothing():
 @pytest.mark.parametrize("ns", [1, 2])
 def test_single_states_from_the_transposed_closure(ns):
     """``sum_kappa Tr[S_kappa M_kappa]`` of every orbital by itself, from tables without mu."""
-    toy, q = _toy(ns), np.array([0.31, -0.12, 0.22])
+    toy, q = _toy(ns).in_sphere(3.0), np.array([0.31, -0.12, 0.22])
     rng = np.random.default_rng(11)
     g, coef, fields = _fields(rng, q)
     m = len(fields)
@@ -242,7 +277,7 @@ def test_single_states_from_the_transposed_closure(ns):
     for i in range(n):
         alone = copy.copy(toy)
         alone.states = [(*st[:3], (np.arange(n) == i) * 1.0, st[4]) for st in toy.states]
-        ref[:, i] = np.einsum("ekvm,kmv->e", s, alone.brute(fields, q)).real
+        ref[:, i] = np.einsum("ekvm,kmv->e", s, alone.brute(fields, q, eigenstates=True)).real
     sets = np.stack([np.broadcast_to(toy.f, (2, n)), np.ones((2, n))]) / 2
     (kern, _), states, left_out = _spheres(toy, sets)
     assert left_out < 1e-6
@@ -254,7 +289,8 @@ def test_single_states_from_the_transposed_closure(ns):
                               cart=jnp.asarray(CART), **kw)
     table, kernel = btm.fold_constant(*pulled, sphere=sphere[:3], grid=(N,) * 3, cart=CART,
                                       long_waves=LONG_WAVES)
-    got = btm.state_values(table, toy.states, jnp.asarray(toy.v), cart=CART)
+    got = btm.state_values(table, toy.states, jnp.asarray(toy.v), cart=CART,
+                           projectors=_projectors(toy))
     local = got.mean(axis=1)
     got = got + btm.atom_state_values(kernel, states).reshape(got.shape)
     # The tables hold the time-reversal average, i.e. the mean over k and -k.
@@ -262,3 +298,25 @@ def test_single_states_from_the_transposed_closure(ns):
     assert err < 2e-4, (err, got.mean(axis=1), ref)
     # Control: the nonlocal part is needed.
     assert np.abs(local - ref).max() / np.abs(ref).max() > 50 * err
+
+
+@pytest.mark.parametrize("ns", [1, 2])
+def test_orbitals_of_a_small_sphere_count_as_eigenstates(ns):
+    """Orbitals in a finite plane-wave sphere leave ``(H - eps) psi = r`` beyond it.
+
+    GaAs at 40 Ry has r = 2 Ry for the 3d shell.  ``r`` is no transition: the moments must
+    be those of ``[H, F] psi``.  Then a constant potential does nothing, and M_2 is a
+    Gram matrix, whatever the cutoff."""
+    toy, q = _toy(ns).in_sphere(3.0), np.array([0.31, -0.12, 0.22])
+    g, coef, fields = _fields(np.random.default_rng(7), q)
+    ref = toy.brute(fields, q, eigenstates=True)
+    got = _closure(toy, g, coef, q, sum_rule=False)
+    err = [np.linalg.norm(got[m] - ref[m]) / np.linalg.norm(ref[m]) for m in range(4)]
+    assert max(err) < 1e-3, err
+    raw = toy.brute(fields, q)                                      # control: r matters here
+    assert min(np.linalg.norm(raw[m] - ref[m]) / np.linalg.norm(ref[m]) for m in (1, 2, 3)) > 10 * max(err)
+    _, spill = btm.orbital_tables(toy.states, jnp.asarray(toy.v), cart=CART, n_k=2,
+                                  projectors=_projectors(toy))
+    want = sum(f * np.sum(np.abs(toy.apply(u, k, e))**2) / N**3 for k, gk, c, fs, es in toy.states
+               for f, e, u in zip(fs, es, toy.periodic(gk, c))) / 2
+    assert abs(spill - want) < 1e-3 * want

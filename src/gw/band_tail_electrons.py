@@ -84,7 +84,8 @@ def _closure_part(tail, s_l, root_inv, irr_idx, mesh_xy):
     n_ext = max(n_ext, tail.n_external)
     states = [(k, g, c[:n_ext], f[:n_ext], e[:n_ext]) for k, g, c, f, e in orb.states]
     tables = tail.fields.pull(s_l, tail.wedge.star_sizes(), root_inv)
-    x = btm.state_values(tables[0], states, crystal.potential, cart=crystal.cart)
+    x = btm.state_values(tables[0], states, crystal.potential, cart=crystal.cart,
+                         projectors=crystal.projectors)
     if crystal.spheres:
         from .band_tail import _rank_reduce
         reduce = _rank_reduce(mesh_xy) or (lambda a, op: a)
