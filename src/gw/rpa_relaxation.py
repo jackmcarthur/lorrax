@@ -64,21 +64,23 @@ def linear_potential(change, kernel: Kernel, *, blat: float, slab: bool, only: s
 
     Symmetric: ``sum_r a K[b] = sum_r b K[a]``.
     """
-    from common.fft_helpers import local_fftn3, local_ifftn3
+    from common.fft_helpers import SphereBoxPlan
     from psp.dft_operators import poisson_potential_from_rhoG
     from psp.xc import compute_V_xc, pbe_functional
+    box = SphereBoxPlan.full(change.shape)
 
     def hartree():
         return jnp.real(poisson_potential_from_rhoG(
-            local_fftn3(change, norm="ortho"), kernel.bdot, kernel.bvec, blat, truncation_2d=slab))
+            box.rbox_to_compact(change + 0j, norm="ortho"), kernel.bdot, kernel.bvec, blat,
+            truncation_2d=slab))
     if only == "hartree":
         return hartree()
     functional, level = pbe_functional()
-    core = jnp.real(local_ifftn3(kernel.core_g))
+    core = jnp.real(box.compact_to_rbox(kernel.core_g))
 
     def v_xc(rho):
-        return compute_V_xc(rho, local_fftn3(rho - core) + kernel.core_g, kernel.g_cart,
-                            functional, level)
+        return compute_V_xc(rho, box.rbox_to_compact(rho - core + 0j) + kernel.core_g,
+                            kernel.g_cart, functional, level)
     _, xc = jax.jvp(v_xc, (kernel.density,), (change,))
     return xc if only == "xc" else xc + hartree()
 

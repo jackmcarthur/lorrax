@@ -104,7 +104,9 @@ For $\Sigma_c$ an internal state at distance $X$ (empty: $\varepsilon_j-E$; occu
 $\mp\int d\nu/\pi\;X/(X^2+\nu^2)\,S(i\nu)$, that is $1/(X+\omega)$ for an excitation $\omega$ of the screening. This is
 smooth for $X>-\omega$. The weights fit $1/(X+\omega)$ itself, so states inside the bands by up to 3/4 of the
 gap need no W on the real axis, no residues and no pole model. A deeper state gets the exact weight
-for $\omega$ above 4/3 of its depth and a bounded one below; the run says so. Beyond 6 eV it is refused.
+for $\omega$ above 4/3 of its depth and a bounded one below; the run says so. This is an extrapolation:
+on a 2×2×2 grid of silicon the $\Sigma_c$ part of its gradient moved by a third with the choice of
+frequencies. Beyond 6 eV it is refused. States that hold less than 0.5 % of $P$ do not count.
 
 With $L(\nu)$ the internal Green's function contracted with $P$,
 
@@ -145,9 +147,10 @@ sphere, dense matrices, the external states of the reference geometry, central d
 | Si, Coulomb cutoff 8 Ry | RPA force | 0.1 % |
 | Si, 25 Ry | RPA force | 0.6 % |
 | Si, 8 Ry | band-edge pair: $\Sigma_c$ alone; all of $H_{GW}$ | 0.8 %; 0.03 % |
-| Si, 8 Ry | density with off-diagonal elements, six k | 0.1 to 1.2 %; 0.07 % |
+| Si, 8 Ry | density with off-diagonal elements, four k | 0.1 to 0.5 %; 0.07 % |
 | Si, 25 Ry | band-edge pair | 0.8 to 1.9 %; 0.01 to 0.09 % |
-| Si, 8 Ry | Γ states 1.8 eV inside the bands | 4.7 %; 0.3 % |
+| Si, 8 Ry | Γ states 1.8 eV inside the bands | 5 to 22 %; 0.3 to 1.5 % |
+| GaAs with Ga 3d | band-edge pair: $\Sigma_c$ alone; all of $H_{GW}$ | 2.7 %; 0.05 % |
 | GaAs with Ga 3d | $\Sigma_x$; one-body part | 0.06 %; 0.06 % |
 
 The pass agrees with differences of LorraX's own energies to 0.1 to 0.3 % (silicon, $\Sigma_c$) and 2 %
