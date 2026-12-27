@@ -130,8 +130,7 @@ def test_distributed_closures_equal_one_device(cpu_mesh_2x2, n_mu, block, per):
     kw = dict(grid=grid, cart=t["cart"], plan=t["plan"], mask=t["mask"])
     constants = [jnp.asarray(rng.standard_normal((3, int(np.prod(grid))))) for _ in range(2)]
     f = t["zeta"][0] * t["v"]
-    rows = [btm.closure_rows(f, t["g"], t["q"], theta=th, sphere=sp, constant=(
-        btm.constant_on_sphere(co, t["g"], grid, t["mask"])), **kw)
+    rows = [btm.closure_rows(f, t["g"], t["q"], theta=th, sphere=sp, constant=co, **kw)
             for th, sp, co in zip(t["tables"], t["spheres"], constants)]
     want = np.stack([np.einsum("mx,knx->kmn", np.conj(l), r) for l, r in rows])
     # The external window (second set) carries a smooth measure on top.

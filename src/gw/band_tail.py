@@ -532,14 +532,13 @@ def _moment_program(mesh_xy, grid, plan, block: int, per: int, n_sets: int, with
         z = zeta[0]
         n, n_g = z.shape
         kw = dict(grid=grid, plan=plan, mask=mask)
-        on_g = [btm.constant_on_sphere(c, g, grid, mask) for c in constants]
         groups, _ = _split_blocks(z, block, per)
         on_b = _fields_on_atoms(groups, v, g, q, spheres[0] if with_sphere else None, n, kw)
 
         def rights(x):
             out = []
             for s in range(n_sets):
-                r = btm.closure_rows(x * v, g, q, theta=tables[s], constant=on_g[s],
+                r = btm.closure_rows(x * v, g, q, theta=tables[s], constant=constants[s],
                                      cart=cart, sphere=spheres[s] if with_sphere else None, **kw)[1]
                 out.append(r.at[..., :n_g].add(smooth[:, None, :] * (x * v)) if s == 1 else r)
             return jnp.concatenate(out)                                  # (set kappa, block, x)
@@ -599,13 +598,12 @@ def _pull_program(mesh_xy, grid, plan, block: int, per: int, with_sphere: bool):
             y = jnp.moveaxis(jnp.stack(y).reshape(btm.N_MOMENTS, per, block, -1), 1, 0)
             return jax.lax.scan(fft_block, carry, (xs, y))[0], None
         n_r = int(np.prod(grid))
-        zero = (jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)),
-                jnp.zeros((2, 3, n_g), jnp.complex128))
+        zero = (jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)), jnp.zeros((2, 3, n_r)))
         if with_sphere:
             r = sphere[2].shape[2]
             zero += (jnp.zeros((2, 3, sphere[0].shape[0], r, r)),)
-        table, constant, *kernel = ordered_psum(jax.lax.scan(one, zero, (groups, s))[0], _AXES)
-        return table, btm.constant_to_box(constant, g, grid, mask), *kernel
+        total, _ = jax.lax.scan(one, zero, (groups, s))
+        return ordered_psum(total, _AXES)
     rep = P()
     return jax.jit(jax.shard_map(
         local, mesh=mesh_xy,

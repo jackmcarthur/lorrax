@@ -487,11 +487,9 @@ def constant_field_rows(theta, sphere, grid, cart):
 
     ``(H - eps)^kappa`` annihilates ``F psi`` when ``F`` is constant, so every function
     ``c_kappa(r) = Re conj(psi) (H - eps)^kappa psi`` must vanish.  It does not quite,
-    because the projector spheres are cut and the orbitals end at a plane-wave cutoff.
-    At small q the ``G = 0`` part of a field is nearly constant and large (1/q), and the
-    leftover would swamp ``M_3``.  :func:`closure_rows` takes ``c_kappa`` out of every
-    matrix element with that part (:func:`constant_on_sphere`), which makes the
-    statement exact and leaves the elements between short waves alone.
+    because the projector spheres are cut.  At small q a field is nearly constant and
+    large (1/q), and the leftover would swamp ``M_3``.  :func:`closure_rows` subtracts
+    ``int conj(F_mu) F_nu c_kappa``, which makes the statement exact.
     """
     full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
     first = _field_weights(_box_momenta(grid, cart))[0].reshape(N_LEFT, *grid)
@@ -508,14 +506,6 @@ def constant_field_rows(theta, sphere, grid, cart):
     return c
 
 
-def constant_on_sphere(c, g_int, grid, mask):
-    """``c_kappa(G)`` of :func:`constant_field_rows` on a sphere, ``(3, n_G)``."""
-    full = SphereBoxPlan.full(grid)
-    c_g = full.rbox_to_compact(c.reshape(3, *grid) + 0j, norm="forward")
-    g = [jnp.mod(jnp.where(mask, g_int[:, a], 0), n) for a, n in enumerate(grid)]
-    return jnp.where(mask, c_g[:, g[0], g[1], g[2]], 0.0)
-
-
 def _box_momenta(grid, cart):
     axes = [np.fft.fftfreq(n, 1.0 / n) for n in grid]
     g = np.stack(np.meshgrid(*axes, indexing="ij")).reshape(3, -1)
@@ -529,7 +519,7 @@ def closure_rows(f_g, g_int, q_crys, *, theta, sphere, constant, grid, cart, pla
     ``f_g`` ``(b, n_G)`` are plane-wave coefficients ``F(r) = sum_G f_g e^{i(q+G)r}``;
     ``mask`` marks the live entries of a padded ``g_int`` (``f_g`` is zero elsewhere).
     ``sphere`` is ``None`` or the four arrays of :class:`SphereKernels`, ``constant`` the
-    ``(3, n_G)`` coefficients of :func:`constant_on_sphere`.  Returns ``left``
+    table of :func:`constant_field_rows`.  Returns ``left``
     ``(b, n_G + n_sph)`` and ``right`` ``(4, b, n_G + n_sph)`` with
 
         M_kappa[mu, nu] = sum_x conj(left[mu, x]) right[kappa, nu, x] .
@@ -562,12 +552,7 @@ def closure_rows(f_g, g_int, q_crys, *, theta, sphere, constant, grid, cart, pla
     r2 = jnp.sum(conj_first * to_g(s2), axis=0)
     r3 = jnp.sum(conj_first * to_g(s3), axis=0)
     right = jnp.stack([r0, r1, r2, r3])
-    # C[G, G'] = c(G - G') where G = 0 or G' = 0, and nowhere else.
-    zero = _zero_vector(g_int, mask)
-    f0 = f_g @ zero
-    head = jnp.einsum("bg,kg->kb", f_g, jnp.conj(constant)) - (constant @ zero)[:, None] * f0
-    right = right.at[1:].add(-constant[:, None, :] * f0[None, :, None]
-                             - head[:, :, None] * zero[None, None, :])
+    right = right.at[1:].add(-to_g(constant[:, None, :] * e1[1][None]))
     if sphere is None:
         return f_g, right
     index, position, basis, kernel = sphere
@@ -581,12 +566,6 @@ def closure_rows(f_g, g_int, q_crys, *, theta, sphere, constant, grid, cart, pla
     right = jnp.concatenate(
         [right, jnp.concatenate([zero, k_on.reshape(3, b, -1)])], axis=-1)
     return left, right
-
-
-def _zero_vector(g_int, mask):
-    """1 at ``G = 0``, 0 elsewhere."""
-    zero = jnp.all(g_int == 0, axis=1)
-    return (zero if mask is None else zero & mask).astype(jnp.float64)
 
 
 def closure_left(f_g, g_int, q_crys, *, sphere, grid, plan: SphereBoxPlan, mask=None):
@@ -612,10 +591,9 @@ def closure_pull(y, f_g, g_int, q_crys, *, sphere, grid, cart, plan: SphereBoxPl
         sum_kappa Tr[S_kappa M_kappa] = <table, Theta> + <kernel, K>
 
     summed over the blocks of ``nu``.  Returns ``table`` ``(e, N_LEFT, N_ORB, N_r)``,
-    ``constant`` ``(e, 3, n_G)``, with ``Re sum_G constant c(G)`` its share, and ``kernel``
-    ``(e, 3, n_at, r, r)`` (or None).  Line by line the transpose of that routine: a
-    transform to G becomes the transform to r of ``y``.  :func:`fold_constant` turns
-    ``constant`` into parts of the other two.
+    ``constant`` ``(e, 3, N_r)`` and ``kernel`` ``(e, 3, n_at, r, r)`` (or None).  Line by
+    line the transpose of that routine: a transform to G becomes the transform to r of
+    ``y``.  :func:`fold_constant` turns ``constant`` into parts of the other two.
     """
     n_r, n_g = int(np.prod(grid)), f_g.shape[1]
     if mask is not None:
@@ -629,8 +607,6 @@ def closure_pull(y, f_g, g_int, q_crys, *, sphere, grid, cart, plan: SphereBoxPl
                             norm="forward").reshape(*x.shape[:-1], n_r)
     e1 = to_r(first[:, None, :] * f_g[None])
     e2 = to_r(second[:, None, :] * f_g[None])
-    zero = _zero_vector(g_int, mask)
-    f0 = f_g @ zero
     if sphere is not None:
         index, position, basis = sphere[:3]
         phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, q_crys))
@@ -646,11 +622,8 @@ def closure_pull(y, f_g, g_int, q_crys, *, sphere, grid, cart, plan: SphereBoxPl
         low = low.at[0].add(jnp.real(jnp.einsum("br,Jbr->Jr", t1, e1)))
         low = low.at[0, 0].add(jnp.real(jnp.sum(t0 * e1[1], axis=0)))
         table = table.at[:, :N_LEFT].add(low) / n_r
-        y_g = jnp.stack([y1, y2, y3])
-        y_0 = y_g @ zero
-        constant = -(jnp.einsum("kbg,b->kg", jnp.conj(y_g), f0)
-                     + jnp.einsum("kb,bg->kg", y_0, jnp.conj(f_g))
-                     - jnp.einsum("kb,b->k", jnp.conj(y_0), f0)[:, None] * zero)
+        # first[1] = 1: the transforms of y_1, y_2, y_3 themselves.
+        constant = -jnp.real(jnp.sum(jnp.stack([t1, t2[1], t3[1]]) * e1[1][None], axis=1)) / n_r
         if sphere is None:
             return table, constant
         y_on = y_e[1:, :, n_g:].reshape(3, *on_b.shape)
@@ -659,18 +632,8 @@ def closure_pull(y, f_g, g_int, q_crys, *, sphere, grid, cart, plan: SphereBoxPl
     return out[0], out[1], (out[2] if sphere is not None else None)
 
 
-def constant_to_box(constant, g_int, grid, mask):
-    """``x (e, 3, N_r)`` with ``sum_r x c(r) = Re sum_G constant(G) c(G)``."""
-    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
-    g = [jnp.mod(jnp.where(mask, g_int[:, a], 0), n) for a, n in enumerate(grid)]
-    box = jnp.zeros((*constant.shape[:2], *grid), constant.dtype).at[:, :, g[0], g[1], g[2]].add(
-        jnp.where(mask, jnp.conj(constant), 0.0))
-    return jnp.real(full.compact_to_rbox(box, norm="forward")).reshape(
-        *constant.shape[:2], n_r) / n_r
-
-
 def fold_constant(table, constant, kernel, *, sphere, grid, cart):
-    """``(table, kernel)`` with the ``constant`` part (:func:`constant_to_box`) folded in.
+    """``(table, kernel)`` with the ``constant`` part of :func:`closure_pull` folded in.
 
     ``c_kappa`` is linear in the orbital tables and the kernels
     (:func:`constant_field_rows`); this is the transpose of that map.
