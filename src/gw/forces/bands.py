@@ -191,15 +191,16 @@ class StoredBands:
     def halves(self, term: Term, matrices) -> list:
         """``(h Z^+, whether f and g are conjugated, share)`` of the products one term takes.
 
-        ``Re fg C + Im fg S = [fg (C - iS) + (fg)^* (C + iS)] / 2`` with ``C`` and ``S`` Hermitian.
+        ``Re fg C + Im fg S = [fg (C - iS) + (fg)^* (C + iS)] / 2`` with ``C`` and ``S`` Hermitian.  Time reversal
+        turns the second half at k into the first at -k: with weights that are even, one of them is enough.
         """
         from distrib_la import matmul
         c = matrices.all_q(term.cos)
         if term.sin is None:
             return [(matmul(self.frame, c, mesh=self.mesh, batched_route="auto"), False, 1.0)]
-        s = 1.0j * matrices.all_q(term.sin)
-        return [(matmul(self.frame, x, mesh=self.mesh, batched_route="auto"), turned, 0.5)
-                for x, turned in ((c + s, False), (c - s, True))]
+        s, share = 1.0j * matrices.all_q(term.sin), 1.0 if self.prep.even else 0.5
+        return [(matmul(self.frame, x, mesh=self.mesh, batched_route="auto"), turned, share)
+                for x, turned in ((c + s, False), (c - s, True))[:1 if self.prep.even else 2]]
 
 
 class Backward:

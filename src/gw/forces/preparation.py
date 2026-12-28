@@ -43,6 +43,14 @@ def _collect_program(mesh, count: int):
                    donate_argnums=(0,), out_shardings=NamedSharding(mesh, FACE))
 
 
+def uneven_in_time(wfn, weights) -> float:
+    """Largest difference between the weights ``(n_k, n)`` at k and -k, relative to the largest weight."""
+    k = np.asarray(wfn.kvecs(k="full_bz"), float)
+    d = k[:, None] + k[None]
+    opposite = np.abs(d - np.rint(d)).max(axis=2).argmin(axis=1)
+    return float(np.abs(weights[opposite] - weights).max() / max(np.abs(weights).max(), 1.0e-300))
+
+
 def _empty(prep: "Preparation", rows):
     """Zero matrices for these q, real where all of them equal their opposites."""
     return jnp.zeros((len(rows), prep.n_mu, prep.n_mu),
@@ -140,6 +148,7 @@ class Preparation:
             p[:, :n_ext] = carriers * len(carriers)
             levels = replace(levels, window=p)
         self.levels, self.carriers = levels, levels.window
+        self.even = carriers is None or uneven_in_time(wfn, carriers) < 1.0e-6
         self.energy = levels.band_energy[:, :levels.n_stored] - levels.top_ry
         self.n_occ = int(np.flatnonzero((levels.occupation > 1e-10).any(axis=0)).max()) + 1
         self.gap = float(self.energy[:, self.n_occ:].min())

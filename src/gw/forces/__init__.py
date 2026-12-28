@@ -169,9 +169,8 @@ def _refuse_symmetry(wfn, sym, p) -> None:
     """The q points of the wedge stand for all: true for weights without crystal symmetry, even in time."""
     if int(sym.nk_tot) == len(np.asarray(sym.q_irr_full_idx)):
         return
-    k = np.asarray(wfn.kvecs(k="full_bz"), float)
-    d = np.abs((k[:, None] + k[None]) - np.rint(k[:, None] + k[None])).max(axis=2)
-    odd = np.abs(p[d.argmin(axis=1)] - p).max() / max(np.abs(p).max(), 1.0e-300)
+    from .preparation import uneven_in_time
+    odd = uneven_in_time(wfn, p)
     if int(wfn.ntran) != 1 or odd > 1.0e-6:
         raise ValueError(
             f"GATE gw_density_symmetry: got: {int(wfn.ntran)} symmetry operations in the WFN, weights "
