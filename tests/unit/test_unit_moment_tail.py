@@ -9,7 +9,8 @@ jax.config.update("jax_enable_x64", True)
 
 from solvers.moment_tail import (          # noqa: E402
     COMMON_NODES, COMMON_POLES, TRIAL_NODES, cap_psd, common_pole_residues,
-    confine_zeroth, consistent_third, dynamic_sum, local_ops, positive_part, ritz_vectors,
+    confine_zeroth, consistent_third, dynamic_sum, dynamic_value_and_vectors,
+    functional, local_ops, positive_part, pull, ritz_vectors,
     shifted_sum, stationary_moments)
 
 
@@ -749,6 +750,79 @@ def test_hpd_bypass_absorbs_1e_13_nullspace_noise_without_weakening_passivity():
     assert cho_calls[0] >= 4, f"expected QDWH lower clip on spiky+bulk -4e-12 mode, got {cho_calls[0]}"
     assert np.linalg.eigvalsh(c_sb).min() >= -1.0e-12
     assert np.linalg.eigvalsh(np.diag(b_diag) - c_sb).min() >= -1.0e-12
+
+
+@pytest.mark.parametrize("nu", [0.0, 1.35])
+def test_functional_linearity_and_dynamic_pull(nu):
+    """``functional`` is linear in the moments at fixed ``t`` and matches ``dynamic_value_and_vectors``;
+    ``pull`` gives its exact derivative in ``(m0..m3, static)``."""
+    ops = local_ops()
+    x1, b1 = _measure(n=6, seed=11)
+    x2, b2 = _measure(n=6, seed=12)
+    m1, m2 = _moments(x1, b1), _moments(x2, b2)
+    s1 = shifted_sum(ops, m1, 0.0)
+    s2 = shifted_sum(ops, m2, 0.0)
+    val, t = dynamic_value_and_vectors(ops, m1, s1, nu)
+    f1 = functional(ops, m1, t, nu * nu, s1 if nu > 0 else None)
+    # _schur_cholesky adds an internal ~1e-7 ridge; functional evaluates the unridged form at t.
+    np.testing.assert_allclose(np.asarray(f1), np.asarray(val), rtol=1e-5, atol=1e-6)
+    # Linearity in moments at fixed trial vectors t.
+    alpha, beta = 0.7, 1.3
+    m_mix = [alpha * a + beta * b for a, b in zip(m1, m2)]
+    s_mix = alpha * s1 + beta * s2
+    f2 = functional(ops, m2, t, nu * nu, s2 if nu > 0 else None)
+    f_mix = functional(ops, m_mix, t, nu * nu, s_mix if nu > 0 else None)
+    np.testing.assert_allclose(np.asarray(f_mix), np.asarray(alpha * f1 + beta * f2), rtol=1e-12, atol=1e-12)
+    # Central finite difference against pull for all 5 arguments (m0..m3, static).
+    rng = np.random.default_rng(77)
+    w_raw = rng.standard_normal((1, 6, 6)) + 1j * rng.standard_normal((1, 6, 6))
+    w = jnp.asarray(0.5 * (w_raw + np.swapaxes(w_raw.conj(), 1, 2)))
+    grads = pull(ops, w, t, nu * nu)
+    assert len(grads) == 5
+    eps = 1e-6
+    for idx in range(5):
+        d_raw = rng.standard_normal((1, 6, 6)) + 1j * rng.standard_normal((1, 6, 6))
+        d = jnp.asarray(0.5 * (d_raw + np.swapaxes(d_raw.conj(), 1, 2)))
+        def eval_at(h):
+            mm = [a + (h * d if k == idx else 0.0) for k, a in enumerate(m1)]
+            ss = (s1 + h * d) if idx == 4 else s1
+            ff = functional(ops, mm, t, nu * nu, ss)
+            return float(jnp.sum(jnp.conj(w) * ff).real)
+        fd = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps)
+        analytic = float(jnp.sum(jnp.conj(grads[idx]) * d).real)
+        np.testing.assert_allclose(analytic, fd, rtol=1e-8, atol=1e-9)
+
+
+def test_shifted_pull_matches_finite_difference_and_stationary_moments():
+    """``pull(..., shift=g)`` gives the exact derivative of the shifted functional ``B = x + g``."""
+    ops = local_ops()
+    x, b = _measure(n=6, seed=21)
+    m = _moments(x, b)
+    g = 0.85
+    t = ritz_vectors(ops, m, g)
+    rng = np.random.default_rng(88)
+    w_raw = rng.standard_normal((1, 6, 6)) + 1j * rng.standard_normal((1, 6, 6))
+    w = jnp.asarray(0.5 * (w_raw + np.swapaxes(w_raw.conj(), 1, 2)))
+    grads = pull(ops, w, t, shift=g)
+    assert len(grads) == 4
+    a, bb = t
+    eps = 1e-6
+    for idx in range(4):
+        d_raw = rng.standard_normal((1, 6, 6)) + 1j * rng.standard_normal((1, 6, 6))
+        d = jnp.asarray(0.5 * (d_raw + np.swapaxes(d_raw.conj(), 1, 2)))
+        def eval_at(h):
+            mm = [v + (h * d if k == idx else 0.0) for k, v in enumerate(m)]
+            b00 = mm[1] + g * mm[0]
+            b01 = mm[2] + g * mm[1]
+            b11 = mm[3] + g * mm[2]
+            r0 = ops.mm(b01, bb, c=ops.mm(b00, a))
+            r1 = ops.mm(b11, bb, c=ops.mm(b01, a))
+            half = ops.mm(a, ops.lin((2.0, mm[0]), (-1.0, r0)), ta="C")
+            val = ops.herm(ops.mm(bb, ops.lin((2.0, mm[1]), (-1.0, r1)), ta="C", c=half))
+            return float(jnp.sum(jnp.conj(w) * val).real)
+        fd = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps)
+        analytic = float(jnp.sum(jnp.conj(grads[idx]) * d).real)
+        np.testing.assert_allclose(analytic, fd, rtol=1e-8, atol=1e-9)
 
 
 

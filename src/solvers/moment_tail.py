@@ -689,6 +689,40 @@ def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need
                            ops.lin((1.0, m3), (x, m1)), m0, m1, need_value=need_value, need_vectors=True)
 
 
+def functional(ops: DenseOps, m, t, nu2=0.0, static=None):
+    """``F[m; t]`` at ``nu^2`` (over the edge squared); ``static`` is ``F[m; t_0]`` at ``nu = 0``."""
+    (m0, m1, m2, m3), (a, b) = m[:4], t
+    b00 = m1 if static is None else ops.lin((1.0, m1), (nu2, static))
+    b01 = m2 if static is None else ops.lin((1.0, m2), (nu2, m0))
+    b11 = m3 if static is None else ops.lin((1.0, m3), (nu2, m1))
+    r0 = ops.mm(b01, b, c=ops.mm(b00, a))
+    r1 = ops.mm(b11, b, c=ops.mm(b01, a))
+    half = ops.mm(a, ops.lin((2.0, m0), (-1.0, r0)), ta="C")
+    return ops.herm(ops.mm(b, ops.lin((2.0, m1), (-1.0, r1)), ta="C", c=half))
+
+
+def pull(ops: DenseOps, w, t, nu2=0.0, *, shift=None) -> list:
+    """``[p0, p1, p2, p3, p_static]`` with ``Tr[w dF] = sum_k Tr[p_k dm_k] + Tr[p_static dstatic]``.
+
+    With ``shift`` (the shifted resolvent ``B = x + shift``), returns ``[p0, p1, p2, p3]``.
+    """
+    a, b = t
+    w_a = ops.mm(a, w)
+    aa, ba = ops.herm(ops.mm(w_a, a, tb="C")), ops.herm(ops.mm(w_a, b, tb="C"))
+    p0 = (ops.lin((2.0, ops.herm(w_a)), (-shift, aa)) if shift is not None
+          else ops.lin((2.0, ops.herm(w_a)), (-2.0 * nu2, ba)))
+    del w_a
+    w_b = ops.mm(b, w)
+    bb = ops.herm(ops.mm(w_b, b, tb="C"))
+    if shift is not None:
+        p1 = ops.lin((2.0, ops.herm(w_b)), (-1.0, aa), (-2.0 * shift, ba))
+        del w_b
+        return [p0, p1, ops.lin((-2.0, ba), (-shift, bb)), ops.lin((-1.0, bb))]
+    p1 = ops.lin((2.0, ops.herm(w_b)), (-1.0, aa), (-nu2, bb))
+    del w_b
+    return [p0, p1, ops.lin((-2.0, ba)), ops.lin((-1.0, bb)), ops.lin((-nu2, aa))]
+
+
 def dynamic_sum(ops: DenseOps, moments, static, nu: float):
     """The same for ``int dmu(x) x / (x^2 + nu^2)``; ``static`` is :func:`shifted_sum` at 0.
 
@@ -981,31 +1015,16 @@ def stationary_moments(ops: DenseOps, trials, nodes, *, vectors, energies, resid
     del u1, u1w
     res_nodes = tuple(nodes[-len(residues):]) if residue_nodes is None else tuple(residue_nodes)
     res_trials = _match_residue_trials(ops, trials, nodes, res_nodes)
-    for (t0, t1), g, d in zip(res_trials, res_nodes, residues):
-        h = 0.5 * g
-        a0 = ops.mm(t0, d)
-        s0 = _lin_acc(ops, (1.0, s0), (h, a0))
-        b00 = ops.mm(a0, t0, tb="C")
-        del a0
-        s0 = _lin_acc(ops, (1.0, s0), (-0.5 * h * g, b00))
-        s1 = _lin_acc(ops, (1.0, s1), (-0.5 * h, b00))
-        del b00
-        a1 = ops.mm(t1, d)
-        s1 = _lin_acc(ops, (1.0, s1), (h, a1))
-        b10 = ops.mm(a1, t0, tb="C")
-        s1 = _lin_acc(ops, (1.0, s1), (-h * g, b10))
-        s2 = _lin_acc(ops, (1.0, s2), (-h, b10))
-        del b10
-        b11 = ops.mm(a1, t1, tb="C")
-        del a1
-        s2 = _lin_acc(ops, (1.0, s2), (-0.5 * h * g, b11))
-        s3 = _lin_acc(ops, (1.0, s3), (-0.5 * h, b11))
-        del b11
-    del res_trials
     s_list = [s0, s1, s2, s3]
     del s0, s1, s2, s3
     out = []
     while s_list:
         h_s = ops.herm(s_list.pop(0))
         out.append(_lin_acc(ops, (2.0, h_s)))
+    for (t0, t1), g, d in zip(res_trials, res_nodes, residues):
+        h = 0.5 * g
+        dp = pull(ops, d, (t0, t1), shift=g)
+        for k in range(4):
+            out[k] = _lin_acc(ops, (1.0, out[k]), (h, dp.pop(0)))
+    del res_trials
     return out

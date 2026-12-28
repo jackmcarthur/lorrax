@@ -25,36 +25,11 @@ from __future__ import annotations
 
 import jax.numpy as jnp
 
-from solvers.moment_tail import DenseOps, cho_solve_fwd, dynamic_value_and_vectors, ritz_vectors
+from solvers.moment_tail import (
+    DenseOps, cho_solve_fwd, dynamic_value_and_vectors, functional, pull, ritz_vectors)
 
 from ..band_tail_algebra import _REGULAR, omitted_moments
 from .head import cell_slope
-
-
-def functional(ops: DenseOps, m, t, nu2=0.0, static=None):
-    """``F[m; t]`` at ``nu^2`` (over the edge squared); ``static`` is ``F[m; t_0]`` at ``nu = 0``."""
-    (m0, m1, m2, m3), (a, b) = m[:4], t
-    b00 = m1 if static is None else ops.lin((1.0, m1), (nu2, static))
-    b01 = m2 if static is None else ops.lin((1.0, m2), (nu2, m0))
-    b11 = m3 if static is None else ops.lin((1.0, m3), (nu2, m1))
-    r0 = ops.mm(b01, b, c=ops.mm(b00, a))
-    r1 = ops.mm(b11, b, c=ops.mm(b01, a))
-    half = ops.mm(a, ops.lin((2.0, m0), (-1.0, r0)), ta="C")
-    return ops.herm(ops.mm(b, ops.lin((2.0, m1), (-1.0, r1)), ta="C", c=half))
-
-
-def pull(ops: DenseOps, w, t, nu2=0.0) -> list:
-    """``[p0, p1, p2, p3, p_static]`` with ``Tr[w dF] = sum_k Tr[p_k dm_k] + Tr[p_static dstatic]``."""
-    a, b = t
-    w_a = ops.mm(a, w)
-    aa, ba = ops.herm(ops.mm(w_a, a, tb="C")), ops.herm(ops.mm(w_a, b, tb="C"))
-    p0 = ops.lin((2.0, ops.herm(w_a)), (-2.0 * nu2, ba))
-    del w_a
-    w_b = ops.mm(b, w)
-    bb = ops.herm(ops.mm(w_b, b, tb="C"))
-    p1 = ops.lin((2.0, ops.herm(w_b)), (-1.0, aa), (-nu2, bb))
-    del w_b
-    return [p0, p1, ops.lin((-2.0, ba)), ops.lin((-1.0, bb)), ops.lin((-nu2, aa))]
 
 
 def _framed(ops: DenseOps, h, x):
