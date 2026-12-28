@@ -1444,3 +1444,181 @@ def test_deck_keys(tmp_path):
                        (tail + "forces_only = true\n", "forces_only")):
         with pytest.raises(ValueError, match=f"GATE {gate}"):
             _config(tmp_path, keys)
+
+
+def test_empty_density_refuses_with_gate_and_virial_zero_guard(tmp_path, cpu_mesh_2x2):
+    """P0-9: all-zero or degenerate-cancelling density refuses with GATE gw_density_file; zero virial avoids 0/0 NaN."""
+    from dataclasses import replace
+    from gw.forces import driver, energies
+    k = np.array([[0.0, 0, 0], [0.5, 0, 0]])
+    energy = np.array([[0.0, 1.0, 1.0, 2.0], [0.0, 1.0, 2.0, 3.0]])
+    path = str(tmp_path / "empty.h5")
+
+    # 1. All-zero density dataset refuses in read_weights with GATE gw_density_file.
+    with h5py.File(path, "w") as f:
+        f["density"] = np.zeros((2, 4))
+    with pytest.raises(ValueError, match="GATE gw_density_file"):
+        driver.read_weights(path, 1, n_occ=2, k_crys=k, energy=energy, mesh=None)
+
+    # 2. Opposite signs on a degenerate pair average to zero -> refuses with GATE gw_density_file.
+    with h5py.File(path, "w") as f:
+        f["density"] = np.array([[0.0, 1.0, -1.0, 0.0], [0.0, 0.0, 0.0, 0.0]])
+    with pytest.raises(ValueError, match="GATE gw_density_file"):
+        driver.read_weights(path, 1, n_occ=2, k_crys=k, energy=energy, mesh=None)
+
+    # 3. Direct call to _refuse_unfitted with all-zero array refuses cleanly (never raw max() ValueError).
+    with pytest.raises(ValueError, match="GATE gw_density_file"):
+        driver._refuse_unfitted(np.zeros((2, 4)), 4)
+
+    # 4. Zero expected virial in _follow_kernel does not divide 0/0 -> NaN.
+    work, _, kernel, _ = _make_synthetic_workspace(cpu_mesh_2x2, with_cell=False, with_kernel=True, whole=False)
+    try:
+        orbitals = work.stored.load(1, 3)
+        outer, own = bands.Outer(orbitals, cpu_mesh_2x2), np.zeros(orbitals.energy.shape)
+        zero_kernel = replace(kernel, virial=np.zeros_like(kernel.virial))
+        zero_kernel.opened = lambda orbs, *_a: jnp.zeros_like(orbs.rows)
+        energies._follow_kernel(work, zero_kernel, outer, own)
+        assert np.isfinite(np.asarray(outer.mixing)).all()
+        # Nonzero opened against zero virial fails cleanly with finite error (never NaN).
+        bad_kernel = replace(kernel, virial=np.zeros_like(kernel.virial))
+        bad_kernel.opened = lambda orbs, *_a: 0.1 * orbs.rows
+        with pytest.raises(ValueError, match=r"GATE exciton_gradient_orbitals:.*fit.*to [0-9]"):
+            energies._follow_kernel(work, bad_kernel, bands.Outer(orbitals, cpu_mesh_2x2), own)
+    finally:
+        work.release()
+        for st in (work.prep.frame, work.prep.closure, work.prep.stored):
+            st.release()
+
+
+def test_try_finally_releases_stacks_and_workspace_on_error(tmp_path, cpu_mesh_2x2, monkeypatch):
+    """P0-3: _screen, rpa_correlation, carrier_energy, rpa_and_carrier_energies, Workspace, and run_forces release all Stacks on error."""
+    from gw import band_tail_algebra as algebra
+    from gw.forces import driver, energies
+    mesh = cpu_mesh_2x2
+    work, FakeCell, kernel, car_rule = _make_synthetic_workspace(
+        mesh, with_cell=False, with_kernel=True, whole=False, deep=False)
+    monkeypatch.setattr(energies, "Cell", FakeCell)
+    monkeypatch.setattr(energies, "head_wanted", lambda cfg: False)
+    monkeypatch.setattr(algebra, "group_width", lambda n_q, n, m, *a, **kw: 1)
+    monkeypatch.setattr(quadrature, "carrier_rule", lambda *_a, **_kw: car_rule)
+
+    baseline = set(work.prep.stacks)
+
+    # 1. Error inside _screen releases z and pulls immediately (zero leaked Stacks).
+    orig_run = work.prep.run
+
+    def boom_on_freq(stage, *args, **kwargs):
+        if stage in (matrices.frequency_stage, matrices.frequency_stage_both):
+            raise RuntimeError("injected screening error")
+        return orig_run(stage, *args, **kwargs)
+
+    work.prep.run = boom_on_freq
+    with pytest.raises(RuntimeError, match="injected screening error"):
+        energies.rpa_correlation(work)
+    assert set(work.prep.stacks) == baseline
+
+    with pytest.raises(RuntimeError, match="injected screening error"):
+        energies.carrier_energy(work, broadening=ETA, kernel=kernel)
+    assert set(work.prep.stacks) == baseline
+
+    with pytest.raises(RuntimeError, match="injected screening error"):
+        energies.rpa_and_carrier_energies(work, broadening=ETA, kernel=kernel)
+    assert set(work.prep.stacks) == baseline
+
+    # 2. Error during backward pass (after _screen / _screen_both succeed) releases all z/pulls Stacks.
+    work.prep.run = orig_run
+    monkeypatch.setattr(energies, "_SAME_SCREENING", (1.0e9, 1.0e9))
+    orig_closure = work.closure
+
+    def boom_closure(*_a, **_kw):
+        raise RuntimeError("injected backward error")
+
+    work.closure = boom_closure
+    with pytest.raises(RuntimeError, match="injected backward error"):
+        energies.rpa_correlation(work)
+    assert set(work.prep.stacks) == baseline
+
+    with pytest.raises(RuntimeError, match="injected backward error"):
+        energies.carrier_energy(work, broadening=ETA, kernel=kernel)
+    assert set(work.prep.stacks) == baseline
+
+    with pytest.raises(RuntimeError, match="injected backward error"):
+        energies.rpa_and_carrier_energies(work, broadening=ETA, kernel=kernel)
+    assert set(work.prep.stacks) == baseline
+    work.closure = orig_closure
+
+    # 3. Workspace.release() releases chi_tau without releasing prep.stored, and is idempotent.
+    chi_tau = work.chi.parts[0]
+    assert chi_tau in work.prep.stacks and work.prep.stored in work.prep.stacks
+    work.release()
+    assert chi_tau not in work.prep.stacks and work.prep.stored in work.prep.stacks
+    work.release()                                                   # idempotent second call
+
+    # 4. driver.run_forces releases both work and prep (when prep.release exists) even on error.
+    released = []
+
+    class _FakePrep:
+        def __init__(self, *_a, **_kw):
+            self.levels = NS(n_stored=4)
+            self.n_mu = 4
+            self.energy = np.array([[0.0, 5.0]])
+            self.receipt = {"seconds": {}}
+
+        def lap(self, *_a, **_kw):
+            pass
+
+        def release(self):
+            released.append("prep")
+
+    class _FakeWork:
+        rule = NS(nu=[1.0], tau=[1.0])
+        field = NS(force=lambda s: np.zeros((1, 3)))
+
+        @classmethod
+        def of(cls, *_a, **_kw):
+            return cls()
+
+        def release(self):
+            released.append("work")
+
+    from gw.forces import preparation as forces_prep
+    monkeypatch.setattr(forces_prep, "Preparation", _FakePrep)
+    monkeypatch.setattr(energies, "Workspace", _FakeWork)
+    monkeypatch.setattr(energies, "rpa_correlation", lambda _w: (_ for _ in ()).throw(RuntimeError("boom run")))
+    cfg = NS(input_dir=str(tmp_path), forces=NS(rpa=True, density_file="", density_state=1, frequencies=4),
+             sigma=NS(regularization_ev=0.1))
+    with pytest.raises(RuntimeError, match="boom run"):
+        driver.run_forces(None, None, None, cfg, sym=None, V_q=None, zeta_source=None, mesh_xy=mesh)
+    assert released == ["work", "prep"]
+
+    for st in (work.prep.frame, work.prep.closure, work.prep.stored):
+        st.release()
+
+
+def test_unified_energy_diff_program_tolerances(cpu_mesh_2x2):
+    """Item 11.3: unified _energy_diff_program preserves exact 1e-4 (mixing) and 1e-6 (denominator) tolerances."""
+    from gw.forces import energies
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(99)
+    # Place energy gaps right across both tolerance boundaries (5e-7, 2e-6, 5e-5, 2e-4, 0.5).
+    e_left = np.array([[0.0, 5.0e-7, 2.0e-6, 5.0e-5, 2.0e-4, 0.5, 1.0, 2.0]])
+    e_right = e_left.copy()
+    r = _random(rng, 1, 8, 8)
+    r_adj = _dagger(r)
+    s = _random(rng, 1, 8, 8)
+    weight = np.array([[1.0, 1.0 + 5e-7, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0]])
+
+    got_mix = np.asarray(energies._energy_diff_program(mesh, "mixing")(
+        _face(r, mesh), _face(r_adj, mesh), _face(s, mesh),
+        pw.everywhere(e_left, mesh), pw.everywhere(weight, mesh)))
+    d = e_right[:, None, :] - e_left[:, :, None]
+    same = (np.abs(weight[:, :, None] - weight[:, None, :]) <= 1.0e-6 * np.max(np.abs(weight))) | (np.abs(d) < 1.0e-4)
+    ref_mix = np.where(same, s, (r - r_adj) / np.where(same, 1.0, d))
+    np.testing.assert_allclose(got_mix, ref_mix, atol=1e-14)
+
+    outside = np.array([True, False, True, True, False, True, True, False])
+    got_den = np.asarray(energies._energy_diff_program(mesh, "denominator")(
+        _face(r, mesh), pw.everywhere(e_left, mesh), pw.everywhere(e_right, mesh), pw.everywhere(outside, mesh)))
+    use = outside[None, :, None] & (np.abs(d) > 1.0e-6)
+    ref_den = np.where(use, r / np.where(use, d, 1.0), 0.0)
+    np.testing.assert_allclose(got_den, ref_den, atol=1e-14)

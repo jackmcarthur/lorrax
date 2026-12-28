@@ -81,10 +81,27 @@ class Workspace:
             field = MeanField(prep, stored)
             closure = Closure(prep, field.setup, stored.spheres)
             prep.lap("orbitals and mean field")
-            chi = Joined(prep.band_sums(list(response_terms(prep.energy, prep.n_occ, 1.0j * rule.tau)),
-                                        len(rule.tau)), prep.stored, N_POWERS)
-            prep.lap("sums of chi0")
+            chi_tau = prep.band_sums(list(response_terms(prep.energy, prep.n_occ, 1.0j * rule.tau)),
+                                     len(rule.tau))
+            try:
+                chi = Joined(chi_tau, prep.stored, N_POWERS)
+                prep.lap("sums of chi0")
+            except BaseException:
+                chi_tau.release()
+                raise
         return cls(prep, rule, stored, field, closure, chi)
+
+    def release(self) -> None:
+        """Release the chi0 stack owned by this workspace (leaving ``prep.stored`` to ``prep``)."""
+        chi, self.chi = self.chi, None
+        if chi is None:
+            return
+        if isinstance(chi, Joined):
+            own = chi.parts[0]
+            if own is not None and own is not getattr(self.prep, "stored", None):
+                own.release()
+        elif hasattr(chi, "release"):
+            chi.release()
 
 
 # ---------------------------------------------------------------------------
@@ -108,9 +125,8 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
     sets = 2 if carriers else 1
     edge = prep.levels.edge_ry
     units = dict(edge=edge, factor=2.0 * prep.g_s / edge)
-    z, pulls, sums = Stack(prep, c.shape[1]), Stack(prep, 5 * sets), {}      # the static values in the last rows
-    z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS) if carriers else None
-    energy, held = np.zeros(3), 2 if carriers else 1                 # k_bar and s take the place of X and L
+    z = pulls = z_line = None
+    sums, energy, held = {}, np.zeros(3), 2 if carriers else 1       # k_bar and s take the place of X and L
 
     def samples(on, rows):
         return chi.mixed(c[on], rows), line.mixed(c_line[on], rows) if carriers else None
@@ -208,14 +224,20 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
             closed = prep.run(matrices.closing_stage, [*part, *t0])
             for kappa, m in enumerate(closed):
                 pulls.put(4 * i + kappa, rows, m, weight * edge**-kappa)
-    for rows in prep.groups:
-        one_group(rows)
-    if not np.isfinite(energy).all():
-        raise ValueError(
-            "GATE forces_finite: got: an energy that is not finite; want: 1 + K positive definite and "
-            "moments of the omitted bands that belong to a positive measure; why: the stored bands are "
-            "subtracted from a closure, and an error of the interpolation exceeds what is left; fix: more "
-            "interpolation points, or raise number_bands.")
+    try:
+        z, pulls = Stack(prep, c.shape[1]), Stack(prep, 5 * sets)    # the static values in the last rows
+        z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS) if carriers else None
+        for rows in prep.groups:
+            one_group(rows)
+        if not np.isfinite(energy).all():
+            raise ValueError(
+                "GATE forces_finite: got: an energy that is not finite; want: 1 + K positive definite and "
+                "moments of the omitted bands that belong to a positive measure; why: the stored bands are "
+                "subtracted from a closure, and an error of the interpolation exceeds what is left; fix: more "
+                "interpolation points, or raise number_bands.")
+    except BaseException:
+        _release(z, z_line, pulls)
+        raise
     return energy, z, z_line, pulls
 
 
@@ -239,9 +261,7 @@ def _screen_both(work: Workspace, chi: Stack, c, line: Stack, c_line, rule,
     n_nu, points = len(chi_rule.nu), () if rule is None else rule.points
     n_z, edge = len(points), prep.levels.edge_ry
     units = dict(edge=edge, factor=2.0 * prep.g_s / edge)
-    z_rpa, pulls_rpa = Stack(prep, chi_rule.c.shape[1]), Stack(prep, 5)
-    z_chi_car, pulls_car = Stack(prep, c.shape[1]), Stack(prep, 10)
-    z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS)
+    z_rpa = pulls_rpa = z_chi_car = z_line = pulls_car = None
     sums_car, sums_head = {}, {}
     energy_rpa, energy_car = np.zeros(3), np.zeros(3)
     ops_face = algebra.face_ops(prep.mesh)
@@ -377,6 +397,9 @@ def _screen_both(work: Workspace, chi: Stack, c, line: Stack, c_line, rule,
         del closed_own
 
     try:
+        z_rpa, pulls_rpa = Stack(prep, chi_rule.c.shape[1]), Stack(prep, 5)
+        z_chi_car, pulls_car = Stack(prep, c.shape[1]), Stack(prep, 10)
+        z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS)
         for rows in prep.groups:
             one_group(rows)
         if not (np.isfinite(energy_rpa).all() and np.isfinite(energy_car).all()):
@@ -395,16 +418,36 @@ def _screen_both(work: Workspace, chi: Stack, c, line: Stack, c_line, rule,
 # Backwards through one set of outer states
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=2)
-def _row_mixing_program(mesh):
-    def local(r, r_adjoint, s, energy, weight):
-        rows, cols = (lax.axis_index(a) * n + jnp.arange(n) for a, n in zip(("x", "y"), r.shape[1:]))
-        d = energy[:, cols][:, None, :] - energy[:, rows][:, :, None]
-        same = jnp.abs(weight[:, rows][:, :, None] - weight[:, cols][:, None, :]) <= 1.0e-6 * jnp.max(
-            jnp.abs(weight))
-        same = same | (jnp.abs(d) < 1.0e-4)
-        return jnp.where(same, s, (r - r_adjoint) / jnp.where(same, 1.0, d))
-    return _compiled(mesh, local, (FACE, FACE, FACE, REP, REP), FACE)
+def _divide_energy_diff(num, e_left, e_right, *, tol: float, strict: bool, mask=None, fallback=0.0):
+    """``num / (e_right - e_left)`` on a ``FACE`` tile, using ``fallback`` where masked or ``|d|`` is tiny."""
+    rows, cols = (lax.axis_index(ax) * n + jnp.arange(n) for ax, n in zip(("x", "y"), num.shape[1:]))
+    d = e_right[:, cols][:, None, :] - e_left[:, rows][:, :, None]
+    small = (jnp.abs(d) <= tol) if strict else (jnp.abs(d) < tol)
+    skip = small if mask is None else (small | ~mask(rows, cols))
+    return jnp.where(skip, fallback, num / jnp.where(skip, 1.0, d))
+
+
+@lru_cache(maxsize=4)
+def _energy_diff_program(mesh, mode: str):
+    """Unified energy-difference quotient on ``FACE`` (``'mixing'`` tol ``1e-4``, ``'denominator'`` tol ``1e-6``)."""
+    if mode == "mixing":
+        def local(r, r_adjoint, s, energy, weight):
+            w_tol = 1.0e-6 * jnp.max(jnp.abs(weight))
+            return _divide_energy_diff(
+                r - r_adjoint, energy, energy, tol=1.0e-4, strict=False,
+                mask=lambda rows, cols: jnp.abs(weight[:, rows][:, :, None] - weight[:, cols][:, None, :]) > w_tol,
+                fallback=s,
+            )
+        return _compiled(mesh, local, (FACE, FACE, FACE, REP, REP), FACE)
+    if mode == "denominator":
+        def local(a, e_left, e_right, outside):
+            return _divide_energy_diff(
+                a, e_left, e_right, tol=1.0e-6, strict=True,
+                mask=lambda rows, _: outside[rows][None, :, None],
+                fallback=0.0,
+            )
+        return _compiled(mesh, local, (FACE, REP, REP, REP), FACE)
+    raise ValueError(f"_energy_diff_program: unknown mode {mode!r}")
 
 
 def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer: Outer, weight,
@@ -422,7 +465,7 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
     opened, slope, local, projector = work.closure(pulls, row, orbitals, weight)
     # <m|A(e_n)|n> is linear in e_n, with the same weight its slope mixes two states, else its difference.
     r = overlaps(orbitals.rows, opened, mesh)
-    outer.mixing = outer.mixing + _row_mixing_program(mesh)(
+    outer.mixing = outer.mixing + _energy_diff_program(mesh, "mixing")(
         r, adjoint_face(r, mesh=mesh), overlaps(orbitals.rows, slope, mesh),
         everywhere(orbitals.energy, mesh), everywhere(weight, mesh))
     outer.open = outer.open + opened
@@ -433,14 +476,16 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
 def _response_slope(work: Workspace, z: Stack, pulls: Stack, back: Backward, times=()) -> Slope:
     """``dE = sum_l Tr[z_l dchi_l]`` through chi0: the outer states are the occupied ones.  Releases ``z``."""
     prep, stored, n = work.prep, work.stored, len(work.rule.tau)
-    _subtract(z, n, pulls, 0)
-    filled = (np.arange(prep.energy.shape[1]) < prep.n_occ) * np.ones(prep.energy.shape)
-    terms = [*response_terms(prep.energy, prep.n_occ, 1.0j * work.rule.tau),
-             *power_terms(prep.energy, filled, n),
-             *response_terms(prep.energy, prep.n_occ, times, n + N_POWERS)]
-    outer = Outer(stored.occupied, prep.mesh)
-    out = _outer_slope(work, terms, z, pulls, 0, outer, stored.occupied.pad(filled) / len(filled), back)
-    z.release()
+    try:
+        _subtract(z, n, pulls, 0)
+        filled = (np.arange(prep.energy.shape[1]) < prep.n_occ) * np.ones(prep.energy.shape)
+        terms = [*response_terms(prep.energy, prep.n_occ, 1.0j * work.rule.tau),
+                 *power_terms(prep.energy, filled, n),
+                 *response_terms(prep.energy, prep.n_occ, times, n + N_POWERS)]
+        outer = Outer(stored.occupied, prep.mesh)
+        out = _outer_slope(work, terms, z, pulls, 0, outer, stored.occupied.pad(filled) / len(filled), back)
+    finally:
+        z.release()
     out.pairs.append((stored.occupied, back.rotation(stored.occupied, outer.mixing)))
     out.rhs = outer.open
     return out
@@ -499,11 +544,17 @@ def rpa_correlation(work: Workspace) -> tuple:
 
     With ``head_correction = full`` it has the cell around Gamma, and with it the finite part of ``E_x`` there.
     """
+    z = pulls = None
     with timing.section("forces.rpa", announce=True, label="Forces: RPA correlation"):
-        cell = Cell(work, work.rule.nu, work.rule.weight) if head_wanted(work.prep.config) else None
-        with work.prep.fields_aside():
-            energy, z, _, pulls = _screen(work, work.chi, work.rule.c, cell=cell)
-        return _finish_rpa(work, energy, z, pulls, cell)
+        try:
+            cell = Cell(work, work.rule.nu, work.rule.weight) if head_wanted(work.prep.config) else None
+            with work.prep.fields_aside():
+                energy, z, _, pulls = _screen(work, work.chi, work.rule.c, cell=cell)
+            out = _finish_rpa(work, energy, z, pulls, cell)
+            z = pulls = None
+            return out
+        finally:
+            _release(z, pulls)
 
 
 def exchange_minus_xc(work: Workspace) -> tuple:
@@ -528,16 +579,6 @@ def exchange_minus_xc(work: Workspace) -> tuple:
 # Carriers
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=2)
-def _denominator_program(mesh):
-    def local(a, e_left, e_right, outside):
-        rows, cols = (lax.axis_index(s) * n + jnp.arange(n) for s, n in zip(("x", "y"), a.shape[1:]))
-        d = e_right[:, cols][:, None, :] - e_left[:, rows][:, :, None]
-        use = outside[rows][None, :, None] & (jnp.abs(d) > 1.0e-6)
-        return jnp.where(use, a / jnp.where(use, d, 1.0), 0.0)
-    return _compiled(mesh, local, (FACE, REP, REP, REP), FACE)
-
-
 def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
     """``chi_n`` with ``sum_n 2 Re <dn|open_n> = sum_n 2 Re <n|dH|chi_n>`` for all states but the carriers' own.
 
@@ -548,7 +589,7 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
     a = overlaps(bands.rows, outer.open, mesh)
     place = np.arange(bands.rows.shape[1])
     others = (place < bands.count) & ~((place >= own.first) & (place < own.first + own.count))
-    a = _denominator_program(mesh)(a, *(everywhere(x, mesh) for x in (bands.energy, own.energy, others)))
+    a = _energy_diff_program(mesh, "denominator")(a, *(everywhere(x, mesh) for x in (bands.energy, own.energy, others)))
     chi = combine(collectives.transpose_xy(a, mesh), bands.rows, mesh)
     above, steps = conjugate_gradients(
         lambda x: back.outside(work.field.shifted(x, own)), -1.0 * back.outside(outer.open),
@@ -569,7 +610,7 @@ def _follow_kernel(work: Workspace, kernel: Kernel, outer: Outer, own) -> None:
     mesh, orbitals, basis = work.prep.mesh, outer.orbitals, work.prep.meta.mu_basis
     opened = kernel.opened(orbitals, work.stored.spheres, basis, mesh)
     expected = kernel.on_rows(orbitals, kernel.virial, 1)
-    error = np.abs(row_products(orbitals.rows, opened, mesh) - expected).max() / np.abs(expected).max()
+    error = np.abs(row_products(orbitals.rows, opened, mesh) - expected).max() / max(float(np.abs(expected).max()), 1.0e-30)
     if not error < _SAME_ORBITALS:
         raise ValueError(
             f"GATE exciton_gradient_orbitals: got: slopes in {kernel.path} that fit the orbitals of this run to "
@@ -577,7 +618,7 @@ def _follow_kernel(work: Workspace, kernel: Kernel, outer: Outer, own) -> None:
             "BSE run on the restart file of this GW run, with the same WFN and centroids.")
     r = overlaps(orbitals.rows, opened, mesh)
     every_pair = np.tile(np.arange(1.0, r.shape[2] + 1.0), (len(own), 1))
-    outer.mixing = outer.mixing + _row_mixing_program(mesh)(
+    outer.mixing = outer.mixing + _energy_diff_program(mesh, "mixing")(
         r, adjoint_face(r, mesh=mesh), kernel.rest(orbitals, own, mesh),
         everywhere(orbitals.energy, mesh), everywhere(every_pair, mesh))
     outer.open = outer.open + opened
@@ -691,18 +732,24 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
     ``kernel`` the weights are those of excitons, and their exchange and attraction are part of ``J``.
     """
     prep = work.prep
+    z_chi = z = pulls = None
     with timing.section("forces.carriers", announce=True, label="Forces: carriers"):
         rule, waves, c, chi, near, terms, line, pairs, cell, p, depth, held = _prepare_carriers(
             work, broadening, kernel)
         try:
-            with prep.fields_aside():
-                energy_parts, z_chi, z, pulls = _screen(work, chi, c, line, rule.c, rule, pairs, cell)
-            prep.lap("screening of the carriers")
+            try:
+                with prep.fields_aside():
+                    energy_parts, z_chi, z, pulls = _screen(work, chi, c, line, rule.c, rule, pairs, cell)
+                prep.lap("screening of the carriers")
+            finally:
+                _release(near, line, pairs)
+            out = _finish_carriers(
+                work, energy_parts, z_chi, z, pulls,
+                rule=rule, waves=waves, terms=terms, p=p, depth=depth, held=held, kernel=kernel, cell=cell)
+            z_chi = z = pulls = None
+            return out
         finally:
-            _release(near, line, pairs)
-        return _finish_carriers(
-            work, energy_parts, z_chi, z, pulls,
-            rule=rule, waves=waves, terms=terms, p=p, depth=depth, held=held, kernel=kernel, cell=cell)
+            _release(z_chi, z, pulls)
 
 
 def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kernel | None = None) -> tuple:
