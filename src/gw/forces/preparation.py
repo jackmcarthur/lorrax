@@ -1,0 +1,221 @@
+"""What every force needs of one ground state, built once from the parts of the band tail.
+
+Two sets of states can stand on the outside of the band sums: the occupied ones, and the carriers, bands
+with weights ``p``.  :func:`gw.band_tail_crystal.build_crystal` makes tables for two sets anyway
+(``Levels.sets``), so their closure moments and stored-band moments are LorraX's own functions with ``p`` in
+the place of its external window.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from functools import lru_cache
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import NamedSharding, PartitionSpec as P
+
+from common import timing
+from common.gpu_utils import device_budget_bytes
+from common.units import RYD_TO_EV
+
+from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_fields as btf
+from ..band_tail_crystal import build_crystal, read_levels
+from .planewaves import FACE
+
+#: Share of the device budget one block of matrices may take while sums are mixed.
+_BLOCK = 0.2
+
+
+@lru_cache(maxsize=4)
+def _axpy_program(mesh):
+    """``total[r] + w[r] x`` for a block of matrices ``(r, q, n, n)``."""
+    return jax.jit(lambda total, w, x: total + w[:, None, None, None] * x[None],
+                   donate_argnums=(0,), out_shardings=NamedSharding(mesh, P(None, *FACE)))
+
+
+class Stack:
+    """``n`` matrices per q, distributed, on the host between the stages."""
+
+    def __init__(self, prep: "Preparation", n: int):
+        self.prep, self.n = prep, int(n)
+        self.store = bt.matrix_store(self.n * prep.n_q, prep.n_mu, prep.mesh, waits=True)
+
+    def put(self, row: int, rows, x, weight=None) -> None:
+        """``x`` ``(q, n, n)`` for the q in ``rows``; times ``weight[iq]``."""
+        x = algebra.in_field(x, self.prep.mesh, real=False)
+        if weight is not None:
+            x = x * jnp.asarray(np.asarray(weight)[rows.start:rows.stop])[:, None, None]
+        self.store.put_device(row * self.prep.n_q + rows.start, x)
+
+    def get(self, row: int, rows):
+        """The same, real where all these q equal their opposites."""
+        first = row * self.prep.n_q
+        x = self.store.get_device(first + rows.start, first + rows.stop)
+        return algebra.in_field(x, self.prep.mesh,
+                                real=bool(self.prep.real[rows.start:rows.stop].all()))
+
+    def all_q(self, row: int):
+        """Matrix ``row`` of every q, complex."""
+        return algebra.in_field(self.get(row, range(self.prep.n_q)), self.prep.mesh, real=False)
+
+    def mixed(self, weights) -> "Stack":
+        """``sum_l weights[r, l] x_l`` for every ``r``; one ``x_l`` at a time is on the devices."""
+        weights, prep = np.asarray(weights, float), self.prep
+        out = Stack(prep, len(weights))
+        for rows in prep.groups:
+            bytes_each = 16.0 * len(rows) * prep.n_mu**2 / prep.mesh.size
+            block = max(1, int(_BLOCK * prep.device_budget / bytes_each))
+            for r0 in range(0, len(weights), block):
+                w, total = weights[r0:r0 + block], None
+                used = np.flatnonzero(w.any(axis=0))
+                for l in used if len(used) else (0,):               # rows of zeros are written too
+                    x = self.get(l, rows)
+                    if total is None:
+                        total = jnp.zeros_like(x, shape=(len(w), *x.shape))
+                    total = _axpy_program(prep.mesh)(total, jnp.asarray(w[:, l]), x)
+                for i in range(len(w)):
+                    out.put(r0 + i, rows, total[i])
+        return out
+
+    def release(self) -> None:
+        self.store.release()
+
+
+class Preparation:
+    """Fields, moments and energies of one ground state; ``carriers`` ``(n_k, bands)`` weights or None."""
+
+    def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None):
+        from symmetry_maps import QirrOperator
+        self.wfns, self.wfn, self.meta, self.config, self.mesh = wfns, wfn, meta, config, mesh_xy
+        self.sym, self.device_budget = sym, float(device_budget_bytes())
+        op, self.qids = QirrOperator.of(V_q), np.asarray(sym.q_irr_full_idx, np.int64)
+        self.n_q, self.n_mu = int(op.values.shape[0]), int(meta.mu_basis.n_packed)
+        self.q_weight = np.asarray(op.star_sizes(), float) / int(sym.nk_tot)
+        self.g_s = 2.0 / max(1, int(meta.nspinor_wfnfile))
+        self.receipt = dict(seconds={})
+        self.lap = bt.Laps(self.receipt["seconds"])
+        n_ext = 0 if carriers is None else carriers.shape[1]
+        levels = read_levels(wfns, wfn, meta, n_external=n_ext)
+        if carriers is not None:
+            # Signed weights in the place of the external window; LorraX divides sets by N_k.
+            p = np.zeros(levels.occupation.shape)
+            p[:, :n_ext] = carriers * len(carriers)
+            levels = replace(levels, window=p)
+        self.levels, self.carriers = levels, levels.window
+        self.energy = levels.band_energy[:, :levels.n_stored] - levels.top_ry
+        self.n_occ = int(np.flatnonzero((levels.occupation > 1e-10).any(axis=0)).max()) + 1
+        self.gap = float(self.energy[:, self.n_occ:].min())
+        if np.abs(levels.occupation[:, :self.n_occ] - 1.0).max() > 1e-6 or not self.gap > 0.0:
+            raise ValueError(
+                f"GATE forces_insulator: got: partly filled bands or a gap of {self.gap * RYD_TO_EV:.3f} "
+                "eV; want: every band full or empty; why: the times resolve transitions from the gap up, "
+                "and a Fermi surface moves with the atoms; fix: a system with a gap.")
+        with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
+            self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt)
+            self.lap("orbital tables")
+        meta.tangential_capacity.live_stages = ()
+        with timing.section("forces.moments", announce=True, label="Forces: moments"):
+            #: Closure and stored moments ``M_kappa``: row ``4 set + kappa``.
+            self.stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
+            self.lap("stored moments")
+            self.potentials = bt.Potentials(self.crystal, op, wfn, meta, config,
+                                            zeta_source=zeta_source, mesh_xy=mesh_xy)
+            self.real = np.zeros(self.n_q, bool)
+            self._fields(V_q)
+            self.potentials.close()
+
+    @property
+    def n_sets(self) -> int:
+        return len(self.levels.sets)
+
+    @property
+    def groups(self) -> list:
+        """The q in the groups a stage takes: whole matrices on every device, or one q on faces."""
+        width = algebra.group_width(self.n_q, self.n_mu, self.mesh)
+        return [range(q0, min(q0 + width, self.n_q)) for q0 in range(0, self.n_q, width)]
+
+    def run(self, stage, operands, **static):
+        return algebra.run_stage(stage, self.mesh, operands, **static,
+                                 whole=algebra.group_width(self.n_q, self.n_mu, self.mesh) > 1)
+
+    def _fields(self, V_q) -> None:
+        """``F`` of every q as rows ``(n_q, nu, n_G)``, their frame ``h`` and closure moments."""
+        from common.q_store import slice_q_span
+        from ..v_source import VSource
+        mesh, potentials, fields = self.mesh, self.potentials, []
+        coulomb = VSource.of(V_q, mesh_xy=mesh).store
+        self.frame = Stack(self, 1)
+        self.closure = Stack(self, 4 * self.n_sets)
+        for rows in self.groups:
+            v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
+            fixed = [potentials.fixed(iq) and bool(r)
+                     for iq, r in zip(rows, algebra.real_matrices(v, mesh, bt._REAL_TOL))]
+            frame = self.run(algebra.frame_stage, [algebra.in_field(v, mesh, real=all(fixed))])
+            if not algebra.all_finite([frame["h_sub"], frame["h_inv"]], mesh):
+                raise ValueError(
+                    "GATE forces_coulomb: got: a Coulomb matrix between interpolation vectors that is not "
+                    "positive; want: V_q = zeta^+ v zeta; why: the fields are normalized with it; fix: "
+                    "rebuild zeta and V.")
+            for i, iq in enumerate(rows):
+                f, waves, paired, _ = potentials.make(iq, slice_q_span(frame["h_inv"], i, 1, mesh),
+                                                      real=fixed[i])
+                moments = potentials.closure(f, waves, paired)
+                for row in range(4 * self.n_sets):
+                    self.closure.put(row, range(iq, iq + 1), moments[row:row + 1])
+                self.real[iq] = paired
+                fields.append(f if jnp.iscomplexobj(f) else
+                              btf.from_real_rows_program(mesh)(f, waves.partner))
+            self.frame.put(0, rows, frame["h_sub"])
+        self.fields = fields[0] if len(fields) == 1 else jnp.concatenate(fields)
+        self.lap("fields and closure moments", self.fields)
+
+    def stored_moment(self, row: int, rows):
+        x = self.stored.get_device(row * self.n_q + rows.start, row * self.n_q + rows.stop)
+        return algebra.in_field(x, self.mesh, real=bool(self.real[rows.start:rows.stop].all()))
+
+    # -----------------------------------------------------------------------
+    # Sums over stored bands
+    # -----------------------------------------------------------------------
+
+    def band_sums(self, terms, n: int) -> Stack:
+        """``(1/N_k) sum_ia Re, Im [f_i g_a] rho_ia rho_ia^+`` of :class:`gw.forces.bands.Term`, by channel.
+
+        LorraX's kernel of the stored moments takes four real weights on either side at once: four decaying
+        terms, or cosine and sine of two complex ones.
+        """
+        from .._bank_moments import stored_band_products
+        from ..response_bank import _bank_execution
+        execute = _bank_execution(self.meta, self.mesh, dict(seconds={}, memory=[], compiled=[]),
+                                  self.config)
+        out, waiting, batch = Stack(self, n), {}, []
+        last = {c: i for i, t in enumerate(terms) for c in (t.cos, t.sin) if c is not None}
+
+        def add(batch, i_last):
+            size = 1 if batch[0].sin is None else 2
+            left, right = (np.zeros((4, *batch[0].g.shape)) for _ in range(2))
+            for j, t in enumerate(batch):
+                for side, w in ((left, t.f), (right, t.g)):
+                    side[size * j] = w.real
+                    if size == 2:
+                        side[2 * j + 1] = w.imag
+            got = stored_band_products(self.wfns, self.meta, left, right, waves=size == 2,
+                                       mesh_xy=self.mesh, q_ids=tuple(int(q) for q in self.qids),
+                                       execute=execute)
+            for j, t in enumerate(batch):
+                for c, k in ((t.cos, size * j), (t.sin, size * j + 1)):
+                    if c is not None:
+                        waiting[c] = got[k] if c not in waiting else waiting[c] + got[k]
+            for c in [c for c in waiting if last[c] <= i_last]:
+                out.put(c, range(self.n_q), waiting.pop(c))
+        for i, t in enumerate(terms):
+            if batch and (t.sin is None) != (batch[0].sin is None):
+                add(batch, i - 1)
+                batch = []
+            batch.append(t)
+            if len(batch) == (4 if t.sin is None else 2):
+                add(batch, i)
+                batch = []
+        if batch:
+            add(batch, len(terms) - 1)
+        return out
