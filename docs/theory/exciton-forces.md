@@ -152,9 +152,8 @@ The [limits of the backward pass](rpa-forces.md#limits), and:
 | no crystal symmetry in the WFN, and weights that are even in k | `GATE gw_density_symmetry` |
 | a time rule for the deepest carrier | `GATE carrier_times` |
 
-* A band counts as a carrier as soon as its weight is not exactly zero. One such band deeper than
-  $0.75\,E_{\rm gap}$ brings the broadening $\eta$ to every pair, also to carriers at the band edges.
-* Deep carriers in a crystal without inversion: exact with one or two k points per direction only. On other grids
-  [one half of the oscillating terms](rpa-forces.md#stored) is not the mirror image of the other.
+* The smallest weights are left out, as many as together make 0.2 % of the electrons, or of the holes. The others
+  grow to keep the sum (`gw.forces.without_small`). One of them deeper than $0.75\,E_{\rm gap}$ brings the
+  broadening $\eta$ to every pair, also to carriers at the band edges.
 * Carriers should lie in the lower half of the way to the first omitted band. The run warns otherwise.
-* The bands in $\Sigma$ are those in $W$: keep `number_bands_sigma` equal to `number_bands_chi`.
+* The stored bands are the lowest `number_bands_chi`, in $\Sigma_c$ as in $W$. `number_bands_sigma` does not enter the forces.

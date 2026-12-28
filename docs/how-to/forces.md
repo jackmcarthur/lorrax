@@ -15,7 +15,7 @@ and for excited electrons and holes ([theory, accuracy, limits](../theory/rpa-fo
 [gw]
 calculation          = "g0w0"
 frequency_dependence = "tangential"
-number_bands         = 60      # an example; leave number_bands_sigma unset
+number_bands         = 60      # an example; number_bands_sigma does not enter the forces
 w_band_tail          = true
 write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the band tail reads
 ```
@@ -57,9 +57,9 @@ with h5py.File("eigenvectors.h5") as f, h5py.File("weights.h5", "w") as out:
     out["kpts"] = f["exciton_header/kpoints/kpts"][()]
 ```
 
-Every band whose weight is not zero counts as a carrier, and an `eigenvectors.h5` gives a weight to all bands of the BSE
-window. One of them deeper than 0.75 of the gap makes the run take W next to the real axis and broaden every pair
-([why](../theory/exciton-forces.md#rule)). Keep the window small, or set weights that do not matter to zero.
+An `eigenvectors.h5` gives a weight to every band of the BSE window. The run leaves out the smallest ones, together 0.2 %
+of the electrons or of the holes. One of the others deeper than 0.75 of the gap makes it take W next to the real axis and
+broaden every pair ([why](../theory/exciton-forces.md#rule)).
 
 ## Output {#output}
 
@@ -68,7 +68,7 @@ Text files beside the deck, one line per atom in the order of the WFN, forces in
 | file | columns after atom number and Z |
 |---|---|
 | `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$ |
-| `gw_density_forces.dat` | x, y, z of the force of the carriers |
+| `gw_density_forces.dat` | x, y, z of the force of the carriers. The header lists the sums of their weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$ and $\Sigma_c$ and the total, in eV, without the terms of $q+G=0$ |
 
 Neither file contains the DFT forces. Quantum ESPRESSO prints those in Ry/bohr, 1 Ry/bohr = 25.711 eV/Å.
 

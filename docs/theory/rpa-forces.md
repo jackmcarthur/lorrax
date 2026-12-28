@@ -218,10 +218,10 @@ $$
 
 with $D(r,\mu)=\sum_nf\,\psi_n(r)\psi_n^*(r_\mu)$, $G(r,\mu)=\sum_ag\,\psi_a(r)\psi_a^*(r_\mu)$, and $A_q$ the fields
 times $Z$. The products run on the FFT grid for a few $\mu$ at a time, and an FFT over k does the convolution. An
-oscillating term, with a complex time, takes two such products, for itself and for its complex conjugate. For weights
-that are even in k the code takes the first one twice. Time reversal makes that exact where every q equals its
-opposite, that is with one or two k points per direction, and in crystals with inversion. The RPA force has no
-oscillating terms.
+oscillating term, with a complex time, takes two such products, for itself and for its complex conjugate. Time
+reversal turns the second at (k, q) into the first at (−k, −q). If every q equals its opposite, that is with one or two
+k points per direction, and the weights are even in k, both have the same sum, and the code takes one of them twice.
+The RPA force has no oscillating terms.
 
 ## 6 Omitted bands {#closure}
 
@@ -339,10 +339,10 @@ nothing is stored for pairs (k, q). 16 atoms of GaAs with $N_\mu=14400$, 904 sto
 2 minutes on 16 A100 with 40 GB for the RPA force, and 6 more for two holes 3 eV deep and an electron.
 
 **Memory.** Only the sums per time and power wait between the stages, forwards and backwards: for $N_\tau$ times
-$2(N_\tau+4)$ matrices $N_\mu^2$ per q, and some 15 for the moments. Carriers add two per channel of the internal line and,
-if they are deep, of the response next to the real axis. All are split over the ranks, in host memory, or on disk
-where they exceed LorraX's budget for the host. They are real, half the size, if every q equals its opposite. The
-matrices of the frequencies are mixed from them and added back a few at a time.
+$2(N_\tau+4)+13$ matrices $N_\mu^2$ per q, the 13 for the factor of the Coulomb matrix and for the moments. Carriers add
+two per channel of the internal line and, if they are deep, of the response next to the real axis. All are split over
+the ranks, in host memory, or on disk where they exceed LorraX's budget for the host. They are real, half the size, if
+every q equals its opposite. The matrices of the frequencies are mixed from them and added back a few at a time.
 
 ## 10 Accuracy {#accuracy}
 
