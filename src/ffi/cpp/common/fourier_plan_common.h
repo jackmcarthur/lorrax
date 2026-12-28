@@ -29,6 +29,11 @@ static inline bool fits_int(std::initializer_list<int64_t> v) {
     return true;
 }
 
+static inline bool fits_int_mul(int64_t a, int64_t b) {
+    if (a < 0 || a > kIntMax || b < 0 || b > kIntMax) return false;
+    return b == 0 || a <= kIntMax / b;
+}
+
 static inline int64_t prod(const int64_t* e, int d) {
     int64_t r = 1;
     for (int a = 0; a < d; ++a) r *= e[a];
@@ -742,71 +747,186 @@ static inline bool build_schedule(const PlanAttrs& a, int64_t batch, int64_t pai
         }
 
         if (!used_staged) {
-            // Monolithic FFT group: embed -> contiguous FFT runs -> restrict.
-            std::vector<int32_t> maps[3];
-            int64_t ext[3] = {1, 1, 1};
-            bool embed = false;
+            // Monolithic FFT group: process embed -> kFft -> restrict per contiguous FFT run [f0..f1].
+            // Non-trailing runs with left > 1 && right > 1 (where strided execution would emit
+            // min(left, right) > 1 serial cuFFT/hipFFT launches) transpose [f0..f1] to trailing
+            // unit-stride slots via kRemap (fusing embed into pre_st and restrict into post_st,
+            // matching RemapT2D) so the FFT runs as a single in-place unit-stride launch (loops == 1).
+            bool need_e[3] = {false, false, false};
+            bool need_r[3] = {false, false, false};
             for (int i = 0; i < d; ++i) {
-                ext[i] = cur[i];
-                if (!a.gemm[i] && a.sup_in[i]) {
-                    embed = true;
-                    ext[i] = a.n[i];
-                    maps[i] = make_embed_map(i);
-                }
-            }
-            if (embed) {
-                push_remap(ext, maps, fft_scale_pending ? fft_scale : 1.0);
-                fft_scale_pending = false;
+                need_e[i] = (!a.gemm[i] && a.sup_in[i]);
+                need_r[i] = (!a.gemm[i] && a.sup_out[i]);
             }
             for (int f0 = 0; f0 < d;) {
                 if (a.gemm[f0]) { ++f0; continue; }
                 int f1 = f0;
                 while (f1 + 1 < d && !a.gemm[f1 + 1]) ++f1;
-                SchedStep st;
-                st.kind = SchedStep::kFft;
-                FftRunGeom& g = st.fft;
-                g.f0 = f0; g.f1 = f1; g.rank = f1 - f0 + 1;
-                g.box = 1;
-                for (int i = f0; i <= f1; ++i) { g.nn[i - f0] = int(a.n[i]); g.box *= a.n[i]; }
-                g.left = batch * prod(cur, f0);
-                g.right = 1;
-                for (int i = f1 + 1; i < d; ++i) g.right *= cur[i];
-                if (!fits_int({g.box, g.left, g.right, g.box * g.right})) {
-                    std::ostringstream os;
-                    os << "GATE fourier-plan-int32: the FFT run over axes [" << f0 << "," << f1
-                       << "] has box " << g.box << ", " << g.left << " lines before and " << g.right
-                       << " after (box*after " << g.box * g.right << "); want each <= 2^31-1 ("
-                       << fft_lib_name << "'s plan sizes are int); fix: split the batch";
-                    *bad_err = os.str();
-                    return false;
-                }
-                if (g.right == 1) {
-                    g.stride = 1; g.dist = int(g.box); g.howmany = int(g.left);
-                    g.loops = 1; g.loop_stride = 0;
-                } else if (g.left <= g.right) {
-                    g.stride = int(g.right); g.dist = 1; g.howmany = int(g.right);
-                    g.loops = g.left; g.loop_stride = g.box * g.right;
+                const int rank = f1 - f0 + 1;
+                int64_t box = 1;
+                for (int i = f0; i <= f1; ++i) box *= a.n[i];
+                const int64_t left = batch * prod(cur, f0);
+                int64_t right = 1;
+                for (int i = f1 + 1; i < d; ++i) right *= cur[i];
+
+                const bool transpose_run =
+                    (box > 1 && left > 1 && right > 1 &&
+                     fits_int({box, left, right}) && fits_int_mul(left, right));
+                if (transpose_run) {
+                    int perm[3] = {0, 1, 2};
+                    int pos = 0;
+                    for (int i = 0; i < f0; ++i) perm[pos++] = i;
+                    for (int i = f1 + 1; i < d; ++i) perm[pos++] = i;
+                    for (int i = f0; i <= f1; ++i) perm[pos++] = i;
+
+                    int64_t in_st[3] = {1, 1, 1};
+                    int64_t in_vol = 1;
+                    for (int ax = d - 1; ax >= 0; --ax) {
+                        in_st[ax] = in_vol;
+                        in_vol *= cur[ax];
+                    }
+
+                    SchedStep pre_st;
+                    pre_st.kind = SchedStep::kRemap;
+                    pre_st.in_vol = in_vol;
+                    if (fft_scale_pending) {
+                        pre_st.sr = fft_scale;
+                        fft_scale_pending = false;
+                    }
+                    int64_t perm_ext[3] = {1, 1, 1};
+                    for (int p = 0; p < d; ++p) {
+                        const int lax = perm[p];
+                        pre_st.in_ext[p] = cur[p];
+                        pre_st.in_stride[p] = in_st[lax];
+                        pre_st.k_ax[p] = lax;
+                        if (lax >= f0 && lax <= f1 && need_e[lax]) {
+                            perm_ext[p] = a.n[lax];
+                            pre_st.maps[p] = make_embed_map(lax);
+                            need_e[lax] = false;
+                        } else {
+                            perm_ext[p] = cur[lax];
+                        }
+                        pre_st.out_ext[p] = perm_ext[p];
+                    }
+                    for (int i = f0; i <= f1; ++i) cur[i] = a.n[i];
+                    s.max_elems = std::max(s.max_elems, batch * prod(perm_ext, d));
+                    s.steps.push_back(std::move(pre_st));
+
+                    SchedStep fft_st;
+                    fft_st.kind = SchedStep::kFft;
+                    FftRunGeom& g = fft_st.fft;
+                    g.f0 = d - rank;
+                    g.f1 = d - 1;
+                    g.rank = rank;
+                    for (int i = f0; i <= f1; ++i) g.nn[i - f0] = int(a.n[i]);
+                    g.box = box;
+                    g.left = left * right;
+                    g.right = 1;
+                    g.stride = 1;
+                    g.dist = int(box);
+                    g.howmany = int(left * right);
+                    g.loops = 1;
+                    g.loop_stride = 0;
+                    for (int p = 0; p < d; ++p) fft_st.in_ext[p] = fft_st.out_ext[p] = perm_ext[p];
+                    s.steps.push_back(std::move(fft_st));
+
+                    int64_t p_st[3] = {1, 1, 1};
+                    int64_t p_vol = 1;
+                    for (int p = d - 1; p >= 0; --p) {
+                        p_st[p] = p_vol;
+                        p_vol *= perm_ext[p];
+                    }
+                    int inv_p[3] = {0, 1, 2};
+                    for (int p = 0; p < d; ++p) inv_p[perm[p]] = p;
+
+                    SchedStep post_st;
+                    post_st.kind = SchedStep::kRemap;
+                    post_st.in_vol = p_vol;
+                    for (int lax = 0; lax < d; ++lax) {
+                        const int sp = inv_p[lax];
+                        post_st.in_ext[lax] = perm_ext[lax];
+                        post_st.in_stride[lax] = p_st[sp];
+                        post_st.k_ax[lax] = lax;
+                        if (lax >= f0 && lax <= f1 && need_r[lax]) {
+                            post_st.out_ext[lax] = a.kout[lax];
+                            post_st.maps[lax] = make_restrict_map(lax);
+                            need_r[lax] = false;
+                            cur[lax] = a.kout[lax];
+                        } else {
+                            post_st.out_ext[lax] = perm_ext[sp];
+                        }
+                    }
+                    s.max_elems = std::max(s.max_elems, batch * prod(cur, d));
+                    s.steps.push_back(std::move(post_st));
                 } else {
-                    g.stride = int(g.right); g.dist = int(g.box * g.right); g.howmany = int(g.left);
-                    g.loops = g.right; g.loop_stride = 1;
+                    std::vector<int32_t> maps[3];
+                    int64_t ext[3] = {1, 1, 1};
+                    bool embed = false;
+                    for (int i = 0; i < d; ++i) {
+                        ext[i] = cur[i];
+                        if (i >= f0 && i <= f1 && need_e[i]) {
+                            embed = true;
+                            ext[i] = a.n[i];
+                            maps[i] = make_embed_map(i);
+                            need_e[i] = false;
+                        }
+                    }
+                    if (embed) {
+                        push_remap(ext, maps, fft_scale_pending ? fft_scale : 1.0);
+                        fft_scale_pending = false;
+                    }
+                    SchedStep st;
+                    st.kind = SchedStep::kFft;
+                    FftRunGeom& g = st.fft;
+                    g.f0 = f0; g.f1 = f1; g.rank = rank;
+                    g.box = box;
+                    for (int i = f0; i <= f1; ++i) g.nn[i - f0] = int(a.n[i]);
+                    g.left = left;
+                    g.right = right;
+                    if (!fits_int({g.box, g.left, g.right}) || !fits_int_mul(g.box, g.right)) {
+                        std::ostringstream os;
+                        os << "GATE fourier-plan-int32: the FFT run over axes [" << f0 << "," << f1
+                           << "] has box " << g.box << ", " << g.left << " lines before and " << g.right
+                           << " after (box*after " << g.box * g.right << "); want each <= 2^31-1 ("
+                           << fft_lib_name << "'s plan sizes are int); fix: split the batch";
+                        *bad_err = os.str();
+                        return false;
+                    }
+                    if (g.right == 1) {
+                        g.stride = 1; g.dist = int(g.box); g.howmany = int(g.left);
+                        g.loops = 1; g.loop_stride = 0;
+                    } else if (g.left <= g.right) {
+                        g.stride = int(g.right); g.dist = 1; g.howmany = int(g.right);
+                        g.loops = g.left; g.loop_stride = g.box * g.right;
+                    } else {
+                        g.stride = int(g.right); g.dist = int(g.box * g.right); g.howmany = int(g.left);
+                        g.loops = g.right; g.loop_stride = 1;
+                    }
+                    for (int b = 0; b < d; ++b) st.in_ext[b] = st.out_ext[b] = cur[b];
+                    s.steps.push_back(std::move(st));
+
+                    std::vector<int32_t> tmaps[3];
+                    int64_t text[3] = {1, 1, 1};
+                    bool take = false;
+                    for (int i = 0; i < d; ++i) {
+                        text[i] = cur[i];
+                        if (i >= f0 && i <= f1 && need_r[i]) {
+                            take = true;
+                            text[i] = a.kout[i];
+                            tmaps[i] = make_restrict_map(i);
+                            need_r[i] = false;
+                        }
+                    }
+                    if (take) {
+                        push_remap(text, tmaps, fft_scale_pending ? fft_scale : 1.0);
+                        fft_scale_pending = false;
+                    }
                 }
-                for (int b = 0; b < d; ++b) st.in_ext[b] = st.out_ext[b] = cur[b];
-                s.steps.push_back(std::move(st));
                 f0 = f1 + 1;
             }
-            std::vector<int32_t> tmaps[3];
-            int64_t text[3] = {1, 1, 1};
-            bool take = false;
-            for (int i = 0; i < d; ++i) {
-                text[i] = cur[i];
-                if (!a.gemm[i] && a.sup_out[i]) {
-                    take = true;
-                    text[i] = a.kout[i];
-                    tmaps[i] = make_restrict_map(i);
-                }
-            }
-            if (take || fft_scale_pending) {
-                push_remap(text, tmaps, fft_scale_pending ? fft_scale : 1.0);
+            if (fft_scale_pending) {
+                std::vector<int32_t> empty_maps[3];
+                push_remap(cur, empty_maps, fft_scale);
                 fft_scale_pending = false;
             }
         }

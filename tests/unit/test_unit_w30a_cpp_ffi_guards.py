@@ -302,8 +302,10 @@ def test_phdf5_dma_and_collective_deadlock_guards():
 def test_cufft_hipfft_kdft_race_and_validation_guards():
     common_h = _read("common/fourier_plan_common.h")
     assert "validate_plan_attrs(" in common_h
+    assert "fits_int_mul(" in common_h
     sched_body = _function_body(common_h, "build_schedule(")
     assert "validate_plan_attrs(" in sched_body
+    assert "fits_int_mul(" in sched_body
 
     # Cross-stream race fix: lock p->exec_mu and stream_wait_event BEFORE execute() in both CUDA & ROCm.
     cuda_fp = _read("cufft/fourier_plan_cuda_ffi.cc")
@@ -472,6 +474,277 @@ int main() {
         err.clear();
         ok = validate_plan_attrs(a, 4, &err);
         assert(ok && err.empty());
+    }
+
+    // --- fourier_plan_common::fits_int_mul & build_schedule transpose path ---
+    {
+        assert(fits_int_mul(0, 0));
+        assert(fits_int_mul(0, kIntMax));
+        assert(fits_int_mul(kIntMax, 0));
+        assert(fits_int_mul(kIntMax, 1));
+        assert(fits_int_mul(1, kIntMax));
+        assert(!fits_int_mul(kIntMax, 2));
+        assert(fits_int_mul(46340, 46340));
+        assert(!fits_int_mul(46341, 46341));
+        assert(!fits_int_mul(-1, 0));
+        assert(!fits_int_mul(0, kIntMax + 1));
+
+        auto seq_idx = [](const std::vector<int64_t>& ks) {
+            std::vector<int64_t> out;
+            for (int64_t k : ks) {
+                for (int64_t j = 0; j < k; ++j) out.push_back(j);
+            }
+            return out;
+        };
+        auto step_matches_t2d = [](const SchedStep& st, int d, int64_t batch) {
+            RemapShape sh{};
+            sh.d = d;
+            sh.batch = batch;
+            sh.in_vol = st.in_vol;
+            for (int p = 0; p < d; ++p) {
+                sh.out_ext[p] = st.out_ext[p];
+                sh.in_stride[p] = st.in_stride[p];
+                sh.k_ax[p] = st.k_ax[p];
+                sh.map[p] = st.maps[p].empty() ? nullptr : st.maps[p].data();
+            }
+            RemapT2D t2d{};
+            return match_remap_t2d(sh, &t2d);
+        };
+        auto run_sched = [&](const std::vector<int64_t>& n,
+                             const std::vector<int64_t>& kin,
+                             const std::vector<int64_t>& kout,
+                             const std::vector<int64_t>& sup_in,
+                             const std::vector<int64_t>& sup_out,
+                             const std::vector<int64_t>& gemm,
+                             const std::vector<int64_t>& order,
+                             const std::vector<double>& scale,
+                             int64_t batch,
+                             PlanSchedule* sched,
+                             std::string* err_out) {
+            std::vector<int64_t> in_idx = seq_idx(kin);
+            std::vector<int64_t> out_idx = seq_idx(kout);
+            PlanAttrs a{
+                {n.data(), n.size()}, {kin.data(), kin.size()}, {kout.data(), kout.size()},
+                {in_idx.data(), in_idx.size()}, {out_idx.data(), out_idx.size()},
+                {sup_in.data(), sup_in.size()}, {sup_out.data(), sup_out.size()},
+                {gemm.data(), gemm.size()}, {order.data(), order.size()},
+                {scale.data(), scale.size()}
+            };
+            return build_schedule(a, batch, /*pair_optin_smem=*/0, "cuFFT", sched, err_out);
+        };
+
+        // 1) Si32 (96, 48, 48) gemm=[0,1,1], batch=238, compact_to_rbox (order=[-1,2,1], sup_in=[1,1,1])
+        {
+            PlanSchedule s;
+            std::string err;
+            const int64_t B = 238, k0 = 49, k1 = 25, k2 = 25;
+            bool ok = run_sched({96, 48, 48}, {k0, k1, k2}, {96, 48, 48},
+                                {1, 1, 1}, {0, 0, 0}, {0, 1, 1}, {-1, 2, 1},
+                                {1.0 / 96.0, 1.0 / 48.0, 1.0 / 48.0}, B, &s, &err);
+            assert(ok && err.empty());
+            assert(s.steps.size() == 5);
+            // Step 0: pre_st (embed axis 0 + cyclic left-shift [1,2,0])
+            const SchedStep& pre = s.steps[0];
+            assert(pre.kind == SchedStep::kRemap);
+            assert(pre.out_ext[0] == k1 && pre.out_ext[1] == k2 && pre.out_ext[2] == 96);
+            assert(pre.k_ax[0] == 1 && pre.k_ax[1] == 2 && pre.k_ax[2] == 0);
+            assert(pre.maps[0].empty() && pre.maps[1].empty() && pre.maps[2].size() == 96);
+            assert(pre.dst_slot == 0 && step_matches_t2d(pre, 3, B));
+            // Step 1: single-launch in-place trailing 1-D FFT
+            const SchedStep& fft = s.steps[1];
+            assert(fft.kind == SchedStep::kFft && fft.in_place && fft.dst_slot == 0);
+            assert(fft.fft.f0 == 2 && fft.fft.f1 == 2 && fft.fft.rank == 1 && fft.fft.nn[0] == 96);
+            assert(fft.fft.stride == 1 && fft.fft.dist == 96 && fft.fft.loops == 1 && fft.fft.loop_stride == 0);
+            assert(fft.fft.howmany == int(B * k1 * k2));
+            // Step 2: post_st (cyclic right-shift back to [0,1,2])
+            const SchedStep& post = s.steps[2];
+            assert(post.kind == SchedStep::kRemap);
+            assert(post.out_ext[0] == 96 && post.out_ext[1] == k1 && post.out_ext[2] == k2);
+            assert(post.k_ax[0] == 0 && post.k_ax[1] == 1 && post.k_ax[2] == 2);
+            assert(post.maps[0].empty() && post.maps[1].empty() && post.maps[2].empty());
+            assert(post.dst_slot == 1 && step_matches_t2d(post, 3, B));
+            // Steps 3-4: GEMMs (axis 2 then axis 1) + zero buf_elems increase
+            assert(s.steps[3].kind == SchedStep::kGemm && s.steps[3].axis == 2 && s.steps[3].dst_slot == 0);
+            assert(s.steps[4].kind == SchedStep::kGemm && s.steps[4].axis == 1 && s.steps[4].dst_slot == -1);
+            assert(s.buf_elems[0] == B * 96 * k1 * 48);
+            assert(s.buf_elems[1] == B * 96 * k1 * k2);
+        }
+
+        // 2) Si32 (96, 48, 48) gemm=[0,1,1], batch=238, rbox_to_compact (order=[2,1,-1], sup_out=[1,1,1])
+        {
+            PlanSchedule s;
+            std::string err;
+            const int64_t B = 238, k0 = 49, k1 = 25, k2 = 25;
+            bool ok = run_sched({96, 48, 48}, {96, 48, 48}, {k0, k1, k2},
+                                {0, 0, 0}, {1, 1, 1}, {0, 1, 1}, {2, 1, -1},
+                                {1.0, 1.0, 1.0}, B, &s, &err);
+            assert(ok && err.empty());
+            assert(s.steps.size() == 5);
+            assert(s.steps[0].kind == SchedStep::kGemm && s.steps[0].axis == 2 && s.steps[0].dst_slot == 0);
+            assert(s.steps[1].kind == SchedStep::kGemm && s.steps[1].axis == 1 && s.steps[1].dst_slot == 1);
+            const SchedStep& pre = s.steps[2];
+            assert(pre.kind == SchedStep::kRemap && pre.dst_slot == 0);
+            assert(pre.out_ext[0] == k1 && pre.out_ext[1] == k2 && pre.out_ext[2] == 96);
+            assert(pre.k_ax[0] == 1 && pre.k_ax[1] == 2 && pre.k_ax[2] == 0);
+            assert(step_matches_t2d(pre, 3, B));
+            const SchedStep& fft = s.steps[3];
+            assert(fft.kind == SchedStep::kFft && fft.in_place && fft.dst_slot == 0);
+            assert(fft.fft.stride == 1 && fft.fft.dist == 96 && fft.fft.loops == 1);
+            assert(fft.fft.howmany == int(B * k1 * k2));
+            const SchedStep& post = s.steps[4];
+            assert(post.kind == SchedStep::kRemap && post.dst_slot == -1);
+            assert(post.out_ext[0] == k0 && post.out_ext[1] == k1 && post.out_ext[2] == k2);
+            assert(post.k_ax[0] == 0 && post.k_ax[1] == 1 && post.k_ax[2] == 2);
+            assert(post.maps[0].size() == size_t(k0) && post.maps[1].empty() && post.maps[2].empty());
+            assert(step_matches_t2d(post, 3, B));
+            // Zero buf_elems increase over strided schedule
+            assert(s.buf_elems[0] == B * 96 * 48 * k2);
+            assert(s.buf_elems[1] == B * 96 * k1 * k2);
+        }
+
+        // 3) d=3 [1,0,1] with in+out supports and left > right > 1
+        {
+            PlanSchedule s;
+            std::string err;
+            const int64_t B = 8;
+            bool ok = run_sched({32, 72, 25}, {17, 37, 13}, {32, 31, 25},
+                                {1, 1, 1}, {0, 1, 0}, {1, 0, 1}, {-1, 2, 0},
+                                {1.0, 1.0, 1.0}, B, &s, &err);
+            assert(ok && err.empty());
+            assert(s.steps.size() == 5);
+            assert(s.steps[0].kind == SchedStep::kRemap && step_matches_t2d(s.steps[0], 3, B));
+            assert(s.steps[0].k_ax[0] == 0 && s.steps[0].k_ax[1] == 2 && s.steps[0].k_ax[2] == 1);
+            assert(s.steps[0].out_ext[0] == 17 && s.steps[0].out_ext[1] == 13 && s.steps[0].out_ext[2] == 72);
+            assert(s.steps[0].maps[2].size() == 72);
+            assert(s.steps[1].kind == SchedStep::kFft && s.steps[1].in_place);
+            assert(s.steps[1].fft.loops == 1 && s.steps[1].fft.stride == 1 && s.steps[1].fft.howmany == int(B * 17 * 13));
+            assert(s.steps[2].kind == SchedStep::kRemap && step_matches_t2d(s.steps[2], 3, B));
+            assert(s.steps[2].k_ax[0] == 0 && s.steps[2].k_ax[1] == 1 && s.steps[2].k_ax[2] == 2);
+            assert(s.steps[2].out_ext[0] == 17 && s.steps[2].out_ext[1] == 31 && s.steps[2].out_ext[2] == 13);
+            assert(s.steps[2].maps[1].size() == 31);
+        }
+
+        // 4) d=3 [0,0,1] unpruned rank=2 FFT run
+        {
+            PlanSchedule s;
+            std::string err;
+            const int64_t B = 8;
+            bool ok = run_sched({24, 20, 32}, {24, 20, 17}, {24, 20, 32},
+                                {0, 0, 1}, {0, 0, 0}, {0, 0, 1}, {-1, 2},
+                                {1.0, 1.0, 1.0}, B, &s, &err);
+            assert(ok && err.empty());
+            assert(s.steps.size() == 4);
+            assert(s.steps[0].kind == SchedStep::kRemap && step_matches_t2d(s.steps[0], 3, B));
+            assert(s.steps[0].k_ax[0] == 2 && s.steps[0].k_ax[1] == 0 && s.steps[0].k_ax[2] == 1);
+            assert(s.steps[0].out_ext[0] == 17 && s.steps[0].out_ext[1] == 24 && s.steps[0].out_ext[2] == 20);
+            assert(s.steps[1].kind == SchedStep::kFft && s.steps[1].in_place);
+            assert(s.steps[1].fft.rank == 2 && s.steps[1].fft.f0 == 1 && s.steps[1].fft.f1 == 2);
+            assert(s.steps[1].fft.nn[0] == 24 && s.steps[1].fft.nn[1] == 20);
+            assert(s.steps[1].fft.loops == 1 && s.steps[1].fft.stride == 1 && s.steps[1].fft.dist == 480);
+            assert(s.steps[1].fft.howmany == int(B * 17));
+            assert(s.steps[2].kind == SchedStep::kRemap && step_matches_t2d(s.steps[2], 3, B));
+            assert(s.steps[2].k_ax[0] == 0 && s.steps[2].k_ax[1] == 1 && s.steps[2].k_ax[2] == 2);
+            assert(s.steps[3].kind == SchedStep::kGemm && s.steps[3].axis == 2 && s.steps[3].dst_slot == -1);
+        }
+
+        // 5) d=3 [0,1,0] 2-run (a) unpruned and (b) with full-extent supports on both runs
+        {
+            PlanSchedule s;
+            std::string err;
+            const int64_t B = 8;
+            bool ok = run_sched({24, 20, 18}, {24, 20, 18}, {24, 20, 18},
+                                {0, 0, 0}, {0, 0, 0}, {0, 1, 0}, {-1, 1},
+                                {1.0, 1.0, 1.0}, B, &s, &err);
+            assert(ok && err.empty());
+            assert(s.steps.size() == 5);
+            assert(s.steps[0].kind == SchedStep::kRemap && step_matches_t2d(s.steps[0], 3, B));
+            assert(s.steps[1].kind == SchedStep::kFft && s.steps[1].in_place && s.steps[1].fft.loops == 1 && s.steps[1].fft.nn[0] == 24);
+            assert(s.steps[2].kind == SchedStep::kRemap && step_matches_t2d(s.steps[2], 3, B));
+            assert(s.steps[3].kind == SchedStep::kFft && s.steps[3].in_place && s.steps[3].fft.loops == 1 && s.steps[3].fft.nn[0] == 18);
+            assert(s.steps[4].kind == SchedStep::kGemm && s.steps[4].axis == 1 && s.steps[4].dst_slot == -1);
+
+            // (b) Full-length supports on both FFT runs (has_in_prune=false -> monolithic !used_staged)
+            PlanSchedule s2;
+            err.clear();
+            ok = run_sched({24, 20, 18}, {24, 20, 18}, {24, 20, 18},
+                           {1, 0, 1}, {1, 0, 1}, {0, 1, 0}, {-1, 1},
+                           {1.0, 1.0, 1.0}, B, &s2, &err);
+            assert(ok && err.empty());
+            assert(s2.steps.size() == 7);
+            assert(s2.steps[0].kind == SchedStep::kRemap && s2.steps[0].maps[2].size() == 24 && step_matches_t2d(s2.steps[0], 3, B));
+            assert(s2.steps[1].kind == SchedStep::kFft && s2.steps[1].in_place && s2.steps[1].fft.loops == 1);
+            assert(s2.steps[2].kind == SchedStep::kRemap && s2.steps[2].maps[0].size() == 24 && step_matches_t2d(s2.steps[2], 3, B));
+            assert(s2.steps[3].kind == SchedStep::kRemap && s2.steps[3].maps[2].size() == 18);
+            assert(s2.steps[4].kind == SchedStep::kFft && s2.steps[4].in_place && s2.steps[4].fft.loops == 1);
+            assert(s2.steps[5].kind == SchedStep::kRemap && s2.steps[5].maps[2].size() == 18);
+            assert(s2.steps[6].kind == SchedStep::kGemm && s2.steps[6].axis == 1 && s2.steps[6].dst_slot == -1);
+        }
+
+        // 6) d=2 [0,1] with left > right > 1
+        {
+            PlanSchedule s;
+            std::string err;
+            const int64_t B = 64;
+            bool ok = run_sched({72, 48}, {37, 25}, {72, 48},
+                                {1, 1}, {0, 0}, {0, 1}, {-1, 1},
+                                {1.0, 1.0}, B, &s, &err);
+            assert(ok && err.empty());
+            assert(s.steps.size() == 4);
+            assert(s.steps[0].kind == SchedStep::kRemap && step_matches_t2d(s.steps[0], 2, B));
+            assert(s.steps[0].k_ax[0] == 1 && s.steps[0].k_ax[1] == 0);
+            assert(s.steps[0].out_ext[0] == 25 && s.steps[0].out_ext[1] == 72 && s.steps[0].maps[1].size() == 72);
+            assert(s.steps[1].kind == SchedStep::kFft && s.steps[1].in_place);
+            assert(s.steps[1].fft.loops == 1 && s.steps[1].fft.stride == 1 && s.steps[1].fft.howmany == int(B * 25));
+            assert(s.steps[2].kind == SchedStep::kRemap && step_matches_t2d(s.steps[2], 2, B));
+            assert(s.steps[2].k_ax[0] == 0 && s.steps[2].k_ax[1] == 1);
+            assert(s.steps[3].kind == SchedStep::kGemm && s.steps[3].axis == 1 && s.steps[3].dst_slot == -1);
+        }
+
+        // 7) Edge / negative controls: batch=1, box=1, left*right > kIntMax, GATE fourier-plan-int32
+        {
+            // batch=1 stays non-transposed (loops == 1, no post_st)
+            PlanSchedule s;
+            std::string err;
+            bool ok = run_sched({96, 48, 48}, {49, 25, 25}, {96, 48, 48},
+                                {1, 1, 1}, {0, 0, 0}, {0, 1, 1}, {-1, 2, 1},
+                                {1.0, 1.0, 1.0}, /*batch=*/1, &s, &err);
+            assert(ok && err.empty());
+            assert(s.steps.size() == 4);
+            assert(s.steps[0].kind == SchedStep::kRemap && s.steps[0].k_ax[0] == 0 && s.steps[0].k_ax[1] == 1 && s.steps[0].k_ax[2] == 2);
+            assert(s.steps[1].kind == SchedStep::kFft && s.steps[1].fft.f0 == 0 && s.steps[1].fft.loops == 1 && s.steps[1].fft.stride == 25 * 25);
+
+            // box=1 stays non-transposed
+            err.clear();
+            ok = run_sched({1, 32, 32}, {1, 32, 32}, {1, 32, 32},
+                           {0, 0, 0}, {0, 0, 0}, {0, 1, 1}, {-1, 2, 1},
+                           {1.0, 1.0, 1.0}, /*batch=*/16, &s, &err);
+            assert(ok && err.empty());
+            assert(s.steps.size() == 3 && s.steps[0].kind == SchedStep::kFft && s.steps[0].fft.box == 1);
+
+            // left*right > kIntMax avoids int32 overflow by falling back to strided path
+            err.clear();
+            ok = run_sched({96, 48, 48}, {96, 48, 48}, {96, 48, 48},
+                           {0, 0, 0}, {0, 0, 0}, {0, 1, 1}, {-1, 2, 1},
+                           {1.0, 1.0, 1.0}, /*batch=*/1000000LL, &s, &err);
+            assert(ok && err.empty());
+            assert(s.steps.size() == 3 && s.steps[0].kind == SchedStep::kFft);
+            assert(s.steps[0].fft.f0 == 0 && s.steps[0].fft.stride == 48 * 48);
+            assert(s.steps[0].fft.howmany == 1000000 && s.steps[0].fft.loops == 48 * 48);
+
+            // GATE fourier-plan-int32 fires when left > kIntMax
+            err.clear();
+            ok = run_sched({96, 48, 48}, {96, 48, 48}, {96, 48, 48},
+                           {0, 0, 0}, {0, 0, 0}, {0, 1, 1}, {-1, 2, 1},
+                           {1.0, 1.0, 1.0}, kIntMax + 1, &s, &err);
+            assert(!ok && err.find("GATE fourier-plan-int32") != std::string::npos);
+
+            // GATE fourier-plan-int32 fires when box*right > kIntMax on non-transposed run (batch=1)
+            err.clear();
+            ok = run_sched({65536, 40000, 1}, {1, 1, 1}, {65536, 40000, 1},
+                           {0, 0, 0}, {0, 0, 0}, {0, 1, 1}, {2, 1, -1},
+                           {1.0, 1.0, 1.0}, /*batch=*/1, &s, &err);
+            assert(!ok && err.find("GATE fourier-plan-int32") != std::string::npos);
+        }
     }
 
     // --- fftw/fft_flat_k_ffi.cc INT_MAX guard ---

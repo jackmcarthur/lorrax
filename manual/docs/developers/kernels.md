@@ -177,7 +177,7 @@ Computes pruned separable $y = R_{\rm out} F_{\rm sign,norm} E_{\rm in} x$ on on
 - **AMD MI250X/MI300A/MI300X:** GEMM on **12–80** (3-D) and **16–128** (2-D), with restriction GEMMs disabled and device-leg FFT enabled. Lowers to `lorrax_fourier_plan_rocm` (rocBLAS + hipFFT).
 - **CPU / unknown devices:** FFT on every axis via XLA `tensordot`/`jnp.fft`.
 
-Agrees with `np.fft` to relative $10^{-12}$; sizes above $2^{31}-1$ raise `ValueError`.
+On CUDA and ROCm, non-trailing contiguous FFT runs with `left > 1` and `right > 1` transpose to trailing unit-stride slots via coalesced `RemapT2D` passes (fusing per-run embed/restrict, or `remap_phase_sep`/`remap_phase` when Bloch phases are fused) so cuFFT/hipFFT executes as a single in-place launch (`loops == 1`) with zero extra scratch. Agrees with `np.fft` to relative $10^{-12}$; sizes above $2^{31}-1$ raise `ValueError`.
 
 ## Extending and gotchas {: #extending }
 

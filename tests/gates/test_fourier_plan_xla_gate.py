@@ -23,9 +23,8 @@ the 2x2 P=4 mesh).  Under pytest the device gate skips; the CPU checks of the co
 import sys
 
 # runtime before numpy (runtime.blas_env; GATE blas_spin).
-import runtime  # noqa: F401,E402
+import runtime  # noqa: E402
 import numpy as np  # noqa: E402
-import pytest  # noqa: E402
 
 TOL = 1e-12
 
@@ -48,6 +47,7 @@ def cases():
     """(name, plan kwargs, input shape (local block), device_kind)."""
     s25 = {a: _sphere_idx(25, 13) for a in (-3, -2, -1)}
     s32 = {a: _sphere_idx(32, 17) for a in (-2, -1)}
+    s_si = {-3: _sphere_idx(96, 49), -2: _sphere_idx(48, 25), -1: _sphere_idx(48, 25)}
     out = []
     for kind in ("GATE all-gemm", "NVIDIA A100"):
         out.append((f"Fe 25^3 sphere->box K=13 sign+ [{kind}]",
@@ -56,6 +56,22 @@ def cases():
         out.append((f"Fe 25^3 box->sphere K=13 sign- [{kind}]",
                     dict(extents=(25, 25, 25), axes=(-3, -2, -1), sign=-1, norm="backward",
                          out_support=s25), (6, 25, 25, 25), kind))
+    out.append(("Si32 (96,48,48) compact->rbox gemm=[0,1,1] [NVIDIA A100]",
+                dict(extents=(96, 48, 48), axes=(-3, -2, -1), sign=+1, norm="backward",
+                     in_support=s_si), (16, 49, 25, 25), "NVIDIA A100"))
+    out.append(("Si32 (96,48,48) rbox->compact gemm=[0,1,1] [NVIDIA A100]",
+                dict(extents=(96, 48, 48), axes=(-3, -2, -1), sign=-1, norm="forward",
+                     out_support=s_si), (16, 96, 48, 48), "NVIDIA A100"))
+    out.append(("Si32 (96,48,48) compact->rbox + pre/post Bloch phase [NVIDIA A100]",
+                dict(extents=(96, 48, 48), axes=(-3, -2, -1), sign=+1, norm="backward",
+                     in_support=s_si,
+                     phase=dict(pre=True, post=True, nk=4, pre_sign=+1, post_sign=-1)),
+                (16, 49, 25, 25), "NVIDIA A100"))
+    out.append(("Si32 (96,48,48) rbox->compact + pre/post Bloch phase [NVIDIA A100]",
+                dict(extents=(96, 48, 48), axes=(-3, -2, -1), sign=-1, norm="forward",
+                     out_support=s_si,
+                     phase=dict(pre=True, post=True, nk=4, pre_sign=-1, post_sign=+1)),
+                (16, 96, 48, 48), "NVIDIA A100"))
     out.append(("mixed: axis0 full FFT, axes1-2 supported GEMM, ortho [NVIDIA A100]",
                 dict(extents=(24, 25, 25), axes=(-3, -2, -1), sign=-1, norm="ortho",
                      in_support={-2: _sphere_idx(25, 13), -1: _sphere_idx(25, 13)}),
@@ -64,6 +80,18 @@ def cases():
                 dict(extents=(32, 25, 20), axes=(-3, -2, -1), sign=+1, norm="forward",
                      in_support={-3: _sphere_idx(32, 17)}, out_support={-2: _sphere_idx(25, 11)}),
                 (2, 17, 25, 20), "NVIDIA A100"))
+    out.append(("d=3 [1,0,1] middle FFT with in+out supports [NVIDIA A100]",
+                dict(extents=(32, 72, 25), axes=(-3, -2, -1), sign=-1, norm="ortho",
+                     in_support={-3: _sphere_idx(32, 17), -2: _sphere_idx(72, 37), -1: _sphere_idx(25, 13)},
+                     out_support={-2: _sphere_idx(72, 31)}),
+                (8, 17, 37, 13), "NVIDIA A100"))
+    out.append(("d=3 [0,0,1] unpruned 2-D FFT [NVIDIA A100]",
+                dict(extents=(24, 20, 32), axes=(-3, -2, -1), sign=+1, norm="backward",
+                     in_support={-1: _sphere_idx(32, 17)}),
+                (8, 24, 20, 17), "NVIDIA A100"))
+    out.append(("d=3 [0,1,0] unpruned 2-run [GATE mid-gemm]",
+                dict(extents=(24, 20, 18), axes=(-3, -2, -1), sign=-1, norm="ortho"),
+                (8, 24, 20, 18), "GATE mid-gemm"))
     out.append(("GEMM between two FFT axes (two FFT runs, both loops) [GATE mid-gemm]",
                 dict(extents=(24, 20, 18), axes=(-3, -2, -1), sign=-1, norm="backward",
                      in_support={-3: _sphere_idx(24, 15)}, out_support={-1: _sphere_idx(18, 9)}),
@@ -75,6 +103,10 @@ def cases():
                 dict(extents=(25, 25, 25), axes=(-3, -2, -1), sign=-1, norm="forward",
                      in_support=s25, out_support={-1: _sphere_idx(25, 9)}),
                 (3, 13, 13, 13), "GATE fft-only"))
+    out.append(("d=2 [0,1] non-trailing 1-D FFT [NVIDIA A100]",
+                dict(extents=(72, 48), axes=(-2, -1), sign=+1, norm="backward",
+                     in_support={-2: _sphere_idx(72, 37), -1: _sphere_idx(48, 25)}),
+                (16, 37, 25), "NVIDIA A100"))
     out.append(("2-D in-support + out_perm, sign- [GATE all-gemm]",
                 dict(extents=(32, 32), axes=(-2, -1), sign=-1, norm="backward",
                      in_support=s32, out_perm=(0, 2, 1)), (5, 17, 17), "GATE all-gemm"))
@@ -90,12 +122,48 @@ def cases():
     return out
 
 
-def np_reference(x, kw):
+def _np_apply_phase(y, kw, kvecs, phase_sign: int, *, is_output: bool):
+    """Separable Bloch phase in numpy, matching ``LocalFourierPlan._apply_separable_phase``."""
+    nd = y.ndim
+    axes_raw = kw["axes"]
+    extents = kw["extents"]
+    d = len(axes_raw)
+    phys = sorted(a % nd for a in axes_raw)
+    trailing = list(range(nd - d, nd))
+    moved = phys != trailing
+    z = np.moveaxis(y, phys, trailing) if moved else y
+    lead_shape = z.shape[:-d]
+    trail_shape = z.shape[-d:]
+    batch = int(np.prod(lead_shape)) if lead_shape else 1
+    nk = int(kvecs.shape[0])
+    if nk == 0 or batch == 0:
+        return y
+    by_pos = {a % nd: (i, a, extents[i]) for i, a in enumerate(axes_raw)}
+    sup = kw.get("out_support" if is_output else "in_support", {})
+    z_flat = z.reshape((nk, batch // nk) + trail_shape)
+    scale = int(phase_sign) * 2j * np.pi
+    for i, p in enumerate(phys):
+        col, ax, n = by_pos[p]
+        coord = np.asarray(sup[ax], dtype=np.int64) % n if ax in sup else np.arange(n, dtype=np.int64)
+        frac = coord.astype(np.float64) / float(n)
+        kv = np.asarray(kvecs[:, col : col + 1], dtype=np.float64)
+        ph = np.exp(scale * kv * frac[None, :])
+        bshape = [nk, 1] + [1] * d
+        bshape[2 + i] = int(trail_shape[i])
+        z_flat = z_flat * ph.reshape(bshape)
+    z = z_flat.reshape(lead_shape + trail_shape)
+    return np.moveaxis(z, trailing, phys) if moved else z
+
+
+def np_reference(x, kw, *, pre_kvecs=None, post_kvecs=None,
+                 pre_phase_sign: int = 1, post_phase_sign: int = 1):
     """``R_out · F · E_in · x`` in numpy (the module docstring's contract)."""
     nd = x.ndim
     axes = [a % nd for a in kw["axes"]]
-    # Embed axis by axis.
     y = x
+    if pre_kvecs is not None:
+        y = _np_apply_phase(y, kw, pre_kvecs, pre_phase_sign, is_output=False)
+    # Embed axis by axis.
     for ax, n in zip(kw["axes"], kw["extents"]):
         p = ax % nd
         if ax in kw.get("in_support", {}):
@@ -110,6 +178,8 @@ def np_reference(x, kw):
     for ax, n in zip(kw["axes"], kw["extents"]):
         if ax in kw.get("out_support", {}):
             y = np.take(y, np.asarray(kw["out_support"][ax]) % n, axis=ax % nd)
+    if post_kvecs is not None:
+        y = _np_apply_phase(y, kw, post_kvecs, post_phase_sign, is_output=True)
     if kw.get("out_perm") is not None:
         y = np.transpose(y, kw["out_perm"])
     return y
@@ -128,7 +198,6 @@ def _relative_max(got, expected):
 
 def gate_cases(mesh):
     import jax
-    import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
     import common.fourier_plan as fp
     from lxkit import device_put_process_local
@@ -139,25 +208,58 @@ def gate_cases(mesh):
     fp.GEMM_CROSSOVER.update(_ROWS)
     try:
         for i, (name, kw, shape, kind) in enumerate(cases()):
-            kw = dict(kw)
-            plan = fp.LocalFourierPlan(kw.pop("extents"), kw.pop("axes"), mesh=mesh, device_kind=kind,
-                                       **{k: v for k, v in kw.items()})
-            kw_full = dict(cases()[i][1])
+            kw_full = dict(kw)
+            phase_cfg = kw_full.pop("phase", None)
+            kw_plan = dict(kw_full)
+            plan = fp.LocalFourierPlan(kw_plan.pop("extents"), kw_plan.pop("axes"), mesh=mesh,
+                                       device_kind=kind, **kw_plan)
             # One global input, identical on every process; each device owns a block of axis 0.
             rng = np.random.default_rng(1000 + i)
             gshape = (shape[0] * mesh.devices.size,) + tuple(shape[1:])
             xg = rng.standard_normal(gshape) + 1j * rng.standard_normal(gshape)
             x = device_put_process_local(xg, NamedSharding(mesh, spec))
+            pre_k_np = post_k_np = None
+            pre_k_dev = post_k_dev = None
+            pre_sign = post_sign = 1
+            if phase_cfg is not None:
+                nk = int(phase_cfg["nk"])
+                d = len(kw_full["axes"])
+                pre_sign = int(phase_cfg.get("pre_sign", 1))
+                post_sign = int(phase_cfg.get("post_sign", 1))
+                if phase_cfg.get("pre"):
+                    pre_k_np = rng.uniform(-0.5, 0.5, (nk, d))
+                    pre_k_dev = device_put_process_local(pre_k_np, NamedSharding(mesh, P()))
+                if phase_cfg.get("post"):
+                    post_k_np = rng.uniform(-0.5, 0.5, (nk, d))
+                    post_k_dev = device_put_process_local(post_k_np, NamedSharding(mesh, P()))
             res = {}
             for leg in ("ffi", "xla"):
                 fp._default_leg = (lambda leg=leg: leg)
-                f = jax.jit(jax.shard_map(plan, mesh=mesh, in_specs=spec, out_specs=spec))
-                res[leg] = f(x)
+                if pre_k_dev is None and post_k_dev is None:
+                    f = jax.jit(jax.shard_map(plan, mesh=mesh, in_specs=spec, out_specs=spec))
+                    res[leg] = f(x)
+                elif pre_k_dev is not None and post_k_dev is not None:
+                    def _run_both(x_loc, a_k, b_k, _p=plan, _ps=pre_sign, _qs=post_sign):
+                        return _p(x_loc, pre_kvecs=a_k, post_kvecs=b_k,
+                                  pre_phase_sign=_ps, post_phase_sign=_qs)
+                    f = jax.jit(jax.shard_map(_run_both, mesh=mesh, in_specs=(spec, P(), P()), out_specs=spec))
+                    res[leg] = f(x, pre_k_dev, post_k_dev)
+                elif pre_k_dev is not None:
+                    def _run_pre(x_loc, a_k, _p=plan, _ps=pre_sign):
+                        return _p(x_loc, pre_kvecs=a_k, pre_phase_sign=_ps)
+                    f = jax.jit(jax.shard_map(_run_pre, mesh=mesh, in_specs=(spec, P()), out_specs=spec))
+                    res[leg] = f(x, pre_k_dev)
+                else:
+                    def _run_post(x_loc, b_k, _p=plan, _qs=post_sign):
+                        return _p(x_loc, post_kvecs=b_k, post_phase_sign=_qs)
+                    f = jax.jit(jax.shard_map(_run_post, mesh=mesh, in_specs=(spec, P()), out_specs=spec))
+                    res[leg] = f(x, post_k_dev)
             fp._default_leg = saved_leg
             shards = lambda t: sorted(t.addressable_shards, key=lambda s: s.index[0].start or 0)
             worst, worst_np = 0.0, 0.0
             for a, b in zip(shards(res["ffi"]), shards(res["xla"])):
-                ref = np_reference(xg[b.index[0]], kw_full)
+                ref = np_reference(xg[b.index[0]], kw_full, pre_kvecs=pre_k_np, post_kvecs=post_k_np,
+                                   pre_phase_sign=pre_sign, post_phase_sign=post_sign)
                 a, b = np.asarray(a.data), np.asarray(b.data)
                 worst = max(worst, _relative_max(a, b))
                 worst_np = max(worst_np, _relative_max(b, ref))
@@ -170,7 +272,6 @@ def gate_cases(mesh):
 
 
 def main() -> int:
-    import runtime
     stack = runtime.initialize_communicator_stack()
     import jax
     jax.config.update("jax_enable_x64", True)

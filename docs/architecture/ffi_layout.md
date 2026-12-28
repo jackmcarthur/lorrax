@@ -154,10 +154,16 @@ iff $N \in \texttt{sup}$ (or `sup12` for 1–2-D) and $n_{\rm in} n_{\rm out} \l
 
 | `device_kind` prefix (`GEMM_CROSSOVER`) | `sup` (3-D) | $\kappa$ | `sup12` (1–2-D) | `restrict_gemm` | `native_fft` |
 |---|---|---:|---|---|---|
-| `"NVIDIA A100"` | `16..128` | `0.54` | `32..128` | `True` | `False` (FFT-only stays XLA) |
-| `"AMD Instinct MI250X"` | `12..80` | `0.54` | `16..128` | `False` | `True` (`fourier_plan_rocm`) |
+| `"NVIDIA A100"` (+ H100/H200/GH200/B200) | `16..64` | `0.54` | `32..64` | `True` | `False` (FFT-only stays XLA) |
+| `"AMD Instinct MI250X"` (+ MI300A/MI300X) | `12..80` | `0.54` | `16..128` | `False` | `True` (`fourier_plan_rocm`) |
 | Unknown / CPU | `∅` | — | `∅` | — | `False` (XLA leg) |
 
+- **Shared schedule (`common/fourier_plan_common.h`):** for non-trailing
+  contiguous FFT runs with `left > 1 && right > 1` (and `left * right <= 2^31 - 1`),
+  `build_schedule` transposes `[f0..f1]` to trailing unit-stride slots via
+  coalesced `RemapT2D` passes on both CUDA and ROCm (fusing per-run embed/restrict,
+  or `remap_phase_sep`/`remap_phase` when Bloch phases are fused) so cuFFT/hipFFT
+  runs as a single in-place unit-stride launch (`loops == 1`) with zero extra scratch.
 - **CUDA (`lorrax_fourier_plan_mathdx`):** cuBLAS ZGEMMs, cuFFT, nvcc remap,
   optional fused NVRTC cuBLASDx trailing-axis pair (prewarmed via
   `rtc::PrewarmPool`; `PAIR_MATHDX_WHEELS = ("25.6.0",)` — unvalidated wheels
