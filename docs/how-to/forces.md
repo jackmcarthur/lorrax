@@ -100,7 +100,7 @@ broaden every pair ([why](../theory/exciton-forces.md#rule)).
 About 100 atoms with 28,000 interpolation points fit on four nodes with 16 A100. The number of GPUs must be a square.
 Take the nodes with 80 GB per GPU and `memory_per_device_gb = 70` for the force pass: then the matrices stay on the GPUs between the
 stages. A sheet of 108 atoms took 6 minutes for the ground state and 8 for the lowest exciton level, 13 for both in one run
-([steps](../theory/rpa-forces.md#cost)).  Start with 16 atoms, or with `forces_only` on the final cell: it stops before W.
+([steps](../theory/rpa-forces.md#cost)). One node holds the force pass as well, but takes several times as long. Start with 16 atoms, or with `forces_only` on the final cell: it stops before W.
 
 For excitons the GW run before is the larger one, because the BSE needs its self-energies: 18 minutes for that sheet on the same GPUs, with
 `memory_per_device_gb = 30` and at most 27 GB per GPU, so cards with 40 GB are enough. The BSE and its slopes are small beside it: 27 s there, and
