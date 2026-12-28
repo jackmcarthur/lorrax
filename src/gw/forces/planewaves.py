@@ -9,6 +9,11 @@ Its rows ``n`` are split over the whole mesh.  A matrix between two such sets is
 * :class:`Convolution` products on the FFT grid summed over k, without communication.
 
 No rank holds more rows than its own, apart from the chunk of plane waves a product works on.
+
+**Real functions.**  Where every k and q equals its opposite, as in a large cell at Gamma, the fields and all sums over
+orbitals are real functions of r.  Their rows are LorraX's real ones (:func:`gw.band_tail_fields.real_rows`): half
+the memory, a quarter of the work in a product, and two of them share a transform.  :func:`split` turns complex rows
+into real ones of their real and imaginary parts in turn, :func:`join` puts them back together.
 """
 from __future__ import annotations
 
@@ -25,7 +30,7 @@ from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import everywhere, here
 from ..band_tail_fields import (
-    _apply_face_to_wave_rows, _compiled, _mirrored, _padded, _wave_chunks)
+    _apply_face_to_wave_rows, _compiled, _mirrored, _padded, _pair_real, _unpair, _wave_chunks)
 
 ROWS = P(None, ("x", "y"), None)
 FACE = P(None, "x", "y")
@@ -47,7 +52,7 @@ def _combine_program(mesh, conj: bool):
 
     def local(matrix, rows):
         n_k, n, n_g = rows.shape
-        width, starts = _wave_chunks(n_g, 16.0 * (p * n + matrix.shape[1]))
+        width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * (p * n + matrix.shape[1]))
 
         def one(args):                                              # the work space of one k at a time
             a, x = args
@@ -59,6 +64,60 @@ def _combine_program(mesh, conj: bool):
 def combine(matrix, rows, mesh, *, conj: bool = False):
     """``out[k, m] = sum_n A[k, m, n] rows[k, n]``, ``A`` = ``matrix`` or its conjugate."""
     return _combine_program(mesh, conj)(matrix, rows)
+
+
+@lru_cache(maxsize=8)
+def _interleave_program(mesh, count: int):
+    return _compiled(mesh, lambda *a: jnp.stack(a, axis=2).reshape(len(a[0]), -1, a[0].shape[2]), (FACE,) * count, FACE)
+
+
+@lru_cache(maxsize=8)
+def _separate_program(mesh, count: int):
+    def local(rows):
+        rows = rows.reshape(len(rows), -1, count, rows.shape[2])
+        return tuple(rows[:, :, i] for i in range(count))
+    return _compiled(mesh, local, (ROWS,), (ROWS,) * count)
+
+
+def combine_all(matrices, rows, mesh, *, conj: bool = False) -> list:
+    """:func:`combine` of several matrices with the same rows, which are sent around once."""
+    n = len(matrices)
+    if n == 1:
+        return [combine(matrices[0], rows, mesh, conj=conj)]
+    return list(_separate_program(mesh, n)(combine(_interleave_program(mesh, n)(*matrices), rows, mesh, conj=conj)))
+
+
+@lru_cache(maxsize=2)
+def _split_program(mesh):
+    return _compiled(mesh, lambda x, partner: jax.vmap(_unpair)(x, partner), (ROWS, REP), ROWS)
+
+
+@lru_cache(maxsize=2)
+def _join_program(mesh):
+    return _compiled(mesh, lambda x, partner: jax.vmap(_pair_real)(x, partner), (ROWS, REP), ROWS)
+
+
+def split(rows, partner, mesh):
+    """Real rows ``(k, 2 n, n_G)``: real and imaginary part of every function in turn; ``partner`` of the spheres."""
+    return _split_program(mesh)(rows, partner)
+
+
+def join(rows, partner, mesh):
+    """The complex functions of :func:`split`."""
+    return _join_program(mesh)(rows, partner)
+
+
+@lru_cache(maxsize=4)
+def _parts_program(mesh, axis: int):
+    def local(a):
+        both = jnp.stack([a.real, a.imag], axis=axis + 1)
+        return both.reshape(*a.shape[:axis], -1, *a.shape[axis + 1:])
+    return _compiled(mesh, local, (FACE,), FACE)
+
+
+def parts(matrix, axis: int, mesh):
+    """A complex face as a real one, real and imaginary part of every row (1) or column (2) in turn."""
+    return _parts_program(mesh, axis)(matrix)
 
 
 @lru_cache(maxsize=4)
@@ -118,6 +177,18 @@ def part(matrix, axis: int, start: int, count: int, mesh):
     return _part_program(mesh, axis, count)(matrix, everywhere(np.int32(start), mesh))
 
 
+@lru_cache(maxsize=8)
+def _piece_program(mesh, count: int):
+    return _compiled(mesh, lambda x, start: lax.dynamic_slice_in_dim(x, start, count, axis=1), (ROWS, REP), ROWS)
+
+
+def piece(rows, start: int, count: int, mesh):
+    """Rows ``start .. start + count - 1`` of every rank."""
+    if count * int(mesh.size) == rows.shape[1]:
+        return rows
+    return _piece_program(mesh, count)(rows, everywhere(np.int32(start), mesh))
+
+
 # ---------------------------------------------------------------------------
 # Orbitals
 # ---------------------------------------------------------------------------
@@ -132,6 +203,7 @@ class Spheres:
     place: np.ndarray                   # (n_k,) flat position on the k grid
     g: np.ndarray                       # (n_k, n_G, 3); pads zero
     live: np.ndarray                    # (n_k, n_G)
+    partner: np.ndarray | None = None   # (n_k, n_G) place of -G - 2k, if every k is its own opposite
 
 
 @dataclass(frozen=True)
@@ -143,6 +215,7 @@ class Orbitals:
     energy: np.ndarray                  # (n_k, n) Ry from the top of the valence bands
     first: int
     count: int
+    split: jax.Array | None = None      # (n_k, 2 n, n_G) real rows, if every k is its own opposite
 
     @property
     def live(self) -> np.ndarray:
@@ -167,12 +240,25 @@ def grid_place(k_crys, kgrid) -> np.ndarray:
     return np.ravel_multi_index(tuple((m % n).T), tuple(kgrid))
 
 
+def partners(k_crys, g, live, grid) -> np.ndarray | None:
+    """The place of ``-G - 2k`` in every sphere, pads their own; None unless every k is its own opposite."""
+    from common.gvec_fft_box import gvec_inversion_partner
+    twice = np.rint(2.0 * np.asarray(k_crys)).astype(np.int64)
+    if np.abs(2.0 * np.asarray(k_crys) - twice).max() > 1.0e-9:
+        return None
+    out = np.tile(np.arange(g.shape[1], dtype=np.int32), (len(g), 1))
+    for place, g_k, on, shift in zip(out, g, live, twice):
+        on = np.flatnonzero(on)
+        place[on] = on[gvec_inversion_partner(g_k[on], grid, require_complete=True, shift=shift)]
+    return out
+
+
 def read_spheres(wfn, meta) -> Spheres:
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     k, g = np.asarray(wfn.kvecs(k="full_bz"), float), np.asarray(wfn.gvecs(k="full_bz"))
     live = np.arange(g.shape[1])[None] < np.asarray(wfn.ngk_valid(k="full_bz"))[:, None]
-    return Spheres(tuple(int(n) for n in meta.fft_grid), kgrid, k, grid_place(k, kgrid),
-                   np.where(live[..., None], g, 0), live)
+    grid, g = tuple(int(n) for n in meta.fft_grid), np.where(live[..., None], g, 0)
+    return Spheres(grid, kgrid, k, grid_place(k, kgrid), g, live, partners(k, g, live, grid))
 
 
 @lru_cache(maxsize=2)
@@ -222,7 +308,8 @@ def load_orbitals(wfn, spheres: Spheres, energy, bands: tuple, meta, mesh) -> Or
                                    NamedSharding(mesh, ROWS),
                                    [(mesh.local_devices[0], jnp.asarray(own))])
     last = first + np.minimum(np.arange(size * ranks), count - 1)
-    return Orbitals(rows, at_points(rows, spheres, meta, mesh), np.asarray(energy, float)[:, last], first, count)
+    return Orbitals(rows, at_points(rows, spheres, meta, mesh), np.asarray(energy, float)[:, last], first, count,
+                    None if spheres.partner is None else split(rows, everywhere(spheres.partner, mesh), mesh))
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +317,8 @@ def load_orbitals(wfn, spheres: Spheres, energy, bands: tuple, meta, mesh) -> Or
 # ---------------------------------------------------------------------------
 
 @lru_cache(maxsize=4)
-def _convolution_program(mesh, orbital_plan, field_plan, kgrid):
+def _convolution_program(mesh, orbital_plan, field_plan, kgrid, table: tuple, real: bool):
+    """``real``: all rows are real ones, and points in pairs are real and imaginary part of one function."""
     from common.fft_helpers import make_local_kfft_klead
     from runtime.tiles import static_cap_bytes, tile_units
     grid, n_k = orbital_plan.fft_grid, int(np.prod(kgrid))
@@ -239,13 +327,15 @@ def _convolution_program(mesh, orbital_plan, field_plan, kgrid):
     to_momenta = make_local_kfft_klead(mesh, kgrid, kind="fftn", norm="forward")
 
     def local(fields, inner, outer, waves, spheres):
-        n = inner.shape[1]
-        # Four functions on the grid of every k, and the work space of their transforms.
-        few = tile_units(16.0 * 7 * n_k * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.1))
+        n, many = inner[0].shape[1], 2 if real else 1
+        # The functions on the grid of every k, one result, and the work space of the transforms.
+        each = 16.0 * (2 * (len(fields) + len(inner) + len(outer)) + 1) * n_k * n_r
+        few = many * tile_units(each, -(-n // many), balanced=True, cap_bytes=static_cap_bytes(0.1))
 
         def on_lattice(c, tables, plan):
             """Bloch functions ``(k, point, G)`` on the grid points of all cells of the supercell."""
-            index, phase, place = tables
+            index, phase, place, partner = tables
+            c = jax.vmap(_pair_real)(c, partner) if real else c
             u = plan.compact_to_rbox(plan.scatter_to_compact(c, index, compact_index=True),
                                      norm="forward").reshape(*c.shape[:2], n_r) * phase[:, None]
             whole = u if len(place) == n_k == 1 else jnp.zeros(
@@ -253,30 +343,40 @@ def _convolution_program(mesh, orbital_plan, field_plan, kgrid):
             return to_cells(whole)
 
         def back(psi):
-            index, phase, place = spheres
+            index, phase, place, partner = spheres
             u = to_momenta(psi)[place] * jnp.conj(phase)[:, None]
             box = orbital_plan.rbox_to_compact(u.reshape(*u.shape[:2], *grid), norm="forward")
-            return orbital_plan.gather_from_compact(box, index, compact_index=True)
+            c = orbital_plan.gather_from_compact(box, index, compact_index=True)
+            return jax.vmap(_unpair)(c, partner) if real else c
+
+        def times(psi, a, conj):
+            if real:
+                return lax.complex(psi.real * a.real, psi.imag * a.imag)
+            return psi * (jnp.conj(a) if conj else a)
 
         def cut(x):
             x = jnp.pad(x, ((0, 0), (0, -n % few), (0, 0)))
             return jnp.moveaxis(x.reshape(x.shape[0], -1, few, x.shape[2]), 1, 0)
 
         def one(args):
-            a = on_lattice(args[0], waves, field_plan)
-            return (back(on_lattice(args[1], spheres, orbital_plan) * a),
-                    back(on_lattice(args[2], spheres, orbital_plan) * jnp.conj(a)))
-        out = lax.map(one, tuple(map(cut, (fields, inner, outer))))
-        return tuple(jnp.moveaxis(x, 0, 1).reshape(x.shape[1], -1, x.shape[3])[:, :n] for x in out)
+            a = [on_lattice(x, waves, field_plan) for x in args[0]]
+            v, g = ([on_lattice(x, spheres, orbital_plan) for x in xs] for xs in args[1:])
+            return ([back(sum(w * times(v[i], a[c], False) for c, i, to, w in table if to == j))
+                     for j in range(len(g))],
+                    [back(sum(w * times(g[j], a[c], True) for c, to, j, w in table if to == i))
+                     for i in range(len(v))])
+        out = lax.map(one, jax.tree.map(cut, (fields, inner, outer)))
+        return jax.tree.map(lambda x: jnp.moveaxis(x, 0, 1).reshape(x.shape[1], -1, x.shape[3])[:, :n], out)
     return _compiled(mesh, local, (ROWS, ROWS, ROWS, REP, REP), (ROWS, ROWS))
 
 
 class Convolution:
-    """``T_k(r) = sum_q V_(k-q)(r) A_q(r)`` and ``Y_k(r) = sum_q G_(k+q)(r) A_q(r)^*``.
+    """``T_k(r) = sum_q V_(k-q)(r) A_q(r)`` and ``Y_k(r) = sum_q G_(k+q)(r) A_q(r)^*``, summed over terms.
 
     ``A`` ``(n_q, mu, n_G)`` are potentials, one per interpolation point and q; ``V`` and ``G``
     ``(n_k, mu, n_G)`` orbital sums with that point as second argument.  ``T`` and ``Y`` come back on
-    the spheres of the orbitals.  The q may be a part of the grid.
+    the spheres of the orbitals.  The q may be a part of the grid.  Real rows in give real rows back.
+    A term ``(c, i, j, w)`` adds ``w V_i A_c`` to ``T_j`` and ``w G_j A_c^*`` to ``Y_i``.
     """
 
     def __init__(self, spheres: Spheres, q_crys, q_g, q_live, mesh):
@@ -292,12 +392,15 @@ class Convolution:
             plan = SphereBoxPlan.from_gvecs_3d(g, grid, mask=live)
             flat = np.ravel_multi_index(tuple(np.moveaxis(g % np.asarray(grid), -1, 0)), grid)
             index = plan.compact_box_index_np(np.where(live, flat, len(r) + np.arange(g.shape[1])))
+            partner = partners(k, g, live, grid) if spheres.partner is not None else np.zeros(1, np.int32)
             return plan, tuple(map(put, (index, np.exp(2j * np.pi * (np.asarray(k, float) @ r.T)),
-                                         grid_place(k, spheres.kgrid).astype(np.int32))))
+                                         grid_place(k, spheres.kgrid).astype(np.int32), partner)))
+        self.grid = grid
         orbital_plan, self.spheres = tables(spheres.k_crys, spheres.g, spheres.live)
         field_plan, self.waves = tables(q_crys, q_g, q_live)
-        self.program = _convolution_program(mesh, orbital_plan, field_plan, spheres.kgrid)
+        self.program = partial(_convolution_program, mesh, orbital_plan, field_plan, spheres.kgrid)
 
-    def __call__(self, fields, inner, outer) -> tuple:
-        """``(T, Y)`` from ``A, V, G``."""
-        return self.program(fields, inner, outer, self.waves, self.spheres)
+    def __call__(self, fields, inner, outer, table) -> tuple:
+        """The lists ``(T, Y)`` from those of ``A, V, G``."""
+        real = not jnp.iscomplexobj(fields[0])
+        return self.program(table, real)(fields, inner, outer, self.waves, self.spheres)

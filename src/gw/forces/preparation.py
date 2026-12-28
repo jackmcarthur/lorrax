@@ -123,8 +123,8 @@ class Stack:
             real=bool(prep.real[rows.start:rows.stop].all()))
 
     def all_q(self, row: int):
-        """Matrix ``row`` of every q, complex."""
-        return algebra.in_field(self.get(row, range(self.prep.n_q)), self.prep.mesh, real=False)
+        """Matrix ``row`` of every q, real if every q equals its opposite."""
+        return self.get(row, range(self.prep.n_q))
 
     def mixed(self, weights, rows) -> list:
         """``sum_l weights[r, l] x_l`` for every ``r``; one ``x_l`` at a time comes from the host."""
@@ -273,6 +273,8 @@ class Preparation:
         from common.q_store import slice_q_span, update_q_span
         from ..v_source import VSource
         mesh, potentials, self.fields = self.mesh, self.potentials, None
+        # Real rows if every q is its own opposite.
+        all_real = np.abs(2.0 * potentials.q - np.rint(2.0 * potentials.q)).max() < 1.0e-9
         coulomb = VSource.of(V_q, mesh_xy=mesh).store
         for rows in self.groups:
             v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
@@ -294,7 +296,10 @@ class Preparation:
                 for row in range(4 * self.n_sets):
                     self.closure.put(row, range(iq, iq + 1), moments[row:row + 1])
                 self.real[iq] = paired
-                f = f if jnp.iscomplexobj(f) else btf.from_real_rows_program(mesh)(f, waves.partner)
+                if all_real:
+                    f = btf.real_rows(f) if jnp.iscomplexobj(f) else f
+                elif not jnp.iscomplexobj(f):
+                    f = btf.from_real_rows_program(mesh)(f, waves.partner)
                 if self.fields is None:                             # filled in place: a second copy may not fit
                     self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
                 self.fields = update_q_span(self.fields, f, iq, mesh)
@@ -325,7 +330,7 @@ class Preparation:
             size = 1 if batch[0].sin is None else 2
             left, right = (np.zeros((4, *batch[0].g.shape)) for _ in range(2))
             for j, t in enumerate(batch):
-                for side, w in ((left, t.f), (right, t.g)):
+                for side, w in ((left, t.share * t.f), (right, t.g)):
                     side[size * j] = w.real
                     if size == 2:
                         side[2 * j + 1] = w.imag

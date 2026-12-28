@@ -377,7 +377,11 @@ bands and $N_b$ stored ones all grow with the size $N$ of the cell.
 | response of the ground state | $N_o^2N_G$, and $H$ on $N_o$ orbitals | k, step of the solver |
 
 Together this is $O(N^3N_k)$, plus $N^2N_k\log N_k$ for the convolutions over k. No matrix in $G,G'$ is formed, and
-nothing is stored for pairs (k, q). The RPA force at $\Gamma$ on 16 A100 with 40 GB, in seconds:
+nothing is stored for pairs (k, q). Where every k equals its opposite, as in a large cell at $\Gamma$, the fields and all sums
+over orbitals are real functions. The stored bands then run in real arithmetic, which takes a quarter of the operations in
+the largest product and half in the others, and two points share a transform.
+
+The RPA force at $\Gamma$ on 16 A100 with 40 GB, in seconds:
 
 | cell | $N_\mu$ | $N_o$, $N_b$ | frequencies | $K$, $S$, tail | stored bands | omitted bands |
 |---|---|---|---|---|---|---|

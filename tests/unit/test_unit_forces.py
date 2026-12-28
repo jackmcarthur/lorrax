@@ -388,7 +388,7 @@ def _summed(terms, n_channels):
     out = np.zeros((3, n_channels, *ENERGY.shape, ENERGY.shape[1]))
     for t in terms:
         for i, (f, g) in enumerate(((t.f, t.g), (t.df, t.g), (t.f, t.dg))):
-            pair = f[:, :, None] * g[:, None]
+            pair = t.share * f[:, :, None] * g[:, None]
             out[i, t.cos] += pair.real
             if t.sin is not None:
                 out[i, t.sin] += pair.imag
@@ -401,7 +401,8 @@ def _check_slopes(make, n_channels):
     up, down = (list(make(ENERGY + s * h)) for s in (1.0, -1.0))
     for i, name in ((1, "f"), (2, "g")):
         def swapped(moved):
-            return [NS(cos=t.cos, sin=t.sin, f=t.f, g=t.g, df=m.f, dg=m.g) for t, m in zip(make(ENERGY), moved)]
+            return [NS(cos=t.cos, sin=t.sin, share=t.share, f=t.f, g=t.g, df=m.f, dg=m.g)
+                    for t, m in zip(make(ENERGY), moved)]
         slope = (_summed(swapped(up), n_channels)[i] - _summed(swapped(down), n_channels)[i]) / (2.0 * h)
         np.testing.assert_allclose(here[i], slope, atol=1e-6 * max(np.abs(slope).max(), 1.0), err_msg=f"d{name}")
     return here[0]
@@ -484,6 +485,10 @@ def test_products_of_distributed_rows(cpu_mesh_2x2, monkeypatch, cap):
         found = pw.combine(_face(matrix, mesh), _rows(b, mesh), mesh, conj=conj)
         np.testing.assert_allclose(found, m @ b, atol=1e-12)
         assert found.sharding.spec == pw.ROWS
+        both = pw.combine_all([_face(x * matrix, mesh) for x in (1.0, -2.0, 0.5)], _rows(b, mesh), mesh, conj=conj)
+        for x, found in zip((1.0, -2.0, 0.5), both):
+            np.testing.assert_allclose(found, x * m @ b, atol=1e-12)
+            assert found.sharding.spec == pw.ROWS
     found = pw.overlaps(_rows(a, mesh), _rows(b, mesh), mesh)
     np.testing.assert_allclose(found, a.conj() @ np.swapaxes(b, 1, 2), atol=1e-12)
     assert found.sharding.spec == pw.FACE
@@ -583,8 +588,10 @@ def test_products_on_the_grid_summed_over_k(cpu_mesh_2x2):
             shift = tuple(sign * (q_g[i, j] * n_c + q[i]))
             total += (a if sign > 0 else a.conj())[i, :, j, None, None, None] * np.roll(x, shift, axis=(1, 2, 3))
         return np.moveaxis(total[(slice(None), *cells(m, g))], 0, 1) * live[:, None]
-    found = pw.Convolution(spheres, q / n_c, q_g, q_live, mesh)(*(_rows(x, mesh) for x in (a, v, inner)))
-    for x, y, sign in zip(found, (v, inner), (1, -1)):
+    # Two terms: T = V A + 2 V' A and Y = G A^*, Y' = 2 G A^*.
+    found = pw.Convolution(spheres, q / n_c, q_g, q_live, mesh)(
+        [_rows(a, mesh)], [_rows(v, mesh), _rows(inner, mesh)], [_rows(inner, mesh)], ((0, 0, 0, 1.0), (0, 1, 0, 2.0)))
+    for x, y, sign in ((found[0][0], v + 2.0 * inner, 1), (found[1][0], inner, -1), (found[1][1], 2.0 * inner, -1)):
         np.testing.assert_allclose(x, product(spread(y, m, g, live), sign), atol=1e-11)
     with pytest.raises(ValueError, match="GATE forces_kgrid"):
         pw.grid_place(m / n_c + 0.1, kgrid)
@@ -626,7 +633,7 @@ def test_the_stored_bands_backwards(cpu_mesh_2x2, even):
             b = np.einsum("kar,vr,knr->kanv", psi[plus[:, q]].conj(), f_r[q], psi, optimize=True)
             zb = np.einsum("kanv,cvw,kanw->ckan", b, z[q], b.conj(), optimize=True).real
             for t in terms(e):
-                pair = t.g[plus[:, q]][:, :, None] * t.f[:, None]
+                pair = t.share * t.g[plus[:, q]][:, :, None] * t.f[:, None]
                 total += np.sum(pair.real * zb[t.cos]) + (0.0 if t.sin is None else np.sum(pair.imag * zb[t.sin]))
         return total / 3.0
     e, c = np.linalg.eigh(h)
@@ -637,7 +644,8 @@ def test_the_stored_bands_backwards(cpu_mesh_2x2, even):
         rows = c[:, on] * (np.arange(len(on)) < count)[:, None]
         return pw.Orbitals(_rows(rows, mesh), _face(rows @ waves / 8.0, mesh), e[:, on], 0, count)
     live, stored = np.ones((3, 9), bool), object.__new__(bands.StoredBands)
-    stored.mesh, stored.chunk, stored.prep = mesh, 5, NS(n_mu=64, fields=_rows(fields, mesh), even=even)
+    stored.mesh, stored.chunk, stored.wide, stored.opposite = mesh, 5, 13, None
+    stored.prep = NS(n_mu=64, even=even, fields=_rows(fields, mesh))
     stored.spheres = pw.Spheres((8, 8, 1), (3, 1, 1), k, np.arange(3), g, live)
     stored.bands, stored.occupied = orbitals(n_b), orbitals(n_occ)
     stored.by_point = _face(np.swapaxes(np.asarray(stored.bands.points), 1, 2), mesh)
@@ -653,6 +661,47 @@ def test_the_stored_bands_backwards(cpu_mesh_2x2, even):
     found += 2.0 * np.vdot(change, np.asarray(outer.open)[:, :n_occ]).real
     slope = (8.0 * (value(5e-4) - value(-5e-4)) - (value(1e-3) - value(-1e-3))) / 6e-3
     assert found == pytest.approx(slope, rel=1e-8)
+
+
+def test_real_functions_take_the_short_way(cpu_mesh_2x2):
+    """Where k = -k, real rows and two points per transform give what complex arithmetic gives."""
+    rng, mesh, n_b, n_mu, grid = np.random.default_rng(18), cpu_mesh_2x2, 7, 12, (12, 12, 1)
+    k, box = np.array([[0.0, 0, 0], [0.5, 0, 0]]), np.array([[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)])
+    live = np.arange(9) < np.array([[9], [6]])                      # k = 1/2 has G = -1 and 0 along x
+    g = box * live[..., None]
+    partner = pw.partners(k, g, live, grid)
+    np.testing.assert_array_equal(np.take_along_axis(g, partner[..., None], 1)[live],
+                                  (-g - np.rint(2.0 * k)[:, None].astype(int))[live])
+    assert pw.partners(k + [0.25, 0, 0], g, live, grid) is None
+
+    def even(x):                                                    # coefficients of functions that are real in r
+        return 0.5 * (x + np.conj(np.take_along_axis(x, partner[:, None], 2))) * live[:, None]
+    waves = np.exp(2j * np.pi * (g + k[:, None]) @ (rng.integers(0, 12, (n_mu, 3)) * [1, 1, 0] / 12).T)
+    phase = np.exp(2j * np.pi * rng.uniform(size=(2, n_b, 1)))
+    c = np.pad(even(_random(rng, 2, n_b, 9)) * phase, ((0, 0), (0, 1), (0, 0)))
+    fields, half = even(_random(rng, 2, n_mu, 9)), rng.normal(size=(2, n_mu, n_mu))
+    f, h, spheres = rng.uniform(size=(2, n_b)), rng.uniform(size=(2, n_b)), pw.Spheres(
+        grid, (2, 1, 1), k, np.arange(2), g, live, partner)
+    places = pw.everywhere(partner, mesh)
+    orbitals = pw.Orbitals(_rows(c, mesh), _face(c @ waves, mesh), np.zeros((2, 8)), 0, n_b,
+                           pw.split(_rows(c, mesh), places, mesh))
+    np.testing.assert_allclose(pw.join(orbitals.split, places, mesh), c, atol=1e-14)
+
+    def act(real):
+        stored = object.__new__(bands.StoredBands)
+        stored.mesh, stored.spheres = mesh, spheres
+        stored.prep = NS(n_mu=n_mu, even=True, fields=_rows(fields.real - fields.imag if real else fields, mesh))
+        stored.chunk, stored.wide = 1, 2
+        stored.bands = stored.occupied = orbitals
+        stored.by_point = _face(np.swapaxes(c @ waves, 1, 2), mesh)
+        stored.convolution = pw.Convolution(spheres, k, g, live, mesh)
+        stored.opposite = (places, places) if real else None
+        inner, y = stored.act([_face(half if real else half + 0.0j, mesh)], bands.Outer(orbitals, mesh), [f], [h],
+                              ((0, 0, 0, 1.0),))
+        return [*inner[0], y[0]]
+    for x, y in zip(act(True), act(False)):
+        assert np.abs(y).max() > 0.1
+        np.testing.assert_allclose(x, y, atol=1e-11 * np.abs(y).max())
 
 
 # ---------------------------------------------------------------------------

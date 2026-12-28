@@ -11,7 +11,8 @@ carriers (Sigma), internal ones ``a`` all stored bands.  Backwards, with ``Z`` g
 
 In both, one leg is the varied orbital.  Its products with other orbitals were never fitted by the
 interpolation vectors, so that leg stays on the FFT grid; only the other one is taken at the points.
-Cost per term: a few products ``N_mu N_G N_band``, one ``N_mu^2 N_G``, and ``5 N_mu`` transforms.
+Cost: a product ``N_mu^2 N_G`` per matrix ``Z``, two products ``N_mu N_G N_band`` per ``g``, a few smaller ones, and one
+transform per point for every ``Z`` and two for every ``f`` and ``g``.
 """
 from __future__ import annotations
 
@@ -28,8 +29,8 @@ from jax import lax
 from common import collectives
 
 from .planewaves import (
-    FACE, REP, Convolution, Orbitals, _compiled, combine, everywhere, load_orbitals, overlaps, part,
-    read_spheres, zeros)
+    FACE, REP, Convolution, Orbitals, _compiled, combine, combine_all, everywhere, join, load_orbitals, overlaps,
+    part, partners, parts, piece, read_spheres, zeros)
 from .quadrature import N_POWERS, CarrierRule, channels
 
 
@@ -39,9 +40,10 @@ from .quadrature import N_POWERS, CarrierRule, channels
 
 @dataclass(frozen=True)
 class Term:
-    """``f g``, with matrix ``cos`` for its real part and ``sin`` for the imaginary one, if there is any.
+    """``share f g``, with matrix ``cos`` for its real part and ``sin`` for the imaginary one, if there is any.
 
-    All weights are ``(n_k, stored bands)``; those of the outer states include their own weight.
+    All weights are ``(n_k, stored bands)``; those of the outer states include their own weight.  Backwards, neighbours
+    with the same ``block`` (else the same ``cos``) run together, and an array that several of them share counts once.
     """
 
     cos: int
@@ -50,6 +52,8 @@ class Term:
     df: np.ndarray                      # d/de_n
     g: np.ndarray
     dg: np.ndarray                      # d/de_a
+    share: float = 1.0
+    block: int | None = None
 
 
 def response_terms(energy, n_occ: int, times, first: int = 0):
@@ -62,13 +66,12 @@ def response_terms(energy, n_occ: int, times, first: int = 0):
 
 
 def power_terms(energy, weight, first: int):
-    """``(e_a - e_n)^kappa`` over all stored bands, in channels ``first + kappa``."""
+    """``(e_a - e_n)^kappa`` over all stored bands, in channels ``first + kappa``: four powers of either energy."""
+    outer = [(weight * (-energy) ** p, -p * weight * (-energy) ** max(p - 1, 0)) for p in range(N_POWERS)]
+    inner = [(energy**m, m * energy ** max(m - 1, 0)) for m in range(N_POWERS)]
     for kappa in range(N_POWERS):
         for m in range(kappa + 1):
-            c, p = comb(kappa, m), kappa - m
-            yield Term(first + kappa, None, c * weight * (-energy) ** p,
-                       -p * c * weight * (-energy) ** max(p - 1, 0),
-                       energy**m, m * energy ** max(m - 1, 0))
+            yield Term(first + kappa, None, *outer[kappa - m], *inner[m], share=comb(kappa, m), block=first)
 
 
 def carrier_terms(energy, n_occ: int, weight, gap: float, rule: CarrierRule):
@@ -157,43 +160,74 @@ class StoredBands:
         self.bands = self.load(0, prep.levels.n_stored)
         self.occupied = self.load(0, prep.n_occ)
         self.by_point = collectives.transpose_xy(self.bands.points, self.mesh)
-        self.frame = prep.frame.all_q(0)
-        potentials = prep.potentials
-        self.convolution = Convolution(
-            spheres, potentials.q, np.moveaxis(potentials.g, 1, 2), potentials.live, self.mesh)
-        # Five functions per point are held at once, nine while two terms overlap, and the work space of the
-        # products comes on top: a tenth of the memory for the five.
+        self.frame, potentials = prep.frame.all_q(0), prep.potentials
+        q, g, live = potentials.q, np.moveaxis(potentials.g, 1, 2), potentials.live
+        self.convolution = Convolution(spheres, q, g, live, self.mesh)
+        #: Places of ``-G - 2k`` and ``-G - 2q``, if the fields are real functions.
+        self.opposite = None if jnp.iscomplexobj(prep.fields) else tuple(
+            everywhere(x, self.mesh) for x in (spheres.partner, partners(q, g, live, self.convolution.grid)))
+        # Points at a time for one term, which holds five functions per point: a tenth of the memory for these.  A
+        # second set overlaps with them, and the work space of the products comes on top.
         n_k, per_rank = len(spheres.k_crys), prep.n_mu // self.mesh.size
-        each = 16.0 * (prep.n_q * prep.fields.shape[2] + 4 * n_k * spheres.g.shape[1])
-        self.chunk = max(1, min(per_rank, int(0.1 * prep.device_budget / each)))
+        fields, others = 16.0 * prep.n_q * prep.fields.shape[2], 16.0 * 4 * n_k * spheres.g.shape[1]
+        self.chunk = max(1, min(per_rank, int(0.1 * prep.device_budget / (fields + others))))
+        #: Points at a time for the product with the fields, which sends all of them around.
+        self.wide = max(1, int(0.1 * prep.device_budget / fields))
 
     def load(self, first: int, stop: int) -> Orbitals:
         return load_orbitals(self.prep.wfn, self.spheres, self.prep.energy, (first, stop), self.prep.meta,
                              self.mesh)
 
-    def act(self, half, outer: Outer, weights) -> list:
-        """For every ``(f, g)``: ``(T|a> of the stored bands, T|i> of the occupied ones, Y|n> of the outer states)``.
+    def act(self, halves, outer: Outer, f, g, table) -> tuple:
+        """``T = sum share f_i(e_n) F |n> Z_c <n| F^+`` for every ``g_j`` and ``Y`` for every ``f_i``, all as rows.
 
-        All as rows.  ``half = h Z^+``: conjugated, it turns the fields into ``F Z h^+``, one function per point.  This
-        is the most expensive product, and all terms of a channel share it.
+        ``table`` holds the terms ``(c, i, j, share)``.  Two lists: ``(T|a> of the stored bands, T|i> of the occupied
+        ones)``, and ``Y|n>`` of the outer states.  ``halves``: ``h Z_c^+``; conjugated, it turns the fields into
+        ``F Z h^+``, one function per point.  This is the most expensive product.  Real ``halves`` have real weights:
+        then everything between the orbitals and the results is real.
         """
-        mesh, bands, prep = self.mesh, self.bands, self.prep
-        out, per_rank = [None] * len(weights), prep.n_mu // mesh.size
-        for start in range(0, per_rank, self.chunk):
-            def cut(a, axis, start=start):
-                return part(a, axis, start, min(self.chunk, per_rank - start), mesh)
-            potentials = combine(cut(half, 1), prep.fields, mesh, conj=True)
+        mesh, bands, per_rank, total = self.mesh, self.bands, self.prep.n_mu // self.mesh.size, None
+        real = not jnp.iscomplexobj(halves[0])
+        # Points at a time: real rows take half the room, and of five functions per point one is a potential.
+        room, n = 2 if real else 1, len(halves) + 2 * len(f) + 2 * len(g)
+        chunk = max(1, min(per_rank, room * 5 * self.chunk // n))
+        wide = chunk * max(1, min(-(-per_rank // chunk), room * self.wide // (len(halves) * chunk)))
+
+        def sums(orbitals, by_point, weights):
+            """``sum_n conj(psi_n(mu) weight_n) psi_n`` for every weight as rows, one per point."""
+            weights = [jnp.asarray(orbitals.pad(x))[:, None] for x in weights]
+            if real:
+                return combine_all([parts(by_point * x.real, 2, mesh) for x in weights], orbitals.split, mesh)
+            return combine_all([by_point * x for x in weights], orbitals.rows, mesh, conj=True)
+
+        def spread(orbitals, x):
+            """``sum_mu psi_n(mu) x_mu``."""
+            points = cut(orbitals.points, 2)
+            return combine(parts(points, 1, mesh) if real else points, x, mesh)
+        for start in range(0, per_rank, chunk):
+            count, inside = min(chunk, per_rank - start), start % wide
+
+            def cut(a, axis, start=start, count=count):
+                return part(a, axis, start, count, mesh)
+            if inside == 0:
+                potentials = None                                   # frees the last ones first
+                potentials = self._potentials(
+                    [cut(half, 1, count=min(wide, per_rank - start)) for half in halves], real)
             inner, final = cut(outer.by_point, 1), cut(self.by_point, 1)
-            for i, (f, g) in enumerate(weights):
-                t, y = self.convolution(
-                    potentials,
-                    combine(inner * jnp.asarray(np.conj(outer.orbitals.pad(f)))[:, None], outer.orbitals.rows,
-                            mesh, conj=True),
-                    combine(final * jnp.asarray(bands.pad(g))[:, None], bands.rows, mesh, conj=True))
-                piece = [combine(cut(o.points, 2), x, mesh) for o, x in (
-                    (bands, t), (self.occupied, t), (outer.orbitals, y))]
-                out[i] = piece if out[i] is None else [a + b for a, b in zip(out[i], piece)]
-        return out
+            t, y = self.convolution([piece(x, inside, count, mesh) for x in potentials],
+                                    sums(outer.orbitals, inner, [np.conj(x) for x in f]), sums(bands, final, g), table)
+            found = ([(spread(bands, x), spread(self.occupied, x)) for x in t],
+                     [spread(outer.orbitals, x) for x in y])
+            total = found if total is None else jax.tree.map(jnp.add, total, found)
+        return jax.tree.map(lambda x: join(x, self.opposite[0], mesh), total) if real else total
+
+    def _potentials(self, halves, real: bool) -> list:
+        """``sum_nu conj(half[mu, nu]) F_nu`` for every ``half``: real rows if they are real, else complex ones."""
+        mesh, fields = self.mesh, self.prep.fields                      # not kept: they may have been on the host
+        if real or self.opposite is None:
+            return combine_all(halves, fields, mesh, conj=not real)
+        return [join(x, self.opposite[1], mesh) for x in combine_all(
+            [parts(jnp.conj(half), 1, mesh) for half in halves], fields, mesh)]
 
     def halves(self, term: Term, matrices) -> list:
         """``(h Z^+, whether f and g are conjugated, share)`` of the products one term takes.
@@ -206,9 +240,19 @@ class StoredBands:
         c = matrices.all_q(term.cos)
         if term.sin is None:
             return [(matmul(self.frame, c, mesh=self.mesh, batched_route="auto"), False, 1.0)]
-        s, share = 1.0j * matrices.all_q(term.sin), 1.0 if self.prep.even else 0.5
-        return [(matmul(self.frame, x, mesh=self.mesh, batched_route="auto"), turned, share)
+        s, share, frame = 1.0j * matrices.all_q(term.sin), 1.0 if self.prep.even else 0.5, self.frame + 0.0j
+        return [(matmul(frame, x, mesh=self.mesh, batched_route="auto"), turned, share)
                 for x, turned in ((c + s, False), (c - s, True))[:1 if self.prep.even else 2]]
+
+
+def _distinct(arrays) -> tuple:
+    """The different ones of ``arrays``, by identity, and the place of each among them."""
+    found, place = [], []
+    for x in arrays:
+        at = next((i for i, y in enumerate(found) if y is x), len(found))
+        found += [x] if at == len(found) else []
+        place.append(at)
+    return found, place
 
 
 class Backward:
@@ -222,17 +266,23 @@ class Backward:
     def add(self, terms, matrices, outer: Outer) -> None:
         """``matrices``: a :class:`gw.forces.preparation.Stack` between fields, weights of q included."""
         s, mesh, bands = self.stored, self.stored.mesh, self.stored.bands
-        for _, same in groupby(terms, key=lambda term: term.cos):
-            same = list(same)
-            for half, turned, share in s.halves(same[0], matrices):
+        for _, block in groupby(terms, key=lambda t: t.cos if t.block is None else t.block):
+            block = list(block)
+            of_matrix = {t.cos: t for t in block}                   # one term of every matrix
+            (f, i), (g, j) = (_distinct([getattr(t, x) for t in block]) for x in ("f", "g"))
+            df, dg = ([next(getattr(t, d) for t in block if getattr(t, x) is y) for y in ys]
+                      for d, x, ys in (("df", "f", f), ("dg", "g", g)))
+            table = tuple((list(of_matrix).index(t.cos), *at, float(t.share)) for *at, t in zip(i, j, block))
+            for made in zip(*(s.halves(t, matrices) for t in of_matrix.values())):
+                halves, (turned, *_), (share, *_) = zip(*made)
                 turn, scale = np.conj if turned else np.asarray, share / len(s.spheres.k_crys)
-                found = s.act(half, outer, [(turn(term.f), turn(term.g)) for term in same])
-                for term, (t_bands, t_occupied, y) in zip(same, found):
-                    f, df, g, dg = (turn(x) for x in (term.f, term.df, term.g, term.dg))
+                inner, y = s.act(halves, outer, [turn(x) for x in f], [turn(x) for x in g], table)
+                for x, dx, (t_bands, t_occupied) in zip(g, dg, inner):
                     self.mixing = add_mixing(self.mixing, overlaps(bands.rows, t_bands, mesh), bands.energy,
-                                             scale * bands.pad(g), scale * bands.pad(dg), mesh)
-                    self.final = self.final + t_occupied * jnp.asarray(scale * s.occupied.pad(g))[..., None]
-                    outer.add(y, scale * np.conj(outer.orbitals.pad(f)), scale * np.conj(outer.orbitals.pad(df)))
+                                             scale * bands.pad(turn(x)), scale * bands.pad(turn(dx)), mesh)
+                    self.final = self.final + t_occupied * jnp.asarray(scale * s.occupied.pad(turn(x)))[..., None]
+                for x, dx, rows in zip(f, df, y):
+                    outer.add(rows, *(scale * np.conj(outer.orbitals.pad(turn(w))) for w in (x, dx)))
                 # A rank that ran out of memory fails here; else the others wait for it in a collective.
                 jax.block_until_ready((self.mixing, self.final, outer.open))
 

@@ -237,7 +237,7 @@ the third one in silicon is itself 44 % off.
 |---|---|---|
 | Si | hole 3.1 eV below the valence edge | 1.4 % |
 | Si | electron 2.5 eV above the conduction edge | 1.2 % |
-| Si | that hole and that electron | 1.8 % |
+| Si | that hole and that electron | 1.2 % |
 | hBN sheet | hole 2.6 eV below the valence edge | 0.44 % |
 | hBN sheet | hole 3.7 eV below the valence edge | 1.0 % |
 | hBN sheet | hole 5.3 eV below the valence edge, a small force | 3.4 % |

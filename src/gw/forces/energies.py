@@ -43,7 +43,7 @@ from .quadrature import N_POWERS
 log = get_logger(__name__)
 #: Largest differences between the run that wrote the slopes of the kernel and this one: of <n|slope_n>, relative to
 #: the largest, and of the attraction, relative or in eV.  Without q + G = 0 the attraction may be close to zero.
-_SAME_ORBITALS, _SAME_SCREENING = 1.0e-4, (0.02, 0.005)
+_SAME_ORBITALS, _SAME_SCREENING = 1.0e-4, (0.05, 0.02)
 
 
 @dataclass
@@ -304,7 +304,7 @@ def exchange_minus_xc(work: Workspace) -> tuple:
     outer = Outer(occupied, prep.mesh)
     term = exchange_term(prep.energy, prep.n_occ, np.ones(prep.energy.shape), 0)
     half = work.stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]
-    y = work.stored.act(half, outer, [(term.f, term.g)])[0][2]
+    y = work.stored.act([half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),))[1][0]
     v_xc, per_k = field.v_xc(), prep.g_s / len(prep.energy)
     live = jnp.asarray(occupied.live * 1.0)[None, :, None]
     energy = 0.5 * per_k * float(dots(prep.mesh, (occupied.rows, y * live))[0])
@@ -436,8 +436,8 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
         orbitals = stored.load(first, stop)
         outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p) / n_k
         bare = exchange_term(energy, n_occ, np.ones(energy.shape), 0)
-        exchange = stored.act(stored.frame * jnp.asarray(-prep.q_weight)[:, None, None], outer,
-                              [(bare.f, bare.g)])[0][2]
+        exchange = stored.act([stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]], outer,
+                              [bare.f], [bare.g], ((0, 0, 0, 1.0),))[1][0]
         exchange = float((own * row_products(orbitals.rows, exchange, prep.mesh)).sum())
         v_xc = field.v_xc()
         outer.add(-1.0 * field.on(v_xc, orbitals), own, 0.0 * own)

@@ -16,7 +16,7 @@ leave one table on the FFT grid (:func:`gw.band_tail_fields.pull_program`) and m
 
 **Atoms.**  The moments need the matrices only in a small basis, the products of occupied orbitals with
 projector functions.  A varied orbital, a moved projector or a changed potential is not in it, and large terms
-cancel between them.  So the varied leg keeps every point of the sphere (:func:`_half_program`), ``(3, n_s, r)``
+cancel between them.  So the varied leg keeps every point of the sphere (:func:`_half_program`), ``(n_s, 3, r)``
 per atom, for as many atoms at a time as the memory takes.
 
 Reverse mode needs transforms that stay in XLA: the full box does on NVIDIA devices, not on AMD ones.
@@ -41,6 +41,8 @@ from .planewaves import FACE, REP, ROWS, Orbitals, _compiled
 
 #: Share of the device budget the matrices with one leg on all points may take, on their way as well.
 _HALF_SHARE = 0.2
+#: The same for the functions on the atoms' spheres that make them.
+_SPHERE_SHARE = 0.05
 #: The same for the products of the fields with the pulls, kept for all groups of atoms.
 _TURNED_SHARE = 0.15
 #: Largest relative difference of the two ways to the closure's value.
@@ -53,7 +55,8 @@ def _turned_program(mesh, paired: bool):
     p = int(mesh.shape["x"])
 
     def local(field, s):
-        f, s = (btf.real_rows(field[0]), s) if paired else (field[0], jnp.conj(s))
+        f, s = field[0], s if paired else jnp.conj(s)
+        f = btf.real_rows(f) if paired and jnp.iscomplexobj(f) else f
         n, n_g = f.shape
         width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * n * 4)
         s = jnp.transpose(s.reshape(3, p, n, p * n), (1, 0, 2, 3)).reshape(3 * p * n, p * n)
@@ -63,10 +66,12 @@ def _turned_program(mesh, paired: bool):
 
 
 @lru_cache(maxsize=4)
-def _half_program(mesh, plan, block: int, paired: bool):
-    """Add one q to ``half[atom, kappa, s, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)``.
+def _half_program(mesh, plan, block: int, many: int, paired: bool):
+    """Add one q to ``half[atom, s, kappa, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)``.
 
-    As :func:`gw.band_tail_fields.pull_block` for its atomic part, without the basis on the first leg.
+    As :func:`gw.band_tail_fields.pull_block` for its atomic part, without the basis on the first leg.  ``block``
+    functions per transform; ``many`` such blocks are the inner dimension of the products, which would pass over all
+    of ``half`` for a few functions otherwise.
     """
     rows = (2 if paired else 1) * block
 
@@ -74,17 +79,21 @@ def _half_program(mesh, plan, block: int, paired: bool):
         fields = jnp.pad(fields, ((0, 0), (0, max(rows - fields.shape[1], 0)), (0, 0)))
         n, live = fields.shape[1], jnp.any(atoms.basis != 0.0, axis=2)
 
-        def one(half, start):                                       # the last tile starts early, repeats left out
+        def on_atoms(start):                                        # the last tile starts early, repeats left out
             first = jnp.minimum(start, n - rows)
             new = (first + jnp.arange(rows) >= start)[:, None]
             x = lax.dynamic_slice_in_dim(fields, first, rows, axis=1) * new
             on = plan.to_rbox(btf._pair_real(x, waves.partner) if paired else x, waves.index, norm="forward",
                               compact_index=True).reshape(4, block, -1)[..., atoms.index]
             on = on * live if waves.phase is None else on * (waves.phase * live)
+            return jnp.concatenate([on.real, on.imag], axis=1)
+
+        def one(half, starts):
+            on = jnp.moveaxis(lax.map(on_atoms, starts), 0, 1).reshape(4, -1, *live.shape)
             c = jnp.einsum("bas,asr->bar", on[0], atoms.basis)
-            return half + jnp.einsum("kbas,bar->aksr", jnp.conj(on[1:]), c).real, None
-        half, _ = lax.scan(one, half[0], jnp.arange(0, n, rows), unroll=1)
-        return half[None]
+            return half + jnp.einsum("kbas,bar->askr", on[1:], c), None
+        starts = jnp.arange(0, -(-n // (many * rows)) * many * rows, rows).reshape(-1, many)
+        return lax.scan(one, half[0], starts, unroll=1)[0][None]
     return _compiled(mesh, local, (btf._ACC, ROWS, REP, REP), btf._ACC, donate_argnums=(0,))
 
 
@@ -97,27 +106,27 @@ def _summed_half_program(mesh, grid):
     def local(half, constant, atoms, g_cart, long_waves):
         live = jnp.any(atoms.basis != 0.0, axis=2) * 1.0
         a = n_r * btf._low_pass(constant, grid, g_cart, long_waves)[:, atoms.index] * live
-        a, one = jnp.moveaxis(a, 1, 0), jnp.sum(atoms.basis, axis=1)
+        a, one = jnp.moveaxis(a, 0, 2), jnp.sum(atoms.basis, axis=1)    # (atom, s, kappa)
         return ordered_psum(half[0], ("x", "y")) + 0.5 * (
             a[..., None] * one[:, None, None]
-            + live[:, None, :, None] * jnp.einsum("aks,asr->akr", a, atoms.basis)[:, :, None])
+            + live[..., None, None] * jnp.einsum("ask,asr->akr", a, atoms.basis)[:, None])
     return _compiled(mesh, local, (btf._ACC, *([REP] * 4)), REP)
 
 
 def _atom_value(phi, right, b, c, half, d):
     """The nonlocal part of ``value`` of a few orbitals from one atom ``(n,)``.
 
-    ``phi`` ``(2, n, s)``: orbital and remainder ``(H - e) psi`` on its sphere; ``b`` ``(x, s)`` and ``c``
-    ``(3, x, y)`` the projector powers; ``right`` ``(2, n, x, r)``: ``phi b`` in the basis, held fixed; ``half``
-    ``(3, s, r)``; ``d`` :func:`gw.band_tail_moments._pair_coefficients`.  Both legs are the same, so
-    changes of the first one count twice.
+    ``phi`` ``(p, 2, n, s)``: real and imaginary part (``p``) of the orbital and of the remainder ``(H - e) psi`` on
+    its sphere; ``b`` ``(x, s)`` and ``c`` ``(3, x, y)`` the projector powers; ``right`` ``(p, 2, n, x, r)``: ``phi b``
+    in the basis, held fixed; ``half`` ``(s, 3, r)``; ``d`` :func:`gw.band_tail_moments._pair_coefficients`.  Both legs
+    are the same, so changes of the first one count twice.
     """
     def twice(x):
         return 2.0 * x - lax.stop_gradient(x)
-    turned = jnp.einsum("mxy,unyr->munxr", c, right)
-    left = jnp.einsum("uns,xs,ksr->kunxr", jnp.conj(twice(phi)), b, half) + jnp.einsum(
-        "uns,xs,ksr->kunxr", lax.stop_gradient(jnp.conj(phi)), twice(b) - b, half)
-    form = jnp.einsum("kunxr,mvnxr->kmuvn", left, turned).real
+    turned = jnp.einsum("mxy,punyr->pmunxr", c, right)
+    left = jnp.einsum("puns,xs->punxs", twice(phi), b) + jnp.einsum(
+        "puns,xs->punxs", lax.stop_gradient(phi), twice(b) - b)     # added before the one large product
+    form = jnp.einsum("punxkr,pmvnxr->kmuvn", jnp.einsum("punxs,skr->punxkr", left, half), turned)
     return sum(d[i, 0] * f[0, 0] + d[i, 1] * (f[0, 1] + f[1, 0]) + d[i, 2] * f[1, 1]
                for i, f in enumerate(form[k - 1, m - 1] for k, m in btm._POWERS))
 
@@ -142,18 +151,21 @@ def _closure_program(mesh, grid):
                 g = btm.orbital_functions(coeff[:, None], ix, k, e, ham._replace(
                     v_scf=v, projectors=replace(ham.projectors, beta=beta)))
                 phi = jnp.stack([g[0], btm.remainder(g)])[:, :, 0][..., atoms.index] * phase
-                return g, jnp.moveaxis(phi, 2, 0)                   # (atom, 2, n, s)
+                return g, jnp.moveaxis(jnp.stack([phi.real, phi.imag]), 3, 0)    # (atom, p, 2, n, s)
 
             def value(coeff, e, v, beta, b, c, right):
                 g, phi = functions(coeff, e, v, beta)
                 d = btm._pair_coefficients(e_ref - e)
-                on_atoms = lax.map(jax.checkpoint(lambda x: _atom_value(*x, d)), (phi, right, b, c, half))
+                # Backwards the products are kept, the matrices ``half`` are not copied.
+                on_atoms = lax.map(jax.checkpoint(
+                    lambda x: _atom_value(*x, d), policy=jax.checkpoint_policies.dots_saveable),
+                    (phi, right, b, c, half))
                 return jnp.sum(w * (btm.table_values(table[None], g)[0]
                                     + jnp.sum(on_atoms, axis=0) / n_r**2))
 
             def gradient(e):
                 phi = functions(coeff, e, ham.v_scf, ham.projectors.beta)[1]
-                right = lax.map(lambda x: jnp.einsum("uns,xs,sr->unxr", *x), (phi, b, atoms.basis))
+                right = lax.map(lambda x: jnp.einsum("puns,xs,sr->punxr", *x), (phi, b, atoms.basis))
                 return jax.value_and_grad(value, argnums=(0, 2, 3, 4, 5))(
                     coeff, e, ham.v_scf, ham.projectors.beta, b, c, right)
             (own_value, (first, *parts)), (_, (slope, *_)) = jax.jvp(gradient, (e,), (jnp.ones_like(e),))
@@ -235,15 +247,18 @@ class Closure:
         n_at, n_s, rank = crystal.atoms.basis.shape
         group = max(1, min(n_at, int(_HALF_SHARE * prep.device_budget / (2 * 8.0 * 3 * n_s * rank))))
         turned, total = self._turned(pulls, row), None
-        for a0 in range(0, n_at, group):
-            on = slice(a0, min(a0 + group, n_at))
-            atoms = btf.Atoms(*(put(x[on]) for x in crystal.atoms[:3]), crystal.atoms.cover)
+        for start in range(0, n_at, group):                         # the last group starts early, repeats left out
+            first = min(start, n_at - group)
+            on, new = slice(first, first + group), first + np.arange(group) >= start
+            index, position, basis = (x[on] for x in crystal.atoms[:3])
+            basis = basis if new.all() else basis * new[:, None, None]
+            atoms = btf.Atoms(put(index), put(position), put(basis), crystal.atoms.cover)
             rows, parts = _closure_program(mesh, grid)(
-                *operands, put(table if a0 == 0 else np.zeros_like(table)),
+                *operands, put(table if start == 0 else np.zeros_like(table)),
                 self._half(turned(), on, atoms, constant), atoms, put(self.b[on]), put(self.c[on]),
                 put(np.float64(crystal.levels.top_ry)))
             parts = [np.asarray(here(x)) for x in parts]
-            found = [*rows, *parts[:2], [parts[2]], [parts[3]], parts[4]]
+            found = [*rows, *parts[:2], [parts[2][new]], [parts[3][new]], parts[4]]
             total = found if total is None else [a + b for a, b in zip(total, found)]
         opened, slope, v_bar, beta_bar, b_bar, c_bar, value = total
         self._agrees(float(value), pulls, row)
@@ -291,14 +306,18 @@ class Closure:
         return make if kept is None else lambda: kept
 
     def _half(self, turned, on: slice, atoms, constant):
-        """The pulls between the points and the bases of a few atoms ``(atom, 3, s, r)``."""
+        """The pulls between the points and the bases of a few atoms ``(atom, s, 3, r)``."""
         mesh, crystal, plan = self.prep.mesh, self.crystal, self.prep.potentials.plan
-        half = jnp.zeros((mesh.size, atoms.basis.shape[0], 3, *atoms.basis.shape[1:]),
-                         device=NamedSharding(mesh, btf._ACC))
+        n_at, n_s, rank = atoms.basis.shape
+        half = jnp.zeros((mesh.size, n_at, n_s, 3, rank), device=NamedSharding(mesh, btf._ACC))
+        # Real and imaginary part of four functions on the spheres, twice while they are put in order.
+        functions = int(_SPHERE_SHARE * self.prep.device_budget / (8.0 * 4 * 2 * 2 * n_at * n_s))
         for fields, waves, block, paired in turned:
             here_only = waves._replace(
                 phase=None if waves.phase is None else everywhere(here(waves.phase)[on], mesh))
-            half = _half_program(mesh, plan, block, paired)(half, fields, here_only, atoms)
+            tiles = -(-self.prep.n_mu // (mesh.size * (2 if paired else 1) * block))
+            half = _half_program(mesh, plan, block, max(1, min(tiles, functions // block)), paired)(
+                half, fields, here_only, atoms)
         return _summed_half_program(mesh, crystal.grid)(
             half, everywhere(constant, mesh), atoms, self.hamiltonian.g_cart,
             everywhere(np.float64(crystal.long_waves), mesh))
