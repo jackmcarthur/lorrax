@@ -396,7 +396,8 @@ The MoS₂ sheet of 108 atoms at $\Gamma$ ($N_\mu=28368$, $N_o=468$, $N_b=4212$)
 | lowest exciton level | 17 | 205 | 121 | 47 | | 390 |
 
 The matrices of one frequency are the largest part. On one node their products run at 15 TF/s per GPU, on these 16 GPUs at 6 to 8, because the
-panels have to travel.  Carriers deeper than $0.75\,E_{\rm gap}$ add the points next to the real axis and take several times as long as the
+panels have to travel. The exciton part also fits on one node (peak 74 GB per GPU, 400 GB on the host). It is slow there: the matrices took more than 9 minutes, 7.5 by count,
+because they wait on the host in between. Carriers deeper than $0.75\,E_{\rm gap}$ add the points next to the real axis and take several times as long as the
 ground state.
 
 **Memory.** Only the sums per time and power wait between the stages, forwards and backwards: for $N_\tau$ times
