@@ -242,6 +242,7 @@ def test_w46_capacity_ledger_does_not_cancel_post_snapshot_allocations():
 def test_w46_distributed_coulomb_never_flips_to_local_batch(monkeypatch):
     import distrib_la
     from gw import _bank_coulomb as bc
+    from gw import response_bank as rb
 
     mesh = _fake_mesh(2, 2, platform="rocm")
     plan_calls: list[dict] = []
@@ -272,7 +273,8 @@ def test_w46_distributed_coulomb_never_flips_to_local_batch(monkeypatch):
     monkeypatch.setattr(distrib_la, "analytic_op_bytes", lambda *_a, **_kw: 2 << 30)
     monkeypatch.setattr(distrib_la.Plan, "record_routing_decision", staticmethod(lambda **_kw: None))
     monkeypatch.setattr(distrib_la, "mesh_platform", lambda _m: "rocm")
-    monkeypatch.setattr(bc, "NamedSharding", lambda m, p: SimpleNamespace(mesh=m, spec=p))
+    # _bank_coulomb looks the name up on gw.response_bank once that module is loaded.
+    monkeypatch.setattr(rb, "NamedSharding", lambda m, p: SimpleNamespace(mesh=m, spec=p))
 
     bc._coulomb_algebra_cached.cache_clear()
     try:

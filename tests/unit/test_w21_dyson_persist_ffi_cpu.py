@@ -960,6 +960,7 @@ def test_w_isdf_dyson_posts_chunk_room_and_cleans_up(monkeypatch):
 
     class FakePlan:
         backend = "cusolvermp"
+        supports_chunk_room = True
         budget_bytes = 20 << 30
 
         def chunk_room(self, n, nrhs, nbytes):

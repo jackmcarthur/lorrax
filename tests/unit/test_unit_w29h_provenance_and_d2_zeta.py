@@ -786,10 +786,12 @@ def test_w29h_spec_8a_qdiskspill_duck_typing_and_mesh_platform(tmp_path):
         release_host_spill(d_spill)
         release_host_spill(h_spill)
 
-    # Verify mesh_platform is used instead of raw .platform == 'cuda' in gw_init & isdf_fitting
+    # isdf_fitting asks distrib_la what the mesh can do (jax reports "gpu", so .platform == 'cuda' is never true)
     assert "mesh_platform" in inspect.getsource(isdf_fitting.should_stage_charge_cct_host)
-    assert ".platform == 'cuda'" not in inspect.getsource(isdf_fitting.should_stage_charge_cct_host)
-    assert "mesh_platform" in inspect.getsource(isdf_fitting.fit_zeta_to_h5)
+    for fn in (isdf_fitting.should_stage_charge_cct_host, isdf_fitting.fit_zeta_to_h5):
+        src = inspect.getsource(fn)
+        assert "supports_donated_distributed_la" in src
+        assert "== 'cuda'" not in src.lower() and '== "cuda"' not in src.lower()
 
 
 # ===========================================================================

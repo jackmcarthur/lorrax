@@ -27,6 +27,7 @@ Covers every P0/P1 defect fixed in Wave 31.9:
 from __future__ import annotations
 
 import inspect
+import re
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -563,6 +564,6 @@ def test_w31_9_6_stage4_and_stage5_streaming_caching_and_vram():
 
     # mpa/sigma_tangential reads panel-by-panel and releases raw faces immediately
     st_src = inspect.getsource(st)
-    assert "read_tangential_faces(\n                    io, (lo, hi)" in st_src
+    assert re.search(r"read_tangential_faces\(\s*\w+, \(lo, hi\)", st_src)
     assert "_coll_st.release_host_spill(x_raw)" in st_src
     assert "_coll_st.release_host_spill(y_raw)" in st_src

@@ -403,17 +403,24 @@ def test_bse_nontda_sp_davidson_cholesky_pd_bucketing_and_chol_qr(mesh2x2, monke
     rng = np.random.default_rng(202)
     sh_vec = NamedSharding(mesh2x2, P(None, "x", "y", None))
 
-    # 1. Cholesky-direct PD check skips upfront _min_max_eigval_jax & refuses indefinite/marginal
-    eigh_calls, orig_mm = [0], bn._min_max_eigval_jax
-    monkeypatch.setattr(bn, "_min_max_eigval_jax", lambda M: (eigh_calls.__setitem__(0, eigh_calls[0] + 1), orig_mm(M))[1])
+    # 1. Cholesky-direct PD check skips the upfront extremal eigenproblem & refuses indefinite/marginal,
+    #    on the host SciPy route (2N <= _DENSE_CPU_N2_MAX) and on the device route alike
+    import scipy.linalg as sla
+    eigh_calls, orig_mm, orig_ev = [0], bn._min_max_eigval_jax, sla.eigvalsh
     p_dom = orc.dominant_pencil(n=24)
-    om_p, _ = bn.solve_nontda_definite_pencil(p_dom["A"], p_dom["B"], 6)
-    assert eigh_calls[0] == 0 and np.allclose(om_p, orc.reference_roots(p_dom["A"], p_dom["B"])["omega"][:6], rtol=1e-12)
-    with pytest.raises(ValueError, match=r"NOT positive definite.*min eig"):
-        bn.solve_nontda_definite_pencil(orc.indefinite_pencil(n=24)["A"], orc.indefinite_pencil(n=24)["B"], 6)
-    with pytest.raises(ValueError, match=r"NOT positive definite.*min eig"):
-        bn.solve_nontda_definite_pencil(orc.near_singular_pencil(n=24, eps=1e-13)["A"], orc.near_singular_pencil(n=24, eps=1e-13)["B"], 6, pd_rtol=1e-10)
-    assert eigh_calls[0] == 2
+    for n2_max, owner, name, orig in ((bn._DENSE_CPU_N2_MAX, sla, "eigvalsh", orig_ev), (0, bn, "_min_max_eigval_jax", orig_mm)):
+        with monkeypatch.context() as mp:
+            mp.setattr(bn, "_DENSE_CPU_N2_MAX", n2_max)
+            mp.setattr(owner, name, lambda M, _f=orig, **kw: (eigh_calls.__setitem__(0, eigh_calls[0] + 1), _f(M, **kw))[1])
+            eigh_calls[0] = 0
+            om_p, _ = bn.solve_nontda_definite_pencil(p_dom["A"], p_dom["B"], 6)
+            assert eigh_calls[0] == 0 and np.allclose(om_p, orc.reference_roots(p_dom["A"], p_dom["B"])["omega"][:6], rtol=1e-12)
+            eigh_calls[0] = 0
+            with pytest.raises(ValueError, match=r"NOT positive definite.*min eig"):
+                bn.solve_nontda_definite_pencil(orc.indefinite_pencil(n=24)["A"], orc.indefinite_pencil(n=24)["B"], 6)
+            with pytest.raises(ValueError, match=r"NOT positive definite.*min eig"):
+                bn.solve_nontda_definite_pencil(orc.near_singular_pencil(n=24, eps=1e-13)["A"], orc.near_singular_pencil(n=24, eps=1e-13)["B"], 6, pd_rtol=1e-10)
+            assert eigh_calls[0] == 2
 
     # 2. Batched complex definite pencil & real product + w_q_reciprocity + _eye_chunk
     As, Bs, Ars, Brs = [], [], [], []

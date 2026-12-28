@@ -13,20 +13,20 @@ Verifies:
    resolve solely from front-page ``PT_LOAD``/``PT_DYNAMIC`` ``os.pread()`` calls with
    zero calls to ``_elf_dynamic`` and zero reads near EOF; malformed/truncated files
    return ``None`` cleanly.
-3. Multi-threaded concurrency stress: 4 worker threads hammering ``ctypes.CDLL``
-   (``dlopen``) + ``importlib`` while the main thread repeatedly clears
-   ``_SONAME_CACHE`` and runs ``_mapped_sonames()`` (and concurrent callers share
-   ``_mapped_sonames()``) complete well inside a 5 s watchdog with zero deadlock.
+3. Multi-threaded concurrency stress in a child process: 4 worker threads loading and
+   unloading a library with the GIL held (what ``import`` of an extension module does)
+   while the main thread repeatedly clears ``_SONAME_CACHE`` and runs
+   ``_mapped_sonames()`` (and concurrent callers share ``_mapped_sonames()``) complete
+   with zero deadlock; a child that hangs is a failure.
 """
 from __future__ import annotations
 
-import ctypes
 import importlib
+import json
 import os
 import struct
+import subprocess
 import sys
-import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -217,74 +217,77 @@ def test_elf_phdr_soname_zero_eof_reads_and_zero_elf_dynamic_fallback(tmp_path, 
     assert npv._elf_phdr_soname(overflow_elf) is None
 
 
-def test_mapped_sonames_multithreaded_dlopen_import_no_deadlock():
-    """Concurrent dlopen/importlib workers + repeated _mapped_sonames() cache clears never deadlock."""
+#: Child-process body of the stress test: four threads that load and unload a library while they hold the
+#: GIL, as CPython's import of an extension module does, against repeated cold scans.  Every load maps
+#: the file anew and so takes the loader's write lock.  (``ctypes.CDLL`` releases the GIL, and a repeated
+#: ``import`` finds its module cached: neither can meet the deadlock.)
+_DLOPEN_STRESS = """
+import ctypes, json, os, shutil, sys, threading
+import numpy                                  # a realistic set of mapped extension modules
+from lxkit import native_provider as npv
+
+held = ctypes.PyDLL(None)                     # PyDLL: the GIL stays held during the call
+held.dlopen.argtypes, held.dlopen.restype = [ctypes.c_char_p, ctypes.c_int], ctypes.c_void_p
+held.dlclose.argtypes = [ctypes.c_void_p]
+libc = next(p for p in npv._mapped_paths() if p.name.startswith("libc.so"))
+source = next(p for p in map(libc.with_name, ("libBrokenLocale.so.1", "libanl.so.1", "libutil.so.1")) if p.exists())
+copies = [shutil.copy(source, os.path.join(sys.argv[1], f"lib{w}.so")).encode() for w in range(4)]
+stop, barrier, lock = threading.Event(), threading.Barrier(5), threading.Lock()
+errors, ops = [], [0]
+
+
+def worker(wid):
+    try:
+        barrier.wait()
+        i = 0
+        while not stop.is_set():
+            handle = held.dlopen(copies[wid], os.RTLD_NOW)
+            assert handle
+            held.dlclose(handle)
+            if (i & 7) == 0:
+                assert npv._mapped_sonames()  # concurrent readers while the cache clears
+            i += 1
+        with lock:
+            ops[0] += i
+    except BaseException as exc:
+        with lock:
+            errors.append(repr(exc))
+
+
+threads = [threading.Thread(target=worker, args=(w,), daemon=True) for w in range(4)]
+for th in threads:
+    th.start()
+barrier.wait()
+scans = 0
+for _ in range(50):
+    with npv._STATE_LOCK:
+        npv._SONAME_CACHE.clear()
+    got = npv._mapped_sonames()
+    assert len(got) >= 5 and any(name.startswith("libc.so") for name in got.values())
+    scans += 1
+stop.set()
+for th in threads:
+    th.join()
+print(json.dumps({"scans": scans, "ops": ops[0], "errors": errors}))
+"""
+
+
+def test_mapped_sonames_multithreaded_dlopen_import_no_deadlock(tmp_path):
+    """Concurrent library loads under the GIL + repeated _mapped_sonames() cache clears never deadlock.
+
+    The deadlock guarded against holds the GIL, so every thread of the process stops and no clock inside
+    it can report: the loop runs in a child, whose timeout is far above the few seconds it takes on a
+    busy machine."""
     if not sys.platform.startswith("linux"):
         pytest.skip("Linux /proc/self/maps required")
-
-    # Pick concrete mapped system libraries so ctypes.CDLL() succeeds on any Linux distro.
-    mapped_now = sorted(npv._mapped_paths())
-    cdll_targets: list[str | None] = [None]
-    for p in mapped_now:
-        if p.name.startswith(("libc.so", "libm.so")):
-            cdll_targets.append(str(p))
-            if len(cdll_targets) >= 3:
-                break
-
-    stop = threading.Event()
-    start_barrier = threading.Barrier(5)
-    errors: list[BaseException] = []
-    err_lock = threading.Lock()
-    n_worker_ops = [0]
-
-    def _dlopen_worker(wid: int) -> None:
-        try:
-            start_barrier.wait(timeout=5.0)
-            i = 0
-            while not stop.is_set():
-                target = cdll_targets[(wid + i) % len(cdll_targets)]
-                _ = ctypes.CDLL(target)
-                if (i & 3) == 0:
-                    importlib.import_module("zlib")
-                    importlib.import_module("binascii")
-                if (i & 7) == 0:
-                    # Also exercise concurrent _mapped_sonames() readers while cache clears.
-                    out = npv._mapped_sonames()
-                    assert out
-                i += 1
-            with err_lock:
-                n_worker_ops[0] += i
-        except BaseException as exc:  # noqa: BLE001
-            with err_lock:
-                errors.append(exc)
-
-    workers = [
-        threading.Thread(target=_dlopen_worker, args=(wid,), name=f"test-dlopen-{wid}", daemon=True)
-        for wid in range(4)
-    ]
-    saved_cache = dict(npv._SONAME_CACHE)
-    t0 = time.monotonic()
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
     try:
-        for th in workers:
-            th.start()
-        start_barrier.wait(timeout=5.0)
-        for _ in range(50):
-            with npv._STATE_LOCK:
-                npv._SONAME_CACHE.clear()
-            got = npv._mapped_sonames()
-            assert len(got) >= 5
-            assert any(name.startswith("libc.so") for name in got.values())
-    finally:
-        stop.set()
-        for th in workers:
-            th.join(timeout=5.0)
-        with npv._STATE_LOCK:
-            npv._SONAME_CACHE.clear()
-            npv._SONAME_CACHE.update(saved_cache)
-
-    elapsed = time.monotonic() - t0
-    alive = [th.name for th in workers if th.is_alive()]
-    assert not alive, f"deadlock watchdog fired; worker threads still alive: {alive}"
-    assert errors == [], f"worker threads raised errors: {errors!r}"
-    assert n_worker_ops[0] > 0, "expected worker threads to complete concurrent dlopen/import ops"
-    assert elapsed < 5.0, f"stress loop took {elapsed:.2f}s (watchdog 5.0s)"
+        run = subprocess.run([sys.executable, "-c", _DLOPEN_STRESS, str(tmp_path)], env=env,
+                             capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        pytest.fail("deadlock: 50 _mapped_sonames() scans beside threads loading a library did not end in 120 s")
+    assert run.returncode == 0, run.stderr[-2000:]
+    out = json.loads(run.stdout.splitlines()[-1])
+    assert out["errors"] == [], f"worker threads raised errors: {out['errors']!r}"
+    assert out["scans"] == 50
+    assert out["ops"] > 0, "expected worker threads to load the library beside the scans"

@@ -236,14 +236,17 @@ def test_p0_3_zdiskspill_coalescer_decouples_from_256mib_and_bit_exact_readback(
 
 
 def test_p0_3_rank_local_scratch_caps_stripe_workers_by_stripe_count(tmp_path, monkeypatch):
-    """Single-OST (sc=1 at P>=256) files must cap stripe_workers to 1 (never 4 threads fighting 1 LDLM lock)."""
+    """Single-OST (sc=1 at P>=256) files must cap stripe_workers to 1 (never 4 threads fighting 1 LDLM lock).
+
+    The stripe count binds on a shared filesystem; node-local scratch caps by ranks per node instead."""
     from file_io import _rank_local_scratch as rls
     from file_io import _slab_io_contig as contig
 
+    lustre, ext4 = ((("/", fs),) for fs in ("lustre", "ext4"))
     for nranks, exp_sc in ((1, 4), (16, 4), (64, 4), (128, 2), (256, 1), (400, 1), (576, 1)):
         monkeypatch.setattr(rls, "rank_local_stripe_policy", lambda n=nranks: (max(1, min(4, 256 // n)), 4 << 20))
         sf = rls.RankLocalScratchFile(
-            scratch_dir=str(tmp_path), tag=f"sc_{nranks}", total_bytes=4096, stripe_workers=4,
+            scratch_dir=str(tmp_path), tag=f"sc_{nranks}", total_bytes=4096, stripe_workers=4, mounts=lustre,
         )
         try:
             assert sf._stripe_count == exp_sc
@@ -256,15 +259,27 @@ def test_p0_3_rank_local_scratch_caps_stripe_workers_by_stripe_count(tmp_path, m
         # Explicit stripe_count override also caps stripe_workers cleanly
         sf_exp = rls.RankLocalScratchFile(
             scratch_dir=str(tmp_path), tag=f"sc_exp_{nranks}", total_bytes=4096,
-            stripe_workers=8, stripe_count=exp_sc,
+            stripe_workers=8, stripe_count=exp_sc, mounts=lustre,
         )
         try:
             assert sf_exp._stripe_workers == max(1, min(4, exp_sc))
         finally:
             sf_exp.close(agree=False)
 
-    # ZDiskSpill prefetcher respects capped _stripe_workers=1 at P=576
+    # Node-local NVMe has no OST lock: 12 workers per node shared by its ranks, whatever the stripe count.
     monkeypatch.setattr(rls, "rank_local_stripe_policy", lambda: (1, 4 << 20))
+    for per_node, want in ((1, 4), (4, 3), (8, 1)):
+        monkeypatch.setattr(rls, "_local_ranks_per_node", lambda n=per_node: n)
+        sf_nvme = rls.RankLocalScratchFile(
+            scratch_dir=str(tmp_path), tag=f"nvme_{per_node}", total_bytes=4096, stripe_workers=4, mounts=ext4,
+        )
+        try:
+            assert sf_nvme._stripe_workers == want
+        finally:
+            sf_nvme.close(agree=False)
+
+    # ZDiskSpill prefetcher respects capped _stripe_workers=1 at P=576 (it takes no mount table)
+    monkeypatch.setattr(rls, "fstype_of_path", lambda _p, *, mounts=None: "lustre")
     dev0 = jax.devices("cpu")[0]
     zs = contig.ZDiskSpill(
         n_batch=2, n_Gt=2, Q=1, c=4, g_tile=4, local_devices=[dev0], scratch_dir=str(tmp_path),

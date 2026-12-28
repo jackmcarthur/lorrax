@@ -836,7 +836,7 @@ def test_project_probes_sharded_multi_v_parity_budget_and_validation(trs):
         prob_sh, qpts, pm, xi, fft_grid=syn["fft_grid"], mesh=mesh, card_bytes=8e9, vertices=(1, 2, 3),
     )
     np.testing.assert_allclose(np.asarray(c_hoist), c_ref, rtol=1e-11, atol=1e-11)
-    assert ("upd_c_qv_mesh", mesh) in refine_probes._SHARDED_PROBE_CACHE
+    assert ("upd_c_qv_mesh", mesh, True) in refine_probes._SHARDED_PROBE_CACHE  # True: bands stay sharded
     c_hoist.delete()
 
     # 2. Streaming cr fallback path (force hoist_cr_all=False via tiny card_bytes)

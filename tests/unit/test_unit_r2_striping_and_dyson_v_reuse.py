@@ -661,8 +661,9 @@ def test_wave4_staged_coulomb_timer_and_execute_receipt_binding(mesh2x2, tmp_pat
 
 
 def test_p0_1_dyson_lu_only_hlo_and_host_budget_accounting(mesh2x2):
-    """P0-1: response_bank local Dyson and w_dyson._fused_batch_sym_dyson_program are LU-only (zero
-    cholesky dual-branch bloat in HLO), and host_reserved / _v_plus_live_host include lazy line panels,
+    """P0-1: response_bank local Dyson is LU-only (zero cholesky dual-branch bloat in HLO),
+    w_dyson._fused_batch_sym_dyson_program solves Hermitian positive-definite operators by Cholesky with
+    LU as the other branch, and host_reserved / _v_plus_live_host include lazy line panels,
     H + H_pinv (2x), and host-spilled V_q."""
     from common import collectives
     from distrib_la import batch_layout
@@ -691,11 +692,13 @@ def test_p0_1_dyson_lu_only_hlo_and_host_budget_accounting(mesh2x2):
     assert "cholesky" not in pair_hlo, "response_bank local pair program must be LU-only (no cholesky bloat)"
     assert "cholesky" not in val_hlo, "response_bank local value program must be LU-only (no cholesky bloat)"
 
-    # 2. w_dyson._fused_batch_sym_dyson_program emits ZERO cholesky in lowered HLO (LU-only)
+    # 2. w_dyson._fused_batch_sym_dyson_program holds one solve: Cholesky (static and imaginary axis)
+    #    with the LU branch for everything else.
     fused_pair = w_dyson._fused_batch_sym_dyson_program(mesh2x2, n, has_dchi=True, output_layout="face")
     fused_val = w_dyson._fused_batch_sym_dyson_program(mesh2x2, n, has_dchi=False, output_layout="face")
-    assert "cholesky" not in fused_pair.lower(h_face, chi_face, dchi_face, pref_d).as_text().lower()
-    assert "cholesky" not in fused_val.lower(h_face, chi_face, pref_d).as_text().lower()
+    for lowered in (fused_pair.lower(h_face, chi_face, dchi_face, pref_d), fused_val.lower(h_face, chi_face, pref_d)):
+        hlo = lowered.as_text().lower()
+        assert hlo.count("call @cholesky(") == 1 and "getrf" in hlo
 
     # 3. _planned_host_bank_bytes respects residence_bytes_per_rank and ignores non-host tiers
     class _FakeBankPath:

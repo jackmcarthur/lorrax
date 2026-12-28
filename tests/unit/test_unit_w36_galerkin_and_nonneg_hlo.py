@@ -164,17 +164,24 @@ def test_loewdin_local_fast_path_parity_and_sharding(mesh2x2, monkeypatch, nb, n
 
 
 def test_loewdin_routes_above_threshold_to_distributed(mesh2x2, monkeypatch):
-    """Matrices with ``n_pad > _LOEWDIN_LOCAL_MAX_N`` continue to use distributed ``eigh``."""
+    """Matrices with ``n_pad > _LOEWDIN_LOCAL_MAX_N`` leave the cached local kernel for ``distrib_la.plan``,
+    on the whole mesh exactly when ``decide_route`` finds no room for a local batch."""
+    import distrib_la
     from isdf import galerkin
 
     recorded = _pin_in_process_solves(monkeypatch)
     monkeypatch.delenv("LORRAX_FORCE_DISTRIBUTED_LA", raising=False)
     n_big = galerkin._LOEWDIN_LOCAL_MAX_N + 4  # 68, divisible by 2
     gram_np = np.broadcast_to(np.eye(n_big, dtype=np.complex128), (1, n_big, n_big)).copy()
-    inv_big, eps_big = galerkin._loewdin(_put_face(gram_np, mesh2x2), mesh_xy=mesh2x2, n_bands=n_big)
-    assert inv_big.shape == (1, n_big, n_big)
-    assert eps_big < 1e-12
-    assert any(r["op"] == "eigh" and r["backend"] == "distributed" for r in recorded)
+    decide = distrib_la.decide_route
+    for local_batch, backend in ((True, "auto"), (False, "distributed")):
+        monkeypatch.setattr(distrib_la, "decide_route", lambda *a, _l=local_batch, **k: (
+            decide(*a, **k)._replace(local_batch=_l)))
+        recorded.clear()
+        inv_big, eps_big = galerkin._loewdin(_put_face(gram_np, mesh2x2), mesh_xy=mesh2x2, n_bands=n_big)
+        assert inv_big.shape == (1, n_big, n_big)
+        assert eps_big < 1e-12
+        assert [r["backend"] for r in recorded if r["op"] == "eigh"] == [backend]
 
 
 @pytest.mark.parametrize("nb", [8, 22, 64])

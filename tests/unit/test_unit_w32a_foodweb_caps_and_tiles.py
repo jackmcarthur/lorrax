@@ -241,12 +241,11 @@ def test_response_bank_staged_coulomb_bq_gt_1_retry_and_prefetch(monkeypatch, tm
         assert ranks == [n] * nq
         # Prefetch ran for all q rows across both b_q=4 chunks (0..3, then 4..5)
         assert sorted(set(prefetched)) == list(range(nq))
-        # Both chunks failed once with _route=ROUTE_BATCH_RESHARD, then retried with donate=False!
+        # Both chunks failed once, then retried without donation on the route the stage priced.
         assert len(calls) == 4
-        assert calls[0].get("_route") == dla.ROUTE_BATCH_RESHARD
-        assert calls[1].get("donate") is False and "_route" not in calls[1]
-        assert calls[2].get("_route") == dla.ROUTE_BATCH_RESHARD
-        assert calls[3].get("donate") is False and "_route" not in calls[3]
+        assert all(c.get("_route") == dla.ROUTE_BATCH_RESHARD for c in calls)
+        assert ["donate" in c for c in calls] == [False, True, False, True]
+        assert calls[1]["donate"] is False and calls[3]["donate"] is False
         # Verify numerical reconstruction V = H^2 and H @ H^{-1} = I across all q!
         for q in range(nq):
             hq = np.asarray(h_src.read_1q(q, mesh))[0]

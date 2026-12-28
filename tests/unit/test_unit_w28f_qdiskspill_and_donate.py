@@ -600,7 +600,7 @@ def test_w28f_small_system_fast_paths(monkeypatch, tmp_path):
 
 def test_w28f_resident_compute_screening_skips_w_static_spill_when_fits(monkeypatch):
     """Under mode='resident' and est_multi_role_peak <= 0.85 * budget (or LORRAX_TIER_PIN=gpu),
-    compute_screening keeps W_static on GPU and skips release_cusolvermp_workspace."""
+    compute_screening keeps W_static on GPU and skips release_la_workspace."""
     from common import collectives, gpu_utils
     from gw import ppm_pipeline, screening
     from gw.gw_config import ComputeMode
@@ -630,7 +630,7 @@ def test_w28f_resident_compute_screening_skips_w_static_spill_when_fits(monkeypa
         release_ws_calls.append(1)
 
     monkeypatch.setattr(collectives, "spill_to_host", _spy_spill)
-    monkeypatch.setattr(ppm_pipeline, "release_cusolvermp_workspace", _spy_release_ws)
+    monkeypatch.setattr(ppm_pipeline, "release_la_workspace", _spy_release_ws)
     monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda *_a, **_k: 60e9)
 
     from dataclasses import dataclass

@@ -724,7 +724,8 @@ def test_w29_7_agree_io_error_before_collectives_across_all_disk_pole_paths(tmp_
         monkeypatch.setattr(rls, "pread_exact", _fail_on_call(0, "sub_eio"))
         with pytest.raises(RuntimeError, match="GATE io_global_commit.*sub_eio"):
             src3.read_subtile_2d(0, 4, 0, 4)
-        assert events == [("agree", "disk_poles.read_subtile.Omega:OSError")]
+        # One agreement for the tile's fields together, still before any gather.
+        assert events == [("agree", "disk_poles.read_subtile:OSError")]
     finally:
         monkeypatch.setattr(rls, "pread_exact", orig_pread)
         src3.release()

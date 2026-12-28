@@ -336,7 +336,8 @@ def test_isdf_core_unified_cq_runner_modes_parity():
         )
         np.testing.assert_allclose(c_sep, c_z, rtol=1e-13, atol=1e-13)
 
-        # 2. fuse_pad_diag=True matches exact pad-diagonal lift on last 2 indices.
+        # 2. fuse_pad_diag=True lifts the k-th pad diagonal (k = 1, 2) by scale * (1 + k / n_padded):
+        #    distinct values, since rocSOLVER's zheevd returned NaN on a degenerate pad cluster.
         pad_rows = device_put_process_local(np.array([False] * (mu - 2) + [True, True]), rep)
         inv_n = device_put_process_local(np.float64(1.0 / nk), rep)
         p_pad, _, _ = isdf_core._c_q_parent_program(
@@ -348,8 +349,8 @@ def test_isdf_core_unified_cq_runner_modes_parity():
         )
         exp_pad = c_z.copy()
         tr_scale = np.trace(c_z, axis1=-2, axis2=-1).real * (1.0 / nk)
-        exp_pad[:, mu - 2, mu - 2] += tr_scale
-        exp_pad[:, mu - 1, mu - 1] += tr_scale
+        exp_pad[:, mu - 2, mu - 2] += tr_scale * (1.0 + 1.0 / mu)
+        exp_pad[:, mu - 1, mu - 1] += tr_scale * (1.0 + 2.0 / mu)
         np.testing.assert_allclose(c_pad, exp_pad, rtol=1e-13, atol=1e-13)
 
         # 3. stream_tile=True matches per-tile slices of c_z.

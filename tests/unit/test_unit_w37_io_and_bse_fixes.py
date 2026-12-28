@@ -99,7 +99,8 @@ def test_p1_5_capped_stripe_workers_scaling_and_consumers(tmp_path, monkeypatch)
         dset = f.create_dataset("A", data=np.zeros((2, 4, 4), dtype=np.float64))
         off = int(dset.id.get_offset())
 
-    # Simulate P=576 -> capped_stripe_workers(4) == 1 across all I/O consumers.
+    # Simulate P=576 on a shared filesystem -> capped_stripe_workers(4) == 1 across all I/O consumers.
+    monkeypatch.setattr(rls, "fstype_of_path", lambda _p, *, mounts=None: "lustre")
     monkeypatch.setattr(rls, "_world_size", lambda: 576)
     monkeypatch.setattr(rls, "rank_local_stripe_policy", lambda: (1, 4 << 20))
 

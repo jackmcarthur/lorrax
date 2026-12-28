@@ -174,15 +174,15 @@ def test_publisher_worker_logs_and_publishes_tombstone_on_error(monkeypatch):
 
     monkeypatch.setattr(jcc, "_say", lambda msg: logged.append(msg))
 
-    def fake_publish(module_name, key, occurrence, *, state=None):
-        published.append((module_name, key, occurrence))
+    def fake_publish(module_name, key, occurrence, *, state=None, extra=None):
+        published.append((module_name, key, occurrence, extra))
         if len(published) == 1:
             raise ConnectionError("kv write dropped")
 
     monkeypatch.setattr(jcc, "_publish_compile_record", fake_publish)
 
     q: queue.Queue = queue.Queue()
-    q.put((state, "jit_step", "ck:abc", 7))
+    q.put((state, "jit_step", "ck:abc", 7, {"warm": 1}))
     q.put(None)
     jcc._publisher_worker(q)
 
@@ -190,9 +190,10 @@ def test_publisher_worker_logs_and_publishes_tombstone_on_error(monkeypatch):
     assert len(state.publish_errors) == 1
     assert state.publish_errors[0]["occurrence"] == 7
     assert len(published) == 2
+    assert published[0] == ("jit_step", "ck:abc", 7, {"warm": 1})
     assert published[1][0] == "jit_step"
     assert published[1][1].startswith("publish-error:ConnectionError:")
-    assert published[1][2] == 7
+    assert published[1][2:] == (7, None)
 
 
 # ---------------------------------------------------------------------------

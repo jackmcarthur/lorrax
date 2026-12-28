@@ -292,7 +292,7 @@ def test_mapped_paths_filters_non_dso_dev_shm_and_symlink_retarget(tmp_path, mon
 
     with monkeypatch.context() as mp_maps:
         mp_maps.setattr(npv, "open", lambda *a, **k: io.StringIO(maps_text), raising=False)
-        mp_maps.setattr(npv, "os", SimpleNamespace(path=SimpleNamespace(realpath=_spy_realpath)))
+        mp_maps.setattr(npv, "os", SimpleNamespace(fspath=os.fspath, path=SimpleNamespace(realpath=_spy_realpath)))
 
         found = npv._mapped_paths()
         assert found == {lib_cuda, lib_ffi, lib_ext, Path(real_rp(shm_dso_str))}

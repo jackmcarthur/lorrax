@@ -815,7 +815,14 @@ def test_w26_error_inside_on_static_q_cleans_up_slabio_and_gpu_buffers_p4(monkey
 
         # Part B: Async mock SlabIO drains q=0 write BEFORE deleting slab_0 when q=1 raises!
         fake_io = _FakeAsyncSlabIO(write_delay_s=0.05)
-        monkeypatch.setattr(slab_io, "SlabIO", lambda path, *, mode, mesh=None: fake_io)
+
+        class _SlabIOStandIn:
+            direct_posix_contig_write_allowed = staticmethod(slab_io.SlabIO.direct_posix_contig_write_allowed)
+
+            def __new__(cls, path, *, mode, mesh=None):
+                return fake_io
+
+        monkeypatch.setattr(slab_io, "SlabIO", _SlabIOStandIn)
         calls["n"] = 0
         V_sp2 = dataclasses.replace(V_q, values=collectives.spill_to_q_host(V_q.values, delete=False))
         with pytest.raises(RuntimeError, match="injected _on_static_q failure at q=1"):

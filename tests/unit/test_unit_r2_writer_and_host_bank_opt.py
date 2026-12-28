@@ -519,8 +519,9 @@ def test_f1_bounded_page_cache_eviction_and_direct_io_floor(mesh2x2, tmp_path, m
         finally:
             cw_e.close(fsync=False, agree_errors=False, commit=False)
 
-    # (c) StreamedBank(kind="file") / _Store keeps direct=True for total_bytes >= 256 MiB
-    #     even when _should_evict_page_cache() is False.
+    # (c) On a shared filesystem StreamedBank(kind="file") / _Store keeps direct=True for
+    #     total_bytes >= 256 MiB even when _should_evict_page_cache() is False; node-local
+    #     scratch stays buffered until host RAM is under pressure.
     seen_direct: list[tuple[int, bool]] = []
     orig_rls_init = rls.RankLocalScratchFile.__init__
 
@@ -532,10 +533,11 @@ def test_f1_bounded_page_cache_eviction_and_direct_io_floor(mesh2x2, tmp_path, m
         mp.setattr(srank, "_should_evict_page_cache", lambda **kw: False)
         mp.setattr(srank, "_UNEVICTED_DIRTY_CAP_BYTES", 4096)
         mp.setattr(rls.RankLocalScratchFile, "__init__", _spy_rls_init)
-        st_small = srank._Store(tmp_path / "f1_small_file", 2048, "file")
-        st_large = srank._Store(tmp_path / "f1_large_file", 4096, "file")
+        st_small = srank._Store(tmp_path / "f1_small_file", 2048, "file", shared_fs=True)
+        st_large = srank._Store(tmp_path / "f1_large_file", 4096, "file", shared_fs=True)
+        st_local = srank._Store(tmp_path / "f1_local_file", 4096, "file", shared_fs=False)
         try:
-            assert seen_direct == [(2048, False), (4096, True)]
+            assert seen_direct == [(2048, False), (4096, True), (4096, False)]
         finally:
             st_small.close()
             st_large.close()

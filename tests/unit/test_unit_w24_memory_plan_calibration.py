@@ -194,25 +194,36 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     assert "host" in w_t12.bottleneck.lower() and "local-batch" not in w_t12.bottleneck.lower()
     assert w_t12.peak_bytes < 63.4e9
 
-    # Aud3 #11 / Wave 25B / Wave 27: ROCm & CPU Sigma must include zero CUDA cuFFTDx scratch;
-    # on axis layout ROCm uses MFMA conj_on_load=True (saving 16*n_parent*ns*nb*(mu/py) = 3.355 GB
-    # vs CPU's pre-conjugated right operand), so at budget=66.35 GB ROCm fits axis (64.44 GB)
-    # while CPU falls back to face (57.73 GB). Verify exact face equality (zero CUDA scratch),
-    # exact axis conj_on_load delta, and exact memory_plan <-> stage_inventory parity on ROCm.
-    from gw.stage_inventory import _sigma_new
+    # Aud3 #11 / Wave 25B / Wave 27 / Wave 40: ROCm & CPU Sigma include zero CUDA cuFFTDx scratch.
+    # ROCm's k-box kernel transforms the parent W itself: no W_prep stack (16 nk R nu), but the
+    # split-arm scratch of that kernel instead; the CPU route has the stack and no scratch.  On axis
+    # layout ROCm also loads the right operand conjugated (conj_on_load), saving
+    # 16*n_parent*ns*nb*(mu/py) = 3.355 GB vs CPU's pre-conjugated copy.  Verify both differences to
+    # the byte, and exact memory_plan <-> stage_inventory parity on ROCm.
+    from ffi.fft import kdft_kbox_wparent_scratch_bytes
+    from gw.ppm_tau_kernel import sigma_row_plan
+    from gw.stage_inventory import _sigma_new, _sigma_platform_spec
     d_bigk = Deck(
         nk=3072, n_parent=512, nq=512, ns=1, nb=200, nb_qp=40, ng=10000,
         fft=(32, 32, 32), nmu=4096, kgrid=(16, 16, 12), trs=True, sys_dim=3,
         compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
     )
+    _, _, sizes, fused_w, _, cuts_fn, _ = _sigma_platform_spec(
+        d_bigk, 4, static=False, platform="ROCM", mesh_shape=(2, 2))
+    assert fused_w is True
+    R, _windows = sigma_row_plan(**sizes, cuts=cuts_fn, fused_w=fused_w)
+    pairs = int(R) * (d_bigk.nmu // 2)
+    kbox_scratch = kdft_kbox_wparent_scratch_bytes(d_bigk.kgrid, d_bigk.ns, pairs)
+    assert kbox_scratch > 0
+    rocm_kernel = float(kbox_scratch - 16 * d_bigk.nk * pairs)
     assert _sigma_new(d_bigk, 4, static=False, sum_layout="face", platform="ROCM", mesh_shape=(2, 2)) == (
-        _sigma_new(d_bigk, 4, static=False, sum_layout="face", platform="CPU", mesh_shape=(2, 2))
+        _sigma_new(d_bigk, 4, static=False, sum_layout="face", platform="CPU", mesh_shape=(2, 2)) + rocm_kernel
     )
     conj_b_saving = float(16 * d_bigk.n_parent * d_bigk.ns * d_bigk.nb * (d_bigk.nmu // 2))
     assert (
         _sigma_new(d_bigk, 4, static=False, sum_layout="axis", platform="CPU", mesh_shape=(2, 2))
         - _sigma_new(d_bigk, 4, static=False, sum_layout="axis", platform="ROCM", mesh_shape=(2, 2))
-    ) == conj_b_saving
+    ) == conj_b_saving - rocm_kernel
     inv_rocm = stage_prices(d_bigk, 4, budget=66.35e9, mesh_shape=(2, 2), platform="ROCM")
     plan_rocm = mp.build_gw_memory_plan(
         nk=3072, n_parent=512, nq_irr=512, nb_sigma=40, nb_chi=200, n_mu=4096, nspinor=1,
@@ -237,13 +248,13 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     assert min(p.bytes() for _, p in inv_rocm_70["Sigma tau sweep"]) <= 0.84 * 70.0e9
     assert min(p.bytes() for _, p in inv_cpu_70["Sigma tau sweep"]) <= 70.0e9
     # At 85 GB budget (0.84*85 = 71.4 GB > 66.12 GB) both ROCm and CPU stay in 1x1 axis
-    # layout and differ by exactly conj_b_saving.
+    # layout and differ by exactly the conjugated copy less ROCm's kernel term.
     inv_rocm_85 = stage_prices(d_bigk, 4, budget=85.0e9, mesh_shape=(2, 2), platform="ROCM")
     inv_cpu_85 = stage_prices(d_bigk, 4, budget=85.0e9, mesh_shape=(2, 2), platform="CPU")
     assert (
         min(p.bytes() for _, p in inv_cpu_85["Sigma tau sweep"])
         - min(p.bytes() for _, p in inv_rocm_85["Sigma tau sweep"])
-    ) == conj_b_saving
+    ) == conj_b_saving - rocm_kernel
 
 
 def test_w24h_1q_gtile_b_host_staged_promotion_and_host_peak():

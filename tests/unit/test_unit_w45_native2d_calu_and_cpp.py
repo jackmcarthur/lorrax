@@ -1110,13 +1110,14 @@ int main() {
         assert((*info)["cb_nodes"] == "16");
         MPI_Info_free(&info);
     }
-    // 4. LORRAX_PHDF5_STRIPE_COUNT=0 must NEVER set cb_nodes=0!
+    // 4. LORRAX_PHDF5_STRIPE_COUNT=0 leaves the file layout alone and must NEVER set cb_nodes=0!
     {
         setenv("LORRAX_PHDF5_STRIPE_COUNT", "0", 1);
         MPI_Info info = nullptr;
         MPI_Info_create(&info);
         populate_stripe_hints(16, 0, info);
-        assert((*info)["striping_factor"] == "0");
+        assert(info->count("striping_factor") == 0);
+        assert(info->count("striping_unit") == 0);
         assert((*info)["cb_nodes"] == "16");
         MPI_Info_free(&info);
         unsetenv("LORRAX_PHDF5_STRIPE_COUNT");

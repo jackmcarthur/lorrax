@@ -50,6 +50,7 @@ Covers:
 from __future__ import annotations
 
 import ast
+import shutil
 import time
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -405,6 +406,8 @@ def test_wfn_loader_contiguous_posix_fast_path_and_prefetch_bit_exact(tmp_path):
     # 2d. Chunked HDF5 WFN.h5 -> _ensure_contig_handle() returns None & transparently falls back
     chunked_path = tmp_path / "WFN_chunked.h5"
     _copy_wfn_chunked(wfn_path, chunked_path)
+    # A magnetic spinor WFN is refused without the QE schema that types its antiunitary operations.
+    shutil.copy(wfn_path.with_name("data-file-schema.xml"), tmp_path)
     with WfnLoader(chunked_path, mesh=mesh, backend="eager") as w_ck_ref, \
          WfnLoader(chunked_path, mesh=mesh, backend="phdf5") as w_ck:
         assert w_ck._ensure_contig_handle() is None
