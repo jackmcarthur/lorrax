@@ -586,10 +586,32 @@ def test_atom_kernel_program_cuda_hlo_has_no_vmap_unconditional_jacobi_or_callba
             lowering_platforms=("cuda",)).as_text("hlo")
     btm._atom_kernel_program.cache_clear()
     entry_cuda = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_cuda, re.S).group(1)
-    # Exactly 2 conditionals (the two eigh_local CUDA Jacobi retries); zero _chol_or_eigh_whiten lax.cond!
-    assert entry_cuda.count("conditional(") == 2
-    for tok in ("syevj", "heevj", "jacobi", "callback"):
+    # 3 conditionals in ENTRY main for n_s=16 < n_cols=60: 1 batched_chol_qr2 on v0 + 2 eigh_local retries.
+    assert entry_cuda.count("conditional(") == 3
+    for tok in ("syevj", "heevj", "jacobi", "callback", "gesvd", "geqrf"):
         assert tok not in entry_cuda.lower(), f"unexpected {tok} in ENTRY main"
+
+    # For production-like n_s=128 >= n_cols=60, both batched_chol_qr2 calls stay in conditional fast paths.
+    args_128 = (
+        jax.ShapeDtypeStruct((n_local, 128), jnp.float64),
+        jax.ShapeDtypeStruct((2, n_i, ns, n_local), jnp.complex128),
+        jax.ShapeDtypeStruct((n_sets, n_i), jnp.float64),
+        jax.ShapeDtypeStruct((n_i,), jnp.float64),
+        jax.ShapeDtypeStruct((n_b3, 128), jnp.float64),
+        jax.ShapeDtypeStruct((3, ns, ns, n_b3, n_b3), jnp.complex128),
+        jax.ShapeDtypeStruct((), jnp.float64),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(le, "_process_leg_key", lambda: "CUDA")
+        mp.setattr(rc, "_traced_notice_callback_safe", lambda: False)
+        btm._atom_kernel_program.cache_clear()
+        hlo_128 = btm._atom_kernel_program(n_local, n_probe, rank).trace(*args_128).lower(
+            lowering_platforms=("cuda",)).as_text("hlo")
+    btm._atom_kernel_program.cache_clear()
+    entry_128 = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_128, re.S).group(1)
+    assert entry_128.count("conditional(") == 4
+    for tok in ("syevj", "heevj", "jacobi", "callback", "gesvd", "geqrf"):
+        assert tok not in entry_128.lower(), f"unexpected {tok} in ENTRY main (n_s=128)"
 
     with monkeypatch.context() as mp:
         mp.setattr(le, "_process_leg_key", lambda: "CUDA")
@@ -599,10 +621,11 @@ def test_atom_kernel_program_cuda_hlo_has_no_vmap_unconditional_jacobi_or_callba
         hlo_cb = btm._atom_kernel_program(n_local, n_probe, rank).lower(*args).as_text("hlo")
     btm._atom_kernel_program.cache_clear()
     entry_cb = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_cb, re.S).group(1)
-    assert entry_cb.count("conditional(") == 2
+    assert entry_cb.count("conditional(") == 3
     assert "callback" not in entry_cb.lower()
 
-    # _local_functions_batched_program is 100% branchless (0 conditional, 0 eigh) in CUDA HLO!
+    # _local_functions_batched_program uses batched_chol_qr2 (2 conditionals: power loop + final;
+    # zero unconditional geqrf in ENTRY main, zero eigh anywhere).
     loc_args = (
         jax.ShapeDtypeStruct((4, 2, n_i, ns, n_s), jnp.float64),
         jax.ShapeDtypeStruct((4, n_s, 3), jnp.float64),
@@ -618,7 +641,10 @@ def test_atom_kernel_program_cuda_hlo_has_no_vmap_unconditional_jacobi_or_callba
     hlo_loc = btm._local_functions_batched_program(n_local, True).trace(*loc_args).lower(
         lowering_platforms=("cuda",)).as_text("hlo")
     btm._local_functions_batched_program.cache_clear()
-    assert hlo_loc.count("conditional(") == 0
+    entry_loc = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_loc, re.S).group(1)
+    assert hlo_loc.count("conditional(") == 2 and entry_loc.count("conditional(") == 1
+    assert "geqrf" not in entry_loc.lower()
+    assert "syev" not in hlo_loc.lower() and "eigh" not in hlo_loc.lower()
 
 
 def test_sphere_kernels_with_local_only_atom_alongside_nonlocal_atom():
@@ -1254,12 +1280,13 @@ def test_r3_lane3_ill_conditioned_atom_kernel_qr_overlap_cap_and_nan_metrics(mon
             assert np.isfinite(arr).all(), f"non-finite {key_name} for n_s={n_s_ic}"
         assert float(out["kernel_err"][0]) < 1.0e-6
 
-    # Also verify rank-deficient _orth_tilde_chol remains strictly finite.
+    # Verify dead custom helpers were deleted and rank-deficient _orth_tilde_qr stays finite.
+    for dead_name in ("_chol_whiten_branchless", "_orth_tilde_chol", "_inverse_root"):
+        assert not hasattr(btm, dead_name), f"dead helper {dead_name} should be removed"
     rank_def = jnp.zeros((2, 16, 64), dtype=jnp.float64).at[:, :3, :16].set(
         jnp.asarray(rng.standard_normal((2, 3, 16))))
-    orth_c = btm._orth_tilde_chol(rank_def, 16)
     orth_q = btm._orth_tilde_qr(rank_def, 16)
-    assert np.isfinite(np.asarray(orth_c)).all() and np.isfinite(np.asarray(orth_q)).all()
+    assert np.isfinite(np.asarray(orth_q)).all()
 
     # 2. P1-2: _max_atom_projector_overlap_device caps blocks accounting for n_beta (ua/ub + part).
     n_at_ov, n_beta_ov, n_s_ov, n_r_ov = 12, 24, 32, 128
@@ -1387,3 +1414,226 @@ def test_r3_lane3_ill_conditioned_atom_kernel_qr_overlap_cap_and_nan_metrics(mon
                 want_v += d_ref[n_p, 0] * pp + 2.0 * d_ref[n_p, 1] * pr + d_ref[n_p, 2] * rr
         want_v /= (N**3) ** 2
         np.testing.assert_allclose(got_v, want_v, rtol=1e-13, atol=1e-13 * np.abs(want_v).max())
+
+
+def test_r4_orth_tilde_qr_uses_batched_chol_qr2_and_matches_exact_qr(monkeypatch):
+    """_orth_tilde_qr routes through distrib_la.batched_chol_qr2 and matches exact QR (< 1e-13)
+    across full-rank, rank-deficient, ill-conditioned, n_s < n_local, and all-zero atoms."""
+    import distrib_la
+
+    rng = np.random.default_rng(20261228)
+    calls = []
+    real_chol_qr2 = distrib_la.batched_chol_qr2
+
+    def _spy_chol_qr2(a, **kw):
+        calls.append((tuple(int(d) for d in a.shape), dict(kw)))
+        return real_chol_qr2(a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(distrib_la, "batched_chol_qr2", _spy_chol_qr2)
+
+        # 1. Full-rank well-conditioned batch (hits CholQR2 fast path)
+        a_full = rng.standard_normal((3, 12, 48))
+        got_full = np.asarray(btm._orth_tilde_qr(jnp.asarray(a_full), 12))
+        assert got_full.shape == (3, 12, 48)
+        for i in range(3):
+            q_ref = np.linalg.qr(a_full[i].T, mode="reduced")[0].T
+            np.testing.assert_allclose(got_full[i] @ got_full[i].T, np.eye(12), atol=1e-13)
+            np.testing.assert_allclose(got_full[i].T @ got_full[i], q_ref.T @ q_ref, atol=1e-13)
+
+        # 2. Rank-deficient batch (automatic QR fallback inside batched_chol_qr2)
+        a_rd = np.zeros((2, 12, 48))
+        a_rd[:, :4, :] = rng.standard_normal((2, 4, 48))
+        got_rd = np.asarray(btm._orth_tilde_qr(jnp.asarray(a_rd), 12))
+        assert got_rd.shape == (2, 12, 48) and np.isfinite(got_rd).all()
+        for i in range(2):
+            q_ref = np.linalg.qr(a_rd[i].T, mode="reduced")[0].T
+            np.testing.assert_allclose(got_rd[i] @ got_rd[i].T, np.eye(12), atol=1e-13)
+            # Row span contains the 4 nonzero rows identically to exact QR.
+            proj = got_rd[i].T @ got_rd[i]
+            np.testing.assert_allclose(a_rd[i] @ proj, a_rd[i], atol=1e-13)
+            np.testing.assert_allclose(got_rd[i, :4].T @ got_rd[i, :4], q_ref[:4].T @ q_ref[:4], atol=1e-13)
+
+        # 3. Ill-conditioned (kappa = 1e12)
+        u_ic, _ = np.linalg.qr(rng.standard_normal((48, 10)))
+        v_ic, _ = np.linalg.qr(rng.standard_normal((10, 10)))
+        a_ic = ((u_ic * np.geomspace(1.0, 1e-12, 10)) @ v_ic.T).T[None]
+        got_ic = np.asarray(btm._orth_tilde_qr(jnp.asarray(a_ic), 10))
+        q_ic_ref = np.linalg.qr(a_ic[0].T, mode="reduced")[0].T
+        np.testing.assert_allclose(got_ic[0] @ got_ic[0].T, np.eye(10), atol=1e-13)
+        np.testing.assert_allclose(got_ic[0].T @ got_ic[0], q_ic_ref.T @ q_ic_ref, atol=1e-13)
+
+        # 4. n_s < n_local (zero-padded trailing rows)
+        a_small = rng.standard_normal((2, 12, 7))
+        got_small = np.asarray(btm._orth_tilde_qr(jnp.asarray(a_small), 12))
+        assert got_small.shape == (2, 12, 7)
+        for i in range(2):
+            np.testing.assert_allclose(got_small[i, :7] @ got_small[i, :7].T, np.eye(7), atol=1e-13)
+            np.testing.assert_array_equal(got_small[i, 7:], 0.0)
+
+        # 5. Mixed live + all-zero (dead/local-only) atom + NaN propagation
+        a_mix = np.stack([a_full[0], np.zeros((12, 48))], axis=0)
+        got_mix = np.asarray(btm._orth_tilde_qr(jnp.asarray(a_mix), 12))
+        np.testing.assert_allclose(got_mix[0] @ got_mix[0].T, np.eye(12), atol=1e-13)
+        np.testing.assert_array_equal(got_mix[1], 0.0)
+
+        a_nan = np.stack([a_full[0], np.full((12, 48), np.nan)], axis=0)
+        got_nan = np.asarray(btm._orth_tilde_qr(jnp.asarray(a_nan), 12))
+        np.testing.assert_allclose(got_nan[0] @ got_nan[0].T, np.eye(12), atol=1e-13)
+        assert np.isnan(got_nan[1]).all()
+
+    assert len(calls) == 6 and all(kw.get("return_r") is False for _, kw in calls)
+
+
+def test_r4_atom_kernel_body_batch_parity_and_edge_cases():
+    """Direct QR + Jordan-Wielandt dilation eliminates 10^4x normal-equation amplification:
+    a_batch=1 vs a_batch=2 parity (< 1e-12) across n_s > m_dim and n_s <= m_dim, plus
+    n_s < rank, local-only (c == 0) zero padding, and NaN propagation."""
+    rng = np.random.default_rng(20261229)
+
+    # 1. a_batch=1 vs a_batch=2 parity on ill-conditioned spectrum crossing old 3.16e-7 cliff,
+    #    in BOTH n_s > m_dim and n_s <= m_dim regimes.
+    for label, n_s_c, n_loc_c, n_b_c, rank_c in (
+        ("n_s>m_dim", 128, 6, 9, 32),    # m_dim = 54 < n_s = 128
+        ("n_s<=m_dim", 48, 8, 9, 32),    # m_dim = 72 >= n_s = 48
+    ):
+        n_i_c, n_sets_c = 6, 2
+        phi = np.zeros((2, n_loc_c, n_s_c))
+        b_arr = np.zeros((2, n_b_c, n_s_c))
+        for a in range(2):
+            qp, _ = np.linalg.qr(rng.standard_normal((n_s_c, n_loc_c)))
+            qb, _ = np.linalg.qr(rng.standard_normal((n_s_c, n_b_c)))
+            # Deliberately place modes spanning 1.0 .. 1e-7 across old ev/ev[0] ~ 1e-13 cliff!
+            phi[a] = (qp * np.geomspace(1.0, 1.0e-7, n_loc_c)).T
+            b_arr[a] = (qb * np.geomspace(1.0, 1.0e-4, n_b_c)).T
+        g_arr = (rng.standard_normal((2, 2, n_i_c, 1, n_loc_c))
+                 + 1j * rng.standard_normal((2, 2, n_i_c, 1, n_loc_c)))
+        c_raw = rng.standard_normal((2, 3, 1, 1, n_b_c, n_b_c))
+        c_arr = (0.5 * (c_raw + np.swapaxes(c_raw, -1, -2))).astype(np.complex128)
+        w_arr = rng.uniform(0.1, 1.0, size=(n_sets_c, n_i_c))
+        sh_arr = rng.uniform(0.5, 2.0, size=(n_i_c,))
+        nr = jnp.asarray(float(N**3))
+
+        fn = btm._atom_kernel_program(n_loc_c, 16, rank_c, phi_is_weighted=False)
+        o2 = fn(jnp.asarray(phi), jnp.asarray(g_arr), jnp.asarray(w_arr),
+                jnp.asarray(sh_arr), jnp.asarray(b_arr), jnp.asarray(c_arr), nr)
+        for a in range(2):
+            o1 = fn(jnp.asarray(phi[a:a + 1]), jnp.asarray(g_arr[a:a + 1]),
+                    jnp.asarray(w_arr), jnp.asarray(sh_arr),
+                    jnp.asarray(b_arr[a:a + 1]), jnp.asarray(c_arr[a:a + 1]), nr)
+            for p in range(n_sets_c):
+                for kap in range(3):
+                    m2 = np.asarray(o2["basis"][a] @ o2["kernel"][a, p, kap] @ o2["basis"][a].T)
+                    m1 = np.asarray(o1["basis"][0] @ o1["kernel"][0, p, kap] @ o1["basis"][0].T)
+                    rel = np.linalg.norm(m2 - m1) / max(np.linalg.norm(m2), 1.0e-30)
+                    assert rel < 1.0e-12, f"{label} atom={a} set={p} kap={kap}: rel={rel:.3e}"
+
+    # 2. Toy crystal P=4 (a_batch=1) vs P=1 (a_batch=2) parity must be < 1e-12 (was ~6.4e-10).
+    toy = _toy(1)
+    ham, points = _hamiltonian(toy, 3.3, True)
+    n = len(toy.f)
+    weights = np.broadcast_to(toy.f, (2, n)).reshape(1, -1) / len(toy.states)
+    u_list = [np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index])
+              for g in _functions(toy, ham)]
+    u = np.moveaxis(np.concatenate(u_list, axis=1), 3, 0)
+    n_s = u.shape[-1]
+    idx_pad = np.zeros((2, n_s), dtype=np.int32)
+    pos_pad = np.zeros((2, n_s, 3), dtype=np.float64)
+    b_list, c_list = [], []
+    for a, (idx, pos) in enumerate(points):
+        b, c = btm.nonlocal_powers(_beta_g(np.zeros(3), a).reshape(4, -1), np.arange(N**3),
+                                   toy.e[a], jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
+        pad = n_s - len(idx)
+        idx_pad[a, :len(idx)] = idx
+        pos_pad[a, :len(idx)] = pos
+        b_list.append(np.pad(b.real, ((0, 0), (0, pad))))
+        c_list.append(c)
+        u[a, ..., len(idx):] = 0.0
+    k_of = np.repeat(np.arange(len(toy.kpts)), n)
+    band_of = np.tile(np.arange(n), len(toy.kpts))
+    eps = np.concatenate([st[4] for st in toy.states])
+    own_p1 = btm.OwnAtoms((0, 1), idx_pad, pos_pad,
+                          jnp.asarray(np.stack(b_list)), jnp.asarray(np.stack(c_list)))
+    b_p1, k_p1, _, _ = btm.sphere_kernels(
+        (np.array(toy.kpts), k_of, eps, jnp.asarray(u)), own_p1,
+        n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s, weights=weights, band_of=band_of,
+        gathered_index_pos=(idx_pad, pos_pad))
+    p1_rank = int(b_p1.basis.shape[-1])
+    for a in range(2):
+        own_r = btm.OwnAtoms((a,), idx_pad[a:a + 1], pos_pad[a:a + 1],
+                             jnp.asarray(b_list[a:a + 1]), jnp.asarray(c_list[a:a + 1]))
+        br, kr, _, _ = btm.sphere_kernels(
+            (np.array(toy.kpts), k_of, eps, jnp.asarray(u[a:a + 1])), own_r,
+            n_atoms=1, n_r=N**3, e_ref=E_REF, n_s=n_s, weights=weights, band_of=band_of,
+            reduce=lambda val, op: max(val, p1_rank) if (op == "max" and isinstance(val, int)) else val,
+            gather=lambda vals, _nums: np.stack(vals),
+            gathered_index_pos=(idx_pad[:1], pos_pad[:1]))
+        for kap in range(3):
+            m_p1 = b_p1.basis[a] @ k_p1[0, kap, a] @ b_p1.basis[a].T
+            m_p4 = br.basis[0] @ kr[0, kap, 0] @ br.basis[0].T
+            rel = np.linalg.norm(m_p4 - m_p1) / np.linalg.norm(m_p1)
+            assert rel < 1.0e-12, f"Toy P=4 vs P=1 atom={a} kap={kap}: rel={rel:.3e}"
+
+    # 3. n_s < rank AND all-zero c (local-only atom) edge cases: finite, exact zero-padded shapes.
+    n_s_e, n_loc_e, n_b_e, rank_e, n_i_e, n_sets_e = 10, 4, 6, 24, 5, 2
+    phi_e = rng.standard_normal((2, n_loc_e, n_s_e))
+    b_e = rng.standard_normal((2, n_b_e, n_s_e))
+    g_e = rng.standard_normal((2, 2, n_i_e, 1, n_loc_e)) + 1j * rng.standard_normal((2, 2, n_i_e, 1, n_loc_e))
+    c_raw_e = rng.standard_normal((2, 3, 1, 1, n_b_e, n_b_e))
+    c_e = (0.5 * (c_raw_e + np.swapaxes(c_raw_e, -1, -2))).astype(np.complex128)
+    c_e[1] = 0.0  # atom 1 is local-only (c == 0, non-zero b/phi)
+    w_e = rng.uniform(0.1, 1.0, size=(n_sets_e, n_i_e))
+    sh_e = rng.uniform(0.5, 2.0, size=(n_i_e,))
+    out_e = btm._atom_kernel_body(
+        jnp.asarray(phi_e), jnp.asarray(g_e), jnp.asarray(w_e), jnp.asarray(sh_e),
+        jnp.asarray(b_e), jnp.asarray(c_e), jnp.asarray(float(N**3)),
+        n_local=n_loc_e, n_probe=8, rank=rank_e, phi_is_weighted=False,
+    )
+    assert out_e["basis"].shape == (2, n_s_e, rank_e)
+    assert out_e["kernel"].shape == (2, n_sets_e, 3, rank_e, rank_e)
+    assert out_e["fold"].shape == (2, n_loc_e, n_b_e, rank_e)
+    for k_name in ("basis", "kernel", "weight", "fold", "kernel_err"):
+        assert np.isfinite(np.asarray(out_e[k_name])).all(), f"non-finite {k_name}"
+    # Atom 0 has at most n_s_e=10 active modes; trailing columns are exact zero.
+    np.testing.assert_allclose(np.asarray(out_e["weight"][0, n_s_e:]), 0.0, atol=1e-14)
+    # Atom 1 (c == 0) has strictly zero basis, kernel, fold, and kernel_err.
+    np.testing.assert_array_equal(np.asarray(out_e["basis"][1]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_e["kernel"][1]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_e["fold"][1]), 0.0)
+    assert float(out_e["kernel_err"][1]) == 0.0
+
+
+def test_r4_atom_state_values_tile_units_equal_width_chunking(monkeypatch):
+    """atom_state_values uses runtime.tiles.tile_units with equal-width clamped chunks
+    (1 unique batch shape / 1 compile even when n_own % chunk != 0) and exact parity (< 1e-13)."""
+    import runtime.tiles as tiles
+
+    rng = np.random.default_rng(20261230)
+    n_at, n_own, n_i, n_loc, n_b, r, n_e, ns = 5, 7, 8, 5, 6, 4, 2, 1
+    own = (0, 1, 2, None, 3, 4, None)
+    pull = rng.standard_normal((n_e, 3, n_at, r, r))
+    fold = rng.standard_normal((n_own, n_loc, n_b, r))
+    c_arr = (rng.standard_normal((n_own, 3, ns, ns, n_b, n_b))
+             + 1j * rng.standard_normal((n_own, 3, ns, ns, n_b, n_b)))
+    g_arr = (rng.standard_normal((n_own, 2, n_i, ns, n_loc))
+             + 1j * rng.standard_normal((n_own, 2, n_i, ns, n_loc)))
+    shift = rng.uniform(0.2, 2.0, size=(n_i,))
+    states = btm.AtomStates(own, jnp.asarray(g_arr), jnp.asarray(fold), jnp.asarray(c_arr), shift, N**3)
+
+    ref = btm.atom_state_values(jnp.asarray(pull), states)
+    seen_shapes = []
+    real_prog = btm._atom_values_batched_program()
+
+    def _spy_prog(pull_d, idx_d, fold_d, c_d, g_d, sh_d, mask_d, inv_nr2):
+        seen_shapes.append(int(idx_d.shape[0]))
+        return real_prog(pull_d, idx_d, fold_d, c_d, g_d, sh_d, mask_d, inv_nr2)
+
+    # Shrink TILE_BYTES so tile_units picks chunk = 3 for n_own = 7 (non-multiple: 3 chunks of width 3).
+    with monkeypatch.context() as mp:
+        mp.setattr(tiles, "TILE_BYTES", 3 * (16 * n_e * 3 * r * r + 8 * n_e * 3 * n_loc * n_b * r
+                                             + 16 * 3 * n_loc * n_b * r + 16 * n_e * 6 * n_loc * n_loc
+                                             + 16 * n_e * 5 * n_i * n_loc + 16 * 3 * n_b * n_b))
+        mp.setattr(btm, "_atom_values_batched_program", lambda: _spy_prog)
+        got = btm.atom_state_values(jnp.asarray(pull), states)
+    assert len(seen_shapes) >= 2 and len(set(seen_shapes)) == 1, seen_shapes
+    np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13 * np.abs(ref).max())
