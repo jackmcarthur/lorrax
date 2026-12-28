@@ -348,7 +348,9 @@ class Preparation:
                         self.stored.put(row, rows, stored.get_device(
                             row * self.n_q + rows.start, row * self.n_q + rows.stop))
                 stored.release()
-        self.crystal = self.potentials.crystal = whole_atoms(self.crystal)
+        # Keep ShardedProjectors and ShardedAtoms distributed (Closure differentiates
+        # orbital_functions_sharded directly); drop only closure-moment intermediates.
+        self.crystal = self.potentials.crystal = replace(self.crystal, sets=[], atom_states=None)
         #: Whether time reversal holds AND q and -q are both in the sum (or all q are TRIM):
         #: then time reversal maps every term at (k, q) to its conjugate at (-k, -q).
         all_trim = all(int(row) == int(self.q_neg[int(row)]) for row in self.qids)

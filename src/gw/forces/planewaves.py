@@ -33,8 +33,16 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import everywhere, here
-from ..band_tail_fields import (
-    _apply_face_to_wave_rows, _compiled, _from_real_rows, _mirrored, _padded, _pair_real, _unpair, _wave_chunks)
+from ..wave_rows import (
+    apply_face_to_wave_rows as _apply_face_to_wave_rows,
+    compiled as _compiled,
+    from_real_rows as _from_real_rows,
+    mirrored as _mirrored,
+    padded as _padded,
+    pair_real_rows as _pair_real,
+    unpair_rows as _unpair,
+    wave_chunks as _wave_chunks,
+)
 
 ROWS = P(None, ("x", "y"), None)
 FACE = P(None, "x", "y")
