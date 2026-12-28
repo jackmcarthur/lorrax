@@ -31,6 +31,10 @@ forces_only = true
 restart     = true
 ```
 
+With `head_correction = "full"`, the default, the forces hold the [cell of the k grid around Γ](../theory/rpa-forces.md#head). It falls as one over the
+number of k points, but on a coarse grid it can be the largest part of the correction, and with a small gap at Γ it means nothing
+there. Check the forces on two grids. Excitons do not contain it, single electrons and holes do.
+
 ## Excited states {#excited}
 
 Three runs, each on the files of the one before.

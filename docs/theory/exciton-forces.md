@@ -66,13 +66,15 @@ poles of $W$ are never needed.
   imaginary part of $S$ at a few points $z_j=a_j+1.5\,i\eta$ next to the real axis. Then $\eta$ is
   `sigma_regularization_ev`, for every pair of all carriers.
 * **Points.** Seen from $y$, at the height $\eta$ over the real axis, the best sum over these samples misses a pole by
-  the factor $\prod_j\vert(y-z_j)/(y-\bar z_j)\vert$. Each new point goes where this is largest, until it is below 1 %.
+  the factor $\prod_j\vert(y-z_j)/(y-\bar z_j)\vert$. Each new point goes where this is largest, until it is below 0.1 %.
 * **Windows.** Only an internal state that lies closer to the band edge than the carrier can cross. If electrons lie
   deep, the internal electrons up to 0.15 Ry above the highest of them get a window of their own with complex
   times. For deep holes the internal holes get one. All other states share a window that needs the
   imaginary frequencies only.
-* **Weights.** One least-squares fit per window gives the $c_{ls}$. It is damped, because large weights of opposite
-  sign would amplify the errors of the samples.
+* **Weights.** One least-squares fit per window gives the $c_{ls}$, with the same relative error next to a pole as far
+  from it. The forces need the slope of the fitted function in $X$, and next to a pole the slope is about $\ln(1/{\rm error})$ times
+  less accurate than the value. So a rule that gives $\Sigma_c$ to 0.1 meV can still miss its slope by 10 %. The fit is damped, because large
+  weights of opposite sign would amplify the errors of the samples.
 
 At the $z_j$ the response has the form (RF 6) with complex times, so $e^{it(\varepsilon_a-\varepsilon_i)}$ still separates.
 
