@@ -1854,3 +1854,421 @@ def test_wyckoff_sphere_kernels_multirank_simulation_and_equivariance():
     np.testing.assert_allclose(np.asarray(ker_p4), k_w, atol=1e-13)
     assert hasattr(collectives, "broadcast_from_process")
 
+
+def test_lane_a3_fused_wyckoff_compile_count_multirank_shard_map_and_tiling(cpu_mesh_2x2, monkeypatch):
+    """Fused single-shard_map Wyckoff sphere_kernels compiles <= 1 program per tier (not 17!),
+    matches P=4 shard_map vs P=1 (< 1e-12) and full-BZ (< 1e-5), tiles k_chunk & single_chunk=False,
+    handles multi-orbit crystals (n_reps > 1), and enforces projector-reality / NaN / rank gates."""
+    import re
+    from types import SimpleNamespace
+    import distrib_la
+    import runtime.tiles as tiles
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import put_local_device_shards
+    from symmetry_maps import (
+        SymMaps,
+        build_wyckoff_atom_orbits,
+        recover_atomic_space_group,
+        star_wedge_rows,
+        symmetrized_sphere_points,
+    )
+
+    def _build_fcc_problem(atom_z_list, *, seed=1234):
+        a = 8.0
+        avec = 0.5 * a * np.array([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]], dtype=np.float64)
+        bvec = 2.0 * np.pi * np.linalg.inv(avec).T
+        atom_crys = np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]], dtype=np.float64)
+        atom_z = np.array(atom_z_list, dtype=np.int32)
+        grid = (8, 8, 8)
+        n_r = int(np.prod(grid))
+        R, _, tau_frac = recover_atomic_space_group(avec, atom_crys, atom_z)
+        n_spatial = int(R.shape[0])
+        kg = np.array([2, 2, 2], dtype=np.int32)
+        kx, ky, kz = np.meshgrid(np.arange(2) / 2.0, np.arange(2) / 2.0, np.arange(2) / 2.0, indexing="ij")
+        full_kpts = np.stack([kx.ravel(), ky.ravel(), kz.ravel()], axis=1)
+        ops_k = np.concatenate([np.transpose(R, (0, 2, 1)), -np.transpose(R, (0, 2, 1))], axis=0)
+        seen = np.zeros(len(full_kpts), dtype=bool)
+        ibz_rows = []
+        for idx in range(len(full_kpts)):
+            if seen[idx]:
+                continue
+            ibz_rows.append(idx)
+            imgs = np.mod(full_kpts[idx] @ np.transpose(ops_k, (0, 2, 1)), 1.0)
+            for img in imgs:
+                d = full_kpts - img[None, :]
+                d -= np.rint(d)
+                seen[np.flatnonzero(np.max(np.abs(d), axis=1) < 1.0e-6)] = True
+        wfn_stub = SimpleNamespace(
+            trs_holds=True, ntran=n_spatial, nspinor=1, sym_matrices=R.astype(np.int32),
+            translations=(2.0 * np.pi) * tau_frac, avec=avec, bvec=bvec, kgrid=kg,
+            shift=np.zeros(3), nkpts=len(ibz_rows), kpoints=full_kpts[ibz_rows],
+            atom_crys=atom_crys, atom_types=atom_z,
+        )
+        sym = SymMaps(wfn_stub)
+        _, irr_idx_wedge = star_wedge_rows(sym)
+        orbits = build_wyckoff_atom_orbits(sym, atom_crys, atom_z, grid)
+        sym_spheres = symmetrized_sphere_points(orbits, atom_crys, avec, np.array([2.2, 2.2]), grid)
+        n_s = int(sym_spheres.index.shape[1])
+
+        rng = np.random.default_rng(seed)
+        n_beta = 4
+        g3_axes = [np.rint(np.fft.fftfreq(n) * n).astype(np.int32) for n in grid]
+        G3 = np.stack(np.meshgrid(*g3_axes, indexing="ij"), axis=-1)
+        nyq = ((2 * np.abs(G3[..., 0]) == grid[0])
+               | (2 * np.abs(G3[..., 1]) == grid[1])
+               | (2 * np.abs(G3[..., 2]) == grid[2]))
+        G2_box = np.sum((G3 @ bvec) ** 2, axis=-1)
+        g_proj = G3[(~nyq) & (G2_box <= 0.99 * float(np.max(G2_box[~nyq])))]
+        cells_p = np.ravel_multi_index(tuple((g_proj % np.asarray(grid)).T), grid).astype(np.int32)
+        g_cart = g_proj.astype(np.float64) @ bvec
+        env_p = np.exp(-0.25 * np.sum(g_cart ** 2, axis=1))
+        z_all = np.empty((2, n_beta, g_proj.shape[0]), dtype=np.complex128)
+        for a_i in range(2):
+            ph = np.exp(-2j * np.pi * (g_proj @ atom_crys[a_i]))
+            z_all[a_i, 0] = ph * env_p
+            for mu in range(3):
+                z_all[a_i, 1 + mu] = 1j * ph * g_cart[:, mu] * env_p
+        e0 = np.diag([0.7, -0.3, -0.3, -0.3]).astype(np.complex128)
+        e1 = (e0 if atom_z_list[0] == atom_z_list[1]
+              else np.diag([-0.55, 0.25, 0.25, 0.25]).astype(np.complex128))
+        couplings = np.stack([e0[None, None], e1[None, None]], axis=0)
+        b_dev, c_dev = btm.nonlocal_powers_batch(
+            jnp.asarray(z_all), cells_p, couplings, jnp.zeros(grid, dtype=jnp.float64),
+            cart=bvec, indices=sym_spheres.index, counts=sym_spheres.counts, z_is_real=True,
+        )
+        n_k_star, n_b = len(ibz_rows), 4
+        k_crys_star = full_kpts[ibz_rows]
+        k_of = np.repeat(np.arange(n_k_star, dtype=np.int32), n_b)
+        band_of = np.tile(np.arange(n_b, dtype=np.int32), n_k_star)
+        eps = np.linspace(-0.5, 0.5, n_k_star * n_b)
+        star_counts = np.bincount(irr_idx_wedge, minlength=n_k_star).astype(np.float64)
+        w_star = np.repeat(star_counts, n_b)[None, :] / float(len(full_kpts))
+        u_star = (rng.standard_normal((2, 2, n_k_star * n_b, 1, n_s))
+                  + 1j * rng.standard_normal((2, 2, n_k_star * n_b, 1, n_s)))
+        for a_i in range(2):
+            u_star[a_i, :, :, :, sym_spheres.counts[a_i]:] = 0.0
+        return SimpleNamespace(
+            orbits=orbits, sym_spheres=sym_spheres, n_spatial=n_spatial, n_r=n_r, n_s=n_s,
+            b_dev=b_dev, c_dev=c_dev, k_crys_star=k_crys_star, k_of=k_of, band_of=band_of,
+            eps=eps, w_star=w_star, u_star=u_star,
+        )
+
+    # 1. Si-diamond (1 Wyckoff orbit, 48 ops, k_atom=24): verify <= 1 fused compile per tier!
+    si = _build_fcc_problem([14, 14], seed=2026)
+    assert si.orbits.reps == (0,) and si.n_spatial == 48
+    u_dev = jnp.asarray(si.u_star)
+    own_p1 = btm.OwnAtoms((0, 1), si.sym_spheres.index, si.sym_spheres.position, si.b_dev, si.c_dev)
+
+    # Non-Wyckoff dense reference for < 1e-5 parity check.
+    bas_ref, ker_ref, _, _ = btm.sphere_kernels(
+        (si.k_crys_star, si.k_of, si.eps, u_dev), own_p1,
+        n_atoms=2, n_r=si.n_r, e_ref=1.0, n_s=si.n_s, weights=si.w_star,
+        band_of=si.band_of, tol=1.0e-6,
+    )
+
+    compile_events = []
+
+    def _on_event(name, **_kw):
+        if "compile_requests_use_cache" in name:
+            compile_events.append(name)
+
+    btm._wyckoff_tier_local_program.cache_clear()
+    btm._wyckoff_tier_shard_program.cache_clear()
+    btm._check_nonreal_b_program.cache_clear()
+    btm._c_real_bounds_program.cache_clear()
+    btm._c_real_part_program.cache_clear()
+    jax.monitoring.register_event_listener(_on_event)
+    try:
+        # Use a single-tier cap matching convergence (80, 128, 384) to verify exact 1 tier compile.
+        with monkeypatch.context() as mp:
+            mp.setattr(btm, "_SIZES", ((80, 128, 384),))
+            bas_w, ker_w, st_w, lo_w = btm.sphere_kernels(
+                (si.k_crys_star, si.k_of, si.eps, u_dev), own_p1,
+                n_atoms=2, n_r=si.n_r, e_ref=1.0, n_s=si.n_s, weights=si.w_star,
+                band_of=si.band_of, sym_spheres=si.sym_spheres, orbits=si.orbits, tol=1.0e-5,
+            )
+    finally:
+        jax.monitoring.unregister_event_listener(_on_event)
+
+    # Exactly 1 fused program compiled for the tier (zero separate b-check, c-check, or apply_* compiles!).
+    assert btm._wyckoff_tier_local_program.cache_info().misses == 1
+    assert btm._check_nonreal_b_program.cache_info().misses == 0
+    assert btm._c_real_bounds_program.cache_info().misses == 0
+    assert btm._c_real_part_program.cache_info().misses == 0
+    # Total XLA compiles <= 2 (1 fused tier program + at most 1 final fold slice when r < rank).
+    assert len(compile_events) <= 2, f"expected <= 2 compiles (1 fused tier + slice), got {len(compile_events)}"
+    assert st_w.c.dtype == jnp.float64
+    assert lo_w < 1.0e-5
+
+    # Verify Wyckoff matches non-Wyckoff full-BZ averaged operator to < 1e-5.
+    b_s, k_s = np.asarray(bas_ref.basis), np.asarray(ker_ref)
+    b_w, k_w = np.asarray(bas_w.basis), np.asarray(ker_w)
+    for kap in range(3):
+        k_star_ops = [b_s[b] @ k_s[0, kap, b] @ b_s[b].T for b in range(2)]
+        for a_i in range(2):
+            ref_op = np.zeros((si.n_s, si.n_s), dtype=np.float64)
+            for s_op in range(si.n_spatial):
+                b_src = int(si.orbits.inv_atom_map[s_op, a_i])
+                p_sa = si.sym_spheres.perm[s_op, a_i, :]
+                ref_op += k_star_ops[b_src][np.ix_(p_sa, p_sa)]
+            ref_op /= float(si.n_spatial)
+            got_op = b_w[a_i] @ k_w[0, kap, a_i] @ b_w[a_i].T
+            np.testing.assert_allclose(
+                got_op, ref_op, rtol=1e-5, atol=1e-5 * max(1.0, float(np.abs(ref_op).max())),
+            )
+
+    # 2. Real 4-device shard_map on cpu_mesh_2x2 (dev0=atom0, dev1=atom1, dev2=None, dev3=None):
+    #    1 single fused shard_map compile, < 1e-12 parity vs P=1, zero while() in slot-batched GEMM!
+    devs = list(cpu_mesh_2x2.local_devices)
+    axes = tuple(cpu_mesh_2x2.axis_names)
+    b_np, c_np = np.asarray(si.b_dev), np.asarray(si.c_dev)
+    id_perm = np.arange(si.n_s, dtype=np.int32)
+    k_atom = 24
+
+    def _pack4(per_dev):
+        arr = np.concatenate(per_dev, axis=0)
+        spec = P(axes, *((None,) * (arr.ndim - 1)))
+        return put_local_device_shards(arr.shape, NamedSharding(cpu_mesh_2x2, spec), list(zip(devs, per_dev)))
+
+    def _rep4(x):
+        arr = np.asarray(x)
+        return put_local_device_shards(arr.shape, NamedSharding(cpu_mesh_2x2, P()), [(d, arr) for d in devs])
+
+    u_4 = _pack4([si.u_star[0:1], si.u_star[1:2], np.zeros_like(si.u_star[0:1]), np.zeros_like(si.u_star[0:1])])
+    pos_4 = _pack4([si.sym_spheres.position[0:1], si.sym_spheres.position[1:2],
+                    np.zeros((1, si.n_s, 3)), np.zeros((1, si.n_s, 3))])
+    b_4 = _pack4([b_np[0:1], b_np[1:2], np.zeros_like(b_np[0:1]), np.zeros_like(b_np[0:1])])
+    c_4 = _pack4([c_np[0:1], c_np[1:2], np.zeros_like(c_np[0:1]), np.zeros_like(c_np[0:1])])
+    live_4 = _pack4([np.array([True]), np.array([True]), np.array([False]), np.array([False])])
+    rep_idx_4 = _pack4([np.array([0], dtype=np.int32)] * 4)
+    own_perm_4 = _pack4([
+        si.sym_spheres.perm[int(si.orbits.op_from_rep[0]), 0:1, :],
+        si.sym_spheres.perm[int(si.orbits.op_from_rep[1]), 1:2, :],
+        id_perm[None, :], id_perm[None, :],
+    ])
+    op_slots_4 = _pack4([np.zeros((1, 1), dtype=np.int32)] * 4)
+    masks_4, perms_4, fperms_4 = [], [], []
+    for r_i in range(4):
+        m = np.zeros((1, 1, k_atom), dtype=bool)
+        p = np.broadcast_to(id_perm[None, None, None, :], (1, 1, k_atom, si.n_s)).copy()
+        fp = np.broadcast_to(id_perm[None, None, None, :], (1, 1, k_atom, si.n_s)).copy()
+        if r_i < 2:
+            ops_b = np.flatnonzero(si.orbits.inv_atom_map[:, 0] == r_i)
+            m[0, 0, :len(ops_b)] = True
+            p[0, 0, :len(ops_b), :] = si.sym_spheres.perm[ops_b, 0, :]
+            fp[0, 0, :len(ops_b), :] = si.sym_spheres.forward_perm[ops_b, r_i, :]
+        masks_4.append(m)
+        perms_4.append(p)
+        fperms_4.append(fp)
+    op_mask_4 = _pack4(masks_4)
+    op_perm_4 = _pack4(perms_4)
+    op_fperm_4 = _pack4(fperms_4)
+    abs_w = np.abs(si.w_star)
+    w_basis = np.max(abs_w / np.maximum(abs_w.sum(axis=1, keepdims=True), np.finfo(np.float64).tiny), axis=0)
+    orb_ids = (si.k_of.astype(np.int64) * (int(si.band_of.max()) + 1) + si.band_of).astype(np.int32)
+    shift_si = 1.0 - si.eps
+    args_4 = (
+        u_4, pos_4, b_4, c_4, live_4, rep_idx_4, own_perm_4,
+        op_slots_4, op_mask_4, op_perm_4, op_fperm_4,
+        _rep4(si.k_crys_star), _rep4(si.k_of), _rep4(w_basis), _rep4(orb_ids),
+        _rep4(si.w_star), _rep4(shift_si), _rep4(np.float64(si.n_r)), _rep4(np.float64(1.0)),
+        _rep4(np.float64(1.0 / si.n_spatial)), _rep4(np.float64(1.0e-5)),
+        _rep4(np.array([int(si.sym_spheres.counts[0])], dtype=np.int32)),
+    )
+
+    compile_events.clear()
+    btm._wyckoff_tier_shard_program.cache_clear()
+    shard_fn = btm._wyckoff_tier_shard_program(cpu_mesh_2x2, 80, 128, 384, 1, False, k_atom, True)
+    jax.monitoring.register_event_listener(_on_event)
+    try:
+        b4, k4, st4, fold4, g4, cr4 = shard_fn(*args_4)
+    finally:
+        jax.monitoring.unregister_event_listener(_on_event)
+    assert len(compile_events) == 1, f"expected exact 1 fused shard_map compile, got {len(compile_events)}"
+    assert btm._wyckoff_tier_shard_program.cache_info().misses == 1
+    assert st4.dtype == jnp.float64 and cr4.dtype == jnp.float64
+    st4_np = np.asarray(st4.addressable_data(0))
+    assert st4_np[0] == 0.0 and st4_np[1] == 0.0 and st4_np[2] < 1.0e-5 and st4_np[4] < 1.0e-5
+
+    r_w = int(b_w.shape[-1])
+    b4_0 = np.asarray(b4.addressable_data(0))[0, :, :r_w]
+    k4_0 = np.asarray(k4.addressable_data(0))[0, :, :, :r_w, :r_w]
+    for kap in range(3):
+        op_p1 = b_w[0] @ k_w[0, kap, 0] @ b_w[0].T
+        op_p4 = b4_0 @ k4_0[0, kap] @ b4_0.T
+        rel = np.linalg.norm(op_p4 - op_p1) / np.linalg.norm(op_p1)
+        assert rel < 1.0e-12, f"P=4 vs P=1 kap={kap}: rel={rel:.3e}"
+    # Verify atom_state_values parity between P=4 shard_map AtomStates and P=1 AtomStates.
+    rng_p = np.random.default_rng(777)
+    pull_s = rng_p.standard_normal((2, 3, 2, si.n_s, si.n_s))
+    pull_s = 0.5 * (pull_s + np.swapaxes(pull_s, -1, -2))
+    b4_all = np.stack([
+        b4_0[si.sym_spheres.perm[int(si.orbits.op_from_rep[a_i]), a_i, :], :] for a_i in range(2)
+    ], axis=0)
+    pull_p1 = np.einsum("asr,ekast,atq->ekarq", b_w, pull_s, b_w)
+    pull_p4 = np.einsum("asr,ekast,atq->ekarq", b4_all, pull_s, b4_all)
+    st_p4 = btm.AtomStates(
+        (0, 1, None, None), jnp.asarray(np.asarray(g4)),
+        jnp.asarray(np.asarray(fold4)[:, :, :, :r_w]), jnp.asarray(np.asarray(cr4)),
+        shift_si, si.n_r,
+    )
+    assert np.all(np.asarray(fold4)[2:] == 0.0)
+    v_p1 = btm.atom_state_values(jnp.asarray(pull_p1), st_w)
+    v_p4 = btm.atom_state_values(jnp.asarray(pull_p4), st_p4)
+    np.testing.assert_allclose(v_p4, v_p1, rtol=1e-12, atol=1e-12 * np.abs(v_p1).max())
+
+    # CUDA HLO check: 1 while() (only 3-step power iteration; 0 while loops in slot-batched GEMM!),
+    # zero unconditional syevj/geqrf/gesvd in ENTRY main.
+    hlo_w = shard_fn.trace(*args_4).lower(lowering_platforms=("cuda",)).as_text("hlo")
+    entry_w = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_w, re.S).group(1)
+    assert hlo_w.count("while(") == 1, f"expected 1 while() (power loop only), got {hlo_w.count('while(')}"
+    for tok in ("syevj", "heevj", "jacobi", "gesvd", "geqrf"):
+        assert tok not in entry_w.lower(), f"unexpected {tok} in Wyckoff ENTRY main"
+
+    # 3. Tiled k_chunk (non-divisor k_chunk=5 and k_chunk=1) + streamed single_chunk=False parity!
+    with monkeypatch.context() as mp:
+        mp.setattr(btm, "_SIZES", ((80, 128, 384),))
+        mp.setattr(tiles, "TILE_BYTES", 1)                         # forces k_chunk = 1
+        bas_t1, ker_t1, _, _ = btm.sphere_kernels(
+            (si.k_crys_star, si.k_of, si.eps, u_dev), own_p1,
+            n_atoms=2, n_r=si.n_r, e_ref=1.0, n_s=si.n_s, weights=si.w_star,
+            band_of=si.band_of, sym_spheres=si.sym_spheres, orbits=si.orbits, tol=1.0e-5,
+        )
+        mp.setattr(tiles, "TILE_BYTES", 1 << 30)
+        mp.setattr(tiles, "PJRT_DOUBLE_BUF_BYTES", 16 * 2 * 1 * si.n_s * 2)  # forces single_chunk=False
+        bas_st, ker_st, _, _ = btm.sphere_kernels(
+            (si.k_crys_star, si.k_of, si.eps, si.u_star), own_p1,
+            n_atoms=2, n_r=si.n_r, e_ref=1.0, n_s=si.n_s, weights=si.w_star,
+            band_of=si.band_of, sym_spheres=si.sym_spheres, orbits=si.orbits, tol=1.0e-5,
+        )
+    for label, bas_c, ker_c in (("k_chunk=1", bas_t1, ker_t1), ("single_chunk=False", bas_st, ker_st)):
+        bc, kc_arr = np.asarray(bas_c.basis), np.asarray(ker_c)
+        for kap in range(3):
+            op_ref = b_w[0] @ k_w[0, kap, 0] @ b_w[0].T
+            op_got = bc[0] @ kc_arr[0, kap, 0] @ bc[0].T
+            rel_c = np.linalg.norm(op_got - op_ref) / np.linalg.norm(op_ref)
+            assert rel_c < 1.0e-12, f"{label} kap={kap}: rel={rel_c:.3e}"
+
+    # Non-divisor k_chunk = 5 directly on 4-device shard_map (k_atom=24 -> 5 tiles with 1 padded op).
+    shard_k5 = btm._wyckoff_tier_shard_program(cpu_mesh_2x2, 80, 128, 384, 1, False, 5, True)
+    b4_k5, k4_k5, *_ = shard_k5(*args_4)
+    b4_k5_0 = np.asarray(b4_k5.addressable_data(0))[0, :, :r_w]
+    k4_k5_0 = np.asarray(k4_k5.addressable_data(0))[0, :, :, :r_w, :r_w]
+    op_k5 = b4_k5_0 @ k4_k5_0[0, 0] @ b4_k5_0.T
+    op_ref0 = b_w[0] @ k_w[0, 0, 0] @ b_w[0].T
+    assert np.linalg.norm(op_k5 - op_ref0) / np.linalg.norm(op_ref0) < 1.0e-12
+
+    # 4. Multi-Wyckoff-orbit crystal (Zincblende GaAs: 2 species -> n_reps=2, 24 spatial ops)!
+    zb = _build_fcc_problem([31, 33], seed=4096)
+    assert zb.orbits.reps == (0, 1) and zb.n_spatial == 24
+    own_zb = btm.OwnAtoms((0, 1), zb.sym_spheres.index, zb.sym_spheres.position, zb.b_dev, zb.c_dev)
+    u_zb = jnp.asarray(zb.u_star)
+    btm._wyckoff_tier_local_program.cache_clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(btm, "_SIZES", ((80, 128, 384),))
+        bas_zw, ker_zw, st_zw, lo_zw = btm.sphere_kernels(
+            (zb.k_crys_star, zb.k_of, zb.eps, u_zb), own_zb,
+            n_atoms=2, n_r=zb.n_r, e_ref=1.0, n_s=zb.n_s, weights=zb.w_star,
+            band_of=zb.band_of, sym_spheres=zb.sym_spheres, orbits=zb.orbits, tol=1.0e-5,
+        )
+    assert btm._wyckoff_tier_local_program.cache_info().misses == 1
+    assert st_zw.c.dtype == jnp.float64 and lo_zw < 1.0e-5
+    bas_zr, ker_zr, _, _ = btm.sphere_kernels(
+        (zb.k_crys_star, zb.k_of, zb.eps, u_zb), own_zb,
+        n_atoms=2, n_r=zb.n_r, e_ref=1.0, n_s=zb.n_s, weights=zb.w_star,
+        band_of=zb.band_of, tol=1.0e-6,
+    )
+    b_zr, k_zr = np.asarray(bas_zr.basis), np.asarray(ker_zr)
+    b_zw, k_zw = np.asarray(bas_zw.basis), np.asarray(ker_zw)
+    for kap in range(3):
+        k_ops_z = [b_zr[b] @ k_zr[0, kap, b] @ b_zr[b].T for b in range(2)]
+        for a_i in range(2):
+            ref_op = np.zeros((zb.n_s, zb.n_s), dtype=np.float64)
+            for s_op in range(zb.n_spatial):
+                b_src = int(zb.orbits.inv_atom_map[s_op, a_i])
+                p_sa = zb.sym_spheres.perm[s_op, a_i, :]
+                ref_op += k_ops_z[b_src][np.ix_(p_sa, p_sa)]
+            ref_op /= float(zb.n_spatial)
+            got_op = b_zw[a_i] @ k_zw[0, kap, a_i] @ b_zw[a_i].T
+            np.testing.assert_allclose(
+                got_op, ref_op, rtol=1e-5, atol=1e-5 * max(1.0, float(np.abs(ref_op).max())),
+            )
+
+    # 5. Negative controls on fused Wyckoff path: non-real b, NaN eigh, and rank saturation.
+    own_bad_b = btm.OwnAtoms(
+        (0, 1), si.sym_spheres.index, si.sym_spheres.position,
+        si.b_dev.astype(jnp.complex128) + 0.5j, si.c_dev,
+    )
+    with pytest.raises(ValueError, match="GATE band_tail_projectors: got: projectors that are not real"):
+        btm.sphere_kernels(
+            (si.k_crys_star, si.k_of, si.eps, u_dev), own_bad_b,
+            n_atoms=2, n_r=si.n_r, e_ref=1.0, n_s=si.n_s, weights=si.w_star,
+            band_of=si.band_of, sym_spheres=si.sym_spheres, orbits=si.orbits, tol=1.0e-5,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(distrib_la, "eigh_local",
+                   lambda mat: (jnp.full(mat.shape[:-1], jnp.nan), jnp.full_like(mat, jnp.nan)))
+        btm._wyckoff_tier_local_program.cache_clear()
+        with pytest.raises(ValueError, match="GATE w_band_tail_orbitals: got: non-finite"):
+            btm.sphere_kernels(
+                (si.k_crys_star, si.k_of, si.eps, u_dev), own_p1,
+                n_atoms=2, n_r=si.n_r, e_ref=1.0, n_s=si.n_s, weights=si.w_star,
+                band_of=si.band_of, sym_spheres=si.sym_spheres, orbits=si.orbits, tol=1.0e-5,
+            )
+    btm._wyckoff_tier_local_program.cache_clear()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(btm, "_SIZES", ((4, 4, 4),))
+        with pytest.raises(ValueError, match="GATE w_band_tail_orbitals: got: nonlocal sphere"):
+            btm.sphere_kernels(
+                (si.k_crys_star, si.k_of, si.eps, u_dev), own_p1,
+                n_atoms=2, n_r=si.n_r, e_ref=1.0, n_s=si.n_s, weights=si.w_star,
+                band_of=si.band_of, sym_spheres=si.sym_spheres, orbits=si.orbits, tol=1.0e-5,
+            )
+
+
+def test_lane_a3_atom_states_c_float64_downcast_and_real_split_values():
+    """AtomStates.c stores float64 when coupling powers are real (and preserves complex128 for SOC),
+    and atom_state_values executes real-split f64 contractions with < 1e-13 parity vs complex c."""
+    # 1. Real vs complex SOC AtomStates.c dtype on non-Wyckoff sphere_kernels.
+    for ns, want_dtype in ((1, jnp.float64), (2, jnp.complex128)):
+        toy = _toy(ns)
+        f = np.broadcast_to(toy.f, (len(toy.kpts), len(toy.f)))
+        _, _, _, _, states, _ = _averages(toy, f[None])
+        assert states.c.dtype == want_dtype, f"ns={ns}: got {states.c.dtype}, want {want_dtype}"
+
+    # 2. atom_state_values parity for float64 c + complex128 g vs complex128 c + complex128 g,
+    #    plus CUDA HLO check proving zero c128 dot() promotion when c is float64.
+    rng = np.random.default_rng(20261231)
+    n_at, n_i, n_loc, n_b, r, n_e, ns = 3, 12, 6, 8, 5, 2, 1
+    pull = rng.standard_normal((n_e, 3, n_at, r, r))
+    fold = rng.standard_normal((n_at + 1, n_loc, n_b, r))
+    c_real = rng.standard_normal((n_at + 1, 3, ns, ns, n_b, n_b))
+    c_cplx = c_real.astype(np.complex128)
+    g_cplx = rng.standard_normal((n_at + 1, 2, n_i, ns, n_loc)) + 1j * rng.standard_normal(
+        (n_at + 1, 2, n_i, ns, n_loc))
+    shift = rng.uniform(0.2, 2.0, size=(n_i,))
+    st_r = btm.AtomStates((0, 1, 2, None), jnp.asarray(g_cplx), jnp.asarray(fold),
+                          jnp.asarray(c_real), shift, N**3)
+    st_c = btm.AtomStates((0, 1, 2, None), jnp.asarray(g_cplx), jnp.asarray(fold),
+                          jnp.asarray(c_cplx), shift, N**3)
+    got_r = btm.atom_state_values(jnp.asarray(pull), st_r)
+    got_c = btm.atom_state_values(jnp.asarray(pull), st_c)
+    np.testing.assert_allclose(got_r, got_c, rtol=1e-13, atol=1e-13 * np.abs(got_c).max())
+
+    hlo_r = btm._atom_values_batched_program().trace(
+        jax.ShapeDtypeStruct((n_e, 3, n_at, r, r), jnp.float64),
+        jax.ShapeDtypeStruct((n_at + 1,), jnp.int32),
+        jax.ShapeDtypeStruct((n_at + 1, n_loc, n_b, r), jnp.float64),
+        jax.ShapeDtypeStruct((n_at + 1, 3, ns, ns, n_b, n_b), jnp.float64),
+        jax.ShapeDtypeStruct((n_at + 1, 2, n_i, ns, n_loc), jnp.complex128),
+        jax.ShapeDtypeStruct((n_i,), jnp.float64),
+        jax.ShapeDtypeStruct((n_at + 1,), jnp.float64),
+        jax.ShapeDtypeStruct((), jnp.float64),
+    ).lower(lowering_platforms=("cuda",)).as_text("hlo")
+    assert "c128[" not in hlo_r or not any(
+        "dot(" in ln and "c128[" in ln for ln in hlo_r.splitlines()
+    ), "float64 AtomStates.c must not promote dot() to c128"
+
+
