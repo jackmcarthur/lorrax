@@ -29,17 +29,18 @@ _FREQUENCY_ERROR, _TIME_ERROR = 1.0e-3, 1.0e-3
 REACH = 0.75
 #: Height of the points over the real axis in units of the broadening, and the largest error of the
 #: best sum over them next to a pole.
-_HEIGHT, _POINT_ERROR = 1.5, 0.01
+_HEIGHT, _POINT_ERROR = 1.5, 1.0e-3
 #: Error of chi0 at the points, relative to the peak of a pair there, and most times one rule shares.
 _RESPONSE_ERROR, _RESPONSE_TIMES = 1.0e-5, 96
 #: Internal states this much (Ry) further from their edge than the carriers cannot cross.
 _MARGIN = 0.15
-#: Errors of LorraX's rules for windows that hold a pole and for the others.
-_CROSSING_ERROR, _DEFINITE_ERROR = 3.0e-3, 1.0e-3
+#: Errors of LorraX's rules for windows that hold a pole and for the others.  Next to a pole the slope of the
+#: fitted function, which the forces need, is five times less accurate than its value.
+_CROSSING_ERROR, _DEFINITE_ERROR = 3.0e-4, 1.0e-3
 #: Damping of the weights: they would amplify errors of the samples.
 _NOISE = 1.0e-6
 #: Points per broadening of the grid of the fit.
-_STEPS = 5.0
+_STEPS = 8.0
 
 
 # ---------------------------------------------------------------------------
@@ -254,11 +255,10 @@ def carrier_rule(rule: ResponseRule, *, depth: tuple, lowest: float, far: tuple,
         times = _box_times(x_min + lowest, x_max + (own + 4.0 * eta if close else w_max), eta)
         d, basis = x[:, None] + w[None], _waves(times, x)
         size = np.sqrt(d * d + eta * eta)
-        # Away from a pole a tenth of the error is allowed.
-        tolerance = (0.1 + 0.9 * (eta / size) ** 2) / size
         # Far from a pole the imaginary frequencies are enough, and all that is well posed.
         samples = _samples(w, rule.nu, points if close else points[:0])
-        c = _fit(basis, samples, d / size**2, tolerance)
+        # The same relative error everywhere: a larger one at the poles would spoil the slopes there.
+        c = _fit(basis, samples, d / size**2, 1.0 / size)
         error = max(error, float((np.abs(basis @ c.T @ samples.T - d / size**2) * size).max()))
         blocks.append(np.pad(c, ((0, n_nu + 2 * len(points) - len(c)), (0, 0))))
         windows.append(Window(electrons, holes, times))
