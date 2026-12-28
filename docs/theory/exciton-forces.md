@@ -218,20 +218,33 @@ the BSE run warns otherwise.
 
 ## 7 Accuracy {#accuracy}
 
-2-atom cells with displaced atoms, against the derivative of the same energy by finite differences.
+Cells with displaced atoms, against the derivative of the same energy by finite differences.
 
 **Excitons.** The reference is the exciton energy of whole GW and BSE runs, each on its own DFT ground state, with the atoms
 moved by $\pm0.0025$ bohr along x, y and z. "Kernel" is the reference and the force without the GW energies of the bands:
 
 | cell | exciton | force | kernel part alone |
 |---|---|---|---|
-| Si, attraction 0.2 to 0.3 eV | lowest | 0.7 % | 2.6 % |
-| Si | second | 0.7 % | 3.0 % |
+| Si, attraction 0.2 to 0.3 eV | lowest | 0.2 % | 2.6 % |
+| Si | second | 0.3 % | 3.0 % |
 | Si | third | 0.6 % | 1.2 % |
-| Si | mixture of the six lowest | 1.2 % | 6 % of a small rest |
-| hBN sheet, attraction 3.0 eV | lowest | 0.9 % | below 0.02 eV/bohr, as its error |
-| hBN sheet | mixture of the two lowest | 0.8 % | 28 %, 0.02 eV/bohr |
-| hBN sheet, attraction 1.8 eV | third | 0.3 % | 7 % |
+| Si | mixture of the six lowest | 0.6 % | 6 % of a small rest |
+| hBN sheet, attraction 3.0 eV | lowest | 1.2 % | below 0.02 eV/bohr, as its error |
+| hBN sheet | mixture of the two lowest | 1.2 % | 28 %, 0.02 eV/bohr |
+| hBN sheet, attraction 1.8 eV | third | 0.2 % | 7 % |
+
+These differences are good to about 10 meV/bohr only. The full-frequency $\Sigma_c$ of a GW run is off by 1 to 2 meV, by an amount that changes by hundredths of a meV with the
+geometry, and the step is 0.005 bohr. That was measured in the MoS₂ sheet with spin–orbit coupling, for an electron and a hole at K, against $\Sigma$ with every
+plane-wave state and no interpolation (meV/bohr):
+
+| displaced | $\Sigma_x$: exact, force | $\Sigma_c$: exact, force | $\Sigma_c$ from differences of GW runs |
+|---|---|---|---|
+| Mo along x | 20.2, 20.0 | −9.9, −9.9 | −18 to −20 |
+| S along y | 43.5, 43.5 | −19.6, −19.6 | −34 to −36 |
+| S along z | 493.3, 493.1 | 467.2, 468.8 | 458 to 460 |
+
+With the exact slopes of the bands in the differences, the force of the lowest exciton of this sheet is right to 1.2 of 376 meV/bohr; with those of the
+GW runs it seems to be 10 to 16 off.
 
 Exchange and attraction make 6 to 11 % of the force in silicon and 2 to 7 % in hBN with its 15 times
 stronger attraction. Nearly all of this comes from the change of the orbitals: the change of $W(0)$ contributes 0.3 to 1.7 % in silicon. In hBN it is
@@ -243,14 +256,14 @@ with all bands and no interpolation:
 
 | states | median | rms error, of the rms force | largest |
 |---|---|---|---|
-| all 23 | 0.55 % | 13 of 1643 meV/bohr | 3.8 %, an electron 1 eV deep with a force of 430 meV/bohr |
-| the 10 deeper than 2.5 eV | 1.0 % | 16 of 1225 meV/bohr | 2.0 % |
-| a hole 3.1 and an electron 2.5 eV deep together | 1.7 % | | |
+| all 23 | 0.41 % | 7.6 of 1643 meV/bohr | 1.3 % |
+| the 10 deeper than 2.5 eV | 0.86 % | 9 of 1225 meV/bohr | 1.3 % |
+| a hole 3.1 and an electron 2.5 eV deep together | 0.9 % | | |
 
 In the hBN sheet, holes 2.6, 3.7 and 5.3 eV below the valence edge are 0.4, 0.5 and 3.5 % off; the last one has a force of 102 meV/bohr only.
 
-States deeper than $0.75\,E_{\rm gap}$ use the points next to the real axis. All numbers contain the [part left out at the border](rpa-forces.md#border) of
-the stored bands. A 16-atom GaAs cell with two holes 3 eV deep and an electron, folded from the 2-atom one and with
+States deeper than $0.75\,E_{\rm gap}$ use the points next to the real axis. Without the [mixing of the empty bands with the omitted ones](rpa-forces.md#border)
+the largest error is 3.8 % and the rms error 13 meV/bohr. A 16-atom GaAs cell with two holes 3 eV deep and an electron, folded from the 2-atom one and with
 its atoms in another order, gives the force of the small cell on every atom to 0.04 %.
 
 ## 8 Limits {#limits}
