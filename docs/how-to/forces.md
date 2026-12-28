@@ -98,6 +98,10 @@ Take the nodes with 80 GB per GPU: a sheet of 108 atoms used up to 34 of 40 GB.
 The ground state took 5 to 9 minutes, an electron and a hole at the band edges 7 to 16
 ([steps](../theory/rpa-forces.md#cost)). Start with 16 atoms, or with `forces_only` on the final cell: it stops before W.
 
+For excitons the GW run before is the larger one, because the BSE needs its self-energies. For that sheet of 108 atoms with
+28,368 points LorraX's pole fit of $W(\omega)$ asks for 36 GPUs with 40 GB; 16 of them ran out of memory there. The BSE and its slopes
+are small beside it: 60 excitons of a 16-atom cell took under a second.
+
 ## Output {#output}
 
 Text files beside the deck, one line per atom in the order of the WFN, forces in eV/Å:
