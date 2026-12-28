@@ -483,3 +483,58 @@ def test_end_to_end_unitary_frame_gauge_and_pad_invariance(
     assert abs(w_iso - (1.0 - d_val)) < 1e-14
     assert abs(w_rot - (1.0 - d_val)) < 1e-14
     assert abs(w_pad - (1.0 - d_val)) < 1e-14
+
+
+def test_face_ops_cho_solve_fwd_collapse_and_sound_program_hlo(cpu_mesh_2x2, monkeypatch):
+    """All band_tail_algebra Cholesky+forward-TRSM pairs route through cho_solve_fwd
+    (0 standalone cho_factor calls), and _sound_program(with_like=False) drops _top all-reduces."""
+    import dataclasses
+    import distrib_la  # noqa: F401
+    _ = distrib_la.block_inverse
+    monkeypatch.setattr(sys.modules["distrib_la.block_inverse"], "_GATHER_EXTENT", 8)
+
+    rng = np.random.default_rng(2026)
+    b, n, m = 1, 16, 8
+    v, static_ops, vectors, poles2 = _stage_inputs(rng, b, n, m, real=True)
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    rep = NamedSharding(cpu_mesh_2x2, P())
+    base_fops = algebra.face_ops(cpu_mesh_2x2)
+    counts = {"cho_factor": 0, "cho_solve_fwd": 0}
+
+    def _cnt_cf(a):
+        counts["cho_factor"] += 1
+        return base_fops.cho_factor(a)
+
+    def _cnt_fwd(a, rhs, *, return_factor=False):
+        counts["cho_solve_fwd"] += 1
+        return base_fops.cho_solve_fwd(a, rhs, return_factor=return_factor)
+
+    fops = dataclasses.replace(base_fops, cho_factor=_cnt_cf, cho_solve_fwd=_cnt_fwd)
+    fr = algebra.frame_stage(fops, [jax.device_put(jnp.asarray(v), face)])
+    st = algebra.static_stage(
+        fops, [jax.device_put(jnp.asarray(a), face) for a in static_ops],
+        n_sets=2, g_s=G_S, edge=EDGE, first=0.8,
+    )
+    h_mat = static_ops[-2]
+    trials = [t for pair in st["trials"] for t in pair]
+    _ = algebra.pole_stage(
+        fops,
+        [jax.device_put(jnp.asarray(h_mat), face),
+         jax.device_put(jnp.asarray(np.linalg.inv(h_mat)), face),
+         st["weak"], *st["change"],
+         jax.device_put(jnp.asarray(vectors), face), *trials],
+        jax.device_put(jnp.asarray(poles2), rep), edge=EDGE,
+    )
+    assert fr["h"].shape == (b, n, n)
+    assert counts["cho_factor"] == 0, counts
+    assert counts["cho_solve_fwd"] >= 18, counts
+
+    # _sound_program(with_like=False) emits only 1 all_reduce (pmin finiteness, zero _top psums);
+    # with_like=True fuses both _top calls into 1 ordered_psum + 1 pmin = 2 all_reduces.
+    x_d = jax.device_put(jnp.asarray(v), face)
+    lim_d = jax.device_put(jnp.asarray(2.0), rep)
+    hlo_no_like = algebra._sound_program(cpu_mesh_2x2, 2, False).lower(x_d, x_d).as_text()
+    hlo_with_like = algebra._sound_program(cpu_mesh_2x2, 1, True).lower(x_d, lim_d, x_d).as_text()
+    assert hlo_no_like.count("stablehlo.all_reduce") == 1, hlo_no_like.count("stablehlo.all_reduce")
+    assert hlo_with_like.count("stablehlo.all_reduce") == 2, hlo_with_like.count("stablehlo.all_reduce")
+

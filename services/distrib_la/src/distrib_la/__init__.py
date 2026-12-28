@@ -136,6 +136,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "block_cholesky": ("distrib_la.block_inverse", "block_cholesky"),
     "block_cholesky_factor": ("distrib_la.block_inverse", "block_cholesky_factor"),
     "block_cho_solve": ("distrib_la.block_inverse", "block_cho_solve"),
+    "block_cho_solve_fwd": ("distrib_la.block_inverse", "block_cho_solve_fwd"),
     "block_hpd_check": ("distrib_la.block_inverse", "block_hpd_check"),
     "block_inverse": ("distrib_la.block_inverse", "block_inverse"),
     "block_inverse_local": ("distrib_la.block_inverse", "block_inverse_local"),
@@ -332,8 +333,8 @@ __all__ = [
     "svd_local", "lstsq_local", "lstsq_hessenberg_local",
     "solve_local", "lu_solve_local", "tri_solve_local", "local_lu_routes", "LOCAL_LU_ROUTE",
     "local_batch", "batch_layout", "is_batch_layout",
-    "block_cholesky", "block_cholesky_factor", "block_cho_solve", "block_hpd_check",
-    "block_inverse", "block_inverse_local", "block_tri_solve",
+    "block_cholesky", "block_cholesky_factor", "block_cho_solve", "block_cho_solve_fwd",
+    "block_hpd_check", "block_inverse", "block_inverse_local", "block_tri_solve",
     "LocalSubspacePlan", "plan_local_subspace", "plan_subspace",
     "plan_orthogonalization", "subspace_route", "SUBSPACE_ROUTE",
     # face-pinned block glue for stacked [b, R, R] operators

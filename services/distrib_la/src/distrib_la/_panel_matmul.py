@@ -591,10 +591,11 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     alpha_c = complex(*alpha)
     beta0_c = complex(*beta) if accumulate else 0j
     do_donate = bool(accumulate) if donate is None else bool(donate)
-    # In-place GEMM accumulation whenever active, accumulating into caller C,
-    # or >= 2 panels (FP64/C128 for native device FFI; eliminates extra output tile
-    # + elementwise add on 2-panel SUMMA).
-    in_place = active or (fp64 and (accumulate or n_panel >= 2))
+    # In-place GEMM accumulation whenever active, accumulating into caller C
+    # (including 2x2 meshes where n_panel <= 2), or >= 3 panels (FP64/C128 for native device FFI).
+    # Keep n_panel == 2 out-of-place when not accumulating: the native lrx_active_gemm in-place
+    # FFI prevents XLA buffer aliasing on 2-panel SUMMA (+192 MiB HBM on stress_gpu gpu_5).
+    in_place = active or (fp64 and (accumulate or n_panel >= 3))
     contract = _panel_contraction(mesh, active, fp64=fp64) if in_place else None
     owner = np.arange(p, dtype=np.int32)[None, :]
     position = np.arange(width, dtype=np.int32)

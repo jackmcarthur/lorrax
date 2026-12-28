@@ -65,7 +65,8 @@ class DenseOps:
     (``(b,)`` Frobenius norm ``||a||_F >= ||a||_2``), ``col_scale(a, vec)`` (``a * vec[:, None, :]``),
     ``conj_mul_add(a0, b0, a1, b1)`` (``conj(a0) * b0 + conj(a1) * b1``), ``eigh(a)``,
     ``all_finite(a)``, ``cho_factor(a)`` (``L`` only), ``tri_solve(l, b, *, trans='N'|'C')``,
-    ``cho_solve(a, b)`` (``a^-1 b`` via Cholesky), ``hpd_check(a)`` (``(b,)`` bool HPD
+    ``cho_solve(a, b)`` (``a^-1 b`` via Cholesky), ``cho_solve_fwd(a, b, *, return_factor=False)``
+    (fused Cholesky + 1- or 2-RHS forward TRSM ``L Y = B``), ``hpd_check(a)`` (``(b,)`` bool HPD
     certificate without forming ``L^-1``), and ``adj(a)`` (``a^dagger``).
     """
 
@@ -85,6 +86,7 @@ class DenseOps:
     cho_factor: Callable | None = None
     tri_solve: Callable | None = None
     cho_solve: Callable | None = None
+    cho_solve_fwd: Callable | None = None
     hpd_check: Callable | None = None
     adj: Callable | None = None
 
@@ -128,7 +130,13 @@ def _local_top(a):
 def _local_norm_bound(a):
     if int(a.shape[-1]) == 0 or int(a.shape[-2]) == 0:
         return jnp.zeros(a.shape[0], dtype=jnp.float64)
-    return jnp.sqrt(jnp.maximum(jnp.sum(jnp.real(a * jnp.conj(a)), axis=(-2, -1)), 0.0))
+    scale = jnp.max(jnp.abs(a), axis=(-2, -1))
+    pos = (scale > 0.0) & jnp.isfinite(scale)
+    safe = jnp.where(pos, scale, 1.0)
+    scaled = a / safe[:, None, None]
+    norm = safe * jnp.sqrt(
+        jnp.maximum(jnp.sum(jnp.real(scaled * jnp.conj(scaled)), axis=(-2, -1)), 0.0))
+    return jnp.where(pos, norm, scale)
 
 
 def _local_col_scale(a, vec):
@@ -155,8 +163,22 @@ def _local_tri_solve(low, b, *, trans="N"):
 
 def _local_cho_solve(a, b):
     low = _local_cho_factor(a)
+    ok = jnp.all(jnp.isfinite(low), axis=(-2, -1))[:, None, None]
     y = _local_tri_solve(low, b, trans="N")
-    return _local_tri_solve(low, y, trans="C")
+    return jnp.where(ok, _local_tri_solve(low, y, trans="C"), jnp.asarray(jnp.nan, a.dtype))
+
+
+def _local_cho_solve_fwd(a, b, *, return_factor: bool = False):
+    low = _local_cho_factor(a)
+    ok = jnp.all(jnp.isfinite(low), axis=(-2, -1))[:, None, None]
+    nan = jnp.asarray(jnp.nan, a.dtype)
+    if isinstance(b, tuple):
+        k = int(b[0].shape[-1])
+        y_both = _local_tri_solve(low, jnp.concatenate(b, axis=-1), trans="N")
+        y0, y1 = jnp.where(ok, y_both[:, :, :k], nan), jnp.where(ok, y_both[:, :, k:], nan)
+        return (jnp.where(ok, low, nan), y0, y1) if return_factor else (y0, y1)
+    y = jnp.where(ok, _local_tri_solve(low, b, trans="N"), nan)
+    return (jnp.where(ok, low, nan), y) if return_factor else y
 
 
 def _local_hpd_check(a):
@@ -195,7 +217,7 @@ def local_ops() -> DenseOps:
         first_sound=_local_first_sound, top=_local_top, norm_bound=_local_norm_bound,
         col_scale=_local_col_scale, conj_mul_add=_local_conj_mul_add, eigh=eigh_local,
         cho_factor=_local_cho_factor, tri_solve=_local_tri_solve, cho_solve=_local_cho_solve,
-        hpd_check=_local_hpd_check, adj=_dagger,
+        cho_solve_fwd=_local_cho_solve_fwd, hpd_check=_local_hpd_check, adj=_dagger,
     )
 
 
@@ -215,6 +237,24 @@ def _ops_cho_solve(ops: DenseOps, a, b):
         y = ops.tri_solve(low, b, trans="N")
         return ops.tri_solve(low, y, trans="C")
     return ops.mm(ops.inv(a), b)
+
+
+def _ops_cho_solve_fwd(ops: DenseOps, a, b, *, return_factor: bool = False):
+    if ops.cho_solve_fwd is not None:
+        return ops.cho_solve_fwd(a, b, return_factor=return_factor)
+    if ops.cho_factor is not None and ops.tri_solve is not None:
+        low = ops.cho_factor(a)
+        if isinstance(b, tuple):
+            ys = tuple(ops.tri_solve(low, bi, trans="N") for bi in b)
+            return (low, *ys) if return_factor else ys
+        y = ops.tri_solve(low, b, trans="N")
+        return (low, y) if return_factor else y
+    low, low_inv = ops.cholesky(a)
+    if isinstance(b, tuple):
+        ys = tuple(ops.mm(low_inv, bi) for bi in b)
+        return (low, *ys) if return_factor else ys
+    y = ops.mm(low_inv, b)
+    return (low, y) if return_factor else y
 
 
 def _ops_hpd_ok(ops: DenseOps, a) -> bool | None:
@@ -296,10 +336,10 @@ def _bounded_qdwh_steps(l0: float = 1.0e-12, c_max: float = 1.0e6) -> tuple:
     return tuple(steps)
 
 
-#: Six bounded-``c`` QDWH steps for Hermitian ``sign(X)`` down to ``1e-12`` (balanced minimax
-#: ``c_0 = c_1 = 3e9``): 4 ``cho_solve`` steps + 2 Newton-Schulz steps (early-exiting before
-#: the 2nd NS step whenever ``||x_next - x||_F <= 1e-10``).
-_POLAR_SIGN_STEPS = _bounded_qdwh_steps(1.0e-12, 3.0e9)
+#: Six bounded-``c`` QDWH steps for Hermitian ``sign(X)`` paired with the ``(Tr(A^4))^(1/4)``
+#: step-0 scale (``c_0 = 1.8e9``): 4 ``cho_solve`` steps + 2 Newton-Schulz steps (early-exiting
+#: before the 2nd NS step whenever ``||x_next - x||_F <= 1e-6``, guaranteeing ``|1 - x| <= 1.6e-12``).
+_POLAR_SIGN_STEPS = _bounded_qdwh_steps(1.8e-12, 1.8e9)
 _POLAR_SIGN_NS_CUTOFF = 3.015
 _POLAR_SIGN_CHO_STEPS = tuple(s for s in _POLAR_SIGN_STEPS if s[2] > _POLAR_SIGN_NS_CUTOFF)
 _POLAR_SIGN_NS_COUNT = len(_POLAR_SIGN_STEPS) - len(_POLAR_SIGN_CHO_STEPS)
@@ -342,32 +382,52 @@ def _inv_sqrt_hpd(ops: DenseOps, a, *, lo: float = 1.0, hi=None, steps: int = 5)
 
 
 def _polar_sign(ops: DenseOps, a):
-    """Hermitian polar sign ``sign(A)`` via bounded-``c`` QDWH (``c_k <= 3e9``) + Newton-Schulz.
+    """Hermitian polar sign ``sign(A)`` via bounded-``c`` QDWH (``c_k <= 1.8e9``) + Newton-Schulz.
 
-    Uses 4 ``cho_solve(I + c_k X^2, X)`` steps (skipping explicit matrix inversion and trailing
-    ``X @ inv`` GEMM) and pure Newton-Schulz ``0.5 X (3 I - X^2)`` once ``c_k <= 3.015``, with
-    an early-exit norm check before the final NS polish.
+    Scales step 0 by the zero-extra-GEMM, unitarily- and pad-invariant strict spectral upper bound
+    ``alpha_4 = (Tr(A^4))^(1/4) = s2 * sqrt(||(A/s2)^2||_F) >= ||A||_2`` (reusing ``(A/s2)^2``
+    directly as step 0's ``X^2``), then runs 4 ``cho_solve(I + c_k X^2, X)`` steps and pure
+    Newton-Schulz ``0.5 X (3 I - X^2)`` once ``c_k <= 3.015`` with a provably safe quadratic-NS
+    early-exit check before the final NS polish.
     """
-    alpha = _ops_norm_bound(ops, a)
-    live = alpha > float(np.finfo(np.float64).tiny)
-    inv_alpha = jnp.where(live, 1.0 / jnp.where(live, alpha, 1.0), 0.0)
-    x = ops.herm(ops.lin((inv_alpha, a)))
+    tiny = float(np.finfo(np.float64).tiny)
+    s2 = _ops_norm_bound(ops, a)
+    fin = jnp.isfinite(s2)
+    live = (s2 > tiny) & fin
+    inv_s2 = jnp.where(fin, jnp.where(live, 1.0 / jnp.where(live, s2, 1.0), 0.0), jnp.nan)
+    u = ops.herm(ops.lin((inv_s2, a)))
+    if not isinstance(u, jax.core.Tracer) and bool(np.all(np.asarray(fin))) and not bool(np.any(np.asarray(live))):
+        return u
+    u2 = ops.herm(ops.mm(u, u))
+    r2 = _ops_norm_bound(ops, u2)
+    r_live = r2 > tiny
+    inv_r = jnp.where(r_live, 1.0 / jnp.sqrt(jnp.where(r_live, r2, 1.0)), 1.0)
+    inv_r2 = jnp.where(r_live, 1.0 / jnp.where(r_live, r2, 1.0), 1.0)
+    x = ops.lin((inv_r, u))
+    x2 = ops.lin((inv_r2, u2))
+    del u, u2
     if isinstance(x, jax.core.Tracer):
+        a0, b0, c0 = _POLAR_SIGN_CHO_STEPS[0]
+        z0 = _ops_cho_solve(ops, ops.lin((c0, x2), one=1.0), x)
+        del x2
+        x = ops.herm(ops.lin((b0 / c0, x), (a0 - b0 / c0, z0)))
+        del z0
+
         def _step(xk, coeff):
             ak, bk, ck = coeff[0], coeff[1], coeff[2]
-            x2 = ops.herm(ops.mm(xk, xk))
-            z = _ops_cho_solve(ops, ops.lin((ck, x2), one=1.0), xk)
+            x2k = ops.herm(ops.mm(xk, xk))
+            z = _ops_cho_solve(ops, ops.lin((ck, x2k), one=1.0), xk)
             return ops.herm(ops.lin((bk / ck, xk), (ak - bk / ck, z))), None
-        x, _ = lax.scan(_step, x, lax.optimization_barrier(jnp.asarray(_POLAR_SIGN_CHO_STEPS)))
+        x, _ = lax.scan(
+            _step, x, lax.optimization_barrier(jnp.asarray(_POLAR_SIGN_CHO_STEPS[1:])))
         for _ in range(_POLAR_SIGN_NS_COUNT):
-            x2 = ops.herm(ops.mm(x, x))
-            x = ops.herm(ops.mm(x, ops.lin((-0.5, x2), one=1.5)))
-        return x
-    if not bool(np.any(np.asarray(live))):
+            x2k = ops.herm(ops.mm(x, x))
+            x = ops.herm(ops.mm(x, ops.lin((-0.5, x2k), one=1.5)))
         return x
     n_steps = len(_POLAR_SIGN_STEPS)
     for idx, (ak, bk, ck) in enumerate(_POLAR_SIGN_STEPS):
-        x2 = ops.herm(ops.mm(x, x))
+        if idx > 0:
+            x2 = ops.herm(ops.mm(x, x))
         if ck <= _POLAR_SIGN_NS_CUTOFF:
             x_next = ops.herm(ops.mm(x, ops.lin((-0.5, x2), one=1.5)))
             del x2
@@ -377,9 +437,10 @@ def _polar_sign(ops: DenseOps, a):
             x_next = ops.herm(ops.lin((bk / ck, x), (ak - bk / ck, z)))
             del z
         if idx + 1 < n_steps and ck <= 3.05 and ops.norm_bound is not None:
-            # Schedule has already lifted every mode down to l0 into [0.996, 1.0]; safe early exit.
+            # All modes >= l0 are already in [0.996, 1.0]; quadratic NS gives
+            # 1 - |x_next| <= 1.55 * ||x_next - x||_F^2 <= 1.6e-12 when diff <= 1e-6.
             diff = ops.lin((1.0, x_next), (-1.0, x))
-            done = bool(np.all(np.asarray(ops.norm_bound(diff)) <= 1.0e-10))
+            done = bool(np.all(np.asarray(ops.norm_bound(diff)) <= 1.0e-6))
             _free_device(diff)
             x = x_next
             if done:
@@ -482,9 +543,10 @@ def _whiten_cap(ops: DenseOps, bound, target, alpha, t_scale):
     b_live = ops.lin((mask, bound))
     t_live = ops.lin((mask, target))
     delta = jnp.where(live, 1.0e-10 * alpha, 1.0)
-    if ops.cho_factor is not None and ops.tri_solve is not None and ops.adj is not None:
-        l_fac = ops.cho_factor(ops.lin((1.0, b_live), one=delta))
-        h_dag = ops.tri_solve(l_fac, b_live, trans="N")
+    if ((ops.cho_solve_fwd is not None or ops.cho_factor is not None)
+            and ops.tri_solve is not None and ops.adj is not None):
+        l_fac, h_dag = _ops_cho_solve_fwd(
+            ops, ops.lin((1.0, b_live), one=delta), b_live, return_factor=True)
         del b_live
         h = ops.adj(h_dag)
         del h_dag
@@ -558,20 +620,24 @@ def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, n
     ``U_12 = L_22^-1 k12``, ``U_g1 = L_22^-1 g1``, ``v_r = L_s^-1 (g0 - U_12^H U_g1)``.
     Value-only skips both backward triangular solves; vector-only skips the value Grams.
     """
-    if ops.cho_factor is None or ops.tri_solve is None:
+    if ops.tri_solve is None or (ops.cho_solve_fwd is None and ops.cho_factor is None):
         y, phi, r, t0 = _reduced(ops, k11, k12, k22, g0, g1)
         val = ops.herm(ops.mm(r, t0, ta="C", c=ops.mm(g1, phi))) if need_value else None
         vecs = (t0, ops.mm(y, t0, c=phi, alpha=-1.0)) if need_vectors else None
         return val, vecs
+    if not need_value and not need_vectors:
+        return None, None
 
-    l22 = ops.cho_factor(ops.lift(k22, FLOOR))
-    u12 = ops.tri_solve(l22, k12, trans="N")
-    ug1 = ops.tri_solve(l22, g1, trans="N")
+    if need_vectors:
+        l22, u12, ug1 = _ops_cho_solve_fwd(
+            ops, ops.lift(k22, FLOOR), (k12, g1), return_factor=True)
+    else:
+        l22 = None
+        u12, ug1 = _ops_cho_solve_fwd(
+            ops, ops.lift(k22, FLOOR), (k12, g1), return_factor=False)
     r = ops.mm(u12, ug1, ta="C", c=ops.lin((1.0, g0)), alpha=-1.0)
     schur = ops.mm(u12, u12, ta="C", c=ops.lin((1.0, k11)), alpha=-1.0)
     if not need_value:
-        if not need_vectors:
-            return None, None
         t0 = _ops_cho_solve(ops, ops.lift(ops.herm(schur), FLOOR), r)
         del schur, r
         rhs_t1 = ops.mm(u12, t0, c=ug1, alpha=-1.0)
@@ -580,15 +646,14 @@ def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, n
         del l22, rhs_t1
         return None, (t0, t1)
 
-    ls = ops.cho_factor(ops.lift(ops.herm(schur), FLOOR))
-    del schur
-    vr = ops.tri_solve(ls, r, trans="N")
-    del r
-
-    val = ops.herm(ops.mm(vr, vr, ta="C", c=ops.mm(ug1, ug1, ta="C")))
     if not need_vectors:
-        return val, None
+        vr = _ops_cho_solve_fwd(ops, ops.lift(ops.herm(schur), FLOOR), r, return_factor=False)
+        del schur, r, u12
+        return ops.herm(ops.mm(vr, vr, ta="C", c=ops.mm(ug1, ug1, ta="C"))), None
 
+    ls, vr = _ops_cho_solve_fwd(ops, ops.lift(ops.herm(schur), FLOOR), r, return_factor=True)
+    del schur, r
+    val = ops.herm(ops.mm(vr, vr, ta="C", c=ops.mm(ug1, ug1, ta="C")))
     t0 = ops.tri_solve(ls, vr, trans="C")
     del ls, vr
     rhs_t1 = ops.mm(u12, t0, c=ug1, alpha=-1.0)
@@ -680,10 +745,8 @@ def consistent_third(ops: DenseOps, moments):
     measure.
     """
     _, m1, m2, m3 = moments
-    if ops.cho_factor is not None and ops.tri_solve is not None:
-        l1 = ops.cho_factor(ops.lift(m1, FLOOR))
-        x1 = ops.tri_solve(l1, m2, trans="N")
-        del l1
+    if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
+        x1 = _ops_cho_solve_fwd(ops, ops.lift(m1, FLOOR), m2, return_factor=False)
         rest = ops.herm(ops.mm(x1, x1, ta="C", c=ops.lin((1.0, m3)), alpha=-1.0))
         del x1
     else:
@@ -729,10 +792,8 @@ def confine_zeroth(ops: DenseOps, moments):
     1-sided QDWH fallback on distributed 2D faces).
     """
     m0, m1, m2, m3 = moments
-    if ops.cho_factor is not None and ops.tri_solve is not None:
-        l2 = ops.cho_factor(ops.lift(m2, FLOOR))
-        x2 = ops.tri_solve(l2, m1, trans="N")
-        del l2
+    if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
+        x2 = _ops_cho_solve_fwd(ops, ops.lift(m2, FLOOR), m1, return_factor=False)
         low = ops.herm(ops.mm(x2, x2, ta="C"))
         del x2
     else:
@@ -743,14 +804,15 @@ def confine_zeroth(ops: DenseOps, moments):
 
     def _whiten_and_clip(m0_in, low_in, up_in):
         width = ops.lift(ops.lin((1.0, up_in), (-1.0, low_in)), FLOOR)
-        if ops.cho_factor is not None and ops.tri_solve is not None and ops.adj is not None:
-            r_chol = ops.cho_factor(width)
+        if ((ops.cho_solve_fwd is not None or ops.cho_factor is not None)
+                and ops.tri_solve is not None and ops.adj is not None):
+            e = ops.lin((2.0, m0_in), (-1.0, low_in), (-1.0, up_in))
+            r_chol, y_e = _ops_cho_solve_fwd(ops, width, e, return_factor=True)
+            del e
             if ops.all_finite is not None and not isinstance(r_chol, jax.core.Tracer):
                 if not bool(np.any(np.asarray(ops.all_finite(r_chol)))):
+                    _free_device(y_e)
                     return r_chol
-            e = ops.lin((2.0, m0_in), (-1.0, low_in), (-1.0, up_in))
-            y_e = ops.tri_solve(r_chol, e, trans="N")
-            del e
             e_tilde = ops.herm(ops.tri_solve(r_chol, ops.adj(y_e), trans="N"))
             del y_e
         else:
@@ -784,10 +846,11 @@ def confine_zeroth(ops: DenseOps, moments):
             top = top_cache[cache_key]
         else:
             d = ops.lin((1.0, m2), (-e0, m1))
-            if ops.cho_factor is not None and ops.tri_solve is not None:
-                l3 = ops.cho_factor(ops.lift(ops.lin((1.0, m3), (-e0, m2)), FLOOR))
-                y3 = ops.tri_solve(l3, d, trans="N")
-                del l3, d
+            if (ops.cho_solve_fwd is not None
+                    or (ops.cho_factor is not None and ops.tri_solve is not None)):
+                y3 = _ops_cho_solve_fwd(
+                    ops, ops.lift(ops.lin((1.0, m3), (-e0, m2)), FLOOR), d, return_factor=False)
+                del d
                 top = ops.herm(ops.lin((1.0 / e0, ops.mm(
                     y3, y3, ta="C", c=ops.lin((1.0, m1)), alpha=-1.0))))
                 del y3

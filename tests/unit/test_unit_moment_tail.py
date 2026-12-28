@@ -618,3 +618,87 @@ def test_unitary_frame_gauge_and_zero_pad_invariance():
     a0_old_rot = unrot(np.asarray(shifted_sum(old_ops, [jnp.asarray(rot(a))[None] for a in m_post], 0.0))[0])
     assert float(np.max(np.abs(a0_old_rot - a0_old_ref))) > 1.0e-3
 
+
+def test_polar_sign_l4_scaling_unitary_pad_invariance_and_cho_solve_fwd_wiring():
+    """Verify (Tr(A^4))^(1/4) step-0 scaling in _polar_sign (unitary & zero-pad invariant,
+    traced/eager parity, mixed zero/NaN batch safety, zero extra GEMMs) and confirm all
+    moment_tail Cholesky+TRSM pairs route through cho_solve_fwd (0 standalone cho_factor calls)
+    while preserving legacy DenseOps(cho_solve_fwd=None) compatibility."""
+    import dataclasses
+    from solvers import moment_tail as mt
+
+    base_ops = local_ops()
+    qdwh_ops = dataclasses.replace(base_ops, eigh=None)
+    rng = np.random.default_rng(314)
+    n, k_pad = 10, 4
+    q_mat = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
+
+    # 1. _polar_sign unitary invariance, zero-pad invariance, and traced vs eager parity.
+    # Well-separated invertible spectrum tests sign(A) unitary covariance directly;
+    # spectrum with 0 and +-1e-8 tests continuous positive_part (Q_+ A Q_+) invariance.
+    eigs_inv = np.array([-1.0, -0.4, -1e-2, -1e-4, -1e-3, 1e-4, 1e-3, 0.2, 0.8, 1.0])
+    a0 = np.diag(eigs_inv).astype(np.complex128)
+    a_rot = q_mat.conj().T @ a0 @ q_mat
+    a_pad = np.zeros((n + k_pad, n + k_pad), dtype=np.complex128)
+    a_pad[:n, :n] = a_rot
+
+    s_ref = np.asarray(mt._polar_sign(qdwh_ops, jnp.asarray(a0)[None]))[0]
+    s_rot = np.asarray(mt._polar_sign(qdwh_ops, jnp.asarray(a_rot)[None]))[0]
+    s_pad = np.asarray(mt._polar_sign(qdwh_ops, jnp.asarray(a_pad)[None]))[0]
+    s_jit = np.asarray(jax.jit(lambda m: mt._polar_sign(qdwh_ops, m))(jnp.asarray(a_rot)[None]))[0]
+
+    np.testing.assert_allclose(s_ref, np.diag(np.sign(eigs_inv)), atol=1e-9)
+    np.testing.assert_allclose(q_mat @ s_rot @ q_mat.conj().T, s_ref, atol=1e-9)
+    np.testing.assert_allclose(s_pad[:n, :n], s_rot, atol=1e-10)
+    assert np.max(np.abs(s_pad[n:, :])) == 0.0 and np.max(np.abs(s_pad[:, n:])) == 0.0
+    np.testing.assert_allclose(s_jit, s_rot, atol=1e-10)
+
+    eigs_sing = np.array([-1.0, -0.4, -1e-4, -1e-8, 0.0, 1e-8, 1e-4, 0.2, 0.8, 1.0])
+    a_sing = np.diag(eigs_sing).astype(np.complex128)
+    a_sing_rot = q_mat.conj().T @ a_sing @ q_mat
+    p_sing_ref = np.asarray(positive_part(qdwh_ops, jnp.asarray(a_sing)[None]))[0]
+    p_sing_rot = np.asarray(positive_part(qdwh_ops, jnp.asarray(a_sing_rot)[None]))[0]
+    np.testing.assert_allclose(p_sing_ref, np.diag(np.maximum(eigs_sing, 0.0)), atol=1e-9)
+    np.testing.assert_allclose(q_mat @ p_sing_rot @ q_mat.conj().T, p_sing_ref, atol=1e-11)
+    assert np.linalg.eigvalsh(p_sing_rot).min() >= -1e-15
+
+    # Mixed batch [finite, zero, NaN] keeps finite exact, zero exact 0, NaN as NaN.
+    mix = np.stack([a_rot, np.zeros_like(a_rot), np.full_like(a_rot, np.nan)], axis=0)
+    s_mix = np.asarray(mt._polar_sign(qdwh_ops, jnp.asarray(mix)))
+    np.testing.assert_allclose(s_mix[0], s_rot, atol=1e-12)
+    np.testing.assert_array_equal(s_mix[1], np.zeros_like(a_rot))
+    assert not np.isfinite(s_mix[2]).any()
+
+    # 2. All moment_tail Cholesky+forward-TRSM pairs route through cho_solve_fwd (0 cho_factor).
+    counts = {"cho_factor": 0, "cho_solve_fwd": 0}
+
+    def _forbid_cf(a):
+        counts["cho_factor"] += 1
+        return base_ops.cho_factor(a)
+
+    def _cnt_fwd(a, b, *, return_factor=False):
+        counts["cho_solve_fwd"] += 1
+        return base_ops.cho_solve_fwd(a, b, return_factor=return_factor)
+
+    traced_ops = dataclasses.replace(base_ops, eigh=None, cho_factor=_forbid_cf, cho_solve_fwd=_cnt_fwd)
+    x_m, b_m = _measure(n=8, lines=200, seed=11)
+    moms = _moments(x_m, b_m)
+    m3_rep = consistent_third(traced_ops, moms)
+    m0_rep = confine_zeroth(traced_ops, [moms[0] + 5.0 * jnp.eye(8)[None], *moms[1:3], m3_rep])
+    a0, _ = mt.ritz_value_and_vectors(traced_ops, [m0_rep, *moms[1:3], m3_rep], 0.0)
+    _ = mt.dynamic_value_and_vectors(traced_ops, [m0_rep, *moms[1:3], m3_rep], a0, 0.62)
+    _ = shifted_sum(traced_ops, [m0_rep, *moms[1:3], m3_rep], 0.5)
+    _ = ritz_vectors(traced_ops, [m0_rep, *moms[1:3], m3_rep], 1.09)
+    _ = cap_psd(traced_ops, moms[0], 2.0 * moms[0])
+    assert counts["cho_factor"] == 0, counts
+    assert counts["cho_solve_fwd"] >= 10, counts
+
+    # Legacy DenseOps with cho_solve_fwd=None still matches local_ops identically.
+    legacy_ops = dataclasses.replace(base_ops, cho_solve_fwd=None)
+    np.testing.assert_allclose(
+        np.asarray(shifted_sum(legacy_ops, moms, 0.3)),
+        np.asarray(shifted_sum(base_ops, moms, 0.3)),
+        atol=1e-12,
+    )
+
+

@@ -82,6 +82,12 @@ def _on_diagonal(tile):
     return rows[:, None] == cols[None, :]
 
 
+def _rayleigh_from_sums(tr, tr2):
+    frob = jnp.sqrt(jnp.maximum(tr2, 0.0))
+    use_rayleigh = tr > frob
+    return jnp.where(use_rayleigh, tr2 / jnp.where(use_rayleigh, tr, 1.0), frob)
+
+
 def _top(tile):
     """Unitarily- and pad-invariant Rayleigh spectral scale ``Tr(A^2)/Tr(A)`` (capped at ``||A||_F``)."""
     from lxkit import ordered_psum
@@ -90,10 +96,7 @@ def _top(tile):
     tr_loc = jnp.sum(jnp.where(_on_diagonal(tile), tile.real, 0.0), axis=(1, 2))
     tr2_loc = jnp.sum(jnp.real(tile * jnp.conj(tile)), axis=(1, 2))
     sums = ordered_psum(jnp.stack([tr_loc, tr2_loc], axis=0), ("x", "y"))
-    tr, tr2 = sums[0], sums[1]
-    frob = jnp.sqrt(jnp.maximum(tr2, 0.0))
-    use_rayleigh = tr > frob
-    return jnp.where(use_rayleigh, tr2 / jnp.where(use_rayleigh, tr, 1.0), frob)
+    return _rayleigh_from_sums(sums[0], sums[1])
 
 
 @lru_cache(maxsize=4)
@@ -109,8 +112,15 @@ def _norm_bound_program(mesh):
     def local(a):
         if int(a.shape[1]) == 0 or int(a.shape[2]) == 0:
             return jnp.zeros(a.shape[0], dtype=jnp.float64)
-        sq = ordered_psum(jnp.sum(jnp.real(a * jnp.conj(a)), axis=(1, 2)), ("x", "y"))
-        return jnp.sqrt(jnp.maximum(sq, 0.0))
+        bad = lax.pmax(jnp.any(~jnp.isfinite(a), axis=(1, 2)).astype(jnp.int32), ("x", "y")) != 0
+        scale = lax.pmax(jnp.max(jnp.where(jnp.isfinite(a), jnp.abs(a), 0.0), axis=(1, 2)),
+                         ("x", "y"))
+        pos = (scale > 0.0) & (~bad)
+        safe = jnp.where(pos, scale, 1.0)
+        scaled = a / safe[:, None, None]
+        sq = ordered_psum(jnp.sum(jnp.real(scaled * jnp.conj(scaled)), axis=(1, 2)), ("x", "y"))
+        norm = safe * jnp.sqrt(jnp.maximum(sq, 0.0))
+        return jnp.where(bad, jnp.nan, jnp.where(pos, norm, 0.0))
     return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
                    out_shardings=NamedSharding(mesh, P()))
 
@@ -144,13 +154,33 @@ def _lift_program(mesh):
                    out_shardings=NamedSharding(mesh, _FACE))
 
 
-@lru_cache(maxsize=8)
-def _sound_program(mesh, count: int):
+@lru_cache(maxsize=16)
+def _sound_program(mesh, count: int, with_like: bool = True):
     """Which matrices of a stack are finite and not too large, the same answer on every rank."""
+    from lxkit import ordered_psum
+
+    if not with_like:
+        def local_fin(*tiles):
+            finite = jnp.all(
+                jnp.stack([jnp.all(jnp.isfinite(a), axis=(1, 2)) for a in tiles]), axis=0)
+            return lax.pmin(finite.astype(jnp.int32), ("x", "y"))
+        return jax.jit(shard_map(local_fin, mesh=mesh, in_specs=(_FACE,) * count,
+                                 out_specs=P(), check_vma=False),
+                       out_shardings=NamedSharding(mesh, P()))
+
     def local(like, x, *tiles):
         finite = jnp.all(jnp.stack([jnp.all(jnp.isfinite(a), axis=(1, 2)) for a in tiles]), axis=0)
-        return (lax.pmin(finite.astype(jnp.int32), ("x", "y"))
-                * (_top(tiles[0]) <= x * _top(like)))
+        ok_fin = lax.pmin(finite.astype(jnp.int32), ("x", "y"))
+        if int(tiles[0].shape[1]) == 0 or int(tiles[0].shape[2]) == 0:
+            return ok_fin
+        diag0 = _on_diagonal(tiles[0])
+        diag_l = _on_diagonal(like)
+        t0_tr = jnp.sum(jnp.where(diag0, tiles[0].real, 0.0), axis=(1, 2))
+        t0_tr2 = jnp.sum(jnp.real(tiles[0] * jnp.conj(tiles[0])), axis=(1, 2))
+        lk_tr = jnp.sum(jnp.where(diag_l, like.real, 0.0), axis=(1, 2))
+        lk_tr2 = jnp.sum(jnp.real(like * jnp.conj(like)), axis=(1, 2))
+        sums = ordered_psum(jnp.stack([t0_tr, t0_tr2, lk_tr, lk_tr2], axis=0), ("x", "y"))
+        return ok_fin * (_rayleigh_from_sums(sums[0], sums[1]) <= x * _rayleigh_from_sums(sums[2], sums[3]))
     return jax.jit(shard_map(local, mesh=mesh, in_specs=(_FACE, P(), *([_FACE] * count)),
                              out_specs=P(), check_vma=False),
                    out_shardings=NamedSharding(mesh, P()))
@@ -225,13 +255,16 @@ def face_ops(mesh) -> DenseOps:
         return _lift_program(mesh)(a, device_put_process_local_cached(np.float64(x), rep))
 
     def first_sound(f, values, like=None, x=1.0):
-        limit = device_put_process_local_cached(np.float64(x), rep)
+        limit = None if like is None else device_put_process_local_cached(np.float64(x), rep)
         kept, done = None, False
         for value in values:
             out = f(value)
             leaves = jax.tree.leaves(out)
-            sound = np.asarray(_sound_program(mesh, len(leaves))(
-                leaves[0] if like is None else like, limit, *leaves)).astype(bool)
+            if like is None:
+                sound = np.asarray(_sound_program(mesh, len(leaves), False)(*leaves)).astype(bool)
+            else:
+                sound = np.asarray(_sound_program(mesh, len(leaves), True)(
+                    like, limit, *leaves)).astype(bool)
             if kept is not None and np.any(done):
                 mask = device_put_process_local(done, rep)
                 out = jax.tree.map(lambda new, old: _pick_program(mesh)(mask, old, new), out, kept)
@@ -248,8 +281,17 @@ def face_ops(mesh) -> DenseOps:
                     cho_factor=partial(distrib_la.block_cholesky_factor, mesh=mesh),
                     tri_solve=partial(distrib_la.block_tri_solve, mesh=mesh),
                     cho_solve=partial(distrib_la.block_cho_solve, mesh=mesh),
+                    cho_solve_fwd=partial(distrib_la.block_cho_solve_fwd, mesh=mesh),
                     hpd_check=partial(distrib_la.block_hpd_check, mesh=mesh),
                     adj=partial(distrib_la.adjoint_face, mesh=mesh))
+
+
+def _cho_solve_fwd(ops: DenseOps, a, b, *, return_factor: bool = False):
+    if ops.cho_solve_fwd is not None:
+        return ops.cho_solve_fwd(a, b, return_factor=return_factor)
+    low = ops.cho_factor(a)
+    y = ops.tri_solve(low, b, trans="N")
+    return (low, y) if return_factor else y
 
 
 # ---------------------------------------------------------------------------
@@ -267,9 +309,9 @@ def frame_stage(ops: DenseOps, operands) -> dict:
     ``h_sub = h q(P) = V h_inv^+`` power-matched for stored-band subtraction.
     """
     v, = operands
-    if ops.cho_factor is not None and ops.tri_solve is not None and ops.adj is not None:
-        l_fac = ops.cho_factor(ops.lift(v, _COULOMB_FLOOR))
-        h_dag = ops.tri_solve(l_fac, v, trans="N")
+    if ((ops.cho_solve_fwd is not None or ops.cho_factor is not None)
+            and ops.tri_solve is not None and ops.adj is not None):
+        l_fac, h_dag = _cho_solve_fwd(ops, ops.lift(v, _COULOMB_FLOOR), v, return_factor=True)
         h = ops.adj(h_dag)
         del h_dag
         p = ops.herm(ops.tri_solve(l_fac, h, trans="N"))
@@ -351,8 +393,8 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
         if factor is None:
             return (*m, regular)
         if ops.all_finite is not None and not isinstance(m[0], jax.core.Tracer):
-            ok_m = np.asarray(ops.all_finite(m[3])).astype(bool) & np.asarray(
-                ops.all_finite(m[0])).astype(bool)
+            f3, f0 = ops.all_finite(m[3]), ops.all_finite(m[0])
+            ok_m = np.asarray(f3).astype(bool) & np.asarray(f0).astype(bool)
             if not bool(np.any(ok_m)):
                 if ops.hpd_check is not None:
                     return (*m, regular, m[3], m[0])
@@ -478,18 +520,15 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored) -> list:
         alpha = norm_fn(d)
         live = alpha > 1.0e-30
         delta = jnp.where(live, jnp.maximum(1.0e-11 * alpha, 1.0e-11 * parent_scale), 1.0)
-        if ops.cho_factor is not None and ops.tri_solve is not None:
-            l_d = ops.cho_factor(ops.lin((1.0, d), one=delta))
-            r_dag = ops.tri_solve(l_d, d, trans="N")
-            del d, l_d
+        if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
+            r_dag = _cho_solve_fwd(ops, ops.lin((1.0, d), one=delta), d, return_factor=False)
+            del d
             b_mat_dag = ops.mm(r_dag, w_a)
             del w_a
             inner = ops.herm(ops.mm(b_mat_dag, r_dag, tb="C", alpha=-1.0))
             del r_dag
-            l_m = ops.cho_factor(ops.lin((1.0, inner), one=1.0))
-            del inner
-            z = ops.tri_solve(l_m, b_mat_dag, trans="N")
-            del l_m, b_mat_dag
+            z = _cho_solve_fwd(ops, ops.lin((1.0, inner), one=1.0), b_mat_dag, return_factor=False)
+            del inner, b_mat_dag
             dw = ops.herm(ops.mm(z, z, ta="C"))
             del z
         else:

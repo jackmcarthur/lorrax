@@ -214,132 +214,164 @@ def test_block_cholesky_factor_tri_solve_cho_solve_and_hpd_check(
     np.testing.assert_allclose(mixed_sol[2], np.asarray(x_cho_d)[2], atol=1e-10)
 
 
-def test_panel_cholesky_batch_chunking_and_o1_panel_memory_bounds(cpu_mesh_2x2, monkeypatch):
-    """Panel batch chunking handles non-multiple b; panel bytes stay <= 64 MiB at N=46,592."""
-    import sys
-    from distrib_la import block_cholesky_factor, block_cho_solve, block_hpd_check
-    module = sys.modules["distrib_la.block_inverse"]
-
-    # O(1) panel memory across scaling ladder (Si32 -> 46k on P=64).
-    for n, p, item in [
-        (5824, 2, 8),
-        (5824, 2, 16),
-        (11648, 2, 16),
-        (23296, 4, 8),
-        (23296, 4, 16),
-        (46592, 8, 16),
-    ]:
-        m = n // p
-        w = module._chol_panel_width(m, p, item)
-        assert p * w <= module._CHOL_MAX_BLOCK
-        assert m * (p * w) * item <= 64 << 20
-    # Si32 f64: widened macro-block cuts n_blk 6 -> 3 with 8-aligned w=976 (b_blk=1952).
-    w_si32 = module._chol_panel_width(5824 // 2, 2, 8)
-    assert -(-(5824 // 2) // w_si32) == 3
-    assert w_si32 == 976 and 2 * w_si32 == 1952
-    assert (3 * w_si32) * (2 * w_si32) * 8 <= 64 << 20
-
-    # Force b_chunk < b (b=5, b_chunk=2 -> 3 chunks) on the multi-stage panel path.
-    _small(monkeypatch, 12, 5)
-    n, batch = 32, 5
-    m = n // 2
-    w = module._chol_panel_width(m, 2, 16)
-    m_pad = (-(-m // w)) * w
-    monkeypatch.setattr(module, "_CHOL_PANEL_BYTES", 2 * m_pad * (2 * w) * 16)
-    a = _definite(n, np.complex128, batch=batch, seed=23, decades=4.0)
-    rhs = np.broadcast_to(np.eye(n, dtype=np.complex128), (batch, n, n))
-    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
-    a_d = jax.device_put(jnp.asarray(a), face)
-    rhs_d = jax.device_put(jnp.asarray(rhs), face)
-    assert np.all(np.asarray(block_hpd_check(a_d, mesh=cpu_mesh_2x2)))
-    low = np.asarray(block_cholesky_factor(a_d, mesh=cpu_mesh_2x2))
-    np.testing.assert_allclose(low @ np.conj(np.swapaxes(low, 1, 2)), a, atol=1e-12)
-    sol = np.asarray(block_cho_solve(a_d, rhs_d, mesh=cpu_mesh_2x2))
-    np.testing.assert_allclose(a @ sol, rhs, atol=1e-10)
-
-
-@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
-@pytest.mark.parametrize("n, gather", [
-    (36, 12),   # n_blk=3 (Si32 regime: shortcut_last Pass 1 -> Pass 2)
-    (72, 8),    # n_blk=9 > _CHOL_MAX_STAGES=6 (multi-stage lax.scan Pass 1 & Pass 2)
-])
-def test_fused_cho_solve_stages_non_hpd_isolation_and_hlo_collectives(
-    cpu_mesh_2x2, monkeypatch, n, gather, dtype,
-):
-    """Verify fused block_cho_solve / block_cholesky / block_inverse across both n_blk=3
-    (shortcut_last) and n_blk=9 (multi-stage scan), full-row NaN isolation on early/late
-    non-HPD failures, and coalesced collective counts in lowered HLO."""
+def test_recursive_2x2_multi_level_odd_even_rect_rhs_cond1e9_and_hlo(cpu_mesh_2x2, cpu_mesh_1x1, monkeypatch):
+    """Multi-level 2x2 block-cyclic recursion on even & odd tile extents, square & rectangular RHS,
+    fused 1- & 2-RHS block_cho_solve_fwd (return_factor=True/False), P=4 vs P=1 parity,
+    cond=1e9 QDWH-like accuracy, column-chunked x-only leaf gather, and non-HPD batch isolation."""
     import sys
     from distrib_la import (
-        block_cholesky, block_cholesky_factor, block_cho_solve, block_hpd_check,
-        block_inverse, block_tri_solve,
+        block_cholesky, block_cholesky_factor, block_cho_solve, block_cho_solve_fwd,
+        block_hpd_check, block_inverse, block_tri_solve,
     )
     module = sys.modules["distrib_la.block_inverse"]
-    _small(monkeypatch, gather, 5)
-    m = n // 2
-    w = module._chol_panel_width(m, 2, np.dtype(dtype).itemsize)
-    n_blk = -(-m // w)
-    assert n_blk == (3 if n == 36 else 9)
+    face2 = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    face1 = NamedSharding(cpu_mesh_1x1, P(None, "x", "y"))
 
-    rng = np.random.default_rng(100 + n)
-    a_hpd = _definite(n, dtype, batch=4, seed=37 + n, decades=6.0)
-    # Row 1 fails on diagonal block 0; Row 2 fails only on the trailing Schur block.
+    # 1. Multi-level recursion on odd (n=10 -> m=5 -> 2,3; n=12 -> m=6 -> 3 -> 1,2) and n=28,
+    #    both float64 and complex128, with square, wide (k=2*n), and narrow (k=n//2 or 4) RHS.
+    _small(monkeypatch, 4, 5)
+    for dtype in (np.float64, np.complex128):
+        for n, k_list in ((10, (10, 4, 20)), (12, (12, 6, 24))):
+            rng = np.random.default_rng(200 + n + (1 if dtype == np.complex128 else 0))
+            a = _definite(n, dtype, batch=2, seed=31 + n, decades=5.0)
+            a_d = jax.device_put(jnp.asarray(a), face2)
+            a_1 = jax.device_put(jnp.asarray(a), face1)
+
+            # Inverse & Cholesky pair
+            inv_d = np.asarray(block_inverse(a_d, mesh=cpu_mesh_2x2, hermitian=True))
+            assert np.linalg.norm(a @ inv_d - np.eye(n), 2, axis=(1, 2)).max() < 1e-8
+            low_d, low_inv_d = block_cholesky(a_d, mesh=cpu_mesh_2x2)
+            low, low_inv = np.asarray(low_d), np.asarray(low_inv_d)
+            np.testing.assert_allclose(low @ np.conj(np.swapaxes(low, 1, 2)), a, atol=1e-12)
+            np.testing.assert_allclose(low_inv @ low, np.broadcast_to(np.eye(n), a.shape), atol=1e-9)
+            low_f = block_cholesky_factor(a_d, mesh=cpu_mesh_2x2)
+            np.testing.assert_allclose(np.asarray(low_f), low, atol=1e-13)
+
+            for k_rhs in k_list:
+                b0 = rng.standard_normal((2, n, k_rhs)) + (
+                    1j * rng.standard_normal((2, n, k_rhs)) if dtype == np.complex128 else 0.0
+                )
+                b1 = rng.standard_normal((2, n, k_rhs)) + (
+                    1j * rng.standard_normal((2, n, k_rhs)) if dtype == np.complex128 else 0.0
+                )
+                b0_d = jax.device_put(jnp.asarray(b0), face2)
+                b1_d = jax.device_put(jnp.asarray(b1), face2)
+
+                # block_tri_solve (N & C) and block_cho_solve
+                y0_t = block_tri_solve(low_f, b0_d, mesh=cpu_mesh_2x2, trans="N")
+                x0_t = block_tri_solve(low_f, y0_t, mesh=cpu_mesh_2x2, trans="C")
+                x0_c = block_cho_solve(a_d, b0_d, mesh=cpu_mesh_2x2)
+                np.testing.assert_allclose(np.asarray(x0_t), np.asarray(x0_c), atol=1e-10)
+                np.testing.assert_allclose(a @ np.asarray(x0_c), b0, atol=1e-9)
+
+                # block_cho_solve_fwd: 1-RHS & 2-RHS, return_factor=False & True
+                y0_f = block_cho_solve_fwd(a_d, b0_d, mesh=cpu_mesh_2x2, return_factor=False)
+                l_f1, y0_f1 = block_cho_solve_fwd(a_d, b0_d, mesh=cpu_mesh_2x2, return_factor=True)
+                y0_2, y1_2 = block_cho_solve_fwd(a_d, (b0_d, b1_d), mesh=cpu_mesh_2x2, return_factor=False)
+                l_f2, y0_f2, y1_f2 = block_cho_solve_fwd(
+                    a_d, (b0_d, b1_d), mesh=cpu_mesh_2x2, return_factor=True)
+
+                np.testing.assert_allclose(np.asarray(l_f1), low, atol=1e-13)
+                np.testing.assert_allclose(np.asarray(l_f2), low, atol=1e-13)
+                np.testing.assert_allclose(np.asarray(y0_f), np.asarray(y0_t), atol=1e-11)
+                np.testing.assert_allclose(np.asarray(y0_f1), np.asarray(y0_t), atol=1e-11)
+                np.testing.assert_allclose(np.asarray(y0_2), np.asarray(y0_t), atol=1e-11)
+                np.testing.assert_allclose(np.asarray(y0_f2), np.asarray(y0_t), atol=1e-11)
+                np.testing.assert_allclose(
+                    np.asarray(block_tri_solve(l_f2, y1_f2, mesh=cpu_mesh_2x2, trans="C")),
+                    np.linalg.solve(a, b1), atol=1e-9,
+                )
+                np.testing.assert_allclose(np.asarray(y1_2), np.asarray(y1_f2), atol=1e-11)
+
+                # P=4 vs P=1 invariant check: Y^H Y = B^H A^-1 B is gauge-independent of L ordering.
+                y0_1 = np.asarray(block_cho_solve_fwd(
+                    a_1, jax.device_put(jnp.asarray(b0), face1), mesh=cpu_mesh_1x1, return_factor=False))
+                y0_2_arr = np.asarray(y0_f)
+                np.testing.assert_allclose(
+                    np.conj(np.swapaxes(y0_2_arr, 1, 2)) @ y0_2_arr,
+                    np.conj(np.swapaxes(y0_1, 1, 2)) @ y0_1,
+                    atol=1e-10,
+                )
+
+    # 2. High condition number (cond ~ 1.8e9, matching QDWH I + c_0 X^2) across multi-level recursion.
+    _small(monkeypatch, 8, 5)
+    n_hi = 28
+    rng_hi = np.random.default_rng(77)
+    q_hi = np.linalg.qr(rng_hi.standard_normal((n_hi, n_hi)) + 1j * rng_hi.standard_normal((n_hi, n_hi)))[0]
+    x_eigs = np.geomspace(1e-5, 1.0, n_hi)
+    x_mat = ((q_hi * x_eigs) @ q_hi.conj().T)[None]
+    a_qdwh = np.eye(n_hi, dtype=np.complex128)[None] + 1.8e9 * (x_mat @ x_mat)
+    a_qdwh_d = jax.device_put(jnp.asarray(a_qdwh), face2)
+    x_mat_d = jax.device_put(jnp.asarray(x_mat), face2)
+    z_got = np.asarray(block_cho_solve(a_qdwh_d, x_mat_d, mesh=cpu_mesh_2x2))[0]
+    z_want = (q_hi * (x_eigs / (1.0 + 1.8e9 * x_eigs**2))) @ q_hi.conj().T
+    z_lapack = np.linalg.solve(a_qdwh[0], x_mat[0])
+    # Exact backward stability O(eps) and forward accuracy matching LAPACK at cond = 1.8e9.
+    res_qdwh = np.linalg.norm(a_qdwh[0] @ z_got - x_mat[0], 2) / (
+        np.linalg.norm(a_qdwh[0], 2) * np.linalg.norm(z_got, 2))
+    assert res_qdwh < 1e-14
+    assert np.linalg.norm(z_got - z_want, 2) < 1e-11
+    assert np.linalg.norm(z_got - z_lapack, 2) / np.linalg.norm(z_want, 2) < 1e-7
+
+    # 3. Non-HPD batch isolation: early fail, late Schur fail, and block-diagonal (zero off-diag) fail.
+    _small(monkeypatch, 8, 5)
+    n_m = 20
+    a_hpd = _definite(n_m, np.complex128, batch=5, seed=91, decades=4.0)
     a_mix = a_hpd.copy()
-    a_mix[1] = -a_mix[1]
-    a_mix[2, -2:, -2:] = -5.0 * np.eye(2, dtype=dtype)
-    rhs = rng.standard_normal((4, n, n - 4)) + (
-        1j * rng.standard_normal((4, n, n - 4)) if dtype == np.complex128 else 0.0
-    )
-    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
-    a_hpd_d = jax.device_put(jnp.asarray(a_hpd), face)
-    a_mix_d = jax.device_put(jnp.asarray(a_mix), face)
-    rhs_d = jax.device_put(jnp.asarray(rhs), face)
+    a_mix[1] = -a_mix[1]                                            # early fail
+    a_mix[2, -2:, -2:] = -5.0 * np.eye(2, dtype=np.complex128)      # late Schur fail
+    # Block-diagonal with zero off-diagonal blocks and indefinite leading tile (middle leaf).
+    a_mix[3] = np.eye(n_m, dtype=np.complex128)
+    a_mix[3, 4, 4] = -2.0
+    rhs0 = rng_hi.standard_normal((5, n_m, n_m - 4)) + 1j * rng_hi.standard_normal((5, n_m, n_m - 4))
+    rhs1 = rng_hi.standard_normal((5, n_m, n_m - 4)) + 1j * rng_hi.standard_normal((5, n_m, n_m - 4))
+    a_mix_d = jax.device_put(jnp.asarray(a_mix), face2)
+    rhs0_d = jax.device_put(jnp.asarray(rhs0), face2)
+    rhs1_d = jax.device_put(jnp.asarray(rhs1), face2)
 
-    # 1. Exact HPD solve, factor, cholesky pair, and inverse.
-    sol = np.asarray(block_cho_solve(a_hpd_d, rhs_d, mesh=cpu_mesh_2x2))
-    res = (np.linalg.norm(a_hpd @ sol - rhs, 2, axis=(1, 2))
-           / np.linalg.norm(rhs, 2, axis=(1, 2)))
-    assert res.max() < 1e-8, res
-
-    low_d, low_inv_d = block_cholesky(a_hpd_d, mesh=cpu_mesh_2x2)
-    low, low_inv = np.asarray(low_d), np.asarray(low_inv_d)
-    np.testing.assert_allclose(low @ np.conj(np.swapaxes(low, 1, 2)), a_hpd, atol=1e-12)
-    np.testing.assert_allclose(low_inv @ low, np.broadcast_to(np.eye(n), a_hpd.shape), atol=1e-9)
-
-    low_f = block_cholesky_factor(a_hpd_d, mesh=cpu_mesh_2x2)
-    np.testing.assert_allclose(np.asarray(low_f), low, atol=1e-13)
-    y_t = block_tri_solve(low_f, rhs_d, mesh=cpu_mesh_2x2, trans="N")
-    x_t = block_tri_solve(low_f, y_t, mesh=cpu_mesh_2x2, trans="C")
-    np.testing.assert_allclose(np.asarray(x_t), sol, atol=1e-10)
-
-    inv_a = np.asarray(block_inverse(a_hpd_d, mesh=cpu_mesh_2x2, hermitian=True))
-    inv_err = np.linalg.norm(a_hpd @ inv_a - np.eye(n), 2, axis=(1, 2))
-    assert inv_err.max() < 1e-7, inv_err
-
-    # 2. Mixed HPD / early-fail / late-fail isolation: failed rows are ALL-NaN; good rows exact.
     flags = np.asarray(block_hpd_check(a_mix_d, mesh=cpu_mesh_2x2))
-    np.testing.assert_array_equal(flags, np.array([True, False, False, True]))
+    np.testing.assert_array_equal(flags, np.array([True, False, False, False, True]))
 
-    mix_sol = np.asarray(block_cho_solve(a_mix_d, rhs_d, mesh=cpu_mesh_2x2))
-    assert not np.isfinite(mix_sol[1]).any() and not np.isfinite(mix_sol[2]).any()
-    np.testing.assert_allclose(mix_sol[0], sol[0], atol=1e-10)
-    np.testing.assert_allclose(mix_sol[3], sol[3], atol=1e-10)
+    mix_l, mix_y0, mix_y1 = (np.asarray(x) for x in block_cho_solve_fwd(
+        a_mix_d, (rhs0_d, rhs1_d), mesh=cpu_mesh_2x2, return_factor=True))
+    mix_sol = np.asarray(block_cho_solve(a_mix_d, rhs0_d, mesh=cpu_mesh_2x2))
+    mix_inv = np.asarray(block_inverse(a_mix_d, mesh=cpu_mesh_2x2, hermitian=True))
+    for bad_idx in (1, 2, 3):
+        assert not np.isfinite(mix_l[bad_idx]).any()
+        assert not np.isfinite(mix_y0[bad_idx]).any()
+        assert not np.isfinite(mix_y1[bad_idx]).any()
+        assert not np.isfinite(mix_sol[bad_idx]).any()
+        assert not np.isfinite(mix_inv[bad_idx]).any()
+    for good_idx in (0, 4):
+        assert np.isfinite(mix_l[good_idx]).all()
+        np.testing.assert_allclose(a_hpd[good_idx] @ mix_sol[good_idx], rhs0[good_idx], atol=1e-9)
+        np.testing.assert_allclose(a_hpd[good_idx] @ mix_inv[good_idx], np.eye(n_m), atol=1e-9)
 
-    mix_l = np.asarray(block_cholesky_factor(a_mix_d, mesh=cpu_mesh_2x2))
-    assert not np.isfinite(mix_l[1]).any() and not np.isfinite(mix_l[2]).any()
-    np.testing.assert_allclose(mix_l[0], low[0], atol=1e-12)
-    np.testing.assert_allclose(mix_l[3], low[3], atol=1e-12)
+    # 4. Leaf x-only gather HLO & column chunking on wide rectangular RHS.
+    _small(monkeypatch, 64, 5)
+    n_leaf, k_wide = 8, 24
+    # Force column chunking inside _solve_x_rhs (n_leaf * k_loc * item = 8*12*8 = 768 > 320).
+    monkeypatch.setattr(module, "_GATHER_CHUNK_BYTES", 320)
+    a_leaf = _definite(n_leaf, np.float64, batch=1, seed=5, decades=3.0)
+    b_wide = rng_hi.standard_normal((1, n_leaf, k_wide))
+    a_ld = jax.device_put(jnp.asarray(a_leaf), face2)
+    b_wd = jax.device_put(jnp.asarray(b_wide), face2)
+    x_wide = np.asarray(block_cho_solve(a_ld, b_wd, mesh=cpu_mesh_2x2))
+    np.testing.assert_allclose(a_leaf @ x_wide, b_wide, atol=1e-11)
+    # HLO check (non-chunked cap): leaf tri_solve has 2 all_gathers for L (y, x) + 1 for B (x only) = 3.
+    prog = module._gathered_x_tri_solve_program(cpu_mesh_2x2, "N", 64 << 20)
+    l_ld = block_cholesky_factor(a_ld, mesh=cpu_mesh_2x2)
+    hlo = prog.lower(l_ld, b_wd).as_text()
+    assert hlo.count("stablehlo.all_gather") == 3, hlo.count("stablehlo.all_gather")
 
-    # 3. Verify coalesced collective counts on n_blk=3 (Si32 regime).
-    if n == 36 and dtype == np.float64:
-        a1 = jax.device_put(jnp.asarray(a_hpd[:1]), face)
-        b1 = jax.device_put(jnp.asarray(rhs[:1]), face)
-        prog = module._panel_cho_solve_program(cpu_mesh_2x2, w, module._CHOL_PANEL_BYTES, solve_bwd=True)
-        hlo = prog.lower(a1, b1).as_text()
-        # 3 'y' + 3 coalesced 'x' in Pass 1 + 2 'y' + 2 coalesced 'x' in Pass 2 = 10 all-gathers.
-        assert hlo.count("stablehlo.all_gather") == 10, (
-            f"expected 10 stablehlo.all_gather ops, got {hlo.count('stablehlo.all_gather')}")
-        # 2 psum in Pass 2 + 1 pmin HPD check at end = 3 all-reduces (zero per-panel u32 syncs).
-        assert hlo.count("stablehlo.all_reduce") == 3, (
-            f"expected 3 stablehlo.all_reduce ops, got {hlo.count('stablehlo.all_reduce')}")
+    # 5. Refusals & empty edge cases for block_cho_solve_fwd.
+    with pytest.raises(ValueError, match="GATE block_inverse_rhs"):
+        block_cho_solve_fwd(a_ld, (b_wd,), mesh=cpu_mesh_2x2)
+    with pytest.raises(ValueError, match="GATE block_inverse_rhs"):
+        block_cho_solve_fwd(a_ld, (b_wd, b_wd[:, :, :4]), mesh=cpu_mesh_2x2)
+    empty_b = jax.device_put(jnp.zeros((1, n_leaf, 0), dtype=jnp.float64), face2)
+    l_emp, y_emp = block_cho_solve_fwd(a_ld, empty_b, mesh=cpu_mesh_2x2, return_factor=True)
+    assert l_emp.shape == (1, n_leaf, n_leaf) and y_emp.shape == (1, n_leaf, 0)
+    np.testing.assert_allclose(np.asarray(l_emp), np.asarray(l_ld), atol=1e-14)
+
 
