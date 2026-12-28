@@ -1865,8 +1865,9 @@ def _rsvd_batch_kernel_impl(
 
     Builds a reorthogonalized block Krylov basis ``Q_U = [U_0, ..., U_{q-1}]`` in
     ``range(W)`` via CGS2 + CholQR2, projects ``Z = W^H Q_U`` into the small
-    ``(q*ell x q*ell)`` Ritz subspace, applies a 1-step QR polish to eliminate
-    ``O(eps * kappa^2)`` Gram squaring, and extracts/certifies the ``ell``
+    ``(q*ell x q*ell)`` Ritz subspace, removes the ``O(eps * kappa^2)`` noise of that
+    Gram problem with QR polish steps (1 in the first round, ``_RSVD_EXTRA_CHUNK`` in
+    each later one), and extracts/certifies the ``ell``
     singular triplets via a ``(2*ell x 2*ell)`` Jordan-Wielandt Hermitian dilation
     (zero ``gesvd`` and zero inlined ``n x n`` fallback ``eigh`` in the main HLO).
     Uncertified or non-finite live rows return ``NaN`` in ``s_all`` so the Python
@@ -1904,10 +1905,13 @@ def _rsvd_batch_kernel_impl(
         eye_m = jnp.eye(m_krylov, dtype=jnp.complex128)
         sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
 
-        def _krylov_round(v_in):
+        def _polish(_, v_in):
+            u_pol = distrib_la.batched_chol_qr2(jnp.matmul(w, v_in), return_r=False)
+            return distrib_la.batched_chol_qr2(jnp.matmul(wh, u_pol), return_r=False)
+
+        def _krylov_round(v_in, n_polish):
             if q_blocks <= 1:
-                u0 = distrib_la.batched_chol_qr2(jnp.matmul(w, v_in), return_r=False)
-                return distrib_la.batched_chol_qr2(jnp.matmul(wh, u0), return_r=False)
+                return jax.lax.fori_loop(jnp.int32(0), n_polish, _polish, v_in)
             w_frob = jnp.linalg.norm(w, axis=(-2, -1))
             y_dead_tol = 1e-14 * jnp.maximum(w_frob, 1e-300)[:, None]
             u0 = distrib_la.batched_chol_qr2(jnp.matmul(w, v_in), return_r=False)
@@ -1958,9 +1962,9 @@ def _rsvd_batch_kernel_impl(
             _, evec_m = distrib_la.checked_local_eigh(gram)
             e_top = evec_m[:, :, ::-1][:, :, :ell]
             v_cand = distrib_la.batched_chol_qr2(jnp.matmul(bh, e_top), return_r=False)
-            # One QR polish step eliminates O(eps * kappa^2) Gram squaring on small singular modes.
-            u_pol = distrib_la.batched_chol_qr2(jnp.matmul(w, v_cand), return_r=False)
-            return distrib_la.batched_chol_qr2(jnp.matmul(wh, u_pol), return_r=False)
+            # The squared (Gram) eigenproblem leaves O(eps * (s_max / s_j)^2) of the discarded
+            # modes in mode j; each polish step contracts it by (s_ell / s_j)^2.
+            return jax.lax.fori_loop(jnp.int32(0), n_polish, _polish, v_cand)
 
         def _extract_and_certify(v_cur, row_mask):
             w_eff = jnp.where(row_mask[:, None, None], w, 0.0)
@@ -2014,7 +2018,10 @@ def _rsvd_batch_kernel_impl(
                 lambda x: distrib_la.batched_chol_qr2(x, return_r=False),
                 wh_or_v,
             )
-            v_cand = _krylov_round(v_seed)
+            # Every round solves a new Gram problem and so brings the same noise back: one polish
+            # step serves the first round, a round that has to improve on it takes more.
+            n_polish = jnp.where(it == jnp.int32(0), jnp.int32(1), jnp.int32(_RSVD_EXTRA_CHUNK))
+            v_cand = _krylov_round(v_seed, n_polish)
             wh_qc, s_c, v_r, ok_c, ratio_c, rho_c = _extract_and_certify(v_cand, live)
             return wh_qc, s_c, v_r, ok_c, ratio_c, rho_c, it + jnp.int32(1)
 
