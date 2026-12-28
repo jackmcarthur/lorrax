@@ -541,6 +541,88 @@ def _parallel_add_2d(dst, src, *, min_bytes: int = 32 * 1024 * 1024, max_workers
         _host_pool_map(lambda ab: np.add(dst[ab[0]:ab[1]], src[ab[0]:ab[1]], out=dst[ab[0]:ab[1]]), ranges, workers=workers)
 
 
+def _parallel_lincomb_2d(
+    dst, srcs: Sequence[Any], weights: Sequence[Any], *, add: bool = False,
+    min_bytes: int = 8 * 1024 * 1024, max_workers: int | None = None,
+) -> None:
+    """Multi-threaded GIL-free host linear combination ``dst = (+= if add) sum_k weights[k] * srcs[k]``.
+
+    Pure NumPy (zero JAX calls off the main thread); tiles each worker stripe to ``<= 4 MiB``
+    so per-thread scratch stays cache-resident and never spikes host RAM.
+    """
+    import numpy as np
+
+    if dst.size == 0:
+        return
+    dst_cplx = bool(np.iscomplexobj(dst))
+    terms: list[tuple[Any, Any]] = []
+    for src, w in zip(srcs, weights):
+        if src.shape != dst.shape:
+            raise ValueError(f"_parallel_lincomb_2d shape mismatch: src {src.shape} != dst {dst.shape}")
+        if dst_cplx:
+            wc = complex(w) if np.iscomplexobj(w) else float(w)
+            if wc != 0.0:
+                terms.append((wc, src))
+        else:
+            wr = float(np.real(w))
+            if wr != 0.0:
+                terms.append((wr, src.real if np.iscomplexobj(src) else src))
+    if not terms:
+        if not add:
+            dst.fill(0)
+        return
+
+    if dst.ndim == 3 and int(dst.shape[0]) == 1:
+        d_view, s_views = dst[0], [(w, s[0]) for w, s in terms]
+    else:
+        d_view, s_views = dst, terms
+    nrows = int(d_view.shape[0]) if d_view.ndim >= 1 else 0
+    if nrows == 0:
+        return
+    row_bytes = max(1, int(d_view.nbytes) // nrows)
+    stripe_rows = max(1, (4 * 1024 * 1024) // row_bytes)
+    need_tmp = bool(add or len(s_views) > 1)
+    dt = d_view.dtype
+
+    def _run_rows(ab: tuple[int, int]) -> None:
+        r0, r1 = ab
+        step = min(stripe_rows, r1 - r0)
+        tmp = np.empty((step, *d_view.shape[1:]), dtype=dt, order="C") if need_tmp else None
+        for rr in range(r0, r1, step):
+            rr1 = min(r1, rr + step)
+            d_blk = d_view[rr:rr1]
+            t_blk = tmp[: rr1 - rr] if tmp is not None else None
+            start_idx = 0
+            if not add:
+                w0, s0 = s_views[0]
+                s0_blk = s0[rr:rr1]
+                if w0 == 1.0:
+                    np.copyto(d_blk, s0_blk)
+                else:
+                    np.multiply(s0_blk, w0, out=d_blk)
+                start_idx = 1
+            for wk, sk in s_views[start_idx:]:
+                sk_blk = sk[rr:rr1]
+                if wk == 1.0:
+                    np.add(d_blk, sk_blk, out=d_blk)
+                elif wk == -1.0:
+                    np.subtract(d_blk, sk_blk, out=d_blk)
+                else:
+                    np.multiply(sk_blk, wk, out=t_blk)
+                    np.add(d_blk, t_blk, out=d_blk)
+
+    workers = _host_copy_workers(max_workers)
+    work_bytes = int(dst.nbytes) * (len(s_views) + (1 if add else 0))
+    if workers <= 1 or work_bytes < int(min_bytes) or nrows < 4:
+        _run_rows((0, nrows))
+        return
+    ranges = _row_ranges(nrows, min(workers, nrows))
+    if len(ranges) <= 1:
+        _run_rows((0, nrows))
+    else:
+        _host_pool_map(_run_rows, ranges, workers=len(ranges))
+
+
 # ---------------------------------------------------------------------------
 # Unified Strip-D2H / Strip-H2D Planning & Bounded Cached Slice/Update Kernels
 # ---------------------------------------------------------------------------
@@ -1173,6 +1255,7 @@ class QHostSpill(QSpillBase):
     dtype: Any
     sharding: Any
     q_shards: list[dict[Any, Any] | None]
+    readonly_ok: bool = False
 
     def slot_valid(self, q_idx: int) -> bool: return 0 <= int(q_idx) < len(self.q_shards) and self.q_shards[int(q_idx)] is not None
 
@@ -1500,7 +1583,7 @@ def view_q_spill_rows(qspill, row_indices):
         return QDiskSpillRowView(qspill, rows)
     tail = tuple(int(s) for s in qspill.shape[1:]) if hasattr(qspill, "shape") else ()
     if isinstance(qspill, QHostSpill):
-        return QHostSpill((len(rows), *tail), qspill.dtype, qspill.sharding, [None if qspill.q_shards[r] is None else dict(qspill.q_shards[r]) for r in rows])
+        return QHostSpill((len(rows), *tail), qspill.dtype, qspill.sharding, [None if qspill.q_shards[r] is None else dict(qspill.q_shards[r]) for r in rows], readonly_ok=qspill.readonly_ok)
     if isinstance(qspill, HostSpill):
         if not qspill.shards or any(buf is None for _, buf in qspill.shards):
             raise RuntimeError("view_q_spill_rows: HostSpill has no live shards (already released)")
@@ -1539,12 +1622,94 @@ def _store_writable_q_shard(spill: QHostSpill, q_idx: int, dev, buf, *, is_cpu: 
     src_np, existing = np.asarray(buf), slot.get(dev)
     if _is_writable_c_buf(existing, src_np.shape, src_np.dtype):
         _parallel_copy_2d(existing, src_np)
-    elif (not is_cpu) and src_np.flags.writeable and src_np.flags.c_contiguous:
+    elif (not is_cpu) and src_np.flags.c_contiguous and (src_np.flags.writeable or getattr(spill, "readonly_ok", False)):
         slot[dev] = src_np
     else:
         dst = _alloc_host_buf(src_np.shape, src_np.dtype)
         _parallel_copy_2d(dst, src_np)
         slot[dev] = dst
+
+
+def axpy_q_host_slots(
+    spill: QHostSpill, dst_q: int, src_slots: Sequence[dict[Any, Any]], weights: Sequence[Any], *,
+    add: bool = True, max_workers: int | None = None,
+) -> None:
+    """Accumulate ``spill[dst_q] = (+= if add) sum_i weights[i] * src_slots[i]`` in host RAM."""
+    import numpy as np
+    if not src_slots:
+        return
+    q_i, dt = int(dst_q), np.dtype(spill.dtype)
+    existed = spill.q_shards[q_i] is not None
+    devs = list(src_slots[0].keys())
+    dev_shapes = [(dev, tuple(int(s) for s in src_slots[0][dev].shape)) for dev in devs]
+    if add and existed:
+        slot = _ensure_writable_ram_slot(spill, q_i, dev_shapes, dt, zero_init=False)
+    else:
+        if (slot := spill.q_shards[q_i]) is None:
+            slot = spill.q_shards[q_i] = {}
+        for dev, want_shape in dev_shapes:
+            if not _is_writable_c_buf(slot.get(dev), want_shape, dt):
+                slot[dev] = _alloc_host_buf(want_shape, dt, zero=False)
+    for dev in devs:
+        _parallel_lincomb_2d(
+            slot[dev], [s[dev] for s in src_slots], weights,
+            add=bool(add and existed), max_workers=max_workers,
+        )
+
+
+def combine_q_host_slots_to_device(
+    slot_maps_by_q: Sequence[Sequence[dict[Any, Any] | None]],
+    weights_matrix,
+    *,
+    global_shape: tuple[int, ...],
+    out_dtype,
+    sharding,
+    max_workers: int | None = None,
+) -> list:
+    """Compute host-RAM linear combinations ``out[r, q] = sum_l w[r, l] * slot[q][l]`` and restore once."""
+    import numpy as np
+
+    w_arr = np.asarray(weights_matrix)
+    n_out, n_in = int(w_arr.shape[0]), int(w_arr.shape[1])
+    shape_t, dt = tuple(int(s) for s in global_shape), np.dtype(out_dtype)
+    nq_grp = int(shape_t[0])
+    local_devices = _ordered_local_devices(sharding, list(getattr(sharding, "addressable_devices", ())))
+    slot_shape = (1, *_local_shape_for_sharding(shape_t, sharding)[1:])
+    results: list[Any] = []
+    try:
+        for r in range(n_out):
+            q_slots: list[dict[Any, Any]] = []
+            for iq in range(nq_grp):
+                row_slots = slot_maps_by_q[iq]
+                active_s: list[dict[Any, Any]] = []
+                active_w: list[Any] = []
+                for l_idx in range(n_in):
+                    wl = w_arr[r, l_idx]
+                    sl = row_slots[l_idx]
+                    if wl != 0 and sl is not None:
+                        active_s.append(sl)
+                        active_w.append(wl)
+                out_slot: dict[Any, Any] = {}
+                for dev in local_devices:
+                    if not active_s:
+                        out_slot[dev] = _alloc_host_buf(slot_shape, dt, zero=True)
+                    else:
+                        buf = _alloc_host_buf(slot_shape, dt, zero=False)
+                        _parallel_lincomb_2d(
+                            buf, [s[dev] for s in active_s], active_w, add=False, max_workers=max_workers,
+                        )
+                        out_slot[dev] = buf
+                q_slots.append(out_slot)
+            tmp = QHostSpill(shape_t, dt, sharding, q_slots)
+            try:
+                results.append(restore_any_host_spill(tmp, consume=True))
+            except BaseException:
+                release_host_spill(tmp)
+                raise
+        return results
+    except BaseException:
+        _safe_delete(*results)
+        raise
 
 
 def _write_slot_pairs(spill, q_idx: int, pairs, *, disk: bool, is_cpu: bool) -> None:
@@ -1580,14 +1745,16 @@ def _local_shape_for_sharding(shape_t: tuple[int, ...], sharding) -> tuple[int, 
     return tuple(int(shape_t[ax]) // (_spec_axis_factor(mesh, spec, ax) if mesh is not None else 1) for ax in range(len(shape_t)))
 
 
-def allocate_q_host_spill(shape: tuple[int, ...], dtype, sharding, *, preallocate: bool = False) -> QHostSpill:
+def allocate_q_host_spill(
+    shape: tuple[int, ...], dtype, sharding, *, preallocate: bool = False, readonly_ok: bool = False,
+) -> QHostSpill:
     import numpy as np
     _assert_leading_q_unsharded(sharding)
     shape_t = tuple(int(s) for s in shape)
     if len(shape_t) < 1:
         raise ValueError(f"QHostSpill requires rank >= 1, got shape {shape_t!r}")
     dt = np.dtype(dtype)
-    spill = QHostSpill(shape_t, dt, sharding, [None] * shape_t[0])
+    spill = QHostSpill(shape_t, dt, sharding, [None] * shape_t[0], readonly_ok=bool(readonly_ok))
     if preallocate and (local_devices := list(getattr(sharding, "addressable_devices", ()))):
         dev_shapes = [(dev, (1, *_local_shape_for_sharding(shape_t, sharding)[1:])) for dev in local_devices]
         for q in range(shape_t[0]):
@@ -1595,10 +1762,14 @@ def allocate_q_host_spill(shape: tuple[int, ...], dtype, sharding, *, preallocat
     return spill
 
 
-def spill_to_q_host(arr, *, delete: bool = True) -> QHostSpill:
+def spill_to_q_host(arr, *, delete: bool = True, readonly_ok: bool = False) -> QHostSpill:
     import numpy as np
     _assert_leading_q_unsharded(arr.sharding)
-    spill = _coll_attr("allocate_q_host_spill", allocate_q_host_spill)(tuple(int(s) for s in arr.shape), np.dtype(arr.dtype), arr.sharding, preallocate=False)
+    alloc_fn = _coll_attr("allocate_q_host_spill", allocate_q_host_spill)
+    if readonly_ok:
+        spill = alloc_fn(tuple(int(s) for s in arr.shape), np.dtype(arr.dtype), arr.sharding, preallocate=False, readonly_ok=True)
+    else:
+        spill = alloc_fn(tuple(int(s) for s in arr.shape), np.dtype(arr.dtype), arr.sharding, preallocate=False)
     write_q_host_slice(spill, 0, arr, delete=delete)
     return spill
 
@@ -2801,7 +2972,7 @@ _EXPORTED_NAMES = (
     "_REUSABLE_STAGE_BUF", "_REUSABLE_STAGE_CHECKED_OUT", "_is_cpu_array", "_is_cpu_devices", "_pinned_burst_cap",
     "_double_buf_strip_cap", "prefetch_small_shards_to_host_async", "_advise_hugepage", "_shutdown_host_copy_pool",
     "clear_collectives_staging_cache", "_checkout_reusable_stage_buf", "_host_copy_workers", "_get_host_copy_pool",
-    "_host_pool_map", "_contiguous_col_runs", "_parallel_copy_2d", "_parallel_add_2d", "_choose_strip_axis",
+    "_host_pool_map", "_contiguous_col_runs", "_parallel_copy_2d", "_parallel_add_2d", "_parallel_lincomb_2d", "_choose_strip_axis",
     "_strip_schedule", "_plan_d2h_strips", "_plan_2d_subtile_strips", "_slice_d2h_strip", "_dynamic_slice_dim",
     "_dynamic_slice_1q", "_dynamic_slice_subtile_3d", "_dynamic_slice_nd_strip", "_get_single_dev_update_dim_fn",
     "_alloc_single_dev_zeros", "_spill_shard_strip_chunked", "_restore_shard_strip_chunked", "_spec_axis_factor",
@@ -2810,7 +2981,7 @@ _EXPORTED_NAMES = (
     "disk_q_spill_policy", "tier_pin_policy", "should_use_disk_q_spill", "is_disk_spill", "is_q_spill",
     "is_host_spill", "allocate_q_disk_spill", "spill_to_q_disk", "as_q_spill_view", "view_q_spill_rows",
     "_verified_local_nvme_dir", "_prefer_verified_local_nvme", "resolve_scratch_dir", "can_stream_host_disjoint",
-    "iter_q_spill_slots", "_store_writable_q_shard", "_validate_q_host_write", "allocate_q_host_spill",
+    "iter_q_spill_slots", "_store_writable_q_shard", "axpy_q_host_slots", "combine_q_host_slots_to_device", "_validate_q_host_write", "allocate_q_host_spill",
     "spill_to_q_host", "_stream_disk_nd_slot", "write_q_host_slice", "write_q_host_subtile", "_glibc_malloc_hooks",
     "_maybe_trim_host_heap", "release_q_slice", "q_host_spill_nbytes", "release_host_spill",
     "release_spill_tree", "spill_tree_host_bytes",

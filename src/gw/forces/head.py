@@ -234,11 +234,12 @@ class Cell:
         for i, x in enumerate(self.nu):
             direct, f = _forward_program(mesh, prep.n_occ)(self.v, self.energy, everywhere(x, mesh))
             f_1, f_2 = _weights(self.mean, x)[:2]
+            f_2_dev = everywhere(f_2[..., None], mesh)
             self.direct[i] = scale / self.volume * (
                 np.asarray(here(direct)).real + np.einsum("abki,ki->ab", self.shape, f_1))
             for a in range(3):
                 near = at_each(points, self._product(f[a], jnp.conj(occupied)))
-                far = at_each(self.far_points[a] * jnp.asarray(f_2)[..., None], jnp.conj(occupied))
+                far = at_each(self.far_points[a] * f_2_dev, jnp.conj(occupied))
                 self.wing[i, :, a] = scale / np.sqrt(self.volume) * np.asarray(here(near + far))
         #: Time reversal makes the wings imaginary where the matrices are real; the stage gets them real.
         self.phase = 1.0j if prep.real[self.row] else 1.0
@@ -322,14 +323,15 @@ class Cell:
                     self._product(r_bar[b], bands.points, transa="T"), jnp.conj(u[b]))
             # The same for |r_i> at its mean energy.
             f_1, f_2, df_1, df_2 = _weights(self.mean, x)
+            f_2_dev = everywhere(f_2[..., None], mesh)
             mix_far += b_ab[:, :, None, None] * f_1
             energy_far += np.einsum("ab,abki->ki", b_ab, self.shape) * df_1
             for a in range(3):
                 seen = times(occupied.points, sum(b_ab[a, b] * u[b] for b in range(3)))
                 energy_far -= 2.0 * df_2 * np.asarray(here(_row_sum_program(mesh)(self.far_points[a], seen)))
-                at_far[a] = at_far[a] - seen * jnp.asarray(f_2)[..., None]
+                at_far[a] = at_far[a] - seen * f_2_dev
                 at_occupied = at_occupied - times(self.far_points[a], jnp.conj(
-                    sum(b_ab[a, b] * u[b] for b in range(3)))) * jnp.asarray(f_2)[..., None]
+                    sum(b_ab[a, b] * u[b] for b in range(3)))) * f_2_dev
         basis = prep.meta.mu_basis
 
         def waves(x):
@@ -338,15 +340,18 @@ class Cell:
         moved, atom = self.velocity(occupied.rows, z), field.put(np.asarray(field.setup.row_atom_idx))
         n_atoms, projector, per_norm = int(field.setup.atom_tau.shape[0]), 0.0, energy_far / self.norm
         place = np.arange(bands.rows.shape[1])
-        empty = jnp.asarray((place >= prep.n_occ) & (place < bands.count))[None, :, None] * 1.0
+        empty = everywhere(((place >= prep.n_occ) & (place < bands.count))[None, :, None] * 1.0, mesh)
+        mean_dev = everywhere(self.mean[..., None], mesh)
+        per_norm_dev = everywhere(per_norm[..., None], mesh)
+        half_per_norm_dev = everywhere((0.5 * per_norm)[..., None], mesh)
         for a in range(3):
             opened = opened + combine(v_bar[a], moved[a], mesh, conj=True)
             # What |r_i> has to follow: its own weights, the wings, and its mean energy.
-            far = sum(self.far[b] * jnp.asarray(mix_far[a, b])[..., None] for b in range(3))
+            far = sum(self.far[b] * everywhere(mix_far[a, b][..., None], mesh) for b in range(3))
             far = far + self.outside(waves(at_far[a])) + (
-                self.raised[a] - self.far[a] * jnp.asarray(self.mean)[..., None]) * jnp.asarray(per_norm)[..., None]
+                self.raised[a] - self.far[a] * mean_dev) * per_norm_dev
             slope.pairs.append((replace(occupied, rows=self.far[a]),
-                                self.far[a] * jnp.asarray(0.5 * per_norm)[..., None]))
+                                self.far[a] * half_per_norm_dev))
             of_occupied = of_occupied - combine(overlaps(occupied.rows, moved[a], mesh), far, mesh, conj=True)
             opened = opened - combine(self.v[a], far, mesh, conj=True) * empty
             g = far + combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
