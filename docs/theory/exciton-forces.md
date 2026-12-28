@@ -260,7 +260,7 @@ with all bands and no interpolation:
 | the 10 deeper than 2.5 eV | 0.86 % | 9 of 1225 meV/bohr | 1.3 % |
 | a hole 3.1 and an electron 2.5 eV deep together | 0.9 % | | |
 
-In the hBN sheet, holes 2.6, 3.7 and 5.3 eV below the valence edge are 0.4, 0.5 and 3.5 % off; the last one has a force of 102 meV/bohr only.
+In the hBN sheet, holes 2.6, 3.7 and 5.3 eV below the valence edge are 0.3, 0.1 and 2.0 % off; the last one has a force of 102 meV/bohr only.
 
 States deeper than $0.75\,E_{\rm gap}$ use the points next to the real axis. Without the [mixing of the empty bands with the omitted ones](rpa-forces.md#border)
 the largest error is 3.8 % and the rms error 13 meV/bohr. A 16-atom GaAs cell with two holes 3 eV deep and an electron, folded from the 2-atom one and with
