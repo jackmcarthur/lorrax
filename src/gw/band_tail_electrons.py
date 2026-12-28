@@ -220,6 +220,408 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
     return symmetrized(x[..., :n], crystal.levels.energy[:, :n], irr_idx) / x.shape[1]
 
 
+# ---------------------------------------------------------------------------
+# Closure per orbital: value and slopes (backward twin of _closure_part)
+# ---------------------------------------------------------------------------
+
+def real_coupling(c):
+    """``C`` ``(3, s, t, x, y)`` between real numbers: ``Re sum conj(f_s) C_st g_t = sum f_P C'_PQ g_Q``.
+
+    ``P`` runs over the real parts of all components, then the imaginary ones.  Without spin ``C`` is real and both
+    parts have the same: ``(3, 1, 1, x, y)``.
+    """
+    if c.shape[1] == 1:
+        return c.real
+    return jnp.concatenate([jnp.concatenate([c.real, -c.imag], axis=2),
+                            jnp.concatenate([c.imag, c.real], axis=2)], axis=1)
+
+
+def atom_closure_value(phi, right, b, c, half, d):
+    """Nonlocal part of closure ``value`` for a batch of orbitals from one atom ``(n,)``.
+
+    ``phi`` ``(p, 2, n, s)``: real and imaginary part (``p``) of all components of the orbital and of the remainder
+    ``(H - e) psi`` on its sphere; ``b`` ``(x, s)`` and ``c`` (:func:`real_coupling`) the projector powers; ``right``
+    ``(p, 2, n, x, r)``: ``phi b`` in the basis, held fixed; ``half`` ``(s, 3, r)``; ``d``
+    :func:`gw.band_tail_moments._pair_coefficients`.  Both legs are the same, so changes of the first one count twice.
+    """
+    from jax import lax
+
+    def twice(x):
+        return 2.0 * x - lax.stop_gradient(x)
+
+    turned = jnp.einsum("mPQxy,qQunyr->qPmunxr", c, right.reshape(-1, c.shape[2], *right.shape[1:]))
+    turned = turned.reshape(-1, *turned.shape[2:])
+    left = jnp.einsum("puns,xs->punxs", twice(phi), b) + jnp.einsum(
+        "puns,xs->punxs", lax.stop_gradient(phi), twice(b) - b)     # added before the one large product
+    form = jnp.einsum("punxkr,pmvnxr->kmuvn", jnp.einsum("punxs,skr->punxkr", left, half), turned)
+    return sum(d[i, 0] * f[0, 0] + d[i, 1] * (f[0, 1] + f[1, 0]) + d[i, 2] * f[1, 1]
+               for i, f in enumerate(form[k - 1, m - 1] for k, m in btm._POWERS))
+
+
+def closure_orbital_pull_bytes(
+    grid, n_atoms: int, n_s: int, rank: int, n_x: int, *, spins: int = 1, n_batch: int = 16,
+) -> int:
+    """Peak per-device working bytes of :func:`closure_orbital_pull` for one orbital micro-batch + atom batch."""
+    n_r = int(np.prod(grid))
+    fft_tape = 16 * 20 * btm.N_ORB * int(spins) * n_r
+    atom_batch = 4 * 8 * 4 * int(spins) * int(n_atoms) * (int(n_s) + int(n_x) * int(rank)) * int(n_batch)
+    return int(fft_tape + atom_batch)
+
+
+def _orbital_phi_replicated(coeff, index, k_crys, eps, g_cart, cart, v_scf, proj_t, *, plan):
+    """Compute ``[psi, (H - eps) psi]`` (shape ``(2, nb, ns, n_r)``) for legacy replicated/no projectors (2 pruned IFFTs)."""
+    from common.fft_helpers import SphereBoxPlan
+    from psp.dft_operators import local_potential
+
+    grid = v_scf.shape
+    wfn_plan = SphereBoxPlan.full(grid) if plan is None else plan
+    n_r = int(np.prod(grid))
+    nb, ns = int(coeff.shape[0]), int(coeff.shape[1])
+
+    k_cart = (g_cart + (k_crys @ cart)[:, None]).reshape(3, *grid)
+    c_box = wfn_plan.scatter_to_compact(coeff, index, compact_index=True)
+    k_c = wfn_plan.extract_compact_from_box(k_cart)
+    t_c = jnp.sum(k_c * k_c, axis=0) - eps[:, None, None, None, None]
+    r2 = wfn_plan.compact_to_rbox(jnp.stack([c_box, t_c * c_box], axis=0), norm="forward")
+    psi, t_psi = r2[0], r2[1]
+    psi_flat = psi.reshape(nb, ns, n_r)
+
+    if proj_t is not None:
+        at, position, beta, coupling, cover = proj_t
+        phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, k_crys))
+        on = jnp.einsum("astxy,ayr,ntar->nsax", coupling, beta, psi_flat[..., at] * phase / float(n_r))
+        p = -btm.spread(jnp.einsum("nsax,axr->nsar", on, beta) * jnp.conj(phase), cover).reshape(nb, ns, *grid)
+    else:
+        p = jnp.zeros_like(psi)
+
+    rem = t_psi + local_potential(psi, v_scf) - p
+    return jnp.stack([psi_flat, rem.reshape(nb, ns, n_r)], axis=0)
+
+
+@lru_cache(maxsize=16)
+def closure_orbital_pull_program(
+    mesh,
+    plan,
+    proj_mode: str,
+    a_chunk: int,
+    with_table: bool = True,
+    has_atoms: bool = True,
+    max_batch: int = 64,
+    micro_batch: int | None = None,
+):
+    """Compiled ``shard_map`` backward pass through orbital closure (value + slopes + parameter gradients).
+
+    Decouples the full-grid 15-FFT ``orbital_functions`` micro-batches (``few``) from the wide
+    atom-sphere :func:`atom_closure_value` GEMMs (``n_batch <= max_batch``) so ``half`` is read
+    once per wide batch rather than once per orbital.
+
+    Supports ``ShardedProjectors`` in both ``sharded_hoisted`` (differentiate w.r.t. gathered
+    ``beta_g`` and reduce once via ``ordered_psum_scatter`` outside the orbital scan) and
+    ``sharded_stream`` (differentiate directly w.r.t. sharded ``beta_own`` through
+    ``_apply_vnl_streamed``, where JAX's transpose of ``all_gather`` already runs
+    ``psum_scatter`` — zero double-reduction!).
+    """
+    from jax import lax
+    from jax.sharding import PartitionSpec as P
+    from lxkit import ordered_psum, ordered_psum_scatter
+    from runtime.tiles import static_cap_bytes, tile_units
+
+    from . import band_tail_orbitals as bto
+    from .wave_rows import compiled
+
+    grid = tuple(int(v) for v in plan.fft_grid)
+    n_r = int(np.prod(grid))
+    rows_spec = P(None, ("x", "y"), None)
+    rep = P()
+    at_shard_3d = P(("x", "y"), None, None)
+
+    def local(rows, index, k_crys, energy, weight, ham_t, table, half, atoms_t, b, c, e_ref):
+        g_cart, cart, v_scf, proj_t = ham_t
+        n_k, n, ng_tot = (int(d) for d in rows.shape)
+        n_g_orb = int(index.shape[1])
+        spins = ng_tot // n_g_orb
+        own = lax.axis_index(("x", "y")) * n + jnp.arange(n, dtype=jnp.int32)
+
+        hoisted_base = None
+        if proj_mode == "sharded_hoisted":
+            ic, pc, bc, cc, nc = proj_t
+            ag = lambda x: lax.all_gather(x, ("x", "y"), axis=0, tiled=True)
+            hoisted_base = (ag(ic), ag(pc), ag(cc), ag(nc))
+            beta_init = ag(bc)
+        elif proj_mode in ("sharded_stream", "replicated"):
+            beta_init = proj_t[2]
+        else:
+            beta_init = jnp.zeros((), dtype=jnp.float64)
+
+        few = tile_units(
+            16.0 * 20 * btm.N_ORB * spins * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.25))
+        if micro_batch is not None:
+            few = max(1, min(few, int(micro_batch)))
+        if has_atoms:
+            at_index, at_pos, at_basis = atoms_t
+            n_at_g, n_s, rank = (int(d) for d in at_basis.shape)
+            n_x = int(b.shape[1])
+            bytes_per_orb_at = 4.0 * 8.0 * 4.0 * spins * n_at_g * (n_s + n_x * rank)
+            max_b_mem = tile_units(max(1.0, bytes_per_orb_at), n, cap_bytes=static_cap_bytes(0.15))
+            cap_b = max(1, min(int(max_batch), max_b_mem))
+            few = min(few, cap_b)
+            n_micro_tot = -(-n // few)
+            max_sub = max(1, cap_b // few)
+            n_wide = -(-n_micro_tot // max_sub)
+            n_sub = -(-n_micro_tot // n_wide)
+            n_batch = n_sub * few
+        else:
+            n_wide = -(-n // few)
+            n_sub = 1
+            n_batch = few
+
+        def one(total, args):
+            coeff_w, e_w, w_w, k_i = args
+            k, ix = k_crys[k_i], index[k_i]
+
+            def _eval_g(c_m, e_m, v_in, beta_in):
+                c_r = c_m.reshape(few, spins, n_g_orb)
+                if proj_mode == "sharded_hoisted":
+                    ig, pg, cg, ng = hoisted_base
+                    return bto.orbital_functions_sharded(
+                        c_r, ix, k, e_m, g_cart, cart, v_in, None,
+                        plan=plan, real_gamma=False, a_chunk=a_chunk,
+                        hoisted_proj=(ig, pg, beta_in, cg, ng),
+                    )
+                if proj_mode == "sharded_stream":
+                    return bto.orbital_functions_sharded(
+                        c_r, ix, k, e_m, g_cart, cart, v_in, proj_t,
+                        plan=plan, real_gamma=False, a_chunk=a_chunk,
+                        hoisted_proj=None, beta_own=beta_in,
+                    )
+                proj_obj = (btm.Projectors(proj_t[0], proj_t[1], beta_in, proj_t[3], proj_t[4])
+                            if proj_mode == "replicated" else None)
+                return btm.orbital_functions(
+                    c_r, ix, k, e_m, btm.Hamiltonian(g_cart, cart, v_in, proj_obj),
+                    plan=plan, real_gamma=False,
+                )
+
+            if not has_atoms:
+                def gradient_no_atoms(e_w_in):
+                    def _loc_only(c_in, v_in, beta_in):
+                        if not with_table:
+                            return jnp.asarray(0.0, dtype=jnp.float64)
+                        g_m = _eval_g(c_in, e_w_in[0], v_in, beta_in)
+                        return jnp.sum(w_w[0] * btm.table_values(table[None], g_m)[0])
+
+                    val_b, (c_bar_b, v_bar_b, beta_bar_b) = jax.value_and_grad(
+                        _loc_only, argnums=(0, 1, 2)
+                    )(coeff_w[0], v_scf, beta_init)
+                    return val_b, (c_bar_b, v_bar_b, beta_bar_b, jnp.zeros_like(b), jnp.zeros_like(c))
+
+                (own_val, (first, *parts)), (_, (slope, *_)) = jax.jvp(
+                    gradient_no_atoms, (e_w,), (jnp.ones_like(e_w),))
+                return (jax.tree.map(jnp.add, total, (*parts, own_val)),
+                        (0.5 * jnp.conj(first), 0.5 * jnp.conj(slope)))
+
+            phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", at_pos, k))
+
+            def _eval_phi_raw(c_m, e_m, v_in, beta_in):
+                c_r = c_m.reshape(few, spins, n_g_orb)
+                if proj_mode == "sharded_hoisted":
+                    ig, pg, cg, ng = hoisted_base
+                    return bto.orbital_phi_sharded(
+                        c_r, ix, k, e_m, g_cart, cart, v_in, None,
+                        plan=plan, a_chunk=a_chunk, hoisted_proj=(ig, pg, beta_in, cg, ng),
+                    )
+                if proj_mode == "sharded_stream":
+                    return bto.orbital_phi_sharded(
+                        c_r, ix, k, e_m, g_cart, cart, v_in, proj_t,
+                        plan=plan, a_chunk=a_chunk, hoisted_proj=None, beta_own=beta_in,
+                    )
+                p_t = ((proj_t[0], proj_t[1], beta_in, proj_t[3], proj_t[4])
+                       if proj_mode == "replicated" else None)
+                return _orbital_phi_replicated(c_r, ix, k, e_m, g_cart, cart, v_in, p_t, plan=plan)
+
+            def _to_phi(psi_rem):
+                phi = psi_rem[..., at_index] * phase
+                phi = jnp.concatenate([phi.real, phi.imag], axis=2)
+                return jnp.transpose(phi, (3, 2, 0, 1, 4))          # (atom, p, 2, few, s)
+
+            def gradient(e_w_in):
+                if n_sub == 1:
+                    phi_b = _to_phi(_eval_phi_raw(coeff_w[0], e_w_in[0], v_scf, beta_init))
+                else:
+                    phi_sub = lax.map(
+                        lambda am: _to_phi(_eval_phi_raw(am[0], am[1], v_scf, beta_init)),
+                        (coeff_w, e_w_in),
+                    )
+                    phi_b = jnp.transpose(phi_sub, (1, 2, 3, 0, 4, 5)).reshape(
+                        n_at_g, 2 * spins, 2, n_batch, n_s)
+
+                right_b = lax.map(lambda x: jnp.einsum("puns,xs,sr->punxr", *x), (phi_b, b, at_basis))
+                e_b = e_w_in.reshape(n_batch)
+                w_b = w_w.reshape(n_batch)
+
+                def _atom_energy(phi_arg, b_arg, c_arg):
+                    d = btm._pair_coefficients(e_ref - e_b)
+                    on_atoms = lax.map(
+                        jax.checkpoint(
+                            lambda x: atom_closure_value(*x, d),
+                            policy=jax.checkpoint_policies.dots_saveable,
+                        ),
+                        (phi_arg, right_b, b_arg, c_arg, half),
+                    )
+                    return jnp.sum(w_b * (jnp.sum(on_atoms, axis=0) / float(n_r ** 2)))
+
+                atom_val, (phi_bar_b, b_bar_b, c_bar_b) = jax.value_and_grad(
+                    _atom_energy, argnums=(0, 1, 2)
+                )(phi_b, b, c)
+
+                def _micro_vg(c_m, e_m, w_m, pb_m):
+                    def _micro_loss(c_in, v_in, beta_in):
+                        if with_table:
+                            g_m = _eval_g(c_in, e_m, v_in, beta_in)
+                            phi_m = _to_phi(jnp.stack([g_m[0], btm.remainder(g_m)], axis=0))
+                            loc_v = jnp.sum(w_m * btm.table_values(table[None], g_m)[0])
+                            return loc_v + jnp.sum(pb_m * phi_m), loc_v
+                        phi_m = _to_phi(_eval_phi_raw(c_in, e_m, v_in, beta_in))
+                        return jnp.sum(pb_m * phi_m), jnp.asarray(0.0, dtype=jnp.float64)
+
+                    (_, loc_v), (c_bar_m, v_bar_m, beta_bar_m) = jax.value_and_grad(
+                        _micro_loss, argnums=(0, 1, 2), has_aux=True
+                    )(c_m, v_scf, beta_init)
+                    return loc_v, c_bar_m, v_bar_m, beta_bar_m
+
+                if n_sub == 1:
+                    loc_val_b, first_b, v_bar_b, beta_bar_b = _micro_vg(
+                        coeff_w[0], e_w_in[0], w_w[0], phi_bar_b)
+                else:
+                    phi_bar_sub = jnp.transpose(
+                        phi_bar_b.reshape(n_at_g, 2 * spins, 2, n_sub, few, n_s),
+                        (3, 0, 1, 2, 4, 5),
+                    )
+
+                    def _micro_step(m_carry, m_args):
+                        v_acc, beta_acc, loc_acc = m_carry
+                        c_m, e_m, w_m, pb_m = m_args
+                        loc_v, c_bar_m, v_bar_m, beta_bar_m = _micro_vg(c_m, e_m, w_m, pb_m)
+                        return (v_acc + v_bar_m, beta_acc + beta_bar_m, loc_acc + loc_v), c_bar_m
+
+                    (v_bar_b, beta_bar_b, loc_val_b), c_bar_sub = lax.scan(
+                        _micro_step,
+                        (jnp.zeros_like(v_scf), jnp.zeros_like(beta_init), jnp.asarray(0.0, dtype=jnp.float64)),
+                        (coeff_w, e_w_in, w_w, phi_bar_sub),
+                        unroll=1,
+                    )
+                    first_b = c_bar_sub.reshape(n_batch, ng_tot)
+
+                return loc_val_b + atom_val, (first_b, v_bar_b, beta_bar_b, b_bar_b, c_bar_b)
+
+            (own_value, (first, *parts)), (_, (slope, *_)) = jax.jvp(
+                gradient, (e_w,), (jnp.ones_like(e_w),))
+            # df = Re sum(first dcoeff) = 2 Re <dcoeff|open>
+            return (jax.tree.map(jnp.add, total, (*parts, own_value)),
+                    (0.5 * jnp.conj(first), 0.5 * jnp.conj(slope)))
+
+        def batches(a):
+            pad_b = n_wide * n_batch - n
+            if pad_b > 0:
+                a = jnp.pad(a, [(0, 0), (0, pad_b)] + [(0, 0)] * (a.ndim - 2))
+            return a.reshape(n_k * n_wide, n_sub, few, *a.shape[2:])
+
+        k_of_step = lax.optimization_barrier(jnp.repeat(jnp.arange(n_k, dtype=jnp.int32), n_wide))
+        zero = (jnp.zeros_like(v_scf), jnp.zeros_like(beta_init), jnp.zeros_like(b), jnp.zeros_like(c),
+                jnp.asarray(0.0, dtype=jnp.float64))
+        parts, out = lax.scan(
+            one, zero,
+            (batches(rows), batches(energy[:, own]), batches(weight[:, own]), k_of_step),
+            unroll=1,
+        )
+        v_acc, beta_acc, b_acc, c_acc, val_acc = parts
+        v_bar = ordered_psum(v_acc, ("x", "y"))
+        b_bar = ordered_psum(b_acc, ("x", "y"))
+        c_bar = ordered_psum(c_acc, ("x", "y"))
+        total_val = ordered_psum(val_acc, ("x", "y"))
+        # CRITICAL DOUBLE-REDUCTION GUARD:
+        # - sharded_stream: JAX transposes all_gather(beta_own) -> psum_scatter, so beta_acc is ALREADY
+        #   summed over all ranks' orbitals and scattered to each rank's own atoms (do NOT psum!).
+        # - sharded_hoisted: differentiated w.r.t. gathered beta_g -> ONE ordered_psum_scatter outside scan.
+        # - replicated: differentiated w.r.t. replicated beta -> ordered_psum across ranks.
+        if proj_mode == "sharded_stream":
+            beta_bar = beta_acc
+        elif proj_mode == "sharded_hoisted":
+            beta_bar = ordered_psum_scatter(beta_acc, ("x", "y"), scatter_dimension=0, tiled=True)
+        elif proj_mode == "replicated":
+            beta_bar = ordered_psum(beta_acc, ("x", "y"))
+        else:
+            beta_bar = beta_acc
+        rows_out = tuple(x.reshape(n_k, n_wide * n_batch, ng_tot)[:, :n] for x in out)
+        return rows_out, (v_bar, beta_bar, b_bar, c_bar, total_val)
+
+    atoms_spec = (rep, rep, rep) if has_atoms else rep
+    ham_spec = bto._ham_specs_for_mode(proj_mode)
+    beta_out_spec = at_shard_3d if proj_mode in ("sharded_hoisted", "sharded_stream") else rep
+    return compiled(
+        mesh, local,
+        (rows_spec, rep, rep, rep, rep, ham_spec, rep, rep, atoms_spec, rep, rep, rep),
+        ((rows_spec, rows_spec), (rep, beta_out_spec, rep, rep, rep)),
+    )
+
+
+def closure_orbital_pull(
+    mesh,
+    rows,
+    index,
+    k_crys,
+    energy,
+    weight,
+    ham: btm.Hamiltonian,
+    table,
+    half,
+    atoms: btf.Atoms | None,
+    b,
+    c,
+    e_ref,
+    *,
+    plan=None,
+    with_table: bool = True,
+    proj_mode: str | None = None,
+    a_chunk: int | None = None,
+    max_batch: int = 64,
+    micro_batch: int | None = None,
+):
+    """Evaluate per-orbital closure value and gradients w.r.t. ``(rows, e, v_scf, beta, b, c)``.
+
+    Takes only arrays and small tables (never whole ``Preparation``).  Returns
+    ``((opened, slope), (v_bar, beta_bar, b_bar, c_bar, value))`` where ``beta_bar`` is sharded
+    on ``P(('x', 'y'), None, None)`` when ``ham.projectors`` is :class:`ShardedProjectors`.
+    """
+    from common.collectives import device_put_process_local_cached
+    from common.fft_helpers import SphereBoxPlan
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from . import band_tail_orbitals as bto
+
+    grid = tuple(int(v) for v in ham.v_scf.shape)
+    plan_use = SphereBoxPlan.full(grid) if plan is None else plan
+    auto_mode, auto_chunk = bto._proj_mode_and_chunk(ham, mesh)
+    mode_use = auto_mode if proj_mode is None else str(proj_mode)
+    chunk_use = auto_chunk if a_chunk is None else int(a_chunk)
+    ham_t = bto._pack_ham_for_shard_map(ham, mesh, mode_use)
+    rep = NamedSharding(mesh, P())
+    zero_s = device_put_process_local_cached(np.float64(0.0), rep)
+    table_arg = table if with_table else zero_s
+    has_atoms = atoms is not None and half is not None
+    atoms_t = (atoms.index, atoms.position, atoms.basis) if has_atoms else zero_s
+    half_arg = half if has_atoms else zero_s
+    b_arg = b if has_atoms else zero_s
+    c_arg = c if has_atoms else zero_s
+    e_ref_arg = (e_ref if isinstance(e_ref, jax.Array)
+                 else device_put_process_local_cached(np.float64(e_ref), rep))
+    prog = closure_orbital_pull_program(
+        mesh, plan_use, mode_use, chunk_use, bool(with_table), bool(has_atoms),
+        int(max_batch), micro_batch,
+    )
+    return prog(
+        rows, index, k_crys, energy, weight, ham_t, table_arg, half_arg, atoms_t, b_arg, c_arg, e_ref_arg,
+    )
+
+
 def _stored_part(tail, low, wfns, meta, mesh_xy, *, room_bytes: int | None = None):
     """The same traces over the stored bands, through the kernel of the bare exchange."""
     from . import cohsex_sigma
