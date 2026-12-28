@@ -1,0 +1,153 @@
+"""Slopes of exciton energies (bse.bse_gradient), against the eigenvalues of small dense problems.
+
+The dense Hamiltonian is written here from its definition; nothing of the BSE solver enters.  What the slopes
+give together with a GW run is checked against BSE runs at displaced atoms in docs/theory/exciton-forces.md.
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace as NS
+
+import h5py
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.sharding import NamedSharding, PartitionSpec as P
+
+jax.config.update("jax_enable_x64", True)
+
+from bse import bse_gradient    # noqa: E402
+
+KGRID, N_C, N_V, N_MU, PAD = (3, 1, 2), 3, 2, 5, 2.0e3
+N_K = int(np.prod(KGRID))
+CELLS = np.stack(np.unravel_index(np.arange(N_K), KGRID), axis=1)
+PHASE = np.exp(2j * np.pi * (CELLS / np.asarray(KGRID)) @ CELLS.T)       # [q, R]
+MINUS = np.ravel_multi_index(tuple((-CELLS % np.asarray(KGRID)).T), KGRID)
+
+
+def _random(rng, *shape):
+    return rng.normal(size=shape) + 1j * rng.normal(size=shape)
+
+
+def _model(rng, size=1.0) -> dict:
+    """Energies, orbitals at the points, and two Coulomb matrices; ``W_(-q) = W_q^*``."""
+    w = size * _random(rng, N_K, N_MU, N_MU)
+    w = w + np.conj(np.swapaxes(w, 1, 2))
+    v = size * _random(rng, N_MU, N_MU)
+    return dict(eps_c=size * rng.uniform(1.0, 2.0, (N_K, N_C)), eps_v=size * rng.uniform(-2.0, -1.0, (N_K, N_V)),
+                psi_c=size * _random(rng, N_K, N_C, N_MU), psi_v=size * _random(rng, N_K, N_V, N_MU),
+                v=v + np.conj(v.T), w=w + np.conj(w[MINUS]))
+
+
+def _solve(m, factor=2.0) -> tuple:
+    """Eigenvalues and vectors ``(S, c, v, k)`` of ``eps_c - eps_v + factor V - W``."""
+    pair = np.einsum("kcm,kvm->cvkm", m["psi_c"], m["psi_v"].conj())
+    n = N_C * N_V * N_K
+    h = factor / N_K * np.einsum("cvkm,mn,dujn->cvkduj", pair.conj(), m["v"], pair, optimize=True)
+    k, j = np.indices((N_K, N_K))
+    w = m["w"][np.ravel_multi_index(tuple(np.moveaxis((CELLS[k] - CELLS[j]) % np.asarray(KGRID), -1, 0)), KGRID)]
+    h -= np.einsum("kcm,kvn,kjmn,jdm,jun->cvkduj", m["psi_c"].conj(), m["psi_v"], w, m["psi_c"], m["psi_v"].conj(),
+                   optimize=True) / N_K
+    h = h.reshape(n, n) + np.diag((m["eps_c"].T[:, None] - m["eps_v"].T[None]).reshape(n))
+    e, x = np.linalg.eigh(h)
+    return e, x.T.reshape(n, N_C, N_V, N_K)
+
+
+def _data(m, mesh) -> dict:
+    """What :mod:`bse.bse_loading` makes of it: bands and points padded to even numbers."""
+    def put(x, *spec):
+        return jax.device_put(jnp.asarray(x), NamedSharding(mesh, P(*spec)))
+
+    def pad(x, *axes, value=0.0):
+        return np.pad(x, [(0, x.shape[a] % 2 if a in axes else 0) for a in range(x.ndim)], constant_values=value)
+    c, v = (pad(m[f"psi_{s}"], 1, 2)[:, :, None] for s in "cv")
+    w_r = pad(np.einsum("qr,qmn->mnr", PHASE, m["w"]) / np.sqrt(N_K), 0, 1).reshape(N_MU + 1, N_MU + 1, *KGRID)
+    return dict(
+        psi_c_X=put(c, None, None, None, "x"), psi_c_Y_cX=put(c, None, "x", None, "y"),
+        psi_v_Y=put(v, None, None, None, "y"), psi_v_X_vY=put(v, None, "y", None, "x"),
+        V_q0=put(pad(m["v"], 0, 1), "x", "y"), W_R=put(w_r, "x", "y", None, None, None),
+        eps_c=put(pad(m["eps_c"], 1, value=PAD)), eps_v=put(pad(m["eps_v"], 1, value=-PAD)),
+        n_cond=N_C, n_val=N_V, n_rmu=N_MU, nkx=KGRID[0], nky=KGRID[1], nkz=KGRID[2],
+        exchange_channel="singlet", densified=False, qp_rotation=None)
+
+
+def _slopes(m, mesh, weights, **change) -> tuple:
+    e, x = _solve(m)
+    x = np.pad(x[:len(weights)], ((0, 0), (0, N_C % 2), (0, N_V % 2), (0, 0)))[:, None]
+    x = jax.device_put(jnp.asarray(x), NamedSharding(mesh, P(None, None, "x", "y", None)))
+    data = _data(m, mesh) | change
+    return data, bse_gradient.exciton_gradient(data, mesh, x, e[:len(weights)], weights)
+
+
+@pytest.mark.parametrize("weights, tile", [((1.0,), None), ((0.5, 0.0, 1.5), 2)])
+def test_the_slopes_of_dense_eigenvalues(cpu_mesh_2x2, monkeypatch, weights, tile):
+    """All inputs change at once; the amplitudes follow, which must not matter."""
+    rng = np.random.default_rng(1)
+    m, d = _model(rng), _model(rng, 0.1)
+    if tile:                                                        # three points per rank in tiles of two
+        program = bse_gradient._direct_program
+        monkeypatch.setattr(bse_gradient, "_direct_program", lambda mesh, kgrid, rows: program(mesh, kgrid, tile))
+    _, out = _slopes(m, cpu_mesh_2x2, weights)
+    p = np.asarray(weights) / np.sum(weights)
+
+    def omega(x):
+        return p @ _solve({k: m[k] + x * d[k] for k in m})[0][:len(p)]
+    # The exchange matrix between the points has no slope: its fields do not move.
+    d["v"] = 0.0 * d["v"]
+    slope = (8.0 * (omega(1e-4) - omega(-1e-4)) - (omega(2e-4) - omega(-2e-4))) / 1.2e-3
+    d_q = np.einsum("qr,rmn->qmn", PHASE, np.asarray(out["pairs"])[:, :N_MU, :N_MU])
+    found = np.einsum("knn,kn->", out["density_matrix"], np.concatenate([d["eps_v"], d["eps_c"]], axis=1)).real
+    found += 2.0 * sum(np.vdot(d[f"psi_{s}"], out[f"psi_{s}"][:, :, 0, :N_MU]).real for s in "cv")
+    found -= np.sum(d["w"] * d_q).real
+    assert found == pytest.approx(slope, rel=1e-8)
+    assert out["omega"] == pytest.approx(omega(0.0)) and out["direct"] == pytest.approx(-np.sum(m["w"] * d_q).real)
+
+
+def test_mixing_among_electrons_is_a_one_particle_term(cpu_mesh_2x2):
+    """``<m|Q_n> - <n|Q_m>^* = (E_n - E_m) P[m, n]`` within the electrons and within the holes."""
+    m = _model(np.random.default_rng(2))
+    _, out = _slopes(m, cpu_mesh_2x2, (1.0, 1.0))
+    for s, on in (("v", slice(0, N_V)), ("c", slice(N_V, None))):
+        r = np.einsum("kmx,knx->kmn", m[f"psi_{s}"].conj(), out[f"psi_{s}"][:, :, 0, :N_MU])
+        e = m[f"eps_{s}"]
+        np.testing.assert_allclose(r - np.conj(np.swapaxes(r, 1, 2)),
+                                   (e[:, None] - e[:, :, None]) * out["density_matrix"][:, on, on], atol=1e-10)
+
+
+def test_refusals(cpu_mesh_2x2):
+    m = _model(np.random.default_rng(3))
+    for weights, change, gate in (((0.0, 0.0), {}, "exciton_weights"), ((1.0, -1.0), {}, "exciton_weights"),
+                                  ((1.0,), dict(densified=True), "exciton_gradient: got: .* kgrid_fine"),
+                                  ((1.0,), dict(qp_rotation=1), "exciton_gradient: got: .* qp_rotations_file"),
+                                  ((1.0,), dict(exchange_channel="triplet"), "exciton_gradient_energy")):
+        with pytest.raises(ValueError, match=f"GATE {gate}"):
+            _slopes(m, cpu_mesh_2x2, weights, **change)
+
+
+def test_the_file_as_the_forces_read_it(cpu_mesh_2x2, tmp_path):
+    from gw.forces import read_weights
+    from gw.forces.kernel import read_kernel
+    data, out = _slopes(_model(np.random.default_rng(4)), cpu_mesh_2x2, (1.0, 3.0))
+    path = str(tmp_path / bse_gradient.FILE)
+    bse_gradient.write_exciton_gradient(path, out, data, cpu_mesh_2x2, n_occ=4)
+    order = np.random.default_rng(5).permutation(N_K)               # the WFN has its own order, and cells
+    k = CELLS[order] / np.asarray(KGRID) - np.array([1.0, 0.0, 2.0])
+    p, _ = read_weights(path, 1, n_occ=4, k_crys=k, energy=np.arange(8.0) * np.ones((N_K, 1)), mesh=cpu_mesh_2x2)
+    diagonal = np.einsum("knn->kn", out["density_matrix"]).real[order]
+    np.testing.assert_allclose(p, np.pad(diagonal, ((0, 0), (2, 0))), atol=1e-15)
+    kernel = read_kernel(path, k, cpu_mesh_2x2)
+    assert (kernel.first, kernel.stop, kernel.kgrid) == (2, 7, KGRID)
+    assert kernel.omega == pytest.approx(kernel.bands + kernel.exchange + kernel.direct, abs=1e-9)
+    slope = np.concatenate([out["psi_v"], out["psi_c"]], axis=1)[order][:, :, 0, :N_MU]
+    np.testing.assert_array_equal(kernel.slope, slope)
+    np.testing.assert_array_equal(kernel.density_matrix, out["density_matrix"][order])
+    with h5py.File(path) as f:
+        np.testing.assert_allclose(f["pair_distribution"][()], np.asarray(out["pairs"])[:, :N_MU, :N_MU])
+    with h5py.File(path, "a") as f:
+        del f["pair_distribution"]
+    assert read_kernel(path, k, cpu_mesh_2x2) is None               # weights alone
+    # Rows of orbitals that hold more bands than the window.
+    orbitals = NS(first=1, rows=np.zeros((N_K, 8, 1)))
+    on = kernel.on_rows(orbitals, kernel.virial, 1)
+    assert on.shape == (N_K, 8) and not on[:, [0, 6, 7]].any()
+    np.testing.assert_array_equal(on[:, 1:6], kernel.virial)

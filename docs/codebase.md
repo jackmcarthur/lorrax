@@ -98,6 +98,7 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `forces/bands.py` | Stored bands in the forces: the separable terms of χ₀ and Σ, the first-order mixing of states, and the two operators that act on internal and outer states. |
 | `forces/closure.py` | Omitted bands in the forces: the band tail's closure run backwards, by JAX through its functions of one orbital. |
 | `forces/energies.py` | The RPA correlation energy, $E_x-E_{xc}$ and the GW energy of electrons and holes, each with its slope. |
+| `forces/kernel.py` | Exchange and attraction of electron and hole in the forces: reads `exciton_gradient.h5` of `bse.bse_gradient` and turns it into what the backward pass takes ([equations](theory/exciton-forces.md#kernel)). |
 | `forces/matrices.py` | Matrices of one q and one frequency for the forces: response, screening, the tail functional, and their cotangents. |
 | `forces/meanfield.py` | From the slope of an energy to forces: one linear response problem for all atoms, the ionic potential, the average over the space group. |
 | `forces/planewaves.py` | Orbitals as plane-wave rows split over all ranks: products with matrices, overlaps, products on the FFT grid summed over k. |
@@ -330,6 +331,7 @@ The BSE contract is [BSE](architecture/bse.md); this table only says where each 
 | `bse_deck.py` | BSE deck keys: BerkeleyGW `absorption.x` and `kernel.x` names, read from the deck. |
 | `bse_densify.py` | Coarse-to-fine densification of the BSE bundle under `kgrid_fine`, its window dipoles included. |
 | `bse_gmres.py` | Shared matvec operands, the GMRES resolvent solve with the spectral deflation the W_BSE ladder reuses, and the diagonal preconditioner. The FEAST eigensolver was retired 2026-11-27; the file name is historical. |
+| `bse_gradient.py` | Slopes of exciton energies in all that the BSE reads from the GW run (`exciton_weights`): the TDA energy as a function of orbitals and $W(0)$, differentiated by JAX, and `exciton_gradient.h5` for `gw.forces`. |
 | `bse_head.py` | The q = 0 Coulomb head: its scalars and their rank-one injection. |
 | `bse_io.py` | Compatibility facade: re-exports names from `bse_window`, `bse_head`, `bse_densify`, `bse_loading` and the window names of `common.band_degeneracy`. |
 | `bse_jax.py` | The BSE driver: `python -m bse.bse_jax`. |

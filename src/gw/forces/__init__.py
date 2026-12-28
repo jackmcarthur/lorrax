@@ -2,10 +2,11 @@
 
 * ``rpa_forces = true`` writes ``rpa_forces.dat``: what the RPA energy at the PBE orbitals adds to the forces
   of the DFT run, exact exchange in place of ``E_xc`` and the RPA correlation energy.
-* ``gw_density_file`` writes ``gw_density_forces.dat``: minus the gradient of ``sum_kn p_kn E^GW_kn``, the
-  quasiparticle part of the energy of excited electrons and holes.  The weights ``p`` come from the file: a
-  BerkeleyGW ``eigenvectors.h5``, of which exciton ``gw_density_state`` gives them, or an HDF5 file with a
-  dataset ``density`` ``(n_k, n)`` of the lowest ``n`` bands, electrons positive and holes negative.
+* ``gw_density_file`` writes ``gw_density_forces.dat``, minus the gradient of the energy of excited electrons and
+  holes.  With the ``exciton_gradient.h5`` of a BSE run (deck key ``exciton_weights``) that is the energy of its
+  excitons.  With weights alone it is ``sum_kn p_kn E^GW_kn``, without exchange and attraction: from a BerkeleyGW
+  ``eigenvectors.h5``, of which exciton ``gw_density_state`` gives them, or an HDF5 file with a dataset ``density``
+  ``(n_k, n)`` of the lowest ``n`` bands, electrons positive and holes negative.
 
 ========================  ==================================================================
 :mod:`~.driver`           what the deck asks for: weights in, files out
@@ -14,12 +15,13 @@
 :mod:`~.matrices`         K, S and their cotangents, one q and frequency at a time
 :mod:`~.bands`            stored bands, forwards and backwards
 :mod:`~.closure`          omitted bands backwards: JAX through LorraX's functions
+:mod:`~.kernel`           exchange and attraction of electron and hole, from the slopes the BSE wrote
 :mod:`~.meanfield`        response of the DFT ground state, the ionic potential
 :mod:`~.planewaves`       products and convolutions of distributed plane-wave rows
 :mod:`~.energies`         the two energies and their slopes, put together
 ========================  ==================================================================
 
-Theory: docs/theory/rpa-forces.md.
+Theory: docs/theory/rpa-forces.md, docs/theory/exciton-forces.md.
 """
 from __future__ import annotations
 

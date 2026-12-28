@@ -9,6 +9,8 @@ from common.log import get_logger
 from common.units import BOHR_TO_ANG, RYD_TO_EV
 
 log = get_logger(__name__)
+#: Difference (eV) between the exciton energy here and in the BSE run from which on the latter had other band energies.
+_OTHER_ENERGIES = 0.2
 
 
 def forces_enabled(config) -> bool:
@@ -119,15 +121,17 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
     """What the deck asks for; the gradients (Ry / bohr) by name."""
     from .._bank_quadrature import response_weights
     from .energies import Workspace, carrier_energy, exchange_minus_xc, rpa_correlation
+    from .kernel import read_kernel
     from .preparation import Preparation
-    group, out, carriers, name = config.forces, {}, None, ""
+    group, out, carriers, kernel, name = config.forces, {}, None, None, ""
     base = Path(getattr(config, "input_dir", None) or ".")
     if group.density_file:
         energy, f, *_ = response_weights(wfns, meta)
+        path, k_crys = str(base / group.density_file), np.asarray(wfn.kvecs(k="full_bz"), float)
         carriers, name = read_weights(
-            str(base / group.density_file), group.density_state, n_occ=int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1,
-            k_crys=np.asarray(wfn.kvecs(k="full_bz"), float), energy=energy, mesh=mesh_xy)
-        carriers = without_small(carriers)
+            path, group.density_state, n_occ=int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1, k_crys=k_crys,
+            energy=energy, mesh=mesh_xy)
+        carriers, kernel = without_small(carriers), read_kernel(path, k_crys, mesh_xy)
         _refuse_symmetry(wfn, sym, carriers)
     prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
                        carriers=carriers)
@@ -155,14 +159,25 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
             f"E_c = {e_c * RYD_TO_EV:.6f} eV per cell, E_x = {e_x * RYD_TO_EV:.6f} eV without its "
             "q + G = 0 term (a constant)", note))
     if carriers is not None:
-        parts, slope = carrier_energy(work, broadening=config.sigma.regularization_ev / RYD_TO_EV)
+        parts, slope = carrier_energy(work, broadening=config.sigma.regularization_ev / RYD_TO_EV, kernel=kernel)
+        total = sum(parts.values())
+        if kernel is not None:
+            name = f"excitons of mean energy {kernel.omega * RYD_TO_EV:.5f} eV"
+            log.info(f"  excitons: {total * RYD_TO_EV:.5f} eV here, {kernel.omega * RYD_TO_EV:.5f} eV in the BSE run")
+            if abs(total - kernel.omega) * RYD_TO_EV > _OTHER_ENERGIES:
+                log.warning("gw_density_file: the BSE run had other band energies than this GW run; its excitons "
+                            "are not eigenstates here, and the force is not the slope of their energy.  Give it "
+                            "eqp_corrections = eqp0.dat")
         out["carriers"] = gradient("force of the carriers", slope)
         write_forces(str(base / "gw_density_forces.dat"), wfn, {"force": -out["carriers"]}, (
-            f"Minus the gradient of sum p_n E^GW_n, eV/Angstrom: {name} of {group.density_file}",
-            "Not in the file: the attraction of electron and hole, and the forces of the ground state.",
+            f"Minus the gradient of {'sum p_n E^GW_n' if kernel is None else 'the exciton energy'}, eV/Angstrom: "
+            f"{name} of {group.density_file}",
+            "Not in the file: " + ("the attraction of electron and hole, and " if kernel is None else "") + (
+                "the forces of the ground state."),
             "Energies count from the highest occupied state; the force is that of absolute energies.",
-            "Sums of p_n times " + ", ".join(f"{k} {v * RYD_TO_EV:.6f}" for k, v in parts.items())
-            + f"; together {sum(parts.values()) * RYD_TO_EV:.6f} eV, without the terms of q + G = 0", note))
+            ("Sums of p_n times " if kernel is None else "Its parts: ")
+            + ", ".join(f"{k} {v * RYD_TO_EV:.6f}" for k, v in parts.items())
+            + f"; together {total * RYD_TO_EV:.6f} eV, without the terms of q + G = 0", note))
     seconds = prep.receipt["seconds"]
     log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
     out["receipt"] = prep.receipt

@@ -8,7 +8,8 @@
 
   the quasiparticle part of the energy of an exciton, or of the many excitons that light makes.  One-shot
   GW keeps the states of the DFT run and reads each at its own energy, so only the weights enter, not the
-  coherences between bands.  States and energies move with the atoms.
+  coherences between bands.  States and energies move with the atoms.  With the slopes the BSE wrote
+  (:mod:`gw.forces.kernel`) it is the whole energy of the excitons, exchange and attraction included.
 
 Both are sums over outer states (the occupied ones, the carriers) with stored bands and with omitted ones
 inside, so :func:`_outer_slope` serves both.  Theory: docs/theory/rpa-forces.md, docs/theory/exciton-forces.md.
@@ -33,12 +34,16 @@ from . import matrices, quadrature
 from .bands import (
     Backward, Outer, StoredBands, carrier_terms, exchange_term, power_terms, response_terms)
 from .closure import Closure
+from .kernel import Kernel
 from .meanfield import MeanField, Slope, conjugate_gradients, dots
 from .planewaves import FACE, REP, _compiled, combine, everywhere, overlaps, row_products
 from .preparation import Joined, Preparation, Stack
 from .quadrature import N_POWERS
 
 log = get_logger(__name__)
+#: Largest differences between the run that wrote the slopes of the kernel and this one: of <n|slope_n>, relative to
+#: the largest, and of the attraction, relative or in eV.  Without q + G = 0 the attraction may be close to zero.
+_SAME_ORBITALS, _SAME_SCREENING = 1.0e-4, (0.02, 0.005)
 
 
 @dataclass
@@ -79,13 +84,15 @@ class Workspace:
 # All frequencies of all q
 # ---------------------------------------------------------------------------
 
-def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=None, rule=None) -> tuple:
+def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=None, rule=None,
+            pairs: Stack | None = None) -> tuple:
     """``(energy, z, z_line, pulls)`` of the RPA energy, or with ``line`` of the carriers.
 
     ``chi`` and ``line``: sums over the stored bands, by channel.  A sample ``s`` is ``X_s = sum_l c[s, l] chi_l`` in
     ``K = 2 g_s X + tail``, and ``L_s`` from ``c_line`` alike.  Backwards ``dE = sum_l Tr[z_l dchi_l]``, ``z_line`` for
     ``line``, and ``sum_kappa Tr[pulls dM_kappa]`` for the closure moments of the occupied states and, in rows
-    4 .. 7, of the carriers.  All with the weights of q.  A few samples at a time are on the devices.
+    4 .. 7, of the carriers.  All with the weights of q.  A few samples at a time are on the devices.  ``pairs``: the
+    distribution of electron and hole, which attract through ``W(0)``; ``energy`` has two parts, theirs the second.
     """
     prep, chi_rule = work.prep, work.rule
     n_nu, points = len(chi_rule.nu), () if rule is None else rule.points
@@ -94,7 +101,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
     units = dict(edge=edge, factor=2.0 * prep.g_s / edge)
     z, pulls = Stack(prep, c.shape[1]), Stack(prep, 4 * prep.n_sets if carriers else 4)
     z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS) if carriers else None
-    energy, held = 0.0, 4 if carriers else 2
+    energy, held = np.zeros(2), 4 if carriers else 2
 
     def samples(on, rows):
         return chi.mixed(c[on], rows), line.mixed(c_line[on], rows) if carriers else None
@@ -124,10 +131,9 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
             for i in on:
                 out = prep.run(matrices.frequency_stage, [
                     x.pop(0), h, *trial, *occupied, *((lines.pop(0), *mine[0]) if carriers else ())],
-                    nu=float(chi_rule.nu[i]), weight=float(chi_rule.weight[i]), g_s=prep.g_s,
-                    carriers=carriers, **units)
+                    nu=float(chi_rule.nu[i]), weight=float(chi_rule.weight[i]), g_s=prep.g_s, **units)
                 by_q = (algebra.column_sums if carriers else algebra.diagonal)(out["value"], prep.mesh)
-                energy += float(q_weight @ by_q.sum(axis=1))
+                energy[0] += float(q_weight @ by_q.sum(axis=1))
                 k_bar.append(out["k_bar"])
                 total = add(total, out["pull"])
                 if carriers:
@@ -144,19 +150,28 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
                 out = prep.run(matrices.near_axis_stage, [
                     *(x[r] for r in at), h, occupied[4], *(lines[r] for r in at)],
                     angle=float(rule.angles[j]), factor=units["factor"], g_s=prep.g_s)
-                energy += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
+                energy[0] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
                 for r, a, b in zip(at, out["k_bar"], out["s"]):
                     x[r], lines[r], k_bar[r], s[r] = None, None, a, b
                 total[4] = total[4] + out["static_pull"]
                 del out
             back(both, rows, k_bar, s)
+        if pairs is not None:
+            static = np.pad(chi_rule.static, (0, c.shape[1] - len(chi_rule.static)))[None]
+            out = prep.run(matrices.frequency_stage, [
+                *chi.mixed(static, rows), h, *trial, *occupied, pairs.get(0, rows)], nu=0.0, weight=0.0, g_s=prep.g_s,
+                **units)
+            energy[1] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
+            total = add(total, out["pull"])
+            z.add(2.0 * prep.g_s * static, rows, [out["k_bar"]])
+            del out
         for i, (part, use) in enumerate(((total, kept), (more, 1.0))[:2 if carriers else 1]):
             weight = np.zeros(prep.n_q)
             weight[rows.start:rows.stop] = q_weight * use
             closed = prep.run(matrices.closing_stage, [*part, *t0])
             for kappa, m in enumerate(closed):
                 pulls.put(4 * i + kappa, rows, m, weight * edge**-kappa)
-    if not np.isfinite(energy):
+    if not np.isfinite(energy).all():
         raise ValueError(
             "GATE forces_finite: got: an energy that is not finite; want: 1 + K positive definite and "
             "moments of the omitted bands that belong to a positive measure; why: the stored bands are "
@@ -240,7 +255,7 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
 def rpa_correlation(work: Workspace) -> tuple:
     """``E_c`` (Ry per cell) and its slope."""
     with timing.section("forces.rpa", announce=True, label="Forces: RPA correlation"):
-        energy, z, _, pulls = _screen(work, work.chi, work.rule.c)
+        (energy, _), z, _, pulls = _screen(work, work.chi, work.rule.c)
         work.prep.lap("determinants")
         back = Backward(work.stored)
         slope = _response_slope(work, z, pulls, back)
@@ -306,10 +321,36 @@ def _kinetic_inverse(field: MeanField, orbitals):
     return jnp.where(field.live, 1.0 / (field.kinetic + 1.0), 0.0)[:, None]
 
 
-def carrier_energy(work: Workspace, *, broadening: float) -> tuple:
+def _follow_kernel(work: Workspace, kernel: Kernel, outer: Outer, own) -> None:
+    """What exchange and attraction leave on the orbitals of electron and hole.
+
+    ``Q_n``, their slope in band ``n``, mixes ``m`` into ``n`` with ``(<m|Q_n> - <n|Q_m>^*) / (e_n - e_m)``.  Among the
+    electrons, or the holes, that is ``P[m, n]`` times the ratio of their distances in GW and DFT, as ``X`` solves
+    the BSE; for equal energies the ratio counts as one.
+    """
+    from distrib_la import adjoint_face
+    mesh, orbitals, basis = work.prep.mesh, outer.orbitals, work.prep.meta.mu_basis
+    opened = kernel.opened(orbitals, work.stored.spheres, basis, mesh)
+    expected = kernel.on_rows(orbitals, kernel.virial, 1)
+    error = np.abs(row_products(orbitals.rows, opened, mesh) - expected).max() / np.abs(expected).max()
+    if not error < _SAME_ORBITALS:
+        raise ValueError(
+            f"GATE exciton_gradient_orbitals: got: slopes in {kernel.path} that fit the orbitals of this run to "
+            f"{error:.0e}; want: {_SAME_ORBITALS:.0e}; why: they belong to single orbitals, phases included; fix: a "
+            "BSE run on the restart file of this GW run, with the same WFN and centroids.")
+    r = overlaps(orbitals.rows, opened, mesh)
+    every_pair = np.tile(np.arange(1.0, r.shape[2] + 1.0), (len(own), 1))
+    outer.mixing = outer.mixing + _row_mixing_program(mesh)(
+        r, adjoint_face(r, mesh=mesh), kernel.rest(orbitals, own, mesh),
+        everywhere(orbitals.energy, mesh), everywhere(every_pair, mesh))
+    outer.open = outer.open + opened
+
+
+def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None = None) -> tuple:
     """``(parts of J in Ry, slope)`` for the weights the preparation was made with.
 
-    ``broadening`` (Ry), that of the full-frequency Sigma_c, enters if a carrier can emit an excitation.
+    ``broadening`` (Ry), that of the full-frequency Sigma_c, enters if a carrier can emit an excitation.  With
+    ``kernel`` the weights are those of excitons, and their exchange and attraction are part of ``J``.
     """
     prep, stored, field, chi_rule = work.prep, work.stored, work.field, work.rule
     n_k, energy, n_occ, gap = len(prep.energy), prep.energy, prep.n_occ, prep.gap
@@ -333,11 +374,19 @@ def carrier_energy(work: Workspace, *, broadening: float) -> tuple:
         terms = list(carrier_terms(energy, n_occ, p, gap, rule))
         line = prep.band_sums(terms, n_line)
         prep.lap("sums of the carriers")
-        correlation, z_chi, z, pulls = _screen(work, chi, c, line, rule.c, rule)
+        pairs = None if kernel is None else kernel.line(prep)
+        (correlation, direct), z_chi, z, pulls = _screen(work, chi, c, line, rule.c, rule, pairs)
         prep.lap("screening of the carriers")
-        for stack in (near, line):
+        for stack in (near, line, pairs):
             if stack is not None:
                 stack.release()
+        if kernel is not None and not abs(direct - kernel.direct) < max(
+                _SAME_SCREENING[0] * abs(kernel.direct), _SAME_SCREENING[1] / RYD_TO_EV):
+            raise ValueError(
+                f"GATE exciton_gradient_screening: got: an attraction of {direct * RYD_TO_EV:.5f} eV with the W(0) of "
+                f"this run and {kernel.direct * RYD_TO_EV:.5f} eV in {kernel.path}; want: the same within "
+                f"{_SAME_SCREENING[0]:.0%} or {_SAME_SCREENING[1]} eV; why: the force is that of one W; fix: a BSE run "
+                "on the restart file of this GW run, or more interpolation points.")
         # Backwards: W follows chi0 ...
         back = Backward(stored)
         slope = _response_slope(work, z_chi, pulls, back, waves)
@@ -347,7 +396,10 @@ def carrier_energy(work: Workspace, *, broadening: float) -> tuple:
             z.put(n_line, rows, ops.lin((0.0, prep.frame.get(0, rows)), one=-1.0), prep.q_weight)
         _subtract(z, n_line + 1, pulls, 4)
         on = np.flatnonzero(held.any(axis=0))
-        orbitals = stored.load(int(on[0]), int(on[-1]) + 1)
+        first, stop = int(on[0]), int(on[-1]) + 1
+        if kernel is not None:
+            first, stop = min(first, kernel.first), max(stop, kernel.stop)
+        orbitals = stored.load(first, stop)
         outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p) / n_k
         bare = exchange_term(energy, n_occ, np.ones(energy.shape), 0)
         exchange = stored.act(stored.frame * jnp.asarray(-prep.q_weight)[:, None, None], outer,
@@ -359,6 +411,8 @@ def carrier_energy(work: Workspace, *, broadening: float) -> tuple:
                                    *power_terms(energy, p, n_line + 1)], z, pulls, 4, outer, own, back)
         for stack in (z, pulls):
             stack.release()
+        if kernel is not None:
+            _follow_kernel(work, kernel, outer, own)
         _internal_bands(work, back, slope)
         half = orbitals.rows * jnp.asarray(0.5 * own)[..., None]
         density = field.density(orbitals, half)
@@ -373,5 +427,7 @@ def carrier_energy(work: Workspace, *, broadening: float) -> tuple:
         n_line=n_line, n_near=len(rule.points))
     parts = {"e_DFT": float((own * orbitals.energy).sum()), "-V_xc": -float(density @ v_xc),
              "Sigma_x": exchange, "Sigma_c": correlation}
+    if kernel is not None:
+        parts |= {"exchange": kernel.exchange, "attraction": direct}
     return parts, slope
 

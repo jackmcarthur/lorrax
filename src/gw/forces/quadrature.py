@@ -54,6 +54,7 @@ class ResponseRule:
     weight: np.ndarray                  # (n_nu,), with the 1/(2 pi)
     tau: np.ndarray                     # (n_tau,)
     c: np.ndarray                       # (n_nu, n_tau + 4)
+    static: np.ndarray                  # (n_tau + 4,): the same for 1/x, nu = 0
     error: float                        # largest error, relative to the maximum over x
     frequency_error: float              # of the frequency integral for two transitions
 
@@ -86,7 +87,7 @@ def response_rule(lowest: float, highest: float, n_nu: int = 0) -> ResponseRule:
     nu, weight, frequency_error = frequency_rule(n_nu, float(lowest))
     ratio, best = max(float(highest) / float(lowest), 1.5), None
     x = lowest * ratio ** (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, 600)))
-    target = x[:, None] / (x[:, None] ** 2 + nu[None] ** 2)
+    target = x[:, None] / (x[:, None] ** 2 + np.append(nu, 0.0)[None] ** 2)
     for eps in (1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10):
         tau = _decays(ratio, eps) / lowest
         basis = np.concatenate([np.exp(-x[:, None] * tau[None]),
@@ -94,10 +95,10 @@ def response_rule(lowest: float, highest: float, n_nu: int = 0) -> ResponseRule:
         found = np.linalg.lstsq(basis, target, rcond=1e-13)[0].T
         error = float((np.abs(found @ basis.T - target.T).max(1) / target.max(0)).max())
         if best is None or error < best.error:
-            c = np.zeros((len(nu), len(tau) + N_POWERS))
+            c = np.zeros((len(nu) + 1, len(tau) + N_POWERS))
             c[:, :len(tau)] = found[:, :-2]
             c[:, len(tau) + 1], c[:, len(tau) + 3] = found[:, -2] / highest, found[:, -1] / highest**3
-            best = ResponseRule(nu, weight, tau, c, error, frequency_error)
+            best = ResponseRule(nu, weight, tau, c[:-1], c[-1], error, frequency_error)
         if error <= _TIME_ERROR:
             break
     return best

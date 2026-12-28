@@ -1,12 +1,13 @@
 # Forces of excited electrons and holes {#exciton-forces}
 
-`gw_density_file` writes minus the gradient of the GW energies of chosen bands, each with a weight: of a single
-carrier, of one exciton, or of the mixture that light makes. This page says what the weights mean, how the
-code treats a carrier that can emit an excitation, and what is missing. The backward pass, the symbols and the
-equations (RF n) are those of [Forces from one backward pass](rpa-forces.md).
+`gw_density_file` writes minus the gradient of the energy of excited electrons and holes. With the file of a BSE run
+that is the energy of its excitons, one or a mixture. With weights alone it is the sum of the GW energies of the
+chosen bands, without exchange and attraction between electron and hole. The backward pass, the symbols and
+the equations (RF n) are those of [Forces from one backward pass](rpa-forces.md).
 
-Code: `gw.forces.quadrature` (the rule of section 2), `gw.forces.matrices.near_axis_stage` (section 3) and
-`gw.forces.energies.carrier_energy`. From deck to file: [how-to](../how-to/forces.md#excited).
+Code: `gw.forces.quadrature` (the rule of section 2), `gw.forces.matrices.near_axis_stage` (section 3),
+`gw.forces.energies.carrier_energy`, and for section 5 `bse.bse_gradient` and `gw.forces.kernel`. From deck to file:
+[how-to](../how-to/forces.md#excited).
 
 ## 1 What the weights mean {#weights}
 
@@ -28,17 +29,18 @@ p_c=\sum_v\vert A_{cv}\vert^2,\qquad p_v=-\sum_c\vert A_{cv}\vert^2,\qquad
 \tag{EF 2}
 $$
 
-with $K_{eh}$ the interaction of electron and hole. So $J$ is the energy of the exciton without that interaction. The
-weights need no derivative. The exciton is an eigenstate of the BSE Hamiltonian, and a change of its amplitudes
-enters $\Omega_{\mathcal S}$ only in second order.
+with $K_{eh}$ the interaction of electron and hole. $J$ is the energy of the exciton without it, and
+[section 5](#kernel) adds it. The amplitudes and the weights need no derivative. The exciton is an eigenstate of the BSE
+Hamiltonian, and a change of its amplitudes enters $\Omega_{\mathcal S}$ only in second order.
 
 **A mixture.** Light of some width in energy makes many excitons at once. If $\mathcal S$ appears with the
 probability $P_{\mathcal S}$, the weights are the average $p=\sum_{\mathcal S}P_{\mathcal S}\,p^{\mathcal S}$. $J$ is linear in $p$, so one backward pass
 serves one exciton or thousands of them.
 
-**Only the diagonal enters.** One-shot GW keeps the DFT bands and gives each of them its own energy. So a
+**Only the diagonal enters $J$.** One-shot GW keeps the DFT bands and gives each of them its own energy. So a
 coherence between two bands multiplies nothing in $J$. Degenerate bands get equal weights, because only the
-slope of their sum is defined. The run warns if the file treats them differently.
+slope of their sum is defined. The run warns if the file treats them differently. The coherences of an exciton
+come back with the kernel, (EF 8).
 
 ## 2 The internal line of $\Sigma_c$ {#rule}
 
@@ -118,17 +120,95 @@ by $\vert dn\rangle$, $J$ changes by $2\,{\rm Re}\,\langle dn\vert Q_n\rangle$. 
 $P$ projects on the omitted bands. The DFT energy adds $\tfrac12p_n\vert n\rangle$, because $d\varepsilon_n=\langle n\vert dH\vert n\rangle$. The energy at
 which $\Sigma_c$ is read moves too: that is the diagonal of $\Theta$.
 
-## 5 What is missing {#missing}
+## 5 Exchange and attraction {#kernel}
 
-* **The attraction.** The interaction $K_{eh}$ of electron and hole, and what its change does to the atoms.
-* **Coherences.** Off-diagonal elements of the density matrix between bands. They act on the atoms through $K_{eh}$,
-  and through a self-energy that is a full matrix between the DFT bands.
-* **The ground state.** The file holds only what the carriers add to its forces.
-* **Head terms.** The terms with $q+G=0$ of $\Sigma_x$ and $\Sigma_c$, head and wings.
+In the Tamm–Dancoff BSE with the static $W(0)$, the interaction of electron and hole adds two terms to (EF 1),
 
-## 6 Accuracy {#accuracy}
+$$
+\Omega=J+\frac{w_x}{N_k}\,\rho^\dagger V\rho-\sum_{R\mu\nu}W_R(\mu,\nu)\,D_R(\mu,\nu),
+\tag{EF 6}
+$$
 
-2-atom cells with displaced atoms, against the derivative of the same energy by finite differences:
+$$
+\rho_\mu=\sum_{cvk}\psi_{ck}(r_\mu)\,A_{cvk}\,\psi^*_{vk}(r_\mu),\qquad
+D_R(\mu,\nu)=\Bigl\vert\frac1{N_k}\sum_{cvk}e^{ikR}\,\psi_{ck}(r_\mu)\,A_{cvk}\,\psi^*_{vk}(r_\nu)\Bigr\vert^2 ,
+$$
+
+with $w_x=2$ for the singlet and $W_R=\sum_qe^{iqR}W_q(0)$. $D$ is the *pair distribution*: the electron at the point $r_\mu$,
+the hole at $r_\nu$, and $R$ between their cells. A mixture has the average of $\rho^\dagger V\rho$ and of $D$. `bse.bse_gradient`
+writes both terms as functions of $\psi$ and $W$, and JAX differentiates them,
+
+$$
+d\Omega=\sum_np_n\,dE^{GW}_n+2\,{\rm Re}\sum_{n\mu}d\psi^*_n(r_\mu)\,\kappa_n(\mu)
+-\sum_q{\rm Tr}\bigl[D_q^{T}\,dW_q(0)\bigr].
+\tag{EF 7}
+$$
+
+$p$, $\kappa$ and $D$ are the file `exciton_gradient.h5`. The BSE hands them to the GW run and not the other way round:
+$D$ is one matrix per $R$, while the change of $W$ would be one per atom and direction. The force pass then needs no
+pass of its own for the kernel.
+
+* **$W(0)$.** With $W=h\,(1+K)^{-1}h^\dagger$ the last term is ${\rm Tr}[(1+K)^{-1}L\,(1+K)^{-1}dK]/N_k$ with
+  $L=N_k\,h^\dagger D_q^{T}h$ and $K$ at $\nu=0$. That is one more sample beside those of section 3. Its $\bar K$ joins theirs before
+  the pass through the occupied states.
+* **Orbitals.** $\kappa_n$ becomes the function $\sum_\mu\kappa_n(\mu)\,\vert r_\mu\rangle$ and joins the $\vert Q_n\rangle$ of section 4. The carriers are now
+  all bands of the BSE window.
+* **Mixing among the electrons, or among the holes.** Here the kernel has a simple form, because $A$ solves the BSE:
+
+$$
+\frac{\langle c\vert\kappa_{c'}\rangle-\langle c'\vert\kappa_c\rangle^*}{\varepsilon_{c'}-\varepsilon_c}
+=P_{cc'}\,\frac{E^{GW}_{c'}-E^{GW}_c}{\varepsilon_{c'}-\varepsilon_c},\qquad P_{cc'}=\sum_{vk}A_{cvk}A^*_{c'vk}
+\tag{EF 8}
+$$
+
+multiplies $\langle c'\vert dH\vert c\rangle$. So the coherences between bands act through the DFT Hamiltonian, scaled by the ratio of
+the distances in GW and in DFT. [Del Grande and Strubbe](https://arxiv.org/abs/2502.05144) use this form. They leave out the change of $W$ and the mixing with
+all bands outside the window, which (EF 7) contains. For degenerate bands the ratio counts as one.
+
+**Two checks** stop a file from another run: $\langle n\vert\kappa_n\rangle$ must come out as in the BSE run, phases included
+(`GATE exciton_gradient_orbitals`), and so must the attraction with the $W(0)$ of the force pass
+(`GATE exciton_gradient_screening`).
+
+**What it neglects.** $\kappa_n$ multiplies $d\psi_n$ at the interpolation points only. The interpolation was made for
+products of unchanged orbitals, and the change of its vectors is left out. The [accuracy](#accuracy) contains this error.
+
+**Terms with $q+G=0$.** For a neutral pair the heads cancel: the head of $W(0)$ widens the GW gap by the energy
+that it adds to the attraction. The wings are left out.
+
+**Degenerate excitons**, for example those of two valleys, have one defined slope, that of their sum. Give them equal weights;
+the BSE run warns otherwise.
+
+## 6 What is missing {#missing}
+
+* **Coherences between excitons.** A mixture has probabilities only. During a light pulse, $\langle\mathcal S\vert dH_{\rm BSE}\vert\mathcal S'\rangle$ would add
+  terms that oscillate with $\Omega_{\mathcal S}-\Omega_{\mathcal S'}$.
+* **The full BSE** (`full_bse`), a pair momentum $Q\ne0$, and a finer k grid for the BSE (`kgrid_fine`).
+* **The ground state.** The file holds only what the excitation adds to its forces.
+* **Head and wings.** The terms of $\Sigma_x$ and $\Sigma_c$ with $q+G=0$, for weights that are not neutral.
+
+## 7 Accuracy {#accuracy}
+
+2-atom cells with displaced atoms, against the derivative of the same energy by finite differences.
+
+**Excitons.** The reference is the exciton energy of whole GW and BSE runs, each on its own DFT ground state, with the atoms
+moved by $\pm0.0025$ bohr along x, y and z. "Kernel" is the reference and the force without the GW energies of the bands:
+
+| cell | exciton | force | kernel part alone |
+|---|---|---|---|
+| Si, attraction 0.2 to 0.3 eV | lowest | 0.7 % | 2.6 % |
+| Si | second | 0.7 % | 3.0 % |
+| Si | third | 0.6 % | 1.2 % |
+| Si | mixture of the six lowest | 1.2 % | 6 % of a small rest |
+| hBN sheet, attraction 3.0 eV | lowest | 0.9 % | below 0.02 eV/bohr, as its error |
+| hBN sheet | mixture of the two lowest | 0.8 % | 28 %, 0.02 eV/bohr |
+| hBN sheet, attraction 1.8 eV | third | 0.3 % | 7 % |
+
+Exchange and attraction make about a tenth of the force of the lowest excitons, in silicon as in hBN with its 15 times
+stronger attraction. Nearly all of this comes from the change of the orbitals. The change of $W(0)$ is 0.3 % of the force in
+silicon and 1.7 % in hBN. Larger steps mislead: at $\pm0.01$ bohr neighbouring excitons mix, and the reference for
+the third one in silicon is itself 44 % off.
+
+**Weights alone.**
 
 | cell | carriers | difference |
 |---|---|---|
@@ -144,7 +224,7 @@ real axis. The other holes in hBN do not need them, because the gap is wide. All
 the stored bands. A 16-atom GaAs cell with two holes 3 eV deep and an electron, folded from the 2-atom one and with
 its atoms in another order, gives the force of the small cell on every atom to 0.04 %.
 
-## 7 Limits {#limits}
+## 8 Limits {#limits}
 
 The [limits of the backward pass](rpa-forces.md#limits), and:
 
@@ -153,6 +233,8 @@ The [limits of the backward pass](rpa-forces.md#limits), and:
 | weights between DFT bands, on the k grid of the WFN. Amplitudes between quasiparticle states (`qp_rotations_file`) do not fit | `GATE gw_density_file` |
 | no crystal symmetry in the WFN, and weights that are even in k | `GATE gw_density_symmetry` |
 | a time rule for the deepest carrier | `GATE carrier_times` |
+| for the kernel, a BSE run without `full_bse`, `local_fields`, `kgrid_fine` and `qp_rotations_file` | `GATE exciton_gradient` |
+| eigenvectors good enough that the energy which is differentiated is the solver's to $10^{-5}$ Ry | `GATE exciton_gradient_energy` |
 
 * The smallest weights are left out, as many as together make 0.2 % of the electrons, or of the holes. The others
   grow to keep the sum (`gw.forces.without_small`). One of them deeper than $0.75\,E_{\rm gap}$ brings the

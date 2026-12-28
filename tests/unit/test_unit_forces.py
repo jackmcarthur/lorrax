@@ -13,7 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import NamedSharding
 
 jax.config.update("jax_enable_x64", True)
 
@@ -48,6 +48,7 @@ def test_chi0_and_the_frequency_integral(gap):
     basis = np.concatenate([np.exp(-x * rule.tau), x ** np.arange(quadrature.N_POWERS)], axis=1)
     error = (np.abs(basis @ rule.c.T - exact).max(axis=0) / exact.max(axis=0)).max()
     assert error < 1.1e-3 and error < 1.1 * rule.error
+    np.testing.assert_allclose(basis @ rule.static * x[:, 0].min(), x[:, 0].min() / x[:, 0], atol=1.1 * rule.error)
     # Even powers would count pairs of occupied states.
     assert not rule.c[:, [n, n + 2]].any() and max(n, len(rule.nu)) <= 40
     a, b = np.geomspace(gap, 60.0, 41), np.geomspace(gap, 60.0, 37)
@@ -186,37 +187,41 @@ def _stage(carriers, seed=5):
     return rng, h, [stored, h, *tail[0], *tail[1], *((line, *tail[2]) if carriers else ())], of_occupied, of_mine
 
 
-@pytest.mark.parametrize("carriers", [False, True])
-def test_one_imaginary_frequency(carriers):
-    nu, weight, g_s = 0.4 * EDGE, 0.3, 2.0
+@pytest.mark.parametrize("kind", ["energy", "carriers", "attraction"])
+def test_one_imaginary_frequency(kind):
+    """The attraction of electron and hole has ``L`` without omitted bands, at ``nu = 0``, and all of ``W``."""
+    nu, weight, g_s = 0.0 if kind == "attraction" else 0.4 * EDGE, 0.3, 2.0
     factor = 2.0 * g_s / EDGE
-    rng, h, operands, of_occupied, of_mine = _stage(carriers)
+    rng, h, operands, of_occupied, of_mine = _stage(kind != "energy")
+    operands = operands[:13] if kind == "attraction" else operands
 
     def run(a):
-        return matrices.frequency_stage(local_ops(), list(a), nu=nu, weight=weight, edge=EDGE, factor=factor,
-                                        g_s=g_s, carriers=carriers)
+        return matrices.frequency_stage(local_ops(), list(a), nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s)
 
     def value(a):
         out = np.asarray(run(a)["value"])[0]
-        return float((out if carriers else np.diag(out)).sum().real)
+        return float((np.diag(out) if kind == "energy" else out).sum().real)
 
     def dynamic(x):
         return x / (x * x + (nu / EDGE) ** 2)
     out, one = run(operands), np.eye(5)
     k = 2.0 * g_s * _dagger(h) @ operands[0] @ h + factor * of_occupied(dynamic)
-    if carriers:
-        line = _dagger(h) @ operands[12] @ h - 2.0 * weight / EDGE * of_mine(dynamic)
-        exact = np.trace((one - np.linalg.inv(one + k[0])) @ line[0]).real
-        np.testing.assert_allclose(out["s"], one - np.linalg.inv(one + k), atol=1e-9)
-    else:
+    if kind == "energy":
         exact = weight * (np.linalg.slogdet(one + k[0])[1] - np.trace(k[0]).real)
+    else:
+        line, inverse = _dagger(h) @ operands[12] @ h, np.linalg.inv(one + k)
+    if kind == "attraction":
+        exact = -np.trace(inverse[0] @ line[0]).real
+    if kind == "carriers":
+        exact = np.trace((one - inverse[0]) @ (line - 2.0 * weight / EDGE * of_mine(dynamic))[0]).real
+        np.testing.assert_allclose(out["s"], one - inverse, atol=1e-9)
     assert value(operands) == pytest.approx(exact, rel=1e-8)
     # One group of operands at a time: the stored bands of K, the moments, and the same for L.
     pulled = {0: 2.0 * g_s * h @ out["k_bar"] @ _dagger(h), **{7 + i: p for i, p in enumerate(out["pull"])}}
-    if carriers:
+    if kind == "carriers":
         pulled |= {12: h @ out["s"] @ _dagger(h), **{13 + i: p for i, p in enumerate(out["carrier_pull"])}}
     for group in ([0], range(7, 12), [12], range(13, 18)):
-        if group[0] >= len(operands):
+        if group[0] not in pulled:
             continue
         change = [_hermitian(rng, *a.shape) * np.abs(a).max() if i in group else 0.0 * a
                   for i, a in enumerate(operands)]
@@ -228,8 +233,7 @@ def test_a_response_that_is_not_positive_is_seen():
     """Its Cholesky factor is NaN: so must be the energy, or GATE forces_finite never fires."""
     operands = _stage(False)[2]
     operands[0] = -30.0 * operands[0]
-    out = matrices.frequency_stage(local_ops(), operands, nu=1.2, weight=0.3, edge=EDGE, factor=4.0 / EDGE,
-                                   g_s=2.0, carriers=False)
+    out = matrices.frequency_stage(local_ops(), operands, nu=1.2, weight=0.3, edge=EDGE, factor=4.0 / EDGE, g_s=2.0)
     assert not np.isfinite(np.trace(np.asarray(out["value"])[0]).real)
 
 
@@ -403,6 +407,28 @@ def test_a_part_of_the_points_of_every_rank(cpu_mesh_2x2):
         on = (size * np.arange(4)[:, None] + start + np.arange(count)).ravel()
         found = pw.part(_face(matrix, cpu_mesh_2x2), axis, start, count, cpu_mesh_2x2)
         np.testing.assert_array_equal(found, np.take(matrix, on, axis=axis))
+
+
+def test_waves_from_values_at_the_points(cpu_mesh_2x2):
+    """``<x|open> = sum_mu conj(x(r_mu)) Q(mu)`` for points between those of the grid."""
+    from gw.forces.kernel import Kernel
+    rng, mesh, grid, n_mu = np.random.default_rng(17), cpu_mesh_2x2, (4, 5, 6), 7
+    k, g = np.array([[0.0, 0, 0], [0.5, 0, 0.25]]), rng.integers(-2, 3, (2, 9, 3))
+    live = np.arange(9) < np.array([9, 6])[:, None]
+    basis = NS(canonical_indices=rng.integers(0, 50, (n_mu, 3)), lattice=(50, 40, 60))
+    r = basis.canonical_indices / np.asarray(basis.lattice)
+    x, q = _random(rng, 2, 4, 9) * live[:, None], _random(rng, 2, 3, n_mu)
+    orbitals = NS(first=2, rows=x)                                  # the window starts one band higher
+    p = _hermitian(rng, 2, 3, 3)
+    kernel = Kernel("", 3, 0.0, 0.0, 0.0, 0.0, (2, 1, 1), p, q, None)
+    opened = np.asarray(kernel.opened(orbitals, NS(grid=grid, k_crys=k, g=g, live=live), basis, mesh))
+    values = np.einsum("kng,kgm->knm", x, np.exp(2j * np.pi * (g + k[:, None]) @ r.T)) / np.sqrt(np.prod(grid))
+    np.testing.assert_allclose(np.einsum("kmg,kng->kmn", x.conj(), opened)[:, :, 1:],
+                               np.einsum("kmx,knx->kmn", values.conj(), q), atol=1e-12)
+    assert not opened[:, 0].any() and not opened[1, :, 6:].any()
+    weights = rng.normal(size=(2, 4))
+    rest = np.pad(p, ((0, 0), (1, 0), (1, 0))) - weights[..., None] * np.eye(4)
+    np.testing.assert_allclose(kernel.rest(orbitals, weights, mesh), rest, atol=1e-15)
 
 
 def test_products_on_the_grid_summed_over_k(cpu_mesh_2x2):

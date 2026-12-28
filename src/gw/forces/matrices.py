@@ -6,7 +6,8 @@ With ``K(i nu)`` the response between Coulomb-orthonormal fields (positive) and 
     J_c = (1/N_q) sum_q sum_s Tr[S_s L_s],                       dJ_c = Tr[(1+K)^-1 L (1+K)^-1 dK] + Tr[S dL],
 
 ``L`` being the internal Green's function contracted with the weights of the carriers.  ``K`` and ``L`` are
-sums over the stored bands plus the tail of the omitted ones.
+sums over the stored bands plus the tail of the omitted ones.  The attraction of electron and hole is
+``-Tr[(1+K)^-1 L]`` at ``nu = 0``, with their pair distribution for ``L``: the same derivative in ``K``.
 
 **Tail.**  Its value is a functional of four moments ``m_k = int x^k dmu(x)`` (energies over the edge),
 stationary in the trial vectors ``t``,
@@ -83,14 +84,16 @@ def closing_stage(ops: DenseOps, operands) -> list:
     return [ops.lin((1.0, x), (1.0, y)) for x, y in zip(p, pull(ops, static, (t0, t1)))]
 
 
-def frequency_stage(ops: DenseOps, operands, *, nu, weight, edge, factor, g_s, carriers: bool) -> dict:
+def frequency_stage(ops: DenseOps, operands, *, nu, weight, edge, factor, g_s) -> dict:
     """One imaginary frequency (Ry).
 
     ``operands``: the stored bands' ``X`` between points, ``K = 2 g_s X + tail``; ``h``; ``trial`` (5) and the
-    occupied set (5) of :func:`tail_stage`; for carriers the stored part of ``L`` and their set (5).
+    occupied set (5) of :func:`tail_stage`; for carriers the stored part of ``L`` and their set (5); for the
+    attraction of electron and hole, which has no internal bands, ``L`` alone.
 
-    ``value``: its diagonal sums to the integrand of ``E_c``, or all its elements to ``Tr[S L]``; ``k_bar``:
-    ``dE = Tr[k_bar dK]``; ``pull``: :func:`pull` for the occupied set; ``s`` and ``carrier_pull``.
+    ``value``: its diagonal sums to the integrand of ``E_c``, all its elements to ``Tr[S L]``, or to the attraction
+    ``-Tr[(1 + K)^-1 L]``; ``k_bar``: ``dE = Tr[k_bar dK]``; ``pull``: :func:`pull` for the occupied set; ``s`` and
+    ``carrier_pull``.
     """
     x, h, *rest = operands
     trial, occupied, rest = rest[:5], rest[5:10], rest[10:]
@@ -102,13 +105,15 @@ def frequency_stage(ops: DenseOps, operands, *, nu, weight, edge, factor, g_s, c
     low, y = _cho_solve_fwd(ops, ops.lin((1.0, k), one=1.0), k, return_factor=True)
     s = ops.herm(ops.tri_solve(low, y, trans="C"))
     out = {}
-    if carriers:
+    if rest:
         l_stored, *mine = rest
-        line = ops.herm(ops.lin((1.0, _framed(ops, h, l_stored)),
-                                (-2.0 * weight / edge, functional(ops, mine, t, n * n, mine[4]))))
-        value, inverse = jnp.conj(s) * line, ops.lin((-1.0, s), one=1.0)
+        line, inverse = _framed(ops, h, l_stored), ops.lin((-1.0, s), one=1.0)
+        value = -jnp.conj(inverse) * line
+        if mine:
+            line = ops.herm(ops.lin((1.0, line), (-2.0 * weight / edge, functional(ops, mine, t, n * n, mine[4]))))
+            value = jnp.conj(s) * line
+            out.update(s=s, carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n))
         k_bar = ops.herm(ops.mm(inverse, ops.mm(line, inverse)))
-        out.update(s=s, carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n))
     else:
         logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
         value = weight * (logs - k)

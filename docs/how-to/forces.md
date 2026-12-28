@@ -33,16 +33,46 @@ restart     = true
 
 ## Excited states {#excited}
 
-Run the BSE on the GW k grid (no `kgrid_fine`), Tamm–Dancoff, with `[bse] write_eigenvectors = true`. After a
-one-shot GW run its amplitudes are between DFT bands, as they must be. Then name the file and the exciton in
-`[gw]`, and run `lorrax gw` again with `forces_only` and `restart` as above:
+Three runs, each on the files of the one before.
+
+**1. GW**, one-shot, as above, with `write_zeta = true`.
+
+**2. BSE** on its restart file, Tamm–Dancoff, on the GW k grid (no `kgrid_fine`) and with its energies:
 
 ```toml
-gw_density_file  = "eigenvectors.h5"   # a relative path counts from the deck
+[bse]
+eqp_corrections   = "eqp0.dat"   # the energies the force pass differentiates, without the factor Z
+exciton_weights   = [1.0]        # of the lowest states; [0.0, 1.0] is the second one, [0.5, 0.5] a mixture
+```
+
+`exciton_weights` writes `exciton_gradient.h5`: how the energy of these excitons changes with the band energies, the orbitals and
+$W(0)$. The weights are divided by their sum. One force pass serves any mixture.
+
+**3. The force pass**, `lorrax gw` again:
+
+```toml
+[gw]
+gw_density_file = "exciton_gradient.h5"   # a relative path counts from the deck
+forces_only     = true
+restart         = true
+```
+
+`gw_density_forces.dat` is then minus the gradient of the exciton energy, [exchange and attraction
+included](../theory/exciton-forces.md#kernel). Rank 0 prints that energy next to the one of the BSE run; they differ by some
+meV. For other excitons repeat steps 2 and 3. Keep `restart`: without it step 3 replaces `tmp/interactions.h5` by
+one without $W$, and step 2 stops.
+
+### Weights alone {#weights}
+
+Without the interaction of electron and hole, `gw_density_file` takes the `eigenvectors.h5` of a BSE run
+(`write_eigenvectors`), whose amplitudes must be between DFT bands, and the number of the exciton:
+
+```toml
+gw_density_file  = "eigenvectors.h5"
 gw_density_state = 1                   # counts from 1, the lowest exciton
 ```
 
-**A mixture, or single carriers.** `gw_density_file` also takes an HDF5 file with a dataset `density`
+**Single carriers, or many excitons.** It also takes an HDF5 file with a dataset `density`
 `(n_k, n_bands)` for the lowest bands of the WFN: electrons positive, holes negative. For one pair per cell they sum
 to 1 and −1 over all k and bands. A dataset `kpts` (crystal) allows any order of k. This averages many excitons with
 the probabilities `prob`, one number per exciton in the file, for example the light that each absorbs:
@@ -57,7 +87,7 @@ with h5py.File("eigenvectors.h5") as f, h5py.File("weights.h5", "w") as out:
     out["kpts"] = f["exciton_header/kpoints/kpts"][()]
 ```
 
-An `eigenvectors.h5` gives a weight to every band of the BSE window. The run leaves out the smallest ones, together 0.2 %
+A BSE file gives a weight to every band of the BSE window. The run leaves out the smallest ones, together 0.2 %
 of the electrons or of the holes. One of the others deeper than 0.75 of the gap makes it take W next to the real axis and
 broaden every pair ([why](../theory/exciton-forces.md#rule)).
 
@@ -75,13 +105,13 @@ Text files beside the deck, one line per atom in the order of the WFN, forces in
 | file | columns after atom number and Z |
 |---|---|
 | `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$ |
-| `gw_density_forces.dat` | x, y, z of the force of the carriers. The header lists the sums of their weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$ and $\Sigma_c$ and the total, in eV, without the terms of $q+G=0$ |
+| `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons. The header lists the parts of the energy and their sum, in eV, without the terms of $q+G=0$: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$ and $\Sigma_c$, and with a BSE file also exchange and attraction |
 
 Neither file contains the DFT forces. Quantum ESPRESSO prints those in Ry/bohr, 1 Ry/bohr = 25.711 eV/Å.
 
 - Ground state: DFT forces + first three force columns of `rpa_forces.dat`.
-- Excited state: the ground-state forces, DFT or RPA, + pairs per cell × `gw_density_forces.dat`. The attraction of
-  electron and hole is [not in it](../theory/exciton-forces.md#missing).
+- Excited state: the ground-state forces, DFT or RPA, + pairs per cell × `gw_density_forces.dat`. Its header says
+  whether the attraction of electron and hole is in it.
 
 **Check.** Rank 0 prints the largest component of every force and the sum over the atoms to its standard output. Exact
 forces sum to zero. A large sum means a large error: take more interpolation points or more stored bands.

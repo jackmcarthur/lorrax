@@ -1043,7 +1043,7 @@ def flatten_gw_bse_toml(
             "number_cond_bands_coarse", "number_eigenvalues",
             "kgrid_fine", "kshift_fine", "qgrid", "full_bse",
             "eqp_corrections", "energy_resolution", "broadening_type",
-            "omega_range_ev", "write_eigenvectors", "spin_channel",
+            "omega_range_ev", "write_eigenvectors", "exciton_weights", "spin_channel",
             "polarization", "use_velocity", "dipoles", "dipole_file",
             "qpath", "qpath_points", "haydock", "number_iterations",
             "exciton_q", "extended_kernel",
@@ -1143,6 +1143,12 @@ def flatten_gw_bse_toml(
         else:
             we_n = int(we)
         _set_unique(flat, "write_eigenvectors", we_n, "[bse] write_eigenvectors", origins)
+
+    if "exciton_weights" in bse_tbl:
+        w = bse_tbl["exciton_weights"]
+        w = w if isinstance(w, (list, tuple)) else [w]
+        _set_unique(flat, "exciton_weights", _format_seq(w, "[bse] exciton_weights", length=len(w), cast=float),
+                    "[bse] exciton_weights", origins)
 
     if "spin_channel" in bse_tbl:
         sc_ch = str(bse_tbl["spin_channel"]).strip().lower()
