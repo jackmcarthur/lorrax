@@ -39,7 +39,7 @@ import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, SingleDeviceSharding
 
 from ._rank_local_scratch import (
     CollectiveIOGuard,
@@ -407,19 +407,19 @@ def iter_device_shard_strips(
     slice_fn = _dynamic_slice_strip_fn(sizes_t)
     ranges = [range(0, full_shape[d], sizes_t[d]) for d in range(ndim)]
     n_chunks = int(math.prod(len(r) for r in ranges))
-    s_sharding = getattr(sdata, "sharding", None)
+    # Place the rank-1 starts by device, never with ``sdata.sharding``: on a one-device mesh
+    # ``shard.data`` of a jitted result is the global array itself, and the mesh's
+    # ``NamedSharding`` it still carries only fits values of the data's rank.
+    from common.collectives import device_put_process_local as _dppl
+    (device,) = sdata.devices()
+    starts_sharding = SingleDeviceSharding(device, memory_kind=sdata.sharding.memory_kind)
     for c_idx, pos_t in enumerate(itertools.product(*ranges)):
         sub_cnt = tuple(min(sizes_t[d], full_shape[d] - pos_t[d]) for d in range(ndim))
         if chunk_filter is not None and not chunk_filter(pos_t, sub_cnt):
             continue
         clamped = tuple(min(pos_t[d], full_shape[d] - sizes_t[d]) for d in range(ndim))
         inner_off = tuple(pos_t[d] - clamped[d] for d in range(ndim))
-        starts_np = np.asarray(clamped, dtype=np.int32)
-        if s_sharding is not None:
-            from common.collectives import device_put_process_local as _dppl
-            starts_dev = _dppl(starts_np, s_sharding)
-        else:
-            starts_dev = starts_np
+        starts_dev = _dppl(np.asarray(clamped, dtype=np.int32), starts_sharding)
         sub_dev = slice_fn(sdata, starts_dev)
         try:
             host_buf = detach_host_array(sub_dev, dt, is_cpu=is_cpu)
