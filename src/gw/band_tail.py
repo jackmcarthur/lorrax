@@ -553,7 +553,7 @@ class Potentials:
         return tile_units(size, -(-self._n_local // (2 if paired else 1)), balanced=True,
                           cap_bytes=static_cap_bytes(_FFT_TILE))
 
-    def make(self, iq: int, h_inv, *, real: bool) -> tuple:
+    def make(self, iq: int, h_inv, *, real: bool, sync_odd: bool = True) -> tuple:
         """``(F, waves, paired, odd part taken out)`` of one q; ``h_inv`` ``(1, nu, mu)``."""
         waves, paired = self.waves(iq)
         zeta, odd = self._read(iq), 0.0
@@ -564,7 +564,7 @@ class Potentials:
         else:
             f = btf.field_program(self.mesh)(zeta, h_inv, self._everywhere(self.v[iq]))
         safe_delete(zeta)
-        return f, waves, paired, float(odd)
+        return f, waves, paired, (float(odd) if sync_odd else odd)
 
     def closure(self, f, waves, paired: bool):
         """Closure moments of every orbital set, ``(set kappa, nu, mu)``, real where paired."""
@@ -668,18 +668,101 @@ def _stored_moments(wfns, meta, config, levels, qids, mesh_xy, *,
     return store
 
 
-def _check_trial(products, zeroth, lowest: float, mesh_xy) -> tuple:
-    """Refuse trial functions that no positive measure could give.
+@lru_cache(maxsize=16)
+def _all_finite_batch_program(mesh, count: int):
+    """Single-collective finiteness check across ``count`` face stacks."""
+    def local(*tiles):
+        ok = jnp.all(jnp.stack([jnp.all(jnp.isfinite(a)) for a in tiles]))
+        return jax.lax.pmin(ok.astype(jnp.int32), ("x", "y"))
 
-    For a positive measure on ``x >= x_0`` every diagonal element of its resolvent sum
-    ``A = M_0 T_0 + M_1 T_1`` at shift ``w`` lies between 0 and ``M_0 / (x_0 + w)``;
-    ``lowest = x_0 + w``.  ``products`` are the terms of those elements, column by column.
-    Returns the extreme ratios to that bound.
+    return jax.jit(
+        jax.shard_map(
+            local, mesh=mesh, in_specs=(_FACE,) * int(count),
+            out_specs=P(), check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh, P()),
+    )
+
+
+def _all_finite_dev(leaves: list, mesh_xy):
+    """Device finiteness scalar ``int32`` (1=all finite) across ``leaves``, or host ``bool`` fallback."""
+    if not leaves:
+        return True
+    if all(
+        isinstance(t, jax.Array)
+        and int(t.ndim) == 3
+        and getattr(getattr(t, "sharding", None), "spec", None) == _FACE
+        for t in leaves
+    ):
+        return _all_finite_batch_program(mesh_xy, len(leaves))(*leaves)
+    return bool(algebra.all_finite(leaves, mesh_xy))
+
+
+@lru_cache(maxsize=4)
+def _weakest_scale_program(mesh):
+    """Per-q unitarily- and pad-invariant screening diagnostic ``1 - s(I - C)`` on ``_FACE``.
+
+    Uses the Rayleigh spectral scale ``s(D) = Tr(D^2) / Tr(D)`` (capped at ``||D||_F``) of
+    ``D = I - C >= 0``, which vanishes on null/pad slots (where ``C = I``) and is invariant
+    under any unitary frame rotation ``C -> Q^H C Q`` or identity padding ``C (+) I_k``.
     """
-    a, m0 = algebra.column_sums(products, mesh_xy), algebra.diagonal(zeroth, mesh_xy)
+    from lxkit import ordered_psum
+
+    def local(tile):
+        if int(tile.shape[1]) == 0 or int(tile.shape[2]) == 0:
+            return jnp.ones(tile.shape[0], dtype=jnp.float64)
+        rows = jax.lax.axis_index("x") * tile.shape[1] + jnp.arange(tile.shape[1])
+        cols = jax.lax.axis_index("y") * tile.shape[2] + jnp.arange(tile.shape[2])
+        on_diag = rows[:, None] == cols[None, :]
+        tr_loc = jnp.sum(jnp.where(on_diag, 1.0 - tile.real, 0.0), axis=(1, 2))
+        diff = on_diag.astype(tile.dtype) - tile
+        tr2_loc = jnp.sum(jnp.real(diff * jnp.conj(diff)), axis=(1, 2))
+        sums = ordered_psum(jnp.stack([tr_loc, tr2_loc], axis=0), ("x", "y"))
+        tr, tr2 = sums[0], sums[1]
+        frob = jnp.sqrt(jnp.maximum(tr2, 0.0))
+        use_rayleigh = tr > frob
+        scale = jnp.where(use_rayleigh, tr2 / jnp.where(use_rayleigh, tr, 1.0), frob)
+        return 1.0 - scale
+
+    return jax.jit(
+        jax.shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
+        out_shardings=NamedSharding(mesh, P()),
+    )
+
+
+@lru_cache(maxsize=4)
+def _trial_stats_program(mesh):
+    """Fused ``(column_sums(products), diagonal(zeroth))`` on device (1 sync instead of 2)."""
+    from lxkit import ordered_psum
+    from .ppm_sigma import band_diagonal_slots
+    slots = band_diagonal_slots(mesh, 3)
+
+    def _col_local(a):
+        col = ordered_psum(jnp.sum(jnp.real(a), axis=1), "x")
+        gathered = jax.lax.all_gather(jnp.swapaxes(col, 0, 1), "y", axis=0, tiled=True)
+        return jnp.swapaxes(gathered, 0, 1)
+
+    col_sum = jax.shard_map(
+        _col_local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False,
+    )
+
+    def _stats(products, zeroth):
+        return col_sum(products), jnp.sum(jnp.real(slots(zeroth)), axis=-1)
+
+    rep = NamedSharding(mesh, P())
+    return jax.jit(_stats, out_shardings=(rep, rep))
+
+
+def _eval_trial_bounds(a, m0, lowest: float) -> tuple:
+    """Validate pre-fetched trial resolvent bounds and return ``(lo, hi)``."""
+    a_np, m0_np = np.asarray(a), np.asarray(m0)
     lo = hi = np.nan
-    if np.isfinite(m0).all():
-        ratio = np.where(m0 > 1.0e-8 * m0.max(), a * lowest / np.where(m0 > 0, m0, 1.0), 0.5)
+    if np.isfinite(m0_np).all():
+        ratio = np.where(
+            m0_np > 1.0e-8 * m0_np.max(),
+            a_np * lowest / np.where(m0_np > 0, m0_np, 1.0),
+            0.5,
+        )
         lo, hi = float(ratio.min()), float(ratio.max())
     if not (lo >= -0.05 and hi <= 1.05):
         raise ValueError(
@@ -691,9 +774,25 @@ def _check_trial(products, zeroth, lowest: float, mesh_xy) -> tuple:
     return round(lo, 4), round(hi, 4)
 
 
+def _check_trial(products, zeroth, lowest: float, mesh_xy) -> tuple:
+    """Refuse trial functions that no positive measure could give.
+
+    For a positive measure on ``x >= x_0`` every diagonal element of its resolvent sum
+    ``A = M_0 T_0 + M_1 T_1`` at shift ``w`` lies between 0 and ``M_0 / (x_0 + w)``;
+    ``lowest = x_0 + w``.  ``products`` are the terms of those elements, column by column.
+    Returns the extreme ratios to that bound.
+    """
+    a_dev, m0_dev = _trial_stats_program(mesh_xy)(products, zeroth)
+    a, m0 = jax.device_get((a_dev, m0_dev))
+    return _eval_trial_bounds(a, m0, lowest)
+
+
 def _refuse_unsound(mesh_xy, *trees) -> None:
     """``GATE w_band_tail_moments``: every matrix the algebra returned must be finite."""
-    if not algebra.all_finite(jax.tree.leaves(trees), mesh_xy):
+    ok = _all_finite_dev(jax.tree.leaves(trees), mesh_xy)
+    if isinstance(ok, jax.Array):
+        ok = bool(int(jax.device_get(ok)))
+    if not ok:
         raise ValueError(
             "GATE w_band_tail_moments: got: moments of the omitted bands that no positive measure "
             "has; want: positive ones; why: closure minus stored bands is lost in the error of the "
@@ -725,7 +824,10 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     h_inv = out["h_inv"]
     if "h" in out:
         safe_delete_owned(out["h"], h_sub, h_inv)
-    if not algebra.all_finite([h_sub, h_inv], mesh):
+    frame_ok = _all_finite_dev([h_sub, h_inv], mesh)
+    if isinstance(frame_ok, jax.Array):
+        frame_ok = bool(int(jax.device_get(frame_ok)))
+    if not frame_ok:
         if keep_v:
             safe_delete_owned(v_fit, v, coulomb.raw)
             safe_delete_owned(v, coulomb.raw)
@@ -735,11 +837,16 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
             "not positive; want: V_q = zeta^+ v zeta; why: the potentials are normalized with it; "
             "fix: rebuild zeta and V.")
     lap("Coulomb frame", h_sub, h_inv)
+    odd_dev_list: list[jax.Array] = []
+    odd_host = float(tail.receipt.get("odd_part", 0.0))
     for i, iq in enumerate(rows):
         h_inv_1q = slice_q_span(h_inv, i, 1, mesh)
-        f, waves, paired, odd = fields.make(iq, h_inv_1q, real=fixed[i])
+        f, waves, paired, odd = fields.make(iq, h_inv_1q, real=fixed[i], sync_odd=False)
         safe_delete_owned(h_inv_1q, h_inv)
-        tail.receipt["odd_part"] = max(tail.receipt.get("odd_part", 0.0), odd)
+        if isinstance(odd, jax.Array):
+            odd_dev_list.append(odd)
+        else:
+            odd_host = max(odd_host, float(odd))
         lap("fields", f)
         parts.append(fields.closure(f, waves, paired))
         lap("closure moments", parts[-1])
@@ -803,8 +910,41 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     del operands
     safe_delete_owned(v_op, coulomb.raw)
     del v_op
-    _refuse_unsound(mesh, out["weak"], out["change"])
-    receipt, weakest = tail.receipt, algebra.diagonal(out["weak"], mesh).min(axis=1)
+    # Batch finiteness, unitarily-invariant weakest screening scale, per-q odd scalars, and trial stats.
+    sound_dev = _all_finite_dev(jax.tree.leaves((out["weak"], out["change"])), mesh)
+    weakest_dev = _weakest_scale_program(mesh)(out["weak"])
+    check_devs = _trial_stats_program(mesh)(*out["check"]) if line else None
+    fetch_items = [weakest_dev]
+    if isinstance(sound_dev, jax.Array):
+        fetch_items.append(sound_dev)
+    if odd_dev_list:
+        fetch_items.extend(odd_dev_list)
+    if check_devs is not None:
+        fetch_items.extend(check_devs)
+    fetched = list(jax.device_get(tuple(fetch_items)))
+    idx_f = 0
+    weakest = np.asarray(fetched[idx_f])
+    idx_f += 1
+    if isinstance(sound_dev, jax.Array):
+        sound_ok = bool(int(fetched[idx_f]))
+        idx_f += 1
+    else:
+        sound_ok = bool(sound_dev)
+    if odd_dev_list:
+        n_odd = len(odd_dev_list)
+        for odd_v in fetched[idx_f:idx_f + n_odd]:
+            odd_host = max(odd_host, float(odd_v))
+        idx_f += n_odd
+    if check_devs is not None:
+        check_a, check_m0 = fetched[idx_f], fetched[idx_f + 1]
+    receipt = tail.receipt
+    receipt["odd_part"] = odd_host
+    if not sound_ok:
+        raise ValueError(
+            "GATE w_band_tail_moments: got: moments of the omitted bands that no positive measure "
+            "has; want: positive ones; why: closure minus stored bands is lost in the error of the "
+            "subtraction; fix: raise number_bands or the centroid count, or set w_band_tail = "
+            "false.")
     receipt["weakest"] = min(receipt.get("weakest", np.inf), float(weakest.min()))
     left_out = [iq for iq, w in zip(rows, weakest) if w > 1.0 - _NO_TAIL]
     if left_out:
@@ -812,7 +952,7 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
         left_out_all.extend(int(iq) for iq in left_out)
     if line:
         # out["check"] evaluates out["trials"][1] at shift COMMON_POLES[0] (band_tail_algebra.static_stage).
-        lo, hi = _check_trial(*out["check"], first + float(COMMON_POLES[0]), mesh)
+        lo, hi = _eval_trial_bounds(check_a, check_m0, first + float(COMMON_POLES[0]))
         old = receipt.get("trial_range", (lo, hi))
         receipt["trial_range"] = (min(lo, old[0]), max(hi, old[1]))
         safe_delete(*out["check"])
@@ -1134,9 +1274,16 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
             if not st.is_resident:
                 st.flush(agree=True)
         if line:
+            from lxkit import memory as _lx_mem
             from .band_tail_electrons import internal_electron_sigma
-            tail.electrons = internal_electron_sigma(tail, acc, low, wfns, meta, mesh_xy, sym=sym,
-                                                     lap=lap)
+            el_room = (
+                int(_remaining_hbm(mesh_xy, wfns, tail.crystal, tail.residues, low))
+                if bool(_lx_mem.run()) else None
+            )
+            tail.electrons = internal_electron_sigma(
+                tail, acc, low, wfns, meta, mesh_xy, sym=sym, lap=lap,
+                room_bytes=el_room,
+            )
             acc = None
             low = []
     except BaseException:
@@ -1209,6 +1356,7 @@ def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, op
     lap = Laps(tail.receipt["seconds"])
     diagrams = config.screening.diagrams
     basis = meta.mu_basis
+    from lxkit import memory as _lx_mem
     avail_sigma = _remaining_hbm(mesh_xy, wfns, body)
     source = SharedPoleSource(
         tail.poles_ry, _pole_matrices(tail.residues, mesh_xy, available_device_bytes=avail_sigma),
@@ -1217,10 +1365,15 @@ def add_band_tail_sigma(body, tail: BandTail, wfns, meta, mesh_xy, *, config, op
                         screening_diagrams=str(getattr(diagrams, "value", diagrams))),
         q_wedge=None if tail.wedge.is_whole_zone() else tail.wedge,
         already_packed=True, active_mask=basis.active_mask)
+    sigma_opts = dict(options, fixed_quadrature_session=None, consume_source=True)
+    if (sigma_opts.get("stage_plan") is None and sigma_opts.get("room_bytes") is None
+            and bool(_lx_mem.run())):
+        src_b = None if getattr(source, "host_staged", True) else getattr(source, "B", None)
+        sigma_opts["room_bytes"] = int(_remaining_hbm(mesh_xy, wfns, body, src_b))
     with timing.section("band_tail.sigma", announce=True, label="band tail: Sigma_c"):
         extra = compute_sigma_c_mpa_omega_grid(
             wfns, source, meta, mesh_xy, sigma_w_model="mpa", odd_reference=False,
-            **dict(options, fixed_quadrature_session=None, consume_source=True))
+            **sigma_opts)
         total = body.sigma_c_kij + extra.sigma_c_kij
         if tail.electrons is not None:
             total = total.with_head(tail.electrons.relative_to(efermi_ry))

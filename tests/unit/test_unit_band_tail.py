@@ -666,3 +666,421 @@ def test_occ_diag_full_handles_wider_gij_and_refuses_oversized():
     too_wide = jnp.ones((nk, nb_full + 1), dtype=jnp.float64)
     with pytest.raises(ValueError, match="exceeds nb_full"):
         _occ_diag_full(too_wide, nb_sigma, nb_full)
+
+
+def _make_small_sigma_fixture(mesh, seed=17):
+    """Lightweight 4-device CPU Wavefunctions + meta + QirrOperator fixture."""
+    from types import SimpleNamespace
+    from common.centroid_basis import PackedCentroidBasis
+    from common.collectives import device_put_process_local
+    from gw.centroid_k_unfold import build_centroid_k_unfold_plan
+    from gw.wavefunction_bundle import BandSlices, ParentGreenCarrier, Wavefunctions
+    from symmetry_maps import SymMaps
+
+    rng = np.random.default_rng(seed)
+    kgrid = (1, 1, 2)
+    nk = 2
+    nb = 4
+    n_occ = 2
+    n_mu = 8
+    fft_grid = (2, 2, 2)
+    rep = NamedSharding(mesh, P())
+    cidx = np.stack(np.unravel_index(np.arange(n_mu), fft_grid), 1).astype(np.int32)
+    kfull = np.stack(np.unravel_index(np.arange(nk), kgrid), 1) / np.asarray(kgrid, dtype=np.float64)
+    wfn_stub = SimpleNamespace(
+        kgrid=kgrid, fft_grid=fft_grid, nk=nk, kpoints=kfull,
+        sym_matrices=np.eye(3, dtype=np.int32)[None, :, :],
+        sym_translations=np.zeros((1, 3), dtype=np.float64),
+        trs_holds=True, nbands=nb, nspinor=1, celvol=125.0,
+        bvec=np.eye(3, dtype=np.float64),
+    )
+    sym = SymMaps(wfn_stub)
+    basis = PackedCentroidBasis.build(cidx, sym, fft_grid, mesh)
+    plan_u = build_centroid_k_unfold_plan(
+        sym, cidx, fft_grid, mesh, nspinor=1,
+        parent_k_frac=kfull, layout=basis.layout,
+    )
+    enk = np.array([[-0.8, -0.3, 0.4, 0.9], [-0.7, -0.25, 0.45, 0.95]], dtype=np.float64)
+    occ_np = np.array([[1.0, 1.0, 0.0, 0.0]] * nk, dtype=np.float64)
+    psi_k = (rng.standard_normal((nk, nb, n_mu)) + 1j * rng.standard_normal((nk, nb, n_mu))) * 0.25
+    psi_pk = psi_k[:, :, None, :]
+    nmu_dev = device_put_process_local(psi_pk, NamedSharding(mesh, P(None, None, None, ("x", "y"))))
+    mun_dev = device_put_process_local(
+        psi_pk.transpose(0, 2, 3, 1).copy(), NamedSharding(mesh, P(None, None, "x", "y"))
+    )
+    enk_dev = device_put_process_local(enk, rep)
+    occ_dev = device_put_process_local(occ_np, rep)
+    parent = ParentGreenCarrier(nmu_dev, mun_dev, enk_dev, occ_dev, plan_u)
+    slices = BandSlices.from_band_edges(0, 0, n_occ, nb, nb, b4_logical=nb)
+    wfns = Wavefunctions(enk_dev, occ_dev, slices, green_parent=parent)
+    meta = SimpleNamespace(
+        kgrid=kgrid, nkx=kgrid[0], nky=kgrid[1], nkz=kgrid[2], nk_tot=nk,
+        nb_sigma=nb, b_id_4_sigma_user=nb, nelec=n_occ,
+        nspin=1, nspinor=1, nspinor_wfnfile=1,
+        mu_basis=basis, mu_active_mask=np.ones(n_mu, dtype=bool),
+        n_rmu=n_mu, cell_volume=125.0, bvec=np.eye(3, dtype=np.float64),
+        fft_grid=fft_grid,
+    )
+    return rng, wfns, meta, sym, nk, nb, n_mu
+
+
+def test_r2_lane4_shared_pole_sigma_batched_table_no_gc_no_room_and_face_reuse(
+        cpu_mesh_2x2, monkeypatch):
+    """SharedPoleSource Sigma_c uses ONE batched WindowTable (zero integrate_window calls),
+    reuses _pre_subtile_faces (zero duplicate pad_to_axis), skips gc.collect() on 1-batch
+    sweeps, and skips memory.room() when room_bytes is passed (exact parity < 1e-12)."""
+    from common.collectives import device_put_process_local, gather_to_host
+    from common.units import RYD_TO_EV
+    from ffi import fft as F
+    from gw.mpa import sigma as sigma_mod
+    from gw.mpa.sigma_pole_source import SharedPoleSource
+    from gw.ppm_accumulators import DeviceOmegaAccumulator
+    from gw.ppm_sigma import on_shell_request
+    from lxkit import memory as lx_mem
+
+    rng, wfns, meta, sym, nk, nb, n_mu = _make_small_sigma_fixture(cpu_mesh_2x2, seed=41)
+    sh_4d = NamedSharding(cpu_mesh_2x2, P(None, None, "x", "y"))
+    w3 = np.asarray(COMMON_POLES, dtype=np.float64) * 3.0
+    raw = rng.standard_normal((3, nk, n_mu, n_mu)) + 1j * rng.standard_normal((3, nk, n_mu, n_mu))
+    b3 = 0.05 * (raw + np.conj(np.swapaxes(raw, -1, -2)))
+    omega_grid = np.array([-0.4, 0.05, 0.5], dtype=np.float64)
+    efermi_ry = 0.05
+    eta_ry = 0.05
+    e_rel_ev = (np.asarray(wfns.enk, dtype=np.float64) - efermi_ry) * RYD_TO_EV
+    req = on_shell_request(
+        e_eval_rel_ev=e_rel_ev,
+        e_dft_rel_ev=e_rel_ev,
+        omega_range_ev=np.array([-20.0, 20.0]),
+        out_of_grid="clamp",
+        irr_idx=np.asarray(sym.irr_idx_k),
+        n_parent=int(wfns.green_parent.plan.n_parent),
+    )
+
+    with F.xla_reference():
+        # Reference with room_bytes=None (both on-shell and grid).
+        src_ref_os = SharedPoleSource(
+            w3, device_put_process_local(b3, sh_4d), n_mu_logical=n_mu, mesh_xy=cpu_mesh_2x2,
+            provenance={"screening_diagrams": "w_rpa"}, already_packed=True,
+        )
+        res_ref_os = sigma_mod.compute_sigma_c_mpa_omega_grid(
+            wfns, src_ref_os, meta, cpu_mesh_2x2,
+            request=req, efermi_ry=efermi_ry, regularization_width_ry=eta_ry,
+            quadrature_eps=1.0e-7, edge_factor=1.0, omega_grid_step_ry=0.05,
+            pole_batch_size=4, odd_reference=False, print_fn=lambda *a, **k: None,
+        )
+        ref_os_np = np.asarray(gather_to_host(res_ref_os.sigma_c_kij.pair))
+        src_ref_os.release()
+
+        src_ref_g = SharedPoleSource(
+            w3, device_put_process_local(b3, sh_4d), n_mu_logical=n_mu, mesh_xy=cpu_mesh_2x2,
+            provenance={"screening_diagrams": "w_rpa"}, already_packed=True,
+        )
+        res_ref_g = sigma_mod.compute_sigma_c_mpa_omega_grid(
+            wfns, src_ref_g, meta, cpu_mesh_2x2,
+            omega_grid_ry=omega_grid, efermi_ry=efermi_ry, regularization_width_ry=eta_ry,
+            quadrature_eps=1.0e-7, edge_factor=1.0, omega_grid_step_ry=0.05,
+            pole_batch_size=4, odd_reference=False, print_fn=lambda *a, **k: None,
+        )
+        ref_g_np = np.asarray(gather_to_host(res_ref_g.sigma_c_kij))
+        src_ref_g.release()
+
+        # Instrumented pass with deterministic room_bytes: assert zero gc.collect, zero room(),
+        # zero integrate_window(), and zero redundant pad_to_axis() in _integrate_sigma_batches.
+        orig_pad = sigma_mod.pad_to_axis
+        orig_pre = sigma_mod._padded_sigma_faces
+        pad_calls = []
+        pre_calls = []
+
+        def _count_pad(*args, **kwargs):
+            pad_calls.append(1)
+            return orig_pad(*args, **kwargs)
+
+        def _count_pre(*args, **kwargs):
+            pre_calls.append(1)
+            return orig_pre(*args, **kwargs)
+
+        def _forbid(name):
+            def _fn(*_a, **_kw):
+                raise AssertionError(f"{name} must not be called on SharedPoleSource fast path")
+            return _fn
+
+        src_os = SharedPoleSource(
+            w3, device_put_process_local(b3, sh_4d), n_mu_logical=n_mu, mesh_xy=cpu_mesh_2x2,
+            provenance={"screening_diagrams": "w_rpa"}, already_packed=True,
+        )
+        src_g = SharedPoleSource(
+            w3, device_put_process_local(b3, sh_4d), n_mu_logical=n_mu, mesh_xy=cpu_mesh_2x2,
+            provenance={"screening_diagrams": "w_rpa"}, already_packed=True,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(sigma_mod.gc, "collect", _forbid("gc.collect"))
+            mp.setattr(lx_mem, "room", _forbid("memory.room"))
+            mp.setattr(DeviceOmegaAccumulator, "integrate_window", _forbid("integrate_window"))
+            mp.setattr(sigma_mod, "pad_to_axis", _count_pad)
+            mp.setattr(sigma_mod, "_padded_sigma_faces", _count_pre)
+
+            pad_calls.clear()
+            pre_calls.clear()
+            res_os = sigma_mod.compute_sigma_c_mpa_omega_grid(
+                wfns, src_os, meta, cpu_mesh_2x2,
+                request=req, efermi_ry=efermi_ry, regularization_width_ry=eta_ry,
+                quadrature_eps=1.0e-7, edge_factor=1.0, omega_grid_step_ry=0.05,
+                pole_batch_size=4, odd_reference=False, consume_source=True,
+                room_bytes=2 << 30, print_fn=lambda *a, **k: None,
+            )
+            got_os_np = np.asarray(gather_to_host(res_os.sigma_c_kij.pair))
+            assert len(pre_calls) == 1 and len(pad_calls) == 0
+            np.testing.assert_allclose(got_os_np, ref_os_np, rtol=1e-12, atol=1e-12)
+
+            pad_calls.clear()
+            pre_calls.clear()
+            res_g = sigma_mod.compute_sigma_c_mpa_omega_grid(
+                wfns, src_g, meta, cpu_mesh_2x2,
+                omega_grid_ry=omega_grid, efermi_ry=efermi_ry, regularization_width_ry=eta_ry,
+                quadrature_eps=1.0e-7, edge_factor=1.0, omega_grid_step_ry=0.05,
+                pole_batch_size=4, odd_reference=False, consume_source=True,
+                room_bytes=2 << 30, print_fn=lambda *a, **k: None,
+            )
+            got_g_np = np.asarray(gather_to_host(res_g.sigma_c_kij))
+            assert len(pre_calls) == 1 and len(pad_calls) == 0
+            np.testing.assert_allclose(got_g_np, ref_g_np, rtol=1e-12, atol=1e-12)
+
+
+def test_r2_lane4_cohsex_stored_tail_room_bytes_skips_memory_room(cpu_mesh_2x2, monkeypatch):
+    """compute_sigma_x_stored_tail(..., room_bytes=...) skips memory.room() and matches reference."""
+    from common.collectives import device_put_process_local
+    from common.q_store import allocate_q_store
+    from ffi import fft as F
+    from gw import cohsex_sigma
+    from lxkit import memory as lx_mem
+    from symmetry_maps import QirrOperator
+
+    rng, wfns, meta, _sym, nk, nb, n_mu = _make_small_sigma_fixture(cpu_mesh_2x2, seed=43)
+    face_sh = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    wedge = QirrOperator.whole_zone(jax.ShapeDtypeStruct((nk, n_mu, n_mu), jnp.complex128))
+    raw_mats = []
+    for _ in range(4):
+        r = rng.standard_normal((nk, n_mu, n_mu)) + 1j * rng.standard_normal((nk, n_mu, n_mu))
+        raw_mats.append(0.1 * (r + np.conj(np.swapaxes(r, -1, -2))))
+    weights_list = [np.ones((nk, nb), dtype=np.float64) * (0.5 ** m) for m in range(4)]
+    pairs = [(p, m) for p in range(4) for m in range(p + 1)]
+
+    def _make_stores():
+        stores = []
+        for mat in raw_mats:
+            st = allocate_q_store((nk, n_mu, n_mu), np.complex128, face_sh, tier="device")
+            st.put_device(0, device_put_process_local(mat, face_sh), delete=True)
+            stores.append(st)
+        return stores
+
+    with F.xla_reference():
+        ref = cohsex_sigma.compute_sigma_x_stored_tail(
+            wfns, _make_stores(), wedge, weights_list, pairs, meta, cpu_mesh_2x2, nb_out=nb,
+        )
+
+        def _forbid_room(*_a, **_kw):
+            raise AssertionError("memory.room() must not be called when room_bytes is passed")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(lx_mem, "room", _forbid_room)
+            mp.setattr(lx_mem, "run", lambda: {"budget": 4 << 30})
+            got = cohsex_sigma.compute_sigma_x_stored_tail(
+                wfns, _make_stores(), wedge, weights_list, pairs, meta, cpu_mesh_2x2, nb_out=nb,
+                room_bytes=2 << 30,
+            )
+        assert len(got) == len(ref) == 10
+        for g_arr, r_arr in zip(got, ref):
+            np.testing.assert_allclose(g_arr, r_arr, rtol=1e-12, atol=1e-12)
+
+
+def test_r2_lane4_band_tail_fused_checks_and_deferred_odd(cpu_mesh_2x2):
+    """Fused device checks (_all_finite_dev, _weakest_diag_program, _trial_stats_program) match
+    algebra references to <1e-14, and Potentials.make(..., sync_odd=False) defers odd sync."""
+    from common.collectives import device_put_process_local
+    from gw import band_tail as bt
+
+    rng = np.random.default_rng(51)
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    a_np = rng.standard_normal((2, 6, 6)) + 1j * rng.standard_normal((2, 6, 6))
+    b_np = np.abs(rng.standard_normal((2, 6, 6))) + 0.5
+    b_np = 0.5 * (b_np + np.swapaxes(b_np, -1, -2))
+    a_dev = device_put_process_local(a_np, face)
+    b_dev = device_put_process_local(b_np, face)
+
+    assert int(jax.device_get(bt._all_finite_dev([a_dev, b_dev], cpu_mesh_2x2))) == 1
+    bt._refuse_unsound(cpu_mesh_2x2, a_dev, b_dev)
+
+    bad_np = a_np.copy()
+    bad_np[1, 3, 2] = np.nan
+    bad_dev = device_put_process_local(bad_np, face)
+    assert int(jax.device_get(bt._all_finite_dev([a_dev, bad_dev], cpu_mesh_2x2))) == 0
+    with pytest.raises(ValueError, match="GATE w_band_tail_moments"):
+        bt._refuse_unsound(cpu_mesh_2x2, a_dev, bad_dev)
+
+    c_np = np.eye(6, dtype=np.float64)[None] - 0.1 * (b_np / (np.linalg.norm(b_np, axis=(-2, -1), keepdims=True) + 1.0))
+    c_dev = device_put_process_local(c_np, face)
+    got_weak = np.asarray(jax.device_get(bt._weakest_scale_program(cpu_mesh_2x2)(c_dev)))
+    d_np = np.eye(6, dtype=np.float64)[None] - c_np
+    tr_d = np.trace(d_np, axis1=-2, axis2=-1)
+    tr2_d = np.sum(d_np * d_np, axis=(-2, -1))
+    frob_d = np.sqrt(np.maximum(tr2_d, 0.0))
+    ref_weak = 1.0 - np.where(tr_d > frob_d, tr2_d / np.where(tr_d > frob_d, tr_d, 1.0), frob_d)
+    np.testing.assert_allclose(got_weak, ref_weak, rtol=1e-14, atol=1e-14)
+
+    got_col, got_m0 = jax.device_get(bt._trial_stats_program(cpu_mesh_2x2)(a_dev, b_dev))
+    np.testing.assert_allclose(np.asarray(got_col), algebra.column_sums(a_dev, cpu_mesh_2x2), rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(got_m0), algebra.diagonal(b_dev, cpu_mesh_2x2), rtol=1e-14, atol=1e-14)
+    with pytest.raises(ValueError, match="GATE sigma_band_tail_trial"):
+        bt._eval_trial_bounds(np.array([[2.0, 2.0]]), np.array([[1.0, 1.0]]), lowest=1.0)
+
+    # Potentials.make(..., sync_odd=False) returns a device scalar equal to sync_odd=True.
+    from common.fft_helpers import SphereBoxPlan
+    grid = (4, 4, 4)
+    g_raw = np.array([(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)], dtype=np.int32)
+    plan = SphereBoxPlan.from_gvecs(g_raw[:, 0], g_raw[:, 1], g_raw[:, 2], grid)
+    n_mu = 4
+    n_g = len(g_raw)
+    z_np = rng.standard_normal((1, n_mu, n_g)) + 1j * rng.standard_normal((1, n_mu, n_g))
+    z_sh = NamedSharding(cpu_mesh_2x2, P(None, ("x", "y"), None))
+    h_inv_np = np.eye(n_mu, dtype=np.float64)[None]
+    h_inv_dev = device_put_process_local(h_inv_np, face)
+    pot = bt.Potentials.__new__(bt.Potentials)
+    pot.mesh = cpu_mesh_2x2
+    pot._read = lambda _iq: device_put_process_local(z_np, z_sh)
+    pot.q = np.zeros((1, 3), dtype=np.float64)
+    pot.g = g_raw.T[None].copy()
+    pot.live = np.ones((1, n_g), dtype=bool)
+    pot.v = np.ones((1, n_g), dtype=np.float64)
+    pot._cart = np.eye(3, dtype=np.float64)
+    pot.plan = plan
+    pot._position = None
+    pot._skip_zero_phase = True
+    f_sync, _, p_sync, odd_sync = pot.make(0, h_inv_dev, real=True, sync_odd=True)
+    f_def, _, p_def, odd_def = pot.make(0, h_inv_dev, real=True, sync_odd=False)
+    assert isinstance(odd_sync, float)
+    assert isinstance(odd_def, jax.Array)
+    assert p_sync == p_def
+    np.testing.assert_allclose(float(jax.device_get(odd_def)), odd_sync, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(f_def), np.asarray(f_sync), rtol=1e-14, atol=1e-14)
+
+
+@pytest.mark.parametrize("mesh_name", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
+@pytest.mark.parametrize("with_atoms", [False, True])
+def test_r2_lane4_electrons_closure_fused_finish_and_seams(
+        request, mesh_name, with_atoms, monkeypatch):
+    """_closure_part uses fused finish_and_fold_pull_program (never finish_pull_program/fold_constant),
+    skips psum_replicate on single-process / 1x1 mesh, and wires the mesh_xy atom_state_values seam."""
+    from types import SimpleNamespace
+    from common import collectives
+    from common.fft_helpers import SphereBoxPlan
+    from gw import band_tail_electrons as bte
+    from gw.band_tail_crystal import everywhere, here
+
+    mesh = request.getfixturevalue(mesh_name)
+    rng = np.random.default_rng(61 + int(with_atoms))
+    grid = (4, 4, 4)
+    n_r = int(np.prod(grid))
+    g_raw = np.array([(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)], dtype=np.int32)
+    plan = SphereBoxPlan.from_gvecs(g_raw[:, 0], g_raw[:, 1], g_raw[:, 2], grid)
+    cart = np.eye(3, dtype=np.float64)
+    g_cart = jnp.asarray(btm.box_momenta(grid, cart))
+    long_waves = 1.5
+    n_mu = 4
+    n_at, n_s, rank = 2, 4, 2
+    atoms_loc = None
+    if with_atoms:
+        idx = np.arange(n_at * n_s, dtype=np.int32).reshape(n_at, n_s) % n_r
+        pos = rng.standard_normal((n_at, n_s, 3))
+        bas = rng.standard_normal((n_at, n_s, rank))
+        cov = np.full((n_r, 2), n_at * n_s, dtype=np.int32)
+        for a in range(n_at):
+            for p_i in range(n_s):
+                cov[idx[a, p_i], 0] = a * n_s + p_i
+        atoms_loc = btf.Atoms(jnp.asarray(idx), jnp.asarray(pos), jnp.asarray(bas), jnp.asarray(cov))
+    atoms_rep = None if not with_atoms else jax.tree.map(lambda a: everywhere(a, mesh), atoms_loc)
+    waves_np, paired = btf.make_waves(
+        np.zeros(3), g_raw, np.ones(len(g_raw), bool), cart=cart, plan=plan,
+        position=(None if not with_atoms else np.asarray(atoms_loc.position)),
+    )
+    waves_rep = jax.tree.map(lambda a: None if a is None else everywhere(a, mesh), waves_np)
+    f_raw = rng.standard_normal((n_mu, len(g_raw))) + 1j * rng.standard_normal((n_mu, len(g_raw)))
+    f_raw = 0.5 * (f_raw + np.conj(f_raw[:, waves_np.partner]))
+    f_dev = jax.device_put(
+        btf.real_rows(f_raw)[None], NamedSharding(mesh, P(None, ("x", "y"), None)),
+    )
+    s_raw = rng.standard_normal((4, n_mu, n_mu))
+    s_raw = 0.5 * (s_raw + np.swapaxes(s_raw, -1, -2))
+    s_dev = jax.device_put(s_raw, NamedSharding(mesh, P(None, "x", "y")))
+    atoms_shape = None if not with_atoms else (n_at, rank)
+
+    def _build_acc():
+        acc = btf.empty_pull_program(mesh, n_r, atoms_shape)()
+        return btf.pull_program(mesh, plan, 2, paired, with_atoms)(
+            acc, f_dev, s_dev, waves_rep, atoms_rep)
+
+    # Unfused reference
+    acc_ref = _build_acc()
+    tab_r, con_r, ker_r = jax.tree.map(here, btf.finish_pull_program(mesh)(acc_ref))
+    tab_r, ker_r = btf.fold_constant(tab_r, con_r, ker_r, atoms_loc, g_cart, grid=grid, long_waves=long_waves)
+    tab_r_np = np.asarray(tab_r)
+    ker_r_np = None if ker_r is None else np.asarray(ker_r)
+
+    captured = {}
+
+    class _FakeBlocks:
+        def values(self, table, _ham):
+            captured["table"] = np.asarray(table)
+            return np.full((2, 1, 2), float(np.sum(captured["table"])))
+
+        def from_slots(self, arr):
+            return np.asarray(arr).reshape(2, 1, 2)
+
+    levels = SimpleNamespace(energy=np.array([[0.1, 0.5]]))
+    crystal = SimpleNamespace(
+        grid=grid, long_waves=long_waves, atoms=atoms_rep,
+        hamiltonian=SimpleNamespace(g_cart=g_cart),
+        blocks=_FakeBlocks(), levels=levels, atom_states=SimpleNamespace(tag="states"),
+    )
+    tail = SimpleNamespace(crystal=crystal, n_external=2)
+    irr_idx = np.array([0], dtype=np.int32)
+
+    def _forbid(name):
+        def _fn(*_a, **_kw):
+            raise AssertionError(f"{name} must not be called")
+        return _fn
+
+    def _atom_no_mesh(k, _st):
+        k_np = np.asarray(k)
+        captured["kernel"] = k_np
+        return np.full((2, 2), float(np.sum(k_np)))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(btf, "finish_pull_program", _forbid("finish_pull_program"))
+        mp.setattr(btf, "fold_constant", _forbid("fold_constant"))
+        mp.setattr(collectives, "psum_replicate", _forbid("psum_replicate"))
+        mp.setattr(btm, "atom_state_values", _atom_no_mesh)
+        acc_fused = _build_acc()
+        out_default = bte._closure_part(tail, acc_fused, irr_idx, mesh)
+        assert acc_fused.table.is_deleted()
+        np.testing.assert_allclose(captured["table"], tab_r_np, rtol=1e-12, atol=1e-12)
+        if with_atoms:
+            assert acc_fused.kernel.is_deleted()
+            np.testing.assert_allclose(captured["kernel"], ker_r_np, rtol=1e-12, atol=1e-12)
+            want_val = float(np.sum(tab_r_np)) + float(np.sum(ker_r_np))
+        else:
+            want_val = float(np.sum(tab_r_np))
+        np.testing.assert_allclose(out_default, want_val, rtol=1e-12, atol=1e-12)
+
+        # Verify Lane 5 mesh_xy seam: when atom_state_values accepts mesh_xy, it receives mesh directly.
+        if with_atoms:
+            seen_mesh = []
+
+            def _atom_with_mesh(k, _st, *, mesh_xy=None):
+                seen_mesh.append(mesh_xy)
+                return np.full((2, 2), float(np.sum(np.asarray(k))))
+
+            mp.setattr(btm, "atom_state_values", _atom_with_mesh)
+            acc_seam = _build_acc()
+            out_seam = bte._closure_part(tail, acc_seam, irr_idx, mesh)
+            assert seen_mesh == [mesh]
+            np.testing.assert_allclose(out_seam, want_val, rtol=1e-12, atol=1e-12)

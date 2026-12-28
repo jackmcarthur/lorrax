@@ -27,16 +27,18 @@ the ISDF Sigma.  Theory and tests: docs/theory/band-tail.md.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import inspect
 from math import comb
 
 import jax
 import numpy as np
 
 from common import timing
+from common.host_spill import safe_delete
 from common.units import RYD_TO_EV
 
 from . import band_tail_fields as btf, band_tail_moments as btm
-from .band_tail_crystal import TRIAL_WINDOW_EV, here
+from .band_tail_crystal import TRIAL_WINDOW_EV, everywhere, here
 
 
 @dataclass(frozen=True)
@@ -71,24 +73,86 @@ def symmetrized(x, energy, irr_idx) -> np.ndarray:
     return np.stack([star_symmetrize_weights(part, irr_idx) for part in x])
 
 
+def _finish_and_fold_pull(acc, crystal, mesh_xy):
+    """Reduce per-rank pull accumulators and fold the constant-field correction.
+
+    Uses the fused single-JIT :func:`gw.band_tail_fields.finish_and_fold_pull_program`
+    when available (zero intermediate ``ordered_psum``/``pulled_tables``/``constant`` HBM
+    round-trip), falling back cleanly to ``finish_pull_program`` + ``fold_constant``.
+    """
+    from common.collectives import device_put_process_local_cached
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    ham = crystal.hamiltonian
+    has_atoms = crystal.atoms is not None
+    fused = getattr(btf, "finish_and_fold_pull_program", None)
+    if fused is not None:
+        rep = NamedSharding(mesh_xy, P())
+        g_cart_rep = everywhere(ham.g_cart, mesh_xy)
+        atoms_rep = (
+            None if not has_atoms else jax.tree.map(
+                lambda a: (
+                    a if (isinstance(a, jax.Array)
+                          and getattr(getattr(a, "sharding", None), "mesh", None) == mesh_xy
+                          and getattr(getattr(a, "sharding", None), "spec", None) == P())
+                    else everywhere(a, mesh_xy)
+                ),
+                crystal.atoms,
+            )
+        )
+        lw_rep = device_put_process_local_cached(np.float64(crystal.long_waves), rep)
+        try:
+            return fused(mesh_xy, crystal.grid, has_atoms)(acc, atoms_rep, g_cart_rep, lw_rep)
+        finally:
+            if len(mesh_xy.local_devices) > 1:
+                if g_cart_rep is not ham.g_cart:
+                    safe_delete(g_cart_rep)
+                if atoms_rep is not None:
+                    for orig, placed in zip(
+                        jax.tree.leaves(crystal.atoms), jax.tree.leaves(atoms_rep)
+                    ):
+                        if placed is not orig:
+                            safe_delete(placed)
+    atoms = None if not has_atoms else btf.Atoms(*map(here, crystal.atoms))
+    table, constant, kernel = jax.tree.map(here, btf.finish_pull_program(mesh_xy)(acc))
+    table, kernel = btf.fold_constant(
+        table, constant, kernel, atoms, ham.g_cart,
+        grid=crystal.grid, long_waves=crystal.long_waves,
+    )
+    safe_delete(constant)
+    return table, kernel
+
+
 def _closure_part(tail, acc, irr_idx, mesh_xy):
     """``(1/N_k) sum_q sum_l Tr[S_l <F psi_n|(H-E)^l|F psi_n>]`` and its derivative in X."""
-    from common.collectives import psum_replicate
+    from common.collectives import process_count, psum_replicate
     crystal = tail.crystal
     blocks, ham = crystal.blocks, crystal.hamiltonian
-    table, constant, kernel = jax.tree.map(here, btf.finish_pull_program(mesh_xy)(acc))
-    atoms = None if crystal.atoms is None else btf.Atoms(*map(here, crystal.atoms))
-    table, kernel = btf.fold_constant(table, constant, kernel, atoms, ham.g_cart,
-                                      grid=crystal.grid, long_waves=crystal.long_waves)
-    x = blocks.values(table, ham)
-    if atoms is not None:
-        part = btm.atom_state_values(kernel, crystal.atom_states)
-        x = x + blocks.from_slots(np.asarray(psum_replicate(np.ascontiguousarray(part), mesh_xy)))
+    table_rep, kernel_rep = _finish_and_fold_pull(acc, crystal, mesh_xy)
+    try:
+        try:
+            x = blocks.values(here(table_rep), ham)
+        finally:
+            safe_delete(table_rep)
+        if crystal.atoms is not None and kernel_rep is not None:
+            kernel = here(kernel_rep)
+            atom_params = inspect.signature(btm.atom_state_values).parameters
+            if "mesh_xy" in atom_params:
+                part = btm.atom_state_values(kernel, crystal.atom_states, mesh_xy=mesh_xy)
+                x = x + blocks.from_slots(np.asarray(part))
+            else:
+                part = btm.atom_state_values(kernel, crystal.atom_states)
+                if int(mesh_xy.size) == 1 or int(process_count()) <= 1:
+                    reduced = np.asarray(part)
+                else:
+                    reduced = np.asarray(psum_replicate(np.ascontiguousarray(part), mesh_xy))
+                x = x + blocks.from_slots(reduced)
+    finally:
+        safe_delete(kernel_rep)
     n = tail.n_external
     return symmetrized(x[..., :n], crystal.levels.energy[:, :n], irr_idx) / x.shape[1]
 
 
-def _stored_part(tail, low, wfns, meta, mesh_xy):
+def _stored_part(tail, low, wfns, meta, mesh_xy, *, room_bytes: int | None = None):
     """The same traces over the stored bands, through the kernel of the bare exchange."""
     from . import cohsex_sigma
     from .qsgw_utils import static_sigma_diag_to_host
@@ -104,6 +168,7 @@ def _stored_part(tail, low, wfns, meta, mesh_xy):
         pairs = [(p, m) for p in range(len(low)) for m in range(p + 1)]
         diags = cohsex_sigma.compute_sigma_x_stored_tail(
             wfns, low, tail.wedge, weights_list, pairs, meta, mesh_xy, nb_out=n,
+            room_bytes=room_bytes,
         )
         for (power, m), d_raw in zip(pairs, diags):
             d = -np.real(d_raw)[:, :n]
@@ -135,7 +200,8 @@ def _stored_part(tail, low, wfns, meta, mesh_xy):
     return np.stack([value, slope])
 
 
-def internal_electron_sigma(tail, acc, low, wfns, meta, mesh_xy, *, sym, lap) -> ElectronTail:
+def internal_electron_sigma(tail, acc, low, wfns, meta, mesh_xy, *, sym, lap,
+                            room_bytes: int | None = None) -> ElectronTail:
     """``Sigma_c`` of every external state from the bands that are not stored.
 
     ``acc`` are the accumulated tables of the first term (:meth:`gw.band_tail.Potentials.pull`),
@@ -148,7 +214,11 @@ def internal_electron_sigma(tail, acc, low, wfns, meta, mesh_xy, *, sym, lap) ->
         lap("electron values")
     with timing.section("band_tail.electron_stored", announce=True,
                         label="band tail: internal electrons, stored bands"):
-        subtracted = _stored_part(tail, low, wfns, meta, mesh_xy)
+        subtracted = (
+            _stored_part(tail, low, wfns, meta, mesh_xy)
+            if room_bytes is None
+            else _stored_part(tail, low, wfns, meta, mesh_xy, room_bytes=room_bytes)
+        )
         lap("electron stored bands")
     levels = tail.crystal.levels
     energy = levels.energy[:, : tail.n_external]

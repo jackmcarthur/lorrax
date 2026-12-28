@@ -75,7 +75,6 @@ from .sigma_synthesis_tau import (
     _on_shell_reduce,
     _pack_pole_fields,
     _padded_sigma_faces,
-    _prepare_batch_window_meta,
     _prepare_synth_window_meta,
     _sigma_face_panel_count,
     _sigma_window_spec,
@@ -178,6 +177,50 @@ def _delete_arrays(arrays, *, skip=()):
             arr.delete()
 
 
+def _mpa_batch_window_table(accumulator, plan, batch, capacity):
+    """Build ONE batched :class:`WindowTable` for all active windows of a non-synthesis pole batch.
+
+    Eliminates per-window 1-row ``WindowTable`` builds, per-window ``jax.device_get`` calls,
+    and per-window host-to-device uploads of ``(pole_indices, bounds, phase_real, active,
+    e_ref_a, e_ref_b)`` across all windows and slabs of the batch.
+    """
+    active = []
+    for row in plan:
+        selected = _batch_rows(row, batch)
+        if selected is not None:
+            active.append((row, selected))
+    if not active:
+        return None, ()
+    windows = []
+    for row, _ in active:
+        win = row.window
+        t_raw, a_raw = win.nodes.t, win.nodes.alpha
+        t_np = np.asarray(
+            jax.device_get(t_raw) if isinstance(t_raw, jax.Array) else t_raw,
+            np.complex128,
+        )
+        a_np = np.asarray(
+            jax.device_get(a_raw) if isinstance(a_raw, jax.Array) else a_raw,
+            np.complex128,
+        )
+        windows.append(dict(
+            t=t_np, alpha=a_np,
+            omega_indices=row.omega_idx, omega_values=row.omega_abs,
+            omega_sign=win.omega_sign, prefactor=win.prefactor,
+            e_ref_sum=win.E_ref_A + win.E_ref_B,
+        ))
+    extras = dict(
+        pole_indices=[sel[0] for _, sel in active],
+        bounds=[sel[1] for _, sel in active],
+        phase_real=[sel[2] for _, sel in active],
+        active=[sel[3] for _, sel in active],
+        e_ref_a=[np.float64(row.window.E_ref_A) for row, _ in active],
+        e_ref_b=[np.float64(row.window.E_ref_B) for row, _ in active],
+    )
+    table = accumulator.window_table(windows, capacity=capacity, extras=extras)
+    return table, tuple(row for row, _ in active)
+
+
 def _integrate_sigma_batches(
     wfns,
     batches,
@@ -209,6 +252,7 @@ def _integrate_sigma_batches(
     _force_subtile_2d: tuple[int, int] | None = None,
     stage_plan=None,
     room_bytes: int | None = None,
+    _pre_subtile_faces=None,
 ):
     """One spatial executor for streamed fit slabs: one executable per window.
 
@@ -434,12 +478,19 @@ def _integrate_sigma_batches(
         if scalar_subtile:
             if is_subtile_2d_axis and _will_share_proj:
                 from gw.sigma_dispatch import _shares_buffer
-                for _rp in (_raw_proj_xr, _raw_proj_yn):
+                _drop_proj = [_raw_proj_xr, _raw_proj_yn]
+                if _pre_subtile_faces is not None:
+                    _drop_proj.extend(_pre_subtile_faces[2:])
+                for _rp in _drop_proj:
                     if (isinstance(_rp, jax.Array) and not _rp.is_deleted()
                             and not _shares_buffer(_rp, psi_coh_xn, psi_coh_yr)):
                         _rp.delete()
-                _raw_proj_xr = _raw_proj_yn = None
+                _raw_proj_xr = _raw_proj_yn = _pre_subtile_faces = None
                 subtile_faces = None
+            elif _pre_subtile_faces is not None:
+                psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn = _pre_subtile_faces
+                _raw_proj_xr = _raw_proj_yn = _pre_subtile_faces = None
+                subtile_faces = (psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn)
             else:
                 psi_proj_xr = pad_to_axis(_raw_proj_xr, sigma_axis, axis=1)
                 psi_proj_yn = pad_to_axis(_raw_proj_yn, sigma_axis, axis=3)
@@ -527,7 +578,8 @@ def _integrate_sigma_batches(
     def _run_batch_windows(lo, width, Omega_cur, B_cur, B_odd_cur,
                            slab_win_dev=None, slab_idx: int | None = None,
                            col_spec_dev=None, prepared_override=None,
-                           prepped_windows=None, factors_override=None):
+                           prepped_windows=None, factors_override=None,
+                           batch_table=None):
         nonlocal psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn, subtile_faces
         nonlocal tau_kernel, window_index, sweep_started, n_sweeps, n_tau, max_b, max_d
         if B_odd_cur is not None:
@@ -536,33 +588,29 @@ def _integrate_sigma_batches(
             if odd_residue_off:
                 B_odd_cur = jnp.zeros_like(B_odd_cur)
         batch = tuple(range(int(lo), int(lo) + int(width)))
-        if prepped_windows is not None and not synthesis:
-            iter_items = prepped_windows
-        elif prepped_windows is not None and synthesis:
-            iter_items = [
-                (r, None, None, None, None, None, None, ea_h, sel_h, None, None)
-                for (r, ea_h, sel_h) in prepped_windows
-            ]
+        local_table = local_counter = None
+        if synthesis:
+            iter_items = (
+                prepped_windows if prepped_windows is not None
+                else [(r, None, None) for r in plan]
+            )
         else:
-            iter_items = [(r, None, None, None, None, None, None, None, None, None, None) for r in plan]
-        for (row, p_idx_h, bnds_h, ph_r_h, act_h, er_a_h, er_b_h,
-             ea_h, sel_h, t_nodes_h, alpha_nodes_h) in iter_items:
-            if p_idx_h is None:
-                selected = (
-                    (row.pole_indices, row.bounds, row.phase_real,
-                     np.int32(len(row.pole_indices)))
-                    if synthesis else _batch_rows(row, batch))
-                if selected is None:
-                    continue
+            if batch_table is not None:
+                local_table = batch_table
+                iter_items = prepped_windows
+            else:
+                local_table, active_rows = _mpa_batch_window_table(
+                    accumulator, plan, batch, tau_capacity)
+                if local_table is None:
+                    return
+                iter_items = [(r, None, None) for r in active_rows]
+            local_counter = accumulator.window_counter()
+        for w_idx, (row, ea_h, sel_h) in enumerate(iter_items):
             fence('tau.window_arguments', sync_ranks=timing.stage_sync())
             with timing.section('tau.window_arguments'):
                 win = row.window
                 weight = getattr(row, "band_weight", None)
-                if p_idx_h is not None:
-                    pole_indices, bounds, phase_real = p_idx_h, bnds_h, ph_r_h
-                    active_count, e_ref_a, e_ref_b = act_h, er_a_h, er_b_h
-                    E_A_call, selector = ea_h, sel_h
-                elif synthesis:
+                if synthesis:
                     # The window's row of the Σ window table, on device behind
                     # the device window counter: no host transfer per window.
                     if window_index >= len(window_table.nodes):
@@ -576,14 +624,19 @@ def _integrate_sigma_batches(
                     active_count = operands["active"]
                     e_ref_a, e_ref_b = operands["e_ref_a"], operands["e_ref_b"]
                 else:
-                    pole_indices, bounds, phase_real, active_count = selected
-                    # One of a few window widths: placed once per distinct value.
-                    active_count = device_put_process_local_cached(active_count, small)
-                    e_ref_a = device_put_process_local_cached(np.float64(win.E_ref_A), small)
-                    e_ref_b = device_put_process_local_cached(np.float64(win.E_ref_B), small)
+                    # Batched WindowTable for the whole pole batch: zero per-window
+                    # 1-row tables, zero jax.device_get, zero per-window pole H2Ds.
+                    t_pad, coeff, n_active, operands, local_counter = accumulator.window_pick(
+                        local_table, local_counter)
+                    n_nodes = local_table.nodes[w_idx]
+                    pole_indices = operands["pole_indices"]
+                    bounds = operands["bounds"]
+                    phase_real = operands["phase_real"]
+                    active_count = operands["active"]
+                    e_ref_a, e_ref_b = operands["e_ref_a"], operands["e_ref_b"]
                 if ea_h is not None:
                     E_A_call, selector = ea_h, sel_h
-                elif p_idx_h is None:
+                else:
                     interval = win.E_min is not None or win.E_max is not None
                     # Place only the current window's parent support. The host
                     # plan shares branch support and retains no dense mask per
@@ -605,7 +658,7 @@ def _integrate_sigma_batches(
                                 k_unfold_plan.parent_rows(weight), dtype=np.float64
                             ).reshape(sel_np.shape)
                             sel_np = sel_np.astype(np.float64) * w_par
-                        selector = device_put_process_local(sel_np, small)
+                        selector = device_put_process_local_cached(sel_np, small)
                     else:
                         E_A_call, support, parent_weight = _window_parent_inputs(row, k_unfold_plan, small)
                         state_bounds = (operands["state_bounds"] if synthesis else
@@ -616,10 +669,6 @@ def _integrate_sigma_batches(
                             support, E_A_call, parent_weight, state_bounds)
                 target = accumulator if accumulators is None else accumulators[row.space]
                 if not synthesis:
-                    if p_idx_h is None:
-                        pole_indices, bounds, phase_real = (
-                            device_put_process_local(x, small)
-                            for x in (pole_indices, bounds, phase_real))
                     B_branch = _residue_for_space(row.space, B_cur, B_odd_cur, mesh_xy=mesh_xy)
                     if q_wedge is not None:
                         B_branch = dataclasses.replace(q_pair, values=B_branch)
@@ -664,13 +713,11 @@ def _integrate_sigma_batches(
                                         antihermitian=(win.project_code == 1), overlap=ov))
                                 native = kernel._native
                             else:
-                                compiled = [target.integrate_window(
-                                    kernel, arguments(kernel, prepared), win.nodes.t, win.nodes.alpha,
-                                    active_count=active_count, capacity=tau_capacity,
-                                    omega_sign=win.omega_sign, prefactor=win.prefactor,
-                                    e_ref_sum=win.E_ref_A + win.E_ref_B,
+                                compiled = [target.run_window(
+                                    kernel, arguments(kernel, prepared),
+                                    t_pad, coeff, n_active, active_count,
                                     antihermitian=(win.project_code == 1),
-                                    omega_indices=row.omega_idx, omega_values=row.omega_abs,
+                                    overlap=getattr(kernel, "overlap", False),
                                     compile_only=True)]
                                 native = int((sigma_pass_price(kernel) or {}).get("scratch", 0))
                             return kernel, compiled, native
@@ -704,26 +751,10 @@ def _integrate_sigma_batches(
                 row_kernel = tau_kernel.window_kernel(row.space) if synthesis else tau_kernel
                 tau_arguments = arguments(tau_kernel, prepared)
             window_options = dict(
-                active_count=active_count, capacity=tau_capacity,
-                omega_sign=win.omega_sign, prefactor=win.prefactor,
-                e_ref_sum=win.E_ref_A + win.E_ref_B,
                 antihermitian=(win.project_code == 1),
-                omega_indices=row.omega_idx, omega_values=row.omega_abs,
                 overlap=getattr(tau_kernel, "overlap", False))
             target = accumulator if accumulators is None else accumulators[row.space]
 
-            def compile_window(row_kernel=row_kernel, tau_arguments=tau_arguments, ov=None):
-                if synthesis:
-                    return target.run_window(
-                        row_kernel, tau_arguments, t_pad, coeff, n_active, active_count,
-                        antihermitian=window_options["antihermitian"],
-                        overlap=window_options["overlap"] if ov is None else ov,
-                        compile_only=True)
-                return target.integrate_window(
-                    row_kernel, tau_arguments,
-                    win.nodes.t if t_nodes_h is None else t_nodes_h,
-                    win.nodes.alpha if alpha_nodes_h is None else alpha_nodes_h,
-                    compile_only=True, **window_options)
             if not sweep_started:
                 fence('tau.initial_compile_and_probe', sync_ranks=timing.stage_sync())
                 with timing.section('tau.initial_compile_and_probe'):
@@ -746,31 +777,20 @@ def _integrate_sigma_batches(
                         tau_kernel.admit(compiled_all[largest], programs[largest][1])
                         del programs
                     else:
-                        compile_window(row_kernel, tau_arguments)
+                        target.run_window(
+                            row_kernel, tau_arguments, t_pad, coeff, n_active, active_count,
+                            antihermitian=window_options["antihermitian"],
+                            overlap=window_options["overlap"],
+                            compile_only=True)
                     log.debug(
                         "  MPA Sigma sweep begin: one executable per window "
                         "prewarmed")
                     sweep_started = True
-            if synthesis:
-                # One executable per window: the node loop runs on device.
-                total = target.run_window(
-                    row_kernel, tau_arguments, t_pad, coeff, n_active, active_count,
-                    antihermitian=window_options["antihermitian"],
-                    overlap=window_options["overlap"])
-            else:
-                if t_nodes_h is not None:
-                    t_nodes, alpha_nodes = t_nodes_h, alpha_nodes_h
-                else:
-                    fence('tau.window_setup', sync_ranks=timing.stage_sync())
-                    with timing.section('tau.window_setup'):
-                        t_nodes = np.asarray(
-                            jax.device_get(win.nodes.t), np.complex128)
-                        alpha_nodes = np.asarray(
-                            jax.device_get(win.nodes.alpha), np.complex128)
-                # One executable per window: the node loop runs on device.
-                total = target.integrate_window(
-                    row_kernel, tau_arguments, t_nodes, alpha_nodes, **window_options)
-                n_nodes = len(t_nodes)
+            # One executable per window: the node loop runs on device.
+            total = target.run_window(
+                row_kernel, tau_arguments, t_pad, coeff, n_active, active_count,
+                antihermitian=window_options["antihermitian"],
+                overlap=window_options["overlap"])
             _step_note = (
                 f"slab {slab_idx + 1}/{slab_plan.n_slabs}, "
                 f"node {min(total_tau, progress._current + n_nodes)}/{total_tau}"
@@ -782,7 +802,7 @@ def _integrate_sigma_batches(
             # Compile-only argument lists/defaults must not pin an old ordered
             # residue branch into the next window's allocation.
             arguments = None
-            del compile_window, tau_arguments
+            del tau_arguments
             if not synthesis:
                 del B_branch
 
@@ -812,6 +832,7 @@ def _integrate_sigma_batches(
             )
         )
         try:
+            batch_win_table = None
             if synthesis:
                 prepped_wins = _prepare_synth_window_meta(plan, k_unfold_plan, small)
                 _tan_sub = w_synthesis._subtile_synth
@@ -831,7 +852,11 @@ def _integrate_sigma_batches(
                         axis_y_layout=(_tan_layout == "axis"))
             else:
                 batch = tuple(range(int(lo), int(lo) + int(width)))
-                prepped_wins = _prepare_batch_window_meta(plan, batch, k_unfold_plan, small)
+                batch_win_table, active_rows = _mpa_batch_window_table(
+                    accumulator, plan, batch, tau_capacity)
+                if batch_win_table is None:
+                    return
+                prepped_wins = _prepare_synth_window_meta(active_rows, k_unfold_plan, small)
                 _full_factors = None
                 _col_factor_slicer = None
             if not prepped_wins:
@@ -933,7 +958,8 @@ def _integrate_sigma_batches(
                                         slab_win_dev=slab_win_dev, slab_idx=slab_idx,
                                         col_spec_dev=col_spec_dev,
                                         prepared_override=(psi_left_b, psi_right_c, proj_left_b, proj_right_c),
-                                        prepped_windows=prepped_wins)
+                                        prepped_windows=prepped_wins,
+                                        batch_table=batch_win_table)
                             finally:
                                 _delete_arrays((psi_left_b, proj_left_b))
                                 _delete_arrays(
@@ -957,8 +983,12 @@ def _integrate_sigma_batches(
         """Stream 1D K-row slabs for pole batch ``[lo_p, lo_p + w_p)`` with amortized accumulation."""
         from gw.ppm_accumulators import amortized_slab_accumulation
 
-        prepped_wins = _prepare_batch_window_meta(
-            plan, tuple(range(int(lo_p), int(lo_p) + int(w_p))), k_unfold_plan, small)
+        batch_p = tuple(range(int(lo_p), int(lo_p) + int(w_p)))
+        batch_win_table, active_rows = _mpa_batch_window_table(
+            accumulator, plan, batch_p, tau_capacity)
+        if batch_win_table is None:
+            return
+        prepped_wins = _prepare_synth_window_meta(active_rows, k_unfold_plan, small)
         if not prepped_wins:
             return
         all_accs = list(accumulators.values()) if accumulators is not None else [accumulator]
@@ -972,7 +1002,8 @@ def _integrate_sigma_batches(
                     _run_batch_windows(
                         lo_p, w_p, Omega_s, B_s, B_odd_s,
                         slab_win_dev=slab_win_dev, slab_idx=slab_idx,
-                        prepped_windows=prepped_wins)
+                        prepped_windows=prepped_wins,
+                        batch_table=batch_win_table)
                 finally:
                     _delete_arrays((Omega_s, B_s, B_odd_s), skip=passthrough)
                 del Omega_s, B_s, B_odd_s, slab_win_dev
@@ -1092,7 +1123,8 @@ def _integrate_sigma_batches(
                         if consume_poles and _can_release_range:
                             host_pole_source.release_pole_range(_lo_p, _lo_p + _w_p)
                         del Omega_full, B_full, B_odd_full
-                        gc.collect()
+                        if len(_hps_batches) > 1:
+                            gc.collect()
         finally:
             if _packed_disk_src is not None:
                 _packed_disk_src.release()
@@ -1147,7 +1179,8 @@ def _integrate_sigma_batches(
             else:
                 _run_batch_windows(lo, width, Omega, B, B_odd)
             del B, B_odd, Omega
-            gc.collect()
+            if slab_plan is not None and not synthesis and int(n_poles) > batch_size:
+                gc.collect()
     progress.finish()
 
     fence('tau.finalize', sync_ranks=timing.stage_sync())
@@ -1392,6 +1425,7 @@ def integrate_sigma_store(
     _force_subtile_2d: tuple[int, int] | None = None,
     stage_plan=None,
     room_bytes: int | None = None,
+    _pre_subtile_faces=None,
 ):
     """Read, unfold, consume, and release one pole range at a time.
 
@@ -1436,7 +1470,6 @@ def integrate_sigma_store(
                 to_unit="Ry", include_odd=True)
             yield lo, Omega, B, B_odd
             del Omega, B, B_odd
-            gc.collect()
 
     def run(reader):
         is_host_mem = isinstance(reader, _POLE_SOURCE_TYPES) and bool(reader.host_staged)
@@ -1480,7 +1513,8 @@ def integrate_sigma_store(
             _force_pole_slabs=_force_pole_slabs,
             _force_subtile_2d=_force_subtile_2d,
             stage_plan=stage_plan,
-            room_bytes=room_bytes)
+            room_bytes=room_bytes,
+            _pre_subtile_faces=_pre_subtile_faces)
 
     if isinstance(fit_src, _POLE_SOURCE_TYPES):
         return run(fit_src)
@@ -1651,6 +1685,7 @@ def compute_sigma_c_mpa_omega_grid(
     _force_subtile_2d: tuple[int, int] | None = None,
     stage_plan=None,
     room_bytes: int | None = None,
+    _pre_subtile_faces=None,
 ):
     """Read a fitted MPA store, derive its windows, and compute Sigma_c.
 
@@ -1863,7 +1898,8 @@ def compute_sigma_c_mpa_omega_grid(
                         slab = _augment_mpa_pole_summaries(slab, Omega, B_res, extra_edges)
                     summaries.extend(slab)
                     del Omega, B, B_odd, B_res
-                    gc.collect()
+                    if hi < n_poles:
+                        gc.collect()
         # Overlap Green operand placement compilation with CPU minimax rule planning.
         # Gate out host-staged pole sources: they take the 2D sub-tiled path so a
         # 1x1 "axis" compile is unused and _pre_subtile_faces would pin ~1 GB HBM.
@@ -1879,8 +1915,6 @@ def compute_sigma_c_mpa_omega_grid(
                 wfns, sigma_band_axis(int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic"))
             if _force_subtile_2d is None and axis_green_placement_fits(_pre_subtile_faces, mesh_xy):
                 _compiled_green_placement(mesh_xy, "axis", _pre_subtile_faces, ahead=True)
-            if not tangential:
-                _pre_subtile_faces = None
         # Rule fitting is its own timing row: on the Si b80/c504 deck the
         # cold fits took ~180 s of a 194 s "Sigma" stage while the tau
         # sweep took 6 s (2026-09-03, runs/DEV/122), and the table
@@ -2266,6 +2300,7 @@ def compute_sigma_c_mpa_omega_grid(
                         on_planned=_on_planned_window0)
                         if sector_context is None else sector_context["synthesis"](
                             reader, ledger, frequencies, schedule))
+                    _passed_pre_faces = _pre_subtile_faces
                     _on_planned_window0 = _pre_subtile_faces = None
                     log.debug("  " + getattr(synthesis, "path_note",
                                             "route Sigma W synthesis: pair (no per-branch orientation)"))
@@ -2287,15 +2322,18 @@ def compute_sigma_c_mpa_omega_grid(
                                       if isinstance(sector_context, dict) else None),
                         _force_pole_slabs=_force_pole_slabs,
                         _force_subtile_2d=_force_subtile_2d,
-                        stage_plan=stage_plan)
+                        stage_plan=stage_plan,
+                        room_bytes=room_bytes,
+                        _pre_subtile_faces=_passed_pre_faces)
                 except BaseException:
                     if owned:
                         synthesis.close()
                     raise
                 if owned:
                     synthesis.close(total.sigma_c_kij)
-                del synthesis
+                del synthesis, _passed_pre_faces
             else:
+                _passed_pre_faces = _pre_subtile_faces
                 _pre_subtile_faces = None
                 total = integrate_sigma_store(
                     wfns, reader, n_poles, plan, request, meta, mesh_xy,
@@ -2308,7 +2346,10 @@ def compute_sigma_c_mpa_omega_grid(
                     consume_source=(consume_source and not (ordered_residues and odd_reference)),
                     _force_pole_slabs=_force_pole_slabs,
                     _force_subtile_2d=_force_subtile_2d,
-                    stage_plan=stage_plan)
+                    stage_plan=stage_plan,
+                    room_bytes=room_bytes,
+                    _pre_subtile_faces=_passed_pre_faces)
+                del _passed_pre_faces
             _pre_subtile_faces = None
         # odd_reference=False: the caller builds its own D=0 reference (the GN
         # arm does, in ppm_pipeline), so a second twin here would be a whole
@@ -2331,7 +2372,8 @@ def compute_sigma_c_mpa_omega_grid(
                 consume_source=consume_source,
                 _force_pole_slabs=_force_pole_slabs,
                 _force_subtile_2d=_force_subtile_2d,
-                stage_plan=stage_plan)
+                stage_plan=stage_plan,
+                room_bytes=room_bytes)
             return _attach_ordered_odd_sigma(total, even)
         finally:
             clear_w_loads()
