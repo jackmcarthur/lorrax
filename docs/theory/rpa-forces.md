@@ -49,6 +49,12 @@ $dJ/dR$ is $\sum_k{\rm Tr}[P_k\,\langle m\vert d(\ldots)/dR\vert n\rangle]$: the
 their energies stay what they are, as in the matrix elements of GW perturbation theory. None of
 those elements is formed.
 
+**One functional.** At fixed orbitals $\partial E_{\rm RPA}/\partial f_n=\langle n\vert H-V_{xc}+\Sigma_x+\Sigma_c(\varepsilon_n)\vert n\rangle$,
+the GW energy of state $n$ (Kotani et al., J. Phys.: Condens. Matter 19, 365236 (2007)). So $J$ is the
+first-order change of $E_{\rm RPA}$ when $P$ is added to the occupations $f$, and RPA is the ground state that
+belongs to GW and BSE excitation energies: the force in an excited state is the RPA force minus
+$d\Omega/dR$. With DFT forces for the ground state the two parts come from different functionals.
+
 ## 2 The backward pass {#backward}
 
 Every change of $K$, of the internal Green's function and of the moments goes back to changes of
@@ -74,6 +80,11 @@ with $P_e$ the projector on empty states, $n_z=2\,{\rm Re}\sum_i\psi_i^*z_i$ and
 $\chi$ and $w$ form. It is symmetric and positive if the DFT ground state is stable: conjugate
 gradients, 25 to 50 steps. Then $dE=\sum_n2\,{\rm Re}\langle\psi_n\vert dV_{\rm ion}\vert\chi_n+z_n\rangle+\int w\,dV_{\rm ion}+\Pi\cdot dR$:
 the ionic potential is differentiated once.
+
+**What the force is.** Since $\delta E_c/\delta G_0=\Sigma_c$, equation (RF 3) is $dE_c={\rm Tr}[\Delta P\,dH]$ with
+$\Delta P=\int\frac{d\omega}{2\pi}\,G_0(i\omega)\Sigma_c(i\omega)G_0(i\omega)$, the first-order change of the density matrix by
+correlation. An RPA force is the DFT force plus the ionic force on the charge that exchange and
+correlation move, once the other electrons have relaxed around it.
 
 **Exchange.** $E_x-E_{xc}$ needs no backward pass. It changes with the occupied orbitals and with the
 core charge $n_c$ of the pseudopotentials,
@@ -118,6 +129,20 @@ is worth 0.3 % of the RPA force and up to 5 % of the $\Sigma_c$ part.
 Gauss-Legendre points $\nu=c\,(1+t)/(1-t)$ with $c=\sqrt{E_{\rm gap}\cdot60\ {\rm Ry}}$; the run warns when
 `force_frequencies` of them do not resolve a transition at the gap. $x/(x^2+\nu^2)$ is a sum of about 10
 exponentials $e^{-x\tau}$, which separate $a$ from $i$, plus the powers $x$ and $x^3$.
+
+**How many frequencies.** A transition $x$ puts a pole of the integrand at $t=-e^{-2i\theta}$, $\tan\theta=x/c$: next to
+the end of the interval, at the distance $2x/c$. Gauss-Legendre then converges like
+$\exp(-2n\sqrt{2x/c})$. The choice of $c$ makes the gap and 60 Ry equally hard, and
+
+$$
+{\rm error}\simeq12\,\exp\bigl[-2.83\,n\,(E_{\rm gap}/816\ {\rm eV})^{1/4}\bigr],\qquad
+n(10^{-3})=3.3\,(816\ {\rm eV}/E_{\rm gap})^{1/4} .
+\tag{RF 5b}
+$$
+
+The exponent is derived; the 12 is read off the errors the program prints for gaps of 0.07 to 4.7 eV,
+which the formula meets within a factor of three over five decades. So 34 frequencies are needed at 0.07 eV,
+24 at 0.3 eV, 18 at 1 eV and 12 at 5 eV: the cost grows only with the fourth root of 1/gap.
 
 For $\Sigma_c$ an internal state at distance $X$ (empty: $\varepsilon_j-E$; occupied: $E-\varepsilon_j$) contributes
 $\mp\int d\nu/\pi\;X/(X^2+\nu^2)\,S(i\nu)$, that is $1/(X+\omega)$ for an excitation $\omega$ of the screening. This is
@@ -182,13 +207,11 @@ These are 0.1 to 1.2 meV/bohr. The net force, zero without an interpolation, is 
 By symmetry the forces in a 16-atom silicon cell vanish: 0.1 meV/bohr is left. The irreducible k
 points give the forces of the full grid to $10^{-4}$ eV/Å.
 
-**Two traps of a reference.** In the GaAs cell a displacement of 0.02 bohr changes the gap of 0.07 eV by
-a third, and differences over it are 3 % off the slope; and 24 frequencies placed for a wide gap put
-the reference itself 18 % off. Differences need steps that leave the gap alone, about 0.002 bohr there, and
-frequencies that follow it (section 4).
-
-**Frequencies.** The default of 24 is within 0.1 % of the converged silicon force and 3 % off in the GaAs
-cell with 0.07 eV, where 48 are converged; the run warns in the second case. 16 cost 2 % in silicon.
+**Two traps of a reference**, both predictable. A central difference is off by $\delta^2/6$ times a number of order
+one, with $\delta$ the relative change of the gap over the step: in the GaAs cell 0.02 bohr changes 0.07 eV by a third, that is
+2 %, and 3 % were found. And frequencies must follow the gap: 24 of them placed with $c=1$ Ry put that
+reference 18 % off. (RF 5b) also explains the force errors against converged frequencies: 1.8 and 0.03 % in
+silicon with 16 and 24, 3 % in the GaAs cell with 24, where the run warns.
 
 The closure of a **single** state is less accurate than that of all occupied states together: about 1 %
 of its $\Sigma_c$ gradient at 40 eV of stored bands, less with more. It holds bands outside the
@@ -206,23 +229,78 @@ plane-wave sphere too: Ga 3d at 40 Ry gains 0.28 eV of $E_c$ from them, and hard
   states in $A$, one more right-hand side of (RF 4). Rotations inside the window of the BSE
   drop out, because $\Omega$ is stationary in $A$.
 
-## 8 $\Sigma_c$ from low to high states {#low-high}
+## 8 $\Sigma_c$ between low and high states {#low-high}
 
-`gw.sigma_density.density_action` gives $\Sigma_c\vert n\rangle$ of the states in the density matrix for
-**all** plane waves of the orbital sphere: its elements to the bands and to everything above them,
-without a sum over high states. With $X_l=\sum_\nu c_{\nu l}\,S(i\nu)$ of section 4 and $g_l$ the
-exponential of the internal energy,
+At which energy does $\Sigma_c$ couple a low state to a high one? Split it by its internal state, an
+electron $c$ or a hole $v$, with excitations $\Omega$ of the screening and couplings $w$, positive operators:
+
+$$
+\Sigma_c(\omega)=\Sigma^e(\omega)+\Sigma^h(\omega),\qquad
+\Sigma^e=\sum_{c\,\Omega}\frac{w_{c\Omega}}{\omega-\varepsilon_c-\Omega},\qquad
+\Sigma^h=\sum_{v\,\Omega}\frac{w_{v\Omega}}{\omega-\varepsilon_v+\Omega}.
+\tag{RF 7}
+$$
+
+**In the ground state.** The frequency integral in $\Delta P$ (section 2) runs over products of two propagators and
+leaves, per spin, for occupied $i,j$ and empty $a,b$,
+
+$$
+\Delta P_{ia}=\frac{\langle i\vert\Sigma^e(\varepsilon_i)+\Sigma^h(\varepsilon_a)\vert a\rangle}{\varepsilon_i-\varepsilon_a},\quad
+\Delta P_{ij}=-\sum_{c\,\Omega}\frac{\langle i\vert w_{c\Omega}\vert j\rangle}{(\varepsilon_c+\Omega-\varepsilon_i)(\varepsilon_c+\Omega-\varepsilon_j)},\quad
+\Delta P_{ab}=\sum_{v\,\Omega}\frac{\langle a\vert w_{v\Omega}\vert b\rangle}{(\varepsilon_a-\varepsilon_v+\Omega)(\varepsilon_b-\varepsilon_v+\Omega)} .
+\tag{RF 8}
+$$
+
+These are the derivatives of the RPA functional by Ismail-Beigi, Phys. Rev. B 81, 195126 (2010),
+regrouped. The electron part is read at the **occupied** energy, the hole part at the **empty** one.
+
+* Every denominator is at least the gap plus the lowest excitation. There is no pole, so no broadening and
+  no real axis, however deep $i$ and however high $a$. This is why RPA forces work with Ga 3d on
+  the imaginary axis while the GW energy of Ga 3d does not.
+* One high state weighs $1/\varepsilon_a$, two weigh $1/\varepsilon_a^2$. Hence the order found for the blocks of $dH$ in
+  silicon: low-low alone misses 2 to 3 % of the RPA force, without high-high it is 0.1 to 0.7 %.
+* The half-sum of QSGW, $\frac12[\Sigma_c(\varepsilon_i)+\Sigma_c(\varepsilon_a)]$, counts these two terms half and adds half of
+  $\Sigma^h(\varepsilon_i)$ and of $\Sigma^e(\varepsilon_a)$, which the functional does not contain. In the last one $\varepsilon_a-\varepsilon_c-\Omega$ passes
+  through zero for every $c,\Omega$ below $\varepsilon_a$, and the broadening decides the value. The SRG form is finite there
+  (Marie and Loos, J. Chem. Theory Comput. 19, 3943 (2023)).
+
+**For a quasiparticle.** Eliminating the high states from Dyson's equation at the energy of a low state $n$,
+
+$$
+E_n=\langle n\vert h+X(E_n)\vert n\rangle+\sum_a\frac{\vert\langle a\vert X(E_n)\vert n\rangle\vert^2}{E_n-\varepsilon_a},\qquad X=\Sigma_c ,
+\tag{RF 9}
+$$
+
+$h$ all the rest of the Hamiltonian. Again $\Sigma_c$ is needed at the low energy, never at the high one.
+Dropping it outside a low block that ends at $E_{\rm cut}$ costs at most $\Vert P_H\Sigma_c(E_n)\vert n\rangle\Vert^2/(E_{\rm cut}-E_n)$, with $P_H$ the
+projector on the states above. For the valence top of silicon (Coulomb cutoff 8 Ry) the norm is 0.27 eV above
+45 eV and 0.10 eV above 88 eV: 1.6 and 0.1 meV. For a block that ends at 20 eV it is below 8 meV. A small block is a controlled
+approximation for energies.
+
+**Its slope is another matter, because the block moves.** With $H=h+P_LXP_L$ and $P_L$ the projector on the
+low eigenstates of $h$,
+
+$$
+dE_n=\langle n\vert dh+dX\vert n\rangle+2\,{\rm Re}\sum_a\frac{\langle n\vert dh\vert a\rangle\langle a\vert X\vert n\rangle}{E_n-\varepsilon_a}+O(X^2).
+\tag{RF 10}
+$$
+
+The sum is $dP_L$. It is of **first** order in the block that was dropped, while the energy misses it only in
+second order. Differentiating $X$ inside the block alone leaves it out. For the valence top it is at
+most 12 meV/bohr per eV/bohr of $\Vert P_H\,dh\,\vert n\rangle\Vert$ with a block of 45 eV, 36 with 20 eV: it grows as the block
+shrinks. It costs one vector $P_H\Sigma_c(E_n)\vert n\rangle$ per low state and one more right-hand side of (RF 4).
+It is not coded.
+
+**That vector** is what `gw.sigma_density.density_action` gives, for all plane waves of the orbital sphere
+and without a sum over high states. With $X_l=\sum_\nu c_{\nu l}\,S(i\nu)$ of section 4 and $g_l$ the exponential of the
+internal energy,
 
 $$
 \langle G\vert\Sigma_c\vert n\rangle=\sum_l e^{\pm E_n\tau_l}\sum_\mu\psi_n(r_\mu)\,
 \Bigl[\sum_a g_l(\varepsilon_a)\,\psi_a(G'')\psi_a^*(r_\mu)\;*\;\sum_{\mu'}F_{\mu'}\,X_{l,\mu'\mu}\Bigr](G)
 +\text{closure}.
-\tag{RF 7}
+\tag{RF 11}
 $$
-
-No force uses it, and it is not meant for a QSGW Hamiltonian: without a regularized kernel the
-hermitized elements between states far apart in energy do not converge to the physical bands, so $\Sigma_c$
-stays inside a small low block there.
 
 It is the derivative of $J_c$ with respect to the external orbital. The leg $G$ is open: it lies on the
 FFT grid and was never fitted; the other one stays on the interpolation points.
@@ -246,4 +324,4 @@ paid at every point; then an open point costs about two equilibrium points (an e
 0.3 meV; elements to other stored bands to 6 %; the high part (norm 0.27 eV) to 12 %, 10 % where
 nine tenths of it lie, 45 to 92 eV up. With the energy $E_n$ clipped to 0.2 eV inside the bands, so that no
 real axis is needed, the high part is off by 13 % at the valence top, 23 to 25 % for conduction states 2 to 3 eV up,
-20 % at the bottom of the valence band and 45 % at 7 eV. The clipped energy is meant for this block alone.
+20 % at the bottom of the valence band and 45 % at 7 eV.
