@@ -2633,12 +2633,13 @@ def _get_write_sm_cached(mesh, in_specs, *,
 def _snapshot_deferred_value(value):
     """Return an owned copy of mutable/deletable values queued for deferred commit.
 
-    Detaches ``jax.Array`` (owned device copy, no host sync) and ``np.ndarray``
-    (owned host copy) so callers may safely mutate or ``.delete()`` the source
-    before ``SlabIO.close()`` runs ``_publish_metadata``.
+    Detaches ``jax.Array`` (owned device copy, no host sync, no compile) and
+    ``np.ndarray`` (owned host copy) so callers may safely mutate or ``.delete()``
+    the source before ``SlabIO.close()`` runs ``_publish_metadata``.
     """
     if isinstance(value, jax.Array):
-        return value.copy()
+        from lxkit import device_copy
+        return device_copy(value)
     if isinstance(value, np.ndarray):
         return np.array(value, copy=True)
     if isinstance(value, list):
