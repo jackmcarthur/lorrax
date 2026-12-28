@@ -1140,14 +1140,16 @@ def test_p0_3_face_chol_qr2_row_panel_scan_parity_and_hlo(dtype, batch_b):
     mesh = _mesh2x2()
     face = NamedSharding(mesh, P(None, "x", "y"))
     rep = NamedSharding(mesh, P())
-    # n=50 on 2x2 -> m_loc=25; panel_bytes=2*per_row*9 -> cap_rows=9, n_panel=3, h_row=9 (25 % 9 == 7 != 0)
+    # n=50 on 2x2 (py=2) -> m_loc=25; disjoint all_to_all("y") row slabs use cap_slab_rows=5 ->
+    # cap_rows=10, n_panel=3, h_row=9 (25 % 9 == 7 != 0), h_slab=ceil(9/2)=5.
     n, ell = 50, 12
     m_loc = n // 2
+    cap_slab_expect = 5
     h_row_expect = 9
     assert m_loc % h_row_expect != 0
     is_cpx = np.dtype(dtype) == np.dtype(np.complex128)
     itemsize = int(np.dtype(dtype).itemsize)
-    panel_bytes_3 = 2 * itemsize * batch_b * ell * h_row_expect
+    panel_bytes_3 = 2 * itemsize * batch_b * ell * cap_slab_expect
     rng = np.random.default_rng(20261224 + (100 if is_cpx else 0) + batch_b)
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
@@ -1209,8 +1211,8 @@ def test_p0_3_face_chol_qr2_row_panel_scan_parity_and_hlo(dtype, batch_b):
         assert f"{dtype_tok}[{batch_b},{m_loc},{ell}]" not in hlo, (
             f"{kern_name}: O(sqrt(P)) buffer {dtype_tok}[{batch_b},{m_loc},{ell}] leaked into XLA HLO!"
         )
-        assert f"{dtype_tok}[{batch_b},{h_row_expect},{ell}]" in hlo, (
-            f"{kern_name}: expected bounded panel {dtype_tok}[{batch_b},{h_row_expect},{ell}] in XLA HLO"
+        assert f"{dtype_tok}[{batch_b},{cap_slab_expect},{ell}]" in hlo, (
+            f"{kern_name}: expected bounded row-slab {dtype_tok}[{batch_b},{cap_slab_expect},{ell}] in XLA HLO"
         )
         assert "conditional" in hlo.lower(), f"{kern_name}: expected rank-(0,0) lax.cond guard in HLO"
 

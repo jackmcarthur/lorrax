@@ -404,12 +404,19 @@ def test_w31_9_4_batched_dyson_roots_parity_need_inv_skip_and_formula_sync(monke
     m_8k = 16.0 * 8192 * 8192 / 4.0
     assert float(p_t0_nd.operands.at(4) - p_t0_dn.operands.at(4)) == pytest.approx(2.0 * m_8k)
 
-    # (f) tangential_stage4_ritz_1q_ws: 20*M floor ONLY for mu >= 4096; below 4096 keeps 4*M floor!
-    _, ws_1000 = screening.tangential_stage4_ritz_1q_ws(1000, 2, 2)
-    m_1000 = 16.0 * 1000 * 1000 / 4.0
-    assert ws_1000 >= 4.0 * m_1000
-    assert ws_1000 < 20.0 * m_1000  # NOT overpriced 5x at N_mu=1000!
+    # (f) tangential_stage4_ritz_1q_ws: smooth, strictly monotone across all mu >= 1
+    #     (zero 30.1x cliff at mu=256 or mu=4096) while retaining the large-mu floor!
+    prev_r, prev_ws = 0, 0.0
+    for mu_v in (64, 256, 257, 1000, 4095, 4096, 11280):
+        r_v, ws_v = screening.tangential_stage4_ritz_1q_ws(mu_v, 2, 2)
+        assert r_v > prev_r and ws_v > prev_ws
+        prev_r, prev_ws = r_v, ws_v
+    _, ws_256 = screening.tangential_stage4_ritz_1q_ws(256, 2, 2)
+    _, ws_257 = screening.tangential_stage4_ritz_1q_ws(257, 2, 2)
+    _, ws_4095 = screening.tangential_stage4_ritz_1q_ws(4095, 2, 2)
     _, ws_4096 = screening.tangential_stage4_ritz_1q_ws(4096, 2, 2)
+    assert 1.0 < ws_257 / ws_256 < 1.05
+    assert 1.0 < ws_4096 / ws_4095 < 1.05
     m_4096 = 16.0 * 4096 * 4096 / 4.0
     assert ws_4096 >= 20.0 * m_4096
 
@@ -549,6 +556,12 @@ def test_w31_9_6_stage4_and_stage5_streaming_caching_and_vram():
     assert "q_span=(q0_s, q1_s)" in tc_src
     assert "_round_pole_rows_program" in tc_src
 
+    # _face_reduce_even_compact gates host spill on live room/budget and releases parked tree on error.
+    frec_src = inspect.getsource(tc._face_reduce_even_compact)
+    assert "release_spill_tree" in frec_src
+    assert "need_park" in frec_src
+    assert "finally:" in frec_src
+
     # tangential_ordered_delivery uses compiled_for(_pair(mesh, local), ...) + LoopProgress + timing
     tod_src = inspect.getsource(tod.check_ordered_delivery)
     assert "compiled_for(_pair(mesh, local), (positive, partner))" in tod_src
@@ -561,8 +574,19 @@ def test_w31_9_6_stage4_and_stage5_streaming_caching_and_vram():
     assert "timing.section('spole.sector.staged'" in ts_src
     assert "LoopProgress" in ts_src
 
-    # mpa/sigma_tangential reads panel-by-panel and releases raw faces immediately
+    # mpa/sigma_tangential reads panel-by-panel with (lo, hi) spans and releases raw faces immediately
+    import ast
     st_src = inspect.getsource(st)
-    assert "read_tangential_faces(\n                    io, (lo, hi)" in st_src
+    st_tree = ast.parse(st_src)
+    panel_reads = [
+        node for node in ast.walk(st_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "read_tangential_faces"
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Tuple)
+        and [getattr(el, "id", None) for el in node.args[1].elts] == ["lo", "hi"]
+    ]
+    assert len(panel_reads) >= 2
     assert "_coll_st.release_host_spill(x_raw)" in st_src
     assert "_coll_st.release_host_spill(y_raw)" in st_src

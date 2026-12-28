@@ -1148,3 +1148,36 @@ def test_band_tail_orbital_tables_rbox_and_forces_plan_monotonicity():
     assert "Self-energy Sigma" not in txt_only
     assert any(r["stage"] == "forces" for r in routes_only)
 
+
+def test_pole_fit_mu_monotonicity_no_4096_cliff():
+    """tangential_stage4_ritz_1q_ws and Stage-4 build_gw_memory_plan are smoothly monotone
+    across mu = 256 and mu = 4096 (no discontinuous 30.1x cliff)."""
+    from common.memory_plan import build_gw_memory_plan
+    from gw.screening import tangential_stage4_ritz_1q_ws
+
+    mus = (64, 128, 255, 256, 257, 1024, 4095, 4096, 4097, 8192)
+    prev_r, prev_ws = 0, 0.0
+    ws_by_mu = {}
+    for mu_v in mus:
+        r_v, ws_v = tangential_stage4_ritz_1q_ws(mu_v, 2, 2)
+        assert r_v > prev_r and ws_v > prev_ws
+        prev_r, prev_ws = r_v, ws_v
+        ws_by_mu[mu_v] = ws_v
+    assert ws_by_mu[257] / ws_by_mu[256] < 1.05
+    assert ws_by_mu[4096] / ws_by_mu[4095] < 1.05
+    assert ws_by_mu[4097] / ws_by_mu[4096] < 1.05
+
+    def _s4_peak(mu_v: int) -> float:
+        p = build_gw_memory_plan(
+            nk=8, n_parent=4, nq_irr=4, nb_sigma=32, nb_chi=128, n_mu=mu_v, nspinor=1,
+            mesh_shape=(2, 2), budget_bytes=63.4e9, limit_bytes=72.0e9, total_bytes=80.0e9,
+            linalg="distributed", backend="CUDA", ngkmax=8000, ng_zeta=8000,
+            fft_grid=(32, 32, 32), kgrid=(2, 2, 2), compute_mode="tangential", n_pole=8,
+        )
+        return next(s.peak_bytes for s in p.stages if s.name == "4. Pole fit W(q,omega)")
+
+    s4_4095, s4_4096 = _s4_peak(4095), _s4_peak(4096)
+    assert s4_4096 >= s4_4095
+    assert s4_4096 / s4_4095 < 1.05
+
+

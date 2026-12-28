@@ -1590,7 +1590,18 @@ def test_w32_1_iter_device_shard_strips_and_hash_parity(monkeypatch):
         np.testing.assert_array_equal(ph_small, ph_big)
 
     # 3. tangential_constructor enables stream_to_file on execution == 'local' (not face-only).
+    import ast
+    import textwrap
     from gw import tangential_constructor
-    src = inspect.getsource(tangential_constructor.construct_tangential_poles)
-    assert "and execution == 'face':" not in src
+    src = textwrap.dedent(inspect.getsource(tangential_constructor.construct_tangential_poles))
+    tree = ast.parse(src)
+    init_assigns = [
+        ast.unparse(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "stream_to_file" for t in node.targets)
+        and not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool))
+    ]
+    assert init_assigns, "Expected initial stream_to_file = ... assignment"
+    assert all("execution == 'face'" not in expr and 'execution == "face"' not in expr for expr in init_assigns)
     assert "disk_q_spill_policy" in src

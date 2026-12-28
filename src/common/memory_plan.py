@@ -1654,9 +1654,10 @@ def _evaluate_gw_stage_model(
             # Local constructor runs parent_batch = P = 1 parent/rank per round (single_ws),
             # not all q_per_rank parents concurrently.
             ritz_local_ws = float((10 * r_est * r_est + 4 * mu * r_est) * c128 + (32 << 20))
-            ritz_face_ws = float(nq * (4 * r_est * r_est + 2 * mu * r_est) * c128) / ranks + (32 << 20)
-            if mu > 256:
-                ritz_face_ws = max(ritz_face_ws, ritz_1q_ws)
+            ritz_face_ws = max(
+                float(nq * (6 * r_est * r_est + 4 * mu * r_est) * c128) / ranks + (32 << 20),
+                ritz_1q_ws,
+            )
             s4_host_extra = s1_host_extra if (is_scalar_tangential and not is_cpu) else 0.0
             s4_base = s1_bytes if is_scalar_tangential else res_s1_bytes
             s4_room = max(0.0, budget - s4_base) if is_scalar_tangential else room

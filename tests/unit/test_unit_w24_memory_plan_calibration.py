@@ -194,25 +194,37 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     assert "host" in w_t12.bottleneck.lower() and "local-batch" not in w_t12.bottleneck.lower()
     assert w_t12.peak_bytes < 63.4e9
 
-    # Aud3 #11 / Wave 25B / Wave 27: ROCm & CPU Sigma must include zero CUDA cuFFTDx scratch;
-    # on axis layout ROCm uses MFMA conj_on_load=True (saving 16*n_parent*ns*nb*(mu/py) = 3.355 GB
-    # vs CPU's pre-conjugated right operand), so at budget=66.35 GB ROCm fits axis (64.44 GB)
-    # while CPU falls back to face (57.73 GB). Verify exact face equality (zero CUDA scratch),
-    # exact axis conj_on_load delta, and exact memory_plan <-> stage_inventory parity on ROCm.
-    from gw.stage_inventory import _sigma_new
+    # Aud3 #11 / Wave 25B / Wave 27: ROCm Sigma uses fused kbox_wparent scratch (minus fused W_full
+    # buffer savings) and MFMA conj_on_load=True (saving 16*n_parent*ns*nb*(mu/py) = 3.355 GB
+    # vs CPU's pre-conjugated right operand). Verify exact face scratch/fused_w delta, exact axis
+    # delta, and exact memory_plan <-> stage_inventory parity on ROCm.
+    from ffi.fft import has_fused_w_parent, sigma_kconv_scratch_bytes
+    from gw.ppm_tau_kernel import sigma_row_plan
+    from gw.stage_inventory import _sigma_new, _sigma_platform_spec
     d_bigk = Deck(
         nk=3072, n_parent=512, nq=512, ns=1, nb=200, nb_qp=40, ng=10000,
         fft=(32, 32, 32), nmu=4096, kgrid=(16, 16, 12), trs=True, sys_dim=3,
         compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
     )
-    assert _sigma_new(d_bigk, 4, static=False, sum_layout="face", platform="ROCM", mesh_shape=(2, 2)) == (
-        _sigma_new(d_bigk, 4, static=False, sum_layout="face", platform="CPU", mesh_shape=(2, 2))
+    _, u_bigk, sizes_rocm, fused_w_rocm, _, cuts_rocm, _ = _sigma_platform_spec(
+        d_bigk, 4, static=False, platform="ROCM", mesh_shape=(2, 2),
     )
+    R_rocm, _ = sigma_row_plan(**sizes_rocm, cuts=cuts_rocm, fused_w=fused_w_rocm)
+    assert fused_w_rocm == has_fused_w_parent(None, d_bigk.kgrid, d_bigk.ns, platform="ROCM")
+    rocm_scr = float(sigma_kconv_scratch_bytes(
+        d_bigk.kgrid, d_bigk.ns, R_rocm * (u_bigk["mu"] // 2),
+        platform="ROCM", fused_w=fused_w_rocm,
+    ))
+    fused_w_saving = float(16 * d_bigk.nk * (u_bigk["mu"] // 2) * R_rocm) if fused_w_rocm else 0.0
+    rocm_face_delta = rocm_scr - fused_w_saving
+    rocm_face = _sigma_new(d_bigk, 4, static=False, sum_layout="face", platform="ROCM", mesh_shape=(2, 2))
+    cpu_face = _sigma_new(d_bigk, 4, static=False, sum_layout="face", platform="CPU", mesh_shape=(2, 2))
+    assert rocm_face - cpu_face == rocm_face_delta
     conj_b_saving = float(16 * d_bigk.n_parent * d_bigk.ns * d_bigk.nb * (d_bigk.nmu // 2))
     assert (
         _sigma_new(d_bigk, 4, static=False, sum_layout="axis", platform="CPU", mesh_shape=(2, 2))
         - _sigma_new(d_bigk, 4, static=False, sum_layout="axis", platform="ROCM", mesh_shape=(2, 2))
-    ) == conj_b_saving
+    ) == conj_b_saving - rocm_face_delta
     inv_rocm = stage_prices(d_bigk, 4, budget=66.35e9, mesh_shape=(2, 2), platform="ROCM")
     plan_rocm = mp.build_gw_memory_plan(
         nk=3072, n_parent=512, nq_irr=512, nb_sigma=40, nb_chi=200, n_mu=4096, nspinor=1,
@@ -229,7 +241,7 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     assert sig_rocm_inv == plan_sig_rocm.peak_bytes
     assert plan_sig_rocm.peak_bytes <= 66.35e9
     assert any("axis" in p.xla.source for _, p in inv_rocm["Sigma tau sweep"])
-    # Wave 28E: at 70 GB budget (0.84*70 = 58.8 GB), ROCm's 1x1 axis (62.77 GB) crosses
+    # Wave 28E: at 70 GB budget (0.84*70 = 58.8 GB), ROCm's 1x1 axis crosses
     # the 0.84 headroom gate and upgrades cleanly to 2D sub-tile axis (< 58.8 GB), while CPU
     # (no 2D sub-tile path) falls back to 1x1 axis (66.12 GB <= 70 GB).
     inv_rocm_70 = stage_prices(d_bigk, 4, budget=70.0e9, mesh_shape=(2, 2), platform="ROCM")
@@ -237,13 +249,13 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     assert min(p.bytes() for _, p in inv_rocm_70["Sigma tau sweep"]) <= 0.84 * 70.0e9
     assert min(p.bytes() for _, p in inv_cpu_70["Sigma tau sweep"]) <= 70.0e9
     # At 85 GB budget (0.84*85 = 71.4 GB > 66.12 GB) both ROCm and CPU stay in 1x1 axis
-    # layout and differ by exactly conj_b_saving.
+    # layout and differ by exactly conj_b_saving - rocm_face_delta.
     inv_rocm_85 = stage_prices(d_bigk, 4, budget=85.0e9, mesh_shape=(2, 2), platform="ROCM")
     inv_cpu_85 = stage_prices(d_bigk, 4, budget=85.0e9, mesh_shape=(2, 2), platform="CPU")
     assert (
         min(p.bytes() for _, p in inv_cpu_85["Sigma tau sweep"])
         - min(p.bytes() for _, p in inv_rocm_85["Sigma tau sweep"])
-    ) == conj_b_saving
+    ) == conj_b_saving - rocm_face_delta
 
 
 def test_w24h_1q_gtile_b_host_staged_promotion_and_host_peak():
