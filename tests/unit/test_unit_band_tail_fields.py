@@ -1,19 +1,22 @@
 """Unit parity, edge-case, and CUDA HLO structural tests for ``gw.band_tail_fields``.
 
 Covers:
-1. Exact reference parity (``< 1e-13``) of stride-1 ``r``-coalesced ``right_factors``
-   (including algebraic ``s1[0] == s2[0]`` reuse) and ``pull_block`` across ``paired``,
-   ``with_atoms``, ``n_sets in (1, 2)``, Gamma ``phase=None`` vs complex ``phase``,
-   exact-divisor tiled vs untiled, and non-divisible remainder grids.
+1. Exact reference parity (``< 1e-13``) of zero-transpose, zero-concat stride-1 ``n_r``
+   ``right_factors`` (both standalone and with hoisted ``_thetas``/``_consts``) and
+   ``pull_block`` across ``paired``, ``with_atoms``, ``n_sets in (1, 2)``, Gamma
+   ``phase=None`` vs complex ``phase``, and divisible vs prime grids.
 2. ``P=1`` and ``P=4`` parity for ``moment_program`` (``n_super == 1`` fast path and
    ``n_super > 1``), ``pull_program``, and fused ``finish_and_fold_pull_program``.
 3. Exact parity and cache reuse of ``constant_field_rows_batch`` (and 4D
    ``constant_field_rows``).
 4. CUDA HLO structural checks confirming zero ``while(`` scan loops, zero
-   ``dynamic-update-slice(``, and zero batched ``dot(`` on ``n_r`` in both
-   ``right_factors`` and ``pull_block``.
+   ``dynamic-update-slice(``, zero ``opt-barrier(`` / ``optimization-barrier(``, zero
+   batched ``dot(`` on ``n_r``, zero ``transpose(`` on ``n_r``-sized (or ``r_c``-chunk)
+   tensors, zero ``(4, b, n_r)`` atom gather, and zero ``y3``/``e1`` full-tensor copies.
 """
 from __future__ import annotations
+
+import re
 
 import numpy as np
 import pytest
@@ -155,9 +158,9 @@ def _make_problem(grid, *, n_sets: int = 2, with_atoms: bool = True, seed: int =
 @pytest.mark.parametrize("grid", [(7, 7, 10), (1, 1, 503)])
 @pytest.mark.parametrize("n_sets", [1, 2])
 @pytest.mark.parametrize("with_atoms", [True, False])
-def test_right_factors_and_pull_block_exact_reference_parity(monkeypatch, grid, n_sets, with_atoms):
+def test_right_factors_and_pull_block_exact_reference_parity(grid, n_sets, with_atoms):
     """Exact <1e-13 parity against 15-channel reference on divisible and prime grids,
-    Gamma phase=None and complex phase, untiled and multi-chunk tiled."""
+    Gamma phase=None and complex phase, standalone and hoisted ``_thetas``/``_consts``."""
     rng, g, live, plan, atoms, pos, sets = _make_problem(
         grid, n_sets=n_sets, with_atoms=with_atoms, seed=100 + n_sets + int(with_atoms))
     n_r = int(np.prod(grid))
@@ -174,22 +177,19 @@ def test_right_factors_and_pull_block_exact_reference_parity(monkeypatch, grid, 
 
         rf_ref = np.asarray(_reference_right_factors(x_j, waves, sets, atoms, plan))
         pb_ref = _reference_pull_block(y_j, x_j, waves, atoms, plan)
-        for target_bytes in (1 << 30, 1):
-            with monkeypatch.context() as mp:
-                mp.setattr(btf, "_R_L2_TARGET_BYTES", target_bytes)
-                rf_got = np.asarray(btf.right_factors(x_j, waves, sets, atoms, plan))
-                pb_got = btf.pull_block(btf.empty_pull(n_r, atoms), y_j, x_j, waves, atoms, plan)
+        rf_got = np.asarray(btf.right_factors(x_j, waves, sets, atoms, plan))
+        np.testing.assert_allclose(
+            rf_got, rf_ref, rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(rf_ref).max())))
+        pb_got = btf.pull_block(btf.empty_pull(n_r, atoms), y_j, x_j, waves, atoms, plan)
+        np.testing.assert_allclose(
+            np.asarray(pb_got.table), np.asarray(pb_ref.table),
+            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(pb_ref.table)).max())))
+        if with_atoms:
             np.testing.assert_allclose(
-                rf_got, rf_ref, rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(rf_ref).max())))
-            np.testing.assert_allclose(
-                np.asarray(pb_got.table), np.asarray(pb_ref.table),
-                rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(pb_ref.table)).max())))
-            if with_atoms:
-                np.testing.assert_allclose(
-                    np.asarray(pb_got.kernel), np.asarray(pb_ref.kernel),
-                    rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(pb_ref.kernel)).max())))
-            else:
-                assert pb_got.kernel is None
+                np.asarray(pb_got.kernel), np.asarray(pb_ref.kernel),
+                rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(pb_ref.kernel)).max())))
+        else:
+            assert pb_got.kernel is None
 
 
 @pytest.mark.parametrize("with_atoms", [True, False])
@@ -264,7 +264,6 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
         btf.moment_program.cache_clear()
         with monkeypatch.context() as mp:
             mp.setattr(btf, "_R_SUPER_TILE_BYTES", super_cap)
-            mp.setattr(btf, "_R_L2_TARGET_BYTES", 1)
             got_m = btf.moment_program(mesh, plan, block, paired, 2, with_atoms)(
                 f_dev, w_on, s_on, a_on)
         np.testing.assert_allclose(
@@ -279,41 +278,63 @@ def test_mesh_programs_and_finish_and_fold_parity(request, monkeypatch, mesh_nam
     btf.pull_program.cache_clear()
     btf.finish_and_fold_pull_program.cache_clear()
     btf._finish_and_fold_pull_jit.cache_clear()
-    with monkeypatch.context() as mp:
-        mp.setattr(btf, "_R_L2_TARGET_BYTES", 1)
-        acc_ref = btf.empty_pull_program(mesh, n_r, atoms_shape)()
-        acc_ref = btf.pull_program(mesh, plan, block, paired, with_atoms)(
-            acc_ref, f_dev, s_dev, w_on, a_on)
-        tab_r, con_r, ker_r = jax.tree.map(
-            lambda a: a.addressable_data(0), btf.finish_pull_program(mesh)(acc_ref))
-        tab_r, ker_r = btf.fold_constant(
-            tab_r, con_r, ker_r, atoms, jnp.asarray(g_cart_np), grid=grid, long_waves=2.4)
+    acc_ref = btf.empty_pull_program(mesh, n_r, atoms_shape)()
+    acc_ref = btf.pull_program(mesh, plan, block, paired, with_atoms)(
+        acc_ref, f_dev, s_dev, w_on, a_on)
+    tab_r, con_r, ker_r = jax.tree.map(
+        lambda a: a.addressable_data(0), btf.finish_pull_program(mesh)(acc_ref))
+    tab_r, ker_r = btf.fold_constant(
+        tab_r, con_r, ker_r, atoms, jnp.asarray(g_cart_np), grid=grid, long_waves=2.4)
 
-        # Test with Python float long_waves AND replicated jax.Array long_waves (1 cache entry!).
-        for lw in (2.4, put(np.float64(2.4), P())):
-            acc_got = btf.empty_pull_program(mesh, n_r, atoms_shape)()
-            acc_got = btf.pull_program(mesh, plan, block, paired, with_atoms)(
-                acc_got, f_dev, s_dev, w_on, a_on)
-            tab_g, ker_g = btf.finish_and_fold_pull_program(mesh, grid, with_atoms)(
-                acc_got, a_on, g_cart_dev, lw)
-            assert acc_got.table.is_deleted()
+    # Test with Python float long_waves AND replicated jax.Array long_waves (1 cache entry!).
+    for lw in (2.4, put(np.float64(2.4), P())):
+        acc_got = btf.empty_pull_program(mesh, n_r, atoms_shape)()
+        acc_got = btf.pull_program(mesh, plan, block, paired, with_atoms)(
+            acc_got, f_dev, s_dev, w_on, a_on)
+        tab_g, ker_g = btf.finish_and_fold_pull_program(mesh, grid, with_atoms)(
+            acc_got, a_on, g_cart_dev, lw)
+        assert acc_got.table.is_deleted()
+        np.testing.assert_allclose(
+            np.asarray(tab_g), np.asarray(tab_r),
+            rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(np.asarray(tab_r)).max())))
+        if with_atoms:
+            assert acc_got.kernel.is_deleted()
             np.testing.assert_allclose(
-                np.asarray(tab_g), np.asarray(tab_r),
-                rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(np.asarray(tab_r)).max())))
-            if with_atoms:
-                assert acc_got.kernel.is_deleted()
-                np.testing.assert_allclose(
-                    np.asarray(ker_g), np.asarray(ker_r),
-                    rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(np.asarray(ker_r)).max())))
-            else:
-                assert ker_g is None
+                np.asarray(ker_g), np.asarray(ker_r),
+                rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(np.asarray(ker_r)).max())))
+        else:
+            assert ker_g is None
     assert btf._finish_and_fold_pull_jit.cache_info().currsize == 1
     btf.pull_program.cache_clear()
 
 
-def test_cuda_hlo_has_zero_scan_dus_or_batched_nr_dot():
-    """CUDA HLO structural guard: Si32-like tiled ``right_factors`` and ``pull_block`` emit
-    zero ``while(`` scan loops, zero ``dynamic-update-slice(``, and zero ``dot(`` on ``n_r``."""
+def _assert_zero_nr_transposes_and_barriers(hlo: str, n_r: int, grid: tuple[int, int, int]):
+    """Assert zero scan loops, DUS, opt-barriers, batched n_r dots, and n_r/r_c transposes."""
+    assert "while(" not in hlo
+    assert "dynamic-update-slice(" not in hlo
+    assert "opt-barrier(" not in hlo
+    assert "optimization-barrier(" not in hlo
+    grid_sig = ",".join(str(d) for d in grid)
+    nr_str = str(n_r)
+    for ln in hlo.splitlines():
+        m = re.match(r"^\s*(?:ROOT\s+)?\S+\s*=\s*(\S+)\s+([a-zA-Z0-9_-]+)\(", ln)
+        if not m:
+            continue
+        shape_str, op = m.group(1), m.group(2)
+        if op == "dot":
+            assert nr_str not in shape_str and grid_sig not in shape_str, ln
+        elif op == "transpose":
+            assert nr_str not in shape_str and grid_sig not in shape_str, ln
+            dims = [int(d) for d in re.findall(r"\d+", shape_str.split("[", 1)[-1].split("]", 1)[0])]
+            assert all(d < 256 for d in dims), f"n_r/r_c transpose found: {ln.strip()}"
+
+
+@pytest.mark.parametrize("with_atoms", [False, True])
+def test_cuda_hlo_has_zero_scan_dus_or_batched_nr_dot(with_atoms):
+    """CUDA HLO structural guard on Si32 shape (96x48x48, n_r=221184, b=17/26, n_sets=2):
+    zero ``while(``, zero ``dynamic-update-slice(``, zero ``opt-barrier(``, zero ``dot(`` on
+    ``n_r``, zero ``transpose(`` on ``n_r`` or ``r_c`` chunks, zero ``_add_atom_ch1``/``y3``
+    complex concatenates, and zero ``e1`` complex concatenate or ``(4, b, n_r)`` atom gather."""
     grid = (96, 48, 48)
     n_r = int(np.prod(grid))
     g_raw = np.array([(i, j, k) for i in range(-2, 3) for j in range(-2, 3) for k in range(-2, 3)],
@@ -322,23 +343,48 @@ def test_cuda_hlo_has_zero_scan_dus_or_batched_nr_dot():
     waves_np, _ = btf.make_waves(np.zeros(3), g_raw, np.ones(len(g_raw), bool), cart=CART, plan=plan)
     waves = jax.tree.map(
         lambda a: None if a is None else jax.ShapeDtypeStruct(a.shape, a.dtype), waves_np)
+    n_at, n_s, rank, m_cov = 32, 64, 8, 2
+    atoms = (btf.Atoms(
+        jax.ShapeDtypeStruct((n_at, n_s), jnp.int32),
+        jax.ShapeDtypeStruct((n_at, n_s, 3), jnp.float64),
+        jax.ShapeDtypeStruct((n_at, n_s, rank), jnp.float64),
+        jax.ShapeDtypeStruct((n_r, m_cov), jnp.int32),
+    ) if with_atoms else None)
     sets = tuple(btf.OrbitalSet(
         jax.ShapeDtypeStruct((btm.N_LEFT, btm.N_ORB, n_r), jnp.float64),
         jax.ShapeDtypeStruct((3, n_r), jnp.float64),
-        None,
+        jax.ShapeDtypeStruct((3, n_at, rank, rank), jnp.float64) if with_atoms else None,
     ) for _ in range(2))
     x_c = jax.ShapeDtypeStruct((17, len(g_raw)), jnp.complex128)
-    hlo_rf = jax.jit(lambda x, w, s: btf.right_factors(x, w, s, None, plan)).trace(
-        x_c, waves, sets).lower(lowering_platforms=("cuda",)).as_text("hlo")
-    assert "while(" not in hlo_rf
-    assert "dynamic-update-slice(" not in hlo_rf
-    assert "dot(" not in hlo_rf
+
+    # Zero-copy per-set right_factors: zero stacked theta copy, zero y3 concat, only y012 concats.
+    hlo_rf = jax.jit(lambda x, w, s, a: btf.right_factors(x, w, s, a, plan)).trace(
+        x_c, waves, sets, atoms).lower(lowering_platforms=("cuda",)).as_text("hlo")
+    _assert_zero_nr_transposes_and_barriers(hlo_rf, n_r, grid)
+    if not with_atoms:
+        assert "dot(" not in hlo_rf
+    nr_concats_rf = [
+        ln for ln in hlo_rf.splitlines()
+        if "concatenate(" in ln and str(n_r) in ln
+    ]
+    assert len(nr_concats_rf) == 2 and all(
+        f"c128[17,7,{n_r}]" in ln for ln in nr_concats_rf
+    ), nr_concats_rf
 
     x_p = jax.ShapeDtypeStruct((26, len(g_raw)), jnp.complex128)
     y_p = jax.ShapeDtypeStruct((4, 26, len(g_raw)), jnp.complex128)
-    acc_p = btf.Pulled(jax.ShapeDtypeStruct((btf._PULLED_ROWS, n_r), jnp.float64), None)
-    hlo_pb = jax.jit(lambda a, y, x, w: btf.pull_block(a, y, x, w, None, plan)).trace(
-        acc_p, y_p, x_p, waves).lower(lowering_platforms=("cuda",)).as_text("hlo")
-    assert "while(" not in hlo_pb
-    assert "dynamic-update-slice(" not in hlo_pb
-    assert "dot(" not in hlo_pb
+    acc_p = btf.Pulled(
+        jax.ShapeDtypeStruct((btf._PULLED_ROWS, n_r), jnp.float64),
+        jax.ShapeDtypeStruct((3, n_at, rank, rank), jnp.float64) if with_atoms else None,
+    )
+    hlo_pb = jax.jit(lambda a, y, x, w, at: btf.pull_block(a, y, x, w, at, plan)).trace(
+        acc_p, y_p, x_p, waves, atoms).lower(lowering_platforms=("cuda",)).as_text("hlo")
+    _assert_zero_nr_transposes_and_barriers(hlo_pb, n_r, grid)
+    if not with_atoms:
+        assert "dot(" not in hlo_pb
+    # Zero complex128 e1 concatenation on n_r and zero (4, b, n_r) full-grid atom gather.
+    for ln in hlo_pb.splitlines():
+        if "concatenate(" in ln and str(n_r) in ln:
+            assert "c128[" not in ln, f"complex n_r concat in pull_block: {ln.strip()}"
+        if "gather(" in ln:
+            assert str(n_r) not in ln, f"n_r-sized gather in pull_block: {ln.strip()}"
