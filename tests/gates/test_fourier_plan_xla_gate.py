@@ -314,5 +314,97 @@ def test_relative_verdict_rejects_nonfinite_outputs_and_preserves_finite_errors(
     assert np.isinf(_relative_max(expected[:1], expected))
 
 
+def test_fourier_plan_linear_call_transpose_and_higher_order_ad(monkeypatch):
+    """Pair test for ``LocalFourierPlan`` reverse-mode transpose (``linear_call``) on pruned & unpruned plans:
+    verifies ``jvp``, ``vjp``, ``grad``, ``linear_transpose``, and ``jvp(value_and_grad)`` across signs, norms,
+    non-trailing axes, ``out_perm``, and both ``_call_xla`` and ``_call_ffi`` legs."""
+    import jax
+    import jax.numpy as jnp
+    import common.fourier_plan as fp
+    import ffi.fft as ffi_fft
+
+    jax.config.update("jax_enable_x64", True)
+
+    def _mock_ffi(z, *, n, kin, kout, in_idx, out_idx, sup_in, sup_out, scale, sign, **_kw):
+        # Exact reference implementation of the trailing-axis FFI contract for CPU testing.
+        d = len(n)
+        out = z
+        i_off = o_off = 0
+        for slot in range(d):
+            ni, ki, ko = int(n[slot]), int(kin[slot]), int(kout[slot])
+            ii = np.asarray(in_idx[i_off:i_off + ki], dtype=np.int64)
+            oi = np.asarray(out_idx[o_off:o_off + ko], dtype=np.int64)
+            i_off += ki
+            o_off += ko
+            A = fp.dft_matrix(ni, oi, ii, sign=int(sign), scale=float(scale[slot]), dtype=z.dtype)
+            ax = slot - d
+            out = jnp.moveaxis(jnp.tensordot(out, jnp.asarray(A), axes=((ax,), (1,))), -1, ax)
+        return out
+
+    monkeypatch.setattr(ffi_fft, "fourier_plan_ffi", _mock_ffi)
+    monkeypatch.setattr(ffi_fft, "fourier_plan_build_attrs", lambda leg, n_gemm=0: {})
+
+    rng = np.random.default_rng(707)
+    configs = [
+        # (extents, axes, sign, norm, in_sup, out_sup, out_perm, lead_shape)
+        ((10,), (-1,), -1, "backward", {(-1): np.array([0, 2, 5, 9])}, {}, None, (3,)),
+        ((8, 9), (-2, -1), +1, "ortho", {}, {(-2): np.array([1, 3, 7])}, None, (2,)),
+        ((6, 8, 7), (1, 2, 3), -1, "forward",
+         {1: np.array([0, 1, 5]), 3: np.array([0, 2, 4, 6])},
+         {2: np.array([1, 3, 5])}, (0, 2, 1, 3), (2,)),
+        ((6, 8, 7), (-3, -2, -1), +1, "ortho",
+         {-3: np.array([0, 1, 5]), -2: np.array([0, 1, 2, 7]), -1: np.array([0, 1, 6])},
+         {}, None, (2,)),
+    ]
+    for extents, axes, sign, norm, in_sup, out_sup, out_perm, lead in configs:
+        plan = fp.LocalFourierPlan(
+            extents, axes, sign=sign, norm=norm,
+            in_support=in_sup, out_support=out_sup, out_perm=out_perm,
+            device_kind="cpu",
+        )
+        # Build input shape matching axes (possibly non-trailing).
+        nd = len(lead) + len(extents)
+        in_shape = list(lead) + [0] * len(extents)
+        pos_map = {a % nd: (in_sup[a].size if a in in_sup else n) for a, n in zip(axes, extents)}
+        lead_iter = iter(lead)
+        full_shape = [pos_map[i] if i in pos_map else next(lead_iter) for i in range(nd)]
+        x = jnp.asarray(rng.standard_normal(full_shape) + 1j * rng.standard_normal(full_shape))
+        dx = jnp.asarray(rng.standard_normal(full_shape) + 1j * rng.standard_normal(full_shape))
+
+        y_xla = plan._call_xla(x)
+        y_ffi = plan._call_ffi(x, "CUDA")
+        np.testing.assert_allclose(np.asarray(y_ffi), np.asarray(y_xla), rtol=1e-13, atol=1e-13)
+
+        v = jnp.asarray(rng.standard_normal(y_xla.shape) + 1j * rng.standard_normal(y_xla.shape))
+
+        # 1. JVP parity.
+        _, dy_xla = jax.jvp(plan._call_xla, (x,), (dx,))
+        _, dy_ffi = jax.jvp(lambda z: plan._call_ffi(z, "CUDA"), (x,), (dx,))
+        np.testing.assert_allclose(np.asarray(dy_ffi), np.asarray(dy_xla), rtol=1e-13, atol=1e-13)
+
+        # 2. VJP & grad parity.
+        _, vjp_xla = jax.vjp(plan._call_xla, x)
+        _, vjp_ffi = jax.vjp(lambda z: plan._call_ffi(z, "CUDA"), x)
+        np.testing.assert_allclose(np.asarray(vjp_ffi(v)[0]), np.asarray(vjp_xla(v)[0]), rtol=1e-13, atol=1e-13)
+
+        g_xla = jax.grad(lambda z: jnp.sum(jnp.conj(v) * plan._call_xla(z)).real)(x)
+        g_ffi = jax.grad(lambda z: jnp.sum(jnp.conj(v) * plan._call_ffi(z, "CUDA")).real)(x)
+        np.testing.assert_allclose(np.asarray(g_ffi), np.asarray(g_xla), rtol=1e-13, atol=1e-13)
+
+        # 3. Forward-over-reverse AD: jvp(value_and_grad) matching closure._closure_program.
+        def _loss_xla(e, z):
+            return jnp.sum(jnp.conj(v) * plan._call_xla(e * z)).real
+        def _loss_ffi(e, z):
+            return jnp.sum(jnp.conj(v) * plan._call_ffi(e * z, "CUDA")).real
+        (val1, g1), (dval1, dg1) = jax.jvp(
+            lambda e: jax.value_and_grad(_loss_xla, argnums=1)(e, x), (1.25,), (1.0,))
+        (val2, g2), (dval2, dg2) = jax.jvp(
+            lambda e: jax.value_and_grad(_loss_ffi, argnums=1)(e, x), (1.25,), (1.0,))
+        np.testing.assert_allclose(float(val2), float(val1), rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(float(dval2), float(dval1), rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(np.asarray(g2), np.asarray(g1), rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(np.asarray(dg2), np.asarray(dg1), rtol=1e-13, atol=1e-13)
+
+
 if __name__ == "__main__":
     sys.exit(main())

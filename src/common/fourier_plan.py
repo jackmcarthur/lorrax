@@ -641,6 +641,35 @@ class LocalFourierPlan:
             x = jnp.transpose(x, [a % nd for a in self.out_perm])
         return x
 
+    def _trailing_transpose_plan(self, cols):
+        """Cached transpose plan on trailing axes (swapped supports, same sign and scale)."""
+        cache = getattr(self, "_transpose_cache", None)
+        if cache is None:
+            cache = {}
+            self._transpose_cache = cache
+        key = tuple(
+            (int(c[0]), bool(c[3]), bool(c[4]),
+             c[1].tobytes() if c[3] else b"",
+             c[2].tobytes() if c[4] else b"")
+            for c in cols
+        )
+        tp = cache.get(key)
+        if tp is None:
+            if any(c[4] and np.unique(c[2]).size != c[2].size for c in cols):
+                return None
+            d = len(cols)
+            t_axes = tuple(range(-d, 0))
+            t_extents = tuple(int(c[0]) for c in cols)
+            t_in = {ax: c[2] for ax, c in zip(t_axes, cols) if c[4]}
+            t_out = {ax: c[1] for ax, c in zip(t_axes, cols) if c[3]}
+            tp = LocalFourierPlan(
+                t_extents, t_axes, sign=self.sign, norm=self.norm,
+                dtype=self.dtype, in_support=t_in, out_support=t_out,
+                device_kind=self.device_kind,
+            )
+            cache[key] = tp
+        return tp
+
     def _call_ffi(self, x, leg, *, pre_kvecs=None, post_kvecs=None,
                   pre_phase_sign: int = 1, post_phase_sign: int = 1):
         """A device leg (``leg``, a key of ``ffi.fft.FOURIER_PLAN_TARGETS``): the transform
@@ -692,16 +721,23 @@ class LocalFourierPlan:
                fourier_plan_build_attrs(leg, n_gemm=self._n_gemm)),
         )
         if pre_arg is None and post_arg is None:
-            @jax.custom_jvp
-            def _linear_ffi(z):
+            def _fwd(_, z):
                 return fourier_plan_ffi(z, **ffi_kw)
 
-            @_linear_ffi.defjvp
-            def _linear_ffi_jvp(primals, tangents):
-                (z,), (z_dot,) = primals, tangents
-                return _linear_ffi(z), _linear_ffi(z_dot)
+            def _trans(_, ct):
+                t_plan = self._trailing_transpose_plan(cols)
+                if t_plan is not None:
+                    return (t_plan._call_ffi(ct, leg) if leg in t_plan._build
+                            else t_plan._call_xla(ct))
+                out = ct
+                for i, c in enumerate(cols):
+                    ax = i - len(cols)
+                    A = dft_matrix(c[0], c[2], c[1], sign=self.sign,
+                                   scale=_axis_scale(c[0], self.sign, self.norm), dtype=self.dtype)
+                    out = jnp.moveaxis(jnp.tensordot(out, jnp.asarray(A), axes=((ax,), (0,))), -1, ax)
+                return out
 
-            y = _linear_ffi(x)
+            y = jax.custom_derivatives.linear_call(_fwd, _trans, (), x)
         else:
             y = fourier_plan_ffi(x, pre_kvecs=pre_arg, post_kvecs=post_arg, **ffi_kw)
         if phys != trailing:
