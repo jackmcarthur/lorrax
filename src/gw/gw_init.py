@@ -2975,7 +2975,30 @@ def _prepare_fresh_parent_faces(
             int(band_slices.b3),
             int(getattr(wfn, "physical_density_band_stop", 0) or 0),
         )
-        _hartree_nb = min(_hartree_nb, int(wfn.nbands))
+        if bool(getattr(getattr(cfg, "screening", None), "w_band_tail", False)):
+            _broad_ry = float(getattr(cfg, "occ_broadening_ry", 0.0) or 0.0)
+            _sm_family = getattr(cfg, "occ_smearing_family", None)
+            if _broad_ry > 0.0 and _sm_family in ("fd", "mp1"):
+                from .gw_config import infer_material_class
+                if infer_material_class(wfn.occs) == "metal":
+                    from psp.dft_scalars import spin_degeneracy_factor
+                    from .efermi import OccupationState, band_in_occupation_window
+                    _nb_sm = min(int(band_slices.b4_logical), int(wfn.nbands))
+                    _e_ry = np.asarray(wfn.energies[0, :, :_nb_sm], dtype=np.float64)
+                    _kw = np.asarray(wfn.kweights, dtype=np.float64)
+                    _occ_st = OccupationState.solve_smearing(
+                        _e_ry, _kw / _kw.sum(), float(wfn.num_electrons), _broad_ry,
+                        family=_sm_family,
+                        state_capacity=spin_degeneracy_factor(wfn),
+                        clamp_tol=float(cfg.occupation_clamp_tol),
+                    )
+                    _f_sm = np.asarray(_occ_st.f_kn, dtype=np.float64)
+                    _occ_m = (np.abs(_f_sm) > 1.0e-10) | np.asarray(
+                        band_in_occupation_window(_f_sm), dtype=bool)
+                    _occ_c = np.flatnonzero(_occ_m.any(axis=0))
+                    if _occ_c.size > 0:
+                        _hartree_nb = max(_hartree_nb, int(_occ_c.max()) + 1)
+        _hartree_nb = min(_hartree_nb, int(band_slices.b4_logical), int(wfn.nbands))
     preloaded_current = None
     _owned_zstores_init: list = []
 

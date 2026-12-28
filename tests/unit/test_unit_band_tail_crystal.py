@@ -301,8 +301,9 @@ def test_projector_rows_local_only_species_and_tight_box_nyquist(tmp_path):
 
 def test_sphere_radii_skew_cell_missing_kkbeta_and_clamping(monkeypatch, caplog):
     """P0-3: exact shortest lattice vector on skew cell, missing kkbeta fallback, clamp warning & gate."""
-    from gw.band_tail_crystal import _shortest_lattice_vector, _species_reach, _sphere_radii
+    from gw.band_tail_crystal import _shortest_lattice_vector, _sphere_radii
     import psp.species as psp_species
+    from psp.species import projector_reach
 
     # Skew cell where a2 - 3*a1 = (0, 3, 0) has length 3.0, missed by {-1, 0, 1} (min = 4.0).
     avec = np.array([[4.0, 0.0, 0.0], [12.0, 3.0, 0.0], [0.0, 0.0, 10.0]])
@@ -311,17 +312,17 @@ def test_sphere_radii_skew_cell_missing_kkbeta_and_clamping(monkeypatch, caplog)
     r_grid = np.linspace(0.0, 80.0, 801)
     beta_r = np.where(r_grid <= 1.2 + 1e-12, np.exp(-r_grid**2), 0.0)[None, :]
     sp_no_kb = SimpleNamespace(z_atomic=14, n_proj=1, r=r_grid, beta_r=beta_r, kkbeta=len(r_grid))
-    assert _species_reach(sp_no_kb) == pytest.approx(1.2)
+    assert projector_reach(sp_no_kb) == pytest.approx(1.2)
     sp_local = SimpleNamespace(z_atomic=1, n_proj=0, r=r_grid, beta_r=np.zeros((0, len(r_grid))),
                                kkbeta=len(r_grid))
-    assert _species_reach(sp_local) == 0.0
+    assert projector_reach(sp_local) == 0.0
 
     monkeypatch.setattr(psp_species, "extract_species", lambda _: [sp_no_kb])
     wfn = SimpleNamespace(atom_crys=np.array([[0.0, 0.0, 0.0]]), atom_types=np.array([14]),
                           ecutwfc=25.0)
     with caplog.at_level("WARNING"):
         caplog.clear()
-        radii = _sphere_radii(wfn, {}, np.array([[0.0, 0.0, 0.0]]), avec)
+        radii = _sphere_radii(wfn, {}, np.array([[0.0, 0.0, 0.0]]), avec, atom_z=wfn.atom_types)
     assert radii[0] == pytest.approx(1.5 - 1e-6)
     assert [r.lorrax["id"] for r in caplog.records] == ["w_band_tail_sphere_clamped"]
 
@@ -330,23 +331,27 @@ def test_sphere_radii_skew_cell_missing_kkbeta_and_clamping(monkeypatch, caplog)
     sp_wide = SimpleNamespace(z_atomic=14, n_proj=1, r=r_grid, beta_r=beta_wide, kkbeta=len(r_grid))
     monkeypatch.setattr(psp_species, "extract_species", lambda _: [sp_wide])
     with pytest.raises(ValueError, match="GATE band_tail_sphere"):
-        _sphere_radii(wfn, {}, np.array([[0.0, 0.0, 0.0]]), avec)
+        _sphere_radii(wfn, {}, np.array([[0.0, 0.0, 0.0]]), avec, atom_z=wfn.atom_types)
 
 
 def test_validate_hamiltonian_inputs_gates(tmp_path, cpu_mesh_1x1):
-    """P0-4: refuse 0D, USPP/PAW, non-PBE UPF functional, and QE XML vdW/dftU extensions."""
-    from gw.band_tail_crystal import _validate_hamiltonian_inputs
+    """P0-4: shared validate_pbe_hamiltonian_inputs refuses 0D, USPP/PAW, non-PBE UPF, and QE XML dftU."""
+    from psp.operator_checks import validate_pbe_hamiltonian_inputs
 
     ok_start = SimpleNamespace(is_hybrid=False, dft_functional="", xml_path=None)
     ok_pp = {"Si": SimpleNamespace(pp_header=SimpleNamespace(
         pseudo_type="NC", is_ultrasoft=False, is_paw=False, functional="PBE"))}
-    wfn = SimpleNamespace(resolve_qe_symmetry=lambda: None)
+    wfn = SimpleNamespace(resolve_qe_symmetry=lambda: None, hybrid_metadata=ok_start)
 
-    _validate_hamiltonian_inputs(wfn, ok_pp, ok_start, 3, cpu_mesh_1x1)
+    validate_pbe_hamiltonian_inputs(
+        wfn, ok_pp, dft_dim=3, mesh=cpu_mesh_1x1,
+        gate="w_band_tail_hamiltonian", fix="set w_band_tail = false")
 
     # 0D refused.
     with pytest.raises(ValueError, match="GATE w_band_tail_hamiltonian: got: 0D"):
-        _validate_hamiltonian_inputs(wfn, ok_pp, ok_start, 0, cpu_mesh_1x1)
+        validate_pbe_hamiltonian_inputs(
+            wfn, ok_pp, dft_dim=0, mesh=cpu_mesh_1x1,
+            gate="w_band_tail_hamiltonian", fix="set w_band_tail = false")
 
     # USPP and PAW refused.
     for bad_hdr in (
@@ -354,44 +359,54 @@ def test_validate_hamiltonian_inputs_gates(tmp_path, cpu_mesh_1x1):
         SimpleNamespace(pseudo_type="PAW", is_ultrasoft=False, is_paw=True, functional="PBE"),
     ):
         with pytest.raises(ValueError, match="GATE w_band_tail_hamiltonian: got: Si UPF"):
-            _validate_hamiltonian_inputs(
-                wfn, {"Si": SimpleNamespace(pp_header=bad_hdr)}, ok_start, 3, cpu_mesh_1x1)
+            validate_pbe_hamiltonian_inputs(
+                wfn, {"Si": SimpleNamespace(pp_header=bad_hdr)}, dft_dim=3, mesh=cpu_mesh_1x1,
+                gate="w_band_tail_hamiltonian", fix="set w_band_tail = false")
 
-    # Non-PBE UPF header when dft_functional == "" refused.
+    # Non-PBE UPF header refused.
     lda_pp = {"Si": SimpleNamespace(pp_header=SimpleNamespace(
         pseudo_type="NC", is_ultrasoft=False, is_paw=False, functional="PZ"))}
     with pytest.raises(ValueError, match="GATE w_band_tail_hamiltonian: got: Si UPF functional"):
-        _validate_hamiltonian_inputs(wfn, lda_pp, ok_start, 3, cpu_mesh_1x1)
+        validate_pbe_hamiltonian_inputs(
+            wfn, lda_pp, dft_dim=3, mesh=cpu_mesh_1x1,
+            gate="w_band_tail_hamiltonian", fix="set w_band_tail = false")
 
     # QE XML with dftU / vdW extension refused.
     xml_file = tmp_path / "data-file-schema.xml"
     xml_file.write_text("<qes><output><dft><functional>PBE</functional><dftU/></dft></output></qes>")
     ext_start = SimpleNamespace(is_hybrid=False, dft_functional="PBE", xml_path=str(xml_file))
+    wfn_ext = SimpleNamespace(resolve_qe_symmetry=lambda: None, hybrid_metadata=ext_start)
     with pytest.raises(ValueError, match="GATE w_band_tail_hamiltonian: got: QE run with dftU"):
-        _validate_hamiltonian_inputs(wfn, ok_pp, ext_start, 3, cpu_mesh_1x1)
+        validate_pbe_hamiltonian_inputs(
+            wfn_ext, ok_pp, dft_dim=3, mesh=cpu_mesh_1x1,
+            gate="w_band_tail_hamiltonian", fix="set w_band_tail = false")
 
 
 def test_qe_xc_extensions_enters_rank0_read_payload_unconditionally(monkeypatch, cpu_mesh_1x1):
-    """Critic 2 P1-1: _qe_xc_extensions enters rank0_read_payload unconditionally on all ranks
-    and never invokes resolve_qe_symmetry outside rank 0."""
+    """Critic 2 P1-1: validate_pbe_hamiltonian_inputs enters rank0_read_payload unconditionally on all
+    ranks and never invokes resolve_qe_symmetry outside rank 0."""
     import file_io.commit_state as commit_state
-    from gw.band_tail_crystal import _qe_xc_extensions
+    from psp.operator_checks import validate_pbe_hamiltonian_inputs
 
     calls = {"collective": 0, "resolve": 0}
 
     def _fake_rank0_read_payload(path, *, stage, read, mesh=None):
         calls["collective"] += 1
         # Simulate non-rank-0: do NOT execute read(); return broadcast value.
-        return ()
+        return (), False
 
     def _forbid_resolve_on_non_rank0():
         calls["resolve"] += 1
         raise AssertionError("resolve_qe_symmetry must only run inside rank0_read_payload")
 
     monkeypatch.setattr(commit_state, "rank0_read_payload", _fake_rank0_read_payload)
-    wfn = SimpleNamespace(resolve_qe_symmetry=_forbid_resolve_on_non_rank0, filename="WFN.h5")
     start = SimpleNamespace(is_hybrid=False, dft_functional="PBE", xml_path=None)
-    assert _qe_xc_extensions(wfn, start, cpu_mesh_1x1) == ()
+    wfn = SimpleNamespace(
+        resolve_qe_symmetry=_forbid_resolve_on_non_rank0, filename="WFN.h5",
+        hybrid_metadata=start)
+    validate_pbe_hamiltonian_inputs(
+        wfn, {}, dft_dim=3, mesh=cpu_mesh_1x1,
+        gate="w_band_tail_hamiltonian", fix="set w_band_tail = false")
     assert calls["collective"] == 1 and calls["resolve"] == 0
 
 
@@ -494,11 +509,6 @@ def test_crystal_to_host_and_to_device_deduplicate_aliased_arrays(monkeypatch, c
     deleted_ptrs: set[int] = set()
     consumed: set[int] = set()
 
-    class _FakeSpill:
-        def __init__(self, arr):
-            self.arr = np.asarray(arr)
-            self.shards = [(0, self.arr)]
-
     def _buf_key(arr):
         return int(arr.unsafe_buffer_pointer()) if hasattr(arr, "unsafe_buffer_pointer") else id(arr)
 
@@ -507,18 +517,19 @@ def test_crystal_to_host_and_to_device_deduplicate_aliased_arrays(monkeypatch, c
             raise RuntimeError(f"Array has been deleted with shape={arr.shape}")
         if delete:
             deleted_ptrs.add(_buf_key(arr))
-        return _FakeSpill(arr)
+        arr_np = np.asarray(arr)
+        return collectives.HostSpill(arr_np.shape, None, [(0, arr_np)])
 
     def _fake_restore(handle, *, consume=False):
         if id(handle) in consumed:
             raise RuntimeError("HostSpill already consumed")
         if consume:
             consumed.add(id(handle))
-        return jnp.asarray(handle.arr)
+        return jnp.asarray(handle.shards[0][1])
 
     monkeypatch.setattr(collectives, "spill_to_host", _fake_spill)
     monkeypatch.setattr(collectives, "restore_from_host", _fake_restore)
-    monkeypatch.setattr(collectives, "is_host_spill", lambda x: isinstance(x, _FakeSpill))
+    monkeypatch.setattr(collectives, "is_host_spill", lambda x: isinstance(x, collectives.HostSpill))
 
     levels = Levels(np.zeros((1, 2)), np.zeros((1, 2)), np.ones((1, 2)), np.ones((1, 2)),
                     None, 1.0, 2.0, 2, 2, 2.0)
@@ -703,8 +714,9 @@ def test_r2_lane5_orbital_dev_cache_atom_states_spill_and_couplings_is_real(
         width, 2, np.zeros(n_b, dtype=int), np.arange(n_b, dtype=int))
     blocks.own = [(0, coeff_all[:width]), (0, coeff_all[width:])]
     assert blocks._can_pair_real_gamma(ham) is True
-    assert blocks._can_pair_real_gamma(btm.Hamiltonian(ham.g_cart, ham.cart, ham.v_loc, proj_cached_false)) is False
-    assert blocks._can_pair_real_gamma(btm.Hamiltonian(ham.g_cart, ham.cart, ham.v_loc, proj_uncached_cplx)) is False
+    assert ham.v_scf is ham.v_loc
+    assert blocks._can_pair_real_gamma(btm.Hamiltonian(ham.g_cart, ham.cart, ham.v_scf, proj_cached_false)) is False
+    assert blocks._can_pair_real_gamma(btm.Hamiltonian(ham.g_cart, ham.cart, ham.v_scf, proj_uncached_cplx)) is False
 
     # Running density populates device cache once; tables reuses it; to_host frees it cleanly.
     rho = blocks.density(occ, 10.0, 2.0)
@@ -896,3 +908,172 @@ def test_r3_lane3_table_single_compile_crystal_shared_buf_and_fused_scf(
     want_op = np.einsum("xg,stxy,yh->sgth", np.conj(z_ref),
                         np.asarray(build_dense_E_super(setup)), z_ref)
     np.testing.assert_allclose(got_op, want_op, atol=1e-12 * np.abs(want_op).max())
+
+
+def test_read_levels_mp1_negative_lobes_and_multiplet_closed_window(monkeypatch):
+    """P0 MP1 fix: negative MP1 smearing lobes above E_F are kept and levels.window is multiplet-closed."""
+    from common.units import RYD_TO_EV
+    from gw import _bank_quadrature
+    from gw.band_tail_crystal import TRIAL_WINDOW_EV, read_levels
+
+    n_k, n_logical = 2, 12
+    reach = TRIAL_WINDOW_EV / RYD_TO_EV
+    # Bands 0..3 occupied (-0.4..0.0 Ry), band 4 empty (+0.1 Ry) with negative MP1 lobe,
+    # band 5 empty (+0.25 Ry) with tiny negative MP1 lobe (-2e-4),
+    # bands 6 & 7 form an exact degenerate doublet straddling bottom + reach!
+    bottom = 0.1
+    e_row = np.array([
+        -0.4, -0.2, -0.1, 0.0, 0.1, 0.25,
+        bottom + reach - 2.0e-8, bottom + reach + 2.0e-8,
+        1.5, 2.0, 2.5, 3.0,
+    ], dtype=np.float64)
+    energy = np.tile(e_row, (n_k, 1))
+    f = np.zeros_like(energy)
+    f[:, :4] = 1.0
+    f[:, 4] = -0.02
+    f[:, 5] = -2.0e-4   # negative MP1 lobe above E_F (|f| > 1e-10)
+    scf = np.ones((n_k, 4), dtype=np.float64)
+    wfn = SimpleNamespace(nbands=n_logical, physical_density_occupations=lambda k: scf)
+    wfns = SimpleNamespace(slices=SimpleNamespace(b4_logical=n_logical))
+    monkeypatch.setattr(
+        _bank_quadrature, "response_weights",
+        lambda *_: (energy, f, 1.0 - f, 0.0, dict(band_start=0, band_stop=n_logical)),
+    )
+    meta = SimpleNamespace(b_id_4_sigma_user=n_logical)
+
+    # 1. With n_external=0: band 5 (negative MP1 lobe) MUST be retained (n_occ == 6 > 4).
+    lv0 = read_levels(wfns, wfn, meta, n_external=0)
+    assert lv0.energy.shape[1] == 6
+    assert lv0.occupation[0, 5] == pytest.approx(-2.0e-4)
+    assert lv0.top_ry == pytest.approx(0.0)
+    # edge_ry is measured from kept_top (band 5 = 0.25 Ry), NOT just top_ry (0.0 Ry).
+    assert lv0.edge_ry == pytest.approx(3.0 - 0.25)
+
+    # 2. With n_external=8: degenerate doublet (bands 6 & 7) straddling TRIAL_WINDOW_EV is kept intact!
+    lv8 = read_levels(wfns, wfn, meta, n_external=8)
+    assert lv8.window is not None
+    assert lv8.window[0, 6] > 0.0 and lv8.window[0, 7] > 0.0
+
+
+def test_load_orbital_blocks_reuses_retained_psi_g_nondestructively(
+    sodium, cpu_mesh_1x1, monkeypatch,
+):
+    """Zero-disk-read reuse of Stage 1 retained psi_G leaves Stage 3 Hartree's spill intact."""
+    from gw import hartree
+    from wfn_loader import IBZRows
+
+    wfn, energy_full, _ = sodium
+    sym = wfn.symmetry()
+    k_spec, kvecs_w, nk_star = hartree.star_wedge_kspec(wfn, sym)
+    nb_ret = 8
+    psi_ibz = jnp.asarray(
+        wfn.load_process_local(bands=(0, nb_ret), k=IBZRows(tuple(range(wfn.nkpts))), as_numpy=True),
+        dtype=jnp.complex128,
+    )
+    hartree.retain_occupied_psi_G(
+        wfn=wfn, k_domain="ibz", nb_logical=nb_ret,
+        bispinor=False, bispinor_lift=None, mesh=cpu_mesh_1x1, psi_G=psi_ibz,
+    )
+    try:
+        def _forbid_disk(*_a, **_kw):
+            raise AssertionError("load_orbital_blocks must reuse retained psi_G without disk reads")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(wfn, "load_process_local", _forbid_disk)
+            mp.setattr(wfn, "load", _forbid_disk)
+            blocks = load_orbital_blocks(
+                wfn, energy_full[:nk_star, :6], mesh=cpu_mesh_1x1, grid=tuple(int(n) for n in wfn.fft_grid),
+                per_orbital_bytes=1.0, k_spec=k_spec,
+            )
+        # Verify loaded coefficients match retained psi_G bit-for-bit.
+        rows = (np.arange(wfn.nkpts) if k_spec == "ibz" else np.asarray(k_spec.rows))
+        ref_np = np.asarray(psi_ibz)[rows, :6]
+        for step, (k_i, coeff) in enumerate(blocks.own):
+            sl = blocks.own_slots(step)
+            for j, b_id in enumerate(blocks.band_of[sl]):
+                if b_id >= 0:
+                    np.testing.assert_array_equal(coeff[j], ref_np[k_i, b_id])
+
+        # Stage 3 Hartree MUST still be able to consume the intact retained psi_G afterwards!
+        consumed = hartree._consume_retained_psi_G(
+            wfn=wfn, k_spec=k_spec, nb_load=6,
+            bispinor=False, bispinor_lift=None, mesh=cpu_mesh_1x1,
+        )
+        assert consumed is not None
+        np.testing.assert_allclose(np.asarray(consumed)[:, :6], ref_np, atol=0.0)
+    finally:
+        hartree.clear_retained_psi_G()
+
+
+def test_build_crystal_ibz_k_star_vs_full_bz_parity_on_sodium(sodium, cpu_mesh_1x1):
+    """End-to-end build_crystal(sym=sym) vs full-BZ (sym=None) parity on Na 3x3x3 BCC metal."""
+    from gw.band_tail_crystal import Levels, build_crystal
+    from symmetry_maps import symmetrize_band_tail_theta, symmetrize_scalar_fft_field
+
+    wfn, energy, scf = sodium
+    sym = wfn.symmetry()
+    grid = tuple(int(n) for n in wfn.fft_grid)
+    meta = SimpleNamespace(sys_dim=3, fft_grid=grid)
+    config = SimpleNamespace(input_dir=str(FIXTURES / "fixture_na"),
+                             _pseudo_dir=str(FIXTURES / "fixture_na"))
+    n = scf.shape[1]
+    win = np.ones_like(scf)
+    win *= scf.shape[0] / win.sum()
+    levels = Levels(
+        energy, energy[:, :n], scf, scf, win,
+        float(energy[scf > 1e-3].max()), 3.0, energy.shape[1], energy.shape[1], 3.0,
+    )
+    r_full, r_ibz = dict(seconds={}), dict(seconds={})
+    c_full = build_crystal(wfn, meta, config, levels, mesh_xy=cpu_mesh_1x1, receipt=r_full, sym=None)
+    c_ibz = build_crystal(wfn, meta, config, levels, mesh_xy=cpu_mesh_1x1, receipt=r_ibz, sym=sym)
+    try:
+        assert r_full["k_star_used"] is False and r_full["nk_star"] == 27
+        assert r_ibz["k_star_used"] is True and r_ibz["nk_star"] == 4 and r_ibz["nk_full"] == 27
+        assert c_ibz.k_star is not None and c_ibz.k_star.needs_spatial_sym is True
+        # V_scf parity against symmetrized full-BZ V_scf (projects out ~0.12 Ry even-box Nyquist
+        # V_loc/V_xc asymmetry and ~4e-10 QE Davidson little-group noise).
+        v_full_sym = np.asarray(symmetrize_scalar_fft_field(np.asarray(c_full.hamiltonian.v_scf), sym))
+        np.testing.assert_allclose(
+            np.asarray(c_ibz.hamiltonian.v_scf), v_full_sym,
+            rtol=1e-7, atol=1e-8,
+        )
+        # Real-space theta tables: Nyquist-free columns (0..4, 9..14) match symmetrized full-BZ to <1e-13!
+        clean_cols = [0, 1, 2, 3, 4, 9, 10, 11, 12, 13, 14]
+        for s_idx in range(2):
+            th_full = np.asarray(c_full.sets[s_idx].theta)
+            th_full_sym = np.asarray(symmetrize_band_tail_theta(th_full, sym, grid))
+            th_ibz = np.asarray(c_ibz.sets[s_idx].theta)
+            np.testing.assert_allclose(
+                th_ibz[:, clean_cols], th_full_sym[:, clean_cols],
+                rtol=1e-12, atol=1e-12 * float(np.abs(th_full_sym[:, clean_cols]).max()),
+            )
+            # Even-box Nyquist-touched columns (5..8, 15) still agree closely with full-BZ.
+            np.testing.assert_allclose(
+                th_ibz, th_full_sym,
+                rtol=1e-3, atol=1e-3 * float(np.abs(th_full_sym).max()),
+            )
+            # Full nonlocal kernel operator B @ K @ B^T on atom sphere matches within _KERNEL_TOL.
+            bf = np.asarray(c_full.atoms.basis)
+            bi = np.asarray(c_ibz.atoms.basis)
+            kf = np.asarray(c_full.sets[s_idx].kernel)
+            ki = np.asarray(c_ibz.sets[s_idx].kernel)
+            idx_f = np.asarray(c_full.atoms.index)[0]
+            idx_i = np.asarray(c_ibz.atoms.index)[0]
+            if np.array_equal(np.sort(idx_f), np.sort(idx_i)):
+                pos_f = {int(v): p for p, v in enumerate(idx_f)}
+                perm_fi = np.array([pos_f[int(v)] for v in idx_i], dtype=np.int32)
+                for kap in range(3):
+                    op_f = bf[0, perm_fi] @ kf[kap, 0] @ bf[0, perm_fi].T
+                    op_i = bi[0] @ ki[kap, 0] @ bi[0].T
+                    rel_frob = float(np.linalg.norm(op_i - op_f) / max(1.0e-30, float(np.linalg.norm(op_f))))
+                    # sphere_kernels gate is 10 * _KERNEL_TOL = 1e-2 (kap=2 also reflects 0.12 Ry
+                    # Nyquist V_xc asymmetry in full-BZ's unsymmetrized h_0^2 beta).
+                    assert rel_frob < 1e-2, f"set {s_idx} kap {kap} rel_frob={rel_frob:.3e}"
+        # Residual and nonlocal energy parity (within _KERNEL_TOL = 1e-3)
+        assert abs(r_ibz["hamiltonian_residual_ry"]) < 1e-3
+        assert r_ibz["hamiltonian_residual_rms_ry"] == pytest.approx(r_full["hamiltonian_residual_rms_ry"], rel=1e-3)
+        assert r_ibz["nonlocal_energy_ry"] == pytest.approx(r_full["nonlocal_energy_ry"], rel=1e-3)
+        assert r_ibz["orbital_remainder_ry"] == pytest.approx(r_full["orbital_remainder_ry"], rel=1e-3)
+    finally:
+        c_full.release()
+        c_ibz.release()

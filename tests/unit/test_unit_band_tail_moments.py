@@ -1344,7 +1344,7 @@ def test_r3_lane3_ill_conditioned_atom_kernel_qr_overlap_cap_and_nan_metrics(mon
                          NamedSharding(cpu_mesh_2x2, P(("x", "y"), None)))
     summed = btm._reduce_sum_vec_program(cpu_mesh_2x2)(vec)
     assert not vec.is_deleted()
-    np.testing.assert_allclose(np.asarray(summed)[0], np.arange(12, dtype=np.float64).reshape(4, 3).sum(axis=0))
+    np.testing.assert_allclose(np.asarray(summed), np.arange(12, dtype=np.float64).reshape(4, 3).sum(axis=0))
 
     # 5. Finding A: dev_cap allows a_batch == n_own fused call even when work_per_atom > TILE_BYTES.
     toy = _toy(1)
@@ -1712,3 +1712,145 @@ def test_r4_atom_state_values_tile_units_equal_width_chunking(monkeypatch):
         got = btm.atom_state_values(jnp.asarray(pull), states)
     assert len(seen_shapes) >= 2 and len(set(seen_shapes)) == 1, seen_shapes
     np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13 * np.abs(ref).max())
+
+
+def test_wyckoff_sphere_kernels_multirank_simulation_and_equivariance():
+    """Wyckoff sphere_kernels matches full-BZ across P=1 and simulated P=4 atom splits (including dummy ranks)."""
+    from types import SimpleNamespace
+    from common import collectives
+    from symmetry_maps import (
+        SymMaps,
+        build_wyckoff_atom_orbits,
+        recover_atomic_space_group,
+        star_wedge_rows,
+        symmetrized_sphere_points,
+    )
+
+    # Si-diamond Fd-3m: 2 atoms in 1 Wyckoff orbit, 48 spatial ops, 2x2x2 k-grid.
+    a = 8.0
+    avec = 0.5 * a * np.array([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]], dtype=np.float64)
+    bvec = 2.0 * np.pi * np.linalg.inv(avec).T
+    atom_crys = np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]], dtype=np.float64)
+    atom_z = np.array([14, 14], dtype=np.int32)
+    grid = (8, 8, 8)
+    n_r = int(np.prod(grid))
+    R, _, tau_frac = recover_atomic_space_group(avec, atom_crys, atom_z)
+    n_spatial = int(R.shape[0])
+    assert n_spatial == 48
+
+    kg = np.array([2, 2, 2], dtype=np.int32)
+    kx, ky, kz = np.meshgrid(np.arange(2) / 2.0, np.arange(2) / 2.0, np.arange(2) / 2.0, indexing="ij")
+    full_kpts = np.stack([kx.ravel(), ky.ravel(), kz.ravel()], axis=1)
+    ops_k = np.concatenate([np.transpose(R, (0, 2, 1)), -np.transpose(R, (0, 2, 1))], axis=0)
+    seen = np.zeros(len(full_kpts), dtype=bool)
+    ibz_rows = []
+    for idx in range(len(full_kpts)):
+        if seen[idx]:
+            continue
+        ibz_rows.append(idx)
+        imgs = np.mod(full_kpts[idx] @ np.transpose(ops_k, (0, 2, 1)), 1.0)
+        for img in imgs:
+            d = full_kpts - img[None, :]
+            d -= np.rint(d)
+            seen[np.flatnonzero(np.max(np.abs(d), axis=1) < 1.0e-6)] = True
+    wfn_stub = SimpleNamespace(
+        trs_holds=True, ntran=n_spatial, nspinor=1, sym_matrices=R.astype(np.int32),
+        translations=(2.0 * np.pi) * tau_frac, avec=avec, bvec=bvec, kgrid=kg,
+        shift=np.zeros(3), nkpts=len(ibz_rows), kpoints=full_kpts[ibz_rows],
+        atom_crys=atom_crys, atom_types=atom_z,
+    )
+    sym = SymMaps(wfn_stub)
+    _, irr_idx_wedge = star_wedge_rows(sym)
+    orbits = build_wyckoff_atom_orbits(sym, atom_crys, atom_z, grid)
+    assert orbits.reps == (0,)
+    sym_spheres = symmetrized_sphere_points(orbits, atom_crys, avec, np.array([2.2, 2.2]), grid)
+    n_s = int(sym_spheres.index.shape[1])
+
+    # Build space-group-invariant projectors on sym_spheres and random star-wedge u_star.
+    rng = np.random.default_rng(1234)
+    n_beta = 4
+    g3_axes = [np.rint(np.fft.fftfreq(n) * n).astype(np.int32) for n in grid]
+    G3 = np.stack(np.meshgrid(*g3_axes, indexing="ij"), axis=-1)
+    nyq = ((2 * np.abs(G3[..., 0]) == grid[0])
+           | (2 * np.abs(G3[..., 1]) == grid[1])
+           | (2 * np.abs(G3[..., 2]) == grid[2]))
+    G2_box = np.sum((G3 @ bvec) ** 2, axis=-1)
+    g_proj = G3[(~nyq) & (G2_box <= 0.99 * float(np.max(G2_box[~nyq])))]
+    cells_p = np.ravel_multi_index(tuple((g_proj % np.asarray(grid)).T), grid).astype(np.int32)
+    g_cart = g_proj.astype(np.float64) @ bvec
+    env_p = np.exp(-0.25 * np.sum(g_cart ** 2, axis=1))
+    z_all = np.empty((2, n_beta, g_proj.shape[0]), dtype=np.complex128)
+    for a_i in range(2):
+        ph = np.exp(-2j * np.pi * (g_proj @ atom_crys[a_i]))
+        z_all[a_i, 0] = ph * env_p
+        for mu in range(3):
+            z_all[a_i, 1 + mu] = 1j * ph * g_cart[:, mu] * env_p
+    e_diag = np.diag([0.7, -0.3, -0.3, -0.3]).astype(np.complex128)
+    couplings = np.broadcast_to(e_diag[None, None, None], (2, 1, 1, n_beta, n_beta)).copy()
+    v_zero = jnp.zeros(grid, dtype=jnp.float64)
+    b_dev, c_dev = btm.nonlocal_powers_batch(
+        jnp.asarray(z_all), cells_p, couplings, v_zero,
+        cart=bvec, indices=sym_spheres.index, counts=sym_spheres.counts, z_is_real=True,
+    )
+    n_k_star, n_b = len(ibz_rows), 4
+    k_crys_star = full_kpts[ibz_rows]
+    k_of = np.repeat(np.arange(n_k_star, dtype=np.int32), n_b)
+    band_of = np.tile(np.arange(n_b, dtype=np.int32), n_k_star)
+    eps = np.linspace(-0.5, 0.5, n_k_star * n_b)
+    star_counts = np.bincount(irr_idx_wedge, minlength=n_k_star).astype(np.float64)
+    w_star = np.repeat(star_counts, n_b)[None, :] / float(len(full_kpts))
+    u_star = (rng.standard_normal((2, 2, n_k_star * n_b, 1, n_s))
+              + 1j * rng.standard_normal((2, 2, n_k_star * n_b, 1, n_s)))
+    u_star[:, :, :, :, sym_spheres.counts[0]:] = 0.0
+
+    # P=1 Wyckoff run
+    own_p1 = btm.OwnAtoms((0, 1), sym_spheres.index, sym_spheres.position, b_dev, c_dev)
+    bas_w, ker_w, _, _ = btm.sphere_kernels(
+        (k_crys_star, k_of, eps, jnp.asarray(u_star)), own_p1,
+        n_atoms=2, n_r=n_r, e_ref=1.0, n_s=n_s, weights=w_star,
+        band_of=band_of, sym_spheres=sym_spheres, orbits=orbits, tol=1.0e-5,
+    )
+    b_w = np.asarray(bas_w.basis)
+    k_w = np.asarray(ker_w)
+    # Exact Wyckoff equivariance: atom 1 basis == permuted atom 0 basis, kernels identical.
+    t1 = int(orbits.op_from_rep[1])
+    np.testing.assert_array_equal(b_w[1], b_w[0, sym_spheres.perm[t1, 1, :], :])
+    np.testing.assert_array_equal(k_w[:, :, 1], k_w[:, :, 0])
+
+    # Explicit dense reference: compute star kernel K_star[b] for each atom b and average over all 48 ops!
+    bas_s, ker_s, _, _ = btm.sphere_kernels(
+        (k_crys_star, k_of, eps, jnp.asarray(u_star)), own_p1,
+        n_atoms=2, n_r=n_r, e_ref=1.0, n_s=n_s, weights=w_star,
+        band_of=band_of, tol=1.0e-6,
+    )
+    b_s, k_s = np.asarray(bas_s.basis), np.asarray(ker_s)
+    for kap in range(3):
+        k_star_ops = [b_s[b] @ k_s[0, kap, b] @ b_s[b].T for b in range(2)]
+        for a_i in range(2):
+            ref_op = np.zeros((n_s, n_s), dtype=np.float64)
+            for s_op in range(n_spatial):
+                b_src = int(orbits.inv_atom_map[s_op, a_i])
+                p_sa = sym_spheres.perm[s_op, a_i, :]
+                ref_op += k_star_ops[b_src][np.ix_(p_sa, p_sa)]
+            ref_op /= float(n_spatial)
+            got_op = b_w[a_i] @ k_w[0, kap, a_i] @ b_w[a_i].T
+            np.testing.assert_allclose(
+                got_op, ref_op, rtol=1e-5, atol=1e-5 * max(1.0, float(np.abs(ref_op).max())),
+            )
+
+    # Verify dummy padded atom slots (as on P=4 with n_atoms=2 < 4) leave Wyckoff result invariant!
+    idx_pad4 = np.concatenate([sym_spheres.index, np.zeros((2, n_s), dtype=np.int32)], axis=0)
+    pos_pad4 = np.concatenate([sym_spheres.position, np.zeros((2, n_s, 3), dtype=np.float64)], axis=0)
+    b_pad4 = jnp.concatenate([b_dev, jnp.zeros_like(b_dev)], axis=0)
+    c_pad4 = jnp.concatenate([c_dev, jnp.zeros_like(c_dev)], axis=0)
+    u_pad4 = jnp.concatenate([jnp.asarray(u_star), jnp.zeros_like(jnp.asarray(u_star))], axis=0)
+    own_pad4 = btm.OwnAtoms((0, 1, None, None), idx_pad4, pos_pad4, b_pad4, c_pad4)
+    bas_p4, ker_p4, _, _ = btm.sphere_kernels(
+        (k_crys_star, k_of, eps, u_pad4), own_pad4,
+        n_atoms=2, n_r=n_r, e_ref=1.0, n_s=n_s, weights=w_star,
+        band_of=band_of, sym_spheres=sym_spheres, orbits=orbits, tol=1.0e-5,
+    )
+    np.testing.assert_allclose(np.asarray(bas_p4.basis), b_w, atol=1e-13)
+    np.testing.assert_allclose(np.asarray(ker_p4), k_w, atol=1e-13)
+    assert hasattr(collectives, "broadcast_from_process")
+

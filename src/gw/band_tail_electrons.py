@@ -27,10 +27,12 @@ the ISDF Sigma.  Theory and tests: docs/theory/band-tail.md.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import inspect
 from math import comb
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from common import timing
@@ -122,22 +124,69 @@ def _finish_and_fold_pull(acc, crystal, mesh_xy):
     return table, kernel
 
 
+@lru_cache(maxsize=4)
+def _symmetrize_atom_pull_program():
+    """Dual spatial Reynolds average of pulled per-atom kernels ``(e, 3, n_at, r, r)``."""
+    def _run(p_raw, b_full, atom_map, forward_perm):
+        def _step(acc, item):
+            a_map_t, fperm_t = item                                 # (n_at,), (n_at, n_s)
+            b_target = b_full[a_map_t]                              # (n_at, n_s, r)
+            b_shifted = jax.vmap(lambda bt, fp: bt[fp])(b_target, fperm_t)
+            t_mat = jnp.einsum("bjr,bjq->brq", b_full, b_shifted)
+            p_a = jnp.take(p_raw, a_map_t, axis=2)                  # (e, 3, n_at, r, r)
+            tmp = jnp.einsum("brp,ekbpq->ekbrq", t_mat, p_a)
+            term = jnp.einsum("ekbrq,bsq->ekbrs", tmp, t_mat)
+            return acc + term, None
+
+        acc, _ = jax.lax.scan(_step, jnp.zeros_like(p_raw), (atom_map, forward_perm))
+        return acc / jnp.asarray(atom_map.shape[0], dtype=p_raw.dtype)
+
+    return jax.jit(_run)
+
+
 def _closure_part(tail, acc, irr_idx, mesh_xy):
     """``(1/N_k) sum_q sum_l Tr[S_l <F psi_n|(H-E)^l|F psi_n>]`` and its derivative in X."""
     from common.collectives import process_count, psum_replicate
     crystal = tail.crystal
     blocks, ham = crystal.blocks, crystal.hamiltonian
+    k_star = getattr(crystal, "k_star", None)
     table_rep, kernel_rep = _finish_and_fold_pull(acc, crystal, mesh_xy)
+    table_eval = None
+    kernel = None
     try:
         try:
-            x = blocks.values(here(table_rep), ham)
+            table_raw = here(table_rep)
+            if k_star is not None and k_star.needs_spatial_sym:
+                from symmetry_maps import symmetrize_band_tail_pull
+                table_eval = symmetrize_band_tail_pull(table_raw, k_star.sym, crystal.grid)
+                if table_eval is not table_raw:
+                    safe_delete(table_rep)
+                    table_rep = None
+            else:
+                table_eval = table_raw
+            x = blocks.values(table_eval, ham)
         finally:
-            safe_delete(table_rep)
+            safe_delete(table_rep, table_eval)
+            table_rep = None
+            table_eval = None
             rel_cache = getattr(blocks, "release_device_cache", None)
             if callable(rel_cache):
                 rel_cache()
         if crystal.atoms is not None and kernel_rep is not None:
-            kernel = here(kernel_rep)
+            kernel_raw = here(kernel_rep)
+            if (k_star is not None and k_star.needs_spatial_sym
+                    and k_star.orbits is not None and k_star.sym_spheres is not None):
+                kernel = _symmetrize_atom_pull_program()(
+                    jnp.asarray(kernel_raw, dtype=jnp.float64),
+                    jnp.asarray(here(crystal.atoms.basis), dtype=jnp.float64),
+                    jnp.asarray(k_star.orbits.atom_map, dtype=jnp.int32),
+                    jnp.asarray(k_star.sym_spheres.forward_perm, dtype=jnp.int32),
+                )
+                if kernel is not kernel_raw:
+                    safe_delete(kernel_rep)
+                    kernel_rep = None
+            else:
+                kernel = kernel_raw
             atom_params = inspect.signature(btm.atom_state_values).parameters
             if "mesh_xy" in atom_params:
                 part = btm.atom_state_values(kernel, crystal.atom_states, mesh_xy=mesh_xy)
@@ -150,8 +199,14 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
                     reduced = np.asarray(psum_replicate(np.ascontiguousarray(part), mesh_xy))
                 x = x + blocks.from_slots(reduced)
     finally:
-        safe_delete(kernel_rep)
+        safe_delete(kernel_rep, kernel)
     n = tail.n_external
+    if k_star is not None:
+        en_star = crystal.levels.energy[k_star.rep_full_k, :n]
+        val_star = symmetrized(
+            x[..., :n], en_star, np.arange(len(en_star), dtype=np.int32),
+        ) / float(k_star.nk_full)
+        return val_star[:, k_star.irr_idx_wedge, :]
     return symmetrized(x[..., :n], crystal.levels.energy[:, :n], irr_idx) / x.shape[1]
 
 
@@ -228,11 +283,15 @@ def internal_electron_sigma(tail, acc, low, wfns, meta, mesh_xy, *, sym, lap,
     subtracted = symmetrized(subtracted, energy, irr_idx)
     # Sigma = -trace(X), X = eps_j - E: the derivative in E is plus that in X.
     value, slope = subtracted[0] - full[0], full[1] - subtracted[1]
-    occ = levels.occupation[:, : tail.n_external]
-    empty = occ < 0.5
-    bottom = float(energy[empty].min()) if empty.any() else levels.top_ry
-    reach = TRIAL_WINDOW_EV / RYD_TO_EV
-    near = (energy >= levels.top_ry - reach) & (energy <= bottom + reach)
+    win = getattr(levels, "window", None)
+    if win is not None:
+        near = np.asarray(win, dtype=np.float64)[:, : tail.n_external] > 0.0
+    else:
+        occ = levels.occupation[:, : tail.n_external]
+        empty = occ < 0.5
+        bottom = float(energy[empty].min()) if empty.any() else levels.top_ry
+        reach = TRIAL_WINDOW_EV / RYD_TO_EV
+        near = (energy >= levels.top_ry - reach) & (energy <= bottom + reach)
     if not near.any():
         near = np.ones(energy.shape, dtype=bool)
     if not (np.isfinite(value).all() and np.isfinite(slope).all()):

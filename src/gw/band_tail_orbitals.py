@@ -225,23 +225,15 @@ class OrbitalBlocks:
                     and float(np.max(np.abs(self.k_crys))) < 1.0e-12
                     and len(self.own) > 0
                     and int(self.own[0][1].shape[1]) == 1):
-                from common.gvec_fft_box import negate_box_cells
+                from common.gvec_fft_box import gvec_inversion_partner, has_nyquist_cells
                 grid_t = tuple(int(x) for x in self.grid)
                 n_r = grid_t[0] * grid_t[1] * grid_t[2]
                 idx0 = np.asarray(self.index[0], dtype=np.int32)
                 live_g = (idx0 >= 0) & (idx0 < n_r)
                 g_live = idx0[live_g]
-                coords = np.unravel_index(g_live, grid_t)
-                has_nyq = any(
-                    n % 2 == 0 and bool(np.any(c == n // 2)) for c, n in zip(coords, grid_t))
-                if not has_nyq and g_live.size > 0:
-                    neg_g = negate_box_cells(g_live, grid_t)
-                    order = np.argsort(g_live)
-                    g_sorted = g_live[order]
-                    pos = np.searchsorted(g_sorted, neg_g)
-                    pos_c = np.minimum(pos, g_sorted.size - 1)
-                    matched = (pos < g_sorted.size) & (g_sorted[pos_c] == neg_g)
-                    inv_pos = order[pos_c]
+                if g_live.size > 0 and not has_nyquist_cells(g_live, grid_t):
+                    inv_pos = gvec_inversion_partner(g_live, grid_t, require_complete=False)
+                    matched = inv_pos >= 0
                     peak = 0.0
                     max_odd = 0.0
                     for _, coeff in self.own:
@@ -306,7 +298,7 @@ class OrbitalBlocks:
             yield (step, coeff_dev, self._dev_compact_index[k_i], self._dev_k_crys[k_i])
 
     def density(self, occupations, cell_volume: float, spin_factor: float, *,
-                on_device: bool = False):
+                on_device: bool = False, nk_norm: int | None = None):
         """``rho(r)`` in e/bohr^3 on the FFT grid, on every rank."""
         weights = self.per_slot(occupations)
         density_fn = _density_program(self.plan)
@@ -320,7 +312,8 @@ class OrbitalBlocks:
         rho = jnp.zeros(self.grid, dtype=jnp.float64, device=acc_dev)
         for step, coeff, index, _ in self._blocks():
             rho = density_fn(rho, coeff, index, w_dev[step])
-        scale = float(spin_factor) / (len(self.k_crys) * float(cell_volume))
+        denom_k = len(self.k_crys) if nk_norm is None else int(nk_norm)
+        scale = float(spin_factor) / (denom_k * float(cell_volume))
         if on_device:
             if process_world(self.mesh) == 1:
                 return rho * scale
@@ -329,18 +322,20 @@ class OrbitalBlocks:
         return _summed(rho, self.mesh) * scale
 
     def tables(self, sets, ham: btm.Hamiltonian, *, n_at_padded: int | None = None,
-               return_diag: bool = False, u_on_device: bool = False):
+               return_diag: bool = False, u_on_device: bool = False,
+               nk_norm: int | None = None):
         """Tables of the orbital sets ``(set, n_k, n)`` and the values on the own atoms.
 
         Returns ``theta (set, N_LEFT, N_ORB, n_r)`` and ``spill (set,)`` summed over the
-        ranks, divided by ``N_k``, and ``u (own atom, 2, slot, ns, n_s)`` on the host (or
-        on device when ``u_on_device=True`` and within device budget): the periodic parts
-        of ``psi`` and ``(H - eps) psi`` for the atoms of this rank's share of
+        ranks, divided by ``nk_norm`` (defaults to ``N_k``), and ``u (own atom, 2, slot, ns, n_s)``
+        on the host (or on device when ``u_on_device=True`` and within device budget): the
+        periodic parts of ``psi`` and ``(H - eps) psi`` for the atoms of this rank's share of
         ``n_at_padded`` rows (None: no projectors).  When ``return_diag=True``, also appends
         ``(diag_abs, diag_sq)`` weighted per-band ``<H - eps>`` diagnostics.
         """
         from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, static_cap_bytes, tile_units
-        sets = np.asarray(sets, float) / len(self.k_crys)
+        denom_k = len(self.k_crys) if nk_norm is None else int(nk_norm)
+        sets = np.asarray(sets, float) / denom_k
         weights, eps = self.per_slot(sets), self.per_slot(self.energy)
         # Match committed sharding of ham (e.g. v_loc/beta from addressable_data(0) on P > 1)
         # so step 0 accumulators match step 1 outputs and _table_program compiles ONCE.
@@ -495,13 +490,181 @@ def _summed(a, mesh) -> np.ndarray:
     return np.asarray(a) if process_world(mesh) == 1 else _tile(_reduced(a[None], mesh))
 
 
+@lru_cache(maxsize=8)
+def _gather_k_strip_bands_program(mesh, n_bands: int):
+    """Gather logical bands ``[:n_bands]`` for a k-strip from ``band_sphere_spec()``."""
+    from common.wfn_layout import band_sphere_spec
+    axes = tuple(mesh.axis_names)
+
+    def _gather(psi_g, src_idx):
+        sl = jnp.swapaxes(jnp.take(psi_g, src_idx, axis=0), 0, 1)  # (nb_loc, k_c, ns, ngkmax)
+        gathered = jax.lax.all_gather(sl, axes, axis=0, tiled=True)
+        return jnp.swapaxes(gathered[:int(n_bands)], 0, 1)
+
+    return jax.jit(shard_map(
+        _gather,
+        mesh=mesh,
+        in_specs=(band_sphere_spec(), P()),
+        out_specs=P(),
+        check_vma=False,
+    ))
+
+
+def _unpack_band_sharded_psi_to_own(
+    psi_G: jax.Array,
+    n_k: int,
+    n: int,
+    mine: list[tuple[int, int]],
+    width: int,
+    shape: tuple[int, int, int],
+    mesh,
+    ranks: int,
+    *,
+    k_rows: np.ndarray | None = None,
+) -> dict[tuple[int, int], np.ndarray]:
+    """Redistribute band-sharded ``psi_G (nk_ret, nb_pad, ns, ngkmax)`` into ``mine`` blocks.
+
+    Runs in ``<= PJRT_DOUBLE_BUF_BYTES`` lockstep ``k``-strips via a cached ``shard_map``
+    band ``all_gather`` on ``ranks > 1`` (zero shard-buffer slicing and zero host/device monolith).
+    """
+    from common.collectives import device_put_process_local
+    from common.host_spill import safe_delete
+    from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, tile_units
+
+    found: dict[tuple[int, int], np.ndarray] = {}
+    if n_k == 0 or n == 0:
+        return found
+    mine_by_k: dict[int, list[int]] = {}
+    for k_i, lo in mine:
+        if k_i >= 0:
+            mine_by_k.setdefault(int(k_i), []).append(int(lo))
+    src_k = (np.arange(n_k, dtype=np.int32)
+             if k_rows is None else np.asarray(k_rows, dtype=np.int32))
+    ns, ngkmax = int(shape[1]), int(shape[2])
+    bytes_per_k = 16.0 * max(1, n) * max(1, ns) * max(1, ngkmax)
+    k_chunk = max(1, tile_units(bytes_per_k, n_k, cap_bytes=PJRT_DOUBLE_BUF_BYTES, balanced=True))
+    rep = NamedSharding(mesh, P()) if (ranks > 1 and mesh is not None) else None
+    gather_fn = _gather_k_strip_bands_program(mesh, n) if (ranks > 1 and mesh is not None) else None
+
+    for k0 in range(0, n_k, k_chunk):
+        k1 = min(k0 + k_chunk, n_k)
+        src_sl = np.ascontiguousarray(src_k[k0:k1], dtype=np.int32)
+        if ranks == 1:
+            psi_sub_np = np.asarray(psi_G[jnp.asarray(src_sl), :n], dtype=np.complex128)
+        else:
+            src_dev = device_put_process_local(src_sl, rep)
+            gathered_dev = gather_fn(psi_G, src_dev)
+            try:
+                psi_sub_np = np.asarray(gathered_dev.addressable_data(0), dtype=np.complex128)
+            finally:
+                safe_delete(gathered_dev, src_dev)
+        for k_rel, k_glob in enumerate(range(k0, k1)):
+            los = mine_by_k.get(k_glob)
+            if not los:
+                continue
+            for lo in los:
+                c = np.ascontiguousarray(psi_sub_np[k_rel, lo:min(n, lo + width)],
+                                         dtype=np.complex128)
+                if c.shape[0] < width:
+                    c = np.concatenate(
+                        [c, np.zeros((width - c.shape[0], *shape[1:]), np.complex128)])
+                found[k_glob, lo] = c
+    return found
+
+
+def _try_load_from_retained_or_collective(
+    wfn,
+    n_k: int,
+    n: int,
+    mine: list[tuple[int, int]],
+    width: int,
+    shape: tuple[int, int, int],
+    mesh,
+    ranks: int,
+    k_spec,
+    k_vecs: np.ndarray,
+    index: np.ndarray,
+    cap: float,
+) -> dict[tuple[int, int], np.ndarray] | None:
+    """Zero-disk-read reuse of Stage 1 retained ``psi_G``, or collective ``wfn.load`` on P > 1."""
+    from common.host_spill import safe_delete
+    from common.wfn_layout import band_sphere_spec
+    from .hartree import peek_retained_occupied_psi_G
+
+    # Path 1: non-destructive reuse of Stage 1's host-retained occupied psi_G (zero disk reads).
+    # Metadata filters reject shape/k_spec/sharding mismatches BEFORE any H2D restore.
+    want_spec = band_sphere_spec() if ranks > 1 else None
+    retained = peek_retained_occupied_psi_G(
+        wfn_path=wfn,
+        min_nb=n,
+        k_spec=k_spec,
+        n_k=n_k,
+        mesh=(mesh if ranks > 1 else None),
+        nspinor=int(shape[1]),
+        ngkmax=int(shape[2]),
+        expected_spec=want_spec,
+    )
+    if retained is not None:
+        psi_ret, nb_ret, k_dom_ret = retained
+        try:
+            sh = getattr(psi_ret, "sharding", None)
+            mesh_ok = (ranks == 1) or (
+                getattr(sh, "mesh", None) == mesh and getattr(sh, "spec", None) == want_spec
+            )
+            shape_ok = (
+                int(nb_ret) >= n
+                and int(psi_ret.shape[2]) == int(shape[1])
+                and int(psi_ret.shape[3]) == int(shape[2])
+            )
+            k_match = False
+            k_rows = None
+            if mesh_ok and shape_ok:
+                if k_spec == k_dom_ret and int(psi_ret.shape[0]) == n_k:
+                    k_match = True
+                elif k_dom_ret == "ibz" and getattr(k_spec, "rows", None) is not None:
+                    cand = np.asarray(k_spec.rows, dtype=np.int32)
+                    if int(cand.size) == n_k and (
+                        int(cand.size) == 0 or int(cand.max()) < int(psi_ret.shape[0])
+                    ):
+                        k_rows = cand
+                        k_match = True
+                elif (k_dom_ret == "ibz" and k_spec == "full_bz"
+                      and n_k == 1 and int(psi_ret.shape[0]) == 1):
+                    if (np.allclose(k_vecs, np.asarray(wfn.kvecs(k="ibz"), float), atol=1.0e-12)
+                            and np.array_equal(index, np.asarray(wfn.box_index(k="ibz"), np.int32))):
+                        k_match = True
+            if k_match:
+                return _unpack_band_sharded_psi_to_own(
+                    psi_ret, n_k, n, mine, width, shape, mesh, ranks, k_rows=k_rows)
+        finally:
+            safe_delete(psi_ret)
+
+    # Path 2: collective band-sharded WFN load on multi-process meshes when it fits HBM cap.
+    if (ranks > 1 and n >= ranks
+            and callable(getattr(wfn, "load", None))
+            and getattr(wfn, "_mesh", None) == mesh):
+        nb_pad = -(-n // ranks) * ranks
+        per_rank_bytes = float(n_k) * nb_pad * int(shape[1]) * int(shape[2]) * 16.0 / ranks
+        if per_rank_bytes <= cap:
+            psi_loaded = wfn.load(bands=(0, n), k=k_spec, sharding=band_sphere_spec())
+            try:
+                return _unpack_band_sharded_psi_to_own(
+                    psi_loaded, n_k, n, mine, width, shape, mesh, ranks, k_rows=None)
+            finally:
+                safe_delete(psi_loaded)
+    return None
+
+
 def load_orbital_blocks(wfn, energy, *, mesh, grid, per_orbital_bytes: float,
-                        cap_bytes: float | None = None) -> OrbitalBlocks:
+                        cap_bytes: float | None = None,
+                        k_spec="full_bz", k_crys=None) -> OrbitalBlocks:
     """Read this rank's contiguous blocks of the lowest ``energy.shape[1]`` bands.
 
     ``per_orbital_bytes`` is what one orbital costs in the widest sweep; it sets the width
     of the blocks, alike on every rank.  ``cap_bytes`` overrides the memory budget ceiling
-    (defaults to ``static_cap_bytes(0.08, default=TILE_BYTES)``).
+    (defaults to ``static_cap_bytes(0.08, default=TILE_BYTES)``).  ``k_spec`` selects the
+    k-point domain (``"full_bz"``, ``"ibz"``, or ``wfn_loader.IBZRows``).  Reuses Stage 1's
+    retained ``psi_G`` with zero disk reads whenever available and compatible.
     """
     from common.collectives import process_rank
     from runtime.tiles import TILE_BYTES, static_cap_bytes, tile_units
@@ -518,22 +681,36 @@ def load_orbital_blocks(wfn, energy, *, mesh, grid, per_orbital_bytes: float,
     k_of = np.repeat([k for k, _ in blocks], width)
     band_of = np.concatenate([lo + np.arange(width) for _, lo in blocks])
     band_of = np.where((k_of >= 0) & (band_of < n), band_of, -1)
-    index = np.asarray(wfn.box_index(k="full_bz"), np.int32)
+    index = np.asarray(wfn.box_index(k=k_spec), np.int32)
+    k_vecs = np.asarray(wfn.kvecs(k=k_spec) if k_crys is None else k_crys, float)
     out = OrbitalBlocks(mesh, tuple(int(x) for x in grid),
-                        np.asarray(wfn.kvecs(k="full_bz"), float), np.asarray(energy, float),
+                        k_vecs, np.asarray(energy, float),
                         index, width, steps, np.maximum(k_of, 0), band_of)
     rank = 0 if ranks == 1 else int(process_rank())
     mine = blocks[rank * steps:(rank + 1) * steps]
     shape = (width, int(wfn.nspinor), index.shape[1])
-    found = {}
-    # One read per band range on a contiguous k-slice: avoids P-way Lustre amplification.
-    for lo in sorted({lo for k, lo in mine if k >= 0}):
-        ks = [k for k, first in mine if first == lo and k >= 0]
-        got = np.asarray(wfn.load_process_local(bands=(lo, min(n, lo + width)), k=ks,
-                                                as_numpy=True), dtype=np.complex128)
-        for k, c in zip(ks, got):
-            found[k, lo] = np.concatenate(
-                [c, np.zeros((width - c.shape[0], *shape[1:]), np.complex128)])
+    found = _try_load_from_retained_or_collective(
+        wfn, n_k, n, mine, width, shape, mesh, ranks, k_spec, k_vecs, index, cap)
+    if found is None:
+        found = {}
+        k_spec_rows = getattr(k_spec, "rows", None)
+        use_ibz_rows = (k_spec == "ibz") or (k_spec_rows is not None)
+        if use_ibz_rows:
+            from wfn_loader import IBZRows
+        # One read per band range on a contiguous k-slice: avoids P-way Lustre amplification.
+        for lo in sorted({lo for k, lo in mine if k >= 0}):
+            ks = [k for k, first in mine if first == lo and k >= 0]
+            if k_spec_rows is not None:
+                k_arg = IBZRows(tuple(int(k_spec_rows[k]) for k in ks))
+            elif k_spec == "ibz":
+                k_arg = IBZRows(tuple(int(k) for k in ks))
+            else:
+                k_arg = ks
+            got = np.asarray(wfn.load_process_local(bands=(lo, min(n, lo + width)), k=k_arg,
+                                                    as_numpy=True), dtype=np.complex128)
+            for k, c in zip(ks, got):
+                found[k, lo] = np.concatenate(
+                    [c, np.zeros((width - c.shape[0], *shape[1:]), np.complex128)])
     empty = np.zeros(shape, np.complex128)
     out.own = [(max(k, 0), found.get((k, lo), empty)) for k, lo in mine]
     return out
