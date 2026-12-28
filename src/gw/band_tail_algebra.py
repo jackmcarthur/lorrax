@@ -394,7 +394,7 @@ def _regular_functional(ops: DenseOps, regular, trial, *, nu: float = 0.0, delta
 
 
 def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=None,
-                    return_static: bool = False) -> tuple:
+                    return_static: bool = False, h_dag=None) -> tuple:
     """Moments of the omitted bands, energies over ``unit``, ready to be inverted.
 
     ``closure[kappa]`` counts all bands, between orthonormal fields; ``stored[kappa]`` the
@@ -411,11 +411,13 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
     without it the moments only serve as a trial and none is returned.
     """
     bare, removed = [], None
+    if h_dag is None and ops.adj is not None:
+        h_dag = ops.adj(h)
     for kappa in range(4):
         s_k = stored.pop(0)
         hs = ops.mm(s_k, h)
         del s_k
-        low = ops.herm(ops.mm(h, hs, ta="C"))
+        low = ops.herm(ops.mm(h_dag, hs) if h_dag is not None else ops.mm(h, hs, ta="C"))
         del hs
         removed = low if removed is None else removed
         scale = 1.0 / unit**kappa
@@ -424,6 +426,7 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
         del c_k
         if kappa > 0:
             del low
+    h_dag = None
 
     def safe(choice):
         kept, weight, isotropic = (choice[i] for i in range(3))

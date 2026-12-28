@@ -93,11 +93,13 @@ def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> 
             "WFN's full zone; want: the same grid; why: every state has its own weight; fix: rebuild the "
             "file with this WFN.")
     p, energy = p if k is None else p[d.argmin(axis=1)], np.asarray(energy)
+    _refuse_empty_weights(p, path)
     stop = p.shape[1]                                               # up to the end of a degenerate set
     while stop < energy.shape[1] and np.any(energy[:, stop] - energy[:, stop - 1] < TOL_DEGENERACY_RY):
         stop += 1
     p = np.pad(p, ((0, 0), (0, stop - p.shape[1])))
     even = average_within_degenerate_sets(p, energy[:, :stop], TOL_DEGENERACY_RY)
+    _refuse_empty_weights(even, path)
     if np.abs(even - p).max() > 1.0e-3 * np.abs(p).max():
         log.warning("gw_density_file treats degenerate bands differently; only the slope of all of them "
                     "together is defined, so they get the same weight")
@@ -124,7 +126,8 @@ def write_forces(path: str, wfn, columns: dict, header) -> None:
 def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> dict:
     """What the deck asks for; the gradients (Ry / bohr) by name."""
     from .._bank_quadrature import response_weights
-    from .energies import Workspace, carrier_energy, exchange_minus_xc, rpa_correlation
+    from .energies import (
+        Workspace, carrier_energy, exchange_minus_xc, rpa_and_carrier_energies, rpa_correlation)
     from .kernel import read_kernel
     from .preparation import Preparation
     group, out, carriers, kernel, name = config.forces, {}, None, None, ""
@@ -136,62 +139,82 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
             path, group.density_state, n_occ=int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1, k_crys=k_crys,
             energy=energy, mesh=mesh_xy)
         carriers, kernel = without_small(carriers), read_kernel(path, k_crys, mesh_xy)
+        _refuse_empty_weights(carriers, path)
         _refuse_symmetry(wfn, sym, carriers)
         _refuse_unfitted(carriers, int(meta.b_id_3))
-    prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
-                       carriers=carriers)
-    work = Workspace.of(prep, group.frequencies)
-    note = (f"{prep.levels.n_stored} stored bands and the closure above them, {prep.n_mu} interpolation "
-            f"points, {len(work.rule.nu)} frequencies, {len(work.rule.tau)} times")
+    prep = work = None
+    try:
+        prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
+                           carriers=carriers)
+        work = Workspace.of(prep, group.frequencies)
+        note = (f"{prep.levels.n_stored} stored bands and the closure above them, {prep.n_mu} interpolation "
+                f"points, {len(work.rule.nu)} frequencies, {len(work.rule.tau)} times")
 
-    check_edge(float(prep.energy[:, -1].min()) * RYD_TO_EV)
+        check_edge(float(prep.energy[:, -1].min()) * RYD_TO_EV)
 
-    def gradient(label, slope):
-        found = work.field.force(slope)
-        prep.lap(f"response, {label}")
-        check_net_force(label, 1000.0 * RYD_TO_EV * found)
-        return found
-    if group.rpa:
-        e_c, slope = rpa_correlation(work)
-        out["rpa_correlation"] = gradient("RPA correlation force", slope)
-        e_x, slope = exchange_minus_xc(work)
-        out["rpa_exchange"] = gradient("force of E_x - E_xc", slope)
-        out["rpa"] = out["rpa_correlation"] + out["rpa_exchange"]
-        write_forces(str(base / "rpa_forces.dat"), wfn, {
-            "to add to the DFT forces": -out["rpa"], "of E_x - E_xc[DFT]": -out["rpa_exchange"],
-            "of E_c[RPA]": -out["rpa_correlation"]}, (
-            "Forces of the RPA energy at the PBE orbitals, eV/Angstrom: E_DFT - E_xc + E_x + E_c.",
-            "Not in the file: the forces of the DFT run itself.",
-            f"E_c = {e_c * RYD_TO_EV:.8f} eV per cell, E_x = {e_x * RYD_TO_EV:.8f} eV without its "
-            "q + G = 0 term", "The cell around q = 0, for E_x and E_c together, "
-            + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
-               else "is left out: head_correction = off"), note))
-    if carriers is not None:
-        parts, slope = carrier_energy(work, broadening=config.sigma.regularization_ev / RYD_TO_EV, kernel=kernel)
-        total = sum(parts.values())
-        if kernel is not None:
-            name = f"excitons of mean energy {kernel.omega * RYD_TO_EV:.5f} eV"
-            log.info(f"  excitons: {total * RYD_TO_EV:.5f} eV here, {kernel.omega * RYD_TO_EV:.5f} eV in the BSE run")
-            if abs(total - kernel.omega) * RYD_TO_EV > _OTHER_ENERGIES:
-                log.warning("gw_density_file: the BSE run had other band energies than this GW run; its excitons "
-                            "are not eigenstates here, and the force is not the slope of their energy.  Give it "
-                            "eqp_corrections = eqp0.dat")
-        out["carriers"] = gradient("force of the carriers", slope)
-        write_forces(str(base / "gw_density_forces.dat"), wfn, {"force": -out["carriers"]}, (
-            f"Minus the gradient of {'sum p_n E^GW_n' if kernel is None else 'the exciton energy'}, eV/Angstrom: "
-            f"{name} of {group.density_file}",
-            "Not in the file: " + ("the attraction of electron and hole, and " if kernel is None else "") + (
-                "the forces of the ground state."),
-            "Energies count from the highest occupied state; the force is that of absolute energies.",
-            ("Sums of p_n times " if kernel is None else "Its parts: ")
-            + ", ".join(f"{k} {v * RYD_TO_EV:.6f}" for k, v in parts.items())
-            + f"; together {total * RYD_TO_EV:.6f} eV" + (
-                "" if "head" in parts else ", without the terms of q + G = 0" if kernel is None
-                else "; the terms of q + G = 0 cancel"), note))
-    seconds = prep.receipt["seconds"]
-    log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
-    out["receipt"] = prep.receipt
-    return out
+        def gradient(label, slope):
+            found = work.field.force(slope)
+            prep.lap(f"response, {label}")
+            check_net_force(label, 1000.0 * RYD_TO_EV * found)
+            return found
+        broadening = config.sigma.regularization_ev / RYD_TO_EV if carriers is not None else 0.0
+        if group.rpa and carriers is not None:
+            (e_c, rpa_slope), (parts, carrier_slope) = rpa_and_carrier_energies(
+                work, broadening=broadening, kernel=kernel)
+        elif group.rpa:
+            e_c, rpa_slope = rpa_correlation(work)
+            parts = carrier_slope = None
+        elif carriers is not None:
+            e_c = rpa_slope = None
+            parts, carrier_slope = carrier_energy(work, broadening=broadening, kernel=kernel)
+        else:
+            e_c = rpa_slope = parts = carrier_slope = None
+        if group.rpa:
+            out["rpa_correlation"] = gradient("RPA correlation force", rpa_slope)
+            del rpa_slope
+            e_x, slope = exchange_minus_xc(work)
+            out["rpa_exchange"] = gradient("force of E_x - E_xc", slope)
+            out["rpa"] = out["rpa_correlation"] + out["rpa_exchange"]
+            write_forces(str(base / "rpa_forces.dat"), wfn, {
+                "to add to the DFT forces": -out["rpa"], "of E_x - E_xc[DFT]": -out["rpa_exchange"],
+                "of E_c[RPA]": -out["rpa_correlation"]}, (
+                "Forces of the RPA energy at the PBE orbitals, eV/Angstrom: E_DFT - E_xc + E_x + E_c.",
+                "Not in the file: the forces of the DFT run itself.",
+                f"E_c = {e_c * RYD_TO_EV:.8f} eV per cell, E_x = {e_x * RYD_TO_EV:.8f} eV without its "
+                "q + G = 0 term", "The cell around q = 0, for E_x and E_c together, "
+                + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
+                   else "is left out: head_correction = off"), note))
+        if carriers is not None:
+            total = sum(parts.values())
+            if kernel is not None:
+                name = f"excitons of mean energy {kernel.omega * RYD_TO_EV:.5f} eV"
+                log.info(f"  excitons: {total * RYD_TO_EV:.5f} eV here, {kernel.omega * RYD_TO_EV:.5f} eV in the BSE run")
+                if abs(total - kernel.omega) * RYD_TO_EV > _OTHER_ENERGIES:
+                    log.warning("gw_density_file: the BSE run had other band energies than this GW run; its excitons "
+                                "are not eigenstates here, and the force is not the slope of their energy.  Give it "
+                                "eqp_corrections = eqp0.dat")
+            out["carriers"] = gradient("force of the carriers", carrier_slope)
+            del carrier_slope
+            write_forces(str(base / "gw_density_forces.dat"), wfn, {"force": -out["carriers"]}, (
+                f"Minus the gradient of {'sum p_n E^GW_n' if kernel is None else 'the exciton energy'}, eV/Angstrom: "
+                f"{name} of {group.density_file}",
+                "Not in the file: " + ("the attraction of electron and hole, and " if kernel is None else "") + (
+                    "the forces of the ground state."),
+                "Energies count from the highest occupied state; the force is that of absolute energies.",
+                ("Sums of p_n times " if kernel is None else "Its parts: ")
+                + ", ".join(f"{k} {v * RYD_TO_EV:.6f}" for k, v in parts.items())
+                + f"; together {total * RYD_TO_EV:.6f} eV" + (
+                    "" if "head" in parts else ", without the terms of q + G = 0" if kernel is None
+                    else "; the terms of q + G = 0 cancel"), note))
+        seconds = prep.receipt["seconds"]
+        log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
+        out["receipt"] = prep.receipt
+        return out
+    finally:
+        if work is not None:
+            work.release()
+        if prep is not None and hasattr(prep, "release"):
+            prep.release()
 
 
 def check_edge(edge: float) -> None:
@@ -214,8 +237,19 @@ def check_net_force(label: str, force) -> None:
             "the interpolation points for the stored bands of this run, or with a smaller tolerance")
 
 
+def _refuse_empty_weights(p, path: str) -> None:
+    """Fail closed with ``GATE gw_density_file`` on all-zero or non-finite carrier weights."""
+    arr = np.asarray(p)
+    if not np.isfinite(arr).all() or not np.any(arr):
+        raise ValueError(
+            f"GATE gw_density_file: got: all-zero or non-finite weights in {path}; want: finite weights with at "
+            "least one nonzero band entry; why: an empty density defines no carrier state and leaves band windows "
+            "and norms undefined; fix: write nonzero weights in 'density' or choose a populated exciton state.")
+
+
 def _refuse_unfitted(p, fitted: int) -> None:
     """Interpolation vectors are fitted to pairs of any stored band with the lowest ``fitted``, up to Sigma's window."""
+    _refuse_empty_weights(p, "<weights>")
     stop = int(np.flatnonzero(np.any(p, axis=0)).max()) + 1
     if stop > fitted:
         raise ValueError(
