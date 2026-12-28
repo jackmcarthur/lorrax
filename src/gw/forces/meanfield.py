@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -51,6 +52,7 @@ class Slope:
     xc: np.ndarray | float = 0.0
     core: np.ndarray | float = 0.0
     projector: np.ndarray | float = 0.0             # (atoms with projectors, 3)
+    start: np.ndarray | float = 0.0                 # weight of V_loc[energy] - V_loc[start], see MeanField.other
 
 
 # ---------------------------------------------------------------------------
@@ -247,8 +249,18 @@ class MeanField:
             crystal.blocks, prep.levels.scf_occupation, np.full(len(k), 1.0 / len(k)), wfn=wfn, mesh_xy=prep.mesh,
             grid=self.grid, spin_deg=spin_degeneracy_factor(wfn), k_star=None, k_chunk=crystal.blocks.k_chunk_size()))
         crystal.blocks.release_device_cache()
-        _, core, core_g = build_ionic_and_core(wfn, pseudos, self.grid, truncation_2d=self.slab,
-                                               species_list=self.species)
+        v_loc, core, core_g = build_ionic_and_core(wfn, pseudos, self.grid, truncation_2d=self.slab,
+                                                   species_list=self.species)
+        #: A DFT start whose local potentials are not those of the energy: the species of the energy, and
+        #: V_loc[energy] - V_loc[start].  The orbitals follow the start; the energy has its own potential.
+        self.other, self.missing = None, 0.0
+        if config.forces.energy_pseudos:
+            found, _ = load_pseudopotentials_agreed(
+                str(Path(base) / config.forces.energy_pseudos), base, mesh=prep.mesh)
+            self.other = extract_species(found)
+            v_energy = build_ionic_and_core(wfn, found, self.grid, truncation_2d=self.slab, need_core=False,
+                                            species_list=self.other)[0]
+            self.missing = np.asarray(v_energy - v_loc).reshape(-1)
         b_cart = float(wfn.blat) * np.asarray(wfn.bvec, float)
         self.ground = (rho, core, core_g, build_G_cart(*self.grid, b_cart),
                        jnp.asarray(np.asarray(wfn.bdot, float)), jnp.asarray(np.asarray(wfn.bvec, float)),
@@ -293,6 +305,10 @@ class MeanField:
         Symmetric: ``sum_r a K[b] = sum_r b K[a]``.
         """
         return _kernel_program()(jnp.asarray(weight).reshape(self.grid), *self.ground, slab=self.slab)
+
+    def replaced(self) -> np.ndarray:
+        """The part of the potential of the start that is not in the energy: xc, and what its ions have too much."""
+        return self.v_xc() - self.missing
 
     def v_xc(self) -> np.ndarray:
         from psp.dft_operators import compute_V_H_and_V_xc
@@ -339,6 +355,10 @@ class MeanField:
         core = np.asarray(self.kernel(local + slope.xc)[1]).reshape(-1) + slope.core
         out = ionic_gradient(wfn, self.species, self.grid, local.reshape(self.grid), core.reshape(self.grid),
                              truncation_2d=self.slab)
+        if self.other is not None:
+            weight, none = np.asarray(slope.start).reshape(self.grid), np.zeros(self.grid)
+            for species, sign in ((self.other, 1.0), (self.species, -1.0)):
+                out += sign * ionic_gradient(wfn, species, self.grid, weight, none, truncation_2d=self.slab)
         atom = self.put(np.asarray(self.setup.row_atom_idx))
         n_atoms = int(self.setup.atom_tau.shape[0])
         nonlocal_ = np.zeros((n_atoms, 3)) + slope.projector

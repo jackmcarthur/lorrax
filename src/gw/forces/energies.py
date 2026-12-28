@@ -328,11 +328,13 @@ def exchange_minus_xc(work: Workspace) -> tuple:
     half = work.stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]
     y = work.stored.act([half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),))[1][0]
     v_xc, per_k = field.v_xc(), prep.g_s / len(prep.energy)
+    density = field.ground[0].reshape(-1) * field.volume_element
     live = jnp.asarray(occupied.live * 1.0)[None, :, None]
     energy = 0.5 * per_k * float(dots(prep.mesh, (occupied.rows, y * live))[0])
     prep.lap("exact exchange")
-    return energy, Slope(rhs=per_k * live * (y - field.on(v_xc, occupied)),
-                         core=-v_xc * field.volume_element)
+    prep.receipt["start_ev"] = float(np.sum(density * field.missing)) * RYD_TO_EV
+    return energy, Slope(rhs=per_k * live * (y - field.on(field.replaced(), occupied)),
+                         core=-v_xc * field.volume_element, start=density)
 
 
 # ---------------------------------------------------------------------------
@@ -453,7 +455,7 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
                               [bare.f], [bare.g], ((0, 0, 0, 1.0),))[1][0]
         exchange = float((own * row_products(orbitals.rows, exchange, prep.mesh)).sum())
         v_xc = field.v_xc()
-        outer.add(-1.0 * field.on(v_xc, orbitals), own, 0.0 * own)
+        outer.add(-1.0 * field.on(field.replaced(), orbitals), own, 0.0 * own)
         mine = _outer_slope(work, [*terms, exchange_term(energy, n_occ, p, n_line),
                                    *power_terms(energy, p, n_line + 1)], z, pulls, 4, outer, own, back)
         for stack in (z, pulls):
@@ -470,13 +472,15 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
         chi_n = half + back.rotation(orbitals, outer.mixing) + _following(work, outer, back)
         slope.pairs.append((orbitals, chi_n))
         slope.local, slope.projector = slope.local + mine.local, slope.projector + mine.projector
-        slope.xc = slope.xc - density
+        slope.xc, slope.start = slope.xc - density, density
         prep.lap("carriers follow", chi_n)
     prep.receipt.update(
         carrier_depth_ev=[round(d * RYD_TO_EV, 3) for d in depth], carrier_rule_error=rule.error,
         n_line=n_line, n_near=len(rule.points))
     parts = {"e_DFT": float((own * orbitals.energy).sum()), "-V_xc": -float(density @ v_xc),
              "Sigma_x": exchange, "Sigma_c": correlation}
+    if field.other is not None:
+        parts["ions - start"] = float(density @ field.missing)
     if kernel is not None:
         parts |= {"exchange": kernel.exchange, "attraction": direct}
     if cell is not None:

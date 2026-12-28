@@ -165,7 +165,9 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
             f"E_c = {e_c * RYD_TO_EV:.8f} eV per cell, E_x = {e_x * RYD_TO_EV:.8f} eV without its "
             "q + G = 0 term", "The cell around q = 0, for E_x and E_c together, "
             + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
-               else "is left out: head_correction = off"), note))
+               else "is left out: head_correction = off"),
+            *([f"The DFT run had other local potentials: {prep.receipt['start_ev']:.8f} eV per cell to add to its energy"]
+              if work.field.other is not None else []), note))
     if carriers is not None:
         parts, slope = carrier_energy(work, broadening=config.sigma.regularization_ev / RYD_TO_EV, kernel=kernel)
         total = sum(parts.values())
