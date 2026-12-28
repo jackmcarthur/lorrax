@@ -185,14 +185,14 @@ def test_the_tail_and_its_derivative(nu):
     assert _trace(zip(found, change)) == pytest.approx(slope, rel=1e-4)
 
 
-def _stage(carriers, seed=5):
+def _stage(carriers, seed=5, n=5):
     """Operands of one q and the sums they stand for: stored pairs between points, a tail at two energies."""
-    rng, n = np.random.default_rng(seed), 5
+    rng = np.random.default_rng(seed)
     h = np.eye(n) + 0.2 * _random(rng, 1, n, n)
-    stored = 0.05 * _measure(rng, np.ones(9))[0][0]
-    trial, _ = _measure(rng, TWO)
-    occupied, of_occupied = _measure(rng, TWO)
-    mine, of_mine = _measure(rng, TWO)
+    stored = 0.05 * _measure(rng, np.ones(9), n=n)[0][0]
+    trial, _ = _measure(rng, TWO, n=n)
+    occupied, of_occupied = _measure(rng, TWO, n=n)
+    mine, of_mine = _measure(rng, TWO, n=n)
     ops, tail = local_ops(), []
     for m, total in ((trial, None), (occupied, of_occupied), (mine, of_mine)):
         static = total(lambda x: 1.0 / x) if total else matrices.functional(ops, m, ritz_vectors(ops, m, 0.0))
@@ -271,6 +271,110 @@ def test_the_cell_around_gamma_in_one_frequency(logarithm):
     slope = (value(k + 1e-5 * change) - value(k - 1e-5 * change)) / 2e-5
     more = np.asarray(out["k_bar"] - plain["k_bar"])[0]
     assert np.trace(more @ change).real == pytest.approx(slope, rel=1e-6)
+
+
+@pytest.mark.parametrize("logarithm", [True, False])
+def test_cell_wings_and_h_dag_on_distributed_face(cpu_mesh_2x2, logarithm):
+    """P1-8 & Speedup #0A: Gamma cell wings stay strictly on FACE and match local_ops with precomputed h_dag."""
+    from dataclasses import replace
+    from gw import band_tail_algebra as algebra
+    from gw.forces.head import cell_nodes
+    mesh, n, g_s, factor, share = cpu_mesh_2x2, 8, 2.0, 4.0 / EDGE, 0.3
+    rng, h, operands, _, _ = _stage(False, seed=31, n=n)
+    weight, coulomb, dyads = cell_nodes(np.eye(3) * 1.1, (2, 2, 2), slab=False, volume=100.0)
+    weight = weight if logarithm else coulomb
+    wings = np.zeros((1, n, 4), complex)
+    wings[:, :, :3] = 0.1 * _random(rng, 1, n, 3)
+    direct = 0.05 * _hermitian(rng, 1, 3, 3).real + 2.0 * np.eye(3)
+    tables_loc = [jnp.asarray(x) for x in (direct.reshape(1, 9), weight[None], dyads.reshape(1, -1))]
+    tables_rep = [pw.everywhere(x, mesh) for x in (direct.reshape(1, 9), weight[None], dyads.reshape(1, -1))]
+    ref = matrices.frequency_stage(
+        local_ops(), [*[jnp.asarray(a) for a in operands], jnp.asarray(wings)], *tables_loc,
+        nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=factor, g_s=g_s, share=share, logarithm=logarithm)
+    ops_base = algebra.face_ops(mesh)
+    adj_calls = []
+
+    def counting_adj(a):
+        adj_calls.append(a.shape)
+        return ops_base.adj(a)
+
+    ops = replace(ops_base, adj=counting_adj)
+    face_ops_in = [_face(a, mesh) for a in operands]
+    h_dag_face = ops_base.adj(face_ops_in[1])
+    for with_h_dag in (False, True):
+        adj_calls.clear()
+        stage_in = ([face_ops_in[0], face_ops_in[1], h_dag_face, *face_ops_in[2:], _face(wings, mesh)]
+                    if with_h_dag else [*face_ops_in, _face(wings, mesh)])
+        got = matrices.frequency_stage(
+            ops, stage_in, *tables_rep,
+            nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=factor, g_s=g_s,
+            share=share, logarithm=logarithm, with_h_dag=with_h_dag)
+        assert len(adj_calls) == (0 if with_h_dag else 1)
+        for key in ("k_bar", "fold", "potential", "value"):
+            assert got[key].sharding.spec == pw.FACE
+            np.testing.assert_allclose(np.asarray(got[key]), np.asarray(ref[key]), atol=1e-12)
+        for a, b in zip(got["pull"], ref["pull"], strict=True):
+            assert a.sharding.spec == pw.FACE
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-12)
+
+
+@pytest.mark.parametrize("kind", ["energy", "carriers", "attraction"])
+def test_distributed_face_stages_with_block_recursion(cpu_mesh_2x2, monkeypatch, kind):
+    """Distributed face_ops with forced 2x2 block recursion & precomputed h_dag matches local_ops to < 1e-12."""
+    import importlib
+    from gw import band_tail_algebra as algebra
+    bi = importlib.import_module("distrib_la.block_inverse")
+    monkeypatch.setattr(bi, "_GATHER_EXTENT", 4)
+    mesh, n, g_s = cpu_mesh_2x2, 8, 2.0
+    nu, weight, factor = (0.0 if kind == "attraction" else 0.4 * EDGE), 0.3, 2.0 * g_s / EDGE
+    rng, h, operands, _, _ = _stage(kind != "energy", seed=37, n=n)
+    operands = operands[:13] if kind == "attraction" else operands
+    ref = matrices.frequency_stage(
+        local_ops(), [jnp.asarray(a) for a in operands],
+        nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s)
+    ops = algebra.face_ops(mesh)
+    face_in = [_face(a, mesh) for a in operands]
+    h_dag = ops.adj(face_in[1])
+    got = matrices.frequency_stage(
+        ops, [face_in[0], face_in[1], h_dag, *face_in[2:]],
+        nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s, with_h_dag=True)
+    assert got["value"].sharding.spec == pw.FACE
+    if kind == "energy":
+        # 2x2 block-cyclic Cholesky permutes the pivot order of L, so log|diag(L)| sums to the same ln det(1+K).
+        np.testing.assert_allclose(
+            algebra.diagonal(got["value"], mesh).sum(axis=1),
+            np.trace(np.asarray(ref["value"]), axis1=1, axis2=2).real,
+            atol=1e-12,
+        )
+    else:
+        np.testing.assert_allclose(np.asarray(got["value"]), np.asarray(ref["value"]), atol=1e-12)
+    for key in ("k_bar", *(() if kind != "carriers" else ("s",))):
+        assert got[key].sharding.spec == pw.FACE
+        np.testing.assert_allclose(np.asarray(got[key]), np.asarray(ref[key]), atol=1e-12)
+    for list_key in ("pull", *(() if kind != "carriers" else ("carrier_pull",))):
+        for a, b in zip(got[list_key], ref[list_key], strict=True):
+            assert a.sharding.spec == pw.FACE
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-12)
+    # Also verify near_axis_stage on distributed FACE with precomputed h_dag & low_inv_dag.
+    if kind == "carriers":
+        lowest, z = 0.05, 0.11 + 0.03j
+        angle = 0.5 * np.angle(1.0 / (lowest**2 - z**2))
+        x_vals = np.concatenate([[lowest, 0.109, 0.112], rng.uniform(lowest, 2.0, 30)])
+        _, total = _measure(rng, x_vals, n=n)
+        of_x = [total(lambda x, part=part: 0.05 * getattr(x / (x * x - z * z), part)) for part in ("real", "imag")]
+        near_in = [*of_x, h, _measure(rng, TWO, n=n)[1](lambda x: 1.0 / x), *(_hermitian(rng, 1, n, n) for _ in range(2))]
+        ref_n = matrices.near_axis_stage(local_ops(), [jnp.asarray(a) for a in near_in], angle=angle, factor=factor, g_s=g_s)
+        near_f = [_face(a, mesh) for a in near_in]
+        got_n = matrices.near_axis_stage(
+            ops, [near_f[0], near_f[1], near_f[2], ops.adj(near_f[2]), *near_f[3:]],
+            angle=angle, factor=factor, g_s=g_s, with_h_dag=True)
+        for key in ("value", "static_pull"):
+            assert got_n[key].sharding.spec == pw.FACE
+            np.testing.assert_allclose(np.asarray(got_n[key]), np.asarray(ref_n[key]), atol=1e-11)
+        for list_key in ("s", "k_bar"):
+            for a, b in zip(got_n[list_key], ref_n[list_key], strict=True):
+                assert a.sharding.spec == pw.FACE
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-11)
 
 
 def test_the_average_over_the_cell_around_gamma():

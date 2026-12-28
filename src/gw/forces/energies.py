@@ -139,13 +139,16 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
 
     def one_group(rows):                                            # its matrices go before the next one starts
         q_weight = prep.q_weight[rows.start:rows.stop]
+        whole = algebra.group_width(prep.n_q, prep.n_mu, prep.mesh) > 1
         h = prep.frame.get(0, rows)
+        h_args = [h] if whole else [h, algebra.face_ops(prep.mesh).adj(h)]
+        h_kw = {"with_h_dag": not whole}
 
         def moments(i):
             return [stack.get(4 * i + k, rows) for stack in (prep.closure, prep.stored) for k in range(4)]
-        tail = prep.run(matrices.tail_stage, [*moments(0), h], **units)
+        tail = prep.run(matrices.tail_stage, [*moments(0), *h_args], **units, **h_kw)
         trial, t0, occupied = tail["trial"], tail["t"], tail["occupied"]
-        mine = prep.run(matrices.carrier_stage, [*moments(1), h, *t0], edge=edge) if carriers else ()
+        mine = prep.run(matrices.carrier_stage, [*moments(1), *h_args, *t0], edge=edge, **h_kw) if carriers else ()
         # LorraX leaves the tail out where it is lost in the error of the subtraction.
         kept = (np.abs(algebra.diagonal(occupied[1], prep.mesh)).max(axis=1) > 0.0) * 1.0
         for on in blocks(n_nu, rows, held):
@@ -154,8 +157,9 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
             for i in on:
                 extra, tables, options = wings(i, rows, cell is not None and cell.logarithm)
                 out = prep.run(matrices.frequency_stage, [
-                    x.pop(0), h, *trial, *occupied, *((lines.pop(0), *mine) if carriers else ()), *extra], *tables,
-                    nu=float(chi_rule.nu[i]), weight=float(chi_rule.weight[i]), g_s=prep.g_s, **units, **options)
+                    x.pop(0), *h_args, *trial, *occupied, *((lines.pop(0), *mine) if carriers else ()), *extra],
+                    *tables, nu=float(chi_rule.nu[i]), weight=float(chi_rule.weight[i]), g_s=prep.g_s,
+                    **units, **options, **h_kw)
                 energy[2] += cell.take(i, rows, out) if extra else 0.0
                 by_q = (algebra.column_sums if carriers else algebra.diagonal)(out["value"], prep.mesh)
                 energy[0] += float(q_weight @ by_q.sum(axis=1))
@@ -172,11 +176,11 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
             k_bar, s = [None] * len(both), [None] * len(both)
             for i, j in enumerate(on):
                 at = [i, len(on) + i]
-                operands = [*(x[r] for r in at), h, occupied[4], *(lines[r] for r in at)]
+                operands = [*(x[r] for r in at), *h_args, occupied[4], *(lines[r] for r in at)]
                 for r in at:
                     x[r], lines[r] = None, None
                 out = prep.run(matrices.near_axis_stage, operands, angle=float(rule.angles[j]),
-                               factor=units["factor"], g_s=prep.g_s)
+                               factor=units["factor"], g_s=prep.g_s, **h_kw)
                 energy[0] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
                 for r, a, b in zip(at, out["k_bar"], out["s"]):
                     k_bar[r], s[r] = a, b
@@ -187,14 +191,16 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         if pairs is not None or extra:
             static = np.pad(chi_rule.static, (0, c.shape[1] - len(chi_rule.static)))[None]
             out = prep.run(matrices.frequency_stage, [
-                *chi.mixed(static, rows), h, *trial, *occupied, *([] if pairs is None else [pairs.get(0, rows)]),
-                *extra], *tables, nu=0.0, weight=0.0, g_s=prep.g_s, **units, **options)
+                *chi.mixed(static, rows), *h_args, *trial, *occupied, *([] if pairs is None else [pairs.get(0, rows)]),
+                *extra], *tables, nu=0.0, weight=0.0, g_s=prep.g_s, **units, **options, **h_kw)
             if pairs is not None:
                 energy[1] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
             energy[2] += cell.take(0, rows, out) if extra else 0.0
             add(0, out["pull"])
             z.add(2.0 * prep.g_s * static, rows, [out["k_bar"]])
             del out
+        h_args.clear()
+        del h
         for i, use in enumerate((kept, 1.0)[:sets]):
             weight = np.zeros(prep.n_q)
             weight[rows.start:rows.stop] = q_weight * use
