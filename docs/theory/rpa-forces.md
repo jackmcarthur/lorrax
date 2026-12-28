@@ -335,8 +335,16 @@ bands and $N_b$ stored ones all grow with the size $N$ of the cell.
 | response of the ground state | $N_o^2N_G$, and $H$ on $N_o$ orbitals | k, step of the solver |
 
 Together this is $O(N^3N_k)$, plus $N^2N_k\log N_k$ for the convolutions over k. No matrix in $G,G'$ is formed, and
-nothing is stored for pairs (k, q). 16 atoms of GaAs with $N_\mu=14400$, 904 stored bands and 36 frequencies take about
-2 minutes on 16 A100 with 40 GB for the RPA force, and 6 more for two holes 3 eV deep and an electron.
+nothing is stored for pairs (k, q). The RPA force at $\Gamma$ on 16 A100 with 40 GB, in seconds:
+
+| cell | $N_\mu$ | $N_o$, $N_b$ | frequencies | $K$, $S$, tail | stored bands | omitted bands |
+|---|---|---|---|---|---|---|
+| Si, 128 atoms | 23296 | 256, 2176 | 20 | 113 | 49 | 84 |
+| MoS₂ sheet, 108 atoms | 28368 | 468, 4212 | 16 | 183 | 182 | 68 |
+
+The response of the ground state, tables and moments add one to two minutes. An electron and a hole at the band edges
+take about one and a half times as long as the RPA force. Carriers deeper than $0.75\,E_{\rm gap}$ take several times as long: two holes 3 eV deep
+and an electron in 16 atoms of GaAs 6 minutes, against 2 for the RPA force.
 
 **Memory.** Only the sums per time and power wait between the stages, forwards and backwards: for $N_\tau$ times
 $2(N_\tau+4)+13$ matrices $N_\mu^2$ per q, the 13 for the factor of the Coulomb matrix and for the moments. Carriers add
@@ -360,7 +368,8 @@ With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 15
 
 Exact forces sum to zero over the atoms. Rank 0 prints the sum, and the code does not remove it. Cells of 16 atoms, Si
 and GaAs, folded from the 2-atom ones and with their atoms in another order, give the force of the small cell on
-every atom to 0.04 %. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge
+every atom to 0.04 %. So does an MoS₂ sheet of 108 atoms at $\Gamma$, compared with the 3-atom cell with
+$6\times6\times1$ k points and its 12 symmetry operations. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge
 of 5 q gives the forces of all 9 to 0.001 meV/bohr.
 
 ## 11 Limits {#limits}
