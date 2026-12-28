@@ -1121,6 +1121,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                                       conjugate_direction=line_conj_dir,
                                                       conj_q_mask=round_conj_mask)
                                for sid, (panels, counts) in line.items()}
+                line.clear()          # every state has its own columns
                 round_states, round_counts, round_roles = select_round_states(
                     samples, recipe, sample_ids=dense_fit, real=real, mesh_xy=mesh_xy, eigh_plan=eig,
                     column_extent=column_extent, logical_n=logical_n, ordered=ordered,
@@ -1166,11 +1167,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         for s in range(real)
                     )
                     round_min_extent = global_max_line_half + max(dense_cap_sum, dense_actual)
+                pencil_extent = column_extent
+                if not (multi_round or ordered) and execution == 'face':
+                    pencil_extent, round_min_extent = one_round_extent(round_counts, infinity_width, mesh_xy)
                 tables = round_tables(
                     round_counts, widths, [st[0] for st in round_states], infinity_counts, infinity_width,
-                    column_extent=(column_extent if multi_round or ordered or execution != 'face'
-                                   else one_round_extent(column_extent, mesh_xy)),
-                    ordered=ordered, odd_moments=odd_moments,
+                    column_extent=pencil_extent, ordered=ordered, odd_moments=odd_moments,
                     key=carrier_key, history=carrier_history(meta),
                     headroom=SC_ROUND_HEADROOM if use_headroom else 0.0,
                     full_capacity_below=FULL_CAPACITY_PENCIL_MAX if multi_round else 0,

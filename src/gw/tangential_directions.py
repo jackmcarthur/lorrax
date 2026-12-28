@@ -276,19 +276,22 @@ def port_extent(mesh_xy):
                                      specs=((P("x", "y"), 0), (P("x", "y"), 1))).carrier
 
 
-def one_round_extent(column_extent, mesh_xy):
-    """``column_extent`` for a pencil whose shape no other round or SC map repeats: under 2 % of padding.
+def one_round_extent(counts, infinity_width, mesh_xy):
+    """``(column_extent, min_extent)`` of ``round_tables`` for a pencil no other round or SC map repeats.
 
-    The coarse rungs of :func:`port_extent` made 60928 columns of 52423 directions at 28368 points, 35 %
-    more memory in every R x R matrix. A per-rank tile keeps a power of two for the eigensolver's blocks.
+    The rungs of :func:`port_extent`, which let rounds share programs, made 60928 columns of 52423
+    directions at 28368 points: 35 % more memory in every R x R matrix. Here a state is rounded to the
+    mesh only, and the whole side to per-rank tiles of 256, the eigensolver's block (less below 2048).
     """
     from runtime.padding import round_up
     divisor = math.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
 
-    def extent(width):
-        tile = -(-int(width) // divisor)
-        return min(int(column_extent(width)), divisor * round_up(tile, 1 << max(0, tile.bit_length() - 7)))
-    return extent
+    def tiles(width):
+        return -(-int(width) // divisor)
+    infinity = tiles(infinity_width)
+    side = infinity + max(sum(tiles(c) for c in row) for row in np.asarray(counts))
+    block = min(256, 1 << max(0, side.bit_length() - 4))
+    return lambda width: divisor * tiles(width), divisor * (round_up(side, block) - infinity)
 
 
 def line_width_bounds(meta, *, mesh_xy, photon_bases=None):
