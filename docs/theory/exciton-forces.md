@@ -66,7 +66,8 @@ poles of $W$ are never needed.
   imaginary part of $S$ at a few points $z_j=a_j+1.5\,i\eta$ next to the real axis. Then $\eta$ is
   `sigma_regularization_ev`, for every pair of all carriers.
 * **Points.** Seen from $y$, at the height $\eta$ over the real axis, the best sum over these samples misses a pole by
-  the factor $\prod_j\vert(y-z_j)/(y-\bar z_j)\vert$. Each new point goes where this is largest, until it is below 0.1 %.
+  the factor $\prod_j\vert(y-z_j)/(y-\bar z_j)\vert$. Each new point goes where this is largest, until it is
+  below 0.1 % for every carrier deeper than $0.75\,E_{\rm gap}$, also for one that stays clear of the poles.
 * **Windows.** Only an internal state that lies closer to the band edge than the carrier can cross. If electrons lie
   deep, the internal electrons up to 0.15 Ry above the highest of them get a window of their own with complex
   times. For deep holes the internal holes get one. All other states share a window that needs the
@@ -76,6 +77,9 @@ poles of $W$ are never needed.
   less accurate than the value. So a rule that gives $\Sigma_c$ to 0.1 meV can still miss its slope by 10 %. The fit is damped, because large
   weights of opposite sign would amplify the errors of the samples. They are still several times larger than for shallow carriers. So with a deep carrier the times
   of $\chi^0$ at the imaginary frequencies are taken for an error of $10^{-4}$ instead of $10^{-3}$, about three more in silicon.
+* **Check.** The error of the rule is measured at the points of the fit and halfway between them, relative to $1/\vert X+\omega+i\eta\vert$, and
+  the run stops above 5 %. In about 200 trial cases with gaps from 0.03 to 9 eV and carriers 5 eV deep or more it was 4 % at most, for
+  carriers just short of $0.75\,E_{\rm gap}$, which use the imaginary frequencies only, and mostly below 1 %.
 
 At the $z_j$ the response has the form (RF 6) with complex times, so $e^{it(\varepsilon_a-\varepsilon_i)}$ still separates.
 
@@ -243,7 +247,7 @@ with all bands and no interpolation:
 | the 10 deeper than 2.5 eV | 1.0 % | 16 of 1225 meV/bohr | 2.0 % |
 | a hole 3.1 and an electron 2.5 eV deep together | 1.7 % | | |
 
-In the hBN sheet, holes 2.6, 3.7 and 5.3 eV below the valence edge are 0.4, 1.0 and 3.5 % off; the last one has a force of 102 meV/bohr only.
+In the hBN sheet, holes 2.6, 3.7 and 5.3 eV below the valence edge are 0.4, 0.5 and 3.5 % off; the last one has a force of 102 meV/bohr only.
 
 States deeper than $0.75\,E_{\rm gap}$ use the points next to the real axis. All numbers contain the [part left out at the border](rpa-forces.md#border) of
 the stored bands. A 16-atom GaAs cell with two holes 3 eV deep and an electron, folded from the 2-atom one and with
@@ -257,7 +261,7 @@ The [limits of the backward pass](rpa-forces.md#limits), and:
 |---|---|
 | weights between DFT bands, on the k grid of the WFN. Amplitudes between quasiparticle states (`qp_rotations_file`) do not fit | `GATE gw_density_file` |
 | no crystal symmetry in the WFN, and weights that are even in k | `GATE gw_density_symmetry` |
-| a time rule for the deepest carrier | `GATE carrier_times` |
+| a time rule for the deepest carrier | `GATE carrier_times`, `GATE carrier_rule` |
 | for the kernel, a BSE run without `full_bse`, `local_fields`, `kgrid_fine` and `qp_rotations_file` | `GATE exciton_gradient` |
 | eigenvectors good enough that the energy which is differentiated is the solver's to $10^{-5}$ Ry | `GATE exciton_gradient_energy` |
 
