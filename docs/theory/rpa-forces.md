@@ -251,8 +251,8 @@ one-shot GW gap between the band edges, exact values from energies in displaced 
 | | whole GW energy | 3.6 % | 0.31 % | 1.28 | 0.011 |
 
 In silicon the energy at which $\Sigma_c$ is read corrects the whole by 0.77 eV/bohr, and the motion of the states takes
-0.09 back. That motion changes the parts by much more and nearly cancels in the sum, because GW and DFT states
-are alike. $\partial J_c/\partial\varepsilon_n$ agrees with differences to 0.1 % in
+0.09 back. In GaAs the two are 0.43 and -0.38 eV/bohr and almost cancel.
+The motion of the states changes the parts by much more than the whole, because GW and DFT states are alike. $\partial J_c/\partial\varepsilon_n$ agrees with differences to 0.1 % in
 silicon and 0.8 % in GaAs.
 
 By symmetry the forces in a 16-atom silicon cell vanish: 0.1 meV/bohr is left. The irreducible k
