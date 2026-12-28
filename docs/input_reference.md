@@ -196,6 +196,20 @@ with `head_correction`, and a deck that names the key refuses at parse.
 | `eqp2_accelerator` | — | retired | Refuses by name, as `write_eqp2`. |
 | `eqp2_history_depth` | — | retired | Refuses by name, as `write_eqp2`. |
 
+## Forces {#forces}
+
+Forces on all atoms from one backward pass ([theory](theory/rpa-forces.md), [how-to](how-to/forces.md)). The run
+computes them before the screening stage, and then goes on as a GW run unless `forces_only` is set. In `lorrax.in`
+the keys have the same names, under `[gw]`.
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `rpa_forces` | bool | `false` | Writes `rpa_forces.dat` (eV/Å): what the RPA energy at the PBE orbitals adds to the forces of the DFT run, that is exact exchange in place of $E_{xc}$ plus RPA correlation, the sum first and then each part. The DFT forces are not in the file. This key and `gw_density_file` need `w_band_tail = true` (`GATE forces_need_band_tail`), scalar orbitals (`GATE forces_scalar`), full or empty bands (`GATE forces_insulator`), a k grid that contains Γ (`GATE forces_kgrid`) and pseudopotentials with nonlocal projectors (`GATE forces_projectors`). `GATE forces_coulomb`, `forces_finite`, `forces_response` and `forces_closure` guard the Coulomb matrix, $1+K$, the response of the DFT ground state (run the SCF on the k grid of the WFN) and the value that is differentiated. With crystal symmetry the forces are averaged over the space group. |
+| `gw_density_file` | str | `""` | Writes `gw_density_forces.dat` (eV/Å): minus the gradient of $\sum_np_nE^{GW}_n$, the one-shot GW energies of chosen bands with weights $p$, electrons positive and holes negative. The file is a BerkeleyGW `eigenvectors.h5` of a Tamm–Dancoff BSE run, whose exciton `gw_density_state` gives the weights, or an HDF5 file with a dataset `density` `(n_k, n)` for the lowest n bands (with `kpts` in any order, else in the order of the full zone). A relative path counts from the deck. The attraction of electron and hole is not included ([what is missing](theory/exciton-forces.md#missing)). Refuses amplitudes between quasiparticle states and another k grid (`GATE gw_density_file`), a WFN with crystal symmetry or weights that are odd in k (`GATE gw_density_symmetry`), and carriers so deep that no time rule meets its tolerance (`GATE carrier_times`). One band with a weight deeper than 3/4 of the gap brings the broadening `sigma_regularization_ev` to every pair ([why](theory/exciton-forces.md#rule)). |
+| `gw_density_state` | int | `1` | Which exciton of an `eigenvectors.h5`, counted from 1 (`GATE forces_values`). A file with `density` does not use it. |
+| `force_frequencies` | int | `0` (as many as the gap needs) | Imaginary frequencies of both forces. `0` takes the smallest even number from 8 to 64 that integrates pairs of transitions between the gap and 60 Ry to $10^{-3}$ ([rule](theory/rpa-forces.md#quadrature)). The run warns when the error exceeds 1 %. A negative value refuses (`GATE forces_values`). |
+| `forces_only` | bool | `false` | `true` ends the run once the force files are written, before the screening stage: no W, no Σ, no `eqp0.dat`. Without `rpa_forces` or `gw_density_file` it refuses (`GATE forces_only`). |
+
 ## Output / IO / restart
 
 | key | type | default | meaning |

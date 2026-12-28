@@ -11,7 +11,7 @@ empty state of a pair from the occupied one.
 a decaying exponential of ``X`` or cosine and sine of a complex time, ``r_s`` the samples of W: at the
 imaginary frequencies and, for carriers that can emit an excitation, real and imaginary part at a few
 points next to the real axis.  Times come from LorraX's rules (:mod:`minimax`), the weights from one
-damped least-squares fit.  Theory: docs/theory/rpa-forces.md.
+damped least-squares fit.  Theory: docs/theory/rpa-forces.md, docs/theory/exciton-forces.md.
 """
 from __future__ import annotations
 

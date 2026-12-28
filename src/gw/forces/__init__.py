@@ -51,6 +51,23 @@ def exciton_weights(amplitude, n_occ: int) -> np.ndarray:
     return p
 
 
+def without_small(p, share: float = 2.0e-3) -> np.ndarray:
+    """``p`` without the smallest weights of either sign, up to ``share`` of their sum, which the others keep.
+
+    An eigenvector gives every band of its window some weight, and one state deep inside the bands decides
+    which quadrature all of them need.
+    """
+    out = np.zeros(np.shape(p))
+    for sign in (1.0, -1.0):
+        part = np.maximum(sign * np.asarray(p), 0.0)
+        if part.any():
+            rising = np.sort(part, axis=None)
+            least = rising[np.searchsorted(np.cumsum(rising), share * part.sum(), side="right")]
+            kept = np.where(part >= (1.0 - 1.0e-3) * least, part, 0.0)     # equal ones stay together
+            out += sign * kept * part.sum() / kept.sum()
+    return out
+
+
 def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> tuple:
     """``(p (n_k, n), its name)`` in the order ``k_crys`` of the full zone, even among degenerate bands."""
     from file_io.commit_state import open_h5_settled, rank0_read_payload
@@ -127,6 +144,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
         carriers, name = read_weights(
             str(base / group.density_file), group.density_state, n_occ=int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1,
             k_crys=np.asarray(wfn.kvecs(k="full_bz"), float), energy=energy, mesh=mesh_xy)
+        carriers = without_small(carriers)
         _refuse_symmetry(wfn, sym, carriers)
     prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
                        carriers=carriers)
@@ -159,7 +177,8 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
         write_forces(str(base / "gw_density_forces.dat"), wfn, {"force": -out["carriers"]}, (
             f"Minus the gradient of sum p_n E^GW_n, eV/Angstrom: {name} of {group.density_file}",
             "Not in the file: the attraction of electron and hole, and the forces of the ground state.",
-            "Sums of p_n times  " + ", ".join(f"{k} {v * RYD_TO_EV:.6f} eV" for k, v in parts.items()), note))
+            "Sums of p_n times " + ", ".join(f"{k} {v * RYD_TO_EV:.6f}" for k, v in parts.items())
+            + f"; together {sum(parts.values()) * RYD_TO_EV:.6f} eV, without the terms of q + G = 0", note))
     seconds = prep.receipt["seconds"]
     log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
     out["receipt"] = prep.receipt

@@ -11,7 +11,7 @@
   coherences between bands.  States and energies move with the atoms.
 
 Both are sums over outer states (the occupied ones, the carriers) with stored bands and with omitted ones
-inside, so :func:`_outer_slope` serves both.  Theory: docs/theory/rpa-forces.md.
+inside, so :func:`_outer_slope` serves both.  Theory: docs/theory/rpa-forces.md, docs/theory/exciton-forces.md.
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from .bands import (
     Backward, Outer, StoredBands, carrier_terms, exchange_term, power_terms, response_terms)
 from .closure import Closure
 from .meanfield import MeanField, Slope, conjugate_gradients
-from .planewaves import FACE, REP, _compiled, combine, everywhere, overlaps
+from .planewaves import FACE, REP, _compiled, combine, everywhere, overlaps, row_products
 from .preparation import Joined, Preparation, Stack
 from .quadrature import N_POWERS
 
@@ -70,7 +70,7 @@ class Workspace:
                                  n + N_POWERS)
             for rows in prep.groups:
                 for kappa in range(N_POWERS):
-                    chi.put(n + kappa, rows, prep.stored_moment(kappa, rows))
+                    chi.put(n + kappa, rows, prep.stored.get(kappa, rows))
             prep.lap("sums of chi0")
         return cls(prep, rule, stored, field, closure, chi)
 
@@ -111,7 +111,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         h = prep.frame.get(0, rows)
         moments = [m for i in range(2 if carriers else 1) for m in (
             *(prep.closure.get(4 * i + k, rows) for k in range(4)),
-            *(prep.stored_moment(4 * i + k, rows) for k in range(4)))]
+            *(prep.stored.get(4 * i + k, rows) for k in range(4)))]
         tail = prep.run(matrices.tail_stage, [*moments, h], **units)
         del moments
         trial, t0, (occupied, *mine) = tail["trial"], tail["t"], tail["sets"]
@@ -150,9 +150,9 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
                 total[4] = total[4] + out["static_pull"]
                 del out
             back(both, rows, k_bar, s)
-        weight = np.zeros(prep.n_q)
-        weight[rows.start:rows.stop] = q_weight * kept
-        for i, part in enumerate(p for p in (total, more) if p is not None):
+        for i, (part, use) in enumerate(((total, kept), (more, 1.0))[:2 if carriers else 1]):
+            weight = np.zeros(prep.n_q)
+            weight[rows.start:rows.stop] = q_weight * use
             closed = prep.run(matrices.closing_stage, [*part, *t0])
             for kappa, m in enumerate(closed):
                 pulls.put(4 * i + kappa, rows, m, weight * edge**-kappa)
@@ -190,6 +190,7 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
     """
     from distrib_la import adjoint_face
     mesh, orbitals = work.prep.mesh, outer.orbitals
+    work.field.rest()
     back.add(terms, z, outer)
     work.prep.lap("stored bands", outer.open, back.mixing)
     opened, slope, local, projector = work.closure(pulls, row, orbitals, weight)
@@ -348,6 +349,9 @@ def carrier_energy(work: Workspace, *, broadening: float) -> tuple:
         on = np.flatnonzero(held.any(axis=0))
         orbitals = stored.load(int(on[0]), int(on[-1]) + 1)
         outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p) / n_k
+        bare = exchange_term(energy, n_occ, np.ones(energy.shape), 0)
+        exchange = stored.act(stored.frame * jnp.asarray(-prep.q_weight)[:, None, None], outer, bare.f, bare.g)[2]
+        exchange = float((own * row_products(orbitals.rows, exchange, prep.mesh)).sum())
         v_xc = field.v_xc()
         outer.add(-1.0 * field.on(v_xc, orbitals), own, 0.0 * own)
         mine = _outer_slope(work, [*terms, exchange_term(energy, n_occ, p, n_line),
@@ -366,7 +370,7 @@ def carrier_energy(work: Workspace, *, broadening: float) -> tuple:
     prep.receipt.update(
         carrier_depth_ev=[round(d * RYD_TO_EV, 3) for d in depth], carrier_rule_error=rule.error,
         n_line=n_line, n_near=len(rule.points))
-    parts = dict(kohn_sham=float((own * orbitals.energy).sum()), xc=-float(density @ v_xc),
-                 correlation=correlation)
+    parts = {"e_DFT": float((own * orbitals.energy).sum()), "-V_xc": -float(density @ v_xc),
+             "Sigma_x": exchange, "Sigma_c": correlation}
     return parts, slope
 

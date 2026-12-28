@@ -249,6 +249,7 @@ G(τ) is never materialized; it exists only as $\psi\psi^*$ phases inside the
 | `sigma_mnk.h5` | dynamic modes: the on-shell Σ band matrices Σ_mn(E_m), Σ_mn(E_n) and diagonals |
 | `qp_wfn_rotations.h5` | the QP eigensystem $U$, $E_\mathrm{QP}$ with the source-WFN fingerprint, read by htransform, BSE and SC seeding |
 | `WFN_qp.h5` | ψ rotated by U with QP energies (`write_wfn_h5`); a one-shot run on a symmetry-reduced WFN writes none |
+| `rpa_forces.dat`, `gw_density_forces.dat` | forces on the atoms, with `rpa_forces` and `gw_density_file` ([how-to](how-to/forces.md#output)) |
 | `tmp/zeta_q.h5` | ζ, plus `zeta_q_mu{1,2,3}.h5` on bispinor runs |
 | `tmp/isdf_tensors_<N_mu>.h5` | the restart bundle with the static W0; the BSE input |
 | `gwjax.out` | the run report |

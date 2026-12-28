@@ -17,12 +17,17 @@ from jax.sharding import NamedSharding
 
 from common import timing
 from common.gpu_utils import device_budget_bytes
+from common.log import get_logger
 from common.units import RYD_TO_EV
 
 from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_fields as btf
-from ..band_tail_crystal import build_crystal, read_levels
+from ..band_tail_crystal import build_crystal, here, read_levels
+from ..band_tail_fields import Atoms
 from .planewaves import FACE
 
+log = get_logger(__name__)
+#: Steps longer than this (s) are reported.
+_LONG = 20.0
 #: Share of the device budget the matrices of a few samples may take, see :meth:`Preparation.blocks`.
 _BLOCK = 0.2
 #: Weight the atomic bases may drop.  One leg of a varied moment is off by its square root.
@@ -41,6 +46,16 @@ def _collect_program(mesh, count: int):
     """``x + sum_r w[r, q] parts[r]``."""
     return jax.jit(lambda x, w, parts: sum((w[r][:, None, None] * p for r, p in enumerate(parts)), x),
                    donate_argnums=(0,), out_shardings=NamedSharding(mesh, FACE))
+
+
+class _Laps(bt.Laps):
+    """Tells about every step that took long, for runs of many minutes."""
+
+    def __call__(self, name: str, *arrays, sync: bool = False) -> None:
+        before = self.last
+        super().__call__(name, *arrays, sync=sync)
+        if self.last - before > _LONG:
+            log.info(f"    {name}: {self.last - before:.0f} s")
 
 
 def uneven_in_time(wfn, weights) -> float:
@@ -132,6 +147,11 @@ class Preparation:
 
     def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None):
         from symmetry_maps import QirrOperator
+        if int(wfn.nspinor) != 1:
+            raise ValueError(
+                "GATE forces_scalar: got: orbitals with two spinor components; want: nspinor = 1; why: the "
+                "products of varied orbitals are written for one component; fix: a WFN without spin-orbit "
+                "coupling.")
         self.wfns, self.wfn, self.meta, self.config, self.mesh = wfns, wfn, meta, config, mesh_xy
         self.sym, self.device_budget = sym, float(device_budget_bytes())
         op, self.qids = QirrOperator.of(V_q), np.asarray(sym.q_irr_full_idx, np.int64)
@@ -139,16 +159,15 @@ class Preparation:
         self.q_weight = np.asarray(op.star_sizes(), float) / int(sym.nk_tot)
         self.g_s = 2.0 / max(1, int(meta.nspinor_wfnfile))
         self.receipt, self.host_bytes = dict(seconds={}), 0.0
-        self.lap = bt.Laps(self.receipt["seconds"])
+        self.lap = _Laps(self.receipt["seconds"])
         n_ext = 0 if carriers is None else carriers.shape[1]
         levels = read_levels(wfns, wfn, meta, n_external=n_ext)
         if carriers is not None:
             # Signed weights in the place of the external window; LorraX divides sets by N_k.
             p = np.zeros(levels.occupation.shape)
             p[:, :n_ext] = carriers * len(carriers)
-            levels = replace(levels, window=p)
+            levels = replace(levels, window=p, n_internal=levels.n_stored)
         self.levels, self.carriers = levels, levels.window
-        self.even = carriers is None or uneven_in_time(wfn, carriers) < 1.0e-6
         self.energy = levels.band_energy[:, :levels.n_stored] - levels.top_ry
         self.n_occ = int(np.flatnonzero((levels.occupation > 1e-10).any(axis=0)).max()) + 1
         self.gap = float(self.energy[:, self.n_occ:].min())
@@ -163,14 +182,28 @@ class Preparation:
             self.lap("orbital tables")
         meta.tangential_capacity.live_stages = ()
         with timing.section("forces.moments", announce=True, label="Forces: moments"):
-            #: Closure and stored moments ``M_kappa``: row ``4 set + kappa``.
-            self.stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
+            stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
             self.lap("stored moments")
             self.potentials = bt.Potentials(self.crystal, op, wfn, meta, config,
                                             zeta_source=zeta_source, mesh_xy=mesh_xy)
-            self.real = np.zeros(self.n_q, bool)
+            self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices
             self._fields(V_q)
             self.potentials.close()
+            #: Moments of the stored bands and (``closure``) of all: row ``4 set + kappa``.
+            self.stored = Stack(self, 4 * self.n_sets)
+            for rows in self.groups:
+                for row in range(self.stored.n):
+                    self.stored.put(row, rows, stored.get_device(
+                        row * self.n_q + rows.start, row * self.n_q + rows.stop))
+            stored.release()
+        # What only the closure moments needed leaves the devices.
+        atoms = None if self.crystal.atoms is None else Atoms(
+            *(np.asarray(here(x)) for x in self.crystal.atoms[:3]), self.crystal.atoms.cover)
+        self.crystal = self.potentials.crystal = replace(
+            self.crystal, atoms=atoms, sets=[], atom_states=None)
+        #: Whether q and -q are one term each: then time reversal maps every term to another one.
+        self.even = bool(self.real.all()) and (
+            carriers is None or uneven_in_time(wfn, carriers) < 1.0e-6)
 
     @property
     def n_sets(self) -> int:
@@ -222,10 +255,6 @@ class Preparation:
             self.frame.put(0, rows, frame["h_sub"])
         self.fields = fields[0] if len(fields) == 1 else jnp.concatenate(fields)
         self.lap("fields and closure moments", self.fields)
-
-    def stored_moment(self, row: int, rows):
-        x = self.stored.get_device(row * self.n_q + rows.start, row * self.n_q + rows.stop)
-        return algebra.in_field(x, self.mesh, real=bool(self.real[rows.start:rows.stop].all()))
 
     # -----------------------------------------------------------------------
     # Sums over stored bands

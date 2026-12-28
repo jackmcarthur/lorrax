@@ -192,7 +192,8 @@ class StoredBands:
         """``(h Z^+, whether f and g are conjugated, share)`` of the products one term takes.
 
         ``Re fg C + Im fg S = [fg (C - iS) + (fg)^* (C + iS)] / 2`` with ``C`` and ``S`` Hermitian.  Time reversal
-        turns the second half at k into the first at -k: with weights that are even, one of them is enough.
+        turns the second half at (k, q) into the first at (-k, -q).  If every q is its own opposite and the
+        weights are even, both halves have the same sum and one is enough.
         """
         from distrib_la import matmul
         c = matrices.all_q(term.cos)
@@ -204,7 +205,7 @@ class StoredBands:
 
 
 class Backward:
-    """Sums the terms of one energy.  :meth:`result` as :class:`gw.forces.meanfield.Slope`."""
+    """Sums the terms of one energy: what the internal bands, ``mixing`` and ``final``, have to follow."""
 
     def __init__(self, stored: StoredBands):
         self.stored, bands = stored, stored.bands

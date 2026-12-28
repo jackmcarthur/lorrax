@@ -47,7 +47,7 @@ _VALUE_ERROR = 1.0e-2
 
 @lru_cache(maxsize=4)
 def _half_program(mesh, plan, block: int):
-    """Add one q to ``half[kappa, atom, s, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)``, ``y = s_kappa^* F``.
+    """Add one q to ``half[atom, kappa, s, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)``, ``y = s_kappa^* F``.
 
     As :func:`gw.band_tail_fields.pull_block` for its atomic part, without the basis on the first leg.
     """
@@ -66,7 +66,7 @@ def _half_program(mesh, plan, block: int):
                 4, block, -1)[..., atoms.index]
             on = on * live if waves.phase is None else on * (waves.phase * live)
             c = jnp.einsum("bas,asr->bar", on[0], atoms.basis)
-            return half + jnp.einsum("kbas,bar->kasr", jnp.conj(on[1:]), c).real, None
+            return half + jnp.einsum("kbas,bar->aksr", jnp.conj(on[1:]), c).real, None
         x = jnp.pad(jnp.concatenate([f[None], y]), ((0, 0), (0, -n % block), (0, 0)))
         half, _ = lax.scan(one, half[0], jnp.moveaxis(x.reshape(4, -1, block, n_g), 1, 0), unroll=1)
         return half[None]
@@ -82,10 +82,10 @@ def _summed_half_program(mesh, grid):
     def local(half, constant, atoms, g_cart, long_waves):
         live = jnp.any(atoms.basis != 0.0, axis=2) * 1.0
         a = n_r * btf._low_pass(constant, grid, g_cart, long_waves)[:, atoms.index] * live
-        one = jnp.sum(atoms.basis, axis=1)
+        a, one = jnp.moveaxis(a, 1, 0), jnp.sum(atoms.basis, axis=1)
         return ordered_psum(half[0], ("x", "y")) + 0.5 * (
-            a[..., None] * one[None, :, None]
-            + live[None, ..., None] * jnp.einsum("kas,asr->kar", a, atoms.basis)[:, :, None])
+            a[..., None] * one[:, None, None]
+            + live[:, None, :, None] * jnp.einsum("aks,asr->akr", a, atoms.basis)[:, :, None])
     return _compiled(mesh, local, (btf._ACC, *([REP] * 4)), REP)
 
 
@@ -117,8 +117,7 @@ def _closure_program(mesh, grid):
         n_k, n, n_g = rows.shape
         own = lax.axis_index(("x", "y")) * n + jnp.arange(n)
         # The functions of one orbital, their derivatives and the slope of those.
-        few = tile_units(16.0 * 8 * btm.N_ORB * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.25))
-        by_atom = b, c, jnp.moveaxis(half, 1, 0), atoms.basis
+        few = tile_units(16.0 * 12 * btm.N_ORB * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.2))
 
         def one(total, args):
             coeff, e, w, k, ix = args
@@ -133,8 +132,7 @@ def _closure_program(mesh, grid):
             def value(coeff, e, v, beta, b, c, right):
                 g, phi = functions(coeff, e, v, beta)
                 d = btm._pair_coefficients(e_ref - e)
-                on_atoms = lax.map(jax.checkpoint(lambda x: _atom_value(*x, d)), (
-                    phi, right, b, c, by_atom[2]))
+                on_atoms = lax.map(jax.checkpoint(lambda x: _atom_value(*x, d)), (phi, right, b, c, half))
                 return jnp.sum(w * (btm.table_values(table[None], g)[0]
                                     + jnp.sum(on_atoms, axis=0) / n_r**2))
 
@@ -201,11 +199,11 @@ class Closure:
         t = jnp.sum(jnp.asarray(ham.g_cart) ** 2, axis=0).reshape(grid)
         self.v0 = jnp.asarray(ham.v_scf) - crystal.levels.top_ry
         self.momentum = jnp.asarray(rows.g @ np.asarray(ham.cart))
-        self.own = [(a, z[i], (cells, t, jnp.asarray(index[a or 0]), jnp.asarray(count[a or 0]),
+        self.own = [(a, np.asarray(z[i]), (cells, t, jnp.asarray(index[a or 0]), jnp.asarray(count[a or 0]),
                                jnp.asarray(couplings[i]))) for i, a in enumerate(share.own)]
         self.powers, self.backward = _powers_program(grid)
-        made = [self.powers(z, self.v0, *args) for _, z, args in self.own]
-        self.b, self.c = (put(share.gather([np.asarray(x[i]) for x in made])) for i in range(2))
+        made = [self.powers(jnp.asarray(z), self.v0, *args) for _, z, args in self.own]
+        self.b, self.c = (np.asarray(share.gather([np.asarray(x[i]) for x in made])) for i in range(2))
         self.hamiltonian = jax.tree.map(lambda a: everywhere(here(a), mesh), ham)
 
     def __call__(self, pulls, row: int, orbitals: Orbitals, weight) -> tuple:
@@ -214,37 +212,21 @@ class Closure:
         ``pulls``: the stack of ``s_kappa``, weights of q included, in rows ``row .. row + 3``; ``weight``
         ``(n_k, n)`` that of every orbital, everything included.
         """
-        prep, mesh, crystal, fields = self.prep, self.prep.mesh, self.crystal, self.prep.potentials
-        grid, put, ham = crystal.grid, lambda a: everywhere(a, mesh), self.hamiltonian
-
-        def every_q():
-            for iq in range(prep.n_q):
-                yield prep.fields[iq:iq + 1], jnp.concatenate([algebra.in_field(
-                    pulls.get(row + kappa, range(iq, iq + 1)), mesh, real=False)
-                    for kappa in range(4)]), fields.waves(iq)[0]
-        block, acc = fields.pull_block_size(False), btf.empty_pull_program(mesh, int(np.prod(grid)), None)()
-        for f, s, waves in every_q():
-            acc = btf.pull_program(mesh, fields.plan, block, False, False)(acc, f, s, waves, None)
-        table, constant, _ = btf.finish_pull_program(mesh)(acc)
-        table, constant = here(table)[:1], here(constant)[:1]
-        long_waves = np.float64(crystal.long_waves)
-        table = btf.fold_constant(table, constant, None, None, here(ham.g_cart), grid=grid,
-                                  long_waves=long_waves)[0][0]
-        energy, total = put(orbitals.energy + crystal.levels.top_ry), None
+        prep, mesh, crystal, ham = self.prep, self.prep.mesh, self.crystal, self.hamiltonian
+        grid, put = crystal.grid, lambda a: everywhere(a, mesh)
+        table, constant = self._table(pulls, row)
+        operands = (orbitals.rows, self.index, self.k_crys, put(orbitals.energy + crystal.levels.top_ry),
+                    put(weight), ham)
         n_at, n_s, rank = crystal.atoms.basis.shape
         group = max(1, min(n_at, int(_HALF_SHARE * prep.device_budget / (2 * 8.0 * 3 * n_s * rank))))
+        total = None
         for a0 in range(0, n_at, group):
             on = slice(a0, min(a0 + group, n_at))
-            atoms = btf.Atoms(*(put(here(x)[on]) for x in crystal.atoms[:3]), crystal.atoms.cover)
-            half = jnp.zeros((mesh.size, 3, len(atoms.index), n_s, rank), device=NamedSharding(mesh, btf._ACC))
-            for f, s, waves in every_q():
-                here_only = waves._replace(phase=None if waves.phase is None else put(here(waves.phase)[on]))
-                half = _half_program(mesh, fields.plan, block)(half, f, s[1:], here_only, atoms)
-            half = _summed_half_program(mesh, grid)(half, put(constant[0]), atoms, ham.g_cart, put(long_waves))
+            atoms = btf.Atoms(*(put(x[on]) for x in crystal.atoms[:3]), crystal.atoms.cover)
             rows, parts = _closure_program(mesh, grid)(
-                orbitals.rows, self.index, self.k_crys, energy, put(weight), ham,
-                put(table if a0 == 0 else jnp.zeros_like(table)), half, atoms, put(here(self.b)[on]),
-                put(here(self.c)[on]), put(np.float64(crystal.levels.top_ry)))
+                *operands, put(table if a0 == 0 else np.zeros_like(table)),
+                self._half(pulls, row, on, atoms, constant), atoms, put(self.b[on]), put(self.c[on]),
+                put(np.float64(crystal.levels.top_ry)))
             parts = [np.asarray(here(x)) for x in parts]
             found = [*rows, *parts[:2], [parts[2]], [parts[3]], parts[4]]
             total = found if total is None else [a + b for a, b in zip(total, found)]
@@ -254,12 +236,48 @@ class Closure:
         b_bar[:, :beta_bar.shape[1]] += beta_bar                    # V_NL psi in the tables
         force, potential = np.zeros((self.share.n_atoms, 3)), np.zeros(grid)
         for a, z, args in self.own:                                 # every rank runs the same programs
-            df, dv = self.backward(z, self.v0, jnp.asarray(b_bar[a or 0]), jnp.asarray(c_bar[a or 0]),
+            df, dv = self.backward(jnp.asarray(z), self.v0, jnp.asarray(b_bar[a or 0]), jnp.asarray(c_bar[a or 0]),
                                    self.momentum, *args)
             if a is not None:                                       # else a place behind the last atom
                 force[a], potential = np.asarray(df), potential + np.asarray(dv)
         force, potential = (np.asarray(collectives.psum_replicate(x, mesh)) for x in (force, potential))
         return opened, slope, (v_bar + potential).reshape(-1), force
+
+    def _every_q(self, pulls, row: int):
+        """``(F, [s_0 .. s_3], waves)`` one q after the other."""
+        prep = self.prep
+        for iq in range(prep.n_q):
+            yield prep.fields[iq:iq + 1], jnp.concatenate([algebra.in_field(
+                pulls.get(row + kappa, range(iq, iq + 1)), prep.mesh, real=False)
+                for kappa in range(4)]), prep.potentials.waves(iq)[0]
+
+    def _table(self, pulls, row: int) -> tuple:
+        """The pulls on the FFT grid, and those of a constant field; on the host."""
+        mesh, crystal, fields = self.prep.mesh, self.crystal, self.prep.potentials
+        n_r, block = int(np.prod(crystal.grid)), fields.pull_block_size(False)
+        acc = btf.empty_pull_program(mesh, n_r, None)()
+        for f, s, waves in self._every_q(pulls, row):
+            acc = btf.pull_program(mesh, fields.plan, block, False, False)(acc, f, s, waves, None)
+        table, constant, _ = btf.finish_pull_program(mesh)(acc)
+        table, constant = here(table)[:1], here(constant)[:1]
+        table = btf.fold_constant(
+            table, constant, None, None, here(self.hamiltonian.g_cart), grid=crystal.grid,
+            long_waves=np.float64(crystal.long_waves))[0][0]
+        return np.asarray(table), np.asarray(constant[0])
+
+    def _half(self, pulls, row: int, on: slice, atoms, constant):
+        """The pulls between the points and the bases of a few atoms ``(atom, 3, s, r)``."""
+        mesh, crystal, fields = self.prep.mesh, self.crystal, self.prep.potentials
+        block = fields.pull_block_size(False)
+        half = jnp.zeros((mesh.size, atoms.basis.shape[0], 3, *atoms.basis.shape[1:]),
+                         device=NamedSharding(mesh, btf._ACC))
+        for f, s, waves in self._every_q(pulls, row):
+            here_only = waves._replace(
+                phase=None if waves.phase is None else everywhere(here(waves.phase)[on], mesh))
+            half = _half_program(mesh, fields.plan, block)(half, f, s[1:], here_only, atoms)
+        return _summed_half_program(mesh, crystal.grid)(
+            half, everywhere(constant, mesh), atoms, self.hamiltonian.g_cart,
+            everywhere(np.float64(crystal.long_waves), mesh))
 
     def _agrees(self, value: float, pulls, row: int) -> None:
         """What was differentiated must be what the energy was made of, ``sum_kappa Tr[s_kappa M_kappa]``."""

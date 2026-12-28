@@ -94,6 +94,15 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `epsmat_export.py` | The ζ-space W ↔ BerkeleyGW ε⁻¹(G, G′) maps, one q at a time: Coulomb whitening, the eps-sphere block, the reverse projection. |
 | `eqp_bgw.py` | Writes BerkeleyGW-compatible quasiparticle tables. |
 | `fermi_surface.py` | Builds finite-occupation Fermi-surface quadrature. |
+| `forces/__init__.py` | Forces from one backward pass (`rpa_forces`, `gw_density_file`): reads the weights of the carriers, runs both energies and writes the two files ([theory](theory/rpa-forces.md)). |
+| `forces/bands.py` | Stored bands in the forces: the separable terms of χ₀ and Σ, the first-order mixing of states, and the two operators that act on internal and outer states. |
+| `forces/closure.py` | Omitted bands in the forces: the band tail's closure run backwards, by JAX through its functions of one orbital. |
+| `forces/energies.py` | The RPA correlation energy, $E_x-E_{xc}$ and the GW energy of electrons and holes, each with its slope. |
+| `forces/matrices.py` | Matrices of one q and one frequency for the forces: response, screening, the tail functional, and their cotangents. |
+| `forces/meanfield.py` | From the slope of an energy to forces: one linear response problem for all atoms, the ionic potential, the average over the space group. |
+| `forces/planewaves.py` | Orbitals as plane-wave rows split over all ranks: products with matrices, overlaps, products on the FFT grid summed over k. |
+| `forces/preparation.py` | What all forces of one ground state share: levels, fields, closure moments, sums over stored bands, and matrices that wait on the host. |
+| `forces/quadrature.py` | Frequencies and times of the forces: χ₀ on the imaginary axis, and the internal line of Σ_c for carriers inside the bands. |
 | `gflat_memory_model.py` | The route-G ζ-fit planner and the centroid-load tile rule. |
 | `greens_function_kernel.py` | Builds the parent Green operators (`build_G_parents`, `build_G_tau`, the `face_green_product` SUMMA) and moves them with symmetry actions. |
 | `gw_config.py` | Defines, parses, and validates GW runtime configuration. |
@@ -385,7 +394,7 @@ A namespace package (no `__init__.py`).
 | `gvec_utils.py` | G-vector bookkeeping. |
 | `h_dft.py` | $H\psi$ as a black box for Davidson. |
 | `hubbard_ops.py` | QE's DFT+U operator $V_U(k)$ and its k derivative. |
-| `ionic_gspace.py` | G-space setup of the ionic potentials and core charge. |
+| `ionic_gspace.py` | G-space setup of the ionic potentials and core charge, and their gradient in the positions of the atoms. |
 | `nscf_input.py` | Parses an NSCF input file. |
 | `operator_checks.py` | Preflight checks before DFT operators are built. |
 | `orbital_magnetization.py` | Orbital magnetization (modern theory) from a spinor WFN; a driver. Theory: `psp/orbital_magnetization_THEORY.md`. |

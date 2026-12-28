@@ -199,9 +199,10 @@ class MeanField:
         g, k = spheres.g, spheres.k_crys
         kinetic = [kinetic_diagonal(g_k, k_c, wfn.bdot, live)
                    for g_k, k_c, live in zip(g, k, spheres.live)]
-        z = [build_vnl_kdata_traced(jnp.asarray(k_c), jnp.asarray(g_k, jnp.int32), self.setup).Z * live
-             for g_k, k_c, live in zip(g, k, spheres.live)]
-        self.kinetic, self.z, self.live = put(jnp.stack(kinetic)), put(jnp.stack(z)), put(spheres.live)
+        self._z, self._z_host = None, np.stack([
+            np.asarray(build_vnl_kdata_traced(jnp.asarray(k_c), jnp.asarray(g_k, jnp.int32), self.setup).Z
+                       * live) for g_k, k_c, live in zip(g, k, spheres.live)])
+        self.kinetic, self.live = put(jnp.stack(kinetic)), put(spheres.live)
         self.g, self.coupling = put(g.astype(np.int32)), jax.tree.map(put, preferred_coupling(self.setup))
         self.momentum = put((g + k[:, None]) @ np.asarray(self.setup.B))
         self.plan = SphereBoxPlan.from_gvecs_3d(g, self.grid, mask=spheres.live)
@@ -228,6 +229,16 @@ class MeanField:
             t, compute_per_band_kinetic(c[:, None], t))[:, 0])(c, t) * live[:, None], out_shardings=(
                 self.occupied.rows.sharding))
         self.inverse = weight(self.occupied.rows, self.kinetic, self.live)
+
+    @property
+    def z(self):
+        """Projectors on the spheres, atoms x plane waves on every rank: on the devices until :meth:`rest`."""
+        if self._z is None:
+            self._z = self.put(self._z_host)
+        return self._z
+
+    def rest(self) -> None:
+        self._z = None
 
     # -- LorraX's operators ---------------------------------------------------
 
