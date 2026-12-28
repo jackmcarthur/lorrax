@@ -74,7 +74,8 @@ poles of $W$ are never needed.
 * **Weights.** One least-squares fit per window gives the $c_{ls}$, with the same relative error next to a pole as far
   from it. The forces need the slope of the fitted function in $X$, and next to a pole the slope is about $\ln(1/{\rm error})$ times
   less accurate than the value. So a rule that gives $\Sigma_c$ to 0.1 meV can still miss its slope by 10 %. The fit is damped, because large
-  weights of opposite sign would amplify the errors of the samples.
+  weights of opposite sign would amplify the errors of the samples. They are still several times larger than for shallow carriers. So with a deep carrier the times
+  of $\chi^0$ at the imaginary frequencies are taken for an error of $10^{-4}$ instead of $10^{-3}$, about three more in silicon.
 
 At the $z_j$ the response has the form (RF 6) with complex times, so $e^{it(\varepsilon_a-\varepsilon_i)}$ still separates.
 
