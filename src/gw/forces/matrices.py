@@ -25,9 +25,9 @@ from __future__ import annotations
 
 import jax.numpy as jnp
 
-from solvers.moment_tail import DenseOps, dynamic_value_and_vectors, ritz_vectors
+from solvers.moment_tail import DenseOps, cho_solve_fwd, dynamic_value_and_vectors, ritz_vectors
 
-from ..band_tail_algebra import _REGULAR, _cho_solve_fwd, omitted_moments
+from ..band_tail_algebra import _REGULAR, omitted_moments
 from .head import cell_slope
 
 
@@ -117,7 +117,7 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
                 (factor, functional(ops, occupied, t, n * n, occupied[4])))
     del x
     # S = (1 + K)^-1 K, without the cancellation of 1 - (1 + K)^-1.
-    low, y = _cho_solve_fwd(ops, ops.lin((1.0, k), one=1.0), k, return_factor=True)
+    low, y = cho_solve_fwd(ops, ops.lin((1.0, k), one=1.0), k, return_factor=True)
     s = ops.herm(ops.tri_solve(low, y, trans="C"))
     del y
     out, mine = {}, []

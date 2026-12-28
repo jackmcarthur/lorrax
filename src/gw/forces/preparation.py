@@ -22,9 +22,8 @@ from common.gpu_utils import device_budget_bytes
 from common.log import get_logger
 from common.units import RYD_TO_EV
 
-from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_fields as btf
-from ..band_tail_crystal import build_crystal, here, read_levels
-from ..band_tail_fields import Atoms
+from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_fields as btf, band_tail_moments as btm
+from ..band_tail_crystal import build_crystal, read_levels
 from .planewaves import FACE
 
 log = get_logger(__name__)
@@ -66,6 +65,24 @@ class _Laps(bt.Laps):
         super().__call__(name, *arrays, sync=sync)
         if self.last - before > _LONG:
             log.info(f"    {name}: {self.last - before:.0f} s")
+
+
+def whole_atoms(crystal):
+    """The crystal without what only the closure moments need, all atoms and projectors on every host.
+
+    LorraX splits them over the ranks; its functions of one orbital, which are differentiated, take them whole.
+    """
+    from common.collectives import gather_to_host
+    crystal, atoms = replace(crystal, atoms=None, sets=[], atom_states=None, g_tables=None), crystal.atoms
+    if atoms is None:
+        return crystal
+    split = crystal.hamiltonian.projectors
+    index, position, beta, coupling, counts, basis = (np.asarray(gather_to_host(x))[:split.n_atoms] for x in (
+        split.index, split.position, split.beta, split.coupling, split.counts, atoms.basis))
+    cover = btm.cover_table(index, counts, int(np.prod(crystal.grid)))
+    return replace(
+        crystal, atoms=btf.Atoms(index, position, basis, cover), hamiltonian=crystal.hamiltonian._replace(
+            projectors=btm.Projectors(index, position, beta, coupling, cover, split.couplings_is_real)))
 
 
 def uneven_in_time(wfn, weights) -> float:
@@ -216,11 +233,7 @@ class Preparation:
                     self.stored.put(row, rows, stored.get_device(
                         row * self.n_q + rows.start, row * self.n_q + rows.stop))
             stored.release()
-        # What only the closure moments needed leaves the devices.
-        atoms = None if self.crystal.atoms is None else Atoms(
-            *(np.asarray(here(x)) for x in self.crystal.atoms[:3]), self.crystal.atoms.cover)
-        self.crystal = self.potentials.crystal = replace(
-            self.crystal, atoms=atoms, sets=[], atom_states=None)
+        self.crystal = self.potentials.crystal = whole_atoms(self.crystal)
         #: Whether q and -q are both in the sum, or the same: then time reversal maps every term to another one.
         self.even = (bool(self.real.all()) or self.n_q == int(sym.nk_tot)) and (
             carriers is None or uneven_in_time(wfn, carriers) < 1.0e-6)

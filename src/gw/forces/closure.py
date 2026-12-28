@@ -253,7 +253,7 @@ class Closure:
             on, new = slice(first, first + group), first + np.arange(group) >= start
             index, position, basis = (x[on] for x in crystal.atoms[:3])
             basis = basis if new.all() else basis * new[:, None, None]
-            atoms = btf.Atoms(put(index), put(position), put(basis), crystal.atoms.cover)
+            atoms = btf.Atoms(put(index), put(position), put(basis), ham.projectors.cover)
             rows, parts = _closure_program(mesh, grid)(
                 *operands, put(table if start == 0 else np.zeros_like(table)),
                 self._half(turned(), on, atoms, constant), atoms, put(self.b[on]), put(self.c[on]),

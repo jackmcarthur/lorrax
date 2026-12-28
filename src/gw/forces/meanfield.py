@@ -31,7 +31,7 @@ from jax import lax
 
 from common.fft_helpers import SphereBoxPlan
 
-from ..band_tail_crystal import everywhere, here
+from ..band_tail_crystal import _compute_density_via_qsgw, everywhere, here
 from .planewaves import REP, ROWS, Orbitals, _compiled, combine, overlaps
 
 
@@ -232,12 +232,14 @@ class MeanField:
             spheres.live, flat, int(np.prod(self.grid)) + np.arange(g.shape[1]))))
         self.to_grid, self.times, self._density = _grid_programs(prep.mesh, self.plan)
         # Its density and potential, all local quantities on the FFT grid.
-        rho = crystal.blocks.density(prep.levels.scf_occupation, float(wfn.cell_volume),
-                                     spin_degeneracy_factor(wfn), on_device=True)
+        rho = here(_compute_density_via_qsgw(
+            crystal.blocks, prep.levels.scf_occupation, np.full(len(k), 1.0 / len(k)), wfn=wfn, mesh_xy=prep.mesh,
+            grid=self.grid, spin_deg=spin_degeneracy_factor(wfn), k_star=None, k_chunk=crystal.blocks.k_chunk_size()))
+        crystal.blocks.release_device_cache()
         _, core, core_g = build_ionic_and_core(wfn, pseudos, self.grid, truncation_2d=self.slab,
                                                species_list=self.species)
         b_cart = float(wfn.blat) * np.asarray(wfn.bvec, float)
-        self.ground = (jnp.asarray(rho), core, core_g, build_G_cart(*self.grid, b_cart),
+        self.ground = (rho, core, core_g, build_G_cart(*self.grid, b_cart),
                        jnp.asarray(np.asarray(wfn.bdot, float)), jnp.asarray(np.asarray(wfn.bvec, float)),
                        jnp.asarray(float(wfn.blat)))
         self.v_ks = put(np.asarray(here(crystal.hamiltonian.v_scf)))
