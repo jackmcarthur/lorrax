@@ -1399,13 +1399,14 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
             np.asarray(occupation_state.f_kn, np.float64), mesh_xy))
     tail = build_band_tail(
         wfns, wfn, meta, config, sym=sym, V_q=V_q,
-        zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
+        zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy,
+        defer_frame=True)
     try:
         _close_hl_zeta_source(isdf)                                     # its last reader
         W_by_role = screen(V_q_scr=tail.v_screen)
         W_by_role.update(_band_tail=tail, _band_tail_finish=partial(
             finish_band_tail, tail, W_by_role["tangential"], wfns, meta, config, sym=sym,
-            mesh_xy=mesh_xy))
+            mesh_xy=mesh_xy, V_q=V_q))
     except BaseException:
         tail.release_all()
         raise

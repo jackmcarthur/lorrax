@@ -1227,7 +1227,7 @@ def test_band_tail_host_hold_and_stage2_acc_cleanup(tmp_path, monkeypatch):
             tail2, {"path": "fake.h5", "identity": {}}, wfns=None, meta=meta,
             config=None, sym=None, mesh_xy=mesh,
         )
-    assert seen_extra == [float(106 * 8 * (4 * 4 * 4))]
+    assert seen_extra == [float(106 * 8 * 8)]
     assert acc_leaf.is_deleted() is True
     assert crystal_released == [True]
     assert holds[-1] == ("band tail", 0.0)
@@ -1286,12 +1286,27 @@ def test_build_band_tail_prices_planned_v_store_host_bytes(tmp_path, monkeypatch
         wfns, None, meta, cfg, sym=sym, V_q=op, zeta_source="zeta.h5", mesh_xy=mesh,
     )
     try:
-        # n_held = 5 (W-only), plus 1 planned host v_store => 6 * (3 * 4 * 4 * 16) bytes.
-        expected_proposed = float(6 * 3 * 4 * 4 * 16)
+        # 2 non-Hermitian frame faces (4x4=16) + 3 Hermitian-packed faces (2x5=10) + 1 host v_store (16).
+        p_h, p_w = band_tail._hermitian_pack_shape(4, mesh)
+        expected_proposed = float((2 * 16 + 3 * p_h * p_w + 16) * 3 * 16)
         assert seen_proposed == [expected_proposed]
         assert tail.wedge.values is None
     finally:
         tail.release_all()
+
+    # With defer_frame=True (gw_jax production path), h_sub/h_inv are not parked -> 0 frame faces!
+    seen_proposed.clear()
+    host_v_store2 = allocate_q_store((3, 4, 4), np.complex128, face, tier="host", tag="test_v_planned2")
+    monkeypatch.setattr(band_tail, "matrix_store", lambda *_a, **_k: host_v_store2)
+    tail2 = band_tail.build_band_tail(
+        wfns, None, meta, cfg, sym=sym, V_q=op, zeta_source="zeta.h5", mesh_xy=mesh,
+        defer_frame=True,
+    )
+    try:
+        expected_defer = float((3 * p_h * p_w + 16) * 3 * 16)
+        assert seen_proposed == [expected_defer]
+    finally:
+        tail2.release_all()
         v_arr.delete()
 
 
@@ -1343,10 +1358,129 @@ def test_a_sigma_checkpoint_hit_skips_the_second_stage(tmp_path, monkeypatch, hi
         assert calls == ["finished", "workspace released", "swept", "added"]
 
 
+def test_b2_dispatch_orders_finish_before_v_release_and_clears_retained_psi_g(tmp_path, monkeypatch):
+    """Lever 2 & 5: _band_tail_finish runs BEFORE _maybe_release_v_after_fit, clear_retained_psi_G
+    runs in finally (even on error or checkpoint hit), compute_sigma_xc forwards clear_retained=False
+    to direct_field_matrices iff sigma_band_tail is active, and _screen_with_band_tail forwards
+    defer_frame=True and V_q=V_q."""
+    from gw import gw_jax, hartree, ppm_pipeline, sigma_dispatch
+    from gw.gw_config import ComputeMode
+
+    # 1. _screen_with_band_tail forwards defer_frame=True and V_q=V_q.
+    bt_calls: list = []
+    fake = types.ModuleType("gw.band_tail")
+    fake.validate_band_tail = lambda *_a, **_k: None
+    fake.build_band_tail = lambda *_a, **kw: bt_calls.append(("build", kw.get("defer_frame"))) or _Tail([])
+    fake.finish_band_tail = lambda tail, handle, *_a, **kw: bt_calls.append(("finish", kw.get("V_q")))
+    monkeypatch.setitem(sys.modules, "gw.band_tail", fake)
+    isdf = NS(hl_zeta_source=NS(close=lambda: None))
+    roles = gw_jax._screen_with_band_tail(
+        lambda V_q_scr: {"tangential": "model"}, "LIVE_V", isdf,
+        config=None, meta=None, sym=None, wfn=None, wfns=None, mesh_xy=None, occupation_state=None,
+    )
+    roles["_band_tail_finish"]()
+    assert bt_calls == [("build", True), ("finish", "LIVE_V")]
+
+    # 2. _compute_mpa_sigma runs _band_tail_finish BEFORE _maybe_release_v_after_fit and
+    #    always calls clear_retained_psi_G (both normal and exception paths).
+    events: list[str] = []
+    config = _config(tmp_path, W + "sigma_omega_grid_debug = true\nhead_correction = off\n"
+                     "use_band_extrapolation = false\nrestart = false\n")
+    monkeypatch.setattr("gw.mpa.sigma.compute_sigma_c_mpa_omega_grid",
+                        lambda *_a, **_k: NS(sigma_c_kij="S", sigma_c_odd_kij=None,
+                                             band_axis=None, odd_even_residue_ratio=None))
+    monkeypatch.setattr("gw.efermi.resolve_sigma_efermi_ry", lambda **_k: (0.0, "test"))
+    monkeypatch.setattr(ppm_pipeline, "_maybe_release_v_after_fit", lambda: events.append("release_v"))
+    monkeypatch.setattr(ppm_pipeline, "release_la_workspace", lambda _m: events.append("release_ws"))
+    monkeypatch.setattr(hartree, "clear_retained_psi_G", lambda: events.append("clear_retained"))
+    monkeypatch.setattr(sigma_dispatch, "_sweep_checkpoint", lambda *_a, **_k: None)
+    monkeypatch.setattr(sigma_dispatch, "finalize_dynamic_sigma", lambda body, *_a, **_k: body)
+    fake.add_band_tail_sigma = lambda body, *_a, **_k: body
+
+    names = ("e_qp_ev", "fixed_quadrature_session", "h_transverse", "input_dir", "iteration_head",
+             "mesh_xy", "meta", "occupation_state", "print_fn", "sig_h", "sig_x", "sigma_lorentz",
+             "sym", "v_h_scalar", "wfn", "wfns", "wfns_transverse", "mu_bases")
+    roles_ok = {"tangential": dict(path="m.h5", identity={}, digest="d"),
+                "_band_tail": _Tail([]),
+                "_band_tail_finish": lambda: events.append("finish")}
+    sigma_dispatch._compute_mpa_sigma(
+        W_by_role=roles_ok, band_slices=None, config=config, material_class="insulator",
+        omit_v_h=False, write_sigma_omega_h5=False, **dict.fromkeys(names))
+    assert events == ["finish", "release_v", "clear_retained", "release_ws"]
+
+    # Exception in _band_tail_finish still releases V and clears retained_psi_G!
+    events.clear()
+
+    def _boom():
+        events.append("finish_boom")
+        raise RuntimeError("tail finish failed")
+
+    roles_bad = {"tangential": dict(path="m.h5", identity={}, digest="d"),
+                 "_band_tail": _Tail([]), "_band_tail_finish": _boom}
+    with pytest.raises(RuntimeError, match="tail finish failed"):
+        sigma_dispatch._compute_mpa_sigma(
+            W_by_role=roles_bad, band_slices=None, config=config, material_class="insulator",
+            omit_v_h=False, write_sigma_omega_h5=False, **dict.fromkeys(names))
+    assert events == ["finish_boom", "release_v", "clear_retained"]
+
+    # 3. compute_sigma_xc passes clear_retained=False to _sigma_hartree_fields iff sigma_band_tail=True.
+    seen_clear: list[bool] = []
+    monkeypatch.setattr(sigma_dispatch, "_validate_sigma_stage", lambda *_a, **_k: None)
+    monkeypatch.setattr(sigma_dispatch, "_should_spill_idle_w_for_sigma_x", lambda *_a, **_k: False)
+    monkeypatch.setattr(sigma_dispatch, "_static_sigma_channels",
+                        lambda *_a, **_k: (None, None, None, None, None, None, None))
+    monkeypatch.setattr(
+        sigma_dispatch, "_sigma_hartree_fields",
+        lambda *_a, clear_retained=True, **_k: (seen_clear.append(bool(clear_retained)) or (None, None, None)),
+    )
+    monkeypatch.setattr(sigma_dispatch, "_compute_mpa_sigma", lambda *_a, **_k: "DONE")
+    for cfg_extra, want_clear in ((BOTH, False), (W, True)):
+        seen_clear.clear()
+        cfg_t = _config(tmp_path, cfg_extra)
+        res = sigma_dispatch.compute_sigma_xc(
+            ComputeMode.TANGENTIAL, wfns=None, V_q=None, W_by_role={"_band_tail": _Tail([])},
+            e_qp_ev=np.zeros((1, 2)), static_head_terms=None, head_resolver=None, quad=None,
+            config=cfg_t, meta=None, mesh_xy=None, sym=None, wfn=None, band_slices=None,
+            input_dir=str(tmp_path), material_class="insulator",
+        )
+        assert res == "DONE"
+        assert seen_clear == [want_clear]
+
+
+def test_b2_gw_init_band_tail_occupied_band_stop():
+    """gw_init.band_tail_occupied_band_stop matches read_levels smearing support and returns 0 off-scope."""
+    from gw.gw_init import band_tail_occupied_band_stop
+
+    e_ry = np.array([[-1.0, -0.5, 0.0, 0.02, 0.08, 0.5, 1.0, 2.0]], dtype=np.float64)
+    wfn_metal = NS(
+        nbands=8,
+        energies=e_ry[None, :, :],
+        kweights=np.array([1.0], dtype=np.float64),
+        num_electrons=6.0,
+        nspin=1,
+        nspinor=1,
+        occs=np.array([[1.0, 1.0, 0.6, 0.4, 0.0, 0.0, 0.0, 0.0]]),
+        occupation_state_capacity=2.0,
+    )
+    wfn_ins = NS(**{**wfn_metal.__dict__, "occs": np.array([[1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]])})
+    cfg_off = NS(screening=NS(w_band_tail=False), occ_broadening_ry=0.02, occ_smearing_family="fd",
+                 occupation_clamp_tol=1e-12)
+    cfg_fd = NS(screening=NS(w_band_tail=True), occ_broadening_ry=0.02, occ_smearing_family="fd",
+                occupation_clamp_tol=1e-12)
+    cfg_mp1 = NS(screening=NS(w_band_tail=True), occ_broadening_ry=0.02, occ_smearing_family="mp1",
+                 occupation_clamp_tol=1e-12)
+
+    assert band_tail_occupied_band_stop(cfg_off, wfn_metal, nb_logical=8) == 0
+    assert band_tail_occupied_band_stop(cfg_fd, wfn_ins, nb_logical=8) == 0
+    stop_fd = band_tail_occupied_band_stop(cfg_fd, wfn_metal, nb_logical=8)
+    stop_mp1 = band_tail_occupied_band_stop(cfg_mp1, wfn_metal, nb_logical=8)
+    assert 4 <= stop_fd <= 6
+    assert 4 <= stop_mp1 <= 6
+
+
 def test_lane_b_fused_two_set_stored_moments_and_gf_cache_parity_4dev(cpu_mesh_2x2, monkeypatch):
     """4-device parity (< 1e-12) for fused 2-set stored_band_moments (sharing Gu_b + Gf_a cache)
     vs 2 separate single-set calls, both cached and uncached."""
-    import jax
     from ffi import fft as F
     from gw import response_bank as owner
     from gw._bank_moments import stored_band_moments
@@ -1416,7 +1550,6 @@ def test_lane_b_compute_sigma_x_stored_tail_shared_g_and_host_parity_4dev(cpu_me
     from common.q_store import allocate_q_store
     from ffi import fft as F
     from gw import cohsex_sigma, qsgw_utils
-    from gw.v_source import VSource
     from lxkit import memory as _lx_mem
     from symmetry_maps import QirrOperator
     import tests.unit.test_unit_response_and_minimax as fixture

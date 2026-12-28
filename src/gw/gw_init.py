@@ -2908,6 +2908,40 @@ def load_dual_centroid_parent_psi_G(
     )
 
 
+def band_tail_occupied_band_stop(cfg, wfn, *, nb_logical: int) -> int:
+    """Return the highest band stop needed by ``w_band_tail`` on a smeared metal, else ``0``.
+
+    Matches :func:`gw.band_tail_crystal.read_levels` so the retained occupied ``psi_G``
+    host spill covers both positive Fermi-Dirac tails and negative MP1 smearing lobes.
+    """
+    if not bool(getattr(getattr(cfg, "screening", None), "w_band_tail", False)):
+        return 0
+    broad_ry = float(getattr(cfg, "occ_broadening_ry", 0.0) or 0.0)
+    sm_family = getattr(cfg, "occ_smearing_family", None)
+    if broad_ry <= 0.0 or sm_family not in ("fd", "mp1"):
+        return 0
+    from .gw_config import infer_material_class
+    if infer_material_class(wfn.occs) != "metal":
+        return 0
+    from psp.dft_scalars import spin_degeneracy_factor
+    from .efermi import OccupationState, band_in_occupation_window
+    nb_sm = min(int(nb_logical), int(wfn.nbands))
+    if nb_sm <= 0:
+        return 0
+    e_ry = np.asarray(wfn.energies[0, :, :nb_sm], dtype=np.float64)
+    kw = np.asarray(wfn.kweights, dtype=np.float64)
+    occ_st = OccupationState.solve_smearing(
+        e_ry, kw / kw.sum(), float(wfn.num_electrons), broad_ry,
+        family=sm_family,
+        state_capacity=spin_degeneracy_factor(wfn),
+        clamp_tol=float(cfg.occupation_clamp_tol),
+    )
+    f_sm = np.asarray(occ_st.f_kn, dtype=np.float64)
+    occ_m = (np.abs(f_sm) > 1.0e-10) | np.asarray(band_in_occupation_window(f_sm), dtype=bool)
+    occ_c = np.flatnonzero(occ_m.any(axis=0))
+    return int(occ_c.max()) + 1 if occ_c.size > 0 else 0
+
+
 def _prepare_fresh_parent_faces(
         band_slices, basis_wfn_fingerprint_binding, centroid_indices, cfg,
         load_centroids_band_chunked, mesh_xy, meta, print0, representation, sym, tmp_dir,
@@ -2974,30 +3008,8 @@ def _prepare_fresh_parent_faces(
         _hartree_nb = max(
             int(band_slices.b3),
             int(getattr(wfn, "physical_density_band_stop", 0) or 0),
+            band_tail_occupied_band_stop(cfg, wfn, nb_logical=int(band_slices.b4_logical)),
         )
-        if bool(getattr(getattr(cfg, "screening", None), "w_band_tail", False)):
-            _broad_ry = float(getattr(cfg, "occ_broadening_ry", 0.0) or 0.0)
-            _sm_family = getattr(cfg, "occ_smearing_family", None)
-            if _broad_ry > 0.0 and _sm_family in ("fd", "mp1"):
-                from .gw_config import infer_material_class
-                if infer_material_class(wfn.occs) == "metal":
-                    from psp.dft_scalars import spin_degeneracy_factor
-                    from .efermi import OccupationState, band_in_occupation_window
-                    _nb_sm = min(int(band_slices.b4_logical), int(wfn.nbands))
-                    _e_ry = np.asarray(wfn.energies[0, :, :_nb_sm], dtype=np.float64)
-                    _kw = np.asarray(wfn.kweights, dtype=np.float64)
-                    _occ_st = OccupationState.solve_smearing(
-                        _e_ry, _kw / _kw.sum(), float(wfn.num_electrons), _broad_ry,
-                        family=_sm_family,
-                        state_capacity=spin_degeneracy_factor(wfn),
-                        clamp_tol=float(cfg.occupation_clamp_tol),
-                    )
-                    _f_sm = np.asarray(_occ_st.f_kn, dtype=np.float64)
-                    _occ_m = (np.abs(_f_sm) > 1.0e-10) | np.asarray(
-                        band_in_occupation_window(_f_sm), dtype=bool)
-                    _occ_c = np.flatnonzero(_occ_m.any(axis=0))
-                    if _occ_c.size > 0:
-                        _hartree_nb = max(_hartree_nb, int(_occ_c.max()) + 1)
         _hartree_nb = min(_hartree_nb, int(band_slices.b4_logical), int(wfn.nbands))
     preloaded_current = None
     _owned_zstores_init: list = []

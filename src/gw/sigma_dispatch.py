@@ -625,7 +625,8 @@ def _rotate_v_h_to_qp(v_h_dft, U, *, mesh: Mesh):
         out, NamedSharding(mesh, band_rotation_spec()))
 
 
-def _compute_live_hartree(config, meta, band_slices, mesh_xy, *, wfn, sym):
+def _compute_live_hartree(config, meta, band_slices, mesh_xy, *, wfn, sym,
+                          clear_retained: bool = True):
     """Build the sole Hartree representation: exact, live, and G-space."""
     from dataclasses import replace
     from .hartree import direct_field_matrices
@@ -647,7 +648,8 @@ def _compute_live_hartree(config, meta, band_slices, mesh_xy, *, wfn, sym):
         transverse_hartree=bool(getattr(config, "bispinor_transverse_hartree", True)),
         nb=int(band_slices.b3), mesh=mesh_xy,
         include_transverse=include_transverse,
-        return_sharded=True)
+        return_sharded=True,
+        clear_retained=bool(clear_retained))
     charge = exact.charge if include_transverse else exact
     window = (slice(None),
               slice(int(band_slices.b0), int(band_slices.b3)),
@@ -1539,7 +1541,7 @@ def _static_sigma_channels(
 
 def _sigma_hartree_fields(
         band_slices, config, hartree_basis_rotation, mesh_xy, meta, omit_v_h, print_fn,
-        sig_x, sym, wfn):
+        sig_x, sym, wfn, *, clear_retained: bool = True):
     """Produce the exact Hartree fields in the Sigma basis."""
     if omit_v_h:
         sig_h = jnp.asarray(0, dtype=sig_x.dtype)
@@ -1548,7 +1550,7 @@ def _sigma_hartree_fields(
         with timing.section("sigma.hartree") as sec:
             sig_h, h_transverse = _compute_live_hartree(
                 config, meta, band_slices, mesh_xy,
-                wfn=wfn, sym=sym)
+                wfn=wfn, sym=sym, clear_retained=clear_retained)
             sec.watch(sig_h, h_transverse)
         if hartree_basis_rotation is None:
             from common.production_report import emit_milestone
@@ -1801,10 +1803,11 @@ def _compute_mpa_sigma(
         if restored[0] is not None:
             if band_tail is not None:
                 band_tail.release_work()        # its Sigma_c is in the checkpoint
+                from .hartree import clear_retained_psi_G
+                clear_retained_psi_G()
             from .ppm_pipeline import observing_window_source, publish_window_source
             if (sigma_w_model == "tangential" and observing_window_source()
                     and sector_handle.get("representation") != "sector-ordered-ph"):
-                from .head_correction import HeadSigmaDiag
                 _hd_raw = restored[1].get("head_diag") if isinstance(restored[1], dict) else None
                 _hd_pub = HeadSigmaDiag(**_hd_raw) if isinstance(_hd_raw, dict) else _hd_raw
                 publish_window_source(
@@ -1816,11 +1819,16 @@ def _compute_mpa_sigma(
     sweep_started = time.monotonic()
     if band_tail is not None:
         # The second stage of the tail (gw_jax._screen_with_band_tail), now that Sigma_c
-        # is really swept.  Like the sweep it does not need the bare V any more; its solver
-        # workspace goes back before the sweep.
+        # is really swept.  It may recompute (h_sub, h_inv) from the still-live bare V_q
+        # and reuse retained occupied psi_G, so bare V_q and retained_psi_G are released
+        # immediately afterward (even on error) before the Sigma_c sweep.
+        from .hartree import clear_retained_psi_G
         from .ppm_pipeline import _maybe_release_v_after_fit
-        _maybe_release_v_after_fit()
-        W_by_role.pop("_band_tail_finish")()
+        try:
+            W_by_role.pop("_band_tail_finish")()
+        finally:
+            _maybe_release_v_after_fit()
+            clear_retained_psi_G()
         release_la_workspace(mesh_xy)
     if sector_handle.get("representation") == "sector-ordered-ph":
         from .mpa.sector_sigma import compute_sector_sigma
@@ -2266,54 +2274,63 @@ def compute_sigma_xc(
         room_bytes=room_bytes, stage_plan=stage_plan,
     )
     _spilled_w: dict = {}
+    _keep_retained_for_band_tail = bool(
+        W_by_role.get("_band_tail") is not None
+        and getattr(getattr(config, "sigma", None), "band_tail", False)
+    )
     try:
-        if _should_spill_w:
-            with timing.section("sigma.spill_w"):
-                _spill_idle_screening_roles(W_by_role, V_q, spilled_out=_spilled_w)
-        (W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis) = _static_sigma_channels(
-            Gij, V_q, W_by_role, bispinor_v_q_path, config, hartree_basis_rotation, mesh_xy, meta,
-            mode, mu_bases, occupation_state, photon_response, print_fn, static_head_terms, wfns,
-            wfns_transverse, precomputed_sigma_x=precomputed_sigma_x)
-        if photon_response is not None:
-            # The packed static photon response is consumed: its static channels were its
-            # last reader, so its V and W end here, before Hartree and the tau sweep (3.1 GB
-            # per rank on the CrI3 6x6 bispinor at P4).  The one caller drops it on return.
-            for packed in {id(a): a for a in (photon_response.V_packed,
-                                              photon_response.W_packed)}.values():
-                packed.delete()
-        (sig_h, v_h_scalar, h_transverse) = _sigma_hartree_fields(
-            band_slices, config, hartree_basis_rotation, mesh_xy, meta, omit_v_h, print_fn, sig_x,
-            sym, wfn)
+        try:
+            if _should_spill_w:
+                with timing.section("sigma.spill_w"):
+                    _spill_idle_screening_roles(W_by_role, V_q, spilled_out=_spilled_w)
+            (W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis) = _static_sigma_channels(
+                Gij, V_q, W_by_role, bispinor_v_q_path, config, hartree_basis_rotation, mesh_xy, meta,
+                mode, mu_bases, occupation_state, photon_response, print_fn, static_head_terms, wfns,
+                wfns_transverse, precomputed_sigma_x=precomputed_sigma_x)
+            if photon_response is not None:
+                # The packed static photon response is consumed: its static channels were its
+                # last reader, so its V and W end here, before Hartree and the tau sweep (3.1 GB
+                # per rank on the CrI3 6x6 bispinor at P4).  The one caller drops it on return.
+                for packed in {id(a): a for a in (photon_response.V_packed,
+                                                  photon_response.W_packed)}.values():
+                    packed.delete()
+            (sig_h, v_h_scalar, h_transverse) = _sigma_hartree_fields(
+                band_slices, config, hartree_basis_rotation, mesh_xy, meta, omit_v_h, print_fn, sig_x,
+                sym, wfn, clear_retained=(not _keep_retained_for_band_tail))
+        finally:
+            if _spilled_w:
+                with timing.section("sigma.restore_w"):
+                    _restore_spilled_screening_roles(W_by_role, _spilled_w)
+                W_static = W_by_role.get("static", V_q)
+        if mode is ComputeMode.X_ONLY or mode is ComputeMode.COHSEX:
+            return _static_sigma_result(
+                h_transverse, mode, omit_v_h, photon_head_sigma_basis, photon_head_sigma_diag, sig_coh,
+                sig_h, sig_sx, sig_x, sigma_lorentz, v_h_scalar)
+        # Dynamic modes (MPA + the PPM pair) all evaluate the QSGW Σ_c at QP
+        # energies — one check above both branches, one message.
+        if e_qp_ev is None:
+            raise ValueError(
+                f"compute_sigma_xc: dynamic mode {mode!r} requires e_qp_ev "
+                "(QP energies for the QSGW Σ_c evaluation).")
+        if mode.is_pole_route or mode is ComputeMode.CD:
+            return _compute_mpa_sigma(
+                W_by_role, band_slices, config, e_qp_ev, fixed_quadrature_session, h_transverse,
+                input_dir, iteration_head, material_class, mesh_xy, meta, occupation_state, omit_v_h,
+                print_fn, sig_h, sig_x, sigma_lorentz, sym, v_h_scalar, wfn, wfns,
+                write_sigma_omega_h5, wfns_transverse, mu_bases)
+        return _compute_ppm_sigma(
+            V_q, W_by_role, W_static, band_slices, config, e_qp_ev, fixed_quadrature_session,
+            h_transverse, head_resolver, input_dir, iteration_head, mesh_xy, meta, mode,
+            occupation_state, omit_v_h, photon_head_sigma_basis, photon_head_sigma_diag, print_fn,
+            quad, sig_h, sig_x, sigma_lorentz, sym, v_h_scalar, wfn, wfns, write_sigma_omega_h5,
+            consume_screening=consume_screening,
+            hl_zeta_source=hl_zeta_source,
+            V_q_scr=V_q_scr,
+            hartree_basis_rotation=hartree_basis_rotation)
     finally:
-        if _spilled_w:
-            with timing.section("sigma.restore_w"):
-                _restore_spilled_screening_roles(W_by_role, _spilled_w)
-            W_static = W_by_role.get("static", V_q)
-    if mode is ComputeMode.X_ONLY or mode is ComputeMode.COHSEX:
-        return _static_sigma_result(
-            h_transverse, mode, omit_v_h, photon_head_sigma_basis, photon_head_sigma_diag, sig_coh,
-            sig_h, sig_sx, sig_x, sigma_lorentz, v_h_scalar)
-    # Dynamic modes (MPA + the PPM pair) all evaluate the QSGW Σ_c at QP
-    # energies — one check above both branches, one message.
-    if e_qp_ev is None:
-        raise ValueError(
-            f"compute_sigma_xc: dynamic mode {mode!r} requires e_qp_ev "
-            "(QP energies for the QSGW Σ_c evaluation).")
-    if mode.is_pole_route or mode is ComputeMode.CD:
-        return _compute_mpa_sigma(
-            W_by_role, band_slices, config, e_qp_ev, fixed_quadrature_session, h_transverse,
-            input_dir, iteration_head, material_class, mesh_xy, meta, occupation_state, omit_v_h,
-            print_fn, sig_h, sig_x, sigma_lorentz, sym, v_h_scalar, wfn, wfns,
-            write_sigma_omega_h5, wfns_transverse, mu_bases)
-    return _compute_ppm_sigma(
-        V_q, W_by_role, W_static, band_slices, config, e_qp_ev, fixed_quadrature_session,
-        h_transverse, head_resolver, input_dir, iteration_head, mesh_xy, meta, mode,
-        occupation_state, omit_v_h, photon_head_sigma_basis, photon_head_sigma_diag, print_fn,
-        quad, sig_h, sig_x, sigma_lorentz, sym, v_h_scalar, wfn, wfns, write_sigma_omega_h5,
-        consume_screening=consume_screening,
-        hl_zeta_source=hl_zeta_source,
-        V_q_scr=V_q_scr,
-        hartree_basis_rotation=hartree_basis_rotation)
+        if _keep_retained_for_band_tail:
+            from .hartree import clear_retained_psi_G
+            clear_retained_psi_G()
 
 
 __all__ = [

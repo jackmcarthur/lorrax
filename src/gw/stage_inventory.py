@@ -248,14 +248,18 @@ def _units(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None) -> dic
                 PsiG=C16 * d.n_parent * nb_g * d.ns * d.ng / P)
 
 
-#: Real functions on the FFT grid that the band tail holds whole on every rank: per orbital
-#: set 5 x 16 tables and the three of a constant potential (``gw.band_tail_fields.OrbitalSet``);
-#: and the atoms' bases and projectors, about 170 functions on spheres that cover the cell
-#: one and a half times (``gw.band_tail_fields.Atoms``).
-BAND_TAIL_TABLES = 83
+#: Independent G-space fields per orbital set stored sharded across ``P`` ranks on the
+#: ``2*G_zeta`` sphere (42 real-equivalent fields: 39 independent Theta + 3 constant),
+#: and sharded per-rank atomic projector spheres (``~250`` real grid-equivalents / ``P``).
+BAND_TAIL_TABLES = 42
 BAND_TAIL_BASES = 250
-#: Real grid fields held by the Stage-2 electron pull accumulator (``band_tail_fields.empty_pull_program``).
-BAND_TAIL_ACC_FIELDS = 106
+#: Independent G-space fields held by the Stage-2 sharded electron pull accumulator
+#: (``101`` real-equivalent fields on the ``2*G_zeta`` sphere, sharded across ``P`` ranks).
+BAND_TAIL_ACC_FIELDS = 101
+#: Plane-slab working tile bounds for G-sharded real-space transforms (256–512 MiB cap).
+BAND_TAIL_SLAB_FLOOR = 256 << 20
+BAND_TAIL_SLAB_CEIL = 512 << 20
+BAND_TAIL_SLAB_FRAC = 0.04
 #: Shared HBM/host residency fractions & row-super-tile bounds (locked with ``gw.band_tail*``).
 BAND_TAIL_STORED_DEV_FRAC = 0.15
 BAND_TAIL_V_DEV_FRAC = 0.06
@@ -281,33 +285,52 @@ def band_tail_plan(
 ) -> dict:
     """Per-rank HBM, Host RAM, and total scratch-disk estimate for ``gw.band_tail``.
 
-    Models both Stage 1 (``build_band_tail``: orbital tables, stored-band moments,
-    closure + ``static_stage``, ``v_screen`` store, parked ``held``/``fields``) and
-    Stage 2 (``finish_band_tail``: ``pole_stage``, 3 common-pole residue stores + 4
-    ``low`` stores when ``band_tail_sets == 2``, and restored ``crystal``).
+    Models both Stage 1 (``build_band_tail``: G-sharded orbital tables + sharded atoms,
+    stored-band moments, closure + deferred-Set-1 ``static_stage``/``trial_stage``,
+    ``v_screen`` store, mirror-half Hermitian parked ``held`` + optional ``fields``) and
+    Stage 2 (``finish_band_tail``: frame recomputation from live ``V_q``, ``pole_stage``,
+    3 common-pole residue stores + 4 ``low`` stores when ``band_tail_sets == 2``, and
+    slimmed sharded ``crystal`` + G-sharded ``acc_G``).
 
-    The orbital tables on the FFT grid are whole on every rank (``O(N_r)``, not
-    ``O(1)`` with cell volume), while dense ``(mu, mu)`` faces and right factors
-    ``(mu, G)`` shrink as ``1 / P``.
+    Every FFT/G-space table, atomic sphere basis, pull accumulator, dense ``(mu, mu)``
+    face, and right factor ``(mu, G)`` shrinks as ``1 / P`` (with an ``O(1)`` bounded
+    plane-slab working tile ``<= 256–512 MiB``), giving ``O(N_r/P)`` scaling.
     """
     from common.stage_plan import choose_q_batch_width
     from runtime.tiles import static_cap_bytes
     from .band_tail_algebra import FACES_PER_Q, MATRICES_PER_Q
 
     n_sets = max(1, int(d.band_tail_sets))
+    px, py = _mesh_shape(P, mesh_shape)
     u = _units(d, P, mesh_shape=mesh_shape)
     real = 0.5 if all(int(n) <= 2 for n in d.kgrid) else 1.0
     M, QM, mu = float(u["M"]), float(u["QM"]), float(u["mu"])
     ng_z = int(d.ng_zeta or d.ng)
     n_r = float(math.prod(d.fft))
+    n_2zeta = min(n_r, 8.0 * float(ng_z))
 
-    fft_tables = 8.0 * n_r * (BAND_TAIL_TABLES * n_sets + BAND_TAIL_BASES)
-    crystal_keep = 8.0 * n_r * (BAND_TAIL_BASES + 10.0) if n_sets >= 2 else 0.0
-    acc_bytes = float(BAND_TAIL_ACC_FIELDS) * 8.0 * n_r if n_sets >= 2 else 0.0
+    # G-sharded theta_G (42 * 8 * n_2zeta / P per set), sharded O(N_at/P) Atoms
+    # (~250 * 8 * n_r / P), slimmed crystal keep (blocks.own = 0, g_cart = 0, own atoms/P),
+    # and G-sharded Stage-2 acc_G (101 * 8 * n_2zeta / P).
+    atoms_sharded = 8.0 * n_r * float(BAND_TAIL_BASES) / float(P)
+    theta_g_bytes = 8.0 * n_2zeta * float(BAND_TAIL_TABLES * n_sets) / float(P)
+    fft_tables = theta_g_bytes + atoms_sharded
+    crystal_keep = atoms_sharded if n_sets >= 2 else 0.0
+    acc_bytes = float(BAND_TAIL_ACC_FIELDS) * 8.0 * n_2zeta / float(P) if n_sets >= 2 else 0.0
 
-    # Host RAM caps and remaining HBM budget.
+    # Host RAM caps, remaining HBM budget, and bounded plane-slab working tile (<= 256-512 MiB).
     eff_budget = float(budget_bytes) if float(budget_bytes) > 0.0 else float(32 << 30)
     avail_hbm = max(0.0, eff_budget - max(0.0, float(resident_bytes)))
+    slab_cap = float(static_cap_bytes(
+        BAND_TAIL_SLAB_FRAC,
+        floor=BAND_TAIL_SLAB_FLOOR,
+        ceil=BAND_TAIL_SLAB_CEIL,
+        budget_bytes=eff_budget,
+    ))
+    if float(tile_bytes) > 0.0:
+        slab_cap = min(slab_cap, float(tile_bytes))
+    slab_tile = min(8.0 * n_r * float(BAND_TAIL_TABLES), slab_cap)
+
     finite_host = (
         (not is_cpu)
         and host_budget_bytes is not None
@@ -332,8 +355,7 @@ def band_tail_plan(
     v_scr_disk = QM if v_screen_tier == "disk" else 0.0
 
     # Stage 1 stored-band moments (4 * n_sets * QM): stays on device when
-    # < BAND_TAIL_STORED_DEV_FRAC (15%) of stage-entry avail_hbm (consistent with
-    # v_on_device above and preserving exact O(N_r) linearity of s1_hbm), else host/disk.
+    # < BAND_TAIL_STORED_DEV_FRAC (15%) of stage-entry avail_hbm, else host/disk.
     stored_b = 4.0 * float(n_sets) * QM
     stored_on_device = (avail_hbm > 0.0) and (stored_b < BAND_TAIL_STORED_DEV_FRAC * avail_hbm)
     if stored_on_device:
@@ -346,15 +368,24 @@ def band_tail_plan(
     stored_host = stored_b if stored_tier == "host" else 0.0
     stored_disk = stored_b if stored_tier == "disk" else 0.0
 
-    # Runtime allocates multi-q _held_store/_fields_store as complex128, while single-q
-    # real Gamma supercells park lazily as float64 (50% fewer bytes; band_tail.py:1074-1076).
-    real_park = 0.5 if (int(d.nq) == 1 and real < 1.0) else 1.0
-    n_held = 5 + (8 if n_sets >= 2 else 0)
-    park_b = real_park * (
-        float(n_held) * QM
-        + (C16 * float(d.nq) * mu * ng_z / float(P) if n_sets >= 2 else 0.0)
+    # Stage-1->Stage-2 parking (all 5 levers, locked with gw.band_tail.build_band_tail):
+    # - (h_sub, h_inv) recomputed from live V_q in Stage 2 (0 parked);
+    # - weak + change[0..1] (+ window[0..3] when n_sets >= 2) = 3 or 7 Hermitian faces,
+    #   mirror-half packed on square meshes Px == Py (B >= 2) -> 1.5 or 3.5 * QM;
+    # - real TRIM grids (single-q AND multi-q) park natively as float64 (real_park = 0.5);
+    # - file-backed zeta_q.h5 (write_zeta_file=True) re-streams fields in Stage 2 (0 parked).
+    real_park = 0.5 if real < 1.0 else 1.0
+    herm_factor = 0.5 if (px == py and int(u["mu"]) // max(1, px) >= 2) else 1.0
+    n_held = herm_factor * (3.0 + (4.0 if n_sets >= 2 else 0.0))
+    fields_park = (
+        0.0 if (n_sets < 2 or bool(d.write_zeta_file))
+        else C16 * float(d.nq) * mu * ng_z / float(P)
     )
-    park_to_disk = h_cap_park is not None and (park_b + v_scr_host) > h_cap_park
+    park_b = real_park * (float(n_held) * QM + fields_park)
+    park_to_disk = (
+        h_cap_park is not None
+        and (park_b + v_scr_host + crystal_keep) > h_cap_park
+    )
     park_host = 0.0 if park_to_disk else park_b
     park_disk = park_b if park_to_disk else 0.0
 
@@ -388,11 +419,10 @@ def band_tail_plan(
     s2_host = park_host + s2_stores_host
     s2_disk = park_disk + s2_stores_disk
 
-    # Stage 1 live peaks (no false dense-vs-factors exclusion: h_sub/h_inv/parts
-    # stay live alongside right factors during the q loop, and fft_tables stays
-    # live through static_stage; moment_program row-super-tiles r_s using
-    # static_cap_bytes(0.06, floor=512 MiB, ceil=1 GiB) bounded by tile_bytes).
-    s1_dense = max(FACES_PER_Q * real, 5.0) * M + (8.0 * real * M if n_sets >= 2 else 0.0)
+    # Stage 1 live peaks (Wave A: FACES_PER_Q = 18 with deferred Set-1 stored fetch and
+    # return_trials=False; Wave B: G-sharded theta_G + sharded Atoms + bounded slab_tile;
+    # moment_program row-super-tiles r_s using static_cap_bytes(0.06, 512 MiB..1 GiB)).
+    s1_dense = max(float(FACES_PER_Q) * real, 5.0) * M
     untiled_r = C16 * real * mu * ng_z * (4.0 * n_sets) / float(P)
     r_super_cap = float(static_cap_bytes(
         BAND_TAIL_R_SUPER_FRAC,
@@ -406,16 +436,18 @@ def band_tail_plan(
     s1_factors = (
         (2.0 + 4.0 * n_sets) * real * M
         + min(untiled_r, r_super_cap) + f_local
+        + slab_tile
         + 2.0 * float(tile_bytes)
     )
     s1_work = max(s1_dense, s1_factors)
     s1_hbm = fft_tables + v_screen_dev + stored_dev + s1_work
 
-    # Stage 2 (finish_band_tail): restored crystal + acc + device-resident low stores
-    # plus max(pole_stage, pull) when n_sets == 2.
-    s2_dense = (FACES_PER_Q * real + (10.0 * real if n_sets >= 2 else 2.0)) * M
+    # Stage 2 (finish_band_tail): restored sharded crystal + acc_G + device-resident low
+    # stores plus max(pole_stage, pull) when n_sets == 2.  pole_stage frees h_inv/weak/
+    # change/stored before synthesizing trial vectors from the 4 window matrices.
+    s2_dense = (float(FACES_PER_Q) * real + (4.0 * real if n_sets >= 2 else 0.0)) * M
     s2_pull = (
-        4.0 * real * M + 2.0 * float(tile_bytes) + C16 * real * mu * ng_z / float(P)
+        4.0 * real * M + slab_tile + 2.0 * float(tile_bytes) + C16 * real * mu * ng_z / float(P)
         if n_sets >= 2 else 0.0
     )
     s2_hbm = crystal_keep + acc_bytes + low_dev + max(s2_dense, s2_pull)
@@ -447,7 +479,7 @@ def band_tail_plan(
         parts = {
             "dense algebra, 1 q": s1_dense,
             "right factors [mu,G]/P": s1_factors,
-            "functions on the FFT grid, each rank": fft_tables,
+            "sharded G-tables & atoms (/P)": fft_tables,
             "weakened V": v_screen_dev,
             "stored-band moments": stored_dev,
         }
@@ -455,7 +487,7 @@ def band_tail_plan(
         parts = {
             "dense algebra, 1 q": s2_dense,
             "electron pull [mu,G]/P": s2_pull,
-            "functions on the FFT grid, each rank": crystal_keep + acc_bytes,
+            "sharded G-tables & atoms (/P)": crystal_keep + acc_bytes,
             "low-moment stores": low_dev,
         }
     bottleneck = max(parts, key=parts.get)
@@ -470,12 +502,15 @@ def band_tail_plan(
         stored_tier=stored_tier,
         low_dev_bytes=float(low_dev),
         r_super_cap_bytes=float(r_super_cap),
+        slab_tile_bytes=float(slab_tile),
+        park_bytes=float(park_b),
+        n_held=float(n_held),
         bottleneck=bottleneck,
         host_bytes=float(host_bytes),
         s2_host_bytes=float(s2_host),
         disk_bytes=float(disk_bytes_total),
         screening_disk_bytes=float((park_disk + v_scr_disk) * float(P)),
-        scaling="O(N_r)",
+        scaling="O(N_r/P)",
         v_screen_tier=v_screen_tier,
         park_to_disk=bool(park_to_disk),
         q_per_group=int(q_width),

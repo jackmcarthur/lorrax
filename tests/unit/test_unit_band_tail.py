@@ -1631,10 +1631,13 @@ def test_r4_lane_f_build_band_tail_static_group_width_dtype_and_routing_decision
         assert seen_gw_calls[0]["available_bytes"] is None
         assert seen_gw_calls[0]["dtype"] == np.dtype(expect_dtype)
 
-        # Single-q real Gamma halves proposed_park_bytes (8 B/elem); multi-q stays 16 B/elem.
-        expected_elem = 8.0 if (n_q == 1 and np.dtype(expect_dtype) == np.dtype(np.float64)) else 16.0
+        # Real TRIM grids (single-q AND multi-q) halve proposed_park_bytes (8 B/elem), and
+        # the 3 Hermitian matrices (weak, change[0..1]) pack via _hermitian_pack_shape.
+        expected_elem = 8.0 if np.dtype(expect_dtype) == np.dtype(np.float64) else 16.0
+        p_h, p_w = band_tail._hermitian_pack_shape(n, mesh)
+        expected_held = expected_elem * n_q * (2.0 * n * n + 3.0 * p_h * p_w) / float(mesh.size)
         # v_store fits on device (< 6% of 4 GiB), so v_store_planned_host == 0.
-        assert seen_proposed == [pytest.approx(expected_elem * 5.0 * n_q * n * n / float(mesh.size))]
+        assert seen_proposed == [pytest.approx(expected_held)]
 
         assert len(decisions) == 1
         dec = decisions[0]
@@ -1654,3 +1657,308 @@ def test_r4_lane_f_build_band_tail_static_group_width_dtype_and_routing_decision
                 workspace_bytes=prev.workspace_bytes, room_bytes=prev.room_bytes,
                 route=prev.route, reason=prev.reason, platform=prev.platform,
             )
+
+
+@pytest.mark.parametrize("mesh_name", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
+@pytest.mark.parametrize("b_tile", [2, 3, 4, 5, 7, 8])
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_b2_hermitian_mirror_half_pack_unpack_bit_exact(request, mesh_name, b_tile, dtype):
+    """Mirror-half Hermitian pack -> unpack round-trip is BIT-EXACT (0.0) on 1x1 and 2x2
+    square meshes for even & odd local tile sizes B >= 2 and both float64 & complex128."""
+    from gw import band_tail
+
+    mesh = request.getfixturevalue(mesh_name)
+    px = int(mesh.shape["x"])
+    n = px * b_tile
+    nq = 3
+    rng = np.random.default_rng(700 + b_tile * 10 + (1 if dtype is np.complex128 else 0))
+    raw = rng.standard_normal((nq, n, n))
+    if dtype is np.complex128:
+        raw = raw + 1j * rng.standard_normal((nq, n, n))
+    herm = 0.5 * (raw + np.conj(np.swapaxes(raw, -1, -2)))
+    if dtype is np.complex128:
+        # Ensure exact real diagonal (standard Hermitian matrix).
+        idx = np.arange(n)
+        herm[:, idx, idx] = herm[:, idx, idx].real
+
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    a_dev = jax.device_put(jnp.asarray(herm), face)
+    pack_shape = band_tail._hermitian_pack_shape(n, mesh)
+    assert pack_shape is not None
+    packed = band_tail._pack_hermitian_face_program(mesh)(a_dev)
+    assert packed.shape == (nq, pack_shape[0], pack_shape[1])
+    assert packed.dtype == a_dev.dtype
+    # Every rank holds exactly B * (B + 1) // 2 elements per q (exact minimum uniform tile).
+    shard_shape = packed.sharding.shard_shape(packed.shape)
+    assert shard_shape[1] * shard_shape[2] == b_tile * (b_tile + 1) // 2
+    assert packed.nbytes < a_dev.nbytes
+
+    unpacked = band_tail._unpack_hermitian_face_program(mesh)(packed)
+    assert unpacked.shape == a_dev.shape and unpacked.dtype == a_dev.dtype
+    np.testing.assert_array_equal(np.asarray(unpacked), herm)
+
+    # Tiny B < 2 returns None (graceful unpacked fallback).
+    assert band_tail._hermitian_pack_shape(px, mesh) is None
+
+
+@pytest.mark.parametrize("real", [True, False])
+@pytest.mark.parametrize("whole", [False, True])
+@pytest.mark.parametrize("park_to_disk", [False, True])
+def test_b2_stage1_stage2_levers_1_to_4_parity_and_zeta_restream(
+        cpu_mesh_2x2, tmp_path, monkeypatch, real, whole, park_to_disk):
+    """End-to-end _first_stage -> finish_band_tail parity (< 1e-10) verifying all 4 Stage-1->2
+    parking levers (4 Hermitian window vs 8 trials, defer_frame V_q recompute, mirror-half
+    Hermitian packing, file-backed zeta_q.h5 re-streaming + multi-q float64 disk parking)
+    and cross-lane B1 hooks (atom_positions_for_waves, empty_pull_for_crystal)."""
+    from types import SimpleNamespace
+    import dataclasses
+    from common.q_store import allocate_q_store, wrap_q_store
+    from gw import band_tail
+    from symmetry_maps import QirrOperator
+
+    mesh = cpu_mesh_2x2
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    by_mu = NamedSharding(mesh, P(None, ("x", "y"), None))
+    rep = NamedSharding(mesh, P())
+    rng = np.random.default_rng(910 + int(real) * 4 + int(whole) * 2 + int(park_to_disk))
+
+    n_q, n, m_poles, n_g = (2 if whole else 1), 12, 8, 6
+    operands, vectors, poles2 = _stage_operands(rng, n_q, n, m_poles, real)
+    h_ref = operands[-1]
+    v_np = np.einsum("bij,bkj->bik", h_ref, h_ref.conj())
+    v_dev = jax.device_put(jnp.asarray(v_np, dtype=np.complex128), face)
+    op = QirrOperator.whole_zone(v_dev)
+    wedge = dataclasses.replace(op, values=None)
+
+    # Closure & stored moments per q from _stage_operands (2 sets x 4 moments = 8 each).
+    closure_ref = [np.asarray(operands[k]) for k in range(8)]
+    stored_ref = [np.asarray(operands[8 + k]) for k in range(8)]
+
+    def _make_stored():
+        st = allocate_q_store((8 * n_q, n, n), np.complex128, face, tier="device")
+        for k in range(8):
+            st.put_device(k * n_q, jax.device_put(jnp.asarray(stored_ref[k], dtype=np.complex128), face), delete=True)
+        return st
+
+    # Deterministic synthetic per-q fields and pull accumulator spy.
+    f_raw = [
+        (rng.standard_normal((1, n, n_g)) if real
+         else rng.standard_normal((1, n, n_g)) + 1j * rng.standard_normal((1, n, n_g)))
+        for _ in range(n_q)
+    ]
+
+    class _FakePotentials:
+        def __init__(self):
+            self.mesh = mesh
+            self.n_q = n_q
+            self.g = np.zeros((n_q, 3, n_g), dtype=np.int32)
+            self._read = lambda iq: None
+            self.make_calls = []
+            self.pulled = []
+
+        def fixed(self, _iq: int) -> bool:
+            return real
+
+        def make(self, iq: int, h_inv_1q, *, real: bool, sync_odd: bool = True):
+            self.make_calls.append((int(iq), bool(real)))
+            # Bind f deterministically to h_inv_1q so Stage-2 recomputed h_inv parity is tested!
+            h_scale = float(np.real(np.sum(np.asarray(h_inv_1q)))) * 1.0e-3
+            arr = jax.device_put(jnp.asarray(f_raw[iq] + h_scale), by_mu)
+            odd = jnp.asarray(0.0, dtype=jnp.float64) if not sync_odd else 0.0
+            return arr, SimpleNamespace(partner=jnp.arange(n_g, dtype=jnp.int32)), bool(real), odd
+
+        def closure(self, f, _waves, _paired: bool):
+            # Return exact closure_ref for the current iq inferred from make_calls.
+            iq = self.make_calls[-1][0]
+            # closure_ref[k][iq] is M_k; algebra.by_moment expects M_k^dagger from fields.closure.
+            mats = np.stack([np.conj(closure_ref[k][iq].T) for k in range(8)], axis=0)
+            return jax.device_put(jnp.asarray(mats, dtype=(np.float64 if real else np.complex128)), face)
+
+        def empty_pull(self):
+            return jax.device_put(jnp.zeros((1,), dtype=jnp.float64), rep)
+
+        def pull(self, acc, iq: int, f, s, paired: bool, *, waves=None):
+            self.pulled.append((int(iq), np.asarray(f).copy(), np.asarray(s).copy(), bool(paired)))
+            return acc
+
+        def close(self, *_a):
+            pass
+
+    def _run_pipeline(*, defer_frame: bool, zeta_path: str | None, use_disk: bool):
+        pot = _FakePotentials()
+        v_store = allocate_q_store((n_q, n, n), np.complex128, face, tier="device")
+        crystal = SimpleNamespace(
+            grid=(2, 2, 2), atoms=None,
+            to_device=lambda _m: None,
+            release=lambda: None,
+        )
+        tail = band_tail.BandTail(
+            edge_ry=EDGE, wedge=wedge, n_external=2,
+            crystal=crystal, potentials=pot,
+            _v_screen_store=v_store,
+            _park_to_disk=use_disk,
+            _defer_frame=defer_frame,
+            _herm_pack_shape=band_tail._hermitian_pack_shape(n, mesh),
+            _zeta_path=zeta_path,
+            _g_s=G_S,
+        )
+        levels = SimpleNamespace(edge_ry=EDGE, first_ry=0.8 * EDGE, sets=[None, None])
+        meta = SimpleNamespace(
+            nspinor_wfnfile=1, mu_basis=SimpleNamespace(n_packed=n), tangential_capacity=None,
+        )
+        coulomb = wrap_q_store(v_dev, mesh_xy=mesh)
+        stored = _make_stored()
+        left_out_all: list[int] = []
+        grp = band_tail._first_stage(
+            range(n_q), tail, pot, coulomb, stored, levels, meta, sym=None,
+            lap=band_tail.Laps(tail.receipt["seconds"]), whole=whole, left_out_all=left_out_all,
+        )
+        stored.release()
+        tail.groups.append(grp)
+        for st in (
+            tail._held_store, tail._held_real_store,
+            tail._frame_store, tail._frame_real_store,
+            tail._fields_store, tail._fields_real_store,
+        ):
+            if st is not None:
+                st.flush(agree=True)
+        tail.receipt["q_per_group"] = n_q if whole else 1
+        assert "trial_range" in tail.receipt
+        assert 0.0 < tail.receipt["trial_range"][0] <= tail.receipt["trial_range"][1] < 1.0
+        if zeta_path is not None:
+            # File-backed zeta_q.h5 parks ZERO fields in Stage 1.
+            assert tail._fields_store is None and tail._fields_real_store is None
+            assert all(isinstance(f_ref, int) for f_ref, _ in grp.fields)
+        if use_disk and real and zeta_path is None:
+            # Multi-q & single-q real TRIM fields park natively as float64 (zero complex128 upcast).
+            assert tail._fields_real_store is not None and tail._fields_store is None
+        if use_disk and real:
+            assert tail._held_real_store is not None and tail._held_store is None
+        if defer_frame:
+            assert tail._frame_store is None and tail._frame_real_store is None
+            assert "h_sub" not in grp.held and "h_inv" not in grp.held
+
+        # Stage 2: run finish_band_tail with synthetic tangential W vectors.
+        b_dev = jax.device_put(jnp.asarray(vectors, dtype=np.complex128), face)
+        p2_dev = jax.device_put(jnp.asarray(poles2, dtype=np.float64), rep)
+        closed_readers: list[bool] = []
+        captured_low = []
+
+        class _FakeIO:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def _fake_el(_t, _acc, low, *_a, **_k):
+            for st in low:
+                captured_low.append(np.asarray(st.materialize_device(consume=True)))
+                st.release()
+            return SimpleNamespace(tag="ok")
+
+        with monkeypatch.context() as mp:
+            mp.setenv("LORRAX_SCRATCH_DIR", str(tmp_path))
+            mp.setattr("file_io.tangential_store.validate_tangential_model", lambda *_a, **_k: {})
+            mp.setattr("file_io.tangential_store.open_tangential_model", lambda *_a, **_k: _FakeIO())
+            mp.setattr("file_io.tangential_store.read_tangential_matrix",
+                       lambda _io, span, **_k: (b_dev[span[0]:span[1]], p2_dev[span[0]:span[1]], None))
+            mp.setattr("gw.band_tail_electrons.internal_electron_sigma", _fake_el)
+            mp.setattr(
+                band_tail, "_zeta_reader",
+                lambda *_a, **_k: (lambda _iq: None, None, None, lambda *_e: closed_readers.append(True)),
+            )
+            band_tail.finish_band_tail(
+                tail, {"path": "m.h5", "identity": {}}, wfns=None, meta=meta, config=None,
+                sym=None, mesh_xy=mesh, V_q=(op if defer_frame else None),
+            )
+        if zeta_path is not None:
+            assert closed_readers == [True]
+            assert len(pot.make_calls) == 2 * n_q
+        else:
+            assert len(pot.make_calls) == n_q
+        residues_np = [np.asarray(st.materialize_device(consume=True)) for st in tail.residues]
+        tail.release_all()
+        return residues_np, captured_low, pot.pulled
+
+    zeta_file = tmp_path / "zeta_q.h5"
+    zeta_file.write_bytes(b"stub")
+    with monkeypatch.context() as mp:
+        mp.setenv("LORRAX_SCRATCH_DIR", str(tmp_path))
+        ref_res, ref_low, ref_pulled = _run_pipeline(defer_frame=False, zeta_path=None, use_disk=False)
+        opt_res, opt_low, opt_pulled = _run_pipeline(
+            defer_frame=True, zeta_path=str(zeta_file), use_disk=park_to_disk,
+        )
+
+    for r_got, r_ref in zip(opt_res, ref_res):
+        np.testing.assert_allclose(r_got, r_ref, rtol=1e-10, atol=1e-10 * max(1.0, float(np.abs(r_ref).max())))
+    for l_got, l_ref in zip(opt_low, ref_low):
+        np.testing.assert_allclose(l_got, l_ref, rtol=1e-10, atol=1e-10 * max(1.0, float(np.abs(l_ref).max())))
+    assert len(opt_pulled) == len(ref_pulled) == n_q
+    for (iq_g, f_g, s_g, p_g), (iq_r, f_r, s_r, p_r) in zip(opt_pulled, ref_pulled):
+        assert iq_g == iq_r and p_g == p_r
+        np.testing.assert_allclose(f_g, f_r, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(s_g, s_r, rtol=1e-10, atol=1e-10 * max(1.0, float(np.abs(s_r).max())))
+
+    # Negative control: defer_frame=True without V_q refuses cleanly with GATE band_tail_order.
+    bad_tail = band_tail.BandTail(
+        edge_ry=EDGE, wedge=wedge, groups=[band_tail._Group(range(1))], _defer_frame=True,
+    )
+    with pytest.raises(ValueError, match="GATE band_tail_order:"):
+        band_tail.finish_band_tail(
+            bad_tail, {"path": "m.h5", "identity": {}}, wfns=None,
+            meta=SimpleNamespace(mu_basis=SimpleNamespace(n_packed=n), tangential_capacity=None),
+            config=None, sym=None, mesh_xy=mesh, V_q=None,
+        )
+
+
+def test_b2_cross_lane_b1_seams_atom_positions_and_empty_pull(cpu_mesh_1x1, monkeypatch):
+    """Potentials uses crystal.atom_positions_for_waves() and btf.empty_pull_for_crystal() when present."""
+    from types import SimpleNamespace
+    from gw import band_tail
+
+    mesh = cpu_mesh_1x1
+    called = []
+    pos_arr = np.zeros((2, 3, 3), dtype=np.float64)
+    crystal = SimpleNamespace(
+        sets=[None], atoms=SimpleNamespace(basis=np.zeros((2, 3, 1))),
+        grid=(4, 4, 4),
+        atom_positions_for_waves=lambda: (called.append("atom_positions_for_waves") or pos_arr),
+    )
+    class _FakeLoader:
+        gvec_components = np.zeros((1, 3, 2), dtype=np.int32)
+        ngk_per_q = np.array([2], dtype=np.int32)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    fake_loader = _FakeLoader()
+    monkeypatch.setattr("gw.hl_ppm._open_hl_zeta_reader", lambda *_a, **_k: (fake_loader, False))
+    monkeypatch.setattr("gw.gw_init_vcoul._vcoul_bvec_and_cutoff", lambda *_a, **_k: (np.eye(3), 1.0))
+    monkeypatch.setattr("gw.compute_vcoul.compute_v_q_per_G", lambda *_a, **_k: np.ones((1, 2)))
+    monkeypatch.setattr("gw.v_q_g_flat.v_head_fn_in_V", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        btf, "empty_pull_for_crystal",
+        lambda m, c, *, plan=None: (called.append(("empty_pull_for_crystal", m, c, plan)) or "sharded_acc"),
+        raising=False,
+    )
+    op = SimpleNamespace(
+        values=np.zeros((1, 2, 2)), is_whole_zone=lambda: True, full_rows=np.array([0], dtype=np.int64),
+    )
+    meta = SimpleNamespace(
+        kgrid=(1, 1, 1), cell_volume=10.0, sys_dim=3, fft_grid=(4, 4, 4),
+        mu_basis=SimpleNamespace(n_packed=2, n_canonical=2),
+    )
+    cfg = SimpleNamespace(head=SimpleNamespace(mc_average_vcoul_body=False))
+    pot = band_tail.Potentials(crystal, op, None, meta, cfg, zeta_source="z.h5", mesh_xy=mesh)
+    try:
+        assert pot._position is pos_arr
+        assert pot.empty_pull() == "sharded_acc"
+        assert called[0] == "atom_positions_for_waves"
+        assert called[1][0] == "empty_pull_for_crystal"
+        assert called[1][1] is mesh and called[1][2] is crystal and called[1][3] is pot.plan
+    finally:
+        pot.close()
