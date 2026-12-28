@@ -37,6 +37,7 @@ CUDA has no row: jaxlib's cuSOLVER LU was measured exact through n = 16384 compl
 """
 from __future__ import annotations
 
+import math
 from typing import NamedTuple
 
 import jax
@@ -44,7 +45,7 @@ import jax.numpy as jnp
 import numpy as np
 
 __all__ = ["LOCAL_LU_ROUTE", "LocalLuRow", "local_lu_row", "routes", "solve_local",
-           "lu_solve_local", "tri_solve_local"]
+           "solve_local_hpd_or_lu", "lu_solve_local", "tri_solve_local"]
 
 
 class LocalLuRow(NamedTuple):
@@ -238,3 +239,84 @@ def tri_solve_local(l, b, *, transpose=False, conjugate=False, native=None):
     conj_flag = conjugate and jnp.iscomplexobj(l)
     return (_native_tri(row, l, b, _MODE_LT, conj=conj_flag) if op_leg is None
             else _native_tri(row, l, b, _MODE_LT, conj=conj_flag, leg=op_leg))
+
+
+_ORIG_SOLVE_LOCAL = solve_local
+
+
+def solve_local_hpd_or_lu(
+    a,
+    b,
+    *,
+    check_hermitian: bool = True,
+    min_diag_rel: float | None = None,
+    lu_fn=None,
+):
+    """Solve ``a @ x = b`` locally via HPD Cholesky when Hermitian-PD, else exact LU.
+
+    With ``check_hermitian=True`` (default), checks Hermiticity in ``O(n^2)`` first
+    (fused reduction, zero extra matrix buffer) so non-Hermitian real-axis / complex-frequency
+    operators skip Cholesky completely and incur zero wasted ``O(n^3)`` work or extra HBM.
+    Static / pure-imaginary symmetric-root Dyson operators and SPD NNLS principal systems
+    run ``cholesky`` + 2x :func:`tri_solve_local` (~2x fewer flops, zero pivoting, ROCm
+    ``> 2^31``-byte span safe), falling back inside ``lax.cond`` to :func:`solve_local` (LU)
+    on indefinite or near-singular inputs.
+    """
+    if a.dtype != b.dtype:
+        dt = jnp.result_type(a, b)
+        a = a.astype(dt)
+        b = b.astype(dt)
+    if lu_fn is None:
+        import sys
+        pkg = sys.modules.get("distrib_la")
+        pkg_solve = getattr(pkg, "solve_local", solve_local) if pkg is not None else solve_local
+        lu_fn = pkg_solve if pkg_solve is not _ORIG_SOLVE_LOCAL else solve_local
+
+    n = int(a.shape[-1])
+    real_dtype = a.real.dtype
+    eps = float(jnp.finfo(real_dtype).eps)
+    a_scale = jnp.max(jnp.abs(a), axis=(-2, -1))
+    tol_rel = 16.0 * math.sqrt(float(max(1, n))) * eps
+    is_complex = bool(jnp.iscomplexobj(a))
+    # Tie Cholesky diagonal floor to precision/hermiticity tolerance by default so lightly
+    # damped or f32/c64 near-singular operators always fall back to exact LU (physical
+    # static/imag Dyson I - X >= I has diag_l >= 1.0, unaffected by this guard).
+    eff_min_diag = (
+        max(1e-5, 1e2 * math.sqrt(tol_rel))
+        if min_diag_rel is None
+        else float(min_diag_rel)
+    )
+
+    def _try_hpd(_):
+        a_h = 0.5 * (a + jnp.conj(jnp.swapaxes(a, -1, -2))) if check_hermitian else a
+        chol = jnp.linalg.cholesky(a_h)
+        diag_l = jnp.real(jnp.diagonal(chol, axis1=-2, axis2=-1))
+        min_diag = (
+            jnp.asarray(eff_min_diag, dtype=real_dtype)
+            * jnp.sqrt(a_scale)[..., None]
+        )
+        chol_ok = jnp.all(jnp.isfinite(chol)) & jnp.all(diag_l > min_diag)
+
+        def _tri(_):
+            y = tri_solve_local(chol, b, transpose=False, conjugate=False)
+            return tri_solve_local(chol, y, transpose=True, conjugate=is_complex)
+
+        return jax.lax.cond(
+            chol_ok,
+            _tri,
+            lambda _: lu_fn(a, b),
+            operand=None,
+        )
+
+    if not check_hermitian:
+        return _try_hpd(None)
+
+    herm_err = jnp.max(jnp.abs(a - jnp.conj(jnp.swapaxes(a, -1, -2))), axis=(-2, -1))
+    tol = tol_rel * a_scale
+    is_herm = jnp.all(jnp.isfinite(a_scale) & (a_scale > 0.0) & (herm_err <= tol))
+    return jax.lax.cond(
+        is_herm,
+        _try_hpd,
+        lambda _: lu_fn(a, b),
+        operand=None,
+    )

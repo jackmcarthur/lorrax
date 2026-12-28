@@ -443,4 +443,142 @@ def test_coalesced_multirhs_leaf_hlo_byte_leaf_and_force_distributed(cpu_mesh_2x
     )
 
 
+def test_block_potrs_local_exports_and_cholesky_face_routing(cpu_mesh_2x2, cpu_mesh_1x1, monkeypatch):
+    """Verify block_potrs (single-L-gather leaf HLO, recursive, rectangular, non-HPD isolation,
+    traced jit), top-level block_*_local exports, and square native2d cholesky_face routing."""
+    import sys
+    from types import SimpleNamespace
+    import distrib_la
+    from distrib_la import (
+        block_cholesky_factor, block_cholesky_factor_local, block_cholesky_local,
+        block_cho_solve, block_cho_solve_fwd_local, block_cho_solve_local,
+        block_hpd_check_local, block_potrs, block_tri_solve_local,
+        cholesky_factor, cholesky_solve, cholesky_workspace_bytes,
+    )
+    from lxkit import memory
+
+    module = sys.modules["distrib_la.block_inverse"]
+    cf_mod = sys.modules["distrib_la._cholesky_face"]
+    face2 = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    face1 = NamedSharding(cpu_mesh_1x1, P(None, "x", "y"))
+    rng = np.random.default_rng(771)
+
+    # 1. block_potrs on p == 1, leaf (single-L-gather HLO == 3 AGs), and multi-level recursion.
+    for dtype in (np.float64, np.complex128):
+        n_leaf, k_rect = 8, 12
+        a_l = _definite(n_leaf, dtype, batch=2, seed=31, decades=3.0)
+        b_l = (rng.standard_normal((2, n_leaf, k_rect))
+               + (1j * rng.standard_normal((2, n_leaf, k_rect)) if dtype is np.complex128 else 0.0))
+
+        # p == 1
+        a1, b1 = jax.device_put(jnp.asarray(a_l), face1), jax.device_put(jnp.asarray(b_l), face1)
+        l1 = block_cholesky_factor(a1, mesh=cpu_mesh_1x1)
+        x1 = np.asarray(block_potrs(l1, b1, mesh=cpu_mesh_1x1))
+        np.testing.assert_allclose(a_l @ x1, b_l, atol=1e-11)
+
+        # p == 2 leaf: HLO must gather L once (2 AGs for L + 1 x-only AG for B = 3 total)
+        _small(monkeypatch, 64, 5)
+        a2, b2 = jax.device_put(jnp.asarray(a_l), face2), jax.device_put(jnp.asarray(b_l), face2)
+        l2 = block_cholesky_factor(a2, mesh=cpu_mesh_2x2)
+        hlo = module._gathered_x_potrs_program(cpu_mesh_2x2, 64 << 20).lower(l2, b2).as_text()
+        assert hlo.count("stablehlo.all_gather") == 3, hlo.count("stablehlo.all_gather")
+        x2_leaf = np.asarray(block_potrs(l2, b2, mesh=cpu_mesh_2x2))
+        np.testing.assert_allclose(a_l @ x2_leaf, b_l, atol=1e-11)
+
+        # p == 2 multi-level recursion (n=28 > _GATHER_EXTENT=8), square & rectangular RHS
+        _small(monkeypatch, 8, 5)
+        n_rec = 28
+        a_r = _definite(n_rec, dtype, batch=2, seed=37, decades=4.0)
+        b_r = (rng.standard_normal((2, n_rec, k_rect))
+               + (1j * rng.standard_normal((2, n_rec, k_rect)) if dtype is np.complex128 else 0.0))
+        ar_d = jax.device_put(jnp.asarray(a_r), face2)
+        br_d = jax.device_put(jnp.asarray(b_r), face2)
+        lr_d = block_cholesky_factor(ar_d, mesh=cpu_mesh_2x2)
+        xr_potrs = np.asarray(block_potrs(lr_d, br_d, mesh=cpu_mesh_2x2))
+        xr_cho = np.asarray(block_cho_solve(ar_d, br_d, mesh=cpu_mesh_2x2))
+        np.testing.assert_allclose(a_r @ xr_potrs, b_r, atol=1e-10)
+        np.testing.assert_allclose(xr_potrs, xr_cho, atol=1e-10)
+
+    # 2. Non-HPD row isolation + traced jax.jit compatibility for block_potrs.
+    _small(monkeypatch, 8, 5)
+    a_mix = _definite(16, np.float64, batch=2, seed=41, decades=3.0)
+    a_mix[1, 0, 0] = -5.0
+    b_mix = rng.standard_normal((2, 16, 8))
+    l_mix = block_cholesky_factor(jax.device_put(jnp.asarray(a_mix), face2), mesh=cpu_mesh_2x2)
+    x_mix = np.asarray(block_potrs(l_mix, jax.device_put(jnp.asarray(b_mix), face2), mesh=cpu_mesh_2x2))
+    np.testing.assert_allclose(a_mix[0] @ x_mix[0], b_mix[0], atol=1e-10)
+    assert np.all(np.isnan(x_mix[1]))
+    # Traced inside jax.jit
+    a_tr = _definite(16, np.float64, batch=1, seed=43, decades=3.0)
+    b_tr = rng.standard_normal((1, 16, 8))
+    x_tr = np.asarray(jax.jit(
+        lambda a, b: block_potrs(block_cholesky_factor(a, mesh=cpu_mesh_2x2), b, mesh=cpu_mesh_2x2)
+    )(jax.device_put(jnp.asarray(a_tr), face2), jax.device_put(jnp.asarray(b_tr), face2)))
+    np.testing.assert_allclose(a_tr @ x_tr, b_tr, atol=1e-10)
+
+    # 3. All 6 block_*_local exports including NaN-poisoning parity on mixed HPD + indefinite batches.
+    a_loc = jnp.asarray(a_mix)
+    b_loc = jnp.asarray(b_mix)
+    ok_loc = np.asarray(block_hpd_check_local(a_loc))
+    assert list(ok_loc) == [True, False]
+    l_loc, linv_loc = (np.asarray(t) for t in block_cholesky_local(a_loc))
+    np.testing.assert_allclose(l_loc[0] @ l_loc[0].T, a_mix[0], atol=1e-12)
+    np.testing.assert_allclose(linv_loc[0] @ l_loc[0], np.eye(16), atol=1e-11)
+    assert np.all(np.isnan(l_loc[1])) and np.all(np.isnan(linv_loc[1]))
+    lf_loc = np.asarray(block_cholesky_factor_local(a_loc))
+    np.testing.assert_allclose(lf_loc[0], l_loc[0], atol=1e-14)
+    assert np.all(np.isnan(lf_loc[1]))
+    y_loc = np.asarray(block_tri_solve_local(jnp.asarray(lf_loc), b_loc, trans="N"))
+    np.testing.assert_allclose(lf_loc[0] @ y_loc[0], b_mix[0], atol=1e-11)
+    x_loc = np.asarray(block_cho_solve_local(a_loc, b_loc))
+    np.testing.assert_allclose(a_mix[0] @ x_loc[0], b_mix[0], atol=1e-11)
+    assert np.all(np.isnan(x_loc[1]))
+    lf2, y0_loc, y1_loc = (
+        np.asarray(t) for t in block_cho_solve_fwd_local(a_loc, (b_loc, b_loc), return_factor=True)
+    )
+    np.testing.assert_allclose(lf2[0] @ y0_loc[0], b_mix[0], atol=1e-11)
+    np.testing.assert_allclose(y1_loc[0], y0_loc[0], atol=1e-14)
+    assert np.all(np.isnan(lf2[1])) and np.all(np.isnan(y0_loc[1])) and np.all(np.isnan(y1_loc[1]))
+
+    # 4. Square native2d cholesky_factor + cholesky_solve route via block_cholesky_factor & block_potrs.
+    seen = {"fac": 0, "potrs": 0}
+    orig_fac, orig_potrs = cf_mod.block_cholesky_factor, cf_mod.block_potrs
+
+    def _wrap_fac(*a, **kw):
+        seen["fac"] += 1
+        return orig_fac(*a, **kw)
+
+    def _wrap_potrs(*a, **kw):
+        seen["potrs"] += 1
+        return orig_potrs(*a, **kw)
+
+    monkeypatch.setattr(cf_mod, "block_cholesky_factor", _wrap_fac)
+    monkeypatch.setattr(cf_mod, "block_potrs", _wrap_potrs)
+    a_cf = _definite(16, np.float64, batch=2, seed=53, decades=3.0)
+    b_cf_real = rng.standard_normal((2, 16, 8))
+    b_cf_cplx = b_cf_real + 1j * rng.standard_normal((2, 16, 8))
+    l_cf, bk = cholesky_factor(
+        jax.device_put(jnp.asarray(a_cf), face2), mesh=cpu_mesh_2x2, backend="native2d"
+    )
+    assert bk == "native2d" and seen["fac"] == 1
+    x_cf_r = np.asarray(cholesky_solve(l_cf, jax.device_put(jnp.asarray(b_cf_real), face2), mesh=cpu_mesh_2x2))
+    x_cf_c = np.asarray(cholesky_solve(l_cf, jax.device_put(jnp.asarray(b_cf_cplx), face2), mesh=cpu_mesh_2x2))
+    assert seen["potrs"] >= 2
+    np.testing.assert_allclose(a_cf @ x_cf_r, b_cf_real, atol=1e-10)
+    np.testing.assert_allclose(a_cf @ x_cf_c, b_cf_cplx, atol=1e-10)
+
+    # 5. Square ROCm cholesky_workspace_bytes bounds panel workspace with panel_budget_bytes at large N.
+    devs = np.array([SimpleNamespace(platform="gpu", device_kind="AMD Instinct MI250X")
+                     for _ in range(4)]).reshape(2, 2)
+    m2_rocm = SimpleNamespace(shape={"x": 2, "y": 2}, devices=devs, axis_names=("x", "y"))
+    monkeypatch.setattr(memory, "run", lambda: {"budget": 32 << 30})
+    n_huge = 32768
+    tile_huge = float(16 * (n_huge // 2) * (n_huge // 2))  # 4 GiB/rank
+    ws_huge = cholesky_workspace_bytes(m2_rocm, n_huge)
+    panel_cap = float(memory.panel_budget_bytes(0.10, floor=64 << 20, ceil=distrib_la.ANALYTIC_TILE_BYTES))
+    assert ws_huge == pytest.approx(tile_huge + panel_cap)
+    assert ws_huge < 2.0 * tile_huge
+
+
+
 

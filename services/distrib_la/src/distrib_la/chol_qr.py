@@ -706,36 +706,27 @@ def face_chol_qr2(
     tol1 = _default_chol_rcond(ell, y.real.dtype) if rcond is None else float(rcond)
     itemsize = int(jnp.dtype(y.dtype).itemsize)
 
-    # Resolve static process-agreed budget without calling live collectives inside traced bodies.
-    # Match matmul._panel_budget_bytes: unset/NaN budget defaults to ceil rather than collapsing
-    # to the 32/64 MiB floor (tight/exhausted room <= 0 still falls back to floor).
-    if room_bytes is not None:
-        eff_room = room_bytes
-    else:
-        _run_bud = _lx_memory.run().get("budget")
-        eff_room = _run_bud if _run_bud is not None else float("nan")
-
+    # Resolve compile-safe panel & Gram caps via canonical lxkit.memory.panel_budget_bytes
+    # (never calls live memory.room() inside traced bodies; clamps exhausted room <= 0 to floor).
     force_summa = (row_gather_cap_bytes is not None and int(row_gather_cap_bytes) <= 0)
     if panel_bytes is not None:
         eff_panel_bytes = max(1, int(panel_bytes))
     elif row_gather_cap_bytes is not None and int(row_gather_cap_bytes) > 0:
         eff_panel_bytes = min(int(row_gather_cap_bytes), _FACE_CHOL_QR_PANEL_MAX_BYTES)
     else:
-        eff_panel_bytes = _lx_memory.room_cap_bytes(
+        eff_panel_bytes = _lx_memory.panel_budget_bytes(
             0.05,
             floor=_FACE_CHOL_QR_PANEL_MIN_BYTES,
             ceil=_FACE_CHOL_QR_PANEL_MAX_BYTES,
-            room_bytes=eff_room,
-            default=_FACE_CHOL_QR_PANEL_MAX_BYTES,
+            room_bytes=room_bytes,
         )
 
     gram_mult = 10 if fallback_eigh else 5
-    gram_cap = _lx_memory.room_cap_bytes(
+    gram_cap = _lx_memory.panel_budget_bytes(
         0.15,
         floor=_FACE_CHOL_QR_GRAM_MIN_BYTES,
         ceil=_FACE_CHOL_QR_GRAM_MAX_BYTES,
-        room_bytes=eff_room,
-        default=_FACE_CHOL_QR_GRAM_MAX_BYTES,
+        room_bytes=room_bytes,
     )
     gram_fits = (gram_mult * itemsize * b * ell * ell) <= gram_cap
 

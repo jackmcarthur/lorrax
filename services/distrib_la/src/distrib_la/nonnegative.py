@@ -11,7 +11,8 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from lxkit import (device_put_process_local, device_put_process_local_cached,
                    memory, ordered_psum)
 from distrib_la._result_check import _DeferredContextJit, checked_program
-from distrib_la.local_lu import solve_local, tri_solve_local
+from distrib_la.blocks import face_diagonal_mask
+from distrib_la.local_lu import solve_local, solve_local_hpd_or_lu
 from distrib_la.plan import plan, _exchange, ensure_sharding
 from distrib_la.resolve import resolve_backend, mesh_platform
 from distrib_la.workspace import local_lu_workspace, lu_workspace_query, provider_contexts
@@ -30,28 +31,12 @@ _CHOL_DIAG_MIN = 1e-12
 
 
 def _solve_spd_local(system, rhs):
-    """Cholesky-first solve for unit-diagonal SPD ``system @ x = rhs`` with LU fallback.
-
-    Uses ``jnp.linalg.cholesky`` (1/3 n^3, zero pivoting) + ``tri_solve_local``
-    (ROCm >2^31-byte span safe) and falls back inside ``lax.cond`` to
-    :func:`solve_local` whenever Cholesky produces non-finite entries or a
-    near-singular diagonal pivot.
-    """
-    chol = jnp.linalg.cholesky(system)
-    chol_ok = (
-        jnp.all(jnp.isfinite(chol))
-        & jnp.all(jnp.diag(chol) > jnp.asarray(_CHOL_DIAG_MIN, dtype=system.dtype))
-    )
-
-    def _from_chol(_):
-        y = tri_solve_local(chol, rhs, transpose=False)
-        return tri_solve_local(chol, y, transpose=True)
-
-    return jax.lax.cond(
-        chol_ok,
-        _from_chol,
-        lambda _: solve_local(system, rhs),
-        operand=None,
+    """Cholesky-first solve for unit-diagonal SPD ``system @ x = rhs`` with LU fallback."""
+    return solve_local_hpd_or_lu(
+        system, rhs,
+        check_hermitian=False,
+        min_diag_rel=_CHOL_DIAG_MIN,
+        lu_fn=solve_local,
     )
 
 
@@ -207,10 +192,17 @@ def _raw_batched_solve_spd(linear, mesh, n: int, one_tile: bool):
     raw_lu = _raw_batched_solve_lu(linear, mesh, n, one_tile)
     if getattr(linear, "backend", None) != "native2d":
         return raw_lu
-    from distrib_la._native2d import (
-        batched_distributed_potrs as native2d_potrs,
-        cholesky as native2d_cholesky,
-    )
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    from distrib_la.block_inverse import _max_leaf_n, block_cholesky_factor, block_potrs
+
+    # Use 2x2 block-cyclic Cholesky + potrs on square meshes when recursion depth d <= 2
+    # (preventing exponential trace unrolling inside while_loop); fall back to _native2d otherwise.
+    use_block = (px == py) and (int(n) <= 4 * _max_leaf_n(jnp.float64, px))
+    if not use_block:
+        from distrib_la._native2d import (
+            batched_distributed_potrs as native2d_potrs,
+            cholesky as native2d_cholesky,
+        )
 
     face3 = NamedSharding(mesh, P(None, "x", "y"))
     replicated = NamedSharding(mesh, P())
@@ -218,7 +210,10 @@ def _raw_batched_solve_spd(linear, mesh, n: int, one_tile: bool):
     def _solve_native2d_spd(a3, b3):
         a3_sh = ensure_sharding(a3, face3)
         b3_sh = ensure_sharding(b3, face3)
-        chol3 = native2d_cholesky(a3_sh, mesh=mesh)
+        chol3 = (
+            block_cholesky_factor(a3_sh, mesh=mesh)
+            if use_block else native2d_cholesky(a3_sh, mesh=mesh)
+        )
         chol_ok = jax.lax.with_sharding_constraint(
             jnp.all(jnp.isfinite(chol3))
             & jnp.all(jnp.diagonal(chol3, axis1=-2, axis2=-1) > jnp.asarray(_CHOL_DIAG_MIN, dtype=chol3.dtype)),
@@ -226,7 +221,8 @@ def _raw_batched_solve_spd(linear, mesh, n: int, one_tile: bool):
         )
         return jax.lax.cond(
             chol_ok,
-            lambda _: native2d_potrs(chol3, b3_sh, mesh=mesh),
+            lambda _: (block_potrs(chol3, b3_sh, mesh=mesh) if use_block
+                       else native2d_potrs(chol3, b3_sh, mesh=mesh)),
             lambda _: raw_lu(a3_sh, b3_sh),
             operand=None,
         )
@@ -395,12 +391,7 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False, *, use_local: boo
     raw_solve = _raw_batched_solve_spd(linear, mesh, n, bool(one_tile))
 
     def _set_inactive_diag_local(mat_loc, active_x):
-        ix = jax.lax.axis_index("x")
-        iy = jax.lax.axis_index("y")
-        nx_l, ny_l = int(mat_loc.shape[0]), int(mat_loc.shape[1])
-        r_idx = ix * nx_l + jnp.arange(nx_l, dtype=jnp.int32)
-        c_idx = iy * ny_l + jnp.arange(ny_l, dtype=jnp.int32)
-        on_diag = r_idx[:, None] == c_idx[None, :]
+        on_diag = face_diagonal_mask(int(mat_loc.shape[0]), int(mat_loc.shape[1]))
         return jnp.where(on_diag & (~active_x)[:, None], jnp.asarray(1.0, dtype=mat_loc.dtype), mat_loc)
 
     _set_inactive_diag = jax.shard_map(

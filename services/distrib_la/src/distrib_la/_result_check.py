@@ -184,9 +184,8 @@ def _live_norm(a, mesh=None):
                 check_vma=False,
             )
             def _mask_decoupled(mat):
-                rows = jax.lax.axis_index("x") * rx + jnp.arange(rx, dtype=jnp.int32)
-                cols = jax.lax.axis_index("y") * ry + jnp.arange(ry, dtype=jnp.int32)
-                is_diag = rows[:, None] == cols[None, :]
+                from distrib_la.blocks import face_diagonal_mask
+                is_diag = face_diagonal_mask(rx, ry)
                 local_ok = jnp.all((mat == 0) | is_diag, axis=-1)
                 decoupled = jax.lax.pmin(local_ok.astype(jnp.int32), "y") != 0
                 return jnp.where(decoupled[..., :, None], jnp.zeros_like(mat), mat)
@@ -211,9 +210,8 @@ def _add_diagonal(a, diagonal, mesh=None):
     @jax.shard_map(mesh=mesh, in_specs=(_face(a.ndim), diag_spec),
                    out_specs=_face(a.ndim), check_vma=False)
     def _local(mat, d):
-        rows = jax.lax.axis_index("x") * rx + jnp.arange(rx, dtype=jnp.int32)
-        cols = jax.lax.axis_index("y") * ry + jnp.arange(ry, dtype=jnp.int32)
-        return mat + jnp.where(rows[:, None] == cols[None, :], d[..., :, None], 0)
+        from distrib_la.blocks import face_diagonal_mask
+        return mat + jnp.where(face_diagonal_mask(rx, ry), d[..., :, None], 0)
 
     return _local(a, diagonal)
 

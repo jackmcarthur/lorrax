@@ -1011,9 +1011,33 @@ def room_cap_bytes(fraction: float = 0.10, *, floor: int = 64 << 20, ceil: int =
 
 def panel_budget_bytes(
     fraction: float = 0.10, *, floor: int = 64 << 20, ceil: int = 512 << 20,
+    room_bytes: Optional[float | int] = None,
 ) -> int:
-    """Compile-safe static panel budget from ``memory.run().get('budget')`` (never calls ``room()``)."""
+    """Compile-safe panel budget from explicit ``room_bytes`` or static ``memory.run().get('budget')``.
+
+    Never calls :func:`room` (Rule 10A trace-safe) and stays pure-stdlib.
+
+    * When ``room_bytes is not None``: ``RoomExhausted`` or ``<= 0`` clamps to ``floor``;
+      ``bool`` / ``NaN`` / ``inf`` / invalid falls back to ``ceil``; otherwise snaps
+      ``fraction * room_bytes`` down to power-of-2 buckets in ``[floor, ceil]``.
+    * When ``room_bytes is None``: reads static ``memory.run().get('budget')``; unset,
+      ``bool``, ``NaN``, ``inf``, non-positive, or invalid falls back to ``ceil``.
+    """
     lo, hi = max(1, int(floor)), max(max(1, int(floor)), int(ceil))
+    if room_bytes is not None:
+        if type(room_bytes).__name__ == "RoomExhausted":
+            return lo
+        if isinstance(room_bytes, bool):
+            return hi
+        try:
+            r = float(room_bytes)
+        except (TypeError, ValueError):
+            return hi
+        if math.isnan(r) or math.isinf(r):
+            return hi
+        if r <= 0.0:
+            return lo
+        return snap_pow2_bucket(float(fraction) * r, floor=lo, ceil=hi)
     raw_b = run().get("budget")
     if isinstance(raw_b, bool):
         b: Optional[float] = None

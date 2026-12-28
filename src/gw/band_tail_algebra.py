@@ -22,9 +22,10 @@ from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from solvers.moment_tail import (
-    COMMON_NODES, COMMON_POLES, TRIAL_NODES, DenseOps, cap_psd, common_pole_residues,
-    confine_zeroth, consistent_third, dynamic_value_and_vectors, local_ops, positive_part,
-    ritz_value_and_vectors, ritz_vectors, stationary_moments)
+    COMMON_NODES, COMMON_POLES, TRIAL_NODES, DenseOps, cap_psd, cho_solve_fwd,
+    common_pole_residues, confine_zeroth, consistent_third, dynamic_value_and_vectors,
+    local_ops, norm_bound, positive_part, ritz_value_and_vectors, ritz_vectors,
+    stationary_moments)
 
 _FACE = P(None, "x", "y")
 #: What :func:`omitted_moments` tries in turn, for each q the first that works: ``(share of
@@ -51,15 +52,17 @@ _COULOMB_FLOOR = 2.0e-9
 #: Matrices one q occupies at most in a stage: compiled as one program per device, which sets
 #: the width of a group, and on faces.
 MATRICES_PER_Q = 80
-FACES_PER_Q = 30
+FACES_PER_Q = 18
 
 
 # ---------------------------------------------------------------------------
 # The operations on mesh faces
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=16)
-def _lin_program(mesh, count: int, with_one: bool):
+@lru_cache(maxsize=32)
+def _lin_program(mesh, count: int, with_one: bool, donate_first: bool = False):
+    from distrib_la import face_diagonal_mask
+
     def local(*args):
         weights = args[:count]
         if with_one:
@@ -67,18 +70,15 @@ def _lin_program(mesh, count: int, with_one: bool):
         else:
             one, tiles = None, args[count:]
         out = sum(w[:, None, None] * t for w, t in zip(weights, tiles))
-        return out + one[:, None, None] * _on_diagonal(out) if with_one else out
+        return out + one[:, None, None] * face_diagonal_mask(out.shape[1], out.shape[2]) if with_one else out
     n_rep = count + (1 if with_one else 0)
     in_specs = (*([P()] * n_rep), *([_FACE] * count))
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=in_specs,
-                             out_specs=_FACE, check_vma=False),
-                   out_shardings=NamedSharding(mesh, _FACE))
-
-
-def _on_diagonal(tile):
-    rows, cols = (lax.axis_index(s) * n + jnp.arange(n)
-                  for s, n in zip(("x", "y"), tile.shape[1:]))
-    return rows[:, None] == cols[None, :]
+    fn = shard_map(local, mesh=mesh, in_specs=in_specs, out_specs=_FACE, check_vma=False)
+    out_sh = NamedSharding(mesh, _FACE)
+    if donate_first:
+        from distrib_la import cuda_lhs_jit
+        return cuda_lhs_jit(mesh, fn, donate_argnums=(n_rep,), out_shardings=out_sh)
+    return jax.jit(fn, out_shardings=out_sh)
 
 
 def _rayleigh_from_sums(tr, tr2):
@@ -89,10 +89,12 @@ def _rayleigh_from_sums(tr, tr2):
 
 def _top(tile):
     """Unitarily- and pad-invariant Rayleigh spectral scale ``Tr(A^2)/Tr(A)`` (capped at ``||A||_F``)."""
+    from distrib_la import face_diagonal_mask
     from lxkit import ordered_psum
     if int(tile.shape[1]) == 0 or int(tile.shape[2]) == 0:
         return jnp.zeros(tile.shape[0], dtype=jnp.float64)
-    tr_loc = jnp.sum(jnp.where(_on_diagonal(tile), tile.real, 0.0), axis=(1, 2))
+    diag = face_diagonal_mask(tile.shape[1], tile.shape[2])
+    tr_loc = jnp.sum(jnp.where(diag, tile.real, 0.0), axis=(1, 2))
     tr2_loc = jnp.sum(jnp.real(tile * jnp.conj(tile)), axis=(1, 2))
     sums = ordered_psum(jnp.stack([tr_loc, tr2_loc], axis=0), ("x", "y"))
     return _rayleigh_from_sums(sums[0], sums[1])
@@ -112,8 +114,10 @@ def weakest_scale_program(mesh):
     ``D = I - C >= 0``, which vanishes on null/pad slots (where ``C = I``) and is invariant
     under any unitary frame rotation ``C -> Q^H C Q`` or identity padding ``C (+) I_k``.
     """
+    from distrib_la import face_diagonal_mask
+
     def local(tile):
-        return 1.0 - _top(_on_diagonal(tile).astype(tile.dtype) - tile)
+        return 1.0 - _top(face_diagonal_mask(tile.shape[1], tile.shape[2]).astype(tile.dtype) - tile)
 
     return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
                    out_shardings=NamedSharding(mesh, P()))
@@ -141,8 +145,10 @@ def _conj_mul_add_program(mesh):
 
 @lru_cache(maxsize=4)
 def _lift_program(mesh):
+    from distrib_la import face_diagonal_mask
+
     def local(a, x):
-        return a + x * _top(a)[:, None, None] * _on_diagonal(a)
+        return a + x * _top(a)[:, None, None] * face_diagonal_mask(a.shape[1], a.shape[2])
     return jax.jit(shard_map(local, mesh=mesh, in_specs=(_FACE, P()), out_specs=_FACE,
                              check_vma=False),
                    out_shardings=NamedSharding(mesh, _FACE))
@@ -151,6 +157,7 @@ def _lift_program(mesh):
 @lru_cache(maxsize=16)
 def _sound_program(mesh, count: int, with_like: bool = True):
     """Which matrices of a stack are finite and not too large, the same answer on every rank."""
+    from distrib_la import face_diagonal_mask
     from lxkit import ordered_psum
 
     if not with_like:
@@ -167,8 +174,8 @@ def _sound_program(mesh, count: int, with_like: bool = True):
         ok_fin = lax.pmin(finite.astype(jnp.int32), ("x", "y"))
         if int(tiles[0].shape[1]) == 0 or int(tiles[0].shape[2]) == 0:
             return ok_fin
-        diag0 = _on_diagonal(tiles[0])
-        diag_l = _on_diagonal(like)
+        diag0 = face_diagonal_mask(tiles[0].shape[1], tiles[0].shape[2])
+        diag_l = face_diagonal_mask(like.shape[1], like.shape[2])
         t0_tr = jnp.sum(jnp.where(diag0, tiles[0].real, 0.0), axis=(1, 2))
         t0_tr2 = jnp.sum(jnp.real(tiles[0] * jnp.conj(tiles[0])), axis=(1, 2))
         lk_tr = jnp.sum(jnp.where(diag_l, like.real, 0.0), axis=(1, 2))
@@ -180,13 +187,17 @@ def _sound_program(mesh, count: int, with_like: bool = True):
                    out_shardings=NamedSharding(mesh, P()))
 
 
-@lru_cache(maxsize=2)
-def _pick_program(mesh):
+@lru_cache(maxsize=4)
+def _pick_program(mesh, donate_old: bool = False):
     def local(done, old, new):
         return jnp.where(done[:, None, None], old, new)
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=(P(), _FACE, _FACE), out_specs=_FACE,
-                             check_vma=False),
-                   out_shardings=NamedSharding(mesh, _FACE))
+    fn = shard_map(local, mesh=mesh, in_specs=(P(), _FACE, _FACE), out_specs=_FACE,
+                   check_vma=False)
+    out_sh = NamedSharding(mesh, _FACE)
+    if donate_old:
+        from distrib_la import cuda_lhs_jit
+        return cuda_lhs_jit(mesh, fn, donate_argnums=(1,), out_shardings=out_sh)
+    return jax.jit(fn, out_shardings=out_sh)
 
 
 @lru_cache(maxsize=4)
@@ -195,9 +206,10 @@ def face_ops(mesh) -> DenseOps:
     import distrib_la
     from common.collectives import (
         device_put_process_local, device_put_process_local_cached, warm_mesh_cliques)
-    from lxkit import memory, ordered_norm
+    from lxkit import ordered_norm
     rep = NamedSharding(mesh, P())
     face = NamedSharding(mesh, _FACE)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
 
     def mm(a, b, *, ta="N", tb="N", c=None, alpha=1.0):
         if not (isinstance(a, jax.core.Tracer) or isinstance(b, jax.core.Tracer)):
@@ -205,14 +217,18 @@ def face_ops(mesh) -> DenseOps:
         a = distrib_la.ensure_sharding(a, face)
         b = distrib_la.ensure_sharding(b, face)
         c = None if c is None else distrib_la.ensure_sharding(c, face)
+        m = int(a.shape[2] if ta == "C" else a.shape[1])
+        n = int(b.shape[1] if tb == "C" else b.shape[2])
+        p_bytes = distrib_la.summa_panel_bytes(
+            int(a.dtype.itemsize), int(a.shape[0]), a.shape, b.shape, m, n, px, py,
+            floor=_FACE_PANEL_FLOOR, ceil=distrib_la.ANALYTIC_TILE_BYTES,
+        )
         return distrib_la.panel_matmul(
-            a, b, mesh=mesh,
-            panel_bytes=memory.panel_budget_bytes(
-                0.10, floor=_FACE_PANEL_FLOOR, ceil=distrib_la.ANALYTIC_TILE_BYTES),
+            a, b, mesh=mesh, panel_bytes=p_bytes,
             transa=ta, transb=tb, c=c, alpha=alpha, beta=0.0 if c is None else 1.0,
         )
 
-    def lin(*terms, one=0.0):
+    def lin(*terms, one=0.0, donate_first: bool = False):
         nb = int(terms[0][1].shape[0])
 
         def _host_vec(v):
@@ -230,13 +246,24 @@ def face_ops(mesh) -> DenseOps:
 
         w_vecs = tuple(_dev_vec(x) for x, _ in terms)
         tiles = tuple(a for _, a in terms)
+        can_donate = (
+            bool(donate_first)
+            and len(tiles) >= 1
+            and isinstance(tiles[0], jax.Array)
+            and not any(isinstance(t, jax.core.Tracer) for t in tiles)
+            and not tiles[0].is_deleted()
+            and not any(t is tiles[0] for t in tiles[1:])
+            and tiles[0].dtype in (jnp.float64, jnp.complex128)
+            and all(t.dtype == tiles[0].dtype for t in tiles[1:])
+            and getattr(getattr(tiles[0], "sharding", None), "spec", None) == _FACE
+        )
         if isinstance(one, jax.Array):
-            return _lin_program(mesh, len(terms), True)(*w_vecs, _dev_vec(one), *tiles)
+            return _lin_program(mesh, len(terms), True, can_donate)(*w_vecs, _dev_vec(one), *tiles)
         o_host = _host_vec(one)
         if bool(np.any(o_host != 0.0)):
-            return _lin_program(mesh, len(terms), True)(
+            return _lin_program(mesh, len(terms), True, can_donate)(
                 *w_vecs, device_put_process_local_cached(o_host, rep), *tiles)
-        return _lin_program(mesh, len(terms), False)(*w_vecs, *tiles)
+        return _lin_program(mesh, len(terms), False, can_donate)(*w_vecs, *tiles)
 
     def lift(a, x):
         return _lift_program(mesh)(a, device_put_process_local_cached(np.float64(x), rep))
@@ -254,7 +281,29 @@ def face_ops(mesh) -> DenseOps:
                     like, limit, *leaves)).astype(bool)
             if kept is not None and np.any(done):
                 mask = device_put_process_local(done, rep)
-                out = jax.tree.map(lambda new, old: _pick_program(mesh)(mask, old, new), out, kept)
+                old_leaves = jax.tree.leaves(kept)
+                new_ids = {id(a) for a in leaves}
+                old_counts: dict[int, int] = {}
+                for a in old_leaves:
+                    old_counts[id(a)] = old_counts.get(id(a), 0) + 1
+                del old_leaves
+
+                def _pick(new, old):
+                    can_donate = (
+                        old is not new
+                        and id(old) not in new_ids
+                        and old_counts.get(id(old), 0) == 1
+                        and isinstance(old, jax.Array)
+                        and not isinstance(old, jax.core.Tracer)
+                        and not isinstance(new, jax.core.Tracer)
+                        and not old.is_deleted()
+                        and old.shape == new.shape
+                        and old.dtype == new.dtype
+                        and getattr(getattr(old, "sharding", None), "spec", None) == _FACE
+                    )
+                    return _pick_program(mesh, can_donate)(mask, old, new)
+
+                out = jax.tree.map(_pick, out, kept)
             kept, done = out, done | sound
             if np.all(done):
                 break
@@ -274,14 +323,6 @@ def face_ops(mesh) -> DenseOps:
                     adj=partial(distrib_la.adjoint_face, mesh=mesh))
 
 
-def _cho_solve_fwd(ops: DenseOps, a, b, *, return_factor: bool = False):
-    if ops.cho_solve_fwd is not None:
-        return ops.cho_solve_fwd(a, b, return_factor=return_factor)
-    low = ops.cho_factor(a)
-    y = ops.tri_solve(low, b, trans="N")
-    return (low, y) if return_factor else y
-
-
 # ---------------------------------------------------------------------------
 # Before the W model
 # ---------------------------------------------------------------------------
@@ -299,7 +340,9 @@ def frame_stage(ops: DenseOps, operands) -> dict:
     v, = operands
     if ((ops.cho_solve_fwd is not None or ops.cho_factor is not None)
             and ops.tri_solve is not None and ops.adj is not None):
-        l_fac, h_dag = _cho_solve_fwd(ops, ops.lift(v, _COULOMB_FLOOR), v, return_factor=True)
+        v_lifted = ops.lift(v, _COULOMB_FLOOR)
+        l_fac, h_dag = cho_solve_fwd(ops, v_lifted, v, return_factor=True)
+        del v_lifted
         h = ops.adj(h_dag)
         del h_dag
         p = ops.herm(ops.tri_solve(l_fac, h, trans="N"))
@@ -311,6 +354,7 @@ def frame_stage(ops: DenseOps, operands) -> dict:
         h_inv = ops.adj(h_inv_dag)
         del h_inv_dag
         h_sub = ops.mm(h, p_proj)
+        del p_proj
         return dict(h=h, h_inv=h_inv, h_sub=h_sub)
     _, l_inv = ops.cholesky(ops.lift(v, _COULOMB_FLOOR))
     h = ops.mm(v, l_inv, tb="C")
@@ -319,7 +363,9 @@ def frame_stage(ops: DenseOps, operands) -> dict:
     p_proj = ops.herm(ops.mm(p2, ops.lin((-2.0, p), one=3.0)))
     del p, p2
     h_inv = ops.mm(p_proj, l_inv)
+    del l_inv
     h_sub = ops.mm(h, p_proj)
+    del p_proj
     return dict(h=h, h_inv=h_inv, h_sub=h_sub)
 
 
@@ -366,10 +412,18 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
     """
     bare, removed = [], None
     for kappa in range(4):
-        low = ops.herm(ops.mm(h, ops.mm(stored.pop(0), h), ta="C"))
+        s_k = stored.pop(0)
+        hs = ops.mm(s_k, h)
+        del s_k
+        low = ops.herm(ops.mm(h, hs, ta="C"))
+        del hs
         removed = low if removed is None else removed
         scale = 1.0 / unit**kappa
-        bare.append(ops.herm(ops.lin((scale, closure.pop(0)), (-scale, low))))
+        c_k = closure.pop(0)
+        bare.append(ops.herm(ops.lin((scale, c_k), (-scale, low))))
+        del c_k
+        if kappa > 0:
+            del low
 
     def safe(choice):
         kept, weight, isotropic = (choice[i] for i in range(3))
@@ -389,16 +443,24 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
                 return (*m, regular, m[3], m[0], m[3])
         a0_tot, t0 = ritz_value_and_vectors(ops, m, 0.0)
         j0 = _regular_functional(ops, regular, t0)
+        del t0
         response = ops.lin((factor, a0_tot), (-factor, j0))
+        del j0
         if ops.hpd_check is not None:
             # NaN-mask rows whose response falls below _LEAST_RESPONSE without explicit inversion.
-            ok_resp = ops.hpd_check(ops.lin((1.0, response), one=-_LEAST_RESPONSE))
+            resp_shifted = ops.lin((1.0, response), one=-_LEAST_RESPONSE)
+            ok_resp = ops.hpd_check(resp_shifted)
+            del resp_shifted
             mask = jnp.where(ok_resp, 1.0, jnp.nan)
             response = ops.lin((mask, response))
             return (*m, regular, response, a0_tot)
-        guard = ops.inv(ops.lin((1.0, response), one=-_LEAST_RESPONSE))
+        resp_shifted = ops.lin((1.0, response), one=-_LEAST_RESPONSE)
+        guard = ops.inv(resp_shifted)
+        del resp_shifted
         return (*m, regular, response, a0_tot, guard)
     out = ops.first_sound(safe, _REGULAR_CHOICES)
+    bare.clear()
+    removed = None
     if return_static:
         return list(out[:4]), out[4], None if factor is None else out[5], None if factor is None else out[6]
     return list(out[:4]), out[4], None if factor is None else out[5]
@@ -416,32 +478,78 @@ def tail_kernels(ops: DenseOps, moments, regular, k0, factor: float, *,
     if static_total is None:
         a0_tot, t0 = ritz_value_and_vectors(ops, moments, 0.0)
         j0 = _regular_functional(ops, regular, t0)
+        del t0
     else:
         a0_tot = static_total
         j0 = ops.lin((1.0, a0_tot), (-1.0 / factor, k0))
     delta0 = ops.lin((_REG_INV_SUM, regular), (-1.0, j0))
+    del j0
     k_raw = []
     for nu in COMMON_NODES[1:]:
         a_nu, t_nu = dynamic_value_and_vectors(ops, moments, a0_tot, nu)
         j_nu = _regular_functional(ops, regular, t_nu, nu=nu, delta0=delta0)
+        del t_nu
         k_raw.append(ops.lin((factor, a_nu), (-factor, j_nu)))
-    del a0_tot, j0, delta0
+        del a_nu, j_nu
+    if isinstance(moments, list):
+        moments.clear()
+    del a0_tot, delta0, regular
     k_0 = positive_part(ops, k0)
+    del k0
     k_1 = cap_psd(ops, k_0, k_raw[0])
+    k_raw[0] = None
     k_2 = cap_psd(ops, k_1, k_raw[1])
+    del k_raw
     change = [ops.lin((1.0, k_1), (-1.0, k_0)),
               ops.lin((1.0, k_2), (-1.0, k_0))]
-    return ops.herm(ops.inv(ops.lin((1.0, k_0), one=1.0))), change
+    del k_1, k_2
+    k0_plus_1 = ops.lin((1.0, k_0), one=1.0)
+    del k_0
+    weak = ops.herm(ops.inv(k0_plus_1))
+    del k0_plus_1
+    return weak, change
 
 
-def static_stage(ops: DenseOps, operands, *, n_sets: int, g_s: float, edge: float,
-                 first: float) -> dict:
+def trial_stage(ops: DenseOps, closure1, stored1, h_sub, *, edge: float, first: float,
+                return_trials: bool = True) -> dict:
+    """Confined external-state moment window ``M_0..M_3``, optional trial pairs, and trial check.
+
+    Consumes ``closure1`` and ``stored1`` when supplied as lists.  When ``return_trials=False``,
+    evaluates only the check trial at ``TRIAL_NODES[1]`` (``COMMON_POLES[0]``) and returns the
+    4 Hermitian ``window`` matrices so callers can park 4 matrices instead of 8 and synthesize
+    ``trials`` inside :func:`pole_stage`.  Note: ``check[1]`` aliases ``window[0]``.
+    """
+    c1 = closure1 if isinstance(closure1, list) else list(closure1)
+    s1 = stored1 if isinstance(stored1, list) else list(stored1)
+    window, regular1, _ = omitted_moments(ops, c1, s1, h_sub, first * edge)
+    del regular1
+    for kappa in range(1, 4):
+        window[kappa] = ops.lin((first**kappa, window[kappa]))
+    if return_trials:
+        trials = [ritz_vectors(ops, window, g) for g in TRIAL_NODES]
+        # Index 1 corresponds to COMMON_POLES[0] (matching _check_trial(..., first + COMMON_POLES[0])).
+        t0, t1 = trials[1]
+    else:
+        trials = []
+        t0, t1 = ritz_vectors(ops, window, TRIAL_NODES[1])
+    # The columns of the first add up to the diagonal of M_0 T_0 + M_1 T_1.
+    cma = ops.conj_mul_add
+    prod = (jnp.conj(window[0]) * t0 + jnp.conj(window[1]) * t1
+            if cma is None else cma(window[0], t0, window[1], t1))
+    if not return_trials:
+        del t0, t1
+    return dict(window=window, trials=trials, check=[prod, window[0]])
+
+
+def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: float,
+                 first: float, return_trials: bool = True) -> dict:
     """``operands`` = closure moments, stored moments (set by set), ``h_sub`` (and optional ``v``).
 
     The second set, if there is one, is the average external state; its lowest excitation is
     ``first`` times the edge.  When ``v`` is supplied as a trailing operand, computes
     ``V~ = V - h_sub (I - C) h_sub^+`` (guaranteed PSD for ``0 <= C <= I`` and exact ``V``
-    when ``K_t = 0``).
+    when ``K_t = 0``).  Always includes ``window`` (4 Hermitian matrices when ``n_sets == 2``);
+    set ``return_trials=False`` to skip materializing the 8 trial matrices until :func:`pole_stage`.
     """
     has_v = len(operands) == 8 * n_sets + 2
     h_sub = operands[8 * n_sets]
@@ -455,36 +563,28 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int, g_s: float, edge: floa
     weak, change = tail_kernels(ops, moments, regular, k0, factor, static_total=a0_tot)
     del moments, regular, k0, a0_tot
     if has_v:
-        v_screen = ops.herm(ops.mm(
-            ops.mm(h_sub, ops.lin((-1.0, weak), one=1.0)), h_sub, tb="C",
-            alpha=-1.0, c=ops.lin((1.0, v))))
-        del v
+        one_minus_w = ops.lin((-1.0, weak), one=1.0)
+        hw = ops.mm(h_sub, one_minus_w)
+        del one_minus_w
+        v_screen = ops.herm(ops.mm(hw, h_sub, tb="C", alpha=-1.0, c=ops.lin((1.0, v))))
+        del hw, v
     else:
-        v_screen = ops.herm(ops.mm(ops.mm(h_sub, weak), h_sub, tb="C"))
-    out = dict(weak=weak, change=change, v_screen=v_screen, trials=[], check=[])
+        hw = ops.mm(h_sub, weak)
+        v_screen = ops.herm(ops.mm(hw, h_sub, tb="C"))
+        del hw
+    out = dict(weak=weak, change=change, v_screen=v_screen, window=[], trials=[], check=[])
     if n_sets == 2:
-        window, _, _ = omitted_moments(ops, closure[1], stored[1], h_sub, first * edge)
-        window = [ops.lin((first**kappa, m)) for kappa, m in enumerate(window)]
-        out["trials"] = [ritz_vectors(ops, window, g) for g in TRIAL_NODES]
-        # Index 1 corresponds to COMMON_POLES[0] (matching _check_trial(..., first + COMMON_POLES[0])).
-        t0, t1 = out["trials"][1]
-        # The columns of the first add up to the diagonal of M_0 T_0 + M_1 T_1.
-        cma = ops.conj_mul_add
-        prod = (jnp.conj(window[0]) * t0 + jnp.conj(window[1]) * t1
-                if cma is None else cma(window[0], t0, window[1], t1))
-        out["check"] = [prod, window[0]]
+        tr = trial_stage(ops, closure[1], stored[1], h_sub,
+                         edge=edge, first=first, return_trials=return_trials)
+        out["window"] = tr["window"]
+        out["trials"] = tr["trials"]
+        out["check"] = tr["check"]
     return out
 
 
 # ---------------------------------------------------------------------------
 # After the W model
 # ---------------------------------------------------------------------------
-
-def _local_frob_norm(a):
-    if int(a.shape[-1]) == 0 or int(a.shape[-2]) == 0:
-        return jnp.zeros(a.shape[0], dtype=jnp.float64)
-    return jnp.sqrt(jnp.maximum(jnp.sum(jnp.real(a * jnp.conj(a)), axis=(-2, -1)), 0.0))
-
 
 def common_pole_samples(ops: DenseOps, weak, kernel_change, stored) -> list:
     """``T(i nu_s) = (V - V~) - (W - W_A)(i nu_s)`` at the common sample points, in the frame.
@@ -500,23 +600,25 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored) -> list:
     cancellation as ``dK -> 0``.
     """
     samples = [ops.lin((-1.0, weak), one=1.0)]
-    norm_fn = ops.norm_bound if ops.norm_bound is not None else _local_frob_norm
-    parent_scale = norm_fn(samples[0])
+    parent_scale = norm_bound(ops, samples[0])
     for change, s_a in zip(kernel_change, stored):
         w_a = ops.herm(ops.lin((1.0, weak), (-1.0, s_a)))
         d = ops.lin((-1.0, change))
-        alpha = norm_fn(d)
+        alpha = norm_bound(ops, d)
         live = alpha > 1.0e-30
         delta = jnp.where(live, jnp.maximum(1.0e-11 * alpha, 1.0e-11 * parent_scale), 1.0)
         if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
-            r_dag = _cho_solve_fwd(ops, ops.lin((1.0, d), one=delta), d, return_factor=False)
-            del d
+            d_shifted = ops.lin((1.0, d), one=delta)
+            r_dag = cho_solve_fwd(ops, d_shifted, d, return_factor=False)
+            del d_shifted, d
             b_mat_dag = ops.mm(r_dag, w_a)
             del w_a
             inner = ops.herm(ops.mm(b_mat_dag, r_dag, tb="C", alpha=-1.0))
             del r_dag
-            z = _cho_solve_fwd(ops, ops.lin((1.0, inner), one=1.0), b_mat_dag, return_factor=False)
-            del inner, b_mat_dag
+            inner_p1 = ops.lin((1.0, inner), one=1.0)
+            del inner
+            z = cho_solve_fwd(ops, inner_p1, b_mat_dag, return_factor=False)
+            del inner_p1, b_mat_dag
             dw = ops.herm(ops.mm(z, z, ta="C"))
             del z
         else:
@@ -528,43 +630,92 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored) -> list:
             inner = ops.herm(ops.mm(r, b_mat, ta="C", alpha=-1.0))
             inv_m = ops.inv(ops.lin((1.0, inner), one=1.0), hermitian=True)
             del r, inner
-            dw = ops.herm(ops.mm(ops.mm(b_mat, inv_m), b_mat, tb="C"))
-            del b_mat, inv_m
+            bi = ops.mm(b_mat, inv_m)
+            del inv_m
+            dw = ops.herm(ops.mm(bi, b_mat, tb="C"))
+            del b_mat, bi
         dw = ops.lin((jnp.where(live, 1.0, 0.0), dw))
         samples.append(ops.lin((-1.0, weak), (-1.0, dw), one=1.0))
+        del dw
     return samples
 
 
 def pole_stage(ops: DenseOps, operands, poles2, *, edge: float) -> dict:
-    """``operands`` = ``h_sub, h_inv, weak, change (2), b`` and the ``trials`` (8, 6, or none).
+    """``operands`` = ``h_sub, h_inv, weak, change (2), b`` and optional ``window`` (4) or ``trials`` (8, 6).
 
     ``b`` ``(q, n, m)`` with ``poles2`` ``(q, m)`` (Ry^2) is the W model.  ``residues[k]`` belongs
     to ``W ~ 2 B g / (z^2 - g^2)``, ``pull[l]`` to the closure moments between orthonormal
-    fields and ``low[l]`` to the stored bands between centroids.
+    fields and ``low[l]`` to the stored bands between centroids.  When 4 trailing ``window``
+    matrices are supplied, synthesizes ``[ritz_vectors(ops, window, g) for g in TRIAL_NODES]``
+    on demand after releasing ``weak, change, stored`` to cut parked and peak face count.
     """
-    h, h_inv, weak, change, b, trials = (*operands[:3], operands[3:5], operands[5], operands[6:])
+    h = operands[0]
+    h_inv = operands[1]
+    weak = operands[2]
+    change = list(operands[3:5])
+    b = operands[5]
+    tail_ops = list(operands[6:])
+    if isinstance(operands, list):
+        operands.clear()
     v = ops.mm(h_inv, b)
+    del h_inv, b
     scale_col = ops.col_scale if ops.col_scale is not None else (lambda a, vec: a * vec[:, None, :])
-    stored = [ops.mm(scale_col(v, 1.0 / (poles2 + (nu * edge) ** 2)), v, tb="C")
-              for nu in COMMON_NODES[1:]]
-    parts = common_pole_residues(ops, common_pole_samples(ops, weak, change, stored))
+    stored = []
+    for nu in COMMON_NODES[1:]:
+        v_sc = scale_col(v, 1.0 / (poles2 + (nu * edge) ** 2))
+        stored.append(ops.mm(v_sc, v, tb="C"))
+        del v_sc
+    samples = common_pole_samples(ops, weak, change, stored)
+    del weak, change, stored
+    parts = common_pole_residues(ops, samples)
+    del samples
 
     def between_centroids(d, scale):
-        res = ops.herm(ops.mm(ops.mm(h, d), h, tb="C"))
+        hd = ops.mm(h, d)
+        res = ops.herm(ops.mm(hd, h, tb="C"))
+        del hd
         return res if isinstance(scale, float) and scale == 1.0 else ops.lin((scale, res))
-    out = dict(residues=[between_centroids(d, 0.5 * g * edge) for d, g in zip(parts, COMMON_POLES)],
-               pull=[], low=[])
-    if trials:
-        pairs = list(zip(trials[0::2], trials[1::2]))
-        trial_nodes = TRIAL_NODES if len(pairs) == len(TRIAL_NODES) else COMMON_POLES
+
+    pull, low = [], []
+    if tail_ops:
+        if len(tail_ops) == 4:
+            pairs = [ritz_vectors(ops, tail_ops, g) for g in TRIAL_NODES]
+            tail_ops.clear()
+            trial_nodes = TRIAL_NODES
+        elif len(tail_ops) in (6, 8):
+            pairs = list(zip(tail_ops[0::2], tail_ops[1::2]))
+            tail_ops.clear()
+            trial_nodes = TRIAL_NODES if len(pairs) == len(TRIAL_NODES) else COMMON_POLES
+        else:
+            raise ValueError(
+                f"pole_stage: expected 0, 4 (window), 6, or 8 (trials) trailing operands, "
+                f"got {len(tail_ops)}")
+        v_scaled = ops.lin((1.0 / edge, v))
+        del v
         s = stationary_moments(
-            ops, pairs, trial_nodes, vectors=ops.lin((1.0 / edge, v)),
+            ops, pairs, trial_nodes, vectors=v_scaled,
             energies=jnp.sqrt(jnp.maximum(poles2, 0.0)) / edge,
             residues=parts, residue_nodes=COMMON_POLES)
-        out["pull"] = [x if power == 0 else ops.lin((edge**-power, x))
-                       for power, x in enumerate(s)]
-        out["low"] = [between_centroids(x, 1.0) for x in out["pull"]]
-    return out
+        del pairs, v_scaled
+    else:
+        del v
+        s = []
+
+    residues = []
+    for idx, g in enumerate(COMMON_POLES):
+        d = parts[idx]
+        parts[idx] = None
+        residues.append(between_centroids(d, 0.5 * g * edge))
+        del d
+    del parts
+    if s:
+        for power in range(len(s)):
+            x = s[power]
+            s[power] = None
+            pull.append(x if power == 0 else ops.lin((edge**-power, x)))
+        del s
+        low = [between_centroids(x, 1.0) for x in pull]
+    return dict(residues=residues, pull=pull, low=low)
 
 
 # ---------------------------------------------------------------------------

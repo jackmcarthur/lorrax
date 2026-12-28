@@ -14,6 +14,8 @@ import jax.numpy as jnp
 from jax import lax, shard_map
 from jax.sharding import Mesh, PartitionSpec as P
 
+from lxkit import memory
+
 from distrib_la._cusolvermp import (
     CusolverMpBatchedLowerL,
     _POTRF_TARGET,
@@ -28,7 +30,10 @@ from distrib_la._native2d import (
     batched_distributed_potrs as native2d_potrs,
     cholesky as native2d_cholesky,
 )
-from distrib_la.loader import has_target
+from distrib_la.block_inverse import block_cholesky_factor, block_potrs
+from distrib_la import loader as _loader
+has_target = _loader.has_target
+from distrib_la.plan import ANALYTIC_TILE_BYTES
 from distrib_la.resolve import mesh_key, mesh_platform
 
 _REAL_COMPLEX_BRIDGE: dict = {}
@@ -228,9 +233,16 @@ def cholesky_workspace_bytes(mesh: Mesh, n_pad: int, backend: str = "auto", *, i
             # to cover cuSOLVERMp internal descriptors/scratch buffers on A100-80GB.
             return float(max(512 << 20, int(10 * (local + mb) * mb * elem_b)))
     if getattr(leg, "accelerator", False):
-        # native2d Cholesky (ROCm Frontier / non-cuSOLVERMp accelerator): dense_to_tiles +
-        # L_tiles + tiles_to_dense holds ~2 extra face tiles alongside the dense operand during potrf.
         tile = float(elem_b) * (int(n_pad) // max(1, px)) * (int(n_pad) // max(1, py))
+        if px == py:
+            # Square non-cuSOLVERMp accelerators (e.g. ROCm Frontier) run
+            # block_cholesky_factor + block_potrs: 1 face tile for Hermitianization/split
+            # working set + SUMMA panel workspace bounded by panel_budget_bytes.
+            panel_cap = float(memory.panel_budget_bytes(
+                0.10, floor=64 << 20, ceil=ANALYTIC_TILE_BYTES,
+            ))
+            return float(tile) + min(float(tile), panel_cap)
+        # Rectangular native2d fallback: dense_to_tiles + L_tiles holds ~2 extra face tiles.
         return float(2.0 * tile)
     return 0.0
 
@@ -261,6 +273,8 @@ def cholesky_factor(
         )
     if transposed:
         raise ValueError("cholesky_factor(transposed=True) is only supported on backend='cusolvermp'")
+    if int(mesh.shape["x"]) == int(mesh.shape["y"]):
+        return block_cholesky_factor(A, mesh=mesh), "native2d"
     return native2d_cholesky(A, mesh=mesh), "native2d"
 
 
@@ -302,6 +316,10 @@ def cholesky_solve(
     (``donate=False``); pass ``donate=True`` to donate ``B`` in place on ``cusolvermp``.
     """
     l_raw = L.raw if isinstance(L, CusolverMpBatchedLowerL) else L
+    use_block = (
+        not isinstance(L, CusolverMpBatchedLowerL)
+        and int(mesh.shape["x"]) == int(mesh.shape["y"])
+    )
     if (jnp.issubdtype(l_raw.dtype, jnp.floating)
             and jnp.issubdtype(B.dtype, jnp.complexfloating)):
         split_fn, join_fn = _real_complex_rhs_bridge(mesh)
@@ -310,7 +328,8 @@ def cholesky_solve(
             x_real = (
                 batched_distributed_potrs(L, b_real, mesh=mesh, donate=True)
                 if isinstance(L, CusolverMpBatchedLowerL)
-                else native2d_potrs(L, b_real, mesh=mesh)
+                else (block_potrs(L, b_real, mesh=mesh) if use_block
+                      else native2d_potrs(L, b_real, mesh=mesh))
             )
         finally:
             if (not isinstance(b_real, jax.core.Tracer)
@@ -326,6 +345,8 @@ def cholesky_solve(
                 x_real.delete()
     if isinstance(L, CusolverMpBatchedLowerL):
         return batched_distributed_potrs(L, B, mesh=mesh, donate=bool(donate))
+    if use_block:
+        return block_potrs(L, B, mesh=mesh)
     return native2d_potrs(L, B, mesh=mesh)
 
 

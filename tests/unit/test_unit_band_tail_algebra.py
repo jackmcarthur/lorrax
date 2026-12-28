@@ -547,3 +547,116 @@ def test_face_ops_cho_solve_fwd_collapse_and_sound_program_hlo(cpu_mesh_2x2, mon
     assert w_f64 >= w_c128 and w_f64 >= 4 and w_c128 == 1, (w_f64, w_c128)
 
 
+@pytest.mark.parametrize("real", [False, True])
+def test_faces_per_q_18_window_api_and_safe_face_donation(cpu_mesh_2x2, monkeypatch, real):
+    """FACES_PER_Q == 18; trial_stage + static_stage(return_trials=False) + pole_stage(window)
+    match legacy 8-matrix trials across local_ops, blocked 2D face_ops, and run_stage(whole=True);
+    face_ops.lin(donate_first=True) and first_sound handle aliased leaves safely."""
+    import distrib_la  # noqa: F401
+    _ = distrib_la.block_inverse
+    monkeypatch.setattr(sys.modules["distrib_la.block_inverse"], "_GATHER_EXTENT", 8)
+
+    assert algebra.FACES_PER_Q == 18
+
+    rng = np.random.default_rng(911 + int(real))
+    b, n, m = 2, 24, 12
+    _, static_ops, vectors, poles2 = _stage_inputs(rng, b, n, m, real=real)
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    rep = NamedSharding(cpu_mesh_2x2, P())
+    lops, fops = local_ops(), algebra.face_ops(cpu_mesh_2x2)
+    kw = dict(n_sets=2, g_s=G_S, edge=EDGE, first=0.8)
+
+    # 1. Local & blocked-2D face_ops parity: return_trials=False + 4-matrix window -> pole_stage.
+    for use_ops, sharded in ((lops, False), (fops, True)):
+        put = (lambda a: jax.device_put(jnp.asarray(a), face)) if sharded else (lambda a: jnp.asarray(a))
+        put_r = (lambda a: jax.device_put(jnp.asarray(a), rep)) if sharded else (lambda a: jnp.asarray(a))
+        st_leg = algebra.static_stage(use_ops, [put(a) for a in static_ops], **kw)
+        st_win = algebra.static_stage(
+            use_ops, [put(a) for a in static_ops], return_trials=False, **kw,
+        )
+        assert st_win["trials"] == []
+        assert len(st_win["window"]) == 4 and len(st_leg["window"]) == 4
+        for w_a, w_b in zip(st_leg["window"], st_win["window"]):
+            np.testing.assert_allclose(np.asarray(w_a), np.asarray(w_b), atol=1e-13)
+        for c_a, c_b in zip(st_leg["check"], st_win["check"]):
+            np.testing.assert_allclose(np.asarray(c_a), np.asarray(c_b), atol=1e-12)
+
+        # Standalone trial_stage matches static_stage window/trials/check.
+        tr_dir = algebra.trial_stage(
+            use_ops, [put(a) for a in static_ops[4:8]], [put(a) for a in static_ops[12:16]],
+            put(static_ops[16]), edge=EDGE, first=0.8, return_trials=False,
+        )
+        assert tr_dir["trials"] == [] and len(tr_dir["window"]) == 4
+        for w_a, w_b in zip(st_win["window"], tr_dir["window"]):
+            np.testing.assert_allclose(np.asarray(w_a), np.asarray(w_b), atol=1e-13)
+
+        h_mat = static_ops[-2]
+        base = [put(h_mat), put(np.linalg.inv(h_mat)), st_leg["weak"], *st_leg["change"], put(vectors)]
+        trials_flat = [t for pair in st_leg["trials"] for t in pair]
+        po_leg = algebra.pole_stage(use_ops, [*base, *trials_flat], put_r(poles2), edge=EDGE)
+        base_win = [put(h_mat), put(np.linalg.inv(h_mat)), st_win["weak"], *st_win["change"], put(vectors)]
+        po_win = algebra.pole_stage(use_ops, [*base_win, *st_win["window"]], put_r(poles2), edge=EDGE)
+        for x, y in zip(jax.tree.leaves(po_leg), jax.tree.leaves(po_win)):
+            np.testing.assert_allclose(
+                np.asarray(y), np.asarray(x), atol=1e-12 * max(1.0, float(np.abs(x).max())),
+            )
+
+    # 2. run_stage(..., whole=True) compatibility for return_trials=False + 4-matrix window.
+    st_w = algebra.run_stage(
+        algebra.static_stage, cpu_mesh_2x2,
+        [jax.device_put(jnp.asarray(a), face) for a in static_ops],
+        whole=True, return_trials=False, **kw,
+    )
+    assert st_w["trials"] == [] and len(st_w["window"]) == 4
+    h_mat = static_ops[-2]
+    po_w = algebra.run_stage(
+        algebra.pole_stage, cpu_mesh_2x2,
+        [jax.device_put(jnp.asarray(h_mat), face),
+         jax.device_put(jnp.asarray(np.linalg.inv(h_mat)), face),
+         st_w["weak"], *st_w["change"],
+         jax.device_put(jnp.asarray(vectors), face), *st_w["window"]],
+        jax.device_put(jnp.asarray(poles2), rep),
+        whole=True, edge=EDGE,
+    )
+    assert len(po_w["residues"]) == 3 and len(po_w["pull"]) == 4 and len(po_w["low"]) == 4
+
+    # 3. Invalid trailing count in pole_stage raises ValueError.
+    with pytest.raises(ValueError, match="trailing operands"):
+        algebra.pole_stage(
+            lops,
+            [jnp.asarray(h_mat), jnp.asarray(np.linalg.inv(h_mat)),
+             st_leg["weak"], *st_leg["change"], jnp.asarray(vectors), *st_win["window"], st_win["window"][0]],
+            jnp.asarray(poles2), edge=EDGE,
+        )
+
+    # 4. Safe concrete donation on face_ops.lin(donate_first=True) & face_ops.first_sound with aliased leaves.
+    if not real:
+        a_np = rng.standard_normal((2, 8, 8)) + 1j * rng.standard_normal((2, 8, 8))
+        b_np = rng.standard_normal((2, 8, 8)) + 1j * rng.standard_normal((2, 8, 8))
+        ad = jax.device_put(jnp.asarray(a_np), face)
+        bd = jax.device_put(jnp.asarray(b_np), face)
+        got_don = np.asarray(fops.lin((1.0, ad), (2.5, bd), donate_first=True))
+        np.testing.assert_allclose(got_don, a_np + 2.5 * b_np, atol=1e-13)
+        # Aliased first & second operand must safely skip donation without error
+        ad2 = jax.device_put(jnp.asarray(a_np), face)
+        got_alias = np.asarray(fops.lin((1.0, ad2), (2.5, ad2), donate_first=True))
+        np.testing.assert_allclose(got_alias, 3.5 * a_np, atol=1e-13)
+        # first_sound with duplicate leaves in kept pytree (row 0 succeeds step 0, row 1 succeeds step 1)
+        x0 = a_np.copy()
+        x0[1] = np.nan
+        x0_d = jax.device_put(jnp.asarray(x0), face)
+        x1_d = jax.device_put(jnp.asarray(b_np), face)
+
+        def _f(step):
+            if step == 0:
+                return (x0_d, x0_d)  # intentional duplicate leaf in kept!
+            return (x1_d, x1_d)
+
+        picked = fops.first_sound(_f, (0, 1))
+        np.testing.assert_allclose(np.asarray(picked[0])[0], a_np[0], atol=1e-13)
+        np.testing.assert_allclose(np.asarray(picked[0])[1], b_np[1], atol=1e-13)
+        np.testing.assert_allclose(np.asarray(picked[1])[0], a_np[0], atol=1e-13)
+        np.testing.assert_allclose(np.asarray(picked[1])[1], b_np[1], atol=1e-13)
+
+
+

@@ -27,8 +27,15 @@ from jax import shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 from lxkit import to_transpose_partner
 
-__all__ = ["face_sharding", "on_face", "hermitian_part", "adjoint_face",
-           "hermitian_block", "join_columns", "diagonal_like"]
+__all__ = ["face_sharding", "face_diagonal_mask", "on_face", "hermitian_part",
+           "adjoint_face", "hermitian_block", "join_columns", "diagonal_like"]
+
+
+def face_diagonal_mask(rows: int, cols: int):
+    """Local boolean ``(rows, cols)`` diagonal mask inside an ``('x', 'y')`` ``shard_map``."""
+    r_idx = jax.lax.axis_index("x") * int(rows) + jnp.arange(int(rows), dtype=jnp.int32)
+    c_idx = jax.lax.axis_index("y") * int(cols) + jnp.arange(int(cols), dtype=jnp.int32)
+    return r_idx[:, None] == c_idx[None, :]
 
 
 def face_sharding(array):

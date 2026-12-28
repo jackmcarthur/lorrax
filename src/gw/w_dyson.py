@@ -2,8 +2,7 @@
 from ffi import _services
 _services.ensure_on_path()
 import lxkit
-from distrib_la import mesh_key as _mesh_key
-import math
+from distrib_la import mesh_key as _mesh_key, solve_local_hpd_or_lu
 import sys
 from functools import lru_cache, partial
 
@@ -31,66 +30,7 @@ _w_solve_cache: dict = {}
 # ============================================================================
 # Shared symmetric-H Dyson primitives & unified W solve (local / distributed)
 # ============================================================================
-
-def solve_local_hpd_or_lu(a, b):
-    """Solve ``a @ x = b`` locally via HPD Cholesky when Hermitian-PD, else exact LU.
-
-    Checks Hermiticity in ``O(n^2)`` first (fused reduction, zero extra matrix
-    buffer) so non-Hermitian real-axis / complex-frequency Dyson operators
-    (``Re(z) != 0``) skip Cholesky completely and incur zero wasted ``O(n^3)``
-    work or extra HBM.  Static (``z = 0``) and pure imaginary-axis (``z = i w``)
-    symmetric-root Dyson operators ``I - pref * H chi0 H >= I`` are strictly HPD
-    and run ``cholesky`` + 2x ``tri_solve_local`` (~2x fewer flops, zero
-    pivoting), with automatic ``lax.cond`` fallback to ``solve_local`` (LU) on
-    indefinite or near-singular Hermitian inputs.
-    """
-    from distrib_la import solve_local, tri_solve_local
-
-    if a.dtype != b.dtype:
-        dt = jnp.result_type(a, b)
-        a = a.astype(dt)
-        b = b.astype(dt)
-    n = int(a.shape[-1])
-    real_dtype = a.real.dtype
-    eps = float(jnp.finfo(real_dtype).eps)
-    a_scale = jnp.max(jnp.abs(a), axis=(-2, -1))
-    herm_err = jnp.max(jnp.abs(a - jnp.conj(jnp.swapaxes(a, -1, -2))), axis=(-2, -1))
-    tol_rel = 16.0 * math.sqrt(float(max(1, n))) * eps
-    tol = tol_rel * a_scale
-    is_herm = jnp.all(jnp.isfinite(a_scale) & (a_scale > 0.0) & (herm_err <= tol))
-    is_complex = bool(jnp.iscomplexobj(a))
-    # Tie Cholesky diagonal floor to precision/hermiticity tolerance so lightly damped
-    # or f32/c64 near-singular operators always fall back to exact LU (physical static/imag
-    # Dyson I - X >= I has diag_l >= 1.0, unaffected by this guard).
-    min_diag_rel = max(1e-5, 1e2 * math.sqrt(tol_rel))
-
-    def _try_hpd(_):
-        a_h = 0.5 * (a + jnp.conj(jnp.swapaxes(a, -1, -2)))
-        chol = jnp.linalg.cholesky(a_h)
-        diag_l = jnp.real(jnp.diagonal(chol, axis1=-2, axis2=-1))
-        min_diag = (
-            jnp.asarray(min_diag_rel, dtype=real_dtype)
-            * jnp.sqrt(a_scale)[..., None]
-        )
-        chol_ok = jnp.all(jnp.isfinite(chol)) & jnp.all(diag_l > min_diag)
-
-        def _tri(_):
-            y = tri_solve_local(chol, b, transpose=False, conjugate=False)
-            return tri_solve_local(chol, y, transpose=True, conjugate=is_complex)
-
-        return jax.lax.cond(
-            chol_ok,
-            _tri,
-            lambda _: solve_local(a, b),
-            operand=None,
-        )
-
-    return jax.lax.cond(
-        is_herm,
-        _try_hpd,
-        lambda _: solve_local(a, b),
-        operand=None,
-    )
+# ``solve_local_hpd_or_lu`` is owned by ``distrib_la`` and re-exported above for compat.
 
 
 def dyson_sym_wc(h, chi_raw, *, n: int, pref, mm, solve, eye=None):
@@ -331,15 +271,19 @@ _SYM_DYSON_PANEL_K_TARGET = 512
 _SYM_DYSON_PANEL_CAP_MAX = 256 << 20
 
 
-def _sym_dyson_panel_cap_bytes(mesh_xy: Mesh, n_ext: int, batch_width: int = 1) -> int:
-    """SUMMA panel budget targeting ``K_TARGET = 512`` columns/step (capped at 256 MiB)."""
+def _sym_dyson_panel_cap_bytes(
+    mesh_xy: Mesh, n_ext: int, batch_width: int = 1, *, room=None,
+) -> int:
+    """SUMMA panel budget via :func:`distrib_la.summa_panel_bytes` (capped at 256 MiB)."""
+    from distrib_la import summa_panel_bytes
+
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    m_loc = max(1, int(n_ext) // px)
-    n_loc = max(1, int(n_ext) // py)
-    tile_bytes = 16 * max(m_loc * n_loc, m_loc + n_loc)
-    k_target_bytes = 16 * _SYM_DYSON_PANEL_K_TARGET * (m_loc + n_loc)
     bw = max(1, int(batch_width))
-    return max(1, min(bw * max(tile_bytes, k_target_bytes), _SYM_DYSON_PANEL_CAP_MAX))
+    n = int(n_ext)
+    shape = (bw, n, n)
+    return summa_panel_bytes(
+        16, bw, shape, shape, n, n, px, py, room=room, ceil=_SYM_DYSON_PANEL_CAP_MAX,
+    )
 
 
 @lru_cache(maxsize=32)
@@ -347,7 +291,7 @@ def _sym_dyson_prep_1q_program(
     mesh_xy: Mesh, n_ext: int, donate_chi: bool = True, batch_width: int = 1,
 ):
     """Build ``(I - X, X)`` with ``X = pref * (H @ chi @ H)`` on ``P(None, 'x', 'y')``."""
-    from distrib_la import cuda_lhs_jit, panel_matmul
+    from distrib_la import cuda_lhs_jit, face_diagonal_mask, panel_matmul
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     panel_cap = _sym_dyson_panel_cap_bytes(mesh_xy, n_ext, batch_width)
@@ -356,12 +300,7 @@ def _sym_dyson_prep_1q_program(
     @partial(jax.shard_map, mesh=mesh_xy, in_specs=P(None, "x", "y"),
              out_specs=P(None, "x", "y"), check_vma=False)
     def _eye_minus(prod):
-        i0 = jax.lax.axis_index("x") * (n_ext // px)
-        j0 = jax.lax.axis_index("y") * (n_ext // py)
-        eye_tile = jnp.equal(
-            i0 + jnp.arange(n_ext // px)[:, None],
-            j0 + jnp.arange(n_ext // py)[None, :],
-        ).astype(prod.dtype)
+        eye_tile = face_diagonal_mask(n_ext // px, n_ext // py).astype(prod.dtype)
         return eye_tile[None, :, :] - prod
 
     @cuda_lhs_jit(
@@ -677,7 +616,7 @@ def dyson_sym_sweep_1q(
     )
     from distrib_la import (
         Plan as _DlaPlan, ROUTE_BATCH_RESHARD, batch_layout as _to_batch_layout,
-        lu_workspace_bytes, mesh_platform, plan as linalg_plan,
+        mesh_platform, plan as linalg_plan,
     )
     from .screening import psi_face_bytes_per_rank
     from .v_source import VSource

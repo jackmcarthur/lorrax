@@ -654,6 +654,28 @@ def _check_b2_distrib_la_panel_budget() -> None:
                 )
                 assert 0 < got <= rcap, (corner.name, p, gb, got, rcap)
 
+    # Regression for room=0 / negative / RoomExhausted OOM bug (must clamp to floor=64 MiB, NOT 2 GiB).
+    from distrib_la import RoomExhausted, summa_panel_bytes
+    assert summa_panel_bytes is _panel_budget_bytes
+    for exhausted in (0, 0.0, -1, -1024.0, RoomExhausted("test", 1, 0)):
+        pb = memory.panel_budget_bytes(
+            0.10, floor=_PANEL_ROOM_CAP_MIN, ceil=_PANEL_ROOM_CAP_MAX, room_bytes=exhausted,
+        )
+        assert pb == _PANEL_ROOM_CAP_MIN, (exhausted, pb)
+        got_ex = summa_panel_bytes(
+            16, 1, (1, n_big, n_big), (1, n_big, n_big), n_big, n_big, px, py, room=exhausted,
+        )
+        assert got_ex == _PANEL_ROOM_CAP_MIN, (
+            f"summa_panel_bytes expanded to {got_ex / MIB:.1f} MiB on room={exhausted!r}; "
+            f"expected floor {_PANEL_ROOM_CAP_MIN / MIB:.1f} MiB"
+        )
+    # Invalid / non-finite room_bytes falls back safely to ceil without crashing.
+    for invalid in (True, False, float("nan"), float("inf"), float("-inf")):
+        pb_inv = memory.panel_budget_bytes(
+            0.10, floor=_PANEL_ROOM_CAP_MIN, ceil=_PANEL_ROOM_CAP_MAX, room_bytes=invalid,
+        )
+        assert pb_inv == _PANEL_ROOM_CAP_MAX, (invalid, pb_inv)
+
 
 def _check_b3_qsgw_head_wing_k_block() -> None:
     from gw import qsgw_head

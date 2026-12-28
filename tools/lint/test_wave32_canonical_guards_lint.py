@@ -413,6 +413,7 @@ def scan_blocking_calls_in_traced(
 _ROOM_SANITIZERS = frozenset({
     "bucket",
     "room_cap_bytes",
+    "panel_budget_bytes",
     "static_cap_bytes",
     "scaled_tile_bytes",
     "plan_room",

@@ -25,7 +25,7 @@ from jax import shard_map
 from distrib_la.plan import (BATCHED_ROUTE_CHOICES, BATCHED_ROUTE_DEFAULT,
                              ROUTE_BATCH_RESHARD, ensure_sharding)
 
-__all__ = ["MATMUL_BACKEND_CHOICES", "matmul", "resolve_matmul_backend"]
+__all__ = ["MATMUL_BACKEND_CHOICES", "matmul", "resolve_matmul_backend", "summa_panel_bytes"]
 
 MATMUL_BACKEND_CHOICES = (
     "auto", "off", "distributed", "cusolvermp", "cublasmp",
@@ -128,16 +128,18 @@ _PANEL_ROOM_CAP_MAX = 2 << 30               # 2 GiB hard panel ceiling
 _PANEL_ROOM_CAP_MIN = 64 << 20              # 64 MiB minimum room-scaled cap
 
 
-def _panel_budget_bytes(
+def summa_panel_bytes(
     item: int, nb: int, a_shape: tuple[int, ...], b_shape: tuple[int, ...],
-    m: int, n: int, px: int, py: int, *, room: int | None = None,
+    m: int, n: int, px: int, py: int, *, room: int | float | None = None,
+    floor: int = _PANEL_ROOM_CAP_MIN, ceil: int = _PANEL_ROOM_CAP_MAX,
 ) -> int:
-    """Per-rank panel budget for :func:`_panel` and :func:`route_bytes`.
+    """Geometry-aware per-rank SUMMA panel budget for :func:`distrib_la.panel_matmul`.
 
     Equals one output face tile for square/large outputs, and scales skinny
-    outputs by a geometry-aware ``K_TARGET = 512`` panel budget bounded by
-    ``a_tile + b_tile`` and a power-of-2 bucketed ``room_cap`` in
-    ``{64 MiB .. 2 GiB}`` (snapped down from ``0.10 * room``).
+    outputs by a ``K_TARGET = 512`` panel budget bounded by ``a_tile + b_tile``
+    and the power-of-2 bucketed cap from :func:`lxkit.memory.panel_budget_bytes`
+    in ``[floor, ceil]``.  Exhausted ``room <= 0`` or ``RoomExhausted`` clamps
+    to ``floor`` rather than falling back to ``ceil``.
     """
     from lxkit import memory
 
@@ -146,24 +148,26 @@ def _panel_budget_bytes(
     b_tile = item * nb * (-(-int(b_shape[-2]) // px)) * (-(-int(b_shape[-1]) // py))
     per_col = item * nb * ((-(-m // px)) + (-(-n // py)))
     k_floor = 2 * _PANEL_K_TARGET * per_col
-    room_cap = (
-        memory.room_cap_bytes(
-            0.10, floor=_PANEL_ROOM_CAP_MIN, ceil=_PANEL_ROOM_CAP_MAX, room_bytes=room,
-        )
-        if room is not None and int(room) > 0
-        else _PANEL_ROOM_CAP_MAX
+    hi = max(1, int(ceil))
+    lo = max(1, min(int(floor), hi))
+    room_cap = memory.panel_budget_bytes(0.10, floor=lo, ceil=hi, room_bytes=room)
+    return max(
+        1,
+        min(
+            room_cap,
+            max(out_tile, min(a_tile + b_tile, max(_PANEL_FLOOR_CAP_BYTES, k_floor))),
+        ),
     )
-    return min(
-        room_cap,
-        max(out_tile, min(a_tile + b_tile, max(_PANEL_FLOOR_CAP_BYTES, k_floor))),
-    )
+
+
+_panel_budget_bytes = summa_panel_bytes
 
 
 def _panel(mesh, A, B, C, *, alpha, beta, transa, transb, out_shape=None, room=None):
     """The face GEMM: :func:`distrib_la.panel_matmul`, ``alpha·op(A)·op(B) + beta·C``.
     Transposed operands ride the square-mesh panel route (one ``ppermute`` per
     operand); the panel budget is one output tile per rank (floored for skinny
-    outputs by :func:`_panel_budget_bytes`).  With ``beta != 0``
+    outputs by :func:`summa_panel_bytes`).  With ``beta != 0``
     the panels accumulate into ``C`` (applying ``beta`` on panel 0 and ``alpha``
     in each local product; ``C`` is donated), so no output-sized product is
     held beside ``C``.  ``C`` may be ``None`` when ``beta == 0``; ``out_shape``
@@ -171,7 +175,7 @@ def _panel(mesh, A, B, C, *, alpha, beta, transa, transb, out_shape=None, room=N
     from distrib_la._panel_matmul import panel_matmul
     px, py = _mesh_shape(mesh)
     nq, m, n = (int(v) for v in (C.shape if C is not None else out_shape))
-    panel_cap = _panel_budget_bytes(
+    panel_cap = summa_panel_bytes(
         int(A.dtype.itemsize), nq, tuple(int(v) for v in A.shape),
         tuple(int(v) for v in B.shape), m, n, px, py, room=room)
     return panel_matmul(
@@ -301,7 +305,7 @@ def route_bytes(mesh, a_shape, b_shape, dtype, transa="N", transb="N",
         return float(whole + c_whole + trans + stage + face_out)
     m_loc, n_loc = -(-m // px), -(-n // py)
     per_col = item * nb * (m_loc + n_loc)
-    panel_cap = _panel_budget_bytes(item, nb, a_s, b_s, m, n, px, py, room=room)
+    panel_cap = summa_panel_bytes(item, nb, a_s, b_s, m, n, px, py, room=room)
     limit = max(1, panel_cap // max(1, per_col))
     width = _interleaved_width(max(px, k), px, limit)
     two_panels = 2 * px * width * per_col

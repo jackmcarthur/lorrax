@@ -29,6 +29,7 @@ or ``|1 - A| < 1``).
 from __future__ import annotations
 
 from functools import lru_cache, partial
+import math
 
 import jax
 import jax.numpy as jnp
@@ -38,20 +39,28 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from lxkit import memory, to_transpose_partner
 
 from distrib_la._collectives import warm_mesh_cliques
-from distrib_la._panel_matmul import panel_matmul
+from distrib_la._panel_matmul import cuda_lhs_jit, panel_matmul
 from distrib_la.blocks import hermitian_part
 from distrib_la.local_lu import solve_local, tri_solve_local
-from distrib_la.plan import ANALYTIC_TILE_BYTES, analytic_op_bytes
+from distrib_la.matmul import summa_panel_bytes
+from distrib_la.plan import ANALYTIC_TILE_BYTES, CHOLESKY_LOCAL_TILES, analytic_op_bytes
 
 __all__ = [
     "block_cholesky",
+    "block_cholesky_local",
     "block_cholesky_factor",
+    "block_cholesky_factor_local",
     "block_cho_solve",
+    "block_cho_solve_local",
     "block_cho_solve_fwd",
+    "block_cho_solve_fwd_local",
     "block_hpd_check",
+    "block_hpd_check_local",
     "block_inverse",
     "block_inverse_local",
+    "block_potrs",
     "block_tri_solve",
+    "block_tri_solve_local",
 ]
 
 _FACE = P(None, "x", "y")
@@ -141,10 +150,17 @@ def _local_chol_pair(g):
     return _poison_rows((low, inv_l), ok)
 
 
-def _local_tri_solve(low, rhs, *, trans: str):
+def _local_tri_solve(low, rhs, *, trans: str = "N"):
     ok = jnp.all(jnp.isfinite(low), axis=(-2, -1))
     is_c = (trans == "C")
     return _poison_rows(tri_solve_local(low, rhs, transpose=is_c, conjugate=is_c), ok)
+
+
+def _local_potrs(low, rhs):
+    ok = jnp.all(jnp.isfinite(low), axis=(-2, -1))
+    y = tri_solve_local(low, rhs, transpose=False, conjugate=False)
+    x = tri_solve_local(low, y, transpose=True, conjugate=True)
+    return _poison_rows(x, ok)
 
 
 def _local_cho_solve(a, rhs):
@@ -175,6 +191,24 @@ def _local_cho_solve_fwd_2(a, rhs0, rhs1, *, return_factor: bool):
 def _local_hpd_check(a):
     low = jnp.linalg.cholesky(0.5 * (a + _dagger(a)))
     return jnp.all(jnp.isfinite(low), axis=(-2, -1))
+
+
+def block_cho_solve_fwd_local(a, b, *, return_factor: bool = False):
+    """Local fused Cholesky + 1- or 2-RHS forward TRSM ``L Y = B`` with symmetric NaN poisoning."""
+    if isinstance(b, tuple):
+        if len(b) != 2:
+            raise ValueError(
+                f"GATE block_inverse_rhs: got tuple of length {len(b)}; want single RHS array "
+                "or 2-tuple (b0, b1).")
+        return _local_cho_solve_fwd_2(a, b[0], b[1], return_factor=bool(return_factor))
+    return _local_cho_solve_fwd_1(a, b, return_factor=bool(return_factor))
+
+
+block_cholesky_local = _local_chol_pair
+block_cholesky_factor_local = _local_chol_factor
+block_tri_solve_local = _local_tri_solve
+block_cho_solve_local = _local_cho_solve
+block_hpd_check_local = _local_hpd_check
 
 
 def block_inverse_local(a, *, hermitian: bool = True):
@@ -322,6 +356,9 @@ def _join_lower_program(mesh):
 @lru_cache(maxsize=8)
 def _poison_nonfinite_rows_program(mesh, n_out: int):
     """Symmetrically NaN-poison any batch row with a non-finite entry in any output tile."""
+    face = NamedSharding(mesh, _FACE)
+    out_sh = face if n_out == 1 else (face,) * n_out
+
     def local(*arrs):
         ok_loc = jnp.all(
             jnp.stack([jnp.all(jnp.isfinite(a), axis=(1, 2)) for a in arrs]), axis=0)
@@ -329,7 +366,17 @@ def _poison_nonfinite_rows_program(mesh, n_out: int):
         out = tuple(
             jnp.where(ok_all[:, None, None], a, jnp.asarray(jnp.nan, a.dtype)) for a in arrs)
         return out[0] if n_out == 1 else out
-    return _on_tiles(mesh, local, n_out, n_out)
+
+    return cuda_lhs_jit(
+        mesh,
+        shard_map(
+            local, mesh=mesh, in_specs=(_FACE,) * n_out,
+            out_specs=_FACE if n_out == 1 else (_FACE,) * n_out,
+            check_vma=False,
+        ),
+        donate_argnums=tuple(range(n_out)),
+        out_shardings=out_sh,
+    )
 
 
 #: ``op -> (local_fn, n_in, n_out, is_replicated_bool_out)`` for single-device and gathered ops.
@@ -341,6 +388,7 @@ _LOCAL_FACE_OPS = {
     "tri_inv": (_local_tri_inv, 1, 1, False),
     "tri_N": (partial(_local_tri_solve, trans="N"), 2, 1, False),
     "tri_C": (partial(_local_tri_solve, trans="C"), 2, 1, False),
+    "potrs": (_local_potrs, 2, 1, False),
     "cho_solve": (_local_cho_solve, 2, 1, False),
     "cho_solve_fwd_1": (partial(_local_cho_solve_fwd_1, return_factor=False), 2, 1, False),
     "cho_solve_fwd_1_f": (partial(_local_cho_solve_fwd_1, return_factor=True), 2, 2, False),
@@ -468,6 +516,30 @@ def _gathered_x_tri_solve_program(mesh, trans: str, chunk_bytes: int):
 
 
 @lru_cache(maxsize=16)
+def _gathered_x_potrs_program(mesh, chunk_bytes: int):
+    """Leaf ``L L^H X = B``: gather ``L`` full ONCE, ``B`` x-only, fwd+bwd solve."""
+    p = int(mesh.shape["x"])
+    cap = max(1, int(chunk_bytes))
+
+    def body(l_in, rhs):
+        rows, k_loc = int(rhs.shape[1]), int(rhs.shape[2])
+        n = rows * p
+        item = int(rhs.dtype.itemsize)
+        mat_bytes = max(1, (n * n + n * k_loc) * item)
+        b_chunk = max(1, cap // mat_bytes)
+
+        def eval_chunk(l_sub, b_sub):
+            l_full = _gather_face_full(l_sub)
+            ok = jnp.all(jnp.isfinite(l_full), axis=(-2, -1))
+            return _solve_x_rhs(l_full, ok, b_sub, is_c=False, solve_bwd=True, cap=cap, p=p)
+
+        return _run_batched_chunks(
+            (l_in, rhs), b_chunk, eval_chunk, lambda: jnp.zeros_like(rhs))
+
+    return _on_tiles(mesh, body, 2, 1)
+
+
+@lru_cache(maxsize=16)
 def _gathered_x_cho_solve_program(mesh, chunk_bytes: int):
     """Leaf ``A X = B``: gather ``A`` full, factor once, gather ``B`` x-only, fwd+bwd solve."""
     p = int(mesh.shape["x"])
@@ -575,6 +647,42 @@ def _is_leaf(n: int, dtype, p: int, panel_bytes: int) -> bool:
     return analytic_op_bytes("cholesky", n, dtype) <= int(panel_bytes)
 
 
+def _max_leaf_n(dtype, p: int, panel_bytes: int | None = None) -> int:
+    """Largest ``n`` treated as a single gathered leaf by :func:`_is_leaf`."""
+    if _GATHER_EXTENT is not None:
+        return max(2 * int(p) - 1, int(_GATHER_EXTENT))
+    pb = _panel_budget() if panel_bytes is None else int(panel_bytes)
+    item = max(1, int(jnp.dtype(dtype).itemsize))
+    return max(2 * int(p) - 1, math.isqrt(max(1, pb) // max(1, int(CHOLESKY_LOCAL_TILES) * item)))
+
+
+def _take(box):
+    """Pop a 1-element ownership box ``[x]`` (releasing caller's ref) or pass ``x`` through."""
+    return box.pop() if isinstance(box, list) else box
+
+
+def _safe_delete(arr) -> None:
+    """Delete concrete live ``jax.Array``; no-op for tracers or already-deleted buffers."""
+    if not isinstance(arr, jax.core.Tracer) and isinstance(arr, jax.Array) and not arr.is_deleted():
+        arr.delete()
+
+
+def _rec_mm(a, b, *, mesh, panel_bytes: int, transa: str = "N", transb: str = "N",
+            c=None, alpha: float = 1.0, beta: float = 1.0):
+    """Geometry-aware :func:`panel_matmul` sized by :func:`summa_panel_bytes` (capped at ``panel_bytes``)."""
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    m = int(a.shape[2] if transa != "N" else a.shape[1])
+    n = int(b.shape[1] if transb != "N" else b.shape[2])
+    pbytes = summa_panel_bytes(
+        int(a.dtype.itemsize), int(a.shape[0]), a.shape, b.shape, m, n, px, py,
+        ceil=panel_bytes,
+    )
+    return panel_matmul(
+        a, b, mesh=mesh, panel_bytes=pbytes,
+        transa=transa, transb=transb, c=c, alpha=alpha, beta=beta,
+    )
+
+
 def _check(a, mesh) -> tuple:
     """``(side of the mesh, whether the matrix is a leaf, static panel budget, force_split)``."""
     p, py = int(mesh.shape["x"]), int(mesh.shape["y"])
@@ -611,27 +719,39 @@ def _check_rhs(a, b, mesh) -> tuple:
 
 def _rec_tri_solve(l, b, trans: str, mesh, p: int, panel_bytes: int, *, force_split: bool = False):
     """2x2 block-cyclic recursive triangular solve ``L X = B`` (``'N'``) or ``L^H X = B`` (``'C'``)."""
+    l = _take(l)
+    b_owned = isinstance(b, list)
+    b = _take(b)
     n = int(l.shape[-1])
     if not force_split and _is_leaf(n, l.dtype, p, panel_bytes):
-        return _gathered_x_tri_solve_program(mesh, trans, _leaf_chunk_bytes(panel_bytes))(l, b)
+        out = _gathered_x_tri_solve_program(mesh, trans, _leaf_chunk_bytes(panel_bytes))(l, b)
+        if b_owned and out is not b:
+            _safe_delete(b)
+        return out
     h = (n // p) // 2
-    mm = partial(panel_matmul, mesh=mesh, panel_bytes=panel_bytes)
+    mm = partial(_rec_mm, mesh=mesh, panel_bytes=panel_bytes)
     l11, l21, l22 = _split_lower_program(mesh, h)(l)
+    del l
     b1, b2 = _vsplit_program(mesh, h)(b)
+    if b_owned:
+        _safe_delete(b)
+    del b
     if trans == "N":
-        x1 = _rec_tri_solve(l11, b1, "N", mesh, p, panel_bytes)
+        l11_b, b1_b = [l11], [b1]
         del l11, b1
-        b2_rem = mm(l21, x1, c=b2, alpha=-1.0, beta=1.0)
-        del l21, b2
-        x2 = _rec_tri_solve(l22, b2_rem, "N", mesh, p, panel_bytes)
-        del l22, b2_rem
+        x1 = _rec_tri_solve(l11_b, b1_b, "N", mesh, p, panel_bytes)
+        b2_rem_b = [mm(l21, x1, c=b2, alpha=-1.0, beta=1.0)]
+        l22_b = [l22]
+        del l21, b2, l22
+        x2 = _rec_tri_solve(l22_b, b2_rem_b, "N", mesh, p, panel_bytes)
         return _vstack_program(mesh)(x1, x2)
-    x2 = _rec_tri_solve(l22, b2, "C", mesh, p, panel_bytes)
+    l22_b, b2_b = [l22], [b2]
     del l22, b2
-    b1_rem = mm(l21, x2, transa="C", c=b1, alpha=-1.0, beta=1.0)
-    del l21, b1
-    x1 = _rec_tri_solve(l11, b1_rem, "C", mesh, p, panel_bytes)
-    del l11, b1_rem
+    x2 = _rec_tri_solve(l22_b, b2_b, "C", mesh, p, panel_bytes)
+    b1_rem_b = [mm(l21, x2, transa="C", c=b1, alpha=-1.0, beta=1.0)]
+    l11_b = [l11]
+    del l21, b1, l11
+    x1 = _rec_tri_solve(l11_b, b1_rem_b, "C", mesh, p, panel_bytes)
     return _vstack_program(mesh)(x1, x2)
 
 
@@ -641,18 +761,22 @@ def _rec_tri_solve_tree_c(l_tree, b, mesh, p: int, panel_bytes: int):
     Uses ``u12 = L21^H`` directly with ``transa='N'``, eliminating both ``_join_lower_from_u_program``
     and the ``ppermute`` transpose in every backward-solve GEMM.
     """
+    l_tree = _take(l_tree)
+    b = _take(b)
     if not isinstance(l_tree, tuple):
         return _gathered_x_tri_solve_program(mesh, "C", _leaf_chunk_bytes(panel_bytes))(l_tree, b)
     l11_tree, u12, l22_tree = l_tree
+    del l_tree
     h = int(u12.shape[1]) // p
     b1, b2 = _vsplit_program(mesh, h)(b)
     del b
-    x2 = _rec_tri_solve_tree_c(l22_tree, b2, mesh, p, panel_bytes)
+    l22_b, b2_b = [l22_tree], [b2]
     del l22_tree, b2
-    b1_rem = panel_matmul(u12, x2, mesh=mesh, panel_bytes=panel_bytes, c=b1, alpha=-1.0, beta=1.0)
-    del u12, b1
-    x1 = _rec_tri_solve_tree_c(l11_tree, b1_rem, mesh, p, panel_bytes)
-    del l11_tree, b1_rem
+    x2 = _rec_tri_solve_tree_c(l22_b, b2_b, mesh, p, panel_bytes)
+    b1_rem_b = [_rec_mm(u12, x2, mesh=mesh, panel_bytes=panel_bytes, c=b1, alpha=-1.0, beta=1.0)]
+    l11_b = [l11_tree]
+    del u12, b1, l11_tree
+    x1 = _rec_tri_solve_tree_c(l11_b, b1_rem_b, mesh, p, panel_bytes)
     return _vstack_program(mesh)(x1, x2)
 
 
@@ -665,6 +789,8 @@ def _rec_cho_solve_fwd(a, b_cat, mesh, p: int, panel_bytes: int, *,
     ``return_factor=True``, else ``Y``.  With ``return_tree=True``, ``L`` is returned as a
     recursive ``(l11_tree, u12, l22_tree)`` tree (zero assembly ``ppermute``).
     """
+    a = _take(a)
+    b_cat = _take(b_cat)
     n = int(a.shape[-1])
     if not force_split and _is_leaf(n, a.dtype, p, panel_bytes):
         chunk_bytes = _leaf_chunk_bytes(panel_bytes)
@@ -673,18 +799,18 @@ def _rec_cho_solve_fwd(a, b_cat, mesh, p: int, panel_bytes: int, *,
         return _gathered_x_cho_solve_fwd_program(mesh, 1, return_factor, chunk_bytes)(a, b_cat)
 
     h = (n // p) // 2
-    mm = partial(panel_matmul, mesh=mesh, panel_bytes=panel_bytes)
+    mm = partial(_rec_mm, mesh=mesh, panel_bytes=panel_bytes)
     if b_cat is None:
         a11, a12, a22 = _split_program(mesh, h, True)(a)
         del a
-        l11, u12 = _rec_cho_solve_fwd(
-            a11, a12, mesh, p, panel_bytes, return_factor=True, return_tree=return_tree)
+        a11_b, a12_b = [a11], [a12]
         del a11, a12
-        schur = mm(u12, u12, transa="C", c=a22, alpha=-1.0, beta=1.0)
+        l11, u12 = _rec_cho_solve_fwd(
+            a11_b, a12_b, mesh, p, panel_bytes, return_factor=True, return_tree=return_tree)
+        schur_b = [mm(u12, u12, transa="C", c=a22, alpha=-1.0, beta=1.0)]
         del a22
         l22 = _rec_cho_solve_fwd(
-            schur, None, mesh, p, panel_bytes, return_factor=True, return_tree=return_tree)
-        del schur
+            schur_b, None, mesh, p, panel_bytes, return_factor=True, return_tree=return_tree)
         if return_tree:
             return (l11, u12, l22)
         l_full = _join_lower_from_u_program(mesh)(l11, u12, l22)
@@ -694,13 +820,15 @@ def _rec_cho_solve_fwd(a, b_cat, mesh, p: int, panel_bytes: int, *,
     h2 = (n // p) - h
     a11, rhs1, c2 = _split_concat_program(mesh, h)(a, b_cat)
     del a, b_cat
-    res1 = _rec_cho_solve_fwd(
-        a11, rhs1, mesh, p, panel_bytes, return_factor=return_factor, return_tree=return_tree)
+    a11_b, rhs1_b = [a11], [rhs1]
     del a11, rhs1
+    res1 = _rec_cho_solve_fwd(
+        a11_b, rhs1_b, mesh, p, panel_bytes, return_factor=return_factor, return_tree=return_tree)
     if return_factor:
         l11, sol1 = res1
     else:
         sol1 = res1
+    del res1
     u12 = _col_slice_program(mesh, 0, h2)(sol1)
     rem2 = mm(u12, sol1, transa="C", c=c2, alpha=-1.0, beta=1.0)
     del c2
@@ -710,13 +838,15 @@ def _rec_cho_solve_fwd(a, b_cat, mesh, p: int, panel_bytes: int, *,
         del u12
     schur, b2_rem = _hsplit_program(mesh, h2)(rem2)
     del rem2
-    res2 = _rec_cho_solve_fwd(
-        schur, b2_rem, mesh, p, panel_bytes, return_factor=return_factor, return_tree=return_tree)
+    schur_b, b2_rem_b = [schur], [b2_rem]
     del schur, b2_rem
+    res2 = _rec_cho_solve_fwd(
+        schur_b, b2_rem_b, mesh, p, panel_bytes, return_factor=return_factor, return_tree=return_tree)
     if return_factor:
         l22, y2 = res2
     else:
         y2 = res2
+    del res2
     y = _vstack_program(mesh)(y1, y2)
     del y1, y2
     if return_factor:
@@ -730,17 +860,20 @@ def _rec_cho_solve_fwd(a, b_cat, mesh, p: int, panel_bytes: int, *,
 
 def _rec_cho_solve(a, b, mesh, p: int, panel_bytes: int, *, force_split: bool = False):
     """Fused 2x2 recursive Cholesky solve ``A X = B`` (``1.25`` GEMM, zero explicit inverses)."""
+    a = _take(a)
+    b = _take(b)
     n = int(a.shape[-1])
     if not force_split and _is_leaf(n, a.dtype, p, panel_bytes):
         return _gathered_x_cho_solve_program(mesh, _leaf_chunk_bytes(panel_bytes))(a, b)
     h = (n // p) // 2
     h2 = (n // p) - h
-    mm = partial(panel_matmul, mesh=mesh, panel_bytes=panel_bytes)
+    mm = partial(_rec_mm, mesh=mesh, panel_bytes=panel_bytes)
     a11, rhs1, c2 = _split_concat_program(mesh, h)(a, b)
     del a, b
-    l11_tree, sol1 = _rec_cho_solve_fwd(
-        a11, rhs1, mesh, p, panel_bytes, return_factor=True, return_tree=True)
+    a11_b, rhs1_b = [a11], [rhs1]
     del a11, rhs1
+    l11_tree, sol1 = _rec_cho_solve_fwd(
+        a11_b, rhs1_b, mesh, p, panel_bytes, return_factor=True, return_tree=True)
     u12 = _col_slice_program(mesh, 0, h2)(sol1)
     rem2 = mm(u12, sol1, transa="C", c=c2, alpha=-1.0, beta=1.0)
     del c2
@@ -748,80 +881,90 @@ def _rec_cho_solve(a, b, mesh, p: int, panel_bytes: int, *, force_split: bool = 
     del sol1
     schur, b2_rem = _hsplit_program(mesh, h2)(rem2)
     del rem2
-    x2 = _rec_cho_solve(schur, b2_rem, mesh, p, panel_bytes)
+    schur_b, b2_rem_b = [schur], [b2_rem]
     del schur, b2_rem
-    y1_rem = mm(u12, x2, c=y1, alpha=-1.0, beta=1.0)
-    del u12, y1
-    x1 = _rec_tri_solve_tree_c(l11_tree, y1_rem, mesh, p, panel_bytes)
-    del l11_tree, y1_rem
+    x2 = _rec_cho_solve(schur_b, b2_rem_b, mesh, p, panel_bytes)
+    y1_rem_b = [mm(u12, x2, c=y1, alpha=-1.0, beta=1.0)]
+    l11_b = [l11_tree]
+    del u12, y1, l11_tree
+    x1 = _rec_tri_solve_tree_c(l11_b, y1_rem_b, mesh, p, panel_bytes)
     return _vstack_program(mesh)(x1, x2)
 
 
 def _rec_tri_inv(l, mesh, p: int, panel_bytes: int, *, force_split: bool = False):
     """2x2 recursive lower-triangular inverse ``L^-1`` (``0.25`` GEMM, ``O(eps sqrt(cond))``)."""
+    l = _take(l)
     n = int(l.shape[-1])
     if not force_split and _is_leaf(n, l.dtype, p, panel_bytes):
         return _gathered_op_program(mesh, "tri_inv", _leaf_chunk_bytes(panel_bytes))(l)
     h = (n // p) // 2
-    mm = partial(panel_matmul, mesh=mesh, panel_bytes=panel_bytes)
+    mm = partial(_rec_mm, mesh=mesh, panel_bytes=panel_bytes)
     l11, l21, l22 = _split_lower_program(mesh, h)(l)
-    x11 = _rec_tri_inv(l11, mesh, p, panel_bytes)
+    del l
+    l11_b = [l11]
     del l11
+    x11 = _rec_tri_inv(l11_b, mesh, p, panel_bytes)
     x22 = _rec_tri_inv(l22, mesh, p, panel_bytes)
-    l21_x11 = mm(l21, x11, alpha=-1.0)
-    del l21
-    x21 = _rec_tri_solve(l22, l21_x11, "N", mesh, p, panel_bytes)
-    del l22, l21_x11
+    l21_x11_b = [mm(l21, x11, alpha=-1.0)]
+    l22_b = [l22]
+    del l21, l22
+    x21 = _rec_tri_solve(l22_b, l21_x11_b, "N", mesh, p, panel_bytes)
     return _join_lower_program(mesh)(x11, x21, x22)
 
 
 def _rec_hpd_check(a, mesh, p: int, panel_bytes: int, *, force_split: bool = False):
     """2x2 recursive HPD certificate (``0.25`` GEMM, exact per-batch NaN propagation)."""
+    a = _take(a)
     n = int(a.shape[-1])
     if not force_split and _is_leaf(n, a.dtype, p, panel_bytes):
         return _gathered_op_program(mesh, "hpd_check", _leaf_chunk_bytes(panel_bytes))(a)
     h = (n // p) // 2
-    mm = partial(panel_matmul, mesh=mesh, panel_bytes=panel_bytes)
+    mm = partial(_rec_mm, mesh=mesh, panel_bytes=panel_bytes)
     a11, a12, a22 = _split_program(mesh, h, True)(a)
-    u12 = _rec_cho_solve_fwd(a11, a12, mesh, p, panel_bytes, return_factor=False)
+    del a
+    a11_b, a12_b = [a11], [a12]
     del a11, a12
-    schur = mm(u12, u12, transa="C", c=a22, alpha=-1.0, beta=1.0)
+    u12 = _rec_cho_solve_fwd(a11_b, a12_b, mesh, p, panel_bytes, return_factor=False)
+    schur_b = [mm(u12, u12, transa="C", c=a22, alpha=-1.0, beta=1.0)]
     del u12, a22
-    return _rec_hpd_check(schur, mesh, p, panel_bytes)
+    return _rec_hpd_check(schur_b, mesh, p, panel_bytes)
 
 
 def _block_inverse_rec(a, mesh, p: int, hermitian: bool, panel_bytes: int, *,
                        force_split: bool = False):
     """2x2 block-cyclic recursion for Hermitian (``0.67`` GEMM) or general face stacks."""
+    a = _take(a)
     n = int(a.shape[-1])
     if not force_split and _is_leaf(n, a.dtype, p, panel_bytes):
         return _gathered_op_program(
             mesh, "inv_h" if hermitian else "inv_g", _leaf_chunk_bytes(panel_bytes))(a)
     h = (n // p) // 2
-    mm = partial(panel_matmul, mesh=mesh, panel_bytes=panel_bytes)
+    mm = partial(_rec_mm, mesh=mesh, panel_bytes=panel_bytes)
     if hermitian:
         a11, a12, a22 = _split_program(mesh, h, True)(a)
-        x = _block_inverse_rec(a11, mesh, p, True, panel_bytes)
+        del a
+        a11_b = [a11]
         del a11
+        x = _block_inverse_rec(a11_b, mesh, p, True, panel_bytes)
         y = mm(x, a12)
-        schur = mm(a12, y, transa="C", c=a22, alpha=-1.0, beta=1.0)
+        schur_b = [mm(a12, y, transa="C", c=a22, alpha=-1.0, beta=1.0)]
         del a12, a22
-        z = _block_inverse_rec(schur, mesh, p, True, panel_bytes)
-        del schur
+        z = _block_inverse_rec(schur_b, mesh, p, True, panel_bytes)
         w = mm(y, z)
         x11 = mm(w, y, transb="C", c=x, beta=1.0)
         del x, y
         return _join_program(mesh, True)(x11, w, z)
     a11, a12, a21, a22 = _split_program(mesh, h, False)(a)
-    x = _block_inverse_rec(a11, mesh, p, False, panel_bytes)
+    del a
+    a11_b = [a11]
     del a11
+    x = _block_inverse_rec(a11_b, mesh, p, False, panel_bytes)
     y = mm(x, a12)
     del a12
     yl = mm(a21, x)
-    schur = mm(a21, y, c=a22, alpha=-1.0, beta=1.0)
+    schur_b = [mm(a21, y, c=a22, alpha=-1.0, beta=1.0)]
     del a21, a22
-    z = _block_inverse_rec(schur, mesh, p, False, panel_bytes)
-    del schur
+    z = _block_inverse_rec(schur_b, mesh, p, False, panel_bytes)
     w = mm(y, z)
     del y
     x11 = mm(w, yl, c=x, beta=1.0)
@@ -850,9 +993,9 @@ def block_cholesky_factor(a, *, mesh):
         warm_mesh_cliques(mesh)
     if small:
         return _gathered_op_program(mesh, "chol_factor", _leaf_chunk_bytes(panel_bytes))(a)
-    a_h = hermitian_part(a, mesh=mesh)
     l_fac = _rec_cho_solve_fwd(
-        a_h, None, mesh, p, panel_bytes, return_factor=True, force_split=force_split)
+        [hermitian_part(a, mesh=mesh)], None, mesh, p, panel_bytes,
+        return_factor=True, force_split=force_split)
     return _poison_nonfinite_rows_program(mesh, 1)(l_fac)
 
 
@@ -872,6 +1015,31 @@ def block_tri_solve(l, b, *, mesh, trans: str = "N"):
     if small:
         return _gathered_x_tri_solve_program(mesh, trans, _leaf_chunk_bytes(panel_bytes))(l, b)
     return _rec_tri_solve(l, b, trans, mesh, p, panel_bytes, force_split=force_split)
+
+
+def block_potrs(l, b, *, mesh):
+    """Solve ``L L^H X = B`` for ``L`` from :func:`block_cholesky_factor` (or :func:`block_cholesky`).
+
+    Leaf solves gather ``L`` once (forward + backward TRSM in one program); multi-level
+    recursive solves run forward ``_rec_tri_solve('N')`` then backward ``_rec_tri_solve('C')``,
+    eagerly freeing the concrete intermediate ``Y``.  Safe to call while tracing.
+    """
+    p, small, panel_bytes, force_split = _check_rhs(l, b, mesh)
+    if int(b.shape[0]) == 0 or int(b.shape[1]) == 0 or int(b.shape[2]) == 0:
+        return b
+    if p == 1:
+        return _local_op_program(mesh, "potrs")(l, b)
+    if not (isinstance(l, jax.core.Tracer) or isinstance(b, jax.core.Tracer)):
+        warm_mesh_cliques(mesh)
+    if small:
+        return _gathered_x_potrs_program(mesh, _leaf_chunk_bytes(panel_bytes))(l, b)
+    y_box = [_rec_tri_solve(l, b, "N", mesh, p, panel_bytes, force_split=force_split)]
+    try:
+        x = _rec_tri_solve(l, y_box, "C", mesh, p, panel_bytes, force_split=force_split)
+    finally:
+        if y_box:
+            _safe_delete(y_box.pop())
+    return _poison_nonfinite_rows_program(mesh, 1)(x)
 
 
 def block_cho_solve_fwd(a, b, *, mesh, return_factor: bool = False):
@@ -918,14 +1086,13 @@ def block_cho_solve_fwd(a, b, *, mesh, return_factor: bool = False):
         return _gathered_x_cho_solve_fwd_program(
             mesh, n_rhs, bool(return_factor), _leaf_chunk_bytes(panel_bytes))(a, *rhs_tuple)
 
-    a_h = hermitian_part(a, mesh=mesh)
-    b_cat = rhs_tuple[0] if n_rhs == 1 else _hcat_program(mesh)(rhs_tuple[0], rhs_tuple[1])
+    b_arg = rhs_tuple[0] if n_rhs == 1 else [_hcat_program(mesh)(rhs_tuple[0], rhs_tuple[1])]
     res = _rec_cho_solve_fwd(
-        a_h, b_cat, mesh, p, panel_bytes,
+        [hermitian_part(a, mesh=mesh)], b_arg, mesh, p, panel_bytes,
         return_factor=bool(return_factor), force_split=force_split)
-    del a_h, b_cat
     if return_factor:
         l_fac, y_cat = res
+        del res
         if n_rhs == 1:
             return _poison_nonfinite_rows_program(mesh, 2)(l_fac, y_cat)
         y0, y1 = _hsplit_program(mesh, k // p)(y_cat)
@@ -949,8 +1116,8 @@ def block_cho_solve(a, b, *, mesh):
         warm_mesh_cliques(mesh)
     if small:
         return _gathered_x_cho_solve_program(mesh, _leaf_chunk_bytes(panel_bytes))(a, b)
-    a_h = hermitian_part(a, mesh=mesh)
-    sol = _rec_cho_solve(a_h, b, mesh, p, panel_bytes, force_split=force_split)
+    sol = _rec_cho_solve(
+        [hermitian_part(a, mesh=mesh)], b, mesh, p, panel_bytes, force_split=force_split)
     return _poison_nonfinite_rows_program(mesh, 1)(sol)
 
 
@@ -970,8 +1137,7 @@ def block_hpd_check(a, *, mesh):
         warm_mesh_cliques(mesh)
     if small:
         return _gathered_op_program(mesh, "hpd_check", _leaf_chunk_bytes(panel_bytes))(a)
-    a_h = hermitian_part(a, mesh=mesh)
-    return _rec_hpd_check(a_h, mesh, p, panel_bytes, force_split=force_split)
+    return _rec_hpd_check([hermitian_part(a, mesh=mesh)], mesh, p, panel_bytes, force_split=force_split)
 
 
 def block_cholesky(a, *, mesh) -> tuple:
@@ -989,9 +1155,9 @@ def block_cholesky(a, *, mesh) -> tuple:
         warm_mesh_cliques(mesh)
     if small:
         return _gathered_op_program(mesh, "chol", _leaf_chunk_bytes(panel_bytes))(a)
-    a_h = hermitian_part(a, mesh=mesh)
     l_fac = _rec_cho_solve_fwd(
-        a_h, None, mesh, p, panel_bytes, return_factor=True, force_split=force_split)
+        [hermitian_part(a, mesh=mesh)], None, mesh, p, panel_bytes,
+        return_factor=True, force_split=force_split)
     l_inv = _rec_tri_inv(l_fac, mesh, p, panel_bytes, force_split=force_split)
     return _poison_nonfinite_rows_program(mesh, 2)(l_fac, l_inv)
 
@@ -1014,6 +1180,6 @@ def block_inverse(a, *, mesh, hermitian: bool = True):
         warm_mesh_cliques(mesh)
     if small:
         return _gathered_op_program(mesh, op, _leaf_chunk_bytes(panel_bytes))(a)
-    a_in = hermitian_part(a, mesh=mesh) if hermitian else a
+    a_in = [hermitian_part(a, mesh=mesh)] if hermitian else a
     inv_a = _block_inverse_rec(a_in, mesh, p, hermitian, panel_bytes, force_split=force_split)
     return _poison_nonfinite_rows_program(mesh, 1)(inv_a) if hermitian else inv_a

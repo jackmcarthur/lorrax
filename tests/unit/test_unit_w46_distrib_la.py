@@ -441,19 +441,30 @@ def test_chol_qr_batched_and_face_p1_parity(dtype, ell):
 # ============================================================================
 
 def test_w_dyson_panel_cap_k_target_and_hpd_solve_wiring():
+    import distrib_la
+    from distrib_la import RoomExhausted
     from gw import w_dyson
 
     assert w_dyson._SYM_DYSON_PANEL_K_TARGET == 512
     assert w_dyson._SYM_DYSON_PANEL_CAP_MAX == (256 << 20)
+    assert w_dyson.solve_local_hpd_or_lu is distrib_la.solve_local_hpd_or_lu
 
     class _FakeMesh:
         def __init__(self, px, py):
             self.shape = {"x": px, "y": py}
 
-    # On P=4096 (64x64) with n_ext=4096 (m_loc=64, n_loc=64):
-    # tile_bytes = 64 KiB, k_target_bytes = 16 * 512 * 128 = 1 MiB -> picks k_target_bytes!
+    # Delegates to distrib_la.summa_panel_bytes: on P=4096 (64x64) with n_ext=4096
+    # (m_loc=64, n_loc=64), a_tile + b_tile = 128 KiB > tile_bytes (64 KiB).
     cap_small_tile = w_dyson._sym_dyson_panel_cap_bytes(_FakeMesh(64, 64), 4096, batch_width=1)
-    assert cap_small_tile == 16 * 512 * (64 + 64)
+    assert cap_small_tile == 2 * (16 * 64 * 64)
+    # On larger tiles (4x4, n=16384 -> out_tile = 256 MiB), room=2 GiB snaps to 128 MiB cap.
+    cap_med = w_dyson._sym_dyson_panel_cap_bytes(_FakeMesh(4, 4), 16384, batch_width=1, room=2 << 30)
+    assert cap_med == (128 << 20)
+    # Tight room=0 or RoomExhausted clamps to panel floor (64 MiB), never 256 MiB ceiling.
+    assert w_dyson._sym_dyson_panel_cap_bytes(_FakeMesh(2, 2), 65536, batch_width=16, room=0) == (64 << 20)
+    assert w_dyson._sym_dyson_panel_cap_bytes(
+        _FakeMesh(2, 2), 65536, batch_width=16, room=RoomExhausted("test", 1, 0)
+    ) == (64 << 20)
     # Hard ceiling stays capped at 256 MiB even for huge batch_width
     cap_huge = w_dyson._sym_dyson_panel_cap_bytes(_FakeMesh(2, 2), 65536, batch_width=16)
     assert cap_huge == (256 << 20)
