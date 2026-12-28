@@ -538,3 +538,12 @@ def test_face_ops_cho_solve_fwd_collapse_and_sound_program_hlo(cpu_mesh_2x2, mon
     assert hlo_no_like.count("stablehlo.all_reduce") == 1, hlo_no_like.count("stablehlo.all_reduce")
     assert hlo_with_like.count("stablehlo.all_reduce") == 2, hlo_with_like.count("stablehlo.all_reduce")
 
+    # Unified panel budget ceiling matches distrib_la.ANALYTIC_TILE_BYTES (1 GiB) and
+    # group_width forwards dtype so float64 real supercells avoid 2x HBM overcharging.
+    assert algebra._FACE_PANEL_FLOOR == sys.modules["distrib_la.block_inverse"]._PANEL_CAP_FLOOR
+    assert distrib_la.ANALYTIC_TILE_BYTES == sys.modules["distrib_la.block_inverse"]._PANEL_CAP_CEIL
+    w_c128 = algebra.group_width(8, 256, cpu_mesh_2x2, available_bytes=128 << 20, dtype=np.complex128)
+    w_f64 = algebra.group_width(8, 256, cpu_mesh_2x2, available_bytes=128 << 20, dtype=np.float64)
+    assert w_f64 >= w_c128 and w_f64 >= 4 and w_c128 == 1, (w_f64, w_c128)
+
+

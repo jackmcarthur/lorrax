@@ -8,7 +8,7 @@ import jax.numpy as jnp
 jax.config.update("jax_enable_x64", True)
 
 from solvers.moment_tail import (          # noqa: E402
-    COMMON_NODES, COMMON_POLES, TRIAL_NODES, _inv_sqrt_hpd, cap_psd, common_pole_residues,
+    COMMON_NODES, COMMON_POLES, TRIAL_NODES, cap_psd, common_pole_residues,
     confine_zeroth, consistent_third, dynamic_sum, local_ops, positive_part, ritz_vectors,
     shifted_sum, stationary_moments)
 
@@ -191,14 +191,10 @@ def test_consistent_third_repairs_single_directions():
         assert np.linalg.eigvalsh(got - a)[-1] < 0.06 * np.linalg.norm(a, 2), violation
 
 
-def test_qdwh_inv_sqrt_positive_part_and_cap_psd():
+def test_qdwh_positive_part_and_cap_psd():
     """Matrix QDWH primitives: exact without eigh, PSD-preserving, zero rows untouched."""
     ops, rng, n = local_ops(), np.random.default_rng(19), 8
     q = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
-    eigs_pos = np.geomspace(1.0, 1.0e6, n)
-    hpd = (q * eigs_pos) @ q.conj().T
-    inv_sq = np.asarray(_inv_sqrt_hpd(ops, jnp.asarray(hpd)[None], lo=1.0))[0]
-    np.testing.assert_allclose(inv_sq @ hpd @ inv_sq, np.eye(n), atol=1e-10)
 
     # positive_part on A = 0, A < 0, A > 0, mixed-sign Hermitian, and padded zero rows/cols.
     zero = np.zeros((n, n), dtype=np.complex128)
@@ -700,5 +696,59 @@ def test_polar_sign_l4_scaling_unitary_pad_invariance_and_cho_solve_fwd_wiring()
         np.asarray(shifted_sum(base_ops, moms, 0.3)),
         atol=1e-12,
     )
+
+
+def test_hpd_bypass_absorbs_1e_13_nullspace_noise_without_weakening_passivity():
+    """-2e-13 nullspace rounding noise bypasses QDWH (0 cho_solve calls) while genuine
+    violations (-1e-10, -1e-3) still project cleanly with >= -1e-12 passivity."""
+    import dataclasses
+
+    base = local_ops()
+    cho_calls = [0]
+
+    def _cnt_cho(*args, **kwargs):
+        cho_calls[0] += 1
+        return base.cho_solve(*args, **kwargs)
+
+    qdwh_ops = dataclasses.replace(base, eigh=None, cho_solve=_cnt_cho)
+    rng = np.random.default_rng(909)
+    n = 10
+    q = np.linalg.qr(rng.standard_normal((n, n)))[0]
+
+    # 1. -2e-13 nullspace noise: 0 QDWH calls on positive_part and cap_psd, strictly >= -1e-12.
+    k0 = (q * np.array([-2.0e-13, -1.0e-13, 0.0, 0.1, 0.3, 0.5, 0.8, 1.2, 1.8, 2.5])) @ q.T
+    k1 = (q * np.array([-2.0e-13, -1.0e-13, 1.0e-13, 0.08, 0.25, 0.45, 0.7, 1.0, 1.5, 2.5 + 2.0e-13])) @ q.T
+    p0 = np.asarray(positive_part(qdwh_ops, jnp.asarray(k0)[None]))[0]
+    p1 = np.asarray(cap_psd(qdwh_ops, jnp.asarray(p0)[None], jnp.asarray(k1)[None]))[0]
+    assert cho_calls[0] == 0, f"expected 0 QDWH calls on -2e-13 noise, got {cho_calls[0]}"
+    assert np.linalg.eigvalsh(p0).min() > -5.0e-13
+    assert np.linalg.eigvalsh(p1).min() > -5.0e-13
+    assert np.linalg.eigvalsh(p0 - p1).min() > -5.0e-13
+
+    # 2. Genuine -1e-9 violation MUST NOT bypass and must project back to >= -1e-12.
+    k_bad = (q * np.array([-1.0e-9, 0.0, 0.1, 0.3, 0.5, 0.8, 1.0, 1.2, 1.8, 2.5])) @ q.T
+    p_bad = np.asarray(positive_part(qdwh_ops, jnp.asarray(k_bad)[None]))[0]
+    assert cho_calls[0] >= 4, f"expected QDWH on -1e-9 violation, got {cho_calls[0]}"
+    assert np.linalg.eigvalsh(p_bad).min() >= -1.0e-12
+
+    # 3. Spiky+bulk cap_psd counterexample: bound = diag(100, 1, ..., 1) where Rayleigh
+    #    Tr(B^2)/Tr(B) << ||B||_2, pre-check fails on a bulk mode, and top mode has -4e-12.
+    #    Using alpha = ||B||_F >= ||B||_2 guarantees whitened lower clip fires (min eig >= -1e-12).
+    n_sb = 200
+    b_diag = np.ones(n_sb, dtype=np.float64)
+    b_diag[0] = 100.0
+    t_diag = np.full(n_sb, 0.5, dtype=np.float64)
+    t_diag[0] = -4.0e-12   # violates lower bound in top mode (would escape if scaled by Rayleigh top)
+    t_diag[1] = 2.0        # forces pre-whitening bypass to fail so whitened tol_w path executes
+    cho_calls[0] = 0
+    c_sb = np.asarray(cap_psd(
+        qdwh_ops,
+        jnp.asarray(np.diag(b_diag))[None],
+        jnp.asarray(np.diag(t_diag))[None],
+    ))[0]
+    assert cho_calls[0] >= 4, f"expected QDWH lower clip on spiky+bulk -4e-12 mode, got {cho_calls[0]}"
+    assert np.linalg.eigvalsh(c_sb).min() >= -1.0e-12
+    assert np.linalg.eigvalsh(np.diag(b_diag) - c_sb).min() >= -1.0e-12
+
 
 

@@ -289,34 +289,8 @@ def _definite(ops: DenseOps, *terms):
 
 
 # ---------------------------------------------------------------------------
-# QDWH inverse square root, positive part, and PSD interval projection (no eigh)
+# QDWH polar sign, positive part, and PSD interval projection (no eigh)
 # ---------------------------------------------------------------------------
-
-def _qdwh_step_coeffs(l):
-    """Optimal QDWH rational parameters ``(a, b, c, l_next)`` for singular values in ``[l, 1]``."""
-    if isinstance(l, (float, int)):
-        if float(l) >= 1.0 - 1.0e-14:
-            return 3.0, 1.0, 3.0, 1.0
-        ls = max(float(l), 1.0e-7)
-        l2 = ls * ls
-        dd = float(np.cbrt(4.0 * (1.0 - l2) / (l2 * l2)))
-        sqd = float(np.sqrt(1.0 + dd))
-        a = sqd + 0.5 * float(np.sqrt(max(0.0, 8.0 - 4.0 * dd + 8.0 * (2.0 - l2) / (l2 * sqd))))
-        b = 0.25 * (a - 1.0) ** 2
-        c = a + b - 1.0
-        return a, b, c, min(1.0, ls * (a + b * l2) / (1.0 + c * l2))
-    near_one = l >= 1.0 - 1.0e-14
-    ls = jnp.where(near_one, 0.5, jnp.maximum(l, 1.0e-7))
-    l2 = ls * ls
-    dd = jnp.cbrt(4.0 * (1.0 - l2) / (l2 * l2))
-    sqd = jnp.sqrt(1.0 + dd)
-    inner = jnp.maximum(0.0, 8.0 - 4.0 * dd + 8.0 * (2.0 - l2) / (l2 * sqd))
-    a = jnp.where(near_one, 3.0, sqd + 0.5 * jnp.sqrt(inner))
-    b = 0.25 * (a - 1.0) ** 2
-    c = a + b - 1.0
-    l_next = jnp.minimum(1.0, l * (a + b * l * l) / (1.0 + c * l * l))
-    return a, b, c, l_next
-
 
 def _bounded_qdwh_steps(l0: float = 1.0e-12, c_max: float = 1.0e6) -> tuple:
     """Bounded-``c`` QDWH schedule for ``sign(X)`` on ``[-1, 1]`` with ``kappa(I + c X^2) <= c_max``."""
@@ -338,47 +312,11 @@ def _bounded_qdwh_steps(l0: float = 1.0e-12, c_max: float = 1.0e6) -> tuple:
 
 #: Six bounded-``c`` QDWH steps for Hermitian ``sign(X)`` paired with the ``(Tr(A^4))^(1/4)``
 #: step-0 scale (``c_0 = 1.8e9``): 4 ``cho_solve`` steps + 2 Newton-Schulz steps (early-exiting
-#: before the 2nd NS step whenever ``||x_next - x||_F <= 1e-6``, guaranteeing ``|1 - x| <= 1.6e-12``).
+#: before the 2nd NS step whenever ``||x_next - x||_F <= 3e-6``, guaranteeing ``|1 - x| <= 1.4e-11``).
 _POLAR_SIGN_STEPS = _bounded_qdwh_steps(1.8e-12, 1.8e9)
 _POLAR_SIGN_NS_CUTOFF = 3.015
 _POLAR_SIGN_CHO_STEPS = tuple(s for s in _POLAR_SIGN_STEPS if s[2] > _POLAR_SIGN_NS_CUTOFF)
 _POLAR_SIGN_NS_COUNT = len(_POLAR_SIGN_STEPS) - len(_POLAR_SIGN_CHO_STEPS)
-
-
-def _inv_sqrt_hpd(ops: DenseOps, a, *, lo: float = 1.0, hi=None, steps: int = 5):
-    """``A^(-1/2)`` for HPD ``A`` with eigenvalues in ``[lo, hi]``, using only HPD inverses.
-
-    Each step inverts ``I + c_k B_k >= I`` (never needs a diagonal lift).  Propagates
-    ``B_{k+1} = G_k B_k G_k`` so ill-conditioned ``A`` is never re-multiplied.
-    """
-    if hi is None:
-        hi = jnp.maximum(float(lo), _ops_norm_bound(ops, a))
-    is_scalar = isinstance(hi, (float, int))
-    if is_scalar:
-        hi_f = max(float(lo), float(hi))
-        inv_hi = 1.0 / hi_f
-        inv_sqrt_hi = 1.0 / float(np.sqrt(hi_f))
-        l = float(np.sqrt(float(lo) / hi_f))
-        b_k = a if hi_f == 1.0 else ops.lin((inv_hi, a))
-    else:
-        inv_hi = 1.0 / hi
-        inv_sqrt_hi = 1.0 / jnp.sqrt(hi)
-        l = jnp.sqrt(jnp.minimum(1.0, float(lo) * inv_hi))
-        b_k = ops.lin((inv_hi, a))
-    p_k = None
-    for k in range(steps):
-        ak, bk, ck, l = _qdwh_step_coeffs(l)
-        m_k = ops.inv(ops.lin((ck, b_k), one=1.0))
-        g_k = ops.herm(ops.lin((ak - bk / ck, m_k), one=bk / ck))
-        del m_k
-        if p_k is None:
-            p_k = g_k if (is_scalar and hi_f == 1.0) else ops.lin((inv_sqrt_hi, g_k))
-        else:
-            p_k = ops.herm(ops.mm(p_k, g_k))
-        if k + 1 < steps:
-            b_k = ops.herm(ops.mm(g_k, ops.mm(b_k, g_k)))
-        del g_k
-    return p_k
 
 
 def _polar_sign(ops: DenseOps, a):
@@ -438,9 +376,9 @@ def _polar_sign(ops: DenseOps, a):
             del z
         if idx + 1 < n_steps and ck <= 3.05 and ops.norm_bound is not None:
             # All modes >= l0 are already in [0.996, 1.0]; quadratic NS gives
-            # 1 - |x_next| <= 1.55 * ||x_next - x||_F^2 <= 1.6e-12 when diff <= 1e-6.
+            # 1 - |x_next| <= 1.55 * ||x_next - x||_F^2 <= 1.4e-11 when diff <= 3e-6.
             diff = ops.lin((1.0, x_next), (-1.0, x))
-            done = bool(np.all(np.asarray(ops.norm_bound(diff)) <= 1.0e-6))
+            done = bool(np.all(np.asarray(ops.norm_bound(diff)) <= 3.0e-6))
             _free_device(diff)
             x = x_next
             if done:
@@ -522,7 +460,8 @@ def positive_part(ops: DenseOps, a):
     """
     def _check():
         alpha = _ops_norm_bound(ops, a)
-        eps = jnp.maximum(1.0e-14 * jnp.minimum(alpha, 1.0), 1.0e-30)
+        # Absorbs O(1e-13) float64 nullspace noise at large N while staying strictly < 1e-12 passivity margin.
+        eps = jnp.maximum(5.0e-13 * jnp.minimum(alpha, 1.0), 1.0e-30)
         return ops.lin((1.0, a), one=eps)
 
     def _fallback():
@@ -576,9 +515,9 @@ def cap_psd(ops: DenseOps, bound, target):
     ``0 <= out <= bound`` even when ``bound`` and ``target`` do not commute.
     """
     alpha = _ops_norm_bound(ops, bound)
-    # Keep pre-whitening bypass tolerance strictly below common_pole_samples's lift
-    # (1e-11 * ||I - C||_F) and 1e-12 passivity margin even at large N.
-    eps = jnp.maximum(1.0e-14 * jnp.minimum(alpha, 1.0), 1.0e-30)
+    # Keep pre-whitening bypass tolerance strictly below 1e-12 passivity margin and >= 10x below
+    # common_pole_samples's 1e-11 lift while absorbing O(1e-13) float64 nullspace noise at large N.
+    eps = jnp.maximum(5.0e-13 * jnp.minimum(alpha, 1.0), 1.0e-30)
     eager = not (isinstance(bound, jax.core.Tracer) or isinstance(target, jax.core.Tracer))
 
     def _fallback():
@@ -587,8 +526,14 @@ def cap_psd(ops: DenseOps, bound, target):
         if ops.eigh is not None:
             w_clip = _eigh_spectral_map(ops, w_t, lambda w: jnp.clip(w, 0.0, 1.0))
         else:
-            ok1_w = bool(_ops_hpd_ok(ops, ops.lin((1.0, w_t), one=1.0e-13))) if eager else False
-            ok2_w = bool(_ops_hpd_ok(ops, ops.lin((-1.0, w_t), one=1.0 + 1.0e-13))) if eager else False
+            if eager:
+                # Guarantee ||H (w_t - clip(w_t)) H^H||_2 <= tol_w * ||bound||_2 <= 5e-13 < 1e-12
+                # using alpha = ||bound||_F >= ||bound||_2 (upper bound, immune to spiky+bulk underestimation).
+                tol_w = 5.0e-13 / jnp.maximum(alpha, 1.0)
+                ok1_w = bool(_ops_hpd_ok(ops, ops.lin((1.0, w_t), one=tol_w)))
+                ok2_w = bool(_ops_hpd_ok(ops, ops.lin((-1.0, w_t), one=1.0 + tol_w)))
+            else:
+                ok1_w = ok2_w = False
             w_clip = _qdwh_clip_interval(ops, w_t, lo_ok=ok1_w, hi_ok=ok2_w, lo_bound=0.0)
         del w_t
         out = ops.herm(ops.mm(ops.mm(h, w_clip), h, tb="C"))
@@ -799,7 +744,7 @@ def confine_zeroth(ops: DenseOps, moments):
     else:
         low = ops.herm(ops.mm(m1, ops.mm(_definite(ops, (1.0, m2)), m1)))
     m0_scale = _ops_norm_bound(ops, m0)
-    eps_m = jnp.maximum(1.0e-13 * m0_scale, 1.0e-30)
+    eps_m = jnp.maximum(5.0e-13 * m0_scale, 1.0e-30)
     top_cache: dict[float, object] = {}
 
     def _whiten_and_clip(m0_in, low_in, up_in):
@@ -826,8 +771,8 @@ def confine_zeroth(ops: DenseOps, moments):
             del r_inv, e
 
         if ops.eigh is None and not isinstance(e_tilde, jax.core.Tracer):
-            ok_p = bool(_ops_hpd_ok(ops, ops.lin((1.0, e_tilde), one=1.0 + 1.0e-13)))
-            ok_m = bool(_ops_hpd_ok(ops, ops.lin((-1.0, e_tilde), one=1.0 + 1.0e-13)))
+            ok_p = bool(_ops_hpd_ok(ops, ops.lin((1.0, e_tilde), one=1.0 + 5.0e-13)))
+            ok_m = bool(_ops_hpd_ok(ops, ops.lin((-1.0, e_tilde), one=1.0 + 5.0e-13)))
             if ok_p and ok_m:
                 _free_device(e_tilde, r_chol)
                 return ops.herm(m0_in)

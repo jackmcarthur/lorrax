@@ -44,9 +44,8 @@ _REGULAR = ((1.0, 0.85), (7.0, 0.15))
 _REG_INV_SUM = sum(c / x for x, c in _REGULAR)
 _REG_S0 = sum(c for _, c in _REGULAR)
 _REG_S1 = sum(c * x for x, c in _REGULAR)
-#: Quantized SUMMA panel budget bounds for ``face_ops.mm`` (bytes per rank).
+#: Quantized SUMMA panel budget floor for ``face_ops.mm`` (ceiling uses canonical ``distrib_la.ANALYTIC_TILE_BYTES``).
 _FACE_PANEL_FLOOR = 64 << 20
-_FACE_PANEL_CEIL = 512 << 20
 #: Eigenvalues of V below this fraction of its Rayleigh spectral scale are no potentials.
 _COULOMB_FLOOR = 2.0e-9
 #: Matrices one q occupies at most in a stage: compiled as one program per device, which sets
@@ -221,7 +220,8 @@ def face_ops(mesh) -> DenseOps:
         c = None if c is None else distrib_la.ensure_sharding(c, face)
         return distrib_la.panel_matmul(
             a, b, mesh=mesh,
-            panel_bytes=memory.panel_budget_bytes(0.10, floor=_FACE_PANEL_FLOOR, ceil=_FACE_PANEL_CEIL),
+            panel_bytes=memory.panel_budget_bytes(
+                0.10, floor=_FACE_PANEL_FLOOR, ceil=distrib_la.ANALYTIC_TILE_BYTES),
             transa=ta, transb=tb, c=c, alpha=alpha, beta=0.0 if c is None else 1.0,
         )
 
@@ -630,7 +630,8 @@ def run_stage(stage, mesh, operands, *tables, whole: bool, **static):
     return program(*operands, *extra)
 
 
-def group_width(n_q: int, n: int, mesh, available_bytes: float | None = None) -> int:
+def group_width(n_q: int, n: int, mesh, available_bytes: float | None = None, *,
+                dtype=np.complex128) -> int:
     """How many q a group takes: a multiple of the ranks (whole matrices), or one (faces)."""
     from common.stage_plan import choose_q_batch_width
     from lxkit import memory
@@ -640,7 +641,7 @@ def group_width(n_q: int, n: int, mesh, available_bytes: float | None = None) ->
     # last bits, and a restart must find the same Coulomb matrix.
     room = (0.8 * memory.run().get("budget", 32 << 30)
             if available_bytes is None else float(available_bytes))
-    return choose_q_batch_width(n_q, n, mesh, room, matrices_per_q=MATRICES_PER_Q)
+    return choose_q_batch_width(n_q, n, mesh, room, matrices_per_q=MATRICES_PER_Q, dtype=dtype)
 
 
 # ---------------------------------------------------------------------------

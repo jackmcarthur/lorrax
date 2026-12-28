@@ -375,3 +375,72 @@ def test_recursive_2x2_multi_level_odd_even_rect_rhs_cond1e9_and_hlo(cpu_mesh_2x
     np.testing.assert_allclose(np.asarray(l_emp), np.asarray(l_ld), atol=1e-14)
 
 
+def test_coalesced_multirhs_leaf_hlo_byte_leaf_and_force_distributed(cpu_mesh_2x2, monkeypatch):
+    """Mismatched-width multi-RHS leaf uses exactly 3 all_gathers (2 for A + 1 x-only concat);
+    byte-driven leaf threshold tracks analytic_op_bytes vs budget and honors force_distributed_la."""
+    import sys
+    from lxkit import memory
+    from distrib_la import block_cho_solve, block_cho_solve_fwd, block_tri_solve
+
+    module = sys.modules["distrib_la.block_inverse"]
+    face2 = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+
+    # 1. Mismatched-width n_rhs=3 leaf: 1 A-gather (2 AG) + 1 concatenated x-gather (1 AG) = 3 AG.
+    rng = np.random.default_rng(123)
+    n = 8
+    a = _definite(n, np.complex128, batch=2, seed=19, decades=4.0)
+    bs = [rng.standard_normal((2, n, k)) + 1j * rng.standard_normal((2, n, k)) for k in (4, 8, 12)]
+    a_d = jax.device_put(jnp.asarray(a), face2)
+    bs_d = [jax.device_put(jnp.asarray(b), face2) for b in bs]
+    prog3 = module._gathered_x_cho_solve_fwd_program(cpu_mesh_2x2, 3, True, 64 << 20)
+    hlo3 = prog3.lower(a_d, *bs_d).as_text()
+    assert hlo3.count("stablehlo.all_gather") == 3, hlo3.count("stablehlo.all_gather")
+    l_got, y0, y1, y2 = prog3(a_d, *bs_d)
+    l_np = np.asarray(l_got)
+    np.testing.assert_allclose(l_np @ np.conj(np.swapaxes(l_np, 1, 2)), a, atol=1e-12)
+    for y_d, b_np in zip((y0, y1, y2), bs):
+        np.testing.assert_allclose(l_np @ np.asarray(y_d), b_np, atol=1e-11)
+
+    # 2. Byte-driven leaf predicate (_GATHER_EXTENT is None): adapts to dtype & budget.
+    monkeypatch.setattr(module, "_GATHER_EXTENT", None)
+    monkeypatch.setattr(memory, "run", lambda: {"budget": 32 << 30})
+    pb_32 = module._panel_budget()
+    assert pb_32 == 1 << 30
+    assert module._is_leaf(5824, np.float64, 2, pb_32) is False
+    assert module._is_leaf(2912, np.float64, 2, pb_32) is True
+    assert module._is_leaf(2912, np.complex128, 4, pb_32) is True
+    assert module._is_leaf(5824, np.complex128, 4, pb_32) is False
+
+    monkeypatch.setattr(memory, "run", lambda: {"budget": 4 << 30})
+    pb_4 = module._panel_budget()
+    assert pb_4 == 256 << 20
+    assert module._is_leaf(2912, np.complex128, 4, pb_4) is False
+    assert module._is_leaf(1456, np.complex128, 4, pb_4) is True
+
+    # 3. LORRAX_FORCE_DISTRIBUTED_LA=1 exercises 2x2 distributed recursion even at small n=16.
+    monkeypatch.setenv("LORRAX_FORCE_DISTRIBUTED_LA", "1")
+    monkeypatch.setattr(memory, "run", lambda: {"budget": 32 << 30})
+    mm_calls = [0]
+    orig_mm = module.panel_matmul
+
+    def _cnt_mm(*args, **kwargs):
+        mm_calls[0] += 1
+        return orig_mm(*args, **kwargs)
+
+    monkeypatch.setattr(module, "panel_matmul", _cnt_mm)
+    n_f = 16
+    af = _definite(n_f, np.float64, batch=1, seed=23, decades=4.0)
+    bf = rng.standard_normal((1, n_f, n_f))
+    af_d = jax.device_put(jnp.asarray(af), face2)
+    bf_d = jax.device_put(jnp.asarray(bf), face2)
+    xf_d = block_cho_solve(af_d, bf_d, mesh=cpu_mesh_2x2)
+    lf_d, yf_d = block_cho_solve_fwd(af_d, bf_d, mesh=cpu_mesh_2x2, return_factor=True)
+    assert mm_calls[0] >= 3, mm_calls[0]
+    np.testing.assert_allclose(af @ np.asarray(xf_d), bf, atol=1e-10)
+    np.testing.assert_allclose(
+        np.asarray(block_tri_solve(lf_d, yf_d, mesh=cpu_mesh_2x2, trans="C")),
+        np.asarray(xf_d), atol=1e-11,
+    )
+
+
+
