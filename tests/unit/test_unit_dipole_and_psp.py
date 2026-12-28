@@ -1606,6 +1606,25 @@ def test_vnl_projector_gradient_matches_moved_atoms_fd(nspinor, asymmetric):
             fd[a, d] = (energy_at(jnp.asarray(step)) - energy_at(jnp.asarray(-step))) / (2.0 * eps)
     np.testing.assert_allclose(got, fd, rtol=1e-8, atol=1e-8)
 
+    # Also exercise the sharded multi-k program wrapper on a 2x2 mesh.
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from psp.vnl_ops import vnl_projector_gradient_program
+    devs = jax.devices()
+    mesh = Mesh(np.array(devs[:1]).reshape(1, 1), ("x", "y"))
+    rows_sh = NamedSharding(mesh, P(None, ("x", "y"), None))
+    rep_sh = NamedSharding(mesh, P())
+    prog = vnl_projector_gradient_program(mesh, n_atoms)
+    got_prog = np.asarray(prog(
+        jax.device_put(left[None], rows_sh),
+        jax.device_put(right[None], rows_sh),
+        jax.device_put(z_left[None], rep_sh),
+        jax.device_put(z_right[None], rep_sh),
+        jax.device_put(momentum[None], rep_sh),
+        jax.device_put(coupling, rep_sh),
+        jax.device_put(atom, rep_sh),
+    ))
+    np.testing.assert_allclose(got_prog, got, rtol=1e-13, atol=1e-13)
+
 
 @pytest.mark.parametrize("truncation_2d", [False, True])
 @pytest.mark.parametrize("with_core", [False, True])

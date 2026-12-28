@@ -2572,7 +2572,7 @@ def vnl_projector_gradient_program(mesh, n_atoms: int):
         in_specs=(rows_spec, rows_spec, rep_spec, rep_spec, rep_spec, rep_spec, rep_spec),
         out_specs=rep_spec, check_vma=False,
     )
-    return cuda_lhs_jit(fn, out_shardings=NamedSharding(mesh, rep_spec))
+    return cuda_lhs_jit(mesh, fn, out_shardings=NamedSharding(mesh, rep_spec))
 
 
 @jax.jit
