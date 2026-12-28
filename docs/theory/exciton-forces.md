@@ -173,7 +173,8 @@ all bands outside the window, which (EF 7) contains. For degenerate bands the ra
 products of unchanged orbitals, and the change of its vectors is left out. The [accuracy](#accuracy) contains this error.
 
 **Terms with $q+G=0$.** For a neutral pair the heads cancel: the head of $W(0)$ widens the GW gap by the energy
-that it adds to the attraction. The wings are left out.
+that it adds to the attraction. In silicon on a $2\times2\times2$ grid that is 99 meV, and the exciton energy of the BSE run is the
+same to $10^{-5}$ eV with `head_correction` on and off. So the force pass leaves the heads out.
 
 **Degenerate excitons**, for example those of two valleys, have one defined slope, that of their sum. Give them equal weights;
 the BSE run warns otherwise.
