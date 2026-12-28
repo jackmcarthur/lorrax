@@ -226,3 +226,15 @@ Bank payload admission (`file_io.tangential_store.tangential_bank_payload_bytes`
 $B = \frac{16 N_q}{P}[(2 N_{\rm dense} + N_m) d^2 + N_{\rm line}\sum_f((1+2S)n_f + 2S n_{f'}) r_f]$.
 Face-batch search short-circuits widths whose zero-program lower bound already
 forces `w = 1`, compiling only fitting candidates and the `w = 1` fallback.
+
+**One parent on the face, reciprocal scalar route.** The peak of the pole fit is
+the assembly of $G$ and $H$: about $(6R^2 + 4nR)\,16/P$ bytes beside $V$ and
+$\psi$. The packed columns replace the direction panels before it starts, and
+$H$ and the outputs wait on the host while $G$ is diagonalized. The eigenproblems
+of the dense samples before it are nearly as large. $R$ is $1.9n$ at 28368
+points and $3n$ at 3000. `port_extent` repeats shapes between rounds and SC maps;
+a one-shot run whose parents fit one round takes `one_round_extent` instead.
+Measured on 4 A100, one k point, no band tail: 47.1 GB per rank before these
+rules and 28.5 GB with them at 14400 points ($R = 2.1n$), the same energies.
+All of it is complex, also at $\Gamma$, where $V$, $W(iu)$ and the residues are
+real: real arithmetic would halve it.
