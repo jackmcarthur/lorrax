@@ -417,6 +417,9 @@ $2\times2\times2$ k points or a similar grid:
 | GaAs with Ga 3d | 1.35 % | 0.33 % | 0.05 meV/bohr |
 | hBN sheet, truncated Coulomb interaction | 1.69 % | 0.76 % | 2.6 meV/bohr |
 
+These are shares of each part. Without the cell around Γ the two parts nearly cancel in Si and GaAs: 3.7 and 7.2 meV/bohr are left, against
+DFT forces of 335 and 202, and the errors of 0.3 and 1.5 meV/bohr are 9 and 20 % of that. In hBN the sum is 205 meV/bohr, 0.2 off.
+
 With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 150 per occupied band) the $E_c$ force is
 1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
 the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.4 to 1.8 % off.
