@@ -38,6 +38,8 @@ _FREE, _RESERVE = 0.5, 80
 #: Weight the atomic bases may drop.  One leg of a varied moment is off by its square root.
 _KERNEL_TOL = 1.0e-5
 
+_real_rows = jax.jit(btf.real_rows)
+
 
 @lru_cache(maxsize=8)
 def _spread_program(mesh, count: int):
@@ -273,8 +275,6 @@ class Preparation:
         from common.q_store import slice_q_span, update_q_span
         from ..v_source import VSource
         mesh, potentials, self.fields = self.mesh, self.potentials, None
-        # Real rows if every q is its own opposite.
-        all_real = np.abs(2.0 * potentials.q - np.rint(2.0 * potentials.q)).max() < 1.0e-9
         coulomb = VSource.of(V_q, mesh_xy=mesh).store
         for rows in self.groups:
             v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
@@ -296,14 +296,13 @@ class Preparation:
                 for row in range(4 * self.n_sets):
                     self.closure.put(row, range(iq, iq + 1), moments[row:row + 1])
                 self.real[iq] = paired
-                if all_real:
-                    f = btf.real_rows(f) if jnp.iscomplexobj(f) else f
-                elif not jnp.iscomplexobj(f):
-                    f = btf.from_real_rows_program(mesh)(f, waves.partner)
+                f = f if jnp.iscomplexobj(f) else btf.from_real_rows_program(mesh)(f, waves.partner)
                 if self.fields is None:                             # filled in place: a second copy may not fit
                     self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
                 self.fields = update_q_span(self.fields, f, iq, mesh)
             self.frame.put(0, rows, frame["h_sub"])
+        if self.real.all():                                         # real functions: half the room, real products
+            self.fields = _real_rows(self.fields)
         self.lap("fields and closure moments", self.fields)
 
     # -----------------------------------------------------------------------
