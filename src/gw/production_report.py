@@ -605,6 +605,10 @@ def memory_budget_table_lines(
     include_hartree: bool = False,
     screening_diagrams: str = "w_rpa",
     band_tail_sets: int = 0,
+    forces_rpa: bool = False,
+    forces_carriers: bool = False,
+    forces_only: bool = False,
+    force_frequencies: int = 0,
 ) -> tuple[list[str], list[dict]]:
     """Build decimal-GB MEMORY & ROUTING PLAN tables (<= 92 cols) via ``common.memory_plan``."""
     from common.memory_plan import build_gw_memory_plan, memory_plan_lines
@@ -621,6 +625,10 @@ def memory_budget_table_lines(
         include_hartree=include_hartree,
         screening_diagrams=screening_diagrams,
         band_tail_sets=band_tail_sets,
+        forces_rpa=forces_rpa,
+        forces_carriers=forces_carriers,
+        forces_only=forces_only,
+        force_frequencies=force_frequencies,
     )
     lines = memory_plan_lines(plan, verbose=True)
     planned_routes = [
@@ -2807,6 +2815,13 @@ class GWProductionReport(ProductionReport):
         _diagrams_obj = getattr(getattr(config, "screening", None), "diagrams", "w_rpa")
         _scr_diag = str(getattr(_diagrams_obj, "value", _diagrams_obj) or "w_rpa").strip().lower()
         _nb_zeta_left = max(nb_sigma, nb_chi) if _scr_diag == "w_bse" else nb_sigma
+        _forces_cfg = getattr(config, "forces", None)
+        _forces_rpa = bool(getattr(_forces_cfg, "rpa", False))
+        _forces_carriers = bool(getattr(_forces_cfg, "density_file", ""))
+        _forces_only = bool(getattr(_forces_cfg, "only", False)) and (_forces_rpa or _forces_carriers)
+        _force_freqs = int(getattr(_forces_cfg, "frequencies", 0) or 0)
+        if _forces_only:
+            stream_samples = 0
         plan = build_gw_memory_plan(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
@@ -2830,6 +2845,10 @@ class GWProductionReport(ProductionReport):
             band_tail_sets=(
                 0 if not bool(getattr(getattr(config, "screening", None), "w_band_tail", False))
                 else 2 if bool(getattr(getattr(config, "sigma", None), "band_tail", False)) else 1),
+            forces_rpa=_forces_rpa,
+            forces_carriers=_forces_carriers,
+            forces_only=_forces_only,
+            force_frequencies=_force_freqs,
         )
         input_dir = getattr(config, "input_dir", None)
         if isinstance(input_dir, (str, os.PathLike)) and str(input_dir).strip():

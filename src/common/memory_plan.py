@@ -1330,6 +1330,96 @@ def _evaluate_gw_stage_model(
     routes: list[RouteEstimate] = []
     s3_host_extra = 0.0
 
+    forces_rpa = bool(getattr(deck, "forces_rpa", False))
+    forces_carriers = bool(getattr(deck, "forces_carriers", False))
+    forces_enabled = forces_rpa or forces_carriers
+    forces_only = bool(getattr(deck, "forces_only", False)) and forces_enabled
+    forces_stage_label = (
+        "Forces (RPA + carriers)" if (forces_rpa and forces_carriers)
+        else ("Forces (carriers)" if forces_carriers else "Forces (RPA)")
+    )
+
+    if forces_only:
+        if mode != "x_only":
+            routes.append(RouteEstimate(
+                "coulomb_sqrt (eigh)", f"({nq},{mu},{mu})", coul_ws_shown, coul_route, coul_reason
+            ))
+        f_plan = inv.forces_plan(
+            deck, ranks, mesh_shape=(px, py), tile_bytes=tile,
+            budget_bytes=budget, resident_bytes=s1_bytes,
+            host_budget_bytes=host_share, is_cpu=is_cpu, linalg=linalg,
+            for_min_p=for_min_p,
+        )
+        f_host_extra = float(f_plan["host_bytes"])
+        forces_disk_total = 0.0
+        host_policies: list[str] = []
+        if not is_cpu:
+            host_extra = max(host_extra, f_host_extra)
+            forces_disk_total = float(f_plan["disk_bytes"])
+            if c_q_disk_spill or forces_disk_total > 0.0:
+                host_policies.append("QDiskSpill")
+            if v_is_disk_backed:
+                host_policies.append("disk-V")
+            if z_placement == "disk":
+                host_policies.append("disk-ZStore")
+            elif z_placement == "host":
+                host_policies.append("host-ZStore")
+        stages.append(StageEstimate(
+            f"3. {forces_stage_label}",
+            s1_bytes + float(f_plan["hbm_bytes"]),
+            str(f_plan["scaling"]),
+            str(f_plan["bottleneck"]),
+            host_peak_bytes=(None if is_cpu else float(host_base + f_host_extra)),
+        ))
+        f_width = int(f_plan.get("q_per_group", 1))
+        f_route = str(f_plan.get("route", "distributed-face"))
+        f_forced = (
+            str(linalg or "auto").strip().lower() == "distributed"
+            or bool(_lx_mem.force_distributed_la())
+        )
+        f_reason = (
+            f"width={f_width} static budget"
+            if f_width > 1
+            else ("forced distributed" if f_forced else "width=1 distributed")
+        )
+        routes.append(RouteEstimate(
+            "forces", f"({nq},{mu},{mu})",
+            float(f_plan.get("route_workspace_bytes", f_plan["hbm_bytes"])),
+            f_route, f_reason,
+        ))
+        if build_inventory:
+            _put(
+                "Forces", "Forces",
+                s1_bytes, float(f_plan["hbm_bytes"]),
+                "psi faces + V(q)", str(f_plan["bottleneck"]),
+            )
+        h_peak_stage = None
+        if not is_cpu and stages:
+            hs = [(idx, s) for idx, s in enumerate(stages) if s.host_peak_bytes is not None]
+            if hs:
+                if host_extra > 0.0:
+                    _, best_s = max(hs, key=lambda item: (round(float(item[1].host_peak_bytes), 3), item[0]))
+                else:
+                    _, best_s = max(hs, key=lambda item: float(item[1].host_peak_bytes))
+                h_peak_stage = _short_stage(best_s.name)
+        z_disk_total = (
+            float(z_plan.store_bytes) * float(ranks)
+            if (not is_cpu and z_placement == "disk" and z_plan is not None) else 0.0
+        )
+        c_q_disk_total = float(QM) * float(ranks) if (not is_cpu and c_q_disk_spill) else 0.0
+        stage_scratch_disk_bytes = max(z_disk_total + c_q_disk_total, forces_disk_total)
+        return _GWStageModel(
+            stages=tuple(stages),
+            routes=tuple(routes),
+            host_extra=float(host_extra),
+            host_bytes=float(host_base + host_extra),
+            inventory=tuple(st_inv.items()),
+            host_peak_stage=h_peak_stage,
+            host_policies=tuple(host_policies),
+            disk_poles_bytes=0.0,
+            scratch_disk_bytes=stage_scratch_disk_bytes,
+        )
+
     if mode != "x_only":
         routes.append(RouteEstimate(
             "coulomb_sqrt (eigh)", f"({nq},{mu},{mu})", coul_ws_shown, coul_route, coul_reason
@@ -2062,6 +2152,7 @@ def _evaluate_gw_stage_model(
             host_policies.append("host-staged")
     band_tail_disk_total = 0.0
     band_tail_screening_disk_total = 0.0
+    forces_disk_total = 0.0
     if getattr(deck, "band_tail_sets", 0):
         # Runs between the ISDF and screening stages (with Stage 2 before Sigma_c).
         tail_sets = int(deck.band_tail_sets)
@@ -2105,6 +2196,51 @@ def _evaluate_gw_stage_model(
             float(tail_plan.get("route_workspace_bytes", tail_plan["hbm_bytes"])),
             bt_route, bt_reason,
         ))
+    if forces_enabled:
+        f_plan = inv.forces_plan(
+            deck, ranks, mesh_shape=(px, py), tile_bytes=tile,
+            budget_bytes=budget, resident_bytes=s1_bytes,
+            host_budget_bytes=host_share, is_cpu=is_cpu, linalg=linalg,
+            for_min_p=for_min_p,
+        )
+        f_host_extra = float(f_plan["host_bytes"])
+        if not is_cpu:
+            host_extra = max(host_extra, f_host_extra)
+            forces_disk_total = float(f_plan["disk_bytes"])
+            if forces_disk_total > 0.0 and "QDiskSpill" not in host_policies:
+                host_policies.append("QDiskSpill")
+        stages.insert(
+            2,
+            StageEstimate(
+                forces_stage_label,
+                s1_bytes + float(f_plan["hbm_bytes"]),
+                str(f_plan["scaling"]),
+                str(f_plan["bottleneck"]),
+                host_peak_bytes=(None if is_cpu else float(host_base + f_host_extra)),
+            ),
+        )
+        f_width = int(f_plan.get("q_per_group", 1))
+        f_route = str(f_plan.get("route", "distributed-face"))
+        f_forced = (
+            str(linalg or "auto").strip().lower() == "distributed"
+            or bool(_lx_mem.force_distributed_la())
+        )
+        f_reason = (
+            f"width={f_width} static budget"
+            if f_width > 1
+            else ("forced distributed" if f_forced else "width=1 distributed")
+        )
+        routes.append(RouteEstimate(
+            "forces", f"({nq},{mu},{mu})",
+            float(f_plan.get("route_workspace_bytes", f_plan["hbm_bytes"])),
+            f_route, f_reason,
+        ))
+        if build_inventory:
+            _put(
+                "Forces", "Forces",
+                s1_bytes, float(f_plan["hbm_bytes"]),
+                "psi faces + V(q)", str(f_plan["bottleneck"]),
+            )
     h_peak_stage = None
     if not is_cpu and stages:
         hs = [(idx, s) for idx, s in enumerate(stages) if s.host_peak_bytes is not None]
@@ -2135,6 +2271,7 @@ def _evaluate_gw_stage_model(
             c_q_disk_total if (v_host_staged and not v_is_disk_backed) else 0.0
         ) + band_tail_screening_disk_total,
         band_tail_disk_total,
+        forces_disk_total,
     )
     return _GWStageModel(
         stages=tuple(stages),
@@ -2190,6 +2327,10 @@ def build_gw_memory_plan(
     w_accuracy: str = "production",
     tangential_recipe: dict | None = None,
     band_tail_sets: int = 0,
+    forces_rpa: bool = False,
+    forces_carriers: bool = False,
+    forces_only: bool = False,
+    force_frequencies: int = 0,
 ) -> MemoryPlan:
     """Build the universal GWJAX :class:`MemoryPlan`."""
     from gw import stage_inventory as inv
@@ -2254,6 +2395,8 @@ def build_gw_memory_plan(
         screening_diagrams=str(screening_diagrams or "w_rpa").strip().lower(),
         nb_zeta_left=(int(nb_zeta_left) if (nb_zeta_left is not None and int(nb_zeta_left) > 0) else None),
         bispinor=bool(bispinor), band_tail_sets=int(band_tail_sets),
+        forces_rpa=bool(forces_rpa), forces_carriers=bool(forces_carriers),
+        forces_only=bool(forces_only), force_frequencies=int(force_frequencies or 0),
     )
     eval_kw = dict(
         deck=deck, budget_bytes=budget_bytes, linalg=linalg, backend=backend,
@@ -2266,7 +2409,7 @@ def build_gw_memory_plan(
     )
     model = _evaluate_gw_stage_model(mesh_shape=mesh_shape, **eval_kw)
     bank_scratch = 0.0
-    if int(streamed_bank_samples) > 0:
+    if int(streamed_bank_samples) > 0 and not (bool(forces_only) and (bool(forces_rpa) or bool(forces_carriers))):
         n_rows = max(1, int(nq_irr)) * (4 if bispinor else 1)
         equiv_m = tangential_bank_equiv_matrices(
             n_samples=int(streamed_bank_samples),
