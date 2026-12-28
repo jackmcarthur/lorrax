@@ -20,7 +20,7 @@ import weakref
 import jax
 from common import timing
 from gw.tangential_capacity import ConstructorCapacity
-from gw.tangential_directions import (_round_kernels, _sample_point, line_panel_states, port_extent,
+from gw.tangential_directions import (_round_kernels, _sample_point, line_panel_states, one_round_extent, port_extent,
                                        select_round_states, infinity_directions)
 from gw.tangential_reduction import ORIENTATION_PAIR_REFUSAL
 
@@ -1168,7 +1168,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     round_min_extent = global_max_line_half + max(dense_cap_sum, dense_actual)
                 tables = round_tables(
                     round_counts, widths, [st[0] for st in round_states], infinity_counts, infinity_width,
-                    column_extent=column_extent, ordered=ordered, odd_moments=odd_moments,
+                    column_extent=(column_extent if multi_round or ordered or execution != 'face'
+                                   else one_round_extent(column_extent, mesh_xy)),
+                    ordered=ordered, odd_moments=odd_moments,
                     key=carrier_key, history=carrier_history(meta),
                     headroom=SC_ROUND_HEADROOM if use_headroom else 0.0,
                     full_capacity_below=FULL_CAPACITY_PENCIL_MAX if multi_round else 0,

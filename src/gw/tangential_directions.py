@@ -276,6 +276,21 @@ def port_extent(mesh_xy):
                                      specs=((P("x", "y"), 0), (P("x", "y"), 1))).carrier
 
 
+def one_round_extent(column_extent, mesh_xy):
+    """``column_extent`` for a pencil whose shape no other round or SC map repeats: under 2 % of padding.
+
+    The coarse rungs of :func:`port_extent` made 60928 columns of 52423 directions at 28368 points, 35 %
+    more memory in every R x R matrix. A per-rank tile keeps a power of two for the eigensolver's blocks.
+    """
+    from runtime.padding import round_up
+    divisor = math.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
+
+    def extent(width):
+        tile = -(-int(width) // divisor)
+        return min(int(column_extent(width)), divisor * round_up(tile, 1 << max(0, tile.bit_length() - 7)))
+    return extent
+
+
 def line_width_bounds(meta, *, mesh_xy, photon_bases=None):
     """Admission width of each family's line panels: the carrier of its line cap.
 

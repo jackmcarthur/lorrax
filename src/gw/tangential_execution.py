@@ -191,9 +191,8 @@ def line_selection_price(rows, *, mesh, nq, execution, eigh_backend="auto",
             resident = 16 * n_loc * (2 * blocks + 2 * largest * rsvd_ell)
             workspace = (
                 distrib_la.eigh_stack_proposal(mesh, (int(nq), dil_side, dil_side), np.complex128)
-                # _rsvd_batch_kernel: W and W^H, the Krylov blocks of W and W^H (three each, twice in the
-                # loop) and the Gram matrix of three blocks. 51.8 GB compiled at n 28368, ell 3546.
-                + 16 * n_loc * (2 * largest ** 2 + 13 * largest * rsvd_ell + 9 * dil_side ** 2)
+                # _rsvd_batch_kernel, compiled on an A100 at n 4096 to 28368: 12.4 n ell + 14 ell^2.
+                + 16 * n_loc * (13 * largest * rsvd_ell + 4 * dil_side ** 2)
             )
         else:
             resident = 16 * 2 * n_loc * (blocks + largest ** 2)
