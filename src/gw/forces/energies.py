@@ -44,6 +44,8 @@ log = get_logger(__name__)
 #: Largest differences between the run that wrote the slopes of the kernel and this one: of <n|slope_n>, relative to
 #: the largest, and of the attraction, relative or in eV.  Without q + G = 0 the attraction may be close to zero.
 _SAME_ORBITALS, _SAME_SCREENING = 1.0e-4, (0.05, 0.02)
+#: Empty bands closer (Ry) than this to the first omitted one do not mix with the omitted ones.
+_BELOW_BORDER = 1.0
 
 
 def _weights(prep: Preparation) -> tuple:
@@ -274,9 +276,20 @@ def _subtract(z: Stack, first: int, pulls: Stack, row: int) -> None:
 
 
 def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
-    """The stored bands as internal states: their mixing, and the occupied ones with all above."""
-    slope.pairs.append((work.stored.bands, back.rotation(work.stored.bands, back.mixing)))
+    """The stored bands as internal states: mixing among themselves, and with all bands above."""
+    bands, energy = work.stored.bands, work.stored.bands.energy
+    slope.pairs.append((bands, back.rotation(bands, back.mixing)))
     slope.rhs = slope.rhs + back.outside(back.final)
+    # The empty bands mix with the omitted ones too.  Those close to the border count little and make the solve slow.
+    place = np.arange(energy.shape[1])
+    low = (place >= work.prep.n_occ) & (place < bands.count) & (energy < energy.max(axis=1).min() - _BELOW_BORDER)
+    chi, steps = conjugate_gradients(
+        lambda x: back.outside(work.field.shifted(x, bands)),
+        -1.0 * back.outside(back.open * jnp.asarray(low * 1.0)[..., None]),
+        lambda r: back.outside(r * work.field.short_waves), work.prep.mesh,
+        what="mixing of the empty bands with the omitted ones")
+    slope.pairs.append((bands, chi))
+    work.prep.receipt.setdefault("steps_border", []).append(steps)
 
 
 # ---------------------------------------------------------------------------

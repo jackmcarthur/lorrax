@@ -163,7 +163,7 @@ $$
 D_R(\mu,\nu)=\Bigl\vert\frac1{N_k}\sum_{cvk}e^{ikR}\,\psi_{ck}(r_\mu)\,A_{cvk}\,\psi^*_{vk}(r_\nu)\Bigr\vert^2 ,
 $$
 
-with $w_x=2$ for the singlet and $W_R=\sum_qe^{iqR}W_q(0)$. $D$ is the *pair distribution*: the electron at the point $r_\mu$,
+with $w_x=2$ for the singlet, 1 for spinors, and $W_R=\sum_qe^{iqR}W_q(0)$. $D$ is the *pair distribution*: the electron at the point $r_\mu$,
 the hole at $r_\nu$, and $R$ between their cells. A mixture has the average of $\rho^\dagger V\rho$ and of $D$. `bse.bse_gradient`
 writes both terms as functions of $\psi$ and $W$, and JAX differentiates them,
 

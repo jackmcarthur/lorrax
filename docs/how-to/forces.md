@@ -5,7 +5,7 @@ and for excited electrons and holes ([theory, accuracy, limits](../theory/rpa-fo
 
 ## What the run needs {#needs}
 
-- **DFT.** PBE, scalar orbitals, a gap, norm-conserving pseudopotentials with nonlocal projectors. The SCF and the
+- **DFT.** PBE, one spin channel or spinors with spin–orbit coupling, a gap, norm-conserving pseudopotentials with nonlocal projectors. The SCF and the
   NSCF run use the same k grid, and it contains Γ. Set `tprnfor = .true.` in the SCF run for the DFT forces.
   Excited states need a WFN made with `nosym = .true.` and `noinv = .true.`, for the whole chain.
 - **GW.** One-shot, tangential W, the band tail on (INI: `qp_solver = one_shot_dft`, `compute_mode = tangential`). Stored

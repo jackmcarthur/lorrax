@@ -257,12 +257,17 @@ def _distinct(arrays) -> tuple:
 
 
 class Backward:
-    """Sums the terms of one energy: what the internal bands, ``mixing`` and ``final``, have to follow."""
+    """Sums the terms of one energy: what the internal bands have to follow.
+
+    ``mixing``: changes of the stored bands among themselves; ``final``: of the occupied ones into all others; ``open``:
+    of all stored bands, of which only those of the empty bands into the omitted ones are left to do.
+    """
 
     def __init__(self, stored: StoredBands):
         self.stored, bands = stored, stored.bands
         self.mixing = zeros((*bands.energy.shape, bands.energy.shape[1]), FACE, stored.mesh)
         self.final = jnp.zeros_like(stored.occupied.rows)
+        self.open = jnp.zeros_like(bands.rows)
 
     def add(self, terms, matrices, outer: Outer) -> None:
         """``matrices``: a :class:`gw.forces.preparation.Stack` between fields, weights of q included."""
@@ -282,10 +287,11 @@ class Backward:
                     self.mixing = add_mixing(self.mixing, overlaps(bands.rows, t_bands, mesh), bands.energy,
                                              scale * bands.pad(turn(x)), scale * bands.pad(turn(dx)), mesh)
                     self.final = self.final + t_occupied * jnp.asarray(scale * s.occupied.pad(turn(x)))[..., None]
+                    self.open = self.open + t_bands * jnp.asarray(scale * bands.pad(turn(x)))[..., None]
                 for x, dx, rows in zip(f, df, y):
                     outer.add(rows, *(scale * np.conj(outer.orbitals.pad(turn(w))) for w in (x, dx)))
                 # A rank that ran out of memory fails here; else the others wait for it in a collective.
-                jax.block_until_ready((self.mixing, self.final, outer.open))
+                jax.block_until_ready((self.mixing, self.final, self.open, outer.open))
 
     def rotation(self, orbitals: Orbitals, mixing):
         """``chi`` with ``sum_n 2 Re <n|dH|chi_n> = sum_mn mixing[m, n] <n|dH|m>``."""

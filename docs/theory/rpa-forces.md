@@ -17,7 +17,7 @@ bands above them from moments. Energies are in Ry and count from the top of the 
 | $i$; $a$; $n$, $m$ | occupied state; internal state of a sum; outer states: the occupied ones or the carriers. A letter stands for a band and a k point |
 | $\varepsilon_n$, $E_{\rm gap}$, $\Delta$ | DFT energy; DFT gap; lowest transition energy into an omitted band |
 | $p_n$ | weight of a carrier: positive for an electron, negative for a hole |
-| $N_k$, $g_s$ | number of k points, and of q; electrons per orbital, 2 |
+| $N_k$, $g_s$ | number of k points, and of q; electrons per orbital: 2, for [spinors](#spinors) 1 |
 | $v$, $W$ | bare and screened Coulomb interaction |
 | $F_\mu$ | Coulomb-orthonormal potential of interpolation vector $\mu$ at momentum q |
 | $K_q$; $S_q$ | response between the $F$'s, positive; $1-(1+K_q)^{-1}$, that is $v-W$ between the $F$'s |
@@ -304,12 +304,33 @@ So the forces let the basis drop $10^{-5}$ (`preparation._KERNEL_TOL`), where th
 The value that JAX differentiates and the one the energy is made of come from two programs. They agree to about
 $10^{-7}$, and the run refuses above 1 % (`GATE forces_closure`).
 
-### Left out: the border of the stored bands {#border}
+### Spinors {#spinors}
+
+With spin–orbit coupling an orbital has two components $\psi_{is}(r)$ and holds one electron. The fields, $V_{xc}$ of a crystal without
+magnetization and all matrices between interpolation points act on both components alike. Pairs sum over them,
+$\rho_{ai}=\sum_s\psi_{as}^*\psi_{is}$, and three things change:
+
+* The operators of [section 5](#stored) become blocks $T_{st}(r,r')$. The leg at the interpolation point has a component of its own, so there are two rows per
+  point, and four products on the grid instead of one.
+* The coupling itself is in $V_{\rm NL}$ alone, as a complex matrix $D^{st}_{xy}$ between the projectors of an atom. It enters $H$, the force of the projectors and
+  the powers $C_m^{st}$ in the closure. The functions $\beta_x$ are real, so real and imaginary parts of $f_s$ and $g_t$ obey
+  ${\rm Re}\sum f_s^*C^{st}g_t=\sum_{PQ}f_PC'_{PQ}g_Q$ with $C'=\begin{pmatrix}{\rm Re}\,C&-{\rm Im}\,C\\{\rm Im}\,C&{\rm Re}\,C\end{pmatrix}$, and the code differentiates that form.
+* Time reversal is $i\sigma_y$ with complex conjugation. It still turns $\rho_{ai}$ into its conjugate, so one half of every complex term is enough as before, and the
+  matrices of $q=-q$ stay real. The orbitals cannot be made real at $\Gamma$, however, so the short way of real functions is closed to them.
+
+### The border of the stored bands {#border}
 
 When an atom moves, stored empty bands mix with the omitted ones. The closure over all bands does not notice, but
-the stored moments do. So the difference of the two changes, by the part in which the internal electron crosses
-the border from a stored to an omitted band. The code leaves this part out on purpose. Every error in the
-[accuracy tables](#accuracy) contains it: 0.4 to 1.7 % for the $E_c$ force, about 1 % for the carriers.
+the stored sums and moments do: a stored band $a$ counts with its exact weight, an omitted one with the cubic polynomial of the tail functional. Let
+$\vert O_a\rangle$ be what the terms of the stored bands leave on band $a$, $\sum g(\varepsilon_a)\,T\,\vert a\rangle$ over all times and powers. Then
+
+$$
+(H-\varepsilon_a)\vert y_a\rangle=-P\,\vert O_a\rangle,\qquad dE=\sum_a2\,{\rm Re}\,\langle a\vert dH\vert y_a\rangle ,
+$$
+
+with $P$ on the omitted bands. One linear solve serves all empty bands, and those less than 1 Ry below the border are left out: they count little and
+would make it slow. The part is 0.3 to 1.3 % of the $E_c$ force in the two-atom cells and 3 % in the MoS₂ sheet, 4.5 % there with 400 instead of 240
+stored bands. Without it the error grows with the number of bands.
 
 ## 7 States and energies follow the atoms {#following}
 
@@ -335,7 +356,7 @@ derivative takes the place of the quotient.
 | occupied, outer | all empty states | source $\vert R_i\rangle$ of the [response problem](#response) |
 | stored, internal | each other | (RF 17) with $O=T$ |
 | occupied, internal | omitted bands | source $\vert R_i\rangle$ |
-| stored and empty, internal | omitted bands | [left out](#border) |
+| stored and empty, internal | omitted bands | [one linear solve](#border) |
 | carriers | all bands | [on their page](exciton-forces.md#following) |
 
 ## 8 One response problem for all atoms {#response}
@@ -415,12 +436,19 @@ $2\times2\times2$ k points or a similar grid:
 
 | cell | $E_c$ | $E_x-E_{xc}$ | sum of the $E_c$ force over the atoms |
 |---|---|---|---|
-| Si | 0.39 % | 0.17 % | 0.00 meV/bohr |
-| GaAs with Ga 3d | 1.35 % | 0.33 % | 0.05 meV/bohr |
-| hBN sheet, truncated Coulomb interaction | 1.69 % | 0.76 % | 2.6 meV/bohr |
+| Si | 0.14 % | 0.17 % | 0.00 meV/bohr |
+| GaAs with Ga 3d | 1.65 % | 0.34 % | 0.34 meV/bohr |
+| hBN sheet, truncated Coulomb interaction | 1.62 % | 0.76 % | 0.15 meV/bohr |
+| MoS₂ sheet, spin–orbit coupling, 240 bands | 1.2 % | 0.3 % | 0.2 meV/bohr |
+| the same with 400 bands | 0.6 % | 0.4 % | 0.3 meV/bohr |
 
 These are shares of each part. Without the cell around Γ the two parts nearly cancel in Si and GaAs: 3.7 and 7.2 meV/bohr are left, against
-DFT forces of 335 and 202, and the errors of 0.3 and 1.5 meV/bohr are 9 and 20 % of that. In hBN the sum is 205 meV/bohr, 0.2 off.
+DFT forces of 335 and 202, and the errors of 0.2 and 1.7 meV/bohr are 5 and 24 % of that. In hBN the sum is 205 meV/bohr, 2.3 off.
+
+The reference for MoS₂ is a separate program with all 10,444 states per k point and plane waves in place of the interpolation vectors: 50 Ry, fully
+relativistic pseudopotentials, $3\times3$ k points, all atoms displaced, slopes along four coordinates. Take such references, not differences of LorraX's own
+energies. The error of the interpolation moves with the atoms: with 1145 points it changes these differences by 6 meV/bohr, that of the
+force by 0.1. Silicon orbitals written as pairs of spinors in random directions give the forces of the scalar run in every printed digit.
 
 With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 150 per occupied band) the $E_c$ force is
 1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
@@ -438,7 +466,6 @@ of 5 q gives the forces of all 9 to 0.001 meV/bohr.
 | the run needs | else |
 |---|---|
 | `w_band_tail = true` and all that it needs: a one-shot RPA run with `compute_mode = tangential`, a PBE start without +U, time reversal, one spin channel | `GATE forces_need_band_tail`, `w_band_tail_*` |
-| scalar orbitals | `GATE forces_scalar` |
 | every band full or empty | `GATE forces_insulator` |
 | a k grid that contains Γ | `GATE forces_kgrid` |
 | norm-conserving pseudopotentials with nonlocal projectors | `GATE forces_projectors` |

@@ -297,7 +297,8 @@ def at_points(rows, spheres: Spheres, meta, mesh):
     flat = np.ravel_multi_index(tuple(np.moveaxis(spheres.g % np.asarray(spheres.grid), -1, 0)), spheres.grid)
     index = plan.compact_box_index_np(np.where(
         spheres.live, flat, plan.full_size + np.arange(flat.shape[1])))
-    return _points_program(mesh, plan, tuple(int(n) for n in basis.lattice), spheres.spins)(rows, *(everywhere(a, mesh) for a in (
+    program = _points_program(mesh, plan, tuple(int(n) for n in basis.lattice), spheres.spins)
+    return program(rows, *(everywhere(a, mesh) for a in (
         index, spheres.k_crys, np.asarray(basis.packed_indices, np.int32), np.asarray(basis.active_mask, float))))
 
 
@@ -386,7 +387,8 @@ class Convolution:
 
     ``A`` ``(n_q, mu, n_G)`` are potentials, one per interpolation point and q; ``V`` and ``G``
     ``(n_k, mu, n_G)`` orbital sums with that point as second argument, for spinors with its component, and the field
-    multiplies all components alike.  ``T`` and ``Y`` come back on the spheres of the orbitals.  The q may be a part of the grid.  Real rows in give real rows back.
+    multiplies all components alike.  ``T`` and ``Y`` come back on the spheres of the orbitals.  The q may be a part of
+    the grid.  Real rows in give real rows back.
     A term ``(c, i, j, w)`` adds ``w V_i A_c`` to ``T_j`` and ``w G_j A_c^*`` to ``Y_i``.
     """
 

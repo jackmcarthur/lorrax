@@ -36,12 +36,8 @@ from common import collectives
 
 from ..band_tail_crystal import everywhere, here
 from .kernel import _plane_waves_program
-from .meanfield import _projector_program, conjugate_gradients
+from .meanfield import _projector_program
 from .planewaves import FACE, REP, ROWS, _compiled, at_points, combine, overlaps, row_products
-
-
-#: Stored bands this far (Ry) below the omitted ones follow the atoms through them.
-_BELOW_BORDER = 1.0
 
 
 def cell_nodes(bvec, kgrid, *, slab: bool, volume: float) -> tuple:
@@ -340,8 +336,7 @@ class Cell:
         """What velocity, wings and energies leave on the stored bands and on the projectors.
 
         Joins ``back`` (:class:`gw.forces.bands.Backward`) as the stored bands do: mixing among themselves, and the
-        occupied ones with all states above.  The empty bands also mix with the omitted ones, by one linear solve: the
-        lowest of them make the static response, and they move with the atoms.
+        occupied ones with all states above.  What the empty bands leave on the omitted ones goes to ``back.open``.
         """
         from distrib_la import adjoint_face
         prep, mesh, field, spheres = self.prep, self.prep.mesh, self.field, self.stored.spheres
@@ -398,14 +393,7 @@ class Cell:
                 projector = projector + np.asarray(here(_projector_program(mesh, n_atoms)(
                     occupied.rows, g, z[:, left], z[:, right], field.momentum, field.coupling, atom)))
         slope.projector = slope.projector + projector
-        # Bands close to the first omitted one count little, and would make the solve slow.
-        low = jnp.asarray(bands.energy < bands.energy.max(axis=1).min() - _BELOW_BORDER)[..., None]
-        chi, steps = conjugate_gradients(
-            lambda x: self.outside(field.shifted(x, bands)), -1.0 * self.outside(opened * low),
-            lambda r: self.outside(r * field.short_waves), mesh,
-            what="mixing of the empty bands with the omitted ones")
-        slope.pairs.append((bands, chi))
-        prep.receipt["steps_cell"] = steps
+        back.open = back.open + opened
         back.final = back.final + of_occupied
         opened = opened + combine(_select_program(
             mesh, (self.n_k, bands.rows.shape[1], occupied.rows.shape[1]))(), of_occupied, mesh)

@@ -140,6 +140,7 @@ nav:
       - Charge zeta fit (route G): architecture/zeta_fit_mubatch.md
       - Fractional chi0 response face: architecture/fractional_chi0_response_face.md
       - Tangential W (implementation): architecture/tangential_model.md
+      - Force code, layout and order: architecture/forces.md
       - Tangential W for bispinor sectors: architecture/bispinor_tangential_w.md
       - Four-current wiring: architecture/four_current_wiring.md
       - Iterative eigensolvers: architecture/iterative_eigensolvers.md
