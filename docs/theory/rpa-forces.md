@@ -455,10 +455,10 @@ With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 15
 the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.5 % off in the median.
 
 The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the sum, and the code does not remove it. In a
-two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells of 16 atoms, Si
-and GaAs, folded from the 2-atom ones and with their atoms in another order, give the force of the small cell on
-every atom to 0.04 %. So does an MoS₂ sheet of 108 atoms at $\Gamma$, compared with the 3-atom cell with
-$6\times6\times1$ k points and its 12 symmetry operations. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge
+two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells folded from the small ones and with their atoms in another order
+give the $E_c$ force of the small cell on every atom to 0.02 % (Si, 16 atoms), 0.6 % (GaAs, 16 atoms) and 0.13 % (MoS₂, 108 atoms at $\Gamma$ against 3 atoms with
+$6\times6\times1$ k points and 12 symmetry operations), that of $E_x-E_{xc}$ to 0.02 % or better. The difference comes from the bands within 1 Ry of the
+[border](#border), which are not the same in both cells. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge
 of 5 q gives the forces of all 9 to 0.001 meV/bohr.
 
 ## 11 Limits {#limits}

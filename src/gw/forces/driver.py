@@ -11,6 +11,10 @@ from common.units import BOHR_TO_ANG, RYD_TO_EV
 log = get_logger(__name__)
 #: Difference (eV) between the exciton energy here and in the BSE run from which on the latter had other band energies.
 _OTHER_ENERGIES = 0.2
+#: With stored bands that end lower (eV above the valence edge) the closure can miss more than 2 % of the E_c force.
+_LOWEST_EDGE = 45.0
+#: Largest sum of the forces over the atoms, as a share of their size, that still fits an error of about 2 %.
+_NET_FORCE = 0.05
 
 
 def forces_enabled(config) -> bool:
@@ -140,11 +144,12 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
     note = (f"{prep.levels.n_stored} stored bands and the closure above them, {prep.n_mu} interpolation "
             f"points, {len(work.rule.nu)} frequencies, {len(work.rule.tau)} times")
 
+    check_edge(float(prep.energy[:, -1].min()) * RYD_TO_EV)
+
     def gradient(label, slope):
         found = work.field.force(slope)
         prep.lap(f"response, {label}")
-        size, net = (1000.0 * RYD_TO_EV * float(np.abs(x).max()) for x in (found, found.sum(axis=0)))
-        log.info(f"  {label}: largest component {size:.2f} meV/bohr, sum over the atoms {net:.3f}")
+        check_net_force(label, 1000.0 * RYD_TO_EV * found)
         return found
     if group.rpa:
         e_c, slope = rpa_correlation(work)
@@ -187,6 +192,26 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
     log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
     out["receipt"] = prep.receipt
     return out
+
+
+def check_edge(edge: float) -> None:
+    """Says where the stored bands end; ``edge`` in eV above the valence edge."""
+    log.info(f"  stored bands up to {edge:.1f} eV above the valence edge")
+    if edge < _LOWEST_EDGE:
+        log.warning(
+            f"forces: the stored bands end {edge:.0f} eV above the valence edge, and the force of E_c can be more than "
+            "2 % off; raise number_bands to about 55 eV and choose the interpolation points for these bands")
+
+
+def check_net_force(label: str, force) -> None:
+    """Forces ``(n_at, 3)`` in meV/bohr cancel over the atoms.  Symmetry can hide an error; a large sum shows one."""
+    size, net = (float(np.sqrt(np.mean(x**2))) for x in (force, force.sum(axis=0)))
+    log.info(f"  {label}: largest component {np.abs(force).max():.2f} meV/bohr, sum over the atoms "
+             f"{np.abs(force.sum(axis=0)).max():.3f}, {100.0 * net / max(size, 1.0e-12):.1f} % of the mean size")
+    if size > 1.0 and net > _NET_FORCE * size:
+        log.warning(
+            f"forces: the {label} sums to {100.0 * net / size:.0f} % of its size over the atoms, not to zero; choose "
+            "the interpolation points for the stored bands of this run, or with a smaller tolerance")
 
 
 def _refuse_unfitted(p, fitted: int) -> None:

@@ -8,8 +8,8 @@ and for excited electrons and holes ([theory, accuracy, limits](../theory/rpa-fo
 - **DFT.** PBE, one spin channel or spinors with spin–orbit coupling, a gap, norm-conserving pseudopotentials with nonlocal projectors. The SCF and the
   NSCF run use the same k grid, and it contains Γ. Set `tprnfor = .true.` in the SCF run for the DFT forces.
   Excited states need a WFN made with `nosym = .true.` and `noinv = .true.`, for the whole chain.
-- **GW.** One-shot, tangential W, the band tail on (INI: `qp_solver = one_shot_dft`, `compute_mode = tangential`). Stored
-  bands up to about 40 eV above the occupied states, and 60 to 150 interpolation points per occupied band ([accuracy](../theory/rpa-forces.md#accuracy)):
+- **GW.** One-shot, tangential W, the band tail on (INI: `qp_solver = one_shot_dft`, `compute_mode = tangential`), with the
+  [settings below](#settings):
 
 ```toml
 [gw]
@@ -19,6 +19,28 @@ number_bands         = 60      # an example; number_bands_sigma does not enter t
 w_band_tail          = true
 write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the band tail reads
 ```
+
+## Settings for any insulator {#settings}
+
+1. **Stored bands up to 55 eV above the valence edge**, no more. Their number follows from the volume of the cell alone, about one orbital per 5 bohr³
+   in a solid and per 6 to 7 in a sheet with its vacuum, and twice that for spinors. Let the NSCF run make a few more, then count them in the WFN.
+2. **Interpolation points by tolerance, for exactly these bands:** `lorrax interp-points` with `p_tolerance = 5.0` (meV) and the `number_bands` of the run. Never raise
+   `number_bands` with old points: with 1 to 2 points per band the $E_c$ force of silicon was 1 to 11 % off, although more bands were stored.
+3. **Everything else stays at its default.** Frequencies and times follow from the gap.
+4. **Look at what the run says about itself:** the edge of the stored bands, and the sum of each force over the atoms, which should vanish. The run warns below
+   45 eV and above 5 % of the mean force. Symmetry can make the sum zero, and a small sum does not prove the $E_c$ part.
+5. **Repeat the ground-state pass once with `p_tolerance = 2.0`.** The change is the error of the points. It costs minutes, because nothing before W is needed.
+
+These settings, none adjusted, against exact derivatives in four cells with displaced atoms (soft, with a 3d shell, a polar sheet, a sheet with 4s4p semicore and
+spin–orbit coupling):
+
+| error of | Si | GaAs | hBN sheet | MoS₂ sheet |
+|---|---|---|---|---|
+| $E_x-E_{xc}$ | 0.1 % | 1.0 % | 1.1 % | 0.4 % |
+| $E_c$ | 0.04 % | 1.6 % | 2.2 % | 0.2 % |
+| electrons and holes | 1.9 % (3.1 and 2.5 eV deep), 2.4 % (2.8 eV) | | 0.3, 0.1, 1.9 % (2.6, 3.7, 5.3 eV) | gap at K: 3 of 88 meV/bohr |
+| for comparison, bands to 30 eV, 10 points per band: $E_c$ | 0.2 % | 1.7 % | 4.6 % | 0.1 % |
+| bands to 45 eV, 5 points per band: $E_x-E_{xc}$ | 4.4 % | 7.4 % | 0.8 % | 1.9 % |
 
 ## Ground state {#ground}
 
@@ -99,7 +121,7 @@ broaden every pair ([why](../theory/exciton-forces.md#rule)).
 
 About 100 atoms with 28,000 interpolation points fit on four nodes with 16 A100. The number of GPUs must be a square.
 Take the nodes with 80 GB per GPU and `memory_per_device_gb = 70` for the force pass: then the matrices stay on the GPUs between the
-stages. A sheet of 108 atoms took 6 minutes for the ground state and 8 for the lowest exciton level, 13 for both in one run
+stages. A sheet of 108 atoms took 6 minutes for the ground state and 8 for the lowest exciton level, 13 for both in one run, and 16.5 on cards with 40 GB (`memory_per_device_gb = 34`)
 ([steps](../theory/rpa-forces.md#cost)). One node holds the force pass as well, but takes several times as long. Start with 16 atoms, or with `forces_only` on the final cell: it stops before W.
 
 For excitons the GW run before is the larger one, because the BSE needs its self-energies: 18 minutes for that sheet on the same GPUs, with

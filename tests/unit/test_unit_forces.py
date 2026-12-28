@@ -890,6 +890,20 @@ def test_small_weights_go_to_the_others():
     np.testing.assert_allclose(without_small(same), same)
 
 
+def test_a_run_judges_its_own_settings(caplog):
+    from gw.forces import driver
+
+    def warned(check, *args):
+        caplog.clear()
+        check(*args)
+        return any(r.levelname == "WARNING" for r in caplog.records)
+    force = np.array([[10.0, 0.0, 0.0], [-9.9, 0.0, 0.0]])
+    assert not warned(driver.check_edge, 55.0) and warned(driver.check_edge, 30.0)
+    assert not warned(driver.check_net_force, "force", force)
+    assert warned(driver.check_net_force, "force", force * [[1.0], [0.8]])
+    assert not warned(driver.check_net_force, "force", 1.0e-3 * np.eye(2, 3))    # zero by symmetry
+
+
 def test_weights_above_the_fitted_bands():
     from gw.forces import driver
     p = np.zeros((2, 9))
