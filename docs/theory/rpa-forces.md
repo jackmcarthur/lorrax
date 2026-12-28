@@ -206,7 +206,7 @@ $$
 and a constant, averaged over the cell of the q grid around Γ. The file adds it to the $E_c$ part. On a coarse grid it matters
 more than the other parts. In the displaced silicon cell of [section 10](#accuracy) with $2\times2\times2$ k points its slope is
 52 meV/bohr. That of the rest of $E_c$ is −65, and that of $E_x-E_{xc}+E_c$ without it −1.5. It falls as $1/N_k$, and in a
-supercell at Γ as one over the number of cells. In the hBN sheet with $3\times3$ k points it is 6 of 81 meV/bohr.
+supercell at Γ as one over the number of cells (in a sheet as $N_k^{-3/2}$ on a fine mesh). In the hBN sheet with $3\times3$ k points it is 6 of 81 meV/bohr.
 
 The slope needs none in $(1+K)^{-1}w$. At fixed $t_\beta=(1+K)^{-1}w_\beta$,
 

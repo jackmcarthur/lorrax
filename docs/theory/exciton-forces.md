@@ -137,8 +137,10 @@ exciton not at all ([section 5](#kernel)). It matters most in a sheet, where scr
 | Si, $2\times2\times2$ | 0.10 eV | 1.0 % | 0.3 % |
 | hBN sheet, $3\times3$ | 2.51 eV | 19 % | 0.1 % |
 
-The reference is the difference of LorraX's `eqp0.dat` with `head_correction` on and off at displaced atoms. The head falls as
-$N_k^{-1/3}$ in a crystal and as $N_k^{-1/2}$ in a sheet.
+The reference is the difference of LorraX's `eqp0.dat` with `head_correction` on and off at displaced atoms. In a crystal the
+head and its slope fall as $N_k^{-1/3}$. In a sheet $v(q)q^2\propto q$. The gap still falls as $N_k^{-1/2}$, because of
+$\langle v\rangle$ in the second part of (EF 9), but that does not depend on the atoms. The slope falls as $N_k^{-1}$ once the
+mesh is finer than the inverse screening length, and more slowly before (about $N_k^{-0.4}$ between $3\times3$ and $12\times12$ in hBN).
 
 ## 5 Exchange and attraction {#kernel}
 
