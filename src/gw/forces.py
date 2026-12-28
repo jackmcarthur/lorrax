@@ -1,7 +1,8 @@
 """The forces a GW run writes: deck keys ``rpa_forces`` and ``gw_density_file``.
 
-* ``rpa_forces``: minus the gradient of the RPA correlation energy, to ``rpa_forces.dat``
-  (:func:`gw.rpa_forces.rpa_gradient`).
+* ``rpa_forces``: what the RPA energy at the PBE orbitals adds to the forces of the DFT run, to
+  ``rpa_forces.dat``: minus the gradients of ``E_x - E_xc`` and of the RPA correlation energy
+  (:func:`gw.rpa_forces.exchange_gradient`, :func:`gw.rpa_forces.rpa_gradient`).
 * ``gw_density_file``: minus the gradient of ``sum_k Tr[P_k H_GW]``, one row per atom, to
   ``gw_density_forces.dat`` (:mod:`gw.sigma_density`).  ``P`` comes from the file: an HDF5 file with a
   dataset ``density`` ``(n_k, n, n)`` between the lowest ``n`` bands, or a BerkeleyGW
@@ -75,13 +76,14 @@ def read_density(path: str, state: int, *, n_occ: int, k_crys, mesh) -> tuple:
     return density[d.argmin(axis=1)], name
 
 
-def write_forces(path, wfn, forces, header) -> None:
-    """Forces ``(n_at, 3)`` in Ry / bohr as eV / Angstrom, one row per atom.  Rank 0."""
+def write_forces(path, wfn, forces: dict, header) -> None:
+    """``forces``: blocks ``(n_at, 3)`` in Ry / bohr by name, side by side as eV / Angstrom.  Rank 0."""
     from file_io.tangential_store import atomic_write_text
+    table = np.concatenate(list(forces.values()), axis=1) * RYD_TO_EV / BOHR_TO_ANG
     rows = [f"# {line}" for line in header]
-    rows.append("# atom    Z            F_x            F_y            F_z   (eV/Angstrom)")
-    for i, (z, f) in enumerate(zip(np.asarray(wfn.atom_types), forces * RYD_TO_EV / BOHR_TO_ANG)):
-        rows.append(f"{i + 1:6d} {int(z):4d} {f[0]:14.6f} {f[1]:14.6f} {f[2]:14.6f}")
+    rows.append("# atom    Z" + "".join(f"{name + ' (x, y, z)':>45s}" for name in forces))
+    for i, (z, f) in enumerate(zip(np.asarray(wfn.atom_types), table)):
+        rows.append(f"{i + 1:6d} {int(z):4d}" + "".join(f" {x:14.6f}" for x in f))
     atomic_write_text(Path(path), "\n".join(rows) + "\n")
 
 
@@ -94,7 +96,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
     """Both stages, as the deck asks; the gradients (Ry / bohr) by name."""
     from common.collectives import process_rank
     from .rpa_energy import Preparation, rpa_energy
-    from .rpa_forces import rpa_gradient
+    from .rpa_forces import exchange_gradient, rpa_gradient
     group, out, root = config.forces, {}, int(process_rank()) == 0
     prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source,
                        mesh_xy=mesh_xy, n_nu=group.frequencies, keep_fields=True)
@@ -102,12 +104,18 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
             f"interpolation points, {len(prep.rule.nu)} frequencies")
     if group.rpa:
         energy = rpa_energy(prep, derivative=True)
-        out["rpa"], _ = rpa_gradient(energy)
+        correlation, _ = rpa_gradient(energy)
         _release(energy.families)
+        exchange, _, e_x = exchange_gradient(prep)
+        out.update(rpa=exchange + correlation, rpa_exchange=exchange, rpa_correlation=correlation)
         if root:
-            write_forces("rpa_forces.dat", wfn, -out["rpa"], (
-                "Forces of the RPA correlation energy at the PBE orbitals",
-                f"E_c = {energy.energy_ry * RYD_TO_EV:.6f} eV per cell; {note}"))
+            write_forces("rpa_forces.dat", wfn, {
+                "to add to the DFT forces": -out["rpa"], "of E_x - E_xc[DFT]": -exchange,
+                "of E_c[RPA]": -correlation}, (
+                "Forces of the RPA energy at the PBE orbitals, eV/Angstrom: E_DFT - E_xc + E_x + E_c.",
+                "Not in the file: the forces of the DFT run itself.",
+                f"E_c = {energy.energy_ry * RYD_TO_EV:.6f} eV per cell, E_x = {e_x * RYD_TO_EV:.6f} "
+                "eV without its q + G = 0 term (a constant)", note))
     if group.density_file:
         from .rpa_rows import read_spheres
         from .sigma_density import density_energy, density_gradient
@@ -118,8 +126,8 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
         out["density"], _ = density_gradient(value)
         _release(value.families)
         if root:
-            write_forces("gw_density_forces.dat", wfn, -out["density"], (
-                f"Minus the gradient of Tr[P (H_KS - V_xc + Sigma)]: {name} of "
+            write_forces("gw_density_forces.dat", wfn, {"force": -out["density"]}, (
+                f"Minus the gradient of Tr[P (H_KS - V_xc + Sigma)], eV/Angstrom: {name} of "
                 f"{group.density_file}",
                 "states and their energies held fixed; no derivative of an electron-hole kernel",
                 f"Sigma_c {value.correlation * RYD_TO_EV:.6f} eV, Sigma_x "
