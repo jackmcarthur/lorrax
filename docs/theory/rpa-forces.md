@@ -223,11 +223,10 @@ plane-wave sphere too: Ga 3d at 40 Ry gains 0.28 eV of $E_c$ from them, and hard
 * `gw_density_file` needs a WFN without crystal symmetry: symmetry partners of a q act differently
   on a single state. `rpa_forces` accepts any and averages over the space group.
 * `rpa_forces.dat` leaves out the forces of the DFT run itself: add them.
-* **Exciton forces need two more terms.** For $\Omega=\langle A\vert H_{\rm BSE}\vert A\rangle$ the density matrix gives the
-  quasiparticle part. Missing are the change of the kernel, whose static $W$ enters (RF 6) as one more
-  frequency $\nu=0$ with $L$ built from the exciton amplitude, and the mixing of occupied with empty
-  states in $A$, one more right-hand side of (RF 4). Rotations inside the window of the BSE
-  drop out, because $\Omega$ is stationary in $A$.
+* **$dJ/dR$ is not yet a force.** It holds the states and the energies in $\Sigma_c$ fixed. For the force of an
+  exciton, or of the many excitons that light makes, the density matrix has to be that of quasiparticle
+  states, the energies move, and the attraction adds two terms, all at the cost of one pass:
+  [forces of excitons made by light](exciton-forces.md).
 
 ## 8 $\Sigma_c$ between low and high states {#low-high}
 
