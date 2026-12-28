@@ -377,4 +377,5 @@ def test_moving_states_turn_a_matrix_into_a_slope(mixed):
     source = g[~filled][:, filled] - g[filled][:, ~filled].conj().T
     pairs = d[~filled][:, filled] / (e[filled][None] - e[~filled][:, None])
     slope = np.real(np.sum(t * d.T)) + 2.0 * np.real(np.sum(pairs.conj() * source))
-    assert slope == pytest.approx((value(1e-4) - value(-1e-4)) / 2e-4, rel=1e-6)
+    wide, narrow = ((value(h) - value(-h)) / (2.0 * h) for h in (1e-3, 5e-4))
+    assert slope == pytest.approx((4.0 * narrow - wide) / 3.0, rel=1e-8)
