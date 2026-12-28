@@ -252,14 +252,13 @@ class Closure:
         self._agrees(float(value), pulls, row)
         b_bar, c_bar = np.concatenate(b_bar), np.concatenate(c_bar)
         b_bar[:, :beta_bar.shape[1]] += beta_bar                    # V_NL psi in the tables
-        force, potential = np.zeros((self.share.n_atoms, 3)), jnp.zeros(grid)
-        for a, z, args in self.own:
-            if a is not None:                                       # a place behind the last atom
-                df, dv = self.backward(z, self.v0, jnp.asarray(b_bar[a]), jnp.asarray(c_bar[a]),
-                                       self.momentum, *args)
-                force[a], potential = np.asarray(df), potential + dv
-        force, potential = (np.asarray(collectives.psum_replicate(np.asarray(x), mesh))
-                            for x in (force, potential))
+        force, potential = np.zeros((self.share.n_atoms, 3)), np.zeros(grid)
+        for a, z, args in self.own:                                 # every rank runs the same programs
+            df, dv = self.backward(z, self.v0, jnp.asarray(b_bar[a or 0]), jnp.asarray(c_bar[a or 0]),
+                                   self.momentum, *args)
+            if a is not None:                                       # else a place behind the last atom
+                force[a], potential = np.asarray(df), potential + np.asarray(dv)
+        force, potential = (np.asarray(collectives.psum_replicate(x, mesh)) for x in (force, potential))
         return opened, slope, (v_bar + potential).reshape(-1), force
 
     def _agrees(self, value: float, pulls, row: int) -> None:

@@ -72,7 +72,8 @@ class Stack:
                 for l in used if len(used) else (0,):               # rows of zeros are written too
                     x = self.get(l, rows)
                     if total is None:
-                        total = jnp.zeros_like(x, shape=(len(w), *x.shape))
+                        total = jnp.zeros((len(w), *x.shape), x.dtype,
+                                          device=NamedSharding(prep.mesh, P(None, *FACE)))
                     total = _axpy_program(prep.mesh)(total, jnp.asarray(w[:, l]), x)
                 for i in range(len(w)):
                     out.put(r0 + i, rows, total[i])

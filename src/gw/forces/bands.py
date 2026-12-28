@@ -27,7 +27,7 @@ from common import collectives
 
 from .planewaves import (
     FACE, REP, Convolution, Orbitals, _compiled, combine, everywhere, load_orbitals, overlaps, part,
-    read_spheres)
+    read_spheres, zeros)
 from .quadrature import N_POWERS, CarrierRule, channels
 
 
@@ -132,7 +132,7 @@ class Outer:
         self.orbitals, self.mesh = orbitals, mesh
         self.by_point = collectives.transpose_xy(orbitals.points, mesh)
         n_k, n = orbitals.energy.shape
-        self.mixing = jnp.zeros_like(orbitals.points, shape=(n_k, n, n))
+        self.mixing = zeros((n_k, n, n), FACE, mesh)
         self.open = jnp.zeros_like(orbitals.rows)
 
     def add(self, rows, f, df) -> None:
@@ -207,7 +207,7 @@ class Backward:
 
     def __init__(self, stored: StoredBands):
         self.stored, bands = stored, stored.bands
-        self.mixing = jnp.zeros_like(bands.points, shape=(*bands.energy.shape, bands.energy.shape[1]))
+        self.mixing = zeros((*bands.energy.shape, bands.energy.shape[1]), FACE, stored.mesh)
         self.final = jnp.zeros_like(stored.occupied.rows)
 
     def add(self, terms, matrices, outer: Outer) -> None:

@@ -32,6 +32,11 @@ FACE = P(None, "x", "y")
 REP = P()
 
 
+def zeros(shape, spec, mesh):
+    """Complex zeros, split like ``spec`` from the start (``zeros_like`` of another shape is not)."""
+    return jnp.zeros(shape, jnp.complex128, device=NamedSharding(mesh, spec))
+
+
 # ---------------------------------------------------------------------------
 # Products with matrices
 # ---------------------------------------------------------------------------
