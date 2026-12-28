@@ -137,7 +137,9 @@ along, over all bands; that is the linear response of the DFT ground state, noth
 changes which function it is, and how close it is to nature. It makes the slope harder, because
 $\Sigma$ then answers to its own change. Diagonalizing $H_{\rm GW}$ in a block of bands is neither needed nor
 sufficient: it gives another $P$, that of the new states between the DFT bands, and the motion of the
-block is still in (RF 4c).
+block is still in (RF 4c). The conserving approximations of Baym and Kadanoff answer another question,
+how $G$ moves in real time. What one-shot GW does inherit is the DFT response: where the DFT gap nearly closes,
+states mix with the weight 1/gap, although the GW gap may be wide.
 
 ## 3 Why the cut at band $P$ does not enter {#cut}
 
@@ -250,10 +252,10 @@ one-shot GW gap between the band edges, exact values from energies in displaced 
 | | $\Sigma_c+\Sigma_x$ | 53 % | 0.24 % | 0.26 | 0.002 |
 | | whole GW energy | 3.6 % | 0.31 % | 1.28 | 0.011 |
 
-In silicon the energy at which $\Sigma_c$ is read corrects the whole by 0.77 eV/bohr, and the motion of the states takes
-0.09 back. In GaAs the two are 0.43 and -0.38 eV/bohr and almost cancel.
-The motion of the states changes the parts by much more than the whole, because GW and DFT states are alike. $\partial J_c/\partial\varepsilon_n$ agrees with differences to 0.1 % in
-silicon and 0.8 % in GaAs.
+In silicon the energy at which $\Sigma_c$ is read corrects the whole by 0.77 eV/bohr, and the motion of the
+states takes 0.09 back. In GaAs the two are 0.43 and -0.38 eV/bohr and almost cancel. The motion of the states
+changes the parts by much more than the whole, because GW and DFT states are alike.
+$\partial J_c/\partial\varepsilon_n$ agrees with differences to 0.1 % in silicon and 0.8 % in GaAs.
 
 By symmetry the forces in a 16-atom silicon cell vanish: 0.1 meV/bohr is left. The irreducible k
 points give the forces of the full grid to $10^{-4}$ eV/Å.
