@@ -1821,6 +1821,13 @@ def project_hl_ppm_1q_tiled(
 # High-level builder: streams 1 q at a time from ZetaG or ZetaLoader -> PPMBuildResult
 # ---------------------------------------------------------------------------
 
+def _live_zeta_room_kw(z_reader, room_bytes: int | None) -> dict:
+    """Return ``{'room_bytes': int(room_bytes)}`` iff ``z_reader.materialize_1q_zeta`` accepts it."""
+    if room_bytes is not None and "room_bytes" in inspect.signature(z_reader.materialize_1q_zeta).parameters:
+        return {"room_bytes": int(room_bytes)}
+    return {}
+
+
 def _open_hl_zeta_reader(zeta_source, *, meta, mesh_xy):
     """Return ``(ctx_manager, is_live_zeta_g)`` for either live ``ZetaG`` or ``zeta_q.h5`` path."""
     if zeta_source is None:
@@ -1880,13 +1887,16 @@ def _should_stage_shared_poles_on_host(
     n_q: int,
     mu_pad: int,
     mesh_xy: Mesh,
-    w0_is_staged: bool,
+    w0_is_staged: bool = False,
     pole_batch_size: int | None = None,
     force_stage_poles: bool = False,
-    room_bytes: int | None = None,
+    room_bytes: int | float | None = None,
     stage_plan=None,
+    extra_matrices: int = 1,
+    room_fraction: float = 0.30,
+    allow_cpu_budget_check: bool = False,
 ) -> bool:
-    """True when storing ``(K, n_q, mu_pad, mu_pad)`` resident on device would risk HBM OOM."""
+    """True when storing ``(K + extra_matrices, n_q, mu_pad, mu_pad)`` resident on device would risk HBM OOM."""
     if force_stage_poles or w0_is_staged:
         return True
     if pole_batch_size is not None and int(pole_batch_size) < int(n_poles):
@@ -1895,14 +1905,18 @@ def _should_stage_shared_poles_on_host(
         return True
     ranks = max(1, int(mesh_xy.devices.size))
     is_accel = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
-    if not is_accel:
+    if not is_accel and not allow_cpu_budget_check:
         return False
-    from common.stage_plan import resolve_room
-    room, _ = resolve_room("hl_ppm shared poles", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes, shared=True)
-    if room <= 0:
+    if room_bytes is not None and stage_plan is None:
+        room = float(room_bytes)
+    else:
+        from common.stage_plan import resolve_room
+        room_i, _ = resolve_room("hl_ppm shared poles", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes, shared=True)
+        room = float(room_i)
+    if room <= 0.0:
         return True
-    total_bytes = float(n_poles + 1) * float(n_q) * float(mu_pad * mu_pad * 16) / float(ranks)
-    return total_bytes > 0.30 * float(room)
+    total_bytes = float(int(n_poles) + int(extra_matrices)) * float(n_q) * float(mu_pad * mu_pad * 16) / float(ranks)
+    return total_bytes > float(room_fraction) * room
 
 
 def _load_zeta_1q_host(
@@ -1929,7 +1943,7 @@ def _load_zeta_1q_host(
 
     if is_live_zeta_g:
         params = inspect.signature(z_reader.materialize_1q_zeta).parameters
-        extra_kw = {"room_bytes": int(room_bytes)} if (room_bytes is not None and "room_bytes" in params) else {}
+        extra_kw = _live_zeta_room_kw(z_reader, room_bytes)
         if "to_host" in params:
             raw_shards = z_reader.materialize_1q_zeta(zq, to_host=True, **extra_kw)
         else:
@@ -2316,11 +2330,7 @@ def build_hl_ppm_poles(
                 use_host_zeta = _should_stream_zeta_from_host(
                     max_ng_pad, mu_pad, mesh_xy, stage_plan=stage_plan, force_host_zeta=force_host_zeta,
                 )
-                _live_zeta_kw = (
-                    {"room_bytes": entry_room_bytes}
-                    if (is_live_zeta_g and "room_bytes" in inspect.signature(z_reader.materialize_1q_zeta).parameters)
-                    else {}
-                )
+                _live_zeta_kw = _live_zeta_room_kw(z_reader, entry_room_bytes) if is_live_zeta_g else {}
 
                 tail_desc = (
                     f"core {max_ng_act}/{max_ng_full} (E_core={e_core_eff:.1f} Ry + "

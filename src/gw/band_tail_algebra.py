@@ -105,21 +105,16 @@ def _top_program(mesh):
 
 
 @lru_cache(maxsize=4)
-def _norm_bound_program(mesh):
-    from lxkit import ordered_psum
+def weakest_scale_program(mesh):
+    """Per-q unitarily- and pad-invariant screening diagnostic ``1 - s(I - C)`` on ``_FACE``.
 
-    def local(a):
-        if int(a.shape[1]) == 0 or int(a.shape[2]) == 0:
-            return jnp.zeros(a.shape[0], dtype=jnp.float64)
-        bad = lax.pmax(jnp.any(~jnp.isfinite(a), axis=(1, 2)).astype(jnp.int32), ("x", "y")) != 0
-        scale = lax.pmax(jnp.max(jnp.where(jnp.isfinite(a), jnp.abs(a), 0.0), axis=(1, 2)),
-                         ("x", "y"))
-        pos = (scale > 0.0) & (~bad)
-        safe = jnp.where(pos, scale, 1.0)
-        scaled = a / safe[:, None, None]
-        sq = ordered_psum(jnp.sum(jnp.real(scaled * jnp.conj(scaled)), axis=(1, 2)), ("x", "y"))
-        norm = safe * jnp.sqrt(jnp.maximum(sq, 0.0))
-        return jnp.where(bad, jnp.nan, jnp.where(pos, norm, 0.0))
+    Uses the Rayleigh spectral scale ``s(D) = Tr(D^2) / Tr(D)`` (capped at ``||D||_F``) of
+    ``D = I - C >= 0``, which vanishes on null/pad slots (where ``C = I``) and is invariant
+    under any unitary frame rotation ``C -> Q^H C Q`` or identity padding ``C (+) I_k``.
+    """
+    def local(tile):
+        return 1.0 - _top(_on_diagonal(tile).astype(tile.dtype) - tile)
+
     return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
                    out_shardings=NamedSharding(mesh, P()))
 
@@ -185,14 +180,6 @@ def _sound_program(mesh, count: int, with_like: bool = True):
                    out_shardings=NamedSharding(mesh, P()))
 
 
-@lru_cache(maxsize=4)
-def _finite_rows_program(mesh):
-    def local(a):
-        return lax.pmin(jnp.all(jnp.isfinite(a), axis=(1, 2)).astype(jnp.int32), ("x", "y"))
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
-                   out_shardings=NamedSharding(mesh, P()))
-
-
 @lru_cache(maxsize=2)
 def _pick_program(mesh):
     def local(done, old, new):
@@ -208,7 +195,7 @@ def face_ops(mesh) -> DenseOps:
     import distrib_la
     from common.collectives import (
         device_put_process_local, device_put_process_local_cached, warm_mesh_cliques)
-    from lxkit import memory
+    from lxkit import memory, ordered_norm
     rep = NamedSharding(mesh, P())
     face = NamedSharding(mesh, _FACE)
 
@@ -275,9 +262,10 @@ def face_ops(mesh) -> DenseOps:
     return DenseOps(mm=mm, inv=partial(distrib_la.block_inverse, mesh=mesh),
                     cholesky=partial(distrib_la.block_cholesky, mesh=mesh), lin=lin, lift=lift,
                     herm=partial(distrib_la.hermitian_part, mesh=mesh), first_sound=first_sound,
-                    top=_top_program(mesh), norm_bound=_norm_bound_program(mesh),
+                    top=_top_program(mesh),
+                    norm_bound=partial(ordered_norm, axis=(1, 2), mesh=mesh, spec=_FACE),
                     col_scale=_col_scale_program(mesh), conj_mul_add=_conj_mul_add_program(mesh),
-                    all_finite=_finite_rows_program(mesh),
+                    all_finite=_sound_program(mesh, 1, False),
                     cho_factor=partial(distrib_la.block_cholesky_factor, mesh=mesh),
                     tri_solve=partial(distrib_la.block_tri_solve, mesh=mesh),
                     cho_solve=partial(distrib_la.block_cho_solve, mesh=mesh),
@@ -633,13 +621,14 @@ def run_stage(stage, mesh, operands, *tables, whole: bool, **static):
 def group_width(n_q: int, n: int, mesh, available_bytes: float | None = None, *,
                 dtype=np.complex128) -> int:
     """How many q a group takes: a multiple of the ranks (whole matrices), or one (faces)."""
+    from common.gpu_utils import device_budget_bytes
     from common.stage_plan import choose_q_batch_width
     from lxkit import memory
     if memory.force_distributed_la():
         return 1
     # From the budget of the run, not from what happens to be free: the two routes differ in the
     # last bits, and a restart must find the same Coulomb matrix.
-    room = (0.8 * memory.run().get("budget", 32 << 30)
+    room = (0.8 * float(device_budget_bytes())
             if available_bytes is None else float(available_bytes))
     return choose_q_batch_width(n_q, n, mesh, room, matrices_per_q=MATRICES_PER_Q, dtype=dtype)
 
@@ -647,6 +636,13 @@ def group_width(n_q: int, n: int, mesh, available_bytes: float | None = None, *,
 # ---------------------------------------------------------------------------
 # Small programs on faces
 # ---------------------------------------------------------------------------
+
+def _col_sum_local(a):
+    from lxkit import ordered_psum
+    col = ordered_psum(jnp.sum(jnp.real(a), axis=1), "x")
+    gathered = lax.all_gather(jnp.swapaxes(col, 0, 1), "y", axis=0, tiled=True)
+    return jnp.swapaxes(gathered, 0, 1)
+
 
 @lru_cache(maxsize=4)
 def _diagonal_program(mesh):
@@ -656,20 +652,47 @@ def _diagonal_program(mesh):
                    out_shardings=NamedSharding(mesh, P()))
 
 
+@lru_cache(maxsize=4)
+def trial_stats_program(mesh):
+    """Fused ``(column_sums(products), diagonal(zeroth))`` on device (1 sync instead of 2)."""
+    from .ppm_sigma import band_diagonal_slots
+    slots = band_diagonal_slots(mesh, 3)
+    col_sum = shard_map(_col_sum_local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False)
+    rep = NamedSharding(mesh, P())
+    return jax.jit(
+        lambda products, zeroth: (col_sum(products), jnp.sum(jnp.real(slots(zeroth)), axis=-1)),
+        out_shardings=(rep, rep),
+    )
+
+
+def all_finite_dev(arrays, mesh):
+    """Single-collective device finiteness flags for ``arrays`` on ``_FACE``, or host ``bool``."""
+    leaves = list(arrays)
+    if not leaves:
+        return True
+    if (
+        all(
+            isinstance(t, jax.Array)
+            and int(t.ndim) == 3
+            and getattr(getattr(t, "sharding", None), "spec", None) == _FACE
+            for t in leaves
+        )
+        and len({int(t.shape[0]) for t in leaves}) == 1
+    ):
+        return _sound_program(mesh, len(leaves), False)(*leaves)
+    check = _sound_program(mesh, 1, False)
+    return all(bool(np.all(np.asarray(check(t)))) for t in leaves)
+
+
 def all_finite(arrays, mesh) -> bool:
-    check = _finite_rows_program(mesh)
-    return all(bool(np.all(np.asarray(check(t)))) for t in arrays)
+    res = all_finite_dev(arrays, mesh)
+    return bool(np.all(np.asarray(res))) if isinstance(res, jax.Array) else bool(res)
 
 
 @lru_cache(maxsize=2)
 def _column_sum_program(mesh):
-    from lxkit import ordered_psum
-
-    def local(a):
-        col = ordered_psum(jnp.sum(jnp.real(a), axis=1), "x")
-        gathered = lax.all_gather(jnp.swapaxes(col, 0, 1), "y", axis=0, tiled=True)
-        return jnp.swapaxes(gathered, 0, 1)
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
+    return jax.jit(shard_map(_col_sum_local, mesh=mesh, in_specs=_FACE, out_specs=P(),
+                             check_vma=False),
                    out_shardings=NamedSharding(mesh, P()))
 
 

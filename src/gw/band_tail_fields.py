@@ -100,13 +100,11 @@ def make_waves(q_crys, g_int, live, *, cart, plan, position=None,
         if len(real) == 0:
             paired = False
         else:
-            span = int(np.abs(g).max(initial=0)) + int(np.abs(twice).max()) + 2
-            key = np.ravel_multi_index(tuple((g + span).T), (2 * span + 1,) * 3)
-            back = np.ravel_multi_index(tuple((span - g - twice).T), (2 * span + 1,) * 3)
-            order = real[np.argsort(key[real])]
-            found = order[np.minimum(np.searchsorted(key[order], back[real]), len(real) - 1)]
-            paired = bool((key[found] == back[real]).all())
-            partner[real] = found if paired else real
+            from common.gvec_fft_box import gvec_inversion_partner
+            found_rel = gvec_inversion_partner(g[real], grid, require_complete=False, shift=twice)
+            paired = bool(np.all(found_rel >= 0))
+            if paired:
+                partner[real] = real[found_rel]
     if position is None or (skip_zero_phase and np.all(q == 0.0)):
         phase = None
     else:

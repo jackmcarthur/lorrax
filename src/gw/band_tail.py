@@ -41,10 +41,11 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 import numpy as np
 
 from common import collectives, q_store, timing
-from common.gpu_utils import host_bytes_per_process, record_host_hold
+from common.gpu_utils import device_budget_bytes, host_bytes_per_process, record_host_hold
 from common.gvec_fft_box import pad_mask
 from common.host_spill import (
-    restore_tree_from_host, safe_delete, safe_delete_owned, spill_tree_to_host,
+    release_spill_tree, restore_tree_from_host, safe_delete, safe_delete_owned,
+    spill_tree_host_bytes, spill_tree_to_host,
 )
 from common.log import get_logger, message, record
 from common.units import RYD_TO_EV
@@ -110,9 +111,10 @@ def _check_kgrid_gq_closure(meta, sym, *, op=None) -> None:
     kpts_arr = np.asarray(kpts, dtype=np.float64)
     if kpts_arr.ndim != 2 or kpts_arr.shape[0] == 0 or kpts_arr.shape[1] != 3:
         return
-    kg = np.asarray(kgrid, dtype=np.float64)
-    if kg.shape != (3,) or not np.all(kg > 0):
+    kg_raw = np.asarray(kgrid, dtype=np.float64)
+    if kg_raw.shape != (3,) or not np.all(kg_raw > 0) or not np.array_equal(kg_raw, np.rint(kg_raw)):
         return
+    kg = np.rint(kg_raw).astype(np.int64)
     mats = np.asarray(sym_mats_k, dtype=np.int64)
     if mats.ndim != 3 or mats.shape[1:] != (3, 3):
         return
@@ -122,20 +124,17 @@ def _check_kgrid_gq_closure(meta, sym, *, op=None) -> None:
         ops = mats
     # Include TRS (-I) explicitly alongside every symmetry operation of the q wedge.
     ops = np.concatenate([ops, (-np.eye(3, dtype=np.int64))[None, :, :]], axis=0)
+    from symmetry_maps import lattice_integer_action
     k0 = kpts_arr[0]
-    shift_res = (ops @ k0 - k0[None, :]) * kg[None, :]
-    shift_miss = float(np.max(np.abs(shift_res - np.rint(shift_res))))
-    step_vecs = np.diag(1.0 / kg)
-    step_res = np.einsum("sij,ja->sia", ops, step_vecs) * kg[None, :, None]
-    step_miss = float(np.max(np.abs(step_res - np.rint(step_res))))
-    miss = max(shift_miss, step_miss)
-    if miss > 1.0e-5:
+    _, _, ok = lattice_integer_action(kg, ops, ops @ k0 - k0[None, :], tau_step_tol=1.0e-5)
+    if not bool(ok.all()):
+        n_bad = int(np.sum(~ok))
         raise ValueError(
-            f"GATE sigma_band_tail_kgrid: got: a shifted or non-G_q-closed k grid (max grid "
-            f"closure residual {miss:.2e}) with a reduced q wedge; want: a k grid closed under "
-            "every symmetry operation of the q wedge and time reversal; why: sigma_band_tail "
-            "sums the closure over the irreducible q wedge and averages over the star of k to "
-            "restore the full zone; fix: use an unshifted/G_q-closed k grid, or set "
+            f"GATE sigma_band_tail_kgrid: got: a shifted or non-G_q-closed k grid ({n_bad}/{ok.size} "
+            "q-wedge/TRS operations fail integer lattice closure) with a reduced q wedge; want: a k "
+            "grid closed under every symmetry operation of the q wedge and time reversal; why: "
+            "sigma_band_tail sums the closure over the irreducible q wedge and averages over the "
+            "star of k to restore the full zone; fix: use an unshifted/G_q-closed k grid, or set "
             "sigma_band_tail = false.")
 
 
@@ -162,40 +161,6 @@ def validate_band_tail(meta, sym, *, sigma_band_tail: bool = False, op=None) -> 
 # What is kept between the stages
 # ---------------------------------------------------------------------------
 
-def _is_parked_leaf(x) -> bool:
-    return (isinstance(x, collectives.HostSpill)
-            or collectives.is_q_spill(x)
-            or q_store.is_q_store(x)
-            or isinstance(x, jax.Array))
-
-
-def _release_parked(tree) -> None:
-    for leaf in jax.tree.leaves(tree, is_leaf=_is_parked_leaf):
-        if q_store.is_q_store(leaf):
-            leaf.release()
-        elif collectives.is_host_spill(leaf):
-            collectives.release_host_spill(leaf)
-        else:
-            safe_delete(leaf)
-
-
-def _parked_host_bytes(tree) -> int:
-    total = 0
-    seen: set[int] = set()
-    for leaf in jax.tree.leaves(tree, is_leaf=_is_parked_leaf):
-        lid = id(leaf)
-        if lid in seen:
-            continue
-        seen.add(lid)
-        if q_store.is_q_store(leaf):
-            total += int(leaf.host_resident_bytes())
-        elif isinstance(leaf, collectives.HostSpill):
-            total += sum(int(buf.nbytes) for _, buf in leaf.shards if buf is not None)
-        elif collectives.is_q_spill(leaf):
-            total += int(q_store.wrap_q_store(leaf).host_resident_bytes())
-    return total
-
-
 def _live_tail_parked_host_bytes(tail: BandTail, mesh_xy) -> float:
     """Per-local-device host bytes currently parked on ``tail`` (held, fields, live v_screen)."""
     n_loc = max(1, len(mesh_xy.local_devices)) if mesh_xy is not None else 1
@@ -204,8 +169,13 @@ def _live_tail_parked_host_bytes(tail: BandTail, mesh_xy) -> float:
         if tail._v_screen_store is not None
         else (None if tail.v_screen is None else getattr(tail.v_screen, "values", tail.v_screen))
     )
-    total = _parked_host_bytes((v_park, tail._held_store, tail._fields_store)) + sum(
-        _parked_host_bytes((g.held, [f for f, _ in g.fields if not isinstance(f, (int, np.integer))]))
+    total = spill_tree_host_bytes(
+        (v_park, tail._held_store, tail._fields_store), include_numpy=False,
+    ) + sum(
+        spill_tree_host_bytes(
+            (g.held, [f for f, _ in g.fields if not isinstance(f, (int, np.integer))]),
+            include_numpy=False,
+        )
         for g in tail.groups
     )
     return float(total) / float(n_loc)
@@ -246,6 +216,7 @@ class BandTail:
     _fields_store: object = None        # optional DiskQStore for all parked fields
     _sym_policy: object = None          # cached QgridTrsPolicy hoisted once per BandTail
     _park_to_disk: bool = False         # whether single-q lazy disk parking is active
+    _g_s: float | None = None           # spin degeneracy factor from psp.dft_scalars
 
     @property
     def poles_ry(self) -> np.ndarray:
@@ -276,8 +247,8 @@ class BandTail:
         self._sym_policy = None
         self._park_to_disk = False
         for g in self.groups:
-            _release_parked(g.held)
-            _release_parked([f for f, _ in g.fields if not isinstance(f, (int, np.integer))])
+            release_spill_tree(g.held)
+            release_spill_tree([f for f, _ in g.fields if not isinstance(f, (int, np.integer))])
             g.held = {}
             g.fields = []
         self.groups = []
@@ -286,21 +257,13 @@ class BandTail:
             if callable(rel):
                 rel()
             self.crystal = None
-        resid_bytes = sum(
-            int(s.host_resident_bytes())
-            for s in self.residues
-            if hasattr(s, "host_resident_bytes")
-        )
+        resid_bytes = spill_tree_host_bytes(self.residues, include_numpy=False)
         record_host_hold("band tail", resid_bytes)
 
     def release_all(self) -> None:
         """Idempotently release every GPU, host, disk, and file resource held by the tail."""
         self.release_v_screen()
-        for store in self.residues:
-            if q_store.is_q_store(store):
-                store.release()
-            else:
-                collectives.release_host_spill(store)
+        release_spill_tree(self.residues)
         self.residues = []
         self.release_work()
         record_host_hold("band tail", 0.0)
@@ -325,11 +288,6 @@ class Laps:
         now = time.monotonic()
         self.walls[name] = self.walls.get(name, 0.0) + now - self.last
         self.last = now
-
-
-def _device_budget() -> float:
-    from lxkit import memory
-    return float(memory.run().get("budget", 32 << 30))
 
 
 def _array_device_bytes(arr, mesh_xy) -> float:
@@ -378,11 +336,12 @@ def _remaining_hbm(mesh_xy, *residents, extra_bytes: float = 0.0) -> float:
     used = float(extra_bytes) + sum(
         _resident_object_bytes(r, mesh_xy, _seen=seen) for r in residents
     )
-    return max(0.0, _device_budget() - used)
+    return max(0.0, float(device_budget_bytes()) - used)
 
 
 def _should_park_to_disk(proposed_host_bytes: float, mesh_xy) -> bool:
     """Agreed decision to park Stage-1->Stage-2 intermediates on rank-local disk scratch."""
+    from common.stage_plan import choose_q_tier
     from distrib_la import mesh_is_cpu
     pol = collectives.disk_q_spill_policy()
     if pol == "on":
@@ -395,13 +354,19 @@ def _should_park_to_disk(proposed_host_bytes: float, mesh_xy) -> bool:
     # Leave half of the 0.75 host-spill headroom (0.75 * 0.50 = 0.375) for W screening
     # alongside parked band-tail intermediates (matches gw.stage_inventory.band_tail_plan).
     hcap = float(host_bytes_per_process(BAND_TAIL_PARK_HOST_FRAC)) / float(n_loc)
-    local_disk = collectives.should_use_disk_q_spill(
-        qm_bytes=float(proposed_host_bytes),
-        host_budget_bytes=hcap,
-        live_host_bytes=0.0,
-        is_cpu=False,
+    local_disk = (
+        choose_q_tier(
+            float(proposed_host_bytes),
+            room_bytes=0.0,
+            host_budget_bytes=hcap,
+            device_headroom_frac=0.0,
+            host_headroom_frac=1.0,
+            disk_policy=pol,
+            tier_pin=tpin,
+            is_cpu=False,
+        ) == "disk"
     )
-    return collectives.reduce_scalar_processes(float(bool(local_disk)), op="or") > 0.0
+    return collectives.reduce_scalar_processes(float(local_disk), op="or") > 0.0
 
 
 def matrix_store(
@@ -423,7 +388,10 @@ def matrix_store(
     from common.q_store import allocate_q_store
     from common.q_sweep import allocate_q_spill_output
     shape, face = (n_rows, n, n), NamedSharding(mesh_xy, _FACE)
-    avail = _device_budget() if available_device_bytes is None else max(0.0, float(available_device_bytes))
+    avail = (
+        float(device_budget_bytes())
+        if available_device_bytes is None else max(0.0, float(available_device_bytes))
+    )
     store_bytes = 16.0 * float(n_rows) * float(n) * float(n) / max(1, int(mesh_xy.size))
     if (not waits and collectives.disk_q_spill_policy() != "on"
             and avail > 0.0 and store_bytes < float(device_fraction) * avail):
@@ -438,22 +406,18 @@ def matrix_store(
 # The potentials of the interpolation vectors
 # ---------------------------------------------------------------------------
 
-def _zeta_reader(zeta_source, meta, mesh_xy):
+def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None):
     """``read(iq) -> zeta (1, mu_packed, n_G)`` at ``P(None, ('x','y'), None)``, and its G lists."""
-    if hasattr(zeta_source, "materialize_1q_zeta"):
-        return (zeta_source.materialize_1q_zeta, np.asarray(zeta_source.gvec_components),
-                np.asarray(zeta_source.ngk_per_q), lambda *_exc: None)
-    from file_io.isdf_header import off_box_lattice
-    from file_io.restart_bundle import open_zeta
-    loader = open_zeta(str(zeta_source), mesh=mesh_xy,
-                       centroid_lattice=off_box_lattice(meta.mu_basis.lattice, meta.fft_grid))
-    loader.__enter__()
+    from .hl_ppm import _live_zeta_room_kw, _open_hl_zeta_reader
+
+    ctx, is_live = _open_hl_zeta_reader(zeta_source, meta=meta, mesh_xy=mesh_xy)
+    loader = ctx.__enter__()
     closed = [False]
 
     def close(exc_type=None, exc_val=None, exc_tb=None):
         if not closed[0]:
             closed[0] = True
-            loader.__exit__(exc_type, exc_val, exc_tb)
+            ctx.__exit__(exc_type, exc_val, exc_tb)
 
     try:
         g_all = np.asarray(loader.gvec_components)
@@ -461,6 +425,14 @@ def _zeta_reader(zeta_source, meta, mesh_xy):
     except BaseException as exc:
         close(type(exc), exc, exc.__traceback__)
         raise
+
+    if is_live:
+        extra_kw = _live_zeta_room_kw(loader, room_bytes)
+        read = (
+            (lambda iq, _fn=loader.materialize_1q_zeta, _kw=extra_kw: _fn(iq, **_kw))
+            if extra_kw else loader.materialize_1q_zeta
+        )
+        return read, g_all, ngk, close
 
     def read(iq):
         z = loader.read_zeta_G_slab(q_offset=int(iq), q_count=1, mu_offset=0,
@@ -474,9 +446,10 @@ def _zeta_reader(zeta_source, meta, mesh_xy):
 def _wedge_q(op, meta) -> np.ndarray:
     """Crystal q of V's rows, in the convention of the zeta sphere."""
     if op.is_whole_zone():
-        kg = np.asarray(meta.kgrid, int)
-        q = np.stack(np.unravel_index(np.arange(int(op.values.shape[0])), kg), -1) / kg
-        return np.where(q > 0.5 + 1e-9, q - 1.0, q)
+        from symmetry_maps import bgw_integer_q_to_fractional
+        kg = np.asarray(meta.kgrid, dtype=np.int64)
+        coords = np.stack(np.unravel_index(np.arange(int(op.values.shape[0])), tuple(kg)), axis=-1)
+        return bgw_integer_q_to_fractional(coords, kg)
     return np.asarray(op.q_irr_frac, dtype=np.float64)
 
 
@@ -489,8 +462,9 @@ class Potentials:
 
     def __init__(self, crystal: Crystal, op, wfn, meta, config, *, zeta_source, mesh_xy):
         from common.fft_helpers import SphereBoxPlan
-        from vcoul import CoulombGeometry
+        from symmetry_maps import self_negative_q_mask
         from .compute_vcoul import compute_v_q_per_G
+        from .gw_init_vcoul import _vcoul_bvec_and_cutoff
         from .v_q_g_flat import v_head_fn_in_V
         self.crystal, self.mesh, self.n_q = crystal, mesh_xy, int(op.values.shape[0])
         self._n_sets = len(crystal.sets)
@@ -502,19 +476,18 @@ class Potentials:
                     "rows of V; want: one per q; why: fields and Coulomb matrix must share q; "
                     "fix: rebuild zeta.")
             self.q = _wedge_q(op, meta)
-            geometry = CoulombGeometry.from_wfn(wfn)
-            self._cart = np.asarray(geometry.bvec, float)
-            bare = config.head.bare_coulomb_cutoff
+            bvec, vcoul_cutoff_ry = _vcoul_bvec_and_cutoff(config, wfn)
+            self._cart = np.asarray(bvec, float)
             v = np.asarray(compute_v_q_per_G(
-                self.q, g_all, bvec=geometry.bvec, cell_volume=float(meta.cell_volume),
+                self.q, g_all, bvec=bvec, cell_volume=float(meta.cell_volume),
                 sys_dim=int(meta.sys_dim),
-                vcoul_cutoff_ry=float(wfn.ecutwfc if bare is None else bare),
+                vcoul_cutoff_ry=vcoul_cutoff_ry,
                 bdot=np.asarray(wfn.bdot, float) if int(meta.sys_dim) == 0 else None,
                 fft_grid=np.asarray(meta.fft_grid, np.int32),
                 v_head_fn=v_head_fn_in_V(
                     mc_average_vcoul_body=bool(getattr(config.head, "mc_average_vcoul_body", False)),
                     sys_dim=int(meta.sys_dim), kgrid=tuple(int(n) for n in meta.kgrid),
-                    bvec=geometry.bvec, cell_volume=float(meta.cell_volume))), dtype=np.float64)
+                    bvec=bvec, cell_volume=float(meta.cell_volume))), dtype=np.float64)
             n_g = int(g_all.shape[-1])
             self.live = pad_mask(ngk, n_g)
             self.v = np.where(self.live, v, 0.0)
@@ -524,13 +497,12 @@ class Potentials:
             self._position = (None if crystal.atoms is None
                               else np.asarray(crystal.atoms.position.addressable_data(0)))
             self._n_local = -(-int(meta.mu_basis.n_packed) // int(mesh_xy.size))
+            self._fixed_mask = self_negative_q_mask(op.full_rows, kgrid=meta.kgrid)
             # Skip Bloch phase=1 at Gamma only when every TRIM q is Gamma so multi-q
             # TRIM points share one compiled moment_program / pull_program executable.
-            self._skip_zero_phase = bool(all(
-                np.all(q == 0.0)
-                for q in self.q
-                if np.abs(2.0 * q - np.rint(2.0 * q)).max() < 1.0e-9
-            ))
+            self._skip_zero_phase = bool(
+                np.all(np.asarray(op.full_rows, dtype=np.int64)[self._fixed_mask] == 0)
+            )
         except BaseException as exc:
             self.close(type(exc), exc, exc.__traceback__)
             raise
@@ -549,19 +521,14 @@ class Potentials:
 
     def fixed(self, iq: int) -> bool:
         """Whether ``q = -q`` up to a reciprocal lattice vector."""
-        return bool(np.abs(2.0 * self.q[iq] - np.rint(2.0 * self.q[iq])).max() < 1.0e-9)
-
-    def _everywhere(self, tree):
-        put = partial(collectives.device_put_process_local,
-                      sharding=NamedSharding(self.mesh, P()))
-        return jax.tree.map(put, tree)
+        return bool(self._fixed_mask[int(iq)])
 
     def waves(self, iq: int) -> tuple:
         """``(Waves, whether two fields may share a transform)``."""
         waves, paired = btf.make_waves(
             self.q[iq], self.g[iq].T, self.live[iq], cart=self._cart, plan=self.plan,
             position=self._position, skip_zero_phase=self._skip_zero_phase)
-        return self._everywhere(waves), paired
+        return jax.tree.map(partial(collectives.replicate_to_mesh, mesh=self.mesh), waves), paired
 
     def block(self, paired: bool) -> int:
         """Complex fields per transform: as many as fill a tile, never more than a rank has.
@@ -585,11 +552,11 @@ class Potentials:
         waves, paired = self.waves(iq)
         zeta, odd = self._read(iq), 0.0
         paired = paired and real
+        v_q = collectives.replicate_to_mesh(self.v[iq], self.mesh)
         if paired:
-            f, odd = btf.field_even_real_program(self.mesh)(
-                zeta, h_inv, self._everywhere(self.v[iq]), waves.partner)
+            f, odd = btf.field_even_real_program(self.mesh)(zeta, h_inv, v_q, waves.partner)
         else:
-            f = btf.field_program(self.mesh)(zeta, h_inv, self._everywhere(self.v[iq]))
+            f = btf.field_program(self.mesh)(zeta, h_inv, v_q)
         safe_delete(zeta)
         return f, waves, paired, (float(odd) if sync_odd else odd)
 
@@ -654,7 +621,10 @@ def _stored_moments(wfns, meta, config, levels, qids, mesh_xy, *,
     n_sets = 2 if has_window else 1
     fuse_sets = has_window and (int(levels.n_internal) == int(levels.n_stored))
     n_q, n = len(qids), int(meta.mu_basis.n_packed)
-    avail = _device_budget() if available_device_bytes is None else max(0.0, float(available_device_bytes))
+    avail = (
+        float(device_budget_bytes())
+        if available_device_bytes is None else max(0.0, float(available_device_bytes))
+    )
     store = matrix_store(4 * n_sets * n_q, n, mesh_xy, waits=False,
                          available_device_bytes=avail, device_fraction=BAND_TAIL_STORED_DEV_FRAC)
     store_dev_bytes = (
@@ -695,91 +665,6 @@ def _stored_moments(wfns, meta, config, levels, qids, mesh_xy, *,
     return store
 
 
-@lru_cache(maxsize=16)
-def _all_finite_batch_program(mesh, count: int):
-    """Single-collective finiteness check across ``count`` face stacks."""
-    def local(*tiles):
-        ok = jnp.all(jnp.stack([jnp.all(jnp.isfinite(a)) for a in tiles]))
-        return jax.lax.pmin(ok.astype(jnp.int32), ("x", "y"))
-
-    return jax.jit(
-        jax.shard_map(
-            local, mesh=mesh, in_specs=(_FACE,) * int(count),
-            out_specs=P(), check_vma=False,
-        ),
-        out_shardings=NamedSharding(mesh, P()),
-    )
-
-
-def _all_finite_dev(leaves: list, mesh_xy):
-    """Device finiteness scalar ``int32`` (1=all finite) across ``leaves``, or host ``bool`` fallback."""
-    if not leaves:
-        return True
-    if all(
-        isinstance(t, jax.Array)
-        and int(t.ndim) == 3
-        and getattr(getattr(t, "sharding", None), "spec", None) == _FACE
-        for t in leaves
-    ):
-        return _all_finite_batch_program(mesh_xy, len(leaves))(*leaves)
-    return bool(algebra.all_finite(leaves, mesh_xy))
-
-
-@lru_cache(maxsize=4)
-def _weakest_scale_program(mesh):
-    """Per-q unitarily- and pad-invariant screening diagnostic ``1 - s(I - C)`` on ``_FACE``.
-
-    Uses the Rayleigh spectral scale ``s(D) = Tr(D^2) / Tr(D)`` (capped at ``||D||_F``) of
-    ``D = I - C >= 0``, which vanishes on null/pad slots (where ``C = I``) and is invariant
-    under any unitary frame rotation ``C -> Q^H C Q`` or identity padding ``C (+) I_k``.
-    """
-    from lxkit import ordered_psum
-
-    def local(tile):
-        if int(tile.shape[1]) == 0 or int(tile.shape[2]) == 0:
-            return jnp.ones(tile.shape[0], dtype=jnp.float64)
-        rows = jax.lax.axis_index("x") * tile.shape[1] + jnp.arange(tile.shape[1])
-        cols = jax.lax.axis_index("y") * tile.shape[2] + jnp.arange(tile.shape[2])
-        on_diag = rows[:, None] == cols[None, :]
-        tr_loc = jnp.sum(jnp.where(on_diag, 1.0 - tile.real, 0.0), axis=(1, 2))
-        diff = on_diag.astype(tile.dtype) - tile
-        tr2_loc = jnp.sum(jnp.real(diff * jnp.conj(diff)), axis=(1, 2))
-        sums = ordered_psum(jnp.stack([tr_loc, tr2_loc], axis=0), ("x", "y"))
-        tr, tr2 = sums[0], sums[1]
-        frob = jnp.sqrt(jnp.maximum(tr2, 0.0))
-        use_rayleigh = tr > frob
-        scale = jnp.where(use_rayleigh, tr2 / jnp.where(use_rayleigh, tr, 1.0), frob)
-        return 1.0 - scale
-
-    return jax.jit(
-        jax.shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
-        out_shardings=NamedSharding(mesh, P()),
-    )
-
-
-@lru_cache(maxsize=4)
-def _trial_stats_program(mesh):
-    """Fused ``(column_sums(products), diagonal(zeroth))`` on device (1 sync instead of 2)."""
-    from lxkit import ordered_psum
-    from .ppm_sigma import band_diagonal_slots
-    slots = band_diagonal_slots(mesh, 3)
-
-    def _col_local(a):
-        col = ordered_psum(jnp.sum(jnp.real(a), axis=1), "x")
-        gathered = jax.lax.all_gather(jnp.swapaxes(col, 0, 1), "y", axis=0, tiled=True)
-        return jnp.swapaxes(gathered, 0, 1)
-
-    col_sum = jax.shard_map(
-        _col_local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False,
-    )
-
-    def _stats(products, zeroth):
-        return col_sum(products), jnp.sum(jnp.real(slots(zeroth)), axis=-1)
-
-    rep = NamedSharding(mesh, P())
-    return jax.jit(_stats, out_shardings=(rep, rep))
-
-
 def _eval_trial_bounds(a, m0, lowest: float) -> tuple:
     """Validate pre-fetched trial resolvent bounds and return ``(lo, hi)``."""
     a_np, m0_np = np.asarray(a), np.asarray(m0)
@@ -809,17 +694,14 @@ def _check_trial(products, zeroth, lowest: float, mesh_xy) -> tuple:
     ``lowest = x_0 + w``.  ``products`` are the terms of those elements, column by column.
     Returns the extreme ratios to that bound.
     """
-    a_dev, m0_dev = _trial_stats_program(mesh_xy)(products, zeroth)
+    a_dev, m0_dev = algebra.trial_stats_program(mesh_xy)(products, zeroth)
     a, m0 = jax.device_get((a_dev, m0_dev))
     return _eval_trial_bounds(a, m0, lowest)
 
 
 def _refuse_unsound(mesh_xy, *trees) -> None:
     """``GATE w_band_tail_moments``: every matrix the algebra returned must be finite."""
-    ok = _all_finite_dev(jax.tree.leaves(trees), mesh_xy)
-    if isinstance(ok, jax.Array):
-        ok = bool(int(jax.device_get(ok)))
-    if not ok:
+    if not algebra.all_finite(jax.tree.leaves(trees), mesh_xy):
         raise ValueError(
             "GATE w_band_tail_moments: got: moments of the omitted bands that no positive measure "
             "has; want: positive ones; why: closure minus stored bands is lost in the error of the "
@@ -842,7 +724,7 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     v_fit = fit(v, real=real)
     out = algebra.run_stage(algebra.frame_stage, mesh, [v_fit], whole=whole)
     # Keep small group V_q alive across closure so static_stage avoids a 2nd H2D/disk fetch.
-    keep_v = bool(coulomb.is_resident or _array_device_bytes(v, mesh) <= 0.04 * _device_budget())
+    keep_v = bool(coulomb.is_resident or _array_device_bytes(v, mesh) <= 0.04 * float(device_budget_bytes()))
     if not keep_v:
         safe_delete_owned(v_fit, v, coulomb.raw)
         safe_delete_owned(v, coulomb.raw)
@@ -851,10 +733,7 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     h_inv = out["h_inv"]
     if "h" in out:
         safe_delete_owned(out["h"], h_sub, h_inv)
-    frame_ok = _all_finite_dev([h_sub, h_inv], mesh)
-    if isinstance(frame_ok, jax.Array):
-        frame_ok = bool(int(jax.device_get(frame_ok)))
-    if not frame_ok:
+    if not algebra.all_finite([h_sub, h_inv], mesh):
         if keep_v:
             safe_delete_owned(v_fit, v, coulomb.raw)
             safe_delete_owned(v, coulomb.raw)
@@ -931,16 +810,20 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     operands = [*closure_ops, *stored_ops, h_sub, v_op]
     del closure_ops, stored_ops
     first = levels.first_ry / tail.edge_ry
+    g_s = (
+        float(tail._g_s)
+        if tail._g_s is not None else (2.0 / max(1, int(meta.nspinor_wfnfile)))
+    )
     out = algebra.run_stage(
         algebra.static_stage, mesh, operands, whole=whole, n_sets=len(levels.sets),
-        g_s=2.0 / max(1, int(meta.nspinor_wfnfile)), edge=tail.edge_ry, first=first)
+        g_s=g_s, edge=tail.edge_ry, first=first)
     del operands
     safe_delete_owned(v_op, coulomb.raw)
     del v_op
     # Batch finiteness, unitarily-invariant weakest screening scale, per-q odd scalars, and trial stats.
-    sound_dev = _all_finite_dev(jax.tree.leaves((out["weak"], out["change"])), mesh)
-    weakest_dev = _weakest_scale_program(mesh)(out["weak"])
-    check_devs = _trial_stats_program(mesh)(*out["check"]) if line else None
+    sound_dev = algebra.all_finite_dev(jax.tree.leaves((out["weak"], out["change"])), mesh)
+    weakest_dev = algebra.weakest_scale_program(mesh)(out["weak"])
+    check_devs = algebra.trial_stats_program(mesh)(*out["check"]) if line else None
     fetch_items = [weakest_dev]
     if isinstance(sound_dev, jax.Array):
         fetch_items.append(sound_dev)
@@ -953,7 +836,7 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     weakest = np.asarray(fetched[idx_f])
     idx_f += 1
     if isinstance(sound_dev, jax.Array):
-        sound_ok = bool(int(fetched[idx_f]))
+        sound_ok = bool(np.all(fetched[idx_f]))
         idx_f += 1
     else:
         sound_ok = bool(sound_dev)
@@ -1020,7 +903,8 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
 def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> BandTail:
     """Stage 1, before the W model: moments, static response, ``V~``."""
     from common.q_sweep import allocate_q_spill_output
-    from symmetry_maps import QirrOperator
+    from psp.dft_scalars import spin_degeneracy_factor
+    from symmetry_maps import QirrOperator, self_negative_q_mask
     from .v_source import VSource
 
     if zeta_source is None:
@@ -1047,10 +931,16 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
     levels = read_levels(wfns, wfn, meta, n_external=int(wfns.slices.nb_sigma) if line else 0)
     avail_entry = _remaining_hbm(mesh_xy, wfns, op.values)
     v_store = matrix_store(n_q, n, mesh_xy, waits=False, available_device_bytes=avail_entry)
+    g_s = (
+        spin_degeneracy_factor(wfn)
+        if (wfn is not None and hasattr(wfn, "occupation_state_capacity"))
+        else (2.0 / max(1, int(meta.nspinor_wfnfile)))
+    )
     tail = BandTail(edge_ry=levels.edge_ry, wedge=dataclasses.replace(op, values=None),
                     n_external=int(wfns.slices.nb_sigma) if line else 0,
                     _v_screen_store=v_store,
-                    _sym_policy=_symmetry_policy(op, meta, sym))
+                    _sym_policy=_symmetry_policy(op, meta, sym),
+                    _g_s=g_s)
     receipt = tail.receipt
     lap = Laps(receipt["seconds"])
     crystal = None
@@ -1058,7 +948,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
     fields = None
     try:
         with timing.section("band_tail.orbitals", announce=True, label="band tail: orbital tables"):
-            crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=receipt)
+            crystal = build_crystal(
+                wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=receipt, sym=sym)
             lap("orbital tables")
         ledger = getattr(meta, "tangential_capacity", None)
         if ledger is None:
@@ -1094,11 +985,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
             if hasattr(fields, "fixed"):
                 all_real = bool(n_q > 0 and all(fields.fixed(iq) for iq in range(n_q)))
             else:
-                q_arr = _wedge_q(op, meta)
-                all_real = bool(
-                    q_arr.size > 0
-                    and float(np.max(np.abs(2.0 * q_arr - np.rint(2.0 * q_arr)))) < 1.0e-9
-                )
+                all_real = bool(n_q > 0 and np.all(self_negative_q_mask(op.full_rows, kgrid=meta.kgrid)))
             route_dtype = np.float64 if all_real else np.complex128
             park_elem = 8.0 if (n_q == 1 and all_real) else 16.0
             proposed_park_bytes = (
@@ -1125,7 +1012,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
             width = algebra.group_width(n_q, n, mesh_xy, dtype=route_dtype)
             from distrib_la import mesh_platform, record_routing_decision
             from lxkit import memory as _lx_mem
-            static_room = int(0.8 * _device_budget())
+            static_room = int(0.8 * float(device_budget_bytes()))
             elem_bytes = int(np.dtype(route_dtype).itemsize)
             ws_route = (
                 int((float(algebra.MATRICES_PER_Q) * float(width) / float(ranks) + 2.0)
@@ -1185,8 +1072,13 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
             parked = (
                 crystal_bytes
                 + int(v_store.host_resident_bytes())
-                + sum(_parked_host_bytes((g.held, [f for f, _ in g.fields if not isinstance(f, (int, np.integer))]))
-                      for g in tail.groups)
+                + sum(
+                    spill_tree_host_bytes(
+                        (g.held, [f for f, _ in g.fields if not isinstance(f, (int, np.integer))]),
+                        include_numpy=False,
+                    )
+                    for g in tail.groups
+                )
             )
             record_host_hold("band tail", parked)
             lap("to the host", tail.v_screen.values if v_store.is_resident else (), sync=True)
@@ -1304,7 +1196,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                                 *(t for pair in held["trials"] for t in pair)]
                     out = algebra.run_stage(algebra.pole_stage, mesh_xy, operands, poles2,
                                             whole=tail.receipt["q_per_group"] > 1, edge=tail.edge_ry)
-                    _release_parked(operands)
+                    release_spill_tree(operands)
                     del operands, held, b
                     _refuse_unsound(mesh_xy, out)
                     lap("common poles", out)
@@ -1332,7 +1224,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         acc = tail.potentials.pull(acc, iq, f_dev, s, paired)
                         safe_delete(f_dev, s)
                     group.fields = []
-                    _release_parked(pull_parts)
+                    release_spill_tree(pull_parts)
                     lap("electron closure", acc)
                     del out
         for st in (*tail.residues, *low):
@@ -1353,7 +1245,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
             low = []
     except BaseException:
         if acc is not None:
-            _release_parked(acc)
+            release_spill_tree(acc)
         for st in low:
             st.release()
         tail.release_all()
@@ -1388,10 +1280,17 @@ def _stack_poles_program(mesh_xy, n_poles: int):
 def _pole_matrices(stores: list, mesh_xy, *, available_device_bytes: float | None = None):
     """The residues for ``SharedPoleSource``: one device array ``(pole, nq, mu, mu)``, or the
     stores themselves where that would take a large share of remaining HBM."""
+    from .hl_ppm import _should_stage_shared_poles_on_host
     n_q, n, _ = stores[0].shape
-    avail = _device_budget() if available_device_bytes is None else max(0.0, float(available_device_bytes))
-    need_bytes = 16.0 * float(len(stores) * n_q) * float(n * n) / max(1, int(mesh_xy.size))
-    if avail <= 0.0 or need_bytes > 0.2 * avail:
+    avail = (
+        float(device_budget_bytes())
+        if available_device_bytes is None else max(0.0, float(available_device_bytes))
+    )
+    if _should_stage_shared_poles_on_host(
+        n_poles=len(stores), n_q=int(n_q), mu_pad=int(n), mesh_xy=mesh_xy,
+        room_bytes=avail, extra_matrices=0, room_fraction=0.20,
+        allow_cpu_budget_check=True,
+    ):
         return stores
     parts = []
     try:

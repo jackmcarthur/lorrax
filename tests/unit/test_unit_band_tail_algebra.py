@@ -298,7 +298,7 @@ def test_consolidation_lxkit_blocks_lin_and_all_finite(cpu_mesh_2x2, cpu_mesh_1x
     np.testing.assert_allclose(r_sv, 1.5 * x + np.asarray(v2)[:, None, None] * y + np.asarray(vo)[:, None, None] * eye, atol=1e-13)
     np.testing.assert_allclose(r_vv, np.asarray(v1)[:, None, None] * x + np.asarray(v2)[:, None, None] * y + np.asarray(vo)[:, None, None] * eye, atol=1e-13)
 
-    # 4. all_finite reuses _finite_rows_program cleanly.
+    # 4. all_finite reuses _sound_program cleanly.
     assert algebra.all_finite([xd, yd], cpu_mesh_2x2) is True
     bad = x.copy()
     bad[1, 5, 6] = np.nan
@@ -317,7 +317,7 @@ def test_end_to_end_unitary_frame_gauge_and_pad_invariance(
     (a) standard Cholesky (``local_ops``),
     (b) blocked 2D cyclic-panel Cholesky (``face_ops`` P=4), and
     (c) permuted + zero-padded ``V_q`` (``Pi V_q Pi^T (+) 0_k``) on both ``local_ops`` and ``face_ops``.
-    Also verifies ``face_ops.top``/``norm_bound`` parity and ``band_tail._weakest_scale_program``
+    Also verifies ``face_ops.top``/``norm_bound`` parity and ``algebra.weakest_scale_program``
     unitary/pad/P invariance."""
     import distrib_la  # noqa: F401
     from gw import band_tail as bt
@@ -458,18 +458,18 @@ def test_end_to_end_unitary_frame_gauge_and_pad_invariance(
             assert np.max(np.abs(_unperm(g_np) - want)) < 1.0e-9 * max(1.0, float(np.max(np.abs(want))))
             assert np.max(np.abs(g_np[0, n:, :])) < 1e-12 and np.max(np.abs(g_np[0, :, n:])) < 1e-12
 
-    # 3. _weakest_scale_program invariance across P=1/P=4, unitary rotation Q, identity padding, and C=I.
-    ws_l = float(np.asarray(bt._weakest_scale_program(cpu_mesh_1x1)(jax.device_put(st_l["weak"], face1)))[0])
-    ws_f = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(st_f["weak"]))[0])
-    ws_pl = float(np.asarray(bt._weakest_scale_program(cpu_mesh_1x1)(jax.device_put(st_pl["weak"], face1)))[0])
-    ws_pf = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(st_pf["weak"]))[0])
+    # 3. weakest_scale_program invariance across P=1/P=4, unitary rotation Q, identity padding, and C=I.
+    ws_l = float(np.asarray(algebra.weakest_scale_program(cpu_mesh_1x1)(jax.device_put(st_l["weak"], face1)))[0])
+    ws_f = float(np.asarray(algebra.weakest_scale_program(cpu_mesh_2x2)(st_f["weak"]))[0])
+    ws_pl = float(np.asarray(algebra.weakest_scale_program(cpu_mesh_1x1)(jax.device_put(st_pl["weak"], face1)))[0])
+    ws_pf = float(np.asarray(algebra.weakest_scale_program(cpu_mesh_2x2)(st_pf["weak"]))[0])
     assert abs(ws_f - ws_l) < 1.0e-9
     assert abs(ws_pl - ws_l) < 1.0e-9
     assert abs(ws_pf - ws_l) < 1.0e-9
 
     # C = I -> weakest == 1.0 > 1.0 - _NO_TAIL; C = (1 - d) I_r (+) I_{n-r} -> weakest == 1 - d.
     eye_f = jax.device_put(jnp.eye(n, dtype=v_full.dtype)[None], face2)
-    w_eye = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(eye_f))[0])
+    w_eye = float(np.asarray(algebra.weakest_scale_program(cpu_mesh_2x2)(eye_f))[0])
     assert w_eye == 1.0 and w_eye > 1.0 - bt._NO_TAIL
     d_val = 0.037
     q_rot = np.linalg.qr(draw(n, n))[0]
@@ -477,9 +477,9 @@ def test_end_to_end_unitary_frame_gauge_and_pad_invariance(
     c_rot = q_rot.conj().T @ c_iso @ q_rot
     c_pad = np.eye(n_pad, dtype=v_full.dtype)
     c_pad[:n, :n] = c_rot
-    w_iso = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(jax.device_put(jnp.asarray(c_iso)[None], face2)))[0])
-    w_rot = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(jax.device_put(jnp.asarray(c_rot)[None], face2)))[0])
-    w_pad = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(jax.device_put(jnp.asarray(c_pad)[None], face2)))[0])
+    w_iso = float(np.asarray(algebra.weakest_scale_program(cpu_mesh_2x2)(jax.device_put(jnp.asarray(c_iso)[None], face2)))[0])
+    w_rot = float(np.asarray(algebra.weakest_scale_program(cpu_mesh_2x2)(jax.device_put(jnp.asarray(c_rot)[None], face2)))[0])
+    w_pad = float(np.asarray(algebra.weakest_scale_program(cpu_mesh_2x2)(jax.device_put(jnp.asarray(c_pad)[None], face2)))[0])
     assert abs(w_iso - (1.0 - d_val)) < 1e-14
     assert abs(w_rot - (1.0 - d_val)) < 1e-14
     assert abs(w_pad - (1.0 - d_val)) < 1e-14

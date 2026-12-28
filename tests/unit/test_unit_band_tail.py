@@ -894,8 +894,8 @@ def test_r2_lane4_cohsex_stored_tail_room_bytes_skips_memory_room(cpu_mesh_2x2, 
 
 
 def test_r2_lane4_band_tail_fused_checks_and_deferred_odd(cpu_mesh_2x2):
-    """Fused device checks (_all_finite_dev, _weakest_diag_program, _trial_stats_program) match
-    algebra references to <1e-14, and Potentials.make(..., sync_odd=False) defers odd sync."""
+    """Fused device checks (algebra.all_finite_dev, weakest_scale_program, trial_stats_program)
+    match algebra references to <1e-14, and Potentials.make(..., sync_odd=False) defers odd sync."""
     from common.collectives import device_put_process_local
     from gw import band_tail as bt
 
@@ -907,19 +907,19 @@ def test_r2_lane4_band_tail_fused_checks_and_deferred_odd(cpu_mesh_2x2):
     a_dev = device_put_process_local(a_np, face)
     b_dev = device_put_process_local(b_np, face)
 
-    assert int(jax.device_get(bt._all_finite_dev([a_dev, b_dev], cpu_mesh_2x2))) == 1
+    assert bool(np.all(jax.device_get(algebra.all_finite_dev([a_dev, b_dev], cpu_mesh_2x2)))) is True
     bt._refuse_unsound(cpu_mesh_2x2, a_dev, b_dev)
 
     bad_np = a_np.copy()
     bad_np[1, 3, 2] = np.nan
     bad_dev = device_put_process_local(bad_np, face)
-    assert int(jax.device_get(bt._all_finite_dev([a_dev, bad_dev], cpu_mesh_2x2))) == 0
+    assert bool(np.all(jax.device_get(algebra.all_finite_dev([a_dev, bad_dev], cpu_mesh_2x2)))) is False
     with pytest.raises(ValueError, match="GATE w_band_tail_moments"):
         bt._refuse_unsound(cpu_mesh_2x2, a_dev, bad_dev)
 
     c_np = np.eye(6, dtype=np.float64)[None] - 0.1 * (b_np / (np.linalg.norm(b_np, axis=(-2, -1), keepdims=True) + 1.0))
     c_dev = device_put_process_local(c_np, face)
-    got_weak = np.asarray(jax.device_get(bt._weakest_scale_program(cpu_mesh_2x2)(c_dev)))
+    got_weak = np.asarray(jax.device_get(algebra.weakest_scale_program(cpu_mesh_2x2)(c_dev)))
     d_np = np.eye(6, dtype=np.float64)[None] - c_np
     tr_d = np.trace(d_np, axis1=-2, axis2=-1)
     tr2_d = np.sum(d_np * d_np, axis=(-2, -1))
@@ -927,7 +927,7 @@ def test_r2_lane4_band_tail_fused_checks_and_deferred_odd(cpu_mesh_2x2):
     ref_weak = 1.0 - np.where(tr_d > frob_d, tr2_d / np.where(tr_d > frob_d, tr_d, 1.0), frob_d)
     np.testing.assert_allclose(got_weak, ref_weak, rtol=1e-14, atol=1e-14)
 
-    got_col, got_m0 = jax.device_get(bt._trial_stats_program(cpu_mesh_2x2)(a_dev, b_dev))
+    got_col, got_m0 = jax.device_get(algebra.trial_stats_program(cpu_mesh_2x2)(a_dev, b_dev))
     np.testing.assert_allclose(np.asarray(got_col), algebra.column_sums(a_dev, cpu_mesh_2x2), rtol=1e-14, atol=1e-14)
     np.testing.assert_allclose(np.asarray(got_m0), algebra.diagonal(b_dev, cpu_mesh_2x2), rtol=1e-14, atol=1e-14)
     with pytest.raises(ValueError, match="GATE sigma_band_tail_trial"):
@@ -1604,8 +1604,10 @@ def test_r4_lane_f_build_band_tail_static_group_width_dtype_and_routing_decision
             mp.setattr(band_tail, "read_levels", lambda *_a, **_k: SimpleNamespace(
                 edge_ry=2.0, first_ry=1.5, n_stored=10, sets=[None], window=None, n_internal=10,
             ))
+            seen_crystal_sym = []
             mp.setattr(band_tail, "build_crystal", lambda *_a, **kw: (
-                kw["receipt"].update(orbital_remainder_ry=0.1)
+                seen_crystal_sym.append(kw.get("sym"))
+                or kw["receipt"].update(orbital_remainder_ry=0.1)
                 or SimpleNamespace(sets=[None], atoms=None, grid=(2, 2, 2), release=lambda: None)
             ))
             mp.setattr(band_tail, "_stored_moments", lambda *_a, **_k: SimpleNamespace(release=lambda: None))
@@ -1624,6 +1626,7 @@ def test_r4_lane_f_build_band_tail_static_group_width_dtype_and_routing_decision
                 d for d in distrib_la.routing_decisions()
                 if d.stage == "band_tail" and d.op == "band_tail"
             ]
+        assert seen_crystal_sym == [sym]
         assert len(seen_gw_calls) == 1
         assert seen_gw_calls[0]["available_bytes"] is None
         assert seen_gw_calls[0]["dtype"] == np.dtype(expect_dtype)
