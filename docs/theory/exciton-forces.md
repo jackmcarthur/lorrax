@@ -205,8 +205,8 @@ moved by $\pm0.0025$ bohr along x, y and z. "Kernel" is the reference and the fo
 | hBN sheet, attraction 1.8 eV | third | 0.3 % | 7 % |
 
 Exchange and attraction make 6 to 11 % of the force in silicon and 2 to 7 % in hBN with its 15 times
-stronger attraction. Nearly all of this comes from the change of the orbitals: without the change of $W(0)$ the force of the lowest exciton in silicon is 0.5 % off, that
-of the two lowest in hBN 1.6 %. DFT slopes in place of the GW slopes of the bands cost 1 to 2 % in silicon, but 26 % for the two lowest excitons of hBN and 10 % for the third. Larger steps mislead: at $\pm0.01$ bohr neighbouring excitons mix, and the reference for
+stronger attraction. Nearly all of this comes from the change of the orbitals: the change of $W(0)$ contributes 0.3 to 1.7 % in silicon. In hBN it is
+6 % for the lowest exciton and has the other sign for the second one, 6 meV higher, so that 1.6 % are left in their average; for the third it is 0.4 %. DFT slopes in place of the GW slopes of the bands cost 1 to 2 % in silicon, but 26 % for the two lowest excitons of hBN and 10 % for the third. Larger steps mislead: at $\pm0.01$ bohr neighbouring excitons mix, and the reference for
 the third one in silicon is itself 44 % off.
 
 **Weights alone.**
