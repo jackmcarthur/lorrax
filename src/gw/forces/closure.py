@@ -246,6 +246,7 @@ class Closure:
                     put(weight), ham)
         n_at, n_s, rank = crystal.atoms.basis.shape
         group = max(1, min(n_at, int(_HALF_SHARE * prep.device_budget / (2 * 8.0 * 3 * n_s * rank))))
+        group = -(-n_at // -(-n_at // group))                       # equal ones, for one compiled program
         turned, total = self._turned(pulls, row), None
         for start in range(0, n_at, group):                         # the last group starts early, repeats left out
             first = min(start, n_at - group)
