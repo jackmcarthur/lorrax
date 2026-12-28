@@ -1174,39 +1174,19 @@ def _stream_local_functions(u_atom, phase_dev, k_of_np, w_basis_np, orb_ids_np, 
     return tilde_phi, g_dev, left_out
 
 
-def _masked_chol_orth(u_live, ok):
-    """2-pass Cholesky re-orthonormalization of active columns of ``u_live (..., k, keep)``."""
-    keep = int(u_live.shape[-1])
-    eye = jnp.eye(keep, dtype=u_live.dtype)
-    pad_diag = jnp.where(ok, 0.0, 1.0)[..., :, None] * eye
-
-    def _pass(u):
-        g = jnp.matmul(jnp.swapaxes(u, -1, -2), u)
-        g = 0.5 * (g + jnp.swapaxes(g, -1, -2)) + pad_diag
-        l = jnp.linalg.cholesky(g)
-        l_ok = jnp.all(jnp.isfinite(l), axis=(-2, -1))
-        l_safe = jnp.where(l_ok[..., None, None], l, eye)
-        u_next = jax.lax.linalg.triangular_solve(
-            l_safe, u, left_side=False, lower=True, transpose_a=True,
-        )
-        return jnp.where(ok[..., None, :], u_next, 0.0), l_ok
-
-    u1, ok1 = _pass(u_live)
-    u2, ok2 = _pass(u1)
-    return u2, ok1 & ok2
-
-
 def _atom_kernel_body(
     phi, g, w, shift, b, c, n_r,
     *, n_local: int, n_probe: int, rank: int, phi_is_weighted: bool = False, w_env=None,
 ):
     """Pure traced body of :func:`_atom_kernel_program` and :func:`_sphere_tier_batched_program`.
 
-    Uses direct sphere-space CholQR2 via :func:`_orth_tilde_qr` for ``y0_m`` and
-    :func:`distrib_la.batched_chol_qr2` + Jordan-Wielandt dilation ``eigh_local`` (with
-    2-pass masked Cholesky re-orthonormalization) for the final orthonormal basis — eliminating
-    both normal-equation ``kappa(f)^2`` squaring and ``1/sqrt(ev)`` amplification while keeping
-    both batched ``eigh_local`` calls outside ``vmap`` with zero ``gesvdj``.
+    Uses direct sphere-space CholQR2 via :func:`_orth_tilde_qr` for ``y0_m``, randomized
+    rank-revealing LU grading (``v_s @ om = P L U``) + :func:`distrib_la.batched_chol_qr2`
+    on the well-conditioned unit-lower factor ``P L`` (so rank-deficient ``v_s`` still hits
+    the BLAS-3 CholQR2 fast path), and non-dilationary direct Rayleigh-Ritz on ``Q_live``
+    with a single batched ``eigh_local`` call — eliminating normal-equation ``kappa(f)^2``
+    and ``kappa(K)^2`` squaring, ``1/sqrt(ev)`` amplification, and Jordan-Wielandt dilation
+    with zero ``gesvdj`` and zero unconditional ``geqrf``.
     """
     from distrib_la import batched_chol_qr2, eigh_local
 
@@ -1252,8 +1232,12 @@ def _atom_kernel_body(
     size = jnp.sqrt(jnp.sum(h1**2, axis=(3, 4, 5), keepdims=True))
     h1 = h1 / jnp.where(size > 0, size, 1.0)
     h = jnp.moveaxis(h1, (3, 4), (1, 2)).reshape(a_cnt, m_dim, -1)      # (A, m_dim, n_cols)
-    # Direct sphere-space QR + Jordan-Wielandt dilation eigh_local on tiny R_s (zero kappa^2
-    # squaring, zero 1/sqrt(ev) blowup, zero gesvdj Jacobi SVD).
+    # Direct sphere-space randomized rank-revealing LU grading + CholQR2 + non-dilationary
+    # direct Rayleigh-Ritz on Q_live (single eigh_local, zero Jordan-Wielandt dilation, zero
+    # gesvdj). Mixing v_s with isotropic om and factoring v_s @ om = P L U yields a full-rank
+    # well-conditioned unit-lower factor P L (|L_ij| <= 1) that hits the BLAS-3 CholQR2 fast
+    # path even when v_s is rank-deficient AND orders Q_v by descending singular value so
+    # small_all = Q_live^T K Q_live is graded (preventing kappa(K)^2 rounding loss in k_norm^2).
     v = jnp.matmul(f_t, h)                                              # (A, n_s, n_cols)
     v_fin = jnp.all(jnp.isfinite(v), axis=(-2, -1))
     v_scale = jnp.max(jnp.abs(v), axis=(-2, -1), keepdims=True)
@@ -1263,40 +1247,64 @@ def _atom_kernel_body(
         v / jnp.where(v_alive[..., None, None], v_scale, 1.0),
         0.0,
     )
-    q_v, r_v = batched_chol_qr2(v_s, return_r=True)                     # (A, n_s, k), (A, k, n_cols)
-    k_v, n_cols = int(q_v.shape[-1]), int(r_v.shape[-1])
+    n_cols = int(v_s.shape[-1])
+    k_v = min(n_s, n_cols)
     keep = min(k_v, int(rank))
-    r_scale = jnp.max(jnp.abs(r_v), axis=(-2, -1), keepdims=True)
-    r_s = r_v / jnp.where(r_scale > 0.0, r_scale, 1.0)
-    z_kk = jnp.zeros((a_cnt, k_v, k_v), dtype=r_s.dtype)
-    z_nn = jnp.zeros((a_cnt, n_cols, n_cols), dtype=r_s.dtype)
-    dil = jnp.concatenate(
-        [
-            jnp.concatenate([z_kk, r_s], axis=-1),
-            jnp.concatenate([jnp.swapaxes(r_s, -1, -2), z_nn], axis=-1),
-        ],
-        axis=-2,
+    om = jax.random.normal(jax.random.fold_in(keys[1], 1), (n_cols, k_v), v_s.dtype)
+    lu_f, _, perm = jax.lax.linalg.lu(jnp.matmul(v_s, om))              # (A, n_s, k_v), (A, n_s)
+    lu_ok = jnp.all(jnp.isfinite(lu_f), axis=(-2, -1))
+    l_mat = (
+        jnp.where(lu_ok[..., None, None], jnp.tril(lu_f, -1), 0.0)
+        + jnp.eye(n_s, k_v, dtype=v_s.dtype)
     )
-    ev_d, u_d = eigh_local(dil)
-    s_r = ev_d[..., ::-1][..., :keep]
-    u_top = u_d[..., :k_v, ::-1][..., :keep] * math.sqrt(2.0)
-    ok = v_alive[..., None] & (
-        s_r > 1.0e-12 * jnp.maximum(s_r[..., :1], jnp.finfo(s_r.dtype).tiny)
+    a_idx = jnp.arange(a_cnt)[:, None]
+    pl = jnp.zeros_like(l_mat).at[a_idx, perm, :].set(l_mat)
+    q_v = batched_chol_qr2(pl, return_r=False)                          # (A, n_s, k_v)
+    r_v = jnp.matmul(jnp.swapaxes(q_v, -1, -2), v_s)                    # (A, k_v, n_cols)
+    r_row_norm = jnp.linalg.norm(r_v, axis=-1)                          # (A, k_v)
+    r_max = jnp.max(r_row_norm, axis=-1, keepdims=True)                 # (A, 1)
+    col_ok = v_alive[..., None] & (
+        r_row_norm > 1.0e-12 * jnp.maximum(r_max, jnp.finfo(r_v.dtype).tiny)
     )
-    u_live = jnp.where(ok[..., None, :], u_top, 0.0)
-    u_orth, orth_ok = _masked_chol_orth(u_live, ok)
     bad_v = (
         (~v_fin)
+        | (~lu_ok)
         | (~jnp.all(jnp.isfinite(q_v), axis=(-2, -1)))
-        | (~jnp.all(jnp.isfinite(s_r), axis=-1))
-        | (~jnp.all(jnp.isfinite(u_top), axis=(-2, -1)))
-        | (~orth_ok)
+        | (~jnp.all(jnp.isfinite(r_v), axis=(-2, -1)))
     )
-    u_sel = jnp.where(bad_v[..., None, None], jnp.nan, u_orth)
-    basis_raw = jnp.matmul(q_v, u_sel)                                  # (A, n_s, keep)
+    # Keep q_live and small_all finite on bad_v so eigh_local never sees NaN inputs;
+    # poison all outputs with NaN for bad_v atoms after Rayleigh-Ritz.
+    live_col = (~bad_v)[..., None] & col_ok                             # (A, k_v)
+    q_live = jnp.where(live_col[..., None, :], q_v, 0.0)                # (A, n_s, k_v)
+    fold_all = jnp.matmul(f, q_live)                                    # (A, m_dim, k_v)
+    fold_shape = fold_all.reshape(a_cnt, n_local, n_b, k_v)
+    k_fold = _kernel_action_batched(density_km, c, fold_shape)
+    small_all = jnp.einsum("eaxr,epkaxq->epkrq", fold_shape, k_fold) / n_r**2
+    small_all = 0.5 * (small_all + jnp.swapaxes(small_all, -1, -2))
+    small_all = jnp.where(bad_v[..., None, None, None, None], 0.0, small_all)
+    size = jnp.sqrt(jnp.sum(small_all**2, axis=(-2, -1), keepdims=True))
+    k_norm = (small_all / jnp.where(size > 0, size, 1.0)).reshape(a_cnt, -1, k_v, k_v)
+    gram_k = jnp.sum(jnp.matmul(k_norm, k_norm), axis=1)                # (A, k_v, k_v)
+    # Stamp distinct negative sentinels on decoupled inactive (~live_col) diagonal slots so
+    # dead columns never mix with live nullspace modes or form a degenerate zero block in syevd.
+    idx_k = jnp.arange(k_v, dtype=gram_k.dtype)
+    sentinel = -(1.0 + idx_k / float(max(k_v, 1)))
+    eye_k = jnp.eye(k_v, dtype=jnp.bool_)
+    gram_safe = jnp.where((~live_col)[..., :, None] & eye_k, sentinel[None, :, None], gram_k)
+    ev_all, u_all = eigh_local(gram_safe)
+    ev_k = ev_all[..., ::-1][..., :keep]                                # (A, keep)
+    ev_k = jnp.where((ev_k < 0.0) & jnp.isfinite(ev_k), 0.0, ev_k)
+    u_k = u_all[..., ::-1][..., :keep]                                  # (A, k_v, keep)
+    basis_out = jnp.matmul(q_live, u_k)                                 # (A, n_s, keep)
+    kernel_out = jnp.einsum("ear,epkab,ebq->epkrq", u_k, small_all, u_k)
+    fold_2d = jnp.matmul(fold_all, u_k)                                 # (A, m_dim, keep)
     if keep < int(rank):
-        basis_raw = jnp.pad(basis_raw, ((0, 0), (0, 0), (0, int(rank) - keep)))
-    fold = jnp.matmul(f, basis_raw)                                     # (A, m_dim, rank)
+        pad_r = int(rank) - keep
+        basis_out = jnp.pad(basis_out, ((0, 0), (0, 0), (0, pad_r)))
+        fold_2d = jnp.pad(fold_2d, ((0, 0), (0, 0), (0, pad_r)))
+        ev_k = jnp.pad(ev_k, ((0, 0), (0, pad_r)))
+        kernel_out = jnp.pad(
+            kernel_out, ((0, 0), (0, 0), (0, 0), (0, pad_r), (0, pad_r)))
 
     # Independent test-probe residual check via direct sphere-space residual
     # ||f^T h_test - basis (fold^T h_test)||_F / ||f^T h_test||_F (machine-precision floor).
@@ -1304,31 +1312,26 @@ def _atom_kernel_body(
         density_km, c, jnp.matmul(f, v_test).reshape(a_cnt, n_local, n_b, _PROBE_TEST))
     h_test_m = h_test.reshape(a_cnt, n_sets * 3, m_dim, _PROBE_TEST)
     kv_test = jnp.matmul(f_t[:, None], h_test_m)
-    c_proj = jnp.matmul(jnp.swapaxes(fold, -1, -2)[:, None], h_test_m)
-    res_test = kv_test - jnp.matmul(basis_raw[:, None], c_proj)
+    c_proj = jnp.matmul(jnp.swapaxes(fold_2d, -1, -2)[:, None], h_test_m)
+    res_test = kv_test - jnp.matmul(basis_out[:, None], c_proj)
     err_den = jnp.sum(kv_test ** 2, axis=(-2, -1))
     err_num = jnp.sum(res_test ** 2, axis=(-2, -1))
     kernel_err = jnp.sqrt(jnp.max(jnp.where(
         err_den > 1.0e-30, err_num / jnp.maximum(err_den, 1.0e-30), 0.0), axis=-1))
 
-    fold_shape = fold.reshape(a_cnt, n_local, n_b, rank)
-    k_fold = _kernel_action_batched(density_km, c, fold_shape)
-    small = jnp.einsum("eaxr,epkaxq->epkrq", fold_shape, k_fold) / n_r**2
-    small = 0.5 * (small + jnp.swapaxes(small, -1, -2))
-    size = jnp.sqrt(jnp.sum(small**2, axis=(-2, -1), keepdims=True))
-    k_norm = (small / jnp.where(size > 0, size, 1.0)).reshape(a_cnt, -1, rank, rank)
-    ev, u = eigh_local(jnp.sum(jnp.matmul(k_norm, k_norm), axis=1))
-    ev, u = ev[..., ::-1], u[..., ::-1]
-    basis_out = jnp.matmul(basis_raw, u)
-    kernel_out = jnp.einsum("ear,epkab,ebq->epkrq", u, small, u)
-    fold_out = jnp.matmul(fold, u).reshape(a_cnt, n_local, n_b, rank)
+    fold_out = fold_2d.reshape(a_cnt, n_local, n_b, int(rank))
+    basis_out = jnp.where(bad_v[..., None, None], jnp.nan, basis_out)
+    kernel_out = jnp.where(bad_v[..., None, None, None, None], jnp.nan, kernel_out)
+    ev_out = jnp.where(bad_v[..., None], jnp.nan, ev_k)
+    fold_out = jnp.where(bad_v[..., None, None, None], jnp.nan, fold_out)
+    kernel_err = jnp.where(bad_v, jnp.nan, kernel_err)
     if not batched:
         return dict(
-            basis=basis_out[0], kernel=kernel_out[0], weight=ev[0],
+            basis=basis_out[0], kernel=kernel_out[0], weight=ev_out[0],
             fold=fold_out[0], kernel_err=kernel_err[0],
         )
     return dict(
-        basis=basis_out, kernel=kernel_out, weight=ev,
+        basis=basis_out, kernel=kernel_out, weight=ev_out,
         fold=fold_out, kernel_err=kernel_err,
     )
 
@@ -1661,7 +1664,7 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
             dy_factor = 16.0 if not real_gamma else 8.0
             work_per_atom = max(
                 16.0 * 6 * n_i * ns * n_s,
-                8.0 * (n_local * n_b_tot * n_s * 3 + n_cols * n_cols * 12),
+                8.0 * (n_local * n_b_tot * n_s * 3 + n_cols * n_cols * 4),
                 dy_factor * n_sets * 3 * (ns * ns) * n_local * n_b_tot * n_pow
                 + 32.0 * n_s * n_cols,
             )

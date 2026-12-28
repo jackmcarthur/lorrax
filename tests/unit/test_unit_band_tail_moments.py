@@ -586,12 +586,16 @@ def test_atom_kernel_program_cuda_hlo_has_no_vmap_unconditional_jacobi_or_callba
             lowering_platforms=("cuda",)).as_text("hlo")
     btm._atom_kernel_program.cache_clear()
     entry_cuda = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_cuda, re.S).group(1)
-    # 3 conditionals in ENTRY main for n_s=16 < n_cols=60: 1 batched_chol_qr2 on v0 + 2 eigh_local retries.
+    # 3 conditionals in ENTRY main for n_s=16 (k_v=16): 2 batched_chol_qr2 (v0, pl) + 1 eigh_local retry.
     assert entry_cuda.count("conditional(") == 3
+    # Non-dilationary single eigh_local: only 1 primary syevd + 1 Jacobi retry on (1, 16, 16) (no 76x76 dil).
+    assert hlo_cuda.count("cusolver_syevd_ffi") == 2
+    assert "f64[1,16,16]" in hlo_cuda and "f64[1,76,76]" not in hlo_cuda
     for tok in ("syevj", "heevj", "jacobi", "callback", "gesvd", "geqrf"):
         assert tok not in entry_cuda.lower(), f"unexpected {tok} in ENTRY main"
 
-    # For production-like n_s=128 >= n_cols=60, both batched_chol_qr2 calls stay in conditional fast paths.
+    # For production-like n_s=128 >= n_cols=60 (k_v=60), 3 conditionals in ENTRY main
+    # (2 batched_chol_qr2 + 1 eigh_local retry), single non-dilationary (1, 60, 60) syevd.
     args_128 = (
         jax.ShapeDtypeStruct((n_local, 128), jnp.float64),
         jax.ShapeDtypeStruct((2, n_i, ns, n_local), jnp.complex128),
@@ -609,7 +613,9 @@ def test_atom_kernel_program_cuda_hlo_has_no_vmap_unconditional_jacobi_or_callba
             lowering_platforms=("cuda",)).as_text("hlo")
     btm._atom_kernel_program.cache_clear()
     entry_128 = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_128, re.S).group(1)
-    assert entry_128.count("conditional(") == 4
+    assert entry_128.count("conditional(") == 3
+    assert hlo_128.count("cusolver_syevd_ffi") == 2
+    assert "f64[1,60,60]" in hlo_128 and "f64[1,120,120]" not in hlo_128
     for tok in ("syevj", "heevj", "jacobi", "callback", "gesvd", "geqrf"):
         assert tok not in entry_128.lower(), f"unexpected {tok} in ENTRY main (n_s=128)"
 
@@ -1485,10 +1491,14 @@ def test_r4_orth_tilde_qr_uses_batched_chol_qr2_and_matches_exact_qr(monkeypatch
     assert len(calls) == 6 and all(kw.get("return_r") is False for _, kw in calls)
 
 
-def test_r4_atom_kernel_body_batch_parity_and_edge_cases():
-    """Direct QR + Jordan-Wielandt dilation eliminates 10^4x normal-equation amplification:
-    a_batch=1 vs a_batch=2 parity (< 1e-12) across n_s > m_dim and n_s <= m_dim, plus
-    n_s < rank, local-only (c == 0) zero padding, and NaN propagation."""
+def test_r4_atom_kernel_body_batch_parity_and_edge_cases(monkeypatch):
+    """Non-dilationary single-eigh_local direct Rayleigh-Ritz eliminates Jordan-Wielandt dilation
+    and 10^4x normal-equation amplification: a_batch=1 vs a_batch=2 parity (< 1e-12) across
+    n_s > m_dim and n_s <= m_dim, Toy P=4 vs P=1 parity (< 1e-12), n_s < rank (k_v < rank),
+    rank-deficient / local-only (c == 0) zero padding, and NaN propagation."""
+    import distrib_la
+
+    assert not hasattr(btm, "_masked_chol_orth"), "_masked_chol_orth should be removed"
     rng = np.random.default_rng(20261229)
 
     # 1. a_batch=1 vs a_batch=2 parity on ill-conditioned spectrum crossing old 3.16e-7 cliff,
@@ -1574,7 +1584,7 @@ def test_r4_atom_kernel_body_batch_parity_and_edge_cases():
             rel = np.linalg.norm(m_p4 - m_p1) / np.linalg.norm(m_p1)
             assert rel < 1.0e-12, f"Toy P=4 vs P=1 atom={a} kap={kap}: rel={rel:.3e}"
 
-    # 3. n_s < rank AND all-zero c (local-only atom) edge cases: finite, exact zero-padded shapes.
+    # 3. Single non-dilationary eigh_local spy + n_s < rank (k_v < rank) + local-only (c == 0).
     n_s_e, n_loc_e, n_b_e, rank_e, n_i_e, n_sets_e = 10, 4, 6, 24, 5, 2
     phi_e = rng.standard_normal((2, n_loc_e, n_s_e))
     b_e = rng.standard_normal((2, n_b_e, n_s_e))
@@ -1584,23 +1594,88 @@ def test_r4_atom_kernel_body_batch_parity_and_edge_cases():
     c_e[1] = 0.0  # atom 1 is local-only (c == 0, non-zero b/phi)
     w_e = rng.uniform(0.1, 1.0, size=(n_sets_e, n_i_e))
     sh_e = rng.uniform(0.5, 2.0, size=(n_i_e,))
-    out_e = btm._atom_kernel_body(
-        jnp.asarray(phi_e), jnp.asarray(g_e), jnp.asarray(w_e), jnp.asarray(sh_e),
-        jnp.asarray(b_e), jnp.asarray(c_e), jnp.asarray(float(N**3)),
-        n_local=n_loc_e, n_probe=8, rank=rank_e, phi_is_weighted=False,
-    )
+    eigh_shapes = []
+    real_eigh = distrib_la.eigh_local
+
+    def _spy_eigh(mat):
+        eigh_shapes.append(tuple(int(d) for d in mat.shape))
+        assert bool(jnp.all(jnp.isfinite(mat))), "eigh_local must never receive NaN"
+        return real_eigh(mat)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(distrib_la, "eigh_local", _spy_eigh)
+        out_e = btm._atom_kernel_body(
+            jnp.asarray(phi_e), jnp.asarray(g_e), jnp.asarray(w_e), jnp.asarray(sh_e),
+            jnp.asarray(b_e), jnp.asarray(c_e), jnp.asarray(float(N**3)),
+            n_local=n_loc_e, n_probe=8, rank=rank_e, phi_is_weighted=False,
+        )
+    # Exactly ONE eigh_local call of non-dilationary shape (2, k_v=10, k_v=10).
+    assert eigh_shapes == [(2, n_s_e, n_s_e)], eigh_shapes
     assert out_e["basis"].shape == (2, n_s_e, rank_e)
     assert out_e["kernel"].shape == (2, n_sets_e, 3, rank_e, rank_e)
+    assert out_e["weight"].shape == (2, rank_e)
     assert out_e["fold"].shape == (2, n_loc_e, n_b_e, rank_e)
     for k_name in ("basis", "kernel", "weight", "fold", "kernel_err"):
         assert np.isfinite(np.asarray(out_e[k_name])).all(), f"non-finite {k_name}"
-    # Atom 0 has at most n_s_e=10 active modes; trailing columns are exact zero.
-    np.testing.assert_allclose(np.asarray(out_e["weight"][0, n_s_e:]), 0.0, atol=1e-14)
-    # Atom 1 (c == 0) has strictly zero basis, kernel, fold, and kernel_err.
+    # Atom 0 has at most k_v = n_s_e = 10 active modes; trailing columns are exact zero.
+    np.testing.assert_allclose(np.asarray(out_e["basis"][0, :, :n_s_e]).T
+                               @ np.asarray(out_e["basis"][0, :, :n_s_e]), np.eye(n_s_e), atol=1e-12)
+    np.testing.assert_array_equal(np.asarray(out_e["basis"][0, :, n_s_e:]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_e["weight"][0, n_s_e:]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_e["kernel"][0, :, :, n_s_e:, :]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_e["kernel"][0, :, :, :, n_s_e:]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_e["fold"][0, :, :, n_s_e:]), 0.0)
+    # Atom 1 (c == 0) has strictly zero basis, kernel, weight, fold, and kernel_err.
     np.testing.assert_array_equal(np.asarray(out_e["basis"][1]), 0.0)
     np.testing.assert_array_equal(np.asarray(out_e["kernel"][1]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_e["weight"][1]), 0.0)
     np.testing.assert_array_equal(np.asarray(out_e["fold"][1]), 0.0)
     assert float(out_e["kernel_err"][1]) == 0.0
+
+    # 4. Rank-deficient active subspace (n_s=48 >= rank=24, exact low rank <= 3) + NaN propagation
+    #    (NaN on atom 1 poisons all 5 outputs on atom 1 without passing NaN into eigh_local
+    #    or contaminating healthy atom 0).
+    n_s_rd, n_loc_rd, n_b_rd, rank_rd = 48, 6, 6, 24
+    phi_rd = rng.standard_normal((2, n_loc_rd, n_s_rd))
+    b_rd = rng.standard_normal((2, n_b_rd, n_s_rd))
+    g_rd = (rng.standard_normal((2, 2, n_i_e, 1, n_loc_rd))
+            + 1j * rng.standard_normal((2, 2, n_i_e, 1, n_loc_rd)))
+    # Rank-1 projector coupling c (so K has exact low rank <= 6 < rank_rd=24).
+    u_c = rng.standard_normal((2, 3, n_b_rd, 1))
+    c_rd = (u_c @ np.swapaxes(u_c, -1, -2))[:, :, None, None, :, :].astype(np.complex128)
+    eigh_shapes.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(distrib_la, "eigh_local", _spy_eigh)
+        out_rd = btm._atom_kernel_body(
+            jnp.asarray(phi_rd), jnp.asarray(g_rd), jnp.asarray(w_e), jnp.asarray(sh_e),
+            jnp.asarray(b_rd), jnp.asarray(c_rd), jnp.asarray(float(N**3)),
+            n_local=n_loc_rd, n_probe=8, rank=rank_rd, phi_is_weighted=False,
+        )
+    assert len(eigh_shapes) == 1 and eigh_shapes[0] == (2, n_s_rd, n_s_rd), eigh_shapes
+    assert float(out_rd["kernel_err"][0]) < 1.0e-12
+    # Active basis columns are orthonormal and inactive columns are exact zero -> B^T B is idempotent.
+    b_rd0 = np.asarray(out_rd["basis"][0])
+    gram_b0 = b_rd0.T @ b_rd0
+    np.testing.assert_allclose(gram_b0 @ gram_b0, gram_b0, atol=1e-12)
+
+    # Inject NaN into atom 1's phi: eigh_local still sees strictly finite inputs, atom 0 stays
+    # finite and matches out_rd, and all 5 outputs on atom 1 are NaN.
+    phi_nan = phi_rd.copy()
+    phi_nan[1, 0, 0] = np.nan
+    eigh_shapes.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(distrib_la, "eigh_local", _spy_eigh)
+        out_nan = btm._atom_kernel_body(
+            jnp.asarray(phi_nan), jnp.asarray(g_rd), jnp.asarray(w_e), jnp.asarray(sh_e),
+            jnp.asarray(b_rd), jnp.asarray(c_rd), jnp.asarray(float(N**3)),
+            n_local=n_loc_rd, n_probe=8, rank=rank_rd, phi_is_weighted=False,
+        )
+    assert len(eigh_shapes) == 1
+    for k_name in ("basis", "kernel", "weight", "fold", "kernel_err"):
+        arr_n = np.asarray(out_nan[k_name])
+        assert np.isfinite(arr_n[0]).all(), f"atom 0 contaminated on {k_name}"
+        assert np.isnan(arr_n[1]).all(), f"atom 1 NaN not propagated on {k_name}"
+    np.testing.assert_allclose(np.asarray(out_nan["weight"][0]), np.asarray(out_rd["weight"][0]), atol=1e-12)
 
 
 def test_r4_atom_state_values_tile_units_equal_width_chunking(monkeypatch):
