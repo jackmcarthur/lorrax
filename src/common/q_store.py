@@ -626,7 +626,7 @@ class HostQStore(_SpillQStoreBase):
 
     tier: Tier = "host"
 
-    def __init__(self, spill, *, mesh_xy=None) -> None:
+    def __init__(self, spill, *, mesh_xy=None, readonly_ok: bool = False) -> None:
         self._legacy_host_spill: collectives.HostSpill | None = None
         if isinstance(spill, collectives.HostSpill):
             self._legacy_host_spill, spill = spill, collectives._HostSpillQView(spill)
@@ -634,10 +634,59 @@ class HostQStore(_SpillQStoreBase):
             self._legacy_host_spill = spill._host_spill
         elif not isinstance(spill, collectives.QHostSpill):
             raise TypeError(f"HostQStore requires QHostSpill, HostSpill, or _HostSpillQView; got {type(spill).__name__}")
+        elif readonly_ok:
+            spill.readonly_ok = True
         super().__init__(spill, mesh_xy=mesh_xy)
 
     q_shards = property(lambda self: getattr(self._spill, "q_shards", None))
     def _read_target(self): return self._legacy_host_spill if self._legacy_host_spill is not None else self._spill
+
+    @property
+    def readonly_ok(self) -> bool:
+        return bool(getattr(self._spill, "readonly_ok", False))
+
+    @readonly_ok.setter
+    def readonly_ok(self, value: bool) -> None:
+        if hasattr(self._spill, "readonly_ok"):
+            self._spill.readonly_ok = bool(value)
+
+    def axpy_slot(
+        self, q_idx: int, src_slots: Sequence[dict[Any, np.ndarray]], weights: Sequence[Any], *,
+        add: bool = True, max_workers: int | None = None,
+    ) -> None:
+        """Multi-threaded host-RAM linear combination into slot ``q_idx`` (zero PCIe round-trip)."""
+        q_i, _ = _normalize_q_span(self.n_q, q_idx, int(q_idx) + 1)
+        if self._legacy_host_spill is None:
+            _hs.axpy_q_host_slots(self._spill, q_i, src_slots, weights, add=add, max_workers=max_workers)
+            return
+        dst_slot = self._spill.get_slot_host(q_i, agree=False) if add else {}
+        out_slot: dict[Any, np.ndarray] = {}
+        for dev in src_slots[0]:
+            ex = dst_slot.get(dev)
+            if add and ex is not None:
+                buf = ex if (ex.flags.writeable and ex.flags.c_contiguous) else np.array(ex, copy=True, order="C")
+                _hs._parallel_lincomb_2d(buf, [s[dev] for s in src_slots], weights, add=True, max_workers=max_workers)
+            else:
+                buf = _hs._alloc_host_buf(src_slots[0][dev].shape, self._dtype, zero=False)
+                _hs._parallel_lincomb_2d(buf, [s[dev] for s in src_slots], weights, add=False, max_workers=max_workers)
+            out_slot[dev] = buf
+        self._spill.put_slot_host(q_i, out_slot)
+
+    @staticmethod
+    def combine_slots_to_device(
+        slot_maps_by_q: Sequence[Sequence[dict[Any, np.ndarray] | None]],
+        weights_matrix,
+        *,
+        global_shape: tuple[int, ...],
+        out_dtype,
+        sharding,
+        max_workers: int | None = None,
+    ) -> list[jax.Array]:
+        """Compute host-RAM linear combinations across threads and restore each result once."""
+        return _hs.combine_q_host_slots_to_device(
+            slot_maps_by_q, weights_matrix, global_shape=global_shape,
+            out_dtype=out_dtype, sharding=sharding, max_workers=max_workers,
+        )
 
     def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
         if self._legacy_host_spill is None:
@@ -940,7 +989,8 @@ def is_q_store(obj: Any) -> bool: return isinstance(obj, QStoreBase)
 
 def allocate_q_store(
     shape: Sequence[int], dtype, sharding, *, tier: Tier,
-    scratch_dir: str | None = None, tag: str = "qstore", preallocate: bool = False, expected_bytes: int | None = None,
+    scratch_dir: str | None = None, tag: str = "qstore", preallocate: bool = False,
+    expected_bytes: int | None = None, readonly_ok: bool = False,
 ) -> QStoreBase:
     """Allocate a writable :class:`QStore` on ``'device'``, ``'host'``, or ``'disk'``."""
     del expected_bytes
@@ -950,7 +1000,10 @@ def allocate_q_store(
     if tier_s == "device":
         return DeviceQStore(_zeros_sharded(shape_t, dt, sharding))
     if tier_s == "host":
-        return HostQStore(collectives.allocate_q_host_spill(shape_t, dt, sharding, preallocate=bool(preallocate)))
+        return HostQStore(
+            collectives.allocate_q_host_spill(shape_t, dt, sharding, preallocate=bool(preallocate), readonly_ok=bool(readonly_ok)),
+            readonly_ok=bool(readonly_ok),
+        )
     return DiskQStore(collectives.allocate_q_disk_spill(shape_t, dt, sharding, scratch_dir=collectives.resolve_scratch_dir(scratch_dir), tag=str(tag)))
 
 def wrap_q_store(obj: Any, *, mesh_xy=None) -> QStoreBase:

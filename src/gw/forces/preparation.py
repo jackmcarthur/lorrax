@@ -23,7 +23,7 @@ from common.log import get_logger
 from common.units import RYD_TO_EV
 
 from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_fields as btf, band_tail_moments as btm
-from ..band_tail_crystal import build_crystal, read_levels
+from ..band_tail_crystal import build_crystal, everywhere, read_levels
 from .planewaves import FACE, complex_rows
 
 log = get_logger(__name__)
@@ -93,6 +93,28 @@ def uneven_in_time(wfn, weights) -> float:
     return float(np.abs(weights[opposite] - weights).max() / max(np.abs(weights).max(), 1.0e-300))
 
 
+@contextmanager
+def _bind_live_stages(meta):
+    """Safely bind ``meta.tangential_capacity.live_stages`` for stored-band helpers and restore on exit."""
+    ledger = getattr(meta, "tangential_capacity", None)
+    if ledger is None:
+        yield
+        return
+    prev_live = (
+        ledger._live_stages if hasattr(ledger, "_live_stages")
+        else getattr(ledger, "live_stages", None)
+    )
+    if prev_live is None:
+        ledger.live_stages = ()
+    try:
+        yield
+    finally:
+        if prev_live is not None:
+            ledger.live_stages = prev_live
+        elif hasattr(ledger, "_live_stages"):
+            ledger._live_stages = None
+
+
 def _empty(prep: "Preparation", rows):
     """Zero matrices for these q, real where all of them equal their opposites."""
     return jnp.zeros((len(rows), prep.n_mu, prep.n_mu),
@@ -108,7 +130,7 @@ class Stack:
     and have not written yet.
     """
 
-    def __init__(self, prep: "Preparation", n: int):
+    def __init__(self, prep: "Preparation", n: int, *, readonly_ok: bool = False):
         from common.q_sweep import allocate_q_spill_output
         self.prep, self.n, self.written = prep, int(n), set()
         self.real = bool(prep.real.all())
@@ -117,7 +139,9 @@ class Stack:
         self.store = allocate_q_spill_output(
             shape, kind, NamedSharding(prep.mesh, FACE), tag="forces", as_q_store=True,
             live_host_bytes=sum(s.promised for s in prep.stacks), tier="device" if prep.roomy(size) else None)
-        self.host_bytes = 0.0 if self.store.tier == "device" else size
+        if readonly_ok and self.store.tier == "host" and hasattr(self.store, "readonly_ok"):
+            self.store.readonly_ok = True
+        self.host_bytes = size if self.store.tier == "host" else 0.0
         prep.stacks.add(self)
         prep.receipt["host_gb_per_rank"] = round(max(
             prep.receipt.get("host_gb_per_rank", 0.0), sum(s.host_bytes for s in prep.stacks) / 1e9), 3)
@@ -125,13 +149,25 @@ class Stack:
     @property
     def promised(self) -> float:
         """Bytes per device of host memory that are not written yet."""
-        return self.host_bytes * (1.0 - len(self.written) / (self.n * self.prep.n_q)) * (self.store.tier == "host")
+        if self.prep is None or self.store.tier != "host":
+            return 0.0
+        total = max(1, self.n * self.prep.n_q)
+        return self.host_bytes * (1.0 - len(self.written) / total)
+
+    def _host_slot_ref(self, row: int, iq: int):
+        """Return ``(store, slot_idx)`` if ``(row, iq)`` is host-RAM-backed, ``None`` if unwritten, else ``False``."""
+        if self.store.tier != "host":
+            return False
+        if (row, iq) not in self.written:
+            return None
+        return self.store, row * self.prep.n_q + iq
 
     def put(self, row: int, rows, x, weight=None) -> None:
         """``x`` ``(q, n, n)`` for the q in ``rows``; times ``weight[iq]``."""
         x = algebra.in_field(x, self.prep.mesh, real=self.real)
         if weight is not None:
-            x = x * jnp.asarray(np.asarray(weight)[rows.start:rows.stop])[:, None, None]
+            w = everywhere(np.asarray(weight)[rows.start:rows.stop, None, None], self.prep.mesh)
+            x = x * w
         self.store.put_device(row * self.prep.n_q + rows.start, x)
         self.written.update((row, iq) for iq in rows)
 
@@ -149,23 +185,100 @@ class Stack:
         return self.get(row, range(self.prep.n_q))
 
     def mixed(self, weights, rows) -> list:
-        """``sum_l weights[r, l] x_l`` for every ``r``; one ``x_l`` at a time comes from the host."""
-        total = [_empty(self.prep, rows) for _ in weights]
-        for l in np.flatnonzero(np.any(weights, axis=0)):
+        """``sum_l weights[r, l] x_l`` for every ``r``; combines host-tier rows in host RAM before one H2D."""
+        from common.q_store import HostQStore
+        w_np = np.asarray(weights)
+        active = list(np.flatnonzero(np.any(w_np, axis=0)))
+        if not active:
+            return [_empty(self.prep, rows) for _ in range(len(w_np))]
+        host_l, other_l = [], []
+        for l_idx in active:
+            if all(self._host_slot_ref(int(l_idx), iq) is not False for iq in rows):
+                host_l.append(int(l_idx))
+            else:
+                other_l.append(int(l_idx))
+        # Combine host-RAM rows in host threads whenever it saves H2D transfers (len(host_l) > len(w_np)
+        # or multiple host rows mixed into <= as many outputs).
+        if len(host_l) > 1 and len(host_l) >= len(w_np):
+            slot_maps_by_q = []
+            any_written = False
+            for iq in rows:
+                row_slots = []
+                for l_idx in host_l:
+                    ref = self._host_slot_ref(l_idx, iq)
+                    if ref is None:
+                        row_slots.append(None)
+                    else:
+                        store_l, slot_idx = ref
+                        row_slots.append(store_l.get_host(slot_idx, agree=False))
+                        any_written = True
+                slot_maps_by_q.append(row_slots)
+            if any_written:
+                out_real = bool(self.prep.real[rows.start:rows.stop].all())
+                out_dtype = np.result_type(np.float64 if out_real else np.complex128, w_np.dtype)
+                total = HostQStore.combine_slots_to_device(
+                    slot_maps_by_q,
+                    w_np[:, host_l],
+                    global_shape=(len(rows), self.prep.n_mu, self.prep.n_mu),
+                    out_dtype=out_dtype,
+                    sharding=NamedSharding(self.prep.mesh, FACE),
+                )
+            else:
+                total = [_empty(self.prep, rows) for _ in range(len(w_np))]
+            rem = other_l
+        else:
+            total = [_empty(self.prep, rows) for _ in range(len(w_np))]
+            rem = active
+        for l_idx in rem:
             total = _spread_program(self.prep.mesh, len(total))(
-                total, jnp.asarray(weights[:, l]), self.get(l, rows))
+                total, everywhere(w_np[:, l_idx], self.prep.mesh), self.get(l_idx, rows))
         return total
 
     def add(self, weights, rows, parts) -> None:
         """``x_l += (weight of q) sum_r weights[r, l] parts[r]``."""
+        w_np = np.asarray(weights)
+        active = list(np.flatnonzero(np.any(w_np, axis=0)))
+        if not active or not parts:
+            return
         q = self.prep.q_weight[rows.start:rows.stop]
-        for l in np.flatnonzero(np.any(weights, axis=0)):
-            self.put(l, rows, _collect_program(self.prep.mesh, len(parts))(
-                self.get(l, rows), jnp.asarray(weights[:, l, None] * q), parts))
+        # On Tier-2 host stacks, D2H the source ``parts`` ONCE and accumulate all ``N_tau`` rows
+        # directly in host RAM across threads (cuts 2*N_tau PCIe transfers down to len(parts) D2H).
+        if self.store.tier == "host" and len(parts) <= 2 * len(active):
+            from common.host_spill import release_host_spill, safe_delete_owned, spill_to_q_host
+            spills = []
+            try:
+                for p in parts:
+                    cast_p = algebra.in_field(p, self.prep.mesh, real=self.real)
+                    try:
+                        spills.append(spill_to_q_host(cast_p, delete=(cast_p is not p)))
+                    except BaseException:
+                        safe_delete_owned(cast_p, p)
+                        raise
+                for i_q, iq in enumerate(rows):
+                    src_slots = [sp.get_slot_host(i_q, agree=False) for sp in spills]
+                    q_w = float(q[i_q])
+                    for l_idx in active:
+                        l_i = int(l_idx)
+                        eff_w = w_np[:, l_i] * q_w
+                        if not np.any(eff_w):
+                            continue
+                        existed = (l_i, iq) in self.written
+                        self.store.axpy_slot(l_i * self.prep.n_q + iq, src_slots, eff_w, add=existed)
+                        self.written.add((l_i, iq))
+            finally:
+                for sp in spills:
+                    release_host_spill(sp)
+            return
+        for l_idx in active:
+            self.put(l_idx, rows, _collect_program(self.prep.mesh, len(parts))(
+                self.get(l_idx, rows), everywhere(w_np[:, l_idx, None] * q, self.prep.mesh), parts))
 
     def release(self) -> None:
         self.store.release()
-        self.prep.stacks.discard(self)
+        prep = getattr(self, "prep", None)
+        if prep is not None:
+            prep.stacks.discard(self)
+            self.prep = None
 
 
 class Joined(Stack):
@@ -173,6 +286,10 @@ class Joined(Stack):
 
     def __init__(self, a: Stack, b: Stack, n_b: int | None = None):
         self.prep, self.n, self.parts = a.prep, a.n + (b.n if n_b is None else n_b), (a, b)
+
+    def _host_slot_ref(self, row: int, iq: int):
+        a, b = self.parts
+        return a._host_slot_ref(row, iq) if row < a.n else b._host_slot_ref(row - a.n, iq)
 
     def get(self, row: int, rows):
         a, b = self.parts
@@ -183,10 +300,13 @@ class Preparation:
     """Fields, moments and energies of one ground state; ``carriers`` ``(n_k, bands)`` weights or None."""
 
     def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None):
-        from symmetry_maps import QirrOperator
+        from symmetry_maps import QirrOperator, q_negation_index
         self.wfns, self.wfn, self.meta, self.config, self.mesh = wfns, wfn, meta, config, mesh_xy
         self.sym, self.device_budget = sym, float(device_budget_bytes())
         op, self.qids = QirrOperator.of(V_q), np.asarray(sym.q_irr_full_idx, np.int64)
+        self.q_neg = np.asarray(q_negation_index((int(meta.nkx), int(meta.nky), int(meta.nkz))), np.int64)
+        trs_attr = getattr(wfn, "trs_holds", None)
+        self.trs_holds = bool(getattr(sym, "trs_allowed", True)) if trs_attr is None else bool(trs_attr)
         self.n_q, self.n_mu = int(op.values.shape[0]), int(meta.mu_basis.n_packed)
         self.q_weight = np.asarray(op.star_sizes(), float) / int(sym.nk_tot)
         self.g_s = 2.0 / max(1, int(meta.nspinor_wfnfile))
@@ -212,26 +332,42 @@ class Preparation:
             self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
                                          kernel_tol=_KERNEL_TOL)
             self.lap("orbital tables")
-        meta.tangential_capacity.live_stages = ()
-        with timing.section("forces.moments", announce=True, label="Forces: moments"):
-            stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
-            self.lap("stored moments")
-            self.potentials = bt.Potentials(self.crystal, op, wfn, meta, config,
-                                            zeta_source=zeta_source, mesh_xy=mesh_xy)
-            self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices
-            self._fields(V_q)
-            self.potentials.close()
-            #: Moments of the stored bands and (``closure``) of all: row ``4 set + kappa``.
-            self.stored = Stack(self, 4 * self.n_sets)
-            for rows in self.groups:
-                for row in range(self.stored.n):
-                    self.stored.put(row, rows, stored.get_device(
-                        row * self.n_q + rows.start, row * self.n_q + rows.stop))
-            stored.release()
+        with _bind_live_stages(meta):
+            with timing.section("forces.moments", announce=True, label="Forces: moments"):
+                stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
+                self.lap("stored moments")
+                self.potentials = bt.Potentials(self.crystal, op, wfn, meta, config,
+                                                zeta_source=zeta_source, mesh_xy=mesh_xy)
+                self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices (under TRS)
+                self._fields(V_q)
+                self.potentials.close()
+                #: Moments of the stored bands and (``closure``) of all: row ``4 set + kappa``.
+                self.stored = Stack(self, 4 * self.n_sets, readonly_ok=True)
+                for rows in self.groups:
+                    for row in range(self.stored.n):
+                        self.stored.put(row, rows, stored.get_device(
+                            row * self.n_q + rows.start, row * self.n_q + rows.stop))
+                stored.release()
         self.crystal = self.potentials.crystal = whole_atoms(self.crystal)
-        #: Whether q and -q are both in the sum, or the same: then time reversal maps every term to another one.
-        self.even = (bool(self.real.all()) or self.n_q == int(sym.nk_tot)) and (
+        #: Whether time reversal holds AND q and -q are both in the sum (or all q are TRIM):
+        #: then time reversal maps every term at (k, q) to its conjugate at (-k, -q).
+        all_trim = all(int(row) == int(self.q_neg[int(row)]) for row in self.qids)
+        self.even = bool(self.trs_holds) and ((bool(self.real.all()) and all_trim) or self.n_q == int(sym.nk_tot)) and (
             carriers is None or uneven_in_time(wfn, carriers) < 1.0e-6)
+
+    def release(self) -> None:
+        """Release all live Stacks and device fields, breaking ``Preparation <-> Stack`` cycles."""
+        from common.host_spill import safe_delete
+        for stack in list(self.stacks):
+            stack.release()
+        self.stacks.clear()
+        for attr in ("frame", "closure", "stored"):
+            stack = getattr(self, attr, None)
+            if stack is not None:
+                stack.release()
+                setattr(self, attr, None)
+        fields, self.fields = getattr(self, "fields", None), None
+        safe_delete(fields)
 
     @property
     def n_sets(self) -> int:
@@ -264,18 +400,17 @@ class Preparation:
     @contextmanager
     def fields_aside(self):
         """The fields, the largest array on the devices, wait on the host if the matrices need the room."""
-        from common.collectives import put_local_device_shards
-        if self.roomy():
+        from common.host_spill import restore_from_host, spill_to_host
+        if self.roomy() or self.fields is None:
             yield
             return
         x, self.fields = self.fields, None
-        shape, sharding, held = x.shape, x.sharding, [(s.device, np.asarray(s.data)) for s in x.addressable_shards]
-        x.delete()
+        held = spill_to_host(x, delete=True)
         del x
         try:
             yield
         finally:
-            self.fields = put_local_device_shards(shape, sharding, held)
+            self.fields = restore_from_host(held, consume=True)
 
     def run(self, stage, operands, *tables, **static):
         return algebra.run_stage(stage, self.mesh, operands, *tables, **static,
@@ -283,17 +418,43 @@ class Preparation:
 
     def _fields(self, V_q) -> None:
         """``F`` of every q as rows ``(n_q, nu, n_G)``, their frame ``h`` and closure moments."""
+        from common.host_spill import safe_delete_owned
         from common.q_store import slice_q_span, update_q_span
         from ..v_source import VSource
         mesh, potentials, self.fields = self.mesh, self.potentials, None
         coulomb = VSource.of(V_q, mesh_xy=mesh).store
-        for rows in self.groups:
-            v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
-            fixed = [potentials.fixed(iq) and bool(r)
-                     for iq, r in zip(rows, algebra.real_matrices(v, mesh, bt._REAL_TOL))]
-            if rows.start == 0:                                     # known by now if this group is all there is
+        groups = self.groups
+        trs = bool(getattr(self, "trs_holds", True))
+        # Determine self.real across ALL q before constructing frame/closure Stacks (P2-4)
+        # so multi-q TRIM grids allocate float64 (2x smaller). Gate on TRS so magnetic SOC
+        # systems without TRS never assume real matrices at q = -q.
+        all_trim = trs and all(potentials.fixed(iq) for iq in range(self.n_q))
+        first_v = None
+        fixed_by_group: list[list[bool]] = []
+        if all_trim:
+            for g_idx, rows in enumerate(groups):
+                v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
+                fixed = [potentials.fixed(iq) and bool(r)
+                         for iq, r in zip(rows, algebra.real_matrices(v, mesh, bt._REAL_TOL))]
                 self.real[rows.start:rows.stop] = [f and potentials.waves(iq)[1] for iq, f in zip(rows, fixed)]
-                self.frame, self.closure = Stack(self, 1), Stack(self, 4 * self.n_sets)
+                fixed_by_group.append(fixed)
+                if g_idx == 0:
+                    first_v = v
+                else:
+                    safe_delete_owned(v, coulomb.raw)
+        self.frame = Stack(self, 1, readonly_ok=True)
+        self.closure = Stack(self, 4 * self.n_sets, readonly_ok=True)
+        for g_idx, rows in enumerate(groups):
+            if g_idx == 0 and first_v is not None:
+                v, fixed = first_v, fixed_by_group[0]
+                first_v = None
+            else:
+                v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
+                if g_idx < len(fixed_by_group):
+                    fixed = fixed_by_group[g_idx]
+                else:
+                    fixed = [trs and potentials.fixed(iq) and bool(r)
+                             for iq, r in zip(rows, algebra.real_matrices(v, mesh, bt._REAL_TOL))]
             frame = self.run(algebra.frame_stage, [algebra.in_field(v, mesh, real=all(fixed))])
             if not algebra.all_finite([frame["h_sub"], frame["h_inv"]], mesh):
                 raise ValueError(
@@ -330,7 +491,7 @@ class Preparation:
         from ..response_bank import _bank_execution
         execute = _bank_execution(self.meta, self.mesh, dict(seconds={}, memory=[], compiled=[]),
                                   self.config)
-        out, waiting, batch = Stack(self, n), {}, []
+        out, waiting, batch = Stack(self, n, readonly_ok=True), {}, []
         last = {c: i for i, t in enumerate(terms) for c in (t.cos, t.sin) if c is not None}
         # As many q at a time as LorraX takes for the stored moments; the last batch is shifted back.
         width = min(self.n_q, max(1, int(0.25 * self.device_budget * self.mesh.size // (80.0 * self.n_mu**2))))
@@ -344,15 +505,16 @@ class Preparation:
                     side[size * j] = w.real
                     if size == 2:
                         side[2 * j + 1] = w.imag
-            for q0 in starts:
-                got = stored_band_products(self.wfns, self.meta, left, right, waves=size == 2, mesh_xy=self.mesh,
-                                           q_ids=tuple(int(q) for q in self.qids[q0:q0 + width]), execute=execute)
-                for j, t in enumerate(batch):
-                    for c, k in ((t.cos, size * j), (t.sin, size * j + 1)):
-                        if c is not None:
-                            waiting[c, q0] = got[k] if (c, q0) not in waiting else waiting[c, q0] + got[k]
-                for c in [c for c, q in waiting if q == q0 and last[c] <= i_last]:
-                    out.put(c, range(q0, q0 + width), waiting.pop((c, q0)))
+            with _bind_live_stages(self.meta):
+                for q0 in starts:
+                    got = stored_band_products(self.wfns, self.meta, left, right, waves=size == 2, mesh_xy=self.mesh,
+                                               q_ids=tuple(int(q) for q in self.qids[q0:q0 + width]), execute=execute)
+                    for j, t in enumerate(batch):
+                        for c, k in ((t.cos, size * j), (t.sin, size * j + 1)):
+                            if c is not None:
+                                waiting[c, q0] = got[k] if (c, q0) not in waiting else waiting[c, q0] + got[k]
+                    for c in [c for c, q in waiting if q == q0 and last[c] <= i_last]:
+                        out.put(c, range(q0, q0 + width), waiting.pop((c, q0)))
         for i, t in enumerate(terms):
             if batch and (t.sin is None) != (batch[0].sin is None):
                 add(batch, i - 1)
