@@ -208,7 +208,8 @@ more than the other parts. In the displaced silicon cell of [section 10](#accura
 52 meV/bohr. That of the rest of $E_c$ is −65, and that of $E_x-E_{xc}+E_c$ without it −1.5. It falls as $1/N_k$, and in a
 supercell at Γ as one over the number of cells (in a sheet as $N_k^{-3/2}$ on a fine mesh). In the hBN sheet with $3\times3$ k points it is 6 of 81 meV/bohr.
 
-$A$ is a sum over the k points of the deck, and there a small direct gap at Γ gets the weight of a whole cell of the grid. In a GaAs cell
+$A$ is a sum over the k points of the deck, so a coarse grid also spoils the term itself: in the silicon cell above it gives a dielectric constant of about 50 instead
+of 12 to 13. A small direct gap at Γ gets the weight of a whole cell of the grid. In a GaAs cell
 with a DFT gap of 0.07 eV at Γ and $2\times2\times2$ k points the term is 2.4 eV and its slope 11 eV/bohr, against 7 meV/bohr for the
 rest of the correction. The slope is the right one of this energy (0.1 % off after extrapolation of the finite differences to a
 vanishing step), but the energy means nothing before the grid resolves the band edges.
