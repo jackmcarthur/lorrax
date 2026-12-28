@@ -133,6 +133,9 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
             x = blocks.values(here(table_rep), ham)
         finally:
             safe_delete(table_rep)
+            rel_cache = getattr(blocks, "release_device_cache", None)
+            if callable(rel_cache):
+                rel_cache()
         if crystal.atoms is not None and kernel_rep is not None:
             kernel = here(kernel_rep)
             atom_params = inspect.signature(btm.atom_state_values).parameters

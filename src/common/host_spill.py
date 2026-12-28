@@ -784,6 +784,126 @@ def _spec_axis_factor(mesh, spec, axis: int) -> int:
     return int(math.prod(int(mesh.shape[n]) for n in entry if n is not None)) if isinstance(entry, tuple) else int(mesh.shape[entry])
 
 
+def _batch_transfer_cap(cap: int) -> int:
+    """Bounded per-batch staging cap ``<= min(cap, PJRT_DOUBLE_BUF_BYTES)`` (<= 256 MiB)."""
+    return max(1, min(int(cap), int(PJRT_DOUBLE_BUF_BYTES)))
+
+
+def _spill_gpu_shards_batched(items: Sequence[tuple[Any, list[Any]]], *, cap: int, strip_cap: int) -> dict[Any, list[tuple[Any, Any]]]:
+    """Pull local GPU shards for ``items`` in bounded ``<= 256 MiB`` batches via ``jax.device_get``."""
+    import jax
+    import numpy as np
+
+    batch_cap = _batch_transfer_cap(cap)
+    results: dict[Any, list[tuple[Any, Any] | None]] = {
+        key: [None] * len(shards) for key, shards in items
+    }
+    batch_meta: list[tuple[Any, int, Any]] = []
+    batch_data: list[Any] = []
+    batch_bytes = 0
+
+    def _flush() -> None:
+        nonlocal batch_bytes
+        if not batch_data:
+            return
+        fetched = jax.device_get(tuple(batch_data)) if len(batch_data) > 1 else (jax.device_get(batch_data[0]),)
+        for (key, s_idx, dev), host_val in zip(batch_meta, fetched):
+            results[key][s_idx] = (dev, np.asarray(host_val))
+        batch_meta.clear()
+        batch_data.clear()
+        batch_bytes = 0
+
+    for key, shards in items:
+        for s_idx, s in enumerate(shards):
+            nbytes = int(s.data.nbytes)
+            if nbytes > cap:
+                _flush()
+                results[key][s_idx] = (s.device, _spill_shard_strip_chunked(s.data, strip_cap=strip_cap, min_axis=0))
+            else:
+                if batch_data and batch_bytes + nbytes > batch_cap:
+                    _flush()
+                batch_meta.append((key, s_idx, s.device))
+                batch_data.append(s.data)
+                batch_bytes += nbytes
+                if batch_bytes >= batch_cap:
+                    _flush()
+    _flush()
+    return results  # type: ignore[return-value]
+
+
+def _restore_spills_batched(spills: Sequence[tuple[Any, HostSpill]], *, consume: bool, cap: int, strip_cap: int) -> dict[Any, Any]:
+    """Restore ``HostSpill`` items in bounded ``<= 256 MiB`` H2D batches with 1 sync per batch."""
+    import jax
+    import numpy as np
+
+    batch_cap = _batch_transfer_cap(cap)
+    placed_by_key: dict[Any, list[tuple[Any, Any] | None]] = {
+        key: [None] * len(sp.shards) for key, sp in spills
+    }
+    fresh_devs: list[Any] = []
+    batch_devs: list[Any] = []
+    batch_clear: list[tuple[HostSpill, int, Any]] = []
+    batch_bytes = 0
+
+    def _sync_and_clear() -> None:
+        nonlocal batch_bytes
+        if not batch_devs:
+            return
+        jax.block_until_ready(batch_devs)
+        for sp_obj, s_idx, dev in batch_clear:
+            if isinstance(sp_obj.shards, list) and s_idx < len(sp_obj.shards):
+                sp_obj.shards[s_idx] = (dev, None)
+        batch_devs.clear()
+        batch_clear.clear()
+        batch_bytes = 0
+
+    try:
+        for key, sp in spills:
+            for s_idx, (device, buf) in enumerate(sp.shards):
+                if isinstance(buf, jax.Array):
+                    dev_arr = buf if consume else buf.copy()
+                    if not consume:
+                        fresh_devs.append(dev_arr)
+                    placed_by_key[key][s_idx] = (device, dev_arr)
+                else:
+                    buf_np = np.asarray(buf)
+                    nbytes = int(buf_np.nbytes)
+                    if nbytes > cap:
+                        _sync_and_clear()
+                        dev_arr = _restore_shard_strip_chunked(device, buf_np, strip_cap=strip_cap)
+                        fresh_devs.append(dev_arr)
+                        if consume and isinstance(sp.shards, list):
+                            jax.block_until_ready(dev_arr)
+                            sp.shards[s_idx] = (device, None)
+                        placed_by_key[key][s_idx] = (device, dev_arr)
+                    else:
+                        if batch_devs and batch_bytes + nbytes > batch_cap:
+                            _sync_and_clear()
+                        c_buf = buf_np if buf_np.flags.c_contiguous else np.ascontiguousarray(buf_np)
+                        dev_arr = jax.device_put(c_buf, device)
+                        fresh_devs.append(dev_arr)
+                        placed_by_key[key][s_idx] = (device, dev_arr)
+                        batch_devs.append(dev_arr)
+                        if consume and isinstance(sp.shards, list):
+                            batch_clear.append((sp, s_idx, device))
+                        batch_bytes += nbytes
+                        if batch_bytes >= batch_cap:
+                            _sync_and_clear()
+        if consume and batch_devs:
+            _sync_and_clear()
+        out: dict[Any, Any] = {}
+        for key, sp in spills:
+            out[key] = _put_local_device_shards(sp.shape, sp.sharding, placed_by_key[key])
+    except BaseException:
+        _safe_delete(*fresh_devs)
+        raise
+    if consume:
+        for _, sp in spills:
+            if isinstance(sp.shards, list):
+                sp.shards.clear()
+    return out
+
+
 def spill_to_host(arr, *, delete: bool = True) -> HostSpill:
     """Pull every LOCAL shard of ``arr`` to host RAM and optionally DELETE ``arr``."""
     import jax
@@ -791,7 +911,11 @@ def spill_to_host(arr, *, delete: bool = True) -> HostSpill:
     if _coll_attr("_is_cpu_array", _is_cpu_array)(arr):
         return HostSpill(tuple(int(s) for s in arr.shape), arr.sharding, [(s.device, s.data) for s in arr.addressable_shards])
     cap, strip_cap = _live_pinned_burst_cap(), _double_buf_strip_cap()
-    shards = [(s.device, _spill_shard_strip_chunked(s.data, strip_cap=strip_cap, min_axis=0) if int(s.data.nbytes) > cap else np.asarray(jax.device_get(s.data))) for s in arr.addressable_shards]
+    addr_shards = list(arr.addressable_shards)
+    if len(addr_shards) > 1:
+        shards = _spill_gpu_shards_batched([(0, addr_shards)], cap=cap, strip_cap=strip_cap)[0]
+    else:
+        shards = [(s.device, _spill_shard_strip_chunked(s.data, strip_cap=strip_cap, min_axis=0) if int(s.data.nbytes) > cap else np.asarray(jax.device_get(s.data))) for s in addr_shards]
     if delete:
         _safe_delete(arr)
     return HostSpill(tuple(int(s) for s in arr.shape), arr.sharding, shards)
@@ -799,31 +923,8 @@ def spill_to_host(arr, *, delete: bool = True) -> HostSpill:
 
 def restore_from_host(spill: HostSpill, *, consume: bool = False):
     """Reconstruct the ``jax.Array`` :func:`spill_to_host` took apart (zero collectives)."""
-    import jax
-    import numpy as np
-    cap, strip_cap, placed_pairs, fresh_devs = _live_pinned_burst_cap(), _double_buf_strip_cap(), [], []
-    try:
-        for idx, (device, buf) in enumerate(spill.shards):
-            if isinstance(buf, jax.Array):
-                dev_arr = buf if consume else buf.copy()
-                if not consume:
-                    fresh_devs.append(dev_arr)
-            else:
-                buf_np = np.asarray(buf)
-                dev_arr = (_restore_shard_strip_chunked(device, buf_np, strip_cap=strip_cap) if int(buf_np.nbytes) > cap
-                           else jax.device_put(buf_np if buf_np.flags.c_contiguous else np.ascontiguousarray(buf_np), device))
-                fresh_devs.append(dev_arr)
-                if consume and isinstance(spill.shards, list):
-                    jax.block_until_ready(dev_arr)
-                    spill.shards[idx] = (device, None)
-            placed_pairs.append((device, dev_arr))
-        out = _put_local_device_shards(spill.shape, spill.sharding, placed_pairs)
-    except BaseException:
-        _safe_delete(*fresh_devs)
-        raise
-    if consume and isinstance(spill.shards, list):
-        spill.shards.clear()
-    return out
+    cap, strip_cap = _live_pinned_burst_cap(), _double_buf_strip_cap()
+    return _restore_spills_batched([(0, spill)], consume=consume, cap=cap, strip_cap=strip_cap)[0]
 
 
 def spill_tree_to_host(tree, *, is_leaf=None):
@@ -836,18 +937,52 @@ def spill_tree_to_host(tree, *, is_leaf=None):
     spilled: dict[int, Any] = {}
     to_delete: list[Any] = []
 
-    def _one(leaf):
+    if spill_fn is not _ORIG_EXPORTS.get("spill_to_host", spill_to_host):
+        def _one_custom(leaf):
+            if isinstance(leaf, jax.Array) and not isinstance(leaf, jax.core.Tracer) and not leaf.is_deleted():
+                key = id(leaf)
+                if key not in spilled:
+                    res = spill_fn(leaf, delete=False)
+                    spilled[key] = res
+                    if not any(isinstance(buf, jax.Array) for _, buf in getattr(res, "shards", ())):
+                        to_delete.append(leaf)
+                return spilled[key]
+            return leaf
+
+        out = jax.tree.map(_one_custom, tree, is_leaf=leaf_pred)
+        safe_delete(*to_delete)
+        return out
+
+    is_cpu_fn = _coll_attr("_is_cpu_array", _is_cpu_array)
+    leaves, treedef = jax.tree.flatten(tree, is_leaf=leaf_pred)
+    gpu_items: list[tuple[int, list[Any]]] = []
+    gpu_leaves: dict[int, Any] = {}
+    for leaf in leaves:
         if isinstance(leaf, jax.Array) and not isinstance(leaf, jax.core.Tracer) and not leaf.is_deleted():
             key = id(leaf)
-            if key not in spilled:
-                res = spill_fn(leaf, delete=False)
-                spilled[key] = res
-                if not any(isinstance(buf, jax.Array) for _, buf in getattr(res, "shards", ())):
-                    to_delete.append(leaf)
-            return spilled[key]
-        return leaf
-
-    out = jax.tree.map(_one, tree, is_leaf=leaf_pred)
+            if key not in spilled and key not in gpu_leaves:
+                if is_cpu_fn(leaf):
+                    spilled[key] = HostSpill(
+                        tuple(int(s) for s in leaf.shape), leaf.sharding,
+                        [(s.device, s.data) for s in leaf.addressable_shards],
+                    )
+                else:
+                    gpu_leaves[key] = leaf
+                    gpu_items.append((key, list(leaf.addressable_shards)))
+    if gpu_items:
+        cap, strip_cap = _live_pinned_burst_cap(), _double_buf_strip_cap()
+        batched = _spill_gpu_shards_batched(gpu_items, cap=cap, strip_cap=strip_cap)
+        for key, _ in gpu_items:
+            leaf = gpu_leaves[key]
+            shards = batched[key]
+            spilled[key] = HostSpill(tuple(int(s) for s in leaf.shape), leaf.sharding, shards)
+            if not any(isinstance(buf, jax.Array) for _, buf in shards):
+                to_delete.append(leaf)
+    new_leaves = [
+        spilled[id(leaf)] if (isinstance(leaf, jax.Array) and id(leaf) in spilled) else leaf
+        for leaf in leaves
+    ]
+    out = jax.tree.unflatten(treedef, new_leaves)
     safe_delete(*to_delete)
     return out
 
@@ -859,18 +994,37 @@ def restore_tree_from_host(tree, *, consume: bool = True, is_leaf=None):
     is_spill_fn = _coll_attr("is_host_spill", is_host_spill)
     restore_fn = _coll_attr("restore_from_host", restore_from_host)
     leaf_pred = is_spill_fn if is_leaf is None else (lambda x: is_spill_fn(x) or bool(is_leaf(x)))
-    custom_spill = is_spill_fn is not is_host_spill
+    custom_spill = is_spill_fn is not _ORIG_EXPORTS.get("is_host_spill", is_host_spill)
     restored: dict[int, Any] = {}
 
-    def _one(leaf):
-        if isinstance(leaf, HostSpill) or (custom_spill and bool(is_spill_fn(leaf))):
-            key = id(leaf)
-            if key not in restored:
-                restored[key] = restore_fn(leaf, consume=consume)
-            return restored[key]
-        return leaf
+    if restore_fn is not _ORIG_EXPORTS.get("restore_from_host", restore_from_host) or custom_spill:
+        def _one_custom(leaf):
+            if isinstance(leaf, HostSpill) or (custom_spill and bool(is_spill_fn(leaf))):
+                key = id(leaf)
+                if key not in restored:
+                    restored[key] = restore_fn(leaf, consume=consume)
+                return restored[key]
+            return leaf
 
-    return jax.tree.map(_one, tree, is_leaf=leaf_pred)
+        return jax.tree.map(_one_custom, tree, is_leaf=leaf_pred)
+
+    leaves, treedef = jax.tree.flatten(tree, is_leaf=leaf_pred)
+    unique_spills: list[tuple[int, HostSpill]] = []
+    seen_ids: set[int] = set()
+    for leaf in leaves:
+        if isinstance(leaf, HostSpill):
+            key = id(leaf)
+            if key not in seen_ids:
+                seen_ids.add(key)
+                unique_spills.append((key, leaf))
+    if unique_spills:
+        cap, strip_cap = _live_pinned_burst_cap(), _double_buf_strip_cap()
+        restored = _restore_spills_batched(unique_spills, consume=consume, cap=cap, strip_cap=strip_cap)
+    new_leaves = [
+        restored[id(leaf)] if (isinstance(leaf, HostSpill) and id(leaf) in restored) else leaf
+        for leaf in leaves
+    ]
+    return jax.tree.unflatten(treedef, new_leaves)
 
 
 # ---------------------------------------------------------------------------

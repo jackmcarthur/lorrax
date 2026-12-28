@@ -1084,3 +1084,347 @@ def test_r2_lane4_electrons_closure_fused_finish_and_seams(
             out_seam = bte._closure_part(tail, acc_seam, irr_idx, mesh)
             assert seen_mesh == [mesh]
             np.testing.assert_allclose(out_seam, want_val, rtol=1e-12, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Round-3 Lane 4 tests: window pre-picking, _pre_subtile_faces lifecycle,
+# batched host spill/restore, and blocks.release_device_cache() ordering.
+# ---------------------------------------------------------------------------
+
+
+def test_r3_lane4_sigma_window_prepick_single_section_and_no_interleaved_pick(
+        cpu_mesh_2x2, monkeypatch):
+    """Non-slab SharedPoleSource pre-picks all windows ONCE before jit_run #0:
+    zero window_pick / device_put_process_local_cached interleaved after first run_window,
+    ONE tau.window_arguments timing entry per batch, exact numerical parity < 1e-12."""
+    from common import timing
+    from common.collectives import device_put_process_local, gather_to_host
+    from common.units import RYD_TO_EV
+    from ffi import fft as F
+    from gw.mpa import sigma as sigma_mod
+    from gw.mpa.sigma_pole_source import SharedPoleSource
+    from gw.ppm_accumulators import DeviceOmegaAccumulator
+    from gw.ppm_sigma import on_shell_request
+
+    rng, wfns, meta, sym, nk, nb, n_mu = _make_small_sigma_fixture(cpu_mesh_2x2, seed=43)
+    sh_4d = NamedSharding(cpu_mesh_2x2, P(None, None, "x", "y"))
+    w3 = np.asarray(COMMON_POLES, dtype=np.float64) * 3.0
+    raw = rng.standard_normal((3, nk, n_mu, n_mu)) + 1j * rng.standard_normal((3, nk, n_mu, n_mu))
+    b3 = 0.05 * (raw + np.conj(np.swapaxes(raw, -1, -2)))
+    efermi_ry = 0.05
+    eta_ry = 0.05
+    e_rel_ev = (np.asarray(wfns.enk, dtype=np.float64) - efermi_ry) * RYD_TO_EV
+    req = on_shell_request(
+        e_eval_rel_ev=e_rel_ev,
+        e_dft_rel_ev=e_rel_ev,
+        omega_range_ev=np.array([-20.0, 20.0]),
+        out_of_grid="clamp",
+        irr_idx=np.asarray(sym.irr_idx_k),
+        n_parent=int(wfns.green_parent.plan.n_parent),
+    )
+
+    with F.xla_reference():
+        # Reference with pre-picking disabled (_PREPICK_WINDOW_MAX_BYTES = 0).
+        src_ref = SharedPoleSource(
+            w3, device_put_process_local(b3, sh_4d), n_mu_logical=n_mu, mesh_xy=cpu_mesh_2x2,
+            provenance={"screening_diagrams": "w_rpa"}, already_packed=True,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(sigma_mod, "_PREPICK_WINDOW_MAX_BYTES", 0)
+            res_ref = sigma_mod.compute_sigma_c_mpa_omega_grid(
+                wfns, src_ref, meta, cpu_mesh_2x2,
+                request=req, efermi_ry=efermi_ry, regularization_width_ry=eta_ry,
+                quadrature_eps=1.0e-7, edge_factor=1.0, omega_grid_step_ry=0.05,
+                pole_batch_size=4, odd_reference=False, room_bytes=2 << 30,
+                print_fn=lambda *a, **k: None,
+            )
+        ref_np = np.asarray(gather_to_host(res_ref.sigma_c_kij.pair))
+        src_ref.release()
+
+        # Fast path: track event ordering between window_pick, device_put_cached, and run_window.
+        events = []
+        orig_pick = DeviceOmegaAccumulator.window_pick
+        orig_run = DeviceOmegaAccumulator.run_window
+        orig_put_c = sigma_mod.device_put_process_local_cached
+        orig_section = timing.section
+        win_arg_sections = []
+
+        def _spy_pick(self, table, counter):
+            events.append("pick")
+            return orig_pick(self, table, counter)
+
+        def _spy_run(self, *args, **kwargs):
+            if not kwargs.get("compile_only", False):
+                events.append("run")
+            return orig_run(self, *args, **kwargs)
+
+        def _spy_put_c(arr, sharding):
+            events.append("put_cached")
+            return orig_put_c(arr, sharding)
+
+        def _spy_section(name, *args, **kwargs):
+            if name == "tau.window_arguments":
+                win_arg_sections.append(name)
+            return orig_section(name, *args, **kwargs)
+
+        src_fast = SharedPoleSource(
+            w3, device_put_process_local(b3, sh_4d), n_mu_logical=n_mu, mesh_xy=cpu_mesh_2x2,
+            provenance={"screening_diagrams": "w_rpa"}, already_packed=True,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(DeviceOmegaAccumulator, "window_pick", _spy_pick)
+            mp.setattr(DeviceOmegaAccumulator, "run_window", _spy_run)
+            mp.setattr(sigma_mod, "device_put_process_local_cached", _spy_put_c)
+            mp.setattr(timing, "section", _spy_section)
+            res_fast = sigma_mod.compute_sigma_c_mpa_omega_grid(
+                wfns, src_fast, meta, cpu_mesh_2x2,
+                request=req, efermi_ry=efermi_ry, regularization_width_ry=eta_ry,
+                quadrature_eps=1.0e-7, edge_factor=1.0, omega_grid_step_ry=0.05,
+                pole_batch_size=4, odd_reference=False, consume_source=True,
+                room_bytes=2 << 30, print_fn=lambda *a, **k: None,
+            )
+        fast_np = np.asarray(gather_to_host(res_fast.sigma_c_kij.pair))
+        np.testing.assert_allclose(fast_np, ref_np, rtol=1e-12, atol=1e-12)
+
+        assert "run" in events and "pick" in events
+        first_run = events.index("run")
+        # Every window_pick and selector/E_A cached put happens strictly BEFORE the first run_window.
+        assert "pick" not in events[first_run:], f"interleaved window_pick after run: {events}"
+        assert "put_cached" not in events[first_run:], f"interleaved put_cached after run: {events}"
+        assert len(win_arg_sections) == 1, f"expected 1 tau.window_arguments section, got {len(win_arg_sections)}"
+
+
+def test_r3_lane4_pre_subtile_faces_box_freed_and_wfns_never_deleted(cpu_mesh_2x2, monkeypatch):
+    """Critic P1-3: compute_sigma_c_mpa_omega_grid drops dead _pre_subtile_faces kwarg,
+    passes _pre_subtile_faces in a mutable box cleared before the sweep, deletes unaliased
+    padded projection faces right after prepare_green_operands, and NEVER deletes wfns faces."""
+    import dataclasses
+    import inspect
+    from common.collectives import device_put_process_local
+    from common.units import RYD_TO_EV
+    from ffi import fft as F
+    from gw.mpa import sigma as sigma_mod
+    from gw.mpa.sigma_pole_source import SharedPoleSource
+    from gw.ppm_accumulators import DeviceOmegaAccumulator
+    from gw.ppm_sigma import on_shell_request
+    from gw.sigma_dispatch import _shares_buffer
+    from gw.wavefunction_bundle import BandSlices
+
+    sig = inspect.signature(sigma_mod.compute_sigma_c_mpa_omega_grid)
+    assert "_pre_subtile_faces" not in sig.parameters
+
+    # Use nb_sigma=2 < nb_full=4 so pad_to_axis allocates fresh unaliased projection buffers.
+    rng, wfns_full, meta, sym, nk, nb, n_mu = _make_small_sigma_fixture(cpu_mesh_2x2, seed=47)
+    wfns = dataclasses.replace(wfns_full, slices=BandSlices.from_band_edges(0, 0, 2, 2, nb, b4_logical=nb))
+    meta.nb_sigma = 2
+    sh_4d = NamedSharding(cpu_mesh_2x2, P(None, None, "x", "y"))
+    w3 = np.asarray(COMMON_POLES, dtype=np.float64) * 3.0
+    raw = rng.standard_normal((3, nk, n_mu, n_mu)) + 1j * rng.standard_normal((3, nk, n_mu, n_mu))
+    b3 = 0.05 * (raw + np.conj(np.swapaxes(raw, -1, -2)))
+    efermi_ry = 0.05
+    e_rel_ev = (np.asarray(wfns.enk[:, :2], dtype=np.float64) - efermi_ry) * RYD_TO_EV
+    req = on_shell_request(
+        e_eval_rel_ev=e_rel_ev,
+        e_dft_rel_ev=e_rel_ev,
+        omega_range_ev=np.array([-20.0, 20.0]),
+        out_of_grid="clamp",
+        irr_idx=np.asarray(sym.irr_idx_k),
+        n_parent=int(wfns.green_parent.plan.n_parent),
+    )
+
+    seen_pre_boxes = []
+    pre_faces_captured = []
+    proj_deleted_during_sweep = []
+    orig_padded = sigma_mod._padded_sigma_faces
+    orig_integrate = sigma_mod._integrate_sigma_batches
+    orig_run = DeviceOmegaAccumulator.run_window
+
+    def _spy_padded(*args, **kwargs):
+        out = orig_padded(*args, **kwargs)
+        assert not _shares_buffer(out[2], wfns.green_parent.psi_nmu, wfns.green_parent.psi_mun)
+        assert not _shares_buffer(out[3], wfns.green_parent.psi_nmu, wfns.green_parent.psi_mun)
+        pre_faces_captured.append(out)
+        return out
+
+    def _spy_integrate(*args, **kwargs):
+        box = kwargs.get("_pre_subtile_faces")
+        seen_pre_boxes.append(box)
+        return orig_integrate(*args, **kwargs)
+
+    def _spy_run(self, *args, **kwargs):
+        if not kwargs.get("compile_only", False) and pre_faces_captured:
+            # Verify caller box is empty and unaliased padded projections are already deleted
+            # during the tau sweep (before run_window finishes).
+            assert seen_pre_boxes and isinstance(seen_pre_boxes[-1], list)
+            assert len(seen_pre_boxes[-1]) == 0
+            pf = pre_faces_captured[-1]
+            proj_deleted_during_sweep.append((pf[2].is_deleted(), pf[3].is_deleted()))
+        return orig_run(self, *args, **kwargs)
+
+    with F.xla_reference():
+        src = SharedPoleSource(
+            w3, device_put_process_local(b3, sh_4d), n_mu_logical=n_mu, mesh_xy=cpu_mesh_2x2,
+            provenance={"screening_diagrams": "w_rpa"}, already_packed=True,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(sigma_mod, "_padded_sigma_faces", _spy_padded)
+            mp.setattr(sigma_mod, "_integrate_sigma_batches", _spy_integrate)
+            mp.setattr(DeviceOmegaAccumulator, "run_window", _spy_run)
+            sigma_mod.compute_sigma_c_mpa_omega_grid(
+                wfns, src, meta, cpu_mesh_2x2,
+                request=req, efermi_ry=efermi_ry, regularization_width_ry=0.05,
+                quadrature_eps=1.0e-7, edge_factor=1.0, omega_grid_step_ry=0.05,
+                pole_batch_size=4, odd_reference=False, consume_source=True,
+                room_bytes=2 << 30, print_fn=lambda *a, **k: None,
+            )
+
+    assert pre_faces_captured, "_padded_sigma_faces should have been called"
+    pf = pre_faces_captured[-1]
+    assert pf[2].is_deleted() and pf[3].is_deleted()
+    assert proj_deleted_during_sweep and all(a and b for a, b in proj_deleted_during_sweep)
+    # Caller-owned wfns faces MUST remain live and untouched!
+    assert not wfns.green_parent.psi_nmu.is_deleted()
+    assert not wfns.green_parent.psi_mun.is_deleted()
+
+
+def test_r3_lane4_batched_host_spill_and_restore_caps_aliases_and_rollback(
+        cpu_mesh_2x2, monkeypatch):
+    """Batched spill_tree_to_host and restore_tree_from_host pack <= cap shards into
+    few device_get / block_until_ready calls, enforce cap splitting, preserve alias dedup,
+    two-phase safety, monkeypatches, and rollback on failure."""
+    from common import collectives, host_spill
+
+    mesh = cpu_mesh_2x2
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    rng = np.random.default_rng(304)
+    # 6 distinct arrays (each 4*4*4*8 = 512 B total, 128 B/shard -> 4 shards = 512 B) + 1 alias.
+    raws = [rng.standard_normal((4, 4, 4)) for _ in range(6)]
+    devs = [jax.device_put(r, sh) for r in raws]
+    tree = {"a": devs[:3], "b": devs[3:], "alias": devs[0], "meta": "keep"}
+
+    # Simulate GPU path (_is_cpu_array -> False) with cap = 1024 B (fits 8 shards per batch -> 3 batches for 24 shards).
+    get_calls = []
+    block_calls = []
+    orig_get = jax.device_get
+    orig_block = jax.block_until_ready
+
+    def _spy_get(x):
+        n_leaves = len(jax.tree.leaves(x))
+        get_calls.append(n_leaves)
+        return orig_get(x)
+
+    def _spy_block(x):
+        n_leaves = len(jax.tree.leaves(x))
+        block_calls.append(n_leaves)
+        return orig_block(x)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(host_spill, "_is_cpu_array", lambda _a: False)
+        mp.setattr(collectives, "_is_cpu_array", lambda _a: False)
+        mp.setattr(host_spill, "_live_pinned_burst_cap", lambda: 1024)
+        mp.setattr(jax, "device_get", _spy_get)
+        mp.setattr(jax, "block_until_ready", _spy_block)
+
+        spilled = host_spill.spill_tree_to_host(tree)
+        assert spilled["alias"] is spilled["a"][0]
+        assert spilled["meta"] == "keep"
+        assert all(d.is_deleted() for d in devs)
+        # 24 shards * 128 B = 3072 B across cap=1024 B -> 3 batched device_get calls (not 24!).
+        assert len(get_calls) == 3 and all(n == 8 for n in get_calls), f"unexpected get_calls={get_calls}"
+
+        restored = host_spill.restore_tree_from_host(spilled, consume=True)
+        assert restored["alias"] is restored["a"][0]
+        assert restored["meta"] == "keep"
+        # 3 batched block_until_ready calls (not 24!).
+        assert len(block_calls) == 3 and all(n == 8 for n in block_calls), f"unexpected block_calls={block_calls}"
+        assert all(len(sp.shards) == 0 for sp in jax.tree.leaves(spilled, is_leaf=host_spill.is_host_spill) if isinstance(sp, host_spill.HostSpill))
+        for got, want in zip([*restored["a"], *restored["b"]], raws):
+            np.testing.assert_allclose(np.asarray(got), want, rtol=0, atol=0)
+
+    # Verify rollback on mid-batch H2D failure deletes already-placed fresh shards.
+    devs2 = [jax.device_put(r, sh) for r in raws[:2]]
+    with monkeypatch.context() as mp:
+        mp.setattr(host_spill, "_is_cpu_array", lambda _a: False)
+        mp.setattr(collectives, "_is_cpu_array", lambda _a: False)
+        spilled2 = host_spill.spill_tree_to_host(devs2)
+    created = []
+    orig_put = jax.device_put
+
+    def _fail_on_third(arr, dev):
+        if len(created) == 2:
+            raise RuntimeError("injected H2D failure")
+        out = orig_put(arr, dev)
+        created.append(out)
+        return out
+
+    with monkeypatch.context() as mp:
+        mp.setattr(jax, "device_put", _fail_on_third)
+        with pytest.raises(RuntimeError, match="injected H2D failure"):
+            host_spill.restore_tree_from_host(spilled2, consume=True)
+    assert len(created) == 2 and all(a.is_deleted() for a in created)
+
+    # Verify monkeypatching collectives.spill_to_host / restore_from_host is honored.
+    custom_spills, custom_restores = [], []
+    d3 = jax.device_put(raws[0], sh)
+    with monkeypatch.context() as mp:
+        orig_s = host_spill.spill_to_host
+        orig_r = host_spill.restore_from_host
+        mp.setattr(collectives, "spill_to_host", lambda a, **kw: (custom_spills.append(1), orig_s(a, **kw))[1])
+        mp.setattr(collectives, "restore_from_host", lambda s, **kw: (custom_restores.append(1), orig_r(s, **kw))[1])
+        sp3 = host_spill.spill_tree_to_host([d3, d3])
+        rs3 = host_spill.restore_tree_from_host(sp3, consume=True)
+        assert rs3[0] is rs3[1]
+        assert custom_spills == [1] and custom_restores == [1]
+
+
+def test_r3_lane4_closure_part_releases_blocks_device_cache_before_atoms(cpu_mesh_2x2, monkeypatch):
+    """Critic P1-4: _closure_part calls blocks.release_device_cache() in finally right after
+    blocks.values(...) and BEFORE atom_state_values runs."""
+    from types import SimpleNamespace
+    from gw import band_tail_electrons as bte, band_tail_fields as btf, band_tail_moments as btm
+    from gw.band_tail_crystal import everywhere
+
+    mesh = cpu_mesh_2x2
+    grid = (2, 2, 2)
+    n_r = int(np.prod(grid))
+    order = []
+
+    class _TrackingBlocks:
+        def values(self, _table, _ham):
+            order.append("values")
+            return np.ones((2, 1, 2), dtype=np.float64)
+
+        def release_device_cache(self):
+            order.append("release_device_cache")
+
+        def from_slots(self, arr):
+            return np.asarray(arr).reshape(2, 1, 2)
+
+    acc = btf.empty_pull_program(mesh, n_r, (1, 1))()
+    idx = np.arange(2, dtype=np.int32).reshape(1, 2) % n_r
+    pos = np.zeros((1, 2, 3), dtype=np.float64)
+    bas = np.ones((1, 2, 1), dtype=np.float64)
+    cov = np.full((n_r, 1), 2, dtype=np.int32)
+    cov[0, 0] = 0
+    cov[1, 0] = 1
+    atoms_loc = btf.Atoms(jnp.asarray(idx), jnp.asarray(pos), jnp.asarray(bas), jnp.asarray(cov))
+    atoms_rep = jax.tree.map(lambda a: everywhere(a, mesh), atoms_loc)
+    g_cart = jnp.asarray(btm.box_momenta(grid, np.eye(3, dtype=np.float64)))
+    crystal = SimpleNamespace(
+        grid=grid, long_waves=0.0, atoms=atoms_rep,
+        hamiltonian=SimpleNamespace(g_cart=g_cart),
+        blocks=_TrackingBlocks(),
+        levels=SimpleNamespace(energy=np.array([[0.1, 0.5]])),
+        atom_states=SimpleNamespace(tag="states"),
+    )
+    tail = SimpleNamespace(crystal=crystal, n_external=2)
+
+    def _spy_atoms(_k, _st, *, mesh_xy=None):
+        order.append("atom_state_values")
+        return np.zeros((2, 2), dtype=np.float64)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(btm, "atom_state_values", _spy_atoms)
+        bte._closure_part(tail, acc, np.array([0], dtype=np.int32), mesh)
+
+    assert order == ["values", "release_device_cache", "atom_state_values"]
