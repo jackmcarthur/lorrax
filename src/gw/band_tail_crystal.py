@@ -855,8 +855,13 @@ def _crystal_residual_scalars_program(has_atoms: bool):
     return jax.jit(_run_loc)
 
 
-def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None) -> Crystal:
-    """Potential of the WFN's own density, projectors, tables; and the test of all three."""
+def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None,
+                  kernel_tol: float = _KERNEL_TOL) -> Crystal:
+    """Potential of the WFN's own density, projectors, tables; and the test of all three.
+
+    ``kernel_tol``: relative orbital weight the atomic bases may drop.  Moments are off by about as
+    much, their derivatives by its square root.
+    """
     from file_io.qe_save_reader import dft_sys_dim
     from psp.dft_scalars import spin_degeneracy_factor
     from psp.operator_checks import validate_operator_inputs, validate_pbe_hamiltonian_inputs
@@ -988,7 +993,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
             orbitals, own, n_atoms=share.n_atoms, n_r=n_r, e_ref=levels.top_ry,
             n_s=int(own.index.shape[1]),
             weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
-            unit=levels.edge_ry, tol=_KERNEL_TOL,
+            unit=levels.edge_ry, tol=kernel_tol,
             gather=share.gather,
             gather_device=lambda x: share.gather_device(x, mesh_xy),
             band_of=blocks.band_of,
@@ -1003,10 +1008,10 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         atoms = Atoms(projectors.index, projectors.position, b_bas_dev, projectors.cover)
         k00_dev = kernels[0, 0] if isinstance(kernels, jax.Array) else jnp.asarray(kernels[0][0])
         receipt.update(sphere_rank=int(b_bas_dev.shape[2]), orbital_weight_left_out=left_out)
-        if not left_out <= 10.0 * _KERNEL_TOL:
+        if not left_out <= 10.0 * kernel_tol:
             raise ValueError(
                 f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
-                f"projector sphere left out; want: below {10.0 * _KERNEL_TOL:g}; why: the local "
+                f"projector sphere left out; want: below {10.0 * kernel_tol:g}; why: the local "
                 "basis is too small for these orbitals; fix: add a larger set to "
                 "band_tail_moments._SIZES.")
     laps.append(time.monotonic())

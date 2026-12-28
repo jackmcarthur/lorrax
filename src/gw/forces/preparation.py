@@ -13,7 +13,7 @@ from functools import lru_cache
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import NamedSharding
 
 from common import timing
 from common.gpu_utils import device_budget_bytes
@@ -23,64 +23,100 @@ from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_fields a
 from ..band_tail_crystal import build_crystal, read_levels
 from .planewaves import FACE
 
-#: Share of the device budget one block of matrices may take while sums are mixed.
+#: Share of the device budget the matrices of a few samples may take, see :meth:`Preparation.blocks`.
 _BLOCK = 0.2
+#: Weight the atomic bases may drop.  One leg of a varied moment is off by its square root.
+_KERNEL_TOL = 1.0e-5
 
 
-@lru_cache(maxsize=4)
-def _axpy_program(mesh):
-    """``total[r] + w[r] x`` for a block of matrices ``(r, q, n, n)``."""
-    return jax.jit(lambda total, w, x: total + w[:, None, None, None] * x[None],
-                   donate_argnums=(0,), out_shardings=NamedSharding(mesh, P(None, *FACE)))
+@lru_cache(maxsize=8)
+def _spread_program(mesh, count: int):
+    """``total[r] + w[r] x`` for ``count`` blocks ``(q, n, n)``."""
+    return jax.jit(lambda total, w, x: [t + w[r] * x for r, t in enumerate(total)],
+                   donate_argnums=(0,), out_shardings=[NamedSharding(mesh, FACE)] * count)
+
+
+@lru_cache(maxsize=8)
+def _collect_program(mesh, count: int):
+    """``x + sum_r w[r, q] parts[r]``."""
+    return jax.jit(lambda x, w, parts: sum((w[r][:, None, None] * p for r, p in enumerate(parts)), x),
+                   donate_argnums=(0,), out_shardings=NamedSharding(mesh, FACE))
+
+
+def _empty(prep: "Preparation", rows):
+    """Zero matrices for these q, real where all of them equal their opposites."""
+    return jnp.zeros((len(rows), prep.n_mu, prep.n_mu),
+                     np.float64 if prep.real[rows.start:rows.stop].all() else np.complex128,
+                     device=NamedSharding(prep.mesh, FACE))
 
 
 class Stack:
-    """``n`` matrices per q, distributed, on the host between the stages."""
+    """``n`` matrices per q, distributed, on the host between the stages; zero until written.
+
+    On disk where all of them together exceed LorraX's budget for the host.
+    """
 
     def __init__(self, prep: "Preparation", n: int):
-        self.prep, self.n = prep, int(n)
-        self.store = bt.matrix_store(self.n * prep.n_q, prep.n_mu, prep.mesh, waits=True)
+        from common.q_sweep import allocate_q_spill_output
+        self.prep, self.n, self.written = prep, int(n), set()
+        self.real = bool(prep.real.all())
+        shape, kind = (self.n * prep.n_q, prep.n_mu, prep.n_mu), np.float64 if self.real else np.complex128
+        self.store = allocate_q_spill_output(shape, kind, NamedSharding(prep.mesh, FACE), tag="forces",
+                                             live_host_bytes=prep.host_bytes, as_q_store=True)
+        self.bytes = float(np.prod(shape, dtype=float)) * np.dtype(kind).itemsize / prep.mesh.size
+        prep.host_bytes += self.bytes
+        prep.receipt["host_gb_per_rank"] = round(
+            max(prep.receipt.get("host_gb_per_rank", 0.0), prep.host_bytes / 1e9), 3)
 
     def put(self, row: int, rows, x, weight=None) -> None:
         """``x`` ``(q, n, n)`` for the q in ``rows``; times ``weight[iq]``."""
-        x = algebra.in_field(x, self.prep.mesh, real=False)
+        x = algebra.in_field(x, self.prep.mesh, real=self.real)
         if weight is not None:
             x = x * jnp.asarray(np.asarray(weight)[rows.start:rows.stop])[:, None, None]
         self.store.put_device(row * self.prep.n_q + rows.start, x)
+        self.written.update((row, iq) for iq in rows)
 
     def get(self, row: int, rows):
         """The same, real where all these q equal their opposites."""
-        first = row * self.prep.n_q
-        x = self.store.get_device(first + rows.start, first + rows.stop)
-        return algebra.in_field(x, self.prep.mesh,
-                                real=bool(self.prep.real[rows.start:rows.stop].all()))
+        prep, first = self.prep, row * self.prep.n_q
+        if (row, rows.start) not in self.written:
+            return _empty(prep, rows)
+        return algebra.in_field(self.store.get_device(first + rows.start, first + rows.stop), prep.mesh,
+                                real=bool(prep.real[rows.start:rows.stop].all()))
 
     def all_q(self, row: int):
         """Matrix ``row`` of every q, complex."""
         return algebra.in_field(self.get(row, range(self.prep.n_q)), self.prep.mesh, real=False)
 
-    def mixed(self, weights) -> "Stack":
-        """``sum_l weights[r, l] x_l`` for every ``r``; one ``x_l`` at a time is on the devices."""
-        weights, prep = np.asarray(weights, float), self.prep
-        out = Stack(prep, len(weights))
-        for rows in prep.groups:
-            bytes_each = 16.0 * len(rows) * prep.n_mu**2 / prep.mesh.size
-            block = max(1, int(_BLOCK * prep.device_budget / bytes_each))
-            for r0 in range(0, len(weights), block):
-                w, total = weights[r0:r0 + block], None
-                used = np.flatnonzero(w.any(axis=0))
-                for l in used if len(used) else (0,):               # rows of zeros are written too
-                    x = self.get(l, rows)
-                    if total is None:
-                        total = jnp.zeros((len(w), *x.shape), x.dtype,
-                                          device=NamedSharding(prep.mesh, P(None, *FACE)))
-                    total = _axpy_program(prep.mesh)(total, jnp.asarray(w[:, l]), x)
-                for i in range(len(w)):
-                    out.put(r0 + i, rows, total[i])
-        return out
+    def mixed(self, weights, rows) -> list:
+        """``sum_l weights[r, l] x_l`` for every ``r``; one ``x_l`` at a time comes from the host."""
+        total = [_empty(self.prep, rows) for _ in weights]
+        for l in np.flatnonzero(np.any(weights, axis=0)):
+            total = _spread_program(self.prep.mesh, len(total))(
+                total, jnp.asarray(weights[:, l]), self.get(l, rows))
+        return total
+
+    def add(self, weights, rows, parts) -> None:
+        """``x_l += (weight of q) sum_r weights[r, l] parts[r]``."""
+        q = self.prep.q_weight[rows.start:rows.stop]
+        for l in np.flatnonzero(np.any(weights, axis=0)):
+            self.put(l, rows, _collect_program(self.prep.mesh, len(parts))(
+                self.get(l, rows), jnp.asarray(weights[:, l, None] * q), parts))
 
     def release(self) -> None:
         self.store.release()
+        self.prep.host_bytes -= self.bytes
+
+
+class Joined(Stack):
+    """The rows of ``b`` after those of ``a``, to read only."""
+
+    def __init__(self, a: Stack, b: Stack):
+        self.prep, self.n, self.parts = a.prep, a.n + b.n, (a, b)
+
+    def get(self, row: int, rows):
+        a, b = self.parts
+        return a.get(row, rows) if row < a.n else b.get(row - a.n, rows)
 
 
 class Preparation:
@@ -94,7 +130,7 @@ class Preparation:
         self.n_q, self.n_mu = int(op.values.shape[0]), int(meta.mu_basis.n_packed)
         self.q_weight = np.asarray(op.star_sizes(), float) / int(sym.nk_tot)
         self.g_s = 2.0 / max(1, int(meta.nspinor_wfnfile))
-        self.receipt = dict(seconds={})
+        self.receipt, self.host_bytes = dict(seconds={}), 0.0
         self.lap = bt.Laps(self.receipt["seconds"])
         n_ext = 0 if carriers is None else carriers.shape[1]
         levels = read_levels(wfns, wfn, meta, n_external=n_ext)
@@ -113,7 +149,8 @@ class Preparation:
                 "eV; want: every band full or empty; why: the times resolve transitions from the gap up, "
                 "and a Fermi surface moves with the atoms; fix: a system with a gap.")
         with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
-            self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt)
+            self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
+                                         kernel_tol=_KERNEL_TOL)
             self.lap("orbital tables")
         meta.tangential_capacity.live_stages = ()
         with timing.section("forces.moments", announce=True, label="Forces: moments"):
@@ -135,6 +172,12 @@ class Preparation:
         """The q in the groups a stage takes: whole matrices on every device, or one q on faces."""
         width = algebra.group_width(self.n_q, self.n_mu, self.mesh)
         return [range(q0, min(q0 + width, self.n_q)) for q0 in range(0, self.n_q, width)]
+
+    def blocks(self, n: int, rows, held: int) -> list:
+        """``n`` samples in blocks; ``held`` matrices of these q per sample may be on the devices at once."""
+        each = held * (8.0 if self.real[rows.start:rows.stop].all() else 16.0) * len(rows) * self.n_mu**2
+        size = max(1, int(_BLOCK * self.device_budget * self.mesh.size / each))
+        return [np.arange(i, min(i + size, n)) for i in range(0, n, size)]
 
     def run(self, stage, operands, **static):
         return algebra.run_stage(stage, self.mesh, operands, **static,

@@ -35,7 +35,7 @@ from .bands import (
 from .closure import Closure
 from .meanfield import MeanField, Slope, conjugate_gradients
 from .planewaves import FACE, REP, _compiled, combine, everywhere, overlaps
-from .preparation import Preparation, Stack
+from .preparation import Joined, Preparation, Stack
 from .quadrature import N_POWERS
 
 log = get_logger(__name__)
@@ -79,21 +79,33 @@ class Workspace:
 # All frequencies of all q
 # ---------------------------------------------------------------------------
 
-def _screen(work: Workspace, x: Stack, line: Stack | None = None, rule=None) -> tuple:
-    """``(energy, k_bar, s, pulls)`` of the RPA energy, or with ``line`` of the carriers.
+def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=None, rule=None) -> tuple:
+    """``(energy, z, z_line, pulls)`` of the RPA energy, or with ``line`` of the carriers.
 
-    ``x`` and ``line``: stored sums per sample, ``K = 2 g_s X + tail``.  ``k_bar``: ``dE = sum Tr[k_bar dK]``; ``s``:
-    ``S`` per sample; ``pulls``: ``dE = sum_kappa Tr[pulls dM_kappa]`` for the closure moments of the occupied
-    states and, in rows 4 .. 7, of the carriers.  All with the weights of q.
+    ``chi`` and ``line``: sums over the stored bands, by channel.  A sample ``s`` is ``X_s = sum_l c[s, l] chi_l`` in
+    ``K = 2 g_s X + tail``, and ``L_s`` from ``c_line`` alike.  Backwards ``dE = sum_l Tr[z_l dchi_l]``, ``z_line`` for
+    ``line``, and ``sum_kappa Tr[pulls dM_kappa]`` for the closure moments of the occupied states and, in rows
+    4 .. 7, of the carriers.  All with the weights of q.  A few samples at a time are on the devices.
     """
     prep, chi_rule = work.prep, work.rule
     n_nu, points = len(chi_rule.nu), () if rule is None else rule.points
     n_z, carriers = len(points), line is not None
     edge = prep.levels.edge_ry
     units = dict(edge=edge, factor=2.0 * prep.g_s / edge)
-    k_bar, pulls = Stack(prep, n_nu + 2 * n_z), Stack(prep, 4 * prep.n_sets if carriers else 4)
-    s = Stack(prep, n_nu + 2 * n_z) if carriers else None
-    energy = 0.0
+    z, pulls = Stack(prep, c.shape[1]), Stack(prep, 4 * prep.n_sets if carriers else 4)
+    z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS) if carriers else None
+    energy, held = 0.0, 4 if carriers else 2
+
+    def samples(on, rows):
+        return chi.mixed(c[on], rows), line.mixed(c_line[on], rows) if carriers else None
+
+    def back(on, rows, k_bar, s):
+        z.add(2.0 * prep.g_s * c[on], rows, k_bar)
+        if carriers:
+            z_line.add(c_line[on], rows, s)
+
+    def add(a, b):
+        return b if a is None else jax.tree.map(operator.add, a, b)
     for rows in prep.groups:
         q_weight = prep.q_weight[rows.start:rows.stop]
         h = prep.frame.get(0, rows)
@@ -106,30 +118,38 @@ def _screen(work: Workspace, x: Stack, line: Stack | None = None, rule=None) -> 
         # LorraX leaves the tail out where it is lost in the error of the subtraction.
         kept = (np.abs(algebra.diagonal(occupied[1], prep.mesh)).max(axis=1) > 0.0) * 1.0
         total, more = None, None
-
-        def add(a, b):
-            return b if a is None else jax.tree.map(operator.add, a, b)
-        for i, (nu, w) in enumerate(zip(chi_rule.nu, chi_rule.weight)):
-            out = prep.run(matrices.frequency_stage, [
-                x.get(i, rows), h, *trial, *occupied, *((line.get(i, rows), *mine[0]) if carriers else ())],
-                nu=float(nu), weight=float(w), g_s=prep.g_s, carriers=carriers, **units)
-            by_q = (algebra.column_sums if carriers else algebra.diagonal)(out["value"], prep.mesh)
-            energy += float(q_weight @ by_q.sum(axis=1))
-            k_bar.put(i, rows, out["k_bar"], prep.q_weight)
-            total = add(total, out["pull"])
-            if carriers:
-                s.put(i, rows, out["s"], prep.q_weight)
-                more = add(more, out["carrier_pull"])
-        for j in range(n_z):
-            real, imaginary = n_nu + j, n_nu + n_z + j
-            out = prep.run(matrices.near_axis_stage, [
-                x.get(real, rows), x.get(imaginary, rows), h, occupied[4], line.get(real, rows),
-                line.get(imaginary, rows)], angle=float(rule.angles[j]), factor=units["factor"], g_s=prep.g_s)
-            energy += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
-            for row, a, b in zip((real, imaginary), out["k_bar"], out["s"]):
-                k_bar.put(row, rows, a, prep.q_weight)
-                s.put(row, rows, b, prep.q_weight)
-            total[4] = total[4] + out["static_pull"]
+        for on in prep.blocks(n_nu, rows, held):
+            x, lines = samples(on, rows)
+            k_bar, s = [], []
+            for i in on:
+                out = prep.run(matrices.frequency_stage, [
+                    x.pop(0), h, *trial, *occupied, *((lines.pop(0), *mine[0]) if carriers else ())],
+                    nu=float(chi_rule.nu[i]), weight=float(chi_rule.weight[i]), g_s=prep.g_s,
+                    carriers=carriers, **units)
+                by_q = (algebra.column_sums if carriers else algebra.diagonal)(out["value"], prep.mesh)
+                energy += float(q_weight @ by_q.sum(axis=1))
+                k_bar.append(out["k_bar"])
+                total = add(total, out["pull"])
+                if carriers:
+                    s.append(out["s"])
+                    more = add(more, out["carrier_pull"])
+                del out
+            back(on, rows, k_bar, s)
+        for on in prep.blocks(n_z, rows, 2 * held):
+            both = np.concatenate([n_nu + on, n_nu + n_z + on])     # real parts, then imaginary ones
+            x, lines = samples(both, rows)
+            k_bar, s = [None] * len(both), [None] * len(both)
+            for i, j in enumerate(on):
+                at = [i, len(on) + i]
+                out = prep.run(matrices.near_axis_stage, [
+                    *(x[r] for r in at), h, occupied[4], *(lines[r] for r in at)],
+                    angle=float(rule.angles[j]), factor=units["factor"], g_s=prep.g_s)
+                energy += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
+                for r, a, b in zip(at, out["k_bar"], out["s"]):
+                    x[r], lines[r], k_bar[r], s[r] = None, None, a, b
+                total[4] = total[4] + out["static_pull"]
+                del out
+            back(both, rows, k_bar, s)
         weight = np.zeros(prep.n_q)
         weight[rows.start:rows.stop] = q_weight * kept
         for i, part in enumerate(p for p in (total, more) if p is not None):
@@ -142,7 +162,7 @@ def _screen(work: Workspace, x: Stack, line: Stack | None = None, rule=None) -> 
             "moments of the omitted bands that belong to a positive measure; why: the stored bands are "
             "subtracted from a closure, and an error of the interpolation exceeds what is left; fix: more "
             "interpolation points, or raise number_bands.")
-    return energy, k_bar, s, pulls
+    return energy, z, z_line, pulls
 
 
 # ---------------------------------------------------------------------------
@@ -183,10 +203,9 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
     return Slope(local=local, projector=projector)
 
 
-def _response_slope(work: Workspace, k_bar: Stack, pulls: Stack, back: Backward, c, times=()) -> Slope:
-    """``dE = sum_samples Tr[k_bar dK]`` through chi0: the outer states are the occupied ones."""
+def _response_slope(work: Workspace, z: Stack, pulls: Stack, back: Backward, times=()) -> Slope:
+    """``dE = sum_l Tr[z_l dchi_l]`` through chi0: the outer states are the occupied ones.  Releases ``z``."""
     prep, stored, n = work.prep, work.stored, len(work.rule.tau)
-    z = k_bar.mixed(2.0 * prep.g_s * np.asarray(c).T)
     _subtract(z, n, pulls, 0)
     filled = (np.arange(prep.energy.shape[1]) < prep.n_occ) * np.ones(prep.energy.shape)
     terms = [*response_terms(prep.energy, prep.n_occ, 1.0j * work.rule.tau),
@@ -220,14 +239,12 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
 def rpa_correlation(work: Workspace) -> tuple:
     """``E_c`` (Ry per cell) and its slope."""
     with timing.section("forces.rpa", announce=True, label="Forces: RPA correlation"):
-        x = work.chi.mixed(work.rule.c)
-        energy, k_bar, _, pulls = _screen(work, x)
+        energy, z, _, pulls = _screen(work, work.chi, work.rule.c)
         work.prep.lap("determinants")
         back = Backward(work.stored)
-        slope = _response_slope(work, k_bar, pulls, back, work.rule.c)
+        slope = _response_slope(work, z, pulls, back)
         _internal_bands(work, back, slope)
-        for stack in (x, k_bar, pulls):
-            stack.release()
+        pulls.release()
     return energy, slope
 
 
@@ -308,28 +325,22 @@ def carrier_energy(work: Workspace, *, broadening: float) -> tuple:
         waves, n_chi, n_line = rule.response_times, work.chi.n, rule.c.shape[1]
         c = np.block([[chi_rule.c, np.zeros((len(chi_rule.nu), rule.response_c.shape[1]))],
                       [np.zeros((len(rule.response_c), n_chi)), rule.response_c]])
-        chi = work.chi
+        chi, near = work.chi, None
         if len(waves):
             near = prep.band_sums(list(response_terms(energy, n_occ, waves)), c.shape[1] - n_chi)
-            chi = _joined(work.chi, near)
-            near.release()
+            chi = Joined(work.chi, near)
         terms = list(carrier_terms(energy, n_occ, p, gap, rule))
-        sums = prep.band_sums(terms, n_line)
+        line = prep.band_sums(terms, n_line)
         prep.lap("sums of the carriers")
-        x, line = chi.mixed(c), sums.mixed(rule.c)
-        for stack in (sums, *(() if chi is work.chi else (chi,))):
-            stack.release()
-        correlation, k_bar, s, pulls = _screen(work, x, line, rule)
+        correlation, z_chi, z, pulls = _screen(work, chi, c, line, rule.c, rule)
         prep.lap("screening of the carriers")
-        for stack in (x, line):
-            stack.release()
+        for stack in (near, line):
+            if stack is not None:
+                stack.release()
         # Backwards: W follows chi0 ...
         back = Backward(stored)
-        slope = _response_slope(work, k_bar, pulls, back, c, waves)
-        k_bar.release()
+        slope = _response_slope(work, z_chi, pulls, back, waves)
         # ... and the Green's function its own bands, with the carriers outside.
-        z = s.mixed(np.concatenate([rule.c.T, np.zeros((1 + N_POWERS, rule.c.shape[0]))]))
-        s.release()
         ops = algebra.face_ops(prep.mesh)
         for rows in prep.groups:
             z.put(n_line, rows, ops.lin((0.0, prep.frame.get(0, rows)), one=-1.0), prep.q_weight)
@@ -359,10 +370,3 @@ def carrier_energy(work: Workspace, *, broadening: float) -> tuple:
                  correlation=correlation)
     return parts, slope
 
-
-def _joined(a: Stack, b: Stack) -> Stack:
-    out = Stack(a.prep, a.n + b.n)
-    for rows in a.prep.groups:
-        for i in range(out.n):
-            out.put(i, rows, a.get(i, rows) if i < a.n else b.get(i - a.n, rows))
-    return out
