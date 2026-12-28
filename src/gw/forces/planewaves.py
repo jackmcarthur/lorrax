@@ -34,7 +34,7 @@ from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import everywhere, here
 from ..band_tail_fields import (
-    _apply_face_to_wave_rows, _compiled, _mirrored, _padded, _pair_real, _unpair, _wave_chunks)
+    _apply_face_to_wave_rows, _compiled, _from_real_rows, _mirrored, _padded, _pair_real, _unpair, _wave_chunks)
 
 ROWS = P(None, ("x", "y"), None)
 FACE = P(None, "x", "y")
@@ -109,6 +109,16 @@ def split(rows, partner, mesh):
 def join(rows, partner, mesh):
     """The complex functions of :func:`split`."""
     return _join_program(mesh)(rows, partner)
+
+
+@lru_cache(maxsize=2)
+def _complex_program(mesh):
+    return _compiled(mesh, _from_real_rows, (ROWS, REP), ROWS)
+
+
+def complex_rows(rows, partner, mesh):
+    """Coefficients of real functions from their real rows."""
+    return _complex_program(mesh)(rows, partner)
 
 
 @lru_cache(maxsize=4)

@@ -30,7 +30,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
-from jax.sharding import NamedSharding
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common import collectives
 
@@ -39,6 +39,8 @@ from ..band_tail_crystal import _ProjectorRows, _Share, everywhere, here
 from ..band_tail_fields import _apply_face_to_wave_rows, _padded, _wave_chunks
 from .planewaves import FACE, REP, ROWS, Orbitals, _compiled
 
+#: One block per rank, summed at the end.
+_EACH = P(("x", "y"))
 #: Share of the device budget the matrices with one leg on all points may take, on their way as well.
 _HALF_SHARE = 0.2
 #: The same for the functions on the atoms' spheres that make them.
@@ -94,23 +96,23 @@ def _half_program(mesh, plan, block: int, many: int, paired: bool):
             return half + jnp.einsum("kbas,bar->askr", on[1:], c), None
         starts = jnp.arange(0, -(-n // (many * rows)) * many * rows, rows).reshape(-1, many)
         return lax.scan(one, half[0], starts, unroll=1)[0][None]
-    return _compiled(mesh, local, (btf._ACC, ROWS, REP, REP), btf._ACC, donate_argnums=(0,))
+    return _compiled(mesh, local, (_EACH, ROWS, REP, REP), _EACH, donate_argnums=(0,))
 
 
 @lru_cache(maxsize=2)
 def _summed_half_program(mesh, grid):
-    """The halves of all ranks, with the part of a constant field (:func:`gw.band_tail_fields.fold_constant`)."""
+    """The halves of all ranks, with the part of a constant field, low-passed."""
     from lxkit import ordered_psum
     n_r = int(np.prod(grid))
 
-    def local(half, constant, atoms, g_cart, long_waves):
+    def local(half, constant, atoms):
         live = jnp.any(atoms.basis != 0.0, axis=2) * 1.0
-        a = n_r * btf._low_pass(constant, grid, g_cart, long_waves)[:, atoms.index] * live
+        a = n_r * constant[:, atoms.index] * live
         a, one = jnp.moveaxis(a, 0, 2), jnp.sum(atoms.basis, axis=1)    # (atom, s, kappa)
         return ordered_psum(half[0], ("x", "y")) + 0.5 * (
             a[..., None] * one[:, None, None]
             + live[..., None, None] * jnp.einsum("ask,asr->akr", a, atoms.basis)[:, None])
-    return _compiled(mesh, local, (btf._ACC, *([REP] * 4)), REP)
+    return _compiled(mesh, local, (_EACH, REP, REP), REP)
 
 
 def _real_coupling(c):
@@ -299,15 +301,13 @@ class Closure:
     def _table(self, pulls, row: int) -> tuple:
         """The pulls on the FFT grid, and those of a constant field; on the host."""
         mesh, crystal, plan = self.prep.mesh, self.crystal, self.prep.potentials.plan
-        acc = btf.empty_pull_program(mesh, int(np.prod(crystal.grid)), None)()
+        acc = btf.empty_pull_for_crystal(mesh, replace(crystal, atoms=None))    # the atoms' part: _half
         for f, s, waves, block, paired in self._every_q(pulls, row):
             acc = btf.pull_program(mesh, plan, block, paired, False)(acc, f, jnp.concatenate(s), waves, None)
-        table, constant, _ = btf.finish_pull_program(mesh)(acc)
-        table, constant = here(table)[:1], here(constant)[:1]
-        table = btf.fold_constant(
-            table, constant, None, None, here(self.hamiltonian.g_cart), grid=crystal.grid,
-            long_waves=np.float64(crystal.long_waves))[0][0]
-        return np.asarray(table), np.asarray(constant[0])
+        table, constant = btf.finish_and_fold_pull_g_program(mesh, crystal.g_grid, False, with_constant=True)(
+            acc, None, np.float64(crystal.long_waves))
+        table = btf.expand_table_g_to_rbox_program(mesh, crystal.g_grid)(table, crystal.g_tables)
+        return np.asarray(here(table)[0]), np.asarray(here(constant)[0])
 
     def _turned(self, pulls, row: int):
         """A function that gives :func:`_turned_program` of every q; made once if all fit on the devices."""
@@ -324,7 +324,7 @@ class Closure:
         """The pulls between the points and the bases of a few atoms ``(atom, s, 3, r)``."""
         mesh, crystal, plan = self.prep.mesh, self.crystal, self.prep.potentials.plan
         n_at, n_s, rank = atoms.basis.shape
-        half = jnp.zeros((mesh.size, n_at, n_s, 3, rank), device=NamedSharding(mesh, btf._ACC))
+        half = jnp.zeros((mesh.size, n_at, n_s, 3, rank), device=NamedSharding(mesh, _EACH))
         # Real and imaginary part of four functions on the spheres, twice while they are put in order.
         functions = int(_SPHERE_SHARE * self.prep.device_budget / (8.0 * 4 * 2 * 2 * n_at * n_s))
         for fields, waves, block, paired in turned:
@@ -333,9 +333,7 @@ class Closure:
             tiles = -(-self.prep.n_mu // (mesh.size * (2 if paired else 1) * block))
             half = _half_program(mesh, plan, block, max(1, min(tiles, functions // block)), paired)(
                 half, fields, here_only, atoms)
-        return _summed_half_program(mesh, crystal.grid)(
-            half, everywhere(constant, mesh), atoms, self.hamiltonian.g_cart,
-            everywhere(np.float64(crystal.long_waves), mesh))
+        return _summed_half_program(mesh, crystal.grid)(half, everywhere(constant, mesh), atoms)
 
     def _agrees(self, value: float, pulls, row: int) -> None:
         """What was differentiated must be what the energy was made of, ``sum_kappa Tr[s_kappa M_kappa]``."""

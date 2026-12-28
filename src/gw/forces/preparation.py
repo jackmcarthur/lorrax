@@ -24,7 +24,7 @@ from common.units import RYD_TO_EV
 
 from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_fields as btf, band_tail_moments as btm
 from ..band_tail_crystal import build_crystal, read_levels
-from .planewaves import FACE
+from .planewaves import FACE, complex_rows
 
 log = get_logger(__name__)
 #: Steps longer than this (s) are reported.
@@ -73,7 +73,7 @@ def whole_atoms(crystal):
     LorraX splits them over the ranks; its functions of one orbital, which are differentiated, take them whole.
     """
     from common.collectives import gather_to_host
-    crystal, atoms = replace(crystal, atoms=None, sets=[], atom_states=None, g_tables=None), crystal.atoms
+    crystal, atoms = replace(crystal, atoms=None, sets=[], atom_states=None), crystal.atoms
     if atoms is None:
         return crystal
     split = crystal.hamiltonian.projectors
@@ -307,7 +307,7 @@ class Preparation:
                 for row in range(4 * self.n_sets):
                     self.closure.put(row, range(iq, iq + 1), moments[row:row + 1])
                 self.real[iq] = paired
-                f = f if jnp.iscomplexobj(f) else btf.from_real_rows_program(mesh)(f, waves.partner)
+                f = f if jnp.iscomplexobj(f) else complex_rows(f, waves.partner, mesh)
                 if self.fields is None:                             # filled in place: a second copy may not fit
                     self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
                 self.fields = update_q_span(self.fields, f, iq, mesh)

@@ -40,7 +40,7 @@ from common.host_spill import safe_delete
 from common.units import RYD_TO_EV
 
 from . import band_tail_fields as btf, band_tail_moments as btm
-from .band_tail_crystal import TRIAL_WINDOW_EV, everywhere, here
+from .band_tail_crystal import TRIAL_WINDOW_EV, here
 
 #: Real-space ``table_eval (2, 5, 16, n_r)`` byte ceiling above which ``_closure_part`` streams
 #: sharded ``table_eval_G`` via ``blocks.values_from_g`` in ``<= 8``-channel chunks (0 monolith).
@@ -92,57 +92,11 @@ def symmetrized(x, energy, irr_idx) -> np.ndarray:
 
 
 def _finish_and_fold_pull(acc, crystal, mesh_xy):
-    """Reduce per-rank pull accumulators and fold the constant-field correction.
-
-    Dispatches cleanly between:
-    * Arch P-G :class:`btf.PulledG`: runs 100% rank-local G-space
-      :func:`btf.finish_and_fold_pull_g_program` (0 3D FFTs on ``table``!), returning sharded
-      ``(table_eval_G, kernel_own_sharded)``.
-    * Legacy :class:`btf.Pulled`: runs fused :func:`btf.finish_and_fold_pull_program` (or fallback).
-    """
-    from common.collectives import device_put_process_local_cached
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    has_atoms = crystal.atoms is not None
-    if isinstance(acc, btf.PulledG):
-        return btf.finish_and_fold_pull_g_program(mesh_xy, acc.g_grid, has_atoms)(
-            acc, crystal.atoms, crystal.long_waves)
-    ham = crystal.hamiltonian
-    fused = getattr(btf, "finish_and_fold_pull_program", None)
-    if fused is not None:
-        rep = NamedSharding(mesh_xy, P())
-        g_cart_rep = everywhere(ham.g_cart, mesh_xy)
-        atoms_rep = (
-            None if not has_atoms else jax.tree.map(
-                lambda a: (
-                    a if (isinstance(a, jax.Array)
-                          and getattr(getattr(a, "sharding", None), "mesh", None) == mesh_xy
-                          and getattr(getattr(a, "sharding", None), "spec", None) == P())
-                    else everywhere(a, mesh_xy)
-                ),
-                crystal.atoms,
-            )
-        )
-        lw_rep = device_put_process_local_cached(np.float64(crystal.long_waves), rep)
-        try:
-            return fused(mesh_xy, crystal.grid, has_atoms)(acc, atoms_rep, g_cart_rep, lw_rep)
-        finally:
-            if len(mesh_xy.local_devices) > 1:
-                if g_cart_rep is not ham.g_cart:
-                    safe_delete(g_cart_rep)
-                if atoms_rep is not None:
-                    for orig, placed in zip(
-                        jax.tree.leaves(crystal.atoms), jax.tree.leaves(atoms_rep)
-                    ):
-                        if placed is not orig:
-                            safe_delete(placed)
-    atoms = None if not has_atoms else btf.Atoms(*map(here, crystal.atoms))
-    table, constant, kernel = jax.tree.map(here, btf.finish_pull_program(mesh_xy)(acc))
-    table, kernel = btf.fold_constant(
-        table, constant, kernel, atoms, ham.g_cart,
-        grid=crystal.grid, long_waves=crystal.long_waves,
-    )
-    safe_delete(constant)
-    return table, kernel
+    """Reduce Arch P-G :class:`btf.PulledG` accumulators and fold the constant-field correction."""
+    if not isinstance(acc, btf.PulledG):
+        raise TypeError(f"Expected Arch P-G PulledG accumulator, got {type(acc).__name__}")
+    return btf.finish_and_fold_pull_g_program(mesh_xy, acc.g_grid, crystal.atoms is not None)(
+        acc, crystal.atoms, crystal.long_waves)
 
 
 @lru_cache(maxsize=4)
@@ -171,14 +125,8 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
     crystal = tail.crystal
     blocks, ham = crystal.blocks, crystal.hamiltonian
     k_star = getattr(crystal, "k_star", None)
-    is_g_pull = isinstance(acc, btf.PulledG)
-    g_grid = getattr(crystal, "g_grid", None) if is_g_pull else None
-    g_tables = getattr(crystal, "g_tables", None) if is_g_pull else None
-    if is_g_pull:
-        if g_grid is None:
-            g_grid = acc.g_grid
-        if g_tables is None:
-            g_tables = acc.g_tables
+    g_grid = getattr(crystal, "g_grid", None) or acc.g_grid
+    g_tables = getattr(crystal, "g_tables", None) or acc.g_tables
     n_ext = int(tail.n_external)
     val_params = inspect.signature(blocks.values).parameters
     val_kw = {"n_bands": n_ext} if "n_bands" in val_params else {}
@@ -188,30 +136,18 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
     kernel = None
     try:
         try:
-            if is_g_pull:
-                n_r = int(np.prod(crystal.grid))
-                need_sym = bool(k_star is not None and k_star.needs_spatial_sym)
-                table_bytes = 2 * btm.N_LEFT * btm.N_ORB * 8 * n_r
-                if not need_sym and table_bytes > int(_TABLE_RBOX_STREAM_BYTES) and hasattr(blocks, "values_from_g"):
-                    x = blocks.values_from_g(
-                        table_rep, g_grid, g_tables, ham, n_bands=n_ext, ch_chunk=8)
-                else:
-                    table_r_rep = btf.expand_table_g_to_rbox_program(mesh_xy, g_grid)(table_rep, g_tables)
-                    safe_delete(table_rep)
-                    table_rep = table_r_rep
-                    table_raw = here(table_rep)
-                    if need_sym:
-                        from symmetry_maps import symmetrize_band_tail_pull
-                        table_eval = symmetrize_band_tail_pull(table_raw, k_star.sym, crystal.grid)
-                        if table_eval is not table_raw:
-                            safe_delete(table_rep)
-                            table_rep = None
-                    else:
-                        table_eval = table_raw
-                    x = blocks.values(table_eval, ham, **val_kw)
+            n_r = int(np.prod(crystal.grid))
+            need_sym = bool(k_star is not None and k_star.needs_spatial_sym)
+            table_bytes = 2 * btm.N_LEFT * btm.N_ORB * 8 * n_r
+            if not need_sym and table_bytes > int(_TABLE_RBOX_STREAM_BYTES) and hasattr(blocks, "values_from_g"):
+                x = blocks.values_from_g(
+                    table_rep, g_grid, g_tables, ham, n_bands=n_ext, ch_chunk=8)
             else:
+                table_r_rep = btf.expand_table_g_to_rbox_program(mesh_xy, g_grid)(table_rep, g_tables)
+                safe_delete(table_rep)
+                table_rep = table_r_rep
                 table_raw = here(table_rep)
-                if k_star is not None and k_star.needs_spatial_sym:
+                if need_sym:
                     from symmetry_maps import symmetrize_band_tail_pull
                     table_eval = symmetrize_band_tail_pull(table_raw, k_star.sym, crystal.grid)
                     if table_eval is not table_raw:
@@ -230,53 +166,37 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
         x = x[..., :n_ext]
         if crystal.atoms is not None and kernel_rep is not None:
             states_use = crystal.atom_states
-            if is_g_pull and isinstance(crystal.atoms, btf.ShardedAtoms):
-                n_at = int(crystal.atoms.n_atoms)
-                if (k_star is not None and k_star.needs_spatial_sym
-                        and k_star.orbits is not None and k_star.sym_spheres is not None):
-                    ker_all = _gather_sharded_axis0_program(mesh_xy, 5)(kernel_rep)
-                    bas_all = _gather_sharded_axis0_program(mesh_xy, 3)(crystal.atoms.basis)
-                    try:
-                        ker_full = jnp.transpose(here(ker_all)[:n_at], (1, 2, 0, 3, 4))
-                        bas_full = here(bas_all)[:n_at]
-                        kernel = _symmetrize_atom_pull_program()(
-                            jnp.asarray(ker_full, dtype=jnp.float64),
-                            jnp.asarray(bas_full, dtype=jnp.float64),
-                            jnp.asarray(k_star.orbits.atom_map, dtype=jnp.int32),
-                            jnp.asarray(k_star.sym_spheres.forward_perm, dtype=jnp.int32),
-                        )
-                    finally:
-                        safe_delete(ker_all, bas_all)
-                elif len(mesh_xy.local_devices) == 1:
-                    # Rank-local own atoms only: ZERO all_gather of kernel!
-                    ker_own = kernel_rep.addressable_data(0)
-                    kernel = jnp.transpose(ker_own, (1, 2, 0, 3, 4))
-                    local_own = tuple(
-                        i if a is not None else None for i, a in enumerate(states_use.own)
-                    )
-                    states_use = btm.AtomStates(
-                        local_own, states_use.g, states_use.fold, states_use.c,
-                        states_use.shift, states_use.n_r,
-                    )
-                else:
-                    # Single-process multi-device (cpu_mesh_2x2): gather local device shards to (2, 3, n_at, r, r).
-                    ker_np = np.asarray(kernel_rep)[:n_at]
-                    kernel = jnp.asarray(np.transpose(ker_np, (1, 2, 0, 3, 4)), dtype=jnp.float64)
-            else:
-                kernel_raw = here(kernel_rep)
-                if (k_star is not None and k_star.needs_spatial_sym
-                        and k_star.orbits is not None and k_star.sym_spheres is not None):
+            n_at = int(crystal.atoms.n_atoms)
+            if (k_star is not None and k_star.needs_spatial_sym
+                    and k_star.orbits is not None and k_star.sym_spheres is not None):
+                ker_all = _gather_sharded_axis0_program(mesh_xy, 5)(kernel_rep)
+                bas_all = _gather_sharded_axis0_program(mesh_xy, 3)(crystal.atoms.basis)
+                try:
+                    ker_full = jnp.transpose(here(ker_all)[:n_at], (1, 2, 0, 3, 4))
+                    bas_full = here(bas_all)[:n_at]
                     kernel = _symmetrize_atom_pull_program()(
-                        jnp.asarray(kernel_raw, dtype=jnp.float64),
-                        jnp.asarray(here(crystal.atoms.basis), dtype=jnp.float64),
+                        jnp.asarray(ker_full, dtype=jnp.float64),
+                        jnp.asarray(bas_full, dtype=jnp.float64),
                         jnp.asarray(k_star.orbits.atom_map, dtype=jnp.int32),
                         jnp.asarray(k_star.sym_spheres.forward_perm, dtype=jnp.int32),
                     )
-                    if kernel is not kernel_raw:
-                        safe_delete(kernel_rep)
-                        kernel_rep = None
-                else:
-                    kernel = kernel_raw
+                finally:
+                    safe_delete(ker_all, bas_all)
+            elif len(mesh_xy.local_devices) == 1:
+                # Rank-local own atoms only: ZERO all_gather of kernel!
+                ker_own = kernel_rep.addressable_data(0)
+                kernel = jnp.transpose(ker_own, (1, 2, 0, 3, 4))
+                local_own = tuple(
+                    i if a is not None else None for i, a in enumerate(states_use.own)
+                )
+                states_use = btm.AtomStates(
+                    local_own, states_use.g, states_use.fold, states_use.c,
+                    states_use.shift, states_use.n_r,
+                )
+            else:
+                # Single-process multi-device (cpu_mesh_2x2): gather local device shards to (2, 3, n_at, r, r).
+                ker_np = np.asarray(kernel_rep)[:n_at]
+                kernel = jnp.asarray(np.transpose(ker_np, (1, 2, 0, 3, 4)), dtype=jnp.float64)
             atom_params = inspect.signature(btm.atom_state_values).parameters
             if "mesh_xy" in atom_params:
                 part = btm.atom_state_values(kernel, states_use, mesh_xy=mesh_xy)

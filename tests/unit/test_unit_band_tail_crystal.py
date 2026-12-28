@@ -87,6 +87,25 @@ class _Wfn:
         return self.c[np.asarray(k), slice(*bands)]
 
 
+class _FixedWfn:
+    """Deterministic WFN stub for explicit ``(k_vecs, cells, coeff)`` arrays."""
+
+    def __init__(self, k_vecs, cells, coeff):
+        self.k = np.asarray(k_vecs, dtype=np.float64)
+        self.cells = np.asarray(cells, dtype=np.int32)
+        self.c = np.asarray(coeff, dtype=np.complex128)
+        self.nspinor = int(self.c.shape[2])
+
+    def kvecs(self, k):
+        return self.k
+
+    def box_index(self, k):
+        return self.cells
+
+    def load_process_local(self, *, bands, k, as_numpy):
+        return self.c[np.asarray(k), slice(*bands)]
+
+
 @pytest.mark.parametrize("width", [2, 3, 7])
 def test_orbital_blocks_add_up(cpu_mesh_1x1, width):
     """Density via qsgw_density.rho_from_wfns, tables, values on atoms and single states, whatever width."""
@@ -99,7 +118,7 @@ def test_orbital_blocks_add_up(cpu_mesh_1x1, width):
     blocks = load_orbital_blocks(wfn, energy, mesh=cpu_mesh_1x1, grid=wfn.grid,
                                  per_orbital_bytes=TILE_BYTES / width)
     assert blocks.width == width
-    assert blocks.own == [] and not hasattr(blocks, "density")
+    assert not hasattr(blocks, "own") and not hasattr(blocks, "density")
     np.testing.assert_array_equal(blocks.from_slots(blocks.per_slot(energy)), energy)
     cart = 2 * np.pi / 5.0 * np.eye(3)
     n_at, n_s, n_beta = 2, 9, 3
@@ -418,11 +437,10 @@ def test_qe_xc_extensions_enters_rank0_read_payload_unconditionally(monkeypatch,
 
 
 def test_orbital_blocks_and_share_on_2x2_mesh_and_crystal_spill(cpu_mesh_1x1, cpu_mesh_2x2):
-    """P0-9, P0-10 & P1-5: 2x2 mesh parity, donated _sum_program, and Crystal spill/restore/release."""
+    """P0-9, P0-10 & P1-5: 2x2 mesh parity and Arch P-G Crystal spill/restore/release."""
     from jax.sharding import NamedSharding, PartitionSpec as P
     from gw.band_tail_crystal import Crystal, Levels, everywhere
-    from gw.band_tail_fields import Atoms, OrbitalSet
-    from gw.band_tail_orbitals import _global, _sum_program, _to_atom_owners
+    from gw.band_tail_fields import S2ZetaGrid, build_orbital_sets_g, build_sharded_atoms
 
     wfn, rng = _Wfn(), np.random.default_rng(19)
     n_r, volume = 8**3, 130.0
@@ -475,38 +493,34 @@ def test_orbital_blocks_and_share_on_2x2_mesh_and_crystal_spill(cpu_mesh_1x1, cp
     pull = jnp.asarray(rng.standard_normal((2, btm.N_LEFT, btm.N_ORB, n_r)))
     np.testing.assert_allclose(b2.values(pull, ham), b1.values(pull, ham), rtol=1e-12)
 
-    # Direct 4-device collective parity for _sum_program (with buffer donation) and _to_atom_owners.
-    local_parts = jnp.asarray(rng.standard_normal((4, 5, 3)))
-    sharded = _global(local_parts, 0, cpu_mesh_2x2)
-    summed = _sum_program(cpu_mesh_2x2)(sharded)
-    assert sharded.is_deleted()
-    np.testing.assert_allclose(np.asarray(summed)[0], np.asarray(local_parts).sum(axis=0), atol=1e-12)
-
-    vals_4 = jnp.asarray(rng.standard_normal((8, 2, 12, 2, 5)) + 1j * rng.standard_normal((8, 2, 12, 2, 5)))
-    got_a2a = np.asarray(_to_atom_owners(cpu_mesh_2x2)(_global(vals_4, 2, cpu_mesh_2x2)))
-    np.testing.assert_allclose(got_a2a, np.asarray(vals_4), atol=1e-13)
-
-    # Crystal.to_host / to_device / release lifecycle + host byte accounting.
-    atoms = Atoms(*(everywhere(x, cpu_mesh_2x2) for x in (
-        index, rng.uniform(size=(n_at, n_s, 3)), rng.standard_normal((n_at, n_s, 4)),
-        btm.cover_table(index, [n_s, n_s], n_r))))
+    # Arch P-G Crystal.to_host / to_device / release lifecycle + host byte accounting.
+    atoms = build_sharded_atoms(
+        index, rng.standard_normal((n_at, n_s, 4)), np.full(n_at, n_s, dtype=np.int32),
+        cpu_mesh_2x2, grid=wfn.grid, n_atoms=n_at, axis=0, n_blk=1,
+    )
     atom_states = btm.AtomStates(
         (0, 1), [np.zeros((2, 4, 2, 3), np.complex128)], [np.zeros((3, 3, 4))],
         [np.zeros((3, 2, 2, 3, 3), np.complex128)], np.zeros(4), n_r)
     levels = Levels(energy, energy, occupation, occupation, None, 1.0, 2.0, 7, 7, 2.0)
-    oset = OrbitalSet(everywhere(t1[0], cpu_mesh_2x2), everywhere(np.zeros((3, n_r)), cpu_mesh_2x2),
-                      None)
-    crys = Crystal(wfn.grid, levels, b2, ham, atoms, [oset], atom_states, 2.0)
+    g_grid = S2ZetaGrid.from_cutoff(wfn.grid, cart, 4.0, int(cpu_mesh_2x2.size), long_waves=2.0)
+    g_tables = g_grid.device_tables(cpu_mesh_2x2)
+    osets = build_orbital_sets_g(
+        everywhere(t1[:1], cpu_mesh_2x2), None, None, g_grid, g_tables,
+        mesh=cpu_mesh_2x2, long_waves=2.0, alias_free=False, theta_is_g=False, kernels_sharded=False,
+    )
+    crys = Crystal(wfn.grid, levels, b2, ham, atoms, osets, atom_states, 2.0,
+                   g_grid=g_grid, g_tables=g_tables)
     expected_extra = (
-        sum(c.nbytes for _, c in b2.own) + atom_states.shift.nbytes
+        atom_states.shift.nbytes
         + sum(a.nbytes for a in (*atom_states.g, *atom_states.fold, *atom_states.c)))
     parked = crys.to_host()
-    assert crys.sets == [] and parked > expected_extra
+    assert crys.sets == [] and crys.g_tables is None and parked > expected_extra
     crys.to_device(cpu_mesh_2x2)
-    assert crys.atoms.basis.sharding == NamedSharding(cpu_mesh_2x2, P())
+    assert crys.atoms.basis.sharding == NamedSharding(cpu_mesh_2x2, P(("x", "y"), None, None))
+    assert crys.g_tables is not None
     np.testing.assert_allclose(np.asarray(crys.hamiltonian.v_loc), np.asarray(ham.v_loc))
     crys.release()
-    assert crys.hamiltonian is None and crys.atoms is None and crys.blocks.own == []
+    assert crys.hamiltonian is None and crys.atoms is None
 
     # Gamma-only width scaling: 1 k-point with 16 bands on 4 process-ranks uses width=4 (all 4 busy).
     wfn_g = _Wfn(n_k=1, n_b=16, ns=1, n=8, seed=2)
@@ -567,12 +581,10 @@ def test_crystal_to_host_and_to_device_deduplicate_aliased_arrays(monkeypatch, c
 
 def test_gamma_real_pairing_device_u_host_cache_and_gather_device(monkeypatch, cpu_mesh_1x1, cpu_mesh_2x2):
     """Verify Gamma real-orbital 2-for-1 pairing, u_on_device, on_device density,
-    _Share.gather_device (including chunked), and Crystal._host_cache zero-D2H spill."""
-    import common.collectives as collectives
+    and _Share.gather_device."""
     from common.collectives import _all_gather_leading_program, all_gather_leading_device
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from gw.band_tail_crystal import Crystal, Levels, _Share
-    from gw.band_tail_orbitals import OrbitalBlocks
+    from gw.band_tail_crystal import _Share
 
     rng = np.random.default_rng(303)
     grid = (8, 8, 8)
@@ -604,26 +616,25 @@ def test_gamma_real_pairing_device_u_host_cache_and_gather_device(monkeypatch, c
     ham = btm.Hamiltonian(btm.box_momenta_device(grid, cart), jnp.asarray(cart),
                           jnp.asarray(rng.standard_normal(grid)), proj)
 
+    wfn_g = _FixedWfn(np.zeros((1, 3)), flat_idx[None], coeff_all[None])
+
     def _make_blocks():
-        b = OrbitalBlocks(
-            cpu_mesh_1x1, grid, np.zeros((1, 3)), energy, flat_idx[None],
-            width, 2, np.zeros(n_b, dtype=int), np.arange(n_b, dtype=int))
-        b.own = [(0, coeff_all[:width]), (0, coeff_all[width:])]
-        return b
+        return load_orbital_blocks(
+            wfn_g, energy, mesh=cpu_mesh_1x1, grid=grid, per_orbital_bytes=1.0, cap_bytes=float(width),
+        )
 
     b_real = _make_blocks()
+    assert b_real.width == width
+    from gw.qsgw_density import rho_from_wfns
+    psi_r_dev, _ = b_real.acquire_resident_psi_g(keep_cached=True)
     assert b_real._can_pair_real_gamma(ham) is True
     b_cplx = _make_blocks()
     b_cplx._real_gamma_ok = False  # force complex reference path
 
-    from gw.qsgw_density import rho_from_wfns
-    psi_r_dev, _ = b_real.acquire_resident_psi_g(keep_cached=True)
     rho_got = np.asarray(rho_from_wfns(
         psi_r_dev, occ, np.ones(1), mesh=cpu_mesh_1x1,
         box_index=b_real.index, fft_grid=grid, cell_volume=12.0, spin_degeneracy=2.0,
     ))
-    rho_ref = np.einsum("b,bxyz->xyz", occ[0], psi_r[:, 0] ** 2) * (2.0 / 12.0)
-    # Match band-limited real-space wavefunctions on `inside` G-sphere.
     psi_bl = np.fft.ifftn(c_box, axes=(-3, -2, -1), norm="forward")
     rho_ref = np.einsum("b,bxyz->xyz", occ[0], (np.abs(psi_bl[:, 0]) ** 2)) * (2.0 / 12.0)
     np.testing.assert_allclose(rho_got, rho_ref, rtol=1e-13, atol=1e-13)
@@ -652,37 +663,6 @@ def test_gamma_real_pairing_device_u_host_cache_and_gather_device(monkeypatch, c
     np.testing.assert_allclose(
         np.asarray(all_gather_leading_device(jnp.asarray(x_4), 5, cpu_mesh_2x2)), x_4[:5], atol=1e-15)
 
-    # Crystal._host_cache skips spill_to_host for cached leaves while still deleting device buffers.
-    host_meta = np.arange(16, dtype=np.int32).reshape(8, 2)
-    dev_meta = jnp.asarray(host_meta)
-    dev_dyn = jnp.ones((4,), dtype=jnp.float64)
-    spill_calls = []
-
-    class _Spill:
-        def __init__(self, a):
-            self.arr = np.asarray(a)
-            self.shards = [(0, self.arr)]
-
-    def _rec_spill(a, *, delete=True):
-        spill_calls.append(id(a))
-        return _Spill(a)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(collectives, "spill_to_host", _rec_spill)
-        mp.setattr(collectives, "restore_from_host", lambda h, *, consume=False: jnp.asarray(h.arr))
-        mp.setattr(collectives, "is_host_spill", lambda x: isinstance(x, _Spill))
-        levels = Levels(np.zeros((1, 2)), np.zeros((1, 2)), np.ones((1, 2)), np.ones((1, 2)),
-                        None, 1.0, 2.0, 2, 2, 2.0)
-        crys = Crystal((2, 2, 2), levels, None, [dev_meta, dev_dyn], None, [], None, 1.0,
-                       _host_cache={id(dev_meta): host_meta})
-        crys.to_host()
-        assert dev_meta.is_deleted() and dev_dyn.is_deleted()
-        assert spill_calls == [id(dev_dyn)]  # dev_meta skipped D2H!
-        assert crys.hamiltonian[0] is host_meta
-        crys.to_device(cpu_mesh_1x1)
-        np.testing.assert_array_equal(np.asarray(crys.hamiltonian[0]), host_meta)
-        np.testing.assert_array_equal(np.asarray(crys.hamiltonian[1]), np.ones(4))
-
 
 def test_r2_lane5_orbital_dev_cache_atom_states_spill_and_couplings_is_real(
         monkeypatch, cpu_mesh_1x1, cpu_mesh_2x2):
@@ -691,7 +671,6 @@ def test_r2_lane5_orbital_dev_cache_atom_states_spill_and_couplings_is_real(
     import common.collectives as collectives
     from common.collectives import is_host_spill
     from gw.band_tail_crystal import Crystal, Levels
-    from gw.band_tail_orbitals import OrbitalBlocks
 
     rng = np.random.default_rng(505)
     grid = (6, 6, 6)
@@ -734,18 +713,18 @@ def test_r2_lane5_orbital_dev_cache_atom_states_spill_and_couplings_is_real(
     cart = np.eye(3, dtype=np.float64)
     ham = btm.Hamiltonian(btm.box_momenta_device(grid, cart), jnp.asarray(cart),
                           jnp.asarray(rng.standard_normal(grid)), proj_cached)
-    blocks = OrbitalBlocks(
-        cpu_mesh_1x1, grid, np.zeros((1, 3)), energy, flat_idx[None],
-        width, 2, np.zeros(n_b, dtype=int), np.arange(n_b, dtype=int))
-    blocks.own = [(0, coeff_all[:width]), (0, coeff_all[width:])]
+    wfn_g = _FixedWfn(np.zeros((1, 3)), flat_idx[None], coeff_all[None])
+    blocks = load_orbital_blocks(
+        wfn_g, energy, mesh=cpu_mesh_1x1, grid=grid, per_orbital_bytes=1.0, cap_bytes=float(width),
+    )
+    # Acquiring resident psi_G populates device cache once; tables reuses it; to_host frees it & drops g_cart!
+    from gw.qsgw_density import rho_from_wfns
+    psi_ref, _ = blocks.acquire_resident_psi_g(keep_cached=True)
     assert blocks._can_pair_real_gamma(ham) is True
     assert ham.v_scf is ham.v_loc
     assert blocks._can_pair_real_gamma(btm.Hamiltonian(ham.g_cart, ham.cart, ham.v_scf, proj_cached_false)) is False
     assert blocks._can_pair_real_gamma(btm.Hamiltonian(ham.g_cart, ham.cart, ham.v_scf, proj_uncached_cplx)) is False
 
-    # Acquiring resident psi_G populates device cache once; tables reuses it; to_host frees it & drops g_cart!
-    from gw.qsgw_density import rho_from_wfns
-    psi_ref, _ = blocks.acquire_resident_psi_g(keep_cached=True)
     rho = np.asarray(rho_from_wfns(
         psi_ref, occ, np.ones(1), mesh=cpu_mesh_1x1,
         box_index=blocks.index, fft_grid=grid, cell_volume=10.0, spin_degeneracy=2.0,
@@ -805,7 +784,7 @@ def test_r3_lane3_table_single_compile_crystal_shared_buf_and_fused_scf(
     from jax.sharding import NamedSharding, PartitionSpec as P
     from gw import band_tail_orbitals as bto
     from gw.band_tail_crystal import Crystal, Levels, everywhere
-    from gw.band_tail_fields import Atoms, OrbitalSet
+    from gw.band_tail_fields import S2ZetaGrid, build_orbital_sets_g, build_sharded_atoms
     from psp import dft_operators as dft_ops, ionic_gspace as ig, scf_potential as scf_pot
     from psp.pseudos import load_pseudopotentials
     from psp.species import extract_species
@@ -840,14 +819,11 @@ def test_r3_lane3_table_single_compile_crystal_shared_buf_and_fused_scf(
     )
     cart = np.eye(3, dtype=np.float64)
     ham = btm.Hamiltonian(btm.box_momenta_device(grid, cart), jnp.asarray(cart), v_loc_comm, proj)
-    blocks = bto.OrbitalBlocks(
-        cpu_mesh_1x1, grid, np.zeros((1, 3)), energy, flat_idx[None],
-        width, steps, np.zeros(n_b, dtype=int), np.arange(n_b, dtype=int),
+    coeff_c = rng.standard_normal((1, n_b, 1, 32)) + 1j * rng.standard_normal((1, n_b, 1, 32))
+    blocks = load_orbital_blocks(
+        _FixedWfn(np.zeros((1, 3)), flat_idx[None], coeff_c), energy,
+        mesh=cpu_mesh_1x1, grid=grid, per_orbital_bytes=1.0, cap_bytes=float(width),
     )
-    blocks.own = [
-        (0, rng.standard_normal((width, 1, 32)) + 1j * rng.standard_normal((width, 1, 32)))
-        for _ in range(steps)
-    ]
     for pair_real in (False, True):
         blocks._real_gamma_ok = pair_real
         bto._tables_chunk_scan_program.cache_clear()
@@ -855,31 +831,34 @@ def test_r3_lane3_table_single_compile_crystal_shared_buf_and_fused_scf(
         jax.block_until_ready(th)
         assert bto._tables_chunk_scan_program.cache_info().currsize == 1
 
-    # 2. Crystal 1-local-device shared-buffer to_host -> to_device -> to_host -> release.
+    # 2. Arch P-G Crystal to_host -> to_device -> to_host -> release round-trip.
     idx_h = p_idx.copy()
     pos_h = np.zeros((n_at, n_s, 3), dtype=np.float64)
-    cov_h = np.asarray(cov)
-    idx_d, pos_d, cov_d = jnp.asarray(idx_h), jnp.asarray(pos_h), jnp.asarray(cov_h)
-    proj_c = btm.Projectors(idx_d, pos_d, jnp.asarray(rng.standard_normal((n_at, n_beta, n_s))),
-                            jnp.asarray(coup), cov_d, couplings_is_real=True)
+    cnt_h = np.full(n_at, n_s, dtype=np.int32)
+    proj_c = bto.sharded_projectors_from_host(
+        idx_h, pos_h, rng.standard_normal((n_at, n_beta, n_s)), coup, cnt_h,
+        mesh=cpu_mesh_1x1, couplings_is_real=True,
+    )
     ham_c = btm.Hamiltonian(btm.box_momenta_device(grid, cart), jnp.asarray(cart),
                             jnp.asarray(rng.standard_normal(grid)), proj_c)
-    atoms_dev = Atoms(idx_d, pos_d, jnp.asarray(rng.standard_normal((n_at, n_s, 4))), cov_d)
-    atoms_rep = jax.tree.map(lambda x: everywhere(x, cpu_mesh_1x1), atoms_dev)
-    host_cache = {id(idx_d): idx_h, id(pos_d): pos_h, id(cov_d): cov_h}
-    for dl, rl in zip(jax.tree.leaves(atoms_dev), jax.tree.leaves(atoms_rep)):
-        if id(dl) in host_cache:
-            host_cache[id(rl)] = host_cache[id(dl)]
-    oset = OrbitalSet(everywhere(th[0], cpu_mesh_1x1), everywhere(np.zeros((3, n_r)), cpu_mesh_1x1), None)
+    atoms_sh = build_sharded_atoms(
+        idx_h, rng.standard_normal((n_at, n_s, 4)), cnt_h,
+        cpu_mesh_1x1, grid=grid, n_atoms=n_at, axis=0, n_blk=1,
+    )
+    g_grid_c = S2ZetaGrid.from_cutoff(grid, cart, 4.0, 1, long_waves=1.5)
+    g_tab_c = g_grid_c.device_tables(cpu_mesh_1x1)
+    osets_c = build_orbital_sets_g(
+        everywhere(th[:1], cpu_mesh_1x1), None, None, g_grid_c, g_tab_c,
+        mesh=cpu_mesh_1x1, long_waves=1.5, alias_free=False, theta_is_g=False, kernels_sharded=False,
+    )
     levels = Levels(energy, energy, occ, occ, None, 0.5, 2.0, n_b, n_b, 2.0)
-    crys = Crystal(grid, levels, None, ham_c, atoms_rep, [oset], None, 1.5, _host_cache=host_cache)
+    crys = Crystal(grid, levels, None, ham_c, atoms_sh, osets_c, None, 1.5,
+                   g_grid=g_grid_c, g_tables=g_tab_c, _atom_positions_host=pos_h)
     crys.to_host()
-    assert idx_d.is_deleted() and atoms_rep.index.is_deleted()
+    assert crys.sets == [] and crys.g_tables is None and crys.hamiltonian.g_cart is None
     crys.to_device(cpu_mesh_1x1)
-    # On 1-local-device mesh, atoms.index wraps ham.projectors.index zero-copy (same buffer ptr).
-    assert (crys.atoms.index.unsafe_buffer_pointer()
-            == crys.hamiltonian.projectors.index.unsafe_buffer_pointer())
-    np.testing.assert_array_equal(np.asarray(crys.atoms.index), idx_h)
+    assert crys.g_tables is not None and crys.hamiltonian.g_cart is not None
+    np.testing.assert_array_equal(np.asarray(crys.atoms.index)[:n_at], idx_h)
     crys.to_host()
     crys.to_device(cpu_mesh_1x1)
     crys.release()
@@ -1020,7 +999,7 @@ def test_load_orbital_blocks_reuses_retained_psi_g_nondestructively(
                 wfn, energy_full[:nk_star, :6], mesh=cpu_mesh_1x1, grid=tuple(int(n) for n in wfn.fft_grid),
                 per_orbital_bytes=1.0, k_spec=k_spec,
             )
-            assert blocks.own == []
+            assert not hasattr(blocks, "own")
             psi_acq, owns = blocks.acquire_resident_psi_g(6, keep_cached=False)
         # Verify acquired band-sharded coefficients match retained psi_G bit-for-bit (0 disk reads!).
         rows = (np.arange(wfn.nkpts) if k_spec == "ibz" else np.asarray(k_spec.rows))
@@ -1082,7 +1061,7 @@ def test_build_crystal_ibz_k_star_vs_full_bz_parity_on_sodium(sodium, cpu_mesh_1
         assert isinstance(c_full.sets[0], btf.OrbitalSetG) and isinstance(c_ibz.sets[0], btf.OrbitalSetG)
         assert isinstance(c_full.atoms, btf.ShardedAtoms) and isinstance(c_ibz.atoms, btf.ShardedAtoms)
         assert isinstance(c_full.hamiltonian.projectors, ShardedProjectors)
-        assert c_full.blocks.own == [] and c_ibz.blocks.own == []
+        assert not hasattr(c_full.blocks, "own") and not hasattr(c_ibz.blocks, "own")
         assert c_full.atom_positions_for_waves() is not None
         assert c_ibz.atom_positions_for_waves() is not None
         # V_scf parity against symmetrized full-BZ V_scf.
@@ -1237,7 +1216,7 @@ def test_arch_pg_sharded_projectors_k_streaming_and_slim_crystal_lifecycle(
     try:
         assert r4["hamiltonian_residual_ry"] == pytest.approx(r1["hamiltonian_residual_ry"], abs=1e-11)
         assert r4["nonlocal_energy_ry"] == pytest.approx(r1["nonlocal_energy_ry"], abs=1e-11)
-        assert c4.blocks.own == []
+        assert not hasattr(c4.blocks, "own")
         # Verify k_chunk=1 streaming density matches resident density < 1e-13!
         scf_w = levels.scf_occupation[c4.k_star.rep_full_k]
         kw_w = c4.k_star.star_counts / float(c4.k_star.nk_full)
@@ -1261,7 +1240,7 @@ def test_arch_pg_sharded_projectors_k_streaming_and_slim_crystal_lifecycle(
         assert c4.hamiltonian.g_cart is None
         assert c4.g_tables is None
         assert c4.atoms.basis is None and c4._wyckoff_basis_reps is not None
-        assert c4.blocks.own == []
+        assert not hasattr(c4.blocks, "own")
         assert est_bytes > 0.0 and parked > 0
 
         c4.to_device(cpu_mesh_2x2)

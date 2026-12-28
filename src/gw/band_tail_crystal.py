@@ -22,12 +22,12 @@ from common.units import RYD_TO_EV
 
 from . import band_tail_fields as btf, band_tail_moments as btm
 from .band_tail_fields import (
-    Atoms, S2ZetaDeviceTables, S2ZetaGrid, ShardedAtoms,
+    S2ZetaDeviceTables, S2ZetaGrid, ShardedAtoms,
     build_orbital_sets_g, build_sharded_atoms, choose_plane_blocks,
     is_alias_free_wfn_grid,
 )
 from .band_tail_orbitals import (
-    OrbitalBlocks, ShardedProjectors, load_orbital_blocks, process_world,
+    OrbitalBlocks, ShardedProjectors, _pad_leading_np, load_orbital_blocks, process_world,
     sharded_projectors_from_own,
 )
 
@@ -235,36 +235,24 @@ def _expand_wyckoff_basis_program(mesh):
 
 
 def _reconstruct_wyckoff_basis_sharded(
-    basis_reps_host: np.ndarray,
-    orbits,
-    sym_spheres,
-    *,
-    n_atoms: int,
-    mesh,
+    basis_reps_host: np.ndarray, orbits, sym_spheres, *, n_atoms: int, mesh,
 ) -> jax.Array:
     """Rebuild ``O(N_at/P)`` sharded ``atoms.basis`` directly on device from ``basis_reps_host``."""
     from common.collectives import device_put_process_local
 
-    p_sz = int(mesh.size)
-    n_at = int(n_atoms)
-    n_at_pad = max(p_sz, -(-n_at // p_sz) * p_sz)
-    n_s = int(basis_reps_host.shape[1])
+    p_sz, n_at = int(mesh.size), int(n_atoms)
     rep_map = {int(a0): ri for ri, a0 in enumerate(orbits.reps)}
-    rep_idx_np = np.zeros(n_at_pad, dtype=np.int32)
-    perm_np = np.zeros((n_at_pad, n_s), dtype=np.int32)
-    live_np = np.zeros(n_at_pad, dtype=bool)
-    for a in range(n_at):
-        a0 = int(orbits.rep_of_atom[a])
-        t_op = int(orbits.op_from_rep[a])
-        rep_idx_np[a] = rep_map[a0]
-        perm_np[a] = sym_spheres.perm[t_op, a, :]
-        live_np[a] = True
-    b_reps_dev = device_put_process_local(
-        np.ascontiguousarray(basis_reps_host, dtype=np.float64), NamedSharding(mesh, P()))
-    ri_dev = device_put_process_local(rep_idx_np, NamedSharding(mesh, P(("x", "y"),)))
-    pm_dev = device_put_process_local(perm_np, NamedSharding(mesh, P(("x", "y"), None)))
-    lv_dev = device_put_process_local(live_np, NamedSharding(mesh, P(("x", "y"),)))
-    return _expand_wyckoff_basis_program(mesh)(b_reps_dev, ri_dev, pm_dev, lv_dev)
+    rep_idx_live = np.array([rep_map[int(orbits.rep_of_atom[a])] for a in range(n_at)], dtype=np.int32)
+    op_arr = np.asarray(orbits.op_from_rep[:n_at], dtype=np.int32)
+    perm_live = np.asarray(sym_spheres.perm[op_arr, np.arange(n_at)], dtype=np.int32)
+    live = np.ones(n_at, dtype=bool)
+    sh1, sh2 = NamedSharding(mesh, P(("x", "y"),)), NamedSharding(mesh, P(("x", "y"), None))
+    return _expand_wyckoff_basis_program(mesh)(
+        device_put_process_local(np.ascontiguousarray(basis_reps_host, dtype=np.float64), NamedSharding(mesh, P())),
+        device_put_process_local(_pad_leading_np(rep_idx_live, p_sz, 0), sh1),
+        device_put_process_local(_pad_leading_np(perm_live, p_sz, 0), sh2),
+        device_put_process_local(_pad_leading_np(live, p_sz, False), sh1),
+    )
 
 
 @lru_cache(maxsize=4)
@@ -295,30 +283,23 @@ def _gather_wyckoff_reps_program(mesh):
 class Crystal:
     """What the closure moments need that does not depend on q.
 
-    In Arch P-G, ``sets`` are G-sharded :class:`OrbitalSetG` (``O(N_{2z}/P)``), ``atoms`` are
-    sharded :class:`ShardedAtoms` (``O(N_at/P)``), ``hamiltonian.projectors`` are sharded
-    :class:`ShardedProjectors` (``O(N_at/P)``), and ``blocks`` hold **0 host orbital bytes**.
-    Legacy replicated :class:`Atoms` / :class:`OrbitalSet` / :class:`btm.Projectors` remain
-    supported seamlessly for backward-compatible unit tests.
+    Arch P-G layout: G-sharded :class:`OrbitalSetG` (``O(N_{2z}/P)``), sharded
+    :class:`ShardedAtoms` (``O(N_at/P)``), sharded :class:`ShardedProjectors` (``O(N_at/P)``),
+    and :class:`OrbitalBlocks` holding **0 host orbital bytes**.
     """
 
     grid: tuple
     levels: Levels
     blocks: OrbitalBlocks
     hamiltonian: btm.Hamiltonian | None
-    atoms: Atoms | ShardedAtoms | None
+    atoms: ShardedAtoms | None
     sets: list
     atom_states: btm.AtomStates | None
-    #: Up to this momentum the sum rule for a constant potential is enforced: half the
-    #: cutoff momentum.  Products of an orbital with what lies beyond the cutoff are
-    #: shorter waves than that.
+    #: Up to this momentum the sum rule for a constant potential is enforced: half the cutoff momentum.
     long_waves: float
-    #: Optional read-only host copies of immutable host-originated arrays keyed by id(dev_arr),
-    #: allowing ``to_host()`` to skip redundant D2H copies while preserving two-phase deletion.
-    _host_cache: dict[int, np.ndarray] = field(default_factory=dict, repr=False)
     #: Optional IBZ k-star symmetry metadata when orbitals/tables/spheres were built on the star wedge.
     k_star: BandTailKStar | None = None
-    #: Arch P-G canonical S_{2 zeta} G-space grid and device tables (None for legacy R-space crystals).
+    #: Canonical S_{2 zeta} G-space grid and device tables.
     g_grid: S2ZetaGrid | None = None
     g_tables: S2ZetaDeviceTables | None = None
     #: Host copy of atom sphere positions ``(n_at, n_s, 3)`` for :func:`btf.make_waves`.
@@ -334,18 +315,15 @@ class Crystal:
             return None
         if self._atom_positions_host is not None:
             return None if int(self._atom_positions_host.shape[0]) == 0 else self._atom_positions_host
-        if isinstance(self.atoms, Atoms) and self.atoms.position is not None:
-            pos = np.asarray(here(self.atoms.position), dtype=np.float64)
-            return None if int(pos.shape[0]) == 0 else pos
         if (isinstance(self.hamiltonian, btm.Hamiltonian)
                 and isinstance(self.hamiltonian.projectors, ShardedProjectors)):
             from common.collectives import gather_to_host
             n_at = int(self.hamiltonian.projectors.n_atoms)
             if n_at == 0:
                 return None
-            pos = np.asarray(gather_to_host(self.hamiltonian.projectors.position), dtype=np.float64)[:n_at]
-            self._atom_positions_host = pos
-            return pos
+            self._atom_positions_host = np.asarray(
+                gather_to_host(self.hamiltonian.projectors.position), dtype=np.float64)[:n_at]
+            return self._atom_positions_host
         return None
 
     def park_host_bytes(self, mesh_xy) -> float:
@@ -355,55 +333,40 @@ class Crystal:
 
         n_loc = max(1, len(mesh_xy.local_devices)) if mesh_xy is not None else 1
         p_sz = max(1, int(mesh_xy.size)) if mesh_xy is not None else 1
-
-        def _leaf_bytes(leaf, *, seen: set[int]) -> float:
-            if leaf is None or id(leaf) in seen:
-                return 0.0
-            seen.add(id(leaf))
-            if isinstance(leaf, jax.Array):
-                if leaf.is_deleted():
-                    return 0.0
-                sh = getattr(leaf, "sharding", None)
-                if sh is not None and hasattr(sh, "shard_shape"):
-                    return float(int(np.prod(sh.shard_shape(leaf.shape))) * np.dtype(leaf.dtype).itemsize)
-                return float(leaf.nbytes) / float(p_sz)
-            if is_host_spill(leaf):
-                return float(spill_tree_host_bytes(leaf, is_leaf=is_host_spill)) / float(n_loc)
-            if isinstance(leaf, np.ndarray):
-                return float(leaf.nbytes) / float(n_loc)
-            return 0.0
-
+        ham_tree = (
+            (self.hamiltonian.cart, self.hamiltonian.v_scf, self.hamiltonian.projectors)
+            if isinstance(self.hamiltonian, btm.Hamiltonian) else self.hamiltonian
+        )
+        atoms_tree = (
+            ((self.atoms.index, self.atoms.counts) if self._wyckoff_basis_reps is not None
+             else (self.atoms.index, self.atoms.basis, self.atoms.counts))
+            if isinstance(self.atoms, ShardedAtoms) else None
+        )
+        ast_tree = None if self.atom_states is None else (
+            self.atom_states.g, self.atom_states.fold, self.atom_states.c,
+        )
         seen: set[int] = set()
         total = 0.0
-        if isinstance(self.hamiltonian, btm.Hamiltonian):
-            # g_cart is dropped on to_host() and recomputed on to_device().
-            for leaf in jax.tree.leaves((self.hamiltonian.cart, self.hamiltonian.v_scf, self.hamiltonian.projectors),
-                                        is_leaf=is_host_spill):
-                total += _leaf_bytes(leaf, seen=seen)
-        elif self.hamiltonian is not None:
-            for leaf in jax.tree.leaves(self.hamiltonian, is_leaf=is_host_spill):
-                total += _leaf_bytes(leaf, seen=seen)
-        if isinstance(self.atoms, ShardedAtoms):
-            # slabs and cover_sharded are dropped on to_host(); Wyckoff drops basis in favor of basis_reps.
-            keep_atoms = (
-                (self.atoms.index, self.atoms.counts)
-                if self._wyckoff_basis_reps is not None
-                else (self.atoms.index, self.atoms.basis, self.atoms.counts)
-            )
-            for leaf in jax.tree.leaves(keep_atoms, is_leaf=is_host_spill):
-                total += _leaf_bytes(leaf, seen=seen)
-            if self._wyckoff_basis_reps is not None:
-                total += float(np.asarray(self._wyckoff_basis_reps).nbytes) / float(n_loc)
-        elif self.atoms is not None:
-            for leaf in jax.tree.leaves(self.atoms, is_leaf=is_host_spill):
-                total += _leaf_bytes(leaf, seen=seen)
+        for leaf in jax.tree.leaves((ham_tree, atoms_tree, ast_tree), is_leaf=is_host_spill):
+            if leaf is None or id(leaf) in seen:
+                continue
+            seen.add(id(leaf))
+            if isinstance(leaf, jax.Array):
+                if not leaf.is_deleted():
+                    sh = getattr(leaf, "sharding", None)
+                    total += (
+                        float(int(np.prod(sh.shard_shape(leaf.shape))) * np.dtype(leaf.dtype).itemsize)
+                        if (sh is not None and hasattr(sh, "shard_shape"))
+                        else float(leaf.nbytes) / float(p_sz)
+                    )
+            elif is_host_spill(leaf):
+                total += float(spill_tree_host_bytes(leaf, is_leaf=is_host_spill)) / float(n_loc)
+            elif isinstance(leaf, np.ndarray):
+                total += float(leaf.nbytes) / float(n_loc)
+        if self._wyckoff_basis_reps is not None:
+            total += float(np.asarray(self._wyckoff_basis_reps).nbytes) / float(n_loc)
         if self.atom_states is not None:
-            for leaf in jax.tree.leaves((self.atom_states.g, self.atom_states.fold, self.atom_states.c),
-                                        is_leaf=is_host_spill):
-                total += _leaf_bytes(leaf, seen=seen)
             total += float(np.asarray(self.atom_states.shift).nbytes) / float(n_loc)
-        if self.blocks is not None and self.blocks.own:
-            total += sum(float(np.asarray(c).nbytes) for _, c in self.blocks.own) / float(n_loc)
         return total
 
     def release(self) -> None:
@@ -411,45 +374,24 @@ class Crystal:
         from common.collectives import is_host_spill
         from common.host_spill import release_spill_tree
 
-        release_spill_tree(
-            (self.sets, self.hamiltonian, self.atoms, self.g_tables),
-            is_leaf=is_host_spill,
+        ast_tree = None if self.atom_states is None else (
+            self.atom_states.g, self.atom_states.fold, self.atom_states.c,
         )
-        if self.atom_states is not None:
-            release_spill_tree(
-                (self.atom_states.g, self.atom_states.fold, self.atom_states.c),
-                is_leaf=is_host_spill,
-            )
+        release_spill_tree((self.sets, self.hamiltonian, self.atoms, self.g_tables, ast_tree),
+                           is_leaf=is_host_spill)
         self.sets = []
-        self.hamiltonian = None
-        self.atoms = None
-        self.atom_states = None
-        self.k_star = None
-        self.g_grid = None
-        self.g_tables = None
-        self._atom_positions_host = None
-        self._wyckoff_basis_reps = None
-        self._cart_host = None
-        self._host_cache.clear()
-        if self.blocks is not None:
-            if hasattr(self.blocks, "release_device_cache"):
-                self.blocks.release_device_cache()
-            self.blocks.own = []
+        self.hamiltonian = self.atoms = self.atom_states = self.k_star = None
+        self.g_grid = self.g_tables = self._atom_positions_host = self._wyckoff_basis_reps = self._cart_host = None
+        if self.blocks is not None and hasattr(self.blocks, "release_device_cache"):
+            self.blocks.release_device_cache()
 
     def to_host(self) -> int:
-        """Free the devices for the W model via slim strip-chunked spill; return total host bytes.
-
-        Drops ``sets``, ``g_tables``, ``hamiltonian.g_cart`` (recomputed on ``to_device``),
-        ``atoms.slabs``/``cover_sharded``, and (under Wyckoff) ``atoms.basis`` in favor of tiny
-        ``_wyckoff_basis_reps``.  Parks **0 bytes** for ``blocks`` in production.
-        """
+        """Free the devices for the W model via slim strip-chunked spill; return total host bytes."""
         from common.collectives import is_host_spill
         from common.host_spill import safe_delete, spill_tree_host_bytes, spill_tree_to_host
 
-        sets_to_free = self.sets
-        self.sets = []
-        g_tables_to_free = self.g_tables
-        self.g_tables = None
+        sets_to_free, self.sets = self.sets, []
+        g_tables_to_free, self.g_tables = self.g_tables, None
         if self.blocks is not None and hasattr(self.blocks, "release_device_cache"):
             self.blocks.release_device_cache()
 
@@ -466,79 +408,33 @@ class Crystal:
 
         atoms_for_spill = self.atoms
         if isinstance(self.atoms, ShardedAtoms):
-            if self.atoms.cover_sharded is not None:
-                dropped_devs.extend(jax.tree.leaves(self.atoms.cover_sharded))
-            if self.atoms.slabs is not None:
-                dropped_devs.extend(jax.tree.leaves(self.atoms.slabs))
+            dropped_devs.extend(jax.tree.leaves((self.atoms.cover_sharded, self.atoms.slabs)))
             keep_basis = self.atoms.basis
-            if self._wyckoff_basis_reps is not None and self.atoms.basis is not None:
-                if isinstance(self.atoms.basis, jax.Array):
-                    dropped_devs.append(self.atoms.basis)
+            if self._wyckoff_basis_reps is not None and keep_basis is not None:
+                if isinstance(keep_basis, jax.Array):
+                    dropped_devs.append(keep_basis)
                 keep_basis = None
-            atoms_for_spill = ShardedAtoms(
-                index=self.atoms.index,
-                basis=keep_basis,
-                counts=self.atoms.counts,
-                cover_sharded=None,
-                slabs=None,
-                n_atoms=self.atoms.n_atoms,
-                n_s=self.atoms.n_s,
-                rank=self.atoms.rank,
-                grid=self.atoms.grid,
-                axis=self.atoms.axis,
-                n_r_pad=0,
-                m_cov_full=0,
+            atoms_for_spill = replace(
+                self.atoms, basis=keep_basis, cover_sharded=None, slabs=None, n_r_pad=0, m_cov_full=0,
             )
 
-        # Substitute read-only host-cached leaves BEFORE one two-phase spill_tree_to_host across
-        # (hamiltonian, atoms, atom_states), deferring all deletes (including sets, dropped leaves,
-        # and cached wrappers sharing 1-local-device PJRT buffers) until every uncached leaf has spilled.
-        host_cache = self._host_cache
-        cached_devs: list[jax.Array] = []
-        seen_cached: set[int] = set()
-
-        def _sub_cached(leaf):
-            if isinstance(leaf, jax.Array):
-                cached = host_cache.get(id(leaf))
-                if cached is not None:
-                    if id(leaf) not in seen_cached:
-                        seen_cached.add(id(leaf))
-                        cached_devs.append(leaf)
-                    return cached
-            return leaf
-
-        tree_sub = (jax.tree.map(_sub_cached, (ham_for_spill, atoms_for_spill), is_leaf=is_host_spill)
-                    if host_cache else (ham_for_spill, atoms_for_spill))
-        if self.atom_states is not None:
-            (self.hamiltonian, self.atoms), (g_sp, fold_sp, c_sp) = spill_tree_to_host(
-                (tree_sub, (self.atom_states.g, self.atom_states.fold, self.atom_states.c)),
-                is_leaf=is_host_spill,
-            )
-            self.atom_states = btm.AtomStates(
-                self.atom_states.own, g_sp, fold_sp, c_sp,
-                self.atom_states.shift, self.atom_states.n_r,
-            )
-        else:
-            self.hamiltonian, self.atoms = spill_tree_to_host(tree_sub, is_leaf=is_host_spill)
-        self._host_cache.clear()
-        safe_delete(
-            *jax.tree.leaves(sets_to_free),
-            *jax.tree.leaves(g_tables_to_free),
-            *dropped_devs,
-            *cached_devs,
+        ast_in = None if self.atom_states is None else (
+            self.atom_states.g, self.atom_states.fold, self.atom_states.c,
         )
+        (self.hamiltonian, self.atoms), ast_sp = spill_tree_to_host(
+            ((ham_for_spill, atoms_for_spill), ast_in), is_leaf=is_host_spill,
+        )
+        if self.atom_states is not None:
+            self.atom_states = btm.AtomStates(
+                self.atom_states.own, *ast_sp, self.atom_states.shift, self.atom_states.n_r,
+            )
+        safe_delete(*jax.tree.leaves((sets_to_free, g_tables_to_free)), *dropped_devs)
 
-        parked = spill_tree_host_bytes((self.hamiltonian, self.atoms), is_leaf=is_host_spill)
+        parked = spill_tree_host_bytes((self.hamiltonian, self.atoms, ast_sp), is_leaf=is_host_spill)
         if self._wyckoff_basis_reps is not None:
             parked += int(np.asarray(self._wyckoff_basis_reps).nbytes)
-        if self.blocks is not None and self.blocks.own:
-            parked += sum(int(np.asarray(c).nbytes) for _, c in self.blocks.own)
         if self.atom_states is not None:
             parked += int(np.asarray(self.atom_states.shift).nbytes)
-            parked += spill_tree_host_bytes(
-                (self.atom_states.g, self.atom_states.fold, self.atom_states.c),
-                is_leaf=is_host_spill,
-            )
         return parked
 
     def to_device(self, mesh) -> None:
@@ -546,78 +442,31 @@ class Crystal:
         from common.collectives import is_host_spill
         from common.host_spill import restore_tree_from_host
 
-        ham, atoms = restore_tree_from_host(
-            (self.hamiltonian, self.atoms), consume=True, is_leaf=is_host_spill)
-        new_cache: dict[int, np.ndarray] = {}
-        ham_seen: dict[int, jax.Array] = {}
-        single_local = len(mesh.local_devices) == 1
-
-        def _place_ham(leaf):
-            if isinstance(leaf, np.ndarray):
-                key = id(leaf)
-                if key not in ham_seen:
-                    arr = jnp.asarray(leaf)
-                    ham_seen[key] = arr
-                    new_cache[id(arr)] = leaf
-                return ham_seen[key]
-            return leaf
-
-        atoms_seen: dict[int, jax.Array] = {}
-
-        def _place_atoms(leaf):
-            if isinstance(leaf, np.ndarray):
-                key = id(leaf)
-                if key not in atoms_seen:
-                    # On 1-local-device ranks, wrap ham's device buffer zero-copy instead of duplicating H2D.
-                    src = ham_seen[key] if (single_local and key in ham_seen) else leaf
-                    arr = everywhere(src, mesh)
-                    atoms_seen[key] = arr
-                    new_cache[id(arr)] = leaf
-                return atoms_seen[key]
-            return leaf
-
-        ham_restored = jax.tree.map(_place_ham, ham)
-        if isinstance(ham_restored, btm.Hamiltonian) and ham_restored.g_cart is None:
+        ast_sp = None if self.atom_states is None else (
+            self.atom_states.g, self.atom_states.fold, self.atom_states.c,
+        )
+        (ham, atoms), ast_d = restore_tree_from_host(
+            ((self.hamiltonian, self.atoms), ast_sp), consume=True, is_leaf=is_host_spill,
+        )
+        if isinstance(ham, btm.Hamiltonian) and ham.g_cart is None:
             cart_np = (self._cart_host if self._cart_host is not None
-                       else np.asarray(here(ham_restored.cart), dtype=np.float64))
-            g_cart_new = btm.box_momenta_device(self.grid, cart_np)
-            ham_restored = btm.Hamiltonian(
-                g_cart_new, ham_restored.cart, ham_restored.v_scf, ham_restored.projectors)
-        self.hamiltonian = ham_restored
-
-        if isinstance(atoms, ShardedAtoms):
-            # ShardedAtoms leaves were already restored with their exact P(("x","y"), ...) shardings.
-            if (atoms.basis is None and self._wyckoff_basis_reps is not None
-                    and self.k_star is not None and self.k_star.orbits is not None
-                    and self.k_star.sym_spheres is not None):
-                rebuilt_basis = _reconstruct_wyckoff_basis_sharded(
-                    self._wyckoff_basis_reps, self.k_star.orbits, self.k_star.sym_spheres,
-                    n_atoms=atoms.n_atoms, mesh=mesh,
-                )
-                atoms = ShardedAtoms(
-                    index=atoms.index, basis=rebuilt_basis, counts=atoms.counts,
-                    cover_sharded=atoms.cover_sharded, slabs=atoms.slabs,
-                    n_atoms=atoms.n_atoms, n_s=atoms.n_s, rank=atoms.rank,
-                    grid=atoms.grid, axis=atoms.axis,
-                    n_r_pad=atoms.n_r_pad, m_cov_full=atoms.m_cov_full,
-                )
-            self.atoms = atoms
-        else:
-            self.atoms = jax.tree.map(_place_atoms, atoms)
-
+                       else np.asarray(here(ham.cart), dtype=np.float64))
+            ham = btm.Hamiltonian(btm.box_momenta_device(self.grid, cart_np), ham.cart, ham.v_scf, ham.projectors)
+        if (isinstance(atoms, ShardedAtoms) and atoms.basis is None
+                and self._wyckoff_basis_reps is not None and self.k_star is not None
+                and self.k_star.orbits is not None and self.k_star.sym_spheres is not None):
+            rebuilt_basis = _reconstruct_wyckoff_basis_sharded(
+                self._wyckoff_basis_reps, self.k_star.orbits, self.k_star.sym_spheres,
+                n_atoms=atoms.n_atoms, mesh=mesh,
+            )
+            atoms = replace(atoms, basis=rebuilt_basis)
+        self.hamiltonian, self.atoms = ham, atoms
         if self.g_grid is not None:
             self.g_tables = self.g_grid.device_tables(mesh)
-
         if self.atom_states is not None:
-            g_d, fold_d, c_d = restore_tree_from_host(
-                (self.atom_states.g, self.atom_states.fold, self.atom_states.c),
-                consume=True, is_leaf=is_host_spill,
-            )
             self.atom_states = btm.AtomStates(
-                self.atom_states.own, g_d, fold_d, c_d,
-                self.atom_states.shift, self.atom_states.n_r,
+                self.atom_states.own, *ast_d, self.atom_states.shift, self.atom_states.n_r,
             )
-        self._host_cache = new_cache
 
 
 def here(a):
@@ -924,10 +773,9 @@ def _resolve_band_tail_k_star(
 
 
 def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
-                      g_cart_dev=None, mesh=None, species_list=None,
-                      k_star: BandTailKStar | None = None):
-    """All projectors on their spheres, and this rank's atoms for :func:`btm.sphere_kernels`."""
-    from common.collectives import all_gather_processes, process_rank_world, reduce_scalar_processes
+                      g_cart_dev, mesh, species_list=None, k_star: BandTailKStar | None = None):
+    """Build sharded ``O(N_at/P)`` projectors on spheres and this rank's atoms for ``sphere_kernels``."""
+    from common.collectives import all_gather_processes
     n_r, avec = int(np.prod(grid)), _lattice_bohr_for(wfn, cart)
     tau = np.asarray(setup.atom_tau, dtype=np.float64)
     atom_z = getattr(setup, "atom_z", None)
@@ -935,8 +783,7 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
     rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(wfn.ecutwfc))
     cells = np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid)
 
-    orbits = None
-    sym_spheres = None
+    orbits = sym_spheres = index_host = pos_host = counts_all = None
     if k_star is not None and k_star.needs_spatial_sym:
         if atom_z is None:
             raise ValueError(
@@ -952,18 +799,11 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         index_host = np.ascontiguousarray(sym_spheres.index, dtype=np.int32)
         pos_host = np.ascontiguousarray(sym_spheres.position, dtype=np.float64)
         counts_all = np.asarray(sym_spheres.counts, dtype=int)
-        indices_own_arr = np.stack([
-            index_host[a] if a is not None else np.zeros(n_s, dtype=np.int32)
-            for a in share.own
-        ], axis=0)
-        pos_own_arr = np.stack([
-            pos_host[a] if a is not None else np.zeros((n_s, 3), dtype=np.float64)
-            for a in share.own
-        ], axis=0)
-        counts_own_arr = np.array([
-            int(counts_all[a]) if a is not None else 0
-            for a in share.own
-        ], dtype=np.int32)
+        own_arr = np.array([a if a is not None else -1 for a in share.own], dtype=np.int32)
+        valid, safe = own_arr >= 0, np.maximum(own_arr, 0)
+        indices_own_arr = np.where(valid[:, None], index_host[safe], np.int32(0))
+        pos_own_arr = np.where(valid[:, None, None], pos_host[safe], 0.0)
+        counts_own_arr = np.where(valid, counts_all[safe], 0).astype(np.int32)
     else:
         # Agree any per-atom sphere_points refusal and max sphere size in ONE KV-store collective.
         points, sphere_err = [], None
@@ -971,12 +811,10 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
             try:
                 points.append(btm.sphere_points(tau[a or 0], radii[a or 0], grid, avec))
             except ValueError as exc:
-                if sphere_err is None:
-                    sphere_err = str(exc)
+                sphere_err = sphere_err or str(exc)
                 points.append((np.empty(0, np.int32), np.empty((0, 3), np.float64)))
-        local_max_len = max((len(p[0]) for p in points), default=0)
-        sphere_info = np.asarray(all_gather_processes(
-            np.array([1 if sphere_err is not None else 0, local_max_len], dtype=np.int64)))
+        sphere_info = np.asarray(all_gather_processes(np.array(
+            [1 if sphere_err is not None else 0, max((len(p[0]) for p in points), default=0)], dtype=np.int64)))
         if bool(np.any(sphere_info[:, 0] != 0)):
             raise ValueError(
                 sphere_err or (
@@ -985,70 +823,42 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
                     "why: the nonlocal kernel is built per atom; fix: use a larger cell, or set "
                     "w_band_tail = false."))
         n_s = int(np.max(sphere_info[:, 1]))
-        indices_own, pos_own, counts_own = [], [], []
-        for a, (idx, pos) in zip(share.own, points):
-            pad, count = n_s - len(idx), 0 if a is None else len(idx)
-            indices_own.append(np.pad(idx, (0, pad)))
-            pos_own.append(np.pad(pos, ((0, pad), (0, 0))))
-            counts_own.append(count)
-        indices_own_arr = np.stack(indices_own, axis=0).astype(np.int32, copy=False)
-        pos_own_arr = np.stack(pos_own, axis=0).astype(np.float64, copy=False)
-        counts_own_arr = np.asarray(counts_own, dtype=np.int32)
-        index_host = pos_host = counts_all = None
+        indices_own_arr = np.stack([np.pad(idx, (0, n_s - len(idx))) for idx, _ in points]).astype(np.int32, copy=False)
+        pos_own_arr = np.stack([np.pad(pos, ((0, n_s - len(pos)), (0, 0))) for _, pos in points]).astype(np.float64, copy=False)
+        counts_own_arr = np.array([0 if a is None else len(idx) for a, (idx, _) in zip(share.own, points)], dtype=np.int32)
 
-    if g_cart_dev is None:
-        from vcoul import fft_box_g2
-        t_dev = fft_box_g2(grid, bvec=cart, device=True)
-    else:
-        t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
+    t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
     partner = btm._inversion_partner(cells, grid)
     if partner is not None:
         z_batch, couplings, inv_err_dev = rows.atoms_batch(share.own, partner=partner)
-        if mesh is not None:
-            inv_err = float(btm._process_reduce_device(inv_err_dev, mesh, "max"))
-        else:
-            inv_err = reduce_scalar_processes(float(inv_err_dev), op="max")
+        inv_err = float(btm._process_reduce_device(inv_err_dev, mesh, "max"))
     else:
         z_batch, couplings = rows.atoms_batch(share.own)
         inv_err = 1.0
-    # Agree inversion reality across ranks before pairing projectors (never disarms reality gate).
-    z_is_real = inv_err <= 1.0e-10
     b_own_dev, c_own_dev = btm.nonlocal_powers_batch(
         z_batch, cells, couplings, v0, cart=cart,
-        indices=indices_own_arr,
-        counts=counts_own_arr,
-        t=t_dev, z_is_real=z_is_real,
+        indices=indices_own_arr, counts=counts_own_arr, t=t_dev, z_is_real=(inv_err <= 1.0e-10),
     )
     own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
 
     if index_host is None:
-        # Gather (index, pos, counts) in ONE packed rank-ordered all-gather instead of 4 separate
-        # share.gather collectives (8 all_gather_processes / 5 XLA compiles), and assemble the tiny
-        # couplings_host locally from rows (0 collectives).
-        n_own = len(share.own)
-        cols = 4 * n_s + 1
+        # Pack (index, pos, counts) into ONE rank-ordered all-gather instead of 4 separate collectives.
+        n_own, cols = len(share.own), 4 * n_s + 1
         packed_own = np.empty((n_own, cols), dtype=np.float64)
         packed_own[:, :n_s] = indices_own_arr
         packed_own[:, n_s:4 * n_s] = pos_own_arr.reshape(n_own, 3 * n_s)
         packed_own[:, 4 * n_s] = counts_own_arr
-        ranks_w = process_world(mesh) if mesh is not None else int(process_rank_world()[1])
+        ranks_w = process_world(mesh)
         if ranks_w <= 1:
             packed_all = packed_own[:share.n_atoms]
         else:
             from runtime.tiles import IO_STRIPE_BYTES
             col_chunk = max(1, int(IO_STRIPE_BYTES) // max(1, ranks_w * n_own * 8))
-            if col_chunk >= cols:
-                gathered = np.asarray(all_gather_processes(packed_own), dtype=np.float64)
-                packed_all = gathered.reshape(ranks_w * n_own, cols)[:share.n_atoms]
-            else:
-                packed_all = np.empty((share.n_atoms, cols), dtype=np.float64)
-                for c0 in range(0, cols, col_chunk):
-                    c1 = min(c0 + col_chunk, cols)
-                    g_sl = np.asarray(
-                        all_gather_processes(np.ascontiguousarray(packed_own[:, c0:c1])),
-                        dtype=np.float64,
-                    )
-                    packed_all[:, c0:c1] = g_sl.reshape(ranks_w * n_own, c1 - c0)[:share.n_atoms]
+            packed_all = np.empty((share.n_atoms, cols), dtype=np.float64)
+            for c0 in range(0, cols, col_chunk):
+                c1 = min(c0 + col_chunk, cols)
+                g_sl = np.asarray(all_gather_processes(np.ascontiguousarray(packed_own[:, c0:c1])), dtype=np.float64)
+                packed_all[:, c0:c1] = g_sl.reshape(ranks_w * n_own, c1 - c0)[:share.n_atoms]
         index_host = np.ascontiguousarray(np.rint(packed_all[:, :n_s]).astype(np.int32))
         pos_host = np.ascontiguousarray(packed_all[:, n_s:4 * n_s].reshape(share.n_atoms, n_s, 3))
         counts_all = np.rint(packed_all[:, 4 * n_s]).astype(int)
@@ -1057,42 +867,14 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
     if jnp.iscomplexobj(beta_own_dev):
         beta_own_dev = beta_own_dev.real
     c_max = float(np.max(np.abs(couplings_host))) if couplings_host.size else 0.0
-    couplings_is_real = (
-        c_max == 0.0 or float(np.max(np.abs(couplings_host.imag))) <= 1.0e-12 * c_max
+    couplings_is_real = c_max == 0.0 or float(np.max(np.abs(couplings_host.imag))) <= 1.0e-12 * c_max
+
+    coup_own = np.stack([couplings_host[a] if a is not None else np.zeros_like(couplings_host[0]) for a in share.own])
+    projectors = sharded_projectors_from_own(
+        indices_own_arr, pos_own_arr, beta_own_dev, coup_own, counts_own_arr,
+        n_atoms=share.n_atoms, mesh=mesh, couplings_is_real=couplings_is_real,
     )
-
-    if mesh is not None:
-        # Build O(N_at / P) sharded projectors directly from each rank's own atoms (0 beta replication!).
-        coup_own = np.stack([
-            couplings_host[a] if a is not None else np.zeros_like(couplings_host[0])
-            for a in share.own
-        ], axis=0)
-        projectors = sharded_projectors_from_own(
-            indices_own_arr, pos_own_arr, beta_own_dev, coup_own, counts_own_arr,
-            n_atoms=share.n_atoms, mesh=mesh, couplings_is_real=couplings_is_real,
-        )
-        max_overlap = _max_atom_projector_overlap_sharded(
-            projectors, index_host, counts_all, n_r, mesh)
-        host_refs: dict[int, np.ndarray] = {}
-    else:
-        cover_host = btm.cover_table(index_host, counts_all, n_r)
-        beta_dev = jnp.asarray(share.gather([np.asarray(beta_own_dev[i]) for i in range(len(share.own))]))
-        index_dev = jnp.asarray(index_host)
-        pos_dev = jnp.asarray(pos_host)
-        couplings_dev = jnp.asarray(couplings_host)
-        cover_dev = jnp.asarray(cover_host)
-        projectors = btm.Projectors(
-            index_dev, pos_dev, beta_dev, couplings_dev, cover_dev,
-            couplings_is_real=couplings_is_real,
-        )
-        host_refs = {
-            id(index_dev): index_host,
-            id(pos_dev): pos_host,
-            id(couplings_dev): couplings_host,
-            id(cover_dev): cover_host,
-        }
-        max_overlap = btm.max_atom_projector_overlap(projectors, cover_host=cover_host)
-
+    max_overlap = _max_atom_projector_overlap_sharded(projectors, index_host, counts_all, n_r, mesh)
     if max_overlap > _ATOM_OVERLAP_WARN:
         log.warning(
             "nonlocal projector spheres of neighboring atoms overlap; cross-atom V_a V_b "
@@ -1105,7 +887,7 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
     return (
         projectors, own,
         dict(sphere_points=n_s, sphere_radius_bohr=float(radii.max()), max_atom_overlap=max_overlap),
-        host_refs, orbits, sym_spheres, index_host, pos_host, counts_all,
+        orbits, sym_spheres, index_host, pos_host, counts_all,
     )
 
 
@@ -1175,40 +957,32 @@ def _max_atom_projector_overlap_sharded(
     # Large-system streaming overlap (never materializes full (N_at, n_beta, n_s) on device!).
     unit_sh = _sharded_unit_beta_overlap_program(mesh)(proj.beta)
     try:
-        # Build overlapping pair slot lists without allocating an n_r-sized cover table.
         run_starts = np.concatenate(([0], np.flatnonzero(pts_s[1:] != pts_s[:-1]) + 1))
         run_ends = np.concatenate((run_starts[1:], [pts_s.size]))
-        multi = np.flatnonzero((run_ends - run_starts) >= 2)
         pair_map: dict[tuple[int, int], tuple[list[int], list[int]]] = {}
-        for idx_r in multi:
+        for idx_r in np.flatnonzero((run_ends - run_starts) >= 2):
             r0, r1 = int(run_starts[idx_r]), int(run_ends[idx_r])
-            aa = a_s[r0:r1]
-            ss = s_s[r0:r1]
+            aa, ss = a_s[r0:r1], s_s[r0:r1]
             for i in range(aa.size):
                 for j in range(i + 1, aa.size):
-                    ai, aj = int(aa[i]), int(aa[j])
-                    si, sj = int(ss[i]), int(ss[j])
+                    ai, aj, si, sj = int(aa[i]), int(aa[j]), int(ss[i]), int(ss[j])
+                    if ai == aj:
+                        continue
                     if ai > aj:
                         ai, aj, si, sj = aj, ai, sj, si
-                    if ai != aj:
-                        entry = pair_map.get((ai, aj))
-                        if entry is None:
-                            pair_map[(ai, aj)] = ([si], [sj])
-                        else:
-                            entry[0].append(si)
-                            entry[1].append(sj)
+                    sa_l, sb_l = pair_map.setdefault((ai, aj), ([], []))
+                    sa_l.append(si)
+                    sb_l.append(sj)
         if not pair_map:
             return 0.0
         unit_h = np.asarray(gather_to_host(unit_sh), dtype=np.float64)[:n_at]
     finally:
         safe_delete(unit_sh)
-    best = 0.0
-    for (ai, aj), (sa_l, sb_l) in pair_map.items():
-        mat = unit_h[ai][:, sa_l] @ unit_h[aj][:, sb_l].T
-        sv = float(np.linalg.svd(mat, compute_uv=False).max())
-        if sv > best:
-            best = sv
-    return best
+    return max(
+        (float(np.linalg.svd(unit_h[ai][:, sa_l] @ unit_h[aj][:, sb_l].T, compute_uv=False).max())
+         for (ai, aj), (sa_l, sb_l) in pair_map.items()),
+        default=0.0,
+    )
 
 
 @lru_cache(maxsize=4)
@@ -1250,16 +1024,9 @@ def _crystal_residual_scalars_g_program(mesh, theta_is_g: bool, has_atoms: bool)
 
 
 def _compute_density_via_qsgw(
-    blocks: OrbitalBlocks,
-    scf_occ: np.ndarray,
-    kweights: np.ndarray,
-    *,
-    wfn,
-    mesh_xy,
-    grid: tuple[int, int, int],
-    spin_deg: float,
-    k_star: BandTailKStar | None,
-    k_chunk: int,
+    blocks: OrbitalBlocks, scf_occ: np.ndarray, kweights: np.ndarray, *,
+    wfn, mesh_xy, grid: tuple[int, int, int], spin_deg: float,
+    k_star: BandTailKStar | None, k_chunk: int,
 ):
     """Compute ``rho(r)`` via :func:`gw.qsgw_density.rho_from_wfns` (resident or k-chunked streaming)."""
     from common.host_spill import safe_delete
@@ -1269,43 +1036,31 @@ def _compute_density_via_qsgw(
     sym_rho = k_star.sym if (k_star is not None and k_star.needs_spatial_sym) else None
     box_dev_fn = getattr(wfn, "box_index_dev", None)
     box_idx_dev = box_dev_fn(k=blocks.k_spec, mesh=mesh_xy) if callable(box_dev_fn) else None
+    common = dict(mesh=mesh_xy, fft_grid=grid, cell_volume=float(wfn.cell_volume),
+                  spin_degeneracy=spin_deg, sphere_tx=blocks.plan)
 
     if k_chunk >= n_k:
-        # Path A/B: acquire resident psi_G once and keep cached on blocks for blocks.tables()!
         psi_g, _ = blocks.acquire_resident_psi_g(blocks.n_bands, keep_cached=True)
         if k_star is not None and not k_star.needs_spatial_sym:
             # Pure-TRS has non-uniform star kweights without spatial symmetrization.
-            partial = rho_from_wfns_local(
-                psi_g, scf_occ, kweights, mesh=mesh_xy,
-                box_index=blocks.index, box_index_dev=box_idx_dev,
-                fft_grid=grid, cell_volume=float(wfn.cell_volume),
-                spin_degeneracy=spin_deg, sphere_tx=blocks.plan,
-            )
+            partial = rho_from_wfns_local(psi_g, scf_occ, kweights, box_index=blocks.index,
+                                          box_index_dev=box_idx_dev, **common)
             rho = reduce_local_density(partial, mesh=mesh_xy, sym=None)
             safe_delete(partial)
             return rho
-        return rho_from_wfns(
-            psi_g, scf_occ, kweights, mesh=mesh_xy,
-            box_index=blocks.index, box_index_dev=box_idx_dev,
-            fft_grid=grid, cell_volume=float(wfn.cell_volume),
-            spin_degeneracy=spin_deg, sym=sym_rho, sphere_tx=blocks.plan,
-        )
+        return rho_from_wfns(psi_g, scf_occ, kweights, box_index=blocks.index,
+                             box_index_dev=box_idx_dev, sym=sym_rho, **common)
 
-    # Path C: k-chunked streaming via rho_from_wfns_local + 1 final reduce_local_density.
     rho_partial = None
     for k0, k1, psi_sub in blocks.iter_psi_g_chunks(blocks.n_bands, k_chunk=k_chunk, keep_resident=False):
-        idx_sub_dev = None if box_idx_dev is None else box_idx_dev[k0:k1]
         part = rho_from_wfns_local(
-            psi_sub, scf_occ[k0:k1], kweights[k0:k1], mesh=mesh_xy,
-            box_index=blocks.index[k0:k1], box_index_dev=idx_sub_dev,
-            fft_grid=grid, cell_volume=float(wfn.cell_volume),
-            spin_degeneracy=spin_deg, sphere_tx=blocks.plan,
+            psi_sub, scf_occ[k0:k1], kweights[k0:k1], box_index=blocks.index[k0:k1],
+            box_index_dev=(None if box_idx_dev is None else box_idx_dev[k0:k1]), **common,
         )
         if rho_partial is None:
             rho_partial = part
         else:
-            prev = rho_partial
-            rho_partial = prev + part
+            prev, rho_partial = rho_partial, rho_partial + part
             safe_delete(prev, part)
     rho = reduce_local_density(rho_partial, mesh=mesh_xy, sym=sym_rho)
     safe_delete(rho_partial)
@@ -1416,23 +1171,18 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     timing.stage_wait(v_scf)
     laps.append(time.monotonic())
 
-    # The table of projectors must reach the density sphere, not the wavefunction sphere:
-    # F psi has components beyond the latter.
     setup = build_vnl_setup(
         wfn, pseudos=pseudos, nspinor=ns, derivatives=False, build_compact=False,
         species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
-    projectors, own, share = None, None, None
-    index_host = pos_host = counts_all = None
-    host_cache: dict[int, np.ndarray] = {}
+    projectors = own = share = index_host = pos_host = counts_all = None
     if int(setup.total_R) > 0:
         share = _Share.of(int(setup.atom_tau.shape[0]), mesh_xy)
-        (projectors, own, found, proj_host_refs, orbits, sym_spheres,
+        (projectors, own, found, orbits, sym_spheres,
          index_host, pos_host, counts_all) = _build_projectors(
             wfn, pseudos, setup, share, v_scf - levels.top_ry, grid=grid, cart=cart,
             g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list, k_star=k_star)
         if k_star is not None and orbits is not None:
             k_star = replace(k_star, orbits=orbits, sym_spheres=sym_spheres)
-        host_cache.update(proj_host_refs)
         receipt.update(found)
     ham = btm.Hamiltonian(g_cart_dev, jnp.asarray(cart), v_scf, projectors)
     laps.append(time.monotonic())
@@ -1440,18 +1190,14 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     # Build canonical S_{2 zeta} G-space grid before tables() so non-symmetrized runs reduce
     # directly into O(N_{2z}/P) sharded theta_G with ZERO full-grid ordered_psum!
     long_waves = 0.5 * float(np.sqrt(wfn.ecutwfc))
-    ecut_zeta_ry = _resolve_ecut_zeta_ry(config, wfn)
-    g_grid = S2ZetaGrid.from_cutoff(grid, cart, ecut_zeta_ry, p_sz, long_waves=long_waves)
+    g_grid = S2ZetaGrid.from_cutoff(grid, cart, _resolve_ecut_zeta_ry(config, wfn), p_sz, long_waves=long_waves)
     g_tables = g_grid.device_tables(mesh_xy)
     need_spatial_sym = bool(k_star is not None and k_star.needs_spatial_sym)
 
     n_padded = None if share is None else len(share.places) * ranks
-    if k_star is not None:
-        sets_use = [s[k_star.rep_full_k] * k_star.star_counts[:, None] for s in levels.sets]
-        nk_norm = k_star.nk_full
-    else:
-        sets_use = levels.sets
-        nk_norm = n_k
+    sets_use = ([s[k_star.rep_full_k] * k_star.star_counts[:, None] for s in levels.sets]
+                if k_star is not None else levels.sets)
+    nk_norm = k_star.nk_full if k_star is not None else n_k
 
     if need_spatial_sym:
         theta, spill, u, diag_abs, diag_sq = blocks.tables(
@@ -1474,33 +1220,28 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     timing.stage_wait(table)
     laps.append(time.monotonic())
 
-    atoms_sh = None
-    k_sh = None
-    atom_states = None
-    wyckoff_basis_reps = None
+    atoms_sh = k_sh = atom_states = wyckoff_basis_reps = None
     if share is not None:
         orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(energy_use), u)
-        gathered_idx_pos = (index_host, pos_host)
         sharded_captured: dict[str, jax.Array] = {}
         local_devs = list(mesh_xy.local_devices)
 
+        def _shard_atoms_np(arr) -> jax.Array:
+            a_pad = _pad_leading_np(np.asarray(arr, dtype=np.float64)[:share.n_atoms], p_sz, 0.0)
+            return device_put_process_local(
+                a_pad, NamedSharding(mesh_xy, P(("x", "y"), *(None,) * (a_pad.ndim - 1))))
+
         def _keep_sharded_atoms(own_dev: jax.Array) -> jax.Array:
-            # Keep basis (n_own, n_s, r) and kernel (n_own, n_sets, 3, r, r) natively sharded
-            # P(("x", "y"), ...) across ranks with ZERO full all_gather replication!
-            spec = P(("x", "y"), *(None,) * (own_dev.ndim - 1))
             if len(local_devs) == 1:
-                g_shape = (int(own_dev.shape[0]) * p_sz, *own_dev.shape[1:])
-                wrapped = put_local_device_shards(g_shape, NamedSharding(mesh_xy, spec), [(local_devs[0], own_dev)])
+                spec = P(("x", "y"), *(None,) * (own_dev.ndim - 1))
+                wrapped = put_local_device_shards(
+                    (int(own_dev.shape[0]) * p_sz, *own_dev.shape[1:]),
+                    NamedSharding(mesh_xy, spec), [(local_devs[0], own_dev)],
+                )
             else:
-                arr_np = np.asarray(own_dev)[:share.n_atoms]
-                n_pad = max(p_sz, -(-share.n_atoms // p_sz) * p_sz)
-                if n_pad > share.n_atoms:
-                    arr_np = np.pad(arr_np, [(0, n_pad - share.n_atoms)] + [(0, 0)] * (arr_np.ndim - 1))
-                wrapped = device_put_process_local(np.ascontiguousarray(arr_np), NamedSharding(mesh_xy, spec))
-            if own_dev.ndim == 3:
-                sharded_captured["basis"] = wrapped
-            elif own_dev.ndim == 5:
-                sharded_captured["kernel"] = wrapped
+                wrapped = _shard_atoms_np(own_dev)
+            if own_dev.ndim in (3, 5):
+                sharded_captured["basis" if own_dev.ndim == 3 else "kernel"] = wrapped
             return wrapped
 
         basis, kernels_unused, atom_states, left_out = btm.sphere_kernels(
@@ -1508,34 +1249,19 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
             n_s=int(own.index.shape[1]),
             weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
             unit=levels.edge_ry, tol=kernel_tol,
-            gather=share.gather,
-            gather_device=_keep_sharded_atoms,
-            band_of=blocks.band_of,
-            gathered_index_pos=gathered_idx_pos,
-            mesh=mesh_xy,
+            gather=share.gather, gather_device=_keep_sharded_atoms,
+            band_of=blocks.band_of, gathered_index_pos=(index_host, pos_host), mesh=mesh_xy,
             sym_spheres=(None if k_star is None else k_star.sym_spheres),
             orbits=(None if k_star is None else k_star.orbits))
         del u
         if "basis" in sharded_captured and "kernel" in sharded_captured:
-            basis_sh = sharded_captured["basis"]                        # (n_at_pad, n_s, r) P(("x","y"), ...)
-            k_sh = sharded_captured["kernel"]                           # (n_at_pad, n_sets, 3, r, r) P(("x","y"), ...)
+            basis_sh, k_sh = sharded_captured["basis"], sharded_captured["kernel"]
             if kernels_unused is not k_sh:
                 safe_delete(kernels_unused)
         else:
-            # Fused Wyckoff sphere_kernels path returns small-cell (n_atoms, ...) without calling
-            # gather_device: shard O(N_at/P) across mesh_xy immediately and drop the full copies!
-            n_pad_a = max(p_sz, -(-share.n_atoms // p_sz) * p_sz)
-            b_np = np.asarray(basis.basis, dtype=np.float64)[:share.n_atoms]
-            if n_pad_a > share.n_atoms:
-                b_np = np.pad(b_np, ((0, n_pad_a - share.n_atoms), (0, 0), (0, 0)))
-            basis_sh = device_put_process_local(
-                np.ascontiguousarray(b_np), NamedSharding(mesh_xy, P(("x", "y"), None, None)))
-            k_np = np.ascontiguousarray(
-                np.moveaxis(np.asarray(kernels_unused, dtype=np.float64), 2, 0))[:share.n_atoms]
-            if n_pad_a > share.n_atoms:
-                k_np = np.pad(k_np, ((0, n_pad_a - share.n_atoms), (0, 0), (0, 0), (0, 0), (0, 0)))
-            k_sh = device_put_process_local(
-                np.ascontiguousarray(k_np), NamedSharding(mesh_xy, P(("x", "y"), None, None, None, None)))
+            # Fused Wyckoff path returns small-cell (n_atoms, ...) directly -> shard immediately.
+            basis_sh = _shard_atoms_np(basis.basis)
+            k_sh = _shard_atoms_np(np.moveaxis(np.asarray(kernels_unused, dtype=np.float64), 2, 0))
             safe_delete(basis.basis, kernels_unused)
         ax_pg, n_pg_est, n_blk_est = choose_plane_blocks(grid, len(levels.sets), axis=g_grid.axis)
         atoms_sh = build_sharded_atoms(
@@ -1560,28 +1286,18 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
 
     # <psi | H - eps | psi> = 0 state by state; its sum and per-band RMS must vanish.
     electrons = max(float(levels.occupation.sum()) / n_k, 1.0e-12)
-    if theta_is_g:
-        table_res_in = table
-    else:
-        table_res_in = everywhere(table, mesh_xy)
-    res_pair = np.asarray(_crystal_residual_scalars_g_program(
-        mesh_xy, theta_is_g, atoms_sh is not None)(
-            table_res_in,
-            None if atoms_sh is None else atoms_sh.basis,
-            k_sh,
-        ))
+    table_res_in = table if theta_is_g else everywhere(table, mesh_xy)
+    res_pair = np.asarray(_crystal_residual_scalars_g_program(mesh_xy, theta_is_g, atoms_sh is not None)(
+        table_res_in, None if atoms_sh is None else atoms_sh.basis, k_sh))
     local_res, nonlocal_ = float(res_pair[0]), float(res_pair[1])
     residual = (local_res + nonlocal_) / electrons
     abs_residual = max(float(diag_abs[0]), 0.0) / electrons
     rms_residual = float(np.sqrt(max(float(diag_sq[0]), 0.0) / electrons))
     receipt["seconds"].update(zip(
-        ("  read orbitals", "  potential", "  projectors", "  tables", "  atom kernels"),
-        np.diff(laps)))
+        ("  read orbitals", "  potential", "  projectors", "  tables", "  atom kernels"), np.diff(laps)))
     receipt.update(
-        hamiltonian_residual_ry=residual,
-        hamiltonian_residual_abs_ry=abs_residual,
-        hamiltonian_residual_rms_ry=rms_residual,
-        nonlocal_energy_ry=nonlocal_ / electrons,
+        hamiltonian_residual_ry=residual, hamiltonian_residual_abs_ry=abs_residual,
+        hamiltonian_residual_rms_ry=rms_residual, nonlocal_energy_ry=nonlocal_ / electrons,
         orbital_remainder_ry=float(np.sqrt(max(float(spill[0]), 0.0) / electrons)))
     tol_ry = _HAMILTONIAN_TOL * levels.edge_ry
     if not abs(residual) <= tol_ry or not rms_residual <= 2.0 * tol_ry:
@@ -1596,41 +1312,26 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
             "per-band <H - eps> residuals exceed tolerance despite small signed mean (cancellation)",
             extra=message(
                 "w_band_tail_hamiltonian_cancellation",
-                found=("mean |<H - eps>| / RMS",
-                       f"{abs_residual:.2e} / {rms_residual:.2e} Ry (mean {residual:.2e} Ry)"),
+                found=("mean |<H - eps>| / RMS", f"{abs_residual:.2e} / {rms_residual:.2e} Ry (mean {residual:.2e} Ry)"),
                 needs=f"mean |<H - eps>| <= {tol_ry:.2g} Ry",
                 fix="check that the WFN k-grid, pseudopotentials, and PBE functional match the SCF"))
 
-    alias_free = is_alias_free_wfn_grid(
-        blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
+    alias_free = is_alias_free_wfn_grid(blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
     sets = build_orbital_sets_g(
         table_res_in, k_sh, atoms_sh, g_grid, g_tables,
         mesh=mesh_xy, long_waves=long_waves, alias_free=alias_free,
         theta_is_g=theta_is_g, kernels_sharded=(atoms_sh is not None),
     )
-    # Free temporary uncompressed theta immediately (only O(N_{2z}/P) 42/65-ch theta_G persists!).
     safe_delete(table)
     if table_res_in is not table:
         safe_delete(table_res_in)
     receipt.update(
         theta_g_channels=(btf.THETA_COMPRESSED_42 if alias_free else btf.THETA_COMPRESSED_65),
-        theta_g_n_modes=int(g_grid.n_2z),
-        theta_g_alias_free=bool(alias_free),
+        theta_g_n_modes=int(g_grid.n_2z), theta_g_alias_free=bool(alias_free),
     )
     return Crystal(
-        grid=grid,
-        levels=levels,
-        blocks=blocks,
-        hamiltonian=ham,
-        atoms=atoms_sh,
-        sets=sets,
-        atom_states=atom_states,
-        long_waves=long_waves,
-        _host_cache=host_cache,
-        k_star=k_star,
-        g_grid=g_grid,
-        g_tables=g_tables,
-        _atom_positions_host=pos_host,
-        _wyckoff_basis_reps=wyckoff_basis_reps,
+        grid=grid, levels=levels, blocks=blocks, hamiltonian=ham, atoms=atoms_sh, sets=sets,
+        atom_states=atom_states, long_waves=long_waves, k_star=k_star, g_grid=g_grid,
+        g_tables=g_tables, _atom_positions_host=pos_host, _wyckoff_basis_reps=wyckoff_basis_reps,
         _cart_host=cart.copy(),
     )

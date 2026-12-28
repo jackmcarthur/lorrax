@@ -65,14 +65,8 @@ def _pad_leading_np(arr: np.ndarray, p_sz: int, pad_val=0) -> np.ndarray:
 
 
 def sharded_projectors_from_host(
-    index_all,
-    pos_all,
-    beta_all,
-    coup_all,
-    counts_all,
-    *,
-    mesh: Mesh,
-    couplings_is_real: bool | None = None,
+    index_all, pos_all, beta_all, coup_all, counts_all, *,
+    mesh: Mesh, couplings_is_real: bool | None = None,
 ) -> ShardedProjectors:
     """Place atom projectors sharded ``O(N_at / P)`` across ``mesh`` from host arrays."""
     from common.collectives import device_put_process_local
@@ -80,76 +74,56 @@ def sharded_projectors_from_host(
     p_sz = int(mesh.size)
     idx_np = np.asarray(index_all, dtype=np.int32)
     n_atoms = int(idx_np.shape[0])
-    pos_np = np.asarray(pos_all, dtype=np.float64)[:n_atoms]
-    beta_np = np.asarray(beta_all, dtype=np.float64)[:n_atoms]
     coup_np = np.asarray(coup_all, dtype=np.complex128)[:n_atoms]
-    cnt_np = np.asarray(counts_all, dtype=np.int32)[:n_atoms]
     if couplings_is_real is None:
         c_max = float(np.max(np.abs(coup_np))) if coup_np.size else 0.0
-        couplings_is_real = (
-            c_max == 0.0 or float(np.max(np.abs(coup_np.imag))) <= 1.0e-12 * c_max
+        couplings_is_real = c_max == 0.0 or float(np.max(np.abs(coup_np.imag))) <= 1.0e-12 * c_max
+
+    def _put(arr, dtype, pad_val, spec):
+        return device_put_process_local(
+            _pad_leading_np(np.asarray(arr, dtype=dtype)[:n_atoms], p_sz, pad_val),
+            NamedSharding(mesh, spec),
         )
+
     return ShardedProjectors(
-        index=device_put_process_local(_pad_leading_np(idx_np, p_sz, 0), NamedSharding(mesh, _AT_SHARD_2D)),
-        position=device_put_process_local(_pad_leading_np(pos_np, p_sz, 0.0), NamedSharding(mesh, _AT_SHARD_3D)),
-        beta=device_put_process_local(_pad_leading_np(beta_np, p_sz, 0.0), NamedSharding(mesh, _AT_SHARD_3D)),
-        coupling=device_put_process_local(_pad_leading_np(coup_np, p_sz, 0.0), NamedSharding(mesh, _AT_SHARD_5D)),
-        counts=device_put_process_local(_pad_leading_np(cnt_np, p_sz, 0), NamedSharding(mesh, _AT_SHARD_1D)),
+        index=_put(idx_np, np.int32, 0, _AT_SHARD_2D),
+        position=_put(pos_all, np.float64, 0.0, _AT_SHARD_3D),
+        beta=_put(beta_all, np.float64, 0.0, _AT_SHARD_3D),
+        coupling=_put(coup_np, np.complex128, 0.0, _AT_SHARD_5D),
+        counts=_put(counts_all, np.int32, 0, _AT_SHARD_1D),
         n_atoms=n_atoms,
         couplings_is_real=bool(couplings_is_real),
     )
 
 
 def sharded_projectors_from_own(
-    index_own,
-    pos_own,
-    beta_own_dev,
-    coup_own,
-    counts_own,
-    *,
-    n_atoms: int,
-    mesh: Mesh,
-    couplings_is_real: bool | None = None,
+    index_own, pos_own, beta_own_dev, coup_own, counts_own, *,
+    n_atoms: int, mesh: Mesh, couplings_is_real: bool | None = None,
 ) -> ShardedProjectors:
     """Construct :class:`ShardedProjectors` directly from each process's own ``n_own`` atoms (0 beta gather!)."""
-    from common.collectives import device_put_process_local, put_local_device_shards
+    from common.collectives import put_local_device_shards
 
     local_devs = list(mesh.local_devices)
-    n_local = len(local_devs)
-    p_sz = int(mesh.size)
     n_at = int(n_atoms)
-    if n_local == 1:
-        # Multi-process / 1-device-per-process: zero-copy wrap of beta_own_dev into P(("x","y"), ...)!
-        n_own = int(beta_own_dev.shape[0])
-        g_at = n_own * p_sz
-        dev = local_devs[0]
-
-        def _wrap(arr, spec):
-            a_dev = arr if isinstance(arr, jax.Array) else jnp.asarray(arr)
-            return put_local_device_shards((g_at, *a_dev.shape[1:]), NamedSharding(mesh, spec), [(dev, a_dev)])
-
-        return ShardedProjectors(
-            index=_wrap(np.asarray(index_own, dtype=np.int32), _AT_SHARD_2D),
-            position=_wrap(np.asarray(pos_own, dtype=np.float64), _AT_SHARD_3D),
-            beta=_wrap(beta_own_dev, _AT_SHARD_3D),
-            coupling=_wrap(np.asarray(coup_own, dtype=np.complex128), _AT_SHARD_5D),
-            counts=_wrap(np.asarray(counts_own, dtype=np.int32), _AT_SHARD_1D),
-            n_atoms=n_at,
-            couplings_is_real=couplings_is_real,
+    if len(local_devs) > 1:
+        # Single-process multi-device (e.g. cpu_mesh_2x2): index_own holds all n_atoms -> pad & shard.
+        return sharded_projectors_from_host(
+            np.asarray(index_own, dtype=np.int32)[:n_at], pos_own, beta_own_dev, coup_own, counts_own,
+            mesh=mesh, couplings_is_real=couplings_is_real,
         )
+    # Multi-process / 1-device-per-process: zero-copy wrap of beta_own_dev into P(("x","y"), ...)!
+    g_at, dev = int(beta_own_dev.shape[0]) * int(mesh.size), local_devs[0]
 
-    # Single-process multi-device (e.g. cpu_mesh_2x2): index_own holds all n_atoms -> pad & shard across devices.
-    idx_pad = _pad_leading_np(np.asarray(index_own, dtype=np.int32)[:n_at], p_sz, 0)
-    pos_pad = _pad_leading_np(np.asarray(pos_own, dtype=np.float64)[:n_at], p_sz, 0.0)
-    beta_pad = _pad_leading_np(np.asarray(beta_own_dev, dtype=np.float64)[:n_at], p_sz, 0.0)
-    coup_pad = _pad_leading_np(np.asarray(coup_own, dtype=np.complex128)[:n_at], p_sz, 0.0)
-    cnt_pad = _pad_leading_np(np.asarray(counts_own, dtype=np.int32)[:n_at], p_sz, 0)
+    def _wrap(arr, spec):
+        a_dev = arr if isinstance(arr, jax.Array) else jnp.asarray(arr)
+        return put_local_device_shards((g_at, *a_dev.shape[1:]), NamedSharding(mesh, spec), [(dev, a_dev)])
+
     return ShardedProjectors(
-        index=device_put_process_local(idx_pad, NamedSharding(mesh, _AT_SHARD_2D)),
-        position=device_put_process_local(pos_pad, NamedSharding(mesh, _AT_SHARD_3D)),
-        beta=device_put_process_local(beta_pad, NamedSharding(mesh, _AT_SHARD_3D)),
-        coupling=device_put_process_local(coup_pad, NamedSharding(mesh, _AT_SHARD_5D)),
-        counts=device_put_process_local(cnt_pad, NamedSharding(mesh, _AT_SHARD_1D)),
+        index=_wrap(np.asarray(index_own, dtype=np.int32), _AT_SHARD_2D),
+        position=_wrap(np.asarray(pos_own, dtype=np.float64), _AT_SHARD_3D),
+        beta=_wrap(beta_own_dev, _AT_SHARD_3D),
+        coupling=_wrap(np.asarray(coup_own, dtype=np.complex128), _AT_SHARD_5D),
+        counts=_wrap(np.asarray(counts_own, dtype=np.int32), _AT_SHARD_1D),
         n_atoms=n_at,
         couplings_is_real=couplings_is_real,
     )
@@ -200,68 +174,10 @@ def _gamma_reality_check_program(mesh: Mesh):
     ))
 
 
-def _scatter_u_step_host(u_view: np.ndarray, part_view: np.ndarray, step: int) -> None:
-    """Copy one step's ``(own_at, 2, ranks, width, ns, n_s)`` into ``u_view[:, :, :, step]``."""
-    n_at = int(part_view.shape[0])
-    if n_at >= 2 and int(part_view.nbytes) >= (4 << 20):
-        from common.collectives import _host_pool_map
-
-        def _copy_atom(a: int) -> None:
-            u_view[a, :, :, step] = part_view[a]
-
-        _host_pool_map(_copy_atom, range(n_at), workers=min(8, n_at))
-    else:
-        u_view[:, :, :, step] = part_view
-
-
 def process_world(mesh) -> int:
     """Number of host processes spanning ``mesh`` (1 on single-process multi-device meshes)."""
     local = getattr(mesh, "local_devices", None)
-    n_local = len(local) if local is not None else 1
-    return max(1, int(mesh.size) // max(1, n_local))
-
-
-@lru_cache(maxsize=4)
-def _to_atom_owners(mesh):
-    """``(atom, 2, band, spin, point)``: from split over bands to split over atoms."""
-    from lxkit import all_to_all
-    return jax.jit(shard_map(
-        lambda x: all_to_all(x, ("x", "y"), split_axis=0, concat_axis=2, tiled=True),
-        mesh=mesh, in_specs=P(None, None, ("x", "y"), None, None),
-        out_specs=P(("x", "y"), None, None, None, None), check_vma=False))
-
-
-def _global(local, axis: int, mesh):
-    """This rank's tile of an array that is split over all ranks along ``axis``."""
-    from common.collectives import put_local_device_shards
-    local_devs = list(mesh.local_devices)
-    n_local = len(local_devs)
-    spec = P(*(("x", "y") if a == axis else None for a in range(local.ndim)))
-    if n_local == 1:
-        shape = list(local.shape)
-        shape[axis] *= int(mesh.size)
-        return put_local_device_shards(tuple(shape), NamedSharding(mesh, spec),
-                                       [(local_devs[0], local)])
-    if local.shape[axis] % n_local != 0:
-        raise ValueError(
-            f"_global: local axis {axis} length {local.shape[axis]} is not divisible by "
-            f"{n_local} local devices")
-    shape = list(local.shape)
-    shape[axis] *= process_world(mesh)
-    chunks = np.split(np.asarray(local), n_local, axis=axis)
-    return put_local_device_shards(tuple(shape), NamedSharding(mesh, spec),
-                                   list(zip(local_devs, chunks)))
-
-
-def _tile(a):
-    return np.asarray(a.addressable_shards[0].data)
-
-
-@lru_cache(maxsize=4)
-def _sum_program(mesh):
-    from lxkit import ordered_psum
-    return jax.jit(shard_map(lambda a: ordered_psum(a[0], ("x", "y"))[None], mesh=mesh,
-                             in_specs=_RANKS, out_specs=P(), check_vma=False), donate_argnums=0)
+    return max(1, int(mesh.size) // max(1, len(local) if local is not None else 1))
 
 
 # ---------------------------------------------------------------------------
@@ -276,73 +192,58 @@ def _apply_vnl_gathered(psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g, *
     s_arange = jnp.arange(n_s, dtype=jnp.int32)
     a_sched = lax.optimization_barrier(jnp.arange(n_g_at, dtype=jnp.int32))
     if real_gamma:
-        on = psi_flat[..., idx_g] / float(n_r)                          # (nb, 1, n_g_at, n_s)
-        on = jnp.einsum("astxy,ayr,ntar->nsax", coup_g.real, beta_g, on)
+        on = jnp.einsum("astxy,ayr,ntar->nsax", coup_g.real, beta_g, psi_flat[..., idx_g] / float(n_r))
         val = -jnp.einsum("nsax,axr->nsar", on, beta_g)
 
         def _add_r(buf, a_i):
             idx_a = jnp.where(s_arange < cnt_g[a_i], idx_g[a_i], jnp.int32(n_r))
             return buf.at[:, :, idx_a].add(val[:, :, a_i, :], mode="drop", unique_indices=True), None
 
-        p_r, _ = lax.scan(_add_r, jnp.zeros((nb, ns, n_r), dtype=jnp.float64), a_sched)
-        return p_r
+        return lax.scan(_add_r, jnp.zeros((nb, ns, n_r), dtype=jnp.float64), a_sched)[0]
 
     phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", pos_g, k_crys))
-    on = psi_flat[..., idx_g] * phase / float(n_r)
-    on = jnp.einsum("astxy,ayr,ntar->nsax", coup_g, beta_g, on)
+    on = jnp.einsum("astxy,ayr,ntar->nsax", coup_g, beta_g, psi_flat[..., idx_g] * phase / float(n_r))
     val = -jnp.einsum("nsax,axr->nsar", on, beta_g) * jnp.conj(phase)
 
     def _add_c(buf, a_i):
-        br, bi = buf
         idx_a = jnp.where(s_arange < cnt_g[a_i], idx_g[a_i], jnp.int32(n_r))
-        br = br.at[:, :, idx_a].add(val[:, :, a_i, :].real, mode="drop", unique_indices=True)
-        bi = bi.at[:, :, idx_a].add(val[:, :, a_i, :].imag, mode="drop", unique_indices=True)
-        return (br, bi), None
+        v_a = val[:, :, a_i, :]
+        return (
+            buf[0].at[:, :, idx_a].add(v_a.real, mode="drop", unique_indices=True),
+            buf[1].at[:, :, idx_a].add(v_a.imag, mode="drop", unique_indices=True),
+        ), None
 
-    (p_re, p_im), _ = lax.scan(
-        _add_c,
-        (jnp.zeros((nb, ns, n_r), dtype=jnp.float64), jnp.zeros((nb, ns, n_r), dtype=jnp.float64)),
-        a_sched,
-    )
+    z0 = jnp.zeros((nb, ns, n_r), dtype=jnp.float64)
+    (p_re, p_im), _ = lax.scan(_add_c, (z0, z0), a_sched)
     return lax.complex(p_re, p_im)
 
 
 def _apply_vnl_streamed(psi_flat, k_crys, proj_t, *, n_r: int, real_gamma: bool, a_chunk: int):
     """Stream sharded ``proj_t`` in ``<= 64 MiB`` atom chunks across ``('x', 'y')``."""
-    idx_own, pos_own, beta_own, coup_own, cnt_own = proj_t
-    n_own = int(idx_own.shape[0])
+    n_own = int(proj_t[0].shape[0])
     nb, ns = int(psi_flat.shape[0]), int(psi_flat.shape[1])
     chunk = min(n_own, max(1, int(a_chunk)))
     n_chunks = -(-n_own // chunk)
     pad = n_chunks * chunk - n_own
 
-    def _chunkify(a, val=0):
+    def _chunkify(a, val):
         if pad > 0:
             a = jnp.pad(a, [(0, pad)] + [(0, 0)] * (a.ndim - 1), constant_values=val)
         return a.reshape(n_chunks, chunk, *a.shape[1:])
 
-    idx_c = _chunkify(idx_own, 0)
-    pos_c = _chunkify(pos_own, 0.0)
-    beta_c = _chunkify(beta_own, 0.0)
-    coup_c = _chunkify(coup_own, 0.0)
-    cnt_c = _chunkify(cnt_own, 0)
+    chunks = tuple(_chunkify(a, v) for a, v in zip(proj_t, (0, 0.0, 0.0, 0.0, 0)))
 
     def _step(p_acc, args):
         ic, pc, bc, cc, nc = args
-        idx_g = lax.all_gather(ic, ("x", "y"), axis=0, tiled=True)
-        beta_g = lax.all_gather(bc, ("x", "y"), axis=0, tiled=True)
-        coup_g = lax.all_gather(cc, ("x", "y"), axis=0, tiled=True)
-        cnt_g = lax.all_gather(nc, ("x", "y"), axis=0, tiled=True)
-        pos_g = None if real_gamma else lax.all_gather(pc, ("x", "y"), axis=0, tiled=True)
+        ag = lambda x: lax.all_gather(x, ("x", "y"), axis=0, tiled=True)
         dp = _apply_vnl_gathered(
-            psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g,
+            psi_flat, k_crys, ag(ic), None if real_gamma else ag(pc), ag(bc), ag(cc), ag(nc),
             n_r=n_r, real_gamma=real_gamma,
         )
         return p_acc + dp, None
 
-    init_dtype = jnp.float64 if real_gamma else jnp.complex128
-    p_out, _ = lax.scan(_step, jnp.zeros((nb, ns, n_r), dtype=init_dtype), (idx_c, pos_c, beta_c, coup_c, cnt_c))
-    return p_out
+    init = jnp.zeros((nb, ns, n_r), dtype=(jnp.float64 if real_gamma else jnp.complex128))
+    return lax.scan(_step, init, chunks)[0]
 
 
 def _orbital_functions_sharded(
@@ -468,11 +369,18 @@ def _proj_mode_and_chunk(ham: btm.Hamiltonian, mesh: Mesh) -> tuple[str, int]:
     return "replicated", 0
 
 
+def _ham_specs_for_mode(proj_mode: str):
+    if proj_mode == "none":
+        return (P(), P(), P(), P())
+    if proj_mode == "replicated":
+        return (P(), P(), P(), (P(), P(), P(), P(), P()))
+    return (P(), P(), P(), (_AT_SHARD_2D, _AT_SHARD_3D, _AT_SHARD_3D, _AT_SHARD_5D, _AT_SHARD_1D))
+
+
 def _pack_ham_for_shard_map(ham: btm.Hamiltonian, mesh: Mesh, proj_mode: str):
-    """Pack ``ham`` into a mesh-replicated/sharded tuple matching ``shard_map`` ``in_specs``."""
+    """Pack ``ham`` into a mesh-replicated/sharded tuple matching :func:`_ham_specs_for_mode`."""
     from common.collectives import device_put_process_local, put_local_device_shards
-    rep = NamedSharding(mesh, P())
-    local_devs = list(mesh.local_devices)
+    rep, local_devs = NamedSharding(mesh, P()), list(mesh.local_devices)
 
     def _rep(a):
         if isinstance(a, jax.Array):
@@ -481,19 +389,15 @@ def _pack_ham_for_shard_map(ham: btm.Hamiltonian, mesh: Mesh, proj_mode: str):
                 return a
             if len(local_devs) == 1:
                 return put_local_device_shards(a.shape, rep, [(local_devs[0], a)])
-            return device_put_process_local(np.asarray(a), rep)
         return device_put_process_local(np.asarray(a), rep)
 
     base = (_rep(ham.g_cart), _rep(ham.cart), _rep(ham.v_scf))
     if proj_mode == "none":
-        return (*base, None), (P(), P(), P(), P())
-    if proj_mode == "replicated":
-        pr = ham.projectors
-        p_t = (_rep(pr.index), _rep(pr.position), _rep(pr.beta), _rep(pr.coupling), _rep(pr.cover))
-        return (*base, p_t), (P(), P(), P(), (P(), P(), P(), P(), P()))
+        return (*base, None)
     pr = ham.projectors
-    p_t = (pr.index, pr.position, pr.beta, pr.coupling, pr.counts)
-    return (*base, p_t), (P(), P(), P(), (_AT_SHARD_2D, _AT_SHARD_3D, _AT_SHARD_3D, _AT_SHARD_5D, _AT_SHARD_1D))
+    if proj_mode == "replicated":
+        return (*base, (_rep(pr.index), _rep(pr.position), _rep(pr.beta), _rep(pr.coupling), _rep(pr.cover)))
+    return (*base, (pr.index, pr.position, pr.beta, pr.coupling, pr.counts))
 
 
 def _eval_orbital_functions_in_smap(
@@ -506,10 +410,7 @@ def _eval_orbital_functions_in_smap(
             coeff, index, k_crys, eps, g_cart, cart, v_scf, proj_t,
             plan=plan, real_gamma=pair_real, a_chunk=a_chunk, hoisted_proj=hoisted_proj,
         )
-    if proj_mode == "replicated":
-        proj_obj = btm.Projectors(*proj_t)
-    else:
-        proj_obj = None
+    proj_obj = btm.Projectors(*proj_t) if proj_mode == "replicated" else None
     return btm.orbital_functions(
         coeff, index, k_crys, eps, btm.Hamiltonian(g_cart, cart, v_scf, proj_obj),
         plan=plan, real_gamma=pair_real,
@@ -520,69 +421,69 @@ def _eval_orbital_functions_in_smap(
 # Compiled shard_map programs on band_sphere_spec()
 # ---------------------------------------------------------------------------
 
+def _hoist_proj_and_tile_bands(
+    ham_t, psi_chunk, eps_chunk, *, n_bchunks: int, bw: int, nb_loc: int,
+    proj_mode: str, pair_real: bool, w_chunk=None,
+):
+    """Shared scan setup inside ``shard_map``: hoist small sharded projectors and tile ``(k, band)``."""
+    hoisted_proj = None
+    if proj_mode == "sharded_hoisted":
+        ic, pc, bc, cc, nc = ham_t[3]
+        ag = lambda x: lax.all_gather(x, ("x", "y"), axis=0, tiled=True)
+        hoisted_proj = (ag(ic), None if pair_real else ag(pc), ag(bc), ag(cc), ag(nc))
+    k_c, _, ns, ngk = (int(d) for d in psi_chunk.shape)
+    pad_b = n_bchunks * bw - nb_loc
+    if pad_b > 0:
+        psi_chunk = jnp.pad(psi_chunk, ((0, 0), (0, pad_b), (0, 0), (0, 0)))
+        eps_chunk = jnp.pad(eps_chunk, ((0, 0), (0, pad_b)))
+        if w_chunk is not None:
+            w_chunk = jnp.pad(w_chunk, ((0, 0), (0, 0), (0, pad_b)))
+    psi_tiles = psi_chunk.reshape(k_c * n_bchunks, bw, ns, ngk)
+    eps_tiles = eps_chunk.reshape(k_c * n_bchunks, bw)
+    k_of_step = lax.optimization_barrier(jnp.repeat(jnp.arange(k_c, dtype=jnp.int32), n_bchunks))
+    if w_chunk is None:
+        return hoisted_proj, psi_tiles, eps_tiles, k_of_step
+    w_tiles = jnp.transpose(w_chunk.reshape(int(w_chunk.shape[0]), k_c * n_bchunks, bw), (1, 0, 2))
+    return hoisted_proj, psi_tiles, eps_tiles, w_tiles, k_of_step
+
+
+def _gather_band_values(out_steps, k_c: int, n_bchunks: int, bw: int, nb_loc: int, n_req: int):
+    """Gather scanned per-band values ``(k_c*n_bchunks, n_e, bw)`` -> replicated ``(n_e, k_c, n_req)``."""
+    n_e = int(out_steps.shape[1])
+    loc_b = jnp.transpose(out_steps.reshape(k_c, n_bchunks, n_e, bw), (1, 3, 2, 0)).reshape(
+        n_bchunks * bw, n_e, k_c)[:nb_loc]
+    all_b = lax.all_gather(loc_b, ("x", "y"), axis=0, tiled=True)
+    return jnp.transpose(all_b[:int(n_req)], (1, 2, 0))
+
+
 @lru_cache(maxsize=16)
 def _tables_chunk_scan_program(
-    mesh: Mesh,
-    plan,
-    n_sets: int,
-    n_bchunks: int,
-    bw: int,
-    nb_loc: int,
-    has_at: bool,
-    n_at_pad_mesh: int,
-    proj_mode: str,
-    a_chunk: int,
-    pair_real: bool,
+    mesh: Mesh, plan, n_sets: int, n_bchunks: int, bw: int, nb_loc: int,
+    has_at: bool, n_at_pad_mesh: int, proj_mode: str, a_chunk: int, pair_real: bool,
 ):
     """Compiled ``shard_map`` + ``lax.scan`` over ``(k, bchunk)`` directly on ``band_sphere_spec()``."""
     from common.wfn_layout import band_sphere_spec
     from lxkit import all_to_all
 
     p_sz = int(mesh.size)
-    pad_b = n_bchunks * bw - nb_loc
 
-    def local(acc_in, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t, at_idx_override):
-        theta_c, spill_c, diag_abs_c, diag_sq_c = acc_in
-        # psi_chunk: (k_c, nb_loc, ns, ngkmax), eps_chunk: (k_c, nb_loc), w_chunk: (n_sets, k_c, nb_loc)
-        k_c = int(psi_chunk.shape[0])
-        ns = int(psi_chunk.shape[2])
-        ngk = int(psi_chunk.shape[3])
-
-        hoisted_proj = None
-        if proj_mode == "sharded_hoisted":
-            ic, pc, bc, cc, nc = ham_t[3]
-            idx_g = lax.all_gather(ic, ("x", "y"), axis=0, tiled=True)
-            beta_g = lax.all_gather(bc, ("x", "y"), axis=0, tiled=True)
-            coup_g = lax.all_gather(cc, ("x", "y"), axis=0, tiled=True)
-            cnt_g = lax.all_gather(nc, ("x", "y"), axis=0, tiled=True)
-            pos_g = None if pair_real else lax.all_gather(pc, ("x", "y"), axis=0, tiled=True)
-            hoisted_proj = (idx_g, pos_g, beta_g, coup_g, cnt_g)
-
+    def local_wrapped(acc_in, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t):
+        k_c, ns = int(psi_chunk.shape[0]), int(psi_chunk.shape[2])
+        hoisted_proj, psi_tiles, eps_tiles, w_tiles, k_of_step = _hoist_proj_and_tile_bands(
+            ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc,
+            proj_mode=proj_mode, pair_real=pair_real, w_chunk=w_chunk,
+        )
         at_all = None
         if has_at:
             if proj_mode == "sharded_hoisted":
                 at_all = hoisted_proj[0]
             elif proj_mode == "sharded_stream":
                 at_all = lax.all_gather(ham_t[3][0], ("x", "y"), axis=0, tiled=True)
-            elif proj_mode == "replicated":
-                at_all = ham_t[3][0]
             else:
-                at_all = at_idx_override
+                at_all = ham_t[3][0]
             pad_at = int(n_at_pad_mesh) - int(at_all.shape[0])
             if pad_at > 0:
                 at_all = jnp.pad(at_all, ((0, pad_at), (0, 0)))
-
-        # Pad nb_loc -> n_bchunks * bw once and reshape to (k_c, n_bchunks, bw, ...).
-        if pad_b > 0:
-            psi_p = jnp.pad(psi_chunk, ((0, 0), (0, pad_b), (0, 0), (0, 0)))
-            eps_p = jnp.pad(eps_chunk, ((0, 0), (0, pad_b)))
-            w_p = jnp.pad(w_chunk, ((0, 0), (0, 0), (0, pad_b)))
-        else:
-            psi_p, eps_p, w_p = psi_chunk, eps_chunk, w_chunk
-        psi_tiles = psi_p.reshape(k_c * n_bchunks, bw, ns, ngk)
-        eps_tiles = eps_p.reshape(k_c * n_bchunks, bw)
-        w_tiles = jnp.transpose(w_p.reshape(n_sets, k_c * n_bchunks, bw), (1, 0, 2))
-        k_of_step = lax.optimization_barrier(jnp.repeat(jnp.arange(k_c, dtype=jnp.int32), n_bchunks))
 
         def _step(carry, args):
             th, sp, da, dq = carry
@@ -594,69 +495,42 @@ def _tables_chunk_scan_program(
             )
             th_new, sp_new = btm.add_tables(th, sp, g, w_step)
             left = btm.remainder(g)
-            if pair_real:
-                diag = jnp.sum(jnp.mean(g[0] * left, axis=-1), axis=-1)
-            else:
-                diag = jnp.sum(jnp.mean(g[0].real * left.real + g[0].imag * left.imag, axis=-1), axis=-1)
+            prod = g[0] * left if pair_real else (g[0].real * left.real + g[0].imag * left.imag)
+            diag = jnp.sum(jnp.mean(prod, axis=-1), axis=-1)
             abs_w = jnp.abs(w_step)
-            da_new = da + abs_w @ jnp.abs(diag)
-            dq_new = dq + abs_w @ (diag * diag)
+            nxt = (th_new, sp_new, da + abs_w @ jnp.abs(diag), dq + abs_w @ (diag * diag))
             if not has_at:
-                return (th_new, sp_new, da_new, dq_new), None
-            psi_at = jnp.take(g[0], at_all, axis=-1)                    # (bw, ns, n_at_pad_mesh, n_s)
-            rem_at = jnp.take(left, at_all, axis=-1)
-            vals = jnp.transpose(jnp.stack([psi_at, rem_at], axis=0), (3, 0, 1, 2, 4))
-            if p_sz == 1:
-                u_step = vals                                           # (n_at_pad_mesh, 2, bw, ns, n_s)
-            else:
-                u_step = all_to_all(vals, ("x", "y"), split_axis=0, concat_axis=2, tiled=True)
-            return (th_new, sp_new, da_new, dq_new), u_step
+                return nxt, None
+            vals = jnp.transpose(
+                jnp.stack([jnp.take(g[0], at_all, axis=-1), jnp.take(left, at_all, axis=-1)], axis=0),
+                (3, 0, 1, 2, 4),
+            )
+            u_step = vals if p_sz == 1 else all_to_all(vals, ("x", "y"), split_axis=0, concat_axis=2, tiled=True)
+            return nxt, u_step
 
-        acc_out, u_steps = lax.scan(
-            _step, (theta_c, spill_c, diag_abs_c, diag_sq_c),
-            (psi_tiles, eps_tiles, w_tiles, k_of_step),
-        )
+        a0 = tuple(x[0] for x in acc_in)
+        a1, u_steps = lax.scan(_step, a0, (psi_tiles, eps_tiles, w_tiles, k_of_step))
+        acc_out = tuple(x[None] for x in a1)
         if not has_at:
             return acc_out, None
-        # u_steps: (k_c * n_bchunks, n_own_mesh, 2, p_sz * bw, ns, n_s)
-        n_own_m = int(u_steps.shape[1])
-        n_s_u = int(u_steps.shape[5])
+        n_own_m, n_s_u = int(u_steps.shape[1]), int(u_steps.shape[5])
         u_re = u_steps.reshape(k_c, n_bchunks, n_own_m, 2, p_sz, bw, ns, n_s_u)
-        # Reorder to (n_own_m, 2, p_sz, k_c, n_bchunks, bw, ns, n_s_u) -> slot order ((r*n_k + k)*n_bchunks + c)*bw + j
+        # Reorder to slot order ((r*n_k + k)*n_bchunks + c)*bw + j
         u_out = jnp.transpose(u_re, (2, 3, 4, 0, 1, 5, 6, 7)).reshape(
             n_own_m, 2, p_sz, k_c * n_bchunks * bw, ns, n_s_u)
         return acc_out, u_out
 
-    ham_spec = _ham_specs_for_mode(proj_mode)
     acc_spec = (P(("x", "y"), None, None, None, None), _RANKS, _RANKS, _RANKS)
-    # Use leading rank axis on acc_in so donate_argnums=0 works cleanly in shard_map.
-    def local_wrapped(acc_in, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t, at_idx_override):
-        a0 = (acc_in[0][0], acc_in[1][0], acc_in[2][0], acc_in[3][0])
-        a1, u1 = local(a0, psi_chunk, idx_chunk, k_chunk, eps_chunk, w_chunk, ham_t, at_idx_override)
-        return (a1[0][None], a1[1][None], a1[2][None], a1[3][None]), u1
-
     u_out_spec = P(("x", "y"), None, None, None, None, None) if has_at else P()
     return jax.jit(
         shard_map(
             local_wrapped, mesh=mesh,
-            in_specs=(
-                acc_spec, band_sphere_spec(), P(), P(),
-                P(None, ("x", "y")), P(None, None, ("x", "y")),
-                ham_spec, P(),
-            ),
-            out_specs=(acc_spec, u_out_spec),
-            check_vma=False,
+            in_specs=(acc_spec, band_sphere_spec(), P(), P(),
+                      P(None, ("x", "y")), P(None, None, ("x", "y")), _ham_specs_for_mode(proj_mode)),
+            out_specs=(acc_spec, u_out_spec), check_vma=False,
         ),
         donate_argnums=(0,),
     )
-
-
-def _ham_specs_for_mode(proj_mode: str):
-    if proj_mode == "none":
-        return (P(), P(), P(), P())
-    if proj_mode == "replicated":
-        return (P(), P(), P(), (P(), P(), P(), P(), P()))
-    return (P(), P(), P(), (_AT_SHARD_2D, _AT_SHARD_3D, _AT_SHARD_3D, _AT_SHARD_5D, _AT_SHARD_1D))
 
 
 @lru_cache(maxsize=8)
@@ -745,44 +619,17 @@ def _reduce_tables_to_g_program(mesh: Mesh, g_grid, n_sets: int):
 
 @lru_cache(maxsize=16)
 def _values_rbox_scan_program(
-    mesh: Mesh,
-    plan,
-    n_bchunks: int,
-    bw: int,
-    nb_loc: int,
-    n_req: int,
-    proj_mode: str,
-    a_chunk: int,
-    pair_real: bool,
+    mesh: Mesh, plan, n_bchunks: int, bw: int, nb_loc: int, n_req: int,
+    proj_mode: str, a_chunk: int, pair_real: bool,
 ):
     """Evaluate :func:`btm.table_values` directly on ``band_sphere_spec()`` (1 band gather per k-chunk)."""
     from common.wfn_layout import band_sphere_spec
 
-    pad_b = n_bchunks * bw - nb_loc
-
     def local(pull, psi_chunk, idx_chunk, k_chunk, eps_chunk, ham_t):
-        k_c = int(psi_chunk.shape[0])
-        ns = int(psi_chunk.shape[2])
-        ngk = int(psi_chunk.shape[3])
-
-        hoisted_proj = None
-        if proj_mode == "sharded_hoisted":
-            ic, pc, bc, cc, nc = ham_t[3]
-            idx_g = lax.all_gather(ic, ("x", "y"), axis=0, tiled=True)
-            beta_g = lax.all_gather(bc, ("x", "y"), axis=0, tiled=True)
-            coup_g = lax.all_gather(cc, ("x", "y"), axis=0, tiled=True)
-            cnt_g = lax.all_gather(nc, ("x", "y"), axis=0, tiled=True)
-            pos_g = None if pair_real else lax.all_gather(pc, ("x", "y"), axis=0, tiled=True)
-            hoisted_proj = (idx_g, pos_g, beta_g, coup_g, cnt_g)
-
-        if pad_b > 0:
-            psi_p = jnp.pad(psi_chunk, ((0, 0), (0, pad_b), (0, 0), (0, 0)))
-            eps_p = jnp.pad(eps_chunk, ((0, 0), (0, pad_b)))
-        else:
-            psi_p, eps_p = psi_chunk, eps_chunk
-        psi_tiles = psi_p.reshape(k_c * n_bchunks, bw, ns, ngk)
-        eps_tiles = eps_p.reshape(k_c * n_bchunks, bw)
-        k_of_step = lax.optimization_barrier(jnp.repeat(jnp.arange(k_c, dtype=jnp.int32), n_bchunks))
+        hoisted_proj, psi_tiles, eps_tiles, k_of_step = _hoist_proj_and_tile_bands(
+            ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc,
+            proj_mode=proj_mode, pair_real=pair_real,
+        )
 
         def _step(_, args):
             c_step, e_step, k_i = args
@@ -791,15 +638,10 @@ def _values_rbox_scan_program(
                 plan=plan, proj_mode=proj_mode, a_chunk=a_chunk,
                 pair_real=pair_real, hoisted_proj=hoisted_proj,
             )
-            return None, btm.table_values(pull, g)                      # (n_e, bw)
+            return None, btm.table_values(pull, g)
 
         _, out_steps = lax.scan(_step, None, (psi_tiles, eps_tiles, k_of_step))
-        n_e = int(out_steps.shape[1])
-        # (k_c, n_bchunks, n_e, bw) -> (nb_loc, n_e, k_c)
-        loc_b = jnp.transpose(out_steps.reshape(k_c, n_bchunks, n_e, bw), (1, 3, 2, 0)).reshape(
-            n_bchunks * bw, n_e, k_c)[:nb_loc]
-        all_b = lax.all_gather(loc_b, ("x", "y"), axis=0, tiled=True)   # (nb_pad, n_e, k_c)
-        return jnp.transpose(all_b[:int(n_req)], (1, 2, 0))             # (n_e, k_c, n_req)
+        return _gather_band_values(out_steps, int(psi_chunk.shape[0]), n_bchunks, bw, nb_loc, n_req)
 
     return jax.jit(shard_map(
         local, mesh=mesh,
@@ -810,77 +652,35 @@ def _values_rbox_scan_program(
 
 @lru_cache(maxsize=16)
 def _values_from_g_scan_program(
-    mesh: Mesh,
-    plan,
-    g_grid,
-    n_bchunks: int,
-    bw: int,
-    nb_loc: int,
-    n_req: int,
-    proj_mode: str,
-    a_chunk: int,
-    pair_real: bool,
-    pairs_per_chunk: int,
+    mesh: Mesh, plan, g_grid, n_bchunks: int, bw: int, nb_loc: int, n_req: int,
+    proj_mode: str, a_chunk: int, pair_real: bool, pairs_per_chunk: int,
 ):
-    """Stream sharded ``table_eval_G (n_2z_pad, 2, 5, 16)`` in ``<= 8``-channel chunks directly against ``g``.
-
-    Never materializes the monolithic ``(2, 5, 16, n_r)`` real-space tensor (20x smaller peak HBM
-    on large supercells!).
-    """
+    """Stream sharded ``table_eval_G (n_2z_pad, 2, 5, 16)`` in ``<= 8``-channel chunks directly against ``g``."""
     from common.wfn_layout import band_sphere_spec
     from .band_tail_fields import _G_TABLES_SPEC, _real_rows_to_paired_complex
 
-    plan_2z = g_grid.sphere_plan_2z
-    n_r = g_grid.n_r
-    pad_b = n_bchunks * bw - nb_loc
-    n_pairs_tot = btm.N_LEFT * btm.N_ORB                                # 80
+    plan_2z, n_r = g_grid.sphere_plan_2z, g_grid.n_r
+    n_pairs_tot = btm.N_LEFT * btm.N_ORB
     p_blk = max(1, min(n_pairs_tot, int(pairs_per_chunk)))
     n_p_chunks = -(-n_pairs_tot // p_blk)
     pad_p = n_p_chunks * p_blk - n_pairs_tot
-    i_flat = np.repeat(np.arange(btm.N_LEFT, dtype=np.int32), btm.N_ORB)
-    j_flat = np.tile(np.arange(btm.N_ORB, dtype=np.int32), btm.N_LEFT)
-    if pad_p > 0:
-        i_flat = np.pad(i_flat, (0, pad_p), constant_values=0)
-        j_flat = np.pad(j_flat, (0, pad_p), constant_values=0)
-    i_chunks_np = i_flat.reshape(n_p_chunks, p_blk)
-    j_chunks_np = j_flat.reshape(n_p_chunks, p_blk)
+    i_flat = np.pad(np.repeat(np.arange(btm.N_LEFT, dtype=np.int32), btm.N_ORB), (0, pad_p))
+    j_flat = np.pad(np.tile(np.arange(btm.N_ORB, dtype=np.int32), btm.N_LEFT), (0, pad_p))
+    i_chunks_np, j_chunks_np = i_flat.reshape(n_p_chunks, p_blk), j_flat.reshape(n_p_chunks, p_blk)
     live_p_np = (np.arange(n_p_chunks * p_blk) < n_pairs_tot).reshape(n_p_chunks, p_blk).astype(np.float64)
 
     def local(table_g, g_tables, psi_chunk, idx_chunk, k_chunk, eps_chunk, ham_t):
-        k_c = int(psi_chunk.shape[0])
-        ns = int(psi_chunk.shape[2])
-        ngk = int(psi_chunk.shape[3])
-        n_loc = int(table_g.shape[0])
-
-        hoisted_proj = None
-        if proj_mode == "sharded_hoisted":
-            ic, pc, bc, cc, nc = ham_t[3]
-            idx_g = lax.all_gather(ic, ("x", "y"), axis=0, tiled=True)
-            beta_g = lax.all_gather(bc, ("x", "y"), axis=0, tiled=True)
-            coup_g = lax.all_gather(cc, ("x", "y"), axis=0, tiled=True)
-            cnt_g = lax.all_gather(nc, ("x", "y"), axis=0, tiled=True)
-            pos_g = None if pair_real else lax.all_gather(pc, ("x", "y"), axis=0, tiled=True)
-            hoisted_proj = (idx_g, pos_g, beta_g, coup_g, cnt_g)
-
-        # Reorder table_g: (n_loc, 2, 5, 16) -> (n_p_chunks, n_loc, p_blk * 2) so pair m holds (e=0, e=1).
+        k_c, ns, n_loc = int(psi_chunk.shape[0]), int(psi_chunk.shape[2]), int(table_g.shape[0])
+        hoisted_proj, psi_tiles, eps_tiles, k_of_step = _hoist_proj_and_tile_bands(
+            ham_t, psi_chunk, eps_chunk, n_bchunks=n_bchunks, bw=bw, nb_loc=nb_loc,
+            proj_mode=proj_mode, pair_real=pair_real,
+        )
         tg_p = jnp.transpose(table_g, (0, 2, 3, 1)).reshape(n_loc, n_pairs_tot, 2)
         if pad_p > 0:
             tg_p = jnp.pad(tg_p, ((0, 0), (0, pad_p), (0, 0)))
-        tg_chunks = jnp.transpose(
-            tg_p.reshape(n_loc, n_p_chunks, p_blk * 2), (1, 0, 2))      # (n_p_chunks, n_loc, 2*p_blk)
+        tg_chunks = jnp.transpose(tg_p.reshape(n_loc, n_p_chunks, p_blk * 2), (1, 0, 2))
         cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
-        i_chunks = jnp.asarray(i_chunks_np)
-        j_chunks = jnp.asarray(j_chunks_np)
-        live_p = jnp.asarray(live_p_np)
-
-        if pad_b > 0:
-            psi_p = jnp.pad(psi_chunk, ((0, 0), (0, pad_b), (0, 0), (0, 0)))
-            eps_p = jnp.pad(eps_chunk, ((0, 0), (0, pad_b)))
-        else:
-            psi_p, eps_p = psi_chunk, eps_chunk
-        psi_tiles = psi_p.reshape(k_c * n_bchunks, bw, ns, ngk)
-        eps_tiles = eps_p.reshape(k_c * n_bchunks, bw)
-        k_of_step = lax.optimization_barrier(jnp.repeat(jnp.arange(k_c, dtype=jnp.int32), n_bchunks))
+        ch_sched = (tg_chunks, jnp.asarray(i_chunks_np), jnp.asarray(j_chunks_np), jnp.asarray(live_p_np))
 
         def _step(_, args):
             c_step, e_step, k_i = args
@@ -888,48 +688,33 @@ def _values_from_g_scan_program(
                 c_step, idx_chunk[k_i], k_chunk[k_i], e_step, ham_t,
                 plan=plan, proj_mode=proj_mode, a_chunk=a_chunk,
                 pair_real=pair_real, hoisted_proj=hoisted_proj,
-            )                                                           # (16, bw, ns, n_r)
+            )
             is_c = jnp.iscomplexobj(g)
 
             def _ch_step(val_acc, ch_args):
                 blk_g, ic_p, jc_p, lm_p = ch_args
-                z_loc = _real_rows_to_paired_complex(blk_g, g_tables.partner_loc)   # (n_loc, p_blk)
-                z_all = lax.all_gather(z_loc, ("x", "y"), axis=0, tiled=True)       # (n_2z_pad, p_blk)
-                box = plan_2z.scatter_to_compact(
-                    jnp.swapaxes(z_all, 0, 1), cell_all, compact_index=True)
+                z_all = lax.all_gather(_real_rows_to_paired_complex(blk_g, g_tables.partner_loc),
+                                       ("x", "y"), axis=0, tiled=True)
+                box = plan_2z.scatter_to_compact(jnp.swapaxes(z_all, 0, 1), cell_all, compact_index=True)
                 rc = plan_2z.compact_to_rbox(box, norm="forward").reshape(p_blk, n_r)
-                p_r = jnp.stack([rc.real, rc.imag], axis=1) * lm_p[:, None, None]   # (p_blk, 2, n_r)
-                gi = g[ic_p]                                                        # (p_blk, bw, ns, n_r)
-                gj = g[jc_p]
-                if is_c:
-                    prod = sum(
-                        gi[:, :, sp, :].real * gj[:, :, sp, :].real
-                        + gi[:, :, sp, :].imag * gj[:, :, sp, :].imag
-                        for sp in range(ns)
-                    )
-                else:
-                    prod = sum(gi[:, :, sp, :] * gj[:, :, sp, :] for sp in range(ns))
-                delta = jnp.einsum("per,pbr->eb", p_r, prod)
-                return val_acc + delta, None
+                p_r = jnp.stack([rc.real, rc.imag], axis=1) * lm_p[:, None, None]
+                gi, gj = g[ic_p], g[jc_p]
+                prod = sum(
+                    (gi[:, :, sp, :].real * gj[:, :, sp, :].real + gi[:, :, sp, :].imag * gj[:, :, sp, :].imag)
+                    if is_c else (gi[:, :, sp, :] * gj[:, :, sp, :])
+                    for sp in range(ns)
+                )
+                return val_acc + jnp.einsum("per,pbr->eb", p_r, prod), None
 
-            val_out, _ = lax.scan(
-                _ch_step, jnp.zeros((2, bw), dtype=jnp.float64),
-                (tg_chunks, i_chunks, j_chunks, live_p),
-            )
-            return None, val_out
+            return None, lax.scan(_ch_step, jnp.zeros((2, bw), dtype=jnp.float64), ch_sched)[0]
 
         _, out_steps = lax.scan(_step, None, (psi_tiles, eps_tiles, k_of_step))
-        loc_b = jnp.transpose(out_steps.reshape(k_c, n_bchunks, 2, bw), (1, 3, 2, 0)).reshape(
-            n_bchunks * bw, 2, k_c)[:nb_loc]
-        all_b = lax.all_gather(loc_b, ("x", "y"), axis=0, tiled=True)
-        return jnp.transpose(all_b[:int(n_req)], (1, 2, 0))             # (2, k_c, n_req)
+        return _gather_band_values(out_steps, k_c, n_bchunks, bw, nb_loc, n_req)
 
     return jax.jit(shard_map(
         local, mesh=mesh,
-        in_specs=(
-            P(("x", "y"), None, None, None), _G_TABLES_SPEC,
-            band_sphere_spec(), P(), P(), P(None, ("x", "y")), _ham_specs_for_mode(proj_mode),
-        ),
+        in_specs=(P(("x", "y"), None, None, None), _G_TABLES_SPEC,
+                  band_sphere_spec(), P(), P(), P(None, ("x", "y")), _ham_specs_for_mode(proj_mode)),
         out_specs=P(), check_vma=False,
     ))
 
@@ -939,16 +724,8 @@ def _values_from_g_scan_program(
 # ---------------------------------------------------------------------------
 
 def _try_peek_retained_psi_g(
-    wfn,
-    *,
-    n_req: int,
-    n_k: int,
-    nspinor: int,
-    ngkmax: int,
-    k_spec,
-    k_vecs: np.ndarray,
-    index: np.ndarray,
-    mesh: Mesh,
+    wfn, *, n_req: int, n_k: int, nspinor: int, ngkmax: int,
+    k_spec, k_vecs: np.ndarray, index: np.ndarray, mesh: Mesh,
 ):
     """Path A: non-destructively reuse Stage 1's retained ``psi_G`` directly on ``band_sphere_spec()``."""
     from common.collectives import device_put_process_local
@@ -959,16 +736,10 @@ def _try_peek_retained_psi_g(
 
     if wfn is None or not isinstance(mesh, Mesh):
         return None
-    want_spec = band_sphere_spec()
-    multi = int(mesh.size) > 1
+    want_spec, multi = band_sphere_spec(), int(mesh.size) > 1
     retained = peek_retained_occupied_psi_G(
-        wfn_path=wfn,
-        min_nb=int(n_req),
-        k_spec=k_spec,
-        n_k=int(n_k),
-        mesh=(mesh if multi else None),
-        nspinor=int(nspinor),
-        ngkmax=int(ngkmax),
+        wfn_path=wfn, min_nb=int(n_req), k_spec=k_spec, n_k=int(n_k),
+        mesh=(mesh if multi else None), nspinor=int(nspinor), ngkmax=int(ngkmax),
         expected_spec=(want_spec if multi else None),
     )
     if retained is None:
@@ -977,48 +748,32 @@ def _try_peek_retained_psi_g(
     keep_ret = False
     try:
         sh = getattr(psi_ret, "sharding", None)
-        mesh_ok = (int(mesh.size) == 1) or (
-            getattr(sh, "mesh", None) == mesh and getattr(sh, "spec", None) == want_spec
-        )
-        shape_ok = (
-            int(nb_ret) >= int(n_req)
-            and int(psi_ret.shape[2]) == int(nspinor)
-            and int(psi_ret.shape[3]) == int(ngkmax)
-        )
-        k_match = False
-        k_rows = None
+        mesh_ok = (not multi) or (getattr(sh, "mesh", None) == mesh and getattr(sh, "spec", None) == want_spec)
+        shape_ok = int(nb_ret) >= int(n_req) and int(psi_ret.shape[2]) == int(nspinor) and int(psi_ret.shape[3]) == int(ngkmax)
+        k_match, k_rows = False, None
         if mesh_ok and shape_ok:
             if k_spec == k_dom_ret and int(psi_ret.shape[0]) == int(n_k):
                 k_match = True
             elif k_dom_ret == "ibz" and getattr(k_spec, "rows", None) is not None:
                 cand = np.asarray(k_spec.rows, dtype=np.int32)
-                if int(cand.size) == int(n_k) and (
-                    int(cand.size) == 0 or int(cand.max()) < int(psi_ret.shape[0])
-                ):
-                    k_rows = cand
-                    k_match = True
-            elif (k_dom_ret == "ibz" and k_spec == "full_bz"
-                  and int(n_k) == 1 and int(psi_ret.shape[0]) == 1):
-                if (np.allclose(k_vecs, np.asarray(wfn.kvecs(k="ibz"), float), atol=1.0e-12)
-                        and np.array_equal(index, np.asarray(wfn.box_index(k="ibz"), np.int32))):
-                    k_match = True
+                if int(cand.size) == int(n_k) and (cand.size == 0 or int(cand.max()) < int(psi_ret.shape[0])):
+                    k_rows, k_match = cand, True
+            elif (k_dom_ret == "ibz" and k_spec == "full_bz" and int(n_k) == 1 and int(psi_ret.shape[0]) == 1
+                  and np.allclose(k_vecs, np.asarray(wfn.kvecs(k="ibz"), float), atol=1.0e-12)
+                  and np.array_equal(index, np.asarray(wfn.box_index(k="ibz"), np.int32))):
+                k_match = True
         if not k_match:
             return None
         nb_pad = int(padded_axis(int(n_req), int(mesh.size), name="band_tail.bands").carrier)
-        if k_rows is None and int(psi_ret.shape[1]) == nb_pad and int(nb_ret) == int(n_req):
-            if getattr(sh, "mesh", None) == mesh and getattr(sh, "spec", None) == want_spec:
-                keep_ret = True
-                return psi_ret
-        k_rows_dev = (
-            None if k_rows is None
-            else device_put_process_local(k_rows, NamedSharding(mesh, P()))
-        )
+        if (k_rows is None and int(psi_ret.shape[1]) == nb_pad and int(nb_ret) == int(n_req)
+                and getattr(sh, "mesh", None) == mesh and getattr(sh, "spec", None) == want_spec):
+            keep_ret = True
+            return psi_ret
+        k_rows_dev = None if k_rows is None else device_put_process_local(k_rows, NamedSharding(mesh, P()))
         try:
-            return trim_retained_psi_G(
-                psi_ret, k_rows_dev, nb_load=int(n_req), nb_pad=nb_pad, mesh=mesh)
+            return trim_retained_psi_G(psi_ret, k_rows_dev, nb_load=int(n_req), nb_pad=nb_pad, mesh=mesh)
         finally:
-            if k_rows_dev is not None:
-                safe_delete(k_rows_dev)
+            safe_delete(k_rows_dev)
     finally:
         if not keep_ret:
             safe_delete(psi_ret)
@@ -1032,49 +787,41 @@ def _load_wfn_band_sharded(wfn, *, n_req: int, k_spec, mesh: Mesh, n_k_expected:
 
     sh = NamedSharding(mesh, band_sphere_spec())
     nb_pad = int(padded_axis(int(n_req), int(mesh.size), name="band_tail.bands").carrier)
+
+    def _pad_and_put(arr):
+        raw = np.asarray(arr, dtype=np.complex128)
+        if int(raw.shape[1]) < nb_pad:
+            raw = np.pad(raw, ((0, 0), (0, nb_pad - int(raw.shape[1])), (0, 0), (0, 0)))
+        return device_put_process_local(np.ascontiguousarray(raw), sh)
+
     if callable(getattr(wfn, "load", None)):
-        # Match WfnLoader's sharding contract: pass PartitionSpec when wfn._mesh matches, else NamedSharding.
         sh_arg = band_sphere_spec() if getattr(wfn, "_mesh", None) == mesh else sh
         try:
             psi = wfn.load(bands=(0, int(n_req)), k=k_spec, sharding=sh_arg, pad_to=nb_pad)
         except TypeError:
             psi = wfn.load(bands=(0, int(n_req)), k=k_spec, sharding=sh_arg)
-        if int(psi.shape[1]) < nb_pad or getattr(psi, "sharding", None) != sh:
-            raw_np = np.asarray(psi, dtype=np.complex128)
-            if int(raw_np.shape[1]) < nb_pad:
-                raw_np = np.pad(raw_np, ((0, 0), (0, nb_pad - int(raw_np.shape[1])), (0, 0), (0, 0)))
-            return device_put_process_local(np.ascontiguousarray(raw_np), sh)
-        return psi
+        return psi if (int(psi.shape[1]) >= nb_pad and getattr(psi, "sharding", None) == sh) else _pad_and_put(psi)
 
-    # Mock WFN fallback for unit tests lacking collective .load(): load_process_local -> band_sphere_spec().
-    k_rows_attr = getattr(k_spec, "rows", None)
-    if k_rows_attr is not None:
+    if getattr(k_spec, "rows", None) is not None:
         k_arg = k_spec
-    elif k_spec == "ibz":
-        from wfn_loader import IBZRows
-        nk_loc = int(n_k_expected) if n_k_expected is not None else int(np.asarray(wfn.kvecs(k="ibz")).shape[0])
-        k_arg = IBZRows(tuple(range(nk_loc)))
-    elif k_spec == "full_bz":
-        nk_loc = int(n_k_expected) if n_k_expected is not None else int(np.asarray(wfn.kvecs(k="full_bz")).shape[0])
-        k_arg = list(range(nk_loc))
+    elif k_spec in ("ibz", "full_bz"):
+        nk_loc = int(n_k_expected) if n_k_expected is not None else int(np.asarray(wfn.kvecs(k=k_spec)).shape[0])
+        if k_spec == "ibz":
+            from wfn_loader import IBZRows
+            k_arg = IBZRows(tuple(range(nk_loc)))
+        else:
+            k_arg = list(range(nk_loc))
     else:
         k_arg = k_spec
-    raw = np.asarray(
-        wfn.load_process_local(bands=(0, int(n_req)), k=k_arg, as_numpy=True),
-        dtype=np.complex128,
-    )
-    nb_pad = int(padded_axis(int(n_req), int(mesh.size), name="band_tail.bands").carrier)
-    if int(raw.shape[1]) < nb_pad:
-        raw = np.pad(raw, ((0, 0), (0, nb_pad - int(raw.shape[1])), (0, 0), (0, 0)))
-    return device_put_process_local(np.ascontiguousarray(raw), sh)
+    return _pad_and_put(wfn.load_process_local(bands=(0, int(n_req)), k=k_arg, as_numpy=True))
 
 
 @dataclass
 class OrbitalBlocks:
     """Band-tail orbital metadata and direct ``band_sphere_spec()`` execution engine.
 
-    Holds **0 host orbital bytes** in production (``own == []``).  ``slot`` runs over
-    ``p_band * n_k * n_bchunks * width`` places in deterministic ``(r, k, c, j)`` order:
+    Parks **0 host orbital bytes**.  ``slot`` runs over ``p_band * n_k * n_bchunks * width``
+    places in deterministic ``(r, k, c, j)`` order:
     ``slot = ((r * n_k + k) * n_bchunks + c) * width + j``, with ``band_of[slot] = -1`` on pad.
     """
 
@@ -1087,7 +834,6 @@ class OrbitalBlocks:
     steps: int
     k_of: np.ndarray
     band_of: np.ndarray
-    own: list = field(default_factory=list)      # legacy synthetic-test hook; always [] in production!
     plan: object = None
     wfn: object = field(default=None, repr=False)
     k_spec: object = field(default="full_bz", repr=False)
@@ -1106,8 +852,7 @@ class OrbitalBlocks:
     def __post_init__(self):
         from common.fft_helpers import SphereBoxPlan
         if self.plan is None:
-            self.plan = SphereBoxPlan.from_box_index(self.index, self.grid) or SphereBoxPlan.full(
-                self.grid)
+            self.plan = SphereBoxPlan.from_box_index(self.index, self.grid) or SphereBoxPlan.full(self.grid)
         if self._compact_index is None:
             self._compact_index = self.plan.compact_box_index_np(self.index)
         if self.n_bands <= 0:
@@ -1124,10 +869,8 @@ class OrbitalBlocks:
         """Delete cached device ``_psi_G``, stacked 2D ``_dev_compact_index_2d``, and ``_dev_k_crys_2d``."""
         from common.host_spill import safe_delete
         safe_delete(self._psi_G, self._dev_compact_index_2d, self._dev_k_crys_2d)
-        self._psi_G = None
+        self._psi_G = self._dev_compact_index_2d = self._dev_k_crys_2d = None
         self._psi_G_n_bands = 0
-        self._dev_compact_index_2d = None
-        self._dev_k_crys_2d = None
 
     def _ensure_index_and_k_dev(self) -> tuple[jax.Array, jax.Array]:
         """Single stacked 2D ``compact_index_dev (n_k, n_G)`` and ``k_crys_dev (n_k, 3)`` replicated on mesh."""
@@ -1136,8 +879,8 @@ class OrbitalBlocks:
         if self._dev_compact_index_2d is None or self._dev_compact_index_2d.is_deleted():
             box_dev_fn = getattr(self.wfn, "box_index_dev", None) if self.wfn is not None else None
             if callable(box_dev_fn) and hasattr(self.plan, "compact_box_index_dev"):
-                raw_dev = box_dev_fn(k=self.k_spec, mesh=self.mesh)
-                self._dev_compact_index_2d = self.plan.compact_box_index_dev(raw_dev)
+                self._dev_compact_index_2d = self.plan.compact_box_index_dev(
+                    box_dev_fn(k=self.k_spec, mesh=self.mesh))
             else:
                 self._dev_compact_index_2d = device_put_process_local(
                     np.ascontiguousarray(self._compact_index, dtype=np.int32), rep)
@@ -1145,25 +888,6 @@ class OrbitalBlocks:
             self._dev_k_crys_2d = device_put_process_local(
                 np.ascontiguousarray(self.k_crys, dtype=np.float64), rep)
         return self._dev_compact_index_2d, self._dev_k_crys_2d
-
-    def _own_list_to_band_sharded_psi(self, n_req: int) -> jax.Array:
-        """Legacy synthetic-test bridge: pack manually-set ``self.own`` into ``band_sphere_spec()``."""
-        from common.collectives import device_put_process_local
-        from common.wfn_layout import band_sphere_spec
-        from runtime.padding import padded_axis
-
-        n_k = int(self.k_crys.shape[0])
-        ns = int(self.own[0][1].shape[1]) if self.own else int(self.nspinor)
-        ngk = int(self.index.shape[1])
-        nb_pad = int(padded_axis(int(n_req), int(self.mesh.size), name="band_tail.bands").carrier)
-        full = np.zeros((n_k, nb_pad, ns, ngk), dtype=np.complex128)
-        for step, (k_i, coeff) in enumerate(self.own):
-            sl = self.own_slots(step)
-            c_arr = np.asarray(coeff, dtype=np.complex128)
-            for j, b_id in enumerate(self.band_of[sl]):
-                if 0 <= int(b_id) < int(n_req):
-                    full[int(k_i), int(b_id)] = c_arr[j]
-        return device_put_process_local(full, NamedSharding(self.mesh, band_sphere_spec()))
 
     def k_chunk_size(self, n_req: int | None = None, *, room_bytes: int | None = None) -> int:
         """Number of k-points to hold resident at once via :func:`gw.hartree.hartree_k_chunk_size`."""
@@ -1186,125 +910,85 @@ class OrbitalBlocks:
         )
 
     def acquire_resident_psi_g(
-        self,
-        n_req: int | None = None,
-        *,
-        keep_cached: bool = True,
+        self, n_req: int | None = None, *, keep_cached: bool = True,
     ) -> tuple[jax.Array, bool]:
-        """Acquire full-``n_k`` band-sharded ``psi_G`` (Path A retained -> Path B collective load).
-
-        Returns ``(psi_G, caller_owns)`` where ``caller_owns=False`` if ``psi_G`` is cached on
-        ``self._psi_G``.
-        """
+        """Acquire full-``n_k`` band-sharded ``psi_G`` (Path A retained -> Path B collective load)."""
         from runtime.padding import padded_axis
         from .hartree import trim_retained_psi_G
 
         n_b = self.n_bands if n_req is None else int(n_req)
-        n_k = int(self.k_crys.shape[0])
-        ngk = int(self.index.shape[1])
+        n_k, ngk = int(self.k_crys.shape[0]), int(self.index.shape[1])
         nb_pad = int(padded_axis(n_b, int(self.mesh.size), name="band_tail.bands").carrier)
 
-        # 0. Already cached resident psi_G (shared across rho_from_wfns -> tables).
         if self._psi_G is not None and not self._psi_G.is_deleted() and self._psi_G_n_bands >= n_b:
             if self._psi_G_n_bands == n_b and int(self._psi_G.shape[1]) == nb_pad:
                 return self._psi_G, False
-            trimmed = trim_retained_psi_G(
-                self._psi_G, None, nb_load=n_b, nb_pad=nb_pad, mesh=self.mesh)
-            return trimmed, True
+            return trim_retained_psi_G(self._psi_G, None, nb_load=n_b, nb_pad=nb_pad, mesh=self.mesh), True
 
-        # Legacy synthetic unit-test fallback (wfn=None with manually populated self.own).
-        if self.wfn is None and self.own:
-            psi_g = self._own_list_to_band_sharded_psi(n_b)
-            if keep_cached:
-                self._psi_G = psi_g
-                self._psi_G_n_bands = n_b
-                return psi_g, False
-            return psi_g, True
-
-        # Path A: non-destructive peek of Stage 1's host-retained psi_G (0 disk reads!).
-        psi_ret = _try_peek_retained_psi_g(
+        psi_g = _try_peek_retained_psi_g(
             self.wfn, n_req=n_b, n_k=n_k, nspinor=int(self.nspinor), ngkmax=ngk,
             k_spec=self.k_spec, k_vecs=self.k_crys, index=self.index, mesh=self.mesh,
         )
-        if psi_ret is not None:
-            if keep_cached:
-                self._psi_G = psi_ret
-                self._psi_G_n_bands = n_b
-                return psi_ret, False
-            return psi_ret, True
-
-        # Path B: collective band-sharded WFN load directly on device.
-        psi_g = _load_wfn_band_sharded(
-            self.wfn, n_req=n_b, k_spec=self.k_spec, mesh=self.mesh, n_k_expected=n_k)
+        if psi_g is None:
+            psi_g = _load_wfn_band_sharded(
+                self.wfn, n_req=n_b, k_spec=self.k_spec, mesh=self.mesh, n_k_expected=n_k)
         if keep_cached:
-            self._psi_G = psi_g
-            self._psi_G_n_bands = n_b
+            self._psi_G, self._psi_G_n_bands = psi_g, n_b
             return psi_g, False
         return psi_g, True
 
     def iter_psi_g_chunks(
-        self,
-        n_req: int | None = None,
-        *,
-        k_chunk: int | None = None,
-        keep_resident: bool = False,
+        self, n_req: int | None = None, *, k_chunk: int | None = None, keep_resident: bool = False,
     ):
         """Yield ``(k0, k1, psi_G_chunk)`` on ``band_sphere_spec()``, freeing streamed chunks on exit."""
         from common.host_spill import safe_delete
         from .hartree import k_sub_spec
 
-        n_b = self.n_bands if n_req is None else int(n_req)
-        n_k = int(self.k_crys.shape[0])
+        n_b, n_k = (self.n_bands if n_req is None else int(n_req)), int(self.k_crys.shape[0])
         kc = self.k_chunk_size(n_b) if k_chunk is None else max(1, min(n_k, int(k_chunk)))
-
-        # Path A/B: resident full-n_k (or already cached / synthetic self.own).
-        if kc >= n_k or (self._psi_G is not None and not self._psi_G.is_deleted() and self._psi_G_n_bands >= n_b) or (self.wfn is None and self.own):
+        has_cached = self._psi_G is not None and not self._psi_G.is_deleted() and self._psi_G_n_bands >= n_b
+        if kc >= n_k or has_cached:
             psi_g, owned = self.acquire_resident_psi_g(n_b, keep_cached=keep_resident)
             try:
                 if kc >= n_k:
                     yield 0, n_k, psi_g
                 else:
                     for k0 in range(0, n_k, kc):
-                        k1 = min(k0 + kc, n_k)
-                        yield k0, k1, psi_g[k0:k1]
+                        yield k0, min(k0 + kc, n_k), psi_g[k0:min(k0 + kc, n_k)]
             finally:
                 if owned:
                     safe_delete(psi_g)
             return
 
-        # Path C: k-chunked collective streaming via hartree.k_sub_spec + wfn.load
-        # (never restores full-n_k retained psi_G onto GPU HBM when kc < n_k streaming was chosen).
+        # Path C: k-chunked collective streaming via hartree.k_sub_spec + wfn.load.
         for k0 in range(0, n_k, kc):
             k1 = min(k0 + kc, n_k)
-            sub_spec = k_sub_spec(self.k_spec, k0, k1)
             psi_sub = _load_wfn_band_sharded(
-                self.wfn, n_req=n_b, k_spec=sub_spec, mesh=self.mesh, n_k_expected=(k1 - k0))
+                self.wfn, n_req=n_b, k_spec=k_sub_spec(self.k_spec, k0, k1),
+                mesh=self.mesh, n_k_expected=(k1 - k0),
+            )
             try:
                 yield k0, k1, psi_sub
             finally:
                 safe_delete(psi_sub)
 
     def _can_pair_real_gamma(
-        self,
-        ham: btm.Hamiltonian | None = None,
-        *,
-        psi_g_sample: jax.Array | None = None,
+        self, ham: btm.Hamiltonian | None = None, *, psi_g_sample: jax.Array | None = None,
     ) -> bool:
         """Cross-rank agreed check for 2-for-1 real-orbital pairing at Gamma (``k = 0, ns = 1``)."""
         if self._real_gamma_ok is None:
             ok = False
-            ns_eff = int(self.own[0][1].shape[1]) if (self.wfn is None and self.own) else int(self.nspinor)
-            if (self.width >= 2
-                    and self.k_crys.shape[0] == 1
-                    and float(np.max(np.abs(self.k_crys))) < 1.0e-12
-                    and ns_eff == 1):
+            if (self.width >= 2 and self.k_crys.shape[0] == 1
+                    and float(np.max(np.abs(self.k_crys))) < 1.0e-12 and int(self.nspinor) == 1):
                 from common.gvec_fft_box import gvec_inversion_partner, has_nyquist_cells
                 grid_t = tuple(int(x) for x in self.grid)
-                n_r = grid_t[0] * grid_t[1] * grid_t[2]
                 idx0 = np.asarray(self.index[0], dtype=np.int32)
-                live_g = (idx0 >= 0) & (idx0 < n_r)
+                live_g = (idx0 >= 0) & (idx0 < grid_t[0] * grid_t[1] * grid_t[2])
                 g_live = idx0[live_g]
-                if g_live.size > 0 and not has_nyquist_cells(g_live, grid_t):
+                psi_chk = (psi_g_sample if psi_g_sample is not None else
+                           (self._psi_G if (self._psi_G is not None and not self._psi_G.is_deleted()) else None))
+                if psi_chk is not None and isinstance(self.mesh, Mesh) and g_live.size > 0 and not has_nyquist_cells(g_live, grid_t):
+                    from common.collectives import device_put_process_local
                     inv_pos_live = gvec_inversion_partner(g_live, grid_t, require_complete=False)
                     live_slots = np.flatnonzero(live_g)
                     inv_full = np.arange(idx0.size, dtype=np.int32)
@@ -1312,32 +996,13 @@ class OrbitalBlocks:
                     m_live = inv_pos_live >= 0
                     inv_full[live_slots[m_live]] = live_slots[inv_pos_live[m_live]]
                     matched_full[live_slots[m_live]] = True
-                    psi_chk = psi_g_sample
-                    if psi_chk is None and self._psi_G is not None and not self._psi_G.is_deleted():
-                        psi_chk = self._psi_G
-                    if psi_chk is not None and isinstance(self.mesh, Mesh):
-                        from common.collectives import device_put_process_local
-                        rep = NamedSharding(self.mesh, P())
-                        ok = bool(_gamma_reality_check_program(self.mesh)(
-                            psi_chk,
-                            device_put_process_local(live_g, rep),
-                            device_put_process_local(inv_full, rep),
-                            device_put_process_local(matched_full, rep),
-                        ))
-                    elif self.own:
-                        peak = 0.0
-                        max_odd = 0.0
-                        for _, coeff in self.own:
-                            c_live = np.asarray(coeff)[:, 0, live_g]
-                            if c_live.size == 0:
-                                continue
-                            peak = max(peak, float(np.max(np.abs(c_live))))
-                            if bool(m_live.any()):
-                                diff = c_live[:, m_live] - np.conj(c_live[:, inv_pos_live[m_live]])
-                                max_odd = max(max_odd, float(np.max(np.abs(diff))))
-                            if not bool(m_live.all()):
-                                max_odd = max(max_odd, float(np.max(np.abs(c_live[:, ~m_live]))))
-                        ok = (peak <= 1.0e-30) or (max_odd <= 1.0e-10 * peak)
+                    rep = NamedSharding(self.mesh, P())
+                    ok = bool(_gamma_reality_check_program(self.mesh)(
+                        psi_chk,
+                        device_put_process_local(live_g, rep),
+                        device_put_process_local(inv_full, rep),
+                        device_put_process_local(matched_full, rep),
+                    ))
             self._real_gamma_ok = bool(ok)
         if not self._real_gamma_ok:
             return False
@@ -1347,23 +1012,10 @@ class OrbitalBlocks:
                 return bool(cached_real)
             coup = ham.projectors.coupling
             if jnp.iscomplexobj(coup):
-                if isinstance(ham.projectors, ShardedProjectors):
-                    return bool(_sharded_coupling_is_real_program(self.mesh)(coup))
-                return bool(_coupling_is_real_program()(coup))
+                fn = (_sharded_coupling_is_real_program(self.mesh)
+                      if isinstance(ham.projectors, ShardedProjectors) else _coupling_is_real_program())
+                return bool(fn(coup))
         return True
-
-    @property
-    def ranks(self) -> int:
-        return process_world(self.mesh)
-
-    @property
-    def rank(self) -> int:
-        from common.collectives import process_rank
-        return 0 if self.ranks == 1 else int(process_rank())
-
-    def own_slots(self, step: int) -> slice:
-        lo = (self.rank * self.steps + step) * self.width
-        return slice(lo, lo + self.width)
 
     def per_slot(self, values):
         """``(..., n_k, n)`` numbers of the orbitals in slot order, 0 in empty slots."""
@@ -1378,90 +1030,95 @@ class OrbitalBlocks:
         out[..., self.k_of[live], self.band_of[live]] = arr[..., live]
         return out
 
-    def tables(
-        self,
-        sets,
-        ham: btm.Hamiltonian,
-        *,
-        n_at_padded: int | None = None,
-        return_diag: bool = False,
-        u_on_device: bool = False,
-        nk_norm: int | None = None,
-        g_grid=None,
-        g_tables=None,
-        k_chunk: int | None = None,
-    ):
-        """Tables of the orbital sets ``(set, n_k, n)`` and the values on the own atoms.
+    def _prepare_scan_inputs(self, ham: btm.Hamiltonian, n_req: int):
+        """Shared per-sweep band-tiling, sharded ``eps``, and packed ``ham_t`` setup."""
+        from common.collectives import device_put_process_local
+        from runtime.padding import padded_axis
 
-        Executes directly on ``band_sphere_spec()`` inside compiled ``shard_map`` + ``lax.scan``.
-        When ``g_grid`` and ``g_tables`` are provided, transforms and reduces ``theta`` directly
-        into G-sharded ``theta_G (n_2z_pad, n_sets, 5, 16)`` via ``ordered_psum_scatter`` (zero
-        full-grid ``ordered_psum``!).  Otherwise returns replicated R-space ``theta``.
-        """
+        mesh = self.mesh
+        p_sz, n_k = int(mesh.size), int(self.k_crys.shape[0])
+        nb_pad = int(padded_axis(n_req, p_sz, name="band_tail.bands").carrier)
+        nb_loc = nb_pad // p_sz
+        bw = min(int(self.width), nb_loc)
+        n_bchunks = max(1, -(-nb_loc // bw))
+        proj_mode, a_chunk = _proj_mode_and_chunk(ham, mesh)
+        ham_t = _pack_ham_for_shard_map(ham, mesh, proj_mode)
+        idx_2d_dev, k_2d_dev = self._ensure_index_and_k_dev()
+        eps_pad = np.zeros((n_k, nb_pad), dtype=np.float64)
+        eps_pad[:, :n_req] = self.energy[:, :n_req]
+        eps_sh = device_put_process_local(eps_pad, NamedSharding(mesh, P(None, ("x", "y"))))
+        return nb_pad, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh
+
+    def _run_values_scan(self, n_req: int, ham: btm.Hamiltonian, k_chunk: int | None,
+                         make_fn, prefix_args: tuple) -> np.ndarray:
+        """Shared k-chunked ``values`` / ``values_from_g`` driver on ``band_sphere_spec()``."""
+        from common.host_spill import safe_delete
+
+        n_k = int(self.k_crys.shape[0])
+        _, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh = (
+            self._prepare_scan_inputs(ham, n_req)
+        )
+        out_parts: list[np.ndarray] = []
+        val_fn = None
+        try:
+            for k0, k1, psi_sub in self.iter_psi_g_chunks(n_req, k_chunk=k_chunk, keep_resident=False):
+                if val_fn is None:
+                    pair_real = self._can_pair_real_gamma(ham, psi_g_sample=psi_sub if n_k == 1 else None)
+                    val_fn = make_fn(n_bchunks, bw, nb_loc, proj_mode, a_chunk, pair_real)
+                res_k = val_fn(*prefix_args, psi_sub, idx_2d_dev[k0:k1], k_2d_dev[k0:k1], eps_sh[k0:k1], ham_t)
+                out_parts.append(np.asarray(res_k))
+                safe_delete(res_k)
+        finally:
+            safe_delete(eps_sh)
+        return out_parts[0] if len(out_parts) == 1 else np.concatenate(out_parts, axis=1)
+
+    def tables(
+        self, sets, ham: btm.Hamiltonian, *, n_at_padded: int | None = None,
+        return_diag: bool = False, u_on_device: bool = False, nk_norm: int | None = None,
+        g_grid=None, g_tables=None, k_chunk: int | None = None,
+    ):
+        """Tables of the orbital sets ``(set, n_k, n)`` and the values on the own atoms."""
         from common.collectives import device_put_process_local
         from common.host_spill import safe_delete
         from runtime.tiles import static_cap_bytes
 
         mesh = self.mesh
-        p_sz = int(mesh.size)
-        n_k = int(self.k_crys.shape[0])
-        n_r = int(np.prod(self.grid))
-        denom_k = n_k if nk_norm is None else int(nk_norm)
-        sets_arr = np.asarray(sets, dtype=np.float64) / float(denom_k)
+        p_sz, n_k, n_r = int(mesh.size), int(self.k_crys.shape[0]), int(np.prod(self.grid))
+        sets_arr = np.asarray(sets, dtype=np.float64) / float(n_k if nk_norm is None else int(nk_norm))
         n_sets = int(sets_arr.shape[0])
-        nb_pad = int(self.nb_pad)
-        nb_loc = int(self.nb_loc)
-        bw = min(int(self.width), nb_loc)
-        n_bchunks = max(1, -(-nb_loc // bw))
         has_at = n_at_padded is not None and ham.projectors is not None
-
-        proj_mode, a_chunk = _proj_mode_and_chunk(ham, mesh)
-        ham_t, _ = _pack_ham_for_shard_map(ham, mesh, proj_mode)
-        idx_2d_dev, k_2d_dev = self._ensure_index_and_k_dev()
-
-        # Pad energy and sets weights along band axis to nb_pad -> sharded P(None, ("x", "y")).
-        eps_pad = np.zeros((n_k, nb_pad), dtype=np.float64)
-        eps_pad[:, :self.n_bands] = self.energy
+        nb_pad, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh = (
+            self._prepare_scan_inputs(ham, self.n_bands)
+        )
         w_pad = np.zeros((n_sets, n_k, nb_pad), dtype=np.float64)
         w_pad[:, :, :self.n_bands] = sets_arr
-        eps_sh = device_put_process_local(eps_pad, NamedSharding(mesh, P(None, ("x", "y"))))
         w_sh = device_put_process_local(w_pad, NamedSharding(mesh, P(None, None, ("x", "y"))))
 
         n_at_pad_mesh = 0
         if has_at:
-            raw_at = (
-                int(ham.projectors.index.shape[0])
-                if isinstance(ham.projectors, ShardedProjectors)
-                else max(int(n_at_padded), int(ham.projectors.index.shape[0]))
-            )
+            raw_at = (int(ham.projectors.index.shape[0]) if isinstance(ham.projectors, ShardedProjectors)
+                      else max(int(n_at_padded), int(ham.projectors.index.shape[0])))
             n_at_pad_mesh = max(p_sz, -(-raw_at // p_sz) * p_sz)
         n_own_mesh = n_at_pad_mesh // p_sz if has_at else 0
 
         acc = _empty_tables_carry_program(mesh, n_sets, n_r)()
         u_chunks_dev: list[jax.Array] = []
-        u_host = None
-        keep_u_dev = False
-        pair_real: bool | None = None
-        scan_fn = None
-
+        u_host, keep_u_dev, scan_fn = None, False, None
         try:
             for k0, k1, psi_sub in self.iter_psi_g_chunks(self.n_bands, k_chunk=k_chunk, keep_resident=False):
-                if pair_real is None:
+                if scan_fn is None:
                     pair_real = self._can_pair_real_gamma(ham, psi_g_sample=psi_sub if n_k == 1 else None)
                     scan_fn = _tables_chunk_scan_program(
                         mesh, self.plan, n_sets, n_bchunks, bw, nb_loc,
                         has_at, n_at_pad_mesh, proj_mode, a_chunk, pair_real,
                     )
                     if has_at and u_on_device:
-                        n_slots_tot = p_sz * n_k * n_bchunks * bw
-                        n_s_u = int(ham.projectors.index.shape[1])
                         elem_b = 8 if pair_real else 16
-                        total_u_bytes = n_own_mesh * 2 * n_slots_tot * int(psi_sub.shape[2]) * n_s_u * elem_b
-                        dev_u_cap = min(int(static_cap_bytes(0.08, default=512 << 20)), 1 << 30)
-                        keep_u_dev = (total_u_bytes <= dev_u_cap)
+                        total_u = (n_own_mesh * 2 * (p_sz * n_k * n_bchunks * bw)
+                                   * int(psi_sub.shape[2]) * int(ham.projectors.index.shape[1]) * elem_b)
+                        keep_u_dev = total_u <= min(int(static_cap_bytes(0.08, default=512 << 20)), 1 << 30)
                 acc, u_sub = scan_fn(
-                    acc, psi_sub, idx_2d_dev[k0:k1], k_2d_dev[k0:k1],
-                    eps_sh[k0:k1], w_sh[:, k0:k1], ham_t, None,
+                    acc, psi_sub, idx_2d_dev[k0:k1], k_2d_dev[k0:k1], eps_sh[k0:k1], w_sh[:, k0:k1], ham_t,
                 )
                 if has_at:
                     if keep_u_dev:
@@ -1483,24 +1140,21 @@ class OrbitalBlocks:
         finally:
             safe_delete(eps_sh, w_sh)
 
-        # Finalize u into shape (own_atoms, 2, n_slots, ns, n_s) matching _Share.of(n_atoms, mesh).
         u_out = None
         if has_at:
             if keep_u_dev:
-                if len(u_chunks_dev) == 1:
-                    u_cat = u_chunks_dev[0]
-                else:
-                    u_cat = jnp.concatenate(u_chunks_dev, axis=3)
+                u_cat = u_chunks_dev[0] if len(u_chunks_dev) == 1 else jnp.concatenate(u_chunks_dev, axis=3)
+                if len(u_chunks_dev) > 1:
                     safe_delete(*u_chunks_dev)
                 u_out = _extract_own_u_dev(u_cat, mesh, int(n_at_padded))
             elif u_host is not None:
                 u_out = u_host.reshape(u_host.shape[0], 2, -1, u_host.shape[-2], u_host.shape[-1])
 
-        # Reduce theta (either directly to G-sharded theta_G or replicated R-space theta).
-        if g_grid is not None and g_tables is not None:
-            theta_out, scalars_dev = _reduce_tables_to_g_program(mesh, g_grid, n_sets)(acc, g_tables)
-        else:
-            theta_out, scalars_dev = _reduce_tables_rbox_program(mesh)(acc)
+        theta_out, scalars_dev = (
+            _reduce_tables_to_g_program(mesh, g_grid, n_sets)(acc, g_tables)
+            if (g_grid is not None and g_tables is not None)
+            else _reduce_tables_rbox_program(mesh)(acc)
+        )
         safe_delete(*acc)
         scalars = np.asarray(scalars_dev)
         safe_delete(scalars_dev)
@@ -1508,116 +1162,44 @@ class OrbitalBlocks:
             return theta_out, scalars[0], u_out, scalars[1], scalars[2]
         return theta_out, scalars[0], u_out
 
-    def values(
-        self,
-        pull,
-        ham: btm.Hamiltonian,
-        *,
-        n_bands: int | None = None,
-        k_chunk: int | None = None,
-    ) -> np.ndarray:
+    def values(self, pull, ham: btm.Hamiltonian, *, n_bands: int | None = None, k_chunk: int | None = None) -> np.ndarray:
         """:func:`band_tail_moments.table_values` of every orbital: ``(e, n_k, n_req)``."""
         from common.collectives import device_put_process_local, put_local_device_shards
         from common.host_spill import safe_delete
-        from runtime.padding import padded_axis
 
-        mesh = self.mesh
-        p_sz = int(mesh.size)
-        n_k = int(self.k_crys.shape[0])
+        mesh, rep = self.mesh, NamedSharding(self.mesh, P())
         n_req = self.n_bands if n_bands is None else min(int(n_bands), self.n_bands)
-        nb_pad = int(padded_axis(n_req, p_sz, name="band_tail.bands").carrier)
-        nb_loc = nb_pad // p_sz
-        bw = min(int(self.width), nb_loc)
-        n_bchunks = max(1, -(-nb_loc // bw))
-
-        rep = NamedSharding(mesh, P())
-        if isinstance(pull, jax.Array) and getattr(getattr(pull, "sharding", None), "mesh", None) == mesh and getattr(getattr(pull, "sharding", None), "spec", None) == P():
+        sh_p = getattr(pull, "sharding", None)
+        if isinstance(pull, jax.Array) and getattr(sh_p, "mesh", None) == mesh and getattr(sh_p, "spec", None) == P():
             pull_rep, owns_pull = pull, False
         elif isinstance(pull, jax.Array) and len(mesh.local_devices) == 1:
             pull_rep, owns_pull = put_local_device_shards(pull.shape, rep, [(mesh.local_devices[0], pull)]), False
         else:
             pull_rep, owns_pull = device_put_process_local(np.asarray(pull, dtype=np.float64), rep), True
-
-        proj_mode, a_chunk = _proj_mode_and_chunk(ham, mesh)
-        ham_t, _ = _pack_ham_for_shard_map(ham, mesh, proj_mode)
-        idx_2d_dev, k_2d_dev = self._ensure_index_and_k_dev()
-        eps_pad = np.zeros((n_k, nb_pad), dtype=np.float64)
-        eps_pad[:, :n_req] = self.energy[:, :n_req]
-        eps_sh = device_put_process_local(eps_pad, NamedSharding(mesh, P(None, ("x", "y"))))
-
-        out_parts: list[np.ndarray] = []
-        pair_real: bool | None = None
-        val_fn = None
         try:
-            for k0, k1, psi_sub in self.iter_psi_g_chunks(n_req, k_chunk=k_chunk, keep_resident=False):
-                if pair_real is None:
-                    pair_real = self._can_pair_real_gamma(ham, psi_g_sample=psi_sub if n_k == 1 else None)
-                    val_fn = _values_rbox_scan_program(
-                        mesh, self.plan, n_bchunks, bw, nb_loc, n_req,
-                        proj_mode, a_chunk, pair_real,
-                    )
-                res_k = val_fn(pull_rep, psi_sub, idx_2d_dev[k0:k1], k_2d_dev[k0:k1], eps_sh[k0:k1], ham_t)
-                out_parts.append(np.asarray(res_k))
-                safe_delete(res_k)
+            return self._run_values_scan(
+                n_req, ham, k_chunk,
+                lambda n_bc, bw, nb_l, pm, ac, pr: _values_rbox_scan_program(
+                    mesh, self.plan, n_bc, bw, nb_l, n_req, pm, ac, pr),
+                (pull_rep,),
+            )
         finally:
-            safe_delete(eps_sh)
             if owns_pull:
                 safe_delete(pull_rep)
-        return out_parts[0] if len(out_parts) == 1 else np.concatenate(out_parts, axis=1)
 
     def values_from_g(
-        self,
-        table_eval_g: jax.Array,
-        g_grid,
-        g_tables,
-        ham: btm.Hamiltonian,
-        *,
-        n_bands: int | None = None,
-        ch_chunk: int = 8,
-        k_chunk: int | None = None,
+        self, table_eval_g: jax.Array, g_grid, g_tables, ham: btm.Hamiltonian, *,
+        n_bands: int | None = None, ch_chunk: int = 8, k_chunk: int | None = None,
     ) -> np.ndarray:
         """Stream sharded ``table_eval_G (n_2z_pad, 2, 5, 16)`` in ``<= ch_chunk`` channels -> ``(2, n_k, n_req)``."""
-        from common.collectives import device_put_process_local
-        from common.host_spill import safe_delete
-        from runtime.padding import padded_axis
-
-        mesh = self.mesh
-        p_sz = int(mesh.size)
-        n_k = int(self.k_crys.shape[0])
         n_req = self.n_bands if n_bands is None else min(int(n_bands), self.n_bands)
-        nb_pad = int(padded_axis(n_req, p_sz, name="band_tail.bands").carrier)
-        nb_loc = nb_pad // p_sz
-        bw = min(int(self.width), nb_loc)
-        n_bchunks = max(1, -(-nb_loc // bw))
         pairs_per_chunk = max(1, int(ch_chunk) // 2)
-
-        proj_mode, a_chunk = _proj_mode_and_chunk(ham, mesh)
-        ham_t, _ = _pack_ham_for_shard_map(ham, mesh, proj_mode)
-        idx_2d_dev, k_2d_dev = self._ensure_index_and_k_dev()
-        eps_pad = np.zeros((n_k, nb_pad), dtype=np.float64)
-        eps_pad[:, :n_req] = self.energy[:, :n_req]
-        eps_sh = device_put_process_local(eps_pad, NamedSharding(mesh, P(None, ("x", "y"))))
-
-        out_parts: list[np.ndarray] = []
-        pair_real: bool | None = None
-        val_fn = None
-        try:
-            for k0, k1, psi_sub in self.iter_psi_g_chunks(n_req, k_chunk=k_chunk, keep_resident=False):
-                if pair_real is None:
-                    pair_real = self._can_pair_real_gamma(ham, psi_g_sample=psi_sub if n_k == 1 else None)
-                    val_fn = _values_from_g_scan_program(
-                        mesh, self.plan, g_grid, n_bchunks, bw, nb_loc, n_req,
-                        proj_mode, a_chunk, pair_real, pairs_per_chunk,
-                    )
-                res_k = val_fn(
-                    table_eval_g, g_tables, psi_sub, idx_2d_dev[k0:k1], k_2d_dev[k0:k1],
-                    eps_sh[k0:k1], ham_t,
-                )
-                out_parts.append(np.asarray(res_k))
-                safe_delete(res_k)
-        finally:
-            safe_delete(eps_sh)
-        return out_parts[0] if len(out_parts) == 1 else np.concatenate(out_parts, axis=1)
+        return self._run_values_scan(
+            n_req, ham, k_chunk,
+            lambda n_bc, bw, nb_l, pm, ac, pr: _values_from_g_scan_program(
+                self.mesh, self.plan, g_grid, n_bc, bw, nb_l, n_req, pm, ac, pr, pairs_per_chunk),
+            (table_eval_g, g_tables),
+        )
 
 
 def _extract_own_u_np(u_sharded: jax.Array, mesh: Mesh, n_at_padded_proc: int) -> np.ndarray:
@@ -1691,21 +1273,8 @@ def load_orbital_blocks(
     index = np.asarray(wfn.box_index(k=k_spec), dtype=np.int32)
     k_vecs = np.asarray(wfn.kvecs(k=k_spec) if k_crys is None else k_crys, dtype=np.float64)
     return OrbitalBlocks(
-        mesh=mesh,
-        grid=tuple(int(x) for x in grid),
-        k_crys=k_vecs,
-        energy=energy_arr,
-        index=index,
-        width=int(width),
-        steps=int(steps),
-        k_of=k_of,
-        band_of=band_of,
-        own=[],
-        wfn=wfn,
-        k_spec=k_spec,
-        n_bands=n,
-        nb_pad=nb_pad,
-        nb_loc=nb_loc,
-        n_bchunks=n_bchunks,
+        mesh=mesh, grid=tuple(int(x) for x in grid), k_crys=k_vecs, energy=energy_arr,
+        index=index, width=int(width), steps=int(steps), k_of=k_of, band_of=band_of,
+        wfn=wfn, k_spec=k_spec, n_bands=n, nb_pad=nb_pad, nb_loc=nb_loc, n_bchunks=n_bchunks,
         nspinor=int(getattr(wfn, "nspinor", 1)),
     )
