@@ -236,6 +236,7 @@ points and $3n$ at 3000. `port_extent` repeats shapes between rounds and SC maps
 a one-shot run whose parents fit one round takes `one_round_extent` instead.
 Measured on 4 A100, one k point, no band tail: 47.1 GB per rank before these
 rules and 28.5 GB with them at 14400 points ($R = 2.1n$), the same energies.
-A sheet of 108 atoms with 28368 points on 16 GPUs: 38.0 and 25.4 GB for the whole W stage.
+A sheet of 108 atoms with 28368 points on 16 GPUs: 38.0 and 25.4 GB for the whole W stage. Every quasiparticle
+energy came out the same.
 All of it is complex, also at $\Gamma$, where $V$, $W(iu)$ and the residues are
 real: real arithmetic would halve it.

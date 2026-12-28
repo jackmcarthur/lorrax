@@ -197,7 +197,7 @@ all bands outside the window, which (EF 7) contains. For degenerate bands the ra
 products of unchanged orbitals, and the change of its vectors is left out. The [accuracy](#accuracy) contains this error.
 
 **Terms with $q+G=0$.** For a neutral pair the heads cancel, because $\Sigma$ is read at the DFT energies and without $Z$: the head of $W(0)$ widens the GW gap by the energy
-that it adds to the attraction. That is 99 meV in silicon on a $2\times2\times2$ grid and 2.5 eV in the hBN sheet on a $3\times3$ grid, and the
+that it adds to the attraction. That is 99 meV in silicon on a $2\times2\times2$ grid, 2.5 eV in the hBN sheet on a $3\times3$ grid and 0.73 eV in an MoS₂ sheet of 108 atoms at Γ, and the
 exciton energies of the BSE run are the same to $2\cdot10^{-5}$ eV with `head_correction` on and off. So the force pass leaves
 the heads out for an exciton, value and slope.
 
