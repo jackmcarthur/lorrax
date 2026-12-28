@@ -98,8 +98,8 @@ def overlaps(left, right, mesh):
 @lru_cache(maxsize=2)
 def _row_product_program(mesh):
     def local(a, b):
-        own = jnp.sum(a.real * b.real + a.imag * b.imag, axis=2)
-        return lax.all_gather(own, ("x", "y"), axis=1, tiled=True)
+        own = jnp.sum(a.real * b.real + a.imag * b.imag, axis=2).T
+        return lax.all_gather(own, ("x", "y"), axis=0, tiled=True).T
     return _compiled(mesh, local, (_BY_ROW, _BY_ROW), _REP)
 
 
