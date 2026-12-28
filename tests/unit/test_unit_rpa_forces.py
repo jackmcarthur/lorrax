@@ -303,3 +303,41 @@ def test_deck_keys(tmp_path):
     for keys in ("gw_density_state = 0\n", "force_frequencies = 4\n"):
         with pytest.raises(ValueError, match="GATE forces_values"):
             _config(tmp_path, with_tail + "rpa_forces = true\n" + keys)
+
+
+def test_the_force_file_names_its_parts(tmp_path):
+    from common.units import BOHR_TO_ANG, RYD_TO_EV
+    from gw.forces import write_forces
+    a, b = np.arange(6.0).reshape(2, 3), np.full((2, 3), -0.5)
+    path = tmp_path / "f.dat"
+    write_forces(path, NS(atom_types=np.array([5, 7])), {"sum": a + b, "one": a, "two": b}, ("title",))
+    text = path.read_text().splitlines()
+    assert text[0] == "# title" and all(name in text[1] for name in ("sum", "one", "two"))
+    table = np.loadtxt(path)
+    np.testing.assert_array_equal(table[:, :2], [[1, 5], [2, 7]])
+    np.testing.assert_allclose(table[:, 2:5], table[:, 5:8] + table[:, 8:11], atol=2e-6)
+    np.testing.assert_allclose(table[:, 5:8], a * RYD_TO_EV / BOHR_TO_ANG, atol=1e-6)
+
+
+@pytest.mark.parametrize("core", [False, True])
+def test_the_xc_potential_and_its_kernel(core):
+    """``linear_potential`` is the derivative of ``xc_potential``, and symmetric."""
+    pytest.importorskip("jax_xc")
+    from gw.rpa_relaxation import Kernel, linear_potential, xc_potential
+    from psp.dft_operators import build_G_cart
+    with jax.enable_x64(True):
+        jnp, n = jax.numpy, 8
+        cell = 2.0 * np.pi / 7.0 * np.eye(3)
+        g = np.asarray(build_G_cart(n, n, n, cell))
+        x = 2.0 * np.pi * np.stack(np.meshgrid(*[np.arange(n) / n] * 3, indexing="ij"))
+        smooth = [0.05 * (1.0 + 0.4 * np.cos(x[i] + 0.3 * i)) for i in range(3)]
+        n_core = 0.3 * smooth[2] if core else 0.0 * smooth[2]
+        kernel = Kernel(*map(jnp.asarray, (
+            smooth[0] + n_core, n_core, np.fft.fftn(n_core), g, cell @ cell.T, np.eye(3))))
+        a, b = 1e-2 * smooth[1], 1e-2 * np.cos(x[0] - x[1]) * smooth[2]
+        first = np.asarray(linear_potential(jnp.asarray(a), kernel, blat=1.0, slab=False, only="xc"))
+        h = 1e-3
+        up, down = (np.asarray(xc_potential(kernel.density + s * h * a, kernel)) for s in (1, -1))
+        np.testing.assert_allclose(first, (up - down) / (2 * h), atol=1e-6 * np.abs(first).max())
+        other = linear_potential(jnp.asarray(b), kernel, blat=1.0, slab=False, only="xc")
+        assert np.sum(first * b) == pytest.approx(float(np.sum(np.asarray(other) * a)), rel=1e-6)

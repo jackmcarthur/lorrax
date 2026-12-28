@@ -1,6 +1,7 @@
 # Forces from one backward pass {#rpa-forces}
 
-`rpa_forces = true` writes the forces of the RPA correlation energy on all atoms.
+`rpa_forces = true` writes, for all atoms, what the RPA energy at the PBE orbitals adds to the forces
+of the DFT run: exact exchange in place of $E_{xc}$, and the RPA correlation energy.
 `gw_density_file` writes minus the gradient of the GW Hamiltonian contracted with a density
 matrix, for example the electrons and holes of an exciton. Both cost one backward pass, not one
 calculation per atom and direction, and both need the closed band sums of the
@@ -23,14 +24,20 @@ gradients), `gw.rpa_rows` (kernels). Deck keys and refusals:
 | $H$, $V_{\rm ion}$ | Kohn-Sham Hamiltonian; its ionic part, local and nonlocal |
 | $\rho^P$ | $\sum_{mn}\vert m\rangle P_{mn}\langle n\vert$ at every k, Hermitian |
 
-## 1 The two scalars
+## 1 The scalars
 
 $$
+E_{\rm RPA}=E_{\rm DFT}-E_{xc}+E_x+E_c,\qquad
 E_c=\frac1{N_q}\sum_q\int_0^\infty\!\frac{d\nu}{2\pi}\,\bigl\{\ln\det[1+K_q(i\nu)]-{\rm Tr}\,K_q(i\nu)\bigr\},
 \qquad
 dE_c=-\frac1{N_q}\sum_q\int_0^\infty\!\frac{d\nu}{2\pi}\,{\rm Tr}\,[S_q\,dK_q].
 \tag{RF 1}
 $$
+
+$E_x$ is the exact exchange of the occupied orbitals. The forces of $E_{\rm DFT}$ are those of the DFT run;
+the file holds the rest.
+
+The second scalar is the GW Hamiltonian against a density matrix,
 
 $$
 J=\sum_k{\rm Tr}\,\bigl[P_k\,(H-V_{xc}+\Sigma_x+\Sigma_c)\bigr],\qquad
@@ -67,6 +74,18 @@ with $P_e$ the projector on empty states, $n_z=2\,{\rm Re}\sum_i\psi_i^*z_i$ and
 $\chi$ and $w$ form. It is symmetric and positive if the DFT ground state is stable: conjugate
 gradients, 25 to 50 steps. Then $dE=\sum_n2\,{\rm Re}\langle\psi_n\vert dV_{\rm ion}\vert\chi_n+z_n\rangle+\int w\,dV_{\rm ion}+\Pi\cdot dR$:
 the ionic potential is differentiated once.
+
+**Exchange.** $E_x-E_{xc}$ needs no backward pass. It changes with the occupied orbitals and with the
+core charge $n_c$ of the pseudopotentials,
+
+$$
+d(E_x-E_{xc})=\sum_i2\,{\rm Re}\,\langle d\psi_i\vert R^x_i\rangle-\int V_{xc}\,dn_c,\qquad
+R^x_i=\frac2{N_k}\,(\Sigma_x-V_{xc})\,\psi_i ,
+\tag{RF 4b}
+$$
+
+one more right-hand side of (RF 4). It would vanish for orbitals that make $E_x$ stationary. The
+$q+G=0$ term of $\Sigma_x$ multiplies $\psi_i$ by a number and drops out of $P_eR^x_i$.
 
 **Products of a varied orbital.** The interpolation vectors were fitted to products of stored
 orbitals. $d\psi$ is none of them, so in every product one leg is the varied function on the FFT
@@ -139,35 +158,48 @@ A shared preparation of 9 to 23 s comes on top.
 
 ## 6 Checks
 
-Two-atom cells with displaced atoms, 2×2×2 k points. *Exact*: every band of the plane-wave
-sphere, dense matrices, the external states of the reference geometry, central differences.
+Two-atom cells with displaced atoms. *Exact*: every band of the plane-wave sphere, dense matrices,
+central differences. The RPA rows compare at the same frequencies, relative to the length of the vector.
 
-| system | quantity | difference from exact |
+| system | $E_c$ | $E_x-E_{xc}$ |
 |---|---|---|
-| Si, Coulomb cutoff 8 Ry | RPA force | 0.1 % |
-| Si, 25 Ry | RPA force | 0.6 % |
-| Si, 8 Ry | band-edge pair: $\Sigma_c$ alone; all of $H_{GW}$ | 0.8 %; 0.03 % |
+| Si, 25 Ry, 2×2×2, gap 0.3 eV | 0.1 % | 0.3 % |
+| GaAs with Ga 3d, 40 Ry, 2×2×2, gap 0.07 eV | 0.3 % | 0.3 % (0.8 % with half the points) |
+| GaAs with Ga 3d, 80 Ry, 2×2×2, gap 0.3 eV | 0.7 % | |
+| hBN monolayer, slab truncation, 40 Ry, 3×3×1 | 1.1 % | 0.6 % |
+
+These are 0.2 to 1.2 meV/bohr. The net force, zero without an interpolation, is of the same size.
+
+| system | density matrix against $H_{GW}$ | difference from exact |
+|---|---|---|
+| Si, Coulomb cutoff 8 Ry | band-edge pair: $\Sigma_c$ alone; all of $H_{GW}$ | 0.8 %; 0.03 % |
 | Si, 8 Ry | density with off-diagonal elements, four k | 0.1 to 0.5 %; 0.07 % |
 | Si, 25 Ry | band-edge pair | 0.8 to 1.9 %; 0.01 to 0.09 % |
 | Si, 8 Ry | Γ states 1.8 eV inside the bands | 5 to 22 %; 0.3 to 1.5 % |
 | GaAs with Ga 3d | band-edge pair: $\Sigma_c$ alone; all of $H_{GW}$ | 2.7 %; 0.05 % |
 | GaAs with Ga 3d | $\Sigma_x$; one-body part | 0.06 %; 0.06 % |
 
-The pass agrees with differences of LorraX's own energies to 0.1 to 0.3 % (silicon, $\Sigma_c$) and 2 %
-(GaAs, RPA, where a gap of 0.07 eV limits the differences). By symmetry the forces in a 16-atom silicon
-cell vanish: 0.1 meV/bohr is left. The irreducible k points give the forces of the full grid to
-$10^{-4}$ eV/Å, 4 GPUs those of one to all printed digits.
+By symmetry the forces in a 16-atom silicon cell vanish: 0.1 meV/bohr is left. The irreducible k
+points give the forces of the full grid to $10^{-4}$ eV/Å.
+
+**Two traps of a reference.** In the GaAs cell a displacement of 0.02 bohr changes the gap of 0.07 eV by
+a third, and differences over it are 3 % off the slope; and 24 frequencies placed for a wide gap put
+the reference itself 15 % off. Differences need steps that leave the gap alone, about 0.002 bohr there, and
+frequencies that follow it (section 4).
+
+**Frequencies.** The default of 24 is within 0.1 % of the converged silicon force and 3 % off in the GaAs
+cell with 0.07 eV, where 48 are converged; the run warns in the second case. 16 cost 2 % in silicon.
 
 The closure of a **single** state is less accurate than that of all occupied states together: about 1 %
-of its $\Sigma_c$ gradient at 40 eV of stored bands, less with more. An exact sum inside a small sphere is
-no reference for a semicore shell: Ga 3d at 40 Ry misses 0.3 eV of $E_c$.
+of its $\Sigma_c$ gradient at 40 eV of stored bands, less with more. It holds bands outside the
+plane-wave sphere too: Ga 3d at 40 Ry gains 0.28 eV of $E_c$ from them, and hardly any force.
 
 ## 7 Limits
 
 * Scalar orbitals, full or empty bands, time reversal, PBE start, one spin channel.
 * `gw_density_file` needs a WFN without crystal symmetry: symmetry partners of a q act differently
   on a single state. `rpa_forces` accepts any and averages over the space group.
-* RPA forces leave out the exact-exchange part of the total energy, which is not in $E_c$.
+* `rpa_forces.dat` leaves out the forces of the DFT run itself: add them.
 * **Exciton forces need two more terms.** For $\Omega=\langle A\vert H_{\rm BSE}\vert A\rangle$ the density matrix gives the
   quasiparticle part. Missing are the change of the kernel, whose static $W$ enters (RF 6) as one more
   frequency $\nu=0$ with $L$ built from the exciton amplitude, and the mixing of occupied with empty
