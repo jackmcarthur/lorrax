@@ -16,13 +16,12 @@ Usage
         wfn=wfn,
         sys_dim=params.get("sys_dim", 3),
     )
-    # ctx.truncation_2d  — bool, safe to pass to build_local_ionic_potential_on_G_total
+    # ctx.truncation_2d  — bool, safe to pass to build_ionic_and_core / build_dft_potentials
     # ctx.pseudos        — the validated dict (same object, just confirms non-empty)
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 from ffi import _services      # noqa: F401  (path bootstrap; dies with the
                                  # owner's workspace fix -- see _services.py)
@@ -314,9 +313,179 @@ def check_degeneracy_consistency(
 # ---------------------------------------------------------------------------
 
 #: QE <dft><functional> names whose V_xc ``psp.xc`` reproduces
-#: (``dft_operators.compute_V_H_and_V_xc`` evaluates PBE only).  The NSCF and
-#: dense-H drivers build the same V_scf (``psp.scf_potential``).
+#: (``dft_operators.compute_V_H_and_V_xc`` evaluates PBE only).  The NSCF,
+#: dense-H, and band-tail drivers build the same V_scf (``psp.scf_potential``).
 DENSE_H_FUNCTIONALS = ("PBE",)
+
+#: Normalized UPF ``PP_HEADER.functional`` tokens representing PBE.
+PBE_UPF_FUNCTIONALS = frozenset({"PBE", "SLA PW PBX PBC"})
+
+#: QE schema XML tags indicating non-semilocal XC extensions unsupported by ``psp.xc``.
+_QE_XC_EXTENSION_TAGS = ("hybrid", "vdW", "dftU")
+
+
+def _normalize_functional(raw) -> str:
+    """Collapse internal whitespace and uppercase a functional tag."""
+    return " ".join(str(raw or "").strip().upper().split())
+
+
+def _functional_matches(pp_functional: str, target_functional: str) -> bool:
+    """True when a UPF functional header matches the run's DFT functional."""
+    pp_norm = _normalize_functional(pp_functional)
+    target_norm = _normalize_functional(target_functional)
+    if not pp_norm:
+        return True
+    if target_norm in DENSE_H_FUNCTIONALS:
+        return pp_norm in PBE_UPF_FUNCTIONALS
+    return pp_norm == target_norm
+
+
+def _scan_qe_xml_hamiltonian_flags(xml_path: str | None) -> tuple[tuple[str, ...], bool]:
+    """Scan a QE ``data-file-schema.xml`` for XC extension tags and magnetism flags."""
+    import os
+    import xml.etree.ElementTree as ET
+
+    if not xml_path:
+        return (), False
+    path_str = str(xml_path)
+    if not os.path.isfile(path_str):
+        return (), False
+    root = ET.parse(path_str).getroot()
+    tags = {e.tag.split("}")[-1] for e in root.iter()}
+    xc_ext = tuple(tag for tag in _QE_XC_EXTENSION_TAGS if tag in tags)
+    is_mag = False
+    for elem in root.iter():
+        short = elem.tag.split("}")[-1]
+        if short in ("do_magnetization", "lsda"):
+            if (elem.text or "").strip().lower() == "true":
+                is_mag = True
+    return xc_ext, is_mag
+
+
+def validate_pbe_hamiltonian_inputs(
+    wfn,
+    pseudos: dict,
+    *,
+    qe_xml_path: str | None = None,
+    require_nonmagnetic: bool = False,
+    require_scalar: bool = False,
+    dft_dim: int | None = None,
+    mesh=None,
+    gate: str = "pbe_hamiltonian",
+    fix: str = "",
+) -> None:
+    """Canonical preflight confirming ``psp.scf_potential.build_dft_potentials`` can rebuild ``H``.
+
+    Checks, in order:
+
+    1. Optional ``dft_dim`` (refuses 0D systems where periodic 2D/3D Poisson is invalid).
+    2. Optional ``require_scalar`` (``nspin == 1`` and ``nspinor == 1``) and
+       ``require_nonmagnetic`` (``nspin == 1``, ``domag == False``, and QE XML
+       ``lsda`` / ``do_magnetization`` false).
+    3. WFN / start metadata functional (refuses hybrid or non-PBE starts).
+    4. QE XML ``("hybrid", "vdW", "dftU")`` tag scanning (wrapped in
+       ``rank0_read_payload`` when ``mesh`` is provided so non-rank-0 processes
+       never perform filesystem checks or invoke ``resolve_qe_symmetry``).
+    5. Pseudopotential UPF headers: norm-conserving (``NC`` / ``SL``, neither
+       ultrasoft nor PAW) and normalized PBE functional token in
+       :data:`PBE_UPF_FUNCTIONALS` (``{"PBE", "SLA PW PBX PBC"}``).
+    """
+    fix_text = fix or "use a plain semilocal PBE DFT start with norm-conserving pseudopotentials"
+
+    if dft_dim is not None and int(dft_dim) == 0:
+        raise ValueError(
+            f"GATE {gate}: got: 0D system (sys_dim = 0); want: 2D or 3D "
+            "DFT boundary; why: build_dft_potentials solves periodic 3D or 2D Poisson only and "
+            f"does not rebuild isolated 0D potentials; fix: {fix_text}.")
+
+    nspin = int(getattr(wfn, "nspin", 1) or 1)
+    nspinor = int(getattr(wfn, "nspinor", 1) or 1)
+    domag = bool(getattr(wfn, "domag", getattr(wfn, "do_magnetization", False)))
+    if require_scalar and (nspin != 1 or nspinor != 1):
+        raise ValueError(
+            f"GATE {gate}: got: nspin={nspin}, nspinor={nspinor}; want: scalar wavefunction "
+            f"(nspin=1, nspinor=1); why: scalar-only PBE Hamiltonian rebuild requested; "
+            f"fix: {fix_text}.")
+    if require_nonmagnetic and (nspin == 2 or domag):
+        raise ValueError(
+            f"GATE {gate}: got: magnetic calculation (nspin={nspin}, domag={domag}); want: "
+            "nonmagnetic (nspin=1, domag=False); why: nonmagnetic PBE Hamiltonian rebuild omits "
+            f"B_xc and spin-polarized channels; fix: {fix_text}.")
+
+    start = getattr(wfn, "hybrid_metadata", None)
+    is_hybrid = bool(getattr(start, "is_hybrid", False)) if start is not None else False
+    raw_dft_func = (
+        getattr(start, "dft_functional", "")
+        if start is not None else getattr(wfn, "functional", "")
+    )
+    dft_func = _normalize_functional(raw_dft_func)
+    if is_hybrid or (dft_func and dft_func not in PBE_UPF_FUNCTIONALS):
+        raise ValueError(
+            f"GATE {gate}: got: a {dft_func or 'hybrid'} start; want: "
+            f"{', '.join(DENSE_H_FUNCTIONALS)}; why: build_dft_potentials evaluates semilocal "
+            f"PBE V_xc only; fix: {fix_text}.")
+
+    explicit_ext = (
+        getattr(start, "xc_extensions", None)
+        if start is not None else None
+    ) or getattr(wfn, "xc_extensions", None)
+    if explicit_ext and not require_nonmagnetic:
+        xc_ext = tuple(str(x) for x in explicit_ext)
+        xml_mag = False
+    else:
+        start_xml = qe_xml_path or (getattr(start, "xml_path", None) if start is not None else None)
+        label = (str(start_xml) if start_xml
+                 else str(getattr(wfn, "filename", None) or getattr(wfn, "path", None) or "qe_xml"))
+
+        def _read_xml_flags() -> tuple[tuple[str, ...], bool]:
+            xml_p = start_xml
+            if xml_p is None:
+                binding = getattr(wfn, "qe_symmetry_binding", None)
+                if binding is None:
+                    resolve = getattr(wfn, "resolve_qe_symmetry", None)
+                    binding = resolve() if callable(resolve) else None
+                if binding is not None:
+                    xml_p = getattr(binding, "schema_path", None)
+            return _scan_qe_xml_hamiltonian_flags(xml_p)
+
+        if mesh is not None:
+            from file_io.commit_state import rank0_read_payload
+            xc_ext_xml, xml_mag = rank0_read_payload(
+                label, stage=f"{gate}.qe_xc_extensions", read=_read_xml_flags, mesh=mesh)
+        else:
+            xc_ext_xml, xml_mag = _read_xml_flags()
+        xc_ext = tuple(str(x) for x in explicit_ext) if explicit_ext else tuple(xc_ext_xml)
+
+    if xc_ext:
+        raise ValueError(
+            f"GATE {gate}: got: QE run with {', '.join(xc_ext)}; want: plain "
+            f"{', '.join(DENSE_H_FUNCTIONALS)} without vdW, DFT+U, or hybrid extensions; why: "
+            f"build_dft_potentials rebuilds semilocal PBE V_xc only; fix: {fix_text}.")
+    if require_nonmagnetic and xml_mag:
+        raise ValueError(
+            f"GATE {gate}: got: magnetic QE run in XML; want: nonmagnetic "
+            "(lsda=false, do_magnetization=false); why: nonmagnetic PBE Hamiltonian rebuild "
+            f"omits B_xc and spin-polarized channels; fix: {fix_text}.")
+
+    for elem, pp in (pseudos or {}).items():
+        h = getattr(pp, "pp_header", None)
+        if h is None:
+            continue
+        raw_kind = getattr(h, "pseudo_type", None)
+        kind = str(getattr(raw_kind, "value", raw_kind) or "").strip().upper()
+        if ((raw_kind is not None and kind not in ("NC", "SL"))
+                or _upf_flag(getattr(h, "is_ultrasoft", False))
+                or _upf_flag(getattr(h, "is_paw", False))):
+            raise ValueError(
+                f"GATE {gate}: got: {elem} UPF pseudo_type={kind or 'USPP/PAW'} "
+                "(ultrasoft or PAW); want: norm-conserving pseudopotential (NC/SL); why: the "
+                f"rebuilt Kohn-Sham operator assumes overlap S = 1; fix: {fix_text}.")
+        pp_func = _normalize_functional(getattr(h, "functional", ""))
+        if pp_func and pp_func not in PBE_UPF_FUNCTIONALS:
+            raise ValueError(
+                f"GATE {gate}: got: {elem} UPF functional {pp_func!r}; want: "
+                f"{', '.join(DENSE_H_FUNCTIONALS)}; why: build_dft_potentials evaluates PBE V_xc "
+                f"only; fix: {fix_text}.")
 
 #: Peak dense bytes per k, in units of ``N²·16`` (complex128), N = nspinor·ngk:
 #: the unit-vector block, H, the eigenvectors and the solver workspace (two).
@@ -448,8 +617,8 @@ def _qe_run_failures(crystal, pseudos: dict, *, pseudo_dir: str,
                 f"why: H(G,G') is built with overlap S = 1, which holds for "
                 f"norm-conserving pseudopotentials only (no USPP or PAW); fix: "
                 f"a norm-conserving UPF in the QE run, or {_QE_ROUTE}"))
-        pp_functional = str(h.functional or "").strip().upper()
-        if pp_functional and pp_functional != crystal.functional:
+        pp_functional = _normalize_functional(getattr(h, "functional", ""))
+        if pp_functional and not _functional_matches(pp_functional, crystal.functional):
             failures.append((
                 "functional",
                 f"got {elem} UPF generated with {pp_functional!r} in a "

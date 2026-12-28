@@ -17,15 +17,14 @@ chain and moves here in ARCH wave 3.
 from __future__ import annotations
 
 from functools import lru_cache, partial
+import os
 from typing import NamedTuple
-import warnings
 
 import numpy as np
 import jax
 import jax.numpy as jnp
 
 import common.timing as timing
-from common.fft_helpers import make_sharded_fftn_3d
 from common.log import get_logger
 from jax.sharding import PartitionSpec as P
 
@@ -40,6 +39,7 @@ __all__ = [
     "clear_retained_psi_G",
     "direct_field_matrices",
     "hartree_potential_from_rho",
+    "peek_retained_occupied_psi_G",
     "retain_occupied_psi_G",
     "star_wedge_kspec",
     "wedge_density_occupations",
@@ -53,10 +53,17 @@ __all__ = [
 _RETAINED_OCCUPIED_PSI_G: dict = {}
 
 
+def _wfn_path_str(wfn) -> str:
+    for attr in ("path", "filename", "_filename"):
+        val = getattr(wfn, attr, None)
+        if val:
+            return str(val)
+    return ""
+
+
 def _wfn_cache_key(wfn) -> tuple:
-    path = str(getattr(wfn, "path", getattr(wfn, "filename", "")))
     return (
-        id(wfn), path,
+        id(wfn), _wfn_path_str(wfn),
         int(wfn.nbands), int(wfn.ngkmax), int(wfn.nspinor),
     )
 
@@ -167,65 +174,110 @@ def _consume_retained_psi_G(*, wfn, k_spec, nb_load: int, bispinor: bool,
         psi_G, k_rows_dev, nb_load=int(nb_load), nb_pad=nb_pad, mesh=mesh)
 
 
-@partial(jax.jit, static_argnames=("mesh", "blat", "truncation_2d"))
-def _hartree_potential_and_sums(rho_r, bdot, bvec, *, mesh, blat, truncation_2d):
-    """``(V_H(r), Σρ, Σρ·V_H)`` in one compiled executable via ``psp.dft_operators``."""
-    from psp.dft_operators import poisson_potential_from_rhoG
+def peek_retained_occupied_psi_G(
+    wfn_path=None,
+    *,
+    min_nb: int | None = None,
+    k_spec=None,
+    n_k: int | None = None,
+    mesh=None,
+    nspinor: int | None = None,
+    ngkmax: int | None = None,
+    expected_spec=None,
+):
+    """Non-destructively peek at the host-retained occupied ``psi_G`` sphere.
 
-    fftn = make_sharded_fftn_3d(mesh, P(), P(), norm="ortho", axes=(-3, -2, -1))
-    rho_G = fftn(rho_r)
-    V_H_r = poisson_potential_from_rhoG(
-        rho_G, bdot, bvec=bvec, blat=blat, truncation_2d=truncation_2d)
-    return V_H_r, jnp.sum(rho_r), jnp.sum(rho_r * V_H_r)
+    Returns ``(psi_G, nb, k_spec)`` or ``None`` WITHOUT clearing or mutating
+    ``_RETAINED_OCCUPIED_PSI_G``, allowing a Stage 2 consumer (e.g.
+    ``gw.band_tail_orbitals``) to reuse Stage 1's already-loaded ``psi_G``
+    with zero extra ``WFN.h5`` disk reads while leaving the spill intact for
+    Stage 3 Hartree's :func:`_consume_retained_psi_G`.
+
+    Optional metadata filters (``min_nb``, ``k_spec``, ``n_k``, ``mesh``,
+    ``nspinor``, ``ngkmax``, ``expected_spec``) are checked against the host
+    spill header *before* any H2D restore so mismatches incur zero transfers.
+    """
+    entry = _RETAINED_OCCUPIED_PSI_G.get("entry")
+    if entry is None or entry.get("spill") is None:
+        return None
+    if wfn_path is not None:
+        wkey = entry.get("wfn_key", ())
+        have = str(wkey[1]) if len(wkey) > 1 else ""
+        if isinstance(wfn_path, (str, os.PathLike)):
+            want = os.fspath(wfn_path)
+            if not have or (have != want and os.path.abspath(have) != os.path.abspath(want)):
+                return None
+        elif (hasattr(wfn_path, "nbands")
+              and hasattr(wfn_path, "ngkmax")
+              and hasattr(wfn_path, "nspinor")):
+            if wkey != _wfn_cache_key(wfn_path):
+                return None
+        else:
+            want = _wfn_path_str(wfn_path)
+            if not want or not have or (have != want and os.path.abspath(have) != os.path.abspath(want)):
+                return None
+
+    nb_logical = int(entry["nb_logical"])
+    k_dom = str(entry["k_domain"])
+    spill = entry["spill"]
+    sp_shape = getattr(spill, "shape", None)
+    sp_sharding = getattr(spill, "sharding", None)
+
+    if min_nb is not None and nb_logical < int(min_nb):
+        return None
+    if sp_shape is not None and len(sp_shape) == 4:
+        if nspinor is not None and int(sp_shape[2]) != int(nspinor):
+            return None
+        if ngkmax is not None and int(sp_shape[3]) != int(ngkmax):
+            return None
+        if k_spec is not None:
+            nk_ret = int(sp_shape[0])
+            if k_spec == k_dom:
+                if n_k is not None and nk_ret != int(n_k):
+                    return None
+            elif k_dom == "ibz" and getattr(k_spec, "rows", None) is not None:
+                cand = np.asarray(k_spec.rows, dtype=np.int32)
+                if (n_k is not None and int(cand.size) != int(n_k)) or (
+                    int(cand.size) > 0 and (int(cand.min()) < 0 or int(cand.max()) >= nk_ret)
+                ):
+                    return None
+            elif not (
+                k_dom == "ibz" and k_spec == "full_bz" and nk_ret == 1
+                and (n_k is None or int(n_k) == 1)
+            ):
+                return None
+    if mesh is not None and getattr(sp_sharding, "mesh", None) != mesh:
+        return None
+    if expected_spec is not None and getattr(sp_sharding, "spec", None) != expected_spec:
+        return None
+
+    from common.collectives import restore_from_host
+
+    psi_G = restore_from_host(spill, consume=False)
+    return psi_G, nb_logical, k_dom
 
 
-_RHO_SYM_PERM_CACHE: dict = {}
 _RHO_SYM_WARN = 1.0e-4
 
 
-@jax.jit
-def _symmetrise_with_movement(rho, perm):
-    from gw.qsgw_density import symmetrise_density
+def _hartree_potential_and_sums(rho_r, bdot, bvec, *, mesh=None, blat, truncation_2d):
+    """Delegate ``(V_H(r), Σρ, Σρ·V_H)`` to :func:`psp.dft_scalars._hartree_potential_and_sums`."""
+    del mesh
+    from psp.dft_scalars import _hartree_potential_and_sums as _dft_hartree_potential_and_sums
+    return _dft_hartree_potential_and_sums(
+        rho_r, bdot, bvec, blat=blat, truncation_2d=truncation_2d)
 
-    rho_sym = symmetrise_density(rho, perm)
-    return rho_sym, jnp.max(jnp.abs(rho)), jnp.max(jnp.abs(rho_sym - rho))
+
+def _symmetrise_with_movement(rho, perm):
+    """Delegate space-group density symmetrisation to :func:`psp.dft_scalars._symmetrise_with_movement`."""
+    from psp.dft_scalars import _symmetrise_with_movement as _dft_symmetrise_with_movement
+    return _dft_symmetrise_with_movement(rho, perm)
 
 
 def _symmetrize_density_if_needed(rho_r, wfn, *, print_fn=None):
-    ntran = int(getattr(wfn, "ntran", 0) or 0)
-    mats = getattr(wfn, "sym_matrices", None)
-    taus = getattr(wfn, "translations", None)
-    if ntran <= 1 or mats is None or taus is None:
-        return rho_r
-    grid = tuple(int(s) for s in np.shape(rho_r))
-    mats_arr = np.asarray(mats)[:ntran].astype(np.int64)
-    taus_arr = np.asarray(taus, dtype=np.float64)[:ntran]
-    key = (grid, mats_arr.tobytes(), taus_arr.tobytes())
-    if key not in _RHO_SYM_PERM_CACHE:
-        from symmetry_maps import fft_grid_pullback_perm
-        try:
-            _RHO_SYM_PERM_CACHE[key] = fft_grid_pullback_perm(
-                mats_arr, taus_arr, grid, validate=True)
-        except Exception as exc:
-            warnings.warn(
-                f"rho symmetrisation is UNAVAILABLE on the {grid} grid: {exc!r}.",
-                RuntimeWarning)
-            _RHO_SYM_PERM_CACHE[key] = None
-    perm = _RHO_SYM_PERM_CACHE[key]
-    if perm is None:
-        return rho_r
-    rho_sym, scale, moved = _symmetrise_with_movement(
-        jnp.asarray(rho_r, dtype=jnp.float64), jnp.asarray(perm, jnp.int32))
-    scale_f, moved_f = (float(v) for v in jax.device_get((scale, moved)))
-    rel_moved = moved_f / (scale_f or 1.0)
-    if print_fn is not None:
-        print_fn(f"    rho symmetrisation: {int(perm.shape[0])} space-group "
-                 f"operations, max|Δρ|/max|ρ| = {rel_moved:.3e}")
-    if rel_moved > _RHO_SYM_WARN:
-        warnings.warn(
-            f"the density moved by {rel_moved:.3e} (relative) under the "
-            f"space-group average.", RuntimeWarning)
-    return rho_sym
+    from psp.dft_scalars import symmetrize_valence_density
+    return symmetrize_valence_density(
+        rho_r, wfn, warn_tol=_RHO_SYM_WARN, print_fn=print_fn)
 
 
 _LAST_HARTREE_STATS: dict | None = None

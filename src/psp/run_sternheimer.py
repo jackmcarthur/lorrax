@@ -1047,7 +1047,7 @@ def run_sternheimer(
         log.info(f"\n── V_scf ──")
     V_scf, V_loc, vnl_setup = build_dft_potentials(
         wfn, pseudos, rho_val,
-        truncation_2d=truncation_2d, verbose=verbose)
+        truncation_2d=truncation_2d, vnl_derivatives=True, verbose=verbose)
 
     # ── Unfolded WFN buffer (all k, all bands we need) ─────────────────
     if verbose:

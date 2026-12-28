@@ -114,7 +114,13 @@ def _symmetrise_with_movement(rho, perm):
     return rho_sym, jnp.max(jnp.abs(rho)), jnp.max(jnp.abs(rho_sym - rho))
 
 
-def symmetrize_valence_density(rho_r, wfn, *, print_fn=None):
+def symmetrize_valence_density(
+    rho_r,
+    wfn,
+    *,
+    warn_tol: float = RHO_SYM_WARN,
+    print_fn=None,
+):
     """Project ``rho(r)`` onto the WFN space group's invariant subspace."""
     grid = tuple(int(s) for s in np.shape(rho_r))
     perm = _rho_sym_perm(wfn, grid)
@@ -124,13 +130,14 @@ def symmetrize_valence_density(rho_r, wfn, *, print_fn=None):
     rho_sym, scale, moved = _symmetrise_with_movement(
         jnp.asarray(rho_r, dtype=jnp.float64), jnp.asarray(perm, jnp.int32)
     )
-    moved_rel = float(moved) / (float(scale) or 1.0)
+    scale_f, moved_f = (float(v) for v in jax.device_get((scale, moved)))
+    moved_rel = moved_f / (scale_f or 1.0)
     if print_fn is not None:
         print_fn(
             f"    rho symmetrisation: {int(perm.shape[0])} space-group "
             f"operations, max|Δρ|/max|ρ| = {moved_rel:.3e}"
         )
-    if moved_rel > RHO_SYM_WARN:
+    if moved_rel > float(warn_tol):
         warnings.warn(
             f"the density moved by {moved_rel:.3e} (relative) under the "
             f"space-group average, far more than an accumulation residual. "

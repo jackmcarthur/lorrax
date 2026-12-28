@@ -84,7 +84,7 @@ _DEFERRED_EXPORTS = frozenset({
     "BispinorGWMode", "LorraxConfig", "coerce_bispinor_gw_mode",
     "read_cohsex_input", "load_pseudopotentials", "load_pseudopotentials_agreed",
     "build_atom_pp_assignments",
-    "padded_gvectors", "build_local_ionic_potential_on_G_total",
+    "padded_gvectors",
     "validate_operator_inputs", "vnl_ops",
     "star_wedge_rows", "star_tables", "broadcast_ibz_to_full_bz",
     "ExactHartreeMatrices", "compute_hartree_matrix",
@@ -106,7 +106,7 @@ if TYPE_CHECKING:
     BispinorGWMode = LorraxConfig = coerce_bispinor_gw_mode = _LAZY
     read_cohsex_input = load_pseudopotentials = load_pseudopotentials_agreed = _LAZY
     build_atom_pp_assignments = _LAZY
-    padded_gvectors = build_local_ionic_potential_on_G_total = _LAZY
+    padded_gvectors = _LAZY
     validate_operator_inputs = vnl_ops = _LAZY
     star_wedge_rows = star_tables = broadcast_ibz_to_full_bz = _LAZY
     ExactHartreeMatrices = compute_hartree_matrix = _LAZY
@@ -165,7 +165,6 @@ def _load_deps():
         load_pseudopotentials_agreed,
     )
     from psp.dft_operators import padded_gvectors
-    from psp.radial.build_projectors_qe import build_local_ionic_potential_on_G_total
     from psp.operator_checks import validate_operator_inputs
     import psp.vnl_ops as vnl_ops
     from symmetry_maps import star_wedge_rows, star_wedge_tables as star_tables
@@ -481,23 +480,20 @@ def main(argv=None):
             # ---- build V_loc on the FFT grid (k-independent) ----
             stages.begin(1, "Ionic potentials", name="kin_ion.potentials", emit_result=False)
             log.debug("Building V_loc...")
+            from psp.species import extract_species
+            species_list = extract_species(pseudos) if pseudos else []
             with timing.section("build_V_loc") as _sec_vloc:
                 from psp.ionic_gspace import build_ionic_and_core
-                from psp.pseudos import symbol_to_Z
-                present_Z = {int(z) for z in np.asarray(wfn.atom_types).ravel()}
-                live_pseudos = {
-                    el: p for el, p in pseudos.items()
-                    if symbol_to_Z(el) in present_Z
-                }
-                if not live_pseudos:
+                if not species_list:
                     V_loc_r = jnp.zeros((nx, ny, nz), dtype=jnp.float64)
                 else:
-                    V_loc_r = jnp.asarray(
-                        build_ionic_and_core(
-                            wfn, live_pseudos, (nx, ny, nz),
-                            truncation_2d=ctx.truncation_2d,
-                            need_core=False)[0],
-                        dtype=jnp.float64)
+                    V_loc_raw, _, _ = build_ionic_and_core(
+                        wfn, pseudos, (nx, ny, nz),
+                        truncation_2d=ctx.truncation_2d,
+                        need_core=False,
+                        species_list=species_list,
+                    )
+                    V_loc_r = jnp.asarray(V_loc_raw, dtype=jnp.float64)
 
             vnl_setup = None
             _sec_vnl_elapsed = 0.0
@@ -511,6 +507,7 @@ def main(argv=None):
                         pseudos,
                         nspinor=int(wfn.nspinor),
                         derivatives=False,
+                        species_list=species_list,
                     )
                 _sec_vnl_elapsed = float(getattr(_sec_vnl, "elapsed", 0.0) or 0.0)
 

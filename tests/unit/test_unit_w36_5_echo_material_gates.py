@@ -503,7 +503,11 @@ def test_downfold_reconstruct_w0_lr_refuses_metal_wfn(monkeypatch):
     monkeypatch.setattr(padding, "padded_mu_extent", lambda n, _m: n)
     monkeypatch.setattr(
         gw_config.LorraxConfig, "from_input_file",
-        classmethod(lambda cls, _p: NS(paths=NS(wfn_file="/fake/metal_WFN.h5"), sys_dim=3)),
+        classmethod(lambda cls, _p: NS(
+            paths=NS(wfn_file="/fake/metal_WFN.h5"),
+            sys_dim=3,
+            screening=NS(w_band_tail=False),
+        )),
     )
     monkeypatch.setattr(wfn_loader, "WfnLoader", _MetalWfn)
 
@@ -725,18 +729,27 @@ def test_dipole_main_refuses_invalid_nband(tmp_path, monkeypatch):
         gd.main(["-i", str(tmp_path / "cohsex.in")])
 
 
-def test_build_projectors_qe_3d_alphaz_failure_raises_gate(monkeypatch):
-    """3D alphaZ computation errors in build_local_ionic_potential_on_G_total must not be swallowed."""
-    from psp.radial import build_projectors_qe as bpq
+def test_build_ionic_and_core_3d_alphaz_failure_raises_gate(monkeypatch):
+    """3D alphaZ computation errors in build_ionic_and_core must not be swallowed."""
+    from psp import ionic_gspace as ig, radial_tables as rtab
+    from psp.species import SpeciesData
 
     r = np.linspace(0.01, 2.0, 16)
     rab = np.full_like(r, r[1] - r[0])
-    pseudo = NS(
-        pp_header=NS(z_valence=4.0),
-        pp_mesh=NS(pp_r=NS(value=r), pp_rab=NS(value=rab)),
-        pp_local=NS(value=-4.0 / r),
+    sp = SpeciesData(
+        element="Si", z_valence=4.0, z_atomic=14,
+        r=r, rab=rab, vloc_r=-4.0 / r, rho_core_r=np.zeros_like(r), has_nlcc=False,
+        n_proj=0, beta_r=np.zeros((0, len(r))), proj_l=np.zeros(0, dtype=np.int32),
+        dij=np.zeros((0, 0)), kkbeta=len(r),
     )
-    orig_scheme = bpq._qe_vloc_radial_scheme
+    wfn = NS(
+        cell_volume=100.0,
+        bvec=np.eye(3, dtype=np.float64),
+        blat=1.0,
+        atom_types=np.array([14], dtype=np.int32),
+        atom_crys=np.zeros((1, 3), dtype=np.float64),
+    )
+    orig_scheme = rtab.qe_vloc_radial_scheme
     calls = {"n": 0}
 
     def _fail_on_alphaz(_r, _rab):
@@ -745,15 +758,10 @@ def test_build_projectors_qe_3d_alphaz_failure_raises_gate(monkeypatch):
             raise ValueError("synthetic radial error")
         return orig_scheme(_r, _rab)
 
-    monkeypatch.setattr(bpq, "_qe_vloc_radial_scheme", _fail_on_alphaz)
+    monkeypatch.setattr(rtab, "qe_vloc_radial_scheme", _fail_on_alphaz)
     with pytest.raises(RuntimeError, match="GATE vloc_alphaz_failed: synthetic radial error"):
-        bpq.build_local_ionic_potential_on_G_total(
-            assignments=[{"pseudo": pseudo, "position": np.zeros(3)}],
-            species_groups=[(pseudo, np.zeros((1, 3)))],
-            fft_grid=(4, 4, 4),
-            bdot=np.eye(3),
-            cell_volume=100.0,
-            truncation_2d=False,
+        ig.build_ionic_and_core(
+            wfn, {}, (4, 4, 4), truncation_2d=False, need_core=False, species_list=[sp],
         )
 
 

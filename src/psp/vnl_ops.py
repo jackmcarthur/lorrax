@@ -459,6 +459,7 @@ class ChannelMeta:
     E: np.ndarray                   # (2, 2, R, R) D-matrix (full spin)
     beta_table_start: int           # index into flattened radial table
     natoms: int
+    z_atomic: int = 0               # atomic number Z of the owning species (0 if unset)
 
 
 @dataclass
@@ -514,6 +515,7 @@ class VNLSetup:
     eigts_y: jax.Array | None = None       # (N_at, 2*My+1) complex128
     eigts_z: jax.Array | None = None       # (N_at, 2*Mz+1) complex128
     eigts_half: tuple[int, int, int] | None = None
+    atom_z: np.ndarray | None = None       # (N_at,) int32 — atomic number per unique atom
 
     def __post_init__(self):
         if self.B_dev is None and self.B is not None:
@@ -542,6 +544,21 @@ class VNLSetup:
             self.Binv_dev = jnp.asarray(
                 np.linalg.inv(B_np) if abs(det) > 1e-30 else np.zeros((3, 3)),
                 dtype=jnp.float64)
+        if (self.atom_z is None and self.atom_tau is not None
+                and self.row_atom_idx is not None and self.channels
+                and any(int(getattr(ch, "z_atomic", 0)) > 0 for ch in self.channels)):
+            n_at = int(self.atom_tau.shape[0])
+            row_atom_np = np.asarray(self.row_atom_idx, dtype=np.int32)
+            z_parts = [
+                np.full(int(ch.natoms) * int(ch.R), int(getattr(ch, "z_atomic", 0)), dtype=np.int32)
+                for ch in self.channels if int(ch.natoms) * int(ch.R) > 0
+            ]
+            if z_parts:
+                row_z_np = np.concatenate(z_parts)
+                if row_z_np.size == row_atom_np.size:
+                    az = np.zeros((n_at,), dtype=np.int32)
+                    az[row_atom_np] = row_z_np
+                    self.atom_z = az
 
 
 @dataclass
@@ -948,7 +965,7 @@ def build_vnl_setup(
             channels.append(ChannelMeta(
                 l=l, nbeta=nbeta, msize=msize, R=R,
                 tau=tau, E=E_np, beta_table_start=beta_idx,
-                natoms=natoms,
+                natoms=natoms, z_atomic=int(sp.z_atomic),
             ))
             beta_idx += nbeta
         sp_proj_offset += int(sp.n_proj)
@@ -988,6 +1005,7 @@ def build_vnl_setup(
     l_parts: list[np.ndarray] = []
     m_parts: list[np.ndarray] = []
     tau_parts: list[np.ndarray] = []
+    z_parts: list[np.ndarray] = []
     coupled_row_blocks: list[tuple[int, int, int]] = []
     row_offset = 0
 
@@ -1002,6 +1020,7 @@ def build_vnl_setup(
         m_parts.append(np.tile(m_one, ch.natoms))
         l_parts.append(np.full(n_ch, ch.l, dtype=np.int32))
         tau_parts.append(np.repeat(np.asarray(ch.tau, dtype=np.float64), ch.R, axis=0))
+        z_parts.append(np.full(n_ch, int(ch.z_atomic), dtype=np.int32))
         for _ in range(ch.natoms):
             coupled_row_blocks.append((row_offset, row_offset + ch.R, channel_index))
             row_offset += ch.R
@@ -1011,11 +1030,13 @@ def build_vnl_setup(
         row_l_np = np.concatenate(l_parts)
         row_m_np = np.concatenate(m_parts)
         row_tau_np = np.concatenate(tau_parts, axis=0)
+        row_z_np = np.concatenate(z_parts)
     else:
         row_beta_idx = np.zeros((0,), dtype=np.int32)
         row_l_np = np.zeros((0,), dtype=np.int32)
         row_m_np = np.zeros((0,), dtype=np.int32)
         row_tau_np = np.zeros((0, 3), dtype=np.float64)
+        row_z_np = np.zeros((0,), dtype=np.int32)
 
     row_beta_idx_j = jnp.asarray(row_beta_idx, dtype=jnp.int32)
     row_l_j = jnp.asarray(row_l_np, dtype=jnp.int32)
@@ -1028,6 +1049,10 @@ def build_vnl_setup(
     (atom_tau_j, atom_tau_cart_j, row_atom_idx_j,
      eigts_x, eigts_y, eigts_z, eigts_half, Binv_dev) = _build_unique_atom_and_eigts(
         row_tau_np, B, q_max, fft_grid=fft_grid)
+    n_unique_atoms = int(atom_tau_j.shape[0])
+    atom_z_np = np.zeros((n_unique_atoms,), dtype=np.int32)
+    if n_unique_atoms > 0 and row_z_np.size > 0:
+        atom_z_np[np.asarray(row_atom_idx_j, dtype=np.int32)] = row_z_np
     row_cil_j = jnp.asarray(
         float(prefactor) * (1j) ** row_l_np.astype(np.int64),
         dtype=jnp.complex128)
@@ -1060,6 +1085,7 @@ def build_vnl_setup(
         row_atom_idx=row_atom_idx_j,
         eigts_x=eigts_x, eigts_y=eigts_y, eigts_z=eigts_z,
         eigts_half=eigts_half,
+        atom_z=atom_z_np,
     )
     if build_compact or compute_contact:
         setup.E_compact = compact_vnl_coupling(setup)
@@ -1382,6 +1408,245 @@ def _build_vnl_kdata_core(
         E_compact=setup.E_compact,
         Z_dZ=Z_dZ,
     )
+
+
+# ---------------------------------------------------------------------------
+# First-class per-atom projector layout & G-sphere assembly
+# ---------------------------------------------------------------------------
+
+def atom_projector_layout(
+    setup: VNLSetup,
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray]:
+    """Per-atom row ownership, coupling-block table, max rows/atom, and coupling matrices.
+
+    Returns ``(owner, block, n_beta, couplings_per_atom)``:
+
+    - ``owner`` : ``(total_R,)`` int32 — unique atom index owning each projector row.
+    - ``block`` : ``(total_R, 2)`` int32 — ``(channel_index, first_row_of_block)`` per row.
+    - ``n_beta`` : ``int`` — maximum projector row count across all atoms (``0`` if none).
+    - ``couplings_per_atom`` : ``(n_atoms, nspinor, nspinor, n_beta, n_beta)`` complex128 —
+      zero-padded per-atom SOC/KB coupling matrices aligned with each atom's sorted rows.
+    """
+    ns = int(setup.nspinor)
+    owner = (
+        np.asarray(setup.row_atom_idx, dtype=np.int32).reshape(-1)
+        if setup.row_atom_idx is not None else np.zeros((0,), dtype=np.int32)
+    )
+    block_rows: list[tuple[int, int]] = []
+    row = 0
+    for c, ch in enumerate(setup.channels):
+        r_ch = int(ch.R)
+        for _ in range(int(ch.natoms)):
+            block_rows.extend([(c, row)] * r_ch)
+            row += r_ch
+    block = np.asarray(block_rows, dtype=np.int32).reshape(-1, 2)
+    n_atoms = (
+        int(setup.atom_tau.shape[0])
+        if setup.atom_tau is not None
+        else (int(owner.max()) + 1 if owner.size > 0 else 0)
+    )
+    n_beta = int(np.bincount(owner).max()) if owner.size > 0 else 0
+    couplings_per_atom = np.zeros(
+        (n_atoms, ns, ns, n_beta, n_beta), dtype=np.complex128)
+    if n_atoms > 0 and n_beta > 0:
+        ch_e = [np.asarray(ch.E, dtype=np.complex128)[:ns, :ns] for ch in setup.channels]
+        for a in range(n_atoms):
+            rows = np.flatnonzero(owner == a)
+            if rows.size == 0:
+                continue
+            blk = block[rows]
+            for c, start in np.unique(blk, axis=0):
+                on = np.flatnonzero((blk == (c, start)).all(axis=1))
+                couplings_per_atom[a][:, :, on[:, None], on[None]] = ch_e[int(c)]
+    return owner, block, n_beta, couplings_per_atom
+
+
+@functools.lru_cache(maxsize=16)
+def _assemble_atom_projectors_g_program(
+    l_max: int,
+    eigts_half: tuple[int, int, int],
+    *,
+    has_taper: bool,
+    with_inv_err: bool,
+    use_eigts: bool,
+):
+    """Cached JIT builder of batched per-atom projectors ``(n_own, n_beta, n_G)`` at ``k = 0``.
+
+    Hoists ``G_all`` and ``S_all`` once across all requested atoms, evaluates
+    cubic radial tables directly without nested ``@jax.jit``, and branches on
+    host-verified ``use_eigts`` (zero ``lax.cond``, zero D2H sync).  When
+    ``with_inv_err=True``, returns ``(z_batch, inv_err)`` with scalar
+    ``max |Z(G) - conj(Z(-G))| / max |Z|`` computed in the same JIT.
+    """
+    mx, my, mz = eigts_half
+
+    def _assemble(
+        g_int, b_dev, dq_dev, g_table, ramp,
+        beta_idx, l_idx, m_idx, cil, firsts,
+        atom_tau, eigts_x, eigts_y, eigts_z,
+    ):
+        k_crys = g_int.astype(jnp.float64)
+        k_cart = k_crys @ b_dev
+        q2 = jnp.sum(k_cart * k_cart, axis=1)
+        q = jnp.where(q2 > 0.0, jnp.sqrt(jnp.where(q2 > 0.0, q2, 1.0)), 0.0)
+        g_vals = interp_uniform_cubic_jax(q, 0.0, dq_dev, g_table, zero_exterior=False)
+        if has_taper:
+            g_vals = g_vals * ramp[None, :]
+        s_all = _all_solid_harmonics(k_cart, l_max=l_max)
+        if use_eigts:
+            phase_atom = (
+                eigts_x[firsts][:, g_int[:, 0] + mx]
+                * (eigts_y[firsts][:, g_int[:, 1] + my]
+                   * eigts_z[firsts][:, g_int[:, 2] + mz])
+            )
+        else:
+            phase_atom = jnp.exp(-2j * jnp.pi * (k_crys @ atom_tau[firsts].T)).T
+        return (cil[:, :, None] * phase_atom[:, None, :]) * (
+            g_vals[beta_idx] * s_all[l_idx, m_idx])
+
+    if with_inv_err:
+        def _run_inv(
+            g_int, b_dev, dq_dev, g_table, ramp,
+            beta_idx, l_idx, m_idx, cil, firsts,
+            atom_tau, eigts_x, eigts_y, eigts_z, partner,
+        ):
+            z = _assemble(
+                g_int, b_dev, dq_dev, g_table, ramp,
+                beta_idx, l_idx, m_idx, cil, firsts,
+                atom_tau, eigts_x, eigts_y, eigts_z,
+            )
+            peak = jnp.max(jnp.abs(z))
+            diff = jnp.max(jnp.abs(z - jnp.conj(jnp.take(z, partner, axis=-1))))
+            inv_err = jnp.where(peak <= 1.0e-30, 0.0, diff / jnp.maximum(peak, 1.0e-30))
+            return z, inv_err
+
+        return jax.jit(_run_inv)
+
+    return jax.jit(_assemble)
+
+
+def assemble_atom_projectors_g(
+    setup: VNLSetup,
+    G_int,
+    atom_indices,
+    *,
+    radial_taper=None,
+    partner=None,
+    layout=None,
+):
+    """Assemble batched per-atom ``k = 0`` projectors on ``G_int`` reusing ``setup``.
+
+    Parameters
+    ----------
+    setup : VNLSetup
+        Precomputed nonlocal setup carrying ``B_dev``, ``dq_dev``, ``G_table``,
+        ``eigts_x/y/z``, and ``eigts_half``.
+    G_int : (n_G, 3) int
+        Integer Miller indices of the target G-sphere.
+    atom_indices : sequence of int or None
+        Unique atom indices to assemble; ``None`` or negative entries emit
+        zero-padded dummy atom rows (preserving uniform batch shape across ranks).
+    radial_taper : (n_G,) float64, optional
+        Optional real radial taper multiplying ``G_all(|G|)`` inside the JIT.
+    partner : (n_G,) int32, optional
+        Optional inversion-partner index table (``G -> -G``).  When supplied,
+        returns ``(z_batch, inv_err_dev)`` where ``inv_err_dev`` is the scalar
+        device error ``max |Z(G) - conj(Z(-G))| / max |Z|``.
+    layout : tuple, optional
+        Optional precomputed tuple from :func:`atom_projector_layout` to avoid
+        re-scanning ``setup.channels``.
+
+    Returns
+    -------
+    z_batch : (n_own, n_beta, n_G) complex128 ``jax.Array``
+        Zero-padded per-atom projector batch, or ``(z_batch, inv_err_dev)``
+        when ``partner`` is provided.
+    """
+    g_np = np.asarray(G_int, dtype=np.int32)
+    if g_np.ndim != 2 or int(g_np.shape[1]) != 3:
+        raise ValueError(f"G_int must have shape (n_G, 3); got {g_np.shape}")
+    n_G = int(g_np.shape[0])
+    atom_list = list(atom_indices)
+    n_own = len(atom_list)
+
+    if layout is None:
+        owner, _, n_beta, _ = atom_projector_layout(setup)
+    else:
+        owner = np.asarray(layout[0], dtype=np.int32)
+        n_beta = int(layout[2])
+
+    has_taper = radial_taper is not None
+    if has_taper:
+        ramp_dev = jnp.asarray(radial_taper, dtype=jnp.float64)
+        if ramp_dev.ndim != 1 or int(ramp_dev.shape[0]) != n_G:
+            raise ValueError(
+                f"radial_taper must have shape ({n_G},); got {tuple(ramp_dev.shape)}")
+    else:
+        ramp_dev = None
+
+    with_inv = partner is not None
+    if with_inv:
+        partner_dev = jnp.asarray(partner, dtype=jnp.int32)
+        if partner_dev.ndim != 1 or int(partner_dev.shape[0]) != n_G:
+            raise ValueError(
+                f"partner must have shape ({n_G},); got {tuple(partner_dev.shape)}")
+    else:
+        partner_dev = None
+
+    if n_own == 0 or n_beta == 0 or n_G == 0:
+        z0 = jnp.zeros((n_own, n_beta, n_G), dtype=jnp.complex128)
+        if with_inv:
+            return z0, jnp.asarray(0.0, dtype=jnp.float64)
+        return z0
+
+    n_atoms = int(setup.atom_tau.shape[0]) if setup.atom_tau is not None else 0
+    row_beta_np = np.asarray(setup.row_beta_idx, dtype=np.int32)
+    row_l_np = np.asarray(setup.row_l, dtype=np.int32)
+    row_m_np = np.asarray(setup.row_m, dtype=np.int32)
+    row_cil_np = np.asarray(setup.row_cil, dtype=np.complex128)
+
+    firsts = np.empty(n_own, dtype=np.int32)
+    beta_idx = np.empty((n_own, n_beta), dtype=np.int32)
+    l_idx = np.empty((n_own, n_beta), dtype=np.int32)
+    m_idx = np.empty((n_own, n_beta), dtype=np.int32)
+    cil = np.empty((n_own, n_beta), dtype=np.complex128)
+    for i, a in enumerate(atom_list):
+        if a is None or int(a) < 0:
+            first = 0
+            rows = np.empty(0, dtype=np.int64)
+        else:
+            first = int(a)
+            if first >= n_atoms:
+                raise IndexError(
+                    f"atom index {first} out of range for VNLSetup with {n_atoms} atoms")
+            rows = np.flatnonzero(owner == first)
+        live = np.arange(n_beta) < len(rows)
+        at = (np.zeros(n_beta, dtype=np.int64) if len(rows) == 0
+              else np.pad(rows, (0, n_beta - len(rows)), mode="edge"))
+        firsts[i] = first
+        beta_idx[i] = row_beta_np[at]
+        l_idx[i] = row_l_np[at]
+        m_idx[i] = row_m_np[at]
+        cil[i] = row_cil_np[at] * live
+
+    eigts_half = tuple(int(x) for x in setup.eigts_half)
+    use_eigts = bool(np.all(np.abs(g_np) <= np.asarray(eigts_half)))
+    g_dev = (G_int.astype(jnp.int32) if isinstance(G_int, jax.Array)
+             else jnp.asarray(g_np, dtype=jnp.int32))
+    base_args = (
+        g_dev,
+        setup.B_dev, setup.dq_dev, setup.G_table, ramp_dev,
+        jnp.asarray(beta_idx), jnp.asarray(l_idx), jnp.asarray(m_idx),
+        jnp.asarray(cil), jnp.asarray(firsts),
+        setup.atom_tau, setup.eigts_x, setup.eigts_y, setup.eigts_z,
+    )
+    prog = _assemble_atom_projectors_g_program(
+        int(setup.l_max), eigts_half,
+        has_taper=has_taper, with_inv_err=with_inv, use_eigts=use_eigts,
+    )
+    if with_inv:
+        return prog(*base_args, partner_dev)
+    return prog(*base_args)
 
 
 _SYM_A = (0, 0, 0, 1, 1, 2)

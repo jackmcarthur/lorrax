@@ -44,24 +44,109 @@ def erf_np(x) -> np.ndarray:
     return flat.reshape(arr.shape)
 
 
-@functools.lru_cache(maxsize=1)
-def _get_l0_vloc_hankel_jit():
-    """Return a fused GPU l=0 Hankel kernel computing ``erf(r)/r`` on device."""
+def _l0_vloc_hankel_impl(
+    r_pad,
+    vloc_r_pad,
+    rho_c_pad,
+    w0_pad,
+    z_e2,
+    q_grid,
+    *,
+    compute_core: bool,
+):
+    """Unwrapped batched l=0 Hankel transform for ``vloc`` (+ optional ``nlcc``).
+
+    Shared by :func:`build_all_tables`, :func:`psp.ionic_gspace._ionic_gspace_jit`,
+    and :func:`psp.scf_potential._build_v_scf_and_v_loc_jit`.
+
+    Returns ``(tables_vloc, tables_nlcc)`` where ``tables_vloc`` has shape
+    ``(n_sp, n_q)`` and ``tables_nlcc`` is ``(n_sp, n_q)`` when
+    ``compute_core=True`` else ``None``.
+    """
     import jax
     import jax.numpy as jnp
-    from psp.radial.radial_jax import spherical_hankel_table_batch_jax
+    from psp.radial.radial_jax import spherical_jn_jax
 
-    @functools.partial(jax.jit, static_argnames=("has_nlcc",))
-    def _l0_vloc_hankel(r0, vloc_r, rho_core_r, z_e2, q, w0, *, has_nlcc: bool):
+    n_sp = int(r_pad.shape[0])
+
+    def _one_l0(r0, vlr, rcr, w0, ze2):
         safe_r = jnp.where(r0 > 0.0, r0, 1.0)
-        erf_over_r = jnp.where(
-            r0 > 0.0, jax.lax.erf(r0) / safe_r, _TWO_OVER_SQRT_PI)
-        v_sr = vloc_r + z_e2 * erf_over_r
-        if has_nlcc:
-            rows = jnp.stack([v_sr, rho_core_r], axis=0)
-        else:
-            rows = v_sr[None, :]
-        return spherical_hankel_table_batch_jax(0, r0, rows, q, w0)
+        erf_over_r = jnp.where(r0 > 0.0, jax.lax.erf(r0) / safe_r, _TWO_OVER_SQRT_PI)
+        v_sr = vlr + ze2 * erf_over_r
+        rows = jnp.stack([v_sr, rcr], axis=0) if compute_core else v_sr[None, :]
+        qr = q_grid[:, None] * r0[None, :]
+        j0 = spherical_jn_jax(0, qr)
+        return (rows * (r0 * r0 * w0)[None, :]) @ j0.T
+
+    rc_arg = vloc_r_pad if rho_c_pad is None else rho_c_pad
+    if n_sp == 1:
+        l0 = _one_l0(r_pad[0], vloc_r_pad[0], rc_arg[0], w0_pad[0], z_e2[0])[None]
+    else:
+        l0 = jax.vmap(_one_l0)(r_pad, vloc_r_pad, rc_arg, w0_pad, z_e2)
+    tables_vloc = l0[:, 0, :]
+    tables_nlcc = l0[:, 1, :] if compute_core else None
+    return tables_vloc, tables_nlcc
+
+
+def _species_has_vloc(sp: SpeciesData) -> bool:
+    """True when ``sp`` provides a local pseudopotential array."""
+    if not bool(getattr(sp, "has_vloc", True)):
+        return False
+    vloc_r = getattr(sp, "vloc_r", None)
+    return vloc_r is not None and np.asarray(vloc_r).size > 0
+
+
+def _pack_l0_vloc_radial_arrays(
+    species_list: list[SpeciesData],
+    *,
+    include_nlcc: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pack per-species truncated radial grids for batched l=0 Hankel transforms.
+
+    Returns ``(r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, has_vloc, has_nlcc)``.
+    """
+    n_sp = len(species_list)
+    if n_sp == 0:
+        empty2 = np.zeros((0, 0), dtype=np.float64)
+        empty1 = np.zeros((0,), dtype=np.float64)
+        empty_b = np.zeros((0,), dtype=bool)
+        return empty2, empty2, empty2, empty2, empty1, empty_b, empty_b
+
+    schemes = [qe_vloc_radial_scheme(sp.r, sp.rab) for sp in species_list]
+    max_msh = max(m for m, _ in schemes)
+    r_pad = np.zeros((n_sp, max_msh), dtype=np.float64)
+    vloc_r_pad = np.zeros((n_sp, max_msh), dtype=np.float64)
+    rho_c_pad = np.zeros((n_sp, max_msh), dtype=np.float64)
+    w0_pad = np.zeros((n_sp, max_msh), dtype=np.float64)
+    z_e2 = np.zeros((n_sp,), dtype=np.float64)
+    has_vloc = np.zeros((n_sp,), dtype=bool)
+    has_nlcc = np.zeros((n_sp,), dtype=bool)
+    for i, (sp, (msh, w0_np)) in enumerate(zip(species_list, schemes)):
+        r_pad[i, :msh] = sp.r[:msh]
+        w0_pad[i, :msh] = w0_np
+        if _species_has_vloc(sp):
+            vloc_r_pad[i, :msh] = sp.vloc_r[:msh]
+            z_e2[i] = float(sp.z_valence) * 2.0
+            has_vloc[i] = True
+        if include_nlcc and bool(getattr(sp, "has_nlcc", False)):
+            rho_c_pad[i, :msh] = sp.rho_core_r[:msh]
+            has_nlcc[i] = True
+    return r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, has_vloc, has_nlcc
+
+
+@functools.lru_cache(maxsize=1)
+def _get_l0_vloc_hankel_jit():
+    """Return a fused GPU batched l=0 Hankel kernel computing ``erf(r)/r`` on device."""
+    import jax
+
+    @functools.partial(jax.jit, static_argnames=("compute_core",))
+    def _l0_vloc_hankel(
+        r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, q_grid, *, compute_core: bool,
+    ):
+        return _l0_vloc_hankel_impl(
+            r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, q_grid,
+            compute_core=compute_core,
+        )
 
     return _l0_vloc_hankel
 
@@ -164,33 +249,6 @@ def spherical_jn_np(l: int, x) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Core Hankel transform — the one kernel everything flows through
-# ---------------------------------------------------------------------------
-
-def _hankel_weighted(l: int, r: np.ndarray, f_r: np.ndarray, q: np.ndarray,
-                     w: np.ndarray) -> np.ndarray:
-    """∫ dr r² f(r) j_l(qr) with explicit quadrature weights ``w``.
-
-    ``w`` must already include the radial measure (rab) — callers obtain
-    it from ``qe_vloc_radial_scheme`` / ``qe_beta_radial_scheme`` so the
-    integration mesh and weights always travel together.
-
-    Parameters
-    ----------
-    l : angular momentum (0, 1, 2, ...)
-    r, f_r, w : (n,) radial grid, function, and weights (already truncated)
-    q : (n_q,) momentum grid
-
-    Returns
-    -------
-    table : (n_q,)
-    """
-    qr = q[:, None] * r[None, :]                     # (n_q, n)
-    j_l = spherical_jn_np(l, qr)                     # (n_q, n)
-    return np.sum(j_l * (r * r * f_r)[None, :] * w[None, :], axis=1)
-
-
-# ---------------------------------------------------------------------------
 # Table builders — QE-convention twins of the batched build_all_tables rows
 # ---------------------------------------------------------------------------
 
@@ -200,9 +258,11 @@ def projector_table(sp: SpeciesData, ip: int, q: np.ndarray) -> np.ndarray:
     QE convention: simpsn over exactly kkbeta points
     (upflib/beta_mod.f90 init_tab_beta).
     """
+    from psp.radial.radial_jax import _spherical_hankel_table_np
+
     kkb, w = qe_beta_radial_scheme(sp.r, sp.rab, sp.kkbeta)
-    return _hankel_weighted(int(sp.proj_l[ip]), sp.r[:kkb],
-                            sp.beta_r[ip][:kkb], q, w)
+    return _spherical_hankel_table_np(
+        int(sp.proj_l[ip]), sp.r[:kkb], sp.beta_r[ip][:kkb], q, w)
 
 
 def _odd_double_factorial(n: int) -> float:
@@ -425,23 +485,41 @@ def build_all_tables(
     need_derivs = bool(derivatives) or bool(second_derivatives)
 
     if include_vloc:
-        l0_vloc_hankel = _get_l0_vloc_hankel_jit()
-        if return_device:
-            vloc_dev_rows: list[jnp.ndarray] = []
-            nlcc_dev_rows: list[jnp.ndarray | None] = []
-            vloc = None
-            nlcc = None
+        if n_sp == 0:
+            vloc = (jnp.zeros((0, n_q), dtype=jnp.float64)
+                    if return_device else np.zeros((0, n_q), dtype=np.float64))
+            nlcc = (jnp.zeros((0, n_q), dtype=jnp.float64)
+                    if return_device else np.zeros((0, n_q), dtype=np.float64))
+            has_vloc = np.zeros((0,), dtype=bool)
+            has_nlcc = np.zeros((0,), dtype=bool)
         else:
-            vloc_dev_rows = None
-            nlcc_dev_rows = None
-            vloc = np.zeros((n_sp, n_q), dtype=np.float64)
-            nlcc = np.zeros((n_sp, n_q), dtype=np.float64)
-        has_vloc = np.ones(n_sp, dtype=bool)
-        has_nlcc = np.zeros(n_sp, dtype=bool)
+            # ── vloc + core (batched l=0 fused on GPU with jax.lax.erf) ──
+            # QE convention for BOTH: simpsn over the r <= 10 truncated odd
+            # mesh (msh) — upflib/vloc_mod.f90 init_tab_vloc and
+            # upflib/rhoc_mod.f90 init_tab_rhc integrate ``DO ir = 1, msh``.
+            (r_pad, vloc_r_pad, rho_c_pad, w0_pad,
+             z_e2, has_vloc, has_nlcc) = _pack_l0_vloc_radial_arrays(
+                species_list, include_nlcc=bool(include_nlcc))
+            compute_core = bool(include_nlcc and np.any(has_nlcc))
+            l0_vloc_hankel = _get_l0_vloc_hankel_jit()
+            vloc_dev, nlcc_dev = l0_vloc_hankel(
+                jnp.asarray(r_pad, dtype=jnp.float64),
+                jnp.asarray(vloc_r_pad, dtype=jnp.float64),
+                jnp.asarray(rho_c_pad, dtype=jnp.float64) if compute_core else None,
+                jnp.asarray(w0_pad, dtype=jnp.float64),
+                jnp.asarray(z_e2, dtype=jnp.float64),
+                q_j,
+                compute_core=compute_core,
+            )
+            if return_device:
+                vloc = vloc_dev
+                nlcc = (nlcc_dev if compute_core
+                        else jnp.zeros((n_sp, n_q), dtype=jnp.float64))
+            else:
+                vloc = np.asarray(vloc_dev)
+                nlcc = (np.asarray(nlcc_dev) if compute_core
+                        else np.zeros((n_sp, n_q), dtype=np.float64))
     else:
-        l0_vloc_hankel = None
-        vloc_dev_rows = None
-        nlcc_dev_rows = None
         vloc = None
         nlcc = None
         has_vloc = None
@@ -452,41 +530,7 @@ def build_all_tables(
     deriv_tables = [] if need_derivs else None
     second_deriv_tables = [] if second_derivatives else None
 
-    e2 = 2.0
     for i, sp in enumerate(species_list):
-        if include_vloc:
-            # ── vloc + core (l=0 fused on GPU with jax.lax.erf) ──
-            # QE convention for BOTH: simpsn over the r <= 10 truncated odd
-            # mesh (msh) — upflib/vloc_mod.f90 init_tab_vloc and
-            # upflib/rhoc_mod.f90 init_tab_rhc integrate ``DO ir = 1, msh``.
-            msh, w0_np = qe_vloc_radial_scheme(sp.r, sp.rab)
-            do_nlcc = bool(include_nlcc and sp.has_nlcc)
-            r0_j = jnp.asarray(sp.r[:msh], dtype=jnp.float64)
-            w0_j = jnp.asarray(w0_np, dtype=jnp.float64)
-            vloc_r_j = jnp.asarray(sp.vloc_r[:msh], dtype=jnp.float64)
-            rho_c_j = (
-                jnp.asarray(sp.rho_core_r[:msh], dtype=jnp.float64)
-                if do_nlcc else None
-            )
-            l0_block = l0_vloc_hankel(
-                r0_j, vloc_r_j, rho_c_j,
-                jnp.asarray(float(sp.z_valence) * e2, dtype=jnp.float64),
-                q_j, w0_j, has_nlcc=do_nlcc,
-            )
-            if return_device:
-                vloc_dev_rows.append(l0_block[0])
-                if do_nlcc:
-                    nlcc_dev_rows.append(l0_block[1])
-                    has_nlcc[i] = True
-                else:
-                    nlcc_dev_rows.append(None)
-            else:
-                l0_np = np.asarray(l0_block)
-                vloc[i] = l0_np[0]
-                if do_nlcc:
-                    nlcc[i] = l0_np[1]
-                    has_nlcc[i] = True
-
         if not projectors:
             continue
 
@@ -617,22 +661,6 @@ def build_all_tables(
                 deriv_tables.append(H_table)
             if second_derivatives:
                 second_deriv_tables.append(Gpp_table)
-
-    if include_vloc and return_device:
-        if n_sp == 0:
-            vloc = jnp.zeros((0, n_q), dtype=jnp.float64)
-            nlcc = jnp.zeros((0, n_q), dtype=jnp.float64)
-        else:
-            vloc = (vloc_dev_rows[0][None, :] if n_sp == 1
-                    else jnp.stack(vloc_dev_rows, axis=0))
-            if not bool(np.any(has_nlcc)):
-                nlcc = jnp.zeros((n_sp, n_q), dtype=jnp.float64)
-            else:
-                zero_row = jnp.zeros((n_q,), dtype=jnp.float64)
-                nlcc = jnp.stack(
-                    [row if row is not None else zero_row for row in nlcc_dev_rows],
-                    axis=0,
-                )
 
     return dict(
         q=q,

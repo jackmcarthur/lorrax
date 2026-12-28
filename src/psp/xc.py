@@ -63,22 +63,18 @@ class XCLevel(Enum):
     MGGA = "mgga"         # ε(ρ, σ, τ)      τ = ½Σ|∇ψ_i|²
 
 
-def _pbe_unpol_eps_and_derivs(
+def _pbe_unpol_core(
     rho: jax.Array,
     sigma: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Vectorized pure-JAX unpolarized PBE96 energy & analytic derivatives (Ry).
+    *,
+    with_derivs: bool,
+):
+    """Shared pure-JAX unpolarized PBE96 energy (+ optional analytic derivatives) in Ry.
 
     Matches LibXC / ``jax_xc`` ``gga_x_pbe`` + ``gga_c_pbe`` (PW92 LDA core +
     PBE96 gradient enhancement) with zero ``jax_xc`` import, zero ``jax.vmap``,
     zero ``jax.grad``, and zero ``lax.cond``.  Overflow-free for all
     ``rho > 0`` and ``sigma >= 0``.
-
-    Returns
-    -------
-    (eps_xc_ry, df_drho_lda_ry, df_drho_ry, df_dsigma_ry)
-        Energy per electron ``ε_xc`` and partial derivatives of
-        ``f(ρ, σ) = ρ · ε_xc(ρ, σ)`` in Ry.
     """
     rho, sigma = jnp.broadcast_arrays(
         jnp.asarray(rho, dtype=jnp.float64),
@@ -90,22 +86,16 @@ def _pbe_unpol_eps_and_derivs(
 
     r13 = jnp.cbrt(r)
     r43 = r * r13
-    inv_r43 = 1.0 / r43
     r73 = r * r43
     r83 = r43 * r43
 
     # ── PBE96 exchange (Hartree) ──
     ex_lda = _PBE_CX * r13
-    dfx_lda = (4.0 / 3.0) * ex_lda
     s2 = sig / (_PBE_CS * r83)
     mu_s2 = _PBE_MU * s2
     dx = _PBE_KAPPA + mu_s2
     fx = 1.0 + (_PBE_KAPPA * mu_s2) / dx
     ex = ex_lda * fx
-    k_over_dx = _PBE_KAPPA / dx
-    fx_p = _PBE_MU * (k_over_dx * k_over_dx)
-    dfx_drho = dfx_lda * (fx - 2.0 * s2 * fx_p)
-    dfx_dsigma = (_PBE_CX / _PBE_CS) * inv_r43 * fx_p
 
     # ── PW92 unpolarized LDA correlation (Hartree) ──
     rs = _PBE_RS_PREF / r13
@@ -116,11 +106,6 @@ def _pbe_unpol_eps_and_derivs(
     )
     log_term = jnp.log1p(1.0 / q1)
     ec_lda = q0 * log_term
-    q1_p = _PW92_A * (
-        _PW92_B1 / x + 2.0 * _PW92_B2 + x * (3.0 * _PW92_B3 + 4.0 * _PW92_B4 * x)
-    )
-    dec_drs = -2.0 * _PW92_A * _PW92_ALPHA1 * log_term - q0 * q1_p / (q1 * (q1 + 1.0))
-    dfc_lda = ec_lda - (rs / 3.0) * dec_drs
 
     # ── PBE96 gradient correlation H (Hartree, overflow-free in y = A·t²) ──
     t2 = sig / (_PBE_CT * r73)
@@ -134,6 +119,24 @@ def _pbe_unpol_eps_and_derivs(
     H = _PBE_GAMMA * jnp.log1p(bg)
     ec = ec_lda + H
 
+    zero = jnp.zeros_like(r)
+    eps_ry = jnp.where(active, 2.0 * (ex + ec), zero)
+    if not with_derivs:
+        return eps_ry
+
+    inv_r43 = 1.0 / r43
+    dfx_lda = (4.0 / 3.0) * ex_lda
+    k_over_dx = _PBE_KAPPA / dx
+    fx_p = _PBE_MU * (k_over_dx * k_over_dx)
+    dfx_drho = dfx_lda * (fx - 2.0 * s2 * fx_p)
+    dfx_dsigma = (_PBE_CX / _PBE_CS) * inv_r43 * fx_p
+
+    q1_p = _PW92_A * (
+        _PW92_B1 / x + 2.0 * _PW92_B2 + x * (3.0 * _PW92_B3 + 4.0 * _PW92_B4 * x)
+    )
+    dec_drs = -2.0 * _PW92_A * _PW92_ALPHA1 * log_term - q0 * q1_p / (q1 * (q1 + 1.0))
+    dfc_lda = ec_lda - (rs / 3.0) * dec_drs
+
     B_denom = 1.0 + bg
     dg_dt2 = ((1.0 + q) / (1.0 + y)) / denom_g / denom_g
     dH_dt2 = (_PBE_BETA / B_denom) * dg_dt2
@@ -144,13 +147,27 @@ def _pbe_unpol_eps_and_derivs(
     dfc_drho = ec - (rs / 3.0) * dec_drs * (1.0 + dH_dec) - (7.0 / 3.0) * t2_dH_dt2
     dfc_dsigma = (inv_r43 / _PBE_CT) * dH_dt2
 
-    zero = jnp.zeros_like(r)
     return (
-        jnp.where(active, 2.0 * (ex + ec), zero),
+        eps_ry,
         jnp.where(active, 2.0 * (dfx_lda + dfc_lda), zero),
         jnp.where(active, 2.0 * (dfx_drho + dfc_drho), zero),
         jnp.where(active, 2.0 * (dfx_dsigma + dfc_dsigma), zero),
     )
+
+
+def _pbe_unpol_eps_and_derivs(
+    rho: jax.Array,
+    sigma: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Vectorized pure-JAX unpolarized PBE96 energy & analytic derivatives (Ry).
+
+    Returns
+    -------
+    (eps_xc_ry, df_drho_lda_ry, df_drho_ry, df_dsigma_ry)
+        Energy per electron ``ε_xc`` and partial derivatives of
+        ``f(ρ, σ) = ρ · ε_xc(ρ, σ)`` in Ry.
+    """
+    return _pbe_unpol_core(rho, sigma, with_derivs=True)
 
 
 def _pbe_unpol_derivs(
@@ -164,38 +181,7 @@ def _pbe_unpol_derivs(
 
 def _pbe_unpol_eps(rho: jax.Array, sigma: jax.Array) -> jax.Array:
     """Vectorized pure-JAX unpolarized PBE96 ``ε_xc(ρ, σ)`` in Ry per electron."""
-    rho, sigma = jnp.broadcast_arrays(
-        jnp.asarray(rho, dtype=jnp.float64),
-        jnp.asarray(sigma, dtype=jnp.float64),
-    )
-    active = rho > _PBE_DENS_THRESH
-    r = jnp.where(active, rho, 1.0)
-    sig = jnp.where(sigma >= 0.0, sigma, 0.0)
-
-    r13 = jnp.cbrt(r)
-    r43 = r * r13
-    r73 = r * r43
-    r83 = r43 * r43
-
-    ex_lda = _PBE_CX * r13
-    mu_s2 = _PBE_MU * (sig / (_PBE_CS * r83))
-    fx = 1.0 + (_PBE_KAPPA * mu_s2) / (_PBE_KAPPA + mu_s2)
-    ex = ex_lda * fx
-
-    rs = _PBE_RS_PREF / r13
-    x = jnp.sqrt(rs)
-    q0 = -2.0 * _PW92_A * (1.0 + _PW92_ALPHA1 * rs)
-    q1 = 2.0 * _PW92_A * (
-        x * (_PW92_B1 + x * (_PW92_B2 + x * (_PW92_B3 + x * _PW92_B4)))
-    )
-    ec_lda = q0 * jnp.log1p(1.0 / q1)
-
-    t2 = sig / (_PBE_CT * r73)
-    A = _PBE_BETA_OVER_GAMMA / jnp.expm1(-ec_lda / _PBE_GAMMA)
-    y = A * t2
-    g = t2 / (1.0 + y * (y / (1.0 + y)))
-    H = _PBE_GAMMA * jnp.log1p(_PBE_BETA_OVER_GAMMA * g)
-    return jnp.where(active, 2.0 * (ex + ec_lda + H), 0.0)
+    return _pbe_unpol_core(rho, sigma, with_derivs=False)
 
 
 _pbe_unpol_eps._analytic_gga_derivs = _pbe_unpol_derivs

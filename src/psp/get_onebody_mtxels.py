@@ -943,18 +943,36 @@ def _should_cap_pt(
     )
 
 
-def _build_vloc_r(wfn, pseudos: dict, fft_grid: tuple[int, int, int], *, truncation_2d: bool):
+def _build_vloc_r(
+    wfn,
+    pseudos: dict,
+    fft_grid: tuple[int, int, int],
+    *,
+    truncation_2d: bool,
+    species_list=None,
+):
     from psp.ionic_gspace import build_ionic_and_core
 
     nx, ny, nz = (int(v) for v in fft_grid)
-    present_Z = {int(z) for z in np.asarray(wfn.atom_types).ravel()}
-    live_pseudos = {el: p for el, p in pseudos.items() if symbol_to_Z(el) in present_Z}
-    if not live_pseudos:
+    if species_list is None:
+        present_Z = {int(z) for z in np.asarray(wfn.atom_types).ravel()}
+        live_pseudos = {el: p for el, p in pseudos.items() if symbol_to_Z(el) in present_Z}
+        if not live_pseudos:
+            return jnp.zeros((nx, ny, nz), dtype=jnp.float64)
+        return jnp.asarray(
+            build_ionic_and_core(
+                wfn, live_pseudos, (nx, ny, nz),
+                truncation_2d=truncation_2d, need_core=False,
+            )[0],
+            dtype=jnp.float64,
+        )
+    if not species_list:
         return jnp.zeros((nx, ny, nz), dtype=jnp.float64)
     return jnp.asarray(
         build_ionic_and_core(
-            wfn, live_pseudos, (nx, ny, nz),
+            wfn, pseudos, (nx, ny, nz),
             truncation_2d=truncation_2d, need_core=False,
+            species_list=species_list,
         )[0],
         dtype=jnp.float64,
     )
@@ -1354,12 +1372,19 @@ def run_onebody_in_process(
         if stages is not None:
             stages.begin(1, "Pseudopotential operators", name="onebody.potentials", emit_result=False)
 
-        # ---- ONE V_loc build (if kin_ion) & ONE V_NL setup ----
+        # ---- ONE species extraction, ONE V_loc build (if kin_ion) & ONE V_NL setup ----
+        species_list = None
+        if pseudos and (want_kin_ion or need_pseudos):
+            from psp.species import extract_species
+            species_list = extract_species(pseudos)
+
         V_loc_r = None
         if want_kin_ion:
             with timing.section("build_V_loc"):
                 V_loc_r = _build_vloc_r(
-                    active_wfn, pseudos, meta.fft_grid, truncation_2d=truncation_2d,
+                    active_wfn, pseudos, meta.fft_grid,
+                    truncation_2d=truncation_2d,
+                    species_list=species_list,
                 )
 
         vnl_setup = None
@@ -1374,6 +1399,7 @@ def run_onebody_in_process(
                     nspinor=int(active_wfn.nspinor),
                     derivatives=need_derivs,
                     compute_contact=bool(want_hall),
+                    species_list=species_list,
                 )
 
         # ---- Shared star-wedge k-spec ----

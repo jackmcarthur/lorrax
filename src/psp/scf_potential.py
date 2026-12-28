@@ -24,16 +24,16 @@ coupling in the Sternheimer path.
 from __future__ import annotations
 
 import functools
-import math
 import time
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from psp.ionic_gspace import build_ionic_and_core, _fft_box_max_q, _ionic_gspace_impl
+from psp.ionic_gspace import _ionic_from_radial_impl, _prepare_ionic_inputs
 from psp.dft_operators import (
-    _compute_V_H_and_V_xc_impl,
+    _compute_V_H_and_V_xc_core,
+    build_V_scf,
     compute_V_scf_from_V_loc,
     compute_V_scf_from_V_loc_noncollinear,
 )
@@ -51,140 +51,97 @@ log = get_logger(__name__)
 
 @functools.partial(
     jax.jit,
-    static_argnames=("max_atoms", "nx", "ny", "nz", "truncation_2d", "compute_core"),
+    static_argnames=(
+        "max_atoms", "nx", "ny", "nz", "truncation_2d", "compute_core", "has_mag",
+    ),
 )
 def _build_v_scf_and_v_loc_jit(
     r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, q_grid,
     species_tau, species_natoms, vloc_q0_in, species_meta,
-    B_cart, bdot, bvec, blat, scalars, rho_val, G_cart_in,
-    *, max_atoms, nx, ny, nz, truncation_2d, compute_core,
+    B_cart, bdot, bvec, blat, scalars, rho_val, mag, ecutrho, G_cart_in,
+    *, max_atoms, nx, ny, nz, truncation_2d, compute_core, has_mag,
 ):
     """Single-JIT fused ``l=0`` Hankel tables + ``V_loc`` + ``V_H`` + ``V_xc`` -> ``(V_scf, V_loc)``.
 
-    Replaces 3 separate JITs (``_l0_vloc_hankel`` + ``_ionic_gspace_jit`` +
-    ``compute_V_scf_from_V_loc``) with one executable sharing ``G_cart`` and ``G^2`` once.
+    Handles BOTH scalar (``has_mag=False``) and noncollinear magnetic
+    (``has_mag=True``) paths in one compiled executable sharing ``G_cart`` and ``G^2``.
     """
-    from psp.radial.radial_jax import spherical_jn_jax
-    from psp.radial_tables import _TWO_OVER_SQRT_PI
-
-    n_sp = int(r_pad.shape[0])
-
-    def _one_l0(r0, vlr, rcr, ze2, w0):
-        safe_r = jnp.where(r0 > 0.0, r0, 1.0)
-        erf_over_r = jnp.where(r0 > 0.0, jax.lax.erf(r0) / safe_r, _TWO_OVER_SQRT_PI)
-        v_sr = vlr + ze2 * erf_over_r
-        rows = jnp.stack([v_sr, rcr], axis=0) if compute_core else v_sr[None, :]
-        qr = q_grid[:, None] * r0[None, :]
-        j0 = spherical_jn_jax(0, qr)
-        return (rows * (r0 * r0 * w0)[None, :]) @ j0.T
-
-    if n_sp == 1:
-        l0 = _one_l0(r_pad[0], vloc_r_pad[0], rho_c_pad[0], z_e2[0], w0_pad[0])[None]
-    else:
-        l0 = jax.vmap(_one_l0)(r_pad, vloc_r_pad, rho_c_pad, z_e2, w0_pad)
-    tables_vloc = l0[:, 0, :]
-    tables_nlcc = l0[:, 1, :] if compute_core else None
-    vloc_q0 = tables_vloc[:, 0] if truncation_2d else vloc_q0_in
-
     G_cart_last = (fft_box_g_cart((nx, ny, nz), B_cart, device=True, layout="channels_last")
                    if G_cart_in is None else G_cart_in)
-    V_loc_r, rho_core_r, rho_core_G_scaled, geom = _ionic_gspace_impl(
-        species_tau, species_natoms,
-        tables_nlcc, tables_vloc, vloc_q0, species_meta,
+    V_loc_r, rho_core_r, rho_core_G_scaled, geom = _ionic_from_radial_impl(
+        r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, q_grid,
+        species_tau, species_natoms, vloc_q0_in, species_meta,
         B_cart, scalars,
         max_atoms=max_atoms, nx=nx, ny=ny, nz=nz,
         truncation_2d=truncation_2d, compute_core=compute_core,
         G_cart_last=G_cart_last,
     )
     G_cart_use, G2_safe_3d, zero_mask_3d, f2d_3d = geom
-    V_H_r, V_xc_r = _compute_V_H_and_V_xc_impl(
+    geometry = (G2_safe_3d, zero_mask_3d, None, f2d_3d)
+    if has_mag:
+        V_H_r, v_xc_r, B_xc_r = _compute_V_H_and_V_xc_core(
+            rho_val, rho_core_r, rho_core_G_scaled, G_cart_use, bdot, bvec, blat,
+            truncation_2d=truncation_2d, mag=mag, ecutrho=ecutrho,
+            _geometry=geometry,
+        )
+        return build_V_scf(V_loc_r, V_H_r, v_xc_r, B_xc_r), V_loc_r
+    V_H_r, V_xc_r = _compute_V_H_and_V_xc_core(
         rho_val, rho_core_r, rho_core_G_scaled, G_cart_use, bdot, bvec, blat,
-        truncation_2d=truncation_2d,
-        _geometry=(G2_safe_3d, zero_mask_3d, None, f2d_3d),
+        truncation_2d=truncation_2d, _geometry=geometry,
     )
-    return V_loc_r + V_H_r + V_xc_r, V_loc_r
+    return build_V_scf(V_loc_r, V_H_r, V_xc_r), V_loc_r
 
 
-def _build_scalar_v_scf_fused(
+def _build_v_scf_fused(
     mf,
     species_list,
     rho_val: jax.Array,
     *,
     truncation_2d: bool,
+    magnetization: jax.Array | None = None,
     G_cart: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Run the fused 1-JIT scalar ``(V_scf, V_loc)`` path (fallback for empty-atom cells)."""
-    from psp.radial_tables import alpha_z, qe_vloc_radial_scheme
-    from psp.species import build_atom_species_map
-
+    """Run the fused 1-JIT scalar or noncollinear magnetic ``(V_scf, V_loc)`` path."""
     nx, ny, nz = (int(v) for v in mf.fft_grid)
-    vol = float(mf.cell_volume)
-    B_cart = float(mf.blat) * np.asarray(mf.bvec, dtype=np.float64)
-    all_natoms, all_tau, _ = build_atom_species_map(mf, species_list)
-    live_idx = [i for i in range(len(species_list)) if int(all_natoms[i]) > 0]
+    has_mag = magnetization is not None
     rho_dev = jnp.asarray(rho_val, dtype=jnp.float64)
     bdot_dev = jnp.asarray(mf.bdot, dtype=jnp.float64)
     bvec_dev = jnp.asarray(mf.bvec, dtype=jnp.float64)
     blat_dev = jnp.asarray(float(mf.blat), dtype=jnp.float64)
     G_cart_dev = None if G_cart is None else jnp.asarray(G_cart, dtype=jnp.float64)
-    if not live_idx:
+    mag_dev = jnp.asarray(magnetization, dtype=jnp.float64) if has_mag else None
+    ecutrho_dev = (
+        jnp.asarray(float(mf.ecutrho), dtype=jnp.float64) if has_mag else None
+    )
+
+    prep = _prepare_ionic_inputs(
+        mf, species_list, (nx, ny, nz),
+        truncation_2d=bool(truncation_2d), need_core=True,
+    )
+    if prep is None:
         V_loc = jnp.zeros((nx, ny, nz), dtype=jnp.float64)
-        V_scf = compute_V_scf_from_V_loc(
-            V_loc, rho_dev, None, None, G_cart_dev,
-            bdot_dev, bvec_dev, blat_dev, truncation_2d=truncation_2d)
+        if has_mag:
+            V_scf = compute_V_scf_from_V_loc_noncollinear(
+                V_loc, rho_dev, None, None, mag_dev, G_cart_dev,
+                bdot_dev, bvec_dev, blat_dev,
+                ecutrho=ecutrho_dev, truncation_2d=bool(truncation_2d))
+        else:
+            V_scf = compute_V_scf_from_V_loc(
+                V_loc, rho_dev, None, None, G_cart_dev,
+                bdot_dev, bvec_dev, blat_dev, truncation_2d=bool(truncation_2d))
         return V_scf, V_loc
 
-    live_species = [species_list[i] for i in live_idx]
-    species_natoms = all_natoms[live_idx]
-    max_atoms = int(np.max(species_natoms))
-    species_tau = all_tau[live_idx, :max_atoms]
-
-    max_g = _fft_box_max_q((nx, ny, nz), B_cart)
-    q_max = max(max_g * 1.01, max_g + 1.0e-2)
-    n_q = max(400, int(np.ceil(q_max / 5.0e-3)) + 1)
-    q_np = np.linspace(0.0, max(q_max, 1.0e-8), n_q)
-    dq = float(q_np[1] - q_np[0]) if n_q > 1 else 1.0
-
-    schemes = [qe_vloc_radial_scheme(sp.r, sp.rab) for sp in live_species]
-    max_msh = max(m for m, _ in schemes)
-    n_sp = len(live_species)
-    r_pad = np.zeros((n_sp, max_msh), dtype=np.float64)
-    vloc_r_pad = np.zeros((n_sp, max_msh), dtype=np.float64)
-    rho_c_pad = np.zeros((n_sp, max_msh), dtype=np.float64)
-    w0_pad = np.zeros((n_sp, max_msh), dtype=np.float64)
-    has_nlcc_live = np.zeros(n_sp, dtype=bool)
-    for i, (sp, (msh, w0_np)) in enumerate(zip(live_species, schemes)):
-        r_pad[i, :msh] = sp.r[:msh]
-        vloc_r_pad[i, :msh] = sp.vloc_r[:msh]
-        w0_pad[i, :msh] = w0_np
-        if sp.has_nlcc:
-            rho_c_pad[i, :msh] = sp.rho_core_r[:msh]
-            has_nlcc_live[i] = True
-    compute_core = bool(np.any(has_nlcc_live))
-    z_e2 = np.asarray([float(sp.z_valence) * 2.0 for sp in live_species], dtype=np.float64)
-    if truncation_2d:
-        vloc_q0_np = np.zeros(n_sp, dtype=np.float64)
-    else:
-        vloc_q0_np = np.asarray(
-            [alpha_z(sp, vol) * vol / (4.0 * np.pi) for sp in live_species],
-            dtype=np.float64,
-        )
-    sqrtN = math.sqrt(float(nx * ny * nz))
-    species_meta = np.stack([
-        np.where(has_nlcc_live, 4.0 * np.pi / vol, 0.0),
-        np.full(n_sp, sqrtN * 4.0 * np.pi / vol, dtype=np.float64),
-        np.asarray([sp.z_valence for sp in live_species], dtype=np.float64),
-    ], axis=0)
-    scalars = np.asarray((dq, vol), dtype=np.float64)
     return _build_v_scf_and_v_loc_jit(
-        jnp.asarray(r_pad), jnp.asarray(vloc_r_pad), jnp.asarray(rho_c_pad),
-        jnp.asarray(w0_pad), jnp.asarray(z_e2), jnp.asarray(q_np),
-        jnp.asarray(species_tau, dtype=jnp.float64), jnp.asarray(species_natoms, dtype=jnp.int32),
-        jnp.asarray(vloc_q0_np), jnp.asarray(species_meta),
-        jnp.asarray(B_cart, dtype=jnp.float64), bdot_dev, bvec_dev, blat_dev,
-        jnp.asarray(scalars), rho_dev, G_cart_dev,
-        max_atoms=max_atoms, nx=nx, ny=ny, nz=nz,
-        truncation_2d=bool(truncation_2d), compute_core=compute_core,
+        prep["r_pad"], prep["vloc_r_pad"], prep["rho_c_pad"],
+        prep["w0_pad"], prep["z_e2"], prep["q_grid"],
+        prep["species_tau"], prep["species_natoms"],
+        prep["vloc_q0"], prep["species_meta"],
+        prep["B_cart"], bdot_dev, bvec_dev, blat_dev,
+        prep["scalars"], rho_dev, mag_dev, ecutrho_dev, G_cart_dev,
+        max_atoms=prep["max_atoms"], nx=nx, ny=ny, nz=nz,
+        truncation_2d=bool(truncation_2d),
+        compute_core=prep["compute_core"],
+        has_mag=has_mag,
     )
 
 
@@ -196,6 +153,7 @@ def build_dft_potentials(
     truncation_2d: bool,
     magnetization: jax.Array | None = None,
     build_vnl: bool = True,
+    vnl_derivatives: bool = False,
     verbose: bool = True,
     species_list=None,
     G_cart: jax.Array | None = None,
@@ -219,6 +177,11 @@ def build_dft_potentials(
         (2, 2, nx, ny, nz) v δ + B_xc·σ (QE's general noncollinear GGA branch).
     build_vnl : bool
         When False, skip building ``VNLSetup`` and return ``(V_scf, V_loc, None)``.
+    vnl_derivatives : bool
+        Whether to build ``Gp_table`` (``H_{l+1}`` derivative Hankel table) on
+        ``vnl_setup``.  Default ``False`` (saves the ``l+1`` radial pass for
+        ``run_nscf`` / ``run_dense_h``); pass ``True`` when differentiating
+        ``V_NL`` w.r.t. ``k`` (``run_sternheimer``).
     verbose : bool
         Print timing.
     species_list : list[SpeciesData], optional
@@ -238,35 +201,18 @@ def build_dft_potentials(
         Nonlocal-projector setup (radial tables + channel data), or ``None``
         when ``build_vnl=False``.
     """
-    fft_grid = mf.fft_grid
     nspinor = int(mf.nspinor)
     t0 = time.perf_counter()
 
     from psp.species import extract_species
     if species_list is None:
         species_list = extract_species(pseudos)
-    if magnetization is None:
-        V_scf, V_loc = _build_scalar_v_scf_fused(
-            mf, list(species_list), rho_val,
-            truncation_2d=bool(truncation_2d), G_cart=G_cart,
-        )
-    else:
-        has_nlcc = any(sp.has_nlcc for sp in species_list)
-        V_loc, rho_core, rho_core_G = build_ionic_and_core(
-            mf, pseudos, fft_grid, truncation_2d=truncation_2d, need_core=has_nlcc,
-            species_list=species_list)
-        rho_val = jnp.asarray(rho_val, dtype=jnp.float64)
-        bdot_dev = jnp.asarray(mf.bdot, dtype=jnp.float64)
-        bvec_dev = jnp.asarray(mf.bvec, dtype=jnp.float64)
-        blat_dev = jnp.asarray(float(mf.blat), dtype=jnp.float64)
-        G_cart_dev = (None if G_cart is None
-                      else jnp.asarray(G_cart, dtype=jnp.float64))
-        V_scf = compute_V_scf_from_V_loc_noncollinear(
-            V_loc, rho_val, rho_core, rho_core_G,
-            jnp.asarray(magnetization, dtype=jnp.float64), G_cart_dev,
-            bdot_dev, bvec_dev, blat_dev,
-            ecutrho=jnp.asarray(float(mf.ecutrho), dtype=jnp.float64),
-            truncation_2d=truncation_2d)
+    V_scf, V_loc = _build_v_scf_fused(
+        mf, list(species_list), rho_val,
+        truncation_2d=bool(truncation_2d),
+        magnetization=magnetization,
+        G_cart=G_cart,
+    )
     # j-resolved vs j-averaged V_NL is read inside build_vnl_setup from
     # ``mf.spinorbit`` (QE <spinorbit>, from the .save or the schema that
     # authenticates the WFN).
@@ -274,6 +220,7 @@ def build_dft_potentials(
         vnl_setup = vnl_ops.build_vnl_setup(
             mf, pseudos=pseudos, nspinor=nspinor,
             q_max=float(np.sqrt(float(mf.ecutwfc))) * 1.01,
+            derivatives=bool(vnl_derivatives),
             species_list=species_list)
     else:
         vnl_setup = None

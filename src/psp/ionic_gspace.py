@@ -5,9 +5,8 @@ Provides jittable primitives that are lax.scan-composable:
 1. species_structure_factor  — S_s(G) = Σ_{a∈s} e^{-2πi G·τ_a}
 2. accumulate_species_on_G   — Σ_s pf_s · f_s(|G|) · S_s(G)  via lax.scan
 
-These replace the Python loops over atoms/species in build_core_density
-and build_local_ionic_potential_on_G_total.  The same interp_uniform_jax
-primitive is reused by vnl_ops for per-k projector evaluation.
+These replace legacy Python loops over atoms/species.  The same cubic
+interpolation primitive is reused by vnl_ops for per-k projector evaluation.
 
 QE reference: setlocal.f90 (vloc accumulation), struct_fact.f90 (species
 structure factors), set_rhoc.f90 (NLCC), init_us_2.f90 (VNL projectors).
@@ -241,6 +240,102 @@ def build_fft_G_data(fft_grid, bvec, blat):
 # High-level builder: V_loc(r) and ρ_core(r) in one pass
 # ---------------------------------------------------------------------------
 
+def _prepare_ionic_inputs(
+    mf,
+    species_list,
+    fft_grid,
+    *,
+    truncation_2d: bool,
+    need_core: bool,
+    n_q: int | None = None,
+) -> dict | None:
+    """Shared host preparation for fused ionic + optional NLCC builds.
+
+    Used by both :func:`build_ionic_and_core` and
+    :func:`psp.scf_potential.build_dft_potentials` so both paths share ONE
+    species filtering, q-grid sizing, radial packing, ``alpha_z`` G=0 value,
+    and ``has_vloc``/``has_nlcc`` prefactor guard.
+
+    Returns ``None`` when no species has atoms in the cell (empty-atom cell).
+    """
+    from psp.species import build_atom_species_map
+    from psp.radial_tables import _pack_l0_vloc_radial_arrays, alpha_z
+
+    nx, ny, nz = int(fft_grid[0]), int(fft_grid[1]), int(fft_grid[2])
+    N = nx * ny * nz
+    vol = float(mf.cell_volume)
+    B_cart = float(mf.blat) * np.asarray(mf.bvec, dtype=np.float64)
+
+    all_natoms, all_tau, _ = build_atom_species_map(mf, species_list)
+    live_idx = [i for i in range(len(species_list)) if int(all_natoms[i]) > 0]
+    if not live_idx:
+        return None
+
+    live_species = [species_list[i] for i in live_idx]
+    species_natoms = all_natoms[live_idx]
+    max_atoms = int(np.max(species_natoms))
+    species_tau = all_tau[live_idx, :max_atoms]
+
+    # Exact max |G| from the 8 FFT-box corners (0.01 ms, zero CPU meshgrid).
+    max_g = _fft_box_max_q((nx, ny, nz), B_cart)
+    q_max = max(max_g * 1.01, max_g + 1.0e-2)
+    if n_q is None:
+        # 4-point cubic Lagrange at dq ≈ 5e-3 bohr⁻¹ (matching build_vnl_setup).
+        n_q = max(400, int(np.ceil(q_max / 5.0e-3)) + 1)
+    q_np = np.linspace(0.0, max(q_max, 1.0e-8), int(n_q))
+    dq = float(q_np[1] - q_np[0]) if int(n_q) > 1 else 1.0
+
+    (r_pad, vloc_r_pad, rho_c_pad, w0_pad,
+     z_e2, has_vloc_live, has_nlcc_live) = _pack_l0_vloc_radial_arrays(
+        live_species, include_nlcc=bool(need_core))
+    compute_core = bool(need_core and np.any(has_nlcc_live))
+
+    # Alpha-Z: keep tables_vloc[:, 0] smooth for 4-point cubic interpolation
+    # at small |G| > 0, and apply the QE-compatible G=0 alpha-Z value explicitly
+    # at G = 0 inside _ionic_gspace_impl.
+    if truncation_2d:
+        vloc_q0_np = np.zeros(len(live_species), dtype=np.float64)
+    else:
+        try:
+            vloc_q0_np = np.asarray(
+                [alpha_z(sp, vol) * vol / (4.0 * np.pi) if hv else 0.0
+                 for sp, hv in zip(live_species, has_vloc_live)],
+                dtype=np.float64,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"GATE vloc_alphaz_failed: {exc}") from exc
+
+    sqrtN = math.sqrt(float(N))
+    species_meta = np.stack([
+        np.where(has_nlcc_live, 4.0 * np.pi / vol, 0.0),
+        np.where(has_vloc_live, sqrtN * 4.0 * np.pi / vol, 0.0),
+        np.asarray([sp.z_valence for sp in live_species], dtype=np.float64),
+    ], axis=0)
+    scalars = np.asarray((dq, vol), dtype=np.float64)
+
+    return dict(
+        r_pad=jnp.asarray(r_pad, dtype=jnp.float64),
+        vloc_r_pad=jnp.asarray(vloc_r_pad, dtype=jnp.float64),
+        rho_c_pad=jnp.asarray(rho_c_pad, dtype=jnp.float64),
+        w0_pad=jnp.asarray(w0_pad, dtype=jnp.float64),
+        z_e2=jnp.asarray(z_e2, dtype=jnp.float64),
+        q_grid=jnp.asarray(q_np, dtype=jnp.float64),
+        species_tau=jnp.asarray(species_tau, dtype=jnp.float64),
+        species_natoms=jnp.asarray(species_natoms, dtype=jnp.int32),
+        vloc_q0=jnp.asarray(vloc_q0_np, dtype=jnp.float64),
+        species_meta=jnp.asarray(species_meta, dtype=jnp.float64),
+        B_cart=jnp.asarray(B_cart, dtype=jnp.float64),
+        scalars=jnp.asarray(scalars, dtype=jnp.float64),
+        max_atoms=max_atoms,
+        nx=nx, ny=ny, nz=nz,
+        vol=vol,
+        compute_core=compute_core,
+        has_nlcc_live=has_nlcc_live,
+        has_vloc_live=has_vloc_live,
+        species_natoms_np=species_natoms,
+    )
+
+
 def build_ionic_and_core(
     wfn,
     pseudos: dict,
@@ -253,11 +348,12 @@ def build_ionic_and_core(
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Build V_loc(r) and optionally ρ_core(r) from pseudopotentials on the FFT grid.
 
-    Returns ``(V_loc_r, rho_core_r, rho_core_G_scaled)`` (with the last two
-    ``None`` when ``need_core=False``, skipping NLCC accumulation, its 3D IFFT,
-    and the ``float(jnp.sum(rho_core_r))`` host sync).  When ``need_core=True``
-    but no live species carries NLCC, returns exact zero arrays without running
-    the NLCC FFT or a blocking host sync.
+    Runs a single fused JIT combining ``_l0_vloc_hankel_impl`` and
+    ``_ionic_gspace_impl``.  Returns ``(V_loc_r, rho_core_r, rho_core_G_scaled)``
+    (with the last two ``None`` when ``need_core=False``, skipping NLCC
+    accumulation, its 3D IFFT, and the ``float(jnp.sum(rho_core_r))`` host
+    sync).  When ``need_core=True`` but no live species carries NLCC, returns
+    exact zero arrays without running the NLCC FFT or a blocking host sync.
 
     Parameters
     ----------
@@ -270,81 +366,29 @@ def build_ionic_and_core(
     species_list : list[SpeciesData], optional — pre-extracted species list
         from ``psp.species.extract_species(pseudos)`` to avoid re-extraction.
     """
-    from psp.species import extract_species, build_atom_species_map
-    from psp.radial_tables import build_all_tables, alpha_z
+    from psp.species import extract_species
 
     nx, ny, nz = int(fft_grid[0]), int(fft_grid[1]), int(fft_grid[2])
     N = nx * ny * nz
-    vol = float(wfn.cell_volume)
-    bvec = np.asarray(wfn.bvec, dtype=np.float64)
-    blat = float(wfn.blat)
-    B_cart = blat * bvec
-
-    # ── Exact max |G| from the 8 FFT-box corners (0.01 ms, zero CPU meshgrid) ──
-    max_g = _fft_box_max_q((nx, ny, nz), B_cart)
-    q_max = max(max_g * 1.01, max_g + 1.0e-2)
-
-    if n_q is None:
-        # 4-point cubic Lagrange at dq ≈ 5e-3 bohr⁻¹ (matching build_vnl_setup).
-        n_q = max(400, int(np.ceil(q_max / 5.0e-3)) + 1)
-
-    # ── Filter to live species (natoms > 0) before radial Hankel transforms ──
     all_species = extract_species(pseudos) if species_list is None else list(species_list)
-    all_natoms, all_tau, _ = build_atom_species_map(wfn, all_species)
-    live_idx = [i for i in range(len(all_species)) if int(all_natoms[i]) > 0]
-    if not live_idx:
+    prep = _prepare_ionic_inputs(
+        wfn, all_species, (nx, ny, nz),
+        truncation_2d=bool(truncation_2d), need_core=bool(need_core), n_q=n_q,
+    )
+    if prep is None:
         zero_r = jnp.zeros((nx, ny, nz), dtype=jnp.float64)
         if not need_core:
             return zero_r, None, None
         return zero_r, zero_r, jnp.zeros((nx, ny, nz), dtype=jnp.complex128)
-    live_species = [all_species[i] for i in live_idx]
-    species_natoms = all_natoms[live_idx]
-    max_atoms = int(np.max(species_natoms))
-    species_tau = all_tau[live_idx, :max_atoms]
 
-    # Keep l=0 vloc/nlcc tables on GPU (zero D2H -> H2D round-trip).
-    tables = build_all_tables(
-        live_species, q_max, n_q,
-        projectors=False,
-        include_nlcc=bool(need_core),
-        return_device=True,
-    )
-    dq = float(tables["dq"])
-
-    # Alpha-Z: keep tables["vloc"][:, 0] smooth for 4-point cubic interpolation
-    # at small |G| > 0, and apply the QE-compatible G=0 alpha-Z value explicitly
-    # at G = 0 inside _ionic_gspace_jit.
-    if truncation_2d:
-        vloc_q0_dev = tables["vloc"][:, 0]
-    else:
-        vloc_q0_np = np.asarray(
-            [alpha_z(sp, vol) * vol / (4.0 * np.pi) for sp in live_species],
-            dtype=np.float64,
-        )
-        vloc_q0_dev = jnp.asarray(vloc_q0_np, dtype=jnp.float64)
-
-    # ── Pack compact host scalars into minimal H2Ds and run ONE GPU jit ──
-    sqrtN = math.sqrt(float(N))
-    has_nlcc_live = np.asarray(tables["has_nlcc"], dtype=bool)
-    has_any_nlcc = bool(np.any(has_nlcc_live))
-    compute_core = bool(need_core and has_any_nlcc)
-    species_meta = np.stack([
-        np.where(has_nlcc_live, 4.0 * np.pi / vol, 0.0),
-        np.where(tables["has_vloc"], sqrtN * 4.0 * np.pi / vol, 0.0),
-        np.asarray([sp.z_valence for sp in live_species], dtype=np.float64),
-    ], axis=0)
-    scalars = np.asarray((dq, vol), dtype=np.float64)
-
+    compute_core = prep["compute_core"]
     V_loc_r, rho_core_r, rho_core_G_scaled = _ionic_gspace_jit(
-        jnp.asarray(species_tau, dtype=jnp.float64),
-        jnp.asarray(species_natoms, dtype=jnp.int32),
-        tables["nlcc"],
-        tables["vloc"],
-        vloc_q0_dev,
-        jnp.asarray(species_meta, dtype=jnp.float64),
-        jnp.asarray(B_cart, dtype=jnp.float64),
-        jnp.asarray(scalars, dtype=jnp.float64),
-        max_atoms=max_atoms,
+        prep["r_pad"], prep["vloc_r_pad"], prep["rho_c_pad"],
+        prep["w0_pad"], prep["z_e2"], prep["q_grid"],
+        prep["species_tau"], prep["species_natoms"],
+        prep["vloc_q0"], prep["species_meta"],
+        prep["B_cart"], prep["scalars"],
+        max_atoms=prep["max_atoms"],
         nx=nx, ny=ny, nz=nz,
         truncation_2d=bool(truncation_2d),
         compute_core=compute_core,
@@ -352,15 +396,42 @@ def build_ionic_and_core(
 
     if need_core:
         if compute_core:
-            n_nlcc_atoms = int(np.sum(species_natoms[has_nlcc_live]))
-            log.info(f"  Core density integral: {float(jnp.sum(rho_core_r)) * vol / N:.4f} e "
-                     f"(from NLCC, {n_nlcc_atoms} atoms)")
+            n_nlcc_atoms = int(np.sum(prep["species_natoms_np"][prep["has_nlcc_live"]]))
+            log.info(
+                f"  Core density integral: {float(jnp.sum(rho_core_r)) * prep['vol'] / N:.4f} e "
+                f"(from NLCC, {n_nlcc_atoms} atoms)")
         else:
             rho_core_r = jnp.zeros((nx, ny, nz), dtype=jnp.float64)
             rho_core_G_scaled = jnp.zeros((nx, ny, nz), dtype=jnp.complex128)
             log.info("  Core density integral: 0.0000 e (from NLCC, 0 atoms)")
 
     return V_loc_r, rho_core_r, rho_core_G_scaled
+
+
+def _ionic_from_radial_impl(
+    r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, q_grid,
+    species_tau, species_natoms, vloc_q0_in, species_meta,
+    B_cart, scalars,
+    *, max_atoms, nx, ny, nz, truncation_2d, compute_core,
+    G_cart_last=None,
+):
+    """Unwrapped fused l=0 Hankel + ionic G-space build shared by ``build_ionic_and_core``
+    and ``psp.scf_potential.build_dft_potentials``."""
+    from psp.radial_tables import _l0_vloc_hankel_impl
+
+    tables_vloc, tables_nlcc = _l0_vloc_hankel_impl(
+        r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, q_grid,
+        compute_core=compute_core,
+    )
+    vloc_q0 = tables_vloc[:, 0] if truncation_2d else vloc_q0_in
+    return _ionic_gspace_impl(
+        species_tau, species_natoms,
+        tables_nlcc, tables_vloc, vloc_q0, species_meta,
+        B_cart, scalars,
+        max_atoms=max_atoms, nx=nx, ny=ny, nz=nz,
+        truncation_2d=truncation_2d, compute_core=compute_core,
+        G_cart_last=G_cart_last,
+    )
 
 
 def _ionic_gspace_impl(
@@ -441,17 +512,18 @@ def _ionic_gspace_impl(
 @functools.partial(jax.jit,
     static_argnames=('max_atoms', 'nx', 'ny', 'nz', 'truncation_2d', 'compute_core'))
 def _ionic_gspace_jit(
-    species_tau, species_natoms,
-    tables_nlcc, tables_vloc, vloc_q0, species_meta,
+    r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, q_grid,
+    species_tau, species_natoms, vloc_q0_in, species_meta,
     B_cart, scalars,
     *, max_atoms, nx, ny, nz, truncation_2d, compute_core,
 ):
-    """One-shot GPU G-space ionic + optional NLCC build: 1D G_cart → separable eigts
-    structure factors → species accumulations → V_loc long-range Coulomb tail (with
-    optional 2-D truncation) → real-space output via SphereBoxPlan.  Single XLA compile."""
-    V_loc_r, rho_core_r, rho_core_G_scaled, _ = _ionic_gspace_impl(
-        species_tau, species_natoms,
-        tables_nlcc, tables_vloc, vloc_q0, species_meta,
+    """One-shot GPU l=0 Hankel + ionic + optional NLCC build: fused radial Hankel
+    tables → 1D G_cart → separable eigts structure factors → species accumulations
+    → V_loc long-range Coulomb tail (with optional 2-D truncation) → real-space
+    output via SphereBoxPlan.  Single XLA compile."""
+    V_loc_r, rho_core_r, rho_core_G_scaled, _ = _ionic_from_radial_impl(
+        r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, q_grid,
+        species_tau, species_natoms, vloc_q0_in, species_meta,
         B_cart, scalars,
         max_atoms=max_atoms, nx=nx, ny=ny, nz=nz,
         truncation_2d=truncation_2d, compute_core=compute_core,

@@ -1192,3 +1192,364 @@ def test_native_analytic_pbe_and_psp_round2_optimizations(tmp_path, monkeypatch)
     e_full[1, 0, 3, 0] = 0.05 - 0.02j
     k_f, m_f = vnl_ops._classify_channel_coupling(e_full, 2, 3)
     assert k_f == "full" and isinstance(m_f, np.ndarray) and m_f.shape == (12, 12)
+
+
+# ==========================================================================
+# Lane I1 consolidation: unified V_loc/V_scf, per-atom V_NL API,
+# SpeciesData.projector_reach, validate_pbe_hamiltonian_inputs,
+# peek_retained_occupied_psi_G, and vnl_derivatives=False
+# ==========================================================================
+
+
+def test_i1_atom_projectors_layout_reach_and_vnl_derivatives(tmp_path):
+    """Verify atom_projector_layout, assemble_atom_projectors_g (with/without taper & partner,
+    use_eigts True/False, None padding), VNLSetup.atom_z, SpeciesData.projector_reach, and
+    build_dft_potentials(vnl_derivatives=False/True)."""
+    import dataclasses
+    import shutil
+    from pathlib import Path
+    from types import SimpleNamespace
+    import jax.numpy as jnp
+    import numpy as np
+    from psp import (
+        pseudos as psp_pseudos,
+        scf_potential as scf_pot,
+        species as psp_species,
+        vnl_ops,
+    )
+
+    fixtures = Path(__file__).resolve().parents[1] / "hsuite"
+    for name in ("fixture/H.upf", "fixture_na/Na.upf"):
+        shutil.copy(fixtures / name, tmp_path)
+    pseudos = psp_pseudos.load_pseudopotentials(str(tmp_path))
+    sp_list = psp_species.extract_species(pseudos)
+
+    # 1. SpeciesData.projector_reach (kkbeta branch, tail fallback, local-only 0.0).
+    for sp in sp_list:
+        assert sp.projector_reach == psp_species.projector_reach(sp)
+        if sp.n_proj > 0:
+            assert sp.projector_reach > 0.0
+    r_grid = np.linspace(0.05, 5.0, 50)
+    beta_tail = np.where(r_grid <= 2.0, np.exp(-r_grid), 0.0)[None, :]
+    sp_kb = psp_species.SpeciesData(
+        element="X", z_valence=1.0, z_atomic=1, r=r_grid, rab=np.full_like(r_grid, 0.1),
+        vloc_r=-2.0 / r_grid, rho_core_r=np.zeros_like(r_grid), has_nlcc=False,
+        n_proj=1, beta_r=beta_tail, proj_l=np.array([0], dtype=np.int32),
+        dij=np.array([[1.0]]), kkbeta=15,
+    )
+    assert sp_kb.projector_reach == pytest.approx(float(r_grid[14]))
+    sp_full = dataclasses.replace(sp_kb, kkbeta=len(r_grid))
+    assert sp_full.projector_reach == pytest.approx(float(r_grid[r_grid <= 2.0][-1]))
+    sp_loc = dataclasses.replace(sp_kb, n_proj=0, beta_r=np.zeros((0, len(r_grid))))
+    assert sp_loc.projector_reach == 0.0
+
+    # 2. VNLSetup.atom_z, atom_projector_layout, and assemble_atom_projectors_g.
+    a_cell = 7.0
+    grid = (8, 8, 8)
+    blat = 2.0 * np.pi / a_cell
+    bvec = np.eye(3, dtype=np.float64)
+    bdot = (blat ** 2) * np.eye(3, dtype=np.float64)
+    mf = SimpleNamespace(
+        fft_grid=grid, nspinor=1, spinorbit=False, bvec=bvec, bdot=bdot, blat=blat,
+        ecutwfc=6.0, ecutrho=24.0, cell_volume=a_cell ** 3,
+        atom_types=np.array([1, 11, 1], dtype=np.int32),
+        atom_crys=np.array([[0.1, 0.2, 0.3], [0.6, 0.5, 0.4], [0.3, 0.8, 0.7]]),
+    )
+    setup = vnl_ops.build_vnl_setup(
+        mf, pseudos=pseudos, nspinor=1, q_max=1.02 * np.sqrt(24.0),
+        derivatives=False, build_compact=False, species_list=sp_list,
+        print_fn=lambda _: None,
+    )
+    assert setup.atom_z is not None
+    assert setup.atom_z.shape == (int(setup.atom_tau.shape[0]),)
+    assert sorted(int(z) for z in setup.atom_z) == [1, 1, 11]
+
+    owner, block, n_beta, couplings_all = vnl_ops.atom_projector_layout(setup)
+    n_atoms = int(setup.atom_tau.shape[0])
+    assert owner.shape == (int(setup.total_R),)
+    assert block.shape == (int(setup.total_R), 2)
+    assert couplings_all.shape == (n_atoms, 1, 1, n_beta, n_beta)
+
+    # Symmetric inversion-closed G-sphere (exclude unpaired Nyquist planes).
+    gx = np.arange(-2, 3, dtype=np.int32)
+    G_all = np.stack(np.meshgrid(gx, gx, gx, indexing="ij"), axis=-1).reshape(-1, 3)
+    # Build exact inversion partner G -> -G.
+    g_map = {tuple(int(v) for v in row): idx for idx, row in enumerate(G_all)}
+    partner = np.array([g_map[(-int(r[0]), -int(r[1]), -int(r[2]))] for r in G_all], dtype=np.int32)
+    taper = np.cos(0.1 * np.linalg.norm(G_all, axis=1)) ** 2
+
+    # Without taper, without partner: matches build_vnl_kdata_from_kvec at k = 0.
+    z_plain = vnl_ops.assemble_atom_projectors_g(
+        setup, G_all, list(range(n_atoms)), layout=(owner, block, n_beta, couplings_all),
+    )
+    assert z_plain.shape == (n_atoms, n_beta, len(G_all))
+    z_ref = np.asarray(vnl_ops.build_vnl_kdata_from_kvec(np.zeros(3), G_all, setup).Z)
+    e_dense = np.asarray(vnl_ops.build_dense_E_super(setup))
+    op_ref = np.einsum("rg,stry,yh->sgth", np.conj(z_ref), e_dense, z_ref)
+    op_got = sum(
+        np.einsum("rg,stry,yh->sgth", np.conj(np.asarray(z_plain[a])), couplings_all[a],
+                  np.asarray(z_plain[a]))
+        for a in range(n_atoms)
+    )
+    np.testing.assert_allclose(op_got, op_ref, rtol=1e-13, atol=1e-13)
+
+    # With radial_taper AND partner (and None padded atom slot):
+    z_tap, inv_err = vnl_ops.assemble_atom_projectors_g(
+        setup, G_all, [0, 1, 2, None], radial_taper=taper, partner=partner,
+    )
+    assert z_tap.shape == (4, n_beta, len(G_all))
+    np.testing.assert_allclose(np.asarray(z_tap[:3]), np.asarray(z_plain) * taper[None, None, :],
+                               rtol=1e-14, atol=1e-14)
+    np.testing.assert_array_equal(np.asarray(z_tap[3]), 0.0)
+    assert float(inv_err) < 1e-13
+
+    # Force direct-exp path (use_eigts=False) via tiny eigts_half -> exact match.
+    setup_small = dataclasses.replace(setup, eigts_half=(0, 0, 0))
+    z_direct, inv_err_d = vnl_ops.assemble_atom_projectors_g(
+        setup_small, G_all, [0, 1, 2, None], radial_taper=taper, partner=partner,
+    )
+    np.testing.assert_allclose(np.asarray(z_direct), np.asarray(z_tap), rtol=1e-13, atol=1e-13)
+    assert float(inv_err_d) < 1e-13
+
+    # Empty atom_indices edge case.
+    z_empty, err_empty = vnl_ops.assemble_atom_projectors_g(setup, G_all, [], partner=partner)
+    assert z_empty.shape == (0, n_beta, len(G_all)) and float(err_empty) == 0.0
+
+    # 3. build_dft_potentials vnl_derivatives=False (default) vs True.
+    rho = jnp.full(grid, 0.05, dtype=jnp.float64)
+    _, _, s_noderiv = scf_pot.build_dft_potentials(
+        mf, pseudos, rho, truncation_2d=False, verbose=False, species_list=sp_list,
+    )
+    assert s_noderiv is not None and s_noderiv.Gp_table is None
+    _, _, s_deriv = scf_pot.build_dft_potentials(
+        mf, pseudos, rho, truncation_2d=False, vnl_derivatives=True,
+        verbose=False, species_list=sp_list,
+    )
+    assert s_deriv is not None and s_deriv.Gp_table is not None
+    assert s_deriv.Gp_table.shape == s_deriv.G_table.shape
+
+
+def test_i1_ionic_1jit_fusion_has_vloc_guard_and_magnetic_v_scf(tmp_path, monkeypatch):
+    """Verify build_ionic_and_core 1-JIT fusion, has_vloc=False guard parity across
+    ionic_gspace and scf_potential, and unified scalar + magnetic fused build_dft_potentials."""
+    import dataclasses
+    import shutil
+    from pathlib import Path
+    from types import SimpleNamespace
+    import jax.numpy as jnp
+    import numpy as np
+    from psp import (
+        dft_operators as dft_ops,
+        ionic_gspace as ig,
+        pseudos as psp_pseudos,
+        scf_potential as scf_pot,
+        species as psp_species,
+        xc as psp_xc,
+    )
+
+    fixtures = Path(__file__).resolve().parents[1] / "hsuite"
+    for name in ("fixture/H.upf", "fixture_na/Na.upf"):
+        shutil.copy(fixtures / name, tmp_path)
+    pseudos = psp_pseudos.load_pseudopotentials(str(tmp_path))
+    sp_list = psp_species.extract_species(pseudos)
+
+    a_cell = 6.5
+    grid = (8, 8, 8)
+    blat = 2.0 * np.pi / a_cell
+    bvec = np.eye(3, dtype=np.float64)
+    bdot = (blat ** 2) * np.eye(3, dtype=np.float64)
+    mf = SimpleNamespace(
+        fft_grid=grid, nspinor=1, spinorbit=False, bvec=bvec, bdot=bdot, blat=blat,
+        ecutwfc=6.0, ecutrho=24.0, cell_volume=a_cell ** 3,
+        atom_types=np.array([1, 11], dtype=np.int32),
+        atom_crys=np.array([[0.1, 0.2, 0.3], [0.6, 0.5, 0.4]]),
+    )
+    rng = np.random.default_rng(1101)
+    rho = jnp.asarray(0.03 + 0.01 * np.abs(rng.standard_normal(grid)), dtype=jnp.float64)
+
+    # 1. has_vloc=False guard: species with has_vloc=False contributes zero SR V_loc
+    #    in BOTH build_ionic_and_core AND fused build_dft_potentials.
+    sp_no_vloc = []
+    for sp in sp_list:
+        if sp.z_atomic == 11:
+            sp_mod = dataclasses.replace(sp, vloc_r=np.zeros((0,), dtype=np.float64))
+            sp_no_vloc.append(sp_mod)
+        else:
+            sp_no_vloc.append(sp)
+
+    ig._ionic_gspace_jit.clear_cache()
+    v_loc_ig, rc_ig, rcg_ig = ig.build_ionic_and_core(
+        mf, pseudos, grid, truncation_2d=False, need_core=True, species_list=sp_no_vloc,
+    )
+    assert ig._ionic_gspace_jit._cache_size() == 1
+    v_scf_ref = dft_ops.compute_V_scf_from_V_loc(
+        v_loc_ig, rho, rc_ig, rcg_ig, None,
+        jnp.asarray(bdot), jnp.asarray(bvec), jnp.asarray(blat), truncation_2d=False,
+    )
+    v_scf_got, v_loc_got, _ = scf_pot.build_dft_potentials(
+        mf, pseudos, rho, truncation_2d=False, build_vnl=False,
+        verbose=False, species_list=sp_no_vloc,
+    )
+    np.testing.assert_allclose(np.asarray(v_loc_got), np.asarray(v_loc_ig), rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(v_scf_got), np.asarray(v_scf_ref), rtol=1e-14, atol=1e-14)
+
+    # Contrast: with full vloc_r on Na, V_loc must genuinely differ (guard actually fired).
+    v_loc_full, _, _ = ig.build_ionic_and_core(
+        mf, pseudos, grid, truncation_2d=False, need_core=False, species_list=sp_list,
+    )
+    assert float(np.max(np.abs(np.asarray(v_loc_full) - np.asarray(v_loc_ig)))) > 1e-2
+
+    # 2. Unified magnetic fused build_dft_potentials matches unfused noncollinear reference.
+    def _synth_pol(ru, rd, suu, sud, sdd):
+        r = ru + rd
+        return (-0.6 * (ru ** (4.0 / 3.0) + rd ** (4.0 / 3.0)) / r
+                - 0.02 * (suu + 0.5 * sud + sdd) / (r ** (4.0 / 3.0) + 0.2))
+
+    mag = jnp.asarray(0.005 * rng.standard_normal((3, *grid)), dtype=jnp.float64)
+    with monkeypatch.context() as mp:
+        mp.setattr(psp_xc, "pbe_functional_polarized", lambda: _synth_pol)
+        for trunc in (False, True):
+            vl_ref, rc_ref, rcg_ref = ig.build_ionic_and_core(
+                mf, pseudos, grid, truncation_2d=trunc, need_core=True, species_list=sp_list,
+            )
+            vs_ref = dft_ops.compute_V_scf_from_V_loc_noncollinear(
+                vl_ref, rho, rc_ref, rcg_ref, mag, None,
+                jnp.asarray(bdot), jnp.asarray(bvec), jnp.asarray(blat),
+                ecutrho=jnp.asarray(float(mf.ecutrho), dtype=jnp.float64),
+                truncation_2d=trunc,
+            )
+            vs_got, vl_got, _ = scf_pot.build_dft_potentials(
+                mf, pseudos, rho, truncation_2d=trunc, magnetization=mag,
+                build_vnl=False, verbose=False, species_list=sp_list,
+            )
+            assert vs_got.shape == (2, 2, *grid)
+            np.testing.assert_allclose(np.asarray(vl_got), np.asarray(vl_ref), rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(np.asarray(vs_got), np.asarray(vs_ref), rtol=1e-13, atol=1e-13)
+
+
+def test_i1_validate_pbe_hamiltonian_inputs(tmp_path, monkeypatch):
+    """Verify canonical validate_pbe_hamiltonian_inputs across UPF tokens, XML tags,
+    NC/USPP/PAW, require_nonmagnetic, require_scalar, and rank0_read_payload collective safety."""
+    from types import SimpleNamespace
+    import file_io.commit_state as commit_state
+    from psp import operator_checks as oc
+
+    ok_wfn = SimpleNamespace(
+        nspin=1, nspinor=1, domag=False,
+        hybrid_metadata=SimpleNamespace(is_hybrid=False, dft_functional="", xml_path=None),
+        resolve_qe_symmetry=lambda: None,
+    )
+    # Both "PBE" and normalized QE token "SLA  PW   PBX  PBC" pass.
+    for tok in ("PBE", "SLA  PW   PBX  PBC", "sla pw pbx pbc", ""):
+        pp = {"Si": SimpleNamespace(pp_header=SimpleNamespace(
+            pseudo_type="NC", is_ultrasoft=False, is_paw=False, functional=tok))}
+        oc.validate_pbe_hamiltonian_inputs(
+            ok_wfn, pp, require_nonmagnetic=True, require_scalar=True, dft_dim=3,
+        )
+
+    # Non-PBE UPF functional refused.
+    lda_pp = {"Si": SimpleNamespace(pp_header=SimpleNamespace(
+        pseudo_type="NC", is_ultrasoft=False, is_paw=False, functional="PZ"))}
+    with pytest.raises(ValueError, match="GATE pbe_hamiltonian: got: Si UPF functional"):
+        oc.validate_pbe_hamiltonian_inputs(ok_wfn, lda_pp)
+
+    # USPP & PAW refused.
+    for hdr in (
+        SimpleNamespace(pseudo_type="US", is_ultrasoft=True, is_paw=False, functional="PBE"),
+        SimpleNamespace(pseudo_type="PAW", is_ultrasoft=False, is_paw=True, functional="PBE"),
+    ):
+        with pytest.raises(ValueError, match="GATE pbe_hamiltonian: got: Si UPF pseudo_type="):
+            oc.validate_pbe_hamiltonian_inputs(ok_wfn, {"Si": SimpleNamespace(pp_header=hdr)})
+
+    # QE XML ("hybrid", "vdW", "dftU") tag scanning.
+    ok_pp = {"Si": SimpleNamespace(pp_header=SimpleNamespace(
+        pseudo_type="NC", is_ultrasoft=False, is_paw=False, functional="PBE"))}
+    for tag in ("hybrid", "vdW", "dftU"):
+        xml_p = tmp_path / f"schema_{tag}.xml"
+        xml_p.write_text(f"<qes><output><dft><functional>PBE</functional><{tag}/></dft></output></qes>")
+        with pytest.raises(ValueError, match=f"GATE pbe_hamiltonian: got: QE run with {tag}"):
+            oc.validate_pbe_hamiltonian_inputs(ok_wfn, ok_pp, qe_xml_path=str(xml_p))
+
+    # require_nonmagnetic and require_scalar checks (WFN + XML).
+    mag_wfn = SimpleNamespace(nspin=2, nspinor=1, domag=False, resolve_qe_symmetry=lambda: None)
+    with pytest.raises(ValueError, match="GATE pbe_hamiltonian: got: magnetic calculation"):
+        oc.validate_pbe_hamiltonian_inputs(mag_wfn, ok_pp, require_nonmagnetic=True)
+    soc_wfn = SimpleNamespace(nspin=1, nspinor=2, domag=False, resolve_qe_symmetry=lambda: None)
+    with pytest.raises(ValueError, match="GATE pbe_hamiltonian: got: nspin=1, nspinor=2"):
+        oc.validate_pbe_hamiltonian_inputs(soc_wfn, ok_pp, require_scalar=True)
+    xml_mag = tmp_path / "schema_mag.xml"
+    xml_mag.write_text("<qes><output><magnetization><do_magnetization>true</do_magnetization></magnetization></output></qes>")
+    with pytest.raises(ValueError, match="GATE pbe_hamiltonian: got: magnetic QE run in XML"):
+        oc.validate_pbe_hamiltonian_inputs(ok_wfn, ok_pp, qe_xml_path=str(xml_mag), require_nonmagnetic=True)
+
+    # Collective rank0_read_payload safety when mesh is provided (non-rank-0 never calls resolve_qe_symmetry).
+    calls = {"collective": 0}
+    monkeypatch.setattr(
+        commit_state, "rank0_read_payload",
+        lambda *_a, **_kw: (calls.__setitem__("collective", calls["collective"] + 1) or ((), False)),
+    )
+    wfn_no_fs = SimpleNamespace(
+        nspin=1, nspinor=1, domag=False,
+        resolve_qe_symmetry=lambda: (_ for _ in ()).throw(AssertionError("must run on rank 0 only")),
+    )
+    oc.validate_pbe_hamiltonian_inputs(wfn_no_fs, ok_pp, mesh=object())
+    assert calls["collective"] == 1
+
+
+def test_i1_peek_retained_occupied_psi_g_nondestructive():
+    """Verify peek_retained_occupied_psi_G restores without clearing _RETAINED_OCCUPIED_PSI_G,
+    honors wfn_path filtering, and leaves the spill intact for _consume_retained_psi_G."""
+    from types import SimpleNamespace
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from gw import hartree
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    hartree.clear_retained_psi_G()
+    assert hartree.peek_retained_occupied_psi_G() is None
+
+    wfn = SimpleNamespace(path="/tmp/test_peek_WFN.h5", nbands=8, ngkmax=6, nspinor=1)
+    rng = np.random.default_rng(77)
+    arr_np = rng.standard_normal((2, 4, 1, 6)) + 1j * rng.standard_normal((2, 4, 1, 6))
+    psi_dev = jax.device_put(
+        jnp.asarray(arr_np, dtype=jnp.complex128),
+        NamedSharding(mesh, P(None, ("x", "y"), None, None)),
+    )
+    hartree.retain_occupied_psi_G(
+        wfn=wfn, k_domain="ibz", nb_logical=4, bispinor=False, bispinor_lift=None,
+        mesh=mesh, psi_G=psi_dev,
+    )
+    try:
+        # Mismatched path returns None WITHOUT clearing cache.
+        assert hartree.peek_retained_occupied_psi_G("/tmp/other_WFN.h5") is None
+        assert "entry" in hartree._RETAINED_OCCUPIED_PSI_G
+
+        # Peek with matching path & with wfn_path=None both succeed and keep entry intact.
+        peek1 = hartree.peek_retained_occupied_psi_G("/tmp/test_peek_WFN.h5")
+        assert peek1 is not None
+        p1, nb1, kspec1 = peek1
+        assert nb1 == 4 and kspec1 == "ibz"
+        np.testing.assert_allclose(np.asarray(p1), arr_np, rtol=1e-15, atol=1e-15)
+        # Deleting peeked array must NOT corrupt the retained spill!
+        p1.delete()
+        assert "entry" in hartree._RETAINED_OCCUPIED_PSI_G
+
+        peek2 = hartree.peek_retained_occupied_psi_G()
+        assert peek2 is not None
+        p2, nb2, kspec2 = peek2
+        assert nb2 == 4 and kspec2 == "ibz"
+        np.testing.assert_allclose(np.asarray(p2), arr_np, rtol=1e-15, atol=1e-15)
+        p2.delete()
+
+        # Stage 3 _consume_retained_psi_G STILL succeeds and clears the cache.
+        consumed = hartree._consume_retained_psi_G(
+            wfn=wfn, k_spec="ibz", nb_load=4, bispinor=False, bispinor_lift=None, mesh=mesh,
+        )
+        assert consumed is not None
+        np.testing.assert_allclose(np.asarray(consumed), arr_np, rtol=1e-15, atol=1e-15)
+        assert "entry" not in hartree._RETAINED_OCCUPIED_PSI_G
+        assert hartree.peek_retained_occupied_psi_G() is None
+    finally:
+        hartree.clear_retained_psi_G()

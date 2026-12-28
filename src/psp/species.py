@@ -55,6 +55,35 @@ class SpeciesData:
     # back to the full mesh when the UPF carries no cutoff index.
     kkbeta: int = 0
 
+    @property
+    def projector_reach(self) -> float:
+        """Outer radius (bohr) of this species' nonlocal projectors (0 if local-only)."""
+        return projector_reach(self)
+
+
+def projector_reach(sp: SpeciesData) -> float:
+    """Outer radius (bohr) of a species' nonlocal projectors (0 for local-only species).
+
+    Uses QE's ``kkbeta`` cutoff index when ``0 < kkbeta < len(r)``; when the
+    UPF omitted ``cutoff_radius_index`` (so ``kkbeta`` defaulted to ``len(r)``),
+    falls back to the outermost radial point where ``max_p |beta_p(r)/r|``
+    exceeds ``1e-12 * peak``.
+    """
+    beta_r = np.asarray(sp.beta_r, dtype=np.float64)
+    r = np.asarray(sp.r, dtype=np.float64)
+    if int(sp.n_proj) == 0 or beta_r.size == 0 or r.size == 0:
+        return 0.0
+    n_r = len(r)
+    kb = int(getattr(sp, "kkbeta", 0))
+    if 0 < kb < n_r:
+        return float(r[kb - 1])
+    amp = np.max(np.abs(beta_r), axis=0)
+    peak = float(amp.max())
+    if peak <= 0.0:
+        return 0.0
+    nz = np.flatnonzero(amp > 1.0e-12 * peak)
+    return float(r[int(nz[-1])]) if nz.size > 0 else 0.0
+
 
 def extract_species(pseudos: dict) -> list[SpeciesData]:
     """Extract SpeciesData from all loaded pseudopotentials.

@@ -474,7 +474,7 @@ def _T_diag_from_G(
     return T_diag, Gx, Gy, Gz
 
 
-def _compute_V_H_and_V_xc_impl(
+def _prepare_vh_and_total_density(
     rho_val: jax.Array,
     rho_core: jax.Array | None,
     rhog_core: jax.Array | None,
@@ -485,10 +485,8 @@ def _compute_V_H_and_V_xc_impl(
     *,
     truncation_2d: bool = False,
     _geometry=None,
-) -> tuple[jax.Array, jax.Array]:
-    """Unwrapped implementation shared by ``compute_V_H_and_V_xc`` and fused ``V_scf``."""
-    from psp.xc import compute_V_xc, pbe_functional
-
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Shared Hartree Poisson solve + valence/NLCC total-density preparation."""
     fft_grid = tuple(int(s) for s in rho_val.shape)
     full = SphereBoxPlan.full(fft_grid)
     n_tot = float(fft_grid[0] * fft_grid[1] * fft_grid[2])
@@ -502,21 +500,65 @@ def _compute_V_H_and_V_xc_impl(
     V_H_r = jnp.real(poisson_potential_from_rhoG(
         rho_G_ortho, bdot, bvec, blat, truncation_2d=truncation_2d, _geometry=_geometry))
 
-    # ── V_xc ──
+    # ── Total density (valence + optional analytic NLCC) ──
     if rho_core is None or rhog_core is None:
         rho_total = rho_val
         rho_G_total = rho_G_ortho * jnp.sqrt(jnp.asarray(n_tot, dtype=jnp.float64))
     else:
         rho_total = rho_val + rho_core
-        # Precise G-space total density (analytic core + FFT valence)
-        rho_core_gridded = jnp.real(full.compact_to_rbox(rhog_core.astype(jnp.complex128), norm='backward'))
+        rho_core_gridded = jnp.real(
+            full.compact_to_rbox(rhog_core.astype(jnp.complex128), norm='backward'))
         rho_G_total = full.rbox_to_compact(
             (rho_total - rho_core_gridded).astype(jnp.complex128), norm='backward') + rhog_core
 
-    xc_fn, level = pbe_functional()
-    V_xc_r = compute_V_xc(rho_total, rho_G_total, G_cart, xc_fn, level)
+    return V_H_r, rho_total, rho_G_total, G_cart
 
-    return V_H_r, V_xc_r
+
+def _compute_V_H_and_V_xc_core(
+    rho_val: jax.Array,
+    rho_core: jax.Array | None,
+    rhog_core: jax.Array | None,
+    G_cart: jax.Array | None,
+    bdot: jax.Array,
+    bvec: jax.Array,
+    blat: float | jax.Array,
+    *,
+    truncation_2d: bool = False,
+    mag: jax.Array | None = None,
+    ecutrho: float | jax.Array | None = None,
+    _geometry=None,
+):
+    """Shared unwrapped ``V_H + V_xc`` core for scalar and noncollinear magnetic paths."""
+    V_H_r, rho_total, rho_G_total, G_cart = _prepare_vh_and_total_density(
+        rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
+        truncation_2d=truncation_2d, _geometry=_geometry)
+    if mag is None:
+        from psp.xc import compute_V_xc, pbe_functional
+        xc_fn, level = pbe_functional()
+        V_xc_r = compute_V_xc(rho_total, rho_G_total, G_cart, xc_fn, level)
+        return V_H_r, V_xc_r
+    from psp.xc import compute_V_xc_noncollinear, pbe_functional_polarized
+    v_xc, B_xc = compute_V_xc_noncollinear(
+        rho_total, rho_G_total, mag, G_cart, pbe_functional_polarized(), ecutrho)
+    return V_H_r, v_xc, B_xc
+
+
+def _compute_V_H_and_V_xc_impl(
+    rho_val: jax.Array,
+    rho_core: jax.Array | None,
+    rhog_core: jax.Array | None,
+    G_cart: jax.Array | None,
+    bdot: jax.Array,
+    bvec: jax.Array,
+    blat: float | jax.Array,
+    *,
+    truncation_2d: bool = False,
+    _geometry=None,
+) -> tuple[jax.Array, jax.Array]:
+    """Unwrapped implementation shared by ``compute_V_H_and_V_xc`` and fused ``V_scf``."""
+    return _compute_V_H_and_V_xc_core(
+        rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
+        truncation_2d=truncation_2d, _geometry=_geometry)
 
 
 @functools.partial(jax.jit, static_argnames=("truncation_2d",))
@@ -537,7 +579,7 @@ def compute_V_H_and_V_xc(
     from psp.xc directly.  When ``rho_core`` or ``rhog_core`` is ``None``
     (no NLCC), skips the two core FFTs and reuses ``rho_G_ortho * sqrt(N)``.
     """
-    return _compute_V_H_and_V_xc_impl(
+    return _compute_V_H_and_V_xc_core(
         rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
         truncation_2d=truncation_2d)
 
@@ -560,10 +602,10 @@ def compute_V_scf_from_V_loc(
     When ``G_cart`` is ``None``, builds ``G_cart`` inside the same JIT from
     ``bvec * blat``.
     """
-    V_H_r, V_xc_r = _compute_V_H_and_V_xc_impl(
+    V_H_r, V_xc_r = _compute_V_H_and_V_xc_core(
         rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
         truncation_2d=truncation_2d)
-    return jnp.asarray(V_loc_r, dtype=jnp.float64) + V_H_r + V_xc_r
+    return build_V_scf(V_loc_r, V_H_r, V_xc_r)
 
 
 def _compute_V_H_and_V_xc_noncollinear_impl(
@@ -578,32 +620,11 @@ def _compute_V_H_and_V_xc_noncollinear_impl(
     *,
     ecutrho: float | jax.Array,
     truncation_2d: bool = False,
+    _geometry=None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    from psp.xc import compute_V_xc_noncollinear, pbe_functional_polarized
-
-    fft_grid = tuple(int(s) for s in rho_val.shape)
-    full = SphereBoxPlan.full(fft_grid)
-    n_tot = float(fft_grid[0] * fft_grid[1] * fft_grid[2])
-
-    if G_cart is None:
-        B = jnp.asarray(bvec, dtype=jnp.float64) * jnp.asarray(blat, dtype=jnp.float64)
-        G_cart = fft_box_g_cart(fft_grid, B, device=True, layout="channels_last")
-
-    rho_G_ortho = full.rbox_to_compact(rho_val.astype(jnp.complex128), norm='ortho')
-    V_H_r = jnp.real(poisson_potential_from_rhoG(
-        rho_G_ortho, bdot, bvec, blat, truncation_2d=truncation_2d))
-    if rho_core is None or rhog_core is None:
-        rho_total = rho_val
-        rho_G_total = rho_G_ortho * jnp.sqrt(jnp.asarray(n_tot, dtype=jnp.float64))
-    else:
-        rho_total = rho_val + rho_core
-        rho_core_gridded = jnp.real(full.compact_to_rbox(rhog_core.astype(jnp.complex128), norm='backward'))
-        rho_G_total = full.rbox_to_compact(
-            (rho_total - rho_core_gridded).astype(jnp.complex128), norm='backward') + rhog_core
-    v_xc, B_xc = compute_V_xc_noncollinear(
-        rho_total, rho_G_total, mag, G_cart, pbe_functional_polarized(),
-        ecutrho)
-    return V_H_r, v_xc, B_xc
+    return _compute_V_H_and_V_xc_core(
+        rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
+        truncation_2d=truncation_2d, mag=mag, ecutrho=ecutrho, _geometry=_geometry)
 
 
 @functools.partial(jax.jit, static_argnames=("truncation_2d",))
@@ -625,9 +646,9 @@ def compute_V_H_and_V_xc_noncollinear(
     ``mag`` is m(r) (3, nx, ny, nz) in ρ's units; ρ_core enters ρ only.
     Returns ``(V_H_r, v_xc_r, B_xc_r)``; see :func:`psp.xc.compute_V_xc_noncollinear`.
     """
-    return _compute_V_H_and_V_xc_noncollinear_impl(
-        rho_val, rho_core, rhog_core, mag, G_cart, bdot, bvec, blat,
-        ecutrho=ecutrho, truncation_2d=truncation_2d)
+    return _compute_V_H_and_V_xc_core(
+        rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
+        truncation_2d=truncation_2d, mag=mag, ecutrho=ecutrho)
 
 
 @functools.partial(jax.jit, static_argnames=("truncation_2d",))
@@ -646,15 +667,10 @@ def compute_V_scf_from_V_loc_noncollinear(
     truncation_2d: bool = False,
 ) -> jax.Array:
     """Single-JIT fused noncollinear spin-matrix ``V_scf`` from ``V_loc``, ``rho``, ``mag``."""
-    V_H_r, v_xc, B_xc = _compute_V_H_and_V_xc_noncollinear_impl(
-        rho_val, rho_core, rhog_core, mag, G_cart, bdot, bvec, blat,
-        ecutrho=ecutrho, truncation_2d=truncation_2d)
-    V_tot = jnp.asarray(V_loc_r, dtype=jnp.float64) + V_H_r + v_xc
-    Bx, By, Bz = B_xc[0], B_xc[1], B_xc[2]
-    return jnp.stack([
-        jnp.stack([V_tot + Bz, Bx - 1j * By]),
-        jnp.stack([Bx + 1j * By, V_tot - Bz]),
-    ]).astype(jnp.complex128)
+    V_H_r, v_xc, B_xc = _compute_V_H_and_V_xc_core(
+        rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
+        truncation_2d=truncation_2d, mag=mag, ecutrho=ecutrho)
+    return build_V_scf(V_loc_r, V_H_r, v_xc, B_xc)
 
 
 def local_potential(psi_r: jax.Array, V_scf: jax.Array) -> jax.Array:
@@ -682,7 +698,7 @@ def build_V_scf(
 
     Components
     ----------
-    V_loc : ionic pseudopotential (local part), from build_local_ionic_potential_on_G_total
+    V_loc : ionic pseudopotential (local part), from psp.ionic_gspace.build_ionic_and_core
     V_H   : Hartree potential from valence density, from poisson_potential_from_rhoG
     V_xc  : exchange-correlation from ρ_val + ρ_core, from charge_density.build_V_xc
     """
