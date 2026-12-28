@@ -208,6 +208,63 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
     return out
 
 
+def frequency_stage_both(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
+                         logarithm: bool = True, with_h_dag: bool = False) -> dict:
+    """One imaginary frequency (Ry) for RPA correlation and carriers together, sharing ``t``, ``K``, ``L``, ``S``.
+
+    ``operands``: ``[x, h, (h_dag if with_h_dag), *trial (5), *occupied (5), line, *mine (5), (wings if cell)]``;
+    emptied.  ``cell`` (when present) belongs to RPA (``head_correction = full`` at Gamma) and adds its cotangent
+    only to ``k_bar_rpa`` and ``head_pull`` (never to ``k_bar_car``).  Off-Gamma (no ``cell``), RPA's occupied-state
+    tail pull equals ``g_s * carrier_pull`` by exact linearity of :func:`pull`, saving all 5 ``N_mu^3`` GEMMs.
+    """
+    if with_h_dag:
+        x, h, h_dag, *rest = operands
+    else:
+        x, h, *rest = operands
+        h_dag = _adj(ops, h)
+    operands.clear()
+    wings = rest.pop() if cell else None
+    trial, occupied, line, mine = rest[:5], rest[5:10], rest[10], rest[11:16]
+    del rest
+    n = nu / edge
+    _, t = dynamic_value_and_vectors(ops, trial[:4], trial[4], n, need_value=False)
+    k = ops.lin((2.0 * g_s, _framed(ops, h, x, h_dag=h_dag)),
+                (factor, functional(ops, occupied, t, n * n, occupied[4])))
+    del x
+    # S = (1 + K)^-1 K, without the cancellation of 1 - (1 + K)^-1.
+    low, y = cho_solve_fwd(ops, ops.lin((1.0, k), one=1.0), k, return_factor=True)
+    s = ops.herm(ops.tri_solve(low, y, trans="C"))
+    del y
+    logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
+    rpa_value = weight * (logs - k)
+    del k, low, logs
+    k_bar_rpa = ops.lin((-weight, s))
+    out = {}
+    if cell:
+        head_k_bar, fold, potential = _cell_head_cotangent(
+            ops, h, h_dag, s, wings, cell, share=share, logarithm=logarithm)
+        k_bar_rpa = ops.lin((1.0, k_bar_rpa), (1.0, head_k_bar))
+        out.update(fold=fold, potential=potential,
+                   head_pull=pull(ops, ops.lin((factor, head_k_bar)), t, n * n))
+        del head_k_bar
+    line_f, inverse = _framed(ops, h, line, h_dag=h_dag), ops.lin((-1.0, s), one=1.0)
+    del line
+    line_f = ops.herm(ops.lin((1.0, line_f), (-2.0 * weight / edge, functional(ops, mine, t, n * n, mine[4]))))
+    car_value = jnp.conj(s) * line_f
+    k_bar_car = ops.herm(ops.mm(inverse, ops.mm(line_f, inverse)))
+    del line_f, inverse
+    out.update(
+        rpa_value=rpa_value,
+        car_value=car_value,
+        k_bar_rpa=k_bar_rpa,
+        k_bar_car=k_bar_car,
+        pull_car=pull(ops, ops.lin((factor, k_bar_car)), t, n * n),
+        s=s,
+        carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n),
+    )
+    return out
+
+
 def near_axis_stage(ops: DenseOps, operands, *, angle, factor, g_s, with_h_dag: bool = False) -> dict:
     """One point ``z`` next to the real axis, where ``K = K_R + i K_I`` with both parts Hermitian.
 

@@ -124,7 +124,8 @@ def write_forces(path: str, wfn, columns: dict, header) -> None:
 def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> dict:
     """What the deck asks for; the gradients (Ry / bohr) by name."""
     from .._bank_quadrature import response_weights
-    from .energies import Workspace, carrier_energy, exchange_minus_xc, rpa_correlation
+    from .energies import (
+        Workspace, carrier_energy, exchange_minus_xc, rpa_and_carrier_energies, rpa_correlation)
     from .kernel import read_kernel
     from .preparation import Preparation
     group, out, carriers, kernel, name = config.forces, {}, None, None, ""
@@ -151,9 +152,21 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
         prep.lap(f"response, {label}")
         check_net_force(label, 1000.0 * RYD_TO_EV * found)
         return found
+    broadening = config.sigma.regularization_ev / RYD_TO_EV if carriers is not None else 0.0
+    if group.rpa and carriers is not None:
+        (e_c, rpa_slope), (parts, carrier_slope) = rpa_and_carrier_energies(
+            work, broadening=broadening, kernel=kernel)
+    elif group.rpa:
+        e_c, rpa_slope = rpa_correlation(work)
+        parts = carrier_slope = None
+    elif carriers is not None:
+        e_c = rpa_slope = None
+        parts, carrier_slope = carrier_energy(work, broadening=broadening, kernel=kernel)
+    else:
+        e_c = rpa_slope = parts = carrier_slope = None
     if group.rpa:
-        e_c, slope = rpa_correlation(work)
-        out["rpa_correlation"] = gradient("RPA correlation force", slope)
+        out["rpa_correlation"] = gradient("RPA correlation force", rpa_slope)
+        del rpa_slope
         e_x, slope = exchange_minus_xc(work)
         out["rpa_exchange"] = gradient("force of E_x - E_xc", slope)
         out["rpa"] = out["rpa_correlation"] + out["rpa_exchange"]
@@ -167,7 +180,6 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
             + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
                else "is left out: head_correction = off"), note))
     if carriers is not None:
-        parts, slope = carrier_energy(work, broadening=config.sigma.regularization_ev / RYD_TO_EV, kernel=kernel)
         total = sum(parts.values())
         if kernel is not None:
             name = f"excitons of mean energy {kernel.omega * RYD_TO_EV:.5f} eV"
@@ -176,7 +188,8 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
                 log.warning("gw_density_file: the BSE run had other band energies than this GW run; its excitons "
                             "are not eigenstates here, and the force is not the slope of their energy.  Give it "
                             "eqp_corrections = eqp0.dat")
-        out["carriers"] = gradient("force of the carriers", slope)
+        out["carriers"] = gradient("force of the carriers", carrier_slope)
+        del carrier_slope
         write_forces(str(base / "gw_density_forces.dat"), wfn, {"force": -out["carriers"]}, (
             f"Minus the gradient of {'sum p_n E^GW_n' if kernel is None else 'the exciton energy'}, eV/Angstrom: "
             f"{name} of {group.density_file}",

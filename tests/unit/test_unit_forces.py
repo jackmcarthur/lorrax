@@ -377,6 +377,380 @@ def test_distributed_face_stages_with_block_recursion(cpu_mesh_2x2, monkeypatch,
                 np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-11)
 
 
+@pytest.mark.parametrize("with_cell", [False, True])
+def test_frequency_stage_both_matches_separate_stages(cpu_mesh_2x2, with_cell):
+    """Speedup #2: frequency_stage_both matches separate RPA and carrier frequency_stage to < 1e-12."""
+    from gw import band_tail_algebra as algebra
+    from gw.forces.head import cell_nodes
+    mesh, n, g_s = cpu_mesh_2x2, 8, 2.0
+    nu, weight, factor, share = 0.4 * EDGE, 0.7, 2.0 * g_s / EDGE, 0.3
+    rng, h, ops_car, _, _ = _stage(True, seed=41, n=n)
+    ops_rpa = ops_car[:12]
+    weight_c, _, dyads = cell_nodes(np.eye(3) * 1.1, (2, 2, 2), slab=False, volume=100.0)
+    wings = np.zeros((1, n, 4), complex)
+    wings[:, :, :3] = 0.1 * _random(rng, 1, n, 3)
+    direct = 0.05 * _hermitian(rng, 1, 3, 3).real + 2.0 * np.eye(3)
+    tables_loc = [jnp.asarray(x) for x in (direct.reshape(1, 9), weight_c[None], dyads.reshape(1, -1))] if with_cell else []
+    tables_rep = [pw.everywhere(x, mesh) for x in (direct.reshape(1, 9), weight_c[None], dyads.reshape(1, -1))] if with_cell else []
+    cell_kw = dict(share=share, logarithm=True) if with_cell else {}
+    ref_rpa = matrices.frequency_stage(
+        local_ops(), [*[jnp.asarray(a) for a in ops_rpa], *([jnp.asarray(wings)] if with_cell else [])],
+        *tables_loc, nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s, **cell_kw)
+    ref_car = matrices.frequency_stage(
+        local_ops(), [jnp.asarray(a) for a in ops_car],
+        nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s)
+
+    # Check both local_ops and distributed face_ops(cpu_mesh_2x2) with precomputed h_dag.
+    fops = algebra.face_ops(mesh)
+    car_face = [_face(a, mesh) for a in ops_car]
+    h_dag_face = fops.adj(car_face[1])
+    for mode, ops_use, stage_in, tbls, kw in (
+        ("local", local_ops(), [*[jnp.asarray(a) for a in ops_car], *([jnp.asarray(wings)] if with_cell else [])],
+         tables_loc, dict(with_h_dag=False)),
+        ("face", fops, [car_face[0], car_face[1], h_dag_face, *car_face[2:], *([_face(wings, mesh)] if with_cell else [])],
+         tables_rep, dict(with_h_dag=True)),
+    ):
+        got = matrices.frequency_stage_both(
+            ops_use, stage_in, *tbls,
+            nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s, **cell_kw, **kw)
+        np.testing.assert_allclose(np.asarray(got["rpa_value"]), np.asarray(ref_rpa["value"]), atol=1e-12, err_msg=mode)
+        np.testing.assert_allclose(np.asarray(got["car_value"]), np.asarray(ref_car["value"]), atol=1e-12, err_msg=mode)
+        np.testing.assert_allclose(np.asarray(got["k_bar_rpa"]), np.asarray(ref_rpa["k_bar"]), atol=1e-12, err_msg=mode)
+        np.testing.assert_allclose(np.asarray(got["k_bar_car"]), np.asarray(ref_car["k_bar"]), atol=1e-12, err_msg=mode)
+        np.testing.assert_allclose(np.asarray(got["s"]), np.asarray(ref_car["s"]), atol=1e-12, err_msg=mode)
+        for a, b in zip(got["pull_car"], ref_car["pull"], strict=True):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-12, err_msg=mode)
+        for a, b in zip(got["carrier_pull"], ref_car["carrier_pull"], strict=True):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-12, err_msg=mode)
+        # Algebraic pull reuse: RPA pull = g_s * carrier_pull (+ head_pull when cell is active).
+        head_pull = got["head_pull"] if with_cell else [0.0] * 5
+        for cp, hp, rp in zip(got["carrier_pull"], head_pull, ref_rpa["pull"], strict=True):
+            np.testing.assert_allclose(g_s * np.asarray(cp) + np.asarray(hp), np.asarray(rp), atol=1e-12, err_msg=mode)
+        if with_cell:
+            for key in ("fold", "potential"):
+                np.testing.assert_allclose(np.asarray(got[key]), np.asarray(ref_rpa[key]), atol=1e-12, err_msg=mode)
+            if mode == "face":
+                assert got["k_bar_rpa"].sharding.spec == pw.FACE
+                assert got["fold"].sharding.spec == pw.FACE
+                assert got["potential"].sharding.spec == pw.FACE
+
+
+def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole: bool, deep: bool = False):
+    """Lightweight deterministic Workspace on cpu_mesh_2x2 exercising real screening, Stacks, and backward passes."""
+    from contextlib import nullcontext
+    from gw.forces import energies
+    from gw.forces.head import cell_nodes, cell_slope
+    from gw.forces.kernel import Kernel
+    from gw.forces.preparation import Joined, Preparation, Stack
+    rng = np.random.default_rng(71 + 7 * int(with_cell) + 3 * int(with_kernel) + int(deep))
+    n_q, n_mu, n_k, n_b, n_occ, n_g = 2, 4, 2, 4, 2, 6
+    energy = np.array([[-0.55, -0.10, 0.25, 0.90], [-0.45, -0.05, 0.30, 1.00]])
+    gap = float(energy[:, n_occ:].min())
+    carriers = np.zeros((n_k, n_b))
+    if with_kernel:
+        carriers[:, 1] = np.array([-0.4, -0.6])
+        carriers[:, 2] = np.array([0.4, 0.6])
+    else:
+        carriers[:, 1] = np.array([-0.3, -0.2])
+        carriers[:, 2] = np.array([0.5, 0.4])
+
+    prep = object.__new__(Preparation)
+    prep.mesh, prep.n_q, prep.n_mu, prep.n_occ, prep.gap = mesh, n_q, n_mu, n_occ, gap
+    prep.g_s, prep.q_weight, prep.qids = 2.0, np.array([0.4, 0.6]), np.array([0, 1])
+    prep.real = np.array([True, False]) if not whole else np.array([False, False])
+    prep.energy, prep.carriers = energy, carriers * n_k
+    prep.levels = NS(edge_ry=EDGE, n_stored=n_b)
+    prep.config = NS(head_correction="full" if with_cell else "off")
+    prep.receipt, prep.stacks = {"seconds": {}}, set()
+    prep.lap = lambda *_a, **_kw: None
+    prep.roomy = lambda size=0.0: True
+    prep.fields_aside = lambda: nullcontext()
+    prep.blocks = lambda n, rows, held: [np.arange(i, min(i + 2, n)) for i in range(0, n, 2)]
+    prep.meta = NS(mu_basis=None)
+
+    # Populate real frame, closure, and stored moment Stacks with positive definite data.
+    prep.frame = Stack(prep, 1)
+    prep.closure = Stack(prep, 8)
+    prep.stored = Stack(prep, 8)
+    for iq in range(n_q):
+        hq = np.eye(n_mu) + 0.15 * (_random(rng, n_mu, n_mu).real if prep.real[iq] else _random(rng, n_mu, n_mu))
+        prep.frame.put(0, range(iq, iq + 1), _face(hq[None], mesh))
+        for set_i in range(2):
+            low_m, _ = _measure(rng, rng.uniform(0.2, 1.5, 10), n=n_mu)
+            high_m, _ = _measure(rng, TWO, n=n_mu)
+            if prep.real[iq]:
+                low_m = [x.real for x in low_m]
+                high_m = [x.real for x in high_m]
+            for k in range(4):
+                cl = _dagger(hq[None]) @ low_m[k] @ hq[None] + EDGE**k * high_m[k]
+                prep.closure.put(4 * set_i + k, range(iq, iq + 1), _face(cl, mesh))
+                prep.stored.put(4 * set_i + k, range(iq, iq + 1), _face(low_m[k], mesh))
+
+    # Compact, strictly positive-definite synthetic ResponseRule & CarrierRule (with optional near-axis point).
+    nu_arr = np.array([0.4, 1.2, 2.8])
+    wt_arr = np.array([0.25, 0.35, 0.40])
+    tau_arr = np.array([0.5, 1.8])
+    c_rpa = np.array([[0.35, 0.20, 0.0, 0.0, 0.0, 0.0],
+                      [0.20, 0.25, 0.0, 0.0, 0.0, 0.0],
+                      [0.10, 0.12, 0.0, 0.0, 0.0, 0.0]])
+    static_c = np.array([0.40, 0.25, 0.0, 0.0, 0.0, 0.0])
+    rule = quadrature.ResponseRule(nu_arr, wt_arr, tau_arr, c_rpa, static_c, 1e-4, 1e-4)
+
+    z_pt = 0.11 + 0.03j
+    lowest_near = 0.05
+    if deep:
+        near_pts = np.array([z_pt], complex)
+        resp_times = np.array([0.5j, 1.0 + 0.3j], complex)        # 3 channels: 0 (real), 1 (cos), 2 (sin)
+        resp_c = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])     # row 0 -> Re X(z), row 1 -> Im X(z)
+        c_line = np.array([[0.30, -0.15], [0.22, 0.18], [-0.10, 0.25], [0.15, 0.12], [-0.08, 0.14]])
+    else:
+        near_pts = np.zeros(0, complex)
+        resp_times = np.zeros(0, complex)
+        resp_c = np.zeros((0, 0))
+        c_line = np.array([[0.30, -0.15], [0.22, 0.18], [-0.10, 0.25]])
+    car_rule = quadrature.CarrierRule(
+        windows=(quadrature.Window((0.0, np.inf), (0.0, np.inf), np.array([0.6j, 1.5j])),),
+        c=c_line, points=near_pts, response_times=resp_times, response_c=resp_c, error=1e-4, lowest=lowest_near)
+
+    def make_psd_stack(n_chan, seed_tag, near_mode: bool = False):
+        srng = np.random.default_rng(seed_tag)
+        st = Stack(prep, n_chan)
+        x_near = np.concatenate([[lowest_near, 0.109, 0.112], srng.uniform(lowest_near, 2.0, 16)])
+        for iq in range(n_q):
+            if near_mode:
+                _, total = _measure(srng, x_near, n=n_mu)
+                mats = [total(lambda x: 0.05 * (x / (x * x - z_pt * z_pt)).real),
+                        total(lambda x: 0.05 * (x / (x * x - z_pt * z_pt)).imag),
+                        0.01 * _measure(srng, np.ones(4), n=n_mu)[0][0]]
+            else:
+                mats = [0.04 * _measure(srng, np.ones(6), n=n_mu)[0][0] for _ in range(n_chan)]
+            for ch in range(n_chan):
+                mat = mats[ch].real if prep.real[iq] else mats[ch]
+                st.put(ch, range(iq, iq + 1), _face(mat, mesh))
+        return st
+
+    prep.band_sums = lambda terms, n: make_psd_stack(n, 1000 + 37 * n + len(terms), near_mode=(deep and n == 3))
+    chi = Joined(make_psd_stack(len(rule.tau), 555), prep.stored, quadrature.N_POWERS)
+
+    # Synthetic orbitals, StoredBands, MeanField, Closure.
+    q_orb, _ = np.linalg.qr(_random(rng, n_k, n_g, n_b))
+    orb_rows_np = np.swapaxes(q_orb, 1, 2)                           # (n_k, n_b, n_g), orthonormal rows
+    orb_pts_np = _random(rng, n_k, n_b, n_mu)
+    bands_orb = pw.Orbitals(_rows(orb_rows_np, mesh), _face(orb_pts_np, mesh), energy, 0, n_b)
+    occ_pad = np.pad(orb_rows_np[:, :n_occ], ((0, 0), (0, 2), (0, 0)))
+    occ_pts_pad = np.pad(orb_pts_np[:, :n_occ], ((0, 0), (0, 2), (0, 0)))
+    occ_e_pad = np.pad(energy[:, :n_occ], ((0, 0), (0, 2)), mode="edge")
+    occ_orb = pw.Orbitals(_rows(occ_pad, mesh), _face(occ_pts_pad, mesh), occ_e_pad, 0, n_occ)
+    proj_vec = _random(rng, n_k, n_b, n_g)
+
+    class _FakeStored:
+        def __init__(self):
+            self.mesh, self.prep = mesh, prep
+            self.bands, self.occupied = bands_orb, occ_orb
+            self.frame = prep.frame.all_q(0)
+            self.spheres = NS(k_crys=np.zeros((n_k, 3)))
+
+        def load(self, first, stop):
+            count = stop - first
+            size = -(-count // 4) * 4
+            r = np.zeros((n_k, size, n_g), complex)
+            pt = np.zeros((n_k, size, n_mu), complex)
+            r[:, :count] = orb_rows_np[:, first:stop]
+            pt[:, :count] = orb_pts_np[:, first:stop]
+            idx = first + np.minimum(np.arange(size), count - 1)
+            return pw.Orbitals(_rows(r, mesh), _face(pt, mesh), energy[:, idx], first, count)
+
+        def halves(self, term, mats):
+            c_mat = mats.all_q(term.cos)
+            if term.sin is None:
+                return [(c_mat, False, 1.0)]
+            return [(c_mat + 1.0j * mats.all_q(term.sin), False, 1.0)]
+
+        def act(self, halves, outer, f, g, table):
+            # Deterministic linear map from halves -> (inner=(t_bands, t_occ), y) on ROWS.
+            scalars = [float(np.sum(np.asarray(h_m)).real) * 1e-2 for h_m in halves]
+            t_b = [jnp.zeros_like(bands_orb.rows) for _ in g]
+            t_o = [jnp.zeros_like(occ_orb.rows) for _ in g]
+            ys = [jnp.zeros_like(outer.orbitals.rows) for _ in f]
+            for c_i, i_f, j_g, share in table:
+                w = share * scalars[c_i]
+                t_b[j_g] = t_b[j_g] + w * _rows(proj_vec, mesh)
+                t_o[j_g] = t_o[j_g] + w * _rows(np.pad(proj_vec[:, :n_occ], ((0, 0), (0, 2), (0, 0))), mesh)
+                ys[i_f] = ys[i_f] + w * outer.orbitals.rows
+            return list(zip(t_b, t_o)), ys
+
+    h_diag = np.linspace(2.0, 4.0, n_g)
+    v_xc_vec = np.linspace(0.1, 0.6, n_g)
+
+    class _FakeField:
+        def __init__(self):
+            self.short_waves = jnp.asarray(1.0 / h_diag)[None, None, :]
+
+        def rest(self):
+            pass
+
+        def v_xc(self):
+            return v_xc_vec
+
+        def on(self, v, orbitals):
+            return orbitals.rows * jnp.asarray(v)[None, None, :]
+
+        def shifted(self, x, orbitals):
+            shift = jnp.asarray(np.maximum(1.5 - orbitals.energy, 0.5))[..., None]
+            return x * (jnp.asarray(h_diag)[None, None, :] + shift)
+
+        def density(self, orbitals, half):
+            return np.sum((np.asarray(orbitals.rows).conj() * np.asarray(half)).real, axis=(0, 1))
+
+    def fake_closure(pulls, row, orbitals, weight):
+        s_val = sum((k + 1) * float(np.trace(np.asarray(pulls.all_q(row + k)).sum(axis=0)).real) for k in range(4))
+        w_arr = jnp.asarray(weight)[..., None]
+        opened = (1e-3 * s_val) * orbitals.rows * w_arr
+        slope = (2e-3 * s_val) * orbitals.rows * w_arr
+        return opened, slope, np.full((n_g,), 1e-4 * s_val), np.full((2, 3), 5e-4 * s_val)
+
+    # Lightweight fake Cell using real cell_nodes / cell_slope / FACE wings.
+    weight_n, coulomb_n, dyads_n = cell_nodes(np.eye(3) * 1.1, (2, 2, 2), slab=False, volume=100.0)
+    wing_seed = 0.08 * _random(rng, 16, n_mu, 3)
+    direct_seed = 0.04 * _hermitian(rng, 16, 3, 3).real + 2.0 * np.eye(3)
+
+    class _FakeCell:
+        def __init__(self, _work, nu_arr_in, share_arr_in, *, charge=None):
+            self.nu, self.share = np.asarray(nu_arr_in, float), np.asarray(share_arr_in, float)
+            self.row, self.logarithm = 0, charge is None
+            self.weight = weight_n if charge is None else 0.5 * sum(charge) * coulomb_n
+            self.constant = 0.0 if charge is None else charge[1] * float(coulomb_n.sum())
+            self.dyads = dyads_n
+            self.columns = 4
+            self.direct = direct_seed[:len(self.nu)].copy()
+            self.wing = wing_seed[:len(self.nu)].copy()
+            self.phase = 1.0j if prep.real[0] else 1.0
+            self.tensor = np.zeros_like(self.direct)
+            self.slope = np.zeros_like(self.direct)
+            self.potential = {}
+
+        def operands(self, i, rows):
+            from common.collectives import device_put_process_local
+            n_r, at = len(rows), self.row - rows.start
+            wing = np.zeros((n_r, n_mu, self.columns), complex)
+            wing[at, :, :3] = self.wing[i] / self.phase
+            wing = wing.real if prep.real[rows.start:rows.stop].all() else wing
+            direct = np.zeros((n_r, 9))
+            direct[at] = self.direct[i].reshape(-1)
+            w_arr = np.zeros((n_r, len(self.weight)))
+            w_arr[at] = self.weight
+            dy = np.tile(self.dyads.reshape(1, -1), (n_r, 1))
+            return ([device_put_process_local(wing, NamedSharding(mesh, pw.FACE))],
+                    tuple(pw.everywhere(x, mesh) for x in (direct, w_arr, dy)),
+                    dict(share=float(self.share[i]), logarithm=self.logarithm))
+
+        def take(self, i, rows, out):
+            at = self.row - rows.start
+            fold = np.asarray(out["fold"])[at, :3, :3]
+            self.potential[i] = self.phase * np.asarray(out["potential"])[at, :, :3]
+            self.tensor[i] = self.direct[i] - 0.5 * (fold + fold.conj().T).real
+            val, self.slope[i] = cell_slope(self.tensor[i], self.weight, self.dyads, self.logarithm)
+            return float(prep.q_weight[self.row] * (self.share[i] * val + self.constant))
+
+        def follow(self, back, slope):
+            s_tot = float(np.sum(self.slope)) + sum(float(np.abs(v).sum()) for v in self.potential.values())
+            slope.projector = slope.projector + np.full((2, 3), 1e-4 * s_tot)
+            back.open = back.open + (1e-4 * s_tot) * bands_orb.rows
+
+    kernel = None
+    if with_kernel:
+        pair_mat = [0.02 * (_measure(rng, np.ones(6), n=n_mu)[0][0].real if prep.real[iq]
+                            else _measure(rng, np.ones(6), n=n_mu)[0][0]) for iq in range(n_q)]
+        dm = _hermitian(rng, n_k, 2, 2)
+        for ik in range(n_k):
+            dm[ik, 0, 0], dm[ik, 1, 1] = carriers[ik, 1] / n_k, carriers[ik, 2] / n_k
+        opened_k = 0.05 * orb_rows_np[:, 1:3]
+        virial_k = np.sum((orb_rows_np[:, 1:3].conj() * opened_k).real, axis=2)
+
+        class _FakeKernel(Kernel):
+            def line(self, p_obj):
+                st = Stack(p_obj, 1)
+                for iq in range(n_q):
+                    st.put(0, range(iq, iq + 1), _face(pair_mat[iq], mesh))
+                return st
+
+            def opened(self, orbitals, spheres, basis, m_xy):
+                return _rows(self.on_rows(orbitals, opened_k, 1), m_xy)
+
+        kernel = _FakeKernel("fake_eg.h5", 1, omega=0.5, bands=0.4, exchange=0.1, direct=0.0,
+                             kgrid=(2, 1, 1), density_matrix=dm, slope=np.zeros((n_k, 2, n_mu)), virial=virial_k)
+
+    work = energies.Workspace(prep, rule, _FakeStored(), _FakeField(), fake_closure, chi)
+    return work, _FakeCell, kernel, car_rule
+
+
+def _assert_slopes_close(a, b, atol=1e-12):
+    np.testing.assert_allclose(np.asarray(a.rhs), np.asarray(b.rhs), atol=atol)
+    np.testing.assert_allclose(np.asarray(a.local), np.asarray(b.local), atol=atol)
+    np.testing.assert_allclose(np.asarray(a.projector), np.asarray(b.projector), atol=atol)
+    np.testing.assert_allclose(np.asarray(a.core), np.asarray(b.core), atol=atol)
+    np.testing.assert_allclose(np.asarray(a.xc), np.asarray(b.xc), atol=atol)
+    assert len(a.pairs) == len(b.pairs)
+    for (oa, xa), (ob, xb) in zip(a.pairs, b.pairs, strict=True):
+        assert oa.first == ob.first and oa.count == ob.count
+        np.testing.assert_allclose(np.asarray(xa), np.asarray(xb), atol=atol)
+
+
+@pytest.mark.parametrize("with_cell", [False, True])
+@pytest.mark.parametrize("with_kernel", [False, True])
+@pytest.mark.parametrize("whole", [False, True])
+def test_shared_rpa_and_carriers_path_matches_separate(cpu_mesh_2x2, monkeypatch, with_cell, with_kernel, whole):
+    """Speedup #2: unified rpa_and_carrier_energies matches separate rpa_correlation + carrier_energy to < 1e-12."""
+    from dataclasses import replace
+    from gw import band_tail_algebra as algebra
+    from gw.forces import energies
+    mesh = cpu_mesh_2x2
+    work, FakeCell, kernel, car_rule = _make_synthetic_workspace(
+        mesh, with_cell=with_cell, with_kernel=with_kernel, whole=whole, deep=(not with_cell and not with_kernel))
+    monkeypatch.setattr(energies, "Cell", FakeCell)
+    monkeypatch.setattr(energies, "head_wanted", lambda cfg: cfg.head_correction == "full")
+    monkeypatch.setattr(algebra, "group_width", lambda n_q, n, m, *a, **kw: 2 if whole else 1)
+    monkeypatch.setattr(quadrature, "carrier_rule", lambda *_a, **_kw: car_rule)
+
+    if kernel is not None:
+        # Calibrate kernel.direct against a single screening pass so GATE exciton_gradient_screening passes cleanly.
+        monkeypatch.setattr(energies, "_SAME_SCREENING", (1.0e9, 1.0e9))
+        parts_cal, _ = energies.carrier_energy(work, broadening=ETA, kernel=kernel)
+        kernel = replace(kernel, direct=parts_cal["attraction"])
+        monkeypatch.setattr(energies, "_SAME_SCREENING", (0.05, 0.02))
+
+    tail_calls = []
+    orig_run = work.prep.run
+
+    def counting_run(stage, *args, **kwargs):
+        if stage is matrices.tail_stage:
+            tail_calls.append(1)
+        return orig_run(stage, *args, **kwargs)
+
+    work.prep.run = counting_run
+
+    e_c_sep, slope_rpa_sep = energies.rpa_correlation(work)
+    parts_sep, slope_car_sep = energies.carrier_energy(work, broadening=ETA, kernel=kernel)
+    sep_tails = len(tail_calls)
+
+    tail_calls.clear()
+    (e_c_both, slope_rpa_both), (parts_both, slope_car_both) = energies.rpa_and_carrier_energies(
+        work, broadening=ETA, kernel=kernel)
+    both_tails = len(tail_calls)
+
+    # Shared path computes tail_stage ONCE per q-group instead of TWICE.
+    assert both_tails * 2 == sep_tails
+    assert e_c_both == pytest.approx(e_c_sep, abs=1e-12, rel=1e-12)
+    assert set(parts_both) == set(parts_sep)
+    for key in parts_sep:
+        assert parts_both[key] == pytest.approx(parts_sep[key], abs=1e-12, rel=1e-12), key
+    _assert_slopes_close(slope_rpa_both, slope_rpa_sep, atol=1e-12)
+    _assert_slopes_close(slope_car_both, slope_car_sep, atol=1e-12)
+    # Clean up synthetic workspace stacks.
+    for st in (work.prep.frame, work.prep.closure, work.prep.stored, work.chi.parts[0]):
+        st.release()
+
+
 def test_the_average_over_the_cell_around_gamma():
     from gw.forces.head import cell_nodes
     weight, coulomb, dyads = cell_nodes(2.0 * np.eye(3), (2, 2, 2), slab=False, volume=5.0)    # a cube of side 1
