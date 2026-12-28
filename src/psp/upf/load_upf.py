@@ -5,6 +5,7 @@ from pathlib import Path
 from dataclasses import is_dataclass, fields
 from collections.abc import Sequence
 
+from xsdata.formats.dataclass.context import XmlContext
 from xsdata.formats.dataclass.parsers import XmlParser
 from xsdata.formats.dataclass.parsers.config import ParserConfig
 import xml.etree.ElementTree as ET
@@ -15,6 +16,13 @@ log = get_logger(__name__)
 
 # A bare ``&`` that does not start an entity or character reference.
 _BARE_AMP = re.compile(rb'&(?!(?:[A-Za-z_][\w.-]*|#[0-9]+|#x[0-9A-Fa-f]+);)')
+
+# Shared read-only schema reflection context (avoids re-introspecting UPF dataclasses).
+_UPF_XML_CONTEXT = XmlContext()
+_UPF_PARSER_CONFIG = ParserConfig(
+	fail_on_unknown_properties=False,
+	fail_on_unknown_attributes=False,
+)
 
 
 def upf_xml_bytes(upf_path: str | Path) -> bytes:
@@ -31,14 +39,17 @@ def parse_upf_xml(upf_path: str | Path) -> ET.Element:
 	return ET.fromstring(upf_xml_bytes(upf_path))
 
 
-def detect_version(upf_path: str | Path) -> str:
-	# Decide schema by inspecting the root tag
-	root = parse_upf_xml(upf_path)
+def _version_from_root(root: ET.Element) -> str:
 	tag = root.tag
 	local = tag.split('}', 1)[1] if tag.startswith('{') and '}' in tag else tag
 	if local.upper() == 'UPF':
 		return '2.0.1'
 	return '0.99'
+
+
+def detect_version(upf_path: str | Path) -> str:
+	# Decide schema by inspecting the root tag
+	return _version_from_root(parse_upf_xml(upf_path))
 
 
 
@@ -90,77 +101,61 @@ def load_upf_pswfc(upf_path: str | Path) -> dict:
 
 def load_upf(upf_path: str | Path):
 	upf_path = Path(upf_path)
-	version = detect_version(upf_path)
-	parser = XmlParser(config=ParserConfig(
-		fail_on_unknown_properties=False,
-		fail_on_unknown_attributes=False,
-	))
+	raw_bytes = upf_xml_bytes(upf_path)
+	root = ET.fromstring(raw_bytes)
+	version = _version_from_root(root)
+	# Fresh XmlParser per call (clean ns_map) sharing the cached XmlContext.
+	parser = XmlParser(context=_UPF_XML_CONTEXT, config=_UPF_PARSER_CONFIG)
 	if version == '2.0.1':
 		from psp.upf import upf_model_2_0_1 as model
 		root_cls = model.Upf
-		# Preprocess: rename PP_BETA.n -> PP_BETA and inject index=n for compatibility
+		# Preprocess in memory: rename PP_BETA.n -> PP_BETA with index=n, and
+		# collect FR (lll, jjj) from PP_SPIN_ORB/PP_RELBETA.n in one pass.
 		try:
-			root = parse_upf_xml(upf_path)
-			tree = ET.ElementTree(root)
-			def rename_beta(elem: ET.Element):
-				for child in list(elem):
-					tag = child.tag
-					if isinstance(tag, str) and 'PP_BETA.' in tag:
-						try:
-							before, after = tag.rsplit('PP_BETA.', 1)
-							num = int(after)
-							child.tag = before + 'PP_BETA'
-							child.set('index', str(num))
-						except Exception:
-							pass
-					rename_beta(child)
-			rename_beta(root)
-			# Write to temp and parse from there
-			from tempfile import NamedTemporaryFile
-			with NamedTemporaryFile('wb', delete=False, suffix='.upf') as tmp:
-				tree.write(tmp, encoding='utf-8', xml_declaration=True)
-				tmp_path = Path(tmp.name)
-			try:
-				obj = parser.from_path(tmp_path, root_cls)
-				# Annotate PP_BETA entries with FR j and l from PP_SPIN_ORB/PP_RELBETA.n if present
-				try:
-					# Build index->(lll,jjj) mapping from the original tree
-					relmap: dict[int, tuple[int, float]] = {}
-					for spin_orb in root.iter():
-						if isinstance(spin_orb.tag, str) and spin_orb.tag.endswith('PP_SPIN_ORB'):
-							for child in list(spin_orb):
-								tag = child.tag
-								if isinstance(tag, str) and 'PP_RELBETA.' in tag:
-									idx = child.get('index')
-									lll = child.get('lll')
-									jjj = child.get('jjj')
-									if idx is not None and jjj is not None:
-										try:
-											relmap[int(idx)] = (int(lll) if lll is not None else None, float(jjj))
-										except Exception:
-											pass
-					# Attach to dataclass beta entries
-					if hasattr(obj, 'pp_nonlocal') and hasattr(obj.pp_nonlocal, 'pp_beta'):
-						for beta in obj.pp_nonlocal.pp_beta:
-							try:
-								bidx = int(getattr(beta, 'index', 0))
-								if bidx in relmap:
-									rl, rj = relmap[bidx]
-									setattr(beta, 'jjj', rj)
-									setattr(beta, 'lll', rl)
-							except Exception:
-								pass
-				except Exception:
-					pass
-				return obj
-			finally:
-				try:
-					tmp_path.unlink(missing_ok=True)
-				except Exception:
-					pass
+			relmap: dict[int, tuple[int | None, float]] = {}
+			for elem in root.iter():
+				tag = elem.tag
+				if not isinstance(tag, str):
+					continue
+				if 'PP_BETA.' in tag:
+					try:
+						before, after = tag.rsplit('PP_BETA.', 1)
+						num = int(after)
+						elem.tag = before + 'PP_BETA'
+						elem.set('index', str(num))
+					except Exception:
+						pass
+				elif tag.endswith('PP_SPIN_ORB'):
+					for child in elem:
+						ctag = child.tag
+						if isinstance(ctag, str) and 'PP_RELBETA.' in ctag:
+							idx = child.get('index')
+							lll = child.get('lll')
+							jjj = child.get('jjj')
+							if idx is not None and jjj is not None:
+								try:
+									relmap[int(idx)] = (
+										int(lll) if lll is not None else None,
+										float(jjj),
+									)
+								except Exception:
+									pass
+			xml_bytes = ET.tostring(root, encoding='utf-8', xml_declaration=True)
+			obj = parser.from_bytes(xml_bytes, root_cls)
+			if relmap and hasattr(obj, 'pp_nonlocal') and hasattr(obj.pp_nonlocal, 'pp_beta'):
+				for beta in obj.pp_nonlocal.pp_beta:
+					try:
+						bidx = int(getattr(beta, 'index', 0))
+						if bidx in relmap:
+							rl, rj = relmap[bidx]
+							setattr(beta, 'jjj', rj)
+							setattr(beta, 'lll', rl)
+					except Exception:
+						pass
+			return obj
 		except Exception:
-			# Fallback to direct parse if preprocessing fails
-			return parser.from_bytes(upf_xml_bytes(upf_path), root_cls)
+			# Fallback to direct in-memory parse if preprocessing fails
+			return parser.from_bytes(raw_bytes, root_cls)
 	else:
 		raise NotImplementedError(
 			f"Unsupported legacy UPF format (detected version {version!r}) in {upf_path}; "

@@ -19,12 +19,37 @@ Usage
 from __future__ import annotations
 
 from enum import Enum
+import math
 from typing import Callable
 
 import jax
 import jax.numpy as jnp
 
 from common.fft_helpers import SphereBoxPlan
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Exact LibXC / PBE96 unpolarized constants (Hartree internal; ×2 → Ry)
+# ═══════════════════════════════════════════════════════════════════════
+
+_PBE_KAPPA = 0.804
+_PBE_MU = 0.2195149727645171
+_PBE_CX = -0.75 * (3.0 / math.pi) ** (1.0 / 3.0)
+_PBE_CS = 4.0 * (3.0 * math.pi ** 2) ** (2.0 / 3.0)
+
+_PW92_A = 0.0310907
+_PW92_ALPHA1 = 0.21370
+_PW92_B1 = 7.5957
+_PW92_B2 = 3.5876
+_PW92_B3 = 1.6382
+_PW92_B4 = 0.49294
+
+_PBE_GAMMA = (1.0 - math.log(2.0)) / (math.pi ** 2)
+_PBE_BETA = 0.06672455060314922
+_PBE_BETA_OVER_GAMMA = _PBE_BETA / _PBE_GAMMA
+_PBE_CT = (16.0 / math.pi) * (3.0 * math.pi ** 2) ** (1.0 / 3.0)
+_PBE_RS_PREF = (3.0 / (4.0 * math.pi)) ** (1.0 / 3.0)
+_PBE_DENS_THRESH = 2.0e-15
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -38,29 +63,153 @@ class XCLevel(Enum):
     MGGA = "mgga"         # ε(ρ, σ, τ)      τ = ½Σ|∇ψ_i|²
 
 
-def pbe_functional():
-    """PBE GGA functional.  Returns (eps_xc_fn, XCLevel.GGA).
+def _pbe_unpol_eps_and_derivs(
+    rho: jax.Array,
+    sigma: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Vectorized pure-JAX unpolarized PBE96 energy & analytic derivatives (Ry).
 
-    eps_xc_fn(rho, sigma) → energy per electron in Ry.
+    Matches LibXC / ``jax_xc`` ``gga_x_pbe`` + ``gga_c_pbe`` (PW92 LDA core +
+    PBE96 gradient enhancement) with zero ``jax_xc`` import, zero ``jax.vmap``,
+    zero ``jax.grad``, and zero ``lax.cond``.  Overflow-free for all
+    ``rho > 0`` and ``sigma >= 0``.
+
+    Returns
+    -------
+    (eps_xc_ry, df_drho_lda_ry, df_drho_ry, df_dsigma_ry)
+        Energy per electron ``ε_xc`` and partial derivatives of
+        ``f(ρ, σ) = ρ · ε_xc(ρ, σ)`` in Ry.
     """
-    # The upstream public factories take a callable spatial density.  We
-    # already have rho and sigma from the periodic FFT grid, so use its
-    # generated scalar kernels and vectorize over grid points here.
-    from jax_xc.impl import gga_x_pbe, gga_c_pbe
-    from jax_xc.utils import get_p
+    rho, sigma = jnp.broadcast_arrays(
+        jnp.asarray(rho, dtype=jnp.float64),
+        jnp.asarray(sigma, dtype=jnp.float64),
+    )
+    active = rho > _PBE_DENS_THRESH
+    r = jnp.where(active, rho, 1.0)
+    sig = jnp.where(sigma >= 0.0, sigma, 0.0)
 
-    exchange = get_p("gga_x_pbe", False)
-    correlation = get_p("gga_c_pbe", False)
+    r13 = jnp.cbrt(r)
+    r43 = r * r13
+    inv_r43 = 1.0 / r43
+    r73 = r * r43
+    r83 = r43 * r43
 
-    def scalar_eps(rho, sigma):
-        return 2.0 * (gga_x_pbe.unpol(exchange, rho, sigma)
-                      + gga_c_pbe.unpol(correlation, rho, sigma))
+    # ── PBE96 exchange (Hartree) ──
+    ex_lda = _PBE_CX * r13
+    dfx_lda = (4.0 / 3.0) * ex_lda
+    s2 = sig / (_PBE_CS * r83)
+    mu_s2 = _PBE_MU * s2
+    dx = _PBE_KAPPA + mu_s2
+    fx = 1.0 + (_PBE_KAPPA * mu_s2) / dx
+    ex = ex_lda * fx
+    k_over_dx = _PBE_KAPPA / dx
+    fx_p = _PBE_MU * (k_over_dx * k_over_dx)
+    dfx_drho = dfx_lda * (fx - 2.0 * s2 * fx_p)
+    dfx_dsigma = (_PBE_CX / _PBE_CS) * inv_r43 * fx_p
 
-    def eps_xc(rho, sigma):
-        rho, sigma = jnp.broadcast_arrays(rho, sigma)
-        return jax.vmap(scalar_eps)(rho.reshape(-1), sigma.reshape(-1)).reshape(rho.shape)
+    # ── PW92 unpolarized LDA correlation (Hartree) ──
+    rs = _PBE_RS_PREF / r13
+    x = jnp.sqrt(rs)
+    q0 = -2.0 * _PW92_A * (1.0 + _PW92_ALPHA1 * rs)
+    q1 = 2.0 * _PW92_A * (
+        x * (_PW92_B1 + x * (_PW92_B2 + x * (_PW92_B3 + x * _PW92_B4)))
+    )
+    log_term = jnp.log1p(1.0 / q1)
+    ec_lda = q0 * log_term
+    q1_p = _PW92_A * (
+        _PW92_B1 / x + 2.0 * _PW92_B2 + x * (3.0 * _PW92_B3 + 4.0 * _PW92_B4 * x)
+    )
+    dec_drs = -2.0 * _PW92_A * _PW92_ALPHA1 * log_term - q0 * q1_p / (q1 * (q1 + 1.0))
+    dfc_lda = ec_lda - (rs / 3.0) * dec_drs
 
-    return eps_xc, XCLevel.GGA
+    # ── PBE96 gradient correlation H (Hartree, overflow-free in y = A·t²) ──
+    t2 = sig / (_PBE_CT * r73)
+    w = jnp.expm1(-ec_lda / _PBE_GAMMA)
+    A = _PBE_BETA_OVER_GAMMA / w
+    y = A * t2
+    q = y / (1.0 + y)
+    denom_g = 1.0 + y * q
+    g = t2 / denom_g
+    bg = _PBE_BETA_OVER_GAMMA * g
+    H = _PBE_GAMMA * jnp.log1p(bg)
+    ec = ec_lda + H
+
+    B_denom = 1.0 + bg
+    dg_dt2 = ((1.0 + q) / (1.0 + y)) / denom_g / denom_g
+    dH_dt2 = (_PBE_BETA / B_denom) * dg_dt2
+    t2_dH_dt2 = (_PBE_BETA / B_denom) * (g / (1.0 + y)) * ((1.0 + q) / denom_g)
+    Ag = y / denom_g
+    dH_dec = -(q * (2.0 - q) * (Ag * Ag) * (1.0 + w)) / B_denom
+
+    dfc_drho = ec - (rs / 3.0) * dec_drs * (1.0 + dH_dec) - (7.0 / 3.0) * t2_dH_dt2
+    dfc_dsigma = (inv_r43 / _PBE_CT) * dH_dt2
+
+    zero = jnp.zeros_like(r)
+    return (
+        jnp.where(active, 2.0 * (ex + ec), zero),
+        jnp.where(active, 2.0 * (dfx_lda + dfc_lda), zero),
+        jnp.where(active, 2.0 * (dfx_drho + dfc_drho), zero),
+        jnp.where(active, 2.0 * (dfx_dsigma + dfc_dsigma), zero),
+    )
+
+
+def _pbe_unpol_derivs(
+    rho: jax.Array,
+    sigma: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Analytic ``(df_drho_lda, df_drho, df_dsigma)`` in Ry for unpolarized PBE96."""
+    _, df_drho_lda, df_drho, df_dsigma = _pbe_unpol_eps_and_derivs(rho, sigma)
+    return df_drho_lda, df_drho, df_dsigma
+
+
+def _pbe_unpol_eps(rho: jax.Array, sigma: jax.Array) -> jax.Array:
+    """Vectorized pure-JAX unpolarized PBE96 ``ε_xc(ρ, σ)`` in Ry per electron."""
+    rho, sigma = jnp.broadcast_arrays(
+        jnp.asarray(rho, dtype=jnp.float64),
+        jnp.asarray(sigma, dtype=jnp.float64),
+    )
+    active = rho > _PBE_DENS_THRESH
+    r = jnp.where(active, rho, 1.0)
+    sig = jnp.where(sigma >= 0.0, sigma, 0.0)
+
+    r13 = jnp.cbrt(r)
+    r43 = r * r13
+    r73 = r * r43
+    r83 = r43 * r43
+
+    ex_lda = _PBE_CX * r13
+    mu_s2 = _PBE_MU * (sig / (_PBE_CS * r83))
+    fx = 1.0 + (_PBE_KAPPA * mu_s2) / (_PBE_KAPPA + mu_s2)
+    ex = ex_lda * fx
+
+    rs = _PBE_RS_PREF / r13
+    x = jnp.sqrt(rs)
+    q0 = -2.0 * _PW92_A * (1.0 + _PW92_ALPHA1 * rs)
+    q1 = 2.0 * _PW92_A * (
+        x * (_PW92_B1 + x * (_PW92_B2 + x * (_PW92_B3 + x * _PW92_B4)))
+    )
+    ec_lda = q0 * jnp.log1p(1.0 / q1)
+
+    t2 = sig / (_PBE_CT * r73)
+    A = _PBE_BETA_OVER_GAMMA / jnp.expm1(-ec_lda / _PBE_GAMMA)
+    y = A * t2
+    g = t2 / (1.0 + y * (y / (1.0 + y)))
+    H = _PBE_GAMMA * jnp.log1p(_PBE_BETA_OVER_GAMMA * g)
+    return jnp.where(active, 2.0 * (ex + ec_lda + H), 0.0)
+
+
+_pbe_unpol_eps._analytic_gga_derivs = _pbe_unpol_derivs
+
+
+def pbe_functional():
+    """Native pure-JAX unpolarized PBE96 GGA functional.
+
+    Returns ``(eps_xc_fn, XCLevel.GGA)`` where ``eps_xc_fn(rho, sigma)`` gives
+    energy per electron in Ry and carries ``_analytic_gga_derivs`` so
+    :func:`_vxc_gga` computes analytic derivatives directly without tracing
+    ``jax.grad`` or importing ``jax_xc``.
+    """
+    return _pbe_unpol_eps, XCLevel.GGA
 
 
 def pbe_functional_polarized():
@@ -176,15 +325,19 @@ def _gga_divergence(df_dsigma, grad_rho, G_cart):
 
 def _vxc_gga(rho, rho_raw, sigma, grad_rho, G_cart, xc_fn):
     """V_xc = d(ρ·ε)/dρ − 2∇·(d(ρ·ε)/dσ · ∇ρ) for GGA."""
-    def E_xc(r, s):
-        return jnp.sum(r * xc_fn(r, s))
+    analytic_derivs = getattr(xc_fn, "_analytic_gga_derivs", None)
+    if analytic_derivs is not None:
+        df_drho_lda, df_drho_full, df_dsigma = analytic_derivs(rho, sigma)
+    else:
+        def E_xc(r, s):
+            return jnp.sum(r * xc_fn(r, s))
 
-    # LDA part (σ=0 baseline for masking)
-    def E_lda(r):
-        return jnp.sum(r * xc_fn(r, jnp.zeros_like(r)))
+        # LDA part (σ=0 baseline for masking)
+        def E_lda(r):
+            return jnp.sum(r * xc_fn(r, jnp.zeros_like(r)))
 
-    df_drho_lda = jax.grad(E_lda)(rho)
-    df_drho_full, df_dsigma = jax.grad(E_xc, argnums=(0, 1))(rho, sigma)
+        df_drho_lda = jax.grad(E_lda)(rho)
+        df_drho_full, df_dsigma = jax.grad(E_xc, argnums=(0, 1))(rho, sigma)
 
     # Mask: fall back to LDA where density/gradient is negligible
     mask = (rho_raw > 1e-6) & (sigma > 1e-10)

@@ -983,3 +983,212 @@ def test_vcoul_fft_box_slab2d_and_psp_consolidation():
             rtol=1e-14,
             atol=1e-14,
         )
+
+
+def test_native_analytic_pbe_and_psp_round2_optimizations(tmp_path, monkeypatch):
+    """Verify native analytic PBE96 (zero jax_xc, <1e-13 vs jax.grad & reference points),
+    device-resident radial/ionic/V_scf builds, in-memory UPF parse + cache, and fast VNL."""
+    import importlib
+    import math
+    import shutil
+    import sys
+    import tempfile
+    from types import SimpleNamespace
+    import psp.dft_operators as dft_ops
+    import psp.ionic_gspace as ig
+    import psp.pseudos as psp_pseudos
+    import psp.radial_tables as rtab
+    import psp.scf_potential as scf_pot
+    import psp.species as psp_species
+    upf_loader = importlib.import_module("psp.upf.load_upf")
+    import psp.vnl_ops as vnl_ops
+    import psp.xc as psp_xc
+
+    # ── 1. Native PBE96: zero jax_xc import, exact analytic derivatives & references ──
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "jax_xc", None)
+        eps_fn, level = psp_xc.pbe_functional()
+    assert level == psp_xc.XCLevel.GGA
+    assert getattr(eps_fn, "_analytic_gga_derivs", None) is psp_xc._pbe_unpol_derivs
+
+    # Exact known PBE96 reference points (Hartree = Ry / 2, verified to 60 digits):
+    #   - UEG r_s = 1 (Slater + PW92): eps_Ha = -0.517938979090
+    #   - UEG r_s = 2 (Slater + PW92): eps_Ha = -0.273842143986
+    #   - (rho=0.1, sigma=0.01):       eps_Ha = -0.396918281638, df_dr_Ha = -0.514908531647, df_ds_Ha = -0.015691775511
+    #   - (rho=1.0, sigma=2.5):        eps_Ha = -0.811060242239, df_dr_Ha = -1.060069575412, df_ds_Ha = -0.000940805079
+    ref_points = [
+        (3.0 / (4.0 * math.pi), 0.0, -0.517938979090, -0.678345556836, 0.0),
+        (3.0 / (4.0 * math.pi * 8.0), 0.0, -0.273842143986, -0.356936343928, 0.0),
+        (0.1, 0.01, -0.396918281638, -0.514908531647, -0.015691775511),
+        (1.0, 2.5, -0.811060242239, -1.060069575412, -0.000940805079),
+    ]
+    for r_val, s_val, e_ha, dr_ha, ds_ha in ref_points:
+        e_ry, lda_ry, dr_ry, ds_ry = psp_xc._pbe_unpol_eps_and_derivs(r_val, s_val)
+        np.testing.assert_allclose(float(e_ry) / 2.0, e_ha, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(float(eps_fn(r_val, s_val)) / 2.0, e_ha, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(float(dr_ry) / 2.0, dr_ha, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(float(ds_ry) / 2.0, ds_ha, rtol=1e-10, atol=1e-12)
+        if s_val == 0.0:
+            np.testing.assert_allclose(float(lda_ry), float(dr_ry), rtol=1e-15, atol=1e-15)
+
+    # Analytic derivatives vs jax.grad across 7+ orders of magnitude of rho and 20+ of sigma.
+    rhos = np.geomspace(1e-4, 1e3, 29)
+    s_red = np.geomspace(0.15, 10.0, 17)
+    R, S_red = np.meshgrid(rhos, s_red, indexing="ij")
+    Sig = (S_red ** 2) * psp_xc._PBE_CS * (R ** (8.0 / 3.0))
+    Rj, Sj = jnp.asarray(R), jnp.asarray(Sig)
+    eps_a, lda_a, dr_a, ds_a = psp_xc._pbe_unpol_eps_and_derivs(Rj, Sj)
+    lda_ad = jax.grad(lambda r: jnp.sum(r * eps_fn(r, jnp.zeros_like(r))))(Rj)
+    dr_ad, ds_ad = jax.grad(lambda r, s: jnp.sum(r * eps_fn(r, s)), argnums=(0, 1))(Rj, Sj)
+    np.testing.assert_allclose(np.asarray(eps_a), np.asarray(eps_fn(Rj, Sj)), rtol=1e-15, atol=1e-15)
+    np.testing.assert_allclose(np.asarray(lda_a), np.asarray(lda_ad), rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(dr_a), np.asarray(dr_ad), rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(ds_a), np.asarray(ds_ad), rtol=1e-13, atol=1e-13)
+
+    # Small-s cancellation regime (s in [0, 0.1]): verify ULP-level agreement relative to
+    # exchange/correlation linear-gradient scale and < 1e-15 error in flux df/dsigma * |grad rho|.
+    s_small = np.array([0.0, 1e-3, 0.01, 0.05, 0.1])
+    R_sm, S_sm = np.meshgrid(rhos, s_small, indexing="ij")
+    Sig_sm = (S_sm ** 2) * psp_xc._PBE_CS * (R_sm ** (8.0 / 3.0))
+    _, _, dr_sm_a, ds_sm_a = psp_xc._pbe_unpol_eps_and_derivs(jnp.asarray(R_sm), jnp.asarray(Sig_sm))
+    dr_sm_ad, ds_sm_ad = jax.grad(
+        lambda r, s: jnp.sum(r * eps_fn(r, s)), argnums=(0, 1))(jnp.asarray(R_sm), jnp.asarray(Sig_sm))
+    np.testing.assert_allclose(np.asarray(dr_sm_a), np.asarray(dr_sm_ad), rtol=1e-14, atol=1e-14)
+    lin_scale = 2.0 * (psp_xc._PBE_BETA / psp_xc._PBE_CT) * (R_sm ** (-4.0 / 3.0)) + 1.0
+    assert float(np.max(np.abs(np.asarray(ds_sm_a) - np.asarray(ds_sm_ad)) / lin_scale)) < 1e-14
+    assert float(np.max(np.abs(np.asarray(ds_sm_a) - np.asarray(ds_sm_ad)) * np.sqrt(Sig_sm))) < 1e-15
+
+    # Extreme regime finiteness & zero-density mask (rho in [0, 1e3], sigma in [0, 1e6]).
+    r_ext = jnp.asarray([0.0, 1e-16, 1e-10, 1e-10, 1e3, 1e3], dtype=jnp.float64)
+    s_ext = jnp.asarray([0.0, 1.0, 0.0, 1e6, 0.0, 1e6], dtype=jnp.float64)
+    out_ext = psp_xc._pbe_unpol_eps_and_derivs(r_ext, s_ext)
+    for arr in out_ext:
+        arr_np = np.asarray(arr)
+        assert np.isfinite(arr_np).all()
+        assert arr_np[0] == 0.0 and arr_np[1] == 0.0
+
+    # End-to-end compute_V_xc: analytic fast path vs jax.grad fallback on a 3D grid.
+    grid = (8, 8, 8)
+    bvec = np.eye(3, dtype=np.float64)
+    blat = 0.65
+    B = blat * bvec
+    bdot = B @ B.T
+    G_cart = dft_ops.build_G_cart(*grid, B)
+    ax = np.linspace(0.0, 2.0 * np.pi, grid[0], endpoint=False)
+    X, Y, Z = np.meshgrid(ax, ax, ax, indexing="ij")
+    rho_j = jnp.asarray(0.4 + 0.12 * np.cos(X) + 0.08 * np.sin(Y + Z) + 0.04 * np.cos(2 * Z))
+    rho_G = jnp.fft.fftn(rho_j)
+    vxc_analytic = psp_xc.compute_V_xc(rho_j, rho_G, G_cart, eps_fn, psp_xc.XCLevel.GGA)
+    vxc_autodiff = psp_xc.compute_V_xc(
+        rho_j, rho_G, G_cart, lambda r, s: eps_fn(r, s), psp_xc.XCLevel.GGA)
+    np.testing.assert_allclose(
+        np.asarray(vxc_analytic), np.asarray(vxc_autodiff), rtol=1e-14, atol=1e-14)
+
+    # ── 2. In-memory UPF load (zero NamedTemporaryFile) + process-local cache ──
+    upf_dir = tmp_path / "upf_cache_test"
+    upf_dir.mkdir()
+    upf_copy = upf_dir / "H.upf"
+    shutil.copy(FIXTURE, upf_copy)
+    psp_pseudos.clear_upf_cache()
+
+    def _forbid_tmp(*_a, **_kw):
+        raise AssertionError("load_upf must parse in memory without NamedTemporaryFile")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tempfile, "NamedTemporaryFile", _forbid_tmp)
+        p1 = psp_pseudos.load_pseudopotentials(str(upf_dir))
+    assert "H" in p1
+
+    # Second call hits process-local cache (load_upf is not invoked).
+    with monkeypatch.context() as mp:
+        mp.setattr(upf_loader, "load_upf", lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("expected UPF cache hit")))
+        p2 = psp_pseudos.load_pseudopotentials(str(upf_dir))
+    assert p2["H"] is p1["H"]
+
+    # Modifying the file invalidates cache entry cleanly.
+    txt = upf_copy.read_text()
+    upf_copy.write_text(txt + "\n")
+    p3 = psp_pseudos.load_pseudopotentials(str(upf_dir))
+    assert p3["H"] is not p1["H"]
+
+    # ── 3. Device-resident radial tables, ionic_gspace, build_V_scf & build_dft_potentials ──
+    sp_list = psp_species.extract_species(p3)
+    x_erf = np.array([0.0, 1e-6, 0.5, 2.0, 10.0], dtype=np.float64)
+    np.testing.assert_allclose(rtab.erf_np(x_erf), np.asarray(jax.lax.erf(jnp.asarray(x_erf))), rtol=1e-15, atol=1e-15)
+
+    t_host = rtab.build_all_tables(sp_list, q_max=6.0, n_q=201, projectors=True, include_vloc=True, return_device=False)
+    t_dev = rtab.build_all_tables(sp_list, q_max=6.0, n_q=201, projectors=True, include_vloc=True, return_device=True)
+    assert isinstance(t_dev["vloc"], jax.Array) and isinstance(t_dev["nlcc"], jax.Array)
+    np.testing.assert_allclose(np.asarray(t_dev["vloc"]), t_host["vloc"], rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(t_dev["nlcc"]), t_host["nlcc"], rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(t_dev["proj_tables"][0]), t_host["proj_tables"][0], rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(t_dev["deriv_tables"][0]), t_host["deriv_tables"][0], rtol=1e-14, atol=1e-14)
+
+    a_cell = 2.0 * np.pi / blat
+    mf = SimpleNamespace(
+        fft_grid=grid, nspinor=1, spinorbit=False, bvec=bvec, bdot=bdot, blat=blat,
+        ecutwfc=4.0, ecutrho=16.0, cell_volume=a_cell ** 3,
+        atom_types=np.array([1]), atom_crys=np.array([[0.1, 0.2, 0.3]]),
+    )
+    for trunc in (False, True):
+        v_loc, rc, rcg = ig.build_ionic_and_core(mf, p3, grid, truncation_2d=trunc, need_core=False, species_list=sp_list)
+        v_h, v_xc = dft_ops.compute_V_H_and_V_xc(
+            rho_j, rc, rcg, G_cart, jnp.asarray(bdot), jnp.asarray(bvec), jnp.asarray(blat), truncation_2d=trunc)
+        v_scf_ref = dft_ops.build_V_scf(v_loc, v_h, v_xc)
+        v_scf_auto, v_loc2, setup_none = scf_pot.build_dft_potentials(
+            mf, p3, rho_j, truncation_2d=trunc, build_vnl=False, verbose=False)
+        v_scf_hint, _, _ = scf_pot.build_dft_potentials(
+            mf, p3, rho_j, truncation_2d=trunc, build_vnl=False, verbose=False,
+            species_list=sp_list, G_cart=G_cart)
+        assert setup_none is None
+        np.testing.assert_allclose(np.asarray(v_loc2), np.asarray(v_loc), rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(np.asarray(v_scf_auto), np.asarray(v_scf_ref), rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(np.asarray(v_scf_hint), np.asarray(v_scf_ref), rtol=1e-14, atol=1e-14)
+
+    # ── 4. build_vnl_setup(build_compact=False, species_list=...) & pure-NumPy compact_vnl_coupling ──
+    s_full = vnl_ops.build_vnl_setup(mf, pseudos=p3, nspinor=1, q_max=3.0, build_compact=True, species_list=sp_list)
+    s_nocomp = vnl_ops.build_vnl_setup(mf, pseudos=p3, nspinor=1, q_max=3.0, build_compact=False, species_list=sp_list)
+    assert s_full.E_compact is not None
+    assert s_nocomp.E_compact is None
+    np.testing.assert_allclose(np.asarray(s_nocomp.G_table), np.asarray(s_full.G_table), rtol=1e-15, atol=1e-15)
+    np.testing.assert_allclose(np.asarray(s_nocomp.Gp_table), np.asarray(s_full.Gp_table), rtol=1e-15, atol=1e-15)
+    lazy_compact = vnl_ops.preferred_coupling(s_nocomp)
+    assert isinstance(lazy_compact, vnl_ops.CompactVNLCoupling)
+    assert lazy_compact.kinds == s_full.E_compact.kinds
+    for g1, g2 in zip(lazy_compact.groups, s_full.E_compact.groups):
+        np.testing.assert_allclose(np.asarray(g1), np.asarray(g2), rtol=1e-15, atol=1e-15)
+    if s_full.E_compact.diag_real_all is not None:
+        np.testing.assert_allclose(
+            np.asarray(lazy_compact.diag_real_all),
+            np.asarray(s_full.E_compact.diag_real_all),
+            rtol=1e-15, atol=1e-15,
+        )
+
+    # Verify _classify_channel_coupling pure-NumPy outputs for all 4 coupling kinds.
+    e_diag = np.zeros((2, 2, 3, 3), dtype=np.complex128)
+    e_diag[0, 0] = np.diag([1.0, 2.0, 3.0])
+    e_diag[1, 1] = np.diag([1.0, 2.0, 3.0])
+    k_d, m_d = vnl_ops._classify_channel_coupling(e_diag, 1, 3)
+    assert k_d == "diag_real" and isinstance(m_d, np.ndarray) and m_d.shape == (3, 2)
+
+    d_beta = np.array([[1.0, 0.2], [0.2, 3.0]], dtype=np.float64)
+    e_md = np.zeros((2, 2, 6, 6), dtype=np.complex128)
+    e_md[0, 0] = np.kron(d_beta, np.eye(3))
+    e_md[1, 1] = e_md[0, 0]
+    k_md, m_md = vnl_ops._classify_channel_coupling(e_md, 2, 3)
+    assert k_md == "real_spin_diag_m_diag" and isinstance(m_md, np.ndarray)
+    np.testing.assert_allclose(m_md, d_beta, rtol=1e-15, atol=1e-15)
+
+    e_soc = np.zeros((2, 2, 6, 6), dtype=np.complex128)
+    e_soc[0, 1, :3, :3] = 0.1j * np.eye(3)
+    e_soc[1, 0, :3, :3] = -0.1j * np.eye(3)
+    e_soc[0, 0, 3:, 3:] = 2.0 * np.eye(3)
+    k_soc, m_soc = vnl_ops._classify_channel_coupling(e_soc, 2, 3)
+    assert k_soc == "beta_diag_soc" and isinstance(m_soc, np.ndarray) and m_soc.shape == (2, 6, 6)
+
+    e_full = e_soc.copy()
+    e_full[0, 1, 0, 3] = 0.05 + 0.02j
+    e_full[1, 0, 3, 0] = 0.05 - 0.02j
+    k_f, m_f = vnl_ops._classify_channel_coupling(e_full, 2, 3)
+    assert k_f == "full" and isinstance(m_f, np.ndarray) and m_f.shape == (12, 12)

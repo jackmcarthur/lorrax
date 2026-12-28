@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache
-from importlib.util import find_spec
 import time
 
 import jax
@@ -17,11 +16,12 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from common import timing
 from common.log import get_logger, message
 from common.units import RYD_TO_EV
 
 from . import band_tail_moments as btm
-from .band_tail_fields import Atoms, OrbitalSet, constant_field_rows
+from .band_tail_fields import Atoms, OrbitalSet, constant_field_rows_batch
 from .band_tail_orbitals import OrbitalBlocks, load_orbital_blocks, process_world
 
 log = get_logger(__name__)
@@ -195,9 +195,19 @@ def read_levels(wfns, wfn, meta, *, n_external: int) -> Levels:
 def _atom_states_nbytes(atom_states: btm.AtomStates | None) -> int:
     if atom_states is None:
         return 0
+    from common.collectives import is_host_spill
     total = int(np.asarray(atom_states.shift).nbytes)
-    for seq in (atom_states.g, atom_states.fold, atom_states.c):
-        total += sum(int(np.asarray(arr).nbytes) for arr in seq)
+    seen: set[int] = set()
+    for leaf in jax.tree.leaves(
+        (atom_states.g, atom_states.fold, atom_states.c), is_leaf=is_host_spill
+    ):
+        if id(leaf) in seen:
+            continue
+        seen.add(id(leaf))
+        if is_host_spill(leaf):
+            total += sum(int(buf.nbytes) for _, buf in leaf.shards if buf is not None)
+        elif hasattr(leaf, "nbytes"):
+            total += int(leaf.nbytes)
     return total
 
 
@@ -236,12 +246,19 @@ class Crystal:
                 safe_delete(leaf)
 
         jax.tree.map(_free, (self.sets, self.hamiltonian, self.atoms), is_leaf=is_host_spill)
+        if self.atom_states is not None:
+            jax.tree.map(
+                _free, (self.atom_states.g, self.atom_states.fold, self.atom_states.c),
+                is_leaf=is_host_spill,
+            )
         self.sets = []
         self.hamiltonian = None
         self.atoms = None
         self.atom_states = None
         self._host_cache.clear()
         if self.blocks is not None:
+            if hasattr(self.blocks, "release_device_cache"):
+                self.blocks.release_device_cache()
             self.blocks.own = []
 
     def to_host(self) -> int:
@@ -251,6 +268,8 @@ class Crystal:
 
         safe_delete(*jax.tree.leaves(self.sets))
         self.sets = []
+        if self.blocks is not None and hasattr(self.blocks, "release_device_cache"):
+            self.blocks.release_device_cache()
 
         # Substitute read-only host-cached leaves BEFORE two-phase spill_tree_to_host so they
         # skip D2H while deferring deletion until all uncached (possibly aliased) leaves spill.
@@ -268,6 +287,15 @@ class Crystal:
         tree_sub = (jax.tree.map(_sub_cached, (self.hamiltonian, self.atoms), is_leaf=is_host_spill)
                     if host_cache else (self.hamiltonian, self.atoms))
         self.hamiltonian, self.atoms = spill_tree_to_host(tree_sub, is_leaf=is_host_spill)
+        if self.atom_states is not None:
+            g_sp, fold_sp, c_sp = spill_tree_to_host(
+                (self.atom_states.g, self.atom_states.fold, self.atom_states.c),
+                is_leaf=is_host_spill,
+            )
+            self.atom_states = btm.AtomStates(
+                self.atom_states.own, g_sp, fold_sp, c_sp,
+                self.atom_states.shift, self.atom_states.n_r,
+            )
         self._host_cache.clear()
         safe_delete(*cached_devs)
 
@@ -286,7 +314,7 @@ class Crystal:
         return parked + _atom_states_nbytes(self.atom_states)
 
     def to_device(self, mesh) -> None:
-        """Restore ``hamiltonian`` and ``atoms`` to device via strip-chunked H2D."""
+        """Restore ``hamiltonian``, ``atoms``, and ``atom_states`` to device via strip-chunked H2D."""
         from common.collectives import is_host_spill
         from common.host_spill import restore_tree_from_host
 
@@ -311,6 +339,15 @@ class Crystal:
 
         self.hamiltonian = _place(ham, jnp.asarray)
         self.atoms = _place(atoms, lambda x: everywhere(x, mesh))
+        if self.atom_states is not None:
+            g_d, fold_d, c_d = restore_tree_from_host(
+                (self.atom_states.g, self.atom_states.fold, self.atom_states.c),
+                consume=True, is_leaf=is_host_spill,
+            )
+            self.atom_states = btm.AtomStates(
+                self.atom_states.own, g_d, fold_d, c_d,
+                self.atom_states.shift, self.atom_states.n_r,
+            )
         self._host_cache = new_cache
 
 
@@ -372,15 +409,17 @@ def _species_reach(sp) -> float:
     return float(sp.r[int(nz[-1])]) if nz.size > 0 else 0.0
 
 
-def _sphere_radii(wfn, pseudos, tau, avec, *, warn: bool = True) -> np.ndarray:
+def _sphere_radii(wfn, pseudos, tau, avec, *, warn: bool = True, species_list=None) -> np.ndarray:
     """Radius (bohr) of each atom's projector sphere.
 
     The projectors end at the cutoff radius of the pseudopotential.  On the FFT grid
     they are band limited at the density cutoff ``2 sqrt(E_cut)``, which adds a few
     wavelengths of that cutoff.
     """
-    from psp.species import extract_species
-    reach_by_z = {int(sp.z_atomic): _species_reach(sp) for sp in extract_species(pseudos)}
+    if species_list is None:
+        from psp.species import extract_species
+        species_list = extract_species(pseudos)
+    reach_by_z = {int(sp.z_atomic): _species_reach(sp) for sp in species_list}
     d = np.asarray(tau)[:, None] - np.asarray(wfn.atom_crys, float)[None]
     d -= np.rint(d)
     kind = np.asarray(wfn.atom_types, int)[np.argmin((d**2).sum(-1), axis=1)]
@@ -412,15 +451,21 @@ def _sphere_radii(wfn, pseudos, tau, avec, *, warn: bool = True) -> np.ndarray:
     return radii
 
 
-@lru_cache(maxsize=8)
-def _build_atoms_z_batch_program(l_max: int, eigts_half: tuple[int, int, int]):
-    """Fused GPU assembly of tapered ``Z (n_own, n_beta, n_G)`` hoisting ``G_all`` & ``S_all`` once."""
+@lru_cache(maxsize=16)
+def _build_atoms_z_batch_program(l_max: int, eigts_half: tuple[int, int, int],
+                                 with_inv_err: bool = False):
+    """Fused GPU assembly of tapered ``Z (n_own, n_beta, n_G)`` hoisting ``G_all`` & ``S_all`` once.
+
+    Indexes ``atom_tau`` / ``eigts_*`` inside the JIT (zero eager slice dispatches) and, when
+    ``with_inv_err=True``, evaluates the scalar inversion-symmetry error on device in the same
+    JIT (zero full ``z_batch`` D2H copy).
+    """
     from psp.vnl_ops import (
         _all_solid_harmonics, _atom_phase_factors, _reduced_radial_values_on_cart,
     )
 
-    def _run(g_int, b_dev, dq_dev, g_table, gp_table, ramp,
-             beta_idx, l_idx, m_idx, cil, atom_tau, eigts_x, eigts_y, eigts_z):
+    def _assemble(g_int, b_dev, dq_dev, g_table, gp_table, ramp,
+                  beta_idx, l_idx, m_idx, cil, firsts, atom_tau, eigts_x, eigts_y, eigts_z):
         k_crys = g_int.astype(jnp.float64)
         k_cart = k_crys @ b_dev
         g_tapered = _reduced_radial_values_on_cart(
@@ -428,11 +473,23 @@ def _build_atoms_z_batch_program(l_max: int, eigts_half: tuple[int, int, int]):
         s_all = _all_solid_harmonics(k_cart, l_max=l_max)
         phase_atom = _atom_phase_factors(
             jnp.zeros((3,), dtype=jnp.float64), g_int, k_crys,
-            atom_tau, eigts_x, eigts_y, eigts_z, eigts_half=eigts_half)  # (n_own, n_G)
+            atom_tau[firsts], eigts_x[firsts], eigts_y[firsts], eigts_z[firsts],
+            eigts_half=eigts_half)  # (n_own, n_G)
         return (cil[:, :, None] * phase_atom[:, None, :]) * (
             g_tapered[beta_idx] * s_all[l_idx, m_idx])
 
-    return jax.jit(_run)
+    if with_inv_err:
+        def _run_inv(g_int, b_dev, dq_dev, g_table, gp_table, ramp,
+                     beta_idx, l_idx, m_idx, cil, firsts,
+                     atom_tau, eigts_x, eigts_y, eigts_z, partner):
+            z = _assemble(g_int, b_dev, dq_dev, g_table, gp_table, ramp,
+                          beta_idx, l_idx, m_idx, cil, firsts,
+                          atom_tau, eigts_x, eigts_y, eigts_z)
+            return z, btm._z_inversion_error_on_device(z, partner)
+
+        return jax.jit(_run_inv)
+
+    return jax.jit(_assemble)
 
 
 @dataclass(frozen=True)
@@ -496,12 +553,15 @@ class _ProjectorRows:
         z_batch, couplings = self.atoms_batch([a])
         return z_batch[0], couplings[0]
 
-    def atoms_batch(self, atom_list: list[int | None]):
-        """Batched ``(z_batch (n_own, n_beta, n_G), couplings)`` hoisting ``G_all`` & ``S_all`` ONCE."""
+    def atoms_batch(self, atom_list: list[int | None], *, partner: np.ndarray | None = None):
+        """Batched ``(z_batch (n_own, n_beta, n_G), couplings[, inv_err_dev])`` hoisting ``G_all`` & ``S_all``."""
         s = self.setup
         n_own = len(atom_list)
         if n_own == 0:
-            return jnp.zeros((0, self.n_beta, self.g.shape[0]), jnp.complex128), []
+            z0 = jnp.zeros((0, self.n_beta, self.g.shape[0]), jnp.complex128)
+            if partner is not None:
+                return z0, [], jnp.asarray(0.0, dtype=jnp.float64)
+            return z0, []
         row_beta_np = np.asarray(s.row_beta_idx, dtype=np.int32)
         row_l_np = np.asarray(s.row_l, dtype=np.int32)
         row_m_np = np.asarray(s.row_m, dtype=np.int32)
@@ -520,13 +580,20 @@ class _ProjectorRows:
             m_idx[i] = row_m_np[at]
             cil[i] = row_cil_np[at] * live
             couplings.append(coupling)
-        idx_dev = jnp.asarray(firsts)
-        z_batch = _build_atoms_z_batch_program(int(s.l_max), tuple(int(x) for x in s.eigts_half))(
+        eigts_half = tuple(int(x) for x in s.eigts_half)
+        base_args = (
             jnp.asarray(self.g, dtype=jnp.int32),
             s.B_dev, s.dq_dev, s.G_table, s.Gp_table, jnp.asarray(self.ramp, dtype=jnp.float64),
             jnp.asarray(beta_idx), jnp.asarray(l_idx), jnp.asarray(m_idx), jnp.asarray(cil),
-            s.atom_tau[idx_dev], s.eigts_x[idx_dev], s.eigts_y[idx_dev], s.eigts_z[idx_dev],
+            jnp.asarray(firsts), s.atom_tau, s.eigts_x, s.eigts_y, s.eigts_z,
         )
+        if partner is not None:
+            z_batch, inv_err = _build_atoms_z_batch_program(
+                int(s.l_max), eigts_half, with_inv_err=True,
+            )(*base_args, jnp.asarray(partner, dtype=jnp.int32))
+            return z_batch, couplings, inv_err
+        z_batch = _build_atoms_z_batch_program(int(s.l_max), eigts_half, with_inv_err=False)(
+            *base_args)
         return z_batch, couplings
 
 
@@ -564,14 +631,14 @@ class _Share:
 
 
 def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
-                      g_cart_dev=None, mesh=None):
+                      g_cart_dev=None, mesh=None, species_list=None):
     """All projectors on their spheres, and this rank's atoms for :func:`btm.sphere_kernels`."""
-    from common.collectives import reduce_scalar_processes
+    from common.collectives import all_gather_processes, reduce_scalar_processes
     n_r, avec = int(np.prod(grid)), 2.0 * np.pi * np.linalg.inv(cart).T
     tau = np.asarray(setup.atom_tau)
-    radii = _sphere_radii(wfn, pseudos, tau, avec)
+    radii = _sphere_radii(wfn, pseudos, tau, avec, species_list=species_list)
     rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(wfn.ecutwfc))
-    # Agree any per-atom sphere_points refusal across all ranks before raising (no deadlock).
+    # Agree any per-atom sphere_points refusal and max sphere size in ONE KV-store collective.
     points, sphere_err = [], None
     for a in share.own:
         try:
@@ -580,14 +647,17 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
             if sphere_err is None:
                 sphere_err = str(exc)
             points.append((np.empty(0, np.int32), np.empty((0, 3), np.float64)))
-    if reduce_scalar_processes(1.0 if sphere_err is not None else 0.0, op="max") > 0.0:
+    local_max_len = max((len(p[0]) for p in points), default=0)
+    sphere_info = np.asarray(all_gather_processes(
+        np.array([1 if sphere_err is not None else 0, local_max_len], dtype=np.int64)))
+    if bool(np.any(sphere_info[:, 0] != 0)):
         raise ValueError(
             sphere_err or (
                 f"GATE band_tail_sphere: got: projector sphere of {float(radii.max()):.2f} bohr "
                 "overlaps its own periodic image on a peer rank; want: a sphere inside one cell; "
                 "why: the nonlocal kernel is built per atom; fix: use a larger cell, or set "
                 "w_band_tail = false."))
-    n_s = int(reduce_scalar_processes(max((len(p[0]) for p in points), default=0), op="max"))
+    n_s = int(np.max(sphere_info[:, 1]))
     cells = np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid)
 
     indices_own, pos_own, counts_own = [], [], []
@@ -596,24 +666,34 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         indices_own.append(np.pad(idx, (0, pad)))
         pos_own.append(np.pad(pos, ((0, pad), (0, 0))))
         counts_own.append(count)
+    indices_own_arr = np.stack(indices_own, axis=0).astype(np.int32, copy=False)
+    pos_own_arr = np.stack(pos_own, axis=0).astype(np.float64, copy=False)
+    counts_own_arr = np.asarray(counts_own, dtype=np.int32)
 
     if g_cart_dev is None:
         from vcoul import fft_box_g2
         t_dev = fft_box_g2(grid, bvec=cart, device=True)
     else:
         t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
-    z_batch, couplings = rows.atoms_batch(share.own)
+    partner = btm._inversion_partner(cells, grid)
+    if partner is not None:
+        z_batch, couplings, inv_err_dev = rows.atoms_batch(share.own, partner=partner)
+        if mesh is not None:
+            inv_err = float(btm._process_reduce_device(inv_err_dev, mesh, "max"))
+        else:
+            inv_err = reduce_scalar_processes(float(inv_err_dev), op="max")
+    else:
+        z_batch, couplings = rows.atoms_batch(share.own)
+        inv_err = 1.0
     # Agree inversion reality across ranks before pairing projectors (never disarms reality gate).
-    z_is_real = reduce_scalar_processes(
-        btm.z_inversion_error(z_batch, cells, grid), op="max") <= 1.0e-10
-    b_own_dev, c_own = btm.nonlocal_powers_batch(
+    z_is_real = inv_err <= 1.0e-10
+    b_own_dev, c_own_dev = btm.nonlocal_powers_batch(
         z_batch, cells, couplings, v0, cart=cart,
-        indices=np.stack(indices_own, axis=0),
-        counts=np.asarray(counts_own, dtype=np.int32),
+        indices=indices_own_arr,
+        counts=counts_own_arr,
         t=t_dev, z_is_real=z_is_real,
     )
-    own = [(a, idx, pos, b_own_dev[i], c_own[i])
-           for i, (a, idx, pos) in enumerate(zip(share.own, indices_own, pos_own))]
+    own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
 
     index_host = np.rint(share.gather([idx.astype(float) for idx in indices_own])).astype(np.int32)
     counts_all = np.rint(share.gather([np.asarray(float(c)) for c in counts_own])).astype(int)
@@ -627,13 +707,20 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
     if mesh is not None:
         beta_dev = share.gather_device(beta_own_dev, mesh)
     else:
-        beta_dev = jnp.asarray(share.gather([np.asarray(beta_own_dev[i]) for i in range(len(own))]))
+        beta_dev = jnp.asarray(share.gather([np.asarray(beta_own_dev[i]) for i in range(len(share.own))]))
 
+    c_max = float(np.max(np.abs(couplings_host))) if couplings_host.size else 0.0
+    couplings_is_real = (
+        c_max == 0.0 or float(np.max(np.abs(couplings_host.imag))) <= 1.0e-12 * c_max
+    )
     index_dev = jnp.asarray(index_host)
     pos_dev = jnp.asarray(pos_host)
     couplings_dev = jnp.asarray(couplings_host)
     cover_dev = jnp.asarray(cover_host)
-    projectors = btm.Projectors(index_dev, pos_dev, beta_dev, couplings_dev, cover_dev)
+    projectors = btm.Projectors(
+        index_dev, pos_dev, beta_dev, couplings_dev, cover_dev,
+        couplings_is_real=couplings_is_real,
+    )
     host_refs = {
         id(index_dev): index_host,
         id(pos_dev): pos_host,
@@ -732,6 +819,25 @@ def _validate_hamiltonian_inputs(wfn, pseudos: dict, start, dft_dim: int, mesh) 
                     "set w_band_tail = false.")
 
 
+@lru_cache(maxsize=2)
+def _crystal_residual_scalars_program(has_atoms: bool):
+    """Fused 1-sync scalar evaluation of ``(local_residual, nonlocal_energy)``."""
+    if has_atoms:
+        def _run(table0, b_bas, k00):
+            local_res = jnp.mean(2.0 * table0[0, 15] - table0[0, 1])
+            one = jnp.sum(b_bas, axis=1)
+            nonlocal_e = jnp.einsum("ar,ars,as->", one, k00, one)
+            return jnp.stack([local_res, nonlocal_e])
+
+        return jax.jit(_run)
+
+    def _run_loc(table0):
+        local_res = jnp.mean(2.0 * table0[0, 15] - table0[0, 1])
+        return jnp.stack([local_res, jnp.asarray(0.0, dtype=jnp.float64)])
+
+    return jax.jit(_run_loc)
+
+
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Crystal:
     """Potential of the WFN's own density, projectors, tables; and the test of all three."""
     from file_io.qe_save_reader import dft_sys_dim
@@ -742,11 +848,6 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
     from psp.vnl_ops import build_vnl_setup
     from vcoul import CoulombGeometry
 
-    if find_spec("jax_xc") is None:
-        raise ValueError(
-            "GATE w_band_tail_xc: got: no jax_xc package; want: the patched jax_xc 0.0.11; why: "
-            "the moments need the Kohn-Sham potential of the WFN; fix: install it with "
-            "config/<site>/install_deps.sh --with-xc, or set w_band_tail = false.")
     laps = [time.monotonic()]
     base = getattr(config, "input_dir", None) or "."
     pseudos, _ = load_pseudopotentials_agreed(
@@ -759,12 +860,14 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
     n_r, n_k, ns = int(np.prod(grid)), len(levels.energy), int(wfn.nspinor)
     cart = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
     ranks = process_world(mesh_xy)
-    has_nonlocal = any(int(sp.n_proj) > 0 for sp in extract_species(pseudos))
+    species_list = extract_species(pseudos)
+    has_nonlocal = any(int(sp.n_proj) > 0 for sp in species_list)
     n_at_total = int(len(wfn.atom_types))
     if has_nonlocal and n_at_total > 0:
         avec = 2.0 * np.pi * np.linalg.inv(cart).T
         radii_est = _sphere_radii(
-            wfn, pseudos, np.asarray(wfn.atom_crys, float), avec, warn=False)
+            wfn, pseudos, np.asarray(wfn.atom_crys, float), avec,
+            warn=False, species_list=species_list)
         n_at_pad_est = -(-n_at_total // ranks) * ranks
         n_s_est = min(n_r, max(1, int(np.ceil(
             (4.0 / 3.0) * np.pi * float(radii_est.max()) ** 3
@@ -777,23 +880,26 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
     laps.append(time.monotonic())
     rho = blocks.density(levels.scf_occupation, float(wfn.cell_volume), 2.0 if ns == 1 else 1.0,
                          on_device=True)
+    g_cart_dev = btm.box_momenta_device(grid, cart)
     v_scf, _, _ = build_dft_potentials(
-        wfn, pseudos, rho, truncation_2d=slab, build_vnl=False)
-    jax.block_until_ready(v_scf)
+        wfn, pseudos, rho, truncation_2d=slab, build_vnl=False,
+        species_list=species_list,
+        G_cart=jnp.moveaxis(g_cart_dev.reshape(3, *grid), 0, -1))
+    timing.stage_wait(v_scf)
     laps.append(time.monotonic())
 
     # The table of projectors must reach the density sphere, not the wavefunction sphere:
     # F psi has components beyond the latter.
-    setup = build_vnl_setup(wfn, pseudos=pseudos, nspinor=ns, derivatives=False,
-                            q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
-    g_cart_dev = btm.box_momenta_device(grid, cart)
-    projectors, own, share = None, [], None
+    setup = build_vnl_setup(
+        wfn, pseudos=pseudos, nspinor=ns, derivatives=False, build_compact=False,
+        species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
+    projectors, own, share = None, None, None
     host_cache: dict[int, np.ndarray] = {}
     if int(setup.total_R) > 0:
         share = _Share.of(int(setup.atom_tau.shape[0]), mesh_xy)
         projectors, own, found, proj_host_refs = _build_projectors(
             wfn, pseudos, setup, share, v_scf - levels.top_ry, grid=grid, cart=cart,
-            g_cart_dev=g_cart_dev, mesh=mesh_xy)
+            g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list)
         host_cache.update(proj_host_refs)
         receipt.update(found)
     ham = btm.Hamiltonian(g_cart_dev, jnp.asarray(cart), v_scf, projectors)
@@ -801,32 +907,33 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
     n_padded = None if share is None else len(share.places) * ranks
     theta, spill, u, diag_abs, diag_sq = blocks.tables(
         levels.sets, ham, n_at_padded=n_padded, return_diag=True, u_on_device=True)
-    jax.block_until_ready(theta)
+    timing.stage_wait(theta)
     laps.append(time.monotonic())
-    atoms, kernels, atom_states, nonlocal_ = None, [None] * len(theta), None, 0.0
-    atoms_host_refs: dict[int, np.ndarray] = {}
+    atoms, kernels, atom_states = None, None, None
+    b_bas_dev = None
+    k00_dev = None
     if share is not None:
-        from common.collectives import reduce_scalar_processes
         orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(levels.energy), u)
+        gathered_idx_pos = (
+            host_cache[id(projectors.index)],
+            host_cache[id(projectors.position)],
+        )
         basis, kernels, atom_states, left_out = btm.sphere_kernels(
             orbitals, own, n_atoms=share.n_atoms, n_r=n_r, e_ref=levels.top_ry,
-            n_s=len(own[0][1]), weights=blocks.per_slot(np.stack(levels.sets)) / n_k,
+            n_s=int(own.index.shape[1]),
+            weights=blocks.per_slot(np.stack(levels.sets)) / n_k,
             unit=levels.edge_ry, tol=_KERNEL_TOL,
-            reduce=lambda x, op: reduce_scalar_processes(float(x), op=op),
             gather=share.gather,
             gather_device=lambda x: share.gather_device(x, mesh_xy),
-            band_of=blocks.band_of)
+            band_of=blocks.band_of,
+            gathered_index_pos=gathered_idx_pos,
+            mesh=mesh_xy)
         del u
-        b_idx_dev = jnp.asarray(basis.index)
-        b_pos_dev = jnp.asarray(basis.position)
         b_bas_dev = (basis.basis if isinstance(basis.basis, jax.Array)
                      else jnp.asarray(basis.basis))
-        atoms = Atoms(b_idx_dev, b_pos_dev, b_bas_dev, projectors.cover)
-        atoms_host_refs[id(b_idx_dev)] = basis.index
-        atoms_host_refs[id(b_pos_dev)] = basis.position
-        one_dev = jnp.sum(b_bas_dev, axis=1)                            # F = 1 on every sphere
+        # Reuse projectors.index and projectors.position directly on device (zero H2D copy!).
+        atoms = Atoms(projectors.index, projectors.position, b_bas_dev, projectors.cover)
         k00_dev = kernels[0, 0] if isinstance(kernels, jax.Array) else jnp.asarray(kernels[0][0])
-        nonlocal_ = float(jnp.einsum("ar,ars,as->", one_dev, k00_dev, one_dev))
         receipt.update(sphere_rank=int(b_bas_dev.shape[2]), orbital_weight_left_out=left_out)
         if not left_out <= 10.0 * _KERNEL_TOL:
             raise ValueError(
@@ -841,7 +948,12 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
     # mismatches (+U, wrong functional, mismatched pseudopotential).
     table = here(theta)
     electrons = max(float(levels.occupation.sum()) / n_k, 1.0e-12)
-    residual = (float(jnp.mean(2.0 * table[0, 0, 15] - table[0, 0, 1])) + nonlocal_) / electrons
+    if atoms is not None:
+        res_pair = np.asarray(_crystal_residual_scalars_program(True)(table[0], b_bas_dev, k00_dev))
+    else:
+        res_pair = np.asarray(_crystal_residual_scalars_program(False)(table[0]))
+    local_res, nonlocal_ = float(res_pair[0]), float(res_pair[1])
+    residual = (local_res + nonlocal_) / electrons
     abs_residual = max(float(diag_abs[0]), 0.0) / electrons
     rms_residual = float(np.sqrt(max(float(diag_sq[0]), 0.0) / electrons))
     receipt["seconds"].update(zip(
@@ -871,19 +983,20 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt) -> Cry
                 needs=f"mean |<H - eps>| <= {tol_ry:.2g} Ry",
                 fix="check that the WFN k-grid, pseudopotentials, and PBE functional match the SCF"))
     long_waves, sets = 0.5 * float(np.sqrt(wfn.ecutwfc)), []
-    for i_s, t in enumerate(table):
-        k_item = kernels[i_s] if isinstance(kernels, jax.Array) else (
-            None if kernels[i_s] is None else jnp.asarray(kernels[i_s]))
+    k_all = None if atoms is None else (
+        kernels if isinstance(kernels, jax.Array)
+        else jnp.stack([jnp.asarray(k) for k in kernels], axis=0))
+    const_all = constant_field_rows_batch(
+        table, k_all, atoms, ham.g_cart, grid=grid, long_waves=long_waves)
+    for i_s in range(int(table.shape[0])):
+        k_item = None if k_all is None else k_all[i_s]
         sets.append(OrbitalSet(*jax.tree.map(lambda x: everywhere(x, mesh_xy), (
-            t, constant_field_rows(t, k_item, atoms, ham.g_cart, grid=grid, long_waves=long_waves),
-            k_item))))
+            table[i_s], const_all[i_s], k_item))))
     atoms_rep = None
     if atoms is not None:
         atoms_rep = jax.tree.map(lambda x: everywhere(x, mesh_xy), atoms)
         for dev_leaf, rep_leaf in zip(jax.tree.leaves(atoms), jax.tree.leaves(atoms_rep)):
-            if id(dev_leaf) in atoms_host_refs:
-                host_cache[id(rep_leaf)] = atoms_host_refs[id(dev_leaf)]
-            elif id(dev_leaf) in host_cache:
+            if id(dev_leaf) in host_cache:
                 host_cache[id(rep_leaf)] = host_cache[id(dev_leaf)]
     return Crystal(grid, levels, blocks, ham, atoms_rep, sets, atom_states, long_waves,
                    _host_cache=host_cache)

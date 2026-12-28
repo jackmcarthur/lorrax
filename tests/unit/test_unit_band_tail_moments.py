@@ -453,11 +453,13 @@ def test_streamed_sphere_kernels_parity_mp_weights_p_invariance_and_nan_refusal(
                    lambda a: (jnp.full(a.shape[:-1], jnp.nan), jnp.full_like(a, jnp.nan)))
         btm._local_orth_program.cache_clear()
         btm._atom_kernel_program.cache_clear()
+        btm._sphere_tier_batched_program.cache_clear()
         with pytest.raises(ValueError, match="GATE w_band_tail_orbitals: got: non-finite"):
             btm.sphere_kernels(orbitals, atoms, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
                                weights=weights, band_of=band_of)
     btm._local_orth_program.cache_clear()
     btm._atom_kernel_program.cache_clear()
+    btm._sphere_tier_batched_program.cache_clear()
 
     # Final-tier saturation must refuse with GATE w_band_tail_orbitals (never silently truncate).
     with monkeypatch.context() as mp:
@@ -584,7 +586,8 @@ def test_atom_kernel_program_cuda_hlo_has_no_vmap_unconditional_jacobi_or_callba
             lowering_platforms=("cuda",)).as_text("hlo")
     btm._atom_kernel_program.cache_clear()
     entry_cuda = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_cuda, re.S).group(1)
-    assert entry_cuda.count("conditional(") >= 3
+    # Exactly 2 conditionals (the two eigh_local CUDA Jacobi retries); zero _chol_or_eigh_whiten lax.cond!
+    assert entry_cuda.count("conditional(") == 2
     for tok in ("syevj", "heevj", "jacobi", "callback"):
         assert tok not in entry_cuda.lower(), f"unexpected {tok} in ENTRY main"
 
@@ -596,8 +599,26 @@ def test_atom_kernel_program_cuda_hlo_has_no_vmap_unconditional_jacobi_or_callba
         hlo_cb = btm._atom_kernel_program(n_local, n_probe, rank).lower(*args).as_text("hlo")
     btm._atom_kernel_program.cache_clear()
     entry_cb = re.search(r"ENTRY main[^\n]*\n(.*?\n\})", hlo_cb, re.S).group(1)
-    assert entry_cb.count("conditional(") >= 3
+    assert entry_cb.count("conditional(") == 2
     assert "callback" not in entry_cb.lower()
+
+    # _local_functions_batched_program is 100% branchless (0 conditional, 0 eigh) in CUDA HLO!
+    loc_args = (
+        jax.ShapeDtypeStruct((4, 2, n_i, ns, n_s), jnp.float64),
+        jax.ShapeDtypeStruct((4, n_s, 3), jnp.float64),
+        jax.ShapeDtypeStruct((1, 3), jnp.float64),
+        jax.ShapeDtypeStruct((n_i,), jnp.int32),
+        jax.ShapeDtypeStruct((n_i,), jnp.float64),
+        jax.ShapeDtypeStruct((n_i,), jnp.int32),
+        jax.ShapeDtypeStruct((4, n_b3, n_s), jnp.float64),
+        jax.ShapeDtypeStruct((), jnp.float64),
+        jax.ShapeDtypeStruct((), jax.random.key(0).dtype),
+    )
+    btm._local_functions_batched_program.cache_clear()
+    hlo_loc = btm._local_functions_batched_program(n_local, True).trace(*loc_args).lower(
+        lowering_platforms=("cuda",)).as_text("hlo")
+    btm._local_functions_batched_program.cache_clear()
+    assert hlo_loc.count("conditional(") == 0
 
 
 def test_sphere_kernels_with_local_only_atom_alongside_nonlocal_atom():
@@ -660,36 +681,39 @@ def test_max_atom_projector_overlap_device_and_host_parity():
     got_host = btm.max_atom_projector_overlap(proj, beta_host=beta, cover_host=cover)
     np.testing.assert_allclose(got_host, want, rtol=1e-13, atol=1e-13)
 
-    # Explicitly exercise the device chunked segment_sum path on CPU.
+    # Explicitly exercise the zero-segment_sum device block-GEMM path on CPU and inspect CUDA HLO.
     sentinel = n_at * n_s
     rows = cover[cover[:, 1] < sentinel]
-    lo_as, hi_as, lo_ps, hi_ps = [], [], [], []
+    lo_ss, hi_ss, keys_l = [], [], []
     for i in range(rows.shape[1] - 1):
         for j in range(i + 1, rows.shape[1]):
-            valid = rows[:, j] < sentinel
+            valid = (rows[:, i] < sentinel) & (rows[:, j] < sentinel)
             if not bool(valid.any()):
                 continue
-            a1, p1 = rows[valid, i] // n_s, rows[valid, i] % n_s
-            a2, p2 = rows[valid, j] // n_s, rows[valid, j] % n_s
+            s1, s2 = rows[valid, i], rows[valid, j]
+            a1, a2 = s1 // n_s, s2 // n_s
             swap = a1 > a2
             lo_a, hi_a = np.where(swap, a2, a1), np.where(swap, a1, a2)
-            lo_p, hi_p = np.where(swap, p2, p1), np.where(swap, p1, p2)
+            lo_s, hi_s = np.where(swap, s2, s1), np.where(swap, s1, s2)
             diff = lo_a != hi_a
-            lo_as.append(lo_a[diff]); hi_as.append(hi_a[diff])
-            lo_ps.append(lo_p[diff]); hi_ps.append(hi_p[diff])
-    lo_a_all = np.concatenate(lo_as); hi_a_all = np.concatenate(hi_as)
-    lo_p_all = np.concatenate(lo_ps); hi_p_all = np.concatenate(hi_ps)
-    keys = lo_a_all * n_at + hi_a_all
+            lo_ss.append(lo_s[diff]); hi_ss.append(hi_s[diff])
+            keys_l.append(lo_a[diff] * n_at + hi_a[diff])
+    lo_s_all = np.concatenate(lo_ss); hi_s_all = np.concatenate(hi_ss)
+    keys = np.concatenate(keys_l)
     order = np.argsort(keys)
     keys_s = keys[order]
     breaks = np.flatnonzero(keys_s[1:] != keys_s[:-1]) + 1
     starts = np.concatenate(([0], breaks))
     ends = np.concatenate((breaks, [keys_s.size]))
-    seg_ids = np.repeat(np.arange(starts.size, dtype=np.int32), ends - starts)
     got_dev = btm._max_atom_projector_overlap_device(
-        jnp.asarray(beta), lo_a_all[order], lo_p_all[order],
-        hi_a_all[order], hi_p_all[order], seg_ids, int(starts.size))
+        jnp.asarray(beta), lo_s_all[order], hi_s_all[order], starts, ends, sentinel)
     np.testing.assert_allclose(got_dev, want, rtol=1e-13, atol=1e-13)
+    hlo_ov = btm._overlap_block_gemm_program().trace(
+        jax.ShapeDtypeStruct((n_at, n_beta, n_s), jnp.float64),
+        jax.ShapeDtypeStruct((16, 16), jnp.int32),
+        jax.ShapeDtypeStruct((16, 16), jnp.int32),
+    ).lower(lowering_platforms=("cuda",)).as_text("hlo")
+    assert "scatter" not in hlo_ov and "while(" not in hlo_ov and "dot(" in hlo_ov
 
 
 def test_nonlocal_powers_real_paired_and_batched_parity():
@@ -1037,3 +1061,161 @@ def test_negate_box_cells_and_z_inversion_error_edge_cases():
     # Out-of-box pad cell -> returns 1.0 cleanly.
     padded = np.array([0, n_r], dtype=np.int32)
     assert btm.z_inversion_error(z_box[:, :, :2], padded, grid) == 1.0
+    # Device-array z_inversion_error matches host path to machine precision.
+    assert btm.z_inversion_error(jnp.asarray(z_box), all_c, grid) < 1.0e-13
+    np.testing.assert_allclose(
+        btm.z_inversion_error(jnp.asarray(z_bad), all_c, grid),
+        btm.z_inversion_error(z_bad, all_c, grid),
+        rtol=1e-13, atol=1e-13,
+    )
+
+
+@pytest.mark.parametrize("is_complex", [False, True])
+@pytest.mark.parametrize("ns", [1, 2])
+@pytest.mark.parametrize("nb", [4, 16, 18])
+def test_r2_lane5_add_tables_and_table_values_hlo_and_parity(is_complex, ns, nb):
+    """add_tables & table_values have zero DUS/scatter/transpose/dot in CUDA HLO and exact parity."""
+    rng = np.random.default_rng(701 + nb + 10 * ns + 100 * int(is_complex))
+    n_sets, n_r = 2, 128
+    theta0 = rng.standard_normal((n_sets, btm.N_LEFT, btm.N_ORB, n_r))
+    spill0 = rng.uniform(0.0, 1.0, size=n_sets)
+    weights = rng.standard_normal((n_sets, nb))
+    if is_complex:
+        funcs = rng.standard_normal((btm.N_ORB, nb, ns, n_r)) + 1j * rng.standard_normal(
+            (btm.N_ORB, nb, ns, n_r))
+    else:
+        funcs = rng.standard_normal((btm.N_ORB, nb, ns, n_r))
+    pull = rng.standard_normal((n_sets, btm.N_LEFT, btm.N_ORB, n_r))
+
+    # Exact NumPy reference
+    want_theta = theta0.copy()
+    for i in range(btm.N_LEFT):
+        prod = (np.sum(funcs[i].real * funcs.real + funcs[i].imag * funcs.imag, axis=-2)
+                if is_complex else np.sum(funcs[i] * funcs, axis=-2))
+        want_theta[:, i] += np.einsum("sb,jbr->sjr", weights, prod)
+    rem = 2.0 * (funcs[15] - funcs[1])
+    want_spill = spill0 + weights @ np.sum(np.mean(np.abs(rem) ** 2, axis=-1), axis=-1)
+    want_tv = np.zeros((n_sets, nb), dtype=np.float64)
+    for i in range(btm.N_LEFT):
+        prod = (np.sum(funcs[i].real * funcs.real + funcs[i].imag * funcs.imag, axis=-2)
+                if is_complex else np.sum(funcs[i] * funcs, axis=-2))
+        want_tv += np.einsum("ejr,jbr->eb", pull[:, i], prod)
+
+    got_theta, got_spill = btm.add_tables(
+        jnp.asarray(theta0), jnp.asarray(spill0), jnp.asarray(funcs), jnp.asarray(weights))
+    got_tv = btm.table_values(jnp.asarray(pull), jnp.asarray(funcs))
+    np.testing.assert_allclose(np.asarray(got_theta), want_theta, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.asarray(got_spill), want_spill, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.asarray(got_tv), want_tv, rtol=1e-12, atol=1e-12)
+
+    if nb == 16:
+        fn_add = jax.jit(btm.add_tables, donate_argnums=(0, 1))
+        hlo_add = fn_add.trace(
+            jax.ShapeDtypeStruct((n_sets, btm.N_LEFT, btm.N_ORB, n_r), jnp.float64),
+            jax.ShapeDtypeStruct((n_sets,), jnp.float64),
+            jax.ShapeDtypeStruct((btm.N_ORB, nb, ns, n_r), jnp.complex128 if is_complex else jnp.float64),
+            jax.ShapeDtypeStruct((n_sets, nb), jnp.float64),
+        ).lower(lowering_platforms=("cuda",)).as_text("hlo")
+        for forbidden in ("dynamic-update-slice", "scatter", "transpose(", "dot("):
+            assert forbidden not in hlo_add, f"unexpected {forbidden} in add_tables HLO"
+        fn_tv = jax.jit(btm.table_values)
+        hlo_tv = fn_tv.trace(
+            jax.ShapeDtypeStruct((n_sets, btm.N_LEFT, btm.N_ORB, n_r), jnp.float64),
+            jax.ShapeDtypeStruct((btm.N_ORB, nb, ns, n_r), jnp.complex128 if is_complex else jnp.float64),
+        ).lower(lowering_platforms=("cuda",)).as_text("hlo")
+        for forbidden in ("dynamic-update-slice", "scatter", "transpose(", "dot("):
+            assert forbidden not in hlo_tv, f"unexpected {forbidden} in table_values HLO"
+
+
+def test_r2_lane5_sphere_kernels_own_atoms_p4_vs_p1_and_dummy_ranks():
+    """OwnAtoms stacked path + fused tier program match P=1 vs P=4 (including n_atoms < P dummy ranks)."""
+    toy = _toy(1)
+    ham, points = _hamiltonian(toy, 3.3, True)
+    n = len(toy.f)
+    weights = np.broadcast_to(toy.f, (2, n)).reshape(1, -1) / len(toy.states)
+    u_list = [np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index])
+              for g in _functions(toy, ham)]
+    u = np.moveaxis(np.concatenate(u_list, axis=1), 3, 0)
+    n_s = u.shape[-1]
+    idx_pad = np.zeros((2, n_s), dtype=np.int32)
+    pos_pad = np.zeros((2, n_s, 3), dtype=np.float64)
+    b_list, c_list = [], []
+    atoms_legacy = []
+    for a, (idx, pos) in enumerate(points):
+        b, c = btm.nonlocal_powers(_beta_g(np.zeros(3), a).reshape(4, -1), np.arange(N**3),
+                                   toy.e[a], jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
+        pad = n_s - len(idx)
+        idx_pad[a, :len(idx)] = idx
+        pos_pad[a, :len(idx)] = pos
+        b_list.append(np.pad(b.real, ((0, 0), (0, pad))))
+        c_list.append(c)
+        atoms_legacy.append((a, idx, pos, b, c))
+        u[a, ..., len(idx):] = 0.0
+    k_of = np.repeat(np.arange(len(toy.kpts)), n)
+    band_of = np.tile(np.arange(n), len(toy.kpts))
+    eps = np.concatenate([st[4] for st in toy.states])
+
+    # P=1 reference with legacy list
+    b_p1, k_p1, st_p1, lo_p1 = btm.sphere_kernels(
+        (np.array(toy.kpts), k_of, eps, u), atoms_legacy,
+        n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s, weights=weights, band_of=band_of)
+    assert isinstance(st_p1.g, jax.Array) and isinstance(st_p1.fold, jax.Array)
+
+    # P=1 with OwnAtoms stacked on device + gathered_index_pos
+    own_p1 = btm.OwnAtoms(
+        (0, 1), idx_pad, pos_pad,
+        jnp.asarray(np.stack(b_list, axis=0)),
+        jnp.asarray(np.stack(c_list, axis=0)),
+    )
+    b_own, k_own, st_own, lo_own = btm.sphere_kernels(
+        (np.array(toy.kpts), k_of, eps, jnp.asarray(u)), own_p1,
+        n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s, weights=weights, band_of=band_of,
+        gathered_index_pos=(idx_pad, pos_pad))
+    assert lo_own == pytest.approx(lo_p1, rel=1e-12, abs=1e-12)
+    for a in range(2):
+        for kappa in range(3):
+            m_ref = b_p1.basis[a] @ k_p1[0, kappa, a] @ b_p1.basis[a].T
+            m_got = b_own.basis[a] @ k_own[0, kappa, a] @ b_own.basis[a].T
+            np.testing.assert_allclose(m_got, m_ref, rtol=1e-11, atol=1e-12 * np.abs(m_ref).max())
+
+    # Simulate P=4 with n_atoms=2 < P (ranks 0,1 own atoms 0,1; ranks 2,3 own dummy None atoms!).
+    # Use a shared two-pass max across the 4 ranks just like cross-rank reduce_scalar_processes / pmax.
+    b_zero = np.zeros_like(b_list[0])
+    c_zero = np.zeros_like(c_list[0])
+    u_zero = np.zeros_like(u[0])
+    p1_rank = int(b_p1.basis.shape[-1])
+    per_rank_b, per_rank_k = {}, {}
+    for rank in range(4):
+        if rank < 2:
+            own_r = btm.OwnAtoms(
+                (rank,), idx_pad[rank:rank + 1], pos_pad[rank:rank + 1],
+                jnp.asarray(b_list[rank:rank + 1]), jnp.asarray(c_list[rank:rank + 1]))
+            u_r = jnp.asarray(u[rank:rank + 1])
+        else:
+            own_r = btm.OwnAtoms(
+                (None,), idx_pad[:1], pos_pad[:1],
+                jnp.asarray(b_zero[None]), jnp.asarray(c_zero[None]))
+            u_r = jnp.asarray(u_zero[None])
+        # Simulate cross-rank agreed max(need) == p1_rank (while preserving real finiteness/left_out checks).
+        def _sim_reduce(val, op):
+            if op == "max" and isinstance(val, int):
+                return max(val, p1_rank)
+            return val
+        br, kr, _, lor = btm.sphere_kernels(
+            (np.array(toy.kpts), k_of, eps, u_r), own_r,
+            n_atoms=1, n_r=N**3, e_ref=E_REF, n_s=n_s, weights=weights, band_of=band_of,
+            reduce=_sim_reduce,
+            gather=lambda vals, _nums: np.stack(vals),
+            gathered_index_pos=(idx_pad[:1], pos_pad[:1]))
+        assert np.isfinite(br.basis).all() and np.isfinite(kr).all() and np.isfinite(lor)
+        if rank < 2:
+            per_rank_b[rank] = br.basis[0]
+            per_rank_k[rank] = kr[0, :, 0]
+        else:
+            np.testing.assert_array_equal(kr, 0.0)
+    for a in range(2):
+        for kappa in range(3):
+            m_p1 = b_p1.basis[a] @ k_p1[0, kappa, a] @ b_p1.basis[a].T
+            m_p4 = per_rank_b[a] @ per_rank_k[a][kappa] @ per_rank_b[a].T
+            np.testing.assert_allclose(m_p4, m_p1, rtol=1e-8, atol=1e-9 * np.abs(m_p1).max())
+            assert np.linalg.norm(m_p4 - m_p1) <= 2.0e-9 * np.linalg.norm(m_p1)

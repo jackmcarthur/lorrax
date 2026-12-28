@@ -48,13 +48,15 @@ refuses magnetic runs.  Spinor orbitals and spin-orbit projectors are supported.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 import math
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import shard_map
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.fft_helpers import SphereBoxPlan
 from common.gvec_fft_box import negate_box_cells
@@ -106,85 +108,81 @@ def spread(values, cover):
 
 
 @lru_cache(maxsize=16)
-def _overlap_mats_program(num_segments: int, chunk_size: int):
-    """Chunked device ``segment_sum`` of inter-atomic normalized projector overlaps."""
-    def _run(beta, a_idx, p_a, b_idx, p_b, seg_ids):
-        norms = jnp.linalg.norm(beta, axis=2)                           # (n_at, n_beta)
-        inv_norms = jnp.where(
-            norms > 1.0e-14, 1.0 / jnp.where(norms > 1.0e-14, norms, 1.0), 0.0)
-        beta_t = jnp.swapaxes(beta, 1, 2)                               # (n_at, n_s, n_beta)
-        n_beta = beta.shape[1]
-        n_chunks = a_idx.shape[0] // chunk_size
-        a_c = a_idx.reshape(n_chunks, chunk_size)
-        pa_c = p_a.reshape(n_chunks, chunk_size)
-        b_c = b_idx.reshape(n_chunks, chunk_size)
-        pb_c = p_b.reshape(n_chunks, chunk_size)
-        seg_c = seg_ids.reshape(n_chunks, chunk_size)
-
-        def _body(acc, chunk):
-            ai, pai, bi, pbi, si = chunk
-            ua = beta_t[ai, pai] * inv_norms[ai]                        # (C, n_beta)
-            ub = beta_t[bi, pbi] * inv_norms[bi]                        # (C, n_beta)
-            outer = ua[:, :, None] * ub[:, None, :]                     # (C, n_beta, n_beta)
-            add = jax.ops.segment_sum(
-                outer, si, num_segments=num_segments, indices_are_sorted=True)
-            return acc + add, None
-
-        init = jnp.zeros((num_segments, n_beta, n_beta), dtype=jnp.float64)
-        mats, _ = jax.lax.scan(_body, init, (a_c, pa_c, b_c, pb_c, seg_c))
-        return mats
+def _overlap_block_gemm_program():
+    """Batched gather + GEMM of inter-atomic normalized projector overlaps (zero segment_sum/scatter)."""
+    def _run(beta, slot_a, slot_b):
+        norms = jnp.linalg.norm(beta, axis=2, keepdims=True)            # (n_at, n_beta, 1)
+        unit = jnp.where(
+            norms > 1.0e-14, beta / jnp.where(norms > 1.0e-14, norms, 1.0), 0.0)
+        flat = jnp.swapaxes(unit, 1, 2).reshape(-1, beta.shape[1])      # (n_at * n_s, n_beta)
+        ua = jnp.take(flat, slot_a, axis=0, mode="fill", fill_value=0.0)
+        ub = jnp.take(flat, slot_b, axis=0, mode="fill", fill_value=0.0)
+        return jax.lax.dot_general(ua, ub, (((1,), (1,)), ((0,), (0,))))
 
     return jax.jit(_run)
 
 
 def _max_atom_projector_overlap_device(
     beta,
-    lo_a: np.ndarray,
-    lo_p: np.ndarray,
-    hi_a: np.ndarray,
-    hi_p: np.ndarray,
-    seg_ids: np.ndarray,
-    n_pairs: int,
+    lo_s: np.ndarray,
+    hi_s: np.ndarray,
+    starts: np.ndarray,
+    ends: np.ndarray,
+    sentinel: int,
 ) -> float:
-    """Compute ``max_{a < b} ||<beta_a|beta_b>||_2`` on device without copying ``beta`` to host."""
-    chunk_size = 4096
-    # Bucket num_segments to power of 2 to keep XLA compile cache tiny.
-    num_segments = 1 << max(6, int(n_pairs - 1).bit_length())
+    """Compute ``max_{a < b} ||<beta_a|beta_b>||_2`` on device via batched block-GEMM.
+
+    Packs each overlapping atom pair's shared sphere slots into fixed-width tiles
+    ``(n_blocks, blk)`` and evaluates ``U_a @ U_b^T`` via one batched ``dot_general``
+    (zero ``segment_sum``, zero ``scatter``, zero ``lax.scan``, zero D2H of ``beta``).
+    """
+    from runtime.tiles import PJRT_DOUBLE_BUF_BYTES
+
+    lens = ends - starts
+    n_pairs = int(starts.size)
+    max_len = int(lens.max())
+    blk = 1 << max(4, min(9, int(max_len - 1).bit_length()))            # power of 2 in [16, 512]
+    n_blks_per_pair = (lens + blk - 1) // blk
+    pair_blk_starts = np.empty(n_pairs, dtype=np.int32)
+    pair_blk_starts[0] = 0
+    if n_pairs > 1:
+        np.cumsum(n_blks_per_pair[:-1], out=pair_blk_starts[1:])
+    n_blocks = int(pair_blk_starts[-1] + n_blks_per_pair[-1])
+
+    # Cap each host->device tile transfer well below PJRT_DOUBLE_BUF_BYTES.
+    max_blocks_per_call = max(16, int(PJRT_DOUBLE_BUF_BYTES // (8 * blk)))
+    # Round cap down to a power of 2 so multi-call chunks compile only 1 shape.
+    max_blocks_per_call = 1 << max(4, max_blocks_per_call.bit_length() - 1)
+
+    sa_all = np.full((n_blocks, blk), sentinel, dtype=np.int32)
+    sb_all = np.full((n_blocks, blk), sentinel, dtype=np.int32)
+    pair_id = np.repeat(np.arange(n_pairs, dtype=np.int32), lens)
+    within = np.arange(lo_s.size, dtype=np.int32) - np.repeat(starts.astype(np.int32), lens)
+    dest_blk = pair_blk_starts[pair_id] + (within // blk)
+    dest_col = within % blk
+    sa_all[dest_blk, dest_col] = lo_s
+    sb_all[dest_blk, dest_col] = hi_s
+
+    prog = _overlap_block_gemm_program()
     n_beta = int(beta.shape[1])
-    # Cap each host->device index transfer well below PJRT_DOUBLE_BUF_BYTES.
-    max_entries_per_call = 1 << 20                                      # ~20 MB of int32 indices
-    prog = _overlap_mats_program(num_segments, chunk_size)
-    mats_total = np.zeros((n_pairs, n_beta, n_beta), dtype=np.float64)
-    n_tot = int(seg_ids.size)
-    for start in range(0, n_tot, max_entries_per_call):
-        stop = min(start + max_entries_per_call, n_tot)
-        m = stop - start
-        pad = (-m) % chunk_size
-        if pad == 0:
-            a_arr = np.ascontiguousarray(lo_a[start:stop], dtype=np.int32)
-            pa_arr = np.ascontiguousarray(lo_p[start:stop], dtype=np.int32)
-            b_arr = np.ascontiguousarray(hi_a[start:stop], dtype=np.int32)
-            pb_arr = np.ascontiguousarray(hi_p[start:stop], dtype=np.int32)
-            s_arr = np.ascontiguousarray(seg_ids[start:stop], dtype=np.int32)
+    bm_total = np.empty((n_blocks, n_beta, n_beta), dtype=np.float64)
+    for b0 in range(0, n_blocks, max_blocks_per_call):
+        b1 = min(b0 + max_blocks_per_call, n_blocks)
+        m = b1 - b0
+        # Power-of-2 bucket >= 16 keeps XLA compile cache tiny across materials.
+        m_pad = 1 << max(4, int(m - 1).bit_length())
+        if m_pad == m:
+            sa_c = np.ascontiguousarray(sa_all[b0:b1], dtype=np.int32)
+            sb_c = np.ascontiguousarray(sb_all[b0:b1], dtype=np.int32)
         else:
-            a_arr = np.zeros(m + pad, dtype=np.int32)
-            pa_arr = np.zeros(m + pad, dtype=np.int32)
-            b_arr = np.zeros(m + pad, dtype=np.int32)
-            pb_arr = np.zeros(m + pad, dtype=np.int32)
-            s_arr = np.full(m + pad, num_segments, dtype=np.int32)
-            a_arr[:m] = lo_a[start:stop]
-            pa_arr[:m] = lo_p[start:stop]
-            b_arr[:m] = hi_a[start:stop]
-            pb_arr[:m] = hi_p[start:stop]
-            s_arr[:m] = seg_ids[start:stop]
-        part = prog(
-            beta,
-            jnp.asarray(a_arr), jnp.asarray(pa_arr),
-            jnp.asarray(b_arr), jnp.asarray(pb_arr),
-            jnp.asarray(s_arr),
-        )
-        mats_total += np.asarray(part)[:n_pairs]
-    return float(np.linalg.svd(mats_total, compute_uv=False).max())
+            sa_c = np.full((m_pad, blk), sentinel, dtype=np.int32)
+            sb_c = np.full((m_pad, blk), sentinel, dtype=np.int32)
+            sa_c[:m] = sa_all[b0:b1]
+            sb_c[:m] = sb_all[b0:b1]
+        part = prog(beta, jnp.asarray(sa_c), jnp.asarray(sb_c))
+        bm_total[b0:b1] = np.asarray(part)[:m]
+    mats = np.add.reduceat(bm_total, pair_blk_starts, axis=0)
+    return float(np.linalg.svd(mats, compute_uv=False).max())
 
 
 def max_atom_projector_overlap(
@@ -206,55 +204,61 @@ def max_atom_projector_overlap(
     if n_at < 2 or n_beta == 0 or cover.ndim != 2 or cover.shape[1] < 2:
         return 0.0
     sentinel = n_at * n_s
-    # Filter in native int32 BEFORE casting/divmod to avoid touching non-overlapping grid points.
+    # Filter in native int32 BEFORE extracting pairs so non-overlapping grid points are skipped.
     multi = cover[:, 1] < sentinel
     if not bool(multi.any()):
         return 0.0
     rows = cover[multi]
     ncols = rows.shape[1]
-    a_rows, p_rows = np.divmod(rows, n_s)
-    lo_as, hi_as, lo_ps, hi_ps = [], [], [], []
+    key_dtype = np.int32 if n_at * n_at < (1 << 31) else np.int64
+    lo_ss, hi_ss, keys_list = [], [], []
+    # Precompute atom index per valid column slice lazily (only dividing valid entries).
+    valid_cols = [rows[:, c] < sentinel for c in range(ncols)]
     for i in range(ncols - 1):
-        a1_col, p1_col = a_rows[:, i], p_rows[:, i]
+        s1_full = rows[:, i]
         for j in range(i + 1, ncols):
-            valid = rows[:, j] < sentinel
+            valid = valid_cols[j]
             if not bool(valid.any()):
                 continue
-            a1, p1 = a1_col[valid], p1_col[valid]
-            a2, p2 = a_rows[valid, j], p_rows[valid, j]
-            swap = a1 > a2
-            lo_a = np.where(swap, a2, a1)
-            hi_a = np.where(swap, a1, a2)
-            lo_p = np.where(swap, p2, p1)
-            hi_p = np.where(swap, p1, p2)
-            # Only distinct atoms (sphere_points guarantees unique points per atom).
-            diff = lo_a != hi_a
-            if not bool(diff.any()):
-                continue
-            lo_as.append(lo_a[diff])
-            hi_as.append(hi_a[diff])
-            lo_ps.append(lo_p[diff])
-            hi_ps.append(hi_p[diff])
-    if not lo_as:
+            # Also guard column i for arbitrary caller-supplied covers not built by cover_table.
+            if i > 0:
+                valid = valid & valid_cols[i]
+                if not bool(valid.any()):
+                    continue
+            s1 = s1_full[valid]
+            s2 = rows[valid, j]
+            a1 = s1 // n_s
+            a2 = s2 // n_s
+            if bool(np.all(a1 < a2)):
+                lo_s, hi_s, lo_a, hi_a = s1, s2, a1, a2
+            else:
+                swap = a1 > a2
+                lo_a = np.where(swap, a2, a1)
+                hi_a = np.where(swap, a1, a2)
+                lo_s = np.where(swap, s2, s1)
+                hi_s = np.where(swap, s1, s2)
+                diff = lo_a != hi_a
+                if not bool(diff.any()):
+                    continue
+                lo_a, hi_a, lo_s, hi_s = lo_a[diff], hi_a[diff], lo_s[diff], hi_s[diff]
+            lo_ss.append(lo_s)
+            hi_ss.append(hi_s)
+            keys_list.append(lo_a.astype(key_dtype) * n_at + hi_a.astype(key_dtype))
+    if not lo_ss:
         return 0.0
-    lo_a_all = np.concatenate(lo_as)
-    hi_a_all = np.concatenate(hi_as)
-    lo_p_all = np.concatenate(lo_ps)
-    hi_p_all = np.concatenate(hi_ps)
-    pair_keys = lo_a_all.astype(np.int64) * n_at + hi_a_all.astype(np.int64)
+    lo_s_all = np.concatenate(lo_ss)
+    hi_s_all = np.concatenate(hi_ss)
+    pair_keys = np.concatenate(keys_list)
     order = np.argsort(pair_keys, kind="quicksort")
     keys_s = pair_keys[order]
-    lo_a_s = lo_a_all[order]
-    hi_a_s = hi_a_all[order]
-    lo_p_s = lo_p_all[order]
-    hi_p_s = hi_p_all[order]
+    lo_s_s = lo_s_all[order]
+    hi_s_s = hi_s_all[order]
     breaks = np.flatnonzero(keys_s[1:] != keys_s[:-1]) + 1
     starts = np.concatenate(([0], breaks))
     ends = np.concatenate((breaks, [keys_s.size]))
-    n_pairs = int(starts.size)
 
     # When beta is already resident on an accelerator and no host copy was supplied,
-    # compute the overlap matrices directly on device via chunked segment_sum.
+    # compute the overlap matrices directly on device via batched block-GEMM.
     use_device = False
     if beta_host is None and isinstance(projectors.beta, jax.Array):
         from lxkit import device_vendor
@@ -262,31 +266,33 @@ def max_atom_projector_overlap(
         if devs and device_vendor(next(iter(devs))) != "cpu":
             use_device = True
     if use_device:
-        seg_ids = np.repeat(np.arange(n_pairs, dtype=np.int32), ends - starts)
         return _max_atom_projector_overlap_device(
-            projectors.beta, lo_a_s, lo_p_s, hi_a_s, hi_p_s, seg_ids, n_pairs)
+            projectors.beta, lo_s_s, hi_s_s, starts, ends, sentinel)
 
     beta = np.asarray(projectors.beta if beta_host is None else beta_host, dtype=np.float64)
     norms = np.sqrt(np.einsum("abs,abs->ab", beta, beta))               # zero-copy norm
     inv_norms = np.where(norms > 1.0e-14, 1.0 / np.where(norms > 1.0e-14, norms, 1.0), 0.0)
+    unit_flat = (beta * inv_norms[:, :, None]).transpose(0, 2, 1).reshape(-1, n_beta)
+    n_pairs = int(starts.size)
     mats = np.empty((n_pairs, n_beta, n_beta), dtype=np.float64)
-    uniq_a = lo_a_s[starts]
-    uniq_b = hi_a_s[starts]
     for k in range(n_pairs):
         st, en = int(starts[k]), int(ends[k])
-        ai, bi = int(uniq_a[k]), int(uniq_b[k])
-        mats[k] = ((beta[ai][:, lo_p_s[st:en]] @ beta[bi][:, hi_p_s[st:en]].T)
-                   * (inv_norms[ai, :, None] * inv_norms[bi, None, :]))
+        mats[k] = unit_flat[lo_s_s[st:en]].T @ unit_flat[hi_s_s[st:en]]
     return float(np.linalg.svd(mats, compute_uv=False).max())
 
 
-class Projectors(NamedTuple):
+@partial(jax.tree_util.register_dataclass,
+         data_fields=("index", "position", "beta", "coupling", "cover"),
+         meta_fields=("couplings_is_real",))
+@dataclass(frozen=True)
+class Projectors:
     """The nonlocal potential of all atoms on their spheres of FFT grid points.
 
     ``index`` (n_at, n_s) points into the flattened grid and ``position`` (n_at, n_s, 3)
-    is the crystal position of the point (not wrapped).  ``beta`` (n_at, n_beta, n_s) are
+    is the crystal position of the point itself (not wrapped).  ``beta`` (n_at, n_beta, n_s) are
     real, ``coupling`` (n_at, ns, ns, n_beta, n_beta) in Ry.  Zero padded.  ``cover`` is
-    the :func:`cover_table`.
+    the :func:`cover_table`.  ``couplings_is_real`` caches whether ``coupling`` has negligible
+    imaginary part (static metadata, zero GPU sync in ``_can_pair_real_gamma``).
     """
 
     index: jax.Array
@@ -294,6 +300,10 @@ class Projectors(NamedTuple):
     beta: jax.Array
     coupling: jax.Array
     cover: jax.Array
+    couplings_is_real: bool | None = None
+
+    def __iter__(self):
+        return iter((self.index, self.position, self.beta, self.coupling, self.cover))
 
 
 class Hamiltonian(NamedTuple):
@@ -455,41 +465,76 @@ def _real_dot(a, b, weights):
 def add_tables(theta, spill, functions, weights):
     """``Theta[set, I, J, r] += sum f Re conj(g_I) g_J`` and ``spill[set] += sum f |r|^2``.
 
-    ``weights`` ``(set, nb)`` are the occupations over ``N_k``.  Fuses all orbital sets in a
-    single pass per left channel ``I`` (5 passes instead of ``5 * n_sets``) without forming
-    tiny batched matmuls per grid point.
+    ``weights`` ``(set, nb)`` are the occupations over ``N_k``.  Coalesced stride-1 ``n_r``
+    contraction with zero ``dynamic-update-slice`` / ``scatter`` ops and explicit tiny-spin
+    unrolling (``ns in (1, 2)``).
     """
     is_c = jnp.iscomplexobj(functions)
+    nb = int(functions.shape[1])
+    ns = int(functions.shape[2])
     left = remainder(functions)
-    size = (jnp.sum(jnp.mean(left.real**2 + left.imag**2, axis=-1), axis=-1)
-            if is_c else jnp.sum(jnp.mean(left * left, axis=-1), axis=-1))
-    for i in range(N_LEFT):
-        gi = functions[i]                                               # (nb, ns, n_r)
-        if is_c:
-            prod = jnp.sum(gi.real * functions.real + gi.imag * functions.imag, axis=-2)
-        else:
-            prod = jnp.sum(gi * functions, axis=-2)                     # (N_ORB, nb, n_r)
-        add_i = jnp.sum(weights[:, None, :, None] * prod[None], axis=2)  # (set, N_ORB, n_r)
-        theta = theta.at[:, i].add(add_i)
-    return theta, spill + weights @ size
+    if is_c:
+        size = sum(jnp.mean(left[:, sp].real**2 + left[:, sp].imag**2, axis=-1)
+                   for sp in range(ns))
+    else:
+        size = sum(jnp.mean(left[:, sp] * left[:, sp], axis=-1)
+                   for sp in range(ns))
+    fl = functions[:N_LEFT]                                             # (N_LEFT, nb, ns, n_r)
+    if nb <= 16:
+        # Unrolled pointwise accumulation over nb <= 16: fuses directly with donated theta
+        # into ONE stride-1 kLoop kernel (zero DUS/scatter, zero delta intermediate buffer).
+        acc = theta
+        for b in range(nb):
+            if is_c:
+                prod_b = sum(
+                    fl[:, None, b, sp, :].real * functions[None, :, b, sp, :].real
+                    + fl[:, None, b, sp, :].imag * functions[None, :, b, sp, :].imag
+                    for sp in range(ns)
+                )                                                       # (N_LEFT, N_ORB, n_r)
+            else:
+                prod_b = sum(
+                    fl[:, None, b, sp, :] * functions[None, :, b, sp, :]
+                    for sp in range(ns)
+                )
+            acc = acc + weights[:, b, None, None, None] * prod_b[None]
+        return acc, spill + jnp.sum(weights * size[None, :], axis=1)
+    # Large synthetic nb > 16: single non-innermost reduce over nb (still zero DUS/scatter).
+    if is_c:
+        prod = sum(
+            fl[:, None, :, sp, :].real * functions[None, :, :, sp, :].real
+            + fl[:, None, :, sp, :].imag * functions[None, :, :, sp, :].imag
+            for sp in range(ns)
+        )                                                               # (N_LEFT, N_ORB, nb, n_r)
+    else:
+        prod = sum(
+            fl[:, None, :, sp, :] * functions[None, :, :, sp, :]
+            for sp in range(ns)
+        )
+    delta = jnp.sum(weights[:, None, None, :, None] * prod[None], axis=3)
+    return theta + delta, spill + jnp.sum(weights * size[None, :], axis=1)
 
 
 def table_values(pull, functions):
     """``sum_IJr pull[e, I, J, r] Re conj(g_I) g_J`` orbital by orbital: ``(e, nb)``.
 
-    The transpose of :func:`add_tables` for one orbital with ``f = 1``.  Fuses all ``e``
-    channels in one pass over ``I`` (5 passes instead of ``5 * e``).
+    The transpose of :func:`add_tables` for one orbital with ``f = 1``.  Single coalesced
+    stride-1 ``n_r`` contraction across all ``(e, I, J)`` channels.
     """
     is_c = jnp.iscomplexobj(functions)
-    out = jnp.zeros((pull.shape[0], functions.shape[1]), dtype=jnp.float64)
-    for i in range(N_LEFT):
-        gi = functions[i]
-        if is_c:
-            prod = jnp.sum(gi.real * functions.real + gi.imag * functions.imag, axis=-2)
-        else:
-            prod = jnp.sum(gi * functions, axis=-2)                     # (N_ORB, nb, n_r)
-        out = out + jnp.sum(pull[:, i, :, None, :] * prod[None, :, :, :], axis=(1, 3))
-    return out
+    ns = int(functions.shape[2])
+    fl = functions[:N_LEFT]                                             # (N_LEFT, nb, ns, n_r)
+    if is_c:
+        prod = sum(
+            fl[:, None, :, sp, :].real * functions[None, :, :, sp, :].real
+            + fl[:, None, :, sp, :].imag * functions[None, :, :, sp, :].imag
+            for sp in range(ns)
+        )                                                               # (N_LEFT, N_ORB, nb, n_r)
+    else:
+        prod = sum(
+            fl[:, None, :, sp, :] * functions[None, :, :, sp, :]
+            for sp in range(ns)
+        )
+    return jnp.sum(pull[:, :, :, None, :] * prod[None], axis=(1, 2, 4))
 
 
 # ---------------------------------------------------------------------------
@@ -543,13 +588,40 @@ def _is_t_even(grid: tuple[int, int, int], cart) -> bool:
     return True
 
 
+def _coupling_powers_jax(e, gam0, gam1):
+    """Batched on-device ``C (A, 3, ns, ns, 3 n_beta, 3 n_beta)`` from ``e`` and ``gam0, gam1``."""
+    a_cnt, ns, nb = int(e.shape[0]), int(e.shape[1]), int(e.shape[3])
+    flat = jnp.transpose(e, (0, 3, 1, 4, 2)).reshape(a_cnt, nb * ns, nb * ns)
+    if ns == 1:
+        g0, g1 = gam0, gam1
+    else:
+        eye_ns = jnp.eye(ns, dtype=gam0.dtype)
+        g0 = jnp.einsum("aij,st->aisjt", gam0, eye_ns).reshape(a_cnt, nb * ns, nb * ns)
+        g1 = jnp.einsum("aij,st->aisjt", gam1, eye_ns).reshape(a_cnt, nb * ns, nb * ns)
+    t1 = jnp.matmul(jnp.matmul(flat, g0), flat)
+    t2 = jnp.matmul(jnp.matmul(t1, g0), flat) + jnp.matmul(jnp.matmul(flat, g1), flat)
+    zero = jnp.zeros_like(flat)
+    r0 = jnp.concatenate([flat, zero, zero], axis=-1)
+    r1 = jnp.concatenate([t1, flat, zero], axis=-1)
+    r2 = jnp.concatenate([t2, t1, flat], axis=-1)
+    z3 = jnp.concatenate([zero, zero, zero], axis=-1)
+    m0 = jnp.concatenate([r0, z3, z3], axis=-2)
+    m1 = jnp.concatenate([r1, r0, z3], axis=-2)
+    m2 = jnp.concatenate([r2, r1, r0], axis=-2)
+    c = jnp.stack([m0, m1, m2], axis=1)
+    return jnp.transpose(
+        c.reshape(a_cnt, 3, 3 * nb, ns, 3 * nb, ns), (0, 1, 3, 5, 2, 4))
+
+
 @lru_cache(maxsize=16)
-def _power_step_program(grid: tuple, pair_real: bool = False):
+def _power_step_program(grid: tuple, pair_real: bool = False, with_coupling: bool = False):
     """Batched ``(beta, h_0 beta, h_0^2 beta)`` on atom spheres and ``<beta|h_0^{0,1}|beta>``.
 
     Operates on ``z (A, n_b, n_G)`` with left-side ``z_left (A, n_b_left, n_G)`` (single-atom
     :func:`nonlocal_powers` passes ``A = 1``).  Cuts 6 -> 4 FFTs generally and 6 -> 2
     full-width FFTs when ``pair_real=True`` (2-for-1 complex pairing of real projectors).
+    When ``with_coupling=True``, also builds ``C (A, 3, ns, ns, 3 n_b, 3 n_b)`` directly on
+    device inside the same JIT (zero ``gam0``/``gam1`` D2H sync).
     """
     full = SphereBoxPlan.full(grid)
 
@@ -562,7 +634,7 @@ def _power_step_program(grid: tuple, pair_real: bool = False):
         b2 = full.compact_to_rbox(t * g1, norm="forward") + v_loc * b1
         return b0, b1, b2, g1
 
-    def _finish(all_b, first, z_left, z, indices, counts):
+    def _finish(all_b, first, z_left, z, indices, counts, couplings=None):
         # all_b: (3, A, n_b, n_r) -> gathered (A, 3, n_b, n_s)
         gathered = jax.vmap(lambda ba, idx: ba[:, :, idx])(
             jnp.swapaxes(all_b, 0, 1), indices)
@@ -570,16 +642,19 @@ def _power_step_program(grid: tuple, pair_real: bool = False):
         gathered = jnp.where(mask[:, None, None, :], gathered, 0.0)
         gam0 = jnp.einsum("abg,acg->abc", jnp.conj(z_left), z)
         gam1 = jnp.einsum("abg,acg->abc", jnp.conj(z_left), first)
+        if with_coupling:
+            a_cnt, n_b, n_s = int(gathered.shape[0]), int(gathered.shape[2]), int(gathered.shape[3])
+            return gathered.reshape(a_cnt, 3 * n_b, n_s), _coupling_powers_jax(couplings, gam0, gam1)
         return gathered, gam0, gam1
 
-    def _step_complex(z, z_left, cells, neg_cells, t, v_loc, indices, counts):
+    def _run_complex(z, z_left, cells, neg_cells, t, v_loc, indices, counts, couplings=None):
         a_cnt, n_b = int(z.shape[0]), int(z.shape[1])
         b0, b1, b2, g1 = _fft_core(z.reshape(a_cnt * n_b, z.shape[2]), cells, t, v_loc)
         first = full.gather_from_compact(g1, cells, compact_index=True).reshape(a_cnt, n_b, -1)
         all_b = jnp.stack([b0, b1, b2], axis=0).reshape(3, a_cnt, n_b, -1)
-        return _finish(all_b, first, z_left, z, indices, counts)
+        return _finish(all_b, first, z_left, z, indices, counts, couplings)
 
-    def _step_real(z, z_left, cells, neg_cells, t, v_loc, indices, counts):
+    def _run_real(z, z_left, cells, neg_cells, t, v_loc, indices, counts, couplings=None):
         a_cnt, n_b = int(z.shape[0]), int(z.shape[1])
         m = a_cnt * n_b
         z_pair, m_pad = _pack_real_pairs(z.reshape(m, z.shape[2]))
@@ -592,28 +667,62 @@ def _power_step_program(grid: tuple, pair_real: bool = False):
             a_cnt, n_b, -1)
         all_pair = jnp.stack([b0_p, b1_p, b2_p], axis=0).reshape(3, m_pad // 2, -1)
         all_real = _unpack_real_pairs(all_pair, m, axis=1).reshape(3, a_cnt, n_b, -1)
-        return _finish(all_real, first, z_left, z, indices, counts)
+        return _finish(all_real, first, z_left, z, indices, counts, couplings)
 
-    return jax.jit(_step_real if pair_real else _step_complex)
+    core = _run_real if pair_real else _run_complex
+    if with_coupling:
+        def _step_c(z, z_left, cells, neg_cells, t, v_loc, indices, counts, couplings):
+            return core(z, z_left, cells, neg_cells, t, v_loc, indices, counts, couplings)
+
+        return jax.jit(_step_c)
+
+    def _step(z, z_left, cells, neg_cells, t, v_loc, indices, counts):
+        return core(z, z_left, cells, neg_cells, t, v_loc, indices, counts)
+
+    return jax.jit(_step)
 
 
-def z_inversion_error(z_batch, cells, grid: tuple) -> float:
-    """Verify ``Z(G) == conj(Z(-G))`` on the G list so real-paired FFTs cannot disarm reality gates."""
-    if int(z_batch.shape[0]) == 0 or int(z_batch.shape[1]) == 0 or int(z_batch.shape[2]) == 0:
-        return 0.0
+def _inversion_partner(cells, grid: tuple) -> np.ndarray | None:
+    """Return int32 partner index mapping ``cells[i] -> -cells[i]`` in ``cells``, or ``None``."""
     grid_t = tuple(int(n) for n in grid)
     n_r = grid_t[0] * grid_t[1] * grid_t[2]
     c = np.asarray(cells, dtype=np.int32).reshape(-1)
+    if c.size == 0:
+        return np.empty(0, dtype=np.int32)
     if bool(np.any((c < 0) | (c >= n_r))):
-        return 1.0
+        return None
     neg_c = negate_box_cells(c, grid_t)
     order = np.argsort(c)
     c_sorted = c[order]
     pos = np.searchsorted(c_sorted, neg_c)
     pos_c = np.minimum(pos, c_sorted.size - 1)
     if not bool(np.all((pos < c_sorted.size) & (c_sorted[pos_c] == neg_c))):
+        return None
+    return np.ascontiguousarray(order[pos_c], dtype=np.int32)
+
+
+def _z_inversion_error_on_device(z_batch, partner):
+    """Pure traced scalar ``max |Z(G) - conj(Z(-G))| / max |Z|`` on device."""
+    peak = jnp.max(jnp.abs(z_batch))
+    diff = jnp.max(jnp.abs(z_batch - jnp.conj(jnp.take(z_batch, partner, axis=-1))))
+    return jnp.where(peak <= 1.0e-30, 0.0, diff / jnp.maximum(peak, 1.0e-30))
+
+
+@lru_cache(maxsize=4)
+def _z_inversion_error_program():
+    """On-device ``z_inversion_error`` returning 1 scalar float (zero full ``z_batch`` D2H)."""
+    return jax.jit(_z_inversion_error_on_device)
+
+
+def z_inversion_error(z_batch, cells, grid: tuple) -> float:
+    """Verify ``Z(G) == conj(Z(-G))`` on the G list so real-paired FFTs cannot disarm reality gates."""
+    if int(z_batch.shape[0]) == 0 or int(z_batch.shape[1]) == 0 or int(z_batch.shape[2]) == 0:
+        return 0.0
+    partner = _inversion_partner(cells, grid)
+    if partner is None:
         return 1.0
-    partner = order[pos_c]
+    if isinstance(z_batch, jax.Array):
+        return float(_z_inversion_error_program()(z_batch, jnp.asarray(partner)))
     z_np = np.asarray(z_batch)
     peak = float(np.max(np.abs(z_np)))
     if peak <= 1.0e-30:
@@ -657,7 +766,7 @@ def nonlocal_powers(z, cells, coupling, v_loc, *, cart, index, t=None, z_is_real
     width = tile_units((48.0 if pair_real else 112.0) * int(np.prod(grid)), nb)
     b = np.zeros((3, nb, n_s), np.float64 if pair_real else np.complex128)
     gam = np.zeros((2, nb, nb), np.complex128)
-    power_step = _power_step_program(grid, pair_real=pair_real)
+    power_step = _power_step_program(grid, pair_real=pair_real, with_coupling=False)
     indices_1 = index_dev[None]
     counts_1 = jnp.asarray([n_s], dtype=jnp.int32)
     z_left = z_dev[None]
@@ -683,11 +792,12 @@ def nonlocal_powers_batch(
     t=None,
     z_is_real: bool = False,
 ):
-    """Batched :func:`nonlocal_powers` across ``n_own`` atoms, returning device ``b_own``.
+    """Batched :func:`nonlocal_powers` across ``n_own`` atoms, returning device ``(b_own, c_own)``.
 
-    Shares one ``v_loc``/``t`` read across each ``TILE_BYTES``-bounded batch of own atoms and
-    returns ``(b_own_dev (n_own, 3*n_beta, n_s), c_own_list)`` with ``b_own_dev`` kept on
-    device (zero D2H round-trip before device gather / ``sphere_kernels``).
+    Shares one ``v_loc``/``t`` read across each ``TILE_BYTES``-bounded batch of own atoms,
+    evaluates ``_coupling_powers_jax`` directly on device inside ``_power_step_program`` (zero
+    ``gam0``/``gam1`` D2H sync), and returns stacked device arrays
+    ``(b_own_dev (n_own, 3*n_beta, n_s), c_own_dev (n_own, 3, ns, ns, 3*n_beta, 3*n_beta))``.
     """
     from runtime.tiles import TILE_BYTES, tile_units
     grid = tuple(int(n) for n in v_loc.shape)
@@ -705,7 +815,8 @@ def nonlocal_powers_batch(
     bytes_per_atom = (48.0 if pair_real else 112.0) * nb * n_r
 
     if n_own == 0:
-        return jnp.zeros((0, 3 * nb, n_s), jnp.float64), []
+        return (jnp.zeros((0, 3 * nb, n_s), jnp.float64),
+                jnp.zeros((0, 3, 1, 1, 3 * nb, 3 * nb), jnp.complex128))
 
     # Fallback to per-atom tiled path if even a single atom exceeds TILE_BYTES.
     if bytes_per_atom > float(TILE_BYTES):
@@ -716,34 +827,41 @@ def nonlocal_powers_batch(
                 cart=cart, index=indices_np[i], t=t, z_is_real=z_is_real)
             bi[:, int(counts_np[i]):] = 0.0
             b_list.append(jnp.asarray(bi))
-            c_list.append(ci)
-        return jnp.stack(b_list, axis=0), c_list
+            c_list.append(jnp.asarray(ci))
+        return jnp.stack(b_list, axis=0), jnp.stack(c_list, axis=0)
 
     neg_cells_dev = (jnp.asarray(negate_box_cells(cells, grid), dtype=jnp.int32)
                      if pair_real else cells_dev)
     a_chunk = min(n_own, tile_units(bytes_per_atom, n_own, cap_bytes=TILE_BYTES, balanced=True))
-    prog = _power_step_program(grid, pair_real=pair_real)
+    prog = _power_step_program(grid, pair_real=pair_real, with_coupling=True)
     indices_dev = jnp.asarray(indices_np)
     counts_dev = jnp.asarray(counts_np)
+    couplings_dev = (couplings if isinstance(couplings, jax.Array)
+                     else jnp.asarray(np.stack([np.asarray(c, dtype=np.complex128) for c in couplings], axis=0)))
 
-    # Run equal-sized chunks (overlapping last tile if needed) so XLA compiles only one shape.
-    b_parts: list[jax.Array] = [None] * n_own                           # type: ignore[list-item]
-    c_list: list[np.ndarray] = [None] * n_own                           # type: ignore[list-item]
+    # Fast single-batch path (zero slice / re-stack churn).
+    if a_chunk >= n_own:
+        return prog(
+            z_dev, z_dev, cells_dev, neg_cells_dev, t, v_loc,
+            indices_dev, counts_dev, couplings_dev,
+        )
+
+    # Equal-sized chunks (overlapping last tile if needed) so XLA compiles only one shape.
+    b_chunks, c_chunks = [], []
+    filled = 0
     for k in range(0, n_own, a_chunk):
         lo = min(k, n_own - a_chunk)
         hi = lo + a_chunk
         z_sl = z_dev[lo:hi]
-        b_ch, gam0_ch, gam1_ch = prog(
+        b_ch, c_ch = prog(
             z_sl, z_sl, cells_dev, neg_cells_dev, t, v_loc,
-            indices_dev[lo:hi], counts_dev[lo:hi],
+            indices_dev[lo:hi], counts_dev[lo:hi], couplings_dev[lo:hi],
         )
-        gam0_np, gam1_np = np.asarray(gam0_ch), np.asarray(gam1_ch)
-        for j in range(hi - lo):
-            idx_a = lo + j
-            if b_parts[idx_a] is None:
-                b_parts[idx_a] = b_ch[j].reshape(3 * nb, n_s)
-                c_list[idx_a] = _coupling_powers(np.asarray(couplings[idx_a]), gam0_np[j], gam1_np[j])
-    return jnp.stack(b_parts, axis=0), c_list
+        skip = filled - lo
+        b_chunks.append(b_ch if skip == 0 else b_ch[skip:])
+        c_chunks.append(c_ch if skip == 0 else c_ch[skip:])
+        filled = hi
+    return jnp.concatenate(b_chunks, axis=0), jnp.concatenate(c_chunks, axis=0)
 
 
 # Sizes of the per-atom program: local orbital functions per sphere, random vectors per
@@ -804,51 +922,57 @@ def _inverse_root(gram, keep: int):
     return u * scale[..., None, :]
 
 
-def _chol_or_eigh_whiten(gram, rhs, n: int, *, reg: float = 1.0e-14, cond_tol: float = 0.0):
-    """Whiten ``rhs (..., n, m)`` by ``gram (..., n, n)^{-1/2}`` via Cholesky + ``eigh_local`` fallback.
-
-    Falls back via a single outer ``lax.cond`` to :func:`distrib_la.eigh_local` only when
-    Cholesky is non-finite or (if ``cond_tol > 0``) ill-conditioned.
-    """
+def _chol_whiten_branchless(gram, rhs, n: int, *, reg: float = 1.0e-12):
+    """Branchless SPD Cholesky whitening ``gram^{-1/2} rhs`` (zero ``lax.cond``, zero ``eigh``)."""
     from distrib_la import tri_solve_local
     g_sym = 0.5 * (gram + jnp.swapaxes(gram, -1, -2))
     diag = jnp.abs(jnp.diagonal(g_sym, axis1=-2, axis2=-1))
     diag_max = jnp.max(diag, axis=-1)
     alive = diag_max > jnp.finfo(g_sym.dtype).tiny
     eye = jnp.eye(n, dtype=g_sym.dtype)
-    g_reg = g_sym + (reg * diag_max)[..., None, None] * eye if reg > 0.0 else g_sym
+    g_reg = g_sym + (reg * diag_max)[..., None, None] * eye
     g_safe = jnp.where(alive[..., None, None], g_reg, eye)
     chol = jnp.linalg.cholesky(g_safe)
-    ok = jnp.all(jnp.isfinite(chol))
-    if cond_tol > 0.0:
-        c_diag = jnp.diagonal(chol, axis1=-2, axis2=-1)
-        c_max = jnp.max(c_diag, axis=-1, keepdims=True)
-        ok = ok & jnp.all(jnp.where(
-            alive[..., None],
-            c_diag > cond_tol * jnp.maximum(c_max, jnp.finfo(c_diag.dtype).tiny),
-            True,
-        ))
-
-    def _fast(op):
-        rhs_, chol_, alive_, _ = op
-        q = tri_solve_local(chol_, rhs_)
-        return jnp.where(alive_[..., None, None], q, 0.0)
-
-    def _slow(op):
-        rhs_, _, _, g_ = op
-        return jnp.matmul(jnp.swapaxes(_inverse_root(g_, n), -1, -2), rhs_)
-
-    return jax.lax.cond(ok, _fast, _slow, (rhs, chol, alive, g_sym))
+    q = tri_solve_local(chol, rhs)
+    return jnp.where(alive[..., None, None], q, 0.0)
 
 
-def _orth_rows(phi, metric, n_local: int, *, exact: bool = False):
-    """Metric-orthonormalize rows ``phi (..., n_local, n_s)`` in envelope ``metric``."""
-    gram = jnp.matmul(phi * metric[..., None, :], jnp.swapaxes(phi, -1, -2))
-    return _chol_or_eigh_whiten(
-        gram, phi, n_local,
-        reg=0.0 if exact else 1.0e-14,
-        cond_tol=1.0e-6 if exact else 0.0,
-    )
+def _envelope_weights(b_batch):
+    """Square-root projector envelope ``w_env = sqrt(sum_x (b_x / ||b_x||)^2)``: ``(..., n_s)``."""
+    norm = jnp.linalg.norm(b_batch, axis=-1, keepdims=True)
+    metric = jnp.sum((b_batch / jnp.where(norm > 0.0, norm, 1.0)) ** 2, axis=-2)
+    return jnp.sqrt(jnp.maximum(metric, 0.0))
+
+
+def _b_tilde(b_batch, w_env):
+    """Envelope-divided projectors ``b_x / w_env`` (strictly bounded ``<= ||b_x||``, 0 where ``w_env==0``)."""
+    w = w_env[..., None, :]
+    return jnp.where(w > 0.0, b_batch / jnp.where(w > 0.0, w, 1.0), 0.0)
+
+
+def _orth_tilde_chol(tilde_phi, n_local: int):
+    """Branchless Cholesky re-orthonormalization of weighted rows ``tilde_phi (..., n_local, n_s)``."""
+    gram = jnp.matmul(tilde_phi, jnp.swapaxes(tilde_phi, -1, -2))
+    return _chol_whiten_branchless(gram, tilde_phi, n_local, reg=1.0e-12)
+
+
+def _orth_tilde_qr(tilde_phi, n_local: int):
+    """Branchless QR orthonormalization of weighted rows ``tilde_phi (..., n_local, n_s)``.
+
+    Exact to machine precision for full-rank, rank-deficient, ill-conditioned, ``n_s < n_local``,
+    and dead/local-only atoms with zero ``lax.cond`` and zero ``eigh_local``.
+    """
+    norm2 = jnp.sum(tilde_phi * tilde_phi, axis=(-2, -1))
+    alive = norm2 > jnp.finfo(tilde_phi.dtype).tiny
+    n_s = int(tilde_phi.shape[-1])
+    k = min(n_s, n_local)
+    q, _ = jnp.linalg.qr(jnp.swapaxes(tilde_phi, -1, -2), mode="reduced")  # (..., n_s, k)
+    q_t = jnp.swapaxes(q, -1, -2)                                          # (..., k, n_s)
+    if k < n_local:
+        pad = [(0, 0)] * q_t.ndim
+        pad[-2] = (0, n_local - k)
+        q_t = jnp.pad(q_t, pad)
+    return jnp.where(alive[..., None, None], q_t, 0.0)
 
 
 def _abs2(z):
@@ -862,11 +986,13 @@ def _sketch_omega(orb_ids, key, n_local: int, ns: int):
     )(orb_ids)
 
 
-def _weighted_orbital_rows(u, phase_k, w, unit, real_gamma: bool = False):
-    """Prepare Bloch-phased orbitals ``x``, squared weights ``wf``, sketch rows, and 2D rows."""
+def _weighted_orbital_rows(u, phase_k, w, unit, *, w_env=None, real_gamma: bool = False):
+    """Prepare Bloch-phased envelope-weighted orbitals ``x_w``, squared weights ``wf``, and 2D rows."""
     lead = u.shape[:-4]
     n_i, ns, n_s = int(u.shape[-3]), int(u.shape[-2]), int(u.shape[-1])
     x = u if (real_gamma or phase_k is None) else u * phase_k[..., None, :, None, :]
+    if w_env is not None:
+        x = x * w_env[..., None, None, None, :]
     w_pos = jnp.maximum(w, 0.0)
     scale = jnp.array([1.0, 1.0 / unit], dtype=jnp.float64)
     wf = (scale * scale)[:, None, None, None] * w_pos[None, :, None, None]
@@ -884,8 +1010,9 @@ def _weighted_orbital_rows(u, phase_k, w, unit, real_gamma: bool = False):
 @lru_cache(maxsize=8)
 def _local_sketch_program(n_local: int):
     """Initial canonical-ID random sketch step over one bounded orbital chunk."""
-    def _step(phi_acc, u_chunk, phase, k_chunk, w_chunk, id_chunk, unit, key):
-        _, _, rows, _ = _weighted_orbital_rows(u_chunk, phase[k_chunk], w_chunk, unit)
+    def _step(phi_acc, u_chunk, phase, k_chunk, w_chunk, id_chunk, w_env, unit, key):
+        _, _, rows, _ = _weighted_orbital_rows(
+            u_chunk, phase[k_chunk], w_chunk, unit, w_env=w_env)
         omega = _sketch_omega(id_chunk, key, n_local, int(u_chunk.shape[2]))
         return phi_acc + jnp.einsum("blc,bcs->ls", omega, rows)
 
@@ -894,9 +1021,9 @@ def _local_sketch_program(n_local: int):
 
 @lru_cache(maxsize=16)
 def _local_orth_program(n_local: int, exact: bool = True):
-    """Orthonormalize ``phi (n_local, n_s)`` in the projector envelope ``metric``."""
-    def _orth(phi, metric):
-        return _orth_rows(phi, metric, n_local, exact=exact)
+    """Branchless orthonormalization of envelope-weighted rows ``tilde_phi (n_local, n_s)``."""
+    def _orth(tilde_phi):
+        return _orth_tilde_qr(tilde_phi, n_local) if exact else _orth_tilde_chol(tilde_phi, n_local)
 
     return jax.jit(_orth)
 
@@ -904,53 +1031,65 @@ def _local_orth_program(n_local: int, exact: bool = True):
 @lru_cache(maxsize=4)
 def _local_power_program():
     """One subspace power-iteration accumulation step over a bounded orbital chunk."""
-    def _step(phi_acc, phi_m, u_chunk, phase, k_chunk, w_chunk, unit):
-        _, _, _, rows = _weighted_orbital_rows(u_chunk, phase[k_chunk], w_chunk, unit)
-        return phi_acc + (rows @ phi_m).T @ rows
+    def _step(phi_acc, phi_t, u_chunk, phase, k_chunk, w_chunk, w_env, unit):
+        _, _, _, rows = _weighted_orbital_rows(
+            u_chunk, phase[k_chunk], w_chunk, unit, w_env=w_env)
+        return phi_acc + (rows @ phi_t).T @ rows
 
     return jax.jit(_step, donate_argnums=(0,))
 
 
 @lru_cache(maxsize=4)
 def _local_project_program():
-    """Project one bounded orbital chunk onto ``phi`` and accumulate captured weight."""
-    def _step(caught, whole, phi_m, metric, u_chunk, phase, k_chunk, w_chunk, unit):
-        x, wf, _, _ = _weighted_orbital_rows(u_chunk, phase[k_chunk], w_chunk, unit)
-        g_chunk = x @ phi_m                                         # (2, blk, ns, n_local)
+    """Project one bounded orbital chunk onto ``tilde_phi`` and accumulate captured weight."""
+    def _step(caught, whole, phi_t, w_env, u_chunk, phase, k_chunk, w_chunk, unit):
+        x_w, wf, _, _ = _weighted_orbital_rows(
+            u_chunk, phase[k_chunk], w_chunk, unit, w_env=w_env)
+        g_chunk = x_w @ phi_t                                       # (2, blk, ns, n_local)
         c_add = jnp.sum(wf * _abs2(g_chunk))
-        w_add = jnp.sum((wf * _abs2(x)) @ metric)
+        w_add = jnp.sum(wf * _abs2(x_w))
         return caught + c_add, whole + w_add, g_chunk
 
     return jax.jit(_step, donate_argnums=(0, 1))
+
+
+def _local_functions_batched_body(
+    u_batch, pos_batch, k_crys, k_of, w_basis, orb_ids, b_batch, unit, key,
+    *, n_local: int, real_gamma: bool = False,
+):
+    """Pure traced batched local orbital compression in the envelope-weighted ``tilde_phi`` basis."""
+    a_cnt, _, n_i, ns, n_s = (int(d) for d in u_batch.shape)
+    w_env = _envelope_weights(b_batch)
+    phase_k = (None if real_gamma
+               else jnp.exp(2j * jnp.pi * jnp.einsum("kc,asc->aks", k_crys, pos_batch))[:, k_of])
+    x_w, wf, rows_sk, rows_2d = _weighted_orbital_rows(
+        u_batch, phase_k, w_basis, unit, w_env=w_env, real_gamma=real_gamma)
+    omega = _sketch_omega(orb_ids, key, n_local, ns)
+    tilde_phi = jnp.einsum("ilc,aics->als", omega[:, :, :2 * ns] if real_gamma else omega, rows_sk)
+
+    for _ in range(3):
+        tilde_phi = _orth_tilde_chol(tilde_phi, n_local)
+        phi_t = jnp.swapaxes(tilde_phi, -1, -2)
+        tilde_phi = jnp.matmul(jnp.swapaxes(jnp.matmul(rows_2d, phi_t), -1, -2), rows_2d)
+
+    tilde_phi = _orth_tilde_qr(tilde_phi, n_local)
+    phi_t = jnp.swapaxes(tilde_phi, -1, -2)
+    g = jnp.matmul(x_w.reshape(a_cnt, -1, n_s), phi_t).reshape(a_cnt, 2, n_i, ns, n_local)
+    caught = jnp.sum(wf * _abs2(g), axis=(1, 2, 3, 4))
+    whole = jnp.sum(wf * _abs2(x_w), axis=(1, 2, 3, 4))
+    left_out = jnp.where(
+        whole <= 1.0e-30, 0.0, jnp.maximum(0.0, 1.0 - caught / jnp.maximum(whole, 1.0e-30)))
+    return tilde_phi, g, left_out, w_env
 
 
 @lru_cache(maxsize=16)
 def _local_functions_batched_program(n_local: int, real_gamma: bool = False):
     """Fused single-chunk batched local orbital compression across ``a_batch`` atoms."""
     def _run(u_batch, pos_batch, k_crys, k_of, w_basis, orb_ids, b_batch, unit, key):
-        a_cnt, _, n_i, ns, n_s = (int(d) for d in u_batch.shape)
-        norm = jnp.linalg.norm(b_batch, axis=-1, keepdims=True)
-        metric = jnp.sum((b_batch / jnp.where(norm > 0.0, norm, 1.0)) ** 2, axis=-2)
-        phase_k = (None if real_gamma
-                   else jnp.exp(2j * jnp.pi * jnp.einsum("kc,asc->aks", k_crys, pos_batch))[:, k_of])
-        x, wf, rows_sk, rows_2d = _weighted_orbital_rows(
-            u_batch, phase_k, w_basis, unit, real_gamma=real_gamma)
-        omega = _sketch_omega(orb_ids, key, n_local, ns)
-        phi = jnp.einsum("ilc,aics->als", omega[:, :, :2 * ns] if real_gamma else omega, rows_sk)
-
-        for _ in range(3):
-            phi = _orth_rows(phi, metric, n_local, exact=False)
-            phi_m = jnp.swapaxes(phi * metric[:, None, :], -1, -2)
-            phi = jnp.matmul(jnp.swapaxes(jnp.matmul(rows_2d, phi_m), -1, -2), rows_2d)
-
-        phi = _orth_rows(phi, metric, n_local, exact=True)
-        phi_m = jnp.swapaxes(phi * metric[:, None, :], -1, -2)
-        g = jnp.matmul(x.reshape(a_cnt, -1, n_s), phi_m).reshape(a_cnt, 2, n_i, ns, n_local)
-        caught = jnp.sum(wf * _abs2(g), axis=(1, 2, 3, 4))
-        whole = jnp.sum(jnp.sum(wf * _abs2(x), axis=(1, 2, 3)) * metric, axis=-1)
-        left_out = jnp.where(
-            whole <= 1.0e-30, 0.0, jnp.maximum(0.0, 1.0 - caught / jnp.maximum(whole, 1.0e-30)))
-        return phi, g, left_out
+        tilde_phi, g, left_out, _ = _local_functions_batched_body(
+            u_batch, pos_batch, k_crys, k_of, w_basis, orb_ids, b_batch, unit, key,
+            n_local=n_local, real_gamma=real_gamma)
+        return tilde_phi, g, left_out
 
     return jax.jit(_run)
 
@@ -959,13 +1098,12 @@ def _stream_local_functions(u_atom, phase_dev, k_of_np, w_basis_np, orb_ids_np, 
                             key, *, n_local: int, block: int, n_s: int):
     """Stream ``u_atom (2, n_i, ns, n_s_in)`` from host in ``<= 256 MiB`` chunks.
 
-    Returns ``(phi_dev (n_local, n_s), g_dev (2, n_i, ns, n_local), left_out_float)``.
+    Returns ``(tilde_phi_dev (n_local, n_s), g_dev (2, n_i, ns, n_local), left_out_float)``.
     Avoids ever padding or transferring the full ``u_atom`` monolith to device.
     """
     n_orig, ns, n_s_in = int(u_atom.shape[1]), int(u_atom.shape[2]), int(u_atom.shape[3])
     pad_s = n_s - n_s_in
-    norm = jnp.linalg.norm(b_dev, axis=1, keepdims=True)
-    metric = jnp.sum((b_dev / jnp.where(norm > 0, norm, 1.0)) ** 2, axis=0)
+    w_env = _envelope_weights(b_dev)
     unit_dev = jnp.asarray(float(unit), dtype=jnp.float64)
     u_is_dev = isinstance(u_atom, jax.Array)
 
@@ -1013,180 +1151,330 @@ def _stream_local_functions(u_atom, phase_dev, k_of_np, w_basis_np, orb_ids_np, 
                     if isinstance(arr, jax.Array) and not arr.is_deleted():
                         arr.delete()
 
-    phi = jnp.zeros((n_local, n_s), dtype=jnp.float64)
+    tilde_phi = jnp.zeros((n_local, n_s), dtype=jnp.float64)
     for _, (u_d, k_d, w_d, id_d, _) in _iter_chunks():
-        phi = sketch_fn(phi, u_d, phase_dev, k_d, w_d, id_d, unit_dev, key)
+        tilde_phi = sketch_fn(tilde_phi, u_d, phase_dev, k_d, w_d, id_d, w_env, unit_dev, key)
 
     for _ in range(3):
-        phi = orth_reg_fn(phi, metric)
-        phi_m = (phi * metric).T
+        tilde_phi = orth_reg_fn(tilde_phi)
+        phi_t = tilde_phi.T
         phi_next = jnp.zeros((n_local, n_s), dtype=jnp.float64)
         for _, (u_d, k_d, w_d, _, _) in _iter_chunks():
-            phi_next = power_fn(phi_next, phi_m, u_d, phase_dev, k_d, w_d, unit_dev)
-        phi = phi_next
+            phi_next = power_fn(phi_next, phi_t, u_d, phase_dev, k_d, w_d, w_env, unit_dev)
+        tilde_phi = phi_next
 
-    phi = orth_exact_fn(phi, metric)
-    phi_m = (phi * metric).T
+    tilde_phi = orth_exact_fn(tilde_phi)
+    phi_t = tilde_phi.T
     caught = jnp.zeros((), dtype=jnp.float64)
     whole = jnp.zeros((), dtype=jnp.float64)
     g_chunks = []
     for _, (u_d, k_d, w_d, _, m) in _iter_chunks():
         caught, whole, g_c = proj_fn(
-            caught, whole, phi_m, metric, u_d, phase_dev, k_d, w_d, unit_dev)
+            caught, whole, phi_t, w_env, u_d, phase_dev, k_d, w_d, unit_dev)
         g_chunks.append(g_c[:, :m])
     g_dev = g_chunks[0] if len(g_chunks) == 1 else jnp.concatenate(g_chunks, axis=1)
 
     caught_f, whole_f = float(caught), float(whole)
     left_out = 0.0 if whole_f <= 1.0e-30 else max(0.0, 1.0 - caught_f / whole_f)
-    return phi, g_dev, left_out
+    return tilde_phi, g_dev, left_out
 
 
-@lru_cache(maxsize=8)
-def _atom_kernel_program(n_local: int, n_probe: int, rank: int):
-    """``K_kappa`` of one atom (2D ``phi``) or ``a_batch`` atoms (3D ``phi``) from ``g``.
+def _atom_kernel_body(
+    phi, g, w, shift, b, c, n_r,
+    *, n_local: int, n_probe: int, rank: int, phi_is_weighted: bool = False, w_env=None,
+):
+    """Pure traced body of :func:`_atom_kernel_program` and :func:`_sphere_tier_batched_program`.
 
-    Uses oversampled randomized range finding with 1 subspace power iteration (Cholesky + TRSM
-    fast path with ``lax.cond`` fallback to ``eigh_local``), reused ``gh0``/``gh``, and an
-    algebraic ``m_dim``-space test-probe residual check ``kernel_err``.  Never wraps
-    ``eigh_local`` inside ``vmap`` so CUDA HLO preserves conditional Jacobi fallback.
+    Uses branchless regularized Cholesky for ``y0_m`` (zero ``_chol_or_eigh_whiten`` ``lax.cond``),
+    picks sphere-space (``n_s <= m_dim``) vs Gram-space (``n_s > m_dim``) statically to minimize
+    FLOPs and memory, and keeps the two batched ``eigh_local`` calls outside ``vmap``.
     """
     from distrib_la import eigh_local
 
-    def _run(phi, g, w, shift, b, c, n_r):
-        batched = (phi.ndim == 3)
-        if not batched:
-            phi, g, b, c = phi[None], g[None], b[None], c[None]
-        a_cnt, n_s = int(phi.shape[0]), int(phi.shape[-1])
-        n_b, n_sets = int(b.shape[1]), int(w.shape[0])
-        n_pow = max(int(n_probe), math.ceil((int(rank) + 48) / (3 * max(1, n_sets))))
-        keys = jax.random.split(jax.random.key(7), 3)
-        d = _pair_coefficients(shift)
-        mixed = d[None, :, 0, :, None, None] * g[:, 0, None] + d[None, :, 1, :, None, None] * g[:, 1, None]
-        rest = d[None, :, 1, :, None, None] * g[:, 0, None] + d[None, :, 2, :, None, None] * g[:, 1, None]
-        density = (jnp.einsum("pi,eisa,enitb->epnstab", w, jnp.conj(g[:, 0]), mixed)
-                   + jnp.einsum("pi,eisa,enitb->epnstab", w, jnp.conj(g[:, 1]), rest))
-        f = (phi[:, :, None, :] * b[:, None, :, :]).reshape(a_cnt, -1, n_s)  # (A, m_dim, n_s)
-        m_dim = int(f.shape[1])
-        gram = jnp.matmul(f, jnp.swapaxes(f, -1, -2))                       # (A, m_dim, m_dim)
+    batched = (phi.ndim == 3)
+    if not batched:
+        phi, g, b, c = phi[None], g[None], b[None], c[None]
+        if w_env is not None:
+            w_env = w_env[None]
+    a_cnt, n_s = int(phi.shape[0]), int(phi.shape[-1])
+    n_b, n_sets = int(b.shape[1]), int(w.shape[0])
+    n_pow = max(int(n_probe), math.ceil((int(rank) + 48) / (3 * max(1, n_sets))))
+    keys = jax.random.split(jax.random.key(7), 3)
+    d = _pair_coefficients(shift)
+    mixed = d[None, :, 0, :, None, None] * g[:, 0, None] + d[None, :, 1, :, None, None] * g[:, 1, None]
+    rest = d[None, :, 1, :, None, None] * g[:, 0, None] + d[None, :, 2, :, None, None] * g[:, 1, None]
+    density = (jnp.einsum("pi,eisa,enitb->epnstab", w, jnp.conj(g[:, 0]), mixed)
+               + jnp.einsum("pi,eisa,enitb->epnstab", w, jnp.conj(g[:, 1]), rest))
+    if phi_is_weighted:
+        w_e = _envelope_weights(b) if w_env is None else w_env
+        b_eff = _b_tilde(b, w_e)
+    else:
+        b_eff = b
+    f = (phi[:, :, None, :] * b_eff[:, None, :, :]).reshape(a_cnt, -1, n_s)  # (A, m_dim, n_s)
+    m_dim = int(f.shape[1])
 
-        # Oversampled range-finder + 1 subspace power iteration h_1 = K(Q_0).
-        probe_vec = jax.random.normal(keys[1], (n_s, n_pow), f.dtype)
-        probe = jnp.matmul(f, probe_vec).reshape(a_cnt, n_local, n_b, n_pow)
-        h0 = _kernel_action_batched(density, c, probe)                      # (A, set, 3, a, x, n_pow)
-        h0_m = h0.reshape(a_cnt, n_sets * 3, m_dim, n_pow)
-        gh0 = jnp.matmul(gram[:, None], h0_m)                               # (A, set*3, m_dim, n_pow)
-        g_batch = jnp.matmul(jnp.swapaxes(h0_m, -1, -2), gh0)               # (A, set*3, n_pow, n_pow)
-        y0_m = jnp.swapaxes(
-            _chol_or_eigh_whiten(g_batch, jnp.swapaxes(gh0, -1, -2), n_pow), -1, -2)
+    # Oversampled range-finder + 1 subspace power iteration h_1 = K(Q_0).
+    probe_vec = jax.random.normal(keys[1], (n_s, n_pow), f.dtype)
+    probe = jnp.matmul(f, probe_vec).reshape(a_cnt, n_local, n_b, n_pow)
+    h0 = _kernel_action_batched(density, c, probe)                      # (A, set, 3, a, x, n_pow)
+    h0_m = h0.reshape(a_cnt, n_sets * 3, m_dim, n_pow)
+    if n_s <= m_dim:
+        f_t = jnp.swapaxes(f, -1, -2)                                   # (A, n_s, m_dim)
+        v0 = jnp.matmul(f_t[:, None], h0_m)                             # (A, set*3, n_s, n_pow)
+        g_batch = jnp.matmul(jnp.swapaxes(v0, -1, -2), v0)              # (A, set*3, n_pow, n_pow)
+        q0_t = _chol_whiten_branchless(g_batch, jnp.swapaxes(v0, -1, -2), n_pow)
+        y0_m = jnp.matmul(f[:, None], jnp.swapaxes(q0_t, -1, -2))       # (A, set*3, m_dim, n_pow)
         y0 = y0_m.reshape(a_cnt, n_sets, 3, n_local, n_b, n_pow)
         h1 = _kernel_action_per_op_batched(density, c, y0)
         size = jnp.sqrt(jnp.sum(h1**2, axis=(3, 4, 5), keepdims=True))
         h1 = h1 / jnp.where(size > 0, size, 1.0)
-        h = jnp.moveaxis(h1, (3, 4), (1, 2)).reshape(a_cnt, m_dim, -1)      # (A, m_dim, n_cols)
+        h = jnp.moveaxis(h1, (3, 4), (1, 2)).reshape(a_cnt, m_dim, -1)  # (A, m_dim, n_cols)
+        v = jnp.matmul(f_t, h)                                          # (A, n_s, n_cols)
+        inv_r2 = _inverse_root(jnp.matmul(jnp.swapaxes(v, -1, -2), v), rank)
+        basis_raw = jnp.matmul(v, inv_r2)                               # (A, n_s, rank)
+        fold = jnp.matmul(f, basis_raw)                                 # (A, m_dim, rank)
+    else:
+        gram = jnp.matmul(f, jnp.swapaxes(f, -1, -2))                   # (A, m_dim, m_dim)
+        gh0 = jnp.matmul(gram[:, None], h0_m)                           # (A, set*3, m_dim, n_pow)
+        g_batch = jnp.matmul(jnp.swapaxes(h0_m, -1, -2), gh0)           # (A, set*3, n_pow, n_pow)
+        y0_m = jnp.swapaxes(
+            _chol_whiten_branchless(g_batch, jnp.swapaxes(gh0, -1, -2), n_pow), -1, -2)
+        y0 = y0_m.reshape(a_cnt, n_sets, 3, n_local, n_b, n_pow)
+        h1 = _kernel_action_per_op_batched(density, c, y0)
+        size = jnp.sqrt(jnp.sum(h1**2, axis=(3, 4, 5), keepdims=True))
+        h1 = h1 / jnp.where(size > 0, size, 1.0)
+        h = jnp.moveaxis(h1, (3, 4), (1, 2)).reshape(a_cnt, m_dim, -1)  # (A, m_dim, n_cols)
         gh = jnp.matmul(gram, h)
         inv_r2 = _inverse_root(jnp.matmul(jnp.swapaxes(h, -1, -2), gh), rank)
-        dual = jnp.matmul(h, inv_r2)                                        # basis = f^T dual
-        fold = jnp.matmul(gh, inv_r2)                                       # f = fold basis^T
-        basis_raw = jnp.matmul(jnp.swapaxes(f, -1, -2), dual)               # (A, n_s, rank)
+        dual = jnp.matmul(h, inv_r2)                                    # basis = f^T dual
+        fold = jnp.matmul(gh, inv_r2)                                   # f = fold basis^T
+        basis_raw = jnp.matmul(jnp.swapaxes(f, -1, -2), dual)           # (A, n_s, rank)
 
-        # Independent test-probe residual check via direct sphere-space residual
-        # ||f^T h_test - basis (fold^T h_test)||_F / ||f^T h_test||_F (machine-precision floor).
-        v_test = jax.random.normal(keys[2], (n_s, _PROBE_TEST), f.dtype)
-        h_test = _kernel_action_batched(
-            density, c, jnp.matmul(f, v_test).reshape(a_cnt, n_local, n_b, _PROBE_TEST))
-        h_test_m = h_test.reshape(a_cnt, n_sets * 3, m_dim, _PROBE_TEST)
-        kv_test = jnp.matmul(jnp.swapaxes(f, -1, -2)[:, None], h_test_m)
-        c_proj = jnp.matmul(jnp.swapaxes(fold, -1, -2)[:, None], h_test_m)
-        res_test = kv_test - jnp.matmul(basis_raw[:, None], c_proj)
-        err_den = jnp.sum(kv_test ** 2, axis=(-2, -1))
-        err_num = jnp.sum(res_test ** 2, axis=(-2, -1))
-        kernel_err = jnp.sqrt(jnp.max(jnp.where(
-            err_den > 1.0e-30, err_num / jnp.maximum(err_den, 1.0e-30), 0.0), axis=-1))
+    # Independent test-probe residual check via direct sphere-space residual
+    # ||f^T h_test - basis (fold^T h_test)||_F / ||f^T h_test||_F (machine-precision floor).
+    v_test = jax.random.normal(keys[2], (n_s, _PROBE_TEST), f.dtype)
+    h_test = _kernel_action_batched(
+        density, c, jnp.matmul(f, v_test).reshape(a_cnt, n_local, n_b, _PROBE_TEST))
+    h_test_m = h_test.reshape(a_cnt, n_sets * 3, m_dim, _PROBE_TEST)
+    kv_test = jnp.matmul(jnp.swapaxes(f, -1, -2)[:, None], h_test_m)
+    c_proj = jnp.matmul(jnp.swapaxes(fold, -1, -2)[:, None], h_test_m)
+    res_test = kv_test - jnp.matmul(basis_raw[:, None], c_proj)
+    err_den = jnp.sum(kv_test ** 2, axis=(-2, -1))
+    err_num = jnp.sum(res_test ** 2, axis=(-2, -1))
+    kernel_err = jnp.sqrt(jnp.max(jnp.where(
+        err_den > 1.0e-30, err_num / jnp.maximum(err_den, 1.0e-30), 0.0), axis=-1))
 
-        fold_shape = fold.reshape(a_cnt, n_local, n_b, rank)
-        k_fold = _kernel_action_batched(density, c, fold_shape)
-        small = jnp.einsum("eaxr,epkaxq->epkrq", fold_shape, k_fold) / n_r**2
-        small = 0.5 * (small + jnp.swapaxes(small, -1, -2))
-        size = jnp.sqrt(jnp.sum(small**2, axis=(-2, -1), keepdims=True))
-        k_norm = (small / jnp.where(size > 0, size, 1.0)).reshape(a_cnt, -1, rank, rank)
-        ev, u = eigh_local(jnp.sum(jnp.matmul(k_norm, k_norm), axis=1))
-        ev, u = ev[..., ::-1], u[..., ::-1]
-        basis_out = jnp.matmul(basis_raw, u)
-        kernel_out = jnp.einsum("ear,epkab,ebq->epkrq", u, small, u)
-        fold_out = jnp.matmul(fold, u).reshape(a_cnt, n_local, n_b, rank)
-        if not batched:
-            return dict(
-                basis=basis_out[0], kernel=kernel_out[0], weight=ev[0],
-                fold=fold_out[0], kernel_err=kernel_err[0],
-            )
+    fold_shape = fold.reshape(a_cnt, n_local, n_b, rank)
+    k_fold = _kernel_action_batched(density, c, fold_shape)
+    small = jnp.einsum("eaxr,epkaxq->epkrq", fold_shape, k_fold) / n_r**2
+    small = 0.5 * (small + jnp.swapaxes(small, -1, -2))
+    size = jnp.sqrt(jnp.sum(small**2, axis=(-2, -1), keepdims=True))
+    k_norm = (small / jnp.where(size > 0, size, 1.0)).reshape(a_cnt, -1, rank, rank)
+    ev, u = eigh_local(jnp.sum(jnp.matmul(k_norm, k_norm), axis=1))
+    ev, u = ev[..., ::-1], u[..., ::-1]
+    basis_out = jnp.matmul(basis_raw, u)
+    kernel_out = jnp.einsum("ear,epkab,ebq->epkrq", u, small, u)
+    fold_out = jnp.matmul(fold, u).reshape(a_cnt, n_local, n_b, rank)
+    if not batched:
         return dict(
-            basis=basis_out, kernel=kernel_out, weight=ev,
-            fold=fold_out, kernel_err=kernel_err,
+            basis=basis_out[0], kernel=kernel_out[0], weight=ev[0],
+            fold=fold_out[0], kernel_err=kernel_err[0],
         )
+    return dict(
+        basis=basis_out, kernel=kernel_out, weight=ev,
+        fold=fold_out, kernel_err=kernel_err,
+    )
+
+
+@lru_cache(maxsize=8)
+def _atom_kernel_program(n_local: int, n_probe: int, rank: int, phi_is_weighted: bool = False):
+    """``K_kappa`` of one atom (2D ``phi``) or ``a_batch`` atoms (3D ``phi``) from ``g``."""
+    def _run(phi, g, w, shift, b, c, n_r):
+        return _atom_kernel_body(
+            phi, g, w, shift, b, c, n_r,
+            n_local=n_local, n_probe=n_probe, rank=rank, phi_is_weighted=phi_is_weighted)
 
     return jax.jit(_run)
 
 
 @dataclass(frozen=True)
-class AtomStates:
-    """What a rank keeps of its own atoms to evaluate single states later."""
+class OwnAtoms:
+    """Stacked device representation of a rank's own atoms passed to :func:`sphere_kernels`."""
 
-    own: tuple                      # global atom numbers (None: a repeat, not counted)
-    g: list                         # (2, i, spin, a): psi and (H - eps) psi in the local functions
-    fold: list                      # (a, x, r): products phi_a b_x in the kernel basis
-    c: list                         # (3, spin, spin, x, y)
-    shift: np.ndarray               # (i,): e_ref - eps
+    numbers: tuple                      # global atom numbers (None for padded slots)
+    index: np.ndarray                   # (n_own, n_s) int32
+    position: np.ndarray                # (n_own, n_s, 3) float64
+    b: jax.Array                        # (n_own, 3*n_beta, n_s) float64 or complex128
+    c: jax.Array                        # (n_own, 3, ns, ns, 3*n_beta, 3*n_beta) complex128
+
+
+@dataclass(frozen=True)
+class AtomStates:
+    """What a rank keeps of its own atoms to evaluate single states later.
+
+    ``g``, ``fold``, and ``c`` are kept stacked on device (``(n_own, ...)``) during the band
+    tail stage (spilled to host in :meth:`gw.band_tail_crystal.Crystal.to_host`), while also
+    accepting legacy per-atom lists for unit tests.
+    """
+
+    own: tuple                          # global atom numbers (None: a repeat, not counted)
+    g: object                           # (n_own, 2, i, spin, a) or list of (2, i, spin, a)
+    fold: object                        # (n_own, a, x, r) or list of (a, x, r)
+    c: object                           # (n_own, 3, spin, spin, x, y) or list
+    shift: np.ndarray                   # (i,): e_ref - eps
     n_r: int
+
+
+def _sphere_tier_metrics_body(live_mask, weight, basis, kernel, lo, kerr, tol):
+    """Pure traced cross-rank-identical tier metrics ``[not_finite, need, left_out, k_err]``."""
+    w_fin = jnp.all(jnp.where(live_mask[:, None], jnp.isfinite(weight), True))
+    b_fin = jnp.all(jnp.where(live_mask[:, None, None], jnp.isfinite(basis), True))
+    k_fin = jnp.all(jnp.where(live_mask[:, None, None, None, None], jnp.isfinite(kernel), True))
+    lo_fin = jnp.all(jnp.where(live_mask, jnp.isfinite(lo), True))
+    ke_fin = jnp.all(jnp.where(live_mask, jnp.isfinite(kerr), True))
+    not_finite = ~(w_fin & b_fin & k_fin & lo_fin & ke_fin)
+    need_per = jnp.sum(weight > (tol ** 2) * weight[:, :1], axis=1)
+    need_loc = jnp.max(jnp.where(live_mask, need_per, 1))
+    lo_loc = jnp.max(jnp.where(live_mask, lo, 0.0))
+    ke_loc = jnp.max(jnp.where(live_mask, kerr, 0.0))
+    return jnp.stack([
+        not_finite.astype(jnp.float64),
+        need_loc.astype(jnp.float64),
+        lo_loc.astype(jnp.float64),
+        ke_loc.astype(jnp.float64),
+    ])
 
 
 @lru_cache(maxsize=2)
 def _sphere_tier_metrics_program():
-    """Fused cross-rank-identical tier convergence metrics (avoids rank-divergent eager compiles)."""
-    def _run(live_mask, weight, basis, kernel, lo, kerr, tol):
-        w_fin = jnp.all(jnp.where(live_mask[:, None], jnp.isfinite(weight), True))
-        b_fin = jnp.all(jnp.where(live_mask[:, None, None], jnp.isfinite(basis), True))
-        k_fin = jnp.all(jnp.where(live_mask[:, None, None, None, None], jnp.isfinite(kernel), True))
-        lo_fin = jnp.all(jnp.where(live_mask, jnp.isfinite(lo), True))
-        ke_fin = jnp.all(jnp.where(live_mask, jnp.isfinite(kerr), True))
-        finite_all = w_fin & b_fin & k_fin & lo_fin & ke_fin
-        need_per = jnp.sum(weight > (tol ** 2) * weight[:, :1], axis=1)
-        need_loc = jnp.max(jnp.where(live_mask, need_per, 1))
-        lo_loc = jnp.max(jnp.where(live_mask, lo, 0.0))
-        ke_loc = jnp.max(jnp.where(live_mask, kerr, 0.0))
-        return jnp.stack([
-            finite_all.astype(jnp.float64),
-            need_loc.astype(jnp.float64),
-            lo_loc.astype(jnp.float64),
-            ke_loc.astype(jnp.float64),
-        ])
+    """Fused cross-rank-identical tier convergence metrics (all 4 reduce via ``max``)."""
+    return jax.jit(_sphere_tier_metrics_body)
+
+
+@lru_cache(maxsize=16)
+def _sphere_tier_batched_program(
+    n_local: int, n_probe: int, rank: int, real_gamma: bool, with_metrics: bool,
+):
+    """Single-JIT fused local orbital compression + atom kernel (+ tier metrics when 1 batch)."""
+    if with_metrics:
+        def _run_full(
+            u_batch, pos_batch, k_crys, k_of, w_basis, orb_ids, b_batch, c_batch,
+            w, shift, n_r, unit, key, live_mask, tol,
+        ):
+            tilde_phi, g_b, lo_b, w_env = _local_functions_batched_body(
+                u_batch, pos_batch, k_crys, k_of, w_basis, orb_ids, b_batch, unit, key,
+                n_local=n_local, real_gamma=real_gamma)
+            out = _atom_kernel_body(
+                tilde_phi, g_b, w, shift, b_batch, c_batch, n_r,
+                n_local=n_local, n_probe=n_probe, rank=rank,
+                phi_is_weighted=True, w_env=w_env)
+            metrics = _sphere_tier_metrics_body(
+                live_mask, out["weight"], out["basis"], out["kernel"],
+                lo_b, out["kernel_err"], tol)
+            return out["basis"], out["kernel"], out["fold"], g_b, metrics
+
+        return jax.jit(_run_full)
+
+    def _run_batch(
+        u_batch, pos_batch, k_crys, k_of, w_basis, orb_ids, b_batch, c_batch,
+        w, shift, n_r, unit, key,
+    ):
+        tilde_phi, g_b, lo_b, w_env = _local_functions_batched_body(
+            u_batch, pos_batch, k_crys, k_of, w_basis, orb_ids, b_batch, unit, key,
+            n_local=n_local, real_gamma=real_gamma)
+        out = _atom_kernel_body(
+            tilde_phi, g_b, w, shift, b_batch, c_batch, n_r,
+            n_local=n_local, n_probe=n_probe, rank=rank,
+            phi_is_weighted=True, w_env=w_env)
+        return (out["basis"], out["kernel"], out["weight"],
+                out["fold"], g_b, out["kernel_err"], lo_b)
+
+    return jax.jit(_run_batch)
+
+
+@lru_cache(maxsize=4)
+def _reduce_max_vec_program(mesh):
+    axes = tuple(mesh.axis_names)
+    return jax.jit(shard_map(
+        lambda a: jax.lax.pmax(a[0], axes)[None],
+        mesh=mesh, in_specs=P(axes), out_specs=P(), check_vma=False))
+
+
+@lru_cache(maxsize=4)
+def _reduce_sum_vec_program(mesh):
+    from lxkit import ordered_psum
+    axes = tuple(mesh.axis_names)
+    return jax.jit(shard_map(
+        lambda a: ordered_psum(a[0], axes)[None],
+        mesh=mesh, in_specs=P(axes), out_specs=P(), check_vma=False), donate_argnums=0)
+
+
+def _process_reduce_device(arr_dev: jax.Array, mesh, op: str) -> np.ndarray:
+    """Reduce a small per-process device array across ``mesh`` (``'max'`` or ``'sum'``) -> host."""
+    local_devs = list(mesh.local_devices)
+    n_local = len(local_devs)
+    ranks = max(1, int(mesh.size) // max(1, n_local))
+    if ranks == 1:
+        return np.asarray(arr_dev)
+    if n_local == 1:
+        from common.collectives import put_local_device_shards
+        axes = tuple(mesh.axis_names)
+        spec = P(axes, *((None,) * arr_dev.ndim))
+        sharded = put_local_device_shards(
+            (int(mesh.size), *arr_dev.shape), NamedSharding(mesh, spec),
+            [(local_devs[0], arr_dev[None])])
+        prog = _reduce_max_vec_program(mesh) if op == "max" else _reduce_sum_vec_program(mesh)
+        out = prog(sharded)
+        res = np.asarray(out.addressable_data(0))[0]
+        if not out.is_deleted():
+            out.delete()
+        return res
+    if op == "max":
+        from common.collectives import all_gather_processes
+        return np.max(np.asarray(all_gather_processes(np.asarray(arr_dev))), axis=0)
+    from common.collectives import psum_replicate
+    return np.asarray(psum_replicate(np.ascontiguousarray(np.asarray(arr_dev)), mesh))
+
+
+@lru_cache(maxsize=4)
+def _check_nonreal_b_program():
+    def _run(b_all):
+        nb_third = int(b_all.shape[1]) // 3
+        im_max = jnp.max(jnp.abs(b_all[:, :nb_third].imag))
+        re_max = jnp.max(jnp.abs(b_all.real))
+        return (im_max > 1.0e-6 * re_max).astype(jnp.float64)
 
     return jax.jit(_run)
 
 
 def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, weights,
                    n_s: int, unit: float = 1.0, tol: float = 1.0e-6, reduce=None, gather=None,
-                   gather_device=None, band_of=None):
+                   gather_device=None, band_of=None, gathered_index_pos=None, mesh=None):
     """``K_kappa`` of every atom for each orbital set, and what single states need.
 
-    ``atoms`` is a list of ``(number, index, position, b, c)`` for the atoms THIS rank
-    works on (number None: computed to keep the ranks in step, not counted): the points
-    of :func:`sphere_points` with the powers of :func:`nonlocal_powers` (``b`` at those
-    points) built with ``v_loc - e_ref``.  ``orbitals`` is ``(k_crys (n_k, 3), k_of (i,),
-    eps (i,), u)``; ``u[a]`` ``(2, i, n_spin, n_s)`` are ``psi`` and ``(H - eps) psi``
-    (periodic parts) at the points of own atom ``a``, zero padded to ``n_s`` points and
-    normalized to ``mean |psi|^2 = 1``.  ``weights`` ``(set, i)`` are the occupations over
-    ``N_k`` of each set; the basis serves all sets.  ``unit`` (Ry) is the edge, in which the
+    ``atoms`` is either an :class:`OwnAtoms` (already padded & stacked on device) or a list of
+    ``(number, index, position, b, c)`` for the atoms THIS rank works on (number None: computed
+    to keep the ranks in step, not counted): the points of :func:`sphere_points` with the powers
+    of :func:`nonlocal_powers` (``b`` at those points) built with ``v_loc - e_ref``.  ``orbitals``
+    is ``(k_crys (n_k, 3), k_of (i,), eps (i,), u)``; ``u[a]`` ``(2, i, n_spin, n_s)`` are ``psi``
+    and ``(H - eps) psi`` (periodic parts) at the points of own atom ``a``, zero padded to ``n_s``
+    points and normalized to ``mean |psi|^2 = 1``.  ``weights`` ``(set, i)`` are the occupations
+    over ``N_k`` of each set; the basis serves all sets.  ``unit`` (Ry) is the edge, in which the
     remainders count.  ``tol`` is the relative weight a basis may drop.
     ``reduce(number, op)`` combines the ranks ('max', 'or'), ``gather(values, numbers)``
-    collects one block per atom; None on a single process.  When ``gather_device`` is
-    supplied (``(n_own, ...) -> (n_atoms, ...)`` on device), ``basis.basis`` and ``kernels``
-    are gathered directly on device with zero CPU bounce.  ``band_of`` ``(i,)`` (optional,
-    ``-1`` on padded slots) gives canonical ``(k, band)`` PRNG keys for P-invariance.
+    collects one block per atom; None on a single process.  When ``mesh`` is supplied, tier
+    metrics are reduced in ONE 4-element device ``lax.pmax`` (zero KV-store RPCs).  When
+    ``gathered_index_pos=(index_host, pos_host)`` is supplied, skips re-gathering ``index`` and
+    ``position``.  When ``gather_device`` is supplied (``(n_own, ...) -> (n_atoms, ...)`` on
+    device), ``basis.basis`` and ``kernels`` are gathered directly on device with zero CPU bounce.
+    ``band_of`` ``(i,)`` (optional, ``-1`` on padded slots) gives canonical ``(k, band)`` PRNG
+    keys for P-invariance.
 
     Returns ``(SphereBasis, kernels (set, 3, n_at, r, r), AtomStates, worst orbital weight
     left out)``.
     """
-    reduce = reduce or (lambda a, op: a)
+    use_mesh_reduce = (mesh is not None and reduce is None)
+    reduce_fn = reduce or (lambda a, op: a)
     if gather is None:
         def gather(values, numbers):
             return np.stack([values[numbers.index(a)] for a in range(n_atoms)])
@@ -1196,7 +1484,74 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     k_of_np = np.asarray(k_of, dtype=np.int32)
     weights = np.asarray(weights, float)
     shift, n_i = e_ref - np.asarray(eps, dtype=np.float64), len(eps)
-    n_own = len(atoms)
+
+    if isinstance(atoms, OwnAtoms):
+        numbers = list(atoms.numbers)
+        n_own = len(numbers)
+        pos_padded_np = np.asarray(atoms.position, dtype=np.float64)
+        idx_padded_np = np.asarray(atoms.index, dtype=np.int32)
+        b_raw = atoms.b
+        b_is_complex = bool(jnp.iscomplexobj(b_raw) if isinstance(b_raw, jax.Array)
+                            else np.iscomplexobj(b_raw))
+        if b_is_complex:
+            b_check_dev = b_raw if isinstance(b_raw, jax.Array) else jnp.asarray(b_raw)
+            nonreal_dev = _check_nonreal_b_program()(b_check_dev)
+            nonreal_any = (bool(float(_process_reduce_device(nonreal_dev, mesh, "max")) > 0.5)
+                           if use_mesh_reduce else bool(reduce_fn(bool(float(nonreal_dev) > 0.5), "or")))
+            if nonreal_any:
+                raise ValueError(
+                    "GATE band_tail_projectors: got: projectors that are not real on the FFT grid; want: "
+                    "real ones; why: the atomic matrices assume it; fix: set w_band_tail = false and "
+                    "report the pseudopotential.")
+            b_all_dev = b_check_dev.real
+        else:
+            b_all_dev = b_raw if isinstance(b_raw, jax.Array) else jnp.asarray(b_raw, dtype=jnp.float64)
+        c_all_dev = atoms.c if isinstance(atoms.c, jax.Array) else jnp.asarray(atoms.c)
+        pads = None
+    else:
+        numbers = [x[0] for x in atoms]
+        n_own = len(atoms)
+        b_is_complex = any(
+            bool(jnp.iscomplexobj(b) if isinstance(b, jax.Array) else np.iscomplexobj(b))
+            for _, _, _, b, _ in atoms
+        )
+
+        def _is_nonreal_b(b_arr) -> bool:
+            xp = jnp if isinstance(b_arr, jax.Array) else np
+            if not xp.iscomplexobj(b_arr):
+                return False
+            nb_third = int(b_arr.shape[0]) // 3
+            return bool(xp.max(xp.abs(b_arr[:nb_third].imag)) > 1.0e-6 * xp.max(xp.abs(b_arr.real)))
+
+        # Decided together: an exception on one rank alone would leave the others waiting.
+        if b_is_complex or reduce is not None:
+            nonreal_loc = bool(any(_is_nonreal_b(b) for _, _, _, b, _ in atoms))
+            nonreal_any = (
+                bool(float(_process_reduce_device(
+                    jnp.asarray(1.0 if nonreal_loc else 0.0, dtype=jnp.float64), mesh, "max")) > 0.5)
+                if use_mesh_reduce else bool(reduce_fn(nonreal_loc, "or"))
+            )
+            if nonreal_any:
+                raise ValueError(
+                    "GATE band_tail_projectors: got: projectors that are not real on the FFT grid; want: "
+                    "real ones; why: the atomic matrices assume it; fix: set w_band_tail = false and "
+                    "report the pseudopotential.")
+
+        pads = [n_s - len(x[1]) for x in atoms]
+        pos_padded_np = np.stack([np.pad(np.asarray(x[2], dtype=np.float64), ((0, p), (0, 0)))
+                                  for x, p in zip(atoms, pads)], axis=0)
+        idx_padded_np = None
+        b_dev_list = []
+        for (_, _, _, b_arr, _), p in zip(atoms, pads):
+            if isinstance(b_arr, jax.Array):
+                br = b_arr.real if jnp.iscomplexobj(b_arr) else b_arr
+                b_dev_list.append(br if p == 0 else jnp.pad(br, ((0, 0), (0, p))))
+            else:
+                br = np.asarray(b_arr.real, dtype=np.float64)
+                b_dev_list.append(jnp.asarray(br if p == 0 else np.pad(br, ((0, 0), (0, p)))))
+        b_all_dev = jnp.stack(b_dev_list, axis=0)                       # (n_own, 3*n_beta, n_s)
+        c_all_dev = jnp.asarray(np.stack([np.asarray(x[4]) for x in atoms], axis=0))
+
     u_is_dev = isinstance(u, jax.Array)
     u0 = u[0]
     ns = int(u0.shape[2])
@@ -1223,21 +1578,6 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     else:
         orb_ids = np.arange(n_i, dtype=np.int32)
 
-    # Check projector reality without bouncing device-resident real arrays through CPU.
-    def _is_nonreal_b(b_arr) -> bool:
-        xp = jnp if isinstance(b_arr, jax.Array) else np
-        if not xp.iscomplexobj(b_arr):
-            return False
-        nb_third = int(b_arr.shape[0]) // 3
-        return bool(xp.max(xp.abs(b_arr[:nb_third].imag)) > 1.0e-6 * xp.max(xp.abs(b_arr.real)))
-
-    # Decided together: an exception on one rank alone would leave the others waiting.
-    if reduce(bool(any(_is_nonreal_b(b) for _, _, _, b, _ in atoms)), "or"):
-        raise ValueError(
-            "GATE band_tail_projectors: got: projectors that are not real on the FFT grid; want: "
-            "real ones; why: the atomic matrices assume it; fix: set w_band_tail = false and "
-            "report the pseudopotential.")
-
     w_dev = jnp.asarray(weights, dtype=jnp.float64)
     shift_dev = jnp.asarray(shift, dtype=jnp.float64)
     n_r_dev = jnp.asarray(float(n_r), dtype=jnp.float64)
@@ -1248,30 +1588,17 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     orb_ids_dev = jnp.asarray(orb_ids, dtype=jnp.int32)
     local_key = jax.random.split(jax.random.key(7), 2)[0]
     real_gamma = bool(u_is_real and float(np.max(np.abs(k_crys_np))) == 0.0)
-
-    # Prepare padded per-atom arrays once (keeping device b_arr on device when already resident).
-    pads = [n_s - len(x[1]) for x in atoms]
-    pos_padded_np = np.stack([np.pad(np.asarray(x[2], dtype=np.float64), ((0, p), (0, 0)))
-                              for x, p in zip(atoms, pads)], axis=0)
     pos_all_dev = jnp.asarray(pos_padded_np)
-    b_dev_list = []
-    for (_, _, _, b_arr, _), p in zip(atoms, pads):
-        if isinstance(b_arr, jax.Array):
-            br = b_arr.real if jnp.iscomplexobj(b_arr) else b_arr
-            b_dev_list.append(br if p == 0 else jnp.pad(br, ((0, 0), (0, p))))
-        else:
-            br = np.asarray(b_arr.real, dtype=np.float64)
-            b_dev_list.append(jnp.asarray(br if p == 0 else np.pad(br, ((0, 0), (0, p)))))
-    b_all_dev = jnp.stack(b_dev_list, axis=0)                           # (n_own, 3*n_beta, n_s)
-    c_all_dev = jnp.asarray(np.stack([np.asarray(x[4]) for x in atoms], axis=0))
     n_b_tot = int(b_all_dev.shape[1])
-    live_own = np.array([atom[0] is not None for atom in atoms], dtype=bool)
+    live_own = np.array([a is not None for a in numbers], dtype=bool)
+    live_mask_dev = jnp.asarray(live_own)
+    tol_dev = jnp.asarray(float(tol), dtype=jnp.float64)
     single_chunk = (block >= n_i)
     n_s_in = int(u0.shape[3])
+    pad_s = n_s - n_s_in
 
     def _run_tier(sizes):
         n_local, n_probe, rank = sizes
-        kernel_fn = _atom_kernel_program(n_local, n_probe, rank)
         if single_chunk:
             # Fused single-chunk batched path across a_batch own atoms (zero host bounce!).
             u_atom_bytes = elem_bytes * 2 * n_i * ns * n_s
@@ -1284,17 +1611,30 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
                 a_batch = min(a_batch, tile_units(
                     u_atom_bytes, n_own, cap_bytes=PJRT_DOUBLE_BUF_BYTES, balanced=True))
             a_batch = max(1, a_batch)
-            local_fn = _local_functions_batched_program(n_local, real_gamma=real_gamma)
 
-            basis_parts: list[jax.Array] = [None] * n_own               # type: ignore[list-item]
-            kernel_parts: list[jax.Array] = [None] * n_own              # type: ignore[list-item]
-            weight_parts: list[jax.Array] = [None] * n_own              # type: ignore[list-item]
-            fold_parts: list[jax.Array] = [None] * n_own                # type: ignore[list-item]
-            g_parts: list[jax.Array] = [None] * n_own                   # type: ignore[list-item]
-            kerr_parts: list[jax.Array] = [None] * n_own                # type: ignore[list-item]
-            lo_parts: list[jax.Array] = [None] * n_own                  # type: ignore[list-item]
+            if a_batch >= n_own:
+                # Single fused JIT for ALL own atoms + metrics: zero slices, zero stacks!
+                if u_is_dev:
+                    u_batch = u if pad_s == 0 else jnp.pad(
+                        u, ((0, 0), (0, 0), (0, 0), (0, 0), (0, pad_s)))
+                else:
+                    u_sl = np.stack([u[i] for i in range(n_own)], axis=0)
+                    if pad_s > 0:
+                        u_sl = np.pad(u_sl, ((0, 0), (0, 0), (0, 0), (0, 0), (0, pad_s)))
+                    u_batch = jnp.asarray(u_sl)
+                fused_fn = _sphere_tier_batched_program(n_local, n_probe, rank, real_gamma, True)
+                basis_d, kernel_d, fold_d, g_d, metrics_d = fused_fn(
+                    u_batch, pos_all_dev, k_crys_dev, k_of_dev,
+                    w_basis_dev, orb_ids_dev, b_all_dev, c_all_dev,
+                    w_dev, shift_dev, n_r_dev, unit_dev, local_key, live_mask_dev, tol_dev,
+                )
+                if not u_is_dev and isinstance(u_batch, jax.Array) and not u_batch.is_deleted():
+                    u_batch.delete()
+                return basis_d, kernel_d, fold_d, g_d, metrics_d
 
-            pad_s = n_s - n_s_in
+            batch_fn = _sphere_tier_batched_program(n_local, n_probe, rank, real_gamma, False)
+            b_ch, k_ch, w_ch, f_ch, g_ch, ke_ch, lo_ch = [], [], [], [], [], [], []
+            filled = 0
             for k0 in range(0, n_own, a_batch):
                 lo = min(k0, n_own - a_batch)
                 hi = lo + a_batch
@@ -1307,35 +1647,35 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
                     if pad_s > 0:
                         u_sl = np.pad(u_sl, ((0, 0), (0, 0), (0, 0), (0, 0), (0, pad_s)))
                     u_batch = jnp.asarray(u_sl)
-                phi_b, g_b, lo_b = local_fn(
+                ob, ok, ow, of, og, oke, olo = batch_fn(
                     u_batch, pos_all_dev[lo:hi], k_crys_dev, k_of_dev,
-                    w_basis_dev, orb_ids_dev, b_all_dev[lo:hi], unit_dev, local_key,
+                    w_basis_dev, orb_ids_dev, b_all_dev[lo:hi], c_all_dev[lo:hi],
+                    w_dev, shift_dev, n_r_dev, unit_dev, local_key,
                 )
                 if not u_is_dev and isinstance(u_batch, jax.Array) and not u_batch.is_deleted():
                     u_batch.delete()
-                out_b = kernel_fn(
-                    phi_b, g_b, w_dev, shift_dev, b_all_dev[lo:hi], c_all_dev[lo:hi], n_r_dev)
-                for j in range(hi - lo):
-                    idx_a = lo + j
-                    if basis_parts[idx_a] is None:
-                        basis_parts[idx_a] = out_b["basis"][j]
-                        kernel_parts[idx_a] = out_b["kernel"][j]
-                        weight_parts[idx_a] = out_b["weight"][j]
-                        fold_parts[idx_a] = out_b["fold"][j]
-                        g_parts[idx_a] = g_b[j]
-                        kerr_parts[idx_a] = out_b["kernel_err"][j]
-                        lo_parts[idx_a] = lo_b[j]
-            return (
-                jnp.stack(basis_parts, axis=0),
-                jnp.stack(kernel_parts, axis=0),
-                jnp.stack(weight_parts, axis=0),
-                jnp.stack(fold_parts, axis=0),
-                jnp.stack(g_parts, axis=0),
-                jnp.stack(kerr_parts, axis=0),
-                jnp.stack(lo_parts, axis=0),
-            )
+                skip = filled - lo
+                b_ch.append(ob if skip == 0 else ob[skip:])
+                k_ch.append(ok if skip == 0 else ok[skip:])
+                w_ch.append(ow if skip == 0 else ow[skip:])
+                f_ch.append(of if skip == 0 else of[skip:])
+                g_ch.append(og if skip == 0 else og[skip:])
+                ke_ch.append(oke if skip == 0 else oke[skip:])
+                lo_ch.append(olo if skip == 0 else olo[skip:])
+                filled = hi
+            basis_d = jnp.concatenate(b_ch, axis=0)
+            kernel_d = jnp.concatenate(k_ch, axis=0)
+            weight_d = jnp.concatenate(w_ch, axis=0)
+            fold_d = jnp.concatenate(f_ch, axis=0)
+            g_d = jnp.concatenate(g_ch, axis=0)
+            kerr_d = jnp.concatenate(ke_ch, axis=0)
+            lo_d = jnp.concatenate(lo_ch, axis=0)
+            metrics_d = _sphere_tier_metrics_program()(
+                live_mask_dev, weight_d, basis_d, kernel_d, lo_d, kerr_d, tol_dev)
+            return basis_d, kernel_d, fold_d, g_d, metrics_d
 
         # Multi-chunk bounded host-streaming fallback when u[a] exceeds device tile cap.
+        kernel_fn = _atom_kernel_program(n_local, n_probe, rank, phi_is_weighted=True)
         basis_list, kernel_list, weight_list, fold_list, g_list, kerr_list, lo_list = (
             [], [], [], [], [], [], [])
         for a in range(n_own):
@@ -1352,36 +1692,40 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
             g_list.append(g_dev)
             kerr_list.append(out_a["kernel_err"])
             lo_list.append(jnp.asarray(lo_a, dtype=jnp.float64))
-        return (
-            jnp.stack(basis_list, axis=0),
-            jnp.stack(kernel_list, axis=0),
-            jnp.stack(weight_list, axis=0),
-            jnp.stack(fold_list, axis=0),
-            jnp.stack(g_list, axis=0),
-            jnp.stack(kerr_list, axis=0),
-            jnp.stack(lo_list, axis=0),
-        )
+        basis_d = jnp.stack(basis_list, axis=0)
+        kernel_d = jnp.stack(kernel_list, axis=0)
+        weight_d = jnp.stack(weight_list, axis=0)
+        fold_d = jnp.stack(fold_list, axis=0)
+        g_d = jnp.stack(g_list, axis=0)
+        kerr_d = jnp.stack(kerr_list, axis=0)
+        lo_d = jnp.stack(lo_list, axis=0)
+        metrics_d = _sphere_tier_metrics_program()(
+            live_mask_dev, weight_d, basis_d, kernel_d, lo_d, kerr_d, tol_dev)
+        return basis_d, kernel_d, fold_d, g_d, metrics_d
 
     converged, need, left_out, k_err = False, 1, 0.0, 0.0
-    basis_dev = kernel_dev = weight_dev = fold_dev = g_all_dev = None
-    live_mask_dev = jnp.asarray(live_own)
-    tol_dev = jnp.asarray(float(tol), dtype=jnp.float64)
-    metrics_fn = _sphere_tier_metrics_program()
+    basis_dev = kernel_dev = fold_dev = g_all_dev = None
     for sizes in _SIZES:
-        basis_dev, kernel_dev, weight_dev, fold_dev, g_all_dev, kerr_dev, lo_dev = _run_tier(sizes)
-        # Single fused JIT + scalar sync per tier, identical across all ranks (even when live_own is all False).
-        metrics_np = np.asarray(metrics_fn(
-            live_mask_dev, weight_dev, basis_dev, kernel_dev, lo_dev, kerr_dev, tol_dev))
-        finite_local = bool(metrics_np[0] > 0.5)
-        if reduce(not finite_local, "or"):
+        basis_dev, kernel_dev, fold_dev, g_all_dev, metrics_dev = _run_tier(sizes)
+        if use_mesh_reduce:
+            metrics_np = _process_reduce_device(metrics_dev, mesh, "max")
+            any_nonfinite = bool(metrics_np[0] > 0.5)
+            need = int(metrics_np[1])
+            left_out = float(metrics_np[2])
+            k_err = float(metrics_np[3])
+        else:
+            metrics_np = np.asarray(metrics_dev)
+            any_nonfinite = bool(reduce_fn(bool(metrics_np[0] > 0.5), "or"))
+            if not any_nonfinite:
+                need = int(reduce_fn(int(metrics_np[1]), "max"))
+                left_out = float(reduce_fn(float(metrics_np[2]), "max"))
+                k_err = float(reduce_fn(float(metrics_np[3]), "max"))
+        if any_nonfinite:
             raise ValueError(
                 "GATE w_band_tail_orbitals: got: non-finite eigenvalue, basis, or kernel in "
                 "sphere_kernels; want: finite per-atom nonlocal kernels; why: a local eigh "
                 "or range-finder step failed numerically; fix: check pseudopotentials and "
                 "WFN occupations, or set w_band_tail = false.")
-        need = int(reduce(int(metrics_np[1]), "max"))
-        left_out = float(reduce(float(metrics_np[2]), "max"))
-        k_err = float(reduce(float(metrics_np[3]), "max"))
         if left_out <= tol and need < sizes[2] and k_err <= 10.0 * tol:
             converged = True
             break
@@ -1394,11 +1738,17 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
             "the nonlocal kernels accurately; fix: add a larger tier to "
             "band_tail_moments._SIZES or set w_band_tail = false.")
     r = min(-(-max(need, 1) // 8) * 8, sizes[2])
-    numbers = [x[0] for x in atoms]
-    idx_gathered = gather(
-        [np.pad(np.asarray(x[1], np.int64), (0, p)) for x, p in zip(atoms, pads)],
-        numbers).astype(np.int32)
-    pos_gathered = gather([pos_padded_np[i] for i in range(n_own)], numbers)
+    if gathered_index_pos is not None:
+        idx_gathered, pos_gathered = gathered_index_pos
+    else:
+        if idx_padded_np is not None:
+            idx_gathered = gather([idx_padded_np[i].astype(np.int64) for i in range(n_own)],
+                                  numbers).astype(np.int32)
+        else:
+            idx_gathered = gather(
+                [np.pad(np.asarray(x[1], np.int64), (0, p)) for x, p in zip(atoms, pads)],
+                numbers).astype(np.int32)
+        pos_gathered = gather([pos_padded_np[i] for i in range(n_own)], numbers)
     if gather_device is not None:
         basis_gathered = gather_device(basis_dev[:, :, :r])
         kernels = jnp.moveaxis(gather_device(kernel_dev[:, :, :, :r, :r]), 0, 2)
@@ -1408,13 +1758,12 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
         basis_gathered = gather([basis_np[i] for i in range(n_own)], numbers)
         kernels = np.moveaxis(gather([kernel_np[i] for i in range(n_own)], numbers), 0, 2)
     basis = SphereBasis(idx_gathered, pos_gathered, basis_gathered)
-    g_np = np.asarray(g_all_dev)
-    fold_np = np.asarray(fold_dev[:, :, :, :r])
+    # Keep AtomStates stacked on device (zero D2H copy; spilled cleanly in Crystal.to_host()).
     states = AtomStates(
         tuple(numbers),
-        [g_np[i] for i in range(n_own)],
-        [fold_np[i] for i in range(n_own)],
-        [np.asarray(x[4]) for x in atoms],
+        g_all_dev,
+        fold_dev[:, :, :, :r],
+        c_all_dev,
         shift,
         n_r,
     )
@@ -1446,27 +1795,46 @@ def _atom_values_batched_program():
     return jax.jit(_run_batch)
 
 
-def atom_state_values(pull, states: AtomStates):
+def _slice_state_seq(seq, lo: int, hi: int, n_own: int):
+    """Return ``(hi - lo, ...)`` device array from stacked device/host array or legacy list."""
+    if isinstance(seq, jax.Array):
+        return seq if (lo == 0 and hi == n_own) else seq[lo:hi]
+    if isinstance(seq, np.ndarray):
+        return jnp.asarray(seq if (lo == 0 and hi == n_own) else seq[lo:hi])
+    return jnp.asarray(np.stack(seq[lo:hi], axis=0))
+
+
+def atom_state_values(pull, states: AtomStates, *, mesh_xy=None):
     """Nonlocal part of :func:`state_values` from this rank's atoms: ``(e, i)``.
 
-    ``pull`` ``(e, 3, n_at, r, r)`` is the kernel part of :func:`closure_pull`.
+    ``pull`` ``(e, 3, n_at, r, r)`` is the kernel part of :func:`closure_pull`.  When
+    ``mesh_xy`` is supplied, reduces across process ranks directly on device via
+    ``ordered_psum`` before the single tiny ``(e, i)`` D2H transfer (skipping any host
+    ``psum_replicate`` bounce).
     """
     n_own = len(states.own)
     if n_own == 0:
+        zero_dev = jnp.zeros((int(pull.shape[0]), len(states.shift)), dtype=jnp.float64)
+        if mesh_xy is not None:
+            return _process_reduce_device(zero_dev, mesh_xy, "sum")
         return np.zeros((int(pull.shape[0]), len(states.shift)), dtype=np.float64)
     pull_dev = jnp.asarray(pull)
     shift_dev = jnp.asarray(states.shift, dtype=jnp.float64)
     idx_own = np.array([a or 0 for a in states.own], dtype=np.int32)
     live_own = np.array([1.0 if a is not None else 0.0 for a in states.own], dtype=np.float64)
     batched_fn = _atom_values_batched_program()
-    total_dev = jnp.zeros((int(pull_dev.shape[0]), len(states.shift)), dtype=jnp.float64)
     chunk = 32
+    total_dev = None
     for lo in range(0, n_own, chunk):
         hi = min(lo + chunk, n_own)
         pull_ch = jnp.moveaxis(pull_dev[:, :, jnp.asarray(idx_own[lo:hi])], 2, 0)
-        fold_ch = jnp.asarray(np.stack(states.fold[lo:hi], axis=0))
-        c_ch = jnp.asarray(np.stack(states.c[lo:hi], axis=0))
-        g_ch = jnp.asarray(np.stack(states.g[lo:hi], axis=0))
+        fold_ch = _slice_state_seq(states.fold, lo, hi, n_own)
+        c_ch = _slice_state_seq(states.c, lo, hi, n_own)
+        g_ch = _slice_state_seq(states.g, lo, hi, n_own)
         mask_ch = jnp.asarray(live_own[lo:hi])
-        total_dev = total_dev + batched_fn(pull_ch, fold_ch, c_ch, g_ch, shift_dev, mask_ch)
-    return np.asarray(total_dev) / states.n_r**2
+        part_dev = batched_fn(pull_ch, fold_ch, c_ch, g_ch, shift_dev, mask_ch)
+        total_dev = part_dev if total_dev is None else (total_dev + part_dev)
+    total_dev = total_dev / (states.n_r ** 2)
+    if mesh_xy is not None:
+        return _process_reduce_device(total_dev, mesh_xy, "sum")
+    return np.asarray(total_dev)

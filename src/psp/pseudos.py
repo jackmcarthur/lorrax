@@ -5,6 +5,7 @@ for any code that needs pseudopotentials.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import glob
 import os
 import re
@@ -15,6 +16,17 @@ import numpy as np
 from common.log import get_logger, message
 
 log = get_logger(__name__)
+
+# Process-local bounded LRU cache of parsed & normalized UPF dataclasses (pure
+# host Python/NumPy objects — zero JAX device arrays), keyed by
+# (abspath, st_mtime_ns, st_size, st_ino).
+_UPF_PARSE_CACHE_MAX = 64
+_UPF_PARSE_CACHE: OrderedDict[tuple[str, int, int, int], tuple[str, object]] = OrderedDict()
+
+
+def clear_upf_cache() -> None:
+    """Clear the process-local parsed UPF cache."""
+    _UPF_PARSE_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -64,10 +76,21 @@ def load_pseudopotentials(work_dir: str = ".") -> dict:
     pseudos = {}
     for upf_file in sorted(upf_files):
         try:
-            pseudo = load_upf(upf_file)
-            pseudo = normalize_dataclass(pseudo)
-            setattr(pseudo, "_source_path", upf_file)
-            element = pseudo.pp_header.element.strip()
+            abs_path = os.path.abspath(upf_file)
+            st = os.stat(abs_path)
+            cache_key = (abs_path, st.st_mtime_ns, st.st_size, st.st_ino)
+            cached = _UPF_PARSE_CACHE.get(cache_key)
+            if cached is not None:
+                _UPF_PARSE_CACHE.move_to_end(cache_key)
+                element, pseudo = cached
+            else:
+                pseudo = load_upf(abs_path)
+                pseudo = normalize_dataclass(pseudo)
+                setattr(pseudo, "_source_path", abs_path)
+                element = pseudo.pp_header.element.strip()
+                _UPF_PARSE_CACHE[cache_key] = (element, pseudo)
+                if len(_UPF_PARSE_CACHE) > _UPF_PARSE_CACHE_MAX:
+                    _UPF_PARSE_CACHE.popitem(last=False)
             pseudos[element] = pseudo
         except Exception as e:
             log.warning(

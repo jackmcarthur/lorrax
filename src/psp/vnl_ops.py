@@ -77,7 +77,11 @@ class CompactVNLCoupling:
 
 
 def _classify_channel_coupling(E_np: np.ndarray, nbeta: int, msize: int):
-    """Exact-zero algebraic classification of one ``(ns, ns, R_ch, R_ch)`` block."""
+    """Exact-zero algebraic classification of one ``(ns, ns, R_ch, R_ch)`` block.
+
+    Returns ``(kind, fast_mat_np)`` as pure NumPy arrays so callers can build
+    tiled diagonal vectors without a GPU H2D → D2H → H2D bounce.
+    """
     ns = int(E_np.shape[0])
     R_ch = int(E_np.shape[2])
     is_real = bool(np.all(E_np.imag == 0.0))
@@ -94,7 +98,7 @@ def _classify_channel_coupling(E_np: np.ndarray, nbeta: int, msize: int):
             d_rs = np.stack(
                 [np.diag(E_np[s, s].real) for s in range(ns)], axis=1
             ).astype(np.float64, copy=False)  # (R_ch, ns)
-            return "diag_real", jnp.asarray(d_rs, dtype=jnp.float64)
+            return "diag_real", np.ascontiguousarray(d_rs, dtype=np.float64)
 
         # Check spin-identical and m-diagonal/m-independent: D_beta (x) I_m (x) I_s.
         spin_same = (ns == 1) or bool(np.array_equal(E_np[0, 0].real, E_np[1, 1].real))
@@ -105,8 +109,7 @@ def _classify_channel_coupling(E_np: np.ndarray, nbeta: int, msize: int):
             if bool(np.all(m_off == 0.0)):
                 D0 = E4[:, 0, :, 0]
                 if all(bool(np.array_equal(E4[:, m, :, m], D0)) for m in range(1, msize)):
-                    return "real_spin_diag_m_diag", jnp.asarray(
-                        np.ascontiguousarray(D0, dtype=np.float64), dtype=jnp.float64)
+                    return "real_spin_diag_m_diag", np.ascontiguousarray(D0, dtype=np.float64)
 
     # Check beta-diagonal SOC (standard ONCV FR without off-diagonal PP_DIJ).
     if nbeta > 1 and nbeta * msize == R_ch:
@@ -121,20 +124,20 @@ def _classify_channel_coupling(E_np: np.ndarray, nbeta: int, msize: int):
                     dtype=np.complex128)
                 for b in range(nbeta)
             ]
-            return "beta_diag_soc", jnp.asarray(np.stack(blocks, axis=0), dtype=jnp.complex128)
+            return "beta_diag_soc", np.stack(blocks, axis=0)
 
     # General dense channel block with fused (r, s) and (q, t) axes.
     E_rs = np.ascontiguousarray(
         E_np.transpose(2, 0, 3, 1).reshape(R_ch * ns, R_ch * ns),
         dtype=np.complex128)
-    return "full", jnp.asarray(E_rs, dtype=jnp.complex128)
+    return "full", E_rs
 
 
 def compact_vnl_coupling(setup):
     """Plan the ordinary VNL action from authenticated coupled row metadata."""
     max_rows = max((ch.R for ch in setup.channels), default=1)
     blocks = _coupled_projector_row_blocks(setup, max_rows)
-    groups, fast_mats, spans, kinds, dims = [], [], [], [], []
+    groups_np, fast_mats_np, spans, kinds, dims = [], [], [], [], []
     diag_chunks = []
     all_diag_real = True
     is_hermitian = True
@@ -156,16 +159,20 @@ def compact_vnl_coupling(setup):
             herm_err = float(np.max(np.abs(E - np.conj(E.transpose(1, 0, 3, 2)))))
             if herm_err > 1e-13 * max(scale, 1.0):
                 is_hermitian = False
-        kind, fast_mat = _classify_channel_coupling(E, int(ch.nbeta), int(ch.msize))
-        groups.append(jnp.asarray(E, dtype=jnp.complex128))
-        fast_mats.append(fast_mat)
+        kind, fast_mat_np = _classify_channel_coupling(E, int(ch.nbeta), int(ch.msize))
+        groups_np.append(E)
+        fast_mats_np.append(fast_mat_np)
         spans.append((rows[0][0], rows[-1][1]))
         kinds.append(kind)
         dims.append((len(rows), int(ch.nbeta), int(ch.msize), int(ch.R)))
         if kind == "diag_real":
-            diag_chunks.append(np.tile(np.asarray(fast_mat, dtype=np.float64), (len(rows), 1)))
+            diag_chunks.append(np.tile(fast_mat_np, (len(rows), 1)))
         else:
             all_diag_real = False
+
+    # Single host -> device transfer per output array (zero D2H round-trips).
+    groups = tuple(jnp.asarray(E, dtype=jnp.complex128) for E in groups_np)
+    fast_mats = tuple(jnp.asarray(m) for m in fast_mats_np)
     if all_diag_real and int(setup.total_R) > 0:
         diag_real_all = jnp.asarray(np.concatenate(diag_chunks, axis=0), dtype=jnp.float64)
     elif all_diag_real and int(setup.total_R) == 0:
@@ -173,8 +180,8 @@ def compact_vnl_coupling(setup):
     else:
         diag_real_all = None
     return CompactVNLCoupling(
-        groups=tuple(groups),
-        fast_mats=tuple(fast_mats),
+        groups=groups,
+        fast_mats=fast_mats,
         diag_real_all=diag_real_all,
         spans=tuple(spans),
         kinds=tuple(kinds),
@@ -754,6 +761,40 @@ def gaunt_upf_gate(pseudos, wfn=None, *, soc: bool, nspinor: int,
     return stamped
 
 
+@functools.partial(jax.jit, static_argnames=("need_derivs", "compute_contact"))
+def _reduce_projector_tables_jit(
+    F_cat: jax.Array,
+    H_cat: jax.Array | None,
+    Gpp_cat: jax.Array | None,
+    flat_idx: jax.Array,
+    q_dev: jax.Array,
+    l_i32: jax.Array,
+    origins: jax.Array,
+    *,
+    need_derivs: bool,
+    compute_contact: bool,
+):
+    """Fused GPU reduction of ``F_l(q) -> G_l(q) = F_l(q)/q^l`` (+ optional ``G'_l``, ``G''_l``)."""
+    F_all = jnp.take(F_cat, flat_idx, axis=0).astype(jnp.float64)
+    q_pos = q_dev > 0.0
+    q_safe = jnp.where(q_pos, q_dev, 1.0)
+    is_l0 = (l_i32 == 0)[:, None]
+    ql_all = q_safe[None, :] ** l_i32.astype(jnp.float64)[:, None]
+    G_table = jnp.where(
+        is_l0, F_all, jnp.where(q_pos[None, :], F_all / ql_all, origins[:, None]))
+    if need_derivs:
+        H_all = jnp.take(H_cat, flat_idx, axis=0).astype(jnp.float64)
+        Gp_table = jnp.where(
+            is_l0, -H_all, jnp.where(q_pos[None, :], -H_all / ql_all, 0.0))
+    else:
+        Gp_table = None
+    if compute_contact:
+        Gpp_table = jnp.take(Gpp_cat, flat_idx, axis=0).astype(jnp.float64)
+    else:
+        Gpp_table = None
+    return G_table, Gp_table, Gpp_table
+
+
 def build_vnl_setup(
     wfn, sym=None, meta=None, pseudos=None,
     n_q: int | None = None,
@@ -761,6 +802,8 @@ def build_vnl_setup(
     q_max: float | None = None,
     compute_contact: bool = False,
     derivatives: bool = True,
+    build_compact: bool = True,
+    species_list=None,
     print_fn=None,
 ) -> VNLSetup:
     """Build k-independent VNL data: radial tables, channel metadata.
@@ -784,6 +827,14 @@ def build_vnl_setup(
         Build ``Gp_table`` (``H_{l+1}`` derivative Hankel).  Pass ``False``
         from callers that never compute ``dZ`` (``kin_ion``, ``kpm_dos``,
         ``run_nscf``) to skip the ``l+1`` radial pass.
+    build_compact : bool
+        Build ``E_compact`` (:class:`CompactVNLCoupling`, default ``True``).
+        Callers that never consume ``E_compact`` (and set
+        ``compute_contact=False``) may pass ``False`` to skip coupling setup;
+        :func:`preferred_coupling` still constructs it lazily on demand.
+    species_list : list[SpeciesData], optional
+        Pre-extracted species list from ``psp.species.extract_species(pseudos)``
+        to avoid re-extracting radial data from UPF dataclasses.
 
     j-RESOLVED vs j-AVERAGED projectors are read from QE's
     ``<spinorbit>`` (:func:`resolve_soc_mode`); there is no ``soc`` input.
@@ -840,18 +891,18 @@ def build_vnl_setup(
         n_q = max(400, int(np.ceil(q_max / 5.0e-3)) + 1)
 
     # Filter species with natoms > 0 BEFORE running any radial Hankel transform.
-    all_species = extract_species(pseudos)
+    all_species = extract_species(pseudos) if species_list is None else list(species_list)
     all_natoms, all_tau, _ = build_atom_species_map(wfn, all_species)
     live_indices = [isp for isp in range(len(all_species))
                     if int(all_natoms[isp]) > 0]
-    species_list = [all_species[isp] for isp in live_indices]
+    live_species = [all_species[isp] for isp in live_indices]
     species_natoms = [int(all_natoms[isp]) for isp in live_indices]
     species_tau = [all_tau[isp, :int(all_natoms[isp])] for isp in live_indices]
 
     compute_contact = bool(compute_contact)
     need_derivs = bool(derivatives) or compute_contact
     tables = build_all_tables(
-        species_list, q_max, n_q,
+        live_species, q_max, n_q,
         projectors=True,
         include_vloc=False,
         derivatives=need_derivs,
@@ -860,24 +911,21 @@ def build_vnl_setup(
     )
     dq = float(tables["dq"])
     q_dev = tables["q_device"]
-    q_pos = q_dev > 0.0
-    q_safe = jnp.where(q_pos, q_dev, 1.0)
 
     # ── E blocks: the ONLY soc-dependent piece of the whole setup ──
-    live = [sp.element for sp in species_list]
+    live = [sp.element for sp in live_species]
     E_by_el = {el: build_E_blocks_full(pseudos[el], soc=soc_resolved)
                for el in live}
 
-    # Build channels and batched G_l/G'_l tables directly on device (one vectorized op).
+    # Build channels and flat indices in pure Python/NumPy, then reduce tables in ONE JIT.
     channels: list[ChannelMeta] = []
-    F_blocks: list[jax.Array] = []
-    H_blocks: list[jax.Array] = []
-    Gpp_blocks: list[jax.Array] = []
+    flat_idx_list: list[int] = []
     l_list: list[int] = []
     origin_list: list[float] = []
     beta_idx = 0
+    sp_proj_offset = 0
 
-    for isp, sp in enumerate(species_list):
+    for isp, sp in enumerate(live_species):
         natoms = species_natoms[isp]
         tau = species_tau[isp]
         E_blocks = E_by_el[sp.element]
@@ -894,12 +942,7 @@ def build_vnl_setup(
             nbeta = len(proj_ids)
             msize = 2 * l + 1
             R = nbeta * msize
-            idx_arr = jnp.asarray(proj_ids, dtype=jnp.int32)
-            F_blocks.append(tables["proj_tables"][isp][idx_arr])
-            if need_derivs:
-                H_blocks.append(tables["deriv_tables"][isp][idx_arr])
-            if compute_contact:
-                Gpp_blocks.append(tables["second_deriv_tables"][isp][idx_arr])
+            flat_idx_list.extend(sp_proj_offset + int(ip) for ip in proj_ids)
             l_list.extend([l] * nbeta)
             origin_list.extend([float(tables["reduced_origins"][isp][ip]) for ip in proj_ids])
             channels.append(ChannelMeta(
@@ -908,25 +951,30 @@ def build_vnl_setup(
                 natoms=natoms,
             ))
             beta_idx += nbeta
+        sp_proj_offset += int(sp.n_proj)
 
-    if F_blocks:
-        F_all = jnp.concatenate(F_blocks, axis=0).astype(jnp.float64)
-        l_col = jnp.asarray(l_list, dtype=jnp.float64)[:, None]
-        is_l0 = (jnp.asarray(l_list, dtype=jnp.int32) == 0)[:, None]
-        ql_all = q_safe[None, :] ** l_col
-        origins_dev = jnp.asarray(origin_list, dtype=jnp.float64)[:, None]
-        G_table = jnp.where(
-            is_l0, F_all, jnp.where(q_pos[None, :], F_all / ql_all, origins_dev))
+    if flat_idx_list:
+        proj_list = tables["proj_tables"]
+        F_cat = proj_list[0] if len(proj_list) == 1 else jnp.concatenate(proj_list, axis=0)
         if need_derivs:
-            H_all = jnp.concatenate(H_blocks, axis=0).astype(jnp.float64)
-            Gp_table = jnp.where(
-                is_l0, -H_all, jnp.where(q_pos[None, :], -H_all / ql_all, 0.0))
+            deriv_list = tables["deriv_tables"]
+            H_cat = deriv_list[0] if len(deriv_list) == 1 else jnp.concatenate(deriv_list, axis=0)
         else:
-            Gp_table = None
+            H_cat = None
         if compute_contact:
-            Gpp_table = jnp.concatenate(Gpp_blocks, axis=0).astype(jnp.float64)
+            sec_list = tables["second_deriv_tables"]
+            Gpp_cat = sec_list[0] if len(sec_list) == 1 else jnp.concatenate(sec_list, axis=0)
         else:
-            Gpp_table = None
+            Gpp_cat = None
+        G_table, Gp_table, Gpp_table = _reduce_projector_tables_jit(
+            F_cat, H_cat, Gpp_cat,
+            jnp.asarray(flat_idx_list, dtype=jnp.int32),
+            q_dev,
+            jnp.asarray(l_list, dtype=jnp.int32),
+            jnp.asarray(origin_list, dtype=jnp.float64),
+            need_derivs=need_derivs,
+            compute_contact=compute_contact,
+        )
     else:
         G_table = jnp.zeros((0, n_q), dtype=jnp.float64)
         Gp_table = jnp.zeros((0, n_q), dtype=jnp.float64) if need_derivs else None
@@ -985,7 +1033,8 @@ def build_vnl_setup(
         dtype=jnp.complex128)
 
     # E_super is NOT built eagerly (O(N_atom^2) memory bomb at 1k atoms).
-    # E_compact is mandatory everywhere; build_dense_E_super(setup) exists on demand.
+    # E_compact is built by default; callers that never use it may pass
+    # build_compact=False (unless compute_contact=True requires its fingerprint).
     uniform_gauge_fingerprint = ""
     setup = VNLSetup(
         channels=channels,
@@ -1012,7 +1061,8 @@ def build_vnl_setup(
         eigts_x=eigts_x, eigts_y=eigts_y, eigts_z=eigts_z,
         eigts_half=eigts_half,
     )
-    setup.E_compact = compact_vnl_coupling(setup)
+    if build_compact or compute_contact:
+        setup.E_compact = compact_vnl_coupling(setup)
 
     # ── say HOW the mode was decided (one line, report-block ready) ──
     if not any(pseudo_has_j_channels(pseudos[el]) for el in live):

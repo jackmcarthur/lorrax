@@ -189,7 +189,6 @@ def test_levels_of_a_metal(sodium, monkeypatch, caplog):
 
 def test_a_metal_is_rebuilt_from_the_density_of_its_dft_run(sodium, cpu_mesh_1x1):
     """``<H - eps>`` vanishes with the smeared density and not with one electron too many."""
-    pytest.importorskip("jax_xc")
     from gw.band_tail_crystal import Levels, build_crystal
     wfn, energy, scf = sodium
     meta = SimpleNamespace(sys_dim=3, fft_grid=tuple(int(n) for n in wfn.fft_grid))
@@ -647,3 +646,103 @@ def test_gamma_real_pairing_device_u_host_cache_and_gather_device(monkeypatch, c
         crys.to_device(cpu_mesh_1x1)
         np.testing.assert_array_equal(np.asarray(crys.hamiltonian[0]), host_meta)
         np.testing.assert_array_equal(np.asarray(crys.hamiltonian[1]), np.ones(4))
+
+
+def test_r2_lane5_orbital_dev_cache_atom_states_spill_and_couplings_is_real(
+        monkeypatch, cpu_mesh_1x1, cpu_mesh_2x2):
+    """Verify OrbitalBlocks device cache lifecycle, Crystal spill/restore/release of device-stacked
+    AtomStates, Projectors.couplings_is_real zero-sync metadata, and atom_state_values(mesh_xy=)."""
+    import common.collectives as collectives
+    from common.collectives import is_host_spill
+    from gw.band_tail_crystal import Crystal, Levels
+    from gw.band_tail_orbitals import OrbitalBlocks
+
+    rng = np.random.default_rng(505)
+    grid = (6, 6, 6)
+    n_r = int(np.prod(grid))
+    gx = np.fft.fftfreq(grid[0], 1.0 / grid[0]).astype(int)
+    gy = np.fft.fftfreq(grid[1], 1.0 / grid[1]).astype(int)
+    gz = np.fft.fftfreq(grid[2], 1.0 / grid[2]).astype(int)
+    Gx, Gy, Gz = np.meshgrid(gx, gy, gz, indexing="ij")
+    inside = (np.abs(Gx) <= 1) & (np.abs(Gy) <= 1) & (np.abs(Gz) <= 1)
+    flat_idx = np.flatnonzero(inside.ravel()).astype(np.int32)
+    n_b, width = 4, 2
+    psi_r = rng.standard_normal((n_b, 1, *grid))
+    c_box = np.fft.fftn(psi_r, axes=(-3, -2, -1), norm="forward")
+    c_box[:, :, ~inside] = 0.0
+    coeff_all = c_box.reshape(n_b, 1, n_r)[:, :, flat_idx]
+    energy = rng.uniform(-1.0, 1.0, size=(1, n_b))
+    occ = rng.uniform(0.2, 1.0, size=(1, n_b))
+
+    n_at, n_beta, n_s = 2, 2, 10
+    p_idx = np.stack([np.arange(0, n_s), np.arange(10, 10 + n_s)]).astype(np.int32)
+    beta = rng.standard_normal((n_at, n_beta, n_s))
+    m = rng.standard_normal((n_at, n_beta, n_beta))
+    coup_real = (0.5 * (m + np.swapaxes(m, -1, -2)))[:, None, None].astype(np.complex128)
+    coup_cplx = coup_real + 0.1j * (m - np.swapaxes(m, -1, -2))[:, None, None]
+    cov = jnp.asarray(btm.cover_table(p_idx, [n_s, n_s], n_r))
+
+    proj_cached = btm.Projectors(
+        jnp.asarray(p_idx), jnp.zeros((n_at, n_s, 3)), jnp.asarray(beta),
+        jnp.asarray(coup_real), cov, couplings_is_real=True)
+    proj_cached_false = btm.Projectors(
+        jnp.asarray(p_idx), jnp.zeros((n_at, n_s, 3)), jnp.asarray(beta),
+        jnp.asarray(coup_cplx), cov, couplings_is_real=False)
+    proj_uncached_cplx = btm.Projectors(
+        jnp.asarray(p_idx), jnp.zeros((n_at, n_s, 3)), jnp.asarray(beta),
+        jnp.asarray(coup_cplx), cov)
+    # 5-tuple unpacking & 5-leaf pytree invariant preserved on Projectors dataclass.
+    a0, a1, a2, a3, a4 = proj_cached
+    assert len(jax.tree.leaves(proj_cached)) == 5 and a0 is proj_cached.index and a4 is proj_cached.cover
+
+    cart = np.eye(3, dtype=np.float64)
+    ham = btm.Hamiltonian(btm.box_momenta_device(grid, cart), jnp.asarray(cart),
+                          jnp.asarray(rng.standard_normal(grid)), proj_cached)
+    blocks = OrbitalBlocks(
+        cpu_mesh_1x1, grid, np.zeros((1, 3)), energy, flat_idx[None],
+        width, 2, np.zeros(n_b, dtype=int), np.arange(n_b, dtype=int))
+    blocks.own = [(0, coeff_all[:width]), (0, coeff_all[width:])]
+    assert blocks._can_pair_real_gamma(ham) is True
+    assert blocks._can_pair_real_gamma(btm.Hamiltonian(ham.g_cart, ham.cart, ham.v_loc, proj_cached_false)) is False
+    assert blocks._can_pair_real_gamma(btm.Hamiltonian(ham.g_cart, ham.cart, ham.v_loc, proj_uncached_cplx)) is False
+
+    # Running density populates device cache once; tables reuses it; to_host frees it cleanly.
+    rho = blocks.density(occ, 10.0, 2.0)
+    assert blocks._dev_own is not None and not blocks._dev_own.is_deleted()
+    dev_own_ref = blocks._dev_own
+    dev_idx_ref = blocks._dev_compact_index[0]
+    theta, _, _ = blocks.tables(occ[None], ham, n_at_padded=n_at)
+    assert blocks._dev_own is dev_own_ref  # reused across density -> tables
+
+    # Device-stacked AtomStates spill to host in to_host(), restore in to_device(), free in release().
+    g_dev = jnp.asarray(rng.standard_normal((n_at, 2, n_b, 1, 4)) + 1j * rng.standard_normal((n_at, 2, n_b, 1, 4)))
+    fold_dev = jnp.asarray(rng.standard_normal((n_at, 4, 3 * n_beta, 3)))
+    c_dev = jnp.asarray(rng.standard_normal((n_at, 3, 1, 1, 3 * n_beta, 3 * n_beta)) + 0j)
+    shift = rng.standard_normal(n_b)
+    states = btm.AtomStates((0, 1), g_dev, fold_dev, c_dev, shift, n_r)
+    pull_k = jnp.asarray(rng.standard_normal((2, 3, n_at, 3, 3)))
+    ref_vals = btm.atom_state_values(pull_k, states)
+    got_mesh_vals = btm.atom_state_values(pull_k, states, mesh_xy=cpu_mesh_2x2)
+    np.testing.assert_allclose(got_mesh_vals, ref_vals, rtol=1e-13, atol=1e-13)
+
+    levels = Levels(energy, energy, occ, occ, None, 0.5, 2.0, n_b, n_b, 2.0)
+    crys = Crystal(grid, levels, blocks, ham, None, [], states, 1.5)
+    # Simulate non-CPU accelerator spill so spill_to_host actually detaches & deletes device buffers.
+    with monkeypatch.context() as mp:
+        mp.setattr(collectives, "_is_cpu_array", lambda _a: False)
+        parked = crys.to_host()
+    assert parked > int(g_dev.nbytes + fold_dev.nbytes + c_dev.nbytes)
+    assert dev_own_ref.is_deleted() and dev_idx_ref.is_deleted()
+    assert is_host_spill(crys.atom_states.g) and is_host_spill(crys.atom_states.fold)
+    assert g_dev.is_deleted() and fold_dev.is_deleted() and c_dev.is_deleted()
+
+    crys.to_device(cpu_mesh_1x1)
+    assert isinstance(crys.atom_states.g, jax.Array) and not crys.atom_states.g.is_deleted()
+    got_restored = btm.atom_state_values(pull_k, crys.atom_states, mesh_xy=cpu_mesh_1x1)
+    np.testing.assert_allclose(got_restored, ref_vals, rtol=1e-13, atol=1e-13)
+    # Blocks lazily re-upload and match density after to_host -> to_device.
+    np.testing.assert_allclose(crys.blocks.density(occ, 10.0, 2.0), rho, rtol=1e-13)
+    g_rest = crys.atom_states.g
+    dev_own_rest = crys.blocks._dev_own
+    crys.release()
+    assert g_rest.is_deleted() and dev_own_rest.is_deleted() and crys.atom_states is None

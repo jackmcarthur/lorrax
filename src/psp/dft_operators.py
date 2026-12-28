@@ -473,29 +473,27 @@ def _T_diag_from_G(
     return T_diag, Gx, Gy, Gz
 
 
-@functools.partial(jax.jit, static_argnames=("truncation_2d",))
-def compute_V_H_and_V_xc(
+def _compute_V_H_and_V_xc_impl(
     rho_val: jax.Array,
     rho_core: jax.Array | None,
     rhog_core: jax.Array | None,
-    G_cart: jax.Array,
+    G_cart: jax.Array | None,
     bdot: jax.Array,
     bvec: jax.Array,
     blat: float | jax.Array,
     *,
     truncation_2d: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Compute V_H and V_xc.  Returns (V_H_r, V_xc_r) both (nx, ny, nz) in Ry.
-
-    Uses PBE by default.  For a different functional, call compute_V_xc
-    from psp.xc directly.  When ``rho_core`` or ``rhog_core`` is ``None``
-    (no NLCC), skips the two core FFTs and reuses ``rho_G_ortho * sqrt(N)``.
-    """
+    """Unwrapped implementation shared by ``compute_V_H_and_V_xc`` and fused ``V_scf``."""
     from psp.xc import compute_V_xc, pbe_functional
 
     fft_grid = tuple(int(s) for s in rho_val.shape)
     full = SphereBoxPlan.full(fft_grid)
     n_tot = float(fft_grid[0] * fft_grid[1] * fft_grid[2])
+
+    if G_cart is None:
+        B = jnp.asarray(bvec, dtype=jnp.float64) * jnp.asarray(blat, dtype=jnp.float64)
+        G_cart = fft_box_g_cart(fft_grid, B, device=True, layout="channels_last")
 
     # ── V_H via Poisson ──
     rho_G_ortho = full.rbox_to_compact(rho_val.astype(jnp.complex128), norm='ortho')
@@ -520,12 +518,58 @@ def compute_V_H_and_V_xc(
 
 
 @functools.partial(jax.jit, static_argnames=("truncation_2d",))
-def compute_V_H_and_V_xc_noncollinear(
+def compute_V_H_and_V_xc(
+    rho_val: jax.Array,
+    rho_core: jax.Array | None,
+    rhog_core: jax.Array | None,
+    G_cart: jax.Array,
+    bdot: jax.Array,
+    bvec: jax.Array,
+    blat: float | jax.Array,
+    *,
+    truncation_2d: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute V_H and V_xc.  Returns (V_H_r, V_xc_r) both (nx, ny, nz) in Ry.
+
+    Uses PBE by default.  For a different functional, call compute_V_xc
+    from psp.xc directly.  When ``rho_core`` or ``rhog_core`` is ``None``
+    (no NLCC), skips the two core FFTs and reuses ``rho_G_ortho * sqrt(N)``.
+    """
+    return _compute_V_H_and_V_xc_impl(
+        rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
+        truncation_2d=truncation_2d)
+
+
+@functools.partial(jax.jit, static_argnames=("truncation_2d",))
+def compute_V_scf_from_V_loc(
+    V_loc_r: jax.Array,
+    rho_val: jax.Array,
+    rho_core: jax.Array | None,
+    rhog_core: jax.Array | None,
+    G_cart: jax.Array | None,
+    bdot: jax.Array,
+    bvec: jax.Array,
+    blat: float | jax.Array,
+    *,
+    truncation_2d: bool = False,
+) -> jax.Array:
+    """Single-JIT fused ``V_scf = V_loc + V_H + V_xc`` (zero eager dispatches).
+
+    When ``G_cart`` is ``None``, builds ``G_cart`` inside the same JIT from
+    ``bvec * blat``.
+    """
+    V_H_r, V_xc_r = _compute_V_H_and_V_xc_impl(
+        rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
+        truncation_2d=truncation_2d)
+    return jnp.asarray(V_loc_r, dtype=jnp.float64) + V_H_r + V_xc_r
+
+
+def _compute_V_H_and_V_xc_noncollinear_impl(
     rho_val: jax.Array,
     rho_core: jax.Array | None,
     rhog_core: jax.Array | None,
     mag: jax.Array,
-    G_cart: jax.Array,
+    G_cart: jax.Array | None,
     bdot: jax.Array,
     bvec: jax.Array,
     blat: float | jax.Array,
@@ -533,16 +577,15 @@ def compute_V_H_and_V_xc_noncollinear(
     ecutrho: float | jax.Array,
     truncation_2d: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """V_H, v_xc and B_xc for a noncollinear magnetic run (PBE, QE's general branch).
-
-    ``mag`` is m(r) (3, nx, ny, nz) in ρ's units; ρ_core enters ρ only.
-    Returns ``(V_H_r, v_xc_r, B_xc_r)``; see :func:`psp.xc.compute_V_xc_noncollinear`.
-    """
     from psp.xc import compute_V_xc_noncollinear, pbe_functional_polarized
 
     fft_grid = tuple(int(s) for s in rho_val.shape)
     full = SphereBoxPlan.full(fft_grid)
     n_tot = float(fft_grid[0] * fft_grid[1] * fft_grid[2])
+
+    if G_cart is None:
+        B = jnp.asarray(bvec, dtype=jnp.float64) * jnp.asarray(blat, dtype=jnp.float64)
+        G_cart = fft_box_g_cart(fft_grid, B, device=True, layout="channels_last")
 
     rho_G_ortho = full.rbox_to_compact(rho_val.astype(jnp.complex128), norm='ortho')
     V_H_r = jnp.real(poisson_potential_from_rhoG(
@@ -561,6 +604,57 @@ def compute_V_H_and_V_xc_noncollinear(
     return V_H_r, v_xc, B_xc
 
 
+@functools.partial(jax.jit, static_argnames=("truncation_2d",))
+def compute_V_H_and_V_xc_noncollinear(
+    rho_val: jax.Array,
+    rho_core: jax.Array | None,
+    rhog_core: jax.Array | None,
+    mag: jax.Array,
+    G_cart: jax.Array,
+    bdot: jax.Array,
+    bvec: jax.Array,
+    blat: float | jax.Array,
+    *,
+    ecutrho: float | jax.Array,
+    truncation_2d: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """V_H, v_xc and B_xc for a noncollinear magnetic run (PBE, QE's general branch).
+
+    ``mag`` is m(r) (3, nx, ny, nz) in ρ's units; ρ_core enters ρ only.
+    Returns ``(V_H_r, v_xc_r, B_xc_r)``; see :func:`psp.xc.compute_V_xc_noncollinear`.
+    """
+    return _compute_V_H_and_V_xc_noncollinear_impl(
+        rho_val, rho_core, rhog_core, mag, G_cart, bdot, bvec, blat,
+        ecutrho=ecutrho, truncation_2d=truncation_2d)
+
+
+@functools.partial(jax.jit, static_argnames=("truncation_2d",))
+def compute_V_scf_from_V_loc_noncollinear(
+    V_loc_r: jax.Array,
+    rho_val: jax.Array,
+    rho_core: jax.Array | None,
+    rhog_core: jax.Array | None,
+    mag: jax.Array,
+    G_cart: jax.Array | None,
+    bdot: jax.Array,
+    bvec: jax.Array,
+    blat: float | jax.Array,
+    *,
+    ecutrho: float | jax.Array,
+    truncation_2d: bool = False,
+) -> jax.Array:
+    """Single-JIT fused noncollinear spin-matrix ``V_scf`` from ``V_loc``, ``rho``, ``mag``."""
+    V_H_r, v_xc, B_xc = _compute_V_H_and_V_xc_noncollinear_impl(
+        rho_val, rho_core, rhog_core, mag, G_cart, bdot, bvec, blat,
+        ecutrho=ecutrho, truncation_2d=truncation_2d)
+    V_tot = jnp.asarray(V_loc_r, dtype=jnp.float64) + V_H_r + v_xc
+    Bx, By, Bz = B_xc[0], B_xc[1], B_xc[2]
+    return jnp.stack([
+        jnp.stack([V_tot + Bz, Bx - 1j * By]),
+        jnp.stack([Bx + 1j * By, V_tot - Bz]),
+    ]).astype(jnp.complex128)
+
+
 def local_potential(psi_r: jax.Array, V_scf: jax.Array) -> jax.Array:
     """V ψ on the real-space grid: ``V_scf`` (nx,ny,nz) scalar, or a spin matrix.
 
@@ -573,13 +667,14 @@ def local_potential(psi_r: jax.Array, V_scf: jax.Array) -> jax.Array:
     return jnp.einsum("abxyz,vbxyz->vaxyz", V_scf, psi_r)
 
 
+@jax.jit
 def build_V_scf(
     V_loc_r: jax.Array,
     V_H_r: jax.Array | None = None,
     V_xc_r: jax.Array | None = None,
     B_xc_r: jax.Array | None = None,
 ) -> jax.Array:
-    """Combine the local potentials into V_scf = V_loc + V_H + V_xc.
+    """Combine the local potentials into V_scf = V_loc + V_H + V_xc (fused JIT).
 
     Each argument is (nx, ny, nz) in Ry on the FFT grid, or None to omit.
 
@@ -597,7 +692,8 @@ def build_V_scf(
     if B_xc_r is None:
         return V_scf
     # Spin matrix v δ + B·σ (QE vloc_psi_nc: [[v+Bz, Bx-iBy], [Bx+iBy, v-Bz]]).
-    Bx, By, Bz = (jnp.asarray(b, dtype=jnp.float64) for b in B_xc_r)
+    B_arr = jnp.asarray(B_xc_r, dtype=jnp.float64)
+    Bx, By, Bz = B_arr[0], B_arr[1], B_arr[2]
     return jnp.stack([
         jnp.stack([V_scf + Bz, Bx - 1j * By]),
         jnp.stack([Bx + 1j * By, V_scf - Bz]),

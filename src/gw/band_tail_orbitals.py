@@ -23,6 +23,19 @@ from . import band_tail_moments as btm
 
 _RANKS = P(("x", "y"))
 _WIDTH = 16                             # bands per block at most
+#: Max per-rank host orbital bytes cached stacked on device across density -> tables -> values.
+_OWN_DEV_CACHE_BYTES = 128 << 20
+
+
+@lru_cache(maxsize=2)
+def _coupling_is_real_program():
+    """Single-sync fallback check when ``Projectors.couplings_is_real`` is unset."""
+    def _run(coup):
+        c_max = jnp.max(jnp.abs(coup))
+        c_im = jnp.max(jnp.abs(coup.imag))
+        return (c_max == 0.0) | (c_im <= 1.0e-12 * c_max)
+
+    return jax.jit(_run)
 
 
 def _scatter_u_step_host(u_view: np.ndarray, part_view: np.ndarray, step: int) -> None:
@@ -150,6 +163,10 @@ class OrbitalBlocks:
     plan: object = None
     _compact_index: np.ndarray | None = field(default=None, repr=False)
     _real_gamma_ok: bool | None = field(default=None, repr=False)
+    _dev_own: jax.Array | None = field(default=None, repr=False)
+    _dev_own_steps: int = field(default=0, repr=False)
+    _dev_compact_index: dict[int, jax.Array] = field(default_factory=dict, repr=False)
+    _dev_k_crys: dict[int, jax.Array] = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         from common.fft_helpers import SphereBoxPlan
@@ -158,6 +175,46 @@ class OrbitalBlocks:
                 self.grid)
         if self._compact_index is None:
             self._compact_index = self.plan.compact_box_index_np(self.index)
+
+    def release_device_cache(self) -> None:
+        """Delete cached device copies of ``own``, ``_compact_index``, and ``k_crys``."""
+        from common.host_spill import safe_delete
+        safe_delete(
+            self._dev_own,
+            *self._dev_compact_index.values(),
+            *self._dev_k_crys.values(),
+        )
+        self._dev_own = None
+        self._dev_own_steps = 0
+        self._dev_compact_index.clear()
+        self._dev_k_crys.clear()
+
+    def _ensure_device_cache(self) -> None:
+        """Pre-upload unique ``_compact_index`` / ``k_crys`` and (when <= 128 MiB) stacked ``own``."""
+        n_steps = len(self.own)
+        if n_steps == 0:
+            return
+        unique_ks = {int(k) for k, _ in self.own}
+        for k in sorted(unique_ks):
+            arr = self._dev_compact_index.get(k)
+            if arr is None or arr.is_deleted():
+                self._dev_compact_index[k] = jnp.asarray(self._compact_index[k])
+            k_arr = self._dev_k_crys.get(k)
+            if k_arr is None or k_arr.is_deleted():
+                self._dev_k_crys[k] = jnp.asarray(self.k_crys[k])
+        if (self._dev_own is not None
+                and (self._dev_own.is_deleted() or self._dev_own_steps != n_steps)):
+            self._dev_own = None
+            self._dev_own_steps = 0
+        if self._dev_own is None:
+            total_bytes = sum(int(np.asarray(c).nbytes) for _, c in self.own)
+            if total_bytes <= _OWN_DEV_CACHE_BYTES:
+                if n_steps == 1:
+                    self._dev_own = jnp.asarray(self.own[0][1])[None]
+                else:
+                    self._dev_own = jnp.asarray(
+                        np.stack([np.asarray(c) for _, c in self.own], axis=0))
+                self._dev_own_steps = n_steps
 
     def _can_pair_real_gamma(self, ham: btm.Hamiltonian | None = None) -> bool:
         """Cross-rank agreed check for 2-for-1 real-orbital pairing at Gamma (``k = 0, ns = 1``)."""
@@ -207,11 +264,12 @@ class OrbitalBlocks:
         if not self._real_gamma_ok:
             return False
         if ham is not None and ham.projectors is not None:
+            cached_real = getattr(ham.projectors, "couplings_is_real", None)
+            if cached_real is not None:
+                return bool(cached_real)
             coup = ham.projectors.coupling
             if jnp.iscomplexobj(coup):
-                c_max = float(jnp.max(jnp.abs(coup)))
-                if c_max > 0.0 and float(jnp.max(jnp.abs(coup.imag))) > 1.0e-12 * c_max:
-                    return False
+                return bool(_coupling_is_real_program()(coup))
         return True
 
     @property
@@ -240,9 +298,12 @@ class OrbitalBlocks:
         return out
 
     def _blocks(self):
+        self._ensure_device_cache()
+        dev_own = self._dev_own
         for step, (k, coeff) in enumerate(self.own):
-            yield (step, jnp.asarray(coeff), jnp.asarray(self._compact_index[k]),
-                   jnp.asarray(self.k_crys[k]))
+            k_i = int(k)
+            coeff_dev = dev_own[step] if dev_own is not None else jnp.asarray(coeff)
+            yield (step, coeff_dev, self._dev_compact_index[k_i], self._dev_k_crys[k_i])
 
     def density(self, occupations, cell_volume: float, spin_factor: float, *,
                 on_device: bool = False):
@@ -250,8 +311,12 @@ class OrbitalBlocks:
         weights = self.per_slot(occupations)
         rho = jnp.zeros(self.grid)
         density_fn = _density_program(self.plan)
+        lo0 = self.rank * self.steps * self.width
+        hi0 = lo0 + len(self.own) * self.width
+        w_dev = (jnp.asarray(weights[lo0:hi0].reshape(len(self.own), self.width))
+                 if self.own else None)
         for step, coeff, index, _ in self._blocks():
-            rho = density_fn(rho, coeff, index, jnp.asarray(weights[self.own_slots(step)]))
+            rho = density_fn(rho, coeff, index, w_dev[step])
         scale = float(spin_factor) / (len(self.k_crys) * float(cell_volume))
         if on_device:
             if process_world(self.mesh) == 1:
@@ -299,11 +364,17 @@ class OrbitalBlocks:
             if keep_u_dev:
                 parts_dev = []
 
+        lo0 = self.rank * self.steps * self.width
+        hi0 = lo0 + len(self.own) * self.width
+        eps_dev = (jnp.asarray(eps[lo0:hi0].reshape(len(self.own), self.width))
+                   if self.own else None)
+        w_dev = (jnp.asarray(weights[:, lo0:hi0].reshape(len(sets), len(self.own), self.width))
+                 if self.own else None)
+
         for step, coeff, index, k in self._blocks():
-            own = self.own_slots(step)
             theta, spill, diag_abs, diag_sq, values = table_fn(
-                theta, spill, diag_abs, diag_sq, coeff, index, k, jnp.asarray(eps[own]),
-                jnp.asarray(weights[:, own]), ham, at)
+                theta, spill, diag_abs, diag_sq, coeff, index, k, eps_dev[step],
+                w_dev[:, step], ham, at)
             if at is not None:
                 pad = int(n_at_padded) - int(values.shape[0])
                 if pad > 0:
@@ -373,9 +444,12 @@ class OrbitalBlocks:
         eps, out_dev, places = self.per_slot(self.energy), [], []
         pair_real = self._can_pair_real_gamma(ham)
         value_fn = _value_program(self.plan, pair_real=pair_real)
+        lo0 = self.rank * self.steps * self.width
+        hi0 = lo0 + len(self.own) * self.width
+        eps_dev = (jnp.asarray(eps[lo0:hi0].reshape(len(self.own), self.width))
+                   if self.own else None)
         for step, coeff, index, k in self._blocks():
-            out_dev.append(value_fn(pull_dev, coeff, index, k,
-                                    jnp.asarray(eps[self.own_slots(step)]), ham))
+            out_dev.append(value_fn(pull_dev, coeff, index, k, eps_dev[step], ham))
             places.append(self.rank * self.steps + step)
         # Single host sync after all steps complete on device.
         local_np = np.asarray(jnp.stack(out_dev, axis=0))

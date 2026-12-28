@@ -31,8 +31,10 @@ import jax.numpy as jnp
 import numpy as np
 
 from psp.ionic_gspace import build_ionic_and_core
-from psp.dft_operators import (build_G_cart, build_V_scf, compute_V_H_and_V_xc,
-                               compute_V_H_and_V_xc_noncollinear)
+from psp.dft_operators import (
+    compute_V_scf_from_V_loc,
+    compute_V_scf_from_V_loc_noncollinear,
+)
 import psp.vnl_ops as vnl_ops
 from common.fft_helpers import SphereBoxPlan
 from common.log import get_logger
@@ -53,6 +55,8 @@ def build_dft_potentials(
     magnetization: jax.Array | None = None,
     build_vnl: bool = True,
     verbose: bool = True,
+    species_list=None,
+    G_cart: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, vnl_ops.VNLSetup | None]:
     """Build (V_scf, V_loc, vnl_setup) on the FFT grid.
 
@@ -75,6 +79,12 @@ def build_dft_potentials(
         When False, skip building ``VNLSetup`` and return ``(V_scf, V_loc, None)``.
     verbose : bool
         Print timing.
+    species_list : list[SpeciesData], optional
+        Pre-extracted species list from ``psp.species.extract_species(pseudos)``;
+        computed once and shared across ionic and VNL builders when omitted.
+    G_cart : (nx, ny, nz, 3) float64, optional
+        Precomputed Cartesian G-vectors on device; constructed inside the fused
+        V_scf JIT when ``None``.
 
     Returns
     -------
@@ -91,37 +101,38 @@ def build_dft_potentials(
     t0 = time.perf_counter()
 
     from psp.species import extract_species
-    has_nlcc = any(sp.has_nlcc for sp in extract_species(pseudos))
+    if species_list is None:
+        species_list = extract_species(pseudos)
+    has_nlcc = any(sp.has_nlcc for sp in species_list)
     V_loc, rho_core, rho_core_G = build_ionic_and_core(
-        mf, pseudos, fft_grid, truncation_2d=truncation_2d, need_core=has_nlcc)
+        mf, pseudos, fft_grid, truncation_2d=truncation_2d, need_core=has_nlcc,
+        species_list=species_list)
     rho_val = jnp.asarray(rho_val, dtype=jnp.float64)
-    nx, ny, nz = int(fft_grid[0]), int(fft_grid[1]), int(fft_grid[2])
-    G_cart = build_G_cart(nx, ny, nz,
-                          float(mf.blat) * np.asarray(mf.bvec, dtype=float))
+    bdot_dev = jnp.asarray(mf.bdot, dtype=jnp.float64)
+    bvec_dev = jnp.asarray(mf.bvec, dtype=jnp.float64)
     blat_dev = jnp.asarray(float(mf.blat), dtype=jnp.float64)
+    G_cart_dev = (None if G_cart is None
+                  else jnp.asarray(G_cart, dtype=jnp.float64))
     if magnetization is None:
-        V_H, V_xc = compute_V_H_and_V_xc(
-            rho_val, rho_core, rho_core_G, G_cart,
-            jnp.asarray(mf.bdot, dtype=jnp.float64),
-            jnp.asarray(mf.bvec, dtype=jnp.float64), blat_dev,
+        V_scf = compute_V_scf_from_V_loc(
+            V_loc, rho_val, rho_core, rho_core_G, G_cart_dev,
+            bdot_dev, bvec_dev, blat_dev,
             truncation_2d=truncation_2d)
-        V_scf = build_V_scf(V_loc, V_H, V_xc)
     else:
-        V_H, V_xc, B_xc = compute_V_H_and_V_xc_noncollinear(
-            rho_val, rho_core, rho_core_G,
-            jnp.asarray(magnetization, dtype=jnp.float64), G_cart,
-            jnp.asarray(mf.bdot, dtype=jnp.float64),
-            jnp.asarray(mf.bvec, dtype=jnp.float64), blat_dev,
+        V_scf = compute_V_scf_from_V_loc_noncollinear(
+            V_loc, rho_val, rho_core, rho_core_G,
+            jnp.asarray(magnetization, dtype=jnp.float64), G_cart_dev,
+            bdot_dev, bvec_dev, blat_dev,
             ecutrho=jnp.asarray(float(mf.ecutrho), dtype=jnp.float64),
             truncation_2d=truncation_2d)
-        V_scf = build_V_scf(V_loc, V_H, V_xc, B_xc)
     # j-resolved vs j-averaged V_NL is read inside build_vnl_setup from
     # ``mf.spinorbit`` (QE <spinorbit>, from the .save or the schema that
     # authenticates the WFN).
     if build_vnl:
         vnl_setup = vnl_ops.build_vnl_setup(
             mf, pseudos=pseudos, nspinor=nspinor,
-            q_max=float(np.sqrt(float(mf.ecutwfc))) * 1.01)
+            q_max=float(np.sqrt(float(mf.ecutwfc))) * 1.01,
+            species_list=species_list)
     else:
         vnl_setup = None
 
