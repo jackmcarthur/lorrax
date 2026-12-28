@@ -39,6 +39,8 @@ _MARGIN = 0.15
 #: Errors of LorraX's rules for windows that hold a pole and for the others.  Next to a pole the slope of the
 #: fitted function, which the forces need, is five times less accurate than its value.
 _CROSSING_ERROR, _DEFINITE_ERROR = 3.0e-4, 1.0e-3
+#: Largest error of 1/(X + w) for the carriers, relative to its size, that a run accepts.
+_LARGEST_ERROR = 0.05
 #: Damping of the weights: they would amplify errors of the samples.
 _NOISE = 1.0e-6
 #: Points per broadening of the grid of the fit.
@@ -167,8 +169,9 @@ def _axis_points(depth: float, lowest: float, eta: float) -> np.ndarray:
     Each new point goes where this is largest.
     """
     a = np.arange(0.0, depth + 4.0 * eta, eta / 10.0)
-    zeta, inside = a + 1.0j * eta, (a <= depth) & (a >= lowest - 2.0 * eta)
-    error, points, free = np.zeros(len(a)), [], a >= max(lowest - 4.0 * eta, 0.5 * eta)
+    start = min(lowest - 2.0 * eta, REACH * lowest)
+    zeta, inside = a + 1.0j * eta, (a <= depth) & (a >= start)
+    error, points, free = np.zeros(len(a)), [], a >= max(start - 2.0 * eta, 0.5 * eta)
     while inside.any() and error[inside].max() > np.log(_POINT_ERROR) and free.any():
         worst = a[inside][np.argmax(error[inside])]
         best = a[free][np.argmin(np.abs(a[free] - worst))]
@@ -217,9 +220,12 @@ def _distances(low, high, eta) -> np.ndarray:
                            first * (high / first) ** np.linspace(0.0, 1.0, 70)])
 
 
-def _box_times(low: float, high: float, eta: float) -> np.ndarray:
-    """LorraX's times for ``1/(d + i eta)``, ``low <= d <= high``; those of ``1/d`` far from a pole."""
-    if low >= 2.0 * eta:
+def _box_times(low: float, high: float, eta: float, close: bool) -> np.ndarray:
+    """LorraX's times for ``1/(d + i eta)``, ``low <= d <= high``; those of ``1/d`` far from a pole.
+
+    Not in a window ``close`` to one: its ``high`` leaves out large excitations, which plain decays miss.
+    """
+    if low >= 2.0 * eta and not (close and eta):
         return 1.0j * _decays(high / low, 0.1 * _DEFINITE_ERROR) / low
     from minimax import analytic_box_rule
     eps = _CROSSING_ERROR if low <= 0.0 else _DEFINITE_ERROR
@@ -257,16 +263,26 @@ def carrier_rule(rule: ResponseRule, *, depth: tuple, lowest: float, far: tuple,
         if close:                                                   # dense up to the last point
             w = np.unique(np.concatenate([
                 _distances(lowest, w_max, eta), np.arange(lowest, max(depth) + 8.0 * eta, eta / _STEPS)]))
-        times = _box_times(x_min + lowest, x_max + (own + 4.0 * eta if close else w_max), eta)
+        times = _box_times(x_min + lowest, x_max + (own + 4.0 * eta if close else w_max), eta, close)
         d, basis = x[:, None] + w[None], _waves(times, x)
         size = np.sqrt(d * d + eta * eta)
         # Far from a pole the imaginary frequencies are enough, and all that is well posed.
-        samples = _samples(w, rule.nu, points if close else points[:0])
+        near = points if close else points[:0]
         # The same relative error everywhere: a larger one at the poles would spoil the slopes there.
-        c = _fit(basis, samples, d / size**2, 1.0 / size)
-        error = max(error, float((np.abs(basis @ c.T @ samples.T - d / size**2) * size).max()))
+        c = _fit(basis, _samples(w, rule.nu, near), d / size**2, 1.0 / size)
+        # A fit with too few points is good at them and wrong between them: look there as well.
+        x, w = (np.sort(np.append(grid, 0.5 * (grid[1:] + grid[:-1]))) for grid in (x, w))
+        d = x[:, None] + w[None]
+        size = np.sqrt(d * d + eta * eta)
+        found = _waves(times, x) @ c.T @ _samples(w, rule.nu, near).T
+        error = max(error, float((np.abs(found - d / size**2) * size).max()))
         blocks.append(np.pad(c, ((0, n_nu + 2 * len(points) - len(c)), (0, 0))))
         windows.append(Window(electrons, holes, times))
+    if not error <= _LARGEST_ERROR:
+        raise ValueError(
+            f"GATE carrier_rule: got: an error of {error:.1e} in 1/(X + w) for carriers {depth[0]:.3f} and "
+            f"{depth[1]:.3f} Ry inside the bands and a gap of {lowest:.3f} Ry; want: {_LARGEST_ERROR:.0e}; why: "
+            "their forces would be wrong by about as much; fix: leave out the deepest carriers.")
     times, chi = _response_near_axis(points, lowest, lowest + sum(far))
     return CarrierRule(tuple(windows), np.concatenate(blocks, axis=1), points, times, chi, error, lowest)
 

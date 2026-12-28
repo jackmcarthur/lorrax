@@ -73,9 +73,13 @@ def _samples(w, rule, line):
 
 @pytest.fixture(scope="module")
 def carrier_rules():
-    """``(gap, depth, eta, rule of chi0, rule of the carriers)``: at the edges, and inside the bands."""
+    """``(gap, depth, eta, rule of chi0, rule of the carriers)``: at the edges, and inside the bands.
+
+    ``wide``: deep, but still clear of the poles, as in a wide gap.
+    """
     out = {}
-    for name, gap, depth in (("shallow", 0.1, (0.05, 0.02)), ("hole", 0.02, (0.0, 0.2)), ("both", 0.1, (0.3, 0.12))):
+    for name, gap, depth in (("shallow", 0.1, (0.05, 0.02)), ("wide", 0.3, (0.25, 0.1)),
+                             ("hole", 0.02, (0.0, 0.2)), ("both", 0.1, (0.3, 0.12))):
         rule = quadrature.response_rule(gap, TOP)
         eta = ETA if max(depth) > quadrature.REACH * gap else 0.0
         out[name] = gap, depth, eta, rule, quadrature.shared(lambda: quadrature.carrier_rule(
@@ -83,7 +87,7 @@ def carrier_rules():
     return out
 
 
-@pytest.mark.parametrize("name, windows", [("shallow", 1), ("hole", 2), ("both", 3)])
+@pytest.mark.parametrize("name, windows", [("shallow", 1), ("wide", 2), ("hole", 2), ("both", 3)])
 def test_the_internal_line_of_a_carrier(carrier_rules, name, windows):
     """``Re 1/(X + w + i eta)`` from times and samples of W, on points between those of the fit."""
     gap, depth, eta, rule, line = carrier_rules[name]
