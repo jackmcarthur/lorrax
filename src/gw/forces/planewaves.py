@@ -312,6 +312,50 @@ def at_points(rows, spheres: Spheres, meta, mesh):
         index, spheres.k_crys, np.asarray(basis.packed_indices, np.int32), np.asarray(basis.active_mask, float))))
 
 
+@lru_cache(maxsize=4)
+def _from_points_program(mesh, plan, lattice, spins: int, scale: float):
+    """Adjoint of :func:`_points_program`: ``(n_k, n_b, n_mu * spins)`` -> ``(n_k, n_b, spins * n_G)``."""
+    from runtime.tiles import tile_units
+
+    def local(values, index, k_crys, points):
+        n_k, n_b = values.shape[0], values.shape[1]
+        n, n_mu, n_g = n_b * spins, len(points), index.shape[1]
+        few = tile_units(16.0 * 3 * plan.full_size, n, balanced=True)
+        vals = jnp.swapaxes(values.reshape(n_k, n_b, n_mu, spins), 2, 3).reshape(n_k, n, n_mu)
+
+        def at_k(args):
+            v, ix, k = args
+            v = jnp.pad(v, ((0, -n % few), (0, 0))).reshape(-1, few, n_mu)
+            out = lax.map(
+                lambda x: plan.from_points(x, ix, r_mu=points, lattice=lattice, kvecs_frac=k,
+                                           norm="forward", compact_index=True),
+                v,
+            ).reshape(-1, n_g)[:n]
+            return out * scale
+
+        return lax.map(at_k, (vals, index, k_crys)).reshape(n_k, n_b, spins * n_g)
+
+    return _compiled(mesh, local, (ROWS, REP, REP, REP), ROWS)
+
+
+def from_points(values, spheres: Spheres, points_idx, lattice, mesh):
+    """Rows ``open_n(G) = N_r^(-1/2) sum_mu exp(-2 pi i (k + G) . r_mu) values_n(mu)``."""
+    pts = np.asarray(points_idx, np.int32)
+    lat_t = tuple(int(n) for n in lattice)
+    spins = int(values.shape[2]) // len(pts)
+    box = spheres.grid
+    if lat_t != spheres.grid and np.any(spheres.live):
+        max_g = np.max(np.abs(spheres.g[spheres.live]), axis=0)
+        box = tuple(max(int(n), 2 * int(m) + 2) for n, m in zip(spheres.grid, max_g))
+    plan = SphereBoxPlan.from_gvecs_3d(spheres.g, box, mask=spheres.live)
+    flat = np.ravel_multi_index(tuple(np.moveaxis(spheres.g % np.asarray(box), -1, 0)), box)
+    index = plan.compact_box_index_np(np.where(
+        spheres.live, flat, plan.full_size + np.arange(flat.shape[1])))
+    scale = 1.0 / np.sqrt(np.prod(spheres.grid))
+    program = _from_points_program(mesh, plan, lat_t, spins, scale)
+    return program(values, *(everywhere(a, mesh) for a in (index, spheres.k_crys, pts)))
+
+
 def load_orbitals(wfn, spheres: Spheres, energy, bands: tuple, meta, mesh) -> Orbitals:
     """Bands ``bands[0] .. bands[1] - 1`` of every k; each rank reads its own rows."""
     from common.collectives import process_rank, put_local_device_shards

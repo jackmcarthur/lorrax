@@ -38,8 +38,7 @@ from psp.vnl_ops import vnl_projector_gradient_program
 from vcoul import minibz_cell_nodes as cell_nodes
 
 from ..band_tail_crystal import everywhere, here
-from .kernel import _plane_waves_program
-from .planewaves import FACE, REP, ROWS, _compiled, at_points, combine, overlaps, row_products
+from .planewaves import FACE, REP, ROWS, _compiled, at_points, combine, from_points, overlaps, row_products
 
 
 def cell_slope(a, weight, dyads, logarithm: bool, xp=np) -> tuple:
@@ -331,12 +330,10 @@ class Cell:
                 at_far[a] = at_far[a] - seen * jnp.asarray(f_2)[..., None]
                 at_occupied = at_occupied - times(self.far_points[a], jnp.conj(
                     sum(b_ab[a, b] * u[b] for b in range(3)))) * jnp.asarray(f_2)[..., None]
-        points = [everywhere(a, mesh) for a in (
-            spheres.k_crys[:, None] + spheres.g, spheres.live * 1.0,
-            prep.meta.mu_basis.packed_indices / np.asarray(prep.meta.mu_basis.lattice, float))]
+        basis = prep.meta.mu_basis
 
         def waves(x):
-            return _plane_waves_program(mesh)(_to_rows_program(mesh)(x / np.sqrt(np.prod(spheres.grid))), *points)
+            return from_points(_to_rows_program(mesh)(x), spheres, basis.packed_indices, basis.lattice, mesh)
         opened, of_occupied, z = waves(at_empty), waves(at_occupied), self._tables()
         moved, atom = self.velocity(occupied.rows, z), field.put(np.asarray(field.setup.row_atom_idx))
         n_atoms, projector, per_norm = int(field.setup.atom_tau.shape[0]), 0.0, energy_far / self.norm

@@ -19,10 +19,9 @@ from functools import lru_cache
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import lax
 from jax.sharding import NamedSharding
 
-from .planewaves import FACE, REP, ROWS, Orbitals, Spheres, _compiled, everywhere
+from .planewaves import FACE, ROWS, Orbitals, Spheres, from_points
 from .preparation import Preparation, Stack
 
 
@@ -63,11 +62,8 @@ class Kernel:
     def opened(self, orbitals: Orbitals, spheres: Spheres, basis, mesh):
         """Rows ``open_n(G) = N_r^(-1/2) sum_mu exp(-i (k + G) r_mu) Q_n(mu)``."""
         from common.collectives import device_put_process_local
-        rows = device_put_process_local(
-            self.on_rows(orbitals, self.slope, 1) / np.sqrt(np.prod(spheres.grid)), NamedSharding(mesh, ROWS))
-        points = basis.canonical_indices / np.asarray(basis.lattice)
-        return _plane_waves_program(mesh)(rows, *(everywhere(a, mesh) for a in (
-            spheres.k_crys[:, None] + spheres.g, spheres.live * 1.0, points)))
+        rows = device_put_process_local(self.on_rows(orbitals, self.slope, 1), NamedSharding(mesh, ROWS))
+        return from_points(rows, spheres, basis.canonical_indices, basis.lattice, mesh)
 
     def line(self, prep: Preparation) -> Stack:
         """``N_k D_q^T`` between interpolation points, ``D_q = sum_R exp(2 pi i q R) D_R``."""
@@ -86,28 +82,6 @@ class Kernel:
 @lru_cache(maxsize=2)
 def _to_momenta_program(mesh):
     return jax.jit(lambda phase, d: jnp.einsum("qr,rmn->qnm", phase, d), out_shardings=NamedSharding(mesh, FACE))
-
-
-@lru_cache(maxsize=2)
-def _plane_waves_program(mesh):
-    """``sum_mu values[n, mu] exp(-2 pi i (k + G) r_mu)``, the adjoint of the values at the points; by component."""
-    from runtime.tiles import tile_units
-
-    def local(values, waves, live, points):
-        n, shape = len(points), values.shape
-        values = jnp.swapaxes(values.reshape(*shape[:2], n, -1), 2, 3).reshape(len(values), -1, n)
-        few = tile_units(16.0 * 3 * waves.shape[1], n, balanced=True)
-        tiles = jnp.pad(points, ((0, -n % few), (0, 0))).reshape(-1, few, 3)
-
-        def at_k(args):
-            v, g, on = args
-            v = jnp.moveaxis(jnp.pad(v, ((0, 0), (0, -n % few))).reshape(len(v), -1, few), 1, 0)
-
-            def add(total, tile):
-                return total + tile[0] @ jnp.exp(-2.0j * jnp.pi * (tile[1] @ g.T)), None
-            return on * lax.scan(add, jnp.zeros((v.shape[1], len(g)), v.dtype), (v, tiles), unroll=1)[0]
-        return lax.map(at_k, (values, waves, live)).reshape(*shape[:2], -1)
-    return _compiled(mesh, local, (ROWS, REP, REP, REP), ROWS)
 
 
 def read_kernel(path: str, k_crys, mesh) -> Kernel | None:

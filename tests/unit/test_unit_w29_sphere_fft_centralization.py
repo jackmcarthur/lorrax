@@ -373,6 +373,65 @@ def test_sphere_box_plan_to_points_ongrid_and_offgrid_parity(dtype, tol, nspinor
     assert _rel_err(got_cont, _direct_dft(u_cont, norm="backward")[k0]) < tol
 
 
+@pytest.mark.parametrize("dtype,tol", [(np.complex128, 1e-13), (np.complex64, 1e-5)])
+@pytest.mark.parametrize("norm", ["ortho", "forward", "backward"])
+def test_sphere_box_plan_from_points_is_exact_adjoint_of_to_points(dtype, tol, norm):
+    """Pair test for ``SphereBoxPlan.from_points``: ``<v, to_points(c)> == <from_points(v), c>``
+    for on-grid, fine-lattice off-grid, and continuous fractional ``u_frac``."""
+    from common.sphere_fft import SphereBoxPlan
+
+    rng = np.random.default_rng(319 + hash(norm) % 100)
+    fft_grid = (12, 14, 16)
+    fx = _make_sphere_fixture(rng, fft_grid=fft_grid, nk=3, cutoff_sq=4.8)
+    nk, nb, nspinor, ngkmax = 3, 2, 2, fx["ngkmax"]
+    psi_np = (rng.standard_normal((nk, nb, nspinor, ngkmax))
+              + 1j * rng.standard_normal((nk, nb, nspinor, ngkmax))).astype(dtype)
+    psi_np = np.where(fx["gmask"][:, None, None, :] > 0, psi_np, 0.0).astype(dtype)
+    plan = SphereBoxPlan.from_box_index(fx["box_index"], fft_grid)
+
+    def _check_adjoint(v_np, **kw):
+        fwd = plan.to_points(jnp.asarray(psi_np), jnp.asarray(fx["box_index"]), norm=norm, **kw)
+        adj = plan.from_points(jnp.asarray(v_np), jnp.asarray(fx["box_index"]), norm=norm, **kw)
+        assert adj.dtype == jnp.dtype(dtype)
+        lhs = complex(np.vdot(v_np.astype(np.complex128), np.asarray(fwd, dtype=np.complex128)))
+        rhs = complex(np.vdot(np.asarray(adj, dtype=np.complex128), psi_np.astype(np.complex128)))
+        assert abs(lhs - rhs) <= tol * max(abs(lhs), abs(rhs), 1.0)
+
+    n_mu = 23
+    v_np = (rng.standard_normal((nk, nb, nspinor, n_mu))
+            + 1j * rng.standard_normal((nk, nb, nspinor, n_mu))).astype(dtype)
+    kvecs = jnp.asarray(fx["kvecs"])
+
+    # A. On-grid (lattice == fft_grid)
+    r_on = np.stack([rng.integers(0, n, size=n_mu) for n in fft_grid], axis=-1).astype(np.int32)
+    _check_adjoint(v_np, r_mu=r_on, lattice=fft_grid, kvecs_frac=kvecs)
+
+    # B. Fine sub-grid off-grid (ES Type-1 NUFFT)
+    fine_lat = (120, 140, 160)
+    r_fine = np.stack([rng.integers(0, n, size=n_mu) for n in fine_lat], axis=-1).astype(np.int32)
+    _check_adjoint(v_np, r_mu=r_fine, lattice=fine_lat, kvecs_frac=kvecs)
+
+    # C. Continuous u_frac with single k and (Gx, Gy, Gz, mask)
+    u_cont = rng.uniform(0.0, 1.0, size=(17, 3))
+    k0 = 1
+    g0, m0 = fx["gvecs"][k0], fx["gmask"][k0] > 0
+    v0 = (rng.standard_normal((nb, nspinor, 17)) + 1j * rng.standard_normal((nb, nspinor, 17))).astype(dtype)
+    plan_k0 = SphereBoxPlan.from_gvecs(g0[:, 0], g0[:, 1], g0[:, 2], fft_grid, mask=m0)
+    fwd0 = plan_k0.to_points(
+        jnp.asarray(psi_np[k0]), Gx=jnp.asarray(g0[:, 0]), Gy=jnp.asarray(g0[:, 1]),
+        Gz=jnp.asarray(g0[:, 2]), mask=jnp.asarray(m0), u_frac=u_cont,
+        norm=norm, kvecs_frac=jnp.asarray(fx["kvecs"][k0]),
+    )
+    adj0 = plan_k0.from_points(
+        jnp.asarray(v0), Gx=jnp.asarray(g0[:, 0]), Gy=jnp.asarray(g0[:, 1]),
+        Gz=jnp.asarray(g0[:, 2]), mask=jnp.asarray(m0), u_frac=u_cont,
+        norm=norm, kvecs_frac=jnp.asarray(fx["kvecs"][k0]),
+    )
+    lhs0 = complex(np.vdot(v0.astype(np.complex128), np.asarray(fwd0, dtype=np.complex128)))
+    rhs0 = complex(np.vdot(np.asarray(adj0, dtype=np.complex128), psi_np[k0].astype(np.complex128)))
+    assert abs(lhs0 - rhs0) <= tol * max(abs(lhs0), abs(rhs0), 1.0)
+
+
 # ===========================================================================
 # 4. gw.hartree / common.mtxel_sweep: pruned forward+backward verification
 # ===========================================================================

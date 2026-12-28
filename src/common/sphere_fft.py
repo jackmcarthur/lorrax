@@ -899,6 +899,32 @@ class SphereBoxPlan:
         self._nufft_plans[key] = plan
         return plan
 
+    def _nufft_oversampled_adj_plan(
+        self,
+        ov_grid: tuple[int, int, int],
+        *,
+        mesh: Mesh | None = None,
+        dtype=jnp.complex128,
+    ):
+        """Cached pruned ``LocalFourierPlan`` extracting compact signed G-modes from ``ov_grid``."""
+        dev_kind = (str(mesh.devices.flat[0].device_kind) if mesh is not None
+                    else str(jax.devices()[0].device_kind))
+        key = ("adj", ov_grid, dev_kind, jnp.dtype(dtype).str)
+        hit = self._nufft_plans.get(key)
+        if hit is not None:
+            return hit
+        from common.fourier_plan import LocalFourierPlan
+        out_sup = {
+            ax: (sg.astype(np.int64) % int(n_ov)).astype(np.int32)
+            for ax, sg, n_ov in zip((-3, -2, -1), self.signed_supports, ov_grid)
+        }
+        plan = LocalFourierPlan(
+            ov_grid, (-3, -2, -1), sign=-1, norm="backward",
+            out_support=out_sup, mesh=mesh, dtype=dtype,
+        )
+        self._nufft_plans[key] = plan
+        return plan
+
     def to_points(
         self,
         psi_G: jax.Array,
@@ -996,6 +1022,96 @@ class SphereBoxPlan:
         if kvecs_frac is not None:
             out = _apply_bloch_phase_frac_points(out, kvecs_frac, pts, sign=int(phase_sign))
         return out
+
+    def from_points(
+        self,
+        values: jax.Array,
+        sphere_index: jax.Array | None = None,
+        *,
+        r_mu: jax.Array | np.ndarray | None = None,
+        u_frac: jax.Array | np.ndarray | None = None,
+        lattice: Sequence[int] | None = None,
+        Gx=None,
+        Gy=None,
+        Gz=None,
+        mask=None,
+        norm: str = "ortho",
+        mesh: Mesh | None = None,
+        kvecs_frac: jax.Array | np.ndarray | None = None,
+        phase_sign: int = 1,
+        compact_index: bool = False,
+        w: int = 8,
+        sigma: float = 2.0,
+    ) -> jax.Array:
+        """Exact Hermitian adjoint of :meth:`to_points` (points -> G-sphere or compact bbox).
+
+        Computes ``scale * sum_mu values[..., mu] * exp(-2pi i (phase_sign*k + G) . u_mu)``
+        using pruned forward FFT on-grid and Barnett ES Type-1 NUFFT off-grid.
+        """
+        if r_mu is None and u_frac is None:
+            raise ValueError("SphereBoxPlan.from_points: pass either r_mu=... or u_frac=...")
+        lat_t = None if lattice is None else tuple(int(v) for v in lattice)
+        on_grid = (u_frac is None and (lat_t is None or lat_t == self.fft_grid))
+        if on_grid:
+            r_idx = jnp.asarray(r_mu, dtype=jnp.int32)
+            vals = (_apply_bloch_phase_grid_points(
+                values, kvecs_frac, self.fft_grid, r_idx, sign=-int(phase_sign))
+                if kvecs_frac is not None else values)
+            lead = vals.shape[:-1]
+            rb = jnp.zeros(lead + self.fft_grid, dtype=vals.dtype).at[
+                ..., r_idx[:, 0], r_idx[:, 1], r_idx[:, 2]
+            ].add(vals)
+            adj_norm = {"ortho": "ortho", "forward": "backward", "backward": "forward", None: "forward"}[norm]
+            cbox = self.rbox_to_compact(rb, norm=adj_norm, mesh=mesh)
+        else:
+            from centroid import es_nufft
+            if u_frac is not None:
+                pts = jnp.asarray(u_frac, dtype=jnp.float64)
+            else:
+                lat_f = jnp.asarray(lat_t, dtype=jnp.float64)
+                pts = jnp.asarray(r_mu, dtype=jnp.float64) / lat_f[None, :]
+            vals = (_apply_bloch_phase_frac_points(
+                values, kvecs_frac, pts, sign=-int(phase_sign))
+                if kvecs_frac is not None else values)
+            lead = vals.shape[:-1]
+            n_chan = int(np.prod(lead)) if lead else 1
+            n_pts = int(pts.shape[0])
+            vals_2d = vals.reshape((n_chan, n_pts))
+            w_i = int(w)
+            beta = es_nufft.default_beta(w_i, sigma)
+            ov_grid = es_nufft.oversampled_grid(self.mode_bounds, w=w_i, sigma=sigma)
+            m1, m2, m3 = ov_grid
+            l2_def = es_nufft._l2_chunk_cap_bytes()
+            max_cap = es_nufft._ROCM_CHUNK_BYTES if l2_def == es_nufft._ROCM_CHUNK_BYTES else es_nufft._MAX_CHUNK_BYTES
+            eff_bytes = min(max(1, int(es_nufft._DEFAULT_CHUNK_BYTES)), max_cap)
+            pts_eval = pts.astype(vals.real.dtype)
+            u_grid = jax.linear_transpose(
+                lambda u: es_nufft._eval_nufft_raw(u, pts_eval, w_i, beta, eff_bytes),
+                jax.ShapeDtypeStruct(ov_grid + (n_chan,), vals_2d.dtype),
+            )(vals_2d)[0]
+            u_cm = jnp.transpose(u_grid, (3, 0, 1, 2))  # (C, M1, M2, M3)
+            if vals.dtype == jnp.complex128:
+                cdec = self._nufft_oversampled_adj_plan(ov_grid, mesh=mesh)(u_cm)
+            else:
+                from common.fft_helpers import local_fftn3
+                cdec = local_fftn3(u_cm, axes=(-3, -2, -1), norm="backward")
+                for ax, sg, n_ov in zip((-3, -2, -1), self.signed_supports, ov_grid):
+                    ov_idx = (sg.astype(np.int64) % int(n_ov)).astype(np.int32)
+                    cdec = jnp.take(cdec, jnp.asarray(ov_idx, dtype=jnp.int32), axis=ax)
+            inv0 = jnp.asarray(1.0 / es_nufft.es_hat_1d(self.signed_supports[0], m1, w=w_i, beta=beta),
+                               dtype=vals.real.dtype)
+            inv1 = jnp.asarray(1.0 / es_nufft.es_hat_1d(self.signed_supports[1], m2, w=w_i, beta=beta),
+                               dtype=vals.real.dtype)
+            inv2 = jnp.asarray(1.0 / es_nufft.es_hat_1d(self.signed_supports[2], m3, w=w_i, beta=beta),
+                               dtype=vals.real.dtype)
+            scale = _ifft_norm_scale(norm, self.full_size)
+            cbox_4d = cdec * (inv0[None, :, None, None] * inv1[None, None, :, None] * inv2[None, None, None, :] * scale)
+            cbox = cbox_4d.reshape(lead + self.bbox_shape).astype(values.dtype)
+        if sphere_index is not None:
+            return self.gather_from_compact(cbox, sphere_index, compact_index=compact_index)
+        if Gx is not None:
+            return self.gather_gvecs(cbox, Gx, Gy, Gz, mask=mask)
+        return cbox
 
 
 # ---------------------------------------------------------------------------
