@@ -20,7 +20,7 @@ import weakref
 import jax
 from common import timing
 from gw.tangential_capacity import ConstructorCapacity
-from gw.tangential_directions import (_round_kernels, _sample_point, line_panel_states, port_extent,
+from gw.tangential_directions import (_round_kernels, _sample_point, line_panel_states, one_round_extent, port_extent,
                                        select_round_states, infinity_directions)
 from gw.tangential_reduction import ORIENTATION_PAIR_REFUSAL
 
@@ -654,6 +654,7 @@ def _face_reduce_even_compact(
     """
     from contextlib import nullcontext
     from functools import partial
+    from common.host_spill import restore_tree_from_host, safe_delete, spill_tree_to_host
     from gw.tangential_execution import _even_stage_programs, _hermitian_stack, _run_stages
     from gw.tangential_local import pack_panels
     from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
@@ -673,6 +674,12 @@ def _face_reduce_even_compact(
 
     def members(points, order, active, qs, os_, ds, inf_in):
         q, o, d = pack_panels((qs, os_, ds), order, widths, mesh_xy=mesh, layout="face")
+        if consume_states and int(width) >= nq:
+            # The packed columns replace the panels, which take 1.5 times their memory: free them before
+            # stage 1, the largest of the fit.
+            jax.block_until_ready((q, o, d))
+            states.clear()
+            safe_delete(*qs, *os_, *ds)
         return stage1(points, active, q, o, d, inf_in)
 
     inputs = (
@@ -690,10 +697,13 @@ def _face_reduce_even_compact(
 
     gram_plan, ritz_plan = eigh_plans
     with timing.section("decoupled.eigh_gram"):
-        hermitian = _hermitian_stack(mesh)(stage["g_eq"])
-        with priced(0, gram_plan, hermitian):
-            gamma, u = gram_plan.batched(hermitian, cut=cut)
-        del hermitian
+        # The eigenproblem of G needs G alone: H and the outputs wait on the host, and its symmetrized
+        # copy replaces G.
+        parked = spill_tree_to_host({k: stage.pop(k) for k in ("h_eq", "output_eq", "g_inf") if k in stage})
+        stage["g_eq"] = _hermitian_stack(mesh)(stage["g_eq"])
+        with priced(0, gram_plan, stage["g_eq"]):
+            gamma, u = gram_plan.batched(stage["g_eq"], cut=cut)
+        stage.update(restore_tree_from_host(parked))
 
     base_width = compact_ritz_carrier(
         mesh, side, side, keep_budget=kb, carrier=carr, min_side=side + 1,
@@ -1111,6 +1121,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                                       conjugate_direction=line_conj_dir,
                                                       conj_q_mask=round_conj_mask)
                                for sid, (panels, counts) in line.items()}
+                line.clear()          # every state has its own columns
                 round_states, round_counts, round_roles = select_round_states(
                     samples, recipe, sample_ids=dense_fit, real=real, mesh_xy=mesh_xy, eigh_plan=eig,
                     column_extent=column_extent, logical_n=logical_n, ordered=ordered,
@@ -1156,9 +1167,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         for s in range(real)
                     )
                     round_min_extent = global_max_line_half + max(dense_cap_sum, dense_actual)
+                pencil_extent = column_extent
+                if not (multi_round or ordered) and execution == 'face':
+                    pencil_extent, round_min_extent = one_round_extent(round_counts, infinity_width, mesh_xy)
                 tables = round_tables(
                     round_counts, widths, [st[0] for st in round_states], infinity_counts, infinity_width,
-                    column_extent=column_extent, ordered=ordered, odd_moments=odd_moments,
+                    column_extent=pencil_extent, ordered=ordered, odd_moments=odd_moments,
                     key=carrier_key, history=carrier_history(meta),
                     headroom=SC_ROUND_HEADROOM if use_headroom else 0.0,
                     full_capacity_below=FULL_CAPACITY_PENCIL_MAX if multi_round else 0,

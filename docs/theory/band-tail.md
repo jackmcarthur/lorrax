@@ -36,8 +36,9 @@ b_{ai,\nu}=\langle\psi_a\vert F_\nu\vert\psi_i\rangle .
 \tag{BT 1}
 $$
 
-$d\mu$ is a positive matrix measure that starts tens of eV up. Four of its moments
-$M_\kappa=\int x^\kappa d\mu$ are enough.
+$d\mu$ is a positive matrix measure that starts tens of eV up. It is represented by four of its moments
+$M_\kappa=\int x^\kappa d\mu$. With $M_0$ and $M_1$ alone the static response is too small by about the relative variance $s^2$ of the transition energies, with four moments
+the error is of order $s^4$: in silicon with 34 bands 6 to 11 % and 1.5 to 2 %.
 
 ## 2 Moments without empty states {#moments}
 
@@ -145,8 +146,8 @@ A(X)=\begin{pmatrix}M_0&M_1\end{pmatrix}
 \tag{BT 5}
 $$
 
-exact in the four moments and variational for $X\ge0$, less the resolvent sum of the
-[regular part](#regular). On the imaginary axis $x/(x^2+\nu^2)=1/(x+\nu^2/x)$ is again a
+exact in the four moments: a matrix Gauss quadrature with two energies per field, $2N_\mu$ in total. It is a lower bound for $X\ge0$ as long as the moments are not
+modified by the steps above. The resolvent sum of the [regular part](#regular) is taken off. On the imaginary axis $x/(x^2+\nu^2)=1/(x+\nu^2/x)$ is again a
 resolvent, and with $A(0)$ for the one moment more that it needs, $\int d\mu/x$,
 
 $$
@@ -193,7 +194,7 @@ for $x\le3\Delta$ and 1.2 % up to $9\Delta$, rms 0.2 and 0.3 %. For the omitted 
 [section 5](#electrons), $X\approx3\Delta$, single transitions are off by up to 4 %; in silicon that adds up to
 less than 1 meV.
 
-So $W-V=[W_A-\tilde V]-T$, all orders in the tail's time dependence. The $D_k$ are Hermitian
+So $W-V=[W_A-\tilde V]-T$, exact at the three frequencies. The $D_k$ are Hermitian
 but not positive (they interpolate), so they are never factored into $bb^\dagger$. In Σ_c they
 are residues $B_k=D_k\gamma_k/2$ of a shared-pole source. Their energies are far above every
 band, so this second sweep needs a handful of time nodes.
@@ -260,6 +261,9 @@ test that needs no reference is the cut itself: with W from 34 bands and its tai
 explicit sum over G carried to 536 bands, the closure of the rest gives −11.2 ± 0.7, gap +2.0.
 Against that value the mean is right to 0.1 meV at 64 bands and 1.2 meV at 34, the gap to
 0.3 and 0.6 meV.
+
+The references for GaAs, MoS$_2$ and aluminium contain the closure above their last band, so these tables test that the result does not depend on the cut. Only silicon
+has an independent sum over all bands. All runs use one set of interpolation vectors and one Coulomb cutoff, and charge outside of both is missing on either side.
 
 GaAs $4^3$, 40 Ry, Ga 3d in the valence, 3057 interpolation vectors, states within 5 eV of
 midgap; meV, against a run with all 1276 bands stored and closed:

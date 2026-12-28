@@ -29,7 +29,7 @@ Launch one MPI rank per GPU on a **square number of GPUs** ($P = 1, 4, 9, 16, 25
 
 The calculation memory bottleneck is inverting $\varepsilon_{\bq}(\omega) = I - V_{\bq}\chi^0_{\bq}(\omega)$ for a single $(\bq, \omega)$, which distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each, or $16 N_\mu^2 / P$ per GPU) across all $P$ GPUs. At the default `eqp_tolerance = 5.0` meV, expect $N_\mu \approx 5 N_b$ (scalar) or $\sim 3 N_b$ (spinor SOC).
 
-<span id="linalg"></span>The solve requires roughly 4–5 copies of a single $\varepsilon_{\bq}(\omega)$ matrix in aggregate GPU memory for GN-PPM (3–4 copies for the distributed inversion plus workspace; full-frequency `"tangential"` pole fitting peaks higher at ~20 copies), with dense linear algebra routed automatically from live device headroom.
+<span id="linalg"></span>The solve requires roughly 4–5 copies of a single $\varepsilon_{\bq}(\omega)$ matrix in aggregate GPU memory for GN-PPM (3–4 copies for the distributed inversion plus workspace), with dense linear algebra routed automatically from live device headroom. The pole fit of full-frequency `"tangential"` peaks much higher, because it solves an eigenproblem on $2$–$3\,N_\mu$ kept directions: about 35 copies at $N_\mu = 14{,}000$, twice as many in cells of a few thousand points.
 
 Because workspace memory scales as $N_q^0$, you can run as many $\bq$-points as you want once a single $\varepsilon_{\bq}(\omega)$ solve fits on your GPUs.
 
@@ -37,8 +37,8 @@ Approximate single-node (4-GPU) maximum band counts at `eqp_tolerance = 5.0` meV
 
 | Perlmutter node (4 GPUs) | GN-PPM max bands | Full-frequency `"tangential"` max bands |
 |---|---:|---:|
-| **40 GB / GPU** (160 GB total) | **~10,000** spinor (~7,000 scalar) | **~6,000** spinor (~4,000 scalar) |
-| **80 GB / GPU** (320 GB total) | **~15,000** spinor (~11,000 scalar) | **~9,000** spinor (~6,000 scalar) |
+| **40 GB / GPU** (160 GB total) | **~10,000** spinor (~7,000 scalar) | **~5,000** spinor (~3,000 scalar) |
+| **80 GB / GPU** (320 GB total) | **~15,000** spinor (~11,000 scalar) | **~7,000** spinor (~4,000 scalar) |
 
 Depending on memory pressure, LORRAX automatically selects among three pathways to distribute intermediates with bit-exact energies ($\max |\Delta E_{\mathrm{QP}}| = 0.0\;\text{eV}$):
 

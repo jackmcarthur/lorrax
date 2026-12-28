@@ -315,6 +315,7 @@ def _preview_lanczos(
     full_bse_solver: str = "davidson",
     full_bse_instability: str = "refuse",
     exchange_channel: str | None = None,
+    exciton_weights: tuple | None = None,
     sym=None,
     wfn=None,
 ) -> dict:
@@ -539,7 +540,7 @@ def _preview_lanczos(
                 davidson_margin=int(davidson_margin),
                 davidson_margin_tol_Ry=(None if davidson_margin_tol_mev is None else
                                         float(davidson_margin_tol_mev) / (RYD_TO_EV * 1.0e3)),
-                keep_W_R=haydock is not None,
+                keep_W_R=haydock is not None or bool(exciton_weights),
                 full_solver=full_bse_solver, full_on_indefinite=full_bse_instability,
                 show_progress=True,
             )
@@ -570,6 +571,24 @@ def _preview_lanczos(
         eigenvalues = None
         eigenvectors = None
         eigenvalues_host = np.zeros((0,), dtype=np.float64)
+
+    def occupied_bands() -> int:
+        """How many bands lie below the window's conduction bands, counted as the loader does."""
+        from file_io.restart_bundle import read_metadata
+        from .bse_io import resolve_n_occ
+        return n_occ_eqp if n_occ_eqp is not None else resolve_n_occ(
+            read_metadata(restart_file)["energies"], n_occ=n_occ, input_file=input_file, wfn=wfn, mesh=mesh_xy)
+    gradient_file = None
+    if exciton_weights:
+        # The slopes of these states' energy, for the forces (gw.forces).
+        from .bse_gradient import FILE, exciton_gradient, write_exciton_gradient
+        with timing.section("bse.exciton_gradient", announce=True, label="Slopes of the exciton energy"):
+            gradient_file = write_exciton_gradient(
+                FILE, exciton_gradient(data, mesh_xy, eigenvectors, eigenvalues_host, exciton_weights,
+                                       tda=tda, include_w=include_W),
+                data, mesh_xy, n_occ=occupied_bands())
+        emit_file_written(FILE, os.path.abspath(FILE),
+                          dims=f"weights {', '.join(f'{w:g}' for w in exciton_weights)} of the lowest states")
     # No second Davidson solve runs on this payload; release the q=0 W slice
     # (~2 GB/rank on MoS2 8x8) before post-processing and Haydock.
     data.pop("_W_q0_for_precond", None)
@@ -588,19 +607,14 @@ def _preview_lanczos(
         )
         with manual_stage(_stage_idx, n_stages, _post_title, name="bse.output") as _out:
             if dipole_file is not None:
-                from file_io.restart_bundle import read_metadata
                 from .absorption_common import (build_dipole_vector_bse,
                                                 exciton_dipoles_distributed,
                                                 window_dipoles,
                                                 window_transition_energies)
-                from .bse_io import resolve_n_occ
                 from .bse_window import _parse_wfn_path
-                n_occ_dip = (n_occ_eqp if n_occ_eqp is not None else resolve_n_occ(
-                    read_metadata(restart_file)["energies"], n_occ=n_occ,
-                    input_file=input_file, wfn=wfn, mesh=mesh_xy))
                 with timing.section("bse.exciton_dipoles", announce=True) as _sec_dip:
                     d_alpha, de_cv = window_dipoles(
-                        data, dipole_file, n_occ=n_occ_dip,
+                        data, dipole_file, n_occ=occupied_bands(),
                         wfn_path=_parse_wfn_path(input_file), wfn=wfn)
                     # The noeh spectra sit at the operator's own (QP) transitions, not at
                     # the velocity's (DFT) energies that divide the dipoles.
@@ -870,6 +884,7 @@ def _preview_lanczos(
         "restart_file": str(restart_file),
         "centroids_file": _centroids_file,
         "eigenvector_file": "eigenvectors.h5" if write_eigs is not None else None,
+        "gradient_file": gradient_file,
         "haydock_file": (None if haydock is None
                          else f"{haydock['out_prefix']}.h5"),
         "roots_files": tuple(roots_files),
@@ -1036,6 +1051,7 @@ def _settings_parser():
     parser.add_argument("--rpa", action="store_true")
     parser.add_argument("--bse", action="store_true")
     parser.add_argument("--write-eigs", nargs="?", const=-1, type=int)
+    parser.add_argument("--exciton-weights", type=float, nargs="+", default=None)
     parser.add_argument("--write-noeh-transitions", action="store_true", default=False)
     parser.add_argument("--dipole", default=None)
     parser.add_argument("--dipole-position-fix", action="store_true")
@@ -1109,6 +1125,7 @@ def _bse_keys() -> dict:
             "local_fields": Key("rpa", "bool"),
             "number_eigenvalues": Key("n_eig", "int"),
             "write_eigenvectors": Key("write_eigs", "int", convert=_write_eigenvectors),
+            "exciton_weights": Key("exciton_weights", "floats"),
             "write_noeh_transitions": Key("write_noeh_transitions", "bool"),
             "helicity_table": Key("helicity_table", "bool"),
             "solver": Key("solver", choices=("davidson",)),
@@ -1502,6 +1519,7 @@ def _file_rows(result, wfn_path, args):
         rows.append(("centroid coordinates", "read", result["centroids_file"]))
     rows += [(label, "written", path) for label, path in (
         ("exciton eigenvectors", result["eigenvector_file"]),
+        ("exciton gradient", result.get("gradient_file")),
         ("Haydock absorption", result["haydock_file"])) if path]
     rows += [("exciton energies", "written", path)
              for path in result["roots_files"]]
@@ -1804,6 +1822,7 @@ def _run_bse_with_wfn(report, args, use_tda, wfn, sym):
             full_bse_solver=args.full_bse_solver,
             full_bse_instability=args.full_bse_instability,
             exchange_channel=getattr(args, "spin_channel", None),
+            exciton_weights=args.exciton_weights,
             sym=sym,
             wfn=wfn,
         )

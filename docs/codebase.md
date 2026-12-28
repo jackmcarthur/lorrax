@@ -94,6 +94,17 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `epsmat_export.py` | The ζ-space W ↔ BerkeleyGW ε⁻¹(G, G′) maps, one q at a time: Coulomb whitening, the eps-sphere block, the reverse projection. |
 | `eqp_bgw.py` | Writes BerkeleyGW-compatible quasiparticle tables. |
 | `fermi_surface.py` | Builds finite-occupation Fermi-surface quadrature. |
+| `forces/driver.py` | Forces from one backward pass (`rpa_forces`, `gw_density_file`): reads the weights of the carriers, runs both energies and writes the two files ([theory](theory/rpa-forces.md)). |
+| `forces/bands.py` | Stored bands in the forces: the separable terms of χ₀ and Σ, the first-order mixing of states, and the two operators that act on internal and outer states. |
+| `forces/closure.py` | Omitted bands in the forces: the band tail's closure run backwards, by JAX through its functions of one orbital. |
+| `forces/energies.py` | The RPA correlation energy, $E_x-E_{xc}$ and the GW energy of electrons and holes, each with its slope. |
+| `forces/head.py` | The cell of the q grid around Γ in the forces (`head_correction = full`): dielectric tensor with wings, its average over the cell, and what velocity, wings and energies leave on the orbitals ([equations](theory/rpa-forces.md#head)). |
+| `forces/kernel.py` | Exchange and attraction of electron and hole in the forces: reads `exciton_gradient.h5` of `bse.bse_gradient` and turns it into what the backward pass takes ([equations](theory/exciton-forces.md#kernel)). |
+| `forces/matrices.py` | Matrices of one q and one frequency for the forces: response, screening, the tail functional, and their cotangents. |
+| `forces/meanfield.py` | From the slope of an energy to forces: one linear response problem for all atoms, the ionic potential, the average over the space group. |
+| `forces/planewaves.py` | Orbitals as plane-wave rows split over all ranks: products with matrices, overlaps, products on the FFT grid summed over k. |
+| `forces/preparation.py` | What all forces of one ground state share: levels, fields, closure moments, sums over stored bands, and matrices that wait on the host. |
+| `forces/quadrature.py` | Frequencies and times of the forces: χ₀ on the imaginary axis, and the internal line of Σ_c for carriers inside the bands. |
 | `gflat_memory_model.py` | The route-G ζ-fit planner and the centroid-load tile rule. |
 | `greens_function_kernel.py` | Builds the parent Green operators (`build_G_parents`, `build_G_tau`, the `face_green_product` SUMMA) and moves them with symmetry actions. |
 | `gw_config.py` | Defines, parses, and validates GW runtime configuration. |
@@ -321,6 +332,7 @@ The BSE contract is [BSE](architecture/bse.md); this table only says where each 
 | `bse_deck.py` | BSE deck keys: BerkeleyGW `absorption.x` and `kernel.x` names, read from the deck. |
 | `bse_densify.py` | Coarse-to-fine densification of the BSE bundle under `kgrid_fine`, its window dipoles included. |
 | `bse_gmres.py` | Shared matvec operands, the GMRES resolvent solve with the spectral deflation the W_BSE ladder reuses, and the diagonal preconditioner. The FEAST eigensolver was retired 2026-11-27; the file name is historical. |
+| `bse_gradient.py` | Slopes of exciton energies in all that the BSE reads from the GW run (`exciton_weights`): the TDA energy as a function of orbitals and $W(0)$, differentiated by JAX, and `exciton_gradient.h5` for `gw.forces`. |
 | `bse_head.py` | The q = 0 Coulomb head: its scalars and their rank-one injection. |
 | `bse_io.py` | Compatibility facade: re-exports names from `bse_window`, `bse_head`, `bse_densify`, `bse_loading` and the window names of `common.band_degeneracy`. |
 | `bse_jax.py` | The BSE driver: `python -m bse.bse_jax`. |
@@ -385,7 +397,7 @@ A namespace package (no `__init__.py`).
 | `gvec_utils.py` | G-vector bookkeeping. |
 | `h_dft.py` | $H\psi$ as a black box for Davidson. |
 | `hubbard_ops.py` | QE's DFT+U operator $V_U(k)$ and its k derivative. |
-| `ionic_gspace.py` | G-space setup of the ionic potentials and core charge. |
+| `ionic_gspace.py` | G-space setup of the ionic potentials and core charge, and their gradient in the positions of the atoms. |
 | `nscf_input.py` | Parses an NSCF input file. |
 | `operator_checks.py` | Preflight checks before DFT operators are built. |
 | `orbital_magnetization.py` | Orbital magnetization (modern theory) from a spinor WFN; a driver. Theory: `psp/orbital_magnetization_THEORY.md`. |

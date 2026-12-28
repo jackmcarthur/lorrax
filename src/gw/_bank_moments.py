@@ -633,6 +633,39 @@ def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None, n_fin
     return raw
 
 
+#: Separate sums of products of two weights: four real ones, or the real and imaginary parts of two
+#: complex ones, whose own parts are neighbours in the stacks.
+_REAL_PRODUCTS = tuple(((1., n, n),) for n in range(4))
+_COMPLEX_PRODUCTS = tuple(terms for n in (0, 2) for terms in (
+    ((1., n, n), (-1., n + 1, n + 1)), ((1., n, n + 1), (1., n + 1, n))))
+
+
+def stored_band_products(wfns, meta, left, right, *, waves: bool, mesh_xy, q_ids, execute):
+    """``(1/N_k) sum_ia left[i] right[a] rho_ai rho_ai^+`` for a few pairs of weights: ``(4, nq, mu, mu)``.
+
+    ``left`` and ``right`` ``(4, n_k, n)`` are host weights of the lowest ``n`` bands: four pairs, or with
+    ``waves`` two pairs of complex ones, real and imaginary parts in turn, and so are the results.  Same
+    kernel, orientation and average over q and -q as :func:`stored_band_moments`.
+    """
+    from common.collectives import device_put_process_local_cached
+    from ._bank_quadrature import _stream_scratch, response_weights, stream_weights
+    from .w_isdf import _w_solve_pref_scalar
+    more = response_weights(wfns, meta)[0].shape[1] - np.shape(left)[2]
+    left, right = (np.pad(np.asarray(w, np.float64), ((0, 0), (0, 0), (0, more))) for w in (left, right))
+    g_s = 2.0 / (max(1, int(getattr(meta, "nspin", 1))) * max(1, int(meta.nspinor_wfnfile)))
+    pref = device_put_process_local_cached(
+        np.asarray(_w_solve_pref_scalar(meta) / (2.0 * g_s), dtype=np.float64),
+        NamedSharding(mesh_xy, P()))
+    kernel, fixed, plan = _charge_moment_kernel(
+        wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(q_ids), ordered=False, stream_pass=False,
+        band_ranges=_moment_band_ranges(np.abs(left).max(axis=0), np.abs(right).max(axis=0)),
+        even_terms=_COMPLEX_PRODUCTS if waves else _REAL_PRODUCTS)
+    return execute(kernel, (*fixed, stream_weights(wfns, left, mesh_xy, dtype=np.float64),
+                            stream_weights(wfns, right, mesh_xy, dtype=np.float64), pref),
+                   "moment_correlation",
+                   runtime_bytes=_stream_scratch(wfns, meta, mesh_xy, None, rows=int(plan.rows)))
+
+
 def _odd_moment_ratios(M0, M1, M2, M3):
     norm = lambda a: ordered_norm(a, axis=(-2, -1))
     return jnp.stack([2 * norm(M0) / norm(M1), 2 * norm(M2) / norm(M3)], axis=-1)

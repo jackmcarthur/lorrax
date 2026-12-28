@@ -1,0 +1,452 @@
+# Forces from one backward pass {#rpa-forces}
+
+`rpa_forces = true` writes what the RPA energy at the PBE orbitals adds to the forces of the DFT run: exact
+exchange in place of $E_{xc}$, and the RPA correlation energy. `gw_density_file` writes the force of excited
+electrons and holes, minus the gradient of their GW energies. Each is the gradient of one number, so one
+backward pass gives all atoms and directions together. This page derives the pass. What only electrons and
+holes need is in [Forces of excited electrons and holes](exciton-forces.md).
+
+Code: `gw.forces`. The text names the functions, the [codebase map](../codebase.md#srcgw) the modules. From deck to
+file: [how-to](../how-to/forces.md). Deck keys: [input reference](../input_reference.md#forces).
+
+The *stored* bands are the lowest $N_b$ (`number_bands_chi`). The [band tail](band-tail.md) supplies the *omitted*
+bands above them from moments. Energies are in Ry and count from the top of the valence bands.
+
+| symbol | meaning |
+|---|---|
+| $i$; $a$; $n$, $m$ | occupied state; internal state of a sum; outer states: the occupied ones or the carriers. A letter stands for a band and a k point |
+| $\varepsilon_n$, $E_{\rm gap}$, $\Delta$ | DFT energy; DFT gap; lowest transition energy into an omitted band |
+| $p_n$ | weight of a carrier: positive for an electron, negative for a hole |
+| $N_k$, $g_s$ | number of k points, and of q; electrons per orbital, 2 |
+| $v$, $W$ | bare and screened Coulomb interaction |
+| $F_\mu$ | Coulomb-orthonormal potential of interpolation vector $\mu$ at momentum q |
+| $K_q$; $S_q$ | response between the $F$'s, positive; $1-(1+K_q)^{-1}$, that is $v-W$ between the $F$'s |
+| $H$, $V_{\rm NL}$ | Kohn–Sham Hamiltonian; its nonlocal part, projectors in spheres around the atoms |
+
+## 1 The two energies {#energies}
+
+$$
+E_{\rm RPA}=E_{\rm DFT}-E_{xc}+E_x+E_c,\qquad
+E_c=\frac1{N_k}\sum_q\int_0^\infty\!\frac{d\nu}{2\pi}\,\bigl\{\ln\det[1+K_q(i\nu)]-{\rm Tr}\,K_q(i\nu)\bigr\},
+\tag{RF 1}
+$$
+
+$$
+K_q(i\nu)=\frac{2g_s}{N_k}\sum_{i,a}\frac{x}{x^2+\nu^2}\,b_{ai}^\dagger b_{ai},\qquad
+x=\varepsilon_a-\varepsilon_i,\qquad b_{ai,\mu}=\langle a\vert F_\mu\vert i\rangle ,
+\tag{RF 2}
+$$
+
+with $E_{\rm DFT}$ and $E_{xc}$ the total and the xc energy of the DFT run, $E_x$ the exact exchange of its occupied
+orbitals, and $i\nu$ an imaginary frequency. The second energy belongs to the carriers,
+
+$$
+J=\sum_np_n\,E^{GW}_n,\qquad
+E^{GW}_n=\varepsilon_n+\langle n\vert\Sigma_x+\Sigma_c(\varepsilon_n)-V_{xc}\vert n\rangle ,
+\tag{RF 3}
+$$
+
+with $V_{xc}$ the PBE potential and $\Sigma_x$, $\Sigma_c$ the exchange and correlation parts of the self-energy.
+
+At every geometry the orbitals and energies are those of its own DFT ground state. So both energies are
+functions of the atomic positions alone, and the derivative has to follow the states. The $F_\mu$ are kept fixed.
+This is an approximation, because the interpolation vectors are fitted anew at every geometry; its error is contained in the [accuracy tables](#accuracy).
+
+## 2 The slope of an energy {#slope}
+
+The backward pass collects what multiplies each change, the cotangents. Both energies end in the same list
+(`meanfield.Slope`):
+
+$$
+dE=\sum_n2\,{\rm Re}\,\langle n\vert dH\vert\chi_n\rangle+\sum_i2\,{\rm Re}\,\langle di\vert R_i\rangle
++\sum_r\bigl[\bar V\,dV_{\rm KS}+\bar V_{xc}\,dV_{xc}+\bar\rho\,d\rho_{\rm core}\bigr]+\sum_A\Pi_A\cdot dR_A .
+\tag{RF 4}
+$$
+
+$r$ runs over the FFT grid and $A$ over the atoms with projectors. $dH$ and $dV_{\rm KS}$ are the changes of the
+whole Kohn–Sham Hamiltonian and of its local potential. They contain the Hartree and xc response to the
+change $\vert di\rangle$ of the occupied orbitals. $\rho_{\rm core}$ is the core charge of the pseudopotentials.
+
+| part | field | comes from |
+|---|---|---|
+| $\vert\chi_n\rangle$ | `pairs` | states that mix among themselves, and the carriers ([7](#following)) |
+| $\vert R_i\rangle$ | `rhs` | occupied orbitals that mix with empty ones ([7](#following)); $E_x-E_{xc}$ |
+| $\bar V(r)$ | `local` | the potential inside the closure ([6](#closure)) |
+| $\bar V_{xc}(r)$ | `xc` | $-V_{xc}$ in (RF 3): minus the density of the carriers |
+| $\bar\rho(r)$ | `core` | the core charge inside $-E_{xc}$ |
+| $\Pi_A$ | `projector` | the projectors inside the closure ([6](#closure)) |
+
+JAX differentiates LorraX's own forward functions: the closure of one orbital, the powers of the projectors,
+the Hartree and xc potential, the ionic potential. Only the sums over stored bands and the matrix functions
+have adjoints written by hand.
+
+$E_x-E_{xc}$ needs no pass through $K$. It changes with the occupied orbitals and the core charge only:
+$\vert R_i\rangle=(g_s/N_k)\,(\Sigma_x-V_{xc})\,\vert i\rangle$ and $\bar\rho(r)=-V_{xc}(r)\,\delta\Omega$,
+with $\delta\Omega$ the volume of one grid point.
+
+## 3 Frequencies and times {#quadrature}
+
+**Frequencies.** Gauss–Legendre points $t_j$ on $(-1,1)$ give $\nu_j=\nu_0\,(1+t_j)/(1-t_j)$ with
+$\nu_0=\sqrt{E_{\rm gap}\cdot60\ {\rm Ry}}$. The test is a product of two transitions $x_1$, $x_2$ between the gap
+and 60 Ry,
+
+$$
+\int_0^\infty\!\frac{d\nu}{2\pi}\,\frac{4x_1x_2}{(x_1^2+\nu^2)(x_2^2+\nu^2)}=\frac1{x_1+x_2}.
+\tag{RF 5}
+$$
+
+The code takes the smallest even number $N_\nu$ of points, from 8 to 64, that is right to $10^{-3}$ for all of them.
+A transition at the gap is the hard case, because its pole comes close to the end of the interval. The error
+falls like $\exp[-2N_\nu\sqrt{2E_{\rm gap}/\nu_0}\,]$, so $N_\nu$ grows as $(60\ {\rm Ry}/E_{\rm gap})^{1/4}$: half the gap needs
+19 % more points. `force_frequencies` sets $N_\nu$ by hand. The run warns when the error exceeds 1 %.
+
+**Times.** For $x$ from the gap to the width of the stored bands (`quadrature.ResponseRule`),
+
+$$
+\frac{x}{x^2+\nu^2}\simeq\sum_lc_{\nu l}\,e^{-x\tau_l}+c'_\nu\,x+c''_\nu\,x^3 .
+\tag{RF 6}
+$$
+
+$e^{-x\tau}$ is a function of $\varepsilon_a$ times one of $\varepsilon_i$, so the two sums separate. The $\tau_l$ are
+LorraX's minimax times. Their number grows until a least-squares fit of the weights is right to $10^{-3}$. The
+powers cost nothing, because the moments of the stored bands are needed anyway ([6](#closure)). Those moments
+count the occupied states among the $a$. In odd powers the pairs of two occupied states cancel. The internal line of
+$\Sigma_c$ has [a rule of its own](exciton-forces.md#rule).
+
+## 4 The matrices of one q {#matrices}
+
+With $w_\nu$ the weight of a frequency, $1/2\pi$ included,
+
+$$
+dE_c=\frac1{N_k}\sum_{q,\nu}{\rm Tr}[\bar K_\nu\,dK],\qquad \bar K_\nu=-w_\nu S,\qquad
+S=1-(1+K)^{-1}=(1+K)^{-1}K .
+\tag{RF 7}
+$$
+
+For the carriers let $S_s$ be a few samples of $S$, and $L_s$ the internal Green's function contracted with the
+weights $p_n$, the part that stands with sample $s$. Then the $\Sigma_c$ part of $J$ and its change are
+
+$$
+J_c=\frac1{N_k}\sum_{q,s}{\rm Tr}[S_sL_s],\qquad
+dJ_c=\frac1{N_k}\sum_{q,s}\bigl({\rm Tr}[\bar K_s\,dK_s]+{\rm Tr}[S_s\,dL_s]\bigr),\qquad
+\bar K_s=(1+K_s)^{-1}L_s\,(1+K_s)^{-1} .
+\tag{RF 8}
+$$
+
+The first term is (RF 7) with another $\bar K$. The second is a sum of the same kind, with the carriers in place
+of the occupied states. So the same functions run both energies backwards.
+
+### The tail functional {#functional}
+
+The omitted bands form a positive measure $d\mu(x)$ over transition energies $x\ge\Delta$. Only its moments
+$m_\kappa=\int x^\kappa d\mu$ are known, $\kappa=0\ldots3$. In units of $\Delta$ the tail of the response is
+
+$$
+K^{\rm tail}=\frac{2g_s}{\Delta}\,\mathcal F,\qquad
+\mathcal F=\int\!d\mu\,\frac{x}{x^2+\nu^2}=\int\!\frac{d\mu}{B(x)},\qquad B(x)=x+\frac{\nu^2}{x} .
+\tag{RF 9}
+$$
+
+In the space of the functions $1$ and $x$ this resolvent has a stationary functional. Its trial function
+$t_0+x\,t_1$ is made of two matrices. With ${\rm He}[A]=\tfrac12(A+A^\dagger)$ (`matrices.functional`),
+
+$$
+\mathcal F[m;t]={\rm He}\bigl[t^\dagger(2g-Bt)\bigr],\quad
+t=\begin{pmatrix}t_0\\t_1\end{pmatrix},\quad g=\begin{pmatrix}m_0\\m_1\end{pmatrix},\quad
+B=\begin{pmatrix}m_1+\nu^2m_{-1}&m_2+\nu^2m_0\\m_2+\nu^2m_0&m_3+\nu^2m_1\end{pmatrix} .
+\tag{RF 10}
+$$
+
+$m_{-1}=\int d\mu/x$ is the same functional at $\nu=0$, where $B$ does not contain it. The $t$ solve $Bt=g$ with
+moments that the band tail has made [safe to invert](band-tail.md#moments): it adds a small known part, and it repairs
+what no positive measure can have. $\mathcal F$ itself takes the moments without the known part.
+
+$\mathcal F$ is stationary at the $t$ of its own moments, and the known part changes $t$ little. So the derivative keeps
+$t$ and the repairs fixed. Then $\mathcal F$ is linear in the moments. For a Hermitian matrix $C$ (`matrices.pull`),
+
+$$
+{\rm Tr}[C\,d\mathcal F]=\sum_{\kappa=-1}^3{\rm Tr}[P_\kappa\,dm_\kappa],\qquad
+\begin{aligned}
+P_0&=2\,{\rm He}[t_0C]-2\nu^2\,{\rm He}[t_1C t_0^\dagger],&P_2&=-2\,{\rm He}[t_1C t_0^\dagger],\\
+P_1&=2\,{\rm He}[t_1C]-t_0C t_0^\dagger-\nu^2\,t_1C t_1^\dagger,&P_3&=-t_1C t_1^\dagger,\\
+P_{-1}&=-\nu^2\,t_0C t_0^\dagger .
+\end{aligned}
+\tag{RF 11}
+$$
+
+$P_{-1}$ goes through the same formulas once more, at $\nu=0$ and with the $t$ of $\nu=0$, and leaves four matrices.
+In $K$, $C=(2g_s/\Delta)\,\bar K$. Summed over the frequencies, each q keeps four matrices $s_\kappa$ per set of outer
+states. They multiply the changes of the moments $M_\kappa$, in Ry, a closure over all bands minus the stored ones:
+
+$$
+\sum_{q,\kappa}{\rm Tr}[s_\kappa\,dM_\kappa],\qquad M_\kappa=M_\kappa^{\rm all}-M_\kappa^{\rm stored} .
+\tag{RF 12}
+$$
+
+### The cell around Γ {#head}
+
+The Coulomb matrices leave out $q+G=0$. There a pair of an empty state $a$ and an occupied one $i$ has the element
+$q\cdot v_{ai}/x$, with $v=\partial H/\partial k$ LorraX's velocity. With $v(q)$ the Coulomb interaction and $\Omega$ the volume of the cell,
+
+$$
+\epsilon(q,i\nu)=1+v(q)\;q\cdot A\cdot q,\qquad
+A_{\alpha\beta}=\frac{2g_s}{N_k\Omega}\sum_{ai}\frac{v^{\alpha*}_{ai}v^\beta_{ai}}{x\,(x^2+\nu^2)}-w_\alpha^\dagger(1+K)^{-1}w_\beta,
+\tag{RF 20}
+$$
+
+$w_\alpha$ being the same sum with $b_{ai}$ in the place of one velocity. $-A$ is the tensor $S(\omega)$ of `head_correction = full`,
+wings folded in. The trace in $E_c$ and the finite part of $E_x$ cancel there, because the occupied and the empty states together are
+complete: $\sum_{i'}\vert\langle i'\vert e^{iqr}\vert i\rangle\vert^2=1-\sum_a\vert\langle a\vert e^{iqr}\vert i\rangle\vert^2$. What is left of $E_x+E_c$ is
+
+$$
+E_\Gamma=\frac1{N_k}\int_0^\infty\!\frac{d\nu}{2\pi}\,\bigl\langle\ln\epsilon(q,i\nu)\bigr\rangle_\Gamma
+\tag{RF 21}
+$$
+
+and a constant, averaged over the cell of the q grid around Γ. The file adds it to the $E_c$ part. On a coarse grid it matters
+more than the other parts. In the displaced silicon cell of [section 10](#accuracy) with $2\times2\times2$ k points its slope is
+52 meV/bohr. That of the rest of $E_c$ is −65, and that of $E_x-E_{xc}+E_c$ without it −1.5. It falls as $1/N_k$, and in a
+supercell at Γ as one over the number of cells (in a sheet as $N_k^{-3/2}$ on a fine mesh). In the hBN sheet with $3\times3$ k points it is 6 of 81 meV/bohr.
+
+$A$ is a sum over the k points of the deck, so a coarse grid also spoils the term itself: in the silicon cell above it gives a dielectric constant of about 50 instead
+of 12 to 13. A small direct gap at Γ gets the weight of a whole cell of the grid. In a GaAs cell
+with a DFT gap of 0.07 eV at Γ and $2\times2\times2$ k points the term is 2.4 eV and its slope 11 eV/bohr, against 7 meV/bohr for the
+rest of the correction. The slope is the right one of this energy (0.1 % off after extrapolation of the finite differences to a
+vanishing step), but the energy means nothing before the grid resolves the band edges.
+
+The slope needs none in $(1+K)^{-1}w$. At fixed $t_\beta=(1+K)^{-1}w_\beta$,
+
+$$
+dA_{\alpha\beta}=dH_{\alpha\beta}-dw_\alpha^\dagger t_\beta-t_\alpha^\dagger dw_\beta+t_\alpha^\dagger\,dK\,t_\beta ,
+\tag{RF 22}
+$$
+
+$H$ the first term of (RF 20). The last one adds a matrix of rank three to $\bar K$ at $q=0$ and goes through sections 5 and 6
+with it. The others are sums over pairs of an occupied and a stored empty band. They leave rows on the orbitals, slopes in the
+energies, and one in the projectors inside the velocity (`gw.forces.head`). Two things come on top:
+
+* **Omitted bands.** A state far above the gap still has a velocity. What the stored bands leave of $v\vert i\rangle$ counts at its mean
+  energy. LorraX's $S$ stops at the stored bands.
+* **Empty bands follow the atoms through the omitted ones** as well, by one linear solve. They make the static response, and
+  a low band that moves with its atom needs high ones for it. Without this the slope is 1.9 % off in silicon and 25 % in the hBN sheet, with it
+  0.02 and 0.6 %. Silicon folded to 16 atoms, at Γ alone, gives every atom the same force to $4\cdot10^{-5}$ eV/Å.
+
+## 5 Stored bands {#stored}
+
+All that the stored bands contribute is a sum of separable terms, one per time and per power of the energy:
+
+$$
+\frac1{N_k}\sum_q\sum_{n,a}f(\varepsilon_n)\,g(\varepsilon_a)\sum_{\mu\nu}
+\langle a\vert F_\mu\vert n\rangle\,Z_{\mu\nu}\,\langle a\vert F_\nu\vert n\rangle^* .
+\tag{RF 13}
+$$
+
+The matrices $Z$ follow from section 4. For the times and powers of (RF 6) they are sums of the $\bar K_\nu$, for the
+Green's function sums of the $S_s$. For the powers that take the stored bands out of the moments they are
+$-s_\kappa$. $\Sigma_x$ is one more term, with $Z=-1$ and occupied $a$. At fixed $Z$ two operators hold the rest,
+
+$$
+T=\sum_nf(\varepsilon_n)\sum_{\mu\nu}F_\mu\vert n\rangle\,Z_{\mu\nu}\,\langle n\vert F_\nu^\dagger,\qquad
+Y=\sum_ag(\varepsilon_a)\sum_{\mu\nu}F_\nu^\dagger\vert a\rangle\,Z_{\mu\nu}\,\langle a\vert F_\mu .
+\tag{RF 14}
+$$
+
+$T$ acts on the internal bands and $Y$ on the outer ones. (RF 13) is $\sum_ag(\varepsilon_a)\langle a\vert T\vert a\rangle$ and also
+$\sum_nf(\varepsilon_n)\langle n\vert Y\vert n\rangle$. Its change is that of the first at fixed $T$ plus that of the second at fixed $Y$.
+
+**The varied leg stays on the grid.** $T\vert a\rangle$ meets a varied orbital $\langle da\vert$, and $Y\vert n\rangle$ meets
+$\langle dn\vert$. The interpolation vectors were fitted to products of stored orbitals, and a product with a varied one is
+none of them. So this leg keeps all its plane waves, and only the other one is taken at the interpolation points
+$r_\mu$ (`bands.StoredBands.act`):
+
+$$
+T_k(r,\mu)=\sum_qD_{k-q}(r,\mu)\,A_q(r,\mu),\qquad Y_k(r,\mu)=\sum_qG_{k+q}(r,\mu)\,A_q(r,\mu)^* ,
+\tag{RF 15}
+$$
+
+with $D(r,\mu)=\sum_nf\,\psi_n(r)\psi_n^*(r_\mu)$, $G(r,\mu)=\sum_ag\,\psi_a(r)\psi_a^*(r_\mu)$, and $A_q$ the fields
+times $Z$. The products run on the FFT grid for a few $\mu$ at a time, and an FFT over k does the convolution. An
+oscillating term, with a complex time, takes two such products, for itself and for its complex conjugate. Time
+reversal turns the second at (k, q) into the first at (−k, −q). If the sum holds q and −q, or they are the same (one or
+two k points per direction), and the weights are even in k, both have the same sum, and the code takes one of them
+twice. On a wedge of q it takes both. The RPA force has no oscillating terms.
+
+## 6 Omitted bands {#closure}
+
+The closure needs no empty state ([moments](band-tail.md#moments)), and it is a sum over single orbitals,
+
+$$
+M_\kappa^{\rm all}=\frac1{N_k}\sum_nw_n\,\langle F\psi_n\vert(H-\varepsilon_n)^\kappa\vert F\psi_n\rangle ,\qquad
+\sum_{q,\kappa}{\rm Tr}[s_\kappa M_\kappa^{\rm all}]=\sum_nw_n\,{\rm value}(\psi_n,\varepsilon_n;V,\beta),
+\tag{RF 16}
+$$
+
+with $w_n=1$ for occupied states and $N_kp_n$ for carriers, $V$ the local potential and $\beta$ the projectors. To get
+the second form the code contracts the fields with the $s_\kappa$ first and sums over q. That leaves tables on the FFT
+grid and one matrix per atom and power, the same for all orbitals. LorraX's functions of one orbital make up
+`value`, and JAX differentiates it with respect to
+
+* the orbital, which gives $\vert Q_n\rangle$ with $dE=\sum_n2\,{\rm Re}\,\langle dn\vert Q_n\rangle$;
+* the energy: the same gradient once more, in forward mode. `value` is linear in $\varepsilon_n$, so this slope is
+  also the exact difference quotient between two states;
+* the potential, which adds to $\bar V(r)$;
+* the projectors, which gives $\Pi_A$. $V_{\rm NL}$ does not commute with $F$, so the closure changes when an atom
+  moves even if no orbital does.
+
+**The varied leg keeps the whole sphere.** The band tail writes the matrix of an atom in a small basis, made of
+occupied orbitals times projectors. A varied orbital, a moved projector or a changed potential is not in that
+basis, and large terms cancel between the three. So the varied leg keeps every grid point of the sphere, and
+only the other one stays in the basis (`closure._half_program`). With both legs in the basis of the band tail the
+$E_c$ force is off by 51 % in GaAs, where the projectors hold the Ga 3d shell, and by 2.8 % in silicon.
+
+A moment is off by about the orbital weight that the basis drops, its derivative by the square root of that weight.
+So the forces let the basis drop $10^{-5}$ (`preparation._KERNEL_TOL`), where the band tail of $W$ allows $10^{-3}$.
+The value that JAX differentiates and the one the energy is made of come from two programs. They agree to about
+$10^{-7}$, and the run refuses above 1 % (`GATE forces_closure`).
+
+### Left out: the border of the stored bands {#border}
+
+When an atom moves, stored empty bands mix with the omitted ones. The closure over all bands does not notice, but
+the stored moments do. So the difference of the two changes, by the part in which the internal electron crosses
+the border from a stored to an omitted band. The code leaves this part out on purpose. Every error in the
+[accuracy tables](#accuracy) contains it: 0.4 to 1.7 % for the $E_c$ force, 0.4 to 1.8 % for the carriers.
+
+## 7 States and energies follow the atoms {#following}
+
+First-order perturbation theory turns the changes of a state and of its energy into $dH$:
+$\vert dn\rangle=\sum_{m\ne n}\vert m\rangle\langle m\vert dH\vert n\rangle/(\varepsilon_n-\varepsilon_m)$ and
+$d\varepsilon_n=\langle n\vert dH\vert n\rangle$. Inside a set of states a sum
+$\sum_nf(\varepsilon_n)\langle n\vert O\vert n\rangle$ therefore changes by
+
+$$
+\sum_{mn}\Theta_{mn}\langle n\vert dH\vert m\rangle,\qquad
+\Theta_{mn}=O_{mn}\,\frac{f(\varepsilon_m)-f(\varepsilon_n)}{\varepsilon_m-\varepsilon_n},\qquad
+\Theta_{nn}=O_{nn}\,f'(\varepsilon_n) ,
+\tag{RF 17}
+$$
+
+which is $\vert\chi_n\rangle=\tfrac12\sum_m\Theta_{mn}\vert m\rangle$ in (RF 4). In the closure the operator itself depends on
+$\varepsilon_n$, and $\Theta_{mn}=(\langle m\vert Q_n\rangle-\langle n\vert Q_m\rangle^*)/(\varepsilon_n-\varepsilon_m)$. Where two energies agree, the
+derivative takes the place of the quotient.
+
+| states | mix with | treatment |
+|---|---|---|
+| occupied, outer | each other | (RF 17) |
+| occupied, outer | all empty states | source $\vert R_i\rangle$ of the [response problem](#response) |
+| stored, internal | each other | (RF 17) with $O=T$ |
+| occupied, internal | omitted bands | source $\vert R_i\rangle$ |
+| stored and empty, internal | omitted bands | [left out](#border) |
+| carriers | all bands | [on their page](exciton-forces.md#following) |
+
+## 8 One response problem for all atoms {#response}
+
+$\vert di\rangle$ in (RF 4) depends on $dH$, and $dH$ on the density that the $\vert di\rangle$ make. Forwards, this is one linear
+problem per atom and direction. Backwards, it is one problem for all, for the z-vector $\vert z_i\rangle$ (`meanfield.MeanField.relax`):
+
+$$
+(H-\varepsilon_i)\vert z_i\rangle+\frac{g_s}{N_k}P_eK_{\rm Hxc}[n_z]\vert i\rangle
+=-P_e\Bigl\{\vert R_i\rangle+\frac{g_s}{N_k}\bigl(K_{\rm Hxc}[n_e]+K_{xc}[\bar V_{xc}]\bigr)\vert i\rangle\Bigr\} .
+\tag{RF 18}
+$$
+
+$P_e$ projects on the empty states. $K_{\rm Hxc}[n]$ is the first-order Hartree and xc potential of $n(r)$ electrons per
+grid point, a density $n/\delta\Omega$: JAX's directional derivative of LorraX's potential. $K_{xc}$ is its xc part.
+$n_z=2\,{\rm Re}\sum_i\psi_i^*z_i$ is the density of the unknowns, and $n_e=\bar V+2\,{\rm Re}\sum_n\psi_n^*\chi_n$ the one that the
+slope already contains. The operator is symmetric, and positive if the DFT ground state is stable, so
+conjugate gradients solve it. What is left is the ionic potential, with $V_{\rm loc}$ its local part:
+
+$$
+\begin{aligned}
+dE&=\sum_r(n_e+n_z)\,dV_{\rm loc}+\sum_n2\,{\rm Re}\,\langle n\vert dV_{\rm NL}\vert\chi_n\rangle
++\sum_i2\,{\rm Re}\,\langle i\vert dV_{\rm NL}\vert z_i\rangle\\
+&\quad+\sum_r\bigl(\delta\Omega\,K_{xc}[n_e+n_z+\bar V_{xc}]+\bar\rho\bigr)\,d\rho_{\rm core}+\sum_A\Pi_A\cdot dR_A .
+\end{aligned}
+\tag{RF 19}
+$$
+
+JAX differentiates $V_{\rm loc}$ and $\rho_{\rm core}$ in the positions, once for all atoms, and a projector moves by a phase.
+So this is the ionic force on a charge: the one that exchange, correlation and carriers move, after the other
+electrons have relaxed around it. With crystal symmetry the code averages the result over the space group.
+
+## 9 Cost {#cost}
+
+$N_\mu$ interpolation points, $N_G$ plane waves of an orbital or a field, $N_r$ points of the FFT grid, $N_o$ occupied
+bands and $N_b$ stored ones all grow with the size $N$ of the cell.
+
+| step | work | for each |
+|---|---|---|
+| fields, closure moments | $N_\mu^2N_G+N_\mu N_r\log N_r$ | q |
+| stored bands, forwards | $N_\mu^2N_b$ | k, time |
+| $K$, $S$, $\bar K$, tail | $N_\mu^3$ | q, frequency |
+| stored bands, backwards | $N_\mu^2N_G+N_\mu N_GN_b+N_b^2N_G$, and $5N_\mu$ transforms | k, time |
+| closure, backwards | $N_\mu^2N_G+N_\mu N_r\log N_r$; $N_oN_r\log N_r$ | q; k |
+| response of the ground state | $N_o^2N_G$, and $H$ on $N_o$ orbitals | k, step of the solver |
+
+Together this is $O(N^3N_k)$, plus $N^2N_k\log N_k$ for the convolutions over k. No matrix in $G,G'$ is formed, and
+nothing is stored for pairs (k, q). Where every k equals its opposite, as in a large cell at $\Gamma$, the fields and all sums
+over orbitals are real functions. The stored bands then run in real arithmetic, which takes a quarter of the operations in
+the largest product and half in the others, and two points share a transform.
+
+The RPA force at $\Gamma$ on 16 A100 with 40 GB, in seconds:
+
+| cell | $N_\mu$ | $N_o$, $N_b$ | frequencies | $K$, $S$, tail | stored bands | omitted bands |
+|---|---|---|---|---|---|---|
+| Si, 128 atoms | 23296 | 256, 2176 | 20 | 113 | 49 | 84 |
+| MoS₂ sheet, 108 atoms | 28368 | 468, 4212 | 16 | 183 | 182 | 68 |
+
+The response of the ground state, tables and moments add one to two minutes. An electron and a hole at the band edges
+took 7 minutes more in silicon and 16 in MoS₂. Carriers deeper than $0.75\,E_{\rm gap}$ take several times as long as the
+RPA force: two holes 3 eV deep and an electron in 16 atoms of GaAs 6 minutes, against 2.
+
+**Memory.** Only the sums per time and power wait between the stages, forwards and backwards: for $N_\tau$ times
+$2N_\tau+18$ matrices $N_\mu^2$ per q, 14 of them for the factor of the Coulomb matrix, the moments and their pulls. Carriers
+add 18, two per channel of the internal line and, if they are deep, two per channel of the response next to the real axis.
+All are split over the ranks. They stay on the devices if half the budget and room for 80 matrices are left there, else in
+host memory, and on disk where that is full. They are real, half the size, if every q equals its opposite. The matrices of the
+frequencies are mixed from them and added back as many at a time as the room allows; with carriers one frequency works on
+about 40 matrices at once, which sets the smallest number of GPUs.
+
+## 10 Accuracy {#accuracy}
+
+The reference is the derivative of the same energy by finite differences. Two-atom cells with displaced atoms,
+$2\times2\times2$ k points or a similar grid:
+
+| cell | $E_c$ | $E_x-E_{xc}$ | sum of the $E_c$ force over the atoms |
+|---|---|---|---|
+| Si | 0.39 % | 0.17 % | 0.00 meV/bohr |
+| GaAs with Ga 3d | 1.35 % | 0.33 % | 0.05 meV/bohr |
+| hBN sheet, truncated Coulomb interaction | 1.69 % | 0.76 % | 2.6 meV/bohr |
+
+These are shares of each part. Without the cell around Γ the two parts nearly cancel in Si and GaAs: 3.7 and 7.2 meV/bohr are left, against
+DFT forces of 335 and 202, and the errors of 0.3 and 1.5 meV/bohr are 9 and 20 % of that. In hBN the sum is 205 meV/bohr, 0.2 off.
+
+With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 150 per occupied band) the $E_c$ force is
+1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
+the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.4 to 1.8 % off.
+
+The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the sum, and the code does not remove it. In a
+two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells of 16 atoms, Si
+and GaAs, folded from the 2-atom ones and with their atoms in another order, give the force of the small cell on
+every atom to 0.04 %. So does an MoS₂ sheet of 108 atoms at $\Gamma$, compared with the 3-atom cell with
+$6\times6\times1$ k points and its 12 symmetry operations. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge
+of 5 q gives the forces of all 9 to 0.001 meV/bohr.
+
+## 11 Limits {#limits}
+
+| the run needs | else |
+|---|---|
+| `w_band_tail = true` and all that it needs: a one-shot RPA run with `compute_mode = tangential`, a PBE start without +U, time reversal, one spin channel | `GATE forces_need_band_tail`, `w_band_tail_*` |
+| scalar orbitals | `GATE forces_scalar` |
+| every band full or empty | `GATE forces_insulator` |
+| a k grid that contains Γ | `GATE forces_kgrid` |
+| norm-conserving pseudopotentials with nonlocal projectors | `GATE forces_projectors` |
+| a DFT ground state that is a minimum on the k grid of the WFN: the SCF run on the same grid | `GATE forces_response` |
+| a positive Coulomb matrix; $1+K$ and the moments of the omitted bands positive | `GATE forces_coulomb`, `forces_finite` |
+| the closure's two values within 1 % | `GATE forces_closure` |
+| `force_frequencies` at least 0, `gw_density_state` at least 1; `rpa_forces` or `gw_density_file` with `forces_only` | `GATE forces_values`, `forces_only` |
+
+* The forces of the DFT run are in neither file.
+* With `head_correction = off` the [cell around Γ](#head) is left out. The parts for $E_x-E_{xc}$ and $E_c$ in the file mean something
+  only together: each of them lacks a large term that cancels in the sum.
+* AMD devices run the transforms of the closure outside XLA, where JAX cannot differentiate them. The forces need
+  NVIDIA devices.

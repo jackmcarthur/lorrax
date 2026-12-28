@@ -678,12 +678,15 @@ def shifted_sum(ops: DenseOps, moments, shift: float = 0.0):
                        ops.lin((1.0, m3), (x, m2)), m0, m1)
 
 
-def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float):
-    """``(Re A(i nu), (T_0, T_1))`` for ``int dmu(x) x / (x^2 + nu^2)`` with zero extra factorizations."""
+def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need_value: bool = True):
+    """``(Re A(i nu), (T_0, T_1))`` for ``int dmu(x) x / (x^2 + nu^2)`` with zero extra factorizations.
+
+    Without ``need_value`` the value is None and its two matrix products are saved.
+    """
     m0, m1, m2, m3 = moments
-    x = float(nu) ** 2
-    return _ritz_value_and_vectors(ops, ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)),
-                                   ops.lin((1.0, m3), (x, m1)), m0, m1)
+    x = nu * nu
+    return _schur_cholesky(ops, ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)),
+                           ops.lin((1.0, m3), (x, m1)), m0, m1, need_value=need_value, need_vectors=True)
 
 
 def dynamic_sum(ops: DenseOps, moments, static, nu: float):

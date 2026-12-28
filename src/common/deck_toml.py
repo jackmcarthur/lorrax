@@ -61,6 +61,7 @@ _GW_TOML_KEYS = frozenset({
     "nval", "ncond", "number_bands_protected",
     "sigma_omega_range",
     "broadening", "band_extrapolation", "w_band_tail", "sigma_band_tail", "head_correction",
+    "rpa_forces", "gw_density_file", "gw_density_state", "force_frequencies", "forces_only",
     "smearing", "restart",
     "screening", "relativity", "bispinor_route",
     "sc",
@@ -806,7 +807,10 @@ def flatten_gw_bse_toml(
         _set_unique(flat, "sigma_regularization_ev", float(gw_tbl["broadening"]), "[gw] broadening", origins)
     if "band_extrapolation" in gw_tbl:
         _set_unique(flat, "use_band_extrapolation", bool(gw_tbl["band_extrapolation"]), "[gw] band_extrapolation", origins)
-    for bk in ("w_band_tail", "sigma_band_tail"):
+    for name, kind in (("gw_density_file", str), ("gw_density_state", int), ("force_frequencies", int)):
+        if name in gw_tbl:
+            _set_unique(flat, name, kind(gw_tbl[name]), f"[gw] {name}", origins)
+    for bk in ("w_band_tail", "sigma_band_tail", "rpa_forces", "forces_only"):
         if bk in gw_tbl:
             if not isinstance(gw_tbl[bk], bool):
                 raise ValueError(
@@ -1039,7 +1043,7 @@ def flatten_gw_bse_toml(
             "number_cond_bands_coarse", "number_eigenvalues",
             "kgrid_fine", "kshift_fine", "qgrid", "full_bse",
             "eqp_corrections", "energy_resolution", "broadening_type",
-            "omega_range_ev", "write_eigenvectors", "spin_channel",
+            "omega_range_ev", "write_eigenvectors", "exciton_weights", "spin_channel",
             "polarization", "use_velocity", "dipoles", "dipole_file",
             "qpath", "qpath_points", "haydock", "number_iterations",
             "exciton_q", "extended_kernel",
@@ -1139,6 +1143,12 @@ def flatten_gw_bse_toml(
         else:
             we_n = int(we)
         _set_unique(flat, "write_eigenvectors", we_n, "[bse] write_eigenvectors", origins)
+
+    if "exciton_weights" in bse_tbl:
+        w = bse_tbl["exciton_weights"]
+        w = w if isinstance(w, (list, tuple)) else [w]
+        _set_unique(flat, "exciton_weights", _format_seq(w, "[bse] exciton_weights", length=len(w), cast=float),
+                    "[bse] exciton_weights", origins)
 
     if "spin_channel" in bse_tbl:
         sc_ch = str(bse_tbl["spin_channel"]).strip().lower()

@@ -191,7 +191,8 @@ def line_selection_price(rows, *, mesh, nq, execution, eigh_backend="auto",
             resident = 16 * n_loc * (2 * blocks + 2 * largest * rsvd_ell)
             workspace = (
                 distrib_la.eigh_stack_proposal(mesh, (int(nq), dil_side, dil_side), np.complex128)
-                + 16 * n_loc * (largest ** 2 + 2 * largest * rsvd_ell + 4 * dil_side ** 2)
+                # _rsvd_batch_kernel, compiled on an A100 at n 4096 to 28368: 12.4 n ell + 14 ell^2.
+                + 16 * n_loc * (13 * largest * rsvd_ell + 4 * dil_side ** 2)
             )
         else:
             resident = 16 * 2 * n_loc * (blocks + largest ** 2)
@@ -1136,8 +1137,9 @@ def staged_scalar_bytes(*, parents, ranks, side, carrier, packed, ordered, infin
     kept_stage = 3 * w * w + n * w + w * iw
     outputs = n * w
     stacks = max(members + r * r + kept_stage, kept_stage + w * w + outputs)
+    # The Gram eigh runs beside its own operand: H and the outputs wait on the host.
     return per_rank(stacks), (
-        (r, per_rank(members + r * r)),
+        (r, per_rank(r * r)),
         (w, per_rank(kept_stage)),
     )
 

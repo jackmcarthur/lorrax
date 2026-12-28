@@ -531,9 +531,37 @@ def _ionic_gspace_jit(
     return V_loc_r, rho_core_r, rho_core_G_scaled
 
 
+def ionic_gradient(mf, species_list, fft_grid, v_bar, core_bar, *, truncation_2d: bool = False) -> np.ndarray:
+    """``dE/dR`` ``(n_at, 3)`` per bohr, atoms as in ``mf``, of the potential and core charge built above.
+
+    ``dE = sum_r v_bar dV_loc + core_bar drho_core`` with plain sums over the grid points: the reverse-mode
+    derivative of :func:`_ionic_gspace_jit` in the positions, one pass for all atoms.
+    """
+    nx, ny, nz = (int(n) for n in fft_grid)
+    prep = _prepare_ionic_inputs(mf, species_list, (nx, ny, nz), truncation_2d=bool(truncation_2d),
+                                 need_core=True)
+    names = ("r_pad", "vloc_r_pad", "rho_c_pad", "w0_pad", "z_e2", "q_grid", "species_tau",
+             "species_natoms", "vloc_q0", "species_meta", "B_cart", "scalars")
+
+    def energy(tau):
+        v, core, _ = _ionic_gspace_jit(
+            *(tau if n == "species_tau" else prep[n] for n in names), max_atoms=prep["max_atoms"],
+            nx=nx, ny=ny, nz=nz, truncation_2d=bool(truncation_2d), compute_core=prep["compute_core"])
+        return jnp.sum(v * v_bar) + (jnp.sum(core * core_bar) if prep["compute_core"] else 0.0)
+    crystal = np.asarray(jax.grad(energy)(prep["species_tau"]))
+    kinds, out = np.asarray(mf.atom_types, dtype=int), np.zeros((len(mf.atom_types), 3))
+    live = [sp for sp in species_list if np.any(kinds == int(sp.z_atomic))]
+    for of_species, sp in zip(crystal, live):
+        on = np.flatnonzero(kinds == int(sp.z_atomic))
+        out[on] = of_species[:len(on)]
+    # tau = R @ inv(lattice), and the rows of B are 2 pi inv(lattice)^T.
+    return out @ np.asarray(prep["B_cart"]) / (2.0 * np.pi)
+
+
 __all__ = [
     "accumulate_species_on_G",
     "build_fft_G_data",
     "build_ionic_and_core",
+    "ionic_gradient",
     "species_structure_factors",
 ]

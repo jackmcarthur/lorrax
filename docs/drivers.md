@@ -249,6 +249,7 @@ G(τ) is never materialized; it exists only as $\psi\psi^*$ phases inside the
 | `sigma_mnk.h5` | dynamic modes: the on-shell Σ band matrices Σ_mn(E_m), Σ_mn(E_n) and diagonals |
 | `qp_wfn_rotations.h5` | the QP eigensystem $U$, $E_\mathrm{QP}$ with the source-WFN fingerprint, read by htransform, BSE and SC seeding |
 | `WFN_qp.h5` | ψ rotated by U with QP energies (`write_wfn_h5`); a one-shot run on a symmetry-reduced WFN writes none |
+| `rpa_forces.dat`, `gw_density_forces.dat` | forces on the atoms, with `rpa_forces` and `gw_density_file` ([how-to](how-to/forces.md#output)) |
 | `tmp/zeta_q.h5` | ζ, plus `zeta_q_mu{1,2,3}.h5` on bispinor runs |
 | `tmp/isdf_tensors_<N_mu>.h5` | the restart bundle with the static W0; the BSE input |
 | `gwjax.out` | the run report |
@@ -438,6 +439,7 @@ absorption spectrum.
 | `energy_resolution` / `gaussian_broadening` / `lorentzian_broadening` | 0.1 eV / on / off | broadening of `absorption_eh.dat` and `absorption_noeh.dat` (BerkeleyGW's files, from the computed states and the window's transitions; `bse.out` states the broadening of each spectrum file; complete below the highest root) |
 | `polarization` / `omega_min_ev` / `omega_max_ev` / `delta_frequency` / `no_eps1` | the three axes / 0 / 15 / 0.01 / false | polarization along b1 b2 b3 (the Cartesian vector is normalized); the frequency grid in eV; `no_eps1 = true` writes ε₁ as ones in the Haydock HDF5 |
 | `write_eigenvectors` | 0 | `eigenvectors.h5`: 0 none, N > 0 the lowest N, < 0 every computed state |
+| `exciton_weights` | none | one number per state from the lowest up: writes `exciton_gradient.h5`, the slopes of the weighted energy of these excitons in the band energies, the orbitals and $W(0)$, for [forces on the atoms](how-to/forces.md#excited). Tamm–Dancoff on the GW k grid (`GATE exciton_gradient`) |
 | `helicity_table` | false | with `dipole_file`: in-plane circular strengths $I_\pm = \lvert D_x \mp i D_y\rvert^2/(2N_k)$ in `bse.out` ([helicity](architecture/bse.md#dipoles-and-absorption)) |
 | `haydock` / `number_iterations` | false / 200 | after the eigensolve, Haydock steps on the same payload; writes `absorption_haydock.h5` and `absorption_haydock*_eh.dat`; with `--out-prefix P` the files are `P_haydock…`. Column 4 of the text files is `eps2(omega) without electron-hole interaction` |
 

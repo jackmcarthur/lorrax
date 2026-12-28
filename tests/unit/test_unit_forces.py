@@ -1,0 +1,864 @@
+"""Forces from one backward pass (gw.forces): quadratures, matrix derivatives, band sums, rows, files.
+
+Every part is compared with a closed form, with numpy on whole arrays, or with central differences of its
+own value.  What the parts give together for a crystal is checked against differences of energies in
+docs/theory/rpa-forces.md.
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace as NS
+
+import h5py
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.sharding import NamedSharding
+
+jax.config.update("jax_enable_x64", True)
+
+from gw.forces import bands, matrices, meanfield, planewaves as pw, quadrature    # noqa: E402
+from solvers.moment_tail import dynamic_value_and_vectors, local_ops, ritz_vectors    # noqa: E402
+
+EDGE, TOP, ETA = 3.0, 5.0, 0.25 / 13.6057
+
+
+def _dagger(a):
+    return np.conj(np.swapaxes(a, -1, -2))
+
+
+def _random(rng, *shape):
+    return rng.normal(size=shape) + 1j * rng.normal(size=shape)
+
+
+def _hermitian(rng, *shape):
+    a = _random(rng, *shape)
+    return 0.5 * (a + _dagger(a))
+
+
+# ---------------------------------------------------------------------------
+# Quadratures
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("gap", [0.02, 0.1, 0.5])
+def test_chi0_and_the_frequency_integral(gap):
+    rule = quadrature.response_rule(gap, TOP)
+    x, n = np.geomspace(gap, TOP, 457)[:, None], len(rule.tau)
+    exact = x / (x * x + rule.nu**2)
+    basis = np.concatenate([np.exp(-x * rule.tau), x ** np.arange(quadrature.N_POWERS)], axis=1)
+    error = (np.abs(basis @ rule.c.T - exact).max(axis=0) / exact.max(axis=0)).max()
+    assert error < 1.1e-3 and error < 1.1 * rule.error
+    np.testing.assert_allclose(basis @ rule.static * x[:, 0].min(), x[:, 0].min() / x[:, 0], atol=1.1 * rule.error)
+    # Even powers would count pairs of occupied states.
+    assert not rule.c[:, [n, n + 2]].any() and max(n, len(rule.nu)) <= 40
+    a, b = np.geomspace(gap, 60.0, 41), np.geomspace(gap, 60.0, 37)
+    line_a, line_b = (2.0 * e[:, None] / (e[:, None] ** 2 + rule.nu**2) for e in (a, b))
+    np.testing.assert_allclose((line_a * rule.weight) @ line_b.T * (a[:, None] + b), 1.0, atol=1.1e-3)
+
+
+def _waves(times, x):
+    """What the times of a rule stand for, channel by channel."""
+    out = []
+    for (_, sin), t in zip(quadrature.channels(times), times):
+        e = np.exp(1j * t * x)
+        out += [e.real] if sin is None else [e.real, e.imag]
+    return np.stack(out, axis=1)
+
+
+def _samples(w, rule, line):
+    """An excitation ``w`` of W at the samples of a rule: ``2 w / (w^2 - z^2)``."""
+    near = 2.0 * w[:, None] / (w[:, None] ** 2 - line.points**2)
+    return np.concatenate([2.0 * w[:, None] / (w[:, None] ** 2 + rule.nu**2), near.real, near.imag], axis=1)
+
+
+@pytest.fixture(scope="module")
+def carrier_rules():
+    """``(gap, depth, eta, rule of chi0, rule of the carriers)``: at the edges, and inside the bands."""
+    out = {}
+    for name, gap, depth in (("shallow", 0.1, (0.05, 0.02)), ("hole", 0.02, (0.0, 0.2)), ("both", 0.1, (0.3, 0.12))):
+        rule = quadrature.response_rule(gap, TOP)
+        eta = ETA if max(depth) > quadrature.REACH * gap else 0.0
+        out[name] = gap, depth, eta, rule, quadrature.shared(lambda: quadrature.carrier_rule(
+            rule, depth=depth, lowest=gap, far=(TOP - gap, 1.0), edge=EDGE, eta=ETA))
+    return out
+
+
+@pytest.mark.parametrize("name, windows", [("shallow", 1), ("hole", 2), ("both", 3)])
+def test_the_internal_line_of_a_carrier(carrier_rules, name, windows):
+    """``Re 1/(X + w + i eta)`` from times and samples of W, on points between those of the fit."""
+    gap, depth, eta, rule, line = carrier_rules[name]
+    w = np.concatenate([np.linspace(gap, gap + max(depth) + 0.3, 173), np.geomspace(gap, 20.0, 91)])
+    samples, first = _samples(w, rule, line), 0
+    assert len(line.windows) == windows and (len(line.points) > 0) == (eta > 0.0)
+    for window in line.windows:
+        c = line.c[:, first:first + sum(1 if s is None else 2 for _, s in quadrature.channels(window.times))]
+        first += c.shape[1]
+        for (low, high), own, other, far in ((window.electrons, *depth, TOP - gap), (window.holes, *depth[::-1], 1.0)):
+            if high == low:
+                continue
+            # From a carrier of the same band, and from one of the other.
+            x = np.concatenate([np.linspace(low - own, min(high, low + 0.4) + gap + other, 211),
+                                np.linspace(low - own, min(high, far) + gap + other, 97)])
+            d = x[:, None] + w
+            size = np.hypot(d, eta)
+            error = np.abs(_waves(window.times, x) @ c.T @ samples.T - d / size**2) * size
+            assert error[np.abs(d) >= 4.0 * eta].max() < 0.03 and error[:, w > 1.0].max() < (1e-3 if eta else 4e-3)
+            assert error.max() < 1.05 * line.error < (0.05 if eta else 6e-3)
+    assert first == line.c.shape[1]
+
+
+def test_chi0_next_to_the_real_axis(carrier_rules):
+    gap, _, _, _, line = carrier_rules["both"]
+    x, z = np.geomspace(gap, TOP + 1.0 - gap, 311), line.points
+    exact = x[:, None] / (x[:, None] ** 2 - z**2)
+    found = _waves(line.response_times, x) @ line.response_c.T
+    error = np.abs(found[:, :len(z)] + 1j * found[:, len(z):] - exact).max(axis=0) / np.abs(exact).max(axis=0)
+    assert error.max() < 1e-5
+    # Turned by half the largest phase, every pair of chi0 has a positive real part.
+    assert (np.exp(-1j * line.angles) * exact).real.min() > 0.0
+    assert carrier_rules["shallow"][-1].response_c.shape == (0, 0)
+
+
+# ---------------------------------------------------------------------------
+# Matrices of one q
+# ---------------------------------------------------------------------------
+
+def _measure(rng, x, n=5):
+    """``m_k = sum_i x_i^k v_i^+ v_i`` and the function ``f -> sum_i f(x_i) v_i^+ v_i``."""
+    v = 0.3 * _random(rng, len(x), n)
+
+    def total(f):
+        return (_dagger(v) @ (f(x)[:, None] * v))[None]
+    return [total(lambda x, k=k: x**k) for k in range(4)], total
+
+
+def _trace(pairs):
+    """``sum Tr[X dA]``."""
+    return sum(float(np.trace(np.asarray(x)[0] @ np.asarray(d)[0]).real) for x, d in pairs)
+
+
+def _slope(value, operands, change, h=2.0e-4):
+    """Central differences with two steps: the error is of fourth order."""
+    def difference(h):
+        up, down = (value([a + s * h * d for a, d in zip(operands, change)]) for s in (1.0, -1.0))
+        return (up - down) / (2.0 * h)
+    return (4.0 * difference(0.5 * h) - difference(h)) / 3.0
+
+
+#: Two energies over the edge: with two trial functions the tail of such a measure is exact.
+TWO = np.repeat([1.3, 4.1], 7)
+
+
+@pytest.mark.parametrize("nu", [0.0, 0.7, 3.0])
+def test_the_tail_and_its_derivative(nu):
+    rng, ops = np.random.default_rng(3), local_ops()
+
+    def tail(m):
+        t0 = ritz_vectors(ops, m, 0.0)
+        static = matrices.functional(ops, m, t0)
+        t = dynamic_value_and_vectors(ops, m, static, nu)[1]
+        return matrices.functional(ops, m, t, nu**2, static), static, t, t0
+    m, total = _measure(rng, TWO)
+    value, static, *_ = tail(m)
+    np.testing.assert_allclose(static, total(lambda x: 1.0 / x), atol=1e-9)
+    np.testing.assert_allclose(value, total(lambda x: x / (x * x + nu * nu)), atol=1e-9)
+    # Many energies; the trial functions follow the moments, which must not matter.
+    m, _ = _measure(rng, rng.uniform(1.0, 6.0, 40))
+    w, change = _hermitian(rng, 1, 5, 5), [_hermitian(rng, 1, 5, 5) * np.abs(a).max() for a in m]
+    _, _, t, t0 = tail(m)
+    found = matrices.closing_stage(ops, [*matrices.pull(ops, w, t, nu**2), *t0])
+    slope = _slope(lambda m: _trace([(w, tail(m)[0])]), m, change)
+    assert _trace(zip(found, change)) == pytest.approx(slope, rel=1e-4)
+
+
+def _stage(carriers, seed=5):
+    """Operands of one q and the sums they stand for: stored pairs between points, a tail at two energies."""
+    rng, n = np.random.default_rng(seed), 5
+    h = np.eye(n) + 0.2 * _random(rng, 1, n, n)
+    stored = 0.05 * _measure(rng, np.ones(9))[0][0]
+    trial, _ = _measure(rng, TWO)
+    occupied, of_occupied = _measure(rng, TWO)
+    mine, of_mine = _measure(rng, TWO)
+    ops, tail = local_ops(), []
+    for m, total in ((trial, None), (occupied, of_occupied), (mine, of_mine)):
+        static = total(lambda x: 1.0 / x) if total else matrices.functional(ops, m, ritz_vectors(ops, m, 0.0))
+        tail.append([*m, static])
+    line = 0.3 * _hermitian(rng, 1, n, n)
+    return rng, h, [stored, h, *tail[0], *tail[1], *((line, *tail[2]) if carriers else ())], of_occupied, of_mine
+
+
+@pytest.mark.parametrize("kind", ["energy", "carriers", "attraction"])
+def test_one_imaginary_frequency(kind):
+    """The attraction of electron and hole has ``L`` without omitted bands, at ``nu = 0``, and all of ``W``."""
+    nu, weight, g_s = 0.0 if kind == "attraction" else 0.4 * EDGE, 0.3, 2.0
+    factor = 2.0 * g_s / EDGE
+    rng, h, operands, of_occupied, of_mine = _stage(kind != "energy")
+    operands = operands[:13] if kind == "attraction" else operands
+
+    def run(a):
+        return matrices.frequency_stage(local_ops(), list(a), nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s)
+
+    def value(a):
+        out = np.asarray(run(a)["value"])[0]
+        return float((np.diag(out) if kind == "energy" else out).sum().real)
+
+    def dynamic(x):
+        return x / (x * x + (nu / EDGE) ** 2)
+    out, one = run(operands), np.eye(5)
+    k = 2.0 * g_s * _dagger(h) @ operands[0] @ h + factor * of_occupied(dynamic)
+    if kind == "energy":
+        exact = weight * (np.linalg.slogdet(one + k[0])[1] - np.trace(k[0]).real)
+    else:
+        line, inverse = _dagger(h) @ operands[12] @ h, np.linalg.inv(one + k)
+    if kind == "attraction":
+        exact = -np.trace(inverse[0] @ line[0]).real
+    if kind == "carriers":
+        exact = np.trace((one - inverse[0]) @ (line - 2.0 * weight / EDGE * of_mine(dynamic))[0]).real
+        np.testing.assert_allclose(out["s"], one - inverse, atol=1e-9)
+    assert value(operands) == pytest.approx(exact, rel=1e-8)
+    # One group of operands at a time: the stored bands of K, the moments, and the same for L.
+    pulled = {0: 2.0 * g_s * h @ out["k_bar"] @ _dagger(h), **{7 + i: p for i, p in enumerate(out["pull"])}}
+    if kind == "carriers":
+        pulled |= {12: h @ out["s"] @ _dagger(h), **{13 + i: p for i, p in enumerate(out["carrier_pull"])}}
+    for group in ([0], range(7, 12), [12], range(13, 18)):
+        if group[0] not in pulled:
+            continue
+        change = [_hermitian(rng, *a.shape) * np.abs(a).max() if i in group else 0.0 * a
+                  for i, a in enumerate(operands)]
+        found = _trace((pulled[i], change[i]) for i in group)
+        assert found == pytest.approx(_slope(value, operands, change), rel=1e-6), group
+
+
+@pytest.mark.parametrize("logarithm", [True, False])
+def test_the_cell_around_gamma_in_one_frequency(logarithm):
+    """``share <ln eps>`` or ``share <v (1/eps - 1)>`` with ``A = direct - w^+ (1 + K)^-1 w``: its slope in ``K``."""
+    from gw.forces.head import cell_nodes, cell_slope
+    g_s, factor, share = 2.0, 4.0 / EDGE, 0.3
+    rng, h, operands, of_occupied, _ = _stage(False)
+    weight, coulomb, dyads = cell_nodes(np.eye(3) * 1.1, (2, 2, 2), slab=False, volume=100.0)
+    weight = weight if logarithm else coulomb
+    wings, direct = 0.1 * _random(rng, 1, 5, 3), 0.05 * _hermitian(rng, 1, 3, 3).real + 2.0 * np.eye(3)
+    tables = [jnp.asarray(x) for x in (direct.reshape(1, 9), weight[None], dyads.reshape(1, -1))]
+
+    def run(a, *cell):
+        options = dict(share=share, logarithm=logarithm) if cell else {}
+        return matrices.frequency_stage(local_ops(), [*a, *([jnp.asarray(wings)] if cell else [])], *cell,
+                                        nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=factor, g_s=g_s, **options)
+    out, plain = run(operands, *tables), run(operands)
+    k = (2.0 * g_s * _dagger(h) @ operands[0] @ h + factor * of_occupied(lambda x: x / (x * x + 0.16)))[0]
+    w = _dagger(h)[0] @ wings[0]
+    np.testing.assert_allclose(out["fold"][0], _dagger(w) @ np.linalg.solve(np.eye(5) + k, w), atol=1e-10)
+    np.testing.assert_allclose(out["value"], plain["value"], atol=1e-12)
+
+    def value(k):
+        fold = _dagger(w) @ np.linalg.solve(np.eye(5) + k, w)
+        return share * cell_slope(direct[0] - 0.5 * (fold + _dagger(fold)).real, weight, dyads, logarithm)[0]
+    change = _hermitian(rng, 5, 5)
+    slope = (value(k + 1e-5 * change) - value(k - 1e-5 * change)) / 2e-5
+    more = np.asarray(out["k_bar"] - plain["k_bar"])[0]
+    assert np.trace(more @ change).real == pytest.approx(slope, rel=1e-6)
+
+
+def test_the_average_over_the_cell_around_gamma():
+    from gw.forces.head import cell_nodes
+    weight, coulomb, dyads = cell_nodes(2.0 * np.eye(3), (2, 2, 2), slab=False, volume=5.0)    # a cube of side 1
+    assert weight.sum() == pytest.approx(1.0) and np.einsum("j,jab->ab", weight, dyads) == pytest.approx(
+        8.0 * np.pi / 3.0 * np.eye(3), abs=5e-3)
+    # int d^3q / q^2 over the cube [-1, 1]^3 is 15.34825.
+    assert coulomb.sum() == pytest.approx(8.0 * np.pi * 15.34825 / 2.0 / 5.0, rel=5e-4)
+    b = np.array([[1.0, 0.0, 0.0], [-0.5, np.sqrt(0.75), 0.0], [0.0, 0.0, 0.2]])
+    weight, coulomb, dyads = cell_nodes(b, (3, 3, 1), slab=True, volume=5.0)
+    height, q = np.pi / 0.2, np.sqrt(np.trace(dyads, axis1=1, axis2=2))
+    assert weight.sum() == pytest.approx(1.0) and not dyads[:, 2].any() and q.min() > 0.0
+    # Between the inscribed circle and that of the same area, for v = (8 pi / q^2)(1 - exp(-q height)).
+    def disc(r):
+        x = np.linspace(0.0, r, 20001)[1:]
+        return np.sum(16.0 * np.pi**2 / x * (1.0 - np.exp(-x * height))) * (x[1] - x[0])
+    area = np.sqrt(0.75) / 9.0
+    assert disc(1.0 / 6.0) / area / 5.0 < coulomb.sum() < 1.001 * disc(np.sqrt(area / np.pi)) / area / 5.0
+
+
+def test_the_weights_of_the_omitted_bands():
+    from gw.forces.head import _weights
+    x, nu = np.array([0.3, 1.7, 5.0]), 0.6
+    f_1, f_2, df_1, df_2 = _weights(x, nu)
+    np.testing.assert_allclose((f_1, f_2), (1.0 / (x * (x * x + nu * nu)), 1.0 / (x * x + nu * nu)))
+    for slope, at in ((df_1, 0), (df_2, 1)):
+        np.testing.assert_allclose(slope, (_weights(x + 1e-6, nu)[at] - _weights(x - 1e-6, nu)[at]) / 2e-6, rtol=1e-7)
+
+
+def test_pairs_of_the_cell_around_gamma(cpu_mesh_2x2):
+    """The slopes in the velocity, in the potentials of the wings and in the energies, against differences."""
+    from gw.forces import head
+    rng, mesh, n_occ, nu = np.random.default_rng(18), cpu_mesh_2x2, 3, 0.4
+    e, b = np.sort(rng.uniform(-1.0, 2.0, (2, 8)), axis=1), rng.normal(size=(3, 3))
+    e[:, n_occ:], b = e[:, n_occ:] + 1.0, b @ b.T
+    v, r, dv, dr = (_random(rng, 3, 2, 8, 8) for _ in range(4))
+    de = rng.normal(size=e.shape)
+    v, r, dv, dr = (x[..., :4] for x in (v, r, dv, dr))              # all bands by the occupied ones, padded
+    pairs = (np.arange(8) >= n_occ)[:, None] & (np.arange(4) < n_occ)
+
+    def value(x):
+        d = np.where(pairs, (e + x * de)[:, :, None] - (e + x * de)[:, None, :4], 1.0)
+        p, q, s = v + x * dv, r + x * dr, d * d + nu * nu
+        first = np.einsum("ab,akni,bkni->kni", b, p.conj(), p) / (d * s)
+        return np.sum(pairs * (first - 2.0 * np.einsum("ab,akni,bkni->kni", b, p.conj(), q) / s).real)
+
+    def put(x):
+        return tuple(_face(a, mesh) for a in x)
+    v_bar, r_bar, e_bar = head._backward_program(mesh, n_occ)(
+        put(v), put(r), jnp.asarray(e), jnp.asarray(nu), jnp.asarray(b))
+    found = 2.0 * (np.vdot(dv, np.stack(v_bar)) + np.vdot(dr, np.stack(r_bar))).real
+    found += np.sum(np.asarray(head._band_slopes_program(mesh)(e_bar)) * de)
+    assert found == pytest.approx((value(1e-5) - value(-1e-5)) / 2e-5, rel=1e-7)
+    direct, f = head._forward_program(mesh, n_occ)(put(v), jnp.asarray(e), jnp.asarray(nu))
+    d = np.where(pairs, e[:, :, None] - e[:, None, :4], 1.0)
+    np.testing.assert_allclose(np.stack(f), pairs * v / (d * d + nu * nu), atol=1e-13)
+    np.testing.assert_allclose(
+        direct, np.einsum("akni,bkni->ab", v.conj(), pairs * v / (d * (d * d + nu * nu))), atol=1e-11)
+
+
+def test_a_response_that_is_not_positive_is_seen():
+    """Its Cholesky factor is NaN: so must be the energy, or GATE forces_finite never fires."""
+    operands = _stage(False)[2]
+    operands[0] = -30.0 * operands[0]
+    out = matrices.frequency_stage(local_ops(), operands, nu=1.2, weight=0.3, edge=EDGE, factor=4.0 / EDGE, g_s=2.0)
+    assert not np.isfinite(np.trace(np.asarray(out["value"])[0]).real)
+
+
+def test_one_point_next_to_the_real_axis():
+    rng, n, g_s, lowest, z = np.random.default_rng(6), 5, 2.0, 0.05, 0.11 + 0.03j
+    factor, angle = 2.0 * g_s / EDGE, 0.5 * np.angle(1.0 / (lowest**2 - z**2))
+    x = np.concatenate([[lowest, 0.109, 0.112], rng.uniform(lowest, 2.0, 30)])
+    _, total = _measure(rng, x)
+    h = np.eye(n) + 0.2 * _random(rng, 1, n, n)
+    of_x = [total(lambda x, part=part: 0.05 * getattr(x / (x * x - z * z), part)) for part in ("real", "imag")]
+    operands = [*of_x, h, _measure(rng, TWO)[1](lambda x: 1.0 / x), *(_hermitian(rng, 1, n, n) for _ in range(2))]
+
+    def run(a):
+        return matrices.near_axis_stage(local_ops(), list(a), angle=angle, factor=factor, g_s=g_s)
+
+    def value(a):
+        return float(np.asarray(run(a)["value"]).sum().real)
+    out, one = run(operands), np.eye(n)
+    k = 2.0 * g_s * _dagger(h) @ (of_x[0] + 1j * of_x[1]) @ h + factor * operands[3]
+    s, line = one - np.linalg.inv(one + k), [_dagger(h) @ a @ h for a in operands[4:]]
+    np.testing.assert_allclose(out["s"][0] + 1j * np.asarray(out["s"][1]), s, atol=1e-10)
+    # S = S_R + i S_I with Hermitian parts.
+    exact = _trace([(0.5 * (s + _dagger(s)), line[0]), (-0.5j * (s - _dagger(s)), line[1])])
+    assert value(operands) == pytest.approx(exact, rel=1e-10)
+    pulled = {0: 2.0 * g_s * h @ out["k_bar"][0] @ _dagger(h), 1: 2.0 * g_s * h @ out["k_bar"][1] @ _dagger(h),
+              3: out["static_pull"], 4: h @ out["s"][0] @ _dagger(h), 5: h @ out["s"][1] @ _dagger(h)}
+    for i, matrix in pulled.items():
+        change = [_hermitian(rng, *a.shape) * np.abs(a).max() if j == i else 0.0 * a for j, a in enumerate(operands)]
+        assert _trace([(matrix, change[i])]) == pytest.approx(_slope(value, operands, change), rel=1e-6), i
+
+
+def test_the_stored_bands_are_taken_out_of_the_closure():
+    """Closure moments between fields minus stored ones between points, energies over the edge."""
+    rng, n = np.random.default_rng(7), 5
+    h, closure, stored, above = np.eye(n) + 0.2 * _random(rng, 1, n, n), [], [], []
+    for _ in range(2):
+        low, _ = _measure(rng, rng.uniform(0.1, 2.0, 12))
+        high, total = _measure(rng, TWO)
+        closure += [_dagger(h) @ a @ h + EDGE**k * b for k, (a, b) in enumerate(zip(low, high))]
+        stored += low
+        above.append([*high, total(lambda x: 1.0 / x)])
+    first, second = ([jnp.asarray(a) for a in (*closure[i:i + 4], *stored[i:i + 4], h)] for i in (0, 4))
+    out = matrices.tail_stage(local_ops(), first, edge=EDGE, factor=1.0)
+    carriers = matrices.carrier_stage(local_ops(), [*second, *out["t"]], edge=EDGE)
+    for found, exact, loose in zip((out["occupied"], carriers), above, (3e-3, 1e-9)):
+        # The occupied moments are made fit to be inverted, which ripples good ones a little; the static
+        # value of either set has the trial functions of those.
+        for k, (a, b) in enumerate(zip(found, exact)):
+            assert np.abs(a - b).max() < (1e-2 if k == 4 else loose) * np.abs(b).max(), k
+
+
+# ---------------------------------------------------------------------------
+# Sums over stored bands
+# ---------------------------------------------------------------------------
+
+ENERGY = np.array([[-0.9, -0.41, -0.15, -0.013, 0.113, 0.21, 0.37, 1.7],
+                   [-0.8, -0.52, -0.06, -0.031, 0.142, 0.18, 0.58, 2.1]])
+N_OCC, GAP = 4, 0.1
+
+
+def _summed(terms, n_channels):
+    """``(channel, k, outer, internal)``: the sum of all terms, and with the derivative of either factor."""
+    out = np.zeros((3, n_channels, *ENERGY.shape, ENERGY.shape[1]))
+    for t in terms:
+        for i, (f, g) in enumerate(((t.f, t.g), (t.df, t.g), (t.f, t.dg))):
+            pair = t.share * f[:, :, None] * g[:, None]
+            out[i, t.cos] += pair.real
+            if t.sin is not None:
+                out[i, t.sin] += pair.imag
+    return out
+
+
+def _check_slopes(make, n_channels):
+    """``df`` and ``dg`` of every term against differences of the terms."""
+    here, h = _summed(make(ENERGY), n_channels), 1e-5
+    up, down = (list(make(ENERGY + s * h)) for s in (1.0, -1.0))
+    for i, name in ((1, "f"), (2, "g")):
+        def swapped(moved):
+            return [NS(cos=t.cos, sin=t.sin, share=t.share, f=t.f, g=t.g, df=m.f, dg=m.g)
+                    for t, m in zip(make(ENERGY), moved)]
+        slope = (_summed(swapped(up), n_channels)[i] - _summed(swapped(down), n_channels)[i]) / (2.0 * h)
+        np.testing.assert_allclose(here[i], slope, atol=1e-6 * max(np.abs(slope).max(), 1.0), err_msg=f"d{name}")
+    return here[0]
+
+
+def test_powers_and_exponentials_of_a_transition():
+    weight = np.random.default_rng(8).normal(size=ENERGY.shape)
+    d = ENERGY[:, None, :] - ENERGY[:, :, None]                     # e_a - e_n
+    found = _check_slopes(lambda e: bands.power_terms(e, weight, 2), 6)
+    assert not found[:2].any()
+    for kappa in range(4):
+        np.testing.assert_allclose(found[2 + kappa], weight[:, :, None] * d**kappa, atol=1e-12)
+    times = [0.8j, 2.0 + 0.3j, 5.0j]
+    found = _check_slopes(lambda e: bands.response_terms(e, N_OCC, times, first=1), 5)
+    filled = np.arange(8) < N_OCC
+    pairs = filled[:, None] & ~filled
+    for channel, exact in ((1, np.exp(-0.8 * d)), (2, np.exp(1j * times[1] * d).real),
+                           (3, np.exp(1j * times[1] * d).imag), (4, np.exp(-5.0 * d))):
+        np.testing.assert_allclose(found[channel], np.where(pairs, exact, 0.0), atol=1e-12)
+
+
+@pytest.mark.parametrize("name", ["shallow", "both"])
+def test_sigma_of_a_carrier(carrier_rules, name):
+    """Internal electrons lower a state, internal holes raise it; an excitation ``w`` screens."""
+    gap, depth, eta, rule, line = carrier_rules[name]
+    electron = ENERGY - gap
+    held = np.where(ENERGY > 0.0, electron <= depth[0], -ENERGY <= depth[1])
+    weight = held * np.where(ENERGY > 0.0, 0.7, -0.4)
+    assert (weight > 0.0).any() and (weight < 0.0).any()
+    found = _check_slopes(lambda e: bands.carrier_terms(e, N_OCC, weight, gap, line), line.c.shape[1])
+    w = np.array([gap, 0.17, 0.4, 3.0])
+    found = np.einsum("lkna,sl,ws->wkna", found, line.c, _samples(w, rule, line))
+    empty = np.arange(8) >= N_OCC
+    d = ENERGY[:, None, :] - ENERGY[:, :, None]
+    x = np.where(empty, d, -d) + w[:, None, None, None]
+    exact = np.where(empty, -1.0, 1.0) * weight[:, :, None] * x / (x * x + eta * eta)
+    assert (np.abs(found - exact) * np.hypot(x, eta)).max() < 1.05 * line.error
+
+
+def _face(a, mesh):
+    return jax.device_put(jnp.asarray(a), NamedSharding(mesh, pw.FACE))
+
+
+def _rows(a, mesh):
+    return jax.device_put(jnp.asarray(a), NamedSharding(mesh, pw.ROWS))
+
+
+def test_the_states_follow_the_hamiltonian(cpu_mesh_2x2):
+    """``sum_n w(e_n) <n|O|n>`` in the eigenstates of ``H + x D``, two of them degenerate at ``x = 0``."""
+    rng, n = np.random.default_rng(9), 8
+    e = np.sort(rng.uniform(0.0, 2.0, (2, n)), axis=1)
+    e[0, 4] = e[0, 3]
+    o, d = _hermitian(rng, 2, n, n), _hermitian(rng, 2, n, n)
+    before = _random(rng, 2, n, n)
+    t = np.asarray(bands.add_mixing(_face(before, cpu_mesh_2x2), _face(o, cpu_mesh_2x2), e, np.exp(-e), -np.exp(-e),
+                                    cpu_mesh_2x2)) - before
+
+    def value(x):
+        w, u = np.linalg.eigh(np.eye(n) * e[:, None] + x * d)
+        return np.einsum("kn,kmn,kml,kln->", np.exp(-w), u.conj(), o, u).real
+    assert np.einsum("kmn,knm->", t, d).real == pytest.approx((value(1e-4) - value(-1e-4)) / 2e-4, rel=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Rows of plane waves
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("cap", [None, 2048])
+def test_products_of_distributed_rows(cpu_mesh_2x2, monkeypatch, cap):
+    """Also with a few plane waves at a time."""
+    from runtime import tiles
+    mesh, programs = cpu_mesh_2x2, (pw._combine_program, pw._overlap_program)
+    if cap:
+        monkeypatch.setattr(tiles, "PJRT_DOUBLE_BUF_BYTES", cap)
+    for program in programs:
+        program.cache_clear()
+    rng = np.random.default_rng(10)
+    a, b, matrix = _random(rng, 2, 8, 37), _random(rng, 2, 12, 37), _random(rng, 2, 8, 12)
+    for conj, m in ((False, matrix), (True, matrix.conj())):
+        found = pw.combine(_face(matrix, mesh), _rows(b, mesh), mesh, conj=conj)
+        np.testing.assert_allclose(found, m @ b, atol=1e-12)
+        assert found.sharding.spec == pw.ROWS
+        both = pw.combine_all([_face(x * matrix, mesh) for x in (1.0, -2.0, 0.5)], _rows(b, mesh), mesh, conj=conj)
+        for x, found in zip((1.0, -2.0, 0.5), both):
+            np.testing.assert_allclose(found, x * m @ b, atol=1e-12)
+            assert found.sharding.spec == pw.ROWS
+    found = pw.overlaps(_rows(a, mesh), _rows(b, mesh), mesh)
+    np.testing.assert_allclose(found, a.conj() @ np.swapaxes(b, 1, 2), atol=1e-12)
+    assert found.sharding.spec == pw.FACE
+    for program in programs:
+        program.cache_clear()
+
+
+def test_a_part_of_the_points_of_every_rank(cpu_mesh_2x2):
+    matrix = _random(np.random.default_rng(11), 2, 16, 32)          # 4 and 8 points on each of 4 ranks
+    for axis, size, start, count in ((1, 4, 1, 2), (2, 8, 5, 3), (1, 4, 0, 4)):
+        on = (size * np.arange(4)[:, None] + start + np.arange(count)).ravel()
+        found = pw.part(_face(matrix, cpu_mesh_2x2), axis, start, count, cpu_mesh_2x2)
+        np.testing.assert_array_equal(found, np.take(matrix, on, axis=axis))
+
+
+@pytest.mark.parametrize("roomy", [False, True])
+def test_matrices_that_wait(cpu_mesh_2x2, roomy):
+    """Rows of matrices, their mixtures and sums: the same from the host and from the devices."""
+    from gw.forces.preparation import Joined, Preparation, Stack
+    rng, mesh, n, prep = np.random.default_rng(18), cpu_mesh_2x2, 4, object.__new__(Preparation)
+    prep.mesh, prep.n_q, prep.n_mu, prep.real, prep.q_weight = mesh, 3, n, np.zeros(3, bool), np.array([0.5, 0.3, 0.2])
+    prep.receipt, prep.stacks, prep.roomy = {}, set(), lambda size=0.0: roomy
+    x, w, every_q = _random(rng, 3, 3, n, n), rng.normal(size=(2, 3)), range(3)
+    two, one = Stack(prep, 2), Stack(prep, 1)
+    assert two.store.tier == ("device" if roomy else "host") and not np.asarray(two.get(1, every_q)).any()
+    for rows in (range(0, 2), range(2, 3)):                         # two groups of q
+        for row, (stack, at) in enumerate(((two, 0), (two, 1), (one, 0))):
+            stack.put(at, rows, _face(x[row, rows.start:rows.stop], mesh))
+        got = Joined(two, one).mixed(w, rows)
+        np.testing.assert_allclose(np.stack(got), np.einsum("rl,lqmn->rqmn", w, x[:, rows.start:rows.stop]), atol=1e-14)
+    size = 3 * n * n * 16.0 / 4
+    assert (two.promised, two.host_bytes, one.host_bytes) == ((0.0, 0.0, 0.0) if roomy else (0.0, 2 * size, size))
+    assert Stack(prep, 1).promised == (0.0 if roomy else size) and len(prep.stacks) == 3
+    for _ in range(2):                                              # a stack of one row is all of its array
+        one.add(w[:, :1], every_q, [_face(x[0], mesh), _face(x[1], mesh)])
+    found = x[2] + 2.0 * prep.q_weight[:, None, None] * (w[0, 0] * x[0] + w[1, 0] * x[1])
+    np.testing.assert_allclose(one.all_q(0), found, atol=1e-14)
+    np.testing.assert_array_equal(Joined(two, one, 0).n, 2)
+
+
+def test_waves_from_values_at_the_points(cpu_mesh_2x2):
+    """``<x|open> = sum_mu conj(x(r_mu)) Q(mu)`` for points between those of the grid."""
+    from gw.forces.kernel import Kernel
+    rng, mesh, grid, n_mu = np.random.default_rng(17), cpu_mesh_2x2, (4, 5, 6), 7
+    k, g = np.array([[0.0, 0, 0], [0.5, 0, 0.25]]), rng.integers(-2, 3, (2, 9, 3))
+    live = np.arange(9) < np.array([9, 6])[:, None]
+    basis = NS(canonical_indices=rng.integers(0, 50, (n_mu, 3)), lattice=(50, 40, 60))
+    r = basis.canonical_indices / np.asarray(basis.lattice)
+    x, q = _random(rng, 2, 4, 9) * live[:, None], _random(rng, 2, 3, n_mu)
+    orbitals = NS(first=2, rows=x)                                  # the window starts one band higher
+    p = _hermitian(rng, 2, 3, 3)
+    kernel = Kernel("", 3, 0.0, 0.0, 0.0, 0.0, (2, 1, 1), p, q, None)
+    opened = np.asarray(kernel.opened(orbitals, NS(grid=grid, k_crys=k, g=g, live=live), basis, mesh))
+    values = np.einsum("kng,kgm->knm", x, np.exp(2j * np.pi * (g + k[:, None]) @ r.T)) / np.sqrt(np.prod(grid))
+    np.testing.assert_allclose(np.einsum("kmg,kng->kmn", x.conj(), opened)[:, :, 1:],
+                               np.einsum("kmx,knx->kmn", values.conj(), q), atol=1e-12)
+    assert not opened[:, 0].any() and not opened[1, :, 6:].any()
+    weights = rng.normal(size=(2, 4))
+    rest = np.pad(p, ((0, 0), (1, 0), (1, 0))) - weights[..., None] * np.eye(4)
+    np.testing.assert_allclose(kernel.rest(orbitals, weights, mesh), rest, atol=1e-15)
+
+
+def test_products_on_the_grid_summed_over_k(cpu_mesh_2x2):
+    """``T_k = sum_q V_(k-q) A_q`` and ``Y_k = sum_q G_(k+q) A_q^*`` against sums over plane waves."""
+    rng, mesh, kgrid, n_mu = np.random.default_rng(12), cpu_mesh_2x2, (3, 1, 2), 4
+    n_c = np.asarray(kgrid)
+    m = np.stack(np.meshgrid(*map(np.arange, kgrid), indexing="ij"), -1).reshape(-1, 3)
+    m = m[rng.permutation(len(m))]                                  # any order of k
+    box = np.stack(np.meshgrid(*[np.arange(-3, 4)] * 3, indexing="ij"), -1).reshape(-1, 3)
+
+    def sphere(m, radius):
+        lists = [box[np.sum((box + x / n_c) ** 2, axis=1) < radius**2] for x in m]
+        size = max(map(len, lists)) + 1
+        return (np.stack([np.pad(g, ((0, size - len(g)), (0, 0))) for g in lists]),
+                np.arange(size) < np.array([len(g) for g in lists])[:, None])
+    g, live = sphere(m, 1.6)
+    q = m[[4, 0, 3]]                                                # a part of the grid
+    q_g, q_live = sphere(q, 2.1)
+    spheres = pw.Spheres((9, 9, 9), kgrid, m / n_c, pw.grid_place(m / n_c, kgrid), g, live)
+    v, inner = (_random(rng, len(m), n_mu, g.shape[1]) * live[:, None] for _ in range(2))
+    a = _random(rng, len(q), n_mu, q_g.shape[1]) * q_live[:, None]
+    # Every function on the integer momenta of the supercell.
+    size = 2 * 8 * n_c + 1
+
+    def cells(m, g):
+        return tuple(np.moveaxis((g * n_c + m[:, None]) % size, -1, 0))
+
+    def spread(x, m, g, live):
+        out = np.zeros((n_mu, *size), complex)
+        for i, on in enumerate(live):
+            out[(slice(None), *(c[i, on] for c in cells(m, g)))] = x[i][:, on]
+        return out
+
+    def product(x, sign):
+        total = np.zeros((n_mu, *size), complex)
+        for i, j in zip(*np.nonzero(q_live)):
+            shift = tuple(sign * (q_g[i, j] * n_c + q[i]))
+            total += (a if sign > 0 else a.conj())[i, :, j, None, None, None] * np.roll(x, shift, axis=(1, 2, 3))
+        return np.moveaxis(total[(slice(None), *cells(m, g))], 0, 1) * live[:, None]
+    # Two terms: T = V A + 2 V' A and Y = G A^*, Y' = 2 G A^*.
+    found = pw.Convolution(spheres, q / n_c, q_g, q_live, mesh)(
+        [_rows(a, mesh)], [_rows(v, mesh), _rows(inner, mesh)], [_rows(inner, mesh)], ((0, 0, 0, 1.0), (0, 1, 0, 2.0)))
+    for x, y, sign in ((found[0][0], v + 2.0 * inner, 1), (found[1][0], inner, -1), (found[1][1], 2.0 * inner, -1)):
+        np.testing.assert_allclose(x, product(spread(y, m, g, live), sign), atol=1e-11)
+    with pytest.raises(ValueError, match="GATE forces_kgrid"):
+        pw.grid_place(m / n_c + 0.1, kgrid)
+
+
+def _even_in_time(a, *waves):
+    """Entry 2 (k = 2/3) becomes the time-reversed entry 1, and entry 0 (Gamma) its own; ``waves``: axes of G."""
+    turned = np.conj(np.flip(a, waves))
+    return np.stack([0.5 * (a[0] + turned[0]), a[1], turned[1]])
+
+
+@pytest.mark.parametrize("even", [False, True])
+def test_the_stored_bands_backwards(cpu_mesh_2x2, even):
+    """``sum f(e_n) g(e_a) <a|F|n> Z <F n|a>`` when the Hamiltonian changes, for a crystal of 9 plane waves per k.
+
+    All bands are stored and every point of the grid is an interpolation point, so nothing is left out.  With
+    time reversal one half of every complex term is enough.
+    """
+    rng, mesh, n_b, n_occ, times = np.random.default_rng(16), cpu_mesh_2x2, 9, 3, [0.7j, 1.1 + 0.4j]
+    k = np.array([[0.0, 0, 0], [1 / 3, 0, 0], [2 / 3, 0, 0]])
+    g = np.array([[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)]) - np.array([0, 0, 1])[:, None, None] * [1, 0, 0]
+    r = np.stack(np.meshgrid(np.arange(8) / 8, np.arange(8) / 8, [0.0], indexing="ij"), -1).reshape(-1, 3)
+    plus = (np.arange(3)[:, None] + np.arange(3)) % 3               # [k, q]: k + q
+    waves = np.exp(2j * np.pi * (g + k[:, None]) @ r.T)             # of the orbitals, and of the fields as well
+    fields, h, d = _random(rng, 3, 64, 9), _hermitian(rng, 3, n_b, n_b), 0.1 * _hermitian(rng, 3, n_b, n_b)
+    z = 0.01 * _hermitian(rng, 3, 7, 64, 64)                        # (q, channel, nu, nu)
+    if even:
+        fields, h, d, z = _even_in_time(fields, 2), _even_in_time(h, 1, 2), _even_in_time(d, 1, 2), _even_in_time(z)
+    f_r, u = fields @ waves, np.linalg.eigh(h)[1]                   # (q, nu, r)
+    h = (u * np.array([-0.9, -0.4, -0.05, 0.1, 0.3, 0.5, 0.9, 1.4, 1.8])) @ _dagger(u)
+
+    def terms(e):
+        return [*bands.response_terms(e, n_occ, times), *bands.power_terms(e, (np.arange(n_b) < n_occ) + 0.0 * e, 3)]
+
+    def value(x):
+        e, c = np.linalg.eigh(h + x * d)
+        psi, total = np.swapaxes(c, 1, 2) @ waves / 8.0, 0.0
+        for q in range(3):
+            b = np.einsum("kar,vr,knr->kanv", psi[plus[:, q]].conj(), f_r[q], psi, optimize=True)
+            zb = np.einsum("kanv,cvw,kanw->ckan", b, z[q], b.conj(), optimize=True).real
+            for t in terms(e):
+                pair = t.share * t.g[plus[:, q]][:, :, None] * t.f[:, None]
+                total += np.sum(pair.real * zb[t.cos]) + (0.0 if t.sin is None else np.sum(pair.imag * zb[t.sin]))
+        return total / 3.0
+    e, c = np.linalg.eigh(h)
+    c = np.swapaxes(c, 1, 2)                                        # rows of coefficients
+
+    def orbitals(count):
+        on = np.minimum(np.arange(-(-count // 4) * 4), count - 1)
+        rows = c[:, on] * (np.arange(len(on)) < count)[:, None]
+        return pw.Orbitals(_rows(rows, mesh), _face(rows @ waves / 8.0, mesh), e[:, on], 0, count)
+    live, stored = np.ones((3, 9), bool), object.__new__(bands.StoredBands)
+    stored.mesh, stored.chunk, stored.wide, stored.opposite = mesh, 5, 13, None
+    stored.prep = NS(n_mu=64, even=even, fields=_rows(fields, mesh))
+    stored.spheres = pw.Spheres((8, 8, 1), (3, 1, 1), k, np.arange(3), g, live)
+    stored.bands, stored.occupied = orbitals(n_b), orbitals(n_occ)
+    stored.by_point = _face(np.swapaxes(np.asarray(stored.bands.points), 1, 2), mesh)
+    stored.frame = _face(np.swapaxes(f_r, 1, 2), mesh)              # the fields at the points
+    stored.convolution = pw.Convolution(stored.spheres, k, g, live, mesh)
+    back, outer = bands.Backward(stored), bands.Outer(stored.occupied, mesh)
+    back.add(terms(e), NS(all_q=lambda channel: _face(z[:, channel], mesh)), outer)
+    # Changes among the stored bands and among the occupied ones, <n|dH|chi_n>, and of those into the empty ones.
+    found = sum(2.0 * np.vdot(np.einsum("kgh,knh->kng", d, o.rows), back.rotation(o, x.mixing)).real
+                for x, o in ((back, stored.bands), (outer, stored.occupied)))
+    turn = c[:, n_occ:].conj() @ d @ np.swapaxes(c[:, :n_occ], 1, 2)    # <a|D|i>
+    change = np.einsum("kai,kag->kig", turn / (e[:, None, :n_occ] - e[:, n_occ:, None]), c[:, n_occ:])
+    found += 2.0 * np.vdot(change, np.asarray(outer.open)[:, :n_occ]).real
+    slope = (8.0 * (value(5e-4) - value(-5e-4)) - (value(1e-3) - value(-1e-3))) / 6e-3
+    assert found == pytest.approx(slope, rel=1e-8)
+
+
+def test_real_functions_take_the_short_way(cpu_mesh_2x2):
+    """Where k = -k, real rows and two points per transform give what complex arithmetic gives."""
+    rng, mesh, n_b, n_mu, grid = np.random.default_rng(18), cpu_mesh_2x2, 7, 12, (12, 12, 1)
+    k, box = np.array([[0.0, 0, 0], [0.5, 0, 0]]), np.array([[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)])
+    live = np.arange(9) < np.array([[9], [6]])                      # k = 1/2 has G = -1 and 0 along x
+    g = box * live[..., None]
+    partner = pw.partners(k, g, live, grid)
+    np.testing.assert_array_equal(np.take_along_axis(g, partner[..., None], 1)[live],
+                                  (-g - np.rint(2.0 * k)[:, None].astype(int))[live])
+    assert pw.partners(k + [0.25, 0, 0], g, live, grid) is None
+
+    def even(x):                                                    # coefficients of functions that are real in r
+        return 0.5 * (x + np.conj(np.take_along_axis(x, partner[:, None], 2))) * live[:, None]
+    waves = np.exp(2j * np.pi * (g + k[:, None]) @ (rng.integers(0, 12, (n_mu, 3)) * [1, 1, 0] / 12).T)
+    phase = np.exp(2j * np.pi * rng.uniform(size=(2, n_b, 1)))
+    c = np.pad(even(_random(rng, 2, n_b, 9)) * phase, ((0, 0), (0, 1), (0, 0)))
+    fields, half = even(_random(rng, 2, n_mu, 9)), rng.normal(size=(2, n_mu, n_mu))
+    f, h, spheres = rng.uniform(size=(2, n_b)), rng.uniform(size=(2, n_b)), pw.Spheres(
+        grid, (2, 1, 1), k, np.arange(2), g, live, partner)
+    places = pw.everywhere(partner, mesh)
+    orbitals = pw.Orbitals(_rows(c, mesh), _face(c @ waves, mesh), np.zeros((2, 8)), 0, n_b,
+                           pw.split(_rows(c, mesh), places, mesh))
+    np.testing.assert_allclose(pw.join(orbitals.split, places, mesh), c, atol=1e-14)
+
+    def act(real):
+        stored = object.__new__(bands.StoredBands)
+        stored.mesh, stored.spheres = mesh, spheres
+        stored.prep = NS(n_mu=n_mu, even=True, fields=_rows(fields.real - fields.imag if real else fields, mesh))
+        stored.chunk, stored.wide = 1, 2
+        stored.bands = stored.occupied = orbitals
+        stored.by_point = _face(np.swapaxes(c @ waves, 1, 2), mesh)
+        stored.convolution = pw.Convolution(spheres, k, g, live, mesh)
+        stored.opposite = (places, places) if real else None
+        inner, y = stored.act([_face(half if real else half + 0.0j, mesh)], bands.Outer(orbitals, mesh), [f], [h],
+                              ((0, 0, 0, 1.0),))
+        return [*inner[0], y[0]]
+    for x, y in zip(act(True), act(False)):
+        assert np.abs(y).max() > 0.1
+        np.testing.assert_allclose(x, y, atol=1e-11 * np.abs(y).max())
+
+
+# ---------------------------------------------------------------------------
+# The linear solver
+# ---------------------------------------------------------------------------
+
+def test_conjugate_gradients_and_their_refusals(cpu_mesh_2x2):
+    rng, mesh, n = np.random.default_rng(13), cpu_mesh_2x2, 12
+    a = _random(rng, 2, n, 2 * n)
+    a = a @ _dagger(a) + 0.5 * np.eye(n)
+    b, inverse = _random(rng, 2, 4, n), 1.0 / np.einsum("kgg->kg", a).real[:, None]
+
+    def solve(a, b, **options):
+        return meanfield.conjugate_gradients(
+            lambda x: jnp.einsum("kgh,knh->kng", a, x), _rows(b, mesh), lambda r: r * inverse, mesh,
+            what="test", **options)
+    x, steps = solve(a, b, tol=1e-10)
+    np.testing.assert_allclose(x, np.swapaxes(np.linalg.solve(a, np.swapaxes(b, 1, 2)), 1, 2), rtol=1e-7)
+    assert 1 < steps < 200 and solve(a, 0.0 * b)[1] == 0
+    with pytest.raises(ValueError, match="GATE forces_response: got: a direction of curvature"):
+        solve(a - 3.0 * n * np.eye(n), b)
+    with pytest.raises(ValueError, match="GATE forces_response: got: a residual of .* after 2 steps"):
+        solve(a, b, max_steps=2)
+    with pytest.raises(ValueError, match="GATE forces_response"):
+        solve(a, b * np.nan)
+
+
+# ---------------------------------------------------------------------------
+# Weights, output, deck keys
+# ---------------------------------------------------------------------------
+
+def test_an_exciton_as_electrons_minus_holes(tmp_path):
+    from gw.forces import exciton_weights, read_weights
+    rng = np.random.default_rng(14)
+    a = _random(rng, 3, 2, 4)                                       # k, conduction, valence; both ascend
+    p = exciton_weights(a, n_occ=5)
+    assert p.shape == (3, 7) and p[:, 5:].sum() == pytest.approx(1.0) and not p[:, 0].any()
+    np.testing.assert_allclose(p.sum(axis=1), 0.0, atol=1e-15)
+    one = np.zeros((1, 2, 4))
+    one[0, 1, 3] = 2.0j.imag                                        # highest valence to second conduction band
+    np.testing.assert_allclose(exciton_weights(one, 5), [[0, 0, 0, 0, -1, 0, 1]])
+    # The second state of a BerkeleyGW file, whose valence bands descend.
+    k, path = np.array([[0.0, 0, 0], [1 / 3, 0, 0], [2 / 3, 0, 0]]), tmp_path / "eigenvectors.h5"
+    with h5py.File(path, "w") as f:
+        for name, value in dict(use_tda=1, spin_kernel=1, nc=2, nv=4, ns=1).items():
+            f[f"exciton_header/params/{name}"] = np.int32(value)
+        f["exciton_header/kpoints/nk"], f["exciton_header/kpoints/kpts"] = np.int32(3), k
+        states = np.stack([_random(rng, 3, 2, 4), a])[None, ..., ::-1, None]
+        f["exciton_data/eigenvalues"] = np.array([1.0, 2.0])
+        f["exciton_data/eigenvectors"] = np.stack([states.real, states.imag], axis=-1)
+    energy = np.arange(21.0).reshape(3, 7)
+    found, name = read_weights(str(path), 2, n_occ=5, k_crys=k, energy=energy, mesh=None)
+    np.testing.assert_allclose(found, p, atol=1e-14)
+    assert name == "exciton 2 at 2.0000 eV"
+    with h5py.File(path, "a") as f:
+        f["exciton_header"].attrs["transition_basis"] = "qp_rotations"
+    with pytest.raises(ValueError, match="GATE gw_density_file.*quasiparticle"):
+        read_weights(str(path), 2, n_occ=5, k_crys=k, energy=energy, mesh=None)
+
+
+def test_weights_from_a_file(tmp_path):
+    from gw.forces import read_weights
+    rng, k = np.random.default_rng(15), np.array([[0.0, 0, 0], [0.25, 0, 0], [0.5, 0, 0], [0.75, 0, 0]])
+    p, energy = rng.normal(size=(4, 5)), np.sort(rng.uniform(size=(4, 6)), axis=1)
+    energy[2, 1] = energy[2, 2]                                     # one degenerate pair
+    order, path = np.array([2, 0, 3, 1]), str(tmp_path / "p.h5")
+
+    def write(**data):
+        with h5py.File(path, "w") as f:
+            f.update(data)
+
+    def read(k_crys=k):
+        return read_weights(path, 1, n_occ=3, k_crys=k_crys, energy=energy, mesh=None)[0]
+    even = p.copy()
+    even[2, 1:3] = p[2, 1:3].mean()
+    write(density=p)
+    np.testing.assert_allclose(read(), even)
+    # A matrix between bands counts with its diagonal; k points in any order and any cell.
+    full = _hermitian(rng, 4, 5, 5)
+    full[:, np.arange(5), np.arange(5)] = p
+    write(density=full[order], kpts=k[order] - np.array([1, 0, 2]))
+    np.testing.assert_allclose(read(), even)
+    for wrong in (dict(density=p, kpts=k + 0.125), dict(density=p[:3]), dict(weights=p)):
+        write(**wrong)
+        with pytest.raises(ValueError, match="GATE gw_density_file"):
+            read()
+
+
+def test_weights_that_end_inside_a_degenerate_set(tmp_path):
+    from gw.forces import read_weights
+    k, energy = np.array([[0.0, 0, 0], [0.5, 0, 0]]), np.array([[0.0, 1, 2, 2, 2], [0.0, 1, 2, 3, 4]])
+    with h5py.File(tmp_path / "p.h5", "w") as f:
+        f["density"] = np.array([[-1.0, 0, 0.6], [0, 0, 0.4]])
+    found = read_weights(str(tmp_path / "p.h5"), 1, n_occ=2, k_crys=k, energy=energy, mesh=None)[0]
+    np.testing.assert_allclose(found, [[-1, 0, 0.2, 0.2, 0.2], [0, 0, 0.4, 0, 0]])
+
+
+def test_small_weights_go_to_the_others():
+    from gw.forces import without_small
+    p = np.array([[0.6, 0.3995, 0.0005, 0.0], [-0.25, -0.25, -0.001, -0.499]])
+    out = without_small(p)
+    kept = [[0.6 / 0.9995, 0.3995 / 0.9995, 0, 0], [-0.25 / 0.999, -0.25 / 0.999, 0, -0.499 / 0.999]]
+    np.testing.assert_allclose(out, kept)
+    same = np.full((1, 1000), 1e-3)                                 # equal ones are not told apart
+    np.testing.assert_allclose(without_small(same), same)
+
+
+def test_weights_even_in_time():
+    from gw.forces.preparation import uneven_in_time
+    wfn = NS(kvecs=lambda k: np.array([[0.0, 0, 0], [0.25, 0.5, 0], [0.5, 0, 0], [0.75, 0.5, 0]]))
+    p = np.array([[1.0, 0.0], [0.2, -0.4], [0.3, 0.0], [0.2, -0.4]])
+    assert uneven_in_time(wfn, p) == 0.0
+    p[3, 1] = -0.3
+    assert uneven_in_time(wfn, p) == pytest.approx(0.1)
+
+
+def test_the_force_file(tmp_path):
+    from common.sanity import NonFiniteResultError
+    from common.units import BOHR_TO_ANG, RYD_TO_EV
+    from gw.forces import write_forces
+    a, b = np.arange(6.0).reshape(2, 3), np.full((2, 3), -0.5)
+    path = tmp_path / "f.dat"
+    write_forces(str(path), NS(atom_types=np.array([5, 7])), {"sum": a + b, "one": a, "two": b}, ("a title",))
+    comments = [line for line in path.read_text().splitlines() if line.startswith("#")]
+    assert "# a title" in comments
+    at = [comments[-1].index(name) for name in ("sum", "one", "two")]
+    assert at == sorted(at)
+    table = np.loadtxt(path)
+    np.testing.assert_array_equal(table[:, :2], [[1, 5], [2, 7]])
+    np.testing.assert_allclose(table[:, 2:], np.concatenate([a + b, a, b], axis=1) * RYD_TO_EV / BOHR_TO_ANG,
+                               atol=1e-6)
+    with pytest.raises(NonFiniteResultError):
+        write_forces(str(path), NS(atom_types=np.array([5, 7])), {"one": a * np.nan}, ())
+
+
+def _config(tmp_path, extra):
+    from gw.gw_config import LorraxConfig
+    deck = tmp_path / "gw.in"
+    deck.write_text("[cohsex]\nsys_dim = 3\nwfn_file = WFN.h5\nnumber_bands = 30\nnval = 4\nncond = 4\n"
+                    f"compute_mode = tangential\n{extra}")
+    return LorraxConfig.from_input_file(
+        str(deck), resolve_hardware=False, runtime_platform="cpu", print_fn=lambda *_: None)
+
+
+def test_deck_keys(tmp_path):
+    from gw.forces import forces_enabled
+    tail = "w_band_tail = true\n"
+    assert not forces_enabled(_config(tmp_path, tail))
+    config = _config(tmp_path, tail + "rpa_forces = true\nforce_frequencies = 14\n")
+    assert forces_enabled(config) and config.forces.rpa and config.forces.frequencies == 14
+    config = _config(tmp_path, tail + "gw_density_file = p.h5\ngw_density_state = 3\n")
+    assert forces_enabled(config) and not config.forces.rpa
+    assert (config.forces.density_file, config.forces.density_state) == ("p.h5", 3)
+    for keys, gate in (("rpa_forces = true\n", "forces_need_band_tail"),
+                       ("gw_density_file = p.h5\n", "forces_need_band_tail"),
+                       (tail + "gw_density_file = p.h5\ngw_density_state = 0\n", "forces_values"),
+                       (tail + "rpa_forces = true\nforce_frequencies = -1\n", "forces_values"),
+                       (tail + "forces_only = true\n", "forces_only")):
+        with pytest.raises(ValueError, match=f"GATE {gate}"):
+            _config(tmp_path, keys)

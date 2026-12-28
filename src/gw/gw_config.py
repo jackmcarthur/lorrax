@@ -836,6 +836,27 @@ def refuse_unsupported_band_tail(config) -> None:
             for gid, got, want, why, fix in bad))
 
 
+def refuse_unsupported_forces(config) -> None:
+    """``GATE forces_*``: the forces are derivatives of the closed band sums (:mod:`gw.forces`)."""
+    group = config.forces
+    if not (group.rpa or group.density_file):
+        if group.only:
+            raise ValueError(
+                "GATE forces_only: got: forces_only = true without rpa_forces or gw_density_file; want: one "
+                "of them; why: the run would end without a result; fix: name one, or drop forces_only.")
+        return
+    if not config.screening.w_band_tail:
+        raise ValueError(
+            "GATE forces_need_band_tail: got: rpa_forces or gw_density_file without w_band_tail; "
+            "want: w_band_tail = true; why: with a cut-off band sum the gradient would need the "
+            "response of the cut itself (40 % of it in silicon); fix: set w_band_tail = true.")
+    if group.density_state < 1 or group.frequencies < 0:
+        raise ValueError(
+            f"GATE forces_values: got: gw_density_state = {group.density_state}, force_frequencies "
+            f"= {group.frequencies}; want: at least 1 and 0; why: excitons count from 1, and 0 takes "
+            "as many frequencies as the gap needs; fix: raise them.")
+
+
 def refuse_unsupported_head_dense(config) -> None:
     """Refuse ``head_dense_file`` where the head is not the scalar DFT charge response, at PARSE time.
 
@@ -1492,6 +1513,15 @@ _DEFAULTS = {
     # The same bands in the sum over G (gw.band_tail_electrons); needs w_band_tail and
     # takes the place of use_band_extrapolation.
     "sigma_band_tail": False,
+    # Forces from one backward pass (gw.forces); both need w_band_tail.
+    "rpa_forces": False,
+    # Weights of excited bands (HDF5 dataset 'density'), or an eigenvectors.h5 and its exciton, from 1.
+    "gw_density_file": "",
+    "gw_density_state": 1,
+    # Imaginary frequencies of the forces; 0: as many as the gap needs.
+    "force_frequencies": 0,
+    # End the run once the force files are written, without W and Sigma.
+    "forces_only": False,
     # BerkeleyGW-compatible first-order Methfessel-Paxton width, in eV.
     "occ_broadening": 0.0,
     "minimax_target_error": 1.0e-6,
@@ -1682,7 +1712,8 @@ BSE_DECK_KEYS = (
     "full_bse", "full_bse_solver", "full_bse_instability",
     "spin_singlet", "spin_triplet", "local_fields", "spinor",
     "number_eigenvalues",
-    "write_eigenvectors", "write_noeh_transitions", "helicity_table", "solver", "solver_max_iter",
+    "write_eigenvectors", "exciton_weights", "write_noeh_transitions", "helicity_table", "solver",
+    "solver_max_iter",
     "davidson_precond", "davidson_tol_mev", "davidson_margin",
     "davidson_margin_tol_mev", "davidson_olsen", "davidson_eps_shift",
     "davidson_m_max",
@@ -2922,6 +2953,12 @@ def _assemble_input_config(
         backend=backend,
         debug=debug,
         bse=bse,
+        forces=ForcesConfig(
+            rpa=bool(params["rpa_forces"]),
+            density_file=str(params["gw_density_file"] or "").strip(),
+            density_state=int(params["gw_density_state"]),
+            frequencies=int(params["force_frequencies"]),
+            only=bool(params["forces_only"])),
         kpoints_crystal_b=params.get("kpoints_crystal_b"),
         input_dir=input_dir,
         input_file=os.path.abspath(filename),
@@ -3070,6 +3107,7 @@ def _apply_input_envelope(
     refuse_unsupported_hl_ppm(resolved)
     refuse_unsupported_screening_source(resolved)
     refuse_unsupported_band_tail(resolved)
+    refuse_unsupported_forces(resolved)
     refuse_unsupported_head_dense(resolved)
     refuse_unsupported_bispinor_gw(resolved)
     refuse_unsupported_bispinor_transverse_terms(resolved)
@@ -4833,6 +4871,16 @@ def resolve_mpa_sampling_alpha(config, material_class, *, print_fn=print):
 
 
 @dataclass(frozen=True)
+class ForcesConfig:
+    """What :mod:`gw.forces` writes; nothing by default."""
+    rpa: bool = False                   # deck key rpa_forces
+    density_file: str = ""              # gw_density_file
+    density_state: int = 1              # gw_density_state, from 1
+    frequencies: int = 0                # force_frequencies
+    only: bool = False                  # forces_only: end the run after the force files
+
+
+@dataclass(frozen=True)
 class LorraxConfig:
     """Unified, immutable configuration for a LORRAX GW calculation; see docs/dev/gw_config_contracts.md."""
 
@@ -4955,6 +5003,7 @@ class LorraxConfig:
 
     # --- Optional parsed blocks ---
     kpoints_crystal_b: dict | None = None
+    forces: ForcesConfig = ForcesConfig()
 
     # --- Input directory (for resolving relative paths at runtime) ---
     input_dir: str = ""

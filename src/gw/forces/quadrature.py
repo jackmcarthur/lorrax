@@ -1,0 +1,313 @@
+"""Frequencies and times of the forces.  Energies in Ry.
+
+:class:`ResponseRule`: chi0 at imaginary frequencies from a few exponentials that separate the
+empty state of a pair from the occupied one.
+
+:class:`CarrierRule`: the internal line of Sigma_c for carriers at or inside the band edges,
+
+    Re 1/(X + w + i eta) = sum_l g_l(X) sum_s c[s, l] r_s(w),
+
+``X`` the distance of the internal state from the carrier, ``w`` an excitation of the screening, ``g_l``
+a decaying exponential of ``X`` or cosine and sine of a complex time, ``r_s`` the samples of W: at the
+imaginary frequencies and, for carriers that can emit an excitation, real and imaginary part at a few
+points next to the real axis.  Times come from LorraX's rules (:mod:`minimax`), the weights from one
+damped least-squares fit.  Theory: docs/theory/rpa-forces.md, docs/theory/exciton-forces.md.
+"""
+from __future__ import annotations
+
+import pickle
+from dataclasses import dataclass
+
+import numpy as np
+
+N_POWERS = 4
+#: Transitions (Ry) the frequencies are made for, from the gap up to here.
+_HIGHEST_TRANSITION = 60.0
+#: Largest error of the frequency integral, and of chi0 at each frequency.
+_FREQUENCY_ERROR, _TIME_ERROR = 1.0e-3, 1.0e-3
+#: A carrier may lie inside the bands by this part of the gap before W next to the real axis is needed.
+REACH = 0.75
+#: Height of the points over the real axis in units of the broadening, and the largest error of the
+#: best sum over them next to a pole.
+_HEIGHT, _POINT_ERROR = 1.5, 1.0e-3
+#: Error of chi0 at the points, relative to the peak of a pair there, and most times one rule shares.
+_RESPONSE_ERROR, _RESPONSE_TIMES = 1.0e-5, 96
+#: Internal states this much (Ry) further from their edge than the carriers cannot cross.
+_MARGIN = 0.15
+#: Errors of LorraX's rules for windows that hold a pole and for the others.  Next to a pole the slope of the
+#: fitted function, which the forces need, is five times less accurate than its value.
+_CROSSING_ERROR, _DEFINITE_ERROR = 3.0e-4, 1.0e-3
+#: Damping of the weights: they would amplify errors of the samples.
+_NOISE = 1.0e-6
+#: Points per broadening of the grid of the fit.
+_STEPS = 8.0
+
+
+# ---------------------------------------------------------------------------
+# chi0 on the imaginary axis
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ResponseRule:
+    """``x / (x^2 + nu^2) = sum_l c[nu, l] exp(-x tau_l) + sum_p c[nu, n_tau + p] x^p``, p odd."""
+
+    nu: np.ndarray                      # (n_nu,)
+    weight: np.ndarray                  # (n_nu,), with the 1/(2 pi)
+    tau: np.ndarray                     # (n_tau,)
+    c: np.ndarray                       # (n_nu, n_tau + 4)
+    static: np.ndarray                  # (n_tau + 4,): the same for 1/x, nu = 0
+    error: float                        # largest error, relative to the maximum over x
+    frequency_error: float              # of the frequency integral for two transitions
+
+
+def frequency_rule(n: int, lowest: float) -> tuple:
+    """``(nu, weight / 2 pi, error)``: Gauss-Legendre points mapped to ``nu = c (1+t)/(1-t)``.
+
+    ``c = sqrt(lowest highest)`` gives the smallest error of ``int dnu/2pi 4ab / [(a^2+nu^2)(b^2+nu^2)]
+    = 1/(a+b)`` for two transitions between those energies.  That relative error is returned.
+    """
+    t, w = np.polynomial.legendre.leggauss(int(n))
+    c = np.sqrt(lowest * _HIGHEST_TRANSITION)
+    nu, weight = c * (1 + t) / (1 - t), w * c / (1 - t) ** 2 / np.pi
+    a = lowest * (_HIGHEST_TRANSITION / lowest) ** np.linspace(0.0, 1.0, 60)
+    line = 2.0 * a[:, None] / (a[:, None] ** 2 + nu[None] ** 2)
+    value = (line * weight) @ line.T * (a[:, None] + a[None])
+    return nu, weight, float(np.abs(value - 1.0).max())
+
+
+def _decays(ratio: float, eps: float) -> np.ndarray:
+    from minimax import noncrossing_levelled
+    found = noncrossing_levelled(ratio, eps)
+    return np.asarray(found[0] if isinstance(found, tuple) else found.tau)
+
+
+def response_rule(lowest: float, highest: float, n_nu: int = 0) -> ResponseRule:
+    """The rule for transitions between ``lowest`` and ``highest``; ``n_nu = 0``: as many as they need."""
+    if n_nu <= 0:
+        n_nu = next((n for n in range(8, 65, 2) if frequency_rule(n, lowest)[2] < _FREQUENCY_ERROR), 64)
+    nu, weight, frequency_error = frequency_rule(n_nu, float(lowest))
+    ratio, best = max(float(highest) / float(lowest), 1.5), None
+    x = lowest * ratio ** (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, 600)))
+    target = x[:, None] / (x[:, None] ** 2 + np.append(nu, 0.0)[None] ** 2)
+    for eps in (1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10):
+        tau = _decays(ratio, eps) / lowest
+        basis = np.concatenate([np.exp(-x[:, None] * tau[None]),
+                                np.stack([x / highest, (x / highest) ** 3], 1)], axis=1)
+        found = np.linalg.lstsq(basis, target, rcond=1e-13)[0].T
+        error = float((np.abs(found @ basis.T - target.T).max(1) / target.max(0)).max())
+        if best is None or error < best.error:
+            c = np.zeros((len(nu) + 1, len(tau) + N_POWERS))
+            c[:, :len(tau)] = found[:, :-2]
+            c[:, len(tau) + 1], c[:, len(tau) + 3] = found[:, -2] / highest, found[:, -1] / highest**3
+            best = ResponseRule(nu, weight, tau, c[:-1], c[-1], error, frequency_error)
+        if error <= _TIME_ERROR:
+            break
+    return best
+
+
+# ---------------------------------------------------------------------------
+# The internal line of Sigma_c
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Window:
+    """Internal electrons and holes between two distances from their band edge, and their times.
+
+    A kind that is not in the window has the range ``(0, 0)``.
+    """
+
+    electrons: tuple
+    holes: tuple
+    times: np.ndarray                   # complex, exp(i t X), Im t >= 0
+
+
+@dataclass(frozen=True)
+class CarrierRule:
+    """Rows are samples of W: the imaginary frequencies, then ``Re W`` and ``Im W`` at the points."""
+
+    windows: tuple
+    c: np.ndarray                       # (n_nu + 2 n_z, channels), see channels()
+    points: np.ndarray                  # (n_z,) complex
+    response_times: np.ndarray          # complex times of chi0 at the points
+    response_c: np.ndarray              # (2 n_z, channels) of those times: Re and Im of chi0
+    error: float
+    lowest: float                       # lowest excitation of the screening
+
+    @property
+    def angles(self) -> np.ndarray:
+        """For :func:`gw.forces.matrices.near_axis_stage`: half the largest phase of chi0."""
+        return 0.5 * np.angle(1.0 / (self.lowest**2 - self.points**2))
+
+
+def channels(times) -> list:
+    """``(cos, sin)`` channel of every time; ``sin`` is None for a decaying exponential."""
+    out, n = [], 0
+    for t in np.asarray(times, complex):
+        out.append((n, None if t.real == 0.0 else n + 1))
+        n += 1 if t.real == 0.0 else 2
+    return out
+
+
+def _waves(times, x) -> np.ndarray:
+    """The functions of :func:`channels` at ``x``: ``(n_x, channels)``."""
+    e = np.exp(1.0j * np.asarray(times)[None] * np.asarray(x)[:, None])
+    return np.concatenate([np.stack([e[:, i].real] + ([] if sin is None else [e[:, i].imag]), 1)
+                           for i, (_, sin) in enumerate(channels(times))], axis=1)
+
+
+def _axis_points(depth: float, lowest: float, eta: float) -> np.ndarray:
+    """Points ``a + 1.5 i eta`` for carriers up to ``depth`` inside the bands.
+
+    Next to a pole ``zeta`` the best sum over the points misses by ``prod_j |(zeta - z_j)/(zeta - z_j^*)|``.
+    Each new point goes where this is largest.
+    """
+    a = np.arange(0.0, depth + 4.0 * eta, eta / 10.0)
+    zeta, inside = a + 1.0j * eta, (a <= depth) & (a >= lowest - 2.0 * eta)
+    error, points, free = np.zeros(len(a)), [], a >= max(lowest - 4.0 * eta, 0.5 * eta)
+    while inside.any() and error[inside].max() > np.log(_POINT_ERROR) and free.any():
+        worst = a[inside][np.argmax(error[inside])]
+        best = a[free][np.argmin(np.abs(a[free] - worst))]
+        points.append(complex(best, _HEIGHT * eta))
+        free &= np.abs(a - best) > 0.7 * eta
+        for node in (points[-1], -np.conj(points[-1])):
+            error = error + np.log(np.abs((zeta - node) / (zeta - np.conj(node))))
+    return np.array(sorted(points, key=lambda p: p.real), complex)
+
+
+def _samples(w, nu, points) -> np.ndarray:
+    """``r_s(w) = 2w/(w^2 - z^2)`` ``(n_w, n_nu + 2 n_z)``."""
+    s = 2.0 * w[:, None] / (w[:, None] ** 2 - np.concatenate([1.0j * nu, points])[None] ** 2)
+    return np.concatenate([s.real, s[:, len(nu):].imag], axis=1)
+
+
+def _fit(basis, samples, target, size) -> np.ndarray:
+    """``c[s, l]`` with ``target[x, w] = sum basis[x, l] c[s, l] samples[w, s]`` in units of ``size[x, w]``."""
+    def reduced(a, weight):
+        scale = np.abs(a * weight[:, None]).max(axis=0)
+        scale = np.where(scale > 0.0, scale, 1.0)
+        u, s, vt = np.linalg.svd(a * weight[:, None] / scale, full_matrices=False)
+        keep = s > 1.0e-10 * s[0]
+        return u[:, keep] / weight[:, None], s[keep], vt[keep] / scale
+    row = 1.0 / size.min(axis=1)
+    u, su, vu = reduced(basis, row / row.max())
+    v, sv, vv = reduced(samples, np.ones(len(samples)))
+    r2, n_u, n_v = 1.0 / size**2, len(su), len(sv)
+    inner = np.einsum("wj,xw,wn->xjn", v, r2, v, optimize=True)
+    normal = np.einsum("xi,xm,xjn->ijmn", u, u, inner, optimize=True).reshape(n_u * n_v, -1)
+    right = np.einsum("xi,xw,wj->ij", u, r2 * target, v, optimize=True).ravel()
+    damping = (_NOISE**2 * np.trace(normal) / (n_u * n_v)
+               * (1.0 / (su[:, None] * sv[None])).ravel() ** 2)
+    found = np.linalg.solve(normal + np.diag(damping), right).reshape(n_u, n_v)
+    return (vu.T @ (found / (su[:, None] * sv[None])) @ vv).T
+
+
+def _distances(low, high, eta) -> np.ndarray:
+    """Values between two bounds: dense where a denominator can be small."""
+    first = max(low, 0.0) + 1.0e-3 * high
+    if eta == 0.0:
+        return np.concatenate([[low], low + first * ((high - low) / first) ** np.linspace(0, 1, 150)])
+    start = min(max(low, 0.0) + 6.0 * eta, high)
+    first = max(start, 1.0e-3 * high)
+    return np.concatenate([np.arange(low, start, eta / _STEPS),
+                           first * (high / first) ** np.linspace(0.0, 1.0, 70)])
+
+
+def _box_times(low: float, high: float, eta: float) -> np.ndarray:
+    """LorraX's times for ``1/(d + i eta)``, ``low <= d <= high``; those of ``1/d`` far from a pole."""
+    if low >= 2.0 * eta:
+        return 1.0j * _decays(high / low, 0.1 * _DEFINITE_ERROR) / low
+    from minimax import analytic_box_rule
+    eps = _CROSSING_ERROR if low <= 0.0 else _DEFINITE_ERROR
+    rule = analytic_box_rule((low, high, eta, eta), eps)
+    if not rule.sup_error <= eps:
+        raise ValueError(
+            f"GATE carrier_times: got: a time rule with error {rule.sup_error:.1e} for denominators "
+            f"between {low:.3f} and {high:.3f} Ry; want: {eps:.0e}; why: states deep inside the bands "
+            "cross the poles of W; fix: a larger sigma_regularization_ev, or leave them out.")
+    times = np.asarray(rule.times)
+    return times[np.argsort(np.abs(times))]
+
+
+def carrier_rule(rule: ResponseRule, *, depth: tuple, lowest: float, far: tuple, edge: float,
+                 eta: float) -> CarrierRule:
+    """The rule for electrons and holes up to ``depth`` (a number each) inside the bands.
+
+    ``lowest``: the lowest excitation of the screening, also the gap; ``far``: how far internal electrons
+    and holes lie from their band edge; ``edge``: distance of the omitted bands from the carriers.
+    ``eta`` broadens every pair, but only if some carrier can come near a pole.
+    """
+    deep = tuple(bool(d > REACH * lowest) for d in depth)
+    eta = float(eta) if any(deep) else 0.0
+    points = _axis_points(max(depth), lowest, eta) if eta else np.zeros(0, complex)
+    cut = tuple(min(d + _MARGIN, f) if near else 0.0 for near, d, f in zip(deep, depth, far))
+    # (range of electrons, range of holes, smallest and largest X, whether a pole is inside)
+    plans = [((0.0, cut[0]), (0.0, 0.0), -depth[0], cut[0] + lowest + depth[1], True)] * deep[0]
+    plans += [((0.0, 0.0), (0.0, cut[1]), -depth[1], cut[1] + lowest + depth[0], True)] * deep[1]
+    plans += [((cut[0], np.inf), (cut[1], np.inf), min(c - d for c, d in zip(cut, depth)),
+               lowest + max(far[0] + depth[1], far[1] + depth[0]), False)]
+    w_max, n_nu, windows, blocks, error = 20.0 * edge, len(rule.nu), [], [], 0.0
+    for electrons, holes, x_min, x_max, close in plans:
+        x, own = _distances(x_min, x_max, eta), -x_min
+        w = lowest * (w_max / lowest) ** np.linspace(0.0, 1.0, 90)
+        if close:                                                   # dense up to the last crossing
+            w = np.unique(np.concatenate([
+                _distances(lowest, w_max, eta), np.arange(lowest, own + 8.0 * eta, eta / _STEPS)]))
+        times = _box_times(x_min + lowest, x_max + (own + 4.0 * eta if close else w_max), eta)
+        d, basis = x[:, None] + w[None], _waves(times, x)
+        size = np.sqrt(d * d + eta * eta)
+        # Far from a pole the imaginary frequencies are enough, and all that is well posed.
+        samples = _samples(w, rule.nu, points if close else points[:0])
+        # The same relative error everywhere: a larger one at the poles would spoil the slopes there.
+        c = _fit(basis, samples, d / size**2, 1.0 / size)
+        error = max(error, float((np.abs(basis @ c.T @ samples.T - d / size**2) * size).max()))
+        blocks.append(np.pad(c, ((0, n_nu + 2 * len(points) - len(c)), (0, 0))))
+        windows.append(Window(electrons, holes, times))
+    times, chi = _response_near_axis(points, lowest, lowest + sum(far))
+    return CarrierRule(tuple(windows), np.concatenate(blocks, axis=1), points, times, chi, error, lowest)
+
+
+def _response_near_axis(points, lowest: float, highest: float) -> tuple:
+    """``x/(x^2 - z^2)`` at the points from LorraX's times for W: ``(times, c (2 n_z, channels))``."""
+    from minimax import response_group_rules
+    if not len(points):
+        return np.zeros(0, complex), np.zeros((0, 0))
+    times, blocks = [], []
+    for group in response_group_rules(lowest, highest, points, rel_tol=_RESPONSE_ERROR,
+                                      capacity=_RESPONSE_TIMES):
+        # 1/(x - z) = sum_l a_l exp(-(x - r) t_l), and 1/(x + z) = sum_l b_l exp(-(x - r) t_l^*).
+        t = np.asarray(group["t"])[:group["count"]]
+        a, b = (np.asarray(group["value"])[:, side, :len(t)] * np.exp(group["reference_ry"] * s)
+                for side, s in ((0, t), (1, np.conj(t))))
+        cos, sin = 0.5 * (a + b), 0.5j * (a - b)
+        columns = []
+        for i, (_, second) in enumerate(channels(1.0j * t)):
+            columns += [cos[:, i]] + ([] if second is None else [sin[:, i]])
+        block = np.zeros((len(points), len(columns)), complex)
+        block[np.asarray(group["members"])] = np.stack(columns, axis=1)
+        times.append(1.0j * t)
+        blocks.append(block)
+    c = np.concatenate(blocks, axis=1)
+    return np.concatenate(times), np.concatenate([c.real, c.imag])
+
+
+def shared(make):
+    """The result of ``make()`` on the first rank, for all: round-off may change the number of times."""
+    from common.collectives import broadcast_from_process, process_rank_world
+    from runtime.blas_env import blas_thread_pool
+    (rank, world), result = process_rank_world(), None
+    if rank == 0:
+        try:
+            with blas_thread_pool(cap=16):                          # a GPU rank starts with one
+                result = make()
+        except Exception as error:                                  # noqa: BLE001
+            if world == 1:
+                raise
+            result = error                                          # the other ranks wait for news
+    if world > 1:
+        data = np.frombuffer(pickle.dumps(result), np.uint8)
+        size = int(broadcast_from_process(np.array([len(data)], np.int32))[0])
+        data = broadcast_from_process(data if rank == 0 else np.zeros(size, np.uint8))
+        result = pickle.loads(np.ascontiguousarray(data).tobytes())
+    if isinstance(result, Exception):
+        raise result
+    return result

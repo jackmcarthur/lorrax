@@ -1,0 +1,125 @@
+# Forces from a GW or BSE run
+
+From a finished GW and BSE run to forces on the atoms: in the ground state, with RPA in place of the PBE xc energy,
+and for excited electrons and holes ([theory, accuracy, limits](../theory/rpa-forces.md); [keys](../input_reference.md#forces)).
+
+## What the run needs {#needs}
+
+- **DFT.** PBE, scalar orbitals, a gap, norm-conserving pseudopotentials with nonlocal projectors. The SCF and the
+  NSCF run use the same k grid, and it contains Γ. Set `tprnfor = .true.` in the SCF run for the DFT forces.
+  Excited states need a WFN made with `nosym = .true.` and `noinv = .true.`, for the whole chain.
+- **GW.** One-shot, tangential W, the band tail on (INI: `qp_solver = one_shot_dft`, `compute_mode = tangential`). Stored
+  bands up to about 40 eV above the occupied states, and 60 to 150 interpolation points per occupied band ([accuracy](../theory/rpa-forces.md#accuracy)):
+
+```toml
+[gw]
+calculation          = "g0w0"
+frequency_dependence = "tangential"
+number_bands         = 60      # an example; number_bands_sigma does not enter the forces
+w_band_tail          = true
+write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the band tail reads
+```
+
+## Ground state {#ground}
+
+Add three keys and run `lorrax gw` again. Without `tmp/zeta.h5` leave out `restart`. The forces come before the screening
+stage. Without `forces_only` the run then goes on as an ordinary GW run.
+
+```toml
+rpa_forces  = true
+forces_only = true
+restart     = true
+```
+
+With `head_correction = "full"`, the default, the forces hold the [cell of the k grid around Γ](../theory/rpa-forces.md#head). It falls as one over the
+number of k points, but on a coarse grid it can be the largest part of the correction, and with a small gap at Γ it means nothing
+there. Check the forces on two grids. Excitons do not contain it, single electrons and holes do.
+
+## Excited states {#excited}
+
+Three runs, each on the files of the one before.
+
+**1. GW**, one-shot, as above, with `write_zeta = true`.
+
+**2. BSE** on its restart file, Tamm–Dancoff, on the GW k grid (no `kgrid_fine`) and with its energies:
+
+```toml
+[bse]
+eqp_corrections   = "eqp0.dat"   # the energies the force pass differentiates, without the factor Z
+exciton_weights   = [1.0]        # of the lowest states; [0.0, 1.0] is the second one, [0.5, 0.5] a mixture
+```
+
+`exciton_weights` writes `exciton_gradient.h5`: how the energy of these excitons changes with the band energies, the orbitals and
+$W(0)$. The weights are divided by their sum. One force pass serves any mixture.
+
+**3. The force pass**, `lorrax gw` again:
+
+```toml
+[gw]
+gw_density_file = "exciton_gradient.h5"   # a relative path counts from the deck
+forces_only     = true
+restart         = true
+```
+
+`gw_density_forces.dat` is then minus the gradient of the exciton energy, [exchange and attraction
+included](../theory/exciton-forces.md#kernel). Rank 0 prints that energy next to the one of the BSE run; they differ by some
+meV. For other excitons repeat steps 2 and 3. Keep `restart`: without it step 3 replaces `tmp/interactions.h5` by
+one without $W$, and step 2 stops.
+
+### Weights alone {#weights}
+
+Without the interaction of electron and hole, `gw_density_file` takes the `eigenvectors.h5` of a BSE run
+(`write_eigenvectors`), whose amplitudes must be between DFT bands, and the number of the exciton:
+
+```toml
+gw_density_file  = "eigenvectors.h5"
+gw_density_state = 1                   # counts from 1, the lowest exciton
+```
+
+**Single carriers, or many excitons.** It also takes an HDF5 file with a dataset `density`
+`(n_k, n_bands)` for the lowest bands of the WFN: electrons positive, holes negative. For one pair per cell they sum
+to 1 and −1 over all k and bands. A dataset `kpts` (crystal) allows any order of k. This averages many excitons with
+the probabilities `prob`, one number per exciton in the file, for example the light that each absorbs:
+
+```python
+import h5py, numpy as np
+with h5py.File("eigenvectors.h5") as f, h5py.File("weights.h5", "w") as out:
+    a2 = (f["exciton_data/eigenvectors"][0, ..., 0, :] ** 2).sum(-1)   # (exciton, k, c, v), v from the top down
+    a2 = np.einsum("s,skcv->kcv", prob / prob.sum() / a2.sum((1, 2, 3)), a2)
+    p = np.hstack([-a2.sum(1)[:, ::-1], a2.sum(2)])                    # holes, then electrons
+    out["density"] = np.pad(p, ((0, 0), (n_occ - a2.shape[2], 0)))     # n_occ: occupied bands of the WFN
+    out["kpts"] = f["exciton_header/kpoints/kpts"][()]
+```
+
+A BSE file gives a weight to every band of the BSE window. The run leaves out the smallest ones, together 0.2 %
+of the electrons or of the holes. One of the others deeper than 0.75 of the gap makes it take W next to the real axis and
+broaden every pair ([why](../theory/exciton-forces.md#rule)).
+
+## Size {#size}
+
+About 100 atoms with 25,000 interpolation points fit on four nodes with 16 A100. The number of GPUs must be a square.
+Take the nodes with 80 GB per GPU: a sheet of 108 atoms used up to 34 of 40 GB.
+The ground state took 5 to 9 minutes, an electron and a hole at the band edges 7 to 16
+([steps](../theory/rpa-forces.md#cost)). Start with 16 atoms, or with `forces_only` on the final cell: it stops before W.
+
+For excitons the GW run before is the larger one, because the BSE needs its self-energies. For that sheet of 108 atoms with
+28,368 points LorraX's pole fit of $W(\omega)$ asks for 36 GPUs with 40 GB; 16 of them ran out of memory there. The BSE and its slopes
+are small beside it: 60 excitons of a 16-atom cell took under a second.
+
+## Output {#output}
+
+Text files beside the deck, one line per atom in the order of the WFN, forces in eV/Å:
+
+| file | columns after atom number and Z |
+|---|---|
+| `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$ |
+| `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons. The header lists the parts of the energy and their sum, in eV: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$, $\Sigma_c$ and the head of `head_correction = full`, and with a BSE file exchange and attraction instead of the head |
+
+Neither file contains the DFT forces. Quantum ESPRESSO prints those in Ry/bohr, 1 Ry/bohr = 25.711 eV/Å.
+
+- Ground state: DFT forces + first three force columns of `rpa_forces.dat`.
+- Excited state: the ground-state forces, DFT or RPA, + pairs per cell × `gw_density_forces.dat`. Its header says
+  whether the attraction of electron and hole is in it.
+
+**Check.** Rank 0 prints the largest component of every force and the sum over the atoms to its standard output. Exact
+forces sum to zero. A large sum means a large error: take more interpolation points or more stored bands.
