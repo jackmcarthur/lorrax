@@ -225,13 +225,19 @@ def test_panel_cholesky_batch_chunking_and_o1_panel_memory_bounds(cpu_mesh_2x2, 
         (5824, 2, 8),
         (5824, 2, 16),
         (11648, 2, 16),
+        (23296, 4, 8),
         (23296, 4, 16),
         (46592, 8, 16),
     ]:
         m = n // p
         w = module._chol_panel_width(m, p, item)
-        assert p * w <= 1024
+        assert p * w <= module._CHOL_MAX_BLOCK
         assert m * (p * w) * item <= 64 << 20
+    # Si32 f64: widened macro-block cuts n_blk 6 -> 3 with 8-aligned w=976 (b_blk=1952).
+    w_si32 = module._chol_panel_width(5824 // 2, 2, 8)
+    assert -(-(5824 // 2) // w_si32) == 3
+    assert w_si32 == 976 and 2 * w_si32 == 1952
+    assert (3 * w_si32) * (2 * w_si32) * 8 <= 64 << 20
 
     # Force b_chunk < b (b=5, b_chunk=2 -> 3 chunks) on the multi-stage panel path.
     _small(monkeypatch, 12, 5)
@@ -250,4 +256,90 @@ def test_panel_cholesky_batch_chunking_and_o1_panel_memory_bounds(cpu_mesh_2x2, 
     np.testing.assert_allclose(low @ np.conj(np.swapaxes(low, 1, 2)), a, atol=1e-12)
     sol = np.asarray(block_cho_solve(a_d, rhs_d, mesh=cpu_mesh_2x2))
     np.testing.assert_allclose(a @ sol, rhs, atol=1e-10)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("n, gather", [
+    (36, 12),   # n_blk=3 (Si32 regime: shortcut_last Pass 1 -> Pass 2)
+    (72, 8),    # n_blk=9 > _CHOL_MAX_STAGES=6 (multi-stage lax.scan Pass 1 & Pass 2)
+])
+def test_fused_cho_solve_stages_non_hpd_isolation_and_hlo_collectives(
+    cpu_mesh_2x2, monkeypatch, n, gather, dtype,
+):
+    """Verify fused block_cho_solve / block_cholesky / block_inverse across both n_blk=3
+    (shortcut_last) and n_blk=9 (multi-stage scan), full-row NaN isolation on early/late
+    non-HPD failures, and coalesced collective counts in lowered HLO."""
+    import sys
+    from distrib_la import (
+        block_cholesky, block_cholesky_factor, block_cho_solve, block_hpd_check,
+        block_inverse, block_tri_solve,
+    )
+    module = sys.modules["distrib_la.block_inverse"]
+    _small(monkeypatch, gather, 5)
+    m = n // 2
+    w = module._chol_panel_width(m, 2, np.dtype(dtype).itemsize)
+    n_blk = -(-m // w)
+    assert n_blk == (3 if n == 36 else 9)
+
+    rng = np.random.default_rng(100 + n)
+    a_hpd = _definite(n, dtype, batch=4, seed=37 + n, decades=6.0)
+    # Row 1 fails on diagonal block 0; Row 2 fails only on the trailing Schur block.
+    a_mix = a_hpd.copy()
+    a_mix[1] = -a_mix[1]
+    a_mix[2, -2:, -2:] = -5.0 * np.eye(2, dtype=dtype)
+    rhs = rng.standard_normal((4, n, n - 4)) + (
+        1j * rng.standard_normal((4, n, n - 4)) if dtype == np.complex128 else 0.0
+    )
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    a_hpd_d = jax.device_put(jnp.asarray(a_hpd), face)
+    a_mix_d = jax.device_put(jnp.asarray(a_mix), face)
+    rhs_d = jax.device_put(jnp.asarray(rhs), face)
+
+    # 1. Exact HPD solve, factor, cholesky pair, and inverse.
+    sol = np.asarray(block_cho_solve(a_hpd_d, rhs_d, mesh=cpu_mesh_2x2))
+    res = (np.linalg.norm(a_hpd @ sol - rhs, 2, axis=(1, 2))
+           / np.linalg.norm(rhs, 2, axis=(1, 2)))
+    assert res.max() < 1e-8, res
+
+    low_d, low_inv_d = block_cholesky(a_hpd_d, mesh=cpu_mesh_2x2)
+    low, low_inv = np.asarray(low_d), np.asarray(low_inv_d)
+    np.testing.assert_allclose(low @ np.conj(np.swapaxes(low, 1, 2)), a_hpd, atol=1e-12)
+    np.testing.assert_allclose(low_inv @ low, np.broadcast_to(np.eye(n), a_hpd.shape), atol=1e-9)
+
+    low_f = block_cholesky_factor(a_hpd_d, mesh=cpu_mesh_2x2)
+    np.testing.assert_allclose(np.asarray(low_f), low, atol=1e-13)
+    y_t = block_tri_solve(low_f, rhs_d, mesh=cpu_mesh_2x2, trans="N")
+    x_t = block_tri_solve(low_f, y_t, mesh=cpu_mesh_2x2, trans="C")
+    np.testing.assert_allclose(np.asarray(x_t), sol, atol=1e-10)
+
+    inv_a = np.asarray(block_inverse(a_hpd_d, mesh=cpu_mesh_2x2, hermitian=True))
+    inv_err = np.linalg.norm(a_hpd @ inv_a - np.eye(n), 2, axis=(1, 2))
+    assert inv_err.max() < 1e-7, inv_err
+
+    # 2. Mixed HPD / early-fail / late-fail isolation: failed rows are ALL-NaN; good rows exact.
+    flags = np.asarray(block_hpd_check(a_mix_d, mesh=cpu_mesh_2x2))
+    np.testing.assert_array_equal(flags, np.array([True, False, False, True]))
+
+    mix_sol = np.asarray(block_cho_solve(a_mix_d, rhs_d, mesh=cpu_mesh_2x2))
+    assert not np.isfinite(mix_sol[1]).any() and not np.isfinite(mix_sol[2]).any()
+    np.testing.assert_allclose(mix_sol[0], sol[0], atol=1e-10)
+    np.testing.assert_allclose(mix_sol[3], sol[3], atol=1e-10)
+
+    mix_l = np.asarray(block_cholesky_factor(a_mix_d, mesh=cpu_mesh_2x2))
+    assert not np.isfinite(mix_l[1]).any() and not np.isfinite(mix_l[2]).any()
+    np.testing.assert_allclose(mix_l[0], low[0], atol=1e-12)
+    np.testing.assert_allclose(mix_l[3], low[3], atol=1e-12)
+
+    # 3. Verify coalesced collective counts on n_blk=3 (Si32 regime).
+    if n == 36 and dtype == np.float64:
+        a1 = jax.device_put(jnp.asarray(a_hpd[:1]), face)
+        b1 = jax.device_put(jnp.asarray(rhs[:1]), face)
+        prog = module._panel_cho_solve_program(cpu_mesh_2x2, w, module._CHOL_PANEL_BYTES, solve_bwd=True)
+        hlo = prog.lower(a1, b1).as_text()
+        # 3 'y' + 3 coalesced 'x' in Pass 1 + 2 'y' + 2 coalesced 'x' in Pass 2 = 10 all-gathers.
+        assert hlo.count("stablehlo.all_gather") == 10, (
+            f"expected 10 stablehlo.all_gather ops, got {hlo.count('stablehlo.all_gather')}")
+        # 2 psum in Pass 2 + 1 pmin HPD check at end = 3 all-reduces (zero per-panel u32 syncs).
+        assert hlo.count("stablehlo.all_reduce") == 3, (
+            f"expected 3 stablehlo.all_reduce ops, got {hlo.count('stablehlo.all_reduce')}")
 

@@ -56,12 +56,13 @@ class DenseOps:
     ``cholesky(a)`` = ``(l, l^-1)`` with ``l l^dagger = a``;
     ``lin((x, a), (y, b), ..., one=z)`` = ``x a + y b + ... + z 1`` (weights and ``one`` may
     be scalars or per-batch ``(b,)`` vectors); ``lift(a, x)`` =
-    ``a + x (largest diagonal element of a) 1``; ``herm(a)`` = ``(a + a^dagger) / 2``;
+    ``a + x top(a) 1``; ``herm(a)`` = ``(a + a^dagger) / 2``;
     ``first_sound(f, values, like=None, x=)``, matrix by matrix, is ``f(value)`` for the first
-    value that gives finite results and, with ``like``, a first result whose largest diagonal
-    element is at most ``x`` times that of ``like``; else for the last value.
-    Optional face-friendly helpers: ``top(a)`` (``(b,)`` max real diagonal), ``norm_bound(a)``
-    (``(b,)`` ``||a||_inf >= ||a||_2``), ``col_scale(a, vec)`` (``a * vec[:, None, :]``),
+    value that gives finite results and, with ``like``, a first result whose ``top`` scale
+    is at most ``x`` times that of ``like``; else for the last value.
+    Optional face-friendly helpers: ``top(a)`` (``(b,)`` unitarily- and pad-invariant Rayleigh
+    spectral scale ``Tr(a^2)/Tr(a)`` capped at ``||a||_F``), ``norm_bound(a)``
+    (``(b,)`` Frobenius norm ``||a||_F >= ||a||_2``), ``col_scale(a, vec)`` (``a * vec[:, None, :]``),
     ``conj_mul_add(a0, b0, a1, b1)`` (``conj(a0) * b0 + conj(a1) * b1``), ``eigh(a)``,
     ``all_finite(a)``, ``cho_factor(a)`` (``L`` only), ``tri_solve(l, b, *, trans='N'|'C')``,
     ``cho_solve(a, b)`` (``a^-1 b`` via Cholesky), ``hpd_check(a)`` (``(b,)`` bool HPD
@@ -115,13 +116,19 @@ def _local_lin(*terms, one=0.0):
 
 
 def _local_top(a):
-    return jnp.max(jnp.real(jnp.diagonal(a, axis1=-2, axis2=-1)), axis=-1)
+    if int(a.shape[-1]) == 0 or int(a.shape[-2]) == 0:
+        return jnp.zeros(a.shape[0], dtype=jnp.float64)
+    tr = jnp.sum(jnp.real(jnp.diagonal(a, axis1=-2, axis2=-1)), axis=-1)
+    tr2 = jnp.sum(jnp.real(a * jnp.conj(a)), axis=(-2, -1))
+    frob = jnp.sqrt(jnp.maximum(tr2, 0.0))
+    use_rayleigh = tr > frob
+    return jnp.where(use_rayleigh, tr2 / jnp.where(use_rayleigh, tr, 1.0), frob)
 
 
 def _local_norm_bound(a):
     if int(a.shape[-1]) == 0 or int(a.shape[-2]) == 0:
         return jnp.zeros(a.shape[0], dtype=jnp.float64)
-    return jnp.max(jnp.sum(jnp.abs(a), axis=-1), axis=-1)
+    return jnp.sqrt(jnp.maximum(jnp.sum(jnp.real(a * jnp.conj(a)), axis=(-2, -1)), 0.0))
 
 
 def _local_col_scale(a, vec):
@@ -229,7 +236,7 @@ def _ops_hpd_ok(ops: DenseOps, a) -> bool | None:
     return None
 
 
-#: Every matrix is lifted by this fraction of its largest diagonal element before it is
+#: Every matrix is lifted by this fraction of its Rayleigh spectral scale before it is
 #: inverted.  It serves the directions that carry nothing at all: padding, and centroids in
 #: excess of the plane waves of the Coulomb potential.  The inverses do not pivot; they fail
 #: when the smallest eigenvalue is 1e-9 of the largest.  A lift ``d`` changes ``int dmu / x``
@@ -289,10 +296,11 @@ def _bounded_qdwh_steps(l0: float = 1.0e-12, c_max: float = 1.0e6) -> tuple:
     return tuple(steps)
 
 
-#: Seven bounded-``c`` QDWH steps for Hermitian ``sign(X)`` down to ``1e-12`` (``c_k <= 1e6``):
-#: 6 ``cho_solve`` steps + 1 Newton-Schulz polish (often terminating early at step 6).
-_POLAR_SIGN_STEPS = _bounded_qdwh_steps(1.0e-12, 1.0e6)
-_POLAR_SIGN_NS_CUTOFF = 3.01
+#: Six bounded-``c`` QDWH steps for Hermitian ``sign(X)`` down to ``1e-12`` (balanced minimax
+#: ``c_0 = c_1 = 3e9``): 4 ``cho_solve`` steps + 2 Newton-Schulz steps (early-exiting before
+#: the 2nd NS step whenever ``||x_next - x||_F <= 1e-10``).
+_POLAR_SIGN_STEPS = _bounded_qdwh_steps(1.0e-12, 3.0e9)
+_POLAR_SIGN_NS_CUTOFF = 3.015
 _POLAR_SIGN_CHO_STEPS = tuple(s for s in _POLAR_SIGN_STEPS if s[2] > _POLAR_SIGN_NS_CUTOFF)
 _POLAR_SIGN_NS_COUNT = len(_POLAR_SIGN_STEPS) - len(_POLAR_SIGN_CHO_STEPS)
 
@@ -334,10 +342,11 @@ def _inv_sqrt_hpd(ops: DenseOps, a, *, lo: float = 1.0, hi=None, steps: int = 5)
 
 
 def _polar_sign(ops: DenseOps, a):
-    """Hermitian polar sign ``sign(A)`` via bounded-``c`` QDWH (``c_k <= 1e6``) + Newton-Schulz.
+    """Hermitian polar sign ``sign(A)`` via bounded-``c`` QDWH (``c_k <= 3e9``) + Newton-Schulz.
 
-    Uses ``cho_solve(I + c_k X^2, X)`` (skipping explicit matrix inversion and trailing
-    ``X @ inv`` GEMM) and pure Newton-Schulz ``0.5 X (3 I - X^2)`` once ``c_k <= 3.01``.
+    Uses 4 ``cho_solve(I + c_k X^2, X)`` steps (skipping explicit matrix inversion and trailing
+    ``X @ inv`` GEMM) and pure Newton-Schulz ``0.5 X (3 I - X^2)`` once ``c_k <= 3.015``, with
+    an early-exit norm check before the final NS polish.
     """
     alpha = _ops_norm_bound(ops, a)
     live = alpha > float(np.finfo(np.float64).tiny)
@@ -356,18 +365,18 @@ def _polar_sign(ops: DenseOps, a):
         return x
     if not bool(np.any(np.asarray(live))):
         return x
-    for ak, bk, ck in _POLAR_SIGN_STEPS:
+    n_steps = len(_POLAR_SIGN_STEPS)
+    for idx, (ak, bk, ck) in enumerate(_POLAR_SIGN_STEPS):
         x2 = ops.herm(ops.mm(x, x))
         if ck <= _POLAR_SIGN_NS_CUTOFF:
             x_next = ops.herm(ops.mm(x, ops.lin((-0.5, x2), one=1.5)))
             del x2
-            x = x_next
-            continue
-        z = _ops_cho_solve(ops, ops.lin((ck, x2), one=1.0), x)
-        del x2
-        x_next = ops.herm(ops.lin((bk / ck, x), (ak - bk / ck, z)))
-        del z
-        if ck <= 3.05 and ops.norm_bound is not None:
+        else:
+            z = _ops_cho_solve(ops, ops.lin((ck, x2), one=1.0), x)
+            del x2
+            x_next = ops.herm(ops.lin((bk / ck, x), (ak - bk / ck, z)))
+            del z
+        if idx + 1 < n_steps and ck <= 3.05 and ops.norm_bound is not None:
             # Schedule has already lifted every mode down to l0 into [0.996, 1.0]; safe early exit.
             diff = ops.lin((1.0, x_next), (-1.0, x))
             done = bool(np.all(np.asarray(ops.norm_bound(diff)) <= 1.0e-10))
@@ -505,13 +514,13 @@ def cap_psd(ops: DenseOps, bound, target):
     ``0 <= out <= bound`` even when ``bound`` and ``target`` do not commute.
     """
     alpha = _ops_norm_bound(ops, bound)
-    t_scale = _ops_norm_bound(ops, target)
     # Keep pre-whitening bypass tolerance strictly below common_pole_samples's lift
-    # (1e-11 * ||I - C||_inf) and 1e-12 passivity margin even at large N.
+    # (1e-11 * ||I - C||_F) and 1e-12 passivity margin even at large N.
     eps = jnp.maximum(1.0e-14 * jnp.minimum(alpha, 1.0), 1.0e-30)
     eager = not (isinstance(bound, jax.core.Tracer) or isinstance(target, jax.core.Tracer))
 
     def _fallback():
+        t_scale = _ops_norm_bound(ops, target)
         mask, h, w_t = _whiten_cap(ops, bound, target, alpha, t_scale)
         if ops.eigh is not None:
             w_clip = _eigh_spectral_map(ops, w_t, lambda w: jnp.clip(w, 0.0, 1.0))
@@ -560,14 +569,23 @@ def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, n
     ug1 = ops.tri_solve(l22, g1, trans="N")
     r = ops.mm(u12, ug1, ta="C", c=ops.lin((1.0, g0)), alpha=-1.0)
     schur = ops.mm(u12, u12, ta="C", c=ops.lin((1.0, k11)), alpha=-1.0)
+    if not need_value:
+        if not need_vectors:
+            return None, None
+        t0 = _ops_cho_solve(ops, ops.lift(ops.herm(schur), FLOOR), r)
+        del schur, r
+        rhs_t1 = ops.mm(u12, t0, c=ug1, alpha=-1.0)
+        del u12
+        t1 = ops.tri_solve(l22, rhs_t1, trans="C")
+        del l22, rhs_t1
+        return None, (t0, t1)
+
     ls = ops.cho_factor(ops.lift(ops.herm(schur), FLOOR))
     del schur
     vr = ops.tri_solve(ls, r, trans="N")
     del r
 
-    val = None
-    if need_value:
-        val = ops.herm(ops.mm(vr, vr, ta="C", c=ops.mm(ug1, ug1, ta="C")))
+    val = ops.herm(ops.mm(vr, vr, ta="C", c=ops.mm(ug1, ug1, ta="C")))
     if not need_vectors:
         return val, None
 

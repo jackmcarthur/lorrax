@@ -52,7 +52,7 @@ _SWEEP_EXTENT = 384
 #: Maximum bytes per rank for one live Cholesky/TRSM panel (two live panels <= 128 MiB).
 _CHOL_PANEL_BYTES = 64 << 20
 #: Maximum macro-block diagonal extent ``p * w`` factored locally per Cholesky round.
-_CHOL_MAX_BLOCK = 1024
+_CHOL_MAX_BLOCK = 2048
 #: Maximum shrinking stages in blocked 2D Cholesky/TRSM (bounds HLO size for arbitrary N).
 _CHOL_MAX_STAGES = 6
 #: Quantized SUMMA panel budget bounds, bytes per rank.
@@ -94,14 +94,20 @@ def _stage_bounds(n_blocks: int, max_stages: int = _CHOL_MAX_STAGES) -> tuple[tu
 
 
 def _chol_panel_width(m: int, p: int, itemsize: int) -> int:
-    """Balanced local panel width ``w`` keeping ``p * w <= min(1024, _GATHER_EXTENT // 2)``
+    """Balanced local panel width ``w`` keeping ``p * w <= min(_CHOL_MAX_BLOCK, _GATHER_EXTENT)``
     and one panel ``m * (p * w) * itemsize <= _CHOL_PANEL_BYTES``."""
-    b_cap = min(_CHOL_MAX_BLOCK, max(p, _GATHER_EXTENT // 2))
+    b_cap = min(_CHOL_MAX_BLOCK, max(p, _GATHER_EXTENT))
     w_from_block = max(1, b_cap // p)
     w_from_mem = max(1, _CHOL_PANEL_BYTES // max(1, m * p * itemsize))
     w_max = max(1, min(w_from_block, w_from_mem, m))
     n_blk = max(1, -(-m // w_max))
-    return max(1, -(-m // n_blk))
+    w = max(1, -(-m // n_blk))
+    if w >= 16:
+        w_al = -(-w // 8) * 8
+        if (w_al <= w_max and -(-m // w_al) == n_blk
+                and (n_blk * w_al) * (p * w_al) * itemsize <= _CHOL_PANEL_BYTES):
+            w = w_al
+    return w
 
 
 def block_inverse_local(a, *, hermitian: bool = True):
@@ -315,6 +321,66 @@ def _pad_square_face(a, m: int, m_pad: int):
     return out.at[:, idx, idx].set(val)
 
 
+def _factor_diag_local(d_full, nan):
+    """Factor gathered diagonal macro-block locally without per-panel collectives."""
+    l_dd = jnp.linalg.cholesky(0.5 * (d_full + _dagger(d_full)))
+    step_ok = jnp.all(jnp.isfinite(l_dd), axis=(-2, -1))
+    return jnp.where(step_ok[:, None, None], l_dd, nan), step_ok
+
+
+def _gather_x_pair(d_strip, b_strip, b_blk: int):
+    """Coalesce ``'x'`` AllGathers of diagonal block ``d_strip`` and RHS strip ``b_strip``."""
+    db_full = _gather_x_rows(jnp.concatenate([d_strip, b_strip], axis=2))
+    return db_full[:, :, :b_blk], db_full[:, :, b_blk:]
+
+
+def _panel_bwd_solve(l_pad, x_out, stages, n_blk: int, w: int, b_blk: int, rx, zero):
+    """In-place blocked 2D cyclic backward TRSM ``L^H X = Y`` over ``reversed(stages)``."""
+    for j0, j1 in reversed(stages):
+        rem0 = (n_blk - j0) * w
+        n_st = j1 - j0
+        l_stage = l_pad[:, j0 * w:, j0 * w:j1 * w]
+        b_stage = x_out[:, j0 * w:j1 * w, :]
+        if n_st == 1:
+            l_panel = _gather_y_cols(l_stage)
+            l_dd, b_j = _gather_x_pair(l_panel[:, :w, :], b_stage, b_blk)
+            if j1 < n_blk:
+                contrib = jnp.matmul(_dagger(l_panel[:, w:, :]), x_out[:, j1 * w:, :])
+                b_j = b_j - ordered_psum(contrib, "x")
+            x_j = tri_solve_local(l_dd, b_j, transpose=True, conjugate=True)
+            x_own = lax.dynamic_slice_in_dim(x_j, rx * w, w, axis=1)
+            x_out = lax.dynamic_update_slice_in_dim(
+                x_out, x_own, jnp.int32(j0 * w), axis=1)
+        else:
+            rows_iota = jnp.arange(rem0, dtype=jnp.int32)
+            x_sub = x_out[:, j0 * w:, :]
+
+            def bwd_step(carry, k_rev):
+                x_cur = carry
+                k = (n_st - 1) - k_rev
+                off = k * w
+                l_col = lax.dynamic_slice_in_dim(l_stage, off, w, axis=2)
+                l_col = jnp.where(rows_iota[None, :, None] >= off, l_col, zero)
+                l_panel = _gather_y_cols(l_col)
+                d_strip = lax.dynamic_slice_in_dim(l_panel, off, w, axis=1)
+                b_strip = lax.dynamic_slice_in_dim(b_stage, off, w, axis=1)
+                l_dd, b_j = _gather_x_pair(d_strip, b_strip, b_blk)
+                l_21 = jnp.where(rows_iota[None, :, None] >= off + w, l_panel, zero)
+                contrib = jnp.matmul(_dagger(l_21), x_cur)
+                upd = ordered_psum(contrib, "x")
+                x_j = tri_solve_local(
+                    l_dd, b_j - upd, transpose=True, conjugate=True)
+                x_own = lax.dynamic_slice_in_dim(x_j, rx * w, w, axis=1)
+                x_next = lax.dynamic_update_slice_in_dim(x_cur, x_own, off, axis=1)
+                return x_next, None
+
+            x_sub, _ = lax.scan(
+                bwd_step, x_sub, jnp.arange(n_st, dtype=jnp.int32), unroll=1)
+            x_out = lax.dynamic_update_slice_in_dim(
+                x_out, x_sub[:, :n_st * w, :], jnp.int32(j0 * w), axis=1)
+    return x_out
+
+
 @lru_cache(maxsize=32)
 def _panel_cholesky_core(mesh, w: int, panel_cap: int, *, check_only: bool):
     """Right-looking block-cyclic 2D Cholesky returning ``L`` or ``(b,)`` HPD bool on ``P()``."""
@@ -329,14 +395,6 @@ def _panel_cholesky_core(mesh, w: int, panel_cap: int, *, check_only: bool):
         panel_bytes_1 = max(1, m_pad * b_blk * int(a.dtype.itemsize))
         b_chunk = max(1, min(nb, int(panel_cap) // panel_bytes_1))
 
-        def factor_diag(d_full, nan):
-            l_dd = jnp.linalg.cholesky(0.5 * (d_full + _dagger(d_full)))
-            step_ok = jnp.all(jnp.isfinite(l_dd), axis=(-2, -1))
-            if check_only:
-                return l_dd, step_ok
-            bad = lax.pmax((~step_ok).astype(jnp.int32), ("x", "y")) != 0
-            return jnp.where(bad[:, None, None], nan, l_dd), ~bad
-
         def run_chunk(a_sub):
             bc = int(a_sub.shape[0])
             rx, ry = lax.axis_index("x"), lax.axis_index("y")
@@ -344,7 +402,7 @@ def _panel_cholesky_core(mesh, w: int, panel_cap: int, *, check_only: bool):
             a_sym = 0.5 * (a_sub + _dagger(to_transpose_partner(a_sub, p)))
             a_rem = _pad_square_face(a_sym, m, m_pad)
             l_out = None if check_only else jnp.zeros_like(a_rem)
-            ok = jnp.ones((bc,), dtype=jnp.bool_) if check_only else None
+            ok = jnp.ones((bc,), dtype=jnp.bool_)
             zero = jnp.zeros((), a_sub.dtype)
             nan = jnp.asarray(jnp.nan, a_sub.dtype)
 
@@ -354,16 +412,13 @@ def _panel_cholesky_core(mesh, w: int, panel_cap: int, *, check_only: bool):
                 if n_st == 1:
                     panel_y = _gather_y_cols(a_rem[:, :, :w])
                     d_full = _gather_x_rows(panel_y[:, :w, :])
-                    l_dd, step_ok = factor_diag(d_full, nan)
-                    if check_only:
-                        ok = ok & step_ok
-                    else:
+                    l_dd, step_ok = _factor_diag_local(d_full, nan)
+                    ok = ok & step_ok
+                    if not check_only:
                         d_tile = lax.dynamic_slice(l_dd, (z0, rx * w, ry * w), (bc, w, w))
                         l_out = lax.dynamic_update_slice(
                             l_out, d_tile, (z0, jnp.int32(j0 * w), jnp.int32(j0 * w)))
                     if j1 < n_blk:
-                        if check_only:
-                            l_dd = jnp.where(step_ok[:, None, None], l_dd, nan)
                         l_21 = _dagger(tri_solve_local(l_dd, _dagger(panel_y[:, w:, :])))
                         if not check_only:
                             l_21_own = lax.dynamic_slice_in_dim(l_21, ry * w, w, axis=2)
@@ -375,49 +430,46 @@ def _panel_cholesky_core(mesh, w: int, panel_cap: int, *, check_only: bool):
                     rows_iota = jnp.arange(rem0, dtype=jnp.int32)
 
                     def step(carry, k):
-                        a_cur, ok_cur = carry if check_only else (carry, None)
+                        a_cur, ok_cur = carry
                         off = k * w
                         col_tile = lax.dynamic_slice_in_dim(a_cur, off, w, axis=2)
                         col_tile = jnp.where(rows_iota[None, :, None] >= off, col_tile, zero)
                         panel_y = _gather_y_cols(col_tile)
                         d_strip = lax.dynamic_slice_in_dim(panel_y, off, w, axis=1)
                         d_full = _gather_x_rows(d_strip)
-                        l_dd, step_ok = factor_diag(d_full, nan)
-                        if check_only:
-                            l_dd = jnp.where(step_ok[:, None, None], l_dd, nan)
+                        l_dd, step_ok = _factor_diag_local(d_full, nan)
                         l_panel = _dagger(tri_solve_local(l_dd, _dagger(panel_y)))
                         l_upd = jnp.where(rows_iota[None, :, None] >= off + w, l_panel, zero)
                         l_upd_col = to_transpose_partner(l_upd, p)
                         a_next = a_cur - jnp.matmul(l_upd, _dagger(l_upd_col))
-                        if check_only:
-                            return (a_next, ok_cur & step_ok), None
-                        l_col_own = lax.dynamic_slice_in_dim(l_upd, ry * w, w, axis=2)
-                        d_tile = lax.dynamic_slice(l_dd, (z0, rx * w, ry * w), (bc, w, w))
-                        l_store = lax.dynamic_update_slice_in_dim(l_col_own, d_tile, off, axis=1)
-                        a_next = lax.dynamic_update_slice_in_dim(a_next, l_store, off, axis=2)
-                        return a_next, None
+                        if not check_only:
+                            l_col_own = lax.dynamic_slice_in_dim(l_upd, ry * w, w, axis=2)
+                            d_tile = lax.dynamic_slice(l_dd, (z0, rx * w, ry * w), (bc, w, w))
+                            l_store = lax.dynamic_update_slice_in_dim(l_col_own, d_tile, off, axis=1)
+                            a_next = lax.dynamic_update_slice_in_dim(a_next, l_store, off, axis=2)
+                        return (a_next, ok_cur & step_ok), None
 
-                    init_carry = (a_rem, ok) if check_only else a_rem
-                    carry_out, _ = lax.scan(
-                        step, init_carry, jnp.arange(n_st, dtype=jnp.int32), unroll=1)
-                    if check_only:
-                        a_rem, ok = carry_out
-                    else:
-                        a_rem = carry_out
+                    (a_rem, ok), _ = lax.scan(
+                        step, (a_rem, ok), jnp.arange(n_st, dtype=jnp.int32), unroll=1)
+                    if not check_only:
                         l_strip = a_rem[:, :, :n_st * w]
                         l_out = lax.dynamic_update_slice(
                             l_out, l_strip, (z0, jnp.int32(j0 * w), jnp.int32(j0 * w)))
                     if j1 < n_blk:
                         a_rem = a_rem[:, n_st * w:, n_st * w:]
 
-            return ok if check_only else l_out[:, :m, :m]
+            return ok if check_only else (l_out[:, :m, :m], ok)
 
-        make_init = ((lambda: jnp.zeros((nb,), dtype=jnp.bool_)) if check_only
-                     else (lambda: jnp.zeros_like(a)))
-        out = _run_batched_chunks((a,), b_chunk, run_chunk, make_init)
         if check_only:
-            return lax.pmin(out.astype(jnp.int32), ("x", "y")).astype(jnp.bool_)
-        return out
+            ok = _run_batched_chunks(
+                (a,), b_chunk, run_chunk, lambda: jnp.zeros((nb,), dtype=jnp.bool_))
+            return lax.pmin(ok.astype(jnp.int32), ("x", "y")).astype(jnp.bool_)
+        l_out, ok = _run_batched_chunks(
+            (a,), b_chunk, run_chunk,
+            lambda: (jnp.zeros_like(a), jnp.zeros((nb,), dtype=jnp.bool_)))
+        ok_all = lax.pmin(ok.astype(jnp.int32), ("x", "y")) != 0
+        nan = jnp.asarray(jnp.nan, a.dtype)
+        return jnp.where(ok_all[:, None, None], l_out, nan)
 
     if check_only:
         return jax.jit(
@@ -425,6 +477,130 @@ def _panel_cholesky_core(mesh, w: int, panel_cap: int, *, check_only: bool):
             out_shardings=NamedSharding(mesh, P()),
         )
     return _on_tiles(mesh, body, 1, 1)
+
+
+@lru_cache(maxsize=32)
+def _panel_cho_solve_program(mesh, w: int, panel_cap: int, *, solve_bwd: bool = True):
+    """Fused blocked 2D Cholesky + forward TRSM (and backward TRSM when ``solve_bwd=True``).
+
+    Reuses ``l_dd`` and ``l_21`` from Cholesky directly inside forward TRSM with zero re-gathers
+    of ``L``, coalesces ``(d_strip, b_strip)`` ``'x'`` AllGathers, shortcuts the final diagonal
+    block directly into backward TRSM when ``n_st == 1``, and performs a single cross-rank
+    ``pmin`` HPD check at the end of the call.
+    """
+    p = int(mesh.shape["x"])
+    b_blk = p * w
+
+    def body(a, rhs):
+        nb, m = int(a.shape[0]), int(a.shape[1])
+        nc = int(rhs.shape[2])
+        n_blk = -(-m // w)
+        m_pad = n_blk * w
+        pad = m_pad - m
+        stages = _stage_bounds(n_blk, _CHOL_MAX_STAGES)
+        shortcut_last = solve_bwd and (stages[-1][1] - stages[-1][0] == 1)
+        bwd_stages = stages[:-1] if shortcut_last else stages
+        panel_bytes_1 = max(1, max(m_pad, nc) * b_blk * int(a.dtype.itemsize))
+        b_chunk = max(1, min(nb, int(panel_cap) // panel_bytes_1))
+
+        def run_chunk(a_sub, rhs_sub):
+            bc = int(a_sub.shape[0])
+            rx, ry = lax.axis_index("x"), lax.axis_index("y")
+            z0 = jnp.int32(0)
+            a_sym = 0.5 * (a_sub + _dagger(to_transpose_partner(a_sub, p)))
+            a_rem = _pad_square_face(a_sym, m, m_pad)
+            b_rem = jnp.pad(rhs_sub, ((0, 0), (0, pad), (0, 0))) if pad else rhs_sub
+            l_out = jnp.zeros_like(a_rem)
+            y_out = jnp.zeros_like(b_rem)
+            ok = jnp.ones((bc,), dtype=jnp.bool_)
+            zero = jnp.zeros((), a_sub.dtype)
+            nan = jnp.asarray(jnp.nan, a_sub.dtype)
+
+            for j0, j1 in stages:
+                rem0 = (n_blk - j0) * w
+                n_st = j1 - j0
+                if n_st == 1:
+                    panel_y = _gather_y_cols(a_rem[:, :, :w])
+                    d_full, b_j = _gather_x_pair(panel_y[:, :w, :], b_rem[:, :w, :], b_blk)
+                    l_dd, step_ok = _factor_diag_local(d_full, nan)
+                    ok = ok & step_ok
+                    y_j = tri_solve_local(l_dd, b_j)
+                    if shortcut_last and j1 == n_blk:
+                        x_last = tri_solve_local(l_dd, y_j, transpose=True, conjugate=True)
+                        x_own = lax.dynamic_slice_in_dim(x_last, rx * w, w, axis=1)
+                        y_out = lax.dynamic_update_slice_in_dim(
+                            y_out, x_own, jnp.int32(j0 * w), axis=1)
+                    else:
+                        d_tile = lax.dynamic_slice(l_dd, (z0, rx * w, ry * w), (bc, w, w))
+                        l_out = lax.dynamic_update_slice(
+                            l_out, d_tile, (z0, jnp.int32(j0 * w), jnp.int32(j0 * w)))
+                        y_own = lax.dynamic_slice_in_dim(y_j, rx * w, w, axis=1)
+                        y_out = lax.dynamic_update_slice_in_dim(
+                            y_out, y_own, jnp.int32(j0 * w), axis=1)
+                    if j1 < n_blk:
+                        l_21 = _dagger(tri_solve_local(l_dd, _dagger(panel_y[:, w:, :])))
+                        l_21_own = lax.dynamic_slice_in_dim(l_21, ry * w, w, axis=2)
+                        l_out = lax.dynamic_update_slice(
+                            l_out, l_21_own, (z0, jnp.int32(j1 * w), jnp.int32(j0 * w)))
+                        b_rem = b_rem[:, w:, :] - jnp.matmul(l_21, y_j)
+                        l_21_col = to_transpose_partner(l_21, p)
+                        a_rem = a_rem[:, w:, w:] - jnp.matmul(l_21, _dagger(l_21_col))
+                else:
+                    rows_iota = jnp.arange(rem0, dtype=jnp.int32)
+
+                    def step(carry, k):
+                        a_cur, b_cur, ok_cur = carry
+                        off = k * w
+                        col_tile = lax.dynamic_slice_in_dim(a_cur, off, w, axis=2)
+                        col_tile = jnp.where(rows_iota[None, :, None] >= off, col_tile, zero)
+                        panel_y = _gather_y_cols(col_tile)
+                        d_strip = lax.dynamic_slice_in_dim(panel_y, off, w, axis=1)
+                        b_strip = lax.dynamic_slice_in_dim(b_cur, off, w, axis=1)
+                        d_full, b_j = _gather_x_pair(d_strip, b_strip, b_blk)
+                        l_dd, step_ok = _factor_diag_local(d_full, nan)
+                        y_j = tri_solve_local(l_dd, b_j)
+                        l_panel = _dagger(tri_solve_local(l_dd, _dagger(panel_y)))
+                        l_upd = jnp.where(rows_iota[None, :, None] >= off + w, l_panel, zero)
+                        b_next = b_cur - jnp.matmul(l_upd, y_j)
+                        y_own = lax.dynamic_slice_in_dim(y_j, rx * w, w, axis=1)
+                        b_next = lax.dynamic_update_slice_in_dim(b_next, y_own, off, axis=1)
+                        l_upd_col = to_transpose_partner(l_upd, p)
+                        a_next = a_cur - jnp.matmul(l_upd, _dagger(l_upd_col))
+                        l_col_own = lax.dynamic_slice_in_dim(l_upd, ry * w, w, axis=2)
+                        d_tile = lax.dynamic_slice(l_dd, (z0, rx * w, ry * w), (bc, w, w))
+                        l_store = lax.dynamic_update_slice_in_dim(l_col_own, d_tile, off, axis=1)
+                        a_next = lax.dynamic_update_slice_in_dim(a_next, l_store, off, axis=2)
+                        return (a_next, b_next, ok_cur & step_ok), None
+
+                    (a_rem, b_rem, ok), _ = lax.scan(
+                        step, (a_rem, b_rem, ok), jnp.arange(n_st, dtype=jnp.int32), unroll=1)
+                    l_strip = a_rem[:, :, :n_st * w]
+                    l_out = lax.dynamic_update_slice(
+                        l_out, l_strip, (z0, jnp.int32(j0 * w), jnp.int32(j0 * w)))
+                    y_out = lax.dynamic_update_slice_in_dim(
+                        y_out, b_rem[:, :n_st * w, :], jnp.int32(j0 * w), axis=1)
+                    if j1 < n_blk:
+                        a_rem = a_rem[:, n_st * w:, n_st * w:]
+                        b_rem = b_rem[:, n_st * w:, :]
+
+            if not solve_bwd:
+                return (l_out[:, :m, :m], y_out[:, :m, :]), ok
+            x_out = _panel_bwd_solve(l_out, y_out, bwd_stages, n_blk, w, b_blk, rx, zero)
+            return x_out[:, :m, :], ok
+
+        if solve_bwd:
+            make_init = lambda: (jnp.zeros_like(rhs), jnp.zeros((nb,), dtype=jnp.bool_))
+        else:
+            make_init = lambda: (
+                (jnp.zeros_like(a), jnp.zeros_like(rhs)),
+                jnp.zeros((nb,), dtype=jnp.bool_),
+            )
+        out, ok = _run_batched_chunks((a, rhs), b_chunk, run_chunk, make_init)
+        ok_all = lax.pmin(ok.astype(jnp.int32), ("x", "y")) != 0
+        nan = jnp.asarray(jnp.nan, a.dtype)
+        return jax.tree.map(lambda x: jnp.where(ok_all[:, None, None], x, nan), out)
+
+    return _on_tiles(mesh, body, 2, 1 if solve_bwd else 2)
 
 
 @lru_cache(maxsize=16)
@@ -448,10 +624,10 @@ def _panel_tri_solve_program(mesh, w: int, panel_cap: int, trans: str):
             rx = lax.axis_index("x")
             l_pad = _pad_square_face(l_sub_in, m, m_pad)
             b_pad = jnp.pad(rhs_sub, ((0, 0), (0, pad), (0, 0))) if pad else rhs_sub
-            x_out = jnp.zeros_like(b_pad)
             zero = jnp.zeros((), rhs_sub.dtype)
 
             if not is_c:
+                x_out = jnp.zeros_like(b_pad)
                 b_rem = b_pad
                 for j0, j1 in stages:
                     rem0 = (n_blk - j0) * w
@@ -459,8 +635,7 @@ def _panel_tri_solve_program(mesh, w: int, panel_cap: int, trans: str):
                     l_stage = l_pad[:, j0 * w:, j0 * w:j1 * w]
                     if n_st == 1:
                         l_panel = _gather_y_cols(l_stage)
-                        l_dd = _gather_x_rows(l_panel[:, :w, :])
-                        b_j = _gather_x_rows(b_rem[:, :w, :])
+                        l_dd, b_j = _gather_x_pair(l_panel[:, :w, :], b_rem[:, :w, :], b_blk)
                         x_j = tri_solve_local(l_dd, b_j)
                         x_own = lax.dynamic_slice_in_dim(x_j, rx * w, w, axis=1)
                         x_out = lax.dynamic_update_slice_in_dim(
@@ -477,9 +652,8 @@ def _panel_tri_solve_program(mesh, w: int, panel_cap: int, trans: str):
                             l_col = jnp.where(rows_iota[None, :, None] >= off, l_col, zero)
                             l_panel = _gather_y_cols(l_col)
                             d_strip = lax.dynamic_slice_in_dim(l_panel, off, w, axis=1)
-                            l_dd = _gather_x_rows(d_strip)
                             b_strip = lax.dynamic_slice_in_dim(b_cur, off, w, axis=1)
-                            b_j = _gather_x_rows(b_strip)
+                            l_dd, b_j = _gather_x_pair(d_strip, b_strip, b_blk)
                             x_j = tri_solve_local(l_dd, b_j)
                             l_21 = jnp.where(rows_iota[None, :, None] >= off + w, l_panel, zero)
                             b_next = b_cur - jnp.matmul(l_21, x_j)
@@ -493,52 +667,9 @@ def _panel_tri_solve_program(mesh, w: int, panel_cap: int, trans: str):
                             x_out, b_rem[:, :n_st * w, :], jnp.int32(j0 * w), axis=1)
                         if j1 < n_blk:
                             b_rem = b_rem[:, n_st * w:, :]
-            else:
-                for j0, j1 in reversed(stages):
-                    rem0 = (n_blk - j0) * w
-                    n_st = j1 - j0
-                    l_stage = l_pad[:, j0 * w:, j0 * w:j1 * w]
-                    b_stage = b_pad[:, j0 * w:j1 * w, :]
-                    if n_st == 1:
-                        l_panel = _gather_y_cols(l_stage)
-                        l_dd = _gather_x_rows(l_panel[:, :w, :])
-                        b_j = _gather_x_rows(b_stage)
-                        if j1 < n_blk:
-                            contrib = jnp.matmul(_dagger(l_panel[:, w:, :]), x_out[:, j1 * w:, :])
-                            b_j = b_j - ordered_psum(contrib, "x")
-                        x_j = tri_solve_local(l_dd, b_j, transpose=True, conjugate=True)
-                        x_own = lax.dynamic_slice_in_dim(x_j, rx * w, w, axis=1)
-                        x_out = lax.dynamic_update_slice_in_dim(
-                            x_out, x_own, jnp.int32(j0 * w), axis=1)
-                    else:
-                        rows_iota = jnp.arange(rem0, dtype=jnp.int32)
-                        x_sub = x_out[:, j0 * w:, :]
+                return x_out[:, :m, :]
 
-                        def bwd_step(carry, k_rev):
-                            x_cur = carry
-                            k = (n_st - 1) - k_rev
-                            off = k * w
-                            l_col = lax.dynamic_slice_in_dim(l_stage, off, w, axis=2)
-                            l_col = jnp.where(rows_iota[None, :, None] >= off, l_col, zero)
-                            l_panel = _gather_y_cols(l_col)
-                            d_strip = lax.dynamic_slice_in_dim(l_panel, off, w, axis=1)
-                            l_dd = _gather_x_rows(d_strip)
-                            l_21 = jnp.where(rows_iota[None, :, None] >= off + w, l_panel, zero)
-                            contrib = jnp.matmul(_dagger(l_21), x_cur)
-                            upd = ordered_psum(contrib, "x")
-                            b_strip = lax.dynamic_slice_in_dim(b_stage, off, w, axis=1)
-                            b_j = _gather_x_rows(b_strip)
-                            x_j = tri_solve_local(
-                                l_dd, b_j - upd, transpose=True, conjugate=True)
-                            x_own = lax.dynamic_slice_in_dim(x_j, rx * w, w, axis=1)
-                            x_next = lax.dynamic_update_slice_in_dim(x_cur, x_own, off, axis=1)
-                            return x_next, None
-
-                        x_sub, _ = lax.scan(
-                            bwd_step, x_sub, jnp.arange(n_st, dtype=jnp.int32), unroll=1)
-                        x_out = lax.dynamic_update_slice_in_dim(
-                            x_out, x_sub[:, :n_st * w, :], jnp.int32(j0 * w), axis=1)
-
+            x_out = _panel_bwd_solve(l_pad, b_pad, stages, n_blk, w, b_blk, rx, zero)
             return x_out[:, :m, :]
 
         return _run_batched_chunks((l_in, rhs), b_chunk, run_chunk, lambda: jnp.zeros_like(rhs))
@@ -631,9 +762,7 @@ def block_cho_solve(a, b, *, mesh):
         return _gathered_op_program(mesh, "cho_solve", _GATHER_CHUNK_BYTES)(a, b)
     m = int(a.shape[-1]) // p
     w = _chol_panel_width(m, p, int(a.dtype.itemsize))
-    low = _panel_cholesky_core(mesh, w, _CHOL_PANEL_BYTES, check_only=False)(a)
-    y = _panel_tri_solve_program(mesh, w, _CHOL_PANEL_BYTES, "N")(low, b)
-    return _panel_tri_solve_program(mesh, w, _CHOL_PANEL_BYTES, "C")(low, y)
+    return _panel_cho_solve_program(mesh, w, _CHOL_PANEL_BYTES, solve_bwd=True)(a, b)
 
 
 def block_hpd_check(a, *, mesh):
@@ -674,10 +803,8 @@ def block_cholesky(a, *, mesh) -> tuple:
         return _gathered_op_program(mesh, "chol", _GATHER_CHUNK_BYTES)(a)
     m = int(a.shape[-1]) // p
     w = _chol_panel_width(m, p, int(a.dtype.itemsize))
-    low = _panel_cholesky_core(mesh, w, _CHOL_PANEL_BYTES, check_only=False)(a)
-    eye = _eye_like_program(mesh)(low)
-    low_inv = _panel_tri_solve_program(mesh, w, _CHOL_PANEL_BYTES, "N")(low, eye)
-    return low, low_inv
+    eye = _eye_like_program(mesh)(a)
+    return _panel_cho_solve_program(mesh, w, _CHOL_PANEL_BYTES, solve_bwd=False)(a, eye)
 
 
 def _block_inverse_rec(a, mesh, p: int, panel_bytes: int):
@@ -725,11 +852,8 @@ def block_inverse(a, *, mesh, hermitian: bool = True):
     if hermitian:
         m = int(a.shape[-1]) // p
         w = _chol_panel_width(m, p, int(a.dtype.itemsize))
-        low = _panel_cholesky_core(mesh, w, _CHOL_PANEL_BYTES, check_only=False)(a)
-        eye = _eye_like_program(mesh)(low)
-        inv_l = _panel_tri_solve_program(mesh, w, _CHOL_PANEL_BYTES, "N")(low, eye)
+        eye = _eye_like_program(mesh)(a)
+        inv_a = _panel_cho_solve_program(mesh, w, _CHOL_PANEL_BYTES, solve_bwd=True)(a, eye)
         del eye
-        inv_a = _panel_tri_solve_program(mesh, w, _CHOL_PANEL_BYTES, "C")(low, inv_l)
-        del low, inv_l
         return hermitian_part(inv_a, mesh=mesh)
     return _block_inverse_rec(a, mesh, p, _panel_budget(a, mesh))

@@ -29,7 +29,7 @@ from solvers.moment_tail import (
 _FACE = P(None, "x", "y")
 #: What :func:`omitted_moments` tries in turn, for each q the first that works: ``(share of
 #: the remainder kept, regular part in the weight that was subtracted, isotropic regular part in
-#: the largest diagonal element of that weight)``.  Fields in a vacuum hardly couple to the
+#: the Rayleigh spectral scale of that weight)``.  Fields in a vacuum hardly couple to the
 #: electrons at all, and the error of the subtraction, 1e-5 to 1e-4 of the largest weight, may
 #: exceed what is left.  Above nearly complete stored bands the remainder is all error; the
 #: last entry leaves it out, a tail of zero.
@@ -47,7 +47,7 @@ _REG_S1 = sum(c * x for x, c in _REGULAR)
 #: Quantized SUMMA panel budget bounds for ``face_ops.mm`` (bytes per rank).
 _FACE_PANEL_FLOOR = 64 << 20
 _FACE_PANEL_CEIL = 512 << 20
-#: Eigenvalues of V below this fraction of its largest diagonal element are no potentials.
+#: Eigenvalues of V below this fraction of its Rayleigh spectral scale are no potentials.
 _COULOMB_FLOOR = 2.0e-9
 #: Matrices one q occupies at most in a stage: compiled as one program per device, which sets
 #: the width of a group, and on faces.
@@ -61,11 +61,16 @@ FACES_PER_Q = 30
 
 @lru_cache(maxsize=16)
 def _lin_program(mesh, count: int, with_one: bool):
-    def local(weights, *rest):
-        one, tiles = (rest[0], rest[1:]) if with_one else (None, rest)
-        out = sum(weights[i, :, None, None] * t for i, t in enumerate(tiles))
+    def local(*args):
+        weights = args[:count]
+        if with_one:
+            one, tiles = args[count], args[count + 1:]
+        else:
+            one, tiles = None, args[count:]
+        out = sum(w[:, None, None] * t for w, t in zip(weights, tiles))
         return out + one[:, None, None] * _on_diagonal(out) if with_one else out
-    in_specs = (P(), P(), *([_FACE] * count)) if with_one else (P(), *([_FACE] * count))
+    n_rep = count + (1 if with_one else 0)
+    in_specs = (*([P()] * n_rep), *([_FACE] * count))
     return jax.jit(shard_map(local, mesh=mesh, in_specs=in_specs,
                              out_specs=_FACE, check_vma=False),
                    out_shardings=NamedSharding(mesh, _FACE))
@@ -78,9 +83,17 @@ def _on_diagonal(tile):
 
 
 def _top(tile):
-    """Largest diagonal element of each matrix."""
-    return lax.pmax(jnp.max(jnp.where(_on_diagonal(tile), tile.real, -jnp.inf), axis=(1, 2)),
-                    ("x", "y"))
+    """Unitarily- and pad-invariant Rayleigh spectral scale ``Tr(A^2)/Tr(A)`` (capped at ``||A||_F``)."""
+    from lxkit import ordered_psum
+    if int(tile.shape[1]) == 0 or int(tile.shape[2]) == 0:
+        return jnp.zeros(tile.shape[0], dtype=jnp.float64)
+    tr_loc = jnp.sum(jnp.where(_on_diagonal(tile), tile.real, 0.0), axis=(1, 2))
+    tr2_loc = jnp.sum(jnp.real(tile * jnp.conj(tile)), axis=(1, 2))
+    sums = ordered_psum(jnp.stack([tr_loc, tr2_loc], axis=0), ("x", "y"))
+    tr, tr2 = sums[0], sums[1]
+    frob = jnp.sqrt(jnp.maximum(tr2, 0.0))
+    use_rayleigh = tr > frob
+    return jnp.where(use_rayleigh, tr2 / jnp.where(use_rayleigh, tr, 1.0), frob)
 
 
 @lru_cache(maxsize=4)
@@ -96,8 +109,8 @@ def _norm_bound_program(mesh):
     def local(a):
         if int(a.shape[1]) == 0 or int(a.shape[2]) == 0:
             return jnp.zeros(a.shape[0], dtype=jnp.float64)
-        row_sum = ordered_psum(jnp.sum(jnp.abs(a), axis=2), "y")
-        return lax.pmax(jnp.max(row_sum, axis=1), "x")
+        sq = ordered_psum(jnp.sum(jnp.real(a * jnp.conj(a)), axis=(1, 2)), ("x", "y"))
+        return jnp.sqrt(jnp.maximum(sq, 0.0))
     return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=P(), check_vma=False),
                    out_shardings=NamedSharding(mesh, P()))
 
@@ -198,21 +211,15 @@ def face_ops(mesh) -> DenseOps:
                 return arr if arr.shape == (nb,) else jnp.broadcast_to(arr, (nb,))
             return device_put_process_local_cached(_host_vec(v), rep)
 
-        if any(isinstance(x, jax.Array) for x, _ in terms):
-            w_vecs = [_dev_vec(x) for x, _ in terms]
-            w_packed = w_vecs[0][None, :] if len(w_vecs) == 1 else jnp.stack(w_vecs, axis=0)
-        else:
-            w_packed = device_put_process_local_cached(
-                np.ascontiguousarray(np.stack([_host_vec(x) for x, _ in terms], axis=0)), rep,
-            )
+        w_vecs = tuple(_dev_vec(x) for x, _ in terms)
         tiles = tuple(a for _, a in terms)
         if isinstance(one, jax.Array):
-            return _lin_program(mesh, len(terms), True)(w_packed, _dev_vec(one), *tiles)
+            return _lin_program(mesh, len(terms), True)(*w_vecs, _dev_vec(one), *tiles)
         o_host = _host_vec(one)
         if bool(np.any(o_host != 0.0)):
             return _lin_program(mesh, len(terms), True)(
-                w_packed, device_put_process_local_cached(o_host, rep), *tiles)
-        return _lin_program(mesh, len(terms), False)(w_packed, *tiles)
+                *w_vecs, device_put_process_local_cached(o_host, rep), *tiles)
+        return _lin_program(mesh, len(terms), False)(*w_vecs, *tiles)
 
     def lift(a, x):
         return _lift_program(mesh)(a, device_put_process_local_cached(np.float64(x), rep))
@@ -443,6 +450,12 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int, g_s: float, edge: floa
 # After the W model
 # ---------------------------------------------------------------------------
 
+def _local_frob_norm(a):
+    if int(a.shape[-1]) == 0 or int(a.shape[-2]) == 0:
+        return jnp.zeros(a.shape[0], dtype=jnp.float64)
+    return jnp.sqrt(jnp.maximum(jnp.sum(jnp.real(a * jnp.conj(a)), axis=(-2, -1)), 0.0))
+
+
 def common_pole_samples(ops: DenseOps, weak, kernel_change, stored) -> list:
     """``T(i nu_s) = (V - V~) - (W - W_A)(i nu_s)`` at the common sample points, in the frame.
 
@@ -457,8 +470,7 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored) -> list:
     cancellation as ``dK -> 0``.
     """
     samples = [ops.lin((-1.0, weak), one=1.0)]
-    norm_fn = (ops.norm_bound if ops.norm_bound is not None
-               else (lambda a: jnp.max(jnp.sum(jnp.abs(a), axis=-1), axis=-1)))
+    norm_fn = ops.norm_bound if ops.norm_bound is not None else _local_frob_norm
     parent_scale = norm_fn(samples[0])
     for change, s_a in zip(kernel_change, stored):
         w_a = ops.herm(ops.lin((1.0, weak), (-1.0, s_a)))
@@ -511,7 +523,8 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float) -> dict:
     parts = common_pole_residues(ops, common_pole_samples(ops, weak, change, stored))
 
     def between_centroids(d, scale):
-        return ops.lin((scale, ops.herm(ops.mm(ops.mm(h, d), h, tb="C"))))
+        res = ops.herm(ops.mm(ops.mm(h, d), h, tb="C"))
+        return res if isinstance(scale, float) and scale == 1.0 else ops.lin((scale, res))
     out = dict(residues=[between_centroids(d, 0.5 * g * edge) for d, g in zip(parts, COMMON_POLES)],
                pull=[], low=[])
     if trials:
@@ -521,7 +534,8 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float) -> dict:
             ops, pairs, trial_nodes, vectors=ops.lin((1.0 / edge, v)),
             energies=jnp.sqrt(jnp.maximum(poles2, 0.0)) / edge,
             residues=parts, residue_nodes=COMMON_POLES)
-        out["pull"] = [ops.lin((edge**-power, x)) for power, x in enumerate(s)]
+        out["pull"] = [x if power == 0 else ops.lin((edge**-power, x))
+                       for power, x in enumerate(s)]
         out["low"] = [between_centroids(x, 1.0) for x in out["pull"]]
     return out
 

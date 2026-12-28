@@ -308,3 +308,178 @@ def test_consolidation_lxkit_blocks_lin_and_all_finite(cpu_mesh_2x2, cpu_mesh_1x
     # 5. lxkit.to_transpose_partner rejects p <= 0.
     with pytest.raises(ValueError, match="p must be >= 1"):
         lxkit.to_transpose_partner(xd, 0)
+
+
+@pytest.mark.parametrize("real", [False, True])
+def test_end_to_end_unitary_frame_gauge_and_pad_invariance(
+        cpu_mesh_2x2, cpu_mesh_1x1, monkeypatch, real):
+    """End-to-end ``frame_stage -> static_stage -> pole_stage`` invariance (< 1e-9) across:
+    (a) standard Cholesky (``local_ops``),
+    (b) blocked 2D cyclic-panel Cholesky (``face_ops`` P=4), and
+    (c) permuted + zero-padded ``V_q`` (``Pi V_q Pi^T (+) 0_k``) on both ``local_ops`` and ``face_ops``.
+    Also verifies ``face_ops.top``/``norm_bound`` parity and ``band_tail._weakest_scale_program``
+    unitary/pad/P invariance."""
+    import distrib_la  # noqa: F401
+    from gw import band_tail as bt
+
+    _ = distrib_la.block_inverse
+    bi_mod = sys.modules["distrib_la.block_inverse"]
+    monkeypatch.setattr(bi_mod, "_GATHER_EXTENT", 8)
+
+    rng = np.random.default_rng(137 + int(real))
+    n, pad_k, m, rank = 28, 4, 16, 22
+    n_pad = n + pad_k
+    face2 = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+    face1 = NamedSharding(cpu_mesh_1x1, P(None, "x", "y"))
+    rep2 = NamedSharding(cpu_mesh_2x2, P())
+    lops = local_ops()
+    fops = algebra.face_ops(cpu_mesh_2x2)
+
+    def draw(*shape):
+        x = rng.standard_normal(shape)
+        return x if real else x + 1j * rng.standard_normal(shape)
+
+    dag = lambda a: np.conj(np.swapaxes(a, 1, 2))
+    # 1. face_ops.top and face_ops.norm_bound match local_ops on normal, zero, empty, and NaN arrays.
+    probe = draw(2, n, n)
+    probe = 0.5 * (probe + dag(probe))
+    probe_f = jax.device_put(jnp.asarray(probe), face2)
+    np.testing.assert_allclose(np.asarray(fops.top(probe_f)), np.asarray(lops.top(jnp.asarray(probe))),
+                               rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(fops.norm_bound(probe_f)),
+                               np.asarray(lops.norm_bound(jnp.asarray(probe))),
+                               rtol=1e-14, atol=1e-14)
+    z_f = jax.device_put(jnp.zeros((2, n, n), dtype=probe.dtype), face2)
+    np.testing.assert_array_equal(np.asarray(fops.top(z_f)), np.zeros(2))
+    np.testing.assert_array_equal(np.asarray(fops.norm_bound(z_f)), np.zeros(2))
+    e_f = jax.device_put(jnp.zeros((2, 0, 0), dtype=probe.dtype), face2)
+    np.testing.assert_array_equal(np.asarray(fops.top(e_f)), np.zeros(2))
+    np.testing.assert_array_equal(np.asarray(fops.norm_bound(e_f)), np.zeros(2))
+    nan_arr = probe.copy()
+    nan_arr[1, 3, 5] = np.nan
+    nan_f = jax.device_put(jnp.asarray(nan_arr), face2)
+    assert np.isnan(np.asarray(fops.top(nan_f))[1]) and np.isfinite(np.asarray(fops.top(nan_f))[0])
+    assert np.isnan(np.asarray(fops.norm_bound(nan_f))[1]) and np.isfinite(np.asarray(fops.norm_bound(nan_f))[0])
+
+    # 2. Build a physical rank-deficient Coulomb matrix V = sqrt_vz @ sqrt_vz^H and O(1) moments.
+    zeta = draw(1, n, rank) / np.sqrt(n)
+    v_eigs = np.geomspace(2.0, 1.0e-3, rank)
+    sqrt_vz = zeta * np.sqrt(v_eigs)
+    v_full = sqrt_vz @ dag(sqrt_vz)
+    tail_sets, stored_sets = [], []
+    for _ in range(2):
+        x_t = 1.0 + rng.gamma(2.0, 0.5, 200)
+        f_t = draw(1, rank, 200) * np.exp(-0.3 * x_t) / 14.0
+        f_t[:, 0, :] *= 3.5
+        low_c = draw(1, n, 24) / 10.0
+        t_moms = [((f_t * (EDGE * x_t) ** k) @ dag(f_t)) for k in range(4)]
+        s_moms = [(low_c @ dag(low_c)) * (0.02 * EDGE) ** k for k in range(4)]
+        tail_sets.append(t_moms)
+        stored_sets.append(s_moms)
+    vec_b = sqrt_vz @ draw(1, rank, m) * 0.25
+    poles2 = rng.uniform(0.5, 6.0, (1, m)) ** 2
+
+    def _run(use_ops, v_in, svz_in, sto_in, b_in, *, sharded: bool):
+        put = (lambda a: jax.device_put(jnp.asarray(a), face2)) if sharded else (lambda a: jnp.asarray(a))
+        put_r = (lambda a: jax.device_put(jnp.asarray(a), rep2)) if sharded else (lambda a: jnp.asarray(a))
+        fr = algebra.frame_stage(use_ops, [put(v_in)])
+        h_inv = np.asarray(fr["h_inv"])
+        h_sub = np.asarray(fr["h_sub"])
+        fld = h_inv @ svz_in
+        closure_ops, stored_ops = [], []
+        for s_idx in range(2):
+            for k in range(4):
+                closure_ops.append(
+                    fld @ tail_sets[s_idx][k] @ dag(fld) + dag(h_sub) @ sto_in[s_idx][k] @ h_sub
+                )
+                stored_ops.append(sto_in[s_idx][k])
+        st = algebra.static_stage(
+            use_ops, [put(a) for a in (*closure_ops, *stored_ops, h_sub, v_in)],
+            n_sets=2, g_s=G_S, edge=EDGE, first=0.8,
+        )
+        trials = [t for pair in st["trials"] for t in pair]
+        po = algebra.pole_stage(
+            use_ops, [put(h_sub), put(h_inv), st["weak"], *st["change"], put(b_in), *trials],
+            put_r(poles2), edge=EDGE,
+        )
+        return fr, st, po
+
+    fr_l, st_l, po_l = _run(lops, v_full, sqrt_vz, stored_sets, vec_b, sharded=False)
+    fr_f, st_f, po_f = _run(fops, v_full, sqrt_vz, stored_sets, vec_b, sharded=True)
+
+    # Confirm cyclic-panel face_ops frame is rotated by a genuinely non-trivial unitary Q from local_ops.
+    h_l, hi_l = np.asarray(fr_l["h_sub"])[0], np.asarray(fr_l["h_inv"])[0]
+    h_f = np.asarray(fr_f["h_sub"])[0]
+    q_rel = hi_l @ h_f
+    assert np.linalg.norm(q_rel - hi_l @ h_l, 2) > 0.5
+
+    # Permute + zero-pad V_q -> Pi V_q Pi^T (+) 0_k.
+    perm = rng.permutation(n)
+    inv_perm = np.argsort(perm)
+    v_pp = np.zeros((1, n_pad, n_pad), dtype=v_full.dtype)
+    v_pp[0, :n, :n] = v_full[0][np.ix_(perm, perm)]
+    svz_pp = np.zeros((1, n_pad, rank), dtype=sqrt_vz.dtype)
+    svz_pp[0, :n, :] = sqrt_vz[0][perm, :]
+    sto_pp = []
+    for s_idx in range(2):
+        s_list = []
+        for k in range(4):
+            sp = np.zeros((1, n_pad, n_pad), dtype=v_full.dtype)
+            sp[0, :n, :n] = stored_sets[s_idx][k][0][np.ix_(perm, perm)]
+            s_list.append(sp)
+        sto_pp.append(s_list)
+    b_pp = np.zeros((1, n_pad, m), dtype=vec_b.dtype)
+    b_pp[0, :n, :] = vec_b[0][perm, :]
+
+    _, st_pl, po_pl = _run(lops, v_pp, svz_pp, sto_pp, b_pp, sharded=False)
+    _, st_pf, po_pf = _run(fops, v_pp, svz_pp, sto_pp, b_pp, sharded=True)
+
+    def _unperm(a):
+        return a[0, :n, :n][np.ix_(inv_perm, inv_perm)]
+
+    vs_ref = np.asarray(st_l["v_screen"])[0]
+    res_ref = [np.asarray(r)[0] for r in po_l["residues"]]
+    low_ref = [np.asarray(x)[0] for x in po_l["low"]]
+
+    # (b) face_ops (P=4) vs local_ops
+    assert np.max(np.abs(np.asarray(st_f["v_screen"])[0] - vs_ref)) < 1.0e-9 * max(1.0, float(np.max(np.abs(vs_ref))))
+    for got, want in zip(po_f["residues"], res_ref):
+        assert np.max(np.abs(np.asarray(got)[0] - want)) < 1.0e-9 * max(1.0, float(np.max(np.abs(want))))
+    for got, want in zip(po_f["low"], low_ref):
+        assert np.max(np.abs(np.asarray(got)[0] - want)) < 1.0e-9 * max(1.0, float(np.max(np.abs(want))))
+
+    # (c) & (d) permuted + padded V_q on local_ops and face_ops (P=4) vs local_ops
+    for st_x, po_x in ((st_pl, po_pl), (st_pf, po_pf)):
+        vs_x = np.asarray(st_x["v_screen"])
+        assert np.max(np.abs(_unperm(vs_x) - vs_ref)) < 1.0e-9 * max(1.0, float(np.max(np.abs(vs_ref))))
+        assert np.max(np.abs(vs_x[0, n:, :])) < 1e-12 and np.max(np.abs(vs_x[0, :, n:])) < 1e-12
+        for got, want in zip(po_x["residues"], res_ref):
+            g_np = np.asarray(got)
+            assert np.max(np.abs(_unperm(g_np) - want)) < 1.0e-9 * max(1.0, float(np.max(np.abs(want))))
+            assert np.max(np.abs(g_np[0, n:, :])) < 1e-12 and np.max(np.abs(g_np[0, :, n:])) < 1e-12
+
+    # 3. _weakest_scale_program invariance across P=1/P=4, unitary rotation Q, identity padding, and C=I.
+    ws_l = float(np.asarray(bt._weakest_scale_program(cpu_mesh_1x1)(jax.device_put(st_l["weak"], face1)))[0])
+    ws_f = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(st_f["weak"]))[0])
+    ws_pl = float(np.asarray(bt._weakest_scale_program(cpu_mesh_1x1)(jax.device_put(st_pl["weak"], face1)))[0])
+    ws_pf = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(st_pf["weak"]))[0])
+    assert abs(ws_f - ws_l) < 1.0e-9
+    assert abs(ws_pl - ws_l) < 1.0e-9
+    assert abs(ws_pf - ws_l) < 1.0e-9
+
+    # C = I -> weakest == 1.0 > 1.0 - _NO_TAIL; C = (1 - d) I_r (+) I_{n-r} -> weakest == 1 - d.
+    eye_f = jax.device_put(jnp.eye(n, dtype=v_full.dtype)[None], face2)
+    w_eye = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(eye_f))[0])
+    assert w_eye == 1.0 and w_eye > 1.0 - bt._NO_TAIL
+    d_val = 0.037
+    q_rot = np.linalg.qr(draw(n, n))[0]
+    c_iso = np.diag([1.0 - d_val] * 6 + [1.0] * (n - 6)).astype(v_full.dtype)
+    c_rot = q_rot.conj().T @ c_iso @ q_rot
+    c_pad = np.eye(n_pad, dtype=v_full.dtype)
+    c_pad[:n, :n] = c_rot
+    w_iso = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(jax.device_put(jnp.asarray(c_iso)[None], face2)))[0])
+    w_rot = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(jax.device_put(jnp.asarray(c_rot)[None], face2)))[0])
+    w_pad = float(np.asarray(bt._weakest_scale_program(cpu_mesh_2x2)(jax.device_put(jnp.asarray(c_pad)[None], face2)))[0])
+    assert abs(w_iso - (1.0 - d_val)) < 1e-14
+    assert abs(w_rot - (1.0 - d_val)) < 1e-14
+    assert abs(w_pad - (1.0 - d_val)) < 1e-14

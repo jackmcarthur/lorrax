@@ -440,3 +440,181 @@ def test_local_cholesky_fast_paths_skip_eigh_and_preserve_nan_and_1sided_qdwh():
         atol=1e-9,
     )
 
+
+def test_polar_sign_4cho_2ns_schedule_early_exit_and_adversarial_spectra():
+    """Bounded-c QDWH uses 4 cho_solve + 2 NS steps, exits early before NS #2 on converged
+    spectra, and maintains accuracy & passivity on adversarial 1e-12..1 and complex128 inputs."""
+    import dataclasses
+    from solvers import moment_tail as mt
+
+    assert len(mt._POLAR_SIGN_CHO_STEPS) == 4
+    assert mt._POLAR_SIGN_NS_COUNT == 2
+
+    rng = np.random.default_rng(83)
+    base_ops = local_ops()
+
+    # 1. Adversarial [-1, -1e-12, 0, 1e-12, 1] spectrum (real and complex128).
+    e_adv = np.array([-1.0, -0.5, -1e-6, -1e-12, 0.0, 1e-12, 1e-6, 0.5, 1.0])
+    qdwh_ops = dataclasses.replace(base_ops, eigh=None)
+    for cplx in (False, True):
+        z = rng.standard_normal((len(e_adv), len(e_adv))) + (
+            1j * rng.standard_normal((len(e_adv), len(e_adv))) if cplx else 0.0
+        )
+        q = np.linalg.qr(z)[0]
+        a = (q * e_adv) @ q.conj().T
+        got = np.asarray(positive_part(qdwh_ops, jnp.asarray(a)[None]))[0]
+        want = (q * np.maximum(e_adv, 0.0)) @ q.conj().T
+        assert np.max(np.abs(got - want)) < 1e-9
+        assert np.linalg.eigvalsh(got).min() >= -1e-15
+
+    # 2. Early-exit before 2nd NS step on a well-conditioned spectrum (4 cho + 1 NS = 6 mm).
+    mm_calls = [0]
+    cho_calls = [0]
+
+    def _cnt_mm(*args, **kwargs):
+        mm_calls[0] += 1
+        return base_ops.mm(*args, **kwargs)
+
+    def _cnt_cho(*args, **kwargs):
+        cho_calls[0] += 1
+        return base_ops.cho_solve(*args, **kwargs)
+
+    cnt_ops = dataclasses.replace(base_ops, eigh=None, mm=_cnt_mm, cho_solve=_cnt_cho)
+    # Exact rank-1 projector: ||A||_F == ||A||_2 == 1.0, so X_0 has exact fixed-point
+    # eigenvalues {1, 0} and early-exits before NS #2 (4 cho + 1 NS = 6 mm).
+    a_easy = np.diag([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    s_easy = np.asarray(mt._polar_sign(cnt_ops, jnp.asarray(a_easy)[None]))[0]
+    np.testing.assert_allclose(s_easy, a_easy, atol=1e-12)
+    assert cho_calls[0] == 4
+    # 4 cho steps (1 mm each) + 1 NS step (2 mm) = 6 mm (2nd NS skipped by early exit!).
+    assert mm_calls[0] == 6, f"expected early exit skipping 2nd NS step (6 mm), got {mm_calls[0]}"
+    # Full-rank +-1 spectrum also converges accurately under Frobenius scaling.
+    e_full = np.array([-1.0, -1.0, -1.0, 1.0, 1.0, 1.0])
+    s_full = np.asarray(mt._polar_sign(qdwh_ops, jnp.asarray(np.diag(e_full))[None]))[0]
+    np.testing.assert_allclose(s_full, np.diag(e_full), atol=1e-10)
+
+
+def test_unitary_frame_gauge_and_zero_pad_invariance():
+    """All moment_tail primitives are strictly covariant under dense unitary frame rotations
+    ``A -> Q^H A Q`` (``||Q - I|| ~ 2``) and zero-padding ``A -> A (+) 0_k``, including an
+    adversarial ``consistent_third`` spectrum with ``>= 1e5`` penalty eigenvalues."""
+    import dataclasses
+    from solvers import moment_tail as mt
+
+    base_ops = local_ops()
+    qdwh_ops = dataclasses.replace(base_ops, eigh=None)
+    rng = np.random.default_rng(20261228)
+    n, k_pad = 12, 4
+    q_mat = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
+    assert np.linalg.norm(q_mat - np.eye(n), 2) > 1.0
+
+    def rot(a):
+        return q_mat.conj().T @ a @ q_mat
+
+    def unrot(a):
+        return q_mat @ a @ q_mat.conj().T
+
+    def pad(a):
+        out = np.zeros((a.shape[0] + k_pad, a.shape[1] + k_pad), dtype=a.dtype)
+        out[:a.shape[0], :a.shape[1]] = a
+        return out
+
+    # 1. Edge cases for _local_top (Rayleigh scale) and _local_norm_bound (Frobenius norm).
+    empty = jnp.zeros((2, 0, 0), dtype=jnp.complex128)
+    np.testing.assert_array_equal(np.asarray(mt._local_top(empty)), np.zeros(2))
+    np.testing.assert_array_equal(np.asarray(mt._local_norm_bound(empty)), np.zeros(2))
+    zero_m = jnp.zeros((1, n, n), dtype=jnp.complex128)
+    assert float(mt._local_top(zero_m)[0]) == 0.0
+    assert float(mt._local_norm_bound(zero_m)[0]) == 0.0
+    iso_r = np.diag([3.5] * 5 + [0.0] * (n - 5)).astype(np.complex128)
+    assert abs(float(mt._local_top(jnp.asarray(iso_r)[None])[0]) - 3.5) < 1e-14
+    assert abs(float(mt._local_top(jnp.asarray(rot(iso_r))[None])[0]) - 3.5) < 1e-14
+    assert abs(float(mt._local_top(jnp.asarray(pad(iso_r))[None])[0]) - 3.5) < 1e-14
+    rk1 = 7.2 * (q_mat[:, :1] @ q_mat[:, :1].conj().T)
+    assert abs(float(mt._local_top(jnp.asarray(rk1)[None])[0]) - 7.2) < 1e-14
+    neg_eye = -jnp.eye(n, dtype=jnp.float64)[None]
+    assert abs(float(mt._local_top(neg_eye)[0]) - np.sqrt(n)) < 1e-14
+    nan_m = jnp.full((1, n, n), jnp.nan, dtype=jnp.complex128)
+    assert np.isnan(float(mt._local_top(nan_m)[0]))
+    assert np.isnan(float(mt._local_norm_bound(nan_m)[0]))
+
+    # 2. Construct an anisotropic measure + adversarial M_3 with a >= 1e5 penalty eigenvalue.
+    x = 1.0 + rng.gamma(2.0, 0.7, 400)
+    b_lines = (rng.standard_normal((400, n)) + 1j * rng.standard_normal((400, n)))
+    b_lines *= np.exp(-0.25 * x)[:, None] / np.sqrt(400)
+    b_lines[:, 0] *= 40.0
+    b_lines[:, 1] *= 6.0
+    b_lines[:, 2:] *= 0.8
+    m_np = [(b_lines.conj().T * x**k) @ b_lines for k in range(4)]
+
+    floor3 = m_np[2] @ np.linalg.inv(m_np[1]) @ m_np[2]
+    rest0 = m_np[3] - floor3
+    l3 = np.linalg.cholesky(m_np[3])
+    li3 = np.linalg.inv(l3)
+    t_mat = li3 @ rest0 @ li3.conj().T
+    t_w, t_u = np.linalg.eigh(0.5 * (t_mat + t_mat.conj().T))
+    v_g = l3 @ t_u[:, 0:1]
+    viol = 0.033
+    alpha_viol = (t_w[0] + viol) / (1.0 + viol)
+    m3_adv = m_np[3] - alpha_viol * (v_g @ v_g.conj().T)
+    m_adv = [m_np[0], m_np[1], m_np[2], m3_adv]
+    _, evecs3 = np.linalg.eigh(m_np[3])
+    v_viol = evecs3[:, -2:-1]
+
+    m3_fixed = np.asarray(consistent_third(base_ops, [jnp.asarray(a)[None] for a in m_adv]))[0]
+    assert np.linalg.eigvalsh(m3_fixed).max() >= 1.0e5, np.linalg.eigvalsh(m3_fixed).max()
+    m_post = [m_np[0], m_np[1], m_np[2], m3_fixed]
+
+    def _assert_covariant(fn, mats, *, tol=1.0e-10, check_pad_zero=True, is_list=False):
+        ref = fn([jnp.asarray(a)[None] for a in mats])
+        got_q = fn([jnp.asarray(rot(a))[None] for a in mats])
+        got_p = fn([jnp.asarray(pad(a))[None] for a in mats])
+        if not is_list:
+            ref, got_q, got_p = [ref], [got_q], [got_p]
+        for a, b_q, b_p in zip(ref, got_q, got_p):
+            a_np, q_np, p_np = np.asarray(a)[0], np.asarray(b_q)[0], np.asarray(b_p)[0]
+            scale = max(1.0, float(np.max(np.abs(a_np))))
+            err_q = float(np.max(np.abs(unrot(q_np) - a_np)))
+            err_p = float(np.max(np.abs(p_np[:n, :n] - a_np)))
+            assert err_q < tol * scale, f"unitary drift {err_q:.3e} (scale={scale:.3e})"
+            assert err_p < tol * scale, f"zero-pad drift {err_p:.3e} (scale={scale:.3e})"
+            if check_pad_zero:
+                assert float(np.max(np.abs(p_np[n:, :]))) < 1e-12 * scale
+                assert float(np.max(np.abs(p_np[:, n:]))) < 1e-12 * scale
+
+    _assert_covariant(lambda ms: consistent_third(base_ops, ms), m_adv)
+    _assert_covariant(lambda ms: shifted_sum(base_ops, ms, 0.0), m_post)
+    a0_post = np.asarray(shifted_sum(base_ops, [jnp.asarray(a)[None] for a in m_post], 0.0))[0]
+    _assert_covariant(lambda ms: dynamic_sum(base_ops, ms[:4], ms[4], 0.62), [*m_post, a0_post])
+
+    # confine_zeroth (noisy outlier), positive_part (indefinite), and cap_psd (non-commuting)
+    # on BOTH eigh_local (base_ops) and QDWH (qdwh_ops).
+    m0_noisy = m_np[0] + 15.0 * (v_viol @ v_viol.conj().T)
+    eigs_mix = np.linspace(-1.5, 2.5, n)
+    mix_mat = (evecs3 * eigs_mix) @ evecs3.conj().T
+    q2 = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
+    cap_bound = (evecs3 * np.geomspace(1e-2, 2.0, n)) @ evecs3.conj().T
+    cap_targ = (q2 * np.linspace(-1.0, 3.5, n)) @ q2.conj().T
+    for ops in (base_ops, qdwh_ops):
+        _assert_covariant(lambda ms, o=ops: confine_zeroth(o, ms), [m0_noisy, *m_np[1:]])
+        _assert_covariant(lambda ms, o=ops: positive_part(o, ms[0]), [mix_mat])
+        _assert_covariant(lambda ms, o=ops: cap_psd(o, ms[0], ms[1]), [cap_bound, cap_targ])
+
+    # common_pole_residues
+    samples = [(evecs3 * (2.0**2 / (2.0**2 + nu**2) * np.linspace(0.1, 1.0, n))) @ evecs3.conj().T
+               for nu in COMMON_NODES]
+    _assert_covariant(lambda ms: common_pole_residues(base_ops, ms), samples, is_list=True)
+
+    # Control: old basis-dependent max-diagonal top produces > 1e-3 unitary drift on m_post!
+    def _old_top(a):
+        return jnp.max(jnp.real(jnp.diagonal(a, axis1=-2, axis2=-1)), axis=-1)
+
+    old_ops = dataclasses.replace(
+        base_ops,
+        top=_old_top,
+        lift=lambda a, s: a + s * _old_top(a)[:, None, None] * jnp.eye(a.shape[-1], dtype=a.dtype),
+    )
+    a0_old_ref = np.asarray(shifted_sum(old_ops, [jnp.asarray(a)[None] for a in m_post], 0.0))[0]
+    a0_old_rot = unrot(np.asarray(shifted_sum(old_ops, [jnp.asarray(rot(a))[None] for a in m_post], 0.0))[0])
+    assert float(np.max(np.abs(a0_old_rot - a0_old_ref))) > 1.0e-3
+
