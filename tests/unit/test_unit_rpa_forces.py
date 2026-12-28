@@ -357,7 +357,8 @@ def test_moving_states_turn_a_matrix_into_a_slope(mixed):
     def hermitian():
         a = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
         return 0.5 * (a + a.conj().T)
-    e, d, a, p = np.sort(rng.normal(size=n)) + 2.0 * ~filled, hermitian(), hermitian(), hermitian()
+    e = 0.8 * np.arange(n) + 0.1 * rng.normal(size=n) + 1.0 * ~filled   # apart, for the differences
+    d, a, p = hermitian(), hermitian(), hermitian()
     p = p * (filled[:, None] == filled[None]) if mixed else np.diag(np.diag(p))
 
     def value(x):

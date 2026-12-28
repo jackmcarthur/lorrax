@@ -1,6 +1,6 @@
 # Forces of excitons made by light {#exciton-forces}
 
-Theory, not coded yet except where a function is named. It continues
+Theory. The GW part is coded (`gw_density_file`), the attraction and the slices are not. It continues
 [Forces from one backward pass](rpa-forces.md), whose equations are cited as (RF n).
 
 **The question.** Light of 4 to 5 eV on a cell of 100 atoms makes thousands of overlapping excitons, not
@@ -128,41 +128,33 @@ $\tilde P=P$ is used, without a small denominator. All other pairs are new: vale
 window states with the rest of $L$. They need $KX_j$ with one leg on all bands of $L$: **one BSE
 matrix-vector product per slice**.
 
-### The energy at which $\Sigma_c$ is read
+### The slope of $H_{\rm QP}$
 
-$\Sigma_c$ in $H_{\rm QP}$ is read at $E_n$, and $E_n$ moves. For one state $\delta E_n=Z_n\,\partial E_n$,
-$Z=1/(1-d\Sigma_c/dE)$ (Hedin and Lundqvist, Solid State Physics 23, 1 (1970), eq. 26.1). For the matrix,
-with the mean slope between two energies and without slopes of off-diagonal elements,
+$H_{\rm QP}$ is a matrix between the DFT states of $L$, and $\delta H_{\rm QP}$ is its complete slope: the DFT states and the energies in
+$\Sigma_c$ move too. That is (RF 4c), with $P+\tilde P$ written between DFT bands. It is coded and agrees with exact slopes of
+GW gaps to 0.2 to 0.3 % ([checks](rpa-forces.md#6-checks)). The motion of $L$ as a whole is part of it. The DFT states move inside $K$
+as well: that adds $\partial\langle K\rangle/\partial\langle\psi_n\vert$ to the $Q_n$ of (RF 4c).
+
+This is for $\Sigma_c$ read at DFT energies, as the one-shot $H_{\rm QP}$ of LorraX is. For energies that solve the
+quasiparticle equation (QSGW, `eqp1`) one state has $\delta E_n=Z_n\,\partial E_n$, $Z=1/(1-d\Sigma_c/dE)$ and $\partial$ at a fixed energy
+(Hedin and Lundqvist, Solid State Physics 23, 1 (1970), eq. 26.1). For a matrix $P_{mn}$ is divided by $1-s_{mn}$,
 
 $$
-s_{mn}=\tfrac12\sum_{i=m,n}\frac{\Sigma_{c,ii}(E_n)-\Sigma_{c,ii}(E_m)}{E_n-E_m},\qquad
-P^{\rm eff}_{mn}=\frac{\tilde P_{mn}}{1-s_{mn}},
+s_{mn}=\tfrac12\sum_{i=m,n}\frac{\Sigma_{c,ii}(E_n)-\Sigma_{c,ii}(E_m)}{E_n-E_m},
 \tag{EF 7}
 $$
 
-$s_{nn}=d\Sigma_c/dE$, so the diagonal is multiplied by $Z_n$. With $Z\simeq0.8$ the GW part of a force is a
-fifth smaller than `gw_density_file` gives today, which holds the energies fixed. That is right for the
-matrix elements of GW perturbation theory and not for a force. (EF 7) is for energies that solve the
-quasiparticle equation: QSGW, or `eqp1`. The one-shot $H_{\rm QP}$ that LorraX writes reads $\Sigma_c$ at
-DFT energies; then $P^{\rm eff}=\tilde P$, and in the DFT basis, with DFT energies in $s$, the matrix
-$s_{mn}\tilde P_{mn}$ goes against $\delta H_{\rm KS}$. Both are one-body matrices of the same pass. A check
-on either: a uniform shift of all levels must come out as that shift times ${\rm Tr}P$.
-
-### The border of the block
-
-$L$ moves with the atoms. That adds (RF 10) with $X=H_{\rm QP}-H_{\rm KS}$ and the weights $P^{\rm eff}$:
-the part of $\sum_mP^{\rm eff}_{mn}X\vert m\rangle$ outside $L$, and one more set of right-hand sides.
-`gw.sigma_density.density_action` gives that vector for $\Sigma_c$.
+slopes of off-diagonal elements left out, and the term $\partial J_c/\partial\varepsilon_n$ of (RF 4c) goes.
 
 ### Result
 
 $$
-d\bar\Omega={\rm Tr}[P^{\rm eff}\,\partial H_{\rm QP}]-{\rm Tr}[D\,\delta W(0)]+{\rm border}.
+d\bar\Omega={\rm Tr}[(P+\tilde P)\,\delta H_{\rm QP}]-{\rm Tr}[D\,\delta W(0)]+\sum_n2\,{\rm Re}\,\langle dn\vert Q^K_n\rangle ,
 \tag{EF 8}
 $$
 
-The excitons enter as one matrix $P^{\rm eff}$ per k and one matrix $D_q$ per q. A single exciton is the
-case $M=1$.
+$\tilde P$ only for the new pairs, $dn$ and $Q^K_n$ for the DFT states inside $K$. The excitons enter as one matrix per k, one matrix $D_q$ per q
+and one vector per band of the window. A single exciton is the case $M=1$.
 
 ## 3 Cost {#cost}
 
@@ -170,8 +162,8 @@ case $M=1$.
 |---|---|---|
 | Haydock run, vectors kept | one run for all | that of the absorption spectrum: about 300 products for 50 meV |
 | $KX_j$ over $L$, $P$, $D$ | $M$ slices, 10 to 20 | $M$ BSE products |
-| backward pass (RF 3 to 6) with $P^{\rm eff}$ and $D$ | does not enter | one pass, one more frequency |
-| border | does not enter | one action and one set of linear solves |
+| backward pass (RF 3 to 6) with $P+\tilde P$ and $D$ | does not enter | one pass, one more frequency |
+| moving states (RF 4c) | does not enter | a tenth of the pass |
 
 The pass took 250 s for 64 silicon atoms at one k point on 4 A100. By $N^3$ and $N^2$ that is about 16
 minutes on 4 for 100 atoms, or 5 on 12, and the memory asks for ten GPUs of 80 GB. These are extrapolations.
@@ -194,9 +186,10 @@ point.
   $E^{\rm QP}_{\rm gap}+E^{\rm DFT}_{\rm gap}$, the energy of two pairs: about 4.2 eV for gaps of 2.5 and 1.7 eV, but 1.7 eV in silicon. In
   a cell with a small gap this limits the accuracy, not the number of excitons: for states 1.8 eV deep in
   silicon the $\Sigma_c$ part is 5 to 22 % off (section 6 of the RPA page).
-* **Fixed DFT states give no force.** For a band-edge pair in GaAs the GW part with fixed DFT states sums to 1.3 eV/bohr
-  over the atoms, against 2.2 for their relative force. Newton's third law needs the
-  eigenstates of $H_{\rm QP}$ and the border.
+* **Forces that conserve need a complete slope, not self-consistency** ([why](rpa-forces.md#moving)). For a
+  band-edge pair in GaAs the GW part with fixed states sums to 1.28 eV/bohr over the atoms, against 2.2 for their
+  relative force; with moving states 0.011 are left. $\bar\Omega$ is a function of the positions as long as the
+  populations stay with their excitons.
 * **Size.** Light of 1 mJ/cm² at 4.5 eV and an absorption of $10^6$/cm make $1.4\cdot10^{21}$ pairs per cm³ at the
   surface, 0.03 per silicon atom.
 
@@ -213,11 +206,9 @@ point.
 
 ## 6 Predictions that a run can refute {#predictions}
 
-1. $P$ in the eigenbasis of $H_{\rm QP}$ instead of DFT states cuts the net force of the GW part from 1.3 eV/bohr to the
-   size of the border term, and with the border to some meV/bohr.
-2. Differences of quasiparticle energies between displaced cells agree with $P^{\rm eff}$ and are about 20 % off for
-   fixed energies.
-3. Between 8 and 16 slices the force of a 1 eV window changes by less than 2 %.
-4. In that window $D$ and the new parts of $\tilde P$ give less than a tenth of the force.
+1. Between 8 and 16 slices the force of a 1 eV window changes by less than 2 %.
+2. In that window $D$, $\tilde P$ and $Q^K$ give less than a tenth of the force.
 
-The second one needs no BSE and tests the largest correction.
+Two earlier ones were tested on 2026-12-27. The leftover sum of the GW part fell from 1.28 to 0.011 eV/bohr; some meV
+were expected. The slope of the GW gap at fixed energies was 18 % off in silicon, about 20 % expected, but only 3.6 % in GaAs,
+where the motion of the states offsets it.

@@ -2,7 +2,7 @@
 
 `rpa_forces = true` writes, for all atoms, what the RPA energy at the PBE orbitals adds to the forces
 of the DFT run: exact exchange in place of $E_{xc}$, and the RPA correlation energy.
-`gw_density_file` writes minus the gradient of the GW Hamiltonian contracted with a density
+`gw_density_file` writes the force of the GW Hamiltonian contracted with a density
 matrix, for example the electrons and holes of an exciton. Both cost one backward pass, not one
 calculation per atom and direction, and both need the closed band sums of the
 [band tail](band-tail.md).
@@ -10,7 +10,7 @@ calculation per atom and direction, and both need the closed band sums of the
 Code: `gw.forces` (deck keys, files), `gw.rpa_energy` (what is built once), `gw.rpa_algebra`
 (matrices of one q), `gw.rpa_stored` (stored bands), `gw.rpa_closure` (omitted bands),
 `gw.rpa_relaxation` (occupied orbitals), `gw.rpa_forces` and `gw.sigma_density` (the two
-gradients), `gw.rpa_rows` (kernels). Deck keys and refusals:
+gradients), `gw.sigma_follow` (the states of $P$ move), `gw.rpa_rows` (kernels). Deck keys and refusals:
 [input reference](../input_reference.md).
 
 | symbol | meaning |
@@ -45,9 +45,10 @@ J=\sum_k{\rm Tr}\,\bigl[P_k\,(H-V_{xc}+\Sigma_x+\Sigma_c)\bigr],\qquad
 \tag{RF 2}
 $$
 
-$dJ/dR$ is $\sum_k{\rm Tr}[P_k\,\langle m\vert d(\ldots)/dR\vert n\rangle]$: the external states and
-their energies stay what they are, as in the matrix elements of GW perturbation theory. None of
-those elements is formed.
+Read in the Kohn-Sham states and energies of every geometry, $J$ is a function of the positions and its slope a
+force ([below](#moving)). With the states and energies held fixed, $dJ$ is
+$\sum_k{\rm Tr}[P_k\,\langle m\vert d(\ldots)/dR\vert n\rangle]$, with the matrix elements of GW perturbation theory
+(`gw_density_states = fixed`). None of those elements is formed.
 
 **One functional.** At fixed orbitals $\partial E_{\rm RPA}/\partial f_n=\langle n\vert H-V_{xc}+\Sigma_x+\Sigma_c(\varepsilon_n)\vert n\rangle$,
 the GW energy of state $n$ (Kotani et al., J. Phys.: Condens. Matter 19, 365236 (2007)). So $J$ is the
@@ -104,6 +105,39 @@ grid and only the other one is sampled at the interpolation points. Sampling bot
 the force in silicon.
 
 **Atoms.** Parts are kept per atom in the order of the WFN; projector tables run by species.
+
+### The states of $P$ move {#moving}
+
+$J(R)=\sum P_{mn}\langle n\vert H_{\rm GW}\vert m\rangle$ in the Kohn-Sham states of the geometry $R$, with $\Sigma_c$ read at their
+energies, has the slope
+
+$$
+dJ=dJ\big\vert_{\rm fixed}+\sum_n\frac{\partial J_c}{\partial\varepsilon_n}\,d\varepsilon_n
++\sum_n2\,{\rm Re}\,\langle dn\vert Q_n\rangle,\qquad
+Q_n=\sum_mP_{mn}\,H_{\rm GW}\vert m\rangle .
+\tag{RF 4c}
+$$
+
+$dn$ and $d\varepsilon_n$ belong to $dH$ alone. So both terms are again a matrix against $dH$,
+
+$$
+T_{mn}=\frac{\langle m\vert Q_n\rangle-\langle n\vert Q_m\rangle^*}{\varepsilon_n-\varepsilon_m},\qquad
+T_{nn}=\frac{\partial J_c}{\partial\varepsilon_n},
+\tag{RF 4d}
+$$
+
+between bands of the same occupation. Pairs of an occupied and an empty state are sources $R_i$ of (RF 4). What an
+empty state mixes with above the stored bands is one linear solve, 8 to 10 steps. The $Q_n$ come from (RF 11) and its
+counterpart for exchange. This adds about a tenth to the time of the pass.
+
+**Forces that conserve need no self-consistency.** Energy is conserved, and the forces sum to zero, if they
+are the complete slope of one function of the positions that stays the same when all atoms move together. One-shot
+GW on DFT orbitals is such a function. It is not stationary in its orbitals, so their response has to be carried
+along, over all bands; that is the linear response of the DFT ground state, nothing more. Self-consistency
+changes which function it is, and how close it is to nature. It makes the slope harder, because
+$\Sigma$ then answers to its own change. Diagonalizing $H_{\rm GW}$ in a block of bands is neither needed nor
+sufficient: it gives another $P$, that of the new states between the DFT bands, and the motion of the
+block is still in (RF 4c).
 
 ## 3 Why the cut at band $P$ does not enter {#cut}
 
@@ -204,6 +238,23 @@ These are 0.1 to 1.2 meV/bohr. The net force, zero without an interpolation, is 
 | GaAs with Ga 3d | band-edge pair: $\Sigma_c$ alone; all of $H_{GW}$ | 2.7 %; 0.05 % |
 | GaAs with Ga 3d | $\Sigma_x$; one-body part | 0.06 %; 0.06 % |
 
+The table above holds the states of $P$ fixed, in the exact program too. With everything moving, the slope of the
+one-shot GW gap between the band edges, exact values from energies in displaced cells with their own states:
+
+| system | | fixed states | moving states | sum over the atoms, fixed | moving |
+|---|---|---|---|---|---|
+| Si, 8 Ry | $\Sigma_c$ | 92 % off | 0.20 % off | 0 | 0 |
+| | $\Sigma_c+\Sigma_x$ | 34 % | 0.56 % | 0 | 0 |
+| | whole GW energy | 18 % | 0.15 % | 0 | 0 |
+| GaAs, 40 Ry | $\Sigma_c$ | 107 % | 0.21 % | 0.24 eV/bohr | 0.002 eV/bohr |
+| | $\Sigma_c+\Sigma_x$ | 53 % | 0.24 % | 0.26 | 0.002 |
+| | whole GW energy | 3.6 % | 0.31 % | 1.28 | 0.011 |
+
+In silicon the energy at which $\Sigma_c$ is read corrects the whole by 0.77 eV/bohr, and the motion of the states takes
+0.09 back. That motion changes the parts by much more and nearly cancels in the sum, because GW and DFT states
+are alike. $\partial J_c/\partial\varepsilon_n$ agrees with differences to 0.1 % in
+silicon and 0.8 % in GaAs.
+
 By symmetry the forces in a 16-atom silicon cell vanish: 0.1 meV/bohr is left. The irreducible k
 points give the forces of the full grid to $10^{-4}$ eV/Å.
 
@@ -223,10 +274,10 @@ plane-wave sphere too: Ga 3d at 40 Ry gains 0.28 eV of $E_c$ from them, and hard
 * `gw_density_file` needs a WFN without crystal symmetry: symmetry partners of a q act differently
   on a single state. `rpa_forces` accepts any and averages over the space group.
 * `rpa_forces.dat` leaves out the forces of the DFT run itself: add them.
-* **$dJ/dR$ is not yet a force.** It holds the states and the energies in $\Sigma_c$ fixed. For the force of an
-  exciton, or of the many excitons that light makes, the density matrix has to be that of quasiparticle
-  states, the energies move, and the attraction adds two terms, all at the cost of one pass:
-  [forces of excitons made by light](exciton-forces.md).
+* `gw_density_forces.dat` leaves out the attraction of electron and hole. What it adds, for one exciton or for
+  the many that light makes: [forces of excitons made by light](exciton-forces.md).
+* The energies are those of one-shot GW read at DFT energies, without the factor $Z$. Of two degenerate states only
+  the common slope is defined; the run warns if $P$ treats them differently.
 
 ## 8 $\Sigma_c$ between low and high states {#low-high}
 
@@ -284,11 +335,10 @@ dE_n=\langle n\vert dh+dX\vert n\rangle+2\,{\rm Re}\sum_a\frac{\langle n\vert dh
 \tag{RF 10}
 $$
 
-The sum is $dP_L$. It is of **first** order in the block that was dropped, while the energy misses it only in
-second order. Differentiating $X$ inside the block alone leaves it out. For the valence top it is at
+The sum is $dP_L$; (RF 4c) contains it. It is of **first** order in the block that was dropped, while the energy
+misses it only in second order. Differentiating $X$ inside the block alone leaves it out. For the valence top it is at
 most 12 meV/bohr per eV/bohr of $\Vert P_H\,dh\,\vert n\rangle\Vert$ with a block of 45 eV, 36 with 20 eV: it grows as the block
 shrinks. It costs one vector $P_H\Sigma_c(E_n)\vert n\rangle$ per low state and one more right-hand side of (RF 4).
-It is not coded.
 
 **That vector** is what `gw.sigma_density.density_action` gives, for all plane waves of the orbital sphere
 and without a sum over high states. With $X_l=\sum_\nu c_{\nu l}\,S(i\nu)$ of section 4 and $g_l$ the exponential of the

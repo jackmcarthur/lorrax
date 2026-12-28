@@ -72,7 +72,8 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `rpa_closure.py` | The band tail's closure run backwards: gradient with respect to orbitals, potential and projector positions; closure tables of states that are not bands. |
 | `rpa_relaxation.py` | Response of the occupied orbitals and of the self-consistent potential for all atoms at once, and the ionic contraction. |
 | `rpa_forces.py` | Gradient of the RPA correlation energy and of exact exchange in place of $E_{xc}$; average over the space group. |
-| `sigma_density.py` | A density matrix against the GW Hamiltonian, every state at its own energy, and the gradient for all atoms. |
+| `sigma_density.py` | A density matrix against the GW Hamiltonian, every state at its own energy, and its slope for all atoms. |
+| `sigma_follow.py` | The part of that slope from the DFT states and energies that move with the atoms. |
 | `_bank_quadrature.py` | Response quadrature rules, frequency stream binding, SubTile2D selection, and group integration extracted from `response_bank.py`. |
 | `_screening_io.py` | 1-q host/disk screening I/O, SlabIO/SlabPrefetcher pooling, and operator staging helpers extracted from `screening.py`. |
 | `_screening_plan.py` | Automatic host-staging planner, memory peak estimators, and Class II ψ-face vacation extracted from `screening.py`. |
