@@ -2057,7 +2057,8 @@ def _band_tail_extrapolation(params) -> tuple:
 
 #: Version of the band tail's numerical scheme (:mod:`gw.band_tail`).  Raise it when the same
 #: deck gives other numbers: it is part of every identity below, so nothing crosses schemes.
-BAND_TAIL_SCHEME = 3
+#: Scheme 4: unitarily- and pad-invariant Rayleigh spectral scale Tr(A^2)/Tr(A) (a575fedd9).
+BAND_TAIL_SCHEME = 4
 
 
 def _band_tail_keys(config) -> tuple:

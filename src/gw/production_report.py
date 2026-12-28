@@ -3913,6 +3913,14 @@ _GW_OUTPUT_GUIDE: tuple[tuple[str, str], ...] = (
         "WFN_qp.h5",
         "Wavefunctions rotated into the quasiparticle eigenbasis U_mnk.",
     ),
+    (
+        "rpa_forces.dat",
+        "Analytic RPA ground-state force corrections (E_x - E_xc and E_c[RPA], eV/Angstrom).",
+    ),
+    (
+        "gw_density_forces.dat",
+        "Analytic GW carrier or BSE exciton force gradients (eV/Angstrom).",
+    ),
 )
 
 

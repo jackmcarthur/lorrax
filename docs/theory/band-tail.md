@@ -63,7 +63,9 @@ $$
 $$
 
 which leaves one small real matrix per atom and power, also independent of q. The k sum is
-done once, in the tables and in these matrices: nothing is summed over pairs (k, q).
+done once, in the tables and in these matrices: nothing is summed over pairs (k, q). On
+symmetry-closed unshifted k grids, the orbital sweep runs over the IBZ k-star wedge and
+symmetrizes the local tables and Wyckoff atom orbits rather than summing every full-zone k point.
 
 The projectors are the DFT ones up to the wavefunction cutoff and fade out from there to
 the density cutoff. An earlier or sharper end rings in real space, outside the spheres, and
@@ -105,9 +107,11 @@ numbers, because $M_1M_3-M_2^2$ can vanish. Three steps make every direction saf
    Its own resolvent sum is known and is taken out of (BT 5) again. What stays is of second
    order, because these lines share the two trial functions with the tail: $K_t(0)$ comes out
    about 1 % too small, 0.5 meV in silicon. Fields in a vacuum hardly couple to the electrons at all; what is left of them
-   can be smaller than the error of the subtraction, $10^{-5}$ to $10^{-4}$ of the largest weight. If
+   can be smaller than the error of the subtraction, $10^{-5}$ to $10^{-4}$ of the matrix's
+   unitarily- and pad-invariant Rayleigh spectral scale $\mathrm{Tr}(A^2)/\mathrm{Tr}(A)$
+   (capped at $\|A\|_F$). If
    the moments of a q therefore belong to no positive measure, an isotropic part of $10^{-4}$, then
-   $10^{-3}$ and $10^{-2}$ of that weight is added in the same way (monolayer MoS$_2$ needs the first).
+   $10^{-3}$ and $10^{-2}$ of that Rayleigh scale is added in the same way (monolayer MoS$_2$ needs the first).
    Above nearly complete stored bands the remainder is all error; then no tail is added at
    that q, and the log says so.
 2. *A consistent* $M_3$ {#consistent}. A positive measure has $t=1-M_3^{-1}M_2M_1^{-1}M_2\ge0$ (the relative
@@ -316,22 +320,44 @@ two of these runs, because on this coarse grid they sit on single poles of W.
 
 No matrix in $G,G'$ or $r,r'$ is formed, and nothing is stored for pairs $(k,q)$.
 
-**What each rank holds** {#memory}. Its share of the orbitals (split by k and bands), of the atoms, and of
-the rows of $F$ and their right factors (split over the interpolation vectors, multiplied in
-chunks of plane waves); one tile of every $N_\mu^2$ matrix. Whole on every rank are only objects
-linear in the cell: the tables (80 real functions on the FFT grid per orbital set) and a small
-basis on every atom's sphere; for silicon at 25 Ry 1.1 and 1.6 GB per 128 atoms. $\zeta$ is read
-once per q. While the W model is built, all of this waits in host memory.
+**What each rank holds** {#memory}. Under Arch P-G, orbitals execute directly on their native
+band-sharded layout `band_sphere_spec()` (`P(None, ('x', 'y'), None, None)`) with zero host repack
+or full-band `all_gather`. After the Stage-1 orbital sweep — which currently accumulates an
+unsharded 80-channel float64 R-box carry per orbital set (`640 * n_sets * N_r` bytes/rank, doubled
+during spatial symmetrization on IBZ k-star grids) before reducing to G-space — all retained tables
+and atomic structures scale as $1/P$:
+
+- **G-sharded $S_{2\zeta}$ tables:** the compressed orbital tables (42 real-equivalent channels on
+  alias-free grids, 65 general) and the 101-channel Stage-2 electron pull accumulator are
+  column-pair-sharded across all $P$ ranks on the $2G_\zeta$ sphere ($O(N_{2\zeta}/P)$) and
+  streamed through bounded 256–512 MiB plane-block slabs.
+- **Sharded atoms & projectors:** nonlocal projectors, sphere bases, and per-atom kernels are
+  atom-sharded ($O(N_{\rm at}/P)$), with Wyckoff-orbit basis reuse on symmetry-reduced grids.
+- **Dense faces & parking:** rows of $F$ and right factors are split over interpolation vectors in
+  bounded row super-tiles; dense face stages keep at most `FACES_PER_Q = 18` $(N_\mu, N_\mu)$
+  faces live per q. Between Stage 1 and Stage 2, the frame $(h, h^{-1})$ is recomputed from live
+  $V_q$ (zero parked frame matrices), Hermitian faces (`weak`, `change`, and `window`) are
+  mirror-half packed on square meshes ($P_x = P_y$), real TRIM grids park natively in `float64`,
+  and file-backed `zeta_q.h5` re-streams fields in Stage 2 (spilling to rank-local disk scratch
+  when host RAM exceeds the 0.375 parking headroom).
 
 **Frame.** Any factor $V=hh^\dagger$ serves in place of $H$ above, with $F=v\zeta\,h^{-\dagger}$,
 $X_\kappa\to h^\dagger X_\kappa h$ and $\tilde V=h\,C\,h^\dagger$. The code takes a Cholesky factor.
 
 **Products and inverses only.** Every matrix that is inverted is positive definite, or close to 1
-(the Dyson factor), so no pivoting is needed: inverses are 2×2 block recursions made of matrix
-products ([`distrib_la.block_inverse`](../services/distrib_la.md)). Directions without weight
-(padding; centroids in excess of the plane waves of $v$) are lifted by $10^{-6}$ of the largest
-diagonal element of the matrix; the recursion fails at about $10^{-9}$. In silicon this changes
-$A(0)$ by $2\cdot10^{-7}$, against $10^{-2}$ for the tail itself.
+(the Dyson factor), so no pivoting is needed: solves and inverses use fused 2D block Cholesky+TRSM
+(`block_potrs` / 2×2 block recursion in [`distrib_la.block_inverse`](../services/distrib_la.md)),
+with 4-solve QDWH for positive-part projections. Directions without weight
+(padding; centroids in excess of the plane waves of $v$) are lifted by $10^{-6}$ of the matrix's
+unitarily- and pad-invariant Rayleigh spectral scale $\mathrm{Tr}(A^2)/\mathrm{Tr}(A)$ (and the
+Coulomb floor uses $2\cdot 10^{-9}$ of the same scale), ensuring exact gauge invariance under
+unitary frame rotations and mesh padding; the recursion fails at about $10^{-9}$. In silicon this
+changes $A(0)$ by $2\cdot10^{-7}$, against $10^{-2}$ for the tail itself.
+
+**IBZ k-star & Wyckoff symmetry.** On symmetry-closed unshifted k grids, `build_crystal` evaluates
+orbitals only on the IBZ k-star representatives (and Wyckoff atom-orbit representatives for the
+sphere kernels), symmetrizing the local tables and atomic kernels onto the full crystal before
+entering the $S_{2\zeta}$ G-space pipeline.
 
 **Real arithmetic at** $q=-q$. There $F_\mu e^{iqr}$ is real, so all matrices are real: a quarter of the
 flops, and two fields share one FFT. In a supercell at Γ that is everything.
@@ -362,7 +388,15 @@ MoS$_2$ $6\times6$ with spin–orbit coupling 15 on 33.
 ## 7 Limits
 
 - One-shot, scalar charge RPA, time reversal, nonmagnetic PBE start. QSGW needs the
-  stored bands subtracted as eigenstates of the DFT Hamiltonian; not implemented.
+  stored bands subtracted as eigenstates of the DFT Hamiltonian; not implemented. IBZ k-star and
+  Wyckoff symmetry reduction are automatic on symmetry-closed unshifted k grids and fall back
+  transparently to full-BZ otherwise.
+- Artifact provenance binds `BAND_TAIL_SCHEME` (currently scheme 4, after the Rayleigh spectral-scale
+  gauge fix) together with `w_band_tail` and `sigma_band_tail`, so cached models and checkpoints
+  never mix across incompatible numerical schemes.
+- The Stage-1 orbital-sweep accumulator currently holds an unsharded 80-channel float64 R-box
+  buffer per set (`640 * n_sets * N_r` bytes/rank, `2x` under spatial symmetrization) before
+  reducing to G-sharded $S_{2\zeta}$ tables; `MEMORY PLAN` prices this $O(N_r)$ floor explicitly.
 - The stored bands should reach about 40 eV above the occupied states in W, and 60 to 70 eV in
   G when semicore d shells are in the valence. Vacuum lowers the edge at a fixed band count.
 - With `sigma_band_tail`, states with Sigma should lie in the lower half of the way from the

@@ -528,7 +528,7 @@ def test_identities_change_with_the_keys_and_only_then(tmp_path, monkeypatch):
         "compute_mode", "screening_diagrams", "w_series", "n_poles", "eta_ev", "recipe_hash",
         "w0_lr_n_z"}
 
-    assert BAND_TAIL_SCHEME == 3
+    assert BAND_TAIL_SCHEME == 4
     # Sigma sweep checkpoint binds BOTH w_band_tail, sigma_band_tail, and number_bands_sigma.
     keys = dict(band_tail_scheme=BAND_TAIL_SCHEME, w_band_tail=True, sigma_band_tail=True)
     assert {k: ids["both"]["sweep"][k] for k in keys} == keys
@@ -558,6 +558,65 @@ def test_a_config_without_the_fields_has_no_tail():
     assert band_tail_identity(None) == {} and band_tail_identity(NS()) == {}
     assert band_tail_identity(None, sigma_sum=False) == {}
     assert band_tail_stamp(NS(screening=NS(), sigma=NS())) is None
+
+
+def test_finish_after_forces_registers_files_and_releases_vq_spill(tmp_path, monkeypatch):
+    """P2-5: _finish_after_forces registers written force files in report.files and releases V_q spills."""
+    from types import SimpleNamespace
+    from common import collectives as _coll
+    from gw import gw_jax
+
+    rpa_file = tmp_path / "rpa_forces.dat"
+    dens_file = tmp_path / "gw_density_forces.dat"
+    rpa_file.write_text("# rpa forces\n", encoding="utf-8")
+    dens_file.write_text("# density forces\n", encoding="utf-8")
+
+    released = []
+    monkeypatch.setattr(_coll, "release_host_spill", lambda obj: released.append(obj))
+    monkeypatch.setattr(_coll, "process_rank", lambda: 0)
+    monkeypatch.setattr(gw_jax, "_close_timing", lambda *_a, **_k: 1.25)
+
+    recorded_files = []
+    finished = []
+
+    class _FakeReport:
+        path = str(tmp_path / "gwjax.out")
+
+        def timings(self, *_a, **_k):
+            pass
+
+        def warnings(self):
+            pass
+
+        def files(self, rows):
+            recorded_files.extend(rows)
+
+        def finish(self, *, wall=None):
+            finished.append(wall)
+
+    fake_spill = object()
+    fake_vq = SimpleNamespace(values=fake_spill)
+    fake_isdf = SimpleNamespace(V_qmunu=fake_vq)
+    fake_cfg = SimpleNamespace(
+        restart=False,
+        paths=SimpleNamespace(wfn_file=str(tmp_path / "WFN.h5"), centroids_file=str(tmp_path / "c.h5")),
+        forces=SimpleNamespace(rpa=True, density_file="eigenvectors.h5", only=True),
+        input_dir=str(tmp_path),
+    )
+    fake_args = SimpleNamespace(input=str(tmp_path / "lorrax.in"))
+
+    rc = gw_jax._finish_after_forces(
+        0.0, 0.0, SimpleNamespace(rank=0), lambda *_a: None, _FakeReport(),
+        args=fake_args, config=fake_cfg, input_dir=str(tmp_path),
+        tensors_filename=None, V_q=fake_vq, isdf=fake_isdf,
+    )
+    assert rc == 0
+    assert finished == [1.25]
+    assert fake_spill in released
+    assert fake_isdf.V_qmunu is None
+    written_paths = {p for _role, state, p in recorded_files if state == "written"}
+    assert str(rpa_file) in written_paths
+    assert str(dens_file) in written_paths
 
 
 # ---------------------------------------------------------------------------
