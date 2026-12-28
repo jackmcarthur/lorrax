@@ -33,6 +33,7 @@ import jax.numpy as jnp
 
 from .lattice_rows import (_action_parts, _checked_lattice, _checked_rows,
                            flat_cell_key,
+                           lattice_integer_action,
                            rows_of_cells)
 
 #: A service is independently installable and imports no ``common.log``: it logs on the
@@ -2420,3 +2421,967 @@ def symmetrize_scalar_fft_field(field, sym):
         acc += term
     acc /= float(perm.shape[0])
     return acc.astype(val.dtype, copy=False).reshape(val.shape)
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Band-tail 16-component tensor symmetrizers & Wyckoff atom/sphere orbits
+# ─────────────────────────────────────────────────────────────────────────
+
+#: Symmetric rank-2 index pairs matching ``gw.band_tail_moments._PAIRS`` (unscaled).
+_BAND_TAIL_PAIRS: tuple[tuple[int, int], ...] = (
+    (0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2),
+)
+
+
+def band_tail_orbital_rep(O_s) -> np.ndarray:
+    r"""Canonical 16-component Cartesian representation ``M(O_s)`` of ``ORBITAL_FUNCTIONS``.
+
+    ``ORBITAL_FUNCTIONS`` (16 entries in ``gw.band_tail_moments`` order) decomposes as::
+
+        [0: scalar, 1: scalar, 2..4: polar vector (O_s), 5: scalar,
+         6..8: polar vector (O_s), 9..14: unscaled symmetric rank-2 D2(O_s), 15: scalar]
+
+    with ``_PAIRS = ((0,0), (0,1), (0,2), (1,1), (1,2), (2,2))`` and
+
+    .. math::
+        D^{(2)}(O)_{(a,b),(c,d)} =
+        \begin{cases}
+            O_{ac} O_{bc}, & c = d, \\
+            O_{ac} O_{bd} + O_{ad} O_{bc}, & c < d.
+        \end{cases}
+
+    The left 5-component block is ``M_L(O_s) = M(O_s)[..., :5, :5]``.  Because
+    ``D2(O)`` uses the unscaled symmetric basis, it satisfies
+    ``D2(O)^T W D2(O) = W`` with ``W = diag(1, 2, 2, 1, 2, 1)`` (non-orthogonal
+    when ``O`` mixes diagonal and off-diagonal pairs, e.g. hexagonal rotations).
+
+    Parameters
+    ----------
+    O_s : array_like, shape ``(..., 3, 3)``
+        Forward Cartesian rotation matrix (or batch of matrices), e.g.
+        ``sym.cartesian_action(np.arange(n_spatial), axial=False, time_odd=False)``.
+
+    Returns
+    -------
+    M : ``np.ndarray``, shape ``(..., 16, 16)``, ``float64``
+    """
+    O = np.asarray(O_s, dtype=np.float64)
+    if O.ndim < 2 or O.shape[-2:] != (3, 3):
+        raise ValueError(
+            f"band_tail_orbital_rep: O_s must have shape (..., 3, 3); got {O.shape}."
+        )
+    if not np.all(np.isfinite(O)):
+        raise ValueError("band_tail_orbital_rep: O_s contains non-finite values.")
+    lead = O.shape[:-2]
+    M = np.zeros(lead + (16, 16), dtype=np.float64)
+    M[..., 0, 0] = 1.0
+    M[..., 1, 1] = 1.0
+    M[..., 2:5, 2:5] = O
+    M[..., 5, 5] = 1.0
+    M[..., 6:9, 6:9] = O
+    for p, (a, b) in enumerate(_BAND_TAIL_PAIRS):
+        for q, (c, d) in enumerate(_BAND_TAIL_PAIRS):
+            if c == d:
+                M[..., 9 + p, 9 + q] = O[..., a, c] * O[..., b, c]
+            else:
+                M[..., 9 + p, 9 + q] = (
+                    O[..., a, c] * O[..., b, d] + O[..., a, d] * O[..., b, c]
+                )
+    M[..., 15, 15] = 1.0
+    return M
+
+
+def _checked_band_tail_fft_grid(fft_grid, who: str) -> np.ndarray:
+    fg = np.asarray(fft_grid)
+    if fg.dtype.kind not in "iu" or fg.size != 3:
+        raise ValueError(
+            f"{who}: fft_grid must contain three positive integers; got {fft_grid!r}."
+        )
+    fg = fg.reshape(3).astype(np.int64)
+    if int(fg.min()) < 1:
+        raise ValueError(
+            f"{who}: fft_grid extents must be positive; got {fg.tolist()}."
+        )
+    if int(fg[0]) * int(fg[1]) * int(fg[2]) >= (1 << 31):
+        raise ValueError(
+            f"{who}: fft_grid {fg.tolist()} exceeds int32 flat index capacity."
+        )
+    return fg
+
+
+def _band_tail_spatial_grid_action(sym, fft_grid, who: str):
+    """Validate spatial ops and build exact integer pullback & forward grid actions."""
+    fg = _checked_band_tail_fft_grid(fft_grid, who)
+    spatial_raw = np.asarray(sym.sym_matrices)
+    if (spatial_raw.ndim != 3 or spatial_raw.shape[1:] != (3, 3)
+            or spatial_raw.shape[0] < 1
+            or not np.all(np.isfinite(spatial_raw))
+            or not np.array_equal(spatial_raw, np.rint(spatial_raw))):
+        raise ValueError(
+            f"{who}: sym.sym_matrices must be finite exact integer (n_spatial, 3, 3) "
+            f"with n_spatial >= 1; got shape {spatial_raw.shape}."
+        )
+    spatial = np.rint(spatial_raw).astype(np.int64)
+    n_spatial = int(spatial.shape[0])
+
+    Rinv = np.rint(np.linalg.inv(spatial.astype(np.float64))).astype(np.int64)
+    eye3 = np.eye(3, dtype=np.int64)
+    for s in range(n_spatial):
+        if (not np.array_equal(spatial[s] @ Rinv[s], eye3)
+                or not np.array_equal(Rinv[s] @ spatial[s], eye3)):
+            raise RuntimeError(
+                f"{who}: spatial op {s} has no exact integer inverse."
+            )
+
+    translations = np.asarray(sym.translations, dtype=np.float64)
+    if translations.ndim != 2 or translations.shape[0] < n_spatial or translations.shape[1] != 3:
+        raise ValueError(
+            f"{who}: sym.translations must cover {n_spatial} spatial rows of length 3; "
+            f"got {translations.shape}."
+        )
+    if not np.all(np.isfinite(translations[:n_spatial])):
+        raise ValueError(f"{who}: sym.translations contains non-finite values.")
+    tau_frac = translations[:n_spatial] / (2.0 * np.pi)
+
+    pull_raw, tau_grid, pull_rot_ok, tau_res = _action_parts(fg, spatial, tau_frac)
+    fwd_raw, _, fwd_rot_ok, _ = _action_parts(fg, Rinv, tau_frac)
+    if not bool(pull_rot_ok.all()) or not bool(fwd_rot_ok.all()):
+        bad_arr = np.flatnonzero(~(pull_rot_ok & fwd_rot_ok))
+        bad_s = int(bad_arr[0])
+        raise RuntimeError(
+            f"{who}: spatial op {bad_s} does not preserve FFT grid {fg.tolist()} "
+            "(N_a * M[s, a, b] must be divisible by N_b for both M and inv(M))."
+        )
+    bad_tau = np.argwhere(tau_res > FFT_GRID_TAU_STEP_TOL)
+    if bad_tau.size:
+        bad_s, bad_ax = (int(v) for v in bad_tau[0])
+        raise RuntimeError(
+            f"{who}: fractional translation for spatial op {bad_s}, axis {bad_ax} is "
+            f"not commensurate with FFT grid {fg.tolist()} "
+            f"(residual {tau_res[bad_s, bad_ax]:.6e} > {FFT_GRID_TAU_STEP_TOL:.1e})."
+        )
+
+    pull_coeffs = (pull_raw % fg[None, :, None]).astype(np.int32)
+    pull_shifts = (
+        (-np.einsum("sab,sb->sa", pull_raw, tau_grid)) % fg[None, :]
+    ).astype(np.int32)
+    fwd_coeffs = (fwd_raw % fg[None, :, None]).astype(np.int32)
+    fwd_shifts = (tau_grid % fg[None, :]).astype(np.int32)
+    return (
+        fg, spatial, Rinv, tau_frac, tau_grid,
+        pull_raw, fwd_raw, pull_coeffs, pull_shifts, fwd_coeffs, fwd_shifts,
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _device_band_tail_symmetrize(grid_shape: tuple[int, int, int], out_sharding=None):
+    """Cached zero-table ``lax.scan`` tensor symmetrizer on ``(B, 5, 16, n_r)`` (O(1) HLO).
+
+    Computes integer affine grid indices on the fly inside ``lax.scan`` (zero
+    ``(n_spatial, n_r)`` GPU int32 table) and applies ``left_mat @ G[..., idx] @ right_mat``
+    for each spatial operation.
+    """
+    nx, ny, nz = (int(v) for v in grid_shape)
+    nyz = ny * nz
+
+    def _run(flat, coeffs, shifts, left_mats, right_mats):
+        flat_c = flat.astype(jnp.float64)
+        ix = jnp.arange(nx, dtype=jnp.int32)[:, None, None]
+        iy = jnp.arange(ny, dtype=jnp.int32)[None, :, None]
+        iz = jnp.arange(nz, dtype=jnp.int32)[None, None, :]
+
+        def step(acc, op):
+            coeff, shift, lmat, rmat = op
+            ox = (coeff[0, 0] * ix + coeff[0, 1] * iy + coeff[0, 2] * iz + shift[0]) % nx
+            oy = (coeff[1, 0] * ix + coeff[1, 1] * iy + coeff[1, 2] * iz + shift[1]) % ny
+            oz = (coeff[2, 0] * ix + coeff[2, 1] * iy + coeff[2, 2] * iz + shift[2]) % nz
+            idx = (ox * nyz + oy * nz + oz).reshape(-1)
+            gathered = jnp.take(flat_c, idx, axis=-1)
+            tmp = jnp.einsum("ik,bklr->bilr", lmat, gathered)
+            term = jnp.einsum("bilr,lj->bijr", tmp, rmat)
+            return acc + term, None
+
+        acc, _ = jax.lax.scan(
+            step,
+            jnp.zeros_like(flat_c),
+            (coeffs, shifts, left_mats, right_mats),
+        )
+        return (acc / jnp.asarray(coeffs.shape[0], dtype=jnp.float64)).astype(flat.dtype)
+
+    return jax.jit(_run, out_shardings=out_sharding) if out_sharding is not None else jax.jit(_run)
+
+
+def _apply_band_tail_symmetrizer(tensor, sym, fft_grid, *, dual: bool, who: str):
+    """Shared primal/dual Reynolds symmetrizer over spatial symmetry rows."""
+    on_device = isinstance(tensor, (jax.Array, jax.core.Tracer))
+    val = tensor if on_device else np.asarray(tensor)
+    if np.issubdtype(np.dtype(val.dtype), np.complexfloating):
+        raise TypeError(
+            f"{who}: input must be real-valued (float), not complex dtype {val.dtype}."
+        )
+    if val.ndim < 3 or val.shape[-3:-1] != (5, 16):
+        raise ValueError(
+            f"{who}: input must have shape (..., 5, 16, n_r); got {val.shape}."
+        )
+    fg = _checked_band_tail_fft_grid(fft_grid, who)
+    nx, ny, nz = int(fg[0]), int(fg[1]), int(fg[2])
+    n_r = nx * ny * nz
+    if int(val.shape[-1]) != n_r:
+        raise ValueError(
+            f"{who}: trailing n_r={val.shape[-1]} does not match "
+            f"prod(fft_grid)={n_r} for fft_grid={fg.tolist()}."
+        )
+
+    spatial_raw = np.asarray(sym.sym_matrices)
+    n_spatial = int(spatial_raw.shape[0]) if spatial_raw.ndim == 3 else 0
+    if n_spatial == 1:
+        t0 = np.asarray(sym.translations[0], dtype=np.float64)
+        if (np.array_equal(spatial_raw[0], np.eye(3, dtype=spatial_raw.dtype))
+                and not np.any(np.abs(t0) > 1.0e-12)):
+            return val
+
+    (
+        _, _, _, _, _, _, _,
+        pull_coeffs, pull_shifts, fwd_coeffs, fwd_shifts,
+    ) = _band_tail_spatial_grid_action(sym, fg, who)
+
+    rows = np.arange(n_spatial, dtype=np.int32)
+    O_s = np.asarray(
+        sym.cartesian_action(rows, axial=False, time_odd=False),
+        dtype=np.float64,
+    )
+    M = band_tail_orbital_rep(O_s)                           # (n_spatial, 16, 16)
+    M_L = np.ascontiguousarray(M[:, :5, :5])                 # (n_spatial, 5, 5)
+
+    if not dual:
+        # Primal: (1/n_s) sum_s M_L(O_s) @ theta(..., p_s(r)) @ M(O_s).T
+        coeffs, shifts = pull_coeffs, pull_shifts
+        left_mats = M_L
+        right_mats = np.ascontiguousarray(np.swapaxes(M, -1, -2))
+    else:
+        # Exact algebraic dual of primal:
+        #   (1/n_s) sum_s M_L(O_s).T @ pull(..., p_s^{-1}(r)) @ M(O_s)
+        # For any space group with t = s^{-1} (O_t = O_s^T, p_t = p_s^{-1}),
+        # this equals (1/n_s) sum_t M_L(O_t) @ pull(..., p_t(r)) @ M(O_t.T)
+        # AND remains the exact <1e-14 Frobenius adjoint even under R_cart rounding.
+        coeffs, shifts = fwd_coeffs, fwd_shifts
+        left_mats = np.ascontiguousarray(np.swapaxes(M_L, -1, -2))
+        right_mats = np.ascontiguousarray(M)
+
+    flat = val if val.ndim == 4 else val.reshape((-1, 5, 16, n_r))
+    grid_shape = (nx, ny, nz)
+
+    if on_device:
+        field_sh = getattr(val, "sharding", None)
+        if (not isinstance(val, jax.core.Tracer)
+                and isinstance(field_sh, jax.sharding.NamedSharding)):
+            from jax.sharding import NamedSharding, PartitionSpec as P
+            from lxkit import device_put_process_local
+            rep = NamedSharding(field_sh.mesh, P())
+            flat_sh = getattr(flat, "sharding", None)
+            out_flat_sh = flat_sh if isinstance(flat_sh, NamedSharding) else rep
+            out_flat = _device_band_tail_symmetrize(grid_shape, out_flat_sh)(
+                flat,
+                device_put_process_local(coeffs, rep),
+                device_put_process_local(shifts, rep),
+                device_put_process_local(left_mats, rep),
+                device_put_process_local(right_mats, rep),
+            )
+            out = out_flat.reshape(val.shape)
+            return jax.lax.with_sharding_constraint(out, field_sh)
+        out_flat = _device_band_tail_symmetrize(grid_shape)(
+            flat,
+            jnp.asarray(coeffs),
+            jnp.asarray(shifts),
+            jnp.asarray(left_mats),
+            jnp.asarray(right_mats),
+        )
+        return out_flat.reshape(val.shape)
+
+    flat_c = flat.astype(np.float64, copy=False)
+    acc = np.zeros_like(flat_c, dtype=np.float64)
+    nyz = ny * nz
+    ix = np.arange(nx, dtype=np.int64)[:, None, None]
+    iy = np.arange(ny, dtype=np.int64)[None, :, None]
+    iz = np.arange(nz, dtype=np.int64)[None, None, :]
+    c64 = coeffs.astype(np.int64)
+    s64 = shifts.astype(np.int64)
+    for s in range(n_spatial):
+        ox = (c64[s, 0, 0] * ix + c64[s, 0, 1] * iy + c64[s, 0, 2] * iz + s64[s, 0]) % nx
+        oy = (c64[s, 1, 0] * ix + c64[s, 1, 1] * iy + c64[s, 1, 2] * iz + s64[s, 1]) % ny
+        oz = (c64[s, 2, 0] * ix + c64[s, 2, 1] * iy + c64[s, 2, 2] * iz + s64[s, 2]) % nz
+        idx = (ox * nyz + oy * nz + oz).reshape(-1)
+        gathered = flat_c[..., idx]
+        tmp = np.einsum("ik,bklr->bilr", left_mats[s], gathered)
+        acc += np.einsum("bilr,lj->bijr", tmp, right_mats[s])
+    acc /= float(n_spatial)
+    return acc.astype(val.dtype, copy=False).reshape(val.shape)
+
+
+def symmetrize_band_tail_theta(theta_star, sym, fft_grid):
+    r"""Primal band-tail ``theta`` Reynolds symmetrizer over spatial symmetry operations.
+
+    Evaluates
+
+    .. math::
+        \bar{\Theta}(\mathbf{r}) = \frac{1}{n_{\mathrm{spatial}}}
+        \sum_{s=0}^{n_{\mathrm{spatial}}-1}
+        M_L(O_s)\,\Theta_{\mathrm{star}}\big(p_s(\mathbf{r})\big)\,M(O_s)^T
+
+    on an array of shape ``(..., 5, 16, n_r)`` (NumPy host or JAX device array;
+    preserves ``NamedSharding`` and short-circuits on trivial identity ``n_spatial == 1``).
+    Uses on-the-fly integer affine pullbacks inside ``lax.scan`` with zero
+    ``(n_spatial, n_r)`` GPU permutation tables.
+    """
+    return _apply_band_tail_symmetrizer(
+        theta_star, sym, fft_grid, dual=False, who="symmetrize_band_tail_theta",
+    )
+
+
+def symmetrize_band_tail_pull(pull_table, sym, fft_grid):
+    r"""Exact non-orthogonal dual band-tail ``pull`` symmetrizer.
+
+    Exact Frobenius adjoint of :func:`symmetrize_band_tail_theta` under the
+    Euclidean inner product ``<P, T> = sum_{I,J,r} P[I,J,r] T[I,J,r]``:
+
+    .. math::
+        (\mathcal{S}_{\mathrm{pull}} P)(\mathbf{r})
+        = \frac{1}{n_{\mathrm{spatial}}} \sum_{t=0}^{n_{\mathrm{spatial}}-1}
+        M_L(O_t)\,P\big(p_t(\mathbf{r})\big)\,M(O_t^T),
+
+    using the **untransposed** ``M(O_t^T)`` on the right (critical because
+    ``D2(O)`` is non-orthogonal on non-axis-aligned rotations such as hexagonal
+    ``C_3``/``C_6``).  Accepts ``(..., 5, 16, n_r)`` NumPy or JAX arrays and
+    preserves ``NamedSharding``.
+    """
+    return _apply_band_tail_symmetrizer(
+        pull_table, sym, fft_grid, dual=True, who="symmetrize_band_tail_pull",
+    )
+
+
+def _infer_uniform_kgrid(sym, wfn, kpts: np.ndarray) -> np.ndarray | None:
+    """Resolve ``(3,) int64`` k-grid extents from ``wfn``, ``sym``, or ``kpts``."""
+    candidates = []
+    if wfn is not None and getattr(wfn, "kgrid", None) is not None:
+        candidates.append(getattr(wfn, "kgrid"))
+    for attr in ("_q_map_grid", "kgrid"):
+        val = getattr(sym, attr, None)
+        if val is not None:
+            candidates.append(val)
+    kvecs_int = getattr(sym, "kvecs_asints", None)
+    if kvecs_int is not None:
+        kv = np.asarray(kvecs_int)
+        if kv.ndim == 2 and kv.shape == kpts.shape and kv.dtype.kind in "iu" and kv.shape[0] > 0:
+            candidates.append(np.max(kv, axis=0) + 1)
+    for cand in candidates:
+        arr = np.asarray(cand)
+        if arr.size == 3 and arr.dtype.kind in "iu":
+            kg = arr.reshape(3).astype(np.int64)
+            if int(kg.min()) >= 1 and int(np.prod(kg)) == int(kpts.shape[0]):
+                return kg
+    # Fallback: infer per-axis counts from uniform periodic gaps of unfolded_kpts.
+    rel = np.mod(kpts - kpts[0:1, :], 1.0)
+    rel = np.where(rel > 1.0 - 2.0e-4, 0.0, rel)
+    kg = np.empty(3, dtype=np.int64)
+    for ax in range(3):
+        u = np.sort(rel[:, ax])
+        kg[ax] = 1 + int(np.count_nonzero(np.diff(u) > 2.0e-4))
+    if int(kg.min()) >= 1 and int(np.prod(kg)) == int(kpts.shape[0]):
+        return kg
+    return None
+
+
+def can_symmetrize_band_tail_k(sym, fft_grid, wfn=None) -> tuple[bool, str]:
+    """Canonical readiness gate for IBZ k-star symmetrization of band-tail tables.
+
+    Checks:
+      1. ``sym is not None``, ``n_spatial > 1``, and ``sym.parent_k_domain != "full_bz"``.
+      2. ``sym.sym_mats_k[:n_spatial]`` (and ``-I`` when TRS is active) maps
+         ``sym.unfolded_kpts`` onto itself via exact integer
+         :func:`lattice_integer_action` (rejects shifted non-G-closed k-grids).
+      3. FFT-grid commensurability (``N_a * M_{s,ab} % N_b == 0`` for both ``M``
+         and ``inv(M)``, integer ``tau_s * N`` within :data:`FFT_GRID_TAU_STEP_TOL`,
+         and spatial affine group closure on the FFT box).
+      4. If ``wfn is not None``: ``len(sym.validate_atomic_symmetries(wfn)) == 0``.
+
+    Returns
+    -------
+    ``(ok, reason)`` : ``tuple[bool, str]``
+        ``(True, "")`` when ready; ``(False, <diagnostic>)`` otherwise.
+    """
+    if sym is None:
+        return False, "sym is None"
+    if getattr(sym, "parent_k_domain", None) == "full_bz":
+        return False, "sym.parent_k_domain is 'full_bz'"
+
+    sym_mats_attr = getattr(sym, "sym_matrices", None)
+    if sym_mats_attr is None:
+        return False, "sym has no sym_matrices"
+    spatial_raw = np.asarray(sym_mats_attr)
+    if (spatial_raw.ndim != 3 or spatial_raw.shape[1:] != (3, 3)
+            or not np.all(np.isfinite(spatial_raw))
+            or not np.array_equal(spatial_raw, np.rint(spatial_raw))):
+        return False, f"sym.sym_matrices must be finite integer (n, 3, 3); got {spatial_raw.shape}"
+    n_spatial_attr = getattr(sym, "n_spatial", None)
+    n_spatial = int(spatial_raw.shape[0])
+    if n_spatial_attr is not None and int(n_spatial_attr) != n_spatial:
+        return False, f"sym.n_spatial={int(n_spatial_attr)} disagrees with len(sym_matrices)={n_spatial}"
+    if n_spatial <= 1:
+        return False, f"n_spatial={n_spatial} <= 1"
+
+    # Check 2: exact integer k-grid closure under sym_mats_k[:n_spatial] (and -I under TRS).
+    sym_mats_k_attr = getattr(sym, "sym_mats_k", None)
+    unfolded_attr = getattr(sym, "unfolded_kpts", None)
+    if sym_mats_k_attr is None or unfolded_attr is None:
+        return False, "sym is missing sym_mats_k or unfolded_kpts"
+    mats_k_raw = np.asarray(sym_mats_k_attr)
+    if (mats_k_raw.ndim != 3 or mats_k_raw.shape[0] < n_spatial or mats_k_raw.shape[1:] != (3, 3)
+            or not np.all(np.isfinite(mats_k_raw[:n_spatial]))
+            or not np.array_equal(mats_k_raw[:n_spatial], np.rint(mats_k_raw[:n_spatial]))):
+        return False, f"sym.sym_mats_k[:n_spatial] must be finite integer ({n_spatial}, 3, 3)"
+    ops_k = np.rint(mats_k_raw[:n_spatial]).astype(np.int64)
+
+    kpts = np.asarray(unfolded_attr, dtype=np.float64)
+    if kpts.ndim != 2 or kpts.shape[0] == 0 or kpts.shape[1] != 3 or not np.all(np.isfinite(kpts)):
+        return False, f"sym.unfolded_kpts must be finite nonempty (nk, 3); got {kpts.shape}"
+    kgrid = _infer_uniform_kgrid(sym, wfn, kpts)
+    if kgrid is None:
+        return False, f"sym.unfolded_kpts (n={kpts.shape[0]}) does not form a uniform 3D k-grid"
+    k0 = kpts[0]
+    rel_k = (kpts - k0[None, :]) * kgrid[None, :]
+    rel_k_int = np.rint(rel_k).astype(np.int64)
+    if float(np.max(np.abs(rel_k - rel_k_int))) > 1.0e-5:
+        return False, f"sym.unfolded_kpts deviates from uniform k-grid {kgrid.tolist()}"
+    if np.unique(flat_cell_key(rel_k_int % kgrid[None, :], kgrid)).size != int(kpts.shape[0]):
+        return False, f"sym.unfolded_kpts does not cover all points of k-grid {kgrid.tolist()}"
+
+    trs_active = bool(getattr(sym, "trs_allowed", False))
+    if not trs_active:
+        sym_idx_k = getattr(sym, "sym_idx_k", None)
+        if sym_idx_k is not None and np.any(np.asarray(sym_idx_k) >= n_spatial):
+            trs_active = True
+    if trs_active:
+        ops_k_check = np.concatenate(
+            [ops_k, (-np.eye(3, dtype=np.int64))[None, :, :]], axis=0
+        )
+    else:
+        ops_k_check = ops_k
+    tau_k_shift = np.mod(np.einsum("sab,b->sa", ops_k_check, k0) - k0[None, :], 1.0)
+    try:
+        _, _, ok_k = lattice_integer_action(
+            kgrid, ops_k_check, tau_k_shift, tau_step_tol=1.0e-5,
+        )
+    except ValueError as exc:
+        return False, str(exc)
+    if not bool(ok_k.all()):
+        bad_idx = int(np.flatnonzero(~ok_k)[0])
+        if trs_active and bad_idx == n_spatial:
+            return False, (
+                f"k-grid {kgrid.tolist()} with shift k0={k0.tolist()} is not closed "
+                "under time reversal (-I)"
+            )
+        return False, (
+            f"k-grid {kgrid.tolist()} with shift k0={k0.tolist()} is not closed "
+            f"under sym_mats_k[{bad_idx}]"
+        )
+
+    # Check 3: FFT-grid commensurability, spatial affine group closure, and Cartesian action.
+    try:
+        fg, spatial, Rinv, _, tau_grid, *_ = _band_tail_spatial_grid_action(
+            sym, fft_grid, "can_symmetrize_band_tail_k",
+        )
+    except (ValueError, RuntimeError, AttributeError) as exc:
+        return False, str(exc)
+
+    common_den = int(np.lcm.reduce(fg))
+    tau_common = (
+        (tau_grid % fg[None, :]) * (common_den // fg)[None, :]
+    ) % common_den
+    affine_rows: dict[tuple[tuple[int, ...], tuple[int, ...]], int] = {}
+    for row in range(n_spatial):
+        key = (
+            tuple(int(x) for x in spatial[row].ravel()),
+            tuple(int(x) for x in tau_common[row]),
+        )
+        if key in affine_rows:
+            return False, (
+                f"duplicate spatial affine operation between rows {affine_rows[key]} and {row}"
+            )
+        affine_rows[key] = row
+    eye_key = (tuple(int(x) for x in np.eye(3, dtype=np.int64).ravel()), (0, 0, 0))
+    if eye_key not in affine_rows:
+        return False, "spatial symmetry table does not contain the identity operation"
+    for g in range(n_spatial):
+        for h in range(n_spatial):
+            prod_s = spatial[h] @ spatial[g]
+            prod_t = (tau_common[g] + Rinv[g] @ tau_common[h]) % common_den
+            prod_key = (
+                tuple(int(x) for x in prod_s.ravel()),
+                tuple(int(x) for x in prod_t),
+            )
+            if prod_key not in affine_rows:
+                return False, (
+                    f"spatial symmetry rows do not form a closed group on FFT grid "
+                    f"{fg.tolist()} (product g={g}, h={h} missing)"
+                )
+
+    try:
+        O_s = np.asarray(
+            sym.cartesian_action(np.arange(n_spatial, dtype=np.int32), axial=False, time_odd=False),
+            dtype=np.float64,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, f"sym.cartesian_action failed: {exc}"
+    if O_s.shape != (n_spatial, 3, 3) or not np.all(np.isfinite(O_s)):
+        return False, f"sym.cartesian_action returned invalid table of shape {O_s.shape}"
+
+    # Check 4: atomic symmetry validation when wfn is provided.
+    if wfn is not None:
+        failures = sym.validate_atomic_symmetries(wfn)
+        if len(failures) != 0:
+            return False, f"validate_atomic_symmetries failed ({len(failures)}): {failures[0]}"
+
+    return True, ""
+
+
+@dataclasses.dataclass(frozen=True)
+class WyckoffAtomOrbits:
+    """Wyckoff orbit decomposition and exact integer spatial action for crystal atoms.
+
+    Every spatial operation ``s`` maps atom ``b`` to ``a = atom_map[s, b] = g_s(b)``
+    with exact integer lattice wrap ``wrap_L[s, b]`` satisfying::
+
+        M_s^{-1} @ tau_b + tau_s == tau_{atom_map[s, b]} + wrap_L[s, b]
+
+    where ``M_s = sym.sym_matrices[s]``, ``M_s^{-1} = Rinv[s]``, and
+    ``tau_s = sym.translations[s] / (2 * pi)``.
+    """
+
+    rep_of_atom: np.ndarray          # (N_at,) int32 — Wyckoff representative index a0
+    op_from_rep: np.ndarray          # (N_at,) int32 — spatial op t mapping a0 -> a
+    L_from_rep: np.ndarray           # (N_at, 3) int32 — integer wrap wrap_L[t, a0]
+    reps: tuple[int, ...]            # distinct Wyckoff representative indices (sorted)
+    atom_map: np.ndarray             # (n_spatial, N_at) int32 — g_s(b)
+    inv_atom_map: np.ndarray         # (n_spatial, N_at) int32 — g_s^{-1}(a)
+    wrap_L: np.ndarray               # (n_spatial, N_at, 3) int32 — exact integer wrap L_{s,b}
+    fft_grid: tuple[int, int, int]   # commensurate FFT grid (nx, ny, nz)
+    Rinv: np.ndarray                 # (n_spatial, 3, 3) int64 — M_s^{-1}
+    fwd_action: np.ndarray           # (n_spatial, 3, 3) int64 — unreduced N_a * Rinv[s,a,b] // N_b
+    tau_grid: np.ndarray             # (n_spatial, 3) int64 — unreduced rint(N_a * tau_frac[s,a])
+
+    @property
+    def n_spatial(self) -> int:
+        return int(self.atom_map.shape[0])
+
+    @property
+    def n_atoms(self) -> int:
+        return int(self.atom_map.shape[1])
+
+
+def build_wyckoff_atom_orbits(
+    sym,
+    atom_crys,
+    atom_z,
+    fft_grid,
+    *,
+    tol: float = 1.0e-5,
+) -> WyckoffAtomOrbits:
+    """Partition crystal atoms into Wyckoff orbits under ``sym`` on ``fft_grid``.
+
+    Uses only the ``n_spatial`` spatial operations ``sym.sym_matrices[:n_spatial]``
+    and ``sym.translations[:n_spatial] / (2*pi)``.  Certifies that every spatial
+    operation bijects atoms within each species ``atom_z`` and records the exact
+    integer lattice wrap ``wrap_L[s, b]`` obeying
+    ``M_s^{-1} tau_b + tau_s = tau_{g_s(b)} + wrap_L[s, b]``.
+    """
+    fg, spatial, Rinv, tau_frac, tau_grid, _, fwd_raw, *_ = (
+        _band_tail_spatial_grid_action(sym, fft_grid, "build_wyckoff_atom_orbits")
+    )
+    n_spatial = int(spatial.shape[0])
+
+    pos = np.asarray(atom_crys, dtype=np.float64)
+    species = np.asarray(atom_z)
+    if pos.ndim != 2 or pos.shape[1] != 3 or not np.all(np.isfinite(pos)):
+        raise ValueError(
+            f"build_wyckoff_atom_orbits: atom_crys must be finite (N_at, 3); got {pos.shape}."
+        )
+    n_at = int(pos.shape[0])
+    if species.ndim != 1 or species.shape[0] != n_at:
+        raise ValueError(
+            f"build_wyckoff_atom_orbits: atom_z must have shape ({n_at},); got {species.shape}."
+        )
+
+    if n_at == 0:
+        return WyckoffAtomOrbits(
+            rep_of_atom=np.empty(0, dtype=np.int32),
+            op_from_rep=np.empty(0, dtype=np.int32),
+            L_from_rep=np.empty((0, 3), dtype=np.int32),
+            reps=(),
+            atom_map=np.empty((n_spatial, 0), dtype=np.int32),
+            inv_atom_map=np.empty((n_spatial, 0), dtype=np.int32),
+            wrap_L=np.empty((n_spatial, 0, 3), dtype=np.int32),
+            fft_grid=(int(fg[0]), int(fg[1]), int(fg[2])),
+            Rinv=Rinv.copy(),
+            fwd_action=fwd_raw.copy(),
+            tau_grid=tau_grid.copy(),
+        )
+
+    tol_f = float(tol)
+    atom_map = np.empty((n_spatial, n_at), dtype=np.int32)
+    inv_atom_map = np.empty((n_spatial, n_at), dtype=np.int32)
+    wrap_L = np.empty((n_spatial, n_at, 3), dtype=np.int32)
+
+    species_indices: dict[object, np.ndarray] = {}
+    for sp in np.unique(species):
+        species_indices[sp.item() if hasattr(sp, "item") else sp] = np.flatnonzero(species == sp)
+
+    for s in range(n_spatial):
+        images = pos @ Rinv[s].T + tau_frac[s][None, :]
+        used = np.zeros(n_at, dtype=bool)
+        for sp_key, idx_sp in species_indices.items():
+            ref = pos[idx_sp]                                # (n_sp, 3)
+            img = images[idx_sp]                             # (n_sp, 3)
+            # diff[i, j] = img[i] - ref[j]; L = rint(diff), residual = |diff - L|
+            diff = img[:, None, :] - ref[None, :, :]
+            L_cand = np.rint(diff).astype(np.int64)
+            linf = np.max(np.abs(diff - L_cand), axis=2)     # (n_sp, n_sp)
+            best_j = np.argmin(linf, axis=1)
+            best_err = linf[np.arange(idx_sp.size), best_j]
+            if float(np.max(best_err)) > tol_f:
+                bad_local = int(np.argmax(best_err))
+                bad_atom = int(idx_sp[bad_local])
+                raise ValueError(
+                    f"build_wyckoff_atom_orbits: spatial op {s} maps atom {bad_atom} "
+                    f"(species {sp_key!r}) with residual {float(best_err[bad_local]):.3e} > tol={tol_f:.1e}."
+                )
+            if np.unique(best_j).size != best_j.size:
+                # Deterministic greedy matching fallback for nearly coincident sites.
+                matched_local = np.empty(idx_sp.size, dtype=np.int64)
+                taken = np.zeros(idx_sp.size, dtype=bool)
+                for li in range(idx_sp.size):
+                    free = np.flatnonzero(~taken)
+                    j_rel = int(np.argmin(linf[li, free]))
+                    j_pick = int(free[j_rel])
+                    if float(linf[li, j_pick]) > tol_f:
+                        raise ValueError(
+                            f"build_wyckoff_atom_orbits: spatial op {s} does not biject "
+                            f"species {sp_key!r} at atom {int(idx_sp[li])}."
+                        )
+                    taken[j_pick] = True
+                    matched_local[li] = j_pick
+                best_j = matched_local
+            targets = idx_sp[best_j]
+            atom_map[s, idx_sp] = targets.astype(np.int32)
+            wrap_L[s, idx_sp] = L_cand[np.arange(idx_sp.size), best_j].astype(np.int32)
+            used[targets] = True
+        if not bool(np.all(used)):
+            raise ValueError(
+                f"build_wyckoff_atom_orbits: spatial op {s} did not produce a bijection of atoms."
+            )
+        inv_atom_map[s, atom_map[s]] = np.arange(n_at, dtype=np.int32)
+
+    # Identify identity row (preferred op_from_rep for orbit representatives).
+    eye3 = np.eye(3, dtype=np.int64)
+    id_rows = [
+        s for s in range(n_spatial)
+        if np.array_equal(spatial[s], eye3) and not np.any(np.abs(tau_frac[s]) > 1.0e-12)
+    ]
+    id_row = int(id_rows[0]) if id_rows else -1
+
+    # Partition atoms into Wyckoff orbits; canonical rep is lowest atom index in orbit.
+    rep_of_atom = np.empty(n_at, dtype=np.int32)
+    for a in range(n_at):
+        rep_of_atom[a] = int(np.min(atom_map[:, a]))
+    # Validate equivalence classes (consistency under symmetry action).
+    for a in range(n_at):
+        a0 = int(rep_of_atom[a])
+        if not np.all(rep_of_atom[atom_map[:, a]] == a0):
+            raise RuntimeError(
+                f"build_wyckoff_atom_orbits: spatial operations do not partition atoms "
+                f"into consistent Wyckoff orbits at atom {a} (non-group operation list)."
+            )
+    reps = tuple(int(r) for r in np.unique(rep_of_atom))
+
+    op_from_rep = np.empty(n_at, dtype=np.int32)
+    L_from_rep = np.empty((n_at, 3), dtype=np.int32)
+    for a in range(n_at):
+        a0 = int(rep_of_atom[a])
+        if a == a0 and id_row >= 0 and int(atom_map[id_row, a0]) == a0:
+            t = id_row
+        else:
+            hits = np.flatnonzero(atom_map[:, a0] == a)
+            if hits.size == 0:
+                raise RuntimeError(
+                    f"build_wyckoff_atom_orbits: no spatial op maps rep {a0} to atom {a}."
+                )
+            t = int(hits[0])
+        op_from_rep[a] = t
+        L_from_rep[a] = wrap_L[t, a0]
+
+    for arr in (rep_of_atom, op_from_rep, L_from_rep, atom_map, inv_atom_map, wrap_L, Rinv, fwd_raw, tau_grid):
+        arr.setflags(write=False)
+
+    return WyckoffAtomOrbits(
+        rep_of_atom=rep_of_atom,
+        op_from_rep=op_from_rep,
+        L_from_rep=L_from_rep,
+        reps=reps,
+        atom_map=atom_map,
+        inv_atom_map=inv_atom_map,
+        wrap_L=wrap_L,
+        fft_grid=(int(fg[0]), int(fg[1]), int(fg[2])),
+        Rinv=Rinv,
+        fwd_action=fwd_raw,
+        tau_grid=tau_grid,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class SymmetrizedSpheres:
+    """Symmetry-closed per-atom FFT sphere point sets and exact integer permutations.
+
+    Attributes
+    ----------
+    index : ``(N_at, n_s) int32``
+        Wrapped flat C-order FFT grid index of each sphere point (zero-padded for
+        slots ``>= counts[a]``).
+    position : ``(N_at, n_s, 3) float64``
+        Unwrapped crystal coordinates ``m / fft_grid`` of each sphere point
+        (zero-padded for slots ``>= counts[a]``).
+    counts : ``(N_at,) int32``
+        Number of live sphere points per atom (identical for all atoms in a Wyckoff orbit).
+    perm : ``(n_spatial, N_at, n_s) int32``
+        Pullback gather permutation: for spatial op ``s``, atom ``a``, and source
+        atom ``b = orbits.inv_atom_map[s, a]``, ``j = perm[s, a, i]`` satisfies
+        ``m[a, i] == fwd_action[s] @ m[b, j] + tau_grid[s] - grid * wrap_L[s, b]``
+        (and ``index[b, j] == p_s(index[a, i])``) for every live slot ``i < counts[a]``,
+        and ``perm[s, a, i] == i`` on padded slots ``i >= counts[a]``.
+    forward_perm : ``(n_spatial, N_at, n_s) int32``
+        Exact inverse forward-image permutation: for spatial op ``s``, atom ``b``,
+        and target atom ``a = orbits.atom_map[s, b]``, ``i = forward_perm[s, b, j]``
+        satisfies ``perm[s, a, i] == j`` for all ``j in [0, n_s)``.
+    """
+
+    index: np.ndarray
+    position: np.ndarray
+    counts: np.ndarray
+    perm: np.ndarray
+    forward_perm: np.ndarray
+
+
+def symmetrized_sphere_points(
+    orbits: WyckoffAtomOrbits,
+    atom_crys,
+    lattice_bohr,
+    radii,
+    fft_grid,
+) -> SymmetrizedSpheres:
+    """Build symmetry-closed per-atom FFT spheres and exact bijective permutations.
+
+    For each Wyckoff representative ``a0 in orbits.reps``, enumerates all unwrapped
+    integer grid points within ``radii[a0]`` (bohr) of ``atom_crys[a0]`` and closes
+    the set under ``a0``'s site-symmetry group ``G_{a0}`` using exact integer grid
+    arithmetic ``m' = A_s @ m + t_s - N * L_{s,a0}``.  Every other member ``a`` of
+    the orbit is then defined by exact integer action from ``a0`` via
+    ``orbits.op_from_rep[a]`` and ``orbits.L_from_rep[a]``.
+
+    This guarantees identical point counts across every Wyckoff orbit and exact
+    bijective integer permutations ``perm[s, a, :]`` across every spatial symmetry
+    operation (immune to ``1e-16`` radius boundary ties on hex/trigonal grids).
+    """
+    fg = _checked_band_tail_fft_grid(fft_grid, "symmetrized_sphere_points")
+    if tuple(int(x) for x in fg) != tuple(int(x) for x in orbits.fft_grid):
+        raise ValueError(
+            f"symmetrized_sphere_points: fft_grid {fg.tolist()} does not match "
+            f"orbits.fft_grid {list(orbits.fft_grid)}."
+        )
+    _, ny, nz = int(fg[0]), int(fg[1]), int(fg[2])
+    n_spatial = orbits.n_spatial
+    n_at = orbits.n_atoms
+
+    pos = np.asarray(atom_crys, dtype=np.float64)
+    if pos.shape != (n_at, 3) or not np.all(np.isfinite(pos)):
+        raise ValueError(
+            f"symmetrized_sphere_points: atom_crys must have shape ({n_at}, 3); got {pos.shape}."
+        )
+    avec = np.asarray(lattice_bohr, dtype=np.float64)
+    if avec.shape != (3, 3) or not np.all(np.isfinite(avec)):
+        raise ValueError(
+            f"symmetrized_sphere_points: lattice_bohr must be finite (3, 3); got {avec.shape}."
+        )
+    rad_arr = np.asarray(radii, dtype=np.float64)
+    if rad_arr.ndim == 0:
+        rad = np.full(n_at, float(rad_arr), dtype=np.float64)
+    elif rad_arr.shape == (n_at,):
+        rad = rad_arr.copy()
+    else:
+        raise ValueError(
+            f"symmetrized_sphere_points: radii must be scalar or shape ({n_at},); got {rad_arr.shape}."
+        )
+    if n_at > 0 and (not np.all(np.isfinite(rad)) or float(np.min(rad)) < 0.0):
+        raise ValueError("symmetrized_sphere_points: radii must be finite and nonnegative.")
+
+    if n_at == 0:
+        return SymmetrizedSpheres(
+            index=np.empty((0, 0), dtype=np.int32),
+            position=np.empty((0, 0, 3), dtype=np.float64),
+            counts=np.empty(0, dtype=np.int32),
+            perm=np.empty((n_spatial, 0, 0), dtype=np.int32),
+            forward_perm=np.empty((n_spatial, 0, 0), dtype=np.int32),
+        )
+
+    for a in range(n_at):
+        a0 = int(orbits.rep_of_atom[a])
+        if abs(float(rad[a]) - float(rad[a0])) > 1.0e-9:
+            raise ValueError(
+                f"symmetrized_sphere_points: Wyckoff-equivalent atoms {a0} and {a} "
+                f"have inconsistent radii {rad[a0]} vs {rad[a]}."
+            )
+
+    inv_avec = np.linalg.inv(avec)
+    inv_col_norms = np.linalg.norm(inv_avec, axis=0)
+    A = orbits.fwd_action                                    # (n_spatial, 3, 3) int64
+    t_grid = orbits.tau_grid                                 # (n_spatial, 3) int64
+    wrap_L = orbits.wrap_L.astype(np.int64)                  # (n_spatial, N_at, 3) int64
+
+    def _flat_of_m(m_pts: np.ndarray) -> np.ndarray:
+        if m_pts.shape[0] == 0:
+            return np.empty(0, dtype=np.int64)
+        w = m_pts % fg[None, :]
+        return (w[:, 0] * ny + w[:, 1]) * nz + w[:, 2]
+
+    # Step 1: build and site-group-close each Wyckoff representative's sphere.
+    rep_spheres: dict[int, np.ndarray] = {}
+    for a0 in orbits.reps:
+        r0 = float(rad[a0])
+        tau0 = pos[a0]
+        reach = np.ceil(r0 * inv_col_norms * fg).astype(np.int64) + 1
+        centre = np.rint(tau0 * fg).astype(np.int64)
+        m_cand = np.stack(
+            np.meshgrid(
+                *[np.arange(int(c - r), int(c + r) + 1, dtype=np.int64)
+                  for c, r in zip(centre, reach)],
+                indexing="ij",
+            ),
+            axis=-1,
+        ).reshape(-1, 3)
+        d_cart = (m_cand / fg[None, :] - tau0[None, :]) @ avec
+        m_raw = m_cand[np.einsum("ij,ij->i", d_cart, d_cart) <= r0 * r0]
+
+        site_ops = np.flatnonzero(orbits.atom_map[:, a0] == a0)
+        if m_raw.shape[0] == 0:
+            m_closed = np.empty((0, 3), dtype=np.int64)
+        else:
+            pieces = [
+                m_raw @ A[int(s)].T + (t_grid[int(s)] - fg * wrap_L[int(s), a0])[None, :]
+                for s in site_ops
+            ]
+            m_closed = np.unique(np.concatenate(pieces, axis=0), axis=0)
+        flat0 = _flat_of_m(m_closed)
+        if np.unique(flat0).size != flat0.size:
+            raise ValueError(
+                f"GATE band_tail_sphere: got: symmetrized projector sphere of {r0:.2f} bohr "
+                f"for atom {a0} overlaps its own periodic image; want: a sphere inside one cell; "
+                "why: the nonlocal kernel is built per atom; fix: use a larger cell, or set "
+                "w_band_tail = false."
+            )
+        rep_spheres[a0] = m_closed
+
+    # Step 2: define every orbit member's sphere by exact integer action from its rep.
+    m_by_atom: list[np.ndarray] = []
+    flat_by_atom: list[np.ndarray] = []
+    order_by_atom: list[np.ndarray] = []
+    sorted_flat_by_atom: list[np.ndarray] = []
+    counts = np.empty(n_at, dtype=np.int32)
+    for a in range(n_at):
+        a0 = int(orbits.rep_of_atom[a])
+        m0 = rep_spheres[a0]
+        if a == a0:
+            m_a = m0
+        else:
+            t_op = int(orbits.op_from_rep[a])
+            L_rep = orbits.L_from_rep[a].astype(np.int64)
+            m_a = (
+                m0 @ A[t_op].T + (t_grid[t_op] - fg * L_rep)[None, :]
+                if m0.shape[0] > 0 else np.empty((0, 3), dtype=np.int64)
+            )
+        flat_a = _flat_of_m(m_a)
+        if np.unique(flat_a).size != flat_a.size:
+            raise ValueError(
+                f"GATE band_tail_sphere: got: symmetrized projector sphere of {float(rad[a]):.2f} "
+                f"bohr for atom {a} overlaps its own periodic image; want: a sphere inside one cell; "
+                "why: the nonlocal kernel is built per atom; fix: use a larger cell, or set "
+                "w_band_tail = false."
+            )
+        ord_a = np.argsort(flat_a)
+        m_by_atom.append(m_a)
+        flat_by_atom.append(flat_a)
+        order_by_atom.append(ord_a)
+        sorted_flat_by_atom.append(flat_a[ord_a])
+        counts[a] = int(m_a.shape[0])
+
+    n_s = int(counts.max(initial=0))
+    index = np.zeros((n_at, n_s), dtype=np.int32)
+    position = np.zeros((n_at, n_s, 3), dtype=np.float64)
+    fg_f = fg.astype(np.float64)
+    for a in range(n_at):
+        c = int(counts[a])
+        if c > 0:
+            index[a, :c] = flat_by_atom[a].astype(np.int32)
+            position[a, :c] = m_by_atom[a].astype(np.float64) / fg_f[None, :]
+
+    # Step 3: construct and certify exact bijective forward_perm and pullback perm.
+    base_pad = np.arange(n_s, dtype=np.int32)
+    perm = np.broadcast_to(base_pad[None, None, :], (n_spatial, n_at, n_s)).copy()
+    forward_perm = np.broadcast_to(base_pad[None, None, :], (n_spatial, n_at, n_s)).copy()
+
+    for s in range(n_spatial):
+        A_s = A[s]
+        t_s = t_grid[s]
+        for b in range(n_at):
+            a = int(orbits.atom_map[s, b])
+            c = int(counts[b])
+            if c != int(counts[a]):
+                raise RuntimeError(
+                    f"symmetrized_sphere_points: count mismatch between orbit members "
+                    f"b={b} ({c}) and a={a} ({int(counts[a])}) under op {s}."
+                )
+            if c == 0:
+                continue
+            m_img = m_by_atom[b] @ A_s.T + (t_s - fg * wrap_L[s, b])[None, :]
+            flat_img = _flat_of_m(m_img)
+            sf_a = sorted_flat_by_atom[a]
+            pos_hit = np.searchsorted(sf_a, flat_img)
+            pos_c = np.minimum(pos_hit, c - 1)
+            ok = (pos_hit < c) & (sf_a[pos_c] == flat_img)
+            if not bool(np.all(ok)):
+                bad = int(np.flatnonzero(~ok)[0])
+                raise RuntimeError(
+                    f"symmetrized_sphere_points: sphere closure failed for op {s}, "
+                    f"atom {b} -> {a} at point {m_img[bad].tolist()}."
+                )
+            slots = order_by_atom[a][pos_c]
+            if not np.array_equal(m_by_atom[a][slots], m_img):
+                raise RuntimeError(
+                    f"symmetrized_sphere_points: unwrapped integer coordinate mismatch "
+                    f"for op {s}, atom {b} -> {a}."
+                )
+            if np.unique(slots).size != c:
+                raise RuntimeError(
+                    f"symmetrized_sphere_points: non-bijective sphere map for op {s}, "
+                    f"atom {b} -> {a}."
+                )
+            slots_i32 = slots.astype(np.int32)
+            forward_perm[s, b, :c] = slots_i32
+            perm[s, a, slots_i32] = np.arange(c, dtype=np.int32)
+
+    for arr in (index, position, counts, perm, forward_perm):
+        arr.setflags(write=False)
+
+    return SymmetrizedSpheres(
+        index=index,
+        position=position,
+        counts=counts,
+        perm=perm,
+        forward_perm=forward_perm,
+    )

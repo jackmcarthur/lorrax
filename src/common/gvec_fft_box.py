@@ -75,6 +75,8 @@ __all__ = [
     "pad_gvecs_to_sentinel",
     "build_sphere_box_index",
     "negate_box_cells",
+    "has_nyquist_cells",
+    "gvec_inversion_partner",
 ]
 
 
@@ -339,6 +341,181 @@ def negate_box_cells(
     cy = rem // nz
     cz = rem % nz
     return ((((-cx) % nx) * ny + ((-cy) % ny)) * nz + ((-cz) % nz)).astype(np.int32)
+
+
+def _checked_fft_grid(grid, who: str) -> tuple[int, int, int]:
+    arr = np.asarray(grid)
+    if arr.dtype.kind not in "iu" or arr.size != 3:
+        raise ValueError(f"{who}: bad fft_grid {grid!r}")
+    nx, ny, nz = (int(v) for v in arr.reshape(3))
+    if nx < 1 or ny < 1 or nz < 1:
+        raise ValueError(f"{who}: bad fft_grid {grid!r}")
+    return nx, ny, nz
+
+
+def has_nyquist_cells(g_int, grid) -> bool:
+    """True iff any live G-vector or FFT-box cell lies on an even-axis Nyquist plane.
+
+    Accepts either integer Miller triples ``(..., 3)`` (checking
+    ``2 * (g_a % N_a) == N_a``) or 1D flat C-order FFT-box cell indices
+    ``(n_G,)`` (ignoring out-of-box pad cells ``< 0`` or ``>= nx * ny * nz``).
+    """
+    nx, ny, nz = _checked_fft_grid(grid, "has_nyquist_cells")
+    if (nx % 2 != 0) and (ny % 2 != 0) and (nz % 2 != 0):
+        return False
+    arr = np.asarray(g_int)
+    if arr.size == 0:
+        return False
+    if arr.ndim == 1:
+        n_r = nx * ny * nz
+        c = arr.astype(np.int64, copy=False)
+        c = c[(c >= 0) & (c < n_r)]
+        if c.size == 0:
+            return False
+        cx = c // (ny * nz)
+        rem = c % (ny * nz)
+        cy = rem // nz
+        cz = rem % nz
+        return bool(
+            (nx % 2 == 0 and np.any(cx == nx // 2))
+            or (ny % 2 == 0 and np.any(cy == ny // 2))
+            or (nz % 2 == 0 and np.any(cz == nz // 2))
+        )
+    if arr.shape[-1] != 3:
+        raise ValueError(
+            f"has_nyquist_cells: expected 1D flat cells or (..., 3) Miller triples; "
+            f"got shape {arr.shape}."
+        )
+    g = arr.astype(np.int64, copy=False).reshape(-1, 3)
+    return bool(
+        (nx % 2 == 0 and np.any((g[:, 0] % nx) == nx // 2))
+        or (ny % 2 == 0 and np.any((g[:, 1] % ny) == ny // 2))
+        or (nz % 2 == 0 and np.any((g[:, 2] % nz) == nz // 2))
+    )
+
+
+def gvec_inversion_partner(
+    g_int,
+    grid,
+    *,
+    require_complete: bool = False,
+    shift=None,
+) -> np.ndarray:
+    """Return ``int32`` index array pairing each G-vector with ``-G`` (or ``-G - shift``).
+
+    Accepts either:
+
+    * ``(n_G, 3)`` integer Miller triples: ``partner[i]`` satisfies exact Miller
+      equality ``g_int[partner[i]] == -g_int[i]`` (or ``-g_int[i] - shift`` when
+      ``shift`` is given), or ``-1`` if unpaired.
+    * ``(n_G,)`` 1D flat C-order FFT-box cell indices: ``partner[i]`` pairs each
+      in-box cell ``0 <= c < nx * ny * nz`` with ``-c mod grid`` (or
+      ``(-c - shift) mod grid``), or ``-1`` if out of bounds or unpaired.
+
+    Parameters
+    ----------
+    g_int : ``(n_G, 3)`` or ``(n_G,)`` integer array_like
+        Miller triples or flat FFT-box cell indices.
+    grid : ``(3,)`` int
+        FFT box extents ``(nx, ny, nz)``.
+    require_complete : bool, default False
+        If True, raise ``ValueError`` if any entry has no partner.
+    shift : ``(3,)`` int, optional
+        Optional integer shift ``s`` for ``G -> -G - s`` pairing (e.g. ``2q`` at
+        time-reversal-invariant ``q = -q``).
+
+    Returns
+    -------
+    partner : ``(n_G,)`` ``int32``
+        Index of the inversion partner for each slot, or ``-1`` when unpaired
+        (and ``require_complete=False``).
+    """
+    nx, ny, nz = _checked_fft_grid(grid, "gvec_inversion_partner")
+    arr = np.asarray(g_int)
+    if arr.dtype.kind not in "iu":
+        raise ValueError(
+            f"gvec_inversion_partner: g_int must be an integer array; got dtype {arr.dtype}."
+        )
+    if shift is None:
+        sh = np.zeros(3, dtype=np.int64)
+    else:
+        sh_arr = np.asarray(shift)
+        if sh_arr.dtype.kind not in "iu" or sh_arr.size != 3:
+            raise ValueError(
+                f"gvec_inversion_partner: shift must be three integers; got {shift!r}."
+            )
+        sh = sh_arr.reshape(3).astype(np.int64)
+
+    if arr.ndim == 1:
+        n_g = int(arr.shape[0])
+        if n_g == 0:
+            return np.empty(0, dtype=np.int32)
+        n_r = nx * ny * nz
+        c = arr.astype(np.int64, copy=False)
+        valid = (c >= 0) & (c < n_r)
+        partner = np.full(n_g, -1, dtype=np.int32)
+        live_idx = np.flatnonzero(valid)
+        if live_idx.size > 0:
+            c_live = c[live_idx]
+            if shift is None:
+                neg_c = negate_box_cells(c_live, (nx, ny, nz)).astype(np.int64)
+            else:
+                cx = c_live // (ny * nz)
+                rem = c_live % (ny * nz)
+                cy = rem // nz
+                cz = rem % nz
+                neg_c = (
+                    (((-cx - sh[0]) % nx) * ny + ((-cy - sh[1]) % ny)) * nz
+                    + ((-cz - sh[2]) % nz)
+                )
+            order = np.argsort(c_live)
+            c_sorted = c_live[order]
+            pos = np.searchsorted(c_sorted, neg_c)
+            pos_c = np.minimum(pos, c_sorted.size - 1)
+            matched = (pos < c_sorted.size) & (c_sorted[pos_c] == neg_c)
+            partner[live_idx[matched]] = live_idx[order[pos_c[matched]]].astype(np.int32)
+    elif arr.ndim == 2 and arr.shape[1] == 3:
+        n_g = int(arr.shape[0])
+        if n_g == 0:
+            return np.empty(0, dtype=np.int32)
+        g = arr.astype(np.int64, copy=False)
+        neg_g = -g - sh[None, :]
+        span = max(int(np.max(np.abs(g))), int(np.max(np.abs(neg_g)))) + 1
+        base = 2 * span + 1
+        if base <= 2_000_000:
+            key = ((g[:, 0] + span) * base + (g[:, 1] + span)) * base + (g[:, 2] + span)
+            back = ((neg_g[:, 0] + span) * base + (neg_g[:, 1] + span)) * base + (neg_g[:, 2] + span)
+            order = np.argsort(key)
+            key_s = key[order]
+            pos = np.searchsorted(key_s, back)
+            pos_c = np.minimum(pos, n_g - 1)
+            matched = (pos < n_g) & (key_s[pos_c] == back)
+            partner = np.where(matched, order[pos_c], -1).astype(np.int32)
+        else:
+            lookup = {
+                (int(row[0]), int(row[1]), int(row[2])): idx
+                for idx, row in enumerate(g)
+            }
+            partner = np.array(
+                [lookup.get((int(row[0]), int(row[1]), int(row[2])), -1) for row in neg_g],
+                dtype=np.int32,
+            )
+    else:
+        raise ValueError(
+            f"gvec_inversion_partner: g_int must have shape (n_G, 3) or (n_G,); "
+            f"got {arr.shape}."
+        )
+
+    if require_complete:
+        missing = np.flatnonzero(partner < 0)
+        if missing.size > 0:
+            first = int(missing[0])
+            raise ValueError(
+                f"gvec_inversion_partner: {int(missing.size)}/{partner.size} G-vector(s) "
+                f"lack an inversion partner on grid {(nx, ny, nz)} "
+                f"(first unpaired index {first}: {arr[first].tolist()})."
+            )
+    return np.ascontiguousarray(partner, dtype=np.int32)
 
 
 def refuse_residue_overflow(fft_grid, lattice, who: str) -> None:

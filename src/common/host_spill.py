@@ -2109,8 +2109,74 @@ def q_host_spill_nbytes(spill: QHostSpill) -> int:
     if _coll_attr("is_disk_spill", is_disk_spill)(spill):
         return int(spill.nbytes_host)
     if isinstance(spill, QHostSpill):
-        return sum(int(b.nbytes) for slot in spill.q_shards if slot is not None for b in slot.values())
-    return sum(int(b.nbytes) for q in range(int(spill.shape[0])) if spill.slot_valid(q) for b in spill.get_slot_host(q, agree=False).values())
+        return sum(int(b.nbytes) for slot in spill.q_shards if slot is not None for b in slot.values() if b is not None)
+    return sum(int(b.nbytes) for q in range(int(spill.shape[0])) if spill.slot_valid(q) for b in spill.get_slot_host(q, agree=False).values() if b is not None)
+
+
+def _is_q_store_duck(obj) -> bool:
+    """Duck-type check for ``common.q_store.QStoreBase`` without importing ``q_store``."""
+    return callable(getattr(obj, "host_resident_bytes", None)) and callable(getattr(obj, "release", None))
+
+
+def _is_spill_tree_leaf(obj) -> bool:
+    """True for spill containers (``HostSpill``, ``QSpillBase``, ``QStore``) that must stay pytree leaves."""
+    return bool(_coll_attr("is_host_spill", is_host_spill)(obj) or _is_q_store_duck(obj))
+
+
+def release_spill_tree(tree, *, is_leaf=None) -> None:
+    """Safely release every ``HostSpill``, ``QSpillBase``, ``QStore``, and live ``jax.Array`` in ``tree``.
+
+    Deduplicates aliased leaves by ``id()`` so shared objects are released once,
+    and ignores ``None``, NumPy arrays, already-deleted arrays, tracers, and scalars.
+    """
+    import jax
+
+    leaf_pred = _is_spill_tree_leaf if is_leaf is None else (lambda x: _is_spill_tree_leaf(x) or bool(is_leaf(x)))
+    is_spill_fn = _coll_attr("is_host_spill", is_host_spill)
+    release_fn = _coll_attr("release_host_spill", release_host_spill)
+    seen: set[int] = set()
+    for leaf in jax.tree.leaves(tree, is_leaf=leaf_pred):
+        lid = id(leaf)
+        if lid in seen:
+            continue
+        seen.add(lid)
+        if _is_q_store_duck(leaf):
+            leaf.release()
+        elif is_spill_fn(leaf):
+            release_fn(leaf)
+        else:
+            safe_delete(leaf)
+
+
+def spill_tree_host_bytes(tree, *, include_numpy: bool = True, is_leaf=None) -> int:
+    """Total host-resident bytes held by spill containers (and optionally ``np.ndarray``) in ``tree``.
+
+    Deduplicates aliased leaves by ``id()`` and guards ``buf is not None`` on every
+    shard entry.  Live device ``jax.Array`` leaves contribute ``0`` host bytes.
+    """
+    import jax
+    import numpy as np
+
+    leaf_pred = _is_spill_tree_leaf if is_leaf is None else (lambda x: _is_spill_tree_leaf(x) or bool(is_leaf(x)))
+    is_q_fn = _coll_attr("is_q_spill", is_q_spill)
+    q_nbytes_fn = _coll_attr("q_host_spill_nbytes", q_host_spill_nbytes)
+    total = 0
+    seen: set[int] = set()
+    for leaf in jax.tree.leaves(tree, is_leaf=leaf_pred):
+        lid = id(leaf)
+        if lid in seen:
+            continue
+        seen.add(lid)
+        if _is_q_store_duck(leaf):
+            total += int(leaf.host_resident_bytes())
+        elif isinstance(leaf, HostSpill):
+            shards = leaf.shards.values() if isinstance(leaf.shards, dict) else (b for _, b in leaf.shards)
+            total += sum(int(getattr(buf, "nbytes", 0)) for buf in shards if buf is not None)
+        elif is_q_fn(leaf):
+            total += int(q_nbytes_fn(leaf))
+        elif include_numpy and isinstance(leaf, np.ndarray):
+            total += int(leaf.nbytes)
+    return int(total)
 
 
 def _ordered_local_devices(sh, fallback_keys: list) -> list:
@@ -2747,6 +2813,7 @@ _EXPORTED_NAMES = (
     "iter_q_spill_slots", "_store_writable_q_shard", "_validate_q_host_write", "allocate_q_host_spill",
     "spill_to_q_host", "_stream_disk_nd_slot", "write_q_host_slice", "write_q_host_subtile", "_glibc_malloc_hooks",
     "_maybe_trim_host_heap", "release_q_slice", "q_host_spill_nbytes", "release_host_spill",
+    "release_spill_tree", "spill_tree_host_bytes",
     "_open_disk_strip_reader", "_stream_mesh_key", "_get_stream_restore_zeros_fn", "_get_stream_restore_q_fn",
     "_get_stream_restore_axes_fn", "_get_stream_restore_strip_fn", "_get_stream_restore_2d_strip_fn",
     "_get_unmeshed_stream_zeros_fn", "_get_unmeshed_stream_upd_4d_fn", "_stream_q_slice_to_device",
