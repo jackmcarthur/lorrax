@@ -2068,7 +2068,7 @@ def _evaluate_gw_stage_model(
         tail_plan = inv.band_tail_plan(
             deck, ranks, mesh_shape=(px, py), tile_bytes=tile,
             budget_bytes=budget, resident_bytes=s1_bytes,
-            host_budget_bytes=host_share, is_cpu=is_cpu,
+            host_budget_bytes=host_share, is_cpu=is_cpu, linalg=linalg,
         )
         tail_stage_name = "Band tail (W + Sigma_c)" if tail_sets >= 2 else "Band tail of W"
         tail_host_extra = float(tail_plan["host_bytes"])
@@ -2088,6 +2088,23 @@ def _evaluate_gw_stage_model(
                 host_peak_bytes=(None if is_cpu else float(host_base + tail_host_extra)),
             ),
         )
+        bt_width = int(tail_plan.get("q_per_group", 1))
+        bt_route = str(tail_plan.get("route", "distributed-face"))
+        from lxkit import memory as _lx_mem
+        bt_forced = (
+            str(linalg or "auto").strip().lower() == "distributed"
+            or bool(_lx_mem.force_distributed_la())
+        )
+        bt_reason = (
+            f"width={bt_width} static budget"
+            if bt_width > 1
+            else ("forced distributed" if bt_forced else "width=1 distributed")
+        )
+        routes.append(RouteEstimate(
+            "band_tail", f"({nq},{mu},{mu})",
+            float(tail_plan.get("route_workspace_bytes", tail_plan["hbm_bytes"])),
+            bt_route, bt_reason,
+        ))
     h_peak_stage = None
     if not is_cpu and stages:
         hs = [(idx, s) for idx, s in enumerate(stages) if s.host_peak_bytes is not None]

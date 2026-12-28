@@ -52,6 +52,13 @@ from solvers.moment_tail import COMMON_POLES, TRIAL_NODES
 
 from . import band_tail_algebra as algebra, band_tail_fields as btf
 from .band_tail_crystal import Crystal, build_crystal, read_levels
+from .stage_inventory import (
+    BAND_TAIL_ACC_FIELDS,
+    BAND_TAIL_FFT_TILE_FRAC,
+    BAND_TAIL_PARK_HOST_FRAC,
+    BAND_TAIL_STORED_DEV_FRAC,
+    BAND_TAIL_V_DEV_FRAC,
+)
 
 log = get_logger(__name__)
 
@@ -65,7 +72,7 @@ _REAL_TOL = 1.0e-6
 
 #: Share of the device budget one block of transforms may take (at most 4 GiB).  Every block
 #: reads the tables and the atoms' bases once, more than a GiB in large cells.
-_FFT_TILE = 0.14
+_FFT_TILE = BAND_TAIL_FFT_TILE_FRAC
 
 
 def _trial_nodes() -> tuple:
@@ -174,14 +181,34 @@ def _release_parked(tree) -> None:
 
 def _parked_host_bytes(tree) -> int:
     total = 0
+    seen: set[int] = set()
     for leaf in jax.tree.leaves(tree, is_leaf=_is_parked_leaf):
+        lid = id(leaf)
+        if lid in seen:
+            continue
+        seen.add(lid)
         if q_store.is_q_store(leaf):
             total += int(leaf.host_resident_bytes())
         elif isinstance(leaf, collectives.HostSpill):
-            total += sum(int(buf.nbytes) for _, buf in leaf.shards)
+            total += sum(int(buf.nbytes) for _, buf in leaf.shards if buf is not None)
         elif collectives.is_q_spill(leaf):
             total += int(q_store.wrap_q_store(leaf).host_resident_bytes())
     return total
+
+
+def _live_tail_parked_host_bytes(tail: BandTail, mesh_xy) -> float:
+    """Per-local-device host bytes currently parked on ``tail`` (held, fields, live v_screen)."""
+    n_loc = max(1, len(mesh_xy.local_devices)) if mesh_xy is not None else 1
+    v_park = (
+        tail._v_screen_store
+        if tail._v_screen_store is not None
+        else (None if tail.v_screen is None else getattr(tail.v_screen, "values", tail.v_screen))
+    )
+    total = _parked_host_bytes((v_park, tail._held_store, tail._fields_store)) + sum(
+        _parked_host_bytes((g.held, [f for f, _ in g.fields if not isinstance(f, (int, np.integer))]))
+        for g in tail.groups
+    )
+    return float(total) / float(n_loc)
 
 
 @dataclass
@@ -367,7 +394,7 @@ def _should_park_to_disk(proposed_host_bytes: float, mesh_xy) -> bool:
     n_loc = max(1, len(mesh_xy.local_devices)) if mesh_xy is not None else 1
     # Leave half of the 0.75 host-spill headroom (0.75 * 0.50 = 0.375) for W screening
     # alongside parked band-tail intermediates (matches gw.stage_inventory.band_tail_plan).
-    hcap = float(host_bytes_per_process(0.375)) / float(n_loc)
+    hcap = float(host_bytes_per_process(BAND_TAIL_PARK_HOST_FRAC)) / float(n_loc)
     local_disk = collectives.should_use_disk_q_spill(
         qm_bytes=float(proposed_host_bytes),
         host_budget_bytes=hcap,
@@ -385,7 +412,7 @@ def matrix_store(
     waits: bool,
     live_host_bytes: float = 0.0,
     available_device_bytes: float | None = None,
-    device_fraction: float = 0.06,
+    device_fraction: float = BAND_TAIL_V_DEV_FRAC,
 ):
     """An empty stack ``(n_rows, n, n)`` of complex faces.
 
@@ -629,7 +656,7 @@ def _stored_moments(wfns, meta, config, levels, qids, mesh_xy, *,
     n_q, n = len(qids), int(meta.mu_basis.n_packed)
     avail = _device_budget() if available_device_bytes is None else max(0.0, float(available_device_bytes))
     store = matrix_store(4 * n_sets * n_q, n, mesh_xy, waits=False,
-                         available_device_bytes=avail, device_fraction=0.15)
+                         available_device_bytes=avail, device_fraction=BAND_TAIL_STORED_DEV_FRAC)
     store_dev_bytes = (
         16.0 * float(4 * n_sets * n_q) * float(n * n) / max(1, int(mesh_xy.size))
         if store.is_resident else 0.0
@@ -1064,9 +1091,19 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
                 16.0 * float(n_q * n * n) / float(ranks)
                 if v_store.tier == "host" else 0.0
             )
+            if hasattr(fields, "fixed"):
+                all_real = bool(n_q > 0 and all(fields.fixed(iq) for iq in range(n_q)))
+            else:
+                q_arr = _wedge_q(op, meta)
+                all_real = bool(
+                    q_arr.size > 0
+                    and float(np.max(np.abs(2.0 * q_arr - np.rint(2.0 * q_arr)))) < 1.0e-9
+                )
+            route_dtype = np.float64 if all_real else np.complex128
+            park_elem = 8.0 if (n_q == 1 and all_real) else 16.0
             proposed_park_bytes = (
-                16.0 * float(n_held * n_q) * float(n * n) / float(ranks)
-                + (16.0 * float(n_q) * float(n * n_g) / float(ranks) if line else 0.0)
+                park_elem * float(n_held * n_q) * float(n * n) / float(ranks)
+                + (park_elem * float(n_q) * float(n * n_g) / float(ranks) if line else 0.0)
                 + v_store_planned_host
             )
             if _should_park_to_disk(proposed_park_bytes, mesh_xy):
@@ -1083,8 +1120,35 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) 
                             (n_q, n, n_g), np.complex128, NamedSharding(mesh_xy, _BY_MU),
                             force_disk=True, tag="band_tail_fields", as_q_store=True,
                         )
-            avail_closure = _remaining_hbm(mesh_xy, wfns, op.values, crystal, v_store, stored)
-            width = algebra.group_width(n_q, n, mesh_xy, available_bytes=avail_closure)
+            # Route selection uses static run budget (available_bytes=None) and real/complex dtype
+            # so restart-determinism never flips based on transient Stage-1 spills.
+            width = algebra.group_width(n_q, n, mesh_xy, dtype=route_dtype)
+            from distrib_la import mesh_platform, record_routing_decision
+            from lxkit import memory as _lx_mem
+            static_room = int(0.8 * _device_budget())
+            elem_bytes = int(np.dtype(route_dtype).itemsize)
+            ws_route = (
+                int((float(algebra.MATRICES_PER_Q) * float(width) / float(ranks) + 2.0)
+                    * n * n * elem_bytes)
+                if width > 1
+                else int(float(algebra.FACES_PER_Q) * n * n * elem_bytes / float(ranks))
+            )
+            route_reason = (
+                f"width={width} static budget"
+                if width > 1
+                else ("forced distributed" if _lx_mem.force_distributed_la()
+                      else "width=1 distributed")
+            )
+            record_routing_decision(
+                stage="band_tail",
+                op="band_tail",
+                shape=f"({n_q}, {n}, {n}) {np.dtype(route_dtype)}",
+                workspace_bytes=ws_route,
+                room_bytes=static_room,
+                route="local-batch" if width > 1 else "distributed-face",
+                reason=route_reason,
+                platform=mesh_platform(mesh_xy),
+            )
             left_out_all: list[int] = []
             for q0 in range(0, n_q, width):
                 tail.groups.append(_first_stage(
@@ -1163,9 +1227,9 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
     acc, weights = None, tail.wedge.star_sizes()
     qm_bytes = 16.0 * float(n_q) * float(n * n) / max(1, int(mesh_xy.size))
     # W ~ 2 B_k g_k / (z^2 - g_k^2), and the matrices that wait for the stored bands' part.
-    # Coordinate cumulative proposed host bytes across all 3 + 4 stores so they spill cleanly
-    # to DiskQStore instead of over-committing host RAM.
-    cum_host = 0.0
+    # Coordinate cumulative host bytes across live parked Stage-1->Stage-2 intermediates
+    # plus all 3 + 4 Stage-2 stores so they spill cleanly to DiskQStore instead of
+    # over-committing host RAM (matches gw.stage_inventory.band_tail_plan: cum_h = park_host).
     tail.residues = []
     low = []
     try:
@@ -1174,7 +1238,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
             acc = tail.potentials.empty_pull()
         acc_bytes = (
             max(
-                float(106 * 8 * int(np.prod(tail.crystal.grid))),
+                float(BAND_TAIL_ACC_FIELDS * 8 * int(np.prod(tail.crystal.grid))),
                 _resident_object_bytes(acc, mesh_xy),
             )
             if line else 0.0
@@ -1182,6 +1246,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
         avail_finish = _remaining_hbm(
             mesh_xy, wfns, tail.crystal if line else None, extra_bytes=acc_bytes,
         )
+        cum_host = _live_tail_parked_host_bytes(tail, mesh_xy)
         for _ in COMMON_POLES:
             st = matrix_store(n_q, n, mesh_xy, waits=True, live_host_bytes=cum_host,
                               available_device_bytes=avail_finish)

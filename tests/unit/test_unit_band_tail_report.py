@@ -244,33 +244,72 @@ def test_the_memory_plan_prices_the_tail():
 def test_band_tail_plan_parity_with_runtime_and_concurrent_disk():
     import math
     from common.memory_plan import build_gw_memory_plan
-    from gw.stage_inventory import Deck, band_tail_plan
+    from gw import band_tail, band_tail_fields as btf
+    from gw.stage_inventory import (
+        BAND_TAIL_FFT_TILE_FRAC,
+        BAND_TAIL_PARK_HOST_FRAC,
+        BAND_TAIL_R_SUPER_CEIL,
+        BAND_TAIL_R_SUPER_FLOOR,
+        BAND_TAIL_STORED_DEV_FRAC,
+        BAND_TAIL_V_DEV_FRAC,
+        Deck,
+        band_tail_plan,
+    )
 
-    # 1. Complex128 _held_store (no real=0.5 halving even on kgrid=(1,1,1)) & 0.375 threshold.
+    # 0. Shared constants stay locked between stage_inventory and runtime band_tail*.py.
+    assert band_tail._FFT_TILE == BAND_TAIL_FFT_TILE_FRAC
+    assert btf._R_SUPER_TILE_BYTES == BAND_TAIL_R_SUPER_FLOOR
+    assert btf._R_SUPER_TILE_MAX_BYTES == BAND_TAIL_R_SUPER_CEIL
+    assert BAND_TAIL_V_DEV_FRAC == 0.06
+    assert BAND_TAIL_STORED_DEV_FRAC == 0.15
+    assert BAND_TAIL_PARK_HOST_FRAC == 0.375
+
+    # 1a. Multi-q TRIM (nq=4, kgrid=(2,2,2)): complex128 _held_store (no real=0.5 halving) & 0.375 threshold.
+    d_trim_multi = Deck(
+        nk=8, n_parent=4, nq=4, ns=1, nb=64, nb_qp=16, ng=2000,
+        fft=(32, 32, 32), nmu=1000, kgrid=(2, 2, 2),
+        compute_mode="tangential", band_tail_sets=1,
+    )
+    qm_m = 16.0 * 4 * 1000 * 1000 / 4.0  # 16 MB
+    # n_held = 5 (complex128, NOT halved on nq > 1) => park_b = 5 * QM = 80 MB.
+    # Choose budget small enough that v_screen goes to host (QM >= 0.06 * avail_hbm).
+    park_plus_v_m = 6.0 * qm_m  # 96 MB
+    est_host = band_tail_plan(
+        d_trim_multi, 4, budget_bytes=200e6, resident_bytes=0.0,
+        host_budget_bytes=(park_plus_v_m / 0.375) * 1.05,
+    )
+    est_disk = band_tail_plan(
+        d_trim_multi, 4, budget_bytes=200e6, resident_bytes=0.0,
+        host_budget_bytes=(park_plus_v_m / 0.375) * 0.95,
+    )
+    assert est_host["v_screen_tier"] == "host"
+    assert est_host["park_to_disk"] is False
+    assert est_disk["park_to_disk"] is True
+    # Confirm old 0.50 threshold or real=0.5 halving would have missed est_disk:
+    assert park_plus_v_m < 0.50 * ((park_plus_v_m / 0.375) * 0.95)
+    assert est_disk["screening_disk_bytes"] == pytest.approx(5.0 * qm_m * 4.0)
+
+    # 1b. Single-q real Gamma (nq=1, kgrid=(1,1,1)): lazy float64 parking halves held/fields (real_park=0.5).
     d_gamma = Deck(
         nk=1, n_parent=1, nq=1, ns=1, nb=64, nb_qp=16, ng=2000,
         fft=(32, 32, 32), nmu=2000, kgrid=(1, 1, 1),
         compute_mode="tangential", band_tail_sets=1,
     )
     qm = 16.0 * 1 * 2000 * 2000 / 4.0  # 16 MB
-    # n_held = 5 (complex128, NOT halved by real=0.5) => park_b = 5 * QM = 80 MB.
-    # Choose budget small enough that v_screen goes to host (QM >= 0.06 * avail_hbm).
-    park_plus_v = 6.0 * qm  # 96 MB
-    # Just below 0.375 * host_budget => stays in host; just above => spills to disk.
-    est_host = band_tail_plan(
+    # n_held = 5, real_park = 0.5 => park_b = 2.5 * QM = 40 MB; v_scr_host = 1.0 * QM => 3.5 * QM.
+    park_plus_v_g = 3.5 * qm
+    est_g_host = band_tail_plan(
         d_gamma, 4, budget_bytes=200e6, resident_bytes=0.0,
-        host_budget_bytes=(park_plus_v / 0.375) * 1.05,
+        host_budget_bytes=(park_plus_v_g / 0.375) * 1.05,
     )
-    est_disk = band_tail_plan(
+    est_g_disk = band_tail_plan(
         d_gamma, 4, budget_bytes=200e6, resident_bytes=0.0,
-        host_budget_bytes=(park_plus_v / 0.375) * 0.95,
+        host_budget_bytes=(park_plus_v_g / 0.375) * 0.95,
     )
-    assert est_host["v_screen_tier"] == "host"
-    assert est_host["park_to_disk"] is False
-    assert est_disk["park_to_disk"] is True
-    # Confirm old 0.50 threshold or real=0.5 halving would have missed est_disk:
-    assert park_plus_v < 0.50 * ((park_plus_v / 0.375) * 0.95)
-    assert est_disk["screening_disk_bytes"] == pytest.approx(5.0 * qm * 4.0)
+    assert est_g_host["v_screen_tier"] == "host"
+    assert est_g_host["park_to_disk"] is False
+    assert est_g_disk["park_to_disk"] is True
+    assert est_g_disk["screening_disk_bytes"] == pytest.approx(2.5 * qm * 4.0)
 
     # 2. acc (106 * 8 * prod(fft)) and device-resident low stores priced in s2_hbm.
     fft_big = (64, 64, 64)
@@ -294,12 +333,17 @@ def test_band_tail_plan_parity_with_runtime_and_concurrent_disk():
     )
 
     # 3. Stage 2 store tiering starts cum_h = park_host (when park_host stays in RAM,
-    #    s2_host_bytes includes both park_host and the 3 residue stores).
-    est_s2_h = band_tail_plan(d_gamma, 4, budget_bytes=32e9, resident_bytes=0.0, host_budget_bytes=20.0 * qm)
-    assert est_s2_h["park_to_disk"] is False
-    assert est_s2_h["s2_host_bytes"] == pytest.approx(8.0 * qm)
+    #    s2_host_bytes includes both park_host and the 3 residue stores; tight h_cap spills
+    #    residues to disk instead of over-committing host RAM).
+    est_s2_h_g = band_tail_plan(d_gamma, 4, budget_bytes=32e9, resident_bytes=0.0, host_budget_bytes=20.0 * qm)
+    assert est_s2_h_g["park_to_disk"] is False
+    assert est_s2_h_g["s2_host_bytes"] == pytest.approx(5.5 * qm)  # 2.5*QM (f64 Gamma) + 3*QM
+    est_s2_h_m = band_tail_plan(d_trim_multi, 4, budget_bytes=32e9, resident_bytes=0.0, host_budget_bytes=20.0 * qm_m)
+    assert est_s2_h_m["park_to_disk"] is False
+    assert est_s2_h_m["s2_host_bytes"] == pytest.approx(8.0 * qm_m)  # 5*QM (c128 multi-q) + 3*QM
 
-    # 4. Row-super-tile 512 MiB cap on moment_program r_s inside s1_factors.
+    # 4. Row-super-tile r_super_cap scales in [512 MiB, 1 GiB] via static_cap_bytes(0.06) bounded
+    #    by tile_bytes, matching band_tail_fields.moment_program.
     d_large_g = Deck(
         nk=1, n_parent=1, nq=1, ns=1, nb=64, nb_qp=16, ng=200000, ng_zeta=200000,
         fft=(32, 32, 32), nmu=4000, kgrid=(4, 4, 4),
@@ -308,10 +352,16 @@ def test_band_tail_plan_parity_with_runtime_and_concurrent_disk():
     est_cap1 = band_tail_plan(d_large_g, 4, budget_bytes=64e9, resident_bytes=0.0)
     d_large_g2 = Deck(**{**d_large_g.__dict__, "ng_zeta": 400000})
     est_cap2 = band_tail_plan(d_large_g2, 4, budget_bytes=64e9, resident_bytes=0.0)
-    # Untiled r_s would grow by 16*4000*200000*8/4 = 25.6 GB; capped at 512 MiB, only f_local grows
-    # by 3*16*4000*200000/4 = 9.6 GB.
+    # Untiled r_s would grow by 16*4000*200000*8/4 = 25.6 GB; capped at r_super_cap (1 GiB),
+    # only f_local grows by 3*16*4000*200000/4 = 9.6 GB.
     expected_f_local_delta = 3.0 * 16.0 * 4000.0 * 200000.0 / 4.0
     assert est_cap2["s1_hbm_bytes"] - est_cap1["s1_hbm_bytes"] == pytest.approx(expected_f_local_delta)
+    assert est_cap1["r_super_cap_bytes"] == pytest.approx(float(1 << 30))
+    est_small_b = band_tail_plan(d_large_g, 4, budget_bytes=8e9, resident_bytes=0.0)
+    assert est_small_b["r_super_cap_bytes"] == pytest.approx(float(512 << 20))
+    est_small_tile = band_tail_plan(d_large_g, 4, budget_bytes=64e9, resident_bytes=0.0, tile_bytes=float(256 << 20))
+    assert est_small_tile["r_super_cap_bytes"] == pytest.approx(float(256 << 20))
+    assert est_cap1["s1_hbm_bytes"] - est_small_b["s1_hbm_bytes"] == pytest.approx(float((1 << 30) - (512 << 20)))
 
     # 5. Concurrent park_disk + v_scr_disk alongside screening disk scratch in memory_plan.
     common_kw = dict(
@@ -326,3 +376,28 @@ def test_band_tail_plan_parity_with_runtime_and_concurrent_disk():
     # park_disk (5 * QM_tot) + v_scr_disk (1 * QM_tot) stay on disk during screening alongside chi0/C_q disk.
     qm_tot = 16.0 * 16 * 8000 * 8000  # 16.384 GB total across 4 ranks
     assert p_tail.scratch_disk_bytes >= p_no_tail.scratch_disk_bytes + 6.0 * qm_tot - 1.0
+
+    # 6. stored GPU residency (< 15% of avail_hbm -> device, else host/disk) + memory_plan route visibility.
+    stored_b = 4.0 * qm_m  # 64 MB
+    est_stored_dev = band_tail_plan(
+        d_trim_multi, 4, budget_bytes=1.0e9, resident_bytes=0.0, host_budget_bytes=1.0e9,
+    )
+    est_stored_host = band_tail_plan(
+        d_trim_multi, 4, budget_bytes=350e6, resident_bytes=0.0, host_budget_bytes=1.0e9,
+    )
+    est_stored_disk = band_tail_plan(
+        d_trim_multi, 4, budget_bytes=350e6, resident_bytes=0.0, host_budget_bytes=50e6,
+    )
+    assert est_stored_dev["v_screen_tier"] == "device"
+    assert est_stored_host["v_screen_tier"] == "device"
+    assert est_stored_dev["stored_tier"] == "device"
+    assert est_stored_dev["stored_dev_bytes"] == pytest.approx(stored_b)
+    assert est_stored_host["stored_tier"] == "host"
+    assert est_stored_host["stored_dev_bytes"] == 0.0
+    assert est_stored_disk["stored_tier"] == "disk"
+    assert est_stored_disk["stored_dev_bytes"] == 0.0
+    assert est_stored_dev["s1_hbm_bytes"] - est_stored_host["s1_hbm_bytes"] == pytest.approx(stored_b)
+    bt_routes = [r for r in p_tail.routes if r.op == "band_tail"]
+    assert len(bt_routes) == 1
+    assert bt_routes[0].route in ("local-batch", "distributed-face")
+    assert not any(r.op == "band_tail" for r in p_no_tail.routes)

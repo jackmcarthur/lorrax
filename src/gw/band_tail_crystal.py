@@ -746,7 +746,8 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
     if ranks_w <= 1:
         packed_all = packed_own[:share.n_atoms]
     else:
-        col_chunk = max(1, (64 << 20) // max(1, ranks_w * n_own * 8))
+        from runtime.tiles import IO_STRIPE_BYTES
+        col_chunk = max(1, int(IO_STRIPE_BYTES) // max(1, ranks_w * n_own * 8))
         if col_chunk >= cols:
             gathered = np.asarray(all_gather_processes(packed_own), dtype=np.float64)
             packed_all = gathered.reshape(ranks_w * n_own, cols)[:share.n_atoms]

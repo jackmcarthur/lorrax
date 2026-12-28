@@ -254,6 +254,17 @@ def _units(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None) -> dic
 #: one and a half times (``gw.band_tail_fields.Atoms``).
 BAND_TAIL_TABLES = 83
 BAND_TAIL_BASES = 250
+#: Real grid fields held by the Stage-2 electron pull accumulator (``band_tail_fields.empty_pull_program``).
+BAND_TAIL_ACC_FIELDS = 106
+#: Shared HBM/host residency fractions & row-super-tile bounds (locked with ``gw.band_tail*``).
+BAND_TAIL_STORED_DEV_FRAC = 0.15
+BAND_TAIL_V_DEV_FRAC = 0.06
+BAND_TAIL_R_SUPER_FLOOR = 512 << 20
+BAND_TAIL_R_SUPER_CEIL = 1 << 30
+BAND_TAIL_R_SUPER_FRAC = 0.06
+BAND_TAIL_FFT_TILE_FRAC = 0.14
+BAND_TAIL_HOST_CAP_FRAC = 0.75
+BAND_TAIL_PARK_HOST_FRAC = 0.375
 
 
 def band_tail_plan(
@@ -266,6 +277,7 @@ def band_tail_plan(
     resident_bytes: float = 0.0,
     host_budget_bytes: float | None = None,
     is_cpu: bool = False,
+    linalg: str = "auto",
 ) -> dict:
     """Per-rank HBM, Host RAM, and total scratch-disk estimate for ``gw.band_tail``.
 
@@ -278,7 +290,9 @@ def band_tail_plan(
     ``O(1)`` with cell volume), while dense ``(mu, mu)`` faces and right factors
     ``(mu, G)`` shrink as ``1 / P``.
     """
-    from .band_tail_algebra import FACES_PER_Q
+    from common.stage_plan import choose_q_batch_width
+    from runtime.tiles import static_cap_bytes
+    from .band_tail_algebra import FACES_PER_Q, MATRICES_PER_Q
 
     n_sets = max(1, int(d.band_tail_sets))
     u = _units(d, P, mesh_shape=mesh_shape)
@@ -289,7 +303,7 @@ def band_tail_plan(
 
     fft_tables = 8.0 * n_r * (BAND_TAIL_TABLES * n_sets + BAND_TAIL_BASES)
     crystal_keep = 8.0 * n_r * (BAND_TAIL_BASES + 10.0) if n_sets >= 2 else 0.0
-    acc_bytes = 106.0 * 8.0 * n_r if n_sets >= 2 else 0.0
+    acc_bytes = float(BAND_TAIL_ACC_FIELDS) * 8.0 * n_r if n_sets >= 2 else 0.0
 
     # Host RAM caps and remaining HBM budget.
     eff_budget = float(budget_bytes) if float(budget_bytes) > 0.0 else float(32 << 30)
@@ -300,13 +314,13 @@ def band_tail_plan(
         and math.isfinite(float(host_budget_bytes))
         and float(host_budget_bytes) > 0.0
     )
-    h_cap_75 = 0.75 * float(host_budget_bytes) if finite_host else None
+    h_cap_75 = BAND_TAIL_HOST_CAP_FRAC * float(host_budget_bytes) if finite_host else None
     # Matches band_tail._should_park_to_disk: half of the 0.75 host-spill headroom (0.375).
-    h_cap_park = 0.50 * h_cap_75 if h_cap_75 is not None else None
+    h_cap_park = BAND_TAIL_PARK_HOST_FRAC * float(host_budget_bytes) if finite_host else None
 
     # Match band_tail.matrix_store(..., waits=False): V~ stays on device only when
-    # < 6% of remaining HBM; else spills to host or disk.
-    v_on_device = (avail_hbm > 0.0) and (QM < 0.06 * avail_hbm)
+    # < BAND_TAIL_V_DEV_FRAC (6%) of remaining HBM; else spills to host or disk.
+    v_on_device = (avail_hbm > 0.0) and (QM < BAND_TAIL_V_DEV_FRAC * avail_hbm)
     if v_on_device:
         v_screen_tier = "device"
     elif h_cap_75 is not None and QM > h_cap_75:
@@ -317,15 +331,29 @@ def band_tail_plan(
     v_scr_host = QM if v_screen_tier == "host" else 0.0
     v_scr_disk = QM if v_screen_tier == "disk" else 0.0
 
-    # Stage 1 host/disk stores: stored-band moments and parked held/field intermediates.
+    # Stage 1 stored-band moments (4 * n_sets * QM): stays on device when
+    # < BAND_TAIL_STORED_DEV_FRAC (15%) of stage-entry avail_hbm (consistent with
+    # v_on_device above and preserving exact O(N_r) linearity of s1_hbm), else host/disk.
     stored_b = 4.0 * float(n_sets) * QM
-    stored_on_disk = h_cap_75 is not None and stored_b > h_cap_75
-    stored_host = 0.0 if stored_on_disk else stored_b
-    stored_disk = stored_b if stored_on_disk else 0.0
+    stored_on_device = (avail_hbm > 0.0) and (stored_b < BAND_TAIL_STORED_DEV_FRAC * avail_hbm)
+    if stored_on_device:
+        stored_tier = "device"
+    elif h_cap_75 is not None and stored_b > h_cap_75:
+        stored_tier = "disk"
+    else:
+        stored_tier = "host"
+    stored_dev = stored_b if stored_on_device else 0.0
+    stored_host = stored_b if stored_tier == "host" else 0.0
+    stored_disk = stored_b if stored_tier == "disk" else 0.0
 
-    # Runtime allocates _held_store as complex128 (16 B/elem, no real-matrix halving).
+    # Runtime allocates multi-q _held_store/_fields_store as complex128, while single-q
+    # real Gamma supercells park lazily as float64 (50% fewer bytes; band_tail.py:1074-1076).
+    real_park = 0.5 if (int(d.nq) == 1 and real < 1.0) else 1.0
     n_held = 5 + (8 if n_sets >= 2 else 0)
-    park_b = float(n_held) * QM + (C16 * float(d.nq) * mu * ng_z / float(P) if n_sets >= 2 else 0.0)
+    park_b = real_park * (
+        float(n_held) * QM
+        + (C16 * float(d.nq) * mu * ng_z / float(P) if n_sets >= 2 else 0.0)
+    )
     park_to_disk = h_cap_park is not None and (park_b + v_scr_host) > h_cap_park
     park_host = 0.0 if park_to_disk else park_b
     park_disk = park_b if park_to_disk else 0.0
@@ -335,7 +363,7 @@ def band_tail_plan(
 
     # Stage 2 coordinated allocation of 3 common-pole residues (waits=True -> host/disk)
     # plus 4 low-moment stores when n_sets >= 2 (waits=False -> device if < 6% dev_left,
-    # else host/disk).  park_host is still resident at Stage 2 entry.
+    # else host/disk).  park_host is still resident at Stage 2 entry (matching finish_band_tail).
     cum_h = park_host
     s2_stores_host = 0.0
     s2_stores_disk = 0.0
@@ -349,7 +377,7 @@ def band_tail_plan(
     if n_sets >= 2:
         dev_left = max(0.0, avail_hbm - crystal_keep - acc_bytes)
         for _ in range(4):
-            if dev_left > 0.0 and QM < 0.06 * dev_left:
+            if dev_left > 0.0 and QM < BAND_TAIL_V_DEV_FRAC * dev_left:
                 low_dev += QM
                 dev_left = max(0.0, dev_left - QM)
             elif h_cap_75 is not None and (cum_h + QM) > h_cap_75:
@@ -362,10 +390,16 @@ def band_tail_plan(
 
     # Stage 1 live peaks (no false dense-vs-factors exclusion: h_sub/h_inv/parts
     # stay live alongside right factors during the q loop, and fft_tables stays
-    # live through static_stage; moment_program row-super-tiles r_s at <= 512 MiB).
+    # live through static_stage; moment_program row-super-tiles r_s using
+    # static_cap_bytes(0.06, floor=512 MiB, ceil=1 GiB) bounded by tile_bytes).
     s1_dense = max(FACES_PER_Q * real, 5.0) * M + (8.0 * real * M if n_sets >= 2 else 0.0)
     untiled_r = C16 * real * mu * ng_z * (4.0 * n_sets) / float(P)
-    r_super_cap = float(512 << 20)
+    r_super_cap = float(static_cap_bytes(
+        BAND_TAIL_R_SUPER_FRAC,
+        floor=BAND_TAIL_R_SUPER_FLOOR,
+        ceil=BAND_TAIL_R_SUPER_CEIL,
+        budget_bytes=eff_budget,
+    ))
     if float(tile_bytes) > 0.0:
         r_super_cap = min(r_super_cap, float(tile_bytes))
     f_local = 3.0 * C16 * real * mu * ng_z / float(P)
@@ -375,7 +409,7 @@ def band_tail_plan(
         + 2.0 * float(tile_bytes)
     )
     s1_work = max(s1_dense, s1_factors)
-    s1_hbm = fft_tables + v_screen_dev + s1_work
+    s1_hbm = fft_tables + v_screen_dev + stored_dev + s1_work
 
     # Stage 2 (finish_band_tail): restored crystal + acc + device-resident low stores
     # plus max(pole_stage, pull) when n_sets == 2.
@@ -387,12 +421,35 @@ def band_tail_plan(
     s2_hbm = crystal_keep + acc_bytes + low_dev + max(s2_dense, s2_pull)
     hbm_bytes = max(s1_hbm, s2_hbm)
 
+    # Dense-algebra route prediction matching band_tail.py -> algebra.group_width
+    # (static 0.8 * budget room and float64 when all q-points are real TRIM).
+    route_dtype = "float64" if real < 1.0 else "complex128"
+    force_dist = (
+        str(linalg or "auto").strip().lower() == "distributed"
+        or bool(memory.force_distributed_la())
+    )
+    q_width = (
+        1 if force_dist
+        else int(choose_q_batch_width(
+            int(d.nq), int(u["mu"]), int(P), 0.8 * eff_budget,
+            matrices_per_q=MATRICES_PER_Q, dtype=route_dtype,
+        ))
+    )
+    bt_route = "local-batch" if q_width > 1 else "distributed-face"
+    elem_b = 8.0 if real < 1.0 else 16.0
+    bt_route_ws = (
+        (float(MATRICES_PER_Q) * float(q_width) / float(P) + 2.0) * mu * mu * elem_b
+        if q_width > 1
+        else float(FACES_PER_Q) * mu * mu * elem_b / float(P)
+    )
+
     if s1_hbm >= s2_hbm:
         parts = {
             "dense algebra, 1 q": s1_dense,
             "right factors [mu,G]/P": s1_factors,
             "functions on the FFT grid, each rank": fft_tables,
             "weakened V": v_screen_dev,
+            "stored-band moments": stored_dev,
         }
     else:
         parts = {
@@ -409,7 +466,10 @@ def band_tail_plan(
         hbm_bytes=float(hbm_bytes),
         s1_hbm_bytes=float(s1_hbm),
         s2_hbm_bytes=float(s2_hbm),
+        stored_dev_bytes=float(stored_dev),
+        stored_tier=stored_tier,
         low_dev_bytes=float(low_dev),
+        r_super_cap_bytes=float(r_super_cap),
         bottleneck=bottleneck,
         host_bytes=float(host_bytes),
         s2_host_bytes=float(s2_host),
@@ -418,6 +478,9 @@ def band_tail_plan(
         scaling="O(N_r)",
         v_screen_tier=v_screen_tier,
         park_to_disk=bool(park_to_disk),
+        q_per_group=int(q_width),
+        route=bt_route,
+        route_workspace_bytes=float(bt_route_ws),
     )
 
 

@@ -1428,3 +1428,226 @@ def test_r3_lane4_closure_part_releases_blocks_device_cache_before_atoms(cpu_mes
         bte._closure_part(tail, acc, np.array([0], dtype=np.int32), mesh)
 
     assert order == ["values", "release_device_cache", "atom_state_values"]
+
+
+# ---------------------------------------------------------------------------
+# Round-4 Lane F tests: Stage-2 live park_host cum_host seeding, static
+# group_width + dtype forwarding, and canonical routing decision recording.
+# ---------------------------------------------------------------------------
+
+
+def test_r4_lane_f_finish_band_tail_seeds_cum_host_with_live_parked_bytes(
+        cpu_mesh_2x2, tmp_path, monkeypatch):
+    """finish_band_tail seeds cum_host with live parked host bytes (g.held, g.fields,
+    live v_screen) so Stage-2 residue/low stores spill to DiskQStore when
+    park_host + 3*QM > h_cap instead of over-committing host RAM."""
+    import dataclasses
+    from types import SimpleNamespace
+    import distrib_la
+    from common import collectives, gpu_utils
+    from common.host_spill import spill_tree_to_host
+    from common.q_store import allocate_q_store
+    from gw import band_tail
+    from symmetry_maps import QirrOperator
+
+    mesh = cpu_mesh_2x2
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    by_mu = NamedSharding(mesh, P(None, ("x", "y"), None))
+    n_q, n, n_g = 2, 4, 8
+    qm = 16.0 * n_q * n * n / float(mesh.size)  # per-device QM bytes (128 B)
+
+    # Park 5 complex128 held matrices + 1 complex128 field stack in host RAM.
+    held_devs = {
+        "h_sub": jax.device_put(jnp.zeros((n_q, n, n), dtype=jnp.complex128), face),
+        "h_inv": jax.device_put(jnp.zeros((n_q, n, n), dtype=jnp.complex128), face),
+        "weak": jax.device_put(jnp.zeros((n_q, n, n), dtype=jnp.complex128), face),
+        "change": [
+            jax.device_put(jnp.zeros((n_q, n, n), dtype=jnp.complex128), face),
+            jax.device_put(jnp.zeros((n_q, n, n), dtype=jnp.complex128), face),
+        ],
+        "trials": [],
+    }
+    held_spilled = spill_tree_to_host(held_devs)
+    field_spilled = collectives.spill_to_host(
+        jax.device_put(jnp.zeros((1, n, n_g), dtype=jnp.complex128), by_mu)
+    )
+    # Also attach a still-live host-resident v_screen store to confirm it is accounted if unreleased.
+    v_store = allocate_q_store((n_q, n, n), np.complex128, face, tier="host", tag="test_v_live")
+    v_store.put_device(0, jax.device_put(jnp.zeros((n_q, n, n), dtype=jnp.complex128), face), delete=True)
+
+    # Expected per-local-device parked bytes: 5*QM (held) + 1*n*n_g*16/P (field) + 1*QM (v_store).
+    expected_park = 5.0 * qm + (16.0 * n * n_g / float(mesh.size)) + qm
+    op = QirrOperator.whole_zone(np.zeros((n_q, n, n), dtype=np.complex128))
+    wedge_no_vals = dataclasses.replace(op, values=None)
+
+    grp = band_tail._Group(rows=range(0, n_q), held=held_spilled, fields=[(field_spilled, False)])
+    tail = band_tail.BandTail(
+        edge_ry=2.0, wedge=wedge_no_vals, groups=[grp], _v_screen_store=v_store,
+    )
+    assert band_tail._live_tail_parked_host_bytes(tail, mesh) == pytest.approx(expected_park)
+
+    # Set per-device host cap so 3*QM <= h_cap (old cum_host=0.0 would put all 3 residues in host!)
+    # while park_host + 1*QM <= h_cap < park_host + 2*QM (1st residue fits host, 2nd & 3rd spill to disk!).
+    h_cap_per_dev = expected_park + 1.5 * qm
+    assert 3.0 * qm < h_cap_per_dev
+    n_loc = len(mesh.local_devices)
+
+    seen_live_host: list[float] = []
+    seen_tiers: list[str] = []
+    orig_ms = band_tail.matrix_store
+
+    def _spy_matrix_store(*args, **kwargs):
+        seen_live_host.append(float(kwargs.get("live_host_bytes", 0.0)))
+        st = orig_ms(*args, **kwargs)
+        seen_tiers.append(st.tier)
+        return st
+
+    meta = SimpleNamespace(mu_basis=SimpleNamespace(n_packed=n), tangential_capacity=None)
+    with monkeypatch.context() as mp:
+        mp.setenv("LORRAX_SCRATCH_DIR", str(tmp_path))
+        mp.setattr(distrib_la, "mesh_is_cpu", lambda _m: False)
+        mp.setattr(gpu_utils, "host_bytes_per_process", lambda frac=0.9: h_cap_per_dev * float(n_loc))
+        mp.setattr(band_tail, "matrix_store", _spy_matrix_store)
+        # Abort right after store allocation (before reading fake handle) to inspect tiers cleanly.
+        mp.setattr(
+            "file_io.tangential_store.validate_tangential_model",
+            lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("stop_after_alloc")),
+        )
+        with pytest.raises(RuntimeError, match="stop_after_alloc"):
+            band_tail.finish_band_tail(
+                tail, {"path": "fake.h5", "identity": {}}, wfns=None, meta=meta,
+                config=None, sym=None, mesh_xy=mesh,
+            )
+
+    # 1st residue: park + QM <= h_cap -> host (cum_host advances to park + QM).
+    # 2nd & 3rd residues: (park + QM) + QM > h_cap -> disk (cum_host stays park + QM)!
+    assert seen_tiers == ["host", "disk", "disk"]
+    assert seen_live_host == pytest.approx([expected_park, expected_park + qm, expected_park + qm])
+
+
+@pytest.mark.parametrize(
+    "kgrid, n_q, expect_dtype, force_dist",
+    [
+        ((1, 1, 1), 1, np.float64, False),      # single-q Gamma -> float64, width=1 -> distributed-face
+        ((2, 2, 1), 4, np.float64, False),      # multi-q all-TRIM -> float64, width=4 -> local-batch
+        ((2, 2, 1), 4, np.float64, True),       # forced distributed -> width=1 -> distributed-face
+        ((4, 1, 1), 4, np.complex128, False),   # non-TRIM -> complex128, width=4 -> local-batch
+    ],
+)
+def test_r4_lane_f_build_band_tail_static_group_width_dtype_and_routing_decision(
+        cpu_mesh_2x2, monkeypatch, kgrid, n_q, expect_dtype, force_dist):
+    """build_band_tail calls algebra.group_width with static budget (no available_bytes)
+    and real/complex dtype, scales n_q==1 real proposed_park_bytes by 0.5, and records
+    its route in distrib_la.routing_decisions()."""
+    from types import SimpleNamespace
+    import distrib_la
+    from gw import band_tail
+    from lxkit import memory as lx_mem
+    from symmetry_maps import QirrOperator
+
+    mesh = cpu_mesh_2x2
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    n = 4
+    v_arr = jax.device_put(jnp.broadcast_to(jnp.eye(n, dtype=jnp.complex128), (n_q, n, n)), face)
+    op = QirrOperator.whole_zone(v_arr)
+    cfg = SimpleNamespace(
+        screening=SimpleNamespace(w_band_tail=True),
+        sigma=SimpleNamespace(band_tail=False),
+    )
+    meta = SimpleNamespace(
+        nspin=1, nspinor_wfnfile=1, kgrid=kgrid,
+        mu_basis=SimpleNamespace(n_packed=n, canonical_indices=np.zeros((n, 3), int)),
+        tangential_capacity=None,
+    )
+    sym = SimpleNamespace(trs_allowed=True, q_irr_full_idx=np.arange(n_q, dtype=np.int64))
+    wfns = SimpleNamespace(slices=SimpleNamespace(nb_sigma=2))
+
+    q_coords = band_tail._wedge_q(op, meta)
+
+    class _StubPotentials:
+        def __init__(self, *_a, **_k):
+            self.mesh = mesh
+            self.n_q = n_q
+            self.g = np.zeros((n_q, 3, 2), dtype=np.int32)
+            self.q = q_coords
+
+        def fixed(self, iq: int) -> bool:
+            return bool(np.abs(2.0 * self.q[iq] - np.rint(2.0 * self.q[iq])).max() < 1.0e-9)
+
+        def close(self, *_a):
+            pass
+
+    seen_gw_calls: list[dict] = []
+    orig_gw = band_tail.algebra.group_width
+
+    def _spy_group_width(nq_arg, n_arg, m_arg, available_bytes=None, *, dtype=np.complex128):
+        seen_gw_calls.append(dict(available_bytes=available_bytes, dtype=np.dtype(dtype)))
+        return orig_gw(nq_arg, n_arg, m_arg, available_bytes=available_bytes, dtype=dtype)
+
+    seen_proposed: list[float] = []
+
+    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all):
+        tail.receipt["weakest"] = 0.9
+        tail._v_screen_store.put_device(rows.start, v_arr[rows.start:rows.stop], delete=False)
+        return band_tail._Group(rows)
+
+    saved_decisions = list(distrib_la.routing_decisions())
+    distrib_la.reset_routing_decisions()
+    tail = None
+    try:
+        with monkeypatch.context() as mp:
+            if force_dist:
+                mp.setenv("LORRAX_FORCE_DISTRIBUTED_LA", "1")
+            else:
+                mp.delenv("LORRAX_FORCE_DISTRIBUTED_LA", raising=False)
+            mp.setattr(lx_mem, "run", lambda: {"budget": 4 << 30})
+            mp.setattr(band_tail, "read_levels", lambda *_a, **_k: SimpleNamespace(
+                edge_ry=2.0, first_ry=1.5, n_stored=10, sets=[None], window=None, n_internal=10,
+            ))
+            mp.setattr(band_tail, "build_crystal", lambda *_a, **kw: (
+                kw["receipt"].update(orbital_remainder_ry=0.1)
+                or SimpleNamespace(sets=[None], atoms=None, grid=(2, 2, 2), release=lambda: None)
+            ))
+            mp.setattr(band_tail, "_stored_moments", lambda *_a, **_k: SimpleNamespace(release=lambda: None))
+            mp.setattr(band_tail, "Potentials", _StubPotentials)
+            mp.setattr(band_tail.algebra, "group_width", _spy_group_width)
+            mp.setattr(
+                band_tail, "_should_park_to_disk",
+                lambda b, _m: seen_proposed.append(float(b)) or False,
+            )
+            mp.setattr(band_tail, "_first_stage", _fake_first)
+
+            tail = band_tail.build_band_tail(
+                wfns, None, meta, cfg, sym=sym, V_q=op, zeta_source="zeta.h5", mesh_xy=mesh,
+            )
+            decisions = [
+                d for d in distrib_la.routing_decisions()
+                if d.stage == "band_tail" and d.op == "band_tail"
+            ]
+        assert len(seen_gw_calls) == 1
+        assert seen_gw_calls[0]["available_bytes"] is None
+        assert seen_gw_calls[0]["dtype"] == np.dtype(expect_dtype)
+
+        # Single-q real Gamma halves proposed_park_bytes (8 B/elem); multi-q stays 16 B/elem.
+        expected_elem = 8.0 if (n_q == 1 and np.dtype(expect_dtype) == np.dtype(np.float64)) else 16.0
+        # v_store fits on device (< 6% of 4 GiB), so v_store_planned_host == 0.
+        assert seen_proposed == [pytest.approx(expected_elem * 5.0 * n_q * n * n / float(mesh.size))]
+
+        assert len(decisions) == 1
+        dec = decisions[0]
+        expected_route = "distributed-face" if (n_q == 1 or force_dist) else "local-batch"
+        assert dec.route == expected_route
+        assert dec.room_bytes == int(0.8 * (4 << 30))
+        assert str(np.dtype(expect_dtype)) in dec.shape
+        assert dec.shape.startswith(f"({n_q}, {n}, {n})")
+    finally:
+        if tail is not None:
+            tail.release_all()
+        v_arr.delete()
+        distrib_la.reset_routing_decisions()
+        for prev in saved_decisions:
+            distrib_la.record_routing_decision(
+                stage=prev.stage, op=prev.op, shape=prev.shape,
+                workspace_bytes=prev.workspace_bytes, room_bytes=prev.room_bytes,
+                route=prev.route, reason=prev.reason, platform=prev.platform,
+            )
