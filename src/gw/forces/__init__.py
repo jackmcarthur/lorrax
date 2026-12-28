@@ -121,10 +121,11 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
     from .energies import Workspace, carrier_energy, exchange_minus_xc, rpa_correlation
     from .preparation import Preparation
     group, out, carriers, name = config.forces, {}, None, ""
+    base = Path(getattr(config, "input_dir", None) or ".")
     if group.density_file:
         energy, f, *_ = response_weights(wfns, meta)
         carriers, name = read_weights(
-            group.density_file, group.density_state, n_occ=int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1,
+            str(base / group.density_file), group.density_state, n_occ=int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1,
             k_crys=np.asarray(wfn.kvecs(k="full_bz"), float), energy=energy, mesh=mesh_xy)
         _refuse_symmetry(wfn, sym, carriers)
     prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
@@ -145,7 +146,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
         e_x, slope = exchange_minus_xc(work)
         out["rpa_exchange"] = gradient("force of E_x - E_xc", slope)
         out["rpa"] = out["rpa_correlation"] + out["rpa_exchange"]
-        write_forces("rpa_forces.dat", wfn, {
+        write_forces(str(base / "rpa_forces.dat"), wfn, {
             "to add to the DFT forces": -out["rpa"], "of E_x - E_xc[DFT]": -out["rpa_exchange"],
             "of E_c[RPA]": -out["rpa_correlation"]}, (
             "Forces of the RPA energy at the PBE orbitals, eV/Angstrom: E_DFT - E_xc + E_x + E_c.",
@@ -155,7 +156,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
     if carriers is not None:
         parts, slope = carrier_energy(work, broadening=config.sigma.regularization_ev / RYD_TO_EV)
         out["carriers"] = gradient("force of the carriers", slope)
-        write_forces("gw_density_forces.dat", wfn, {"force": -out["carriers"]}, (
+        write_forces(str(base / "gw_density_forces.dat"), wfn, {"force": -out["carriers"]}, (
             f"Minus the gradient of sum p_n E^GW_n, eV/Angstrom: {name} of {group.density_file}",
             "Not in the file: the attraction of electron and hole, and the forces of the ground state.",
             "Sums of p_n times  " + ", ".join(f"{k} {v * RYD_TO_EV:.6f} eV" for k, v in parts.items()), note))

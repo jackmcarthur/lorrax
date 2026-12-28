@@ -1373,6 +1373,10 @@ def _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_res
     emit_milestone("Certified packed 4x4 static photon screening", details=details)
 
 
+class _ForcesWritten(Exception):
+    """``forces_only``: the force files are complete, the run ends here."""
+
+
 def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, mesh_xy,
                            occupation_state):
     """The W model on the tail-weakened Coulomb matrix.
@@ -1401,6 +1405,9 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
     if forces_enabled(config):
         run_forces(wfns, wfn, meta, config, sym=sym, V_q=V_q,
                    zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
+        if config.forces.only:
+            _close_hl_zeta_source(isdf)
+            raise _ForcesWritten
     tail = build_band_tail(
         wfns, wfn, meta, config, sym=sym, V_q=V_q,
         zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
@@ -3361,6 +3368,12 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		        "listed artifact present and committed; why: a run that prints "
 		        "the completion line while a published artifact is missing or "
 		        "still inside its write transaction is not a usable run")
+		report.finish(wall=_wall)
+		return 0
+	except _ForcesWritten:
+		_wall = _close_timing(_pre_main, _t_main, meta, print0, report=report)
+		report.timings(timing.records(), wall=_wall)
+		report.warnings()
 		report.finish(wall=_wall)
 		return 0
 	finally:
