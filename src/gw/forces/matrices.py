@@ -110,7 +110,7 @@ def frequency_stage(ops: DenseOps, operands, *, nu, weight, edge, factor, g_s, c
         k_bar = ops.herm(ops.mm(inverse, ops.mm(line, inverse)))
         out.update(s=s, carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n))
     else:
-        logs = 2.0 * jnp.log(jnp.where(low.real > 0.0, low.real, 1.0))
+        logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
         value = weight * (logs - k)
         k_bar = ops.lin((-weight, s))
     return dict(value=value, k_bar=k_bar, pull=pull(ops, ops.lin((factor, k_bar)), t, n * n), **out)

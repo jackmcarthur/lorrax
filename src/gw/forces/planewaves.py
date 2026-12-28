@@ -47,9 +47,12 @@ def _combine_program(mesh, conj: bool):
 
     def local(matrix, rows):
         n_k, n, n_g = rows.shape
-        width, starts = _wave_chunks(n_g, 16.0 * n_k * (p * n + matrix.shape[1]))
-        return jax.vmap(lambda a, x: _apply_face_to_wave_rows(a, x, starts, width, p))(
-            jnp.conj(matrix) if conj else matrix, _padded(rows, width))[..., :n_g]
+        width, starts = _wave_chunks(n_g, 16.0 * (p * n + matrix.shape[1]))
+
+        def one(args):                                              # the work space of one k at a time
+            a, x = args
+            return _apply_face_to_wave_rows(jnp.conj(a) if conj else a, _padded(x, width), starts, width, p)[:, :n_g]
+        return lax.map(one, (matrix, rows))
     return _compiled(mesh, local, (FACE, ROWS), ROWS)
 
 
@@ -172,23 +175,22 @@ def read_spheres(wfn, meta) -> Spheres:
                    np.where(live[..., None], g, 0), live)
 
 
-@lru_cache(maxsize=4)
-def _points_program(mesh):
+@lru_cache(maxsize=2)
+def _points_program(mesh, plan, lattice):
     """Values at the interpolation points as a face, from rows of coefficients."""
     from lxkit import all_to_all
     from runtime.tiles import tile_units
 
-    def local(rows, g, k_crys, points, scale):
+    def local(rows, index, k_crys, points, mask):
         n_k, n, n_g = rows.shape
-        few = tile_units(32.0 * n_g, len(points), balanced=True)
-        r = jnp.pad(points, ((0, -len(points) % few), (0, 0))).reshape(-1, few, 3)
+        few = tile_units(16.0 * 3 * plan.full_size, n, balanced=True)
 
         def at_k(args):
-            c, momentum = args[0], args[1] + args[2]
-            out = lax.map(lambda x: c @ jnp.exp(2j * jnp.pi * (momentum @ x.T)), r)
-            return jnp.moveaxis(out, 0, 1).reshape(n, -1)[:, :len(points)]
-        out = lax.map(at_k, (rows, g.astype(jnp.float64), k_crys)) * scale
-        return all_to_all(out, "y", split_axis=2, concat_axis=1, tiled=True)
+            c, ix, k = args
+            c = jnp.pad(c, ((0, -n % few), (0, 0))).reshape(-1, few, n_g)
+            return lax.map(lambda x: plan.to_points(x, ix, r_mu=points, lattice=lattice, kvecs_frac=k,
+                                                    compact_index=True), c).reshape(-1, len(points))[:n]
+        return all_to_all(lax.map(at_k, (rows, index, k_crys)) * mask, "y", split_axis=2, concat_axis=1, tiled=True)
     return _compiled(mesh, local, (ROWS, REP, REP, REP, REP), FACE)
 
 
@@ -206,12 +208,13 @@ def load_orbitals(wfn, spheres: Spheres, energy, bands: tuple, meta, mesh) -> Or
     rows = put_local_device_shards((len(own), size * ranks, own.shape[2]),
                                    NamedSharding(mesh, ROWS),
                                    [(mesh.local_devices[0], jnp.asarray(own))])
-    basis = meta.mu_basis
-    points = np.asarray(basis.packed_indices, float) / np.asarray(basis.lattice, float)
-    # The interpolation vectors were fitted to orbitals normalized on the grid.
-    scale = np.asarray(basis.active_mask, float) / np.sqrt(np.prod(spheres.grid))
-    values = _points_program(mesh)(rows, *(
-        everywhere(a, mesh) for a in (spheres.g, spheres.k_crys, points, scale)))
+    # Normalized on the grid, as the orbitals the interpolation vectors were fitted to.
+    basis, plan = meta.mu_basis, SphereBoxPlan.from_gvecs_3d(spheres.g, spheres.grid, mask=spheres.live)
+    flat = np.ravel_multi_index(tuple(np.moveaxis(spheres.g % np.asarray(spheres.grid), -1, 0)), spheres.grid)
+    index = plan.compact_box_index_np(np.where(
+        spheres.live, flat, plan.full_size + np.arange(flat.shape[1])))
+    values = _points_program(mesh, plan, tuple(int(n) for n in basis.lattice))(rows, *(everywhere(a, mesh) for a in (
+        index, spheres.k_crys, np.asarray(basis.packed_indices, np.int32), np.asarray(basis.active_mask, float))))
     last = first + np.minimum(np.arange(size * ranks), count - 1)
     return Orbitals(rows, values, np.asarray(energy, float)[:, last], first, count)
 

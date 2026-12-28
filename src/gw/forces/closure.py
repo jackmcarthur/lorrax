@@ -41,36 +41,51 @@ from .planewaves import FACE, REP, ROWS, Orbitals, _compiled
 
 #: Share of the device budget the matrices with one leg on all points may take, on their way as well.
 _HALF_SHARE = 0.2
+#: The same for the products of the fields with the pulls, kept for all groups of atoms.
+_TURNED_SHARE = 0.15
 #: Largest relative difference of the two ways to the closure's value.
 _VALUE_ERROR = 1.0e-2
 
 
 @lru_cache(maxsize=4)
-def _half_program(mesh, plan, block: int):
-    """Add one q to ``half[atom, kappa, s, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)``, ``y = s_kappa^* F``.
+def _turned_program(mesh, paired: bool):
+    """``F`` and ``y_kappa = s_kappa^* F``, powers 1 .. 3, as rows ``(4, nu, n_G)``; real ones if ``paired``."""
+    p = int(mesh.shape["x"])
+
+    def local(field, s):
+        f, s = (btf.real_rows(field[0]), s) if paired else (field[0], jnp.conj(s))
+        n, n_g = f.shape
+        width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * n * 4)
+        s = jnp.transpose(s.reshape(3, p, n, p * n), (1, 0, 2, 3)).reshape(3 * p * n, p * n)
+        y = _apply_face_to_wave_rows(s, _padded(f, width), starts, width, p).reshape(3, n, -1)
+        return jnp.concatenate([f[None], y[..., :n_g]])
+    return _compiled(mesh, local, (ROWS, FACE), ROWS)
+
+
+@lru_cache(maxsize=4)
+def _half_program(mesh, plan, block: int, paired: bool):
+    """Add one q to ``half[atom, kappa, s, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)``.
 
     As :func:`gw.band_tail_fields.pull_block` for its atomic part, without the basis on the first leg.
     """
-    p = int(mesh.shape["x"])
+    rows = (2 if paired else 1) * block
 
-    def local(half, field, s, waves, atoms):
-        f = field[0]
-        n, n_g = f.shape
-        width, starts = _wave_chunks(n_g, 16.0 * p * n * 4)
-        turned = jnp.transpose(jnp.conj(s).reshape(3, p, n, p * n), (1, 0, 2, 3)).reshape(3 * p * n, p * n)
-        y = _apply_face_to_wave_rows(turned, _padded(f, width), starts, width, p).reshape(3, n, -1)[..., :n_g]
-        live = jnp.any(atoms.basis != 0.0, axis=2)
+    def local(half, fields, waves, atoms):
+        fields = jnp.pad(fields, ((0, 0), (0, max(rows - fields.shape[1], 0)), (0, 0)))
+        n, live = fields.shape[1], jnp.any(atoms.basis != 0.0, axis=2)
 
-        def one(half, x):                                           # (4, block, n_G)
-            on = plan.to_rbox(x, waves.index, norm="forward", compact_index=True).reshape(
-                4, block, -1)[..., atoms.index]
+        def one(half, start):                                       # the last tile starts early, repeats left out
+            first = jnp.minimum(start, n - rows)
+            new = (first + jnp.arange(rows) >= start)[:, None]
+            x = lax.dynamic_slice_in_dim(fields, first, rows, axis=1) * new
+            on = plan.to_rbox(btf._pair_real(x, waves.partner) if paired else x, waves.index, norm="forward",
+                              compact_index=True).reshape(4, block, -1)[..., atoms.index]
             on = on * live if waves.phase is None else on * (waves.phase * live)
             c = jnp.einsum("bas,asr->bar", on[0], atoms.basis)
             return half + jnp.einsum("kbas,bar->aksr", jnp.conj(on[1:]), c).real, None
-        x = jnp.pad(jnp.concatenate([f[None], y]), ((0, 0), (0, -n % block), (0, 0)))
-        half, _ = lax.scan(one, half[0], jnp.moveaxis(x.reshape(4, -1, block, n_g), 1, 0), unroll=1)
+        half, _ = lax.scan(one, half[0], jnp.arange(0, n, rows), unroll=1)
         return half[None]
-    return _compiled(mesh, local, (btf._ACC, ROWS, FACE, REP, REP), btf._ACC, donate_argnums=(0,))
+    return _compiled(mesh, local, (btf._ACC, ROWS, REP, REP), btf._ACC, donate_argnums=(0,))
 
 
 @lru_cache(maxsize=2)
@@ -117,7 +132,7 @@ def _closure_program(mesh, grid):
         n_k, n, n_g = rows.shape
         own = lax.axis_index(("x", "y")) * n + jnp.arange(n)
         # The functions of one orbital, their derivatives and the slope of those.
-        few = tile_units(16.0 * 12 * btm.N_ORB * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.2))
+        few = tile_units(16.0 * 20 * btm.N_ORB * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.25))
 
         def one(total, args):
             coeff, e, w, k, ix = args
@@ -219,13 +234,13 @@ class Closure:
                     put(weight), ham)
         n_at, n_s, rank = crystal.atoms.basis.shape
         group = max(1, min(n_at, int(_HALF_SHARE * prep.device_budget / (2 * 8.0 * 3 * n_s * rank))))
-        total = None
+        turned, total = self._turned(pulls, row), None
         for a0 in range(0, n_at, group):
             on = slice(a0, min(a0 + group, n_at))
             atoms = btf.Atoms(*(put(x[on]) for x in crystal.atoms[:3]), crystal.atoms.cover)
             rows, parts = _closure_program(mesh, grid)(
                 *operands, put(table if a0 == 0 else np.zeros_like(table)),
-                self._half(pulls, row, on, atoms, constant), atoms, put(self.b[on]), put(self.c[on]),
+                self._half(turned(), on, atoms, constant), atoms, put(self.b[on]), put(self.c[on]),
                 put(np.float64(crystal.levels.top_ry)))
             parts = [np.asarray(here(x)) for x in parts]
             found = [*rows, *parts[:2], [parts[2]], [parts[3]], parts[4]]
@@ -244,20 +259,19 @@ class Closure:
         return opened, slope, (v_bar + potential).reshape(-1), force
 
     def _every_q(self, pulls, row: int):
-        """``(F, [s_0 .. s_3], waves)`` one q after the other."""
+        """``(F, [s_0 .. s_3], waves, block, paired)``: where q = -q two real fields share a transform."""
         prep = self.prep
         for iq in range(prep.n_q):
-            yield prep.fields[iq:iq + 1], jnp.concatenate([algebra.in_field(
-                pulls.get(row + kappa, range(iq, iq + 1)), prep.mesh, real=False)
-                for kappa in range(4)]), prep.potentials.waves(iq)[0]
+            paired = bool(prep.real[iq])
+            yield (prep.fields[iq:iq + 1], [pulls.get(row + kappa, range(iq, iq + 1)) for kappa in range(4)],
+                   prep.potentials.waves(iq)[0], prep.potentials.pull_block_size(paired), paired)
 
     def _table(self, pulls, row: int) -> tuple:
         """The pulls on the FFT grid, and those of a constant field; on the host."""
-        mesh, crystal, fields = self.prep.mesh, self.crystal, self.prep.potentials
-        n_r, block = int(np.prod(crystal.grid)), fields.pull_block_size(False)
-        acc = btf.empty_pull_program(mesh, n_r, None)()
-        for f, s, waves in self._every_q(pulls, row):
-            acc = btf.pull_program(mesh, fields.plan, block, False, False)(acc, f, s, waves, None)
+        mesh, crystal, plan = self.prep.mesh, self.crystal, self.prep.potentials.plan
+        acc = btf.empty_pull_program(mesh, int(np.prod(crystal.grid)), None)()
+        for f, s, waves, block, paired in self._every_q(pulls, row):
+            acc = btf.pull_program(mesh, plan, block, paired, False)(acc, f, jnp.concatenate(s), waves, None)
         table, constant, _ = btf.finish_pull_program(mesh)(acc)
         table, constant = here(table)[:1], here(constant)[:1]
         table = btf.fold_constant(
@@ -265,24 +279,34 @@ class Closure:
             long_waves=np.float64(crystal.long_waves))[0][0]
         return np.asarray(table), np.asarray(constant[0])
 
-    def _half(self, pulls, row: int, on: slice, atoms, constant):
+    def _turned(self, pulls, row: int):
+        """A function that gives :func:`_turned_program` of every q; made once if all fit on the devices."""
+        prep = self.prep
+        size = (8.0 if prep.real.all() else 16.0) * 4 * float(np.prod(prep.fields.shape)) / prep.mesh.size
+
+        def make():
+            for f, s, waves, block, paired in self._every_q(pulls, row):
+                yield _turned_program(prep.mesh, paired)(f, jnp.concatenate(s[1:])), waves, block, paired
+        kept = list(make()) if size < _TURNED_SHARE * prep.device_budget else None
+        return make if kept is None else lambda: kept
+
+    def _half(self, turned, on: slice, atoms, constant):
         """The pulls between the points and the bases of a few atoms ``(atom, 3, s, r)``."""
-        mesh, crystal, fields = self.prep.mesh, self.crystal, self.prep.potentials
-        block = fields.pull_block_size(False)
+        mesh, crystal, plan = self.prep.mesh, self.crystal, self.prep.potentials.plan
         half = jnp.zeros((mesh.size, atoms.basis.shape[0], 3, *atoms.basis.shape[1:]),
                          device=NamedSharding(mesh, btf._ACC))
-        for f, s, waves in self._every_q(pulls, row):
+        for fields, waves, block, paired in turned:
             here_only = waves._replace(
                 phase=None if waves.phase is None else everywhere(here(waves.phase)[on], mesh))
-            half = _half_program(mesh, fields.plan, block)(half, f, s[1:], here_only, atoms)
+            half = _half_program(mesh, plan, block, paired)(half, fields, here_only, atoms)
         return _summed_half_program(mesh, crystal.grid)(
             half, everywhere(constant, mesh), atoms, self.hamiltonian.g_cart,
             everywhere(np.float64(crystal.long_waves), mesh))
 
     def _agrees(self, value: float, pulls, row: int) -> None:
         """What was differentiated must be what the energy was made of, ``sum_kappa Tr[s_kappa M_kappa]``."""
-        made = sum(float(here(jnp.vdot(pulls.get(row + kappa, rows), self.prep.closure.get(row + kappa, rows)).real))
-                   for rows in self.prep.groups for kappa in range(4))
+        made = sum(float(algebra.column_sums(jnp.conj(pulls.get(row + kappa, rows)) * self.prep.closure.get(
+            row + kappa, rows), self.prep.mesh).sum()) for rows in self.prep.groups for kappa in range(4))
         error = abs(value - made) / max(abs(made), 1.0e-30)
         self.prep.receipt.setdefault("closure_error", []).append(error)
         if error > _VALUE_ERROR:

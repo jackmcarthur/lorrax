@@ -201,8 +201,8 @@ class Preparation:
             *(np.asarray(here(x)) for x in self.crystal.atoms[:3]), self.crystal.atoms.cover)
         self.crystal = self.potentials.crystal = replace(
             self.crystal, atoms=atoms, sets=[], atom_states=None)
-        #: Whether q and -q are one term each: then time reversal maps every term to another one.
-        self.even = bool(self.real.all()) and (
+        #: Whether q and -q are both in the sum, or the same: then time reversal maps every term to another one.
+        self.even = (bool(self.real.all()) or self.n_q == int(sym.nk_tot)) and (
             carriers is None or uneven_in_time(wfn, carriers) < 1.0e-6)
 
     @property
@@ -227,9 +227,9 @@ class Preparation:
 
     def _fields(self, V_q) -> None:
         """``F`` of every q as rows ``(n_q, nu, n_G)``, their frame ``h`` and closure moments."""
-        from common.q_store import slice_q_span
+        from common.q_store import slice_q_span, update_q_span
         from ..v_source import VSource
-        mesh, potentials, fields = self.mesh, self.potentials, []
+        mesh, potentials, self.fields = self.mesh, self.potentials, None
         coulomb = VSource.of(V_q, mesh_xy=mesh).store
         self.frame = Stack(self, 1)
         self.closure = Stack(self, 4 * self.n_sets)
@@ -250,10 +250,11 @@ class Preparation:
                 for row in range(4 * self.n_sets):
                     self.closure.put(row, range(iq, iq + 1), moments[row:row + 1])
                 self.real[iq] = paired
-                fields.append(f if jnp.iscomplexobj(f) else
-                              btf.from_real_rows_program(mesh)(f, waves.partner))
+                f = f if jnp.iscomplexobj(f) else btf.from_real_rows_program(mesh)(f, waves.partner)
+                if self.fields is None:                             # filled in place: a second copy may not fit
+                    self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
+                self.fields = update_q_span(self.fields, f, iq, mesh)
             self.frame.put(0, rows, frame["h_sub"])
-        self.fields = fields[0] if len(fields) == 1 else jnp.concatenate(fields)
         self.lap("fields and closure moments", self.fields)
 
     # -----------------------------------------------------------------------
@@ -272,6 +273,9 @@ class Preparation:
                                   self.config)
         out, waiting, batch = Stack(self, n), {}, []
         last = {c: i for i, t in enumerate(terms) for c in (t.cos, t.sin) if c is not None}
+        # As many q at a time as LorraX takes for the stored moments; the last batch is shifted back.
+        width = min(self.n_q, max(1, int(0.25 * self.device_budget * self.mesh.size // (80.0 * self.n_mu**2))))
+        starts = [min(q, self.n_q - width) for q in range(0, self.n_q, width)]
 
         def add(batch, i_last):
             size = 1 if batch[0].sin is None else 2
@@ -281,15 +285,15 @@ class Preparation:
                     side[size * j] = w.real
                     if size == 2:
                         side[2 * j + 1] = w.imag
-            got = stored_band_products(self.wfns, self.meta, left, right, waves=size == 2,
-                                       mesh_xy=self.mesh, q_ids=tuple(int(q) for q in self.qids),
-                                       execute=execute)
-            for j, t in enumerate(batch):
-                for c, k in ((t.cos, size * j), (t.sin, size * j + 1)):
-                    if c is not None:
-                        waiting[c] = got[k] if c not in waiting else waiting[c] + got[k]
-            for c in [c for c in waiting if last[c] <= i_last]:
-                out.put(c, range(self.n_q), waiting.pop(c))
+            for q0 in starts:
+                got = stored_band_products(self.wfns, self.meta, left, right, waves=size == 2, mesh_xy=self.mesh,
+                                           q_ids=tuple(int(q) for q in self.qids[q0:q0 + width]), execute=execute)
+                for j, t in enumerate(batch):
+                    for c, k in ((t.cos, size * j), (t.sin, size * j + 1)):
+                        if c is not None:
+                            waiting[c, q0] = got[k] if (c, q0) not in waiting else waiting[c, q0] + got[k]
+                for c in [c for c, q in waiting if q == q0 and last[c] <= i_last]:
+                    out.put(c, range(q0, q0 + width), waiting.pop((c, q0)))
         for i, t in enumerate(terms):
             if batch and (t.sin is None) != (batch[0].sin is None):
                 add(batch, i - 1)

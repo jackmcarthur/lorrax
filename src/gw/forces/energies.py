@@ -33,7 +33,7 @@ from . import matrices, quadrature
 from .bands import (
     Backward, Outer, StoredBands, carrier_terms, exchange_term, power_terms, response_terms)
 from .closure import Closure
-from .meanfield import MeanField, Slope, conjugate_gradients
+from .meanfield import MeanField, Slope, conjugate_gradients, dots
 from .planewaves import FACE, REP, _compiled, combine, everywhere, overlaps, row_products
 from .preparation import Joined, Preparation, Stack
 from .quadrature import N_POWERS
@@ -54,7 +54,7 @@ class Workspace:
 
     @classmethod
     def of(cls, prep: Preparation, n_nu: int = 0) -> "Workspace":
-        rule = quadrature.response_rule(prep.gap, float(np.ptp(prep.energy)), n_nu)
+        rule = quadrature.shared(lambda: quadrature.response_rule(prep.gap, float(np.ptp(prep.energy)), n_nu))
         if rule.frequency_error > 1.0e-2:
             log.warning(
                 f"forces: {len(rule.nu)} frequencies integrate a pair of transitions at the gap of "
@@ -258,10 +258,10 @@ def exchange_minus_xc(work: Workspace) -> tuple:
     outer = Outer(occupied, prep.mesh)
     term = exchange_term(prep.energy, prep.n_occ, np.ones(prep.energy.shape), 0)
     half = work.stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]
-    y = work.stored.act(half, outer, term.f, term.g)[2]
+    y = work.stored.act(half, outer, [(term.f, term.g)])[0][2]
     v_xc, per_k = field.v_xc(), prep.g_s / len(prep.energy)
     live = jnp.asarray(occupied.live * 1.0)[None, :, None]
-    energy = 0.5 * per_k * float(jnp.real(jnp.vdot(occupied.rows, y * live)))
+    energy = 0.5 * per_k * float(dots(prep.mesh, (occupied.rows, y * live))[0])
     prep.lap("exact exchange")
     return energy, Slope(rhs=per_k * live * (y - field.on(v_xc, occupied)),
                          core=-v_xc * field.volume_element)
@@ -350,7 +350,8 @@ def carrier_energy(work: Workspace, *, broadening: float) -> tuple:
         orbitals = stored.load(int(on[0]), int(on[-1]) + 1)
         outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p) / n_k
         bare = exchange_term(energy, n_occ, np.ones(energy.shape), 0)
-        exchange = stored.act(stored.frame * jnp.asarray(-prep.q_weight)[:, None, None], outer, bare.f, bare.g)[2]
+        exchange = stored.act(stored.frame * jnp.asarray(-prep.q_weight)[:, None, None], outer,
+                              [(bare.f, bare.g)])[0][2]
         exchange = float((own * row_products(orbitals.rows, exchange, prep.mesh)).sum())
         v_xc = field.v_xc()
         outer.add(-1.0 * field.on(v_xc, orbitals), own, 0.0 * own)

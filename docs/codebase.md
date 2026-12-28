@@ -94,7 +94,7 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `epsmat_export.py` | The ζ-space W ↔ BerkeleyGW ε⁻¹(G, G′) maps, one q at a time: Coulomb whitening, the eps-sphere block, the reverse projection. |
 | `eqp_bgw.py` | Writes BerkeleyGW-compatible quasiparticle tables. |
 | `fermi_surface.py` | Builds finite-occupation Fermi-surface quadrature. |
-| `forces/__init__.py` | Forces from one backward pass (`rpa_forces`, `gw_density_file`): reads the weights of the carriers, runs both energies and writes the two files ([theory](theory/rpa-forces.md)). |
+| `forces/driver.py` | Forces from one backward pass (`rpa_forces`, `gw_density_file`): reads the weights of the carriers, runs both energies and writes the two files ([theory](theory/rpa-forces.md)). |
 | `forces/bands.py` | Stored bands in the forces: the separable terms of χ₀ and Σ, the first-order mixing of states, and the two operators that act on internal and outer states. |
 | `forces/closure.py` | Omitted bands in the forces: the band tail's closure run backwards, by JAX through its functions of one orbital. |
 | `forces/energies.py` | The RPA correlation energy, $E_x-E_{xc}$ and the GW energy of electrons and holes, each with its slope. |

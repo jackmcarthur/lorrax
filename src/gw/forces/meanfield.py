@@ -123,6 +123,19 @@ def _projector_program(mesh, n_atoms: int):
 
 
 @lru_cache(maxsize=2)
+def _inverse_program(mesh):
+    """LorraX's preconditioner of every orbital as rows, from its own kinetic energy."""
+    from solvers.sternheimer_precond import compute_per_band_kinetic, tpa_preconditioner_diag
+
+    def local(rows, kinetic, live):
+        def one(args):
+            c, t, live = args
+            return tpa_preconditioner_diag(t, compute_per_band_kinetic(c[:, None], t))[:, 0] * live
+        return lax.map(one, (rows, kinetic, live))
+    return _compiled(mesh, local, (ROWS, REP, REP), ROWS)
+
+
+@lru_cache(maxsize=2)
 def _dots_program(mesh):
     """``Re <a|b>`` of several pairs of rows with one collective and one transfer."""
     from lxkit import ordered_psum
@@ -178,7 +191,6 @@ class MeanField:
         from psp.pseudos import load_pseudopotentials_agreed
         from psp.species import extract_species
         from psp.vnl_ops import build_vnl_kdata_traced, build_vnl_setup, preferred_coupling
-        from solvers.sternheimer_precond import compute_per_band_kinetic, tpa_preconditioner_diag
         self.prep, self.mesh, self.stored = prep, prep.mesh, stored
         wfn, config, crystal, spheres = prep.wfn, prep.config, prep.crystal, stored.spheres
         self.occupied, self.grid = stored.occupied, crystal.grid
@@ -225,10 +237,7 @@ class MeanField:
         self.scale = prep.g_s * n_r / (n_k * float(wfn.cell_volume))
         self.volume_element = float(wfn.cell_volume) / n_r
         self.psi = self.to_grid(self.occupied.rows, self.index)
-        weight = jax.jit(lambda c, t, live: jax.vmap(lambda c, t: tpa_preconditioner_diag(
-            t, compute_per_band_kinetic(c[:, None], t))[:, 0])(c, t) * live[:, None], out_shardings=(
-                self.occupied.rows.sharding))
-        self.inverse = weight(self.occupied.rows, self.kinetic, self.live)
+        self.inverse = _inverse_program(prep.mesh)(self.occupied.rows, self.kinetic, self.live)
 
     @property
     def z(self):

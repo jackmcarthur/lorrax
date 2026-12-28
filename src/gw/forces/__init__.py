@@ -8,6 +8,7 @@
   dataset ``density`` ``(n_k, n)`` of the lowest ``n`` bands, electrons positive and holes negative.
 
 ========================  ==================================================================
+:mod:`~.driver`           what the deck asks for: weights in, files out
 :mod:`~.preparation`      levels, fields, closure moments: the parts of the band tail, once
 :mod:`~.quadrature`       frequencies, times, samples of W
 :mod:`~.matrices`         K, S and their cotangents, one q and frequency at a time
@@ -22,177 +23,21 @@ Theory: docs/theory/rpa-forces.md.
 """
 from __future__ import annotations
 
-from pathlib import Path
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "exciton_weights": ("gw.forces.driver", "exciton_weights"),
+    "forces_enabled": ("gw.forces.driver", "forces_enabled"),
+    "read_weights": ("gw.forces.driver", "read_weights"),
+    "run_forces": ("gw.forces.driver", "run_forces"),
+    "without_small": ("gw.forces.driver", "without_small"),
+    "write_forces": ("gw.forces.driver", "write_forces"),
+}
 
-import numpy as np
-
-from common.log import get_logger
-from common.units import BOHR_TO_ANG, RYD_TO_EV
-
-log = get_logger(__name__)
-
-
-def forces_enabled(config) -> bool:
-    group = getattr(config, "forces", None)
-    return group is not None and (group.rpa or bool(group.density_file))
+__all__ = list(_LAZY_EXPORTS)
 
 
-def exciton_weights(amplitude, n_occ: int) -> np.ndarray:
-    """``p`` ``(n_k, n)`` of ``sum A[k, c, v] |v k -> c k>``: electrons ``sum_v |A|^2``, holes ``-sum_c |A|^2``.
-
-    Both bands of ``A`` ascend and its valence bands end at the highest occupied one.
-    """
-    share = np.abs(np.asarray(amplitude)) ** 2
-    share = share / share.sum()
-    n_k, n_c, n_v = share.shape
-    p = np.zeros((n_k, n_occ + n_c))
-    p[:, n_occ:] = share.sum(axis=2)
-    p[:, n_occ - n_v:n_occ] = -share.sum(axis=1)
-    return p
-
-
-def without_small(p, share: float = 2.0e-3) -> np.ndarray:
-    """``p`` without the smallest weights of either sign, up to ``share`` of their sum, which the others keep.
-
-    An eigenvector gives every band of its window some weight, and one state deep inside the bands decides
-    which quadrature all of them need.
-    """
-    out = np.zeros(np.shape(p))
-    for sign in (1.0, -1.0):
-        part = np.maximum(sign * np.asarray(p), 0.0)
-        if part.any():
-            rising = np.sort(part, axis=None)
-            least = rising[np.searchsorted(np.cumsum(rising), share * part.sum(), side="right")]
-            kept = np.where(part >= (1.0 - 1.0e-3) * least, part, 0.0)     # equal ones stay together
-            out += sign * kept * part.sum() / kept.sum()
-    return out
-
-
-def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> tuple:
-    """``(p (n_k, n), its name)`` in the order ``k_crys`` of the full zone, even among degenerate bands."""
-    from file_io.commit_state import open_h5_settled, rank0_read_payload
-    from ..degen_average import TOL_DEGENERACY_RY, average_within_degenerate_sets
-
-    def read():
-        with open_h5_settled(path, "r") as f:
-            if "exciton_data" in f:
-                if f["exciton_header"].attrs.get("transition_basis", "") == "qp_rotations":
-                    raise ValueError(
-                        f"GATE gw_density_file: got: {path} with amplitudes between quasiparticle states "
-                        "(qp_rotations_file); want: between DFT bands; why: p counts the states of the WFN; "
-                        "fix: write 'density' (n_k, n) between DFT bands.")
-                return None
-            if "density" not in f:
-                raise ValueError(
-                    f"GATE gw_density_file: got: {path} without a dataset 'density' or 'exciton_data'; want: "
-                    "one of them; why: it holds the weights of the bands; fix: write 'density' (n_k, n), or "
-                    "name an eigenvectors.h5.")
-            return np.asarray(f["density"][()]), np.asarray(f["kpts"][()]) if "kpts" in f else None
-    found = rank0_read_payload(path, stage="forces.density", read=read, mesh=mesh)
-    if found is not None:
-        (p, k), name = found, "weights"
-        if p.ndim == 3:                                             # a matrix between bands: its diagonal
-            p = np.einsum("knn->kn", p)
-        p = np.real(p)
-    else:
-        from bse.absorption_common import load_eigenvectors_h5
-        omega, a, params = load_eigenvectors_h5(path, state_slice=(state - 1, state), mesh=mesh)
-        p, k = exciton_weights(np.asarray(a)[0], n_occ), params["kpts"]
-        name = f"exciton {state} at {float(omega[0]) * RYD_TO_EV:.4f} eV"
-    d = np.zeros((len(k_crys), len(p))) if k is None else (
-        np.asarray(k_crys)[:, None] - np.asarray(k, float).reshape(-1, 3)[None])
-    d = np.arange(len(p))[None] * 1.0 if k is None else np.abs(d - np.rint(d)).max(axis=2)
-    if len(p) != len(k_crys) or (k is not None and d.min(axis=1).max() > 1.0e-5):
-        raise ValueError(
-            f"GATE gw_density_file: got: {len(p)} k points in {path} that are not the {len(k_crys)} of the "
-            "WFN's full zone; want: the same grid; why: every state has its own weight; fix: rebuild the "
-            "file with this WFN.")
-    p = p if k is None else p[d.argmin(axis=1)]
-    even = average_within_degenerate_sets(p, np.asarray(energy)[:, :p.shape[1]], TOL_DEGENERACY_RY)
-    if np.abs(even - p).max() > 1.0e-3 * np.abs(p).max():
-        log.warning("gw_density_file treats degenerate bands differently; only the slope of all of them "
-                    "together is defined, so they get the same weight")
-    return even, name
-
-
-def write_forces(path: str, wfn, columns: dict, header) -> None:
-    """``columns``: forces ``(n_at, 3)`` in Ry / bohr by name, side by side as eV / Angstrom."""
-    from common.collectives import rank0_transaction
-    from common.provenance import provenance_header
-    from common.sanity import refuse_nonfinite
-    from file_io.tangential_store import atomic_write_text
-    table = np.concatenate(list(columns.values()), axis=1) * RYD_TO_EV / BOHR_TO_ANG
-    refuse_nonfinite(path, table)
-    rows = [provenance_header().rstrip("\n"), *(f"# {line}" for line in header),
-            "# atom    Z" + "".join(f"{name + ' (x, y, z)':>45s}" for name in columns)]
-    rows += [f"{i + 1:6d} {int(z):4d}" + "".join(f" {x:14.6f}" for x in f)
-             for i, (z, f) in enumerate(zip(np.asarray(wfn.atom_types), table))]
-    rank0_transaction(path, stage="forces.write",
-                      write=lambda: atomic_write_text(Path(path), "\n".join(rows) + "\n"))
-    log.info(f"  wrote {path}")
-
-
-def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> dict:
-    """What the deck asks for; the gradients (Ry / bohr) by name."""
-    from .._bank_quadrature import response_weights
-    from .energies import Workspace, carrier_energy, exchange_minus_xc, rpa_correlation
-    from .preparation import Preparation
-    group, out, carriers, name = config.forces, {}, None, ""
-    base = Path(getattr(config, "input_dir", None) or ".")
-    if group.density_file:
-        energy, f, *_ = response_weights(wfns, meta)
-        carriers, name = read_weights(
-            str(base / group.density_file), group.density_state, n_occ=int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1,
-            k_crys=np.asarray(wfn.kvecs(k="full_bz"), float), energy=energy, mesh=mesh_xy)
-        carriers = without_small(carriers)
-        _refuse_symmetry(wfn, sym, carriers)
-    prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
-                       carriers=carriers)
-    work = Workspace.of(prep, group.frequencies)
-    note = (f"{prep.levels.n_stored} stored bands and the closure above them, {prep.n_mu} interpolation "
-            f"points, {len(work.rule.nu)} frequencies, {len(work.rule.tau)} times")
-
-    def gradient(label, slope):
-        found = work.field.force(slope)
-        prep.lap(f"response, {label}")
-        size, net = (1000.0 * RYD_TO_EV * float(np.abs(x).max()) for x in (found, found.sum(axis=0)))
-        log.info(f"  {label}: largest component {size:.2f} meV/bohr, sum over the atoms {net:.3f}")
-        return found
-    if group.rpa:
-        e_c, slope = rpa_correlation(work)
-        out["rpa_correlation"] = gradient("RPA correlation force", slope)
-        e_x, slope = exchange_minus_xc(work)
-        out["rpa_exchange"] = gradient("force of E_x - E_xc", slope)
-        out["rpa"] = out["rpa_correlation"] + out["rpa_exchange"]
-        write_forces(str(base / "rpa_forces.dat"), wfn, {
-            "to add to the DFT forces": -out["rpa"], "of E_x - E_xc[DFT]": -out["rpa_exchange"],
-            "of E_c[RPA]": -out["rpa_correlation"]}, (
-            "Forces of the RPA energy at the PBE orbitals, eV/Angstrom: E_DFT - E_xc + E_x + E_c.",
-            "Not in the file: the forces of the DFT run itself.",
-            f"E_c = {e_c * RYD_TO_EV:.6f} eV per cell, E_x = {e_x * RYD_TO_EV:.6f} eV without its "
-            "q + G = 0 term (a constant)", note))
-    if carriers is not None:
-        parts, slope = carrier_energy(work, broadening=config.sigma.regularization_ev / RYD_TO_EV)
-        out["carriers"] = gradient("force of the carriers", slope)
-        write_forces(str(base / "gw_density_forces.dat"), wfn, {"force": -out["carriers"]}, (
-            f"Minus the gradient of sum p_n E^GW_n, eV/Angstrom: {name} of {group.density_file}",
-            "Not in the file: the attraction of electron and hole, and the forces of the ground state.",
-            "Sums of p_n times " + ", ".join(f"{k} {v * RYD_TO_EV:.6f}" for k, v in parts.items())
-            + f"; together {sum(parts.values()) * RYD_TO_EV:.6f} eV, without the terms of q + G = 0", note))
-    seconds = prep.receipt["seconds"]
-    log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
-    out["receipt"] = prep.receipt
-    return out
-
-
-def _refuse_symmetry(wfn, sym, p) -> None:
-    """The q points of the wedge stand for all: true for weights without crystal symmetry, even in time."""
-    if int(sym.nk_tot) == len(np.asarray(sym.q_irr_full_idx)):
-        return
-    from .preparation import uneven_in_time
-    odd = uneven_in_time(wfn, p)
-    if int(wfn.ntran) != 1 or odd > 1.0e-6:
-        raise ValueError(
-            f"GATE gw_density_symmetry: got: {int(wfn.ntran)} symmetry operations in the WFN, weights "
-            f"{odd:.0e} odd in time; want: no crystal symmetry and even weights; why: q points that symmetry "
-            "relates act differently on a single state; fix: a WFN made with nosym and noinv.")
+def __getattr__(name: str):
+    if name not in _LAZY_EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+    module, attribute = _LAZY_EXPORTS[name]
+    return getattr(importlib.import_module(module), attribute)

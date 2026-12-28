@@ -219,9 +219,9 @@ $$
 with $D(r,\mu)=\sum_nf\,\psi_n(r)\psi_n^*(r_\mu)$, $G(r,\mu)=\sum_ag\,\psi_a(r)\psi_a^*(r_\mu)$, and $A_q$ the fields
 times $Z$. The products run on the FFT grid for a few $\mu$ at a time, and an FFT over k does the convolution. An
 oscillating term, with a complex time, takes two such products, for itself and for its complex conjugate. Time
-reversal turns the second at (k, q) into the first at (−k, −q). If every q equals its opposite, that is with one or two
-k points per direction, and the weights are even in k, both have the same sum, and the code takes one of them twice.
-The RPA force has no oscillating terms.
+reversal turns the second at (k, q) into the first at (−k, −q). If the sum holds q and −q, or they are the same (one or
+two k points per direction), and the weights are even in k, both have the same sum, and the code takes one of them
+twice. On a wedge of q it takes both. The RPA force has no oscillating terms.
 
 ## 6 Omitted bands {#closure}
 
@@ -360,7 +360,8 @@ With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 15
 
 Exact forces sum to zero over the atoms. Rank 0 prints the sum, and the code does not remove it. Cells of 16 atoms, Si
 and GaAs, folded from the 2-atom ones and with their atoms in another order, give the force of the small cell on
-every atom to 0.04 %. One and four GPUs agree to all printed digits.
+every atom to 0.04 %. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge
+of 5 q gives the forces of all 9 to 0.001 meV/bohr.
 
 ## 11 Limits {#limits}
 

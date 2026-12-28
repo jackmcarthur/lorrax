@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import groupby
 from math import comb
 
 import jax.numpy as jnp
@@ -168,32 +169,36 @@ class StoredBands:
         return load_orbitals(self.prep.wfn, self.spheres, self.prep.energy, (first, stop), self.prep.meta,
                              self.mesh)
 
-    def act(self, half, outer: Outer, f, g) -> tuple:
-        """``(T|a> of the stored bands, T|i> of the occupied ones, Y|n> of the outer states)`` as rows.
+    def act(self, half, outer: Outer, weights) -> list:
+        """For every ``(f, g)``: ``(T|a> of the stored bands, T|i> of the occupied ones, Y|n> of the outer states)``.
 
-        ``half = h Z^+``: conjugated, it turns the fields into ``F Z h^+``, one function per point.
+        All as rows.  ``half = h Z^+``: conjugated, it turns the fields into ``F Z h^+``, one function per point.  This
+        is the most expensive product, and all terms of a channel share it.
         """
-        mesh, bands, prep, out = self.mesh, self.bands, self.prep, None
-        inner = outer.by_point * jnp.asarray(np.conj(outer.orbitals.pad(f)))[:, None]
-        final = self.by_point * jnp.asarray(bands.pad(g))[:, None]
-        per_rank = prep.n_mu // mesh.size
+        mesh, bands, prep = self.mesh, self.bands, self.prep
+        out, per_rank = [None] * len(weights), prep.n_mu // mesh.size
         for start in range(0, per_rank, self.chunk):
             def cut(a, axis, start=start):
                 return part(a, axis, start, min(self.chunk, per_rank - start), mesh)
-            t, y = self.convolution(combine(cut(half, 1), prep.fields, mesh, conj=True),
-                                    combine(cut(inner, 1), outer.orbitals.rows, mesh, conj=True),
-                                    combine(cut(final, 1), bands.rows, mesh, conj=True))
-            piece = [combine(cut(o.points, 2), x, mesh) for o, x in (
-                (bands, t), (self.occupied, t), (outer.orbitals, y))]
-            out = piece if out is None else [a + b for a, b in zip(out, piece)]
-        return tuple(out)
+            potentials = combine(cut(half, 1), prep.fields, mesh, conj=True)
+            inner, final = cut(outer.by_point, 1), cut(self.by_point, 1)
+            for i, (f, g) in enumerate(weights):
+                t, y = self.convolution(
+                    potentials,
+                    combine(inner * jnp.asarray(np.conj(outer.orbitals.pad(f)))[:, None], outer.orbitals.rows,
+                            mesh, conj=True),
+                    combine(final * jnp.asarray(bands.pad(g))[:, None], bands.rows, mesh, conj=True))
+                piece = [combine(cut(o.points, 2), x, mesh) for o, x in (
+                    (bands, t), (self.occupied, t), (outer.orbitals, y))]
+                out[i] = piece if out[i] is None else [a + b for a, b in zip(out[i], piece)]
+        return out
 
     def halves(self, term: Term, matrices) -> list:
         """``(h Z^+, whether f and g are conjugated, share)`` of the products one term takes.
 
         ``Re fg C + Im fg S = [fg (C - iS) + (fg)^* (C + iS)] / 2`` with ``C`` and ``S`` Hermitian.  Time reversal
-        turns the second half at (k, q) into the first at (-k, -q).  If every q is its own opposite and the
-        weights are even, both halves have the same sum and one is enough.
+        turns the second half at (k, q) into the first at (-k, -q).  With both q in the sum and even weights
+        the halves have the same sum and one is enough.
         """
         from distrib_la import matmul
         c = matrices.all_q(term.cos)
@@ -214,21 +219,18 @@ class Backward:
 
     def add(self, terms, matrices, outer: Outer) -> None:
         """``matrices``: a :class:`gw.forces.preparation.Stack` between fields, weights of q included."""
-        s, mesh, bands, held, at = self.stored, self.stored.mesh, self.stored.bands, None, None
-        n_k = len(s.spheres.k_crys)
-        for term in terms:
-            if at != term.cos:
-                held, at = None, term.cos                           # frees the last ones first
-                held = s.halves(term, matrices)
-            for half, turned, share in held:
-                f, df, g, dg = (np.conj(x) if turned else x for x in (term.f, term.df, term.g, term.dg))
-                t_bands, t_occupied, y = s.act(half, outer, f, g)
-                o, scale = overlaps(bands.rows, t_bands, mesh), share / n_k
-                self.mixing = add_mixing(self.mixing, o, bands.energy, scale * bands.pad(g),
-                                         scale * bands.pad(dg), mesh)
-                self.final = self.final + t_occupied * jnp.asarray(
-                    scale * s.occupied.pad(g))[..., None]
-                outer.add(y, scale * np.conj(outer.orbitals.pad(f)), scale * np.conj(outer.orbitals.pad(df)))
+        s, mesh, bands = self.stored, self.stored.mesh, self.stored.bands
+        for _, same in groupby(terms, key=lambda term: term.cos):
+            same = list(same)
+            for half, turned, share in s.halves(same[0], matrices):
+                turn, scale = np.conj if turned else np.asarray, share / len(s.spheres.k_crys)
+                found = s.act(half, outer, [(turn(term.f), turn(term.g)) for term in same])
+                for term, (t_bands, t_occupied, y) in zip(same, found):
+                    f, df, g, dg = (turn(x) for x in (term.f, term.df, term.g, term.dg))
+                    self.mixing = add_mixing(self.mixing, overlaps(bands.rows, t_bands, mesh), bands.energy,
+                                             scale * bands.pad(g), scale * bands.pad(dg), mesh)
+                    self.final = self.final + t_occupied * jnp.asarray(scale * s.occupied.pad(g))[..., None]
+                    outer.add(y, scale * np.conj(outer.orbitals.pad(f)), scale * np.conj(outer.orbitals.pad(df)))
 
     def rotation(self, orbitals: Orbitals, mixing):
         """``chi`` with ``sum_n 2 Re <n|dH|chi_n> = sum_mn mixing[m, n] <n|dH|m>``."""

@@ -2646,6 +2646,20 @@ def _close_timing(_pre_main, _t_main, meta, print0, report=None):
     return (_wall)
 
 
+def _report_end(report, wall) -> None:
+    """Timings and warnings, the last sections of every report."""
+    report.timings(timing.records(), wall=wall)
+    report.warnings()
+
+
+def _finish_after_forces(_pre_main, _t_main, meta, print0, report) -> int:
+    """The end of a run with ``forces_only``."""
+    wall = _close_timing(_pre_main, _t_main, meta, print0, report=report)
+    _report_end(report, wall)
+    report.finish(wall=wall)
+    return 0
+
+
 def _report_final_observables(
         E_full, band_slices, config, enk_dft, head_sigma_split_skn_ry,
         q0_certificates, report, sig_x_diag_ry, sigma_c_at_dft_ev, sigma_c_odd_at_dft_ev,
@@ -3342,8 +3356,7 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		    _file_rows) = _report_file_rows(
 		    args, config, input_dir, report, sigma_omega_h5_path, tensors_filename,
 		    sigma_result)
-		report.timings(timing.records(), wall=_wall)
-		report.warnings()
+		_report_end(report, _wall)
 		report.files(_file_rows)
 		_completion_artifacts = [
 		    ("Sigma matrix elements", sigma_omega_h5_path, True),
@@ -3371,11 +3384,7 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		report.finish(wall=_wall)
 		return 0
 	except _ForcesWritten:
-		_wall = _close_timing(_pre_main, _t_main, meta, print0, report=report)
-		report.timings(timing.records(), wall=_wall)
-		report.warnings()
-		report.finish(wall=_wall)
-		return 0
+		return _finish_after_forces(_pre_main, _t_main, meta, print0, report)
 	finally:
 		wfn.close()
 

@@ -136,9 +136,11 @@ which $\Sigma_c$ is read moves too: that is the diagonal of $\Theta$.
 | Si | electron 2.5 eV above the conduction edge | 1.2 % |
 | Si | that hole and that electron | 1.8 % |
 | hBN sheet | hole 2.6 eV below the valence edge | 0.44 % |
+| hBN sheet | hole 3.7 eV below the valence edge | 1.0 % |
+| hBN sheet | hole 5.3 eV below the valence edge, a small force | 3.4 % |
 
-The carriers in silicon lie deeper than the gap and use the points next to the real axis. The hole in hBN does not
-need them, because the gap is wide. All numbers contain the [part left out at the border](rpa-forces.md#border) of
+The carriers in silicon and the deepest hole in hBN lie so far inside the bands that they use the points next to the
+real axis. The other holes in hBN do not need them, because the gap is wide. All numbers contain the [part left out at the border](rpa-forces.md#border) of
 the stored bands. A 16-atom GaAs cell with two holes 3 eV deep and an electron, folded from the 2-atom one and with
 its atoms in another order, gives the force of the small cell on every atom to 0.04 %.
 
