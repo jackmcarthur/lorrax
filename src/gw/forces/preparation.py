@@ -38,7 +38,10 @@ _FREE, _RESERVE = 0.5, 80
 #: Weight the atomic bases may drop.  One leg of a varied moment is off by its square root.
 _KERNEL_TOL = 1.0e-5
 
-_real_rows = jax.jit(btf.real_rows)
+
+@lru_cache(maxsize=1)
+def _real_rows_program():
+    return jax.jit(btf.real_rows)
 
 
 @lru_cache(maxsize=8)
@@ -302,7 +305,7 @@ class Preparation:
                 self.fields = update_q_span(self.fields, f, iq, mesh)
             self.frame.put(0, rows, frame["h_sub"])
         if self.real.all():                                         # real functions: half the room, real products
-            self.fields = _real_rows(self.fields)
+            self.fields = _real_rows_program()(self.fields)
         self.lap("fields and closure moments", self.fields)
 
     # -----------------------------------------------------------------------
