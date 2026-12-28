@@ -25,6 +25,8 @@ N_POWERS = 4
 _HIGHEST_TRANSITION = 60.0
 #: Largest error of the frequency integral, and of chi0 at each frequency.
 _FREQUENCY_ERROR, _TIME_ERROR = 1.0e-3, 1.0e-3
+#: The same next to the real axis, where the weights of the samples are several times larger.
+_DEEP_TIME_ERROR = 1.0e-4
 #: A carrier may lie inside the bands by this part of the gap before W next to the real axis is needed.
 REACH = 0.75
 #: Height of the points over the real axis in units of the broadening, and the largest error of the
@@ -81,8 +83,11 @@ def _decays(ratio: float, eps: float) -> np.ndarray:
     return np.asarray(found[0] if isinstance(found, tuple) else found.tau)
 
 
-def response_rule(lowest: float, highest: float, n_nu: int = 0) -> ResponseRule:
-    """The rule for transitions between ``lowest`` and ``highest``; ``n_nu = 0``: as many as they need."""
+def response_rule(lowest: float, highest: float, n_nu: int = 0, *, deep: bool = False) -> ResponseRule:
+    """The rule for transitions between ``lowest`` and ``highest``; ``n_nu = 0``: as many as they need.
+
+    ``deep``: some carrier needs W next to the real axis.
+    """
     if n_nu <= 0:
         n_nu = next((n for n in range(8, 65, 2) if frequency_rule(n, lowest)[2] < _FREQUENCY_ERROR), 64)
     nu, weight, frequency_error = frequency_rule(n_nu, float(lowest))
@@ -100,7 +105,7 @@ def response_rule(lowest: float, highest: float, n_nu: int = 0) -> ResponseRule:
             c[:, :len(tau)] = found[:, :-2]
             c[:, len(tau) + 1], c[:, len(tau) + 3] = found[:, -2] / highest, found[:, -1] / highest**3
             best = ResponseRule(nu, weight, tau, c[:-1], c[-1], error, frequency_error)
-        if error <= _TIME_ERROR:
+        if error <= (_DEEP_TIME_ERROR if deep else _TIME_ERROR):
             break
     return best
 
@@ -249,9 +254,9 @@ def carrier_rule(rule: ResponseRule, *, depth: tuple, lowest: float, far: tuple,
     for electrons, holes, x_min, x_max, close in plans:
         x, own = _distances(x_min, x_max, eta), -x_min
         w = lowest * (w_max / lowest) ** np.linspace(0.0, 1.0, 90)
-        if close:                                                   # dense up to the last crossing
+        if close:                                                   # dense up to the last point
             w = np.unique(np.concatenate([
-                _distances(lowest, w_max, eta), np.arange(lowest, own + 8.0 * eta, eta / _STEPS)]))
+                _distances(lowest, w_max, eta), np.arange(lowest, max(depth) + 8.0 * eta, eta / _STEPS)]))
         times = _box_times(x_min + lowest, x_max + (own + 4.0 * eta if close else w_max), eta)
         d, basis = x[:, None] + w[None], _waves(times, x)
         size = np.sqrt(d * d + eta * eta)

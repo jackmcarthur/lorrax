@@ -46,6 +46,13 @@ log = get_logger(__name__)
 _SAME_ORBITALS, _SAME_SCREENING = 1.0e-4, (0.05, 0.02)
 
 
+def _weights(prep: Preparation) -> tuple:
+    """``N_k p`` of the stored bands, as chi0 counts the occupied ones, and how deep (Ry) electrons and holes lie."""
+    p, n = np.zeros(prep.energy.shape), min(prep.energy.shape[1], prep.carriers.shape[1])
+    p[:, :n] = prep.carriers[:, :n]
+    return p, tuple(float(max(np.max(np.where(p != 0.0, d, 0.0)), 0.0)) for d in (prep.energy - prep.gap, -prep.energy))
+
+
 @dataclass
 class Workspace:
     """What the slopes of one ground state share."""
@@ -59,7 +66,9 @@ class Workspace:
 
     @classmethod
     def of(cls, prep: Preparation, n_nu: int = 0) -> "Workspace":
-        rule = quadrature.shared(lambda: quadrature.response_rule(prep.gap, float(np.ptp(prep.energy)), n_nu))
+        deep = prep.carriers is not None and max(_weights(prep)[1]) > quadrature.REACH * prep.gap
+        rule = quadrature.shared(lambda: quadrature.response_rule(
+            prep.gap, float(np.ptp(prep.energy)), n_nu, deep=deep))
         if rule.frequency_error > 1.0e-2:
             log.warning(
                 f"forces: {len(rule.nu)} frequencies integrate a pair of transitions at the gap of "
@@ -385,11 +394,7 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
     """
     prep, stored, field, chi_rule = work.prep, work.stored, work.field, work.rule
     n_k, energy, n_occ, gap = len(prep.energy), prep.energy, prep.n_occ, prep.gap
-    p = np.zeros(energy.shape)                                      # N_k p, as chi0 counts the occupied states
-    n = min(p.shape[1], prep.carriers.shape[1])
-    p[:, :n] = prep.carriers[:, :n]
-    held = p != 0.0
-    depth = tuple(float(max(np.max(np.where(held, d, 0.0)), 0.0)) for d in (energy - gap, -energy))
+    (p, depth), held = _weights(prep), prep.carriers != 0.0
     rule = quadrature.shared(lambda: quadrature.carrier_rule(
         chi_rule, depth=depth, lowest=gap, eta=broadening,
         edge=prep.levels.edge_ry - gap - depth[0], far=(float(energy.max()) - gap, float(-energy.min()))))

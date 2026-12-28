@@ -104,6 +104,16 @@ def test_the_internal_line_of_a_carrier(carrier_rules, name, windows):
             error = np.abs(_waves(window.times, x) @ c.T @ samples.T - d / size**2) * size
             assert error[np.abs(d) >= 4.0 * eta].max() < 0.03 and error[:, w > 1.0].max() < (1e-3 if eta else 4e-3)
             assert error.max() < 1.05 * line.error < (0.05 if eta else 6e-3)
+            at_pole = np.abs(d) < 1.5 * eta
+            if at_pole.any():                                       # forces: the slope in X and in w
+                h = 1.0e-3 * eta
+                exact = (eta**2 - d**2) / size**4
+                in_x = (_waves(window.times, x + h) - _waves(window.times, x - h)) @ c.T @ samples.T / (2.0 * h)
+                in_w = _waves(window.times, x) @ c.T @ (
+                    _samples(w + h, rule, line) - _samples(w - h, rule, line)).T / (2.0 * h)
+                off = [np.sqrt(np.mean((slope - exact)[at_pole] ** 2)) * eta**2 for slope in (in_x, in_w)]
+                print(name, "slopes off by", off, "values", error.max(), line.error, len(line.points))
+                assert max(off) < 0.025
     assert first == line.c.shape[1]
 
 

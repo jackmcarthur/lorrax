@@ -309,7 +309,7 @@ $10^{-7}$, and the run refuses above 1 % (`GATE forces_closure`).
 When an atom moves, stored empty bands mix with the omitted ones. The closure over all bands does not notice, but
 the stored moments do. So the difference of the two changes, by the part in which the internal electron crosses
 the border from a stored to an omitted band. The code leaves this part out on purpose. Every error in the
-[accuracy tables](#accuracy) contains it: 0.4 to 1.7 % for the $E_c$ force, 0.4 to 1.8 % for the carriers.
+[accuracy tables](#accuracy) contains it: 0.4 to 1.7 % for the $E_c$ force, about 1 % for the carriers.
 
 ## 7 States and energies follow the atoms {#following}
 
@@ -387,16 +387,17 @@ nothing is stored for pairs (k, q). Where every k equals its opposite, as in a l
 over orbitals are real functions. The stored bands then run in real arithmetic, which takes a quarter of the operations in
 the largest product and half in the others, and two points share a transform.
 
-The RPA force at $\Gamma$ on 16 A100 with 40 GB, in seconds:
+The MoS₂ sheet of 108 atoms at $\Gamma$ ($N_\mu=28368$, $N_o=468$, $N_b=4212$) on 16 A100 with 80 GB, `memory_per_device_gb = 70`, in seconds:
 
-| cell | $N_\mu$ | $N_o$, $N_b$ | frequencies | $K$, $S$, tail | stored bands | omitted bands |
+| part | frequencies | $K$, $S$, tail | stored bands | omitted bands | cell around Γ | all |
 |---|---|---|---|---|---|---|
-| Si, 128 atoms | 23296 | 256, 2176 | 20 | 113 | 49 | 84 |
-| MoS₂ sheet, 108 atoms | 28368 | 468, 4212 | 16 | 183 | 182 | 68 |
+| fields, moments, tables, sums of $\chi^0$ | | | | | | 75 |
+| ground state | 16 | 154 | 58 | 30 | 28 | 290 |
+| lowest exciton level | 17 | 205 | 121 | 47 | | 390 |
 
-The response of the ground state, tables and moments add one to two minutes. An electron and a hole at the band edges
-took 7 minutes more in silicon and 16 in MoS₂. Carriers deeper than $0.75\,E_{\rm gap}$ take several times as long as the
-RPA force: two holes 3 eV deep and an electron in 16 atoms of GaAs 6 minutes, against 2.
+The matrices of one frequency are the largest part. On one node their products run at 15 TF/s per GPU, on these 16 GPUs at 6 to 8, because the
+panels have to travel.  Carriers deeper than $0.75\,E_{\rm gap}$ add the points next to the real axis and take several times as long as the
+ground state.
 
 **Memory.** Only the sums per time and power wait between the stages, forwards and backwards: for $N_\tau$ times
 $2N_\tau+18$ matrices $N_\mu^2$ per q, 14 of them for the factor of the Coulomb matrix, the moments and their pulls. Carriers
@@ -422,7 +423,7 @@ DFT forces of 335 and 202, and the errors of 0.3 and 1.5 meV/bohr are 9 and 20 %
 
 With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 150 per occupied band) the $E_c$ force is
 1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
-the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.4 to 1.8 % off.
+the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.5 % off in the median.
 
 The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the sum, and the code does not remove it. In a
 two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells of 16 atoms, Si
