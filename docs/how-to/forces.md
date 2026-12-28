@@ -109,7 +109,7 @@ Text files beside the deck, one line per atom in the order of the WFN, forces in
 | file | columns after atom number and Z |
 |---|---|
 | `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$ |
-| `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons. The header lists the parts of the energy and their sum, in eV, without the terms of $q+G=0$: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$ and $\Sigma_c$, and with a BSE file also exchange and attraction |
+| `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons. The header lists the parts of the energy and their sum, in eV: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$, $\Sigma_c$ and the head of `head_correction = full`, and with a BSE file exchange and attraction instead of the head |
 
 Neither file contains the DFT forces. Quantum ESPRESSO prints those in Ry/bohr, 1 Ry/bohr = 25.711 eV/Å.
 

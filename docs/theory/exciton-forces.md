@@ -120,6 +120,26 @@ by $\vert dn\rangle$, $J$ changes by $2\,{\rm Re}\,\langle dn\vert Q_n\rangle$. 
 $P$ projects on the omitted bands. The DFT energy adds $\tfrac12p_n\vert n\rangle$, because $d\varepsilon_n=\langle n\vert dH\vert n\rangle$. The energy at
 which $\Sigma_c$ is read moves too: that is the diagonal of $\Theta$.
 
+**The cell around Γ.** With `head_correction = full` a carrier also has the terms with $q+G=0$. Each state meets only
+itself there, so the frequency integral is exact, with $\epsilon$ of [(RF 20)](rpa-forces.md#head) at $\nu=0$:
+
+$$
+E^\Gamma_{\rm electron}=\frac1{2N_k\Omega}\Bigl\langle v(q)\Bigl[\frac1{\epsilon(q,0)}-1\Bigr]\Bigr\rangle_\Gamma,\qquad
+E^\Gamma_{\rm occupied}=-E^\Gamma_{\rm electron}-\frac{\langle v(q)\rangle_\Gamma}{N_k\Omega}.
+\tag{EF 9}
+$$
+
+All electrons and all holes get the same slope from it. An electron and a hole without their attraction get it twice, an
+exciton not at all ([section 5](#kernel)). It matters most in a sheet, where screening is weak:
+
+| cell, k points | head in the gap | its slope, part of that of the gap | error of the force pass |
+|---|---|---|---|
+| Si, $2\times2\times2$ | 0.10 eV | 1.0 % | 0.3 % |
+| hBN sheet, $3\times3$ | 2.51 eV | 19 % | 0.1 % |
+
+The reference is the difference of LorraX's `eqp0.dat` with `head_correction` on and off at displaced atoms. The head falls as
+$N_k^{-1/3}$ in a crystal and as $N_k^{-1/2}$ in a sheet.
+
 ## 5 Exchange and attraction {#kernel}
 
 In the Tamm–Dancoff BSE with the static $W(0)$, the interaction of electron and hole adds two terms to (EF 1),
@@ -173,8 +193,9 @@ all bands outside the window, which (EF 7) contains. For degenerate bands the ra
 products of unchanged orbitals, and the change of its vectors is left out. The [accuracy](#accuracy) contains this error.
 
 **Terms with $q+G=0$.** For a neutral pair the heads cancel, because $\Sigma$ is read at the DFT energies and without $Z$: the head of $W(0)$ widens the GW gap by the energy
-that it adds to the attraction. In silicon on a $2\times2\times2$ grid that is 99 meV, and the exciton energy of the BSE run is the
-same to $10^{-5}$ eV with `head_correction` on and off. So the force pass leaves the heads out.
+that it adds to the attraction. That is 99 meV in silicon on a $2\times2\times2$ grid and 2.5 eV in the hBN sheet on a $3\times3$ grid, and the
+exciton energies of the BSE run are the same to $2\cdot10^{-5}$ eV with `head_correction` on and off. So the force pass leaves
+the heads out for an exciton, value and slope.
 
 **Degenerate excitons**, for example those of two valleys, have one defined slope, that of their sum. Give them equal weights;
 the BSE run warns otherwise.
@@ -185,7 +206,6 @@ the BSE run warns otherwise.
   terms that oscillate with $\Omega_{\mathcal S}-\Omega_{\mathcal S'}$.
 * **The full BSE** (`full_bse`), a pair momentum $Q\ne0$, and a finer k grid for the BSE (`kgrid_fine`).
 * **The ground state.** The file holds only what the excitation adds to its forces.
-* **Head and wings.** The terms of $\Sigma_x$ and $\Sigma_c$ with $q+G=0$, for weights that are not neutral.
 
 ## 7 Accuracy {#accuracy}
 

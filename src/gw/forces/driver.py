@@ -157,7 +157,9 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
             "Forces of the RPA energy at the PBE orbitals, eV/Angstrom: E_DFT - E_xc + E_x + E_c.",
             "Not in the file: the forces of the DFT run itself.",
             f"E_c = {e_c * RYD_TO_EV:.6f} eV per cell, E_x = {e_x * RYD_TO_EV:.6f} eV without its "
-            "q + G = 0 term (a constant)", note))
+            "q + G = 0 term", "The cell around q = 0, for E_x and E_c together, "
+            + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
+               else "is left out: head_correction = off"), note))
     if carriers is not None:
         parts, slope = carrier_energy(work, broadening=config.sigma.regularization_ev / RYD_TO_EV, kernel=kernel)
         total = sum(parts.values())
@@ -177,7 +179,9 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
             "Energies count from the highest occupied state; the force is that of absolute energies.",
             ("Sums of p_n times " if kernel is None else "Its parts: ")
             + ", ".join(f"{k} {v * RYD_TO_EV:.6f}" for k, v in parts.items())
-            + f"; together {total * RYD_TO_EV:.6f} eV, without the terms of q + G = 0", note))
+            + f"; together {total * RYD_TO_EV:.6f} eV" + (
+                "" if "head" in parts else ", without the terms of q + G = 0" if kernel is None
+                else "; the terms of q + G = 0 cancel"), note))
     seconds = prep.receipt["seconds"]
     log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
     out["receipt"] = prep.receipt

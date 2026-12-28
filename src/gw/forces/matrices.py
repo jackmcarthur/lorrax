@@ -28,6 +28,7 @@ import jax.numpy as jnp
 from solvers.moment_tail import DenseOps, dynamic_value_and_vectors, ritz_vectors
 
 from ..band_tail_algebra import _REGULAR, _cho_solve_fwd, omitted_moments
+from .head import cell_slope
 
 
 def functional(ops: DenseOps, m, t, nu2=0.0, static=None):
@@ -84,7 +85,8 @@ def closing_stage(ops: DenseOps, operands) -> list:
     return [ops.lin((1.0, x), (1.0, y)) for x, y in zip(p, pull(ops, static, (t0, t1)))]
 
 
-def frequency_stage(ops: DenseOps, operands, *, nu, weight, edge, factor, g_s) -> dict:
+def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
+                    logarithm: bool = True) -> dict:
     """One imaginary frequency (Ry).
 
     ``operands``: the stored bands' ``X`` between points, ``K = 2 g_s X + tail``; ``h``; ``trial`` (5) and the
@@ -94,8 +96,12 @@ def frequency_stage(ops: DenseOps, operands, *, nu, weight, edge, factor, g_s) -
     ``value``: its diagonal sums to the integrand of ``E_c``, all its elements to ``Tr[S L]``, or to the attraction
     ``-Tr[(1 + K)^-1 L]``; ``k_bar``: ``dE = Tr[k_bar dK]``; ``pull``: :func:`pull` for the occupied set; ``s`` and
     ``carrier_pull``.
+
+    ``cell``: the tables of :class:`gw.forces.head.Cell`, whose wings are then the last operand and whose energy has
+    the weight ``share``.  ``fold`` is ``w^+ (1 + K)^-1 w``, ``potential`` ``h (1 + K)^-1 w``.
     """
     x, h, *rest = operands
+    wings = rest.pop() if cell else None
     trial, occupied, rest = rest[:5], rest[5:10], rest[10:]
     n = nu / edge
     _, t = dynamic_value_and_vectors(ops, trial[:4], trial[4], n)
@@ -118,6 +124,16 @@ def frequency_stage(ops: DenseOps, operands, *, nu, weight, edge, factor, g_s) -
         logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
         value = weight * (logs - k)
         k_bar = ops.lin((-weight, s))
+    if cell:
+        direct, nodes, dyads = cell
+        w = ops.mm(h, wings, ta="C")
+        screened = ops.lin((1.0, w), (-1.0, ops.mm(s, w)))
+        fold, q = ops.mm(w, screened, ta="C"), direct.shape[0]
+        a = direct.reshape(q, 3, 3) - 0.5 * (fold + jnp.conj(jnp.swapaxes(fold, 1, 2))).real[:, :3, :3]
+        slope = cell_slope(a, nodes, dyads.reshape(q, -1, 3, 3), logarithm, jnp)[1]
+        turned = jnp.einsum("qna,qab->qnb", screened, jnp.pad(slope, ((0, 0), *[(0, w.shape[2] - 3)] * 2)))
+        k_bar = ops.lin((1.0, k_bar), (share, ops.herm(ops.mm(turned.astype(w.dtype), screened, tb="C"))))
+        out.update(fold=fold, potential=ops.mm(h, screened))
     return dict(value=value, k_bar=k_bar, pull=pull(ops, ops.lin((factor, k_bar)), t, n * n), **out)
 
 

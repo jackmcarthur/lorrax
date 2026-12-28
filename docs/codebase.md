@@ -98,6 +98,7 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `forces/bands.py` | Stored bands in the forces: the separable terms of χ₀ and Σ, the first-order mixing of states, and the two operators that act on internal and outer states. |
 | `forces/closure.py` | Omitted bands in the forces: the band tail's closure run backwards, by JAX through its functions of one orbital. |
 | `forces/energies.py` | The RPA correlation energy, $E_x-E_{xc}$ and the GW energy of electrons and holes, each with its slope. |
+| `forces/head.py` | The cell of the q grid around Γ in the forces (`head_correction = full`): dielectric tensor with wings, its average over the cell, and what velocity, wings and energies leave on the orbitals ([equations](theory/rpa-forces.md#head)). |
 | `forces/kernel.py` | Exchange and attraction of electron and hole in the forces: reads `exciton_gradient.h5` of `bse.bse_gradient` and turns it into what the backward pass takes ([equations](theory/exciton-forces.md#kernel)). |
 | `forces/matrices.py` | Matrices of one q and one frequency for the forces: response, screening, the tail functional, and their cotangents. |
 | `forces/meanfield.py` | From the slope of an energy to forces: one linear response problem for all atoms, the ionic potential, the average over the space group. |

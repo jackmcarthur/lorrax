@@ -15,6 +15,7 @@
 :mod:`~.matrices`         K, S and their cotangents, one q and frequency at a time
 :mod:`~.bands`            stored bands, forwards and backwards
 :mod:`~.closure`          omitted bands backwards: JAX through LorraX's functions
+:mod:`~.head`             the cell of the q grid around Gamma, ``head_correction = full``
 :mod:`~.kernel`           exchange and attraction of electron and hole, from the slopes the BSE wrote
 :mod:`~.meanfield`        response of the DFT ground state, the ionic potential
 :mod:`~.planewaves`       products and convolutions of distributed plane-wave rows

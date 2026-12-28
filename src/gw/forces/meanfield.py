@@ -35,6 +35,12 @@ from ..band_tail_crystal import everywhere, here
 from .planewaves import REP, ROWS, Orbitals, _compiled, combine, overlaps
 
 
+def head_wanted(config) -> bool:
+    """Whether the deck counts the cell around Gamma (``head_correction = full``), see :mod:`gw.forces.head`."""
+    from ..gw_config import HeadCorrection
+    return config.head.correction is HeadCorrection.FULL
+
+
 @dataclass
 class Slope:
     """How an energy changes, see above.  Functions of the grid are weights of a plain sum over points."""
@@ -102,24 +108,27 @@ def _grid_programs(mesh, plan):
 
 @lru_cache(maxsize=2)
 def _projector_program(mesh, n_atoms: int):
-    """``dE/dR`` ``(n_atoms, 3)`` of ``sum_n 2 Re <left_n|V_NL|right_n>``: ``Z(G) -> Z(G) exp(-i (k+G) dR)``."""
+    """``dE/dR`` ``(n_atoms, 3)`` of ``sum_n 2 Re <left_n|z_l> D <z_r|right_n>``: ``z(G) -> z(G) exp(-i (k+G) dR)``.
+
+    The same table on both sides is ``V_NL``.
+    """
     from lxkit import ordered_psum
     from psp.vnl_ops import apply_projector_coupling_rns
 
-    def local(left, right, z, momentum, coupling, atom):
+    def local(left, right, z_left, z_right, momentum, coupling, atom):
         def one_k(total, args):
-            a, b, z, k = args
+            a, b, z_a, z_b, k = args
 
-            def coefficients(x):                                    # (4, R, n): with 1 and i (k + G)
+            def coefficients(x, z):                                 # (4, R, n): with 1 and i (k + G)
                 moved = jnp.stack([x] + [1.0j * k[:, i] * x for i in range(3)])
                 return jnp.einsum("rg,cng->crn", jnp.conj(z), moved)
-            a, b = coefficients(a), coefficients(b)
+            a, b = coefficients(a, z_a), coefficients(b, z_b)
             b = apply_projector_coupling_rns(b[..., None], coupling)[..., 0]
             per_row = 2.0 * jnp.sum(jnp.conj(a[1:]) * b[0] + jnp.conj(a[0]) * b[1:], axis=2).real
             return total + jax.ops.segment_sum(per_row.T, atom, n_atoms), None
-        total, _ = lax.scan(one_k, jnp.zeros((n_atoms, 3)), (left, right, z, momentum), unroll=1)
+        total, _ = lax.scan(one_k, jnp.zeros((n_atoms, 3)), (left, right, z_left, z_right, momentum), unroll=1)
         return ordered_psum(total, ("x", "y"))
-    return _compiled(mesh, local, (ROWS, ROWS, *([REP] * 4)), REP)
+    return _compiled(mesh, local, (ROWS, ROWS, *([REP] * 5)), REP)
 
 
 @lru_cache(maxsize=2)
@@ -201,7 +210,7 @@ class MeanField:
         self.species = extract_species(pseudos)
         self.slab = int(dft_sys_dim(wfn, fallback=int(prep.meta.sys_dim))) == 2
         # Up to the density cutoff: the closure needs the projectors there.
-        self.setup = build_vnl_setup(wfn, pseudos=pseudos, nspinor=1, derivatives=False,
+        self.setup = build_vnl_setup(wfn, pseudos=pseudos, nspinor=1, derivatives=head_wanted(config),
                                      species_list=self.species, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
         if int(self.setup.total_R) == 0:
             raise ValueError(
@@ -322,7 +331,7 @@ class MeanField:
         nonlocal_ = np.zeros((n_atoms, 3)) + slope.projector
         for orbitals, chi in pairs:
             nonlocal_ = nonlocal_ + np.asarray(here(_projector_program(self.mesh, n_atoms)(
-                orbitals.rows, chi, self.z, self.momentum, self.coupling, atom)))
+                orbitals.rows, chi, self.z, self.z, self.momentum, self.coupling, atom)))
         # Projector tables run by species, inside a species as the WFN.
         kinds, types = np.asarray(self.setup.atom_z), np.asarray(wfn.atom_types, int)
         for kind in np.unique(kinds):

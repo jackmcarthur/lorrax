@@ -183,6 +183,48 @@ $$
 \tag{RF 12}
 $$
 
+### The cell around Γ {#head}
+
+The Coulomb matrices leave out $q+G=0$. There a pair of an empty state $a$ and an occupied one $i$ has the element
+$q\cdot v_{ai}/x$, with $v=\partial H/\partial k$ LorraX's velocity. With $v(q)$ the Coulomb interaction and $\Omega$ the volume of the cell,
+
+$$
+\epsilon(q,i\nu)=1+v(q)\;q\cdot A\cdot q,\qquad
+A_{\alpha\beta}=\frac{2g_s}{N_k\Omega}\sum_{ai}\frac{v^{\alpha*}_{ai}v^\beta_{ai}}{x\,(x^2+\nu^2)}-w_\alpha^\dagger(1+K)^{-1}w_\beta,
+\tag{RF 20}
+$$
+
+$w_\alpha$ being the same sum with $b_{ai}$ in the place of one velocity. $-A$ is the tensor $S(\omega)$ of `head_correction = full`,
+wings folded in. The trace in $E_c$ and the finite part of $E_x$ cancel there, because the occupied and the empty states together are
+complete: $\sum_{i'}\vert\langle i'\vert e^{iqr}\vert i\rangle\vert^2=1-\sum_a\vert\langle a\vert e^{iqr}\vert i\rangle\vert^2$. What is left of $E_x+E_c$ is
+
+$$
+E_\Gamma=\frac1{N_k}\int_0^\infty\!\frac{d\nu}{2\pi}\,\bigl\langle\ln\epsilon(q,i\nu)\bigr\rangle_\Gamma
+\tag{RF 21}
+$$
+
+and a constant, averaged over the cell of the q grid around Γ. The file adds it to the $E_c$ part. On a coarse grid it matters
+more than the other parts. In the displaced silicon cell of [section 10](#accuracy) with $2\times2\times2$ k points its slope is
+52 meV/bohr. That of the rest of $E_c$ is −65, and that of $E_x-E_{xc}+E_c$ without it −1.5. It falls as $1/N_k$, and in a
+supercell at Γ as one over the number of cells. In the hBN sheet with $3\times3$ k points it is 6 of 81 meV/bohr.
+
+The slope needs none in $(1+K)^{-1}w$. At fixed $t_\beta=(1+K)^{-1}w_\beta$,
+
+$$
+dA_{\alpha\beta}=dH_{\alpha\beta}-dw_\alpha^\dagger t_\beta-t_\alpha^\dagger dw_\beta+t_\alpha^\dagger\,dK\,t_\beta ,
+\tag{RF 22}
+$$
+
+$H$ the first term of (RF 20). The last one adds a matrix of rank three to $\bar K$ at $q=0$ and goes through sections 5 and 6
+with it. The others are sums over pairs of an occupied and a stored empty band. They leave rows on the orbitals, slopes in the
+energies, and one in the projectors inside the velocity (`gw.forces.head`). Two things come on top:
+
+* **Omitted bands.** A state far above the gap still has a velocity. What the stored bands leave of $v\vert i\rangle$ counts at its mean
+  energy. LorraX's $S$ stops at the stored bands.
+* **Empty bands follow the atoms through the omitted ones** as well, by one linear solve. They make the static response, and
+  a low band that moves with its atom needs high ones for it. Without this the slope is 1.9 % off in silicon and 25 % in the hBN sheet, with it
+  0.02 and 0.6 %. Silicon folded to 16 atoms, at Γ alone, gives every atom the same force to $4\cdot10^{-5}$ eV/Å.
+
 ## 5 Stored bands {#stored}
 
 All that the stored bands contribute is a sum of separable terms, one per time and per power of the energy:
@@ -389,6 +431,7 @@ of 5 q gives the forces of all 9 to 0.001 meV/bohr.
 | `force_frequencies` at least 0, `gw_density_state` at least 1; `rpa_forces` or `gw_density_file` with `forces_only` | `GATE forces_values`, `forces_only` |
 
 * The forces of the DFT run are in neither file.
-* The terms with $q+G=0$ of $E_x$ and $E_c$, head and wings, are left out. In $E_x$ this is a constant.
+* With `head_correction = off` the [cell around Γ](#head) is left out. The parts for $E_x-E_{xc}$ and $E_c$ in the file mean something
+  only together: each of them lacks a large term that cancels in the sum.
 * AMD devices run the transforms of the closure outside XLA, where JAX cannot differentiate them. The forces need
   NVIDIA devices.

@@ -221,8 +221,8 @@ class Preparation:
         size = max(1, int(_BLOCK * self.device_budget * self.mesh.size / each))
         return [np.arange(i, min(i + size, n)) for i in range(0, n, size)]
 
-    def run(self, stage, operands, **static):
-        return algebra.run_stage(stage, self.mesh, operands, **static,
+    def run(self, stage, operands, *tables, **static):
+        return algebra.run_stage(stage, self.mesh, operands, *tables, **static,
                                  whole=algebra.group_width(self.n_q, self.n_mu, self.mesh) > 1)
 
     def _fields(self, V_q) -> None:

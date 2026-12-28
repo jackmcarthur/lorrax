@@ -34,8 +34,9 @@ from . import matrices, quadrature
 from .bands import (
     Backward, Outer, StoredBands, carrier_terms, exchange_term, power_terms, response_terms)
 from .closure import Closure
+from .head import Cell
 from .kernel import Kernel
-from .meanfield import MeanField, Slope, conjugate_gradients, dots
+from .meanfield import MeanField, Slope, conjugate_gradients, dots, head_wanted
 from .planewaves import FACE, REP, _compiled, combine, everywhere, overlaps, row_products
 from .preparation import Joined, Preparation, Stack
 from .quadrature import N_POWERS
@@ -85,14 +86,15 @@ class Workspace:
 # ---------------------------------------------------------------------------
 
 def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=None, rule=None,
-            pairs: Stack | None = None) -> tuple:
+            pairs: Stack | None = None, cell: Cell | None = None) -> tuple:
     """``(energy, z, z_line, pulls)`` of the RPA energy, or with ``line`` of the carriers.
 
     ``chi`` and ``line``: sums over the stored bands, by channel.  A sample ``s`` is ``X_s = sum_l c[s, l] chi_l`` in
     ``K = 2 g_s X + tail``, and ``L_s`` from ``c_line`` alike.  Backwards ``dE = sum_l Tr[z_l dchi_l]``, ``z_line`` for
     ``line``, and ``sum_kappa Tr[pulls dM_kappa]`` for the closure moments of the occupied states and, in rows
     4 .. 7, of the carriers.  All with the weights of q.  A few samples at a time are on the devices.  ``pairs``: the
-    distribution of electron and hole, which attract through ``W(0)``; ``energy`` has two parts, theirs the second.
+    distribution of electron and hole, which attract through ``W(0)``; ``cell``: the cell around Gamma.  ``energy`` has
+    three parts, theirs the second and the third.
     """
     prep, chi_rule = work.prep, work.rule
     n_nu, points = len(chi_rule.nu), () if rule is None else rule.points
@@ -101,7 +103,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
     units = dict(edge=edge, factor=2.0 * prep.g_s / edge)
     z, pulls = Stack(prep, c.shape[1]), Stack(prep, 4 * prep.n_sets if carriers else 4)
     z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS) if carriers else None
-    energy, held = np.zeros(2), 4 if carriers else 2
+    energy, held = np.zeros(3), 4 if carriers else 2
 
     def samples(on, rows):
         return chi.mixed(c[on], rows), line.mixed(c_line[on], rows) if carriers else None
@@ -113,6 +115,9 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
 
     def add(a, b):
         return b if a is None else jax.tree.map(operator.add, a, b)
+
+    def wings(i, rows, here):
+        return cell.operands(i, rows) if here and cell.row in rows else ([], (), {})
     for rows in prep.groups:
         q_weight = prep.q_weight[rows.start:rows.stop]
         h = prep.frame.get(0, rows)
@@ -129,9 +134,11 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
             x, lines = samples(on, rows)
             k_bar, s = [], []
             for i in on:
+                extra, tables, options = wings(i, rows, cell is not None and cell.logarithm)
                 out = prep.run(matrices.frequency_stage, [
-                    x.pop(0), h, *trial, *occupied, *((lines.pop(0), *mine[0]) if carriers else ())],
-                    nu=float(chi_rule.nu[i]), weight=float(chi_rule.weight[i]), g_s=prep.g_s, **units)
+                    x.pop(0), h, *trial, *occupied, *((lines.pop(0), *mine[0]) if carriers else ()), *extra], *tables,
+                    nu=float(chi_rule.nu[i]), weight=float(chi_rule.weight[i]), g_s=prep.g_s, **units, **options)
+                energy[2] += cell.take(i, rows, out) if extra else 0.0
                 by_q = (algebra.column_sums if carriers else algebra.diagonal)(out["value"], prep.mesh)
                 energy[0] += float(q_weight @ by_q.sum(axis=1))
                 k_bar.append(out["k_bar"])
@@ -156,12 +163,15 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
                 total[4] = total[4] + out["static_pull"]
                 del out
             back(both, rows, k_bar, s)
-        if pairs is not None:
+        extra, tables, options = wings(0, rows, cell is not None and not cell.logarithm)
+        if pairs is not None or extra:
             static = np.pad(chi_rule.static, (0, c.shape[1] - len(chi_rule.static)))[None]
             out = prep.run(matrices.frequency_stage, [
-                *chi.mixed(static, rows), h, *trial, *occupied, pairs.get(0, rows)], nu=0.0, weight=0.0, g_s=prep.g_s,
-                **units)
-            energy[1] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
+                *chi.mixed(static, rows), h, *trial, *occupied, *([] if pairs is None else [pairs.get(0, rows)]),
+                *extra], *tables, nu=0.0, weight=0.0, g_s=prep.g_s, **units, **options)
+            if pairs is not None:
+                energy[1] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
+            energy[2] += cell.take(0, rows, out) if extra else 0.0
             total = add(total, out["pull"])
             z.add(2.0 * prep.g_s * static, rows, [out["k_bar"]])
             del out
@@ -253,15 +263,23 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
 # ---------------------------------------------------------------------------
 
 def rpa_correlation(work: Workspace) -> tuple:
-    """``E_c`` (Ry per cell) and its slope."""
+    """``E_c`` (Ry per cell) and its slope.
+
+    With ``head_correction = full`` it has the cell around Gamma, and with it the finite part of ``E_x`` there.
+    """
     with timing.section("forces.rpa", announce=True, label="Forces: RPA correlation"):
-        (energy, _), z, _, pulls = _screen(work, work.chi, work.rule.c)
+        cell = Cell(work, work.rule.nu, work.rule.weight) if head_wanted(work.prep.config) else None
+        (energy, _, around), z, _, pulls = _screen(work, work.chi, work.rule.c, cell=cell)
         work.prep.lap("determinants")
         back = Backward(work.stored)
         slope = _response_slope(work, z, pulls, back)
+        if cell is not None:
+            cell.follow(back, slope)
+            work.prep.receipt.update(cell_energy_ev=around * RYD_TO_EV, cell_tensor=cell.tensor)
+            work.prep.lap("cell around Gamma", back.mixing)
         _internal_bands(work, back, slope)
         pulls.release()
-    return energy, slope
+    return energy + around, slope
 
 
 def exchange_minus_xc(work: Workspace) -> tuple:
@@ -374,8 +392,10 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
         terms = list(carrier_terms(energy, n_occ, p, gap, rule))
         line = prep.band_sums(terms, n_line)
         prep.lap("sums of the carriers")
-        pairs = None if kernel is None else kernel.line(prep)
-        (correlation, direct), z_chi, z, pulls = _screen(work, chi, c, line, rule.c, rule, pairs)
+        pairs, cell = None if kernel is None else kernel.line(prep), None
+        if kernel is None and head_wanted(prep.config):            # an exciton is neutral: nothing is left
+            cell = Cell(work, [0.0], [1.0], charge=(np.maximum(p, 0.0).sum() / n_k, np.maximum(-p, 0.0).sum() / n_k))
+        (correlation, direct, around), z_chi, z, pulls = _screen(work, chi, c, line, rule.c, rule, pairs, cell)
         prep.lap("screening of the carriers")
         for stack in (near, line, pairs):
             if stack is not None:
@@ -413,6 +433,9 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
             stack.release()
         if kernel is not None:
             _follow_kernel(work, kernel, outer, own)
+        if cell is not None:
+            cell.follow(back, slope)
+            prep.receipt["cell_tensor"] = cell.tensor
         _internal_bands(work, back, slope)
         half = orbitals.rows * jnp.asarray(0.5 * own)[..., None]
         density = field.density(orbitals, half)
@@ -429,5 +452,7 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
              "Sigma_x": exchange, "Sigma_c": correlation}
     if kernel is not None:
         parts |= {"exchange": kernel.exchange, "attraction": direct}
+    if cell is not None:
+        parts["head"] = around
     return parts, slope
 

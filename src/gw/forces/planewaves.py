@@ -194,6 +194,19 @@ def _points_program(mesh, plan, lattice):
     return _compiled(mesh, local, (ROWS, REP, REP, REP, REP), FACE)
 
 
+def at_points(rows, spheres: Spheres, meta, mesh):
+    """Rows of coefficients at the interpolation points, a face.
+
+    Normalized on the grid, as the orbitals the interpolation vectors were fitted to.
+    """
+    basis, plan = meta.mu_basis, SphereBoxPlan.from_gvecs_3d(spheres.g, spheres.grid, mask=spheres.live)
+    flat = np.ravel_multi_index(tuple(np.moveaxis(spheres.g % np.asarray(spheres.grid), -1, 0)), spheres.grid)
+    index = plan.compact_box_index_np(np.where(
+        spheres.live, flat, plan.full_size + np.arange(flat.shape[1])))
+    return _points_program(mesh, plan, tuple(int(n) for n in basis.lattice))(rows, *(everywhere(a, mesh) for a in (
+        index, spheres.k_crys, np.asarray(basis.packed_indices, np.int32), np.asarray(basis.active_mask, float))))
+
+
 def load_orbitals(wfn, spheres: Spheres, energy, bands: tuple, meta, mesh) -> Orbitals:
     """Bands ``bands[0] .. bands[1] - 1`` of every k; each rank reads its own rows."""
     from common.collectives import process_rank, put_local_device_shards
@@ -208,15 +221,8 @@ def load_orbitals(wfn, spheres: Spheres, energy, bands: tuple, meta, mesh) -> Or
     rows = put_local_device_shards((len(own), size * ranks, own.shape[2]),
                                    NamedSharding(mesh, ROWS),
                                    [(mesh.local_devices[0], jnp.asarray(own))])
-    # Normalized on the grid, as the orbitals the interpolation vectors were fitted to.
-    basis, plan = meta.mu_basis, SphereBoxPlan.from_gvecs_3d(spheres.g, spheres.grid, mask=spheres.live)
-    flat = np.ravel_multi_index(tuple(np.moveaxis(spheres.g % np.asarray(spheres.grid), -1, 0)), spheres.grid)
-    index = plan.compact_box_index_np(np.where(
-        spheres.live, flat, plan.full_size + np.arange(flat.shape[1])))
-    values = _points_program(mesh, plan, tuple(int(n) for n in basis.lattice))(rows, *(everywhere(a, mesh) for a in (
-        index, spheres.k_crys, np.asarray(basis.packed_indices, np.int32), np.asarray(basis.active_mask, float))))
     last = first + np.minimum(np.arange(size * ranks), count - 1)
-    return Orbitals(rows, values, np.asarray(energy, float)[:, last], first, count)
+    return Orbitals(rows, at_points(rows, spheres, meta, mesh), np.asarray(energy, float)[:, last], first, count)
 
 
 # ---------------------------------------------------------------------------

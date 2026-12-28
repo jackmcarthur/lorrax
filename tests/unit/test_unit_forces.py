@@ -229,6 +229,95 @@ def test_one_imaginary_frequency(kind):
         assert found == pytest.approx(_slope(value, operands, change), rel=1e-6), group
 
 
+@pytest.mark.parametrize("logarithm", [True, False])
+def test_the_cell_around_gamma_in_one_frequency(logarithm):
+    """``share <ln eps>`` or ``share <v (1/eps - 1)>`` with ``A = direct - w^+ (1 + K)^-1 w``: its slope in ``K``."""
+    from gw.forces.head import cell_nodes, cell_slope
+    g_s, factor, share = 2.0, 4.0 / EDGE, 0.3
+    rng, h, operands, of_occupied, _ = _stage(False)
+    weight, coulomb, dyads = cell_nodes(np.eye(3) * 1.1, (2, 2, 2), slab=False, volume=100.0)
+    weight = weight if logarithm else coulomb
+    wings, direct = 0.1 * _random(rng, 1, 5, 3), 0.05 * _hermitian(rng, 1, 3, 3).real + 2.0 * np.eye(3)
+    tables = [jnp.asarray(x) for x in (direct.reshape(1, 9), weight[None], dyads.reshape(1, -1))]
+
+    def run(a, *cell):
+        options = dict(share=share, logarithm=logarithm) if cell else {}
+        return matrices.frequency_stage(local_ops(), [*a, *([jnp.asarray(wings)] if cell else [])], *cell,
+                                        nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=factor, g_s=g_s, **options)
+    out, plain = run(operands, *tables), run(operands)
+    k = (2.0 * g_s * _dagger(h) @ operands[0] @ h + factor * of_occupied(lambda x: x / (x * x + 0.16)))[0]
+    w = _dagger(h)[0] @ wings[0]
+    np.testing.assert_allclose(out["fold"][0], _dagger(w) @ np.linalg.solve(np.eye(5) + k, w), atol=1e-10)
+    np.testing.assert_allclose(out["value"], plain["value"], atol=1e-12)
+
+    def value(k):
+        fold = _dagger(w) @ np.linalg.solve(np.eye(5) + k, w)
+        return share * cell_slope(direct[0] - 0.5 * (fold + _dagger(fold)).real, weight, dyads, logarithm)[0]
+    change = _hermitian(rng, 5, 5)
+    slope = (value(k + 1e-5 * change) - value(k - 1e-5 * change)) / 2e-5
+    more = np.asarray(out["k_bar"] - plain["k_bar"])[0]
+    assert np.trace(more @ change).real == pytest.approx(slope, rel=1e-6)
+
+
+def test_the_average_over_the_cell_around_gamma():
+    from gw.forces.head import cell_nodes
+    weight, coulomb, dyads = cell_nodes(2.0 * np.eye(3), (2, 2, 2), slab=False, volume=5.0)    # a cube of side 1
+    assert weight.sum() == pytest.approx(1.0) and np.einsum("j,jab->ab", weight, dyads) == pytest.approx(
+        8.0 * np.pi / 3.0 * np.eye(3), abs=5e-3)
+    # int d^3q / q^2 over the cube [-1, 1]^3 is 15.34825.
+    assert coulomb.sum() == pytest.approx(8.0 * np.pi * 15.34825 / 2.0 / 5.0, rel=5e-4)
+    b = np.array([[1.0, 0.0, 0.0], [-0.5, np.sqrt(0.75), 0.0], [0.0, 0.0, 0.2]])
+    weight, coulomb, dyads = cell_nodes(b, (3, 3, 1), slab=True, volume=5.0)
+    height, q = np.pi / 0.2, np.sqrt(np.trace(dyads, axis1=1, axis2=2))
+    assert weight.sum() == pytest.approx(1.0) and not dyads[:, 2].any() and q.min() > 0.0
+    # Between the inscribed circle and that of the same area, for v = (8 pi / q^2)(1 - exp(-q height)).
+    def disc(r):
+        x = np.linspace(0.0, r, 20001)[1:]
+        return np.sum(16.0 * np.pi**2 / x * (1.0 - np.exp(-x * height))) * (x[1] - x[0])
+    area = np.sqrt(0.75) / 9.0
+    assert disc(1.0 / 6.0) / area / 5.0 < coulomb.sum() < 1.001 * disc(np.sqrt(area / np.pi)) / area / 5.0
+
+
+def test_the_weights_of_the_omitted_bands():
+    from gw.forces.head import _weights
+    x, nu = np.array([0.3, 1.7, 5.0]), 0.6
+    f_1, f_2, df_1, df_2 = _weights(x, nu)
+    np.testing.assert_allclose((f_1, f_2), (1.0 / (x * (x * x + nu * nu)), 1.0 / (x * x + nu * nu)))
+    for slope, at in ((df_1, 0), (df_2, 1)):
+        np.testing.assert_allclose(slope, (_weights(x + 1e-6, nu)[at] - _weights(x - 1e-6, nu)[at]) / 2e-6, rtol=1e-7)
+
+
+def test_pairs_of_the_cell_around_gamma(cpu_mesh_2x2):
+    """The slopes in the velocity, in the potentials of the wings and in the energies, against differences."""
+    from gw.forces import head
+    rng, mesh, n_occ, nu = np.random.default_rng(18), cpu_mesh_2x2, 3, 0.4
+    e, b = np.sort(rng.uniform(-1.0, 2.0, (2, 8)), axis=1), rng.normal(size=(3, 3))
+    e[:, n_occ:], b = e[:, n_occ:] + 1.0, b @ b.T
+    v, r, dv, dr = (_random(rng, 3, 2, 8, 8) for _ in range(4))
+    de = rng.normal(size=e.shape)
+    v, r, dv, dr = (x[..., :4] for x in (v, r, dv, dr))              # all bands by the occupied ones, padded
+    pairs = (np.arange(8) >= n_occ)[:, None] & (np.arange(4) < n_occ)
+
+    def value(x):
+        d = np.where(pairs, (e + x * de)[:, :, None] - (e + x * de)[:, None, :4], 1.0)
+        p, q, s = v + x * dv, r + x * dr, d * d + nu * nu
+        first = np.einsum("ab,akni,bkni->kni", b, p.conj(), p) / (d * s)
+        return np.sum(pairs * (first - 2.0 * np.einsum("ab,akni,bkni->kni", b, p.conj(), q) / s).real)
+
+    def put(x):
+        return tuple(_face(a, mesh) for a in x)
+    v_bar, r_bar, e_bar = head._backward_program(mesh, n_occ)(
+        put(v), put(r), jnp.asarray(e), jnp.asarray(nu), jnp.asarray(b))
+    found = 2.0 * (np.vdot(dv, np.stack(v_bar)) + np.vdot(dr, np.stack(r_bar))).real
+    found += np.sum(np.asarray(head._band_slopes_program(mesh)(e_bar)) * de)
+    assert found == pytest.approx((value(1e-5) - value(-1e-5)) / 2e-5, rel=1e-7)
+    direct, f = head._forward_program(mesh, n_occ)(put(v), jnp.asarray(e), jnp.asarray(nu))
+    d = np.where(pairs, e[:, :, None] - e[:, None, :4], 1.0)
+    np.testing.assert_allclose(np.stack(f), pairs * v / (d * d + nu * nu), atol=1e-13)
+    np.testing.assert_allclose(
+        direct, np.einsum("akni,bkni->ab", v.conj(), pairs * v / (d * (d * d + nu * nu))), atol=1e-11)
+
+
 def test_a_response_that_is_not_positive_is_seen():
     """Its Cholesky factor is NaN: so must be the energy, or GATE forces_finite never fires."""
     operands = _stage(False)[2]
