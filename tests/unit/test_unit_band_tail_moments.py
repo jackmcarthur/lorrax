@@ -1219,3 +1219,171 @@ def test_r2_lane5_sphere_kernels_own_atoms_p4_vs_p1_and_dummy_ranks():
             m_p4 = per_rank_b[a] @ per_rank_k[a][kappa] @ per_rank_b[a].T
             np.testing.assert_allclose(m_p4, m_p1, rtol=1e-8, atol=1e-9 * np.abs(m_p1).max())
             assert np.linalg.norm(m_p4 - m_p1) <= 2.0e-9 * np.linalg.norm(m_p1)
+
+
+def test_r3_lane3_ill_conditioned_atom_kernel_qr_overlap_cap_and_nan_metrics(monkeypatch, cpu_mesh_2x2):
+    """Verify P1-1 QR range-finder on kappa(f)~1e7, P1-2 overlap block HBM cap,
+    NaN-safe _sphere_tier_metrics_body, non-donated _reduce_sum_vec_program, and dev_cap a_batch."""
+    import runtime.tiles as tiles
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    rng = np.random.default_rng(909)
+
+    # 1. P1-1: Ill-conditioned f (kappa ~ 1e7) in BOTH n_s > m_dim and n_s <= m_dim branches
+    #    must produce strictly finite, accurate basis & kernel (normal-equation Cholesky would NaN).
+    for n_s_ic, n_local_ic, n_b_ic in ((96, 4, 6), (20, 4, 6)):
+        n_i_ic, n_sets_ic, rank_ic = 6, 2, 12
+        # Build phi and b so f = (phi * b_tilde) has condition number ~ 1e7.
+        q_s, _ = np.linalg.qr(rng.standard_normal((n_s_ic, max(n_local_ic, n_b_ic))))
+        phi_ic = (q_s[:, :n_local_ic] * np.geomspace(1.0, 1.0e-7, n_local_ic)).T.copy()
+        b_ic = (q_s[:, :n_b_ic] * np.geomspace(1.0, 1.0e-3, n_b_ic)).T.copy()
+        g_ic = rng.standard_normal((2, n_i_ic, 1, n_local_ic))
+        c_raw = rng.standard_normal((3, 1, 1, n_b_ic, n_b_ic))
+        c_ic = (0.5 * (c_raw + np.swapaxes(c_raw, -1, -2))).astype(np.complex128)
+        w_ic = rng.uniform(0.1, 1.0, size=(n_sets_ic, n_i_ic))
+        sh_ic = rng.uniform(0.5, 2.0, size=(n_i_ic,))
+        out = btm._atom_kernel_body(
+            jnp.asarray(phi_ic[None]), jnp.asarray(g_ic[None]),
+            jnp.asarray(w_ic), jnp.asarray(sh_ic),
+            jnp.asarray(b_ic[None]), jnp.asarray(c_ic[None]),
+            jnp.asarray(float(N**3)),
+            n_local=n_local_ic, n_probe=16, rank=rank_ic, phi_is_weighted=False,
+        )
+        for key_name in ("basis", "kernel", "weight", "fold", "kernel_err"):
+            arr = np.asarray(out[key_name])
+            assert np.isfinite(arr).all(), f"non-finite {key_name} for n_s={n_s_ic}"
+        assert float(out["kernel_err"][0]) < 1.0e-6
+
+    # Also verify rank-deficient _orth_tilde_chol remains strictly finite.
+    rank_def = jnp.zeros((2, 16, 64), dtype=jnp.float64).at[:, :3, :16].set(
+        jnp.asarray(rng.standard_normal((2, 3, 16))))
+    orth_c = btm._orth_tilde_chol(rank_def, 16)
+    orth_q = btm._orth_tilde_qr(rank_def, 16)
+    assert np.isfinite(np.asarray(orth_c)).all() and np.isfinite(np.asarray(orth_q)).all()
+
+    # 2. P1-2: _max_atom_projector_overlap_device caps blocks accounting for n_beta (ua/ub + part).
+    n_at_ov, n_beta_ov, n_s_ov, n_r_ov = 12, 24, 32, 128
+    idx_ov = np.stack([(np.arange(n_s_ov) + 4 * a) % n_r_ov for a in range(n_at_ov)]).astype(np.int32)
+    beta_ov = rng.standard_normal((n_at_ov, n_beta_ov, n_s_ov))
+    cov_ov = btm.cover_table(idx_ov, [n_s_ov] * n_at_ov, n_r_ov)
+    proj_ov = btm.Projectors(
+        jnp.asarray(idx_ov), jnp.zeros((n_at_ov, n_s_ov, 3)),
+        jnp.asarray(beta_ov), jnp.zeros((n_at_ov, 1, 1, n_beta_ov, n_beta_ov)),
+        jnp.asarray(cov_ov),
+    )
+    ref_ov = btm.max_atom_projector_overlap(proj_ov, beta_host=beta_ov, cover_host=cov_ov)
+    call_shapes = []
+    real_prog = btm._overlap_block_gemm_program()
+
+    def _recording_prog(beta_d, sa_d, sb_d):
+        call_shapes.append(tuple(int(d) for d in sa_d.shape))
+        return real_prog(beta_d, sa_d, sb_d)
+
+    with monkeypatch.context() as mp:
+        # Budget large enough for 16 blocks at n_beta=24 (16 * (16*32*24 + 8*24^2) = ~270 KiB),
+        # small enough to force multiple chunks (whereas old 8*blk budget would run 1 giant call).
+        mp.setattr(tiles, "PJRT_DOUBLE_BUF_BYTES", 300 << 10)
+        mp.setattr(btm, "_overlap_block_gemm_program", lambda: _recording_prog)
+        import lxkit
+        mp.setattr(lxkit, "device_vendor", lambda _dev: "cuda")
+        got_ov = btm.max_atom_projector_overlap(proj_ov, cover_host=cov_ov)
+    assert got_ov == pytest.approx(ref_ov, rel=1e-12)
+    assert len(call_shapes) >= 2 and all(sh[0] <= 16 for sh in call_shapes), call_shapes
+
+    # 3. Critic P1: _sphere_tier_metrics_body keeps metrics[1:4] finite when NaN appears.
+    w_nan = jnp.array([[1.0, 0.5, jnp.nan], [1.0, 0.2, 0.1]])
+    b_ok = jnp.ones((2, 4, 3))
+    k_ok = jnp.ones((2, 1, 3, 3, 3))
+    lo_nan = jnp.array([jnp.nan, 0.01])
+    ke_nan = jnp.array([0.02, jnp.nan])
+    # Live atom 0 has NaN -> not_finite == 1.0 AND metrics[1:4] strictly finite.
+    m_live_nan = np.asarray(btm._sphere_tier_metrics_body(
+        jnp.array([True, True]), w_nan, b_ok, k_ok, lo_nan, ke_nan, jnp.asarray(1e-3)))
+    assert m_live_nan[0] == 1.0 and np.isfinite(m_live_nan[1:]).all()
+    # Padded atom 0 has NaN, live atom 1 is clean -> not_finite == 0.0 AND metrics[1:4] finite.
+    m_pad_nan = np.asarray(btm._sphere_tier_metrics_body(
+        jnp.array([False, True]), w_nan, b_ok, k_ok,
+        jnp.array([jnp.nan, 0.01]), jnp.array([jnp.nan, 0.02]), jnp.asarray(1e-3)))
+    assert m_pad_nan[0] == 0.0 and m_pad_nan[2] == pytest.approx(0.01) and m_pad_nan[3] == pytest.approx(0.02)
+
+    # 4. Critic P1: _reduce_sum_vec_program does NOT donate/delete input buffer.
+    vec = jax.device_put(jnp.arange(12, dtype=jnp.float64).reshape(4, 3),
+                         NamedSharding(cpu_mesh_2x2, P(("x", "y"), None)))
+    summed = btm._reduce_sum_vec_program(cpu_mesh_2x2)(vec)
+    assert not vec.is_deleted()
+    np.testing.assert_allclose(np.asarray(summed)[0], np.arange(12, dtype=np.float64).reshape(4, 3).sum(axis=0))
+
+    # 5. Finding A: dev_cap allows a_batch == n_own fused call even when work_per_atom > TILE_BYTES.
+    toy = _toy(1)
+    ham, points = _hamiltonian(toy, 3.3, True)
+    n = len(toy.f)
+    weights = np.broadcast_to(toy.f, (2, n)).reshape(1, -1) / len(toy.states)
+    u_list = [np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index])
+              for g in _functions(toy, ham)]
+    u = np.moveaxis(np.concatenate(u_list, axis=1), 3, 0)
+    n_s = u.shape[-1]
+    idx_pad = np.zeros((2, n_s), dtype=np.int32)
+    pos_pad = np.zeros((2, n_s, 3), dtype=np.float64)
+    b_list, c_list = [], []
+    for a, (idx, pos) in enumerate(points):
+        b, c = btm.nonlocal_powers(_beta_g(np.zeros(3), a).reshape(4, -1), np.arange(N**3),
+                                   toy.e[a], jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
+        pad = n_s - len(idx)
+        idx_pad[a, :len(idx)] = idx
+        pos_pad[a, :len(idx)] = pos
+        b_list.append(np.pad(b.real, ((0, 0), (0, pad))))
+        c_list.append(c)
+        u[a, ..., len(idx):] = 0.0
+    own_dev = btm.OwnAtoms((0, 1), idx_pad, pos_pad,
+                           jnp.asarray(np.stack(b_list)), jnp.asarray(np.stack(c_list)))
+    k_of = np.repeat(np.arange(len(toy.kpts)), n)
+    band_of = np.tile(np.arange(n), len(toy.kpts))
+    eps = np.concatenate([st[4] for st in toy.states])
+    seen_with_metrics = []
+    real_tier_prog = btm._sphere_tier_batched_program
+
+    def _spy_tier_prog(nl, np_, rk, rg, wm):
+        seen_with_metrics.append(wm)
+        return real_tier_prog(nl, np_, rk, rg, wm)
+
+    with monkeypatch.context() as mp:
+        # Shrink TILE_BYTES tiny while keeping static_cap_bytes large: device u must use dev_cap -> fused!
+        mp.setattr(tiles, "TILE_BYTES", 1024)
+        mp.setattr(tiles, "static_cap_bytes", lambda _frac, default=0: 512 << 20)
+        mp.setattr(btm, "_sphere_tier_batched_program", _spy_tier_prog)
+        btm.sphere_kernels(
+            (np.array(toy.kpts), k_of, eps, jnp.asarray(u)), own_dev,
+            n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s, weights=weights, band_of=band_of,
+            gathered_index_pos=(idx_pad, pos_pad))
+    assert seen_with_metrics and all(seen_with_metrics), f"expected fused with_metrics=True, got {seen_with_metrics}"
+
+    # 6. atom_state_values parity for real g (real_gamma) and complex g (ns=1, 2) with None padding.
+    for g_cplx, ns_v in ((False, 1), (True, 1), (True, 2)):
+        n_at_v, n_i_v, n_loc_v, n_bv, r_v, n_ev = 3, 10, 5, 6, 4, 2
+        pull_v = rng.standard_normal((n_ev, 3, n_at_v, r_v, r_v))
+        fold_v = rng.standard_normal((n_at_v + 1, n_loc_v, n_bv, r_v))
+        c_v = rng.standard_normal((n_at_v + 1, 3, ns_v, ns_v, n_bv, n_bv)) + 1j * rng.standard_normal(
+            (n_at_v + 1, 3, ns_v, ns_v, n_bv, n_bv))
+        g_v = rng.standard_normal((n_at_v + 1, 2, n_i_v, ns_v, n_loc_v))
+        if g_cplx:
+            g_v = g_v + 1j * rng.standard_normal((n_at_v + 1, 2, n_i_v, ns_v, n_loc_v))
+        sh_v = rng.uniform(0.3, 2.0, size=(n_i_v,))
+        st_v = btm.AtomStates((0, 1, 2, None), jnp.asarray(g_v), jnp.asarray(fold_v),
+                              jnp.asarray(c_v), sh_v, N**3)
+        got_v = btm.atom_state_values(jnp.asarray(pull_v), st_v)
+        # Explicit reference loop over _POWERS on live atoms 0..2.
+        d_ref = np.asarray(btm._pair_coefficients(jnp.asarray(sh_v)))
+        want_v = np.zeros((n_ev, n_i_v), dtype=np.float64)
+        for a in range(n_at_v):
+            p_a = 0.5 * (pull_v[:, :, a] + np.swapaxes(pull_v[:, :, a], -1, -2))
+            half_a = np.einsum("axr,ekrq->ekaxq", fold_v[a], p_a)
+            cf_a = np.einsum("mstxy,byq->mstbxq", c_v[a], fold_v[a])
+            for n_p, (kap, m_p) in enumerate(btm._POWERS):
+                core_a = np.einsum("eaxq,stbxq->estab", half_a[:, kap - 1], cf_a[m_p - 1])
+                kg_a = np.einsum("estab,zitb->ezisa", core_a, g_v[a])
+                pp = np.einsum("isa,eisa->ei", np.conj(g_v[a, 0]), kg_a[:, 0]).real
+                pr = np.einsum("isa,eisa->ei", np.conj(g_v[a, 0]), kg_a[:, 1]).real
+                rr = np.einsum("isa,eisa->ei", np.conj(g_v[a, 1]), kg_a[:, 1]).real
+                want_v += d_ref[n_p, 0] * pp + 2.0 * d_ref[n_p, 1] * pr + d_ref[n_p, 2] * rr
+        want_v /= (N**3) ** 2
+        np.testing.assert_allclose(got_v, want_v, rtol=1e-13, atol=1e-13 * np.abs(want_v).max())

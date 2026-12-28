@@ -746,3 +746,153 @@ def test_r2_lane5_orbital_dev_cache_atom_states_spill_and_couplings_is_real(
     dev_own_rest = crys.blocks._dev_own
     crys.release()
     assert g_rest.is_deleted() and dev_own_rest.is_deleted() and crys.atom_states is None
+
+
+def test_r3_lane3_table_single_compile_crystal_shared_buf_and_fused_scf(
+        tmp_path, cpu_mesh_1x1, cpu_mesh_2x2):
+    """Verify: (1) _table_program compiles ONCE when ham has committed=True leaves (P>1),
+    (2) Crystal to_host -> to_device -> to_host -> release is safe with 1-local-device shared
+    buffers, (3) fused build_dft_potentials matches unfused reference on mixed-NLCC multi-species
+    (both 3D & 2D), and (4) branchless _build_atoms_z_batch_program + all_couplings match reference."""
+    import dataclasses
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw import band_tail_orbitals as bto
+    from gw.band_tail_crystal import Crystal, Levels, everywhere
+    from gw.band_tail_fields import Atoms, OrbitalSet
+    from psp import dft_operators as dft_ops, ionic_gspace as ig, scf_potential as scf_pot
+    from psp.pseudos import load_pseudopotentials
+    from psp.species import extract_species
+    from psp.vnl_ops import build_dense_E_super, build_vnl_kdata_from_kvec, build_vnl_setup
+
+    rng = np.random.default_rng(808)
+
+    # 1. _table_program compiles ONCE when ham.v_loc and ham.projectors.beta are committed=True.
+    grid = (8, 8, 8)
+    n_r = int(np.prod(grid))
+    width, steps = 4, 3
+    n_b = width * steps
+    flat_idx = np.arange(32, dtype=np.int32)
+    energy = np.sort(rng.uniform(-1.0, 1.0, size=(1, n_b)), axis=1)
+    occ = rng.uniform(0.1, 1.0, size=(1, n_b))
+    sets = np.stack([occ, np.ones_like(occ)])
+    n_at, n_beta, n_s = 2, 2, 10
+    p_idx = np.stack([np.arange(0, n_s), np.arange(10, 10 + n_s)]).astype(np.int32)
+    cov = jnp.asarray(btm.cover_table(p_idx, [n_s, n_s], n_r))
+    m = rng.standard_normal((n_at, n_beta, n_beta))
+    coup = (0.5 * (m + np.swapaxes(m, -1, -2)))[:, None, None].astype(np.complex128)
+    v_loc_comm = jax.device_put(
+        jnp.asarray(rng.standard_normal(grid)), NamedSharding(cpu_mesh_2x2, P())
+    ).addressable_data(0)
+    beta_comm = jax.device_put(
+        jnp.asarray(rng.standard_normal((n_at, n_beta, n_s))), NamedSharding(cpu_mesh_2x2, P())
+    ).addressable_data(0)
+    assert v_loc_comm.committed and beta_comm.committed
+    proj = btm.Projectors(
+        jnp.asarray(p_idx), jnp.zeros((n_at, n_s, 3)), beta_comm, jnp.asarray(coup), cov,
+        couplings_is_real=True,
+    )
+    cart = np.eye(3, dtype=np.float64)
+    ham = btm.Hamiltonian(btm.box_momenta_device(grid, cart), jnp.asarray(cart), v_loc_comm, proj)
+    blocks = bto.OrbitalBlocks(
+        cpu_mesh_1x1, grid, np.zeros((1, 3)), energy, flat_idx[None],
+        width, steps, np.zeros(n_b, dtype=int), np.arange(n_b, dtype=int),
+    )
+    blocks.own = [
+        (0, rng.standard_normal((width, 1, 32)) + 1j * rng.standard_normal((width, 1, 32)))
+        for _ in range(steps)
+    ]
+    for pair_real in (False, True):
+        blocks._real_gamma_ok = pair_real
+        bto._table_program.cache_clear()
+        th, _, _, _, _ = blocks.tables(sets, ham, n_at_padded=n_at, return_diag=True, u_on_device=True)
+        jax.block_until_ready(th)
+        assert bto._table_program(blocks.plan, True, pair_real=pair_real)._cache_size() == 1
+
+    # 2. Crystal 1-local-device shared-buffer to_host -> to_device -> to_host -> release.
+    idx_h = p_idx.copy()
+    pos_h = np.zeros((n_at, n_s, 3), dtype=np.float64)
+    cov_h = np.asarray(cov)
+    idx_d, pos_d, cov_d = jnp.asarray(idx_h), jnp.asarray(pos_h), jnp.asarray(cov_h)
+    proj_c = btm.Projectors(idx_d, pos_d, jnp.asarray(rng.standard_normal((n_at, n_beta, n_s))),
+                            jnp.asarray(coup), cov_d, couplings_is_real=True)
+    ham_c = btm.Hamiltonian(btm.box_momenta_device(grid, cart), jnp.asarray(cart),
+                            jnp.asarray(rng.standard_normal(grid)), proj_c)
+    atoms_dev = Atoms(idx_d, pos_d, jnp.asarray(rng.standard_normal((n_at, n_s, 4))), cov_d)
+    atoms_rep = jax.tree.map(lambda x: everywhere(x, cpu_mesh_1x1), atoms_dev)
+    host_cache = {id(idx_d): idx_h, id(pos_d): pos_h, id(cov_d): cov_h}
+    for dl, rl in zip(jax.tree.leaves(atoms_dev), jax.tree.leaves(atoms_rep)):
+        if id(dl) in host_cache:
+            host_cache[id(rl)] = host_cache[id(dl)]
+    oset = OrbitalSet(everywhere(th[0], cpu_mesh_1x1), everywhere(np.zeros((3, n_r)), cpu_mesh_1x1), None)
+    levels = Levels(energy, energy, occ, occ, None, 0.5, 2.0, n_b, n_b, 2.0)
+    crys = Crystal(grid, levels, None, ham_c, atoms_rep, [oset], None, 1.5, _host_cache=host_cache)
+    crys.to_host()
+    assert idx_d.is_deleted() and atoms_rep.index.is_deleted()
+    crys.to_device(cpu_mesh_1x1)
+    # On 1-local-device mesh, atoms.index wraps ham.projectors.index zero-copy (same buffer ptr).
+    assert (crys.atoms.index.unsafe_buffer_pointer()
+            == crys.hamiltonian.projectors.index.unsafe_buffer_pointer())
+    np.testing.assert_array_equal(np.asarray(crys.atoms.index), idx_h)
+    crys.to_host()
+    crys.to_device(cpu_mesh_1x1)
+    crys.release()
+    assert crys.hamiltonian is None and crys.atoms is None
+
+    # 3. Fused build_dft_potentials matches unfused build_ionic_and_core + compute_V_scf_from_V_loc
+    #    on a mixed multi-species system (different msh lengths + mixed has_nlcc True/False) in 3D & 2D.
+    for name in ("fixture/H.upf", "fixture_na/Na.upf"):
+        shutil.copy(FIXTURES / name, tmp_path)
+    pseudos = load_pseudopotentials(str(tmp_path))
+    sp_base = extract_species(pseudos)
+    # Inject synthetic smooth NLCC on one species (Na) while keeping H without NLCC and different msh!
+    sp_mixed = []
+    for sp in sp_base:
+        if sp.z_atomic == 11:
+            rc_syn = 0.05 * np.exp(-2.0 * sp.r ** 2)
+            sp_mixed.append(dataclasses.replace(sp, has_nlcc=True, rho_core_r=rc_syn))
+        else:
+            sp_mixed.append(sp)
+    a_cell = 6.5
+    fg = (8, 8, 8)
+    blat = 2.0 * np.pi / a_cell
+    bvec = np.eye(3, dtype=np.float64)
+    bdot = (blat ** 2) * np.eye(3, dtype=np.float64)
+    mf = SimpleNamespace(
+        fft_grid=fg, nspinor=1, spinorbit=False, bvec=bvec, bdot=bdot, blat=blat,
+        ecutwfc=6.0, ecutrho=24.0, cell_volume=a_cell ** 3,
+        atom_types=np.array([1, 11, 1]),
+        atom_crys=np.array([[0.1, 0.2, 0.3], [0.6, 0.5, 0.4], [0.3, 0.8, 0.7]]),
+    )
+    rho_test = jnp.asarray(0.02 + 0.01 * np.abs(rng.standard_normal(fg)), dtype=jnp.float64)
+    for trunc in (False, True):
+        v_loc_ref, rc_ref, rcg_ref = ig.build_ionic_and_core(
+            mf, pseudos, fg, truncation_2d=trunc, need_core=True, species_list=sp_mixed)
+        v_scf_ref = dft_ops.compute_V_scf_from_V_loc(
+            v_loc_ref, rho_test, rc_ref, rcg_ref, None,
+            jnp.asarray(bdot), jnp.asarray(bvec), jnp.asarray(blat), truncation_2d=trunc)
+        v_scf_got, v_loc_got, _ = scf_pot.build_dft_potentials(
+            mf, pseudos, rho_test, truncation_2d=trunc, build_vnl=False,
+            verbose=False, species_list=sp_mixed)
+        np.testing.assert_allclose(np.asarray(v_loc_got), np.asarray(v_loc_ref), rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(np.asarray(v_scf_got), np.asarray(v_scf_ref), rtol=1e-13, atol=1e-13)
+
+    # 4. Branchless _build_atoms_z_batch_program (both use_eigts=True and False) + all_couplings.
+    setup = build_vnl_setup(mf, pseudos=pseudos, nspinor=1, q_max=1.02 * np.sqrt(24.0),
+                            derivatives=False, build_compact=False, species_list=sp_base,
+                            print_fn=lambda _: None)
+    rows = _ProjectorRows.of(setup, fg, blat * bvec, 24.0)
+    coup_all = rows.all_couplings(3)
+    for a in range(3):
+        np.testing.assert_array_equal(coup_all[a], rows.atom(a)[1])
+    # Force use_eigts=False via artificially tiny eigts_half and verify exact match with use_eigts=True.
+    z_eigts, _ = rows.atoms_batch([0, 1, 2])
+    setup_small = dataclasses.replace(setup, eigts_half=(0, 0, 0))
+    rows_direct = _ProjectorRows(setup_small, rows.owner, rows.block, rows.n_beta, rows.g, rows.ramp)
+    z_direct, _ = rows_direct.atoms_batch([0, 1, 2])
+    np.testing.assert_allclose(np.asarray(z_eigts), np.asarray(z_direct), rtol=1e-13, atol=1e-13)
+    z_ref = np.asarray(build_vnl_kdata_from_kvec(np.zeros(3), rows.g, setup).Z) * rows.ramp
+    got_op = sum(np.einsum("xg,stxy,yh->sgth", np.conj(np.asarray(z_eigts[a])), coup_all[a],
+                           np.asarray(z_eigts[a])) for a in range(3))
+    want_op = np.einsum("xg,stxy,yh->sgth", np.conj(z_ref),
+                        np.asarray(build_dense_E_super(setup)), z_ref)
+    np.testing.assert_allclose(got_op, want_op, atol=1e-12 * np.abs(want_op).max())

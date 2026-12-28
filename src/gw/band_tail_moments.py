@@ -149,8 +149,10 @@ def _max_atom_projector_overlap_device(
         np.cumsum(n_blks_per_pair[:-1], out=pair_blk_starts[1:])
     n_blocks = int(pair_blk_starts[-1] + n_blks_per_pair[-1])
 
-    # Cap each host->device tile transfer well below PJRT_DOUBLE_BUF_BYTES.
-    max_blocks_per_call = max(16, int(PJRT_DOUBLE_BUF_BYTES // (8 * blk)))
+    # Cap each host->device tile transfer and device gather/GEMM working set <= PJRT_DOUBLE_BUF_BYTES.
+    n_beta = int(beta.shape[1])
+    bytes_per_block = max(8 * blk, 16 * blk * max(1, n_beta) + 8 * n_beta * n_beta)
+    max_blocks_per_call = max(16, int(PJRT_DOUBLE_BUF_BYTES // bytes_per_block))
     # Round cap down to a power of 2 so multi-call chunks compile only 1 shape.
     max_blocks_per_call = 1 << max(4, max_blocks_per_call.bit_length() - 1)
 
@@ -164,7 +166,6 @@ def _max_atom_projector_overlap_device(
     sb_all[dest_blk, dest_col] = hi_s
 
     prog = _overlap_block_gemm_program()
-    n_beta = int(beta.shape[1])
     bm_total = np.empty((n_blocks, n_beta, n_beta), dtype=np.float64)
     for b0 in range(0, n_blocks, max_blocks_per_call):
         b1 = min(b0 + max_blocks_per_call, n_blocks)
@@ -465,12 +466,11 @@ def _real_dot(a, b, weights):
 def add_tables(theta, spill, functions, weights):
     """``Theta[set, I, J, r] += sum f Re conj(g_I) g_J`` and ``spill[set] += sum f |r|^2``.
 
-    ``weights`` ``(set, nb)`` are the occupations over ``N_k``.  Coalesced stride-1 ``n_r``
-    contraction with zero ``dynamic-update-slice`` / ``scatter`` ops and explicit tiny-spin
-    unrolling (``ns in (1, 2)``).
+    ``weights`` ``(set, nb)`` are the occupations over ``N_k``.  Single fused non-innermost
+    reduction over ``nb`` with stride-1 ``n_r``, zero ``dynamic-update-slice`` / ``scatter``
+    ops, zero 16-way Python unroll, and no ``(5, 16, nb, n_r)`` intermediate materialization.
     """
     is_c = jnp.iscomplexobj(functions)
-    nb = int(functions.shape[1])
     ns = int(functions.shape[2])
     left = remainder(functions)
     if is_c:
@@ -480,37 +480,21 @@ def add_tables(theta, spill, functions, weights):
         size = sum(jnp.mean(left[:, sp] * left[:, sp], axis=-1)
                    for sp in range(ns))
     fl = functions[:N_LEFT]                                             # (N_LEFT, nb, ns, n_r)
-    if nb <= 16:
-        # Unrolled pointwise accumulation over nb <= 16: fuses directly with donated theta
-        # into ONE stride-1 kLoop kernel (zero DUS/scatter, zero delta intermediate buffer).
-        acc = theta
-        for b in range(nb):
-            if is_c:
-                prod_b = sum(
-                    fl[:, None, b, sp, :].real * functions[None, :, b, sp, :].real
-                    + fl[:, None, b, sp, :].imag * functions[None, :, b, sp, :].imag
-                    for sp in range(ns)
-                )                                                       # (N_LEFT, N_ORB, n_r)
-            else:
-                prod_b = sum(
-                    fl[:, None, b, sp, :] * functions[None, :, b, sp, :]
-                    for sp in range(ns)
-                )
-            acc = acc + weights[:, b, None, None, None] * prod_b[None]
-        return acc, spill + jnp.sum(weights * size[None, :], axis=1)
-    # Large synthetic nb > 16: single non-innermost reduce over nb (still zero DUS/scatter).
+    w_fl = weights[:, None, :, None, None] * fl[None]                   # (set, N_LEFT, nb, ns, n_r)
     if is_c:
-        prod = sum(
-            fl[:, None, :, sp, :].real * functions[None, :, :, sp, :].real
-            + fl[:, None, :, sp, :].imag * functions[None, :, :, sp, :].imag
-            for sp in range(ns)
-        )                                                               # (N_LEFT, N_ORB, nb, n_r)
-    else:
-        prod = sum(
-            fl[:, None, :, sp, :] * functions[None, :, :, sp, :]
+        delta = sum(
+            jnp.sum(
+                w_fl[:, :, None, :, sp, :].real * functions[None, None, :, :, sp, :].real
+                + w_fl[:, :, None, :, sp, :].imag * functions[None, None, :, :, sp, :].imag,
+                axis=3,
+            )
             for sp in range(ns)
         )
-    delta = jnp.sum(weights[:, None, None, :, None] * prod[None], axis=3)
+    else:
+        delta = sum(
+            jnp.sum(w_fl[:, :, None, :, sp, :] * functions[None, None, :, :, sp, :], axis=3)
+            for sp in range(ns)
+        )
     return theta + delta, spill + jnp.sum(weights * size[None, :], axis=1)
 
 
@@ -892,25 +876,58 @@ def _pair_coefficients(s):
         (3.0 * s * s, -2.0 * s, one), (3.0 * s, -one, zero), (one, zero, zero))])
 
 
-def _kernel_action_batched(density, c, y):
-    """Batched ``core_kappa y``: ``density (A, set, 6, s, t, a, b)``, ``c (A, 3, s, t, x, y)``,
-    ``y (A, a, x, v)`` -> ``(A, set, 3, a, x, v)``, real."""
-    cy = jnp.einsum("emstxy,ebyv->emstbxv", c, y)
-    out = [0.0, 0.0, 0.0]
-    for n, (kappa, m) in enumerate(_POWERS):
-        out[kappa - 1] = out[kappa - 1] + jnp.einsum(
-            "epstab,estbxv->epaxv", density[:, :, n], cy[:, m - 1]).real
-    return jnp.stack(out, axis=2)
+def _density_to_km(density):
+    """Pack lower-triangular ``(kappa, m)`` pairs ``(A, set, 6, ...)`` -> ``(A, set, 3, 3, ...)``."""
+    z = jnp.zeros_like(density[:, :, 0])
+    r0 = jnp.stack([density[:, :, 0], z, z], axis=2)
+    r1 = jnp.stack([density[:, :, 1], density[:, :, 2], z], axis=2)
+    r2 = jnp.stack([density[:, :, 3], density[:, :, 4], density[:, :, 5]], axis=2)
+    return jnp.stack([r0, r1, r2], axis=2)
 
 
-def _kernel_action_per_op_batched(density, c, y):
-    """Batched ``core_(p, kappa) y_(p, kappa)``: ``y (A, set, 3, a, x, v)`` -> same shape."""
-    out = [0.0, 0.0, 0.0]
-    for n, (kappa, m) in enumerate(_POWERS):
-        cy = jnp.einsum("estxy,epbyv->epstbxv", c[:, m - 1], y[:, :, kappa - 1])
-        out[kappa - 1] = out[kappa - 1] + jnp.einsum(
-            "epstab,epstbxv->epaxv", density[:, :, n], cy).real
-    return jnp.stack(out, axis=2)
+def _kernel_action_batched(density_km, c, y):
+    """Batched ``core_kappa y``: ``density_km (A, set, 3, 3, s, t, a, b)``,
+    ``c (A, 3, s, t, x, y)``, ``y (A, a, x, v)`` (real) -> ``(A, set, 3, a, x, v)``, real."""
+    if not jnp.iscomplexobj(density_km):
+        cy = jnp.einsum("emstxy,ebyv->emstbxv", c.real if jnp.iscomplexobj(c) else c, y)
+        return jnp.einsum("epkmstab,emstbxv->epkaxv", density_km, cy)
+    if not jnp.iscomplexobj(c):
+        cy = jnp.einsum("emstxy,ebyv->emstbxv", c, y)
+        return jnp.einsum("epkmstab,emstbxv->epkaxv", density_km.real, cy)
+    cy_r = jnp.einsum("emstxy,ebyv->emstbxv", c.real, y)
+    cy_i = jnp.einsum("emstxy,ebyv->emstbxv", c.imag, y)
+    return (jnp.einsum("epkmstab,emstbxv->epkaxv", density_km.real, cy_r)
+            - jnp.einsum("epkmstab,emstbxv->epkaxv", density_km.imag, cy_i))
+
+
+def _kernel_action_per_op_batched(density_km, c, y):
+    """Batched ``core_(p, kappa) y_(p, kappa)``: ``y (A, set, 3, a, x, v)`` (real) -> same shape.
+
+    Iterates over ``m in (0, 1, 2)`` on the lower-triangular slice ``k >= m`` so exact-zero
+    upper-triangular blocks are skipped and peak ``dy`` residency is reduced by 3x.
+    """
+    d_cplx = jnp.iscomplexobj(density_km)
+    c_cplx = jnp.iscomplexobj(c)
+    c_real = c.real if c_cplx else c
+    acc = [None, None, None]
+    for m in range(3):
+        d_m = density_km[:, :, m:, m]                               # (A, set, 3-m, s, t, a, b)
+        y_m = y[:, :, m:]                                           # (A, set, 3-m, b, y, v)
+        if not d_cplx:
+            dy = jnp.einsum("epkstab,epkbyv->epkstayv", d_m, y_m)
+            part = jnp.einsum("estxy,epkstayv->epkaxv", c_real[:, m], dy)
+        elif not c_cplx:
+            dy = jnp.einsum("epkstab,epkbyv->epkstayv", d_m.real, y_m)
+            part = jnp.einsum("estxy,epkstayv->epkaxv", c[:, m], dy)
+        else:
+            dy_r = jnp.einsum("epkstab,epkbyv->epkstayv", d_m.real, y_m)
+            dy_i = jnp.einsum("epkstab,epkbyv->epkstayv", d_m.imag, y_m)
+            part = (jnp.einsum("estxy,epkstayv->epkaxv", c.real[:, m], dy_r)
+                    - jnp.einsum("estxy,epkstayv->epkaxv", c.imag[:, m], dy_i))
+        for j in range(3 - m):
+            k = m + j
+            acc[k] = part[:, :, j] if acc[k] is None else acc[k] + part[:, :, j]
+    return jnp.stack(acc, axis=2)
 
 
 def _inverse_root(gram, keep: int):
@@ -953,7 +970,9 @@ def _b_tilde(b_batch, w_env):
 def _orth_tilde_chol(tilde_phi, n_local: int):
     """Branchless Cholesky re-orthonormalization of weighted rows ``tilde_phi (..., n_local, n_s)``."""
     gram = jnp.matmul(tilde_phi, jnp.swapaxes(tilde_phi, -1, -2))
-    return _chol_whiten_branchless(gram, tilde_phi, n_local, reg=1.0e-12)
+    n_s = int(tilde_phi.shape[-1])
+    reg = max(1.0e-10, 4.0 * n_s * max(1, n_local) * float(np.finfo(np.float64).eps))
+    return _chol_whiten_branchless(gram, tilde_phi, n_local, reg=reg)
 
 
 def _orth_tilde_qr(tilde_phi, n_local: int):
@@ -1067,10 +1086,12 @@ def _local_functions_batched_body(
     omega = _sketch_omega(orb_ids, key, n_local, ns)
     tilde_phi = jnp.einsum("ilc,aics->als", omega[:, :, :2 * ns] if real_gamma else omega, rows_sk)
 
-    for _ in range(3):
-        tilde_phi = _orth_tilde_chol(tilde_phi, n_local)
-        phi_t = jnp.swapaxes(tilde_phi, -1, -2)
-        tilde_phi = jnp.matmul(jnp.swapaxes(jnp.matmul(rows_2d, phi_t), -1, -2), rows_2d)
+    def _power_step(_, tp):
+        tp = _orth_tilde_qr(tp, n_local)
+        pt = jnp.swapaxes(tp, -1, -2)
+        return jnp.matmul(jnp.swapaxes(jnp.matmul(rows_2d, pt), -1, -2), rows_2d)
+
+    tilde_phi = jax.lax.fori_loop(0, 3, _power_step, tilde_phi)
 
     tilde_phi = _orth_tilde_qr(tilde_phi, n_local)
     phi_t = jnp.swapaxes(tilde_phi, -1, -2)
@@ -1134,8 +1155,7 @@ def _stream_local_functions(u_atom, phase_dev, k_of_np, w_basis_np, orb_ids_np, 
         return (u_d, jnp.asarray(k_c), jnp.asarray(w_c), jnp.asarray(id_c), m)
 
     sketch_fn = _local_sketch_program(n_local)
-    orth_reg_fn = _local_orth_program(n_local, False)
-    orth_exact_fn = _local_orth_program(n_local, True)
+    orth_fn = _local_orth_program(n_local, True)
     power_fn = _local_power_program()
     proj_fn = _local_project_program()
 
@@ -1156,14 +1176,14 @@ def _stream_local_functions(u_atom, phase_dev, k_of_np, w_basis_np, orb_ids_np, 
         tilde_phi = sketch_fn(tilde_phi, u_d, phase_dev, k_d, w_d, id_d, w_env, unit_dev, key)
 
     for _ in range(3):
-        tilde_phi = orth_reg_fn(tilde_phi)
+        tilde_phi = orth_fn(tilde_phi)
         phi_t = tilde_phi.T
         phi_next = jnp.zeros((n_local, n_s), dtype=jnp.float64)
         for _, (u_d, k_d, w_d, _, _) in _iter_chunks():
             phi_next = power_fn(phi_next, phi_t, u_d, phase_dev, k_d, w_d, w_env, unit_dev)
         tilde_phi = phi_next
 
-    tilde_phi = orth_exact_fn(tilde_phi)
+    tilde_phi = orth_fn(tilde_phi)
     phi_t = tilde_phi.T
     caught = jnp.zeros((), dtype=jnp.float64)
     whole = jnp.zeros((), dtype=jnp.float64)
@@ -1185,9 +1205,10 @@ def _atom_kernel_body(
 ):
     """Pure traced body of :func:`_atom_kernel_program` and :func:`_sphere_tier_batched_program`.
 
-    Uses branchless regularized Cholesky for ``y0_m`` (zero ``_chol_or_eigh_whiten`` ``lax.cond``),
-    picks sphere-space (``n_s <= m_dim``) vs Gram-space (``n_s > m_dim``) statically to minimize
-    FLOPs and memory, and keeps the two batched ``eigh_local`` calls outside ``vmap``.
+    Uses direct sphere-space branchless QR via :func:`_orth_tilde_qr` for ``y0_m`` (immune to
+    normal-equation ``kappa(f)^2`` ill-conditioning), picks sphere-space (``n_s <= m_dim``) vs
+    Gram-space (``n_s > m_dim``) statically for the final spectral truncation, and keeps the
+    two batched ``eigh_local`` calls outside ``vmap``.
     """
     from distrib_la import eigh_local
 
@@ -1199,12 +1220,15 @@ def _atom_kernel_body(
     a_cnt, n_s = int(phi.shape[0]), int(phi.shape[-1])
     n_b, n_sets = int(b.shape[1]), int(w.shape[0])
     n_pow = max(int(n_probe), math.ceil((int(rank) + 48) / (3 * max(1, n_sets))))
-    keys = jax.random.split(jax.random.key(7), 3)
+    keys = jax.random.split(jax.random.key(7), 2)
     d = _pair_coefficients(shift)
     mixed = d[None, :, 0, :, None, None] * g[:, 0, None] + d[None, :, 1, :, None, None] * g[:, 1, None]
     rest = d[None, :, 1, :, None, None] * g[:, 0, None] + d[None, :, 2, :, None, None] * g[:, 1, None]
-    density = (jnp.einsum("pi,eisa,enitb->epnstab", w, jnp.conj(g[:, 0]), mixed)
-               + jnp.einsum("pi,eisa,enitb->epnstab", w, jnp.conj(g[:, 1]), rest))
+    g0c = jnp.conj(g[:, 0]) if jnp.iscomplexobj(g) else g[:, 0]
+    g1c = jnp.conj(g[:, 1]) if jnp.iscomplexobj(g) else g[:, 1]
+    density = (jnp.einsum("pi,eisa,enitb->epnstab", w, g0c, mixed)
+               + jnp.einsum("pi,eisa,enitb->epnstab", w, g1c, rest))
+    density_km = _density_to_km(density)
     if phi_is_weighted:
         w_e = _envelope_weights(b) if w_env is None else w_env
         b_eff = _b_tilde(b, w_e)
@@ -1212,51 +1236,43 @@ def _atom_kernel_body(
         b_eff = b
     f = (phi[:, :, None, :] * b_eff[:, None, :, :]).reshape(a_cnt, -1, n_s)  # (A, m_dim, n_s)
     m_dim = int(f.shape[1])
+    f_t = jnp.swapaxes(f, -1, -2)                                       # (A, n_s, m_dim)
 
-    # Oversampled range-finder + 1 subspace power iteration h_1 = K(Q_0).
-    probe_vec = jax.random.normal(keys[1], (n_s, n_pow), f.dtype)
+    # Single PRNG draw for independent range-finder and residual test probes.
+    all_probes = jax.random.normal(keys[1], (n_s, n_pow + _PROBE_TEST), f.dtype)
+    probe_vec, v_test = all_probes[:, :n_pow], all_probes[:, n_pow:]
+
+    # Oversampled range-finder + 1 subspace power iteration h_1 = K(Q_0) via branchless QR.
     probe = jnp.matmul(f, probe_vec).reshape(a_cnt, n_local, n_b, n_pow)
-    h0 = _kernel_action_batched(density, c, probe)                      # (A, set, 3, a, x, n_pow)
+    h0 = _kernel_action_batched(density_km, c, probe)                   # (A, set, 3, a, x, n_pow)
     h0_m = h0.reshape(a_cnt, n_sets * 3, m_dim, n_pow)
+    v0 = jnp.matmul(f_t[:, None], h0_m)                                 # (A, set*3, n_s, n_pow)
+    q0_t = _orth_tilde_qr(jnp.swapaxes(v0, -1, -2), n_pow)              # (A, set*3, n_pow, n_s)
+    y0_m = jnp.matmul(f[:, None], jnp.swapaxes(q0_t, -1, -2))           # (A, set*3, m_dim, n_pow)
+    y0 = y0_m.reshape(a_cnt, n_sets, 3, n_local, n_b, n_pow)
+    h1 = _kernel_action_per_op_batched(density_km, c, y0)
+    size = jnp.sqrt(jnp.sum(h1**2, axis=(3, 4, 5), keepdims=True))
+    h1 = h1 / jnp.where(size > 0, size, 1.0)
+    h = jnp.moveaxis(h1, (3, 4), (1, 2)).reshape(a_cnt, m_dim, -1)      # (A, m_dim, n_cols)
     if n_s <= m_dim:
-        f_t = jnp.swapaxes(f, -1, -2)                                   # (A, n_s, m_dim)
-        v0 = jnp.matmul(f_t[:, None], h0_m)                             # (A, set*3, n_s, n_pow)
-        g_batch = jnp.matmul(jnp.swapaxes(v0, -1, -2), v0)              # (A, set*3, n_pow, n_pow)
-        q0_t = _chol_whiten_branchless(g_batch, jnp.swapaxes(v0, -1, -2), n_pow)
-        y0_m = jnp.matmul(f[:, None], jnp.swapaxes(q0_t, -1, -2))       # (A, set*3, m_dim, n_pow)
-        y0 = y0_m.reshape(a_cnt, n_sets, 3, n_local, n_b, n_pow)
-        h1 = _kernel_action_per_op_batched(density, c, y0)
-        size = jnp.sqrt(jnp.sum(h1**2, axis=(3, 4, 5), keepdims=True))
-        h1 = h1 / jnp.where(size > 0, size, 1.0)
-        h = jnp.moveaxis(h1, (3, 4), (1, 2)).reshape(a_cnt, m_dim, -1)  # (A, m_dim, n_cols)
         v = jnp.matmul(f_t, h)                                          # (A, n_s, n_cols)
         inv_r2 = _inverse_root(jnp.matmul(jnp.swapaxes(v, -1, -2), v), rank)
         basis_raw = jnp.matmul(v, inv_r2)                               # (A, n_s, rank)
         fold = jnp.matmul(f, basis_raw)                                 # (A, m_dim, rank)
     else:
-        gram = jnp.matmul(f, jnp.swapaxes(f, -1, -2))                   # (A, m_dim, m_dim)
-        gh0 = jnp.matmul(gram[:, None], h0_m)                           # (A, set*3, m_dim, n_pow)
-        g_batch = jnp.matmul(jnp.swapaxes(h0_m, -1, -2), gh0)           # (A, set*3, n_pow, n_pow)
-        y0_m = jnp.swapaxes(
-            _chol_whiten_branchless(g_batch, jnp.swapaxes(gh0, -1, -2), n_pow), -1, -2)
-        y0 = y0_m.reshape(a_cnt, n_sets, 3, n_local, n_b, n_pow)
-        h1 = _kernel_action_per_op_batched(density, c, y0)
-        size = jnp.sqrt(jnp.sum(h1**2, axis=(3, 4, 5), keepdims=True))
-        h1 = h1 / jnp.where(size > 0, size, 1.0)
-        h = jnp.moveaxis(h1, (3, 4), (1, 2)).reshape(a_cnt, m_dim, -1)  # (A, m_dim, n_cols)
+        gram = jnp.matmul(f, f_t)                                       # (A, m_dim, m_dim)
         gh = jnp.matmul(gram, h)
         inv_r2 = _inverse_root(jnp.matmul(jnp.swapaxes(h, -1, -2), gh), rank)
         dual = jnp.matmul(h, inv_r2)                                    # basis = f^T dual
         fold = jnp.matmul(gh, inv_r2)                                   # f = fold basis^T
-        basis_raw = jnp.matmul(jnp.swapaxes(f, -1, -2), dual)           # (A, n_s, rank)
+        basis_raw = jnp.matmul(f_t, dual)                               # (A, n_s, rank)
 
     # Independent test-probe residual check via direct sphere-space residual
     # ||f^T h_test - basis (fold^T h_test)||_F / ||f^T h_test||_F (machine-precision floor).
-    v_test = jax.random.normal(keys[2], (n_s, _PROBE_TEST), f.dtype)
     h_test = _kernel_action_batched(
-        density, c, jnp.matmul(f, v_test).reshape(a_cnt, n_local, n_b, _PROBE_TEST))
+        density_km, c, jnp.matmul(f, v_test).reshape(a_cnt, n_local, n_b, _PROBE_TEST))
     h_test_m = h_test.reshape(a_cnt, n_sets * 3, m_dim, _PROBE_TEST)
-    kv_test = jnp.matmul(jnp.swapaxes(f, -1, -2)[:, None], h_test_m)
+    kv_test = jnp.matmul(f_t[:, None], h_test_m)
     c_proj = jnp.matmul(jnp.swapaxes(fold, -1, -2)[:, None], h_test_m)
     res_test = kv_test - jnp.matmul(basis_raw[:, None], c_proj)
     err_den = jnp.sum(kv_test ** 2, axis=(-2, -1))
@@ -1265,7 +1281,7 @@ def _atom_kernel_body(
         err_den > 1.0e-30, err_num / jnp.maximum(err_den, 1.0e-30), 0.0), axis=-1))
 
     fold_shape = fold.reshape(a_cnt, n_local, n_b, rank)
-    k_fold = _kernel_action_batched(density, c, fold_shape)
+    k_fold = _kernel_action_batched(density_km, c, fold_shape)
     small = jnp.einsum("eaxr,epkaxq->epkrq", fold_shape, k_fold) / n_r**2
     small = 0.5 * (small + jnp.swapaxes(small, -1, -2))
     size = jnp.sqrt(jnp.sum(small**2, axis=(-2, -1), keepdims=True))
@@ -1333,10 +1349,15 @@ def _sphere_tier_metrics_body(live_mask, weight, basis, kernel, lo, kerr, tol):
     lo_fin = jnp.all(jnp.where(live_mask, jnp.isfinite(lo), True))
     ke_fin = jnp.all(jnp.where(live_mask, jnp.isfinite(kerr), True))
     not_finite = ~(w_fin & b_fin & k_fin & lo_fin & ke_fin)
-    need_per = jnp.sum(weight > (tol ** 2) * weight[:, :1], axis=1)
+    # Mask non-finite entries before pmax reductions so NaN cannot poison cross-rank pmax;
+    # not_finite still faithfully catches any non-finite value on live atoms.
+    w_safe = jnp.where(jnp.isfinite(weight), weight, 0.0)
+    need_per = jnp.sum(w_safe > (tol ** 2) * w_safe[:, :1], axis=1)
+    lo_safe = jnp.where(jnp.isfinite(lo), lo, 0.0)
+    ke_safe = jnp.where(jnp.isfinite(kerr), kerr, 0.0)
     need_loc = jnp.max(jnp.where(live_mask, need_per, 1))
-    lo_loc = jnp.max(jnp.where(live_mask, lo, 0.0))
-    ke_loc = jnp.max(jnp.where(live_mask, kerr, 0.0))
+    lo_loc = jnp.max(jnp.where(live_mask, lo_safe, 0.0))
+    ke_loc = jnp.max(jnp.where(live_mask, ke_safe, 0.0))
     return jnp.stack([
         not_finite.astype(jnp.float64),
         need_loc.astype(jnp.float64),
@@ -1404,9 +1425,10 @@ def _reduce_max_vec_program(mesh):
 def _reduce_sum_vec_program(mesh):
     from lxkit import ordered_psum
     axes = tuple(mesh.axis_names)
+    # Tiny vector: omit donate_argnums=0 so 1-local-device zero-copy wraps never mutate caller buffers.
     return jax.jit(shard_map(
         lambda a: ordered_psum(a[0], axes)[None],
-        mesh=mesh, in_specs=P(axes), out_specs=P(), check_vma=False), donate_argnums=0)
+        mesh=mesh, in_specs=P(axes), out_specs=P(), check_vma=False))
 
 
 def _process_reduce_device(arr_dev: jax.Array, mesh, op: str) -> np.ndarray:
@@ -1478,7 +1500,7 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     if gather is None:
         def gather(values, numbers):
             return np.stack([values[numbers.index(a)] for a in range(n_atoms)])
-    from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, TILE_BYTES, tile_units
+    from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, TILE_BYTES, static_cap_bytes, tile_units
     k_crys, k_of, eps, u = orbitals
     k_crys_np = np.asarray(k_crys, dtype=np.float64)
     k_of_np = np.asarray(k_of, dtype=np.int32)
@@ -1557,13 +1579,13 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     ns = int(u0.shape[2])
     u_is_real = not (jnp.iscomplexobj(u0) if isinstance(u0, jax.Array) else np.iscomplexobj(u0))
     elem_bytes = 8.0 if u_is_real else 16.0
-    # Cap each H2D chunk of u[a] to <= 256 MiB and working set <= TILE_BYTES.
+    dev_cap = min(int(static_cap_bytes(0.08, default=512 << 20)), 1 << 30)
+    # Cap each H2D chunk of u[a] to <= 256 MiB (when on host) and working set <= dev_cap.
     h2d_per_orb = elem_bytes * 2 * ns * n_s
     work_per_orb = 16.0 * 8 * ns * n_s
-    block = min(
-        tile_units(h2d_per_orb, n_i, cap_bytes=PJRT_DOUBLE_BUF_BYTES, balanced=True),
-        tile_units(work_per_orb, n_i, cap_bytes=TILE_BYTES, balanced=True),
-    )
+    block = tile_units(work_per_orb, n_i, cap_bytes=dev_cap if u_is_dev else TILE_BYTES, balanced=True)
+    if not u_is_dev:
+        block = min(block, tile_units(h2d_per_orb, n_i, cap_bytes=PJRT_DOUBLE_BUF_BYTES, balanced=True))
     # MP-smearing weights may be slightly negative: use |weights| for the non-negative basis metric.
     abs_w = np.abs(weights)
     denom = np.maximum(abs_w.sum(axis=1, keepdims=True), np.finfo(np.float64).tiny)
@@ -1602,11 +1624,16 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
         if single_chunk:
             # Fused single-chunk batched path across a_batch own atoms (zero host bounce!).
             u_atom_bytes = elem_bytes * 2 * n_i * ns * n_s
+            n_sets = int(weights.shape[0])
+            n_pow = max(int(n_probe), math.ceil((int(rank) + 48) / (3 * max(1, n_sets))))
+            dy_factor = 16.0 if not real_gamma else 8.0
             work_per_atom = max(
                 16.0 * 6 * n_i * ns * n_s,
                 8.0 * (n_local * n_b_tot * n_s * 3 + (n_local * n_b_tot) ** 2 * 4),
+                dy_factor * n_sets * 3 * (ns * ns) * n_local * n_b_tot * n_pow
+                + 8.0 * n_sets * 3 * n_s * n_pow,
             )
-            a_batch = min(n_own, 8, tile_units(work_per_atom, n_own, cap_bytes=TILE_BYTES, balanced=True))
+            a_batch = min(n_own, 8, tile_units(work_per_atom, n_own, cap_bytes=dev_cap, balanced=True))
             if not u_is_dev:
                 a_batch = min(a_batch, tile_units(
                     u_atom_bytes, n_own, cap_bytes=PJRT_DOUBLE_BUF_BYTES, balanced=True))
@@ -1772,25 +1799,43 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
 
 @lru_cache(maxsize=4)
 def _atom_values_batched_program():
-    """Batched single-state nonlocal values across own atoms on GPU (1 sync total)."""
-    def _one(pull, fold, c, g, shift):
-        pull = 0.5 * (pull + jnp.swapaxes(pull, -1, -2))
-        half = jnp.einsum("axr,ekrq->ekaxq", fold, pull)
-        cf = jnp.einsum("mstxy,byq->mstbxq", c, fold)
-        d = _pair_coefficients(shift)
-        out = 0.0
-        for n, (kappa, m) in enumerate(_POWERS):
-            core = jnp.einsum("eaxq,stbxq->estab", half[:, kappa - 1], cf[m - 1])
-            k_g = jnp.einsum("estab,zitb->ezisa", core, g)
-            pp, pr, rr = (jnp.einsum("isa,eisa->ei", jnp.conj(g[u]), k_g[:, v]).real
-                          for u, v in ((0, 0), (0, 1), (1, 1)))
-            out = out + d[n, 0] * pp + 2.0 * d[n, 1] * pr + d[n, 2] * rr
-        return out
+    """Batched single-state nonlocal values across own atoms on GPU (1 fused JIT, 1 sync total).
 
-    def _run_batch(pull_own, fold_own, c_own, g_own, shift, live_mask):
-        parts = jax.vmap(_one, in_axes=(0, 0, 0, 0, None))(
-            pull_own, fold_own, c_own, g_own, shift)
-        return jnp.sum(parts * live_mask[:, None, None], axis=0)
+    Algebraically groups the 6 lower-triangular ``(kappa, m)`` cores by power of ``shift``
+    and ``(g0, g1)`` channel (3 core contractions + 5 ``core @ g`` products instead of 30
+    unrolled einsums inside ``vmap``), and folds ``pull`` atom-indexing + ``1 / n_r^2``
+    scaling into the same JIT to eliminate eager gather/transpose dispatches.
+    """
+    def _run_batch(pull_all, idx_own, fold_own, c_own, g_own, shift, live_mask, inv_nr2):
+        pull_own = jnp.moveaxis(pull_all[:, :, idx_own], 2, 0)          # (A, e, 3, r, r)
+        p_sym = 0.5 * (pull_own + jnp.swapaxes(pull_own, -1, -2))
+        c_eff = c_own.real if (not jnp.iscomplexobj(g_own) and jnp.iscomplexobj(c_own)) else c_own
+        half = jnp.einsum("aAxr,aekrq->aekAxq", fold_own, p_sym)       # (A, e, 3, a, x, q)
+        cf = jnp.einsum("amstxy,aByq->amstBxq", c_eff, fold_own)       # (A, 3, s, t, b, x, q)
+        # Only the 6 lower-triangular (kappa >= m) cores: exact minimum FLOPs in 3 einsums.
+        cm0 = jnp.einsum("aekAxq,astBxq->aekstAB", half, cf[:, 0])     # c11, c21, c31
+        cm1 = jnp.einsum("aekAxq,astBxq->aekstAB", half[:, :, 1:], cf[:, 1])  # c22, c32
+        c33 = jnp.einsum("aeAxq,astBxq->aestAB", half[:, :, 2], cf[:, 2])     # c33
+        c11, c21, c31 = cm0[:, :, 0], cm0[:, :, 1], cm0[:, :, 2]
+        c22, c32 = cm1[:, :, 0], cm1[:, :, 1]
+        # Combine linearly by (u, v) and power of shift s = e_ref - eps:
+        # P(C): Re <g0|C|g0> on [c11+c22+c33, 2*c21+3*c32, 3*c31]
+        # Q(C): Re <g0|C|g1> on [-2*(c21+c32), -4*c31];  R(C): Re <g1|C|g1> on c31 (reuses c31@g1).
+        c_p = jnp.stack([c11 + c22 + c33, 2.0 * c21 + 3.0 * c32, 3.0 * c31], axis=2)
+        g0, g1 = g_own[:, 0], g_own[:, 1]
+        g0c = jnp.conj(g0) if jnp.iscomplexobj(g0) else g0
+        g1c = jnp.conj(g1) if jnp.iscomplexobj(g1) else g1
+        kg0 = jnp.einsum("aepstAB,aitB->aepisA", c_p, g0)
+        pp = jnp.einsum("aisA,aepisA->aepi", g0c, kg0).real
+        c_q = jnp.stack([c21 + c32, c31], axis=2)
+        kg1 = jnp.einsum("aepstAB,aitB->aepisA", c_q, g1)
+        pr = jnp.einsum("aisA,aepisA->aepi", g0c, kg1).real
+        rr = jnp.einsum("aisA,aeisA->aei", g1c, kg1[:, :, 1]).real
+        s1 = shift[None, None, :]
+        s2 = s1 * s1
+        parts = (pp[:, :, 0] + s1 * pp[:, :, 1] + s2 * pp[:, :, 2]
+                 - 2.0 * pr[:, :, 0] - 4.0 * s1 * pr[:, :, 1] + rr)
+        return jnp.sum(parts * live_mask[:, None, None], axis=0) * inv_nr2
 
     return jax.jit(_run_batch)
 
@@ -1820,6 +1865,7 @@ def atom_state_values(pull, states: AtomStates, *, mesh_xy=None):
         return np.zeros((int(pull.shape[0]), len(states.shift)), dtype=np.float64)
     pull_dev = jnp.asarray(pull)
     shift_dev = jnp.asarray(states.shift, dtype=jnp.float64)
+    inv_nr2 = jnp.asarray(1.0 / (float(states.n_r) ** 2), dtype=jnp.float64)
     idx_own = np.array([a or 0 for a in states.own], dtype=np.int32)
     live_own = np.array([1.0 if a is not None else 0.0 for a in states.own], dtype=np.float64)
     batched_fn = _atom_values_batched_program()
@@ -1827,14 +1873,13 @@ def atom_state_values(pull, states: AtomStates, *, mesh_xy=None):
     total_dev = None
     for lo in range(0, n_own, chunk):
         hi = min(lo + chunk, n_own)
-        pull_ch = jnp.moveaxis(pull_dev[:, :, jnp.asarray(idx_own[lo:hi])], 2, 0)
+        idx_ch = jnp.asarray(idx_own[lo:hi])
         fold_ch = _slice_state_seq(states.fold, lo, hi, n_own)
         c_ch = _slice_state_seq(states.c, lo, hi, n_own)
         g_ch = _slice_state_seq(states.g, lo, hi, n_own)
         mask_ch = jnp.asarray(live_own[lo:hi])
-        part_dev = batched_fn(pull_ch, fold_ch, c_ch, g_ch, shift_dev, mask_ch)
+        part_dev = batched_fn(pull_dev, idx_ch, fold_ch, c_ch, g_ch, shift_dev, mask_ch, inv_nr2)
         total_dev = part_dev if total_dev is None else (total_dev + part_dev)
-    total_dev = total_dev / (states.n_r ** 2)
     if mesh_xy is not None:
         return _process_reduce_device(total_dev, mesh_xy, "sum")
     return np.asarray(total_dev)

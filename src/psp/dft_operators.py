@@ -163,8 +163,9 @@ def poisson_potential_from_rhoG(
 
     if f2d is not None:
         V_G = V_G * jnp.where(zero_mask, 0.0, f2d)
+    else:
+        V_G = jnp.where(zero_mask, 0.0, V_G)
 
-    V_G = V_G.at[..., 0, 0, 0].set(0.0)
     full = SphereBoxPlan.full(fft_grid)
     return jnp.real(full.compact_to_rbox(V_G.astype(jnp.complex128), norm='ortho'))
 
@@ -483,6 +484,7 @@ def _compute_V_H_and_V_xc_impl(
     blat: float | jax.Array,
     *,
     truncation_2d: bool = False,
+    _geometry=None,
 ) -> tuple[jax.Array, jax.Array]:
     """Unwrapped implementation shared by ``compute_V_H_and_V_xc`` and fused ``V_scf``."""
     from psp.xc import compute_V_xc, pbe_functional
@@ -498,7 +500,7 @@ def _compute_V_H_and_V_xc_impl(
     # ── V_H via Poisson ──
     rho_G_ortho = full.rbox_to_compact(rho_val.astype(jnp.complex128), norm='ortho')
     V_H_r = jnp.real(poisson_potential_from_rhoG(
-        rho_G_ortho, bdot, bvec, blat, truncation_2d=truncation_2d))
+        rho_G_ortho, bdot, bvec, blat, truncation_2d=truncation_2d, _geometry=_geometry))
 
     # ── V_xc ──
     if rho_core is None or rhog_core is None:

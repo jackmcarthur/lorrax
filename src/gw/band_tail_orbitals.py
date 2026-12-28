@@ -309,12 +309,15 @@ class OrbitalBlocks:
                 on_device: bool = False):
         """``rho(r)`` in e/bohr^3 on the FFT grid, on every rank."""
         weights = self.per_slot(occupations)
-        rho = jnp.zeros(self.grid)
         density_fn = _density_program(self.plan)
         lo0 = self.rank * self.steps * self.width
         hi0 = lo0 + len(self.own) * self.width
         w_dev = (jnp.asarray(weights[lo0:hi0].reshape(len(self.own), self.width))
                  if self.own else None)
+        self._ensure_device_cache()
+        acc_dev = next((x.sharding for x in (self._dev_own, w_dev)
+                        if isinstance(x, jax.Array) and x.committed), None)
+        rho = jnp.zeros(self.grid, dtype=jnp.float64, device=acc_dev)
         for step, coeff, index, _ in self._blocks():
             rho = density_fn(rho, coeff, index, w_dev[step])
         scale = float(spin_factor) / (len(self.k_crys) * float(cell_volume))
@@ -339,10 +342,15 @@ class OrbitalBlocks:
         from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, static_cap_bytes, tile_units
         sets = np.asarray(sets, float) / len(self.k_crys)
         weights, eps = self.per_slot(sets), self.per_slot(self.energy)
-        theta = jnp.zeros((1, len(sets), btm.N_LEFT, btm.N_ORB, int(np.prod(self.grid))))
-        spill = jnp.zeros(len(sets))
-        diag_abs = jnp.zeros(len(sets))
-        diag_sq = jnp.zeros(len(sets))
+        # Match committed sharding of ham (e.g. v_loc/beta from addressable_data(0) on P > 1)
+        # so step 0 accumulators match step 1 outputs and _table_program compiles ONCE.
+        acc_dev = next((x.sharding for x in jax.tree.leaves(ham)
+                        if isinstance(x, jax.Array) and x.committed), None)
+        theta = jnp.zeros((1, len(sets), btm.N_LEFT, btm.N_ORB, int(np.prod(self.grid))),
+                          dtype=jnp.float64, device=acc_dev)
+        spill = jnp.zeros(len(sets), dtype=jnp.float64, device=acc_dev)
+        diag_abs = jnp.zeros(len(sets), dtype=jnp.float64, device=acc_dev)
+        diag_sq = jnp.zeros(len(sets), dtype=jnp.float64, device=acc_dev)
         u = None
         u_view = None
         parts_dev = None

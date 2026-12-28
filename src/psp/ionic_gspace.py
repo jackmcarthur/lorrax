@@ -77,8 +77,7 @@ def _species_structure_factors_grid(
     padded_atoms = n_chunks * chunk
     pad = padded_atoms - max_atoms
 
-    def _one_species(_, inputs):
-        tau_padded, natoms = inputs                                     # (max_atoms, 3), scalar
+    def _one_species_body(tau_padded, natoms):
         if pad > 0:
             tau_p = jnp.pad(tau_padded, ((0, pad), (0, 0)))
         else:
@@ -101,9 +100,14 @@ def _species_structure_factors_grid(
         else:
             s_sp, _ = jax.lax.scan(
                 _acc_chunk, jnp.zeros(n_tot, dtype=jnp.complex128), (tau_c, mask_c), unroll=1)
-        return None, s_sp
+        return s_sp
 
-    _, s_all = jax.lax.scan(_one_species, None, (species_tau, species_natoms), unroll=1)
+    if int(species_tau.shape[0]) == 1:
+        return _one_species_body(species_tau[0], species_natoms[0])[None, :]
+
+    _, s_all = jax.lax.scan(
+        lambda _, inputs: (None, _one_species_body(*inputs)),
+        None, (species_tau, species_natoms), unroll=1)
     return s_all                                                        # (n_species, N)
 
 # ---------------------------------------------------------------------------
@@ -162,6 +166,33 @@ def species_structure_factors(
 _interp_uniform_cubic_1d = interp_uniform_cubic_jax
 
 
+def _accumulate_species_on_G_impl(
+    tables: jax.Array,
+    prefactors: jax.Array,
+    S_species: jax.Array,
+    G_norm_flat: jax.Array,
+    q0: float,
+    dq: float,
+) -> jax.Array:
+    """Unwrapped ``Σ_s pf_s · interp_cubic(table_s, |G|) · S_s(G)`` (scan-free for 1 species)."""
+    if int(tables.shape[0]) == 1:
+        f_G = interp_uniform_cubic_jax(G_norm_flat, q0, dq, tables[0])
+        return prefactors[0] * f_G * S_species[0]
+
+    def _one(total, inputs):
+        table, pf, S = inputs
+        f_G = interp_uniform_cubic_jax(G_norm_flat, q0, dq, table)
+        return total + pf * f_G * S, None
+
+    total, _ = jax.lax.scan(
+        _one,
+        jnp.zeros(G_norm_flat.shape[0], dtype=jnp.complex128),
+        (tables, prefactors, S_species),
+        unroll=1,
+    )
+    return total
+
+
 @jax.jit
 def accumulate_species_on_G(
     tables: jax.Array,
@@ -185,18 +216,7 @@ def accumulate_species_on_G(
     -------
     total_G : (N,) complex128
     """
-    def _one(total, inputs):
-        table, pf, S = inputs
-        f_G = interp_uniform_cubic_jax(G_norm_flat, q0, dq, table)
-        return total + pf * f_G * S, None
-
-    total, _ = jax.lax.scan(
-        _one,
-        jnp.zeros(G_norm_flat.shape[0], dtype=jnp.complex128),
-        (tables, prefactors, S_species),
-        unroll=1,
-    )
-    return total
+    return _accumulate_species_on_G_impl(tables, prefactors, S_species, G_norm_flat, q0, dq)
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +363,81 @@ def build_ionic_and_core(
     return V_loc_r, rho_core_r, rho_core_G_scaled
 
 
+def _ionic_gspace_impl(
+    species_tau, species_natoms,
+    tables_nlcc, tables_vloc, vloc_q0, species_meta,
+    B_cart, scalars,
+    *, max_atoms, nx, ny, nz, truncation_2d, compute_core,
+    G_cart_last=None,
+):
+    """Unwrapped G-space ionic + optional NLCC build shared by ``_ionic_gspace_jit`` and
+    the fused ``build_dft_potentials`` JIT.
+
+    Returns ``(V_loc_r, rho_core_r, rho_core_G_scaled, geom_tuple)`` where
+    ``geom_tuple = (G_cart_last, G2_safe_3d, zero_mask_3d, f2d_3d)`` can be reused
+    directly by :func:`psp.dft_operators._compute_V_H_and_V_xc_impl`.
+    """
+    nlcc_pf = species_meta[0]
+    vloc_pf = species_meta[1]
+    z_vals = species_meta[2]
+    dq = scalars[0]
+    vol = scalars[1]
+    N_f = float(nx * ny * nz)
+    sqrtN = math.sqrt(N_f)
+
+    full = SphereBoxPlan.full((nx, ny, nz))
+    fx, fy, fz = fft_box_axes((nx, ny, nz), xp=jnp)
+    if G_cart_last is not None:
+        G2_3d = jnp.sum(G_cart_last * G_cart_last, axis=-1)
+    elif truncation_2d:
+        G_cart_last = fft_box_g_cart((nx, ny, nz), B_cart, device=True, layout="channels_last")
+        G2_3d = jnp.sum(G_cart_last * G_cart_last, axis=-1)
+    else:
+        G2_3d = fft_box_g2((nx, ny, nz), bvec=B_cart, device=True)
+    G2_flat = G2_3d.reshape(-1)
+    G_norm = jnp.sqrt(G2_flat)
+
+    S_species = _species_structure_factors_grid(
+        species_tau, species_natoms, fx, fy, fz, max_atoms)
+
+    # NLCC core density (skipped when compute_core=False)
+    if compute_core:
+        rho_core_G_flat = _accumulate_species_on_G_impl(
+            tables_nlcc, nlcc_pf, S_species, G_norm, 0.0, dq)
+        rho_core_G = rho_core_G_flat.reshape(nx, ny, nz)
+        rho_core_r = jnp.real(full.compact_to_rbox(rho_core_G, norm="forward"))
+        rho_core_G_scaled = rho_core_G * N_f
+    else:
+        rho_core_r = None
+        rho_core_G_scaled = None
+
+    # V_loc short-range (smooth cubic table + exact G=0 alpha-Z value)
+    Vloc_sr_G_flat = _accumulate_species_on_G_impl(
+        tables_vloc, vloc_pf, S_species, G_norm, 0.0, dq)
+    vloc_sr_g0 = jnp.sum(vloc_pf * vloc_q0 * S_species[:, 0])
+
+    # V_loc long-range Coulomb tail (scatter-free G=0 assignment via G2 == 0 mask)
+    g0_mask = G2_flat == 0.0
+    G2_safe = jnp.where(g0_mask, 1.0, G2_flat)
+    rho_ion_G = -jnp.sum(z_vals[:, None] * S_species, axis=0)
+    Vloc_lr_G_flat = (sqrtN * 4.0 * jnp.pi * 2.0 / vol) * (
+        rho_ion_G / G2_safe * jnp.exp(-0.25 * G2_flat))
+
+    f2d_3d = None
+    if truncation_2d:
+        G_flat = G_cart_last.reshape(-1, 3)
+        Gxy = jnp.sqrt(G_flat[:, 0] ** 2 + G_flat[:, 1] ** 2)
+        lz = jnp.pi / B_cart[2, 2]
+        cutoff = slab_2d_truncation_factor(Gxy, G_flat[:, 2], lz)
+        Vloc_lr_G_flat = Vloc_lr_G_flat * jnp.where(g0_mask, 0.0, cutoff)
+        f2d_3d = cutoff.reshape(nx, ny, nz)
+
+    V_tot_G = jnp.where(g0_mask, vloc_sr_g0, Vloc_sr_G_flat + Vloc_lr_G_flat).reshape(nx, ny, nz)
+    V_loc_r = jnp.real(full.compact_to_rbox(V_tot_G, norm="ortho"))
+    geom = (G_cart_last, G2_safe.reshape(nx, ny, nz), g0_mask.reshape(nx, ny, nz), f2d_3d)
+    return V_loc_r, rho_core_r, rho_core_G_scaled, geom
+
+
 @functools.partial(jax.jit,
     static_argnames=('max_atoms', 'nx', 'ny', 'nz', 'truncation_2d', 'compute_core'))
 def _ionic_gspace_jit(
@@ -354,56 +449,13 @@ def _ionic_gspace_jit(
     """One-shot GPU G-space ionic + optional NLCC build: 1D G_cart → separable eigts
     structure factors → species accumulations → V_loc long-range Coulomb tail (with
     optional 2-D truncation) → real-space output via SphereBoxPlan.  Single XLA compile."""
-    nlcc_pf = species_meta[0]
-    vloc_pf = species_meta[1]
-    z_vals = species_meta[2]
-    dq = scalars[0]
-    vol = scalars[1]
-    N_f = float(nx * ny * nz)
-    sqrtN = math.sqrt(N_f)
-
-    full = SphereBoxPlan.full((nx, ny, nz))
-    fx, fy, fz = fft_box_axes((nx, ny, nz), xp=jnp)
-    G2_flat = fft_box_g2((nx, ny, nz), bvec=B_cart, device=True).reshape(-1)
-    G_norm = jnp.sqrt(G2_flat)
-
-    S_species = _species_structure_factors_grid(
-        species_tau, species_natoms, fx, fy, fz, max_atoms)
-
-    # NLCC core density (skipped when compute_core=False)
-    if compute_core:
-        rho_core_G_flat = accumulate_species_on_G(
-            tables_nlcc, nlcc_pf, S_species, G_norm, 0.0, dq)
-        rho_core_G = rho_core_G_flat.reshape(nx, ny, nz)
-        rho_core_r = jnp.real(full.compact_to_rbox(rho_core_G, norm="forward"))
-        rho_core_G_scaled = rho_core_G * N_f
-    else:
-        rho_core_r = None
-        rho_core_G_scaled = None
-
-    # V_loc short-range (smooth cubic table + exact G=0 alpha-Z value)
-    Vloc_sr_G_flat = accumulate_species_on_G(
-        tables_vloc, vloc_pf, S_species, G_norm, 0.0, dq)
-    vloc_sr_g0 = jnp.sum(vloc_pf * vloc_q0 * S_species[:, 0])
-    Vloc_sr_G_flat = Vloc_sr_G_flat.at[0].set(vloc_sr_g0)
-
-    # V_loc long-range Coulomb tail
-    G2_safe = jnp.where(G2_flat == 0.0, 1.0, G2_flat)
-    rho_ion_G = -jnp.sum(z_vals[:, None] * S_species, axis=0)
-    Vloc_lr_G_flat = (sqrtN * 4.0 * jnp.pi * 2.0 / vol) * (
-        rho_ion_G / G2_safe * jnp.exp(-0.25 * G2_flat))
-
-    if truncation_2d:
-        G_cart_flat = fft_box_g_cart((nx, ny, nz), B_cart, device=True, layout="flat_3n")
-        Gxy = jnp.sqrt(G_cart_flat[0] ** 2 + G_cart_flat[1] ** 2)
-        lz = jnp.pi / B_cart[2, 2]
-        cutoff = slab_2d_truncation_factor(Gxy, G_cart_flat[2], lz)
-        Vloc_lr_G_flat = Vloc_lr_G_flat * jnp.where(G2_flat == 0.0, 0.0, cutoff)
-
-    Vloc_lr_G_flat = Vloc_lr_G_flat.at[0].set(0.0)
-    V_tot_G = (Vloc_sr_G_flat + Vloc_lr_G_flat).reshape(nx, ny, nz)
-    V_loc_r = jnp.real(full.compact_to_rbox(V_tot_G, norm="ortho"))
-
+    V_loc_r, rho_core_r, rho_core_G_scaled, _ = _ionic_gspace_impl(
+        species_tau, species_natoms,
+        tables_nlcc, tables_vloc, vloc_q0, species_meta,
+        B_cart, scalars,
+        max_atoms=max_atoms, nx=nx, ny=ny, nz=nz,
+        truncation_2d=truncation_2d, compute_core=compute_core,
+    )
     return V_loc_r, rho_core_r, rho_core_G_scaled
 
 
