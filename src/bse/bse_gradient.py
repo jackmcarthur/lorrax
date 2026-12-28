@@ -21,6 +21,7 @@ direction.  Deck key: ``exciton_weights``.  Theory: docs/theory/exciton-forces.m
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
 from math import prod, sqrt
 
@@ -242,3 +243,72 @@ def write_exciton_gradient(path: str, found: dict, data: dict, mesh, *, n_occ: i
             assert_committed(f, path=staging)
     collective_atomic_file_transaction(path, stage="bse.exciton_gradient", write=write, validate_file=validate)
     return path
+
+
+@dataclass(frozen=True)
+class ExcitonGradient:
+    """Contents of ``exciton_gradient.h5`` (energies in Ry, bands counting from ``first``)."""
+
+    path: str
+    first: int
+    omega: float
+    bands: float
+    exchange: float
+    direct: float
+    kgrid: tuple[int, int, int]
+    kpts: np.ndarray            # (n_k, 3) fractional
+    density_matrix: np.ndarray  # (n_k, n, n)
+    psi_slope: np.ndarray       # (n_k, n, nspinor, n_mu)
+    virial: np.ndarray          # (n_k, n)
+
+    @property
+    def stop(self) -> int:
+        return self.first + self.density_matrix.shape[1]
+
+
+def read_exciton_gradient(path: str, *, k_crys=None, mesh=None) -> ExcitonGradient | None:
+    """Read ``exciton_gradient.h5`` (or return None if ``path`` holds weights only).
+
+    If ``k_crys`` is given, reorders the k axis of ``kpts``, ``density_matrix``, ``psi_slope``,
+    and ``virial`` to match ``k_crys`` modulo reciprocal lattice vectors.
+    """
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
+
+    def _read():
+        with open_h5_settled(path, "r") as f:
+            if "pair_distribution" not in f:
+                return None
+            of = f["pair_distribution"].attrs
+            return (
+                {k: float(of[k]) for k in ("omega", "bands", "exchange", "direct")},
+                int(of["first_band"]),
+                tuple(int(n) for n in of["kgrid"]),
+                *(np.asarray(f[k][()]) for k in ("kpts", "density_matrix", "psi_slope", "virial")),
+            )
+
+    found = (_read() if mesh is None
+             else rank0_read_payload(path, stage="bse.exciton_gradient.read", read=_read, mesh=mesh))
+    if found is None:
+        return None
+    numbers, first, kgrid, k, p, slope, virial = found
+    if k_crys is not None:
+        d = np.asarray(k_crys, float)[:, None] - np.asarray(k, float)[None]
+        at = np.abs(d - np.rint(d)).max(axis=2).argmin(axis=1)
+        k, p, slope, virial = k[at], p[at], slope[at], virial[at]
+    return ExcitonGradient(
+        path=path, first=first, **numbers, kgrid=kgrid,
+        kpts=k, density_matrix=p, psi_slope=slope, virial=virial,
+    )
+
+
+def read_pair_distribution(path: str, kgrid: tuple[int, int, int], basis, mesh, *, partition_spec):
+    """Read distributed ``pair_distribution`` ``(N_R, n_can, n_can)`` from ``exciton_gradient.h5``."""
+    from file_io.slab_io import SlabIO
+
+    n_r, n = int(prod(kgrid)), int(basis.n_canonical)
+    with SlabIO(path, mode="r", mesh=mesh) as io:
+        return io.read_slab(
+            "pair_distribution", shape=(n_r, n, n), dtype=np.float64,
+            mesh=mesh, partition_spec=partition_spec,
+            offset=(0, 0, 0), valid_shape=(n_r, int(basis.n_logical), int(basis.n_logical)),
+        )

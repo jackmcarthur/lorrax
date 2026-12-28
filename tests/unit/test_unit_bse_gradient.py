@@ -151,3 +151,32 @@ def test_the_file_as_the_forces_read_it(cpu_mesh_2x2, tmp_path):
     on = kernel.on_rows(orbitals, kernel.virial, 1)
     assert on.shape == (N_K, 8) and not on[:, [0, 6, 7]].any()
     np.testing.assert_array_equal(on[:, 1:6], kernel.virial)
+
+
+def test_read_exciton_gradient_roundtrip(cpu_mesh_2x2, tmp_path):
+    """Pair test for ``write_exciton_gradient`` <-> ``read_exciton_gradient`` / ``read_pair_distribution``."""
+    from jax.sharding import PartitionSpec as P
+    data, out = _slopes(_model(np.random.default_rng(14)), cpu_mesh_2x2, (1.0, 2.0))
+    path = str(tmp_path / bse_gradient.FILE)
+    bse_gradient.write_exciton_gradient(path, out, data, cpu_mesh_2x2, n_occ=4)
+    eg_raw = bse_gradient.read_exciton_gradient(path, mesh=cpu_mesh_2x2)
+    assert eg_raw is not None
+    assert (eg_raw.first, eg_raw.stop, eg_raw.kgrid) == (2, 7, KGRID)
+    np.testing.assert_array_equal(eg_raw.density_matrix, out["density_matrix"])
+    np.testing.assert_array_equal(eg_raw.virial, out["virial"])
+    expected_slope = np.concatenate([out["psi_v"], out["psi_c"]], axis=1)[..., :N_MU]
+    np.testing.assert_array_equal(eg_raw.psi_slope, expected_slope)
+    # Scrambled k-order with periodic shifts matches reordered arrays.
+    order = np.random.default_rng(15).permutation(N_K)
+    k_shuf = CELLS[order] / np.asarray(KGRID) + np.array([1.0, -2.0, 0.0])
+    eg_ord = bse_gradient.read_exciton_gradient(path, k_crys=k_shuf, mesh=cpu_mesh_2x2)
+    np.testing.assert_array_equal(eg_ord.density_matrix, out["density_matrix"][order])
+    np.testing.assert_array_equal(eg_ord.psi_slope, expected_slope[order])
+    # Distributed pair_distribution read.
+    basis = NS(n_canonical=out["pairs"].shape[1], n_logical=N_MU)
+    pairs = bse_gradient.read_pair_distribution(path, KGRID, basis, cpu_mesh_2x2, partition_spec=P(None, "x", "y"))
+    np.testing.assert_allclose(np.asarray(pairs)[:, :N_MU, :N_MU], np.asarray(out["pairs"])[:, :N_MU, :N_MU], atol=1e-15)
+    # Weights-only file returns None.
+    with h5py.File(path, "a") as f:
+        del f["pair_distribution"]
+    assert bse_gradient.read_exciton_gradient(path, k_crys=k_shuf, mesh=cpu_mesh_2x2) is None

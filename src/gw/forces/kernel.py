@@ -71,12 +71,9 @@ class Kernel:
 
     def line(self, prep: Preparation) -> Stack:
         """``N_k D_q^T`` between interpolation points, ``D_q = sum_R exp(2 pi i q R) D_R``."""
-        from file_io.slab_io import SlabIO
+        from bse.bse_gradient import read_pair_distribution
         basis, mesh, n_r = prep.meta.mu_basis, prep.mesh, int(np.prod(self.kgrid))
-        n = basis.n_canonical
-        with SlabIO(self.path, mode="r", mesh=mesh) as io:
-            d = io.read_slab("pair_distribution", shape=(n_r, n, n), dtype=np.float64, mesh=mesh, partition_spec=FACE,
-                             offset=(0, 0, 0), valid_shape=(n_r, basis.n_logical, basis.n_logical))
+        d = read_pair_distribution(self.path, self.kgrid, basis, mesh, partition_spec=FACE)
         d = basis.pack_operator(d, spec=FACE)
         cells = np.stack(np.unravel_index(np.arange(n_r), self.kgrid), axis=1)
         q = np.stack(np.unravel_index(prep.qids, self.kgrid), axis=1) / np.asarray(self.kgrid)
@@ -115,21 +112,13 @@ def _plane_waves_program(mesh):
 
 def read_kernel(path: str, k_crys, mesh) -> Kernel | None:
     """The slopes in ``path``, or None if it holds weights only."""
-    from file_io.commit_state import open_h5_settled, rank0_read_payload
+    from bse.bse_gradient import read_exciton_gradient
 
-    def read():
-        with open_h5_settled(path, "r") as f:
-            if "pair_distribution" not in f:
-                return None
-            of = f["pair_distribution"].attrs
-            return ({k: float(of[k]) for k in ("omega", "bands", "exchange", "direct")}, int(of["first_band"]),
-                    tuple(int(n) for n in of["kgrid"]),
-                    *(f[k][()] for k in ("kpts", "density_matrix", "psi_slope", "virial")))
-    found = rank0_read_payload(path, stage="forces.kernel", read=read, mesh=mesh)
-    if found is None:
+    eg = read_exciton_gradient(path, k_crys=k_crys, mesh=mesh)
+    if eg is None:
         return None
-    numbers, first, kgrid, k, p, slope, virial = found
-    d = np.asarray(k_crys)[:, None] - k[None]
-    at = np.abs(d - np.rint(d)).max(axis=2).argmin(axis=1)          # read_weights has checked that the grids agree
-    return Kernel(path, first, **numbers, kgrid=kgrid, density_matrix=p[at], virial=virial[at],
-                  slope=np.swapaxes(slope[at], 2, 3).reshape(*slope.shape[:2], -1))
+    slope = np.swapaxes(eg.psi_slope, 2, 3).reshape(*eg.psi_slope.shape[:2], -1)
+    return Kernel(
+        eg.path, eg.first, omega=eg.omega, bands=eg.bands, exchange=eg.exchange, direct=eg.direct,
+        kgrid=eg.kgrid, density_matrix=eg.density_matrix, virial=eg.virial, slope=slope,
+    )
