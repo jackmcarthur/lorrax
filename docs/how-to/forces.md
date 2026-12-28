@@ -61,6 +61,13 @@ An `eigenvectors.h5` gives a weight to every band of the BSE window. The run lea
 of the electrons or of the holes. One of the others deeper than 0.75 of the gap makes it take W next to the real axis and
 broaden every pair ([why](../theory/exciton-forces.md#rule)).
 
+## Size {#size}
+
+About 100 atoms with 25,000 interpolation points fit on four nodes with 16 A100. The number of GPUs must be a square.
+Take the nodes with 80 GB per GPU: a sheet of 108 atoms used up to 34 of 40 GB.
+The ground state took 5 to 9 minutes, an electron and a hole at the band edges as long again and a little more
+([steps](../theory/rpa-forces.md#cost)). Start with 16 atoms, or with `forces_only` on the final cell: it stops before W.
+
 ## Output {#output}
 
 Text files beside the deck, one line per atom in the order of the WFN, forces in eV/Å:

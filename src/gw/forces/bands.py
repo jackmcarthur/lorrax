@@ -20,6 +20,7 @@ from functools import lru_cache
 from itertools import groupby
 from math import comb
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
@@ -232,6 +233,8 @@ class Backward:
                                              scale * bands.pad(g), scale * bands.pad(dg), mesh)
                     self.final = self.final + t_occupied * jnp.asarray(scale * s.occupied.pad(g))[..., None]
                     outer.add(y, scale * np.conj(outer.orbitals.pad(f)), scale * np.conj(outer.orbitals.pad(df)))
+                # A rank that ran out of memory fails here; else the others wait for it in a collective.
+                jax.block_until_ready((self.mixing, self.final, outer.open))
 
     def rotation(self, orbitals: Orbitals, mixing):
         """``chi`` with ``sum_n 2 Re <n|dH|chi_n> = sum_mn mixing[m, n] <n|dH|m>``."""
