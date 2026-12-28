@@ -654,6 +654,7 @@ def _face_reduce_even_compact(
     """
     from contextlib import nullcontext
     from functools import partial
+    from common.host_spill import restore_tree_from_host, safe_delete, spill_tree_to_host
     from gw.tangential_execution import _even_stage_programs, _hermitian_stack, _run_stages
     from gw.tangential_local import pack_panels
     from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
@@ -673,6 +674,12 @@ def _face_reduce_even_compact(
 
     def members(points, order, active, qs, os_, ds, inf_in):
         q, o, d = pack_panels((qs, os_, ds), order, widths, mesh_xy=mesh, layout="face")
+        if consume_states and int(width) >= nq:
+            # The packed columns replace the panels, which take 1.5 times their memory: free them before
+            # stage 1, the largest of the fit.
+            jax.block_until_ready((q, o, d))
+            states.clear()
+            safe_delete(*qs, *os_, *ds)
         return stage1(points, active, q, o, d, inf_in)
 
     inputs = (
@@ -690,10 +697,13 @@ def _face_reduce_even_compact(
 
     gram_plan, ritz_plan = eigh_plans
     with timing.section("decoupled.eigh_gram"):
-        hermitian = _hermitian_stack(mesh)(stage["g_eq"])
-        with priced(0, gram_plan, hermitian):
-            gamma, u = gram_plan.batched(hermitian, cut=cut)
-        del hermitian
+        # The eigenproblem of G needs G alone: H and the outputs wait on the host, and its symmetrized
+        # copy replaces G.
+        parked = spill_tree_to_host({k: stage.pop(k) for k in ("h_eq", "output_eq", "g_inf") if k in stage})
+        stage["g_eq"] = _hermitian_stack(mesh)(stage["g_eq"])
+        with priced(0, gram_plan, stage["g_eq"]):
+            gamma, u = gram_plan.batched(stage["g_eq"], cut=cut)
+        stage.update(restore_tree_from_host(parked))
 
     base_width = compact_ritz_carrier(
         mesh, side, side, keep_budget=kb, carrier=carr, min_side=side + 1,

@@ -231,7 +231,12 @@ def tangential_coulomb_roots_resident_peak(
 
 
 def tangential_stage4_ritz_1q_ws(mu: int, px: int, py: int) -> tuple[int, float]:
-    """Shared Stage 4 (tangential pole fit) ``(r_est, ritz_1q_ws)`` per-rank bytes."""
+    """Shared Stage 4 (tangential pole fit) ``(r_est, ritz_1q_ws)`` per-rank bytes.
+
+    The fit's peak is the assembly of G and H on R kept directions, about 6 R^2 + 4 N_mu R complex
+    numbers over the mesh. R is known only after the frequency sweep: 2.15 N_mu at 28368 points
+    (one k point, 16 GPUs, 2026-12-28), which gives the 35 faces below; up to 4 N_mu in small cells.
+    """
     mu_i = max(1, int(mu))
     px_i, py_i = max(1, int(px)), max(1, int(py))
     ranks = px_i * py_i
@@ -243,7 +248,7 @@ def tangential_stage4_ritz_1q_ws(mu: int, px: int, py: int) -> tuple[int, float]
     r_est = max(1, int(r_est))
     ritz_1q_ws = float((4 * r_est * r_est + 2 * mu_i * r_est) * 16) / float(ranks) + float(32 << 20)
     if mu_i >= 4096:
-        ritz_1q_ws = max(ritz_1q_ws, 20.0 * m_bytes)
+        ritz_1q_ws = max(ritz_1q_ws, 35.0 * m_bytes)
     elif mu_i > 256:
         ritz_1q_ws = max(ritz_1q_ws, 4.0 * m_bytes)
     return r_est, float(ritz_1q_ws)

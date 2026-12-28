@@ -1892,8 +1892,14 @@ def _rsvd_batch_kernel_impl(
         local_b = int(w_loc.shape[0])
         r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
         live = (r * local_b + jnp.arange(local_b)) < real_rows
-        w = jnp.where(live[:, None, None], w_loc, 0.0)
-        wh = jnp.conj(jnp.swapaxes(w, -1, -2))
+        # W X and W^H X of the live rows. Neither W^H = conj(W^T conj(X)) nor the mask makes a copy of
+        # W: with one parent per rank four copies were 52 GB at 28368 points.
+        def act(x):
+            return jnp.where(live[:, None, None], jnp.matmul(w_loc, x), 0.0)
+
+        def act_h(x):
+            return jnp.where(live[:, None, None], jnp.conj(jnp.einsum("bmi,bmk->bik", w_loc, jnp.conj(x))), 0.0)
+
         omega = jax.random.normal(
             jax.random.PRNGKey(_RSVD_SEED), (n, ell), dtype=jnp.float64
         ).astype(jnp.complex128)
@@ -1906,12 +1912,12 @@ def _rsvd_batch_kernel_impl(
 
         def _krylov_round(v_in):
             if q_blocks <= 1:
-                u0 = distrib_la.batched_chol_qr2(jnp.matmul(w, v_in), return_r=False)
-                return distrib_la.batched_chol_qr2(jnp.matmul(wh, u0), return_r=False)
-            w_frob = jnp.linalg.norm(w, axis=(-2, -1))
+                u0 = distrib_la.batched_chol_qr2(act(v_in), return_r=False)
+                return distrib_la.batched_chol_qr2(act_h(u0), return_r=False)
+            w_frob = jnp.where(live, jnp.linalg.norm(w_loc, axis=(-2, -1)), 0.0)
             y_dead_tol = 1e-14 * jnp.maximum(w_frob, 1e-300)[:, None]
-            u0 = distrib_la.batched_chol_qr2(jnp.matmul(w, v_in), return_r=False)
-            z0 = jnp.matmul(wh, u0)
+            u0 = distrib_la.batched_chol_qr2(act(v_in), return_r=False)
+            z0 = act_h(u0)
             u_buf = jnp.zeros((local_b, n, m_krylov), dtype=jnp.complex128)
             z_buf = jnp.zeros((local_b, n, m_krylov), dtype=jnp.complex128)
             u_buf = jax.lax.dynamic_update_slice(u_buf, u0, (jnp.int32(0), jnp.int32(0), jnp.int32(0)))
@@ -1922,7 +1928,7 @@ def _rsvd_batch_kernel_impl(
                 vj, rv = distrib_la.batched_chol_qr2(z_prev, return_r=True)
                 v_live = jnp.linalg.norm(rv, axis=-1) > y_dead_tol
                 vj = jnp.where(v_live[:, None, :], vj, 0.0)
-                yj = jnp.matmul(w, vj)
+                yj = act(vj)
                 ub_h = jnp.conj(jnp.swapaxes(ub, -1, -2))
                 # Two-pass classical Gram-Schmidt (CGS2) preserves Krylov block independence;
                 # unfilled trailing columns of ub are exact zeros and contribute zero.
@@ -1934,7 +1940,7 @@ def _rsvd_batch_kernel_impl(
                 # range(Y_j) and must be masked to 0 so non-orthogonal basis vectors never enter bh.
                 u_live = jnp.linalg.norm(ru, axis=-1) > y_dead_tol
                 uj = jnp.where(u_live[:, None, :], uj, 0.0)
-                zj = jnp.matmul(wh, uj)
+                zj = act_h(uj)
                 off = j * jnp.int32(ell)
                 ub = jax.lax.dynamic_update_slice(ub, uj, (jnp.int32(0), jnp.int32(0), off))
                 zb = jax.lax.dynamic_update_slice(zb, zj, (jnp.int32(0), jnp.int32(0), off))
@@ -1959,13 +1965,11 @@ def _rsvd_batch_kernel_impl(
             e_top = evec_m[:, :, ::-1][:, :, :ell]
             v_cand = distrib_la.batched_chol_qr2(jnp.matmul(bh, e_top), return_r=False)
             # One QR polish step eliminates O(eps * kappa^2) Gram squaring on small singular modes.
-            u_pol = distrib_la.batched_chol_qr2(jnp.matmul(w, v_cand), return_r=False)
-            return distrib_la.batched_chol_qr2(jnp.matmul(wh, u_pol), return_r=False)
+            u_pol = distrib_la.batched_chol_qr2(act(v_cand), return_r=False)
+            return distrib_la.batched_chol_qr2(act_h(u_pol), return_r=False)
 
         def _extract_and_certify(v_cur, row_mask):
-            w_eff = jnp.where(row_mask[:, None, None], w, 0.0)
-            wh_eff = jnp.where(row_mask[:, None, None], wh, 0.0)
-            q_u, r_u = distrib_la.batched_chol_qr2(jnp.matmul(w_eff, v_cur), return_r=True)
+            q_u, r_u = distrib_la.batched_chol_qr2(act(v_cur), return_r=True)
             dil = jnp.zeros((local_b, 2 * ell, 2 * ell), dtype=jnp.complex128)
             dil = dil.at[:, :ell, ell:].set(r_u)
             dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))
@@ -1980,7 +1984,7 @@ def _rsvd_batch_kernel_impl(
             # O(s_0) -> O(s_j) cancellation on small singular modes; span(wh_u) ==
             # span(W^H Q_u) since top_u is unitary, so wh_u still gives a free step.
             u_rot = jnp.matmul(q_u, top_d[:, :ell, :])
-            wh_u = jnp.matmul(wh_eff, u_rot)
+            wh_u = act_h(u_rot)
             v_rot = jnp.matmul(v_cur, top_d[:, ell:, :])
             res_col = jnp.linalg.norm(wh_u - v_rot * s_cur[:, None, :], axis=-2)
             ok, worst_ratio, rho = _rsvd_certify_residuals(

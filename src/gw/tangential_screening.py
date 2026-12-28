@@ -691,7 +691,7 @@ def _tangential_stage4_peak_with_f(wfns, meta, mesh_xy, *, wfns_extra=None, mu_b
     """Estimated Stage 4 (tangential pole fit) per-rank GPU peak with live ``F``: ``F + M + ritz_1q_ws``.
 
     Shares :func:`gw.screening.tangential_stage4_ritz_1q_ws` with
-    :mod:`common.memory_plan` (including the ``20 * M`` floor for ``mu > 256``)
+    :mod:`common.memory_plan` (including the ``35 * M`` floor for ``mu >= 4096``)
     so runtime ``vacate_psi_faces_for_class2`` matches the planner 100%.
     """
     from .screening import psi_face_bytes_per_rank, tangential_stage4_ritz_1q_ws
