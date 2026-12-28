@@ -14,7 +14,7 @@ from common.gvec_fft_box import has_nyquist_cells
 from gw import band_tail_electrons as bte
 from gw import band_tail_fields as btf
 from gw import band_tail_moments as btm
-from gw.band_tail_crystal import BandTailKStar, Crystal, Levels, _Share, everywhere
+from gw.band_tail_crystal import BandTailKStar, Crystal, Levels, _Share
 from gw.band_tail_orbitals import load_orbital_blocks
 from symmetry_maps import (
     SymMaps,
@@ -329,6 +329,7 @@ def _build_sym_crystal_problem(
         k_star=k_star,
         index_sp=index_sp,
         pos_sp=pos_sp,
+        counts_sp=counts_sp,
         b_own_dev=b_own_dev,
         c_own_dev=c_own_dev,
         n_at=n_at,
@@ -497,72 +498,63 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
     # Construct a realistic pull accumulator from a non-trivial field F and S_l on q_crys != 0
     # so both table_rep AND kernel_rep (atoms) are non-zero and non-symmetric before Reynolds averaging!
     rng = np.random.default_rng(909)
-    n_mu = 6
+    n_mu = 8
     g_raw = np.array(
         [(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)],
         dtype=np.int32,
     )
     live = np.ones(len(g_raw), dtype=bool)
     from common.fft_helpers import SphereBoxPlan
+    from jax.sharding import NamedSharding, PartitionSpec as P
     plan = SphereBoxPlan.from_gvecs(g_raw[:, 0], g_raw[:, 1], g_raw[:, 2], prob.grid)
     bvec = np.asarray(ham.cart)
     q_crys = np.array([1.0 / 3.0, 0.0, 0.0], dtype=np.float64)
-    waves_np, _ = btf.make_waves(q_crys, g_raw, live, cart=bvec, plan=plan, position=prob.pos_sp)
-    waves_j = jax.tree.map(lambda a: None if a is None else jnp.asarray(a), waves_np)
+    waves_np, paired = btf.make_waves(q_crys, g_raw, live, cart=bvec, plan=plan, position=prob.pos_sp)
     f_field = rng.standard_normal((n_mu, len(g_raw))) + 1j * rng.standard_normal((n_mu, len(g_raw)))
     s_raw = rng.standard_normal((4, n_mu, n_mu)) + 1j * rng.standard_normal((4, n_mu, n_mu))
     # Make S_l Hermitian so real traces are well-defined.
     s_mat = 0.5 * (s_raw + np.conj(np.swapaxes(s_raw, -1, -2)))
-    y_mat = np.einsum("kmn,ng->kmg", np.conj(s_mat), f_field)
 
     irr_idx = np.asarray(prob.sym.irr_idx_k)
     n_ext = levels.energy.shape[1]
 
     for mesh in (cpu_mesh_1x1, cpu_mesh_2x2):
-        atoms_full = btf.Atoms(
-            everywhere(ham.projectors.index, mesh),
-            everywhere(ham.projectors.position, mesh),
-            everywhere(bas_full.basis, mesh),
-            everywhere(ham.projectors.cover, mesh),
-        )
-        atoms_ibz = btf.Atoms(
-            everywhere(ham.projectors.index, mesh),
-            everywhere(ham.projectors.position, mesh),
-            everywhere(bas_ibz.basis, mesh),
-            everywhere(ham.projectors.cover, mesh),
-        )
-        # Pull using each crystal's own Atoms basis (both represent the exact same real-space operator!).
-        atoms_full_loc = btf.Atoms(*map(lambda a: a.addressable_data(0), atoms_full))
-        atoms_ibz_loc = btf.Atoms(*map(lambda a: a.addressable_data(0), atoms_ibz))
-        acc_full_loc = btf.pull_block(
-            btf.empty_pull(prob.n_r, atoms_full_loc),
-            jnp.asarray(y_mat), jnp.asarray(f_field), waves_j, atoms_full_loc, plan,
-        )
-        acc_ibz_loc = btf.pull_block(
-            btf.empty_pull(prob.n_r, atoms_ibz_loc),
-            jnp.asarray(y_mat), jnp.asarray(f_field), waves_j, atoms_ibz_loc, plan,
-        )
-        def _shard_acc(acc_loc):
-            if int(mesh.size) > 1:
-                from jax.sharding import NamedSharding, PartitionSpec as P
-                div = float(mesh.size)
-                return jax.tree.map(
-                    lambda x: jax.device_put(
-                        jnp.broadcast_to(jnp.asarray(x)[None] / div, (int(mesh.size), *x.shape)),
-                        NamedSharding(mesh, P(("x", "y"))),
-                    ),
-                    acc_loc,
-                )
-            return jax.tree.map(lambda x: jnp.asarray(x)[None], acc_loc)
+        def put(x, spec=P()):
+            return jax.tree.map(
+                lambda a: None if a is None else jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec)), x)
 
-        crys_full = Crystal(prob.grid, levels, b_full, ham, atoms_full, [], st_full, 1.5, k_star=None)
-        crys_ibz = Crystal(prob.grid, levels, b_ibz, ham, atoms_ibz, [], st_ibz, 1.5, k_star=k_star)
+        w_on = put(waves_np)
+        f_dev = put(f_field[None], P(None, ("x", "y"), None))
+        s_dev = put(s_mat, P(None, "x", "y"))
+
+        g_grid = btf.S2ZetaGrid.from_cutoff(prob.grid, bvec, 1.0, int(mesh.size), force_full_box=True)
+        g_tables = g_grid.device_tables(mesh)
+        atoms_full = btf.build_sharded_atoms(
+            prob.index_sp, np.asarray(bas_full.basis), prob.counts_sp, mesh,
+            grid=prob.grid, n_atoms=prob.n_at, axis=g_grid.axis, n_blk=1,
+        )
+        atoms_ibz = btf.build_sharded_atoms(
+            prob.index_sp, np.asarray(bas_ibz.basis), prob.counts_sp, mesh,
+            grid=prob.grid, n_atoms=prob.n_at, axis=g_grid.axis, n_blk=1,
+        )
+        crys_full = Crystal(
+            prob.grid, levels, b_full, ham, atoms_full, [], st_full, 1.5,
+            k_star=None, g_grid=g_grid, g_tables=g_tables, _atom_positions_host=prob.pos_sp,
+        )
+        crys_ibz = Crystal(
+            prob.grid, levels, b_ibz, ham, atoms_ibz, [], st_ibz, 1.5,
+            k_star=k_star, g_grid=g_grid, g_tables=g_tables, _atom_positions_host=prob.pos_sp,
+        )
         tail_full = SimpleNamespace(crystal=crys_full, n_external=n_ext)
         tail_ibz = SimpleNamespace(crystal=crys_ibz, n_external=n_ext)
 
+        def _make_acc(crys, atoms_sh):
+            acc = btf.empty_pull_for_crystal(mesh, crys, plan=plan)
+            return btf.pull_program(mesh, plan, 2, paired, True)(acc, f_dev, s_dev, w_on, atoms_sh)
+
         # Full end-to-end _closure_part (all 16 table cols + nonlocal atom_state_values).
-        got_full = bte._closure_part(tail_full, _shard_acc(acc_full_loc), irr_idx, mesh)
-        got_ibz = bte._closure_part(tail_ibz, _shard_acc(acc_ibz_loc), irr_idx, mesh)
+        got_full = bte._closure_part(tail_full, _make_acc(crys_full, atoms_full), irr_idx, mesh)
+        got_ibz = bte._closure_part(tail_ibz, _make_acc(crys_ibz, atoms_ibz), irr_idx, mesh)
         scale = max(1.0, float(np.abs(got_full).max()))
         np.testing.assert_allclose(
             got_ibz, got_full, rtol=1e-2, atol=1e-2 * scale,
@@ -570,26 +562,29 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
         )
 
         # Exact < 1e-10 dual table (cols 0..4, 9..15) + FULL nonlocal atom kernel closure parity
-        # (using fresh non-donated copies of acc_loc; isolates the exact dual symmetrizer math
-        # from coarse-box p_g edge wrapping in cols 5..8).
-        t_f_rep, k_f_rep = bte._finish_and_fold_pull(_shard_acc(acc_full_loc), crys_full, mesh)
-        t_i_rep, k_i_rep = bte._finish_and_fold_pull(_shard_acc(acc_ibz_loc), crys_ibz, mesh)
-        t_f_clean = jnp.asarray(bte.here(t_f_rep)).at[:, :, 5:9, :].set(0.0)
-        t_i_clean = jnp.asarray(bte.here(t_i_rep)).at[:, :, 5:9, :].set(0.0)
+        # (isolates the exact dual symmetrizer math from coarse-box p_g edge wrapping in cols 5..8).
+        t_f_g, k_f_sh = bte._finish_and_fold_pull(_make_acc(crys_full, atoms_full), crys_full, mesh)
+        t_i_g, k_i_sh = bte._finish_and_fold_pull(_make_acc(crys_ibz, atoms_ibz), crys_ibz, mesh)
+        t_f_r = btf.expand_table_g_to_rbox_program(mesh, g_grid)(t_f_g, g_tables)
+        t_i_r = btf.expand_table_g_to_rbox_program(mesh, g_grid)(t_i_g, g_tables)
+        k_f_full = jnp.asarray(np.transpose(np.asarray(k_f_sh)[:prob.n_at], (1, 2, 0, 3, 4)), dtype=jnp.float64)
+        k_i_full = jnp.asarray(np.transpose(np.asarray(k_i_sh)[:prob.n_at], (1, 2, 0, 3, 4)), dtype=jnp.float64)
+        t_f_clean = jnp.asarray(bte.here(t_f_r)).at[:, :, 5:9, :].set(0.0)
+        t_i_clean = jnp.asarray(bte.here(t_i_r)).at[:, :, 5:9, :].set(0.0)
         x_f = b_full.values(t_f_clean, ham) + b_full.from_slots(
-            np.asarray(btm.atom_state_values(bte.here(k_f_rep), st_full, mesh_xy=mesh)))
+            np.asarray(btm.atom_state_values(k_f_full, st_full, mesh_xy=mesh)))
         if k_star.needs_spatial_sym:
             from symmetry_maps import symmetrize_band_tail_pull
             t_i_eval = symmetrize_band_tail_pull(t_i_clean, k_star.sym, prob.grid)
             k_i_eval = bte._symmetrize_atom_pull_program()(
-                jnp.asarray(bte.here(k_i_rep), dtype=jnp.float64),
-                jnp.asarray(bte.here(atoms_ibz.basis), dtype=jnp.float64),
+                k_i_full,
+                jnp.asarray(np.asarray(atoms_ibz.basis)[:prob.n_at], dtype=jnp.float64),
                 jnp.asarray(k_star.orbits.atom_map, dtype=jnp.int32),
                 jnp.asarray(k_star.sym_spheres.forward_perm, dtype=jnp.int32),
             )
         else:
             t_i_eval = t_i_clean
-            k_i_eval = bte.here(k_i_rep)
+            k_i_eval = k_i_full
         x_i = b_ibz.values(t_i_eval, ham) + b_ibz.from_slots(
             np.asarray(btm.atom_state_values(k_i_eval, st_ibz, mesh_xy=mesh)))
         v_f = bte.symmetrized(x_f[..., :n_ext], levels.energy[:, :n_ext], irr_idx) / float(k_star.nk_full)
@@ -737,17 +732,46 @@ def test_arch_pg_pulled_g_and_values_from_g_closure_parity(
     irr_idx = np.asarray(prob.sym.irr_idx_k)
     n_ext = max(1, levels.energy.shape[1] - 2)                          # test n_external < n_bands!
 
-    # Legacy R-space Pulled baseline.
-    atoms_leg = btf.Atoms(
-        everywhere(ham_rep.projectors.index, mesh),
-        everywhere(ham_rep.projectors.position, mesh),
-        everywhere(bas.basis, mesh),
-        everywhere(ham_rep.projectors.cover, mesh),
-    )
-    crys_leg = Crystal(prob.grid, levels, blocks, ham_rep, atoms_leg, [], states, 1.5, k_star=k_star)
-    acc_leg = btf.empty_pull_program(mesh, prob.n_r, (prob.n_at, int(bas.basis.shape[2])))()
-    acc_leg = btf.pull_program(mesh, plan, 2, paired, True)(acc_leg, f_dev, s_dev, w_on, atoms_leg)
-    ref_out = bte._closure_part(SimpleNamespace(crystal=crys_leg, n_external=n_ext), acc_leg, irr_idx, mesh)
+    # Independent single-device R-space reference (pull_block + pulled_tables + constant fold).
+    atoms_ref = btf.Atoms(
+        ham_rep.projectors.index, ham_rep.projectors.position, bas.basis, ham_rep.projectors.cover)
+    waves_j = jax.tree.map(lambda a: None if a is None else jnp.asarray(a), waves_np)
+    y_mat = np.einsum("kmn,ng->kmg", np.conj(s_mat), f_field)
+    tab_u, con_u, ker_u = btf.pulled_tables(btf.pull_block(
+        btf.empty_pull(prob.n_r, atoms_ref), jnp.asarray(y_mat), jnp.asarray(f_field),
+        waves_j, atoms_ref, plan))
+    first_box = np.asarray(btf._first_on_box(prob.grid, ham_rep.g_cart))
+    c_lp = np.asarray(btf._low_pass(con_u, prob.grid, ham_rep.g_cart, 1.5))
+    tab_ref = np.asarray(tab_u, dtype=np.float64).copy()
+    for e_i in range(2):
+        tab_ref[e_i, 0, 1] += c_lp[e_i, 0]
+        for col, ci in ((1, 1), (5, 2)):
+            cg = np.fft.fftn(c_lp[e_i, ci].reshape(*prob.grid), axes=(-3, -2, -1))
+            tab_ref[e_i, :, col] += np.fft.ifftn(first_box * cg[None], axes=(-3, -2, -1)).real.reshape(
+                btm.N_LEFT, prob.n_r)
+    bas_np, idx_np = np.asarray(bas.basis), np.asarray(ham_rep.projectors.index)
+    a_c = prob.n_r * np.einsum("asr,epas->epar", bas_np, c_lp[:, :, idx_np])
+    one_c = np.einsum("epar,aq->eparq", a_c, np.sum(bas_np, axis=1))
+    ker_ref = np.asarray(ker_u, dtype=np.float64) + 0.5 * (one_c + np.swapaxes(one_c, -1, -2))
+    tab_eval = jnp.asarray(tab_ref)
+    ker_eval = jnp.asarray(ker_ref)
+    if k_star is not None and k_star.needs_spatial_sym:
+        from symmetry_maps import symmetrize_band_tail_pull
+        tab_eval = symmetrize_band_tail_pull(tab_eval, k_star.sym, prob.grid)
+        ker_eval = bte._symmetrize_atom_pull_program()(
+            ker_eval, jnp.asarray(bas_np, dtype=jnp.float64),
+            jnp.asarray(k_star.orbits.atom_map, dtype=jnp.int32),
+            jnp.asarray(k_star.sym_spheres.forward_perm, dtype=jnp.int32),
+        )
+    x_ref = (blocks.values(tab_eval, ham_rep, n_bands=n_ext)[..., :n_ext]
+             + blocks.from_slots(np.asarray(btm.atom_state_values(ker_eval, states, mesh_xy=mesh)))[..., :n_ext])
+    if k_star is not None:
+        en_star = levels.energy[k_star.rep_full_k, :n_ext]
+        ref_out = (bte.symmetrized(
+            x_ref, en_star, np.arange(len(en_star), dtype=np.int32),
+        ) / float(k_star.nk_full))[:, k_star.irr_idx_wedge, :]
+    else:
+        ref_out = bte.symmetrized(x_ref, levels.energy[:, :n_ext], irr_idx) / x_ref.shape[1]
 
     # Arch P-G PulledG + ShardedAtoms + ShardedProjectors (both expand and streamed values_from_g!).
     e_zeta = float(np.max(np.sum((g_raw.astype(np.float64) @ bvec) ** 2, axis=1))) + 1.0e-6
