@@ -154,7 +154,7 @@ Silicon at Γ, 25 Ry, 16 frequencies, one node with 4 A100:
 | 32 | 5824 | 66 s | 82 s | 110 s |
 | 64 | 11648 | 128 s | 250 s | 510 s |
 
-A shared preparation of 9 to 23 s comes on top.
+A shared preparation of 9 to 23 s comes on top, and 2.4 s for exchange with 32 atoms.
 
 ## 6 Checks
 
@@ -163,12 +163,12 @@ central differences. The RPA rows compare at the same frequencies, relative to t
 
 | system | $E_c$ | $E_x-E_{xc}$ |
 |---|---|---|
-| Si, 25 Ry, 2×2×2, gap 0.3 eV | 0.1 % | 0.3 % |
+| Si, 25 Ry, 2×2×2, gap 0.3 eV | 0.15 % | 0.3 % |
 | GaAs with Ga 3d, 40 Ry, 2×2×2, gap 0.07 eV | 0.3 % | 0.3 % (0.8 % with half the points) |
-| GaAs with Ga 3d, 80 Ry, 2×2×2, gap 0.3 eV | 0.7 % | |
+| GaAs with Ga 3d, 80 Ry, 2×2×2, gap 0.3 eV | 0.7 % | 0.1 % |
 | hBN monolayer, slab truncation, 40 Ry, 3×3×1 | 1.1 % | 0.6 % |
 
-These are 0.2 to 1.2 meV/bohr. The net force, zero without an interpolation, is of the same size.
+These are 0.1 to 1.2 meV/bohr. The net force, zero without an interpolation, is of the same size.
 
 | system | density matrix against $H_{GW}$ | difference from exact |
 |---|---|---|
@@ -184,7 +184,7 @@ points give the forces of the full grid to $10^{-4}$ eV/Å.
 
 **Two traps of a reference.** In the GaAs cell a displacement of 0.02 bohr changes the gap of 0.07 eV by
 a third, and differences over it are 3 % off the slope; and 24 frequencies placed for a wide gap put
-the reference itself 15 % off. Differences need steps that leave the gap alone, about 0.002 bohr there, and
+the reference itself 18 % off. Differences need steps that leave the gap alone, about 0.002 bohr there, and
 frequencies that follow it (section 4).
 
 **Frequencies.** The default of 24 is within 0.1 % of the converged silicon force and 3 % off in the GaAs
@@ -219,6 +219,10 @@ $$
 +\text{closure}.
 \tag{RF 7}
 $$
+
+No force uses it, and it is not meant for a QSGW Hamiltonian: without a regularized kernel the
+hermitized elements between states far apart in energy do not converge to the physical bands, so $\Sigma_c$
+stays inside a small low block there.
 
 It is the derivative of $J_c$ with respect to the external orbital. The leg $G$ is open: it lies on the
 FFT grid and was never fitted; the other one stays on the interpolation points.
