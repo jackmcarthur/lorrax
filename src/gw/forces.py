@@ -129,7 +129,9 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
         density, name = read_density(
             group.density_file, group.density_state, n_occ=prep.n_occ,
             k_crys=read_spheres(wfn, meta).k_crys, mesh=mesh_xy)
-        value, moving = density_energy(prep, density), group.density_states == "moving"
+        moving = group.density_states == "moving"
+        value = density_energy(prep, density,
+                               broadening=config.sigma.regularization_ev / RYD_TO_EV)
         out["density"], _ = density_gradient(value, follow=moving)
         _release(value.families)
         if root:

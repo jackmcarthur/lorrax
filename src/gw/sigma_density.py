@@ -16,8 +16,9 @@ an internal state ``j`` contributes ``-S`` at distance ``X = E_j - E`` (empty) o
 screening that is ``1/(X + w)``, a smooth function as long as ``X > -w``.  So states up to one gap inside
 the bands need neither residues nor W on the real axis: :func:`make_line` fits ``1/(X + w)`` by
 decaying exponentials of ``X`` times the sampled ``2w/(w^2 + nu^2)``.  A state deeper inside can emit
-the lowest excitations of the screening.  They carry little weight; the fit is then exact for the
-others and gives these a bounded function in place of a pole.
+the lowest excitations of the screening.  Then the windows and complex times of the full-frequency
+Sigma_c take over, with its broadening and with W at a few points next to the real axis
+(:mod:`gw.sigma_deep`).
 
 **The backward pass** is that of the RPA energy with other matrices put in.  With ``L(nu)`` the
 internal Green's function contracted with ``P``, ``J_c = sum_nu Tr[S L]`` and
@@ -43,7 +44,8 @@ from solvers.moment_tail import (
     DenseOps, confine_zeroth, consistent_third, dynamic_sum, shifted_sum)
 
 from . import band_tail_algebra as algebra
-from .rpa_algebra import N_POWERS, Response, Tail, add, half, screened
+from .rpa_algebra import (
+    N_POWERS, Family, Response, Tail, add, half, screened, screened_near_axis, waves_of)
 from .rpa_closure import ClosureStates, closure_response, moments_of_sets, orbital_sets
 from .rpa_energy import Preparation
 from .rpa_forces import occupied_closure
@@ -52,18 +54,16 @@ from .rpa_rows import (
     _FACE, _REP, Orbitals, _compiled, _everywhere, combine, grid_place, load_orbitals, overlaps,
     row_products)
 from .rpa_stored import (
-    Contraction, Inner, Term, empty_bands, load_states, power_terms, response_terms, states_weight)
+    Contraction, Inner, Term, empty_bands, load_states, power_terms, response_terms, states_weight,
+    wave_terms)
+from .sigma_deep import REACH, DeepLine, deep_coupling_terms, deep_terms, shared_deep_line
 
 log = get_logger(__name__)
 
-#: An external state may lie inside the bands by this part of the lowest excitation the fit is
-#: exact for: up to this part of the gap nothing is approximated.
-_REACH = 0.75
-#: Weight of the excitations below that one in the fit.
-_LOW_WEIGHT = 0.1
 #: Share of the density matrix in states deeper than all others, read at the energy of those.
 _LEFT_OUT = 5.0e-3
-#: Deeper inside (eV) the bounded function would replace plasmons, not a few weak excitations.
+#: Deeper inside (eV) nothing has been compared with exact sums, and the bands above the stored
+#: ones are no longer far away.
 _DEEPEST_EV = 6.0
 
 
@@ -85,7 +85,13 @@ class Line:
     even: np.ndarray
     odd: np.ndarray
     error: float
-    lowest: float                       # Ry, the lowest excitation the fit is exact for
+
+    near = ()                           # no points next to the real axis, as DeepLine has them
+    chi_times = ()
+
+    @property
+    def n_channels(self) -> int:
+        return len(self.tau)
 
     @property
     def key(self) -> tuple:
@@ -98,31 +104,23 @@ class Line:
 
 def make_line(rule, *, reach: float, lowest: float, x_max: float, edge: float,
               tol: float = 1.0e-3) -> Line:
-    """``reach``: how far (Ry) external states lie inside the bands; ``lowest``: the lowest excitation
-    of the screening; ``x_max``: largest ``X`` of a stored band; ``edge``: smallest of an omitted one."""
+    """``reach``: how far (Ry) external states lie inside the bands, less than ``lowest``, the lowest
+    excitation of the screening; ``x_max``: largest ``X`` of a stored band; ``edge``: smallest of an
+    omitted one."""
     from minimax import noncrossing_levelled
-    if reach * RYD_TO_EV > _DEEPEST_EV:
-        raise ValueError(
-            f"GATE sigma_density_reach: got: external states {reach * RYD_TO_EV:.1f} eV inside the "
-            f"bands; want: at most {_DEEPEST_EV:g}; why: their self-energy needs W on the real axis "
-            "at the energies of plasmons; fix: leave these states out of the density.")
-    low = max(lowest, reach / _REACH)
-    w_max, start = 20.0 * edge, low - reach
+    w_max, start = 20.0 * edge, lowest - reach
     x = -reach + (x_max + reach) * np.linspace(0.0, 1.0, 400) ** 2
-    w = low * (w_max / low) ** np.linspace(0.0, 1.0, 400)
-    if low > lowest:
-        w = np.concatenate([np.linspace(lowest, low, 40, endpoint=False), w])
-    share = np.where(w < low, _LOW_WEIGHT * w / low, 1.0)
+    w = lowest * (w_max / lowest) ** np.linspace(0.0, 1.0, 400)
     nu2 = rule.nu[None] ** 2
     # Residues of S grow at most like w / 2: measured against that, the targets are bounded.
-    samples = (0.5 * share * w)[:, None] * 2.0 * w[:, None] / (w[:, None] ** 2 + nu2)
-    target = 0.5 * share * w / np.maximum(x[:, None] + w[None], start)
+    samples = (0.5 * w)[:, None] * 2.0 * w[:, None] / (w[:, None] ** 2 + nu2)
+    target = 0.5 * w / (x[:, None] + w[None])
     y, wy = (a.ravel() for a in np.meshgrid(
         edge * 12.0 ** np.linspace(0.0, 1.0, 12), w[::8], indexing="ij"))
-    size = np.tile(share[::8], 12) * wy * y
+    size = wy * y
     s = size[:, None] * 2.0 * wy[:, None] / (wy[:, None] ** 2 + nu2) / (y[:, None] ** 2 + nu2)
     pairs = np.concatenate([s * y[:, None], -s * rule.nu[None]], axis=1)
-    pair_target = (size / (y + wy))[None] / np.maximum(x[:, None] + wy[None], start)
+    pair_target = (size / (y + wy))[None] / (x[:, None] + wy[None])
     best = None
     for eps in (1e-4, 1e-5, 1e-6, 1e-7, 1e-8):
         found = noncrossing_levelled((x_max + w_max) / start, eps)
@@ -131,14 +129,14 @@ def make_line(rule, *, reach: float, lowest: float, x_max: float, edge: float,
         basis = np.exp(-(x[:, None] + reach) * tau[None])
         left = np.linalg.pinv(basis, rcond=1e-10)
         c = left @ target @ np.linalg.pinv(samples, rcond=1e-10).T
-        error = float(np.abs(basis @ c @ samples.T - target)[:, w >= low].max())
+        error = float(np.abs(basis @ c @ samples.T - target).max())
         if best is None or error < best.error:
             p = left @ pair_target @ np.linalg.pinv(pairs, rcond=1e-9).T
             n = len(rule.nu)
             back = np.exp(-reach * tau)[:, None]
             scale = 0.5 / rule.weight[None]
             best = Line(tau, (back * c).T, (back * p[:, :n] * scale).T,
-                        (back * p[:, n:] * scale).T, error, low)
+                        (back * p[:, n:] * scale).T, error)
         if error <= tol:
             break
     return best
@@ -175,27 +173,46 @@ def external_trial(ops: DenseOps, everything, removed, unit: float, highest: flo
 
 
 def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tuple, n_tau: int,
-                  tail: bool, line: tuple, unit: float, exchange: float) -> dict:
+                  tail: bool, line: tuple, unit: float, exchange: float, near: tuple = (),
+                  n_waves: int = 0, paired: bool = False, sums=None, waves=None) -> dict:
     """``operands``: what :class:`gw.rpa_algebra.Response` takes; the stored sums ``L_l`` between
-    interpolation points and fields, one per time; if ``tail`` the closure moments of the two
-    sets of external states (positive and negative weights) and their stored parts, 4 each; ``h``.
+    interpolation points and fields, one per time, and that of exchange; if ``tail`` the closure
+    moments of the two sets of external states (positive and negative weights) and their stored
+    parts, 4 each; ``h``.  ``near`` are the points next to the real axis (:mod:`gw.sigma_deep`); chi0 there
+    takes ``n_waves`` more stored sums, between points and fields too, given before the ``L_l``.  ``paired``:
+    these and the ``L_l`` are cosine and sine of complex times in turn.  Instead of standing in ``operands``
+    both may come as iterables ``waves`` and ``sums``: no more than one of their matrices is held.
 
-    ``value``: its elements sum to ``J_c``; ``exchange``: those of ``J_x``, ``exchange`` times the
-    last stored sum.  The families of chi0, those of the external states (``ext_``) and, as
-    ``line``, ``h S_l^+`` per time.
+    ``value``: its elements sum to ``J_c``; ``exchange``: those of ``J_x``, ``exchange`` times its stored
+    sum.  The families of chi0, those of the external states (``ext_``) and, as ``line``, ``h S_l^+`` per
+    time, or ``S_C + i S_S`` per complex one.
     """
     n_line, c, even_l, odd_l = line
-    h = operands[-1]
-    n_ext = 16 if tail else 0
+    h, n_ext, n_p, n_z = operands[-1], 16 if tail else 0, len(rule), len(near)
     outer = operands[-1 - n_ext:-1]
-    sums = operands[-2 - n_ext - n_line:-1 - n_ext]
-    del operands[-2 - n_ext - n_line:-1]
-    response = Response(ops, operands, n_tau, g_s=g_s, edge=edge, tail=tail)
+    bare = operands[-2 - n_ext]
+    del operands[-2 - n_ext:-1]
+    if sums is None:
+        at = len(operands) - 1 - n_line
+        waves, sums = operands[at - n_waves:at], operands[at:-1]
+        del operands[at - n_waves:-1]
 
     def framed(x):
         return ops.herm(ops.mm(h, x, ta="C"))
-    sums = [framed(x) for x in sums]
-    bare_exchange = ops.lin((exchange, sums.pop()))
+
+    def combined(rows, arrays):
+        """``sum_l rows[p][l] a_l`` for every ``p``; the ``a_l`` pass one by one."""
+        out = Family(ops, len(rows))
+        for column, x in zip(zip(*rows), arrays):
+            out.add(column, framed(x))
+        return out.channels()
+    response = Response(ops, operands, n_tau, g_s=g_s, edge=edge, tail=tail)
+    if paired:                                                      # more times than frequencies
+        chi_near = combined([p[1] for p in near] + [p[2] for p in near], waves)
+        totals = combined([*c, *(p[3] for p in near), *(p[4] for p in near)], sums)
+    else:
+        sums = [framed(x) for x in sums]
+    bare_exchange = ops.lin((exchange, framed(bare)))
     if tail:
         moments = []
         for i in (0, 4):
@@ -209,14 +226,17 @@ def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tup
         outside = Tail(ops, external_trial(ops, everything, removed, unit, rule[-1][0]), unit)
         del moments, removed, everything
     del outer
-    n_c = n_line + N_POWERS
-    first, second, times, pull = [None] * n_c, [None] * n_c, [None] * n_line, [None] * 4
-    value = None
+    n_c, pull, value = n_line + N_POWERS, [None] * 4, None
+    first, second, times = Family(ops, n_c), Family(ops, n_c), Family(ops, n_line)
+    seen, weights = [], []                                          # S at every frequency
     for i, (nu, w, even, odd) in enumerate(rule):
         k, vectors = response.at(nu, even)
         _, inverse = screened(ops, k)
         s = ops.lin((-1.0, inverse), one=1.0)
-        total = add(ops, None, 1.0, *((c[i][n], x) for n, x in enumerate(sums)))
+        if paired:
+            total, totals[i] = totals[i], None
+        else:
+            total = add(ops, None, 1.0, *zip(c[i], sums))
         if tail:
             own = outside.vectors(nu)
             total = ops.lin((1.0, total), (-2.0 * w / unit, outside.value(signed, own, nu)))
@@ -224,17 +244,54 @@ def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tup
         value = add(ops, value, 1.0, (1.0, jnp.conj(s) * total))
         k_bar = ops.herm(ops.mm(inverse, ops.mm(total, inverse)))
         response.add_cotangent(k_bar, vectors, nu, even, odd, coupled=True)
-        for n in range(n_line):
-            times[n] = add(ops, times[n], c[i][n], (1.0, s))
+        if paired:
+            seen, weights = seen + [s], weights + [c[i]]
+        else:
+            times.add(c[i], s)
         if tail:
             outside.pull(ops.lin((-w, s)), own, nu, (even_l[i], odd_l[i]), pull, (first, second))
+    own = outside.vectors(0.0) if tail and near else None
+    for j, (angle, chi_re, chi_im, c_re, c_im, pair_re, pair_im) in enumerate(near):
+        k_re, k_im = response.near_axis(chi_near[j], chi_near[n_z + j])
+        l_re, l_im = totals[n_p + j], totals[n_p + n_z + j]
+        chi_near[j] = chi_near[n_z + j] = totals[n_p + j] = totals[n_p + n_z + j] = None
+        v_re, v_im = screened_near_axis(ops, k_re, k_im, angle)
+        s_re, s_im = ops.lin((-1.0, v_re), one=1.0), ops.lin((-1.0, v_im))
+        value = add(ops, value, 1.0, (1.0, jnp.conj(s_re) * l_re), (1.0, jnp.conj(s_im) * l_im))
+        # (1+K)^-1 (l_re - i l_im) (1+K)^-1 = y_re + i y_im, both Hermitian.
+        p_re = ops.mm(v_im, l_im, c=ops.mm(v_re, l_re))
+        p_im = ops.mm(v_re, l_im, c=ops.mm(v_im, l_re), alpha=-1.0)
+        y_re = ops.herm(ops.mm(p_im, v_im, c=ops.mm(p_re, v_re), alpha=-1.0))
+        y_im = ops.herm(ops.mm(p_im, v_re, c=ops.mm(p_re, v_im)))
+        response.add_near_axis(y_re, ops.lin((-1.0, y_im)), (chi_re, chi_im))
+        seen, weights = seen + [s_re, s_im], weights + [c_re, c_im]
+        if tail:
+            for part, row in ((s_re, pair_re), (s_im, pair_im)):
+                outside.couple(ops.lin((-1.0, part)), own, row, (first, second))
     main = [None] * n_c
     if tail:
         for kappa in range(4):
             main[n_line + kappa] = add(ops, None, -1.0, (1.0, pull[kappa]))
+    couplings = [half(ops, h, family.channels()) for family in (first, second)]
+    if paired:
+        couplings = [_in_turn(x, n_line) for x in couplings]
     return dict(value=value, exchange=bare_exchange, **response.result(),
-                line=half(ops, h, times), ext_main=half(ops, h, main), ext_pull=pull,
-                ext_first=half(ops, h, first), ext_second=half(ops, h, second))
+                line=(waves_of(ops, weights, seen) if paired else half(ops, h, times.channels())),
+                ext_main=half(ops, h, main), ext_pull=pull, ext_first=couplings[0],
+                ext_second=couplings[1])
+
+
+def _in_turn(halves: list, n: int) -> list:
+    """``h C^+, h S^+`` of the first ``n`` channels as ``h (C -+ iS)^+``: a term and its conjugate."""
+    out = list(halves)
+    for c in range(0, n, 2):
+        if halves[c] is not None and halves[c + 1] is not None:
+            out[c:c + 2] = (halves[c] + x * halves[c + 1] for x in (1.0j, -1.0j))
+        elif halves[c] is not None:
+            out[c + 1] = halves[c]
+        elif halves[c + 1] is not None:
+            out[c:c + 2] = (x * halves[c + 1] for x in (1.0j, -1.0j))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -269,6 +326,10 @@ class External:
         self.reach = _reach_of(given, np.abs(np.einsum("knn->kn", self.density)), prep.gap_ry)
         # The few states beyond are read at the end of that window: their exponentials overflow.
         self.energy = np.clip(given, -self.reach, prep.gap_ry + self.reach)
+        #: How deep electrons and holes lie, each kind by itself.
+        held = np.abs(self.density).max(axis=2) > 0.0
+        self.depth = tuple(float(max(np.max(np.where(held, d, 0.0)), 0.0))
+                           for d in (self.energy - prep.gap_ry, -self.energy))
         self._by_point = None
         # Eigenstates of P, the energy each is read at, and (H - E) of them.
         self.weight, u = np.linalg.eigh(self.density)
@@ -362,14 +423,17 @@ class DensityEnergy:
     preparation: Preparation
     states: object
     external: External
-    line: Line
+    line: Line | DeepLine
     unit: float
     atoms: object = None
     families: dict = field(default_factory=dict)
 
 
-def line_terms(states, line: Line, gap: float):
+def line_terms(states, line, gap: float):
     """Internal electrons and holes, one term each per time; energies count from the band edges."""
+    if isinstance(line, DeepLine):
+        yield from deep_terms(states, line, gap)
+        return
     e, empty = states.bands.energy - states.top_ry, empty_bands(states)
     filled = 1.0 - empty
     for l, tau in enumerate(line.tau):
@@ -381,8 +445,11 @@ def line_terms(states, line: Line, gap: float):
                    lambda x, t=tau: -t * np.exp(-x * t), g, tau * g)
 
 
-def coupling_terms(states, line: Line, gap: float):
+def coupling_terms(states, line, gap: float):
     """The natural states' terms: exponentials for the coupling to omitted bands, then the powers."""
+    if isinstance(line, DeepLine):
+        yield from deep_coupling_terms(states, line, gap)
+        return
     e, empty = states.bands.energy - states.top_ry, empty_bands(states)
     for l, tau in enumerate(line.tau):
         g = states_weight(states.bands, empty * np.exp(-np.maximum(e - gap, -gap) * tau * empty))
@@ -404,10 +471,12 @@ def _pair_sum(external_matrix, rows, term, to_bands, states):
     return overlaps(states.run.pair(v, g), states.fields, mesh)
 
 
-def density_energy(preparation: Preparation, density, *, energy=None) -> DensityEnergy:
+def density_energy(preparation: Preparation, density, *, energy=None,
+                   broadening: float = 0.25 / RYD_TO_EV) -> DensityEnergy:
     """``J_c`` and ``J_x`` of ``density`` ``(n_k, n, n)`` between the lowest ``n`` bands of every k.
 
-    ``preparation`` was made with ``keep_fields = True``.
+    ``preparation`` was made with ``keep_fields = True``.  ``broadening`` (Ry) is that of the
+    full-frequency Sigma_c; it enters only if a state lies deep enough to emit an excitation.
     """
     from common.collectives import transpose_xy
     prep = preparation
@@ -418,24 +487,48 @@ def density_energy(preparation: Preparation, density, *, energy=None) -> Density
     band = levels.band_energy[:, :levels.n_stored]
     reach, low, high = ext.reach, levels.top_ry - ext.reach, levels.top_ry + gap + ext.reach
     unit = levels.edge_ry + levels.top_ry - high
-    line = make_line(prep.rule, reach=reach, lowest=gap, edge=unit,
-                     x_max=float(max(band.max() - low, high - band.min())))
+    if reach * RYD_TO_EV > _DEEPEST_EV:
+        raise ValueError(
+            f"GATE sigma_density_reach: got: external states {reach * RYD_TO_EV:.1f} eV inside the "
+            f"bands; want: at most {_DEEPEST_EV:g}; why: no comparison with exact sums goes further, "
+            "and W there reaches towards the plasmons; fix: leave these states out of the density.")
+    deep = reach > REACH * gap
+    if deep:
+        line = shared_deep_line(
+            prep.rule, depth=ext.depth, lowest=gap, edge=unit, eta=float(broadening),
+            far=(float(band.max() - levels.top_ry - gap), float(levels.top_ry - band.min())))
+    else:
+        line = make_line(prep.rule, reach=reach, lowest=gap, edge=unit,
+                         x_max=float(max(band.max() - low, high - band.min())))
     out = DensityEnergy(0.0, 0.0, prep, states, ext, line, unit)
     lap("external states")
     to_bands = transpose_xy(states.bands.points, prep.mesh)
-    n_line = len(line.tau)
-    sums = prep.store((n_line + 1) * prep.n_q)
-    pending = {}
-    for term in line_terms(states, line, gap):                      # electrons, then holes
-        x = _pair_sum(ext.matrix(term.f), ext.rows, term, to_bands, states)
-        if term.channel in pending:
-            sums.put_device(term.channel * prep.n_q, pending.pop(term.channel) + x)
-        else:
-            pending[term.channel] = x
+
+    def summed(matrix, rows, terms, count):
+        """One row per channel; the terms of one follow each other."""
+        store, at, total = prep.store(count * prep.n_q), None, None
+        for term in terms:
+            x = _pair_sum(matrix(term.f), rows, term, to_bands, states)
+            if term.channel == at:
+                total = total + x
+                continue
+            if total is not None:
+                store.put_device(at * prep.n_q, total)
+            at, total = term.channel, x
+        store.put_device(at * prep.n_q, total)
+        return store
+    n_line, n_waves = line.n_channels, len(line.chi_times)
+    n_rows = n_line // 2 if deep else n_line
+    sums = summed(ext.matrix, ext.rows, line_terms(states, line, gap), n_rows + 1)
     term, = exchange_term(states)
-    sums.put_device(n_line * prep.n_q, _pair_sum(ext.matrix(term.f), ext.rows, term, to_bands,
+    sums.put_device(n_rows * prep.n_q, _pair_sum(ext.matrix(term.f), ext.rows, term, to_bands,
                                                  states))
     lap("external times stored bands")
+    more = None
+    if n_waves:
+        occupied = Inner(states.occupied, states.top_ry, prep.mesh)
+        more = summed(occupied.matrix, occupied.rows, wave_terms(states, line.chi_times), n_waves)
+        lap("chi0 next to the real axis")
     closed = inside = None
     if prep.tail:
         weights = ext.closure_weights()
@@ -446,18 +539,32 @@ def density_energy(preparation: Preparation, density, *, energy=None) -> Density
         lap("external closure")
     value, exchange, static = 0.0, 0.0, dict(line=line.key, unit=unit, exchange=-1.0,
                                              **prep.response_options())
-    for rows in prep.groups():
-        operands = prep.operands(rows) + prep.rows(sums, n_line + 1, rows)
+    if deep:
+        static.update(near=line.near, n_waves=2 * n_waves, paired=True)
+    # More matrices per q than usual, where they are all there at once.
+    extra = 6 * n_line + 5 * n_waves + 8 * len(line.near) if deep else 0
+    whole = prep.width_with(extra) > 1
+    for rows in prep.groups(extra):
+        operands = prep.operands(rows)
+        streams = dict(waves=prep.each(more, n_waves, rows, turned=True),
+                       sums=prep.each(sums, n_rows, rows, turned=deep))
+        if whole:
+            operands += [*streams["waves"], *streams["sums"]]
+            streams = {}
+        operands += prep.rows(sums, 1, rows, first=n_rows)
         if prep.tail:
             operands += prep.rows(closed, 8, rows) + prep.rows(inside, 8, rows)
-        res = prep.run(density_stage, operands + prep.rows(prep.h, 1, rows), **static)
+        res = prep.run(density_stage, operands + prep.rows(prep.h, 1, rows), more=extra, **static,
+                       **streams)
         w = prep.q_weight[rows.start:rows.stop]
         value += float(w @ algebra.column_sums(res.pop("value"), prep.mesh).sum(axis=1))
         exchange += float(w @ algebra.diagonal(res.pop("exchange"), prep.mesh).sum(axis=1))
+        if "near" in res:
+            prep.keep(out.families, dict(near=res.pop("near")), rows, weighted=False)
         prep.keep(out.families, res, rows)
         prep.keep(out.families, dict(bare=[-1.0 * prep.h.get_device(rows.start, rows.stop)]), rows)
     lap("self-energy algebra")
-    for store in (sums, closed, inside):
+    for store in (sums, more, closed, inside):
         if store is not None:
             store.release()
     if not np.isfinite(value):
@@ -467,16 +574,15 @@ def density_energy(preparation: Preparation, density, *, energy=None) -> Density
             "from a closure, and an error of the interpolation exceeds what is left; fix: more "
             "interpolation points, or raise number_bands.")
     out.correlation, out.exchange = value, exchange
-    prep.receipt.update(line_error=line.error, n_line=n_line, reach_ev=reach * RYD_TO_EV,
-                        line_lowest_ev=line.lowest * RYD_TO_EV)
-    if line.lowest > gap:
-        log.warning(
-            f"density against Sigma: states lie {reach * RYD_TO_EV:.2f} eV inside the bands, more "
-            f"than {_REACH:g} of the gap.  Excitations of the screening below "
-            f"{line.lowest * RYD_TO_EV:.2f} eV get a bounded weight in place of a pole.")
+    prep.receipt.update(line_error=line.error, n_line=n_rows, reach_ev=reach * RYD_TO_EV,
+                        n_near=len(line.near), n_chi_times=n_waves)
     log.info(f"  density against Sigma: correlation {value * RYD_TO_EV:.6f} eV, exchange "
-             f"{exchange * RYD_TO_EV:.6f} eV; {n_line} times (error {line.error:.1e}), states up to "
+             f"{exchange * RYD_TO_EV:.6f} eV; {n_rows} times (error {line.error:.1e}), states up to "
              f"{reach * RYD_TO_EV:.2f} eV inside the bands")
+    if deep:
+        log.info(f"  they can emit excitations of the screening: every pair broadened by "
+                 f"{broadening * RYD_TO_EV:.2f} eV, W at {len(line.near)} points next to the real "
+                 f"axis, chi0 there from {n_waves} complex times")
     return out
 
 
@@ -525,29 +631,33 @@ def density_action(result: DensityEnergy, *, slopes: bool = False):
     """
     from common.collectives import transpose_xy
     prep, states, ext, families = result.preparation, result.states, result.external, result.families
-    mesh, n_k, n_line = prep.mesh, len(ext.weight), len(result.line.tau)
+    mesh, n_k, n_line = prep.mesh, len(ext.weight), result.line.n_channels
     to_bands = transpose_xy(states.bands.points, mesh)
     natural = ext.natural_inner()
 
     def acted(family, terms, points, rows, weight, slope):
         """``sum_terms weight(f) F^+ X F`` of the bands in one term, on orbitals given by ``points``;
         and the sum of ``slope(f')``."""
-        total, changed, channel, fields = 0.0, 0.0, None, None
-        for term in terms:
-            store = family[term.channel]
-            if store is None:
+        total, changed, key, fields = 0.0, 0.0, None, None
+        frame = (states.frame.materialize_device(consume=False)
+                 if isinstance(result.line, DeepLine) else None)
+        for term in (part for t in terms for part in t.parts()):
+            if key != (term.channel, term.turned):
+                key, fields = (term.channel, term.turned), None
+                x = term.half(family, frame, mesh)
+                fields = None if x is None else combine(x, states.fields, mesh, conj=True)
+                del x
+            if fields is None:
                 continue
-            if channel != term.channel:
-                channel, fields = term.channel, combine(
-                    store.materialize_device(consume=False), states.fields, mesh, conj=True)
             outer = combine(to_bands * jnp.asarray(term.g)[:, None], states.bands.rows, mesh,
                             conj=True)
-            # The first output belongs to changes of the bands and is not used here.
+            # The first output belongs to changes of the bands and is not used here; the second
+            # is the adjoint operator on the state, hence the conjugates.
             y = states.run(fields, combine(rows(term.f), ext.rows, mesh, conj=True), outer)[1]
             x = combine(points, y, mesh)
-            total = total + weight(term.f, x)
+            total = total + weight(lambda e, f=term.f: np.conj(f(e)), x)
             if slopes:
-                changed = changed + slope(term.df, x)
+                changed = changed + slope(lambda e, f=term.df: np.conj(f(e)), x)
         return total, changed
 
     def pairs(f, x):
@@ -556,7 +666,7 @@ def density_action(result: DensityEnergy, *, slopes: bool = False):
         return ext.mixed(x, 0.5 * (v[:, :, None] + v[:, None, :]))
 
     def pairs_slope(df, x):
-        return df(ext.energy) * row_products(ext.rows, ext.mixed(x), mesh)
+        return row_products(ext.rows, ext.mixed(x) * jnp.asarray(df(ext.energy))[..., None], mesh)
 
     def own(f, x):
         return x * jnp.asarray(natural.weights(f) / n_k)[..., None]
@@ -593,12 +703,14 @@ def density_gradient(result: DensityEnergy, *, one_body: bool = True, exchange: 
     (:mod:`gw.sigma_follow`): then it is the slope of an energy, and it sums to zero over the atoms.
     """
     prep, states, ext, families = result.preparation, result.states, result.external, result.families
-    mesh, lap, spheres = prep.mesh, prep.lap, states.spheres
-    n_line, gap = len(result.line.tau), prep.gap_ry
+    mesh, lap, spheres, gap = prep.mesh, prep.lap, states.spheres, prep.gap_ry
     # W changes: as for the RPA energy.
-    sums = Contraction(states)
-    sums.add(families, response_terms(states, prep.rule),
-             Inner(states.occupied, states.top_ry, mesh), respond=True)
+    sums, occupied = Contraction(states), Inner(states.occupied, states.top_ry, mesh)
+    sums.add(families, response_terms(states, prep.rule), occupied, respond=True)
+    if "waves" in families:
+        sums.add(dict(main=families["waves"], near=families.get("near", ())),
+                 wave_terms(states, result.line.chi_times), occupied, respond=True)
+    del occupied
     # The internal Green's function changes: external states in place of the occupied ones.
     sums.add(dict(main=families["line"]), line_terms(states, result.line, gap), ext, respond=False)
     if exchange:
@@ -606,7 +718,6 @@ def density_gradient(result: DensityEnergy, *, one_body: bool = True, exchange: 
     if prep.tail:
         sums.add({name: families["ext_" + name] for name in ("main", "first", "second")},
                  coupling_terms(states, result.line, gap), ext.natural_inner(), respond=False)
-    del n_line
     chi_bands, chi_occupied, rhs = sums.result()
     lap("stored bands", chi_bands, rhs)
     problem = Relaxation(prep.crystal, states, prep.wfn, mesh)

@@ -51,7 +51,7 @@ def test_the_weights_of_an_internal_electron(reach):
     from gw.sigma_density import make_line
     rule = make_rule(GAP, TOP, n_nu=32)
     line = make_line(rule, reach=reach * GAP, lowest=GAP, x_max=TOP, edge=EDGE, tol=1e-4)
-    assert line.lowest == GAP and line.error < 2e-3
+    assert line.error < 2e-3
     x = -reach * GAP + (TOP + reach * GAP) * np.linspace(0.0, 1.0, 97) ** 2
     w = GAP * (60.0 / GAP) ** np.linspace(0.0, 1.0, 83)
     decay = np.exp(-x[:, None] * line.tau[None])
@@ -65,17 +65,89 @@ def test_the_weights_of_an_internal_electron(reach):
         assert np.abs(two * (x[:, None] + w[None]) * (y + w[None]) - 1.0)[:, w < 20.0].max() < 2e-2
 
 
-def test_states_deep_inside_the_bands_get_a_bounded_weight():
-    from gw.sigma_density import _REACH, make_line
-    rule = make_rule(GAP, TOP, n_nu=32)
-    line = make_line(rule, reach=4.0 * GAP, lowest=GAP, x_max=TOP, edge=EDGE)
-    assert line.lowest == pytest.approx(4.0 * GAP / _REACH)
-    x, w = np.array([-4.0 * GAP]), np.linspace(GAP, line.lowest, 40)
-    s = 2.0 * w[None] / (w[None] ** 2 + rule.nu[:, None] ** 2)
-    value = np.exp(-x[:, None] * line.tau[None]) @ line.c.T @ s
-    assert np.abs(value).max() < 5.0 / (line.lowest - 4.0 * GAP)     # a pole would diverge here
-    with pytest.raises(ValueError, match="GATE sigma_density_reach"):
-        make_line(rule, reach=0.5, lowest=GAP, x_max=TOP, edge=EDGE)
+ETA = 0.25 / 13.6057
+
+
+def _deep_line(rule, gap, depth):
+    from gw.sigma_deep import make_deep_line
+    return make_deep_line(rule, depth=depth, lowest=gap, far=(TOP, 1.0), edge=EDGE, eta=ETA)
+
+
+@pytest.mark.parametrize("gap, depth", [
+    (0.0233, (0.0, 0.23)), (0.0052, (0.0, 0.36)), (0.34, (0.0, 0.39)), (0.02, (0.18, 0.12)),
+    (0.0221, (0.0, 0.0188)), (0.0051, (0.0, 0.0074))])
+def test_the_weights_of_a_state_deep_inside_the_bands(gap, depth):
+    """Against ``Re 1/(X + w + i eta)``, on points between those of the fit."""
+    from gw import sigma_deep
+    rule = make_rule(gap, TOP + 1.0, n_nu=24)
+    line = _deep_line(rule, gap, depth)
+    c = np.concatenate([line.c, *(np.reshape([p[i] for p in line.near], (-1, line.n_channels))
+                                  for i in (3, 4))])
+    assert np.all(line.points.real < max(depth) + 4.0 * ETA) and np.all(line.points.imag > ETA)
+    assert all(np.any(row) for p in line.near for row in p[1:5])    # Re and Im of chi0 and of S
+    assert len(line.points) == len(line.near) and (max(depth) < 2 * gap or len(line.points) > 3)
+    first, crossings = 0, 0
+    for window in line.windows:
+        own, other = depth if window.electrons else depth[::-1]
+        low, high, k = window.near - own, window.far + gap + other, 2 * len(window.times)
+        x = np.concatenate([np.linspace(low, min(high, low + 0.3), 97), np.linspace(low, high, 83)])
+        w = np.concatenate([np.linspace(gap, gap + own + 0.4, 151), np.geomspace(gap, 30.0, 71)])
+        d = x[:, None] + w[None]
+        found = (sigma_deep.waves(window.times, x) @ c[:, first:first + k].T
+                 @ sigma_deep.sampled(w, rule.nu, line.points).T)
+        error, near = np.abs(found - d / (d * d + ETA**2)) * np.hypot(d, ETA), np.abs(d) < 4 * ETA
+        assert not near.any() or error[near].max() < 0.13
+        assert error[~near].max() < 0.04 and error[:, w > 1.0].max() < 5e-3
+        first, crossings = first + k, crossings + (low + gap < 0.0)
+    assert first == line.n_channels and crossings == sum(d > gap for d in depth)
+
+
+def test_chi0_next_to_the_real_axis():
+    from gw.sigma_deep import response_weights, waves
+    z = np.array([0.02, 0.09, 0.2]) + 1.5j * ETA
+    times, weights = response_weights(z, GAP, TOP)
+    x = GAP * (TOP / GAP) ** np.linspace(0.0, 1.0, 311)
+    exact = x[:, None] / (x[:, None] ** 2 - z[None] ** 2)
+    assert np.all(times.imag >= 0.0) and len(times) < 60
+    assert (np.abs(waves(times, x) @ weights.T - exact).max(0) / np.abs(exact).max(0)).max() < 1e-4
+    assert len(response_weights(z[:0], GAP, TOP)[0]) == 0
+
+
+def test_a_complex_term_is_a_cosine_and_a_sine(monkeypatch):
+    from gw import rpa_stored
+    monkeypatch.setattr(rpa_stored, "product", lambda a, b, mesh, adjoint: a @ (
+        np.conj(b.T) if adjoint else b))
+    rng = np.random.default_rng(4)
+    c, s = (m + np.conj(m.T) for m in rng.normal(size=(2, 3, 3)) + 1j * rng.normal(size=(2, 3, 3)))
+
+    def stores(*arrays):
+        return [NS(materialize_device=lambda consume, x=x: x) for x in arrays]
+    t, x, y = 1.3 + 0.2j, 0.4, 0.9
+    wave = np.exp(1j * t * (y - x))
+    for how, family in ((rpa_stored.PACKED, stores(c + 1j * s)),
+                        (rpa_stored.PAIR, stores(c + 1j * s, c - 1j * s))):
+        term = rpa_stored.Term(0, lambda e: np.exp(-1j * t * e), None, np.exp(1j * t * y), 0.0,
+                               wave=how)
+        found = sum(p.f(x) * p.g * np.conj(p.half(family, np.eye(3), None).T) for p in term.parts())
+        np.testing.assert_allclose(found, wave.real * c + wave.imag * s, atol=1e-13)
+    real = rpa_stored.Term(0, None, None, 1.0, 0.0)
+    assert real.parts() == (real,) and real.half(stores(c), None, None) is c
+    assert real.half([None], None, None) is None
+
+
+def test_the_inverse_next_to_the_real_axis():
+    from gw.rpa_algebra import screened_near_axis
+    rng = np.random.default_rng(6)
+    x, z = np.concatenate([[0.05, 0.11], rng.uniform(0.05, 2.0, 40)]), 0.11 + 0.03j
+    rho = 0.2 * (rng.normal(size=(5, 42)) + 1j * rng.normal(size=(5, 42)))
+    f = 2.0 * x / (x * x - z * z)
+    k_re, k_im = ((rho * part) @ np.conj(rho.T) for part in (f.real, f.imag))
+    with jax.enable_x64(True):
+        v_re, v_im = (np.asarray(v)[0] for v in screened_near_axis(
+            local_ops(), *(jax.numpy.asarray(k)[None] for k in (k_re, k_im)),
+            0.5 * np.angle(1.0 / (0.05**2 - z * z))))
+    np.testing.assert_allclose(v_re + 1j * v_im, np.linalg.inv(np.eye(5) + k_re + 1j * k_im),
+                               atol=1e-11)
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +170,23 @@ def _model(rule, seed=3, n=5, taus=None, shift=0.0):
     closure = [total(lambda x, k=k: x**k, parts) for k in range(4)]
     stored = [total(lambda x, k=k: x**k, parts[:2]) for k in range(4)]
     return closure, stored, [total(lambda x, t=t: np.exp(-x * t), parts[1:2]) for t in taus]
+
+
+def _unpacked(family):
+    """Cosine and sine matrices from ``C + iS``."""
+    out = []
+    for m in map(np.asarray, family):
+        d = np.conj(np.swapaxes(m, 1, 2))
+        out += [0.5 * (m + d), -0.5j * (m - d)]
+    return out
+
+
+def _waves(times, seed):
+    """Cosine and sine sums of random transitions, for each complex time in turn."""
+    rng = np.random.default_rng(seed)
+    x, b = rng.uniform(GAP, 2.5, 30), rng.normal(size=(30, 5)) + 1j * rng.normal(size=(30, 5))
+    return [(0.06**2 * np.conj(b.T) @ (part[:, None] * b))[None] for t in times
+            for e in [np.exp(1j * t * x)] for part in (e.real, e.imag)]
 
 
 def _directions(operands, seed=8):
@@ -162,7 +251,27 @@ def test_the_gradient_of_the_rpa_energy(tail, exact_moments):
         assert found == pytest.approx(_slope(value, operands, d), rel=2e-3)
 
 
-def test_the_gradient_of_a_density_against_sigma(exact_moments, monkeypatch):
+def _same_one_by_one(res, operands, cuts, static):
+    """Large matrices take another way: operation by operation, the sums over times one after the other."""
+    from dataclasses import replace
+
+    from gw.sigma_density import density_stage
+    a = [*map(jax.numpy.asarray, operands)]
+    chi, sums, rest = a[cuts[0]:cuts[1]], a[cuts[1]:cuts[2]], a[:cuts[0]] + a[cuts[2]:]
+    other = density_stage(replace(local_ops(), mix=None), [*rest, np.eye(5)[None] + 0j], **static,
+                          waves=iter(chi), sums=iter(sums))
+    assert set(other) == set(res)
+    for name in res:
+        pairs = [(res[name], other[name])] if name in ("value", "exchange") else zip(
+            res[name], other[name], strict=True)
+        for x, y in pairs:
+            assert (x is None) == (y is None), name
+            if x is not None:
+                np.testing.assert_allclose(y, x, atol=1e-9 * (1.0 + np.abs(x).max()), err_msg=name)
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_the_gradient_of_a_density_against_sigma(deep, exact_moments, monkeypatch):
     from gw import sigma_density
     from gw.sigma_density import density_stage, make_line
     monkeypatch.setattr(sigma_density, "consistent_third", lambda ops, m: m[3])
@@ -170,15 +279,20 @@ def test_the_gradient_of_a_density_against_sigma(exact_moments, monkeypatch):
     monkeypatch.setattr(sigma_density, "_TRIAL_CHOICES", ((1.0e-7, 0.0),))
     with jax.enable_x64(True):
         rule = make_rule(GAP, TOP, n_nu=12)
-        line = make_line(rule, reach=0.0, lowest=GAP, x_max=TOP, edge=EDGE)
+        line = (_deep_line(rule, GAP, (0.0, 0.2)) if deep else
+                make_line(rule, reach=0.0, lowest=GAP, x_max=TOP, edge=EDGE))
         closure, stored, exponentials = _model(rule)
-        n, n_line, unit = closure[0].shape[-1], len(line.tau), 0.9 * EDGE
-        electron, hole = (_model(rule, seed=s, taus=line.tau, shift=0.1) for s in (11, 12))
+        n, n_line, unit = closure[0].shape[-1], line.n_channels, 0.9 * EDGE
+        electron, hole = (_model(rule, seed=s, taus=() if deep else line.tau, shift=0.1)
+                          for s in (11, 12))
         sums = [0.7 * a - 0.4 * b for a, b in zip(electron[2], hole[2])]
-        operands = [*closure, *stored, *exponentials, *sums, sums[0],
+        if deep:
+            sums = _waves([t for w in line.windows for t in w.times], 13)
+        chi, n_tau = _waves(line.chi_times, 14), len(rule.tau)
+        operands = [*closure, *stored, *exponentials, *chi, *sums, sums[0],
                     *electron[0], *hole[0], *electron[1], *hole[1]]
-        static = dict(g_s=2.0, edge=EDGE, rule=rule.key, n_tau=len(rule.tau), tail=True,
-                      line=line.key, unit=unit, exchange=-1.0)
+        static = dict(g_s=2.0, edge=EDGE, rule=rule.key, n_tau=n_tau, tail=True, line=line.key,
+                      unit=unit, exchange=-1.0, near=line.near, n_waves=len(chi), paired=deep)
 
         def run(a):
             return density_stage(local_ops(), [*map(jax.numpy.asarray, a), np.eye(n)[None] + 0j],
@@ -187,15 +301,15 @@ def test_the_gradient_of_a_density_against_sigma(exact_moments, monkeypatch):
         def value(a):
             return float(np.real(np.sum(np.asarray(run(a)["value"]))))
         res, d = run(operands), _directions(operands)
-        at = np.cumsum([0, 4, 4, len(rule.tau), n_line, 1, 8, 8])
+        at = np.cumsum([0, 4, 4, n_tau + len(chi), n_line, 1, 8, 8])
+        _same_one_by_one(res, operands, [at[2] + n_tau, at[3], at[4]], static)
         d[at[1]] = 0.0 * d[at[1]]                                   # the regular part follows it
         for k in range(at[5], at[7]):
             # The trial of the external states is fixed to first order, not exactly.
             d[k] = 0.0 * d[k]
-        found = (_pairing(res["pull"], d[:4])
-                 + _pairing(res["main"][len(rule.tau):], d[at[1]:at[2]])
-                 + _pairing(res["main"][:len(rule.tau)], d[at[2]:at[3]])
-                 + _pairing(res["line"], d[at[3]:at[4]]))
+        found = (_pairing(res["pull"], d[:4]) + _pairing(res["main"][n_tau:], d[at[1]:at[2]])
+                 + _pairing(res["main"][:n_tau] + _unpacked(res.get("waves", [])), d[at[2]:at[3]])
+                 + _pairing(_unpacked(res["line"]) if deep else res["line"], d[at[3]:at[4]]))
         assert found == pytest.approx(_slope(value, operands, d), rel=2e-3)
         # The external moments.  With states of one sign the trial is their own, and the value
         # stationary in it.

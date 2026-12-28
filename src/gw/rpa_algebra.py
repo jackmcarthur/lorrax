@@ -128,6 +128,83 @@ def add(ops: DenseOps, total, x: float, *terms):
     return ops.lin(*terms) if total is None else ops.lin((1.0, total), *terms)
 
 
+#: So many matrices wait in a compiled stage before they are combined.
+_AT_ONCE = 8
+
+
+class Family:
+    """``sum_p w_p[c] a_p`` for a number of channels ``c``, of matrices ``a_p`` that come one by one."""
+
+    def __init__(self, ops: DenseOps, n: int):
+        self.ops, self.out, self.weights, self.waiting = ops, [None] * n, [], []
+
+    def add(self, weights, a, x: float = 1.0) -> None:
+        if not any(weights):
+            return
+        if self.ops.mix is None:
+            for c, weight in enumerate(weights):
+                self.out[c] = add(self.ops, self.out[c], x * weight, (1.0, a))
+            return
+        self.weights.append(x * np.asarray(weights, float))
+        self.waiting.append(a)
+        if len(self.waiting) == _AT_ONCE:
+            self._combine()
+
+    def add_to(self, c: int, x: float, *terms) -> None:
+        self.out[c] = add(self.ops, self.out[c], x, *terms)
+
+    def _combine(self) -> None:
+        if self.waiting:
+            for c, a in enumerate(self.ops.mix(np.stack(self.weights, axis=1), self.waiting)):
+                if a is not None:
+                    self.out[c] = add(self.ops, self.out[c], 1.0, (1.0, a))
+        self.weights, self.waiting = [], []
+
+    def channels(self) -> list:
+        """The sums; None where nothing came."""
+        self._combine()
+        return self.out
+
+
+class Later:
+    """A list whose elements are made when they are asked for, and not kept."""
+
+    def __init__(self, n: int, make):
+        self.n, self.make = n, make
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __iter__(self):
+        return (self.make(i) for i in range(self.n))
+
+
+def on_demand(ops: DenseOps, n: int, make):
+    """A :class:`Later`; the results of a compiled stage are all there at its end anyway."""
+    return Later(n, make) if ops.mix is None else [make(i) for i in range(n)]
+
+
+def waves_of(ops: DenseOps, weights, arrays):
+    """``C + iS`` per complex time, ``C`` and ``S`` the sums of ``arrays`` over two columns of ``weights``.
+
+    ``weights[p][c]``: matrix ``p``, channel ``c``.  Both are Hermitian, so both can be read off.
+    """
+    weights = np.asarray(weights, float).T
+
+    def one(m):
+        c, s = (None if not np.any(row) else
+                ops.lin(*((float(x), a) for x, a in zip(row, arrays) if x != 0.0))
+                for row in weights[2 * m:2 * m + 2])
+        if c is None and s is None:
+            return None
+        return (0.0 if c is None else c) + (0.0 if s is None else 1.0j * s)
+    if ops.mix is None:
+        return Later(len(weights) // 2, one)
+    mixed = ops.mix(weights, arrays)
+    return [None if c is None and s is None else (0.0 if c is None else c)
+            + (0.0 if s is None else 1.0j * s) for c, s in zip(mixed[::2], mixed[1::2])]
+
+
 class Tail:
     """Resolvent sums of the omitted bands on the imaginary axis, from four moments.
 
@@ -195,16 +272,23 @@ class Tail:
         if families is None:
             return
         (first, second), (even, odd) = families, weights
-        for c, (e, o) in enumerate(zip(even, odd)):
-            first[c] = add(ops, first[c], -2.0, (e, aw), (o, aiw))
-            second[c] = add(ops, second[c], -2.0 / unit, (e, bw), (o, biw))
+        for weight, x, y in ((even, aw, bw), (odd, aiw, biw)):
+            first.add(weight, x, -2.0)
+            second.add(weight, y, -2.0 / unit)
         p = len(even) - N_POWERS
         for c, terms in enumerate((((2.0, aa), (-2.0, bw), (-2.0 * n, ba_i)),
                                    ((4.0, ops.herm(ba)), (-4.0 * n, bb_i)),
                                    ((2.0, bb),))):
-            first[p + c] = add(ops, first[p + c], unit ** -(c + 1), *terms)
+            first.add_to(p + c, unit ** -(c + 1), *terms)
         for c, terms in enumerate((((2.0, ba),), ((2.0, bb),))):
-            second[p + c] = add(ops, second[p + c], unit ** -(c + 2), *terms)
+            second.add_to(p + c, unit ** -(c + 2), *terms)
+
+
+    def couple(self, w, vectors, even, families) -> None:
+        """The coupling to stored bands alone, of a function that omitted bands themselves lack."""
+        if any(even):
+            for family, t, x in zip(families, vectors, (-2.0, -2.0 / self.unit)):
+                family.add(even, self.ops.mm(t, w, alpha=1.0 / self.unit), x)
 
 
 class Response:
@@ -221,7 +305,8 @@ class Response:
         self.basis = [self.framed(x) for x in exponentials]
         self.basis += [None, self.framed(stored[1]), None, self.framed(stored[3])]
         self.tail, self.n = None, n_tau + N_POWERS
-        self.main, self.first, self.second = ([None] * self.n for _ in range(3))
+        self.static, self.near, self.near_weights, self.near_total = None, [], [], None
+        self.main, self.first, self.second = (Family(ops, self.n) for _ in range(3))
         self.pull = [None] * 4
         if tail:
             moments, self.regular, _ = omitted_moments(
@@ -245,21 +330,51 @@ class Response:
 
     def add_cotangent(self, k_bar, vectors, nu: float, even, odd, *, coupled: bool) -> None:
         """``dE = Tr[k_bar dK(i nu)]``."""
-        for c in range(self.n):
-            self.main[c] = add(self.ops, self.main[c], 2.0 * self.g_s * even[c], (1.0, k_bar))
+        self.main.add(even, k_bar, 2.0 * self.g_s)
         if self.tail is not None:
             self.tail.pull(self.ops.lin((self.g_s, k_bar)), vectors, nu, (even, odd), self.pull,
                            (self.first, self.second) if coupled else None)
 
+    def near_axis(self, x_re, x_im) -> tuple:
+        """``(Re K, Im K)`` at a point ``z`` next to the real axis from the stored sums there.
+
+        Both parts are Hermitian: ``K(z) = sum_x rho rho^+ 2x/(x^2 - z^2)``.  The omitted bands lie far
+        above ``|z|`` and answer as at zero frequency.
+        """
+        if self.tail is not None and self.static is None:
+            self.static = self.at(0.0, (0.0,) * self.n)
+        still = () if self.static is None else ((1.0, self.static[0]),)
+        return self.ops.lin((2.0 * self.g_s, x_re), *still), self.ops.lin((2.0 * self.g_s, x_im))
+
+    def add_near_axis(self, re_bar, im_bar, weights: tuple) -> None:
+        """``dE = Tr[re_bar dRe K] + Tr[im_bar dIm K]``; ``weights`` of the stored sums in both."""
+        self.near += [re_bar, im_bar]
+        self.near_weights += [2.0 * self.g_s * np.asarray(row) for row in weights]
+        if self.tail is not None:
+            self.near_total = add(self.ops, self.near_total, self.g_s, (1.0, re_bar))
+
     def result(self) -> dict:
-        """``pull`` for the closure moments (Ry), and the families as ``h X^+`` per channel."""
-        ops, p = self.ops, self.n - N_POWERS
+        """``pull`` for the closure moments (Ry), and the families as ``h X^+`` per channel.
+
+        ``waves``: the one matrix ``X_C + i X_S`` for cosine and sine at each complex time.  Their
+        ``first`` is ``near[0] X`` and their ``second`` ``near[1] X``: next to the real axis the vectors of
+        the tail are the same at all points.
+        """
+        ops, p, out = self.ops, self.n - N_POWERS, {}
+        if self.near_total is not None:
+            nothing, (a, b, _, _) = (0.0,) * self.n, self.static[1]
+            self.tail.pull(self.near_total, self.static[1], 0.0, (nothing, nothing), self.pull,
+                           (self.first, self.second))
+            out["near"] = [ops.lin((-1.0 / self.edge, a)), ops.lin((-1.0 / self.edge**2, b))]
         if self.tail is not None:
             for kappa in range(4):
-                self.main[p + kappa] = add(ops, self.main[p + kappa], -1.0,
-                                           (1.0, self.pull[kappa]))
-        return dict(pull=self.pull, main=half(ops, self.h, self.main),
-                    first=half(ops, self.h, self.first), second=half(ops, self.h, self.second))
+                self.main.add_to(p + kappa, -1.0, (1.0, self.pull[kappa]))
+        out.update(pull=self.pull, **{
+            name: half(ops, self.h, family.channels()) for name, family in (
+                ("main", self.main), ("first", self.first), ("second", self.second))})
+        if self.near:
+            out["waves"] = waves_of(ops, self.near_weights, self.near)
+        return out
 
 
 def half(ops: DenseOps, h, family) -> list:
@@ -271,6 +386,25 @@ def screened(ops: DenseOps, k) -> tuple:
     """``(l, (1 + K)^-1)`` with ``l l^+ = 1 + K``."""
     low, low_inv = ops.cholesky(ops.lin((1.0, k), one=1.0))
     return low, ops.mm(low_inv, low_inv, ta="C")
+
+
+def screened_near_axis(ops: DenseOps, k_re, k_im, angle: float) -> tuple:
+    """``(1 + K)^-1 = v_re + i v_im`` for ``K = k_re + i k_im``, all Hermitian.
+
+    The numbers ``2x/(x^2 - z^2)`` have phases between 0 and ``2 angle < pi``.  So ``exp(-i angle) (1 + K) = p + i q``
+    with ``p`` positive definite, and with ``p = l l^+``, ``t = l^-1 q l^-+`` the inverse is
+    ``l^-+ (1 - i t) (1 + t^2)^-1 l^-1``: two Cholesky factors, real where the matrices are.
+    """
+    c, s = float(np.cos(angle)), float(np.sin(angle))
+    p = ops.lin((c, k_re), (s, k_im), one=c)
+    q = ops.lin((c, k_im), (-s, k_re), one=-s)
+    _, low_inv = ops.cholesky(p)
+    t = ops.herm(ops.mm(ops.mm(low_inv, q), low_inv, tb="C"))
+    _, square_inv = ops.cholesky(ops.mm(t, t, c=ops.lin((0.0, t), one=1.0)))
+    even = ops.mm(square_inv, square_inv, ta="C")
+    a = ops.herm(ops.mm(low_inv, ops.mm(even, low_inv), ta="C"))
+    b = ops.herm(ops.mm(low_inv, ops.mm(ops.mm(t, even), low_inv), ta="C", alpha=-1.0))
+    return ops.lin((c, a), (s, b)), ops.lin((c, b), (-s, a))
 
 
 def energy_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tuple, n_tau: int,

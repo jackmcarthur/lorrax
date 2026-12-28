@@ -51,7 +51,9 @@ class DenseOps:
     ``mm(a, b, ta=, tb=, c=, alpha=)`` = ``alpha op(a) op(b) + c`` with ``op`` 'N' or 'C'
     (``c`` is consumed); ``inv(a, hermitian=True)``, positive definite or ``|1 - a| < 1``;
     ``cholesky(a)`` = ``(l, l^-1)`` with ``l l^dagger = a``;
-    ``lin((x, a), (y, b), ..., one=z)`` = ``x a + y b + ... + z 1``; ``lift(a, x)`` =
+    ``lin((x, a), (y, b), ..., one=z)`` = ``x a + y b + ... + z 1``; ``mix(w, arrays)`` =
+    ``[sum_p w[c, p] a_p for every c]``, None for a row of zeros, in one product: it keeps a compiled
+    stage small.  It is None where operations run one by one.  ``lift(a, x)`` =
     ``a + x (largest diagonal element of a) 1``; ``herm(a)`` = ``(a + a^dagger) / 2``;
     ``first_sound(f, values, like=None, x=)``, matrix by matrix, is ``f(value)`` for the first
     value that gives finite results and, with ``like``, a first result whose largest diagonal
@@ -62,6 +64,7 @@ class DenseOps:
     inv: Callable
     cholesky: Callable
     lin: Callable
+    mix: Callable | None
     lift: Callable
     herm: Callable
     first_sound: Callable
@@ -81,6 +84,18 @@ def _local_lin(*terms, one=0.0):
     out = sum(x * a for x, a in terms)
     n = out.shape[-1]
     return out if isinstance(one, float) and one == 0.0 else out + one * jnp.eye(n, dtype=out.dtype)
+
+
+def _local_mix(weights, arrays):
+    weights = np.asarray(weights, np.float64)
+    rows, used = (np.flatnonzero(weights.any(axis=i)) for i in (1, 0))
+    out = [None] * len(weights)
+    if len(rows):
+        mixed = jnp.tensordot(weights[np.ix_(rows, used)],
+                              jnp.stack([arrays[p] for p in used]), axes=1)
+        for k, c in enumerate(rows):
+            out[c] = mixed[k]
+    return out
 
 
 def _local_top(a):
@@ -117,7 +132,7 @@ def local_ops() -> DenseOps:
     """Whole matrices on one device: tests, and the kernels of ``distrib_la.local_batch``."""
     from distrib_la import block_inverse_local
     return DenseOps(mm=_local_mm, inv=block_inverse_local, cholesky=_local_cholesky,
-                    lin=_local_lin, lift=_local_lift, herm=lambda a: 0.5 * (a + _dagger(a)),
+                    lin=_local_lin, mix=_local_mix, lift=_local_lift, herm=lambda a: 0.5 * (a + _dagger(a)),
                     first_sound=_local_first_sound)
 
 

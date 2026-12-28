@@ -16,12 +16,16 @@ derivative has four parts:
 * the coupling of a stored empty band to the omitted part of ``F psi_i`` and ``(H - E_i) F psi_i``.
 
 They are returned as orbitals: ``dE = sum_n 2 Re <psi_n|dH|chi_n> + sum_i 2 Re <dpsi_i|R_i>``.
+
+A time off the imaginary axis (:mod:`gw.sigma_deep`) makes ``f`` and ``g`` complex.  The sum is then
+``Re f g`` with one matrix plus ``Im f g`` with another, taken as the term and its complex conjugate,
+half of each (:meth:`Term.parts`).
 Cost per term: a few products ``N_mu N_G N_band`` and ``N_mu`` transforms of the k-grid times the FFT
 grid; plus ``N_mu^2 N_G`` per matrix ``X``.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import comb
 
 import jax
@@ -49,6 +53,7 @@ class States:
     hamiltonian: Hamiltonian
     top_ry: float                       # energies in weights count from here
     mesh: object
+    frame: object                       # the store of h, V = h h^+
 
     @property
     def n_k(self) -> int:
@@ -67,7 +72,7 @@ def load_states(preparation) -> States:
     run = Sandwich(spheres, fields.q, np.moveaxis(fields.g, 1, 2), fields.live,
                    grid_place(fields.q, spheres.kgrid), mesh)
     return States(spheres, occupied, bands, rows, run,
-                  Hamiltonian(prep.crystal.hamiltonian, spheres, mesh), levels.top_ry, mesh)
+                  Hamiltonian(prep.crystal.hamiltonian, spheres, mesh), levels.top_ry, mesh, prep.h)
 
 
 class Inner:
@@ -84,22 +89,58 @@ class Inner:
 
     def matrix(self, f):
         """``M`` with ``sum_i psi_i w_i f(E_i) psi_i(r_mu)^* = sum_i conj(M[mu, i]) psi_i``."""
-        return self.points * jnp.asarray(self.weights(f))[:, None]
+        return self.points * jnp.asarray(np.conj(self.weights(f)))[:, None]
 
 
 def states_weight(orbitals: Orbitals, values) -> np.ndarray:
     return np.where(orbitals.live, values, 0.0)
 
 
+#: How the matrices of a complex term are kept: :class:`Term`.
+PACKED, PAIR = 1, 2
+
+
+def product(a, b, mesh, *, adjoint: bool):
+    """``a b`` or ``a b^+`` of faces."""
+    import distrib_la
+    return distrib_la.matmul(a, b, mesh=mesh, transb="C" if adjoint else "N", batched_route="auto")
+
+
 @dataclass(frozen=True)
 class Term:
-    """One separable term: matrix ``channel``, ``f(E_i)`` with its derivative, ``g(E_a)`` with its."""
+    """One separable term: matrix ``channel``, ``f(E_i)`` with its derivative, ``g(E_a)`` with its.
+
+    With ``wave`` they are complex: a matrix ``C`` stands with ``Re f g``, a matrix ``S`` with ``Im f g``.
+    Where both are Hermitian the host holds ``C + iS`` for them (``PACKED``), else ``h (C -+ iS)^+`` in two
+    channels in turn (``PAIR``).
+    """
 
     channel: int
     f: object
     df: object
     g: np.ndarray                       # (n_k, bands)
     dg: np.ndarray
+    wave: int = 0
+    turned: bool = False                # the complex conjugate of such a term
+
+    def parts(self) -> tuple:
+        """Terms whose sum is the real one: ``Re f g C + Im f g S = [f g (C - iS) + (f g)^* (C + iS)] / 2``."""
+        if not self.wave:
+            return (self,)
+
+        def conjugate(h):
+            return None if h is None else lambda x: np.conj(h(x))
+        return (replace(self, g=0.5 * self.g, dg=0.5 * self.dg),
+                replace(self, f=conjugate(self.f), df=conjugate(self.df), turned=True,
+                        g=0.5 * np.conj(self.g), dg=0.5 * np.conj(self.dg)))
+
+    def half(self, family, frame, mesh):
+        """``h X^+`` of this term out of a family on the host, or None; ``frame`` is ``h`` of every q."""
+        store = family[self.channel + (self.turned if self.wave == PAIR else 0)]
+        if store is None:
+            return None
+        x = store.materialize_device(consume=False)
+        return x if self.wave != PACKED else product(frame, x, mesh, adjoint=self.turned)
 
 
 def power_terms(states: States, first_channel: int):
@@ -125,6 +166,16 @@ def response_terms(states: States, rule):
     yield from power_terms(states, len(rule.tau))
 
 
+def wave_terms(states: States, times):
+    """``exp(i t (E_a - E_i))`` of the empty bands, one term per complex time ``t``, ``Im t >= 0``."""
+    e, empty = states.bands.energy - states.top_ry, empty_bands(states)
+    for m, t in enumerate(times):
+        g = states_weight(states.bands, empty * np.exp(1.0j * t * np.maximum(e, 0.0)))
+        yield Term(m, lambda x, t=t: np.exp(-1.0j * t * np.minimum(x, 0.0)),
+                   lambda x, t=t: -1.0j * t * np.exp(-1.0j * t * np.minimum(x, 0.0)),
+                   g, 1.0j * t * g, wave=PACKED)
+
+
 def empty_bands(states: States) -> np.ndarray:
     n_k, n = states.bands.energy.shape
     return np.tile((np.arange(n) >= states.occupied.count) * 1.0, (n_k, 1))
@@ -144,22 +195,47 @@ class Contraction:
         self.right = [None, None, None]     # beside (H - e0)^0 of `first`, ^1 and ^0 of `second`
         self.value = 0.0
 
-    def _fields(self, store):
-        half = store.materialize_device(consume=False)
+    def _rows(self, term, families: dict, held: dict) -> dict:
+        """The fields one term is contracted with, by family; not those without a matrix.
+
+        ``held`` keeps what every complex term needs on the device.
+        """
+        s, packed = self.states, term.wave == PACKED
+        if packed and not held:
+            held["frame"] = s.frame.materialize_device(consume=False)
+            held["near"] = [x.materialize_device(consume=False) for x in families.get("near", ())]
+        main, out = term.half(families["main"], held.get("frame"), s.mesh), {}
+        if main is not None:
+            out["main"] = self._fields(main)
+        for i, name in enumerate(("first", "second")):
+            half = None
+            if packed and held["near"] and main is not None:
+                # Next to the real axis the coupling to omitted bands is a fixed matrix times this.
+                half = product(main, held["near"][i], s.mesh, adjoint=True)
+            elif name in families:
+                main, half = None, term.half(families[name], held.get("frame"), s.mesh)
+            if half is not None:
+                out[name] = self._fields(half)
+        return out
+
+    def _fields(self, half):
         return combine(half, self.states.fields, self.states.mesh, conj=True)
+
+    def _parts(self, term, families: dict, respond: bool) -> tuple:
+        """Mixing of the stored bands takes the Hermitian part of a sum by itself; the rest does not."""
+        alone = not (respond or "first" in families or "second" in families
+                     or np.any(term.g[:, :self.states.occupied.count]))
+        return (term,) if alone else term.parts()
 
     def add(self, families: dict, terms, inner, *, respond: bool) -> None:
         """``respond``: the inner states are the occupied orbitals and follow the Hamiltonian."""
-        s, mesh, loaded = self.states, self.states.mesh, {}
+        s, mesh, at, rows, held = self.states, self.states.mesh, None, None, {}
         to_bands = collectives.transpose_xy(s.bands.points, mesh)
         empty, n_occ = empty_bands(s), s.occupied.rows.shape[1]
-        for term in terms:
-            stores = {name: families[name][term.channel] for name in ("main", "first", "second")
-                      if name in families}
-            if loaded.get("channel") != term.channel:
-                loaded = dict(channel=term.channel, rows={
-                    name: self._fields(x) for name, x in stores.items() if x is not None})
-            rows = loaded["rows"]
+        for term in (part for t in terms for part in self._parts(t, families, respond)):
+            if at != (term.channel, term.turned):
+                rows = None                                         # frees the last ones first
+                at, rows = (term.channel, term.turned), self._rows(term, families, held)
             if not rows:
                 continue
             v = combine(inner.matrix(term.f), inner.rows, mesh, conj=True)
@@ -194,15 +270,17 @@ class Contraction:
         s = self.states
         o = overlaps(s.bands.rows, combine(s.bands.points, t, s.mesh), s.mesh)
         self.d_bands = add_rotation(self.d_bands, o, s.bands.energy, term.g, term.dg, s.mesh)
-        self.value += float((algebra.diagonal(o, s.mesh) * term.g).sum()) / s.n_k
+        value = (algebra.diagonal(o, s.mesh) * term.g if not term.wave else
+                 algebra.diagonal(o * jnp.asarray(term.g)[:, None], s.mesh))
+        self.value += float(value.sum()) / s.n_k
 
     def _rotate_occupied(self, term, inner, y) -> None:
         s = self.states
-        q = combine(s.occupied.points, y, s.mesh)
-        f = inner.weights(term.f)
+        q = combine(s.occupied.points, y, s.mesh)                   # the adjoint operator on psi_i
+        f = np.conj(inner.weights(term.f))
         o = overlaps(s.occupied.rows, q, s.mesh)
         self.d_occupied = add_rotation(self.d_occupied, o, s.occupied.energy, f,
-                                       inner.weights(term.df), s.mesh)
+                                       np.conj(inner.weights(term.df)), s.mesh)
         self.rhs = self.rhs + q * (jnp.asarray(f) / s.n_k)[..., None]
 
     def result(self) -> tuple:

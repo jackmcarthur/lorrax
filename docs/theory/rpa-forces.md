@@ -183,10 +183,8 @@ which the formula meets within a factor of three over five decades. So 34 freque
 For $\Sigma_c$ an internal state at distance $X$ (empty: $\varepsilon_j-E$; occupied: $E-\varepsilon_j$) contributes
 $\mp\int d\nu/\pi\;X/(X^2+\nu^2)\,S(i\nu)$, that is $1/(X+\omega)$ for an excitation $\omega$ of the screening. This is
 smooth for $X>-\omega$. The weights fit $1/(X+\omega)$ itself, so states inside the bands by up to 3/4 of the
-gap need no W on the real axis, no residues and no pole model. A deeper state gets the exact weight
-for $\omega$ above 4/3 of its depth and a bounded one below; the run says so. This is an extrapolation:
-on a 2×2×2 grid of silicon the $\Sigma_c$ part of its gradient moved by a third with the choice of
-frequencies. Beyond 6 eV it is refused. States that hold less than 0.5 % of $P$ do not count.
+gap need no W on the real axis, no residues and no pole model. States that hold less than 0.5 % of $P$ do
+not count. Deeper ones need more ([below](#deep)).
 
 With $L(\nu)$ the internal Green's function contracted with $P$,
 
@@ -199,6 +197,60 @@ $$
 The first term is (RF 1) with another matrix. The second is the same kind of sum with the external
 states in place of the occupied ones; its closure works with the eigenstates of $P$, electrons and
 holes apart. They are not eigenstates of $H$ at one energy, and $(H-E)\phi$ is kept.
+
+### States deeper than the gap {#deep}
+
+A hole at depth $d$ can emit every excitation $\omega<d$: $X+\omega$ crosses zero. The imaginary axis does not hold
+the answer. The best weights for 24 frequencies still miss by 60 to 80 % next to a pole. So from 3/4 of the gap
+on the code does what a full-frequency GW run does, with the same broadening $\eta$
+(`sigma_regularization_ev`) for every pair:
+
+$$
+{\rm Re}\,\frac1{X+\omega+i\eta}=\sum_l{\rm Re\ or\ Im}\ e^{it_lX}\,\sum_kc_{kl}\,s_k(\omega),\qquad
+s(z,\omega)=\frac{2\omega}{\omega^2-z^2} .
+\tag{RF 6b}
+$$
+
+* **Windows and times.** Internal states less than $d$ + 2 eV from their band edge can cross, the others cannot. Each
+  window of them has one box of denominators, and LorraX's rule for that box gives the complex times $t_l$
+  (`minimax.analytic_box_rule`). The box of the first ends at the last excitation that can be emitted.
+* **Samples of W.** The $s_k$ belong to the imaginary frequencies and to a few points $z_j=a_j+1.5\,i\eta$ next to the real
+  axis, real and imaginary part apart. At these points $\chi_0$ has the times and weights of the W model of a GW run
+  (`minimax.response_group_rules`).
+* **Weights.** One linear least-squares fit gives the $c_{kl}$.
+
+**How many points.** The best sum over samples at $z_j$ misses a pole, seen from $\zeta=-X+i\eta$, by the factor
+
+$$
+\prod_j\left|\frac{\zeta-z_j}{\zeta-\bar z_j}\right|\simeq e^{-2\pi\eta/\Delta}
+\tag{RF 6c}
+$$
+
+for points a distance $\Delta$ apart. Each new point goes where this product is largest, as in the compact sampling of the
+W model, until it is below 1 %: 15 points for $d$ = 3 eV and 19 for 5 eV at $\eta$ = 0.25 eV. With the help of the
+imaginary frequencies 11 would do at 3 eV. But then their weights amplify the error of $\chi_0$ there, some
+$10^{-4}$, several thousand times. Now it is 500 times, with a damped fit.
+
+**Why not the pole model.** A GW run samples $\chi_0$ 2.6 eV above the axis, and a model with poles fills in what is
+closer. Its derivative is that of an eigenvalue problem. And an error $\delta$ of the model that is harmless in an energy
+becomes $\delta/\eta$ in a slope. Here the samples carry the answer by themselves, and the derivative has the same
+weights. The price is $\chi_0$ next to the axis: its times resolve $1.5\eta$ instead of 2.6 eV.
+
+**The backward pass.** $K(z)=K_R+iK_I$ with both parts Hermitian. With $V=(1+K)^{-1}$ and $L=L_R-iL_I$, the sums that stand
+with ${\rm Re}\,S$ and ${\rm Im}\,S$,
+
+$$
+dJ_c={\rm Re\,Tr}[V\,L\,V\,dK]+{\rm Tr}[S_R\,dL_R]+{\rm Tr}[S_I\,dL_I] .
+\tag{RF 6d}
+$$
+
+$e^{it(\varepsilon_a-\varepsilon_i)}$ still separates $a$ from $i$. A sum with it is taken as the term and its complex conjugate, half of
+each; so a complex time costs two products where a decaying exponential costs one. The bands above the
+stored ones answer at the $z_j$ as at zero frequency: taking their coupling to first order in $z$ changed
+the slope of a silicon hole 3.1 eV deep by less than 0.01 %.
+
+**One state next to another.** States $n,m$ that are close mix with the weight $\langle m|dH|n\rangle/(\varepsilon_n-\varepsilon_m)$. An error of
+1 meV between two states 0.05 eV apart is 20 to 50 meV/bohr in the slope of one of them. It cancels if $P$ holds both alike.
 
 ## 5 Cost
 
@@ -236,7 +288,6 @@ These are 0.1 to 1.2 meV/bohr. The net force, zero without an interpolation, is 
 | Si, Coulomb cutoff 8 Ry | band-edge pair: $\Sigma_c$ alone; all of $H_{GW}$ | 0.8 %; 0.03 % |
 | Si, 8 Ry | density with off-diagonal elements, four k | 0.1 to 0.5 %; 0.07 % |
 | Si, 25 Ry | band-edge pair | 0.8 to 1.9 %; 0.01 to 0.09 % |
-| Si, 8 Ry | Γ states 1.8 eV inside the bands | 5 to 22 %; 0.3 to 1.5 % |
 | GaAs with Ga 3d | band-edge pair: $\Sigma_c$ alone; all of $H_{GW}$ | 2.7 %; 0.05 % |
 | GaAs with Ga 3d | $\Sigma_x$; one-body part | 0.06 %; 0.06 % |
 
@@ -280,6 +331,8 @@ plane-wave sphere too: Ga 3d at 40 Ry gains 0.28 eV of $E_c$ from them, and hard
   the many that light makes: [forces of excitons made by light](exciton-forces.md).
 * The energies are those of one-shot GW read at DFT energies, without the factor $Z$. Of two degenerate states only
   the common slope is defined; the run warns if $P$ treats them differently.
+* One state deeper than 3/4 of the gap brings the broadening of the GW run to every pair. With 0.25 eV it changes the slope of
+  the band edges by 8 % at a gap of 0.07 eV (GaAs), 1 % at 0.3 eV (silicon) and not at all at 4.7 eV (hBN).
 
 ## 8 $\Sigma_c$ between low and high states {#low-high}
 

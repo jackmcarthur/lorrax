@@ -183,9 +183,9 @@ point.
   strongly bound pairs in two dimensions. $\langle K\rangle$ is known after the Haydock run.
 * **When the real axis is needed.** $\Sigma_c$ meets its poles when one carrier sits deeper in its band than the
   lowest excitation of the screening, the DFT gap. Light reaches that only above
-  $E^{\rm QP}_{\rm gap}+E^{\rm DFT}_{\rm gap}$, the energy of two pairs: about 4.2 eV for gaps of 2.5 and 1.7 eV, but 1.7 eV in silicon. In
-  a cell with a small gap this limits the accuracy, not the number of excitons: for states 1.8 eV deep in
-  silicon the $\Sigma_c$ part is 5 to 22 % off (section 6 of the RPA page).
+  $E^{\rm QP}_{\rm gap}+E^{\rm DFT}_{\rm gap}$, the energy of two pairs: about 4.2 eV for gaps of 2.5 and 1.7 eV, but 1.7 eV in silicon.
+  Then the gradient takes $W$ at some points next to the real axis too ([how](rpa-forces.md#deep)). Holes 3 eV
+  deep in silicon and GaAs are 1 to 3 % off, averages over all holes down to there 0.6 % and less.
 * **Forces that conserve need a complete slope, not self-consistency** ([why](rpa-forces.md#moving)). For a
   band-edge pair in GaAs the GW part with fixed states sums to 1.28 eV/bohr over the atoms, against 2.2 for their
   relative force; with moving states 0.011 are left. $\bar\Omega$ is a function of the positions as long as the

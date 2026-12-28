@@ -142,7 +142,7 @@ def face_ops(mesh) -> DenseOps:
                 break
         return kept
     return DenseOps(mm=mm, inv=partial(distrib_la.block_inverse, mesh=mesh),
-                    cholesky=partial(distrib_la.block_cholesky, mesh=mesh), lin=lin, lift=lift,
+                    cholesky=partial(distrib_la.block_cholesky, mesh=mesh), lin=lin, mix=None, lift=lift,
                     herm=_herm_program(mesh), first_sound=first_sound)
 
 

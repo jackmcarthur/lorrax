@@ -84,17 +84,22 @@ class Preparation:
     def store(self, n_rows: int):
         return bt.matrix_store(n_rows, self.n_mu, self.mesh, waits=True)
 
-    @property
-    def width(self) -> int:
-        """How many q one stage takes: whole matrices on every device, or one q on faces."""
+    def width_with(self, more: int) -> int:
+        """How many q a stage takes that holds ``more`` matrices per q than the usual ones."""
         from common.stage_plan import choose_q_batch_width
         from lxkit import memory
         return choose_q_batch_width(
             self.n_q, self.n_mu, self.mesh, 0.8 * memory.run().get("budget", 32 << 30),
-            matrices_per_q=_MATRICES_PER_Q)
+            matrices_per_q=_MATRICES_PER_Q + more)
 
-    def groups(self) -> list:
-        return [range(q0, min(q0 + self.width, self.n_q)) for q0 in range(0, self.n_q, self.width)]
+    @property
+    def width(self) -> int:
+        """How many q one stage takes: whole matrices on every device, or one q on faces."""
+        return self.width_with(0)
+
+    def groups(self, more: int = 0) -> list:
+        width = self.width_with(more)
+        return [range(q0, min(q0 + width, self.n_q)) for q0 in range(0, self.n_q, width)]
 
     def _fields(self, V_q, keep: bool) -> None:
         from common.q_store import slice_q_span
@@ -132,12 +137,20 @@ class Preparation:
         for kappa, m in enumerate(algebra.by_moment([moments], self.mesh, real=False)):
             store.put_device(kappa * self.n_q + iq, m)
 
-    def rows(self, store, count: int, rows) -> list:
-        """``count`` stacks of these q, real where all of them are."""
+    def each(self, store, count: int, rows, *, first: int = 0, turned: bool = False):
+        """``count`` stacks of these q one by one, real where all of them are.
+
+        ``turned``: of sums ``C + i S`` at complex times both ``C`` and ``S``, one after the other.
+        """
         real = bool(self.real[rows.start:rows.stop].all())
-        return [algebra.in_field(store.get_device(k * self.n_q + rows.start,
-                                                  k * self.n_q + rows.stop), self.mesh, real=real)
-                for k in range(count)]
+        for k in range(first, first + count):
+            x = store.get_device(k * self.n_q + rows.start, k * self.n_q + rows.stop)
+            for phase in (1.0, -1.0j) if turned else (1.0,):
+                yield algebra.in_field(x if phase == 1.0 else phase * x, self.mesh, real=real)
+
+    def rows(self, store, count: int, rows, *, first: int = 0) -> list:
+        """All of :meth:`each` at once."""
+        return list(self.each(store, count, rows, first=first))
 
     def operands(self, rows) -> list:
         """What :class:`gw.rpa_algebra.Response` consumes, without ``h``."""
@@ -145,9 +158,10 @@ class Preparation:
                 *self.rows(self.powers, N_POWERS, rows),
                 *self.rows(self.exponentials, len(self.rule.tau), rows)]
 
-    def keep(self, families: dict, result: dict, rows) -> None:
+    def keep(self, families: dict, result: dict, rows, *, weighted: bool = True) -> None:
         """Matrices of these q into host stores, with the weight of each q."""
-        scale = jnp.asarray(self.q_weight[rows.start:rows.stop])[:, None, None]
+        scale = jnp.asarray(self.q_weight[rows.start:rows.stop] if weighted else
+                            np.ones(len(rows)))[:, None, None]
         for name, family in result.items():
             kept = families.setdefault(name, [None] * len(family))
             for c, x in enumerate(family):
@@ -157,8 +171,10 @@ class Preparation:
                     kept[c] = self.store(self.n_q)
                 kept[c].put_device(rows.start, algebra.in_field(x, self.mesh, real=False) * scale)
 
-    def run(self, stage, operands, **static) -> dict:
-        return algebra.run_stage(stage, self.mesh, operands, whole=self.width > 1, **static)
+    def run(self, stage, operands, *, more: int = 0, **static) -> dict:
+        """``stage`` on one of the :meth:`groups` with the same ``more``."""
+        return algebra.run_stage(stage, self.mesh, operands, whole=self.width_with(more) > 1,
+                                 **static)
 
     def response_options(self) -> dict:
         return dict(g_s=self.g_s, edge=self.levels.edge_ry, rule=self.rule.key,
