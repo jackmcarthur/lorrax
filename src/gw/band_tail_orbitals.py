@@ -191,9 +191,10 @@ def _apply_vnl_gathered(psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g, *
     n_g_at, n_s = int(idx_g.shape[0]), int(idx_g.shape[1])
     s_arange = jnp.arange(n_s, dtype=jnp.int32)
     a_sched = lax.optimization_barrier(jnp.arange(n_g_at, dtype=jnp.int32))
+    beta_eff = jnp.where(s_arange[None, None, :] < cnt_g[:, None, None], beta_g, 0.0)
     if real_gamma:
-        on = jnp.einsum("astxy,ayr,ntar->nsax", coup_g.real, beta_g, psi_flat[..., idx_g] / float(n_r))
-        val = -jnp.einsum("nsax,axr->nsar", on, beta_g)
+        on = jnp.einsum("astxy,ayr,ntar->nsax", coup_g.real, beta_eff, psi_flat[..., idx_g] / float(n_r))
+        val = -jnp.einsum("nsax,axr->nsar", on, beta_eff)
 
         def _add_r(buf, a_i):
             idx_a = jnp.where(s_arange < cnt_g[a_i], idx_g[a_i], jnp.int32(n_r))
@@ -202,8 +203,8 @@ def _apply_vnl_gathered(psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g, *
         return lax.scan(_add_r, jnp.zeros((nb, ns, n_r), dtype=jnp.float64), a_sched)[0]
 
     phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", pos_g, k_crys))
-    on = jnp.einsum("astxy,ayr,ntar->nsax", coup_g, beta_g, psi_flat[..., idx_g] * phase / float(n_r))
-    val = -jnp.einsum("nsax,axr->nsar", on, beta_g) * jnp.conj(phase)
+    on = jnp.einsum("astxy,ayr,ntar->nsax", coup_g, beta_eff, psi_flat[..., idx_g] * phase / float(n_r))
+    val = -jnp.einsum("nsax,axr->nsar", on, beta_eff) * jnp.conj(phase)
 
     def _add_c(buf, a_i):
         idx_a = jnp.where(s_arange < cnt_g[a_i], idx_g[a_i], jnp.int32(n_r))
@@ -246,7 +247,18 @@ def _apply_vnl_streamed(psi_flat, k_crys, proj_t, *, n_r: int, real_gamma: bool,
     return lax.scan(_step, init, chunks)[0]
 
 
-def _orbital_functions_sharded(
+def _resolve_sharded_vnl_inputs(proj_t, hoisted_proj, beta_own):
+    """Bind optional explicit ``beta_own`` (sharded ``P(('x','y'), None, None)``) into ``proj_t`` or ``hoisted_proj``."""
+    if beta_own is None:
+        return proj_t, hoisted_proj
+    if hoisted_proj is not None:
+        idx_g, pos_g, _, coup_g, cnt_g = hoisted_proj
+        beta_g = lax.all_gather(beta_own, ("x", "y"), axis=0, tiled=True)
+        return proj_t, (idx_g, pos_g, beta_g, coup_g, cnt_g)
+    return (proj_t[0], proj_t[1], beta_own, proj_t[3], proj_t[4]), None
+
+
+def orbital_phi_sharded(
     coeff,
     index,
     k_crys,
@@ -256,10 +268,61 @@ def _orbital_functions_sharded(
     v_scf,
     proj_t,
     *,
-    plan,
-    real_gamma: bool,
-    a_chunk: int,
+    plan=None,
+    a_chunk: int = 1,
     hoisted_proj=None,
+    beta_own=None,
+):
+    """Compute ``[psi, (H - eps) psi]`` (shape ``(2, nb, ns, n_r)``) with only 2 pruned IFFTs."""
+    from common.fft_helpers import SphereBoxPlan
+    from psp.dft_operators import local_potential
+
+    grid = v_scf.shape
+    wfn_plan = SphereBoxPlan.full(grid) if plan is None else plan
+    n_r = int(np.prod(grid))
+    nb, ns = int(coeff.shape[0]), int(coeff.shape[1])
+
+    k_cart = (g_cart + (k_crys @ cart)[:, None]).reshape(3, *grid)
+    c_box = wfn_plan.scatter_to_compact(coeff, index, compact_index=True)
+    k_c = wfn_plan.extract_compact_from_box(k_cart)
+    t_c = jnp.sum(k_c * k_c, axis=0) - eps[:, None, None, None, None]
+    r2 = wfn_plan.compact_to_rbox(jnp.stack([c_box, t_c * c_box], axis=0), norm="forward")
+    psi, t_psi = r2[0], r2[1]
+    psi_flat = psi.reshape(nb, ns, n_r)
+
+    proj_use, hoisted_use = _resolve_sharded_vnl_inputs(proj_t, hoisted_proj, beta_own)
+    if hoisted_use is not None:
+        idx_g, pos_g, beta_g, coup_g, cnt_g = hoisted_use
+        p = _apply_vnl_gathered(
+            psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g,
+            n_r=n_r, real_gamma=False,
+        ).reshape(nb, ns, *grid)
+    elif proj_use is not None:
+        p = _apply_vnl_streamed(
+            psi_flat, k_crys, proj_use, n_r=n_r, real_gamma=False, a_chunk=a_chunk,
+        ).reshape(nb, ns, *grid)
+    else:
+        p = jnp.zeros_like(psi)
+
+    rem = t_psi + local_potential(psi, v_scf) - p
+    return jnp.stack([psi_flat, rem.reshape(nb, ns, n_r)], axis=0)
+
+
+def orbital_functions_sharded(
+    coeff,
+    index,
+    k_crys,
+    eps,
+    g_cart,
+    cart,
+    v_scf,
+    proj_t,
+    *,
+    plan=None,
+    real_gamma: bool = False,
+    a_chunk: int = 1,
+    hoisted_proj=None,
+    beta_own=None,
 ):
     """:func:`btm.orbital_functions` backed by :class:`ShardedProjectors` (0 replicated ``beta``)."""
     from common.fft_helpers import SphereBoxPlan
@@ -303,15 +366,16 @@ def _orbital_functions_sharded(
     psi, grads, t_psi = r11[0], (r11[1], r11[2], r11[3]), r11[10]
     psi_flat = psi.reshape(nb, ns, n_r)
 
-    if hoisted_proj is not None:
-        idx_g, pos_g, beta_g, coup_g, cnt_g = hoisted_proj
+    proj_use, hoisted_use = _resolve_sharded_vnl_inputs(proj_t, hoisted_proj, beta_own)
+    if hoisted_use is not None:
+        idx_g, pos_g, beta_g, coup_g, cnt_g = hoisted_use
         p = _apply_vnl_gathered(
             psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g,
             n_r=n_r, real_gamma=real_gamma,
         ).reshape(nb, ns, *grid)
     else:
         p = _apply_vnl_streamed(
-            psi_flat, k_crys, proj_t, n_r=n_r, real_gamma=real_gamma, a_chunk=a_chunk,
+            psi_flat, k_crys, proj_use, n_r=n_r, real_gamma=real_gamma, a_chunk=a_chunk,
         ).reshape(nb, ns, *grid)
 
     if real_gamma:
@@ -345,6 +409,9 @@ def _orbital_functions_sharded(
         0.5 * (t_psi + _apply_v(psi) + p),
     ]
     return jnp.stack([x.reshape(nb, ns, n_r) for x in out])
+
+
+_orbital_functions_sharded = orbital_functions_sharded
 
 
 def _proj_mode_and_chunk(ham: btm.Hamiltonian, mesh: Mesh) -> tuple[str, int]:
@@ -406,7 +473,7 @@ def _eval_orbital_functions_in_smap(
 ):
     g_cart, cart, v_scf, proj_t = ham_t
     if proj_mode in ("sharded_hoisted", "sharded_stream"):
-        return _orbital_functions_sharded(
+        return orbital_functions_sharded(
             coeff, index, k_crys, eps, g_cart, cart, v_scf, proj_t,
             plan=plan, real_gamma=pair_real, a_chunk=a_chunk, hoisted_proj=hoisted_proj,
         )
