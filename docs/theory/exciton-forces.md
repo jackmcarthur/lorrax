@@ -234,19 +234,18 @@ stronger attraction. Nearly all of this comes from the change of the orbitals: t
 6 % for the lowest exciton and has the other sign for the second one, 6 meV higher, so that 1.6 % are left in their average; for the third it is 0.4 %. DFT slopes in place of the GW slopes of the bands cost 1 to 2 % in silicon, but 26 % for the two lowest excitons of hBN and 10 % for the third. Larger steps mislead: at $\pm0.01$ bohr neighbouring excitons mix, and the reference for
 the third one in silicon is itself 44 % off.
 
-**Weights alone.**
+**Weights alone.** All 23 states of the displaced silicon cell within 3.2 eV of the band edges, 17 holes and 6 electrons, one at a time against exact slopes
+with all bands and no interpolation:
 
-| cell | carriers | difference |
-|---|---|---|
-| Si | hole 3.1 eV below the valence edge | 1.4 % |
-| Si | electron 2.5 eV above the conduction edge | 1.2 % |
-| Si | that hole and that electron | 1.2 % |
-| hBN sheet | hole 2.6 eV below the valence edge | 0.44 % |
-| hBN sheet | hole 3.7 eV below the valence edge | 1.0 % |
-| hBN sheet | hole 5.3 eV below the valence edge, a small force | 3.4 % |
+| states | median | rms error, of the rms force | largest |
+|---|---|---|---|
+| all 23 | 0.55 % | 13 of 1643 meV/bohr | 3.8 %, an electron 1 eV deep with a force of 430 meV/bohr |
+| the 10 deeper than 2.5 eV | 1.0 % | 16 of 1225 meV/bohr | 2.0 % |
+| a hole 3.1 and an electron 2.5 eV deep together | 1.7 % | | |
 
-The carriers in silicon and the deepest hole in hBN lie so far inside the bands that they use the points next to the
-real axis. The other holes in hBN do not need them, because the gap is wide. All numbers contain the [part left out at the border](rpa-forces.md#border) of
+In the hBN sheet, holes 2.6, 3.7 and 5.3 eV below the valence edge are 0.4, 1.0 and 3.5 % off; the last one has a force of 102 meV/bohr only.
+
+States deeper than $0.75\,E_{\rm gap}$ use the points next to the real axis. All numbers contain the [part left out at the border](rpa-forces.md#border) of
 the stored bands. A 16-atom GaAs cell with two holes 3 eV deep and an electron, folded from the 2-atom one and with
 its atoms in another order, gives the force of the small cell on every atom to 0.04 %.
 
@@ -265,5 +264,7 @@ The [limits of the backward pass](rpa-forces.md#limits), and:
 * The smallest weights are left out, as many as together make 0.2 % of the electrons, or of the holes. The others
   grow to keep the sum (`gw.forces.without_small`). One of them deeper than $0.75\,E_{\rm gap}$ brings the
   broadening $\eta$ to every pair, also to carriers at the band edges.
+* A deep carrier can sit on a strong excitation of $W$. A sign is a $\Sigma_c$ that moves by 50 meV when `sigma_regularization_ev` is doubled. Its energy and its
+  force then depend on the broadening.
 * Carriers should lie in the lower half of the way to the first omitted band. The run warns otherwise.
 * The stored bands are the lowest `number_bands_chi`, in $\Sigma_c$ as in $W$. `number_bands_sigma` does not enter the forces.
