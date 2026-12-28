@@ -49,8 +49,8 @@ $$
 with $V_{xc}$ the PBE potential and $\Sigma_x$, $\Sigma_c$ the exchange and correlation parts of the self-energy.
 
 At every geometry the orbitals and energies are those of its own DFT ground state. So both energies are
-functions of the atomic positions alone, and the derivative has to follow the states. The $F_\mu$ stay fixed.
-They only span the potentials that pairs of stored orbitals make, and outside that span $S$ is zero.
+functions of the atomic positions alone, and the derivative has to follow the states. The $F_\mu$ are kept fixed.
+This is an approximation, because the interpolation vectors are fitted anew at every geometry; its error is contained in the [accuracy tables](#accuracy).
 
 ## 2 The slope of an energy {#slope}
 
@@ -367,7 +367,8 @@ With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 15
 1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
 the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.4 to 1.8 % off.
 
-Exact forces sum to zero over the atoms. Rank 0 prints the sum, and the code does not remove it. Cells of 16 atoms, Si
+The forces sum to zero if the energy does not change when all atoms shift together and if its derivative is complete. Rank 0 prints the sum, and the code does not remove it. In a
+two-atom silicon cell, in its supercells and in an MoS₂ sheet it vanishes by symmetry and tests nothing; the sums for GaAs and hBN above are to be read against $E_c$ forces of 86 and 83 meV/bohr. Cells of 16 atoms, Si
 and GaAs, folded from the 2-atom ones and with their atoms in another order, give the force of the small cell on
 every atom to 0.04 %. So does an MoS₂ sheet of 108 atoms at $\Gamma$, compared with the 3-atom cell with
 $6\times6\times1$ k points and its 12 symmetry operations. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge

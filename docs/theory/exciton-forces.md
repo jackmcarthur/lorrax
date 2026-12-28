@@ -35,7 +35,7 @@ Hamiltonian, and a change of its amplitudes enters $\Omega_{\mathcal S}$ only in
 
 **A mixture.** Light of some width in energy makes many excitons at once. If $\mathcal S$ appears with the
 probability $P_{\mathcal S}$, the weights are the average $p=\sum_{\mathcal S}P_{\mathcal S}\,p^{\mathcal S}$. $J$ is linear in $p$, so one backward pass
-serves one exciton or thousands of them.
+serves one exciton or thousands of them, as long as their density is low and they do not interact with each other.
 
 **Only the diagonal enters $J$.** One-shot GW keeps the DFT bands and gives each of them its own energy. So a
 coherence between two bands multiplies nothing in $J$. Degenerate bands get equal weights, because only the
@@ -157,7 +157,7 @@ pass of its own for the kernel.
 
 $$
 \frac{\langle c\vert\kappa_{c'}\rangle-\langle c'\vert\kappa_c\rangle^*}{\varepsilon_{c'}-\varepsilon_c}
-=P_{cc'}\,\frac{E^{GW}_{c'}-E^{GW}_c}{\varepsilon_{c'}-\varepsilon_c},\qquad P_{cc'}=\sum_{vk}A_{cvk}A^*_{c'vk}
+=P_{cc'}\,\frac{E^{GW}_{c'}-E^{GW}_c}{\varepsilon_{c'}-\varepsilon_c},\qquad P_{cc'}(k)=\sum_{v}A_{cvk}A^*_{c'vk}
 \tag{EF 8}
 $$
 
@@ -172,7 +172,7 @@ all bands outside the window, which (EF 7) contains. For degenerate bands the ra
 **What it neglects.** $\kappa_n$ multiplies $d\psi_n$ at the interpolation points only. The interpolation was made for
 products of unchanged orbitals, and the change of its vectors is left out. The [accuracy](#accuracy) contains this error.
 
-**Terms with $q+G=0$.** For a neutral pair the heads cancel: the head of $W(0)$ widens the GW gap by the energy
+**Terms with $q+G=0$.** For a neutral pair the heads cancel, because $\Sigma$ is read at the DFT energies and without $Z$: the head of $W(0)$ widens the GW gap by the energy
 that it adds to the attraction. In silicon on a $2\times2\times2$ grid that is 99 meV, and the exciton energy of the BSE run is the
 same to $10^{-5}$ eV with `head_correction` on and off. So the force pass leaves the heads out.
 
@@ -204,9 +204,9 @@ moved by $\pm0.0025$ bohr along x, y and z. "Kernel" is the reference and the fo
 | hBN sheet | mixture of the two lowest | 0.8 % | 28 %, 0.02 eV/bohr |
 | hBN sheet, attraction 1.8 eV | third | 0.3 % | 7 % |
 
-Exchange and attraction make about a tenth of the force of the lowest excitons, in silicon as in hBN with its 15 times
-stronger attraction. Nearly all of this comes from the change of the orbitals. The change of $W(0)$ is 0.3 % of the force in
-silicon and 1.7 % in hBN. Larger steps mislead: at $\pm0.01$ bohr neighbouring excitons mix, and the reference for
+Exchange and attraction make 6 to 11 % of the force in silicon and 2 to 7 % in hBN with its 15 times
+stronger attraction. Nearly all of this comes from the change of the orbitals: without the change of $W(0)$ the force of the lowest exciton in silicon is 0.5 % off, that
+of the two lowest in hBN 1.6 %. DFT slopes in place of the GW slopes of the bands cost 1 to 2 % in silicon, but 26 % for the two lowest excitons of hBN and 10 % for the third. Larger steps mislead: at $\pm0.01$ bohr neighbouring excitons mix, and the reference for
 the third one in silicon is itself 44 % off.
 
 **Weights alone.**
