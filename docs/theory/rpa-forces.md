@@ -269,6 +269,9 @@ Silicon at Γ, 25 Ry, 16 frequencies, one node with 4 A100:
 
 A shared preparation of 9 to 23 s comes on top, and 2.4 s for exchange with 32 atoms.
 
+A hole 2.9 eV deep instead of a pair at the band edges, moving states, 14 points next to the real axis: 52 s instead of 28 for
+16 atoms, 162 s instead of 98 for 32, with 23 GB instead of 17 on each GPU.
+
 ## 6 Checks
 
 Two-atom cells with displaced atoms. *Exact*: every band of the plane-wave sphere, dense matrices,
