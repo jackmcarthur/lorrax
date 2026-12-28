@@ -54,7 +54,7 @@ lattice vectors in `kernel.line` (an FFT), `quadrature.shared`.
   linear in the moments; $\sum{\rm Tr}\,ZX=\sum f\langle n\vert Y\vert n\rangle$ if every grid point is an interpolation point; projector and ionic slopes against
   moved atoms.
 * **Runs.** `GATE forces_closure` compares the value that is differentiated with the one in the energy (1e-7 today). `check_forces.sh` and
-  `check_soc.sh` compare with exact derivatives in one and two minutes.
+  `check_soc.sh` compare with exact derivatives in one and four minutes.
 
 ## Order
 
