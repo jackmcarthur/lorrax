@@ -266,7 +266,9 @@ class MeanField:
 
         Symmetric: ``sum_r a K[b] = sum_r b K[a]``.
         """
-        return _kernel_program()(jnp.asarray(weight).reshape(self.grid), *self.ground, slab=self.slab)
+        from psp.dft_operators import compute_V_H_and_V_xc_jvp
+        return compute_V_H_and_V_xc_jvp(jnp.asarray(weight).reshape(self.grid), *self.ground,
+                                        truncation_2d=self.slab)
 
     def v_xc(self) -> np.ndarray:
         from psp.dft_operators import compute_V_H_and_V_xc
@@ -325,16 +327,6 @@ class MeanField:
         for kind in np.unique(kinds):
             out[types == kind] += nonlocal_[kinds == kind]
         return symmetrized(out, wfn, self.prep.sym, self.grid)
-
-
-@lru_cache(maxsize=1)
-def _kernel_program():
-    from psp.dft_operators import compute_V_H_and_V_xc
-
-    def kernel(change, rho, core, core_g, g_cart, bdot, bvec, blat, *, slab):
-        return jax.jvp(lambda n: compute_V_H_and_V_xc(n, core, core_g, g_cart, bdot, bvec, blat,
-                                                      truncation_2d=slab), (rho,), (change,))[1]
-    return jax.jit(kernel, static_argnames=("slab",))
 
 
 def symmetrized(vectors, wfn, sym, grid) -> np.ndarray:

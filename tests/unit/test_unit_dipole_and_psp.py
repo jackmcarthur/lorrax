@@ -1605,3 +1605,66 @@ def test_vnl_projector_gradient_matches_moved_atoms_fd(nspinor, asymmetric):
             step[a, d] = eps
             fd[a, d] = (energy_at(jnp.asarray(step)) - energy_at(jnp.asarray(-step))) / (2.0 * eps)
     np.testing.assert_allclose(got, fd, rtol=1e-8, atol=1e-8)
+
+
+@pytest.mark.parametrize("truncation_2d", [False, True])
+@pytest.mark.parametrize("with_core", [False, True])
+def test_compute_v_h_and_v_xc_jvp_fd_symmetry_and_no_blat_recompile(monkeypatch, truncation_2d, with_core):
+    """Pair test for ``compute_V_H_and_V_xc_jvp``: central FD, self-adjointness, and zero recompile on ``blat``."""
+    import jax.numpy as jnp
+    import psp.dft_operators as dft_ops
+    import psp.xc as psp_xc
+    from vcoul import fft_box_g_cart
+
+    def synth_gga(r, s):
+        return -0.75 * (r ** (1.0 / 3.0)) - 0.03 * s / (r ** (4.0 / 3.0) + 0.25)
+
+    grid = (6, 6, 8)
+    bvec = np.diag([0.8, 0.9, 0.5])
+    bdot = bvec @ bvec.T
+    blat = jnp.asarray(1.0)
+    G_cart = jnp.asarray(fft_box_g_cart(grid, bvec, device=False, layout="channels_last"))
+    rng = np.random.default_rng(501 + 2 * int(truncation_2d) + int(with_core))
+    rho = jnp.asarray(0.25 + 0.05 * rng.random(grid))
+    drho1 = jnp.asarray(rng.standard_normal(grid) * 0.05)
+    drho2 = jnp.asarray(rng.standard_normal(grid) * 0.05)
+    if with_core:
+        rho_core = jnp.asarray(0.08 + 0.02 * rng.random(grid))
+        rhog_core = jnp.fft.fftn(rho_core) / float(np.prod(grid))
+    else:
+        rho_core, rhog_core = None, None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(psp_xc, "pbe_functional", lambda: (synth_gga, psp_xc.XCLevel.GGA))
+        dft_ops.compute_V_H_and_V_xc.clear_cache()
+        dft_ops.compute_V_H_and_V_xc_jvp.clear_cache()
+        dvh1, dvxc1 = dft_ops.compute_V_H_and_V_xc_jvp(
+            drho1, rho, rho_core, rhog_core, G_cart, jnp.asarray(bdot), jnp.asarray(bvec), blat,
+            truncation_2d=truncation_2d)
+        cache_sz = dft_ops.compute_V_H_and_V_xc_jvp._cache_size()
+        # Changing blat must NOT trigger a second compilation.
+        dvh_b2, _ = dft_ops.compute_V_H_and_V_xc_jvp(
+            drho1, rho, rho_core, rhog_core, G_cart, jnp.asarray(bdot), jnp.asarray(bvec),
+            jnp.asarray(1.7), truncation_2d=truncation_2d)
+        assert dft_ops.compute_V_H_and_V_xc_jvp._cache_size() == cache_sz
+        assert np.isfinite(np.asarray(dvh_b2)).all()
+
+        # Central finite difference vs compute_V_H_and_V_xc.
+        eps = 1e-6
+        vh_p, vxc_p = dft_ops.compute_V_H_and_V_xc(
+            rho + eps * drho1, rho_core, rhog_core, G_cart, jnp.asarray(bdot), jnp.asarray(bvec), blat,
+            truncation_2d=truncation_2d)
+        vh_m, vxc_m = dft_ops.compute_V_H_and_V_xc(
+            rho - eps * drho1, rho_core, rhog_core, G_cart, jnp.asarray(bdot), jnp.asarray(bvec), blat,
+            truncation_2d=truncation_2d)
+        np.testing.assert_allclose(np.asarray(dvh1), np.asarray((vh_p - vh_m) / (2.0 * eps)), rtol=1e-7, atol=1e-8)
+        np.testing.assert_allclose(np.asarray(dvxc1), np.asarray((vxc_p - vxc_m) / (2.0 * eps)), rtol=1e-7, atol=1e-8)
+
+        # Kernel symmetry: sum_r drho2 * K[drho1] == sum_r drho1 * K[drho2].
+        dvh2, dvxc2 = dft_ops.compute_V_H_and_V_xc_jvp(
+            drho2, rho, rho_core, rhog_core, G_cart, jnp.asarray(bdot), jnp.asarray(bvec), blat,
+            truncation_2d=truncation_2d)
+        np.testing.assert_allclose(float(jnp.sum(drho2 * dvh1)), float(jnp.sum(drho1 * dvh2)), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(float(jnp.sum(drho2 * dvxc1)), float(jnp.sum(drho1 * dvxc2)), rtol=1e-12, atol=1e-12)
+    dft_ops.compute_V_H_and_V_xc.clear_cache()
+    dft_ops.compute_V_H_and_V_xc_jvp.clear_cache()

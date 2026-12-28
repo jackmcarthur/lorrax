@@ -585,6 +585,30 @@ def compute_V_H_and_V_xc(
 
 
 @functools.partial(jax.jit, static_argnames=("truncation_2d",))
+def compute_V_H_and_V_xc_jvp(
+    delta_rho: jax.Array,
+    rho_val: jax.Array,
+    rho_core: jax.Array | None,
+    rhog_core: jax.Array | None,
+    G_cart: jax.Array,
+    bdot: jax.Array,
+    bvec: jax.Array,
+    blat: float | jax.Array,
+    *,
+    truncation_2d: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """First-order ``(dV_H, dV_xc)`` (Ry) for density perturbation ``delta_rho``."""
+    return jax.jvp(
+        lambda n: _compute_V_H_and_V_xc_core(
+            n, rho_core, rhog_core, G_cart, bdot, bvec, blat,
+            truncation_2d=truncation_2d,
+        ),
+        (rho_val,),
+        (delta_rho,),
+    )[1]
+
+
+@functools.partial(jax.jit, static_argnames=("truncation_2d",))
 def compute_V_scf_from_V_loc(
     V_loc_r: jax.Array,
     rho_val: jax.Array,
