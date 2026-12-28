@@ -531,6 +531,27 @@ def _ionic_gspace_jit(
     return V_loc_r, rho_core_r, rho_core_G_scaled
 
 
+@functools.lru_cache(maxsize=4)
+def _ionic_gradient_program(
+    max_atoms: int, nx: int, ny: int, nz: int, truncation_2d: bool, compute_core: bool,
+):
+    """Cached jitted reverse-mode gradient of ``_ionic_from_radial_impl`` w.r.t. ``species_tau``."""
+    def _energy(
+        species_tau, r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, q_grid,
+        species_natoms, vloc_q0, species_meta, B_cart, scalars, v_bar, core_bar,
+    ):
+        v, core, _, _ = _ionic_from_radial_impl(
+            r_pad, vloc_r_pad, rho_c_pad, w0_pad, z_e2, q_grid,
+            species_tau, species_natoms, vloc_q0, species_meta,
+            B_cart, scalars,
+            max_atoms=max_atoms, nx=nx, ny=ny, nz=nz,
+            truncation_2d=truncation_2d, compute_core=compute_core,
+        )
+        return jnp.sum(v * v_bar) + (jnp.sum(core * core_bar) if compute_core else 0.0)
+
+    return jax.jit(jax.grad(_energy, argnums=0))
+
+
 def ionic_gradient(mf, species_list, fft_grid, v_bar, core_bar, *, truncation_2d: bool = False) -> np.ndarray:
     """``dE/dR`` ``(n_at, 3)`` per bohr, atoms as in ``mf``, of the potential and core charge built above.
 
@@ -540,15 +561,23 @@ def ionic_gradient(mf, species_list, fft_grid, v_bar, core_bar, *, truncation_2d
     nx, ny, nz = (int(n) for n in fft_grid)
     prep = _prepare_ionic_inputs(mf, species_list, (nx, ny, nz), truncation_2d=bool(truncation_2d),
                                  need_core=True)
-    names = ("r_pad", "vloc_r_pad", "rho_c_pad", "w0_pad", "z_e2", "q_grid", "species_tau",
-             "species_natoms", "vloc_q0", "species_meta", "B_cart", "scalars")
-
-    def energy(tau):
-        v, core, _ = _ionic_gspace_jit(
-            *(tau if n == "species_tau" else prep[n] for n in names), max_atoms=prep["max_atoms"],
-            nx=nx, ny=ny, nz=nz, truncation_2d=bool(truncation_2d), compute_core=prep["compute_core"])
-        return jnp.sum(v * v_bar) + (jnp.sum(core * core_bar) if prep["compute_core"] else 0.0)
-    crystal = np.asarray(jax.grad(energy)(prep["species_tau"]))
+    if prep is None:
+        return np.zeros((len(mf.atom_types), 3))
+    compute_core = bool(prep["compute_core"]) and (core_bar is not None)
+    grad_fn = _ionic_gradient_program(
+        int(prep["max_atoms"]), nx, ny, nz, bool(truncation_2d), compute_core,
+    )
+    v_bar_arr = jnp.asarray(v_bar, dtype=jnp.float64)
+    core_bar_arr = (
+        jnp.zeros((), dtype=jnp.float64)
+        if core_bar is None else jnp.asarray(core_bar, dtype=jnp.float64)
+    )
+    crystal = np.asarray(grad_fn(
+        prep["species_tau"], prep["r_pad"], prep["vloc_r_pad"], prep["rho_c_pad"],
+        prep["w0_pad"], prep["z_e2"], prep["q_grid"], prep["species_natoms"],
+        prep["vloc_q0"], prep["species_meta"], prep["B_cart"], prep["scalars"],
+        v_bar_arr, core_bar_arr,
+    ))
     kinds, out = np.asarray(mf.atom_types, dtype=int), np.zeros((len(mf.atom_types), 3))
     live = [sp for sp in species_list if np.any(kinds == int(sp.z_atomic))]
     for of_species, sp in zip(crystal, live):

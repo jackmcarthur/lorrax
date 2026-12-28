@@ -147,22 +147,34 @@ def conjugate_gradients(apply, rhs, precondition, mesh, *, what: str, tol: float
     x, r = jnp.zeros_like(rhs), rhs
     y = p = precondition(r)
     old, first = dots(mesh, (r, y), (r, r))
+    if not (np.isfinite(first) and np.isfinite(old)):
+        raise ValueError(
+            f"GATE forces_response: got: a non-finite initial residual ({first:.1e}) in the {what}; want: a "
+            "finite right-hand side; why: every force component uses it; fix: check the DFT ground state "
+            "and input weights.")
     size, steps = first, 0
-    while size > tol**2 * first and steps < max_steps:
+    while np.isfinite(size) and np.isfinite(old) and old > 0.0 and size > tol**2 * first and steps < max_steps:
         q = apply(p)
         curvature, = dots(mesh, (p, q))
-        if not curvature > 0.0:
+        if not (np.isfinite(curvature) and curvature > 0.0):
             raise ValueError(
                 f"GATE forces_response: got: a direction of curvature {curvature:.1e} in the {what}; want: a "
                 "positive operator; why: the DFT ground state must be a minimum; fix: converge the SCF run "
                 "on the k grid of the WFN, or raise number_bands.")
-        x, r = x + (old / curvature) * p, r - (old / curvature) * q
+        alpha = float(old / curvature)
+        x, r = x + alpha * p, r - alpha * q
         y = precondition(r)
         new, size = dots(mesh, (r, y), (r, r))
-        p, old, steps = y + (new / old) * p, new, steps + 1
-    if not size <= tol**2 * first:
+        if not (np.isfinite(new) and np.isfinite(size)):
+            raise ValueError(
+                f"GATE forces_response: got: a non-finite residual ({size:.1e}) after {steps + 1} steps in the "
+                f"{what}; want: {tol:.0e}; why: every force component uses it; fix: check the gap of the DFT run.")
+        beta = float(new / old)
+        p, old, steps = y + beta * p, new, steps + 1
+    if not (np.isfinite(size) and size <= tol**2 * first):
+        rel = np.sqrt(size / first) if (np.isfinite(size) and first > 0.0) else np.nan
         raise ValueError(
-            f"GATE forces_response: got: a residual of {np.sqrt(size / first):.1e} after {steps} steps in the "
+            f"GATE forces_response: got: a residual of {rel:.1e} after {steps} steps in the "
             f"{what}; want: {tol:.0e}; why: every force component uses it; fix: check the gap of the DFT run.")
     return x, steps
 
@@ -254,8 +266,11 @@ class MeanField:
 
     def shifted(self, rows, orbitals: Orbitals):
         """``(H - e_n)`` on row ``n``."""
-        energy = orbitals.energy + self.prep.levels.top_ry
-        return self.hamiltonian(rows) - rows * jnp.asarray(energy)[..., None]
+        from jax.sharding import NamedSharding
+        from common.collectives import device_put_process_local_cached
+        energy = np.asarray(orbitals.energy, float) + self.prep.levels.top_ry
+        e_dev = device_put_process_local_cached(energy[..., None], NamedSharding(self.mesh, REP))
+        return self.hamiltonian(rows) - rows * e_dev
 
     def density(self, orbitals: Orbitals, chi) -> np.ndarray:
         left = self.psi if orbitals is self.occupied else orbitals.rows
@@ -326,7 +341,9 @@ class MeanField:
         kinds, types = np.asarray(self.setup.atom_z), np.asarray(wfn.atom_types, int)
         for kind in np.unique(kinds):
             out[types == kind] += nonlocal_[kinds == kind]
-        return symmetrized(out, wfn, self.prep.sym, self.grid)
+        if self.prep.n_q < int(self.prep.sym.nk_tot) and int(wfn.ntran) > 1:
+            return symmetrized(out, wfn, self.prep.sym, self.grid)
+        return out
 
 
 def symmetrized(vectors, wfn, sym, grid) -> np.ndarray:

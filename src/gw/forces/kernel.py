@@ -21,7 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding
 
-from .planewaves import FACE, ROWS, Orbitals, Spheres, from_points
+from .planewaves import FACE, REP, ROWS, Orbitals, Spheres, _compiled, everywhere, from_points
 from .preparation import Preparation, Stack
 
 
@@ -68,20 +68,42 @@ class Kernel:
     def line(self, prep: Preparation) -> Stack:
         """``N_k D_q^T`` between interpolation points, ``D_q = sum_R exp(2 pi i q R) D_R``."""
         from bse.bse_gradient import read_pair_distribution
-        basis, mesh, n_r = prep.meta.mu_basis, prep.mesh, int(np.prod(self.kgrid))
-        d = read_pair_distribution(self.path, self.kgrid, basis, mesh, partition_spec=FACE)
+        from common import collectives
+        from common.host_spill import safe_delete
+        from common.q_store import slice_q_span
+        basis, mesh = prep.meta.mu_basis, prep.mesh
+        kgrid = tuple(int(n) for n in self.kgrid)
+        d = read_pair_distribution(self.path, kgrid, basis, mesh, partition_spec=FACE)
         d = basis.pack_operator(d, spec=FACE)
-        cells = np.stack(np.unravel_index(np.arange(n_r), self.kgrid), axis=1)
-        q = np.stack(np.unravel_index(prep.qids, self.kgrid), axis=1) / np.asarray(self.kgrid)
-        phase, out = n_r * np.exp(2.0j * np.pi * (q @ cells.T)), Stack(prep, 1)
-        for rows in prep.groups:
-            out.put(0, rows, _to_momenta_program(mesh)(jnp.asarray(phase[rows.start:rows.stop]), d))
+        qids_dev = everywhere(np.asarray(prep.qids, np.int32), mesh)
+        dq = _to_momenta_program(mesh, kgrid)(d, qids_dev)
+        safe_delete(d)
+        out = Stack(prep, 1, readonly_ok=True)
+        try:
+            for rows in prep.groups:
+                span = slice_q_span(dq, rows.start, len(rows), mesh)
+                try:
+                    out.put(0, rows, collectives.transpose_xy(span, mesh))
+                finally:
+                    if span is not dq:
+                        safe_delete(span)
+        finally:
+            safe_delete(dq)
         return out
 
 
-@lru_cache(maxsize=2)
-def _to_momenta_program(mesh):
-    return jax.jit(lambda phase, d: jnp.einsum("qr,rmn->qnm", phase, d), out_shardings=NamedSharding(mesh, FACE))
+@lru_cache(maxsize=4)
+def _to_momenta_program(mesh, kgrid: tuple[int, int, int]):
+    """Distributed ``N_k * sum_R exp(2 pi i q . R) D_R`` via local k-FFT (zero Shardy replication)."""
+    from common.fft_helpers import make_local_kfft_klead
+    kfft = make_local_kfft_klead(mesh, kgrid, kind="ifftn", norm="forward")
+    scale = float(np.prod(kgrid))
+
+    def local(d, qids):
+        dq = kfft(d.astype(jnp.complex128)) * scale
+        return jnp.take(dq, qids, axis=0)
+
+    return _compiled(mesh, local, (FACE, REP), FACE)
 
 
 def read_kernel(path: str, k_crys, mesh) -> Kernel | None:

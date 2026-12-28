@@ -90,6 +90,14 @@ def response_rule(lowest: float, highest: float, n_nu: int = 0, *, deep: bool = 
 
     ``deep``: some carrier needs W next to the real axis.
     """
+    if not (np.isfinite(lowest) and float(lowest) > 0.0):
+        raise ValueError(
+            f"GATE forces_quadrature: got: lowest transition {lowest!r} Ry; want: strictly positive gap > 0; "
+            "why: imaginary-axis response quadrature requires a positive gap; fix: use an insulating system.")
+    if not (np.isfinite(highest) and float(highest) > 0.0):
+        raise ValueError(
+            f"GATE forces_quadrature: got: highest transition {highest!r} Ry; want: finite positive span; "
+            "why: response quadrature spans [lowest, highest]; fix: check WFN band energies.")
     if n_nu <= 0:
         n_nu = next((n for n in range(8, 65, 2) if frequency_rule(n, lowest)[2] < _FREQUENCY_ERROR), 64)
     nu, weight, frequency_error = frequency_rule(n_nu, float(lowest))
@@ -194,6 +202,10 @@ def _fit(basis, samples, target, size) -> np.ndarray:
         scale = np.abs(a * weight[:, None]).max(axis=0)
         scale = np.where(scale > 0.0, scale, 1.0)
         u, s, vt = np.linalg.svd(a * weight[:, None] / scale, full_matrices=False)
+        if s.size == 0 or not (np.isfinite(s[0]) and s[0] > 0.0):
+            raise ValueError(
+                "GATE carrier_rule: got: singular quadrature basis (s[0] == 0); want: non-degenerate basis; "
+                "why: least-squares fit is undefined; fix: check carrier depth and broadening.")
         keep = s > 1.0e-10 * s[0]
         return u[:, keep] / weight[:, None], s[keep], vt[keep] / scale
     row = 1.0 / size.min(axis=1)
@@ -209,11 +221,13 @@ def _fit(basis, samples, target, size) -> np.ndarray:
     return (vu.T @ (found / (su[:, None] * sv[None])) @ vv).T
 
 
-def _distances(low, high, eta) -> np.ndarray:
+def _distances(low, high, eta, *, scale: float | None = None) -> np.ndarray:
     """Values between two bounds: dense where a denominator can be small."""
-    first = max(low, 0.0) + 1.0e-3 * high
+    span = max(float(high) - float(low), 1.0e-12)
     if eta == 0.0:
-        return np.concatenate([[low], low + first * ((high - low) / first) ** np.linspace(0, 1, 150)])
+        denom = max(float(low), 1.0e-6) if scale is None else max(float(scale), 1.0e-6)
+        first = max(1.0e-12 * span, min(1.0e-3 * span, 0.05 * denom))
+        return np.concatenate([[low], low + first * (span / first) ** np.linspace(0.0, 1.0, 150)])
     start = min(max(low, 0.0) + 6.0 * eta, high)
     first = max(start, 1.0e-3 * high)
     return np.concatenate([np.arange(low, start, eta / _STEPS),
@@ -226,7 +240,8 @@ def _box_times(low: float, high: float, eta: float, close: bool) -> np.ndarray:
     Not in a window ``close`` to one: its ``high`` leaves out large excitations, which plain decays miss.
     """
     if low >= 2.0 * eta and not (close and eta):
-        return 1.0j * _decays(high / low, 0.1 * _DEFINITE_ERROR) / low
+        r = high / low
+        return 1.0j * _decays(r, max(1.0e-12, _DEFINITE_ERROR / r)) / low
     from minimax import analytic_box_rule
     eps = _CROSSING_ERROR if low <= 0.0 else _DEFINITE_ERROR
     rule = analytic_box_rule((low, high, eta, eta), eps)
@@ -258,7 +273,7 @@ def carrier_rule(rule: ResponseRule, *, depth: tuple, lowest: float, far: tuple,
                lowest + max(far[0] + depth[1], far[1] + depth[0]), False)]
     w_max, n_nu, windows, blocks, error = 20.0 * edge, len(rule.nu), [], [], 0.0
     for electrons, holes, x_min, x_max, close in plans:
-        x, own = _distances(x_min, x_max, eta), -x_min
+        x, own = _distances(x_min, x_max, eta, scale=max(x_min + lowest, 1.0e-6)), -x_min
         w = lowest * (w_max / lowest) ** np.linspace(0.0, 1.0, 90)
         if close:                                                   # dense up to the last point
             w = np.unique(np.concatenate([
@@ -311,7 +326,19 @@ def _response_near_axis(points, lowest: float, highest: float) -> tuple:
     return np.concatenate(times), np.concatenate([c.real, c.imag])
 
 
-def shared(make):
+_SHARED_EXC_TYPES = {
+    "ValueError": ValueError,
+    "RuntimeError": RuntimeError,
+    "TypeError": TypeError,
+    "KeyError": KeyError,
+    "IndexError": IndexError,
+    "FileNotFoundError": FileNotFoundError,
+    "OSError": OSError,
+    "MemoryError": MemoryError,
+}
+
+
+def shared(make, *, mesh=None):
     """The result of ``make()`` on the first rank, for all: round-off may change the number of times."""
     from common.collectives import broadcast_from_process, process_rank_world
     from runtime.blas_env import blas_thread_pool
@@ -320,15 +347,21 @@ def shared(make):
         try:
             with blas_thread_pool(cap=16):                          # a GPU rank starts with one
                 result = make()
-        except Exception as error:                                  # noqa: BLE001
+        except BaseException as error:                              # noqa: BLE001
             if world == 1:
                 raise
-            result = error                                          # the other ranks wait for news
+            result = ("__err__", type(error).__name__, str(error))  # picklable failure for waiting peers
     if world > 1:
-        data = np.frombuffer(pickle.dumps(result), np.uint8)
-        size = int(broadcast_from_process(np.array([len(data)], np.int32))[0])
-        data = broadcast_from_process(data if rank == 0 else np.zeros(size, np.uint8))
-        result = pickle.loads(np.ascontiguousarray(data).tobytes())
-    if isinstance(result, Exception):
-        raise result
+        raw = np.frombuffer(pickle.dumps(result), np.uint8) if rank == 0 else np.zeros(0, np.uint8)
+        size = int(broadcast_from_process(np.array([len(raw)], np.int64), mesh=mesh)[0])
+        bucket = max(4096, 1 << (max(size, 1) - 1).bit_length())
+        buf = np.zeros(bucket, np.uint8)
+        if rank == 0 and size > 0:
+            buf[:size] = raw
+        data = broadcast_from_process(buf, mesh=mesh)
+        result = pickle.loads(np.ascontiguousarray(data[:size]).tobytes())
+    if isinstance(result, tuple) and len(result) == 3 and result[0] == "__err__":
+        exc_cls = _SHARED_EXC_TYPES.get(result[1], RuntimeError)
+        raise exc_cls(result[2] if (exc_cls is not RuntimeError or result[1] == "RuntimeError")
+                      else f"{result[1]}: {result[2]}")
     return result
