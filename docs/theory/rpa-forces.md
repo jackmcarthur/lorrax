@@ -173,3 +173,41 @@ no reference for a semicore shell: Ga 3d at 40 Ry misses 0.3 eV of $E_c$.
   frequency $\nu=0$ with $L$ built from the exciton amplitude, and the mixing of occupied with empty
   states in $A$, one more right-hand side of (RF 4). Rotations inside the window of the BSE
   drop out, because $\Omega$ is stationary in $A$.
+
+## 8 $\Sigma_c$ from low to high states {#low-high}
+
+`gw.sigma_density.density_action` gives $\Sigma_c\vert n\rangle$ of the states in the density matrix for
+**all** plane waves of the orbital sphere: its elements to the bands and to everything above them,
+without a sum over high states. With $X_l=\sum_\nu c_{\nu l}\,S(i\nu)$ of section 4 and $g_l$ the
+exponential of the internal energy,
+
+$$
+\langle G\vert\Sigma_c\vert n\rangle=\sum_l e^{\pm E_n\tau_l}\sum_\mu\psi_n(r_\mu)\,
+\Bigl[\sum_a g_l(\varepsilon_a)\,\psi_a(G'')\psi_a^*(r_\mu)\;*\;\sum_{\mu'}F_{\mu'}\,X_{l,\mu'\mu}\Bigr](G)
++\text{closure}.
+\tag{RF 7}
+$$
+
+It is the derivative of $J_c$ with respect to the external orbital. The leg $G$ is open: it lies on the
+FFT grid and was never fitted; the other one stays on the interpolation points.
+
+**Cost against the equilibrium $\Sigma_c$ sweep**, per time point and k, products of matrices only:
+
+| | equilibrium | open leg |
+|---|---|---|
+| W | poles to $N_\mu^2$ | $N_\mu^2N_G$ : potentials times $X_l$ |
+| internal states | $N_\mu^2N_b$ | $N_\mu N_GN_b$ |
+| external states | $N_\mu^2N_\sigma$ | $N_\mu N_GN_\sigma$ |
+
+For 64 silicon atoms ($N_\mu=11648$, $N_G=18165$, $N_b=1086$, $N_\sigma=449$) one open point costs about 13
+equilibrium points, nearly all of it in the first row. States near the gap need about 14 matrices
+(exponentials and powers) on the imaginary axis, the equilibrium sweep 470 points: 0.4 sweeps, 5 % of
+the whole run. With the real-axis rule at every state's own energy it would be 13 sweeps, or 1.6 runs.
+The $X_l$ of different times are combinations of a few dozen matrices, so the first row need not be
+paid at every point; then an open point costs about two equilibrium points (an estimate, not coded).
+
+**Accuracy**, silicon, 40 stored bands, against every band: $\langle n\vert\Sigma_c\vert n\rangle$ of the valence top to
+0.3 meV; elements to other stored bands to 6 %; the high part (norm 0.27 eV) to 12 %, 10 % where
+nine tenths of it lie, 45 to 92 eV up. With the energy $E_n$ clipped to 0.2 eV inside the bands, so that no
+real axis is needed, the high part is off by 13 % at the valence top, 23 to 25 % for conduction states 2 to 3 eV up,
+20 % at the bottom of the valence band and 45 % at 7 eV. The clipped energy is meant for this block alone.
