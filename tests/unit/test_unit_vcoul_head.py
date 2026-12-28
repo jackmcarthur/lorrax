@@ -196,3 +196,35 @@ def test_minibz_body_head_holohedry_point_group_invariance():
     orbit_h = np.concatenate([half_hex @ kh, -(half_hex @ kh)], axis=0)
     vals_h = fn_hex(orbit_h)
     np.testing.assert_allclose(vals_h, vals_h[0], rtol=1.0e-13, atol=1.0e-14)
+
+
+def test_minibz_cell_nodes_bulk_and_slab_exactness():
+    """Pair test for ``vcoul.minibz_cell_nodes`` in 3D bulk and 2D slab cells."""
+    from vcoul import Bulk3D, CoulombGeometry, Slab2D, minibz_cell_nodes
+
+    # 3D simple cubic: exact cube integral of 1/q^2 over [-L/2, L/2]^3 is
+    # (1/L^2) * 12 * (pi/4 - (1/2) ln(1+sqrt(2)) ...); check normalization, dyad trace, and Bulk3D agreement.
+    a = 7.0
+    avec = np.eye(3) * a
+    bvec = 2.0 * np.pi * np.linalg.inv(avec).T
+    vol = float(abs(np.linalg.det(avec)))
+    kgrid = (2, 2, 2)
+    w, vw, vqq = minibz_cell_nodes(bvec, kgrid, slab=False, volume=vol)
+    assert np.isclose(w.sum(), 1.0, atol=1e-13)
+    assert np.isclose(np.einsum("j,jaa->", w, vqq), 8.0 * np.pi, rtol=1e-13)
+    geom_3d = CoulombGeometry(bvec=bvec, cell_volume=vol)
+    vc0_ref, _ = Bulk3D().q0_average(geom_3d, kgrid, epshead=1.0, analytic_sphere=True)
+    # vc0_ref is <8*pi/q^2>_cell (bare units); vw.sum() is <8*pi/q^2>_cell / volume.
+    np.testing.assert_allclose(vw.sum() * vol, float(np.real(vc0_ref)), rtol=2e-3)
+
+    # 2D hexagonal slab: matches exact Wigner-Seitz polygon Slab2D.q0_average.
+    avec_2d = np.array([[6.0, 0.0, 0.0], [-3.0, 3.0 * np.sqrt(3.0), 0.0], [0.0, 0.0, 24.0]])
+    bvec_2d = 2.0 * np.pi * np.linalg.inv(avec_2d).T
+    vol_2d = float(abs(np.linalg.det(avec_2d)))
+    kgrid_2d = (3, 3, 1)
+    w2, vw2, vqq2 = minibz_cell_nodes(bvec_2d, kgrid_2d, slab=True, volume=vol_2d)
+    assert np.isclose(w2.sum(), 1.0, atol=1e-13)
+    assert np.allclose(vqq2[:, 2, :], 0.0) and np.allclose(vqq2[:, :, 2], 0.0)
+    geom_2d = CoulombGeometry(bvec=bvec_2d, cell_volume=vol_2d)
+    vc0_slab, _ = Slab2D().q0_average(geom_2d, kgrid_2d, epshead=1.0)
+    np.testing.assert_allclose(vw2.sum() * vol_2d, float(np.real(vc0_slab)), rtol=1e-3)

@@ -35,47 +35,11 @@ from jax.sharding import NamedSharding
 from common import collectives
 
 from psp.vnl_ops import vnl_projector_gradient_program
+from vcoul import minibz_cell_nodes as cell_nodes
 
 from ..band_tail_crystal import everywhere, here
 from .kernel import _plane_waves_program
 from .planewaves import FACE, REP, ROWS, _compiled, at_points, combine, overlaps, row_products
-
-
-def cell_nodes(bvec, kgrid, *, slab: bool, volume: float) -> tuple:
-    """``(weight, v weight, v q q)`` of the directions (and lengths) ``q`` in the cell around Gamma.
-
-    The cell is the Wigner-Seitz cell of the reciprocal lattice ``bvec`` (rows, 1/bohr) over ``kgrid``.  In three
-    dimensions ``v q q`` depends on the direction alone, and the radial integrals are exact.  The weights with ``v``
-    include ``1/volume``.
-    """
-    fine = np.asarray(bvec, float) / np.asarray(kgrid, float)[:, None]
-    axes = 2 if slab else 3
-    n = np.stack(np.meshgrid(*[np.arange(-3, 4)] * axes, indexing="ij"), -1).reshape(-1, axes)
-    planes = n[np.any(n, axis=1)] @ fine[:axes]
-    half = 0.5 * np.sum(planes**2, axis=1)
-
-    def reach(u):
-        along = u @ planes.T
-        return np.min(np.where(along > 1.0e-12, half / np.maximum(along, 1.0e-12), np.inf), axis=1)
-    if not slab:                                                    # half of the sphere: q and -q are the same
-        (z, wz), phi = np.polynomial.legendre.leggauss(64), 2.0 * np.pi * (np.arange(128) + 0.5) / 128
-        z, wz, one = 0.5 * (z + 1.0), 0.5 * wz, np.ones(128)
-        s = np.sqrt(1.0 - z**2)
-        u = np.stack([np.outer(s, np.cos(phi)), np.outer(s, np.sin(phi)), np.outer(z, one)], -1).reshape(-1, 3)
-        r, solid = reach(u), np.outer(wz, one * 4.0 * np.pi / 128).reshape(-1)
-        cell = solid @ r**3 / 3.0
-        return (solid * r**3 / 3.0 / cell, 8.0 * np.pi * solid * r / cell / volume,
-                8.0 * np.pi * u[:, :, None] * u[:, None])
-    from vcoul import Slab2D
-    height = Slab2D._truncation_half_height_from_bvec(np.asarray(bvec, float))
-    phi, (x, wx) = np.pi * (np.arange(48) + 0.5) / 48, np.polynomial.legendre.leggauss(16)
-    u = np.stack([np.cos(phi), np.sin(phi), 0.0 * phi], -1)
-    r = reach(u)
-    q = 0.5 * (x[:, None] + 1.0) * r
-    area = (0.5 * wx[:, None] * r * q * 2.0 * np.pi / 48).reshape(-1)
-    q, u = q.reshape(-1), np.tile(u, (len(x), 1))
-    v = 8.0 * np.pi / q**2 * (1.0 - np.exp(-q * height))
-    return area / area.sum(), area * v / area.sum() / volume, (v * q**2)[:, None, None] * u[:, :, None] * u[:, None]
 
 
 def cell_slope(a, weight, dyads, logarithm: bool, xp=np) -> tuple:
