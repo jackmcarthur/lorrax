@@ -566,7 +566,7 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
                 return [(c_mat, False, 1.0)]
             return [(c_mat + 1.0j * mats.all_q(term.sin), False, 1.0)]
 
-        def act(self, halves, outer, f, g, table):
+        def act(self, halves, outer, f, g, table, **_kw):
             # Deterministic linear map from halves -> (inner=(t_bands, t_occ), y) on ROWS.
             scalars = [float(np.sum(np.asarray(h_m)).real) * 1e-2 for h_m in halves]
             t_b = [jnp.zeros_like(bands_orb.rows) for _ in g]
