@@ -567,7 +567,8 @@ def test_matrices_that_wait(cpu_mesh_2x2, roomy):
     np.testing.assert_array_equal(Joined(two, one, 0).n, 2)
 
 
-def test_waves_from_values_at_the_points(cpu_mesh_2x2):
+@pytest.mark.parametrize("spins", [1, 2])
+def test_waves_from_values_at_the_points(cpu_mesh_2x2, spins):
     """``<x|open> = sum_mu conj(x(r_mu)) Q(mu)`` for points between those of the grid."""
     from gw.forces.kernel import Kernel
     rng, mesh, grid, n_mu = np.random.default_rng(17), cpu_mesh_2x2, (4, 5, 6), 7
@@ -575,22 +576,27 @@ def test_waves_from_values_at_the_points(cpu_mesh_2x2):
     live = np.arange(9) < np.array([9, 6])[:, None]
     basis = NS(canonical_indices=rng.integers(0, 50, (n_mu, 3)), lattice=(50, 40, 60))
     r = basis.canonical_indices / np.asarray(basis.lattice)
-    x, q = _random(rng, 2, 4, 9) * live[:, None], _random(rng, 2, 3, n_mu)
+    x, q = _random(rng, 2, 4, 9 * spins) * np.tile(live, spins)[:, None], _random(rng, 2, 3, n_mu * spins)
     orbitals = NS(first=2, rows=x)                                  # the window starts one band higher
     p = _hermitian(rng, 2, 3, 3)
     kernel = Kernel("", 3, 0.0, 0.0, 0.0, 0.0, (2, 1, 1), p, q, None)
     opened = np.asarray(kernel.opened(orbitals, NS(grid=grid, k_crys=k, g=g, live=live), basis, mesh))
-    values = np.einsum("kng,kgm->knm", x, np.exp(2j * np.pi * (g + k[:, None]) @ r.T)) / np.sqrt(np.prod(grid))
+    values = np.einsum("knsg,kgm->knms", x.reshape(2, 4, spins, 9), np.exp(
+        2j * np.pi * (g + k[:, None]) @ r.T)).reshape(2, 4, -1) / np.sqrt(np.prod(grid))
     np.testing.assert_allclose(np.einsum("kmg,kng->kmn", x.conj(), opened)[:, :, 1:],
                                np.einsum("kmx,knx->kmn", values.conj(), q), atol=1e-12)
-    assert not opened[:, 0].any() and not opened[1, :, 6:].any()
+    assert not opened[:, 0].any() and not opened[1][:, np.tile(~live[1], spins)].any()
     weights = rng.normal(size=(2, 4))
     rest = np.pad(p, ((0, 0), (1, 0), (1, 0))) - weights[..., None] * np.eye(4)
     np.testing.assert_allclose(kernel.rest(orbitals, weights, mesh), rest, atol=1e-15)
 
 
-def test_products_on_the_grid_summed_over_k(cpu_mesh_2x2):
-    """``T_k = sum_q V_(k-q) A_q`` and ``Y_k = sum_q G_(k+q) A_q^*`` against sums over plane waves."""
+@pytest.mark.parametrize("spins", [1, 2])
+def test_products_on_the_grid_summed_over_k(cpu_mesh_2x2, spins):
+    """``T_k = sum_q V_(k-q) A_q`` and ``Y_k = sum_q G_(k+q) A_q^*`` against sums over plane waves.
+
+    Of spinors, every component at the point with every component of the function.
+    """
     rng, mesh, kgrid, n_mu = np.random.default_rng(12), cpu_mesh_2x2, (3, 1, 2), 4
     n_c = np.asarray(kgrid)
     m = np.stack(np.meshgrid(*map(np.arange, kgrid), indexing="ij"), -1).reshape(-1, 3)
@@ -605,8 +611,9 @@ def test_products_on_the_grid_summed_over_k(cpu_mesh_2x2):
     g, live = sphere(m, 1.6)
     q = m[[4, 0, 3]]                                                # a part of the grid
     q_g, q_live = sphere(q, 2.1)
-    spheres = pw.Spheres((9, 9, 9), kgrid, m / n_c, pw.grid_place(m / n_c, kgrid), g, live)
-    v, inner = (_random(rng, len(m), n_mu, g.shape[1]) * live[:, None] for _ in range(2))
+    spheres = pw.Spheres((9, 9, 9), kgrid, m / n_c, pw.grid_place(m / n_c, kgrid), g, live, spins=spins)
+    shape = len(m), n_mu, spins, spins, g.shape[1]                  # (k, point, its component, that of the function, G)
+    v, inner = (_random(rng, *shape) * live[:, None, None, None] for _ in range(2))
     a = _random(rng, len(q), n_mu, q_g.shape[1]) * q_live[:, None]
     # Every function on the integer momenta of the supercell.
     size = 2 * 8 * n_c + 1
@@ -627,28 +634,40 @@ def test_products_on_the_grid_summed_over_k(cpu_mesh_2x2):
             total += (a if sign > 0 else a.conj())[i, :, j, None, None, None] * np.roll(x, shift, axis=(1, 2, 3))
         return np.moveaxis(total[(slice(None), *cells(m, g))], 0, 1) * live[:, None]
     # Two terms: T = V A + 2 V' A and Y = G A^*, Y' = 2 G A^*.
+    v_rows, inner_rows = (_rows(x.reshape(len(m), n_mu * spins, -1), mesh) for x in (v, inner))
     found = pw.Convolution(spheres, q / n_c, q_g, q_live, mesh)(
-        [_rows(a, mesh)], [_rows(v, mesh), _rows(inner, mesh)], [_rows(inner, mesh)], ((0, 0, 0, 1.0), (0, 1, 0, 2.0)))
+        [_rows(a, mesh)], [v_rows, inner_rows], [inner_rows], ((0, 0, 0, 1.0), (0, 1, 0, 2.0)))
     for x, y, sign in ((found[0][0], v + 2.0 * inner, 1), (found[1][0], inner, -1), (found[1][1], 2.0 * inner, -1)):
-        np.testing.assert_allclose(x, product(spread(y, m, g, live), sign), atol=1e-11)
+        x = np.asarray(x).reshape(shape)
+        for i, j in np.ndindex(spins, spins):
+            np.testing.assert_allclose(x[:, :, i, j], product(spread(y[:, :, i, j], m, g, live), sign), atol=1e-11)
     with pytest.raises(ValueError, match="GATE forces_kgrid"):
         pw.grid_place(m / n_c + 0.1, kgrid)
 
 
-def _even_in_time(a, *waves):
-    """Entry 2 (k = 2/3) becomes the time-reversed entry 1, and entry 0 (Gamma) its own; ``waves``: axes of G."""
-    turned = np.conj(np.flip(a, waves))
+def _even_in_time(a, *waves, spins=1):
+    """Entry 2 (k = 2/3) becomes the time-reversed entry 1, and entry 0 (Gamma) its own; ``waves``: axes of G.
+
+    For ``spins = 2`` these axes run over both components, and time reversal is ``i sigma_y`` with the conjugate.
+    """
+    turned = np.conj(a)
+    for axis in waves:
+        n = a.shape[axis] // spins
+        turn = np.kron([[0.0, 1.0], [-1.0, 0.0]] if spins == 2 else [[1.0]], np.eye(n)[::-1])
+        turned = np.moveaxis(np.tensordot(turn, turned, (1, axis)), 0, axis)
     return np.stack([0.5 * (a[0] + turned[0]), a[1], turned[1]])
 
 
+@pytest.mark.parametrize("spins", [1, 2])
 @pytest.mark.parametrize("even", [False, True])
-def test_the_stored_bands_backwards(cpu_mesh_2x2, even):
+def test_the_stored_bands_backwards(cpu_mesh_2x2, even, spins):
     """``sum f(e_n) g(e_a) <a|F|n> Z <F n|a>`` when the Hamiltonian changes, for a crystal of 9 plane waves per k.
 
     All bands are stored and every point of the grid is an interpolation point, so nothing is left out.  With
-    time reversal one half of every complex term is enough.
+    time reversal one half of every complex term is enough.  The bands of spinors are Kramers pairs.
     """
-    rng, mesh, n_b, n_occ, times = np.random.default_rng(16), cpu_mesh_2x2, 9, 3, [0.7j, 1.1 + 0.4j]
+    rng, mesh, times = np.random.default_rng(16), cpu_mesh_2x2, [0.7j, 1.1 + 0.4j]
+    n_b, n_occ = 9 * spins, 3 * spins
     k = np.array([[0.0, 0, 0], [1 / 3, 0, 0], [2 / 3, 0, 0]])
     g = np.array([[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)]) - np.array([0, 0, 1])[:, None, None] * [1, 0, 0]
     r = np.stack(np.meshgrid(np.arange(8) / 8, np.arange(8) / 8, [0.0], indexing="ij"), -1).reshape(-1, 3)
@@ -657,18 +676,23 @@ def test_the_stored_bands_backwards(cpu_mesh_2x2, even):
     fields, h, d = _random(rng, 3, 64, 9), _hermitian(rng, 3, n_b, n_b), 0.1 * _hermitian(rng, 3, n_b, n_b)
     z = 0.01 * _hermitian(rng, 3, 7, 64, 64)                        # (q, channel, nu, nu)
     if even:
-        fields, h, d, z = _even_in_time(fields, 2), _even_in_time(h, 1, 2), _even_in_time(d, 1, 2), _even_in_time(z)
+        fields, z = _even_in_time(fields, 2), _even_in_time(z)
+        h, d = (_even_in_time(x, 1, 2, spins=spins) for x in (h, d))
     f_r, u = fields @ waves, np.linalg.eigh(h)[1]                   # (q, nu, r)
-    h = (u * np.array([-0.9, -0.4, -0.05, 0.1, 0.3, 0.5, 0.9, 1.4, 1.8])) @ _dagger(u)
+    h = (u * np.repeat([-0.9, -0.4, -0.05, 0.1, 0.3, 0.5, 0.9, 1.4, 1.8], spins)) @ _dagger(u)
+
+    def on_grid(c):
+        """Rows of coefficients at all points, components fastest."""
+        return np.moveaxis(c.reshape(*c.shape[:2], spins, 9) @ waves[:, None] / 8.0, 2, 3).reshape(*c.shape[:2], -1)
 
     def terms(e):
         return [*bands.response_terms(e, n_occ, times), *bands.power_terms(e, (np.arange(n_b) < n_occ) + 0.0 * e, 3)]
 
     def value(x):
         e, c = np.linalg.eigh(h + x * d)
-        psi, total = np.swapaxes(c, 1, 2) @ waves / 8.0, 0.0
+        psi, total = on_grid(np.swapaxes(c, 1, 2)).reshape(3, n_b, -1, spins), 0.0
         for q in range(3):
-            b = np.einsum("kar,vr,knr->kanv", psi[plus[:, q]].conj(), f_r[q], psi, optimize=True)
+            b = np.einsum("kars,vr,knrs->kanv", psi[plus[:, q]].conj(), f_r[q], psi, optimize=True)
             zb = np.einsum("kanv,cvw,kanw->ckan", b, z[q], b.conj(), optimize=True).real
             for t in terms(e):
                 pair = t.share * t.g[plus[:, q]][:, :, None] * t.f[:, None]
@@ -680,11 +704,11 @@ def test_the_stored_bands_backwards(cpu_mesh_2x2, even):
     def orbitals(count):
         on = np.minimum(np.arange(-(-count // 4) * 4), count - 1)
         rows = c[:, on] * (np.arange(len(on)) < count)[:, None]
-        return pw.Orbitals(_rows(rows, mesh), _face(rows @ waves / 8.0, mesh), e[:, on], 0, count)
+        return pw.Orbitals(_rows(rows, mesh), _face(on_grid(rows), mesh), e[:, on], 0, count)
     live, stored = np.ones((3, 9), bool), object.__new__(bands.StoredBands)
     stored.mesh, stored.chunk, stored.wide, stored.opposite = mesh, 5, 13, None
     stored.prep = NS(n_mu=64, even=even, fields=_rows(fields, mesh))
-    stored.spheres = pw.Spheres((8, 8, 1), (3, 1, 1), k, np.arange(3), g, live)
+    stored.spheres = pw.Spheres((8, 8, 1), (3, 1, 1), k, np.arange(3), g, live, spins=spins)
     stored.bands, stored.occupied = orbitals(n_b), orbitals(n_occ)
     stored.by_point = _face(np.swapaxes(np.asarray(stored.bands.points), 1, 2), mesh)
     stored.frame = _face(np.swapaxes(f_r, 1, 2), mesh)              # the fields at the points
@@ -740,6 +764,24 @@ def test_real_functions_take_the_short_way(cpu_mesh_2x2):
     for x, y in zip(act(True), act(False)):
         assert np.abs(y).max() > 0.1
         np.testing.assert_allclose(x, y, atol=1e-11 * np.abs(y).max())
+
+
+@pytest.mark.parametrize("spins", [1, 2])
+def test_one_atom_with_a_coupling_between_the_components(spins):
+    """``sum d_i Re <f| b^T C_m b |g>`` over the pull ``half basis^T``, ``f`` and ``g`` orbital or remainder."""
+    from gw import band_tail_moments as btm
+    from gw.forces import closure
+    rng, n_s, n_x, rank, n = np.random.default_rng(23), 11, 5, 4, 3
+    phi, b = _random(rng, 2, n, spins, n_s), rng.normal(size=(n_x, n_s))
+    c = _random(rng, 3, spins, spins, n_x, n_x) if spins == 2 else rng.normal(size=(3, 1, 1, n_x, n_x))
+    half, basis, shift = rng.normal(size=(n_s, 3, rank)), rng.normal(size=(n_s, rank)), jnp.asarray(rng.uniform(size=n))
+    d, parts = btm._pair_coefficients(shift), jnp.asarray(np.moveaxis(np.concatenate([phi.real, phi.imag], 2), 2, 0))
+    found = closure._atom_value(parts, jnp.einsum("puns,xs,sr->punxr", parts, b, basis), jnp.asarray(b),
+                                closure._real_coupling(jnp.asarray(c)), jnp.asarray(half), d)
+    each = np.einsum("unis,xs,mijxy,yt,vnjt,skr,tr->kmuvn", phi.conj(), b, c, b, phi, half, basis, optimize=True).real
+    exact = sum(np.asarray(d[i, 0]) * x[0, 0] + np.asarray(d[i, 1]) * (x[0, 1] + x[1, 0]) + np.asarray(d[i, 2]) * x[1, 1]
+                for i, x in enumerate(each[k - 1, m - 1] for k, m in btm._POWERS))
+    np.testing.assert_allclose(found, exact, rtol=1e-12)
 
 
 # ---------------------------------------------------------------------------

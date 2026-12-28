@@ -38,7 +38,7 @@ class Kernel:
     direct: float
     kgrid: tuple
     density_matrix: np.ndarray          # (n_k, n, n): dOmega = sum P[m, n] <n|dH|m>
-    slope: np.ndarray                   # (n_k, n, mu): Q, in the order of the centroid file
+    slope: np.ndarray                   # (n_k, n, mu): Q, points as in the centroid file, components fastest
     virial: np.ndarray                  # (n_k, n): Re <psi_n|Q_n>
 
     @property
@@ -93,11 +93,12 @@ def _to_momenta_program(mesh):
 
 @lru_cache(maxsize=2)
 def _plane_waves_program(mesh):
-    """``sum_mu values[n, mu] exp(-2 pi i (k + G) r_mu)``, the adjoint of the values at the points."""
+    """``sum_mu values[n, mu] exp(-2 pi i (k + G) r_mu)``, the adjoint of the values at the points; by component."""
     from runtime.tiles import tile_units
 
     def local(values, waves, live, points):
-        n = values.shape[2]
+        n, shape = len(points), values.shape
+        values = jnp.swapaxes(values.reshape(*shape[:2], n, -1), 2, 3).reshape(len(values), -1, n)
         few = tile_units(16.0 * 3 * waves.shape[1], n, balanced=True)
         tiles = jnp.pad(points, ((0, -n % few), (0, 0))).reshape(-1, few, 3)
 
@@ -108,7 +109,7 @@ def _plane_waves_program(mesh):
             def add(total, tile):
                 return total + tile[0] @ jnp.exp(-2.0j * jnp.pi * (tile[1] @ g.T)), None
             return on * lax.scan(add, jnp.zeros((v.shape[1], len(g)), v.dtype), (v, tiles), unroll=1)[0]
-        return lax.map(at_k, (values, waves, live))
+        return lax.map(at_k, (values, waves, live)).reshape(*shape[:2], -1)
     return _compiled(mesh, local, (ROWS, REP, REP, REP), ROWS)
 
 
@@ -130,5 +131,5 @@ def read_kernel(path: str, k_crys, mesh) -> Kernel | None:
     numbers, first, kgrid, k, p, slope, virial = found
     d = np.asarray(k_crys)[:, None] - k[None]
     at = np.abs(d - np.rint(d)).max(axis=2).argmin(axis=1)          # read_weights has checked that the grids agree
-    return Kernel(path, first, **numbers, kgrid=kgrid, density_matrix=p[at], slope=slope[at][:, :, 0],
-                  virial=virial[at])
+    return Kernel(path, first, **numbers, kgrid=kgrid, density_matrix=p[at], virial=virial[at],
+                  slope=np.swapaxes(slope[at], 2, 3).reshape(*slope.shape[:2], -1))

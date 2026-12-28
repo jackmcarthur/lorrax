@@ -156,7 +156,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
             "of E_c[RPA]": -out["rpa_correlation"]}, (
             "Forces of the RPA energy at the PBE orbitals, eV/Angstrom: E_DFT - E_xc + E_x + E_c.",
             "Not in the file: the forces of the DFT run itself.",
-            f"E_c = {e_c * RYD_TO_EV:.6f} eV per cell, E_x = {e_x * RYD_TO_EV:.6f} eV without its "
+            f"E_c = {e_c * RYD_TO_EV:.8f} eV per cell, E_x = {e_x * RYD_TO_EV:.8f} eV without its "
             "q + G = 0 term", "The cell around q = 0, for E_x and E_c together, "
             + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
                else "is left out: head_correction = off"), note))

@@ -64,32 +64,37 @@ def _hamiltonian_program(mesh, plan):
     def local(rows, kinetic, v, g, z, coupling, live):
         def one(args):
             c, t, g, z, live = args
-            return apply_H_k_batched(c[:, None], t, v, *g.T, z, coupling, live, sphere_tx=plan)[:, 0]
+            return apply_H_k_batched(c.reshape(len(c), -1, len(g)), t, v, *g.T, z, coupling, live,
+                                     sphere_tx=plan).reshape(c.shape)
         return lax.map(one, (rows, kinetic, g, z, live))
     return _compiled(mesh, local, (ROWS, *([REP] * 6)), ROWS)
 
 
 @lru_cache(maxsize=2)
 def _grid_programs(mesh, plan):
-    """``to_grid(rows)``, ``times(psi, v)`` = ``v psi`` as rows and ``density(psi, rows)`` ``(n_r,)``."""
+    """``to_grid(rows)``, ``times(psi, v)`` = ``v psi`` as rows and ``density(psi, rows)`` ``(n_r,)``.
+
+    On the grid, too, the components of an orbital stand one after the other.
+    """
     from lxkit import ordered_psum
     from runtime.tiles import static_cap_bytes, tile_units
     n_r = int(np.prod(plan.fft_grid))
 
     def grid_of(c, index):
-        return plan.to_rbox(c, index, norm="ortho", compact_index=True).reshape(len(c), n_r)
+        return plan.to_rbox(c.reshape(-1, len(index)), index, norm="ortho", compact_index=True).reshape(len(c), -1)
 
     def to_grid(rows, index):
         return lax.map(lambda x: grid_of(*x), (rows, index))
 
     def times(psi, v, index):
-        return lax.map(lambda x: plan.from_rbox((v * x[0]).reshape(-1, *plan.fft_grid), x[1], norm="ortho",
-                                                compact_index=True), (psi, index))
+        return lax.map(lambda x: plan.from_rbox(
+            (v * x[0].reshape(-1, n_r)).reshape(-1, *plan.fft_grid), x[1], norm="ortho",
+            compact_index=True).reshape(len(x[0]), -1), (psi, index))
 
     def density(left, right, index):
         """``w`` with ``sum_n 2 Re <left_n|V|right_n> = sum_r w V``; rows, or values on the grid."""
-        n = right.shape[1]
-        few = tile_units(16.0 * 4 * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.1))
+        n, spins = right.shape[1], right.shape[2] // index.shape[1]
+        few = tile_units(16.0 * 4 * spins * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.1))
 
         def cut(a):
             a = jnp.pad(a, ((0, 0), (0, -n % few), (0, 0)))
@@ -97,8 +102,8 @@ def _grid_programs(mesh, plan):
 
         def add(total, args):
             a, b, ix = args
-            a, b = (x if x.shape[1] == n_r else grid_of(x, ix) for x in (a, b))
-            return total + jnp.sum(a.real * b.real + a.imag * b.imag, axis=0), None
+            a, b = (x if x.shape[1] == spins * n_r else grid_of(x, ix) for x in (a, b))
+            return total + jnp.sum((a.real * b.real + a.imag * b.imag).reshape(-1, n_r), axis=0), None
         total, _ = lax.scan(add, jnp.zeros(n_r), (
             cut(left), cut(right), jnp.repeat(index, -(-n // few), axis=0)), unroll=1)
         return 2.0 * ordered_psum(total, ("x", "y"))
@@ -119,12 +124,13 @@ def _projector_program(mesh, n_atoms: int):
         def one_k(total, args):
             a, b, z_a, z_b, k = args
 
-            def coefficients(x, z):                                 # (4, R, n): with 1 and i (k + G)
+            def coefficients(x, z):                                 # (4, R, n, spin): with 1 and i (k + G)
+                x = x.reshape(len(x), -1, len(k))
                 moved = jnp.stack([x] + [1.0j * k[:, i] * x for i in range(3)])
-                return jnp.einsum("rg,cng->crn", jnp.conj(z), moved)
+                return jnp.einsum("rg,cnsg->crns", jnp.conj(z), moved)
             a, b = coefficients(a, z_a), coefficients(b, z_b)
-            b = apply_projector_coupling_rns(b[..., None], coupling)[..., 0]
-            per_row = 2.0 * jnp.sum(jnp.conj(a[1:]) * b[0] + jnp.conj(a[0]) * b[1:], axis=2).real
+            b = apply_projector_coupling_rns(b, coupling)
+            per_row = 2.0 * jnp.sum(jnp.conj(a[1:]) * b[0] + jnp.conj(a[0]) * b[1:], axis=(2, 3)).real
             return total + jax.ops.segment_sum(per_row.T, atom, n_atoms), None
         total, _ = lax.scan(one_k, jnp.zeros((n_atoms, 3)), (left, right, z_left, z_right, momentum), unroll=1)
         return ordered_psum(total, ("x", "y"))
@@ -139,7 +145,9 @@ def _inverse_program(mesh):
     def local(rows, kinetic, live):
         def one(args):
             c, t, live = args
-            return tpa_preconditioner_diag(t, compute_per_band_kinetic(c[:, None], t))[:, 0] * live
+            c = c.reshape(len(c), -1, len(t))
+            inverse = tpa_preconditioner_diag(t, compute_per_band_kinetic(c, t)) * live
+            return jnp.broadcast_to(inverse, c.shape).reshape(len(c), -1)
         return lax.map(one, (rows, kinetic, live))
     return _compiled(mesh, local, (ROWS, REP, REP), ROWS)
 
@@ -210,7 +218,7 @@ class MeanField:
         self.species = extract_species(pseudos)
         self.slab = int(dft_sys_dim(wfn, fallback=int(prep.meta.sys_dim))) == 2
         # Up to the density cutoff: the closure needs the projectors there.
-        self.setup = build_vnl_setup(wfn, pseudos=pseudos, nspinor=1, derivatives=head_wanted(config),
+        self.setup = build_vnl_setup(wfn, pseudos=pseudos, nspinor=spheres.spins, derivatives=head_wanted(config),
                                      species_list=self.species, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
         if int(self.setup.total_R) == 0:
             raise ValueError(
@@ -224,6 +232,9 @@ class MeanField:
             np.asarray(build_vnl_kdata_traced(jnp.asarray(k_c), jnp.asarray(g_k, jnp.int32), self.setup).Z
                        * live) for g_k, k_c, live in zip(g, k, spheres.live)])
         self.kinetic, self.live = put(jnp.stack(kinetic)), put(spheres.live)
+        #: Close to ``(H - e)^-1`` for short waves, and never large; for rows of any orbitals.
+        self.short_waves = put(np.tile(np.where(spheres.live, 1.0 / (np.stack(kinetic) + 1.0), 0.0),
+                                       (1, spheres.spins))[:, None])
         self.g, self.coupling = put(g.astype(np.int32)), jax.tree.map(put, preferred_coupling(self.setup))
         self.momentum = put((g + k[:, None]) @ np.asarray(self.setup.B))
         self.plan = SphereBoxPlan.from_gvecs_3d(g, self.grid, mask=spheres.live)

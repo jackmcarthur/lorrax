@@ -169,7 +169,8 @@ class StoredBands:
         # Points at a time for one term, which holds five functions per point: a tenth of the memory for these.  A
         # second set overlaps with them, and the work space of the products comes on top.
         n_k, per_rank = len(spheres.k_crys), prep.n_mu // self.mesh.size
-        fields, others = 16.0 * prep.n_q * prep.fields.shape[2], 16.0 * 4 * n_k * spheres.g.shape[1]
+        fields = 16.0 * prep.n_q * prep.fields.shape[2]
+        others = 16.0 * 4 * n_k * spheres.spins**2 * spheres.g.shape[1]
         self.chunk = max(1, min(per_rank, int(0.1 * prep.device_budget / (fields + others))))
         #: Points at a time for the product with the fields, which sends all of them around.
         self.wide = max(1, int(0.1 * prep.device_budget / fields))
@@ -187,7 +188,7 @@ class StoredBands:
         then everything between the orbitals and the results is real.
         """
         mesh, bands, per_rank, total = self.mesh, self.bands, self.prep.n_mu // self.mesh.size, None
-        real = not jnp.iscomplexobj(halves[0])
+        real, spins = self.opposite is not None and not jnp.iscomplexobj(halves[0]), self.spheres.spins
         # Points at a time: real rows take half the room, and of five functions per point one is a potential.
         room, n = 2 if real else 1, len(halves) + 2 * len(f) + 2 * len(g)
         chunk = max(1, min(per_rank, room * 5 * self.chunk // n))
@@ -207,12 +208,12 @@ class StoredBands:
         for start in range(0, per_rank, chunk):
             count, inside = min(chunk, per_rank - start), start % wide
 
-            def cut(a, axis, start=start, count=count):
-                return part(a, axis, start, count, mesh)
+            def cut(a, axis, start=start, count=count, each=spins):
+                return part(a, axis, start * each, count * each, mesh)
             if inside == 0:
                 potentials = None                                   # frees the last ones first
                 potentials = self._potentials(
-                    [cut(half, 1, count=min(wide, per_rank - start)) for half in halves], real)
+                    [cut(half, 1, count=min(wide, per_rank - start), each=1) for half in halves], real)
             inner, final = cut(outer.by_point, 1), cut(self.by_point, 1)
             t, y = self.convolution([piece(x, inside, count, mesh) for x in potentials],
                                     sums(outer.orbitals, inner, [np.conj(x) for x in f]), sums(bands, final, g), table)

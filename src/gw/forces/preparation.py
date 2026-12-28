@@ -184,11 +184,6 @@ class Preparation:
 
     def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None):
         from symmetry_maps import QirrOperator
-        if int(wfn.nspinor) != 1:
-            raise ValueError(
-                "GATE forces_scalar: got: orbitals with two spinor components; want: nspinor = 1; why: the "
-                "products of varied orbitals are written for one component; fix: a WFN without spin-orbit "
-                "coupling.")
         self.wfns, self.wfn, self.meta, self.config, self.mesh = wfns, wfn, meta, config, mesh_xy
         self.sym, self.device_budget = sym, float(device_budget_bytes())
         op, self.qids = QirrOperator.of(V_q), np.asarray(sym.q_irr_full_idx, np.int64)
@@ -317,7 +312,7 @@ class Preparation:
                     self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
                 self.fields = update_q_span(self.fields, f, iq, mesh)
             self.frame.put(0, rows, frame["h_sub"])
-        if self.real.all():                                         # real functions: half the room, real products
+        if self.real.all() and int(self.wfn.nspinor) == 1:          # half the room, real products; spinors stay complex
             self.fields = _real_rows_program()(self.fields)
         self.lap("fields and closure moments", self.fields)
 

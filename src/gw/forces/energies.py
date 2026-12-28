@@ -350,15 +350,10 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
     chi = combine(collectives.transpose_xy(a, mesh), bands.rows, mesh)
     above, steps = conjugate_gradients(
         lambda x: back.outside(work.field.shifted(x, own)), -1.0 * back.outside(outer.open),
-        lambda r: back.outside(r * _kinetic_inverse(work.field, own)), mesh,
+        lambda r: back.outside(r * work.field.short_waves), mesh,
         what="mixing of the carriers with bands above the stored ones")
     work.prep.receipt["steps_above"] = steps
     return (chi + above) * jnp.asarray(live)[None, :, None]
-
-
-def _kinetic_inverse(field: MeanField, orbitals):
-    """Close to ``(H - e)^-1`` for short waves, and never large."""
-    return jnp.where(field.live, 1.0 / (field.kinetic + 1.0), 0.0)[:, None]
 
 
 def _follow_kernel(work: Workspace, kernel: Kernel, outer: Outer, own) -> None:

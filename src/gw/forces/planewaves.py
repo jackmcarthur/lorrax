@@ -8,6 +8,10 @@ Its rows ``n`` are split over the whole mesh.  A matrix between two such sets is
 * :func:`overlaps`    ``A[m, n] = <x_m | y_n>``                    (one GEMM);
 * :class:`Convolution` products on the FFT grid summed over k, without communication.
 
+**Spinors.**  The two components of an orbital stand one after the other in its row, so ``n_G`` counts both.  Its values
+at the points run over (point, component), the component fastest: two columns, or two functions, belong to a point.
+Fields and matrices between points have no spin.
+
 No rank holds more rows than its own, apart from the chunk of plane waves a product works on.
 
 **Real functions.**  Where every k and q equals its opposite, as in a large cell at Gamma, the fields and all sums over
@@ -203,15 +207,16 @@ class Spheres:
     place: np.ndarray                   # (n_k,) flat position on the k grid
     g: np.ndarray                       # (n_k, n_G, 3); pads zero
     live: np.ndarray                    # (n_k, n_G)
-    partner: np.ndarray | None = None   # (n_k, n_G) place of -G - 2k, if every k is its own opposite
+    partner: np.ndarray | None = None   # (n_k, n_G) place of -G - 2k, if every k is its own opposite; not for spinors
+    spins: int = 1                      # components of an orbital
 
 
 @dataclass(frozen=True)
 class Orbitals:
     """Bands ``first .. first + count - 1`` of every k, padded to a multiple of the ranks."""
 
-    rows: jax.Array                     # (n_k, n, n_G)
-    points: jax.Array                   # (n_k, n, mu): values at the interpolation points
+    rows: jax.Array                     # (n_k, n, n_G), n_G of all components
+    points: jax.Array                   # (n_k, n, mu): values at the interpolation points, components fastest
     energy: np.ndarray                  # (n_k, n) Ry from the top of the valence bands
     first: int
     count: int
@@ -257,26 +262,29 @@ def read_spheres(wfn, meta) -> Spheres:
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     k, g = np.asarray(wfn.kvecs(k="full_bz"), float), np.asarray(wfn.gvecs(k="full_bz"))
     live = np.arange(g.shape[1])[None] < np.asarray(wfn.ngk_valid(k="full_bz"))[:, None]
-    grid, g = tuple(int(n) for n in meta.fft_grid), np.where(live[..., None], g, 0)
-    return Spheres(grid, kgrid, k, grid_place(k, kgrid), g, live, partners(k, g, live, grid))
+    grid, g, spins = tuple(int(n) for n in meta.fft_grid), np.where(live[..., None], g, 0), int(wfn.nspinor)
+    return Spheres(grid, kgrid, k, grid_place(k, kgrid), g, live,
+                   partners(k, g, live, grid) if spins == 1 else None, spins)
 
 
 @lru_cache(maxsize=2)
-def _points_program(mesh, plan, lattice):
+def _points_program(mesh, plan, lattice, spins: int):
     """Values at the interpolation points as a face, from rows of coefficients."""
     from lxkit import all_to_all
     from runtime.tiles import tile_units
 
     def local(rows, index, k_crys, points, mask):
-        n_k, n, n_g = rows.shape
+        n_k, n, n_g = len(rows), rows.shape[1] * spins, index.shape[1]
         few = tile_units(16.0 * 3 * plan.full_size, n, balanced=True)
 
         def at_k(args):
             c, ix, k = args
-            c = jnp.pad(c, ((0, -n % few), (0, 0))).reshape(-1, few, n_g)
+            c = jnp.pad(c.reshape(n, n_g), ((0, -n % few), (0, 0))).reshape(-1, few, n_g)
             return lax.map(lambda x: plan.to_points(x, ix, r_mu=points, lattice=lattice, kvecs_frac=k,
                                                     compact_index=True), c).reshape(-1, len(points))[:n]
-        return all_to_all(lax.map(at_k, (rows, index, k_crys)) * mask, "y", split_axis=2, concat_axis=1, tiled=True)
+        out = (lax.map(at_k, (rows, index, k_crys)) * mask).reshape(n_k, -1, spins, len(points))
+        return all_to_all(jnp.swapaxes(out, 2, 3).reshape(n_k, -1, len(points) * spins), "y", split_axis=2,
+                          concat_axis=1, tiled=True)
     return _compiled(mesh, local, (ROWS, REP, REP, REP, REP), FACE)
 
 
@@ -289,7 +297,7 @@ def at_points(rows, spheres: Spheres, meta, mesh):
     flat = np.ravel_multi_index(tuple(np.moveaxis(spheres.g % np.asarray(spheres.grid), -1, 0)), spheres.grid)
     index = plan.compact_box_index_np(np.where(
         spheres.live, flat, plan.full_size + np.arange(flat.shape[1])))
-    return _points_program(mesh, plan, tuple(int(n) for n in basis.lattice))(rows, *(everywhere(a, mesh) for a in (
+    return _points_program(mesh, plan, tuple(int(n) for n in basis.lattice), spheres.spins)(rows, *(everywhere(a, mesh) for a in (
         index, spheres.k_crys, np.asarray(basis.packed_indices, np.int32), np.asarray(basis.active_mask, float))))
 
 
@@ -300,10 +308,10 @@ def load_orbitals(wfn, spheres: Spheres, energy, bands: tuple, meta, mesh) -> Or
     ranks, rank = int(mesh.size), int(process_rank())
     size = -(-count // ranks)
     lo, hi = (min(r * size, count) for r in (rank, rank + 1))
-    own = np.zeros((len(spheres.k_crys), size, spheres.g.shape[1]), np.complex128)
+    own = np.zeros((len(spheres.k_crys), size, spheres.spins * spheres.g.shape[1]), np.complex128)
     if hi > lo:
         own[:, :hi - lo] = np.asarray(wfn.load_process_local(
-            bands=(first + lo, first + hi), k="full_bz", as_numpy=True))[:, :, 0]
+            bands=(first + lo, first + hi), k="full_bz", as_numpy=True)).reshape(len(own), hi - lo, -1)
     rows = put_local_device_shards((len(own), size * ranks, own.shape[2]),
                                    NamedSharding(mesh, ROWS),
                                    [(mesh.local_devices[0], jnp.asarray(own))])
@@ -317,7 +325,7 @@ def load_orbitals(wfn, spheres: Spheres, energy, bands: tuple, meta, mesh) -> Or
 # ---------------------------------------------------------------------------
 
 @lru_cache(maxsize=4)
-def _convolution_program(mesh, orbital_plan, field_plan, kgrid, table: tuple, real: bool):
+def _convolution_program(mesh, orbital_plan, field_plan, kgrid, spins: int, table: tuple, real: bool):
     """``real``: all rows are real ones, and points in pairs are real and imaginary part of one function."""
     from common.fft_helpers import make_local_kfft_klead
     from runtime.tiles import static_cap_bytes, tile_units
@@ -325,16 +333,18 @@ def _convolution_program(mesh, orbital_plan, field_plan, kgrid, table: tuple, re
     n_r = int(np.prod(grid))
     to_cells = make_local_kfft_klead(mesh, kgrid, kind="ifftn", norm="forward")
     to_momenta = make_local_kfft_klead(mesh, kgrid, kind="fftn", norm="forward")
+    pairs = spins**2                                                # functions per point: its component times theirs
 
     def local(fields, inner, outer, waves, spheres):
-        n, many = inner[0].shape[1], 2 if real else 1
+        n, many = fields[0].shape[1], 2 if real else 1
         # The functions on the grid of every k, one result, and the work space of the transforms.
-        each = 16.0 * (2 * (len(fields) + len(inner) + len(outer)) + 1) * n_k * n_r
+        each = 16.0 * (2 * (len(fields) + pairs * (len(inner) + len(outer))) + pairs) * n_k * n_r
         few = many * tile_units(each, -(-n // many), balanced=True, cap_bytes=static_cap_bytes(0.1))
 
         def on_lattice(c, tables, plan):
             """Bloch functions ``(k, point, G)`` on the grid points of all cells of the supercell."""
             index, phase, place, partner = tables
+            c = c.reshape(len(c), -1, index.shape[1])
             c = jax.vmap(_pair_real)(c, partner) if real else c
             u = plan.compact_to_rbox(plan.scatter_to_compact(c, index, compact_index=True),
                                      norm="forward").reshape(*c.shape[:2], n_r) * phase[:, None]
@@ -347,15 +357,15 @@ def _convolution_program(mesh, orbital_plan, field_plan, kgrid, table: tuple, re
             u = to_momenta(psi)[place] * jnp.conj(phase)[:, None]
             box = orbital_plan.rbox_to_compact(u.reshape(*u.shape[:2], *grid), norm="forward")
             c = orbital_plan.gather_from_compact(box, index, compact_index=True)
-            return jax.vmap(_unpair)(c, partner) if real else c
+            return (jax.vmap(_unpair)(c, partner) if real else c).reshape(len(c), few, -1)
 
         def times(psi, a, conj):
             if real:
                 return lax.complex(psi.real * a.real, psi.imag * a.imag)
-            return psi * (jnp.conj(a) if conj else a)
+            return (psi.reshape(len(psi), -1, pairs, n_r) * (jnp.conj(a) if conj else a)[:, :, None]).reshape(psi.shape)
 
-        def cut(x):
-            x = jnp.pad(x, ((0, 0), (0, -n % few), (0, 0)))
+        def cut(x):                                                 # all functions of a few points
+            x = jnp.pad(x.reshape(len(x), n, -1), ((0, 0), (0, -n % few), (0, 0)))
             return jnp.moveaxis(x.reshape(x.shape[0], -1, few, x.shape[2]), 1, 0)
 
         def one(args):
@@ -366,7 +376,8 @@ def _convolution_program(mesh, orbital_plan, field_plan, kgrid, table: tuple, re
                     [back(sum(w * times(g[j], a[c], True) for c, to, j, w in table if to == i))
                      for i in range(len(v))])
         out = lax.map(one, jax.tree.map(cut, (fields, inner, outer)))
-        return jax.tree.map(lambda x: jnp.moveaxis(x, 0, 1).reshape(x.shape[1], -1, x.shape[3])[:, :n], out)
+        return jax.tree.map(lambda x: jnp.moveaxis(x, 0, 1).reshape(x.shape[1], -1, x.shape[3])[:, :n].reshape(
+            x.shape[1], n * spins, -1), out)
     return _compiled(mesh, local, (ROWS, ROWS, ROWS, REP, REP), (ROWS, ROWS))
 
 
@@ -374,8 +385,8 @@ class Convolution:
     """``T_k(r) = sum_q V_(k-q)(r) A_q(r)`` and ``Y_k(r) = sum_q G_(k+q)(r) A_q(r)^*``, summed over terms.
 
     ``A`` ``(n_q, mu, n_G)`` are potentials, one per interpolation point and q; ``V`` and ``G``
-    ``(n_k, mu, n_G)`` orbital sums with that point as second argument.  ``T`` and ``Y`` come back on
-    the spheres of the orbitals.  The q may be a part of the grid.  Real rows in give real rows back.
+    ``(n_k, mu, n_G)`` orbital sums with that point as second argument, for spinors with its component, and the field
+    multiplies all components alike.  ``T`` and ``Y`` come back on the spheres of the orbitals.  The q may be a part of the grid.  Real rows in give real rows back.
     A term ``(c, i, j, w)`` adds ``w V_i A_c`` to ``T_j`` and ``w G_j A_c^*`` to ``Y_i``.
     """
 
@@ -398,7 +409,7 @@ class Convolution:
         self.grid = grid
         orbital_plan, self.spheres = tables(spheres.k_crys, spheres.g, spheres.live)
         field_plan, self.waves = tables(q_crys, q_g, q_live)
-        self.program = partial(_convolution_program, mesh, orbital_plan, field_plan, spheres.kgrid)
+        self.program = partial(_convolution_program, mesh, orbital_plan, field_plan, spheres.kgrid, spheres.spins)
 
     def __call__(self, fields, inner, outer, table) -> tuple:
         """The lists ``(T, Y)`` from those of ``A, V, G``."""

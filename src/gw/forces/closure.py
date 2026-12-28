@@ -113,17 +113,30 @@ def _summed_half_program(mesh, grid):
     return _compiled(mesh, local, (btf._ACC, *([REP] * 4)), REP)
 
 
+def _real_coupling(c):
+    """``C`` ``(3, s, t, x, y)`` between real numbers: ``Re sum conj(f_s) C_st g_t = sum f_P C'_PQ g_Q``.
+
+    ``P`` runs over the real parts of all components, then the imaginary ones.  Without spin ``C`` is real and both
+    parts have the same: ``(3, 1, 1, x, y)``.
+    """
+    if c.shape[1] == 1:
+        return c.real
+    return jnp.concatenate([jnp.concatenate([c.real, -c.imag], axis=2),
+                            jnp.concatenate([c.imag, c.real], axis=2)], axis=1)
+
+
 def _atom_value(phi, right, b, c, half, d):
     """The nonlocal part of ``value`` of a few orbitals from one atom ``(n,)``.
 
-    ``phi`` ``(p, 2, n, s)``: real and imaginary part (``p``) of the orbital and of the remainder ``(H - e) psi`` on
-    its sphere; ``b`` ``(x, s)`` and ``c`` ``(3, x, y)`` the projector powers; ``right`` ``(p, 2, n, x, r)``: ``phi b``
-    in the basis, held fixed; ``half`` ``(s, 3, r)``; ``d`` :func:`gw.band_tail_moments._pair_coefficients`.  Both legs
-    are the same, so changes of the first one count twice.
+    ``phi`` ``(p, 2, n, s)``: real and imaginary part (``p``) of all components of the orbital and of the remainder
+    ``(H - e) psi`` on its sphere; ``b`` ``(x, s)`` and ``c`` (:func:`_real_coupling`) the projector powers; ``right``
+    ``(p, 2, n, x, r)``: ``phi b`` in the basis, held fixed; ``half`` ``(s, 3, r)``; ``d``
+    :func:`gw.band_tail_moments._pair_coefficients`.  Both legs are the same, so changes of the first one count twice.
     """
     def twice(x):
         return 2.0 * x - lax.stop_gradient(x)
-    turned = jnp.einsum("mxy,punyr->pmunxr", c, right)
+    turned = jnp.einsum("mPQxy,qQunyr->qPmunxr", c, right.reshape(-1, c.shape[2], *right.shape[1:]))
+    turned = turned.reshape(-1, *turned.shape[2:])
     left = jnp.einsum("puns,xs->punxs", twice(phi), b) + jnp.einsum(
         "puns,xs->punxs", lax.stop_gradient(phi), twice(b) - b)     # added before the one large product
     form = jnp.einsum("punxkr,pmvnxr->kmuvn", jnp.einsum("punxs,skr->punxkr", left, half), turned)
@@ -138,20 +151,21 @@ def _closure_program(mesh, grid):
     n_r = int(np.prod(grid))
 
     def local(rows, index, k_crys, energy, weight, ham, table, half, atoms, b, c, e_ref):
-        n_k, n, n_g = rows.shape
+        (n_k, n, n_g), spins = rows.shape, ham.projectors.coupling.shape[1]
         own = lax.axis_index(("x", "y")) * n + jnp.arange(n)
         # The functions of one orbital, their derivatives and the slope of those.
-        few = tile_units(16.0 * 20 * btm.N_ORB * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.25))
+        few = tile_units(16.0 * 20 * btm.N_ORB * spins * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.25))
 
         def one(total, args):
             coeff, e, w, k, ix = args
             phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", atoms.position, k))
 
             def functions(coeff, e, v, beta):
-                g = btm.orbital_functions(coeff[:, None], ix, k, e, ham._replace(
+                g = btm.orbital_functions(coeff.reshape(len(coeff), spins, -1), ix, k, e, ham._replace(
                     v_scf=v, projectors=replace(ham.projectors, beta=beta)))
-                phi = jnp.stack([g[0], btm.remainder(g)])[:, :, 0][..., atoms.index] * phase
-                return g, jnp.moveaxis(jnp.stack([phi.real, phi.imag]), 3, 0)    # (atom, p, 2, n, s)
+                phi = jnp.stack([g[0], btm.remainder(g)])[..., atoms.index] * phase
+                phi = jnp.concatenate([phi.real, phi.imag], axis=2)
+                return g, jnp.transpose(phi, (3, 2, 0, 1, 4))       # (atom, p, 2, n, s)
 
             def value(coeff, e, v, beta, b, c, right):
                 g, phi = functions(coeff, e, v, beta)
@@ -193,7 +207,7 @@ def _powers_program(grid):
 
     def powers(z, v, cells, t, index, count, coupling):
         b, c = step(z[None], z[None], cells, cells, t, v, index[None], count[None], coupling[None])
-        return b[0].real, c[0, :, 0, 0].real
+        return b[0].real, _real_coupling(c[0])
 
     @jax.jit
     def backward(z, v, b_bar, c_bar, momentum, *args):

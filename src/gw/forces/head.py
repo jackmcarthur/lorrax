@@ -139,12 +139,13 @@ def _backward_program(mesh, n_occ: int):
 
 
 @lru_cache(maxsize=2)
-def _point_sum_program(mesh):
-    """``sum_kn a_n(mu) b_n(mu)`` at every interpolation point."""
+def _point_sum_program(mesh, spins: int):
+    """``sum_kn a_n(mu) b_n(mu)`` at every interpolation point, summed over the components."""
     from lxkit import ordered_psum
 
     def local(a, b):
-        return lax.all_gather(ordered_psum(jnp.sum(a * b, axis=(0, 1)), "x"), "y", tiled=True)
+        own = jnp.sum(jnp.sum(a * b, axis=(0, 1)).reshape(-1, spins), axis=1)
+        return lax.all_gather(ordered_psum(own, "x"), "y", tiled=True)
     return _compiled(mesh, local, (FACE, FACE), REP)
 
 
@@ -160,10 +161,11 @@ def _row_sum_program(mesh):
 
 
 @lru_cache(maxsize=2)
-def _times_points_program(mesh):
+def _times_points_program(mesh, spins: int):
+    """``a_n(mu) u(mu)``, all components alike."""
     def local(a, u):
-        n = a.shape[2]
-        return a * lax.dynamic_slice_in_dim(u, lax.axis_index("y") * n, n)
+        n = a.shape[2] // spins
+        return a * jnp.repeat(lax.dynamic_slice_in_dim(u, lax.axis_index("y") * n, n), spins)
     return _compiled(mesh, local, (FACE, REP), FACE)
 
 
@@ -214,8 +216,9 @@ def _velocity_program(mesh):
     def local(rows, g, k, b, z, coupling, live):
         def one(args):
             c, g, k, z, live = args
-            return (apply_kinetic_velocity_to_ket(c[:, None], g, k, b)
-                    + apply_vnl_velocity_to_ket(c[:, None], z[0], z[1:], coupling))[:, :, 0] * live
+            psi = c.reshape(len(c), -1, len(g))
+            return ((apply_kinetic_velocity_to_ket(psi, g, k, b)
+                     + apply_vnl_velocity_to_ket(psi, z[0], z[1:], coupling)) * live).reshape(3, *c.shape)
         moved = lax.map(one, (rows, g, k, z, live))
         return tuple(moved[:, a] for a in range(3))
     return _compiled(mesh, local, (ROWS, *([REP] * 6)), ROWS)
@@ -267,14 +270,15 @@ class Cell:
         self.far_points = tuple(at_points(x, spheres, prep.meta, mesh) for x in self.far)
         self.direct, self.wing = np.zeros((len(self.nu), 3, 3)), np.zeros((len(self.nu), prep.n_mu, 3), complex)
         scale, points, occupied = 2.0 * prep.g_s / self.n_k, stored.bands.points, stored.occupied.points
+        at_each = _point_sum_program(mesh, spheres.spins)
         for i, x in enumerate(self.nu):
             direct, f = _forward_program(mesh, prep.n_occ)(self.v, self.energy, everywhere(x, mesh))
             f_1, f_2 = _weights(self.mean, x)[:2]
             self.direct[i] = scale / self.volume * (
                 np.asarray(here(direct)).real + np.einsum("abki,ki->ab", self.shape, f_1))
             for a in range(3):
-                near = _point_sum_program(mesh)(points, self._product(f[a], jnp.conj(occupied)))
-                far = _point_sum_program(mesh)(self.far_points[a] * jnp.asarray(f_2)[..., None], jnp.conj(occupied))
+                near = at_each(points, self._product(f[a], jnp.conj(occupied)))
+                far = at_each(self.far_points[a] * jnp.asarray(f_2)[..., None], jnp.conj(occupied))
                 self.wing[i, :, a] = scale / np.sqrt(self.volume) * np.asarray(here(near + far))
         #: Time reversal makes the wings imaginary where the matrices are real; the stage gets them real.
         self.phase = 1.0j if prep.real[self.row] else 1.0
@@ -342,7 +346,7 @@ class Cell:
         from distrib_la import adjoint_face
         prep, mesh, field, spheres = self.prep, self.prep.mesh, self.field, self.stored.spheres
         bands, occupied, root = self.stored.bands, self.stored.occupied, 1.0 / np.sqrt(self.volume)
-        times = _times_points_program(mesh)
+        times = _times_points_program(mesh, spheres.spins)
         v_bar, e_bar = [0.0] * 3, 0.0
         at_empty, at_occupied = jnp.zeros_like(bands.points), jnp.zeros_like(occupied.points)
         at_far, energy_far, mix_far = [0.0] * 3, np.zeros(self.mean.shape), np.zeros(self.shape.shape)
@@ -396,10 +400,10 @@ class Cell:
         slope.projector = slope.projector + projector
         # Bands close to the first omitted one count little, and would make the solve slow.
         low = jnp.asarray(bands.energy < bands.energy.max(axis=1).min() - _BELOW_BORDER)[..., None]
-        inverse = jnp.where(field.live, 1.0 / (field.kinetic + 1.0), 0.0)[:, None]
         chi, steps = conjugate_gradients(
             lambda x: self.outside(field.shifted(x, bands)), -1.0 * self.outside(opened * low),
-            lambda r: self.outside(r * inverse), mesh, what="mixing of the empty bands with the omitted ones")
+            lambda r: self.outside(r * field.short_waves), mesh,
+            what="mixing of the empty bands with the omitted ones")
         slope.pairs.append((bands, chi))
         prep.receipt["steps_cell"] = steps
         back.final = back.final + of_occupied
