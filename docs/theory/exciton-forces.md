@@ -275,6 +275,7 @@ The [limits of the backward pass](rpa-forces.md#limits), and:
 | weights between DFT bands, on the k grid of the WFN. Amplitudes between quasiparticle states (`qp_rotations_file`) do not fit | `GATE gw_density_file` |
 | no crystal symmetry in the WFN, and weights that are even in k | `GATE gw_density_symmetry` |
 | a time rule for the deepest carrier | `GATE carrier_times`, `GATE carrier_rule` |
+| no weight above the bands of $\Sigma$ (`ncond`), to whose pairs the interpolation is fitted | `GATE gw_density_window` |
 | for the kernel, a BSE run without `full_bse`, `local_fields`, `kgrid_fine` and `qp_rotations_file` | `GATE exciton_gradient` |
 | eigenvectors good enough that the energy which is differentiated is the solver's to $10^{-5}$ Ry | `GATE exciton_gradient_energy` |
 

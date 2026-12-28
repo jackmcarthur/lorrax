@@ -58,9 +58,9 @@ lattice vectors in `kernel.line` (an FFT), `quadrature.shared`.
 
 ## Order
 
-0. **Follow the tail branch.** The pull of $\Sigma$'s tail now runs on G rows (`empty_pull_for_crystal`, `pull_program`,
-   `finish_and_fold_pull_g_program`, `expand_table_g_to_rbox_program`). The forces need the pull of a constant field as an optional
-   output of the third. 60 lines.
+0. **Follow the tail branch.** Done for f81cdc72b: the forces use the pull of $\Sigma$'s tail on G rows (`empty_pull_for_crystal`,
+   `pull_program`, `finish_and_fold_pull_g_program`, `expand_table_g_to_rbox_program`). The third got the option `with_constant`, the pull of a
+   constant field, which only the forces need.
 1. **One tree.** Force code and the pair tests go into the branch where the tail is rewritten.
 2. The parts marked "now", one commit each. None touches a file of the sweep except `solvers/moment_tail`.
 3. The parts marked "tail settled". Then the closure also differentiates `_orbital_functions_sharded`, which production runs.

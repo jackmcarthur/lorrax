@@ -779,7 +779,8 @@ def test_one_atom_with_a_coupling_between_the_components(spins):
     found = closure._atom_value(parts, jnp.einsum("puns,xs,sr->punxr", parts, b, basis), jnp.asarray(b),
                                 closure._real_coupling(jnp.asarray(c)), jnp.asarray(half), d)
     each = np.einsum("unis,xs,mijxy,yt,vnjt,skr,tr->kmuvn", phi.conj(), b, c, b, phi, half, basis, optimize=True).real
-    exact = sum(np.asarray(d[i, 0]) * x[0, 0] + np.asarray(d[i, 1]) * (x[0, 1] + x[1, 0]) + np.asarray(d[i, 2]) * x[1, 1]
+    d = np.asarray(d)
+    exact = sum(d[i, 0] * x[0, 0] + d[i, 1] * (x[0, 1] + x[1, 0]) + d[i, 2] * x[1, 1]
                 for i, x in enumerate(each[k - 1, m - 1] for k, m in btm._POWERS))
     np.testing.assert_allclose(found, exact, rtol=1e-12)
 
@@ -887,6 +888,15 @@ def test_small_weights_go_to_the_others():
     np.testing.assert_allclose(out, kept)
     same = np.full((1, 1000), 1e-3)                                 # equal ones are not told apart
     np.testing.assert_allclose(without_small(same), same)
+
+
+def test_weights_above_the_fitted_bands():
+    from gw.forces import driver
+    p = np.zeros((2, 9))
+    p[0, 2], p[1, 5] = -1.0, 1.0
+    driver._refuse_unfitted(p, 6)
+    with pytest.raises(ValueError, match="GATE gw_density_window: got: weights up to band 6; want: none above band 5"):
+        driver._refuse_unfitted(p, 5)
 
 
 def test_weights_even_in_time():

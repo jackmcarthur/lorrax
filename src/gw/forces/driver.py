@@ -133,6 +133,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
             energy=energy, mesh=mesh_xy)
         carriers, kernel = without_small(carriers), read_kernel(path, k_crys, mesh_xy)
         _refuse_symmetry(wfn, sym, carriers)
+        _refuse_unfitted(carriers, int(meta.b_id_3))
     prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
                        carriers=carriers)
     work = Workspace.of(prep, group.frequencies)
@@ -186,6 +187,16 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
     log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
     out["receipt"] = prep.receipt
     return out
+
+
+def _refuse_unfitted(p, fitted: int) -> None:
+    """Interpolation vectors are fitted to pairs of any stored band with the lowest ``fitted``, up to Sigma's window."""
+    stop = int(np.flatnonzero(np.any(p, axis=0)).max()) + 1
+    if stop > fitted:
+        raise ValueError(
+            f"GATE gw_density_window: got: weights up to band {stop}; want: none above band {fitted}, the last one of "
+            "Sigma's window; why: the interpolation vectors were not fitted to pairs with higher bands; fix: a larger "
+            "ncond in the whole chain, or no weights up there.")
 
 
 def _refuse_symmetry(wfn, sym, p) -> None:
