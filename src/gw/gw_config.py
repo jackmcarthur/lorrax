@@ -830,6 +830,11 @@ def refuse_unsupported_forces(config) -> None:
             f"GATE forces_values: got: gw_density_state = {group.density_state}, force_frequencies "
             f"= {group.frequencies}; want: at least 1 and 8; why: excitons count from 1, and fewer "
             "frequencies do not resolve a gap; fix: raise them.")
+    if group.density_states not in ("moving", "fixed"):
+        raise ValueError(
+            f"GATE forces_values: got: gw_density_states = {group.density_states!r}; want: moving or "
+            "fixed; why: the states of the density matrix follow the atoms, which gives a force, or "
+            "stay, which gives matrix elements of dH/dR; fix: name one of the two.")
 
 
 def refuse_unsupported_head_dense(config) -> None:
@@ -1493,6 +1498,9 @@ _DEFAULTS = {
     # A density matrix between bands, or an eigenvectors.h5 and the exciton in it (from 1).
     "gw_density_file": "",
     "gw_density_state": 1,
+    # moving: the DFT states of the density matrix and their energies follow the atoms, so the
+    # result is a force; fixed: the matrix elements <m|dH_GW/dR|n> of GW perturbation theory.
+    "gw_density_states": "moving",
     "force_frequencies": 24,
     # BerkeleyGW-compatible first-order Methfessel-Paxton width, in eV.
     "occ_broadening": 0.0,
@@ -2918,6 +2926,7 @@ def _assemble_input_config(
             rpa=bool(params["rpa_forces"]),
             density_file=str(params["gw_density_file"] or "").strip(),
             density_state=int(params["gw_density_state"]),
+            density_states=str(params["gw_density_states"]).strip().lower(),
             frequencies=int(params["force_frequencies"])),
         kpoints_crystal_b=params.get("kpoints_crystal_b"),
         input_dir=input_dir,
@@ -4625,6 +4634,7 @@ class ForcesConfig:
     rpa: bool = False                   # deck key rpa_forces
     density_file: str = ""              # gw_density_file
     density_state: int = 1              # gw_density_state, from 1
+    density_states: str = "moving"      # gw_density_states: moving | fixed
     frequencies: int = 24               # force_frequencies
 
 

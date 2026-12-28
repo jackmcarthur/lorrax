@@ -300,7 +300,8 @@ def test_deck_keys(tmp_path):
         assert forces_enabled(config)
         with pytest.raises(ValueError, match="GATE forces_need_band_tail"):
             _config(tmp_path, keys)
-    for keys in ("gw_density_state = 0\n", "force_frequencies = 4\n"):
+    assert _config(tmp_path).forces.density_states == "moving"
+    for keys in ("gw_density_state = 0\n", "force_frequencies = 4\n", "gw_density_states = still\n"):
         with pytest.raises(ValueError, match="GATE forces_values"):
             _config(tmp_path, with_tail + "rpa_forces = true\n" + keys)
 
@@ -341,3 +342,38 @@ def test_the_xc_potential_and_its_kernel(core):
         np.testing.assert_allclose(first, (up - down) / (2 * h), atol=1e-6 * np.abs(first).max())
         other = linear_potential(jnp.asarray(b), kernel, blat=1.0, slab=False, only="xc")
         assert np.sum(first * b) == pytest.approx(float(np.sum(np.asarray(other) * a)), rel=1e-6)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_moving_states_turn_a_matrix_into_a_slope(mixed):
+    """``sum P_mn <n|A|m>`` in the eigenstates of ``H + x D`` changes by ``sum T_mn <n|D|m>``."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from gw.band_tail_algebra import _herm_program
+    from gw.sigma_follow import _rotation_program
+    rng, n, n_occ = np.random.default_rng(5), 6, 3
+    filled = np.arange(n) < n_occ
+
+    def hermitian():
+        a = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+        return 0.5 * (a + a.conj().T)
+    e, d, a, p = np.sort(rng.normal(size=n)) + 2.0 * ~filled, hermitian(), hermitian(), hermitian()
+    p = p * (filled[:, None] == filled[None]) if mixed else np.diag(np.diag(p))
+
+    def value(x):
+        _, u = np.linalg.eigh(np.diag(e) + x * d)
+        u = u * np.exp(-1j * np.angle(np.diag(u)))                  # the states without a turning phase
+        return float(np.real(np.trace(p @ u.conj().T @ a @ u)))
+    with jax.enable_x64(True):
+        mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+        face = NamedSharding(mesh, PartitionSpec(None, "x", "y"))
+        g = a @ p                                                   # <m|Q_n>
+        t, lost = _rotation_program(mesh)(
+            _herm_program(mesh)(jax.device_put(1j * g[None], face)), e[None], filled, np.zeros((1, n)))
+        t = np.asarray(t)[0]
+    assert float(lost) == 0.0 and np.allclose(t, t.conj().T)
+    assert not t[filled][:, ~filled].any()                          # those go to the occupied response
+    source = g[~filled][:, filled] - g[filled][:, ~filled].conj().T
+    pairs = d[~filled][:, filled] / (e[filled][None] - e[~filled][:, None])
+    slope = np.real(np.sum(t * d.T)) + 2.0 * np.real(np.sum(pairs.conj() * source))
+    assert slope == pytest.approx((value(1e-4) - value(-1e-4)) / 2e-4, rel=1e-6)

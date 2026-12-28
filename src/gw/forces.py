@@ -4,7 +4,8 @@
   ``rpa_forces.dat``: minus the gradients of ``E_x - E_xc`` and of the RPA correlation energy
   (:func:`gw.rpa_forces.exchange_gradient`, :func:`gw.rpa_forces.rpa_gradient`).
 * ``gw_density_file``: minus the gradient of ``sum_k Tr[P_k H_GW]``, one row per atom, to
-  ``gw_density_forces.dat`` (:mod:`gw.sigma_density`).  ``P`` comes from the file: an HDF5 file with a
+  ``gw_density_forces.dat`` (:mod:`gw.sigma_density`), the states of ``P`` moving with the atoms
+  (:mod:`gw.sigma_follow`) unless ``gw_density_states = fixed``.  ``P`` comes from the file: an HDF5 file with a
   dataset ``density`` ``(n_k, n, n)`` between the lowest ``n`` bands, or a BerkeleyGW
   ``eigenvectors.h5``, of which the exciton ``gw_density_state`` gives its electrons and holes.
 
@@ -45,6 +46,12 @@ def read_density(path: str, state: int, *, n_occ: int, k_crys, mesh) -> tuple:
     def read():
         with open_h5_settled(path, "r") as f:
             if "exciton_data" in f:
+                basis = f["exciton_header"].attrs.get("transition_basis", "")
+                if basis == "qp_rotations":
+                    raise ValueError(
+                        f"GATE gw_density_file: got: {path} with amplitudes between quasiparticle "
+                        "states (qp_rotations_file); want: between DFT bands; why: P multiplies the "
+                        "states of the WFN; fix: write U P U^+ over the Sigma window as 'density'.")
                 return None
             if "density" not in f:
                 raise ValueError(
@@ -122,14 +129,16 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
         density, name = read_density(
             group.density_file, group.density_state, n_occ=prep.n_occ,
             k_crys=read_spheres(wfn, meta).k_crys, mesh=mesh_xy)
-        value = density_energy(prep, density)
-        out["density"], _ = density_gradient(value)
+        value, moving = density_energy(prep, density), group.density_states == "moving"
+        out["density"], _ = density_gradient(value, follow=moving)
         _release(value.families)
         if root:
             write_forces("gw_density_forces.dat", wfn, {"force": -out["density"]}, (
                 f"Minus the gradient of Tr[P (H_KS - V_xc + Sigma)], eV/Angstrom: {name} of "
                 f"{group.density_file}",
-                "states and their energies held fixed; no derivative of an electron-hole kernel",
+                "the DFT states and the energies in Sigma_c " + (
+                    "move with the atoms" if moving else "are held fixed: not a force")
+                + "; no derivative of an electron-hole kernel",
                 f"Sigma_c {value.correlation * RYD_TO_EV:.6f} eV, Sigma_x "
                 f"{value.exchange * RYD_TO_EV:.6f} eV; {note}"))
     return out
