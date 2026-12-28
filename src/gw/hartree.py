@@ -38,10 +38,13 @@ __all__ = [
     "can_retain_occupied_psi_G",
     "clear_retained_psi_G",
     "direct_field_matrices",
+    "hartree_k_chunk_size",
     "hartree_potential_from_rho",
+    "k_sub_spec",
     "peek_retained_occupied_psi_G",
     "retain_occupied_psi_G",
     "star_wedge_kspec",
+    "trim_retained_psi_G",
     "wedge_density_occupations",
 ]
 
@@ -121,7 +124,8 @@ def retain_occupied_psi_G(*, wfn, k_domain: str, nb_logical: int,
 
 
 @partial(jax.jit, static_argnames=("nb_load", "nb_pad", "mesh"))
-def _trim_retained_psi_G(psi_G, k_rows, *, nb_load: int, nb_pad: int, mesh):
+def trim_retained_psi_G(psi_G, k_rows, *, nb_load: int, nb_pad: int, mesh):
+    """Slice ``(nk, nb_in, ns, ngkmax)`` retained ``psi_G`` to ``k_rows`` and ``[0, nb_load)`` padded to ``nb_pad``."""
     from jax.sharding import NamedSharding
     from common.wfn_layout import band_sphere_spec
 
@@ -133,9 +137,18 @@ def _trim_retained_psi_G(psi_G, k_rows, *, nb_load: int, nb_pad: int, mesh):
         out, NamedSharding(mesh, band_sphere_spec()))
 
 
+_trim_retained_psi_G = trim_retained_psi_G
+
+
 def _consume_retained_psi_G(*, wfn, k_spec, nb_load: int, bispinor: bool,
-                            bispinor_lift: str | None, mesh):
-    """Consume a matching host-spilled ``[0, nb)`` sphere if retained, else ``None``."""
+                            bispinor_lift: str | None, mesh,
+                            consume: bool = True):
+    """Retrieve a matching host-spilled ``[0, nb)`` sphere if retained, else ``None``.
+
+    When ``consume=True`` (default), clears the retained slot and frees the host
+    spill on restore.  When ``consume=False``, restores a fresh device copy while
+    keeping ``_RETAINED_OCCUPIED_PSI_G`` alive for a downstream consumer.
+    """
     entry = _RETAINED_OCCUPIED_PSI_G.get("entry")
     if entry is None:
         return None
@@ -161,8 +174,9 @@ def _consume_retained_psi_G(*, wfn, k_spec, nb_load: int, bispinor: bool,
     from jax.sharding import NamedSharding
     from runtime.padding import padded_axis, spec_divisor
 
-    _RETAINED_OCCUPIED_PSI_G.clear()
-    psi_G = restore_from_host(entry["spill"], consume=True)
+    if consume:
+        _RETAINED_OCCUPIED_PSI_G.clear()
+    psi_G = restore_from_host(entry["spill"], consume=bool(consume))
     p_band = int(spec_divisor(mesh, band_sphere_spec(), axis=1))
     nb_pad = int(padded_axis(int(nb_load), p_band, name="WfnLoader.band").carrier)
     if k_rows is None and int(psi_G.shape[1]) == nb_pad and entry["nb_logical"] == int(nb_load):
@@ -170,7 +184,7 @@ def _consume_retained_psi_G(*, wfn, k_spec, nb_load: int, bispinor: bool,
     k_rows_dev = (
         None if k_rows is None
         else device_put_process_local(k_rows, NamedSharding(mesh, P())))
-    return _trim_retained_psi_G(
+    return trim_retained_psi_G(
         psi_G, k_rows_dev, nb_load=int(nb_load), nb_pad=nb_pad, mesh=mesh)
 
 
@@ -266,12 +280,6 @@ def _hartree_potential_and_sums(rho_r, bdot, bvec, *, mesh=None, blat, truncatio
     from psp.dft_scalars import _hartree_potential_and_sums as _dft_hartree_potential_and_sums
     return _dft_hartree_potential_and_sums(
         rho_r, bdot, bvec, blat=blat, truncation_2d=truncation_2d)
-
-
-def _symmetrise_with_movement(rho, perm):
-    """Delegate space-group density symmetrisation to :func:`psp.dft_scalars._symmetrise_with_movement`."""
-    from psp.dft_scalars import _symmetrise_with_movement as _dft_symmetrise_with_movement
-    return _dft_symmetrise_with_movement(rho, perm)
 
 
 def _symmetrize_density_if_needed(rho_r, wfn, *, print_fn=None):
@@ -452,7 +460,7 @@ class ExactHartreeMatrices(NamedTuple):
     tt_metric_sign: float
 
 
-def _k_sub_spec(k_spec, k0: int, k1: int):
+def k_sub_spec(k_spec, k0: int, k1: int):
     """Slice a star-wedge ``k_spec`` to rows ``[k0, k1)`` for ``WfnLoader.load``."""
     from wfn_loader import IBZRows
     if isinstance(k_spec, IBZRows):
@@ -466,9 +474,12 @@ def _k_sub_spec(k_spec, k0: int, k1: int):
     return [int(r) for r in k_spec[k0:k1]]
 
 
-def _hartree_k_chunk_size(*, nk_irr: int, nb_load: int, ns: int,
-                          ngkmax: int, mesh,
-                          agreed_room: int | None) -> int:
+_k_sub_spec = k_sub_spec
+
+
+def hartree_k_chunk_size(*, nk_irr: int, nb_load: int, ns: int,
+                         ngkmax: int, mesh,
+                         agreed_room: int | None) -> int:
     """Number of star-wedge k-points held resident at once in :func:`direct_field_matrices`.
 
     Streams 1 k-point at a time whenever the full ``nk_irr`` sphere exceeds
@@ -490,6 +501,9 @@ def _hartree_k_chunk_size(*, nk_irr: int, nb_load: int, ns: int,
     return nk_w
 
 
+_hartree_k_chunk_size = hartree_k_chunk_size
+
+
 @lru_cache(maxsize=8)
 def _slice_spinor_program(mesh, charge_ns: int):
     """Slice the leading ``charge_ns`` spinor components while preserving ``band_sphere_spec``."""
@@ -502,24 +516,6 @@ def _slice_spinor_program(mesh, charge_ns: int):
         return jax.lax.with_sharding_constraint(psi_[:, :, :charge_ns, :], sh)
 
     return _slice
-
-
-@lru_cache(maxsize=8)
-def _symmetrise_rho_program(mesh, with_transverse: bool):
-    """Apply space-group pullback symmetrisation once after 1-k density accumulation."""
-    from jax.sharding import NamedSharding
-    from gw.qsgw_density import symmetrise_density
-    rep = NamedSharding(mesh, P())
-
-    @partial(jax.jit, out_shardings=rep)
-    def _apply(rho_, sp_):
-        if with_transverse:
-            out = rho_.at[0].set(symmetrise_density(rho_[0], sp_))
-        else:
-            out = symmetrise_density(rho_, sp_)
-        return jax.lax.with_sharding_constraint(out, rep)
-
-    return _apply
 
 
 @lru_cache(maxsize=16)
@@ -570,7 +566,7 @@ def _book_density_price(*, nk_w: int, nb_load: int, ns: int, ngkmax: int,
     rank_bands = -(-int(nb_load) // p)
     sphere = float(nk_w * rank_bands * p * ngkmax) * c128
     n_fields = 4 if with_transverse else 1
-    fields = 3.0 * n_fields * n_grid * 8.0 + float(n_sym) * n_grid * 4.0
+    fields = 3.0 * n_fields * n_grid * 8.0 + float(n_sym) * 48.0
     density = (DENSITY_BOX_COPIES * ns * n_grid * c128 * density_band_chunk(
         n_loc=rank_bands, k_tile=1, ns=ns, n_grid=int(n_grid),
         room_bytes=room_bytes))
@@ -612,7 +608,8 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                           transverse_hartree: bool = True,
                           print_fn=None,
                           return_sharded: bool = False,
-                          psi_G=None):
+                          psi_G=None,
+                          clear_retained: bool = True):
     """The exact FFT-grid ⟨mk|V_H|nk⟩ for all k — **(nk, nb, nb) Ry**.
 
     Single distributed source for the live GW Hamiltonian and density-SC
@@ -706,9 +703,10 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     if psi_G is None:
         psi_G = _consume_retained_psi_G(
             wfn=wfn, k_spec=k_spec, nb_load=nb_load, bispinor=bispinor,
-            bispinor_lift=representation.current_lift, mesh=mesh)
+            bispinor_lift=representation.current_lift, mesh=mesh,
+            consume=bool(clear_retained))
     k_chunk = (
-        nk_irr if psi_G is not None else _hartree_k_chunk_size(
+        nk_irr if psi_G is not None else hartree_k_chunk_size(
             nk_irr=nk_irr, nb_load=nb_load, ns=load_ns,
             ngkmax=int(gtab.gvecs.shape[1]), mesh=mesh,
             agreed_room=agreed_room)
@@ -744,9 +742,10 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
             f"  V_H: streaming 1-k ψ(G) across {nk_irr} star-wedge k-points "
             f"(nb={nb_load}, ns={load_ns}, room={agreed_room} B)")
     # Any unmatched retained occupied sphere (e.g., different nb/k_spec or
-    # caller-supplied psi_G) has no later consumer; drop it now rather than
-    # pinning host RAM for the rest of the GW run.
-    clear_retained_psi_G()
+    # caller-supplied psi_G) has no later consumer unless the caller explicitly
+    # requested clear_retained=False to keep the host spill alive downstream.
+    if clear_retained:
+        clear_retained_psi_G()
     box_index = (wfn.box_index_dev(k=k_spec, mesh=mesh)
                  if hasattr(wfn, "box_index_dev") else wfn.box_index(k=k_spec))
     density_label = ("occupied bands" if exact_unit_occupations else
@@ -760,8 +759,7 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     # the density scan; its receipt (movement of the raw field, residual of
     # the projected one) is the one reported below.
     projections = []
-    sym_perm = sym.fft_grid_pullback(sym.active_symmetry_rows, grid)
-    rho_symmetrized = sym_perm is not None
+    rho_symmetrized = sym is not None
     with timing.section("vh_rho"):
         if not stream_1k:
             rho_r = rho_from_wfns(
@@ -771,7 +769,6 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                 include_dirac_current=with_transverse,
                 charge_nspinor=(charge_ns if int(psi_G.shape[2]) != charge_ns else None),
                 sym=sym,
-                sym_perm=sym_perm,
                 projection_receipt_fn=projections.append,
                 room_bytes=agreed_room)
         else:
@@ -779,7 +776,7 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
             sphere_tx_rho = SphereBoxPlan.from_box_index(box_index, grid)
             rho_r = None
             for k_idx in range(nk_irr):
-                k_sub = _k_sub_spec(k_spec, k_idx, k_idx + 1)
+                k_sub = k_sub_spec(k_spec, k_idx, k_idx + 1)
                 psi_k = wfn.load(
                     bands=(0, nb_load), k=k_sub, sharding=band_sphere_spec(),
                     bispinor=load_bispinor, bispinor_lift=load_lift)
@@ -802,9 +799,12 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                     if isinstance(psi_k, jax.Array) and not psi_k.is_deleted():
                         psi_k.delete()
                     del psi_k
-            if sym_perm is not None:
-                rho_r = _symmetrise_rho_program(mesh, with_transverse)(
-                    rho_r, jnp.asarray(sym_perm, dtype=jnp.int32))
+            if sym is not None:
+                from symmetry_maps import symmetrize_scalar_fft_field
+                if with_transverse:
+                    rho_r = rho_r.at[0].set(symmetrize_scalar_fft_field(rho_r[0], sym))
+                else:
+                    rho_r = symmetrize_scalar_fft_field(rho_r, sym)
             if with_transverse and sym is not None:
                 from symmetry_maps import project_polar_fft_field
                 projected = project_polar_fft_field(rho_r[1:], sym)
@@ -812,7 +812,6 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                 projections.append(projected)
         if not (isinstance(rho_r, jax.Array) and rho_r.dtype == jnp.float64):
             rho_r = jnp.asarray(rho_r, dtype=jnp.float64)
-    del sym_perm
 
     if with_transverse:
         fields = rho_r
@@ -1041,7 +1040,7 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                 H_vt_host = (np.empty((nk_irr, int(nb), int(nb)), dtype=np.complex128)
                              if with_transverse else None)
             for k_idx in range(nk_irr):
-                k_sub = _k_sub_spec(k_spec, k_idx, k_idx + 1)
+                k_sub = k_sub_spec(k_spec, k_idx, k_idx + 1)
                 psi_k = wfn.load(
                     bands=(0, nb_load), k=k_sub, sharding=band_sphere_spec(),
                     bispinor=load_bispinor, bispinor_lift=load_lift)

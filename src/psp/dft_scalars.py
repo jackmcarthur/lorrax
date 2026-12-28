@@ -9,6 +9,7 @@ importing a CLI driver or UPF/XML parsers.
 from __future__ import annotations
 
 from functools import partial
+from types import SimpleNamespace
 from typing import NamedTuple
 import warnings
 
@@ -22,7 +23,6 @@ from psp.dft_operators import poisson_potential_from_rhoG
 
 log = get_logger(__name__)
 
-_RHO_SYM_PERM_CACHE: dict[tuple, np.ndarray | None] = {}
 RHO_SYM_WARN = 1.0e-3
 
 
@@ -74,44 +74,37 @@ def kinetic_diagonal(G_float, kpoint_crys, bdot, g_mask=None):
     return T_G
 
 
-def _rho_sym_perm(wfn, fft_grid: tuple[int, int, int]):
-    """Space-group FFT-grid pullback permutation table, or ``None``."""
-    ntran = int(getattr(wfn, "ntran", 0) or 0)
+def _wfn_sym_view(wfn):
+    """Build a lightweight symmetry view and op count for ``symmetrize_scalar_fft_field``."""
+    if wfn is None:
+        return None, 0
     mats = getattr(wfn, "sym_matrices", None)
     taus = getattr(wfn, "translations", None)
-    if ntran <= 1 or mats is None or taus is None:
-        return None
-    mats = np.asarray(mats)[:ntran].astype(np.int64)
-    taus = np.asarray(taus, dtype=np.float64)[:ntran]
-    key = (tuple(int(s) for s in fft_grid), mats.tobytes(), taus.tobytes())
-    if key in _RHO_SYM_PERM_CACHE:
-        return _RHO_SYM_PERM_CACHE[key]
-
-    from ffi import _services
-    _services.ensure_on_path()
-    from symmetry_maps import fft_grid_pullback_perm
-
-    try:
-        perm = fft_grid_pullback_perm(mats, taus, fft_grid, validate=True)
-    except Exception as exc:  # noqa: BLE001
-        warnings.warn(
-            f"rho symmetrisation is UNAVAILABLE on the {tuple(fft_grid)} "
-            f"grid: {exc!r}.  The density is left as accumulated, so V_H "
-            f"keeps whatever symmetry residual it carries and is only as "
-            f"star-invariant as the density that generated it.",
-            RuntimeWarning,
+    if mats is None or taus is None:
+        return None, 0
+    ntran = getattr(wfn, "ntran", None)
+    if ntran is not None:
+        nt = int(ntran or 0)
+        if nt <= 1:
+            return None, 0
+        view = SimpleNamespace(
+            sym_matrices=np.asarray(mats)[:nt],
+            translations=np.asarray(taus, dtype=np.float64)[:nt],
+            active_symmetry_rows=np.arange(nt, dtype=np.int32),
         )
-        perm = None
-    _RHO_SYM_PERM_CACHE[key] = perm
-    return perm
+        return view, nt
+    n_sp = int(np.asarray(mats).shape[0])
+    active = getattr(wfn, "active_symmetry_rows", None)
+    n_ops = int(len(active)) if active is not None else n_sp
+    if n_ops <= 1:
+        return None, 0
+    return wfn, n_ops
 
 
 @jax.jit
-def _symmetrise_with_movement(rho, perm):
-    """Star average plus ``max|rho|`` and ``max|rho_sym - rho|`` in one jit."""
-    from gw.qsgw_density import symmetrise_density
-    rho_sym = symmetrise_density(rho, perm)
-    return rho_sym, jnp.max(jnp.abs(rho)), jnp.max(jnp.abs(rho_sym - rho))
+def _density_movement_stats(rho, rho_sym):
+    """``(max|rho|, max|rho_sym - rho|)`` in one compiled reduction."""
+    return jnp.max(jnp.abs(rho)), jnp.max(jnp.abs(rho_sym - rho))
 
 
 def symmetrize_valence_density(
@@ -121,20 +114,39 @@ def symmetrize_valence_density(
     warn_tol: float = RHO_SYM_WARN,
     print_fn=None,
 ):
-    """Project ``rho(r)`` onto the WFN space group's invariant subspace."""
-    grid = tuple(int(s) for s in np.shape(rho_r))
-    perm = _rho_sym_perm(wfn, grid)
-    if perm is None:
+    """Project ``rho(r)`` onto the WFN space group's invariant subspace (zero-table affine)."""
+    sym_view, n_ops = _wfn_sym_view(wfn)
+    if sym_view is None:
         return rho_r
 
-    rho_sym, scale, moved = _symmetrise_with_movement(
-        jnp.asarray(rho_r, dtype=jnp.float64), jnp.asarray(perm, jnp.int32)
+    from ffi import _services
+    _services.ensure_on_path()
+    from symmetry_maps import symmetrize_scalar_fft_field
+
+    grid = tuple(int(s) for s in np.shape(rho_r))
+    rho_in = (
+        rho_r
+        if (isinstance(rho_r, jax.Array) and rho_r.dtype == jnp.float64)
+        else jnp.asarray(rho_r, dtype=jnp.float64)
     )
+    try:
+        rho_sym = symmetrize_scalar_fft_field(rho_in, sym_view)
+    except Exception as exc:  # noqa: BLE001
+        warnings.warn(
+            f"rho symmetrisation is UNAVAILABLE on the {grid} "
+            f"grid: {exc!r}.  The density is left as accumulated, so V_H "
+            f"keeps whatever symmetry residual it carries and is only as "
+            f"star-invariant as the density that generated it.",
+            RuntimeWarning,
+        )
+        return rho_r
+
+    scale, moved = _density_movement_stats(rho_in, rho_sym)
     scale_f, moved_f = (float(v) for v in jax.device_get((scale, moved)))
     moved_rel = moved_f / (scale_f or 1.0)
     if print_fn is not None:
         print_fn(
-            f"    rho symmetrisation: {int(perm.shape[0])} space-group "
+            f"    rho symmetrisation: {n_ops} space-group "
             f"operations, max|Δρ|/max|ρ| = {moved_rel:.3e}"
         )
     if moved_rel > float(warn_tol):
@@ -180,11 +192,13 @@ def build_hartree_potential(
     truncation_2d: bool,
     expected_electrons: float | None = None,
     charge_tol: float = 1.0e-3,
+    already_symmetrized: bool = False,
     print_fn=None,
 ) -> jnp.ndarray:
     """``rho(r) -> V_H(r)`` (Ry) with space-group projection and charge check."""
     say = print_fn if print_fn is not None else log.info
-    rho_r = symmetrize_valence_density(rho_r, wfn, print_fn=say)
+    if not already_symmetrized:
+        rho_r = symmetrize_valence_density(rho_r, wfn, print_fn=say)
     volume = float(wfn.cell_volume)
     ngrid = int(np.prod(rho_r.shape))
     V_H_r, rho_sum, rho_v_sum = _hartree_potential_and_sums(

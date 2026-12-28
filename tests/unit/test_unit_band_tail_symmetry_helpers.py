@@ -23,10 +23,12 @@ from symmetry_maps import (
     band_tail_orbital_rep,
     build_wyckoff_atom_orbits,
     can_symmetrize_band_tail_k,
+    fft_grid_pullback_affine,
     fft_grid_pullback_perm,
     recover_atomic_space_group,
     symmetrize_band_tail_pull,
     symmetrize_band_tail_theta,
+    symmetrize_scalar_fft_field,
     symmetrized_sphere_points,
 )
 
@@ -973,3 +975,278 @@ def test_release_spill_tree_and_spill_tree_host_bytes():
         return x + 1.0
 
     np.testing.assert_allclose(np.asarray(_traced_noop(jnp.array([1.0, 2.0]))), [2.0, 3.0])
+
+
+# ---------------------------------------------------------------------------
+# 8. Zero-table affine fft_grid_pullback_affine & symmetrize_scalar_fft_field
+# ---------------------------------------------------------------------------
+
+def _dense_scalar_symmetrize_ref(field: np.ndarray, sym, rows: np.ndarray) -> np.ndarray:
+    """Reference Reynolds average via dense fft_grid_pullback_perm."""
+    grid = field.shape[-3:]
+    n_spatial = int(sym.sym_matrices.shape[0])
+    sp = rows % n_spatial
+    is_anti = rows >= n_spatial
+    perm = fft_grid_pullback_perm(sym.sym_matrices[sp], sym.translations[sp], grid, validate=True)
+    is_cplx = bool(np.issubdtype(field.dtype, np.complexfloating))
+    flat = field.reshape(field.shape[:-3] + (-1,)).astype(np.complex128 if is_cplx else np.float64)
+    acc = np.zeros_like(flat)
+    for op in range(int(rows.size)):
+        term = flat[..., perm[op]]
+        if is_cplx and bool(is_anti[op]):
+            term = np.conj(term)
+        acc += term
+    acc /= float(rows.size)
+    return acc.astype(field.dtype, copy=False).reshape(field.shape)
+
+
+def test_fft_grid_pullback_affine_and_zero_table_scalar_symmetrize():
+    from symmetry_maps.orbit_syms import _band_tail_spatial_grid_action_memo
+
+    devs = jax.devices()
+    mesh = (
+        Mesh(np.asarray(devs[:4]).reshape(2, 2), ("x", "y"))
+        if len(devs) >= 4
+        else Mesh(np.asarray(devs[:1]).reshape(1, 1), ("x", "y"))
+    )
+    sh_rep = NamedSharding(mesh, P())
+    rng = np.random.default_rng(202612)
+
+    cases = [
+        ("si_diamond", _si_diamond_geometry(), (8, 8, 8), (4, 4, 4)),
+        ("hex_aniso", _hex_two_species_geometry(), (6, 6, 8), (3, 3, 2)),
+    ]
+    for label, (avec, atom_crys, atom_z), grid, kgrid in cases:
+        sym, wfn, _ = _make_crystal_sym(avec, atom_crys, atom_z, kgrid, exact_r_cart=True)
+        n_sp = int(sym.sym_matrices.shape[0])
+        nx, ny, nz = grid
+        nyz = ny * nz
+        ix = np.arange(nx, dtype=np.int64)[:, None, None]
+        iy = np.arange(ny, dtype=np.int64)[None, :, None]
+        iz = np.arange(nz, dtype=np.int64)[None, None, :]
+
+        # 1. Bit-exact pullback permutation equivalence for spatial + antiunitary rows
+        rows_full = np.arange(2 * n_sp, dtype=np.int32)
+        coeffs, shifts, is_anti = fft_grid_pullback_affine(sym, grid, rows=rows_full, validate=True)
+        assert coeffs.shape == (2 * n_sp, 3, 3) and coeffs.dtype == np.int32
+        assert shifts.shape == (2 * n_sp, 3) and shifts.dtype == np.int32
+        assert is_anti.shape == (2 * n_sp,) and is_anti.dtype == np.bool_
+        assert not coeffs.flags.writeable and not shifts.flags.writeable and not is_anti.flags.writeable
+        np.testing.assert_array_equal(is_anti, rows_full >= n_sp)
+
+        perm_dense = fft_grid_pullback_perm(
+            sym.sym_matrices[rows_full % n_sp], sym.translations[rows_full % n_sp], grid, validate=True,
+        )
+        for op in range(2 * n_sp):
+            c = coeffs[op].astype(np.int64)
+            s = shifts[op].astype(np.int64)
+            ox = (c[0, 0] * ix + c[0, 1] * iy + c[0, 2] * iz + s[0]) % nx
+            oy = (c[1, 0] * ix + c[1, 1] * iy + c[1, 2] * iz + s[1]) % ny
+            oz = (c[2, 0] * ix + c[2, 1] * iy + c[2, 2] * iz + s[2]) % nz
+            idx = (ox * nyz + oy * nz + oz).reshape(-1).astype(np.int32)
+            np.testing.assert_array_equal(idx, perm_dense[op], err_msg=f"{label} op={op}")
+
+        # 2. Zero-table symmetrize_scalar_fft_field matches dense reference to < 1e-15
+        #    on real & complex fields (3D & 4D), host CPU & 2x2 NamedSharding mesh,
+        #    including full TRS (2*n_sp) AND partial magnetic antiunitary subgroups!
+        sym.fft_grid_pullback = lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("symmetrize_scalar_fft_field must not call dense fft_grid_pullback")
+        )
+        row_sets = [
+            np.arange(n_sp, dtype=np.int32),
+            np.arange(2 * n_sp, dtype=np.int32),
+            np.array([0, n_sp], dtype=np.int32),
+        ]
+        for rset in row_sets:
+            sym.active_symmetry_rows = rset
+            f_real_3d = rng.standard_normal(grid)
+            f_cplx_3d = rng.standard_normal(grid) + 1j * rng.standard_normal(grid)
+            f_cplx_4d = rng.standard_normal((2, *grid)) + 1j * rng.standard_normal((2, *grid))
+
+            for field_np in (f_real_3d, f_cplx_3d, f_cplx_4d):
+                ref = _dense_scalar_symmetrize_ref(field_np, sym, rset)
+                got_host = symmetrize_scalar_fft_field(field_np, sym)
+                assert isinstance(got_host, np.ndarray) and got_host.dtype == field_np.dtype
+                np.testing.assert_allclose(got_host, ref, rtol=1e-15, atol=1e-15)
+
+                dev_rep = collectives.device_put_process_local(field_np, sh_rep)
+                got_dev = symmetrize_scalar_fft_field(dev_rep, sym)
+                assert isinstance(got_dev, jax.Array) and got_dev.sharding == sh_rep
+                np.testing.assert_allclose(np.asarray(got_dev), ref, rtol=1e-15, atol=1e-15)
+
+                if field_np.ndim == 4 and mesh.shape["x"] == 2:
+                    sh_lead = NamedSharding(mesh, P("x", None, None, None))
+                    dev_lead = collectives.device_put_process_local(field_np, sh_lead)
+                    got_lead = symmetrize_scalar_fft_field(dev_lead, sym)
+                    assert isinstance(got_lead, jax.Array) and got_lead.sharding == sh_lead
+                    np.testing.assert_allclose(np.asarray(got_lead), ref, rtol=1e-15, atol=1e-15)
+
+        # 3. Cached _band_tail_spatial_grid_action avoids recomputing np.linalg.inv 3x
+        _band_tail_spatial_grid_action_memo.cache_clear()
+        ok, reason = can_symmetrize_band_tail_k(sym, grid, wfn=wfn)
+        assert ok and reason == ""
+        c_after_1 = _band_tail_spatial_grid_action_memo.cache_info()
+        assert c_after_1.misses == 1
+        _ = build_wyckoff_atom_orbits(sym, atom_crys, atom_z, grid)
+        _ = symmetrize_band_tail_theta(np.zeros((5, 16, nx * ny * nz)), sym, grid)
+        _ = symmetrize_band_tail_pull(np.zeros((5, 16, nx * ny * nz)), sym, grid)
+        c_after_4 = _band_tail_spatial_grid_action_memo.cache_info()
+        assert c_after_4.misses == 1 and c_after_4.hits >= 3
+
+    # 4. Negative controls for fft_grid_pullback_affine
+    avec_si, atoms_si, z_si = _si_diamond_geometry()
+    sym_si, _, _ = _make_crystal_sym(avec_si, atoms_si, z_si, (4, 4, 4), exact_r_cart=True)
+    with pytest.raises(RuntimeError, match="commensurate"):
+        fft_grid_pullback_affine(sym_si, (6, 6, 6))
+    with pytest.raises(RuntimeError, match="preserve FFT grid"):
+        fft_grid_pullback_affine(sym_si, (8, 8, 4))
+    with pytest.raises(ValueError, match="rows must lie"):
+        fft_grid_pullback_affine(sym_si, (8, 8, 8), rows=np.array([999], dtype=np.int32))
+    bad_sym = SimpleNamespace(
+        sym_matrices=np.array([[[2, 0, 0], [0, 1, 0], [0, 0, 1]]], dtype=np.int32),
+        translations=np.zeros((1, 3), dtype=np.float64),
+    )
+    with pytest.raises(RuntimeError, match="exact integer inverse"):
+        fft_grid_pullback_affine(bad_sym, (4, 4, 4), validate=True)
+
+    # 5. Exotic mock fallback when sym lacks sym_matrices/translations
+    mock_perm = np.array([[0, 1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1, 0]], dtype=np.int32)
+    mock_sym = SimpleNamespace(
+        active_symmetry_rows=np.array([0, 1], dtype=np.int32),
+        fft_grid_pullback=lambda rows, g, validate=True: mock_perm,
+    )
+    f_mock = np.arange(8, dtype=np.float64).reshape(2, 2, 2)
+    got_mock = symmetrize_scalar_fft_field(f_mock, mock_sym)
+    np.testing.assert_allclose(got_mock, np.full((2, 2, 2), 3.5), atol=1e-15)
+
+
+def test_l1_density_affine_unification_and_hartree_clear_retained(monkeypatch):
+    from common.wfn_layout import band_sphere_spec
+    from gw import hartree, qsgw_density
+    from psp import dft_scalars
+
+    # 1. _RHO_SYM_PERM_CACHE deleted from dft_scalars; symmetrize_valence_density is zero-table affine
+    assert not hasattr(dft_scalars, "_RHO_SYM_PERM_CACHE")
+    avec, atom_crys, atom_z = _si_diamond_geometry()
+    grid = (8, 8, 8)
+    sym, wfn_sym, _ = _make_crystal_sym(avec, atom_crys, atom_z, (4, 4, 4), exact_r_cart=True)
+    sym.active_symmetry_rows = np.arange(int(sym.sym_matrices.shape[0]), dtype=np.int32)
+
+    rng = np.random.default_rng(202613)
+    rho_raw = rng.uniform(0.1, 1.5, size=grid)
+    ref_rho = _dense_scalar_symmetrize_ref(rho_raw, sym, sym.active_symmetry_rows)
+    got_dft = dft_scalars.symmetrize_valence_density(
+        jnp.asarray(rho_raw), wfn_sym, warn_tol=10.0, print_fn=lambda *_: None,
+    )
+    np.testing.assert_allclose(np.asarray(got_dft), ref_rho, rtol=1e-14, atol=1e-14)
+
+    # build_hartree_potential(..., already_symmetrized=True) skips symmetrize_valence_density
+    wfn_h = SimpleNamespace(
+        cell_volume=64.0, bdot=np.eye(3) * (2 * np.pi / 4.0) ** 2,
+        bvec=np.eye(3), blat=2 * np.pi / 4.0,
+        ntran=int(sym.sym_matrices.shape[0]),
+        sym_matrices=sym.sym_matrices, translations=sym.translations,
+    )
+    monkeypatch.setattr(
+        dft_scalars, "symmetrize_valence_density",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("should skip when already_symmetrized=True")),
+    )
+    rho_norm = jnp.full((4, 4, 4), 2.0 / 64.0)
+    vh = dft_scalars.build_hartree_potential(
+        rho_norm, wfn_h, truncation_2d=False, expected_electrons=2.0,
+        already_symmetrized=True, print_fn=lambda *_: None,
+    )
+    assert vh.shape == (4, 4, 4)
+
+    # 2. qsgw_density.rho_from_wfns & reduce_local_density with sym=sym & non-uniform kweights
+    devs = jax.devices()
+    mesh = (
+        Mesh(np.asarray(devs[:4]).reshape(2, 2), ("x", "y"))
+        if len(devs) >= 4
+        else Mesh(np.asarray(devs[:1]).reshape(1, 1), ("x", "y"))
+    )
+    nk, nb, ngk = 3, 4, 12
+    psi_np = rng.standard_normal((nk, nb, 1, ngk)) + 1j * rng.standard_normal((nk, nb, 1, ngk))
+    psi_dev = collectives.device_put_process_local(psi_np, NamedSharding(mesh, band_sphere_spec()))
+    occ = np.ones((nk, nb), dtype=np.float64)
+    kweights = np.array([0.1, 0.3, 0.6], dtype=np.float64)
+    box_index = rng.integers(0, int(np.prod(grid)), size=(nk, ngk), dtype=np.int32)
+
+    # Still refuses non-uniform kweights when both sym=None and sym_perm=None
+    with pytest.raises(ValueError, match="kweights are non-uniform"):
+        qsgw_density.rho_from_wfns(
+            psi_dev, occ, kweights, mesh=mesh, box_index=box_index,
+            fft_grid=grid, cell_volume=100.0, spin_degeneracy=2.0,
+        )
+
+    # Passing sym=sym lifts guard and matches legacy sym_perm= to < 1e-14 without dense table
+    perm_ref = fft_grid_pullback_perm(sym.sym_matrices, sym.translations[:int(sym.sym_matrices.shape[0])], grid)
+    rho_perm = qsgw_density.rho_from_wfns(
+        psi_dev, occ, kweights, mesh=mesh, box_index=box_index,
+        fft_grid=grid, cell_volume=100.0, spin_degeneracy=2.0, sym_perm=perm_ref,
+    )
+    sym.fft_grid_pullback = lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("rho_from_wfns(sym=sym) must use zero-table affine symmetrization")
+    )
+    rho_affine = qsgw_density.rho_from_wfns(
+        psi_dev, occ, kweights, mesh=mesh, box_index=box_index,
+        fft_grid=grid, cell_volume=100.0, spin_degeneracy=2.0, sym=sym,
+    )
+    np.testing.assert_allclose(np.asarray(rho_affine), np.asarray(rho_perm), rtol=1e-14, atol=1e-14)
+
+    # rho_from_wfns_local + reduce_local_density(..., sym=sym) also matches bit-accurately
+    part = qsgw_density.rho_from_wfns_local(
+        psi_dev, occ, kweights, mesh=mesh, box_index=box_index,
+        fft_grid=grid, cell_volume=100.0, spin_degeneracy=2.0,
+    )
+    rho_red = qsgw_density.reduce_local_density(part, mesh=mesh, sym=sym)
+    np.testing.assert_allclose(np.asarray(rho_red), np.asarray(rho_perm), rtol=1e-14, atol=1e-14)
+
+    # 3. hartree public exports + clear_retained=False keeps retained spill alive
+    for name in ("trim_retained_psi_G", "k_sub_spec", "hartree_k_chunk_size"):
+        assert name in hartree.__all__ and hasattr(hartree, name)
+
+    hartree.clear_retained_psi_G()
+    wfn_mock = SimpleNamespace(
+        path="/virtual/test_clear_retained.h5",
+        nbands=nb, ngkmax=ngk, nspinor=1,
+        nelec=2, occupations_are_exact_integer=True,
+        physical_density_band_stop=2, occupation_state_capacity=2.0,
+        cell_volume=100.0, num_electrons=4.0,
+        box_index_dev=lambda **kw: (_ for _ in ()).throw(_StopAfterRetain()),
+    )
+
+    class _StopAfterRetain(Exception):
+        pass
+
+    hartree.retain_occupied_psi_G(
+        wfn=wfn_mock, k_domain="ibz", nb_logical=nb,
+        bispinor=False, bispinor_lift=None, mesh=mesh, psi_G=psi_dev,
+    )
+    monkeypatch.setattr(hartree, "star_wedge_kspec", lambda _w, _s: ("ibz", None, nk))
+    monkeypatch.setattr(hartree, "_book_density_price", lambda **_kw: 0)
+    import psp.dft_operators as _dft_ops
+    monkeypatch.setattr(
+        _dft_ops, "padded_gvectors",
+        lambda _w, k=None: SimpleNamespace(gvecs=np.zeros((nk, ngk, 3), dtype=np.int32)),
+    )
+    meta_mock = SimpleNamespace(nspinor=1, fft_grid=grid)
+    try:
+        # clear_retained=False keeps the host spill intact for downstream peek_retained_occupied_psi_G
+        with pytest.raises(_StopAfterRetain):
+            hartree.direct_field_matrices(
+                wfn_mock, SimpleNamespace(nk_tot=nk, active_symmetry_rows=(0,)),
+                meta_mock, truncation_2d=False, nb=2, mesh=mesh, clear_retained=False,
+            )
+        peeked = hartree.peek_retained_occupied_psi_G(wfn_mock, min_nb=2, mesh=mesh)
+        assert peeked is not None and peeked[1] == nb and peeked[2] == "ibz"
+
+        # Default clear_retained=True consumes and clears the retained slot
+        with pytest.raises(_StopAfterRetain):
+            hartree.direct_field_matrices(
+                wfn_mock, SimpleNamespace(nk_tot=nk, active_symmetry_rows=(0,)),
+                meta_mock, truncation_2d=False, nb=2, mesh=mesh,
+            )
+        assert hartree.peek_retained_occupied_psi_G(wfn_mock, min_nb=2, mesh=mesh) is None
+    finally:
+        hartree.clear_retained_psi_G()

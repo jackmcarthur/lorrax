@@ -353,9 +353,8 @@ def compute_valence_rho_G_box(
     from common.wfn_layout import band_sphere_spec
     from gw.hartree import (
         _consume_retained_psi_G,
-        _hartree_k_chunk_size,
-        _k_sub_spec,
-        _symmetrise_rho_program,
+        hartree_k_chunk_size,
+        k_sub_spec,
         star_wedge_kspec,
         wedge_density_occupations,
     )
@@ -434,7 +433,7 @@ def compute_valence_rho_G_box(
     stream_1k = (
         psi_G is None
         and u_qp_aligned is None
-        and _hartree_k_chunk_size(
+        and hartree_k_chunk_size(
             nk_irr=nk_irr, nb_load=nb_load, ns=ns,
             ngkmax=int(wfn.ngkmax), mesh=mesh_xy, agreed_room=agreed_room,
         ) == 1
@@ -476,14 +475,13 @@ def compute_valence_rho_G_box(
             wfn, sym, k_spec, nb_load, density_band_stop,
         )
 
-    sym_perm = sym.fft_grid_pullback(sym.active_symmetry_rows, grid)
     try:
         if not stream_1k:
             rho_r_arr = rho_from_wfns(
                 psi_G, occ, kweights, mesh=mesh_xy, box_index=box_index,
                 fft_grid=grid, cell_volume=cell_volume,
                 spin_degeneracy=f_spin, U=u_qp_aligned,
-                sym=sym, sym_perm=sym_perm,
+                sym=sym,
                 room_bytes=agreed_room,
             )
         else:
@@ -491,7 +489,7 @@ def compute_valence_rho_G_box(
             sphere_tx_rho = SphereBoxPlan.from_box_index(box_index, grid)
             rho_r_arr = None
             for k_idx in range(nk_irr):
-                k_sub = _k_sub_spec(k_spec, k_idx, k_idx + 1)
+                k_sub = k_sub_spec(k_spec, k_idx, k_idx + 1)
                 psi_k = wfn.load(
                     bands=(0, nb_load), k=k_sub, sharding=band_sphere_spec(),
                     bispinor=False, bispinor_lift=None,
@@ -512,11 +510,9 @@ def compute_valence_rho_G_box(
                     if isinstance(psi_k, jax.Array) and not psi_k.is_deleted():
                         psi_k.delete()
                     del psi_k
-            if sym_perm is not None:
-                rho_r_arr = _symmetrise_rho_program(mesh_xy, False)(
-                    rho_r_arr,
-                    device_put_process_local(np.asarray(sym_perm, dtype=np.int32), rep),
-                )
+            if sym is not None:
+                from symmetry_maps import symmetrize_scalar_fft_field
+                rho_r_arr = symmetrize_scalar_fft_field(rho_r_arr, sym)
     finally:
         if owns_psi and isinstance(psi_G, jax.Array) and not psi_G.is_deleted():
             psi_G.delete()

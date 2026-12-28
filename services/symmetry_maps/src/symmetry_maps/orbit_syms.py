@@ -2312,22 +2312,199 @@ def fft_grid_pullback_cached(sym_matrices, translations, fft_grid, *,
         grid, bool(validate))
 
 
+@functools.lru_cache(maxsize=16)
+def _fft_grid_pullback_affine_memo(
+    matrices: bytes,
+    matrices_shape: tuple[int, int, int],
+    translations: bytes,
+    grid: tuple[int, int, int],
+    validate: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Memoised integer affine pullback coefficients ``(pull_coeffs, pull_shifts)``."""
+    fg = np.asarray(grid, dtype=np.int64)
+    S = np.frombuffer(matrices, dtype=np.int64).reshape(matrices_shape)
+    n_ops = int(S.shape[0])
+    if n_ops == 0:
+        c = np.empty((0, 3, 3), dtype=np.int32)
+        sh = np.empty((0, 3), dtype=np.int32)
+        c.setflags(write=False)
+        sh.setflags(write=False)
+        return c, sh
+
+    tau_frac = (
+        np.frombuffer(translations, dtype=np.float64).reshape(n_ops, 3)
+        / (2.0 * np.pi)
+    )
+    pull_raw, tau_grid, pull_rot_ok, tau_res = _action_parts(fg, S, tau_frac)
+    bad_tau = np.argwhere(tau_res > FFT_GRID_TAU_STEP_TOL)
+    if bad_tau.size:
+        bad_op, bad_ax = (int(v) for v in bad_tau[0])
+        raise RuntimeError(
+            "fft_grid_pullback_affine: fractional translation is not "
+            f"commensurate with the FFT grid for op {bad_op}, axis {bad_ax}: "
+            f"tau_frac={tau_frac[bad_op].tolist()}, "
+            f"tau*fft_grid={(tau_frac[bad_op] * fg).tolist()}, "
+            f"residual={tau_res[bad_op, bad_ax]:.6e}. Off-grid translations "
+            "cannot be represented by an FFT-grid pullback."
+        )
+    if not bool(pull_rot_ok.all()):
+        bad_op = int(np.flatnonzero(~pull_rot_ok)[0])
+        raise RuntimeError(
+            f"fft_grid_pullback_affine: op {bad_op} does not preserve FFT grid "
+            f"{fg.tolist()} (N_a * S[a, b] must be divisible by N_b)."
+        )
+    if validate:
+        Rinv = np.rint(np.linalg.inv(S.astype(np.float64))).astype(np.int64)
+        eye3 = np.eye(3, dtype=np.int64)
+        prod_r = np.einsum("sij,sjk->sik", S, Rinv)
+        prod_l = np.einsum("sij,sjk->sik", Rinv, S)
+        bad_inv = np.flatnonzero(
+            np.any(prod_r != eye3[None], axis=(1, 2))
+            | np.any(prod_l != eye3[None], axis=(1, 2))
+        )
+        if bad_inv.size:
+            raise RuntimeError(
+                f"fft_grid_pullback_affine: op {int(bad_inv[0])} has no exact integer inverse."
+            )
+        _, _, fwd_rot_ok, _ = _action_parts(fg, Rinv, tau_frac)
+        if not bool(fwd_rot_ok.all()):
+            bad_op = int(np.flatnonzero(~fwd_rot_ok)[0])
+            raise RuntimeError(
+                f"fft_grid_pullback_affine: inverse of op {bad_op} does not "
+                f"preserve FFT grid {fg.tolist()}."
+            )
+
+    pull_coeffs = (pull_raw % fg[None, :, None]).astype(np.int32)
+    pull_shifts = (
+        (-np.einsum("sab,sb->sa", pull_raw, tau_grid)) % fg[None, :]
+    ).astype(np.int32)
+    pull_coeffs.setflags(write=False)
+    pull_shifts.setflags(write=False)
+    return pull_coeffs, pull_shifts
+
+
+def fft_grid_pullback_affine(
+    sym,
+    grid,
+    *,
+    rows=None,
+    validate: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    r"""Compact exact integer affine pullback tables for an FFT grid.
+
+    Returns ``(pull_coeffs, pull_shifts, is_anti)`` with shapes
+    ``(n_ops, 3, 3) int32``, ``(n_ops, 3) int32``, and ``(n_ops,) bool``
+    representing the exact same real-space pullback as
+    :func:`fft_grid_pullback_perm` in :math:`O(n_{\mathrm{ops}})` memory
+    (~2.3 KiB vs ~384 MiB on ``128^3``)::
+
+        n_src = (pull_coeffs[op] @ n_dst + pull_shifts[op]) % grid
+
+    with ``is_anti[op]`` indicating antiunitary (TRS-conjugated) rows
+    ``row >= n_spatial``.  Validates translation commensurability within
+    :data:`FFT_GRID_TAU_STEP_TOL`, exact grid-preserving divisibility
+    ``N_a * S[a, b] % N_b == 0``, and exact unimodularity when
+    ``validate=True``.
+    """
+    fg = _checked_band_tail_fft_grid(grid, "fft_grid_pullback_affine")
+    spatial_raw = np.asarray(sym.sym_matrices)
+    if (spatial_raw.ndim != 3 or spatial_raw.shape[1:] != (3, 3)
+            or spatial_raw.shape[0] < 1
+            or not np.all(np.isfinite(spatial_raw))
+            or not np.array_equal(spatial_raw, np.rint(spatial_raw))):
+        raise ValueError(
+            "fft_grid_pullback_affine: sym.sym_matrices must be finite exact "
+            f"integer (n_spatial, 3, 3) with n_spatial >= 1; got {spatial_raw.shape}."
+        )
+    spatial = np.ascontiguousarray(np.rint(spatial_raw), dtype=np.int64)
+    n_spatial = int(spatial.shape[0])
+
+    translations = np.asarray(sym.translations, dtype=np.float64)
+    if (translations.ndim != 2 or translations.shape[0] < n_spatial
+            or translations.shape[1] != 3):
+        raise ValueError(
+            "fft_grid_pullback_affine: sym.translations must cover "
+            f"{n_spatial} spatial rows of length 3; got {translations.shape}."
+        )
+    if not np.all(np.isfinite(translations[:n_spatial])):
+        raise ValueError(
+            "fft_grid_pullback_affine: sym.translations contains non-finite values."
+        )
+
+    if rows is None:
+        rows_raw = getattr(sym, "active_symmetry_rows", np.arange(n_spatial, dtype=np.int32))
+    else:
+        rows_raw = rows
+    rows_arr = np.asarray(rows_raw)
+    if rows_arr.ndim != 1:
+        raise ValueError(
+            f"fft_grid_pullback_affine: rows must be 1-D; got shape {rows_arr.shape}."
+        )
+    if rows_arr.size == 0:
+        c = np.empty((0, 3, 3), dtype=np.int32)
+        sh = np.empty((0, 3), dtype=np.int32)
+        anti = np.empty((0,), dtype=np.bool_)
+        c.setflags(write=False)
+        sh.setflags(write=False)
+        anti.setflags(write=False)
+        return c, sh, anti
+    if rows_arr.dtype.kind not in "iu":
+        raise ValueError(
+            f"fft_grid_pullback_affine: rows must be integer; got dtype {rows_arr.dtype}."
+        )
+    rows_i32 = rows_arr.astype(np.int32, copy=False)
+    if np.any(rows_i32 < 0) or np.any(rows_i32 >= 2 * n_spatial):
+        raise ValueError(
+            "fft_grid_pullback_affine: rows must lie in "
+            f"[0, {2 * n_spatial}); got {rows_i32.tolist()}."
+        )
+
+    spatial_rows = rows_i32 % n_spatial
+    is_anti = np.ascontiguousarray(rows_i32 >= n_spatial, dtype=np.bool_)
+    is_anti.setflags(write=False)
+
+    S_sel = np.ascontiguousarray(spatial[spatial_rows], dtype=np.int64)
+    tau_sel = np.ascontiguousarray(translations[spatial_rows], dtype=np.float64)
+    pull_coeffs, pull_shifts = _fft_grid_pullback_affine_memo(
+        S_sel.tobytes(),
+        S_sel.shape,
+        tau_sel.tobytes(),
+        (int(fg[0]), int(fg[1]), int(fg[2])),
+        bool(validate),
+    )
+    return pull_coeffs, pull_shifts, is_anti
+
+
 @functools.lru_cache(maxsize=8)
-def _device_scalar_symmetrize(is_complex: bool, out_sharding=None):
-    """Cached ``lax.scan`` scalar FFT-field Reynolds projector (O(1) HLO)."""
-    def _run(flat, perm, is_anti):
+def _device_scalar_symmetrize_affine(
+    grid_shape: tuple[int, int, int],
+    is_complex: bool,
+    out_sharding=None,
+):
+    """Cached zero-table ``lax.scan`` scalar FFT-field Reynolds projector (O(1) HLO)."""
+    nx, ny, nz = (int(v) for v in grid_shape)
+    nyz = ny * nz
+
+    def _run(flat, coeffs, shifts, is_anti):
         acc_dtype = jnp.complex128 if is_complex else jnp.float64
         flat_c = flat.astype(acc_dtype)
+        ix = jnp.arange(nx, dtype=jnp.int32)[:, None, None]
+        iy = jnp.arange(ny, dtype=jnp.int32)[None, :, None]
+        iz = jnp.arange(nz, dtype=jnp.int32)[None, None, :]
 
         def step(acc, op):
-            p_row, anti = op
-            gathered = jnp.take(flat_c, p_row, axis=-1)
+            coeff, shift, anti = op
+            ox = (coeff[0, 0] * ix + coeff[0, 1] * iy + coeff[0, 2] * iz + shift[0]) % nx
+            oy = (coeff[1, 0] * ix + coeff[1, 1] * iy + coeff[1, 2] * iz + shift[1]) % ny
+            oz = (coeff[2, 0] * ix + coeff[2, 1] * iy + coeff[2, 2] * iz + shift[2]) % nz
+            idx = (ox * nyz + oy * nz + oz).reshape(-1)
+            gathered = jnp.take(flat_c, idx, axis=-1)
             if is_complex:
                 gathered = jnp.where(anti, jnp.conj(gathered), gathered)
             return acc + gathered, None
 
-        acc, _ = jax.lax.scan(step, jnp.zeros_like(flat_c), (perm, is_anti))
-        return (acc / jnp.asarray(perm.shape[0], dtype=jnp.float64)).astype(flat.dtype)
+        acc, _ = jax.lax.scan(step, jnp.zeros_like(flat_c), (coeffs, shifts, is_anti))
+        return (acc / jnp.asarray(coeffs.shape[0], dtype=jnp.float64)).astype(flat.dtype)
 
     return jax.jit(_run, out_shardings=out_sharding) if out_sharding is not None else jax.jit(_run)
 
@@ -2336,16 +2513,18 @@ def symmetrize_scalar_fft_field(field, sym):
     r"""Symmetrize a real or complex scalar field on the FFT grid over ``sym``.
 
     Applies the Reynolds group average over ``sym.active_symmetry_rows`` using
-    the service-owned real-space pullback ``sym.fft_grid_pullback``:
+    the service-owned zero-table integer affine pullback
+    :func:`fft_grid_pullback_affine`:
 
     .. math::
         \bar{\rho}(\mathbf{r}) = \frac{1}{|G|} \sum_{g \in G}
         \mathcal{C}_g\!\left(\rho\big(p_g(\mathbf{r})\big)\right).
 
-    Accepts ``(..., nx, ny, nz)`` NumPy or JAX arrays (preserving backend and
-    dtype).  Real fields with full global-TRS active rows deduplicate the
-    duplicate spatial half automatically (2x fewer gathers, bit-exact average).
-    Device arrays execute inside a single cached ``lax.scan`` JIT with O(1) HLO.
+    Accepts ``(..., nx, ny, nz)`` NumPy or JAX arrays (preserving backend,
+    dtype, and ``NamedSharding``).  Real fields with full global-TRS active
+    rows deduplicate the duplicate spatial half automatically (2x fewer
+    gathers, bit-exact average).  Device arrays execute inside a single cached
+    zero-table ``lax.scan`` JIT with O(1) HLO and ~2 KiB uploaded metadata.
     """
     on_device = isinstance(field, (jax.Array, jax.core.Tracer))
     val = field if on_device else np.asarray(field)
@@ -2360,6 +2539,17 @@ def symmetrize_scalar_fft_field(field, sym):
             f"symmetrize_scalar_fft_field: FFT grid extents must be positive; got {grid}."
         )
 
+    is_complex = bool(np.issubdtype(val.dtype, np.complexfloating))
+    if getattr(sym, "sym_matrices", None) is None or getattr(sym, "translations", None) is None:
+        # Minimal fallback solely for exotic test mocks lacking sym_matrices/translations.
+        active_fb = np.asarray(getattr(sym, "active_symmetry_rows"), dtype=np.int32).reshape(-1)
+        perm_fb = np.asarray(sym.fft_grid_pullback(active_fb, grid, validate=True), dtype=np.int32)
+        flat_fb = val.reshape(val.shape[:-3] + (-1,)).astype(
+            (jnp.complex128 if is_complex else jnp.float64) if on_device else (np.complex128 if is_complex else np.float64)
+        )
+        acc_fb = sum(flat_fb[..., p] for p in perm_fb) / float(perm_fb.shape[0])
+        return acc_fb.astype(val.dtype).reshape(val.shape)
+
     n_spatial = int(np.asarray(sym.sym_matrices).shape[0])
     active = np.asarray(
         getattr(sym, "active_symmetry_rows", np.arange(n_spatial, dtype=np.int32)),
@@ -2372,7 +2562,6 @@ def symmetrize_scalar_fft_field(field, sym):
             f"a nonempty unique subset of [0, {2 * n_spatial}); got {active.tolist()}."
         )
 
-    is_complex = bool(np.issubdtype(val.dtype, np.complexfloating))
     if (not is_complex and active.size == 2 * n_spatial
             and np.array_equal(np.sort(active), np.arange(2 * n_spatial, dtype=np.int32))):
         rows_use = np.arange(n_spatial, dtype=np.int32)
@@ -2387,12 +2576,13 @@ def symmetrize_scalar_fft_field(field, sym):
         if np.array_equal(S0, np.eye(3, dtype=S0.dtype)) and not np.any(np.abs(t0) > 1.0e-12):
             return val
 
-    perm = sym.fft_grid_pullback(rows_use, grid, validate=True)
-    is_anti = (rows_use >= n_spatial)
-    lead_shape = val.shape[:-3]
-    flat = val.reshape(lead_shape + (-1,))
+    pull_coeffs, pull_shifts, is_anti = fft_grid_pullback_affine(
+        sym, grid, rows=rows_use, validate=True,
+    )
 
     if on_device:
+        lead_shape = val.shape[:-3]
+        flat = val.reshape(lead_shape + (-1,))
         field_sh = getattr(val, "sharding", None)
         if (not isinstance(val, jax.core.Tracer)
                 and isinstance(field_sh, jax.sharding.NamedSharding)):
@@ -2401,26 +2591,49 @@ def symmetrize_scalar_fft_field(field, sym):
             rep = NamedSharding(field_sh.mesh, P())
             flat_sh = getattr(flat, "sharding", None)
             out_flat_sh = flat_sh if isinstance(flat_sh, NamedSharding) else rep
-            out_flat = _device_scalar_symmetrize(is_complex, out_flat_sh)(
+            out_flat = _device_scalar_symmetrize_affine(grid, is_complex, out_flat_sh)(
                 flat,
-                device_put_process_local(np.asarray(perm, dtype=np.int32), rep),
-                device_put_process_local(np.asarray(is_anti, dtype=np.bool_), rep),
+                device_put_process_local(pull_coeffs, rep),
+                device_put_process_local(pull_shifts, rep),
+                device_put_process_local(is_anti, rep),
             )
             return jax.lax.with_sharding_constraint(out_flat.reshape(val.shape), field_sh)
-        out_flat = _device_scalar_symmetrize(is_complex)(
-            flat, jnp.asarray(perm, dtype=jnp.int32), jnp.asarray(is_anti, dtype=jnp.bool_)
+        out_flat = _device_scalar_symmetrize_affine(grid, is_complex)(
+            flat,
+            jnp.asarray(pull_coeffs, dtype=jnp.int32),
+            jnp.asarray(pull_shifts, dtype=jnp.int32),
+            jnp.asarray(is_anti, dtype=jnp.bool_),
         )
         return out_flat.reshape(val.shape)
 
     acc_dtype = np.complex128 if is_complex else np.float64
-    acc = np.zeros(flat.shape, dtype=acc_dtype)
-    for idx_op in range(int(perm.shape[0])):
-        term = flat[..., perm[idx_op]]
+    val_c = val.astype(acc_dtype, copy=False)
+    acc = np.zeros(val.shape, dtype=acc_dtype)
+    nx, ny, nz = grid
+    axes = (
+        np.arange(nx, dtype=np.intp)[:, None, None],
+        np.arange(ny, dtype=np.intp)[None, :, None],
+        np.arange(nz, dtype=np.intp)[None, None, :],
+    )
+    zero3 = np.zeros((1, 1, 1), dtype=np.intp)
+    c_i = pull_coeffs.astype(np.intp)
+    s_i = pull_shifts.astype(np.intp)
+    n_ops = int(pull_coeffs.shape[0])
+    for idx_op in range(n_ops):
+        coords = []
+        for ax, n_ax in enumerate(grid):
+            acc_ax = zero3 + s_i[idx_op, ax]
+            for b in range(3):
+                cb = int(c_i[idx_op, ax, b])
+                if cb:
+                    acc_ax = acc_ax + cb * axes[b]
+            coords.append(np.mod(acc_ax, n_ax))
+        term = val_c[..., coords[0], coords[1], coords[2]]
         if is_complex and bool(is_anti[idx_op]):
             term = np.conj(term)
         acc += term
-    acc /= float(perm.shape[0])
-    return acc.astype(val.dtype, copy=False).reshape(val.shape)
+    acc /= float(n_ops)
+    return acc.astype(val.dtype, copy=False)
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -2509,6 +2722,63 @@ def _checked_band_tail_fft_grid(fft_grid, who: str) -> np.ndarray:
     return fg
 
 
+@functools.lru_cache(maxsize=16)
+def _band_tail_spatial_grid_action_memo(
+    matrices: bytes,
+    matrices_shape: tuple[int, int, int],
+    tau_frac_bytes: bytes,
+    grid: tuple[int, int, int],
+):
+    """Content-addressed bounded cache for exact integer pullback & forward grid actions."""
+    fg = np.asarray(grid, dtype=np.int64)
+    spatial = np.frombuffer(matrices, dtype=np.int64).reshape(matrices_shape).copy()
+    n_spatial = int(spatial.shape[0])
+    tau_frac = np.frombuffer(tau_frac_bytes, dtype=np.float64).reshape(n_spatial, 3).copy()
+
+    Rinv = np.rint(np.linalg.inv(spatial.astype(np.float64))).astype(np.int64)
+    eye3 = np.eye(3, dtype=np.int64)
+    prod_r = np.einsum("sij,sjk->sik", spatial, Rinv)
+    prod_l = np.einsum("sij,sjk->sik", Rinv, spatial)
+    bad_inv = np.flatnonzero(
+        np.any(prod_r != eye3[None], axis=(1, 2))
+        | np.any(prod_l != eye3[None], axis=(1, 2))
+    )
+    if bad_inv.size:
+        raise RuntimeError(f"spatial op {int(bad_inv[0])} has no exact integer inverse.")
+
+    pull_raw, tau_grid, pull_rot_ok, tau_res = _action_parts(fg, spatial, tau_frac)
+    fwd_raw, _, fwd_rot_ok, _ = _action_parts(fg, Rinv, tau_frac)
+    if not bool(pull_rot_ok.all()) or not bool(fwd_rot_ok.all()):
+        bad_arr = np.flatnonzero(~(pull_rot_ok & fwd_rot_ok))
+        bad_s = int(bad_arr[0])
+        raise RuntimeError(
+            f"spatial op {bad_s} does not preserve FFT grid {fg.tolist()} "
+            "(N_a * M[s, a, b] must be divisible by N_b for both M and inv(M))."
+        )
+    bad_tau = np.argwhere(tau_res > FFT_GRID_TAU_STEP_TOL)
+    if bad_tau.size:
+        bad_s, bad_ax = (int(v) for v in bad_tau[0])
+        raise RuntimeError(
+            f"fractional translation for spatial op {bad_s}, axis {bad_ax} is "
+            f"not commensurate with FFT grid {fg.tolist()} "
+            f"(residual {tau_res[bad_s, bad_ax]:.6e} > {FFT_GRID_TAU_STEP_TOL:.1e})."
+        )
+
+    pull_coeffs = (pull_raw % fg[None, :, None]).astype(np.int32)
+    pull_shifts = (
+        (-np.einsum("sab,sb->sa", pull_raw, tau_grid)) % fg[None, :]
+    ).astype(np.int32)
+    fwd_coeffs = (fwd_raw % fg[None, :, None]).astype(np.int32)
+    fwd_shifts = (tau_grid % fg[None, :]).astype(np.int32)
+    result = (
+        fg, spatial, Rinv, tau_frac, tau_grid,
+        pull_raw, fwd_raw, pull_coeffs, pull_shifts, fwd_coeffs, fwd_shifts,
+    )
+    for arr in result:
+        arr.setflags(write=False)
+    return result
+
+
 def _band_tail_spatial_grid_action(sym, fft_grid, who: str):
     """Validate spatial ops and build exact integer pullback & forward grid actions."""
     fg = _checked_band_tail_fft_grid(fft_grid, who)
@@ -2521,17 +2791,8 @@ def _band_tail_spatial_grid_action(sym, fft_grid, who: str):
             f"{who}: sym.sym_matrices must be finite exact integer (n_spatial, 3, 3) "
             f"with n_spatial >= 1; got shape {spatial_raw.shape}."
         )
-    spatial = np.rint(spatial_raw).astype(np.int64)
+    spatial = np.ascontiguousarray(np.rint(spatial_raw), dtype=np.int64)
     n_spatial = int(spatial.shape[0])
-
-    Rinv = np.rint(np.linalg.inv(spatial.astype(np.float64))).astype(np.int64)
-    eye3 = np.eye(3, dtype=np.int64)
-    for s in range(n_spatial):
-        if (not np.array_equal(spatial[s] @ Rinv[s], eye3)
-                or not np.array_equal(Rinv[s] @ spatial[s], eye3)):
-            raise RuntimeError(
-                f"{who}: spatial op {s} has no exact integer inverse."
-            )
 
     translations = np.asarray(sym.translations, dtype=np.float64)
     if translations.ndim != 2 or translations.shape[0] < n_spatial or translations.shape[1] != 3:
@@ -2541,36 +2802,19 @@ def _band_tail_spatial_grid_action(sym, fft_grid, who: str):
         )
     if not np.all(np.isfinite(translations[:n_spatial])):
         raise ValueError(f"{who}: sym.translations contains non-finite values.")
-    tau_frac = translations[:n_spatial] / (2.0 * np.pi)
-
-    pull_raw, tau_grid, pull_rot_ok, tau_res = _action_parts(fg, spatial, tau_frac)
-    fwd_raw, _, fwd_rot_ok, _ = _action_parts(fg, Rinv, tau_frac)
-    if not bool(pull_rot_ok.all()) or not bool(fwd_rot_ok.all()):
-        bad_arr = np.flatnonzero(~(pull_rot_ok & fwd_rot_ok))
-        bad_s = int(bad_arr[0])
-        raise RuntimeError(
-            f"{who}: spatial op {bad_s} does not preserve FFT grid {fg.tolist()} "
-            "(N_a * M[s, a, b] must be divisible by N_b for both M and inv(M))."
-        )
-    bad_tau = np.argwhere(tau_res > FFT_GRID_TAU_STEP_TOL)
-    if bad_tau.size:
-        bad_s, bad_ax = (int(v) for v in bad_tau[0])
-        raise RuntimeError(
-            f"{who}: fractional translation for spatial op {bad_s}, axis {bad_ax} is "
-            f"not commensurate with FFT grid {fg.tolist()} "
-            f"(residual {tau_res[bad_s, bad_ax]:.6e} > {FFT_GRID_TAU_STEP_TOL:.1e})."
-        )
-
-    pull_coeffs = (pull_raw % fg[None, :, None]).astype(np.int32)
-    pull_shifts = (
-        (-np.einsum("sab,sb->sa", pull_raw, tau_grid)) % fg[None, :]
-    ).astype(np.int32)
-    fwd_coeffs = (fwd_raw % fg[None, :, None]).astype(np.int32)
-    fwd_shifts = (tau_grid % fg[None, :]).astype(np.int32)
-    return (
-        fg, spatial, Rinv, tau_frac, tau_grid,
-        pull_raw, fwd_raw, pull_coeffs, pull_shifts, fwd_coeffs, fwd_shifts,
+    tau_frac = np.ascontiguousarray(
+        translations[:n_spatial] / (2.0 * np.pi), dtype=np.float64
     )
+
+    try:
+        return _band_tail_spatial_grid_action_memo(
+            spatial.tobytes(),
+            spatial.shape,
+            tau_frac.tobytes(),
+            (int(fg[0]), int(fg[1]), int(fg[2])),
+        )
+    except RuntimeError as exc:
+        raise RuntimeError(f"{who}: {exc}") from None
 
 
 @functools.lru_cache(maxsize=8)
@@ -3272,11 +3516,23 @@ def symmetrized_sphere_points(
         if m_raw.shape[0] == 0:
             m_closed = np.empty((0, 3), dtype=np.int64)
         else:
-            pieces = [
-                m_raw @ A[int(s)].T + (t_grid[int(s)] - fg * wrap_L[int(s), a0])[None, :]
-                for s in site_ops
-            ]
-            m_closed = np.unique(np.concatenate(pieces, axis=0), axis=0)
+            shift_site = t_grid[site_ops] - fg[None, :] * wrap_L[site_ops, a0]
+            m_all = (
+                np.einsum("sij,nj->sni", A[site_ops], m_raw) + shift_site[:, None, :]
+            ).reshape(-1, 3)
+            m_min = int(m_all.min())
+            m_max = int(m_all.max())
+            off = -m_min
+            stride = m_max - m_min + 1
+            if stride < (1 << 21):
+                keys = (
+                    ((m_all[:, 0] + off) * stride + (m_all[:, 1] + off)) * stride
+                    + (m_all[:, 2] + off)
+                )
+                _, uniq_idx = np.unique(keys, return_index=True)
+                m_closed = np.ascontiguousarray(m_all[uniq_idx])
+            else:
+                m_closed = np.unique(m_all, axis=0)
         flat0 = _flat_of_m(m_closed)
         if np.unique(flat0).size != flat0.size:
             raise ValueError(
@@ -3330,50 +3586,68 @@ def symmetrized_sphere_points(
             index[a, :c] = flat_by_atom[a].astype(np.int32)
             position[a, :c] = m_by_atom[a].astype(np.float64) / fg_f[None, :]
 
-    # Step 3: construct and certify exact bijective forward_perm and pullback perm.
+    # Step 3: construct and certify exact bijective forward_perm and pullback perm
+    # vectorized over all spatial operations per source atom.
     base_pad = np.arange(n_s, dtype=np.int32)
     perm = np.broadcast_to(base_pad[None, None, :], (n_spatial, n_at, n_s)).copy()
     forward_perm = np.broadcast_to(base_pad[None, None, :], (n_spatial, n_at, n_s)).copy()
 
-    for s in range(n_spatial):
-        A_s = A[s]
-        t_s = t_grid[s]
-        for b in range(n_at):
-            a = int(orbits.atom_map[s, b])
-            c = int(counts[b])
-            if c != int(counts[a]):
-                raise RuntimeError(
-                    f"symmetrized_sphere_points: count mismatch between orbit members "
-                    f"b={b} ({c}) and a={a} ({int(counts[a])}) under op {s}."
-                )
-            if c == 0:
-                continue
-            m_img = m_by_atom[b] @ A_s.T + (t_s - fg * wrap_L[s, b])[None, :]
-            flat_img = _flat_of_m(m_img)
+    for b in range(n_at):
+        c = int(counts[b])
+        targets_b = orbits.atom_map[:, b]
+        mismatch = np.flatnonzero(counts[targets_b] != c)
+        if mismatch.size:
+            bad_s = int(mismatch[0])
+            bad_a = int(targets_b[bad_s])
+            raise RuntimeError(
+                f"symmetrized_sphere_points: count mismatch between orbit members "
+                f"b={b} ({c}) and a={bad_a} ({int(counts[bad_a])}) under op {bad_s}."
+            )
+        if c == 0:
+            continue
+        shifts_b = t_grid - fg[None, :] * wrap_L[:, b, :]        # (n_spatial, 3)
+        m_imgs = np.einsum("sij,nj->sni", A, m_by_atom[b]) + shifts_b[:, None, :]
+        w_imgs = m_imgs % fg[None, None, :]
+        flat_imgs = (w_imgs[..., 0] * ny + w_imgs[..., 1]) * nz + w_imgs[..., 2]
+        arange_c = np.arange(c, dtype=np.int32)
+
+        for a_val in np.unique(targets_b):
+            a = int(a_val)
+            s_grp = np.flatnonzero(targets_b == a)
             sf_a = sorted_flat_by_atom[a]
-            pos_hit = np.searchsorted(sf_a, flat_img)
+            fi = flat_imgs[s_grp]
+            pos_hit = np.searchsorted(sf_a, fi)
             pos_c = np.minimum(pos_hit, c - 1)
-            ok = (pos_hit < c) & (sf_a[pos_c] == flat_img)
+            ok = (pos_hit < c) & (sf_a[pos_c] == fi)
             if not bool(np.all(ok)):
-                bad = int(np.flatnonzero(~ok)[0])
+                bad_gi, bad_ni = (int(v) for v in np.argwhere(~ok)[0])
+                bad_s = int(s_grp[bad_gi])
                 raise RuntimeError(
-                    f"symmetrized_sphere_points: sphere closure failed for op {s}, "
-                    f"atom {b} -> {a} at point {m_img[bad].tolist()}."
+                    f"symmetrized_sphere_points: sphere closure failed for op {bad_s}, "
+                    f"atom {b} -> {a} at point {m_imgs[bad_s, bad_ni].tolist()}."
                 )
-            slots = order_by_atom[a][pos_c]
-            if not np.array_equal(m_by_atom[a][slots], m_img):
+            slots = order_by_atom[a][pos_c]                      # (n_grp, c)
+            m_a = m_by_atom[a]
+            m_grp = m_imgs[s_grp]
+            if not np.array_equal(m_a[slots], m_grp):
+                bad_gi = int(
+                    np.flatnonzero(np.any(m_a[slots] != m_grp, axis=(1, 2)))[0]
+                )
                 raise RuntimeError(
                     f"symmetrized_sphere_points: unwrapped integer coordinate mismatch "
-                    f"for op {s}, atom {b} -> {a}."
+                    f"for op {int(s_grp[bad_gi])}, atom {b} -> {a}."
                 )
-            if np.unique(slots).size != c:
+            seen = np.zeros((s_grp.size, c), dtype=np.bool_)
+            seen[np.arange(s_grp.size)[:, None], slots] = True
+            if not bool(seen.all()):
+                bad_gi = int(np.flatnonzero(~np.all(seen, axis=1))[0])
                 raise RuntimeError(
-                    f"symmetrized_sphere_points: non-bijective sphere map for op {s}, "
-                    f"atom {b} -> {a}."
+                    f"symmetrized_sphere_points: non-bijective sphere map for op "
+                    f"{int(s_grp[bad_gi])}, atom {b} -> {a}."
                 )
             slots_i32 = slots.astype(np.int32)
-            forward_perm[s, b, :c] = slots_i32
-            perm[s, a, slots_i32] = np.arange(c, dtype=np.int32)
+            forward_perm[s_grp, b, :c] = slots_i32
+            perm[s_grp[:, None], a, slots_i32] = arange_c[None, :]
 
     for arr in (index, position, counts, perm, forward_perm):
         arr.setflags(write=False)

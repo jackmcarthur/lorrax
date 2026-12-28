@@ -2333,7 +2333,6 @@ def rebuild_hartree_dft_basis(inputs, U_qp, occupations_full,
         spin_degeneracy=f_spin,
         include_dirac_current=include_current,
         charge_nspinor=charge_ns, sym=inputs.sym,
-        sym_perm=inputs.sym.fft_grid_pullback(inputs.sym.active_symmetry_rows, grid),
         memory_budget_bytes=float(getattr(getattr(inputs.config, "memory", None),
                                           "per_device_gb", 0.0)) * 1e9)
     rho_r = fields[0] if include_current else fields
@@ -2343,7 +2342,8 @@ def rebuild_hartree_dft_basis(inputs, U_qp, occupations_full,
             rho_r, inputs.wfn,
             truncation_2d=(dft_sys_dim(
                 inputs.wfn, fallback=inputs.config.sys_dim) == 2),
-            expected_electrons=expected_electrons)
+            expected_electrons=expected_electrons,
+            already_symmetrized=True)
 
     V_T_r = None
     if include_current:

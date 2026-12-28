@@ -855,8 +855,12 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
     return body
 
 
-def reduce_local_density(partial_field, *, mesh: Mesh):
-    """Reduce a ``local_only`` per-device partial density ``(n_dev, ...)`` via one ``ordered_psum``."""
+def reduce_local_density(partial_field, *, mesh: Mesh, sym=None):
+    """Reduce a ``local_only`` per-device partial density ``(n_dev, ...)`` via one ``ordered_psum``.
+
+    When ``sym`` is supplied, projects the reduced scalar density onto the
+    crystal space group via zero-table :func:`symmetry_maps.symmetrize_scalar_fft_field`.
+    """
     from jax import shard_map
 
     arr = jnp.asarray(partial_field)
@@ -882,7 +886,11 @@ def reduce_local_density(partial_field, *, mesh: Mesh):
         (arr.shape, str(arr.dtype), mesh, _sharding_key(arr)[1]),
         build,
     )
-    return fn(arr)
+    out = fn(arr)
+    if sym is not None:
+        from symmetry_maps import symmetrize_scalar_fft_field
+        out = symmetrize_scalar_fft_field(out, sym)
+    return out
 
 
 def _rho_from_wfns_impl(psi_G, occ, kweights, *, mesh: Mesh, box_index,
@@ -944,11 +952,11 @@ def _rho_from_wfns_impl(psi_G, occ, kweights, *, mesh: Mesh, box_index,
         raise ValueError(
             "rho_from_wfns: charge_nspinor does not apply to the complete "
             "two-component spin-density matrix")
-    if return_spin_matrix and sym_perm is not None:
+    if return_spin_matrix and (sym_perm is not None or sym is not None):
         raise ValueError(
-            "rho_from_wfns: sym_perm is a scalar-density projector and "
+            "rho_from_wfns: sym/sym_perm is a scalar-density projector and "
             "cannot act on rho_ab. Request the raw matrix with "
-            "sym_perm=None, then apply the canonical spinor/axial/TR "
+            "sym=None, sym_perm=None, then apply the canonical spinor/axial/TR "
             "symmetry action.")
     p_prod = spec_divisor(mesh, _band_spec(), 1)
     psi = pad_axis(psi, p_prod, axis=1).array
@@ -969,21 +977,26 @@ def _rho_from_wfns_impl(psi_G, occ, kweights, *, mesh: Mesh, box_index,
                                 (0, nb_pad - int(U_j.shape[1])),
                                 (0, nb_pad - int(U_j.shape[2]))))
 
-    need_w_host = have_U or (not return_spin_matrix and not per_k and sym_perm is None)
+    need_w_host = have_U or (
+        not return_spin_matrix and not per_k and not local_only
+        and sym_perm is None and sym is None
+    )
     if need_w_host:
         w_np = np.asarray(kweights, dtype=np.float64)
-        if (not return_spin_matrix and not per_k and sym_perm is None
+        if (not return_spin_matrix and not per_k and not local_only
+                and sym_perm is None and sym is None
                 and w_np.size > 1
                 and not np.allclose(
                     w_np, w_np[0], rtol=0, atol=1e-12)):
             raise ValueError(
                 f"rho_from_wfns: kweights are non-uniform "
                 f"(min {w_np.min():.6g}, max {w_np.max():.6g}), so this k-set is "
-                f"reduced, but sym_perm=None.  A weighted sum over a reduced set "
-                f"is the density of the representatives, not of the crystal, and "
-                f"it still integrates to the exact electron count — so no other "
-                f"check here would catch it.  Pass "
-                f"symmetry_maps.fft_grid_pullback_perm(...).")
+                f"reduced, but sym=None and sym_perm=None.  A weighted sum over a "
+                f"reduced set is the density of the representatives, not of the "
+                f"crystal, and it still integrates to the exact electron count — "
+                f"so no other check here would catch it.  Pass sym=SymMaps "
+                f"(zero-table affine) or "
+                f"sym_perm=symmetry_maps.fft_grid_pullback_perm(...).")
     else:
         w_np = None
     w_j = (kweights if isinstance(kweights, jax.Array) and kweights.dtype == jnp.float64
@@ -1055,6 +1068,12 @@ def _rho_from_wfns_impl(psi_G, occ, kweights, *, mesh: Mesh, box_index,
     sp_j = (jnp.zeros((1, 1), dtype=jnp.int32) if sym_perm is None
             else jnp.asarray(sym_perm, dtype=jnp.int32))
     result = fn(psi, U_j if have_U else None, occ_j, w_j, bidx_j, sp_j)
+    if sym is not None and sym_perm is None:
+        from symmetry_maps import symmetrize_scalar_fft_field
+        if include_current:
+            result = result.at[0].set(symmetrize_scalar_fft_field(result[0], sym))
+        else:
+            result = symmetrize_scalar_fft_field(result, sym)
     if include_current and sym is not None:
         from symmetry_maps import project_polar_fft_field
         projected = project_polar_fft_field(result[1:], sym)
