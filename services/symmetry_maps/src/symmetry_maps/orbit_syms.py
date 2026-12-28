@@ -3003,6 +3003,582 @@ def symmetrize_band_tail_pull(pull_table, sym, fft_grid):
     )
 
 
+# ─────────────────────────────────────────────────────────────────────────
+# Sharded G-space S_{2z} band-tail symmetrizers (full80 / ch65 / ch42)
+# ─────────────────────────────────────────────────────────────────────────
+
+#: Default threshold (128 MiB) above which a multiplet switches from single-gather
+#: ``all_gather`` to the ``O(N_{2z}/P)`` ``lax.ppermute`` ring path.
+_BAND_TAIL_G_RING_THRESHOLD_BYTES: int = 128 << 20
+
+#: Disjoint O(3) multiplet decompositions for G-space band-tail layouts.
+#: Each entry is ``(kind, channel_indices)`` with ``C <= 9`` for ``ch42``
+#: and ``C <= 18`` for ``ch65`` / ``full80``:
+#:   - ``"scalar"``: trivial identity representation (C scalars)
+#:   - ``"vec3"``:   k polar 3-vectors, ``O_s`` (primal) / ``O_s^T`` (dual)
+#:   - ``"d2"``:     k unscaled sym rank-2 6-vectors, ``D2(O_s)`` / ``D2(O_s)^T``
+#:   - ``"mat3x3"``: k 3x3 tensors, ``O_s V O_s^T`` / ``O_s^T V O_s``
+#:   - ``"mat3x6"``: k 3x6 tensors, ``O_s W D2(O_s)^T`` / ``O_s^T W D2(O_s)``
+_BT_G_MULTIPLETS: dict[str, tuple[tuple[str, tuple[int, ...]], ...]] = {
+    "full80": (
+        ("scalar", (0, 1, 5, 15, 16, 17, 21, 31)),
+        ("vec3", (2, 3, 4, 18, 19, 20, 6, 7, 8, 22, 23, 24)),
+        ("vec3", (32, 48, 64, 33, 49, 65, 37, 53, 69, 47, 63, 79)),
+        ("d2", (9, 10, 11, 12, 13, 14, 25, 26, 27, 28, 29, 30)),
+        ("mat3x3", (
+            34, 35, 36, 50, 51, 52, 66, 67, 68,
+            38, 39, 40, 54, 55, 56, 70, 71, 72,
+        )),
+        ("mat3x6", (
+            41, 42, 43, 44, 45, 46,
+            57, 58, 59, 60, 61, 62,
+            73, 74, 75, 76, 77, 78,
+        )),
+    ),
+    "ch65": (
+        ("scalar", (0, 1, 5, 15, 19)),
+        ("vec3", (2, 3, 4, 6, 7, 8, 16, 17, 18, 20, 21, 22, 23, 27, 31)),
+        ("d2", (
+            9, 10, 11, 12, 13, 14,
+            35, 36, 37, 38, 39, 40,
+            41, 42, 43, 44, 45, 46,
+        )),
+        ("mat3x3", (24, 25, 26, 28, 29, 30, 32, 33, 34)),
+        ("mat3x6", (
+            47, 48, 49, 50, 51, 52,
+            53, 54, 55, 56, 57, 58,
+            59, 60, 61, 62, 63, 64,
+        )),
+    ),
+    "ch42": (
+        ("scalar", (0, 1, 2, 12, 16, 38)),
+        ("vec3", (3, 4, 5, 13, 14, 15, 17, 18, 19)),
+        ("vec3", (20, 24, 28, 39, 40, 41)),
+        ("d2", (6, 7, 8, 9, 10, 11)),
+        ("d2", (32, 33, 34, 35, 36, 37)),
+        ("mat3x3", (21, 22, 23, 25, 26, 27, 29, 30, 31)),
+    ),
+}
+
+
+def _bt_g_inv_order(layout: str) -> np.ndarray:
+    """Inverse channel permutation restoring original channel order from multiplet concat."""
+    fwd = [idx for _, idxs in _BT_G_MULTIPLETS[layout] for idx in idxs]
+    inv = np.empty(len(fwd), dtype=np.int32)
+    inv[np.asarray(fwd, dtype=np.int32)] = np.arange(len(fwd), dtype=np.int32)
+    inv.setflags(write=False)
+    return inv
+
+
+_BT_G_INV_ORDER: dict[str, np.ndarray] = {
+    name: _bt_g_inv_order(name) for name in _BT_G_MULTIPLETS
+}
+
+
+def _bt_from_real_rows_axis0(row, partner_loc):
+    """Reconstruct complex Hermitian modes ``(n_2z_loc, ...)`` from ``Re z - Im z`` real rows."""
+    m = jnp.take(row, partner_loc, axis=0)
+    return 0.5 * jax.lax.complex(row + m, m - row)
+
+
+def _bt_hermitian_real_rows(z, partner_loc, valid_loc):
+    """Enforce ``z(-G) = conj z(G)``, pack to ``Re z - Im z``, and zero padded slots."""
+    ze = 0.5 * (z + jnp.conj(jnp.take(z, partner_loc, axis=0)))
+    mask = valid_loc.reshape((int(z.shape[0]),) + (1,) * (z.ndim - 1))
+    return jnp.where(mask, ze.real - ze.imag, 0.0)
+
+
+def _bt_g_phase(g_mod, tau_mod_s, fg64, inv_fg, dual: bool):
+    """Exact grid-commensurate Fourier phase ``exp(+-2 pi i G . (tau_grid / fg))``."""
+    rem = (g_mod.astype(jnp.int64) * tau_mod_s.astype(jnp.int64)[None, :]) % fg64[None, :]
+    frac = jnp.sum(rem.astype(jnp.float64) * inv_fg[None, :], axis=1)
+    angle = ((2.0 * np.pi) if dual else (-2.0 * np.pi)) * frac
+    return jax.lax.complex(jnp.cos(angle), jnp.sin(angle))
+
+
+def _bt_g_mix_multiplet(kind: str, z, o_mat, d2_mat):
+    """Apply primal/dual O(3) multiplet representation to ``z (n_loc, C)`` complex128."""
+    if kind == "scalar":
+        return z
+    n_loc, n_ch = int(z.shape[0]), int(z.shape[1])
+    if kind == "vec3":
+        k = n_ch // 3
+        zr, zi = z.real.reshape(n_loc, k, 3), z.imag.reshape(n_loc, k, 3)
+        re = jnp.einsum("gkb,ab->gka", zr, o_mat)
+        im = jnp.einsum("gkb,ab->gka", zi, o_mat)
+        return jax.lax.complex(re, im).reshape(n_loc, n_ch)
+    if kind == "d2":
+        k = n_ch // 6
+        zr, zi = z.real.reshape(n_loc, k, 6), z.imag.reshape(n_loc, k, 6)
+        re = jnp.einsum("gkq,pq->gkp", zr, d2_mat)
+        im = jnp.einsum("gkq,pq->gkp", zi, d2_mat)
+        return jax.lax.complex(re, im).reshape(n_loc, n_ch)
+    if kind == "mat3x3":
+        k = n_ch // 9
+        zr, zi = z.real.reshape(n_loc, k, 3, 3), z.imag.reshape(n_loc, k, 3, 3)
+        re = jnp.einsum("gkad,bd->gkab", jnp.einsum("ac,gkcd->gkad", o_mat, zr), o_mat)
+        im = jnp.einsum("gkad,bd->gkab", jnp.einsum("ac,gkcd->gkad", o_mat, zi), o_mat)
+        return jax.lax.complex(re, im).reshape(n_loc, n_ch)
+    if kind == "mat3x6":
+        k = n_ch // 18
+        zr, zi = z.real.reshape(n_loc, k, 3, 6), z.imag.reshape(n_loc, k, 3, 6)
+        re = jnp.einsum("gkaq,pq->gkap", jnp.einsum("ac,gkcq->gkaq", o_mat, zr), d2_mat)
+        im = jnp.einsum("gkaq,pq->gkap", jnp.einsum("ac,gkcq->gkaq", o_mat, zi), d2_mat)
+        return jax.lax.complex(re, im).reshape(n_loc, n_ch)
+    raise ValueError(f"_bt_g_mix_multiplet: unknown multiplet kind {kind!r}.")
+
+
+@functools.lru_cache(maxsize=16)
+def _band_tail_sym_g_program(
+    mesh,
+    layout: str,
+    dual: bool,
+    ring_flags: tuple[bool, ...],
+):
+    """Cached ``shard_map`` G-space band-tail symmetrizer (fast ``all_gather`` + ``ppermute`` ring)."""
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    p_sz = px * py
+    ring_perm = [(r, (r + 1) % p_sz) for r in range(p_sz)]
+    multiplets = _BT_G_MULTIPLETS[layout]
+    inv_order_np = _BT_G_INV_ORDER[layout]
+    any_ring = any(ring_flags)
+
+    def local(flat_in, g_int_loc, partner_loc, valid_loc, fg32, rot_mats, tau_mod, o_mats, d2_mats):
+        n_loc, n_sets = int(flat_in.shape[0]), int(flat_in.shape[1])
+        n_2z_pad = p_sz * n_loc
+        my_rank = jax.lax.axis_index("x") * jnp.int32(py) + jax.lax.axis_index("y")
+        ny, nz = fg32[1], fg32[2]
+        n_r = fg32[0] * ny * nz
+        fg64 = fg32.astype(jnp.int64)
+        inv_fg = 1.0 / fg32.astype(jnp.float64)
+        g_mod_self = g_int_loc % fg32[None, :]
+        flat_loc = jnp.where(
+            valid_loc,
+            (g_mod_self[:, 0] * ny + g_mod_self[:, 1]) * nz + g_mod_self[:, 2],
+            n_r,
+        )
+
+        # Build per-op source slot lookup ONCE across all multiplets.
+        if not any_ring:
+            flat_all = (
+                flat_loc if p_sz == 1
+                else jax.lax.all_gather(flat_loc, ("x", "y"), axis=0, tiled=True)
+            )
+            k_all, slot_all = jax.lax.sort_key_val(
+                flat_all, jnp.arange(n_2z_pad, dtype=jnp.int32),
+            )
+
+            def _lookup_fast(_, rot_s):
+                g_rot = (g_int_loc @ rot_s) % fg32[None, :]
+                q_key = (g_rot[:, 0] * ny + g_rot[:, 1]) * nz + g_rot[:, 2]
+                pos = jnp.searchsorted(k_all, q_key)
+                pos_safe = jnp.minimum(pos, jnp.int32(n_2z_pad - 1))
+                hit = valid_loc & (pos < n_2z_pad) & (k_all[pos_safe] == q_key)
+                return None, jnp.where(hit, slot_all[pos_safe], jnp.int32(n_2z_pad))
+
+            _, src_slot = jax.lax.scan(_lookup_fast, None, rot_mats)
+            src_rank = src_loc = None
+        else:
+            def _make_qkey(_, rot_s):
+                g_rot = (g_int_loc @ rot_s) % fg32[None, :]
+                return None, (g_rot[:, 0] * ny + g_rot[:, 1]) * nz + g_rot[:, 2]
+
+            _, q_keys = jax.lax.scan(_make_qkey, None, rot_mats)
+            k_loc, idx_loc = jax.lax.sort_key_val(
+                flat_loc, jnp.arange(n_loc, dtype=jnp.int32),
+            )
+
+            def _match_shard(sr, sl, k_cur, idx_cur, src_id):
+                def _s_step(_, args):
+                    sr_s, sl_s, q_s = args
+                    pos = jnp.searchsorted(k_cur, q_s)
+                    pos_safe = jnp.minimum(pos, jnp.int32(n_loc - 1))
+                    hit = valid_loc & (pos < n_loc) & (k_cur[pos_safe] == q_s)
+                    return None, (
+                        jnp.where(hit, src_id, sr_s),
+                        jnp.where(hit, idx_cur[pos_safe], sl_s),
+                    )
+
+                _, (sr_new, sl_new) = jax.lax.scan(_s_step, None, (sr, sl, q_keys))
+                return sr_new, sl_new
+
+            sr_init = jnp.full(q_keys.shape, jnp.int32(-1), dtype=jnp.int32)
+            sl_init = jnp.zeros(q_keys.shape, dtype=jnp.int32)
+            src_rank, src_loc = _match_shard(sr_init, sl_init, k_loc, idx_loc, my_rank)
+            if p_sz > 1:
+                def _ring_key_step(carry, step):
+                    sr, sl, k_c, idx_c = carry
+                    k_n = jax.lax.ppermute(k_c, ("x", "y"), ring_perm)
+                    idx_n = jax.lax.ppermute(idx_c, ("x", "y"), ring_perm)
+                    src_id = (my_rank - step) % jnp.int32(p_sz)
+                    sr_n, sl_n = _match_shard(sr, sl, k_n, idx_n, src_id)
+                    return (sr_n, sl_n, k_n, idx_n), None
+
+                (src_rank, src_loc, _, _), _ = jax.lax.scan(
+                    _ring_key_step,
+                    (src_rank, src_loc, k_loc, idx_loc),
+                    jax.lax.optimization_barrier(jnp.arange(1, p_sz, dtype=jnp.int32)),
+                )
+            src_slot = (
+                None if all(ring_flags)
+                else jnp.where(
+                    src_rank >= 0,
+                    src_rank * jnp.int32(n_loc) + src_loc,
+                    jnp.int32(n_2z_pad),
+                )
+            )
+
+        inv_n_sp = 1.0 / jnp.asarray(rot_mats.shape[0], dtype=jnp.float64)
+        flat_f64 = flat_in.astype(jnp.float64)
+        out_parts = []
+        for (kind, idxs), use_ring in zip(multiplets, ring_flags):
+            idx_arr = jnp.asarray(idxs, dtype=jnp.int32)
+            x_sets = jnp.swapaxes(jnp.take(flat_f64, idx_arr, axis=2), 0, 1)  # (n_sets, n_loc, C)
+
+            def _sym_one_set(x_real, _kind=kind, _use_ring=use_ring):
+                z_loc = _bt_from_real_rows_axis0(x_real, partner_loc)
+                if not _use_ring:
+                    z_all = (
+                        z_loc if p_sz == 1
+                        else jax.lax.all_gather(z_loc, ("x", "y"), axis=0, tiled=True)
+                    )
+
+                    def _fast_s_step(acc, op):
+                        slot_s, rot_s, tau_s, o_s, d2_s = op
+                        g_val = jnp.take(z_all, slot_s, axis=0, mode="fill", fill_value=0.0)
+                        g_ph = ((g_int_loc @ rot_s) % fg32[None, :]) if dual else g_mod_self
+                        ph = _bt_g_phase(g_ph, tau_s, fg64, inv_fg, dual)
+                        mixed = _bt_g_mix_multiplet(_kind, g_val, o_s, d2_s)
+                        return acc + ph[:, None] * mixed, None
+
+                    acc, _ = jax.lax.scan(
+                        _fast_s_step,
+                        jnp.zeros_like(z_loc),
+                        (src_slot, rot_mats, tau_mod, o_mats, d2_mats),
+                    )
+                else:
+                    def _ring_accum_shard(acc_in, cur, src_id):
+                        def _ring_s_step(acc, op):
+                            sr_s, sl_s, rot_s, tau_s, o_s, d2_s = op
+                            hit = sr_s == src_id
+                            g_val = jnp.take(cur, sl_s, axis=0)
+                            g_ph = ((g_int_loc @ rot_s) % fg32[None, :]) if dual else g_mod_self
+                            ph = _bt_g_phase(g_ph, tau_s, fg64, inv_fg, dual)
+                            mixed = _bt_g_mix_multiplet(_kind, g_val, o_s, d2_s)
+                            return acc + jnp.where(hit[:, None], ph[:, None] * mixed, 0.0), None
+
+                        acc_out, _ = jax.lax.scan(
+                            _ring_s_step,
+                            acc_in,
+                            (src_rank, src_loc, rot_mats, tau_mod, o_mats, d2_mats),
+                        )
+                        return acc_out
+
+                    acc = _ring_accum_shard(jnp.zeros_like(z_loc), z_loc, my_rank)
+                    if p_sz > 1:
+                        def _ring_val_step(carry, step):
+                            acc_c, cur_c = carry
+                            cur_n = jax.lax.ppermute(cur_c, ("x", "y"), ring_perm)
+                            src_id = (my_rank - step) % jnp.int32(p_sz)
+                            acc_n = _ring_accum_shard(acc_c, cur_n, src_id)
+                            return (acc_n, cur_n), None
+
+                        (acc, _), _ = jax.lax.scan(
+                            _ring_val_step,
+                            (acc, z_loc),
+                            jax.lax.optimization_barrier(jnp.arange(1, p_sz, dtype=jnp.int32)),
+                        )
+
+                acc = acc * inv_n_sp
+                return _bt_hermitian_real_rows(acc, partner_loc, valid_loc)
+
+            if n_sets == 1:
+                y_sets = _sym_one_set(x_sets[0])[None]
+            else:
+                _, y_sets = jax.lax.scan(lambda _, xr: (None, _sym_one_set(xr)), None, x_sets)
+            out_parts.append(jnp.swapaxes(y_sets, 0, 1))
+
+        cat = jnp.concatenate(out_parts, axis=2)
+        out = jnp.take(cat, jnp.asarray(inv_order_np, dtype=jnp.int32), axis=2)
+        return out.astype(flat_in.dtype)
+
+    sh_3d = P(("x", "y"), None, None)
+    sh_2d = P(("x", "y"), None)
+    sh_1d = P(("x", "y"),)
+    rep = P()
+    return jax.jit(
+        shard_map(
+            local,
+            mesh=mesh,
+            in_specs=(sh_3d, sh_2d, sh_1d, sh_1d, rep, rep, rep, rep, rep),
+            out_specs=sh_3d,
+            check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh, sh_3d),
+    )
+
+
+def _infer_band_tail_g_layout(shape: tuple[int, ...], who: str) -> tuple[str, int, tuple[int, ...]]:
+    """Classify sharded G-space band-tail shape into ``(layout, n_ch, middle_shape)``."""
+    if len(shape) >= 3 and shape[-2:] == (5, 16):
+        return "full80", 80, shape[1:-2]
+    if len(shape) >= 2 and shape[-1] == 65:
+        return "ch65", 65, shape[1:-1]
+    if len(shape) >= 2 and shape[-1] == 42:
+        return "ch42", 42, shape[1:-1]
+    if len(shape) >= 2 and shape[-1] == 80:
+        return "full80", 80, shape[1:-1]
+    raise ValueError(
+        f"{who}: input must have shape (n_2z_pad, ..., 5, 16), (n_2z_pad, ..., 65), "
+        f"(n_2z_pad, ..., 42), or (n_2z_pad, ..., 80); got {shape}."
+    )
+
+
+def _ensure_g_mesh_array(arr, mesh, spec, dtype, who: str, name: str):
+    """Ensure ``arr`` is placed on ``NamedSharding(mesh, spec)`` with ``dtype``."""
+    from jax.sharding import NamedSharding
+    from lxkit import device_put_process_local
+
+    target = NamedSharding(mesh, spec)
+    if isinstance(arr, jax.Array):
+        arr_sh = getattr(arr, "sharding", None)
+        if isinstance(arr_sh, NamedSharding) and arr_sh.is_equivalent_to(target, arr.ndim):
+            return arr if arr.dtype == dtype else arr.astype(dtype)
+        # Re-shard host-addressable single-process array (e.g. replicated test inputs).
+        if not arr.is_fully_addressable:
+            raise ValueError(
+                f"{who}: multi-host {name} has sharding {arr_sh}, expected {target}."
+            )
+        return device_put_process_local(np.ascontiguousarray(np.asarray(arr), dtype=dtype), target)
+    return device_put_process_local(np.ascontiguousarray(arr, dtype=dtype), target)
+
+
+def _apply_band_tail_symmetrizer_g(
+    tensor_g,
+    sym,
+    fft_grid,
+    g_int,
+    partner_loc,
+    *,
+    valid=None,
+    mesh=None,
+    n_2z_pad: int | None = None,
+    ring_threshold_bytes: int = _BAND_TAIL_G_RING_THRESHOLD_BYTES,
+    dual: bool,
+    who: str,
+):
+    """Shared sharded G-space ``S_{2z}`` primal/dual band-tail symmetrizer."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import device_put_process_local
+
+    on_device = isinstance(tensor_g, (jax.Array, jax.core.Tracer))
+    val = tensor_g if on_device else np.asarray(tensor_g)
+    if np.issubdtype(np.dtype(val.dtype), np.complexfloating):
+        raise TypeError(
+            f"{who}: input must be real-valued Hermitian real_rows (float), not complex dtype {val.dtype}."
+        )
+    layout, n_ch, mid_shape = _infer_band_tail_g_layout(tuple(int(d) for d in val.shape), who)
+    n_pad = int(val.shape[0])
+    if n_2z_pad is not None and int(n_2z_pad) != n_pad:
+        raise ValueError(
+            f"{who}: n_2z_pad={int(n_2z_pad)} does not match input leading axis {n_pad}."
+        )
+    fg = _checked_band_tail_fft_grid(fft_grid, who)
+
+    if mesh is None:
+        for cand in (tensor_g, g_int, partner_loc, valid):
+            sh = getattr(cand, "sharding", None)
+            if isinstance(sh, NamedSharding):
+                mesh = sh.mesh
+                break
+    if mesh is None:
+        raise ValueError(
+            f"{who}: mesh must be passed explicitly or inferable from a NamedSharding input."
+        )
+    if tuple(mesh.axis_names) != ("x", "y"):
+        raise ValueError(
+            f"{who}: mesh must have axis_names ('x', 'y'); got {tuple(mesh.axis_names)}."
+        )
+    p_sz = int(mesh.size)
+    if n_pad < 1 or n_pad % p_sz != 0:
+        raise ValueError(
+            f"{who}: leading n_2z_pad={n_pad} must be a positive multiple of mesh.size={p_sz}."
+        )
+
+    thr = int(ring_threshold_bytes)
+    if thr < 0:
+        raise ValueError(f"{who}: ring_threshold_bytes must be >= 0; got {thr}.")
+
+    if tuple(int(d) for d in g_int.shape) != (n_pad, 3):
+        raise ValueError(f"{who}: g_int must have shape ({n_pad}, 3); got {tuple(g_int.shape)}.")
+    if tuple(int(d) for d in partner_loc.shape) != (n_pad,):
+        raise ValueError(
+            f"{who}: partner_loc must have shape ({n_pad},); got {tuple(partner_loc.shape)}."
+        )
+    if valid is not None and tuple(int(d) for d in valid.shape) != (n_pad,):
+        raise ValueError(f"{who}: valid must have shape ({n_pad},); got {tuple(valid.shape)}.")
+
+    # Trivial identity short-circuit (zero collectives).
+    spatial_raw = np.asarray(sym.sym_matrices)
+    n_spatial = int(spatial_raw.shape[0]) if spatial_raw.ndim == 3 else 0
+    if n_spatial == 1:
+        t0 = np.asarray(sym.translations[0], dtype=np.float64)
+        if (np.array_equal(spatial_raw[0], np.eye(3, dtype=spatial_raw.dtype))
+                and not np.any(np.abs(t0) > 1.0e-12)):
+            return val
+
+    _, spatial, Rinv, _, tau_grid, *_ = _band_tail_spatial_grid_action(sym, fg, who)
+
+    rows = np.arange(n_spatial, dtype=np.int32)
+    O_s = np.asarray(
+        sym.cartesian_action(rows, axial=False, time_odd=False),
+        dtype=np.float64,
+    )
+    M = band_tail_orbital_rep(O_s)
+    D2_s = np.ascontiguousarray(M[:, 9:15, 9:15])
+    tau_mod = np.ascontiguousarray((tau_grid % fg[None, :]).astype(np.int32))
+    fg_i32 = np.ascontiguousarray(fg.astype(np.int32))
+
+    if not dual:
+        rot_mats = np.ascontiguousarray(Rinv.astype(np.int32))
+        o_mats = np.ascontiguousarray(O_s)
+        d2_mats = D2_s
+    else:
+        rot_mats = np.ascontiguousarray(spatial.astype(np.int32))
+        o_mats = np.ascontiguousarray(np.swapaxes(O_s, -1, -2))
+        d2_mats = np.ascontiguousarray(np.swapaxes(D2_s, -1, -2))
+
+    n_sets = int(np.prod(mid_shape)) if mid_shape else 1
+    sh_3d, sh_2d, sh_1d = P(("x", "y"), None, None), P(("x", "y"), None), P(("x", "y"),)
+    rep = NamedSharding(mesh, P())
+
+    flat_in = _ensure_g_mesh_array(
+        val.reshape((n_pad, n_sets, n_ch)), mesh, sh_3d, np.dtype(val.dtype), who, "tensor_g",
+    )
+    g_int_sh = _ensure_g_mesh_array(g_int, mesh, sh_2d, np.dtype(np.int32), who, "g_int")
+    partner_sh = _ensure_g_mesh_array(
+        partner_loc, mesh, sh_1d, np.dtype(np.int32), who, "partner_loc",
+    )
+    if valid is None:
+        valid_sh = device_put_process_local(
+            np.ones((n_pad,), dtype=np.bool_), NamedSharding(mesh, sh_1d),
+        )
+    else:
+        valid_sh = _ensure_g_mesh_array(valid, mesh, sh_1d, np.dtype(np.bool_), who, "valid")
+
+    ring_flags = tuple(
+        (16 * n_pad * len(idxs)) > thr for _, idxs in _BT_G_MULTIPLETS[layout]
+    )
+    prog = _band_tail_sym_g_program(mesh, layout, bool(dual), ring_flags)
+    out_flat = prog(
+        flat_in,
+        g_int_sh,
+        partner_sh,
+        valid_sh,
+        device_put_process_local(fg_i32, rep),
+        device_put_process_local(rot_mats, rep),
+        device_put_process_local(tau_mod, rep),
+        device_put_process_local(o_mats, rep),
+        device_put_process_local(d2_mats, rep),
+    )
+    return out_flat.reshape(val.shape)
+
+
+def symmetrize_band_tail_theta_g(
+    theta_g,
+    sym,
+    fft_grid,
+    g_int,
+    partner_loc,
+    *,
+    valid=None,
+    mesh=None,
+    n_2z_pad: int | None = None,
+    ring_threshold_bytes: int = _BAND_TAIL_G_RING_THRESHOLD_BYTES,
+):
+    r"""Exact sharded G-space ``S_{2z}`` primal band-tail ``theta`` symmetrizer.
+
+    Evaluates, in Hermitian real-row packing on a 2D ``('x', 'y')`` mesh,
+
+    .. math::
+        F_s(\mathbf{G}) = e^{-2\pi i\,\mathbf{G}\cdot\boldsymbol{\tau}_s^{\mathrm{exact}}}\,
+        M_L(O_s)\,F\big((\mathbf{G}\,R_{\mathrm{inv}}[s])\bmod N\big)\,M(O_s)^T
+
+    averaged over ``s = 0..n_spatial-1`` with exact grid-commensurate
+    ``tau_exact = tau_grid / fft_grid``.  Supports ``full80`` (``(..., 5, 16)``
+    or ``(..., 80)``), compressed ``ch65`` (``(..., 65)``), and alias-free
+    ``ch42`` (``(..., 42)``) inputs sharded along leading ``n_2z_pad`` with
+    ``P(('x', 'y'), ...)``.
+
+    Decomposes channels into disjoint ``O(3)`` multiplets (``C <= 9`` for
+    ``ch42``, ``C <= 18`` for ``ch65``/``full80``): multiplets with
+    ``16 * n_2z_pad * C <= ring_threshold_bytes`` (default 128 MiB) run a single
+    ``all_gather`` + ``lax.scan``, while larger multiplets switch to an
+    ``O(N_{2z}/P)`` ``P``-step ``lax.ppermute`` ring.
+    """
+    return _apply_band_tail_symmetrizer_g(
+        theta_g,
+        sym,
+        fft_grid,
+        g_int,
+        partner_loc,
+        valid=valid,
+        mesh=mesh,
+        n_2z_pad=n_2z_pad,
+        ring_threshold_bytes=ring_threshold_bytes,
+        dual=False,
+        who="symmetrize_band_tail_theta_g",
+    )
+
+
+def symmetrize_band_tail_pull_g(
+    pull_g,
+    sym,
+    fft_grid,
+    g_int,
+    partner_loc,
+    *,
+    valid=None,
+    mesh=None,
+    n_2z_pad: int | None = None,
+    ring_threshold_bytes: int = _BAND_TAIL_G_RING_THRESHOLD_BYTES,
+):
+    r"""Exact sharded G-space ``S_{2z}`` dual band-tail ``pull`` symmetrizer.
+
+    Exact Frobenius adjoint of :func:`symmetrize_band_tail_theta_g` under the
+    Euclidean real-row inner product:
+
+    .. math::
+        F_s^{\mathrm{dual}}(\mathbf{G}) =
+        e^{+2\pi i\,\mathbf{G}'\cdot\boldsymbol{\tau}_s^{\mathrm{exact}}}\,
+        M_L(O_s)^T\,F(\mathbf{G}')\,M(O_s),
+        \qquad \mathbf{G}' = (\mathbf{G}\,S_s)\bmod N
+
+    averaged over ``s = 0..n_spatial-1`` with exact grid-commensurate
+    ``tau_exact = tau_grid / fft_grid``.  Supports ``full80``, ``ch65``, and
+    ``ch42`` layouts sharded along leading ``n_2z_pad`` with
+    ``P(('x', 'y'), ...)``, using the same disjoint ``O(3)`` multiplet fast
+    ``all_gather`` / ``O(N_{2z}/P)`` ``lax.ppermute`` ring paths as
+    :func:`symmetrize_band_tail_theta_g`.
+    """
+    return _apply_band_tail_symmetrizer_g(
+        pull_g,
+        sym,
+        fft_grid,
+        g_int,
+        partner_loc,
+        valid=valid,
+        mesh=mesh,
+        n_2z_pad=n_2z_pad,
+        ring_threshold_bytes=ring_threshold_bytes,
+        dual=True,
+        who="symmetrize_band_tail_pull_g",
+    )
+
+
 def _infer_uniform_kgrid(sym, wfn, kpts: np.ndarray) -> np.ndarray | None:
     """Resolve ``(3,) int64`` k-grid extents from ``wfn``, ``sym``, or ``kpts``."""
     candidates = []

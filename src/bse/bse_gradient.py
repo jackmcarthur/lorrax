@@ -92,7 +92,7 @@ def _direct_program(mesh, kgrid: tuple, rows: int):
                 old = lax.dynamic_slice_in_dim(a, first, rows, axis=axis)
                 return lax.dynamic_update_slice_in_dim(a, old + b, first, axis=axis)
             return (total[0] + e, add(total[1], g_c * new, 3), total[2] + g_v, add(total[3], g_w, 1)), None
-        start = jnp.zeros(()), jnp.zeros_like(psi_c), jnp.zeros_like(psi_v), total_w
+        start = jnp.zeros((), dtype=jnp.float64), jnp.zeros_like(psi_c), jnp.zeros_like(psi_v), total_w
         (e, g_c, g_v, g_w), _ = lax.scan(tile, start, jnp.arange(0, n, rows), unroll=1)
         return ordered_psum(e, ("x", "y")), ordered_psum(g_c, "y"), ordered_psum(g_v, "x"), g_w
     return _compiled(mesh, local, (P(), _X, _AT_X, _AT_Y, P("x", "y", None, None, None), _PAIRS),
@@ -171,26 +171,32 @@ def exciton_gradient(data: dict, mesh, amplitudes, energies, weights, *, tda=Tru
     room = _TILE_SHARE * float(device_budget_bytes()) / (16.0 * 5 * nk * n_s**2 * n_nu)
     direct, exchange = _direct_program(mesh, kgrid, max(1, min(n_mu, int(room)))), _exchange_program(mesh)
     spin = exchange_spin_weight(n_s, data["exchange_channel"]) / nk
-    pairs = jnp.zeros((nk, psi_c.shape[3], psi_v.shape[3]), device=NamedSharding(mesh, _PAIRS))
-    slopes, parts, x_host = [jnp.zeros_like(a) for a in (psi_c, psi_v)], np.zeros(2), []
+    pairs = jnp.zeros((nk, psi_c.shape[3], psi_v.shape[3]), dtype=jnp.float64, device=NamedSharding(mesh, _PAIRS))
+    n_v, n_c = int(data["n_val"]), int(data["n_cond"])
+    rep = NamedSharding(mesh, P())
+    dm_cc = jnp.zeros((nk, int(amplitudes.shape[2]), int(amplitudes.shape[2])), dtype=jnp.complex128, device=rep)
+    dm_vv = jnp.zeros((nk, int(amplitudes.shape[3]), int(amplitudes.shape[3])), dtype=jnp.complex128, device=rep)
+    dm_accum = _dm_accum_program(mesh)
+    n_c_i, n_v_i = np.int32(n_c), np.int32(n_v)
+    slopes, parts = [jnp.zeros_like(a) for a in (psi_c, psi_v)], np.zeros(2)
     for s in np.flatnonzero(p):
         x = amplitudes[s, 0]
-        x_host.append(np.asarray(gather_to_host(x)))
+        dm_cc, dm_vv = dm_accum(dm_cc, dm_vv, p[s], x, n_c_i, n_v_i)
         e_w, *of_w, pairs = direct(p[s], x, psi_c, psi_v, w_r, pairs)
         e_v, *of_v = exchange(p[s] * spin, x, psi_c, psi_v, data["psi_c_Y_cX"], data["psi_v_X_vY"], data["V_q0"])
         slopes = [a + b + c for a, b, c in zip(slopes, of_w, of_v)]
         parts += [float(gather_to_host(e)) for e in (e_v, e_w)]
-    x, share = np.stack(x_host), p[p > 0.0]
-    n_v, n_c = int(data["n_val"]), int(data["n_cond"])
-    x = x[:, :n_c, :n_v]
     # Omega = sum P[m, n] h[n, m]: electrons, and holes with the other sign.
-    dm = np.zeros((nk, n_v + n_c, n_v + n_c), complex)
-    dm[:, n_v:, n_v:] = np.einsum("s,scvk,sdvk->kcd", share, x, x.conj())
-    dm[:, :n_v, :n_v] = -np.einsum("s,scvk,scuk->kvu", share, x.conj(), x)
+    dm_cc_h, dm_vv_h = (np.asarray(gather_to_host(a)) for a in (dm_cc, dm_vv))
+    dm = np.zeros((nk, n_v + n_c, n_v + n_c), dtype=np.complex128)
+    dm[:, n_v:, n_v:] = dm_cc_h[:, :n_c, :n_c]
+    dm[:, :n_v, :n_v] = dm_vv_h[:, :n_v, :n_v]
     # JAX: dE = Re sum g d psi.
     half_c, half_v = (0.5 * jnp.conj(g) for g in slopes)
+    on_c = _virial_program(mesh, "x")(psi_c, half_c)
+    on_v = _virial_program(mesh, "y")(psi_v, half_v)
     slope_c, slope_v, on_c, on_v = (np.asarray(gather_to_host(a)) for a in (
-        half_c, half_v, _virial(psi_c, half_c), _virial(psi_v, half_v)))
+        half_c, half_v, on_c, on_v))
     out = dict(
         density_matrix=dm, psi_c=slope_c[:, :n_c], psi_v=slope_v[:, :n_v], kgrid=kgrid, weights=p,
         pairs=pairs * (-1.0 / sqrt(nk)), exchange=float(parts[0]), direct=float(parts[1]),
@@ -210,9 +216,34 @@ def exciton_gradient(data: dict, mesh, amplitudes, energies, weights, *, tda=Tru
     return out
 
 
-@jax.jit
-def _virial(psi, slope):
-    return jnp.sum(jnp.conj(psi) * slope, axis=(2, 3)).real
+@lru_cache(maxsize=2)
+def _dm_accum_program(mesh):
+    """Stream one exciton ``x (c, v, k)`` into device ``(dm_cc (k, c, c), dm_vv (k, v, v))``."""
+    from lxkit import ordered_psum
+
+    def local(dm_cc, dm_vv, weight, x, n_c, n_v):
+        c_loc, v_loc = int(x.shape[0]), int(x.shape[1])
+        c_live = (lax.axis_index("x") * c_loc + jnp.arange(c_loc, dtype=jnp.int32)) < n_c
+        v_live = (lax.axis_index("y") * v_loc + jnp.arange(v_loc, dtype=jnp.int32)) < n_v
+        x_live = jnp.where(c_live[:, None, None] & v_live[None, :, None], x, 0.0)
+        by_c, by_v = _all(x_live, "x", 0), _all(x_live, "y", 1)
+        d_cc = ordered_psum(weight * jnp.einsum("cvk,dvk->kcd", by_c, jnp.conj(by_c)), "y").astype(jnp.complex128)
+        d_vv = ordered_psum(-weight * jnp.einsum("cvk,cuk->kvu", jnp.conj(by_v), by_v), "x").astype(jnp.complex128)
+        return dm_cc + d_cc, dm_vv + d_vv
+
+    return _compiled(mesh, local, (P(), P(), P(), _X, P(), P()), (P(), P()), donate_argnums=(0, 1))
+
+
+@lru_cache(maxsize=2)
+def _virial_program(mesh, axis: str):
+    """``Re <psi_n|slope_n>`` ``(k, band)`` reduced deterministically along sharded axis ``axis``."""
+    from lxkit import ordered_psum
+    spec = P(None, None, None, axis)
+
+    def local(psi, slope):
+        return ordered_psum(jnp.sum(jnp.conj(psi) * slope, axis=(2, 3)).real, axis)
+
+    return _compiled(mesh, local, (spec, spec), P())
 
 
 def write_exciton_gradient(path: str, found: dict, data: dict, mesh, *, n_occ: int) -> str:

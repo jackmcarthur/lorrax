@@ -16,7 +16,19 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 jax.config.update("jax_enable_x64", True)
 
+from tests.conftest import host_ffi_available as _host_ffi_available  # noqa: E402
+
 from bse import bse_gradient    # noqa: E402
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cpu_xla_reference_when_host_ffi_absent():
+    if jax.default_backend() == "cpu" and not _host_ffi_available():
+        from ffi.fft import xla_reference
+        with xla_reference():
+            yield
+    else:
+        yield
 
 KGRID, N_C, N_V, N_MU, PAD = (3, 1, 2), 3, 2, 5, 2.0e3
 N_K = int(np.prod(KGRID))
@@ -180,3 +192,67 @@ def test_read_exciton_gradient_roundtrip(cpu_mesh_2x2, tmp_path):
     with h5py.File(path, "a") as f:
         del f["pair_distribution"]
     assert bse_gradient.read_exciton_gradient(path, k_crys=k_shuf, mesh=cpu_mesh_2x2) is None
+
+
+def test_multi_exciton_streaming_dm_and_virial_parity(cpu_mesh_2x2, monkeypatch):
+    """Multi-exciton streaming builds ``dm`` on device (0 ``x`` host gathers) and matches exact reference."""
+    import common.collectives as _coll
+
+    assert not hasattr(bse_gradient, "_virial")
+
+    rng = np.random.default_rng(42)
+    m = _model(rng)
+    weights = (0.4, 0.0, 1.2, 0.7, 0.0, 0.9)
+    e, x_all = _solve(m)
+    x_sel = x_all[:len(weights)]
+
+    gathered_shapes: list[tuple[int, ...]] = []
+    real_gather = _coll.gather_to_host
+
+    def _spy_gather(arr, *args, **kwargs):
+        gathered_shapes.append(tuple(int(d) for d in np.shape(arr)))
+        return real_gather(arr, *args, **kwargs)
+
+    monkeypatch.setattr(_coll, "gather_to_host", _spy_gather)
+
+    x_pad = np.pad(x_sel, ((0, 0), (0, N_C % 2), (0, N_V % 2), (0, 0)))[:, None]
+    x_dev = jax.device_put(jnp.asarray(x_pad), NamedSharding(cpu_mesh_2x2, P(None, None, "x", "y", None)))
+    data = _data(m, cpu_mesh_2x2)
+    out = bse_gradient.exciton_gradient(data, cpu_mesh_2x2, x_dev, e[:len(weights)], weights)
+
+    # P1-7: No eigenvector (c_pad, v_pad, nk) is ever gathered to host!
+    eigvec_shape = (int(x_pad.shape[2]), int(x_pad.shape[3]), N_K)
+    assert eigvec_shape not in gathered_shapes
+
+    # P2: explicit float64 pairs buffer
+    assert out["pairs"].dtype == jnp.float64
+
+    # Exact host reference for multi-exciton density_matrix
+    p = np.asarray(weights, dtype=np.float64)
+    p /= p.sum()
+    active = p > 0.0
+    x_act, share = x_sel[active], p[active]
+    dm_ref = np.zeros((N_K, N_V + N_C, N_V + N_C), dtype=np.complex128)
+    dm_ref[:, N_V:, N_V:] = np.einsum("s,scvk,sdvk->kcd", share, x_act, x_act.conj())
+    dm_ref[:, :N_V, :N_V] = -np.einsum("s,scvk,scuk->kvu", share, x_act.conj(), x_act)
+    np.testing.assert_allclose(out["density_matrix"], dm_ref, rtol=1e-14, atol=1e-14)
+
+    # P1-6: sharded ordered_psum virial matches exact host Re <psi|slope>
+    vir_v_ref = np.einsum("kvm,kvm->kv", m["psi_v"].conj(), out["psi_v"][:, :, 0, :N_MU]).real
+    vir_c_ref = np.einsum("kcm,kcm->kc", m["psi_c"].conj(), out["psi_c"][:, :, 0, :N_MU]).real
+    vir_ref = np.concatenate([vir_v_ref, vir_c_ref], axis=1)
+    np.testing.assert_allclose(out["virial"], vir_ref, rtol=1e-14, atol=1e-14)
+
+    # Also check padded band garbage in amplitudes is masked out of dm_cc / dm_vv
+    x_dirty = x_pad.copy()
+    x_dirty[:, :, N_C:, :, :] = 123.0 + 456.0j
+    x_dirty_dev = jax.device_put(jnp.asarray(x_dirty), NamedSharding(cpu_mesh_2x2, P(None, None, "x", "y", None)))
+    dm_cc_0 = jnp.zeros((N_K, int(x_pad.shape[2]), int(x_pad.shape[2])), dtype=jnp.complex128,
+                        device=NamedSharding(cpu_mesh_2x2, P()))
+    dm_vv_0 = jnp.zeros((N_K, int(x_pad.shape[3]), int(x_pad.shape[3])), dtype=jnp.complex128,
+                        device=NamedSharding(cpu_mesh_2x2, P()))
+    acc_fn = bse_gradient._dm_accum_program(cpu_mesh_2x2)
+    for s in np.flatnonzero(p):
+        dm_cc_0, dm_vv_0 = acc_fn(dm_cc_0, dm_vv_0, p[s], x_dirty_dev[s, 0], np.int32(N_C), np.int32(N_V))
+    np.testing.assert_allclose(np.asarray(dm_cc_0)[:, :N_C, :N_C], dm_ref[:, N_V:, N_V:], rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(dm_vv_0)[:, :N_V, :N_V], dm_ref[:, :N_V, :N_V], rtol=1e-14, atol=1e-14)
