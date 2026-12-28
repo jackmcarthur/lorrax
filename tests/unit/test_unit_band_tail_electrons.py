@@ -396,11 +396,16 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
     share = _Share.of(prob.n_at, cpu_mesh_1x1)
 
     # ---- Full-BZ reference ----
+    from gw.band_tail_crystal import _compute_density_via_qsgw
     b_full = load_orbital_blocks(
         prob.wfn, levels.energy, mesh=cpu_mesh_1x1, grid=prob.grid,
         per_orbital_bytes=1.0, k_spec="full_bz",
     )
-    rho_full = np.asarray(b_full.density(levels.scf_occupation, prob.wfn.cell_volume, 2.0, on_device=True))
+    rho_full = np.asarray(_compute_density_via_qsgw(
+        b_full, levels.scf_occupation, np.full(k_star.nk_full, 1.0 / float(k_star.nk_full)),
+        wfn=prob.wfn, mesh_xy=cpu_mesh_1x1, grid=prob.grid, spin_deg=2.0,
+        k_star=None, k_chunk=k_star.nk_full,
+    ))
     th_full, sp_full, u_full, da_full, dq_full = b_full.tables(
         levels.sets, ham, n_at_padded=prob.n_at, return_diag=True, u_on_device=True,
     )
@@ -417,18 +422,17 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
 
     # ---- IBZ k-star run ----
     en_star = levels.energy[k_star.rep_full_k]
-    scf_star = levels.scf_occupation[k_star.rep_full_k] * k_star.star_counts[:, None]
+    scf_star_raw = levels.scf_occupation[k_star.rep_full_k]
+    kw_star = k_star.star_counts / float(k_star.nk_full)
     sets_star = [s[k_star.rep_full_k] * k_star.star_counts[:, None] for s in levels.sets]
     b_ibz = load_orbital_blocks(
         prob.wfn, en_star, mesh=cpu_mesh_1x1, grid=prob.grid,
         per_orbital_bytes=1.0, k_spec="ibz",
     )
-    rho_ibz_dev = b_ibz.density(
-        scf_star, prob.wfn.cell_volume, 2.0, on_device=True, nk_norm=k_star.nk_full,
-    )
-    if k_star.needs_spatial_sym:
-        rho_ibz_dev = symmetrize_scalar_fft_field(rho_ibz_dev, k_star.sym)
-    rho_ibz = np.asarray(rho_ibz_dev)
+    rho_ibz = np.asarray(_compute_density_via_qsgw(
+        b_ibz, scf_star_raw, kw_star, wfn=prob.wfn, mesh_xy=cpu_mesh_1x1, grid=prob.grid,
+        spin_deg=2.0, k_star=k_star, k_chunk=len(en_star),
+    ))
     th_ibz_raw, sp_ibz, u_ibz, da_ibz, dq_ibz = b_ibz.tables(
         sets_star, ham, n_at_padded=prob.n_at, return_diag=True, u_on_device=True,
         nk_norm=k_star.nk_full,
@@ -647,3 +651,128 @@ def test_internal_electron_sigma_reuses_multiplet_closed_window(monkeypatch, cpu
     # Only band 3 is in levels.window -> electron_term_mev reflects +0.03 Ry (~408 meV), NOT 0 meV!
     assert receipt["electron_term_mev"][0] > 350 and receipt["electron_term_mev"][1] < 450
     assert receipt["electron_closure_ev"] > 0.5
+
+
+@pytest.mark.parametrize("mesh_name", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
+@pytest.mark.parametrize("use_k_star", [False, True])
+def test_arch_pg_pulled_g_and_values_from_g_closure_parity(
+    request, monkeypatch, mesh_name, use_k_star,
+):
+    """End-to-end ``_closure_part`` parity (<1e-11) for Arch P-G ``PulledG`` + ``ShardedAtoms`` +
+    ``ShardedProjectors`` (both fast R-box expand and <=8-ch streamed ``blocks.values_from_g``)
+    against legacy R-space ``Pulled`` + ``Atoms`` on P=1 and P=4, including ``n_external < n_bands``."""
+    from common.fft_helpers import SphereBoxPlan
+    from gw.band_tail_orbitals import sharded_projectors_from_host
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    mesh = request.getfixturevalue(mesh_name)
+    prob = _build_sym_crystal_problem(**_si_diamond_spec())
+    k_star = prob.k_star if use_k_star else None
+    levels = prob.levels
+    ham_rep = prob.ham
+    own_atoms = btm.OwnAtoms(
+        tuple(range(prob.n_at)), prob.index_sp, prob.pos_sp, prob.b_own_dev, prob.c_own_dev,
+    )
+    share = _Share.of(prob.n_at, mesh)
+
+    if use_k_star:
+        en_use = levels.energy[k_star.rep_full_k]
+        sets_use = [s[k_star.rep_full_k] * k_star.star_counts[:, None] for s in levels.sets]
+        k_spec = "ibz"
+        nk_norm = k_star.nk_full
+    else:
+        en_use = levels.energy
+        sets_use = levels.sets
+        k_spec = "full_bz"
+        nk_norm = int(levels.energy.shape[0])
+
+    # Build sharded projectors on mesh & run tables + sphere_kernels!
+    counts_sp = np.asarray(
+        prob.k_star.sym_spheres.counts if prob.k_star.sym_spheres is not None
+        else np.full(prob.n_at, prob.n_s, dtype=np.int32),
+        dtype=np.int32,
+    )
+    proj_sh = sharded_projectors_from_host(
+        np.asarray(ham_rep.projectors.index), np.asarray(ham_rep.projectors.position),
+        np.asarray(ham_rep.projectors.beta), np.asarray(ham_rep.projectors.coupling),
+        counts_sp, mesh=mesh, couplings_is_real=True,
+    )
+    ham_sh = btm.Hamiltonian(ham_rep.g_cart, ham_rep.cart, ham_rep.v_scf, proj_sh)
+    blocks = load_orbital_blocks(
+        prob.wfn, en_use, mesh=mesh, grid=prob.grid, per_orbital_bytes=1.0, k_spec=k_spec,
+    )
+    _, _, u_dev = blocks.tables(sets_use, ham_sh, n_at_padded=prob.n_at, u_on_device=True, nk_norm=nk_norm)
+    bas, _, states, _ = btm.sphere_kernels(
+        (blocks.k_crys, blocks.k_of, blocks.per_slot(en_use), u_dev),
+        own_atoms, n_atoms=prob.n_at, n_r=prob.n_r, e_ref=levels.top_ry, n_s=prob.n_s,
+        weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
+        unit=levels.edge_ry, tol=1.0e-5, gather=share.gather,
+        gather_device=lambda x: share.gather_device(x, mesh),
+        band_of=blocks.band_of, gathered_index_pos=(prob.index_sp, prob.pos_sp),
+        mesh=mesh,
+        sym_spheres=(None if k_star is None else k_star.sym_spheres),
+        orbits=(None if k_star is None else k_star.orbits),
+    )
+
+    rng = np.random.default_rng(1414)
+    n_mu = 8
+    g_raw = np.array(
+        [(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)],
+        dtype=np.int32,
+    )
+    live = np.ones(len(g_raw), dtype=bool)
+    plan = SphereBoxPlan.from_gvecs(g_raw[:, 0], g_raw[:, 1], g_raw[:, 2], prob.grid)
+    bvec = np.asarray(ham_rep.cart)
+    q_crys = np.array([1.0 / 3.0, -0.25, 0.0], dtype=np.float64)
+    waves_np, paired = btf.make_waves(q_crys, g_raw, live, cart=bvec, plan=plan, position=prob.pos_sp)
+    f_field = rng.standard_normal((n_mu, len(g_raw))) + 1j * rng.standard_normal((n_mu, len(g_raw)))
+    s_raw = rng.standard_normal((4, n_mu, n_mu)) + 1j * rng.standard_normal((4, n_mu, n_mu))
+    s_mat = 0.5 * (s_raw + np.conj(np.swapaxes(s_raw, -1, -2)))
+
+    def put(x, spec=P()):
+        return jax.tree.map(
+            lambda a: None if a is None else jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec)), x)
+
+    w_on, f_dev, s_dev = put(waves_np), put(f_field[None], P(None, ("x", "y"), None)), put(s_mat, P(None, "x", "y"))
+    irr_idx = np.asarray(prob.sym.irr_idx_k)
+    n_ext = max(1, levels.energy.shape[1] - 2)                          # test n_external < n_bands!
+
+    # Legacy R-space Pulled baseline.
+    atoms_leg = btf.Atoms(
+        everywhere(ham_rep.projectors.index, mesh),
+        everywhere(ham_rep.projectors.position, mesh),
+        everywhere(bas.basis, mesh),
+        everywhere(ham_rep.projectors.cover, mesh),
+    )
+    crys_leg = Crystal(prob.grid, levels, blocks, ham_rep, atoms_leg, [], states, 1.5, k_star=k_star)
+    acc_leg = btf.empty_pull_program(mesh, prob.n_r, (prob.n_at, int(bas.basis.shape[2])))()
+    acc_leg = btf.pull_program(mesh, plan, 2, paired, True)(acc_leg, f_dev, s_dev, w_on, atoms_leg)
+    ref_out = bte._closure_part(SimpleNamespace(crystal=crys_leg, n_external=n_ext), acc_leg, irr_idx, mesh)
+
+    # Arch P-G PulledG + ShardedAtoms + ShardedProjectors (both expand and streamed values_from_g!).
+    e_zeta = float(np.max(np.sum((g_raw.astype(np.float64) @ bvec) ** 2, axis=1))) + 1.0e-6
+    g_grid = btf.S2ZetaGrid.from_cutoff(prob.grid, bvec, e_zeta, int(mesh.size), long_waves=1.5)
+    g_tables = g_grid.device_tables(mesh)
+    atoms_sh = btf.build_sharded_atoms(
+        prob.index_sp, np.asarray(bas.basis), counts_sp, mesh,
+        grid=prob.grid, n_atoms=prob.n_at, axis=g_grid.axis, n_blk=1,
+    )
+    crys_pg = Crystal(
+        prob.grid, levels, blocks, ham_sh, atoms_sh, [], states, 1.5,
+        k_star=k_star, g_grid=g_grid, g_tables=g_tables, _atom_positions_host=prob.pos_sp,
+    )
+
+    stream_caps = (256 << 20,) if use_k_star else (256 << 20, 1)
+    for stream_cap in stream_caps:
+        with monkeypatch.context() as mp:
+            mp.setattr(bte, "_TABLE_RBOX_STREAM_BYTES", stream_cap)
+            acc_g = btf.empty_pull_for_crystal(mesh, crys_pg, plan=plan)
+            acc_g = btf.pull_program(mesh, plan, 2, paired, True)(acc_g, f_dev, s_dev, w_on, atoms_sh)
+            got_out = bte._closure_part(SimpleNamespace(crystal=crys_pg, n_external=n_ext), acc_g, irr_idx, mesh)
+        assert got_out.shape == ref_out.shape == (2, levels.energy.shape[0], n_ext)
+        scale = max(1.0, float(np.abs(ref_out).max()))
+        np.testing.assert_allclose(
+            got_out, ref_out, rtol=1e-11, atol=1e-11 * scale,
+            err_msg=f"mesh={mesh_name} use_k_star={use_k_star} stream_cap={stream_cap}",
+        )
+

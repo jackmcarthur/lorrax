@@ -388,3 +388,425 @@ def test_cuda_hlo_has_zero_scan_dus_or_batched_nr_dot(with_atoms):
             assert "c128[" not in ln, f"complex n_r concat in pull_block: {ln.strip()}"
         if "gather(" in ln:
             assert str(n_r) not in ln, f"n_r-sized gather in pull_block: {ln.strip()}"
+
+
+# ---------------------------------------------------------------------------
+# Arch P-G: G-space sharded theta_G (42/65 ch), ISDF plane-block streaming,
+# and O(N_at / P) ShardedAtoms parity tests
+# ---------------------------------------------------------------------------
+
+def _legacy_theta_to_rbox_66(theta_5x16: np.ndarray, const_3: np.ndarray) -> np.ndarray:
+    """Reference 66-channel real-space layout matching :func:`btf.expand_theta_g_local`."""
+    h15 = -0.5 * theta_5x16[:, 15]
+    t11 = theta_5x16[1, 1] - const_3[1]
+    t15 = theta_5x16[1, 5] - const_3[2]
+    sym5 = []
+    for i in range(btm.N_LEFT):
+        for j in range(i, btm.N_LEFT):
+            sym5.append(t11 if (i == 1 and j == 1) else theta_5x16[i, j])
+    cols58 = []
+    for i in range(btm.N_LEFT):
+        for col in range(5, 9):
+            cols58.append(t15 if (i == 1 and col == 5) else theta_5x16[i, col])
+    cols914 = []
+    for i in range(btm.N_LEFT):
+        for col in range(9, 15):
+            v = theta_5x16[i, col]
+            if col in (9, 12, 14):
+                v = v + h15[i]
+            cols914.append(v)
+    return np.stack([*sym5, *cols58, *cols914, const_3[0]], axis=0)
+
+
+@pytest.mark.parametrize(
+    "cell_name,cart,grid",
+    [
+        ("cubic", 0.65 * np.eye(3, dtype=np.float64), (11, 11, 11)),
+        ("triclinic_hex", CART, (12, 11, 10)),
+    ],
+)
+def test_theta_g_compression_65_and_42_spectral_derivative_parity(
+    cell_name, cart, grid, cpu_mesh_1x1, cpu_mesh_2x2,
+):
+    """Exact <1e-13 parity for 83->66 and alias-free 83->42 spectral-derivative theta_G
+    compression on arbitrary complex Bloch k != 0, cubic & triclinic lattices, P=1 & P=4."""
+    rng = np.random.default_rng(1200 + (0 if cell_name == "cubic" else 1))
+    n_r = int(np.prod(grid))
+    # WFN G-vectors strictly inside |g_d| <= 2 -> span = 4, 2*span = 8 < min(grid) = 10 -> alias-free!
+    g_wfn = np.array(
+        [(i, j, k) for i in range(-2, 3) for j in range(-2, 3) for k in range(-2, 3)
+         if i * i + j * j + k * k <= 4],
+        dtype=np.int32,
+    )
+    box_idx = np.ravel_multi_index(tuple((g_wfn % np.asarray(grid)).T), grid).astype(np.int32)
+    assert btf.is_alias_free_wfn_grid(box_idx[None], grid) is True
+    # Verify aliasing detector rejects wide G-vectors where 2 * span >= N.
+    g_wide = np.array([(-3, 0, 0), (3, 0, 0)], dtype=np.int32)
+    box_wide = np.ravel_multi_index(tuple((g_wide % np.asarray(grid)).T), grid).astype(np.int32)
+    assert btf.is_alias_free_wfn_grid(box_wide[None], grid) is False
+
+    # Build real orbital_functions at arbitrary complex Bloch k != 0 with nonlocal projectors!
+    n_b, ns = 4, 1
+    k_crys = np.array([0.23, -0.37, 0.14], dtype=np.float64)
+    coeff = rng.standard_normal((n_b, ns, len(g_wfn))) + 1j * rng.standard_normal((n_b, ns, len(g_wfn)))
+    coeff /= np.sqrt(np.sum(np.abs(coeff) ** 2, axis=(-1, -2), keepdims=True))
+    eps = rng.uniform(-0.5, 1.2, size=(n_b,))
+    n_at, n_s, n_beta, rank = 3, 12, 2, 3
+    at_idx = np.stack([rng.choice(n_r, size=n_s, replace=False) for _ in range(n_at)]).astype(np.int32)
+    at_pos = rng.uniform(-0.3, 0.3, size=(n_at, n_s, 3))
+    beta = rng.standard_normal((n_at, n_beta, n_s))
+    m_c = rng.standard_normal((n_at, n_beta, n_beta))
+    coup = (0.5 * (m_c + np.swapaxes(m_c, -1, -2)))[:, None, None].astype(np.complex128)
+    cov = btm.cover_table(at_idx, [n_s] * n_at, n_r)
+    proj = btm.Projectors(
+        jnp.asarray(at_idx), jnp.asarray(at_pos), jnp.asarray(beta), jnp.asarray(coup), jnp.asarray(cov),
+    )
+    g_cart = btm.box_momenta_device(grid, cart)
+    ham = btm.Hamiltonian(g_cart, jnp.asarray(cart), jnp.asarray(rng.standard_normal(grid)), proj)
+    g_funcs = btm.orbital_functions(
+        jnp.asarray(coeff), jnp.asarray(box_idx), jnp.asarray(k_crys), jnp.asarray(eps), ham,
+    )
+    weights = jnp.asarray(rng.uniform(0.1, 1.0, size=(2, n_b)))
+    theta_r, _ = btm.add_tables(
+        jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)), jnp.zeros(2), g_funcs, weights,
+    )
+    basis_np = rng.standard_normal((n_at, n_s, rank))
+    ker_raw = rng.standard_normal((2, 3, n_at, rank, rank))
+    ker_np = 0.5 * (ker_raw + np.swapaxes(ker_raw, -1, -2))
+    atoms_leg = btf.Atoms(jnp.asarray(at_idx), jnp.asarray(at_pos), jnp.asarray(basis_np), jnp.asarray(cov))
+    long_waves = 1.6
+    const_ref = np.asarray(btf.constant_field_rows_batch(
+        theta_r, jnp.asarray(ker_np), atoms_leg, g_cart, grid=grid, long_waves=long_waves,
+    ))
+    theta_r_np = np.asarray(theta_r)
+    ref_66 = [_legacy_theta_to_rbox_66(theta_r_np[s_i], const_ref[s_i]) for s_i in range(2)]
+
+    # Use a full-box cutoff so S_{2 zeta} covers every mode of the box (exact R-space round-trip!).
+    e_full = float(np.max(np.sum(np.asarray(g_cart) ** 2, axis=0))) + 1.0
+    for mesh in (cpu_mesh_1x1, cpu_mesh_2x2):
+        p_sz = int(mesh.size)
+        g_grid = btf.S2ZetaGrid.from_cutoff(grid, cart, 0.25 * e_full, p_sz, long_waves=long_waves)
+        g_tables = g_grid.device_tables(mesh)
+        atoms_sh = btf.build_sharded_atoms(
+            at_idx, basis_np, np.full(n_at, n_s, dtype=np.int32), mesh,
+            grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+        )
+        for alias_free, want_ch in ((False, btf.THETA_COMPRESSED_65), (True, btf.THETA_COMPRESSED_42)):
+            sets_g = btf.build_orbital_sets_g(
+                theta_r_np, ker_np, atoms_sh, g_grid, g_tables,
+                mesh=mesh, long_waves=long_waves, alias_free=alias_free,
+            )
+            assert len(sets_g) == 2
+            for s_i in range(2):
+                assert sets_g[s_i].theta.shape == (g_grid.n_2z_pad, want_ch)
+                # Verify O(N_{2z} / P) per-device sharding!
+                assert sets_g[s_i].theta.sharding.shard_shape(sets_g[s_i].theta.shape) == (
+                    g_grid.n_2z_loc, want_ch,
+                )
+                got_66 = np.asarray(sets_g[s_i].to_rbox_66(mesh))
+                scale = max(1.0, float(np.abs(ref_66[s_i]).max()))
+                np.testing.assert_allclose(
+                    got_66, ref_66[s_i], rtol=1e-13, atol=1e-13 * scale,
+                    err_msg=f"{cell_name} mesh={mesh.shape} alias_free={alias_free} set={s_i}",
+                )
+
+
+@pytest.mark.parametrize("mesh_name", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
+@pytest.mark.parametrize("with_atoms", [True, False])
+@pytest.mark.parametrize("q_crys", [(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.25, -0.15, 0.3)])
+def test_arch_pg_plane_block_moment_and_pull_parity(
+    request, monkeypatch, mesh_name, with_atoms, q_crys,
+):
+    """Exact <1e-12 parity between legacy R-space, Arch P-G n_blk==1, and Arch P-G n_blk>1
+    (ISDF route_g plane-block streaming + ch-4 atom pre-pass + boundary-straddling spheres)
+    for BOTH moment_program and pull_program + finish_and_fold_pull_g_program on P=1 & P=4."""
+    mesh = request.getfixturevalue(mesh_name)
+    p_sz = int(mesh.size)
+    grid = (10, 8, 9)                                                   # axis=0 -> n_a=10 -> n_blk=3/4
+    n_r = int(np.prod(grid))
+    rng = np.random.default_rng(4200 + int(with_atoms) * 10 + (0 if q_crys[0] == 0 else 1))
+
+    # G-sphere for F_nu strictly inside grid (|g| <= 2 -> |g2 - g1| <= 4 < min(grid)/2? Wait: box is 8..10).
+    g_raw = np.array(
+        [(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)],
+        dtype=np.int32,
+    )
+    n_g, pad = len(g_raw), 2
+    g = np.concatenate([g_raw, np.zeros((pad, 3), dtype=np.int32)], axis=0)
+    live = np.concatenate([np.ones(n_g, dtype=bool), np.zeros(pad, dtype=bool)])
+    plan = SphereBoxPlan.from_gvecs(g_raw[:, 0], g_raw[:, 1], g_raw[:, 2], grid)
+
+    # Atoms with spheres explicitly straddling x=2/3, x=5/6, x=9/0 plane-block boundaries!
+    n_at, n_s, rank = 5, 16, 3
+    atoms_leg = None
+    at_idx = at_pos = basis_np = counts_np = None
+    if with_atoms:
+        at_idx_list = []
+        for a in range(n_at):
+            x_vals = np.array([(2 * a + dx) % grid[0] for dx in range(4)], dtype=np.int32)
+            pts_a = []
+            for xv in x_vals:
+                for yv in range(2):
+                    for zv in range(2):
+                        pts_a.append(xv * (grid[1] * grid[2]) + ((yv + a) % grid[1]) * grid[2] + ((zv + a) % grid[2]))
+            at_idx_list.append(np.asarray(pts_a[:n_s], dtype=np.int32))
+        at_idx = np.stack(at_idx_list, axis=0)
+        at_pos = rng.uniform(-0.4, 0.4, size=(n_at, n_s, 3))
+        basis_np = rng.standard_normal((n_at, n_s, rank))
+        counts_np = np.full(n_at, n_s, dtype=np.int32)
+        atoms_leg = btf.Atoms(
+            jnp.asarray(at_idx), jnp.asarray(at_pos), jnp.asarray(basis_np),
+            jnp.asarray(btm.cover_table(at_idx, counts_np, n_r)),
+        )
+
+    # Build genuine orbital-derived theta_r (so 42-ch spectral derivative identities hold!).
+    g_wfn = np.array(
+        [(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)],
+        dtype=np.int32,
+    )
+    box_wfn = np.ravel_multi_index(tuple((g_wfn % np.asarray(grid)).T), grid).astype(np.int32)
+    assert btf.is_alias_free_wfn_grid(box_wfn[None], grid) is True
+    g_cart = btm.box_momenta_device(grid, CART)
+    ham_loc = btm.Hamiltonian(g_cart, jnp.asarray(CART), jnp.asarray(rng.standard_normal(grid)), None)
+    coeff = rng.standard_normal((3, 1, len(g_wfn))) + 1j * rng.standard_normal((3, 1, len(g_wfn)))
+    gf = btm.orbital_functions(
+        jnp.asarray(coeff), jnp.asarray(box_wfn), jnp.asarray([0.1, -0.2, 0.15]),
+        jnp.asarray([0.1, 0.3, 0.6]), ham_loc,
+    )
+    theta_r, _ = btm.add_tables(
+        jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)), jnp.zeros(2),
+        gf, jnp.asarray(rng.uniform(0.2, 1.0, size=(2, 3))),
+    )
+    ker_np = None
+    if with_atoms:
+        kr = rng.standard_normal((2, 3, n_at, rank, rank))
+        ker_np = 0.5 * (kr + np.swapaxes(kr, -1, -2))
+    long_waves = 1.5
+    const_leg = btf.constant_field_rows_batch(
+        theta_r, None if not with_atoms else jnp.asarray(ker_np), atoms_leg,
+        g_cart, grid=grid, long_waves=long_waves,
+    )
+    sets_leg = tuple(
+        btf.OrbitalSet(theta_r[s_i], const_leg[s_i], None if not with_atoms else jnp.asarray(ker_np[s_i]))
+        for s_i in range(2)
+    )
+
+    waves_np, paired = btf.make_waves(
+        np.asarray(q_crys), g, live, cart=CART, plan=plan, position=at_pos, skip_zero_phase=True,
+    )
+    n_mu = 8
+    block = 2
+    f = (rng.standard_normal((n_mu, len(g))) + 1j * rng.standard_normal((n_mu, len(g)))) * live
+    if paired:
+        f = 0.5 * (f + np.conj(f[:, waves_np.partner]))
+    s_mat = rng.standard_normal((4, n_mu, n_mu)) + (
+        0.0 if paired else 1j * rng.standard_normal((4, n_mu, n_mu)))
+    s_mat = 0.5 * (s_mat + np.conj(np.swapaxes(s_mat, -1, -2)))
+
+    def put(x, spec=P()):
+        return jax.tree.map(
+            lambda a: None if a is None else jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec)),
+            x,
+        )
+
+    w_on = put(waves_np)
+    f_dev = put((btf.real_rows(f) if paired else f)[None], P(None, ("x", "y"), None))
+    s_dev = put(s_mat, P(None, "x", "y"))
+
+    # ---- Legacy R-space reference ----
+    s_leg_on = tuple(put(s) for s in sets_leg)
+    a_leg_on = put(atoms_leg)
+    btf.moment_program.cache_clear()
+    ref_m = np.asarray(btf.moment_program(mesh, plan, block, paired, 2, with_atoms)(
+        f_dev, w_on, s_leg_on, a_leg_on))
+    atoms_shape = None if not with_atoms else (n_at, rank)
+    btf.pull_program.cache_clear()
+    acc_leg = btf.empty_pull_program(mesh, n_r, atoms_shape)()
+    acc_leg = btf.pull_program(mesh, plan, block, paired, with_atoms)(
+        acc_leg, f_dev, s_dev, w_on, a_leg_on)
+    tab_leg, ker_leg = btf.finish_and_fold_pull_program(mesh, grid, with_atoms)(
+        acc_leg, a_leg_on, put(np.asarray(g_cart)), long_waves)
+    tab_leg_np = np.asarray(tab_leg)
+    ker_leg_np = None if not with_atoms else np.asarray(ker_leg)
+
+    # ---- Arch P-G grid covering all G_2 - G_1 of zeta (and long_waves) ----
+    e_zeta_max = float(np.max(np.sum((g_raw.astype(np.float64) @ CART) ** 2, axis=1))) + 1.0e-6
+    g_grid = btf.S2ZetaGrid.from_cutoff(grid, CART, e_zeta_max, p_sz, long_waves=long_waves)
+    g_tables = g_grid.device_tables(mesh)
+    atoms_sh = (
+        None if not with_atoms else btf.build_sharded_atoms(
+            at_idx, basis_np, counts_np, mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+        )
+    )
+    if with_atoms:
+        # Assert O(N_at / P) sharding of ShardedAtoms.basis!
+        assert atoms_sh.basis.sharding.shard_shape(atoms_sh.basis.shape)[0] == (
+            atoms_sh.basis.shape[0] // p_sz
+        )
+
+    # Project legacy tab_leg onto S_{2 zeta} for exact comparison (since PulledG only stores S_{2 zeta}!).
+    tab_leg_g = np.fft.fftn(tab_leg_np.reshape(2, btm.N_LEFT, btm.N_ORB, *grid), axes=(-3, -2, -1), norm="forward")
+    mask_2z = np.zeros(grid, dtype=bool)
+    gi = g_grid.g_int_all[:g_grid.n_2z]
+    mask_2z[gi[:, 0] % grid[0], gi[:, 1] % grid[1], gi[:, 2] % grid[2]] = True
+    tab_leg_2z_np = np.fft.ifftn(tab_leg_g * mask_2z[None, None, None], axes=(-3, -2, -1), norm="forward").real.reshape(
+        2, btm.N_LEFT, btm.N_ORB, n_r,
+    )
+
+    sets_g_42 = btf.build_orbital_sets_g(
+        np.asarray(theta_r), ker_np, atoms_sh, g_grid, g_tables,
+        mesh=mesh, long_waves=long_waves, alias_free=True,
+    )
+    sets_g_65 = btf.build_orbital_sets_g(
+        np.asarray(theta_r), ker_np, atoms_sh, g_grid, g_tables,
+        mesh=mesh, long_waves=long_waves, alias_free=False,
+    )
+
+    # Test n_blk == 1 (large cap) AND n_blk == 4 (small cap forcing plane-block streaming)!
+    for slab_cap, expect_multi_blk in ((256 << 20, False), (200_000, True)):
+        _, n_pg_chk, n_blk_chk = btf.choose_plane_blocks(grid, 2, axis=g_grid.axis, cap_bytes=slab_cap)
+        if expect_multi_blk:
+            assert n_blk_chk >= 3, f"expected n_blk >= 3, got {n_blk_chk} (n_pg={n_pg_chk})"
+        else:
+            assert n_blk_chk == 1
+
+        with monkeypatch.context() as mp:
+            mp.setattr(btf, "_PLANE_SLAB_BYTES", slab_cap)
+            btf.moment_program.cache_clear()
+            btf.pull_program.cache_clear()
+
+            # Check BOTH 42-ch and 65-ch sets in moment_program!
+            for tag, sets_g in (("42ch", sets_g_42), ("65ch", sets_g_65)):
+                got_m = np.asarray(btf.moment_program(mesh, plan, block, paired, 2, with_atoms)(
+                    f_dev, w_on, tuple(sets_g), atoms_sh))
+                np.testing.assert_allclose(
+                    got_m, ref_m, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(ref_m).max())),
+                    err_msg=f"moment mismatch mesh={mesh_name} atoms={with_atoms} q={q_crys} n_blk={n_blk_chk} {tag}",
+                )
+
+            # Check empty_pull_for_crystal -> pull_program -> finish_and_fold_pull_g_program!
+            crys_stub = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms_sh, "grid": grid})()
+            acc_g = btf.empty_pull_for_crystal(mesh, crys_stub, plan=plan)
+            assert isinstance(acc_g, btf.PulledG)
+            assert acc_g.table.sharding.shard_shape(acc_g.table.shape) == (g_grid.n_2z_loc, btf.ACC_G_ROWS)
+            acc_g = btf.pull_program(mesh, plan, block, paired, with_atoms)(
+                acc_g, f_dev, s_dev, w_on, atoms_sh)
+            # Shared g_tables must NOT be deleted by pull_program donation!
+            assert not g_tables.g_int.is_deleted()
+
+            tab_g_sh, ker_g_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, with_atoms)(
+                acc_g, atoms_sh, long_waves)
+            assert acc_g.table.is_deleted() and not g_tables.g_int.is_deleted()
+            tab_g_r = np.asarray(btf.expand_table_g_to_rbox_program(mesh, g_grid)(tab_g_sh, g_tables))
+            np.testing.assert_allclose(
+                tab_g_r, tab_leg_2z_np,
+                rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(tab_leg_2z_np).max())),
+                err_msg=f"pull table mismatch mesh={mesh_name} atoms={with_atoms} q={q_crys} n_blk={n_blk_chk}",
+            )
+            if with_atoms:
+                assert acc_g.kernel.is_deleted()
+                assert ker_g_sh.sharding.shard_shape(ker_g_sh.shape)[0] == (ker_g_sh.shape[0] // p_sz)
+                ker_g_np = np.transpose(np.asarray(ker_g_sh)[:n_at], (1, 2, 0, 3, 4))
+                np.testing.assert_allclose(
+                    ker_g_np, ker_leg_np,
+                    rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(ker_leg_np).max())),
+                    err_msg=f"pull kernel mismatch mesh={mesh_name} q={q_crys} n_blk={n_blk_chk}",
+                )
+            else:
+                assert ker_g_sh is None
+    btf.moment_program.cache_clear()
+    btf.pull_program.cache_clear()
+
+
+def test_sharded_atoms_balanced_a2a_slab_packing_parity(cpu_mesh_2x2, monkeypatch):
+    """Force imbalanced atom counts so ``ensure_atom_slabs`` runs the ``all_to_all`` balancing
+    branch (``use_local=False``) on 4-device ``cpu_mesh_2x2`` and verify <1e-12 parity."""
+    mesh = cpu_mesh_2x2
+    grid = (10, 8, 8)
+    n_r = int(np.prod(grid))
+    rng = np.random.default_rng(7711)
+    g_raw = np.array(
+        [(i, j, k) for i in range(-1, 2) for j in range(-1, 2) for k in range(-1, 2)],
+        dtype=np.int32,
+    )
+    live = np.ones(len(g_raw), dtype=bool)
+    plan = SphereBoxPlan.from_gvecs(g_raw[:, 0], g_raw[:, 1], g_raw[:, 2], grid)
+
+    # 8 atoms (2 per rank on P=4), but ONLY rank 0's atoms (0 and 1) have nonzero sphere points!
+    # That makes k_local_max >> 2 * k_balanced, triggering the balanced all_to_all redistribution path!
+    n_at, n_s, rank = 8, 200, 3
+    at_idx = np.zeros((n_at, n_s), dtype=np.int32)
+    counts = np.zeros(n_at, dtype=np.int32)
+    for a in (0, 1):
+        at_idx[a] = rng.choice(n_r, size=n_s, replace=False).astype(np.int32)
+        counts[a] = n_s
+    at_pos = rng.uniform(-0.3, 0.3, size=(n_at, n_s, 3))
+    basis_np = rng.standard_normal((n_at, n_s, rank))
+    basis_np[2:] = 0.0
+    ker_raw = rng.standard_normal((1, 3, n_at, rank, rank))
+    ker_np = 0.5 * (ker_raw + np.swapaxes(ker_raw, -1, -2))
+    ker_np[:, :, 2:] = 0.0
+
+    theta_r = rng.standard_normal((1, btm.N_LEFT, btm.N_ORB, n_r))
+    # Physical orbital tables are symmetric on the leading 5x5 block (Theta_{IJ} == Theta_{JI}).
+    theta_r[:, :btm.N_LEFT, :btm.N_LEFT] = 0.5 * (
+        theta_r[:, :btm.N_LEFT, :btm.N_LEFT] + np.swapaxes(theta_r[:, :btm.N_LEFT, :btm.N_LEFT], 1, 2)
+    )
+    g_cart = btm.box_momenta_device(grid, CART)
+    atoms_leg = btf.Atoms(
+        jnp.asarray(at_idx), jnp.asarray(at_pos), jnp.asarray(basis_np),
+        jnp.asarray(btm.cover_table(at_idx, counts, n_r)),
+    )
+    const_leg = btf.constant_field_rows_batch(
+        jnp.asarray(theta_r), jnp.asarray(ker_np), atoms_leg, g_cart, grid=grid, long_waves=1.5)
+    sets_leg = (btf.OrbitalSet(jnp.asarray(theta_r[0]), const_leg[0], jnp.asarray(ker_np[0])),)
+
+    waves_np, paired = btf.make_waves(
+        np.array([0.2, -0.1, 0.05]), g_raw, live, cart=CART, plan=plan, position=at_pos)
+    n_mu = 8
+    f = rng.standard_normal((n_mu, len(g_raw))) + 1j * rng.standard_normal((n_mu, len(g_raw)))
+    s_raw = rng.standard_normal((4, n_mu, n_mu)) + 1j * rng.standard_normal((4, n_mu, n_mu))
+    s_mat = 0.5 * (s_raw + np.conj(np.swapaxes(s_raw, -1, -2)))
+
+    def put(x, spec=P()):
+        return jax.tree.map(
+            lambda a: None if a is None else jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec)), x)
+
+    w_on, f_dev, s_dev = put(waves_np), put(f[None], P(None, ("x", "y"), None)), put(s_mat, P(None, "x", "y"))
+    btf.moment_program.cache_clear()
+    ref_m = np.asarray(btf.moment_program(mesh, plan, 2, paired, 1, True)(
+        f_dev, w_on, tuple(put(s) for s in sets_leg), put(atoms_leg)))
+
+    e_zeta = float(np.max(np.sum((g_raw.astype(np.float64) @ CART) ** 2, axis=1))) + 1.0e-6
+    g_grid = btf.S2ZetaGrid.from_cutoff(grid, CART, e_zeta, int(mesh.size), long_waves=1.5)
+    g_tables = g_grid.device_tables(mesh)
+    atoms_sh = btf.build_sharded_atoms(
+        at_idx, basis_np, counts, mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=3, n_pg=4)
+    assert atoms_sh.slabs is not None and atoms_sh.slabs.n_blk == 3
+    sets_g = btf.build_orbital_sets_g(
+        theta_r, ker_np, atoms_sh, g_grid, g_tables,
+        mesh=mesh, long_waves=1.5, alias_free=False,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(btf, "_PLANE_SLAB_BYTES", 150_000)
+        btf.moment_program.cache_clear()
+        btf.pull_program.cache_clear()
+        got_m = np.asarray(btf.moment_program(mesh, plan, 2, paired, 1, True)(
+            f_dev, w_on, tuple(sets_g), atoms_sh))
+        acc_leg = btf.empty_pull_program(mesh, n_r, (n_at, rank))()
+        acc_leg = btf.pull_program(mesh, plan, 2, paired, True)(acc_leg, f_dev, s_dev, w_on, put(atoms_leg))
+        _, ker_leg = btf.finish_and_fold_pull_program(mesh, grid, True)(
+            acc_leg, put(atoms_leg), put(np.asarray(g_cart)), 1.5)
+        crys_stub = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms_sh, "grid": grid})()
+        acc_g = btf.empty_pull_for_crystal(mesh, crys_stub, plan=plan)
+        acc_g = btf.pull_program(mesh, plan, 2, paired, True)(acc_g, f_dev, s_dev, w_on, atoms_sh)
+        _, ker_g_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(acc_g, atoms_sh, 1.5)
+    np.testing.assert_allclose(got_m, ref_m, rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(ref_m).max())))
+    ker_g_np = np.transpose(np.asarray(ker_g_sh)[:n_at], (1, 2, 0, 3, 4))
+    np.testing.assert_allclose(
+        ker_g_np, np.asarray(ker_leg),
+        rtol=1e-12, atol=1e-12 * max(1.0, float(np.abs(np.asarray(ker_leg)).max())),
+    )
+    btf.moment_program.cache_clear()
+    btf.pull_program.cache_clear()
+
