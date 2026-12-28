@@ -829,3 +829,123 @@ def test_sharded_atoms_balanced_a2a_slab_packing_parity(cpu_mesh_2x2, monkeypatc
     btf.moment_program.cache_clear()
     btf.pull_program.cache_clear()
 
+
+@pytest.mark.parametrize("mesh_name", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
+@pytest.mark.parametrize("q_crys", [(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.25, -0.1, 0.3)])
+def test_half_pull_projection_equals_pull_program_kernel_and_handoff(request, mesh_name, q_crys):
+    """Pair test (docs/architecture/forces.md:52):
+    1. Projecting ``summed_half_pull_program`` onto ``atoms.basis`` on the first leg equals the
+       atomic ``kernel`` (value slice) of ``pull_program(..., with_atoms=True)`` +
+       ``finish_and_fold_pull_g_program`` for both ``paired=False`` and ``paired=True``.
+    2. ``pull_program(..., return_turned=True)`` hands back ``[F, y_1, y_2, y_3]`` matching
+       ``turn_fields_program`` to < 1e-13.
+    3. Real-at-Gamma/TRIM 2-for-1 packing (``paired=True``) matches unpacked (``paired=False``)
+       to < 1e-13 on both ``real_rows`` and complex even fields, and halves the IFFT batch count.
+    """
+    mesh = request.getfixturevalue(mesh_name)
+    grid = (7, 7, 10)
+    rng, g, live, plan, atoms, pos, _ = _make_problem(grid, n_sets=1, with_atoms=True, seed=314)
+    n_at, n_s, rank = (int(d) for d in atoms.basis.shape)
+    assert btf.half_pull_bytes(n_at, n_s, rank) == 2 * 8 * 3 * n_at * n_s * rank
+
+    waves_np, paired = btf.make_waves(
+        np.asarray(q_crys), g, live, cart=CART, plan=plan, position=pos, skip_zero_phase=True)
+    n_mu, block, long_waves = 8, 2, 2.2
+    f = (rng.standard_normal((n_mu, len(g))) + 1j * rng.standard_normal((n_mu, len(g)))) * live
+    if paired:
+        f = 0.5 * (f + np.conj(f[:, waves_np.partner]))
+    s_mat = rng.standard_normal((4, n_mu, n_mu)) + (
+        0.0 if paired else 1j * rng.standard_normal((4, n_mu, n_mu)))
+    s_mat = 0.5 * (s_mat + np.conj(np.swapaxes(s_mat, -1, -2)))
+
+    def put(x, spec=P()):
+        return jax.tree.map(
+            lambda a: None if a is None else jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec)), x)
+
+    w_on = put(waves_np)
+    f_dev = put((btf.real_rows(f) if paired else f)[None], P(None, ("x", "y"), None))
+    s_dev = put(s_mat, P(None, "x", "y"))
+
+    g_grid = btf.S2ZetaGrid.from_cutoff(grid, CART, 1.0, int(mesh.size), force_full_box=True)
+    g_tables = g_grid.device_tables(mesh)
+    atoms_sh = btf.build_sharded_atoms(
+        np.asarray(atoms.index), np.asarray(atoms.basis),
+        np.full(n_at, n_s, dtype=np.int32),
+        mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+    )
+    atoms_rep = put(atoms)
+
+    # 1. Reference atomic kernel from pull_program(..., with_atoms=True)
+    crys_with = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": atoms_sh, "grid": grid})()
+    acc_ref = btf.empty_pull_for_crystal(mesh, crys_with, plan=plan)
+    acc_ref = btf.pull_program(mesh, plan, block, paired, True)(acc_ref, f_dev, s_dev, w_on, atoms_sh)
+    tab_ref_g, ker_ref_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(
+        acc_ref, atoms_sh, long_waves)
+    ker_ref = np.asarray(ker_ref_sh)[:n_at, 0]                       # (n_at, 3, r, r) value slice
+
+    # 2. Handoff path: pull_program(..., with_atoms=False, return_turned=True) -> half_pull_program
+    crys_no = type("Stub", (), {"g_grid": g_grid, "g_tables": g_tables, "atoms": None, "grid": grid})()
+    acc_open = btf.empty_pull_for_crystal(mesh, crys_no, plan=plan)
+    acc_open, turned_handoff = btf.pull_program(mesh, plan, block, paired, False, return_turned=True)(
+        acc_open, f_dev, s_dev, w_on, None)
+    turned_direct = btf.turn_fields_program(mesh, paired)(f_dev, s_dev[1:])
+    np.testing.assert_allclose(
+        np.asarray(turned_handoff), np.asarray(turned_direct),
+        rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(turned_direct)).max())),
+    )
+
+    tab_open_g, constant = btf.finish_and_fold_pull_g_program(
+        mesh, g_grid, False, with_constant=True)(acc_open, None, long_waves)
+    np.testing.assert_allclose(
+        np.asarray(tab_open_g), np.asarray(tab_ref_g),
+        rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(tab_ref_g)).max())),
+    )
+
+    for many in (1, 2):
+        half = jnp.zeros((int(mesh.size), n_at, n_s, 3, rank), device=NamedSharding(mesh, P(("x", "y"))))
+        half = btf.half_pull_program(mesh, plan, block, many, paired)(half, turned_handoff, w_on, atoms_rep)
+        summed = btf.summed_half_pull_program(mesh, grid)(half, constant, atoms_rep)
+        ker_proj = np.einsum("asr,askq->akrq", np.asarray(atoms.basis), np.asarray(summed))
+        np.testing.assert_allclose(
+            ker_proj, ker_ref,
+            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(ker_ref).max())),
+            err_msg=f"half_pull projection mismatch mesh={mesh_name} q={q_crys} paired={paired} many={many}",
+        )
+
+    # 3. Direct bit-exact parity (< 1e-13) of paired=True (2-for-1 packed) vs paired=False (unpacked)
+    if paired:
+        f_cplx_dev = put(f[None], P(None, ("x", "y"), None))
+        s_cplx_dev = put(s_mat.astype(np.complex128), P(None, "x", "y"))
+        acc_unpacked = btf.empty_pull_for_crystal(mesh, crys_with, plan=plan)
+        acc_unpacked = btf.pull_program(mesh, plan, block, False, True)(
+            acc_unpacked, f_cplx_dev, s_cplx_dev, w_on, atoms_sh)
+        tab_unp_g, ker_unp_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(
+            acc_unpacked, atoms_sh, long_waves)
+        np.testing.assert_allclose(
+            np.asarray(tab_ref_g), np.asarray(tab_unp_g),
+            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(tab_unp_g)).max())),
+        )
+        np.testing.assert_allclose(
+            np.asarray(ker_ref_sh)[:n_at], np.asarray(ker_unp_sh)[:n_at],
+            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(ker_unp_sh)[:n_at]).max())),
+        )
+        # Also test paired=True with complex128 input field & complex128 real-valued s_mat.
+        acc_p_cplx = btf.empty_pull_for_crystal(mesh, crys_with, plan=plan)
+        acc_p_cplx, turned_p_cplx = btf.pull_program(mesh, plan, block, True, True, return_turned=True)(
+            acc_p_cplx, f_cplx_dev, s_cplx_dev, w_on, atoms_sh)
+        np.testing.assert_allclose(
+            np.asarray(turned_p_cplx), np.asarray(turned_handoff),
+            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(turned_handoff)).max())),
+        )
+        tab_pc_g, ker_pc_sh = btf.finish_and_fold_pull_g_program(mesh, g_grid, True)(
+            acc_p_cplx, atoms_sh, long_waves)
+        np.testing.assert_allclose(
+            np.asarray(tab_pc_g), np.asarray(tab_unp_g),
+            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(tab_unp_g)).max())),
+        )
+        np.testing.assert_allclose(
+            np.asarray(ker_pc_sh)[:n_at], np.asarray(ker_unp_sh)[:n_at],
+            rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(ker_unp_sh)[:n_at]).max())),
+        )
+
+

@@ -45,6 +45,7 @@ from .wave_rows import (
 
 _BY_ROW = P(None, ("x", "y"), None)
 _FACE = P(None, "x", "y")
+_EACH_HALF = P(("x", "y"))
 _G_SHARD = P(("x", "y"), None)
 _G_SHARD_1D = P(("x", "y"),)
 _AT_SHARD_2D = P(("x", "y"), None)
@@ -1937,6 +1938,7 @@ def empty_pull_for_crystal(mesh, crystal, *, plan=None) -> PulledG:
 def _pull_program_pg_jit(
     mesh, plan, g_grid: S2ZetaGrid, block: int, paired: bool, with_atoms: bool,
     n_pg: int, n_blk: int, n_atoms_i: int, rank_a: int, r_super_cap: int, slab_cap: int,
+    return_turned: bool = False,
 ):
     """Compiled Arch P-G ``pull_program`` donating ONLY ``(acc_table, acc_kernel)`` (never ``g_tables``)."""
     import runtime.tiles as _tiles
@@ -1954,10 +1956,13 @@ def _pull_program_pg_jit(
         n, n_g = f.shape
         width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * n * 5)
         is_real_f = paired and not jnp.iscomplexobj(f)
-        left = _padded(f if (is_real_f or not paired) else real_rows(f), width)
-        s_mat = jnp.transpose((s if paired else jnp.conj(s)).reshape(4, p, n, p * n), (1, 0, 2, 3)).reshape(
+        f_eff = f if (is_real_f or not paired) else real_rows(f)
+        left = _padded(f_eff, width)
+        s_eff = (s.real if jnp.iscomplexobj(s) else s) if paired else jnp.conj(s)
+        s_mat = jnp.transpose(s_eff.reshape(4, p, n, p * n), (1, 0, 2, 3)).reshape(
             p * 4 * n, p * n)
         y = _apply_face_to_wave_rows(s_mat, left, starts, width, p).reshape(4, n, -1)[..., :n_g]
+        turned_out = jnp.concatenate([f_eff[None], y[1:]], axis=0) if return_turned else None
 
         if n_blk == 1:
             atoms_full, waves_eff, n_at_pad = None, waves, 0
@@ -1989,9 +1994,9 @@ def _pull_program_pg_jit(
             cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
             tab_delta = _rbox_real_to_g_psum_scatter(tab_r, cell_all, g_tables.partner_loc, plan_2z, g_grid.grid)
             new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
-            if with_atoms:
-                return new_tab, acc_ker + ordered_psum_scatter(dk_all, ("x", "y"), scatter_dimension=0, tiled=True)
-            return new_tab, acc_ker
+            new_ker = (acc_ker + ordered_psum_scatter(dk_all, ("x", "y"), scatter_dimension=0, tiled=True)
+                       if with_atoms else acc_ker)
+            return ((new_tab, new_ker), turned_out) if return_turned else (new_tab, new_ker)
 
         # ---- n_blk > 1: ISDF route_g plane-block streaming ----
         n_pts_slab = n_pg * ps
@@ -2101,20 +2106,26 @@ def _pull_program_pg_jit(
         z_loc = jnp.take(cyl_flat, g_tables.cyl_slot_loc, axis=0, mode="fill", fill_value=0.0)
         tab_delta = _paired_complex_to_real_rows(z_loc, g_tables.partner_loc, ACC_G_ROWS)
         new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
-        if with_atoms:
-            return new_tab, acc_ker + ordered_psum_scatter(dk_fin, ("x", "y"), scatter_dimension=0, tiled=True)
-        return new_tab, acc_ker
+        new_ker = (acc_ker + ordered_psum_scatter(dk_fin, ("x", "y"), scatter_dimension=0, tiled=True)
+                   if with_atoms else acc_ker)
+        return ((new_tab, new_ker), turned_out) if return_turned else (new_tab, new_ker)
 
     rep = P()
     acc_spec = (_G_SHARD, _AT_SHARD_4D if with_atoms else rep)
     atoms_spec = _pg_atoms_spec(with_atoms=with_atoms, n_blk=n_blk, with_cover=False)
+    out_spec = (acc_spec, _BY_ROW) if return_turned else acc_spec
     return _compiled(mesh, local, (acc_spec, _BY_ROW, _FACE, rep, atoms_spec, _G_TABLES_SPEC),
-                     acc_spec, donate_argnums=(0,))
+                     out_spec, donate_argnums=(0,))
 
 
-@lru_cache(maxsize=8)
-def pull_program(mesh, plan, block: int, paired: bool, with_atoms: bool):
-    """Add one q to the Arch P-G :class:`PulledG` accumulator; ``s`` ``(4, nu, mu)`` are Hermitian faces."""
+@lru_cache(maxsize=16)
+def pull_program(mesh, plan, block: int, paired: bool, with_atoms: bool, *, return_turned: bool = False):
+    """Add one q to the Arch P-G :class:`PulledG` accumulator; ``s`` ``(4, nu, mu)`` are Hermitian faces.
+
+    With ``return_turned=True``, also returns ``[F, y_1, y_2, y_3]`` (shape ``(4, nu, n_G)``,
+    ``_BY_ROW``, real rows when ``paired=True``) so callers needing :func:`half_pull_program` do
+    not recompute ``y = s F``.
+    """
     r_super_cap, slab_cap = int(_R_SUPER_TILE_BYTES), int(_PLANE_SLAB_BYTES)
 
     def _dispatch(acc, field, s, waves, atoms):
@@ -2128,14 +2139,100 @@ def pull_program(mesh, plan, block: int, paired: bool, with_atoms: bool):
             fn = _pull_program_pg_jit(
                 mesh, plan, g_grid, int(block), bool(paired), bool(with_atoms), int(n_pg), int(n_blk),
                 int(atoms_use.n_atoms) if with_atoms else 0,
-                int(atoms_use.rank) if with_atoms else 0, r_super_cap, slab_cap)
+                int(atoms_use.rank) if with_atoms else 0, r_super_cap, slab_cap,
+                bool(return_turned))
             atoms_t = _pack_pg_atoms(atoms_use, with_atoms=with_atoms, n_blk=n_blk, with_cover=False)
-            new_tab, new_ker = fn((acc.table, acc.kernel), field, s, waves, atoms_t, acc.g_tables)
+            res = fn((acc.table, acc.kernel), field, s, waves, atoms_t, acc.g_tables)
+            if return_turned:
+                (new_tab, new_ker), turned_out = res
+                return PulledG(new_tab, new_ker, acc.g_tables, acc.g_grid, n_atoms=acc.n_atoms, rank=acc.rank), turned_out
+            new_tab, new_ker = res
             return PulledG(new_tab, new_ker, acc.g_tables, acc.g_grid, n_atoms=acc.n_atoms, rank=acc.rank)
         finally:
             _release_temp_atoms(atoms_use, atoms)
 
     return _dispatch
+
+
+# ---------------------------------------------------------------------------
+# Open-leg atomic pull (one leg on every sphere point, one in atoms.basis)
+# ---------------------------------------------------------------------------
+
+def half_pull_bytes(n_atoms: int, n_s: int, rank: int) -> int:
+    """Peak per-device bytes of ``half`` (input accumulator + reduced output) for ``n_atoms`` atoms."""
+    return 2 * 8 * 3 * int(n_atoms) * int(n_s) * int(rank)
+
+
+@lru_cache(maxsize=8)
+def turn_fields_program(mesh, paired: bool):
+    """``F`` and ``y_kappa = s_kappa^* F`` as rows ``(1 + k, nu, n_G)``; real rows if ``paired``."""
+    p = int(mesh.shape["x"])
+
+    def local(field, s):
+        f = real_rows(field[0]) if (paired and jnp.iscomplexobj(field[0])) else field[0]
+        s_eff = (s.real if jnp.iscomplexobj(s) else s) if paired else jnp.conj(s)
+        k, n, n_g = int(s_eff.shape[0]), int(f.shape[0]), int(f.shape[1])
+        width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * n * (k + 1))
+        s_mat = jnp.transpose(s_eff.reshape(k, p, n, p * n), (1, 0, 2, 3)).reshape(k * p * n, p * n)
+        y = _apply_face_to_wave_rows(s_mat, _padded(f, width), starts, width, p).reshape(k, n, -1)
+        return jnp.concatenate([f[None], y[..., :n_g]], axis=0)
+
+    return _compiled(mesh, local, (_BY_ROW, _FACE), _BY_ROW)
+
+
+@lru_cache(maxsize=8)
+def half_pull_program(mesh, plan, block: int, many: int, paired: bool):
+    """Add one q to ``half[atom, s, kappa, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)``.
+
+    As :func:`pull_block` for its atomic part, without the basis on the first leg.  ``block``
+    functions per transform; ``many`` such blocks are the inner dimension of the products, which
+    would pass over all of ``half`` for a few functions otherwise.
+    """
+    rows = (2 if paired else 1) * block
+
+    def local(half, fields, waves, atoms):
+        fields = jnp.pad(fields, ((0, 0), (0, max(rows - fields.shape[1], 0)), (0, 0)))
+        n, live = fields.shape[1], jnp.any(atoms.basis != 0.0, axis=2)
+        is_real = paired and not jnp.iscomplexobj(fields)
+
+        def on_atoms(start):                                        # the last tile starts early, repeats left out
+            first = jnp.minimum(start, n - rows)
+            new = (first + jnp.arange(rows) >= start)[:, None]
+            x = lax.dynamic_slice_in_dim(fields, first, rows, axis=1) * new
+            x_in = (_pair_real(x, waves.partner) if is_real else _pair(x)) if paired else x
+            on = plan.to_rbox(x_in, waves.index, norm="forward",
+                              compact_index=True).reshape(4, block, -1)[..., atoms.index]
+            on = on * live if waves.phase is None else on * (waves.phase * live)
+            return jnp.concatenate([on.real, on.imag], axis=1)
+
+        def one(half_c, starts_b):
+            on = jnp.moveaxis(lax.map(on_atoms, starts_b), 0, 1).reshape(4, -1, *live.shape)
+            c = jnp.einsum("bas,asr->bar", on[0], atoms.basis)
+            return half_c + jnp.einsum("kbas,bar->askr", on[1:], c), None
+
+        starts = lax.optimization_barrier(
+            jnp.arange(0, -(-n // (many * rows)) * many * rows, rows, dtype=jnp.int32).reshape(-1, many))
+        return lax.scan(one, half[0], starts, unroll=1)[0][None]
+
+    return _compiled(mesh, local, (_EACH_HALF, _BY_ROW, P(), P()), _EACH_HALF, donate_argnums=(0,))
+
+
+@lru_cache(maxsize=4)
+def summed_half_pull_program(mesh, grid):
+    """The halves of all ranks, with the part of a constant field, low-passed."""
+    from lxkit import ordered_psum
+    n_r = int(np.prod(grid))
+
+    def local(half, constant, atoms):
+        c0 = constant[0] if constant.ndim == 3 else constant
+        live = jnp.any(atoms.basis != 0.0, axis=2) * 1.0
+        a = n_r * c0[:, atoms.index] * live
+        a, one = jnp.moveaxis(a, 0, 2), jnp.sum(atoms.basis, axis=1)    # (atom, s, kappa)
+        return ordered_psum(half[0], ("x", "y")) + 0.5 * (
+            a[..., None] * one[:, None, None]
+            + live[..., None, None] * jnp.einsum("ask,asr->akr", a, atoms.basis)[:, None])
+
+    return _compiled(mesh, local, (_EACH_HALF, P(), P()), P())
 
 
 @lru_cache(maxsize=8)

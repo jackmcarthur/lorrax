@@ -33,11 +33,11 @@ from jax import lax
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common import collectives
+from common.host_spill import safe_delete
 
 from .. import band_tail_algebra as algebra, band_tail_fields as btf, band_tail_moments as btm
 from ..band_tail_crystal import _ProjectorRows, _Share, everywhere, here
-from ..band_tail_fields import _apply_face_to_wave_rows, _padded, _wave_chunks
-from .planewaves import FACE, REP, ROWS, Orbitals, _compiled
+from .planewaves import REP, ROWS, Orbitals, _compiled
 
 #: One block per rank, summed at the end.
 _EACH = P(("x", "y"))
@@ -49,70 +49,6 @@ _SPHERE_SHARE = 0.05
 _TURNED_SHARE = 0.15
 #: Largest relative difference of the two ways to the closure's value.
 _VALUE_ERROR = 1.0e-2
-
-
-@lru_cache(maxsize=4)
-def _turned_program(mesh, paired: bool):
-    """``F`` and ``y_kappa = s_kappa^* F``, powers 1 .. 3, as rows ``(4, nu, n_G)``; real ones if ``paired``."""
-    p = int(mesh.shape["x"])
-
-    def local(field, s):
-        f, s = field[0], s if paired else jnp.conj(s)
-        f = btf.real_rows(f) if paired and jnp.iscomplexobj(f) else f
-        n, n_g = f.shape
-        width, starts = _wave_chunks(n_g, (8.0 if paired else 16.0) * p * n * 4)
-        s = jnp.transpose(s.reshape(3, p, n, p * n), (1, 0, 2, 3)).reshape(3 * p * n, p * n)
-        y = _apply_face_to_wave_rows(s, _padded(f, width), starts, width, p).reshape(3, n, -1)
-        return jnp.concatenate([f[None], y[..., :n_g]])
-    return _compiled(mesh, local, (ROWS, FACE), ROWS)
-
-
-@lru_cache(maxsize=4)
-def _half_program(mesh, plan, block: int, many: int, paired: bool):
-    """Add one q to ``half[atom, s, kappa, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)``.
-
-    As :func:`gw.band_tail_fields.pull_block` for its atomic part, without the basis on the first leg.  ``block``
-    functions per transform; ``many`` such blocks are the inner dimension of the products, which would pass over all
-    of ``half`` for a few functions otherwise.
-    """
-    rows = (2 if paired else 1) * block
-
-    def local(half, fields, waves, atoms):
-        fields = jnp.pad(fields, ((0, 0), (0, max(rows - fields.shape[1], 0)), (0, 0)))
-        n, live = fields.shape[1], jnp.any(atoms.basis != 0.0, axis=2)
-
-        def on_atoms(start):                                        # the last tile starts early, repeats left out
-            first = jnp.minimum(start, n - rows)
-            new = (first + jnp.arange(rows) >= start)[:, None]
-            x = lax.dynamic_slice_in_dim(fields, first, rows, axis=1) * new
-            on = plan.to_rbox(btf._pair_real(x, waves.partner) if paired else x, waves.index, norm="forward",
-                              compact_index=True).reshape(4, block, -1)[..., atoms.index]
-            on = on * live if waves.phase is None else on * (waves.phase * live)
-            return jnp.concatenate([on.real, on.imag], axis=1)
-
-        def one(half, starts):
-            on = jnp.moveaxis(lax.map(on_atoms, starts), 0, 1).reshape(4, -1, *live.shape)
-            c = jnp.einsum("bas,asr->bar", on[0], atoms.basis)
-            return half + jnp.einsum("kbas,bar->askr", on[1:], c), None
-        starts = jnp.arange(0, -(-n // (many * rows)) * many * rows, rows).reshape(-1, many)
-        return lax.scan(one, half[0], starts, unroll=1)[0][None]
-    return _compiled(mesh, local, (_EACH, ROWS, REP, REP), _EACH, donate_argnums=(0,))
-
-
-@lru_cache(maxsize=2)
-def _summed_half_program(mesh, grid):
-    """The halves of all ranks, with the part of a constant field, low-passed."""
-    from lxkit import ordered_psum
-    n_r = int(np.prod(grid))
-
-    def local(half, constant, atoms):
-        live = jnp.any(atoms.basis != 0.0, axis=2) * 1.0
-        a = n_r * constant[:, atoms.index] * live
-        a, one = jnp.moveaxis(a, 0, 2), jnp.sum(atoms.basis, axis=1)    # (atom, s, kappa)
-        return ordered_psum(half[0], ("x", "y")) + 0.5 * (
-            a[..., None] * one[:, None, None]
-            + live[..., None, None] * jnp.einsum("ask,asr->akr", a, atoms.basis)[:, None])
-    return _compiled(mesh, local, (_EACH, REP, REP), REP)
 
 
 def _real_coupling(c):
@@ -257,26 +193,47 @@ class Closure:
         """
         prep, mesh, crystal, ham = self.prep, self.prep.mesh, self.crystal, self.hamiltonian
         grid, put = crystal.grid, lambda a: everywhere(a, mesh)
-        table, constant = self._table(pulls, row)
         operands = (orbitals.rows, self.index, self.k_crys, put(orbitals.energy + crystal.levels.top_ry),
                     put(weight), ham)
         n_at, n_s, rank = crystal.atoms.basis.shape
-        group = max(1, min(n_at, int(_HALF_SHARE * prep.device_budget / (2 * 8.0 * 3 * n_s * rank))))
+        per_atom = max(1, btf.half_pull_bytes(1, n_s, rank))
+        group = max(1, min(n_at, int(_HALF_SHARE * prep.device_budget / per_atom)))
         group = -(-n_at // -(-n_at // group))                       # equal ones, for one compiled program
-        turned, total = self._turned(pulls, row), None
-        for start in range(0, n_at, group):                         # the last group starts early, repeats left out
+        n_groups = -(-n_at // group)
+
+        def _atoms_group(start: int):
             first = min(start, n_at - group)
             on, new = slice(first, first + group), first + np.arange(group) >= start
             index, position, basis = (x[on] for x in crystal.atoms[:3])
             basis = basis if new.all() else basis * new[:, None, None]
-            atoms = btf.Atoms(put(index), put(position), put(basis), ham.projectors.cover)
-            rows, parts = _closure_program(mesh, grid)(
-                *operands, put(table if start == 0 else np.zeros_like(table)),
-                self._half(turned(), on, atoms, constant), atoms, put(self.b[on]), put(self.c[on]),
-                put(np.float64(crystal.levels.top_ry)))
-            parts = [np.asarray(here(x)) for x in parts]
-            found = [*rows, *parts[:2], [parts[2][new]], [parts[3][new]], parts[4]]
-            total = found if total is None else [a + b for a, b in zip(total, found)]
+            return on, new, btf.Atoms(put(index), put(position), put(basis), ham.projectors.cover)
+
+        on0, new0, atoms0 = _atoms_group(0)
+        table, constant, half0, kept_turned = self._table_and_first_half(
+            pulls, row, on0, atoms0, keep_turned=(n_groups > 1))
+        total = None
+        try:
+            for start in range(0, n_at, group):                     # the last group starts early, repeats left out
+                if start == 0:
+                    on, new, atoms, half = on0, new0, atoms0, half0
+                    half0 = None
+                else:
+                    on, new, atoms = _atoms_group(start)
+                    half = self._half(kept_turned, pulls, row, on, atoms, constant)
+                try:
+                    rows, parts = _closure_program(mesh, grid)(
+                        *operands, put(table if start == 0 else np.zeros_like(table)),
+                        half, atoms, put(self.b[on]), put(self.c[on]),
+                        put(np.float64(crystal.levels.top_ry)))
+                finally:
+                    safe_delete(half)
+                parts = [np.asarray(here(x)) for x in parts]
+                found = [*rows, *parts[:2], [parts[2][new]], [parts[3][new]], parts[4]]
+                total = found if total is None else [a + b for a, b in zip(total, found)]
+        finally:
+            safe_delete(half0, constant)
+            if kept_turned is not None:
+                safe_delete(*(t for t, *_ in kept_turned))
         opened, slope, v_bar, beta_bar, b_bar, c_bar, value = total
         self._agrees(float(value), pulls, row)
         b_bar, c_bar = np.concatenate(b_bar), np.concatenate(c_bar)
@@ -298,42 +255,69 @@ class Closure:
             yield (prep.fields[iq:iq + 1], [pulls.get(row + kappa, range(iq, iq + 1)) for kappa in range(4)],
                    prep.potentials.waves(iq)[0], prep.potentials.pull_block_size(paired), paired)
 
-    def _table(self, pulls, row: int) -> tuple:
-        """The pulls on the FFT grid, and those of a constant field; on the host."""
-        mesh, crystal, plan = self.prep.mesh, self.crystal, self.prep.potentials.plan
-        acc = btf.empty_pull_for_crystal(mesh, replace(crystal, atoms=None))    # the atoms' part: _half
+    def _slice_waves_phase(self, waves, on: slice, n_at: int):
+        if waves.phase is None or (on.start == 0 and on.stop == n_at):
+            return waves
+        return waves._replace(phase=everywhere(here(waves.phase)[on], self.prep.mesh))
+
+    def _table_and_first_half(self, pulls, row: int, on0: slice, atoms0, *, keep_turned: bool) -> tuple:
+        """Compute ``(table, constant, half0, kept_turned)`` in ONE sweep over q (``y = s F`` once)."""
+        prep, mesh, crystal, plan = self.prep, self.prep.mesh, self.crystal, self.prep.potentials.plan
+        n_at_tot = int(crystal.atoms.basis.shape[0])
+        n_at0, n_s, rank = atoms0.basis.shape
+        size = (8.0 if prep.real.all() else 16.0) * 4 * float(np.prod(prep.fields.shape)) / mesh.size
+        cache_turned = bool(keep_turned) and (size < _TURNED_SHARE * prep.device_budget)
+        kept = [] if cache_turned else None
+        acc = btf.empty_pull_for_crystal(mesh, replace(crystal, atoms=None))    # the atoms' part: half_pull
+        half = jnp.zeros((mesh.size, n_at0, n_s, 3, rank), device=NamedSharding(mesh, _EACH))
+        functions = int(_SPHERE_SHARE * prep.device_budget / (8.0 * 4 * 2 * 2 * n_at0 * n_s))
         for f, s, waves, block, paired in self._every_q(pulls, row):
-            acc = btf.pull_program(mesh, plan, block, paired, False)(acc, f, jnp.concatenate(s), waves, None)
-        table, constant = btf.finish_and_fold_pull_g_program(mesh, crystal.g_grid, False, with_constant=True)(
+            acc, turned_q = btf.pull_program(mesh, plan, block, paired, False, return_turned=True)(
+                acc, f, jnp.concatenate(s), waves, None)
+            here_only = self._slice_waves_phase(waves, on0, n_at_tot)
+            tiles = -(-prep.n_mu // (mesh.size * (2 if paired else 1) * block))
+            many = max(1, min(tiles, functions // block))
+            half = btf.half_pull_program(mesh, plan, block, many, paired)(half, turned_q, here_only, atoms0)
+            if cache_turned:
+                kept.append((turned_q, waves, block, paired))
+            else:
+                safe_delete(turned_q)
+        table_g, constant = btf.finish_and_fold_pull_g_program(mesh, crystal.g_grid, False, with_constant=True)(
             acc, None, np.float64(crystal.long_waves))
-        table = btf.expand_table_g_to_rbox_program(mesh, crystal.g_grid)(table, crystal.g_tables)
-        return np.asarray(here(table)[0]), np.asarray(here(constant)[0])
+        table_r = btf.expand_table_g_to_rbox_program(mesh, crystal.g_grid)(table_g, crystal.g_tables)
+        safe_delete(table_g)
+        half0 = btf.summed_half_pull_program(mesh, crystal.grid)(half, constant, atoms0)
+        safe_delete(half)
+        table_host = np.asarray(here(table_r)[0])
+        safe_delete(table_r)
+        return table_host, constant, half0, kept
 
-    def _turned(self, pulls, row: int):
-        """A function that gives :func:`_turned_program` of every q; made once if all fit on the devices."""
-        prep = self.prep
-        size = (8.0 if prep.real.all() else 16.0) * 4 * float(np.prod(prep.fields.shape)) / prep.mesh.size
-
-        def make():
-            for f, s, waves, block, paired in self._every_q(pulls, row):
-                yield _turned_program(prep.mesh, paired)(f, jnp.concatenate(s[1:])), waves, block, paired
-        kept = list(make()) if size < _TURNED_SHARE * prep.device_budget else None
-        return make if kept is None else lambda: kept
-
-    def _half(self, turned, on: slice, atoms, constant):
-        """The pulls between the points and the bases of a few atoms ``(atom, s, 3, r)``."""
-        mesh, crystal, plan = self.prep.mesh, self.crystal, self.prep.potentials.plan
+    def _half(self, kept_turned, pulls, row: int, on: slice, atoms, constant):
+        """The pulls between the points and the bases of an additional atom group ``(atom, s, 3, r)``."""
+        prep, mesh, crystal, plan = self.prep, self.prep.mesh, self.crystal, self.prep.potentials.plan
+        n_at_tot = int(crystal.atoms.basis.shape[0])
         n_at, n_s, rank = atoms.basis.shape
         half = jnp.zeros((mesh.size, n_at, n_s, 3, rank), device=NamedSharding(mesh, _EACH))
-        # Real and imaginary part of four functions on the spheres, twice while they are put in order.
-        functions = int(_SPHERE_SHARE * self.prep.device_budget / (8.0 * 4 * 2 * 2 * n_at * n_s))
-        for fields, waves, block, paired in turned:
-            here_only = waves._replace(
-                phase=None if waves.phase is None else everywhere(here(waves.phase)[on], mesh))
-            tiles = -(-self.prep.n_mu // (mesh.size * (2 if paired else 1) * block))
-            half = _half_program(mesh, plan, block, max(1, min(tiles, functions // block)), paired)(
-                half, fields, here_only, atoms)
-        return _summed_half_program(mesh, crystal.grid)(half, everywhere(constant, mesh), atoms)
+        functions = int(_SPHERE_SHARE * prep.device_budget / (8.0 * 4 * 2 * 2 * n_at * n_s))
+        if kept_turned is not None:
+            for fields, waves, block, paired in kept_turned:
+                here_only = self._slice_waves_phase(waves, on, n_at_tot)
+                tiles = -(-prep.n_mu // (mesh.size * (2 if paired else 1) * block))
+                many = max(1, min(tiles, functions // block))
+                half = btf.half_pull_program(mesh, plan, block, many, paired)(half, fields, here_only, atoms)
+        else:
+            for f, s, waves, block, paired in self._every_q(pulls, row):
+                fields = btf.turn_fields_program(mesh, paired)(f, jnp.concatenate(s[1:]))
+                try:
+                    here_only = self._slice_waves_phase(waves, on, n_at_tot)
+                    tiles = -(-prep.n_mu // (mesh.size * (2 if paired else 1) * block))
+                    many = max(1, min(tiles, functions // block))
+                    half = btf.half_pull_program(mesh, plan, block, many, paired)(half, fields, here_only, atoms)
+                finally:
+                    safe_delete(fields)
+        out = btf.summed_half_pull_program(mesh, crystal.grid)(half, constant, atoms)
+        safe_delete(half)
+        return out
 
     def _agrees(self, value: float, pulls, row: int) -> None:
         """What was differentiated must be what the energy was made of, ``sum_kappa Tr[s_kappa M_kappa]``."""
