@@ -34,9 +34,10 @@ from jax.sharding import NamedSharding
 
 from common import collectives
 
+from psp.vnl_ops import vnl_projector_gradient_program
+
 from ..band_tail_crystal import everywhere, here
 from .kernel import _plane_waves_program
-from .meanfield import _projector_program
 from .planewaves import FACE, REP, ROWS, _compiled, at_points, combine, overlaps, row_products
 
 
@@ -390,7 +391,7 @@ class Cell:
             g = far + combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
             of_occupied = of_occupied + self.velocity(g, z)[a]
             for left, right in ((1 + a, 0), (0, 1 + a)):            # the projectors move, inside the velocity too
-                projector = projector + np.asarray(here(_projector_program(mesh, n_atoms)(
+                projector = projector + np.asarray(here(vnl_projector_gradient_program(mesh, n_atoms)(
                     occupied.rows, g, z[:, left], z[:, right], field.momentum, field.coupling, atom)))
         slope.projector = slope.projector + projector
         back.open = back.open + opened

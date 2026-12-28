@@ -112,32 +112,6 @@ def _grid_programs(mesh, plan):
 
 
 @lru_cache(maxsize=2)
-def _projector_program(mesh, n_atoms: int):
-    """``dE/dR`` ``(n_atoms, 3)`` of ``sum_n 2 Re <left_n|z_l> D <z_r|right_n>``: ``z(G) -> z(G) exp(-i (k+G) dR)``.
-
-    The same table on both sides is ``V_NL``.
-    """
-    from lxkit import ordered_psum
-    from psp.vnl_ops import apply_projector_coupling_rns
-
-    def local(left, right, z_left, z_right, momentum, coupling, atom):
-        def one_k(total, args):
-            a, b, z_a, z_b, k = args
-
-            def coefficients(x, z):                                 # (4, R, n, spin): with 1 and i (k + G)
-                x = x.reshape(len(x), -1, len(k))
-                moved = jnp.stack([x] + [1.0j * k[:, i] * x for i in range(3)])
-                return jnp.einsum("rg,cnsg->crns", jnp.conj(z), moved)
-            a, b = coefficients(a, z_a), coefficients(b, z_b)
-            b = apply_projector_coupling_rns(b, coupling)
-            per_row = 2.0 * jnp.sum(jnp.conj(a[1:]) * b[0] + jnp.conj(a[0]) * b[1:], axis=(2, 3)).real
-            return total + jax.ops.segment_sum(per_row.T, atom, n_atoms), None
-        total, _ = lax.scan(one_k, jnp.zeros((n_atoms, 3)), (left, right, z_left, z_right, momentum), unroll=1)
-        return ordered_psum(total, ("x", "y"))
-    return _compiled(mesh, local, (ROWS, ROWS, *([REP] * 5)), REP)
-
-
-@lru_cache(maxsize=2)
 def _inverse_program(mesh):
     """LorraX's preconditioner of every orbital as rows, from its own kinetic energy."""
     from solvers.sternheimer_precond import compute_per_band_kinetic, tpa_preconditioner_diag
@@ -339,11 +313,12 @@ class MeanField:
         core = np.asarray(self.kernel(local + slope.xc)[1]).reshape(-1) + slope.core
         out = ionic_gradient(wfn, self.species, self.grid, local.reshape(self.grid), core.reshape(self.grid),
                              truncation_2d=self.slab)
+        from psp.vnl_ops import vnl_projector_gradient_program
         atom = self.put(np.asarray(self.setup.row_atom_idx))
         n_atoms = int(self.setup.atom_tau.shape[0])
         nonlocal_ = np.zeros((n_atoms, 3)) + slope.projector
         for orbitals, chi in pairs:
-            nonlocal_ = nonlocal_ + np.asarray(here(_projector_program(self.mesh, n_atoms)(
+            nonlocal_ = nonlocal_ + np.asarray(here(vnl_projector_gradient_program(self.mesh, n_atoms)(
                 orbitals.rows, chi, self.z, self.z, self.momentum, self.coupling, atom)))
         # Projector tables run by species, inside a species as the WFN.
         kinds, types = np.asarray(self.setup.atom_z), np.asarray(wfn.atom_types, int)

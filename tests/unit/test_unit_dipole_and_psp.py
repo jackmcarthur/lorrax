@@ -1553,3 +1553,55 @@ def test_i1_peek_retained_occupied_psi_g_nondestructive():
         assert hartree.peek_retained_occupied_psi_G() is None
     finally:
         hartree.clear_retained_psi_G()
+
+
+@pytest.mark.parametrize("nspinor", [1, 2])
+@pytest.mark.parametrize("asymmetric", [False, True])
+def test_vnl_projector_gradient_matches_moved_atoms_fd(nspinor, asymmetric):
+    """Pair test for ``vnl_projector_gradient_k``: central FD of moving ``atom_tau``
+    (``z(G) -> z(G) exp(-i (k+G).dR)``) for scalar, SOC spinors, and asymmetric ``z_left != z_right``."""
+    import jax.numpy as jnp
+    from psp.vnl_ops import apply_projector_coupling_rns, vnl_projector_gradient_k
+
+    rng = np.random.default_rng(401 + 10 * nspinor + int(asymmetric))
+    n_atoms, r_per_at, n_b, n_g = 3, 4, 5, 19
+    R = n_atoms * r_per_at
+    atom = jnp.asarray(np.repeat(np.arange(n_atoms, dtype=np.int32), r_per_at))
+    momentum = jnp.asarray(rng.standard_normal((n_g, 3)))
+    left = jnp.asarray(rng.standard_normal((n_b, nspinor * n_g)) + 1j * rng.standard_normal((n_b, nspinor * n_g)))
+    right = jnp.asarray(rng.standard_normal((n_b, nspinor * n_g)) + 1j * rng.standard_normal((n_b, nspinor * n_g)))
+    z_left = jnp.asarray(rng.standard_normal((R, n_g)) + 1j * rng.standard_normal((R, n_g)))
+    z_right = (jnp.asarray(rng.standard_normal((R, n_g)) + 1j * rng.standard_normal((R, n_g)))
+               if asymmetric else z_left)
+    # Build Hermitian block-diagonal coupling (nspinor, nspinor, R, R).
+    e_raw = rng.standard_normal((nspinor, nspinor, R, R)) + 1j * rng.standard_normal((nspinor, nspinor, R, R))
+    if nspinor == 1:
+        e_raw = e_raw.real
+    e_mat = np.zeros_like(e_raw)
+    for a in range(n_atoms):
+        sl = slice(a * r_per_at, (a + 1) * r_per_at)
+        blk = e_raw[:, :, sl, sl].transpose(0, 2, 1, 3).reshape(nspinor * r_per_at, nspinor * r_per_at)
+        blk = 0.5 * (blk + blk.conj().T)
+        e_mat[:, :, sl, sl] = blk.reshape(nspinor, r_per_at, nspinor, r_per_at).transpose(0, 2, 1, 3)
+    coupling = jnp.asarray(e_mat)
+
+    got = np.asarray(vnl_projector_gradient_k(left, right, z_left, z_right, momentum, coupling, atom, n_atoms))
+    assert got.shape == (n_atoms, 3)
+
+    def energy_at(dr):
+        shift = jnp.exp(-1.0j * jnp.einsum("ad,gd->ag", dr, momentum))[atom]
+        zl = z_left * shift
+        zr = z_right * shift
+        c_l = jnp.einsum("rg,nsg->rns", jnp.conj(zl), left.reshape(n_b, nspinor, n_g))
+        c_r = jnp.einsum("rg,nsg->rns", jnp.conj(zr), right.reshape(n_b, nspinor, n_g))
+        d_r = apply_projector_coupling_rns(c_r, coupling)
+        return float(2.0 * jnp.sum(jnp.conj(c_l) * d_r).real)
+
+    eps = 1e-6
+    fd = np.zeros((n_atoms, 3))
+    for a in range(n_atoms):
+        for d in range(3):
+            step = np.zeros((n_atoms, 3))
+            step[a, d] = eps
+            fd[a, d] = (energy_at(jnp.asarray(step)) - energy_at(jnp.asarray(-step))) / (2.0 * eps)
+    np.testing.assert_allclose(got, fd, rtol=1e-8, atol=1e-8)

@@ -2519,6 +2519,62 @@ def apply_vnl_velocity_to_ket(psi_G, Z, dZ, E_super):
     return t1 + t2
 
 
+def vnl_projector_gradient_k(
+    left: jax.Array,
+    right: jax.Array,
+    z_left: jax.Array,
+    z_right: jax.Array,
+    momentum: jax.Array,
+    coupling,
+    atom: jax.Array,
+    n_atoms: int,
+) -> jax.Array:
+    """``dE/dR`` ``(n_atoms, 3)`` at one k of ``sum_n 2 Re <left_n|z_left> D <z_right|right_n>``.
+
+    Each projector moves as ``z(G) -> z(G) exp(-i (k + G) . dR)``.  The same table on both
+    sides differentiates ``V_NL``; distinct ``(z_left, z_right)`` differentiates velocity
+    matrix elements ``[r, V_NL]``.
+    """
+    def _coefficients(x, z):  # (4, R, n, spin): with 1 and i (k + G)
+        x = x.reshape(len(x), -1, len(momentum))
+        moved = jnp.stack([x] + [1.0j * momentum[:, i] * x for i in range(3)])
+        return jnp.einsum("rg,cnsg->crns", jnp.conj(z), moved)
+
+    a = _coefficients(left, z_left)
+    b = apply_projector_coupling_rns(_coefficients(right, z_right), coupling)
+    per_row = 2.0 * jnp.sum(jnp.conj(a[1:]) * b[0] + jnp.conj(a[0]) * b[1:], axis=(2, 3)).real
+    return jax.ops.segment_sum(per_row.T, atom, n_atoms)
+
+
+@functools.lru_cache(maxsize=2)
+def vnl_projector_gradient_program(mesh, n_atoms: int):
+    """Sharded ``(ROWS, ROWS, REP*5) -> REP`` program summing :func:`vnl_projector_gradient_k` over k."""
+    from distrib_la import cuda_lhs_jit
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
+
+    rows_spec, rep_spec = P(None, ("x", "y"), None), P()
+
+    def local(left, right, z_left, z_right, momentum, coupling, atom):
+        def one_k(total, args):
+            return total + vnl_projector_gradient_k(*args, coupling, atom, n_atoms), None
+
+        total, _ = jax.lax.scan(
+            one_k,
+            jnp.zeros((n_atoms, 3), dtype=jnp.float64),
+            (left, right, z_left, z_right, momentum),
+            unroll=1,
+        )
+        return ordered_psum(total, ("x", "y"))
+
+    fn = jax.shard_map(
+        local, mesh=mesh,
+        in_specs=(rows_spec, rows_spec, rep_spec, rep_spec, rep_spec, rep_spec, rep_spec),
+        out_specs=rep_spec, check_vma=False,
+    )
+    return cuda_lhs_jit(fn, out_shardings=NamedSharding(mesh, rep_spec))
+
+
 @jax.jit
 def vnl_velocity_matrix(psi_G, Z, dZ, E_super):
     """⟨m | ∂V_NL/∂K_cart^α | n⟩ matrix elements at one k.  Returns (3, nb, nb).
