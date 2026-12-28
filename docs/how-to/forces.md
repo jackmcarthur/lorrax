@@ -9,7 +9,7 @@ and for excited electrons and holes ([theory, accuracy, limits](../theory/rpa-fo
   NSCF run use the same k grid, and it contains Γ. Set `tprnfor = .true.` in the SCF run for the DFT forces.
   Excited states need a WFN made with `nosym = .true.` and `noinv = .true.`, for the whole chain.
 - **GW.** One-shot, tangential W, the band tail on (INI: `qp_solver = one_shot_dft`, `compute_mode = tangential`). Stored
-  bands up to about 40 eV above the occupied states, and at least 100 to 150 interpolation points per occupied band:
+  bands up to about 40 eV above the occupied states, and 60 to 150 interpolation points per occupied band ([accuracy](../theory/rpa-forces.md#accuracy)):
 
 ```toml
 [gw]
@@ -65,7 +65,7 @@ broaden every pair ([why](../theory/exciton-forces.md#rule)).
 
 About 100 atoms with 25,000 interpolation points fit on four nodes with 16 A100. The number of GPUs must be a square.
 Take the nodes with 80 GB per GPU: a sheet of 108 atoms used up to 34 of 40 GB.
-The ground state took 5 to 9 minutes, an electron and a hole at the band edges as long again and a little more
+The ground state took 5 to 9 minutes, an electron and a hole at the band edges 7 to 16
 ([steps](../theory/rpa-forces.md#cost)). Start with 16 atoms, or with `forces_only` on the final cell: it stops before W.
 
 ## Output {#output}

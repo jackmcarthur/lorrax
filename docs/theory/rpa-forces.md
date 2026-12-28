@@ -343,8 +343,8 @@ nothing is stored for pairs (k, q). The RPA force at $\Gamma$ on 16 A100 with 40
 | MoS₂ sheet, 108 atoms | 28368 | 468, 4212 | 16 | 183 | 182 | 68 |
 
 The response of the ground state, tables and moments add one to two minutes. An electron and a hole at the band edges
-take about one and a half times as long as the RPA force. Carriers deeper than $0.75\,E_{\rm gap}$ take several times as long: two holes 3 eV deep
-and an electron in 16 atoms of GaAs 6 minutes, against 2 for the RPA force.
+took 7 minutes more in silicon and 16 in MoS₂. Carriers deeper than $0.75\,E_{\rm gap}$ take several times as long as the
+RPA force: two holes 3 eV deep and an electron in 16 atoms of GaAs 6 minutes, against 2.
 
 **Memory.** Only the sums per time and power wait between the stages, forwards and backwards: for $N_\tau$ times
 $2(N_\tau+4)+13$ matrices $N_\mu^2$ per q, the 13 for the factor of the Coulomb matrix and for the moments. Carriers add
@@ -364,7 +364,8 @@ $2\times2\times2$ k points or a similar grid:
 | hBN sheet, truncated Coulomb interaction | 1.69 % | 0.76 % | 2.6 meV/bohr |
 
 With half as many interpolation points (900 in GaAs, 600 in hBN, about 100 to 150 per occupied band) the $E_c$ force is
-1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. [Carriers](exciton-forces.md#accuracy) are 0.4 to 1.8 % off.
+1.20 and 1.50 % off, that of $E_x-E_{xc}$ 0.85 and 0.70 %. In an MoS₂ sheet, 61 points per occupied band instead of 121 change
+the $E_c$ force by 1.6 % and that of $E_x-E_{xc}$ by 0.15 %. [Carriers](exciton-forces.md#accuracy) are 0.4 to 1.8 % off.
 
 Exact forces sum to zero over the atoms. Rank 0 prints the sum, and the code does not remove it. Cells of 16 atoms, Si
 and GaAs, folded from the 2-atom ones and with their atoms in another order, give the force of the small cell on
