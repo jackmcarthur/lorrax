@@ -30,6 +30,18 @@ from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from .band_tail_moments import N_LEFT, N_ORB, SECOND_POWER, cover_table, spread
+from .wave_rows import (
+    apply_face_to_wave_rows as _apply_face_to_wave_rows,
+    compiled as _compiled,
+    from_real_rows as _from_real_rows,
+    mirrored as _mirrored,
+    padded as _padded,
+    pair_real_rows as _pair_real,
+    pair_rows as _pair,
+    real_rows,
+    unpair_rows as _unpair,
+    wave_chunks as _wave_chunks,
+)
 
 _BY_ROW = P(None, ("x", "y"), None)
 _FACE = P(None, "x", "y")
@@ -423,85 +435,8 @@ def pulled_tables(acc: Pulled):
 
 
 # ---------------------------------------------------------------------------
-# Two real fields in one complex transform
-# ---------------------------------------------------------------------------
-
-def real_rows(f):
-    """Orthonormal real coefficients of fields with ``f(-G-2q) = conj f(G)``: ``Re f - Im f``."""
-    return f.real - f.imag
-
-
-def _pair(x):
-    """``(2 b, n_G)`` complex rows of real fields to ``b`` complex fields."""
-    return x[..., 0::2, :] + 1j * x[..., 1::2, :]
-
-
-def _unpair(r, partner):
-    """The :func:`real_rows` of both fields of every pair, in their old order."""
-    m = jnp.take(r, partner, axis=-1)
-    a = 0.5 * ((r.real + m.real) - (r.imag - m.imag))
-    b = 0.5 * ((r.imag + m.imag) + (r.real - m.real))
-    return jnp.stack([a, b], axis=-2).reshape(*r.shape[:-2], 2 * r.shape[-2], r.shape[-1])
-
-
-def _from_real_rows(row, partner):
-    """Reconstruct even complex fields ``F(-G-2q) = conj F(G)`` from :func:`real_rows`."""
-    m = jnp.take(row, partner, axis=-1)
-    return 0.5 * lax.complex(row + m, m - row)
-
-
-def _pair_real(h, partner):
-    """:func:`_pair` of fields given by their :func:`real_rows`."""
-    return _pair(_from_real_rows(h, partner))
-
-
-# ---------------------------------------------------------------------------
 # Field assembly on the mesh
 # ---------------------------------------------------------------------------
-
-def _mirrored(rows, p: int):
-    """Rows ``(n, n_G)`` of this rank to all rows of block ``y``: ``(p n, n_G)``."""
-    from common.collectives import to_transpose_partner
-    return to_transpose_partner(lax.all_gather(rows, "y", axis=0, tiled=True), p)
-
-
-def _wave_chunks(n_g: int, bytes_per_wave: float) -> tuple:
-    """``(width, starts)`` of equal chunks of plane waves bounded by ``<= 256 MiB``."""
-    import runtime.tiles as _tiles
-    cap = min(int(_tiles.TILE_BYTES), int(_tiles.PJRT_DOUBLE_BUF_BYTES))
-    width = _tiles.tile_units(bytes_per_wave, n_g, cap_bytes=cap, balanced=True)
-    return width, lax.optimization_barrier(jnp.arange(0, n_g, width))
-
-
-def _padded(a, width: int):
-    """Zeros behind the last axis up to a multiple of ``width``."""
-    return jnp.pad(a, [(0, 0)] * (a.ndim - 1) + [(0, -a.shape[-1] % width)])
-
-
-def _compiled(mesh, fn, in_specs, out_specs, **options):
-    from distrib_la import cuda_lhs_jit
-    shardings = jax.tree.map(lambda spec: NamedSharding(mesh, spec), out_specs,
-                             is_leaf=lambda x: isinstance(x, P))
-    return cuda_lhs_jit(mesh, shard_map(fn, mesh=mesh, in_specs=in_specs, out_specs=out_specs,
-                                        check_vma=False), out_shardings=shardings, **options)
-
-
-def _apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int):
-    """Apply face matrix ``mat (p*m, p*n)`` across wave chunks of ``rows_padded (n, n_g_pad)``."""
-    from lxkit import ordered_psum_scatter
-    real_mat_cplx_rows = (not jnp.iscomplexobj(mat)) and jnp.iscomplexobj(rows_padded)
-
-    def one(_, start):
-        c = _mirrored(lax.dynamic_slice_in_dim(rows_padded, start, width, axis=-1), p)
-        if real_mat_cplx_rows:
-            both = mat @ jnp.concatenate([c.real, c.imag], axis=1)
-            prod = lax.complex(*jnp.split(both, 2, axis=1))
-        else:
-            prod = mat @ c
-        return None, ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True)
-
-    _, out = lax.scan(one, None, starts)
-    return jnp.moveaxis(out, 0, 1).reshape(int(mat.shape[0]) // p, -1)
 
 
 def _even_part(f, partner):
