@@ -160,10 +160,11 @@ class StoredBands:
         potentials = prep.potentials
         self.convolution = Convolution(
             spheres, potentials.q, np.moveaxis(potentials.g, 1, 2), potentials.live, self.mesh)
-        # Five functions per point are held at once; as many points as a fifth of the memory takes.
+        # Five functions per point are held at once, nine while two terms overlap, and the work space of the
+        # products comes on top: a tenth of the memory for the five.
         n_k, per_rank = len(spheres.k_crys), prep.n_mu // self.mesh.size
         each = 16.0 * (prep.n_q * prep.fields.shape[2] + 4 * n_k * spheres.g.shape[1])
-        self.chunk = max(1, min(per_rank, int(0.2 * prep.device_budget / each)))
+        self.chunk = max(1, min(per_rank, int(0.1 * prep.device_budget / each)))
 
     def load(self, first: int, stop: int) -> Orbitals:
         return load_orbitals(self.prep.wfn, self.spheres, self.prep.energy, (first, stop), self.prep.meta,
