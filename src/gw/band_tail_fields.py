@@ -1662,7 +1662,10 @@ def _pg_atoms_spec(*, with_atoms: bool, n_blk: int, with_cover: bool):
 def _gather_full_atoms_and_waves(atoms_t, waves: Waves, n_r: int, *, with_cover: bool):
     idx_all = lax.all_gather(atoms_t[0], ("x", "y"), axis=0, tiled=True)
     bas_all = lax.all_gather(atoms_t[1], ("x", "y"), axis=0, tiled=True)
-    cov_all = lax.all_gather(atoms_t[2], ("x", "y"), axis=0, tiled=True)[:n_r] if with_cover else None
+    cov_all = None
+    if with_cover:
+        cov_pad = lax.all_gather(atoms_t[2], ("x", "y"), axis=0, tiled=True)
+        cov_all = cov_pad[:n_r]
     n_at_pad = int(bas_all.shape[0])
     waves_eff = waves
     if waves.phase is not None and int(waves.phase.shape[0]) < n_at_pad:
@@ -1677,8 +1680,10 @@ def _gather_slab_atoms(slabs_t, p_i, waves: Waves, n_atoms_i: int, n_pts_slab: i
     ta = lax.all_gather(slabs_t[1][:, p_i], ("x", "y"), axis=0, tiled=True)
     to = lax.all_gather(slabs_t[2][:, p_i], ("x", "y"), axis=0, tiled=True) if need_goff else None
     ts = lax.all_gather(slabs_t[3][:, p_i], ("x", "y"), axis=0, tiled=True)
-    tc = (lax.all_gather(slabs_t[4][:, p_i], ("x", "y"), axis=0, tiled=True)[:n_pts_slab]
-          if need_cover else None)
+    tc = None
+    if need_cover:
+        tc_pad = lax.all_gather(slabs_t[4][:, p_i], ("x", "y"), axis=0, tiled=True)
+        tc = tc_pad[:n_pts_slab]
     ph_p = (None if waves.phase is None
             else waves.phase[jnp.minimum(ta, jnp.int32(max(0, n_atoms_i - 1)))[:, None], ts])
     return tb, ta, to, ts, tc, ph_p

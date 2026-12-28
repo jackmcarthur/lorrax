@@ -906,7 +906,11 @@ def _lu_graded_range_basis(v, om):
         v / jnp.where(v_alive[..., None, None], v_scale, 1.0),
         0.0,
     )
-    lu_f, _, perm = jax.lax.linalg.lu(jnp.matmul(v_s, om))
+    if a_cnt == 1:
+        lu_f0, _, perm0 = jax.lax.linalg.lu(jnp.matmul(v_s[0], om))
+        lu_f, perm = lu_f0[None], perm0[None]
+    else:
+        lu_f, _, perm = jax.lax.linalg.lu(jnp.matmul(v_s, om))
     lu_ok = jnp.all(jnp.isfinite(lu_f), axis=(-2, -1))
     l_mat = jnp.where(lu_ok[..., None, None], jnp.tril(lu_f, -1), 0.0) + jnp.eye(n_s, k_v, dtype=v_s.dtype)
     pl = jnp.zeros_like(l_mat).at[jnp.arange(a_cnt)[:, None], perm, :].set(l_mat)
@@ -943,7 +947,11 @@ def _rayleigh_ritz_and_residual(
     sentinel = -(1.0 + jnp.arange(k_v, dtype=gram_k.dtype) / float(max(k_v, 1)))
     gram_safe = jnp.where((~live_col)[..., :, None] & jnp.eye(k_v, dtype=jnp.bool_),
                           sentinel[None, :, None], gram_k)
-    ev_all, u_all = eigh_local(gram_safe)
+    if a_cnt == 1:
+        ev0, u0 = eigh_local(gram_safe[0])
+        ev_all, u_all = ev0[None], u0[None]
+    else:
+        ev_all, u_all = eigh_local(gram_safe)
     ev_k = ev_all[..., ::-1][..., :keep]
     ev_k = jnp.where((ev_k < 0.0) & jnp.isfinite(ev_k), 0.0, ev_k)
     u_k = u_all[..., ::-1][..., :keep]
