@@ -755,6 +755,22 @@ def test_face_reduce_even_compact_end_to_end_parity_2x2_face_and_batch(mesh_2x2,
             np.testing.assert_allclose(wa, wb, rtol=1.0e-12, atol=1.0e-12, err_msg=tag)
 
 
+def test_one_round_extent_is_tight_and_tiles_the_mesh(mesh_2x2):
+    """A pencil no other round repeats holds its directions with few zero columns, in blocks of 256."""
+    from gw.tangential_directions import one_round_extent, port_extent
+    from gw.tangential_local import round_tables
+
+    rungs = port_extent(mesh_2x2)
+    for counts, infinity in (((194,) * 32 + (776,) * 4, 512), ((833, 833, 685, 7093), 3584), ((5, 3), 4)):
+        extent, least = one_round_extent([counts], infinity, mesh_2x2)
+        tables = round_tables([counts], [rungs(c) for c in counts], [0j] * len(counts), [infinity], infinity,
+                              column_extent=extent, ordered=False, odd_moments=False, min_extent=least)
+        side = tables["active"].shape[-1]
+        assert sum(counts) + infinity <= side <= 1.07 * (sum(counts) + infinity) + 2 * len(counts)
+        assert side % 2 == 0 and (side < 4096 or side % 512 == 0)
+        assert side <= rungs(sum(rungs(c) for c in counts)) + infinity
+
+
 # ---------------------------------------------------------------------------
 # 6. Wave 4: bounded 2-rung r_keep compaction cache
 # ---------------------------------------------------------------------------
