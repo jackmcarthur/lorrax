@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-import operator
 
 import jax
 import jax.numpy as jnp
@@ -71,12 +70,8 @@ class Workspace:
             field = MeanField(prep, stored)
             closure = Closure(prep, field.setup, stored.spheres)
             prep.lap("orbitals and mean field")
-            n = len(rule.tau)
-            chi = prep.band_sums(list(response_terms(prep.energy, prep.n_occ, 1.0j * rule.tau)),
-                                 n + N_POWERS)
-            for rows in prep.groups:
-                for kappa in range(N_POWERS):
-                    chi.put(n + kappa, rows, prep.stored.get(kappa, rows))
+            chi = Joined(prep.band_sums(list(response_terms(prep.energy, prep.n_occ, 1.0j * rule.tau)),
+                                        len(rule.tau)), prep.stored, N_POWERS)
             prep.lap("sums of chi0")
         return cls(prep, rule, stored, field, closure, chi)
 
@@ -99,68 +94,82 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
     prep, chi_rule = work.prep, work.rule
     n_nu, points = len(chi_rule.nu), () if rule is None else rule.points
     n_z, carriers = len(points), line is not None
+    sets = 2 if carriers else 1
     edge = prep.levels.edge_ry
     units = dict(edge=edge, factor=2.0 * prep.g_s / edge)
-    z, pulls = Stack(prep, c.shape[1]), Stack(prep, 4 * prep.n_sets if carriers else 4)
+    z, pulls, sums = Stack(prep, c.shape[1]), Stack(prep, 5 * sets), {}      # the static values in the last rows
     z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS) if carriers else None
-    energy, held = np.zeros(3), 4 if carriers else 2
+    energy, held = np.zeros(3), 2 if carriers else 1                 # k_bar and s take the place of X and L
 
     def samples(on, rows):
         return chi.mixed(c[on], rows), line.mixed(c_line[on], rows) if carriers else None
 
     def back(on, rows, k_bar, s):
         z.add(2.0 * prep.g_s * c[on], rows, k_bar)
+        k_bar.clear()                                               # before the samples of the next block come
         if carriers:
             z_line.add(c_line[on], rows, s)
+            s.clear()
 
-    def add(a, b):
-        return b if a is None else jax.tree.map(operator.add, a, b)
+    def add(i, parts):
+        for r, x in zip((*range(4 * i, 4 * i + 4), 4 * sets + i), parts):
+            sums[r] = sums[r] + x if r in sums else x
+
+    def blocks(n, rows, held):
+        for on in prep.blocks(n, rows, held):
+            while sums and len(on) == 1:                            # the room is short: they wait on the host
+                r, x = sums.popitem()
+                pulls.put(r, rows, pulls.get(r, rows) + x)
+                del x
+            yield on
 
     def wings(i, rows, here):
         return cell.operands(i, rows) if here and cell.row in rows else ([], (), {})
-    for rows in prep.groups:
+
+    def one_group(rows):                                            # its matrices go before the next one starts
         q_weight = prep.q_weight[rows.start:rows.stop]
         h = prep.frame.get(0, rows)
-        moments = [m for i in range(2 if carriers else 1) for m in (
-            *(prep.closure.get(4 * i + k, rows) for k in range(4)),
-            *(prep.stored.get(4 * i + k, rows) for k in range(4)))]
-        tail = prep.run(matrices.tail_stage, [*moments, h], **units)
-        del moments
-        trial, t0, (occupied, *mine) = tail["trial"], tail["t"], tail["sets"]
+
+        def moments(i):
+            return [stack.get(4 * i + k, rows) for stack in (prep.closure, prep.stored) for k in range(4)]
+        tail = prep.run(matrices.tail_stage, [*moments(0), h], **units)
+        trial, t0, occupied = tail["trial"], tail["t"], tail["occupied"]
+        mine = prep.run(matrices.carrier_stage, [*moments(1), h, *t0], edge=edge) if carriers else ()
         # LorraX leaves the tail out where it is lost in the error of the subtraction.
         kept = (np.abs(algebra.diagonal(occupied[1], prep.mesh)).max(axis=1) > 0.0) * 1.0
-        total, more = None, None
-        for on in prep.blocks(n_nu, rows, held):
+        for on in blocks(n_nu, rows, held):
             x, lines = samples(on, rows)
             k_bar, s = [], []
             for i in on:
                 extra, tables, options = wings(i, rows, cell is not None and cell.logarithm)
                 out = prep.run(matrices.frequency_stage, [
-                    x.pop(0), h, *trial, *occupied, *((lines.pop(0), *mine[0]) if carriers else ()), *extra], *tables,
+                    x.pop(0), h, *trial, *occupied, *((lines.pop(0), *mine) if carriers else ()), *extra], *tables,
                     nu=float(chi_rule.nu[i]), weight=float(chi_rule.weight[i]), g_s=prep.g_s, **units, **options)
                 energy[2] += cell.take(i, rows, out) if extra else 0.0
                 by_q = (algebra.column_sums if carriers else algebra.diagonal)(out["value"], prep.mesh)
                 energy[0] += float(q_weight @ by_q.sum(axis=1))
                 k_bar.append(out["k_bar"])
-                total = add(total, out["pull"])
+                add(0, out["pull"])
                 if carriers:
                     s.append(out["s"])
-                    more = add(more, out["carrier_pull"])
+                    add(1, out["carrier_pull"])
                 del out
             back(on, rows, k_bar, s)
-        for on in prep.blocks(n_z, rows, 2 * held):
+        for on in blocks(n_z, rows, 2 * held):
             both = np.concatenate([n_nu + on, n_nu + n_z + on])     # real parts, then imaginary ones
             x, lines = samples(both, rows)
             k_bar, s = [None] * len(both), [None] * len(both)
             for i, j in enumerate(on):
                 at = [i, len(on) + i]
-                out = prep.run(matrices.near_axis_stage, [
-                    *(x[r] for r in at), h, occupied[4], *(lines[r] for r in at)],
-                    angle=float(rule.angles[j]), factor=units["factor"], g_s=prep.g_s)
+                operands = [*(x[r] for r in at), h, occupied[4], *(lines[r] for r in at)]
+                for r in at:
+                    x[r], lines[r] = None, None
+                out = prep.run(matrices.near_axis_stage, operands, angle=float(rule.angles[j]),
+                               factor=units["factor"], g_s=prep.g_s)
                 energy[0] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
                 for r, a, b in zip(at, out["k_bar"], out["s"]):
-                    x[r], lines[r], k_bar[r], s[r] = None, None, a, b
-                total[4] = total[4] + out["static_pull"]
+                    k_bar[r], s[r] = a, b
+                sums[4 * sets] = sums.get(4 * sets, 0.0) + out["static_pull"]
                 del out
             back(both, rows, k_bar, s)
         extra, tables, options = wings(0, rows, cell is not None and not cell.logarithm)
@@ -172,15 +181,18 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
             if pairs is not None:
                 energy[1] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
             energy[2] += cell.take(0, rows, out) if extra else 0.0
-            total = add(total, out["pull"])
+            add(0, out["pull"])
             z.add(2.0 * prep.g_s * static, rows, [out["k_bar"]])
             del out
-        for i, (part, use) in enumerate(((total, kept), (more, 1.0))[:2 if carriers else 1]):
+        for i, use in enumerate((kept, 1.0)[:sets]):
             weight = np.zeros(prep.n_q)
             weight[rows.start:rows.stop] = q_weight * use
+            part = [pulls.get(r, rows) + sums.pop(r, 0.0) for r in (*range(4 * i, 4 * i + 4), 4 * sets + i)]
             closed = prep.run(matrices.closing_stage, [*part, *t0])
             for kappa, m in enumerate(closed):
                 pulls.put(4 * i + kappa, rows, m, weight * edge**-kappa)
+    for rows in prep.groups:
+        one_group(rows)
     if not np.isfinite(energy).all():
         raise ValueError(
             "GATE forces_finite: got: an energy that is not finite; want: 1 + K positive definite and "
@@ -269,7 +281,8 @@ def rpa_correlation(work: Workspace) -> tuple:
     """
     with timing.section("forces.rpa", announce=True, label="Forces: RPA correlation"):
         cell = Cell(work, work.rule.nu, work.rule.weight) if head_wanted(work.prep.config) else None
-        (energy, _, around), z, _, pulls = _screen(work, work.chi, work.rule.c, cell=cell)
+        with work.prep.fields_aside():
+            (energy, _, around), z, _, pulls = _screen(work, work.chi, work.rule.c, cell=cell)
         work.prep.lap("determinants")
         back = Backward(work.stored)
         slope = _response_slope(work, z, pulls, back)
@@ -395,7 +408,8 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
         pairs, cell = None if kernel is None else kernel.line(prep), None
         if kernel is None and head_wanted(prep.config):            # an exciton is neutral: nothing is left
             cell = Cell(work, [0.0], [1.0], charge=(np.maximum(p, 0.0).sum() / n_k, np.maximum(-p, 0.0).sum() / n_k))
-        (correlation, direct, around), z_chi, z, pulls = _screen(work, chi, c, line, rule.c, rule, pairs, cell)
+        with prep.fields_aside():
+            (correlation, direct, around), z_chi, z, pulls = _screen(work, chi, c, line, rule.c, rule, pairs, cell)
         prep.lap("screening of the carriers")
         for stack in (near, line, pairs):
             if stack is not None:

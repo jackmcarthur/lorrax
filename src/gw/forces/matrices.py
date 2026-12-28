@@ -46,12 +46,15 @@ def functional(ops: DenseOps, m, t, nu2=0.0, static=None):
 def pull(ops: DenseOps, w, t, nu2=0.0) -> list:
     """``[p0, p1, p2, p3, p_static]`` with ``Tr[w dF] = sum_k Tr[p_k dm_k] + Tr[p_static dstatic]``."""
     a, b = t
-    aw, bw = ops.mm(a, w), ops.mm(b, w)
-    aa, bb = ops.herm(ops.mm(aw, a, tb="C")), ops.herm(ops.mm(bw, b, tb="C"))
-    ba = ops.herm(ops.mm(bw, a, tb="C"))
-    return [ops.lin((2.0, ops.herm(aw)), (-2.0 * nu2, ba)),
-            ops.lin((2.0, ops.herm(bw)), (-1.0, aa), (-nu2, bb)),
-            ops.lin((-2.0, ba)), ops.lin((-1.0, bb)), ops.lin((-nu2, aa))]
+    w_a = ops.mm(a, w)
+    aa, ba = ops.herm(ops.mm(w_a, a, tb="C")), ops.herm(ops.mm(w_a, b, tb="C"))
+    p0 = ops.lin((2.0, ops.herm(w_a)), (-2.0 * nu2, ba))
+    del w_a
+    w_b = ops.mm(b, w)
+    bb = ops.herm(ops.mm(w_b, b, tb="C"))
+    p1 = ops.lin((2.0, ops.herm(w_b)), (-1.0, aa), (-nu2, bb))
+    del w_b
+    return [p0, p1, ops.lin((-2.0, ba)), ops.lin((-1.0, bb)), ops.lin((-nu2, aa))]
 
 
 def _framed(ops: DenseOps, h, x):
@@ -62,21 +65,25 @@ def _framed(ops: DenseOps, h, x):
 def tail_stage(ops: DenseOps, operands, *, edge, factor) -> dict:
     """What the omitted bands of one q need at every frequency.
 
-    ``operands``: closure and stored moments (4 + 4) of the occupied states, then of the carriers if there
-    are any, and ``h``.  ``trial``: moments fit to be inverted and their static value; ``t``: the vectors at
-    ``nu = 0``; ``sets``: per set of states the bare moments and their static value.
+    ``operands``: closure and stored moments (4 + 4) of the occupied states and ``h``; emptied.  ``trial``: moments
+    fit to be inverted and their static value; ``t``: the vectors at ``nu = 0``; ``occupied``: the bare moments and
+    their static value.
     """
-    *lists, h = operands
-    del operands
-    trial, regular, _, static = omitted_moments(
-        ops, lists[0:4], lists[4:8], h, edge, factor=factor, return_static=True)
+    closure, stored, h = operands[:4], operands[4:8], operands[8]
+    operands.clear()                                                # each is used once
+    trial, regular, _, static = omitted_moments(ops, closure, stored, h, edge, factor=factor, return_static=True)
     t = ritz_vectors(ops, trial, 0.0)
-    sets = [[ops.lin((1.0, m), (-sum(c * x**k for x, c in _REGULAR), regular))
-             for k, m in enumerate(trial)]]
-    if len(lists) > 8:
-        sets.append([ops.herm(ops.lin((edge**-k, lists[8 + k]), (-(edge**-k), _framed(ops, h, lists[12 + k]))))
-                     for k in range(4)])
-    return dict(trial=[*trial, static], t=list(t), sets=[[*m, functional(ops, m, t)] for m in sets])
+    m = [ops.lin((1.0, a), (-sum(c * x**k for x, c in _REGULAR), regular)) for k, a in enumerate(trial)]
+    return dict(trial=[*trial, static], t=list(t), occupied=[*m, functional(ops, m, t)])
+
+
+def carrier_stage(ops: DenseOps, operands, *, edge) -> list:
+    """The bare moments of the carriers and their static value; ``operands``: moments (4 + 4), ``h`` and ``t``."""
+    closure, stored, (h, *t) = operands[:4], operands[4:8], operands[8:]
+    operands.clear()
+    m = [ops.herm(ops.lin((edge**-k, closure.pop(0)), (-(edge**-k), _framed(ops, h, stored.pop(0)))))
+         for k in range(4)]
+    return [*m, functional(ops, m, t)]
 
 
 def closing_stage(ops: DenseOps, operands) -> list:
@@ -101,28 +108,33 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
     the weight ``share``.  ``fold`` is ``w^+ (1 + K)^-1 w``, ``potential`` ``h (1 + K)^-1 w``.
     """
     x, h, *rest = operands
+    operands.clear()                                                # on faces every matrix goes after its last use
     wings = rest.pop() if cell else None
     trial, occupied, rest = rest[:5], rest[5:10], rest[10:]
     n = nu / edge
-    _, t = dynamic_value_and_vectors(ops, trial[:4], trial[4], n)
+    _, t = dynamic_value_and_vectors(ops, trial[:4], trial[4], n, need_value=False)
     k = ops.lin((2.0 * g_s, _framed(ops, h, x)),
                 (factor, functional(ops, occupied, t, n * n, occupied[4])))
+    del x
     # S = (1 + K)^-1 K, without the cancellation of 1 - (1 + K)^-1.
     low, y = _cho_solve_fwd(ops, ops.lin((1.0, k), one=1.0), k, return_factor=True)
     s = ops.herm(ops.tri_solve(low, y, trans="C"))
-    out = {}
+    del y
+    out, mine = {}, []
     if rest:
-        l_stored, *mine = rest
-        line, inverse = _framed(ops, h, l_stored), ops.lin((-1.0, s), one=1.0)
-        value = -jnp.conj(inverse) * line
+        del k, low
+        line, *mine = rest
+        del rest
+        line, inverse = _framed(ops, h, line), ops.lin((-1.0, s), one=1.0)
         if mine:
             line = ops.herm(ops.lin((1.0, line), (-2.0 * weight / edge, functional(ops, mine, t, n * n, mine[4]))))
-            value = jnp.conj(s) * line
-            out.update(s=s, carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n))
+        value = jnp.conj(s) * line if mine else -jnp.conj(inverse) * line
         k_bar = ops.herm(ops.mm(inverse, ops.mm(line, inverse)))
+        del line, inverse
     else:
         logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
         value = weight * (logs - k)
+        del k, low, logs
         k_bar = ops.lin((-weight, s))
     if cell:
         direct, nodes, dyads = cell
@@ -134,7 +146,10 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
         turned = jnp.einsum("qna,qab->qnb", screened, jnp.pad(slope, ((0, 0), *[(0, w.shape[2] - 3)] * 2)))
         k_bar = ops.lin((1.0, k_bar), (share, ops.herm(ops.mm(turned.astype(w.dtype), screened, tb="C"))))
         out.update(fold=fold, potential=ops.mm(h, screened))
-    return dict(value=value, k_bar=k_bar, pull=pull(ops, ops.lin((factor, k_bar)), t, n * n), **out)
+    out.update(value=value, k_bar=k_bar, pull=pull(ops, ops.lin((factor, k_bar)), t, n * n))
+    if mine:
+        out.update(s=s, carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n))
+    return out
 
 
 def near_axis_stage(ops: DenseOps, operands, *, angle, factor, g_s) -> dict:
@@ -146,17 +161,23 @@ def near_axis_stage(ops: DenseOps, operands, *, angle, factor, g_s) -> dict:
     with ``u = l^-1 q l^-+`` the inverse is ``l^-+ (1 - i u) (1 + u^2)^-1 l^-1``.
     """
     x_re, x_im, h, static, l_re, l_im = operands
+    operands.clear()
     k_re = ops.lin((2.0 * g_s, _framed(ops, h, x_re)), (factor, static))
     k_im = ops.lin((2.0 * g_s, _framed(ops, h, x_im)))
-    l_re, l_im = _framed(ops, h, l_re), _framed(ops, h, l_im)
+    del x_re, x_im
     c, s = jnp.cos(angle), jnp.sin(angle)
     _, low_inv = ops.cholesky(ops.lin((c, k_re), (s, k_im), one=c))
     u = ops.herm(ops.mm(ops.mm(low_inv, ops.lin((c, k_im), (-s, k_re), one=-s)), low_inv, tb="C"))
+    del k_re, k_im
     _, square_inv = ops.cholesky(ops.mm(u, u, c=ops.lin((0.0, u), one=1.0)))
-    even = ops.mm(square_inv, square_inv, ta="C")
-    a = ops.herm(ops.mm(low_inv, ops.mm(even, low_inv), ta="C"))
-    b = ops.herm(ops.mm(low_inv, ops.mm(ops.mm(u, even), low_inv), ta="C", alpha=-1.0))
+    right = ops.mm(square_inv, ops.mm(square_inv, low_inv), ta="C")  # (1 + u^2)^-1 l^-1
+    del square_inv
+    a = ops.herm(ops.mm(low_inv, right, ta="C"))
+    b = ops.herm(ops.mm(low_inv, ops.mm(u, right), ta="C", alpha=-1.0))
+    del u, right, low_inv
     v_re, v_im = ops.lin((c, a), (s, b)), ops.lin((c, b), (-s, a))
+    del a, b
+    l_re, l_im = _framed(ops, h, l_re), _framed(ops, h, l_im)
     s_re, s_im = ops.lin((-1.0, v_re), one=1.0), ops.lin((-1.0, v_im))
     # (1+K)^-1 (L_R - i L_I) (1+K)^-1 = y_re + i y_im, both Hermitian.
     p_re = ops.mm(v_im, l_im, c=ops.mm(v_re, l_re))

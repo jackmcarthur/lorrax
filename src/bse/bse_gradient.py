@@ -78,14 +78,14 @@ def _direct_program(mesh, kgrid: tuple, rows: int):
     def local(p, x, psi_c, psi_v, w_r, total_w):
         x = _all(_all(x, "x", 0), "y", 1)
         n, n_nu = w_r.shape[:2]
-        w = jnp.moveaxis(w_r.reshape(n, n_nu, nk), -1, 0).real      # W_(-q) = W_q^*
 
         def tile(total, start):                                     # the last one starts early, repeats left out
             first = jnp.minimum(start, n - rows)
             new = first + jnp.arange(rows) >= start
             c = lax.dynamic_slice_in_dim(psi_c, first, rows, axis=3) * new
+            w = lax.dynamic_slice_in_dim(w_r, first, rows, axis=0).reshape(rows, n_nu, nk)
             e, (g_c, g_v, g_w) = jax.value_and_grad(energy, argnums=(0, 1, 2))(
-                c, psi_v, lax.dynamic_slice_in_dim(w, first, rows, axis=1), x, p)
+                c, psi_v, jnp.moveaxis(w, -1, 0).real, x, p)        # real: W_(-q) = W_q^*
 
             def add(a, b, axis):
                 old = lax.dynamic_slice_in_dim(a, first, rows, axis=axis)

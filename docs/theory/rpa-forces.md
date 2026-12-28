@@ -389,10 +389,12 @@ took 7 minutes more in silicon and 16 in MoS₂. Carriers deeper than $0.75\,E_{
 RPA force: two holes 3 eV deep and an electron in 16 atoms of GaAs 6 minutes, against 2.
 
 **Memory.** Only the sums per time and power wait between the stages, forwards and backwards: for $N_\tau$ times
-$2(N_\tau+4)+13$ matrices $N_\mu^2$ per q, the 13 for the factor of the Coulomb matrix and for the moments. Carriers add
-two per channel of the internal line and, if they are deep, of the response next to the real axis. All are split over
-the ranks, in host memory, or on disk where they exceed LorraX's budget for the host. They are real, half the size, if
-every q equals its opposite. The matrices of the frequencies are mixed from them and added back a few at a time.
+$2N_\tau+18$ matrices $N_\mu^2$ per q, 14 of them for the factor of the Coulomb matrix, the moments and their pulls. Carriers
+add 18, two per channel of the internal line and, if they are deep, two per channel of the response next to the real axis.
+All are split over the ranks. They stay on the devices if half the budget and room for 80 matrices are left there, else in
+host memory, and on disk where that is full. They are real, half the size, if every q equals its opposite. The matrices of the
+frequencies are mixed from them and added back as many at a time as the room allows; with carriers one frequency works on
+about 40 matrices at once, which sets the smallest number of GPUs.
 
 ## 10 Accuracy {#accuracy}
 

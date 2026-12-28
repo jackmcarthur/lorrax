@@ -7,8 +7,10 @@ the place of its external window.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import lru_cache
+from weakref import WeakSet
 
 import jax
 import jax.numpy as jnp
@@ -28,8 +30,11 @@ from .planewaves import FACE
 log = get_logger(__name__)
 #: Steps longer than this (s) are reported.
 _LONG = 20.0
-#: Share of the device budget the matrices of a few samples may take, see :meth:`Preparation.blocks`.
-_BLOCK = 0.2
+#: Share of the device budget the matrices of a few samples may take, and the matrices that a stage works on
+#: beside them, the sums over the samples included: :meth:`Preparation.blocks`.
+_BLOCK, _WORK = 0.2, 30
+#: What stays free where a stack is kept on the devices: this share of the budget, and room for so many matrices.
+_FREE, _RESERVE = 0.5, 80
 #: Weight the atomic bases may drop.  One leg of a varied moment is off by its square root.
 _KERNEL_TOL = 1.0e-5
 
@@ -74,9 +79,11 @@ def _empty(prep: "Preparation", rows):
 
 
 class Stack:
-    """``n`` matrices per q, distributed, on the host between the stages; zero until written.
+    """``n`` matrices per q, distributed, that wait between the stages; zero until written.
 
-    On disk where all of them together exceed LorraX's budget for the host.
+    On the devices where that leaves every stage its room, else on the host, and on disk where that is full too.
+    LorraX judges the host by the memory that is available now, so it is told of what other stacks were promised
+    and have not written yet.
     """
 
     def __init__(self, prep: "Preparation", n: int):
@@ -84,12 +91,19 @@ class Stack:
         self.prep, self.n, self.written = prep, int(n), set()
         self.real = bool(prep.real.all())
         shape, kind = (self.n * prep.n_q, prep.n_mu, prep.n_mu), np.float64 if self.real else np.complex128
-        self.store = allocate_q_spill_output(shape, kind, NamedSharding(prep.mesh, FACE), tag="forces",
-                                             live_host_bytes=prep.host_bytes, as_q_store=True)
-        self.bytes = float(np.prod(shape, dtype=float)) * np.dtype(kind).itemsize / prep.mesh.size
-        prep.host_bytes += self.bytes
-        prep.receipt["host_gb_per_rank"] = round(
-            max(prep.receipt.get("host_gb_per_rank", 0.0), prep.host_bytes / 1e9), 3)
+        size = float(np.prod(shape, dtype=float)) * np.dtype(kind).itemsize / prep.mesh.size
+        self.store = allocate_q_spill_output(
+            shape, kind, NamedSharding(prep.mesh, FACE), tag="forces", as_q_store=True,
+            live_host_bytes=sum(s.promised for s in prep.stacks), tier="device" if prep.roomy(size) else None)
+        self.host_bytes = 0.0 if self.store.tier == "device" else size
+        prep.stacks.add(self)
+        prep.receipt["host_gb_per_rank"] = round(max(
+            prep.receipt.get("host_gb_per_rank", 0.0), sum(s.host_bytes for s in prep.stacks) / 1e9), 3)
+
+    @property
+    def promised(self) -> float:
+        """Bytes per device of host memory that are not written yet."""
+        return self.host_bytes * (1.0 - len(self.written) / (self.n * self.prep.n_q)) * (self.store.tier == "host")
 
     def put(self, row: int, rows, x, weight=None) -> None:
         """``x`` ``(q, n, n)`` for the q in ``rows``; times ``weight[iq]``."""
@@ -104,8 +118,9 @@ class Stack:
         prep, first = self.prep, row * self.prep.n_q
         if (row, rows.start) not in self.written:
             return _empty(prep, rows)
-        return algebra.in_field(self.store.get_device(first + rows.start, first + rows.stop), prep.mesh,
-                                real=bool(prep.real[rows.start:rows.stop].all()))
+        return algebra.in_field(
+            self.store.get_device(first + rows.start, first + rows.stop, copy_if_resident=True), prep.mesh,
+            real=bool(prep.real[rows.start:rows.stop].all()))
 
     def all_q(self, row: int):
         """Matrix ``row`` of every q, complex."""
@@ -128,14 +143,14 @@ class Stack:
 
     def release(self) -> None:
         self.store.release()
-        self.prep.host_bytes -= self.bytes
+        self.prep.stacks.discard(self)
 
 
 class Joined(Stack):
-    """The rows of ``b`` after those of ``a``, to read only."""
+    """The rows of ``b``, all or the first ``n_b``, after those of ``a``, to read only."""
 
-    def __init__(self, a: Stack, b: Stack):
-        self.prep, self.n, self.parts = a.prep, a.n + b.n, (a, b)
+    def __init__(self, a: Stack, b: Stack, n_b: int | None = None):
+        self.prep, self.n, self.parts = a.prep, a.n + (b.n if n_b is None else n_b), (a, b)
 
     def get(self, row: int, rows):
         a, b = self.parts
@@ -158,7 +173,7 @@ class Preparation:
         self.n_q, self.n_mu = int(op.values.shape[0]), int(meta.mu_basis.n_packed)
         self.q_weight = np.asarray(op.star_sizes(), float) / int(sym.nk_tot)
         self.g_s = 2.0 / max(1, int(meta.nspinor_wfnfile))
-        self.receipt, self.host_bytes = dict(seconds={}), 0.0
+        self.receipt, self.stacks = dict(seconds={}), WeakSet()
         self.lap = _Laps(self.receipt["seconds"])
         n_ext = 0 if carriers is None else carriers.shape[1]
         levels = read_levels(wfns, wfn, meta, n_external=n_ext)
@@ -215,11 +230,39 @@ class Preparation:
         width = algebra.group_width(self.n_q, self.n_mu, self.mesh)
         return [range(q0, min(q0 + width, self.n_q)) for q0 in range(0, self.n_q, width)]
 
+    def matrix(self, rows) -> float:
+        """Bytes per device of one matrix for each of these q."""
+        return (8.0 if self.real[rows.start:rows.stop].all() else 16.0) * len(rows) * self.n_mu**2 / self.mesh.size
+
+    def roomy(self, size: float = 0.0) -> bool:
+        """Whether ``size`` more bytes per device leave every stage its room."""
+        from lxkit import memory
+        return memory.room(bucketed=False) - size > max(
+            _FREE * self.device_budget, _RESERVE * self.matrix(self.groups[0]))
+
     def blocks(self, n: int, rows, held: int) -> list:
         """``n`` samples in blocks; ``held`` matrices of these q per sample may be on the devices at once."""
-        each = held * (8.0 if self.real[rows.start:rows.stop].all() else 16.0) * len(rows) * self.n_mu**2
-        size = max(1, int(_BLOCK * self.device_budget * self.mesh.size / each))
+        from lxkit import memory
+        matrix = self.matrix(rows)
+        room = min(_BLOCK * self.device_budget, memory.room(bucketed=False) - _WORK * matrix)
+        size = max(1, int(room / (held * matrix)))
         return [np.arange(i, min(i + size, n)) for i in range(0, n, size)]
+
+    @contextmanager
+    def fields_aside(self):
+        """The fields, the largest array on the devices, wait on the host if the matrices need the room."""
+        from common.collectives import put_local_device_shards
+        if self.roomy():
+            yield
+            return
+        x, self.fields = self.fields, None
+        shape, sharding, held = x.shape, x.sharding, [(s.device, np.asarray(s.data)) for s in x.addressable_shards]
+        x.delete()
+        del x
+        try:
+            yield
+        finally:
+            self.fields = put_local_device_shards(shape, sharding, held)
 
     def run(self, stage, operands, *tables, **static):
         return algebra.run_stage(stage, self.mesh, operands, *tables, **static,
@@ -231,12 +274,13 @@ class Preparation:
         from ..v_source import VSource
         mesh, potentials, self.fields = self.mesh, self.potentials, None
         coulomb = VSource.of(V_q, mesh_xy=mesh).store
-        self.frame = Stack(self, 1)
-        self.closure = Stack(self, 4 * self.n_sets)
         for rows in self.groups:
             v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
             fixed = [potentials.fixed(iq) and bool(r)
                      for iq, r in zip(rows, algebra.real_matrices(v, mesh, bt._REAL_TOL))]
+            if rows.start == 0:                                     # known by now if this group is all there is
+                self.real[rows.start:rows.stop] = [f and potentials.waves(iq)[1] for iq, f in zip(rows, fixed)]
+                self.frame, self.closure = Stack(self, 1), Stack(self, 4 * self.n_sets)
             frame = self.run(algebra.frame_stage, [algebra.in_field(v, mesh, real=all(fixed))])
             if not algebra.all_finite([frame["h_sub"], frame["h_inv"]], mesh):
                 raise ValueError(

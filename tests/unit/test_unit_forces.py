@@ -364,9 +364,10 @@ def test_the_stored_bands_are_taken_out_of_the_closure():
         closure += [_dagger(h) @ a @ h + EDGE**k * b for k, (a, b) in enumerate(zip(low, high))]
         stored += low
         above.append([*high, total(lambda x: 1.0 / x)])
-    operands = [*closure[:4], *stored[:4], *closure[4:], *stored[4:], h]
-    out = matrices.tail_stage(local_ops(), [jnp.asarray(a) for a in operands], edge=EDGE, factor=1.0)
-    for found, exact, loose in zip(out["sets"], above, (3e-3, 1e-9)):
+    first, second = ([jnp.asarray(a) for a in (*closure[i:i + 4], *stored[i:i + 4], h)] for i in (0, 4))
+    out = matrices.tail_stage(local_ops(), first, edge=EDGE, factor=1.0)
+    carriers = matrices.carrier_stage(local_ops(), [*second, *out["t"]], edge=EDGE)
+    for found, exact, loose in zip((out["occupied"], carriers), above, (3e-3, 1e-9)):
         # The occupied moments are made fit to be inverted, which ripples good ones a little; the static
         # value of either set has the trial functions of those.
         for k, (a, b) in enumerate(zip(found, exact)):
@@ -496,6 +497,31 @@ def test_a_part_of_the_points_of_every_rank(cpu_mesh_2x2):
         on = (size * np.arange(4)[:, None] + start + np.arange(count)).ravel()
         found = pw.part(_face(matrix, cpu_mesh_2x2), axis, start, count, cpu_mesh_2x2)
         np.testing.assert_array_equal(found, np.take(matrix, on, axis=axis))
+
+
+@pytest.mark.parametrize("roomy", [False, True])
+def test_matrices_that_wait(cpu_mesh_2x2, roomy):
+    """Rows of matrices, their mixtures and sums: the same from the host and from the devices."""
+    from gw.forces.preparation import Joined, Preparation, Stack
+    rng, mesh, n, prep = np.random.default_rng(18), cpu_mesh_2x2, 4, object.__new__(Preparation)
+    prep.mesh, prep.n_q, prep.n_mu, prep.real, prep.q_weight = mesh, 3, n, np.zeros(3, bool), np.array([0.5, 0.3, 0.2])
+    prep.receipt, prep.stacks, prep.roomy = {}, set(), lambda size=0.0: roomy
+    x, w, every_q = _random(rng, 3, 3, n, n), rng.normal(size=(2, 3)), range(3)
+    two, one = Stack(prep, 2), Stack(prep, 1)
+    assert two.store.tier == ("device" if roomy else "host") and not np.asarray(two.get(1, every_q)).any()
+    for rows in (range(0, 2), range(2, 3)):                         # two groups of q
+        for row, (stack, at) in enumerate(((two, 0), (two, 1), (one, 0))):
+            stack.put(at, rows, _face(x[row, rows.start:rows.stop], mesh))
+        got = Joined(two, one).mixed(w, rows)
+        np.testing.assert_allclose(np.stack(got), np.einsum("rl,lqmn->rqmn", w, x[:, rows.start:rows.stop]), atol=1e-14)
+    size = 3 * n * n * 16.0 / 4
+    assert (two.promised, two.host_bytes, one.host_bytes) == ((0.0, 0.0, 0.0) if roomy else (0.0, 2 * size, size))
+    assert Stack(prep, 1).promised == (0.0 if roomy else size) and len(prep.stacks) == 3
+    for _ in range(2):                                              # a stack of one row is all of its array
+        one.add(w[:, :1], every_q, [_face(x[0], mesh), _face(x[1], mesh)])
+    found = x[2] + 2.0 * prep.q_weight[:, None, None] * (w[0, 0] * x[0] + w[1, 0] * x[1])
+    np.testing.assert_allclose(one.all_q(0), found, atol=1e-14)
+    np.testing.assert_array_equal(Joined(two, one, 0).n, 2)
 
 
 def test_waves_from_values_at_the_points(cpu_mesh_2x2):
