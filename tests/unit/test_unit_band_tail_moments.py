@@ -2272,3 +2272,71 @@ def test_lane_a3_atom_states_c_float64_downcast_and_real_split_values():
     ), "float64 AtomStates.c must not promote dot() to c128"
 
 
+def test_sphere_kernels_canonical_slot_order_bit_exact():
+    """Shuffled band_sphere_spec slot ordering + padded band_of < 0 slots must match canonical
+    (k, band) order bit-for-bit on B @ K @ B^T and preserve AtomStates slot alignment."""
+    toy = _toy(1)
+    ham, points = _hamiltonian(toy, 3.3, True)
+    sets = np.stack([
+        np.broadcast_to(toy.f, (len(toy.kpts), len(toy.f))),
+        np.ones((len(toy.kpts), len(toy.f))),
+    ])
+    weights = np.asarray(sets, float) / len(toy.states)
+    u_parts = [
+        np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index])
+        for g in _functions(toy, ham)
+    ]
+    u_can_np = np.moveaxis(np.concatenate(u_parts, axis=1), 3, 0)
+    atoms = []
+    for a, (idx, pos) in enumerate(points):
+        b, c = btm.nonlocal_powers(_beta_g(np.zeros(3), a).reshape(4, -1), np.arange(N**3),
+                                   toy.e[a], jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
+        atoms.append((a, idx, pos, b, c))
+        u_can_np[a, ..., len(idx):] = 0.0
+    n_b = len(toy.f)
+    n_k = len(toy.kpts)
+    k_crys = np.array(toy.kpts)
+    k_of = np.repeat(np.arange(n_k, dtype=np.int32), n_b)
+    band_of = np.tile(np.arange(n_b, dtype=np.int32), n_k)
+    eps = np.concatenate([st[4] for st in toy.states])
+    w_flat = weights.reshape(len(weights), -1)
+    n_live = int(k_of.size)
+    n_pad = 3
+    rng = np.random.default_rng(20261228)
+    perm = rng.permutation(n_live)
+    n_tot = n_live + n_pad
+    live_pos = np.sort(rng.choice(n_tot, size=n_live, replace=False))
+    k_shuf = np.zeros(n_tot, dtype=np.int32)
+    b_shuf = np.full(n_tot, -1, dtype=np.int32)
+    eps_shuf = np.zeros(n_tot, dtype=np.float64)
+    w_shuf = np.zeros((w_flat.shape[0], n_tot), dtype=np.float64)
+    u_shuf = np.zeros((u_can_np.shape[0], u_can_np.shape[1], n_tot, u_can_np.shape[3], u_can_np.shape[4]),
+                      dtype=u_can_np.dtype)
+    k_shuf[live_pos] = k_of[perm]
+    b_shuf[live_pos] = band_of[perm]
+    eps_shuf[live_pos] = eps[perm]
+    w_shuf[:, live_pos] = w_flat[:, perm]
+    u_shuf[:, :, live_pos] = u_can_np[:, :, perm]
+
+    bas_c, ker_c, st_c, _ = btm.sphere_kernels(
+        (k_crys, k_of, eps, jnp.asarray(u_can_np)), atoms,
+        n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=u_can_np.shape[-1],
+        weights=w_flat, band_of=band_of, tol=1.0e-5,
+    )
+    bas_s, ker_s, st_s, _ = btm.sphere_kernels(
+        (k_crys, k_shuf, eps_shuf, jnp.asarray(u_shuf)), atoms,
+        n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=u_can_np.shape[-1],
+        weights=w_shuf, band_of=b_shuf, tol=1.0e-5,
+    )
+    bk_c = np.einsum("asr,pkarq,atq->apkst", np.asarray(bas_c.basis), np.asarray(ker_c), np.asarray(bas_c.basis))
+    bk_s = np.einsum("asr,pkarq,atq->apkst", np.asarray(bas_s.basis), np.asarray(ker_s), np.asarray(bas_s.basis))
+    assert np.array_equal(bk_c, bk_s), f"max_abs={np.max(np.abs(bk_c - bk_s)):.3e}"
+    assert st_s.g.shape[2] == n_tot and st_s.shift.shape == (n_tot,)
+    pull_test = rng.standard_normal((2, 3, 2, bas_c.basis.shape[-1], bas_c.basis.shape[-1]))
+    val_c = np.asarray(btm.atom_state_values(pull_test, st_c))
+    val_s = np.asarray(btm.atom_state_values(pull_test, st_s))
+    np.testing.assert_allclose(val_s[:, live_pos], val_c[:, perm], rtol=1e-14, atol=1e-14)
+    assert np.all(val_s[:, b_shuf < 0] == 0.0)
+
+
+

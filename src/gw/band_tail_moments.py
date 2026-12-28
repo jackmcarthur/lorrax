@@ -1796,8 +1796,8 @@ def _wyckoff_tier_body(
     """Single fused traced body for one Wyckoff tier (shared by ``shard_map`` and local ``jit``)."""
     local_key, probe_key = jax.random.split(jax.random.key(7), 2)
     if jnp.iscomplexobj(b_own):
-        if int(b_own.size) > 0:
-            nb_third = int(b_own.shape[1]) // 3
+        nb_third = int(b_own.shape[1]) // 3
+        if int(b_own.size) > 0 and nb_third > 0:
             im_max = jnp.max(jnp.abs(b_own[:, :nb_third].imag))
             re_max = jnp.max(jnp.abs(b_own.real))
             nonreal_b_loc = (im_max > 1.0e-6 * re_max).astype(jnp.float64)
@@ -2094,6 +2094,27 @@ def _wyckoff_rep_arg(arr_np, mesh):
 
 
 @lru_cache(maxsize=4)
+def _take_slots_axis2_program():
+    """Gather canonical live orbital slots along axis 2 of device ``u (n_own, 2, n_i, ns, n_s)``."""
+    return jax.jit(lambda x, idx: jnp.take(x, idx, axis=2))
+
+
+@lru_cache(maxsize=8)
+def _scatter_slots_back_program(n_i_orig: int):
+    """Scatter canonical-slot ``g (n_own, 2, n_can, ns, n_local)`` back into original slot order."""
+    n_orig = int(n_i_orig)
+
+    def _run(g_can, slot_perm):
+        out = jnp.zeros(
+            (g_can.shape[0], g_can.shape[1], n_orig, g_can.shape[3], g_can.shape[4]),
+            dtype=g_can.dtype,
+        )
+        return out.at[:, :, slot_perm, :, :].set(g_can)
+
+    return jax.jit(_run)
+
+
+@lru_cache(maxsize=4)
 def _check_nonreal_b_program():
     def _run(b_all):
         nb_third = int(b_all.shape[1]) // 3
@@ -2221,6 +2242,37 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
         c_all_dev = jnp.asarray(np.stack([np.asarray(x[4]) for x in atoms], axis=0))
 
     u_is_dev = isinstance(u, jax.Array)
+    # Canonicalize orbital slot order to (k, band) and drop padded band_of < 0 slots so
+    # reduction sums inside sphere_kernels are bit-identical across processor counts P.
+    n_i_orig = n_i
+    shift_orig = shift
+    slot_perm = None
+    temp_u_can = None
+    if band_of is not None:
+        band_arr_raw = np.asarray(band_of, dtype=np.int64)
+        live_idx = np.flatnonzero(band_arr_raw >= 0)
+        if live_idx.size > 0:
+            cand_perm = live_idx[np.lexsort((band_arr_raw[live_idx], k_of_np[live_idx]))]
+            is_identity = (
+                cand_perm.size == n_i
+                and np.array_equal(cand_perm, np.arange(n_i, dtype=cand_perm.dtype))
+            )
+            if not is_identity:
+                slot_perm = np.ascontiguousarray(cand_perm, dtype=np.int32)
+                k_of_np = np.ascontiguousarray(k_of_np[slot_perm], dtype=np.int32)
+                weights = np.ascontiguousarray(weights[:, slot_perm], dtype=np.float64)
+                shift = np.ascontiguousarray(shift[slot_perm], dtype=np.float64)
+                band_of = band_arr_raw[slot_perm]
+                n_i = int(slot_perm.size)
+                if u_is_dev:
+                    u = _take_slots_axis2_program()(u, jnp.asarray(slot_perm, dtype=jnp.int32))
+                    temp_u_can = u
+                else:
+                    u = [
+                        np.ascontiguousarray(np.take(np.asarray(u[a]), slot_perm, axis=1))
+                        for a in range(n_own)
+                    ]
+
     if u_is_dev:
         ns = int(u.shape[3])
         n_s_in = int(u.shape[4])
@@ -2239,8 +2291,10 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
     if not u_is_dev:
         block = min(block, tile_units(h2d_per_orb, n_i, cap_bytes=PJRT_DOUBLE_BUF_BYTES, balanced=True))
     # MP-smearing weights may be slightly negative: use |weights| for the non-negative basis metric.
+    # Use math.fsum so denom is invariant to NumPy SIMD alignment across P.
     abs_w = np.abs(weights)
-    denom = np.maximum(abs_w.sum(axis=1, keepdims=True), np.finfo(np.float64).tiny)
+    tiny = np.finfo(np.float64).tiny
+    denom = np.array([[max(math.fsum(row), tiny)] for row in abs_w], dtype=np.float64)
     w_basis = np.max(abs_w / denom, axis=0)
     if band_of is not None:
         band_arr = np.asarray(band_of, dtype=np.int64)
@@ -2530,6 +2584,8 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
         finally:
             if temp_u_batch is not None and isinstance(temp_u_batch, jax.Array) and not temp_u_batch.is_deleted():
                 temp_u_batch.delete()
+            if temp_u_can is not None and isinstance(temp_u_can, jax.Array) and not temp_u_can.is_deleted():
+                temp_u_can.delete()
 
         if not converged and (need >= int(chosen_sizes[2]) or k_err > 10.0 * tol):
             raise ValueError(
@@ -2568,13 +2624,22 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
             pos_gathered = np.asarray(sym_spheres.position, dtype=np.float64)
         basis_out = jnp.asarray(basis_all) if gather_device is not None else basis_all
         kernels_out = jnp.asarray(kernels_all) if gather_device is not None else kernels_all
+        if slot_perm is not None:
+            g_out_states = _scatter_slots_back_program(n_i_orig)(
+                g_own_loc, jnp.asarray(slot_perm, dtype=jnp.int32))
+            if isinstance(g_out, jax.Array) and not g_out.is_deleted():
+                g_out.delete()
+            shift_states = shift_orig
+        else:
+            g_out_states = g_own_loc
+            shift_states = shift
         basis = SphereBasis(idx_gathered, pos_gathered, basis_out)
         states = AtomStates(
             tuple(numbers),
-            g_own_loc,
+            g_out_states,
             fold_own_dev,
             c_states_dev,
-            shift,
+            shift_states,
             n_r,
         )
         return basis, kernels_out, states, left_out
@@ -2706,30 +2771,34 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
 
     converged, need, left_out, k_err = False, 1, 0.0, 0.0
     basis_dev = kernel_dev = fold_dev = g_all_dev = None
-    for sizes in _SIZES:
-        basis_dev, kernel_dev, fold_dev, g_all_dev, metrics_dev = _run_tier(sizes)
-        if use_mesh_reduce:
-            metrics_np = _process_reduce_device(metrics_dev, mesh, "max")
-            any_nonfinite = bool(metrics_np[0] > 0.5)
-            need = int(metrics_np[1])
-            left_out = float(metrics_np[2])
-            k_err = float(metrics_np[3])
-        else:
-            metrics_np = np.asarray(metrics_dev)
-            any_nonfinite = bool(reduce_fn(bool(metrics_np[0] > 0.5), "or"))
-            if not any_nonfinite:
-                need = int(reduce_fn(int(metrics_np[1]), "max"))
-                left_out = float(reduce_fn(float(metrics_np[2]), "max"))
-                k_err = float(reduce_fn(float(metrics_np[3]), "max"))
-        if any_nonfinite:
-            raise ValueError(
-                "GATE w_band_tail_orbitals: got: non-finite eigenvalue, basis, or kernel in "
-                "sphere_kernels; want: finite per-atom nonlocal kernels; why: a local eigh "
-                "or range-finder step failed numerically; fix: check pseudopotentials and "
-                "WFN occupations, or set w_band_tail = false.")
-        if left_out <= tol and need < sizes[2] and k_err <= 10.0 * tol:
-            converged = True
-            break
+    try:
+        for sizes in _SIZES:
+            basis_dev, kernel_dev, fold_dev, g_all_dev, metrics_dev = _run_tier(sizes)
+            if use_mesh_reduce:
+                metrics_np = _process_reduce_device(metrics_dev, mesh, "max")
+                any_nonfinite = bool(metrics_np[0] > 0.5)
+                need = int(metrics_np[1])
+                left_out = float(metrics_np[2])
+                k_err = float(metrics_np[3])
+            else:
+                metrics_np = np.asarray(metrics_dev)
+                any_nonfinite = bool(reduce_fn(bool(metrics_np[0] > 0.5), "or"))
+                if not any_nonfinite:
+                    need = int(reduce_fn(int(metrics_np[1]), "max"))
+                    left_out = float(reduce_fn(float(metrics_np[2]), "max"))
+                    k_err = float(reduce_fn(float(metrics_np[3]), "max"))
+            if any_nonfinite:
+                raise ValueError(
+                    "GATE w_band_tail_orbitals: got: non-finite eigenvalue, basis, or kernel in "
+                    "sphere_kernels; want: finite per-atom nonlocal kernels; why: a local eigh "
+                    "or range-finder step failed numerically; fix: check pseudopotentials and "
+                    "WFN occupations, or set w_band_tail = false.")
+            if left_out <= tol and need < sizes[2] and k_err <= 10.0 * tol:
+                converged = True
+                break
+    finally:
+        if temp_u_can is not None and isinstance(temp_u_can, jax.Array) and not temp_u_can.is_deleted():
+            temp_u_can.delete()
     if not converged and (need >= sizes[2] or k_err > 10.0 * tol):
         raise ValueError(
             f"GATE w_band_tail_orbitals: got: nonlocal sphere kernel rank saturated at "
@@ -2774,14 +2843,23 @@ def sphere_kernels(orbitals, atoms, *, n_atoms: int, n_r: int, e_ref: float, wei
         )
     else:
         c_states_dev = c_all_dev
+    if slot_perm is not None:
+        g_out_states = _scatter_slots_back_program(n_i_orig)(
+            g_all_dev, jnp.asarray(slot_perm, dtype=jnp.int32))
+        if isinstance(g_all_dev, jax.Array) and not g_all_dev.is_deleted():
+            g_all_dev.delete()
+        shift_states = shift_orig
+    else:
+        g_out_states = g_all_dev
+        shift_states = shift
     basis = SphereBasis(idx_gathered, pos_gathered, basis_gathered)
     # Keep AtomStates stacked on device (zero D2H copy; spilled cleanly in Crystal.to_host()).
     states = AtomStates(
         tuple(numbers),
-        g_all_dev,
+        g_out_states,
         fold_dev[:, :, :, :r],
         c_states_dev,
-        shift,
+        shift_states,
         n_r,
     )
     return basis, kernels, states, left_out
