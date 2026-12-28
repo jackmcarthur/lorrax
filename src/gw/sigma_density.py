@@ -181,14 +181,15 @@ def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tup
     parts, 4 each; ``h``.  ``near`` are the points next to the real axis (:mod:`gw.sigma_deep`); chi0 there
     takes ``n_waves`` more stored sums, between points and fields too, given before the ``L_l``.  ``paired``:
     these and the ``L_l`` are cosine and sine of complex times in turn.  Instead of standing in ``operands``
-    both may come as iterables ``waves`` and ``sums``: no more than one of their matrices is held.
+    both may come as iterables ``waves`` and ``sums``, ``sums`` one that can be run through twice: no more
+    than one of their matrices is held.
 
     ``value``: its elements sum to ``J_c``; ``exchange``: those of ``J_x``, ``exchange`` times its stored
     sum.  The families of chi0, those of the external states (``ext_``) and, as ``line``, ``h S_l^+`` per
     time, or ``S_C + i S_S`` per complex one.
     """
     n_line, c, even_l, odd_l = line
-    h, n_ext, n_p, n_z = operands[-1], 16 if tail else 0, len(rule), len(near)
+    h, n_ext, n_z = operands[-1], 16 if tail else 0, len(near)
     outer = operands[-1 - n_ext:-1]
     bare = operands[-2 - n_ext]
     del operands[-2 - n_ext:-1]
@@ -207,10 +208,9 @@ def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tup
             out.add(column, framed(x))
         return out.channels()
     response = Response(ops, operands, n_tau, g_s=g_s, edge=edge, tail=tail)
-    if paired:                                                      # more times than frequencies
-        chi_near = combined([p[1] for p in near] + [p[2] for p in near], waves)
-        totals = combined([*c, *(p[3] for p in near), *(p[4] for p in near)], sums)
-    else:
+    # With more times than frequencies only the combinations stay, first those of the imaginary axis.
+    totals = combined(c, sums) if paired else None
+    if not paired:
         sums = [framed(x) for x in sums]
     bare_exchange = ops.lin((exchange, framed(bare)))
     if tail:
@@ -250,11 +250,14 @@ def density_stage(ops: DenseOps, operands, *, g_s: float, edge: float, rule: tup
             times.add(c[i], s)
         if tail:
             outside.pull(ops.lin((-w, s)), own, nu, (even_l[i], odd_l[i]), pull, (first, second))
-    own = outside.vectors(0.0) if tail and near else None
+    if near:
+        own = outside.vectors(0.0) if tail else None
+        chi_near = combined([p[1] for p in near] + [p[2] for p in near], waves)
+        totals = combined([p[3] for p in near] + [p[4] for p in near], sums)
     for j, (angle, chi_re, chi_im, c_re, c_im, pair_re, pair_im) in enumerate(near):
         k_re, k_im = response.near_axis(chi_near[j], chi_near[n_z + j])
-        l_re, l_im = totals[n_p + j], totals[n_p + n_z + j]
-        chi_near[j] = chi_near[n_z + j] = totals[n_p + j] = totals[n_p + n_z + j] = None
+        l_re, l_im = totals[j], totals[n_z + j]
+        chi_near[j] = chi_near[n_z + j] = totals[j] = totals[n_z + j] = None
         v_re, v_im = screened_near_axis(ops, k_re, k_im, angle)
         s_re, s_im = ops.lin((-1.0, v_re), one=1.0), ops.lin((-1.0, v_im))
         value = add(ops, value, 1.0, (1.0, jnp.conj(s_re) * l_re), (1.0, jnp.conj(s_im) * l_im))

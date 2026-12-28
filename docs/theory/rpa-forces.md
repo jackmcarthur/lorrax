@@ -308,6 +308,31 @@ states takes 0.09 back. In GaAs the two are 0.43 and -0.38 eV/bohr and almost ca
 changes the parts by much more than the whole, because GW and DFT states are alike.
 $\partial J_c/\partial\varepsilon_n$ agrees with differences to 0.1 % in silicon and 0.8 % in GaAs.
 
+**Carriers deep in the bands** ([above](#deep)), all of the GW energy, moving states, every pair broadened by 0.25 eV in the
+exact sums too. The error counts against the mean size of the slopes, which cancel in an average.
+
+| system | states | difference from exact |
+|---|---|---|
+| Si, 8 Ry | hole 1.3 eV deep | 0.5 % |
+| | single holes at 3.1 eV | 1.3 and 3.4 % |
+| | average of two at 3.1 eV, 0.05 eV apart | 2.0 % |
+| | average of all 17 down to 3.2 eV | 0.6 % |
+| | electrons 1.0, 2.5 and 2.6 eV above their edge | 0.2, 0.3 and 0.5 % |
+| | an electron at 2.5 eV with a hole at 3.1 eV | 0.7 % |
+| GaAs, 40 Ry | single holes at 1.3 and 2.9 eV | 0.3 and 0.6 % |
+| | average of all 17 down to 3.0 eV | 0.02 % |
+| hBN sheet, 40 Ry | hole at 5.3 eV | 2.5 %, that is 2.5 meV/bohr |
+| | average of all 8 | 1.2 % |
+
+With the imaginary axis alone the single holes at 3 eV were off by 25 to 47 % in silicon and by 5 to 15 % in GaAs, the averages
+by 2.3 and 2.6 %. In silicon the result depends on the broadening itself: 0.1 instead of 0.25 eV changes the slope of a
+single hole at 3 eV by more than half, on a 2×2×2 grid with 11 to 16 crossings. One electron 2.8 eV up sits almost on a
+pole of $W$: 16 % off, and 0.1 instead of 0.25 eV changes its slope by more than six times its size.
+
+Two more traps of a reference. The frequency integral for a crossing pair with a small energy difference has a
+near-pole at $\nu=\eta$: take $S(i\eta)$ out first. And degenerate states change order between displaced cells: a
+pair keeps the sign of its energy difference, not of its place in the list.
+
 By symmetry the forces in a 16-atom silicon cell vanish: 0.1 meV/bohr is left. The irreducible k
 points give the forces of the full grid to $10^{-4}$ eV/Å.
 

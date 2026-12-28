@@ -187,8 +187,11 @@ def _distances(low, high, eta) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 def _box_times(low: float, high: float, eta: float) -> np.ndarray:
-    """LorraX's times for ``1/(d + i eta)``, ``low <= d <= high``."""
-    from minimax import analytic_box_rule
+    """LorraX's times for ``1/(d + i eta)``, ``low <= d <= high``; those of ``1/d`` far from a pole."""
+    from minimax import analytic_box_rule, noncrossing_levelled
+    if low >= 2.0 * eta:
+        found = noncrossing_levelled(high / low, 0.1 * _DEFINITE_ERROR)
+        return 1.0j * np.asarray(found[0] if isinstance(found, tuple) else found.tau) / low
     eps = _CROSSING_ERROR if low <= 0.0 else _DEFINITE_ERROR
     rule = analytic_box_rule((low, high, eta, eta), eps)
     if not rule.sup_error <= eps:
@@ -323,6 +326,11 @@ def _leg(t: complex, sign: float, x):
     return value, sign * 1.0j * t * value
 
 
+def _decays(t: complex) -> bool:
+    """A time on the imaginary axis: no sine, and a term that is its own conjugate."""
+    return t.real == 0.0
+
+
 def deep_terms(states, line: DeepLine, gap: float):
     """The internal states of every window, as :func:`gw.sigma_density.line_terms`.
 
@@ -337,12 +345,12 @@ def deep_terms(states, line: DeepLine, gap: float):
                 yield Term(channel, lambda x, t=t: _leg(t, -1.0, x - gap)[0],
                            lambda x, t=t: _leg(t, -1.0, x - gap)[1],
                            states_weight(states.bands, -inside * g),
-                           states_weight(states.bands, -inside * dg), wave=PACKED)
+                           states_weight(states.bands, -inside * dg), wave=PACKED, real=_decays(t))
             else:                                                   # distance = -E_i
                 yield Term(channel, lambda x, t=t: _leg(t, 1.0, x)[0],
                            lambda x, t=t: _leg(t, 1.0, x)[1],
                            states_weight(states.bands, inside * g),
-                           states_weight(states.bands, -inside * dg), wave=PACKED)
+                           states_weight(states.bands, -inside * dg), wave=PACKED, real=_decays(t))
             channel += 1
 
 
@@ -356,7 +364,7 @@ def deep_coupling_terms(states, line: DeepLine, gap: float):
                 g, dg = _leg(t, 1.0, distance)
                 yield Term(channel, lambda x, t=t: _leg(t, -1.0, x - gap)[0], None,
                            states_weight(states.bands, inside * g),
-                           states_weight(states.bands, inside * dg), wave=PAIR)
+                           states_weight(states.bands, inside * dg), wave=PAIR, real=_decays(t))
             channel += 2
     yield from power_terms(states, line.n_channels)
 

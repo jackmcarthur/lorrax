@@ -19,7 +19,7 @@ from common.units import RYD_TO_EV
 
 from . import band_tail as bt, band_tail_algebra as algebra
 from .band_tail_crystal import build_crystal, read_levels
-from .rpa_algebra import N_POWERS, energy_stage, make_rule
+from .rpa_algebra import N_POWERS, Later, energy_stage, make_rule
 
 log = get_logger(__name__)
 
@@ -137,16 +137,18 @@ class Preparation:
         for kappa, m in enumerate(algebra.by_moment([moments], self.mesh, real=False)):
             store.put_device(kappa * self.n_q + iq, m)
 
-    def each(self, store, count: int, rows, *, first: int = 0, turned: bool = False):
+    def each(self, store, count: int, rows, *, first: int = 0, turned: bool = False) -> Later:
         """``count`` stacks of these q one by one, real where all of them are.
 
         ``turned``: of sums ``C + i S`` at complex times both ``C`` and ``S``, one after the other.
         """
-        real = bool(self.real[rows.start:rows.stop].all())
-        for k in range(first, first + count):
+        real, parts = bool(self.real[rows.start:rows.stop].all()), 2 if turned else 1
+
+        def load(i):
+            k = first + i // parts
             x = store.get_device(k * self.n_q + rows.start, k * self.n_q + rows.stop)
-            for phase in (1.0, -1.0j) if turned else (1.0,):
-                yield algebra.in_field(x if phase == 1.0 else phase * x, self.mesh, real=real)
+            return algebra.in_field(-1.0j * x if i % parts else x, self.mesh, real=real)
+        return Later(count * parts, load)
 
     def rows(self, store, count: int, rows, *, first: int = 0) -> list:
         """All of :meth:`each` at once."""

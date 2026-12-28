@@ -121,11 +121,12 @@ class Term:
     g: np.ndarray                       # (n_k, bands)
     dg: np.ndarray
     wave: int = 0
+    real: bool = False                  # f and g are real all the same: S is zero
     turned: bool = False                # the complex conjugate of such a term
 
     def parts(self) -> tuple:
         """Terms whose sum is the real one: ``Re f g C + Im f g S = [f g (C - iS) + (f g)^* (C + iS)] / 2``."""
-        if not self.wave:
+        if self.real or not self.wave:
             return (self,)
 
         def conjugate(h):

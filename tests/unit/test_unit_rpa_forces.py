@@ -259,7 +259,7 @@ def _same_one_by_one(res, operands, cuts, static):
     a = [*map(jax.numpy.asarray, operands)]
     chi, sums, rest = a[cuts[0]:cuts[1]], a[cuts[1]:cuts[2]], a[:cuts[0]] + a[cuts[2]:]
     other = density_stage(replace(local_ops(), mix=None), [*rest, np.eye(5)[None] + 0j], **static,
-                          waves=iter(chi), sums=iter(sums))
+                          waves=iter(chi), sums=sums)
     assert set(other) == set(res)
     for name in res:
         pairs = [(res[name], other[name])] if name in ("value", "exchange") else zip(
