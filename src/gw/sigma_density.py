@@ -49,7 +49,8 @@ from .rpa_energy import Preparation
 from .rpa_forces import occupied_closure
 from .rpa_relaxation import Relaxation, moved_projectors
 from .rpa_rows import (
-    _FACE, _REP, Orbitals, _compiled, _everywhere, combine, grid_place, load_orbitals, overlaps)
+    _FACE, _REP, Orbitals, _compiled, _everywhere, combine, grid_place, load_orbitals, overlaps,
+    row_products)
 from .rpa_stored import (
     Contraction, Inner, Term, empty_bands, load_states, power_terms, response_terms, states_weight)
 
@@ -298,6 +299,11 @@ class External:
     def natural_inner(self) -> Inner:
         return Inner(self.natural, self.top, self.mesh, weight=self.weight * len(self.weight))
 
+    def mixed(self, rows, weight=1.0):
+        """``sum_m P_mn weight_mn rows_m``."""
+        p = np.swapaxes(self.density * weight, 1, 2)
+        return combine(_face(_everywhere(p, self.mesh), self.mesh), rows, self.mesh)
+
     def matrix(self, f):
         """``M[mu, m]`` with ``rho_f = sum conj(M[mu, m]) psi_m psi(r_mu)..``, ``P_mn [f(E_m) + f(E_n)] / 2``.
 
@@ -368,9 +374,11 @@ def line_terms(states, line: Line, gap: float):
     filled = 1.0 - empty
     for l, tau in enumerate(line.tau):
         g = states_weight(states.bands, -empty * np.exp(-np.maximum(e - gap, -gap) * tau * empty))
-        yield Term(l, lambda x, t=tau: np.exp((x - gap) * t), None, g, -tau * g)
+        yield Term(l, lambda x, t=tau: np.exp((x - gap) * t),
+                   lambda x, t=tau: t * np.exp((x - gap) * t), g, -tau * g)
         g = states_weight(states.bands, filled * np.exp(np.minimum(e, 0.0) * tau * filled))
-        yield Term(l, lambda x, t=tau: np.exp(-x * t), None, g, tau * g)
+        yield Term(l, lambda x, t=tau: np.exp(-x * t),
+                   lambda x, t=tau: -t * np.exp(-x * t), g, tau * g)
 
 
 def coupling_terms(states, line: Line, gap: float):
@@ -506,13 +514,14 @@ def _stored_powers(prep, states, ext, weights, to_bands):
     return out
 
 
-def density_action(result: DensityEnergy):
+def density_action(result: DensityEnergy, *, slopes: bool = False):
     """``Sigma_c`` on the states of the density matrix, for all plane waves of their spheres.
 
     Rows ``W[k, n] = dJ_c / d<psi_n| = sum_m P_mn (1/2) [Sigma_c(E_m) + Sigma_c(E_n)] |psi_m>``: with
     ``P = 1`` for one state it is ``Sigma_c(E_n) |psi_n>``, with its matrix elements to every other
     state, however high.  The open leg is on the FFT grid and was never fitted; no sum over the
-    high states and no frequencies beyond those of ``J_c``.
+    high states and no frequencies beyond those of ``J_c``.  With ``slopes`` also ``dJ_c/dE_n``
+    ``(n_k, n)``, the change with the energies at which ``Sigma_c`` is read.
     """
     from common.collectives import transpose_xy
     prep, states, ext, families = result.preparation, result.states, result.external, result.families
@@ -520,9 +529,10 @@ def density_action(result: DensityEnergy):
     to_bands = transpose_xy(states.bands.points, mesh)
     natural = ext.natural_inner()
 
-    def acted(family, terms, points, rows, weight):
-        """``sum_terms weight(f) F^+ X F`` of the bands in one term, on orbitals given by ``points``."""
-        total, channel, fields = 0.0, None, None
+    def acted(family, terms, points, rows, weight, slope):
+        """``sum_terms weight(f) F^+ X F`` of the bands in one term, on orbitals given by ``points``;
+        and the sum of ``slope(f')``."""
+        total, changed, channel, fields = 0.0, 0.0, None, None
         for term in terms:
             store = family[term.channel]
             if store is None:
@@ -534,22 +544,30 @@ def density_action(result: DensityEnergy):
                             conj=True)
             # The first output belongs to changes of the bands and is not used here.
             y = states.run(fields, combine(rows(term.f), ext.rows, mesh, conj=True), outer)[1]
-            total = total + weight(term.f, combine(points, y, mesh))
-        return total
+            x = combine(points, y, mesh)
+            total = total + weight(term.f, x)
+            if slopes:
+                changed = changed + slope(term.df, x)
+        return total, changed
 
     def pairs(f, x):
         """``sum_m P_mn [f(E_m) + f(E_n)] / 2 x_m``."""
         v = f(ext.energy)
-        p = ext.density * 0.5 * (v[:, :, None] + v[:, None, :])
-        return combine(_face(_everywhere(np.swapaxes(p, 1, 2), mesh), mesh), x, mesh)
+        return ext.mixed(x, 0.5 * (v[:, :, None] + v[:, None, :]))
+
+    def pairs_slope(df, x):
+        return df(ext.energy) * row_products(ext.rows, ext.mixed(x), mesh)
 
     def own(f, x):
         return x * jnp.asarray(natural.weights(f) / n_k)[..., None]
-    out = acted(families["line"], line_terms(states, result.line, prep.gap_ry),
-                ext.orbitals.points, ext.matrix, pairs)
+
+    def own_slope(df, x):
+        return natural.weights(df) / n_k * row_products(ext.natural.rows, x, mesh)
+    out, slope = acted(families["line"], line_terms(states, result.line, prep.gap_ry),
+                       ext.orbitals.points, ext.matrix, pairs, pairs_slope)
     if prep.tail:
-        inside = acted(families["ext_main"], power_terms(states, n_line), ext.natural.points,
-                       natural.matrix, own)
+        inside, natural_slope = acted(families["ext_main"], power_terms(states, n_line),
+                                      ext.natural.points, natural.matrix, own, own_slope)
         closure = closure_response(prep, families["ext_pull"], ext.closure_states(result.atoms),
                                    states.spheres)
         # The closure takes (H - E) psi for given; it follows psi.
@@ -558,14 +576,21 @@ def density_action(result: DensityEnergy):
         _, u = np.linalg.eigh(ext.density)
         out = out + combine(_face(_everywhere(np.conj(u), mesh), mesh),
                             inside + closure.rhs + beside, mesh)
-    return out
+        if slopes:                                                  # E also stands in (H - E) psi
+            natural_slope = (natural_slope + row_products(ext.natural.rows, closure.slope, mesh)
+                             - 2.0 * row_products(ext.natural.rows, closure.beside, mesh))
+            slope = slope + np.einsum("knm,km->kn", np.abs(u) ** 2, natural_slope)
+    return (out, slope) if slopes else out
 
 
-def density_gradient(result: DensityEnergy, *, one_body: bool = True,
-                     exchange: bool = True) -> tuple:
+def density_gradient(result: DensityEnergy, *, one_body: bool = True, exchange: bool = True,
+                     follow: bool = False) -> tuple:
     """``dJ/dR`` ``(n_at, 3)`` in Ry / bohr and its parts by name.
 
     ``one_body`` adds ``H_KS - V_xc``; without ``exchange`` it is the gradient of ``J_c`` alone.
+    The states of the density matrix and the energies at which ``Sigma_c`` is read stay what they are:
+    ``sum_k Tr[P_k <m|dH_GW/dR|n>]``.  With ``follow`` they move with the atoms
+    (:mod:`gw.sigma_follow`): then it is the slope of an energy, and it sums to zero over the atoms.
     """
     prep, states, ext, families = result.preparation, result.states, result.external, result.families
     mesh, lap, spheres = prep.mesh, prep.lap, states.spheres
@@ -586,6 +611,12 @@ def density_gradient(result: DensityEnergy, *, one_body: bool = True,
     lap("stored bands", chi_bands, rhs)
     problem = Relaxation(prep.crystal, states, prep.wfn, mesh)
     moved = None if prep.crystal.atoms is None else moved_projectors(prep.crystal, mesh)
+    if follow:
+        from .sigma_follow import moving_states
+        chi_more, rhs_more = moving_states(result, problem, one_body=one_body, exchange=exchange)
+        chi_bands, rhs = chi_bands + chi_more, rhs + rhs_more
+        del chi_more, rhs_more
+        lap("moving states", chi_bands, rhs)
     n_bands, g_bands = problem.pairs(states.bands.rows, chi_bands, moved)
     parts, explicit = dict(bands=g_bands), n_bands
     if prep.tail:

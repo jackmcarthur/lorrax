@@ -58,19 +58,19 @@ def rpa_gradient(energy) -> tuple:
     return gradient, parts
 
 
-def occupied_exchange(preparation, states):
-    """``Sigma_x |psi_i>`` of the occupied orbitals, for all plane waves of their spheres.
+def exchange_action(preparation, states, orbitals):
+    """``Sigma_x |psi_n>`` of any ``orbitals``, for all plane waves of their spheres.
 
     The varied orbital is on the FFT grid, the other three stand at the interpolation points.  The
     ``q + G = 0`` term is not in the fields: it multiplies ``psi_i`` by a number.
     """
-    prep, mesh, occupied = preparation, states.mesh, states.occupied
+    prep, mesh = preparation, states.mesh
     weight = jnp.asarray(-np.asarray(prep.q_weight))[:, None, None]
     fields = combine(prep.h.materialize_device(consume=False) * weight, states.fields, mesh,
                      conj=True)
-    inner = Inner(occupied, states.top_ry, mesh)
+    inner = Inner(states.occupied, states.top_ry, mesh)
     pairs = combine(inner.matrix(np.ones_like), inner.rows, mesh, conj=True)
-    return combine(occupied.points, states.run(fields, pairs, pairs)[1], mesh)
+    return combine(orbitals.points, states.run(fields, pairs, pairs)[1], mesh)
 
 
 def exchange_gradient(preparation) -> tuple:
@@ -89,7 +89,7 @@ def exchange_gradient(preparation) -> tuple:
     states = load_states(prep)
     problem = Relaxation(prep.crystal, states, prep.wfn, mesh)
     moved = None if prep.crystal.atoms is None else moved_projectors(prep.crystal, mesh)
-    exchange, v_xc = occupied_exchange(prep, states), problem.xc()
+    exchange, v_xc = exchange_action(prep, states, states.occupied), problem.xc()
     per_k, n_r = prep.g_s / states.n_k, v_xc.size
     value = 0.5 * per_k * problem.dot(states.occupied.rows, exchange)
     prep.lap("exact exchange", exchange)

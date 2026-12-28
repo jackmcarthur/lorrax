@@ -248,9 +248,10 @@ class Relaxation:
         kernel = jax.tree.map(here, self.kernel)
         return np.asarray(jax.jit(xc_potential)(kernel.density, kernel))
 
-    def local(self, v):
-        """``v psi_i`` as rows, ``v`` a function of the grid."""
-        return _local_program(self.mesh, self.grid)(self.psi, self.put(v.reshape(-1)), self.index)
+    def local(self, v, rows=None):
+        """``v psi_n`` as rows, ``v`` a function of the grid; of the occupied orbitals or of ``rows``."""
+        psi = self.psi if rows is None else _grid_program(self.mesh, self.grid)(rows, self.index)
+        return _local_program(self.mesh, self.grid)(psi, self.put(v.reshape(-1)), self.index)
 
     def hessian(self, x):
         y, density = _hessian_program(self.mesh, self.grid, self.blat, self.slab)(

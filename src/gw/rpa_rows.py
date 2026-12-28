@@ -95,6 +95,19 @@ def overlaps(left, right, mesh):
     return _overlap_program(mesh)(left, right)
 
 
+@lru_cache(maxsize=2)
+def _row_product_program(mesh):
+    def local(a, b):
+        own = jnp.sum(a.real * b.real + a.imag * b.imag, axis=2)
+        return lax.all_gather(own, ("x", "y"), axis=1, tiled=True)
+    return _compiled(mesh, local, (_BY_ROW, _BY_ROW), _REP)
+
+
+def row_products(left, right, mesh) -> np.ndarray:
+    """``Re <left_n|right_n>`` ``(k, n)``, on the host of every rank."""
+    return np.asarray(_row_product_program(mesh)(left, right).addressable_data(0))
+
+
 # ---------------------------------------------------------------------------
 # Orbitals
 # ---------------------------------------------------------------------------
