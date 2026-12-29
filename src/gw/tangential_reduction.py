@@ -19,8 +19,8 @@ from distrib_la import (
     face_sharding, hermitian_part, mesh_key, mesh_platform, on_face,
 )
 from lxkit import ordered_psum
-from gw.tangential_pencil import (_matrix_layout, apply_real_shift_left, join_vectors, on_tiles,
-                                   split_vectors, tile_adjoint, tile_block, tile_count,
+from gw.tangential_pencil import (_matrix_layout, apply_real_shift_left, col_norm2, join_vectors,
+                                   on_tiles, split_vectors, tile_adjoint, tile_block, tile_count,
                                    tile_hermitian, tile_join, tile_split)
 
 
@@ -141,11 +141,12 @@ def _freeze_key(obj):
     return obj
 
 
-def _get_even_local_batch_fn(mesh, *, has_rounding: bool, r_rows: int, gates,
+def _get_even_local_batch_fn(mesh, *, has_rounding: bool, has_q_norm2: bool, r_rows: int, gates,
                              keep_budget, local_carrier, density_gram):
     key = (
         mesh_key(mesh),
         bool(has_rounding),
+        bool(has_q_norm2),
         int(r_rows),
         _freeze_key(gates),
         None if keep_budget is None else int(keep_budget),
@@ -163,12 +164,16 @@ def _get_even_local_batch_fn(mesh, *, has_rounding: bool, r_rows: int, gates,
     batch_1d = P(("x", "y"), None)
     rep = P()
 
-    def _work(g_t, h_t, o_t, act_loc, pts_loc, dnorm_loc):
+    def _work(g_t, h_t, o_t, act_loc, pts_loc, dnorm_loc, qn2_loc):
         g_loc = _f2b_tile(g_t, px, py)
         h_loc = _f2b_tile(h_t, px, py)
         o_loc = _f2b_tile(o_t, px, py)
-        r_loc = (dict(points=pts_loc, derivative_norm=dnorm_loc, rows=r_rows)
-                 if has_rounding else None)
+        if has_rounding:
+            r_loc = dict(points=pts_loc, derivative_norm=dnorm_loc, rows=r_rows)
+            if has_q_norm2:
+                r_loc["q_norm2"] = qn2_loc
+        else:
+            r_loc = None
         (b_loc, poles_loc, active_loc), diag_loc, coeff_loc = reduce_tangential_pencil(
             (g_loc, h_loc, o_loc), act_loc,
             eigh=_local_eigh, matmul=_local_matmul, gates=gates,
@@ -187,7 +192,7 @@ def _get_even_local_batch_fn(mesh, *, has_rounding: bool, r_rows: int, gates,
     out_specs = ((face, rep, rep), rep, face)
     fn = jax.jit(shard_map(
         _work, mesh=mesh,
-        in_specs=(face, face, face, batch_1d, batch_1d, batch_1d),
+        in_specs=(face, face, face, batch_1d, batch_1d, batch_1d, batch_1d),
         out_specs=out_specs, check_vma=False,
     ))
     _LOCAL_BATCH_EVEN_CACHE[key] = fn
@@ -213,6 +218,7 @@ def _reduce_even_local_batch(pencil, active_columns, *, mesh, gates, keep_budget
     o_p = _pad_batch_clone(output, nb, pad)
     act_p = _pad_batch_clone(active_columns, nb, pad)
     has_rounding = rounding is not None
+    has_q_norm2 = bool(has_rounding and rounding.get("q_norm2") is not None)
     if has_rounding:
         r_pts_p = _pad_batch_clone(jnp.asarray(rounding["points"], jnp.complex128), nb, pad)
         r_dnorm_p = _pad_batch_clone(jnp.asarray(rounding["derivative_norm"], jnp.float64), nb, pad)
@@ -221,14 +227,19 @@ def _reduce_even_local_batch(pencil, active_columns, *, mesh, gates, keep_budget
         r_pts_p = jnp.zeros((nb + pad, 1), jnp.complex128)
         r_dnorm_p = jnp.zeros((nb + pad, 1), jnp.float64)
         r_rows = 0
+    r_qn2_p = (
+        _pad_batch_clone(jnp.asarray(rounding["q_norm2"], jnp.float64), nb, pad)
+        if has_q_norm2
+        else jnp.zeros((nb + pad, 1), jnp.float64)
+    )
 
     fn = _get_even_local_batch_fn(
-        mesh, has_rounding=has_rounding, r_rows=r_rows, gates=gates,
+        mesh, has_rounding=has_rounding, has_q_norm2=has_q_norm2, r_rows=r_rows, gates=gates,
         keep_budget=keep_budget, local_carrier=local_carrier,
         density_gram=density_gram,
     )
     (b_f, poles_r, active_r), diag_r, coeff_f = fn(
-        g_p, h_p, o_p, act_p, r_pts_p, r_dnorm_p)
+        g_p, h_p, o_p, act_p, r_pts_p, r_dnorm_p, r_qn2_p)
     if pad:
         b_f = b_f[:nb]
         poles_r = poles_r[:nb]
@@ -998,16 +1009,20 @@ def _distinct_measured_site_count(measured, *keys):
     return jnp.maximum(1, jnp.sum(measured & first))
 
 
-def even_density_gram_weights_real_paired(sigma, omega, pair, output_panels, active_columns, *, q_r=None):
+def even_density_gram_weights_real_paired(
+    sigma, omega, pair, output_panels, active_columns, *,
+    q_r=None, q_norm2=None, matrix_sharding=None,
+):
     """Precompute ``[b, F]`` float64 pair-row weights for real-paired zero-``H`` ``density_gram=True``."""
     o_f, _ = output_panels
     n_fin = int(o_f.shape[-1])
     b_dim = int(o_f.shape[0])
-    q_norm2 = (
-        jnp.ones((b_dim, n_fin), dtype=jnp.float64)
-        if q_r is None
-        else _pair_average_finite(jnp.sum(q_r * q_r, axis=-2), pair)
-    )
+    if q_norm2 is not None:
+        qn2_eff = _pair_average_finite(q_norm2, pair)
+    elif q_r is not None:
+        qn2_eff = _pair_average_finite(col_norm2(q_r, matrix_sharding=matrix_sharding), pair)
+    else:
+        qn2_eff = jnp.ones((b_dim, n_fin), dtype=jnp.float64)
 
     def _one(sig, omg, pr, live_f, qn2):
         # Count distinct complex sites (each pair contributes 2 complex nodes s and s*).
@@ -1021,7 +1036,7 @@ def even_density_gram_weights_real_paired(sigma, omega, pair, output_panels, act
         wt_p = jnp.where(m_p, 2.0 * w_p / jnp.where(m_p, n_sites * q_p, 1.0), 0.0)
         return jnp.repeat(wt_p, 2)
 
-    return jax.vmap(_one)(sigma, omega, pair, active_columns[:, :n_fin], q_norm2)
+    return jax.vmap(_one)(sigma, omega, pair, active_columns[:, :n_fin], qn2_eff)
 
 
 def _phase_charge_weights(charge, node, live, *, q_norm2=None):
@@ -1125,11 +1140,20 @@ def _density_gram_scale(gram, hamiltonian, diagonal, output_norm, points, active
             )
         )(im_re_all, re_im_all, diagonal, output_norm, points, active, qn2_full)
 
-    def parent(g, h, norm2, charge, node, live):
-        observed = _phase_charge_power(g, h, charge, node, live)
-        return _finish(observed, norm2, charge, node, live, None)
+    if q_norm2 is None:
+        def parent(g, h, norm2, charge, node, live):
+            observed = _phase_charge_power(g, h, charge, node, live)
+            return _finish(observed, norm2, charge, node, live, None)
 
-    return jax.vmap(parent)(gram, hamiltonian, diagonal, output_norm, points, active)
+        return jax.vmap(parent)(gram, hamiltonian, diagonal, output_norm, points, active)
+
+    qn2_full = jnp.pad(q_norm2, ((0, 0), (0, side - q_norm2.shape[-1])), constant_values=1.0)
+
+    def parent_q(g, h, norm2, charge, node, live, qn2):
+        observed = _phase_charge_power(g, h, charge, node, live, q_norm2=qn2)
+        return _finish(observed, norm2, charge, node, live, qn2)
+
+    return jax.vmap(parent_q)(gram, hamiltonian, diagonal, output_norm, points, active, qn2_full)
 
 
 def _project_implicit_h(
@@ -1369,19 +1393,29 @@ def even_members(pencil, active_columns, *, rounding=None, matrix_sharding=None,
             h_pair = h["pair"]
             im_re_p, re_im_p = h["phase_terms"]
             pt_avg = (_pair_average_finite(im_re_p, h_pair), _pair_average_finite(re_im_p, h_pair))
-            qn2_p = _pair_average_finite(jnp.sum(h["q_f"] * h["q_f"], axis=-2), h_pair)
+            qn2_raw = h.get("q_norm2")
+            if qn2_raw is None:
+                qn2_raw = col_norm2(h["q_f"], matrix_sharding=matrix_sharding)
+            qn2_p = _pair_average_finite(qn2_raw, h_pair)
             grp_pts = _real_paired_group_nodes(h["sigma"], h["omega"], h_pair)
             scale = _density_gram_scale(
                 None, None, diagonal, output_norm, grp_pts, active_columns,
                 phase_terms=pt_avg, q_norm2=qn2_p,
             )
         elif implicit_h:
+            qn2 = h.get("q_norm2")
+            if qn2 is None and "q_f" in h:
+                qn2 = col_norm2(h["q_f"], matrix_sharding=matrix_sharding)
             scale = _density_gram_scale(
                 None, None, diagonal, output_norm, rounding["points"], active_columns,
-                phase_terms=h["phase_terms"], q_norm2=h.get("q_norm2"),
+                phase_terms=h["phase_terms"], q_norm2=qn2,
             )
         else:
-            scale = _density_gram_scale(g, h, diagonal, output_norm, rounding["points"], active_columns)
+            qn2 = None if rounding is None else rounding.get("q_norm2")
+            scale = _density_gram_scale(
+                g, h, diagonal, output_norm, rounding["points"], active_columns,
+                q_norm2=qn2,
+            )
     rounding_eff = rounding
     if real_paired and rounding is not None:
         h_pair = h["pair"]

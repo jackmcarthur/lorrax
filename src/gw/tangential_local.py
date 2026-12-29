@@ -1185,11 +1185,14 @@ def solve_parent_pencil(points, q, o, d, infinity, active, *, eigh, matmul,
     import jax.numpy as jnp
     from gw.tangential_gates import (apply_tangential_zero_policy, ordered_moment_identity,
                                      retained_moment_identity)
-    from gw.tangential_pencil import assemble_ordered_paired_pencil, assemble_tangential_pencil
+    from gw.tangential_pencil import (assemble_ordered_paired_pencil, assemble_tangential_pencil,
+                                       col_norm2)
     from gw.tangential_reduction import reduce_ordered_tangential_pencil, reduce_tangential_pencil
     finite = [(points, q, o, d)]
     # Support geometry of the even route's Gram validity floor (tangential_reduction.gram_rounding_floor).
     rounding = dict(points=points, derivative_norm=jnp.linalg.norm(d, axis=-2), rows=int(q.shape[-2]))
+    if not ordered and density_gram:
+        rounding["q_norm2"] = col_norm2(q, matrix_sharding=matrix_sharding)
     if ordered:
         pencil = assemble_ordered_paired_pencil(finite, infinity if odd_moments else None, active,
                                                 matmul=matmul, matrix_sharding=matrix_sharding)

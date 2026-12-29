@@ -4294,15 +4294,17 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     line_selections.get(line_width, selection)
                     if line_width is not None else selection
                 )
-                _use_conj_q = bool(
-                    _sel_eff is not None and getattr(_sel_eff, "symmetric_complex", False)
+                _sel_sym = getattr(_sel_eff, "symmetric_complex", False) if _sel_eff is not None else False
+                _use_conj_q = (
+                    bool(all(_sel_sym))
+                    if isinstance(_sel_sym, (tuple, list, np.ndarray))
+                    else bool(_sel_sym)
                 )
                 _line_conj_dir = "conj_q" if _use_conj_q else "output"
                 if np.asarray(header["line_written"], bool).any():
-                    _prev_conj_dir = str(
-                        (header.get("line_panels") or {}).get("conjugate_direction", "output")
-                    )
-                    if _prev_conj_dir != _line_conj_dir:
+                    _lp_resume = header.get("line_panels") or {}
+                    _prev_conj_dir = str(_lp_resume.get("conjugate_direction", "output"))
+                    if _prev_conj_dir != _line_conj_dir and "conj_q_mask" not in _lp_resume:
                         raise ValueError(
                             f"GATE response_line_panel: got: resumed bank has "
                             f"conjugate_direction={_prev_conj_dir!r} while current line selection "
@@ -4357,6 +4359,15 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                             ).start()
                             if _multi_span else None
                         )
+                        _had_prior_line = bool(np.asarray(header["line_written"], bool).any())
+                        _prev_line_mask = None
+                        if _had_prior_line and vertex is None:
+                            _lp_prev = header.get("line_panels") or {}
+                            if "conj_q_mask" in _lp_prev:
+                                _prev_line_mask = np.asarray(_lp_prev["conj_q_mask"], dtype=bool)
+                            else:
+                                _prev_dir = str(_lp_prev.get("conjugate_direction", "output"))
+                                _prev_line_mask = np.full(len(qids), _prev_dir == "conj_q", dtype=bool)
                         span_panels = []
                         try:
                             for span in _l_spans:
@@ -4413,7 +4424,14 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                 memory.book(memory.priced(selection_resident + sel.eigh_bytes(), "line selection: "
                                     "cut blocks (admitted) + the eigh stack's program", increment=True), stage='bank.line_select')
                                 with timing.section('bank.line_select'):
-                                    lines = sel.select(sample, pair, real_rows=nb_span if _pad_tail else None)
+                                    if _prev_line_mask is not None and not ordered:
+                                        lines = sel.select(
+                                            sample, pair,
+                                            real_rows=nb_span if _pad_tail else None,
+                                            symmetric_complex=_prev_line_mask[span[0]:span[1]],
+                                        )
+                                    else:
+                                        lines = sel.select(sample, pair, real_rows=nb_span if _pad_tail else None)
                                 if ordered:
                                     if pair_m is not None:
                                         pair = list(pair_m)
@@ -4471,6 +4489,31 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                 _span_prog.finish()
                             raw = None
                             _wait_arrays([p for _, p in span_panels])
+                            if vertex is None and span_panels and all("conj_q_mask" in p for _, p in span_panels):
+                                _actual_mask = np.zeros(len(qids), dtype=bool)
+                                for _sp_q, _sp_p in span_panels:
+                                    _actual_mask[_sp_q[0]:_sp_q[1]] = np.asarray(_sp_p["conj_q_mask"], dtype=bool)
+                                if _prev_line_mask is not None:
+                                    if not np.array_equal(_actual_mask, _prev_line_mask):
+                                        raise ValueError(
+                                            f"GATE response_line_panel: got: sample {sample} certified "
+                                            f"conj_q_mask={_actual_mask.tolist()} differing from prior "
+                                            f"line samples {_prev_line_mask.tolist()}; want: matching "
+                                            "conjugate_direction across all line samples in one bank; "
+                                            "why: mixing output and conj_q line panels corrupts the "
+                                            "tangential Loewner pencil; fix: rebuild the bank"
+                                        )
+                                else:
+                                    _lp_hdr = header["line_panels"]
+                                    if bool(_actual_mask.all()):
+                                        _lp_hdr["conjugate_direction"] = "conj_q"
+                                        _lp_hdr.pop("conj_q_mask", None)
+                                    elif not bool(_actual_mask.any()):
+                                        _lp_hdr["conjugate_direction"] = "output"
+                                        _lp_hdr.pop("conj_q_mask", None)
+                                    else:
+                                        _lp_hdr["conjugate_direction"] = "output"
+                                        _lp_hdr["conj_q_mask"] = [bool(v) for v in _actual_mask]
                             receipt["seconds"]["line_selection"] = (receipt["seconds"].get("line_selection", 0.)
                                 + max(0.0, time.monotonic() - solved() - started_selection))
                             io_started = time.monotonic()
