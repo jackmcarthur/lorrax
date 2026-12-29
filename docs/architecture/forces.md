@@ -3,7 +3,7 @@
 The forces ([ground state](../theory/rpa-forces.md), [excitons](../theory/exciton-forces.md)) are one backward pass through
 $\chi^0$, W, the band tail, $\Sigma$ and the DFT ground state. This page says which part of that pass stands beside which
 routine, what stays in `gw/forces`, and how the code, memory plan, and shared stages fit together. State: 29 December 2026,
-band-tail branch `9d993913b` (all 10 planned moves landed).
+band-tail branch `ag/band-tail-audit-20261227` (all 10 planned moves + Waves 1–4 landed and Perlmutter-verified).
 
 ## What the forces need that a GW run does not make
 
@@ -31,17 +31,17 @@ All 10 moves from the original integration plan (the 7 immediate moves and the 3
 
 | part | lives in | status |
 |---|---|---|
-| tail functional and its pull (`functional`, `pull`) | `solvers/moment_tail.py`, below `dynamic_value_and_vectors`; the residue loop of `stationary_moments` calls the same `pull(..., shift=...)` | landed |
-| slope of the projectors (`vnl_projector_gradient_k`, `vnl_projector_gradient_program`) | `psp/vnl_ops.py`, beside `apply_vnl_velocity_to_ket` | landed |
+| tail functional and its pull (`functional`, `pull`) | `solvers/moment_tail.py`, below `dynamic_value_and_vectors`; 5-GEMM `functional` and the residue loop of `stationary_moments` calls the same `pull(..., shift=...)` | landed |
+| matrix-free streamed nonlocal projectors & slopes (`VNLStreamingPack`, `apply_vnl_streamed`, `apply_vnl_velocity_streamed`, `vnl_projector_gradient_streamed_program`, `apply_H_k_streamed`) | `psp/vnl_ops.py` and `psp/dft_operators.py`; `< 2 MiB` pack eliminates monolithic host/GPU projector tables (`_z_host` deleted) | landed |
 | Hartree and xc kernel (`compute_V_H_and_V_xc_jvp`) | `psp/dft_operators.py`, below `compute_V_H_and_V_xc` | landed |
-| values at the points and their adjoint (`SphereBoxPlan.from_points`) | `common/sphere_fft.py`, beside `to_points` (on-grid pruned FFT and off-grid ES-NUFFT adjoint) | landed |
-| `exciton_gradient.h5` reader (`ExcitonGradient`, `read_exciton_gradient`, `read_pair_distribution`) + device-streamed `dm` (`_dm_accum_program`), `shard_map` virial (`_virial_program`), explicit `float64` `pairs` | `bse/bse_gradient.py`, beside its writer | landed |
+| values at the points and their adjoint (`SphereBoxPlan.from_points`) | `common/sphere_fft.py`, beside `to_points` (on-grid pruned FFT and float64-split off-grid ES-NUFFT adjoint) | landed |
+| `exciton_gradient.h5` reader (`ExcitonGradient`, `read_exciton_gradient`, `read_pair_distribution`) + distributed `SlabIO` `psi_slope`, analytical Wirtinger backward in `_direct_program`, triplet exchange skip, `k_shift != 0` gate, device-streamed `dm` (`_dm_accum_program`), `shard_map` virial (`_virial_program`) | `bse/bse_gradient.py`, beside its writer | landed |
 | average of the cell around Γ (`minibz_cell_nodes`) | `services/vcoul` (`vcoul/minibz.py`); exact radial integrals in the cell radius (LorraX's Monte Carlo average of $1/q^2$ is 0.84 % low) | landed |
 | reverse-mode transpose for pruned and native FFI FFT plans (`LocalFourierPlan._call_ffi` via `linear_call` + `_trailing_transpose_plan`) | `common/fourier_plan.py`; unlocks 11/15 pruned FFTs in closure differentiation and native FFI reverse mode including ROCm | landed |
-| pull with one leg on the sphere (`turn_fields_program`, `half_pull_program`, `summed_half_pull_program`, `half_pull_bytes`) + real-at-$\Gamma$ 2-for-1 packing | `gw/band_tail_fields.py`, below `pull_program(..., return_turned=True)` which hands over `y = s F` without recomputation | landed |
-| closure per orbital, value and slopes (`closure_orbital_pull`, `closure_orbital_pull_program`, `closure_orbital_pull_bytes`, `atom_closure_value`, `real_coupling`) | `gw/band_tail_electrons.py`, beside `_closure_part`; runs `orbital_functions_sharded` / `orbital_phi_sharded` on `ShardedProjectors` with decoupled micro-batch FFTs and wide batched atom GEMMs | landed |
-| public distributed row and real-row pairing helpers (`real_rows`, `pair_rows`, `unpair_rows`, `from_real_rows`, `pair_real_rows`, `mirrored`, `wave_chunks`, `padded`, `compiled`, `apply_face_to_wave_rows`) | `gw/wave_rows.py`, shared by `gw/band_tail_fields` and `gw/forces/planewaves` | landed |
-| **stays:** stages of one frequency (and dual RPA+carrier screening), stored bands with a free leg (including measured-TRS spinor half-blocks, real-frame SUMMAs, and band cutoff), cell around Γ, response of the ground state, rule for $\Sigma_c$, `Stack` stores, order of steps, output files | `gw/forces/` (`preparation`, `quadrature`, `matrices`, `bands`, `closure`, `head`, `meanfield`, `planewaves`, `kernel`, `energies`, `driver`) | stays |
+| pull with one leg on the sphere (`pull_program(..., with_half=True)` fused 1× IFFT, `turn_fields_program`, `half_pull_program`, `summed_half_pull_program(..., scatter_atoms=True)`, `ch65`/`ch42` G-space table compression) + real-at-$\Gamma$ 2-for-1 packing | `gw/band_tail_fields.py`, below `pull_program` | landed |
+| closure per orbital, value and slopes (`closure_orbital_pull`, `closure_orbital_pull_program`, `closure_orbital_pull_bytes`, `atom_closure_value`, `real_coupling`) | `gw/band_tail_electrons.py`, beside `_closure_part`; runs `orbital_functions_sharded` / `orbital_phi_sharded` on `ShardedProjectors`, sharded `half_own`/`b_own`/`c_own` via `all_to_all`, 1-pass `jax.vjp`, and Regime A/B `ch65`/`ch42` table streaming | landed |
+| public distributed row and real-row pairing helpers (`real_rows`, `real_rows_sharded_program`, `pad_leading_to_mesh`, `pair_rows`, `unpair_rows`, `from_real_rows`, `pair_real_rows`, `mirrored`, `wave_chunks`, `padded`, `compiled`, `apply_face_to_wave_rows`) | `gw/wave_rows.py`, shared by `gw/band_tail_fields`, `gw/band_tail_moments`, and `gw/forces/planewaves` | landed |
+| **stays:** stages of one frequency (and dual RPA+carrier screening), hybrid contiguous-occupied + cyclic-empty stored bands with zero-comm `cut_sums` and `float64` real-$\Gamma$ overlaps, separable 1D `Convolution.phase`, active-band Sternheimer CG, cell around Γ (`VNLStreamingPack`, SVD bypass, 2-for-1 real-$\Gamma$ waves), rule for $\Sigma_c$, `Stack` stores, order of steps, output files | `gw/forces/` (`preparation`, `quadrature`, `matrices`, `bands`, `closure`, `head`, `meanfield`, `planewaves`, `kernel`, `energies`, `driver`) | stays |
 
 Duplicated helpers were removed in favour of LorraX's own routines: `load_orbitals` reads directly via `WfnLoader.load` into `P(None, ('x', 'y'), None, None)`, `kernel.line` uses a distributed local k-FFT (`_to_momenta_program`), energy-difference quotients are unified in `_energy_diff_program`, and `Closure` differentiates `band_tail_orbitals.orbital_functions_sharded` (via `closure_orbital_pull`) directly on distributed `ShardedProjectors`. `band_tail_moments.orbital_functions` remains intact for non-forces callers and unit tests.
 
@@ -70,7 +70,7 @@ Duplicated helpers were removed in favour of LorraX's own routines: `load_orbita
    (`MemoryPlan`) and `gw/production_report.py` (skipping GW screening and $\Sigma$ in `forces_only` runs). It models the persistent
    device pools (`fields_dev`, `orbitals_dev`), the `Stack` pool ($(2N_\tau+18)\,QM_{\rm eff}$ for RPA or
    $(2N_\tau+2N_{\rm line}+37)\,QM_{\rm eff}$ with carriers, spilling to host/disk and parking `fields_aside` when remaining room
-   falls below `max(0.5 * budget, 80 * group_m)`), host `_z_host`, and peak per-rank HBM across the four sub-stages:
+   falls below `max(0.5 * budget, 80 * group_m)`), and peak per-rank HBM across the four sub-stages:
    `forces.orbitals`, `forces.matrices`, `forces.bands`, and `forces.closure`.
 3. **Unified dual ground-state + carrier screening (landed).** When both `rpa_forces` and `gw_density_file` are active in one run,
    `energies.rpa_and_carrier_energies` calls `energies._screen_both` and `matrices.frequency_stage_both`. The tail (`tail_stage`),
