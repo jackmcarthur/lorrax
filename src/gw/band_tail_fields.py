@@ -87,7 +87,7 @@ _R_SUPER_TILE_BYTES = 512 << 20
 _R_SUPER_TILE_MAX_BYTES = 1 << 30
 #: Plane-block slab budget cap (monkeypatchable in tests to force ``n_blk > 1`` on small grids).
 _PLANE_SLAB_BYTES = 256 << 20
-_PLANE_SLAB_MAX_BYTES = 512 << 20
+_PLANE_SLAB_MAX_BYTES = 2 << 30
 #: Atom plane-slab tile width (sphere points per same-atom tile).
 _ATOM_SLAB_TILE_M = 64
 
@@ -504,15 +504,18 @@ def _plane_slab_cap_bytes(override: int | None = None) -> int:
     """Budget-scaled plane-block slab cap (honors monkeypatched ``_PLANE_SLAB_BYTES``)."""
     import runtime.tiles as _tiles
     raw = int(_PLANE_SLAB_BYTES if override is None else override)
+    tile_b = int(_tiles.TILE_BYTES)
     if raw < (256 << 20):
-        return max(1, min(int(_tiles.TILE_BYTES), raw))
-    from .stage_inventory import BAND_TAIL_SLAB_FRAC
-    scaled = _tiles.static_cap_bytes(float(BAND_TAIL_SLAB_FRAC), floor=raw, ceil=int(_PLANE_SLAB_MAX_BYTES))
-    return max(1, min(int(_tiles.TILE_BYTES), int(scaled)))
+        return max(1, min(tile_b, raw))
+    from .stage_inventory import BAND_TAIL_PLANE_SLAB_CEIL, BAND_TAIL_SLAB_FRAC
+    ceil_b = int(BAND_TAIL_PLANE_SLAB_CEIL) if int(_PLANE_SLAB_MAX_BYTES) == (2 << 30) else int(_PLANE_SLAB_MAX_BYTES)
+    scaled = _tiles.static_cap_bytes(float(BAND_TAIL_SLAB_FRAC), floor=raw, ceil=ceil_b)
+    return max(1, min(tile_b, int(scaled)) if tile_b < (1 << 30) else int(scaled))
 
 
 def choose_plane_blocks(
     grid, n_sets: int, *, axis: int | None = None, cap_bytes: int | None = None,
+    n_channels: int | None = None,
 ) -> tuple[int, int, int]:
     """Return ``(axis, n_pg, n_blk)`` for Arch P-G plane-block streaming (``n_blk == 1`` when box fits)."""
     from common.wfn_transforms import _plane_geometry
@@ -520,7 +523,8 @@ def choose_plane_blocks(
     grid_t = tuple(int(n) for n in grid)
     ax = int(np.argmax(grid_t)) if axis is None else int(axis)
     n_a, (n_b, n_c), _ = _plane_geometry(grid_t, ax)
-    n_pg = tile_units(8.0 * float(66 * max(1, int(n_sets))) * float(n_b * n_c), n_a,
+    ch = 66 * max(1, int(n_sets)) if n_channels is None else max(1, int(n_channels))
+    n_pg = tile_units(8.0 * float(ch) * float(n_b * n_c), n_a,
                       cap_bytes=_plane_slab_cap_bytes(cap_bytes), balanced=True)
     return ax, int(n_pg), int(-(-n_a // n_pg))
 
@@ -2410,7 +2414,8 @@ def pull_program(
             if acc.kernel is not None:
                 raise ValueError("pull_program(..., with_half=True) is mutually exclusive with acc.kernel.")
         g_grid = acc.g_grid
-        ax, n_pg, n_blk = choose_plane_blocks(g_grid.grid, 2, axis=g_grid.axis, cap_bytes=slab_cap)
+        ax, n_pg, n_blk = choose_plane_blocks(
+            g_grid.grid, 2, axis=g_grid.axis, cap_bytes=slab_cap, n_channels=ACC_G_ROWS)
         if with_half:
             h_sharded = _is_sharded_xy(atoms.basis)
             if _is_sharded_xy(atoms.index) != h_sharded:
@@ -2478,19 +2483,23 @@ def turn_fields_program(mesh, paired: bool):
     return _compiled(mesh, local, (_BY_ROW, _FACE), _BY_ROW)
 
 
-@lru_cache(maxsize=8)
-def half_pull_program(mesh, plan, block: int, many: int, paired: bool):
-    """Add one q to ``half[atom, s, kappa, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)``.
-
-    As :func:`pull_block` for its atomic part, without the basis on the first leg.  ``block``
-    functions per transform; ``many`` such blocks are the inner dimension of the products, which
-    would pass over all of ``half`` for a few functions otherwise.
-    """
+@lru_cache(maxsize=16)
+def _half_pull_jit(mesh, plan, block: int, many: int, paired: bool, atoms_sharded: bool):
     rows = (2 if paired else 1) * block
 
-    def local(half, fields, waves, atoms):
+    def local(half, fields, waves, at_index, at_basis):
+        if atoms_sharded:
+            idx = lax.all_gather(at_index, ("x", "y"), axis=0, tiled=True)
+            bas = lax.all_gather(at_basis, ("x", "y"), axis=0, tiled=True)
+        else:
+            idx, bas = at_index, at_basis
         fields = jnp.pad(fields, ((0, 0), (0, max(rows - fields.shape[1], 0)), (0, 0)))
-        n, live = fields.shape[1], jnp.any(atoms.basis != 0.0, axis=2)
+        n, live = fields.shape[1], jnp.any(bas != 0.0, axis=2)
+        n_at_h = int(bas.shape[0])
+        phase = waves.phase
+        if phase is not None and int(phase.shape[0]) < n_at_h:
+            phase = jnp.pad(phase, ((0, n_at_h - int(phase.shape[0])), (0, 0)))
+        ph_live = live if phase is None else (phase * live)
         is_real = paired and not jnp.iscomplexobj(fields)
 
         def on_atoms(start):                                        # the last tile starts early, repeats left out
@@ -2499,20 +2508,34 @@ def half_pull_program(mesh, plan, block: int, many: int, paired: bool):
             x = lax.dynamic_slice_in_dim(fields, first, rows, axis=1) * new
             x_in = (_pair_real(x, waves.partner) if is_real else _pair(x)) if paired else x
             on = plan.to_rbox(x_in, waves.index, norm="forward",
-                              compact_index=True).reshape(4, block, -1)[..., atoms.index]
-            on = on * live if waves.phase is None else on * (waves.phase * live)
+                              compact_index=True).reshape(4, block, -1)[..., idx]
+            on = on * ph_live
             return jnp.concatenate([on.real, on.imag], axis=1)
 
         def one(half_c, starts_b):
             on = jnp.moveaxis(lax.map(on_atoms, starts_b), 0, 1).reshape(4, -1, *live.shape)
-            c = jnp.einsum("bas,asr->bar", on[0], atoms.basis)
+            c = jnp.einsum("bas,asr->bar", on[0], bas)
             return half_c + jnp.einsum("kbas,bar->askr", on[1:], c), None
 
         starts = lax.optimization_barrier(
             jnp.arange(0, -(-n // (many * rows)) * many * rows, rows, dtype=jnp.int32).reshape(-1, many))
         return lax.scan(one, half[0], starts, unroll=1)[0][None]
 
-    return _compiled(mesh, local, (_EACH_HALF, _BY_ROW, P(), P()), _EACH_HALF, donate_argnums=(0,))
+    idx_spec = _AT_SHARD_2D if atoms_sharded else P()
+    bas_spec = _AT_SHARD_3D if atoms_sharded else P()
+    return _compiled(mesh, local, (_EACH_HALF, _BY_ROW, P(), idx_spec, bas_spec), _EACH_HALF, donate_argnums=(0,))
+
+
+@lru_cache(maxsize=16)
+def half_pull_program(mesh, plan, block: int, many: int, paired: bool, *, atoms_sharded: bool = False):
+    """Add one q to ``half[atom, s, kappa, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)``.
+
+    As :func:`pull_block` for its atomic part, without the basis on the first leg.  ``block``
+    functions per transform; ``many`` such blocks are the inner dimension of the products, which
+    would pass over all of ``half`` for a few functions otherwise.
+    """
+    fn = _half_pull_jit(mesh, plan, int(block), int(many), bool(paired), bool(atoms_sharded))
+    return lambda half, fields, waves, atoms: fn(half, fields, waves, atoms.index, atoms.basis)
 
 
 @lru_cache(maxsize=8)

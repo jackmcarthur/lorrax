@@ -24,8 +24,8 @@ from common.units import RYD_TO_EV
 
 from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_moments as btm
 from ..band_tail_crystal import build_crystal, everywhere, read_levels
-from ..wave_rows import real_rows_sharded_program
-from .planewaves import FACE, ROWS, complex_rows
+from ..wave_rows import compiled as _compiled, real_rows_sharded_program
+from .planewaves import FACE, REP, ROWS, complex_rows
 
 log = get_logger(__name__)
 #: Steps longer than this (s) are reported.
@@ -90,11 +90,49 @@ def _bind_live_stages(meta):
             ledger._live_stages = None
 
 
-def _empty(prep: "Preparation", rows):
+@lru_cache(maxsize=16)
+def _spread_program(mesh, count: int, donate: bool = True):
+    """Fused ``shard_map``: ``(total[r] + w[r] * x for r in range(count))`` reading ``x`` once from HBM."""
+    def local(total, w, x):
+        return tuple(t + w[r] * x for r, t in enumerate(total))
+    kw = {"donate_argnums": (0,)} if donate else {}
+    return _compiled(mesh, local, ((FACE,) * count, REP, FACE), (FACE,) * count, **kw)
+
+
+@lru_cache(maxsize=16)
+def _collect_program(mesh, count: int, donate: bool = True):
+    """Fused ``shard_map``: ``x + sum_r w[r, q] * parts[r]`` with fixed arity ``count = len(parts)``."""
+    def local(x, w, parts):
+        acc = x
+        for r, p in enumerate(parts):
+            acc = acc + w[r][:, None, None] * p
+        return acc
+    kw = {"donate_argnums": (0,)} if donate else {}
+    return _compiled(mesh, local, (FACE, REP, (FACE,) * count), FACE, **kw)
+
+
+def _is_paired_q(potentials, iq: int) -> bool:
+    """Pure-CPU check whether ``q[iq] = -q[iq]`` and its G-sphere is inversion-closed (skips duplicate ``make_waves``)."""
+    if not all(hasattr(potentials, a) for a in ("q", "g", "live", "plan")):
+        return bool(potentials.waves(iq)[1])
+    q = np.asarray(potentials.q[iq], float)
+    twice = np.rint(2.0 * q).astype(np.int64)
+    if not bool(np.abs(2.0 * q - twice).max() < 1.0e-9):
+        return False
+    live = np.asarray(potentials.live[iq], bool)
+    real_idx = np.flatnonzero(live)
+    if len(real_idx) == 0:
+        return False
+    from common.gvec_fft_box import gvec_inversion_partner
+    g = np.where(live[:, None], np.asarray(potentials.g[iq].T), 0).astype(np.int64)
+    grid = tuple(int(x) for x in potentials.plan.fft_grid)
+    return bool(np.all(gvec_inversion_partner(g[real_idx], grid, require_complete=False, shift=twice) >= 0))
+
+
+def _empty(prep: "Preparation", rows, dtype=None):
     """Zero matrices for these q, real where all of them equal their opposites."""
-    return jnp.zeros((len(rows), prep.n_mu, prep.n_mu),
-                     np.float64 if prep.real[rows.start:rows.stop].all() else np.complex128,
-                     device=NamedSharding(prep.mesh, FACE))
+    dt = (np.float64 if prep.real[rows.start:rows.stop].all() else np.complex128) if dtype is None else dtype
+    return jnp.zeros((len(rows), prep.n_mu, prep.n_mu), dt, device=NamedSharding(prep.mesh, FACE))
 
 
 class Stack:
@@ -172,6 +210,8 @@ class Stack:
                 host_l.append(int(l_idx))
             else:
                 other_l.append(int(l_idx))
+        out_real = bool(self.prep.real[rows.start:rows.stop].all())
+        out_dtype = np.result_type(np.float64 if out_real else np.complex128, w_np.dtype)
         # Combine host-RAM rows in host threads whenever it saves H2D transfers (len(host_l) > len(w_np)
         # or multiple host rows mixed into <= as many outputs).
         if len(host_l) > 1 and len(host_l) >= len(w_np):
@@ -189,8 +229,6 @@ class Stack:
                         any_written = True
                 slot_maps_by_q.append(row_slots)
             if any_written:
-                out_real = bool(self.prep.real[rows.start:rows.stop].all())
-                out_dtype = np.result_type(np.float64 if out_real else np.complex128, w_np.dtype)
                 total = HostQStore.combine_slots_to_device(
                     slot_maps_by_q,
                     w_np[:, host_l],
@@ -199,20 +237,31 @@ class Stack:
                     sharding=NamedSharding(self.prep.mesh, FACE),
                 )
             else:
-                total = [_empty(self.prep, rows) for _ in range(len(w_np))]
+                total = [_empty(self.prep, rows, dtype=out_dtype) for _ in range(len(w_np))]
             rem = other_l
         else:
-            total = [_empty(self.prep, rows) for _ in range(len(w_np))]
+            total = [_empty(self.prep, rows, dtype=out_dtype) for _ in range(len(w_np))]
             rem = active
         if rem:
-            ops = algebra.face_ops(self.prep.mesh)
+            total_t = tuple(total)
+            n_out = len(total_t)
             for l_idx in rem:
                 x = self.get(l_idx, rows)
-                total = [
-                    ops.lin((1.0, t), (float(w_np[r, l_idx]), x), donate_first=True)
-                    if w_np[r, l_idx] != 0.0 else t
-                    for r, t in enumerate(total)
-                ]
+                w_col = np.ascontiguousarray(w_np[:, l_idx])
+                res_dt = jnp.result_type(total_t[0].dtype, w_col.dtype, x.dtype)
+                can_donate = (
+                    len({id(t) for t in total_t}) == n_out
+                    and all(
+                        t.dtype == res_dt
+                        and t is not x
+                        and getattr(getattr(t, "sharding", None), "spec", None) == FACE
+                        for t in total_t
+                    )
+                )
+                total_t = _spread_program(self.prep.mesh, n_out, donate=can_donate)(
+                    total_t, everywhere(w_col, self.prep.mesh), x,
+                )
+            total = list(total_t)
         return total
 
     def add(self, weights, rows, parts) -> None:
@@ -250,12 +299,25 @@ class Stack:
                 for sp in spills:
                     release_host_spill(sp)
             return
-        ops = algebra.face_ops(self.prep.mesh)
+        parts_t = tuple(parts)
+        n_parts = len(parts_t)
         for l_idx in active:
-            terms = [(1.0, self.get(l_idx, rows))] + [
-                (w_np[r, l_idx] * q, p) for r, p in enumerate(parts) if w_np[r, l_idx] != 0.0
-            ]
-            self.put(l_idx, rows, ops.lin(*terms, donate_first=True))
+            l_i = int(l_idx)
+            x = self.get(l_i, rows)
+            w_mat = np.ascontiguousarray(w_np[:, l_i, None] * q[None, :])
+            res_dt = jnp.result_type(x.dtype, w_mat.dtype, *(p.dtype for p in parts_t))
+            can_donate = (
+                x.dtype == res_dt
+                and not any(p is x for p in parts_t)
+                and getattr(getattr(x, "sharding", None), "spec", None) == FACE
+            )
+            self.put(
+                l_i,
+                rows,
+                _collect_program(self.prep.mesh, n_parts, donate=can_donate)(
+                    x, everywhere(w_mat, self.prep.mesh), parts_t,
+                ),
+            )
 
     def release(self) -> None:
         if self.store is not None:
@@ -366,7 +428,7 @@ class Preparation:
             with _bind_live_stages(meta):
                 with timing.section("forces.moments", announce=True, label="Forces: moments"):
                     stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
-                    self.lap("stored moments")
+                    self.lap("stored moments", *([stored.raw] if getattr(stored, "is_resident", False) else []))
                     self.potentials = bt.Potentials(self.crystal, op, wfn, meta, config,
                                                     zeta_source=zeta_source, mesh_xy=mesh_xy)
                     self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices (under TRS)
@@ -581,12 +643,13 @@ class Preparation:
                 v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
                 fixed = [potentials.fixed(iq) and bool(r)
                          for iq, r in zip(rows, algebra.real_matrices(v, mesh, bt._REAL_TOL))]
-                self.real[rows.start:rows.stop] = [f and potentials.waves(iq)[1] for iq, f in zip(rows, fixed)]
+                self.real[rows.start:rows.stop] = [f and _is_paired_q(potentials, iq) for iq, f in zip(rows, fixed)]
                 fixed_by_group.append(fixed)
                 if g_idx == 0:
                     first_v = v
                 else:
                     safe_delete_owned(v, coulomb.raw)
+        keep_real_fields = bool(all_trim and self.real.all() and int(self.wfn.nspinor) == 1)
         self.frame = Stack(self, 1, readonly_ok=True)
         if getattr(self, "_keep_handoff", False) and not getattr(self, "_handoff_defer_frame", False):
             self._frame_h_inv = Stack(self, 1, readonly_ok=True)
@@ -621,14 +684,18 @@ class Preparation:
                 for row in range(4 * self.n_sets):
                     self.closure.put(row, range(iq, iq + 1), moments[row:row + 1])
                 self.real[iq] = paired
-                f = f if jnp.iscomplexobj(f) else complex_rows(f, waves.partner, mesh)
-                if self.fields is None:                             # filled in place: a second copy may not fit
-                    self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
-                self.fields = update_q_span(self.fields, f, iq, mesh)
+                if not (keep_real_fields and not jnp.iscomplexobj(f)):
+                    f = f if jnp.iscomplexobj(f) else complex_rows(f, waves.partner, mesh)
+                if self.n_q == 1:
+                    self.fields = f
+                else:
+                    if self.fields is None:                             # filled in place: a second copy may not fit
+                        self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
+                    self.fields = update_q_span(self.fields, f, iq, mesh)
             self.frame.put(0, rows, frame["h_sub"])
             if getattr(self, "_frame_h_inv", None) is not None:
                 self._frame_h_inv.put(0, rows, frame["h_inv"])
-        if self.real.all() and int(self.wfn.nspinor) == 1:          # half the room, real products; spinors stay complex
+        if self.real.all() and int(self.wfn.nspinor) == 1 and jnp.iscomplexobj(self.fields):
             spec = getattr(getattr(self.fields, "sharding", None), "spec", ROWS)
             self.fields = real_rows_sharded_program(mesh, spec)(self.fields)
         self.lap("fields and closure moments", self.fields)

@@ -81,9 +81,9 @@ def _combine_program(mesh, conj: bool, mirrored: bool = False):
     return _compiled(mesh, local, (FACE, in_spec), ROWS)
 
 
-def combine(matrix, rows, mesh, *, conj: bool = False):
+def combine(matrix, rows, mesh, *, conj: bool = False, mirrored: bool = False):
     """``out[k, m] = sum_n A[k, m, n] rows[k, n]``, ``A`` = ``matrix`` or its conjugate."""
-    return _combine_program(mesh, conj)(matrix, rows)
+    return _combine_program(mesh, conj, mirrored=mirrored)(matrix, rows)
 
 
 @lru_cache(maxsize=2)
@@ -182,33 +182,40 @@ def parts(matrix, axis: int, mesh):
     return _parts_program(mesh, axis)(matrix)
 
 
-@lru_cache(maxsize=4)
-def _overlap_program(mesh):
+@lru_cache(maxsize=8)
+def _overlap_program(mesh, mirrored_right: bool = False):
     p = int(mesh.shape["x"])
+    right_spec = MIRRORED_ROWS if mirrored_right else ROWS
 
     def local(left, right):
         _, n_l, n_g = left.shape
-        n_r = right.shape[1]
-        width, starts = _wave_chunks(n_g, float(left.dtype.itemsize) * 3.0 * p * (n_l + 2 * n_r))
+        n_r_cols = int(right.shape[1]) if mirrored_right else p * int(right.shape[1])
+        r_mem = n_r_cols if mirrored_right else 2 * n_r_cols
+        width, starts = _wave_chunks(n_g, float(left.dtype.itemsize) * 3.0 * (p * n_l + r_mem))
+        out_dtype = jnp.result_type(left.dtype, right.dtype)
 
         def one_k(args):
             a, b = args
             def add(total, start):
                 x, y = (lax.dynamic_slice_in_dim(t, start, width, axis=1) for t in (a, b))
                 x = lax.all_gather(x, "y", axis=0, tiled=True)
-                return total + jnp.conj(x) @ _mirrored(y, p).T, None
-            return lax.scan(add, jnp.zeros((p * n_l, p * n_r), left.dtype), starts, unroll=1)[0]
+                y_m = y if mirrored_right else _mirrored(y, p)
+                return total + jnp.conj(x) @ y_m.T, None
+            return lax.scan(add, jnp.zeros((p * n_l, n_r_cols), out_dtype), starts, unroll=1)[0]
         return lax.map(one_k, (_padded(left, width), _padded(right, width)))
-    return _compiled(mesh, local, (ROWS, ROWS), FACE)
+    return _compiled(mesh, local, (ROWS, right_spec), FACE)
 
 
-def overlaps(left, right, mesh):
-    """``A[k, m, n] = <left_m | right_n>``."""
-    return _overlap_program(mesh)(left, right)
+def overlaps(left, right, mesh, *, mirrored_right: bool = False):
+    """``A[k, m, n] = <left_m | right_n>`` (``right`` on ``MIRRORED_ROWS`` when ``mirrored_right=True``)."""
+    return _overlap_program(mesh, mirrored_right=mirrored_right)(left, right)
 
 
-def project_out_rows(x, basis, mesh):
+def project_out_rows(x, basis, mesh, *, mirrored_basis=None):
     """Remove the projection of ``ROWS`` ``x`` onto orthonormal ``ROWS`` ``basis``."""
+    if mirrored_basis is not None:
+        ov = overlaps(x, mirrored_basis, mesh, mirrored_right=True)
+        return x - combine(ov, mirrored_basis, mesh, conj=True, mirrored=True)
     return x - combine(overlaps(x, basis, mesh), basis, mesh, conj=True)
 
 

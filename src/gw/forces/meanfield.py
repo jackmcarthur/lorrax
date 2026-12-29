@@ -60,14 +60,55 @@ class Slope:
 # Programs on rows
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=2)
-def _hamiltonian_program(mesh, plan):
+@lru_cache(maxsize=4)
+def _hamiltonian_program(mesh, plan, cap_bytes: int = 128 << 20):
     from psp.dft_operators import apply_H_k_streamed
 
     def local(rows, kinetic, v, g, k_crys, live, pack):
         psi = rows.reshape(rows.shape[0], rows.shape[1], -1, g.shape[1])
-        return apply_H_k_streamed(psi, g, k_crys, live, v, pack, plan, T_diag=kinetic).reshape(rows.shape)
+        return apply_H_k_streamed(
+            psi, g, k_crys, live, v, pack, plan, T_diag=kinetic, cap_bytes=cap_bytes,
+        ).reshape(rows.shape)
     return _compiled(mesh, local, (ROWS, *([REP] * 6)), ROWS)
+
+
+@lru_cache(maxsize=2)
+def _hamiltonian_dense_program(mesh, plan):
+    """Dense-``Z`` Hamiltonian hoisting ``V_NL`` ONCE outside the ``vector_batch=32`` FFT loop."""
+    from psp.dft_operators import _apply_H_k_dense_body
+
+    def local(rows, kinetic, v, g, live, z_dense, pack):
+        psi = rows.reshape(rows.shape[0], rows.shape[1], -1, g.shape[1])
+        return _apply_H_k_dense_body(
+            psi, g, live, v, z_dense, pack, kinetic, sphere_tx=plan,
+        ).reshape(rows.shape)
+    return _compiled(mesh, local, (ROWS, *([REP] * 6)), ROWS)
+
+
+def _merge_ket_pairs(pairs, occupied=None) -> list[tuple]:
+    """Group ``(orbitals, chi)`` pairs sharing the exact same ``orbitals.rows`` by summing ``chi``.
+
+    Returns ``[(rep_orbitals, chi_or_sum, owned), ...]`` in first-seen order without mutating
+    caller arrays.  ``owned=True`` flags newly created sums for deterministic cleanup.
+    """
+    from common.host_spill import safe_delete
+    order: list[tuple[int, tuple]] = []
+    groups: dict[tuple[int, tuple], list] = {}
+    for orb, chi in pairs:
+        key = (id(orb.rows), tuple(int(s) for s in np.shape(chi)))
+        if key not in groups:
+            order.append(key)
+            groups[key] = [orb, chi, False]
+        else:
+            entry = groups[key]
+            if orb is occupied:
+                entry[0] = orb
+            prev, prev_owned = entry[1], entry[2]
+            entry[1] = prev + chi
+            entry[2] = True
+            if prev_owned:
+                safe_delete(prev)
+    return [tuple(groups[k]) for k in order]
 
 
 @lru_cache(maxsize=2)
@@ -253,7 +294,9 @@ class MeanField:
         kinetic = [kinetic_diagonal(g_k, k_c, wfn.bdot, live)
                    for g_k, k_c, live in zip(g, k, spheres.live)]
         grid_max = tuple(int(m) for m in np.max(np.abs(g), axis=(0, 1))) if g.size else (0, 0, 0)
-        self.vnl_pack = build_vnl_streaming_pack(self.setup, mesh=self.prep.mesh, grid_max=grid_max)
+        self.vnl_pack = build_vnl_streaming_pack(self.setup, mesh=self.prep.mesh, grid_max=grid_max, g_int=g)
+        self._z_dense_cache = None
+        self._dense_z_cap_bytes: int | None = None
         self.kinetic, self.live = put(jnp.stack(kinetic)), put(spheres.live)
         #: Close to ``(H - e)^-1`` for short waves, and never large; for rows of any orbitals.
         self.short_waves = put(np.tile(np.where(spheres.live, 1.0 / (np.stack(kinetic) + 1.0), 0.0),
@@ -295,12 +338,81 @@ class MeanField:
         )
         self.inverse = _inverse_program(prep.mesh)(self.occupied.rows, self.kinetic, self.live)
 
+    def _resolve_vnl_stage_plan(self) -> tuple[bool, int]:
+        """Latch dense-Z eligibility and streaming cap once per stage burst (cleared by ``rest()``).
+
+        Avoids calling ``memory.room_or_none(bucketed=True)`` (BFC stats + cross-rank collective)
+        on every CG iteration when dense ``Z`` does not fit, and prevents mid-CG cap flips.
+        """
+        from lxkit import memory
+        from psp.vnl_ops import VNLStreamingPack, _quantize_vnl_stream_cap_bytes
+
+        override = getattr(self, "_dense_z_cap_bytes", None)
+        latched = getattr(self, "_vnl_stage_plan", None)
+        if latched is not None and latched[0] == override:
+            return latched[1], latched[2]
+
+        pack = getattr(self, "vnl_pack", None)
+        g_arr = getattr(self, "g", None)
+        has_pack = (
+            self.mesh is not None
+            and isinstance(pack, VNLStreamingPack)
+            and int(pack.total_R) > 0
+            and g_arr is not None
+            and getattr(g_arr, "ndim", 0) >= 2
+        )
+        avail = memory.room_or_none(bucketed=True)
+        if avail is None:
+            avail = getattr(self.prep, "device_budget", None)
+        if not has_pack:
+            can_dense = False
+        else:
+            z_bytes = int(g_arr.shape[0]) * int(pack.total_R) * int(g_arr.shape[1]) * 16
+            if override is not None:
+                can_dense = z_bytes <= int(override)
+            elif avail is None:
+                can_dense = z_bytes <= (256 << 20)
+            elif float(avail) <= 0.0:
+                can_dense = False
+            else:
+                can_dense = z_bytes <= min(int(0.08 * float(avail)), 4 << 30)
+        cap = _quantize_vnl_stream_cap_bytes(
+            room_bytes=avail,
+            budget_bytes=getattr(self.prep, "device_budget", None),
+        )
+        self._vnl_stage_plan = (override, can_dense, cap)
+        return can_dense, cap
+
+    def _can_cache_dense_z(self) -> bool:
+        """True when all-k device-only dense ``Z`` fits comfortably within budget (0 B host RAM)."""
+        can_dense, _ = self._resolve_vnl_stage_plan()
+        return can_dense
+
+    def _get_dense_z(self):
+        """Lazily build device-only dense ``Z`` on GPU when within budget (0 B host RAM), else ``None``."""
+        cached = getattr(self, "_z_dense_cache", None)
+        if cached is not None and not cached.is_deleted():
+            return cached
+        if not self._can_cache_dense_z():
+            return None
+        from psp.vnl_ops import build_vnl_dense_z_from_pack
+        z_dev = build_vnl_dense_z_from_pack(
+            self.g, self.k_crys, self.live, self.vnl_pack, mesh=self.mesh)
+        self._z_dense_cache = z_dev
+        return z_dev
+
     def rest(self) -> None:
-        """No-op: ``vnl_pack`` is compact O(n_species + n_atoms) and stays resident across stages."""
+        """Delete transient device-only dense ``Z`` cache while keeping compact ``vnl_pack`` resident."""
+        from common.host_spill import safe_delete
+        z_dev = getattr(self, "_z_dense_cache", None)
+        self._z_dense_cache = None
+        self._vnl_stage_plan = None
+        safe_delete(z_dev)
 
     def release(self) -> None:
-        """Release ``vnl_pack`` device leaves cleanly without disturbing ``self.setup`` buffers."""
+        """Release transient dense ``Z`` and ``vnl_pack`` device leaves cleanly."""
         from common.host_spill import safe_delete
+        self.rest()
         pack, self.vnl_pack = self.vnl_pack, None
         if pack is None:
             return
@@ -312,7 +424,12 @@ class MeanField:
 
     def hamiltonian(self, rows):
         """``H`` on rows, energies as in the WFN."""
-        return _hamiltonian_program(self.mesh, self.plan)(
+        z_dense = self._get_dense_z()
+        if z_dense is not None:
+            return _hamiltonian_dense_program(self.mesh, self.plan)(
+                rows, self.kinetic, self.v_ks, self.g, self.live, z_dense, self.vnl_pack)
+        _, cap = self._resolve_vnl_stage_plan()
+        return _hamiltonian_program(self.mesh, self.plan, cap)(
             rows, self.kinetic, self.v_ks, self.g, self.k_crys, self.live, self.vnl_pack)
 
     def shifted(self, rows, orbitals: Orbitals):
@@ -366,57 +483,97 @@ class MeanField:
 
     # -- The response -----------------------------------------------------------
 
-    def empty(self, x):
+    def empty(self, x, *, mirrored_basis=None):
         """The part of rows outside the occupied states."""
-        return project_out_rows(x, self.occupied.rows, self.mesh)
+        return project_out_rows(x, self.occupied.rows, self.mesh, mirrored_basis=mirrored_basis)
 
     def relax(self, rhs, local, xc) -> jax.Array:
         """The orbitals ``z_i`` that carry the response of the occupied ones."""
+        from common.host_spill import safe_delete
+        from lxkit import memory
+        from .bands import _maybe_mirror_rows
+
         def feedback(weight, extra=0.0):
             hartree, exchange = self.kernel(weight)
             more = self.kernel(extra)[1] if np.any(extra) else 0.0
             return self.on(self.scale * (hartree + exchange + more), self.occupied)
 
-        def apply(x):
-            return self.empty(self.shifted(x, self.occupied) + feedback(self.density(self.occupied, x)))
-        source = feedback(local, xc)
-        z, steps = conjugate_gradients(
-            apply, -1.0 * self.empty(source if rhs is None else rhs + source),
-            lambda r: self.empty(r * self.inverse), self.mesh, what="response of the occupied orbitals")
+        room = memory.room_or_none(bucketed=True)
+        if room is None:
+            room = getattr(self.prep, "device_budget", None)
+        mir_occ = _maybe_mirror_rows(self.occupied.rows, self.mesh, room)
+        try:
+            def apply(x):
+                return self.empty(
+                    self.shifted(x, self.occupied) + feedback(self.density(self.occupied, x)),
+                    mirrored_basis=mir_occ,
+                )
+            source = feedback(local, xc)
+            z, steps = conjugate_gradients(
+                apply, -1.0 * self.empty(source if rhs is None else rhs + source, mirrored_basis=mir_occ),
+                lambda r: self.empty(r * self.inverse, mirrored_basis=mir_occ), self.mesh,
+                what="response of the occupied orbitals")
+        finally:
+            if mir_occ is not None:
+                safe_delete(mir_occ)
         self.prep.receipt.setdefault("response_steps", []).append(steps)
         return z
 
     def force(self, slope: Slope, *, symmetrize: bool = True) -> np.ndarray:
         """``dE/dR`` ``(n_at, 3)`` in Ry / bohr, atoms as in the WFN."""
+        from common.host_spill import safe_delete
         from psp.ionic_gspace import ionic_gradient
         wfn, n_r = self.prep.wfn, int(np.prod(self.grid))
         local = np.zeros(n_r) + slope.local
-        for orbitals, chi in slope.pairs:
-            local = local + self.density(orbitals, chi)
-        z = self.relax(slope.rhs, local, np.zeros(n_r) + slope.xc)
-        local, pairs = local + self.density(self.occupied, z), [*slope.pairs, (self.occupied, z)]
-        # The core charge moves with the atoms too and is seen through the xc potential.
-        core = np.asarray(self.kernel(local + slope.xc)[1]).reshape(-1) + slope.core
-        out = ionic_gradient(wfn, self.species, self.grid, local.reshape(self.grid), core.reshape(self.grid),
-                             truncation_2d=self.slab)
-        if self.other is not None:
-            weight = np.zeros(self.grid) + np.reshape(slope.start, self.grid if np.ndim(slope.start) else ())
-            for species, sign in ((self.other, 1.0), (self.species, -1.0)):
-                out += sign * ionic_gradient(wfn, species, self.grid, weight, None, truncation_2d=self.slab)
-        from psp.vnl_ops import vnl_projector_gradient_streamed_program
-        n_atoms = int(self.setup.atom_tau.shape[0])
-        nonlocal_ = np.zeros((n_atoms, 3)) + slope.projector
-        grad_vnl = vnl_projector_gradient_streamed_program(self.mesh, mode="vnl")
-        for orbitals, chi in pairs:
-            nonlocal_ = nonlocal_ + np.asarray(here(grad_vnl(
-                orbitals.rows, chi, self.g, self.k_crys, self.live, self.vnl_pack)))
-        # Projector tables run by species, inside a species as the WFN.
-        kinds, types = np.asarray(self.setup.atom_z), np.asarray(wfn.atom_types, int)
-        for kind in np.unique(kinds):
-            out[types == kind] += nonlocal_[kinds == kind]
-        if symmetrize and int(wfn.ntran) > 1:
-            return symmetrized(out, wfn, self.prep.sym, self.grid)
-        return out
+        merged_slope = _merge_ket_pairs(slope.pairs, occupied=self.occupied)
+        owned_temps: list = [chi for _, chi, owned in merged_slope if owned]
+        z = None
+        try:
+            for orbitals, chi, _ in merged_slope:
+                local = local + self.density(orbitals, chi)
+            z = self.relax(slope.rhs, local, np.zeros(n_r) + slope.xc)
+            local = local + self.density(self.occupied, z)
+            merged_all = _merge_ket_pairs(
+                [(orb, chi) for orb, chi, _ in merged_slope] + [(self.occupied, z)],
+                occupied=self.occupied,
+            )
+            for _, chi, owned in merged_all:
+                if owned:
+                    owned_temps.append(chi)
+            # The core charge moves with the atoms too and is seen through the xc potential.
+            core = np.asarray(self.kernel(local + slope.xc)[1]).reshape(-1) + slope.core
+            out = ionic_gradient(wfn, self.species, self.grid, local.reshape(self.grid), core.reshape(self.grid),
+                                 truncation_2d=self.slab)
+            if self.other is not None:
+                weight = np.zeros(self.grid) + np.reshape(slope.start, self.grid if np.ndim(slope.start) else ())
+                for species, sign in ((self.other, 1.0), (self.species, -1.0)):
+                    out += sign * ionic_gradient(wfn, species, self.grid, weight, None, truncation_2d=self.slab)
+            n_atoms = int(self.setup.atom_tau.shape[0])
+            nonlocal_ = np.zeros((n_atoms, 3)) + slope.projector
+            z_dense = self._get_dense_z()
+            if z_dense is not None:
+                from psp.vnl_ops import vnl_projector_gradient_dense_pack_program
+                grad_dense = vnl_projector_gradient_dense_pack_program(self.mesh)
+                for orbitals, chi, _ in merged_all:
+                    nonlocal_ = nonlocal_ + np.asarray(here(grad_dense(
+                        orbitals.rows, chi, z_dense, self.g, self.k_crys, self.vnl_pack)))
+            else:
+                from psp.vnl_ops import vnl_projector_gradient_streamed_program
+                _, cap = self._resolve_vnl_stage_plan()
+                grad_vnl = vnl_projector_gradient_streamed_program(self.mesh, mode="vnl", cap_bytes=cap)
+                for orbitals, chi, _ in merged_all:
+                    nonlocal_ = nonlocal_ + np.asarray(here(grad_vnl(
+                        orbitals.rows, chi, self.g, self.k_crys, self.live, self.vnl_pack)))
+            # Projector tables run by species, inside a species as the WFN.
+            kinds, types = np.asarray(self.setup.atom_z), np.asarray(wfn.atom_types, int)
+            for kind in np.unique(kinds):
+                out[types == kind] += nonlocal_[kinds == kind]
+            if symmetrize and int(wfn.ntran) > 1:
+                return symmetrized(out, wfn, self.prep.sym, self.grid)
+            return out
+        finally:
+            safe_delete(*owned_temps)
+            self.rest()
 
 
 def symmetrized(vectors, wfn, sym, grid) -> np.ndarray:

@@ -366,18 +366,21 @@ def test_meanfield_hamiltonian_and_force_streamed_parity(
 
     mf = _construct_real_meanfield(monkeypatch, mesh, setup, spheres, v_scf, occ_orb)
 
-    # Structural assertions (c): no legacy dense _z_host / _z / z, compact vnl_pack with exact grid_max.
+    # Structural assertions (c): no legacy host _z_host / _z / z, compact vnl_pack with host-verified use_eigts.
     assert not hasattr(mf, "_z_host")
     assert not hasattr(mf, "_z")
     assert not hasattr(meanfield.MeanField, "z")
     assert not hasattr(head.Cell, "_tables")
     assert isinstance(mf.vnl_pack, vnl_ops.VNLStreamingPack)
+    assert mf.vnl_pack.use_eigts is True
+    assert mf._z_dense_cache is None
     expected_gmax = tuple(int(m) for m in np.max(np.abs(spheres.g), axis=(0, 1)))
     assert mf.vnl_pack.eigts_half == expected_gmax
 
-    # rest() must be a no-op keeping vnl_pack resident.
+    # rest() drops transient dense Z while keeping vnl_pack resident.
     mf.rest()
     assert mf.vnl_pack is not None
+    assert mf._z_dense_cache is None
 
     # Dense Z reference for hamiltonian.
     z_dense = np.stack([
@@ -401,8 +404,19 @@ def test_meanfield_hamiltonian_and_force_streamed_parity(
         for ik in range(n_k)
     ])
     h_got = np.asarray(mf.hamiltonian(test_rows))
+    assert mf._z_dense_cache is not None
     assert np.max(np.abs(h_ref)) > 0.1
     np.testing.assert_allclose(h_got, h_ref, atol=1e-13, rtol=1e-13)
+    # rest() frees transient device-only dense Z immediately while keeping vnl_pack resident.
+    z_prev = mf._z_dense_cache
+    mf.rest()
+    assert mf._z_dense_cache is None and z_prev.is_deleted() and mf.vnl_pack is not None
+    # Forced streaming fallback matches dense Z cache to < 1e-13.
+    mf._dense_z_cap_bytes = 0
+    h_streamed = np.asarray(mf.hamiltonian(test_rows))
+    assert mf._z_dense_cache is None
+    np.testing.assert_allclose(h_streamed, h_ref, atol=1e-13, rtol=1e-13)
+    mf._dense_z_cap_bytes = None
     # Padded G columns must be strictly zero.
     for ik in range(n_k):
         pad_cols = ~spheres.live[ik]
@@ -870,19 +884,23 @@ def test_cell_init_and_follow_streamed_vs_dense_z_dz(
     cell.slope = slopes.copy()
 
     prod_count = [0]
-    vel_axes = []
-    orig_prod, orig_vel = cell._product, cell.velocity
+    fused_follow_calls = [0]
+    orig_prod = cell._product
+    orig_fused_follow = head.vnl_follow_velocity_and_gradient_program
 
     def _spy_prod(a, b, **kw):
         prod_count[0] += 1
         return orig_prod(a, b, **kw)
 
-    def _spy_vel(rows_in, *, axis=None):
-        vel_axes.append(axis)
-        return orig_vel(rows_in, axis=axis)
+    def _spy_fused_follow(*a, **kw):
+        fn = orig_fused_follow(*a, **kw)
+        def _wrap(*args, **kwargs):
+            fused_follow_calls[0] += 1
+            return fn(*args, **kwargs)
+        return _wrap
 
     cell._product = _spy_prod
-    cell.velocity = _spy_vel
+    monkeypatch.setattr(head, "vnl_follow_velocity_and_gradient_program", _spy_fused_follow)
 
     n_g_tot = spins * spheres.g.shape[1]
     back = NS(
@@ -894,7 +912,7 @@ def test_cell_init_and_follow_streamed_vs_dense_z_dz(
     cell.follow(back, slope)
 
     # Verify exact execution paths!
-    assert vel_axes == [0, 1, 2]                                    # single-axis D=2 velocity calls only
+    assert fused_follow_calls[0] == 1                               # single fused 3-axis (Z, dZ_xyz) pass!
     if compressed:
         assert svd_combine_calls[0] == len(nu)
         assert prod_count[0] == 3 * 4                               # 3 * n_keep GEMMs

@@ -471,7 +471,7 @@ def closure_orbital_pull_bytes(
     """Peak per-device working bytes of :func:`closure_orbital_pull` for one orbital micro-batch + atom batch."""
     n_r = int(np.prod(grid))
     p_ch = 1 if real_gamma else 2 * int(spins)
-    fft_tape = 16 * (10 if real_gamma else 20) * btm.N_ORB * int(spins) * n_r
+    fft_tape = (8 if real_gamma else 16) * 10 * btm.N_ORB * int(spins) * n_r
     atom_batch = 4 * 8 * (2 * p_ch) * int(n_atoms) * (int(n_s) + int(n_x) * int(rank)) * int(n_batch)
     return int(fft_tape + atom_batch)
 
@@ -567,9 +567,9 @@ def closure_orbital_pull_program(
 
         hoisted_base = None
         if proj_mode == "sharded_hoisted":
-            ic, pc, bc, cc, nc = proj_t
+            ic, pc, bc, cc, nc, cov = proj_t
             ag = lambda x: lax.all_gather(x, ("x", "y"), axis=0, tiled=True)
-            hoisted_base = (ag(ic), None if real_gamma else ag(pc), ag(cc), ag(nc))
+            hoisted_base = (ag(ic), None if real_gamma else ag(pc), ag(cc), ag(nc), cov)
             beta_init = ag(bc)
         elif proj_mode in ("sharded_stream", "replicated"):
             beta_init = proj_t[2]
@@ -587,10 +587,17 @@ def closure_orbital_pull_program(
             ))
             ch_sched = (tg_chunks, *ch_meta)
 
+        even_rg = bool(real_gamma and n >= 2 and micro_batch is None)
         few = tile_units(
-            16.0 * (10 if real_gamma else 20) * btm.N_ORB * spins * n_r,
-            n, balanced=True, cap_bytes=static_cap_bytes(0.25),
+            (8.0 if real_gamma else 16.0) * 10.0 * btm.N_ORB * spins * n_r,
+            n,
+            floor=(2 if even_rg else 1),
+            balanced=True,
+            multiple=(2 if even_rg else 1),
+            cap_bytes=static_cap_bytes(0.25),
         )
+        if even_rg and (few % 2 == 1) and few < n:
+            few = min(n, few + 1)
         if micro_batch is not None:
             few = max(1, min(few, int(micro_batch)))
         at_index = at_pos = at_basis = None
@@ -621,8 +628,13 @@ def closure_orbital_pull_program(
             n_x = int(b.shape[1])
             bytes_per_orb_at = 4.0 * 8.0 * (2.0 * p_ch) * n_at_g * (n_s + n_x * rank)
             max_b_mem = tile_units(max(1.0, bytes_per_orb_at), n, cap_bytes=static_cap_bytes(0.15))
-            cap_b = max(1, min(int(max_batch), max_b_mem))
-            few = min(few, cap_b)
+            min_b = 2 if (even_rg and int(max_batch) >= 2) else 1
+            cap_b = max(min_b, min(int(max_batch), max_b_mem))
+            if few > cap_b:
+                few = cap_b
+                if even_rg and (few % 2 == 1) and few > 2:
+                    few -= 1
+            cap_b = max(few, cap_b)
             n_micro_tot = -(-n // few)
             max_sub = max(1, cap_b // few)
             n_wide = -(-n_micro_tot // max_sub)
@@ -686,11 +698,11 @@ def closure_orbital_pull_program(
             def _eval_g(c_m, e_m, v_in, beta_in):
                 c_r = c_m.reshape(few, spins, n_g_orb)
                 if proj_mode == "sharded_hoisted":
-                    ig, pg, cg, ng = hoisted_base
+                    ig, pg, cg, ng, cov = hoisted_base
                     return bto.orbital_functions_sharded(
                         c_r, ix, k, e_m, g_cart, cart, v_in, None,
                         plan=plan, real_gamma=real_gamma, a_chunk=a_chunk,
-                        hoisted_proj=(ig, pg, beta_in, cg, ng),
+                        hoisted_proj=(ig, pg, beta_in, cg, ng, cov),
                     )
                 if proj_mode == "sharded_stream":
                     return bto.orbital_functions_sharded(
@@ -742,11 +754,11 @@ def closure_orbital_pull_program(
             def _eval_phi_raw(c_m, e_m, v_in, beta_in):
                 c_r = c_m.reshape(few, spins, n_g_orb)
                 if proj_mode == "sharded_hoisted":
-                    ig, pg, cg, ng = hoisted_base
+                    ig, pg, cg, ng, cov = hoisted_base
                     return bto.orbital_phi_sharded(
                         c_r, ix, k, e_m, g_cart, cart, v_in, None,
                         plan=plan, real_gamma=real_gamma, a_chunk=a_chunk,
-                        hoisted_proj=(ig, pg, beta_in, cg, ng),
+                        hoisted_proj=(ig, pg, beta_in, cg, ng, cov),
                     )
                 if proj_mode == "sharded_stream":
                     return bto.orbital_phi_sharded(
@@ -787,7 +799,8 @@ def closure_orbital_pull_program(
                     return jax.value_and_grad(_atom_energy, argnums=(0, 1, 2))(phi_b, b, c)
 
                 # atoms_sharded=True: exchange phi across ("x", "y") OUTSIDE value_and_grad,
-                # run strictly local P-chunked scan over chunks of size n_batch (<= 66 MB peak at any P).
+                # re-chunk P * n_batch into chunks of <= max_batch (1 chunk with 0 lax.scan when
+                # P * n_batch <= max_batch!), and hoist right_own OUTSIDE value_and_grad / checkpoint!
                 if p_sz > 1:
                     phi_own = all_to_all(phi_b, ("x", "y"), split_axis=0, concat_axis=3, tiled=True)
                     e_all = lax.all_gather(e_b, ("x", "y"), axis=0, tiled=True)
@@ -795,49 +808,73 @@ def closure_orbital_pull_program(
                 else:
                     phi_own, e_all, w_all = phi_b, e_b, w_b
                 n_own_at = int(at_basis.shape[0])
-                # Captured outside _atom_energy_sharded: retains outer jax.jvp tangent wrt e_w_in
-                # while treated as constant wrt inner value_and_grad argnums=(0, 1, 2).
-                phi_chunks_fixed = jnp.moveaxis(
-                    phi_own.reshape(n_own_at, p_ch, 2, p_sz, n_batch, n_s), 3, 0)
-                e_chunks = e_all.reshape(p_sz, n_batch)
-                w_chunks = w_all.reshape(p_sz, n_batch)
+                n_tot_o = p_sz * n_batch
+                o_cap = max(1, min(int(max_batch), n_tot_o))
+                n_och = -(-n_tot_o // o_cap)
+                o_chunk = -(-n_tot_o // n_och)
+                pad_o = n_och * o_chunk - n_tot_o
 
-                def _atom_energy_sharded(phi_arg, b_arg, c_arg):
-                    phi_arg_chunks = jnp.moveaxis(
-                        phi_arg.reshape(n_own_at, p_ch, 2, p_sz, n_batch, n_s), 3, 0)
+                if n_och == 1:
+                    right_own = lax.map(lambda x: jnp.einsum("puns,xs,sr->punxr", *x), (phi_own, b, at_basis))
 
-                    def _p_chunk(acc_v, ch_args):
-                        phi_c, phi_fix_c, e_c, w_c = ch_args
-                        d_c = btm._pair_coefficients(e_ref - e_c)
-
-                        def _one_atom(atom_args):
-                            pa, pfa, ba, bfa, ca, ha, basa = atom_args
-                            ra = jnp.einsum("puns,xs,sr->punxr", pfa, bfa, basa)
-                            return atom_closure_value(pa, ra, ba, ca, ha, d_c)
-
+                    def _atom_energy_sharded_1(phi_arg, b_arg, c_arg):
+                        d_all = btm._pair_coefficients(e_ref - e_all)
                         on_atoms = lax.map(
-                            jax.checkpoint(_one_atom, policy=jax.checkpoint_policies.dots_saveable),
-                            (phi_c, phi_fix_c, b_arg, b, c_arg, half, at_basis),
+                            jax.checkpoint(
+                                lambda x: atom_closure_value(*x, d_all),
+                                policy=jax.checkpoint_policies.dots_saveable,
+                            ),
+                            (phi_arg, right_own, b_arg, c_arg, half),
                         )
-                        return acc_v + jnp.sum(w_c * (jnp.sum(on_atoms, axis=0) / float(n_r ** 2))), None
+                        return jnp.sum(w_all * (jnp.sum(on_atoms, axis=0) / float(n_r ** 2)))
 
-                    if p_sz == 1:
-                        val_tot, _ = _p_chunk(
+                    atom_val, (phi_bar_own, b_bar_own, c_bar_own) = jax.value_and_grad(
+                        _atom_energy_sharded_1, argnums=(0, 1, 2)
+                    )(phi_own, b, c)
+                else:
+                    phi_pad = (
+                        jnp.pad(phi_own, ((0, 0), (0, 0), (0, 0), (0, pad_o), (0, 0)))
+                        if pad_o > 0 else phi_own
+                    )
+                    e_pad = jnp.pad(e_all, (0, pad_o)) if pad_o > 0 else e_all
+                    w_pad = jnp.pad(w_all, (0, pad_o)) if pad_o > 0 else w_all
+                    phi_chunks_fixed = jnp.moveaxis(
+                        phi_pad.reshape(n_own_at, p_ch, 2, n_och, o_chunk, n_s), 3, 0)
+                    e_chunks = e_pad.reshape(n_och, o_chunk)
+                    w_chunks = w_pad.reshape(n_och, o_chunk)
+                    right_chunks = lax.map(
+                        lambda pc: lax.map(lambda x: jnp.einsum("puns,xs,sr->punxr", *x), (pc, b, at_basis)),
+                        phi_chunks_fixed,
+                    )
+
+                    def _atom_energy_sharded_n(phi_arg, b_arg, c_arg):
+                        phi_arg_chunks = jnp.moveaxis(
+                            phi_arg.reshape(n_own_at, p_ch, 2, n_och, o_chunk, n_s), 3, 0)
+
+                        def _o_chunk(acc_v, ch_args):
+                            phi_c, right_c, e_c, w_c = ch_args
+                            d_c = btm._pair_coefficients(e_ref - e_c)
+                            on_atoms = lax.map(
+                                jax.checkpoint(
+                                    lambda x: atom_closure_value(*x, d_c),
+                                    policy=jax.checkpoint_policies.dots_saveable,
+                                ),
+                                (phi_c, right_c, b_arg, c_arg, half),
+                            )
+                            return acc_v + jnp.sum(w_c * (jnp.sum(on_atoms, axis=0) / float(n_r ** 2))), None
+
+                        val_tot, _ = lax.scan(
+                            _o_chunk,
                             jnp.asarray(0.0, dtype=jnp.float64),
-                            (phi_arg_chunks[0], phi_chunks_fixed[0], e_chunks[0], w_chunks[0]),
+                            (phi_arg_chunks, right_chunks, e_chunks, w_chunks),
+                            unroll=1,
                         )
                         return val_tot
-                    val_tot, _ = lax.scan(
-                        _p_chunk,
-                        jnp.asarray(0.0, dtype=jnp.float64),
-                        (phi_arg_chunks, phi_chunks_fixed, e_chunks, w_chunks),
-                        unroll=1,
-                    )
-                    return val_tot
 
-                atom_val, (phi_bar_own, b_bar_own, c_bar_own) = jax.value_and_grad(
-                    _atom_energy_sharded, argnums=(0, 1, 2)
-                )(phi_own, b, c)
+                    atom_val, (phi_bar_pad, b_bar_own, c_bar_own) = jax.value_and_grad(
+                        _atom_energy_sharded_n, argnums=(0, 1, 2)
+                    )(phi_pad, b, c)
+                    phi_bar_own = phi_bar_pad[:, :, :, :n_tot_o, :] if pad_o > 0 else phi_bar_pad
                 phi_bar_b = (
                     all_to_all(phi_bar_own, ("x", "y"), split_axis=3, concat_axis=0, tiled=True)
                     if p_sz > 1 else phi_bar_own

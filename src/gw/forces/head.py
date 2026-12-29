@@ -34,7 +34,12 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common import collectives
 
-from psp.vnl_ops import vnl_projector_gradient_streamed_program
+from psp.vnl_ops import (
+    _VNL_STREAM_CAP_BYTES,
+    _quantize_vnl_stream_cap_bytes,
+    vnl_follow_velocity_and_gradient_program,
+    vnl_projector_gradient_streamed_program,
+)
 from vcoul import minibz_cell_nodes as cell_nodes
 
 from ..band_tail_crystal import everywhere, here
@@ -212,32 +217,55 @@ def _select_program(mesh, shape: tuple):
 # ---------------------------------------------------------------------------
 
 @lru_cache(maxsize=8)
-def _velocity_program(mesh, axis: int | None = None):
-    """LorraX's ``dH/dk`` on rows: 3-tuple for ``axis=None``, or single axis ``0/1/2``."""
+def _velocity_program_cached(mesh, all_axes: bool, cap_bytes: int):
+    """LorraX's ``dH/dk`` on rows: 3-tuple (``all_axes=True``) or dynamic-axis single axis (``all_axes=False``)."""
     from psp.dft_operators import apply_kinetic_velocity_to_ket
-    from psp.vnl_ops import apply_vnl_velocity_streamed
+    from psp.vnl_ops import _apply_vnl_streamed_core_one_k
 
-    if axis is not None and (isinstance(axis, bool) or int(axis) not in (0, 1, 2)):
-        raise ValueError(f"_velocity_program: axis must be None or 0/1/2; got {axis!r}")
-    axis_i = None if axis is None else int(axis)
+    if all_axes:
+        def local_all(rows, g, k, live, pack):
+            def one(args):
+                c, g_k, k_k, live_k = args
+                psi = c.reshape(len(c), -1, len(g_k))
+                live_f = jnp.asarray(live_k, dtype=jnp.float64)
+                kin = apply_kinetic_velocity_to_ket(psi, g_k, k_k, pack.B) * live_f
+                vnl = _apply_vnl_streamed_core_one_k(
+                    psi, g_k, k_k, live_f, pack, basis_mode="vel_all", axis=0, cap_bytes=cap_bytes)
+                return (kin + vnl).reshape(3, *c.shape)
+            moved = lax.map(one, (rows, g, k, live))
+            return tuple(moved[:, a] for a in range(3))
+        return _compiled(mesh, local_all, (ROWS, *([REP] * 4)), (ROWS, ROWS, ROWS))
 
-    def local(rows, g, k, live, pack):
+    def local_axis(rows, g, k, live, pack, axis_idx):
         def one(args):
             c, g_k, k_k, live_k = args
             psi = c.reshape(len(c), -1, len(g_k))
             live_f = jnp.asarray(live_k, dtype=jnp.float64)
-            if axis_i is None:
-                kin = apply_kinetic_velocity_to_ket(psi, g_k, k_k, pack.B) * live_f
-                vnl = apply_vnl_velocity_streamed(psi, g_k, k_k, live_f, pack, axis=None)
-                return (kin + vnl).reshape(3, *c.shape)
-            k_a = (2.0 * ((g_k.astype(jnp.float64) + k_k[None, :]) @ pack.B[:, axis_i])) * live_f
+            k_a = (2.0 * ((g_k.astype(jnp.float64) + k_k[None, :]) @ pack.B[:, axis_idx])) * live_f
             kin = k_a[None, None, :] * psi
-            vnl = apply_vnl_velocity_streamed(psi, g_k, k_k, live_f, pack, axis=axis_i)
+            vnl = _apply_vnl_streamed_core_one_k(
+                psi, g_k, k_k, live_f, pack, basis_mode="vel_axis", axis=axis_idx, cap_bytes=cap_bytes)
             return (kin + vnl).reshape(c.shape)
-        moved = lax.map(one, (rows, g, k, live))
-        return tuple(moved[:, a] for a in range(3)) if axis_i is None else moved
-    out_specs = (ROWS, ROWS, ROWS) if axis_i is None else ROWS
-    return _compiled(mesh, local, (ROWS, *([REP] * 4)), out_specs)
+        return lax.map(one, (rows, g, k, live))
+    return _compiled(mesh, local_axis, (ROWS, *([REP] * 5)), ROWS)
+
+
+def _velocity_program(mesh, axis: int | None = None, *, cap_bytes: int = _VNL_STREAM_CAP_BYTES):
+    """LorraX's ``dH/dk`` on rows: 3-tuple for ``axis=None``, or single axis ``0/1/2`` (1 shared compile)."""
+    cap = max(1, int(cap_bytes))
+    if axis is None:
+        return _velocity_program_cached(mesh, True, cap)
+    if isinstance(axis, bool) or int(axis) not in (0, 1, 2):
+        raise ValueError(f"_velocity_program: axis must be None or 0/1/2; got {axis!r}")
+    from common.collectives import device_put_process_local_cached
+
+    prog = _velocity_program_cached(mesh, False, cap)
+    axis_dev = device_put_process_local_cached(np.int32(int(axis)), NamedSharding(mesh, REP))
+
+    def _bound(rows, g, k, live, pack):
+        return prog(rows, g, k, live, pack, axis_dev)
+
+    return _bound
 
 
 @lru_cache(maxsize=4)
@@ -374,8 +402,13 @@ class Cell:
         else:
             self.v = tuple(overlaps(stored.bands.rows, x, mesh) for x in moved)
         # The omitted bands: |r_i>, (H - e_i)|r_i>, <r_a|r_b> and the mean energy of every occupied state.
+        # Reuse MeanField's fast dense Z cache across the 3 shifted calls, then rest() before determinants.
         self.far = tuple(self.outside(x) for x in moved)
-        self.raised = tuple(field.shifted(x, stored.occupied) for x in self.far)
+        try:
+            self.raised = tuple(field.shifted(x, stored.occupied) for x in self.far)
+        finally:
+            if hasattr(field, "rest"):
+                field.rest()
         self.shape = np.array([[row_products(a, b, mesh) for b in self.far] for a in self.far])
         self.norm = np.maximum(np.einsum("aaki->ki", self.shape), 1.0e-30)
         self.mean = sum(row_products(a, b, mesh) for a, b in zip(self.far, self.raised)) / self.norm
@@ -418,8 +451,31 @@ class Cell:
     def velocity(self, rows, *, axis: int | None = None):
         field = self.field
         axis_i = None if axis is None else int(axis)
-        return _velocity_program(self.prep.mesh, axis_i)(
+        cap = _quantize_vnl_stream_cap_bytes(budget_bytes=getattr(self.prep, "device_budget", None))
+        return _velocity_program(self.prep.mesh, axis_i, cap_bytes=cap)(
             rows, field.g, self._k_crys, field.live, field.vnl_pack)
+
+    def _can_dense_follow_single_k(self, nb_loc: int, spins: int) -> bool:
+        """Whether single-k ``(Z, dZ_x, dZ_y, dZ_z)`` + moved buffers fit ``<= min(0.08 * room, 2 GiB)``."""
+        from lxkit import memory
+        pack = getattr(self.field, "vnl_pack", None)
+        if pack is None or int(getattr(pack, "total_R", 0)) == 0:
+            return False
+        n_g = int(self.field.g.shape[1])
+        need_bytes = (4 * int(pack.total_R) * n_g * 16) + (256 * int(nb_loc) * int(spins) * n_g)
+        override = getattr(self, "_follow_dense_cap_bytes", None)
+        if override is not None:
+            return need_bytes <= int(override)
+        avail = memory.room_or_none(bucketed=True)
+        if avail is None:
+            avail = getattr(self.prep, "device_budget", None)
+        if avail is None:
+            cap = 256 << 20
+        else:
+            if float(avail) <= 0.0:
+                return False
+            cap = min(int(0.08 * float(avail)), 2 << 30)
+        return need_bytes <= cap
 
     def outside(self, x):
         """The part of rows that no stored band has."""
@@ -464,7 +520,9 @@ class Cell:
         u_mat = np.ascontiguousarray(np.moveaxis(u_raw, 0, 1).reshape(n_mu, 3 * n_nu), dtype=dt)
         rank_p, world = collectives.process_rank_world()
         if rank_p == 0:
-            q_svd, s_svd, vh_svd = np.linalg.svd(u_mat, full_matrices=False)
+            from runtime.blas_env import blas_thread_pool
+            with blas_thread_pool(cap=16):
+                q_svd, s_svd, vh_svd = np.linalg.svd(u_mat, full_matrices=False)
             n_keep = int(np.sum(s_svd > tol * float(s_svd[0]))) if s_svd.size and s_svd[0] > 0.0 else 0
             q_basis = np.ascontiguousarray(q_svd[:, :n_keep], dtype=dt)
             c_coeff = np.ascontiguousarray((s_svd[:n_keep, None] * vh_svd[:n_keep, :]).reshape(n_keep, n_nu, 3), dtype=dt)
@@ -626,6 +684,7 @@ class Cell:
         mean_dev = everywhere(self.mean[..., None], mesh)
         per_norm_dev = everywhere(per_norm[..., None], mesh)
         half_per_norm_dev = everywhere((0.5 * per_norm)[..., None], mesh)
+        g_axes = []
         for a in range(3):
             if real_follow:
                 opened = opened - 1.0j * combine(v_bar[a], moved[a], mesh)
@@ -646,10 +705,29 @@ class Cell:
             else:
                 opened = opened - combine(v_use[a], far, mesh, conj=True) * empty
                 g = far + combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
-            of_occupied = of_occupied + self.velocity(g, axis=a)
-            projector = projector + np.asarray(here(vnl_projector_gradient_streamed_program(
-                mesh, mode="velocity", axis=a)(
-                occupied.rows, g, field.g, self._k_crys, field.live, field.vnl_pack)))
+            g_axes.append(g)
+        cap = _quantize_vnl_stream_cap_bytes(budget_bytes=getattr(prep, "device_budget", None))
+        try:
+            if type(self).velocity is Cell.velocity and "velocity" not in self.__dict__:
+                nb_loc = max(1, int(occupied.rows.shape[1]) // max(1, int(mesh.size)))
+                dense_1k = self._can_dense_follow_single_k(nb_loc, spheres.spins)
+                delta_occ, proj_dev = vnl_follow_velocity_and_gradient_program(
+                    mesh, dense_single_k=dense_1k, cap_bytes=cap)(
+                    occupied.rows, g_axes[0], g_axes[1], g_axes[2],
+                    field.g, self._k_crys, field.live, field.vnl_pack)
+                try:
+                    of_occupied = of_occupied + delta_occ
+                    projector = np.asarray(here(proj_dev))
+                finally:
+                    safe_delete(delta_occ)
+            else:
+                for a in range(3):
+                    of_occupied = of_occupied + self.velocity(g_axes[a], axis=a)
+                    projector = projector + np.asarray(here(vnl_projector_gradient_streamed_program(
+                        mesh, mode="velocity", axis=a, cap_bytes=cap)(
+                        occupied.rows, g_axes[a], field.g, self._k_crys, field.live, field.vnl_pack)))
+        finally:
+            safe_delete(*g_axes)
         slope.projector = slope.projector + projector
         back.open = back.open + opened
         back.final = back.final + of_occupied

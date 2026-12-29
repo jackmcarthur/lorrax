@@ -260,42 +260,23 @@ _MIRRORED_FIELDS_ROOM_FRAC = 0.1
 
 
 def _active_local_range(g_arr, bands: Orbitals, n_occ: int, ranks: int) -> tuple[int, int]:
-    """Exact active rank-local band slice ``(j_lo, k)`` for ``g_arr``, bucketed to ``<= 5`` empty widths."""
+    """Two-width active rank-local band slice: ``(0, l_occ)`` when all active bands are occupied, else ``(0, l_tot)``."""
     ranks_i = max(1, int(ranks))
     nb_pad = int(bands.rows.shape[1])
     l_tot = nb_pad // ranks_i
-    if l_tot <= 1:
+    l_occ = min(l_tot, -(-int(n_occ) // ranks_i))
+    if l_tot <= 1 or l_occ <= 0 or l_occ >= l_tot:
         return 0, l_tot
     w = bands.pad(g_arr)
     w_loc = np.abs(w).reshape(len(w), ranks_i, l_tot)
     col_max = w_loc.max(axis=(0, 1))
     w_max = float(col_max.max()) if col_max.size else 0.0
-    l_occ = min(l_tot, -(-int(n_occ) // ranks_i))
-    l_emp = max(0, l_tot - l_occ)
     if w_max <= 0.0:
-        return 0, max(1, l_occ) if l_occ > 0 else 1
+        return 0, l_occ
     nz = np.flatnonzero(col_max >= 1.0e-15 * w_max)
-    if nz.size == 0:
-        return 0, max(1, l_occ) if l_occ > 0 else 1
-    j_lo, j_hi = int(nz[0]), int(nz[-1]) + 1
-    span = j_hi - j_lo
-    cand = {l_tot}
-    if l_occ > 0:
-        cand.add(l_occ)
-    if l_emp > 0:
-        cand.update({
-            -(-l_emp // 8),
-            -(-l_emp // 4),
-            -(-l_emp // 2),
-            -(-(3 * l_emp) // 4),
-            l_emp,
-        })
-    buckets = sorted(b for b in cand if 1 <= b <= l_tot)
-    k = next((b for b in buckets if b >= span), l_tot)
-    if l_emp > 0 and k < l_emp and k > 0.85 * l_emp:
-        k = l_emp
-    j_lo = min(j_lo, l_tot - k)
-    return int(j_lo), int(k)
+    if nz.size == 0 or int(nz[-1]) + 1 <= l_occ:
+        return 0, l_occ
+    return 0, l_tot
 
 
 class StoredBands:
@@ -491,10 +472,17 @@ class StoredBands:
             and _weights_are_real((*f, *g))
         )
         # Points at a time: real rows take half the room, and of five functions per point one is a potential.
+        # Floor n_ref at 5 so single-term need_t=False calls (exchange_minus_xc, n=3) reuse response_terms chunk shapes;
+        # balance chunk & wide counts to eliminate uneven remainder chunks and halve chunk-loop compiles.
         room = 2 if real else 1
         n = len(halves) + (2 * len(f) if need_t else 0) + 2 * len(g)
-        chunk = max(1, min(per_rank, room * 5 * self.chunk // n))
-        wide = chunk * max(1, min(-(-per_rank // chunk), room * self.wide // (len(halves) * chunk)))
+        n_ref = max(n, 5)
+        raw_chunk = max(1, min(per_rank, room * 5 * self.chunk // n_ref))
+        n_chunks = -(-per_rank // raw_chunk)
+        chunk = -(-per_rank // n_chunks)
+        raw_wmult = max(1, min(n_chunks, room * self.wide // (len(halves) * chunk)))
+        n_wide = -(-n_chunks // raw_wmult)
+        wide = chunk * (-(-n_chunks // n_wide))
 
         bands_rg = bool(getattr(bands, "real_gamma", False))
         occ_rg = bool(getattr(self.occupied, "real_gamma", False))
@@ -509,11 +497,20 @@ class StoredBands:
                 and getattr(bands, "order", None) is None
                 and getattr(self.occupied, "order", None) is None)
         )
-        f_weights = [everywhere(outer.orbitals.pad(np.conj(x))[:, None], mesh) for x in f] if need_t else ()
+        f_weights = [
+            everywhere((np.real(outer.orbitals.pad(x)) if real else outer.orbitals.pad(np.conj(x)))[:, None], mesh)
+            for x in f
+        ] if need_t else ()
 
         ranks = int(mesh.size)
         n_k = len(bands.energy)
         l_tot = int(bands.rows.shape[1]) // ranks
+        l_occ = min(l_tot, -(-int(self.occupied.count) // ranks))
+        occ_prefix_ok = bool(
+            (hybrid_occ or (ranks == 1 and slice_occ))
+            and int(self.occupied.rows.shape[1]) == ranks * l_occ
+            and occ_rg == bands_rg
+        )
         g_groups_map: dict[tuple[int, int], list[int]] = {}
         for idx_g, x in enumerate(g):
             rng_jk = _active_local_range(x, bands, int(self.occupied.count), ranks)
@@ -523,7 +520,9 @@ class StoredBands:
         owned_slices = []
         try:
             for (j_lo, k_w), idxs in g_groups_map.items():
-                j_lo_dev = None if k_w == l_tot else everywhere(np.int32(j_lo), mesh)
+                use_occ_direct = bool(j_lo == 0 and k_w == l_occ and k_w < l_tot and occ_prefix_ok)
+                use_outer_bp = bool(use_occ_direct and outer.orbitals is self.occupied)
+                j_lo_dev = None if (k_w == l_tot or use_outer_bp) else everywhere(np.int32(j_lo), mesh)
                 rows_g = split_g = mir_g = None
                 if real:
                     k_s = k_w if bands_rg else 2 * k_w
@@ -531,14 +530,20 @@ class StoredBands:
                     if mirrored_bands is not None:
                         if k_w == l_tot:
                             mir_g = mirrored_bands
+                        elif use_outer_bp and mirrored_outer is not None:
+                            mir_g = mirrored_outer
                         else:
                             mir_g = _slice_mirrored_local_program(mesh, k_s)(
                                 mirrored_bands, everywhere(np.int32(j_lo_s), mesh),
                             )
                             owned_slices.append(mir_g)
+                    elif use_outer_bp and mirrored_outer is not None:
+                        mir_g = mirrored_outer
                     else:
                         if k_w == l_tot:
                             split_g = bands.split
+                        elif use_occ_direct and self.occupied.split is not None:
+                            split_g = self.occupied.split
                         else:
                             split_g = _slice_rows_local_program(mesh, k_s)(
                                 bands.split, everywhere(np.int32(j_lo_s), mesh),
@@ -547,6 +552,8 @@ class StoredBands:
                 else:
                     if k_w == l_tot:
                         rows_g = bands.rows
+                    elif use_occ_direct:
+                        rows_g = self.occupied.rows
                     else:
                         rows_g = _slice_rows_local_program(mesh, k_w)(bands.rows, j_lo_dev)
                         owned_slices.append(rows_g)
@@ -555,16 +562,19 @@ class StoredBands:
                     wp = bands.pad(g[idx_g])
                     if k_w < l_tot:
                         wp = wp.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_lo + k_w].reshape(n_k, ranks * k_w)
-                    w_grp.append(everywhere(wp[:, None], mesh))
-                g_specs.append((k_w, j_lo_dev, idxs, rows_g, split_g, mir_g, w_grp))
+                    w_grp.append(everywhere((np.real(wp) if real else wp)[:, None], mesh))
+                g_specs.append((k_w, j_lo_dev, use_outer_bp, idxs, rows_g, split_g, mir_g, w_grp))
+
+            need_outer_bp = need_t or any(spec[2] for spec in g_specs)
+            need_self_bp = any(not spec[2] for spec in g_specs)
 
             def sums(rows_arr, split_arr, by_point, weights_dev, is_real_orb: bool, mir_split=None):
                 """``sum_n conj(psi_n(mu) weight_n) psi_n`` for every weight as rows, one per point."""
                 if real:
                     mats = (
-                        [by_point * x.real for x in weights_dev]
+                        [by_point * x for x in weights_dev]
                         if is_real_orb
-                        else [parts(by_point * x.real, 2, mesh) for x in weights_dev]
+                        else [parts(by_point * x, 2, mesh) for x in weights_dev]
                     )
                     return combine_all(mats, split_arr, mesh, mirrored_rows=mir_split)
                 return combine_all([by_point * x for x in weights_dev], rows_arr, mesh, conj=True)
@@ -584,22 +594,27 @@ class StoredBands:
                     potentials = self._potentials(
                         [cut(half, 1, count=min(wide, per_rank - start), each=1) for half in halves], real)
                 if trs_spinor:
-                    inner = part_spin_up(outer.by_point, 1, start, count, mesh) if need_t else None
-                    final = part_spin_up(self.by_point, 1, start, count, mesh)
+                    inner = part_spin_up(outer.by_point, 1, start, count, mesh) if need_outer_bp else None
+                    final = part_spin_up(self.by_point, 1, start, count, mesh) if need_self_bp else None
                 else:
-                    inner = cut(outer.by_point, 1) if need_t else None
-                    final = cut(self.by_point, 1)
+                    inner = cut(outer.by_point, 1) if need_outer_bp else None
+                    final = cut(self.by_point, 1) if need_self_bp else None
                 f_sums = (
                     sums(outer.orbitals.rows, outer.orbitals.split, inner, f_weights, outer_rg, mirrored_outer)
                     if need_t else ()
                 )
                 g_sums = [None] * len(g)
-                for k_w, j_lo_dev, idxs, rows_g, split_g, mir_g, w_grp in g_specs:
-                    final_g = final if k_w == l_tot else _slice_face_cols_local_program(mesh, k_w)(final, j_lo_dev)
+                for k_w, j_lo_dev, use_outer_bp, idxs, rows_g, split_g, mir_g, w_grp in g_specs:
+                    if use_outer_bp:
+                        final_g = inner
+                    elif k_w == l_tot:
+                        final_g = final
+                    else:
+                        final_g = _slice_face_cols_local_program(mesh, k_w)(final, j_lo_dev)
                     try:
                         out_grp = sums(rows_g, split_g, final_g, w_grp, bands_rg, mir_g)
                     finally:
-                        if final_g is not final:
+                        if final_g is not final and final_g is not inner:
                             safe_delete(final_g)
                     for idx_g, arr_g in zip(idxs, out_grp):
                         g_sums[idx_g] = arr_g
@@ -814,6 +829,6 @@ class Backward:
         mesh = self.stored.mesh
         return 0.5 * combine(hermitian_part(mixing, mesh=mesh), orbitals.rows, mesh, conj=True)
 
-    def outside(self, x):
+    def outside(self, x, *, mirrored_basis=None):
         """The part of rows above all stored bands."""
-        return project_out_rows(x, self.stored.bands.rows, self.stored.mesh)
+        return project_out_rows(x, self.stored.bands.rows, self.stored.mesh, mirrored_basis=mirrored_basis)

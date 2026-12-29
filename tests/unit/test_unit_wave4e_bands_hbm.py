@@ -580,7 +580,7 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
     back.final = _rows(_random(rng, *sb.occupied.rows.shape), mesh)
     back.mixing = _face(_hermitian(rng, 1, sb.bands.rows.shape[1], sb.bands.rows.shape[1]), mesh)
 
-    # Run sliced CG and spy on RHS band width passed to conjugate_gradients!
+    # Run on tiny synthetic system: default _ACTIVE_CG_MIN_SAVED_ELEMS gate skips slicing (avoids +6 cold compiles)
     cg_widths = []
     orig_cg = energies.conjugate_gradients
 
@@ -589,6 +589,13 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
         return orig_cg(apply, rhs, precond, m, **kw)
 
     monkeypatch.setattr(energies, "conjugate_gradients", _spy_cg)
+    slope_full_gated = energies.Slope(rhs=jnp.zeros_like(sb.occupied.rows))
+    energies._internal_bands(work, back, slope_full_gated)
+    assert cg_widths == [l_tot], f"tiny system must skip active-CG slicing, got {cg_widths}"
+
+    # Force scale-only active-slice branch (_ACTIVE_CG_MIN_SAVED_ELEMS=0): runs on k_act < L with < 1e-13 parity!
+    cg_widths.clear()
+    monkeypatch.setattr(energies, "_ACTIVE_CG_MIN_SAVED_ELEMS", 0)
     slope_sliced = energies.Slope(rhs=jnp.zeros_like(sb.occupied.rows))
     energies._internal_bands(work, back, slope_sliced)
     monkeypatch.undo()
@@ -798,14 +805,15 @@ def test_active_local_range_bucketing_and_screen_stack_order(cpu_mesh_2x2, monke
     g_zero = np.zeros((1, n_stored), dtype=np.float64)
     assert bands._active_local_range(g_zero, orb_mock, n_occ, ranks) == (0, l_occ)
 
-    emp_widths = set()
+    # Wave 5B two-width contract: empty-band weights stay at full l_tot (0 intermediate empty-bucket compiles)
+    seen_widths = {l_occ}
     for n_act in (10, 400, 1200, 2200, 3300, 3726):
         g_e = np.zeros((1, n_stored), dtype=np.float64)
         g_e[0, n_occ:n_occ + n_act] = 1.0
         j_lo, k_w = bands._active_local_range(g_e, orb_mock, n_occ, ranks)
-        assert j_lo == l_occ and k_w <= l_emp
-        emp_widths.add(k_w)
-    assert len(emp_widths) <= 5
+        assert (j_lo, k_w) == (0, l_tot)
+        seen_widths.add(k_w)
+    assert seen_widths == {l_occ, l_tot}
 
     # Verify _screen(both=True) allocates z_rpa (n_chi_c) & pulls_rpa (5) BEFORE z, pulls, z_line!
     alloc_ns = []
