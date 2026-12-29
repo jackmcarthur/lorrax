@@ -1440,6 +1440,28 @@ def test_a_run_judges_its_own_settings(caplog):
     assert not warned(driver.check_net_force, "force", 1.0e-3 * np.eye(2, 3))    # zero by symmetry
 
 
+def test_the_states_of_an_exciton_between_quasiparticle_states():
+    """``rho`` in its eigenstates, on the bands of the window 1 .. 5; the exciton has the quasiparticle states 2 .. 4."""
+    from gw.forces.active import States
+    rng, n_k = np.random.default_rng(3), 2
+    u = np.linalg.qr(_random(rng, n_k, 5, 5))[0]
+    a = _random(rng, n_k, 2, 1)
+    a /= np.linalg.norm(a)
+    p = np.zeros((n_k, 3, 3), complex)
+    p[:, 0, 0], p[:, 1:, 1:] = -(np.abs(a) ** 2).sum(axis=(1, 2)), a @ _dagger(a)
+    energy = np.sort(rng.normal(size=(n_k, 9)), axis=1)
+    states = States.of(NS(first=2, rotation=u, rotation_first=1, density_matrix=p), energy)
+    assert states.weight.shape[1] == 2 and np.allclose(states.weight.sum(), 0.0)         # one electron, one hole
+    np.testing.assert_allclose((np.maximum(states.weight, 0.0)).sum(), 1.0)
+    own = u[:, :, 1:4]
+    rho = own @ p @ _dagger(own)
+    np.testing.assert_allclose((states.mix * states.weight[:, None]) @ _dagger(states.mix), rho, atol=1e-14)
+    np.testing.assert_allclose(states.diagonal()[:, 1:], np.einsum("kii->ki", rho).real, atol=1e-14)
+    assert states.diagonal().shape == (n_k, 6) and not states.diagonal()[:, 0].any()
+    np.testing.assert_allclose((states.weight * states.energy).sum(axis=1),
+                               np.einsum("kii,ki->k", rho, energy[:, 1:6]).real)          # Tr[rho H]
+
+
 def test_weights_above_the_fitted_bands():
     from gw.forces import driver
     p = np.zeros((2, 9))

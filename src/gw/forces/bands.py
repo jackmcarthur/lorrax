@@ -79,10 +79,14 @@ def power_terms(energy, weight, first: int):
             yield Term(first + kappa, None, *outer[kappa - m], *inner[m], share=comb(kappa, m), block=first)
 
 
-def carrier_terms(energy, n_occ: int, weight, gap: float, rule: CarrierRule):
-    """Sigma_c: ``X = e_a - e_n`` with internal electrons, which count negative, ``e_n - e_a`` with holes."""
+def carrier_terms(energy, n_occ: int, weight, gap: float, rule: CarrierRule, outer=None):
+    """Sigma_c: ``X = e_a - e_n`` with internal electrons, which count negative, ``e_n - e_a`` with holes.
+
+    ``outer``: ``(e_n, where Sigma_c is read)``, if the outer states are not the bands of ``energy``.  From there it is
+    a straight line in ``e_n``.
+    """
     filled, first = np.arange(energy.shape[1]) < n_occ, 0
-    own = np.where(weight != 0.0, energy, 0.0)                       # no overflow of other bands
+    own, read = (np.where(weight != 0.0, e, 0.0) for e in (outer or (energy, energy)))       # no overflow of others
     for window in rule.windows:
         kinds = []
         for inside, x, sign, (low, high) in ((~filled, energy - gap, 1.0, window.electrons),
@@ -93,9 +97,10 @@ def carrier_terms(energy, n_occ: int, weight, gap: float, rule: CarrierRule):
         for (cos, sin), t in zip(channels(window.times), window.times):
             for inside, x, sign in kinds:
                 g = inside * np.exp(1.0j * t * x)
-                f = -sign * weight * np.exp(-sign * 1.0j * t * (own - (gap if sign > 0 else 0.0)))
+                f = -sign * weight * np.exp(-sign * 1.0j * t * (read - (gap if sign > 0 else 0.0)))
+                df = -sign * 1.0j * t * f
                 yield Term(first + cos, None if sin is None else first + sin,
-                           f, -sign * 1.0j * t * f, g, sign * 1.0j * t * g)
+                           f + df * (own - read), df, g, sign * 1.0j * t * g)
         first += sum(1 if sin is None else 2 for _, sin in channels(window.times))
 
 

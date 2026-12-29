@@ -9,8 +9,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import lru_cache
 from weakref import WeakSet
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding
@@ -37,6 +39,15 @@ _BLOCK_BOTH, _WORK_BOTH = 0.12, 45
 _FREE, _RESERVE = 0.5, 80
 #: Weight the atomic bases may drop.  One leg of a varied moment is off by its square root.
 _KERNEL_TOL = 1.0e-5
+
+
+@lru_cache(maxsize=2)
+def _behind_program(mesh, by_band, by_point, both: bool):
+    """The orbitals at the points, by band and (``both``) by point, with ``sum_i mix[i, a] psi_i`` behind them."""
+    def make(rows, columns, mix):
+        rows = jnp.concatenate([rows, jnp.einsum("kia,kism->kasm", mix, rows)], axis=1)
+        return rows, jnp.concatenate([columns, jnp.einsum("kia,ksmi->ksma", mix, columns)], axis=3) if both else None
+    return jax.jit(make, out_shardings=(NamedSharding(mesh, by_band), NamedSharding(mesh, by_point) if both else None))
 
 
 class _Laps(bt.Laps):
@@ -271,13 +282,17 @@ class Joined(Stack):
 
 
 class Preparation:
-    """Fields, moments and energies of one ground state; ``carriers`` ``(n_k, bands)`` weights or None."""
+    """Fields, moments and energies of one ground state; ``carriers`` ``(n_k, bands)`` weights or None.
 
-    def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None,
+
+    ``states``: the eigenstates of the density matrix whose diagonal ``carriers`` is, if it is not diagonal.
+    """
+
+    def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None, states=None,
                  keep_handoff: bool = False, handoff_defer_frame: bool = False):
         from symmetry_maps import QirrOperator, q_negation_index
         self.wfns, self.wfn, self.meta, self.config, self.mesh = wfns, wfn, meta, config, mesh_xy
-        self.sym, self.device_budget = sym, float(device_budget_bytes())
+        self.sym, self.device_budget, self.states = sym, float(device_budget_bytes()), states
         op, self.qids = QirrOperator.of(V_q), np.asarray(sym.q_irr_full_idx, np.int64)
         self.q_neg = np.asarray(q_negation_index((int(meta.nkx), int(meta.nky), int(meta.nkz))), np.int64)
         trs_attr = getattr(wfn, "trs_holds", None)
@@ -620,12 +635,32 @@ class Preparation:
     # Sums over stored bands
     # -----------------------------------------------------------------------
 
-    def band_sums(self, terms, n: int) -> Stack:
+    def _with_states(self, states) -> tuple:
+        """LorraX's tables at the interpolation points with ``states`` behind the bands, and the place of the first."""
+        from ..wavefunction_bundle import psi_specs
+        parent, n = self.wfns.green_parent, int(self.wfns.slices.nb_full)
+        if parent is None or int(parent.psi_nmu.shape[0]) != len(self.energy):
+            raise ValueError(
+                "GATE forces_states: got: orbitals at the k points of the wedge; want: at every k; why: the states of "
+                "an exciton have no symmetry; fix: a WFN made with nosym and noinv.")
+        more = -(-states.weight.shape[1] // self.mesh.size) * self.mesh.size
+        mix = np.zeros((len(self.energy), n, more), np.complex128)
+        mix[:, states.first:states.first + states.mix.shape[1], :states.mix.shape[2]] = states.mix
+        behind = _behind_program(self.mesh, *psi_specs(parent.layout), parent.psi_mun is not None)
+        rows, columns = behind(parent.psi_nmu, parent.psi_mun, everywhere(mix, self.mesh))
+        table = {k: jnp.pad(getattr(self.wfns, k), ((0, 0), (0, more))) for k in ("enk", "occ")}
+        slices = replace(self.wfns.slices, b4=int(self.wfns.slices.b4) + more, full=slice(0, n + more))
+        parent = replace(parent, psi_nmu=rows, psi_mun=columns, enk=table["enk"], occ=table["occ"])
+        return replace(self.wfns, slices=slices, green_parent=parent, **table), n
+
+    def band_sums(self, terms, n: int, states=None) -> Stack:
         """``(1/N_k) sum_ia Re, Im [f_i g_a] rho_ia rho_ia^+`` of :class:`gw.forces.bands.Term`, by channel.
 
         LorraX's kernel of the stored moments takes four real weights on either side at once: four decaying
-        terms, or cosine and sine of two complex ones.
+        terms, or cosine and sine of two complex ones.  ``states``: the outer states ``i``, if they are not bands
+        (:class:`gw.forces.active.States`); they stand behind the bands in the tables of this sum.
         """
+        wfns, behind = (self.wfns, 0) if states is None else self._with_states(states)
         from .._bank_moments import stored_band_products
         from ..response_bank import _bank_execution
         execute = _bank_execution(self.meta, self.mesh, dict(seconds={}, memory=[], compiled=[]),
@@ -638,15 +673,16 @@ class Preparation:
 
         def add(batch, i_last):
             size = 1 if batch[0].sin is None else 2
-            left, right = (np.zeros((4, *batch[0].g.shape)) for _ in range(2))
+            width_of_table = max(behind + batch[0].f.shape[1], batch[0].g.shape[1])
+            left, right = (np.zeros((4, len(batch[0].g), width_of_table)) for _ in range(2))
             for j, t in enumerate(batch):
-                for side, w in ((left, t.share * t.f), (right, t.g)):
-                    side[size * j] = w.real
+                for side, w, first in ((left, t.share * t.f, behind), (right, t.g, 0)):
+                    side[size * j, :, first:first + w.shape[1]] = w.real
                     if size == 2:
-                        side[2 * j + 1] = w.imag
+                        side[2 * j + 1, :, first:first + w.shape[1]] = w.imag
             with _bind_live_stages(self.meta):
                 for q0 in starts:
-                    got = stored_band_products(self.wfns, self.meta, left, right, waves=size == 2, mesh_xy=self.mesh,
+                    got = stored_band_products(wfns, self.meta, left, right, waves=size == 2, mesh_xy=self.mesh,
                                                q_ids=tuple(int(q) for q in self.qids[q0:q0 + width]), execute=execute)
                     for j, t in enumerate(batch):
                         for c, k in ((t.cos, size * j), (t.sin, size * j + 1)):

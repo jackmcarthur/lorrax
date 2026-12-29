@@ -135,8 +135,8 @@ def extract_species(pseudos: dict) -> list[SpeciesData]:
         kkbeta = min(kkbeta, len(r)) if n_proj else len(r)
 
         # D-matrix
-        dij_flat = np.asarray(pp_nl.pp_dij.value, dtype=np.float64)
-        dij = dij_flat.reshape(n_proj, n_proj)
+        # A purely local pseudopotential has no PP_DIJ.
+        dij = (np.asarray(pp_nl.pp_dij.value, dtype=np.float64) if n_proj else np.zeros(0)).reshape(n_proj, n_proj)
 
         species.append(SpeciesData(
             element=element, z_valence=z_val, z_atomic=z_at,

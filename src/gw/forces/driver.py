@@ -147,7 +147,8 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         Workspace, carrier_energy, exchange_minus_xc, rpa_and_carrier_energies, rpa_correlation)
     from .kernel import read_kernel
     from .preparation import Preparation
-    group, out, carriers, kernel, name = config.forces, {}, None, None, ""
+    from .active import States
+    group, out, carriers, kernel, states, name = config.forces, {}, None, None, None, ""
     base = Path(getattr(config, "input_dir", None) or ".")
     if group.density_file:
         from .quadrature import REACH
@@ -175,6 +176,9 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         if kernel is None or carriers.shape[1] > e_arr.shape[1] or not (gap > 0.0 and max_depth <= REACH * gap):
             carriers = without_small(carriers)
         _refuse_empty_weights(carriers, path)
+        if kernel is not None and kernel.rotation is not None:
+            states = States.of(kernel, e_arr - top_ry)
+            carriers = states.diagonal()
         _refuse_symmetry(wfn, sym, carriers)
         _refuse_unfitted(carriers, int(meta.b_id_3))
     prep = work = handoff = None
@@ -184,7 +188,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
             if return_handoff else {}
         )
         prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
-                           carriers=carriers, **prep_kw)
+                           carriers=carriers, states=states, **prep_kw)
         work = Workspace.of(prep, group.frequencies)
         note = (f"{prep.levels.n_stored} stored bands and the closure above them, {prep.n_mu} interpolation "
                 f"points, {len(work.rule.nu)} frequencies, {len(work.rule.tau)} times")
@@ -222,7 +226,9 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 f"E_c = {e_c * RYD_TO_EV:.8f} eV per cell, E_x = {e_x * RYD_TO_EV:.8f} eV without its "
                 "q + G = 0 term", "The cell around q = 0, for E_x and E_c together, "
                 + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
-                   else "is left out: head_correction = off"), note))
+                   else "is left out: head_correction = off"),
+                *([f"The DFT run had other local potentials: {prep.receipt['start_ev']:.8f} eV per cell to add to its "
+                   "energy"] if work.field.other is not None else []), note))
         if carriers is not None:
             total = sum(parts.values())
             if kernel is not None:

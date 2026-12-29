@@ -61,6 +61,10 @@ class Kernel:
     k_order: np.ndarray | None = None
     slope_shape: tuple[int, int, int, int] | None = None
     _mesh: object = field(default=None, repr=False, compare=False)
+    #: With ``qp_rotations_file`` the bands above are quasiparticle states: ``<band|state>`` and their energies.
+    rotation: np.ndarray | None = None  # (n_k, m, m), both from rotation_first on
+    rotation_energy: np.ndarray | None = None
+    rotation_first: int = 0
 
     @property
     def stop(self) -> int:
@@ -275,4 +279,5 @@ def read_kernel(path: str, k_crys, mesh) -> Kernel | None:
         eg.path, eg.first, omega=eg.omega, bands=eg.bands, exchange=eg.exchange, direct=eg.direct,
         kgrid=eg.kgrid, density_matrix=eg.density_matrix, virial=eg.virial, slope=slope,
         k_order=eg.k_order, slope_shape=eg.psi_slope_shape, _mesh=mesh,
+        rotation=eg.rotation, rotation_energy=eg.rotation_energy, rotation_first=eg.rotation_first,
     )

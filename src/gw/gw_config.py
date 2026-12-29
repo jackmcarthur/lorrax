@@ -1520,6 +1520,8 @@ _DEFAULTS = {
     "gw_density_state": 1,
     # Imaginary frequencies of the forces; 0: as many as the gap needs.
     "force_frequencies": 0,
+    # Pseudopotentials of the energy, when the DFT run had other local potentials than these.
+    "energy_pseudo_dir": "",
     # End the run once the force files are written, without W and Sigma.
     "forces_only": False,
     # BerkeleyGW-compatible first-order Methfessel-Paxton width, in eV.
@@ -2959,6 +2961,7 @@ def _assemble_input_config(
             density_file=str(params["gw_density_file"] or "").strip(),
             density_state=int(params["gw_density_state"]),
             frequencies=int(params["force_frequencies"]),
+            energy_pseudos=str(params["energy_pseudo_dir"] or "").strip(),
             only=bool(params["forces_only"])),
         kpoints_crystal_b=params.get("kpoints_crystal_b"),
         input_dir=input_dir,
@@ -4878,6 +4881,7 @@ class ForcesConfig:
     density_file: str = ""              # gw_density_file
     density_state: int = 1              # gw_density_state, from 1
     frequencies: int = 0                # force_frequencies
+    energy_pseudos: str = ""            # energy_pseudo_dir
     only: bool = False                  # forces_only: end the run after the force files
 
 
