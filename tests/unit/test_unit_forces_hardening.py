@@ -1037,7 +1037,7 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
     from common.fft_helpers import SphereBoxPlan
     from gw import band_tail_electrons as bte, band_tail_fields as btf, band_tail_moments as btm
     from gw.band_tail_orbitals import sharded_projectors_from_host
-    from gw.forces import closure, energies
+    from gw.forces import energies
 
     mesh = cpu_mesh_2x2
     rng = np.random.default_rng(206)
@@ -1301,9 +1301,10 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
     w_dev = pw.everywhere(np.array([[0.3, 0.25, 0.25, 0.25]]), mesh)  # uniform on degenerate multiplet [1..3]
     e_ref_dev = pw.everywhere(np.float64(0.0), mesh)
 
-    (op_rg, sl_rg), parts_rg = closure._closure_orbital_pull_real_gamma(
-        mesh, sb_rg.occupied.rows, idx_dev, pw.everywhere(partner, mesh), e_dev, w_dev, ham,
+    (op_rg, sl_rg), parts_rg = bte.closure_orbital_pull(
+        mesh, sb_rg.occupied.rows, idx_dev, pw.everywhere(k_crys, mesh), e_dev, w_dev, ham,
         table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref_dev, plan=plan, with_table=True,
+        real_gamma=True, partner=pw.everywhere(partner, mesh),
     )
     (op_cx, sl_cx), parts_cx = bte.closure_orbital_pull(
         mesh, sb_cx.occupied.rows, idx_dev, pw.everywhere(k_crys, mesh), e_dev, w_dev, ham,

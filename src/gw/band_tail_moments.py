@@ -280,60 +280,75 @@ def _re_conj_mul(a, b):
     return (a.real * b.real + a.imag * b.imag) if jnp.iscomplexobj(a) else (a * b)
 
 
-def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian, *,
-                      plan: SphereBoxPlan | None = None, real_gamma: bool = False):
-    """:data:`ORBITAL_FUNCTIONS` of a block of orbitals: ``(N_ORB, nb, ns, n_r)``.
+def _apply_vnl_replicated(psi_flat, k_crys, proj, *, n_r: int, real_gamma: bool):
+    """Apply replicated nonlocal potential ``-V_NL psi`` on flattened grid ``(nb, ns, n_r)``."""
+    at, position, beta, coupling, cover = proj
+    if real_gamma:
+        on = jnp.einsum("astxy,ayr,ntar->nsax", coupling.real, beta, psi_flat[..., at] / float(n_r))
+        return -spread(jnp.einsum("nsax,axr->nsar", on, beta), cover)
+    phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, k_crys))
+    on = jnp.einsum("astxy,ayr,ntar->nsax", coupling, beta, psi_flat[..., at] * phase / float(n_r))
+    return -spread(jnp.einsum("nsax,axr->nsar", on, beta) * jnp.conj(phase), cover)
 
-    Batches the 11 ``ecutwfc``-sphere IFFTs into one pruned transform and the 4 ``p_g``-dependent
-    IFFTs into one full-box transform.  With ``real_gamma=True`` (``k = 0``, ``ns = 1``, real
-    orbitals & couplings), packs pairs 2-for-1 and returns ``float64``.
-    """
+
+def _orbital_functions_core(
+    coeff, index, k_crys, eps, g_cart, cart, v_scf, apply_vnl, *,
+    plan: SphereBoxPlan | None = None, real_gamma: bool = False, phi_only: bool = False,
+):
+    """Shared FFT/kinetic/potential/remainder core for :data:`ORBITAL_FUNCTIONS` (or ``[psi, (H-e)psi]``)."""
     from psp.dft_operators import local_potential
-    grid = ham.v_scf.shape
-    full = SphereBoxPlan.full(grid)
-    wfn_plan = full if plan is None else plan
+
+    grid = v_scf.shape
+    wfn_plan = SphereBoxPlan.full(grid) if plan is None else plan
     n_r = int(np.prod(grid))
     nb, ns = int(coeff.shape[0]), int(coeff.shape[1])
 
     if real_gamma:
         c_in, _ = _pack_real_pairs(coeff)
-        k_cart = ham.g_cart.reshape(3, *grid)
+        k_cart = g_cart.reshape(3, *grid)
     else:
         c_in = coeff
-        k_cart = (ham.g_cart + (k_crys @ ham.cart)[:, None]).reshape(3, *grid)
+        k_cart = (g_cart + (k_crys @ cart)[:, None]).reshape(3, *grid)
     c_box = wfn_plan.scatter_to_compact(c_in, index, compact_index=True)
     k_c = wfn_plan.extract_compact_from_box(k_cart)
     k2_c = jnp.sum(k_c * k_c, axis=0)
     eps_bc = eps[:, None, None, None, None]
     t_c = k2_c if real_gamma else (k2_c - eps_bc)
-    ik_c = 1j * k_c
 
     def _apply_v(field):
-        v_f = local_potential(field, ham.v_scf)
+        v_f = local_potential(field, v_scf)
         return (v_f - eps_bc * field) if real_gamma else v_f
 
     def _to_rbox(spec_stack):
         r = wfn_plan.compact_to_rbox(spec_stack, norm="forward")
         return _unpack_real_pairs(r, nb, axis=1) if real_gamma else r
 
+    if phi_only:
+        r2 = _to_rbox(jnp.stack([c_box, t_c * c_box], axis=0))
+        psi, t_psi = r2[0], r2[1]
+        psi_flat = psi.reshape(nb, ns, n_r)
+        p = jnp.zeros_like(psi) if apply_vnl is None else apply_vnl(psi_flat).reshape(nb, ns, *grid)
+        rem = t_psi + _apply_v(psi) - p
+        return jnp.stack([psi_flat, rem.reshape(nb, ns, n_r)], axis=0)
+
+    ik_c = 1j * k_c
     c_terms = [
         c_box,
         *(ik_c[a] * c_box for a in range(3)),
         *(ik_c[a] * ik_c[b] * c_box for a, b in _PAIRS),
         t_c * c_box,
     ]
-    if ham.projectors is None:
+    if apply_vnl is None:
         r_base = _to_rbox(jnp.stack(c_terms + [t_c * ik_c[a] * c_box for a in range(3)], axis=0))
         psi, grads, t_psi = r_base[0], (r_base[1], r_base[2], r_base[3]), r_base[10]
         p = hp = jnp.zeros_like(psi)
         h_grads = [r_base[11 + a] + _apply_v(grads[a]) for a in range(3)]
     else:
+        full = wfn_plan if wfn_plan.is_full else SphereBoxPlan.full(grid)
         r_base = _to_rbox(jnp.stack(c_terms, axis=0))
         psi, grads, t_psi = r_base[0], (r_base[1], r_base[2], r_base[3]), r_base[10]
-        at, position, beta, coupling, cover = ham.projectors
+        p = apply_vnl(psi.reshape(nb, ns, n_r)).reshape(nb, ns, *grid)
         if real_gamma:
-            on = jnp.einsum("astxy,ayr,ntar->nsax", coupling.real, beta, psi.reshape(nb, 1, n_r)[..., at] / n_r)
-            p = -spread(jnp.einsum("nsax,axr->nsar", on, beta), cover).reshape(nb, 1, *grid)
             p_g = full.rbox_to_compact(_pack_real_pairs(p)[0], norm="forward")
             # Hermitian-symmetrized multipliers on full box: exact Re(IFFT(M * p_g)) on Nyquist planes.
             neg = [(-jnp.arange(n)) % n for n in grid]
@@ -341,11 +356,6 @@ def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian, *,
             t_full = 0.5 * (jnp.sum(k_cart * k_cart, axis=0) + jnp.sum(k_neg * k_neg, axis=0))
             ik_full = 0.5j * (k_cart - k_neg)
         else:
-            phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, k_crys))
-            on = jnp.einsum("astxy,ayr,ntar->nsax", coupling, beta,
-                            psi.reshape(nb, ns, n_r)[..., at] * phase / n_r)
-            p = -spread(jnp.einsum("nsax,axr->nsar", on, beta) * jnp.conj(phase), cover).reshape(
-                nb, ns, *grid)
             p_g = full.rbox_to_compact(p, norm="forward")
             t_full, ik_full = jnp.sum(k_cart * k_cart, axis=0) - eps_bc, 1j * k_cart
         c_full = wfn_plan.embed_compact_to_box(c_box)
@@ -357,8 +367,28 @@ def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian, *,
         hp = r4[0] + _apply_v(p)
         h_grads = [r4[1 + a] + _apply_v(grads[a]) for a in range(3)]
     out = [psi, p, *grads, hp, *h_grads, *(r_base[4 + i] for i in range(6)),
-           0.5 * (t_psi + _apply_v(psi) + (0.0 if ham.projectors is None else p))]
+           0.5 * (t_psi + _apply_v(psi) + (0.0 if apply_vnl is None else p))]
     return jnp.stack([x.reshape(nb, ns, n_r) for x in out])
+
+
+def orbital_functions(coeff, index, k_crys, eps, ham: Hamiltonian, *,
+                      plan: SphereBoxPlan | None = None, real_gamma: bool = False):
+    """:data:`ORBITAL_FUNCTIONS` of a block of orbitals: ``(N_ORB, nb, ns, n_r)``.
+
+    Batches the 11 ``ecutwfc``-sphere IFFTs into one pruned transform and the 4 ``p_g``-dependent
+    IFFTs into one full-box transform.  With ``real_gamma=True`` (``k = 0``, ``ns = 1``, real
+    orbitals & couplings), packs pairs 2-for-1 and returns ``float64``.
+    """
+    n_r = int(np.prod(ham.v_scf.shape))
+    apply_vnl = (
+        None if ham.projectors is None
+        else lambda psi_flat: _apply_vnl_replicated(
+            psi_flat, k_crys, ham.projectors, n_r=n_r, real_gamma=real_gamma)
+    )
+    return _orbital_functions_core(
+        coeff, index, k_crys, eps, ham.g_cart, ham.cart, ham.v_scf, apply_vnl,
+        plan=plan, real_gamma=real_gamma,
+    )
 
 
 def remainder(functions):
