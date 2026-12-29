@@ -224,12 +224,12 @@ def _expand_wyckoff_basis_program(mesh):
     """Reconstruct sharded ``(n_at_pad, n_s, r)`` basis from tiny ``(n_reps, n_s, r)`` Wyckoff reps."""
     from jax import shard_map
 
-    def local(b_reps, rep_idx_own, perm_own, live_own):
+    def _expand_wyckoff_basis(b_reps, rep_idx_own, perm_own, live_own):
         out = jax.vmap(lambda ri, pm: b_reps[ri, pm, :])(rep_idx_own, perm_own)
         return jnp.where(live_own[:, None, None], out, 0.0)
 
     return jax.jit(shard_map(
-        local, mesh=mesh,
+        _expand_wyckoff_basis, mesh=mesh,
         in_specs=(P(), P(("x", "y"),), P(("x", "y"), None), P(("x", "y"),)),
         out_specs=P(("x", "y"), None, None), check_vma=False,
     ))
@@ -262,7 +262,7 @@ def _gather_wyckoff_reps_program(mesh):
     from jax import lax, shard_map
     from lxkit import ordered_psum
 
-    def local(basis_own, rep_atoms):
+    def _gather_wyckoff_reps(basis_own, rep_atoms):
         n_own = int(basis_own.shape[0])
         p_y = int(mesh.shape["y"])
         r_idx = lax.axis_index("x") * p_y + lax.axis_index("y")
@@ -274,7 +274,7 @@ def _gather_wyckoff_reps_program(mesh):
         return ordered_psum(part, ("x", "y"))
 
     return jax.jit(shard_map(
-        local, mesh=mesh,
+        _gather_wyckoff_reps, mesh=mesh,
         in_specs=(P(("x", "y"), None, None), P()),
         out_specs=P(), check_vma=False,
     ))
@@ -774,6 +774,31 @@ def _resolve_band_tail_k_star(
     )
 
 
+def _compute_own_atoms(
+    setup, share: _Share, v0, *, grid, cart, g_cart_dev,
+    indices_own_arr, pos_own_arr, counts_own_arr, ecutwfc: float, mesh,
+    rows: _ProjectorRows | None = None,
+) -> tuple[_ProjectorRows, btm.OwnAtoms]:
+    """Build this rank's batched nonlocal powers ``(b_own, c_own)`` and :class:`btm.OwnAtoms`."""
+    if rows is None:
+        rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(ecutwfc))
+    cells = np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid)
+    t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
+    partner = btm._inversion_partner(cells, grid)
+    if partner is not None:
+        z_batch, couplings, inv_err_dev = rows.atoms_batch(share.own, partner=partner)
+        inv_err = float(btm._process_reduce_device(inv_err_dev, mesh, "max"))
+    else:
+        z_batch, couplings = rows.atoms_batch(share.own)
+        inv_err = 1.0
+    b_own_dev, c_own_dev = btm.nonlocal_powers_batch(
+        z_batch, cells, couplings, v0, cart=cart,
+        indices=indices_own_arr, counts=counts_own_arr, t=t_dev,
+        z_is_real=(inv_err <= 1.0e-10),
+    )
+    return rows, btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
+
+
 def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
                       g_cart_dev, mesh, species_list=None, k_star: BandTailKStar | None = None):
     """Build sharded ``O(N_at/P)`` projectors on spheres and this rank's atoms for ``sphere_kernels``."""
@@ -783,7 +808,6 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
     atom_z = getattr(setup, "atom_z", None)
     radii = _sphere_radii(wfn, pseudos, tau, avec, species_list=species_list, atom_z=atom_z)
     rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(wfn.ecutwfc))
-    cells = np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid)
 
     orbits = sym_spheres = index_host = pos_host = counts_all = None
     if k_star is not None and k_star.needs_spatial_sym:
@@ -829,19 +853,12 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         pos_own_arr = np.stack([np.pad(pos, ((0, n_s - len(pos)), (0, 0))) for _, pos in points]).astype(np.float64, copy=False)
         counts_own_arr = np.array([0 if a is None else len(idx) for a, (idx, _) in zip(share.own, points)], dtype=np.int32)
 
-    t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
-    partner = btm._inversion_partner(cells, grid)
-    if partner is not None:
-        z_batch, couplings, inv_err_dev = rows.atoms_batch(share.own, partner=partner)
-        inv_err = float(btm._process_reduce_device(inv_err_dev, mesh, "max"))
-    else:
-        z_batch, couplings = rows.atoms_batch(share.own)
-        inv_err = 1.0
-    b_own_dev, c_own_dev = btm.nonlocal_powers_batch(
-        z_batch, cells, couplings, v0, cart=cart,
-        indices=indices_own_arr, counts=counts_own_arr, t=t_dev, z_is_real=(inv_err <= 1.0e-10),
+    rows, own = _compute_own_atoms(
+        setup, share, v0, grid=grid, cart=cart, g_cart_dev=g_cart_dev,
+        indices_own_arr=indices_own_arr, pos_own_arr=pos_own_arr,
+        counts_own_arr=counts_own_arr, ecutwfc=float(wfn.ecutwfc), mesh=mesh, rows=rows,
     )
-    own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
+    b_own_dev = own.b
 
     if index_host is None:
         # Pack (index, pos, counts) into ONE rank-ordered all-gather instead of 4 separate collectives.
@@ -898,12 +915,12 @@ def _sharded_unit_beta_overlap_program(mesh):
     """Stream normalized ``beta_own`` in atom chunks to compute max inter-atomic overlap on device."""
     from jax import shard_map
 
-    def local(beta_own):
+    def _unit_beta_overlap(beta_own):
         norms = jnp.linalg.norm(beta_own, axis=2, keepdims=True)
         return jnp.where(norms > 1.0e-14, beta_own / jnp.where(norms > 1.0e-14, norms, 1.0), 0.0)
 
     return jax.jit(shard_map(
-        local, mesh=mesh,
+        _unit_beta_overlap, mesh=mesh,
         in_specs=(P(("x", "y"), None, None),),
         out_specs=P(("x", "y"), None, None), check_vma=False,
     ))
@@ -993,13 +1010,13 @@ def _crystal_nonlocal_energy_g_program(mesh):
     from jax import shard_map
     from lxkit import ordered_psum
 
-    def local(b_own, k_own):
+    def _nonlocal_energy_g(b_own, k_own):
         one_own = jnp.sum(b_own, axis=1)                                # (n_own, r)
         nl_loc = jnp.einsum("ar,ars,as->", one_own, k_own[:, 0, 0], one_own)
         return ordered_psum(nl_loc, ("x", "y"))
 
     return jax.jit(shard_map(
-        local, mesh=mesh,
+        _nonlocal_energy_g, mesh=mesh,
         in_specs=(P(("x", "y"), None, None), P(("x", "y"), None, None, None, None)),
         out_specs=P(), check_vma=False,
     ))
@@ -1147,211 +1164,360 @@ def shard_atoms_and_sphere_kernels(
     return atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps
 
 
+def _release_handoff_base(base_crystal: Crystal, keep: Crystal | None = None) -> None:
+    """Release arrays on ``base_crystal`` that were not transferred onto ``keep``."""
+    from common.collectives import is_host_spill
+    from common.host_spill import release_spill_tree, safe_delete
+
+    if keep is None:
+        if callable(getattr(base_crystal, "release", None)):
+            base_crystal.release()
+        return
+    if base_crystal.sets:
+        safe_delete(*(a for s in base_crystal.sets for a in (s.theta, s.constant, s.kernel)))
+        base_crystal.sets = []
+    if base_crystal.atoms is not None and base_crystal.atoms is not keep.atoms:
+        release_spill_tree(base_crystal.atoms, is_leaf=is_host_spill)
+    base_crystal.atoms = None
+    if base_crystal.atom_states is not None and base_crystal.atom_states is not keep.atom_states:
+        ast_b = base_crystal.atom_states
+        release_spill_tree((ast_b.g, ast_b.fold, ast_b.c), is_leaf=is_host_spill)
+    base_crystal.atom_states = None
+    ham_b, ham_k = base_crystal.hamiltonian, keep.hamiltonian
+    if isinstance(ham_b, btm.Hamiltonian):
+        if ham_k is None or ham_b.v_scf is not ham_k.v_scf:
+            safe_delete(ham_b.v_scf)
+        if ham_b.projectors is not None and (ham_k is None or ham_b.projectors is not ham_k.projectors):
+            release_spill_tree(ham_b.projectors, is_leaf=is_host_spill)
+        if ham_b.g_cart is not None and (ham_k is None or ham_b.g_cart is not ham_k.g_cart):
+            safe_delete(ham_b.g_cart)
+    base_crystal.hamiltonian = None
+    if base_crystal.g_tables is not None and base_crystal.g_tables is not keep.g_tables:
+        release_spill_tree(base_crystal.g_tables, is_leaf=is_host_spill)
+    base_crystal.g_tables = None
+    if base_crystal.blocks is not None and hasattr(base_crystal.blocks, "release_device_cache"):
+        base_crystal.blocks.release_device_cache()
+
+
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None,
-                  kernel_tol: float = _KERNEL_TOL) -> Crystal:
+                  kernel_tol: float = _KERNEL_TOL,
+                  handoff_base: Crystal | None = None) -> Crystal:
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
 
+    When ``handoff_base`` is supplied, takes ownership of it and builds set-1 (``levels.window``)
+    tables, sphere kernels, and ``AtomStates`` reusing its ``v_scf`` (and ``projectors`` /
+    ``g_grid`` / ``g_tables`` when symmetry permits) without recomputing density or DFT potential.
     ``kernel_tol``: relative orbital weight the atomic bases may drop.  Moments are off by about as
     much, their derivatives by its square root.
     """
-    from common.host_spill import safe_delete
-    from file_io.qe_save_reader import dft_sys_dim
-    from psp.dft_scalars import spin_degeneracy_factor
-    from psp.operator_checks import validate_operator_inputs, validate_pbe_hamiltonian_inputs
+    from common.collectives import gather_to_host, is_host_spill
+    from common.host_spill import release_spill_tree, safe_delete
     from psp.pseudos import load_pseudopotentials_agreed
-    from psp.scf_potential import build_dft_potentials
     from psp.species import extract_species
     from psp.vnl_ops import build_vnl_setup
-    from vcoul import CoulombGeometry
 
-    laps = [time.monotonic()]
-    base = getattr(config, "input_dir", None) or "."
-    pseudos, _ = load_pseudopotentials_agreed(
-        getattr(config, "_pseudo_dir", None) or base, base, mesh=mesh_xy)
-    dft_dim = int(dft_sys_dim(wfn, fallback=int(meta.sys_dim)))
-    validate_pbe_hamiltonian_inputs(
-        wfn, pseudos, dft_dim=dft_dim, require_nonmagnetic=True, mesh=mesh_xy,
-        gate="w_band_tail_hamiltonian", fix="set w_band_tail = false",
-    )
-    slab = validate_operator_inputs(pseudos, wfn, dft_dim, caller="band tail").truncation_2d
-    grid = tuple(int(n) for n in meta.fft_grid)
-    n_r, n_k, ns = int(np.prod(grid)), len(levels.energy), int(wfn.nspinor)
-    cart = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
-    ranks = process_world(mesh_xy)
-    p_sz = int(mesh_xy.size)
-    species_list = extract_species(pseudos)
-    has_nonlocal = any(int(sp.n_proj) > 0 for sp in species_list)
-    n_at_total = int(len(wfn.atom_types))
-    if has_nonlocal and n_at_total > 0:
-        avec = _lattice_bohr_for(wfn, cart)
-        radii_est = _sphere_radii(
-            wfn, pseudos, np.asarray(wfn.atom_crys, float), avec,
-            warn=False, species_list=species_list, atom_z=wfn.atom_types)
-        n_at_pad_est = -(-n_at_total // ranks) * ranks
-        n_s_est = min(n_r, max(1, int(np.ceil(
-            (4.0 / 3.0) * np.pi * float(radii_est.max()) ** 3
-            / max(float(wfn.cell_volume), 1.0e-12) * n_r))))
-    else:
-        n_at_pad_est, n_s_est = 0, 0
-    per_orbital_bytes = 16.0 * (_FUNCTIONS_PER_ORBITAL * n_r + 2 * n_at_pad_est * n_s_est) * ns
+    ranks, p_sz = process_world(mesh_xy), int(mesh_xy.size)
+    n_k, ns = int(levels.energy.shape[0]), int(wfn.nspinor)
+    base_dir = getattr(config, "input_dir", None) or "."
+    is_handoff = handoff_base is not None
 
-    k_star, k_spec, k_star_reason = _resolve_band_tail_k_star(wfn, levels, grid, sym)
-    receipt.update(
-        k_star_used=bool(k_star is not None),
-        nk_star=(int(k_star.wfn_rows.size) if k_star is not None else n_k),
-        nk_full=n_k,
-    )
-    if k_star is None and k_star_reason:
-        receipt["k_star_fallback_reason"] = k_star_reason
+    ham_base = handoff_base.hamiltonian if is_handoff else None
+    v_scf_base = ham_base.v_scf if is_handoff else None
+    proj_base = ham_base.projectors if is_handoff else None
+    g_cart_base = ham_base.g_cart if is_handoff else None
+    g_tables_base = handoff_base.g_tables if is_handoff else None
 
-    energy_use = levels.energy[k_star.rep_full_k] if k_star is not None else levels.energy
-    blocks = load_orbital_blocks(
-        wfn, energy_use, mesh=mesh_xy, grid=grid, per_orbital_bytes=per_orbital_bytes,
-        k_spec=k_spec)
-    k_chunk = blocks.k_chunk_size(blocks.n_bands)
-    laps.append(time.monotonic())
+    v_scf = v_scf_base
+    projectors = proj_base
+    g_cart_dev = g_cart_base
+    g_grid = handoff_base.g_grid if is_handoff else None
+    g_tables = g_tables_base
+    table = k_sh = atoms_sh = atom_states = wyckoff_basis_reps = blocks = None
+    try:
+        if is_handoff:
+            if levels.window is None:
+                raise ValueError("build_crystal(handoff_base=...) requires levels.window")
+            grid = tuple(int(v) for v in handoff_base.grid)
+            n_r = int(np.prod(grid))
+            cart = (
+                np.asarray(handoff_base._cart_host, dtype=np.float64)
+                if handoff_base._cart_host is not None
+                else np.asarray(here(ham_base.cart), dtype=np.float64)
+            )
+            g_cart_dev = g_cart_base if g_cart_base is not None else btm.box_momenta_device(grid, cart)
+            long_waves = float(handoff_base.long_waves)
+            has_nonlocal = proj_base is not None
+            n_at_total = int(proj_base.n_atoms) if isinstance(proj_base, ShardedProjectors) else (
+                int(proj_base.index.shape[0]) if has_nonlocal else 0
+            )
+            n_s_est = int(proj_base.index.shape[1]) if has_nonlocal else 0
+            n_at_pad_est = (-(-n_at_total // ranks) * ranks) if has_nonlocal else 0
+            pseudos = species_list = slab = laps = None
+        else:
+            from file_io.qe_save_reader import dft_sys_dim
+            from psp.dft_scalars import spin_degeneracy_factor
+            from psp.operator_checks import validate_operator_inputs, validate_pbe_hamiltonian_inputs
+            from psp.scf_potential import build_dft_potentials
+            from vcoul import CoulombGeometry
 
-    spin_deg = spin_degeneracy_factor(wfn)
-    if k_star is not None:
-        scf_occ = levels.scf_occupation[k_star.rep_full_k]
-        kweights = np.asarray(k_star.star_counts, dtype=np.float64) / float(k_star.nk_full)
-    else:
-        scf_occ = levels.scf_occupation
-        kweights = np.full(n_k, 1.0 / float(n_k), dtype=np.float64)
-    rho = _compute_density_via_qsgw(
-        blocks, scf_occ, kweights, wfn=wfn, mesh_xy=mesh_xy, grid=grid,
-        spin_deg=spin_deg, k_star=k_star, k_chunk=k_chunk,
-    )
-    g_cart_dev = btm.box_momenta_device(grid, cart)
-    v_scf, _, _ = build_dft_potentials(
-        wfn, pseudos, here(rho), truncation_2d=slab, build_vnl=False,
-        species_list=species_list,
-        G_cart=jnp.moveaxis(g_cart_dev.reshape(3, *grid), 0, -1))
-    safe_delete(rho)
-    if k_star is not None and k_star.needs_spatial_sym:
-        from symmetry_maps import symmetrize_scalar_fft_field
-        # Project out even-box Nyquist-plane asymmetry in V_loc/V_xc so H = p^2 + V_scf + V_NL
-        # and nonlocal powers h_0^{1,2} beta are strictly space-group invariant.
-        v_scf = symmetrize_scalar_fft_field(v_scf, k_star.sym)
-    timing.stage_wait(v_scf)
-    laps.append(time.monotonic())
+            laps = [time.monotonic()]
+            pseudos, _ = load_pseudopotentials_agreed(
+                getattr(config, "_pseudo_dir", None) or base_dir, base_dir, mesh=mesh_xy)
+            dft_dim = int(dft_sys_dim(wfn, fallback=int(meta.sys_dim)))
+            validate_pbe_hamiltonian_inputs(
+                wfn, pseudos, dft_dim=dft_dim, require_nonmagnetic=True, mesh=mesh_xy,
+                gate="w_band_tail_hamiltonian", fix="set w_band_tail = false",
+            )
+            slab = validate_operator_inputs(pseudos, wfn, dft_dim, caller="band tail").truncation_2d
+            grid = tuple(int(n) for n in meta.fft_grid)
+            n_r = int(np.prod(grid))
+            cart = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
+            long_waves = 0.5 * float(np.sqrt(wfn.ecutwfc))
+            species_list = extract_species(pseudos)
+            has_nonlocal = any(int(sp.n_proj) > 0 for sp in species_list)
+            n_at_total = int(len(wfn.atom_types))
+            if has_nonlocal and n_at_total > 0:
+                avec = _lattice_bohr_for(wfn, cart)
+                radii_est = _sphere_radii(
+                    wfn, pseudos, np.asarray(wfn.atom_crys, float), avec,
+                    warn=False, species_list=species_list, atom_z=wfn.atom_types)
+                n_at_pad_est = -(-n_at_total // ranks) * ranks
+                n_s_est = min(n_r, max(1, int(np.ceil(
+                    (4.0 / 3.0) * np.pi * float(radii_est.max()) ** 3
+                    / max(float(wfn.cell_volume), 1.0e-12) * n_r))))
+            else:
+                n_at_pad_est, n_s_est = 0, 0
+        per_orbital_bytes = 16.0 * (_FUNCTIONS_PER_ORBITAL * n_r + 2 * n_at_pad_est * n_s_est) * ns
 
-    setup = build_vnl_setup(
-        wfn, pseudos=pseudos, nspinor=ns, derivatives=False, build_compact=False,
-        species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
-    projectors = own = share = index_host = pos_host = counts_all = None
-    if int(setup.total_R) > 0:
-        share = _Share.of(int(setup.atom_tau.shape[0]), mesh_xy)
-        (projectors, own, found, orbits, sym_spheres,
-         index_host, pos_host, counts_all) = _build_projectors(
-            wfn, pseudos, setup, share, v_scf - levels.top_ry, grid=grid, cart=cart,
-            g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list, k_star=k_star)
-        if k_star is not None and orbits is not None:
-            k_star = replace(k_star, orbits=orbits, sym_spheres=sym_spheres)
-        receipt.update(found)
-    ham = btm.Hamiltonian(g_cart_dev, jnp.asarray(cart), v_scf, projectors)
-    laps.append(time.monotonic())
-
-    # Build canonical S_{2 zeta} G-space grid and alias-free flag before tables() so every run
-    # reduces/streams directly into compressed O(N_{2z}/P) sharded theta_G (42 or 65 ch)!
-    long_waves = 0.5 * float(np.sqrt(wfn.ecutwfc))
-    need_spatial_sym = bool(k_star is not None and k_star.needs_spatial_sym)
-    alias_free = is_alias_free_wfn_grid(
-        blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
-    g_grid = S2ZetaGrid.from_cutoff(
-        grid, cart, _resolve_ecut_zeta_ry(config, wfn), p_sz, long_waves=long_waves,
-        sym=(k_star.sym if need_spatial_sym else None))
-    g_tables = g_grid.device_tables(mesh_xy)
-
-    n_padded = None if share is None else len(share.places) * ranks
-    sets_use = ([s[k_star.rep_full_k] * k_star.star_counts[:, None] for s in levels.sets]
-                if k_star is not None else levels.sets)
-    nk_norm = k_star.nk_full if k_star is not None else n_k
-
-    table, spill, u, diag_abs, diag_sq, local_res_arr = blocks.tables(
-        sets_use, ham, n_at_padded=n_padded, return_diag=True, return_local_res=True,
-        u_on_device=True, nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables,
-        alias_free=alias_free, k_chunk=k_chunk)
-    if need_spatial_sym:
-        from symmetry_maps import symmetrize_band_tail_theta_g
-        table_sym = symmetrize_band_tail_theta_g(
-            table, k_star.sym, grid, g_tables.g_int, g_tables.partner_loc,
-            valid=g_tables.valid, mesh=mesh_xy, n_2z_pad=g_grid.n_2z_pad)
-        if table_sym is not table:
-            safe_delete(table)
-        table = table_sym
-    # Release resident psi_G right after tables() finishes so HBM is freed for sphere_kernels & W!
-    blocks.release_device_cache()
-    timing.stage_wait(table)
-    laps.append(time.monotonic())
-
-    atoms_sh = k_sh = atom_states = wyckoff_basis_reps = None
-    if share is not None:
-        orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(energy_use), u)
-        atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = shard_atoms_and_sphere_kernels(
-            orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=levels.top_ry,
-            weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
-            unit=levels.edge_ry, tol=kernel_tol, band_of=blocks.band_of,
-            index_host=index_host, pos_host=pos_host, counts_all=counts_all,
-            grid=grid, n_sets=len(levels.sets), g_axis=g_grid.axis,
-            mesh_xy=mesh_xy, k_star=k_star, gather_wyckoff_reps=True,
+        k_star, k_spec, k_star_reason = _resolve_band_tail_k_star(wfn, levels, grid, sym)
+        receipt.update(
+            k_star_used=bool(k_star is not None),
+            nk_star=(int(k_star.wfn_rows.size) if k_star is not None else n_k),
+            nk_full=n_k,
         )
-        del u, orbitals
-        receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
-        if not left_out <= 10.0 * kernel_tol:
-            raise ValueError(
-                f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
-                f"projector sphere left out; want: below {10.0 * kernel_tol:g}; why: the local "
-                "basis is too small for these orbitals; fix: add a larger set to "
-                "band_tail_moments._SIZES.")
-    laps.append(time.monotonic())
+        if k_star is None and k_star_reason:
+            receipt["k_star_fallback_reason"] = k_star_reason
+        need_spatial_sym = bool(k_star is not None and k_star.needs_spatial_sym)
 
-    # <psi | H - eps | psi> = 0 state by state; its sum and per-band RMS must vanish.
-    electrons = max(float(levels.occupation.sum()) / n_k, 1.0e-12)
-    local_res = float(local_res_arr[0])
-    nonlocal_ = (
-        0.0 if atoms_sh is None
-        else float(np.asarray(_crystal_nonlocal_energy_g_program(mesh_xy)(atoms_sh.basis, k_sh)))
-    )
-    residual = (local_res + nonlocal_) / electrons
-    abs_residual = max(float(diag_abs[0]), 0.0) / electrons
-    rms_residual = float(np.sqrt(max(float(diag_sq[0]), 0.0) / electrons))
-    receipt["seconds"].update(zip(
-        ("  read orbitals", "  potential", "  projectors", "  tables", "  atom kernels"), np.diff(laps)))
-    receipt.update(
-        hamiltonian_residual_ry=residual, hamiltonian_residual_abs_ry=abs_residual,
-        hamiltonian_residual_rms_ry=rms_residual, nonlocal_energy_ry=nonlocal_ / electrons,
-        orbital_remainder_ry=float(np.sqrt(max(float(spill[0]), 0.0) / electrons)))
-    tol_ry = _HAMILTONIAN_TOL * levels.edge_ry
-    if not abs(residual) <= tol_ry or not rms_residual <= 2.0 * tol_ry:
-        raise ValueError(
-            f"GATE w_band_tail_hamiltonian: got: mean <H - eps> = {residual:.2e} Ry, RMS = "
-            f"{rms_residual:.2e} Ry per occupied band; want: mean below {tol_ry:.2g} and RMS "
-            f"below {2.0 * tol_ry:.2g}; why: the rebuilt DFT Hamiltonian is not the one of the "
-            "WFN: a k grid much coarser than that of the SCF run, another pseudopotential, or +U; "
-            "fix: a denser k grid, the pseudopotentials of the DFT run, or w_band_tail = false.")
-    if abs_residual > tol_ry:
-        log.warning(
-            "per-band <H - eps> residuals exceed tolerance despite small signed mean (cancellation)",
-            extra=message(
-                "w_band_tail_hamiltonian_cancellation",
-                found=("mean |<H - eps>| / RMS", f"{abs_residual:.2e} / {rms_residual:.2e} Ry (mean {residual:.2e} Ry)"),
-                needs=f"mean |<H - eps>| <= {tol_ry:.2g} Ry",
-                fix="check that the WFN k-grid, pseudopotentials, and PBE functional match the SCF"))
+        energy_use = levels.energy[k_star.rep_full_k] if k_star is not None else levels.energy
+        blocks = load_orbital_blocks(
+            wfn, energy_use, mesh=mesh_xy, grid=grid, per_orbital_bytes=per_orbital_bytes,
+            k_spec=k_spec)
+        k_chunk = blocks.k_chunk_size(blocks.n_bands)
 
-    sets = build_orbital_sets_g(
-        table, k_sh, atoms_sh, g_grid, g_tables,
-        mesh=mesh_xy, long_waves=long_waves, alias_free=alias_free,
-        theta_is_g=True, kernels_sharded=(atoms_sh is not None),
-    )
-    safe_delete(table)
-    receipt.update(
-        theta_g_channels=(btf.THETA_COMPRESSED_42 if alias_free else btf.THETA_COMPRESSED_65),
-        theta_g_n_modes=int(g_grid.n_2z), theta_g_alias_free=bool(alias_free),
-    )
-    return Crystal(
-        grid=grid, levels=levels, blocks=blocks, hamiltonian=ham, atoms=atoms_sh, sets=sets,
-        atom_states=atom_states, long_waves=long_waves, k_star=k_star, g_grid=g_grid,
-        g_tables=g_tables, _atom_positions_host=pos_host, _wyckoff_basis_reps=wyckoff_basis_reps,
-        _cart_host=cart.copy(),
-    )
+        share = own = index_host = pos_host = counts_all = None
+        if not is_handoff:
+            laps.append(time.monotonic())
+            spin_deg = spin_degeneracy_factor(wfn)
+            if k_star is not None:
+                scf_occ = levels.scf_occupation[k_star.rep_full_k]
+                kweights = np.asarray(k_star.star_counts, dtype=np.float64) / float(k_star.nk_full)
+            else:
+                scf_occ = levels.scf_occupation
+                kweights = np.full(n_k, 1.0 / float(n_k), dtype=np.float64)
+            rho = _compute_density_via_qsgw(
+                blocks, scf_occ, kweights, wfn=wfn, mesh_xy=mesh_xy, grid=grid,
+                spin_deg=spin_deg, k_star=k_star, k_chunk=k_chunk,
+            )
+            g_cart_dev = btm.box_momenta_device(grid, cart)
+            v_scf, _, _ = build_dft_potentials(
+                wfn, pseudos, here(rho), truncation_2d=slab, build_vnl=False,
+                species_list=species_list,
+                G_cart=jnp.moveaxis(g_cart_dev.reshape(3, *grid), 0, -1))
+            safe_delete(rho)
+            if need_spatial_sym:
+                from symmetry_maps import symmetrize_scalar_fft_field
+                # Project out even-box Nyquist-plane asymmetry in V_loc/V_xc so H = p^2 + V_scf + V_NL
+                # and nonlocal powers h_0^{1,2} beta are strictly space-group invariant.
+                v_scf = symmetrize_scalar_fft_field(v_scf, k_star.sym)
+            timing.stage_wait(v_scf)
+            laps.append(time.monotonic())
+
+            setup = build_vnl_setup(
+                wfn, pseudos=pseudos, nspinor=ns, derivatives=False, build_compact=False,
+                species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
+            if int(setup.total_R) > 0:
+                share = _Share.of(int(setup.atom_tau.shape[0]), mesh_xy)
+                (projectors, own, found, orbits, sym_spheres,
+                 index_host, pos_host, counts_all) = _build_projectors(
+                    wfn, pseudos, setup, share, v_scf - levels.top_ry, grid=grid, cart=cart,
+                    g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list, k_star=k_star)
+                if k_star is not None and orbits is not None:
+                    k_star = replace(k_star, orbits=orbits, sym_spheres=sym_spheres)
+                receipt.update(found)
+            ham = btm.Hamiltonian(g_cart_dev, jnp.asarray(cart), v_scf, projectors)
+            laps.append(time.monotonic())
+        else:
+            if need_spatial_sym:
+                from symmetry_maps import symmetrize_scalar_fft_field
+                v_scf = symmetrize_scalar_fft_field(v_scf_base, k_star.sym)
+            if has_nonlocal:
+                pseudos, _ = load_pseudopotentials_agreed(
+                    getattr(config, "_pseudo_dir", None) or base_dir, base_dir, mesh=mesh_xy)
+                species_list = extract_species(pseudos)
+                setup = build_vnl_setup(
+                    wfn, pseudos=pseudos, nspinor=ns, derivatives=False, build_compact=False,
+                    species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
+                share = _Share.of(int(setup.atom_tau.shape[0]), mesh_xy)
+                if need_spatial_sym or not isinstance(proj_base, ShardedProjectors):
+                    (projectors, own, found, orbits, sym_spheres,
+                     index_host, pos_host, counts_all) = _build_projectors(
+                        wfn, pseudos, setup, share, v_scf - levels.top_ry, grid=grid, cart=cart,
+                        g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list, k_star=k_star)
+                    if k_star is not None and orbits is not None:
+                        k_star = replace(k_star, orbits=orbits, sym_spheres=sym_spheres)
+                    receipt.update(found)
+                else:
+                    n_at = int(proj_base.n_atoms)
+                    index_host = np.asarray(gather_to_host(proj_base.index), dtype=np.int32)[:n_at]
+                    pos_cand = handoff_base.atom_positions_for_waves()
+                    pos_host = (
+                        np.asarray(gather_to_host(proj_base.position), dtype=np.float64)[:n_at]
+                        if pos_cand is None else np.asarray(pos_cand, dtype=np.float64)[:n_at]
+                    )
+                    counts_all = np.asarray(gather_to_host(proj_base.counts), dtype=np.int32)[:n_at]
+                    own_arr = np.array([a if a is not None else -1 for a in share.own], dtype=np.int32)
+                    valid, safe = own_arr >= 0, np.maximum(own_arr, 0)
+                    _, own = _compute_own_atoms(
+                        setup, share, v_scf - levels.top_ry, grid=grid, cart=cart,
+                        g_cart_dev=g_cart_dev,
+                        indices_own_arr=np.where(valid[:, None], index_host[safe], np.int32(0)),
+                        pos_own_arr=np.where(valid[:, None, None], pos_host[safe], 0.0),
+                        counts_own_arr=np.where(valid, counts_all[safe], 0).astype(np.int32),
+                        ecutwfc=float(wfn.ecutwfc), mesh=mesh_xy,
+                    )
+            ham = btm.Hamiltonian(g_cart_dev, ham_base.cart, v_scf, projectors)
+
+        # Build canonical S_{2 zeta} G-space grid and alias-free flag before tables() so every run
+        # reduces/streams directly into compressed O(N_{2z}/P) sharded theta_G (42 or 65 ch)!
+        alias_free = is_alias_free_wfn_grid(
+            blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
+        if (not is_handoff) or need_spatial_sym or g_grid is None or g_tables is None:
+            g_grid = S2ZetaGrid.from_cutoff(
+                grid, cart, _resolve_ecut_zeta_ry(config, wfn), p_sz, long_waves=long_waves,
+                sym=(k_star.sym if need_spatial_sym else None))
+            g_tables = g_grid.device_tables(mesh_xy)
+
+        n_padded = None if share is None else len(share.places) * ranks
+        sets_raw = [levels.window] if is_handoff else levels.sets
+        sets_use = ([s[k_star.rep_full_k] * k_star.star_counts[:, None] for s in sets_raw]
+                    if k_star is not None else sets_raw)
+        nk_norm = k_star.nk_full if k_star is not None else n_k
+
+        if is_handoff:
+            table, _, u = blocks.tables(
+                sets_use, ham, n_at_padded=n_padded, return_diag=False, u_on_device=True,
+                nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables, alias_free=alias_free,
+                k_chunk=k_chunk)
+        else:
+            table, spill, u, diag_abs, diag_sq, local_res_arr = blocks.tables(
+                sets_use, ham, n_at_padded=n_padded, return_diag=True, return_local_res=True,
+                u_on_device=True, nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables,
+                alias_free=alias_free, k_chunk=k_chunk)
+        if need_spatial_sym:
+            from symmetry_maps import symmetrize_band_tail_theta_g
+            table_sym = symmetrize_band_tail_theta_g(
+                table, k_star.sym, grid, g_tables.g_int, g_tables.partner_loc,
+                valid=g_tables.valid, mesh=mesh_xy, n_2z_pad=g_grid.n_2z_pad)
+            if table_sym is not table:
+                safe_delete(table)
+            table = table_sym
+        # Release resident psi_G right after tables() finishes so HBM is freed for sphere_kernels & W!
+        blocks.release_device_cache()
+        if not is_handoff:
+            timing.stage_wait(table)
+            laps.append(time.monotonic())
+
+        if share is not None:
+            orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(energy_use), u)
+            atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = shard_atoms_and_sphere_kernels(
+                orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=levels.top_ry,
+                weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
+                unit=levels.edge_ry, tol=float(kernel_tol), band_of=blocks.band_of,
+                index_host=index_host, pos_host=pos_host, counts_all=counts_all,
+                grid=grid, n_sets=len(sets_raw), g_axis=g_grid.axis,
+                mesh_xy=mesh_xy, k_star=k_star, gather_wyckoff_reps=True,
+            )
+            del u, orbitals
+            receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
+            if not left_out <= 10.0 * float(kernel_tol):
+                raise ValueError(
+                    f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
+                    f"projector sphere left out; want: below {10.0 * float(kernel_tol):g}; why: the local "
+                    "basis is too small for these orbitals; fix: add a larger set to "
+                    "band_tail_moments._SIZES.")
+        if not is_handoff:
+            laps.append(time.monotonic())
+            # <psi | H - eps | psi> = 0 state by state; its sum and per-band RMS must vanish.
+            electrons = max(float(levels.occupation.sum()) / n_k, 1.0e-12)
+            local_res = float(local_res_arr[0])
+            nonlocal_ = (
+                0.0 if atoms_sh is None
+                else float(np.asarray(_crystal_nonlocal_energy_g_program(mesh_xy)(atoms_sh.basis, k_sh)))
+            )
+            residual = (local_res + nonlocal_) / electrons
+            abs_residual = max(float(diag_abs[0]), 0.0) / electrons
+            rms_residual = float(np.sqrt(max(float(diag_sq[0]), 0.0) / electrons))
+            receipt["seconds"].update(zip(
+                ("  read orbitals", "  potential", "  projectors", "  tables", "  atom kernels"), np.diff(laps)))
+            receipt.update(
+                hamiltonian_residual_ry=residual, hamiltonian_residual_abs_ry=abs_residual,
+                hamiltonian_residual_rms_ry=rms_residual, nonlocal_energy_ry=nonlocal_ / electrons,
+                orbital_remainder_ry=float(np.sqrt(max(float(spill[0]), 0.0) / electrons)))
+            tol_ry = _HAMILTONIAN_TOL * levels.edge_ry
+            if not abs(residual) <= tol_ry or not rms_residual <= 2.0 * tol_ry:
+                raise ValueError(
+                    f"GATE w_band_tail_hamiltonian: got: mean <H - eps> = {residual:.2e} Ry, RMS = "
+                    f"{rms_residual:.2e} Ry per occupied band; want: mean below {tol_ry:.2g} and RMS "
+                    f"below {2.0 * tol_ry:.2g}; why: the rebuilt DFT Hamiltonian is not the one of the "
+                    "WFN: a k grid much coarser than that of the SCF run, another pseudopotential, or +U; "
+                    "fix: a denser k grid, the pseudopotentials of the DFT run, or w_band_tail = false.")
+            if abs_residual > tol_ry:
+                log.warning(
+                    "per-band <H - eps> residuals exceed tolerance despite small signed mean (cancellation)",
+                    extra=message(
+                        "w_band_tail_hamiltonian_cancellation",
+                        found=("mean |<H - eps>| / RMS", f"{abs_residual:.2e} / {rms_residual:.2e} Ry (mean {residual:.2e} Ry)"),
+                        needs=f"mean |<H - eps>| <= {tol_ry:.2g} Ry",
+                        fix="check that the WFN k-grid, pseudopotentials, and PBE functional match the SCF"))
+
+        sets = build_orbital_sets_g(
+            table, k_sh, atoms_sh, g_grid, g_tables,
+            mesh=mesh_xy, long_waves=long_waves, alias_free=alias_free,
+            theta_is_g=True, kernels_sharded=(atoms_sh is not None),
+        )
+        safe_delete(table)
+        table = None
+        receipt.update(
+            theta_g_channels=(btf.THETA_COMPRESSED_42 if alias_free else btf.THETA_COMPRESSED_65),
+            theta_g_n_modes=int(g_grid.n_2z), theta_g_alias_free=bool(alias_free),
+        )
+        out_crystal = Crystal(
+            grid=grid, levels=levels, blocks=blocks, hamiltonian=ham, atoms=atoms_sh, sets=sets,
+            atom_states=atom_states, long_waves=long_waves, k_star=k_star, g_grid=g_grid,
+            g_tables=g_tables, _atom_positions_host=pos_host, _wyckoff_basis_reps=wyckoff_basis_reps,
+            _cart_host=cart.copy(),
+        )
+    except BaseException:
+        if is_handoff:
+            safe_delete(table, k_sh)
+            if v_scf is not v_scf_base:
+                safe_delete(v_scf)
+            if g_cart_dev is not g_cart_base:
+                safe_delete(g_cart_dev)
+            if projectors is not proj_base:
+                release_spill_tree(projectors, is_leaf=is_host_spill)
+            if g_tables is not g_tables_base:
+                release_spill_tree(g_tables, is_leaf=is_host_spill)
+            if atoms_sh is not None:
+                release_spill_tree(atoms_sh, is_leaf=is_host_spill)
+            if atom_states is not None:
+                release_spill_tree((atom_states.g, atom_states.fold, atom_states.c), is_leaf=is_host_spill)
+            if blocks is not None and hasattr(blocks, "release_device_cache"):
+                blocks.release_device_cache()
+            _release_handoff_base(handoff_base)
+        raise
+
+    if is_handoff:
+        _release_handoff_base(handoff_base, keep=out_crystal)
+    return out_crystal

@@ -640,9 +640,10 @@ def forces_plan(
     ``(2*N_tau + 18) * QM_eff`` for ground-state RPA forces or
     ``(2*N_tau + 2*N_line + 37) * QM_eff`` with carriers/excitons), peak HBM across the
     4 sub-stages (``forces.orbitals``, ``forces.matrices``, ``forces.bands``,
-    ``forces.closure``), and host peak per rank (``spilled_stacks_host + fields_aside + _z_host``).
+    ``forces.closure``), and host peak per rank (``spilled_stacks_host + fields_aside``).
     See ``docs/architecture/forces.md``.
     """
+    del n_proj_rows
     from common.stage_plan import choose_q_batch_width
     from runtime.tiles import static_cap_bytes
     from .band_tail_algebra import FACES_PER_Q, MATRICES_PER_Q
@@ -692,9 +693,8 @@ def forces_plan(
         + occ_psi_grid_b
     )
 
-    # Replicated host projector table MeanField._z_host: (n_k, total_R, ng) complex128.
-    n_proj_est = max(1, int(n_proj_rows)) if n_proj_rows is not None else max(8, 4 * n_occ_raw)
-    z_host_bytes = C16 * float(d.nk) * float(n_proj_est) * float(d.ng)
+    # MeanField._z_host was deleted (VNL projectors are built lazily on GPU per k-chunk).
+    z_host_bytes = 0.0
 
     eff_budget = float(budget_bytes) if float(budget_bytes) > 0.0 else float(32 << 30)
     avail_hbm = max(0.0, eff_budget - max(0.0, float(resident_bytes)))
@@ -742,7 +742,7 @@ def forces_plan(
     else:
         stacks_host_live = spilled_stacks_raw
         stacks_disk_per_rank = 0.0
-    host_bytes = stacks_host_live + fields_aside_host + z_host_bytes
+    host_bytes = stacks_host_live + fields_aside_host
     disk_bytes_total = stacks_disk_per_rank * float(p_ranks)
 
     # 1. forces.orbitals: build_crystal (bounded orbital tables + sharded G-tables/atoms) + _fields.
@@ -848,7 +848,7 @@ def forces_plan(
         fields_dev + orbitals_dev + QM_eff + stacks_dev
         + turned_b + closure_table + half_ws + orb_diff_b
     )
-    s_meanfield = fields_dev + orbitals_dev + QM_eff + stacks_dev + z_host_bytes + 4.0 * occ_rows_b
+    s_meanfield = fields_dev + orbitals_dev + QM_eff + stacks_dev + 4.0 * occ_rows_b
     s_closure = max(s_closure_eval, s_meanfield)
 
     substages = {
@@ -874,7 +874,7 @@ def forces_plan(
         scaling = "O(1/P)"
     else:
         bottleneck = (
-            "forces.closure (meanfield CG + _z)"
+            "forces.closure (meanfield CG)"
             if s_meanfield > s_closure_eval
             else "forces.closure (half + orb diff)"
         )

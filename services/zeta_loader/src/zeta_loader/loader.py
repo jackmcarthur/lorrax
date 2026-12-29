@@ -567,6 +567,23 @@ class ZetaLoader:
             partition_spec=P(None, ('x', 'y'), None),
         )
 
+    def open_zeta_G_prefetch(
+        self,
+        mu_count: int,
+        *,
+        q_count: int = 1,
+        max_inflight: int = 2,
+    ):
+        """Open a :class:`SlabPrefetcher` for ``(q_count, mu_count, n_G_sph_disk)`` G-flat slabs."""
+        self._refuse_unless_g_flat("open_zeta_G_prefetch")
+        return self.slab_io.open_prefetch(
+            self._zeta_dataset_name,
+            partition_spec=P(None, ("x", "y"), None),
+            shard_shape=(int(q_count), int(mu_count), int(self.n_G_sph_disk)),
+            dtype=np.complex128,
+            max_inflight=int(max_inflight),
+        )
+
     # ------------------------------------------------------------------
     # Local plan — NON-COLLECTIVE, and that is the contract
     # ------------------------------------------------------------------
