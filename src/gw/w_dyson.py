@@ -247,6 +247,56 @@ def _fused_batch_sym_dyson_program(
     def _body(*args):
         pref_s = args[-1]
         mats = _to_batch(args[:-1])
+        k_loc = int(mats[0].shape[0])
+        if k_loc > 1 and n_ext >= 256:
+            # Scan one (n_ext, n_ext) matrix at a time and overwrite the local
+            # chi[/dchi] carry buffers in place so every Dyson + HPD/LU
+            # intermediate stays 1/k_loc size (and no extra (k_loc, n_ext, n_ext)
+            # scan output or (n_ext, n_ext) eye buffer is hoisted across
+            # _to_batch's all_to_all).
+            pref_1q = jnp.reshape(pref_s, ()) if pref_s.size == 1 else pref_s
+            wc_dtype = jnp.result_type(mats[0].dtype, mats[1].dtype, pref_1q.dtype)
+            wc_init = mats[1] if mats[1].dtype == wc_dtype else mats[1].astype(wc_dtype)
+            diag_idx = jnp.arange(n_ext, dtype=jnp.int32)
+            one = jnp.asarray(1.0, dtype=wc_dtype)
+
+            def _wc_1q(hi, ci):
+                xi = pref_1q * jnp.matmul(jnp.matmul(hi, ci), hi)
+                ai = (-xi).at[diag_idx, diag_idx].set(
+                    one - jnp.diagonal(xi), unique_indices=True,
+                )
+                return jnp.matmul(jnp.matmul(hi, solve_local_hpd_or_lu(ai, xi)), hi)
+
+            if has_dchi:
+                dwc_dtype = jnp.result_type(wc_dtype, mats[2].dtype)
+                dwc_init = mats[2] if mats[2].dtype == dwc_dtype else mats[2].astype(dwc_dtype)
+
+                def _step_pair(carry, hi):
+                    idx, wc_buf, dwc_buf = carry
+                    wc_i = _wc_1q(hi, wc_buf[idx])
+                    w_i = wc_i + jnp.matmul(hi, hi)
+                    dwc_i = jnp.matmul(jnp.matmul(w_i, pref_1q * dwc_buf[idx]), w_i)
+                    return (
+                        idx + jnp.int32(1),
+                        wc_buf.at[idx].set(wc_i),
+                        dwc_buf.at[idx].set(dwc_i),
+                    ), None
+
+                (_, wc_loc, dwc_loc), _ = jax.lax.scan(
+                    _step_pair, (jnp.int32(0), wc_init, dwc_init), mats[0], unroll=1,
+                )
+                return _to_face((wc_loc, dwc_loc)) if on_face else (wc_loc, dwc_loc)
+
+            def _step_wc(carry, hi):
+                idx, wc_buf = carry
+                wc_i = _wc_1q(hi, wc_buf[idx])
+                return (idx + jnp.int32(1), wc_buf.at[idx].set(wc_i)), None
+
+            (_, wc_loc), _ = jax.lax.scan(
+                _step_wc, (jnp.int32(0), wc_init), mats[0], unroll=1,
+            )
+            return _to_face((wc_loc,))[0] if on_face else wc_loc
+
         eye = jnp.eye(n_ext, dtype=mats[0].dtype)
         if has_dchi:
             wc_loc, dwc_loc = dyson_sym_pair(

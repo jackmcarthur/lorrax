@@ -242,36 +242,21 @@ def tri_solve_local(l, b, *, transpose=False, conjugate=False, native=None):
 
 
 _ORIG_SOLVE_LOCAL = solve_local
+#: Matrix byte floor above which batched :func:`solve_local_hpd_or_lu` scans
+#: per matrix via ``lax.scan(..., unroll=1)`` so ``lax.cond`` temporaries stay
+#: ``O(n^2)`` instead of ``O(k_batch * n^2)`` and each slice chooses HPD vs LU
+#: independently.
+_HPD_SCAN_MIN_MATRIX_BYTES = 1 << 20
 
 
-def solve_local_hpd_or_lu(
+def _solve_local_hpd_or_lu_core(
     a,
     b,
     *,
-    check_hermitian: bool = True,
-    min_diag_rel: float | None = None,
-    lu_fn=None,
+    check_hermitian: bool,
+    min_diag_rel: float | None,
+    lu_fn,
 ):
-    """Solve ``a @ x = b`` locally via HPD Cholesky when Hermitian-PD, else exact LU.
-
-    With ``check_hermitian=True`` (default), checks Hermiticity in ``O(n^2)`` first
-    (fused reduction, zero extra matrix buffer) so non-Hermitian real-axis / complex-frequency
-    operators skip Cholesky completely and incur zero wasted ``O(n^3)`` work or extra HBM.
-    Static / pure-imaginary symmetric-root Dyson operators and SPD NNLS principal systems
-    run ``cholesky`` + 2x :func:`tri_solve_local` (~2x fewer flops, zero pivoting, ROCm
-    ``> 2^31``-byte span safe), falling back inside ``lax.cond`` to :func:`solve_local` (LU)
-    on indefinite or near-singular inputs.
-    """
-    if a.dtype != b.dtype:
-        dt = jnp.result_type(a, b)
-        a = a.astype(dt)
-        b = b.astype(dt)
-    if lu_fn is None:
-        import sys
-        pkg = sys.modules.get("distrib_la")
-        pkg_solve = getattr(pkg, "solve_local", solve_local) if pkg is not None else solve_local
-        lu_fn = pkg_solve if pkg_solve is not _ORIG_SOLVE_LOCAL else solve_local
-
     n = int(a.shape[-1])
     real_dtype = a.real.dtype
     eps = float(jnp.finfo(real_dtype).eps)
@@ -288,8 +273,7 @@ def solve_local_hpd_or_lu(
     )
 
     def _try_hpd(_):
-        a_h = 0.5 * (a + jnp.conj(jnp.swapaxes(a, -1, -2))) if check_hermitian else a
-        chol = jnp.linalg.cholesky(a_h)
+        chol = jax.lax.linalg.cholesky(a, symmetrize_input=bool(check_hermitian))
         diag_l = jnp.real(jnp.diagonal(chol, axis1=-2, axis2=-1))
         min_diag = (
             jnp.asarray(eff_min_diag, dtype=real_dtype)
@@ -319,4 +303,74 @@ def solve_local_hpd_or_lu(
         _try_hpd,
         lambda _: lu_fn(a, b),
         operand=None,
+    )
+
+
+def solve_local_hpd_or_lu(
+    a,
+    b,
+    *,
+    check_hermitian: bool = True,
+    min_diag_rel: float | None = None,
+    lu_fn=None,
+):
+    """Solve ``a @ x = b`` locally via HPD Cholesky when Hermitian-PD, else exact LU.
+
+    With ``check_hermitian=True`` (default), checks Hermiticity in ``O(n^2)`` first
+    (fused reduction, zero extra matrix buffer) so non-Hermitian real-axis / complex-frequency
+    operators skip Cholesky completely and incur zero wasted ``O(n^3)`` work or extra HBM.
+    Static / pure-imaginary symmetric-root Dyson operators and SPD NNLS principal systems
+    run ``lax.linalg.cholesky(..., symmetrize_input=check_hermitian)`` + 2x
+    :func:`tri_solve_local` (~2x fewer flops, zero pivoting, ROCm ``> 2^31``-byte span safe),
+    falling back inside ``lax.cond`` to :func:`solve_local` (LU) on indefinite or near-singular
+    inputs.  Large batched stacks (``k_batch > 1`` and ``n^2 * itemsize >= 1 MiB``) scan
+    per matrix via ``lax.scan(..., unroll=1)`` so ``lax.cond`` temporaries shrink by
+    ``k_batch`` and each matrix chooses HPD vs LU independently.
+    """
+    if a.dtype != b.dtype:
+        dt = jnp.result_type(a, b)
+        a = a.astype(dt)
+        b = b.astype(dt)
+    if lu_fn is None:
+        import sys
+        pkg = sys.modules.get("distrib_la")
+        pkg_solve = getattr(pkg, "solve_local", solve_local) if pkg is not None else solve_local
+        lu_fn = pkg_solve if pkg_solve is not _ORIG_SOLVE_LOCAL else solve_local
+
+    n = int(a.shape[-1])
+    if a.ndim >= 3:
+        lead = a.shape[:-2]
+        k_batch = math.prod(lead)
+        if k_batch > 1 and n * n * int(a.dtype.itemsize) >= _HPD_SCAN_MIN_MATRIX_BYTES:
+            b_vec = (b.ndim == 1) or (
+                b.ndim == a.ndim - 1
+                and int(b.shape[-1]) == n
+                and all(int(db) in (1, int(da)) for db, da in zip(b.shape[:-1], lead))
+            )
+            a_flat = a.reshape((k_batch, n, n))
+            if b_vec:
+                b_flat = jnp.broadcast_to(b, lead + (n,)).reshape((k_batch, n))
+            else:
+                nrhs = int(b.shape[-1])
+                b_flat = jnp.broadcast_to(b, lead + (n, nrhs)).reshape((k_batch, n, nrhs))
+
+            def _scan_step(_, pair):
+                ai, bi = pair
+                return None, _solve_local_hpd_or_lu_core(
+                    ai,
+                    bi,
+                    check_hermitian=check_hermitian,
+                    min_diag_rel=min_diag_rel,
+                    lu_fn=lu_fn,
+                )
+
+            _, out_flat = jax.lax.scan(_scan_step, None, (a_flat, b_flat), unroll=1)
+            return out_flat.reshape(lead + (n,)) if b_vec else out_flat.reshape(lead + (n, nrhs))
+
+    return _solve_local_hpd_or_lu_core(
+        a,
+        b,
+        check_hermitian=check_hermitian,
+        min_diag_rel=min_diag_rel,
+        lu_fn=lu_fn,
     )

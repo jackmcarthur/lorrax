@@ -489,7 +489,7 @@ def test_nonnegative_quadratic_local_and_native2d_cholesky_parity_and_hlo(mesh2x
         nonnegative._fused_program(mesh2x2, n_hlo, n_hlo, lin_n2d, False, use_local=False),
     ):
         hlo = fn.lower(a_id, b_one, maxit).as_text().lower()
-        assert "cholesky" in hlo
+        assert ("cholesky" in hlo) or ("potrf" in hlo)
         assert "while" in hlo
         assert "debug_callback" not in hlo and "python_cpu_callback" not in hlo
 
@@ -509,18 +509,18 @@ def test_w_dyson_solve_local_hpd_or_lu_exact_parity_and_branches(dtype, monkeypa
     n = 12
     chol_calls: list[int] = []
     lu_calls: list[int] = []
-    orig_chol = jnp.linalg.cholesky
+    orig_chol = jax.lax.linalg.cholesky
     orig_solve = distrib_la.solve_local
 
-    def _spy_chol(x):
+    def _spy_chol(x, **kwargs):
         jax.debug.callback(lambda: chol_calls.append(1))
-        return orig_chol(x)
+        return orig_chol(x, **kwargs)
 
     def _spy_lu(a, b):
         jax.debug.callback(lambda: lu_calls.append(1))
         return orig_solve(a, b)
 
-    monkeypatch.setattr(jnp.linalg, "cholesky", _spy_chol)
+    monkeypatch.setattr(jax.lax.linalg, "cholesky", _spy_chol)
     monkeypatch.setattr(distrib_la, "solve_local", _spy_lu)
     run_hpd_or_lu = jax.jit(w_dyson.solve_local_hpd_or_lu)
 
