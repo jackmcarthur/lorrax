@@ -309,7 +309,8 @@ def test_cell_wings_and_h_dag_on_distributed_face(cpu_mesh_2x2, logarithm):
             ops, stage_in, *tables_rep,
             nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=factor, g_s=g_s,
             share=share, logarithm=logarithm, with_h_dag=with_h_dag)
-        assert len(adj_calls) == (0 if with_h_dag else 1)
+        # Precomputing t_dag = (adj(t0), adj(t1)) uses 2 adj calls; with_h_dag=True avoids the 3rd (adj(h)).
+        assert len(adj_calls) == (2 if with_h_dag else 3)
         for key in ("k_bar", "fold", "potential", "value"):
             assert got[key].sharding.spec == pw.FACE
             np.testing.assert_allclose(np.asarray(got[key]), np.asarray(ref[key]), atol=1e-12)
@@ -433,6 +434,75 @@ def test_frequency_stage_both_matches_separate_stages(cpu_mesh_2x2, with_cell):
                 assert got["k_bar_rpa"].sharding.spec == pw.FACE
                 assert got["fold"].sharding.spec == pw.FACE
                 assert got["potential"].sharding.spec == pw.FACE
+                for hp in got["head_pull"]:
+                    assert hp.sharding.spec == pw.FACE
+
+
+@pytest.mark.parametrize("is_complex", [False, True])
+def test_gamma_cell_low_rank_eliminates_nmu3_head_gemms(cpu_mesh_2x2, is_complex):
+    """Low-rank Gamma cell executes 0 extra (N_mu, N_mu)@(N_mu, N_mu) GEMMs in head_k_bar and head_pull."""
+    from dataclasses import replace
+    from gw import band_tail_algebra as algebra
+    from gw.forces.head import cell_nodes
+    mesh, n, g_s = cpu_mesh_2x2, 8, 2.0
+    nu, weight, factor, share = 0.4 * EDGE, 0.7, 2.0 * g_s / EDGE, 0.3
+    rng, _, ops_car, _, _ = _stage(True, seed=53 + int(is_complex), n=n)
+    if not is_complex:
+        ops_car = [a.real for a in ops_car]
+    weight_c, _, dyads = cell_nodes(np.eye(3) * 1.1, (2, 2, 2), slab=False, volume=100.0)
+    wings = np.zeros((1, n, 4), complex if is_complex else float)
+    wings[:, :, :3] = 0.1 * (_random(rng, 1, n, 3) if is_complex else rng.normal(size=(1, n, 3)))
+    direct = 0.05 * _hermitian(rng, 1, 3, 3).real + 2.0 * np.eye(3)
+    tables_loc = [jnp.asarray(x) for x in (direct.reshape(1, 9), weight_c[None], dyads.reshape(1, -1))]
+    tables_rep = [pw.everywhere(x, mesh) for x in (direct.reshape(1, 9), weight_c[None], dyads.reshape(1, -1))]
+
+    fops = algebra.face_ops(mesh)
+    car_face = [_face(a, mesh) for a in ops_car]
+    h_dag = fops.adj(car_face[1])
+
+    def _run_counting(with_cell: bool):
+        square_gemms = []
+
+        def spy_mm(a, b, **kw):
+            if int(a.shape[1]) == n and int(a.shape[2]) == n and int(b.shape[1]) == n and int(b.shape[2]) == n:
+                square_gemms.append((a.shape, b.shape, kw.get("ta", "N"), kw.get("tb", "N")))
+            return fops.mm(a, b, **kw)
+
+        ops_spy = replace(fops, mm=spy_mm)
+        stage_in = [car_face[0], car_face[1], h_dag, *car_face[2:], *([_face(wings, mesh)] if with_cell else [])]
+        out = matrices.frequency_stage_both(
+            ops_spy, stage_in, *(tables_rep if with_cell else ()),
+            nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s,
+            **(dict(share=share, logarithm=True) if with_cell else {}), with_h_dag=True,
+        )
+        return out, len(square_gemms)
+
+    _, n_sq_plain = _run_counting(False)
+    out_cell, n_sq_cell = _run_counting(True)
+    # Adding the Gamma cell adds ZERO full N_mu x N_mu x N_mu GEMMs (previously 6: head_k_bar + 5 in head_pull)!
+    assert n_sq_cell == n_sq_plain, f"Gamma cell added {n_sq_cell - n_sq_plain} N_mu^3 GEMMs!"
+
+    ref_rpa = matrices.frequency_stage(
+        local_ops(), [*[jnp.asarray(a) for a in ops_car[:12]], jnp.asarray(wings)], *tables_loc,
+        nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s, share=share, logarithm=True,
+    )
+    np.testing.assert_allclose(np.asarray(out_cell["k_bar_rpa"]), np.asarray(ref_rpa["k_bar"]), atol=1e-12)
+    for cp, hp, rp in zip(out_cell["carrier_pull"], out_cell["head_pull"], ref_rpa["pull"], strict=True):
+        np.testing.assert_allclose(g_s * np.asarray(cp) + np.asarray(hp), np.asarray(rp), atol=1e-12)
+
+    # Static carrier cell (nu=0, weight=0, no pairs): also uses pull_low_rank with exact parity.
+    ref_stat = matrices.frequency_stage(
+        local_ops(), [*[jnp.asarray(a) for a in ops_car[:12]], jnp.asarray(wings)], *tables_loc,
+        nu=0.0, weight=0.0, edge=EDGE, factor=factor, g_s=g_s, share=share, logarithm=False,
+    )
+    got_stat = matrices.frequency_stage(
+        fops, [car_face[0], car_face[1], h_dag, *car_face[2:12], _face(wings, mesh)], *tables_rep,
+        nu=0.0, weight=0.0, edge=EDGE, factor=factor, g_s=g_s, share=share, logarithm=False, with_h_dag=True,
+    )
+    np.testing.assert_allclose(np.asarray(got_stat["k_bar"]), np.asarray(ref_stat["k_bar"]), atol=1e-12)
+    for gp, rp in zip(got_stat["pull"], ref_stat["pull"], strict=True):
+        assert gp.sharding.spec == pw.FACE
+        np.testing.assert_allclose(np.asarray(gp), np.asarray(rp), atol=1e-12)
 
 
 def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole: bool, deep: bool = False):
@@ -1622,3 +1692,354 @@ def test_unified_energy_diff_program_tolerances(cpu_mesh_2x2):
     use = outside[None, :, None] & (np.abs(d) > 1.0e-6)
     ref_den = np.where(use, r / np.where(use, d, 1.0), 0.0)
     np.testing.assert_allclose(got_den, ref_den, atol=1e-14)
+
+
+def test_wave_rows_and_shared_planewave_helpers(cpu_mesh_2x2):
+    """Shared SphereBoxPlan.from_gvecs_with_index, pack/unpack_real_pairs, project_out_rows, and _energy_diff modes."""
+    from common.fft_helpers import SphereBoxPlan
+    from gw import wave_rows as wr
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(101)
+
+    # 1. SphereBoxPlan.from_gvecs_with_index matches manual construction including padded sentinels.
+    grid = (8, 8, 6)
+    g = np.array([[[0, 0, 0], [1, 0, 0], [-1, 2, -1], [0, 0, 0]],
+                  [[0, 0, 0], [0, -1, 1], [0, 0, 0], [0, 0, 0]]], dtype=np.int64)
+    live = np.array([[True, True, True, False], [True, True, False, False]])
+    plan, idx = SphereBoxPlan.from_gvecs_with_index(g, grid, live)
+    plan_ref = SphereBoxPlan.from_gvecs_3d(g, grid, mask=live)
+    flat_ref = np.ravel_multi_index(tuple(np.moveaxis(g % np.asarray(grid), -1, 0)), grid)
+    flat_ref = np.where(live, flat_ref, plan_ref.full_size + np.arange(g.shape[1]))
+    np.testing.assert_array_equal(idx, plan_ref.compact_box_index_np(flat_ref))
+    assert plan.bbox_size == plan_ref.bbox_size
+
+    # 2. pack_real_pairs / unpack_real_pairs exact round-trip for even and odd lengths, real and complex.
+    for m in (4, 5, 6):
+        x_real = jnp.asarray(rng.normal(size=(m, 7)))
+        p_r, n_even = wr.pack_real_pairs(x_real)
+        assert n_even == m + (m % 2) and p_r.shape == (n_even // 2, 7) and jnp.iscomplexobj(p_r)
+        np.testing.assert_allclose(wr.unpack_real_pairs(p_r, m), x_real, atol=1e-15)
+        x_cplx = jnp.asarray(_random(rng, m, 3))
+        p_c, _ = wr.pack_real_pairs(x_cplx)
+        expected = x_cplx[0::2] + 1j * (
+            x_cplx[1::2] if m % 2 == 0 else jnp.pad(x_cplx[1::2], ((0, 1), (0, 0))))
+        np.testing.assert_allclose(p_c, expected, atol=1e-15)
+
+    # 3. project_out_rows removes exact basis component on 2x2 ROWS.
+    q_mat, _ = np.linalg.qr(_random(rng, 16, 4))
+    basis = _rows(q_mat.T[None], mesh)                              # (1, 4, 16) orthonormal rows
+    vec = _rows(_random(rng, 1, 8, 16), mesh)
+    proj = pw.project_out_rows(vec, basis, mesh)
+    np.testing.assert_allclose(np.asarray(pw.overlaps(basis, proj, mesh)), 0.0, atol=1e-13)
+    np.testing.assert_allclose(np.asarray(pw.overlaps(proj, basis, mesh)), 0.0, atol=1e-13)
+
+    # 4. _energy_diff_program modes "diagonal" and "weighted" match exact formulas across tolerance edges.
+    e = np.array([[0.0, 5.0e-7, 2.0e-6, 5.0e-5, 2.0e-4, 0.5, 1.0, 2.0]])
+    r = _random(rng, 1, 8, 8)
+    r_adj = _dagger(r)
+    slope = rng.normal(size=(1, 8))
+    got_diag = np.asarray(pw._energy_diff_program(mesh, "diagonal")(
+        _face(r, mesh), _face(r_adj, mesh), pw.everywhere(e, mesh), pw.everywhere(slope, mesh)))
+    d = e[:, None, :] - e[:, :, None]
+    same_d = np.abs(d) < 1.0e-6
+    ref_diag = np.where(same_d, 0.0, (r - r_adj) / np.where(same_d, 1.0, d))
+    idx_d = np.arange(8)
+    ref_diag[:, idx_d, idx_d] = slope
+    np.testing.assert_allclose(got_diag, ref_diag, atol=1e-14)
+
+    total = _random(rng, 1, 8, 8)
+    op = _random(rng, 1, 8, 8)
+    w = rng.normal(size=(1, 8))
+    dw_slope = rng.normal(size=(1, 8))
+    got_w = np.asarray(pw._energy_diff_program(mesh, "weighted")(
+        _face(total, mesh), _face(op, mesh), pw.everywhere(e, mesh),
+        pw.everywhere(w, mesh), pw.everywhere(dw_slope, mesh)))
+    same_w = np.abs(d) < 1.0e-4
+    mean_s = 0.5 * (dw_slope[:, :, None] + dw_slope[:, None, :])
+    ref_w = total + op * np.where(same_w, mean_s, (w[:, None, :] - w[:, :, None]) / np.where(same_w, 1.0, d))
+    np.testing.assert_allclose(got_w, ref_w, atol=1e-14)
+
+
+def test_real_gamma_cell_float64_and_svd_compression_parity(cpu_mesh_2x2, monkeypatch):
+    """Native float64 RealGammaGauge Cell + _moved reuse + thin SVD compression match uncompressed complex Cell < 1e-12."""
+    from gw.forces import head
+    rng, mesh = np.random.default_rng(202), cpu_mesh_2x2
+    grid = (6, 6, 6)
+    g_list = [[i, j, k] for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)]
+    g = np.array([g_list], dtype=np.int64)                          # (1, 27, 3)
+    n_g = g.shape[1]
+    live = np.ones((1, n_g), dtype=bool)
+    k_crys = np.zeros((1, 3), dtype=np.float64)
+    partner = pw.partners(k_crys, g, live, grid)
+    spheres = pw.Spheres(grid, (1, 1, 1), k_crys, np.array([0]), g, live, partner, spins=1)
+
+    # Build orthonormal real-in-r Gamma orbitals (n_bands=8, n_occ=4; 2x2 mesh -> exact multiple of 4).
+    n_b, n_occ, n_mu = 8, 4, 8
+    raw = _random(rng, n_b, n_g)
+    real_sym = 0.5 * (raw + np.conj(raw[:, partner[0]]))
+    q_orth, _ = np.linalg.qr(real_sym.T)                            # real-in-r orthonormal columns
+    c_bands = q_orth.T[None]                                        # (1, 8, 27)
+    # Re-enforce exact real-in-r symmetry after QR (eliminates any 1e-16 anti-symmetric phase).
+    for b in range(n_b):
+        c_bands[0, b] = 0.5 * (c_bands[0, b] + np.conj(c_bands[0, b, partner[0]]))
+        for prev in range(b):
+            c_bands[0, b] -= np.vdot(c_bands[0, prev], c_bands[0, b]) * c_bands[0, prev]
+        c_bands[0, b] /= np.linalg.norm(c_bands[0, b])
+    assert np.max(np.abs(c_bands[0] - np.conj(c_bands[0][:, partner[0]]))) < 1e-14
+    assert np.max(np.abs(c_bands[0].conj() @ c_bands[0].T - np.eye(n_b))) < 1e-13
+
+    energy = np.array([[-1.4, -0.9, -0.5, -0.15, 0.45, 0.85, 1.35, 1.95]])
+    pts_idx = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1],
+                        [2, 1, 0], [1, 2, 0], [0, 2, 1], [3, 1, 2]], dtype=np.int32)
+    meta = NS(sys_dim=3, mu_basis=NS(packed_indices=pts_idx, lattice=grid, active_mask=np.ones(n_mu)))
+    b_cart = np.diag([0.8, 0.9, 1.1])
+    wfn = NS(blat=1.0, bvec=b_cart, cell_volume=42.0)
+
+    # Synthetic TRS-respecting nonlocal projector + derivative on 2 atoms (nonzero velocity & projector gradient).
+    g_cart = g[0] @ b_cart                                          # (n_g, 3)
+    taus = np.array([[0.13, -0.27, 0.05], [-0.21, 0.17, -0.09]])
+    alphas = np.array([0.15, 0.25])
+    z_proj, dz_proj = [], []
+    for tau, alpha in zip(taus, alphas):
+        z_r = np.exp(-1j * (g_cart @ tau)) * np.exp(-alpha * np.sum(g_cart**2, axis=1))
+        dz_r = ((-1j * tau[None, :] - 2.0 * alpha * g_cart) * z_r[:, None]).T  # (3, n_g)
+        z_proj.append(z_r)
+        dz_proj.append(dz_r)
+    z_table = np.concatenate([np.stack(z_proj)[None], np.stack(dz_proj, axis=1)], axis=0)[None]  # (1, 4, 2, n_g)
+    coupling = np.array([[[[0.35, 0.0], [0.0, -0.22]]]], dtype=np.float64)
+    kinetic_diag = 0.5 * np.sum(g_cart**2, axis=1) + 2.5
+
+    def _make_work(real_gamma: bool, prep_real: bool):
+        rows_b = _rows(c_bands, mesh)
+        rows_o = _rows(c_bands[:, :n_occ], mesh)
+        pts_b = pw.at_points(rows_b, spheres, meta, mesh, real_gamma=real_gamma)
+        pts_o = pw.at_points(rows_o, spheres, meta, mesh, real_gamma=real_gamma)
+        orb_b = pw.Orbitals(rows_b, pts_b, energy, 0, n_b, real_gamma=real_gamma)
+        orb_o = pw.Orbitals(rows_o, pts_o, energy[:, :n_occ], 0, n_occ, real_gamma=real_gamma)
+        put = lambda a: pw.everywhere(a, mesh)
+        kin_dev = put(kinetic_diag[None, None, :])
+        field = NS(
+            put=put, g=put(g.astype(np.int32)), coupling=put(coupling), live=put(live),
+            momentum=put(g_cart[None]),
+            setup=NS(B=b_cart, row_atom_idx=np.array([0, 1], dtype=np.int32), atom_tau=taus),
+            shifted=lambda x, orb: x * (kin_dev - put(orb.energy[..., None])),
+        )
+        prep = NS(
+            qids=np.array([0]), energy=energy, n_occ=n_occ, n_mu=n_mu, g_s=2.0,
+            q_weight=np.array([1.0]), real=np.array([prep_real]), mesh=mesh, wfn=wfn, meta=meta,
+        )
+        stored = NS(spheres=spheres, bands=orb_b, occupied=orb_o)
+        return NS(prep=prep, stored=stored, field=field)
+
+    monkeypatch.setattr(head.Cell, "_tables", lambda self: pw.everywhere(z_table, mesh))
+
+    nu = np.array([0.1, 0.3, 0.7, 1.3, 2.2, 3.8])                   # 3*6 = 18 cols > n_mu=8 -> SVD strictly compresses
+    share = np.array([0.2, 0.3, 0.4, 0.5, 0.6, 0.7])
+
+    # Build purely-imaginary rank-4 wing potentials (3*6=18 columns, exact rank 4 < 8) + symmetric slopes.
+    q_rank4 = rng.normal(size=(n_mu, 4))
+    c_rank4 = rng.normal(size=(4, len(nu), 3))
+    pot_imag = {i: 1j * (q_rank4 @ c_rank4[:, i, :]) for i in range(len(nu))}
+    slopes = np.array([0.5 * (m + m.T) for m in rng.normal(size=(len(nu), 3, 3))])
+
+    def _run_cell(real_gamma: bool, prep_real: bool, potentials: dict, *, compress: bool = True):
+        work = _make_work(real_gamma, prep_real)
+        if not compress:
+            def _no_svd(u_raw, _mesh, *, is_real, tol=1.0e-13):
+                n_f, m_u, _ = u_raw.shape
+                dt = np.float64 if is_real else np.complex128
+                q_id = np.ascontiguousarray(np.moveaxis(u_raw, 0, 1).reshape(m_u, 3 * n_f), dtype=dt)
+                c_id = np.eye(3 * n_f, dtype=dt).reshape(3 * n_f, n_f, 3)
+                return q_id, c_id
+            monkeypatch.setattr(head.Cell, "_compress_potentials", staticmethod(_no_svd))
+        else:
+            monkeypatch.undo()
+            monkeypatch.setattr(head.Cell, "_tables", lambda self: pw.everywhere(z_table, mesh))
+        cell = head.Cell(work, nu, share)
+        cell.potential = dict(potentials)
+        cell.slope = slopes.copy()
+        prod_dtypes, prod_count, vel_calls = [], [0], [0]
+        orig_prod, orig_vel = cell._product, cell.velocity
+
+        def spy_prod(a, b, **kw):
+            prod_count[0] += 1
+            prod_dtypes.append((a.dtype, b.dtype))
+            return orig_prod(a, b, **kw)
+
+        def spy_vel(rows, z):
+            vel_calls[0] += 1
+            return orig_vel(rows, z)
+
+        cell._product = spy_prod
+        cell.velocity = spy_vel
+        back = NS(
+            open=pw.zeros((1, n_b, n_g), pw.ROWS, mesh),
+            final=pw.zeros((1, n_occ, n_g), pw.ROWS, mesh),
+            mixing=pw.zeros((1, n_b, n_b), pw.FACE, mesh),
+        )
+        slope = NS(pairs=[], projector=np.zeros((2, 3)))
+        cell.follow(back, slope)
+        return cell, back, slope, prod_count[0], prod_dtypes, vel_calls[0]
+
+    # Case 1: Reference uncompressed complex Cell (original math).
+    ref_cell, ref_back, ref_slope, ref_prods, _, _ = _run_cell(False, True, pot_imag, compress=False)
+    # Case 2: RealGammaGauge native float64 Cell + thin SVD compression + _moved reuse.
+    rg_cell, rg_back, rg_slope, rg_prods, rg_dtypes, rg_vels = _run_cell(True, True, pot_imag, compress=True)
+
+    assert rg_cell._real_gamma is True
+    assert all(v.dtype == jnp.float64 for v in rg_cell.v)
+    assert all(fp.dtype == jnp.float64 for fp in rg_cell.far_points)
+    assert rg_vels == 3                                             # _moved reused (no 4th call for occupied.rows)
+    assert rg_prods == 3 * 4 and ref_prods == 3 * 3 * len(nu)       # 12 float64 GEMMs vs 54 complex GEMMs
+    assert all(da == jnp.float64 and db == jnp.float64 for da, db in rg_dtypes)
+
+    np.testing.assert_allclose(rg_cell.direct, ref_cell.direct, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(rg_cell.wing, ref_cell.wing, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(np.asarray(rg_back.open), np.asarray(ref_back.open), atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(np.asarray(rg_back.final), np.asarray(ref_back.final), atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(np.asarray(rg_back.mixing), np.asarray(ref_back.mixing), atol=1e-12, rtol=1e-12)
+    assert np.max(np.abs(ref_slope.projector)) > 1e-4               # nonzero projector gradient exercised
+    np.testing.assert_allclose(rg_slope.projector, ref_slope.projector, atol=1e-12, rtol=1e-12)
+    for (_, a_chi), (_, b_chi) in zip(rg_slope.pairs, ref_slope.pairs):
+        np.testing.assert_allclose(np.asarray(a_chi), np.asarray(b_chi), atol=1e-12, rtol=1e-12)
+
+    # Case 3: Complex (non-imaginary) potentials with SVD compression & float64 points fallback (_points without proxy).
+    q_c4 = _random(rng, n_mu, 4)
+    c_c4 = _random(rng, 4, len(nu), 3)
+    pot_cplx = {i: q_c4 @ c_c4[:, i, :] for i in range(len(nu))}
+    c_ref_cell, c_ref_back, c_ref_slope, _, _, _ = _run_cell(False, False, pot_cplx, compress=False)
+    c_svd_cell, c_svd_back, c_svd_slope, c_svd_prods, _, _ = _run_cell(True, False, pot_cplx, compress=True)
+    assert c_svd_cell._real_gamma is False and c_svd_prods == 3 * 4
+    np.testing.assert_allclose(c_svd_cell.wing, c_ref_cell.wing, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(np.asarray(c_svd_back.open), np.asarray(c_ref_back.open), atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(np.asarray(c_svd_back.final), np.asarray(c_ref_back.final), atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(np.asarray(c_svd_back.mixing), np.asarray(c_ref_back.mixing), atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(c_svd_slope.projector, c_ref_slope.projector, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("real_gamma", [False, True])
+def test_bands_mirrored_split_cache_and_slice_leading_rows_parity(cpu_mesh_2x2, monkeypatch, real_gamma):
+    """Cached mirrored bands/outer splits, _slice_leading_rows, and Gamma Convolution phase-skip match reference < 1e-12."""
+    rng, mesh = np.random.default_rng(303), cpu_mesh_2x2
+
+    # 1. Direct _slice_leading_rows check with non-multiple-of-P n_occ (padding must be exact zero).
+    full_np = _random(rng, 2, 12, 11)
+    sliced = np.asarray(bands._slice_leading_rows(_rows(full_np, mesh), 5, 8, mesh))
+    expected = np.zeros((2, 8, 11), dtype=np.complex128)
+    expected[:, :5] = full_np[:, :5]
+    np.testing.assert_allclose(sliced, expected, atol=1e-15)
+
+    # 2. Gamma StoredBands + Backward.add with n_bands=7 (pad 8), n_occ=3 (pad 4), distinct outer orbitals.
+    grid, n_b, n_occ, n_mu = (8, 8, 1), 7, 3, 12
+    k = np.array([[0.0, 0.0, 0.0]])
+    g = np.array([[[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)]])
+    live = np.ones((1, 9), dtype=bool)
+    partner = pw.partners(k, g, live, grid)
+    spheres = pw.Spheres(grid, (1, 1, 1), k, np.array([0]), g, live, partner, spins=1)
+    places = pw.everywhere(partner, mesh)
+
+    def _real_in_r(x):
+        return 0.5 * (x + np.conj(np.take_along_axis(x, partner[:, None], 2)))
+
+    r_pts = rng.integers(0, 8, (n_mu, 3)) * [1, 1, 0] / 8.0
+    waves = np.exp(2j * np.pi * g @ r_pts.T)                        # (1, 9, n_mu)
+    c_raw = _real_in_r(_random(rng, 1, n_b, 9))
+    if not real_gamma:
+        c_raw = c_raw * np.exp(2j * np.pi * rng.uniform(size=(1, n_b, 1)))
+    c_b = np.pad(c_raw, ((0, 0), (0, 1), (0, 0)))                   # (1, 8, 9)
+    c_o = np.pad(c_raw[:, :n_occ], ((0, 0), (0, 1), (0, 0)))        # (1, 4, 9)
+    e_full = np.array([[-1.2, -0.7, -0.2, 0.4, 0.9, 1.4, 2.0]])
+    e_b = e_full[:, np.minimum(np.arange(8), n_b - 1)]
+    e_o = e_full[:, np.minimum(np.arange(4), n_occ - 1)]
+
+    def _make_orb(c_arr, e_arr, count):
+        r_sh = _rows(c_arr, mesh)
+        pts = c_arr @ waves
+        if real_gamma:
+            pts_sh = _face(pts.real, mesh)
+            sp = pw._real_gauge_split_program(mesh)(r_sh)
+        else:
+            pts_sh = _face(pts, mesh)
+            sp = pw.split(r_sh, places, mesh)
+        return pw.Orbitals(r_sh, pts_sh, e_arr, 0, count, sp, real_gamma=real_gamma)
+
+    orb_b = _make_orb(c_b, e_b, n_b)
+    orb_o = _make_orb(c_o, e_o, n_occ)
+    fields = _real_in_r(_random(rng, 1, n_mu, 9))
+    fields_real = fields.real - fields.imag
+    z_sym = rng.normal(size=(1, 2, n_mu, n_mu))
+    z_sym = 0.5 * (z_sym + np.swapaxes(z_sym, -1, -2))
+    frame = rng.normal(size=(1, n_mu, n_mu))
+
+    orig_mirror = bands.mirror_rows
+
+    def _run_backward(allow_mirror: bool, allow_slice_occ: bool):
+        stored = object.__new__(bands.StoredBands)
+        stored.mesh, stored.spheres = mesh, spheres
+        stored.prep = NS(n_mu=n_mu, even=True, fields=_rows(fields_real, mesh),
+                         device_budget=1e9 if allow_mirror else 0.0)
+        stored.chunk, stored.wide = 2, 4
+        stored.bands = orb_b
+        stored.occupied = orb_o if allow_slice_occ else pw.Orbitals(
+            orb_o.rows, orb_o.points, orb_o.energy, 1, orb_o.count, orb_o.split, real_gamma=orb_o.real_gamma)
+        stored.by_point = _face(np.swapaxes(np.asarray(orb_b.points), 1, 2), mesh)
+        stored.frame = _face(frame, mesh)
+        stored.convolution = pw.Convolution(spheres, k, g, live, mesh)
+        stored.opposite = (places, places)
+        stored._mirrored_fields = stored._mirrored_fields_src = None
+        if not allow_slice_occ:
+            # Keep pad() aligned with index 0 while disabling the slice_occ shortcut.
+            stored.occupied = NS(
+                rows=orb_o.rows, points=orb_o.points, energy=orb_o.energy,
+                first=1, count=orb_o.count, split=orb_o.split, real_gamma=orb_o.real_gamma,
+                pad=orb_o.pad,
+            )
+        from lxkit import memory
+        monkeypatch.setattr(memory, "room_or_none", lambda **_kw: 1e9 if allow_mirror else 0.0)
+        mir_buffers = []
+
+        def spy_mirror(rows_in, m):
+            buf = orig_mirror(rows_in, m)
+            mir_buffers.append(buf)
+            return buf
+
+        monkeypatch.setattr(bands, "mirror_rows", spy_mirror)
+        # Keep Outer on a distinct orbitals object (occupied) so BOTH mir_bands and mir_outer are cached & freed.
+        outer = bands.Outer(orb_o, mesh)
+        back = bands.Backward(stored)
+        # Deterministic weights across calls: rebuild with fixed seed.
+        w_rng = np.random.default_rng(777)
+        terms = [
+            bands.Term(c_i, None, w_rng.normal(size=(1, n_b)), w_rng.normal(size=(1, n_b)),
+                       w_rng.normal(size=(1, n_b)), w_rng.normal(size=(1, n_b)), share=sh, block=0)
+            for c_i, sh in ((0, 0.7), (1, 1.3))
+        ]
+        back.add(terms, NS(all_q=lambda ch: _face(z_sym[:, ch], mesh)), outer)
+        return back, outer, mir_buffers
+
+    ref_b, ref_o, ref_mirs = _run_backward(allow_mirror=False, allow_slice_occ=False)
+    opt_b, opt_o, opt_mirs = _run_backward(allow_mirror=True, allow_slice_occ=True)
+
+    assert len(ref_mirs) == 0
+    assert len(opt_mirs) == 3                                       # fields + bands.split + outer.orbitals.split
+    assert all(buf.is_deleted() for buf in opt_mirs)                # all mirrored caches deterministically freed
+    for a, b in ((opt_b.mixing, ref_b.mixing), (opt_b.final, ref_b.final), (opt_b.open, ref_b.open),
+                 (opt_o.mixing, ref_o.mixing), (opt_o.open, ref_o.open)):
+        assert np.max(np.abs(np.asarray(b))) > 1e-3
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-12, rtol=1e-12)
+
+    # 3. Gamma Convolution phase-skip (orb_gamma=True, field_gamma=True) matches explicit phase=1 path.
+    conv_gamma = pw.Convolution(spheres, k, g, live, mesh)
+    assert conv_gamma.program.keywords["orb_gamma"] is True
+    assert conv_gamma.program.keywords["field_gamma"] is True
+    spheres_shifted = pw.Spheres(grid, (1, 1, 1), np.array([[1.0e-11, 0.0, 0.0]]), np.array([0]), g, live, partner)
+    conv_phase = pw.Convolution(spheres_shifted, np.array([[1.0e-11, 0.0, 0.0]]), g, live, mesh)
+    assert conv_phase.program.keywords["orb_gamma"] is False
+    a_in = [_rows(_random(rng, 1, 4, 9), mesh)]
+    v_in = [_rows(_random(rng, 1, 4, 9), mesh)]
+    g_in = [_rows(_random(rng, 1, 4, 9), mesh)]
+    t_g, y_g = conv_gamma(a_in, v_in, g_in, ((0, 0, 0, 1.0),))
+    t_p, y_p = conv_phase(a_in, v_in, g_in, ((0, 0, 0, 1.0),))
+    np.testing.assert_allclose(np.asarray(t_g[0]), np.asarray(t_p[0]), atol=1e-10)
+    np.testing.assert_allclose(np.asarray(y_g[0]), np.asarray(y_p[0]), atol=1e-10)
+

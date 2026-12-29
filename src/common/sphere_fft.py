@@ -491,6 +491,23 @@ class SphereBoxPlan:
             return None
         return cls.from_gvecs(gvecs[..., 0], gvecs[..., 1], gvecs[..., 2], fft_grid, mask=mask)
 
+    @classmethod
+    def from_gvecs_with_index(
+        cls, gvecs, fft_grid: Sequence[int], live=None,
+    ) -> tuple["SphereBoxPlan", np.ndarray]:
+        """Build tight union bbox plan and compact int32 box indices ``(..., ng)`` from ``(..., 3)`` integer G-vectors."""
+        grid = tuple(int(v) for v in fft_grid)
+        g_np = np.asarray(gvecs, dtype=np.int64)
+        plan = cls.from_gvecs_3d(g_np, grid, mask=live)
+        if plan is None:
+            raise ValueError("SphereBoxPlan.from_gvecs_with_index requires concrete host arrays")
+        flat = np.ravel_multi_index(tuple(np.moveaxis(g_np % np.asarray(grid, dtype=np.int64), -1, 0)), grid)
+        if live is not None:
+            live_np = np.asarray(live, dtype=bool)
+            sentinel = plan.full_size + np.arange(flat.shape[-1], dtype=np.int64)
+            flat = np.where(live_np, flat, sentinel)
+        return plan, plan.compact_box_index_np(flat)
+
     # ---- Compact index / coordinate mapping --------------------------------
 
     def compact_box_index(self, sphere_index: jax.Array) -> jax.Array:

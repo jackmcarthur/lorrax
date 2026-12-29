@@ -10,7 +10,7 @@ jax.config.update("jax_enable_x64", True)
 from solvers.moment_tail import (          # noqa: E402
     COMMON_NODES, COMMON_POLES, TRIAL_NODES, cap_psd, common_pole_residues,
     confine_zeroth, consistent_third, dynamic_sum, dynamic_value_and_vectors,
-    functional, local_ops, positive_part, pull, ritz_vectors,
+    functional, local_ops, positive_part, pull, pull_low_rank, ritz_vectors,
     shifted_sum, stationary_moments)
 
 
@@ -793,6 +793,95 @@ def test_functional_linearity_and_dynamic_pull(nu):
         np.testing.assert_allclose(analytic, fd, rtol=1e-8, atol=1e-9)
 
 
+@pytest.mark.parametrize("is_complex", [False, True])
+def test_pull_low_rank_local_parity_and_jit(is_complex):
+    """``pull_low_rank`` matches ``pull`` to < 1e-13 on real & complex local arrays (eager & jit, 0 ops.mm)."""
+    import dataclasses
+    rng = np.random.default_rng(141 + int(is_complex) * 10)
+    b_sz, n, r = 2, 8, 3
+
+    def draw(*shape):
+        x = rng.standard_normal(shape)
+        return (x + 1j * rng.standard_normal(shape)) if is_complex else x
+
+    ops = local_ops()
+    a, b_mat = jnp.asarray(draw(b_sz, n, n)), jnp.asarray(draw(b_sz, n, n))
+    s_mat, g_raw = jnp.asarray(draw(b_sz, n, r)), jnp.asarray(draw(b_sz, r, r))
+    g_herm = ops.herm(g_raw)
+    alpha = 0.37
+    w_dense = alpha * jnp.matmul(jnp.matmul(s_mat, g_herm), jnp.conj(jnp.swapaxes(s_mat, 1, 2)))
+    no_mm_ops = dataclasses.replace(ops, mm=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("ops.mm called")))
+
+    for nu2, shift in ((0.0, None), (1.75, None), (0.0, 0.85)):
+        ref = pull(ops, w_dense, (a, b_mat), nu2, shift=shift)
+        # Also verify pull(..., t_dag=...) matches identically.
+        t_dag = (ops.adj(a), ops.adj(b_mat))
+        for g_td, r_mat in zip(pull(ops, w_dense, (a, b_mat), nu2, shift=shift, t_dag=t_dag), ref, strict=True):
+            np.testing.assert_allclose(np.asarray(g_td), np.asarray(r_mat), atol=1e-14, rtol=1e-14)
+        got = pull_low_rank(no_mm_ops, s_mat, g_raw, (a, b_mat), nu2, shift=shift, alpha=alpha)
+        assert len(got) == len(ref)
+        for g, r_mat in zip(got, ref, strict=True):
+            assert g.dtype == r_mat.dtype
+            np.testing.assert_allclose(np.asarray(g), np.asarray(r_mat), atol=1e-13, rtol=1e-13)
+            np.testing.assert_allclose(np.asarray(g), np.conj(np.swapaxes(np.asarray(g), 1, 2)), atol=1e-13)
+
+        got_jit = jax.jit(
+            lambda a_, b_, s_, g_, c_, al_, sh=shift: pull_low_rank(
+                no_mm_ops, s_, g_, (a_, b_), c_ if sh is None else 0.0,
+                shift=(c_ if sh is not None else None), alpha=al_,
+            )
+        )(a, b_mat, s_mat, g_raw, jnp.asarray(nu2 if shift is None else shift, jnp.float64), jnp.asarray(alpha, jnp.float64))
+        for g, r_mat in zip(got_jit, ref, strict=True):
+            np.testing.assert_allclose(np.asarray(g), np.asarray(r_mat), atol=1e-13, rtol=1e-13)
+
+
+@pytest.mark.parametrize("mesh_shape", [(2, 2), (1, 4), (4, 1)])
+@pytest.mark.parametrize("is_complex", [False, True])
+def test_pull_low_rank_distributed_face_square_and_rectangular(cpu_mesh_2x2, mesh_shape, is_complex):
+    """``pull_low_rank`` matches ``pull`` to < 1e-13 on 2x2 (to_transpose_partner) and rectangular 1x4/4x1 FACE meshes."""
+    import dataclasses
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    devs = np.array(cpu_mesh_2x2.devices.flat).reshape(mesh_shape)
+    mesh = cpu_mesh_2x2 if mesh_shape == (2, 2) else Mesh(devs, ("x", "y"))
+    rng = np.random.default_rng(251 + mesh_shape[0] * 17 + int(is_complex) * 3)
+    b_sz, n, r = 2, 8, 3
+
+    def draw(*shape):
+        x = rng.standard_normal(shape)
+        return (x + 1j * rng.standard_normal(shape)) if is_complex else x
+
+    ops = local_ops()
+    a_np, b_np = draw(b_sz, n, n), draw(b_sz, n, n)
+    s_np, g_np = draw(b_sz, n, r), draw(b_sz, r, r)
+    g_herm_np = 0.5 * (g_np + np.conj(np.swapaxes(g_np, 1, 2)))
+    alpha = 0.42
+    w_dense = alpha * jnp.matmul(
+        jnp.matmul(jnp.asarray(s_np), jnp.asarray(g_herm_np)),
+        jnp.conj(jnp.swapaxes(jnp.asarray(s_np), 1, 2)),
+    )
+
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    row_x = NamedSharding(mesh, P(None, "x", None))
+    rep = NamedSharding(mesh, P())
+    a_f, b_f = jax.device_put(jnp.asarray(a_np), face), jax.device_put(jnp.asarray(b_np), face)
+    g_rep = jax.device_put(jnp.asarray(g_np), rep)
+    no_mm_ops = dataclasses.replace(ops, mm=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("ops.mm called")))
+
+    for nu2, shift in ((0.0, None), (1.35, None), (0.0, 0.65)):
+        ref = pull(ops, w_dense, (jnp.asarray(a_np), jnp.asarray(b_np)), nu2, shift=shift)
+        for s_sh in (row_x, rep):
+            s_dev = jax.device_put(jnp.asarray(s_np), s_sh)
+            got = pull_low_rank(no_mm_ops, s_dev, g_rep, (a_f, b_f), nu2, shift=shift, alpha=alpha)
+            assert len(got) == len(ref)
+            for g, r_mat in zip(got, ref, strict=True):
+                assert g.sharding.spec == P(None, "x", "y")
+                assert g.dtype == r_mat.dtype
+                np.testing.assert_allclose(np.asarray(g), np.asarray(r_mat), atol=1e-13, rtol=1e-13)
+                np.testing.assert_allclose(np.asarray(g), np.conj(np.swapaxes(np.asarray(g), 1, 2)), atol=1e-13)
+
+
+
 def test_shifted_pull_matches_finite_difference_and_stationary_moments():
     """``pull(..., shift=g)`` gives the exact derivative of the shifted functional ``B = x + g``."""
     ops = local_ops()
@@ -823,6 +912,4 @@ def test_shifted_pull_matches_finite_difference_and_stationary_moments():
         fd = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps)
         analytic = float(jnp.sum(jnp.conj(grads[idx]) * d).real)
         np.testing.assert_allclose(analytic, fd, rtol=1e-8, atol=1e-9)
-
-
 

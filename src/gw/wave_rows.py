@@ -19,6 +19,8 @@ __all__ = [
     "unpair_rows",
     "from_real_rows",
     "pair_real_rows",
+    "pack_real_pairs",
+    "unpack_real_pairs",
     "mirrored",
     "wave_chunks",
     "padded",
@@ -60,6 +62,28 @@ def pair_real_rows(h, partner):
     return pair_rows(from_real_rows(h, partner))
 
 
+def pack_real_pairs(x):
+    """Pack pairs along axis 0 into ``x[0::2] + 1j * x[1::2]`` (zero-padding odd length).
+
+    Returns ``(paired, n_padded)`` with leading length ``n_padded // 2``.
+    """
+    m = int(x.shape[0])
+    pad = m % 2
+    if pad:
+        x = jnp.pad(x, ((0, 1),) + ((0, 0),) * (x.ndim - 1))
+    even, odd = x[0::2], x[1::2]
+    paired = lax.complex(even, odd) if not jnp.iscomplexobj(x) else (even + 1.0j * odd)
+    return paired, m + pad
+
+
+def unpack_real_pairs(x, m: int, *, axis: int = 0):
+    """Unpack paired ``(real, imag)`` along ``axis`` back to real length ``m``."""
+    stacked = jnp.stack([x.real, x.imag], axis=axis + 1)
+    shape = (*x.shape[:axis], x.shape[axis] * 2, *x.shape[axis + 1:])
+    unpacked = stacked.reshape(shape)
+    return unpacked if shape[axis] == m else lax.slice_in_dim(unpacked, 0, m, axis=axis)
+
+
 # ---------------------------------------------------------------------------
 # Field/orbital row assembly on the 2D ('x', 'y') mesh
 # ---------------------------------------------------------------------------
@@ -92,13 +116,14 @@ def compiled(mesh, fn, in_specs, out_specs, **options):
                                         check_vma=False), out_shardings=shardings, **options)
 
 
-def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int):
-    """Apply face matrix ``mat (p*m, p*n)`` across wave chunks of ``rows_padded (n, n_g_pad)``."""
+def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int, *, already_mirrored: bool = False):
+    """Apply face matrix ``mat (p*m, p*n)`` across wave chunks of ``rows_padded`` (``n`` or pre-mirrored ``p*n``)."""
     from lxkit import ordered_psum_scatter
     real_mat_cplx_rows = (not jnp.iscomplexobj(mat)) and jnp.iscomplexobj(rows_padded)
 
     def one(_, start):
-        c = mirrored(lax.dynamic_slice_in_dim(rows_padded, start, width, axis=-1), p)
+        blk = lax.dynamic_slice_in_dim(rows_padded, start, width, axis=-1)
+        c = blk if already_mirrored else mirrored(blk, p)
         if real_mat_cplx_rows:
             both = mat @ jnp.concatenate([c.real, c.imag], axis=1)
             prod = lax.complex(*jnp.split(both, 2, axis=1))
@@ -106,5 +131,5 @@ def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int):
             prod = mat @ c
         return None, ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True)
 
-    _, out = lax.scan(one, None, starts)
+    _, out = lax.scan(one, None, starts, unroll=1)
     return jnp.moveaxis(out, 0, 1).reshape(int(mat.shape[0]) // p, -1)

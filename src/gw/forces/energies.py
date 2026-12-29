@@ -16,13 +16,11 @@ inside, so :func:`_outer_slope` serves both.  Theory: docs/theory/rpa-forces.md,
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from functools import lru_cache
+from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import lax
 
 from common import collectives, timing
 from common.log import get_logger
@@ -36,7 +34,7 @@ from .closure import Closure
 from .head import Cell
 from .kernel import Kernel
 from .meanfield import MeanField, Slope, conjugate_gradients, dots, head_wanted
-from .planewaves import FACE, REP, _compiled, combine, everywhere, overlaps, row_products
+from .planewaves import _energy_diff_program, combine, everywhere, overlaps, row_products
 from .preparation import Joined, Preparation, Stack
 from .quadrature import N_POWERS
 
@@ -118,16 +116,22 @@ class Workspace:
 # All frequencies of all q
 # ---------------------------------------------------------------------------
 
-def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=None, rule=None,
-            pairs: Stack | None = None, cell: Cell | None = None) -> tuple:
-    """``(energy, z, z_line, pulls)`` of the RPA energy, or with ``line`` of the carriers.
+def _release(*stacks) -> None:
+    """Release any live ``Stack`` objects (safe with ``None``)."""
+    for stack in stacks:
+        if stack is not None:
+            stack.release()
 
-    ``chi`` and ``line``: sums over the stored bands, by channel.  A sample ``s`` is ``X_s = sum_l c[s, l] chi_l`` in
-    ``K = 2 g_s X + tail``, and ``L_s`` from ``c_line`` alike.  Backwards ``dE = sum_l Tr[z_l dchi_l]``, ``z_line`` for
-    ``line``, and ``sum_kappa Tr[pulls dM_kappa]`` for the closure moments of the occupied states and, in rows
-    4 .. 7, of the carriers.  All with the weights of q.  A few samples at a time are on the devices.  ``pairs``: the
-    distribution of electron and hole, which attract through ``W(0)``; ``cell``: the cell around Gamma.  ``energy`` has
-    three parts, theirs the second and the third.
+
+def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=None, rule=None,
+            pairs: Stack | None = None, cell: Cell | None = None, *,
+            both: bool = False, cell_rpa: Cell | None = None) -> tuple:
+    """Screening pass for RPA, carriers, or both together (``both=True``).
+
+    Returns ``(energy, z, z_line, pulls)`` when ``both=False``, or
+    ``((energy_rpa, z_rpa, pulls_rpa), (energy_car, z_chi_car, z_line, pulls_car))`` when ``both=True``,
+    reusing ``carrier_pull`` (scaled by ``g_s``) for RPA's occupied-state tail pull and adding Gamma-cell
+    head cotangents strictly to RPA.
     """
     prep, chi_rule = work.prep, work.rule
     n_nu, points = len(chi_rule.nu), () if rule is None else rule.points
@@ -135,8 +139,12 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
     sets = 2 if carriers else 1
     edge = prep.levels.edge_ry
     units = dict(edge=edge, factor=2.0 * prep.g_s / edge)
-    z = pulls = z_line = None
-    sums, energy, held = {}, np.zeros(3), 2 if carriers else 1       # k_bar and s take the place of X and L
+    z = pulls = z_line = z_rpa = pulls_rpa = None
+    sums, sums_head = {}, {}
+    energy, energy_rpa = np.zeros(3), np.zeros(3)
+    held = 3 if both else (2 if carriers else 1)
+    ops_face = algebra.face_ops(prep.mesh)
+    stats_prog = algebra.trial_stats_program(prep.mesh) if both else None
 
     def samples(on, rows):
         return chi.mixed(c[on], rows), line.mixed(c_line[on], rows) if carriers else None
@@ -152,54 +160,83 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         for r, x in zip((*range(4 * i, 4 * i + 4), 4 * sets + i), parts):
             sums[r] = sums[r] + x if r in sums else x
 
-    def blocks(n, rows, held):
-        for on in prep.blocks(n, rows, held):
-            while sums and len(on) == 1:                            # the room is short: they wait on the host
-                r, x = sums.popitem()
-                pulls.put(r, rows, pulls.get(r, rows) + x)
-                del x
+    def add_head(parts):
+        for r, x in enumerate(parts):
+            sums_head[r] = sums_head[r] + x if r in sums_head else x
+
+    def blocks(n, rows, n_held):
+        for on in prep.blocks(n, rows, n_held):
+            while len(on) == 1 and (sums or sums_head):             # the room is short: they wait on the host
+                if sums:
+                    r, x = sums.popitem()
+                    pulls.put(r, rows, pulls.get(r, rows) + x)
+                    del x
+                else:
+                    r, x = sums_head.popitem()
+                    pulls_rpa.put(r, rows, pulls_rpa.get(r, rows) + x)
+                    del x
             yield on
 
-    def wings(i, rows, here):
-        return cell.operands(i, rows) if here and cell.row in rows else ([], (), {})
+    def wings(which_cell, i, rows, active):
+        return which_cell.operands(i, rows) if active and which_cell.row in rows else ([], (), {})
 
     def one_group(rows):                                            # its matrices go before the next one starts
         q_weight = prep.q_weight[rows.start:rows.stop]
         whole = algebra.group_width(prep.n_q, prep.n_mu, prep.mesh) > 1
         h = prep.frame.get(0, rows)
-        h_args = [h] if whole else [h, algebra.face_ops(prep.mesh).adj(h)]
+        h_args = [h] if whole else [h, ops_face.adj(h)]
         h_kw = {"with_h_dag": not whole}
 
         def moments(i):
             return [stack.get(4 * i + k, rows) for stack in (prep.closure, prep.stored) for k in range(4)]
+
         tail = prep.run(matrices.tail_stage, [*moments(0), *h_args], **units, **h_kw)
         trial, t0, occupied = tail["trial"], tail["t"], tail["occupied"]
         mine = prep.run(matrices.carrier_stage, [*moments(1), *h_args, *t0], edge=edge, **h_kw) if carriers else ()
         # LorraX leaves the tail out where it is lost in the error of the subtraction.
         kept = (np.abs(algebra.diagonal(occupied[1], prep.mesh)).max(axis=1) > 0.0) * 1.0
+        freq_cell = cell_rpa if both else cell
+        has_freq_cell = freq_cell is not None and freq_cell.logarithm and freq_cell.row in rows
         for on in blocks(n_nu, rows, held):
             x, lines = samples(on, rows)
-            k_bar, s = [], []
+            k_bar, s, k_bar_rpa = [], [], []
             for i in on:
-                extra, tables, options = wings(i, rows, cell is not None and cell.logarithm)
-                out = prep.run(matrices.frequency_stage, [
+                extra, tables, options = wings(freq_cell, i, rows, has_freq_cell)
+                stage = matrices.frequency_stage_both if both else matrices.frequency_stage
+                out = prep.run(stage, [
                     x.pop(0), *h_args, *trial, *occupied, *((lines.pop(0), *mine) if carriers else ()), *extra],
                     *tables, nu=float(chi_rule.nu[i]), weight=float(chi_rule.weight[i]), g_s=prep.g_s,
                     **units, **options, **h_kw)
-                energy[2] += cell.take(i, rows, out) if extra else 0.0
-                by_q = (algebra.column_sums if carriers else algebra.diagonal)(out["value"], prep.mesh)
-                energy[0] += float(q_weight @ by_q.sum(axis=1))
-                k_bar.append(out["k_bar"])
-                add(0, out["pull"])
-                if carriers:
+                if both:
+                    if extra:
+                        energy_rpa[2] += freq_cell.take(i, rows, out)
+                        add_head(out["head_pull"])
+                    by_q_car, by_q_rpa = (np.asarray(v) for v in stats_prog(out["car_value"], out["rpa_value"]))
+                    energy_rpa[0] += float(q_weight @ by_q_rpa.sum(axis=1))
+                    energy[0] += float(q_weight @ by_q_car.sum(axis=1))
+                    k_bar_rpa.append(out["k_bar_rpa"])
+                    k_bar.append(out["k_bar_car"])
                     s.append(out["s"])
+                    add(0, out["pull_car"])
                     add(1, out["carrier_pull"])
+                else:
+                    energy[2] += freq_cell.take(i, rows, out) if extra else 0.0
+                    by_q = (algebra.column_sums if carriers else algebra.diagonal)(out["value"], prep.mesh)
+                    energy[0] += float(q_weight @ by_q.sum(axis=1))
+                    k_bar.append(out["k_bar"])
+                    add(0, out["pull"])
+                    if carriers:
+                        s.append(out["s"])
+                        add(1, out["carrier_pull"])
                 del out
+            if both:
+                z_rpa.add(2.0 * prep.g_s * chi_rule.c[on], rows, k_bar_rpa)
+                k_bar_rpa.clear()
             back(on, rows, k_bar, s)
-        for on in blocks(n_z, rows, 2 * held):
-            both = np.concatenate([n_nu + on, n_nu + n_z + on])     # real parts, then imaginary ones
-            x, lines = samples(both, rows)
-            k_bar, s = [None] * len(both), [None] * len(both)
+        for on in blocks(n_z, rows, 4 if carriers else 2):
+            both_idx = np.concatenate([n_nu + on, n_nu + n_z + on]) # real parts, then imaginary ones
+            x, lines = samples(both_idx, rows)
+            k_bar, s = [None] * len(both_idx), [None] * len(both_idx)
             for i, j in enumerate(on):
                 at = [i, len(on) + i]
                 operands = [*(x[r] for r in at), *h_args, occupied[4], *(lines[r] for r in at)]
@@ -212,8 +249,8 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
                     k_bar[r], s[r] = a, b
                 sums[4 * sets] = sums.get(4 * sets, 0.0) + out["static_pull"]
                 del out
-            back(both, rows, k_bar, s)
-        extra, tables, options = wings(0, rows, cell is not None and not cell.logarithm)
+            back(both_idx, rows, k_bar, s)
+        extra, tables, options = wings(cell, 0, rows, cell is not None and not cell.logarithm)
         if pairs is not None or extra:
             static = np.pad(chi_rule.static, (0, c.shape[1] - len(chi_rule.static)))[None]
             out = prep.run(matrices.frequency_stage, [
@@ -227,237 +264,56 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
             del out
         h_args.clear()
         del h
+        w_occ = np.zeros(prep.n_q)
+        w_occ[rows.start:rows.stop] = q_weight * kept
+        closed_own = None
         for i, use in enumerate((kept, 1.0)[:sets]):
             weight = np.zeros(prep.n_q)
             weight[rows.start:rows.stop] = q_weight * use
             part = [pulls.get(r, rows) + sums.pop(r, 0.0) for r in (*range(4 * i, 4 * i + 4), 4 * sets + i)]
             closed = prep.run(matrices.closing_stage, [*part, *t0])
+            del part
             for kappa, m in enumerate(closed):
                 pulls.put(4 * i + kappa, rows, m, weight * edge**-kappa)
+            if both and i == 1:
+                closed_own = closed
+        if both:
+            if has_freq_cell:
+                part_head = [pulls_rpa.get(r, rows) + sums_head.pop(r, 0.0) for r in range(5)]
+                closed_head = prep.run(matrices.closing_stage, [*part_head, *t0])
+                del part_head
+                for kappa, (m_own, m_hd) in enumerate(zip(closed_own, closed_head)):
+                    pulls_rpa.put(kappa, rows, ops_face.lin((prep.g_s, m_own), (1.0, m_hd)), w_occ * edge**-kappa)
+                del closed_head
+            else:
+                for kappa, m_own in enumerate(closed_own):
+                    pulls_rpa.put(kappa, rows, m_own, w_occ * (prep.g_s * edge**-kappa))
+            del closed_own
+
     try:
         z, pulls = Stack(prep, c.shape[1]), Stack(prep, 5 * sets)    # the static values in the last rows
         z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS) if carriers else None
+        if both:
+            z_rpa, pulls_rpa = Stack(prep, chi_rule.c.shape[1]), Stack(prep, 5)
         for rows in prep.groups:
             one_group(rows)
-        if not np.isfinite(energy).all():
+        if not (np.isfinite(energy).all() and (not both or np.isfinite(energy_rpa).all())):
             raise ValueError(
                 "GATE forces_finite: got: an energy that is not finite; want: 1 + K positive definite and "
                 "moments of the omitted bands that belong to a positive measure; why: the stored bands are "
                 "subtracted from a closure, and an error of the interpolation exceeds what is left; fix: more "
                 "interpolation points, or raise number_bands.")
     except BaseException:
-        _release(z, z_line, pulls)
+        _release(z, z_line, pulls, z_rpa, pulls_rpa)
         raise
+    if both:
+        return (energy_rpa, z_rpa, pulls_rpa), (energy, z, z_line, pulls)
     return energy, z, z_line, pulls
-
-
-def _release(*stacks) -> None:
-    """Release any live ``Stack`` objects (safe with ``None``)."""
-    for stack in stacks:
-        if stack is not None:
-            stack.release()
-
-
-def _screen_both(work: Workspace, chi: Stack, c, line: Stack, c_line, rule,
-                 pairs: Stack | None = None, cell_rpa: Cell | None = None,
-                 cell_car: Cell | None = None) -> tuple:
-    """Shared screening for RPA correlation and carriers together: computes tail, K, low, and S once.
-
-    Returns ``((energy_rpa, z_rpa, pulls_rpa), (energy_car, z_chi_car, z_line, pulls_car))``, keeping
-    RPA and carrier stacks completely separate while reusing ``carrier_pull`` (scaled by ``g_s``) for
-    RPA's occupied-state tail pull and adding Gamma-cell head cotangents strictly to RPA.
-    """
-    prep, chi_rule = work.prep, work.rule
-    n_nu, points = len(chi_rule.nu), () if rule is None else rule.points
-    n_z, edge = len(points), prep.levels.edge_ry
-    units = dict(edge=edge, factor=2.0 * prep.g_s / edge)
-    z_rpa = pulls_rpa = z_chi_car = z_line = pulls_car = None
-    sums_car, sums_head = {}, {}
-    energy_rpa, energy_car = np.zeros(3), np.zeros(3)
-    ops_face = algebra.face_ops(prep.mesh)
-    stats_prog = algebra.trial_stats_program(prep.mesh)
-
-    def samples(on, rows):
-        return chi.mixed(c[on], rows), line.mixed(c_line[on], rows)
-
-    def add_car(i, parts):
-        for r, x in zip((*range(4 * i, 4 * i + 4), 8 + i), parts):
-            sums_car[r] = sums_car[r] + x if r in sums_car else x
-
-    def add_head(parts):
-        for r, x in enumerate(parts):
-            sums_head[r] = sums_head[r] + x if r in sums_head else x
-
-    def blocks(n, rows, held):
-        for on in prep.blocks(n, rows, held):
-            while len(on) == 1 and (sums_car or sums_head):
-                if sums_car:
-                    r, x = sums_car.popitem()
-                    pulls_car.put(r, rows, pulls_car.get(r, rows) + x)
-                    del x
-                else:
-                    r, x = sums_head.popitem()
-                    pulls_rpa.put(r, rows, pulls_rpa.get(r, rows) + x)
-                    del x
-            yield on
-
-    def wings(cell, i, rows, active):
-        return cell.operands(i, rows) if active and cell.row in rows else ([], (), {})
-
-    def one_group(rows):
-        q_weight = prep.q_weight[rows.start:rows.stop]
-        whole = algebra.group_width(prep.n_q, prep.n_mu, prep.mesh) > 1
-        h = prep.frame.get(0, rows)
-        h_args = [h] if whole else [h, ops_face.adj(h)]
-        h_kw = {"with_h_dag": not whole}
-
-        def moments(i):
-            return [stack.get(4 * i + k, rows) for stack in (prep.closure, prep.stored) for k in range(4)]
-
-        tail = prep.run(matrices.tail_stage, [*moments(0), *h_args], **units, **h_kw)
-        trial, t0, occupied = tail["trial"], tail["t"], tail["occupied"]
-        mine = prep.run(matrices.carrier_stage, [*moments(1), *h_args, *t0], edge=edge, **h_kw)
-        kept = (np.abs(algebra.diagonal(occupied[1], prep.mesh)).max(axis=1) > 0.0) * 1.0
-        has_rpa_cell = cell_rpa is not None and cell_rpa.logarithm and cell_rpa.row in rows
-        for on in blocks(n_nu, rows, 3):
-            x, lines = samples(on, rows)
-            k_bar_rpa, k_bar_car, s = [], [], []
-            for i in on:
-                extra, tables, options = wings(cell_rpa, i, rows, has_rpa_cell)
-                out = prep.run(
-                    matrices.frequency_stage_both,
-                    [x.pop(0), *h_args, *trial, *occupied, lines.pop(0), *mine, *extra],
-                    *tables, nu=float(chi_rule.nu[i]), weight=float(chi_rule.weight[i]),
-                    g_s=prep.g_s, **units, **options, **h_kw)
-                if extra:
-                    energy_rpa[2] += cell_rpa.take(i, rows, out)
-                    add_head(out["head_pull"])
-                by_q_car, by_q_rpa = (np.asarray(v) for v in stats_prog(out["car_value"], out["rpa_value"]))
-                energy_rpa[0] += float(q_weight @ by_q_rpa.sum(axis=1))
-                energy_car[0] += float(q_weight @ by_q_car.sum(axis=1))
-                k_bar_rpa.append(out["k_bar_rpa"])
-                k_bar_car.append(out["k_bar_car"])
-                s.append(out["s"])
-                add_car(0, out["pull_car"])
-                add_car(1, out["carrier_pull"])
-                del out
-            z_rpa.add(2.0 * prep.g_s * chi_rule.c[on], rows, k_bar_rpa)
-            k_bar_rpa.clear()
-            z_chi_car.add(2.0 * prep.g_s * c[on], rows, k_bar_car)
-            k_bar_car.clear()
-            z_line.add(c_line[on], rows, s)
-            s.clear()
-        for on in blocks(n_z, rows, 4):
-            both = np.concatenate([n_nu + on, n_nu + n_z + on])
-            x, lines = samples(both, rows)
-            k_bar_car, s = [None] * len(both), [None] * len(both)
-            for i, j in enumerate(on):
-                at = [i, len(on) + i]
-                operands = [*(x[r] for r in at), *h_args, occupied[4], *(lines[r] for r in at)]
-                for r in at:
-                    x[r], lines[r] = None, None
-                out = prep.run(matrices.near_axis_stage, operands, angle=float(rule.angles[j]),
-                               factor=units["factor"], g_s=prep.g_s, **h_kw)
-                energy_car[0] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
-                for r, a, b in zip(at, out["k_bar"], out["s"]):
-                    k_bar_car[r], s[r] = a, b
-                sums_car[8] = sums_car.get(8, 0.0) + out["static_pull"]
-                del out
-            z_chi_car.add(2.0 * prep.g_s * c[both], rows, k_bar_car)
-            k_bar_car.clear()
-            z_line.add(c_line[both], rows, s)
-            s.clear()
-        extra_car, tables_car, options_car = wings(cell_car, 0, rows, cell_car is not None and not cell_car.logarithm)
-        if pairs is not None or extra_car:
-            static = np.pad(chi_rule.static, (0, c.shape[1] - len(chi_rule.static)))[None]
-            out = prep.run(matrices.frequency_stage, [
-                *chi.mixed(static, rows), *h_args, *trial, *occupied,
-                *([] if pairs is None else [pairs.get(0, rows)]), *extra_car],
-                *tables_car, nu=0.0, weight=0.0, g_s=prep.g_s, **units, **options_car, **h_kw)
-            if pairs is not None:
-                energy_car[1] += float(q_weight @ algebra.column_sums(out["value"], prep.mesh).sum(axis=1))
-            energy_car[2] += cell_car.take(0, rows, out) if extra_car else 0.0
-            add_car(0, out["pull"])
-            z_chi_car.add(2.0 * prep.g_s * static, rows, [out["k_bar"]])
-            del out
-        h_args.clear()
-        del h
-        w_occ, w_all = np.zeros(prep.n_q), np.zeros(prep.n_q)
-        w_occ[rows.start:rows.stop] = q_weight * kept
-        w_all[rows.start:rows.stop] = q_weight
-        part_occ = [pulls_car.get(r, rows) + sums_car.pop(r, 0.0) for r in (0, 1, 2, 3, 8)]
-        for kappa, m in enumerate(prep.run(matrices.closing_stage, [*part_occ, *t0])):
-            pulls_car.put(kappa, rows, m, w_occ * edge**-kappa)
-        del part_occ
-        part_own = [pulls_car.get(r, rows) + sums_car.pop(r, 0.0) for r in (4, 5, 6, 7, 9)]
-        closed_own = prep.run(matrices.closing_stage, [*part_own, *t0])
-        del part_own
-        for kappa, m in enumerate(closed_own):
-            pulls_car.put(4 + kappa, rows, m, w_all * edge**-kappa)
-        if has_rpa_cell:
-            part_head = [pulls_rpa.get(r, rows) + sums_head.pop(r, 0.0) for r in range(5)]
-            closed_head = prep.run(matrices.closing_stage, [*part_head, *t0])
-            del part_head
-            for kappa, (m_own, m_hd) in enumerate(zip(closed_own, closed_head)):
-                pulls_rpa.put(kappa, rows, ops_face.lin((prep.g_s, m_own), (1.0, m_hd)), w_occ * edge**-kappa)
-            del closed_head
-        else:
-            for kappa, m_own in enumerate(closed_own):
-                pulls_rpa.put(kappa, rows, m_own, w_occ * (prep.g_s * edge**-kappa))
-        del closed_own
-
-    try:
-        z_rpa, pulls_rpa = Stack(prep, chi_rule.c.shape[1]), Stack(prep, 5)
-        z_chi_car, pulls_car = Stack(prep, c.shape[1]), Stack(prep, 10)
-        z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS)
-        for rows in prep.groups:
-            one_group(rows)
-        if not (np.isfinite(energy_rpa).all() and np.isfinite(energy_car).all()):
-            raise ValueError(
-                "GATE forces_finite: got: an energy that is not finite; want: 1 + K positive definite and "
-                "moments of the omitted bands that belong to a positive measure; why: the stored bands are "
-                "subtracted from a closure, and an error of the interpolation exceeds what is left; fix: more "
-                "interpolation points, or raise number_bands.")
-    except BaseException:
-        _release(z_rpa, pulls_rpa, z_chi_car, z_line, pulls_car)
-        raise
-    return (energy_rpa, z_rpa, pulls_rpa), (energy_car, z_chi_car, z_line, pulls_car)
 
 
 # ---------------------------------------------------------------------------
 # Backwards through one set of outer states
 # ---------------------------------------------------------------------------
-
-def _divide_energy_diff(num, e_left, e_right, *, tol: float, strict: bool, mask=None, fallback=0.0):
-    """``num / (e_right - e_left)`` on a ``FACE`` tile, using ``fallback`` where masked or ``|d|`` is tiny."""
-    rows, cols = (lax.axis_index(ax) * n + jnp.arange(n) for ax, n in zip(("x", "y"), num.shape[1:]))
-    d = e_right[:, cols][:, None, :] - e_left[:, rows][:, :, None]
-    small = (jnp.abs(d) <= tol) if strict else (jnp.abs(d) < tol)
-    skip = small if mask is None else (small | ~mask(rows, cols))
-    return jnp.where(skip, fallback, num / jnp.where(skip, 1.0, d))
-
-
-@lru_cache(maxsize=4)
-def _energy_diff_program(mesh, mode: str):
-    """Unified energy-difference quotient on ``FACE`` (``'mixing'`` tol ``1e-4``, ``'denominator'`` tol ``1e-6``)."""
-    if mode == "mixing":
-        def local(r, r_adjoint, s, energy, weight):
-            w_tol = 1.0e-6 * jnp.max(jnp.abs(weight))
-            return _divide_energy_diff(
-                r - r_adjoint, energy, energy, tol=1.0e-4, strict=False,
-                mask=lambda rows, cols: jnp.abs(weight[:, rows][:, :, None] - weight[:, cols][:, None, :]) > w_tol,
-                fallback=s,
-            )
-        return _compiled(mesh, local, (FACE, FACE, FACE, REP, REP), FACE)
-    if mode == "denominator":
-        def local(a, e_left, e_right, outside):
-            return _divide_energy_diff(
-                a, e_left, e_right, tol=1.0e-6, strict=True,
-                mask=lambda rows, _: outside[rows][None, :, None],
-                fallback=0.0,
-            )
-        return _compiled(mesh, local, (FACE, REP, REP, REP), FACE)
-    raise ValueError(f"_energy_diff_program: unknown mode {mode!r}")
 
 
 def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer: Outer, weight,
@@ -549,34 +405,6 @@ def _finish_rpa(work: Workspace, energy, z: Stack, pulls: Stack, cell: Cell | No
     return e_c + around, slope
 
 
-class _CellStoredProxy:
-    """Lazy complex128 view of real-gauge ``points`` for :class:`gw.forces.head.Cell` (0 persistent HBM)."""
-
-    def __init__(self, stored: StoredBands):
-        self._stored = stored
-
-    @property
-    def bands(self):
-        b = self._stored.bands
-        return b if jnp.iscomplexobj(b.points) else replace(b, points=b.points.astype(jnp.complex128))
-
-    @property
-    def occupied(self):
-        o = self._stored.occupied
-        return o if jnp.iscomplexobj(o.points) else replace(o, points=o.points.astype(jnp.complex128))
-
-    def __getattr__(self, name: str):
-        return getattr(self._stored, name)
-
-
-def _cell_work(work: Workspace):
-    """Wrap ``work`` for :class:`Cell` when ``points`` is real ``float64`` so ``distrib_la.matmul`` matches dtypes."""
-    stored = work.stored
-    if not hasattr(stored, "bands") or jnp.iscomplexobj(stored.bands.points):
-        return work
-    return replace(work, stored=_CellStoredProxy(stored))
-
-
 def rpa_correlation(work: Workspace) -> tuple:
     """``E_c`` (Ry per cell) and its slope.
 
@@ -585,7 +413,7 @@ def rpa_correlation(work: Workspace) -> tuple:
     z = pulls = None
     with timing.section("forces.rpa", announce=True, label="Forces: RPA correlation"):
         try:
-            cell = Cell(_cell_work(work), work.rule.nu, work.rule.weight) if head_wanted(work.prep.config) else None
+            cell = Cell(work, work.rule.nu, work.rule.weight) if head_wanted(work.prep.config) else None
             with work.prep.fields_aside():
                 energy, z, _, pulls = _screen(work, work.chi, work.rule.c, cell=cell)
             out = _finish_rpa(work, energy, z, pulls, cell)
@@ -689,7 +517,7 @@ def _prepare_carriers(work: Workspace, broadening: float, kernel: Kernel | None)
         pairs = None if kernel is None else kernel.line(prep)
         cell = None
         if kernel is None and head_wanted(prep.config):            # an exciton is neutral: nothing is left
-            cell = Cell(_cell_work(work), [0.0], [1.0],
+            cell = Cell(work, [0.0], [1.0],
                         charge=(np.maximum(p, 0.0).sum() / n_k, np.maximum(-p, 0.0).sum() / n_k))
     except BaseException:
         _release(near, line, pairs)
@@ -809,10 +637,10 @@ def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kern
         z_rpa = pulls_rpa = z_chi = z_line = pulls_car = None
         try:
             try:
-                cell_rpa = Cell(_cell_work(work), work.rule.nu, work.rule.weight) if head_wanted(prep.config) else None
+                cell_rpa = Cell(work, work.rule.nu, work.rule.weight) if head_wanted(prep.config) else None
                 with prep.fields_aside():
-                    (energy_rpa, z_rpa, pulls_rpa), (energy_car, z_chi, z_line, pulls_car) = _screen_both(
-                        work, chi, c, line, rule.c, rule, pairs, cell_rpa, cell_car)
+                    (energy_rpa, z_rpa, pulls_rpa), (energy_car, z_chi, z_line, pulls_car) = _screen(
+                        work, chi, c, line, rule.c, rule, pairs, cell_car, both=True, cell_rpa=cell_rpa)
                 prep.lap("determinants and screening of the carriers")
             finally:
                 _release(near, line, pairs)

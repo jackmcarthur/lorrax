@@ -27,15 +27,18 @@ from functools import lru_cache
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax, shard_map
-from jax.sharding import NamedSharding
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 from solvers.moment_tail import (
-    DenseOps, cho_solve_fwd, dynamic_value_and_vectors, functional, pull, ritz_vectors)
+    DenseOps, cho_solve_fwd, dynamic_value_and_vectors, functional, pull, pull_low_rank, ritz_vectors)
 
 from ..band_tail_algebra import _REGULAR, omitted_moments
 from .head import cell_slope
 from .planewaves import FACE, REP
+
+_ROW_X = P(None, "x", None)
 
 
 def _adj(ops: DenseOps, a):
@@ -50,71 +53,90 @@ def _framed(ops: DenseOps, h, x, *, h_dag=None):
 
 
 @lru_cache(maxsize=8)
-def _cell_turn_program(mesh, logarithm: bool):
-    """Evaluate Gamma-cell ``screened @ pad(cell_slope(direct - Re Herm(fold)))`` in O(N_mu/px * 3) memory."""
-    from lxkit import ordered_psum
+def _cell_head_factors_program(mesh, logarithm: bool):
+    """Evaluate Gamma-cell ``(head_k_bar, s_3, slope)`` on ``FACE`` in ``O(3 N_mu^2 / P)`` (rank-3 Hermitian)."""
+    from lxkit import ordered_psum, to_transpose_partner
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    square = px == py
 
-    def local(fold_herm, screened, direct, nodes, dyads):
-        q, m_loc, n_loc = fold_herm.shape
-        s_m_loc = int(screened.shape[1])
-        r_idx = lax.axis_index("x") * m_loc + jnp.arange(m_loc, dtype=jnp.int32)
-        c_idx = lax.axis_index("y") * n_loc + jnp.arange(n_loc, dtype=jnp.int32)
-        r_valid = r_idx < 3
-        c_valid = c_idx < 3
-        r_slot = jnp.where(r_valid, r_idx, 3)
-        c_slot = jnp.where(c_valid, c_idx, 3)
-        # Gather only the (q, 3, 3) leading block (72 B) instead of replicating (q, N_mu, N_mu).
-        f_buf = jnp.zeros((q, 4, 4), dtype=fold_herm.real.dtype).at[
-            :, r_slot[:, None], c_slot[None, :]
-        ].add(jnp.where(r_valid[None, :, None] & c_valid[None, None, :], fold_herm.real, 0.0))
-        fold_33 = ordered_psum(f_buf[:, :3, :3], ("x", "y"))
+    def local(fold, screened, direct, nodes, dyads, share):
+        q, f_m_loc, f_n_loc = fold.shape
+        m_loc, s_c_loc = int(screened.shape[1]), int(screened.shape[2])
+        n_col_loc = (m_loc * px) // py
+        j3 = jnp.arange(3, dtype=jnp.int32)
+        f_r_idx = lax.axis_index("x") * f_m_loc + jnp.arange(f_m_loc, dtype=jnp.int32)
+        f_c_idx = lax.axis_index("y") * f_n_loc + jnp.arange(f_n_loc, dtype=jnp.int32)
+        # Gather only the (q, 3, 3) leading block (72 B) and symmetrize locally (zero ops.herm collective).
+        f_masked = jnp.where((f_r_idx < 3)[None, :, None] & (f_c_idx < 3)[None, None, :], fold.real, 0.0)
+        r_sel = (f_r_idx[:, None] == j3[None, :]).astype(fold.real.dtype)
+        c_sel = (f_c_idx[:, None] == j3[None, :]).astype(fold.real.dtype)
+        f33 = ordered_psum(jnp.matmul(jnp.matmul(r_sel.T, f_masked), c_sel), ("x", "y"))
+        fold_33 = 0.5 * (f33 + jnp.swapaxes(f33, 1, 2))
         a = direct.reshape(q, 3, 3) - fold_33
-        slope = cell_slope(a, nodes, dyads.reshape(q, -1, 3, 3), logarithm, jnp)[1].astype(screened.dtype)
-        # Gather only the 3 leading columns of screened along "y": (q, s_m_loc, 3).
-        s_buf = jnp.zeros((q, s_m_loc, 4), dtype=screened.dtype).at[:, :, c_slot].add(
-            jnp.where(c_valid[None, None, :], screened, 0.0)
-        )
-        s_3 = ordered_psum(s_buf[:, :, :3], "y")
-        y_3 = jnp.matmul(s_3, slope)
-        c_safe = jnp.minimum(c_idx, 2)
-        return jnp.where(c_valid[None, None, :], y_3[:, :, c_safe], jnp.zeros((), dtype=screened.dtype))
+        slope_raw = cell_slope(a, nodes, dyads.reshape(q, -1, 3, 3), logarithm, jnp)[1]
+        slope = 0.5 * (slope_raw + jnp.swapaxes(slope_raw, 1, 2))
+        # Gather only the 3 leading columns of screened along "y" -> s_3 of shape (q, m_loc, 3) on P(None, 'x', None).
+        s_c_idx = lax.axis_index("y") * s_c_loc + jnp.arange(s_c_loc, dtype=jnp.int32)
+        s_masked = jnp.where((s_c_idx < 3)[None, None, :], screened, jnp.zeros((), dtype=screened.dtype))
+        s_sel = (s_c_idx[:, None] == j3[None, :]).astype(screened.dtype)
+        s_3 = ordered_psum(jnp.matmul(s_masked, s_sel), "y")
+        # Real symmetric slope => rank-3 head_k_bar = (s_3 @ (share * slope)) @ s_3^H is exact Hermitian.
+        if square:
+            s_3_col = to_transpose_partner(s_3, px)
+        else:
+            s_3_full = lax.all_gather(s_3, "x", axis=1, tiled=True)
+            s_3_col = lax.dynamic_slice_in_dim(s_3_full, lax.axis_index("y") * n_col_loc, n_col_loc, axis=1)
+        y_3 = jnp.matmul(s_3, (share * slope).astype(screened.dtype))
+        head_k_bar = jnp.matmul(y_3, jnp.conj(jnp.swapaxes(s_3_col, 1, 2)))
+        return head_k_bar, s_3, slope
 
     return jax.jit(
         shard_map(
             local, mesh=mesh,
-            in_specs=(FACE, FACE, REP, REP, REP),
-            out_specs=FACE,
+            in_specs=(FACE, FACE, REP, REP, REP, REP),
+            out_specs=(FACE, _ROW_X, REP),
             check_vma=False,
         ),
-        out_shardings=NamedSharding(mesh, FACE),
+        out_shardings=(NamedSharding(mesh, FACE), NamedSharding(mesh, _ROW_X), NamedSharding(mesh, REP)),
     )
 
 
-def _turn_cell_wings(ops: DenseOps, fold_herm, screened, direct, nodes, dyads, *, logarithm: bool):
-    """Compute ``screened @ pad(cell_slope(...))`` without Shardy silent replication on 2D ``FACE`` arrays."""
+def _cell_head_factors(fold, screened, direct, nodes, dyads, share, *, logarithm: bool):
+    """Compute Gamma-cell ``(head_k_bar, s_3, slope)`` in ``O(3 N_mu^2)`` on ``FACE`` or local arrays."""
     sh = None if isinstance(screened, jax.core.Tracer) else getattr(screened, "sharding", None)
     if isinstance(sh, NamedSharding) and sh.spec == FACE:
-        return _cell_turn_program(sh.mesh, bool(logarithm))(fold_herm, screened, direct, nodes, dyads)
+        from lxkit import device_put_process_local, device_put_process_local_cached
+        rep = NamedSharding(sh.mesh, REP)
+        if isinstance(share, jax.Array):
+            s_sh = getattr(share, "sharding", None)
+            share_dev = share if isinstance(s_sh, NamedSharding) and s_sh.mesh == sh.mesh else device_put_process_local(share, rep)
+            if share_dev.dtype != jnp.float64:
+                share_dev = share_dev.astype(jnp.float64)
+        else:
+            share_dev = device_put_process_local_cached(np.asarray(share, dtype=np.float64), rep)
+        return _cell_head_factors_program(sh.mesh, bool(logarithm))(fold, screened, direct, nodes, dyads, share_dev)
     q = direct.shape[0]
-    a = direct.reshape(q, 3, 3) - fold_herm.real[:, :3, :3]
-    slope = cell_slope(a, nodes, dyads.reshape(q, -1, 3, 3), logarithm, jnp)[1]
-    padded = jnp.pad(slope, ((0, 0), *[(0, screened.shape[2] - 3)] * 2)).astype(screened.dtype)
-    return ops.mm(screened, padded)
+    f33 = fold.real[:, :3, :3]
+    a = direct.reshape(q, 3, 3) - 0.5 * (f33 + jnp.swapaxes(f33, 1, 2))
+    slope_raw = cell_slope(a, nodes, dyads.reshape(q, -1, 3, 3), logarithm, jnp)[1]
+    slope = 0.5 * (slope_raw + jnp.swapaxes(slope_raw, 1, 2))
+    s_3 = screened[:, :, :3]
+    y_3 = jnp.matmul(s_3, (share * slope).astype(screened.dtype))
+    head_k_bar = jnp.matmul(y_3, jnp.conj(jnp.swapaxes(s_3, 1, 2)))
+    return head_k_bar, s_3, slope
 
 
 def _cell_head_cotangent(ops: DenseOps, h, h_dag, s, wings, cell, *, share, logarithm: bool):
-    """``(share * herm(turned @ screened^H), fold, potential)`` for the Gamma cell."""
+    """``(head_k_bar, fold, potential, s_3, slope)`` for the Gamma cell in ``O(3 N_mu^2)``."""
     direct, nodes, dyads = cell
     w = ops.mm(h_dag, wings) if h_dag is not None else ops.mm(h, wings, ta="C")
     screened = ops.lin((1.0, w), (-1.0, ops.mm(s, w)))
     fold = ops.mm(w, screened, ta="C")
-    fold_herm = ops.herm(fold)
-    turned = _turn_cell_wings(ops, fold_herm, screened, direct, nodes, dyads, logarithm=logarithm)
-    del fold_herm
-    head_k_bar = ops.lin((share, ops.herm(ops.mm(turned, screened, tb="C"))))
+    head_k_bar, s_3, slope = _cell_head_factors(
+        fold, screened, direct, nodes, dyads, share, logarithm=logarithm)
     potential = ops.mm(h, screened)
-    del w, screened, turned
-    return head_k_bar, fold, potential
+    del w, screened
+    return head_k_bar, fold, potential, s_3, slope
 
 
 def tail_stage(ops: DenseOps, operands, *, edge, factor, with_h_dag: bool = False) -> dict:
@@ -151,7 +173,98 @@ def carrier_stage(ops: DenseOps, operands, *, edge, with_h_dag: bool = False) ->
 def closing_stage(ops: DenseOps, operands) -> list:
     """The four matrices for the moments, that of the static value (``operands[4]``) worked in."""
     *p, static, t0, t1 = operands
-    return [ops.lin((1.0, x), (1.0, y)) for x, y in zip(p, pull(ops, static, (t0, t1)))]
+    b_dag = _adj(ops, t1)
+    return [ops.lin((1.0, x), (1.0, y)) for x, y in zip(p, pull(ops, static, (t0, t1), t_dag=(None, b_dag)))]
+
+
+def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
+                     logarithm: bool = True, with_h_dag: bool = False, both: bool = False) -> dict:
+    """Shared frequency stage for RPA-only, carrier/attraction-only, or combined (``both=True``) screening."""
+    if with_h_dag:
+        x, h, h_dag, *rest = operands
+    else:
+        x, h, *rest = operands
+        h_dag = _adj(ops, h)
+    operands.clear()                                                # on faces every matrix goes after its last use
+    wings = rest.pop() if cell else None
+    trial, occupied, rest = rest[:5], rest[5:10], rest[10:]
+    n = nu / edge
+    _, t = dynamic_value_and_vectors(ops, trial[:4], trial[4], n, need_value=False)
+    t_dag = (_adj(ops, t[0]), _adj(ops, t[1])) if ops.adj is not None else None
+    k = ops.lin((2.0 * g_s, _framed(ops, h, x, h_dag=h_dag)),
+                (factor, functional(ops, occupied, t, n * n, occupied[4], t_dag=t_dag)))
+    del x
+    # S = (1 + K)^-1 K, without the cancellation of 1 - (1 + K)^-1.
+    one_plus_k = ops.lin((1.0, k), one=1.0)
+    out, mine, has_rest = {}, [], bool(rest)
+    want_rpa = both or not has_rest
+    if want_rpa:
+        low, y = cho_solve_fwd(ops, one_plus_k, k, return_factor=True)
+        del one_plus_k
+        s = ops.herm(ops.tri_solve(low, y, trans="C"))
+        del y
+        logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
+        rpa_value = weight * (logs - k)
+        del k, low, logs
+        k_bar_rpa = ops.lin((-weight, s))
+    else:
+        if ops.cho_solve is not None:
+            s = ops.herm(ops.cho_solve(one_plus_k, k))
+        else:
+            low, y = cho_solve_fwd(ops, one_plus_k, k, return_factor=True)
+            s = ops.herm(ops.tri_solve(low, y, trans="C"))
+            del low, y
+        del one_plus_k, k
+    if cell:
+        head_k_bar, fold, potential, s_3, slope = _cell_head_cotangent(
+            ops, h, h_dag, s, wings, cell, share=share, logarithm=logarithm)
+        out.update(fold=fold, potential=potential)
+        if both:
+            k_bar_rpa = ops.lin((1.0, k_bar_rpa), (1.0, head_k_bar))
+            del head_k_bar
+            out["head_pull"] = pull_low_rank(ops, s_3, slope, t, n * n, alpha=factor * share)
+        elif not has_rest and not isinstance(weight, jax.core.Tracer) and weight == 0.0:
+            k_bar_rpa = head_k_bar
+            out["pull"] = pull_low_rank(ops, s_3, slope, t, n * n, alpha=factor * share)
+        elif not has_rest:
+            k_bar_rpa = ops.lin((1.0, k_bar_rpa), (1.0, head_k_bar))
+            del head_k_bar
+        else:
+            pending_head_k_bar = head_k_bar
+        del s_3, slope
+    if has_rest:
+        line, *mine = rest
+        del rest
+        line_f, inverse = _framed(ops, h, line, h_dag=h_dag), ops.lin((-1.0, s), one=1.0)
+        del line
+        if mine:
+            line_f = ops.herm(ops.lin(
+                (1.0, line_f), (-2.0 * weight / edge, functional(ops, mine, t, n * n, mine[4], t_dag=t_dag))))
+        car_value = jnp.conj(s) * line_f if mine else -jnp.conj(inverse) * line_f
+        k_bar_car = ops.herm(ops.mm(inverse, ops.mm(line_f, inverse)))
+        del line_f, inverse
+        if cell and not both:
+            k_bar_car = ops.lin((1.0, k_bar_car), (1.0, pending_head_k_bar))
+            del pending_head_k_bar
+    if both:
+        out.update(
+            rpa_value=rpa_value,
+            car_value=car_value,
+            k_bar_rpa=k_bar_rpa,
+            k_bar_car=k_bar_car,
+            pull_car=pull(ops, ops.lin((factor, k_bar_car)), t, n * n, t_dag=t_dag),
+            s=s,
+            carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n, t_dag=t_dag),
+        )
+    else:
+        k_bar = k_bar_car if has_rest else k_bar_rpa
+        out.update(value=car_value if has_rest else rpa_value, k_bar=k_bar)
+        if "pull" not in out:
+            out["pull"] = pull(ops, ops.lin((factor, k_bar)), t, n * n, t_dag=t_dag)
+        if mine:
+            out.update(s=s, carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n, t_dag=t_dag))
+    del t_dag
+    return out
 
 
 def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
@@ -169,57 +282,8 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
     ``cell``: the tables of :class:`gw.forces.head.Cell`, whose wings are then the last operand and whose energy has
     the weight ``share``.  ``fold`` is ``w^+ (1 + K)^-1 w``, ``potential`` ``h (1 + K)^-1 w``.
     """
-    if with_h_dag:
-        x, h, h_dag, *rest = operands
-    else:
-        x, h, *rest = operands
-        h_dag = _adj(ops, h)
-    operands.clear()                                                # on faces every matrix goes after its last use
-    wings = rest.pop() if cell else None
-    trial, occupied, rest = rest[:5], rest[5:10], rest[10:]
-    n = nu / edge
-    _, t = dynamic_value_and_vectors(ops, trial[:4], trial[4], n, need_value=False)
-    k = ops.lin((2.0 * g_s, _framed(ops, h, x, h_dag=h_dag)),
-                (factor, functional(ops, occupied, t, n * n, occupied[4])))
-    del x
-    # S = (1 + K)^-1 K, without the cancellation of 1 - (1 + K)^-1.
-    one_plus_k = ops.lin((1.0, k), one=1.0)
-    out, mine = {}, []
-    if rest:
-        if ops.cho_solve is not None:
-            s = ops.herm(ops.cho_solve(one_plus_k, k))
-        else:
-            low, y = cho_solve_fwd(ops, one_plus_k, k, return_factor=True)
-            s = ops.herm(ops.tri_solve(low, y, trans="C"))
-            del low, y
-        del one_plus_k, k
-        line, *mine = rest
-        del rest
-        line, inverse = _framed(ops, h, line, h_dag=h_dag), ops.lin((-1.0, s), one=1.0)
-        if mine:
-            line = ops.herm(ops.lin((1.0, line), (-2.0 * weight / edge, functional(ops, mine, t, n * n, mine[4]))))
-        value = jnp.conj(s) * line if mine else -jnp.conj(inverse) * line
-        k_bar = ops.herm(ops.mm(inverse, ops.mm(line, inverse)))
-        del line, inverse
-    else:
-        low, y = cho_solve_fwd(ops, one_plus_k, k, return_factor=True)
-        del one_plus_k
-        s = ops.herm(ops.tri_solve(low, y, trans="C"))
-        del y
-        logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
-        value = weight * (logs - k)
-        del k, low, logs
-        k_bar = ops.lin((-weight, s))
-    if cell:
-        head_k_bar, fold, potential = _cell_head_cotangent(
-            ops, h, h_dag, s, wings, cell, share=share, logarithm=logarithm)
-        k_bar = ops.lin((1.0, k_bar), (1.0, head_k_bar))
-        del head_k_bar
-        out.update(fold=fold, potential=potential)
-    out.update(value=value, k_bar=k_bar, pull=pull(ops, ops.lin((factor, k_bar)), t, n * n))
-    if mine:
-        out.update(s=s, carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n))
-    return out
+    return _frequency_stage(ops, operands, *cell, nu=nu, weight=weight, edge=edge, factor=factor,
+                            g_s=g_s, share=share, logarithm=logarithm, with_h_dag=with_h_dag, both=False)
 
 
 def frequency_stage_both(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
@@ -231,52 +295,8 @@ def frequency_stage_both(ops: DenseOps, operands, *cell, nu, weight, edge, facto
     only to ``k_bar_rpa`` and ``head_pull`` (never to ``k_bar_car``).  Off-Gamma (no ``cell``), RPA's occupied-state
     tail pull equals ``g_s * carrier_pull`` by exact linearity of :func:`pull`, saving all 5 ``N_mu^3`` GEMMs.
     """
-    if with_h_dag:
-        x, h, h_dag, *rest = operands
-    else:
-        x, h, *rest = operands
-        h_dag = _adj(ops, h)
-    operands.clear()
-    wings = rest.pop() if cell else None
-    trial, occupied, line, mine = rest[:5], rest[5:10], rest[10], rest[11:16]
-    del rest
-    n = nu / edge
-    _, t = dynamic_value_and_vectors(ops, trial[:4], trial[4], n, need_value=False)
-    k = ops.lin((2.0 * g_s, _framed(ops, h, x, h_dag=h_dag)),
-                (factor, functional(ops, occupied, t, n * n, occupied[4])))
-    del x
-    # S = (1 + K)^-1 K, without the cancellation of 1 - (1 + K)^-1.
-    low, y = cho_solve_fwd(ops, ops.lin((1.0, k), one=1.0), k, return_factor=True)
-    s = ops.herm(ops.tri_solve(low, y, trans="C"))
-    del y
-    logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
-    rpa_value = weight * (logs - k)
-    del k, low, logs
-    k_bar_rpa = ops.lin((-weight, s))
-    out = {}
-    if cell:
-        head_k_bar, fold, potential = _cell_head_cotangent(
-            ops, h, h_dag, s, wings, cell, share=share, logarithm=logarithm)
-        k_bar_rpa = ops.lin((1.0, k_bar_rpa), (1.0, head_k_bar))
-        out.update(fold=fold, potential=potential,
-                   head_pull=pull(ops, ops.lin((factor, head_k_bar)), t, n * n))
-        del head_k_bar
-    line_f, inverse = _framed(ops, h, line, h_dag=h_dag), ops.lin((-1.0, s), one=1.0)
-    del line
-    line_f = ops.herm(ops.lin((1.0, line_f), (-2.0 * weight / edge, functional(ops, mine, t, n * n, mine[4]))))
-    car_value = jnp.conj(s) * line_f
-    k_bar_car = ops.herm(ops.mm(inverse, ops.mm(line_f, inverse)))
-    del line_f, inverse
-    out.update(
-        rpa_value=rpa_value,
-        car_value=car_value,
-        k_bar_rpa=k_bar_rpa,
-        k_bar_car=k_bar_car,
-        pull_car=pull(ops, ops.lin((factor, k_bar_car)), t, n * n),
-        s=s,
-        carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n),
-    )
-    return out
+    return _frequency_stage(ops, operands, *cell, nu=nu, weight=weight, edge=edge, factor=factor,
+                            g_s=g_s, share=share, logarithm=logarithm, with_h_dag=with_h_dag, both=True)
 
 
 def near_axis_stage(ops: DenseOps, operands, *, angle, factor, g_s, with_h_dag: bool = False) -> dict:
@@ -306,9 +326,17 @@ def near_axis_stage(ops: DenseOps, operands, *, angle, factor, g_s, with_h_dag: 
     del q_mat
     u = ops.herm(ops.mm(lq, low_inv_dag) if low_inv_dag is not None else ops.mm(lq, low_inv, tb="C"))
     del lq
-    _, square_inv = ops.cholesky(ops.mm(u, u, c=ops.lin((0.0, u), one=1.0)))
-    right = ops.mm(square_inv, ops.mm(square_inv, low_inv), ta="C")  # (1 + u^2)^-1 l^-1
-    del square_inv
+    one_plus_u2 = ops.mm(u, u, c=ops.lin((0.0, u), one=1.0))
+    if ops.tri_solve is not None and (ops.cho_solve_fwd is not None or ops.cho_factor is not None):
+        low_sq, y_sq = cho_solve_fwd(ops, one_plus_u2, low_inv, return_factor=True)
+        del one_plus_u2
+        right = ops.tri_solve(low_sq, y_sq, trans="C")  # (1 + u^2)^-1 l^-1
+        del low_sq, y_sq
+    else:
+        _, square_inv = ops.cholesky(one_plus_u2)
+        del one_plus_u2
+        right = ops.mm(square_inv, ops.mm(square_inv, low_inv), ta="C")  # (1 + u^2)^-1 l^-1
+        del square_inv
     if low_inv_dag is not None:
         del low_inv
         a = ops.herm(ops.mm(low_inv_dag, right))
