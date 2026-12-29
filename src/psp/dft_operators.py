@@ -991,40 +991,129 @@ def apply_H_k_from_G(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
         psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, sphere_tx=tx)
 
 
+def _apply_H_k_dense_one_k(
+    psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+    *, vector_batch=32, sphere_tx=None,
+):
+    """Single-k dense ``H|psi>`` hoisting ``_apply_vnl_impl`` ONCE outside the FFT batch loop."""
+    if vector_batch <= 0:
+        raise ValueError('vector_batch must be positive')
+    if int(psi_G.shape[0]) == 0:
+        return jnp.zeros_like(psi_G)
+    mask_b = (
+        jnp.ones((int(psi_G.shape[-1]),), dtype=jnp.bool_)
+        if mask is None
+        else jnp.asarray(mask, dtype=jnp.bool_)
+    )
+    mask_f = mask_b[None, None, :].astype(psi_G.dtype)
+
+    def _tv_one(block):
+        h_tv, _, _ = _apply_TV_k_from_G_impl(
+            block, T_diag, V_scf, Gx, Gy, Gz, mask_b, sphere_tx=sphere_tx)
+        return h_tv
+
+    count, tail = divmod(int(psi_G.shape[0]), int(vector_batch))
+    parts = []
+    if count:
+        blocks = psi_G[:count * vector_batch].reshape(
+            count, vector_batch, *psi_G.shape[1:])
+        parts.append(jax.lax.map(_tv_one, blocks).reshape(
+            count * vector_batch, *psi_G.shape[1:]))
+    if tail:
+        parts.append(_tv_one(psi_G[count * vector_batch:]))
+    tv_psi = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
+
+    # Apply dense V_NL ONCE over ALL bands outside the vector_batch FFT loop.
+    from psp.vnl_ops import _apply_vnl_impl
+    vnl_psi = _apply_vnl_impl(psi_G * mask_f, vnl_Z, vnl_E) * mask_f
+    return tv_psi + vnl_psi
+
+
 @functools.partial(jax.jit, static_argnames=('vector_batch', 'sphere_tx'))
 def _apply_H_k_batched_jit(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E,
                            mask, *, vector_batch=32, sphere_tx=None):
-    if vector_batch <= 0:
-        raise ValueError('vector_batch must be positive')
-    def one(block):
-        return _apply_H_k_from_G_jit(block, T_diag, V_scf, Gx, Gy, Gz,
-                                     vnl_Z, vnl_E, mask, sphere_tx=sphere_tx)
-    count, tail = divmod(psi_G.shape[0], vector_batch)
-    parts = []
-    if count:
-        blocks = psi_G[:count*vector_batch].reshape(
-            count, vector_batch, *psi_G.shape[1:])
-        parts.append(jax.lax.map(one, blocks).reshape(
-            count*vector_batch, *psi_G.shape[1:]))
-    if tail:
-        parts.append(one(psi_G[count*vector_batch:]))
-    if not parts:
-        return jnp.zeros_like(psi_G)
-    return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
+    return _apply_H_k_dense_one_k(
+        psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+        vector_batch=vector_batch, sphere_tx=sphere_tx)
 
 
 def apply_H_k_batched(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E,
                       mask, *, vector_batch=32, sphere_tx=None):
     """Bound FFT producer memory while applying the ordinary sparse-G H.
 
-    Complete vector blocks run in a fixed-shape map; an exact-width tail
-    avoids evaluating H on zero vectors. The output retains input ordering.
+    Runs ``(T + V_scf)|psi>`` in ``vector_batch`` FFT chunks, then applies
+    ``V_NL`` ONCE across all bands outside the FFT loop so dense ``vnl_Z`` is
+    read only once per call.  The output retains input ordering.
     """
     tx = _resolve_dft_sphere_tx(V_scf, Gx, Gy, Gz, mask, dtype=psi_G.dtype,
                                 sphere_tx=sphere_tx)
     return _apply_H_k_batched_jit(
         psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
         vector_batch=vector_batch, sphere_tx=tx)
+
+
+def _apply_H_k_dense_body(
+    psi_G, G_int, live_mask, v_scf_r, vnl_Z, vnl_E, T_diag,
+    *, vector_batch=32, sphere_tx=None,
+):
+    """Unwrapped single-k or multi-k dense ``H|psi>`` hoisting ``V_NL`` outside FFT batches."""
+    if psi_G.ndim == 3:
+        g_i32 = G_int.astype(jnp.int32)
+        return _apply_H_k_dense_one_k(
+            psi_G, T_diag, v_scf_r, g_i32[:, 0], g_i32[:, 1], g_i32[:, 2],
+            vnl_Z, vnl_E, live_mask, vector_batch=vector_batch, sphere_tx=sphere_tx)
+    n_k, n_G = int(psi_G.shape[0]), int(psi_G.shape[-1])
+    mask_k = (
+        jnp.ones((n_k, n_G), dtype=jnp.bool_)
+        if live_mask is None
+        else jnp.asarray(live_mask, dtype=jnp.bool_)
+    )
+
+    def _one_k(args):
+        psi_k, g_k, m_k, z_k, t_k = args
+        g_i32 = g_k.astype(jnp.int32)
+        return _apply_H_k_dense_one_k(
+            psi_k, t_k, v_scf_r, g_i32[:, 0], g_i32[:, 1], g_i32[:, 2],
+            z_k, vnl_E, m_k, vector_batch=vector_batch, sphere_tx=sphere_tx)
+
+    return jax.lax.map(_one_k, (psi_G, G_int, mask_k, vnl_Z, T_diag))
+
+
+@functools.partial(jax.jit, static_argnames=('vector_batch', 'sphere_tx'))
+def _apply_H_k_dense_jit(
+    psi_G, G_int, live_mask, v_scf_r, vnl_Z, vnl_E, T_diag,
+    *, vector_batch=32, sphere_tx=None,
+):
+    return _apply_H_k_dense_body(
+        psi_G, G_int, live_mask, v_scf_r, vnl_Z, vnl_E, T_diag,
+        vector_batch=vector_batch, sphere_tx=sphere_tx)
+
+
+def apply_H_k_dense(
+    psi_G, G_int, live_mask, v_scf_r, vnl_Z, vnl_E, plan=None,
+    *, vector_batch=32, T_diag,
+):
+    """Apply ``H|psi>`` with cached device-only dense ``vnl_Z`` hoisted outside FFT batches.
+
+    Supports single-k ``(nb, ns, n_G)`` and multi-k ``(n_k, nb, ns, n_G)`` wavefunctions;
+    ``vnl_E`` may be a :class:`psp.vnl_ops.VNLStreamingPack`, ``CompactVNLCoupling``,
+    or dense ``E_super``.
+    """
+    psi = jnp.asarray(psi_G)
+    g = jnp.asarray(G_int, dtype=jnp.int32)
+    if psi.ndim not in (3, 4):
+        raise ValueError(
+            f"apply_H_k_dense: expected psi_G ndim 3 or 4, got shape {psi.shape}")
+    if int(vector_batch) <= 0:
+        raise ValueError('vector_batch must be positive')
+    mask = None if live_mask is None else jnp.asarray(live_mask)
+    t_diag = jnp.asarray(T_diag, dtype=jnp.float64)
+    tx = (plan if plan is not None else _resolve_dft_sphere_tx(
+        v_scf_r, g[..., 0], g[..., 1], g[..., 2], mask,
+        dtype=psi.dtype, sphere_tx=None))
+    return _apply_H_k_dense_jit(
+        psi, g, mask, v_scf_r, vnl_Z, vnl_E, t_diag,
+        vector_batch=int(vector_batch), sphere_tx=tx)
 
 
 def _apply_H_k_streamed_one_k(
