@@ -309,7 +309,8 @@ def test_cell_wings_and_h_dag_on_distributed_face(cpu_mesh_2x2, logarithm):
             ops, stage_in, *tables_rep,
             nu=0.4 * EDGE, weight=0.7, edge=EDGE, factor=factor, g_s=g_s,
             share=share, logarithm=logarithm, with_h_dag=with_h_dag)
-        assert len(adj_calls) == (0 if with_h_dag else 1)
+        # Precomputing t_dag = (adj(t0), adj(t1)) uses 2 adj calls; with_h_dag=True avoids the 3rd (adj(h)).
+        assert len(adj_calls) == (2 if with_h_dag else 3)
         for key in ("k_bar", "fold", "potential", "value"):
             assert got[key].sharding.spec == pw.FACE
             np.testing.assert_allclose(np.asarray(got[key]), np.asarray(ref[key]), atol=1e-12)
@@ -433,6 +434,75 @@ def test_frequency_stage_both_matches_separate_stages(cpu_mesh_2x2, with_cell):
                 assert got["k_bar_rpa"].sharding.spec == pw.FACE
                 assert got["fold"].sharding.spec == pw.FACE
                 assert got["potential"].sharding.spec == pw.FACE
+                for hp in got["head_pull"]:
+                    assert hp.sharding.spec == pw.FACE
+
+
+@pytest.mark.parametrize("is_complex", [False, True])
+def test_gamma_cell_low_rank_eliminates_nmu3_head_gemms(cpu_mesh_2x2, is_complex):
+    """Low-rank Gamma cell executes 0 extra (N_mu, N_mu)@(N_mu, N_mu) GEMMs in head_k_bar and head_pull."""
+    from dataclasses import replace
+    from gw import band_tail_algebra as algebra
+    from gw.forces.head import cell_nodes
+    mesh, n, g_s = cpu_mesh_2x2, 8, 2.0
+    nu, weight, factor, share = 0.4 * EDGE, 0.7, 2.0 * g_s / EDGE, 0.3
+    rng, _, ops_car, _, _ = _stage(True, seed=53 + int(is_complex), n=n)
+    if not is_complex:
+        ops_car = [a.real for a in ops_car]
+    weight_c, _, dyads = cell_nodes(np.eye(3) * 1.1, (2, 2, 2), slab=False, volume=100.0)
+    wings = np.zeros((1, n, 4), complex if is_complex else float)
+    wings[:, :, :3] = 0.1 * (_random(rng, 1, n, 3) if is_complex else rng.normal(size=(1, n, 3)))
+    direct = 0.05 * _hermitian(rng, 1, 3, 3).real + 2.0 * np.eye(3)
+    tables_loc = [jnp.asarray(x) for x in (direct.reshape(1, 9), weight_c[None], dyads.reshape(1, -1))]
+    tables_rep = [pw.everywhere(x, mesh) for x in (direct.reshape(1, 9), weight_c[None], dyads.reshape(1, -1))]
+
+    fops = algebra.face_ops(mesh)
+    car_face = [_face(a, mesh) for a in ops_car]
+    h_dag = fops.adj(car_face[1])
+
+    def _run_counting(with_cell: bool):
+        square_gemms = []
+
+        def spy_mm(a, b, **kw):
+            if int(a.shape[1]) == n and int(a.shape[2]) == n and int(b.shape[1]) == n and int(b.shape[2]) == n:
+                square_gemms.append((a.shape, b.shape, kw.get("ta", "N"), kw.get("tb", "N")))
+            return fops.mm(a, b, **kw)
+
+        ops_spy = replace(fops, mm=spy_mm)
+        stage_in = [car_face[0], car_face[1], h_dag, *car_face[2:], *([_face(wings, mesh)] if with_cell else [])]
+        out = matrices.frequency_stage_both(
+            ops_spy, stage_in, *(tables_rep if with_cell else ()),
+            nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s,
+            **(dict(share=share, logarithm=True) if with_cell else {}), with_h_dag=True,
+        )
+        return out, len(square_gemms)
+
+    _, n_sq_plain = _run_counting(False)
+    out_cell, n_sq_cell = _run_counting(True)
+    # Adding the Gamma cell adds ZERO full N_mu x N_mu x N_mu GEMMs (previously 6: head_k_bar + 5 in head_pull)!
+    assert n_sq_cell == n_sq_plain, f"Gamma cell added {n_sq_cell - n_sq_plain} N_mu^3 GEMMs!"
+
+    ref_rpa = matrices.frequency_stage(
+        local_ops(), [*[jnp.asarray(a) for a in ops_car[:12]], jnp.asarray(wings)], *tables_loc,
+        nu=nu, weight=weight, edge=EDGE, factor=factor, g_s=g_s, share=share, logarithm=True,
+    )
+    np.testing.assert_allclose(np.asarray(out_cell["k_bar_rpa"]), np.asarray(ref_rpa["k_bar"]), atol=1e-12)
+    for cp, hp, rp in zip(out_cell["carrier_pull"], out_cell["head_pull"], ref_rpa["pull"], strict=True):
+        np.testing.assert_allclose(g_s * np.asarray(cp) + np.asarray(hp), np.asarray(rp), atol=1e-12)
+
+    # Static carrier cell (nu=0, weight=0, no pairs): also uses pull_low_rank with exact parity.
+    ref_stat = matrices.frequency_stage(
+        local_ops(), [*[jnp.asarray(a) for a in ops_car[:12]], jnp.asarray(wings)], *tables_loc,
+        nu=0.0, weight=0.0, edge=EDGE, factor=factor, g_s=g_s, share=share, logarithm=False,
+    )
+    got_stat = matrices.frequency_stage(
+        fops, [car_face[0], car_face[1], h_dag, *car_face[2:12], _face(wings, mesh)], *tables_rep,
+        nu=0.0, weight=0.0, edge=EDGE, factor=factor, g_s=g_s, share=share, logarithm=False, with_h_dag=True,
+    )
+    np.testing.assert_allclose(np.asarray(got_stat["k_bar"]), np.asarray(ref_stat["k_bar"]), atol=1e-12)
+    for gp, rp in zip(got_stat["pull"], ref_stat["pull"], strict=True):
+        assert gp.sharding.spec == pw.FACE
+        np.testing.assert_allclose(np.asarray(gp), np.asarray(rp), atol=1e-12)
 
 
 def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole: bool, deep: bool = False):

@@ -29,12 +29,14 @@ the caller passes ``M_k / edge**k``, for which the edge is 1.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Callable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import lax
+from jax import lax, shard_map
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 #: Pole energies and imaginary-axis sample points in units of the edge, chosen for a small
 #: error of ``sum_k D_k g_k / (2 (X + g_k))`` for one tail transition at ``x`` next to a low
@@ -689,31 +691,181 @@ def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need
                            ops.lin((1.0, m3), (x, m1)), m0, m1, need_value=need_value, need_vectors=True)
 
 
-def functional(ops: DenseOps, m, t, nu2=0.0, static=None):
+def functional(ops: DenseOps, m, t, nu2=0.0, static=None, *, t_dag=None):
     """``F[m; t]`` at ``nu^2`` (over the edge squared); ``static`` is ``F[m; t_0]`` at ``nu = 0``."""
     (m0, m1, m2, m3), (a, b) = m[:4], t
+    a_dag, b_dag = (None, None) if t_dag is None else t_dag
     b00 = m1 if static is None else ops.lin((1.0, m1), (nu2, static))
     b01 = m2 if static is None else ops.lin((1.0, m2), (nu2, m0))
     b11 = m3 if static is None else ops.lin((1.0, m3), (nu2, m1))
     r0 = ops.mm(b01, b, c=ops.mm(b00, a))
     r1 = ops.mm(b11, b, c=ops.mm(b01, a))
-    half = ops.mm(a, ops.lin((2.0, m0), (-1.0, r0)), ta="C")
-    return ops.herm(ops.mm(b, ops.lin((2.0, m1), (-1.0, r1)), ta="C", c=half))
+    rhs0 = ops.lin((2.0, m0), (-1.0, r0))
+    rhs1 = ops.lin((2.0, m1), (-1.0, r1))
+    half = ops.mm(a_dag, rhs0) if a_dag is not None else ops.mm(a, rhs0, ta="C")
+    return ops.herm(ops.mm(b_dag, rhs1, c=half) if b_dag is not None else ops.mm(b, rhs1, ta="C", c=half))
 
 
-def pull(ops: DenseOps, w, t, nu2=0.0, *, shift=None) -> list:
+_FACE = P(None, "x", "y")
+_ROW_X = P(None, "x", None)
+_REP = P()
+
+
+def _outer_conj(left, right):
+    """Batched outer product ``left @ right^H`` for ``(b, m, k)`` and ``(b, n, k)``."""
+    return jnp.matmul(left, jnp.conj(jnp.swapaxes(right, 1, 2)))
+
+
+def _assemble_sym_low_rank_pull(
+    s_r, s_c, a_r, a_c, b_r, b_c, g_mat, coeff, *, is_shift: bool,
+) -> tuple:
+    """Assemble ``pull(ops, S G S^H, (A, B), ...)`` for Hermitian ``G`` via fused rank-<=3r outer products."""
+    c = coeff[:, None, None] if jnp.ndim(coeff) == 1 else coeff
+    s_g, a_g, b_g = jnp.matmul(s_r, g_mat), jnp.matmul(a_r, g_mat), jnp.matmul(b_r, g_mat)
+    if is_shift:
+        p0 = _outer_conj(
+            jnp.concatenate([a_g, s_g - c * a_g], axis=2),
+            jnp.concatenate([s_c, a_c], axis=2),
+        )
+        p1 = _outer_conj(
+            jnp.concatenate([b_g, s_g - c * a_g, -(a_g + c * b_g)], axis=2),
+            jnp.concatenate([s_c, b_c, a_c], axis=2),
+        )
+        p2 = -_outer_conj(
+            jnp.concatenate([a_g + c * b_g, b_g], axis=2),
+            jnp.concatenate([b_c, a_c], axis=2),
+        )
+        p3 = -_outer_conj(b_g, b_c)
+        return (p0, p1, p2, p3)
+    p0 = _outer_conj(
+        jnp.concatenate([a_g, s_g - c * b_g], axis=2),
+        jnp.concatenate([s_c - c * b_c, a_c], axis=2),
+    )
+    p1 = _outer_conj(
+        jnp.concatenate([b_g, s_g - c * b_g, -a_g], axis=2),
+        jnp.concatenate([s_c, b_c, a_c], axis=2),
+    )
+    p2 = -_outer_conj(
+        jnp.concatenate([a_g, b_g], axis=2),
+        jnp.concatenate([b_c, a_c], axis=2),
+    )
+    p3 = -_outer_conj(b_g, b_c)
+    p_static = (-c) * _outer_conj(a_g, a_c)
+    return (p0, p1, p2, p3, p_static)
+
+
+@lru_cache(maxsize=16)
+def _pull_low_rank_program(mesh, is_shift: bool, s_sharded_x: bool):
+    """Distributed 2D ``FACE`` low-rank :func:`pull` for ``W = alpha * S G S^H`` in ``O(r N^2 / P)``."""
+    from lxkit import ordered_psum, to_transpose_partner
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    square = px == py
+    n_out = 4 if is_shift else 5
+    in_specs = (_FACE, _FACE, _ROW_X if s_sharded_x else _REP, _REP, _REP, _REP)
+    out_specs = (_FACE,) * n_out
+    out_sh = (NamedSharding(mesh, _FACE),) * n_out
+
+    def local(a, b, s_in, g_in, coeff, alpha):
+        dtype = jnp.result_type(a.dtype, b.dtype, s_in.dtype, g_in.dtype)
+        a_c, b_c, s_cast = a.astype(dtype), b.astype(dtype), s_in.astype(dtype)
+        m_loc, n_loc, r = int(a.shape[1]), int(a.shape[2]), int(s_in.shape[2])
+        a_scale = alpha[:, None, None] if jnp.ndim(alpha) == 1 else alpha
+        g_herm = (0.5 * a_scale * (g_in + jnp.conj(jnp.swapaxes(g_in, 1, 2)))).astype(dtype)
+        if s_sharded_x:
+            s_r = s_cast
+            if square:
+                s_c = to_transpose_partner(s_r, px)
+            else:
+                s_full = lax.all_gather(s_r, "x", axis=1, tiled=True)
+                s_c = lax.dynamic_slice_in_dim(s_full, lax.axis_index("y") * n_loc, n_loc, axis=1)
+        else:
+            s_r = lax.dynamic_slice_in_dim(s_cast, lax.axis_index("x") * m_loc, m_loc, axis=1)
+            s_c = lax.dynamic_slice_in_dim(s_cast, lax.axis_index("y") * n_loc, n_loc, axis=1)
+        ab_r = ordered_psum(
+            jnp.concatenate([jnp.matmul(a_c, s_c), jnp.matmul(b_c, s_c)], axis=2), "y",
+        )
+        if square:
+            ab_c = to_transpose_partner(ab_r, px)
+        else:
+            ab_full = lax.all_gather(ab_r, "x", axis=1, tiled=True)
+            ab_c = lax.dynamic_slice_in_dim(ab_full, lax.axis_index("y") * n_loc, n_loc, axis=1)
+        return _assemble_sym_low_rank_pull(
+            s_r, s_c, ab_r[:, :, :r], ab_c[:, :, :r], ab_r[:, :, r:], ab_c[:, :, r:],
+            g_herm, coeff, is_shift=is_shift,
+        )
+
+    return jax.jit(
+        shard_map(local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
+        out_shardings=out_sh,
+    )
+
+
+def pull_low_rank(ops: DenseOps, s, g, t, nu2=0.0, *, shift=None, alpha=1.0) -> list:
+    """``pull(ops, alpha * s @ herm(g) @ s^H, t, nu2, shift=shift)`` in ``O(r N^2)`` time and memory.
+
+    ``s`` has global shape ``(b, n, r)`` (local/replicated ``P()`` or row-sharded
+    ``P(None, 'x', None)`` when ``t = (a, b)`` are 2D ``P(None, 'x', 'y')`` faces); ``g``
+    has shape ``(b, r, r)`` (Hermitian core); ``alpha`` is a real scalar or ``(b,)`` vector.
+    On square meshes exchanges only ``(b, m_loc, r)`` / ``(b, m_loc, 2r)`` via
+    ``to_transpose_partner`` with zero ``all_gather`` and zero ``N^3`` GEMMs.
+    """
+    del ops
+    a, b = t
+    is_shift = shift is not None
+    coeff = shift if is_shift else nu2
+    sh = None if isinstance(a, jax.core.Tracer) else getattr(a, "sharding", None)
+    if isinstance(sh, NamedSharding) and sh.spec == _FACE:
+        from lxkit import device_put_process_local, device_put_process_local_cached
+        mesh = sh.mesh
+        rep = NamedSharding(mesh, _REP)
+
+        def _prep_s(x):
+            x_sh = None if isinstance(x, jax.core.Tracer) else getattr(x, "sharding", None)
+            if isinstance(x_sh, NamedSharding) and x_sh.mesh == mesh:
+                if x_sh.spec == _ROW_X:
+                    return x, True
+                if x_sh.spec == _REP:
+                    return x, False
+            return device_put_process_local(np.asarray(x), rep), False
+
+        def _prep_rep(val, *, to_f64: bool = False):
+            if isinstance(val, jax.Array):
+                v_sh = getattr(val, "sharding", None)
+                arr = val if isinstance(v_sh, NamedSharding) and v_sh.mesh == mesh else device_put_process_local(val, rep)
+                return arr.astype(jnp.float64) if (to_f64 and arr.dtype != jnp.float64) else arr
+            arr_np = np.asarray(val, dtype=np.float64) if to_f64 else np.asarray(val)
+            return device_put_process_local_cached(arr_np, rep) if to_f64 else device_put_process_local(arr_np, rep)
+
+        s_dev, s_x = _prep_s(s)
+        return list(_pull_low_rank_program(mesh, is_shift, s_x)(
+            a, b, s_dev, _prep_rep(g), _prep_rep(coeff, to_f64=True), _prep_rep(alpha, to_f64=True),
+        ))
+
+    dtype = jnp.result_type(a.dtype, b.dtype, s.dtype, g.dtype)
+    a_c, b_c, s_c = a.astype(dtype), b.astype(dtype), s.astype(dtype)
+    a_scale = alpha[:, None, None] if jnp.ndim(alpha) == 1 else alpha
+    g_herm = (0.5 * a_scale * (g + jnp.conj(jnp.swapaxes(g, 1, 2)))).astype(dtype)
+    a_s, b_s = jnp.matmul(a_c, s_c), jnp.matmul(b_c, s_c)
+    return list(_assemble_sym_low_rank_pull(
+        s_c, s_c, a_s, a_s, b_s, b_s, g_herm, coeff, is_shift=is_shift,
+    ))
+
+
+def pull(ops: DenseOps, w, t, nu2=0.0, *, shift=None, t_dag=None) -> list:
     """``[p0, p1, p2, p3, p_static]`` with ``Tr[w dF] = sum_k Tr[p_k dm_k] + Tr[p_static dstatic]``.
 
     With ``shift`` (the shifted resolvent ``B = x + shift``), returns ``[p0, p1, p2, p3]``.
     """
     a, b = t
+    a_dag, b_dag = (None, None) if t_dag is None else t_dag
     w_a = ops.mm(a, w)
-    aa, ba = ops.herm(ops.mm(w_a, a, tb="C")), ops.herm(ops.mm(w_a, b, tb="C"))
+    aa = ops.herm(ops.mm(w_a, a_dag) if a_dag is not None else ops.mm(w_a, a, tb="C"))
+    ba = ops.herm(ops.mm(w_a, b_dag) if b_dag is not None else ops.mm(w_a, b, tb="C"))
     p0 = (ops.lin((2.0, ops.herm(w_a)), (-shift, aa)) if shift is not None
           else ops.lin((2.0, ops.herm(w_a)), (-2.0 * nu2, ba)))
     del w_a
     w_b = ops.mm(b, w)
-    bb = ops.herm(ops.mm(w_b, b, tb="C"))
+    bb = ops.herm(ops.mm(w_b, b_dag) if b_dag is not None else ops.mm(w_b, b, tb="C"))
     if shift is not None:
         p1 = ops.lin((2.0, ops.herm(w_b)), (-1.0, aa), (-2.0 * shift, ba))
         del w_b
