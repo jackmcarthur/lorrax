@@ -694,8 +694,9 @@ def test_arch_pg_plane_block_moment_and_pull_parity(
         mesh=mesh, long_waves=long_waves, alias_free=False,
     )
 
-    # Test n_blk == 1 (large cap) AND n_blk == 4 (small cap forcing plane-block streaming)!
-    for slab_cap, expect_multi_blk in ((256 << 20, False), (200_000, True)):
+    # Test n_blk == 1 (large cap) AND n_blk == 4 (small cap forcing plane-block streaming), the latter with
+    # the boxes of all fields at once and of one block of fields at a time.
+    for slab_cap, expect_multi_blk, boxes in ((256 << 20, False, 1 << 30), (200_000, True, 1 << 30), (200_000, True, 1)):
         _, n_pg_chk, n_blk_chk = btf.choose_plane_blocks(grid, 2, axis=g_grid.axis, cap_bytes=slab_cap)
         if expect_multi_blk:
             assert n_blk_chk >= 3, f"expected n_blk >= 3, got {n_blk_chk} (n_pg={n_pg_chk})"
@@ -704,8 +705,10 @@ def test_arch_pg_plane_block_moment_and_pull_parity(
 
         with monkeypatch.context() as mp:
             mp.setattr(btf, "_PLANE_SLAB_BYTES", slab_cap)
+            mp.setattr(btf, "_FIELD_BOXES_MIN_BYTES", boxes)
             btf.moment_program.cache_clear()
             btf.pull_program.cache_clear()
+            btf._pull_program_pg_jit.cache_clear()
 
             # Check BOTH 42-ch and 65-ch sets in moment_program!
             for tag, sets_g in (("42ch", sets_g_42), ("65ch", sets_g_65)):

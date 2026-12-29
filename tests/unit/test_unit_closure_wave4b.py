@@ -800,7 +800,7 @@ def test_closure_class_sharded_vs_multigroup_and_regime_b_and_p2_fix(cpu_mesh_2x
         mesh=mesh, crystal=crystal, n_q=len(q_list), n_mu=n_mu,
         real=np.array(paired_list, dtype=bool),
         fields=_FakeFields(), potentials=_FakePotentials(),
-        device_budget=float(1 << 30), receipt={},
+        device_budget=float(1 << 30), receipt={}, shift=0.0,
     )
 
     # Distinct per-atom backward outputs to catch any atom-index vs loop-index bug on multi-device CPU!
