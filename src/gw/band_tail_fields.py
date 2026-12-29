@@ -33,7 +33,6 @@ from .band_tail_moments import N_LEFT, N_ORB, SECOND_POWER, cover_table, spread
 from .wave_rows import (
     apply_face_to_wave_rows as _apply_face_to_wave_rows,
     compiled as _compiled,
-    from_real_rows as _from_real_rows,
     mirrored as _mirrored,
     padded as _padded,
     pair_real_rows as _pair_real,
@@ -738,19 +737,18 @@ class S2ZetaGrid:
                | (2 * np.abs(gz) == grid_t[2])[None, None, :])
         keep = (~nyq) & (g2 <= e_2z * (1.0 + 1.0e-6))
         keep[0, 0, 0] = True
-        if sym is not None:
-            raw_s = getattr(sym, "sym_matrices", None)
-            if raw_s is not None:
-                arr_s = np.asarray(raw_s, dtype=np.int64)
-                if arr_s.ndim == 3 and arr_s.shape[1:] == (3, 3):
-                    ix, iy, iz = np.nonzero(keep)
-                    g_keep = np.stack([gx[ix], gy[iy], gz[iz]], axis=-1).astype(np.int64)
-                    for s_mat in arr_s:
-                        for g_rot in (g_keep @ s_mat, g_keep @ s_mat.T):
-                            rx = g_rot[:, 0] % grid_t[0]
-                            ry = g_rot[:, 1] % grid_t[1]
-                            rz = g_rot[:, 2] % grid_t[2]
-                            keep[rx, ry, rz] = True
+        sym_pair = _sym_mats_and_inverses(sym)
+        if sym_pair is not None:
+            arr_s, arr_rinv = sym_pair
+            ix, iy, iz = np.nonzero(keep)
+            g_keep = np.stack([gx[ix], gy[iy], gz[iz]], axis=-1).astype(np.int64)
+            for s_mat, rinv_mat in zip(arr_s, arr_rinv):
+                for g_rot in (g_keep @ s_mat, g_keep @ rinv_mat):
+                    rx = g_rot[:, 0] % grid_t[0]
+                    ry = g_rot[:, 1] % grid_t[1]
+                    rz = g_rot[:, 2] % grid_t[2]
+                    keep[rx, ry, rz] = True
+            keep &= ~nyq
         ix, iy, iz = np.nonzero(keep)
         return cls(grid_t, cart_np, np.stack([gx[ix], gy[iy], gz[iz]], axis=-1),
                    mesh_size, axis=axis, is_full_box=False)
@@ -786,6 +784,18 @@ class S2ZetaGrid:
         )
 
 
+def _sym_mats_and_inverses(sym) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return exact integer ``(S, S^{-1})`` tables from ``sym.sym_matrices``, or ``None``."""
+    raw_s = None if sym is None else getattr(sym, "sym_matrices", None)
+    if raw_s is None:
+        return None
+    arr_s = np.asarray(raw_s, dtype=np.int64)
+    if arr_s.ndim != 3 or arr_s.shape[1:] != (3, 3) or arr_s.shape[0] == 0:
+        return None
+    rinv = np.rint(np.linalg.inv(arr_s.astype(np.float64))).astype(np.int64)
+    return arr_s, rinv
+
+
 def is_alias_free_wfn_grid(box_index, grid, *, sym=None) -> bool:
     """True iff every ``g_2 - g_1`` of the WFN sphere lies strictly inside the non-Nyquist box."""
     from common.gvec_fft_box import box_cells_to_miller, has_nyquist_cells
@@ -793,12 +803,7 @@ def is_alias_free_wfn_grid(box_index, grid, *, sym=None) -> bool:
     idx = np.asarray(box_index, dtype=np.int32)
     idx = idx[None, :] if idx.ndim == 1 else idx
     n_r = int(grid_t[0] * grid_t[1] * grid_t[2])
-    raw_s = None if sym is None else getattr(sym, "sym_matrices", None)
-    sym_mats = None
-    if raw_s is not None:
-        arr_s = np.asarray(raw_s, dtype=np.int64)
-        if arr_s.ndim == 3 and arr_s.shape[1:] == (3, 3):
-            sym_mats = arr_s
+    sym_pair = _sym_mats_and_inverses(sym)
     for row in idx:
         live = (row >= 0) & (row < n_r)
         if not bool(live.any()):
@@ -809,9 +814,10 @@ def is_alias_free_wfn_grid(box_index, grid, *, sym=None) -> bool:
         g_live, _ = box_cells_to_miller(live_cells, grid_t, xp=np)
         if any(2 * int(sp) >= grid_t[d] for d, sp in enumerate(np.max(g_live, axis=0) - np.min(g_live, axis=0))):
             return False
-        if sym_mats is not None:
-            for s_mat in sym_mats:
-                for g_rot in (g_live @ s_mat, g_live @ s_mat.T):
+        if sym_pair is not None:
+            arr_s, arr_rinv = sym_pair
+            for s_mat, rinv_mat in zip(arr_s, arr_rinv):
+                for g_rot in (g_live @ s_mat, g_live @ rinv_mat):
                     if any(2 * int(sp) >= grid_t[d] for d, sp in enumerate(np.max(g_rot, axis=0) - np.min(g_rot, axis=0))):
                         return False
     return True
@@ -874,9 +880,20 @@ def _rbox_real_to_g_psum_scatter(arr_r, cell_all, partner_loc, plan_2z, grid_t):
 
 
 def compress_theta_g_local(th_g_loc, co_g_loc, *, alias_free: bool):
-    """Compress rank-local ``(n_2z_loc, 5, 16)`` + ``(n_2z_loc, 3)`` -> ``(theta_comp (42|65), co0_g)``."""
+    """Compress rank-local ``(n_2z_loc, 5, 16)`` or pre-compressed ``(n_2z_loc, 42|65)`` + ``(n_2z_loc, 3)``."""
+    co0 = co_g_loc[:, 0:1]
+    if th_g_loc.ndim == 2:
+        n_ch = int(th_g_loc.shape[1])
+        want = THETA_COMPRESSED_42 if alias_free else THETA_COMPRESSED_65
+        if n_ch != want:
+            raise ValueError(
+                f"compress_theta_g_local: got pre-compressed {n_ch} channels with "
+                f"alias_free={alias_free}; expected {want}."
+            )
+        slot_11, slot_15 = (2, 16) if alias_free else (5, 19)
+        return th_g_loc.at[:, slot_11].add(-co_g_loc[:, 1]).at[:, slot_15].add(-co_g_loc[:, 2]), co0
     h15 = -0.5 * th_g_loc[:, :, 15]
-    t11, t15, co0 = th_g_loc[:, 1, 1] - co_g_loc[:, 1], th_g_loc[:, 1, 5] - co_g_loc[:, 2], co_g_loc[:, 0:1]
+    t11, t15 = th_g_loc[:, 1, 1] - co_g_loc[:, 1], th_g_loc[:, 1, 5] - co_g_loc[:, 2]
     cols58 = [t15 if (i == 1 and col == 5) else th_g_loc[:, i, col]
               for i in range(N_LEFT) for col in range(5, 9)]
     if not alias_free:
@@ -1293,13 +1310,31 @@ def _finalize_sets_g_local(
         ).reshape(g_grid.n_2z_loc, n_sets, 3)
 
     g_cart = g_tables.g_int.astype(jnp.float64) @ jnp.asarray(g_grid.cart, dtype=jnp.float64)
+    if th_g.ndim == 3 and int(th_g.shape[2]) == N_LEFT * N_ORB:
+        th_g = th_g.reshape(g_grid.n_2z_loc, n_sets, N_LEFT, N_ORB)
     thetas_out, co0s_out = [], []
     for s_i in range(n_sets):
+        th_s = th_g[:, s_i]
+        if th_s.ndim == 2:
+            n_ch = int(th_s.shape[1])
+            if n_ch == THETA_COMPRESSED_42:
+                th_01, th_col1, th_col5 = th_s[:, 1], th_s[:, 1:6], th_s[:, 12:29:4]
+            elif n_ch == THETA_COMPRESSED_65:
+                th_01 = th_s[:, 1]
+                th_col1 = jnp.take(th_s, jnp.asarray((1, 5, 6, 7, 8), dtype=jnp.int32), axis=1)
+                th_col5 = th_s[:, 15:32:4]
+            else:
+                raise ValueError(
+                    f"_finalize_sets_g_local: unexpected compressed channel count {n_ch} "
+                    f"(expected {THETA_COMPRESSED_42} or {THETA_COMPRESSED_65})."
+                )
+        else:
+            th_01, th_col1, th_col5 = th_s[:, 0, 1], th_s[:, :, 1], th_s[:, :, 5]
         co_g = constant_field_rows_g_local(
-            th_g[:, s_i, 0, 1], th_g[:, s_i, :, 1], th_g[:, s_i, :, 5],
+            th_01, th_col1, th_col5,
             None if atom_c_g_all is None else atom_c_g_all[:, s_i],
             g_cart, g_tables.partner_loc, g_tables.valid, long_waves)
-        tc, c0 = compress_theta_g_local(th_g[:, s_i], co_g, alias_free=alias_free)
+        tc, c0 = compress_theta_g_local(th_s, co_g, alias_free=alias_free)
         thetas_out.append(tc)
         co0s_out.append(c0)
     return tuple(thetas_out), tuple(co0s_out)
@@ -1307,7 +1342,8 @@ def _finalize_sets_g_local(
 
 @lru_cache(maxsize=16)
 def _compress_theta_to_sets_g_program(
-    mesh, g_grid: S2ZetaGrid, n_sets: int, has_atoms: bool, alias_free: bool, theta_is_g: bool,
+    mesh, g_grid: S2ZetaGrid, n_sets: int, has_atoms: bool, alias_free: bool,
+    theta_is_g: bool, theta_compressed: bool = False,
 ):
     """Build compressed :class:`OrbitalSetG`s from R-space or already-sharded G-space ``theta``."""
     plan_2z, grid_t, n_r, p_y = g_grid.sphere_plan_2z, g_grid.grid, g_grid.n_r, int(mesh.shape["y"])
@@ -1342,7 +1378,10 @@ def _compress_theta_to_sets_g_program(
             th_g, kernels_own, atoms_t, g_tables, long_waves,
             g_grid=g_grid, n_sets=n_sets, has_atoms=has_atoms, alias_free=alias_free, cell_all=cell_all)
 
-    th_spec = P(("x", "y"), None, None, None) if theta_is_g else P()
+    th_spec = (
+        (P(("x", "y"), None, None) if theta_compressed else P(("x", "y"), None, None, None))
+        if theta_is_g else P()
+    )
     k_spec = P(("x", "y"), None, None, None, None) if has_atoms else P()
     at_spec = (_AT_SHARD_2D, _AT_SHARD_3D, _G_SHARD_1D) if has_atoms else P()
     return jax.jit(shard_map(
@@ -1361,6 +1400,7 @@ def build_orbital_sets_g(
     rep = NamedSharding(mesh, P())
     n_sets = int(theta_r_or_g.shape[1] if theta_is_g else theta_r_or_g.shape[0])
     has_atoms = atoms is not None
+    theta_compressed = bool(theta_is_g and theta_r_or_g.ndim == 3)
     lw_rep = device_put_process_local_cached(np.float64(long_waves), rep)
 
     k_sh, k_per_set = None, [None] * n_sets
@@ -1383,7 +1423,7 @@ def build_orbital_sets_g(
         else device_put_process_local(np.asarray(theta_r_or_g, dtype=np.float64), rep)
     )
     prog = _compress_theta_to_sets_g_program(
-        mesh, g_grid, n_sets, has_atoms, bool(alias_free), bool(theta_is_g))
+        mesh, g_grid, n_sets, has_atoms, bool(alias_free), bool(theta_is_g), theta_compressed)
     thetas_g, co0s_g = prog(theta_in, k_sh, atoms_t, g_tables, lw_rep)
     return [OrbitalSetG(thetas_g[i], co0s_g[i], k_per_set[i], g_tables, g_grid, bool(alias_free))
             for i in range(n_sets)]

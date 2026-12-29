@@ -986,39 +986,19 @@ def _max_atom_projector_overlap_sharded(
 
 
 @lru_cache(maxsize=4)
-def _crystal_residual_scalars_g_program(mesh, theta_is_g: bool, has_atoms: bool):
-    """Fused 1-sync scalar evaluation of ``(local_residual, nonlocal_energy)`` on sharded Arch P-G."""
-    from jax import lax, shard_map
+def _crystal_nonlocal_energy_g_program(mesh):
+    """Single-sync scalar evaluation of nonlocal energy ``sum_a 1^T B_a K_a B_a^T 1`` on sharded atoms."""
+    from jax import shard_map
     from lxkit import ordered_psum
 
-    p_y = int(mesh.shape["y"])
+    def local(b_own, k_own):
+        one_own = jnp.sum(b_own, axis=1)                                # (n_own, r)
+        nl_loc = jnp.einsum("ar,ars,as->", one_own, k_own[:, 0, 0], one_own)
+        return ordered_psum(nl_loc, ("x", "y"))
 
-    def local(th_in, b_own, k_own):
-        if theta_is_g:
-            r_idx = lax.axis_index("x") * p_y + lax.axis_index("y")
-            # Slot 0 on rank 0 is always G = (0, 0, 0), whose real_row equals mean_r(f).
-            loc_r0 = jnp.where(
-                r_idx == 0,
-                2.0 * th_in[0, 0, 0, 15] - th_in[0, 0, 0, 1],
-                jnp.asarray(0.0, dtype=jnp.float64),
-            )
-            local_res = ordered_psum(loc_r0, ("x", "y"))
-        else:
-            local_res = jnp.mean(2.0 * th_in[0, 0, 15] - th_in[0, 0, 1])
-        if has_atoms:
-            one_own = jnp.sum(b_own, axis=1)                            # (n_own, r)
-            nl_loc = jnp.einsum("ar,ars,as->", one_own, k_own[:, 0, 0], one_own)
-            nonlocal_e = ordered_psum(nl_loc, ("x", "y"))
-        else:
-            nonlocal_e = jnp.asarray(0.0, dtype=jnp.float64)
-        return jnp.stack([local_res, nonlocal_e])
-
-    th_spec = P(("x", "y"), None, None, None) if theta_is_g else P()
-    b_spec = P(("x", "y"), None, None) if has_atoms else P()
-    k_spec = P(("x", "y"), None, None, None, None) if has_atoms else P()
     return jax.jit(shard_map(
         local, mesh=mesh,
-        in_specs=(th_spec, b_spec, k_spec),
+        in_specs=(P(("x", "y"), None, None), P(("x", "y"), None, None, None, None)),
         out_specs=P(), check_vma=False,
     ))
 
@@ -1187,10 +1167,12 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     ham = btm.Hamiltonian(g_cart_dev, jnp.asarray(cart), v_scf, projectors)
     laps.append(time.monotonic())
 
-    # Build canonical S_{2 zeta} G-space grid before tables() so every run (with or without
-    # crystal symmetry) reduces directly into O(N_{2z}/P) sharded theta_G with ZERO full-grid tables!
+    # Build canonical S_{2 zeta} G-space grid and alias-free flag before tables() so every run
+    # reduces/streams directly into compressed O(N_{2z}/P) sharded theta_G (42 or 65 ch)!
     long_waves = 0.5 * float(np.sqrt(wfn.ecutwfc))
     need_spatial_sym = bool(k_star is not None and k_star.needs_spatial_sym)
+    alias_free = is_alias_free_wfn_grid(
+        blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
     g_grid = S2ZetaGrid.from_cutoff(
         grid, cart, _resolve_ecut_zeta_ry(config, wfn), p_sz, long_waves=long_waves,
         sym=(k_star.sym if need_spatial_sym else None))
@@ -1201,9 +1183,10 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                 if k_star is not None else levels.sets)
     nk_norm = k_star.nk_full if k_star is not None else n_k
 
-    table, spill, u, diag_abs, diag_sq = blocks.tables(
-        sets_use, ham, n_at_padded=n_padded, return_diag=True, u_on_device=True,
-        nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables, k_chunk=k_chunk)
+    table, spill, u, diag_abs, diag_sq, local_res_arr = blocks.tables(
+        sets_use, ham, n_at_padded=n_padded, return_diag=True, return_local_res=True,
+        u_on_device=True, nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables,
+        alias_free=alias_free, k_chunk=k_chunk)
     if need_spatial_sym:
         from symmetry_maps import symmetrize_band_tail_theta_g
         table_sym = symmetrize_band_tail_theta_g(
@@ -1212,7 +1195,6 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         if table_sym is not table:
             safe_delete(table)
         table = table_sym
-    theta_is_g = True
     # Release resident psi_G right after tables() finishes so HBM is freed for sphere_kernels & W!
     blocks.release_device_cache()
     timing.stage_wait(table)
@@ -1284,10 +1266,11 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
 
     # <psi | H - eps | psi> = 0 state by state; its sum and per-band RMS must vanish.
     electrons = max(float(levels.occupation.sum()) / n_k, 1.0e-12)
-    table_res_in = table if theta_is_g else everywhere(table, mesh_xy)
-    res_pair = np.asarray(_crystal_residual_scalars_g_program(mesh_xy, theta_is_g, atoms_sh is not None)(
-        table_res_in, None if atoms_sh is None else atoms_sh.basis, k_sh))
-    local_res, nonlocal_ = float(res_pair[0]), float(res_pair[1])
+    local_res = float(local_res_arr[0])
+    nonlocal_ = (
+        0.0 if atoms_sh is None
+        else float(np.asarray(_crystal_nonlocal_energy_g_program(mesh_xy)(atoms_sh.basis, k_sh)))
+    )
     residual = (local_res + nonlocal_) / electrons
     abs_residual = max(float(diag_abs[0]), 0.0) / electrons
     rms_residual = float(np.sqrt(max(float(diag_sq[0]), 0.0) / electrons))
@@ -1314,15 +1297,12 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                 needs=f"mean |<H - eps>| <= {tol_ry:.2g} Ry",
                 fix="check that the WFN k-grid, pseudopotentials, and PBE functional match the SCF"))
 
-    alias_free = is_alias_free_wfn_grid(blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
     sets = build_orbital_sets_g(
-        table_res_in, k_sh, atoms_sh, g_grid, g_tables,
+        table, k_sh, atoms_sh, g_grid, g_tables,
         mesh=mesh_xy, long_waves=long_waves, alias_free=alias_free,
-        theta_is_g=theta_is_g, kernels_sharded=(atoms_sh is not None),
+        theta_is_g=True, kernels_sharded=(atoms_sh is not None),
     )
     safe_delete(table)
-    if table_res_in is not table:
-        safe_delete(table_res_in)
     receipt.update(
         theta_g_channels=(btf.THETA_COMPRESSED_42 if alias_free else btf.THETA_COMPRESSED_65),
         theta_g_n_modes=int(g_grid.n_2z), theta_g_alias_free=bool(alias_free),
