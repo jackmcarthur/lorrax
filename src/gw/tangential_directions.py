@@ -3321,6 +3321,45 @@ def _randomized_right_singular_vectors(
                             break
                         # Keep converged rung ell_0 subspace to warm-start rung ell_1 > ell_0.
                         v_prev = v_dev
+                    if (need_row_fb or v_i is None or row_spec is None) and sym_i:
+                        # Before jumping to O(N^3) full eigh(W^H W), retry the final rung
+                        # with exact two-sided rSVD (symmetric_complex=False): handles any
+                        # LU-perturbed or non-symmetric matrix in O(N^2 ell) instead of O(N^3).
+                        safe_delete_owned(v_prev, v_i)
+                        v_prev = None
+                        v_i = None
+                        row_spec = None
+                        ell_f = ladder[-1]
+                        k_cert_f = max(1, min(cap, ell_f - 1))
+                        if _should_use_distributed_rsvd_dilation(1, ell_f, room_bytes=plan_budget):
+                            s_dev, v_dev = _rsvd_face_distributed(
+                                slab_i, mesh, n, ell_f, eigh_plan=eigh_plan,
+                                k_cert=k_cert_f, cert_floor=cert_floor,
+                                symmetric_complex=False, v_init=None,
+                            )
+                        else:
+                            k_key_fb = (len(ladder) - 1, False)
+                            kern_fb = rung_kernels.get(k_key_fb)
+                            if kern_fb is None:
+                                kern_fb = _rsvd_face_kernel(
+                                    mesh, n, ell_f, k_cert=k_cert_f, cert_floor=cert_floor,
+                                )
+                                rung_kernels[k_key_fb] = kern_fb
+                            s_dev, v_dev = kern_fb(slab_i)
+                        s_host_fb = np.asarray(jax.device_get(s_dev), dtype=np.float64)
+                        safe_delete(s_dev)
+                        if np.all(np.isfinite(s_host_fb)):
+                            status_fb, c_fb = _accept_rsvd_rung(
+                                s_host_fb[0], tau=tau, cap=cap, ell=ell_f, k_cert=k_cert_f,
+                                multiplet_tol=multiplet_tol, is_final=True,
+                            )
+                            if status_fb == "accept":
+                                v_i, row_spec, c_i = v_dev, s_host_fb[0], c_fb
+                                need_row_fb = False
+                            else:
+                                safe_delete(v_dev)
+                        else:
+                            safe_delete(v_dev)
                     if need_row_fb or v_i is None or row_spec is None:
                         safe_delete_owned(v_prev, v_i)
                         v_prev = None

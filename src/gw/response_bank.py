@@ -1401,6 +1401,40 @@ def _symmetric_part(mesh, sharding):
     return jax.jit(symmetrize, out_shardings=sharding)
 
 
+@lru_cache(maxsize=8)
+def _symmetrize_trim_face_program(mesh, tol: float = 1.0e-7):
+    """Project out numerical LU transpose noise ``0.5 * (W + W^T)`` on verified complex-symmetric TRIM ``FACE`` tiles.
+
+    Per q-row, replaces ``W`` with ``0.5 * (W + W^T)`` strictly when
+    ``max|W - W^T| <= tol * max|W|`` (eliminating ``~1e-12..1e-10`` LU solve
+    asymmetry that otherwise floors Takagi rSVD certification below ``1e-13``)
+    while leaving genuinely non-symmetric / non-TRS operators untouched.
+    """
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import to_transpose_partner
+
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    face = P(None, "x", "y")
+    face_sh = NamedSharding(mesh, face)
+
+    def _local(w_loc):
+        if px != py:
+            return w_loc
+        w_t = jnp.swapaxes(w_loc if px == 1 else to_transpose_partner(w_loc, px), -1, -2)
+        fin = jax.lax.pmin(
+            jnp.all(jnp.isfinite(w_loc), axis=(-2, -1)).astype(jnp.int32), ("x", "y"),
+        ).astype(jnp.bool_)
+        scale = jax.lax.pmax(jnp.max(jnp.abs(w_loc), axis=(-2, -1)), ("x", "y"))
+        diff = jax.lax.pmax(jnp.max(jnp.abs(w_loc - w_t), axis=(-2, -1)), ("x", "y"))
+        ok = fin & jnp.isfinite(scale) & jnp.isfinite(diff) & (diff <= float(tol) * jnp.maximum(scale, 1.0e-30))
+        return jnp.where(ok[:, None, None], 0.5 * (w_loc + w_t), w_loc)
+
+    return jax.jit(
+        jax.shard_map(_local, mesh=mesh, in_specs=(face,), out_specs=face, check_vma=False),
+        out_shardings=face_sh,
+    )
+
+
 def _tr_odd_census(receipt, solve_value, h, chi, value, z, q_full):
     """Measure the time-reversal-odd channel of an ordered bank at q = -q."""
     imaginary = np.flatnonzero(np.real(np.asarray(z)) == 0.0)
@@ -4419,6 +4453,24 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                         rows = None
                                 if _pad_tail and not _pre_pad_batch:
                                     pair = _pad_face_pair(pair, int(line_width) - nb_span)
+                                if (
+                                    not ordered
+                                    and bool(getattr(meta, "trs_allowed", True))
+                                    and vertex is None
+                                    and _span_layout == "face"
+                                    and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"])
+                                    and all(_self_negative(int(q), meta) for q in qids[span[0]:span[1]])
+                                ):
+                                    _sym_trim = _symmetrize_trim_face_program(mesh_xy)
+                                    _sym_pair = []
+                                    for _idx_p in range(len(pair)):
+                                        _m_old = pair[_idx_p]
+                                        pair[_idx_p] = None
+                                        _m_new = _sym_trim(_m_old)
+                                        if _m_new is not _m_old and isinstance(_m_old, jax.Array) and not _m_old.is_deleted():
+                                            _m_old.delete()
+                                        _sym_pair.append(_m_new)
+                                    pair = _sym_pair
                                 if timing.stage_sync():
                                     _record_dyson_wait(pair)
                                 memory.book(memory.priced(selection_resident + sel.eigh_bytes(), "line selection: "

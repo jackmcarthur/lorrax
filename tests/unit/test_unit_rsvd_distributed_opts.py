@@ -957,3 +957,71 @@ def test_w4f_nearpole_takagi_full_degree_4x_jump_and_inplace_cholqr_recovery(mon
         np.testing.assert_allclose(s_rec_h[:k_case], s_case[:k_case], rtol=1e-13, atol=1e-13)
         assert _svd_residual_max(w_case, s_rec_h, v_rec_h, k_case) < 1e-13
         assert _projector_err(v_rec_h[:, :k_case], u_case[:, :k_case].conj()) < 1e-13
+
+
+def test_w4f_trim_symmetrize_and_twosided_rsvd_fallback(monkeypatch):
+    """LU-perturbed complex-symmetric TRIM faces (~1e-11 asymmetry) certify via
+    _symmetrize_trim_face_program in Takagi mode, and if ever left un-symmetrized,
+    fall back to two-sided O(N^2 ell) rSVD rather than O(N^3) full eigh."""
+    from gw.response_bank import _symmetrize_trim_face_program
+
+    mesh = _mesh2x2()
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rng = np.random.default_rng(13009)
+    n, k_sig, ell = 128, 12, 40
+
+    u = _rand_unitary(rng, n, 48)
+    s = np.concatenate([np.geomspace(1.0, 2e-3, k_sig), np.geomspace(1e-5, 1e-9, 48 - k_sig)])
+    w_exact = (u * s[None, :]) @ u.T
+    w_exact = 0.5 * (w_exact + w_exact.T)
+
+    # Inject 1e-11 asymmetric LU noise (passes 1e-10 pair_sym_ok, breaks 7.5e-14 Takagi cert)
+    # and a 1e-3 genuinely non-symmetric second row (must NOT be altered by _symmetrize_trim_face_program).
+    noise = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+    noise = 0.5 * (noise - noise.T)
+    noise *= 1.0 / np.max(np.abs(noise))
+    w_lu = w_exact + 5e-11 * np.max(np.abs(w_exact)) * noise
+    w_nonsym = w_exact + 1e-3 * np.max(np.abs(w_exact)) * noise
+
+    sym_fn = _symmetrize_trim_face_program(mesh)
+    cleaned = np.asarray(jax.device_get(sym_fn(device_put_process_local(np.stack([w_lu, w_nonsym]), face))))
+    assert float(np.max(np.abs(cleaned[0] - cleaned[0].T))) == 0.0
+    np.testing.assert_allclose(cleaned[0], w_exact, rtol=1e-13, atol=1e-13)
+    np.testing.assert_array_equal(cleaned[1], w_nonsym)
+
+    # Cleaned matrix certifies directly in symmetric_complex=True Takagi mode with zero mm_ct.
+    eigh_plan = distrib_la.plan("eigh", mesh, n=n, backend="auto")
+    s_clean, v_clean = td._rsvd_face_distributed(
+        device_put_process_local(cleaned[0:1], face), mesh, n, ell,
+        eigh_plan=eigh_plan, k_cert=k_sig, cert_floor=5e-4, symmetric_complex=True,
+    )
+    s_clean_h = np.asarray(jax.device_get(s_clean), dtype=np.float64)[0]
+    v_clean_h = np.asarray(jax.device_get(v_clean), dtype=np.complex128)[0]
+    assert np.all(np.isfinite(s_clean_h))
+    np.testing.assert_allclose(s_clean_h[:k_sig], s[:k_sig], rtol=1e-13, atol=1e-13)
+    assert _projector_err(v_clean_h[:, :k_sig], u[:, :k_sig].conj()) < 1e-12
+
+    # Un-cleaned 5e-11 LU-perturbed matrix MUST recover via two-sided symmetric_complex=False rSVD
+    # WITHOUT calling full O(N^3) distrib_la.right_singular_vectors!
+    full_svd_calls = [0]
+    orig_rsv = distrib_la.right_singular_vectors
+
+    def _spy_rsv(*args, **kwargs):
+        full_svd_calls[0] += 1
+        return orig_rsv(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(distrib_la, "right_singular_vectors", _spy_rsv)
+        q_fb, s_fb = td._randomized_right_singular_vectors(
+            device_put_process_local(w_lu[None], face), 1e-3,
+            eigh_plan=eigh_plan,
+            column_extent=lambda r: max(4, -(-int(r) // 4) * 4),
+            multiplet_tol=1e-6, max_rank=24, symmetric_complex=True,
+        )
+    assert full_svd_calls[0] == 0, f"Unexpected O(N^3) full SVD fallback ({full_svd_calls[0]} calls)"
+    _, s_ref, vh_ref = np.linalg.svd(w_lu)
+    k_got = len(s_fb[0])
+    assert k_got >= k_sig
+    np.testing.assert_allclose(s_fb[0][:k_sig], s_ref[:k_sig], rtol=1e-11, atol=1e-11)
+    assert _projector_err(np.asarray(jax.device_get(q_fb))[0, :, :k_sig], vh_ref[:k_sig].conj().T) < 1e-11
+
