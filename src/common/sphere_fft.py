@@ -1040,6 +1040,7 @@ class SphereBoxPlan:
         kvecs_frac: jax.Array | np.ndarray | None = None,
         phase_sign: int = 1,
         compact_index: bool = False,
+        unique_points: bool = False,
         w: int = 8,
         sigma: float = 2.0,
     ) -> jax.Array:
@@ -1053,14 +1054,33 @@ class SphereBoxPlan:
         lat_t = None if lattice is None else tuple(int(v) for v in lattice)
         on_grid = (u_frac is None and (lat_t is None or lat_t == self.fft_grid))
         if on_grid:
+            use_gather = bool(unique_points)
+            if not use_gather and not isinstance(r_mu, jax.core.Tracer):
+                r_np = np.asarray(r_mu, dtype=np.int64)
+                nx, ny, nz = self.fft_grid
+                flat_np = ((r_np[:, 0] % nx) * ny + (r_np[:, 1] % ny)) * nz + (r_np[:, 2] % nz)
+                use_gather = (np.unique(flat_np).size == flat_np.size)
             r_idx = jnp.asarray(r_mu, dtype=jnp.int32)
             vals = (_apply_bloch_phase_grid_points(
                 values, kvecs_frac, self.fft_grid, r_idx, sign=-int(phase_sign))
                 if kvecs_frac is not None else values)
             lead = vals.shape[:-1]
-            rb = jnp.zeros(lead + self.fft_grid, dtype=vals.dtype).at[
-                ..., r_idx[:, 0], r_idx[:, 1], r_idx[:, 2]
-            ].add(vals)
+            if use_gather:
+                nx, ny, nz = self.fft_grid
+                flat_idx = ((r_idx[:, 0] % nx) * ny + (r_idx[:, 1] % ny)) * nz + (r_idx[:, 2] % nz)
+                rb = _scatter_1d_gather(vals, flat_idx.astype(jnp.int32), self.fft_grid)
+            elif jnp.iscomplexobj(vals):
+                # Never lower complex128 .at[...].add (serialized 64-bit CAS); split real/imag float64 adds.
+                r0, r1, r2 = r_idx[:, 0], r_idx[:, 1], r_idx[:, 2]
+                z0 = jnp.zeros(lead + self.fft_grid, dtype=vals.real.dtype)
+                rb = jax.lax.complex(
+                    z0.at[..., r0, r1, r2].add(vals.real),
+                    z0.at[..., r0, r1, r2].add(vals.imag),
+                )
+            else:
+                rb = jnp.zeros(lead + self.fft_grid, dtype=vals.dtype).at[
+                    ..., r_idx[:, 0], r_idx[:, 1], r_idx[:, 2]
+                ].add(vals)
             adj_norm = {"ortho": "ortho", "forward": "backward", "backward": "forward", None: "forward"}[norm]
             cbox = self.rbox_to_compact(rb, norm=adj_norm, mesh=mesh)
         else:

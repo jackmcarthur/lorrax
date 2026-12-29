@@ -930,7 +930,7 @@ def at_points(rows, spheres: Spheres, meta, mesh, *, real_gamma: bool = False):
 
 
 @lru_cache(maxsize=4)
-def _from_points_program(mesh, plan, lattice, spins: int, scale: float):
+def _from_points_program(mesh, plan, lattice, spins: int, scale: float, unique_points: bool = False):
     """Adjoint of :func:`_points_program`: ``(n_k, n_b, n_mu * spins)`` -> ``(n_k, n_b, spins * n_G)``."""
     from runtime.tiles import tile_units
 
@@ -945,7 +945,8 @@ def _from_points_program(mesh, plan, lattice, spins: int, scale: float):
             v = jnp.pad(v, ((0, -n % few), (0, 0))).reshape(-1, few, n_mu)
             out = lax.map(
                 lambda x: plan.from_points(x, ix, r_mu=points, lattice=lattice, kvecs_frac=k,
-                                           norm="forward", compact_index=True),
+                                           norm="forward", mesh=mesh, compact_index=True,
+                                           unique_points=unique_points),
                 v,
             ).reshape(-1, n_g)[:n]
             return out * scale
@@ -969,7 +970,12 @@ def from_points(values, spheres: Spheres, points_idx, lattice, mesh):
     index = plan.compact_box_index_np(np.where(
         spheres.live, flat, plan.full_size + np.arange(flat.shape[1])))
     scale = 1.0 / np.sqrt(np.prod(spheres.grid))
-    program = _from_points_program(mesh, plan, lat_t, spins, scale)
+    is_unique = False
+    if lat_t == box and len(pts) > 0:
+        bx, by, bz = box
+        flat_pts = ((pts[:, 0] % bx) * by + (pts[:, 1] % by)) * bz + (pts[:, 2] % bz)
+        is_unique = (np.unique(flat_pts).size == flat_pts.size)
+    program = _from_points_program(mesh, plan, lat_t, spins, scale, unique_points=is_unique)
     return program(values, *(everywhere(a, mesh) for a in (index, spheres.k_crys, pts)))
 
 

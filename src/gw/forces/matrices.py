@@ -56,6 +56,7 @@ def _cell_turn_program(mesh, logarithm: bool):
 
     def local(fold_herm, screened, direct, nodes, dyads):
         q, m_loc, n_loc = fold_herm.shape
+        s_m_loc = int(screened.shape[1])
         r_idx = lax.axis_index("x") * m_loc + jnp.arange(m_loc, dtype=jnp.int32)
         c_idx = lax.axis_index("y") * n_loc + jnp.arange(n_loc, dtype=jnp.int32)
         r_valid = r_idx < 3
@@ -69,8 +70,8 @@ def _cell_turn_program(mesh, logarithm: bool):
         fold_33 = ordered_psum(f_buf[:, :3, :3], ("x", "y"))
         a = direct.reshape(q, 3, 3) - fold_33
         slope = cell_slope(a, nodes, dyads.reshape(q, -1, 3, 3), logarithm, jnp)[1].astype(screened.dtype)
-        # Gather only the 3 leading columns of screened along "y": (q, m_loc, 3).
-        s_buf = jnp.zeros((q, m_loc, 4), dtype=screened.dtype).at[:, :, c_slot].add(
+        # Gather only the 3 leading columns of screened along "y": (q, s_m_loc, 3).
+        s_buf = jnp.zeros((q, s_m_loc, 4), dtype=screened.dtype).at[:, :, c_slot].add(
             jnp.where(c_valid[None, None, :], screened, 0.0)
         )
         s_3 = ordered_psum(s_buf[:, :, :3], "y")

@@ -778,32 +778,46 @@ def _build_toy_stored_bands(mesh, *, spins: int, even: bool, trs_holds: bool, n_
     return stored, h, d, e, c, f_r, z, n_occ, on_grid
 
 
-def test_bands_negligible_exp_cutoff_parity(cpu_mesh_2x2, monkeypatch):
-    """Speedup #8b: skipping high empty bands with exp(-tau * e) < 1e-15 matches full bands < 1e-14."""
+def test_bands_non_hermitian_isdf_overlap_exact_at_large_tau(cpu_mesh_2x2):
+    """Regression guard: T is non-Hermitian (exact grid left, ISDF points right); Backward.add must
+    never approximate columns >= n_active by adjoint(ov) when exp(-tau * e) < 1e-15 on high bands."""
     mesh = cpu_mesh_2x2
-    stored, _, _, e, _, _, z, n_occ, _ = _build_toy_stored_bands(
+    stored, _, _, e, c, f_r, z, n_occ, on_grid = _build_toy_stored_bands(
         mesh, spins=1, even=True, trs_holds=True, n_b_extra=1, seed=111,
     )
-    # Large tau = 25.0: for bands with e >= 2.5 Ry, exp(-25 * 2.5) = 7e-28 < 1e-15 -> n_active = 8 < 16!
+    # Deliberately perturb points on high empty bands so T = F Z h^+ is strongly non-Hermitian in band space
+    # (just like vacuum/continuum bands on a 2D slab with slab-localized ISDF centroids).
+    rng = np.random.default_rng(11101)
+    pts_np = np.asarray(stored.bands.points).copy()
+    pts_np[:, n_occ + 2 :, :] += 0.35 * (
+        rng.standard_normal(pts_np[:, n_occ + 2 :, :].shape)
+        + 1j * rng.standard_normal(pts_np[:, n_occ + 2 :, :].shape)
+    )
+    stored.bands = pw.Orbitals(
+        stored.bands.rows, _face(pts_np, mesh), stored.bands.energy, 0, stored.bands.count,
+    )
+    stored.by_point = _face(np.swapaxes(pts_np, 1, 2), mesh)
+
     terms = list(bands.response_terms(e, n_occ, [25.0j]))
-    n_act = bands._active_band_count([terms[0].g], stored.bands.rows.shape[1], int(mesh.size), slopes=[terms[0].dg])
-    assert n_act < stored.bands.rows.shape[1], f"expected active cutoff < {stored.bands.rows.shape[1]}, got {n_act}"
-
     mats = NS(all_q=lambda ch: _face(z[:, ch], mesh))
-    back_cut, outer_cut = bands.Backward(stored), bands.Outer(stored.occupied, mesh)
-    back_cut.add(terms, mats, outer_cut)
+    back, outer = bands.Backward(stored), bands.Outer(stored.occupied, mesh)
+    back.add(terms, mats, outer)
 
-    # Compare against full un-cut reference by forcing _active_band_bucket -> nb_padded
-    with monkeypatch.context() as mp:
-        mp.setattr(bands, "_active_band_bucket", lambda n_needed, nb_padded, ranks: nb_padded)
-        back_ref, outer_ref = bands.Backward(stored), bands.Outer(stored.occupied, mesh)
-        back_ref.add(terms, mats, outer_ref)
-
-    np.testing.assert_allclose(np.asarray(back_cut.mixing), np.asarray(back_ref.mixing), atol=1e-14, rtol=1e-14)
-    np.testing.assert_allclose(np.asarray(back_cut.final), np.asarray(back_ref.final), atol=1e-14, rtol=1e-14)
-    np.testing.assert_allclose(np.asarray(back_cut.open), np.asarray(back_ref.open), atol=1e-14, rtol=1e-14)
-    np.testing.assert_allclose(np.asarray(outer_cut.mixing), np.asarray(outer_ref.mixing), atol=1e-14, rtol=1e-14)
-    np.testing.assert_allclose(np.asarray(outer_cut.open), np.asarray(outer_ref.open), atol=1e-14, rtol=1e-14)
+    # Compare directly against explicit un-cut act() + full overlaps(bands.rows, t_bands)
+    t0 = terms[0]
+    half0 = stored.halves(t0, mats)[0][0]
+    inner, _ = stored.act([half0], bands.Outer(stored.occupied, mesh), [t0.f], [t0.g], ((0, 0, 0, 1.0),))
+    ov_full = pw.overlaps(stored.bands.rows, inner[0][0], mesh)
+    # Verify ov_full IS strongly non-Hermitian and Backward.add preserved the full asymmetric overlap!
+    ov_np = np.asarray(ov_full)
+    asym = float(np.max(np.abs(ov_np - np.conj(np.swapaxes(ov_np, 1, 2)))))
+    assert asym > 1e-2, f"expected non-Hermitian overlap in test fixture, got asym={asym}"
+    scale = 1.0 / len(stored.spheres.k_crys)
+    ref_mix = bands.add_mixing(
+        pw.zeros((*stored.bands.energy.shape, stored.bands.energy.shape[1]), pw.FACE, mesh),
+        ov_full, stored.bands.energy, scale * stored.bands.pad(t0.g), scale * stored.bands.pad(t0.dg), mesh,
+    )
+    np.testing.assert_allclose(np.asarray(back.mixing), np.asarray(ref_mix), atol=1e-13, rtol=1e-13)
 
 
 def test_spinor_trs_half_blocks_parity_and_magnetic_fallback(cpu_mesh_2x2, monkeypatch):

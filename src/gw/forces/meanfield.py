@@ -404,9 +404,7 @@ class MeanField:
         kinds, types = np.asarray(self.setup.atom_z), np.asarray(wfn.atom_types, int)
         for kind in np.unique(kinds):
             out[types == kind] += nonlocal_[kinds == kind]
-        if self.prep.n_q < int(self.prep.sym.nk_tot) and int(wfn.ntran) > 1:
-            return symmetrized(out, wfn, self.prep.sym, self.grid)
-        return out
+        return symmetrized(out, wfn, self.prep.sym, self.grid)
 
 
 def symmetrized(vectors, wfn, sym, grid) -> np.ndarray:
