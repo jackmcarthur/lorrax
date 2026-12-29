@@ -362,7 +362,7 @@ crystal symmetrization directly on the column-pair-sharded $S_{2\zeta}$ G-space 
 (`P(('x', 'y'), ...)`), eliminating the $O(N_r)$ whole-grid symmetrization detour in both Stage 1
 and Stage 2. When spatial symmetrization is active (`need_spatial_sym`),
 `S2ZetaGrid.from_cutoff(..., sym=k_star.sym)` closes the integer mode set $S_{2\zeta}$ under
-every spatial rotation $S_s$ and $S_s^T$ modulo the FFT grid $N=(N_x,N_y,N_z)$ so every rotated
+every spatial rotation $S_s$ and $S_s^{-1}$ modulo the FFT grid $N=(N_x,N_y,N_z)$ (excluding Nyquist planes on pruned grids) so every rotated
 mode stays inside the sharded support, and each spatial operation $s\in\{0,\ldots,n_{\rm spatial}-1\}$
 uses snapped integer grid steps $\boldsymbol{\tau}_s^{\rm exact}=\boldsymbol{\tau}_s^{\rm grid}/N$
 (`_band_tail_spatial_grid_action`), eliminating floating-point phase drift and matching real-space

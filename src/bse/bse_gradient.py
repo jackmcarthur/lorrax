@@ -324,7 +324,15 @@ def read_exciton_gradient(path: str, *, k_crys=None, mesh=None) -> ExcitonGradie
     numbers, first, kgrid, k, p, slope, virial = found
     if k_crys is not None:
         d = np.asarray(k_crys, float)[:, None] - np.asarray(k, float)[None]
-        at = np.abs(d - np.rint(d)).max(axis=2).argmin(axis=1)
+        err = np.abs(d - np.rint(d)).max(axis=2)
+        at = err.argmin(axis=1)
+        max_err = float(err[np.arange(len(at)), at].max()) if len(at) else 0.0
+        if max_err >= 1.0e-6 or len(np.unique(at)) != len(at):
+            raise ValueError(
+                f"GATE exciton_gradient_kpts: got k-point match error {max_err:.2e} with "
+                f"{len(np.unique(at))}/{len(at)} unique matches for {path}; want exact bijection (< 1e-6); "
+                "fix: match WFN k-grid to the BSE run that produced exciton_gradient.h5."
+            )
         k, p, slope, virial = k[at], p[at], slope[at], virial[at]
     return ExcitonGradient(
         path=path, first=first, **numbers, kgrid=kgrid,

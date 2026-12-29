@@ -51,19 +51,32 @@ def _framed(ops: DenseOps, h, x, *, h_dag=None):
 
 @lru_cache(maxsize=8)
 def _cell_turn_program(mesh, logarithm: bool):
-    """Evaluate Gamma-cell ``screened @ pad(cell_slope(direct - Re Herm(fold)))`` strictly on ``FACE``."""
+    """Evaluate Gamma-cell ``screened @ pad(cell_slope(direct - Re Herm(fold)))`` in O(N_mu/px * 3) memory."""
+    from lxkit import ordered_psum
+
     def local(fold_herm, screened, direct, nodes, dyads):
-        g = lax.all_gather(jnp.moveaxis(fold_herm, 2, 0), "y", axis=0, tiled=True)
-        g = lax.all_gather(jnp.moveaxis(g, 2, 0), "x", axis=0, tiled=True)
-        fold_full = jnp.moveaxis(g, 2, 0)
-        q, cols_full = direct.shape[0], fold_full.shape[2]
-        a = direct.reshape(q, 3, 3) - fold_full.real[:, :3, :3]
-        slope = cell_slope(a, nodes, dyads.reshape(q, -1, 3, 3), logarithm, jnp)[1]
-        padded = jnp.pad(slope, ((0, 0), (0, cols_full - 3), (0, cols_full - 3))).astype(screened.dtype)
-        s_full_y = jnp.moveaxis(lax.all_gather(jnp.moveaxis(screened, 2, 0), "y", axis=0, tiled=True), 0, 2)
-        col_start = lax.axis_index("y") * screened.shape[2]
-        p_loc = lax.dynamic_slice_in_dim(padded, col_start, screened.shape[2], axis=2)
-        return jnp.matmul(s_full_y, p_loc)
+        q, m_loc, n_loc = fold_herm.shape
+        r_idx = lax.axis_index("x") * m_loc + jnp.arange(m_loc, dtype=jnp.int32)
+        c_idx = lax.axis_index("y") * n_loc + jnp.arange(n_loc, dtype=jnp.int32)
+        r_valid = r_idx < 3
+        c_valid = c_idx < 3
+        r_slot = jnp.where(r_valid, r_idx, 3)
+        c_slot = jnp.where(c_valid, c_idx, 3)
+        # Gather only the (q, 3, 3) leading block (72 B) instead of replicating (q, N_mu, N_mu).
+        f_buf = jnp.zeros((q, 4, 4), dtype=fold_herm.real.dtype).at[
+            :, r_slot[:, None], c_slot[None, :]
+        ].add(jnp.where(r_valid[None, :, None] & c_valid[None, None, :], fold_herm.real, 0.0))
+        fold_33 = ordered_psum(f_buf[:, :3, :3], ("x", "y"))
+        a = direct.reshape(q, 3, 3) - fold_33
+        slope = cell_slope(a, nodes, dyads.reshape(q, -1, 3, 3), logarithm, jnp)[1].astype(screened.dtype)
+        # Gather only the 3 leading columns of screened along "y": (q, m_loc, 3).
+        s_buf = jnp.zeros((q, m_loc, 4), dtype=screened.dtype).at[:, :, c_slot].add(
+            jnp.where(c_valid[None, None, :], screened, 0.0)
+        )
+        s_3 = ordered_psum(s_buf[:, :, :3], "y")
+        y_3 = jnp.matmul(s_3, slope)
+        c_safe = jnp.minimum(c_idx, 2)
+        return jnp.where(c_valid[None, None, :], y_3[:, :, c_safe], jnp.zeros((), dtype=screened.dtype))
 
     return jax.jit(
         shard_map(

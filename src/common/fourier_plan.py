@@ -727,7 +727,7 @@ class LocalFourierPlan:
             def _trans(_, ct):
                 t_plan = self._trailing_transpose_plan(cols)
                 if t_plan is not None:
-                    return (t_plan._call_ffi(ct, leg) if leg in t_plan._build
+                    return (t_plan._call_ffi(ct, leg) if (t_plan.leg != "xla" and leg in t_plan._build)
                             else t_plan._call_xla(ct))
                 out = ct
                 for i, c in enumerate(cols):
