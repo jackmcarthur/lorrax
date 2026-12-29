@@ -494,6 +494,26 @@ $6\times6\times1$ k points and 12 symmetry operations), that of $E_x-E_{xc}$ to 
 [border](#border), which are not the same in both cells. One and four GPUs agree to all printed digits, and in hBN with $3\times3\times1$ k points the wedge
 of 5 q gives the forces of all 9 to 0.001 meV/bohr.
 
+### Total energies {#total}
+
+$E_c$ converges much more slowly with the interpolation points than its derivative. For short waves one needs only the second order of (1), with
+$\chi^0(G,i\nu)=-2n\,\epsilon_G/(\epsilon_G^2+\nu^2)$, $\epsilon_G=G^2/2$ in Hartree units, the free electrons of the local density $n$:
+
+$$
+\Delta E_c=-\frac1{4\pi}\int_0^\infty d\nu\sum_{G>G_c}\Big(\frac{4\pi n}{\epsilon_G^2+\nu^2}\Big)^2=-\frac43\int d^3r\,\frac{n(\mathbf r)^2}{G_c(\mathbf r)^3}
+=-\frac2{9\pi^2}\int d^3r\,\frac{n(\mathbf r)^2}{\varrho(\mathbf r)} ,
+$$
+
+where $\varrho$ is the density of the points and $G_c^3=6\pi^2\varrho$ the wave vector up to which so many functions reach. Points that follow the electrons, $\varrho\propto n$, make this smallest:
+
+$$
+\Delta E_c=-\frac2{9\pi^2}\,\frac{N_{el}^2}{N_\mu}\ {\rm Hartree},
+$$
+
+which holds no geometry at all. That is why energies at equal $N_\mu$ can be compared. In a cell with 270 electrons (hackmanite, 46 atoms) this smallest value is 45,000 eV over $N_\mu$; between 7100 and 8600 points
+five geometries follow $A/N_\mu$ with $A=57{,}000$ eV and a scatter of 1.5 %. So 6.6 eV of 415 are missing at 8581 points, and about 0.1 eV of their differences. The forces of the same runs differ by 0.007 eV/Å.
+The closure above the stored bands has an error of its own, 5 meV per band at 55 eV in this cell, so their number has to be equal, too.
+
 ## 11 Limits {#limits}
 
 | the run needs | else |

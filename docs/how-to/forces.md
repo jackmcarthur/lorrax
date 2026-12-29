@@ -30,8 +30,11 @@ write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the ban
 4. **Look at what the run says about itself:** the edge of the stored bands, and the sum of each force over the atoms, which should vanish. The run warns below
    45 eV and above 5 % of the mean force. Symmetry can make the sum zero, and a small sum does not prove the $E_c$ part.
 5. **Repeat the ground-state pass once with `p_tolerance = 2.0`.** The change is the error of the points. It costs minutes, because nothing before W is needed.
-6. **Compare total energies of different geometries only with the same number of points.** $E_c$ itself converges slowly with them: in a cell of 46 atoms it fell by 0.9 meV per point, 1.25 eV
-   between tolerances of 5 and 2 meV, and the tolerance picks another number for every geometry. The forces changed by 0.007 eV/Å and the exciton energies by 3 meV. For the energy along a path, integrate the forces.
+6. **Compare total energies of different geometries only with the same number of points and of stored bands,** both given by hand. A tolerance picks another number of points for every geometry, and
+   an edge counted from the valence band another number of bands. In a cell of 46 atoms with $E_c=-408.6$ eV, $E_c$ fell by 1 meV per point (1.25 eV between tolerances of 5 and 2 meV) and by 5 meV per
+   stored band, 0.17 eV from 874 to 907. `force_frequencies = 40` moved it by 0.014 eV at a gap of 2.4 eV, where the run takes 10 by itself, and by 0.001 eV at small gaps.
+   What the points leave out follows [one law](../theory/rpa-forces.md#total) for all geometries, to about 0.1 eV here. The forces changed by 0.007 eV/Å and the exciton energies by 3 meV, so integrate the
+   forces along a path as well.
 
 These settings, none adjusted, against exact derivatives in four cells with displaced atoms (soft, with a 3d shell, a polar sheet, a sheet with 4s4p semicore and
 spin–orbit coupling):
