@@ -856,3 +856,117 @@ def test_spinor_trs_half_blocks_parity_and_magnetic_fallback(cpu_mesh_2x2, monke
     found += 2.0 * np.vdot(change, np.asarray(outer_m.open)[:, :n_occ_m]).real
     slope = (8.0 * (_value(5e-4) - _value(-5e-4)) - (_value(1e-3) - _value(-1e-3))) / 6e-3
     assert found == pytest.approx(slope, rel=1e-8)
+
+
+# ---------------------------------------------------------------------------
+# Wave 2A Speedup #3: Regime-gated wide-gap frequencies
+# ---------------------------------------------------------------------------
+
+def test_regime_gated_wide_gap_frequencies(monkeypatch):
+    """Speedup #3: wide-gap frequency reduction (MoS2->12, hBN->10), Si preserved, mid-gap 0.75*gap < 5%."""
+    from gw.forces import energies
+    ry = 13.605693
+    top, edge, eta = 60.0 / ry, 40.0 / ry, 0.25 / ry
+
+    # 1. Invalid freq_tol refuses cleanly
+    with pytest.raises(ValueError, match="GATE forces_quadrature"):
+        quadrature.response_rule(0.1, 5.0, freq_tol=0.0)
+    with pytest.raises(ValueError, match="GATE forces_quadrature"):
+        quadrature.response_rule(0.1, 5.0, freq_tol=-1e-3)
+
+    # 2. Exact n_nu counts across regimes (MoS2 1.7 eV -> 12, hBN 4.5 eV -> 10, Si 0.6/0.4 eV -> 22/24)
+    for g_ev, want_n in ((1.7, 12), (4.5, 10), (0.6, 22), (0.4, 24), (0.03, 44)):
+        gap = g_ev / ry
+        ftol = quadrature.frequency_tolerance(gap, has_carriers=False, max_depth=0.0)
+        rule = quadrature.response_rule(gap, top, freq_tol=ftol)
+        assert len(rule.nu) == want_n, f"gap={g_ev} eV: got {len(rule.nu)}, want {want_n}"
+        assert rule.frequency_error < 1.0e-2
+        if g_ev <= 0.6:
+            # Small-gap systems stay strictly at full _FREQUENCY_ERROR (no reduction).
+            assert ftol == pytest.approx(quadrature._FREQUENCY_ERROR)
+            assert len(rule.nu) == len(quadrature.response_rule(gap, top).nu)
+        # Explicit n_nu > 0 overrides automatic selection
+        fixed = quadrature.response_rule(gap, top, n_nu=14, freq_tol=ftol)
+        assert len(fixed.nu) == 14
+
+    # 3. MoS2 (1.7 eV) band-edge & shallow carrier (<= 0.35 * gap): 12 freqs, well below 5%
+    gap_mos2 = 1.7 / ry
+    ftol_mos2 = quadrature.frequency_tolerance(gap_mos2, has_carriers=True, max_depth=0.30 * gap_mos2)
+    assert ftol_mos2 == pytest.approx(9.5e-3)
+    rule_mos2 = quadrature.response_rule(gap_mos2, top, deep=False, freq_tol=ftol_mos2)
+    assert len(rule_mos2.nu) == 12
+    line_mos2_edge = quadrature.carrier_rule(
+        rule_mos2, depth=(0.0, 0.0), lowest=gap_mos2,
+        far=(top - gap_mos2, 13.0 / ry), edge=edge, eta=eta,
+    )
+    assert line_mos2_edge.error < 0.009
+    line_mos2_shallow = quadrature.carrier_rule(
+        rule_mos2, depth=(0.30 * gap_mos2, 0.20 * gap_mos2), lowest=gap_mos2,
+        far=(top - gap_mos2, 13.0 / ry), edge=edge, eta=eta,
+    )
+    assert line_mos2_shallow.error < 0.02
+
+    # 4. Wide-gap mid-gap boundary (g = 6.0 eV, depth = 0.75 * gap): tightens to 6e-4 -> 14 freqs & < 5%
+    gap_6 = 6.0 / ry
+    depth_6 = (0.75 * gap_6, 0.0)
+    ftol_6 = quadrature.frequency_tolerance(gap_6, has_carriers=True, max_depth=max(depth_6))
+    assert ftol_6 == pytest.approx(6.0e-4)
+    rule_6 = quadrature.response_rule(gap_6, top, deep=False, freq_tol=ftol_6)
+    assert len(rule_6.nu) == 14 and rule_6.frequency_error < 6.0e-4
+    line_6 = quadrature.carrier_rule(
+        rule_6, depth=depth_6, lowest=gap_6, far=(top - gap_6, 13.0 / ry), edge=edge, eta=eta,
+    )
+    assert line_6.error < 0.05
+    # Verify between-point accuracy on g=6.0 eV, f=0.75
+    rng = np.random.default_rng(7)
+    first = 0
+    for window in line_6.windows:
+        n_ch = sum(1 if s is None else 2 for _, s in quadrature.channels(window.times))
+        c = line_6.c[:, first:first + n_ch]
+        first += n_ch
+        for (low, high), own, other, end in (
+            (window.electrons, *depth_6, top - gap_6),
+            (window.holes, *depth_6[::-1], 13.0 / ry),
+        ):
+            if high == low:
+                continue
+            stop = min(high, end) + gap_6 + other
+            x = np.concatenate([
+                rng.uniform(low - own, min(low - own + 1.0, stop), 300),
+                rng.uniform(low - own, stop, 150),
+            ])
+            w = np.concatenate([
+                rng.uniform(gap_6, gap_6 + max(depth_6) + 0.4, 300),
+                gap_6 * (20.0 / gap_6) ** rng.uniform(0, 1, 150),
+            ])
+            d = x[:, None] + w
+            samples = quadrature._samples(w, rule_6.nu, line_6.points)
+            err = float((np.abs(quadrature._waves(window.times, x) @ c.T @ samples.T - 1.0 / d) * np.abs(d)).max())
+            assert err < 0.05
+
+    # 5. Deep wide-gap carrier (> REACH * gap) also gets wide-gap tolerance (10 freqs for hBN)
+    gap_hbn = 4.5 / ry
+    assert quadrature.frequency_tolerance(gap_hbn, has_carriers=True, max_depth=0.9 * gap_hbn) == pytest.approx(9.5e-3)
+
+    # 6. Workspace.of wires frequency_tolerance into response_rule cleanly
+    monkeypatch.setattr(energies, "StoredBands", lambda prep: NS(spheres=None))
+    monkeypatch.setattr(energies, "MeanField", lambda prep, stored: NS(setup=None))
+    monkeypatch.setattr(energies, "Closure", lambda prep, setup, spheres: None)
+    monkeypatch.setattr(energies, "Joined", lambda a, b, n: (a, b, n))
+    for g_ev, carriers, frac, want_n in (
+        (1.7, None, 0.0, 12),
+        (4.5, None, 0.0, 10),
+        (0.6, None, 0.0, 22),
+        (6.0, np.array([[0.0, 0.0, 1.0]]), 0.74, 14),
+        (6.0, np.array([[0.0, 0.0, 1.0]]), 0.85, 10),
+    ):
+        gap = g_ev / ry
+        e_arr = np.array([[-0.5, 0.0, gap + frac * gap, top - 0.5]])
+        prep_stub = NS(
+            gap=gap, energy=e_arr, n_occ=2, carriers=carriers, stored=None,
+            lap=lambda *_a, **_kw: None,
+            band_sums=lambda terms, n: NS(release=lambda: None),
+        )
+        work = energies.Workspace.of(prep_stub, n_nu=0)
+        assert len(work.rule.nu) == want_n, f"Workspace.of gap={g_ev} frac={frac}: got {len(work.rule.nu)}, want {want_n}"
+        assert work.rule.frequency_error < 1.0e-2
