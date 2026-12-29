@@ -1265,3 +1265,130 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
         np.asarray(sl_rg)[:, :n_occ], np.einsum("mn,kng->kmg", m_occ, np.asarray(sl_cx)[:, :n_occ]),
         rtol=1e-11, atol=1e-11,
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 2A Speedup #8b: Batched h Z for power_terms & cached y-mirrored fields
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("is_complex", [False, True])
+def test_stored_bands_batched_hz_and_mirrored_fields_cache(cpu_mesh_2x2, monkeypatch, is_complex):
+    """Speedup #8b: wide batched h Z (k=0..3) and y-mirrored fields cache match < 1e-13 and release cleanly."""
+    import distrib_la
+    from lxkit import memory as lx_mem
+
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(288 + int(is_complex))
+    n_q, n_mu, n_g = 2, 8, 17
+
+    # 1. Batched h Z for power_terms (k=0..3): 1 wide matmul call vs 4 serial calls, parity < 1e-13
+    frame_np = _random(rng, n_q, n_mu, n_mu) if is_complex else rng.normal(size=(n_q, n_mu, n_mu))
+    zs_np = [_random(rng, n_q, n_mu, n_mu) if is_complex else rng.normal(size=(n_q, n_mu, n_mu)) for _ in range(4)]
+    frame_sh = _face(frame_np, mesh)
+    zs_sh = [_face(z, mesh) for z in zs_np]
+
+    matmul_calls = []
+    orig_matmul = distrib_la.matmul
+
+    def _spy_matmul(a, b, **kw):
+        matmul_calls.append((tuple(a.shape), tuple(b.shape)))
+        return orig_matmul(a, b, **kw)
+
+    stored_stub = object.__new__(bands.StoredBands)
+    stored_stub.mesh = mesh
+    stored_stub.frame = frame_sh
+    stored_stub.prep = NS(even=True, device_budget=1e9)
+    e_dummy = np.array([[-0.5, 0.5]])
+    p_terms = list(bands.power_terms(e_dummy, np.ones_like(e_dummy), 0))
+    of_mat = list({t.cos: t for t in p_terms}.values())
+    assert len(of_mat) == 4
+    mats_stub = NS(all_q=lambda ch: zs_sh[ch])
+
+    with monkeypatch.context() as mp:
+        mp.setattr(distrib_la, "matmul", _spy_matmul)
+        got_batched = stored_stub.halves_batch(of_mat, mats_stub)
+        assert len(matmul_calls) == 1, f"expected 1 wide matmul for k=0..3, got {len(matmul_calls)}: {matmul_calls}"
+        assert matmul_calls[0] == ((n_q, n_mu, n_mu), (n_q, n_mu, 4 * n_mu))
+
+        # Tight budget -> clean fallback to 4 serial matmuls
+        matmul_calls.clear()
+        stored_stub.prep = NS(even=True, device_budget=1.0)
+        got_serial = stored_stub.halves_batch(of_mat, mats_stub)
+        assert len(matmul_calls) == 4
+
+    assert len(got_batched) == len(got_serial) == 1
+    for (b_arr, b_t, b_s), (s_arr, s_t, s_s), z_np in zip(got_batched[0], got_serial[0], zs_np, strict=True):
+        assert b_t == s_t and b_s == s_s
+        np.testing.assert_allclose(np.asarray(b_arr), np.asarray(s_arr), atol=1e-13, rtol=1e-13)
+        np.testing.assert_allclose(np.asarray(b_arr), frame_np @ z_np, atol=1e-13, rtol=1e-13)
+
+    # 2. mirror_rows + combine_all(..., mirrored_rows=...) parity < 1e-13 (both conj=False and conj=True)
+    rows_np = _random(rng, n_q, n_mu, n_g) if is_complex else rng.normal(size=(n_q, n_mu, n_g))
+    rows_sh = _rows(rows_np, mesh)
+    mir_sh = pw.mirror_rows(rows_sh, mesh)
+    assert mir_sh.sharding == NamedSharding(mesh, pw.MIRRORED_ROWS)
+    for conj in (False, True):
+        for mats_in in ([zs_sh[0]], zs_sh[:3]):
+            ref_out = pw.combine_all(mats_in, rows_sh, mesh, conj=conj)
+            mir_out = pw.combine_all(mats_in, rows_sh, mesh, conj=conj, mirrored_rows=mir_sh)
+            for a, b in zip(ref_out, mir_out, strict=True):
+                assert a.sharding == b.sharding
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-13, rtol=1e-13)
+    mir_sh.delete()
+
+    # 3. Full Backward.add with cached mirrored fields: parity < 1e-13, Invariant #9 refresh, deterministic release
+    stored_b, _, _, e_b, _, _, z_b, n_occ_b, _ = _build_toy_stored_bands(
+        mesh, spins=1, even=True, trs_holds=True, seed=289 + int(is_complex),
+    )
+    stored_b._mirrored_fields = None
+    stored_b._mirrored_fields_src = None
+    stored_b.prep = NS(**{**stored_b.prep.__dict__, "device_budget": 1e9})
+    terms_b = [*bands.response_terms(e_b, n_occ_b, [0.7j]),
+               *bands.power_terms(e_b, (np.arange(e_b.shape[1]) < n_occ_b) + 0.0 * e_b, 1)]
+    z_full = _hermitian(rng, 3, 5, 64, 64)
+    z_full = _even_in_time(z_full)
+    mats_b = NS(all_q=lambda ch: _face(z_full[:, ch], mesh))
+
+    # Small room -> cache skipped
+    with monkeypatch.context() as mp:
+        mp.setattr(lx_mem, "room_or_none", lambda *_a, **_kw: 1024)
+        assert stored_b.acquire_mirrored_fields() is False
+        assert stored_b._mirrored_fields is None
+        bk_nocache, out_nocache = bands.Backward(stored_b), bands.Outer(stored_b.occupied, mesh)
+        bk_nocache.add(terms_b, mats_b, out_nocache)
+
+    # Large room -> cache acquired inside Backward.add, used, and deterministically deleted in finally!
+    mir_calls = []
+    orig_mir = bands.mirror_rows
+
+    def _spy_mir(r, m):
+        mir_calls.append(r.shape)
+        return orig_mir(r, m)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lx_mem, "room_or_none", lambda *_a, **_kw: 1 << 34)
+        mp.setattr(bands, "mirror_rows", _spy_mir)
+        bk_cache, out_cache = bands.Backward(stored_b), bands.Outer(stored_b.occupied, mesh)
+        bk_cache.add(terms_b, mats_b, out_cache)
+        assert len(mir_calls) == 1
+        assert stored_b._mirrored_fields is None and stored_b._mirrored_fields_src is None
+
+        # Explicit acquire + Invariant #9 replacement of prep.fields invalidates stale cache cleanly
+        assert stored_b.acquire_mirrored_fields() is True
+        buf_ref = stored_b._mirrored_fields
+        assert buf_ref is not None and not buf_ref.is_deleted()
+        stored_b.prep = NS(**{**stored_b.prep.__dict__, "fields": _rows(np.asarray(stored_b.prep.fields), mesh)})
+        _ = stored_b._potentials([_face(z_full[:, 0], mesh)], False)
+        assert buf_ref.is_deleted() and stored_b._mirrored_fields is None
+
+        # Explicit acquire + StoredBands.release() deletes deterministically
+        assert stored_b.acquire_mirrored_fields() is True
+        buf2 = stored_b._mirrored_fields
+        stored_b.release()
+        assert buf2.is_deleted() and stored_b._mirrored_fields is None
+
+    np.testing.assert_allclose(np.asarray(bk_cache.mixing), np.asarray(bk_nocache.mixing), atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(np.asarray(bk_cache.final), np.asarray(bk_nocache.final), atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(np.asarray(bk_cache.open), np.asarray(bk_nocache.open), atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(np.asarray(out_cache.mixing), np.asarray(out_nocache.mixing), atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(np.asarray(out_cache.open), np.asarray(out_nocache.open), atol=1e-13, rtol=1e-13)

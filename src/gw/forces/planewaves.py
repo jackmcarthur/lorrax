@@ -46,6 +46,7 @@ from ..wave_rows import (
 )
 
 ROWS = P(None, ("x", "y"), None)
+MIRRORED_ROWS = P(None, "y", None)
 FACE = P(None, "x", "y")
 REP = P()
 
@@ -79,6 +80,64 @@ def combine(matrix, rows, mesh, *, conj: bool = False):
     return _combine_program(mesh, conj)(matrix, rows)
 
 
+@lru_cache(maxsize=2)
+def _mirror_rows_program(mesh):
+    """Pre-gather and mirror ``ROWS`` ``(k, n, n_G)`` to ``P(None, 'y', None)`` in bounded wave chunks."""
+    p = int(mesh.shape["x"])
+
+    def local(rows):
+        _, n, n_g = rows.shape
+        width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * float(2 * p * n))
+
+        def one_k(x):
+            def step(_, start):
+                blk = lax.dynamic_slice_in_dim(x, start, width, axis=1)
+                return None, _mirrored(blk, p)
+            _, chunks = lax.scan(step, None, starts, unroll=1)
+            return jnp.moveaxis(chunks, 0, 1).reshape(p * n, -1)[:, :n_g]
+
+        return lax.map(one_k, _padded(rows, width))
+
+    return _compiled(mesh, local, (ROWS,), MIRRORED_ROWS)
+
+
+def mirror_rows(rows, mesh):
+    """Pre-gather and transpose-mirror ``ROWS`` to ``MIRRORED_ROWS`` ``P(None, 'y', None)``."""
+    return _mirror_rows_program(mesh)(rows)
+
+
+@lru_cache(maxsize=4)
+def _combine_mirrored_program(mesh, conj: bool):
+    """:func:`combine` using pre-mirrored ``P(None, 'y', None)`` rows (zero input all_gather/ppermute)."""
+    from lxkit import ordered_psum_scatter
+    p = int(mesh.shape["x"])
+
+    def local(matrix, m_rows):
+        _, pn, n_g = m_rows.shape
+        width, starts = _wave_chunks(n_g, float(m_rows.dtype.itemsize) * float(pn + matrix.shape[1]))
+        real_mat_cplx_rows = (not jnp.iscomplexobj(matrix)) and jnp.iscomplexobj(m_rows)
+
+        def one(args):
+            a, x_pad = args
+            mat = jnp.conj(a) if conj else a
+
+            def step(_, start):
+                c = lax.dynamic_slice_in_dim(x_pad, start, width, axis=-1)
+                if real_mat_cplx_rows:
+                    both = mat @ jnp.concatenate([c.real, c.imag], axis=1)
+                    prod = lax.complex(*jnp.split(both, 2, axis=1))
+                else:
+                    prod = mat @ c
+                return None, ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True)
+
+            _, out = lax.scan(step, None, starts, unroll=1)
+            return jnp.moveaxis(out, 0, 1).reshape(int(mat.shape[0]) // p, -1)[:, :n_g]
+
+        return lax.map(one, (matrix, _padded(m_rows, width)))
+
+    return _compiled(mesh, local, (FACE, MIRRORED_ROWS), ROWS)
+
+
 @lru_cache(maxsize=8)
 def _interleave_program(mesh, count: int):
     return _compiled(mesh, lambda *a: jnp.stack(a, axis=2).reshape(len(a[0]), -1, a[0].shape[2]), (FACE,) * count, FACE)
@@ -92,12 +151,16 @@ def _separate_program(mesh, count: int):
     return _compiled(mesh, local, (ROWS,), (ROWS,) * count)
 
 
-def combine_all(matrices, rows, mesh, *, conj: bool = False) -> list:
+def combine_all(matrices, rows, mesh, *, conj: bool = False, mirrored_rows=None) -> list:
     """:func:`combine` of several matrices with the same rows, which are sent around once."""
     n = len(matrices)
-    if n == 1:
-        return [combine(matrices[0], rows, mesh, conj=conj)]
-    return list(_separate_program(mesh, n)(combine(_interleave_program(mesh, n)(*matrices), rows, mesh, conj=conj)))
+    mat_use = matrices[0] if n == 1 else _interleave_program(mesh, n)(*matrices)
+    out = (
+        _combine_mirrored_program(mesh, conj)(mat_use, mirrored_rows)
+        if mirrored_rows is not None
+        else combine(mat_use, rows, mesh, conj=conj)
+    )
+    return [out] if n == 1 else list(_separate_program(mesh, n)(out))
 
 
 @lru_cache(maxsize=2)
