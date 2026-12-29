@@ -550,6 +550,8 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
             pass
 
     class _StubField:
+        other = None
+
         def force(self, slope, *, symmetrize: bool = True):
             force_calls.append((slope, bool(symmetrize)))
             return np.zeros_like(asym_force) if symmetrize else asym_force.copy()
@@ -1078,7 +1080,8 @@ def test_regime_gated_wide_gap_frequencies(monkeypatch):
         prep_stub = NS(
             gap=gap, energy=e_arr, n_occ=2, carriers=carriers, stored=None,
             lap=lambda *_a, **_kw: None,
-            band_sums=lambda terms, n: NS(release=lambda: None),
+            states=None,
+            band_sums=lambda terms, n, states=None: NS(release=lambda: None),
         )
         work = energies.Workspace.of(prep_stub, n_nu=0)
         assert len(work.rule.nu) == want_n, f"Workspace.of gap={g_ev} frac={frac}: got {len(work.rule.nu)}, want {want_n}"

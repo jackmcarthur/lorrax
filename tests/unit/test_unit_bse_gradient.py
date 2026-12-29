@@ -130,7 +130,6 @@ def test_refusals(cpu_mesh_2x2):
     m = _model(np.random.default_rng(3))
     for weights, change, gate in (((0.0, 0.0), {}, "exciton_weights"), ((1.0, -1.0), {}, "exciton_weights"),
                                   ((1.0,), dict(densified=True), "exciton_gradient: got: .* kgrid_fine"),
-                                  ((1.0,), dict(qp_rotation=1), "exciton_gradient: got: .* qp_rotations_file"),
                                   ((1.0,), dict(exchange_channel="triplet"), "exciton_gradient_energy")):
         with pytest.raises(ValueError, match=f"GATE {gate}"):
             _slopes(m, cpu_mesh_2x2, weights, **change)
@@ -155,6 +154,14 @@ def test_the_file_as_the_forces_read_it(cpu_mesh_2x2, tmp_path):
     np.testing.assert_array_equal(kernel.density_matrix, out["density_matrix"][order])
     with h5py.File(path) as f:
         np.testing.assert_allclose(f["pair_distribution"][()], np.asarray(out["pairs"])[:, :N_MU, :N_MU])
+    with h5py.File(path, "a") as f:                                 # quasiparticle states come with their rotation
+        u = np.arange(9.0 * N_K).reshape(N_K, 3, 3)
+        f["rotation"], f["rotation_energy"] = u, u[:, 0]
+        f["pair_distribution"].attrs["rotation_first"] = 1
+    turned = read_kernel(path, k, cpu_mesh_2x2)
+    np.testing.assert_array_equal(turned.rotation, u[order])
+    np.testing.assert_array_equal(turned.rotation_energy, u[order][:, 0])
+    assert kernel.rotation is None and turned.rotation_first == 1
     with h5py.File(path, "a") as f:
         del f["pair_distribution"]
     assert read_kernel(path, k, cpu_mesh_2x2) is None               # weights alone

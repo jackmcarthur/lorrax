@@ -290,7 +290,7 @@ def _construct_real_meanfield(
         nspin=1,
         occupation_state_capacity=2.0 / spheres.spins,
     )
-    config = NS(input_dir=".", head=NS(correction=HeadCorrection.FULL if derivatives else HeadCorrection.NONE))
+    config = NS(input_dir=".", forces=NS(energy_pseudos=""), head=NS(correction=HeadCorrection.FULL if derivatives else HeadCorrection.NONE))
     crystal = NS(
         grid=spheres.grid,
         blocks=NS(k_chunk_size=lambda: 1, release_device_cache=lambda: None),

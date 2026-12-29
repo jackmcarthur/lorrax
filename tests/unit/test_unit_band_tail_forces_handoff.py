@@ -920,7 +920,7 @@ def test_run_forces_return_handoff_and_error_unwind(tmp_path, monkeypatch):
 
     class _FakeWork:
         rule = NS(nu=[1.0], tau=[1.0])
-        field = NS(force=lambda _s, **_kw: np.zeros((1, 3)))
+        field = NS(force=lambda _s, **_kw: np.zeros((1, 3)), other=None)
 
         @classmethod
         def of(cls, *_a, **_kw):

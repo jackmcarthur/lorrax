@@ -220,6 +220,10 @@ def conjugate_gradients(apply, rhs, precondition, mesh, *, what: str, tol: float
 class MeanField:
     """The Kohn-Sham Hamiltonian of the ground state, its response and its derivatives."""
 
+    #: A DFT start whose local potentials are not those of the energy: the species of the energy, and
+    #: V_loc[energy] - V_loc[start].  The orbitals follow the start; the energy has its own potential.
+    other, missing = None, 0.0
+
     def __init__(self, prep, stored):
         from file_io.qe_save_reader import dft_sys_dim
         from psp.dft_operators import build_G_cart
@@ -266,9 +270,6 @@ class MeanField:
         crystal.blocks.release_device_cache()
         v_loc, core, core_g = build_ionic_and_core(wfn, pseudos, self.grid, truncation_2d=self.slab,
                                                    species_list=self.species)
-        #: A DFT start whose local potentials are not those of the energy: the species of the energy, and
-        #: V_loc[energy] - V_loc[start].  The orbitals follow the start; the energy has its own potential.
-        self.other, self.missing = None, 0.0
         if config.forces.energy_pseudos:
             found, _ = load_pseudopotentials_agreed(
                 str(Path(base) / config.forces.energy_pseudos), base, mesh=prep.mesh)

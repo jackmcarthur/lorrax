@@ -610,7 +610,7 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
                 st.put(ch, range(iq, iq + 1), _face(mat, mesh))
         return st
 
-    prep.band_sums = lambda terms, n: make_psd_stack(n, 1000 + 37 * n + len(terms), near_mode=(deep and n == 3))
+    prep.band_sums = lambda terms, n, states=None: make_psd_stack(n, 1000 + 37 * n + len(terms), near_mode=(deep and n == 3))
     chi = Joined(make_psd_stack(len(rule.tau), 555), prep.stored, quadrature.N_POWERS)
 
     # Synthetic orbitals, StoredBands, MeanField, Closure.
@@ -664,6 +664,8 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
     v_xc_vec = np.linspace(0.1, 0.6, n_g)
 
     class _FakeField:
+        other = None
+
         def __init__(self):
             self.short_waves = jnp.asarray(1.0 / h_diag)[None, None, :]
 
@@ -672,6 +674,8 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
 
         def v_xc(self):
             return v_xc_vec
+
+        replaced = v_xc
 
         def on(self, v, orbitals):
             return orbitals.rows * jnp.asarray(v)[None, None, :]

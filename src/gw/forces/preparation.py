@@ -288,6 +288,8 @@ class Preparation:
     ``states``: the eigenstates of the density matrix whose diagonal ``carriers`` is, if it is not diagonal.
     """
 
+    states = None
+
     def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None, states=None,
                  keep_handoff: bool = False, handoff_defer_frame: bool = False):
         from symmetry_maps import QirrOperator, q_negation_index

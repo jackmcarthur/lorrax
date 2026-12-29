@@ -282,7 +282,7 @@ def write_exciton_gradient(path: str, found: dict, data: dict, mesh, *, n_occ: i
     if data.get("qp_rotation") is not None:                          # the window holds quasiparticle states
         from file_io.restart_bundle import read_qp_rotations_artifact
         made = read_qp_rotations_artifact(data["qp_rotation"]["path"])
-        lo, u = int(data["qp_rotation"]["band_range"][0]), np.asarray(made["U_mnk"])
+        lo, u = int(data["qp_rotation"]["band_range"][0]), made["U_mnk"]
         turned = dict(rotation=u, rotation_energy=np.asarray(made["E_qp_nk_rydberg"], float))
         own, density = u[:, :, first - lo:first - lo + dm.shape[1]], np.zeros((shape[0], lo + u.shape[1]))
         density[:, lo:] = np.einsum("kim,kmn,kin->ki", own, dm, own.conj()).real
