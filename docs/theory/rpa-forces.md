@@ -95,10 +95,17 @@ $$
 \tag{RF 5}
 $$
 
-The code takes the smallest even number $N_\nu$ of points, from 8 to 64, that is right to $10^{-3}$ for all of them.
+The code takes the smallest even number $N_\nu$ of points, from 8 to 64, whose integral error stays below a
+regime-gated tolerance (`quadrature.frequency_tolerance`, `response_rule`): $10^{-3}$ for small gaps
+($60\ {\rm Ry}/E_{\rm gap}>500$, such as silicon), relaxed to $9.5\times10^{-3}$ (below the $10^{-2}$ warning floor)
+for wide gaps ($60\ {\rm Ry}/E_{\rm gap}\le500$, i.e. $E_{\rm gap}\ge0.12\ {\rm Ry}\approx1.63\ {\rm eV}$) whenever
+no carrier lies in the mid-gap band $(0.35, 0.75]\,E_{\rm gap}$ (cutting $N_\nu$ from 16 to 12 in MoS$_2$ and 14 to 10
+in hBN while changing forces by 0.02–0.03 %), and tightened to $6\times10^{-4}$ when a carrier sits in that mid-gap
+band so the [carrier rule](exciton-forces.md#rule) stays well inside its 5 % bound.
 A transition at the gap is the hard case, because its pole comes close to the end of the interval. The error
 falls like $\exp[-2N_\nu\sqrt{2E_{\rm gap}/\nu_0}\,]$, so $N_\nu$ grows as $(60\ {\rm Ry}/E_{\rm gap})^{1/4}$: half the gap needs
-19 % more points. `force_frequencies` sets $N_\nu$ by hand. The run warns when the error exceeds 1 %.
+19 % more points. `force_frequencies` sets $N_\nu$ by hand (bypassing automatic selection). The run warns when the error exceeds 1 %
+and refuses non-positive gaps or spans (`GATE forces_quadrature`).
 
 **Times.** For $x$ from the gap to the width of the stored bands (`quadrature.ResponseRule`),
 
@@ -148,7 +155,7 @@ K^{\rm tail}=\frac{2g_s}{\Delta}\,\mathcal F,\qquad
 $$
 
 In the space of the functions $1$ and $x$ this resolvent has a stationary functional. Its trial function
-$t_0+x\,t_1$ is made of two matrices. With ${\rm He}[A]=\tfrac12(A+A^\dagger)$ (`matrices.functional`),
+$t_0+x\,t_1$ is made of two matrices. With ${\rm He}[A]=\tfrac12(A+A^\dagger)$ (`solvers.moment_tail.functional`),
 
 $$
 \mathcal F[m;t]={\rm He}\bigl[t^\dagger(2g-Bt)\bigr],\quad
@@ -162,7 +169,8 @@ moments that the band tail has made [safe to invert](band-tail.md#moments): it a
 what no positive measure can have. $\mathcal F$ itself takes the moments without the known part.
 
 $\mathcal F$ is stationary at the $t$ of its own moments, and the known part changes $t$ little. So the derivative keeps
-$t$ and the repairs fixed. Then $\mathcal F$ is linear in the moments. For a Hermitian matrix $C$ (`matrices.pull`),
+$t$ and the repairs fixed. Then $\mathcal F$ is linear in the moments, and the cotangent map $C\mapsto\{P_\kappa\}$
+is exact linear in the Hermitian matrix $C$ (`solvers.moment_tail.pull`),
 
 $$
 {\rm Tr}[C\,d\mathcal F]=\sum_{\kappa=-1}^3{\rm Tr}[P_\kappa\,dm_\kappa],\qquad
@@ -175,8 +183,20 @@ P_{-1}&=-\nu^2\,t_0C t_0^\dagger .
 $$
 
 $P_{-1}$ goes through the same formulas once more, at $\nu=0$ and with the $t$ of $\nu=0$, and leaves four matrices.
-In $K$, $C=(2g_s/\Delta)\,\bar K$. Summed over the frequencies, each q keeps four matrices $s_\kappa$ per set of outer
-states. They multiply the changes of the moments $M_\kappa$, in Ry, a closure over all bands minus the stored ones:
+In $K$, $C=(2g_s/\Delta)\,\bar K$. When both `rpa_forces` and `gw_density_file` run together (`energies._screen_both`,
+`matrices.frequency_stage_both`), $t$, $K$, the Cholesky factor of $1+K$, and $S=(1+K)^{-1}K$ are computed once per
+frequency. Because $C_{\rm RPA}=-(2g_sw_\nu/\Delta)\,S+(2g_s/\Delta)\,\bar K_{\rm head}$ while the carriers' omitted-band
+cotangent is $C_{\rm car}=-(2w_\nu/\Delta)\,S$ [(EF 4)](exciton-forces.md#line), exact linearity of `pull` gives
+
+$$
+{\rm pull}_{\rm RPA}=g_s\,{\rm pull}_{\rm car}+{\rm pull}_{\rm head} ,
+\tag{RF 11a}
+$$
+
+saving five $N_\mu^3$ products per frequency and q, with ${\rm pull}_{\rm head}$ the rank-three $\Gamma$-cell term
+(present only at $q=0$ when `head_correction = full`). Summed over the frequencies, each q keeps four matrices $s_\kappa$
+per set of outer states. They multiply the changes of the moments $M_\kappa$, in Ry, a closure over all bands minus the
+stored ones:
 
 $$
 \sum_{q,\kappa}{\rm Tr}[s_\kappa\,dM_\kappa],\qquad M_\kappa=M_\kappa^{\rm all}-M_\kappa^{\rm stored} .
@@ -296,7 +316,10 @@ grid and one matrix per atom and power, the same for all orbitals. LorraX's func
 **The varied leg keeps the whole sphere.** The band tail writes the matrix of an atom in a small basis, made of
 occupied orbitals times projectors. A varied orbital, a moved projector or a changed potential is not in that
 basis, and large terms cancel between the three. So the varied leg keeps every grid point of the sphere, and
-only the other one stays in the basis (`closure._half_program`). With both legs in the basis of the band tail the
+only the other one stays in the basis (`gw.band_tail_fields.half_pull_program`, using the `y = s F` rows handed over by
+`pull_program(..., return_turned=True)`). `gw.band_tail_electrons.closure_orbital_pull` differentiates
+`orbital_functions_sharded` directly on distributed `ShardedProjectors` with pruned 11/15 FFTs and wide atom-sphere
+GEMM batches. With both legs in the basis of the band tail the
 $E_c$ force is off by 51 % in GaAs, where the projectors hold the Ga 3d shell, and by 2.8 % in silicon.
 
 A moment is off by about the orbital weight that the basis drops, its derivative by the square root of that weight.
@@ -315,8 +338,15 @@ $\rho_{ai}=\sum_s\psi_{as}^*\psi_{is}$, and three things change:
 * The coupling itself is in $V_{\rm NL}$ alone, as a complex matrix $D^{st}_{xy}$ between the projectors of an atom. It enters $H$, the force of the projectors and
   the powers $C_m^{st}$ in the closure. The functions $\beta_x$ are real, so real and imaginary parts of $f_s$ and $g_t$ obey
   ${\rm Re}\sum f_s^*C^{st}g_t=\sum_{PQ}f_PC'_{PQ}g_Q$ with $C'=\begin{pmatrix}{\rm Re}\,C&-{\rm Im}\,C\\{\rm Im}\,C&{\rm Re}\,C\end{pmatrix}$, and the code differentiates that form.
-* Time reversal is $i\sigma_y$ with complex conjugation. It still turns $\rho_{ai}$ into its conjugate, so one half of every complex term is enough as before, and the
-  matrices of $q=-q$ stay real. The orbitals cannot be made real at $\Gamma$, however, so the short way of real functions is closed to them.
+* Time reversal is $\Theta=-i\sigma_y K$. It turns $\rho_{ai}$ into its conjugate, so one half of every complex term is
+  enough as before, and the matrices of $q=-q$ stay real. Moreover, for real time-even weights and real supercell
+  potentials, Kramers symmetry relates the spin-down blocks of the orbital sums and back-transformed operators directly to
+  the spin-up blocks at $(-k,-G)$, $\tilde G_{dd}(k,G)=\tilde G_{uu}(-k,-G)^*$ and
+  $\tilde G_{ud}(k,G)=-\tilde G_{du}(-k,-G)^*$, so `bands.StoredBands.act` and `planewaves._convolution_program` evaluate
+  only the two spin-up blocks $(uu,ud)$ and reconstruct $(du,dd)$ by a gather without extra FFTs, halving the spinor rows
+  per point and grid products. This shortcut is strictly gated on measured `wfn.trs_holds` (never assumed from
+  `nspinor == 2`), `prep.even`, real Hermitian weights, and a $(-k,-G)$-closed sphere (`Convolution.trs_ready`). The
+  orbitals cannot be made real at $\Gamma$, however, so the short way of real functions is closed to them.
 
 ### The border of the stored bands {#border}
 
@@ -423,11 +453,14 @@ ground state.
 
 **Memory.** Only the sums per time and power wait between the stages, forwards and backwards: for $N_\tau$ times
 $2N_\tau+18$ matrices $N_\mu^2$ per q, 14 of them for the factor of the Coulomb matrix, the moments and their pulls. Carriers
-add 18, two per channel of the internal line and, if they are deep, two per channel of the response next to the real axis.
-All are split over the ranks. They stay on the devices if half the budget and room for 80 matrices are left there, else in
-host memory, and on disk where that is full. They are real, half the size, if every q equals its opposite. The matrices of the
-frequencies are mixed from them and added back as many at a time as the room allows; with carriers one frequency works on
-about 40 matrices at once, which sets the smallest number of GPUs.
+add $2N_{\rm line}+19$ (channels of the internal line, moments, and near-axis response). `gw.stage_inventory.forces_plan`
+prices all four sub-stages (`forces.orbitals`, `forces.matrices`, `forces.bands`, `forces.closure`) in `MemoryPlan`.
+All matrices are split over the ranks. They stay on the devices if half the budget and room for 80 matrices are left there, else in
+host memory, and on disk where that is full; Tier-2 host `Stack`s combine and accumulate rows directly in host RAM
+(`Stack.mixed`, `Stack.add`, and zero-copy `QHostSpill(readonly_ok=True)`) to avoid repeated PCIe round-trips. They are real,
+half the size, if every q equals its opposite under time reversal. The matrices of the frequencies are mixed from them and added
+back as many at a time as the room allows; with carriers one frequency works on about 35–40 matrices at once, which sets the
+smallest number of GPUs.
 
 ## 10 Accuracy {#accuracy}
 
@@ -477,5 +510,6 @@ of 5 q gives the forces of all 9 to 0.001 meV/bohr.
 * The forces of the DFT run are in neither file.
 * With `head_correction = off` the [cell around Γ](#head) is left out. The parts for $E_x-E_{xc}$ and $E_c$ in the file mean something
   only together: each of them lacks a large term that cancels in the sum.
-* AMD devices run the transforms of the closure outside XLA, where JAX cannot differentiate them. The forces need
-  NVIDIA devices.
+* `common.fourier_plan.LocalFourierPlan._call_ffi` wraps pruned and native FFI Fourier plans in
+  `jax.custom_derivatives.linear_call` with a cached transpose plan, so reverse-mode differentiation of the closure runs
+  with pruned 11/15 FFTs on both CUDA and ROCm FFI legs rather than requiring full-box XLA plans.

@@ -322,10 +322,11 @@ No matrix in $G,G'$ or $r,r'$ is formed, and nothing is stored for pairs $(k,q)$
 
 **What each rank holds** {#memory}. Under Arch P-G, orbitals execute directly on their native
 band-sharded layout `band_sphere_spec()` (`P(None, ('x', 'y'), None, None)`) with zero host repack
-or full-band `all_gather`. After the Stage-1 orbital sweep — which currently accumulates an
-unsharded 80-channel float64 R-box carry per orbital set (`640 * n_sets * N_r` bytes/rank, doubled
-during spatial symmetrization on IBZ k-star grids) before reducing to G-space — all retained tables
-and atomic structures scale as $1/P$:
+or full-band `all_gather`. After the Stage-1 orbital sweep — which accumulates an unsharded
+80-channel float64 R-box carry per orbital set (`640 * n_sets * N_r` bytes/rank) before reducing
+directly into $O(N_{2\zeta}/P)$ sharded G-space tables (for both non-symmetrized and spatially
+symmetrized runs, with zero whole-grid symmetrization detour) — all retained tables and atomic
+structures scale as $1/P$:
 
 - **G-sharded $S_{2\zeta}$ tables:** the compressed orbital tables (42 real-equivalent channels on
   alias-free grids, 65 general) and the 101-channel Stage-2 electron pull accumulator are
@@ -354,10 +355,44 @@ Coulomb floor uses $2\cdot 10^{-9}$ of the same scale), ensuring exact gauge inv
 unitary frame rotations and mesh padding; the recursion fails at about $10^{-9}$. In silicon this
 changes $A(0)$ by $2\cdot10^{-7}$, against $10^{-2}$ for the tail itself.
 
-**IBZ k-star & Wyckoff symmetry.** On symmetry-closed unshifted k grids, `build_crystal` evaluates
-orbitals only on the IBZ k-star representatives (and Wyckoff atom-orbit representatives for the
-sphere kernels), symmetrizing the local tables and atomic kernels onto the full crystal before
-entering the $S_{2\zeta}$ G-space pipeline.
+**IBZ k-star, Wyckoff, and sharded G-space $S_{2\zeta}$ symmetrization** {#g-symmetrization}.
+On symmetry-closed unshifted k grids, `build_crystal` evaluates orbitals only on the IBZ k-star
+representatives (and Wyckoff atom-orbit representatives for the sphere kernels), then applies
+crystal symmetrization directly on the column-pair-sharded $S_{2\zeta}$ G-space tables
+(`P(('x', 'y'), ...)`), eliminating the $O(N_r)$ whole-grid symmetrization detour in both Stage 1
+and Stage 2. When spatial symmetrization is active (`need_spatial_sym`),
+`S2ZetaGrid.from_cutoff(..., sym=k_star.sym)` closes the integer mode set $S_{2\zeta}$ under
+every spatial rotation $S_s$ and $S_s^T$ modulo the FFT grid $N=(N_x,N_y,N_z)$ so every rotated
+mode stays inside the sharded support, and each spatial operation $s\in\{0,\ldots,n_{\rm spatial}-1\}$
+uses snapped integer grid steps $\boldsymbol{\tau}_s^{\rm exact}=\boldsymbol{\tau}_s^{\rm grid}/N$
+(`_band_tail_spatial_grid_action`), eliminating floating-point phase drift and matching real-space
+FFT permutations algebraically.
+
+In Hermitian real-row packing with Cartesian point-group action $O_s$ and representation matrices
+$M_L(O_s)$, $M(O_s)$, the Stage-1 primal symmetrizer (`symmetry_maps.symmetrize_band_tail_theta_g`,
+supporting `full80`, `ch65`, and alias-free `ch42` layouts) averages
+
+$$
+F_s(\mathbf{G})=e^{-2\pi i\,\mathbf{G}\cdot\boldsymbol{\tau}_s^{\rm exact}}\,
+M_L(O_s)\,F\big((\mathbf{G}\,R_{\rm inv}[s])\bmod N\big)\,M(O_s)^T
+\tag{BT 12}
+$$
+
+over $s=0,\ldots,n_{\rm spatial}-1$. Its exact Frobenius adjoint under the Euclidean real-row inner
+product is the Stage-2 electron-pull symmetrizer (`symmetry_maps.symmetrize_band_tail_pull_g`),
+
+$$
+F_s^{\rm dual}(\mathbf{G})=e^{+2\pi i\,\mathbf{G}'\cdot\boldsymbol{\tau}_s^{\rm exact}}\,
+M_L(O_s)^T\,F(\mathbf{G}')\,M(O_s),\qquad \mathbf{G}'=(\mathbf{G}\,S_s)\bmod N,
+\tag{BT 13}
+$$
+
+averaged over $s=0,\ldots,n_{\rm spatial}-1$, allowing `gw.band_tail_electrons._closure_part` to
+stream `blocks.values_from_g` directly even with crystal symmetry enabled. Channels decompose into
+disjoint $O(3)$ multiplets (`scalar`, `vec3`, `d2`, `mat3x3`, `mat3x6`, with $C\le 9$ for `ch42`
+and $C\le 18$ for `ch65`/`full80`): multiplets with $16\,N_{2\zeta}^{\rm pad}\,C\le 128\ {\rm MiB}$
+run a single `all_gather` + `lax.scan`, while larger multiplets switch automatically to an
+$O(N_{2\zeta}/P)$ $P$-step `lax.ppermute` ring.
 
 **Real arithmetic at** $q=-q$. There $F_\mu e^{iqr}$ is real, so all matrices are real: a quarter of the
 flops, and two fields share one FFT. In a supercell at Γ that is everything.
@@ -394,9 +429,11 @@ MoS$_2$ $6\times6$ with spin–orbit coupling 15 on 33.
 - Artifact provenance binds `BAND_TAIL_SCHEME` (currently scheme 4, after the Rayleigh spectral-scale
   gauge fix) together with `w_band_tail` and `sigma_band_tail`, so cached models and checkpoints
   never mix across incompatible numerical schemes.
-- The Stage-1 orbital-sweep accumulator currently holds an unsharded 80-channel float64 R-box
-  buffer per set (`640 * n_sets * N_r` bytes/rank, `2x` under spatial symmetrization) before
-  reducing to G-sharded $S_{2\zeta}$ tables; `MEMORY PLAN` prices this $O(N_r)$ floor explicitly.
+- The Stage-1 orbital-sweep accumulator holds an unsharded 80-channel float64 R-box carry per
+  set (`640 * n_sets * N_r` bytes/rank) before reducing directly to G-sharded $S_{2\zeta}$ tables
+  (`MEMORY PLAN` prices this $O(N_r)$ floor explicitly); spatial symmetrization runs in G-space
+  on $S_{2\zeta}$ ([above](#g-symmetrization)) with zero whole-grid R-box doubling or Stage-2
+  full-box detour.
 - The stored bands should reach about 40 eV above the occupied states in W, and 60 to 70 eV in
   G when semicore d shells are in the valence. Vacuum lowers the edge at a fixed band count.
 - With `sigma_band_tail`, states with Sigma should lie in the lower half of the way from the

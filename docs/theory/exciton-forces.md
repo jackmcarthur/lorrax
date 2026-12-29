@@ -62,8 +62,12 @@ $r_s$ is $r$ at one $z$, or its real or imaginary part there. So it stands for o
 poles of $W$ are never needed.
 
 * **Samples.** The imaginary frequencies of [the RPA energy](rpa-forces.md#quadrature) serve all carriers down to
-  $0.75\,E_{\rm gap}$ inside their band, with $\eta=0$. If one carrier lies deeper, the code also takes the real and the
-  imaginary part of $S$ at a few points $z_j=a_j+1.5\,i\eta$ next to the real axis. Then $\eta$ is
+  $0.75\,E_{\rm gap}$ inside their band, with $\eta=0$. Under automatic frequency selection
+  (`quadrature.frequency_tolerance`), wide-gap systems ($60\ {\rm Ry}/E_{\rm gap}\le500$) relax the frequency-integral
+  threshold to $9.5\times10^{-3}$ when carriers are shallow ($\le0.35\,E_{\rm gap}$) or deep ($>0.75\,E_{\rm gap}$), while
+  mid-gap carriers ($0.35\,E_{\rm gap}<\text{depth}\le0.75\,E_{\rm gap}$) tighten it to $6\times10^{-4}$ so boundary
+  cases stay cleanly within the 5 % rule bound. If one carrier lies deeper than $0.75\,E_{\rm gap}$, the code also takes
+  the real and the imaginary part of $S$ at a few points $z_j=a_j+1.5\,i\eta$ next to the real axis. Then $\eta$ is
   `sigma_regularization_ev`, for every pair of all carriers.
 * **Points.** Seen from $y$, at the height $\eta$ over the real axis, the best sum over these samples misses a pole by
   the factor $\prod_j\vert(y-z_j)/(y-\bar z_j)\vert$. Each new point goes where this is largest, until it is
@@ -72,11 +76,19 @@ poles of $W$ are never needed.
   deep, the internal electrons up to 0.15 Ry above the highest of them get a window of their own with complex
   times. For deep holes the internal holes get one. All other states share a window that needs the
   imaginary frequencies only.
-* **Weights.** One least-squares fit per window gives the $c_{ls}$, with the same relative error next to a pole as far
-  from it. The forces need the slope of the fitted function in $X$, and next to a pole the slope is about $\ln(1/{\rm error})$ times
-  less accurate than the value. So a rule that gives $\Sigma_c$ to 0.1 meV can still miss its slope by 10 %. The fit is damped, because large
-  weights of opposite sign would amplify the errors of the samples. They are still several times larger than for shallow carriers. So with a deep carrier the times
-  of $\chi^0$ at the imaginary frequencies are taken for an error of $10^{-4}$ instead of $10^{-3}$, about three more in silicon.
+* **Weights and multi-scale spacing.** One least-squares fit per window gives the $c_{ls}$, with the same relative error
+  next to a pole as far from it (refusing a singular basis with `GATE carrier_rule`). In definite pole-free windows
+  ($\text{low}\ge2\eta$, not close to a pole), `quadrature._box_times` sets the minimax decay tolerance relative to the
+  dynamic range $r=\text{high}/\text{low}$ as $\max(10^{-12}, 10^{-3}/r)$, keeping uniform relative accuracy across
+  multi-decade denominator spans. On unbroadened ($\eta=0$) windows, `quadrature._distances` anchors its first logarithmic
+  step to the smallest denominator `scale = max(x_min + lowest, 1e-6)` via
+  $\max(10^{-12}\,\mathrm{span}, \min(10^{-3}\,\mathrm{span}, 0.05\,\mathrm{scale}))$, keeping the collocation grid dense
+  where $X+\omega$ is smallest across both narrow- and wide-gap insulators. The forces need the slope of the fitted function
+  in $X$, and next to a pole the slope is about $\ln(1/{\rm error})$ times less accurate than the value. So a rule that
+  gives $\Sigma_c$ to 0.1 meV can still miss its slope by 10 %. The fit is damped, because large weights of opposite sign
+  would amplify the errors of the samples. They are still several times larger than for shallow carriers. So with a deep
+  carrier the times of $\chi^0$ at the imaginary frequencies are taken for an error of $10^{-4}$ instead of $10^{-3}$, about
+  three more in silicon.
 * **Check.** The error of the rule is measured at the points of the fit and halfway between them, relative to $1/\vert X+\omega+i\eta\vert$, and
   the run stops above 5 %. In about 200 trial cases with gaps from 0.03 to 9 eV and carriers 5 eV deep or more it was 4 % at most, for
   carriers just short of $0.75\,E_{\rm gap}$, which use the imaginary frequencies only, and mostly below 1 %.
@@ -99,7 +111,10 @@ carriers, so $C=-(2w_\nu/\Delta)\,S$ in (RF 11). They take the $t$ of the occupi
 order in the difference.
 
 Backwards, $dJ_c$ has two parts. In ${\rm Tr}[\bar K_s\,dK_s]$ the outer states are the occupied ones, as in the RPA
-energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term.
+energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term. When `rpa_forces` and
+`gw_density_file` run together (`energies._screen_both`, `matrices.frequency_stage_both`), $K$, $S$, and the tail trial
+vectors $t$ are evaluated once per imaginary frequency, and RPA reuses $g_s$ times the carrier omitted-band pull
+`carrier_pull` by exact linearity of `solvers.moment_tail.pull` (adding any $\Gamma$-cell head pull strictly to RPA).
 
 **Next to the real axis** $K=K_R+iK_I$ and $S=S_R+iS_I$ with four Hermitian matrices. With $L_R$ and $L_I$ the sums
 that stand with $S_R$ and $S_I$,
@@ -173,15 +188,19 @@ d\Omega=\sum_np_n\,dE^{GW}_n+2\,{\rm Re}\sum_{n\mu}d\psi^*_n(r_\mu)\,\kappa_n(\m
 \tag{EF 7}
 $$
 
-$p$, $\kappa$ and $D$ are the file `exciton_gradient.h5`. The BSE hands them to the GW run and not the other way round:
+$p$, $\kappa$ and $D$ are the file `exciton_gradient.h5` (written and read by `bse.bse_gradient`, with device-streamed
+density-matrix accumulation `_dm_accum_program`, deterministic `shard_map` virial reduction `_virial_program`, and
+explicit `float64` `pairs`). The BSE hands them to the GW run and not the other way round:
 $D$ is one matrix per $R$, while the change of $W$ would be one per atom and direction. The force pass then needs no
 pass of its own for the kernel.
 
 * **$W(0)$.** With $W=h\,(1+K)^{-1}h^\dagger$ the last term is ${\rm Tr}[(1+K)^{-1}L\,(1+K)^{-1}dK]/N_k$ with
-  $L=N_k\,h^\dagger D_q^{T}h$ and $K$ at $\nu=0$. That is one more sample beside those of section 3. Its $\bar K$ joins theirs before
-  the pass through the occupied states.
-* **Orbitals.** $\kappa_n$ becomes the function $\sum_\mu\kappa_n(\mu)\,\vert r_\mu\rangle$ and joins the $\vert Q_n\rangle$ of section 4. The carriers are now
-  all bands of the BSE window.
+  $L=N_k\,h^\dagger D_q^{T}h$ (`gw.forces.kernel.Kernel.line` transforms $D_R\to D_q$ via distributed local k-FFT) and $K$
+  at $\nu=0$. That is one more sample beside those of section 3. Its $\bar K$ joins theirs before the pass through the
+  occupied states.
+* **Orbitals.** $\kappa_n$ becomes the plane-wave function $\sum_\mu\kappa_n(\mu)\,\vert r_\mu\rangle$ via
+  `SphereBoxPlan.from_points` and joins the $\vert Q_n\rangle$ of section 4. The carriers are now all bands of the BSE
+  window.
 * **Mixing among the electrons, or among the holes.** Here the kernel has a simple form, because $A$ solves the BSE:
 
 $$
@@ -272,7 +291,7 @@ The [limits of the backward pass](rpa-forces.md#limits), and:
 
 | the run needs | else |
 |---|---|
-| weights between DFT bands, on the k grid of the WFN. Amplitudes between quasiparticle states (`qp_rotations_file`) do not fit | `GATE gw_density_file` |
+| weights between DFT bands, finite and nonzero, on the k grid of the WFN. Amplitudes between quasiparticle states (`qp_rotations_file`) do not fit | `GATE gw_density_file` |
 | no crystal symmetry in the WFN, and weights that are even in k | `GATE gw_density_symmetry` |
 | a time rule for the deepest carrier | `GATE carrier_times`, `GATE carrier_rule` |
 | no weight above the bands of $\Sigma$ (`ncond`), to whose pairs the interpolation is fitted | `GATE gw_density_window` |

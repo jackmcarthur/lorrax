@@ -2,8 +2,8 @@
 
 The forces ([ground state](../theory/rpa-forces.md), [excitons](../theory/exciton-forces.md)) are one backward pass through
 $\chi^0$, W, the band tail, $\Sigma$ and the DFT ground state. This page says which part of that pass stands beside which
-routine, what stays in `gw/forces`, and in which order the code moves there. State: 28 December 2026, band-tail branch
-f81cdc72b.
+routine, what stays in `gw/forces`, and how the code, memory plan, and shared stages fit together. State: 29 December 2026,
+band-tail branch `9d993913b` (all 10 planned moves landed).
 
 ## What the forces need that a GW run does not make
 
@@ -27,23 +27,23 @@ twin**. A dot-product test against the twin fails by design. Whoever "repairs" t
 
 ## Layout
 
-| part | lines | goes to | when |
-|---|---|---|---|
-| tail functional and its pull (`matrices.functional`, `pull`) | 25 | `solvers/moment_tail`, below `dynamic_value_and_vectors`; the loop of `stationary_moments` calls the same pull | now |
-| slope of the projectors (`meanfield._projector_program`) | 25 | `psp/vnl_ops`, beside `apply_vnl_velocity_to_ket` | now |
-| Hartree and xc kernel (`meanfield._kernel_program`) | 10 | `psp/dft_operators`, below `compute_V_H_and_V_xc` | now |
-| values at the points and their adjoint | 20 | `common/sphere_fft`, beside `to_points` | now |
-| reader of `exciton_gradient.h5` | 80 | `bse/bse_gradient`, beside its writer | now |
-| average of the bulk cell around Γ (`head.cell_nodes`) | 20 | `services/vcoul`. LorraX's own average of $1/q^2$ is 0.84 % low; this one is exact in the radius | now |
-| a transpose for the pruned FFT plans | +12 | `common/fourier_plan._linear_ffi`, as a `linear_call` | now |
-| pull with one leg on the sphere (`closure._half_program`) | 100 | `gw/band_tail_fields`, below `pull_program`, which also hands over the product `s F` it has made | tail settled |
-| closure per orbital, value and slopes | 170 | `gw/band_tail_electrons`, beside `_closure_part`, the same value without slopes | tail settled |
-| row helpers `_apply_face_to_wave_rows`, `_padded`, `_mirrored`, `_wave_chunks`, `_compiled` | 75 | a public module; two packages use them | tail settled |
-| **stays:** stages of one frequency, stored bands with a free leg, cell around Γ, response of the ground state, rule for $\Sigma_c$, stores, order of the steps, files | 2,700 | `gw/forces` | |
+All 10 moves from the original integration plan (the 7 immediate moves and the 3 band-tail-settled moves) have landed:
 
-About 130 lines disappear, because LorraX has the routine: `load_orbitals` (`WfnLoader.load`), `piece` (`window_rows`), three of
-four programs that divide by energy differences, the second making of pseudopotentials, density and projector powers, the sum over
-lattice vectors in `kernel.line` (an FFT), `quadrature.shared`.
+| part | lives in | status |
+|---|---|---|
+| tail functional and its pull (`functional`, `pull`) | `solvers/moment_tail.py`, below `dynamic_value_and_vectors`; the residue loop of `stationary_moments` calls the same `pull(..., shift=...)` | landed |
+| slope of the projectors (`vnl_projector_gradient_k`, `vnl_projector_gradient_program`) | `psp/vnl_ops.py`, beside `apply_vnl_velocity_to_ket` | landed |
+| Hartree and xc kernel (`compute_V_H_and_V_xc_jvp`) | `psp/dft_operators.py`, below `compute_V_H_and_V_xc` | landed |
+| values at the points and their adjoint (`SphereBoxPlan.from_points`) | `common/sphere_fft.py`, beside `to_points` (on-grid pruned FFT and off-grid ES-NUFFT adjoint) | landed |
+| `exciton_gradient.h5` reader (`ExcitonGradient`, `read_exciton_gradient`, `read_pair_distribution`) + device-streamed `dm` (`_dm_accum_program`), `shard_map` virial (`_virial_program`), explicit `float64` `pairs` | `bse/bse_gradient.py`, beside its writer | landed |
+| average of the cell around Γ (`minibz_cell_nodes`) | `services/vcoul` (`vcoul/minibz.py`); exact radial integrals in the cell radius (LorraX's Monte Carlo average of $1/q^2$ is 0.84 % low) | landed |
+| reverse-mode transpose for pruned and native FFI FFT plans (`LocalFourierPlan._call_ffi` via `linear_call` + `_trailing_transpose_plan`) | `common/fourier_plan.py`; unlocks 11/15 pruned FFTs in closure differentiation and native FFI reverse mode including ROCm | landed |
+| pull with one leg on the sphere (`turn_fields_program`, `half_pull_program`, `summed_half_pull_program`, `half_pull_bytes`) + real-at-$\Gamma$ 2-for-1 packing | `gw/band_tail_fields.py`, below `pull_program(..., return_turned=True)` which hands over `y = s F` without recomputation | landed |
+| closure per orbital, value and slopes (`closure_orbital_pull`, `closure_orbital_pull_program`, `closure_orbital_pull_bytes`, `atom_closure_value`, `real_coupling`) | `gw/band_tail_electrons.py`, beside `_closure_part`; runs `orbital_functions_sharded` / `orbital_phi_sharded` on `ShardedProjectors` with decoupled micro-batch FFTs and wide batched atom GEMMs | landed |
+| public distributed row and real-row pairing helpers (`real_rows`, `pair_rows`, `unpair_rows`, `from_real_rows`, `pair_real_rows`, `mirrored`, `wave_chunks`, `padded`, `compiled`, `apply_face_to_wave_rows`) | `gw/wave_rows.py`, shared by `gw/band_tail_fields` and `gw/forces/planewaves` | landed |
+| **stays:** stages of one frequency (and dual RPA+carrier screening), stored bands with a free leg (including measured-TRS spinor half-blocks, real-frame SUMMAs, and band cutoff), cell around Γ, response of the ground state, rule for $\Sigma_c$, `Stack` stores, order of steps, output files | `gw/forces/` (`preparation`, `quadrature`, `matrices`, `bands`, `closure`, `head`, `meanfield`, `planewaves`, `kernel`, `energies`, `driver`) | stays |
+
+Duplicated helpers were removed in favour of LorraX's own routines: `load_orbitals` reads directly via `WfnLoader.load` into `P(None, ('x', 'y'), None, None)`, `kernel.line` uses a distributed local k-FFT (`_to_momenta_program`), energy-difference quotients are unified in `_energy_diff_program`, and `Closure` differentiates `band_tail_orbitals.orbital_functions_sharded` (via `closure_orbital_pull`) directly on distributed `ShardedProjectors`. `band_tail_moments.orbital_functions` remains intact for non-forces callers and unit tests.
 
 ## What notices a change
 
@@ -56,20 +56,36 @@ lattice vectors in `kernel.line` (an FFT), `quadrature.shared`.
 * **Runs.** `GATE forces_closure` compares the value that is differentiated with the one in the energy (1e-7 today). `check_forces.sh` and
   `check_soc.sh` compare with exact derivatives in one and four minutes.
 
-## Order
+## Integration and shared runtime
 
-0. **Follow the tail branch.** Done for f81cdc72b: the forces use the pull of $\Sigma$'s tail on G rows (`empty_pull_for_crystal`,
-   `pull_program`, `finish_and_fold_pull_g_program`, `expand_table_g_to_rbox_program`). The third got the option `with_constant`, the pull of a
-   constant field, which only the forces need.
-1. **One tree.** Force code and the pair tests go into the branch where the tail is rewritten.
-2. The parts marked "now", one commit each. None touches a file of the sweep except `solvers/moment_tail`.
-3. The parts marked "tail settled". Then the closure also differentiates `_orbital_functions_sharded`, which production runs.
-   Today it differentiates `band_tail_moments.orbital_functions`, and that branch has no other caller left.
-4. `forces_plan` in `stage_inventory`: $2N_\tau+18$ matrices per q, the fields of all q, and the largest stage.
-5. One backward pass for ground state and exciton together: slopes add, K and $1-(1+K)^{-1}$ are made once. By count 150 of 755 s for
-   108 atoms if both files are wanted, 240 s if only the sum is.
+0. **Follow the tail branch (landed).** The forces use the Arch P-G pull of $\Sigma$'s tail on G rows (`empty_pull_for_crystal`,
+   `pull_program(..., return_turned=True)`, `finish_and_fold_pull_g_program(..., with_constant=True)`,
+   `expand_table_g_to_rbox_program`).
+1. **One tree and all 10 moves (landed).** Force code, shared primitives, and pair tests live together on the band-tail branch so
+   `test_internal_imports_and_callbacks_lint.py` guards every cross-module boundary. Forces `Closure` now runs
+   `orbital_functions_sharded` / `orbital_phi_sharded` via `band_tail_electrons.closure_orbital_pull` with distributed
+   `ShardedProjectors` (`sharded_hoisted` and `sharded_stream` modes); `band_tail_moments.orbital_functions` remains intact for
+   non-forces callers and unit tests.
+2. **Memory planning (`forces_plan`, landed).** `gw/stage_inventory.py:forces_plan` is wired into `common/memory_plan.py`
+   (`MemoryPlan`) and `gw/production_report.py` (skipping GW screening and $\Sigma$ in `forces_only` runs). It models the persistent
+   device pools (`fields_dev`, `orbitals_dev`), the `Stack` pool ($(2N_\tau+18)\,QM_{\rm eff}$ for RPA or
+   $(2N_\tau+2N_{\rm line}+37)\,QM_{\rm eff}$ with carriers, spilling to host/disk and parking `fields_aside` when remaining room
+   falls below `max(0.5 * budget, 80 * group_m)`), host `_z_host`, and peak per-rank HBM across the four sub-stages:
+   `forces.orbitals`, `forces.matrices`, `forces.bands`, and `forces.closure`.
+3. **Unified dual ground-state + carrier screening (landed).** When both `rpa_forces` and `gw_density_file` are active in one run,
+   `energies.rpa_and_carrier_energies` calls `energies._screen_both` and `matrices.frequency_stage_both`. The tail (`tail_stage`),
+   trial vectors `t`, $K$, Cholesky factor of $1+K$, and $S=(1+K)^{-1}K$ are computed once per frequency while keeping RPA and
+   carrier stacks separate. By exact linearity of `solvers.moment_tail.pull`, RPA's occupied-state tail pull reuses
+   $g_s\times\texttt{carrier\_pull}$ off-$\Gamma$ (saving five $N_\mu^3$ GEMMs per frequency and $q$) and adds only the rank-3
+   `head_pull` at $\Gamma$ when `head_correction = full`.
+4. **Host-RAM `Stack` operations and zero-copy D2H (landed).** Read-only stacks (`frame`, `closure`, `stored`, `band_sums`,
+   `kernel.line`) allocate `QHostSpill(readonly_ok=True)` in `common/host_spill.py` for zero-copy host read-back. On Tier-2 host
+   stacks, `Stack.mixed` combines multiple host rows in parallel NumPy threads (`HostQStore.combine_slots_to_device` /
+   `_parallel_lincomb_2d`) before a single H2D transfer, and `Stack.add` D2Hs `parts` once and accumulates all active $N_\tau$ rows
+   in host RAM via `axpy_slot` (reducing $2N_\tau$ PCIe transfers to `len(parts)`). `driver.run_forces`, `Workspace`, and
+   `Preparation` wrap every `Stack` in `try/finally` release guards.
 
-Every step must leave the force files as they are, to the last printed digit where no sum is reordered.
+Every landed step preserves the force outputs to the last printed digit where no sum is reordered.
 
 ## Examined and left
 
