@@ -441,23 +441,39 @@ class MeanField:
 
     # -- The response -----------------------------------------------------------
 
-    def empty(self, x):
+    def empty(self, x, *, mirrored_basis=None):
         """The part of rows outside the occupied states."""
-        return project_out_rows(x, self.occupied.rows, self.mesh)
+        return project_out_rows(x, self.occupied.rows, self.mesh, mirrored_basis=mirrored_basis)
 
     def relax(self, rhs, local, xc) -> jax.Array:
         """The orbitals ``z_i`` that carry the response of the occupied ones."""
+        from common.host_spill import safe_delete
+        from lxkit import memory
+        from .bands import _maybe_mirror_rows
+
         def feedback(weight, extra=0.0):
             hartree, exchange = self.kernel(weight)
             more = self.kernel(extra)[1] if np.any(extra) else 0.0
             return self.on(self.scale * (hartree + exchange + more), self.occupied)
 
-        def apply(x):
-            return self.empty(self.shifted(x, self.occupied) + feedback(self.density(self.occupied, x)))
-        source = feedback(local, xc)
-        z, steps = conjugate_gradients(
-            apply, -1.0 * self.empty(source if rhs is None else rhs + source),
-            lambda r: self.empty(r * self.inverse), self.mesh, what="response of the occupied orbitals")
+        room = memory.room_or_none(bucketed=True)
+        if room is None:
+            room = getattr(self.prep, "device_budget", None)
+        mir_occ = _maybe_mirror_rows(self.occupied.rows, self.mesh, room)
+        try:
+            def apply(x):
+                return self.empty(
+                    self.shifted(x, self.occupied) + feedback(self.density(self.occupied, x)),
+                    mirrored_basis=mir_occ,
+                )
+            source = feedback(local, xc)
+            z, steps = conjugate_gradients(
+                apply, -1.0 * self.empty(source if rhs is None else rhs + source, mirrored_basis=mir_occ),
+                lambda r: self.empty(r * self.inverse, mirrored_basis=mir_occ), self.mesh,
+                what="response of the occupied orbitals")
+        finally:
+            if mir_occ is not None:
+                safe_delete(mir_occ)
         self.prep.receipt.setdefault("response_steps", []).append(steps)
         return z
 
