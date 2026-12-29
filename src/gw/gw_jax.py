@@ -1407,21 +1407,35 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
         wfns = dataclasses.replace(wfns, occ=replicate_to_mesh(
             np.asarray(occupation_state.f_kn, np.float64), mesh_xy))
     from .forces import forces_enabled, run_forces
+    handoff = None
     if forces_enabled(config):
-        run_forces(wfns, wfn, meta, config, sym=sym, V_q=V_q,
-                   zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
+        want_handoff = not bool(getattr(config.forces, "only", False))
+        rf_kw = dict(return_handoff=True, handoff_defer_frame=True) if want_handoff else {}
+        res_f = run_forces(
+            wfns, wfn, meta, config, sym=sym, V_q=V_q,
+            zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy,
+            **rf_kw,
+        )
+        if want_handoff and isinstance(res_f, tuple):
+            _, handoff = res_f
         if config.forces.only:
             _close_hl_zeta_source(isdf)
             if V_q is not None:
                 from common import collectives as _coll
                 _coll.release_host_spill(getattr(V_q, "values", V_q))
-            if hasattr(isdf, "V_qmunu"):
-                isdf.V_qmunu = None
             raise _ForcesWritten(V_q=V_q, isdf=isdf)
-    tail = build_band_tail(
-        wfns, wfn, meta, config, sym=sym, V_q=V_q,
-        zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy,
-        defer_frame=True)
+    try:
+        bt_kw = {"defer_frame": True}
+        if handoff is not None:
+            bt_kw["prebuilt"] = handoff
+        tail = build_band_tail(
+            wfns, wfn, meta, config, sym=sym, V_q=V_q,
+            zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy,
+            **bt_kw)
+        handoff = None
+    finally:
+        if handoff is not None:
+            handoff.release()
     try:
         _close_hl_zeta_source(isdf)                                     # its last reader
         W_by_role = screen(V_q_scr=tail.v_screen)
