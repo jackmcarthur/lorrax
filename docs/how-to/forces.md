@@ -91,6 +91,25 @@ meV. Setting both `rpa_forces = true` and `gw_density_file` in one run computes 
 files (`rpa_forces.dat` and `gw_density_forces.dat`). For other excitons repeat steps 2 and 3. Keep `restart`: without it
 step 3 replaces `tmp/interactions.h5` by one without $W$, and step 2 stops.
 
+### Quasiparticle states instead of DFT bands {#quasiparticle}
+
+One-shot GW gives every band an energy and keeps its orbital. If the DFT start has the wrong orbital at the gap, a defect level or the end of a charge transfer, that can be
+wrong by up to 1 eV. Then let the BSE take the eigenstates of the whole quasiparticle matrix between the bands of the $\Sigma$ window, which the GW run leaves in
+`sigma_mnk.h5` ([theory and test](../theory/exciton-forces.md#active)):
+
+```toml
+[bse]
+eqp_corrections = "sigma_mnk.h5"   # an .h5 file: energies and mixing; INI: qp_rotations_file
+exciton_weights = [1.0]
+```
+
+Step 3 stays as it is: `exciton_gradient.h5` brings the mixing along. The states mix only inside the window, so let it reach some 10 eV beyond the bands of the exciton. The WFN needs
+every k point (`nosym`, `noinv`), as for all excited states.
+
+**A DFT run without a gap.** Where PBE closes the gap along a path, give the DFT run another *local* potential that keeps it open, for example a repulsive Gaussian in an empty site as
+the pseudopotential of an atom without charge and projectors. Name the directory with the real pseudopotentials as `energy_pseudo_dir`, and make `kin_ion.h5` with those: then the energies and forces are
+those of the real system, and only the orbitals come from the other one. Use it together with the quasiparticle states above.
+
 ### Weights alone {#weights}
 
 Without the interaction of electron and hole, `gw_density_file` takes the `eigenvectors.h5` of a BSE run
