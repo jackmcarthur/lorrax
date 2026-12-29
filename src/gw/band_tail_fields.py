@@ -719,7 +719,7 @@ class S2ZetaGrid:
     @classmethod
     def from_cutoff(
         cls, grid, cart, ecut_zeta_ry: float, mesh_size: int, *,
-        axis: int | None = None, long_waves: float = 0.0, force_full_box: bool = False,
+        axis: int | None = None, long_waves: float = 0.0, force_full_box: bool = False, sym=None,
     ) -> "S2ZetaGrid":
         """Build ``S_{2 zeta}`` for ``|G|^2 <= max(4 ecut_zeta_ry, long_waves^2)``, capped at box."""
         from vcoul import fft_box_axes, fft_box_g2
@@ -738,6 +738,19 @@ class S2ZetaGrid:
                | (2 * np.abs(gz) == grid_t[2])[None, None, :])
         keep = (~nyq) & (g2 <= e_2z * (1.0 + 1.0e-6))
         keep[0, 0, 0] = True
+        if sym is not None:
+            raw_s = getattr(sym, "sym_matrices", None)
+            if raw_s is not None:
+                arr_s = np.asarray(raw_s, dtype=np.int64)
+                if arr_s.ndim == 3 and arr_s.shape[1:] == (3, 3):
+                    ix, iy, iz = np.nonzero(keep)
+                    g_keep = np.stack([gx[ix], gy[iy], gz[iz]], axis=-1).astype(np.int64)
+                    for s_mat in arr_s:
+                        for g_rot in (g_keep @ s_mat, g_keep @ s_mat.T):
+                            rx = g_rot[:, 0] % grid_t[0]
+                            ry = g_rot[:, 1] % grid_t[1]
+                            rz = g_rot[:, 2] % grid_t[2]
+                            keep[rx, ry, rz] = True
         ix, iy, iz = np.nonzero(keep)
         return cls(grid_t, cart_np, np.stack([gx[ix], gy[iy], gz[iz]], axis=-1),
                    mesh_size, axis=axis, is_full_box=False)

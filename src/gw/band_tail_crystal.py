@@ -1187,34 +1187,32 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     ham = btm.Hamiltonian(g_cart_dev, jnp.asarray(cart), v_scf, projectors)
     laps.append(time.monotonic())
 
-    # Build canonical S_{2 zeta} G-space grid before tables() so non-symmetrized runs reduce
-    # directly into O(N_{2z}/P) sharded theta_G with ZERO full-grid ordered_psum!
+    # Build canonical S_{2 zeta} G-space grid before tables() so every run (with or without
+    # crystal symmetry) reduces directly into O(N_{2z}/P) sharded theta_G with ZERO full-grid tables!
     long_waves = 0.5 * float(np.sqrt(wfn.ecutwfc))
-    g_grid = S2ZetaGrid.from_cutoff(grid, cart, _resolve_ecut_zeta_ry(config, wfn), p_sz, long_waves=long_waves)
-    g_tables = g_grid.device_tables(mesh_xy)
     need_spatial_sym = bool(k_star is not None and k_star.needs_spatial_sym)
+    g_grid = S2ZetaGrid.from_cutoff(
+        grid, cart, _resolve_ecut_zeta_ry(config, wfn), p_sz, long_waves=long_waves,
+        sym=(k_star.sym if need_spatial_sym else None))
+    g_tables = g_grid.device_tables(mesh_xy)
 
     n_padded = None if share is None else len(share.places) * ranks
     sets_use = ([s[k_star.rep_full_k] * k_star.star_counts[:, None] for s in levels.sets]
                 if k_star is not None else levels.sets)
     nk_norm = k_star.nk_full if k_star is not None else n_k
 
+    table, spill, u, diag_abs, diag_sq = blocks.tables(
+        sets_use, ham, n_at_padded=n_padded, return_diag=True, u_on_device=True,
+        nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables, k_chunk=k_chunk)
     if need_spatial_sym:
-        theta, spill, u, diag_abs, diag_sq = blocks.tables(
-            sets_use, ham, n_at_padded=n_padded, return_diag=True, u_on_device=True,
-            nk_norm=nk_norm, k_chunk=k_chunk)
-        from symmetry_maps import symmetrize_band_tail_theta
-        table_raw = here(theta)
-        table = symmetrize_band_tail_theta(table_raw, k_star.sym, grid)
-        if table is not table_raw:
-            safe_delete(theta)
-            del theta, table_raw
-        theta_is_g = False
-    else:
-        table, spill, u, diag_abs, diag_sq = blocks.tables(
-            sets_use, ham, n_at_padded=n_padded, return_diag=True, u_on_device=True,
-            nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables, k_chunk=k_chunk)
-        theta_is_g = True
+        from symmetry_maps import symmetrize_band_tail_theta_g
+        table_sym = symmetrize_band_tail_theta_g(
+            table, k_star.sym, grid, g_tables.g_int, g_tables.partner_loc,
+            valid=g_tables.valid, mesh=mesh_xy, n_2z_pad=g_grid.n_2z_pad)
+        if table_sym is not table:
+            safe_delete(table)
+        table = table_sym
+    theta_is_g = True
     # Release resident psi_G right after tables() finishes so HBM is freed for sphere_kernels & W!
     blocks.release_device_cache()
     timing.stage_wait(table)

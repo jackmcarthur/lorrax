@@ -138,23 +138,23 @@ def _closure_part(tail, acc, irr_idx, mesh_xy):
         try:
             n_r = int(np.prod(crystal.grid))
             need_sym = bool(k_star is not None and k_star.needs_spatial_sym)
+            if need_sym:
+                from symmetry_maps import symmetrize_band_tail_pull_g
+                table_sym = symmetrize_band_tail_pull_g(
+                    table_rep, k_star.sym, crystal.grid, g_tables.g_int, g_tables.partner_loc,
+                    valid=g_tables.valid, mesh=mesh_xy, n_2z_pad=g_grid.n_2z_pad)
+                if table_sym is not table_rep:
+                    safe_delete(table_rep)
+                table_rep = table_sym
             table_bytes = 2 * btm.N_LEFT * btm.N_ORB * 8 * n_r
-            if not need_sym and table_bytes > int(_TABLE_RBOX_STREAM_BYTES) and hasattr(blocks, "values_from_g"):
+            if table_bytes > int(_TABLE_RBOX_STREAM_BYTES) and hasattr(blocks, "values_from_g"):
                 x = blocks.values_from_g(
                     table_rep, g_grid, g_tables, ham, n_bands=n_ext, ch_chunk=8)
             else:
                 table_r_rep = btf.expand_table_g_to_rbox_program(mesh_xy, g_grid)(table_rep, g_tables)
                 safe_delete(table_rep)
                 table_rep = table_r_rep
-                table_raw = here(table_rep)
-                if need_sym:
-                    from symmetry_maps import symmetrize_band_tail_pull
-                    table_eval = symmetrize_band_tail_pull(table_raw, k_star.sym, crystal.grid)
-                    if table_eval is not table_raw:
-                        safe_delete(table_rep)
-                        table_rep = None
-                else:
-                    table_eval = table_raw
+                table_eval = here(table_rep)
                 x = blocks.values(table_eval, ham, **val_kw)
         finally:
             safe_delete(table_rep, table_eval)
