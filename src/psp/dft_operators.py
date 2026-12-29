@@ -543,24 +543,6 @@ def _compute_V_H_and_V_xc_core(
     return V_H_r, v_xc, B_xc
 
 
-def _compute_V_H_and_V_xc_impl(
-    rho_val: jax.Array,
-    rho_core: jax.Array | None,
-    rhog_core: jax.Array | None,
-    G_cart: jax.Array | None,
-    bdot: jax.Array,
-    bvec: jax.Array,
-    blat: float | jax.Array,
-    *,
-    truncation_2d: bool = False,
-    _geometry=None,
-) -> tuple[jax.Array, jax.Array]:
-    """Unwrapped implementation shared by ``compute_V_H_and_V_xc`` and fused ``V_scf``."""
-    return _compute_V_H_and_V_xc_core(
-        rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
-        truncation_2d=truncation_2d, _geometry=_geometry)
-
-
 @functools.partial(jax.jit, static_argnames=("truncation_2d",))
 def compute_V_H_and_V_xc(
     rho_val: jax.Array,
@@ -630,25 +612,6 @@ def compute_V_scf_from_V_loc(
         rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
         truncation_2d=truncation_2d)
     return build_V_scf(V_loc_r, V_H_r, V_xc_r)
-
-
-def _compute_V_H_and_V_xc_noncollinear_impl(
-    rho_val: jax.Array,
-    rho_core: jax.Array | None,
-    rhog_core: jax.Array | None,
-    mag: jax.Array,
-    G_cart: jax.Array | None,
-    bdot: jax.Array,
-    bvec: jax.Array,
-    blat: float | jax.Array,
-    *,
-    ecutrho: float | jax.Array,
-    truncation_2d: bool = False,
-    _geometry=None,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    return _compute_V_H_and_V_xc_core(
-        rho_val, rho_core, rhog_core, G_cart, bdot, bvec, blat,
-        truncation_2d=truncation_2d, mag=mag, ecutrho=ecutrho, _geometry=_geometry)
 
 
 @functools.partial(jax.jit, static_argnames=("truncation_2d",))
@@ -991,65 +954,96 @@ def apply_H_k_from_G(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
         psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, sphere_tx=tx)
 
 
-def _apply_H_k_dense_one_k(
-    psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+def _apply_H_k_hoisted_one_k(
+    psi_G, T_diag, V_scf, Gx, Gy, Gz, mask, vnl_fn,
     *, vector_batch=32, sphere_tx=None,
 ):
-    """Single-k dense ``H|psi>`` hoisting ``_apply_vnl_impl`` ONCE outside the FFT batch loop."""
+    """Single-k ``H|psi>`` running ``(T + V_scf)`` in ``vector_batch`` FFT chunks and ``vnl_fn`` ONCE."""
     if vector_batch <= 0:
         raise ValueError('vector_batch must be positive')
     if int(psi_G.shape[0]) == 0:
         return jnp.zeros_like(psi_G)
     mask_b = (
         jnp.ones((int(psi_G.shape[-1]),), dtype=jnp.bool_)
-        if mask is None
-        else jnp.asarray(mask, dtype=jnp.bool_)
+        if mask is None else jnp.asarray(mask, dtype=jnp.bool_)
     )
     mask_f = mask_b[None, None, :].astype(psi_G.dtype)
 
     def _tv_one(block):
-        h_tv, _, _ = _apply_TV_k_from_G_impl(
-            block, T_diag, V_scf, Gx, Gy, Gz, mask_b, sphere_tx=sphere_tx)
-        return h_tv
+        return _apply_TV_k_from_G_impl(
+            block, T_diag, V_scf, Gx, Gy, Gz, mask_b, sphere_tx=sphere_tx)[0]
 
     count, tail = divmod(int(psi_G.shape[0]), int(vector_batch))
     parts = []
     if count:
-        blocks = psi_G[:count * vector_batch].reshape(
-            count, vector_batch, *psi_G.shape[1:])
-        parts.append(jax.lax.map(_tv_one, blocks).reshape(
-            count * vector_batch, *psi_G.shape[1:]))
+        blocks = psi_G[:count * vector_batch].reshape(count, vector_batch, *psi_G.shape[1:])
+        parts.append(jax.lax.map(_tv_one, blocks).reshape(count * vector_batch, *psi_G.shape[1:]))
     if tail:
         parts.append(_tv_one(psi_G[count * vector_batch:]))
     tv_psi = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
-
-    # Apply dense V_NL ONCE over ALL bands outside the vector_batch FFT loop.
-    from psp.vnl_ops import _apply_vnl_impl
-    vnl_psi = _apply_vnl_impl(psi_G * mask_f, vnl_Z, vnl_E) * mask_f
-    return tv_psi + vnl_psi
+    return tv_psi + vnl_fn(psi_G, mask_f)
 
 
 @functools.partial(jax.jit, static_argnames=('vector_batch', 'sphere_tx'))
 def _apply_H_k_batched_jit(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E,
                            mask, *, vector_batch=32, sphere_tx=None):
-    return _apply_H_k_dense_one_k(
-        psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
-        vector_batch=vector_batch, sphere_tx=sphere_tx)
+    from psp.vnl_ops import _apply_vnl_impl
+    return _apply_H_k_hoisted_one_k(
+        psi_G, T_diag, V_scf, Gx, Gy, Gz, mask,
+        lambda p, mf: _apply_vnl_impl(p * mf, vnl_Z, vnl_E) * mf,
+        vector_batch=vector_batch, sphere_tx=sphere_tx,
+    )
 
 
 def apply_H_k_batched(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E,
                       mask, *, vector_batch=32, sphere_tx=None):
-    """Bound FFT producer memory while applying the ordinary sparse-G H.
-
-    Runs ``(T + V_scf)|psi>`` in ``vector_batch`` FFT chunks, then applies
-    ``V_NL`` ONCE across all bands outside the FFT loop so dense ``vnl_Z`` is
-    read only once per call.  The output retains input ordering.
-    """
-    tx = _resolve_dft_sphere_tx(V_scf, Gx, Gy, Gz, mask, dtype=psi_G.dtype,
-                                sphere_tx=sphere_tx)
+    """Bound FFT producer memory while applying sparse-G ``H`` with ``V_NL`` hoisted outside FFT batches."""
+    tx = _resolve_dft_sphere_tx(V_scf, Gx, Gy, Gz, mask, dtype=psi_G.dtype, sphere_tx=sphere_tx)
     return _apply_H_k_batched_jit(
         psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
-        vector_batch=vector_batch, sphere_tx=tx)
+        vector_batch=vector_batch, sphere_tx=tx,
+    )
+
+
+def _apply_H_k_multi_k_body(
+    psi_G, G_int, live_mask, v_scf_r, T_diag, make_vnl_fn, per_k_extra,
+    *, vector_batch=32, sphere_tx=None, k_to_t=None,
+):
+    """Shared single-k or multi-k ``H|psi>`` body hoisting VNL outside ``vector_batch`` FFT chunks."""
+    def _one_k(psi_k, g_k, m_k, t_k, *extra):
+        g_i32 = g_k.astype(jnp.int32)
+        td = k_to_t(g_i32, *extra) if t_k is None else t_k
+        return _apply_H_k_hoisted_one_k(
+            psi_k, td, v_scf_r, g_i32[:, 0], g_i32[:, 1], g_i32[:, 2], m_k,
+            make_vnl_fn(g_i32, m_k, *extra), vector_batch=vector_batch, sphere_tx=sphere_tx,
+        )
+
+    if psi_G.ndim == 3:
+        return _one_k(psi_G, G_int, live_mask, T_diag, *per_k_extra)
+    n_k, n_G = int(psi_G.shape[0]), int(psi_G.shape[-1])
+    mask_k = jnp.ones((n_k, n_G), dtype=jnp.bool_) if live_mask is None else live_mask
+    if T_diag is None:
+        return jax.lax.map(
+            lambda xs: _one_k(xs[0], xs[1], xs[2], None, *xs[3:]),
+            (psi_G, G_int, mask_k, *per_k_extra),
+        )
+    return jax.lax.map(lambda xs: _one_k(*xs), (psi_G, G_int, mask_k, T_diag, *per_k_extra))
+
+
+def _prep_H_k_args(psi_G, G_int, live_mask, v_scf_r, plan, vector_batch, T_diag, caller, *, pack=None):
+    """Validate and normalize arguments shared by ``apply_H_k_dense`` & ``apply_H_k_streamed``."""
+    psi, g = jnp.asarray(psi_G), jnp.asarray(G_int, dtype=jnp.int32)
+    if psi.ndim not in (3, 4):
+        raise ValueError(f"{caller}: expected psi_G ndim 3 or 4, got shape {psi.shape}")
+    if pack is not None and int(psi.shape[-2]) != int(pack.nspinor):
+        raise ValueError(f"{caller}: spinor mismatch psi={psi.shape[-2]} vs pack={pack.nspinor}")
+    if int(vector_batch) <= 0:
+        raise ValueError('vector_batch must be positive')
+    mask = None if live_mask is None else jnp.asarray(live_mask)
+    t_diag = None if T_diag is None else jnp.asarray(T_diag, dtype=jnp.float64)
+    tx = (plan if plan is not None else _resolve_dft_sphere_tx(
+        v_scf_r, g[..., 0], g[..., 1], g[..., 2], mask, dtype=psi.dtype, sphere_tx=None))
+    return psi, g, mask, t_diag, int(vector_batch), tx
 
 
 def _apply_H_k_dense_body(
@@ -1057,26 +1051,12 @@ def _apply_H_k_dense_body(
     *, vector_batch=32, sphere_tx=None,
 ):
     """Unwrapped single-k or multi-k dense ``H|psi>`` hoisting ``V_NL`` outside FFT batches."""
-    if psi_G.ndim == 3:
-        g_i32 = G_int.astype(jnp.int32)
-        return _apply_H_k_dense_one_k(
-            psi_G, T_diag, v_scf_r, g_i32[:, 0], g_i32[:, 1], g_i32[:, 2],
-            vnl_Z, vnl_E, live_mask, vector_batch=vector_batch, sphere_tx=sphere_tx)
-    n_k, n_G = int(psi_G.shape[0]), int(psi_G.shape[-1])
-    mask_k = (
-        jnp.ones((n_k, n_G), dtype=jnp.bool_)
-        if live_mask is None
-        else jnp.asarray(live_mask, dtype=jnp.bool_)
+    from psp.vnl_ops import _apply_vnl_impl
+    return _apply_H_k_multi_k_body(
+        psi_G, G_int, live_mask, v_scf_r, T_diag,
+        lambda _g, _m, z_k: (lambda p, mf: _apply_vnl_impl(p * mf, z_k, vnl_E) * mf),
+        (vnl_Z,), vector_batch=vector_batch, sphere_tx=sphere_tx,
     )
-
-    def _one_k(args):
-        psi_k, g_k, m_k, z_k, t_k = args
-        g_i32 = g_k.astype(jnp.int32)
-        return _apply_H_k_dense_one_k(
-            psi_k, t_k, v_scf_r, g_i32[:, 0], g_i32[:, 1], g_i32[:, 2],
-            z_k, vnl_E, m_k, vector_batch=vector_batch, sphere_tx=sphere_tx)
-
-    return jax.lax.map(_one_k, (psi_G, G_int, mask_k, vnl_Z, T_diag))
 
 
 @functools.partial(jax.jit, static_argnames=('vector_batch', 'sphere_tx'))
@@ -1086,150 +1066,63 @@ def _apply_H_k_dense_jit(
 ):
     return _apply_H_k_dense_body(
         psi_G, G_int, live_mask, v_scf_r, vnl_Z, vnl_E, T_diag,
-        vector_batch=vector_batch, sphere_tx=sphere_tx)
+        vector_batch=vector_batch, sphere_tx=sphere_tx,
+    )
 
 
 def apply_H_k_dense(
     psi_G, G_int, live_mask, v_scf_r, vnl_Z, vnl_E, plan=None,
     *, vector_batch=32, T_diag,
 ):
-    """Apply ``H|psi>`` with cached device-only dense ``vnl_Z`` hoisted outside FFT batches.
-
-    Supports single-k ``(nb, ns, n_G)`` and multi-k ``(n_k, nb, ns, n_G)`` wavefunctions;
-    ``vnl_E`` may be a :class:`psp.vnl_ops.VNLStreamingPack`, ``CompactVNLCoupling``,
-    or dense ``E_super``.
-    """
-    psi = jnp.asarray(psi_G)
-    g = jnp.asarray(G_int, dtype=jnp.int32)
-    if psi.ndim not in (3, 4):
-        raise ValueError(
-            f"apply_H_k_dense: expected psi_G ndim 3 or 4, got shape {psi.shape}")
-    if int(vector_batch) <= 0:
-        raise ValueError('vector_batch must be positive')
-    mask = None if live_mask is None else jnp.asarray(live_mask)
-    t_diag = jnp.asarray(T_diag, dtype=jnp.float64)
-    tx = (plan if plan is not None else _resolve_dft_sphere_tx(
-        v_scf_r, g[..., 0], g[..., 1], g[..., 2], mask,
-        dtype=psi.dtype, sphere_tx=None))
+    """Apply ``H|psi>`` with cached device-only dense ``vnl_Z`` hoisted outside FFT batches."""
+    psi, g, mask, t_diag, vb, tx = _prep_H_k_args(
+        psi_G, G_int, live_mask, v_scf_r, plan, vector_batch, T_diag, "apply_H_k_dense")
     return _apply_H_k_dense_jit(
-        psi, g, mask, v_scf_r, vnl_Z, vnl_E, t_diag,
-        vector_batch=int(vector_batch), sphere_tx=tx)
+        psi, g, mask, v_scf_r, vnl_Z, vnl_E, t_diag, vector_batch=vb, sphere_tx=tx)
 
 
-def _apply_H_k_streamed_one_k(
+def _apply_H_k_streamed_body(
     psi_G, G_int, k_crys, live_mask, v_scf_r, pack, T_diag,
     *, vector_batch=32, cap_bytes=128 << 20, sphere_tx=None,
 ):
-    if vector_batch <= 0:
-        raise ValueError('vector_batch must be positive')
-    n_G = int(psi_G.shape[-1])
-    G_i32 = G_int.astype(jnp.int32)
-    k_f64 = k_crys.astype(jnp.float64)
-    mask_b = (
-        jnp.ones((n_G,), dtype=jnp.bool_)
-        if live_mask is None
-        else jnp.asarray(live_mask, dtype=jnp.bool_)
+    """Unwrapped single-k or multi-k streamed ``H|psi>`` hoisting ``V_NL`` outside FFT batches."""
+    from psp.vnl_ops import _apply_vnl_streamed_core_one_k
+
+    def _t_from_k(g_i32, kc_k):
+        K_cart = (g_i32.astype(jnp.float64) + kc_k.astype(jnp.float64)[None, :]) @ pack.B
+        return jnp.sum(K_cart * K_cart, axis=1)
+
+    return _apply_H_k_multi_k_body(
+        psi_G, G_int, live_mask, v_scf_r, T_diag,
+        lambda g_i32, m_k, kc_k: (
+            lambda p, _mf: _apply_vnl_streamed_core_one_k(
+                p, g_i32, kc_k.astype(jnp.float64), m_k, pack,
+                basis_mode="vnl", axis=0, cap_bytes=cap_bytes)),
+        (k_crys,), vector_batch=vector_batch, sphere_tx=sphere_tx, k_to_t=_t_from_k,
     )
-    if T_diag is None:
-        K_cart = (G_i32.astype(jnp.float64) + k_f64[None, :]) @ pack.B
-        t_diag = jnp.sum(K_cart * K_cart, axis=1)
-    else:
-        t_diag = T_diag
-    Gx, Gy, Gz = G_i32[:, 0], G_i32[:, 1], G_i32[:, 2]
-
-    def _tv_one(block):
-        h_tv, _, _ = _apply_TV_k_from_G_impl(
-            block, t_diag, v_scf_r, Gx, Gy, Gz, mask_b, sphere_tx=sphere_tx)
-        return h_tv
-
-    count, tail = divmod(int(psi_G.shape[0]), int(vector_batch))
-    parts = []
-    if count:
-        blocks = psi_G[:count * vector_batch].reshape(
-            count, vector_batch, *psi_G.shape[1:])
-        parts.append(jax.lax.map(_tv_one, blocks).reshape(
-            count * vector_batch, *psi_G.shape[1:]))
-    if tail:
-        parts.append(_tv_one(psi_G[count * vector_batch:]))
-    if not parts:
-        return jnp.zeros_like(psi_G)
-    tv_psi = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
-
-    # Apply V_NL ONCE over ALL bands outside the vector_batch FFT loop.
-    from psp.vnl_ops import _apply_vnl_streamed_one_k
-    vnl_psi = _apply_vnl_streamed_one_k(
-        psi_G, G_i32, k_f64, live_mask, pack, cap_bytes=cap_bytes)
-    return tv_psi + vnl_psi
 
 
-@functools.partial(
-    jax.jit,
-    static_argnames=('vector_batch', 'cap_bytes', 'sphere_tx'),
-)
+@functools.partial(jax.jit, static_argnames=('vector_batch', 'cap_bytes', 'sphere_tx'))
 def _apply_H_k_streamed_jit(
     psi_G, G_int, k_crys, live_mask, v_scf_r, pack, T_diag,
     *, vector_batch=32, cap_bytes=128 << 20, sphere_tx=None,
 ):
-    if psi_G.ndim == 3:
-        return _apply_H_k_streamed_one_k(
-            psi_G, G_int, k_crys, live_mask, v_scf_r, pack, T_diag,
-            vector_batch=vector_batch, cap_bytes=cap_bytes, sphere_tx=sphere_tx)
-
-    n_k, n_G = int(psi_G.shape[0]), int(psi_G.shape[-1])
-    mask_k = (
-        jnp.ones((n_k, n_G), dtype=jnp.bool_)
-        if live_mask is None
-        else live_mask
+    return _apply_H_k_streamed_body(
+        psi_G, G_int, k_crys, live_mask, v_scf_r, pack, T_diag,
+        vector_batch=vector_batch, cap_bytes=cap_bytes, sphere_tx=sphere_tx,
     )
-    if T_diag is None:
-        def _one_k_no_t(args):
-            psi_k, g_k, kc_k, m_k = args
-            return _apply_H_k_streamed_one_k(
-                psi_k, g_k, kc_k, m_k, v_scf_r, pack, None,
-                vector_batch=vector_batch, cap_bytes=cap_bytes, sphere_tx=sphere_tx)
-        return jax.lax.map(_one_k_no_t, (psi_G, G_int, k_crys, mask_k))
-
-    def _one_k_with_t(args):
-        psi_k, g_k, kc_k, m_k, t_k = args
-        return _apply_H_k_streamed_one_k(
-            psi_k, g_k, kc_k, m_k, v_scf_r, pack, t_k,
-            vector_batch=vector_batch, cap_bytes=cap_bytes, sphere_tx=sphere_tx)
-    return jax.lax.map(_one_k_with_t, (psi_G, G_int, k_crys, mask_k, T_diag))
 
 
 def apply_H_k_streamed(
     psi_G, G_int, k_crys, live_mask, v_scf_r, pack, plan=None,
     *, vector_batch=32, cap_bytes=128 << 20, T_diag=None,
 ):
-    """Apply ``H|psi> = (T + V_scf + V_NL)|psi>`` with streamed nonlocal projectors.
-
-    Runs ``(T + V_scf)|psi>`` in ``vector_batch`` FFT chunks to bound 3D FFT
-    box memory, then adds :func:`psp.vnl_ops.apply_vnl_streamed` **ONCE** over
-    all ``nb`` bands outside the ``vector_batch`` loop (eliminating repeated
-    projector reads across FFT batches).  Supports both single-k
-    ``(nb, ns, n_G)`` and multi-k ``(n_k, nb, ns, n_G)`` wavefunctions.
-    """
-    psi = jnp.asarray(psi_G)
-    g = jnp.asarray(G_int, dtype=jnp.int32)
-    k = jnp.asarray(k_crys, dtype=jnp.float64)
-    if psi.ndim not in (3, 4):
-        raise ValueError(
-            f"apply_H_k_streamed: expected psi_G ndim 3 or 4, got shape {psi.shape}")
-    if int(psi.shape[-2]) != int(pack.nspinor):
-        raise ValueError(
-            f"apply_H_k_streamed: spinor mismatch psi={psi.shape[-2]} vs pack={pack.nspinor}")
-    if int(vector_batch) <= 0:
-        raise ValueError('vector_batch must be positive')
-    mask = None if live_mask is None else jnp.asarray(live_mask)
-    t_diag = None if T_diag is None else jnp.asarray(T_diag, dtype=jnp.float64)
-    tx = (plan if plan is not None else _resolve_dft_sphere_tx(
-        v_scf_r, g[..., 0], g[..., 1], g[..., 2], mask,
-        dtype=psi.dtype, sphere_tx=None))
+    """Apply ``H|psi> = (T + V_scf + V_NL)|psi>`` with streamed nonlocal projectors hoisted outside FFT batches."""
+    psi, g, mask, t_diag, vb, tx = _prep_H_k_args(
+        psi_G, G_int, live_mask, v_scf_r, plan, vector_batch, T_diag, "apply_H_k_streamed", pack=pack)
     return _apply_H_k_streamed_jit(
-        psi, g, k, mask, v_scf_r, pack, t_diag,
-        vector_batch=int(vector_batch),
-        cap_bytes=max(1, int(cap_bytes)),
-        sphere_tx=tx,
+        psi, g, jnp.asarray(k_crys, dtype=jnp.float64), mask, v_scf_r, pack, t_diag,
+        vector_batch=vb, cap_bytes=max(1, int(cap_bytes)), sphere_tx=tx,
     )
 
 
