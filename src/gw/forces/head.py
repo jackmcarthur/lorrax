@@ -38,9 +38,10 @@ from psp.vnl_ops import vnl_projector_gradient_streamed_program
 from vcoul import minibz_cell_nodes as cell_nodes
 
 from ..band_tail_crystal import everywhere, here
+from ..wave_rows import real_rows_sharded_program
 from .planewaves import (
-    FACE, REP, ROWS, _compiled, _energy_diff_program, at_points, combine, from_points, overlaps, project_out_rows,
-    row_products)
+    FACE, REP, ROWS, _add_leading_rows_local_program, _compiled, _energy_diff_program, at_points, combine,
+    from_points, is_hybrid_occ_prefix, overlaps, project_out_rows, row_products)
 
 
 def cell_slope(a, weight, dyads, logarithm: bool, xp=np) -> tuple:
@@ -63,15 +64,22 @@ def _weights(x, nu) -> tuple:
 # ---------------------------------------------------------------------------
 
 def _pairs(energy, n_occ, shape):
-    """``e_n - e_i`` of this tile, one where the pair does not count, and where it does."""
+    """``e_n - e_i`` of this tile (contiguous bands), one where the pair does not count, and where it does."""
     rows, cols = (lax.axis_index(s) * n + jnp.arange(n) for s, n in zip(("x", "y"), shape[-2:]))
     live = (rows >= n_occ)[:, None] & (cols < n_occ)
     return jnp.where(live, energy[:, rows][:, :, None] - energy[:, cols][:, None], 1.0), live
 
 
+def _pairs_masked(e_bands, e_occ, empty_mask, occ_mask, shape):
+    """``e_n - e_i`` of this tile using slot-aware ``(e_bands, e_occ, empty_mask, occ_mask)``."""
+    rows, cols = (lax.axis_index(s) * n + jnp.arange(n) for s, n in zip(("x", "y"), shape[-2:]))
+    live = empty_mask[rows][:, None] & occ_mask[cols][None, :]
+    return jnp.where(live, e_bands[:, rows][:, :, None] - e_occ[:, cols][:, None], 1.0), live
+
+
 @lru_cache(maxsize=2)
 def _forward_program(mesh, n_occ: int):
-    """``(sum conj(v_a) v_b / [d (d^2 + nu^2)], v_a / (d^2 + nu^2))``."""
+    """``(sum conj(v_a) v_b / [d (d^2 + nu^2)], v_a / (d^2 + nu^2))`` (contiguous bands)."""
     from lxkit import ordered_psum
 
     def local(v, energy, nu):
@@ -80,6 +88,19 @@ def _forward_program(mesh, n_occ: int):
         f = live / (d * d + nu * nu)
         return (ordered_psum(jnp.einsum("akni,bkni->ab", jnp.conj(v), v * (f / d)), ("x", "y")), tuple(v * f))
     return _compiled(mesh, local, (FACE, REP, REP), (REP, FACE))
+
+
+@lru_cache(maxsize=2)
+def _forward_masked_program(mesh):
+    """Slot-aware ``(sum conj(v_a) v_b / [d (d^2 + nu^2)], v_a / (d^2 + nu^2))`` for any band ordering."""
+    from lxkit import ordered_psum
+
+    def local(v, e_bands, e_occ, empty_mask, occ_mask, nu):
+        v = jnp.stack(v)
+        d, live = _pairs_masked(e_bands, e_occ, empty_mask, occ_mask, v.shape)
+        f = live / (d * d + nu * nu)
+        return (ordered_psum(jnp.einsum("akni,bkni->ab", jnp.conj(v), v * (f / d)), ("x", "y")), tuple(v * f))
+    return _compiled(mesh, local, (FACE, REP, REP, REP, REP, REP), (REP, FACE))
 
 
 @lru_cache(maxsize=2)
@@ -98,6 +119,21 @@ def _backward_program(mesh, n_occ: int):
         e_bar = e_bar + jnp.sum((jnp.conj(v) * br).real, axis=0) * (4.0 * d / s * f_2)
         return tuple(bv * f_1 - br * f_2), tuple(-bv * f_2), e_bar
     return _compiled(mesh, local, (FACE, FACE, REP, REP, REP), (FACE, FACE, FACE))
+
+
+@lru_cache(maxsize=2)
+def _backward_masked_program(mesh):
+    """Slot-aware slopes of ``sum_ab b_ab Re sum_ni {conj(v_a) v_b f_1 - 2 conj(v_a) r_b f_2}``."""
+    def local(v, r, e_bands, e_occ, empty_mask, occ_mask, nu, b):
+        v, r = jnp.stack(v), jnp.stack(r)
+        d, live = _pairs_masked(e_bands, e_occ, empty_mask, occ_mask, v.shape)
+        s = d * d + nu * nu
+        f_1, f_2 = live / (d * s), live / s
+        bv, br = jnp.einsum("ab,bkni->akni", b, v), jnp.einsum("ab,bkni->akni", b, r)
+        e_bar = jnp.sum((jnp.conj(v) * bv).real, axis=0) * (-(3.0 * d * d + nu * nu) / (d * s) * f_1)
+        e_bar = e_bar + jnp.sum((jnp.conj(v) * br).real, axis=0) * (4.0 * d / s * f_2)
+        return tuple(bv * f_1 - br * f_2), tuple(-bv * f_2), e_bar
+    return _compiled(mesh, local, (FACE, FACE, REP, REP, REP, REP, REP, REP), (FACE, FACE, FACE))
 
 
 @lru_cache(maxsize=2)
@@ -141,6 +177,24 @@ def _band_slopes_program(mesh):
         cols = lax.all_gather(ordered_psum(jnp.sum(x, axis=1), "x").T, "y", axis=0, tiled=True)
         return rows.at[:len(cols)].add(-cols).T
     return _compiled(mesh, local, (FACE,), REP)
+
+
+@lru_cache(maxsize=2)
+def _band_slopes_parts_program(mesh):
+    """Return ``(sum_i x_ni, sum_n' x_n'i)`` separately for slot-aware host subtraction via ``slots_of``."""
+    from lxkit import ordered_psum
+
+    def local(x):
+        rows = lax.all_gather(ordered_psum(jnp.sum(x, axis=2), "y").T, "x", axis=0, tiled=True)
+        cols = lax.all_gather(ordered_psum(jnp.sum(x, axis=1), "x").T, "y", axis=0, tiled=True)
+        return rows.T, cols.T
+    return _compiled(mesh, local, (FACE,), (REP, REP))
+
+
+@lru_cache(maxsize=2)
+def _real_imag_rows_program(mesh):
+    """``real_rows(-1j * x) = x.real + x.imag`` on ``ROWS`` (exact ``float64`` velocity rows in real Gamma gauge)."""
+    return _compiled(mesh, lambda x: x.real + x.imag, (ROWS,), ROWS)
 
 
 @lru_cache(maxsize=4)
@@ -291,10 +345,34 @@ class Cell:
         k_dev = getattr(field, "k_crys", None)
         self._k_crys = field.put(np.asarray(spheres.k_crys, np.float64)) if k_dev is None else k_dev
         self.energy = everywhere(stored.bands.energy, mesh)
+        self._occ_energy = everywhere(stored.occupied.energy, mesh)
+        self._empty_mask = everywhere(
+            np.asarray(stored.bands.live & (stored.bands.band_indices >= prep.n_occ), dtype=bool), mesh,
+        )
+        self._occ_mask = everywhere(
+            np.asarray(stored.occupied.live & (stored.occupied.band_indices < prep.n_occ), dtype=bool), mesh,
+        )
         moved = self.velocity(stored.occupied.rows)
         self._moved = moved
-        v_full = tuple(overlaps(stored.bands.rows, x, mesh) for x in moved)
-        self.v = tuple(x.imag for x in v_full) if self._real_gamma else v_full
+        if self._real_gamma:
+            from common.host_spill import safe_delete
+            own_split = stored.bands.split is None
+            b_split = real_rows_sharded_program(mesh, ROWS)(stored.bands.rows) if own_split else stored.bands.split
+            to_real_v = _real_imag_rows_program(mesh)
+            v_real = []
+            try:
+                for x in moved:
+                    xr = to_real_v(x)
+                    try:
+                        v_real.append(overlaps(b_split, xr, mesh))
+                    finally:
+                        safe_delete(xr)
+            finally:
+                if own_split:
+                    safe_delete(b_split)
+            self.v = tuple(v_real)
+        else:
+            self.v = tuple(overlaps(stored.bands.rows, x, mesh) for x in moved)
         # The omitted bands: |r_i>, (H - e_i)|r_i>, <r_a|r_b> and the mean energy of every occupied state.
         self.far = tuple(self.outside(x) for x in moved)
         self.raised = tuple(field.shifted(x, stored.occupied) for x in self.far)
@@ -315,7 +393,9 @@ class Cell:
             points, occ_pts = self._points(stored.bands), jnp.conj(self._points(stored.occupied))
         at_each = _point_sum_program(mesh, spheres.spins)
         for i, x in enumerate(self.nu):
-            direct, f = _forward_program(mesh, prep.n_occ)(self.v, self.energy, everywhere(x, mesh))
+            direct, f = _forward_masked_program(mesh)(
+                self.v, self.energy, self._occ_energy, self._empty_mask, self._occ_mask, everywhere(x, mesh),
+            )
             f_1, f_2 = _weights(self.mean, x)[:2]
             f_2_dev = everywhere(f_2[..., None], mesh)
             self.direct[i] = scale / self.volume * (
@@ -395,16 +475,8 @@ class Cell:
             if n_keep > 0:
                 q_in = q_basis if rank_p == 0 else np.empty((n_mu, n_keep), dtype=dt)
                 c_in = c_coeff if rank_p == 0 else np.empty((n_keep, n_nu, 3), dtype=dt)
-                if is_real:
-                    q_basis = np.asarray(collectives.broadcast_from_process(q_in, mesh=mesh), dtype=np.float64)
-                    c_coeff = np.asarray(collectives.broadcast_from_process(c_in, mesh=mesh), dtype=np.float64)
-                else:
-                    q_b = np.asarray(collectives.broadcast_from_process(
-                        np.stack([q_in.real, q_in.imag], axis=-1), mesh=mesh), dtype=np.float64)
-                    c_b = np.asarray(collectives.broadcast_from_process(
-                        np.stack([c_in.real, c_in.imag], axis=-1), mesh=mesh), dtype=np.float64)
-                    q_basis = np.ascontiguousarray(q_b[..., 0] + 1.0j * q_b[..., 1], dtype=np.complex128)
-                    c_coeff = np.ascontiguousarray(c_b[..., 0] + 1.0j * c_b[..., 1], dtype=np.complex128)
+                q_basis = np.ascontiguousarray(collectives.broadcast_from_process(q_in, mesh=mesh), dtype=dt)
+                c_coeff = np.ascontiguousarray(collectives.broadcast_from_process(c_in, mesh=mesh), dtype=dt)
             else:
                 q_basis, c_coeff = np.zeros((n_mu, 0), dtype=dt), np.zeros((0, n_nu, 3), dtype=dt)
         return q_basis, c_coeff
@@ -478,8 +550,10 @@ class Cell:
             else:
                 r = (zero_r, zero_r, zero_r)
             b_ab = self.slope[i] * (2.0 * prep.g_s * prep.q_weight[self.row] / self.n_k / self.volume * self.share[i])
-            v, r_bar, e = _backward_program(mesh, prep.n_occ)(
-                v_use, r, self.energy, everywhere(x, mesh), everywhere(b_ab, mesh))
+            v, r_bar, e = _backward_masked_program(mesh)(
+                v_use, r, self.energy, self._occ_energy, self._empty_mask, self._occ_mask,
+                everywhere(x, mesh), everywhere(b_ab, mesh),
+            )
             v_bar, e_bar = [a + b for a, b in zip(v_bar, v)], e_bar + e
             if use_svd:
                 r_bar_basis = accum_basis(r_bar_basis, r_bar, c_dev, idx_i)
@@ -548,8 +622,7 @@ class Cell:
         moved = self._moved if getattr(self, "_moved", None) is not None else self.velocity(occupied.rows)
         self._moved = None
         projector, per_norm = 0.0, energy_far / self.norm
-        place = np.arange(bands.rows.shape[1])
-        empty = everywhere(((place >= prep.n_occ) & (place < bands.count))[None, :, None] * 1.0, mesh)
+        empty = everywhere((bands.live & (bands.band_indices >= prep.n_occ))[None, :, None] * 1.0, mesh)
         mean_dev = everywhere(self.mean[..., None], mesh)
         per_norm_dev = everywhere(per_norm[..., None], mesh)
         half_per_norm_dev = everywhere((0.5 * per_norm)[..., None], mesh)
@@ -580,9 +653,16 @@ class Cell:
         slope.projector = slope.projector + projector
         back.open = back.open + opened
         back.final = back.final + of_occupied
-        opened = opened + combine(_select_program(
-            mesh, (self.n_k, bands.rows.shape[1], occupied.rows.shape[1]))(), of_occupied, mesh)
-        r, own = overlaps(bands.rows, opened, mesh), np.array(here(_band_slopes_program(mesh)(e_bar)))
-        own[:, :energy_far.shape[1]] -= energy_far
+        if is_hybrid_occ_prefix(bands, occupied, mesh):
+            opened = _add_leading_rows_local_program(mesh)(opened, of_occupied)
+        else:
+            opened = opened + combine(_select_program(
+                mesh, (self.n_k, bands.rows.shape[1], occupied.rows.shape[1]))(), of_occupied, mesh)
+        r = overlaps(bands.rows, opened, mesh)
+        row_s, col_s = (np.array(here(a)) for a in _band_slopes_parts_program(mesh)(e_bar))
+        own = row_s
+        occ_slots = bands.slots_of(occupied)
+        valid_occ = occ_slots >= 0
+        own[:, occ_slots[valid_occ]] -= (col_s + energy_far)[:, valid_occ]
         back.mixing = back.mixing + _energy_diff_program(mesh, "diagonal")(
             r, adjoint_face(r, mesh=mesh), self.energy, everywhere(own, mesh))

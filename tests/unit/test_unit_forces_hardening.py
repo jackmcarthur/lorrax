@@ -1229,12 +1229,13 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
         # Invariant 1: sum_n 2 Re <n|dH|chi_n> for bands and occupied
         val = 0.0
         for x, o in ((bk, sb.bands), (out, sb.occupied)):
-            chi = np.asarray(bk.rotation(o, x.mixing))[:, :o.count]
-            rows_o = np.asarray(o.rows)[:, :o.count]
+            chi = np.asarray(bk.rotation(o, x.mixing))[:, o.live]
+            rows_o = np.asarray(o.rows)[:, o.live]
             val += 2.0 * np.vdot(np.einsum("kgh,knh->kng", d_ham, rows_o), chi).real
         # Invariant 2: outer.open projection onto empty space (gauge-invariant across occupied multiplets)
         c_o = np.asarray(sb.occupied.rows)[:, :n_occ]
-        c_e = np.asarray(sb.bands.rows)[:, n_occ:n_b]
+        b_idx = sb.bands.band_indices
+        c_e = np.asarray(sb.bands.rows)[:, [int(np.flatnonzero(b_idx == b)[0]) for b in range(n_occ, n_b)]]
         turn = c_e.conj() @ d_ham @ np.swapaxes(c_o, 1, 2)
         dpsi = np.einsum("kai,kag->kig", turn / (evals[:, None, :n_occ] - evals[:, n_occ:, None]), c_e)
         val += 2.0 * np.vdot(dpsi, np.asarray(out.open)[:, :n_occ]).real
@@ -1284,9 +1285,9 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
         # Contribution 1: diagonal + mixing within [k_first, k_stop)
         val = 2.0 * np.vdot(np.einsum("kgh,knh->kng", d_ham, rows_o), chi).real
         # Contribution 2: open_n projected onto bands outside [k_first, k_stop) (bands 0, 7, 8)
-        all_rows = np.asarray(sb.bands.rows)[:, :n_b]
+        b_idx = sb.bands.band_indices
         out_idx = [0, 7, 8]
-        c_out = all_rows[:, out_idx]
+        c_out = np.asarray(sb.bands.rows)[:, [int(np.flatnonzero(b_idx == b)[0]) for b in out_idx]]
         turn = c_out.conj() @ d_ham @ np.swapaxes(rows_o, 1, 2)
         e_win = evals[:, k_first:k_stop]
         e_out = evals[:, out_idx]

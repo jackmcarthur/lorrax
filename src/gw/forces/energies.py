@@ -16,7 +16,7 @@ inside, so :func:`_outer_slope` serves both.  Theory: docs/theory/rpa-forces.md,
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import jax
 import jax.numpy as jnp
@@ -34,7 +34,9 @@ from .closure import Closure
 from .head import Cell
 from .kernel import Kernel
 from .meanfield import MeanField, Slope, conjugate_gradients, dots, head_wanted
-from .planewaves import _energy_diff_program, combine, everywhere, overlaps, row_products
+from .planewaves import (
+    _embed_rows_local_program, _energy_diff_program, _slice_rows_local_program, combine, everywhere, overlaps,
+    row_products)
 from .preparation import Joined, Preparation, Stack
 from .quadrature import N_POWERS
 
@@ -164,8 +166,15 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         for r, x in enumerate(parts):
             sums_head[r] = sums_head[r] + x if r in sums_head else x
 
-    def blocks(n, rows, n_held):
-        for on in prep.blocks(n, rows, n_held):
+    def blocks(n, rows, n_held, *, dual: bool = False):
+        if dual:
+            try:
+                chunks = prep.blocks(n, rows, n_held, both=True)
+            except TypeError:
+                chunks = prep.blocks(n, rows, n_held)
+        else:
+            chunks = prep.blocks(n, rows, n_held)
+        for on in chunks:
             while len(on) == 1 and (sums or sums_head):             # the room is short: they wait on the host
                 if sums:
                     r, x = sums.popitem()
@@ -197,7 +206,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         kept = (np.abs(algebra.diagonal(occupied[1], prep.mesh)).max(axis=1) > 0.0) * 1.0
         freq_cell = cell_rpa if both else cell
         has_freq_cell = freq_cell is not None and freq_cell.logarithm and freq_cell.row in rows
-        for on in blocks(n_nu, rows, held):
+        for on in blocks(n_nu, rows, held, dual=both):
             x, lines = samples(on, rows)
             k_bar, s, k_bar_rpa = [], [], []
             for i in on:
@@ -291,10 +300,10 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
             del closed_own
 
     try:
-        z, pulls = Stack(prep, c.shape[1]), Stack(prep, 5 * sets)    # the static values in the last rows
-        z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS) if carriers else None
         if both:
             z_rpa, pulls_rpa = Stack(prep, chi_rule.c.shape[1]), Stack(prep, 5)
+        z, pulls = Stack(prep, c.shape[1]), Stack(prep, 5 * sets)    # the static values in the last rows
+        z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS) if carriers else None
         for rows in prep.groups:
             one_group(rows)
         if not (np.isfinite(energy).all() and (not both or np.isfinite(energy_rpa).all())):
@@ -317,16 +326,19 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
 
 
 def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer: Outer, weight,
-                 back: Backward) -> Slope:
+                 back: Backward, *, capture_y: dict | None = None, release_z: bool = True) -> Slope:
     """The slope from one set of outer states: stored bands inside (``terms``, ``z``) and omitted ones.
 
     ``weight`` ``(n_k, rows)``: that of every outer state in the closure.  ``outer`` collects what the outer
-    states themselves have to follow, ``back`` the internal bands.
+    states themselves have to follow, ``back`` the internal bands.  Releases ``z`` immediately after
+    :meth:`Backward.add` (before :class:`Closure`) when ``release_z=True``.
     """
     from distrib_la import adjoint_face
     mesh, orbitals = work.prep.mesh, outer.orbitals
     work.field.rest()
-    back.add(terms, z, outer)
+    back.add(terms, z, outer, capture_y=capture_y)
+    if release_z and z is not None:
+        z.release()
     work.prep.lap("stored bands", outer.open, back.mixing)
     opened, slope, local, projector = work.closure(pulls, row, orbitals, weight)
     # <m|A(e_n)|n> is linear in e_n, with the same weight its slope mixes two states, else its difference.
@@ -366,17 +378,51 @@ def _subtract(z: Stack, first: int, pulls: Stack, row: int) -> None:
 
 def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
     """The stored bands as internal states: mixing among themselves, and with all bands above."""
+    from common.host_spill import safe_delete
+    mesh = work.prep.mesh
     bands, energy = work.stored.bands, work.stored.bands.energy
     slope.pairs.append((bands, back.rotation(bands, back.mixing)))
     slope.rhs = slope.rhs + back.outside(back.final)
     # The empty bands mix with the omitted ones too.  Those close to the border count little and make the solve slow.
-    place = np.arange(energy.shape[1])
-    low = (place >= work.prep.n_occ) & (place < bands.count) & (energy < energy.max(axis=1).min() - _BELOW_BORDER)
-    chi, steps = conjugate_gradients(
-        lambda x: back.outside(work.field.shifted(x, bands)),
-        -1.0 * back.outside(back.open * jnp.asarray(low * 1.0)[..., None]),
-        lambda r: back.outside(r * work.field.short_waves), work.prep.mesh,
-        what="mixing of the empty bands with the omitted ones")
+    place = bands.band_indices
+    live = bands.live
+    e_border = (float(energy[:, live].max(axis=1).min()) if np.any(live) else float(energy.max(axis=1).min())) - _BELOW_BORDER
+    low = live & (place >= work.prep.n_occ) & (energy < e_border)
+    if not np.any(low):
+        slope.pairs.append((bands, jnp.zeros_like(bands.rows)))
+        work.prep.receipt.setdefault("steps_border", []).append(0)
+        return
+    ranks = int(mesh.size)
+    n_k, nb_pad = len(energy), int(bands.rows.shape[1])
+    l_tot = nb_pad // ranks
+    active_j = np.any(low.reshape(n_k, ranks, l_tot), axis=(0, 1))
+    nz = np.flatnonzero(active_j)
+    j_lo, j_hi = int(nz[0]), int(nz[-1]) + 1
+    k_act = j_hi - j_lo
+    if 0 < k_act < l_tot:
+        j_lo_dev = everywhere(np.int32(j_lo), mesh)
+        open_act = _slice_rows_local_program(mesh, k_act)(back.open, j_lo_dev)
+        low_act = low.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act)
+        e_act = energy.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act)
+        bands_act = replace(bands, rows=open_act, points=None, energy=e_act, split=None, order=None)
+        try:
+            chi_act, steps = conjugate_gradients(
+                lambda x: back.outside(work.field.shifted(x, bands_act)),
+                -1.0 * back.outside(open_act * everywhere((low_act * 1.0)[..., None], mesh)),
+                lambda r: back.outside(r * work.field.short_waves), mesh,
+                what="mixing of the empty bands with the omitted ones")
+            try:
+                chi = _embed_rows_local_program(mesh, l_tot)(chi_act, j_lo_dev)
+            finally:
+                safe_delete(chi_act)
+        finally:
+            safe_delete(open_act)
+    else:
+        chi, steps = conjugate_gradients(
+            lambda x: back.outside(work.field.shifted(x, bands)),
+            -1.0 * back.outside(back.open * everywhere((low * 1.0)[..., None], mesh)),
+            lambda r: back.outside(r * work.field.short_waves), mesh,
+            what="mixing of the empty bands with the omitted ones")
     slope.pairs.append((bands, chi))
     work.prep.receipt.setdefault("steps_border", []).append(steps)
 
@@ -400,6 +446,7 @@ def _finish_rpa(work: Workspace, energy, z: Stack, pulls: Stack, cell: Cell | No
             work.prep.receipt.update(cell_energy_ev=around * RYD_TO_EV, cell_tensor=cell.tensor)
             work.prep.lap("cell around Gamma", back.mixing)
         _internal_bands(work, back, slope)
+        work.prep.lap("border mixing", slope.rhs, slope.pairs[-1][1])
     finally:
         _release(z, pulls)
     return e_c + around, slope
@@ -432,7 +479,9 @@ def exchange_minus_xc(work: Workspace) -> tuple:
     outer = Outer(occupied, prep.mesh)
     term = exchange_term(prep.energy, prep.n_occ, np.ones(prep.energy.shape), 0)
     half = work.stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]
-    y = work.stored.act([half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),), trs_spinor_ok=True)[1][0]
+    y = work.stored.act(
+        [half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),), trs_spinor_ok=True, need_t=False,
+    )[1][0]
     v_xc, per_k = field.v_xc(), prep.g_s / len(prep.energy)
     live = jnp.asarray(occupied.live * 1.0)[None, :, None]
     energy = 0.5 * per_k * float(dots(prep.mesh, (occupied.rows, y * live))[0])
@@ -453,8 +502,8 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
     stored, mesh, own = work.stored, work.prep.mesh, outer.orbitals
     bands, live = stored.bands, own.live * 1.0
     a = overlaps(bands.rows, outer.open, mesh)
-    place = np.arange(bands.rows.shape[1])
-    others = (place < bands.count) & ~((place >= own.first) & (place < own.first + own.count))
+    place = bands.band_indices
+    others = bands.live & ~((place >= own.first) & (place < own.first + own.count))
     a = _energy_diff_program(mesh, "denominator")(a, *(everywhere(x, mesh) for x in (bands.energy, own.energy, others)))
     chi = combine(collectives.transpose_xy(a, mesh), bands.rows, mesh)
     above, steps = conjugate_gradients(
@@ -563,14 +612,13 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
                 kernel = kernel.rotated(gauge)
         orbitals = stored.load(first, stop)
         outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p) / n_k
-        bare = exchange_term(energy, n_occ, np.ones(energy.shape), 0)
-        exchange = stored.act([stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]], outer,
-                              [bare.f], [bare.g], ((0, 0, 0, 1.0),), trs_spinor_ok=True)[1][0]
-        exchange = float((own * row_products(orbitals.rows, exchange, prep.mesh)).sum())
         v_xc = field.v_xc()
         outer.add(-1.0 * field.on(v_xc, orbitals), own, 0.0 * own)
+        captured_y = {n_line: None}
         mine = _outer_slope(work, [*terms, exchange_term(energy, n_occ, p, n_line),
-                                   *power_terms(energy, p, n_line + 1)], z, pulls, 4, outer, own, back)
+                                   *power_terms(energy, p, n_line + 1)], z, pulls, 4, outer, own, back,
+                            capture_y=captured_y)
+        exchange = float((own * captured_y[n_line]).sum())
         _release(z, pulls)
         z = pulls = None
         if kernel is not None:
@@ -579,6 +627,7 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
             cell.follow(back, slope)
             prep.receipt["cell_tensor"] = cell.tensor
         _internal_bands(work, back, slope)
+        work.prep.lap("border mixing", slope.rhs, slope.pairs[-1][1])
         half = orbitals.rows * jnp.asarray(0.5 * own)[..., None]
         density = field.density(orbitals, half)
         # e_n itself follows H; so do the states, among themselves and with all others.
