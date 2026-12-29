@@ -250,7 +250,7 @@ class Stack:
                 for p in parts:
                     cast_p = algebra.in_field(p, self.prep.mesh, real=self.real)
                     try:
-                        spills.append(spill_to_q_host(cast_p, delete=(cast_p is not p)))
+                        spills.append(spill_to_q_host(cast_p, delete=(cast_p is not p), readonly_ok=True))
                     except BaseException:
                         safe_delete_owned(cast_p, p)
                         raise
@@ -274,7 +274,8 @@ class Stack:
                 self.get(l_idx, rows), everywhere(w_np[:, l_idx, None] * q, self.prep.mesh), parts))
 
     def release(self) -> None:
-        self.store.release()
+        if self.store is not None:
+            self.store.release()
         prep = getattr(self, "prep", None)
         if prep is not None:
             prep.stacks.discard(self)
@@ -299,7 +300,8 @@ class Joined(Stack):
 class Preparation:
     """Fields, moments and energies of one ground state; ``carriers`` ``(n_k, bands)`` weights or None."""
 
-    def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None):
+    def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None,
+                 keep_handoff: bool = False, handoff_defer_frame: bool = False):
         from symmetry_maps import QirrOperator, q_negation_index
         self.wfns, self.wfn, self.meta, self.config, self.mesh = wfns, wfn, meta, config, mesh_xy
         self.sym, self.device_budget = sym, float(device_budget_bytes())
@@ -312,14 +314,36 @@ class Preparation:
         self.g_s = 2.0 / max(1, int(meta.nspinor_wfnfile))
         self.receipt, self.stacks = dict(seconds={}), WeakSet()
         self.lap = _Laps(self.receipt["seconds"])
-        n_ext = 0 if carriers is None else carriers.shape[1]
-        levels = read_levels(wfns, wfn, meta, n_external=n_ext)
+        self._keep_handoff = bool(keep_handoff)
+        self._handoff_defer_frame = bool(handoff_defer_frame)
+        self._handoff_atom_states = None
+        self._frame_h_inv = None
+        self._has_bt_window = False
+        self._bt_n_external = 0
+        self._bt_n_internal = 0
+        self._odd_part = 0.0
+        self._fixed_q = np.zeros(self.n_q, bool)
+        self._frame_real = np.zeros(self.n_q, bool)
+        self.crystal = self.potentials = self.fields = self.frame = self.closure = self.stored = None
+        want_bt_sigma = bool(self._keep_handoff and bt.internal_electrons_enabled(config))
         if carriers is not None:
+            n_ext = carriers.shape[1]
+            levels = read_levels(wfns, wfn, meta, n_external=n_ext)
             # Signed weights in the place of the external window; LorraX divides sets by N_k.
             p = np.zeros(levels.occupation.shape)
             p[:, :n_ext] = carriers * len(carriers)
             levels = replace(levels, window=p, n_internal=levels.n_stored)
-        self.levels, self.carriers = levels, levels.window
+            self.levels, self.carriers = levels, levels.window
+        elif want_bt_sigma:
+            n_ext = int(wfns.slices.nb_sigma)
+            levels = read_levels(wfns, wfn, meta, n_external=n_ext)
+            self.levels, self.carriers = levels, None
+            self._has_bt_window = True
+            self._bt_n_external = n_ext
+            self._bt_n_internal = int(levels.n_internal)
+        else:
+            levels = read_levels(wfns, wfn, meta, n_external=0)
+            self.levels, self.carriers = levels, None
         self.energy = levels.band_energy[:, :levels.n_stored] - levels.top_ry
         self.n_occ = int(np.flatnonzero((levels.occupation > 1e-10).any(axis=0)).max()) + 1
         self.gap = float(self.energy[:, self.n_occ:].min())
@@ -328,48 +352,160 @@ class Preparation:
                 f"GATE forces_insulator: got: partly filled bands or a gap of {self.gap * RYD_TO_EV:.3f} "
                 "eV; want: every band full or empty; why: the times resolve transitions from the gap up, "
                 "and a Fermi surface moves with the atoms; fix: a system with a gap.")
-        with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
-            self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
-                                         kernel_tol=_KERNEL_TOL)
-            self.lap("orbital tables")
-        with _bind_live_stages(meta):
-            with timing.section("forces.moments", announce=True, label="Forces: moments"):
-                stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
-                self.lap("stored moments")
-                self.potentials = bt.Potentials(self.crystal, op, wfn, meta, config,
-                                                zeta_source=zeta_source, mesh_xy=mesh_xy)
-                self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices (under TRS)
-                self._fields(V_q)
-                self.potentials.close()
-                #: Moments of the stored bands and (``closure``) of all: row ``4 set + kappa``.
-                self.stored = Stack(self, 4 * self.n_sets, readonly_ok=True)
-                for rows in self.groups:
-                    for row in range(self.stored.n):
-                        self.stored.put(row, rows, stored.get_device(
-                            row * self.n_q + rows.start, row * self.n_q + rows.stop))
+        stored = None
+        try:
+            with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
+                self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
+                                             kernel_tol=_KERNEL_TOL)
+                self.lap("orbital tables")
+            with _bind_live_stages(meta):
+                with timing.section("forces.moments", announce=True, label="Forces: moments"):
+                    stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
+                    self.lap("stored moments")
+                    self.potentials = bt.Potentials(self.crystal, op, wfn, meta, config,
+                                                    zeta_source=zeta_source, mesh_xy=mesh_xy)
+                    self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices (under TRS)
+                    self._fields(V_q)
+                    self.potentials.close()
+                    #: Moments of the stored bands and (``closure``) of all: row ``4 set + kappa``.
+                    self.stored = Stack(self, 4 * self.n_sets, readonly_ok=True)
+                    for rows in self.groups:
+                        for row in range(self.stored.n):
+                            self.stored.put(row, rows, stored.get_device(
+                                row * self.n_q + rows.start, row * self.n_q + rows.stop))
+                    stored.release()
+                    stored = None
+            # Keep ShardedProjectors and ShardedAtoms distributed (Closure differentiates
+            # orbital_functions_sharded directly); spill AtomStates to host if handing off
+            # sigma_band_tail, and drop closure-moment OrbitalSetG intermediates (keeping g_tables!).
+            from common.collectives import is_host_spill
+            from common.host_spill import safe_delete, spill_tree_to_host
+            if self._has_bt_window and self.crystal.atom_states is not None:
+                ast = self.crystal.atom_states
+                ast_sp = spill_tree_to_host((ast.g, ast.fold, ast.c), is_leaf=is_host_spill)
+                self._handoff_atom_states = btm.AtomStates(ast.own, *ast_sp, ast.shift, ast.n_r)
+            elif self.crystal.atom_states is not None:
+                ast = self.crystal.atom_states
+                safe_delete(ast.g, ast.fold, ast.c)
+            old_sets = self.crystal.sets
+            self.crystal = self.potentials.crystal = replace(self.crystal, sets=[], atom_states=None)
+            if old_sets:
+                safe_delete(*(a for s in old_sets for a in (s.theta, s.constant, s.kernel)))
+            #: Whether time reversal holds AND q and -q are both in the sum (or all q are TRIM):
+            #: then time reversal maps every term at (k, q) to its conjugate at (-k, -q).
+            all_trim = all(int(row) == int(self.q_neg[int(row)]) for row in self.qids)
+            self.even = bool(self.trs_holds) and ((bool(self.real.all()) and all_trim) or self.n_q == int(sym.nk_tot)) and (
+                carriers is None or uneven_in_time(wfn, carriers) < 1.0e-6)
+        except BaseException:
+            if stored is not None:
                 stored.release()
-        # Keep ShardedProjectors and ShardedAtoms distributed (Closure differentiates
-        # orbital_functions_sharded directly); drop only closure-moment intermediates.
-        self.crystal = self.potentials.crystal = replace(self.crystal, sets=[], atom_states=None)
-        #: Whether time reversal holds AND q and -q are both in the sum (or all q are TRIM):
-        #: then time reversal maps every term at (k, q) to its conjugate at (-k, -q).
-        all_trim = all(int(row) == int(self.q_neg[int(row)]) for row in self.qids)
-        self.even = bool(self.trs_holds) and ((bool(self.real.all()) and all_trim) or self.n_q == int(sym.nk_tot)) and (
-            carriers is None or uneven_in_time(wfn, carriers) < 1.0e-6)
+            self.release()
+            raise
+
+    def _detach_stack_store(self, attr: str, *, keep_rows: int | None = None):
+        """Detach and return the ``QStore`` of ``getattr(self, attr)``, freeing any trailing rows."""
+        from common.q_store import DeviceQStore, slice_q_span
+        stack = getattr(self, attr, None)
+        if stack is None:
+            return None
+        setattr(self, attr, None)
+        self.stacks.discard(stack)
+        stack.prep = None
+        store = stack.store
+        stack.store = None
+        if store is None or keep_rows is None or int(keep_rows) >= int(store.n_q):
+            return store
+        n_keep = int(keep_rows)
+        if store.tier == "device":
+            sub = slice_q_span(store.raw, 0, n_keep, self.mesh)
+            store.release()
+            return DeviceQStore(sub, mesh_xy=self.mesh)
+        if hasattr(store, "release_slot"):
+            store.release_slot(n_keep, int(store.n_q))
+        return store
+
+    def extract_handoff(self, *, need_electrons: bool | None = None) -> bt.BandTailHandoff:
+        """Transfer reusable ground-state crystal, frame, fields, and moments to :class:`gw.band_tail.BandTailHandoff`.
+
+        Every transferred object is detached from ``self`` so :meth:`release` frees only forces-only
+        state without touching handed-off arrays or stores.
+        """
+        want_el = bt.internal_electrons_enabled(self.config) if need_electrons is None else bool(need_electrons)
+        has_bt_win = bool(want_el and getattr(self, "_has_bt_window", False))
+        keep_rows = 4 * (2 if has_bt_win else 1) * self.n_q
+        frame_h_sub = self._detach_stack_store("frame", keep_rows=self.n_q)
+        frame_h_inv = self._detach_stack_store("_frame_h_inv", keep_rows=self.n_q)
+        stored = self._detach_stack_store("stored", keep_rows=keep_rows)
+        closure = self._detach_stack_store("closure", keep_rows=keep_rows)
+        n_g = (
+            int(self.potentials.g.shape[-1])
+            if (self.potentials is not None and hasattr(self.potentials, "g")) else 0
+        )
+        all_fixed_trim = bool(
+            self.n_q > 0 and self.potentials is not None and hasattr(self.potentials, "fixed")
+            and all(self.potentials.fixed(iq) for iq in range(self.n_q))
+        )
+        crystal = potentials = fields = None
+        if want_el:
+            crystal, self.crystal = self.crystal, None
+            ast, self._handoff_atom_states = getattr(self, "_handoff_atom_states", None), None
+            if crystal is not None and ast is not None:
+                crystal = replace(crystal, atom_states=ast)
+            potentials, self.potentials = self.potentials, None
+            if potentials is not None and crystal is not None:
+                potentials.crystal = crystal
+            fields, self.fields = self.fields, None
+        crystal_receipt = {
+            k: v for k, v in self.receipt.items()
+            if k not in ("seconds", "host_gb_per_rank", "closure_error", "cell_energy_ev")
+        }
+        return bt.BandTailHandoff(
+            crystal=crystal,
+            potentials=potentials,
+            frame_h_sub=frame_h_sub,
+            frame_h_inv=frame_h_inv,
+            fields=fields,
+            stored=stored,
+            closure=closure,
+            real=self.real.copy(),
+            fixed_q=np.asarray(getattr(self, "_fixed_q", self.real), dtype=bool).copy(),
+            frame_real=np.asarray(getattr(self, "_frame_real", self.real), dtype=bool).copy(),
+            odd_part=float(getattr(self, "_odd_part", 0.0)),
+            receipt=crystal_receipt,
+            has_bt_window=has_bt_win,
+            bt_window=(None if (not has_bt_win or self.levels.window is None)
+                       else np.asarray(self.levels.window, dtype=np.float64).copy()),
+            bt_n_external=int(getattr(self, "_bt_n_external", 0) if has_bt_win else 0),
+            bt_n_internal=int(getattr(self, "_bt_n_internal", 0) if has_bt_win else 0),
+            kernel_tol=float(_KERNEL_TOL),
+            n_q=int(self.n_q),
+            n_g=n_g,
+            all_fixed_trim=all_fixed_trim,
+        )
 
     def release(self) -> None:
-        """Release all live Stacks and device fields, breaking ``Preparation <-> Stack`` cycles."""
-        from common.host_spill import safe_delete
+        """Release all live Stacks, device fields, potentials, and crystal, breaking ``Preparation <-> Stack`` cycles."""
+        from common.collectives import is_host_spill
+        from common.host_spill import release_spill_tree, safe_delete
         for stack in list(self.stacks):
             stack.release()
         self.stacks.clear()
-        for attr in ("frame", "closure", "stored"):
+        for attr in ("frame", "_frame_h_inv", "closure", "stored"):
             stack = getattr(self, attr, None)
             if stack is not None:
                 stack.release()
                 setattr(self, attr, None)
         fields, self.fields = getattr(self, "fields", None), None
         safe_delete(fields)
+        ast, self._handoff_atom_states = getattr(self, "_handoff_atom_states", None), None
+        if ast is not None:
+            release_spill_tree((ast.g, ast.fold, ast.c), is_leaf=is_host_spill)
+        potentials, self.potentials = getattr(self, "potentials", None), None
+        if potentials is not None and callable(getattr(potentials, "close", None)):
+            potentials.close()
+        crystal, self.crystal = getattr(self, "crystal", None), None
+        if crystal is not None and callable(getattr(crystal, "release", None)):
+            crystal.release()
 
     @property
     def n_sets(self) -> int:
@@ -445,6 +581,8 @@ class Preparation:
                 else:
                     safe_delete_owned(v, coulomb.raw)
         self.frame = Stack(self, 1, readonly_ok=True)
+        if getattr(self, "_keep_handoff", False) and not getattr(self, "_handoff_defer_frame", False):
+            self._frame_h_inv = Stack(self, 1, readonly_ok=True)
         self.closure = Stack(self, 4 * self.n_sets, readonly_ok=True)
         for g_idx, rows in enumerate(groups):
             if g_idx == 0 and first_v is not None:
@@ -457,15 +595,21 @@ class Preparation:
                 else:
                     fixed = [trs and potentials.fixed(iq) and bool(r)
                              for iq, r in zip(rows, algebra.real_matrices(v, mesh, bt._REAL_TOL))]
-            frame = self.run(algebra.frame_stage, [algebra.in_field(v, mesh, real=all(fixed))])
+            frame_is_real = bool(all(fixed))
+            if hasattr(self, "_fixed_q"):
+                self._fixed_q[rows.start:rows.stop] = fixed
+            if hasattr(self, "_frame_real"):
+                self._frame_real[rows.start:rows.stop] = frame_is_real
+            frame = self.run(algebra.frame_stage, [algebra.in_field(v, mesh, real=frame_is_real)])
             if not algebra.all_finite([frame["h_sub"], frame["h_inv"]], mesh):
                 raise ValueError(
                     "GATE forces_coulomb: got: a Coulomb matrix between interpolation vectors that is not "
                     "positive; want: V_q = zeta^+ v zeta; why: the fields are normalized with it; fix: "
                     "rebuild zeta and V.")
             for i, iq in enumerate(rows):
-                f, waves, paired, _ = potentials.make(iq, slice_q_span(frame["h_inv"], i, 1, mesh),
-                                                      real=fixed[i])
+                f, waves, paired, odd = potentials.make(iq, slice_q_span(frame["h_inv"], i, 1, mesh),
+                                                        real=fixed[i])
+                self._odd_part = max(float(getattr(self, "_odd_part", 0.0)), float(odd))
                 moments = potentials.closure(f, waves, paired)
                 for row in range(4 * self.n_sets):
                     self.closure.put(row, range(iq, iq + 1), moments[row:row + 1])
@@ -475,6 +619,8 @@ class Preparation:
                     self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
                 self.fields = update_q_span(self.fields, f, iq, mesh)
             self.frame.put(0, rows, frame["h_sub"])
+            if getattr(self, "_frame_h_inv", None) is not None:
+                self._frame_h_inv.put(0, rows, frame["h_inv"])
         if self.real.all() and int(self.wfn.nspinor) == 1:          # half the room, real products; spinors stay complex
             self.fields = _real_rows_program()(self.fields)
         self.lap("fields and closure moments", self.fields)

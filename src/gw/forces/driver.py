@@ -123,8 +123,14 @@ def write_forces(path: str, wfn, columns: dict, header) -> None:
     log.info(f"  wrote {path}")
 
 
-def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> dict:
-    """What the deck asks for; the gradients (Ry / bohr) by name."""
+def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
+               return_handoff: bool = False, handoff_defer_frame: bool = False):
+    """What the deck asks for; the gradients (Ry / bohr) by name.
+
+    When ``return_handoff=True``, returns ``(out, handoff)`` where ``handoff`` is a
+    :class:`gw.band_tail.BandTailHandoff` owning the reusable ground-state crystal,
+    frame, fields, and moments for :func:`gw.band_tail.build_band_tail`.
+    """
     from .._bank_quadrature import response_weights
     from .energies import (
         Workspace, carrier_energy, exchange_minus_xc, rpa_and_carrier_energies, rpa_correlation)
@@ -142,10 +148,14 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
         _refuse_empty_weights(carriers, path)
         _refuse_symmetry(wfn, sym, carriers)
         _refuse_unfitted(carriers, int(meta.b_id_3))
-    prep = work = None
+    prep = work = handoff = None
     try:
+        prep_kw = (
+            dict(keep_handoff=True, handoff_defer_frame=bool(handoff_defer_frame))
+            if return_handoff else {}
+        )
         prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
-                           carriers=carriers)
+                           carriers=carriers, **prep_kw)
         work = Workspace.of(prep, group.frequencies)
         note = (f"{prep.levels.n_stored} stored bands and the closure above them, {prep.n_mu} interpolation "
                 f"points, {len(work.rule.nu)} frequencies, {len(work.rule.tau)} times")
@@ -209,7 +219,14 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
         seconds = prep.receipt["seconds"]
         log.info("  forces, seconds: " + ", ".join(f"{k} {v:.1f}" for k, v in seconds.items() if v >= 0.5))
         out["receipt"] = prep.receipt
+        if return_handoff:
+            handoff = prep.extract_handoff()
+            return out, handoff
         return out
+    except BaseException:
+        if handoff is not None:
+            handoff.release()
+        raise
     finally:
         if work is not None:
             work.release()
