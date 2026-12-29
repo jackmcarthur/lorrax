@@ -776,7 +776,7 @@ def _pull_low_rank_program(mesh, is_shift: bool, s_sharded_x: bool):
             if square:
                 s_c = to_transpose_partner(s_r, px)
             else:
-                s_full = lax.all_gather(s_r, "x", axis=1, tiled=True)
+                s_full = jnp.moveaxis(lax.all_gather(jnp.moveaxis(s_r, 1, 0), "x", axis=0, tiled=True), 0, 1)
                 s_c = lax.dynamic_slice_in_dim(s_full, lax.axis_index("y") * n_loc, n_loc, axis=1)
         else:
             s_r = lax.dynamic_slice_in_dim(s_cast, lax.axis_index("x") * m_loc, m_loc, axis=1)
@@ -787,7 +787,7 @@ def _pull_low_rank_program(mesh, is_shift: bool, s_sharded_x: bool):
         if square:
             ab_c = to_transpose_partner(ab_r, px)
         else:
-            ab_full = lax.all_gather(ab_r, "x", axis=1, tiled=True)
+            ab_full = jnp.moveaxis(lax.all_gather(jnp.moveaxis(ab_r, 1, 0), "x", axis=0, tiled=True), 0, 1)
             ab_c = lax.dynamic_slice_in_dim(ab_full, lax.axis_index("y") * n_loc, n_loc, axis=1)
         return _assemble_sym_low_rank_pull(
             s_r, s_c, ab_r[:, :, :r], ab_c[:, :, :r], ab_r[:, :, r:], ab_c[:, :, r:],

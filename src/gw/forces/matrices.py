@@ -84,7 +84,7 @@ def _cell_head_factors_program(mesh, logarithm: bool):
         if square:
             s_3_col = to_transpose_partner(s_3, px)
         else:
-            s_3_full = lax.all_gather(s_3, "x", axis=1, tiled=True)
+            s_3_full = jnp.moveaxis(lax.all_gather(jnp.moveaxis(s_3, 1, 0), "x", axis=0, tiled=True), 0, 1)
             s_3_col = lax.dynamic_slice_in_dim(s_3_full, lax.axis_index("y") * n_col_loc, n_col_loc, axis=1)
         y_3 = jnp.matmul(s_3, (share * slope).astype(screened.dtype))
         head_k_bar = jnp.matmul(y_3, jnp.conj(jnp.swapaxes(s_3_col, 1, 2)))
