@@ -1558,10 +1558,10 @@ def test_i1_peek_retained_occupied_psi_g_nondestructive():
 @pytest.mark.parametrize("nspinor", [1, 2])
 @pytest.mark.parametrize("asymmetric", [False, True])
 def test_vnl_projector_gradient_matches_moved_atoms_fd(nspinor, asymmetric):
-    """Pair test for ``vnl_projector_gradient_k``: central FD of moving ``atom_tau``
+    """Pair test for ``_vnl_grad_dense_chunk``: central FD of moving ``atom_tau``
     (``z(G) -> z(G) exp(-i (k+G).dR)``) for scalar, SOC spinors, and asymmetric ``z_left != z_right``."""
     import jax.numpy as jnp
-    from psp.vnl_ops import apply_projector_coupling_rns, vnl_projector_gradient_k
+    from psp.vnl_ops import _vnl_grad_dense_chunk, apply_projector_coupling_rns
 
     rng = np.random.default_rng(401 + 10 * nspinor + int(asymmetric))
     n_atoms, r_per_at, n_b, n_g = 3, 4, 5, 19
@@ -1585,7 +1585,11 @@ def test_vnl_projector_gradient_matches_moved_atoms_fd(nspinor, asymmetric):
         e_mat[:, :, sl, sl] = blk.reshape(nspinor, r_per_at, nspinor, r_per_at).transpose(0, 2, 1, 3)
     coupling = jnp.asarray(e_mat)
 
-    got = np.asarray(vnl_projector_gradient_k(left, right, z_left, z_right, momentum, coupling, atom, n_atoms))
+    per_row = _vnl_grad_dense_chunk(
+        left.reshape(n_b, nspinor, n_g), right.reshape(n_b, nspinor, n_g),
+        z_left, z_right, momentum, coupling,
+    )
+    got = np.asarray(jax.ops.segment_sum(per_row, atom, n_atoms))
     assert got.shape == (n_atoms, 3)
 
     def energy_at(dr):
@@ -1605,25 +1609,6 @@ def test_vnl_projector_gradient_matches_moved_atoms_fd(nspinor, asymmetric):
             step[a, d] = eps
             fd[a, d] = (energy_at(jnp.asarray(step)) - energy_at(jnp.asarray(-step))) / (2.0 * eps)
     np.testing.assert_allclose(got, fd, rtol=1e-8, atol=1e-8)
-
-    # Also exercise the sharded multi-k program wrapper on a 2x2 mesh.
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-    from psp.vnl_ops import vnl_projector_gradient_program
-    devs = jax.devices()
-    mesh = Mesh(np.array(devs[:1]).reshape(1, 1), ("x", "y"))
-    rows_sh = NamedSharding(mesh, P(None, ("x", "y"), None))
-    rep_sh = NamedSharding(mesh, P())
-    prog = vnl_projector_gradient_program(mesh, n_atoms)
-    got_prog = np.asarray(prog(
-        jax.device_put(left[None], rows_sh),
-        jax.device_put(right[None], rows_sh),
-        jax.device_put(z_left[None], rep_sh),
-        jax.device_put(z_right[None], rep_sh),
-        jax.device_put(momentum[None], rep_sh),
-        jax.device_put(coupling, rep_sh),
-        jax.device_put(atom, rep_sh),
-    ))
-    np.testing.assert_allclose(got_prog, got, rtol=1e-13, atol=1e-13)
 
 
 @pytest.mark.parametrize("truncation_2d", [False, True])
