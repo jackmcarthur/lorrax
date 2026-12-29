@@ -193,7 +193,7 @@ class Closure:
             proj = getattr(getattr(self, "hamiltonian", None), "projectors", None)
             if proj is not None and getattr(proj, "cover", None) is not None:
                 safe_delete(proj.cover)
-                self.hamiltonian = replace(self.hamiltonian, projectors=replace(proj, cover=None))
+                self.hamiltonian = self.hamiltonian._replace(projectors=replace(proj, cover=None))
             self._owns_cover = False
         safe_delete(getattr(self, "b_own", None), getattr(self, "c_own", None))
         self.b_own = self.c_own = None
