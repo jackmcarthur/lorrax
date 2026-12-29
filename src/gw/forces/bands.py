@@ -29,9 +29,9 @@ from jax import lax
 from common import collectives
 
 from .planewaves import (
-    FACE, REP, Convolution, Orbitals, _compiled, combine, combine_all, embed_face_cols, embed_rows, everywhere, join,
-    load_orbitals, overlaps, part, part_spin_up, partners, parts, piece, read_spheres, slice_face_axis, slice_rows,
-    zeros)
+    FACE, REP, Convolution, Orbitals, _compiled, at_points, build_real_gamma_gauge, combine, combine_all, complex_rows,
+    embed_face_cols, embed_rows, everywhere, join, load_orbital_rows, load_orbitals, make_real_gamma_orbitals, overlaps,
+    part, part_spin_up, partners, parts, piece, read_spheres, slice_face_axis, slice_rows, split, zeros)
 from .quadrature import N_POWERS, CarrierRule, channels
 
 #: Negligible exponential cutoff for skipping inactive high empty bands (exp(-36) ~ 2.3e-16 < 1e-15).
@@ -216,9 +216,32 @@ class StoredBands:
     """The orbitals of one ground state as rows, and the two operators."""
 
     def __init__(self, prep):
+        from common.host_spill import safe_delete
         self.prep, self.mesh = prep, prep.mesh
         self.spheres = spheres = read_spheres(prep.wfn, prep.meta)
-        self.bands = self.load(0, prep.levels.n_stored)
+        n_stored = prep.levels.n_stored
+        raw_rows = load_orbital_rows(prep.wfn, spheres, (0, n_stored), self.mesh)
+        gauged = build_real_gamma_gauge(
+            raw_rows, prep.energy, n_stored, spheres, prep.wfn, self.mesh, n_occ=prep.n_occ,
+        )
+        if gauged is not None:
+            rows_rot, self.gauge = gauged
+            safe_delete(raw_rows)
+            self.real_gamma = True
+            self.bands = make_real_gamma_orbitals(rows_rot, spheres, prep.energy, 0, n_stored, prep.meta, self.mesh)
+        else:
+            self.gauge = None
+            self.real_gamma = False
+            nb_padded = int(raw_rows.shape[1])
+            last = np.minimum(np.arange(nb_padded), n_stored - 1)
+            self.bands = Orbitals(
+                raw_rows,
+                at_points(raw_rows, spheres, prep.meta, self.mesh),
+                np.asarray(prep.energy, float)[:, last],
+                0,
+                n_stored,
+                None if spheres.partner is None else split(raw_rows, everywhere(spheres.partner, self.mesh), self.mesh),
+            )
         self.occupied = self.load(0, prep.n_occ)
         self.by_point = collectives.transpose_xy(self.bands.points, self.mesh)
         self.frame, potentials = prep.frame.all_q(0), prep.potentials
@@ -237,8 +260,10 @@ class StoredBands:
         self.wide = max(1, int(0.1 * prep.device_budget / fields))
 
     def load(self, first: int, stop: int) -> Orbitals:
-        return load_orbitals(self.prep.wfn, self.spheres, self.prep.energy, (first, stop), self.prep.meta,
-                             self.mesh)
+        return load_orbitals(
+            self.prep.wfn, self.spheres, self.prep.energy, (first, stop), self.prep.meta, self.mesh,
+            gauge=getattr(self, "gauge", None),
+        )
 
     def act(
         self, halves, outer: Outer, f, g, table, *,
@@ -281,11 +306,18 @@ class StoredBands:
         chunk = max(1, min(per_rank, room * 5 * self.chunk // n))
         wide = chunk * max(1, min(-(-per_rank // chunk), room * self.wide // (len(halves) * chunk)))
 
+        bands_rg = bool(getattr(bands, "real_gamma", False))
+        occ_rg = bool(getattr(self.occupied, "real_gamma", False))
+        outer_rg = bool(getattr(outer.orbitals, "real_gamma", False))
         f_weights = [everywhere(outer.orbitals.pad(np.conj(x))[:, None], mesh) for x in f]
         g_weights = [everywhere(bands.pad(x)[:, :n_active][:, None], mesh) for x in g]
         if cut_sums:
             bands_rows = slice_rows(bands.rows, n_active, mesh)
-            bands_split = slice_rows(bands.split, 2 * n_active, mesh) if (real and bands.split is not None) else None
+            split_mult = 1 if bands_rg else 2
+            bands_split = (
+                slice_rows(bands.split, split_mult * n_active, mesh)
+                if (real and bands.split is not None) else None
+            )
             bands_by_point = slice_face_axis(self.by_point, 2, n_active, mesh)
             bands_points = slice_face_axis(bands.points, 1, n_active, mesh) if cut_spread else bands.points
         else:
@@ -293,16 +325,21 @@ class StoredBands:
                 bands.rows, bands.split, self.by_point, bands.points,
             )
 
-        def sums(rows_arr, split_arr, by_point, weights_dev):
+        def sums(rows_arr, split_arr, by_point, weights_dev, is_real_orb: bool):
             """``sum_n conj(psi_n(mu) weight_n) psi_n`` for every weight as rows, one per point."""
             if real:
-                return combine_all([parts(by_point * x.real, 2, mesh) for x in weights_dev], split_arr, mesh)
+                mats = (
+                    [by_point * x.real for x in weights_dev]
+                    if is_real_orb
+                    else [parts(by_point * x.real, 2, mesh) for x in weights_dev]
+                )
+                return combine_all(mats, split_arr, mesh)
             return combine_all([by_point * x for x in weights_dev], rows_arr, mesh, conj=True)
 
-        def spread(points_arr, x):
+        def spread(points_arr, x, is_real_orb: bool):
             """``sum_mu psi_n(mu) x_mu``."""
             points = cut(points_arr, 2)
-            return combine(parts(points, 1, mesh) if real else points, x, mesh)
+            return combine(points if (is_real_orb or not real) else parts(points, 1, mesh), x, mesh)
         try:
             for start in range(0, per_rank, chunk):
                 count, inside = min(chunk, per_rank - start), start % wide
@@ -320,13 +357,15 @@ class StoredBands:
                     inner, final = cut(outer.by_point, 1), cut(bands_by_point, 1)
                 t, y = self.convolution(
                     [piece(x, inside, count, mesh) for x in potentials],
-                    sums(outer.orbitals.rows, outer.orbitals.split, inner, f_weights),
-                    sums(bands_rows, bands_split, final, g_weights),
+                    sums(outer.orbitals.rows, outer.orbitals.split, inner, f_weights, outer_rg),
+                    sums(bands_rows, bands_split, final, g_weights, bands_rg),
                     table,
                     trs_spinor=trs_spinor,
                 )
-                found = ([(spread(bands_points, x), spread(self.occupied.points, x)) for x in t],
-                         [spread(outer.orbitals.points, x) for x in y])
+                found = (
+                    [(spread(bands_points, x, bands_rg), spread(self.occupied.points, x, occ_rg)) for x in t],
+                    [spread(outer.orbitals.points, x, outer_rg) for x in y],
+                )
                 total = found if total is None else jax.tree.map(jnp.add, total, found)
         finally:
             if cut_sums:
@@ -336,7 +375,16 @@ class StoredBands:
                 safe_delete_owned(bands_by_point, self.by_point)
                 if cut_spread:
                     safe_delete_owned(bands_points, bands.points)
-        return jax.tree.map(lambda x: join(x, self.opposite[0], mesh), total) if real else total
+        if not real:
+            return total
+        t_list, y_list = total
+        to_b = complex_rows if bands_rg else join
+        to_o = complex_rows if occ_rg else join
+        to_out = complex_rows if outer_rg else join
+        return (
+            [(to_b(a, self.opposite[0], mesh), to_o(b, self.opposite[0], mesh)) for a, b in t_list],
+            [to_out(c, self.opposite[0], mesh) for c in y_list],
+        )
 
     def _potentials(self, halves, real: bool) -> list:
         """``sum_nu conj(half[mu, nu]) F_nu`` for every ``half``: real rows if they are real, else complex ones."""

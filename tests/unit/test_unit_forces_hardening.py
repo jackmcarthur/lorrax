@@ -970,3 +970,298 @@ def test_regime_gated_wide_gap_frequencies(monkeypatch):
         work = energies.Workspace.of(prep_stub, n_nu=0)
         assert len(work.rule.nu) == want_n, f"Workspace.of gap={g_ev} frac={frac}: got {len(work.rule.nu)}, want {want_n}"
         assert work.rule.frequency_error < 1.0e-2
+
+
+# ---------------------------------------------------------------------------
+# Wave 2A Speedup #6: Real gauge at Gamma for scalar orbitals
+# ---------------------------------------------------------------------------
+
+def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x2):
+    """Speedup #6: real Gamma gauge (3-fold complex multiplet + BSE Kernel + MeanField + Closure) invariant < 1e-11."""
+    from common.fft_helpers import SphereBoxPlan
+    from gw import band_tail_electrons as bte, band_tail_fields as btf, band_tail_moments as btm
+    from gw.band_tail_orbitals import sharded_projectors_from_host
+    from gw.forces import closure, energies
+
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(206)
+    grid = (7, 7, 7)
+    n_r = int(np.prod(grid))
+    # 9-point 2D plane-wave sphere (closed under G -> -G)
+    g_base = np.array([[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)], dtype=np.int32)
+    n_g = len(g_base)
+    g = g_base[None]
+    live = np.ones((1, n_g), bool)
+    k_crys = np.zeros((1, 3), dtype=np.float64)
+    partner = pw.partners(k_crys, g, live, grid)
+    assert partner is not None
+
+    # Build a real symmetric Hamiltonian in the real-space (even-in-G) basis with:
+    # - 1 non-degenerate band (0)
+    # - 3-fold degenerate occupied multiplet (bands 1, 2, 3) -- crosses rank 0/1 boundary on 2x2 mesh!
+    # - 3-fold degenerate conduction multiplet (bands 4, 5, 6) -- crosses rank 1/2 boundary!
+    # - 2-fold degenerate upper multiplet (bands 7, 8)
+    # Construct orthonormal real-space plane-wave basis (9 x 9 unitary transform from real -> G-even)
+    basis_real = np.zeros((n_g, n_g), dtype=np.complex128)
+    used = np.zeros(n_g, dtype=bool)
+    col = 0
+    for idx_g in range(n_g):
+        if used[idx_g]:
+            continue
+        p_g = int(partner[0, idx_g])
+        if p_g == idx_g:
+            basis_real[col, idx_g] = 1.0
+            used[idx_g] = True
+            col += 1
+        else:
+            basis_real[col, idx_g] = 1.0 / np.sqrt(2.0)
+            basis_real[col, p_g] = 1.0 / np.sqrt(2.0)
+            basis_real[col + 1, idx_g] = 1.0j / np.sqrt(2.0)
+            basis_real[col + 1, p_g] = -1.0j / np.sqrt(2.0)
+            used[idx_g] = used[p_g] = True
+            col += 2
+    assert col == n_g
+    q_orth, _ = np.linalg.qr(rng.normal(size=(n_g, n_g)))
+    c_real_ref = q_orth @ basis_real                                # rows satisfy c(-G) = conj(c(G))
+    np.testing.assert_allclose(c_real_ref, np.conj(c_real_ref[:, partner[0]]), atol=1e-14)
+    np.testing.assert_allclose(c_real_ref @ c_real_ref.conj().T, np.eye(n_g), atol=1e-14)
+
+    n_b, n_occ = n_g, 4
+    evals = np.array([[-0.9, -0.35, -0.35, -0.35, 0.25, 0.25, 0.25, 1.1, 1.1]], dtype=np.float64)
+
+    # Scramble every degenerate multiplet by a random COMPLEX unitary matrix (simulating arbitrary WFN gauge)
+    u_scr = np.eye(n_b, dtype=np.complex128)
+    for lo, hi in ((0, 1), (1, 4), (4, 7), (7, 9)):
+        u_blk, _ = np.linalg.qr(_random(rng, hi - lo, hi - lo))
+        u_scr[lo:hi, lo:hi] = u_blk
+    c_complex = (u_scr @ c_real_ref)[None]                          # (1, 9, 9) complex WFN gauge
+    # Confirm raw WFN orbitals are genuinely NOT real in r-space
+    assert float(np.max(np.abs(c_complex - np.conj(c_complex[:, :, partner[0]])))) > 0.2
+
+    # 1. Negative gating controls: spinors, non-Gamma, trs_holds=False, broken TRS -> None
+    spheres_gamma = pw.Spheres(grid, (1, 1, 1), k_crys, np.array([0]), g, live, partner, spins=1)
+    rows_pad = np.pad(c_complex, ((0, 0), (0, 3), (0, 0)))          # pad 9 -> 12 (multiple of 4 ranks)
+    rows_dev = _rows(rows_pad, mesh)
+    assert pw.build_real_gamma_gauge(rows_dev, evals, n_b, spheres_gamma, NS(trs_holds=False), mesh) is None
+    sp_spinor = pw.Spheres(grid, (1, 1, 1), k_crys, np.array([0]), g, live, None, spins=2)
+    assert pw.build_real_gamma_gauge(rows_dev, evals, n_b, sp_spinor, NS(trs_holds=True), mesh) is None
+    sp_non_g = pw.Spheres(grid, (1, 1, 1), np.array([[0.5, 0.0, 0.0]]), np.array([0]), g, live, partner, spins=1)
+    assert pw.build_real_gamma_gauge(rows_dev, evals, n_b, sp_non_g, NS(trs_holds=True), mesh) is None
+    # Truncated multiplet (count=6 splits the 3-fold multiplet [4, 7)): fails realness -> clean None fallback
+    assert pw.build_real_gamma_gauge(rows_dev, evals, 6, spheres_gamma, NS(trs_holds=True), mesh, n_occ=n_occ) is None
+
+    # 2. Positive real-gauge construction on full multiplet-closed spectrum
+    built = pw.build_real_gamma_gauge(rows_dev, evals, n_b, spheres_gamma, NS(trs_holds=True), mesh, n_occ=n_occ)
+    assert built is not None
+    rows_rot_dev, gauge = built
+    rows_rot_np = np.asarray(rows_rot_dev)[:, :n_b]
+    # Verify exact realness psi(-G) = psi*(G) < 1e-11 and unitarity
+    assert float(np.max(np.abs(rows_rot_np - np.conj(rows_rot_np[:, :, partner[0]])))) < 1e-12
+    np.testing.assert_allclose(rows_rot_np[0] @ rows_rot_np[0].conj().T, np.eye(n_b), atol=1e-13)
+
+    # 3. Verify StoredBands real-gauge vs complex-gauge invariance on stored-bands backward pass
+    n_mu = 16
+    r_idx = np.stack(np.meshgrid(np.arange(4), np.arange(4), [0], indexing="ij"), -1).reshape(-1, 3).astype(np.int32)
+    meta = NS(
+        nkx=1, nky=1, nkz=1, fft_grid=grid,
+        mu_basis=NS(
+            lattice=grid, packed_indices=r_idx, canonical_indices=r_idx,
+            active_mask=np.ones(n_mu, dtype=np.float64),
+        ),
+    )
+    wfn_rg = NS(
+        trs_holds=True, nspinor=1,
+        kvecs=lambda k="full_bz": k_crys,
+        gvecs=lambda k="full_bz": g,
+        ngk_valid=lambda k="full_bz": np.array([n_g]),
+        load=lambda *, bands, k="full_bz", sharding=None: c_complex[:, bands[0]:bands[1], None, :],
+    )
+    wfn_cplx = NS(**{**wfn_rg.__dict__, "trs_holds": False})
+
+    # Real fields at Gamma satisfying F(-G) = conj(F(G))
+    f_raw = _random(rng, 1, n_mu, n_g)
+    f_even = 0.5 * (f_raw + np.conj(f_raw[:, :, partner[0]]))
+    fields_real_rows = _rows(f_even.real - f_even.imag, mesh)
+    frame_real = _face(rng.normal(size=(1, n_mu, n_mu)), mesh)
+    z_mat = _hermitian(rng, 1, 7, n_mu, n_mu).real
+
+    def _make_stored(wfn_obj):
+        prep = NS(
+            mesh=mesh, wfn=wfn_obj, meta=meta, energy=evals, n_occ=n_occ, n_mu=n_mu, n_q=1,
+            levels=NS(n_stored=n_b), even=True, device_budget=1e9, fields=fields_real_rows,
+            frame=NS(all_q=lambda row: frame_real),
+            potentials=NS(q=k_crys, g=np.moveaxis(g, 1, 2), live=live),
+        )
+        return bands.StoredBands(prep)
+
+    sb_rg = _make_stored(wfn_rg)
+    sb_cx = _make_stored(wfn_cplx)
+    assert sb_rg.real_gamma is True and sb_cx.real_gamma is False
+    assert sb_rg.bands.points.dtype == jnp.float64 and sb_rg.by_point.dtype == jnp.float64
+    assert sb_rg.occupied.points.dtype == jnp.float64
+    # split has n real rows instead of 2*n!
+    assert sb_rg.bands.split.shape == (1, 12, n_g) and sb_cx.bands.split.shape == (1, 24, n_g)
+    assert sb_rg.occupied.split.shape == (1, 4, n_g) and sb_cx.occupied.split.shape == (1, 8, n_g)
+
+    # Test real-time AND complex-time terms in Backward.add; compare basis-invariant <n|dH|chi_n> + 2 Re <dn|open_n>
+    d_real_op = 0.5 * (rng.normal(size=(n_g, n_g)) + rng.normal(size=(n_g, n_g)).T)
+    d_ham = (basis_real.conj().T @ d_real_op @ basis_real)[None]    # Hermitian perturbation in G-space
+    mats = NS(all_q=lambda ch: _face(z_mat[:, ch], mesh))
+    terms = [*bands.response_terms(evals, n_occ, [0.7j, 1.1 + 0.4j]),
+             *bands.power_terms(evals, (np.arange(n_b) < n_occ) + 0.0 * evals, 3)]
+
+    def _eval_stored_slope(sb):
+        bk, out = bands.Backward(sb), bands.Outer(sb.occupied, mesh)
+        bk.add(terms, mats, out)
+        # Invariant 1: sum_n 2 Re <n|dH|chi_n> for bands and occupied
+        val = 0.0
+        for x, o in ((bk, sb.bands), (out, sb.occupied)):
+            chi = np.asarray(bk.rotation(o, x.mixing))[:, :o.count]
+            rows_o = np.asarray(o.rows)[:, :o.count]
+            val += 2.0 * np.vdot(np.einsum("kgh,knh->kng", d_ham, rows_o), chi).real
+        # Invariant 2: outer.open projection onto empty space (gauge-invariant across occupied multiplets)
+        c_o = np.asarray(sb.occupied.rows)[:, :n_occ]
+        c_e = np.asarray(sb.bands.rows)[:, n_occ:n_b]
+        turn = c_e.conj() @ d_ham @ np.swapaxes(c_o, 1, 2)
+        dpsi = np.einsum("kai,kag->kig", turn / (evals[:, None, :n_occ] - evals[:, n_occ:, None]), c_e)
+        val += 2.0 * np.vdot(dpsi, np.asarray(out.open)[:, :n_occ]).real
+        return val
+
+    slope_rg = _eval_stored_slope(sb_rg)
+    slope_cx = _eval_stored_slope(sb_cx)
+    assert abs(slope_cx) > 1e-4
+    assert slope_rg == pytest.approx(slope_cx, rel=1e-11, abs=1e-12)
+
+    # 4. BSE Kernel invariance on the 3-fold degenerate valence [1..3] & conduction [4..6] multiplets
+    k_first, k_stop = 1, 7
+    n_win = k_stop - k_first
+    x_exc = _random(rng, 3, 3)                                      # complex exciton amplitudes (c in 0..2, v in 0..2)
+    x_exc /= np.linalg.norm(x_exc)
+    # Build P = [[P_vv, 0], [0, P_cc]] matching bse_gradient.py conventions
+    dm = np.zeros((1, n_win, n_win), dtype=np.complex128)
+    dm[0, :3, :3] = -(x_exc.conj().T @ x_exc)
+    dm[0, 3:, 3:] = x_exc @ x_exc.conj().T
+    # Arbitrary complex Q_n(mu) = slope in the ORIGINAL unrotated complex WFN gauge
+    q_slope = _random(rng, 1, n_win, n_mu)
+    orb_cx = sb_cx.load(k_first, k_stop)
+    orb_rg = sb_rg.load(k_first, k_stop)
+    # Compute exact virial Re <psi_old_n | opened_old_n> in unrotated WFN gauge
+    kern_raw = Kernel("eg.h5", k_first, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), dm, q_slope, np.zeros((1, n_win)))
+    opened_cx = kern_raw.opened(orb_cx, spheres_gamma, meta.mu_basis, mesh)
+    virial_cx = pw.row_products(orb_cx.rows, opened_cx, mesh)[:, :n_win]
+    kern_cx = Kernel("eg.h5", k_first, 0.5, 0.4, 0.05, 0.05, (1, 1, 1), dm, q_slope, virial_cx)
+    kern_rg = kern_cx.rotated(sb_rg.gauge)
+
+    # Degenerate-averaged weights own_w (matching driver.read_weights -> energies._finish_carriers)
+    own_w = np.zeros((1, orb_cx.rows.shape[1]), dtype=np.float64)
+    own_w[0, 0:3] = np.mean(np.diag(dm[0, 0:3, 0:3]).real)
+    own_w[0, 3:6] = np.mean(np.diag(dm[0, 3:6, 3:6]).real)
+
+    out_k_cx, out_k_rg = bands.Outer(orb_cx, mesh), bands.Outer(orb_rg, mesh)
+    work_cx = NS(prep=NS(mesh=mesh, meta=meta), stored=sb_cx)
+    work_rg = NS(prep=NS(mesh=mesh, meta=meta), stored=sb_rg)
+    energies._follow_kernel(work_cx, kern_cx, out_k_cx, own_w)
+    energies._follow_kernel(work_rg, kern_rg, out_k_rg, own_w)
+
+    def _eval_kernel_force(sb, orb, out_k):
+        bk = bands.Backward(sb)
+        half = np.asarray(orb.rows)[:, :orb.count] * (0.5 * own_w[:, :orb.count, None])
+        chi = half + np.asarray(bk.rotation(orb, out_k.mixing))[:, :orb.count]
+        rows_o = np.asarray(orb.rows)[:, :orb.count]
+        # Contribution 1: diagonal + mixing within [k_first, k_stop)
+        val = 2.0 * np.vdot(np.einsum("kgh,knh->kng", d_ham, rows_o), chi).real
+        # Contribution 2: open_n projected onto bands outside [k_first, k_stop) (bands 0, 7, 8)
+        all_rows = np.asarray(sb.bands.rows)[:, :n_b]
+        out_idx = [0, 7, 8]
+        c_out = all_rows[:, out_idx]
+        turn = c_out.conj() @ d_ham @ np.swapaxes(rows_o, 1, 2)
+        e_win = evals[:, k_first:k_stop]
+        e_out = evals[:, out_idx]
+        dpsi = np.einsum("kai,kag->kig", turn / (e_win[:, None, :] - e_out[:, :, None]), c_out)
+        val += 2.0 * np.vdot(dpsi, np.asarray(out_k.open)[:, :orb.count]).real
+        return val
+
+    kf_cx = _eval_kernel_force(sb_cx, orb_cx, out_k_cx)
+    kf_rg = _eval_kernel_force(sb_rg, orb_rg, out_k_rg)
+    assert abs(kf_cx) > 1e-4
+    assert kf_rg == pytest.approx(kf_cx, rel=1e-11, abs=1e-12)
+
+    # 5. MeanField.psi (float64) + MeanField.on + MeanField.density invariance
+    plan = SphereBoxPlan.from_gvecs_3d(g, grid, mask=live)
+    flat = np.ravel_multi_index(tuple(np.moveaxis(g % np.asarray(grid), -1, 0)), grid)
+    idx_dev = pw.everywhere(plan.compact_box_index_np(flat).astype(np.int32), mesh)
+    to_grid, times, dens_fn = meanfield._grid_programs(mesh, plan)
+    v_loc = rng.normal(size=n_r)
+    mf_rg = object.__new__(meanfield.MeanField)
+    mf_rg.mesh, mf_rg.plan, mf_rg.index, mf_rg.occupied = mesh, plan, idx_dev, sb_rg.occupied
+    mf_rg.to_grid, mf_rg.times, mf_rg._density = to_grid, times, dens_fn
+    mf_rg.put = lambda x: pw.everywhere(x, mesh)
+    mf_rg._partner = pw.everywhere(partner, mesh)
+    mf_rg.psi = meanfield._to_grid_real_gamma_program(mesh, plan)(sb_rg.occupied.rows, idx_dev)
+    assert mf_rg.psi.dtype == jnp.float64
+
+    mf_cx = object.__new__(meanfield.MeanField)
+    mf_cx.mesh, mf_cx.plan, mf_cx.index, mf_cx.occupied = mesh, plan, idx_dev, sb_cx.occupied
+    mf_cx.to_grid, mf_cx.times, mf_cx._density = to_grid, times, dens_fn
+    mf_cx.put = lambda x: pw.everywhere(x, mesh)
+    mf_cx._partner = None
+    mf_cx.psi = to_grid(sb_cx.occupied.rows, idx_dev)
+    assert mf_cx.psi.dtype == jnp.complex128
+
+    # Occupied density and <occ|v_loc|occ> are strictly gauge-invariant!
+    rho_rg = mf_rg.density(sb_rg.occupied, sb_rg.occupied.rows)
+    rho_cx = mf_cx.density(sb_cx.occupied, sb_cx.occupied.rows)
+    np.testing.assert_allclose(rho_rg, rho_cx, atol=1e-13)
+    vpsi_rg = mf_rg.on(v_loc, sb_rg.occupied)
+    vpsi_cx = mf_cx.on(v_loc, sb_cx.occupied)
+    # Rotating vpsi_cx by M_occ must match vpsi_rg to 1e-13!
+    m_occ = sb_rg.gauge.submatrix(0, n_occ)
+    np.testing.assert_allclose(np.asarray(vpsi_rg)[:, :n_occ], np.einsum("mn,kng->kmg", m_occ, np.asarray(vpsi_cx)[:, :n_occ]), atol=1e-13)
+
+    # 6. Closure real-gamma pull parity against bte.closure_orbital_pull (with ShardedProjectors + atoms!)
+    n_at, n_s, n_beta, rank = 2, 5, 2, 3
+    at_idx = np.stack([rng.choice(n_r, size=n_s, replace=False) for _ in range(n_at)]).astype(np.int32)
+    at_pos = rng.uniform(0.0, 1.0, size=(n_at, n_s, 3))
+    at_beta = rng.normal(size=(n_at, n_beta, n_s))
+    at_coup = rng.normal(size=(n_at, 1, 1, n_beta, n_beta)) + 0.0j
+    at_coup = 0.5 * (at_coup + np.swapaxes(at_coup, -1, -2))
+    at_cnt = np.full(n_at, n_s, dtype=np.int32)
+    at_bas = rng.normal(size=(n_at, n_s, rank))
+    proj_sh = sharded_projectors_from_host(at_idx, at_pos, at_beta, at_coup, at_cnt, mesh=mesh)
+    cart_np = np.eye(3, dtype=np.float64) * 1.1
+    ham = btm.Hamiltonian(
+        pw.everywhere(btm.box_momenta_device(grid, cart_np), mesh),
+        pw.everywhere(cart_np, mesh),
+        pw.everywhere(rng.normal(size=grid), mesh),
+        proj_sh,
+    )
+    atoms_dev = btf.Atoms(pw.everywhere(at_idx, mesh), pw.everywhere(at_pos, mesh), pw.everywhere(at_bas, mesh), None)
+    b_dev = pw.everywhere(rng.normal(size=(n_at, 3 * n_beta, n_s)), mesh)
+    c_raw = rng.normal(size=(n_at, 3, 1, 1, 3 * n_beta, 3 * n_beta))
+    c_dev = pw.everywhere(0.5 * (c_raw + np.swapaxes(c_raw, -1, -2)), mesh)
+    half_dev = pw.everywhere(rng.normal(size=(n_at, n_s, 3, rank)), mesh)
+    table_dev = pw.everywhere(rng.normal(size=(btm.N_LEFT, btm.N_ORB, n_r)), mesh)
+    e_dev = pw.everywhere(sb_rg.occupied.energy, mesh)
+    w_dev = pw.everywhere(np.array([[0.3, 0.25, 0.25, 0.25]]), mesh)  # uniform on degenerate multiplet [1..3]
+    e_ref_dev = pw.everywhere(np.float64(0.0), mesh)
+
+    (op_rg, sl_rg), parts_rg = closure._closure_orbital_pull_real_gamma(
+        mesh, sb_rg.occupied.rows, idx_dev, pw.everywhere(partner, mesh), e_dev, w_dev, ham,
+        table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref_dev, plan=plan, with_table=True,
+    )
+    (op_cx, sl_cx), parts_cx = bte.closure_orbital_pull(
+        mesh, sb_cx.occupied.rows, idx_dev, pw.everywhere(k_crys, mesh), e_dev, w_dev, ham,
+        table_dev, half_dev, atoms_dev, b_dev, c_dev, e_ref_dev, plan=plan, with_table=True,
+    )
+    # Parameter gradients (v_bar, beta_bar, b_bar, c_bar) and scalar value are strictly gauge-invariant!
+    for p_rg, p_cx in zip(parts_rg, parts_cx, strict=True):
+        np.testing.assert_allclose(np.asarray(p_rg), np.asarray(p_cx), rtol=1e-11, atol=1e-11)
+    # Orbital gradients (opened, slope) transform covariantly by M_occ!
+    np.testing.assert_allclose(
+        np.asarray(op_rg)[:, :n_occ], np.einsum("mn,kng->kmg", m_occ, np.asarray(op_cx)[:, :n_occ]),
+        rtol=1e-11, atol=1e-11,
+    )
+    np.testing.assert_allclose(
+        np.asarray(sl_rg)[:, :n_occ], np.einsum("mn,kng->kmg", m_occ, np.asarray(sl_cx)[:, :n_occ]),
+        rtol=1e-11, atol=1e-11,
+    )

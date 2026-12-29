@@ -13,14 +13,16 @@ So the kernel costs no pass of its own.  Theory: docs/theory/exciton-forces.md.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 from jax.sharding import NamedSharding
 
+from ..band_tail_crystal import here
 from .planewaves import FACE, REP, ROWS, Orbitals, Spheres, _compiled, everywhere, from_points
 from .preparation import Preparation, Stack
 
@@ -39,10 +41,33 @@ class Kernel:
     density_matrix: np.ndarray          # (n_k, n, n): dOmega = sum P[m, n] <n|dH|m>
     slope: np.ndarray                   # (n_k, n, mu): Q, points as in the centroid file, components fastest
     virial: np.ndarray                  # (n_k, n): Re <psi_n|Q_n>
+    gauge_m: np.ndarray | None = None   # optional (n, n) unitary row rotation M applied to (slope, density_matrix)
 
     @property
     def stop(self) -> int:
         return self.first + self.density_matrix.shape[1]
+
+    def rotated(self, gauge) -> "Kernel":
+        """Rotate ``density_matrix`` (``M^* P M^T = U^H P U``) and ``slope`` (``M Q``) into ``gauge``'s real basis."""
+        if not gauge.is_closed(self.first, self.stop):
+            raise ValueError(
+                f"GATE exciton_gradient_orbitals: got: BSE window [{self.first}, {self.stop}) splitting a "
+                "degenerate Gamma multiplet; want: multiplet-closed BSE window; why: rotating a partial "
+                "multiplet requires slopes for the omitted partners; fix: align nval/ncond to closed multiplets."
+            )
+        m = gauge.submatrix(self.first, self.stop)
+        dm_rot = np.einsum("ma,kab,nb->kmn", m.conj(), self.density_matrix, m)
+        slope_rot = np.einsum("ma,kap->kmp", m, self.slope)
+        return replace(self, density_matrix=dm_rot, slope=slope_rot, gauge_m=m)
+
+    def virial_from_overlaps(self, orbitals: Orbitals, r_face, mesh) -> np.ndarray:
+        """``Re <psi_old_n | opened_old_n>`` recovered from rotated ``r = <psi_new | opened_new>``."""
+        n_orb = int(orbitals.rows.shape[1])
+        m_pad = np.zeros((n_orb, n_orb), dtype=np.complex128)
+        lo = self.first - orbitals.first
+        hi = lo + int(self.gauge_m.shape[0])
+        m_pad[lo:hi, lo:hi] = self.gauge_m
+        return np.asarray(here(_rotated_virial_program(mesh)(r_face, everywhere(m_pad, mesh))))
 
     def on_rows(self, orbitals: Orbitals, values, axis: int) -> np.ndarray:
         """An axis of the window as an axis of rows of ``orbitals``, which hold the whole window."""
@@ -90,6 +115,22 @@ class Kernel:
         finally:
             safe_delete(dq)
         return out
+
+
+@lru_cache(maxsize=2)
+def _rotated_virial_program(mesh):
+    """``Re diag(M^T r M^*)`` on a distributed ``FACE`` overlap matrix ``r``."""
+    from lxkit import ordered_psum
+
+    def local(r, m_pad):
+        nx, ny = int(r.shape[1]), int(r.shape[2])
+        ix, iy = lax.axis_index("x") * nx, lax.axis_index("y") * ny
+        m_x = lax.dynamic_slice_in_dim(m_pad, ix, nx, axis=0)
+        m_y = lax.dynamic_slice_in_dim(m_pad, iy, ny, axis=0)
+        part = jnp.einsum("an,kab,bn->kn", m_x, r, jnp.conj(m_y)).real
+        return ordered_psum(part, ("x", "y"))
+
+    return _compiled(mesh, local, (FACE, REP), REP)
 
 
 @lru_cache(maxsize=4)
