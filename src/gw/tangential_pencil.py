@@ -8,6 +8,8 @@ concatenation and a + a^H of face-sharded operands come out replicated.
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -158,6 +160,39 @@ def _subtract(x, y):
     return x - y
 
 
+@lru_cache(maxsize=16)
+def _finite_phase_charge_terms_program(mesh):
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
+    face, row, col, rep = P(None, "x", "y"), P(None, "x"), P(None, "y"), P()
+    rep_sh = NamedSharding(mesh, rep)
+
+    def _local(g_t, a_t, sa_r, sb_c, w_r):
+        s_avg = 0.5 * (sb_c[:, None, :] + jnp.conj(sa_r[:, :, None]))
+        h_t = s_avg * g_t - a_t
+        im_re_loc = jnp.sum(w_r[:, :, None] * (g_t.imag * h_t.real), axis=-2)
+        re_im_loc = jnp.sum(w_r[:, :, None] * (g_t.real * h_t.imag), axis=-2)
+        im_re_y = ordered_psum(im_re_loc, "x")
+        re_im_y = ordered_psum(re_im_loc, "x")
+        ax = im_re_y.ndim - 1
+        return (
+            jax.lax.all_gather(im_re_y, "y", axis=ax, tiled=True),
+            jax.lax.all_gather(re_im_y, "y", axis=ax, tiled=True),
+        )
+
+    return jax.jit(
+        shard_map(
+            _local,
+            mesh=mesh,
+            in_specs=(face, face, row, col, row),
+            out_specs=(rep, rep),
+            check_vma=False,
+        ),
+        out_shardings=(rep_sh, rep_sh),
+    )
+
+
 def _finite_phase_charge_terms(g_sym, a_sym, sa, sb, weights, *, matrix_sharding=None):
     """Contract ``sum_i w_i (Im(G_ij) Re(H_ij), Re(G_ij) Im(H_ij))`` without materializing ``H_ff``.
 
@@ -165,31 +200,10 @@ def _finite_phase_charge_terms(g_sym, a_sym, sa, sb, weights, *, matrix_sharding
     (valid for both non-confluent and confluent blocks, since ``s_col = conj(s_row)`` on
     confluent entries), keeping ``H_ff`` purely register-resident inside the row reduction.
     """
-    from lxkit import ordered_psum
     if matrix_sharding is not None:
-        from jax import shard_map
-        from jax.sharding import PartitionSpec as P
-        face, row, col, rep = P(None, "x", "y"), P(None, "x"), P(None, "y"), P()
-
-        def _local(g_t, a_t, sa_r, sb_c, w_r):
-            s_avg = 0.5 * (sb_c[:, None, :] + jnp.conj(sa_r[:, :, None]))
-            h_t = s_avg * g_t - a_t
-            im_re_loc = jnp.sum(w_r[:, :, None] * (g_t.imag * h_t.real), axis=-2)
-            re_im_loc = jnp.sum(w_r[:, :, None] * (g_t.real * h_t.imag), axis=-2)
-            im_re_y = ordered_psum(im_re_loc, "x")
-            re_im_y = ordered_psum(re_im_loc, "x")
-            return (
-                jax.lax.all_gather(im_re_y, "y", axis=-1, tiled=True),
-                jax.lax.all_gather(re_im_y, "y", axis=-1, tiled=True),
-            )
-
-        return shard_map(
-            _local,
-            mesh=matrix_sharding.mesh,
-            in_specs=(face, face, row, col, row),
-            out_specs=(rep, rep),
-            check_vma=False,
-        )(g_sym, a_sym, sa, sb, weights)
+        return _finite_phase_charge_terms_program(matrix_sharding.mesh)(
+            g_sym, a_sym, sa, sb, weights,
+        )
 
     s_avg = 0.5 * (sb[:, None, :] + jnp.conj(sa[:, :, None]))
     h_val = s_avg * g_sym - a_sym
@@ -198,37 +212,66 @@ def _finite_phase_charge_terms(g_sym, a_sym, sa, sb, weights, *, matrix_sharding
     return im_re, re_im
 
 
-def _infinity_phase_charge_terms(gi, hi, weights, *, matrix_sharding=None):
-    """Contract finite rows ``i`` against infinity columns ``F + k`` via ``G_{i,F+k}=conj(gi_{k,i})``."""
+@lru_cache(maxsize=16)
+def _infinity_phase_charge_terms_program(mesh):
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
     from lxkit import ordered_psum
-    if matrix_sharding is not None:
-        from jax import shard_map
-        from jax.sharding import PartitionSpec as P
-        face, col, rep = P(None, "x", "y"), P(None, "y"), P()
+    face, col, rep = P(None, "x", "y"), P(None, "y"), P()
+    rep_sh = NamedSharding(mesh, rep)
 
-        def _local(gi_t, hi_t, w_c):
-            # G_{i,F+k} = conj(gi_{k,i}), H_{i,F+k} = conj(hi_{k,i}) ->
-            # G.imag * H.real = -gi.imag * hi.real, G.real * H.imag = -gi.real * hi.imag.
-            im_re_loc = -jnp.sum(w_c[:, None, :] * (gi_t.imag * hi_t.real), axis=-1)
-            re_im_loc = -jnp.sum(w_c[:, None, :] * (gi_t.real * hi_t.imag), axis=-1)
-            im_re_x = ordered_psum(im_re_loc, "y")
-            re_im_x = ordered_psum(re_im_loc, "y")
-            return (
-                jax.lax.all_gather(im_re_x, "x", axis=-1, tiled=True),
-                jax.lax.all_gather(re_im_x, "x", axis=-1, tiled=True),
-            )
+    def _local(gi_t, hi_t, w_c):
+        # G_{i,F+k} = conj(gi_{k,i}), H_{i,F+k} = conj(hi_{k,i}) ->
+        # G.imag * H.real = -gi.imag * hi.real, G.real * H.imag = -gi.real * hi.imag.
+        im_re_loc = -jnp.sum(w_c[:, None, :] * (gi_t.imag * hi_t.real), axis=-1)
+        re_im_loc = -jnp.sum(w_c[:, None, :] * (gi_t.real * hi_t.imag), axis=-1)
+        im_re_x = ordered_psum(im_re_loc, "y")
+        re_im_x = ordered_psum(re_im_loc, "y")
+        ax = im_re_x.ndim - 1
+        return (
+            jax.lax.all_gather(im_re_x, "x", axis=ax, tiled=True),
+            jax.lax.all_gather(re_im_x, "x", axis=ax, tiled=True),
+        )
 
-        return shard_map(
+    return jax.jit(
+        shard_map(
             _local,
-            mesh=matrix_sharding.mesh,
+            mesh=mesh,
             in_specs=(face, face, col),
             out_specs=(rep, rep),
             check_vma=False,
-        )(gi, hi, weights)
+        ),
+        out_shardings=(rep_sh, rep_sh),
+    )
+
+
+def _infinity_phase_charge_terms(gi, hi, weights, *, matrix_sharding=None):
+    """Contract finite rows ``i`` against infinity columns ``F + k`` via ``G_{i,F+k}=conj(gi_{k,i})``."""
+    if matrix_sharding is not None:
+        return _infinity_phase_charge_terms_program(matrix_sharding.mesh)(gi, hi, weights)
 
     im_re = -jnp.sum(weights[:, None, :] * (gi.imag * hi.real), axis=-1)
     re_im = -jnp.sum(weights[:, None, :] * (gi.real * hi.imag), axis=-1)
     return im_re, re_im
+
+
+@lru_cache(maxsize=16)
+def _col_inner_face_program(mesh):
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
+    face, rep = P(None, "x", "y"), P()
+    rep_sh = NamedSharding(mesh, rep)
+
+    def _loc(l_t, r_t):
+        loc = jnp.sum(jnp.conj(l_t) * r_t, axis=-2)
+        red = ordered_psum(loc, "x")
+        return jax.lax.all_gather(red, "y", axis=red.ndim - 1, tiled=True)
+
+    return jax.jit(
+        shard_map(_loc, mesh=mesh, in_specs=(face, face), out_specs=rep, check_vma=False),
+        out_shardings=rep_sh,
+    )
 
 
 def pencil_h_diagonal(g_diag, s, q_f, o_f, qi=None, m3qi=None, *, matrix_sharding=None):
@@ -237,24 +280,12 @@ def pencil_h_diagonal(g_diag, s, q_f, o_f, qi=None, m3qi=None, *, matrix_shardin
     Finite columns use ``Re(s_j * diag(G)_j - O_f[:, j]^H Q_f[:, j])``; infinity columns
     (when ``qi`` and ``m3qi`` are provided) use ``Re(2 * Q_inf[:, k]^H (M_3 Q_inf)[:, k])``.
     """
-    from lxkit import ordered_psum
     n_fin = int(q_f.shape[-1])
     s_b = jnp.broadcast_to(s, (q_f.shape[0], n_fin))
 
     def _col_inner(left, right):
         if matrix_sharding is not None:
-            from jax import shard_map
-            from jax.sharding import PartitionSpec as P
-            face, rep = P(None, "x", "y"), P()
-
-            def _loc(l_t, r_t):
-                loc = jnp.sum(jnp.conj(l_t) * r_t, axis=-2)
-                red = ordered_psum(loc, "x")
-                return jax.lax.all_gather(red, "y", axis=-1, tiled=True)
-
-            return shard_map(
-                _loc, mesh=matrix_sharding.mesh, in_specs=(face, face), out_specs=rep, check_vma=False,
-            )(left, right)
+            return _col_inner_face_program(matrix_sharding.mesh)(left, right)
         return jnp.sum(jnp.conj(left) * right, axis=-2)
 
     oq_diag = _col_inner(o_f, q_f)
@@ -424,6 +455,502 @@ def assemble_tangential_pencil(states, infinity, *, matmul, need_h: bool = True,
     # a + a^H would return a replicated [b,side,side] G and H on every rank.
     g, h = hermitian_block(g, gi, gii), hermitian_block(h, hi, hii)
     return hermitian_part(g, mesh=mesh), hermitian_part(h, mesh=mesh), join_columns(output, oi)
+
+
+# ---- Real float64 unitary pairing for TRS-even TRIM q = -q (Speedup #11) ----
+
+
+def _interleave_real_pair_tile(x):
+    """Map complex tile ``[b, n, w]`` to float64 ``[b, n, 2*w]`` with adjacent ``(sqrt(2) Re, sqrt(2) Im)``."""
+    s2 = jnp.asarray(np.sqrt(2.0), dtype=jnp.float64)
+    re = jnp.real(x).astype(jnp.float64) * s2
+    im = jnp.imag(x).astype(jnp.float64) * s2
+    return jnp.stack((re, im), axis=-1).reshape(x.shape[:-1] + (2 * int(x.shape[-1]),))
+
+
+def interleave_real_pair(x, *, matrix_sharding=None):
+    """Apply unitary pairing ``(X, X*) P = (sqrt(2) Re X, sqrt(2) Im X)`` as adjacent pairs.
+
+    Preserves the ``P(None, 'x', 'y')`` face layout with zero inter-rank communication:
+    each rank interleaves its own local columns so every ``(2k, 2k+1)`` pair stays local.
+    """
+    if matrix_sharding is None:
+        return _interleave_real_pair_tile(x)
+    return on_tiles(_interleave_real_pair_tile, matrix_sharding, (x,))
+
+
+def _apply_real_shift_right_tile(m, sigma, omega, pair):
+    """Right-multiply ``m [b, R, F]`` by block-diagonal ``S_R`` (2x2 ``[[s, w], [-w, s]]`` on pairs)."""
+    b_dim, r_dim, f_dim = m.shape
+    c2 = f_dim // 2
+    m2 = m.reshape(b_dim, r_dim, c2, 2)
+    sc = sigma.reshape(b_dim, c2, 2)
+    wc = omega.reshape(b_dim, c2, 2)
+    pc = pair.reshape(b_dim, c2, 2)[:, :, 0][:, None, :]
+    m0, m1 = m2[:, :, :, 0], m2[:, :, :, 1]
+    s0, s1 = sc[:, None, :, 0], sc[:, None, :, 1]
+    w0 = wc[:, None, :, 0]
+    out0 = jnp.where(pc, s0 * m0 - w0 * m1, s0 * m0)
+    out1 = jnp.where(pc, w0 * m0 + s0 * m1, s1 * m1)
+    return jnp.stack((out0, out1), axis=-1).reshape(b_dim, r_dim, f_dim)
+
+
+def _apply_real_shift_left_tile(z, sigma, omega, pair):
+    """Left-multiply ``z [b, F, W]`` by block-diagonal ``S_R`` (2x2 ``[[s, w], [-w, s]]`` on pairs)."""
+    b_dim, f_dim, w_dim = z.shape
+    r2 = f_dim // 2
+    z2 = z.reshape(b_dim, r2, 2, w_dim)
+    sr = sigma.reshape(b_dim, r2, 2)
+    wr = omega.reshape(b_dim, r2, 2)
+    pr = pair.reshape(b_dim, r2, 2)[:, :, 0][:, :, None]
+    z0, z1 = z2[:, :, 0, :], z2[:, :, 1, :]
+    s0, s1 = sr[:, :, 0][:, :, None], sr[:, :, 1][:, :, None]
+    w0 = wr[:, :, 0][:, :, None]
+    out0 = jnp.where(pr, s0 * z0 + w0 * z1, s0 * z0)
+    out1 = jnp.where(pr, -w0 * z0 + s0 * z1, s1 * z1)
+    return jnp.stack((out0, out1), axis=2).reshape(b_dim, f_dim, w_dim)
+
+
+def apply_real_shift_right(m, sigma, omega, pair, *, matrix_sharding=None):
+    """Compute ``m @ S_R`` in pure ``float64`` on whole matrices or ``P(None, 'x', 'y')`` face tiles."""
+    if matrix_sharding is None:
+        return _apply_real_shift_right_tile(m, sigma, omega, pair)
+    return on_tiles(_apply_real_shift_right_tile, matrix_sharding, (m,), cols=(sigma, omega, pair))
+
+
+def apply_real_shift_left(z_f, sigma, omega, pair, *, matrix_sharding=None):
+    """Compute ``S_R @ z_f`` in pure ``float64`` on whole matrices or ``P(None, 'x', 'y')`` face tiles."""
+    if matrix_sharding is None:
+        return _apply_real_shift_left_tile(z_f, sigma, omega, pair)
+    return on_tiles(_apply_real_shift_left_tile, matrix_sharding, (z_f,), rows=(sigma, omega, pair))
+
+
+def _finite_column_g_real_paired_tile(a, b, derivative, sigma_r, omega_r, pair_r,
+                                      sigma_c, omega_c, pair_c):
+    """Pure ``float64`` Sylvester solver for ``G_R_ff = P^H G_C_ff P`` on local ``(2k, 2k+1)`` tiles.
+
+    Solves ``G_R S_R - S_R^T G_R = A_R - A_R^T`` (using ``-Q_R^T D_R`` on confluent blocks)
+    across all 4 micro-block combinations (real-real, real-pair, pair-real, pair-pair) with
+    zero ``complex128`` temporaries.
+    """
+    b_dim, f_r, f_c = a.shape
+    r2, c2 = f_r // 2, f_c // 2
+    da = (a - b).reshape(b_dim, r2, 2, c2, 2)
+    d = derivative.reshape(b_dim, r2, 2, c2, 2)
+    da00, da01 = da[:, :, 0, :, 0], da[:, :, 0, :, 1]
+    da10, da11 = da[:, :, 1, :, 0], da[:, :, 1, :, 1]
+    d00, d01 = d[:, :, 0, :, 0], d[:, :, 0, :, 1]
+    d10, d11 = d[:, :, 1, :, 0], d[:, :, 1, :, 1]
+
+    sr = sigma_r.reshape(b_dim, r2, 2)
+    wr = omega_r.reshape(b_dim, r2, 2)
+    pr = pair_r.reshape(b_dim, r2, 2)[:, :, 0][:, :, None]
+    sc = sigma_c.reshape(b_dim, c2, 2)
+    wc = omega_c.reshape(b_dim, c2, 2)
+    pc = pair_c.reshape(b_dim, c2, 2)[:, :, 0][:, None, :]
+
+    eps8 = 8.0 * float(jnp.finfo(jnp.float64).eps)
+
+    # Case 1: RR (real row, real col)
+    den_rr = sc[:, None, None, :, :] - sr[:, :, :, None, None]
+    scale_rr = jnp.maximum(
+        1.0,
+        jnp.maximum(jnp.abs(sr[:, :, :, None, None]), jnp.abs(sc[:, None, None, :, :])),
+    )
+    conf_rr = jnp.abs(den_rr) <= eps8 * scale_rr
+    safe_rr = jnp.where(conf_rr, 1.0, den_rr)
+    g_rr = jnp.where(conf_rr, -d, da / safe_rr)
+    g_rr00, g_rr01 = g_rr[:, :, 0, :, 0], g_rr[:, :, 0, :, 1]
+    g_rr10, g_rr11 = g_rr[:, :, 1, :, 0], g_rr[:, :, 1, :, 1]
+
+    # Case 2: RC (real row, complex pair col)
+    sc0 = sc[:, None, :, 0]
+    wc0 = wc[:, None, :, 0]
+    sr0 = sr[:, :, 0][:, :, None]
+    sr1 = sr[:, :, 1][:, :, None]
+    d_rc0, d_rc1 = sc0 - sr0, sc0 - sr1
+    den_rc0 = d_rc0 * d_rc0 + wc0 * wc0
+    den_rc1 = d_rc1 * d_rc1 + wc0 * wc0
+    s_rc0 = jnp.where(den_rc0 > 0.0, den_rc0, 1.0)
+    s_rc1 = jnp.where(den_rc1 > 0.0, den_rc1, 1.0)
+    g_rc00 = (d_rc0 * da00 + wc0 * da01) / s_rc0
+    g_rc01 = (-wc0 * da00 + d_rc0 * da01) / s_rc0
+    g_rc10 = (d_rc1 * da10 + wc0 * da11) / s_rc1
+    g_rc11 = (-wc0 * da10 + d_rc1 * da11) / s_rc1
+
+    # Case 3: CR (complex pair row, real col)
+    wr0 = wr[:, :, 0][:, :, None]
+    sc_0, sc_1 = sc[:, None, :, 0], sc[:, None, :, 1]
+    d_cr0, d_cr1 = sc_0 - sr0, sc_1 - sr0
+    den_cr0 = d_cr0 * d_cr0 + wr0 * wr0
+    den_cr1 = d_cr1 * d_cr1 + wr0 * wr0
+    s_cr0 = jnp.where(den_cr0 > 0.0, den_cr0, 1.0)
+    s_cr1 = jnp.where(den_cr1 > 0.0, den_cr1, 1.0)
+    g_cr00 = (d_cr0 * da00 - wr0 * da10) / s_cr0
+    g_cr10 = (wr0 * da00 + d_cr0 * da10) / s_cr0
+    g_cr01 = (d_cr1 * da01 - wr0 * da11) / s_cr1
+    g_cr11 = (wr0 * da01 + d_cr1 * da11) / s_cr1
+
+    # Case 4: CC (complex pair row, complex pair col)
+    u_da_r, u_da_i = 0.5 * (da00 + da11), 0.5 * (da01 - da10)
+    v_da_r, v_da_i = 0.5 * (da00 - da11), -0.5 * (da01 + da10)
+    u_d_r, u_d_i = 0.5 * (d00 + d11), 0.5 * (d01 - d10)
+    v_d_r, v_d_i = 0.5 * (d00 - d11), -0.5 * (d01 + d10)
+
+    dsig = sc0 - sr0
+    du_i = wc0 + wr0
+    dv_i = wr0 - wc0
+    du_n2 = dsig * dsig + du_i * du_i
+    dv_n2 = dsig * dsig + dv_i * dv_i
+    scale_cc = jnp.maximum(1.0, jnp.maximum(jnp.hypot(sr0, wr0), jnp.hypot(sc0, wc0)))
+    thresh_cc = eps8 * scale_cc
+    conf_u = du_n2 <= thresh_cc * thresh_cc
+    conf_v = dv_n2 <= thresh_cc * thresh_cc
+    safe_u = jnp.where(conf_u, 1.0, du_n2)
+    safe_v = jnp.where(conf_v, 1.0, dv_n2)
+    u_r = jnp.where(conf_u, -u_d_r, (u_da_r * dsig + u_da_i * du_i) / safe_u)
+    u_i = jnp.where(conf_u, -u_d_i, (u_da_i * dsig - u_da_r * du_i) / safe_u)
+    v_r = jnp.where(conf_v, -v_d_r, (v_da_r * dsig + v_da_i * dv_i) / safe_v)
+    v_i = jnp.where(conf_v, -v_d_i, (v_da_i * dsig - v_da_r * dv_i) / safe_v)
+    g_cc00, g_cc01 = u_r + v_r, u_i - v_i
+    g_cc10, g_cc11 = -u_i - v_i, u_r - v_r
+
+    is_cc = pr & pc
+    is_rc = (~pr) & pc
+    is_cr = pr & (~pc)
+
+    def _sel(rr, rc, cr, cc):
+        return jnp.where(is_cc, cc, jnp.where(is_rc, rc, jnp.where(is_cr, cr, rr)))
+
+    g00 = _sel(g_rr00, g_rc00, g_cr00, g_cc00)
+    g01 = _sel(g_rr01, g_rc01, g_cr01, g_cc01)
+    g10 = _sel(g_rr10, g_rc10, g_cr10, g_cc10)
+    g11 = _sel(g_rr11, g_rc11, g_cr11, g_cc11)
+    top = jnp.stack((g00, g01), axis=-1)
+    bot = jnp.stack((g10, g11), axis=-1)
+    return jnp.stack((top, bot), axis=2).reshape(b_dim, f_r, f_c)
+
+
+def _finite_phase_charge_contract_real_paired(g_t, a_t, sr_v, wr_v, pr_v, sc_v, wc_v, pc_v, w_r):
+    b_dim, f_r, f_c = g_t.shape
+    r2 = f_r // 2
+    # H_sym = 0.5 * (G_sym @ S_R + S_R^T @ G_sym) - A_sym (purely local per 2x2 block!)
+    gs = _apply_real_shift_right_tile(g_t, sc_v, wc_v, pc_v)
+    # S_R^T @ G_sym: note S_R^T has -omega in (0,1) and +omega in (1,0), i.e. apply_left with -omega!
+    stg = _apply_real_shift_left_tile(g_t, sr_v, -wr_v, pr_v)
+    h_t = 0.5 * (gs + stg) - a_t
+    g_p = g_t.reshape(b_dim, r2, 2, f_c)
+    h_p = h_t.reshape(b_dim, r2, 2, f_c)
+    w_p = w_r.reshape(b_dim, r2, 2)[:, :, 0][:, :, None]
+    im_re_loc = jnp.sum(w_p * g_p[:, :, 0, :] * h_p[:, :, 1, :], axis=-2)
+    re_im_loc = jnp.sum(w_p * g_p[:, :, 1, :] * h_p[:, :, 0, :], axis=-2)
+    return im_re_loc, re_im_loc
+
+
+@lru_cache(maxsize=16)
+def _finite_phase_charge_terms_real_paired_program(mesh):
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
+    face, row, col, rep = P(None, "x", "y"), P(None, "x"), P(None, "y"), P()
+    rep_sh = NamedSharding(mesh, rep)
+
+    def _sharded(g_t, a_t, sr_v, wr_v, pr_v, sc_v, wc_v, pc_v, w_r):
+        im_re_loc, re_im_loc = _finite_phase_charge_contract_real_paired(
+            g_t, a_t, sr_v, wr_v, pr_v, sc_v, wc_v, pc_v, w_r,
+        )
+        im_re_y = ordered_psum(im_re_loc, "x")
+        re_im_y = ordered_psum(re_im_loc, "x")
+        ax = im_re_y.ndim - 1
+        return (
+            jax.lax.all_gather(im_re_y, "y", axis=ax, tiled=True),
+            jax.lax.all_gather(re_im_y, "y", axis=ax, tiled=True),
+        )
+
+    return jax.jit(
+        shard_map(
+            _sharded,
+            mesh=mesh,
+            in_specs=(face, face, row, row, row, col, col, col, row),
+            out_specs=(rep, rep),
+            check_vma=False,
+        ),
+        out_shardings=(rep_sh, rep_sh),
+    )
+
+
+def _finite_phase_charge_terms_real_paired(
+    g_sym, a_sym, sigma, omega, pair, weights_pair, *, matrix_sharding=None,
+):
+    """Real-paired zero-``H`` finite phase-charge contraction ``sum_{r2} w_{r2} (g0 h1, g1 h0)``."""
+    if matrix_sharding is not None:
+        return _finite_phase_charge_terms_real_paired_program(matrix_sharding.mesh)(
+            g_sym, a_sym, sigma, omega, pair, sigma, omega, pair, weights_pair,
+        )
+    return _finite_phase_charge_contract_real_paired(
+        g_sym, a_sym, sigma, omega, pair, sigma, omega, pair, weights_pair,
+    )
+
+
+def _infinity_phase_charge_contract_real_paired(gi_t, hi_t, w_c):
+    b_dim, r_loc, f_loc = gi_t.shape
+    c2 = f_loc // 2
+    gi_p = gi_t.reshape(b_dim, r_loc, c2, 2)
+    hi_p = hi_t.reshape(b_dim, r_loc, c2, 2)
+    w_p = w_c.reshape(b_dim, c2, 2)[:, :, 0][:, None, :]
+    im_re_loc = jnp.sum(w_p * gi_p[:, :, :, 0] * hi_p[:, :, :, 1], axis=-1)
+    re_im_loc = jnp.sum(w_p * gi_p[:, :, :, 1] * hi_p[:, :, :, 0], axis=-1)
+    return im_re_loc, re_im_loc
+
+
+@lru_cache(maxsize=16)
+def _infinity_phase_charge_terms_real_paired_program(mesh):
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
+    face, col, rep = P(None, "x", "y"), P(None, "y"), P()
+    rep_sh = NamedSharding(mesh, rep)
+
+    def _sharded(gi_t, hi_t, w_c):
+        im_re_loc, re_im_loc = _infinity_phase_charge_contract_real_paired(gi_t, hi_t, w_c)
+        im_re_x = ordered_psum(im_re_loc, "y")
+        re_im_x = ordered_psum(re_im_loc, "y")
+        ax = im_re_x.ndim - 1
+        return (
+            jax.lax.all_gather(im_re_x, "x", axis=ax, tiled=True),
+            jax.lax.all_gather(re_im_x, "x", axis=ax, tiled=True),
+        )
+
+    return jax.jit(
+        shard_map(
+            _sharded,
+            mesh=mesh,
+            in_specs=(face, face, col),
+            out_specs=(rep, rep),
+            check_vma=False,
+        ),
+        out_shardings=(rep_sh, rep_sh),
+    )
+
+
+def _infinity_phase_charge_terms_real_paired(gi, hi, weights_pair, *, matrix_sharding=None):
+    """Real-paired infinity-column phase-charge contraction ``sum_{r2} w_{r2} (gi0 hi1, gi1 hi0)``."""
+    if matrix_sharding is not None:
+        return _infinity_phase_charge_terms_real_paired_program(matrix_sharding.mesh)(
+            gi, hi, weights_pair,
+        )
+    return _infinity_phase_charge_contract_real_paired(gi, hi, weights_pair)
+
+
+def real_pair_states(states, active_finite=None, *, matrix_sharding=None):
+    """Convert TRS-even TRIM complex states into strictly ``float64`` real-paired panels.
+
+    ``states`` is a sequence of ``(s, Q, O, D)`` where each complex support ``s``
+    (``s.imag != 0``) is immediately followed by its conjugate state
+    ``(conj(s), conj(Q), conj(O), conj(D))``, and real-axis supports (``s.imag == 0``)
+    have real ``(Q, O, D)``. Complex pairs are placed first as adjacent ``(2k, 2k+1)``
+    real/imag columns (with ``sqrt(2)`` unitary scaling), followed by real-axis columns,
+    padded if needed so ``F % (2 * p) == 0`` (every ``2x2`` micro-pair stays rank-local).
+
+    Returns ``(q_r, o_r, d_r, sigma, omega, pair, active_r)`` with ``float64`` panels.
+    """
+    p = tile_count(matrix_sharding)
+    b_dim = int(states[0][1].shape[0])
+    n_out = int(states[0][1].shape[1])
+
+    pair_q, pair_o, pair_d = [], [], []
+    pair_sig, pair_omg, pair_flg, pair_act = [], [], [], []
+    real_q, real_o, real_d = [], [], []
+    real_sig, real_omg, real_flg, real_act = [], [], [], []
+
+    col_offset = 0
+    idx = 0
+    while idx < len(states):
+        s0_raw, q0, o0, d0 = states[idx]
+        w0 = int(q0.shape[-1])
+        s0_arr = np.asarray(s0_raw)
+        s0 = complex(s0_arr.flat[0])
+        if abs(s0.imag) > 0.0:
+            if idx + 1 >= len(states):
+                raise ValueError(
+                    "GATE tangential_real_pair: unpaired complex node in real_pair_states"
+                )
+            s1_raw, q1, _, _ = states[idx + 1]
+            s1 = complex(np.asarray(s1_raw).flat[0])
+            if abs(s1 - s0.conjugate()) > 1e-12 * max(1.0, abs(s0)) or int(q1.shape[-1]) != w0:
+                raise ValueError(
+                    "GATE tangential_real_pair: complex line state must be paired with its exact conjugate"
+                )
+            pair_q.append(interleave_real_pair(q0, matrix_sharding=matrix_sharding))
+            pair_o.append(interleave_real_pair(o0, matrix_sharding=matrix_sharding))
+            pair_d.append(interleave_real_pair(d0, matrix_sharding=matrix_sharding))
+            pair_sig.append(jnp.full((b_dim, 2 * w0), float(s0.real), dtype=jnp.float64))
+            pair_omg.append(jnp.full((b_dim, 2 * w0), float(s0.imag), dtype=jnp.float64))
+            pair_flg.append(jnp.ones((b_dim, 2 * w0), dtype=jnp.bool_))
+            if active_finite is not None:
+                a_slice = active_finite[:, col_offset:col_offset + w0]
+                pair_act.append(jnp.repeat(a_slice, 2, axis=-1))
+            col_offset += 2 * w0
+            idx += 2
+        else:
+            real_q.append(_matrix_layout(jnp.real(q0).astype(jnp.float64), matrix_sharding))
+            real_o.append(_matrix_layout(jnp.real(o0).astype(jnp.float64), matrix_sharding))
+            real_d.append(_matrix_layout(jnp.real(d0).astype(jnp.float64), matrix_sharding))
+            real_sig.append(jnp.full((b_dim, w0), float(s0.real), dtype=jnp.float64))
+            real_omg.append(jnp.zeros((b_dim, w0), dtype=jnp.float64))
+            real_flg.append(jnp.zeros((b_dim, w0), dtype=jnp.bool_))
+            if active_finite is not None:
+                real_act.append(active_finite[:, col_offset:col_offset + w0])
+            col_offset += w0
+            idx += 1
+
+    all_q = pair_q + real_q
+    all_o = pair_o + real_o
+    all_d = pair_d + real_d
+    all_sig = pair_sig + real_sig
+    all_omg = pair_omg + real_omg
+    all_flg = pair_flg + real_flg
+    all_act = pair_act + real_act
+
+    total_f = sum(int(a.shape[-1]) for a in all_q)
+    rem = total_f % (2 * p)
+    if rem:
+        pad_w = (2 * p) - rem
+        z_pad = _matrix_layout(jnp.zeros((b_dim, n_out, pad_w), dtype=jnp.float64), matrix_sharding)
+        all_q.append(z_pad)
+        all_o.append(z_pad)
+        all_d.append(z_pad)
+        all_sig.append(jnp.zeros((b_dim, pad_w), dtype=jnp.float64))
+        all_omg.append(jnp.zeros((b_dim, pad_w), dtype=jnp.float64))
+        all_flg.append(jnp.zeros((b_dim, pad_w), dtype=jnp.bool_))
+        if active_finite is not None:
+            all_act.append(jnp.zeros((b_dim, pad_w), dtype=jnp.bool_))
+
+    q_r = _matrix_layout(jnp.concatenate(all_q, axis=-1), matrix_sharding)
+    o_r = _matrix_layout(jnp.concatenate(all_o, axis=-1), matrix_sharding)
+    d_r = _matrix_layout(jnp.concatenate(all_d, axis=-1), matrix_sharding)
+    sigma = jnp.concatenate(all_sig, axis=-1)
+    omega = jnp.concatenate(all_omg, axis=-1)
+    pair = jnp.concatenate(all_flg, axis=-1)
+    active_r = None if active_finite is None else jnp.concatenate(all_act, axis=-1)
+    return q_r, o_r, d_r, sigma, omega, pair, active_r
+
+
+def assemble_tangential_pencil_real_paired(
+    q_r,
+    o_r,
+    d_r,
+    infinity_r,
+    *,
+    sigma,
+    omega,
+    pair,
+    matmul,
+    need_h: bool = False,
+    phase_weights=None,
+    matrix_sharding=None,
+):
+    """Assemble strictly real ``float64`` tangential pencil ``(G_R, H_R_or_meta, O_R)`` at TRIM ``q = -q``.
+
+    Composes multiplicatively with zero-``H``-materialization (``need_h=False``): all
+    finite/infinity GEMMs, Sylvester solves, and outputs run purely in ``float64``, cutting
+    tangential-fit HBM by 50% and GEMM FLOPs by 4x relative to ``complex128``.
+    """
+    p = tile_count(matrix_sharding)
+    n_fin = int(q_r.shape[-1])
+    if n_fin % (2 * p) != 0:
+        raise ValueError(
+            f"GATE tangential_real_pair: got: finite width {n_fin}; want: multiple of 2*p={2 * p}; "
+            "why: every (Re, Im) micro-pair must stay rank-local"
+        )
+    qi, m1qi, m3qi = (
+        _matrix_layout(jnp.real(a).astype(jnp.float64), matrix_sharding)
+        for a in infinity_r
+    )
+    q_r = _matrix_layout(jnp.real(q_r).astype(jnp.float64), matrix_sharding)
+    o_r = _matrix_layout(jnp.real(o_r).astype(jnp.float64), matrix_sharding)
+    d_r = _matrix_layout(jnp.real(d_r).astype(jnp.float64), matrix_sharding)
+    sigma = jnp.asarray(sigma, dtype=jnp.float64)
+    omega = jnp.asarray(omega, dtype=jnp.float64)
+    pair = jnp.asarray(pair, dtype=jnp.bool_)
+
+    a = _matrix_layout(matmul(o_r, q_r, transa="C"), matrix_sharding)
+    b = _matrix_layout(tile_adjoint(a, matrix_sharding), matrix_sharding)
+    derivative = _matrix_layout(matmul(q_r, d_r, transa="C"), matrix_sharding)
+
+    if matrix_sharding is None:
+        g_ff = _finite_column_g_real_paired_tile(
+            a, b, derivative, sigma, omega, pair, sigma, omega, pair,
+        )
+    else:
+        g_ff = _matrix_layout(
+            on_tiles(
+                _finite_column_g_real_paired_tile,
+                matrix_sharding,
+                (a, b, derivative),
+                rows=(sigma, omega, pair),
+                cols=(sigma, omega, pair),
+            ),
+            matrix_sharding,
+        )
+    del derivative
+
+    mesh = None if matrix_sharding is None else matrix_sharding.mesh
+    gi = _matrix_layout(matmul(qi, o_r, transa="C"), matrix_sharding)
+    gii = _matrix_layout(2.0 * matmul(qi, m1qi, transa="C"), matrix_sharding)
+    oi = _matrix_layout(2.0 * m1qi, matrix_sharding)
+    g_full = _matrix_layout(hermitian_block(g_ff, gi, gii), matrix_sharding)
+    g_full = _matrix_layout(hermitian_part(g_full, mesh=mesh), matrix_sharding)
+    o_full = _matrix_layout(join_columns(o_r, oi), matrix_sharding)
+
+    if not need_h:
+        phase_terms = None
+        if phase_weights is not None:
+            g_ff_sym = _matrix_layout(hermitian_part(g_ff, mesh=mesh), matrix_sharding)
+            a_sym = _matrix_layout(0.5 * (a + b), matrix_sharding)
+            im_re_f, re_im_f = _finite_phase_charge_terms_real_paired(
+                g_ff_sym, a_sym, sigma, omega, pair, phase_weights,
+                matrix_sharding=matrix_sharding,
+            )
+            hi_tmp = (
+                apply_real_shift_right(gi, sigma, omega, pair, matrix_sharding=matrix_sharding)
+                - 2.0 * matmul(m1qi, q_r, transa="C")
+            )
+            im_re_i, re_im_i = _infinity_phase_charge_terms_real_paired(
+                gi, hi_tmp, phase_weights, matrix_sharding=matrix_sharding,
+            )
+            phase_terms = (
+                jnp.concatenate((im_re_f, im_re_i), axis=-1),
+                jnp.concatenate((re_im_f, re_im_i), axis=-1),
+            )
+        del a, b, g_ff
+        h_meta = dict(
+            _implicit_h=True,
+            _real_paired=True,
+            q_f=q_r,
+            sigma=sigma,
+            omega=omega,
+            pair=pair,
+            qi=qi,
+            m3qi=m3qi,
+        )
+        if phase_terms is not None:
+            h_meta["phase_terms"] = phase_terms
+        return g_full, h_meta, o_full
+
+    h_ff = _matrix_layout(
+        apply_real_shift_right(g_ff, sigma, omega, pair, matrix_sharding=matrix_sharding) - a,
+        matrix_sharding,
+    )
+    hi = _matrix_layout(
+        apply_real_shift_right(gi, sigma, omega, pair, matrix_sharding=matrix_sharding)
+        - 2.0 * matmul(m1qi, q_r, transa="C"),
+        matrix_sharding,
+    )
+    hii = _matrix_layout(2.0 * matmul(qi, m3qi, transa="C"), matrix_sharding)
+    h_full = _matrix_layout(hermitian_block(h_ff, hi, hii), matrix_sharding)
+    h_full = _matrix_layout(hermitian_part(h_full, mesh=mesh), matrix_sharding)
+    return g_full, h_full, o_full
 
 
 def ordered_infinity_pencil_column(finite, infinity, *, matmul, matrix_sharding=None):

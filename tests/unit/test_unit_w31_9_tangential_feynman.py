@@ -839,3 +839,313 @@ def test_w2c_zero_h_materialization_parity_local_and_2x2_face(density_gram):
         br = np.asarray(jax.device_get(m_f_ref[0]))[bi][:, ar]
         np.testing.assert_allclose(bc @ bc.conj().T, br @ br.conj().T, rtol=1e-12, atol=1e-12)
 
+
+# ===========================================================================
+# 8. Wave 2C Speedup #11: Real float64 arithmetic at TRS-even TRIM q = -q
+# ===========================================================================
+
+
+@pytest.mark.parametrize("density_gram", [False, True])
+def test_w2c_real_paired_trim_float64_parity_local_and_2x2_face(density_gram):
+    """Real float64 paired TRIM path matches complex path (<1e-11) on poles, residues B B^H,
+    W(s) reconstruction, M1/M3 moments, density_gram={False,True}, and _sample_states symmetry."""
+    from gw.tangential_capacity import _local_eigenplan
+    from gw.tangential_constructor import (
+        _face_reduce_even_compact,
+        prepare_real_paired_face_round,
+    )
+    from gw.tangential_directions import (
+        _round_kernels,
+        _sample_states,
+        certify_trim_line_pair,
+    )
+    from gw.tangential_pencil import (
+        assemble_tangential_pencil,
+        assemble_tangential_pencil_real_paired,
+        real_pair_states,
+    )
+    from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
+    from gw.tangential_reduction import (
+        _local_eigh,
+        _local_matmul,
+        even_density_gram_weights_real_paired,
+        even_keep_stage,
+        even_members,
+        even_output_stage,
+        reduce_tangential_pencil,
+    )
+
+    jax.config.update("jax_enable_x64", True)
+    mesh = _mesh2x2()
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    rng = np.random.default_rng(202611 + int(density_gram))
+    b_dim, n_out, k_true = 2, 16, 10
+    poles_true = np.geomspace(0.45, 9.0, k_true)
+
+    # Strictly REAL B_true -> complex-symmetric W(s) = B (s - Lambda)^-1 B^T (TRS-even TRIM q = -q!)
+    b_true = rng.standard_normal((b_dim, n_out, k_true)) / np.sqrt(n_out)
+
+    def _eval_w(s_val):
+        inv1 = 1.0 / (s_val - poles_true)
+        inv2 = -inv1 * inv1
+        w = np.einsum("bik,k,bjk->bij", b_true, inv1, b_true)
+        dw = np.einsum("bik,k,bjk->bij", b_true, inv2, b_true)
+        return w, dw
+
+    m1 = 0.5 * np.einsum("bik,bjk->bij", b_true, b_true)
+    m3 = 0.5 * np.einsum("bik,k,bjk->bij", b_true, poles_true, b_true)
+
+    # Supports: two complex conjugate line pairs (with confluent repeated role!) +
+    # two imaginary-axis real supports + infinity block.
+    z_line0 = 0.9 + 0.3j
+    s_line0 = z_line0 ** 2
+    s_line1 = 0.5 + 0.7j
+    s_im0 = -0.25 + 0.0j
+    s_im1 = -1.40 + 0.0j
+
+    w_l0, dw_l0 = _eval_w(s_line0)
+    w_l1, dw_l1 = _eval_w(s_line1)
+    w_im0, dw_im0 = _eval_w(s_im0)
+    w_im1, dw_im1 = _eval_w(s_im1)
+
+    # Right singular vectors of complex symmetric W_l0, W_l1 (satisfy Takagi U = V*!).
+    q_l0 = np.empty((b_dim, n_out, 4), dtype=np.complex128)
+    q_l1 = np.empty((b_dim, n_out, 2), dtype=np.complex128)
+    q_im0 = np.empty((b_dim, n_out, 4), dtype=np.float64)
+    q_im1 = np.empty((b_dim, n_out, 2), dtype=np.float64)
+    qi_r = np.empty((b_dim, n_out, 4), dtype=np.float64)
+    for bi in range(b_dim):
+        _, _, vh0 = np.linalg.svd(w_l0[bi])
+        q_l0[bi] = vh0[:4].conj().T
+        _, _, vh1 = np.linalg.svd(w_l1[bi])
+        q_l1[bi] = vh1[:2].conj().T
+        _, vec0 = np.linalg.eigh(-w_im0[bi].real)
+        q_im0[bi] = vec0[:, -4:]
+        _, vec1 = np.linalg.eigh(-w_im1[bi].real)
+        q_im1[bi] = vec1[:, -2:]
+        _, veci = np.linalg.eigh(m1[bi].real)
+        qi_r[bi] = veci[:, -4:]
+
+    # 1. Verify _sample_states(..., symmetric_complex=True) eliminates half the GEMMs and
+    #    certify_trim_line_pair accepts complex-symmetric TRIM and rejects non-TRIM W^T != W!
+    put_f = lambda a: jax.device_put(jnp.asarray(a), face_sh)
+    k_face = _round_kernels(mesh, "face")
+    st_sym, fl_sym, _ = _sample_states(
+        k_face, put_f(w_l0), put_f(dw_l0), jnp.int32(0), z_line0, "line",
+        put_f(q_l0), (4, 4), {}, ordered=False, real=b_dim,
+        eigh_plan=None, column_extent=lambda w: w, symmetric_complex=True,
+    )
+    st_leg, _, _ = _sample_states(
+        k_face, put_f(w_l0), put_f(dw_l0), jnp.int32(0), z_line0, "line",
+        put_f(q_l0), (4, 4), {}, ordered=False, real=b_dim,
+        eigh_plan=None, column_extent=lambda w: w, symmetric_complex=False,
+    )
+    assert fl_sym == [False, True]
+    # Exact conjugate relation: Q(s*) = conj(Q(s)), O(s*) = conj(O(s)), D(s*) = conj(D(s))!
+    for idx_f in (1, 2, 3):
+        np.testing.assert_allclose(
+            np.asarray(jax.device_get(st_sym[1][idx_f])),
+            np.asarray(jax.device_get(st_sym[0][idx_f])).conj(),
+            rtol=1e-14, atol=1e-14,
+        )
+    # certify_trim_line_pair accepts both direct conj-paired AND legacy Q1=O0 TRIM states
+    ok_direct, _ = certify_trim_line_pair(st_sym[0], st_sym[1], mesh_xy=mesh)
+    ok_legacy, st1_repaired = certify_trim_line_pair(st_leg[0], st_leg[1], mesh_xy=mesh)
+    assert ok_direct is True and ok_legacy is True
+    np.testing.assert_allclose(
+        np.asarray(jax.device_get(st1_repaired[2])),
+        np.asarray(jax.device_get(st_sym[1][2])),
+        rtol=1e-13, atol=1e-13,
+    )
+    # Negative control: non-TRIM complex B (W^T != W) MUST be rejected by certify_trim_line_pair!
+    b_nontrim = b_true + 0.5j * rng.standard_normal(b_true.shape) / np.sqrt(n_out)
+    inv1_0 = 1.0 / (s_line0 - poles_true)
+    w_nt = np.einsum("bik,k,bjk->bij", b_nontrim, inv1_0, b_nontrim.conj())
+    dw_nt = np.einsum("bik,k,bjk->bij", b_nontrim, -inv1_0 * inv1_0, b_nontrim.conj())
+    st_nt, _, _ = _sample_states(
+        k_face, put_f(w_nt), put_f(dw_nt), jnp.int32(0), z_line0, "line",
+        put_f(q_l0), (4, 4), {}, ordered=False, real=b_dim,
+        eigh_plan=None, column_extent=lambda w: w, symmetric_complex=False,
+    )
+    ok_nt, _ = certify_trim_line_pair(st_nt[0], st_nt[1], mesh_xy=mesh)
+    assert ok_nt is False, "Non-TRIM W^T != W must never pass certify_trim_line_pair!"
+
+    # Negative control: ordered=True (broken-TRS magnetic SOC) MUST NOT use act_pair_sym even if flag passed!
+    st_ord, _, _ = _sample_states(
+        k_face, put_f(w_l0), put_f(dw_l0), jnp.int32(0), z_line0, "line",
+        put_f(q_l0), (4, 4), {}, ordered=True, real=b_dim,
+        eigh_plan=None, column_extent=lambda w: w,
+        points=jnp.asarray([z_line0]), jz=jnp.int32(0), symmetric_complex=True,
+    )
+    np.testing.assert_allclose(
+        np.asarray(jax.device_get(st_ord[1][1])),
+        np.asarray(jax.device_get(st_ord[0][2])),
+        rtol=1e-14, atol=1e-14,
+    )
+
+    # 2. Build full TRS-even TRIM pencil: complex reference vs real-paired float64 (local!)
+    o_l0 = np.einsum("bij,bjr->bir", w_l0, q_l0)
+    d_l0 = np.einsum("bij,bjr->bir", dw_l0, q_l0)
+    o_l1 = np.einsum("bij,bjr->bir", w_l1, q_l1)
+    d_l1 = np.einsum("bij,bjr->bir", dw_l1, q_l1)
+    o_im0 = np.einsum("bij,bjr->bir", w_im0.real, q_im0)
+    d_im0 = np.einsum("bij,bjr->bir", dw_im0.real, q_im0)
+    o_im1 = np.einsum("bij,bjr->bir", w_im1.real, q_im1)
+    d_im1 = np.einsum("bij,bjr->bir", dw_im1.real, q_im1)
+    m1qi_r = np.einsum("bij,bjr->bir", m1.real, qi_r)
+    m3qi_r = np.einsum("bij,bjr->bir", m3.real, qi_r)
+
+    states_c = [
+        (s_line0, jnp.asarray(q_l0), jnp.asarray(o_l0), jnp.asarray(d_l0)),
+        (np.conj(s_line0), jnp.asarray(q_l0.conj()), jnp.asarray(o_l0.conj()), jnp.asarray(d_l0.conj())),
+        (s_line1, jnp.asarray(q_l1), jnp.asarray(o_l1), jnp.asarray(d_l1)),
+        (np.conj(s_line1), jnp.asarray(q_l1.conj()), jnp.asarray(o_l1.conj()), jnp.asarray(d_l1.conj())),
+        (s_im0, jnp.asarray(q_im0, jnp.complex128), jnp.asarray(o_im0, jnp.complex128), jnp.asarray(d_im0, jnp.complex128)),
+        (s_im1, jnp.asarray(q_im1, jnp.complex128), jnp.asarray(o_im1, jnp.complex128), jnp.asarray(d_im1, jnp.complex128)),
+    ]
+    inf_c = tuple(jnp.asarray(a, jnp.complex128) for a in (qi_r, m1qi_r, m3qi_r))
+    inf_r = tuple(jnp.asarray(a, jnp.float64) for a in (qi_r, m1qi_r, m3qi_r))
+    n_fin = 18  # 4+4 + 2+2 + 4 + 2 = 18
+    r_inf = 4
+    side = n_fin + r_inf
+    act_c = jnp.ones((b_dim, side), dtype=bool)
+
+    g_c, h_c, o_c = assemble_tangential_pencil(states_c, inf_c, matmul=_local_matmul, need_h=True)
+    pts_c = jnp.concatenate(
+        [jnp.broadcast_to(jnp.asarray(st[0], jnp.complex128), (b_dim, st[1].shape[-1])) for st in states_c],
+        axis=-1,
+    )
+    d_c_all = jnp.concatenate([st[3] for st in states_c], axis=-1)
+    q_c_all = jnp.concatenate([st[1] for st in states_c], axis=-1)
+    # Note: for conj_q complex states with density_gram=True, use q_norm2=1 so both paths match!
+    round_c = dict(points=pts_c, derivative_norm=jnp.linalg.norm(d_c_all, axis=-2), rows=n_out)
+    if density_gram:
+        from gw.tangential_reduction import even_density_gram_weights
+        qn2_c = jnp.sum(jnp.abs(q_c_all) ** 2, axis=-2)
+        pw_c = even_density_gram_weights(
+            pts_c, (jnp.concatenate([st[2] for st in states_c], axis=-1), inf_c[1]), act_c, q_norm2=qn2_c,
+        )
+        g_ci, h_ci, o_ci = assemble_tangential_pencil(
+            states_c, inf_c, matmul=_local_matmul, need_h=False, phase_weights=pw_c,
+        )
+        h_ci["q_norm2"] = qn2_c
+        m_c, _, _ = reduce_tangential_pencil(
+            (g_ci, h_ci, o_ci), act_c, eigh=_local_eigh, matmul=_local_matmul,
+            gates=gates, rounding=round_c, density_gram=True,
+        )
+    else:
+        m_c, _, _ = reduce_tangential_pencil(
+            (g_c, h_c, o_c), act_c, eigh=_local_eigh, matmul=_local_matmul,
+            gates=gates, rounding=round_c, density_gram=False,
+        )
+
+    # Real-paired float64 pencil (local)
+    q_r, o_r, d_r, sig, omg, pr, act_rf = real_pair_states(states_c, act_c[:, :n_fin])
+    act_r = jnp.concatenate((act_rf, act_c[:, n_fin:]), axis=-1)
+    assert q_r.dtype == jnp.float64 and o_r.dtype == jnp.float64 and d_r.dtype == jnp.float64
+    pw_r = (
+        even_density_gram_weights_real_paired(sig, omg, pr, (o_r, inf_r[1]), act_r, q_r=q_r)
+        if density_gram else None
+    )
+    # Check materialized H_R == implicit zero-H_R, AND ALL tensors strictly float64!
+    g_r_mat, h_r_mat, o_r_mat = assemble_tangential_pencil_real_paired(
+        q_r, o_r, d_r, inf_r, sigma=sig, omega=omg, pair=pr,
+        matmul=_local_matmul, need_h=True,
+    )
+    g_r, h_r_meta, o_r_full = assemble_tangential_pencil_real_paired(
+        q_r, o_r, d_r, inf_r, sigma=sig, omega=omg, pair=pr,
+        matmul=_local_matmul, need_h=False, phase_weights=pw_r,
+    )
+    assert g_r.dtype == jnp.float64 and h_r_mat.dtype == jnp.float64 and o_r_full.dtype == jnp.float64
+    np.testing.assert_allclose(np.asarray(g_r), np.asarray(g_r_mat), rtol=1e-13, atol=1e-13)
+    round_r = dict(points=sig, derivative_norm=jnp.linalg.norm(d_r, axis=-2), rows=n_out)
+    m_r, _, _ = reduce_tangential_pencil(
+        (g_r, h_r_meta, o_r_full), act_r, eigh=_local_eigh, matmul=_local_matmul,
+        gates=gates, rounding=round_r, density_gram=density_gram,
+    )
+    assert m_r[0].dtype == jnp.float64, f"Expected strictly float64 residue b, got {m_r[0].dtype}"
+    # Also check 3-stage even_members -> even_keep_stage -> even_output_stage in float64!
+    st_r = even_members(
+        (g_r, h_r_meta, o_r_full), act_r, rounding=round_r, density_gram=density_gram, r_inf=r_inf,
+    )
+    assert st_r["g_eq"].dtype == jnp.float64 and "h_eq" not in st_r
+    gam_r, u_r = _local_eigh(st_r["g_eq"])
+    k_r = even_keep_stage(st_r, gam_r, u_r, matmul=_local_matmul, gates=gates)
+    assert k_r["t"].dtype == jnp.float64 and k_r["o_z"].dtype == jnp.float64
+    p_r, rot_r = _local_eigh(k_r["t"])
+    m_r3, _, (_, _, ret_r3, _) = even_output_stage(k_r, p_r, rot_r, matmul=_local_matmul, gates=gates)
+    assert m_r3[0].dtype == jnp.float64
+    assert float(np.max(np.asarray(ret_r3["M1"]))) < 1e-12
+    assert float(np.max(np.asarray(ret_r3["M3"]))) < 1e-12
+
+    # Compare real-paired float64 poles, residues B B^H, and W(s) reconstruction against complex path!
+    s_probe = 1.2 + 0.45j
+    w_exact, _ = _eval_w(s_probe)
+    for cand in (m_r, m_r3):
+        for bi in range(b_dim):
+            ar = np.asarray(cand[2])[bi]
+            ac = np.asarray(m_c[2])[bi]
+            assert int(ar.sum()) == int(ac.sum()) == k_true
+            pr_b = np.sort(np.asarray(cand[1])[bi][ar])
+            pc_b = np.sort(np.asarray(m_c[1])[bi][ac])
+            np.testing.assert_allclose(pr_b, pc_b, rtol=1e-11, atol=1e-11)
+            br = np.asarray(cand[0])[bi][:, ar]
+            bc = np.asarray(m_c[0])[bi][:, ac]
+            np.testing.assert_allclose(br @ br.T, bc @ bc.conj().T, rtol=1e-11, atol=1e-11)
+            # Reconstruct W(s_probe) from both models and check against exact W(s_probe)!
+            p_raw_r = np.asarray(cand[1])[bi][ar]
+            p_raw_c = np.asarray(m_c[1])[bi][ac]
+            w_rec_r = (br * (1.0 / (s_probe - p_raw_r))[None, :]) @ br.T
+            w_rec_c = (bc * (1.0 / (s_probe - p_raw_c))[None, :]) @ bc.conj().T
+            np.testing.assert_allclose(w_rec_r, w_rec_c, rtol=1e-11, atol=1e-11)
+            np.testing.assert_allclose(w_rec_r, w_exact[bi], rtol=1e-11, atol=1e-11)
+
+    # 3. 2x2 distributed face parity: prepare_real_paired_face_round + _face_reduce_even_compact(real_paired=True)
+    # Use widths = [4, 4, 2, 2, 4, 4] -> extent = 20 (multiple of 2*2=4 on 2x2 mesh!)
+    q_im1_4 = np.pad(q_im1, ((0, 0), (0, 0), (0, 2)))
+    o_im1_4 = np.pad(o_im1, ((0, 0), (0, 0), (0, 2)))
+    d_im1_4 = np.pad(d_im1, ((0, 0), (0, 0), (0, 2)))
+    f_states_in = [
+        (s_line0, put_f(q_l0), put_f(o_l0), put_f(d_l0)),
+        (np.conj(s_line0), put_f(q_l0.conj()), put_f(o_l0.conj()), put_f(d_l0.conj())),
+        (s_line1, put_f(q_l1), put_f(o_l1), put_f(d_l1)),
+        (np.conj(s_line1), put_f(q_l1.conj()), put_f(o_l1.conj()), put_f(d_l1.conj())),
+        (s_im0, put_f(q_im0.astype(np.complex128)), put_f(o_im0.astype(np.complex128)), put_f(d_im0.astype(np.complex128))),
+        (s_im1, put_f(q_im1_4.astype(np.complex128)), put_f(o_im1_4.astype(np.complex128)), put_f(d_im1_4.astype(np.complex128))),
+    ]
+    f_inf_c = tuple(put_f(a.astype(np.complex128)) for a in (qi_r, m1qi_r, m3qi_r))
+    counts_f = np.broadcast_to(np.array([[4, 4, 2, 2, 4, 2]], dtype=np.int64), (b_dim, 6)).copy()
+    widths_f = [4, 4, 2, 2, 4, 4]
+    col_ext = lambda w: max(2, int(-(-int(w) // 2) * 2))
+    states_rf, inf_rf, tables_rf = prepare_real_paired_face_round(
+        f_states_in, f_inf_c, counts_f, widths_f, [4] * b_dim, 4,
+        mesh=mesh, column_extent=col_ext,
+    )
+    side_rf = int(tables_rf["active"].shape[-1])
+    assert side_rf % 4 == 0
+    assert all(st[1].dtype == jnp.float64 for st in states_rf)
+    assert all(a.dtype == jnp.float64 for a in inf_rf)
+    plan_rf = _local_eigenplan(mesh, side_rf)
+    m_f_real, _, _, _, _, r_keep_rf = _face_reduce_even_compact(
+        states_rf, inf_rf, tables_rf,
+        mesh=mesh, eigh_plans=(plan_rf, plan_rf), width=b_dim,
+        keep_budget=None, carrier=None, density_gram=density_gram,
+        consume_states=True,
+        resolve_ritz_plan=lambda w: (_local_eigenplan(mesh, int(w)), None),
+        min_side=0, real_paired=True, cast_b_complex=False,
+    )
+    assert m_f_real[0].dtype == jnp.float64
+    assert r_keep_rf <= side_rf
+    for bi in range(b_dim):
+        ar = np.asarray(jax.device_get(m_f_real[2]))[bi]
+        ac = np.asarray(m_c[2])[bi]
+        assert int(ar.sum()) == int(ac.sum()) == k_true
+        pr_b = np.sort(np.asarray(jax.device_get(m_f_real[1]))[bi][ar])
+        pc_b = np.sort(np.asarray(m_c[1])[bi][ac])
+        np.testing.assert_allclose(pr_b, pc_b, rtol=1e-11, atol=1e-11)
+        br = np.asarray(jax.device_get(m_f_real[0]))[bi][:, ar]
+        bc = np.asarray(m_c[0])[bi][:, ac]
+        np.testing.assert_allclose(br @ br.T, bc @ bc.conj().T, rtol=1e-11, atol=1e-11)
+
+
