@@ -61,6 +61,9 @@ _PULLED_ROWS = 1 + N_LEFT + N_LEFT * N_LEFT + N_LEFT * len(SECOND_POWER)
 #: Compressed G-space channel counts: 65 (general) / 42 (alias-free spectral derivative) + co[0].
 THETA_COMPRESSED_65 = 65
 THETA_COMPRESSED_42 = 42
+#: Compressed G-space slope channel counts (``J >= 5`` identically zero): 15 (general) / 12 (alias-free).
+PULL_SLOPE_15 = 15
+PULL_SLOPE_12 = 12
 #: Compressed G-space pull accumulator rows (drops the 5 redundant ``d3_1`` rows): ``1 + 30 + 70 = 101``.
 ACC_G_ROWS = 1 + 6 * N_LEFT + N_LEFT * len(_INDEP_SECOND)
 #: Symmetric 5x5 upper-triangle index table into the first 15 channels of 65-ch ``theta``.
@@ -934,6 +937,81 @@ def expand_theta_g_local(theta_g_loc, co0_g_loc, g_cart_loc, partner_loc, valid_
         *rows234_914, co0_g_loc[:, 0],
     ], axis=-1)
     return jnp.where(valid_loc[:, None], out, 0.0)
+
+
+def _pull_val_80_to_65_local(val_g_loc):
+    """Fold ``(n_2z_loc, 5, 16)`` pull value table to 65 channels (symmetric 5x5 + drop redundant col 15)."""
+    sym5 = [
+        val_g_loc[:, i, i] if i == j else (val_g_loc[:, i, j] + val_g_loc[:, j, i])
+        for i in range(N_LEFT) for j in range(i, N_LEFT)
+    ]
+    cols58 = [val_g_loc[:, i, col] for i in range(N_LEFT) for col in range(5, 9)]
+    cols914 = [val_g_loc[:, i, col] for i in range(N_LEFT) for col in range(9, 15)]
+    return jnp.stack([*sym5, *cols58, *cols914], axis=-1)
+
+
+def _pull_65_to_42_adjoint_local(t65_loc, g_cart_loc, partner_loc, valid_loc):
+    """Exact G-space linear adjoint ``E^T`` of ``expand_theta_g_local(..., alias_free=True)[:, :65]``.
+
+    Satisfies ``vdot(T_65, E(theta_42)) == vdot(E^T(T_65), theta_42)`` to machine precision on any grid
+    (using ``g3_n = take(g_cart_loc, partner_loc, axis=0)`` so ``(diag(g) P)^T = P diag(g)`` even on Nyquist).
+    """
+    t = jnp.where(valid_loc[:, None], t65_loc, 0.0)
+    tn = jnp.take(t, partner_loc, axis=0)
+    g3 = (g_cart_loc[:, 0], g_cart_loc[:, 1], g_cart_loc[:, 2])
+    g_n = jnp.take(g_cart_loc, partner_loc, axis=0)
+    g3n = (g_n[:, 0], g_n[:, 1], g_n[:, 2])
+
+    c0 = (
+        t[:, 0]
+        - 0.5 * sum(g3n[a] * tn[:, 2 + a] for a in range(3))
+        - 0.5 * sum(g3[a] * g3[b] * t[:, 35 + p] for p, (a, b) in enumerate(_PAIRS))
+    )
+    d_acc = [t[:, 9 + q] - t[:, 35 + q] for q in range(6)]
+    for a in range(3):
+        for p, (b, c) in enumerate(_PAIRS):
+            tn_ap = tn[:, 47 + 6 * a + p]
+            d_acc[_D_PAIR_IDX[a][b]] = d_acc[_D_PAIR_IDX[a][b]] - 0.5 * g3n[c] * tn_ap
+            d_acc[_D_PAIR_IDX[a][c]] = d_acc[_D_PAIR_IDX[a][c]] - 0.5 * g3n[b] * tn_ap
+            d_acc[_D_PAIR_IDX[b][c]] = d_acc[_D_PAIR_IDX[b][c]] + 0.5 * g3n[a] * tn_ap
+    c38 = t[:, 35] + t[:, 38] + t[:, 40]
+    c39_41 = [t[:, 47 + 6 * a] + t[:, 47 + 6 * a + 3] + t[:, 47 + 6 * a + 5] for a in range(3)]
+    out42 = jnp.stack([
+        c0, t[:, 1], t[:, 5],
+        t[:, 6], t[:, 7], t[:, 8],
+        *d_acc,
+        *(t[:, 15 + k] for k in range(20)),
+        *(t[:, 41 + p] for p in range(6)),
+        c38, *c39_41,
+    ], axis=-1)
+    return jnp.where(valid_loc[:, None], out42, 0.0)
+
+
+def compress_pull_value_g_local(table_val_g_loc, g_cart_loc, partner_loc, valid_loc, *, alias_free: bool):
+    """Compress rank-local pull value table ``(n_2z_loc, 5, 16)`` -> ``(n_2z_loc, 42 or 65)``."""
+    t65 = _pull_val_80_to_65_local(table_val_g_loc)
+    if not alias_free:
+        return jnp.where(valid_loc[:, None], t65, 0.0)
+    return _pull_65_to_42_adjoint_local(t65, g_cart_loc, partner_loc, valid_loc)
+
+
+def compress_pull_slope_g_local(table_slp_g_loc, g_cart_loc, partner_loc, valid_loc, *, alias_free: bool):
+    """Compress rank-local pull slope table ``(n_2z_loc, 5, 16)`` (zeros for ``J >= 5``) -> ``(n_2z_loc, 12 or 15)``."""
+    s15 = jnp.stack([
+        table_slp_g_loc[:, i, i] if i == j else (table_slp_g_loc[:, i, j] + table_slp_g_loc[:, j, i])
+        for i in range(N_LEFT) for j in range(i, N_LEFT)
+    ], axis=-1)
+    s15 = jnp.where(valid_loc[:, None], s15, 0.0)
+    if not alias_free:
+        return s15
+    s15n = jnp.take(s15, partner_loc, axis=0)
+    g_n = jnp.take(g_cart_loc, partner_loc, axis=0)
+    c0 = s15[:, 0] - 0.5 * (g_n[:, 0] * s15n[:, 2] + g_n[:, 1] * s15n[:, 3] + g_n[:, 2] * s15n[:, 4])
+    out12 = jnp.stack([
+        c0, s15[:, 1], s15[:, 5], s15[:, 6], s15[:, 7], s15[:, 8],
+        s15[:, 9], s15[:, 10], s15[:, 11], s15[:, 12], s15[:, 13], s15[:, 14],
+    ], axis=-1)
+    return jnp.where(valid_loc[:, None], out12, 0.0)
 
 
 def constant_field_rows_g_local(
@@ -1987,14 +2065,22 @@ def empty_pull_for_crystal(mesh, crystal, *, plan=None) -> PulledG:
     return PulledG(tab, ker, g_tables, g_grid, n_atoms=n_atoms, rank=rank)
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
 def _pull_program_pg_jit(
     mesh, plan, g_grid: S2ZetaGrid, block: int, paired: bool, with_atoms: bool,
     n_pg: int, n_blk: int, n_atoms_i: int, rank_a: int, r_super_cap: int, slab_cap: int,
     return_turned: bool = False,
+    with_half: bool = False,
+    half_many: int = 1,
+    half_atoms_sharded: bool = False,
 ):
-    """Compiled Arch P-G ``pull_program`` donating ONLY ``(acc_table, acc_kernel)`` (never ``g_tables``)."""
+    """Compiled Arch P-G ``pull_program`` donating ONLY ``(acc_table, acc_kernel_or_half)`` (never ``g_tables``).
+
+    With ``with_half=True`` (mutually exclusive with ``with_atoms=True``), fuses :func:`half_pull_program`
+    into the same 3D/slab IFFT pass so ``both`` is computed once per block instead of twice.
+    """
     import runtime.tiles as _tiles
+    from common.wfn_transforms import plane_split
     from lxkit import ordered_psum_scatter
     p, many = int(mesh.shape["x"]), (2 if paired else 1)
     r_cap, slab_cap_eff = _r_super_cap_bytes(r_super_cap), _plane_slab_cap_bytes(slab_cap)
@@ -2017,7 +2103,71 @@ def _pull_program_pg_jit(
         y = _apply_face_to_wave_rows(s_mat, left, starts, width, p).reshape(4, n, -1)[..., :n_g]
         turned_out = jnp.concatenate([f_eff[None], y[1:]], axis=0) if return_turned else None
 
+        h_idx = h_bas = live_h = phase_h = ph_live = None
+        n_at_h = n_s_h = rank_h = 0
+        if with_half:
+            if half_atoms_sharded:
+                h_idx = lax.all_gather(atoms_t[0], ("x", "y"), axis=0, tiled=True)
+                h_bas = lax.all_gather(atoms_t[1], ("x", "y"), axis=0, tiled=True)
+            else:
+                h_idx, h_bas = atoms_t
+            n_at_h, n_s_h, rank_h = (int(d) for d in h_bas.shape)
+            live_h = jnp.any(h_bas != 0.0, axis=2)
+            phase_h = waves.phase
+            if phase_h is not None:
+                if int(phase_h.shape[0]) < n_at_h:
+                    phase_h = jnp.pad(phase_h, ((0, n_at_h - int(phase_h.shape[0])), (0, 0)))
+                phase_h = jnp.where(live_h, phase_h, 0.0)
+            ph_live = live_h if phase_h is None else phase_h
+
         if n_blk == 1:
+            if with_half:
+                rows, n_fblk = many * block, -(-n // (many * block))
+                m_sup = max(1, min(int(half_many), n_fblk))
+                n_sup = -(-n_fblk // m_sup)
+                sec14_box = _scatter_second_14(waves, plan)
+                first_box = _first_box_from_sec14(sec14_box)
+
+                def cut_sup(a):
+                    a = jnp.pad(a, [(0, 0)] * (a.ndim - 2) + [(0, n_sup * m_sup * rows - n), (0, 0)])
+                    a = a.reshape(*a.shape[:-2], n_sup, m_sup, rows, n_g)
+                    return jnp.moveaxis(a, (-4, -3), (0, 1))
+
+                def _one_blk_half(tab_c, b_args):
+                    x_b, yy_b = b_args
+                    if paired:
+                        x_b = _pair_real(x_b, waves.partner) if is_real_f else _pair(x_b)
+                        yy_b = _pair_real(yy_b, waves.partner)
+                    both = _pull_both_rbox(x_b, yy_b, waves, plan, sec14_box, first_box, n_r)
+                    tab_next = tab_c + _pull_101_delta_slab(both[:14], both[14:])
+                    on4 = jnp.stack([jnp.take(both[k], h_idx, axis=1) for k in _PULL_ATOM_CH], axis=0)
+                    on4 = on4 * ph_live[None, None, :, :]
+                    return tab_next, jnp.concatenate([on4.real, on4.imag], axis=1)
+
+                def _one_sup_half(carry, sup_args):
+                    tab_c, half_c = carry
+                    x_s, y_s = sup_args
+                    if m_sup == 1:
+                        tab_next, on4 = _one_blk_half(tab_c, (x_s[0], y_s[0]))
+                    else:
+                        tab_next, on4_stk = lax.scan(_one_blk_half, tab_c, (x_s, y_s), unroll=1)
+                        on4 = jnp.moveaxis(on4_stk, 0, 1).reshape(4, -1, n_at_h, n_s_h)
+                    c_sup = jnp.einsum("bas,asr->bar", on4[0], h_bas)
+                    half_next = half_c + jnp.einsum("kbas,bar->askr", on4[1:], c_sup)
+                    return (tab_next, half_next), None
+
+                (tab_r, half_fin), _ = lax.scan(
+                    _one_sup_half,
+                    (jnp.zeros((ACC_G_ROWS, n_r), dtype=jnp.float64), acc_ker[0]),
+                    (cut_sup(f), cut_sup(y)),
+                    unroll=1,
+                )
+                cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
+                tab_delta = _rbox_real_to_g_psum_scatter(tab_r, cell_all, g_tables.partner_loc, plan_2z, g_grid.grid)
+                new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
+                new_half = half_fin[None]
+                return ((new_tab, new_half), turned_out) if return_turned else (new_tab, new_half)
+
             atoms_full, waves_eff, n_at_pad = None, waves, 0
             if with_atoms:
                 atoms_full, waves_eff, n_at_pad = _gather_full_atoms_and_waves(atoms_t, waves, n_r, with_cover=False)
@@ -2056,11 +2206,22 @@ def _pull_program_pg_jit(
         b_slab = _choose_b_slab(n, many, block, n_blk, n_pts_slab, slab_cap_eff)
         rows = many * b_slab
         n_fblk = -(-n // rows)
+        p_of_as = off_of_as = None
         if with_atoms:
             n_at_pad = int(acc_ker.shape[0]) * int(mesh.size)
             blocks_per_super = _tiles.tile_units(
                 8.0 * float(n_atoms_i) * 8.0 * float(b_slab) * float(rank_a),
                 n_fblk, cap_bytes=r_cap, balanced=True)
+        elif with_half:
+            n_at_pad = 0
+            blocks_per_super = _tiles.tile_units(
+                8.0 * float(n_at_h) * float(3 * n_s_h + rank_h) * float(2 * b_slab),
+                n_fblk, cap_bytes=r_cap, balanced=True)
+            if int(half_many) > 0:
+                blocks_per_super = max(1, min(blocks_per_super, max(1, int(half_many) * block // max(1, b_slab))))
+            coord_a_h, inp_a_h = plane_split(h_idx, g_grid.grid, ax)
+            p_of_as = coord_a_h // n_pg
+            off_of_as = (coord_a_h - p_of_as * n_pg) * ps + inp_a_h
         else:
             n_at_pad, blocks_per_super = 0, n_fblk
         n_super, r_super = -(-n_fblk // blocks_per_super), blocks_per_super * rows
@@ -2099,10 +2260,13 @@ def _pull_program_pg_jit(
                 cyl_c, ap_c = p_carry
                 ei_p = lax.dynamic_slice_in_dim(e_inv_z, p_i * n_pg, n_pg, axis=2)
                 ef2z_p = lax.dynamic_slice_in_dim(e_fwd_2z, p_i * n_pg, n_pg, axis=0)
-                tb = ta = to = ph_p = None
+                tb = ta = to = ph_p = off_p = None
                 if with_atoms:
                     tb, ta, to, _, _, ph_p = _gather_slab_atoms(
                         atoms_t, p_i, waves, n_atoms_i, n_pts_slab, need_goff=True, need_cover=False)
+                elif with_half:
+                    in_slab = live_h & (p_of_as == p_i)
+                    off_p = jnp.where(in_slab, off_of_as, jnp.int32(n_pts_slab))
 
                 def _ib_step(acc_p_c, ib_args):
                     xy_ib, ap_ib = ib_args
@@ -2124,9 +2288,17 @@ def _pull_program_pg_jit(
                                           for k in _PULL_ATOM_CH], axis=0)
                         ap_ib = ap_ib + _project_slab_atoms(s_at, tb, ta, ph_p, n_atoms_i).reshape(
                             n_atoms_i, 2, 4, b_slab, rank_a)
+                    elif with_half:
+                        c_ib, y_at_ib = ap_ib
+                        on4_p = jnp.stack([jnp.take(both_p[k], off_p, axis=-1, mode="fill", fill_value=0.0)
+                                           for k in _PULL_ATOM_CH], axis=0)
+                        if phase_h is not None:
+                            on4_p = on4_p * phase_h[None, None, :, :]
+                        on4_ri = jnp.concatenate([on4_p.real, on4_p.imag], axis=1)
+                        ap_ib = (c_ib + jnp.einsum("bas,asr->bar", on4_ri[0], h_bas), y_at_ib + on4_ri[1:])
                     return acc_p_new, ap_ib
 
-                ap_dummy = jnp.zeros((blocks_per_super,), dtype=jnp.int32) if not with_atoms else ap_c
+                ap_dummy = ap_c if (with_atoms or with_half) else jnp.zeros((blocks_per_super,), dtype=jnp.int32)
                 acc_p, ap_new = lax.scan(
                     _ib_step, jnp.zeros((ACC_G_ROWS, n_pts_slab), dtype=jnp.float64), (xy_abc, ap_dummy))
                 acc_p_pad = jnp.concatenate([acc_p, jnp.zeros((1, n_pts_slab), dtype=jnp.float64)], axis=0)
@@ -2135,21 +2307,38 @@ def _pull_program_pg_jit(
                 ).reshape(51, n_pg, g_grid.kb * g_grid.kc)
                 f_cols_t = jnp.transpose(jnp.take(f_bc, col_to_bc, axis=-1, mode="fill", fill_value=0.0), (2, 0, 1))
                 f_loc = ordered_psum_scatter(f_cols_t, ("x", "y"), scatter_dimension=0, tiled=True)
-                return (cyl_c + jnp.einsum("cmp,pa->cma", f_loc, ef2z_p), ap_new if with_atoms else ap_c), None
+                return (cyl_c + jnp.einsum("cmp,pa->cma", f_loc, ef2z_p),
+                        ap_new if (with_atoms or with_half) else ap_c), None
 
-            ap_init = (jnp.zeros((blocks_per_super, n_atoms_i, 2, 4, b_slab, rank_a), dtype=jnp.float64)
-                       if with_atoms else jnp.zeros((), dtype=jnp.int32))
+            if with_atoms:
+                ap_init = jnp.zeros((blocks_per_super, n_atoms_i, 2, 4, b_slab, rank_a), dtype=jnp.float64)
+            elif with_half:
+                ap_init = (
+                    jnp.zeros((blocks_per_super, 2 * b_slab, n_at_h, rank_h), dtype=jnp.float64),
+                    jnp.zeros((blocks_per_super, 3, 2 * b_slab, n_at_h, n_s_h), dtype=jnp.float64),
+                )
+            else:
+                ap_init = jnp.zeros((), dtype=jnp.int32)
             (cyl_acc, ap_fin), _ = lax.scan(_p_step, (cyl_acc, ap_init), p_sched)
             if with_atoms:
                 dk_phys = jnp.einsum("iadkbr,iadbq->akrq", ap_fin[:, :, :, 1:], ap_fin[:, :, :, 0])
                 if n_at_pad > n_atoms_i:
                     dk_phys = jnp.pad(dk_phys, ((0, n_at_pad - n_atoms_i), (0, 0), (0, 0), (0, 0)))
                 dk_acc = dk_acc + dk_phys
+            elif with_half:
+                c_fin, y_at_fin = ap_fin
+                c_flat = c_fin.reshape(-1, n_at_h, rank_h)
+                y_flat = jnp.moveaxis(y_at_fin, 1, 0).reshape(3, -1, n_at_h, n_s_h)
+                dk_acc = dk_acc + jnp.einsum("kbas,bar->askr", y_flat, c_flat)
             return (cyl_acc, dk_acc), None
 
         cyl_zero = jnp.zeros((g_grid.n_col_loc, 51, g_grid.n_za), dtype=jnp.complex128)
-        dk_zero = (jnp.zeros((n_at_pad, 3, rank_a, rank_a), dtype=jnp.float64)
-                   if with_atoms else jnp.zeros((), dtype=jnp.int32))
+        if with_atoms:
+            dk_zero = jnp.zeros((n_at_pad, 3, rank_a, rank_a), dtype=jnp.float64)
+        elif with_half:
+            dk_zero = acc_ker[0]
+        else:
+            dk_zero = jnp.zeros((), dtype=jnp.int32)
         if n_super == 1:
             (cyl_fin, dk_fin), _ = _one_super_pull((cyl_zero, dk_zero), (x_sup[0], y_sup[0]))
         else:
@@ -2159,33 +2348,74 @@ def _pull_program_pg_jit(
         z_loc = jnp.take(cyl_flat, g_tables.cyl_slot_loc, axis=0, mode="fill", fill_value=0.0)
         tab_delta = _paired_complex_to_real_rows(z_loc, g_tables.partner_loc, ACC_G_ROWS)
         new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
-        new_ker = (acc_ker + ordered_psum_scatter(dk_fin, ("x", "y"), scatter_dimension=0, tiled=True)
-                   if with_atoms else acc_ker)
+        if with_atoms:
+            new_ker = acc_ker + ordered_psum_scatter(dk_fin, ("x", "y"), scatter_dimension=0, tiled=True)
+        elif with_half:
+            new_ker = dk_fin[None]
+        else:
+            new_ker = acc_ker
         return ((new_tab, new_ker), turned_out) if return_turned else (new_tab, new_ker)
 
     rep = P()
-    acc_spec = (_G_SHARD, _AT_SHARD_4D if with_atoms else rep)
-    atoms_spec = _pg_atoms_spec(with_atoms=with_atoms, n_blk=n_blk, with_cover=False)
+    acc_spec = (_G_SHARD, _EACH_HALF if with_half else (_AT_SHARD_4D if with_atoms else rep))
+    if with_half:
+        atoms_spec = (_AT_SHARD_2D, _AT_SHARD_3D) if half_atoms_sharded else (rep, rep)
+    else:
+        atoms_spec = _pg_atoms_spec(with_atoms=with_atoms, n_blk=n_blk, with_cover=False)
     out_spec = (acc_spec, _BY_ROW) if return_turned else acc_spec
     return _compiled(mesh, local, (acc_spec, _BY_ROW, _FACE, rep, atoms_spec, _G_TABLES_SPEC),
                      out_spec, donate_argnums=(0,))
 
 
-@lru_cache(maxsize=16)
-def pull_program(mesh, plan, block: int, paired: bool, with_atoms: bool, *, return_turned: bool = False):
+@lru_cache(maxsize=32)
+def pull_program(
+    mesh, plan, block: int, paired: bool, with_atoms: bool, *,
+    return_turned: bool = False, with_half: bool = False, half_many: int = 1,
+):
     """Add one q to the Arch P-G :class:`PulledG` accumulator; ``s`` ``(4, nu, mu)`` are Hermitian faces.
 
     With ``return_turned=True``, also returns ``[F, y_1, y_2, y_3]`` (shape ``(4, nu, n_G)``,
     ``_BY_ROW``, real rows when ``paired=True``) so callers needing :func:`half_pull_program` do
     not recompute ``y = s F``.
+
+    With ``with_half=True`` (mutually exclusive with ``with_atoms=True``), fuses sphere
+    half-pull accumulation into the same IFFT pass: call as ``prog(acc, field, s, waves, atoms_half, half_acc)``
+    (accepting replicated or ``P(('x', 'y'), ...)``-sharded ``atoms_half``) and returns
+    ``(acc_out, half_out)`` (or ``(acc_out, half_out, turned_out)`` when ``return_turned=True``).
     """
+    if with_half and with_atoms:
+        raise ValueError("pull_program: with_half=True is mutually exclusive with with_atoms=True")
     r_super_cap, slab_cap = int(_R_SUPER_TILE_BYTES), int(_PLANE_SLAB_BYTES)
 
-    def _dispatch(acc, field, s, waves, atoms):
+    def _is_sharded_xy(arr) -> bool:
+        spec = getattr(getattr(arr, "sharding", None), "spec", None)
+        return bool(spec is not None and len(spec) >= 1 and spec[0] == ("x", "y"))
+
+    def _dispatch(acc, field, s, waves, atoms, half=None):
         if not isinstance(acc, PulledG):
             raise TypeError(f"pull_program requires Arch P-G PulledG accumulator, got {type(acc).__name__}")
+        if with_half:
+            if half is None or atoms is None:
+                raise ValueError("pull_program(..., with_half=True) requires atoms and half accumulator.")
+            if acc.kernel is not None:
+                raise ValueError("pull_program(..., with_half=True) is mutually exclusive with acc.kernel.")
         g_grid = acc.g_grid
         ax, n_pg, n_blk = choose_plane_blocks(g_grid.grid, 2, axis=g_grid.axis, cap_bytes=slab_cap)
+        if with_half:
+            h_sharded = _is_sharded_xy(atoms.basis)
+            fn = _pull_program_pg_jit(
+                mesh, plan, g_grid, int(block), bool(paired), False, int(n_pg), int(n_blk),
+                0, 0, r_super_cap, slab_cap, bool(return_turned),
+                True, max(1, int(half_many)), h_sharded,
+            )
+            res = fn((acc.table, half), field, s, waves, (atoms.index, atoms.basis), acc.g_tables)
+            if return_turned:
+                (new_tab, new_half), turned_out = res
+                return (PulledG(new_tab, None, acc.g_tables, acc.g_grid, n_atoms=acc.n_atoms, rank=acc.rank),
+                        new_half, turned_out)
+            new_tab, new_half = res
+            return PulledG(new_tab, None, acc.g_tables, acc.g_grid, n_atoms=acc.n_atoms, rank=acc.rank), new_half
+
         atoms_use = _prepare_pg_atoms(
             atoms, mesh, with_atoms=with_atoms, n_pg=n_pg, n_blk=n_blk, ax=ax, need_cover=False)
         try:
@@ -2270,22 +2500,40 @@ def half_pull_program(mesh, plan, block: int, many: int, paired: bool):
     return _compiled(mesh, local, (_EACH_HALF, _BY_ROW, P(), P()), _EACH_HALF, donate_argnums=(0,))
 
 
-@lru_cache(maxsize=4)
-def summed_half_pull_program(mesh, grid):
-    """The halves of all ranks, with the part of a constant field, low-passed."""
-    from lxkit import ordered_psum
+@lru_cache(maxsize=8)
+def _summed_half_pull_jit(mesh, grid: tuple[int, int, int], scatter_atoms: bool):
+    from lxkit import ordered_psum, ordered_psum_scatter
     n_r = int(np.prod(grid))
 
-    def local(half, constant, atoms):
+    def local(half, constant, at_index, at_basis):
         c0 = constant[0] if constant.ndim == 3 else constant
-        live = jnp.any(atoms.basis != 0.0, axis=2) * 1.0
-        a = n_r * c0[:, atoms.index] * live
-        a, one = jnp.moveaxis(a, 0, 2), jnp.sum(atoms.basis, axis=1)    # (atom, s, kappa)
-        return ordered_psum(half[0], ("x", "y")) + 0.5 * (
+        live = jnp.any(at_basis != 0.0, axis=2) * 1.0
+        a = n_r * c0[:, at_index] * live
+        a, one = jnp.moveaxis(a, 0, 2), jnp.sum(at_basis, axis=1)        # (atom, s, kappa)
+        reduced = (
+            ordered_psum_scatter(half[0], ("x", "y"), scatter_dimension=0, tiled=True)
+            if scatter_atoms else ordered_psum(half[0], ("x", "y"))
+        )
+        return reduced + 0.5 * (
             a[..., None] * one[:, None, None]
-            + live[..., None, None] * jnp.einsum("ask,asr->akr", a, atoms.basis)[:, None])
+            + live[..., None, None] * jnp.einsum("ask,asr->akr", a, at_basis)[:, None])
 
-    return _compiled(mesh, local, (_EACH_HALF, P(), P()), P())
+    if scatter_atoms:
+        return _compiled(mesh, local, (_EACH_HALF, P(), _AT_SHARD_2D, _AT_SHARD_3D), _AT_SHARD_4D)
+    return _compiled(mesh, local, (_EACH_HALF, P(), P(), P()), P())
+
+
+@lru_cache(maxsize=8)
+def summed_half_pull_program(mesh, grid, *, scatter_atoms: bool = False):
+    """The halves of all ranks, with the part of a constant field, low-passed.
+
+    With ``scatter_atoms=True``, reduces via ``ordered_psum_scatter(..., scatter_dimension=0, tiled=True)``
+    and applies the constant-field correction strictly to each rank's own atoms (``atoms.index`` /
+    ``atoms.basis`` sharded on ``P(('x', 'y'), ...)`` with ``n_at_pad`` divisible by ``mesh.size``),
+    returning ``half_own`` sharded on ``P(('x', 'y'), None, None, None)``.
+    """
+    fn = _summed_half_pull_jit(mesh, tuple(int(v) for v in grid), bool(scatter_atoms))
+    return lambda half, constant, atoms: fn(half, constant, atoms.index, atoms.basis)
 
 
 @lru_cache(maxsize=8)
@@ -2398,6 +2646,83 @@ def expand_table_g_to_rbox_program(mesh, g_grid: S2ZetaGrid, ch_chunk: int = 8):
             lambda _, blk_g: (None, _g_real_rows_to_rbox(blk_g, g_tables.partner_loc, cell_all, plan_2z, n_r)),
             None, chunks)
         return r_chunks.reshape(-1, n_r)[:n_tot].reshape(2, N_LEFT, N_ORB, n_r)
+
+    return jax.jit(shard_map(
+        local, mesh=mesh, in_specs=(P(("x", "y"), None, None, None), _G_TABLES_SPEC),
+        out_specs=P(), check_vma=False))
+
+
+def _expand_flat_g_chunks_to_rbox(flat_g, g_tables, plan_2z, n_r: int, c_blk: int):
+    """Transform rank-local ``(n_2z_loc, n_ch)`` real-row G-modes -> replicated ``(n_ch, n_r)`` in chunks."""
+    n_loc, n_tot = int(flat_g.shape[0]), int(flat_g.shape[1])
+    n_blk_c = -(-n_tot // c_blk)
+    pad_c = n_blk_c * c_blk - n_tot
+    if pad_c:
+        flat_g = jnp.pad(flat_g, ((0, 0), (0, pad_c)))
+    chunks = jnp.transpose(flat_g.reshape(n_loc, n_blk_c, c_blk), (1, 0, 2))
+    cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
+    _, r_chunks = lax.scan(
+        lambda _, blk_g: (None, _g_real_rows_to_rbox(blk_g, g_tables.partner_loc, cell_all, plan_2z, n_r)),
+        None, chunks)
+    return r_chunks.reshape(-1, n_r)[:n_tot]
+
+
+@lru_cache(maxsize=16)
+def compress_pull_table_g_program(mesh, g_grid: S2ZetaGrid, alias_free: bool, *, with_slope: bool = False):
+    """Compress sharded ``table_g (n_2z_pad, 2, 5, 16)`` in G-space (0 3D FFTs) -> sharded ``(n_2z_pad, n_ch)``.
+
+    Channel counts:
+    - ``with_slope=False``: ``42`` (``alias_free=True``) or ``65`` (general) value channels.
+    - ``with_slope=True``: ``54`` (``42 + 12``, ``alias_free=True``) or ``80`` (``65 + 15``, general) channels.
+    """
+    cart_np = np.asarray(g_grid.cart, dtype=np.float64)
+
+    def local(table_g, g_tables):
+        g_cart = g_tables.g_int.astype(jnp.float64) @ jnp.asarray(cart_np)
+        val_c = compress_pull_value_g_local(
+            table_g[:, 0], g_cart, g_tables.partner_loc, g_tables.valid, alias_free=alias_free)
+        if not with_slope:
+            return val_c
+        slp_c = compress_pull_slope_g_local(
+            table_g[:, 1], g_cart, g_tables.partner_loc, g_tables.valid, alias_free=alias_free)
+        return jnp.concatenate([val_c, slp_c], axis=1)
+
+    return jax.jit(shard_map(
+        local, mesh=mesh, in_specs=(P(("x", "y"), None, None, None), _G_TABLES_SPEC),
+        out_specs=_G_SHARD, check_vma=False))
+
+
+@lru_cache(maxsize=16)
+def expand_table_g_value_to_rbox_program(mesh, g_grid: S2ZetaGrid, alias_free: bool, ch_chunk: int = 8):
+    """Compress value slice (``e = 0``) of sharded ``table_g`` and expand ONLY ``42`` or ``65`` grids -> ``(n_ch, n_r)``."""
+    plan_2z, n_r, c_blk = g_grid.sphere_plan_2z, g_grid.n_r, max(2, (int(ch_chunk) // 2) * 2)
+    cart_np = np.asarray(g_grid.cart, dtype=np.float64)
+
+    def local(table_g, g_tables):
+        g_cart = g_tables.g_int.astype(jnp.float64) @ jnp.asarray(cart_np)
+        val_c = compress_pull_value_g_local(
+            table_g[:, 0], g_cart, g_tables.partner_loc, g_tables.valid, alias_free=alias_free)
+        return _expand_flat_g_chunks_to_rbox(val_c, g_tables, plan_2z, n_r, c_blk)
+
+    return jax.jit(shard_map(
+        local, mesh=mesh, in_specs=(P(("x", "y"), None, None, None), _G_TABLES_SPEC),
+        out_specs=P(), check_vma=False))
+
+
+@lru_cache(maxsize=16)
+def expand_table_g_compressed_to_rbox_program(mesh, g_grid: S2ZetaGrid, alias_free: bool, ch_chunk: int = 8):
+    """Compress both ``(value, slope)`` of sharded ``table_g`` and expand ``54`` or ``80`` grids -> ``(n_tot, n_r)``."""
+    plan_2z, n_r, c_blk = g_grid.sphere_plan_2z, g_grid.n_r, max(2, (int(ch_chunk) // 2) * 2)
+    cart_np = np.asarray(g_grid.cart, dtype=np.float64)
+
+    def local(table_g, g_tables):
+        g_cart = g_tables.g_int.astype(jnp.float64) @ jnp.asarray(cart_np)
+        val_c = compress_pull_value_g_local(
+            table_g[:, 0], g_cart, g_tables.partner_loc, g_tables.valid, alias_free=alias_free)
+        slp_c = compress_pull_slope_g_local(
+            table_g[:, 1], g_cart, g_tables.partner_loc, g_tables.valid, alias_free=alias_free)
+        return _expand_flat_g_chunks_to_rbox(
+            jnp.concatenate([val_c, slp_c], axis=1), g_tables, plan_2z, n_r, c_blk)
 
     return jax.jit(shard_map(
         local, mesh=mesh, in_specs=(P(("x", "y"), None, None, None), _G_TABLES_SPEC),

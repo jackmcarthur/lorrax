@@ -57,6 +57,8 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from common.fft_helpers import SphereBoxPlan
 from common.gvec_fft_box import negate_box_cells
 
+from .wave_rows import pack_real_pairs as _pack_real_pairs, unpack_real_pairs as _unpack_real_pairs
+
 #: The orbital functions, in table order.  ``d`` is the Cartesian gradient, ``h`` the local
 #: part of ``H - eps`` and ``p = -V_nl psi`` what ``h psi`` is for an eigenstate.
 ORBITAL_FUNCTIONS = (
@@ -253,23 +255,6 @@ def box_momenta(grid, cart) -> np.ndarray:
     """Cartesian G of every cell of the FFT box, ``(3, n_r)``."""
     from vcoul import fft_box_g_cart
     return fft_box_g_cart(grid, cart, device=False, layout="flat_3n")
-
-
-def _pack_real_pairs(x):
-    """Pack pairs along axis 0 into ``x[0::2] + 1j * x[1::2]`` (zero-padding odd length)."""
-    m = int(x.shape[0])
-    pad = m % 2
-    if pad:
-        x = jnp.concatenate([x, jnp.zeros((1, *x.shape[1:]), x.dtype)], axis=0)
-    return x[0::2] + 1j * x[1::2], m + pad
-
-
-def _unpack_real_pairs(x, m: int, *, axis: int = 0):
-    """Unpack paired ``(real, imag)`` along ``axis`` back to ``float64`` length ``m``."""
-    stacked = jnp.stack([x.real, x.imag], axis=axis + 1)
-    shape = (*x.shape[:axis], x.shape[axis] * 2, *x.shape[axis + 1:])
-    unpacked = stacked.reshape(shape)
-    return unpacked if shape[axis] == m else jax.lax.slice_in_dim(unpacked, 0, m, axis=axis)
 
 
 def _abs2(z):
@@ -660,6 +645,54 @@ def table_values(pull, functions):
     fl = functions[:N_LEFT]
     prod = sum(_re_conj_mul(fl[:, None, :, sp, :], functions[None, :, :, sp, :]) for sp in range(ns))
     return jnp.sum(pull[:, :, :, None, :] * prod[None], axis=(1, 2, 4))
+
+
+def table_values_compressed(pull_ch, functions, *, mode: str = "ch65"):
+    """``sum_{c,r} pull_ch[e, c, r] * theta_ch[c](functions)(r)`` orbital by orbital: ``(e, nb)``.
+
+    Supports ``mode`` in ``('ch42', 'ch65', 'full80', 'slope12', 'slope15')`` without materializing
+    the 80-channel ``(5, 16, nb, n_r)`` product tensor (at most 1 grid per left index ``i``).
+    """
+    if mode == "slope12":
+        i_idx, j_idx, j_scale, h15_scale = (a[:12] for a in theta_channel_spec("ch42"))
+    elif mode == "slope15":
+        i_idx, j_idx, j_scale, h15_scale = (a[:15] for a in theta_channel_spec("ch65"))
+    else:
+        i_idx, j_idx, j_scale, h15_scale = theta_channel_spec(mode)
+    n_e, n_ch = int(pull_ch.shape[0]), int(pull_ch.shape[1])
+    if n_ch != int(i_idx.size):
+        raise ValueError(
+            f"table_values_compressed: pull_ch has {n_ch} channels, expected {int(i_idx.size)} for mode {mode!r}."
+        )
+    ns = int(functions.shape[2])
+    g15 = functions[15]
+    has_h15_cols = bool(np.any(h15_scale != 0.0))
+    g_tilde = {col: functions[col] - 0.5 * g15 for col in (9, 12, 14)} if has_h15_cols else {}
+    total = None
+    for i in range(N_LEFT):
+        slots = [c for c in range(n_ch) if int(i_idx[c]) == i]
+        if not slots:
+            continue
+        gi = functions[i]                                               # (nb, ns, n_r)
+        row_sum = None
+        for c in slots:
+            jc = int(j_idx[c])
+            js = float(j_scale[c])
+            hs = float(h15_scale[c])
+            if hs == -0.5 and js == 1.0 and jc in g_tilde:
+                gj = g_tilde[jc]
+            elif hs == 0.0:
+                gj = functions[jc] if js == 1.0 else (js * functions[jc])
+            else:
+                gj = js * functions[jc] + hs * g15
+            term = pull_ch[:, c, None, None, :] * gj[None]              # (e, nb, ns, n_r)
+            row_sum = term if row_sum is None else (row_sum + term)
+        part = sum(
+            jnp.sum(_re_conj_mul(gi[None, :, sp, :], row_sum[:, :, sp, :]), axis=-1)
+            for sp in range(ns)
+        )
+        total = part if total is None else (total + part)
+    return jnp.zeros((n_e, int(functions.shape[1])), dtype=jnp.float64) if total is None else total
 
 
 # ---------------------------------------------------------------------------
