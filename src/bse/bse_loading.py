@@ -858,7 +858,11 @@ def load_bse_data_from_restart_sharded(
     # A densified bundle's ε already carry ``eqp_file``; the drivers re-slice
     # the coarse restart's QP energies only when this is False.
     data["densified"] = bool(densify_pending)
-    data.setdefault("k_shift", (0.0, 0.0, 0.0))
+    _wfn_shift = getattr(wfn, "shift", None) if wfn is not None else None
+    data.setdefault(
+        "k_shift",
+        tuple(float(x) for x in _wfn_shift) if _wfn_shift is not None else (0.0, 0.0, 0.0),
+    )
     data.setdefault("psi_c_Y_cX", None)
     data.setdefault("psi_v_X_vY", None)
     if not coupling_legs:
@@ -1211,7 +1215,10 @@ def build_live_ladder_bse_data(
         "_w_r_static_real_verified": True,
         "exchange_channel": "singlet",
         "densified": False,
-        "k_shift": (0.0, 0.0, 0.0),
+        "k_shift": (
+            tuple(float(x) for x in getattr(wfns, "shift"))
+            if getattr(wfns, "shift", None) is not None else (0.0, 0.0, 0.0)
+        ),
     }
 
 

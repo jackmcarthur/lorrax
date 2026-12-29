@@ -2480,15 +2480,18 @@ def rank0_compute_broadcast(make, *, mesh=None):
 
     rank, world = process_rank_world()
     result = None
+    raw = np.zeros(0, np.uint8)
     if rank == 0:
         try:
             result = make()
+            if world > 1:
+                raw = np.frombuffer(pickle.dumps(result), np.uint8)
         except BaseException as error:                              # noqa: BLE001
             if world <= 1:
                 raise
             result = ("__err__", type(error).__name__, str(error))
+            raw = np.frombuffer(pickle.dumps(result), np.uint8)
     if world > 1:
-        raw = np.frombuffer(pickle.dumps(result), np.uint8) if rank == 0 else np.zeros(0, np.uint8)
         size = int(broadcast_from_process(np.array([len(raw)], np.int64), mesh=mesh)[0])
         bucket = max(4096, 1 << (max(size, 1) - 1).bit_length())
         buf = np.zeros(bucket, np.uint8)

@@ -162,12 +162,17 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         e_arr = np.asarray(energy, dtype=np.float64)
         top_ry = float(e_arr[:, :n_occ_d].max())
         gap = float((e_arr[:, n_occ_d:] - top_ry).min()) if n_occ_d < e_arr.shape[1] else 0.0
-        e_rel = e_arr[:, :carriers.shape[1]] - top_ry
-        max_depth = max(
-            float(max(np.max(np.where(carriers != 0.0, e_rel - gap, 0.0)), 0.0)),
-            float(max(np.max(np.where(carriers != 0.0, -e_rel, 0.0)), 0.0)),
-        )
-        if kernel is None or not (gap > 0.0 and max_depth <= REACH * gap):
+        n_c = min(int(carriers.shape[1]), int(e_arr.shape[1]))
+        if n_c > 0:
+            c_sub = carriers[:, :n_c]
+            e_rel = e_arr[:, :n_c] - top_ry
+            max_depth = max(
+                float(max(np.max(np.where(c_sub != 0.0, e_rel - gap, 0.0)), 0.0)),
+                float(max(np.max(np.where(c_sub != 0.0, -e_rel, 0.0)), 0.0)),
+            )
+        else:
+            max_depth = 0.0
+        if kernel is None or carriers.shape[1] > e_arr.shape[1] or not (gap > 0.0 and max_depth <= REACH * gap):
             carriers = without_small(carriers)
         _refuse_empty_weights(carriers, path)
         _refuse_symmetry(wfn, sym, carriers)

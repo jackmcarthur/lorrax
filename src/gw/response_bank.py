@@ -1432,6 +1432,7 @@ def _symmetrize_trim_face_program(mesh, tol: float = 1.0e-7):
     return jax.jit(
         jax.shard_map(_local, mesh=mesh, in_specs=(face,), out_specs=face, check_vma=False),
         out_shardings=face_sh,
+        donate_argnums=(0,),
     )
 
 
@@ -4338,7 +4339,12 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 if np.asarray(header["line_written"], bool).any():
                     _lp_resume = header.get("line_panels") or {}
                     _prev_conj_dir = str(_lp_resume.get("conjugate_direction", "output"))
-                    if _prev_conj_dir != _line_conj_dir and "conj_q_mask" not in _lp_resume:
+                    _prev_mask_raw = _lp_resume.get("conj_q_mask")
+                    _prev_needs_conj = (
+                        _prev_conj_dir == "conj_q"
+                        or (_prev_mask_raw is not None and bool(np.asarray(_prev_mask_raw, dtype=bool).any()))
+                    )
+                    if _prev_needs_conj and _line_conj_dir == "output":
                         raise ValueError(
                             f"GATE response_line_panel: got: resumed bank has "
                             f"conjugate_direction={_prev_conj_dir!r} while current line selection "
@@ -4346,6 +4352,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                             "all line samples in one bank; why: mixing output and conj_q line "
                             "panels corrupts the tangential Loewner pencil; fix: rebuild the bank"
                         )
+                    # Preserve persisted line_panels header across resumed/subsequent groups so
+                    # tangential_bank_writer does not clobber a fallback 'output' or mixed conj_q_mask;
+                    # _prev_line_mask drives sel.select(..., symmetric_complex=...) below.
+                    _line_conj_dir = None
             with _vacate_f(
                 wfns if _dyson_vac_eligible else None,
                 mesh_xy,

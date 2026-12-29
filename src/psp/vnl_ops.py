@@ -2776,7 +2776,7 @@ def build_vnl_streaming_pack(
             species=(),
             l_max=l_max,
             nspinor=ns,
-            n_atoms=0,
+            n_atoms=int(setup.atom_tau.shape[0]) if setup.atom_tau is not None else 0,
             total_R=0,
             eigts_half=half,
             has_derivs=has_derivs,

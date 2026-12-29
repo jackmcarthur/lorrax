@@ -283,8 +283,8 @@ def col_norm2(q, *, matrix_sharding=None):
     """Exact squared column norms ``||Q_j||_2^2`` as ``float64 [b, F]`` (deterministic on FACE)."""
     from jax.sharding import NamedSharding
     sh = matrix_sharding if isinstance(matrix_sharding, NamedSharding) else face_sharding(q)
-    if (isinstance(sh, NamedSharding) and len(sh.spec) >= 2
-            and tuple(sh.spec)[-2:] == ("x", "y") and int(sh.mesh.size) > 1):
+    if (isinstance(sh, NamedSharding) and int(getattr(q, "ndim", 0)) == 3
+            and tuple(sh.spec) == (None, "x", "y") and int(sh.mesh.size) > 1):
         px, py = int(sh.mesh.shape["x"]), int(sh.mesh.shape["y"])
         if int(q.shape[-2]) % px == 0 and int(q.shape[-1]) % py == 0:
             return _col_norm2_face_program(sh.mesh)(q)

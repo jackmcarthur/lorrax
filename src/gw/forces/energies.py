@@ -100,7 +100,9 @@ class Workspace:
         return cls(prep, rule, stored, field, closure, chi)
 
     def release(self) -> None:
-        """Release the chi0 stack and transient stored-band caches owned by this workspace."""
+        """Release the chi0 stack, VNL pack, and transient stored-band caches owned by this workspace."""
+        if getattr(self, "field", None) is not None and hasattr(self.field, "release"):
+            self.field.release()
         if getattr(self, "stored", None) is not None and hasattr(self.stored, "release"):
             self.stored.release()
         chi, self.chi = self.chi, None

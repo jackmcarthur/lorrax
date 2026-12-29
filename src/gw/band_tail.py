@@ -941,9 +941,25 @@ def _park_held(tail: BandTail, group: _Group, herm_mats: list, h_sub, h_inv, n_w
 
 
 def _restore_held(tail: BandTail, group: _Group, coulomb, n_q: int, mesh) -> dict:
-    """Restore ``group.held`` from disk/host, unpack Hermitian faces, and recompute deferred frame."""
+    """Recompute deferred frame first (peak HBM hygiene), then restore ``group.held`` and unpack Hermitian faces."""
     q0, q1 = group.span
     unpack_fn = _unpack_hermitian_face_program(mesh) if group.packed_herm else None
+    need_frame = (
+        not bool(group.held.get("_has_frame", False))
+        if "_store_count" in group.held
+        else ("h_sub" not in group.held or "h_inv" not in group.held)
+    )
+    frame_h: dict = {}
+    if need_frame:
+        v_fit = _cast_field(coulomb.get_device(q0, q1, mesh_xy=mesh), mesh, real=group.real_frame, keep=coulomb.raw)
+        fr = algebra.run_stage(algebra.frame_stage, mesh, [v_fit], whole=tail.receipt["q_per_group"] > 1)
+        safe_delete_owned(v_fit, coulomb.raw)
+        h_sub_r, h_inv_r = fr["h_sub"], fr["h_inv"]
+        if "h" in fr:
+            safe_delete_owned(fr["h"], h_sub_r, h_inv_r)
+        if group.real != group.real_frame:
+            h_sub_r, h_inv_r = _cast_field(h_sub_r, mesh, real=group.real), _cast_field(h_inv_r, mesh, real=group.real)
+        frame_h["h_sub"], frame_h["h_inv"] = h_sub_r, h_inv_r
     if "_store_count" in group.held:
         use_real = bool(group.held.get("_real_store", False))
         h_store = tail._held_real_store if use_real else tail._held_store
@@ -966,16 +982,8 @@ def _restore_held(tail: BandTail, group: _Group, coulomb, n_q: int, mesh) -> dic
                 if held.get(k):
                     held[k] = [_apply_face_op(a, unpack_fn) for a in held[k]]
     group.held = {}
-    if "h_sub" not in held or "h_inv" not in held:
-        v_fit = _cast_field(coulomb.get_device(q0, q1, mesh_xy=mesh), mesh, real=group.real_frame, keep=coulomb.raw)
-        fr = algebra.run_stage(algebra.frame_stage, mesh, [v_fit], whole=tail.receipt["q_per_group"] > 1)
-        safe_delete_owned(v_fit, coulomb.raw)
-        h_sub_r, h_inv_r = fr["h_sub"], fr["h_inv"]
-        if "h" in fr:
-            safe_delete_owned(fr["h"], h_sub_r, h_inv_r)
-        if group.real != group.real_frame:
-            h_sub_r, h_inv_r = _cast_field(h_sub_r, mesh, real=group.real), _cast_field(h_inv_r, mesh, real=group.real)
-        held["h_sub"], held["h_inv"] = h_sub_r, h_inv_r
+    if frame_h:
+        held.update(frame_h)
     return held
 
 
@@ -1748,7 +1756,12 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                 "from V_q instead of parking them; fix: pass V_q to finish_band_tail or call "
                 "build_band_tail with defer_frame=False.")
         coulomb = VSource.of(V_q, mesh_xy=mesh_xy).store if (tail._defer_frame and V_q is not None) else None
-        if line:
+        crystal_on_device = False
+
+        def _ensure_pull_crystal() -> None:
+            nonlocal acc, crystal_on_device
+            if not line or crystal_on_device:
+                return
             tail.crystal.to_device(mesh_xy)
             acc = tail.potentials.empty_pull()
             if isinstance(acc, btf.PulledG) and isinstance(tail.crystal.atoms, btf.ShardedAtoms):
@@ -1756,9 +1769,10 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                 if n_blk_s > 1:
                     tail.crystal.atoms = btf.ensure_atom_slabs(
                         tail.crystal.atoms, mesh_xy, n_pg=n_pg_s, n_blk=n_blk_s, axis=ax_s)
-        acc_dev = _resident_object_bytes(acc, mesh_xy) if line else 0.0
+            crystal_on_device = True
+
         acc_bytes = (
-            (acc_dev if acc_dev > 0.0 else float(BAND_TAIL_ACC_FIELDS * 8 * int(np.prod(tail.crystal.grid))) / max(1, int(mesh_xy.size)))
+            float(BAND_TAIL_ACC_FIELDS * 8 * int(np.prod(tail.crystal.grid))) / max(1, int(mesh_xy.size))
             if line else 0.0
         )
         avail_finish = _remaining_hbm(mesh_xy, wfns, tail.crystal if line else None, extra_bytes=acc_bytes)
@@ -1807,14 +1821,20 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         del operands, to_release, held, b
                         _refuse_unsound(mesh_xy, out)
                         lap("common poles", out)
-                        for store, x in zip((*tail.residues, *low), (*out["residues"], *out["low"])):
-                            store.put_device(
-                                q0, _to_complex_sym(x, mesh_xy, real=group.real, tail=tail,
-                                                    span=group.span, meta=meta, sym=sym),
-                                delete=True,
-                            )
+                        _res_out = list(out.pop("residues"))
+                        _low_out = list(out.pop("low"))
+                        for store, x in zip((*tail.residues, *low), (*_res_out, *_low_out)):
+                            c_x = _to_complex_sym(x, mesh_xy, real=group.real, tail=tail,
+                                                  span=group.span, meta=meta, sym=sym)
+                            if c_x is not x:
+                                safe_delete(x)
+                            store.put_device(q0, c_x, delete=True)
+                        del _res_out, _low_out
                         lap("to the host")
-                        pull_parts = tuple(out["pull"])
+                        pull_parts = tuple(out.pop("pull"))
+                        del out
+                        if group.fields:
+                            _ensure_pull_crystal()
                         for i, (iq, (f_ref, paired)) in enumerate(zip(group.rows, group.fields)):
                             s = _weighted_program(mesh_xy, paired, len(pull_parts))(
                                 pull_parts,
@@ -1827,9 +1847,9 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         group.fields = []
                         release_spill_tree(pull_parts)
                         lap("electron closure", acc)
-                        del out
                     finally:
                         safe_delete(h_inv_for_fields)
+        _ensure_pull_crystal()
         _finish_zeta()
         atoms_live = getattr(tail.crystal, "atoms", None) if line else None
         if isinstance(atoms_live, btf.ShardedAtoms) and atoms_live.slabs is not None:
