@@ -27,9 +27,10 @@ from .band_tail_fields import (
     is_alias_free_wfn_grid,
 )
 from .band_tail_orbitals import (
-    OrbitalBlocks, ShardedProjectors, _pad_leading_np, load_orbital_blocks, process_world,
+    OrbitalBlocks, ShardedProjectors, load_orbital_blocks, process_world,
     sharded_projectors_from_own,
 )
+from .wave_rows import pad_leading_to_mesh
 
 log = get_logger(__name__)
 
@@ -249,9 +250,9 @@ def _reconstruct_wyckoff_basis_sharded(
     sh1, sh2 = NamedSharding(mesh, P(("x", "y"),)), NamedSharding(mesh, P(("x", "y"), None))
     return _expand_wyckoff_basis_program(mesh)(
         device_put_process_local(np.ascontiguousarray(basis_reps_host, dtype=np.float64), NamedSharding(mesh, P())),
-        device_put_process_local(_pad_leading_np(rep_idx_live, p_sz, 0), sh1),
-        device_put_process_local(_pad_leading_np(perm_live, p_sz, 0), sh2),
-        device_put_process_local(_pad_leading_np(live, p_sz, False), sh1),
+        device_put_process_local(pad_leading_to_mesh(rep_idx_live, p_sz, 0), sh1),
+        device_put_process_local(pad_leading_to_mesh(perm_live, p_sz, 0), sh2),
+        device_put_process_local(pad_leading_to_mesh(live, p_sz, False), sh1),
     )
 
 
@@ -679,14 +680,13 @@ def _lattice_bohr_for(wfn, cart: np.ndarray) -> np.ndarray:
 
 def _is_kgrid_inversion_closed(kpts: np.ndarray, *, tol: float = 1.0e-5) -> bool:
     """True iff every ``k`` in ``kpts`` has ``-k (mod 1)`` present in ``kpts``."""
+    from common.kpoint_utils import match_kpoints_periodic
+
     k = np.asarray(kpts, dtype=np.float64)
     if k.ndim != 2 or k.shape[1] != 3 or k.shape[0] == 0:
         return False
-    neg = np.mod(-k, 1.0)
-    pos = np.mod(k, 1.0)
-    diff = neg[:, None, :] - pos[None, :, :]
-    diff -= np.rint(diff)
-    return bool(np.all(np.min(np.max(np.abs(diff), axis=2), axis=1) <= tol))
+    _, max_err = match_kpoints_periodic(k, k, sign=+1, tol=None, require_bijection=False)
+    return bool(max_err <= tol)
 
 
 def _resolve_band_tail_k_star(
@@ -732,6 +732,8 @@ def _resolve_band_tail_k_star(
             return None, "full_bz", sym_reason
         needs_spatial_sym = False
 
+    from common.kpoint_utils import match_kpoints_periodic
+
     unfolded = np.asarray(sym.unfolded_kpts, dtype=np.float64)
     kvecs_w = np.asarray(kvecs_wedge, dtype=np.float64)
     rep_full_k = np.empty(int(nk_star), dtype=np.int32)
@@ -739,10 +741,10 @@ def _resolve_band_tail_k_star(
         members = np.flatnonzero(irr_idx_wedge == r_idx)
         if members.size == 0:
             return None, "full_bz", f"empty k-star {r_idx}"
-        diffs = unfolded[members] - kvecs_w[r_idx][None, :]
-        diffs -= np.rint(diffs)
-        best = int(np.argmin(np.max(np.abs(diffs), axis=1)))
-        rep_full_k[r_idx] = int(members[best])
+        best_idx, _ = match_kpoints_periodic(
+            kvecs_w[r_idx:r_idx + 1], unfolded[members], sign=-1, tol=None, require_bijection=False,
+        )
+        rep_full_k[r_idx] = int(members[int(best_idx[0])])
 
     for name, arr, tol_s in (
         ("energy", levels.energy, 1.0e-6),
@@ -1061,6 +1063,90 @@ def _resolve_ecut_zeta_ry(config, wfn) -> float:
     return ecut
 
 
+def shard_atoms_and_sphere_kernels(
+    *,
+    orbitals,
+    own,
+    share: _Share,
+    n_r: int,
+    e_ref: float,
+    weights,
+    unit: float,
+    tol: float,
+    band_of,
+    index_host,
+    pos_host,
+    counts_all,
+    grid: tuple[int, int, int],
+    n_sets: int,
+    g_axis: int,
+    mesh_xy,
+    k_star: BandTailKStar | None = None,
+    gather_wyckoff_reps: bool = True,
+):
+    """Run :func:`btm.sphere_kernels` keeping atom bases & kernels ``O(N_at/P)`` sharded on ``mesh_xy``.
+
+    Returns ``(atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps)``.
+    """
+    from common.collectives import device_put_process_local, put_local_device_shards
+    from common.host_spill import safe_delete
+
+    p_sz = int(mesh_xy.size)
+    local_devs = list(mesh_xy.local_devices)
+    sharded_captured: dict[str, jax.Array] = {}
+
+    def _shard_atoms_np(arr) -> jax.Array:
+        a_pad = pad_leading_to_mesh(np.asarray(arr, dtype=np.float64)[:share.n_atoms], p_sz, 0.0)
+        return device_put_process_local(
+            a_pad, NamedSharding(mesh_xy, P(("x", "y"), *(None,) * (a_pad.ndim - 1))))
+
+    def _keep_sharded_atoms(own_dev: jax.Array) -> jax.Array:
+        if len(local_devs) == 1:
+            spec = P(("x", "y"), *(None,) * (own_dev.ndim - 1))
+            wrapped = put_local_device_shards(
+                (int(own_dev.shape[0]) * p_sz, *own_dev.shape[1:]),
+                NamedSharding(mesh_xy, spec), [(local_devs[0], own_dev)],
+            )
+        else:
+            wrapped = _shard_atoms_np(own_dev)
+        if own_dev.ndim in (3, 5):
+            sharded_captured["basis" if own_dev.ndim == 3 else "kernel"] = wrapped
+        return wrapped
+
+    basis, kernels_unused, atom_states, left_out = btm.sphere_kernels(
+        orbitals, own, n_atoms=share.n_atoms, n_r=n_r, e_ref=e_ref,
+        n_s=int(own.index.shape[1]),
+        weights=weights,
+        unit=unit, tol=float(tol),
+        gather=share.gather, gather_device=_keep_sharded_atoms,
+        band_of=band_of, gathered_index_pos=(index_host, pos_host), mesh=mesh_xy,
+        sym_spheres=(None if k_star is None else k_star.sym_spheres),
+        orbits=(None if k_star is None else k_star.orbits))
+    if "basis" in sharded_captured and "kernel" in sharded_captured:
+        basis_sh, k_sh = sharded_captured["basis"], sharded_captured["kernel"]
+        if kernels_unused is not k_sh:
+            safe_delete(kernels_unused)
+    else:
+        # Fused Wyckoff path returns small-cell (n_atoms, ...) directly -> shard immediately.
+        basis_sh = _shard_atoms_np(basis.basis)
+        k_sh = _shard_atoms_np(np.moveaxis(np.asarray(kernels_unused, dtype=np.float64), 2, 0))
+        safe_delete(basis.basis, kernels_unused)
+    ax_pg, n_pg_est, n_blk_est = choose_plane_blocks(grid, int(n_sets), axis=g_axis)
+    atoms_sh = build_sharded_atoms(
+        index_host, basis_sh, counts_all, mesh_xy,
+        grid=grid, n_atoms=share.n_atoms, axis=ax_pg,
+        n_blk=n_blk_est, n_pg=n_pg_est, basis_is_sharded=True,
+    )
+    wyckoff_basis_reps = None
+    if gather_wyckoff_reps and k_star is not None and k_star.orbits is not None and len(k_star.orbits.reps) > 0:
+        reps_dev = device_put_process_local(
+            np.asarray(k_star.orbits.reps, dtype=np.int32), NamedSharding(mesh_xy, P()))
+        wyckoff_basis_reps = np.asarray(
+            _gather_wyckoff_reps_program(mesh_xy)(basis_sh, reps_dev), dtype=np.float64)
+        safe_delete(reps_dev)
+    return atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps
+
+
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None,
                   kernel_tol: float = _KERNEL_TOL) -> Crystal:
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
@@ -1068,7 +1154,6 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     ``kernel_tol``: relative orbital weight the atomic bases may drop.  Moments are off by about as
     much, their derivatives by its square root.
     """
-    from common.collectives import device_put_process_local, put_local_device_shards
     from common.host_spill import safe_delete
     from file_io.qe_save_reader import dft_sys_dim
     from psp.dft_scalars import spin_degeneracy_factor
@@ -1203,58 +1288,15 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     atoms_sh = k_sh = atom_states = wyckoff_basis_reps = None
     if share is not None:
         orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(energy_use), u)
-        sharded_captured: dict[str, jax.Array] = {}
-        local_devs = list(mesh_xy.local_devices)
-
-        def _shard_atoms_np(arr) -> jax.Array:
-            a_pad = _pad_leading_np(np.asarray(arr, dtype=np.float64)[:share.n_atoms], p_sz, 0.0)
-            return device_put_process_local(
-                a_pad, NamedSharding(mesh_xy, P(("x", "y"), *(None,) * (a_pad.ndim - 1))))
-
-        def _keep_sharded_atoms(own_dev: jax.Array) -> jax.Array:
-            if len(local_devs) == 1:
-                spec = P(("x", "y"), *(None,) * (own_dev.ndim - 1))
-                wrapped = put_local_device_shards(
-                    (int(own_dev.shape[0]) * p_sz, *own_dev.shape[1:]),
-                    NamedSharding(mesh_xy, spec), [(local_devs[0], own_dev)],
-                )
-            else:
-                wrapped = _shard_atoms_np(own_dev)
-            if own_dev.ndim in (3, 5):
-                sharded_captured["basis" if own_dev.ndim == 3 else "kernel"] = wrapped
-            return wrapped
-
-        basis, kernels_unused, atom_states, left_out = btm.sphere_kernels(
-            orbitals, own, n_atoms=share.n_atoms, n_r=n_r, e_ref=levels.top_ry,
-            n_s=int(own.index.shape[1]),
+        atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = shard_atoms_and_sphere_kernels(
+            orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=levels.top_ry,
             weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
-            unit=levels.edge_ry, tol=kernel_tol,
-            gather=share.gather, gather_device=_keep_sharded_atoms,
-            band_of=blocks.band_of, gathered_index_pos=(index_host, pos_host), mesh=mesh_xy,
-            sym_spheres=(None if k_star is None else k_star.sym_spheres),
-            orbits=(None if k_star is None else k_star.orbits))
-        del u
-        if "basis" in sharded_captured and "kernel" in sharded_captured:
-            basis_sh, k_sh = sharded_captured["basis"], sharded_captured["kernel"]
-            if kernels_unused is not k_sh:
-                safe_delete(kernels_unused)
-        else:
-            # Fused Wyckoff path returns small-cell (n_atoms, ...) directly -> shard immediately.
-            basis_sh = _shard_atoms_np(basis.basis)
-            k_sh = _shard_atoms_np(np.moveaxis(np.asarray(kernels_unused, dtype=np.float64), 2, 0))
-            safe_delete(basis.basis, kernels_unused)
-        ax_pg, n_pg_est, n_blk_est = choose_plane_blocks(grid, len(levels.sets), axis=g_grid.axis)
-        atoms_sh = build_sharded_atoms(
-            index_host, basis_sh, counts_all, mesh_xy,
-            grid=grid, n_atoms=share.n_atoms, axis=ax_pg,
-            n_blk=n_blk_est, n_pg=n_pg_est, basis_is_sharded=True,
+            unit=levels.edge_ry, tol=kernel_tol, band_of=blocks.band_of,
+            index_host=index_host, pos_host=pos_host, counts_all=counts_all,
+            grid=grid, n_sets=len(levels.sets), g_axis=g_grid.axis,
+            mesh_xy=mesh_xy, k_star=k_star, gather_wyckoff_reps=True,
         )
-        if k_star is not None and k_star.orbits is not None and len(k_star.orbits.reps) > 0:
-            reps_dev = device_put_process_local(
-                np.asarray(k_star.orbits.reps, dtype=np.int32), NamedSharding(mesh_xy, P()))
-            wyckoff_basis_reps = np.asarray(
-                _gather_wyckoff_reps_program(mesh_xy)(basis_sh, reps_dev), dtype=np.float64)
-            safe_delete(reps_dev)
+        del u, orbitals
         receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
         if not left_out <= 10.0 * kernel_tol:
             raise ValueError(

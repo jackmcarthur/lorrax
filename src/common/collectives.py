@@ -177,6 +177,7 @@ __all__ = [
     "all_gather_processes",
     "reduce_scalar_processes",
     "broadcast_from_process",
+    "rank0_compute_broadcast",
     "gather_contiguous_processes",
     "gather_to_host",
     "gather_indexed_blocks",
@@ -1643,9 +1644,10 @@ def broadcast_from_process(x, *, src_rank: int = 0, mesh=None):
     """Broadcast ``src_rank``'s array ``x`` to every process (host ndarray, ``O(x.nbytes)``).
 
     Every rank passes an array with identical shape and dtype (non-source ranks'
-    values are ignored; only ``src_rank`` contributes).  Memory per rank is
-    ``O(x.nbytes)`` — independent of process count ``P``.  At ``P == 1`` this
-    short-circuits to ``np.asarray(x)`` with zero JAX work.
+    values are ignored; only ``src_rank`` contributes).  Supports real, integer,
+    bool, and complex (``complex64`` / ``complex128``) dtypes natively.  Memory
+    per rank is ``O(x.nbytes)`` — independent of process count ``P``.  At ``P == 1``
+    this short-circuits to ``np.asarray(x)`` with zero JAX work.
     """
     import numpy as np
 
@@ -1658,8 +1660,16 @@ def broadcast_from_process(x, *, src_rank: int = 0, mesh=None):
             f"broadcast_from_process: src_rank={src} out of [0, {world})")
     arr = np.asarray(x)
     is_bool = (arr.dtype == np.bool_)
-    contrib_src = arr.astype(np.uint8, copy=False) if is_bool else arr
-    contrib = contrib_src if rank == src else np.zeros_like(contrib_src)
+    is_complex = np.issubdtype(arr.dtype, np.complexfloating)
+    if is_complex:
+        real_dt = np.float64 if arr.dtype == np.complex128 else np.float32
+        packed = np.ascontiguousarray(arr).reshape(-1).view(real_dt).reshape(arr.shape + (2,))
+        contrib = packed if rank == src else np.zeros_like(packed)
+    elif is_bool:
+        contrib_src = arr.astype(np.uint8, copy=False)
+        contrib = contrib_src if rank == src else np.zeros_like(contrib_src)
+    else:
+        contrib = arr if rank == src else np.zeros_like(arr)
     import jax
     if int(jax.local_device_count()) == 1:
         bcast_mesh = (
@@ -1667,9 +1677,12 @@ def broadcast_from_process(x, *, src_rank: int = 0, mesh=None):
             else _process_broadcast_mesh(world)
         )
         out = psum_replicate(contrib, bcast_mesh)
-        return out.astype(np.bool_) if is_bool else out
-    from jax.experimental import multihost_utils as _mh
-    return np.asarray(_mh.broadcast_one_to_all(arr, is_source=(rank == src)))
+    else:
+        from jax.experimental import multihost_utils as _mh
+        out = np.asarray(_mh.broadcast_one_to_all(contrib, is_source=(rank == src)))
+    if is_complex:
+        return np.ascontiguousarray(out, dtype=real_dt).reshape(-1).view(arr.dtype).reshape(arr.shape)
+    return out.astype(np.bool_) if is_bool else out
 
 
 def gather_contiguous_processes(local_arr, n_total: int, *, mesh=None):
@@ -2369,7 +2382,7 @@ _RANK0_READ_CHUNK = 512 * 1024
 #: KeyError)`` callers decide alike on every rank. Anything else: RuntimeError.
 _RANK0_READ_ERRORS = {cls.__name__: cls for cls in (
     ValueError, KeyError, TypeError, OSError, FileNotFoundError, RuntimeError,
-    AttributeError, IndexError, AssertionError)}
+    AttributeError, IndexError, AssertionError, MemoryError)}
 
 
 def _resolve_rank0_read_error(name: str):
@@ -2452,6 +2465,43 @@ def rank0_read(path, *, stage, read):
         name, message = value
         raise _resolve_rank0_read_error(name)(message)
     return value
+
+
+def rank0_compute_broadcast(make, *, mesh=None):
+    """Run ``make()`` on rank 0 and broadcast the pickled result to every rank.
+
+    Uses power-of-2 bucketed :func:`broadcast_from_process` transfers to bound
+    compile cardinality across varying payload sizes, and catches any
+    ``BaseException`` on rank 0 so peers never deadlock waiting on a collective.
+    Re-raises failures on all ranks via :func:`_resolve_rank0_read_error`.
+    """
+    import pickle
+    import numpy as np
+
+    rank, world = process_rank_world()
+    result = None
+    if rank == 0:
+        try:
+            result = make()
+        except BaseException as error:                              # noqa: BLE001
+            if world <= 1:
+                raise
+            result = ("__err__", type(error).__name__, str(error))
+    if world > 1:
+        raw = np.frombuffer(pickle.dumps(result), np.uint8) if rank == 0 else np.zeros(0, np.uint8)
+        size = int(broadcast_from_process(np.array([len(raw)], np.int64), mesh=mesh)[0])
+        bucket = max(4096, 1 << (max(size, 1) - 1).bit_length())
+        buf = np.zeros(bucket, np.uint8)
+        if rank == 0 and size > 0:
+            buf[:size] = raw
+        data = broadcast_from_process(buf, mesh=mesh)
+        result = pickle.loads(np.ascontiguousarray(data[:size]).tobytes())
+    if isinstance(result, tuple) and len(result) == 3 and result[0] == "__err__":
+        err_name, err_msg = result[1], result[2]
+        exc_cls = _resolve_rank0_read_error(err_name)
+        raise exc_cls(err_msg if (exc_cls is not RuntimeError or err_name == "RuntimeError")
+                      else f"{err_name}: {err_msg}")
+    return result
 
 
 def rank0_transaction(path, *, stage, write, validate=None, return_value=False):

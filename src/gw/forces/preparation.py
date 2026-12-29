@@ -9,10 +9,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
-from functools import lru_cache
 from weakref import WeakSet
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding
@@ -22,9 +20,10 @@ from common.gpu_utils import device_budget_bytes
 from common.log import get_logger
 from common.units import RYD_TO_EV
 
-from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_fields as btf, band_tail_moments as btm
+from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_moments as btm
 from ..band_tail_crystal import build_crystal, everywhere, read_levels
-from .planewaves import FACE, complex_rows
+from ..wave_rows import real_rows_sharded_program
+from .planewaves import FACE, ROWS, complex_rows
 
 log = get_logger(__name__)
 #: Steps longer than this (s) are reported.
@@ -38,25 +37,6 @@ _FREE, _RESERVE = 0.5, 80
 _KERNEL_TOL = 1.0e-5
 
 
-@lru_cache(maxsize=1)
-def _real_rows_program():
-    return jax.jit(btf.real_rows)
-
-
-@lru_cache(maxsize=8)
-def _spread_program(mesh, count: int):
-    """``total[r] + w[r] x`` for ``count`` blocks ``(q, n, n)``."""
-    return jax.jit(lambda total, w, x: [t + w[r] * x for r, t in enumerate(total)],
-                   donate_argnums=(0,), out_shardings=[NamedSharding(mesh, FACE)] * count)
-
-
-@lru_cache(maxsize=8)
-def _collect_program(mesh, count: int):
-    """``x + sum_r w[r, q] parts[r]``."""
-    return jax.jit(lambda x, w, parts: sum((w[r][:, None, None] * p for r, p in enumerate(parts)), x),
-                   donate_argnums=(0,), out_shardings=NamedSharding(mesh, FACE))
-
-
 class _Laps(bt.Laps):
     """Tells about every step that took long, for runs of many minutes."""
 
@@ -67,29 +47,11 @@ class _Laps(bt.Laps):
             log.info(f"    {name}: {self.last - before:.0f} s")
 
 
-def whole_atoms(crystal):
-    """The crystal without what only the closure moments need, all atoms and projectors on every host.
-
-    LorraX splits them over the ranks; its functions of one orbital, which are differentiated, take them whole.
-    """
-    from common.collectives import gather_to_host
-    crystal, atoms = replace(crystal, atoms=None, sets=[], atom_states=None), crystal.atoms
-    if atoms is None:
-        return crystal
-    split = crystal.hamiltonian.projectors
-    index, position, beta, coupling, counts, basis = (np.asarray(gather_to_host(x))[:split.n_atoms] for x in (
-        split.index, split.position, split.beta, split.coupling, split.counts, atoms.basis))
-    cover = btm.cover_table(index, counts, int(np.prod(crystal.grid)))
-    return replace(
-        crystal, atoms=btf.Atoms(index, position, basis, cover), hamiltonian=crystal.hamiltonian._replace(
-            projectors=btm.Projectors(index, position, beta, coupling, cover, split.couplings_is_real)))
-
-
 def uneven_in_time(wfn, weights) -> float:
     """Largest difference between the weights ``(n_k, n)`` at k and -k, relative to the largest weight."""
+    from common.kpoint_utils import match_kpoints_periodic
     k = np.asarray(wfn.kvecs(k="full_bz"), float)
-    d = k[:, None] + k[None]
-    opposite = np.abs(d - np.rint(d)).max(axis=2).argmin(axis=1)
+    opposite, _ = match_kpoints_periodic(k, k, sign=+1, tol=1.0e-6, require_bijection=True)
     return float(np.abs(weights[opposite] - weights).max() / max(np.abs(weights).max(), 1.0e-300))
 
 
@@ -229,9 +191,15 @@ class Stack:
         else:
             total = [_empty(self.prep, rows) for _ in range(len(w_np))]
             rem = active
-        for l_idx in rem:
-            total = _spread_program(self.prep.mesh, len(total))(
-                total, everywhere(w_np[:, l_idx], self.prep.mesh), self.get(l_idx, rows))
+        if rem:
+            ops = algebra.face_ops(self.prep.mesh)
+            for l_idx in rem:
+                x = self.get(l_idx, rows)
+                total = [
+                    ops.lin((1.0, t), (float(w_np[r, l_idx]), x), donate_first=True)
+                    if w_np[r, l_idx] != 0.0 else t
+                    for r, t in enumerate(total)
+                ]
         return total
 
     def add(self, weights, rows, parts) -> None:
@@ -269,9 +237,12 @@ class Stack:
                 for sp in spills:
                     release_host_spill(sp)
             return
+        ops = algebra.face_ops(self.prep.mesh)
         for l_idx in active:
-            self.put(l_idx, rows, _collect_program(self.prep.mesh, len(parts))(
-                self.get(l_idx, rows), everywhere(w_np[:, l_idx, None] * q, self.prep.mesh), parts))
+            terms = [(1.0, self.get(l_idx, rows))] + [
+                (w_np[r, l_idx] * q, p) for r, p in enumerate(parts) if w_np[r, l_idx] != 0.0
+            ]
+            self.put(l_idx, rows, ops.lin(*terms, donate_first=True))
 
     def release(self) -> None:
         if self.store is not None:
@@ -309,6 +280,21 @@ class Preparation:
         self.q_neg = np.asarray(q_negation_index((int(meta.nkx), int(meta.nky), int(meta.nkz))), np.int64)
         trs_attr = getattr(wfn, "trs_holds", None)
         self.trs_holds = bool(getattr(sym, "trs_allowed", True)) if trs_attr is None else bool(trs_attr)
+        nspin = int(getattr(wfn, "nspin", getattr(meta, "nspin_wfnfile", 1)))
+        if nspin != 1:
+            raise ValueError(
+                f"GATE forces_spin: got: nspin = {nspin} (collinear spin-polarized WFN); "
+                "want: nspin == 1 (spin-unpolarized or non-magnetic spinor); "
+                "why: forces assume a single spin channel with factor g_s = 2 / nspinor; "
+                "fix: use a spin-unpolarized WFN (nspin = 1) or disable forces.")
+        nspinor = int(getattr(wfn, "nspinor", getattr(meta, "nspinor_wfnfile", 1)))
+        if nspinor == 2 and not self.trs_holds:
+            raise ValueError(
+                f"GATE forces_magnetic_soc: got: nspinor = {nspinor} with trs_holds = {self.trs_holds} "
+                "(magnetic SOC breaking time-reversal symmetry); "
+                "want: nspinor == 1 or time-reversal-symmetric SOC (trs_holds = True); "
+                "why: magnetic SOC forces require spin-current / magnetization xc kernels not yet implemented; "
+                "fix: use a non-magnetic SOC WFN with time-reversal symmetry or disable forces.")
         self.n_q, self.n_mu = int(op.values.shape[0]), int(meta.mu_basis.n_packed)
         self.q_weight = np.asarray(op.star_sizes(), float) / int(sym.nk_tot)
         self.g_s = 2.0 / max(1, int(meta.nspinor_wfnfile))
@@ -622,7 +608,8 @@ class Preparation:
             if getattr(self, "_frame_h_inv", None) is not None:
                 self._frame_h_inv.put(0, rows, frame["h_inv"])
         if self.real.all() and int(self.wfn.nspinor) == 1:          # half the room, real products; spinors stay complex
-            self.fields = _real_rows_program()(self.fields)
+            spec = getattr(getattr(self.fields, "sharding", None), "spec", ROWS)
+            self.fields = real_rows_sharded_program(mesh, spec)(self.fields)
         self.lap("fields and closure moments", self.fields)
 
     # -----------------------------------------------------------------------

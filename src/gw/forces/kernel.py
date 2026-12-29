@@ -13,17 +13,34 @@ So the kernel costs no pass of its own.  Theory: docs/theory/exciton-forces.md.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field
 from functools import lru_cache
 
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
-from jax.sharding import NamedSharding
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 from ..band_tail_crystal import here
 from .planewaves import FACE, REP, ROWS, Orbitals, Spheres, _compiled, everywhere, from_points
 from .preparation import Preparation, Stack
+
+_SLOPE_SLAB = P(None, None, None, ("x", "y"))
+
+
+class _LazySlope:
+    """Data descriptor preserving dataclass ``Kernel.slope`` while reading SlabIO lazily."""
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        val = object.__getattribute__(obj, "_slope")
+        if val is not None:
+            return val
+        return obj._read_slope_host()
+
+    def __set__(self, obj, value):
+        object.__setattr__(obj, "_slope", value)
 
 
 @dataclass(frozen=True)
@@ -38,13 +55,41 @@ class Kernel:
     direct: float
     kgrid: tuple
     density_matrix: np.ndarray          # (n_k, n, n): dOmega = sum P[m, n] <n|dH|m>
-    slope: np.ndarray                   # (n_k, n, mu): Q, points as in the centroid file, components fastest
+    slope: np.ndarray | None = field(repr=False, compare=False)
     virial: np.ndarray                  # (n_k, n): Re <psi_n|Q_n>
     gauge_m: np.ndarray | None = None   # optional (n, n) unitary row rotation M applied to (slope, density_matrix)
+    k_order: np.ndarray | None = None
+    slope_shape: tuple[int, int, int, int] | None = None
+    _mesh: object = field(default=None, repr=False, compare=False)
 
     @property
     def stop(self) -> int:
         return self.first + self.density_matrix.shape[1]
+
+    def _read_slope_host(self) -> np.ndarray:
+        """Read ``(n_k, n, mu * spins)`` host slope lazily from ``SlabIO`` (used on direct ``.slope`` access)."""
+        from bse.bse_gradient import read_psi_slope_slab
+        from common.collectives import gather_to_host
+        from common.host_spill import safe_delete
+        from file_io.commit_state import open_h5_settled
+
+        if self._mesh is not None:
+            slab = read_psi_slope_slab(self.path, self._mesh, partition_spec=_SLOPE_SLAB)
+            try:
+                raw = np.asarray(gather_to_host(slab))
+            finally:
+                safe_delete(slab)
+            if self.slope_shape is not None:
+                raw = raw[..., :int(self.slope_shape[3])]
+        else:
+            with open_h5_settled(self.path, "r") as f:
+                raw = np.asarray(f["psi_slope"][()])
+        if self.k_order is not None:
+            raw = raw[self.k_order]
+        arr = np.swapaxes(raw, 2, 3).reshape(*raw.shape[:2], -1)
+        if self.gauge_m is not None:
+            arr = np.einsum("ma,kap->kmp", self.gauge_m, arr)
+        return arr
 
     def rotated(self, gauge) -> "Kernel":
         """Rotate ``density_matrix`` (``M^* P M^T = U^H P U``) and ``slope`` (``M Q``) into ``gauge``'s real basis."""
@@ -56,8 +101,14 @@ class Kernel:
             )
         m = gauge.submatrix(self.first, self.stop)
         dm_rot = np.einsum("ma,kab,nb->kmn", m.conj(), self.density_matrix, m)
-        slope_rot = np.einsum("ma,kap->kmp", m, self.slope)
-        return replace(self, density_matrix=dm_rot, slope=slope_rot, gauge_m=m)
+        raw_slope = object.__getattribute__(self, "_slope")
+        slope_rot = None if raw_slope is None else np.einsum("ma,kap->kmp", m, raw_slope)
+        new_gauge_m = m if self.gauge_m is None else (m @ self.gauge_m)
+        return Kernel(
+            self.path, self.first, omega=self.omega, bands=self.bands, exchange=self.exchange, direct=self.direct,
+            kgrid=self.kgrid, density_matrix=dm_rot, slope=slope_rot, virial=self.virial, gauge_m=new_gauge_m,
+            k_order=self.k_order, slope_shape=self.slope_shape, _mesh=self._mesh,
+        )
 
     def virial_from_overlaps(self, orbitals: Orbitals, r_face, mesh) -> np.ndarray:
         """``Re <psi_old_n | opened_old_n>`` recovered from rotated ``r = <psi_new | opened_new>``."""
@@ -85,9 +136,38 @@ class Kernel:
 
     def opened(self, orbitals: Orbitals, spheres: Spheres, basis, mesh):
         """Rows ``open_n(G) = N_r^(-1/2) sum_mu exp(-i (k + G) r_mu) Q_n(mu)``."""
+        from common.host_spill import safe_delete
+        raw_slope = object.__getattribute__(self, "_slope")
+        if raw_slope is None:
+            from bse.bse_gradient import read_psi_slope_slab
+            slab = read_psi_slope_slab(self.path, mesh, partition_spec=_SLOPE_SLAB)
+            try:
+                n_mu = int(self.slope_shape[3]) if self.slope_shape is not None else len(basis.canonical_indices)
+                before = self.first - orbitals.first
+                has_k_order = self.k_order is not None
+                has_gauge = self.gauge_m is not None
+                k_ord_dev = everywhere(
+                    self.k_order if has_k_order else np.zeros(1, dtype=np.int32), mesh,
+                )
+                gauge_dev = everywhere(
+                    np.asarray(self.gauge_m, dtype=np.complex128) if has_gauge else np.zeros((1, 1), dtype=np.complex128),
+                    mesh,
+                )
+                rows = _slope_slab_to_rows_program(
+                    mesh, int(orbitals.rows.shape[1]), int(before), int(n_mu), has_gauge, has_k_order,
+                )(slab, k_ord_dev, gauge_dev)
+            finally:
+                safe_delete(slab)
+            try:
+                return from_points(rows, spheres, basis.canonical_indices, basis.lattice, mesh)
+            finally:
+                safe_delete(rows)
         from common.collectives import device_put_process_local
-        rows = device_put_process_local(self.on_rows(orbitals, self.slope, 1), NamedSharding(mesh, ROWS))
-        return from_points(rows, spheres, basis.canonical_indices, basis.lattice, mesh)
+        rows = device_put_process_local(self.on_rows(orbitals, raw_slope, 1), NamedSharding(mesh, ROWS))
+        try:
+            return from_points(rows, spheres, basis.canonical_indices, basis.lattice, mesh)
+        finally:
+            safe_delete(rows)
 
     def line(self, prep: Preparation) -> Stack:
         """``N_k D_q^T`` between interpolation points, ``D_q = sum_R exp(2 pi i q R) D_R``."""
@@ -121,6 +201,9 @@ class Kernel:
         return out
 
 
+Kernel.slope = _LazySlope()
+
+
 @lru_cache(maxsize=2)
 def _rotated_virial_program(mesh):
     """``Re diag(M^T r M^*)`` on a distributed ``FACE`` overlap matrix ``r``."""
@@ -151,15 +234,45 @@ def _to_momenta_program(mesh, kgrid: tuple[int, int, int]):
     return _compiled(mesh, local, (FACE, REP), FACE)
 
 
+@lru_cache(maxsize=8)
+def _slope_slab_to_rows_program(
+    mesh, nb_pad: int, before: int, n_mu: int, has_gauge: bool, has_k_order: bool,
+):
+    """Convert SlabIO ``psi_slope (n_k, n_bse, n_s, n_mu_pad)`` on ``_SLOPE_SLAB`` -> ``ROWS (n_k, nb_pad, n_mu*n_s)``."""
+    from lxkit import all_to_all
+
+    def local(slab, k_order, gauge_m):
+        if has_k_order:
+            slab = jnp.take(slab, k_order, axis=0)
+        if has_gauge:
+            slab = jnp.einsum("ma,kasp->kmsp", gauge_m, slab)
+        n_k, n_bse, n_s, n_mu_loc = (int(d) for d in slab.shape)
+        flat = jnp.swapaxes(slab, 2, 3).reshape(n_k, n_bse, n_mu_loc * n_s)
+        after = int(nb_pad) - int(before) - n_bse
+        padded = jnp.pad(flat, ((0, 0), (int(before), after), (0, 0)))
+
+        def _one_k(x_k):
+            y_k = all_to_all(x_k, ("x", "y"), split_axis=0, concat_axis=1, tiled=True)
+            return lax.slice_in_dim(y_k, 0, int(n_mu) * n_s, axis=1)
+
+        return lax.map(_one_k, padded)
+
+    return _compiled(mesh, local, (_SLOPE_SLAB, REP, REP), ROWS)
+
+
 def read_kernel(path: str, k_crys, mesh) -> Kernel | None:
     """The slopes in ``path``, or None if it holds weights only."""
     from bse.bse_gradient import read_exciton_gradient
 
-    eg = read_exciton_gradient(path, k_crys=k_crys, mesh=mesh)
+    eg = read_exciton_gradient(path, k_crys=k_crys, mesh=mesh, load_slope=False)
     if eg is None:
         return None
-    slope = np.swapaxes(eg.psi_slope, 2, 3).reshape(*eg.psi_slope.shape[:2], -1)
+    slope = (
+        None if eg.psi_slope is None
+        else np.swapaxes(eg.psi_slope, 2, 3).reshape(*eg.psi_slope.shape[:2], -1)
+    )
     return Kernel(
         eg.path, eg.first, omega=eg.omega, bands=eg.bands, exchange=eg.exchange, direct=eg.direct,
         kgrid=eg.kgrid, density_matrix=eg.density_matrix, virial=eg.virial, slope=slope,
+        k_order=eg.k_order, slope_shape=eg.psi_slope_shape, _mesh=mesh,
     )

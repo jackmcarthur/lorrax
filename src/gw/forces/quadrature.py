@@ -15,7 +15,6 @@ damped least-squares fit.  Theory: docs/theory/rpa-forces.md, docs/theory/excito
 """
 from __future__ import annotations
 
-import pickle
 from dataclasses import dataclass
 
 import numpy as np
@@ -361,42 +360,13 @@ def _response_near_axis(points, lowest: float, highest: float) -> tuple:
     return np.concatenate(times), np.concatenate([c.real, c.imag])
 
 
-_SHARED_EXC_TYPES = {
-    "ValueError": ValueError,
-    "RuntimeError": RuntimeError,
-    "TypeError": TypeError,
-    "KeyError": KeyError,
-    "IndexError": IndexError,
-    "FileNotFoundError": FileNotFoundError,
-    "OSError": OSError,
-    "MemoryError": MemoryError,
-}
-
-
 def shared(make, *, mesh=None):
     """The result of ``make()`` on the first rank, for all: round-off may change the number of times."""
-    from common.collectives import broadcast_from_process, process_rank_world
+    from common.collectives import rank0_compute_broadcast
     from runtime.blas_env import blas_thread_pool
-    (rank, world), result = process_rank_world(), None
-    if rank == 0:
-        try:
-            with blas_thread_pool(cap=16):                          # a GPU rank starts with one
-                result = make()
-        except BaseException as error:                              # noqa: BLE001
-            if world == 1:
-                raise
-            result = ("__err__", type(error).__name__, str(error))  # picklable failure for waiting peers
-    if world > 1:
-        raw = np.frombuffer(pickle.dumps(result), np.uint8) if rank == 0 else np.zeros(0, np.uint8)
-        size = int(broadcast_from_process(np.array([len(raw)], np.int64), mesh=mesh)[0])
-        bucket = max(4096, 1 << (max(size, 1) - 1).bit_length())
-        buf = np.zeros(bucket, np.uint8)
-        if rank == 0 and size > 0:
-            buf[:size] = raw
-        data = broadcast_from_process(buf, mesh=mesh)
-        result = pickle.loads(np.ascontiguousarray(data[:size]).tobytes())
-    if isinstance(result, tuple) and len(result) == 3 and result[0] == "__err__":
-        exc_cls = _SHARED_EXC_TYPES.get(result[1], RuntimeError)
-        raise exc_cls(result[2] if (exc_cls is not RuntimeError or result[1] == "RuntimeError")
-                      else f"{result[1]}: {result[2]}")
-    return result
+
+    def _run():
+        with blas_thread_pool(cap=16):                              # a GPU rank starts with one
+            return make()
+
+    return rank0_compute_broadcast(_run, mesh=mesh)

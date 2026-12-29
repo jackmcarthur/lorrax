@@ -41,7 +41,7 @@ from ..wave_rows import (
     pack_real_pairs as _pack_real_pairs,
     padded as _padded,
     pair_real_rows as _pair_real,
-    real_rows as _real_rows,
+    real_rows_sharded_program as _real_rows_sharded_program,
     unpack_real_pairs as _unpack_real_pairs,
     unpair_rows as _unpair,
     wave_chunks as _wave_chunks,
@@ -602,12 +602,6 @@ def _symmetrize_real_gamma_program(mesh):
     )
 
 
-@lru_cache(maxsize=2)
-def _real_gauge_split_program(mesh):
-    """Compact ``(1, n, n_G)`` real rows ``Re c - Im c`` for real-gauge Gamma scalar orbitals."""
-    return _compiled(mesh, _real_rows, (ROWS,), ROWS)
-
-
 def build_real_gamma_gauge(
     rows,
     energy,
@@ -670,9 +664,7 @@ def build_real_gamma_gauge(
         ok = bool(int(broadcast_from_process(np.array([1 if ok else 0], dtype=np.int64), mesh=mesh)[0]))
         if not ok:
             return None
-        packed = np.stack([m_slots.real, m_slots.imag], axis=-1)
-        bcast = np.asarray(broadcast_from_process(packed, mesh=mesh), dtype=np.float64)
-        m_slots = np.ascontiguousarray(bcast[..., 0] + 1.0j * bcast[..., 1], dtype=np.complex128)
+        m_slots = np.ascontiguousarray(broadcast_from_process(m_slots, mesh=mesh), dtype=np.complex128)
         if rank != 0:
             blocks_list = [(lo, hi, m_slots[lo:hi, :hi - lo].copy()) for lo, hi in groups]
     elif not ok:
@@ -704,7 +696,7 @@ def make_real_gamma_orbitals(rows_rot, spheres: Spheres, energy, first: int, cou
     nb_padded = int(rows_rot.shape[1])
     last = int(first) + np.minimum(np.arange(nb_padded), int(count) - 1)
     pts = at_points(rows_rot, spheres, meta, mesh, real_gamma=True)
-    sp = _real_gauge_split_program(mesh)(rows_rot)
+    sp = _real_rows_sharded_program(mesh, ROWS)(rows_rot)
     return Orbitals(rows_rot, pts, np.asarray(energy, float)[:, last], int(first), int(count), sp, real_gamma=True)
 
 
@@ -940,9 +932,13 @@ def _convolution_program(
             c = c.reshape(len(c), -1, index.shape[1])
             c = jax.vmap(_pair_real)(c, partner) if real else c
             u = plan.compact_to_rbox(plan.scatter_to_compact(c, index, compact_index=True),
-                                     norm="forward").reshape(*c.shape[:2], n_r)
+                                     norm="forward")
             if not is_gamma:
-                u = u * phase[:, None]
+                px, py, pz = phase
+                u = u * px[:, None, :, None, None]
+                u = u * py[:, None, None, :, None]
+                u = u * pz[:, None, None, None, :]
+            u = u.reshape(*c.shape[:2], n_r)
             whole = u if len(place) == n_k == 1 else jnp.zeros(
                 (n_k, c.shape[1], n_r), u.dtype).at[place].set(u)
             return to_cells(whole)
@@ -950,9 +946,13 @@ def _convolution_program(
         def back(psi):
             index, phase, place, partner = spheres
             u = to_momenta(psi)[place]
+            u = u.reshape(*u.shape[:2], *grid)
             if not orb_gamma:
-                u = u * jnp.conj(phase)[:, None]
-            box = orbital_plan.rbox_to_compact(u.reshape(*u.shape[:2], *grid), norm="forward")
+                px, py, pz = phase
+                u = u * jnp.conj(px)[:, None, :, None, None]
+                u = u * jnp.conj(py)[:, None, None, :, None]
+                u = u * jnp.conj(pz)[:, None, None, None, :]
+            box = orbital_plan.rbox_to_compact(u, norm="forward")
             c = orbital_plan.gather_from_compact(box, index, compact_index=True)
             if trs_spinor:
                 k_neg_idx, neg_index = trs_tables
@@ -1001,38 +1001,37 @@ class Convolution:
 
     def __init__(self, spheres: Spheres, q_crys, q_g, q_live, mesh):
         from scipy.fft import next_fast_len
+        from common.kpoint_utils import match_kpoints_periodic
         q_g = np.where(q_live[..., None], q_g, 0)
         # The smallest box whose products alias only outside the spheres of the orbitals.
         reach = 2 * np.abs(spheres.g).max(axis=(0, 1)) + np.abs(q_g).max(axis=(0, 1)) + 1
         grid = tuple(next_fast_len(int(n)) for n in reach)
         put = partial(everywhere, mesh=mesh)
-        r = None
+        axes = tuple(np.arange(n, dtype=np.float64) / n for n in grid)
 
         def _is_gamma(k_arr):
             return bool(len(k_arr) == 1 and np.allclose(k_arr, 0.0, atol=1.0e-12))
 
         def tables(k, g, live):
-            nonlocal r
             plan, index = SphereBoxPlan.from_gvecs_with_index(g, grid, live)
             partner = partners(k, g, live, grid) if spheres.partner is not None else np.zeros(1, np.int32)
             k_arr = np.asarray(k, float)
             gamma = _is_gamma(k_arr)
             if gamma:
-                phase = np.zeros(1, np.float64)
+                phase = None
             else:
-                if r is None:
-                    r = np.stack(np.meshgrid(*(np.arange(n) / n for n in grid), indexing="ij"), -1).reshape(-1, 3)
-                phase = np.exp(2j * np.pi * (k_arr @ r.T))
-            return plan, gamma, tuple(map(put, (index, phase, grid_place(k, spheres.kgrid).astype(np.int32), partner)))
+                phase = tuple(
+                    put(np.exp(2j * np.pi * np.outer(k_arr[:, ax], frac)))
+                    for ax, frac in enumerate(axes)
+                )
+            return plan, gamma, (put(index), phase, put(grid_place(k, spheres.kgrid).astype(np.int32)), put(partner))
         self.grid = grid
         orbital_plan, orb_gamma, self.spheres = tables(spheres.k_crys, spheres.g, spheres.live)
         field_plan, field_gamma, self.waves = tables(q_crys, q_g, q_live)
         # Precompute (-k, -G - m_shift) gather map for spinor TRS half-block reconstruction.
         k_c = np.asarray(spheres.k_crys, float)
-        d_k = k_c[:, None, :] + k_c[None, :, :]
-        err_k = np.abs(d_k - np.rint(d_k)).max(axis=2)
-        k_neg_idx = err_k.argmin(axis=1).astype(np.int32)
-        k_closed = bool(err_k[np.arange(len(k_c)), k_neg_idx].max() < 1.0e-6)
+        k_neg_idx, max_err_k = match_kpoints_periodic(k_c, k_c, sign=+1, tol=None, require_bijection=False)
+        k_closed = bool(max_err_k < 1.0e-6 and int(np.unique(k_neg_idx).size) == len(k_c))
         m_shift = np.rint(k_c + k_c[k_neg_idx]).astype(np.int64)
         g_neg = -np.asarray(spheres.g, np.int64) - m_shift[:, None, :]
         flat_neg = np.ravel_multi_index(tuple(np.moveaxis(g_neg % np.asarray(grid), -1, 0)), grid)

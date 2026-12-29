@@ -8,13 +8,17 @@ helpers used by both :mod:`gw.band_tail_fields` and :mod:`gw.forces`.
 """
 from __future__ import annotations
 
+from functools import lru_cache
+
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 __all__ = [
     "real_rows",
+    "real_rows_sharded_program",
     "pair_rows",
     "unpair_rows",
     "from_real_rows",
@@ -24,6 +28,7 @@ __all__ = [
     "mirrored",
     "wave_chunks",
     "padded",
+    "pad_leading_to_mesh",
     "compiled",
     "apply_face_to_wave_rows",
 ]
@@ -107,6 +112,21 @@ def padded(a, width: int):
     return jnp.pad(a, [(0, 0)] * (a.ndim - 1) + [(0, -a.shape[-1] % width)])
 
 
+def pad_leading_to_mesh(arr: np.ndarray, p_sz, pad_val=0) -> np.ndarray:
+    """Pad leading axis of host array ``arr`` to a positive multiple of ``p_sz`` (int or ``Mesh``)."""
+    a = np.asarray(arr)
+    p = int(p_sz) if isinstance(p_sz, (int, np.integer)) else int(p_sz.size)
+    if p <= 0:
+        raise ValueError(f"pad_leading_to_mesh: p_sz must be positive, got {p}")
+    n = int(a.shape[0])
+    n_pad = max(p, -(-n // p) * p)
+    if n_pad == n:
+        return np.ascontiguousarray(a)
+    out = np.full((n_pad, *a.shape[1:]), pad_val, dtype=a.dtype)
+    out[:n] = a
+    return out
+
+
 def compiled(mesh, fn, in_specs, out_specs, **options):
     """Compile a ``shard_map`` program on ``mesh`` via ``distrib_la.cuda_lhs_jit``."""
     from distrib_la import cuda_lhs_jit
@@ -114,6 +134,12 @@ def compiled(mesh, fn, in_specs, out_specs, **options):
                              is_leaf=lambda x: isinstance(x, P))
     return cuda_lhs_jit(mesh, shard_map(fn, mesh=mesh, in_specs=in_specs, out_specs=out_specs,
                                         check_vma=False), out_shardings=shardings, **options)
+
+
+@lru_cache(maxsize=8)
+def real_rows_sharded_program(mesh, spec=P(None, ("x", "y"), None)):
+    """Cached ``shard_map`` program computing :func:`real_rows` on sharding ``spec``."""
+    return compiled(mesh, real_rows, (spec,), spec)
 
 
 def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int, *, already_mirrored: bool = False):
