@@ -45,6 +45,9 @@ _EDGE_MIN_EV = 15.0
 #: of the SCF run (Si, SCF on 8^3: 0.0005 Ry on 6^3, 0.004 on 4^3, 0.024 on 2^3).  A local
 #: potential commutes with the fields; an error of it enters only M_3, relative to the edge.
 _HAMILTONIAN_TOL = 0.01
+#: Mean ``|<H - eps>|`` per occupied state (Ry) from which on the user is told that the orbitals do not
+#: belong to the density behind their energies: GW takes its Hartree potential from the orbitals.
+_START_TOL_RY = 2.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
 #: External states within this distance of the gap shape the trial functions.
@@ -1332,14 +1335,15 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
             f"below {2.0 * tol_ry:.2g}; why: the rebuilt DFT Hamiltonian is not the one of the "
             "WFN: a k grid much coarser than that of the SCF run, another pseudopotential, or +U; "
             "fix: a denser k grid, the pseudopotentials of the DFT run, or w_band_tail = false.")
-    if abs_residual > tol_ry:
+    if abs_residual > _START_TOL_RY:
         log.warning(
-            "per-band <H - eps> residuals exceed tolerance despite small signed mean (cancellation)",
+            "the orbitals of the WFN do not belong to the density behind their energies",
             extra=message(
-                "w_band_tail_hamiltonian_cancellation",
-                found=("mean |<H - eps>| / RMS", f"{abs_residual:.2e} / {rms_residual:.2e} Ry (mean {residual:.2e} Ry)"),
-                needs=f"mean |<H - eps>| <= {tol_ry:.2g} Ry",
-                fix="check that the WFN k-grid, pseudopotentials, and PBE functional match the SCF"))
+                "w_band_tail_start",
+                found=("mean |<H - eps>|, RMS", f"{abs_residual:.2e}, {rms_residual:.2e} Ry (signed mean {residual:.2e} Ry)"),
+                needs=f"mean |<H - eps>| <= {_START_TOL_RY:.0e} Ry",
+                fix="iterate the DFT run to self-consistency with this filling and k grid; GW takes its "
+                    "Hartree potential from the orbitals, so single levels can be wrong by far more"))
 
     sets = build_orbital_sets_g(
         table, k_sh, atoms_sh, g_grid, g_tables,

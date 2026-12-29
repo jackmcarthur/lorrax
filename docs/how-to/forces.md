@@ -123,6 +123,10 @@ level_shift = "542-543: -3.2"   # eV, bands from 1
 
 Density and orbitals stay those of PBE. How far the level moves matters little: 2 eV changed the GW gap by 0.001 eV and the lowest exciton by 0.11 eV (46 atoms, below).
 
+**Iterate to self-consistency with this filling.** LORRAX takes the Hartree potential from the orbitals of the WFN, the levels come from the density that QE had. Orbitals of a single `bands` run in the
+potential of another density bring both apart. The run warns when they are (`w_band_tail_start`: mean $\vert\langle n\vert H-\varepsilon_n\vert n\rangle\vert$ of the filled levels above 2 mRy). With several k points,
+where `from_input` is not possible, repeat: orbitals from a `bands` run, density of the levels to be filled, mixing, next `charge-density.hdf5`; six rounds were enough.
+
 **A local potential is second best.** `energy_pseudo_dir` names the real pseudopotentials when the DFT run had other *local* ones, for example a repulsive Gaussian in an empty site as the
 pseudopotential of an atom without charge and projectors. Make `kin_ion.h5` with the real ones too. The potential itself is taken out of all energies. The density that it leaves is not: one-shot
 GW keeps it in the Hartree potential. The same 46 atoms, an S₂ pair and an electron that has moved to an empty site next to it:
