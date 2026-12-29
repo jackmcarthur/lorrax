@@ -230,12 +230,17 @@ with the whole matrix $P$ of (EF 8), electrons positive and holes negative. Few 
 * Bands of the window mix with bands outside: $\vert di\rangle=\sum_{m\ {\rm outside}}\vert m\rangle\langle m\vert dH\vert i\rangle/(\varepsilon_i-\varepsilon_m)$, stored and omitted ones as in
   [section 4](#following).
 * $H^{QP}$ changes as an operator: the states $\vert a\rangle$ with the weights $p_a$ take the place of the carriers of section 1, and $\Sigma_c$ is read at
-  $\langle a\vert H\vert a\rangle$.
+  $\langle a\vert H\vert a\rangle$, at most $0.7\,E_{\rm gap}$ inside the bands. $\vert a\rangle$ is no eigenstate, so this energy is a choice, and up to there the
+  imaginary frequencies of [section 2](#rule) are enough.
 * Exchange and attraction mix $n'$ with quasiparticle states that the exciton does not contain, further up or across the gap. That is first order in
   $\langle m'\vert\kappa_{n'}\rangle/(E_{n'}-E_{m'})$, and $dH^{QP}$ is taken as $dH$ there.
 
 **Approximations.** The omitted bands see only the diagonal of $\rho$ between bands. LorraX's matrix is $\frac12[\Sigma_{ij}(\varepsilon_i)+\Sigma_{ij}(\varepsilon_j)]$, not $\Sigma$ at
 $\langle a\vert H\vert a\rangle$. Both make the energy of the force pass differ a little from that of the BSE run; rank 0 prints the two.
+
+**Test.** 46 atoms with an S₂ pair and an empty chlorine site (hackmanite), 2×2×1 k points, the eight lowest excitons, charge transfer from S₂ into the empty site. Along the path on
+which a sodium ion follows the electron, 1.42 eV/Å from the energies of two GW and BSE runs 0.23 Å apart and 1.47 eV/Å from the force pass, 3.8 % more, with $\Sigma_c$ at
+$\langle a\vert H\vert a\rangle$ throughout. With the limit of $0.7\,E_{\rm gap}$ it is 1.48 eV/Å, in 8 instead of 19 minutes on four A100.
 
 ## 7 What is missing {#missing}
 

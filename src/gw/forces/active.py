@@ -29,9 +29,12 @@ from jax.sharding import NamedSharding
 from .bands import Backward, Outer, power_terms
 from .kernel import Kernel
 from .planewaves import FACE, Orbitals, at_points, combine, everywhere, overlaps, row_products, split
+from .quadrature import REACH
 
 #: Quasiparticle energies (Ry) closer than this do not count as different.
 _SAME_ENERGY = 1.0e-4
+#: Share of the depth that imaginary frequencies serve at which Sigma_c is read at most.
+_READ = 0.95
 
 
 @dataclass(frozen=True)
@@ -62,11 +65,19 @@ class States:
         """``<i|rho|i>`` of the lowest bands, up to the last one of the window."""
         return np.pad(np.einsum("kia,ka->ki", np.abs(self.mix) ** 2, self.weight), ((0, 0), (self.first, 0)))
 
+    def read_at(self, gap: float) -> np.ndarray:
+        """Where ``Sigma_c`` is read: at ``<a|H|a>``, but not so deep in the bands that ``a`` could emit an excitation.
+
+        ``a`` is no eigenstate, so its own energy is a choice; this one needs imaginary frequencies only.
+        """
+        reach = _READ * REACH * gap
+        return np.clip(self.energy, -reach, gap + reach)
+
     def depth(self, gap: float) -> tuple:
-        """How far (Ry) electrons and holes with a weight lie inside their bands."""
-        on, electron = self.weight != 0.0, self.energy > 0.5 * gap
-        return (float(max((self.energy - gap)[on & electron].max(initial=0.0), 0.0)),
-                float(max((-self.energy)[on & ~electron].max(initial=0.0), 0.0)))
+        """How far (Ry) inside their bands ``Sigma_c`` is read for electrons and holes with a weight."""
+        on, electron, energy = self.weight != 0.0, self.energy > 0.5 * gap, self.read_at(gap)
+        return (float(max((energy - gap)[on & electron].max(initial=0.0), 0.0)),
+                float(max((-energy)[on & ~electron].max(initial=0.0), 0.0)))
 
 
 def _face(matrix, mesh):
@@ -118,7 +129,9 @@ def follow(work, kernel: Kernel, states: States, outer: Outer, terms, z, pulls, 
     tail = Outer(window, mesh)
     mine = _outer_slope(work, power_terms(prep.energy, p, first_power), z, pulls, row, tail, window.pad(p) / n_k, back)
     # The energies at which Sigma_c is read are <a|H|a> and <i|H|i>.
-    chi_states, chi = (_on_rows(0.5 * _diagonal(x.mixing) * x.orbitals.live, x.orbitals.rows) for x in (outer, tail))
+    follows = outer.orbitals.pad((states.read_at(prep.gap) == states.energy) * 1.0)          # else it is read at an edge
+    chi_states, chi = (_on_rows(0.5 * _diagonal(x.mixing) * on, x.orbitals.rows)
+                       for x, on in ((outer, follows), (tail, tail.orbitals.live)))
     # Exchange and attraction: slopes on the quasiparticle states of the exciton.
     size = window.rows.shape[1]
     qp = rotated(stored, window, kernel.rotation, kernel.rotation_energy, states.first)
