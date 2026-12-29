@@ -879,12 +879,18 @@ def test_pairs_of_the_cell_around_gamma(cpu_mesh_2x2):
 
     def put(x):
         return tuple(_face(a, mesh) for a in x)
-    v_bar, r_bar, e_bar = head._backward_program(mesh, n_occ)(
-        put(v), put(r), jnp.asarray(e), jnp.asarray(nu), jnp.asarray(b))
+    e_dev, e_occ_dev = pw.everywhere(e, mesh), pw.everywhere(e[:, :4], mesh)
+    empty_mask = pw.everywhere(np.arange(8) >= n_occ, mesh)
+    occ_mask = pw.everywhere(np.arange(4) < n_occ, mesh)
+    nu_dev, b_dev = pw.everywhere(nu, mesh), pw.everywhere(b, mesh)
+    v_bar, r_bar, e_bar = head._backward_masked_program(mesh)(
+        put(v), put(r), e_dev, e_occ_dev, empty_mask, occ_mask, nu_dev, b_dev)
     found = 2.0 * (np.vdot(dv, np.stack(v_bar)) + np.vdot(dr, np.stack(r_bar))).real
-    found += np.sum(np.asarray(head._band_slopes_program(mesh)(e_bar)) * de)
+    row_s, col_s = (np.array(pw.here(a)) for a in head._band_slopes_parts_program(mesh)(e_bar))
+    row_s[:, :4] -= col_s
+    found += np.sum(row_s * de)
     assert found == pytest.approx((value(1e-5) - value(-1e-5)) / 2e-5, rel=1e-7)
-    direct, f = head._forward_program(mesh, n_occ)(put(v), jnp.asarray(e), jnp.asarray(nu))
+    direct, f = head._forward_masked_program(mesh)(put(v), e_dev, e_occ_dev, empty_mask, occ_mask, nu_dev)
     d = np.where(pairs, e[:, :, None] - e[:, None, :4], 1.0)
     np.testing.assert_allclose(np.stack(f), pairs * v / (d * d + nu * nu), atol=1e-13)
     np.testing.assert_allclose(

@@ -62,12 +62,12 @@ class Slope:
 def _hamiltonian_program(mesh, plan, cap_bytes: int = 128 << 20):
     from psp.dft_operators import apply_H_k_streamed
 
-    def local(rows, kinetic, v, g, k_crys, live, pack):
+    def _mf_hamiltonian_streamed(rows, kinetic, v, g, k_crys, live, pack):
         psi = rows.reshape(rows.shape[0], rows.shape[1], -1, g.shape[1])
         return apply_H_k_streamed(
             psi, g, k_crys, live, v, pack, plan, T_diag=kinetic, cap_bytes=cap_bytes,
         ).reshape(rows.shape)
-    return _compiled(mesh, local, (ROWS, *([REP] * 6)), ROWS)
+    return _compiled(mesh, _mf_hamiltonian_streamed, (ROWS, *([REP] * 6)), ROWS)
 
 
 @lru_cache(maxsize=2)
@@ -75,12 +75,12 @@ def _hamiltonian_dense_program(mesh, plan):
     """Dense-``Z`` Hamiltonian hoisting ``V_NL`` ONCE outside the ``vector_batch=32`` FFT loop."""
     from psp.dft_operators import _apply_H_k_dense_body
 
-    def local(rows, kinetic, v, g, live, z_dense, pack):
+    def _mf_hamiltonian_dense(rows, kinetic, v, g, live, z_dense, pack):
         psi = rows.reshape(rows.shape[0], rows.shape[1], -1, g.shape[1])
         return _apply_H_k_dense_body(
             psi, g, live, v, z_dense, pack, kinetic, sphere_tx=plan,
         ).reshape(rows.shape)
-    return _compiled(mesh, local, (ROWS, *([REP] * 6)), ROWS)
+    return _compiled(mesh, _mf_hamiltonian_dense, (ROWS, *([REP] * 6)), ROWS)
 
 
 def _merge_ket_pairs(pairs, occupied=None) -> list[tuple]:
@@ -159,19 +159,19 @@ def _to_grid_real_gamma_program(mesh, plan):
     """Transform real-gauge Gamma scalar rows to real ``float64`` grid values (2-for-1 IFFTs)."""
     n_r = int(np.prod(plan.fft_grid))
 
-    def local(rows, index):
+    def _mf_to_grid_real_gamma(rows, index):
         c, ix = rows[0], index[0]
         pairs, _ = pack_real_pairs(c)
         r = plan.to_rbox(pairs, ix, norm="ortho", compact_index=True).reshape(len(pairs), n_r)
         return unpack_real_pairs(r, int(c.shape[0]))[None]
 
-    return _compiled(mesh, local, (ROWS, REP), ROWS)
+    return _compiled(mesh, _mf_to_grid_real_gamma, (ROWS, REP), ROWS)
 
 
 @lru_cache(maxsize=2)
 def _times_real_gamma_program(mesh, plan):
     """``v * psi_n`` back to complex G-sphere rows for real ``float64`` ``psi`` and real ``v`` (2-for-1 FFTs)."""
-    def local(psi, v, index, partner):
+    def _mf_times_real_gamma(psi, v, index, partner):
         p, ix, part = psi[0], index[0], partner[0]
         n = int(p.shape[0])
         pairs, n_even = pack_real_pairs(p * v[None, :])
@@ -181,7 +181,24 @@ def _times_real_gamma_program(mesh, plan):
         odd = -0.5j * (z_g - z_neg)
         return jnp.stack([even, odd], axis=1).reshape(n_even, -1)[:n][None]
 
-    return _compiled(mesh, local, (ROWS, REP, REP, REP), ROWS)
+    return _compiled(mesh, _mf_times_real_gamma, (ROWS, REP, REP, REP), ROWS)
+
+
+@lru_cache(maxsize=4)
+def _kernel_rep_program(mesh, grid, slab: bool):
+    """First-order ``(dV_H, dV_xc)`` JVP on ``REP`` sharding (0 D2H, 0 H2D)."""
+    from psp.dft_operators import _compute_V_H_and_V_xc_core
+
+    def _mf_kernel_rep(weight, rho_val, rho_core, rhog_core, g_cart, bdot, bvec, blat):
+        return jax.jvp(
+            lambda n: _compute_V_H_and_V_xc_core(
+                n, rho_core, rhog_core, g_cart, bdot, bvec, blat, truncation_2d=slab,
+            ),
+            (rho_val,),
+            (weight.reshape(grid),),
+        )[1]
+
+    return _compiled(mesh, _mf_kernel_rep, (REP, *([REP] * 7)), (REP, REP))
 
 
 @lru_cache(maxsize=2)
@@ -189,14 +206,14 @@ def _inverse_program(mesh):
     """LorraX's preconditioner of every orbital as rows, from its own kinetic energy."""
     from solvers.sternheimer_precond import compute_per_band_kinetic, tpa_preconditioner_diag
 
-    def local(rows, kinetic, live):
+    def _mf_precond_inverse(rows, kinetic, live):
         def one(args):
             c, t, live = args
             c = c.reshape(len(c), -1, len(t))
             inverse = tpa_preconditioner_diag(t, compute_per_band_kinetic(c, t)) * live
             return jnp.broadcast_to(inverse, c.shape).reshape(len(c), -1)
         return lax.map(one, (rows, kinetic, live))
-    return _compiled(mesh, local, (ROWS, REP, REP), ROWS)
+    return _compiled(mesh, _mf_precond_inverse, (ROWS, REP, REP), ROWS)
 
 
 @lru_cache(maxsize=2)
@@ -204,10 +221,71 @@ def _dots_program(mesh):
     """``Re <a|b>`` of several pairs of rows with one collective and one transfer."""
     from lxkit import ordered_psum
 
-    def local(left, right):
+    def _mf_dots(left, right):
         return ordered_psum(jnp.stack([jnp.sum(a.real * b.real + a.imag * b.imag)
                                        for a, b in zip(left, right)]), ("x", "y"))
-    return _compiled(mesh, local, (ROWS, ROWS), REP)
+    return _compiled(mesh, _mf_dots, (ROWS, ROWS), REP)
+
+
+@lru_cache(maxsize=2)
+def _cg_init_xr_program(mesh):
+    """Allocate owned ``(zeros_like(rhs), copy(rhs))`` on ``ROWS`` so CG donation never mutates caller ``rhs``."""
+    def _mf_cg_init_xr(rhs):
+        return jnp.zeros_like(rhs), jnp.copy(rhs)
+    return _compiled(mesh, _mf_cg_init_xr, (ROWS,), (ROWS, ROWS))
+
+
+@lru_cache(maxsize=2)
+def _cg_copy_rows_program(mesh):
+    """Owned copy on ``ROWS`` (used only when an identity preconditioner aliases ``p is r``)."""
+    def _mf_cg_copy_rows(rows):
+        return jnp.copy(rows)
+    return _compiled(mesh, _mf_cg_copy_rows, (ROWS,), ROWS)
+
+
+@lru_cache(maxsize=8)
+def _cg_step_xr_program(mesh):
+    """Fused donated ``(x, r)`` update with ``curvature = Re <p|q>`` (0 host sync)."""
+    from lxkit import ordered_psum
+
+    def _mf_cg_step_xr(x, r, p, q, old):
+        curvature = ordered_psum(jnp.sum(p.real * q.real + p.imag * q.imag), ("x", "y"))
+        valid = jnp.isfinite(curvature) & (curvature > 0.0)
+        safe_curv = jnp.where(valid, curvature, 1.0)
+        alpha = jnp.where(valid, old / safe_curv, 0.0)
+        return x + alpha * p, r - alpha * q, curvature
+
+    return _compiled(
+        mesh, _mf_cg_step_xr, (ROWS, ROWS, ROWS, ROWS, REP), (ROWS, ROWS, REP), donate_argnums=(0, 1),
+    )
+
+
+@lru_cache(maxsize=8)
+def _cg_scalars_program(mesh):
+    """Reduce ``(Re <r|y>, Re <r|r>)`` and pack ``[curvature, new, size]`` for one host sync."""
+    from lxkit import ordered_psum
+
+    def _mf_cg_scalars(r, y, curvature):
+        dots_ry = ordered_psum(
+            jnp.stack([
+                jnp.sum(r.real * y.real + r.imag * y.imag),
+                jnp.sum(r.real * r.real + r.imag * r.imag),
+            ]),
+            ("x", "y"),
+        )
+        return jnp.stack([curvature, dots_ry[0], dots_ry[1]]), dots_ry[0]
+
+    return _compiled(mesh, _mf_cg_scalars, (ROWS, ROWS, REP), (REP, REP))
+
+
+@lru_cache(maxsize=8)
+def _cg_update_p_program(mesh):
+    """Fused donated ``p = y + (new / old) * p`` on ``ROWS`` (0 host transfer)."""
+    def _mf_cg_update_p(y, p, new, old):
+        beta = new / old
+        return y + beta * p
+
+    return _compiled(mesh, _mf_cg_update_p, (ROWS, ROWS, REP, REP), ROWS, donate_argnums=(1,))
 
 
 def dots(mesh, *pairs) -> np.ndarray:
@@ -217,33 +295,41 @@ def dots(mesh, *pairs) -> np.ndarray:
 def conjugate_gradients(apply, rhs, precondition, mesh, *, what: str, tol: float = 1.0e-6,
                         max_steps: int = 200) -> tuple:
     """``x`` with ``apply(x) = rhs`` for a symmetric positive operator, and the number of steps."""
-    x, r = jnp.zeros_like(rhs), rhs
+    x, r = _cg_init_xr_program(mesh)(rhs)
     y = p = precondition(r)
-    old, first = dots(mesh, (r, y), (r, r))
+    if p is r:
+        p = _cg_copy_rows_program(mesh)(p)
+    init_dev = _dots_program(mesh)((r, r), (y, r))
+    old, first = (float(v) for v in np.asarray(here(init_dev)))
     if not (np.isfinite(first) and np.isfinite(old)):
         raise ValueError(
             f"GATE forces_response: got: a non-finite initial residual ({first:.1e}) in the {what}; want: a "
             "finite right-hand side; why: every force component uses it; fix: check the DFT ground state "
             "and input weights.")
+    old_dev = init_dev[0]
+    step_xr = _cg_step_xr_program(mesh)
+    cg_scalars = _cg_scalars_program(mesh)
+    update_p = _cg_update_p_program(mesh)
     size, steps = first, 0
     while np.isfinite(size) and np.isfinite(old) and old > 0.0 and size > tol**2 * first and steps < max_steps:
         q = apply(p)
-        curvature, = dots(mesh, (p, q))
+        x, r, curvature_dev = step_xr(x, r, p, q, old_dev)
+        y = precondition(r)
+        scalars_dev, new_dev = cg_scalars(r, y, curvature_dev)
+        curvature, new, size = (float(v) for v in np.asarray(here(scalars_dev)))
         if not (np.isfinite(curvature) and curvature > 0.0):
             raise ValueError(
                 f"GATE forces_response: got: a direction of curvature {curvature:.1e} in the {what}; want: a "
                 "positive operator; why: the DFT ground state must be a minimum; fix: converge the SCF run "
                 "on the k grid of the WFN, or raise number_bands.")
-        alpha = float(old / curvature)
-        x, r = x + alpha * p, r - alpha * q
-        y = precondition(r)
-        new, size = dots(mesh, (r, y), (r, r))
         if not (np.isfinite(new) and np.isfinite(size)):
             raise ValueError(
                 f"GATE forces_response: got: a non-finite residual ({size:.1e}) after {steps + 1} steps in the "
                 f"{what}; want: {tol:.0e}; why: every force component uses it; fix: check the gap of the DFT run.")
-        beta = float(new / old)
-        p, old, steps = y + beta * p, new, steps + 1
+        steps += 1
+        if new > 0.0 and size > tol**2 * first and steps < max_steps:
+            p = update_p(y, p, new_dev, old_dev)
+        old, old_dev = new, new_dev
     if not (np.isfinite(size) and size <= tol**2 * first):
         rel = np.sqrt(size / first) if (np.isfinite(size) and first > 0.0) else np.nan
         raise ValueError(
@@ -311,6 +397,7 @@ class MeanField:
         self.ground = (rho, core, core_g, build_G_cart(*self.grid, b_cart),
                        jnp.asarray(np.asarray(wfn.bdot, float)), jnp.asarray(np.asarray(wfn.bvec, float)),
                        jnp.asarray(float(wfn.blat)))
+        self._ground_rep = tuple(None if g is None else put(g) for g in self.ground)
         self.v_ks = put(np.asarray(here(crystal.hamiltonian.v_scf)))
         n_k, n_r = len(k), int(np.prod(self.grid))
         #: A weight ``w`` of a plain sum over points as a density: ``dn = scale w`` for one orbital per k.
@@ -419,13 +506,14 @@ class MeanField:
         return _hamiltonian_program(self.mesh, self.plan, cap)(
             rows, self.kinetic, self.v_ks, self.g, self.k_crys, self.live, self.vnl_pack)
 
-    def shifted(self, rows, orbitals: Orbitals):
+    def shifted(self, rows, orbitals: Orbitals, *, energy_dev=None):
         """``(H - e_n)`` on row ``n``."""
-        from jax.sharding import NamedSharding
-        from common.collectives import device_put_process_local_cached
-        energy = np.asarray(orbitals.energy, float) + self.prep.levels.top_ry
-        e_dev = device_put_process_local_cached(energy[..., None], NamedSharding(self.mesh, REP))
-        return self.hamiltonian(rows) - rows * e_dev
+        if energy_dev is None:
+            from jax.sharding import NamedSharding
+            from common.collectives import device_put_process_local_cached
+            energy = np.asarray(orbitals.energy, float) + self.prep.levels.top_ry
+            energy_dev = device_put_process_local_cached(energy[..., None], NamedSharding(self.mesh, REP))
+        return self.hamiltonian(rows) - rows * energy_dev
 
     def density(self, orbitals: Orbitals, chi) -> np.ndarray:
         left = self.psi if orbitals is self.occupied else orbitals.rows
@@ -436,6 +524,14 @@ class MeanField:
 
         Symmetric: ``sum_r a K[b] = sum_r b K[a]``.
         """
+        if (
+            isinstance(weight, jax.Array)
+            and self.mesh is not None
+            and getattr(self, "_ground_rep", None) is not None
+            and getattr(getattr(weight, "sharding", None), "spec", None) == REP
+            and getattr(getattr(weight, "sharding", None), "mesh", None) == self.mesh
+        ):
+            return _kernel_rep_program(self.mesh, self.grid, self.slab)(weight, *self._ground_rep)
         from psp.dft_operators import compute_V_H_and_V_xc_jvp
         return compute_V_H_and_V_xc_jvp(jnp.asarray(weight).reshape(self.grid), *self.ground,
                                         truncation_2d=self.slab)
@@ -446,23 +542,40 @@ class MeanField:
 
     def on(self, v, orbitals: Orbitals):
         """``v psi_n`` as rows for one function ``v`` ``(n_r,)`` of the grid."""
-        v_arr = np.asarray(v).reshape(-1)
-        use_rg = bool(
-            getattr(self, "_partner", None) is not None
-            and getattr(orbitals, "real_gamma", False)
-            and not np.iscomplexobj(v_arr)
-        )
+        if isinstance(v, jax.Array):
+            v_flat = v.reshape(-1)
+            is_rep = (
+                self.mesh is not None
+                and getattr(getattr(v_flat, "sharding", None), "spec", None) == REP
+                and getattr(getattr(v_flat, "sharding", None), "mesh", None) == self.mesh
+            )
+            use_rg = bool(
+                getattr(self, "_partner", None) is not None
+                and getattr(orbitals, "real_gamma", False)
+                and not jnp.iscomplexobj(v_flat)
+            )
+            if use_rg:
+                v_use = v_flat if v_flat.dtype == jnp.float64 else v_flat.astype(jnp.float64)
+                v_dev = v_use if is_rep else self.put(v_use)
+            else:
+                v_dev = v_flat if is_rep else self.put(v_flat)
+        else:
+            v_arr = np.asarray(v).reshape(-1)
+            use_rg = bool(
+                getattr(self, "_partner", None) is not None
+                and getattr(orbitals, "real_gamma", False)
+                and not np.iscomplexobj(v_arr)
+            )
+            v_dev = self.put(np.asarray(v_arr, dtype=np.float64) if use_rg else v_arr)
         if use_rg:
             psi = (
                 self.psi
                 if orbitals is self.occupied
                 else _to_grid_real_gamma_program(self.mesh, self.plan)(orbitals.rows, self.index)
             )
-            return _times_real_gamma_program(self.mesh, self.plan)(
-                psi, self.put(np.asarray(v_arr, dtype=np.float64)), self.index, self._partner,
-            )
+            return _times_real_gamma_program(self.mesh, self.plan)(psi, v_dev, self.index, self._partner)
         psi = self.psi if orbitals is self.occupied else self.to_grid(orbitals.rows, self.index)
-        return self.times(psi, self.put(v_arr), self.index)
+        return self.times(psi, v_dev, self.index)
 
     # -- The response -----------------------------------------------------------
 
@@ -472,15 +585,20 @@ class MeanField:
 
     def relax(self, rhs, local, xc) -> jax.Array:
         """The orbitals ``z_i`` that carry the response of the occupied ones."""
+        from jax.sharding import NamedSharding
+        from common.collectives import device_put_process_local_cached
         from common.host_spill import safe_delete
         from lxkit import memory
         from .bands import _maybe_mirror_rows
 
         def feedback(weight, extra=0.0):
             hartree, exchange = self.kernel(weight)
-            more = self.kernel(extra)[1] if np.any(extra) else 0.0
-            return self.on(self.scale * (hartree + exchange + more), self.occupied)
+            has_extra = isinstance(extra, jax.Array) or bool(np.any(extra))
+            pot = hartree + exchange + self.kernel(extra)[1] if has_extra else hartree + exchange
+            return self.on(self.scale * pot, self.occupied)
 
+        occ_energy = np.asarray(self.occupied.energy, float) + self.prep.levels.top_ry
+        e_dev = device_put_process_local_cached(occ_energy[..., None], NamedSharding(self.mesh, REP))
         room = memory.room_or_none(bucketed=True)
         if room is None:
             room = getattr(self.prep, "device_budget", None)
@@ -488,7 +606,8 @@ class MeanField:
         try:
             def apply(x):
                 return self.empty(
-                    self.shifted(x, self.occupied) + feedback(self.density(self.occupied, x)),
+                    self.shifted(x, self.occupied, energy_dev=e_dev)
+                    + feedback(self._density(self.psi, x, self.index)),
                     mirrored_basis=mir_occ,
                 )
             source = feedback(local, xc)
