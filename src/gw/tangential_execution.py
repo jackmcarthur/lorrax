@@ -1510,7 +1510,7 @@ def _stage_programs(mesh, ordered, odd_moments, keep_budget, retain_span, gram_k
 @lru_cache(maxsize=None)
 def _even_stage_programs(mesh, keep_budget, carrier, density_gram=False):
     """The three pure-GEMM stage programs of the TRS-even staged face reduction."""
-    from gw.tangential_pencil import assemble_tangential_pencil
+    from gw.tangential_pencil import assemble_tangential_pencil, col_norm2
     from gw.tangential_reduction import even_members, even_keep_stage, even_output_stage
     from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
 
@@ -1523,6 +1523,8 @@ def _even_stage_programs(mesh, keep_budget, carrier, density_gram=False):
         pencil = assemble_tangential_pencil([(points, q, o, d)], infinity, matmul=mm)
         rounding = dict(points=points, derivative_norm=jnp.linalg.norm(d, axis=-2),
                         rows=int(q.shape[-2]))
+        if density_gram:
+            rounding["q_norm2"] = col_norm2(q, matrix_sharding=ms)
         return even_members(
             pencil, active, rounding=rounding, matrix_sharding=ms,
             density_gram=density_gram, r_inf=int(infinity[0].shape[-1]))

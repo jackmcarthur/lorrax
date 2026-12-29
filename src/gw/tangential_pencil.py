@@ -253,6 +253,47 @@ def _run_phase_charge(kind: str, *args, matrix_sharding=None):
 
 
 @lru_cache(maxsize=16)
+def _col_norm2_face_program(mesh):
+    """Deterministic ``||Q_j||_2^2`` as replicated ``float64 [b, F]`` for FACE ``P(None,'x','y')``."""
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
+    face, rep = P(None, "x", "y"), P()
+    rep_sh = NamedSharding(mesh, rep)
+
+    def _loc(q_t):
+        sq = (
+            q_t.real * q_t.real + q_t.imag * q_t.imag
+            if jnp.iscomplexobj(q_t)
+            else q_t * q_t
+        )
+        loc = jnp.sum(sq, axis=-2)
+        red = ordered_psum(loc, "x")
+        red_t = jnp.swapaxes(red, 0, red.ndim - 1)
+        gath_t = jax.lax.all_gather(red_t, "y", axis=0, tiled=True)
+        return jnp.swapaxes(gath_t, 0, gath_t.ndim - 1)
+
+    return jax.jit(
+        shard_map(_loc, mesh=mesh, in_specs=face, out_specs=rep, check_vma=False),
+        out_shardings=rep_sh,
+    )
+
+
+def col_norm2(q, *, matrix_sharding=None):
+    """Exact squared column norms ``||Q_j||_2^2`` as ``float64 [b, F]`` (deterministic on FACE)."""
+    from jax.sharding import NamedSharding
+    sh = matrix_sharding if isinstance(matrix_sharding, NamedSharding) else face_sharding(q)
+    if (isinstance(sh, NamedSharding) and len(sh.spec) >= 2
+            and tuple(sh.spec)[-2:] == ("x", "y") and int(sh.mesh.size) > 1):
+        px, py = int(sh.mesh.shape["x"]), int(sh.mesh.shape["y"])
+        if int(q.shape[-2]) % px == 0 and int(q.shape[-1]) % py == 0:
+            return _col_norm2_face_program(sh.mesh)(q)
+    if jnp.iscomplexobj(q):
+        return jnp.sum(q.real * q.real + q.imag * q.imag, axis=-2)
+    return jnp.sum(q * q, axis=-2)
+
+
+@lru_cache(maxsize=16)
 def _col_inner_face_program(mesh):
     from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -397,7 +438,7 @@ def infinity_pencil_column(finite, infinity, *, matmul, need_h: bool = True,
 def _finalize_even_pencil(
     g_ff, h_or_phase_f, finite, infinity, *,
     matmul, need_h: bool, phase_weights, matrix_sharding,
-    real_shift=None, h_meta_extra: dict,
+    real_shift=None, h_meta_extra: dict, q_norm2=None,
 ):
     """Append infinity columns, symmetrize G/(H or implicit h_meta), and join O."""
     _, q, output = finite
@@ -426,6 +467,10 @@ def _finalize_even_pencil(
                 jnp.concatenate((h_or_phase_f[0], hi[0]), axis=-1),
                 jnp.concatenate((h_or_phase_f[1], hi[1]), axis=-1),
             )
+            h_meta["q_norm2"] = (
+                col_norm2(q, matrix_sharding=matrix_sharding)
+                if q_norm2 is None else q_norm2
+            )
         return g_full, h_meta, o_full
     h_full = _matrix_layout(hermitian_block(h_or_phase_f, hi, hii), matrix_sharding)
     h_full = _matrix_layout(hermitian_part(h_full, mesh=mesh), matrix_sharding)
@@ -433,7 +478,7 @@ def _finalize_even_pencil(
 
 
 def assemble_tangential_pencil(states, infinity, *, matmul, need_h: bool = True,
-                               phase_weights=None, matrix_sharding=None):
+                               phase_weights=None, matrix_sharding=None, q_norm2=None):
     """Assemble G, H and O from bounded-sample action panels.
 
     ``states`` is an ordered sequence of ``(s,Q,WQ,dWQ)`` tuples, where
@@ -445,9 +490,9 @@ def assemble_tangential_pencil(states, infinity, *, matmul, need_h: bool = True,
 
     When ``need_h=False``, skips materializing the ``R x R`` matrix ``H`` and
     returns ``(G, h_meta, O)`` where ``h_meta`` carries only the narrow panels
-    ``(q_f, points, qi, m3qi)`` (and ``phase_terms`` if ``phase_weights`` is
-    supplied for ``density_gram=True``) needed to project ``H_Z = Z_s^H H Z_s``
-    directly inside :func:`gw.tangential_reduction.even_keep_stage`.
+    ``(q_f, points, qi, m3qi)`` (and ``phase_terms`` / ``q_norm2`` if
+    ``phase_weights`` is supplied for ``density_gram=True``) needed to project
+    ``H_Z = Z_s^H H Z_s`` directly inside :func:`gw.tangential_reduction.even_keep_stage`.
     """
     s, q, output, derivative = _concat_ordered_states(states, None)
     finite = (s, q, output)
@@ -461,7 +506,7 @@ def assemble_tangential_pencil(states, infinity, *, matmul, need_h: bool = True,
     return _finalize_even_pencil(
         g, h, finite, infinity, matmul=matmul, need_h=bool(need_h),
         phase_weights=phase_weights, matrix_sharding=matrix_sharding,
-        h_meta_extra=dict(points=s),
+        h_meta_extra=dict(points=s), q_norm2=q_norm2,
     )
 
 
@@ -745,6 +790,7 @@ def assemble_tangential_pencil_real_paired(
     need_h: bool = False,
     phase_weights=None,
     matrix_sharding=None,
+    q_norm2=None,
 ):
     """Assemble strictly real ``float64`` tangential pencil ``(G_R, H_R_or_meta, O_R)`` at TRIM ``q = -q``.
 
@@ -815,6 +861,7 @@ def assemble_tangential_pencil_real_paired(
         matmul=matmul, need_h=bool(need_h), phase_weights=phase_weights,
         matrix_sharding=matrix_sharding, real_shift=(sigma, omega, pair),
         h_meta_extra=dict(_real_paired=True, sigma=sigma, omega=omega, pair=pair),
+        q_norm2=q_norm2,
     )
 
 

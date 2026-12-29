@@ -77,6 +77,46 @@ def _sample_point(recipe, sample_id):
     return z
 
 
+def _normalize_symmetric_complex_mask(
+    symmetric_complex,
+    n_parents: int,
+    *,
+    ordered: bool = False,
+    real: int | None = None,
+) -> np.ndarray:
+    """Normalize scalar or per-parent ``symmetric_complex`` flag into ``bool[n_parents]``.
+
+    Never calls ``bool()`` on multi-element arrays or sequences; enforces ``False``
+    for ``ordered=True`` and for padded synthetic rows ``>= real``.
+    """
+    n_p = max(0, int(n_parents))
+    n_real = n_p if real is None else min(n_p, max(0, int(real)))
+    if ordered or n_p == 0:
+        return np.zeros((n_p,), dtype=bool)
+    if isinstance(symmetric_complex, (tuple, list, np.ndarray)):
+        arr = np.asarray(symmetric_complex, dtype=bool)
+        if arr.ndim == 0:
+            out = np.full((n_p,), bool(arr.item()), dtype=bool)
+        else:
+            if arr.ndim != 1:
+                raise ValueError(
+                    f"GATE tangential_symmetric_complex: got shape {arr.shape}; "
+                    "want: scalar bool or 1D per-parent mask"
+                )
+            if arr.size < n_real or arr.size > n_p:
+                raise ValueError(
+                    f"GATE tangential_symmetric_complex: got mask length {arr.size}; "
+                    f"want: between real={n_real} and batch={n_p}"
+                )
+            out = np.zeros((n_p,), dtype=bool)
+            out[:arr.size] = arr
+    else:
+        out = np.full((n_p,), bool(symmetric_complex), dtype=bool)
+    if n_real < n_p:
+        out[n_real:] = False
+    return out
+
+
 @lru_cache(maxsize=None)
 def _round_kernels(mesh, layout="batch"):
     """Selection programs for batch or whole-mesh face stacks of parents.
@@ -180,6 +220,62 @@ def _round_kernels(mesh, layout="batch"):
         return program(_act_pair_sym_body, (batch, batch, rep, batch), (batch,) * 5)
 
     @lru_cache(maxsize=None)
+    def act_pair_masked():
+        """Per-parent masked TRS-even line actions: ``conj_q`` where ``mask`` else ``output``."""
+        def _act_pair_masked_body(w, dw, j, x, mask):
+            a, d = sample(w, j), sample(dw, j)
+            o0 = mm(a, x)
+            a0 = mm(d, x)
+            o1_out = mm(a, o0, transa="C")
+            a1_out = mm(d, o0, transa="C")
+            q1 = jnp.where(mask, jnp.conj(x), o0)
+            o1 = jnp.where(mask, jnp.conj(o0), o1_out)
+            a1 = jnp.where(mask, jnp.conj(a0), a1_out)
+            return o0, a0, q1, o1, a1
+        mask_spec = rep if layout == "face" else batch
+        return program(_act_pair_masked_body, (batch, batch, rep, batch, mask_spec), (batch,) * 5)
+
+    if layout == "face":
+        _px_k, _py_k = int(mesh.shape["x"]), int(mesh.shape["y"])
+        _sym_face_map = shard_map(
+            lambda a_loc, d_loc: (
+                _rsvd_face_complex_sym_local(a_loc, px=_px_k, py=_py_k)
+                & _rsvd_face_complex_sym_local(d_loc, px=_px_k, py=_py_k)
+            ),
+            mesh=mesh, in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+            out_specs=P(), check_vma=False,
+        )
+
+        def _pair_sym_ok_face(w, dw, j):
+            return _sym_face_map(sample(w, j), sample(dw, j))
+
+        pair_sym_ok = face_program(_pair_sym_ok_face, mesh, outputs="scalars")
+    else:
+        def _pair_sym_ok_batch(w, dw, j):
+            a, d = sample(w, j), sample(dw, j)
+
+            def _sym_one(m):
+                m_t = jnp.swapaxes(m, -1, -2)
+                fin = jnp.all(jnp.isfinite(m), axis=(-2, -1))
+                scale = jnp.max(jnp.abs(m), axis=(-2, -1))
+                diff = jnp.max(jnp.abs(m - m_t), axis=(-2, -1))
+                return (
+                    fin & jnp.isfinite(scale) & jnp.isfinite(diff)
+                    & (diff <= 1.0e-10 * jnp.maximum(scale, 1.0e-30))
+                )
+
+            ok_loc = _sym_one(a) & _sym_one(d)
+            return jax.lax.all_gather(ok_loc, ("x", "y"), axis=0, tiled=True)
+
+        pair_sym_ok = jax.jit(
+            shard_map(
+                _pair_sym_ok_batch, mesh=mesh,
+                in_specs=(batch, batch, rep), out_specs=rep, check_vma=False,
+            ),
+            out_shardings=rep_sh,
+        )
+
+    @lru_cache(maxsize=None)
     def minus_q_partner(flags):
         """Act with the stored minus-q partner W_q(-conj z) on this parent's original directions.
 
@@ -255,6 +351,8 @@ def _round_kernels(mesh, layout="batch"):
         hermitian=lambda a: _signed_herm(a, device_put_process_local_cached(_pos1_np, rep_sh)),
         interleave=interleave, deinterleave=deinterleave,
         minus_q_partner=minus_q_partner, act=act, act_pair=act_pair, act_pair_sym=act_pair_sym,
+        act_pair_masked=act_pair_masked, pair_sym_ok=pair_sym_ok,
+        mesh=mesh, layout=layout,
         apply=program(_apply, (batch, batch), batch),
         stack=program(_stack_axis1, batch, batch),
         dedupe=program(dedupe, (batch, batch), (batch, batch)))
@@ -3098,10 +3196,13 @@ def _randomized_right_singular_vectors(
     n_real = n_batch if real_rows is None else min(n_batch, int(real_rows))
 
     if face_mode and W.ndim in (3, 4) and 0 < n_real < n_batch:
+        sub_mask = _normalize_symmetric_complex_mask(
+            symmetric_complex, n_batch, ordered=False, real=n_real,
+        )[:n_real]
         sub_sym = (
-            tuple(bool(v) for v in symmetric_complex[:n_real])
-            if isinstance(symmetric_complex, (tuple, list, np.ndarray))
-            else bool(symmetric_complex)
+            False
+            if not bool(sub_mask.any())
+            else (True if bool(sub_mask.all()) else tuple(bool(v) for v in sub_mask))
         )
         return _slice_and_pad_face_real(
             W, n_real,
@@ -3147,12 +3248,11 @@ def _randomized_right_singular_vectors(
         counts_f: list[int] = []
         row_is_fb: list[bool] = []
         sel_rows: list = []
-        sym_per_parent = (
-            tuple(bool(v) for v in symmetric_complex)
-            if isinstance(symmetric_complex, (tuple, list, np.ndarray))
-            else None
+        sym_mask_f = _normalize_symmetric_complex_mask(
+            symmetric_complex, int(leading[0]), ordered=False, real=n_real,
         )
-        sym_scalar = bool(symmetric_complex) if sym_per_parent is None else False
+        sym_per_parent = tuple(bool(v) for v in sym_mask_f)
+        sym_scalar = False
         s4_stride = int(leading[1]) if W.ndim == 4 else 1
 
         def _cleanup_face():
@@ -3451,17 +3551,21 @@ def _needs_partner(z, kind, *, ordered):
 
 
 def _sample_states(k, W, dW, j, z, kind, direction, widths, recipe, *, ordered, real, eigh_plan,
-                   column_extent, prepared=None, points=None, jz=None, symmetric_complex=False):
+                   column_extent, prepared=None, points=None, jz=None, symmetric_complex=False,
+                   return_conj_q_mask: bool = False):
     """The states one fitted role of one sample contributes, before its mirrors.
 
     ``direction`` [.., n, r] is the role's selection. The state at the node
     acts with W and dW there; a line support off the real s axis (and every
     ordered support) adds the conjugate state: on O = W Q for Re z != 0 (or
     ``conj(Q)`` with ``O(s*) = conj(O(s))``, ``D(s*) = conj(D(s))`` when
-    ``symmetric_complex=True`` and ``not ordered`` at TRS-even TRIM q = -q), else
-    (ordered, Re z = 0) on the part of O outside span(Q) (W 29), per-slot widths,
-    0 allowed. Returns ``(states, flags, counts)``: states (node, direction,
-    output, action) with the action dW/dz (ordered) or dW/ds (TRS).
+    ``symmetric_complex`` requests it for a parent, ``not ordered``, AND
+    ``(W, dW)`` explicitly certify transpose symmetry ``W^T == W, dW^T == dW``),
+    else (ordered, Re z = 0) on the part of O outside span(Q) (W 29), per-slot
+    widths, 0 allowed. Returns ``(states, flags, counts)`` (plus the certified
+    per-parent ``conj_q_mask`` when ``return_conj_q_mask=True``): states
+    ``(node, direction, output, action)`` with the action dW/dz (ordered) or
+    dW/ds (TRS).
 
     ``prepared`` ``(state, (directions, widths))``: the role's original state and
     its partner directions, already formed for the whole round
@@ -3469,15 +3573,47 @@ def _sample_states(k, W, dW, j, z, kind, direction, widths, recipe, *, ordered, 
     """
     states, flags, counts = [], [], []
     s = z if ordered else z ** 2
+    n_batch = int(W.shape[0])
+    n_real = n_batch if real is None else min(n_batch, int(real))
     if (prepared is None and (ordered or kind == "line") and s.imag != 0
             and not (ordered and (kind == "imaginary" or s.real == 0))):
-        if bool(symmetric_complex) and not ordered:
+        req_mask = _normalize_symmetric_complex_mask(
+            symmetric_complex, n_batch, ordered=ordered, real=n_real,
+        )
+        if n_real > 0 and bool(req_mask[:n_real].any()):
+            sym_ok_fn = getattr(k, "pair_sym_ok", None)
+            if sym_ok_fn is not None:
+                cert_mask = np.asarray(jax.device_get(sym_ok_fn(W, dW, j)), dtype=bool).reshape(-1)
+                eff_mask = req_mask & cert_mask[:n_batch]
+            else:
+                eff_mask = np.zeros((n_batch,), dtype=bool)
+            if n_real < n_batch:
+                eff_mask[n_real:] = False
+        else:
+            eff_mask = np.zeros((n_batch,), dtype=bool)
+
+        if n_real > 0 and bool(eff_mask[:n_real].all()):
             o0, a0, q1, o1, a1 = k.act_pair_sym()(W, dW, j, direction)
-            return ([(s, direction, o0, a0), (s.conjugate(), q1, o1, a1)],
-                    [False, True], [widths, widths])
-        o0, a0, o1, a1 = k.act_pair(bool(ordered))(W, dW, j, direction, points, jz)
-        return ([(s, direction, o0, a0), (s.conjugate(), o0, o1, a1)],
-                [False, True], [widths, widths])
+            res = ([(s, direction, o0, a0), (s.conjugate(), q1, o1, a1)],
+                   [False, True], [widths, widths])
+        elif n_real > 0 and bool(eff_mask[:n_real].any()):
+            mesh_k = getattr(k, "mesh", None)
+            if mesh_k is None and eigh_plan is not None:
+                mesh_k = eigh_plan.mesh
+            layout_k = getattr(k, "layout", "face" if is_face_stack(W) else "batch")
+            mask_spec = P() if layout_k == "face" else P(("x", "y"), None, None)
+            mask_dev = device_put_process_local_cached(
+                np.ascontiguousarray(eff_mask.reshape(n_batch, 1, 1)),
+                NamedSharding(mesh_k, mask_spec),
+            )
+            o0, a0, q1, o1, a1 = k.act_pair_masked()(W, dW, j, direction, mask_dev)
+            res = ([(s, direction, o0, a0), (s.conjugate(), q1, o1, a1)],
+                   [False, True], [widths, widths])
+        else:
+            o0, a0, o1, a1 = k.act_pair(bool(ordered))(W, dW, j, direction, points, jz)
+            res = ([(s, direction, o0, a0), (s.conjugate(), o0, o1, a1)],
+                   [False, True], [widths, widths])
+        return (*res, eff_mask) if return_conj_q_mask else res
     for conjugate in ((False, True) if (ordered or kind == "line") and s.imag != 0 else (False,)):
         state_widths = widths
         if prepared is not None and not conjugate:
@@ -3497,6 +3633,8 @@ def _sample_states(k, W, dW, j, z, kind, direction, widths, recipe, *, ordered, 
         states.append((s.conjugate() if conjugate else s, direction, output, action))
         flags.append(conjugate)
         counts.append(state_widths)
+    if return_conj_q_mask:
+        return states, flags, counts, np.zeros((n_batch,), dtype=bool)
     return states, flags, counts
 
 
@@ -3557,10 +3695,19 @@ def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
     if z.real == 0:
         raise ValueError(f"GATE tangential_line_panel: sample {sid} lies on the imaginary axis; it stays dense")
     # Never permit complex-symmetric shortcut on ordered (broken-TRS / vertex) routes.
-    sym_cpx = False if ordered else symmetric_complex
+    n_batch = int(W.shape[0])
+    n_real = n_batch if real is None else min(n_batch, int(real))
+    sym_mask = _normalize_symmetric_complex_mask(
+        symmetric_complex, n_batch, ordered=ordered, real=n_real,
+    )
+    sym_for_select = (
+        False
+        if not bool(sym_mask[:n_real].any())
+        else (True if bool(sym_mask[:n_real].all()) else sym_mask)
+    )
     q_all, values = _select(k, W, entries[:1], "line", {sid: 0}, recipe, real=real, eigh_plan=eigh_plan,
                             column_extent=column_extent, logical_n=logical_n,
-                            symmetric_complex=sym_cpx)
+                            symmetric_complex=sym_for_select)
     if W.ndim == 3:
         direction, widths = q_all, tuple(int(row.size) for row in values)
     else:
@@ -3569,12 +3716,18 @@ def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
     del q_all
     if any(w < 1 or w > logical_n for w in widths[:real]):
         raise ValueError(f"GATE tangential_directions: got: ranks {widths[:real]}; want: 1..{logical_n}; why: empty or padded physical direction set")
-    states, flags, counts = _sample_states(k, W, dW, device_index(mesh_xy, 0), z, "line", direction, widths,
-                                           recipe, ordered=ordered, real=real, eigh_plan=eigh_plan,
-                                           column_extent=column_extent,
-                                           points=sample_points(mesh_xy, recipe), jz=device_index(mesh_xy, sid),
-                                           symmetric_complex=bool(symmetric_complex) and not ordered)
-    return dict(states=states, flags=flags, counts=np.asarray(widths, np.int64))
+    states, flags, counts, conj_q_mask = _sample_states(
+        k, W, dW, device_index(mesh_xy, 0), z, "line", direction, widths,
+        recipe, ordered=ordered, real=real, eigh_plan=eigh_plan,
+        column_extent=column_extent,
+        points=sample_points(mesh_xy, recipe), jz=device_index(mesh_xy, sid),
+        symmetric_complex=sym_mask, return_conj_q_mask=True,
+    )
+    conj_dir = "conj_q" if (n_real > 0 and bool(conj_q_mask[:n_real].all())) else "output"
+    return dict(
+        states=states, flags=flags, counts=np.asarray(widths, np.int64),
+        conj_q_mask=conj_q_mask, conjugate_direction=conj_dir,
+    )
 
 
 def line_sample_mirrors(line, partner, recipe, *, sid, mesh_xy):
@@ -3645,7 +3798,18 @@ class LineSelection:
         self.families, self.block, self.mesh = families, block, mesh_xy
         self.ordered, self.execution, self.nq = bool(ordered), execution, int(nq)
         # Complex-symmetric W^T = W holds strictly for TRS-even (not ordered) TRIM charge parents.
-        self.symmetric_complex = (not self.ordered) and bool(symmetric_complex)
+        if self.ordered:
+            self.symmetric_complex = False
+        elif isinstance(symmetric_complex, (tuple, list, np.ndarray)):
+            sym_m = _normalize_symmetric_complex_mask(symmetric_complex, self.nq, ordered=False)
+            if self.nq > 0 and bool(sym_m.all()):
+                self.symmetric_complex = True
+            elif not bool(sym_m.any()):
+                self.symmetric_complex = False
+            else:
+                self.symmetric_complex = tuple(bool(v) for v in sym_m)
+        else:
+            self.symmetric_complex = bool(symmetric_complex)
         self.extent = port_extent(mesh_xy)
         self.to_face = selection_layout(mesh_xy, execution, self.nq)[2]
         self.plans = {f["name"]: constructor_eigenplan(mesh_xy, f["rows"], execution, room=room,
@@ -3691,10 +3855,13 @@ class LineSelection:
                       if any(family["cross"] for family in self.families) else None)
         return blocks, rectangles
 
-    def select(self, sid, operands, *, real_rows=None):
+    def select(self, sid, operands, *, real_rows=None, symmetric_complex=None):
         """Directions and the states at z and conj z of every family, from ``operands`` =
         [W(z), dW/ds] (emptied, :meth:`_cut`)."""
         eff_real = self.nq if real_rows is None else min(self.nq, int(real_rows))
+        eff_sym = self.symmetric_complex if symmetric_complex is None else (
+            False if self.ordered else symmetric_complex
+        )
         blocks, rectangles = self._cut(operands)
         lines = {}
         for family in self.families:
@@ -3703,7 +3870,7 @@ class LineSelection:
                 W, dW, family["recipe"], sid=sid, ordered=self.ordered,
                 real=eff_real, mesh_xy=self.mesh, eigh_plan=self.plans[family["name"]],
                 column_extent=self.extent, logical_n=family["logical_n"],
-                symmetric_complex=self.symmetric_complex)
+                symmetric_complex=eff_sym)
             del W, dW
         if rectangles is not None:
             for family in self.families:
@@ -3758,17 +3925,23 @@ class LineSelection:
                     room_bytes=getattr(self.plans[family["name"]], "budget_bytes", None),
                 ):
                     continue
-                if self.symmetric_complex:
-                    fn = _rsvd_face_kernel(
-                        self.mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor,
-                        symmetric_complex=True,
-                    )
-                else:
-                    fn = _rsvd_face_kernel(self.mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor)
+                sym_flags = (
+                    tuple(dict.fromkeys(self.symmetric_complex))
+                    if isinstance(self.symmetric_complex, tuple)
+                    else (bool(self.symmetric_complex),)
+                )
                 sh = NamedSharding(self.mesh, P(None, "x", "y"))
-                f = _compile_ahead_once(fn, S((1, n, n), jnp.complex128, sharding=sh))
-                if f is not None:
-                    futures.append(f)
+                for sym_flag in sym_flags:
+                    if sym_flag:
+                        fn = _rsvd_face_kernel(
+                            self.mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor,
+                            symmetric_complex=True,
+                        )
+                    else:
+                        fn = _rsvd_face_kernel(self.mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor)
+                    f = _compile_ahead_once(fn, S((1, n, n), jnp.complex128, sharding=sh))
+                    if f is not None:
+                        futures.append(f)
             else:
                 fn = _rsvd_batch_kernel(
                     self.mesh, n, ell, cap=k_cert,
@@ -3820,6 +3993,10 @@ class LineSelection:
             out["cross" if cross else "panels"][name] = arr
         for family in self.families:
             out["counts"][family["name"]] = np.asarray(lines[family["name"]]["counts"][:keep], np.int64)
+        if len(self.families) == 1 and "charge" in lines and "conj_q_mask" in lines["charge"]:
+            mask_k = np.asarray(lines["charge"]["conj_q_mask"][:keep], dtype=bool)
+            out["conj_q_mask"] = mask_k
+            out["conjugate_direction"] = "conj_q" if (keep > 0 and bool(mask_k.all())) else "output"
         if not out["cross"]:
             out.pop("cross")
         return out
@@ -3846,8 +4023,12 @@ def charge_line_selection(meta, *, mesh_xy, ordered, execution, nq, eigh_backend
             for ax in ("nkx", "nky", "nkz")
         )
         sym_cpx = trs_ok and all_trim
+    elif not trs_ok:
+        sym_cpx = False
+    elif isinstance(symmetric_complex, (tuple, list, np.ndarray)):
+        sym_cpx = symmetric_complex
     else:
-        sym_cpx = trs_ok and bool(symmetric_complex)
+        sym_cpx = bool(symmetric_complex)
     # The one-sample stack [B, n, n] itself (no sample axis, so no copy of it; ``_select``).
     return LineSelection([dict(name="charge", index=0, recipe=meta.tangential_recipe,
                                logical_n=int(meta.n_rmu), rows=int(basis.n_packed), cross=False)],
@@ -4111,7 +4292,7 @@ def select_round_states(samples, recipe, *, sample_ids, real, mesh_xy, eigh_plan
                     k, W, dW, j, z, kind, direction, widths, recipe, ordered=ordered, real=real,
                     eigh_plan=eigh_plan, column_extent=column_extent,
                     prepared=prepared.get((kind, e)), points=points, jz=jz,
-                    symmetric_complex=bool(symmetric_complex) and not ordered)
+                    symmetric_complex=(False if ordered else symmetric_complex))
                 sample_states += new
                 sample_flags += flags
                 sample_counts += new_counts

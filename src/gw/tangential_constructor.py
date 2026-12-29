@@ -157,8 +157,10 @@ def _precompile_face_reduce_ahead(
     keep_budget,
     carrier=None,
     density_gram=False,
+    real_paired: bool = False,
 ):
     """Overlap face-reduction Stage-1, ``pack_panels``, and ``_hermitian_stack`` compiles with ``staged_eigh``."""
+    import math
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
     from gw.tangential_execution import (
@@ -177,7 +179,8 @@ def _precompile_face_reduce_ahead(
     width_r_i = int(width_r)
     w_eff = min(width_r_i, max(1, int(stage)))
     n_i = int(n)
-    py = int(mesh.shape["y"])
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    p_side = math.lcm(px, py)
     F = int(tables["order"].shape[-1])
     side = int(tables["active"].shape[-1])
     if w_eff < 1 or n_i < 1 or F < 1 or side < 1:
@@ -188,6 +191,15 @@ def _precompile_face_reduce_ahead(
     slab_sh = NamedSharding(mesh, P(None, ("x", "y")))
     kb = None if keep_budget is None else int(keep_budget)
     carr = None if carrier is None else int(carrier)
+    use_real_paired = (
+        bool(real_paired)
+        and (not ordered)
+        and (side >= _COMPACT_EVEN_MIN_SIDE)
+        and (F % (2 * p_side) == 0)
+    )
+    panel_dtype = jnp.float64 if use_real_paired else jnp.complex128
+    dtype_name = "float64" if use_real_paired else "complex128"
+    pairs = 1 if use_real_paired else 2
     futs = []
 
     # Launch Stage-1 SUMMA GEMM compile first (heaviest executable).
@@ -196,19 +208,27 @@ def _precompile_face_reduce_ahead(
             mesh, True, bool(odd_moments), kb, False, None, carr,
             density_gram=density_gram,
         )
+        coord_abs = S((w_eff, F), jnp.complex128)
     elif side >= _COMPACT_EVEN_MIN_SIDE:
-        stage1 = _even_no_h_stage1_program(mesh, density_gram=density_gram)
+        stage1 = _even_no_h_stage1_program(
+            mesh, density_gram=density_gram, real_paired=use_real_paired,
+        )
+        coord_abs = (
+            (S((w_eff, F), jnp.float64), S((w_eff, F), jnp.float64), S((w_eff, F), jnp.bool_))
+            if use_real_paired
+            else S((w_eff, F), jnp.complex128)
+        )
     else:
         stage1, _, _ = _even_stage_programs(mesh, kb, carr, density_gram=density_gram)
-    points_abs = S((w_eff, F), jnp.complex128)
+        coord_abs = S((w_eff, F), jnp.complex128)
     active_abs = S((w_eff, side), jnp.bool_)
-    qod_abs = S((w_eff, n_i, F), jnp.complex128, sharding=face_sh)
+    qod_abs = S((w_eff, n_i, F), panel_dtype, sharding=face_sh)
     n_inf = int(n_infinity_panels) if (odd_moments or not ordered) else 0
     inf_abs = tuple(
-        S((w_eff, n_i, int(infinity_width)), jnp.complex128, sharding=face_sh)
+        S((w_eff, n_i, int(infinity_width)), panel_dtype, sharding=face_sh)
         for _ in range(n_inf)
     )
-    s1_args = (points_abs, active_abs, qod_abs, qod_abs, qod_abs, inf_abs)
+    s1_args = (coord_abs, active_abs, qod_abs, qod_abs, qod_abs, inf_abs)
     s1_prog = stage1.checked(*s1_args)
     if hasattr(s1_prog, "lower"):
         fut = _face_compile_ahead_once(s1_prog, *s1_args)
@@ -216,16 +236,31 @@ def _precompile_face_reduce_ahead(
             futs.append(fut)
 
     # Overlap pack_panels (layout='face') micro-programs for the exact bucketed widths.
-    shapes = ((n_i, "complex128"),) * 3
+    eff_widths = [int(w) for w in widths]
+    if use_real_paired and isinstance(tables, dict) and "nodes" in tables:
+        nodes = tables["nodes"]
+        if len(nodes) == len(eff_widths):
+            paired_w, real_w = [], []
+            idx_w = 0
+            while idx_w < len(eff_widths):
+                s0 = complex(nodes[idx_w])
+                if abs(s0.imag) > 0.0 and idx_w + 1 < len(eff_widths):
+                    paired_w.append(2 * eff_widths[idx_w])
+                    idx_w += 2
+                else:
+                    real_w.append(eff_widths[idx_w])
+                    idx_w += 1
+            eff_widths = paired_w + real_w
+    shapes = ((n_i, dtype_name),) * 3
     key = (mesh, "face", w_eff, F, shapes)
     fut = _face_compile_ahead_once(_pack_start(*key))
     if fut is not None:
         futs.append(fut)
-    slab_cols = int(mesh.size) * _slab_rows(mesh, n_i) * 2
+    slab_cols = int(mesh.size) * _slab_rows(mesh, n_i) * pairs
     accs_abs = (S((w_eff * F, slab_cols), jnp.float64, sharding=slab_sh),) * 3
-    bucket_widths = [_pack_face_bucket_width(int(w), py) for w in widths]
+    bucket_widths = [_pack_face_bucket_width(int(w), py) for w in eff_widths]
     for bw in dict.fromkeys(bucket_widths):
-        panels_abs = (S((w_eff, n_i, bw), jnp.complex128, sharding=face_sh),) * 3
+        panels_abs = (S((w_eff, n_i, bw), panel_dtype, sharding=face_sh),) * 3
         dest_abs = S((w_eff, bw), jnp.int32)
         fut = _face_compile_ahead_once(_pack_place(*key, bw), accs_abs, panels_abs, dest_abs)
         if fut is not None:
@@ -237,7 +272,7 @@ def _precompile_face_reduce_ahead(
     if not ordered:
         fut = _face_compile_ahead_once(
             _hermitian_stack(mesh),
-            S((width_r_i, side, side), jnp.complex128, sharding=face_sh),
+            S((width_r_i, side, side), panel_dtype, sharding=face_sh),
         )
         if fut is not None:
             futs.append(fut)
@@ -574,6 +609,7 @@ def _even_no_h_stage1_program(mesh, density_gram: bool = False, real_paired: boo
     from gw.tangential_pencil import (
         assemble_tangential_pencil,
         assemble_tangential_pencil_real_paired,
+        col_norm2,
     )
     from gw.tangential_reduction import (
         even_density_gram_weights,
@@ -585,11 +621,13 @@ def _even_no_h_stage1_program(mesh, density_gram: bool = False, real_paired: boo
     ms = NamedSharding(mesh, P(None, "x", "y"))
 
     def stage1(coord, active, q, o, d, infinity):
+        q_norm2 = col_norm2(q, matrix_sharding=ms) if density_gram else None
         if real_paired:
             sigma, omega, pair = coord
             phase_w = (
                 even_density_gram_weights_real_paired(
-                    sigma, omega, pair, (o, infinity[1]), active, q_r=q,
+                    sigma, omega, pair, (o, infinity[1]), active,
+                    q_r=q, q_norm2=q_norm2, matrix_sharding=ms,
                 )
                 if density_gram else None
             )
@@ -597,16 +635,20 @@ def _even_no_h_stage1_program(mesh, density_gram: bool = False, real_paired: boo
                 q, o, d, infinity,
                 sigma=sigma, omega=omega, pair=pair,
                 matmul=mm, need_h=False, phase_weights=phase_w, matrix_sharding=ms,
+                q_norm2=q_norm2,
             )
             pts = sigma
         else:
             phase_w = (
-                even_density_gram_weights(coord, (o, infinity[1]), active)
+                even_density_gram_weights(
+                    coord, (o, infinity[1]), active, q_norm2=q_norm2,
+                )
                 if density_gram else None
             )
             pencil = assemble_tangential_pencil(
                 [(coord, q, o, d)], infinity, matmul=mm,
                 need_h=False, phase_weights=phase_w, matrix_sharding=ms,
+                q_norm2=q_norm2,
             )
             pts = coord
         rounding = dict(
@@ -682,7 +724,7 @@ def prepare_real_paired_face_round(
     *,
     mesh,
     column_extent,
-    min_extent: int = 0,
+    min_extent: int | None = 0,
 ):
     """Convert TRS-even TRIM complex round panels into strictly ``float64`` real-paired face tables.
 
@@ -720,13 +762,25 @@ def prepare_real_paired_face_round(
     capacity = int(offsets[-1])
     carriers = np.column_stack([e[6] for e in ordered_entries]) if ordered_entries else np.zeros((ranks, 0), np.int64)
     selected = int(carriers.sum(axis=1).max()) if carriers.size else 0
-    if int(min_extent) > 0:
-        selected = max(selected, min(capacity, int(min_extent)))
     grain = max(2 * p_side, int(column_extent(1)))
     if grain % (2 * p_side):
         grain = math.lcm(grain, 2 * p_side)
-    extent = max(selected, int(column_extent(selected))) if selected > 0 else grain
-    extent = -(-extent // grain) * grain
+    min_ext = None if (min_extent is None or int(min_extent) <= 0) else int(min_extent)
+    if min_ext is not None and min_ext >= selected and min_ext % grain == 0:
+        extent = min_ext
+    else:
+        req = selected if min_ext is None else max(selected, min_ext)
+        if req <= 0:
+            extent = grain
+        else:
+            base = max(req, int(column_extent(req)))
+            if min_ext is None or min_ext <= capacity:
+                # Match round_tables' capacity clamp without ever dropping below req.
+                extent = max(req, min(capacity, base))
+            else:
+                # Preserve grow-only min_extent > capacity without clamping down.
+                extent = req
+            extent = -(-extent // grain) * grain
 
     order = np.full((ranks, extent), int(offsets[-1]), dtype=np.int32)
     sigma = np.zeros((ranks, extent), dtype=np.float64)
@@ -1420,8 +1474,14 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 if round_real_trim:
                     # Verify dense fitted samples are real symmetric and every line pair certifies complex symmetry.
                     round_real_trim = (
-                        _is_real_face_array(samples["Wc"], mesh_xy=mesh_xy)
-                        and _is_real_face_array(samples["dWc_ds"], mesh_xy=mesh_xy)
+                        (not dense_fit)
+                        or (
+                            isinstance(samples, dict)
+                            and "Wc" in samples
+                            and "dWc_ds" in samples
+                            and _is_real_face_array(samples["Wc"], mesh_xy=mesh_xy)
+                            and _is_real_face_array(samples["dWc_ds"], mesh_xy=mesh_xy)
+                        )
                     )
                     if round_real_trim:
                         paired_line_states = {}
@@ -1437,10 +1497,14 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         if round_real_trim:
                             line_states = paired_line_states
                     if round_real_trim:
-                        samples_sel = {
-                            "Wc": _to_real_face(samples["Wc"], mesh_xy),
-                            "dWc_ds": _to_real_face(samples["dWc_ds"], mesh_xy),
-                        }
+                        samples_sel = (
+                            {
+                                "Wc": _to_real_face(samples["Wc"], mesh_xy),
+                                "dWc_ds": _to_real_face(samples["dWc_ds"], mesh_xy),
+                            }
+                            if dense_fit
+                            else samples
+                        )
                     else:
                         from gw.band_tail_algebra import in_field
                         infinity = tuple(in_field(a, mesh_xy, real=False) for a in infinity)
@@ -1577,6 +1641,15 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     # or freed by consume_states=True before any eigh runs. Restore them
                     # (capped at budget - baseline) so stage_width, staged_eigh, and
                     # eigh_row never double-charge live constructor panels.
+                    import math as _math
+                    _p_side = _math.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
+                    _real_grain = _math.lcm(2 * _p_side, max(1, int(pencil_extent(1))))
+                    _pre_real_paired = bool(
+                        round_real_trim
+                        and not ordered
+                        and int(side) >= _COMPACT_EVEN_MIN_SIDE
+                        and int(tables["extent"]) % _real_grain == 0
+                    )
                     with _restored_ledger_room(ledger, live_constructor):
                         stage = stage_width(
                             ledger, stacks_bytes + held_inf + held_states + stage_retained,
@@ -1595,6 +1668,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                             keep_budget=keep_budget,
                             carrier=face_carrier,
                             density_gram=density_gram,
+                            real_paired=_pre_real_paired,
                         )
                         stack_row = ledger.reserve(
                             f"scalar.staged.stacks.{len(ledger.entries)}",
@@ -1668,14 +1742,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         )
                         return c_plan, c_eigh_row
 
-                    import math as _math
-                    _p_side = _math.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
                     use_compact_even = (
                         not ordered
                         and int(side) >= _COMPACT_EVEN_MIN_SIDE
                         and getattr(face_reduce_decoupled, "__module__", "") == "gw.tangential_execution"
                     )
-                    if round_real_trim and (not use_compact_even or int(tables["extent"]) % (2 * _p_side) != 0):
+                    if round_real_trim and (not use_compact_even or int(tables["extent"]) % _real_grain != 0):
                         from gw.band_tail_algebra import in_field
                         round_states = [
                             (st[0], *(in_field(a, mesh_xy, real=False) for a in st[1:]))
