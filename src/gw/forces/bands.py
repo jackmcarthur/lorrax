@@ -29,9 +29,10 @@ from jax import lax
 from common import collectives
 
 from .planewaves import (
-    FACE, REP, Convolution, Orbitals, _compiled, at_points, build_real_gamma_gauge, combine, combine_all, complex_rows,
-    everywhere, join, load_orbital_rows, load_orbitals, make_real_gamma_orbitals, mirror_rows, overlaps, part,
-    part_spin_up, partners, parts, piece, read_spheres, split, zeros)
+    FACE, REP, ROWS, Convolution, Orbitals, _compiled, _energy_diff_program, _padded, _wave_chunks, at_points,
+    build_real_gamma_gauge, combine, combine_all, complex_rows, everywhere, join, load_orbital_rows, load_orbitals,
+    make_real_gamma_orbitals, mirror_rows, overlaps, part, part_spin_up, partners, parts, piece, project_out_rows,
+    read_spheres, split, zeros)
 from .quadrature import N_POWERS, CarrierRule, channels
 
 
@@ -105,26 +106,14 @@ def exchange_term(energy, n_occ: int, weight, channel: int) -> Term:
 # First-order mixing
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=4)
-def _mixing_program(mesh):
-    def local(total, operator, energy, weight, slope):
-        rows, cols = (lax.axis_index(s) * n + jnp.arange(n)
-                      for s, n in zip(("x", "y"), operator.shape[1:]))
-        d = energy[:, rows][:, :, None] - energy[:, cols][:, None, :]
-        dw = weight[:, rows][:, :, None] - weight[:, cols][:, None, :]
-        mean = 0.5 * (slope[:, rows][:, :, None] + slope[:, cols][:, None, :])
-        near = jnp.abs(d) < 1.0e-4
-        return total + operator * jnp.where(near, mean, dw / jnp.where(near, 1.0, d))
-    return _compiled(mesh, local, (FACE, FACE, REP, REP, REP), FACE, donate_argnums=(0,))
-
-
 def add_mixing(total, operator, energy, weight, slope, mesh):
     """``total += O[m, n] (w_m - w_n) / (e_m - e_n)``, the slope of ``w`` where energies agree.
 
     ``sum_n w(e_n) <n|O|n>`` changes with the Hamiltonian by ``sum_mn`` of this times ``<n|dH|m>``, as long as
     the space of these states stays the same.
     """
-    return _mixing_program(mesh)(total, operator, *(everywhere(x, mesh) for x in (energy, weight, slope)))
+    return _energy_diff_program(mesh, "weighted")(
+        total, operator, *(everywhere(x, mesh) for x in (energy, weight, slope)))
 
 
 def _weights_are_real(arrays) -> bool:
@@ -208,6 +197,52 @@ def _matmul_frame_batch(frame, mats: list, mesh, *, device_budget: float) -> lis
         finally:
             safe_delete(wide_out)
     return [matmul(frame_use, m, mesh=mesh, batched_route="auto") for m in mats_use]
+
+
+@lru_cache(maxsize=8)
+def _slice_leading_rows_program(mesh, n_out: int):
+    """Extract global rows ``0 .. n_keep - 1`` (zero-padded to ``n_out``) from a ``ROWS`` array."""
+    from lxkit import ordered_psum_scatter
+    ranks = int(mesh.size)
+    o_loc = int(n_out) // ranks
+
+    def local(rows, n_keep):
+        _, b_loc, n_g = rows.shape
+        r = lax.axis_index(("x", "y"))
+        g_idx = jnp.arange(n_out, dtype=jnp.int32)
+        valid = g_idx < n_keep
+        owner = g_idx // b_loc
+        mine = valid & (owner == r)
+        pos = jnp.where(mine, g_idx - owner * b_loc, 0)
+        width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * n_out)
+
+        def one_k(row_k):
+            def step(_, start):
+                blk = lax.dynamic_slice_in_dim(row_k, start, width, axis=1)
+                gathered = jnp.where(mine[:, None], blk[pos], jnp.zeros((), dtype=rows.dtype))
+                return None, ordered_psum_scatter(gathered, ("x", "y"), scatter_dimension=0, tiled=True)
+            _, chunks = lax.scan(step, None, starts, unroll=1)
+            return jnp.moveaxis(chunks, 0, 1).reshape(o_loc, -1)[:, :n_g]
+        return lax.map(one_k, _padded(rows, width))
+    return _compiled(mesh, local, (ROWS, REP), ROWS)
+
+
+def _slice_leading_rows(rows, n_keep: int, n_out: int, mesh):
+    """Extract leading ``n_keep`` rows zero-padded to ``n_out`` (multiple of ``mesh.size``) on ``ROWS``."""
+    if int(rows.shape[1]) == int(n_out) and int(n_keep) == int(n_out):
+        return rows
+    return _slice_leading_rows_program(mesh, int(n_out))(rows, everywhere(np.int32(n_keep), mesh))
+
+
+def _maybe_mirror_rows(rows, mesh, room: float | None):
+    """Mirror ``rows`` to ``MIRRORED_ROWS`` if ``p > 1`` and ``p * shard_bytes <= 0.1 * room``."""
+    p = int(mesh.shape["x"])
+    if p <= 1 or rows is None or room is None or float(room) <= 0.0:
+        return None
+    shard_bytes = float(rows.nbytes) / max(1, int(mesh.size))
+    if float(p) * shard_bytes > _MIRRORED_FIELDS_ROOM_FRAC * float(room):
+        return None
+    return mirror_rows(rows, mesh)
 
 
 #: Share of agreed free room that cached ``y``-mirrored ``fields`` may occupy (Speedup #8b).
@@ -308,6 +343,7 @@ class StoredBands:
 
     def act(
         self, halves, outer: Outer, f, g, table, *, trs_spinor_ok: bool = False,
+        mirrored_bands=None, mirrored_outer=None,
     ) -> tuple:
         """``T = sum share f_i(e_n) F |n> Z_c <n| F^+`` for every ``g_j`` and ``Y`` for every ``f_i``, all as rows.
 
@@ -340,10 +376,17 @@ class StoredBands:
         bands_rg = bool(getattr(bands, "real_gamma", False))
         occ_rg = bool(getattr(self.occupied, "real_gamma", False))
         outer_rg = bool(getattr(outer.orbitals, "real_gamma", False))
+        # occupied is the leading n_occ rows of bands (same RealGammaGauge): slice once after the loop.
+        slice_occ = bool(
+            self.occupied is bands
+            or (self.occupied.first == bands.first == 0
+                and self.occupied.count <= bands.count
+                and occ_rg == bands_rg)
+        )
         f_weights = [everywhere(outer.orbitals.pad(np.conj(x))[:, None], mesh) for x in f]
         g_weights = [everywhere(bands.pad(x)[:, None], mesh) for x in g]
 
-        def sums(rows_arr, split_arr, by_point, weights_dev, is_real_orb: bool):
+        def sums(rows_arr, split_arr, by_point, weights_dev, is_real_orb: bool, mir_split=None):
             """``sum_n conj(psi_n(mu) weight_n) psi_n`` for every weight as rows, one per point."""
             if real:
                 mats = (
@@ -351,7 +394,7 @@ class StoredBands:
                     if is_real_orb
                     else [parts(by_point * x.real, 2, mesh) for x in weights_dev]
                 )
-                return combine_all(mats, split_arr, mesh)
+                return combine_all(mats, split_arr, mesh, mirrored_rows=mir_split)
             return combine_all([by_point * x for x in weights_dev], rows_arr, mesh, conj=True)
 
         def spread(points_arr, x, is_real_orb: bool):
@@ -374,26 +417,37 @@ class StoredBands:
                 inner, final = cut(outer.by_point, 1), cut(self.by_point, 1)
             t, y = self.convolution(
                 [piece(x, inside, count, mesh) for x in potentials],
-                sums(outer.orbitals.rows, outer.orbitals.split, inner, f_weights, outer_rg),
-                sums(bands.rows, bands.split, final, g_weights, bands_rg),
+                sums(outer.orbitals.rows, outer.orbitals.split, inner, f_weights, outer_rg, mirrored_outer),
+                sums(bands.rows, bands.split, final, g_weights, bands_rg, mirrored_bands),
                 table,
                 trs_spinor=trs_spinor,
             )
             found = (
-                [(spread(bands.points, x, bands_rg), spread(self.occupied.points, x, occ_rg)) for x in t],
+                [spread(bands.points, x, bands_rg) for x in t]
+                if slice_occ
+                else [(spread(bands.points, x, bands_rg), spread(self.occupied.points, x, occ_rg)) for x in t],
                 [spread(outer.orbitals.points, x, outer_rg) for x in y],
             )
             total = found if total is None else jax.tree.map(jnp.add, total, found)
-        if not real:
-            return total
         t_list, y_list = total
-        to_b = complex_rows if bands_rg else join
-        to_o = complex_rows if occ_rg else join
-        to_out = complex_rows if outer_rg else join
-        return (
-            [(to_b(a, self.opposite[0], mesh), to_o(b, self.opposite[0], mesh)) for a, b in t_list],
-            [to_out(c, self.opposite[0], mesh) for c in y_list],
-        )
+        if real:
+            to_b = complex_rows if bands_rg else join
+            to_o = complex_rows if occ_rg else join
+            to_out = complex_rows if outer_rg else join
+            if slice_occ:
+                t_bands = [to_b(a, self.opposite[0], mesh) for a in t_list]
+            else:
+                t_list = [(to_b(a, self.opposite[0], mesh), to_o(b, self.opposite[0], mesh)) for a, b in t_list]
+            y_list = [to_out(c, self.opposite[0], mesh) for c in y_list]
+        elif slice_occ:
+            t_bands = t_list
+        if slice_occ:
+            n_occ_count, n_occ_pad = int(self.occupied.count), int(self.occupied.rows.shape[1])
+            t_list = [
+                (tb, tb if self.occupied is bands else _slice_leading_rows(tb, n_occ_count, n_occ_pad, mesh))
+                for tb in t_bands
+            ]
+        return t_list, y_list
 
     def _potentials(self, halves, real: bool) -> list:
         """``sum_nu conj(half[mu, nu]) F_nu`` for every ``half``: real rows if they are real, else complex ones."""
@@ -467,10 +521,22 @@ class Backward:
 
     def add(self, terms, matrices, outer: Outer) -> None:
         """``matrices``: a :class:`gw.forces.preparation.Stack` between fields, weights of q included."""
+        from common.host_spill import safe_delete
+        from lxkit import memory
         s, mesh, bands = self.stored, self.stored.mesh, self.stored.bands
         own_cache = hasattr(s, "acquire_mirrored_fields") and getattr(s, "_mirrored_fields", None) is None
         if own_cache:
             s.acquire_mirrored_fields()
+        mir_bands = mir_outer = None
+        if getattr(s, "opposite", None) is not None and getattr(bands, "split", None) is not None:
+            room = memory.room_or_none(bucketed=True)
+            if room is None:
+                room = getattr(s.prep, "device_budget", None)
+            mir_bands = _maybe_mirror_rows(bands.split, mesh, room)
+            if outer.orbitals.split is bands.split:
+                mir_outer = mir_bands
+            else:
+                mir_outer = _maybe_mirror_rows(outer.orbitals.split, mesh, room)
         try:
             for _, block in groupby(terms, key=lambda t: t.cos if t.block is None else t.block):
                 block = list(block)
@@ -491,6 +557,7 @@ class Backward:
                     inner, y = s.act(
                         halves, outer, [turn(x) for x in f], [turn(x) for x in g], table,
                         trs_spinor_ok=all_real_herm,
+                        mirrored_bands=mir_bands, mirrored_outer=mir_outer,
                     )
                     for x, dx, (t_bands, t_occupied) in zip(g, dg, inner):
                         tx = bands.pad(turn(x))
@@ -508,6 +575,10 @@ class Backward:
                     # A rank that ran out of memory fails here; else the others wait for it in a collective.
                     jax.block_until_ready((self.mixing, self.final, self.open, outer.open))
         finally:
+            if mir_outer is not None and mir_outer is not mir_bands:
+                safe_delete(mir_outer)
+            if mir_bands is not None:
+                safe_delete(mir_bands)
             if own_cache and hasattr(s, "release_mirrored_fields"):
                 s.release_mirrored_fields()
 
@@ -519,5 +590,4 @@ class Backward:
 
     def outside(self, x):
         """The part of rows above all stored bands."""
-        rows, mesh = self.stored.bands.rows, self.stored.mesh
-        return x - combine(overlaps(x, rows, mesh), rows, mesh, conj=True)
+        return project_out_rows(x, self.stored.bands.rows, self.stored.mesh)

@@ -32,7 +32,8 @@ from jax import lax
 from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import _compute_density_via_qsgw, everywhere, here
-from .planewaves import REP, ROWS, Orbitals, _compiled, combine, overlaps
+from ..wave_rows import pack_real_pairs, unpack_real_pairs
+from .planewaves import REP, ROWS, Orbitals, _compiled, project_out_rows
 
 
 def head_wanted(config) -> bool:
@@ -122,13 +123,9 @@ def _to_grid_real_gamma_program(mesh, plan):
 
     def local(rows, index):
         c, ix = rows[0], index[0]
-        n = int(c.shape[0])
-        n_pairs = (n + 1) // 2
-        c_even = jnp.pad(c, ((0, 2 * n_pairs - n), (0, 0)))
-        pairs = c_even[0::2] + 1.0j * c_even[1::2]
-        r = plan.to_rbox(pairs, ix, norm="ortho", compact_index=True).reshape(n_pairs, n_r)
-        out = jnp.stack([r.real, r.imag], axis=1).reshape(2 * n_pairs, n_r)[:n]
-        return out[None]
+        pairs, _ = pack_real_pairs(c)
+        r = plan.to_rbox(pairs, ix, norm="ortho", compact_index=True).reshape(len(pairs), n_r)
+        return unpack_real_pairs(r, int(c.shape[0]))[None]
 
     return _compiled(mesh, local, (ROWS, REP), ROWS)
 
@@ -139,16 +136,12 @@ def _times_real_gamma_program(mesh, plan):
     def local(psi, v, index, partner):
         p, ix, part = psi[0], index[0], partner[0]
         n = int(p.shape[0])
-        n_pairs = (n + 1) // 2
-        vp = p * v[None, :]
-        vp_even = jnp.pad(vp, ((0, 2 * n_pairs - n), (0, 0)))
-        pairs = lax.complex(vp_even[0::2], vp_even[1::2]).reshape(n_pairs, *plan.fft_grid)
-        z_g = plan.from_rbox(pairs, ix, norm="ortho", compact_index=True)
+        pairs, n_even = pack_real_pairs(p * v[None, :])
+        z_g = plan.from_rbox(pairs.reshape(n_even // 2, *plan.fft_grid), ix, norm="ortho", compact_index=True)
         z_neg = jnp.conj(jnp.take(z_g, part, axis=-1))
         even = 0.5 * (z_g + z_neg)
         odd = -0.5j * (z_g - z_neg)
-        out = jnp.stack([even, odd], axis=1).reshape(2 * n_pairs, -1)[:n]
-        return out[None]
+        return jnp.stack([even, odd], axis=1).reshape(n_even, -1)[:n][None]
 
     return _compiled(mesh, local, (ROWS, REP, REP, REP), ROWS)
 
@@ -265,10 +258,8 @@ class MeanField:
                                        (1, spheres.spins))[:, None])
         self.g, self.coupling = put(g.astype(np.int32)), jax.tree.map(put, preferred_coupling(self.setup))
         self.momentum = put((g + k[:, None]) @ np.asarray(self.setup.B))
-        self.plan = SphereBoxPlan.from_gvecs_3d(g, self.grid, mask=spheres.live)
-        flat = np.ravel_multi_index(tuple(np.moveaxis(g % np.asarray(self.grid), -1, 0)), self.grid)
-        self.index = put(self.plan.compact_box_index_np(np.where(
-            spheres.live, flat, int(np.prod(self.grid)) + np.arange(g.shape[1]))))
+        self.plan, index = SphereBoxPlan.from_gvecs_with_index(g, self.grid, spheres.live)
+        self.index = put(index)
         self.to_grid, self.times, self._density = _grid_programs(prep.mesh, self.plan)
         # Its density and potential, all local quantities on the FFT grid.
         rho = here(_compute_density_via_qsgw(
@@ -361,8 +352,7 @@ class MeanField:
 
     def empty(self, x):
         """The part of rows outside the occupied states."""
-        rows = self.occupied.rows
-        return x - combine(overlaps(x, rows, self.mesh), rows, self.mesh, conj=True)
+        return project_out_rows(x, self.occupied.rows, self.mesh)
 
     def relax(self, rhs, local, xc) -> jax.Array:
         """The orbitals ``z_i`` that carry the response of the occupied ones."""

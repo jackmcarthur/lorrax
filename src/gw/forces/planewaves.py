@@ -38,9 +38,11 @@ from ..wave_rows import (
     compiled as _compiled,
     from_real_rows as _from_real_rows,
     mirrored as _mirrored,
+    pack_real_pairs as _pack_real_pairs,
     padded as _padded,
     pair_real_rows as _pair_real,
     real_rows as _real_rows,
+    unpack_real_pairs as _unpack_real_pairs,
     unpair_rows as _unpair,
     wave_chunks as _wave_chunks,
 )
@@ -60,19 +62,23 @@ def zeros(shape, spec, mesh):
 # Products with matrices
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=4)
-def _combine_program(mesh, conj: bool):
+@lru_cache(maxsize=8)
+def _combine_program(mesh, conj: bool, mirrored: bool = False):
     p = int(mesh.shape["x"])
+    in_spec = MIRRORED_ROWS if mirrored else ROWS
 
     def local(matrix, rows):
-        n_k, n, n_g = rows.shape
-        width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * (p * n + matrix.shape[1]))
+        _, n, n_g = rows.shape
+        n_rows = n if mirrored else p * n
+        width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * float(n_rows + matrix.shape[1]))
 
         def one(args):                                              # the work space of one k at a time
             a, x = args
-            return _apply_face_to_wave_rows(jnp.conj(a) if conj else a, _padded(x, width), starts, width, p)[:, :n_g]
+            return _apply_face_to_wave_rows(
+                jnp.conj(a) if conj else a, _padded(x, width), starts, width, p, already_mirrored=mirrored,
+            )[:, :n_g]
         return lax.map(one, (matrix, rows))
-    return _compiled(mesh, local, (FACE, ROWS), ROWS)
+    return _compiled(mesh, local, (FACE, in_spec), ROWS)
 
 
 def combine(matrix, rows, mesh, *, conj: bool = False):
@@ -106,38 +112,6 @@ def mirror_rows(rows, mesh):
     return _mirror_rows_program(mesh)(rows)
 
 
-@lru_cache(maxsize=4)
-def _combine_mirrored_program(mesh, conj: bool):
-    """:func:`combine` using pre-mirrored ``P(None, 'y', None)`` rows (zero input all_gather/ppermute)."""
-    from lxkit import ordered_psum_scatter
-    p = int(mesh.shape["x"])
-
-    def local(matrix, m_rows):
-        _, pn, n_g = m_rows.shape
-        width, starts = _wave_chunks(n_g, float(m_rows.dtype.itemsize) * float(pn + matrix.shape[1]))
-        real_mat_cplx_rows = (not jnp.iscomplexobj(matrix)) and jnp.iscomplexobj(m_rows)
-
-        def one(args):
-            a, x_pad = args
-            mat = jnp.conj(a) if conj else a
-
-            def step(_, start):
-                c = lax.dynamic_slice_in_dim(x_pad, start, width, axis=-1)
-                if real_mat_cplx_rows:
-                    both = mat @ jnp.concatenate([c.real, c.imag], axis=1)
-                    prod = lax.complex(*jnp.split(both, 2, axis=1))
-                else:
-                    prod = mat @ c
-                return None, ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True)
-
-            _, out = lax.scan(step, None, starts, unroll=1)
-            return jnp.moveaxis(out, 0, 1).reshape(int(mat.shape[0]) // p, -1)[:, :n_g]
-
-        return lax.map(one, (matrix, _padded(m_rows, width)))
-
-    return _compiled(mesh, local, (FACE, MIRRORED_ROWS), ROWS)
-
-
 @lru_cache(maxsize=8)
 def _interleave_program(mesh, count: int):
     return _compiled(mesh, lambda *a: jnp.stack(a, axis=2).reshape(len(a[0]), -1, a[0].shape[2]), (FACE,) * count, FACE)
@@ -156,7 +130,7 @@ def combine_all(matrices, rows, mesh, *, conj: bool = False, mirrored_rows=None)
     n = len(matrices)
     mat_use = matrices[0] if n == 1 else _interleave_program(mesh, n)(*matrices)
     out = (
-        _combine_mirrored_program(mesh, conj)(mat_use, mirrored_rows)
+        _combine_program(mesh, conj, mirrored=True)(mat_use, mirrored_rows)
         if mirrored_rows is not None
         else combine(mat_use, rows, mesh, conj=conj)
     )
@@ -233,6 +207,56 @@ def overlaps(left, right, mesh):
     return _overlap_program(mesh)(left, right)
 
 
+def project_out_rows(x, basis, mesh):
+    """Remove the projection of ``ROWS`` ``x`` onto orthonormal ``ROWS`` ``basis``."""
+    return x - combine(overlaps(x, basis, mesh), basis, mesh, conj=True)
+
+
+def _divide_energy_diff(num, e_left, e_right, *, tol: float, strict: bool, mask=None, fallback=0.0):
+    """``num / (e_right - e_left)`` on a ``FACE`` tile, using ``fallback`` where masked or ``|d|`` is tiny."""
+    rows, cols = (lax.axis_index(ax) * n + jnp.arange(n) for ax, n in zip(("x", "y"), num.shape[1:]))
+    d = e_right[:, cols][:, None, :] - e_left[:, rows][:, :, None]
+    small = (jnp.abs(d) <= tol) if strict else (jnp.abs(d) < tol)
+    skip = small if mask is None else (small | ~mask(rows, cols))
+    return jnp.where(skip, fallback, num / jnp.where(skip, 1.0, d))
+
+
+@lru_cache(maxsize=8)
+def _energy_diff_program(mesh, mode: str):
+    """Unified energy-difference quotient on ``FACE`` (``'mixing'``, ``'denominator'``, ``'diagonal'``, ``'weighted'``)."""
+    if mode == "mixing":
+        def local(r, r_adjoint, s, energy, weight):
+            w_tol = 1.0e-6 * jnp.max(jnp.abs(weight))
+            return _divide_energy_diff(
+                r - r_adjoint, energy, energy, tol=1.0e-4, strict=False,
+                mask=lambda rows, cols: jnp.abs(weight[:, rows][:, :, None] - weight[:, cols][:, None, :]) > w_tol,
+                fallback=s,
+            )
+        return _compiled(mesh, local, (FACE, FACE, FACE, REP, REP), FACE)
+    if mode == "denominator":
+        def local(a, e_left, e_right, outside):
+            return _divide_energy_diff(
+                a, e_left, e_right, tol=1.0e-6, strict=True,
+                mask=lambda rows, _: outside[rows][None, :, None],
+                fallback=0.0,
+            )
+        return _compiled(mesh, local, (FACE, REP, REP, REP), FACE)
+    if mode == "diagonal":
+        def local(r, r_adjoint, energy, slope):
+            rows, cols = (lax.axis_index(a) * n + jnp.arange(n) for a, n in zip(("x", "y"), r.shape[1:]))
+            out = _divide_energy_diff(r - r_adjoint, energy, energy, tol=1.0e-6, strict=False, fallback=0.0)
+            return jnp.where(rows[:, None] == cols, slope[:, rows][:, :, None], out)
+        return _compiled(mesh, local, (FACE, FACE, REP, REP), FACE)
+    if mode == "weighted":
+        def local(total, operator, energy, weight, slope):
+            rows, cols = (lax.axis_index(s) * n + jnp.arange(n) for s, n in zip(("x", "y"), operator.shape[1:]))
+            dw = weight[:, cols][:, None, :] - weight[:, rows][:, :, None]
+            mean = 0.5 * (slope[:, rows][:, :, None] + slope[:, cols][:, None, :])
+            return total + operator * _divide_energy_diff(dw, energy, energy, tol=1.0e-4, strict=False, fallback=mean)
+        return _compiled(mesh, local, (FACE, FACE, REP, REP, REP), FACE, donate_argnums=(0,))
+    raise ValueError(f"_energy_diff_program: unknown mode {mode!r}")
+
+
 @lru_cache(maxsize=2)
 def _row_product_program(mesh):
     def local(a, b):
@@ -246,15 +270,20 @@ def row_products(left, right, mesh) -> np.ndarray:
     return np.asarray(here(_row_product_program(mesh)(left, right)))
 
 
-@lru_cache(maxsize=8)
-def _part_program(mesh, axis: int, count: int):
-    """Tiles of ``count`` rows (``axis = 1``) or columns (2) of every rank, from the ``start``-th on."""
+@lru_cache(maxsize=16)
+def _part_program(mesh, axis: int, count: int, spin_up: bool = False):
+    """Tiles of ``count`` rows (``axis = 1``) or columns (2) of every rank, optionally taking spin-up only."""
     p = int(mesh.shape["x"])
 
     def local(a, start):
         n = a.shape[axis] // p
-        x = a.reshape(*a.shape[:axis], p, n, *a.shape[axis + 1:])
-        x = lax.dynamic_slice_in_dim(x, start, count, axis=axis + 1)
+        if spin_up:
+            x = a.reshape(*a.shape[:axis], p, n // 2, 2, *a.shape[axis + 1:])
+            x = lax.dynamic_slice_in_dim(x, start, count, axis=axis + 1)
+            x = x[(slice(None),) * (axis + 2) + (0,)]
+        else:
+            x = a.reshape(*a.shape[:axis], p, n, *a.shape[axis + 1:])
+            x = lax.dynamic_slice_in_dim(x, start, count, axis=axis + 1)
         return x.reshape(*a.shape[:axis], p * count, *a.shape[axis + 1:])
     return _compiled(mesh, local, (FACE, REP), FACE)
 
@@ -266,155 +295,9 @@ def part(matrix, axis: int, start: int, count: int, mesh):
     return _part_program(mesh, axis, count)(matrix, everywhere(np.int32(start), mesh))
 
 
-@lru_cache(maxsize=8)
-def _part_spin_up_program(mesh, axis: int, count: int):
-    """Spin-up (``alpha = 0``, even-indexed) entries of ``count`` points per rank on ``axis``."""
-    p = int(mesh.shape["x"])
-
-    def local(a, start):
-        n = a.shape[axis] // p
-        x = a.reshape(*a.shape[:axis], p, n // 2, 2, *a.shape[axis + 1:])
-        x = lax.dynamic_slice_in_dim(x, start, count, axis=axis + 1)
-        x = x[(slice(None),) * (axis + 2) + (0,)]
-        return x.reshape(*a.shape[:axis], p * count, *a.shape[axis + 1:])
-    return _compiled(mesh, local, (FACE, REP), FACE)
-
-
 def part_spin_up(matrix, axis: int, start: int, count: int, mesh):
     """Spin-up component of ``count`` interpolation points per rank from ``start`` (zero replication)."""
-    return _part_spin_up_program(mesh, axis, count)(matrix, everywhere(np.int32(start), mesh))
-
-
-@lru_cache(maxsize=12)
-def _slice_rows_program(mesh, n_active: int):
-    """First ``n_active`` global rows of a ``ROWS`` array, redistributed cleanly across ``('x', 'y')``."""
-    from lxkit import ordered_psum_scatter
-    ranks = int(mesh.size)
-    a_loc = int(n_active) // ranks
-
-    def local(rows):
-        _, b_loc, n_g = rows.shape
-        r = lax.axis_index(("x", "y"))
-        g_idx = jnp.arange(n_active, dtype=jnp.int32)
-        owner = g_idx // b_loc
-        mine = owner == r
-        pos = jnp.where(mine, g_idx - owner * b_loc, 0)
-        width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * n_active)
-
-        def one_k(row_k):
-            def step(_, start):
-                blk = lax.dynamic_slice_in_dim(row_k, start, width, axis=1)
-                gathered = jnp.where(mine[:, None], blk[pos], 0)
-                return None, ordered_psum_scatter(gathered, ("x", "y"), scatter_dimension=0, tiled=True)
-            _, chunks = lax.scan(step, None, starts, unroll=1)
-            return jnp.moveaxis(chunks, 0, 1).reshape(a_loc, -1)[:, :n_g]
-        return lax.map(one_k, _padded(rows, width))
-    return _compiled(mesh, local, (ROWS,), ROWS)
-
-
-def slice_rows(rows, n_active: int, mesh):
-    """First ``n_active`` (multiple of ``mesh.size``) global rows of a ``ROWS`` array."""
-    if int(rows.shape[1]) == int(n_active):
-        return rows
-    return _slice_rows_program(mesh, int(n_active))(rows)
-
-
-@lru_cache(maxsize=12)
-def _embed_rows_program(mesh, n_full: int):
-    """Zero-pad a ``ROWS`` array from ``M`` global rows up to ``n_full`` global rows."""
-    from lxkit import ordered_psum_scatter
-    ranks = int(mesh.size)
-    b_loc = int(n_full) // ranks
-
-    def local(rows):
-        _, a_loc, n_g = rows.shape
-        m_act = a_loc * ranks
-        r = lax.axis_index(("x", "y"))
-        g_idx = jnp.arange(n_full, dtype=jnp.int32)
-        in_range = g_idx < m_act
-        owner = g_idx // a_loc
-        mine = in_range & (owner == r)
-        pos = jnp.where(mine, g_idx - owner * a_loc, 0)
-        width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * n_full)
-
-        def one_k(row_k):
-            def step(_, start):
-                blk = lax.dynamic_slice_in_dim(row_k, start, width, axis=1)
-                gathered = jnp.where(mine[:, None], blk[pos], 0)
-                return None, ordered_psum_scatter(gathered, ("x", "y"), scatter_dimension=0, tiled=True)
-            _, chunks = lax.scan(step, None, starts, unroll=1)
-            return jnp.moveaxis(chunks, 0, 1).reshape(b_loc, -1)[:, :n_g]
-        return lax.map(one_k, _padded(rows, width))
-    return _compiled(mesh, local, (ROWS,), ROWS)
-
-
-def embed_rows(rows, n_full: int, mesh):
-    """Zero-pad a ``ROWS`` array up to ``n_full`` global rows."""
-    if int(rows.shape[1]) == int(n_full):
-        return rows
-    return _embed_rows_program(mesh, int(n_full))(rows)
-
-
-@lru_cache(maxsize=16)
-def _slice_face_axis_program(mesh, axis: int, n_active: int):
-    """First ``n_active`` global entries along ``axis`` (1 on ``'x'`` or 2 on ``'y'``) of a ``FACE`` array."""
-    from lxkit import ordered_psum_scatter
-    ax_name = "x" if axis == 1 else "y"
-
-    def local(mat):
-        b_loc = mat.shape[axis]
-        idx = lax.axis_index(ax_name)
-        g_idx = jnp.arange(n_active, dtype=jnp.int32)
-        owner = g_idx // b_loc
-        mine = owner == idx
-        pos = jnp.where(mine, g_idx - owner * b_loc, 0)
-        if axis == 1:
-            def one_k(m):
-                gathered = jnp.where(mine[:, None], m[pos], 0)
-                return ordered_psum_scatter(gathered, "x", scatter_dimension=0, tiled=True)
-        else:
-            def one_k(m):
-                gathered = jnp.where(mine[None, :], m[:, pos], 0)
-                return ordered_psum_scatter(gathered, "y", scatter_dimension=1, tiled=True)
-        return lax.map(one_k, mat)
-    return _compiled(mesh, local, (FACE,), FACE)
-
-
-def slice_face_axis(matrix, axis: int, n_active: int, mesh):
-    """First ``n_active`` entries along ``axis`` (1 or 2) of a ``FACE`` array."""
-    if int(matrix.shape[axis]) == int(n_active):
-        return matrix
-    return _slice_face_axis_program(mesh, int(axis), int(n_active))(matrix)
-
-
-@lru_cache(maxsize=12)
-def _embed_face_cols_program(mesh, n_full: int):
-    """Zero-pad axis 2 of a ``FACE`` array up to ``n_full`` columns."""
-    from lxkit import ordered_psum_scatter
-    p = int(mesh.shape["y"])
-
-    def local(mat):
-        a_loc = mat.shape[2]
-        m_act = a_loc * p
-        iy = lax.axis_index("y")
-        g_idx = jnp.arange(n_full, dtype=jnp.int32)
-        in_range = g_idx < m_act
-        owner = g_idx // a_loc
-        mine = in_range & (owner == iy)
-        pos = jnp.where(mine, g_idx - owner * a_loc, 0)
-
-        def one_k(m):
-            gathered = jnp.where(mine[None, :], m[:, pos], 0)
-            return ordered_psum_scatter(gathered, "y", scatter_dimension=1, tiled=True)
-        return lax.map(one_k, mat)
-    return _compiled(mesh, local, (FACE,), FACE)
-
-
-def embed_face_cols(matrix, n_full: int, mesh):
-    """Zero-pad axis 2 of a ``FACE`` array up to ``n_full`` columns."""
-    if int(matrix.shape[2]) == int(n_full):
-        return matrix
-    return _embed_face_cols_program(mesh, int(n_full))(matrix)
+    return _part_program(mesh, axis, count, spin_up=True)(matrix, everywhere(np.int32(start), mesh))
 
 
 @lru_cache(maxsize=8)
@@ -858,55 +741,33 @@ def read_spheres(wfn, meta) -> Spheres:
                    partners(k, g, live, grid) if spins == 1 else None, spins)
 
 
-@lru_cache(maxsize=2)
-def _points_program(mesh, plan, lattice, spins: int):
-    """Values at the interpolation points as a face, from rows of coefficients."""
+@lru_cache(maxsize=4)
+def _points_program(mesh, plan, lattice, spins: int, real_gamma: bool = False):
+    """Values at interpolation points as a face (2-for-1 ``float64`` IFFTs when ``real_gamma``)."""
     from lxkit import all_to_all
     from runtime.tiles import tile_units
 
     def local(rows, index, k_crys, points, mask):
-        n_k, n, n_g = len(rows), rows.shape[1] * spins, index.shape[1]
+        n_k, n_b, n_g = len(rows), int(rows.shape[1]), int(index.shape[1])
+        n = (n_b + 1) // 2 if real_gamma else n_b * spins
         few = tile_units(16.0 * 3 * plan.full_size, n, balanced=True)
 
         def at_k(args):
             c, ix, k = args
-            c = jnp.pad(c.reshape(n, n_g), ((0, -n % few), (0, 0))).reshape(-1, few, n_g)
-            return lax.map(lambda x: plan.to_points(x, ix, r_mu=points, lattice=lattice, kvecs_frac=k,
-                                                    compact_index=True), c).reshape(-1, len(points))[:n]
-        out = (lax.map(at_k, (rows, index, k_crys)) * mask).reshape(n_k, -1, spins, len(points))
-        return all_to_all(jnp.swapaxes(out, 2, 3).reshape(n_k, -1, len(points) * spins), "y", split_axis=2,
-                          concat_axis=1, tiled=True)
-    return _compiled(mesh, local, (ROWS, REP, REP, REP, REP), FACE)
-
-
-@lru_cache(maxsize=2)
-def _points_real_gamma_program(mesh, plan, lattice):
-    """Values at interpolation points as a ``float64`` face for real-gauge Gamma scalar orbitals (2-for-1 IFFTs)."""
-    from lxkit import all_to_all
-    from runtime.tiles import tile_units
-
-    def local(rows, index, points, mask):
-        n, n_g = int(rows.shape[1]), int(index.shape[1])
-        n_pairs = (n + 1) // 2
-        few = tile_units(16.0 * 3 * plan.full_size, n_pairs, balanced=True)
-        zero_k = jnp.zeros(3, dtype=jnp.float64)
-
-        def at_k(args):
-            c, ix = args
-            c_even = jnp.pad(c, ((0, 2 * n_pairs - n), (0, 0)))
-            pairs = c_even[0::2] + 1.0j * c_even[1::2]
-            pairs = jnp.pad(pairs, ((0, -n_pairs % few), (0, 0))).reshape(-1, few, n_g)
+            c_in = _pack_real_pairs(c)[0] if real_gamma else c.reshape(n, n_g)
+            k_use = jnp.zeros(3, dtype=jnp.float64) if real_gamma else k
+            batched = jnp.pad(c_in, ((0, -n % few), (0, 0))).reshape(-1, few, n_g)
             vals = lax.map(
-                lambda x: plan.to_points(x, ix, r_mu=points, lattice=lattice, kvecs_frac=zero_k,
-                                         compact_index=True),
-                pairs,
-            ).reshape(-1, len(points))[:n_pairs]
-            return jnp.stack([vals.real, vals.imag], axis=1).reshape(2 * n_pairs, len(points))[:n]
+                lambda x: plan.to_points(x, ix, r_mu=points, lattice=lattice, kvecs_frac=k_use, compact_index=True),
+                batched,
+            ).reshape(-1, len(points))[:n]
+            return _unpack_real_pairs(vals, n_b) if real_gamma else vals
 
-        out = lax.map(at_k, (rows, index)) * mask
+        out = lax.map(at_k, (rows, index, k_crys)) * mask
+        if not real_gamma:
+            out = jnp.swapaxes(out.reshape(n_k, -1, spins, len(points)), 2, 3).reshape(n_k, -1, len(points) * spins)
         return all_to_all(out, "y", split_axis=2, concat_axis=1, tiled=True)
-
-    return _compiled(mesh, local, (ROWS, REP, REP, REP), FACE)
+    return _compiled(mesh, local, (ROWS, REP, REP, REP, REP), FACE)
 
 
 def at_points(rows, spheres: Spheres, meta, mesh, *, real_gamma: bool = False):
@@ -915,16 +776,10 @@ def at_points(rows, spheres: Spheres, meta, mesh, *, real_gamma: bool = False):
     Normalized on the grid, as the orbitals the interpolation vectors were fitted to.
     When ``real_gamma`` is True, returns a ``float64`` face using paired 2-for-1 transforms.
     """
-    basis, plan = meta.mu_basis, SphereBoxPlan.from_gvecs_3d(spheres.g, spheres.grid, mask=spheres.live)
-    flat = np.ravel_multi_index(tuple(np.moveaxis(spheres.g % np.asarray(spheres.grid), -1, 0)), spheres.grid)
-    index = plan.compact_box_index_np(np.where(
-        spheres.live, flat, plan.full_size + np.arange(flat.shape[1])))
+    basis = meta.mu_basis
+    plan, index = SphereBoxPlan.from_gvecs_with_index(spheres.g, spheres.grid, spheres.live)
     lattice = tuple(int(n) for n in basis.lattice)
-    if real_gamma and spheres.spins == 1:
-        program = _points_real_gamma_program(mesh, plan, lattice)
-        return program(rows, *(everywhere(a, mesh) for a in (
-            index, np.asarray(basis.packed_indices, np.int32), np.asarray(basis.active_mask, float))))
-    program = _points_program(mesh, plan, lattice, spheres.spins)
+    program = _points_program(mesh, plan, lattice, spheres.spins, bool(real_gamma and spheres.spins == 1))
     return program(rows, *(everywhere(a, mesh) for a in (
         index, spheres.k_crys, np.asarray(basis.packed_indices, np.int32), np.asarray(basis.active_mask, float))))
 
@@ -965,10 +820,7 @@ def from_points(values, spheres: Spheres, points_idx, lattice, mesh):
     if lat_t != spheres.grid and np.any(spheres.live):
         max_g = np.max(np.abs(spheres.g[spheres.live]), axis=0)
         box = tuple(max(int(n), 2 * int(m) + 2) for n, m in zip(spheres.grid, max_g))
-    plan = SphereBoxPlan.from_gvecs_3d(spheres.g, box, mask=spheres.live)
-    flat = np.ravel_multi_index(tuple(np.moveaxis(spheres.g % np.asarray(box), -1, 0)), box)
-    index = plan.compact_box_index_np(np.where(
-        spheres.live, flat, plan.full_size + np.arange(flat.shape[1])))
+    plan, index = SphereBoxPlan.from_gvecs_with_index(spheres.g, box, spheres.live)
     scale = 1.0 / np.sqrt(np.prod(spheres.grid))
     is_unique = False
     if lat_t == box and len(pts) > 0:
@@ -1058,7 +910,8 @@ def load_orbitals(
 
 @lru_cache(maxsize=8)
 def _convolution_program(
-    mesh, orbital_plan, field_plan, kgrid, spins: int, table: tuple, real: bool, trs_spinor: bool = False,
+    mesh, orbital_plan, field_plan, kgrid, spins: int, table: tuple, real: bool,
+    trs_spinor: bool = False, orb_gamma: bool = False, field_gamma: bool = False,
 ):
     """``real``: all rows are real ones, and points in pairs are real and imaginary part of one function.
 
@@ -1081,20 +934,24 @@ def _convolution_program(
         each = 16.0 * (2 * (len(fields) + active_pairs * (len(inner) + len(outer))) + active_pairs) * n_k * n_r
         few = many * tile_units(each, -(-n // many), balanced=True, cap_bytes=static_cap_bytes(0.1))
 
-        def on_lattice(c, tables, plan):
+        def on_lattice(c, tables, plan, is_gamma: bool):
             """Bloch functions ``(k, point, G)`` on the grid points of all cells of the supercell."""
             index, phase, place, partner = tables
             c = c.reshape(len(c), -1, index.shape[1])
             c = jax.vmap(_pair_real)(c, partner) if real else c
             u = plan.compact_to_rbox(plan.scatter_to_compact(c, index, compact_index=True),
-                                     norm="forward").reshape(*c.shape[:2], n_r) * phase[:, None]
+                                     norm="forward").reshape(*c.shape[:2], n_r)
+            if not is_gamma:
+                u = u * phase[:, None]
             whole = u if len(place) == n_k == 1 else jnp.zeros(
                 (n_k, c.shape[1], n_r), u.dtype).at[place].set(u)
             return to_cells(whole)
 
         def back(psi):
             index, phase, place, partner = spheres
-            u = to_momenta(psi)[place] * jnp.conj(phase)[:, None]
+            u = to_momenta(psi)[place]
+            if not orb_gamma:
+                u = u * jnp.conj(phase)[:, None]
             box = orbital_plan.rbox_to_compact(u.reshape(*u.shape[:2], *grid), norm="forward")
             c = orbital_plan.gather_from_compact(box, index, compact_index=True)
             if trs_spinor:
@@ -1120,8 +977,8 @@ def _convolution_program(
             return jnp.moveaxis(x.reshape(x.shape[0], -1, few, x.shape[2]), 1, 0)
 
         def one(args):
-            a = [on_lattice(x, waves, field_plan) for x in args[0]]
-            v, g = ([on_lattice(x, spheres, orbital_plan) for x in xs] for xs in args[1:])
+            a = [on_lattice(x, waves, field_plan, field_gamma) for x in args[0]]
+            v, g = ([on_lattice(x, spheres, orbital_plan, orb_gamma) for x in xs] for xs in args[1:])
             return ([back(sum(w * times(v[i], a[c], False) for c, i, to, w in table if to == j))
                      for j in range(len(g))],
                     [back(sum(w * times(g[j], a[c], True) for c, to, j, w in table if to == i))
@@ -1148,19 +1005,28 @@ class Convolution:
         # The smallest box whose products alias only outside the spheres of the orbitals.
         reach = 2 * np.abs(spheres.g).max(axis=(0, 1)) + np.abs(q_g).max(axis=(0, 1)) + 1
         grid = tuple(next_fast_len(int(n)) for n in reach)
-        r = np.stack(np.meshgrid(*(np.arange(n) / n for n in grid), indexing="ij"), -1).reshape(-1, 3)
         put = partial(everywhere, mesh=mesh)
+        r = None
+
+        def _is_gamma(k_arr):
+            return bool(len(k_arr) == 1 and np.allclose(k_arr, 0.0, atol=1.0e-12))
 
         def tables(k, g, live):
-            plan = SphereBoxPlan.from_gvecs_3d(g, grid, mask=live)
-            flat = np.ravel_multi_index(tuple(np.moveaxis(g % np.asarray(grid), -1, 0)), grid)
-            index = plan.compact_box_index_np(np.where(live, flat, len(r) + np.arange(g.shape[1])))
+            nonlocal r
+            plan, index = SphereBoxPlan.from_gvecs_with_index(g, grid, live)
             partner = partners(k, g, live, grid) if spheres.partner is not None else np.zeros(1, np.int32)
-            return plan, tuple(map(put, (index, np.exp(2j * np.pi * (np.asarray(k, float) @ r.T)),
-                                         grid_place(k, spheres.kgrid).astype(np.int32), partner)))
+            k_arr = np.asarray(k, float)
+            gamma = _is_gamma(k_arr)
+            if gamma:
+                phase = np.zeros(1, np.float64)
+            else:
+                if r is None:
+                    r = np.stack(np.meshgrid(*(np.arange(n) / n for n in grid), indexing="ij"), -1).reshape(-1, 3)
+                phase = np.exp(2j * np.pi * (k_arr @ r.T))
+            return plan, gamma, tuple(map(put, (index, phase, grid_place(k, spheres.kgrid).astype(np.int32), partner)))
         self.grid = grid
-        orbital_plan, self.spheres = tables(spheres.k_crys, spheres.g, spheres.live)
-        field_plan, self.waves = tables(q_crys, q_g, q_live)
+        orbital_plan, orb_gamma, self.spheres = tables(spheres.k_crys, spheres.g, spheres.live)
+        field_plan, field_gamma, self.waves = tables(q_crys, q_g, q_live)
         # Precompute (-k, -G - m_shift) gather map for spinor TRS half-block reconstruction.
         k_c = np.asarray(spheres.k_crys, float)
         d_k = k_c[:, None, :] + k_c[None, :, :]
@@ -1171,13 +1037,16 @@ class Convolution:
         g_neg = -np.asarray(spheres.g, np.int64) - m_shift[:, None, :]
         flat_neg = np.ravel_multi_index(tuple(np.moveaxis(g_neg % np.asarray(grid), -1, 0)), grid)
         neg_index = orbital_plan.compact_box_index_np(
-            np.where(spheres.live, flat_neg, len(r) + np.arange(spheres.g.shape[1]))
+            np.where(spheres.live, flat_neg, int(np.prod(grid)) + np.arange(spheres.g.shape[1]))
         ).astype(np.int32)
         vol = orbital_plan.full_size if orbital_plan.is_full else orbital_plan.bbox_size
         in_box = bool((not np.any(spheres.live)) or np.all((neg_index[spheres.live] >= 0) & (neg_index[spheres.live] < vol)))
         self.trs_ready = bool(spheres.spins == 2 and k_closed and in_box)
         self.trs_tables = (put(k_neg_idx), put(neg_index))
-        self.program = partial(_convolution_program, mesh, orbital_plan, field_plan, spheres.kgrid, spheres.spins)
+        self.program = partial(
+            _convolution_program, mesh, orbital_plan, field_plan, spheres.kgrid, spheres.spins,
+            orb_gamma=orb_gamma, field_gamma=field_gamma,
+        )
 
     def __call__(self, fields, inner, outer, table, *, trs_spinor: bool = False) -> tuple:
         """The lists ``(T, Y)`` from those of ``A, V, G``."""
