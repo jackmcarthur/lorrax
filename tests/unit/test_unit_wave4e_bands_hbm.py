@@ -649,20 +649,19 @@ def test_quadrature_mos2_n_line_and_accuracy():
 # 7. HBM peak fixes: blocks(..., both=True), _screen stack order, early z.release
 # ---------------------------------------------------------------------------
 
-def test_blocks_both_sizing_and_early_z_release(cpu_mesh_2x2, monkeypatch):
-    """Preparation.blocks(both=True) uses tighter share/work, and _outer_slope releases z BEFORE closure."""
-    from lxkit import memory
+def test_blocks_both_sizing_and_early_z_release(cpu_mesh_2x2):
+    """Preparation.blocks(both=True) uses tighter static budget share/work, and _outer_slope releases z BEFORE closure."""
     prep = object.__new__(Preparation)
     prep.mesh, prep.n_q, prep.n_mu = cpu_mesh_2x2, 1, 1024
     prep.real = np.array([True])
-    prep.device_budget = 80e9
     mat_bytes = prep.matrix(range(0, 1))
-    # Give room enough for 60 matrices so both=False vs both=True produce distinct block sizes
-    monkeypatch.setattr(memory, "room", lambda bucketed=False: 60.0 * mat_bytes)
+    # Static budget of 60 matrices (no unbucketed memory.room) yields distinct power-of-2 block sizes:
+    # single: min(0.2*60=12, 60-30=30)/3 = 4 -> 4; both: min(0.12*60=7.2, 60-45=15)/3 = 2.4 -> 2
+    prep.device_budget = 60.0 * mat_bytes
     b_single = prep.blocks(16, range(0, 1), held=3, both=False)
     b_both = prep.blocks(16, range(0, 1), held=3, both=True)
     assert len(b_both[0]) < len(b_single[0])
-    assert len(b_single[0]) == 10 and len(b_both[0]) == 5
+    assert len(b_single[0]) == 4 and len(b_both[0]) == 2
 
     # Early z release before work.closure in _outer_slope
     mesh = cpu_mesh_2x2
