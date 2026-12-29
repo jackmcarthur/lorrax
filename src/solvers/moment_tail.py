@@ -831,7 +831,11 @@ def pull_low_rank(ops: DenseOps, s, g, t, nu2=0.0, *, shift=None, alpha=1.0) -> 
         def _prep_rep(val, *, to_f64: bool = False):
             if isinstance(val, jax.Array):
                 v_sh = getattr(val, "sharding", None)
-                arr = val if isinstance(v_sh, NamedSharding) and v_sh.mesh == mesh else device_put_process_local(val, rep)
+                arr = (
+                    val
+                    if isinstance(v_sh, NamedSharding) and v_sh.mesh == mesh and v_sh.spec == _REP
+                    else device_put_process_local(val, rep)
+                )
                 return arr.astype(jnp.float64) if (to_f64 and arr.dtype != jnp.float64) else arr
             arr_np = np.asarray(val, dtype=np.float64) if to_f64 else np.asarray(val)
             return device_put_process_local_cached(arr_np, rep) if to_f64 else device_put_process_local(arr_np, rep)

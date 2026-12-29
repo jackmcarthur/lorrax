@@ -85,15 +85,30 @@ class _ExactWfn:
         self.nkpts = int(len(k_full))
 
     def kvecs(self, k="full_bz"):
+        if k == "ibz" and getattr(self, "_k_ibz", None) is not None:
+            return self._k_ibz
+        if getattr(k, "rows", None) is not None:
+            src = self._k_ibz if getattr(self, "_k_ibz", None) is not None else self._k_full
+            return src[np.asarray(k.rows, dtype=np.int32)]
         return self._k_full
 
     def box_index(self, k="full_bz"):
+        if k == "ibz" and getattr(self, "_box_idx_ibz", None) is not None:
+            return self._box_idx_ibz
+        if getattr(k, "rows", None) is not None:
+            src = self._box_idx_ibz if getattr(self, "_box_idx_ibz", None) is not None else self._box_idx
+            return src[np.asarray(k.rows, dtype=np.int32)]
         return self._box_idx
 
     def physical_density_occupations(self, k="full_bz"):
+        if k == "ibz" and getattr(self, "_scf_occ_ibz", None) is not None:
+            return self._scf_occ_ibz
         return self._scf_occ
 
     def load_process_local(self, *, bands, k, as_numpy=True):
+        if getattr(k, "rows", None) is not None:
+            src = self._coeff_ibz if getattr(self, "_coeff_ibz", None) is not None else self._coeff
+            return src[np.asarray(k.rows, dtype=np.int32), slice(*bands)]
         return self._coeff[np.asarray(k), slice(*bands)]
 
 
@@ -116,7 +131,7 @@ class _LiveZetaSource:
 
 def _build_exact_insulator_bundle(
     mesh, *, kgrid=(1, 1, 1), grid=(6, 6, 6), n_mu=8, n_occ=1, nb_sigma=4,
-    n_stored=10, seed=20261229,
+    n_stored=10, seed=20261229, sym_xy: bool = False,
 ):
     """Build an exact plane-wave insulator with exact eigenstates of ``H = -nabla^2 + V_scf``.
 
@@ -155,7 +170,13 @@ def _build_exact_insulator_bundle(
     g2_box = np.sum((g3 @ bvec) ** 2, axis=-1)
     v_hat = rng.standard_normal(grid_t)
     v_hat = 0.5 * (v_hat + v_hat[(-np.arange(grid_t[0])) % grid_t[0]][:, (-np.arange(grid_t[1])) % grid_t[1]][:, :, (-np.arange(grid_t[2])) % grid_t[2]])
+    if sym_xy:
+        v_hat = 0.5 * (v_hat + np.swapaxes(v_hat, 0, 1))
     v_hat = v_hat * np.exp(-0.35 * g2_box)
+    if sym_xy:
+        # Cubic-symmetric cosine potential opens a clean full-BZ gap at n_occ = 1.
+        for g_idx in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+            v_hat[g_idx] -= 0.625 * float(n_r)
     v_hat[0, 0, 0] = 0.0
     v_scf = np.fft.ifftn(v_hat).real * 2.0
     v_scf_hat = np.fft.fftn(v_scf) / float(n_r)
@@ -204,8 +225,8 @@ def _build_exact_insulator_bundle(
         k_c = k_vec - np.rint(k_vec)
         kin = np.sum(((g_wfn + k_c[None, :]) @ bvec) ** 2, axis=1)
         h_k = np.diag(kin) + v_mat
-        if np.all(np.abs(2.0 * k_vec - np.rint(2.0 * k_vec)) < 1.0e-9):
-            # Enforce exact real-space reality at TRIM: phase-fix each eigenstate on the FFT grid.
+        if np.all(np.abs(k_vec - np.rint(k_vec)) < 1.0e-9):
+            # Enforce exact real-space reality at Gamma: phase-fix each eigenstate on the FFT grid.
             evals, evecs = np.linalg.eigh(h_k)
             c_kept = evecs[:, :n_stored].T
             for ib in range(n_stored):
@@ -899,7 +920,7 @@ def test_run_forces_return_handoff_and_error_unwind(tmp_path, monkeypatch):
 
     class _FakeWork:
         rule = NS(nu=[1.0], tau=[1.0])
-        field = NS(force=lambda _s: np.zeros((1, 3)))
+        field = NS(force=lambda _s, **_kw: np.zeros((1, 3)))
 
         @classmethod
         def of(cls, *_a, **_kw):
@@ -1061,3 +1082,163 @@ def test_build_band_tail_releases_prebuilt_handoff_on_gate_refusal(cpu_mesh_1x1)
             prebuilt=handoff,
         )
     assert st.is_deleted() and handoff.frame_h_sub is None
+
+
+def test_set1_crystal_from_handoff_alias_free_with_and_without_sym(
+    cpu_mesh_2x2, tmp_path, monkeypatch,
+):
+    """P0-1: ``_build_set1_crystal_from_handoff`` passes ``alias_free`` to ``blocks.tables`` so
+    alias-free WFN grids (``ch42``, both without and with spatial symmetry) build cleanly and match
+    standalone ``build_crystal`` and ``build_band_tail`` to ``< 1e-13``."""
+    from common.host_spill import safe_delete
+    from ffi import fft as F
+    from gw import band_tail_fields as btf
+    from symmetry_maps import SymMaps
+
+    mesh = cpu_mesh_2x2
+    # grid=(8, 8, 8) with g_wfn = [-1, 0, 1]^3 (span=2 -> 2*2=4 < 8) is strictly alias-free!
+    # kgrid=(2, 2, 1) with x<->y mirror symmetry folds 4 full-BZ k-points to 3 IBZ k-points
+    # (need_spatial_sym=True) while preserving alias-free status under the symmetry group.
+    fx = _build_exact_insulator_bundle(
+        mesh, kgrid=(2, 2, 1), grid=(8, 8, 8), n_mu=8, n_occ=1, nb_sigma=4, n_stored=10,
+        seed=20261231, sym_xy=True,
+    )
+    _patch_local_dft_for_exact_bundle(monkeypatch, fx.v_scf)
+    cfg = _make_config(sigma_band_tail=True)
+
+    # Configure exact 2-op spatial symmetry {I, swap_xy} on wfn for the with-sym test leg.
+    wfn_sym = fx.wfn
+    swap_xy = np.array([[0, 1, 0], [1, 0, 0], [0, 0, 1]], dtype=np.int64)
+    wfn_sym.sym_matrices = np.stack([np.eye(3, dtype=np.int64), swap_xy], axis=0)
+    wfn_sym.translations = np.zeros((2, 3), dtype=np.float64)
+    wfn_sym.ntran = 2
+    ibz_rows = np.array([0, 1, 3], dtype=np.int32)  # (0,0,0), (0,0.5,0), (0.5,0.5,0)
+    wfn_sym._k_ibz = wfn_sym._k_full[ibz_rows]
+    wfn_sym._box_idx_ibz = wfn_sym._box_idx[ibz_rows]
+    wfn_sym._coeff_ibz = wfn_sym._coeff[ibz_rows]
+    wfn_sym._scf_occ_ibz = wfn_sym._scf_occ[ibz_rows]
+    wfn_sym.kpoints = wfn_sym._k_ibz
+    wfn_sym.kweights = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+    wfn_sym.nkpts = 3
+    wfn_sym.energies = wfn_sym._energies[ibz_rows][None, :, :]
+    sym_spatial = SymMaps(wfn_sym)
+    assert len(sym_spatial.unfolded_kpts) == 4 and len(sym_spatial.q_irr_full_idx) == 3
+
+    # 1. Direct _build_set1_crystal_from_handoff parity (< 1e-13) on alias_free=True,
+    #    both WITHOUT spatial symmetry (sym=None) and WITH spatial symmetry (need_spatial_sym=True).
+    levels_both = btc.read_levels(fx.wfns, wfn_sym, fx.meta, n_external=fx.nb_sigma)
+    levels_occ = replace(levels_both, window=None, n_internal=levels_both.n_stored)
+    levels_win_only = replace(levels_both, occupation=levels_both.window, window=None)
+
+    for use_sym in (False, True):
+        sym_arg = sym_spatial if use_sym else None
+        base_receipt = dict(seconds={})
+        base_crystal = btc.build_crystal(
+            wfn_sym, fx.meta, cfg, levels_occ, mesh_xy=mesh, receipt=base_receipt, sym=None,
+            kernel_tol=FORCES_KERNEL_TOL,
+        )
+        assert base_receipt["theta_g_alias_free"] is True
+        assert base_receipt["theta_g_channels"] == btf.THETA_COMPRESSED_42
+        old_sets = base_crystal.sets
+        base_crystal = replace(base_crystal, sets=[], atom_states=None)
+        safe_delete(*(a for s in old_sets for a in (s.theta, s.constant, s.kernel)))
+
+        cold_receipt = dict(seconds={})
+        cold_crystal = set1_crystal = None
+        try:
+            cold_crystal = btc.build_crystal(
+                wfn_sym, fx.meta, cfg, levels_win_only, mesh_xy=mesh, receipt=cold_receipt,
+                sym=sym_arg, kernel_tol=FORCES_KERNEL_TOL,
+            )
+            handoff_receipt = dict(base_receipt)
+            set1_crystal = bt._build_set1_crystal_from_handoff(
+                base_crystal, wfn_sym, fx.meta, cfg, levels_both,
+                mesh_xy=mesh, sym=sym_arg, receipt=handoff_receipt, kernel_tol=FORCES_KERNEL_TOL,
+            )
+            base_crystal = None  # ownership consumed
+            assert handoff_receipt["theta_g_alias_free"] is True
+            assert handoff_receipt["theta_g_channels"] == btf.THETA_COMPRESSED_42
+            assert set1_crystal.sets[0].alias_free is True
+            assert int(set1_crystal.sets[0].theta.shape[-1]) == btf.THETA_COMPRESSED_42
+            assert bool(handoff_receipt["k_star_used"]) is bool(use_sym)
+            if use_sym:
+                assert set1_crystal.k_star is not None and set1_crystal.k_star.needs_spatial_sym is True
+            np.testing.assert_allclose(
+                np.asarray(set1_crystal.sets[0].theta), np.asarray(cold_crystal.sets[0].theta),
+                rtol=1e-13, atol=1e-13,
+            )
+            np.testing.assert_allclose(
+                np.asarray(set1_crystal.sets[0].constant), np.asarray(cold_crystal.sets[0].constant),
+                rtol=1e-13, atol=1e-13,
+            )
+            np.testing.assert_allclose(
+                np.asarray(set1_crystal.sets[0].to_rbox_66(mesh)),
+                np.asarray(cold_crystal.sets[0].to_rbox_66(mesh)),
+                rtol=1e-13, atol=1e-13,
+            )
+        finally:
+            if cold_crystal is not None:
+                cold_crystal.release()
+            if set1_crystal is not None:
+                set1_crystal.release()
+            if base_crystal is not None:
+                base_crystal.release()
+
+    # 2. End-to-end build_band_tail(..., prebuilt=handoff) vs standalone build_band_tail on the
+    #    exact crashing scenario: forces_only=False, carriers != None, sigma_band_tail=True, alias_free=True!
+    carriers = np.zeros((fx.n_k, fx.nb_sigma), dtype=np.float64)
+    carriers[:, fx.n_occ - 1] = -1.0 / fx.n_k
+    carriers[:, fx.n_occ] = 1.0 / fx.n_k
+
+    # Restore whole-zone wfn attributes for the whole-zone sym_wz bundle.
+    wfn_sym.sym_matrices = np.eye(3, dtype=np.int64)[None]
+    wfn_sym.translations = np.zeros((1, 3), dtype=np.float64)
+    wfn_sym.ntran = 1
+    wfn_sym.kpoints = wfn_sym._k_full
+    wfn_sym.kweights = np.full(fx.n_k, 1.0 / fx.n_k, dtype=np.float64)
+    wfn_sym.nkpts = fx.n_k
+    wfn_sym.energies = wfn_sym._energies[None, :, :]
+    del wfn_sym._k_ibz, wfn_sym._box_idx_ibz, wfn_sym._coeff_ibz, wfn_sym._scf_occ_ibz
+
+    cold_tail = warm_tail = handoff = None
+    try:
+        with F.xla_reference():
+            cold_tail = bt.build_band_tail(
+                fx.wfns, wfn_sym, fx.meta, cfg, sym=fx.sym, V_q=fx.v_op,
+                zeta_source=fx.zeta_source, mesh_xy=mesh, defer_frame=True,
+            )
+            prep = Preparation(
+                fx.wfns, wfn_sym, fx.meta, cfg, sym=fx.sym, V_q=fx.v_op,
+                zeta_source=fx.zeta_source, mesh_xy=mesh, carriers=carriers,
+                keep_handoff=True, handoff_defer_frame=True,
+            )
+            handoff = prep.extract_handoff()
+            assert handoff.has_bt_window is False
+            prep.release()
+            warm_tail = bt.build_band_tail(
+                fx.wfns, wfn_sym, fx.meta, cfg, sym=fx.sym, V_q=fx.v_op,
+                zeta_source=fx.zeta_source, mesh_xy=mesh, defer_frame=True,
+                prebuilt=handoff,
+            )
+            assert warm_tail.receipt["theta_g_alias_free"] is True
+            assert warm_tail.receipt["theta_g_channels"] == btf.THETA_COMPRESSED_42
+            v_cold = np.asarray(cold_tail._v_screen_store.materialize_device(consume=False))
+            v_warm = np.asarray(warm_tail._v_screen_store.materialize_device(consume=False))
+            np.testing.assert_allclose(v_warm, v_cold, rtol=1e-13, atol=1e-13)
+            for gc, gw in zip(cold_tail.groups, warm_tail.groups, strict=True):
+                hc, hw = _extract_group_held(gc, mesh), _extract_group_held(gw, mesh)
+                assert set(hc) == set(hw)
+                for key in hc:
+                    if isinstance(hc[key], list):
+                        for a_arr, b_arr in zip(hc[key], hw[key], strict=True):
+                            np.testing.assert_allclose(b_arr, a_arr, rtol=1e-13, atol=1e-13)
+                    else:
+                        np.testing.assert_allclose(hw[key], hc[key], rtol=1e-13, atol=1e-13)
+    finally:
+        if handoff is not None:
+            handoff.release()
+        if cold_tail is not None:
+            cold_tail.release_all()
+        if warm_tail is not None:
+            warm_tail.release_all()
+        fx.v_op.values.delete()

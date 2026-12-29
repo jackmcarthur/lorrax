@@ -1375,9 +1375,12 @@ def _build_set1_crystal_from_handoff(
             if k_star is not None else levels.window
         )
         nk_norm = k_star.nk_full if k_star is not None else n_k
+        alias_free = is_alias_free_wfn_grid(
+            blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
         table, _, u = blocks.tables(
             [window_use], ham_use, n_at_padded=n_padded, return_diag=False, u_on_device=True,
-            nk_norm=nk_norm, g_grid=g_grid_use, g_tables=g_tables_use, k_chunk=k_chunk,
+            nk_norm=nk_norm, g_grid=g_grid_use, g_tables=g_tables_use, alias_free=alias_free,
+            k_chunk=k_chunk,
         )
         if need_spatial_sym:
             from symmetry_maps import symmetrize_band_tail_theta_g
@@ -1452,8 +1455,6 @@ def _build_set1_crystal_from_handoff(
                     "basis is too small for these orbitals; fix: add a larger set to "
                     "band_tail_moments._SIZES.")
 
-        alias_free = is_alias_free_wfn_grid(
-            blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
         sets1 = build_orbital_sets_g(
             table, k_sh, atoms_sh, g_grid_use, g_tables_use,
             mesh=mesh_xy, long_waves=long_waves, alias_free=alias_free,

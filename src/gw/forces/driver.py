@@ -162,8 +162,8 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
 
         check_edge(float(prep.energy[:, -1].min()) * RYD_TO_EV)
 
-        def gradient(label, slope):
-            found = work.field.force(slope)
+        def gradient(label, slope, *, symmetrize: bool = True):
+            found = work.field.force(slope, symmetrize=symmetrize)
             prep.lap(f"response, {label}")
             check_net_force(label, 1000.0 * RYD_TO_EV * found)
             return found
@@ -203,7 +203,7 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     log.warning("gw_density_file: the BSE run had other band energies than this GW run; its excitons "
                                 "are not eigenstates here, and the force is not the slope of their energy.  Give it "
                                 "eqp_corrections = eqp0.dat")
-            out["carriers"] = gradient("force of the carriers", carrier_slope)
+            out["carriers"] = gradient("force of the carriers", carrier_slope, symmetrize=False)
             del carrier_slope
             write_forces(str(base / "gw_density_forces.dat"), wfn, {"force": -out["carriers"]}, (
                 f"Minus the gradient of {'sum p_n E^GW_n' if kernel is None else 'the exciton energy'}, eV/Angstrom: "
