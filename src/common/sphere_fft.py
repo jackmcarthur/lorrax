@@ -1122,10 +1122,20 @@ class SphereBoxPlan:
             max_cap = es_nufft._ROCM_CHUNK_BYTES if l2_def == es_nufft._ROCM_CHUNK_BYTES else es_nufft._MAX_CHUNK_BYTES
             eff_bytes = min(max(1, int(es_nufft._DEFAULT_CHUNK_BYTES)), max_cap)
             pts_eval = pts.astype(vals.real.dtype)
-            u_grid = jax.linear_transpose(
-                lambda u: es_nufft._eval_nufft_raw(u, pts_eval, w_i, beta, eff_bytes),
-                jax.ShapeDtypeStruct(ov_grid + (n_chan,), vals_2d.dtype),
-            )(vals_2d)[0]
+            if jnp.iscomplexobj(vals_2d):
+                # _eval_nufft_raw is real-linear: split real/imag into float64 so linear_transpose
+                # lowers to hardware RED.ADD.F64 instead of serialized complex128 64-bit CAS!
+                vals_ri = jnp.concatenate([vals_2d.real, vals_2d.imag], axis=0)
+                u_ri = jax.linear_transpose(
+                    lambda u: es_nufft._eval_nufft_raw(u, pts_eval, w_i, beta, eff_bytes),
+                    jax.ShapeDtypeStruct(ov_grid + (2 * n_chan,), vals_ri.dtype),
+                )(vals_ri)[0]
+                u_grid = jax.lax.complex(u_ri[..., :n_chan], u_ri[..., n_chan:])
+            else:
+                u_grid = jax.linear_transpose(
+                    lambda u: es_nufft._eval_nufft_raw(u, pts_eval, w_i, beta, eff_bytes),
+                    jax.ShapeDtypeStruct(ov_grid + (n_chan,), vals_2d.dtype),
+                )(vals_2d)[0]
             u_cm = jnp.transpose(u_grid, (3, 0, 1, 2))  # (C, M1, M2, M3)
             if vals.dtype == jnp.complex128:
                 cdec = self._nufft_oversampled_adj_plan(ov_grid, mesh=mesh)(u_cm)
