@@ -91,10 +91,8 @@ class Closure:
         self.crystal, ham = crystal, crystal.hamiltonian
         grid, put = crystal.grid, lambda a: everywhere(np.asarray(a), mesh)
         # Unlock pruned 11/15 FFTs via compact sphere indices + Move 7 linear_call transpose.
-        self.plan = SphereBoxPlan.from_gvecs_3d(spheres.g, grid, mask=spheres.live) or SphereBoxPlan.full(grid)
-        flat = np.ravel_multi_index(tuple(np.moveaxis(spheres.g % np.asarray(grid), -1, 0)), grid)
-        pads = self.plan.full_size + np.arange(flat.shape[1])
-        self.index = put(self.plan.compact_box_index_np(np.where(spheres.live, flat, pads)).astype(np.int32))
+        self.plan, idx_np = SphereBoxPlan.from_gvecs_with_index(spheres.g, grid, spheres.live)
+        self.index = put(idx_np)
         self.k_crys = put(spheres.k_crys)
         self._partner = put(spheres.partner) if spheres.partner is not None else None
         self._couplings_is_real = bool(getattr(ham.projectors, "couplings_is_real", True))

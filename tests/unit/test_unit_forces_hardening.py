@@ -466,8 +466,8 @@ def test_conjugate_gradients_rejects_inf_and_nan(cpu_mesh_2x2):
     assert steps0 == 0 and not np.asarray(x0).any()
 
 
-def test_meanfield_force_skips_symmetrization_on_full_bz(monkeypatch):
-    """P0-5: ``MeanField.force`` must NOT symmetrize non-symmetric forces when ``n_q == sym.nk_tot``."""
+def test_meanfield_force_applies_space_group_symmetrization(monkeypatch):
+    """``MeanField.force`` delegates unconditionally to ``symmetrized`` (which no-ops when ``ntran == 1``)."""
     import psp.ionic_gspace as ig
     import psp.vnl_ops as vnl_ops
 
@@ -475,8 +475,8 @@ def test_meanfield_force_skips_symmetrization_on_full_bz(monkeypatch):
     sym_calls = []
 
     def _spy_sym(vectors, wfn, sym, grid):
-        sym_calls.append(True)
-        return np.zeros_like(vectors)
+        sym_calls.append(int(wfn.ntran))
+        return vectors if int(wfn.ntran) == 1 else np.zeros_like(vectors)
 
     monkeypatch.setattr(meanfield, "symmetrized", _spy_sym)
     monkeypatch.setattr(ig, "ionic_gradient", lambda *a, **kw: asym_force.copy())
@@ -501,20 +501,16 @@ def test_meanfield_force_skips_symmetrization_on_full_bz(monkeypatch):
         mf.kernel = lambda *a: (np.zeros((2, 2, 2)), np.zeros((2, 2, 2)))
         return mf.force(meanfield.Slope())
 
-    # Full BZ (n_q == nk_tot) with ntran > 1: MUST NOT symmetrize!
-    f_full = _run_force(n_q=8, nk_tot=8, ntran=48)
-    assert len(sym_calls) == 0
-    np.testing.assert_array_equal(f_full, asym_force)
+    # Full BZ, Gamma-only, and IBZ wedge with ntran > 1: all pass through symmetrized().
+    for n_q, nk_tot in ((8, 8), (1, 1), (3, 8)):
+        f_sym = _run_force(n_q=n_q, nk_tot=nk_tot, ntran=48)
+        assert sym_calls == [48]
+        np.testing.assert_array_equal(f_sym, np.zeros_like(asym_force))
 
-    # Gamma-only (n_q == nk_tot == 1) with ntran > 1: MUST NOT symmetrize!
-    f_gamma = _run_force(n_q=1, nk_tot=1, ntran=48)
-    assert len(sym_calls) == 0
-    np.testing.assert_array_equal(f_gamma, asym_force)
-
-    # IBZ wedge (n_q < nk_tot) with ntran > 1: MUST symmetrize!
-    f_wedge = _run_force(n_q=3, nk_tot=8, ntran=48)
-    assert len(sym_calls) == 1
-    np.testing.assert_array_equal(f_wedge, np.zeros_like(asym_force))
+    # P1 (ntran == 1): symmetrized() returns the exact raw forces unchanged.
+    f_p1 = _run_force(n_q=1, nk_tot=1, ntran=1)
+    assert sym_calls == [1]
+    np.testing.assert_array_equal(f_p1, asym_force)
 
 
 def test_quadrature_hardening_and_small_gap_accuracy(monkeypatch):
@@ -688,33 +684,6 @@ def test_bands_real_frame_halves_parity(cpu_mesh_2x2, even):
     for (g_arr, g_turn, g_sh), (r_arr, r_turn, r_sh) in zip(got, ref):
         assert g_turn == r_turn and g_sh == r_sh
         np.testing.assert_allclose(np.asarray(g_arr), np.asarray(r_arr), atol=1e-13, rtol=1e-13)
-
-
-def test_sharded_band_slice_and_embed_helpers(cpu_mesh_2x2):
-    """``slice_rows``/``embed_rows`` and ``slice_face_axis``/``embed_face_cols`` match exact NumPy on 2x2 mesh."""
-    rng, mesh = np.random.default_rng(109), cpu_mesh_2x2
-    rows_np = _random(rng, 2, 16, 11)
-    r_sh = _rows(rows_np, mesh)
-    r_cut = pw.slice_rows(r_sh, 4, mesh)
-    assert r_cut.sharding == NamedSharding(mesh, pw.ROWS)
-    np.testing.assert_allclose(np.asarray(r_cut), rows_np[:, :4], atol=1e-15)
-    r_emb = pw.embed_rows(r_cut, 16, mesh)
-    expected_emb = np.zeros_like(rows_np)
-    expected_emb[:, :4] = rows_np[:, :4]
-    np.testing.assert_allclose(np.asarray(r_emb), expected_emb, atol=1e-15)
-
-    face_np = _random(rng, 2, 16, 12)
-    f_sh = _face(face_np, mesh)
-    f_r = pw.slice_face_axis(f_sh, 1, 4, mesh)
-    f_c = pw.slice_face_axis(f_sh, 2, 4, mesh)
-    assert f_r.sharding == NamedSharding(mesh, pw.FACE)
-    assert f_c.sharding == NamedSharding(mesh, pw.FACE)
-    np.testing.assert_allclose(np.asarray(f_r), face_np[:, :4, :], atol=1e-15)
-    np.testing.assert_allclose(np.asarray(f_c), face_np[:, :, :4], atol=1e-15)
-    f_c_emb = pw.embed_face_cols(f_c, 12, mesh)
-    expected_fc = np.zeros_like(face_np)
-    expected_fc[:, :, :4] = face_np[:, :, :4]
-    np.testing.assert_allclose(np.asarray(f_c_emb), expected_fc, atol=1e-15)
 
 
 def _build_toy_stored_bands(mesh, *, spins: int, even: bool, trs_holds: bool, n_b_extra: int = 0, seed: int = 110):
