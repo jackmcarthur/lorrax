@@ -177,7 +177,7 @@ def _pack_hermitian_face_program(mesh):
     if p != int(mesh.shape["y"]):
         raise ValueError(f"_pack_hermitian_face_program requires square mesh, got {mesh.shape}")
 
-    def local(a):
+    def _pack_hermitian_face(a):
         nq, b, _ = a.shape
         rx, ry = lax.axis_index("x"), lax.axis_index("y")
         if b % 2 == 0:
@@ -202,7 +202,7 @@ def _pack_hermitian_face_program(mesh):
         p_lo = jnp.swapaxes(a[:, :, h_top:], -1, -2)
         return jnp.where(rx == ry, p_diag, jnp.where(rx < ry, p_up, p_lo))
 
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=_FACE, check_vma=False),
+    return jax.jit(shard_map(_pack_hermitian_face, mesh=mesh, in_specs=_FACE, out_specs=_FACE, check_vma=False),
                    out_shardings=NamedSharding(mesh, _FACE))
 
 
@@ -215,7 +215,7 @@ def _unpack_hermitian_face_program(mesh):
     if p != int(mesh.shape["y"]):
         raise ValueError(f"_unpack_hermitian_face_program requires square mesh, got {mesh.shape}")
 
-    def local(packed):
+    def _unpack_hermitian_face(packed):
         _, h_loc, w_loc = packed.shape
         rx, ry = lax.axis_index("x"), lax.axis_index("y")
         is_even = (w_loc == 2 * h_loc + 1)
@@ -249,7 +249,7 @@ def _unpack_hermitian_face_program(mesh):
                                  jnp.swapaxes(packed, -1, -2)], axis=2)
         return jnp.where(rx == ry, d_rec, jnp.where(rx < ry, u_rec, l_rec))
 
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=_FACE, out_specs=_FACE, check_vma=False),
+    return jax.jit(shard_map(_unpack_hermitian_face, mesh=mesh, in_specs=_FACE, out_specs=_FACE, check_vma=False),
                    out_shardings=NamedSharding(mesh, _FACE))
 
 
@@ -339,6 +339,7 @@ class BandTail:
     _herm_pack_shape: tuple[int, int] | None = None
     _zeta_path: str | None = None       # file-backed zeta_q.h5 path for Stage-2 re-streaming
     _g_s: float | None = None           # spin degeneracy factor from psp.dft_scalars
+    _active_writer: object = None       # active AsyncQStoreWriter during Stage-1 loop
 
     @property
     def poles_ry(self) -> np.ndarray:
@@ -569,15 +570,36 @@ def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None):
     ctx, is_live = _open_hl_zeta_reader(zeta_source, meta=meta, mesh_xy=mesh_xy)
     loader = ctx.__enter__()
     closed = [False]
+    pf = None
+    pending: dict[int, object] = {}
 
     def close(exc_type=None, exc_val=None, exc_tb=None):
+        nonlocal pf
         if not closed[0]:
             closed[0] = True
-            ctx.__exit__(exc_type, exc_val, exc_tb)
+            pending.clear()
+            pf_cur, pf = pf, None
+            try:
+                if pf_cur is not None:
+                    if exc_type is not None:
+                        pf_cur.__exit__(exc_type, exc_val, exc_tb)
+                    else:
+                        pf_cur.close()
+            finally:
+                ctx.__exit__(exc_type, exc_val, exc_tb)
 
     try:
         g_all = np.asarray(loader.gvec_components)
         ngk = np.asarray(loader.ngk_per_q)
+        mu_can = int(meta.mu_basis.n_canonical)
+        raw_nq = getattr(meta, "n_q", None)
+        n_q_disk = int(g_all.shape[0]) if raw_nq is None else min(int(raw_nq), int(g_all.shape[0]))
+        n_g_disk = int(getattr(loader, "n_G_sph_disk", None) or g_all.shape[-1])
+        if not is_live and callable(getattr(loader, "open_zeta_G_prefetch", None)):
+            pf = loader.open_zeta_G_prefetch(
+                mu_can, max_inflight=(1 if n_q_disk <= 1 else 2),
+            )
+            pf.__enter__()
     except BaseException as exc:
         close(type(exc), exc, exc.__traceback__)
         raise
@@ -590,12 +612,28 @@ def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None):
         )
         return read, g_all, ngk, close
 
-    def read(iq):
-        z = loader.read_zeta_G_slab(q_offset=int(iq), q_count=1, mu_offset=0,
-                                    mu_count=int(meta.mu_basis.n_canonical))
+    def prefetch(iq: int) -> None:
+        if closed[0] or pf is None or not pf.is_contig:
+            return
+        iq_i = int(iq)
+        if iq_i < 0 or iq_i >= int(g_all.shape[0]) or iq_i in pending:
+            return
+        pending[iq_i] = pf.submit((iq_i, 0, 0), (1, mu_can, n_g_disk))
+
+    def read(iq: int):
+        iq_i = int(iq)
+        tok = pending.pop(iq_i, None)
+        if pf is not None and pf.is_contig:
+            if tok is None:
+                tok = pf.submit((iq_i, 0, 0), (1, mu_can, n_g_disk))
+            z = pf.get(tok)
+            return meta.mu_basis.pack_axis(z, 1, spec=_BY_MU, consume=True)
+        z = loader.read_zeta_G_slab(q_offset=iq_i, q_count=1, mu_offset=0, mu_count=mu_can)
         # A collective read must not wait for a collective of the device queue.
         return jax.block_until_ready(meta.mu_basis.pack_axis(z, 1, spec=_BY_MU, consume=True))
 
+    read.prefetch = prefetch
+    read._prefetcher = pf
     return read, g_all, ngk, close
 
 
@@ -678,6 +716,12 @@ class Potentials:
     def fixed(self, iq: int) -> bool:
         """Whether ``q = -q`` up to a reciprocal lattice vector."""
         return bool(self._fixed_mask[int(iq)])
+
+    def prefetch(self, iq: int) -> None:
+        """Asynchronously prefetch ``zeta`` for ``iq`` when file-backed contiguous prefetch is active."""
+        fn = getattr(self._read, "prefetch", None)
+        if callable(fn):
+            fn(int(iq))
 
     def waves(self, iq: int) -> tuple:
         """``(Waves, whether two fields may share a transform)``."""
@@ -786,14 +830,15 @@ def _stored_moments(wfns, meta, config, levels, qids, mesh_xy, *,
     per_q_m = 16.0 * float((4 * n_sets + 1) if fuse_sets else 5) * float(n * n) / ranks
     width = min(n_q, max(1, int(0.25 * avail_batch // max(1.0, per_q_m))))
     try:
-        for row0, kw in passes:
-            for q0 in (min(q, n_q - width) for q in range(0, n_q, width)):
-                moments = stored_band_moments(
-                    wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(int(q) for q in qids[q0:q0 + width]),
-                    execute=_bank_execution(meta, mesh_xy, receipt, config), **kw)
-                for idx in range(int(moments.shape[0])):
-                    store.put_device((row0 + idx) * n_q + q0, moments[idx], delete=True)
-                safe_delete(moments)
+        with q_store.AsyncQStoreWriter(store) as writer:
+            for row0, kw in passes:
+                for q0 in (min(q, n_q - width) for q in range(0, n_q, width)):
+                    moments = stored_band_moments(
+                        wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(int(q) for q in qids[q0:q0 + width]),
+                        execute=_bank_execution(meta, mesh_xy, receipt, config), **kw)
+                    for idx in range(int(moments.shape[0])):
+                        writer.submit(store, (row0 + idx) * n_q + q0, moments[idx], delete=True)
+                    safe_delete(moments)
         if not store.is_resident:
             store.flush(agree=True)
     except BaseException:
@@ -876,7 +921,14 @@ def _get_or_alloc_disk_store(tail: BandTail, attr: str, shape, dtype, sharding, 
     return st
 
 
-def _park_field(tail: BandTail, iq: int, f, paired: bool, mesh, n_q: int) -> tuple:
+def _put_store(writer, store, q0: int, arr, *, delete: bool = True) -> None:
+    if writer is not None:
+        writer.submit(store, q0, arr, delete=delete)
+    else:
+        store.put_device(q0, arr, delete=delete)
+
+
+def _park_field(tail: BandTail, iq: int, f, paired: bool, mesh, n_q: int, *, writer=None) -> tuple:
     """Park one q-point's field ``f`` (file-backed zeta ref, disk store, or host spill)."""
     if tail._zeta_path is not None:
         safe_delete(f)
@@ -891,7 +943,7 @@ def _park_field(tail: BandTail, iq: int, f, paired: bool, mesh, n_q: int) -> tup
         st = _get_or_alloc_disk_store(
             tail, attr, (n_q, int(f.shape[1]), int(f.shape[2])), dtype, NamedSharding(mesh, _BY_MU), tag,
         )
-        st.put_device(iq, f, delete=True)
+        _put_store(writer, st, iq, f, delete=True)
         return (kind, int(iq)), paired
     return collectives.spill_to_host(f), paired
 
@@ -913,7 +965,7 @@ def _restore_field(tail: BandTail, iq: int, i: int, f_ref, paired: bool, h_inv_f
 
 
 def _park_held(tail: BandTail, group: _Group, herm_mats: list, h_sub, h_inv, n_window: int,
-               mesh, n_q: int) -> None:
+               mesh, n_q: int, *, writer=None) -> None:
     """Hermitian-pack (when eligible) and park Stage-1->Stage-2 matrices on disk or host."""
     group.packed_herm = tail._herm_pack_shape is not None
     if group.packed_herm:
@@ -925,12 +977,12 @@ def _park_held(tail: BandTail, group: _Group, herm_mats: list, h_sub, h_inv, n_w
             tail, f"_held{suf}_store", (len(herm_mats) * n_q, *herm_mats[0].shape[1:]),
             h_dtype, face, f"band_tail_held{suf}")
         for m_idx, arr in enumerate(herm_mats):
-            h_store.put_device(m_idx * n_q + group.rows.start, arr, delete=True)
+            _put_store(writer, h_store, m_idx * n_q + group.rows.start, arr, delete=True)
         if not tail._defer_frame:
             f_store = _get_or_alloc_disk_store(
                 tail, f"_frame{suf}_store", (2 * n_q, *h_sub.shape[1:]), h_dtype, face, f"band_tail_frame{suf}")
-            f_store.put_device(group.rows.start, h_sub, delete=True)
-            f_store.put_device(n_q + group.rows.start, h_inv, delete=True)
+            _put_store(writer, f_store, group.rows.start, h_sub, delete=True)
+            _put_store(writer, f_store, n_q + group.rows.start, h_inv, delete=True)
         group.held = dict(_store_count=len(herm_mats), _n_window=n_window,
                           _real_store=bool(group.real), _has_frame=not tail._defer_frame)
     else:
@@ -991,7 +1043,7 @@ def _finish_first_stage_group(
     rows, group: _Group, tail: BandTail, coulomb, levels, meta, sym, lap, *,
     mesh, n_q: int, real: bool, whole: bool, h_sub, h_inv, v_op,
     closure_stage: list, stored_ops: list, load_set1_fn, left_out_all: list[int],
-    odd_dev_list: list[jax.Array], odd_host: float,
+    odd_dev_list: list[jax.Array], odd_host: float, writer=None,
 ) -> _Group:
     """Shared static_stage, optional deferred trial_stage, validation, V~ write, and parking."""
     line = tail.n_external > 0
@@ -1048,13 +1100,13 @@ def _finish_first_stage_group(
         out["check"] = []
     v_scr = _to_complex_sym(out["v_screen"], mesh, real=real, tail=tail, span=group.span, meta=meta, sym=sym)
     lap("static response", v_scr, out["weak"], out["change"])
-    tail._v_screen_store.put_device(rows.start, v_scr, delete=True)
+    _put_store(writer, tail._v_screen_store, rows.start, v_scr, delete=True)
     if tail._defer_frame:
         safe_delete(h_sub, h_inv)
         h_sub = h_inv = None
     _park_held(
         tail, group, [out["weak"], *out["change"], *out["window"]],
-        h_sub, h_inv, len(out["window"]), mesh, n_q,
+        h_sub, h_inv, len(out["window"]), mesh, n_q, writer=writer,
     )
     lap("to the host")
     return group
@@ -1064,6 +1116,7 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
                  *, whole: bool, left_out_all: list[int]) -> _Group:
     """Frame, closure moments and static response of one group; ``V~`` goes to the store."""
     from common.q_store import slice_q_span
+    writer = getattr(tail, "_active_writer", None)
     mesh, line = fields.mesh, tail.n_external > 0
     group, parts = _Group(rows), []
     v = coulomb.get_device(*group.span, mesh_xy=mesh)
@@ -1094,6 +1147,8 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     odd_dev_list: list[jax.Array] = []
     odd_host = float(tail.receipt.get("odd_part", 0.0))
     for i, iq in enumerate(rows):
+        if iq + 1 < fields.n_q and hasattr(fields, "prefetch"):
+            fields.prefetch(iq + 1)
         h_inv_1q = slice_q_span(h_inv, i, 1, mesh)
         f, waves, paired, odd = fields.make(iq, h_inv_1q, real=fixed[i], sync_odd=False)
         safe_delete_owned(h_inv_1q, h_inv)
@@ -1106,7 +1161,7 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
         lap("closure moments", parts[-1])
         real = real and paired
         if line:
-            group.fields.append(_park_field(tail, iq, f, paired, mesh, fields.n_q))
+            group.fields.append(_park_field(tail, iq, f, paired, mesh, fields.n_q, writer=writer))
         else:
             safe_delete(f)
     group.real, group.real_frame = real, real_init
@@ -1144,7 +1199,7 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
         mesh=mesh, n_q=fields.n_q, real=real, whole=whole, h_sub=h_sub, h_inv=h_inv, v_op=v_op,
         closure_stage=closure_stage, stored_ops=stored_ops,
         load_set1_fn=(lambda: (closure1_ops, _load_stored(row[4:]))),
-        left_out_all=left_out_all, odd_dev_list=odd_dev_list, odd_host=odd_host,
+        left_out_all=left_out_all, odd_dev_list=odd_dev_list, odd_host=odd_host, writer=writer,
     )
 
 
@@ -1155,6 +1210,7 @@ def _first_stage_prebuilt(
 ) -> _Group:
     """Stage-1 group reusing handed-off frame, fields, set-0 (and optional set-1) moments."""
     from common.q_store import slice_q_span
+    writer = getattr(tail, "_active_writer", None)
     line = tail.n_external > 0
     group = _Group(rows)
     q0, q1 = group.span
@@ -1200,7 +1256,7 @@ def _first_stage_prebuilt(
                     waves, _ = fields.waves(iq)
                     parts1.append(fields.closure(f_iq, waves, paired))
                     lap("closure moments", parts1[-1])
-                group.fields.append(_park_field(tail, iq, f_iq, paired, mesh, n_q))
+                group.fields.append(_park_field(tail, iq, f_iq, paired, mesh, n_q, writer=writer))
             else:
                 group.fields.append((int(iq), paired))
 
@@ -1245,230 +1301,8 @@ def _first_stage_prebuilt(
         mesh=mesh, n_q=n_q, real=real, whole=whole, h_sub=h_sub, h_inv=h_inv, v_op=v_op,
         closure_stage=closure_stage, stored_ops=stored_ops,
         load_set1_fn=_load_set1, left_out_all=left_out_all, odd_dev_list=[], odd_host=odd_host,
+        writer=writer,
     )
-
-
-def _build_set1_crystal_from_handoff(
-    base_crystal: Crystal, wfn, meta, config, levels, *,
-    mesh_xy, sym, receipt: dict, kernel_tol: float,
-) -> Crystal:
-    """Build set-1 (``levels.window``) orbital tables, sphere kernels, and ``AtomStates``
-    reusing ``base_crystal``'s ``v_scf`` (and ``projectors``/``g_grid`` when symmetry permits)
-    without calling :func:`build_crystal` or recomputing density/DFT potential.
-    """
-    from common.collectives import gather_to_host, is_host_spill
-    from . import band_tail_crystal as btc, band_tail_moments as btm
-    from .band_tail_fields import S2ZetaGrid, build_orbital_sets_g, is_alias_free_wfn_grid
-    from .band_tail_orbitals import ShardedProjectors, load_orbital_blocks, process_world
-
-    grid = tuple(int(v) for v in base_crystal.grid)
-    n_r, n_k, ns = int(np.prod(grid)), int(levels.energy.shape[0]), int(wfn.nspinor)
-    p_sz, ranks = int(mesh_xy.size), process_world(mesh_xy)
-    ham_base = base_crystal.hamiltonian
-    cart = (
-        np.asarray(base_crystal._cart_host, dtype=np.float64)
-        if base_crystal._cart_host is not None
-        else np.asarray(btc.here(ham_base.cart), dtype=np.float64)
-    )
-    g_cart_dev = (
-        ham_base.g_cart if ham_base.g_cart is not None else btm.box_momenta_device(grid, cart)
-    )
-    v_scf_base = ham_base.v_scf
-    proj_base = ham_base.projectors
-    long_waves = float(base_crystal.long_waves)
-
-    k_star, k_spec, k_star_reason = btc._resolve_band_tail_k_star(wfn, levels, grid, sym)
-    receipt.update(
-        k_star_used=bool(k_star is not None),
-        nk_star=(int(k_star.wfn_rows.size) if k_star is not None else n_k),
-        nk_full=n_k,
-    )
-    if k_star is None and k_star_reason:
-        receipt["k_star_fallback_reason"] = k_star_reason
-    need_spatial_sym = bool(k_star is not None and k_star.needs_spatial_sym)
-
-    v_scf_use = v_scf_base
-    proj_use = proj_base
-    g_grid_use = base_crystal.g_grid
-    g_tables_use = base_crystal.g_tables
-    table = atoms_sh = k_sh = atom_states = wyckoff_basis_reps = blocks = None
-    try:
-        if need_spatial_sym:
-            from symmetry_maps import symmetrize_scalar_fft_field
-            v_scf_use = symmetrize_scalar_fft_field(v_scf_base, k_star.sym)
-
-        has_nonlocal = proj_base is not None
-        n_at_total = int(proj_base.n_atoms) if isinstance(proj_base, ShardedProjectors) else (
-            int(proj_base.index.shape[0]) if has_nonlocal else 0
-        )
-        n_s_est = int(proj_base.index.shape[1]) if has_nonlocal else 0
-        n_at_pad_est = (-(-n_at_total // ranks) * ranks) if has_nonlocal else 0
-        per_orbital_bytes = 16.0 * (btc._FUNCTIONS_PER_ORBITAL * n_r + 2 * n_at_pad_est * n_s_est) * ns
-
-        energy_use = levels.energy[k_star.rep_full_k] if k_star is not None else levels.energy
-        blocks = load_orbital_blocks(
-            wfn, energy_use, mesh=mesh_xy, grid=grid, per_orbital_bytes=per_orbital_bytes,
-            k_spec=k_spec,
-        )
-        k_chunk = blocks.k_chunk_size(blocks.n_bands)
-
-        share = own = index_host = pos_host = counts_all = None
-        if has_nonlocal:
-            from psp.pseudos import load_pseudopotentials_agreed
-            from psp.species import extract_species
-            from psp.vnl_ops import build_vnl_setup
-            base_dir = getattr(config, "input_dir", None) or "."
-            pseudos, _ = load_pseudopotentials_agreed(
-                getattr(config, "_pseudo_dir", None) or base_dir, base_dir, mesh=mesh_xy)
-            species_list = extract_species(pseudos)
-            setup = build_vnl_setup(
-                wfn, pseudos=pseudos, nspinor=ns, derivatives=False, build_compact=False,
-                species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)),
-            )
-            share = btc._Share.of(int(setup.atom_tau.shape[0]), mesh_xy)
-            if need_spatial_sym or not isinstance(proj_base, ShardedProjectors):
-                (proj_use, own, found, orbits, sym_spheres,
-                 index_host, pos_host, counts_all) = btc._build_projectors(
-                    wfn, pseudos, setup, share, v_scf_use - levels.top_ry, grid=grid, cart=cart,
-                    g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list, k_star=k_star,
-                )
-                if k_star is not None and orbits is not None:
-                    k_star = dataclasses.replace(k_star, orbits=orbits, sym_spheres=sym_spheres)
-                receipt.update(found)
-            else:
-                n_at = int(proj_base.n_atoms)
-                index_host = np.asarray(gather_to_host(proj_base.index), dtype=np.int32)[:n_at]
-                pos_cand = base_crystal.atom_positions_for_waves()
-                pos_host = (
-                    np.asarray(gather_to_host(proj_base.position), dtype=np.float64)[:n_at]
-                    if pos_cand is None else np.asarray(pos_cand, dtype=np.float64)[:n_at]
-                )
-                counts_all = np.asarray(gather_to_host(proj_base.counts), dtype=np.int32)[:n_at]
-                own_arr = np.array([a if a is not None else -1 for a in share.own], dtype=np.int32)
-                valid, safe = own_arr >= 0, np.maximum(own_arr, 0)
-                indices_own_arr = np.where(valid[:, None], index_host[safe], np.int32(0))
-                pos_own_arr = np.where(valid[:, None, None], pos_host[safe], 0.0)
-                counts_own_arr = np.where(valid, counts_all[safe], 0).astype(np.int32)
-                rows_p = btc._ProjectorRows.of(setup, grid, cart, 4.0 * float(wfn.ecutwfc))
-                cells = np.ravel_multi_index(tuple((rows_p.g % np.asarray(grid)).T), grid)
-                t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
-                partner = btm._inversion_partner(cells, grid)
-                if partner is not None:
-                    z_batch, couplings, inv_err_dev = rows_p.atoms_batch(share.own, partner=partner)
-                    inv_err = float(btm._process_reduce_device(inv_err_dev, mesh_xy, "max"))
-                else:
-                    z_batch, couplings = rows_p.atoms_batch(share.own)
-                    inv_err = 1.0
-                b_own_dev, c_own_dev = btm.nonlocal_powers_batch(
-                    z_batch, cells, couplings, v_scf_use - levels.top_ry, cart=cart,
-                    indices=indices_own_arr, counts=counts_own_arr, t=t_dev,
-                    z_is_real=(inv_err <= 1.0e-10),
-                )
-                own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
-
-        ham_use = btm.Hamiltonian(g_cart_dev, ham_base.cart, v_scf_use, proj_use)
-        if need_spatial_sym or g_grid_use is None or g_tables_use is None:
-            g_grid_use = S2ZetaGrid.from_cutoff(
-                grid, cart, btc._resolve_ecut_zeta_ry(config, wfn), p_sz, long_waves=long_waves,
-                sym=(k_star.sym if need_spatial_sym else None),
-            )
-            g_tables_use = g_grid_use.device_tables(mesh_xy)
-
-        n_padded = None if share is None else len(share.places) * ranks
-        window_use = (
-            levels.window[k_star.rep_full_k] * k_star.star_counts[:, None]
-            if k_star is not None else levels.window
-        )
-        nk_norm = k_star.nk_full if k_star is not None else n_k
-        alias_free = is_alias_free_wfn_grid(
-            blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
-        table, _, u = blocks.tables(
-            [window_use], ham_use, n_at_padded=n_padded, return_diag=False, u_on_device=True,
-            nk_norm=nk_norm, g_grid=g_grid_use, g_tables=g_tables_use, alias_free=alias_free,
-            k_chunk=k_chunk,
-        )
-        if need_spatial_sym:
-            from symmetry_maps import symmetrize_band_tail_theta_g
-            table_sym = symmetrize_band_tail_theta_g(
-                table, k_star.sym, grid, g_tables_use.g_int, g_tables_use.partner_loc,
-                valid=g_tables_use.valid, mesh=mesh_xy, n_2z_pad=g_grid_use.n_2z_pad,
-            )
-            if table_sym is not table:
-                safe_delete(table)
-            table = table_sym
-        blocks.release_device_cache()
-
-        if share is not None:
-            orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(energy_use), u)
-            atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = btc.shard_atoms_and_sphere_kernels(
-                orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=levels.top_ry,
-                weights=blocks.per_slot(np.stack([window_use])) / nk_norm,
-                unit=levels.edge_ry, tol=float(kernel_tol),
-                band_of=blocks.band_of, index_host=index_host, pos_host=pos_host,
-                counts_all=counts_all, grid=grid, n_sets=1, g_axis=g_grid_use.axis,
-                mesh_xy=mesh_xy, k_star=k_star,
-            )
-            del u
-            receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
-            if not left_out <= 10.0 * float(kernel_tol):
-                raise ValueError(
-                    f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
-                    f"projector sphere left out; want: below {10.0 * float(kernel_tol):g}; why: the local "
-                    "basis is too small for these orbitals; fix: add a larger set to "
-                    "band_tail_moments._SIZES.")
-
-        sets1 = build_orbital_sets_g(
-            table, k_sh, atoms_sh, g_grid_use, g_tables_use,
-            mesh=mesh_xy, long_waves=long_waves, alias_free=alias_free,
-            theta_is_g=True, kernels_sharded=(atoms_sh is not None),
-        )
-        safe_delete(table)
-        table = None
-        receipt.update(
-            theta_g_channels=(btf.THETA_COMPRESSED_42 if alias_free else btf.THETA_COMPRESSED_65),
-            theta_g_n_modes=int(g_grid_use.n_2z), theta_g_alias_free=bool(alias_free),
-        )
-        out_crystal = Crystal(
-            grid=grid, levels=levels, blocks=blocks, hamiltonian=ham_use, atoms=atoms_sh,
-            sets=sets1, atom_states=atom_states, long_waves=long_waves, k_star=k_star,
-            g_grid=g_grid_use, g_tables=g_tables_use, _atom_positions_host=pos_host,
-            _wyckoff_basis_reps=wyckoff_basis_reps, _cart_host=cart.copy(),
-        )
-    except BaseException:
-        safe_delete(table, k_sh)
-        if v_scf_use is not v_scf_base:
-            safe_delete(v_scf_use)
-        if proj_use is not proj_base:
-            release_spill_tree(proj_use, is_leaf=is_host_spill)
-        if g_tables_use is not base_crystal.g_tables:
-            release_spill_tree(g_tables_use, is_leaf=is_host_spill)
-        if atoms_sh is not None:
-            release_spill_tree(atoms_sh, is_leaf=is_host_spill)
-        if atom_states is not None:
-            release_spill_tree((atom_states.g, atom_states.fold, atom_states.c), is_leaf=is_host_spill)
-        if blocks is not None and hasattr(blocks, "release_device_cache"):
-            blocks.release_device_cache()
-        if callable(getattr(base_crystal, "release", None)):
-            base_crystal.release()
-        raise
-
-    # Free ONLY parts of base_crystal that were NOT transferred onto out_crystal.
-    if base_crystal.sets:
-        safe_delete(*(a for s in base_crystal.sets for a in (s.theta, s.constant, s.kernel)))
-    if base_crystal.atoms is not None and base_crystal.atoms is not out_crystal.atoms:
-        release_spill_tree(base_crystal.atoms, is_leaf=is_host_spill)
-    if base_crystal.atom_states is not None and base_crystal.atom_states is not out_crystal.atom_states:
-        ast_b = base_crystal.atom_states
-        release_spill_tree((ast_b.g, ast_b.fold, ast_b.c), is_leaf=is_host_spill)
-    if v_scf_use is not v_scf_base:
-        safe_delete(v_scf_base)
-    if proj_use is not proj_base and proj_base is not None:
-        release_spill_tree(proj_base, is_leaf=is_host_spill)
-    if g_tables_use is not base_crystal.g_tables and base_crystal.g_tables is not None:
-        release_spill_tree(base_crystal.g_tables, is_leaf=is_host_spill)
-    if base_crystal.blocks is not None and hasattr(base_crystal.blocks, "release_device_cache"):
-        base_crystal.blocks.release_device_cache()
-    return out_crystal
 
 
 def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
@@ -1561,9 +1395,9 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                         crystal = dataclasses.replace(base_crystal, levels=levels)
                     else:
                         with timing.section("band_tail.orbitals", announce=True, label="band tail: external set-1 tables"):
-                            crystal = _build_set1_crystal_from_handoff(
-                                base_crystal, wfn, meta, config, levels,
-                                mesh_xy=mesh_xy, sym=sym, receipt=receipt, kernel_tol=prebuilt.kernel_tol,
+                            crystal = build_crystal(
+                                wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=receipt,
+                                sym=sym, kernel_tol=prebuilt.kernel_tol, handoff_base=base_crystal,
                             )
                             lap("orbital tables")
                     fields, prebuilt.potentials = prebuilt.potentials, None
@@ -1571,6 +1405,11 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     fields._n_sets = len(crystal.sets)
                     pos_fn = getattr(crystal, "atom_positions_for_waves", None)
                     fields._position = pos_fn() if callable(pos_fn) else None
+
+            if prebuilt is None:
+                fields = Potentials(crystal, op, wfn, meta, config, zeta_source=zeta_source, mesh_xy=mesh_xy)
+                if n_q > 0 and hasattr(fields, "prefetch"):
+                    fields.prefetch(0)
 
             ledger = getattr(meta, "tangential_capacity", None)
             prev_live = (
@@ -1600,8 +1439,6 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     ledger.live_stages = prev_live
 
             with timing.section("band_tail.closure", announce=True, label="band tail: static response"):
-                if prebuilt is None:
-                    fields = Potentials(crystal, op, wfn, meta, config, zeta_source=zeta_source, mesh_xy=mesh_xy)
                 coulomb = VSource.of(V_q, mesh_xy=mesh_xy).store
                 zeta_path = _file_backed_zeta_path(zeta_source, mesh_xy) if line else None
                 tail._zeta_path, tail._defer_frame = zeta_path, bool(defer_frame)
@@ -1650,17 +1487,22 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     platform=mesh_platform(mesh_xy),
                 )
                 left_out_all: list[int] = []
-                for q0 in range(0, n_q, width):
-                    rows_g = range(q0, min(q0 + width, n_q))
-                    if prebuilt is None:
-                        tail.groups.append(_first_stage(
-                            rows_g, tail, fields, coulomb, stored, levels,
-                            meta, sym, lap, whole=width > 1, left_out_all=left_out_all))
-                    else:
-                        tail.groups.append(_first_stage_prebuilt(
-                            rows_g, tail, prebuilt, fields, coulomb, stored, levels,
-                            meta, sym, lap, mesh=mesh_xy, n_q=n_q, whole=width > 1,
-                            left_out_all=left_out_all, use_prebuilt_set1=use_prebuilt_set1))
+                with q_store.AsyncQStoreWriter(v_store) as writer:
+                    tail._active_writer = writer
+                    try:
+                        for q0 in range(0, n_q, width):
+                            rows_g = range(q0, min(q0 + width, n_q))
+                            if prebuilt is None:
+                                tail.groups.append(_first_stage(
+                                    rows_g, tail, fields, coulomb, stored, levels,
+                                    meta, sym, lap, whole=width > 1, left_out_all=left_out_all))
+                            else:
+                                tail.groups.append(_first_stage_prebuilt(
+                                    rows_g, tail, prebuilt, fields, coulomb, stored, levels,
+                                    meta, sym, lap, mesh=mesh_xy, n_q=n_q, whole=width > 1,
+                                    left_out_all=left_out_all, use_prebuilt_set1=use_prebuilt_set1))
+                    finally:
+                        tail._active_writer = None
                 if fields is not None:
                     fields.close()
                 if stored is not None:
@@ -1797,58 +1639,70 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
             read_zeta, _, _, close_zeta = _zeta_reader(tail._zeta_path, meta, mesh_xy)
             prev_pot_read = getattr(tail.potentials, "_read", None)
             tail.potentials._read = read_zeta
+            if tail.groups and tail.groups[0].fields and hasattr(tail.potentials, "prefetch"):
+                tail.potentials.prefetch(tail.groups[0].rows.start)
         with timing.section("band_tail.common_poles", announce=True, label="band tail: common poles"):
             with open_tangential_model(handle["path"], mesh_xy=mesh_xy) as io:
-                while tail.groups:
-                    group = tail.groups.pop(0)
-                    q0 = group.rows.start
-                    held = _restore_held(tail, group, coulomb, n_q, mesh_xy)
-                    b, poles2, _ = read_tangential_matrix(io, group.span, meta=meta, header=header)
-                    if group.real:
-                        b_r, poles2 = algebra.real_columns(b, poles2, mesh_xy)
-                        safe_delete_owned(b, b_r)
-                        b = b_r
-                    lap("read the W model", held, b)
-                    h_inv_for_fields = held["h_inv"] if need_zeta_stream else None
-                    operands = [held["h_sub"], held["h_inv"], held["weak"], *held["change"], b,
-                                *held.get("window", ())]
-                    to_release = [x for x in operands if h_inv_for_fields is None or x is not h_inv_for_fields]
-                    try:
-                        out = algebra.run_stage(
-                            algebra.pole_stage, mesh_xy, operands, poles2,
-                            whole=tail.receipt["q_per_group"] > 1, edge=tail.edge_ry)
-                        release_spill_tree(to_release)
-                        del operands, to_release, held, b
-                        _refuse_unsound(mesh_xy, out)
-                        lap("common poles", out)
-                        _res_out = list(out.pop("residues"))
-                        _low_out = list(out.pop("low"))
-                        for store, x in zip((*tail.residues, *low), (*_res_out, *_low_out)):
-                            c_x = _to_complex_sym(x, mesh_xy, real=group.real, tail=tail,
-                                                  span=group.span, meta=meta, sym=sym)
-                            if c_x is not x:
-                                safe_delete(x)
-                            store.put_device(q0, c_x, delete=True)
-                        del _res_out, _low_out
-                        lap("to the host")
-                        pull_parts = tuple(out.pop("pull"))
-                        del out
-                        if group.fields:
-                            _ensure_pull_crystal()
-                        for i, (iq, (f_ref, paired)) in enumerate(zip(group.rows, group.fields)):
-                            s = _weighted_program(mesh_xy, paired, len(pull_parts))(
-                                pull_parts,
-                                collectives.device_put_process_local_cached(np.int32(i), rep),
-                                collectives.device_put_process_local_cached(np.float64(weights[iq]), rep),
-                            )
-                            f_dev, waves_iq = _restore_field(tail, iq, i, f_ref, paired, h_inv_for_fields, mesh_xy)
-                            acc = tail.potentials.pull(acc, iq, f_dev, s, paired, waves=waves_iq)
-                            safe_delete(f_dev, s, *(jax.tree.leaves(waves_iq) if waves_iq is not None else ()))
-                        group.fields = []
-                        release_spill_tree(pull_parts)
-                        lap("electron closure", acc)
-                    finally:
-                        safe_delete(h_inv_for_fields)
+                with q_store.AsyncQStoreWriter((*tail.residues, *low)) as writer:
+                    while tail.groups:
+                        group = tail.groups.pop(0)
+                        q0 = group.rows.start
+                        next_group_q = (
+                            tail.groups[0].rows.start
+                            if (tail.groups and tail.groups[0].fields) else None
+                        )
+                        held = _restore_held(tail, group, coulomb, n_q, mesh_xy)
+                        b, poles2, _ = read_tangential_matrix(io, group.span, meta=meta, header=header)
+                        if group.real:
+                            b_r, poles2 = algebra.real_columns(b, poles2, mesh_xy)
+                            safe_delete_owned(b, b_r)
+                            b = b_r
+                        lap("read the W model", held, b)
+                        h_inv_for_fields = held["h_inv"] if need_zeta_stream else None
+                        operands = [held["h_sub"], held["h_inv"], held["weak"], *held["change"], b,
+                                    *held.get("window", ())]
+                        to_release = [x for x in operands if h_inv_for_fields is None or x is not h_inv_for_fields]
+                        try:
+                            out = algebra.run_stage(
+                                algebra.pole_stage, mesh_xy, operands, poles2,
+                                whole=tail.receipt["q_per_group"] > 1, edge=tail.edge_ry)
+                            release_spill_tree(to_release)
+                            del operands, to_release, held, b
+                            _refuse_unsound(mesh_xy, out)
+                            lap("common poles", out)
+                            _res_out = list(out.pop("residues"))
+                            _low_out = list(out.pop("low"))
+                            for store, x in zip((*tail.residues, *low), (*_res_out, *_low_out)):
+                                c_x = _to_complex_sym(x, mesh_xy, real=group.real, tail=tail,
+                                                      span=group.span, meta=meta, sym=sym)
+                                if c_x is not x:
+                                    safe_delete(x)
+                                writer.submit(store, q0, c_x, delete=True)
+                            del _res_out, _low_out
+                            lap("to the host")
+                            pull_parts = tuple(out.pop("pull"))
+                            del out
+                            if group.fields:
+                                _ensure_pull_crystal()
+                            can_prefetch = need_zeta_stream and hasattr(tail.potentials, "prefetch")
+                            for i, (iq, (f_ref, paired)) in enumerate(zip(group.rows, group.fields)):
+                                if can_prefetch:
+                                    next_iq = group.rows[i + 1] if (i + 1 < len(group.fields)) else next_group_q
+                                    if next_iq is not None:
+                                        tail.potentials.prefetch(next_iq)
+                                s = _weighted_program(mesh_xy, paired, len(pull_parts))(
+                                    pull_parts,
+                                    collectives.device_put_process_local_cached(np.int32(i), rep),
+                                    collectives.device_put_process_local_cached(np.float64(weights[iq]), rep),
+                                )
+                                f_dev, waves_iq = _restore_field(tail, iq, i, f_ref, paired, h_inv_for_fields, mesh_xy)
+                                acc = tail.potentials.pull(acc, iq, f_dev, s, paired, waves=waves_iq)
+                                safe_delete(f_dev, s, *(jax.tree.leaves(waves_iq) if waves_iq is not None else ()))
+                            group.fields = []
+                            release_spill_tree(pull_parts)
+                            lap("electron closure", acc)
+                        finally:
+                            safe_delete(h_inv_for_fields)
         _ensure_pull_crystal()
         _finish_zeta()
         atoms_live = getattr(tail.crystal, "atoms", None) if line else None

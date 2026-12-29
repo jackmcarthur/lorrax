@@ -497,7 +497,11 @@ def test_build_and_finish_band_tail_prebuilt_handoff_exact_parity_and_zero_dupli
                 assert handoff.crystal is None and handoff.potentials is None and handoff.fields is None
 
             # 3. Prebuilt build_band_tail with strict zero-duplicate-call spies!
-            calls = dict(build_crystal=0, potentials=0, frame_stage=0, make=0, stored_calls=[])
+            calls = dict(
+                build_crystal_cold=0, build_crystal_handoff=0,
+                potentials=0, frame_stage=0, make=0, stored_calls=[],
+            )
+            orig_build_crystal = bt.build_crystal
             orig_stored = bt._stored_moments
             orig_run_stage = algebra.run_stage
 
@@ -506,6 +510,13 @@ def test_build_and_finish_band_tail_prebuilt_handoff_exact_parity_and_zero_dupli
                     calls[name] += 1
                     raise AssertionError(f"unexpected duplicate call to {name}")
                 return _fn
+
+            def _spy_build_crystal(*a, **k):
+                if k.get("handoff_base") is None:
+                    calls["build_crystal_cold"] += 1
+                    raise AssertionError("unexpected duplicate cold call to build_crystal")
+                calls["build_crystal_handoff"] += 1
+                return orig_build_crystal(*a, **k)
 
             def _spy_run_stage(stage, *a, **k):
                 if stage is algebra.frame_stage:
@@ -519,7 +530,9 @@ def test_build_and_finish_band_tail_prebuilt_handoff_exact_parity_and_zero_dupli
 
             potentials_cls = bt.Potentials
             with monkeypatch.context() as mp:
-                mp.setattr(bt, "build_crystal", _forbid("build_crystal"))
+                mp.setattr(bt, "build_crystal", _spy_build_crystal)
+                mp.setattr(btc, "_compute_density_via_qsgw", _forbid("build_crystal_cold"))
+                mp.setattr("psp.scf_potential.build_dft_potentials", _forbid("build_crystal_cold"))
                 mp.setattr(potentials_cls, "make", _forbid("make"))
                 mp.setattr(bt, "Potentials", _forbid("potentials"))
                 mp.setattr(algebra, "run_stage", _spy_run_stage)
@@ -531,7 +544,8 @@ def test_build_and_finish_band_tail_prebuilt_handoff_exact_parity_and_zero_dupli
                     prebuilt=handoff,
                 )
 
-            assert calls["build_crystal"] == 0
+            assert calls["build_crystal_cold"] == 0
+            assert calls["build_crystal_handoff"] == (1 if (sigma_band_tail and with_carriers) else 0)
             assert calls["potentials"] == 0
             assert calls["frame_stage"] == 0
             assert calls["make"] == 0
@@ -630,10 +644,10 @@ def test_build_and_finish_band_tail_prebuilt_handoff_exact_parity_and_zero_dupli
 def test_set1_crystal_from_handoff_real_nonlocal_na_with_and_without_sym(
     cpu_mesh_1x1, monkeypatch,
 ):
-    """``_build_set1_crystal_from_handoff`` on real nonlocal ``Na.upf`` + ``fixture_na/WFN.h5``
-    reuses ``v_scf`` (and ``ShardedProjectors`` when ``not sym``) with 0 calls to ``build_crystal``,
-    ``rho_from_wfns``, or ``build_dft_potentials``, matching cold ``build_crystal`` to < 1e-13
-    on all 66 channels, compressed ``theta_G``, ``constant``, ``kernel``, and ``atoms.basis``."""
+    """``build_crystal(..., handoff_base=...)`` on real nonlocal ``Na.upf`` + ``fixture_na/WFN.h5``
+    reuses ``v_scf`` (and ``ShardedProjectors`` when ``not sym``) with 0 calls to cold validation,
+    ``_compute_density_via_qsgw``, or ``build_dft_potentials``, matching cold ``build_crystal`` to
+    < 1e-13 on all 66 channels, compressed ``theta_G``, ``constant``, ``kernel``, and ``atoms.basis``."""
     from common.host_spill import safe_delete
     from wfn_loader import WfnLoader
 
@@ -692,16 +706,19 @@ def test_set1_crystal_from_handoff_real_nonlocal_na_with_and_without_sym(
         set1_crystal = None
         try:
             with monkeypatch.context() as mp:
-                mp.setattr(btc, "build_crystal", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("build_crystal called")))
                 mp.setattr(btc, "_compute_density_via_qsgw", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("rho called")))
                 mp.setattr("psp.scf_potential.build_dft_potentials",
                            lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("build_dft_potentials called")))
+                mp.setattr("psp.operator_checks.validate_pbe_hamiltonian_inputs",
+                           lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("validate_pbe called")))
+                mp.setattr("psp.operator_checks.validate_operator_inputs",
+                           lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("validate_op called")))
                 handoff_receipt = dict(base_receipt)
-                set1_crystal = bt._build_set1_crystal_from_handoff(
-                    cur_base, wfn, meta, config, levels_both,
-                    mesh_xy=mesh, sym=sym_arg, receipt=handoff_receipt, kernel_tol=FORCES_KERNEL_TOL,
+                set1_crystal = btc.build_crystal(
+                    wfn, meta, config, levels_both, mesh_xy=mesh, receipt=handoff_receipt,
+                    sym=sym_arg, kernel_tol=FORCES_KERNEL_TOL, handoff_base=cur_base,
                 )
-            cur_base = None  # ownership consumed by _build_set1_crystal_from_handoff
+            cur_base = None  # ownership consumed by build_crystal(..., handoff_base=...)
 
             assert len(set1_crystal.sets) == 1
             assert set1_crystal.atoms is not None and set1_crystal.atom_states is not None
@@ -1151,9 +1168,9 @@ def test_set1_crystal_from_handoff_alias_free_with_and_without_sym(
                 sym=sym_arg, kernel_tol=FORCES_KERNEL_TOL,
             )
             handoff_receipt = dict(base_receipt)
-            set1_crystal = bt._build_set1_crystal_from_handoff(
-                base_crystal, wfn_sym, fx.meta, cfg, levels_both,
-                mesh_xy=mesh, sym=sym_arg, receipt=handoff_receipt, kernel_tol=FORCES_KERNEL_TOL,
+            set1_crystal = btc.build_crystal(
+                wfn_sym, fx.meta, cfg, levels_both, mesh_xy=mesh, receipt=handoff_receipt,
+                sym=sym_arg, kernel_tol=FORCES_KERNEL_TOL, handoff_base=base_crystal,
             )
             base_crystal = None  # ownership consumed
             assert handoff_receipt["theta_g_alias_free"] is True
