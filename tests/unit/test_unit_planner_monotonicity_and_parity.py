@@ -1041,14 +1041,34 @@ def test_fft_pkg_version_cache_honors_monkeypatch_without_raw_id(monkeypatch):
 
 
 def test_band_tail_orbital_tables_rbox_and_forces_plan_monotonicity():
-    """band_tail_plan includes the O(N_r) orbital_tables_rbox accumulator (640*n_sets*n_r,
-    2x under spatial sym); forces_plan prices persistent pools, all 4 sub-stages, host peak,
-    strong-scaling monotonicity, and forces_only stage skipping."""
+    """band_tail_plan prices the two-regime bounded orbital-sweep tile
+    (min(8*42*n_sets*n_r, slab_cap) + sharded theta_G, zero O(N_r) monolith even with spatial sym);
+    forces_plan prices persistent pools, all 4 sub-stages, host peak, strong-scaling monotonicity,
+    and forces_only stage skipping."""
     from common.memory_plan import build_gw_memory_plan
     from gw.production_report import memory_budget_table_lines
-    from gw.stage_inventory import Deck, band_tail_plan, forces_plan
+    from gw.stage_inventory import (
+        BAND_TAIL_SLAB_CEIL,
+        BAND_TAIL_SLAB_FLOOR,
+        BAND_TAIL_TABLES,
+        Deck,
+        band_tail_plan,
+        forces_plan,
+    )
 
-    # 1. band_tail_plan: exact 640 * n_sets * n_r (7.68 GB at 6M pts, n_sets=2; 2x spatial sym).
+    # 1. band_tail_plan: Regime A exact compressed fast-path on small grids, Regime B strictly
+    #    bounded by slab_cap (256-512 MiB) on large grids (both with and without spatial sym).
+    d_bt_small = Deck(
+        nk=1, n_parent=1, nq=1, ns=1, nb=64, nb_qp=16, ng=2000, ng_zeta=2000,
+        fft=(32, 32, 32), nmu=512, kgrid=(1, 1, 1),
+        compute_mode="tangential", band_tail_sets=2,
+    )
+    est_small = band_tail_plan(d_bt_small, 4, budget_bytes=63.4e9)
+    assert est_small["orbital_tables_rbox_bytes"] == pytest.approx(
+        8.0 * float(BAND_TAIL_TABLES) * 2.0 * float(32 * 32 * 32)
+    )
+    assert est_small["orbital_tables_rbox_bytes"] < float(BAND_TAIL_SLAB_CEIL)
+
     d_bt_1 = Deck(
         nk=1, n_parent=1, nq=1, ns=1, nb=64, nb_qp=16, ng=20000, ng_zeta=20000,
         fft=(200, 200, 150), nmu=2048, kgrid=(1, 1, 1),
@@ -1063,12 +1083,29 @@ def test_band_tail_orbital_tables_rbox_and_forces_plan_monotonicity():
     est1 = band_tail_plan(d_bt_1, 16, budget_bytes=63.4e9)
     est2 = band_tail_plan(d_bt_2, 16, budget_bytes=63.4e9)
     est_sym = band_tail_plan(d_bt_sym, 16, budget_bytes=63.4e9)
-    assert est1["orbital_tables_rbox_bytes"] == pytest.approx(640.0 * 1.0 * 6_000_000.0)
-    assert est2["orbital_tables_rbox_bytes"] == pytest.approx(640.0 * 2.0 * 6_000_000.0)
+    est_low_b = band_tail_plan(d_bt_2, 16, budget_bytes=4.0e9)
+    assert est1["orbital_tables_rbox_bytes"] == pytest.approx(float(BAND_TAIL_SLAB_CEIL))
+    assert est2["orbital_tables_rbox_bytes"] == pytest.approx(float(BAND_TAIL_SLAB_CEIL))
+    assert est_low_b["orbital_tables_rbox_bytes"] == pytest.approx(float(BAND_TAIL_SLAB_FLOOR))
     assert est_sym["need_spatial_sym"] is True
-    assert est_sym["orbital_tables_rbox_bytes"] == pytest.approx(2.0 * 640.0 * 2.0 * 6_000_000.0)
-    assert est2["s1_hbm_bytes"] >= est2["orbital_tables_rbox_bytes"]
-    assert est_sym["s1_hbm_bytes"] >= est_sym["orbital_tables_rbox_bytes"]
+    assert est_sym["orbital_tables_rbox_bytes"] == pytest.approx(float(BAND_TAIL_SLAB_CEIL))
+    sym_g_ws_exp = min(float(128 << 20), 16.0 * min(6_000_000.0, 8.0 * 20_000.0) * 18.0)
+    assert est_sym["s1_orbitals_hbm_bytes"] - est2["s1_orbitals_hbm_bytes"] >= sym_g_ws_exp - 1.0
+    assert est2["scaling"] == "O(N_r/P)"
+    assert est_sym["scaling"] == "O(N_r/P)"
+    assert est2["s1_hbm_bytes"] >= est2["s1_orbitals_hbm_bytes"] >= est2["orbital_tables_rbox_bytes"]
+    assert est_sym["s1_hbm_bytes"] >= est_sym["s1_orbitals_hbm_bytes"] >= est_sym["orbital_tables_rbox_bytes"]
+    # Stage-1 orbital peak stays strictly bounded (zero O(N_r) growth) as n_r grows 6M -> 24M -> 96M!
+    d_bt_24m = Deck(**{**d_bt_2.__dict__, "fft": (400, 200, 300)})
+    d_bt_96m = Deck(**{**d_bt_2.__dict__, "fft": (400, 400, 600)})
+    d_bt_sym_96m = Deck(**{**d_bt_sym.__dict__, "fft": (400, 400, 600)})
+    est_24m = band_tail_plan(d_bt_24m, 16, budget_bytes=63.4e9)
+    est_96m = band_tail_plan(d_bt_96m, 16, budget_bytes=63.4e9)
+    est_sym_96m = band_tail_plan(d_bt_sym_96m, 16, budget_bytes=63.4e9)
+    assert est_24m["orbital_tables_rbox_bytes"] == pytest.approx(float(BAND_TAIL_SLAB_CEIL))
+    assert est_96m["orbital_tables_rbox_bytes"] == pytest.approx(float(BAND_TAIL_SLAB_CEIL))
+    assert est_96m["s1_orbitals_hbm_bytes"] == pytest.approx(est2["s1_orbitals_hbm_bytes"])
+    assert est_sym_96m["s1_orbitals_hbm_bytes"] == pytest.approx(est_sym["s1_orbitals_hbm_bytes"])
     # Monotonicity in P for band_tail_plan.
     prev_bt = float("inf")
     for p_r in (4, 16, 64):

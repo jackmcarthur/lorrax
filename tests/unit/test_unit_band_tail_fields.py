@@ -529,6 +529,20 @@ def test_theta_g_compression_65_and_42_spectral_derivative_parity(
                     got_66, ref_66[s_i], rtol=1e-13, atol=1e-13 * scale,
                     err_msg=f"{cell_name} mesh={mesh.shape} alias_free={alias_free} set={s_i}",
                 )
+                # Direct pre-compressed (n_2z_loc, 42|65) compress_theta_g_local parity + guard.
+                co_zero = jnp.zeros((g_grid.n_2z_loc, 3), dtype=jnp.float64)
+                co_rand = jnp.asarray(rng.standard_normal((g_grid.n_2z_loc, 3)), dtype=jnp.float64)
+                th5x16 = jnp.asarray(rng.standard_normal((g_grid.n_2z_loc, btm.N_LEFT, btm.N_ORB)))
+                th5x16 = th5x16.at[:, :btm.N_LEFT, :btm.N_LEFT].set(
+                    0.5 * (th5x16[:, :btm.N_LEFT, :btm.N_LEFT] + jnp.swapaxes(th5x16[:, :btm.N_LEFT, :btm.N_LEFT], 1, 2))
+                )
+                raw_comp, _ = btf.compress_theta_g_local(th5x16, co_zero, alias_free=alias_free)
+                ref_comp, ref_co0 = btf.compress_theta_g_local(th5x16, co_rand, alias_free=alias_free)
+                got_comp, got_co0 = btf.compress_theta_g_local(raw_comp, co_rand, alias_free=alias_free)
+                np.testing.assert_allclose(np.asarray(got_comp), np.asarray(ref_comp), rtol=1e-14, atol=1e-14)
+                np.testing.assert_allclose(np.asarray(got_co0), np.asarray(ref_co0), rtol=1e-14, atol=1e-14)
+                with pytest.raises(ValueError, match="pre-compressed"):
+                    btf.compress_theta_g_local(raw_comp, co_rand, alias_free=(not alias_free))
 
 
 @pytest.mark.parametrize("mesh_name", ["cpu_mesh_1x1", "cpu_mesh_2x2"])
@@ -947,5 +961,55 @@ def test_half_pull_projection_equals_pull_program_kernel_and_handoff(request, me
             np.asarray(ker_pc_sh)[:n_at], np.asarray(ker_unp_sh)[:n_at],
             rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(ker_unp_sh)[:n_at]).max())),
         )
+
+
+def test_hexagonal_s2z_orbit_closure_and_alias_free_use_exact_rinv():
+    """Regression for hexagonal non-orthogonal crystal symmetries (S^T != S^{-1}):
+    S2ZetaGrid.from_cutoff and is_alias_free_wfn_grid must close under (S, S^{-1}) rather than
+    (S, S^T), avoiding 7x |G|^2 blowup and Nyquist leakage on hBN/MoS2-like hexagonal boxes."""
+    from types import SimpleNamespace
+
+    # Hexagonal reciprocal lattice (60 deg between b1 and b2: |b1|^2 = |b2|^2 = 4/3, b1.b2 = 2/3).
+    bvec = np.array(
+        [[1.0, 1.0 / np.sqrt(3.0), 0.0],
+         [0.0, 2.0 / np.sqrt(3.0), 0.0],
+         [0.0, 0.0, 0.5]],
+        dtype=np.float64,
+    )
+    # 120-deg and 60-deg hexagonal rotations in crystal coordinates (S^T != S^{-1}!).
+    c3 = np.array([[0, -1, 0], [1, -1, 0], [0, 0, 1]], dtype=np.int64)
+    c6 = np.array([[1, -1, 0], [1, 0, 0], [0, 0, 1]], dtype=np.int64)
+    sym_mats = np.stack([
+        np.eye(3, dtype=np.int64), c6, c3, -np.eye(3, dtype=np.int64),
+        c3 @ c3, c6 @ c3 @ c3,
+    ])
+    rinv_mats = np.rint(np.linalg.inv(sym_mats.astype(np.float64))).astype(np.int64)
+    assert not np.array_equal(c3.T, rinv_mats[2])
+    sym = SimpleNamespace(sym_matrices=sym_mats)
+
+    grid = (12, 12, 8)
+    # Cutoff keeping |G|^2 <= 4 * 0.4 = 1.6 -> exact first hexagonal ring |b|^2 = 4/3 (~1.333),
+    # whereas g=(1,-1,0) @ c3.T = (1, 2, 0) has |G|^2 = 28/3 (~9.333 = 7x blowup!).
+    g_grid = btf.S2ZetaGrid.from_cutoff(grid, bvec, 0.4, mesh_size=4, sym=sym)
+    assert g_grid.is_full_box is False
+    g_live = g_grid.g_int_all[g_grid.valid_all]
+    g2_live = np.sum((g_live.astype(np.float64) @ bvec) ** 2, axis=1)
+    assert float(g2_live.max()) <= 1.6 * (1.0 + 1.0e-5)
+    # Zero Nyquist modes leaked into non-full-box S_{2z}.
+    assert not bool(np.any(2 * np.abs(g_live) == np.asarray(grid)[None, :]))
+    # Exact orbit closure under both G @ S (mod N) and G @ S^{-1} (mod N).
+    kept_set = {tuple(int(v) for v in (g % grid)) for g in g_live}
+    for s_mat, rinv_mat in zip(sym_mats, rinv_mats):
+        for g_rot in (g_live @ s_mat, g_live @ rinv_mat):
+            rot_set = {tuple(int(v) for v in (g % grid)) for g in g_rot}
+            assert rot_set == kept_set
+
+    # is_alias_free_wfn_grid on hex ring (span <= 2 on 8x8x6 box -> 2*span = 4 < 8) must stay True!
+    # Under bogus S^T, (1, -1, 0) -> (1, 2, 0) and (-1, 1, 0) -> (-1, -2, 0) gave span 4 -> 2*4 >= 8 (False!).
+    hex_grid = (8, 8, 6)
+    g_ring = np.array([(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (1, -1, 0), (-1, 1, 0)], dtype=np.int32)
+    box_ring = np.ravel_multi_index(tuple((g_ring % np.asarray(hex_grid)).T), hex_grid).astype(np.int32)
+    assert btf.is_alias_free_wfn_grid(box_ring[None], hex_grid, sym=sym) is True
+
 
 

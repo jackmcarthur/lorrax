@@ -315,9 +315,9 @@ def band_tail_plan(
 ) -> dict:
     """Per-rank HBM, Host RAM, and total scratch-disk estimate for ``gw.band_tail``.
 
-    Models both Stage 1 (``build_band_tail``: ``O(N_r)`` orbital-sweep R-box accumulator
-    ``640 * n_sets * n_r`` — ``2x`` under spatial k-star symmetrization — followed by
-    G-sharded orbital tables + sharded atoms, stored-band moments, closure + deferred-Set-1
+    Models both Stage 1 (``build_band_tail``: two-regime compressed orbital-sweep tables
+    bounded by ``slab_cap`` + ``O(N_{2z}/P)`` G-sharded ``theta_G`` with G-space crystal
+    symmetrization + sharded atoms, stored-band moments, closure + deferred-Set-1
     ``static_stage``/``trial_stage``, ``v_screen`` store, mirror-half Hermitian parked
     ``held`` + optional ``fields``) and Stage 2 (``finish_band_tail``: frame recomputation
     from live ``V_q``, ``pole_stage``, 3 common-pole residue stores + 4 ``low`` stores when
@@ -339,14 +339,6 @@ def band_tail_plan(
         _band_tail_need_spatial_sym(d) if need_spatial_sym is None else bool(need_spatial_sym)
     )
 
-    # Stage-1 orbital-sweep accumulator in band_tail_orbitals._empty_tables_carry_program:
-    # (1, n_sets, 5, 16, n_r) float64 per rank = 640 * n_sets * n_r (unsharded O(N_r)),
-    # doubled when spatial symmetrization materializes replicated theta beside acc.
-    orbital_tables_rbox = (
-        (2.0 if spatial_sym else 1.0)
-        * 8.0 * float(BAND_TAIL_RBOX_TABLES) * float(n_sets) * n_r
-    )
-
     # G-sharded theta_G (42 * 8 * n_2zeta / P per set), sharded O(N_at/P) Atoms
     # (~250 * 8 * n_r / P), slimmed crystal keep (blocks.own = 0, g_cart = 0, own atoms/P),
     # and G-sharded Stage-2 acc_G (101 * 8 * n_2zeta / P).
@@ -356,7 +348,7 @@ def band_tail_plan(
     crystal_keep = atoms_sharded if n_sets >= 2 else 0.0
     acc_bytes = float(BAND_TAIL_ACC_FIELDS) * 8.0 * n_2zeta / float(P) if n_sets >= 2 else 0.0
 
-    # Host RAM caps, remaining HBM budget, and bounded plane-slab working tile (<= 256-512 MiB).
+    # Host RAM caps, remaining HBM budget, and bounded plane-slab / orbital-table cap (256-512 MiB).
     eff_budget = float(budget_bytes) if float(budget_bytes) > 0.0 else float(32 << 30)
     avail_hbm = max(0.0, eff_budget - max(0.0, float(resident_bytes)))
     slab_cap = float(static_cap_bytes(
@@ -368,6 +360,15 @@ def band_tail_plan(
     if float(tile_bytes) > 0.0:
         slab_cap = min(slab_cap, float(tile_bytes))
     slab_tile = min(8.0 * n_r * float(BAND_TAIL_TABLES), slab_cap)
+
+    # Stage-1 two-regime orbital-sweep accumulator in band_tail_orbitals.OrbitalBlocks.tables:
+    # Regime A carries compressed (1, n_sets, n_ch, n_r) when <= slab_cap; Regime B carries
+    # sharded theta_G (O(N_{2z}/P)) with a working tile <= slab_cap.  Spatial symmetrization runs
+    # directly on sharded G-space S_{2z} (zero 2x R-box monolith).
+    orbital_tables_rbox = min(
+        8.0 * float(BAND_TAIL_TABLES) * float(n_sets) * n_r,
+        slab_cap,
+    )
 
     finite_host = (
         (not is_cpu)
@@ -478,7 +479,13 @@ def band_tail_plan(
         + 2.0 * float(tile_bytes)
     )
     s1_work = max(s1_dense, s1_factors)
-    s1_orbitals = v_screen_dev + orbital_tables_rbox + (0.0 if spatial_sym else theta_g_bytes)
+    sym_g_ws = min(float(128 << 20), 16.0 * n_2zeta * 18.0) if spatial_sym else 0.0
+    s1_orbitals = (
+        v_screen_dev
+        + max(orbital_tables_rbox, theta_g_bytes if spatial_sym else 0.0)
+        + theta_g_bytes
+        + sym_g_ws
+    )
     s1_closure = fft_tables + v_screen_dev + stored_dev + s1_work
     s1_hbm = max(s1_orbitals, s1_closure)
 
@@ -518,11 +525,11 @@ def band_tail_plan(
     if s1_hbm >= s2_hbm:
         if s1_orbitals > s1_closure:
             parts = {
-                "orbital tables (O(N_r))": orbital_tables_rbox,
+                "orbital tables (bounded tile)": orbital_tables_rbox,
                 "weakened V": v_screen_dev,
-                "sharded G-tables (/P)": (0.0 if spatial_sym else theta_g_bytes),
+                "sharded G-tables (/P)": theta_g_bytes + sym_g_ws,
             }
-            scaling = "O(N_r)"
+            scaling = "O(N_r/P)"
         else:
             parts = {
                 "dense algebra, 1 q": s1_dense,
@@ -716,12 +723,8 @@ def forces_plan(
     host_bytes = stacks_host_live + fields_aside_host + z_host_bytes
     disk_bytes_total = stacks_disk_per_rank * float(p_ranks)
 
-    # 1. forces.orbitals: build_crystal (O(N_r) orbital tables + sharded G-tables/atoms) + _fields.
+    # 1. forces.orbitals: build_crystal (bounded orbital tables + sharded G-tables/atoms) + _fields.
     spatial_sym = _band_tail_need_spatial_sym(d)
-    orbital_tables_rbox = (
-        (2.0 if spatial_sym else 1.0)
-        * 8.0 * float(BAND_TAIL_RBOX_TABLES) * float(n_sets) * n_r
-    )
     atoms_sharded = 8.0 * n_r * float(BAND_TAIL_BASES) / float(p_ranks)
     theta_g_bytes = 8.0 * n_2zeta * float(BAND_TAIL_TABLES * n_sets) / float(p_ranks)
     slab_cap = float(static_cap_bytes(
@@ -731,6 +734,10 @@ def forces_plan(
     if float(tile_bytes) > 0.0:
         slab_cap = min(slab_cap, float(tile_bytes))
     slab_tile = min(8.0 * n_r * float(BAND_TAIL_TABLES), slab_cap)
+    orbital_tables_rbox = min(
+        8.0 * float(BAND_TAIL_TABLES) * float(n_sets) * n_r,
+        slab_cap,
+    )
     r_super_cap = float(static_cap_bytes(
         BAND_TAIL_R_SUPER_FRAC, floor=BAND_TAIL_R_SUPER_FLOOR, ceil=BAND_TAIL_R_SUPER_CEIL,
         budget_bytes=eff_budget,
@@ -739,7 +746,12 @@ def forces_plan(
         r_super_cap = min(r_super_cap, float(tile_bytes))
     untiled_r = C16 * real * mu * ng_z * (4.0 * n_sets) / float(p_ranks)
     f_local = 3.0 * C16 * real * mu * ng_z / float(p_ranks)
-    s_orb_tables = orbital_tables_rbox + (0.0 if spatial_sym else theta_g_bytes)
+    sym_g_ws = min(float(128 << 20), 16.0 * n_2zeta * 18.0) if spatial_sym else 0.0
+    s_orb_tables = (
+        max(orbital_tables_rbox, theta_g_bytes if spatial_sym else 0.0)
+        + theta_g_bytes
+        + sym_g_ws
+    )
     s_orb_fields = (
         fields_dev + theta_g_bytes + atoms_sharded
         + max(
@@ -823,11 +835,11 @@ def forces_plan(
     hbm_bytes = substages[peak_substage]
     if peak_substage == "forces.orbitals":
         bottleneck = (
-            "forces.orbitals (orbital tables O(N_r))"
+            "forces.orbitals (orbital tables bounded tile)"
             if s_orb_tables >= s_orb_fields
             else "forces.orbitals (fields + closure)"
         )
-        scaling = "O(N_r)" if s_orb_tables >= s_orb_fields else "O(N_r/P)"
+        scaling = "O(N_r/P)"
     elif peak_substage == "forces.matrices":
         bottleneck = f"forces.matrices ({n_stacks}*QM_eff pool, w={q_width})"
         scaling = "O(1/P)"

@@ -379,6 +379,251 @@ def add_tables(theta, spill, functions, weights):
     return theta + delta, spill + jnp.sum(weights * size[None, :], axis=1)
 
 
+#: Channel counts for compressed orbital tables (matching ``band_tail_fields.compress_theta_g_local``
+#: and ``symmetry_maps.symmetrize_band_tail_theta_g``).
+THETA_MODE_CHANNELS: dict[str, int] = {
+    "ch42": 42,
+    "ch65": 65,
+    "full80": N_LEFT * N_ORB,
+}
+_D_PAIR_IDX = ((0, 1, 2), (1, 3, 4), (2, 4, 5))
+
+
+def _build_theta_channel_spec(mode: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return read-only ``(i_idx, j_idx, j_scale, h15_scale)`` tables defining ``mode``."""
+    entries: list[tuple[int, int, float, float]] = []
+    if mode == "full80":
+        for i in range(N_LEFT):
+            for j in range(N_ORB):
+                entries.append((i, j, 1.0, 0.0))
+    elif mode == "ch65":
+        for i in range(N_LEFT):
+            for j in range(i, N_LEFT):
+                entries.append((i, j, 1.0, 0.0))
+        for i in range(N_LEFT):
+            for col in range(5, 9):
+                entries.append((i, col, 1.0, 0.0))
+        for i in range(N_LEFT):
+            for col in range(9, 15):
+                entries.append((i, col, 1.0, -0.5 if col in (9, 12, 14) else 0.0))
+    elif mode == "ch42":
+        entries.extend((
+            (0, 0, 1.0, 0.0), (0, 1, 1.0, 0.0), (1, 1, 1.0, 0.0),
+            (1, 2, 1.0, 0.0), (1, 3, 1.0, 0.0), (1, 4, 1.0, 0.0),
+        ))
+        for a, b in _PAIRS:
+            entries.append((2 + a, 2 + b, 1.0, 0.0))
+        for i in range(N_LEFT):
+            for col in range(5, 9):
+                entries.append((i, col, 1.0, 0.0))
+        for col in range(9, 15):
+            entries.append((1, col, 1.0, -0.5 if col in (9, 12, 14) else 0.0))
+        for i in (0, 2, 3, 4):
+            entries.append((i, 15, -0.5, 0.0))
+    else:
+        raise ValueError(f"Unknown theta channel mode {mode!r}; expected one of {tuple(THETA_MODE_CHANNELS)}.")
+    i_idx = np.asarray([e[0] for e in entries], dtype=np.int32)
+    j_idx = np.asarray([e[1] for e in entries], dtype=np.int32)
+    j_scale = np.asarray([e[2] for e in entries], dtype=np.float64)
+    h15_scale = np.asarray([e[3] for e in entries], dtype=np.float64)
+    for arr in (i_idx, j_idx, j_scale, h15_scale):
+        arr.setflags(write=False)
+    return i_idx, j_idx, j_scale, h15_scale
+
+
+_THETA_CHANNEL_SPECS: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {
+    m: _build_theta_channel_spec(m) for m in THETA_MODE_CHANNELS
+}
+
+
+def theta_channel_spec(mode: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(i_idx, j_idx, j_scale, h15_scale)`` for ``mode in ('ch42', 'ch65', 'full80')``."""
+    try:
+        return _THETA_CHANNEL_SPECS[mode]
+    except KeyError as exc:
+        raise ValueError(
+            f"Unknown theta channel mode {mode!r}; expected one of {tuple(THETA_MODE_CHANNELS)}."
+        ) from exc
+
+
+def theta_channel_chunks(mode: str, ch_blk: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Pad ``theta_channel_spec(mode)`` to a multiple of ``ch_blk`` -> ``(n_chunks, ch_blk)`` arrays."""
+    i_idx, j_idx, j_scale, h15_scale = theta_channel_spec(mode)
+    blk = max(1, int(ch_blk))
+    n_ch = int(i_idx.size)
+    n_chunks = -(-n_ch // blk)
+    pad = n_chunks * blk - n_ch
+    if pad:
+        i_idx = np.pad(i_idx, (0, pad), constant_values=0)
+        j_idx = np.pad(j_idx, (0, pad), constant_values=0)
+        j_scale = np.pad(j_scale, (0, pad), constant_values=0.0)
+        h15_scale = np.pad(h15_scale, (0, pad), constant_values=0.0)
+    return (
+        np.ascontiguousarray(i_idx.reshape(n_chunks, blk)),
+        np.ascontiguousarray(j_idx.reshape(n_chunks, blk)),
+        np.ascontiguousarray(j_scale.reshape(n_chunks, blk)),
+        np.ascontiguousarray(h15_scale.reshape(n_chunks, blk)),
+        n_chunks,
+    )
+
+
+def _eval_channels_indexed(functions, weights, i_idx, j_idx, j_scale, h15_scale, *, has_h15: bool = True):
+    """Evaluate ``(n_sets, m, n_r)`` compressed channels directly from ``functions (16, bw, ns, n_r)``."""
+    ns = int(functions.shape[2])
+    gi = functions[i_idx]                                               # (m, bw, ns, n_r)
+    gj = functions[j_idx]                                               # (m, bw, ns, n_r)
+    js = j_scale[:, None, None]                                         # (m, 1, 1)
+    w = weights[:, None, :, None]                                       # (n_sets, 1, bw, 1)
+    is_c = jnp.iscomplexobj(functions)
+    if has_h15:
+        g15 = functions[15]                                             # (bw, ns, n_r)
+        hs = h15_scale[:, None, None]                                   # (m, 1, 1)
+        if is_c:
+            return sum(
+                jnp.sum(
+                    w * (
+                        gi[:, :, sp, :].real * (js * gj[:, :, sp, :].real + hs * g15[None, :, sp, :].real)
+                        + gi[:, :, sp, :].imag * (js * gj[:, :, sp, :].imag + hs * g15[None, :, sp, :].imag)
+                    )[None],
+                    axis=2,
+                )
+                for sp in range(ns)
+            )
+        return sum(
+            jnp.sum(
+                w * (gi[:, :, sp, :] * (js * gj[:, :, sp, :] + hs * g15[None, :, sp, :]))[None],
+                axis=2,
+            )
+            for sp in range(ns)
+        )
+    if is_c:
+        return sum(
+            jnp.sum(
+                w * (js * (gi[:, :, sp, :].real * gj[:, :, sp, :].real
+                           + gi[:, :, sp, :].imag * gj[:, :, sp, :].imag))[None],
+                axis=2,
+            )
+            for sp in range(ns)
+        )
+    return sum(
+        jnp.sum(w * (js * (gi[:, :, sp, :] * gj[:, :, sp, :]))[None], axis=2)
+        for sp in range(ns)
+    )
+
+
+def extract_channels_chunk(functions, weights, ch_start: int, ch_end: int, *, mode: str = "ch42"):
+    """Compute channels ``[ch_start, ch_end)`` of ``mode`` directly from ``functions (16, bw, ns, n_r)``.
+
+    Never materializes ``(5, 16, n_r)``; returns ``(n_sets, ch_end - ch_start, n_r)`` float64.
+    """
+    i_idx, j_idx, j_scale, h15_scale = theta_channel_spec(mode)
+    n_ch = int(i_idx.size)
+    s0, s1 = int(ch_start), int(ch_end)
+    if s0 < 0 or s1 < s0 or s1 > n_ch:
+        raise ValueError(f"extract_channels_chunk: slice [{s0}, {s1}) outside [0, {n_ch}] for mode {mode!r}.")
+    if s0 == s1:
+        return jnp.zeros((int(weights.shape[0]), 0, int(functions.shape[-1])), dtype=jnp.float64)
+    hs_sub = h15_scale[s0:s1]
+    return _eval_channels_indexed(
+        functions, weights,
+        jnp.asarray(i_idx[s0:s1]), jnp.asarray(j_idx[s0:s1]),
+        jnp.asarray(j_scale[s0:s1]), jnp.asarray(hs_sub),
+        has_h15=bool(np.any(hs_sub != 0.0)),
+    )
+
+
+def add_tables_compressed(th_ch, sp, functions, weights, *, mode: str = "ch42"):
+    """Accumulate compressed ``(n_sets, n_ch, n_r)`` tables and ``spill (n_sets,)`` directly from ``g``."""
+    ns = int(functions.shape[2])
+    left = remainder(functions)
+    size = sum(jnp.mean(_abs2(left[:, s_i]), axis=-1) for s_i in range(ns))
+    sp_new = sp + jnp.sum(weights * size[None, :], axis=1)
+    if mode == "full80":
+        w_fl = weights[:, None, :, None, None] * functions[:N_LEFT][None]
+        delta = sum(
+            jnp.sum(_re_conj_mul(w_fl[:, :, None, :, s_i, :], functions[None, None, :, :, s_i, :]), axis=3)
+            for s_i in range(ns)
+        ).reshape(int(weights.shape[0]), N_LEFT * N_ORB, int(functions.shape[-1]))
+        return th_ch + delta, sp_new
+    i_idx, j_idx, j_scale, h15_scale = theta_channel_spec(mode)
+    delta = _eval_channels_indexed(
+        functions, weights,
+        jnp.asarray(i_idx), jnp.asarray(j_idx),
+        jnp.asarray(j_scale), jnp.asarray(h15_scale),
+        has_h15=True,
+    )
+    return th_ch + delta, sp_new
+
+
+def unpack_compressed_theta_to_5x16(theta_comp, *, mode: str, g_cart_loc=None, partner_loc=None):
+    """Unpack compressed ``(..., n_ch)`` G-space real-row tables into ``(..., 5, 16)`` in ``O(N_{2z}/P)``.
+
+    For ``mode == 'ch42'``, requires rank-local ``g_cart_loc (n_2z_loc, 3)`` and
+    ``partner_loc (n_2z_loc,)`` with leading axis ``n_2z_loc`` on ``theta_comp``.
+    """
+    if mode == "full80":
+        return theta_comp.reshape(*theta_comp.shape[:-1], N_LEFT, N_ORB)
+    if mode == "ch65":
+        sym5_idx = (
+            (0, 1, 2, 3, 4),
+            (1, 5, 6, 7, 8),
+            (2, 6, 9, 10, 11),
+            (3, 7, 10, 12, 13),
+            (4, 8, 11, 13, 14),
+        )
+        zero = jnp.zeros_like(theta_comp[..., 0])
+        rows = []
+        for i in range(N_LEFT):
+            row = [
+                *(theta_comp[..., sym5_idx[i][j]] for j in range(N_LEFT)),
+                *(theta_comp[..., 15 + 4 * i + k] for k in range(4)),
+                *(theta_comp[..., 35 + 6 * i + k] for k in range(6)),
+                zero,
+            ]
+            rows.append(jnp.stack(row, axis=-1))
+        return jnp.stack(rows, axis=-2)
+    if mode == "ch42":
+        if g_cart_loc is None or partner_loc is None:
+            raise ValueError("unpack_compressed_theta_to_5x16(mode='ch42') requires g_cart_loc and partner_loc.")
+        r = theta_comp
+        rn = jnp.take(r, partner_loc, axis=0)
+        bshape = (int(r.shape[0]),) + (1,) * (r.ndim - 2)
+        g3 = tuple(g_cart_loc[:, a].reshape(bshape) for a in range(3))
+        c00, c01, c11 = r[..., 0], r[..., 1], r[..., 2]
+        g_row0 = tuple(-0.5 * g3[a] * rn[..., 0] for a in range(3))
+        d_ab = tuple(r[..., 6 + p] for p in range(6))
+        zero = jnp.zeros_like(c00)
+        row0 = [
+            c00, c01, *g_row0,
+            *(r[..., 12 + k] for k in range(4)),
+            *(-0.5 * g3[a] * g3[b] * c00 - d_ab[p] for p, (a, b) in enumerate(_PAIRS)),
+            -2.0 * r[..., 38],
+        ]
+        row1 = [
+            c01, c11, r[..., 3], r[..., 4], r[..., 5],
+            *(r[..., 16 + k] for k in range(4)),
+            *(r[..., 32 + p] for p in range(6)),
+            zero,
+        ]
+        rows = [jnp.stack(row0, axis=-1), jnp.stack(row1, axis=-1)]
+        for a in range(3):
+            row_a = [
+                g_row0[a], r[..., 3 + a],
+                *(d_ab[_D_PAIR_IDX[a][b]] for b in range(3)),
+                *(r[..., 12 + 4 * (2 + a) + k] for k in range(4)),
+                *(
+                    -0.5 * (g3[c] * rn[..., 6 + _D_PAIR_IDX[a][b]]
+                            + g3[b] * rn[..., 6 + _D_PAIR_IDX[a][c]]
+                            - g3[a] * rn[..., 6 + _D_PAIR_IDX[b][c]])
+                    for b, c in _PAIRS
+                ),
+                -2.0 * r[..., 39 + a],
+            ]
+            rows.append(jnp.stack(row_a, axis=-1))
+        return jnp.stack(rows, axis=-2)
+    raise ValueError(f"Unknown theta channel mode {mode!r}; expected one of {tuple(THETA_MODE_CHANNELS)}.")
+
+
 def table_values(pull, functions):
     """``sum_IJr pull[e, I, J, r] Re conj(g_I) g_J`` orbital by orbital: ``(e, nb)``."""
     ns = int(functions.shape[2])

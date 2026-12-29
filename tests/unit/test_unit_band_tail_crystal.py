@@ -1253,3 +1253,271 @@ def test_arch_pg_sharded_projectors_k_streaming_and_slim_crystal_lifecycle(
         c1.release()
         c4.release()
 
+
+def test_two_regime_compressed_tables_streaming_and_reference_parity(cpu_mesh_1x1, cpu_mesh_2x2):
+    """Verify <1e-13 parity between reference (5,16), Regime A (fast compressed R-space carry),
+    and Regime B (forced acc_cap_bytes=1 zero-O(N_r) sharded theta_G streaming) for BOTH
+    alias_free=True (ch42) and alias_free=False (ch65), on BOTH 1x1 and 2x2 CPU meshes, plus
+    extract_channels_chunk and unpack_compressed_theta_to_5x16."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw import band_tail_fields as btf, band_tail_orbitals as bto
+
+    rng = np.random.default_rng(20261229)
+    grid = (10, 10, 10)
+    n_r = int(np.prod(grid))
+    cart = np.array([[0.72, 0.05, 0.0], [0.02, 0.68, -0.04], [0.0, 0.03, 0.75]], dtype=np.float64)
+    # Alias-free WFN sphere (|g| <= 2 -> span = 4, 2*span = 8 < 10).
+    g_wfn = np.array(
+        [(i, j, k) for i in range(-2, 3) for j in range(-2, 3) for k in range(-2, 3)
+         if i * i + j * j + k * k <= 4],
+        dtype=np.int32,
+    )
+    box_idx = np.ravel_multi_index(tuple((g_wfn % np.asarray(grid)).T), grid).astype(np.int32)
+    assert btf.is_alias_free_wfn_grid(box_idx[None], grid) is True
+
+    n_k, n_b, ns = 2, 6, 1
+    k_vecs = np.array([[0.0, 0.0, 0.0], [0.21, -0.34, 0.17]], dtype=np.float64)
+    cells = np.broadcast_to(box_idx[None, :], (n_k, len(box_idx))).copy()
+    coeff = rng.standard_normal((n_k, n_b, ns, len(box_idx))) + 1j * rng.standard_normal(
+        (n_k, n_b, ns, len(box_idx)))
+    coeff /= np.sqrt(np.sum(np.abs(coeff) ** 2, axis=(-1, -2), keepdims=True))
+    energy = np.sort(rng.uniform(-0.8, 1.2, size=(n_k, n_b)), axis=1)
+    occ = rng.uniform(0.15, 1.0, size=(n_k, n_b))
+    win = rng.uniform(0.05, 0.9, size=(n_k, n_b))
+    sets = [occ, win]
+
+    n_at, n_s, n_beta, rank = 4, 12, 2, 3
+    at_idx = np.stack([rng.choice(n_r, size=n_s, replace=False) for _ in range(n_at)]).astype(np.int32)
+    at_pos = rng.uniform(-0.3, 0.3, size=(n_at, n_s, 3))
+    beta_np = rng.standard_normal((n_at, n_beta, n_s))
+    cm = rng.standard_normal((n_at, n_beta, n_beta))
+    coup_np = (0.5 * (cm + np.swapaxes(cm, -1, -2)))[:, None, None].astype(np.complex128)
+    counts_np = np.full(n_at, n_s, dtype=np.int32)
+    v_scf = jnp.asarray(rng.standard_normal(grid))
+    g_cart = btm.box_momenta_device(grid, cart)
+    basis_np = rng.standard_normal((n_at, n_s, rank))
+    kr = rng.standard_normal((2, 3, n_at, rank, rank))
+    ker_np = 0.5 * (kr + np.swapaxes(kr, -1, -2))
+    long_waves = 1.6
+    e_full = float(np.max(np.sum(np.asarray(g_cart) ** 2, axis=0))) + 1.0
+
+    # Verify btm.extract_channels_chunk and btm.add_tables_compressed against btm.add_tables directly.
+    proj_rep = btm.Projectors(
+        jnp.asarray(at_idx), jnp.asarray(at_pos), jnp.asarray(beta_np),
+        jnp.asarray(coup_np), jnp.asarray(btm.cover_table(at_idx, counts_np, n_r)),
+        couplings_is_real=True,
+    )
+    ham_rep = btm.Hamiltonian(g_cart, jnp.asarray(cart), v_scf, proj_rep)
+    g0 = btm.orbital_functions(
+        jnp.asarray(coeff[1]), jnp.asarray(cells[1]), jnp.asarray(k_vecs[1]), jnp.asarray(energy[1]), ham_rep,
+    )
+    w0 = jnp.asarray(np.stack([occ[1], win[1]], axis=0))
+    th_ref0, sp_ref0 = btm.add_tables(jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)), jnp.zeros(2), g0, w0)
+    for mode in ("ch42", "ch65", "full80"):
+        n_ch = btm.THETA_MODE_CHANNELS[mode]
+        th_c, sp_c = btm.add_tables_compressed(jnp.zeros((2, n_ch, n_r)), jnp.zeros(2), g0, w0, mode=mode)
+        np.testing.assert_allclose(np.asarray(sp_c), np.asarray(sp_ref0), rtol=1e-14, atol=1e-14)
+        pieces = [
+            btm.extract_channels_chunk(g0, w0, c0, min(c0 + 7, n_ch), mode=mode)
+            for c0 in range(0, n_ch, 7)
+        ]
+        np.testing.assert_allclose(
+            np.asarray(jnp.concatenate(pieces, axis=1)), np.asarray(th_c), rtol=1e-14, atol=1e-14,
+        )
+        if mode == "full80":
+            np.testing.assert_allclose(
+                np.asarray(th_c).reshape(2, btm.N_LEFT, btm.N_ORB, n_r), np.asarray(th_ref0),
+                rtol=1e-14, atol=1e-14,
+            )
+
+    wfn_stub = _FixedWfn(k_vecs, cells, coeff)
+    for mesh in (cpu_mesh_1x1, cpu_mesh_2x2):
+        p_sz = int(mesh.size)
+        proj_sh = bto.sharded_projectors_from_host(
+            at_idx, at_pos, beta_np, coup_np, counts_np, mesh=mesh, couplings_is_real=True,
+        )
+        ham_sh = btm.Hamiltonian(g_cart, jnp.asarray(cart), v_scf, proj_sh)
+        blocks = load_orbital_blocks(wfn_stub, energy, mesh=mesh, grid=grid, per_orbital_bytes=1.0)
+        g_grid = btf.S2ZetaGrid.from_cutoff(grid, cart, 0.25 * e_full, p_sz, long_waves=long_waves)
+        g_tables = g_grid.device_tables(mesh)
+        atoms_sh = btf.build_sharded_atoms(
+            at_idx, basis_np, counts_np, mesh, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+        )
+
+        # Reference full (5, 16) R-space tables + explicit local_res.
+        th_r_ref, sp_ref, u_ref, da_ref, dq_ref, lr_ref = blocks.tables(
+            sets, ham_sh, n_at_padded=n_at, return_diag=True, return_local_res=True,
+        )
+        th_r_np = np.asarray(th_r_ref)
+        lr_expected = np.mean(2.0 * th_r_np[:, 0, 15] - th_r_np[:, 0, 1], axis=-1)
+        np.testing.assert_allclose(lr_ref, lr_expected, rtol=1e-13, atol=1e-13)
+
+        for alias_free in (True, False):
+            mode = "ch42" if alias_free else "ch65"
+            n_ch = btm.THETA_MODE_CHANNELS[mode]
+            ref_sets_g = btf.build_orbital_sets_g(
+                th_r_np, ker_np, atoms_sh, g_grid, g_tables,
+                mesh=mesh, long_waves=long_waves, alias_free=alias_free,
+            )
+
+            # Regime A: fast compressed R-space carry -> 1 G-reduction at end.
+            bto._tables_chunk_scan_program.cache_clear()
+            bto._tables_chunk_scan_g_program.cache_clear()
+            th_a, sp_a, u_a, da_a, dq_a, lr_a = blocks.tables(
+                sets, ham_sh, n_at_padded=n_at, return_diag=True, return_local_res=True,
+                g_grid=g_grid, g_tables=g_tables, alias_free=alias_free,
+                acc_cap_bytes=256 << 20, k_chunk=1,
+            )
+            assert bto._tables_chunk_scan_program.cache_info().currsize == 1
+            assert bto._tables_chunk_scan_g_program.cache_info().currsize == 0
+            assert th_a.shape == (g_grid.n_2z_pad, 2, n_ch)
+            assert th_a.sharding.is_equivalent_to(NamedSharding(mesh, P(("x", "y"), None, None)), th_a.ndim)
+            assert th_a.sharding.shard_shape(th_a.shape) == (g_grid.n_2z_loc, 2, n_ch)
+
+            # Regime B: forced zero-O(N_r) sharded theta_G streaming (acc_cap_bytes=1).
+            bto._tables_chunk_scan_program.cache_clear()
+            bto._tables_chunk_scan_g_program.cache_clear()
+            th_b, sp_b, u_b, da_b, dq_b, lr_b = blocks.tables(
+                sets, ham_sh, n_at_padded=n_at, return_diag=True, return_local_res=True,
+                g_grid=g_grid, g_tables=g_tables, alias_free=alias_free,
+                acc_cap_bytes=1, k_chunk=1,
+            )
+            assert bto._tables_chunk_scan_program.cache_info().currsize == 0
+            assert bto._tables_chunk_scan_g_program.cache_info().currsize == 1
+            assert th_b.shape == (g_grid.n_2z_pad, 2, n_ch)
+            assert th_b.sharding.is_equivalent_to(NamedSharding(mesh, P(("x", "y"), None, None)), th_b.ndim)
+            assert th_b.sharding.shard_shape(th_b.shape) == (g_grid.n_2z_loc, 2, n_ch)
+
+            # Regime B vs Regime A parity (< 1e-13 on theta_G, spill, u, da, dq, local_res).
+            scale_th = max(1.0, float(np.abs(np.asarray(th_a)).max()))
+            np.testing.assert_allclose(np.asarray(th_b), np.asarray(th_a), rtol=1e-13, atol=1e-13 * scale_th)
+            np.testing.assert_allclose(sp_b, sp_a, rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(da_b, da_a, rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(dq_b, dq_a, rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(lr_b, lr_a, rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(lr_a, lr_expected, rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(np.asarray(u_b), np.asarray(u_a), rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(np.asarray(u_a), np.asarray(u_ref), rtol=1e-13, atol=1e-13)
+
+            # End-to-end build_orbital_sets_g parity vs reference (5, 16) OrbitalSetG.
+            for tag, th_g in (("regimeA", th_a), ("regimeB", th_b)):
+                sets_g = btf.build_orbital_sets_g(
+                    th_g, ker_np, atoms_sh, g_grid, g_tables,
+                    mesh=mesh, long_waves=long_waves, alias_free=alias_free, theta_is_g=True,
+                )
+                for s_i in range(2):
+                    r_th = np.asarray(ref_sets_g[s_i].theta)
+                    r_co = np.asarray(ref_sets_g[s_i].constant)
+                    np.testing.assert_allclose(
+                        np.asarray(sets_g[s_i].theta), r_th,
+                        rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(r_th).max())),
+                        err_msg=f"mesh={mesh.shape} {mode} {tag} set={s_i} theta",
+                    )
+                    np.testing.assert_allclose(
+                        np.asarray(sets_g[s_i].constant), r_co,
+                        rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(r_co).max())),
+                        err_msg=f"mesh={mesh.shape} {mode} {tag} set={s_i} constant",
+                    )
+                    np.testing.assert_allclose(
+                        np.asarray(sets_g[s_i].to_rbox_66(mesh)),
+                        np.asarray(ref_sets_g[s_i].to_rbox_66(mesh)),
+                        rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(r_th).max())),
+                        err_msg=f"mesh={mesh.shape} {mode} {tag} set={s_i} to_rbox_66",
+                    )
+
+            # Verify unpack_compressed_theta_to_5x16 round-trip on rank-0 shard (< 1e-13).
+            n_loc = int(g_grid.n_2z_loc)
+            g_cart_r0 = jnp.asarray(g_grid.g_int_all[:n_loc].astype(np.float64) @ cart)
+            part_r0 = jnp.asarray(g_grid.partner_loc_all[:n_loc])
+            th_a_r0 = jnp.asarray(np.asarray(th_a)[:n_loc, 0])
+            unp = btm.unpack_compressed_theta_to_5x16(
+                th_a_r0, mode=mode, g_cart_loc=g_cart_r0, partner_loc=part_r0,
+            )
+            assert unp.shape == (n_loc, btm.N_LEFT, btm.N_ORB)
+            re_comp, _ = btf.compress_theta_g_local(
+                unp, jnp.zeros((n_loc, 3), dtype=jnp.float64), alias_free=alias_free,
+            )
+            np.testing.assert_allclose(
+                np.asarray(re_comp), np.asarray(th_a_r0),
+                rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(np.asarray(th_a_r0)).max())),
+            )
+
+
+def test_build_crystal_two_regime_streaming_parity_with_spatial_sym(
+    sodium, cpu_mesh_1x1, cpu_mesh_2x2, monkeypatch,
+):
+    """End-to-end build_crystal(sym=sym) parity (<1e-13) between Regime A and forced Regime B
+    (acc_cap_bytes=1) with need_spatial_sym=True on 1x1 and 2x2 meshes, for both ch42 and ch65."""
+    from gw import band_tail_crystal as btc, band_tail_orbitals as bto
+    from gw.band_tail_crystal import Levels, build_crystal
+
+    wfn, energy, scf = sodium
+    sym = wfn.symmetry()
+    grid = tuple(int(n) for n in wfn.fft_grid)
+    meta = SimpleNamespace(sys_dim=3, fft_grid=grid)
+    config = SimpleNamespace(input_dir=str(FIXTURES / "fixture_na"),
+                             _pseudo_dir=str(FIXTURES / "fixture_na"))
+    n = scf.shape[1]
+    win = np.ones_like(scf)
+    win *= scf.shape[0] / win.sum()
+    levels = Levels(
+        energy, energy[:, :n], scf, scf, win,
+        float(energy[scf > 1e-3].max()), 3.0, energy.shape[1], energy.shape[1], 3.0,
+    )
+    orig_tables = bto.OrbitalBlocks.tables
+
+    # Force Regime B streaming at production ch_blk=8 (8*n_sets*16*n_r < 8*n_sets*42*n_r) so
+    # Sodium exercises the real production streaming tile width (ch_blk=2 is covered above).
+    stream_cap = 8 * 2 * 16 * int(np.prod(grid))
+
+    def _run(mesh, *, force_stream: bool, force_alias_free: bool | None = None):
+        rec = dict(seconds={})
+        bto._tables_chunk_scan_program.cache_clear()
+        bto._tables_chunk_scan_g_program.cache_clear()
+        with monkeypatch.context() as mp:
+            if force_stream:
+                mp.setattr(
+                    bto.OrbitalBlocks, "tables",
+                    lambda self, *a, **kw: orig_tables(self, *a, **{**kw, "acc_cap_bytes": stream_cap}),
+                )
+            if force_alias_free is not None:
+                mp.setattr(btc, "is_alias_free_wfn_grid", lambda *_a, **_k: force_alias_free)
+            crys = build_crystal(wfn, meta, config, levels, mesh_xy=mesh, receipt=rec, sym=sym)
+        if force_stream:
+            assert bto._tables_chunk_scan_g_program.cache_info().currsize == 1
+            assert bto._tables_chunk_scan_program.cache_info().currsize == 0
+        else:
+            assert bto._tables_chunk_scan_program.cache_info().currsize == 1
+            assert bto._tables_chunk_scan_g_program.cache_info().currsize == 0
+        return crys, rec
+
+    # Test BOTH ch42 (alias_free=True) and ch65 (alias_free=False) with need_spatial_sym=True
+    # across 1x1 and 2x2 meshes!
+    seen_channels: set[int] = set()
+    for mesh, overrides in ((cpu_mesh_1x1, (False,)), (cpu_mesh_2x2, (True, False))):
+        for af_override in overrides:
+            c_a, r_a = _run(mesh, force_stream=False, force_alias_free=af_override)
+            c_b, r_b = _run(mesh, force_stream=True, force_alias_free=af_override)
+            try:
+                assert c_a.k_star is not None and c_a.k_star.needs_spatial_sym is True
+                assert r_b["theta_g_channels"] == r_a["theta_g_channels"]
+                seen_channels.add(int(r_a["theta_g_channels"]))
+                assert r_b["hamiltonian_residual_ry"] == pytest.approx(r_a["hamiltonian_residual_ry"], abs=1e-13)
+                assert r_b["hamiltonian_residual_rms_ry"] == pytest.approx(r_a["hamiltonian_residual_rms_ry"], abs=1e-13)
+                assert r_b["nonlocal_energy_ry"] == pytest.approx(r_a["nonlocal_energy_ry"], abs=1e-12)
+                assert r_b["orbital_remainder_ry"] == pytest.approx(r_a["orbital_remainder_ry"], abs=1e-13)
+                for s_i in range(2):
+                    ta, tb = np.asarray(c_a.sets[s_i].theta), np.asarray(c_b.sets[s_i].theta)
+                    ca, cb = np.asarray(c_a.sets[s_i].constant), np.asarray(c_b.sets[s_i].constant)
+                    np.testing.assert_allclose(
+                        tb, ta, rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(ta).max())),
+                    )
+                    np.testing.assert_allclose(
+                        cb, ca, rtol=1e-13, atol=1e-13 * max(1.0, float(np.abs(ca).max())),
+                    )
+            finally:
+                c_a.release()
+                c_b.release()
+    assert seen_channels == {42, 65}
+
+
