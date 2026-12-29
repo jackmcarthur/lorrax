@@ -34,7 +34,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common import collectives
 
-from psp.vnl_ops import vnl_projector_gradient_program
+from psp.vnl_ops import vnl_projector_gradient_streamed_program
 from vcoul import minibz_cell_nodes as cell_nodes
 
 from ..band_tail_crystal import everywhere, here
@@ -157,21 +157,61 @@ def _select_program(mesh, shape: tuple):
 # Velocity
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=2)
-def _velocity_program(mesh):
-    """LorraX's ``dH/dk`` on rows, one array per direction."""
+@lru_cache(maxsize=8)
+def _velocity_program(mesh, axis: int | None = None):
+    """LorraX's ``dH/dk`` on rows: 3-tuple for ``axis=None``, or single axis ``0/1/2``."""
     from psp.dft_operators import apply_kinetic_velocity_to_ket
-    from psp.vnl_ops import apply_vnl_velocity_to_ket
+    from psp.vnl_ops import apply_vnl_velocity_streamed
 
-    def local(rows, g, k, b, z, coupling, live):
+    if axis is not None and (isinstance(axis, bool) or int(axis) not in (0, 1, 2)):
+        raise ValueError(f"_velocity_program: axis must be None or 0/1/2; got {axis!r}")
+    axis_i = None if axis is None else int(axis)
+
+    def local(rows, g, k, live, pack):
         def one(args):
-            c, g, k, z, live = args
-            psi = c.reshape(len(c), -1, len(g))
-            return ((apply_kinetic_velocity_to_ket(psi, g, k, b)
-                     + apply_vnl_velocity_to_ket(psi, z[0], z[1:], coupling)) * live).reshape(3, *c.shape)
-        moved = lax.map(one, (rows, g, k, z, live))
-        return tuple(moved[:, a] for a in range(3))
-    return _compiled(mesh, local, (ROWS, *([REP] * 6)), ROWS)
+            c, g_k, k_k, live_k = args
+            psi = c.reshape(len(c), -1, len(g_k))
+            live_f = jnp.asarray(live_k, dtype=jnp.float64)
+            if axis_i is None:
+                kin = apply_kinetic_velocity_to_ket(psi, g_k, k_k, pack.B) * live_f
+                vnl = apply_vnl_velocity_streamed(psi, g_k, k_k, live_f, pack, axis=None)
+                return (kin + vnl).reshape(3, *c.shape)
+            k_a = (2.0 * ((g_k.astype(jnp.float64) + k_k[None, :]) @ pack.B[:, axis_i])) * live_f
+            kin = k_a[None, None, :] * psi
+            vnl = apply_vnl_velocity_streamed(psi, g_k, k_k, live_f, pack, axis=axis_i)
+            return (kin + vnl).reshape(c.shape)
+        moved = lax.map(one, (rows, g, k, live))
+        return tuple(moved[:, a] for a in range(3)) if axis_i is None else moved
+    out_specs = (ROWS, ROWS, ROWS) if axis_i is None else ROWS
+    return _compiled(mesh, local, (ROWS, *([REP] * 4)), out_specs)
+
+
+@lru_cache(maxsize=4)
+def _from_points_real_gamma_program(mesh, plan, lattice, scale: float, unique_points: bool = False):
+    """2-for-1 real Gamma ``from_points``: real ``float64`` ``ROWS`` ``(1, n_b, n_mu)`` -> complex ``ROWS``."""
+    from runtime.tiles import tile_units
+    from ..wave_rows import pack_real_pairs
+
+    def local(values, index, points, partner):
+        v_real, ix, part = values[0], index[0], partner[0]
+        n_b, n_mu, n_g = int(v_real.shape[0]), int(points.shape[0]), int(index.shape[1])
+        pairs, n_even = pack_real_pairs(v_real)
+        n_pairs = n_even // 2
+        few = tile_units(16.0 * 3 * plan.full_size, n_pairs, balanced=True)
+        batched = jnp.pad(pairs, ((0, -n_pairs % few), (0, 0))).reshape(-1, few, n_mu)
+        z_g = lax.map(
+            lambda x: plan.from_points(
+                x, ix, r_mu=points, lattice=lattice, kvecs_frac=None,
+                norm="forward", mesh=mesh, compact_index=True, unique_points=unique_points,
+            ),
+            batched,
+        ).reshape(-1, n_g)[:n_pairs] * scale
+        z_neg = jnp.conj(jnp.take(z_g, part, axis=-1))
+        even = 0.5 * (z_g + z_neg)
+        odd = -0.5j * (z_g - z_neg)
+        return jnp.stack([even, odd], axis=1).reshape(n_even, n_g)[:n_b][None]
+
+    return _compiled(mesh, local, (ROWS, REP, REP, REP), ROWS)
 
 
 @lru_cache(maxsize=2)
@@ -248,8 +288,10 @@ class Cell:
             and bool(prep.real[self.row])
             and spheres.spins == 1
         )
+        k_dev = getattr(field, "k_crys", None)
+        self._k_crys = field.put(np.asarray(spheres.k_crys, np.float64)) if k_dev is None else k_dev
         self.energy = everywhere(stored.bands.energy, mesh)
-        moved = self.velocity(stored.occupied.rows, self._tables())
+        moved = self.velocity(stored.occupied.rows)
         self._moved = moved
         v_full = tuple(overlaps(stored.bands.rows, x, mesh) for x in moved)
         self.v = tuple(x.imag for x in v_full) if self._real_gamma else v_full
@@ -293,19 +335,11 @@ class Cell:
         p = orbitals.points
         return p if jnp.iscomplexobj(p) else p.astype(jnp.complex128)
 
-    def _tables(self):
-        """Projectors and their slopes in k ``(k, 1 + 3, projector, G)``; on the devices as long as they are used."""
-        from psp.vnl_ops import build_vnl_kdata_traced
-        spheres = self.stored.spheres
-        return everywhere(np.stack([np.asarray(build_vnl_kdata_traced(
-            jnp.asarray(k), jnp.asarray(g, jnp.int32), self.field.setup, compute_dZ=True).Z_dZ * live)
-            for g, k, live in zip(spheres.g, spheres.k_crys, spheres.live)]), self.prep.mesh)
-
-    def velocity(self, rows, z):
-        field, put = self.field, self.field.put
-        return _velocity_program(self.prep.mesh)(
-            rows, field.g, put(self.stored.spheres.k_crys), put(np.asarray(field.setup.B)), z, field.coupling,
-            field.live)
+    def velocity(self, rows, *, axis: int | None = None):
+        field = self.field
+        axis_i = None if axis is None else int(axis)
+        return _velocity_program(self.prep.mesh, axis_i)(
+            rows, field.g, self._k_crys, field.live, field.vnl_pack)
 
     def outside(self, x):
         """The part of rows that no stored band has."""
@@ -409,11 +443,12 @@ class Cell:
         times = _times_points_program(mesh, spheres.spins)
         q_basis, c_coeff = self._compress_potentials(u_raw, mesh, is_real=real_follow)
         n_keep = int(q_basis.shape[1])
-        q_dev = [everywhere(q_basis[:, k], mesh) for k in range(n_keep)]
+        use_svd = 0 < n_keep < int(0.75 * 3 * len(self.nu))
         b_pts_conj = b_pts if real_follow else jnp.conj(b_pts)
         rep_sh = NamedSharding(mesh, REP)
         idx_i32 = lambda val: device_put_process_local_cached(np.int32(val), rep_sh)
-        if n_keep:
+        if use_svd:
+            q_dev = [everywhere(q_basis[:, k], mesh) for k in range(n_keep)]
             basis_sh = NamedSharding(mesh, _BASIS_FACE)
             r_basis = jnp.zeros((n_keep, *v_use[0].shape), dtype=v_use[0].dtype, device=basis_sh)
             set_slice = _set_basis_slice_program(mesh)
@@ -426,22 +461,37 @@ class Cell:
             combine_basis = _combine_basis_program(mesh)
             accum_basis = _accum_basis_program(mesh)
         else:
+            q_dev = ()
             r_basis = r_bar_basis = c_dev = combine_basis = accum_basis = None
+        del q_basis, c_coeff
         v_bar, e_bar = [0.0] * 3, 0.0
         at_empty, at_occupied = jnp.zeros_like(b_pts), jnp.zeros_like(o_pts)
         at_far, energy_far, mix_far = [0.0] * 3, np.zeros(self.mean.shape), np.zeros(self.shape.shape)
-        zero_r = None if n_keep else jnp.zeros_like(v_use[0])
+        zero_r = jnp.zeros_like(v_use[0]) if n_keep == 0 else None
         for i, x in enumerate(self.nu):
-            idx_i = idx_i32(i) if n_keep else None
-            r = combine_basis(r_basis, c_dev, idx_i) if n_keep else (zero_r, zero_r, zero_r)
+            u = [everywhere(u_raw[i, :, b], mesh) for b in range(3)]
+            if use_svd:
+                idx_i = idx_i32(i)
+                r = combine_basis(r_basis, c_dev, idx_i)
+            elif n_keep > 0:
+                r = tuple(self._product(b_pts_conj, times(o_pts, u[b]), transb="T") for b in range(3))
+            else:
+                r = (zero_r, zero_r, zero_r)
             b_ab = self.slope[i] * (2.0 * prep.g_s * prep.q_weight[self.row] / self.n_k / self.volume * self.share[i])
             v, r_bar, e = _backward_program(mesh, prep.n_occ)(
                 v_use, r, self.energy, everywhere(x, mesh), everywhere(b_ab, mesh))
             v_bar, e_bar = [a + b for a, b in zip(v_bar, v)], e_bar + e
-            if n_keep:
+            if use_svd:
                 r_bar_basis = accum_basis(r_bar_basis, r_bar, c_dev, idx_i)
+                safe_delete(*r, *r_bar)
+            elif n_keep > 0:
+                for b in range(3):
+                    at_empty = at_empty + times(
+                        self._product(r_bar[b] if real_follow else jnp.conj(r_bar[b]), o_pts), u[b])
+                    at_occupied = at_occupied + times(
+                        self._product(r_bar[b], b_pts, transa="T"), u[b] if real_follow else jnp.conj(u[b]))
+                safe_delete(*r, *r_bar)
             # The same for |r_i> at its mean energy.
-            u = [everywhere(u_raw[i, :, b], mesh) for b in range(3)]
             f_1, f_2, df_1, df_2 = _weights(self.mean, x)
             f_2_dev = everywhere(f_2[..., None], mesh)
             mix_far += b_ab[:, :, None, None] * f_1
@@ -452,8 +502,8 @@ class Cell:
                 energy_far -= 2.0 * df_2 * np.asarray(here(_row_sum_program(mesh)(far_pts_use[a], seen)))
                 at_far[a] = at_far[a] - seen * f_2_dev
                 at_occupied = at_occupied - times(far_pts_use[a], w_u if real_follow else jnp.conj(w_u)) * f_2_dev
-        safe_delete(r_basis, c_dev)
-        if n_keep:
+        safe_delete(r_basis, c_dev, zero_r)
+        if use_svd:
             get_slice = _get_basis_slice_program(mesh)
             for k in range(n_keep):
                 ak = get_slice(r_bar_basis, idx_i32(k))
@@ -464,16 +514,40 @@ class Cell:
         safe_delete(r_bar_basis)
         del q_dev
         basis = prep.meta.mu_basis
+        can_pair_waves = bool(
+            real_follow
+            and spheres.partner is not None
+            and len(spheres.k_crys) == 1
+            and np.allclose(spheres.k_crys, 0.0, atol=1.0e-12)
+        )
+        if can_pair_waves:
+            from common.fft_helpers import SphereBoxPlan
+            pts = np.asarray(basis.packed_indices, np.int32)
+            lat_t = tuple(int(n) for n in basis.lattice)
+            box = spheres.grid
+            if lat_t != spheres.grid and np.any(spheres.live):
+                max_g = np.max(np.abs(spheres.g[spheres.live]), axis=0)
+                box = tuple(max(int(n), 2 * int(m) + 2) for n, m in zip(spheres.grid, max_g))
+            w_plan, w_index = SphereBoxPlan.from_gvecs_with_index(spheres.g, box, spheres.live)
+            w_scale = 1.0 / np.sqrt(np.prod(spheres.grid))
+            w_unique = False
+            if lat_t == box and len(pts) > 0:
+                bx, by, bz = box
+                flat_pts = ((pts[:, 0] % bx) * by + (pts[:, 1] % by)) * bz + (pts[:, 2] % bz)
+                w_unique = (np.unique(flat_pts).size == flat_pts.size)
+            w_prog = _from_points_real_gamma_program(mesh, w_plan, lat_t, w_scale, unique_points=w_unique)
+            w_args = (everywhere(w_index, mesh), everywhere(pts, mesh), everywhere(spheres.partner, mesh))
 
         def waves(x):
+            if can_pair_waves and not jnp.iscomplexobj(x):
+                return w_prog(_to_rows_program(mesh)(x), *w_args)
             x_c = x.astype(jnp.complex128) if not jnp.iscomplexobj(x) else x
             return from_points(_to_rows_program(mesh)(x_c), spheres, basis.packed_indices, basis.lattice, mesh)
 
-        opened, of_occupied, z = waves(at_empty), waves(at_occupied), self._tables()
-        moved = self._moved if getattr(self, "_moved", None) is not None else self.velocity(occupied.rows, z)
+        opened, of_occupied = waves(at_empty), waves(at_occupied)
+        moved = self._moved if getattr(self, "_moved", None) is not None else self.velocity(occupied.rows)
         self._moved = None
-        atom = field.put(np.asarray(field.setup.row_atom_idx))
-        n_atoms, projector, per_norm = int(field.setup.atom_tau.shape[0]), 0.0, energy_far / self.norm
+        projector, per_norm = 0.0, energy_far / self.norm
         place = np.arange(bands.rows.shape[1])
         empty = everywhere(((place >= prep.n_occ) & (place < bands.count))[None, :, None] * 1.0, mesh)
         mean_dev = everywhere(self.mean[..., None], mesh)
@@ -499,10 +573,10 @@ class Cell:
             else:
                 opened = opened - combine(v_use[a], far, mesh, conj=True) * empty
                 g = far + combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
-            of_occupied = of_occupied + self.velocity(g, z)[a]
-            for left, right in ((1 + a, 0), (0, 1 + a)):            # the projectors move, inside the velocity too
-                projector = projector + np.asarray(here(vnl_projector_gradient_program(mesh, n_atoms)(
-                    occupied.rows, g, z[:, left], z[:, right], field.momentum, field.coupling, atom)))
+            of_occupied = of_occupied + self.velocity(g, axis=a)
+            projector = projector + np.asarray(here(vnl_projector_gradient_streamed_program(
+                mesh, mode="velocity", axis=a)(
+                occupied.rows, g, field.g, self._k_crys, field.live, field.vnl_pack)))
         slope.projector = slope.projector + projector
         back.open = back.open + opened
         back.final = back.final + of_occupied

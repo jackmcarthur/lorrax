@@ -495,16 +495,17 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
 
     monkeypatch.setattr(meanfield, "symmetrized", _spy_sym)
     monkeypatch.setattr(ig, "ionic_gradient", lambda *a, **kw: asym_force.copy())
-    monkeypatch.setattr(vnl_ops, "vnl_projector_gradient_program", lambda *a, **kw: (lambda *x: np.zeros((2, 3))))
+    monkeypatch.setattr(vnl_ops, "vnl_projector_gradient_streamed_program",
+                        lambda *a, **kw: (lambda *x: np.zeros((2, 3))))
 
     def _run_force(n_q: int, nk_tot: int, ntran: int, **kw):
         sym_calls.clear()
         mf = object.__new__(meanfield.MeanField)
         mf.mesh, mf.grid, mf.species, mf.slab = None, (2, 2, 2), [], False
         mf.occupied = NS(rows=np.zeros((1, 1, 1)))
-        mf._z = np.zeros((1, 1, 1))
-        mf.momentum, mf.coupling = np.zeros(1), np.zeros(1)
-        mf.setup = NS(row_atom_idx=np.array([0, 1]), atom_tau=np.zeros((2, 3)), atom_z=np.array([14, 14]))
+        mf.vnl_pack = NS(n_atoms=2)
+        mf.g, mf.k_crys, mf.live = np.zeros((1, 1, 3), np.int32), np.zeros((1, 3)), np.ones((1, 1), bool)
+        mf.setup = NS(atom_tau=np.zeros((2, 3)), atom_z=np.array([14, 14]))
         mf.put = lambda x: x
         mf.prep = NS(
             n_q=n_q,

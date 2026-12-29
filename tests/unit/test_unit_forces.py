@@ -1806,18 +1806,40 @@ def test_real_gamma_cell_float64_and_svd_compression_parity(cpu_mesh_2x2, monkey
     b_cart = np.diag([0.8, 0.9, 1.1])
     wfn = NS(blat=1.0, bvec=b_cart, cell_volume=42.0)
 
-    # Synthetic TRS-respecting nonlocal projector + derivative on 2 atoms (nonzero velocity & projector gradient).
+    # Synthetic TRS-respecting nonlocal projector pack on 2 atoms (nonzero velocity & projector gradient).
+    from psp import vnl_ops
     g_cart = g[0] @ b_cart                                          # (n_g, 3)
     taus = np.array([[0.13, -0.27, 0.05], [-0.21, 0.17, -0.09]])
     alphas = np.array([0.15, 0.25])
-    z_proj, dz_proj = [], []
-    for tau, alpha in zip(taus, alphas):
-        z_r = np.exp(-1j * (g_cart @ tau)) * np.exp(-alpha * np.sum(g_cart**2, axis=1))
-        dz_r = ((-1j * tau[None, :] - 2.0 * alpha * g_cart) * z_r[:, None]).T  # (3, n_g)
-        z_proj.append(z_r)
-        dz_proj.append(dz_r)
-    z_table = np.concatenate([np.stack(z_proj)[None], np.stack(dz_proj, axis=1)], axis=0)[None]  # (1, 4, 2, n_g)
-    coupling = np.array([[[[0.35, 0.0], [0.0, -0.22]]]], dtype=np.float64)
+    q_max, n_q = 8.0, 801
+    dq = q_max / (n_q - 1)
+    q_grid = np.linspace(0.0, q_max, n_q)
+    g_tab = np.stack([np.exp(-a * q_grid * q_grid) for a in alphas])
+    gp_tab = np.stack([-2.0 * a * q_grid * np.exp(-a * q_grid * q_grid) for a in alphas])
+    ch0 = vnl_ops.ChannelMeta(
+        l=0, nbeta=1, msize=1, R=1, tau=taus[0:1].copy(),
+        E=np.diag([0.35, 0.35]).reshape(2, 2, 1, 1).astype(np.complex128),
+        beta_table_start=0, natoms=1, z_atomic=14,
+    )
+    ch1 = vnl_ops.ChannelMeta(
+        l=0, nbeta=1, msize=1, R=1, tau=taus[1:2].copy(),
+        E=np.diag([-0.22, -0.22]).reshape(2, 2, 1, 1).astype(np.complex128),
+        beta_table_start=1, natoms=1, z_atomic=16,
+    )
+    vnl_setup = vnl_ops.VNLSetup(
+        channels=[ch0, ch1], dq=dq, n_q=n_q, q_max=q_max,
+        G_table=jnp.asarray(g_tab, dtype=jnp.float64),
+        Gp_table=jnp.asarray(gp_tab, dtype=jnp.float64),
+        prefactor=float(4.0 * np.pi / np.sqrt(42.0)), B=b_cart, cell_volume=42.0,
+        total_R=2, nspinor=1, soc=False, l_max=0,
+        row_beta_idx=jnp.asarray([0, 1], dtype=jnp.int32),
+        row_l=jnp.asarray([0, 0], dtype=jnp.int32),
+        row_m=jnp.asarray([0, 0], dtype=jnp.int32),
+        row_tau=jnp.asarray(taus, dtype=jnp.float64),
+        coupled_row_blocks=((0, 1, 0), (1, 2, 1)),
+    )
+    vnl_setup.E_compact = vnl_ops.compact_vnl_coupling(vnl_setup)
+    vnl_pack = vnl_ops.build_vnl_streaming_pack(vnl_setup, mesh=mesh, grid_max=(1, 1, 1))
     kinetic_diag = 0.5 * np.sum(g_cart**2, axis=1) + 2.5
 
     def _make_work(real_gamma: bool, prep_real: bool):
@@ -1830,9 +1852,8 @@ def test_real_gamma_cell_float64_and_svd_compression_parity(cpu_mesh_2x2, monkey
         put = lambda a: pw.everywhere(a, mesh)
         kin_dev = put(kinetic_diag[None, None, :])
         field = NS(
-            put=put, g=put(g.astype(np.int32)), coupling=put(coupling), live=put(live),
-            momentum=put(g_cart[None]),
-            setup=NS(B=b_cart, row_atom_idx=np.array([0, 1], dtype=np.int32), atom_tau=taus),
+            put=put, g=put(g.astype(np.int32)), k_crys=put(k_crys), live=put(live),
+            vnl_pack=vnl_pack, setup=vnl_setup,
             shifted=lambda x, orb: x * (kin_dev - put(orb.energy[..., None])),
         )
         prep = NS(
@@ -1841,8 +1862,6 @@ def test_real_gamma_cell_float64_and_svd_compression_parity(cpu_mesh_2x2, monkey
         )
         stored = NS(spheres=spheres, bands=orb_b, occupied=orb_o)
         return NS(prep=prep, stored=stored, field=field)
-
-    monkeypatch.setattr(head.Cell, "_tables", lambda self: pw.everywhere(z_table, mesh))
 
     nu = np.array([0.1, 0.3, 0.7, 1.3, 2.2, 3.8])                   # 3*6 = 18 cols > n_mu=8 -> SVD strictly compresses
     share = np.array([0.2, 0.3, 0.4, 0.5, 0.6, 0.7])
@@ -1865,7 +1884,6 @@ def test_real_gamma_cell_float64_and_svd_compression_parity(cpu_mesh_2x2, monkey
             monkeypatch.setattr(head.Cell, "_compress_potentials", staticmethod(_no_svd))
         else:
             monkeypatch.undo()
-            monkeypatch.setattr(head.Cell, "_tables", lambda self: pw.everywhere(z_table, mesh))
         cell = head.Cell(work, nu, share)
         cell.potential = dict(potentials)
         cell.slope = slopes.copy()
@@ -1877,9 +1895,9 @@ def test_real_gamma_cell_float64_and_svd_compression_parity(cpu_mesh_2x2, monkey
             prod_dtypes.append((a.dtype, b.dtype))
             return orig_prod(a, b, **kw)
 
-        def spy_vel(rows, z):
+        def spy_vel(rows, *, axis=None):
             vel_calls[0] += 1
-            return orig_vel(rows, z)
+            return orig_vel(rows, axis=axis)
 
         cell._product = spy_prod
         cell.velocity = spy_vel

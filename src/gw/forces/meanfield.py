@@ -15,9 +15,9 @@ displacements by one set of orbitals ``z_i`` in the empty space,
 Then the ionic potential is differentiated once, for all atoms.  The operator is symmetric, and positive if
 the DFT ground state is stable, so conjugate gradients serve.
 
-The physics is LorraX's: ``H`` is :func:`psp.dft_operators.apply_H_k_batched`, ``K`` the directional derivative of
+The physics is LorraX's: ``H`` is :func:`psp.dft_operators.apply_H_k_streamed`, ``K`` the directional derivative of
 :func:`psp.dft_operators.compute_V_H_and_V_xc`, the local ionic force the gradient of the ionic potential
-(:func:`psp.ionic_gspace.ionic_gradient`), the nonlocal one that of its projector tables.
+(:func:`psp.ionic_gspace.ionic_gradient`), the nonlocal one that of its streamed projector pack.
 """
 from __future__ import annotations
 
@@ -60,14 +60,11 @@ class Slope:
 
 @lru_cache(maxsize=2)
 def _hamiltonian_program(mesh, plan):
-    from psp.dft_operators import apply_H_k_batched
+    from psp.dft_operators import apply_H_k_streamed
 
-    def local(rows, kinetic, v, g, z, coupling, live):
-        def one(args):
-            c, t, g, z, live = args
-            return apply_H_k_batched(c.reshape(len(c), -1, len(g)), t, v, *g.T, z, coupling, live,
-                                     sphere_tx=plan).reshape(c.shape)
-        return lax.map(one, (rows, kinetic, g, z, live))
+    def local(rows, kinetic, v, g, k_crys, live, pack):
+        psi = rows.reshape(rows.shape[0], rows.shape[1], -1, g.shape[1])
+        return apply_H_k_streamed(psi, g, k_crys, live, v, pack, plan, T_diag=kinetic).reshape(rows.shape)
     return _compiled(mesh, local, (ROWS, *([REP] * 6)), ROWS)
 
 
@@ -228,7 +225,7 @@ class MeanField:
         from psp.ionic_gspace import build_ionic_and_core
         from psp.pseudos import load_pseudopotentials_agreed
         from psp.species import extract_species
-        from psp.vnl_ops import build_vnl_kdata_traced, build_vnl_setup, preferred_coupling
+        from psp.vnl_ops import build_vnl_setup, build_vnl_streaming_pack
         self.prep, self.mesh, self.stored = prep, prep.mesh, stored
         wfn, config, crystal, spheres = prep.wfn, prep.config, prep.crystal, stored.spheres
         self.occupied, self.grid = stored.occupied, crystal.grid
@@ -249,15 +246,14 @@ class MeanField:
         g, k = spheres.g, spheres.k_crys
         kinetic = [kinetic_diagonal(g_k, k_c, wfn.bdot, live)
                    for g_k, k_c, live in zip(g, k, spheres.live)]
-        self._z, self._z_host = None, np.stack([
-            np.asarray(build_vnl_kdata_traced(jnp.asarray(k_c), jnp.asarray(g_k, jnp.int32), self.setup).Z
-                       * live) for g_k, k_c, live in zip(g, k, spheres.live)])
+        grid_max = tuple(int(m) for m in np.max(np.abs(g), axis=(0, 1))) if g.size else (0, 0, 0)
+        self.vnl_pack = build_vnl_streaming_pack(self.setup, mesh=self.prep.mesh, grid_max=grid_max)
         self.kinetic, self.live = put(jnp.stack(kinetic)), put(spheres.live)
         #: Close to ``(H - e)^-1`` for short waves, and never large; for rows of any orbitals.
         self.short_waves = put(np.tile(np.where(spheres.live, 1.0 / (np.stack(kinetic) + 1.0), 0.0),
                                        (1, spheres.spins))[:, None])
-        self.g, self.coupling = put(g.astype(np.int32)), jax.tree.map(put, preferred_coupling(self.setup))
-        self.momentum = put((g + k[:, None]) @ np.asarray(self.setup.B))
+        self.g = put(g.astype(np.int32))
+        self.k_crys = put(np.asarray(k, np.float64))
         self.plan, index = SphereBoxPlan.from_gvecs_with_index(g, self.grid, spheres.live)
         self.index = put(index)
         self.to_grid, self.times, self._density = _grid_programs(prep.mesh, self.plan)
@@ -286,22 +282,25 @@ class MeanField:
         )
         self.inverse = _inverse_program(prep.mesh)(self.occupied.rows, self.kinetic, self.live)
 
-    @property
-    def z(self):
-        """Projectors on the spheres, atoms x plane waves on every rank: on the devices until :meth:`rest`."""
-        if self._z is None:
-            self._z = self.put(self._z_host)
-        return self._z
-
     def rest(self) -> None:
-        self._z = None
+        """No-op: ``vnl_pack`` is compact O(n_species + n_atoms) and stays resident across stages."""
+
+    def release(self) -> None:
+        """Release ``vnl_pack`` device leaves cleanly without disturbing ``self.setup`` buffers."""
+        from common.host_spill import safe_delete
+        pack, self.vnl_pack = self.vnl_pack, None
+        if pack is None:
+            return
+        # G_table / Gp_table may share PJRT buffers with self.setup via zero-copy placement;
+        # eagerly free only pack-owned leaves and let GC drop references to shared tables.
+        safe_delete(pack.B, pack.dq, pack.prefactor_sq, *jax.tree_util.tree_leaves(pack.species))
 
     # -- LorraX's operators ---------------------------------------------------
 
     def hamiltonian(self, rows):
         """``H`` on rows, energies as in the WFN."""
         return _hamiltonian_program(self.mesh, self.plan)(
-            rows, self.kinetic, self.v_ks, self.g, self.z, self.coupling, self.live)
+            rows, self.kinetic, self.v_ks, self.g, self.k_crys, self.live, self.vnl_pack)
 
     def shifted(self, rows, orbitals: Orbitals):
         """``(H - e_n)`` on row ``n``."""
@@ -383,13 +382,13 @@ class MeanField:
         core = np.asarray(self.kernel(local + slope.xc)[1]).reshape(-1) + slope.core
         out = ionic_gradient(wfn, self.species, self.grid, local.reshape(self.grid), core.reshape(self.grid),
                              truncation_2d=self.slab)
-        from psp.vnl_ops import vnl_projector_gradient_program
-        atom = self.put(np.asarray(self.setup.row_atom_idx))
+        from psp.vnl_ops import vnl_projector_gradient_streamed_program
         n_atoms = int(self.setup.atom_tau.shape[0])
         nonlocal_ = np.zeros((n_atoms, 3)) + slope.projector
+        grad_vnl = vnl_projector_gradient_streamed_program(self.mesh, mode="vnl")
         for orbitals, chi in pairs:
-            nonlocal_ = nonlocal_ + np.asarray(here(vnl_projector_gradient_program(self.mesh, n_atoms)(
-                orbitals.rows, chi, self.z, self.z, self.momentum, self.coupling, atom)))
+            nonlocal_ = nonlocal_ + np.asarray(here(grad_vnl(
+                orbitals.rows, chi, self.g, self.k_crys, self.live, self.vnl_pack)))
         # Projector tables run by species, inside a species as the WFN.
         kinds, types = np.asarray(self.setup.atom_z), np.asarray(wfn.atom_types, int)
         for kind in np.unique(kinds):
