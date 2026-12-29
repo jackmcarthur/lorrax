@@ -2427,13 +2427,7 @@ def _rsvd_face_kernel(
         # Shared 2D-face CholQR2 / Shifted-CholQR3 with rank-revealing eigh fallback.
         return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=True, shifted=True)
 
-    base_max_extra = _rsvd_max_extra(n, ell)
-    max_extra = (
-        (2 * base_max_extra + 1)
-        if sym_cpx
-        else (base_max_extra + (1 if is_warm else 0))
-    )
-    step_deg_use = max(2, _RSVD_EXTRA_CHUNK // 2) if sym_cpx else None
+    max_extra = _rsvd_max_extra(n, ell)
     sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
 
     def _execute(w, seed, k_cert_d, cert_floor_d):
@@ -2443,7 +2437,8 @@ def _rsvd_face_kernel(
             # k == 0 orthogonalizes the seed (omega/v_seed on it == 0, wh_q on extra rounds).
             # General path alternates W (odd k) and W^H (even k > 0); complex-symmetric
             # Takagi path (W^T = W -> W^H = W^*) applies W (k == 1) then W @ conj(cur)
-            # (k >= 2), eliminating all W^H ppermute transposes and halving W GEMMs.
+            # (k >= 2) for 2*n_steps half-steps, eliminating all W^H ppermute transposes
+            # while matching the exact (W^H W)^{n_steps} polynomial degree.
             def _keep(x):
                 return x
 
@@ -2508,24 +2503,17 @@ def _rsvd_face_kernel(
             ok = ok & eigh_fin
             return wh_u, s, v_right, ok, worst_ratio, rho
 
-        full_init = max(0, int(n_power) - 1)
-        if is_warm:
-            n_init_steps = min(
-                full_init,
-                max(3, int(n_power) // 2) if sym_cpx else max(3, (full_init + 1) // 2),
-            )
-        else:
-            n_init_steps = full_init
-        n_extra_steps = max(1, _RSVD_EXTRA_CHUNK // 2) if sym_cpx else max(0, _RSVD_EXTRA_CHUNK - 1)
+        # Keep full power depth on warm-started ladder jumps (ell_prev < 0.75 * ell)
+        # so newly added Gaussian columns certify on Round 0 without extra dilation eighs.
+        n_init_steps = max(0, int(n_power) - 1)
+        n_extra_steps = max(0, _RSVD_EXTRA_CHUNK - 1)
 
         def _need_more(carry):
             _, _, _, ok, worst_ratio, rho, it = carry
             rnd = jnp.maximum(jnp.int32(0), it - jnp.int32(1))
             return _agree_bool(
                 (it == jnp.int32(0))
-                | _rsvd_need_more(
-                    ok, worst_ratio, rho, rnd, max_extra, step_deg=step_deg_use, krylov=False,
-                )
+                | _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra, krylov=False)
             )
 
         def _loop_round(carry):
@@ -2534,13 +2522,13 @@ def _rsvd_face_kernel(
             wh_or_omega, _, _, _, _, _, it = carry
             is_first = it == jnp.int32(0)
             n_steps = jnp.where(is_first, jnp.int32(n_init_steps), jnp.int32(n_extra_steps))
-            if sym_cpx:
-                n_half = n_steps + jnp.int32(1)
-                q_next = jax.lax.fori_loop(jnp.int32(0), n_half, _subspace_half_step, wh_or_omega)
-                v_next = jnp.where(n_steps > jnp.int32(0), jnp.conj(q_next), q_next)
-            else:
-                n_half = jnp.int32(2) * n_steps + jnp.int32(1)
-                v_next = jax.lax.fori_loop(jnp.int32(0), n_half, _subspace_half_step, wh_or_omega)
+            n_half = jnp.int32(2) * n_steps + jnp.int32(1)
+            q_next = jax.lax.fori_loop(jnp.int32(0), n_half, _subspace_half_step, wh_or_omega)
+            v_next = (
+                jnp.where(n_steps > jnp.int32(0), jnp.conj(q_next), q_next)
+                if sym_cpx
+                else q_next
+            )
             wh_qc, sc, vrc, okc, ratio_c, rho_c = _extract_and_certify(v_next)
             return wh_qc, sc, vrc, okc, ratio_c, rho_c, it + jnp.int32(1)
 
@@ -2881,14 +2869,12 @@ def _rsvd_face_dist_helpers(
         s_out = jnp.where(ok_ag.astype(jnp.bool_)[:, None], s_b, jnp.nan)
         return s_out, vr
 
-    base_max_extra = _rsvd_max_extra(n, ell)
-    max_extra = (2 * base_max_extra + 1) if sym_cpx else base_max_extra
-    step_deg_use = max(2, _RSVD_EXTRA_CHUNK // 2) if sym_cpx else None
+    max_extra = _rsvd_max_extra(n, ell)
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=rep)
     def need_more_fn(ok, worst_ratio, rho, rnd):
         return _agree_pmin(_rsvd_need_more(
-            ok, worst_ratio, rho, rnd, max_extra, step_deg=step_deg_use, krylov=False,
+            ok, worst_ratio, rho, rnd, max_extra, krylov=False,
         ))
 
     return (
@@ -2911,10 +2897,14 @@ def _rsvd_face_chol_ortho(mesh, n: int, ell: int):
     del n, ell
     face = NamedSharding(mesh, P(None, "x", "y"))
     rep = NamedSharding(mesh, P())
+    agree_pmin = _rsvd_agree_bool_fn(mesh)
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
     def _chol_ortho(y):
-        return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=False, return_ok=True, shifted=True)
+        q_out, ok_k = distrib_la.face_chol_qr2(
+            y, mesh, fallback_eigh=False, return_ok=True, shifted=True,
+        )
+        return q_out, agree_pmin(ok_k)
 
     return _chol_ortho
 
@@ -2935,14 +2925,18 @@ def _rsvd_face_distributed(
     """Distributed face-sharded rSVD using fast sCholQR3 orthonormalization and distributed dilation ``eigh``.
 
     When ``symmetric_complex=True`` (strictly gated on TRS-even TRIM ``q = -q`` where
-    ``W^T = W`` and hence ``W^H = W^*``), runs one-sided Takagi block subspace
-    iteration (``Y = W V``, ``Q = ortho(Y)``, ``V_next = Q^*``) with fused
-    ``mm(w, conj(q))`` and ``wh_u = conj(mm(w, conj(u_rot)))`` — eliminating all
-    ``W^H`` ``ppermute`` transposes (zero ``mm_ct_fn`` calls) and halving initial
-    ``W @ V`` GEMMs while preserving exact self-certified residuals.  When ``v_init``
-    carries a previous adaptive ladder rung (``ell_prev <= ell``), extends it locally
-    with zero cross-rank copies and amortizes CholQR2 health checks to a single host
-    sync per power block.
+    ``W^T = W`` and hence ``W^H = W^*``), runs ``2 * n_steps`` single-``W`` Takagi
+    subspace steps (``Y = W V``, ``Q = ortho(Y)``, ``Y_k = W conj(Q)``, final
+    ``V = conj(Q)``) and ``wh_u = conj(mm(w, conj(u_rot)))`` — matching the exact
+    ``(W^H W)^{n_steps}`` polynomial degree and convergence rate of two-sided rSVD
+    while eliminating 100% of ``W^H`` ``ppermute`` transposes (zero ``mm_ct_fn``
+    calls on ``W``).  When ``v_init`` carries a previous adaptive ladder rung
+    (``ell_prev <= ell``), extends it locally with zero cross-rank copies, halving
+    ``n_init_steps`` only when ``ell_prev >= int(0.75 * ell)`` so brand-new ladder
+    columns are never starved.  If ``face_chol_qr2`` reports ill-conditioning or
+    rank deficiency on any step, recovers that exact panel in place via
+    ``_ortho_eigh_dist`` without discarding prior ``W @ V`` GEMMs and latches
+    ``chol_active = False`` for the remainder of the rung.
     """
     sym_cpx = bool(symmetric_complex)
     n_i, ell_i = int(n), int(ell)
@@ -2953,7 +2947,7 @@ def _rsvd_face_distributed(
         mesh, n_i, ell_i, k_cert=k_cert, cert_floor=cert_floor,
         symmetric_complex=sym_cpx,
     )
-    mm_conj_b_fn, conj_face_fn, bool_and_fn, bool_agree_fn = (
+    mm_conj_b_fn, conj_face_fn, bool_and_fn, _ = (
         _rsvd_face_dist_extras(mesh, n_i, ell_i)
     )
     sym_ok_fn = _rsvd_face_dist_mesh_ops(mesh)[6] if sym_cpx else None
@@ -2971,10 +2965,14 @@ def _rsvd_face_distributed(
         and int(v_init.shape[1]) == n_i
         and 0 < int(v_init.shape[2]) <= ell_i
     )
+    ell_prev = int(v_init.shape[2]) if use_warm else 0
+    # Only halve initial power depth when >= 75% of the subspace is already warm;
+    # on 4x adaptive ladder jumps (e.g. 512 -> 2048), brand-new Gaussian columns need
+    # full power depth to certify on Round 0 without forcing extra dilation eigh rounds.
+    short_warm = use_warm and (ell_prev >= int(0.75 * ell_i))
 
     def _make_initial_seed():
         if use_warm:
-            ell_prev = int(v_init.shape[2])
             if ell_prev == ell_i:
                 return v_init, False
             return _rsvd_face_warm_seed(mesh, n_i, ell_prev, ell_i)(v_init), True
@@ -2991,6 +2989,16 @@ def _rsvd_face_distributed(
             cur = nxt
         return cur
 
+    def _step_ortho(mat):
+        nonlocal chol_active
+        if chol_active:
+            q_out, ok_k = _chol_ortho(mat)
+            if bool(jax.device_get(ok_k)):
+                return q_out
+            safe_delete_owned(q_out, mat, w, v_init)
+            chol_active = False
+        return _ortho_eigh_dist(mat)
+
     def _finish_extract(v_cur, y_ext, q_u):
         r_face = mm_ct_fn(q_u, y_ext)
         safe_delete_owned(y_ext, w, v_init)
@@ -3006,18 +3014,7 @@ def _rsvd_face_distributed(
         del w_d, evec_d_face
         return wh_u, s, v_right, ok, worst_ratio, rho
 
-    def _run_power_loop(seed_provider, n_steps: int, *, use_chol: bool):
-        ok_acc = None
-
-        def _step_ortho(mat):
-            nonlocal ok_acc
-            if use_chol:
-                q_out, ok_k = _chol_ortho(mat)
-                ok_acc = ok_k if ok_acc is None else bool_and_fn(ok_acc, ok_k)
-                return q_out
-            return _ortho_eigh_dist(mat)
-
-        seed, seed_owned = seed_provider()
+    def _power_and_extract(seed, seed_owned: bool, n_steps: int):
         v = _step_ortho(seed)
         if seed_owned:
             safe_delete_owned(seed, v, w, v_init)
@@ -3027,7 +3024,7 @@ def _rsvd_face_distributed(
                 safe_delete_owned(v, w, v_init)
                 q = _step_ortho(y0)
                 safe_delete_owned(y0, q, w, v_init)
-                for _ in range(n_steps - 1):
+                for _ in range(2 * n_steps - 1):
                     yk = mm_conj_b_fn(w, q)
                     safe_delete_owned(q, w, v_init)
                     q = _step_ortho(yk)
@@ -3046,42 +3043,26 @@ def _rsvd_face_distributed(
                 safe_delete_owned(y2, v, w, v_init)
         y_ext = mm_fn(w, v)
         q_u = _step_ortho(y_ext)
-        return v, y_ext, q_u, ok_acc
-
-    def _power_and_extract(seed_provider, n_steps: int):
-        nonlocal chol_active
-        if chol_active:
-            v, y_ext, q_u, ok_acc = _run_power_loop(seed_provider, n_steps, use_chol=True)
-            if bool(jax.device_get(bool_agree_fn(ok_acc))):
-                return _finish_extract(v, y_ext, q_u)
-            safe_delete_owned(v, w, v_init)
-            safe_delete_owned(y_ext, w, v_init)
-            safe_delete_owned(q_u, w, v_init)
-            chol_active = False
-        v, y_ext, q_u, _ = _run_power_loop(seed_provider, n_steps, use_chol=False)
         return _finish_extract(v, y_ext, q_u)
 
     full_init = max(0, int(n_power) - 1)
-    if use_warm:
-        n_init_steps = min(
-            full_init,
-            max(3, int(n_power) // 2) if sym_cpx else max(3, (full_init + 1) // 2),
-        )
+    if short_warm:
+        n_init_steps = min(full_init, max(3, (full_init + 1) // 2))
     else:
         n_init_steps = full_init
-    n_extra_steps = max(1, _RSVD_EXTRA_CHUNK // 2) if sym_cpx else max(0, _RSVD_EXTRA_CHUNK - 1)
+    n_extra_steps = max(0, _RSVD_EXTRA_CHUNK - 1)
 
-    wh_q, s, vr, ok, ratio, rho = _power_and_extract(_make_initial_seed, n_init_steps)
+    init_seed, init_owned = _make_initial_seed()
+    wh_q, s, vr, ok, ratio, rho = _power_and_extract(init_seed, init_owned, n_init_steps)
     base_max_extra = _rsvd_max_extra(n_i, ell_i)
-    max_extra = (2 * base_max_extra + 1) if sym_cpx else (base_max_extra + (1 if use_warm else 0))
+    max_extra = base_max_extra + (1 if short_warm else 0)
     for rnd in range(max_extra):
-        eff_rnd = max(0, rnd - 1) if (use_warm and not sym_cpx) else rnd
+        eff_rnd = max(0, rnd - 1) if short_warm else rnd
         if not bool(jax.device_get(need_more_fn(ok, ratio, rho, np.int32(eff_rnd)))):
             break
+        safe_delete_owned(vr, wh_q, w, v_init)
         wh_prev = wh_q
-        wh_q, s, vr, ok, ratio, rho = _power_and_extract(
-            lambda _wp=wh_prev: (_wp, False), n_extra_steps,
-        )
+        wh_q, s, vr, ok, ratio, rho = _power_and_extract(wh_prev, False, n_extra_steps)
         safe_delete_owned(wh_prev, wh_q, w, v_init)
     safe_delete_owned(wh_q, w, v_init)
     if sym_ok_fn is not None:
