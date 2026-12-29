@@ -370,7 +370,7 @@ class MeanField:
         self.prep.receipt.setdefault("response_steps", []).append(steps)
         return z
 
-    def force(self, slope: Slope) -> np.ndarray:
+    def force(self, slope: Slope, *, symmetrize: bool = True) -> np.ndarray:
         """``dE/dR`` ``(n_at, 3)`` in Ry / bohr, atoms as in the WFN."""
         from psp.ionic_gspace import ionic_gradient
         wfn, n_r = self.prep.wfn, int(np.prod(self.grid))
@@ -394,7 +394,9 @@ class MeanField:
         kinds, types = np.asarray(self.setup.atom_z), np.asarray(wfn.atom_types, int)
         for kind in np.unique(kinds):
             out[types == kind] += nonlocal_[kinds == kind]
-        return symmetrized(out, wfn, self.prep.sym, self.grid)
+        if symmetrize and int(wfn.ntran) > 1:
+            return symmetrized(out, wfn, self.prep.sym, self.grid)
+        return out
 
 
 def symmetrized(vectors, wfn, sym, grid) -> np.ndarray:

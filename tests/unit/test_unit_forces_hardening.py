@@ -31,11 +31,22 @@ from jax.sharding import NamedSharding
 
 jax.config.update("jax_enable_x64", True)
 
+from tests.conftest import host_ffi_available as _host_ffi_available  # noqa: E402
 from common import host_spill as hs  # noqa: E402
 from common.q_store import HostQStore, allocate_q_store  # noqa: E402
 from gw.forces import bands, meanfield, planewaves as pw, quadrature  # noqa: E402
 from gw.forces.kernel import Kernel  # noqa: E402
 from gw.forces.preparation import Joined, Preparation, Stack, _bind_live_stages  # noqa: E402
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cpu_xla_reference_when_host_ffi_absent():
+    if jax.default_backend() == "cpu" and not _host_ffi_available():
+        from ffi.fft import xla_reference
+        with xla_reference():
+            yield
+    else:
+        yield
 
 
 def _dagger(a):
@@ -466,10 +477,14 @@ def test_conjugate_gradients_rejects_inf_and_nan(cpu_mesh_2x2):
     assert steps0 == 0 and not np.asarray(x0).any()
 
 
-def test_meanfield_force_applies_space_group_symmetrization(monkeypatch):
-    """``MeanField.force`` delegates unconditionally to ``symmetrized`` (which no-ops when ``ntran == 1``)."""
+def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatch):
+    """P1-1: ``MeanField.force(..., symmetrize=True)`` symmetrizes ground-state forces whenever
+    ``ntran > 1`` (including Gamma), while ``symmetrize=False`` preserves broken-symmetry
+    carrier/exciton forces at Gamma even when ``ntran > 1``; ``driver.run_forces`` passes
+    ``symmetrize=True`` for RPA and ``symmetrize=False`` for carriers."""
     import psp.ionic_gspace as ig
     import psp.vnl_ops as vnl_ops
+    from gw.forces import driver, energies, preparation as forces_prep
 
     asym_force = np.array([[1.23, -0.45, 0.67], [-1.23, 0.45, -0.67]])
     sym_calls = []
@@ -482,7 +497,7 @@ def test_meanfield_force_applies_space_group_symmetrization(monkeypatch):
     monkeypatch.setattr(ig, "ionic_gradient", lambda *a, **kw: asym_force.copy())
     monkeypatch.setattr(vnl_ops, "vnl_projector_gradient_program", lambda *a, **kw: (lambda *x: np.zeros((2, 3))))
 
-    def _run_force(n_q: int, nk_tot: int, ntran: int):
+    def _run_force(n_q: int, nk_tot: int, ntran: int, **kw):
         sym_calls.clear()
         mf = object.__new__(meanfield.MeanField)
         mf.mesh, mf.grid, mf.species, mf.slab = None, (2, 2, 2), [], False
@@ -499,18 +514,90 @@ def test_meanfield_force_applies_space_group_symmetrization(monkeypatch):
         mf.density = lambda *a: np.zeros(8)
         mf.relax = lambda *a: np.zeros((1, 1, 1))
         mf.kernel = lambda *a: (np.zeros((2, 2, 2)), np.zeros((2, 2, 2)))
-        return mf.force(meanfield.Slope())
+        return mf.force(meanfield.Slope(), **kw)
 
-    # Full BZ, Gamma-only, and IBZ wedge with ntran > 1: all pass through symmetrized().
+    # Ground-state default (symmetrize=True): symmetrizes for Full BZ, Gamma-only, and IBZ with ntran > 1.
     for n_q, nk_tot in ((8, 8), (1, 1), (3, 8)):
         f_sym = _run_force(n_q=n_q, nk_tot=nk_tot, ntran=48)
         assert sym_calls == [48]
         np.testing.assert_array_equal(f_sym, np.zeros_like(asym_force))
 
-    # P1 (ntran == 1): symmetrized() returns the exact raw forces unchanged.
+    # P1 (ntran == 1): skips symmetrized() and returns raw forces unchanged.
     f_p1 = _run_force(n_q=1, nk_tot=1, ntran=1)
-    assert sym_calls == [1]
+    assert sym_calls == []
     np.testing.assert_array_equal(f_p1, asym_force)
+
+    # Broken-symmetry carrier/exciton slope at Gamma with ntran > 1: symmetrize=False preserves raw force!
+    f_car = _run_force(n_q=1, nk_tot=1, ntran=48, symmetrize=False)
+    assert sym_calls == []
+    np.testing.assert_array_equal(f_car, asym_force)
+
+    # End-to-end driver.run_forces: RPA uses symmetrize=True, carriers uses symmetrize=False!
+    force_calls: list[tuple[str, bool]] = []
+
+    class _StubPrep:
+        def __init__(self, *_a, **_kw):
+            self.levels = NS(n_stored=4)
+            self.n_mu = 4
+            self.energy = np.array([[-0.5, 4.0]])
+            self.receipt = {"seconds": {}}
+
+        def lap(self, *_a, **_kw):
+            pass
+
+        def release(self):
+            pass
+
+    class _StubField:
+        def force(self, slope, *, symmetrize: bool = True):
+            force_calls.append((slope, bool(symmetrize)))
+            return np.zeros_like(asym_force) if symmetrize else asym_force.copy()
+
+    class _StubWork:
+        rule = NS(nu=[1.0], tau=[1.0])
+        field = _StubField()
+
+        @classmethod
+        def of(cls, *_a, **_kw):
+            return cls()
+
+        def release(self):
+            pass
+
+    wfn_stub = NS(
+        ntran=48,
+        atom_types=np.array([14, 14]),
+        kvecs=lambda k="full_bz": np.zeros((1, 3)),
+    )
+    sym_stub = NS(nk_tot=1, q_irr_full_idx=np.array([0]))
+    meta_stub = NS(b_id_3=4)
+    cfg = NS(
+        input_dir=str(tmp_path),
+        forces=NS(rpa=True, density_file="exc.h5", density_state=1, frequencies=4),
+        sigma=NS(regularization_ev=0.1),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr("gw._bank_quadrature.response_weights",
+                   lambda *_a, **_kw: (np.array([[-0.5, 0.5]]), np.array([[1.0, 0.0]])))
+        mp.setattr(driver, "read_weights",
+                   lambda *_a, **_kw: (np.array([[-1.0, 1.0]]), "exciton 1"))
+        mp.setattr("gw.forces.kernel.read_kernel", lambda *_a, **_kw: None)
+        mp.setattr(forces_prep, "Preparation", _StubPrep)
+        mp.setattr(energies, "Workspace", _StubWork)
+        mp.setattr(energies, "rpa_and_carrier_energies",
+                   lambda *_a, **_kw: ((0.1, "rpa_corr_slope"), ({"e_DFT": 0.2}, "carrier_slope")))
+        mp.setattr(energies, "exchange_minus_xc", lambda *_a, **_kw: (0.05, "rpa_exch_slope"))
+        mp.setattr(driver, "write_forces", lambda *_a, **_kw: None)
+        res = driver.run_forces(None, wfn_stub, meta_stub, cfg, sym=sym_stub, V_q=None,
+                                zeta_source=None, mesh_xy=None)
+
+    assert force_calls == [
+        ("rpa_corr_slope", True),
+        ("rpa_exch_slope", True),
+        ("carrier_slope", False),
+    ]
+    np.testing.assert_array_equal(res["rpa"], np.zeros_like(asym_force))
+    np.testing.assert_array_equal(res["carriers"], asym_force)
 
 
 def test_quadrature_hardening_and_small_gap_accuracy(monkeypatch):
@@ -1418,3 +1505,118 @@ def test_stored_bands_batched_hz_and_mirrored_fields_cache(cpu_mesh_2x2, monkeyp
     np.testing.assert_allclose(np.asarray(bk_cache.open), np.asarray(bk_nocache.open), atol=1e-13, rtol=1e-13)
     np.testing.assert_allclose(np.asarray(out_cache.mixing), np.asarray(out_nocache.mixing), atol=1e-13, rtol=1e-13)
     np.testing.assert_allclose(np.asarray(out_cache.open), np.asarray(out_nocache.open), atol=1e-13, rtol=1e-13)
+
+
+def test_backward_add_mirror_exception_cleanup_and_complex_terms_skip_split_mirror(cpu_mesh_2x2, monkeypatch):
+    """P1-4 + P2-4: ``Backward.add`` frees earlier mirrored buffers if the 2nd or 3rd mirror
+    allocation raises ``MemoryError``, and skips mirroring ``bands.split`` / ``outer.orbitals.split``
+    when every term has ``sin is not None`` (including generator inputs)."""
+    from lxkit import memory as lx_mem
+
+    rng, mesh = np.random.default_rng(311), cpu_mesh_2x2
+    grid, n_b, n_occ, n_mu = (8, 8, 1), 8, 4, 12
+    k = np.array([[0.0, 0.0, 0.0]])
+    g = np.array([[[i, j, 0] for i in (-1, 0, 1) for j in (-1, 0, 1)]])
+    live = np.ones((1, 9), dtype=bool)
+    partner = pw.partners(k, g, live, grid)
+    spheres = pw.Spheres(grid, (1, 1, 1), k, np.array([0]), g, live, partner, spins=1)
+    places = pw.everywhere(partner, mesh)
+
+    def _real_in_r(x):
+        return 0.5 * (x + np.conj(np.take_along_axis(x, partner[:, None], 2)))
+
+    r_pts = rng.integers(0, 8, (n_mu, 3)) * [1, 1, 0] / 8.0
+    waves = np.exp(2j * np.pi * g @ r_pts.T)
+    c_b = _real_in_r(_random(rng, 1, n_b, 9))
+    c_o = c_b[:, :n_occ]
+    e_b = np.array([[-1.2, -0.8, -0.5, -0.2, 0.4, 0.8, 1.3, 1.9]])
+    e_o = e_b[:, :n_occ]
+
+    def _orb(c_arr, e_arr, count):
+        r_sh = _rows(c_arr, mesh)
+        pts_sh = _face(c_arr @ waves, mesh)
+        sp = pw.split(r_sh, places, mesh)
+        return pw.Orbitals(r_sh, pts_sh, e_arr, 0, count, sp)
+
+    orb_b, orb_o = _orb(c_b, e_b, n_b), _orb(c_o, e_o, n_occ)
+    fields_real = _real_in_r(_random(rng, 1, n_mu, 9))
+    fields_rows = _rows(fields_real.real - fields_real.imag, mesh)
+    frame = _face(rng.normal(size=(1, n_mu, n_mu)), mesh)
+    z_sym = rng.normal(size=(1, 2, n_mu, n_mu))
+    z_sym = 0.5 * (z_sym + np.swapaxes(z_sym, -1, -2))
+    mats = NS(all_q=lambda ch: _face(z_sym[:, ch], mesh))
+
+    def _make_stored():
+        st = object.__new__(bands.StoredBands)
+        st.mesh, st.spheres = mesh, spheres
+        st.prep = NS(n_mu=n_mu, even=True, fields=fields_rows, device_budget=1e9)
+        st.chunk, st.wide = 2, 4
+        st.bands, st.occupied = orb_b, orb_o
+        st.by_point = _face(np.swapaxes(np.asarray(orb_b.points), 1, 2), mesh)
+        st.frame = frame
+        st.convolution = pw.Convolution(spheres, k, g, live, mesh)
+        st.opposite = (places, places)
+        st._mirrored_fields = st._mirrored_fields_src = None
+        return st
+
+    orig_mirror = bands.mirror_rows
+
+    # 1. P1-4: OOM on 2nd and 3rd mirror allocations MUST release all previously allocated buffers!
+    real_terms = [
+        bands.Term(0, None, rng.normal(size=(1, n_b)), rng.normal(size=(1, n_b)),
+                   rng.normal(size=(1, n_b)), rng.normal(size=(1, n_b)), share=1.0),
+    ]
+    for fail_on in (2, 3):
+        stored = _make_stored()
+        allocated = []
+
+        def _failing_mirror(rows_in, m, _fail=fail_on):
+            if len(allocated) + 1 == _fail:
+                raise MemoryError(f"injected OOM on mirror #{_fail}")
+            buf = orig_mirror(rows_in, m)
+            allocated.append(buf)
+            return buf
+
+        with monkeypatch.context() as mp:
+            mp.setattr(lx_mem, "room_or_none", lambda **_kw: 1 << 34)
+            mp.setattr(bands, "mirror_rows", _failing_mirror)
+            back = bands.Backward(stored)
+            outer = bands.Outer(orb_o, mesh)
+            with pytest.raises(MemoryError, match=f"mirror #{fail_on}"):
+                back.add(real_terms, mats, outer)
+        assert len(allocated) == fail_on - 1
+        assert all(buf.is_deleted() for buf in allocated), f"leaked mirrored buffer on fail_on={fail_on}"
+        assert stored._mirrored_fields is None and stored._mirrored_fields_src is None
+
+    # 2. P2-4: Terms where every term has sin is not None skip mirroring bands.split & outer.orbitals.split
+    #    (while still mirroring fields), work on generator inputs, and match unmirrored reference < 1e-13!
+    cplx_terms = [
+        bands.Term(0, 1, _random(rng, 1, n_b), _random(rng, 1, n_b),
+                   _random(rng, 1, n_b), _random(rng, 1, n_b), share=1.0),
+    ]
+    stored_mir, stored_ref = _make_stored(), _make_stored()
+    mir_calls = []
+
+    def _spy_mirror(rows_in, m):
+        buf = orig_mirror(rows_in, m)
+        mir_calls.append(buf)
+        return buf
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lx_mem, "room_or_none", lambda **_kw: 1 << 34)
+        mp.setattr(bands, "mirror_rows", _spy_mirror)
+        bk_mir, out_mir = bands.Backward(stored_mir), bands.Outer(orb_o, mesh)
+        bk_mir.add((t for t in cplx_terms), mats, out_mir)          # generator input!
+    assert len(mir_calls) == 1, f"expected ONLY fields mirrored for sin!=None terms, got {len(mir_calls)}"
+    assert mir_calls[0].is_deleted() and stored_mir._mirrored_fields is None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lx_mem, "room_or_none", lambda **_kw: 0.0)
+        bk_ref, out_ref = bands.Backward(stored_ref), bands.Outer(orb_o, mesh)
+        bk_ref.add(cplx_terms, mats, out_ref)
+
+    for a, b in ((bk_mir.mixing, bk_ref.mixing), (bk_mir.final, bk_ref.final),
+                 (bk_mir.open, bk_ref.open), (out_mir.mixing, out_ref.mixing),
+                 (out_mir.open, out_ref.open)):
+        assert float(np.max(np.abs(np.asarray(b)))) > 1e-4
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-13, rtol=1e-13)

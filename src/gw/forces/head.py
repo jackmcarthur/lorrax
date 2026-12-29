@@ -30,7 +30,7 @@ from functools import lru_cache
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
-from jax.sharding import NamedSharding
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common import collectives
 
@@ -182,6 +182,41 @@ def _to_rows_program(mesh):
     def local(x):
         return all_to_all(x, "y", split_axis=1, concat_axis=2, tiled=True)
     return _compiled(mesh, local, (FACE,), ROWS)
+
+
+#: Stack of ``n_keep`` compressed-basis ``FACE`` tiles ``(n_keep, n_k, m, n)``, sharded on ``('x', 'y')``.
+_BASIS_FACE = P(None, None, "x", "y")
+
+
+@lru_cache(maxsize=2)
+def _set_basis_slice_program(mesh):
+    """Write one ``FACE`` tile into slot ``k`` of a ``_BASIS_FACE`` stack in place (0 collectives)."""
+    return _compiled(mesh, lambda stack, face, k: stack.at[k].set(face),
+                     (_BASIS_FACE, FACE, REP), _BASIS_FACE, donate_argnums=(0,))
+
+
+@lru_cache(maxsize=2)
+def _get_basis_slice_program(mesh):
+    """Extract slot ``k`` of a ``_BASIS_FACE`` stack as a ``FACE`` tile (0 collectives)."""
+    return _compiled(mesh, lambda stack, k: stack[k], (_BASIS_FACE, REP), FACE)
+
+
+@lru_cache(maxsize=2)
+def _combine_basis_program(mesh):
+    """``r[b] = sum_k c_all[k, i, b] * r_basis[k]`` on rank-local ``FACE`` tiles (1 dispatch, 0 collectives)."""
+    def local(r_basis, c_all, i):
+        out = jnp.tensordot(c_all[:, i, :], r_basis, axes=([0], [0]))
+        return out[0], out[1], out[2]
+    return _compiled(mesh, local, (_BASIS_FACE, REP, REP), (FACE, FACE, FACE))
+
+
+@lru_cache(maxsize=2)
+def _accum_basis_program(mesh):
+    """``r_bar_basis[k] += sum_b conj(c_all[k, i, b]) * r_bar[b]`` in place on ``_BASIS_FACE`` (0 collectives)."""
+    def local(r_bar_basis, r_bar, c_all, i):
+        rb = jnp.stack(r_bar, axis=0)
+        return r_bar_basis + jnp.tensordot(jnp.conj(c_all[:, i, :]), rb, axes=([1], [0]))
+    return _compiled(mesh, local, (_BASIS_FACE, FACE, REP, REP), _BASIS_FACE, donate_argnums=(0,))
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +383,8 @@ class Cell:
         Joins ``back`` (:class:`gw.forces.bands.Backward`) as the stored bands do: mixing among themselves, and the
         occupied ones with all states above.  What the empty bands leave on the omitted ones goes to ``back.open``.
         """
+        from common.collectives import device_put_process_local_cached
+        from common.host_spill import safe_delete
         from distrib_la import adjoint_face
         prep, mesh, field, spheres = self.prep, self.prep.mesh, self.field, self.stored.spheres
         bands, occupied, root = self.stored.bands, self.stored.occupied, 1.0 / np.sqrt(self.volume)
@@ -374,25 +411,35 @@ class Cell:
         n_keep = int(q_basis.shape[1])
         q_dev = [everywhere(q_basis[:, k], mesh) for k in range(n_keep)]
         b_pts_conj = b_pts if real_follow else jnp.conj(b_pts)
-        r_basis = [self._product(b_pts_conj, times(o_pts, q_dev[k]), transb="T") for k in range(n_keep)]
-        r_bar_basis = [jnp.zeros_like(v_use[0]) for _ in range(n_keep)]
+        rep_sh = NamedSharding(mesh, REP)
+        idx_i32 = lambda val: device_put_process_local_cached(np.int32(val), rep_sh)
+        if n_keep:
+            basis_sh = NamedSharding(mesh, _BASIS_FACE)
+            r_basis = jnp.zeros((n_keep, *v_use[0].shape), dtype=v_use[0].dtype, device=basis_sh)
+            set_slice = _set_basis_slice_program(mesh)
+            for k in range(n_keep):
+                rk = self._product(b_pts_conj, times(o_pts, q_dev[k]), transb="T")
+                r_basis = set_slice(r_basis, rk, idx_i32(k))
+                safe_delete(rk)
+            r_bar_basis = jnp.zeros((n_keep, *v_use[0].shape), dtype=v_use[0].dtype, device=basis_sh)
+            c_dev = everywhere(c_coeff, mesh)
+            combine_basis = _combine_basis_program(mesh)
+            accum_basis = _accum_basis_program(mesh)
+        else:
+            r_basis = r_bar_basis = c_dev = combine_basis = accum_basis = None
         v_bar, e_bar = [0.0] * 3, 0.0
         at_empty, at_occupied = jnp.zeros_like(b_pts), jnp.zeros_like(o_pts)
         at_far, energy_far, mix_far = [0.0] * 3, np.zeros(self.mean.shape), np.zeros(self.shape.shape)
-        zero_r = jnp.zeros_like(v_use[0])
+        zero_r = None if n_keep else jnp.zeros_like(v_use[0])
         for i, x in enumerate(self.nu):
-            r = tuple(
-                sum(c_coeff[k, i, b] * r_basis[k] for k in range(n_keep)) if n_keep else zero_r
-                for b in range(3)
-            )
+            idx_i = idx_i32(i) if n_keep else None
+            r = combine_basis(r_basis, c_dev, idx_i) if n_keep else (zero_r, zero_r, zero_r)
             b_ab = self.slope[i] * (2.0 * prep.g_s * prep.q_weight[self.row] / self.n_k / self.volume * self.share[i])
             v, r_bar, e = _backward_program(mesh, prep.n_occ)(
                 v_use, r, self.energy, everywhere(x, mesh), everywhere(b_ab, mesh))
             v_bar, e_bar = [a + b for a, b in zip(v_bar, v)], e_bar + e
-            for k in range(n_keep):
-                for b in range(3):
-                    ck = c_coeff[k, i, b] if real_follow else np.conj(c_coeff[k, i, b])
-                    r_bar_basis[k] = r_bar_basis[k] + ck * r_bar[b]
+            if n_keep:
+                r_bar_basis = accum_basis(r_bar_basis, r_bar, c_dev, idx_i)
             # The same for |r_i> at its mean energy.
             u = [everywhere(u_raw[i, :, b], mesh) for b in range(3)]
             f_1, f_2, df_1, df_2 = _weights(self.mean, x)
@@ -405,13 +452,17 @@ class Cell:
                 energy_far -= 2.0 * df_2 * np.asarray(here(_row_sum_program(mesh)(far_pts_use[a], seen)))
                 at_far[a] = at_far[a] - seen * f_2_dev
                 at_occupied = at_occupied - times(far_pts_use[a], w_u if real_follow else jnp.conj(w_u)) * f_2_dev
-        del r_basis
-        for k in range(n_keep):
-            ak = r_bar_basis[k]
-            at_empty = at_empty + times(self._product(ak if real_follow else jnp.conj(ak), o_pts), q_dev[k])
-            at_occupied = at_occupied + times(
-                self._product(ak, b_pts, transa="T"), q_dev[k] if real_follow else jnp.conj(q_dev[k]))
-        del r_bar_basis, q_dev
+        safe_delete(r_basis, c_dev)
+        if n_keep:
+            get_slice = _get_basis_slice_program(mesh)
+            for k in range(n_keep):
+                ak = get_slice(r_bar_basis, idx_i32(k))
+                at_empty = at_empty + times(self._product(ak if real_follow else jnp.conj(ak), o_pts), q_dev[k])
+                at_occupied = at_occupied + times(
+                    self._product(ak, b_pts, transa="T"), q_dev[k] if real_follow else jnp.conj(q_dev[k]))
+                safe_delete(ak)
+        safe_delete(r_bar_basis)
+        del q_dev
         basis = prep.meta.mu_basis
 
         def waves(x):

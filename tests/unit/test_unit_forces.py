@@ -17,8 +17,19 @@ from jax.sharding import NamedSharding
 
 jax.config.update("jax_enable_x64", True)
 
+from tests.conftest import host_ffi_available as _host_ffi_available  # noqa: E402
 from gw.forces import bands, matrices, meanfield, planewaves as pw, quadrature    # noqa: E402
 from solvers.moment_tail import dynamic_value_and_vectors, local_ops, ritz_vectors    # noqa: E402
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cpu_xla_reference_when_host_ffi_absent():
+    if jax.default_backend() == "cpu" and not _host_ffi_available():
+        from ffi.fft import xla_reference
+        with xla_reference():
+            yield
+    else:
+        yield
 
 EDGE, TOP, ETA = 3.0, 5.0, 0.25 / 13.6057
 
@@ -1642,7 +1653,7 @@ def test_try_finally_releases_stacks_and_workspace_on_error(tmp_path, cpu_mesh_2
 
     class _FakeWork:
         rule = NS(nu=[1.0], tau=[1.0])
-        field = NS(force=lambda s: np.zeros((1, 3)))
+        field = NS(force=lambda s, **_kw: np.zeros((1, 3)))
 
         @classmethod
         def of(cls, *_a, **_kw):
@@ -1915,6 +1926,42 @@ def test_real_gamma_cell_float64_and_svd_compression_parity(cpu_mesh_2x2, monkey
     np.testing.assert_allclose(np.asarray(c_svd_back.final), np.asarray(c_ref_back.final), atol=1e-12, rtol=1e-12)
     np.testing.assert_allclose(np.asarray(c_svd_back.mixing), np.asarray(c_ref_back.mixing), atol=1e-12, rtol=1e-12)
     np.testing.assert_allclose(c_svd_slope.projector, c_ref_slope.projector, atol=1e-12, rtol=1e-12)
+
+    # Case 4 (P2-5): n_keep == 0 (all-zero wing potentials) + direct _combine_basis_program /
+    # _accum_basis_program < 1e-14 parity vs explicit Python sums on real & complex _BASIS_FACE.
+    pot_zero = {i: np.zeros((n_mu, 3), dtype=np.complex128) for i in range(len(nu))}
+    z_ref_cell, z_ref_back, z_ref_slope, _, _, _ = _run_cell(False, True, pot_zero, compress=False)
+    z_rg_cell, z_rg_back, z_rg_slope, z_rg_prods, _, _ = _run_cell(True, True, pot_zero, compress=True)
+    assert z_rg_prods == 0
+    np.testing.assert_allclose(np.asarray(z_rg_back.open), np.asarray(z_ref_back.open), atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(np.asarray(z_rg_back.final), np.asarray(z_ref_back.final), atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(np.asarray(z_rg_back.mixing), np.asarray(z_ref_back.mixing), atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(z_rg_slope.projector, z_ref_slope.projector, atol=1e-13, rtol=1e-13)
+
+    basis_sh = NamedSharding(mesh, head._BASIS_FACE)
+    for is_cplx in (False, True):
+        r_b_np = _random(rng, 5, 1, n_b, n_occ) if is_cplx else rng.normal(size=(5, 1, n_b, n_occ))
+        c_np = _random(rng, 5, 4, 3) if is_cplx else rng.normal(size=(5, 4, 3))
+        rb_in_np = [_random(rng, 1, n_b, n_occ) if is_cplx else rng.normal(size=(1, n_b, n_occ)) for _ in range(3)]
+        r_b_dev = jax.device_put(jnp.asarray(r_b_np), basis_sh)
+        c_dev = pw.everywhere(c_np, mesh)
+        rb_dev = tuple(_face(x, mesh) for x in rb_in_np)
+        acc_dev = jax.device_put(jnp.zeros_like(r_b_np), basis_sh)
+        acc_ref = np.zeros_like(r_b_np)
+        for i_f in range(4):
+            idx_f = pw.everywhere(np.int32(i_f), mesh)
+            got_r = head._combine_basis_program(mesh)(r_b_dev, c_dev, idx_f)
+            for b_ax in range(3):
+                assert got_r[b_ax].sharding == NamedSharding(mesh, pw.FACE)
+                ref_r = sum(c_np[k, i_f, b_ax] * r_b_np[k] for k in range(5))
+                np.testing.assert_allclose(np.asarray(got_r[b_ax]), ref_r, atol=1e-14, rtol=1e-14)
+            acc_dev = head._accum_basis_program(mesh)(acc_dev, rb_dev, c_dev, idx_f)
+            for k in range(5):
+                for b_ax in range(3):
+                    ck = np.conj(c_np[k, i_f, b_ax]) if is_cplx else c_np[k, i_f, b_ax]
+                    acc_ref[k] = acc_ref[k] + ck * rb_in_np[b_ax]
+        assert acc_dev.sharding == basis_sh
+        np.testing.assert_allclose(np.asarray(acc_dev), acc_ref, atol=1e-14, rtol=1e-14)
 
 
 @pytest.mark.parametrize("real_gamma", [False, True])

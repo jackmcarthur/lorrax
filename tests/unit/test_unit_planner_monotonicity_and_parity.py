@@ -1095,17 +1095,35 @@ def test_band_tail_orbital_tables_rbox_and_forces_plan_monotonicity():
     assert est_sym["scaling"] == "O(N_r/P)"
     assert est2["s1_hbm_bytes"] >= est2["s1_orbitals_hbm_bytes"] >= est2["orbital_tables_rbox_bytes"]
     assert est_sym["s1_hbm_bytes"] >= est_sym["s1_orbitals_hbm_bytes"] >= est_sym["orbital_tables_rbox_bytes"]
-    # Stage-1 orbital peak stays strictly bounded (zero O(N_r) growth) as n_r grows 6M -> 24M -> 96M!
+    # Unclamped acc_cap matches band_tail_orbitals.tables (smaller tile_bytes clamps slab_tile,
+    # NOT orbital_tables_rbox); Regime B stays flat at acc_cap while 16 * n_sets * n_r <= acc_cap
+    # (6M -> 12M), then tracks the ch_blk >= 2 floor (16 * n_sets * n_r) on extreme grids (24M, 96M).
+    est_small_tile = band_tail_plan(d_bt_2, 16, budget_bytes=63.4e9, tile_bytes=float(64 << 20))
+    assert est_small_tile["slab_tile_bytes"] == pytest.approx(float(64 << 20))
+    assert est_small_tile["orbital_tables_rbox_bytes"] == pytest.approx(float(BAND_TAIL_SLAB_CEIL))
+
+    d_bt_12m = Deck(**{**d_bt_2.__dict__, "fft": (200, 200, 300)})
     d_bt_24m = Deck(**{**d_bt_2.__dict__, "fft": (400, 200, 300)})
     d_bt_96m = Deck(**{**d_bt_2.__dict__, "fft": (400, 400, 600)})
+    d_bt_sym_12m = Deck(**{**d_bt_sym.__dict__, "fft": (200, 200, 300)})
     d_bt_sym_96m = Deck(**{**d_bt_sym.__dict__, "fft": (400, 400, 600)})
+    est_12m = band_tail_plan(d_bt_12m, 16, budget_bytes=63.4e9)
     est_24m = band_tail_plan(d_bt_24m, 16, budget_bytes=63.4e9)
     est_96m = band_tail_plan(d_bt_96m, 16, budget_bytes=63.4e9)
+    est_sym_12m = band_tail_plan(d_bt_sym_12m, 16, budget_bytes=63.4e9)
     est_sym_96m = band_tail_plan(d_bt_sym_96m, 16, budget_bytes=63.4e9)
-    assert est_24m["orbital_tables_rbox_bytes"] == pytest.approx(float(BAND_TAIL_SLAB_CEIL))
-    assert est_96m["orbital_tables_rbox_bytes"] == pytest.approx(float(BAND_TAIL_SLAB_CEIL))
-    assert est_96m["s1_orbitals_hbm_bytes"] == pytest.approx(est2["s1_orbitals_hbm_bytes"])
-    assert est_sym_96m["s1_orbitals_hbm_bytes"] == pytest.approx(est_sym["s1_orbitals_hbm_bytes"])
+    assert est_12m["orbital_tables_rbox_bytes"] == pytest.approx(float(BAND_TAIL_SLAB_CEIL))
+    assert est_12m["s1_orbitals_hbm_bytes"] == pytest.approx(est2["s1_orbitals_hbm_bytes"])
+    assert est_sym_12m["s1_orbitals_hbm_bytes"] == pytest.approx(est_sym["s1_orbitals_hbm_bytes"])
+    assert est_24m["orbital_tables_rbox_bytes"] == pytest.approx(16.0 * 2.0 * float(400 * 200 * 300))
+    assert est_96m["orbital_tables_rbox_bytes"] == pytest.approx(16.0 * 2.0 * float(400 * 400 * 600))
+    assert est_sym_96m["orbital_tables_rbox_bytes"] == pytest.approx(16.0 * 2.0 * float(400 * 400 * 600))
+    # forces_plan uses the same unclamped acc_cap and Regime B ch_blk >= 2 floor.
+    d_f_12m = Deck(**{**d_bt_12m.__dict__, "forces_rpa": True})
+    d_f_96m = Deck(**{**d_bt_96m.__dict__, "forces_rpa": True})
+    fp_12m = forces_plan(d_f_12m, 16, budget_bytes=63.4e9, tile_bytes=float(64 << 20))
+    fp_96m = forces_plan(d_f_96m, 16, budget_bytes=63.4e9, tile_bytes=float(64 << 20))
+    assert fp_96m["orbitals_hbm_bytes"] > fp_12m["orbitals_hbm_bytes"]
     # Monotonicity in P for band_tail_plan.
     prev_bt = float("inf")
     for p_r in (4, 16, 64):

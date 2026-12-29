@@ -881,6 +881,49 @@ def test_pull_low_rank_distributed_face_square_and_rectangular(cpu_mesh_2x2, mes
                 np.testing.assert_allclose(np.asarray(g), np.conj(np.swapaxes(np.asarray(g), 1, 2)), atol=1e-13)
 
 
+def test_pull_low_rank_prep_rep_replicates_same_mesh_sharded_inputs(cpu_mesh_2x2):
+    """P2-2: ``pull_low_rank`` replicates same-mesh sharded ``g`` / ``alpha`` / ``nu2`` to ``P()``."""
+    import dataclasses
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    mesh = cpu_mesh_2x2
+    rng = np.random.default_rng(263)
+    b_sz, n, r = 2, 8, 3
+    a_np = rng.standard_normal((b_sz, n, n)) + 1j * rng.standard_normal((b_sz, n, n))
+    b_np = rng.standard_normal((b_sz, n, n)) + 1j * rng.standard_normal((b_sz, n, n))
+    s_np = rng.standard_normal((b_sz, n, r)) + 1j * rng.standard_normal((b_sz, n, r))
+    g_np = rng.standard_normal((b_sz, r, r)) + 1j * rng.standard_normal((b_sz, r, r))
+    alpha_np = np.array([0.35, 0.75], dtype=np.float64)
+    g_herm = 0.5 * (g_np + np.conj(np.swapaxes(g_np, 1, 2)))
+    w_dense = alpha_np[:, None, None] * jnp.matmul(
+        jnp.matmul(jnp.asarray(s_np), jnp.asarray(g_herm)),
+        jnp.conj(jnp.swapaxes(jnp.asarray(s_np), 1, 2)),
+    )
+
+    ops = local_ops()
+    no_mm_ops = dataclasses.replace(ops, mm=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("ops.mm called")))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    row_x = NamedSharding(mesh, P(None, "x", None))
+    sh_b = NamedSharding(mesh, P("x", None, None))
+    sh_vec = NamedSharding(mesh, P("x"))
+
+    a_f = jax.device_put(jnp.asarray(a_np), face)
+    b_f = jax.device_put(jnp.asarray(b_np), face)
+    s_x = jax.device_put(jnp.asarray(s_np), row_x)
+    # Deliberately shard g and alpha on the SAME mesh with non-replicated specs!
+    g_sharded = jax.device_put(jnp.asarray(g_np), sh_b)
+    alpha_sharded = jax.device_put(jnp.asarray(alpha_np), sh_vec)
+    assert g_sharded.sharding.mesh == mesh and g_sharded.sharding.spec != P()
+    assert alpha_sharded.sharding.mesh == mesh and alpha_sharded.sharding.spec != P()
+
+    ref = pull(ops, w_dense, (jnp.asarray(a_np), jnp.asarray(b_np)), 1.25)
+    got = pull_low_rank(no_mm_ops, s_x, g_sharded, (a_f, b_f), 1.25, alpha=alpha_sharded)
+    assert len(got) == len(ref)
+    for g_out, r_mat in zip(got, ref, strict=True):
+        assert g_out.sharding.spec == P(None, "x", "y")
+        np.testing.assert_allclose(np.asarray(g_out), np.asarray(r_mat), atol=1e-13, rtol=1e-13)
+
+
 
 def test_shifted_pull_matches_finite_difference_and_stationary_moments():
     """``pull(..., shift=g)`` gives the exact derivative of the shifted functional ``B = x + g``."""

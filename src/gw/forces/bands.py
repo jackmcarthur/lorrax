@@ -523,21 +523,27 @@ class Backward:
         """``matrices``: a :class:`gw.forces.preparation.Stack` between fields, weights of q included."""
         from common.host_spill import safe_delete
         from lxkit import memory
+        terms = list(terms)
+        if not terms:
+            return
         s, mesh, bands = self.stored, self.stored.mesh, self.stored.bands
-        own_cache = hasattr(s, "acquire_mirrored_fields") and getattr(s, "_mirrored_fields", None) is None
-        if own_cache:
-            s.acquire_mirrored_fields()
+        need_real = any(t.sin is None for t in terms)
+        own_cache = False
         mir_bands = mir_outer = None
-        if getattr(s, "opposite", None) is not None and getattr(bands, "split", None) is not None:
-            room = memory.room_or_none(bucketed=True)
-            if room is None:
-                room = getattr(s.prep, "device_budget", None)
-            mir_bands = _maybe_mirror_rows(bands.split, mesh, room)
-            if outer.orbitals.split is bands.split:
-                mir_outer = mir_bands
-            else:
-                mir_outer = _maybe_mirror_rows(outer.orbitals.split, mesh, room)
         try:
+            if hasattr(s, "acquire_mirrored_fields") and getattr(s, "_mirrored_fields", None) is None:
+                own_cache = True
+                s.acquire_mirrored_fields()
+            if need_real and getattr(s, "opposite", None) is not None and getattr(bands, "split", None) is not None:
+                room = memory.room_or_none(bucketed=True)
+                if room is None:
+                    room = getattr(s.prep, "device_budget", None)
+                mir_bands = _maybe_mirror_rows(bands.split, mesh, room)
+                outer_split = getattr(outer.orbitals, "split", None)
+                if outer_split is bands.split:
+                    mir_outer = mir_bands
+                else:
+                    mir_outer = _maybe_mirror_rows(outer_split, mesh, room)
             for _, block in groupby(terms, key=lambda t: t.cos if t.block is None else t.block):
                 block = list(block)
                 of_matrix = {t.cos: t for t in block}                   # one term of every matrix

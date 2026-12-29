@@ -280,6 +280,19 @@ BAND_TAIL_HOST_CAP_FRAC = 0.75
 BAND_TAIL_PARK_HOST_FRAC = 0.375
 
 
+def _orbital_tables_rbox_bytes(n_sets: int, n_r: float, acc_cap: float) -> float:
+    """Stage-1 orbital-sweep R-box peak matching ``band_tail_orbitals.OrbitalBlocks.tables``.
+
+    Regime A carries compressed ``(1, n_sets, n_ch, n_r)`` when ``<= acc_cap``; Regime B
+    carries sharded ``theta_G (O(N_{2z}/P))`` with an even channel tile ``ch_blk >= 2``
+    (at least ``16 * n_sets * n_r`` bytes for one complex-paired FFT tile).
+    """
+    rbox_full = 8.0 * float(BAND_TAIL_TABLES) * float(n_sets) * float(n_r)
+    if rbox_full <= float(acc_cap):
+        return rbox_full
+    return max(float(acc_cap), 16.0 * float(n_sets) * float(n_r))
+
+
 def _band_tail_need_spatial_sym(d: Deck) -> bool:
     """Whether Stage-1 orbital tables require full-box spatial symmetrization (2x R-box peak).
 
@@ -348,27 +361,23 @@ def band_tail_plan(
     crystal_keep = atoms_sharded if n_sets >= 2 else 0.0
     acc_bytes = float(BAND_TAIL_ACC_FIELDS) * 8.0 * n_2zeta / float(P) if n_sets >= 2 else 0.0
 
-    # Host RAM caps, remaining HBM budget, and bounded plane-slab / orbital-table cap (256-512 MiB).
+    # Host RAM caps, remaining HBM budget, unclamped orbital-table cap (band_tail_orbitals.tables),
+    # and tile_bytes-bounded plane-slab cap (band_tail_fields._plane_slab_cap_bytes).
     eff_budget = float(budget_bytes) if float(budget_bytes) > 0.0 else float(32 << 30)
     avail_hbm = max(0.0, eff_budget - max(0.0, float(resident_bytes)))
-    slab_cap = float(static_cap_bytes(
+    acc_cap = float(static_cap_bytes(
         BAND_TAIL_SLAB_FRAC,
         floor=BAND_TAIL_SLAB_FLOOR,
         ceil=BAND_TAIL_SLAB_CEIL,
         budget_bytes=eff_budget,
     ))
-    if float(tile_bytes) > 0.0:
-        slab_cap = min(slab_cap, float(tile_bytes))
+    slab_cap = min(acc_cap, float(tile_bytes)) if float(tile_bytes) > 0.0 else acc_cap
     slab_tile = min(8.0 * n_r * float(BAND_TAIL_TABLES), slab_cap)
 
     # Stage-1 two-regime orbital-sweep accumulator in band_tail_orbitals.OrbitalBlocks.tables:
-    # Regime A carries compressed (1, n_sets, n_ch, n_r) when <= slab_cap; Regime B carries
-    # sharded theta_G (O(N_{2z}/P)) with a working tile <= slab_cap.  Spatial symmetrization runs
-    # directly on sharded G-space S_{2z} (zero 2x R-box monolith).
-    orbital_tables_rbox = min(
-        8.0 * float(BAND_TAIL_TABLES) * float(n_sets) * n_r,
-        slab_cap,
-    )
+    # Regime A carries compressed (1, n_sets, n_ch, n_r) when <= acc_cap; Regime B carries
+    # sharded theta_G (O(N_{2z}/P)) with ch_blk >= 2 (at least 16 * n_sets * n_r).
+    orbital_tables_rbox = _orbital_tables_rbox_bytes(n_sets, n_r, acc_cap)
 
     finite_host = (
         (not is_cpu)
@@ -727,17 +736,13 @@ def forces_plan(
     spatial_sym = _band_tail_need_spatial_sym(d)
     atoms_sharded = 8.0 * n_r * float(BAND_TAIL_BASES) / float(p_ranks)
     theta_g_bytes = 8.0 * n_2zeta * float(BAND_TAIL_TABLES * n_sets) / float(p_ranks)
-    slab_cap = float(static_cap_bytes(
+    acc_cap = float(static_cap_bytes(
         BAND_TAIL_SLAB_FRAC, floor=BAND_TAIL_SLAB_FLOOR, ceil=BAND_TAIL_SLAB_CEIL,
         budget_bytes=eff_budget,
     ))
-    if float(tile_bytes) > 0.0:
-        slab_cap = min(slab_cap, float(tile_bytes))
+    slab_cap = min(acc_cap, float(tile_bytes)) if float(tile_bytes) > 0.0 else acc_cap
     slab_tile = min(8.0 * n_r * float(BAND_TAIL_TABLES), slab_cap)
-    orbital_tables_rbox = min(
-        8.0 * float(BAND_TAIL_TABLES) * float(n_sets) * n_r,
-        slab_cap,
-    )
+    orbital_tables_rbox = _orbital_tables_rbox_bytes(n_sets, n_r, acc_cap)
     r_super_cap = float(static_cap_bytes(
         BAND_TAIL_R_SUPER_FRAC, floor=BAND_TAIL_R_SUPER_FLOOR, ceil=BAND_TAIL_R_SUPER_CEIL,
         budget_bytes=eff_budget,
