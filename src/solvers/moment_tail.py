@@ -698,8 +698,10 @@ def functional(ops: DenseOps, m, t, nu2=0.0, static=None, *, t_dag=None):
     b00 = m1 if static is None else ops.lin((1.0, m1), (nu2, static))
     b01 = m2 if static is None else ops.lin((1.0, m2), (nu2, m0))
     b11 = m3 if static is None else ops.lin((1.0, m3), (nu2, m1))
-    r0 = ops.mm(b01, b, c=ops.mm(b00, a))
-    r1 = ops.mm(b11, b, c=ops.mm(b01, a))
+    # Since b01 is Hermitian, herm(a^H b01 b + b^H b01 a) = herm(2 a^H b01 b),
+    # eliminating ops.mm(b01, a) (5 N^3 GEMMs instead of 6).
+    r0 = ops.mm(b00, a, c=ops.lin((2.0, ops.mm(b01, b))))
+    r1 = ops.mm(b11, b)
     rhs0 = ops.lin((2.0, m0), (-1.0, r0))
     rhs1 = ops.lin((2.0, m1), (-1.0, r1))
     half = ops.mm(a_dag, rhs0) if a_dag is not None else ops.mm(a, rhs0, ta="C")

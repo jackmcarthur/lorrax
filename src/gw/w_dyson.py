@@ -249,52 +249,107 @@ def _fused_batch_sym_dyson_program(
         mats = _to_batch(args[:-1])
         k_loc = int(mats[0].shape[0])
         if k_loc > 1 and n_ext >= 256:
-            # Scan one (n_ext, n_ext) matrix at a time and overwrite the local
-            # chi[/dchi] carry buffers in place so every Dyson + HPD/LU
-            # intermediate stays 1/k_loc size (and no extra (k_loc, n_ext, n_ext)
-            # scan output or (n_ext, n_ext) eye buffer is hoisted across
-            # _to_batch's all_to_all).
+            # Scan chunked (1 or 2) (n_ext, n_ext) matrices in place with
+            # Hermiticity & Cholesky fallback hoisted OUTSIDE the scan loop:
+            # keeps temp <= _to_batch floor (640 MiB on gpu_5) while avoiding
+            # per-iteration lax.cond GPU->CPU pipeline flushes and batching
+            # cublasZgemmStridedBatched / potrf / trsm across chunk=2.
+            import math as _math
+            from distrib_la.local_lu import solve_local, tri_solve_local
+
             pref_1q = jnp.reshape(pref_s, ()) if pref_s.size == 1 else pref_s
             wc_dtype = jnp.result_type(mats[0].dtype, mats[1].dtype, pref_1q.dtype)
             wc_init = mats[1] if mats[1].dtype == wc_dtype else mats[1].astype(wc_dtype)
+            real_dt = wc_init.real.dtype
+            is_cpx = bool(jnp.iscomplexobj(wc_init))
             diag_idx = jnp.arange(n_ext, dtype=jnp.int32)
             one = jnp.asarray(1.0, dtype=wc_dtype)
+            tol_rel = 16.0 * _math.sqrt(float(max(1, n_ext))) * float(jnp.finfo(real_dt).eps)
+            eff_min_diag = max(1e-5, 1e2 * _math.sqrt(tol_rel))
+            chunk = 2 if (k_loc >= 4 and k_loc % 2 == 0) else 1
+            starts = jnp.arange(0, k_loc, chunk, dtype=jnp.int32)
 
-            def _wc_1q(hi, ci):
-                xi = pref_1q * jnp.matmul(jnp.matmul(hi, ci), hi)
-                ai = (-xi).at[diag_idx, diag_idx].set(
-                    one - jnp.diagonal(xi), unique_indices=True,
+            def _is_herm_batch(arr):
+                sc = jnp.max(jnp.abs(arr), axis=(-2, -1))
+                err = jnp.max(
+                    jnp.abs(arr - jnp.conj(jnp.swapaxes(arr, -1, -2))),
+                    axis=(-2, -1),
                 )
-                return jnp.matmul(jnp.matmul(hi, solve_local_hpd_or_lu(ai, xi)), hi)
+                return jnp.all(jnp.isfinite(sc) & (err <= tol_rel * jnp.maximum(sc, 1.0)))
 
+            both_herm = _is_herm_batch(mats[0]) & _is_herm_batch(wc_init)
+            if jnp.iscomplexobj(pref_1q):
+                both_herm = both_herm & (jnp.abs(jnp.imag(pref_1q)) <= tol_rel * jnp.maximum(jnp.abs(pref_1q), 1.0))
+
+            def _slice_chunk(arr, idx):
+                return jax.lax.dynamic_slice_in_dim(arr, idx, chunk, axis=0)
+
+            def _form_ai_xi(hi, ci):
+                xi = pref_1q * jnp.matmul(jnp.matmul(hi, ci), hi)
+                ai = (-xi).at[:, diag_idx, diag_idx].set(
+                    one - jnp.diagonal(xi, axis1=-2, axis2=-1), unique_indices=True,
+                )
+                return ai, xi
+
+            def _hpd_scan(_):
+                def _step_hpd(carry, idx):
+                    wc_buf, ok_all = carry
+                    hi = _slice_chunk(mats[0], idx)
+                    ci = _slice_chunk(wc_buf, idx)
+                    ai, xi = _form_ai_xi(hi, ci)
+                    a_scale = jnp.max(jnp.abs(ai), axis=(-2, -1))
+                    herm_err = jnp.max(
+                        jnp.abs(ai - jnp.conj(jnp.swapaxes(ai, -1, -2))), axis=(-2, -1),
+                    )
+                    chol = jax.lax.linalg.cholesky(ai, symmetrize_input=True)
+                    diag_l = jnp.real(jnp.diagonal(chol, axis1=-2, axis2=-1))
+                    min_d = jnp.asarray(eff_min_diag, dtype=real_dt) * jnp.sqrt(a_scale)[..., None]
+                    ok_i = (
+                        jnp.all(jnp.isfinite(a_scale) & (a_scale > 0.0) & (herm_err <= tol_rel * a_scale))
+                        & jnp.all(jnp.isfinite(chol))
+                        & jnp.all(diag_l > min_d)
+                    )
+                    y = tri_solve_local(chol, xi, transpose=False, conjugate=False)
+                    sol = tri_solve_local(chol, y, transpose=True, conjugate=is_cpx)
+                    wc_i = jnp.matmul(jnp.matmul(hi, sol), hi)
+                    return (
+                        jax.lax.dynamic_update_slice_in_dim(wc_buf, wc_i, idx, axis=0),
+                        ok_all & ok_i,
+                    ), None
+
+                (wc_out, ok_all), _ = jax.lax.scan(
+                    _step_hpd, (wc_init, jnp.bool_(True)), starts, unroll=1,
+                )
+                return jax.lax.cond(ok_all, lambda _: wc_out, _lu_scan, operand=None)
+
+            def _lu_scan(_):
+                def _step_lu(wc_buf, idx):
+                    hi = _slice_chunk(mats[0], idx)
+                    ci = _slice_chunk(wc_buf, idx)
+                    ai, xi = _form_ai_xi(hi, ci)
+                    sol = solve_local(ai, xi)
+                    wc_i = jnp.matmul(jnp.matmul(hi, sol), hi)
+                    return jax.lax.dynamic_update_slice_in_dim(wc_buf, wc_i, idx, axis=0), None
+
+                wc_out, _ = jax.lax.scan(_step_lu, wc_init, starts, unroll=1)
+                return wc_out
+
+            wc_loc = jax.lax.cond(both_herm, _hpd_scan, _lu_scan, operand=None)
             if has_dchi:
                 dwc_dtype = jnp.result_type(wc_dtype, mats[2].dtype)
                 dwc_init = mats[2] if mats[2].dtype == dwc_dtype else mats[2].astype(dwc_dtype)
 
-                def _step_pair(carry, hi):
-                    idx, wc_buf, dwc_buf = carry
-                    wc_i = _wc_1q(hi, wc_buf[idx])
-                    w_i = wc_i + jnp.matmul(hi, hi)
-                    dwc_i = jnp.matmul(jnp.matmul(w_i, pref_1q * dwc_buf[idx]), w_i)
-                    return (
-                        idx + jnp.int32(1),
-                        wc_buf.at[idx].set(wc_i),
-                        dwc_buf.at[idx].set(dwc_i),
-                    ), None
+                def _step_dwc(dwc_buf, idx):
+                    hi = _slice_chunk(mats[0], idx)
+                    wci = _slice_chunk(wc_loc, idx)
+                    di = _slice_chunk(dwc_buf, idx)
+                    wi = wci + jnp.matmul(hi, hi)
+                    dwc_i = jnp.matmul(jnp.matmul(wi, pref_1q * di), wi)
+                    return jax.lax.dynamic_update_slice_in_dim(dwc_buf, dwc_i, idx, axis=0), None
 
-                (_, wc_loc, dwc_loc), _ = jax.lax.scan(
-                    _step_pair, (jnp.int32(0), wc_init, dwc_init), mats[0], unroll=1,
-                )
+                dwc_loc, _ = jax.lax.scan(_step_dwc, dwc_init, starts, unroll=1)
                 return _to_face((wc_loc, dwc_loc)) if on_face else (wc_loc, dwc_loc)
 
-            def _step_wc(carry, hi):
-                idx, wc_buf = carry
-                wc_i = _wc_1q(hi, wc_buf[idx])
-                return (idx + jnp.int32(1), wc_buf.at[idx].set(wc_i)), None
-
-            (_, wc_loc), _ = jax.lax.scan(
-                _step_wc, (jnp.int32(0), wc_init), mats[0], unroll=1,
-            )
             return _to_face((wc_loc,))[0] if on_face else wc_loc
 
         eye = jnp.eye(n_ext, dtype=mats[0].dtype)
