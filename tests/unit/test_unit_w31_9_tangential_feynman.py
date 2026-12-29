@@ -590,3 +590,252 @@ def test_w31_9_6_stage4_and_stage5_streaming_caching_and_vram():
     assert len(panel_reads) >= 2
     assert "_coll_st.release_host_spill(x_raw)" in st_src
     assert "_coll_st.release_host_spill(y_raw)" in st_src
+
+
+# ===========================================================================
+# 7. Wave 2C Speedup #13a: Zero-H-materialization parity (local + 2x2 face)
+# ===========================================================================
+
+
+@pytest.mark.parametrize("density_gram", [False, True])
+def test_w2c_zero_h_materialization_parity_local_and_2x2_face(density_gram):
+    """Zero-H-materialization matches materialized H (<1e-12) across local and 2x2 face,
+    confluent/repeated roles, inactive padding, and density_gram={False, True}."""
+    from gw.tangential_capacity import _local_eigenplan
+    from gw.tangential_constructor import _face_reduce_even_compact
+    from gw.tangential_execution import face_matmul, face_reduce_decoupled
+    from gw.tangential_pencil import assemble_tangential_pencil, pencil_h_diagonal
+    from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
+    from gw.tangential_reduction import (
+        _local_eigh,
+        _local_matmul,
+        even_density_gram_weights,
+        even_keep_stage,
+        even_members,
+        even_output_stage,
+        reduce_tangential_pencil,
+    )
+
+    jax.config.update("jax_enable_x64", True)
+    mesh = _mesh2x2()
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    rng = np.random.default_rng(202613 + int(density_gram))
+    b_dim, n_out, k_true = 2, 16, 10
+    poles_true = np.geomspace(0.4, 9.5, k_true)
+
+    # Complex Hermitian pole model W(s) = B (s - Lambda)^-1 B^H (general non-TRIM complex B).
+    b_true = (
+        rng.standard_normal((b_dim, n_out, k_true))
+        + 1j * rng.standard_normal((b_dim, n_out, k_true))
+    ) / np.sqrt(n_out)
+
+    def _eval_w(s_val):
+        inv1 = 1.0 / (s_val - poles_true)[None, None, :]
+        inv2 = -inv1 * inv1
+        w = np.einsum("bik,bk,bjk->bij", b_true, inv1[:, 0, :], b_true.conj())
+        dw = np.einsum("bik,bk,bjk->bij", b_true, inv2[:, 0, :], b_true.conj())
+        return w, dw
+
+    m1 = 0.5 * np.einsum("bik,bjk->bij", b_true, b_true.conj())
+    m3 = 0.5 * np.einsum("bik,k,bjk->bij", b_true, poles_true, b_true.conj())
+
+    def _orthonormal_dirs(r_cols):
+        out = np.empty((b_dim, n_out, r_cols), dtype=np.complex128)
+        for bi in range(b_dim):
+            q_bi, _ = np.linalg.qr(
+                rng.standard_normal((n_out, r_cols)) + 1j * rng.standard_normal((n_out, r_cols))
+            )
+            out[bi] = q_bi
+        return out
+
+    # Mix: imaginary-axis node (confluent self-block), repeated confluent role at same s,
+    # complex conjugate line pair (s_line, conj(s_line)), and infinity block with padding!
+    s_im0 = -0.35 + 0.0j
+    s_im1 = -0.35 + 0.0j  # repeated confluent role at identical s!
+    s_line = 0.8 + 0.6j
+    s_conj = np.conj(s_line)
+
+    q_im0 = _orthonormal_dirs(4)
+    q_im1 = _orthonormal_dirs(2)
+    q_line = _orthonormal_dirs(4)
+    w_im0, dw_im0 = _eval_w(s_im0)
+    w_line, dw_line = _eval_w(s_line)
+    w_conj, dw_conj = _eval_w(s_conj)
+
+    o_im0 = np.einsum("bij,bjr->bir", w_im0, q_im0)
+    d_im0 = np.einsum("bij,bjr->bir", dw_im0, q_im0)
+    o_im1 = np.einsum("bij,bjr->bir", w_im0, q_im1)
+    d_im1 = np.einsum("bij,bjr->bir", dw_im0, q_im1)
+    o_line = np.einsum("bij,bjr->bir", w_line, q_line)
+    d_line = np.einsum("bij,bjr->bir", dw_line, q_line)
+    # Conjugate state using O_line as direction (standard production convention)
+    q_conj = o_line
+    o_conj = np.einsum("bij,bjr->bir", w_conj, q_conj)
+    d_conj = np.einsum("bij,bjr->bir", dw_conj, q_conj)
+
+    # Zero-pad 2 trailing finite columns as inactive mesh padding so F = 16 (divisible by 2).
+    q_pad = np.zeros((b_dim, n_out, 2), dtype=np.complex128)
+    states_np = [
+        (s_im0, q_im0, o_im0, d_im0),
+        (s_im1, q_im1, o_im1, d_im1),
+        (s_line, q_line, o_line, d_line),
+        (s_conj, q_conj, o_conj, d_conj),
+        (0.0 + 0.0j, q_pad, q_pad, q_pad),
+    ]
+    qi_np = _orthonormal_dirs(4)
+    m1qi_np = np.einsum("bij,bjr->bir", m1, qi_np)
+    m3qi_np = np.einsum("bij,bjr->bir", m3, qi_np)
+    inf_np = (qi_np, m1qi_np, m3qi_np)
+
+    n_fin = 16
+    r_inf = 4
+    side = n_fin + r_inf
+    active_np = np.ones((b_dim, side), dtype=bool)
+    active_np[:, 14:16] = False  # 2 inactive padding finite cols
+
+    q_all = jnp.asarray(np.concatenate([s[1] for s in states_np], axis=-1))
+    o_all = jnp.asarray(np.concatenate([s[2] for s in states_np], axis=-1))
+    d_all = jnp.asarray(np.concatenate([s[3] for s in states_np], axis=-1))
+    pts_all = jnp.asarray(
+        np.concatenate(
+            [np.broadcast_to(np.complex128(s[0]), (b_dim, s[1].shape[-1])) for s in states_np],
+            axis=-1,
+        )
+    )
+    inf_j = tuple(jnp.asarray(a) for a in inf_np)
+    act_j = jnp.asarray(active_np)
+
+    # 1. Local exact parity: materialized H vs implicit zero-H
+    g_ref, h_ref, o_ref = assemble_tangential_pencil(
+        [(pts_all, q_all, o_all, d_all)], inf_j, matmul=_local_matmul, need_h=True,
+    )
+    # Verify O(n R) diag(H) helper against materialized diag(H)
+    h_diag_imp = pencil_h_diagonal(
+        jnp.real(jnp.diagonal(g_ref, axis1=-2, axis2=-1)),
+        pts_all, q_all, o_all, inf_j[0], inf_j[2],
+    )
+    np.testing.assert_allclose(
+        np.asarray(h_diag_imp),
+        np.asarray(jnp.real(jnp.diagonal(h_ref, axis1=-2, axis2=-1))),
+        rtol=1e-13, atol=1e-13,
+    )
+
+    pw_loc = (
+        even_density_gram_weights(pts_all, (o_all, inf_j[1]), act_j)
+        if density_gram else None
+    )
+    g_imp, h_meta, o_imp = assemble_tangential_pencil(
+        [(pts_all, q_all, o_all, d_all)], inf_j, matmul=_local_matmul,
+        need_h=False, phase_weights=pw_loc,
+    )
+    assert isinstance(h_meta, dict) and h_meta.get("_implicit_h") is True
+    np.testing.assert_allclose(np.asarray(g_imp), np.asarray(g_ref), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.asarray(o_imp), np.asarray(o_ref), rtol=1e-13, atol=1e-13)
+
+    rounding = dict(points=pts_all, derivative_norm=jnp.linalg.norm(d_all, axis=-2), rows=n_out)
+    # Check both reduce_tangential_pencil AND 3-stage (even_members -> even_keep_stage -> even_output_stage)
+    m_ref, d_ref, _ = reduce_tangential_pencil(
+        (g_ref, h_ref, o_ref), act_j, eigh=_local_eigh, matmul=_local_matmul,
+        gates=gates, rounding=rounding, density_gram=density_gram,
+    )
+    m_imp, d_imp, _ = reduce_tangential_pencil(
+        (g_imp, h_meta, o_imp), act_j, eigh=_local_eigh, matmul=_local_matmul,
+        gates=gates, rounding=rounding, density_gram=density_gram,
+    )
+    st_ref = even_members(
+        (g_ref, h_ref, o_ref), act_j, rounding=rounding, density_gram=density_gram, r_inf=r_inf,
+    )
+    st_imp = even_members(
+        (g_imp, h_meta, o_imp), act_j, rounding=rounding, density_gram=density_gram, r_inf=r_inf,
+    )
+    assert "h_eq" in st_ref and "h_eq" not in st_imp
+    np.testing.assert_allclose(
+        np.asarray(st_imp["scale"]), np.asarray(st_ref["scale"]), rtol=1e-13, atol=1e-13,
+    )
+
+    gam_r, u_r = _local_eigh(st_ref["g_eq"])
+    gam_i, u_i = _local_eigh(st_imp["g_eq"])
+    k_ref = even_keep_stage(st_ref, gam_r, u_r, matmul=_local_matmul, gates=gates)
+    k_imp = even_keep_stage(st_imp, gam_i, u_i, matmul=_local_matmul, gates=gates)
+    p_r, rot_r = _local_eigh(k_ref["t"])
+    p_i, rot_i = _local_eigh(k_imp["t"])
+    o3_ref, _, (_, _, ret_ref, _) = even_output_stage(k_ref, p_r, rot_r, matmul=_local_matmul, gates=gates)
+    o3_imp, _, (_, _, ret_imp, _) = even_output_stage(k_imp, p_i, rot_i, matmul=_local_matmul, gates=gates)
+
+    for cand_m, ref_m in ((m_imp, m_ref), (o3_imp, o3_ref)):
+        for bi in range(b_dim):
+            a_c = np.asarray(cand_m[2])[bi]
+            a_r = np.asarray(ref_m[2])[bi]
+            assert int(a_c.sum()) == int(a_r.sum()) == k_true
+            p_c = np.sort(np.asarray(cand_m[1])[bi][a_c])
+            p_r_bi = np.sort(np.asarray(ref_m[1])[bi][a_r])
+            np.testing.assert_allclose(p_c, p_r_bi, rtol=1e-12, atol=1e-12)
+            bc = np.asarray(cand_m[0])[bi][:, a_c]
+            br = np.asarray(ref_m[0])[bi][:, a_r]
+            np.testing.assert_allclose(bc @ bc.conj().T, br @ br.conj().T, rtol=1e-12, atol=1e-12)
+    for m_name in ("M1", "M3"):
+        np.testing.assert_allclose(
+            np.asarray(ret_imp[m_name]), np.asarray(ret_ref[m_name]), rtol=1e-12, atol=1e-12,
+        )
+
+    # 2. 2x2 distributed face parity: _face_reduce_even_compact (zero-H) vs face_reduce_decoupled (H)
+    put_f = lambda a: jax.device_put(jnp.asarray(a), face_sh)
+    # Build packed face states (all 4 active states, width 4/2/4/4 + 2 padded = 16 -> tables).
+    f_states_c = [
+        (s[0], put_f(s[1]), put_f(s[2]), put_f(s[3])) for s in states_np[:4]
+    ]
+    f_states_r = [
+        (s[0], put_f(s[1]), put_f(s[2]), put_f(s[3])) for s in states_np[:4]
+    ]
+    f_inf = tuple(put_f(a) for a in inf_np)
+    order_row = np.array(list(range(14)) + [14, 14], dtype=np.int32)
+    tables = dict(
+        order=np.broadcast_to(order_row[None, :], (b_dim, n_fin)).copy(),
+        points=np.asarray(pts_all),
+        active=active_np.copy(),
+    )
+    plan_side = _local_eigenplan(mesh, side)
+    mm_face = face_matmul(mesh)
+    # Also verify pencil_h_diagonal on 2x2 face directly
+    g_f_ref, h_f_ref, _ = assemble_tangential_pencil(
+        [(pts_all, put_f(np.asarray(q_all)), put_f(np.asarray(o_all)), put_f(np.asarray(d_all)))],
+        f_inf, matmul=mm_face, need_h=True, matrix_sharding=face_sh,
+    )
+    h_diag_f = pencil_h_diagonal(
+        jnp.real(jnp.diagonal(np.asarray(jax.device_get(g_f_ref)), axis1=-2, axis2=-1)),
+        pts_all, put_f(np.asarray(q_all)), put_f(np.asarray(o_all)), f_inf[0], f_inf[2],
+        matrix_sharding=face_sh,
+    )
+    np.testing.assert_allclose(
+        np.asarray(jax.device_get(h_diag_f)),
+        np.real(np.diagonal(np.asarray(jax.device_get(h_f_ref)), axis1=-2, axis2=-1)),
+        rtol=1e-13, atol=1e-13,
+    )
+
+    m_f_cmp, _, _, _, _, r_keep = _face_reduce_even_compact(
+        f_states_c, f_inf, tables,
+        mesh=mesh, eigh_plans=(plan_side, plan_side), width=b_dim,
+        keep_budget=None, carrier=None, density_gram=density_gram,
+        consume_states=True,
+        resolve_ritz_plan=lambda w: (_local_eigenplan(mesh, int(w)), None),
+        min_side=0,
+    )
+    m_f_ref, _, _, _ = face_reduce_decoupled(
+        f_states_r, f_inf, tables,
+        mesh=mesh, eigh_plans=(plan_side, plan_side), width=b_dim,
+        ordered=False, odd_moments=False, keep_budget=None,
+        carrier=None, density_gram=density_gram, consume_states=True,
+    )
+    assert r_keep <= side
+    for bi in range(b_dim):
+        ac = np.asarray(jax.device_get(m_f_cmp[2]))[bi]
+        ar = np.asarray(jax.device_get(m_f_ref[2]))[bi]
+        assert int(ac.sum()) == int(ar.sum()) == k_true
+        pc = np.asarray(jax.device_get(m_f_cmp[1]))[bi][ac]
+        pr = np.asarray(jax.device_get(m_f_ref[1]))[bi][ar]
+        np.testing.assert_allclose(pc, pr, rtol=1e-12, atol=1e-12)
+        bc = np.asarray(jax.device_get(m_f_cmp[0]))[bi][:, ac]
+        br = np.asarray(jax.device_get(m_f_ref[0]))[bi][:, ar]
+        np.testing.assert_allclose(bc @ bc.conj().T, br @ br.conj().T, rtol=1e-12, atol=1e-12)
+

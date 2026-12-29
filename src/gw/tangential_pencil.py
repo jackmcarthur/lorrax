@@ -158,7 +158,115 @@ def _subtract(x, y):
     return x - y
 
 
-def finite_pencil_column(left, right, *, matmul, matrix_sharding=None):
+def _finite_phase_charge_terms(g_sym, a_sym, sa, sb, weights, *, matrix_sharding=None):
+    """Contract ``sum_i w_i (Im(G_ij) Re(H_ij), Re(G_ij) Im(H_ij))`` without materializing ``H_ff``.
+
+    Uses the exact identity ``H_ff_sym = 0.5 * (s_col + conj(s_row)) * G_ff_sym - A_sym``
+    (valid for both non-confluent and confluent blocks, since ``s_col = conj(s_row)`` on
+    confluent entries), keeping ``H_ff`` purely register-resident inside the row reduction.
+    """
+    from lxkit import ordered_psum
+    if matrix_sharding is not None:
+        from jax import shard_map
+        from jax.sharding import PartitionSpec as P
+        face, row, col, rep = P(None, "x", "y"), P(None, "x"), P(None, "y"), P()
+
+        def _local(g_t, a_t, sa_r, sb_c, w_r):
+            s_avg = 0.5 * (sb_c[:, None, :] + jnp.conj(sa_r[:, :, None]))
+            h_t = s_avg * g_t - a_t
+            im_re_loc = jnp.sum(w_r[:, :, None] * (g_t.imag * h_t.real), axis=-2)
+            re_im_loc = jnp.sum(w_r[:, :, None] * (g_t.real * h_t.imag), axis=-2)
+            im_re_y = ordered_psum(im_re_loc, "x")
+            re_im_y = ordered_psum(re_im_loc, "x")
+            return (
+                jax.lax.all_gather(im_re_y, "y", axis=-1, tiled=True),
+                jax.lax.all_gather(re_im_y, "y", axis=-1, tiled=True),
+            )
+
+        return shard_map(
+            _local,
+            mesh=matrix_sharding.mesh,
+            in_specs=(face, face, row, col, row),
+            out_specs=(rep, rep),
+            check_vma=False,
+        )(g_sym, a_sym, sa, sb, weights)
+
+    s_avg = 0.5 * (sb[:, None, :] + jnp.conj(sa[:, :, None]))
+    h_val = s_avg * g_sym - a_sym
+    im_re = jnp.sum(weights[:, :, None] * (g_sym.imag * h_val.real), axis=-2)
+    re_im = jnp.sum(weights[:, :, None] * (g_sym.real * h_val.imag), axis=-2)
+    return im_re, re_im
+
+
+def _infinity_phase_charge_terms(gi, hi, weights, *, matrix_sharding=None):
+    """Contract finite rows ``i`` against infinity columns ``F + k`` via ``G_{i,F+k}=conj(gi_{k,i})``."""
+    from lxkit import ordered_psum
+    if matrix_sharding is not None:
+        from jax import shard_map
+        from jax.sharding import PartitionSpec as P
+        face, col, rep = P(None, "x", "y"), P(None, "y"), P()
+
+        def _local(gi_t, hi_t, w_c):
+            # G_{i,F+k} = conj(gi_{k,i}), H_{i,F+k} = conj(hi_{k,i}) ->
+            # G.imag * H.real = -gi.imag * hi.real, G.real * H.imag = -gi.real * hi.imag.
+            im_re_loc = -jnp.sum(w_c[:, None, :] * (gi_t.imag * hi_t.real), axis=-1)
+            re_im_loc = -jnp.sum(w_c[:, None, :] * (gi_t.real * hi_t.imag), axis=-1)
+            im_re_x = ordered_psum(im_re_loc, "y")
+            re_im_x = ordered_psum(re_im_loc, "y")
+            return (
+                jax.lax.all_gather(im_re_x, "x", axis=-1, tiled=True),
+                jax.lax.all_gather(re_im_x, "x", axis=-1, tiled=True),
+            )
+
+        return shard_map(
+            _local,
+            mesh=matrix_sharding.mesh,
+            in_specs=(face, face, col),
+            out_specs=(rep, rep),
+            check_vma=False,
+        )(gi, hi, weights)
+
+    im_re = -jnp.sum(weights[:, None, :] * (gi.imag * hi.real), axis=-1)
+    re_im = -jnp.sum(weights[:, None, :] * (gi.real * hi.imag), axis=-1)
+    return im_re, re_im
+
+
+def pencil_h_diagonal(g_diag, s, q_f, o_f, qi=None, m3qi=None, *, matrix_sharding=None):
+    """Compute ``diag(H)`` in ``O(n R)`` without materializing the ``R x R`` matrix ``H``.
+
+    Finite columns use ``Re(s_j * diag(G)_j - O_f[:, j]^H Q_f[:, j])``; infinity columns
+    (when ``qi`` and ``m3qi`` are provided) use ``Re(2 * Q_inf[:, k]^H (M_3 Q_inf)[:, k])``.
+    """
+    from lxkit import ordered_psum
+    n_fin = int(q_f.shape[-1])
+    s_b = jnp.broadcast_to(s, (q_f.shape[0], n_fin))
+
+    def _col_inner(left, right):
+        if matrix_sharding is not None:
+            from jax import shard_map
+            from jax.sharding import PartitionSpec as P
+            face, rep = P(None, "x", "y"), P()
+
+            def _loc(l_t, r_t):
+                loc = jnp.sum(jnp.conj(l_t) * r_t, axis=-2)
+                red = ordered_psum(loc, "x")
+                return jax.lax.all_gather(red, "y", axis=-1, tiled=True)
+
+            return shard_map(
+                _loc, mesh=matrix_sharding.mesh, in_specs=(face, face), out_specs=rep, check_vma=False,
+            )(left, right)
+        return jnp.sum(jnp.conj(left) * right, axis=-2)
+
+    oq_diag = _col_inner(o_f, q_f)
+    h_fin = jnp.real(s_b * g_diag[:, :n_fin] - oq_diag)
+    if qi is None or m3qi is None or int(qi.shape[-1]) == 0:
+        return h_fin
+    h_inf = jnp.real(2.0 * _col_inner(qi, m3qi))
+    return jnp.concatenate((h_fin, h_inf), axis=-1)
+
+
+def finite_pencil_column(left, right, *, matmul, matrix_sharding=None, need_h: bool = True,
+                         phase_weights=None):
     """Form one block column of the resolvent-identity pencil.
 
     Parameters
@@ -172,10 +280,14 @@ def finite_pencil_column(left, right, *, matmul, matrix_sharding=None):
         s_b scalar or [b,r], O_b = W(s_b) Q_b and D_b = dW(s_b)/ds Q_b.
     matmul : callable
         Resolved service GEMM; accepts ``transa='C'`` for the adjoint.
+    need_h : bool, optional
+        When ``True`` (default), materializes and returns ``(g, h)``. When
+        ``False``, avoids allocating ``h`` (returning ``(g, phase_terms)`` when
+        ``phase_weights`` is supplied, else ``(g, None)``).
 
     Returns
     -------
-    g, h : arrays
+    g, h : arrays (or ``g, phase_terms_or_none`` when ``need_h=False``)
         [b,R,r] complex128 face tiles. They are X.H X and X.H T X
         blocks for X_b = (s_b-T)^-1 b.H Q_b (algorithm guide, section 4).
     """
@@ -194,6 +306,16 @@ def finite_pencil_column(left, right, *, matmul, matrix_sharding=None):
     # a - a^H would replicate them. Multiply and subtract stay separate programs.
     face = face_sharding(a)
     g = _matrix_layout(on_face(_finite_column_g, face, a, b, derivative, sa, sb), matrix_sharding)
+    if not need_h:
+        if phase_weights is None:
+            return g, None
+        mesh = None if matrix_sharding is None else matrix_sharding.mesh
+        g_sym = _matrix_layout(hermitian_part(g, mesh=mesh), matrix_sharding)
+        a_sym = _matrix_layout(hermitian_part(a, mesh=mesh), matrix_sharding)
+        phase_f = _finite_phase_charge_terms(
+            g_sym, a_sym, sa, sb, phase_weights, matrix_sharding=matrix_sharding,
+        )
+        return g_sym, phase_f
     return g, _matrix_layout(on_face(_subtract, face, on_face(_scale_rows, face, sb, g), a), matrix_sharding)
 
 
@@ -210,25 +332,38 @@ def _finite_column_g(a, b, derivative, sa, sb):
     return jnp.where(confluent, -derivative, (a - b) / safe)
 
 
-def infinity_pencil_column(finite, infinity, *, matmul):
+def infinity_pencil_column(finite, infinity, *, matmul, need_h: bool = True,
+                           phase_weights=None, matrix_sharding=None):
     """Form infinity rows using physical M1 and M3 (guide section 4).
 
     ``finite=(s,Q,O)`` carries [R] or [b,R], [b,n,R], [b,n,R].
     ``infinity=(Q_inf,M1_Q_inf,M3_Q_inf)`` carries three [b,n,r_inf]
     complex128 face panels. Returns G_inf,finite, H_inf,finite,
-    G_inf,inf, H_inf,inf and O_inf. No full moment matrix is retained.
+    G_inf,inf, H_inf,inf and O_inf (with ``H_inf,finite=phase_i_or_none`` and
+    ``H_inf,inf=None`` when ``need_h=False``). No full moment matrix is retained.
     """
     s, q, output = finite
     qi, m1qi, m3qi = infinity
     gi = matmul(qi, output, transa="C")
+    gii = 2 * matmul(qi, m1qi, transa="C")
+    oi = 2 * m1qi
+    if not need_h:
+        if phase_weights is None:
+            return gi, None, gii, None, oi
+        s = jnp.broadcast_to(s, (q.shape[0], q.shape[-1]))
+        hi = gi * s[:, None, :] - 2 * matmul(m1qi, q, transa="C")
+        phase_i = _infinity_phase_charge_terms(
+            gi, hi, phase_weights, matrix_sharding=matrix_sharding,
+        )
+        return gi, phase_i, gii, None, oi
     s = jnp.broadcast_to(s, (q.shape[0], q.shape[-1]))
     hi = gi * s[:, None, :] - 2 * matmul(m1qi, q, transa="C")
-    gii = 2 * matmul(qi, m1qi, transa="C")
     hii = 2 * matmul(qi, m3qi, transa="C")
-    return gi, hi, gii, hii, 2 * m1qi
+    return gi, hi, gii, hii, oi
 
 
-def assemble_tangential_pencil(states, infinity, *, matmul):
+def assemble_tangential_pencil(states, infinity, *, matmul, need_h: bool = True,
+                               phase_weights=None, matrix_sharding=None):
     """Assemble G, H and O from bounded-sample action panels.
 
     ``states`` is an ordered sequence of ``(s,Q,WQ,dWQ)`` tuples, where
@@ -237,22 +372,58 @@ def assemble_tangential_pencil(states, infinity, *, matmul):
     ``infinity`` contains Q_inf, M1 Q_inf, M3 Q_inf [b,n,r_inf].
     Only narrow panels and the dense pencil are resident here; full W
     samples must already have been released by their bounded producer.
+
+    When ``need_h=False``, skips materializing the ``R x R`` matrix ``H`` and
+    returns ``(G, h_meta, O)`` where ``h_meta`` carries only the narrow panels
+    ``(q_f, points, qi, m3qi)`` (and ``phase_terms`` if ``phase_weights`` is
+    supplied for ``density_gram=True``) needed to project ``H_Z = Z_s^H H Z_s``
+    directly inside :func:`gw.tangential_reduction.even_keep_stage`.
     """
-    q = jnp.concatenate([state[1] for state in states], axis=-1)
-    output = jnp.concatenate([state[2] for state in states], axis=-1)
-    derivative = jnp.concatenate([state[3] for state in states], axis=-1)
-    s = jnp.concatenate([jnp.broadcast_to(jnp.asarray(state[0], jnp.complex128),
-                         (state[1].shape[0], state[1].shape[-1]))
-                         for state in states], axis=-1)
+    if len(states) == 1:
+        s_raw, q, output, derivative = states[0]
+        s = jnp.broadcast_to(jnp.asarray(s_raw, jnp.complex128), (q.shape[0], q.shape[-1]))
+    else:
+        q = jnp.concatenate([state[1] for state in states], axis=-1)
+        output = jnp.concatenate([state[2] for state in states], axis=-1)
+        derivative = jnp.concatenate([state[3] for state in states], axis=-1)
+        s = jnp.concatenate([jnp.broadcast_to(jnp.asarray(state[0], jnp.complex128),
+                             (state[1].shape[0], state[1].shape[-1]))
+                             for state in states], axis=-1)
     finite = (s, q, output)
     # All finite columns share three products. The confluent derivative and
     # support coordinates remain column-specific, including repeated roles.
-    g, h = finite_pencil_column(finite, (s, q, output, derivative), matmul=matmul)
-    gi, hi, gii, hii, oi = infinity_pencil_column(finite, infinity, matmul=matmul)
+    g, h = finite_pencil_column(
+        finite, (s, q, output, derivative), matmul=matmul,
+        matrix_sharding=matrix_sharding, need_h=bool(need_h),
+        phase_weights=phase_weights,
+    )
+    gi, hi, gii, hii, oi = infinity_pencil_column(
+        finite, infinity, matmul=matmul, need_h=bool(need_h),
+        phase_weights=phase_weights, matrix_sharding=matrix_sharding,
+    )
+    mesh = None if matrix_sharding is None else matrix_sharding.mesh
+    if not need_h:
+        g_full = _matrix_layout(hermitian_block(g, gi, gii), matrix_sharding)
+        g_full = _matrix_layout(hermitian_part(g_full, mesh=mesh), matrix_sharding)
+        o_full = _matrix_layout(join_columns(output, oi), matrix_sharding)
+        qi, _, m3qi = infinity
+        h_meta = dict(
+            _implicit_h=True,
+            q_f=_matrix_layout(q, matrix_sharding),
+            points=s,
+            qi=_matrix_layout(qi, matrix_sharding),
+            m3qi=_matrix_layout(m3qi, matrix_sharding),
+        )
+        if phase_weights is not None:
+            h_meta["phase_terms"] = (
+                jnp.concatenate((h[0], hi[0]), axis=-1),
+                jnp.concatenate((h[1], hi[1]), axis=-1),
+            )
+        return g_full, h_meta, o_full
     # Face blocks: eager concatenation with the adjoint (y/x) infinity rows and eager
     # a + a^H would return a replicated [b,side,side] G and H on every rank.
     g, h = hermitian_block(g, gi, gii), hermitian_block(h, hi, hii)
-    return hermitian_part(g), hermitian_part(h), join_columns(output, oi)
+    return hermitian_part(g, mesh=mesh), hermitian_part(h, mesh=mesh), join_columns(output, oi)
 
 
 def ordered_infinity_pencil_column(finite, infinity, *, matmul, matrix_sharding=None):

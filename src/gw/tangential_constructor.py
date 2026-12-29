@@ -196,6 +196,8 @@ def _precompile_face_reduce_ahead(
             mesh, True, bool(odd_moments), kb, False, None, carr,
             density_gram=density_gram,
         )
+    elif side >= _COMPACT_EVEN_MIN_SIDE:
+        stage1 = _even_no_h_stage1_program(mesh, density_gram=density_gram)
     else:
         stage1, _, _ = _even_stage_programs(mesh, kb, carr, density_gram=density_gram)
     points_abs = S((w_eff, F), jnp.complex128)
@@ -564,6 +566,40 @@ def _even_max_kept_upper_bound(gamma, *, cut: float, keep_budget: int | None) ->
 
 
 @lru_cache(maxsize=32)
+def _even_no_h_stage1_program(mesh, density_gram: bool = False):
+    """Cached zero-``H``-materialization Stage-1 face program for TRS-even reduction."""
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw.tangential_execution import face_matmul, face_program
+    from gw.tangential_pencil import assemble_tangential_pencil
+    from gw.tangential_reduction import even_density_gram_weights, even_members
+
+    mm = face_matmul(mesh)
+    ms = NamedSharding(mesh, P(None, "x", "y"))
+
+    def stage1(points, active, q, o, d, infinity):
+        phase_w = (
+            even_density_gram_weights(points, (o, infinity[1]), active)
+            if density_gram else None
+        )
+        pencil = assemble_tangential_pencil(
+            [(points, q, o, d)], infinity, matmul=mm,
+            need_h=False, phase_weights=phase_w, matrix_sharding=ms,
+        )
+        rounding = dict(
+            points=points,
+            derivative_norm=jnp.linalg.norm(d, axis=-2),
+            rows=int(q.shape[-2]),
+        )
+        return even_members(
+            pencil, active, rounding=rounding, matrix_sharding=ms,
+            density_gram=density_gram, r_inf=int(infinity[0].shape[-1]),
+        )
+
+    return face_program(stage1, mesh, outputs="mixed")
+
+
+@lru_cache(maxsize=32)
 def _even_compact_stage2_program(mesh, keep_budget, carrier, compact_width: int, density_gram: bool = False):
     """Cached pure-GEMM Stage-2 face program compacting active Ritz columns to ``compact_width``."""
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -674,7 +710,8 @@ def _face_reduce_even_compact(
     inf_arg = tuple(infinity)
     cut = gates["normalized_gram_keep"]["threshold"]
 
-    stage1, stage2_full, stage3 = _even_stage_programs(mesh, kb, carr, density_gram=density_gram)
+    _, stage2_full, stage3 = _even_stage_programs(mesh, kb, carr, density_gram=density_gram)
+    stage1 = _even_no_h_stage1_program(mesh, density_gram=density_gram)
 
     def members(points, order, active, qs, os_, ds, inf_in):
         q, o, d = pack_panels((qs, os_, ds), order, widths, mesh_xy=mesh, layout="face")
@@ -701,9 +738,11 @@ def _face_reduce_even_compact(
 
     gram_plan, ritz_plan = eigh_plans
     with timing.section("decoupled.eigh_gram"):
-        # Zero-tax Tier-1 mandate: park {h_eq, output_eq, g_inf} on host ONLY when
+        # Zero-tax Tier-1 mandate: park stage intermediates on host ONLY when
         # keeping them resident alongside symmetrized g_eq + eigh_gram exceeds live room.
-        park_keys = tuple(k for k in ("h_eq", "output_eq", "g_inf") if k in stage)
+        park_keys = tuple(
+            k for k in ("h_eq", "output_eq", "g_inf", "q_f", "qi", "m3qi") if k in stage
+        )
         need_park = False
         if park_keys and distrib_la.mesh_platform(mesh) != "CPU":
             from lxkit import memory as _lx_mem

@@ -1002,18 +1002,11 @@ def _multiplet_traces(node, strength, live, *quantities):
                                group, num_segments=node.size)[group].T
 
 
-def _phase_charge_power(gram, hamiltonian, charge, node, live):
-    """Squared output of a Hermite state after each measured resolvent phase (W 8.2).
-
-    One parent: G=X.H X and H=X.H T X [R,R] in the local or face layout,
-    charge=||CX_j||, node=s_j in Ry², and live [R]. At a complex node a the
-    measured incident Q rows are orthogonal. Replacing their output by
-    Q.H C (T-a)/(T-conj(a)) X changes the squared norm for each row i by
-    4 Im(a) Im(G_ij conj(H_ij)) / ||Q_i||². Average by sites, not columns.
-    """
+def _phase_charge_weights(charge, node, live, *, q_norm2=None):
+    """Row mask and weights for :func:`_phase_charge_power` (independent of ``G`` and ``H``)."""
     # The positive line acts on unit right singular vectors. Its conjugate
-    # acts on WQ, whose squared norm equals ||W.H WQ|| for each singular vector.
-    incident_norm2 = jnp.where(node.imag < 0, charge, 1.)
+    # acts on WQ (whose squared norm equals ||W.H WQ|| = charge) or conj(Q) (unit norm).
+    incident_norm2 = jnp.where(node.imag < 0, charge, 1.) if q_norm2 is None else q_norm2
     measured = live & jnp.isfinite(node) & (node.imag != 0) & (incident_norm2 > 0)
     # Packed per-site panels have a physical prefix and may contain inert columns.
     # Compare with the preceding measured row, skipping any intervening padding.
@@ -1023,12 +1016,49 @@ def _phase_charge_power(gram, hamiltonian, charge, node, live):
     first = (previous < 0) | (node != node[jnp.maximum(previous, 0)])
     count = jnp.maximum(1, jnp.sum(measured & first))
     weight = jnp.where(measured, 4 * node.imag / jnp.where(measured, incident_norm2, 1.), 0.) / count
-    # Two row contractions of the existing G and H. Each face reduces along
-    # its sharded row axis; no additional matrix product or excitation basis.
-    def contract(left, right):
-        return jnp.sum(jnp.where(measured[:, None], weight[:, None] * left * right, 0.), axis=0)
-    im_re = contract(gram.imag, hamiltonian.real)
-    re_im = contract(gram.real, hamiltonian.imag)
+    return measured, weight
+
+
+def even_density_gram_weights(points, output_panels, active_columns, *, q_norm2=None):
+    """Precompute ``[b, F]`` float64 row weights for zero-``H`` ``density_gram=True`` assembly."""
+    o_f, m1qi = output_panels
+    n_fin = int(o_f.shape[-1])
+    out_norm_f = jnp.linalg.norm(o_f, axis=-2)
+    out_norm_i = jnp.linalg.norm(2.0 * m1qi, axis=-2)
+    output_norm = jnp.concatenate((out_norm_f, out_norm_i), axis=-1)
+    side = int(active_columns.shape[-1])
+    pts_full = jnp.pad(points, ((0, 0), (0, side - n_fin)), constant_values=jnp.inf)
+
+    def _one(charge, node, live, qn2):
+        _, w = _phase_charge_weights(charge, node, live, q_norm2=qn2)
+        return w[:n_fin]
+
+    if q_norm2 is None:
+        return jax.vmap(lambda c, n, l: _one(c, n, l, None))(output_norm, pts_full, active_columns)
+    qn2_full = jnp.pad(q_norm2, ((0, 0), (0, side - n_fin)), constant_values=1.0)
+    return jax.vmap(_one)(output_norm, pts_full, active_columns, qn2_full)
+
+
+def _phase_charge_power(gram, hamiltonian, charge, node, live, *, phase_terms=None, q_norm2=None):
+    """Squared output of a Hermite state after each measured resolvent phase (W 8.2).
+
+    One parent: G=X.H X and H=X.H T X [R,R] in the local or face layout,
+    charge=||CX_j||, node=s_j in Ry², and live [R]. At a complex node a the
+    measured incident Q rows are orthogonal. Replacing their output by
+    Q.H C (T-a)/(T-conj(a)) X changes the squared norm for each row i by
+    4 Im(a) Im(G_ij conj(H_ij)) / ||Q_i||². Average by sites, not columns.
+    When ``phase_terms=(im_re, re_im)`` is supplied, skips reading ``gram``/``hamiltonian``.
+    """
+    if phase_terms is not None:
+        im_re, re_im = phase_terms
+    else:
+        measured, weight = _phase_charge_weights(charge, node, live, q_norm2=q_norm2)
+        # Two row contractions of the existing G and H. Each face reduces along
+        # its sharded row axis; no additional matrix product or excitation basis.
+        def contract(left, right):
+            return jnp.sum(jnp.where(measured[:, None], weight[:, None] * left * right, 0.), axis=0)
+        im_re = contract(gram.imag, hamiltonian.real)
+        re_im = contract(gram.real, hamiltonian.imag)
     power = charge**2 + (im_re - re_im)
     # Only a rounding-sized negative squared norm can be zeroed. Larger defects
     # propagate to the existing native Gram-validity check.
@@ -1036,19 +1066,22 @@ def _phase_charge_power(gram, hamiltonian, charge, node, live):
     return jnp.where(live, jnp.where(power >= -tolerance, jnp.maximum(0., power), jnp.nan), 0.)
 
 
-def _density_gram_scale(gram, hamiltonian, diagonal, output_norm, points, active):
+def _density_gram_scale(gram, hamiltonian, diagonal, output_norm, points, active, *,
+                        phase_terms=None, q_norm2=None):
     """Reciprocal Hermite column scales from the phase-averaged charge (W 8.2).
 
-    G,H [b,R,R] remain in the pencil layout. The [b,R] scales are constant
-    within each measured singular multiplet, with total Gram trace equal to
-    the number of active columns. Finite points [b,F] omit the infinity block.
+    G,H [b,R,R] remain in the pencil layout (or None when ``phase_terms`` is supplied).
+    The [b,R] scales are constant within each measured singular multiplet, with total Gram
+    trace equal to the number of active columns. Finite points [b,F] omit the infinity block.
     """
     side = diagonal.shape[-1]
-    points = jnp.pad(points, ((0, 0), (0, side-points.shape[-1])), constant_values=jnp.inf)
+    points = jnp.pad(points, ((0, 0), (0, side - points.shape[-1])), constant_values=jnp.inf)
 
-    def parent(g, h, norm2, charge, node, live):
-        observed = _phase_charge_power(g, h, charge, node, live)
-        singular = jnp.where(node.imag < 0, jnp.sqrt(charge), charge)
+    def _finish(observed, norm2, charge, node, live, qn2):
+        if qn2 is None:
+            singular = jnp.where(node.imag < 0, jnp.sqrt(charge), charge)
+        else:
+            singular = charge / jnp.sqrt(jnp.where(qn2 > 0, qn2, 1.0))
         count, trace, strength = _multiplet_traces(node, singular, live, norm2, observed)
         safe = jnp.where(trace > 0, trace, 1.)
         unit_scale = jnp.sqrt(count) / jnp.sqrt(safe)
@@ -1057,7 +1090,85 @@ def _density_gram_scale(gram, hamiltonian, diagonal, output_norm, points, active
         relative = weight / jnp.where(mean == 0., 1., mean)
         return unit_scale * jnp.sqrt(jnp.where(mean == 0., 1., relative))
 
+    if phase_terms is not None:
+        im_re_all, re_im_all = phase_terms
+        if q_norm2 is None:
+            return jax.vmap(
+                lambda im_r, re_i, n2, ch, nd, lv: _finish(
+                    _phase_charge_power(None, None, ch, nd, lv, phase_terms=(im_r, re_i)),
+                    n2, ch, nd, lv, None,
+                )
+            )(im_re_all, re_im_all, diagonal, output_norm, points, active)
+        qn2_full = jnp.pad(q_norm2, ((0, 0), (0, side - q_norm2.shape[-1])), constant_values=1.0)
+        return jax.vmap(
+            lambda im_r, re_i, n2, ch, nd, lv, qn2: _finish(
+                _phase_charge_power(None, None, ch, nd, lv, phase_terms=(im_r, re_i), q_norm2=qn2),
+                n2, ch, nd, lv, qn2,
+            )
+        )(im_re_all, re_im_all, diagonal, output_norm, points, active, qn2_full)
+
+    def parent(g, h, norm2, charge, node, live):
+        observed = _phase_charge_power(g, h, charge, node, live)
+        return _finish(observed, norm2, charge, node, live, None)
+
     return jax.vmap(parent)(gram, hamiltonian, diagonal, output_norm, points, active)
+
+
+def _project_implicit_h(
+    gz,
+    z,
+    scale,
+    output_eq,
+    o_z,
+    *,
+    q_f,
+    h_points,
+    g_inf,
+    qi,
+    m3qi,
+    matmul,
+    matrix_sharding=None,
+):
+    """Project ``H_Z = Z^H H_eq Z = Z_s^H H Z_s`` without materializing the ``R x R`` matrix ``H``.
+
+    Uses the exact resolvent-pencil identities:
+      ``H_ff = G_ff D_s - O_f^H Q_f``
+      ``H_{inf, f} = G_{inf, f} D_s - O_inf^H Q_f``
+      ``H_{inf, inf} = 2 Q_inf^H (M_3 Q_inf)``
+    with ``G_eq Z = S (G Z_s)`` (already computed from ``(G_eq Z_0) C``) so no ``1/scale``
+    division and no ``R x R`` ``H`` allocation ever occur.
+    """
+    side = int(z.shape[-2])
+    n_fin = int(q_f.shape[-1])
+    r_inf = side - n_fin
+    scale_f = scale[:, :n_fin]
+    z_f = _matrix_layout(z[:, :n_fin, :], matrix_sharding)
+    gz_f = _matrix_layout(gz[:, :n_fin, :], matrix_sharding)
+    z_sf = _matrix_layout(z_f * scale_f[:, :, None], matrix_sharding)
+    safe_pts = jnp.where(scale_f > 0, h_points, jnp.zeros((), dtype=h_points.dtype))
+    ds_z_f = _matrix_layout(z_f * safe_pts[:, :, None], matrix_sharding)
+    q_f_z = _matrix_layout(matmul(q_f, z_sf), matrix_sharding)
+    if r_inf > 0:
+        scale_i = scale[:, n_fin:]
+        z_i = _matrix_layout(z[:, n_fin:, :], matrix_sharding)
+        z_si = _matrix_layout(z_i * scale_i[:, :, None], matrix_sharding)
+        g_f_inf = _matrix_layout(g_inf[:, :n_fin, :], matrix_sharding)
+        v_inf = _matrix_layout(matmul(g_f_inf, z_si), matrix_sharding)
+        lhs_g = _matrix_layout(gz_f + v_inf * scale_f[:, :, None], matrix_sharding)
+        o_inf_eq = _matrix_layout(output_eq[:, :, n_fin:], matrix_sharding)
+        o_inf_z = _matrix_layout(matmul(o_inf_eq, z_i), matrix_sharding)
+        lhs_o = _matrix_layout(o_z + o_inf_z, matrix_sharding)
+        qi_z = _matrix_layout(matmul(qi, z_si), matrix_sharding)
+        m3qi_z = _matrix_layout(matmul(m3qi, z_si), matrix_sharding)
+        term_ii = 2.0 * matmul(qi_z, m3qi_z, transa="C")
+    else:
+        lhs_g = gz_f
+        lhs_o = o_z
+        term_ii = 0.0
+    term_g = matmul(lhs_g, ds_z_f, transa="C")
+    term_oq = matmul(lhs_o, q_f_z, transa="C")
+    mesh = None if matrix_sharding is None else matrix_sharding.mesh
+    return _matrix_layout(hermitian_part(term_g - term_oq + term_ii, mesh=mesh), matrix_sharding)
 
 
 def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, keep_budget=None,
@@ -1108,8 +1219,9 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
         Returned for retained-space diagnostics, never a frozen SC basis.
     """
     g, h, output = pencil
+    implicit_h = isinstance(h, dict) and bool(h.get("_implicit_h", False))
     mesh = _face_mesh_for(g, matrix_sharding)
-    if mesh is not None and int(g.shape[0]) >= 1 and compact_width is None:
+    if mesh is not None and int(g.shape[0]) >= 1 and compact_width is None and not implicit_h:
         plan = _local_batch_plan(eigh, mesh)
         if plan is not None:
             px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
@@ -1158,9 +1270,21 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     scale = jnp.where(active_columns,
                       1 / jnp.sqrt(jnp.where(diagonal > 0, diagonal, 1)), 0)
     if density_gram:
-        scale = _density_gram_scale(g, h, diagonal, output_norm, rounding["points"], active_columns)
+        if implicit_h:
+            scale = _density_gram_scale(
+                None, None, diagonal, output_norm, rounding["points"], active_columns,
+                phase_terms=h["phase_terms"], q_norm2=h.get("q_norm2"),
+            )
+        else:
+            scale = _density_gram_scale(g, h, diagonal, output_norm, rounding["points"], active_columns)
+    g_inf_imp = None
+    if implicit_h:
+        r_inf_imp = int(g.shape[-1]) - int(h["q_f"].shape[-1])
+        if r_inf_imp > 0:
+            g_inf_imp = _matrix_layout(g[..., -r_inf_imp:], matrix_sharding)
     g = scale[:, :, None] * g * scale[:, None, :]
-    h = scale[:, :, None] * h * scale[:, None, :]
+    if not implicit_h:
+        h = scale[:, :, None] * h * scale[:, None, :]
     output = output * scale[:, None, :]
     # Checked on the columns the keep cut below can retain (check what you use).
     gamma, u = eigh(hermitian_part(g), cut=gates["normalized_gram_keep"]["threshold"])
@@ -1202,7 +1326,8 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
                        matrix_sharding)
     del u
 
-    metric = matmul(z, matmul(g, z), transa="C")
+    gz0 = matmul(g, z)
+    metric = matmul(z, gz0, transa="C")
     del g
     null_identity = diagonal_like(~kept, metric)
     correction, metric_ok, metric_diagnostics, corrected_metric = _metric_inverse_root(
@@ -1211,13 +1336,26 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
         return_corrected=True)
     metric_ok = metric_ok & no_lost_kept
     z = matmul(z, correction) * kept[:, None, :]
-    del correction
     metric = _matrix_layout(
         (corrected_metric - null_identity) * kept[:, :, None] * kept[:, None, :],
         matrix_sharding,
     )
     del corrected_metric
-    t = hermitian_part(matmul(z, matmul(h, z), transa="C"))
+    if implicit_h:
+        gz = _matrix_layout(matmul(gz0, correction) * kept[:, None, :], matrix_sharding)
+        del gz0, correction
+        o_z = _matrix_layout(matmul(output, z), matrix_sharding)
+        t = _project_implicit_h(
+            gz, z, scale, output, o_z,
+            q_f=h["q_f"], h_points=h["points"],
+            g_inf=g_inf_imp, qi=h.get("qi"), m3qi=h.get("m3qi"),
+            matmul=matmul, matrix_sharding=matrix_sharding,
+        )
+        del gz
+    else:
+        del gz0, correction
+        o_z = None
+        t = hermitian_part(matmul(z, matmul(h, z), transa="C"))
     # The norm puts the inert spectrum strictly below every physical Ritz
     # value, including negative physical values which must reach zero policy.
     # The inert rows take DISTINCT sentinels in [s, 2s), s = -(||t||_F + 1), as
@@ -1237,8 +1375,11 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
                         & jnp.all(jnp.isfinite(rotation), axis=(-2, -1)))
     active = jnp.arange(width)[None, :] >= width - count[:, None]
     coefficients = matmul(z, rotation) * active[:, None, :]
+    if o_z is not None:
+        b = matmul(o_z, rotation * active[:, None, :]) * active[:, None, :]
+    else:
+        b = matmul(output, coefficients) * active[:, None, :]
     del z, rotation
-    b = matmul(output, coefficients) * active[:, None, :]
     poles = jnp.where(active, poles, 1.0)
     wanted_metric = diagonal_like(kept, metric)
     diagnostics = {
@@ -1263,8 +1404,15 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
 
 def even_members(pencil, active_columns, *, rounding=None, matrix_sharding=None,
                  density_gram=False, r_inf=0):
-    """Stage 1 (TRS-even): equilibrate (G, H, O); ``g_eq`` goes to the first eigh."""
+    """Stage 1 (TRS-even): equilibrate (G, H, O); ``g_eq`` goes to the first eigh.
+
+    When ``pencil[1]`` is an implicit-``H`` metadata dict from
+    ``assemble_tangential_pencil(..., need_h=False)``, ``h_eq`` is never allocated;
+    only the narrow panels ``(q_f, h_points, qi, m3qi, g_inf)`` are forwarded to
+    :func:`even_keep_stage`.
+    """
     g, h, output = pencil
+    implicit_h = isinstance(h, dict) and bool(h.get("_implicit_h", False))
     output_norm = None if rounding is None else jnp.linalg.norm(output, axis=-2)
     diagonal = _face_diagonal_real(g, matrix_sharding)
     diagonal_ok = jnp.all(jnp.where(active_columns,
@@ -1273,7 +1421,13 @@ def even_members(pencil, active_columns, *, rounding=None, matrix_sharding=None,
     scale = jnp.where(active_columns,
                       1 / jnp.sqrt(jnp.where(diagonal > 0, diagonal, 1)), 0)
     if density_gram:
-        scale = _density_gram_scale(g, h, diagonal, output_norm, rounding["points"], active_columns)
+        if implicit_h:
+            scale = _density_gram_scale(
+                None, None, diagonal, output_norm, rounding["points"], active_columns,
+                phase_terms=h["phase_terms"], q_norm2=h.get("q_norm2"),
+            )
+        else:
+            scale = _density_gram_scale(g, h, diagonal, output_norm, rounding["points"], active_columns)
     rounding_bound = (
         jnp.zeros(diagonal.shape[:1], dtype=diagonal.dtype) if rounding is None
         else gram_rounding_floor(scale, rounding, output_norm,
@@ -1282,21 +1436,31 @@ def even_members(pencil, active_columns, *, rounding=None, matrix_sharding=None,
     )
     out = dict(
         g_eq=_matrix_layout(scale[:, :, None] * g * scale[:, None, :], matrix_sharding),
-        h_eq=_matrix_layout(scale[:, :, None] * h * scale[:, None, :], matrix_sharding),
         output_eq=_matrix_layout(output * scale[:, None, :], matrix_sharding),
         scale=scale,
         diagonal_ok=diagonal_ok,
         rounding_bound=rounding_bound,
     )
-    if int(r_inf) > 0:
-        out["g_inf"] = _matrix_layout(g[..., -int(r_inf):], matrix_sharding)
+    eff_r_inf = int(r_inf)
+    if implicit_h:
+        out["q_f"] = _matrix_layout(h["q_f"], matrix_sharding)
+        out["h_points"] = h["points"]
+        eff_r_inf = max(eff_r_inf, int(g.shape[-1]) - int(h["q_f"].shape[-1]))
+        if eff_r_inf > 0:
+            out["qi"] = _matrix_layout(h["qi"], matrix_sharding)
+            out["m3qi"] = _matrix_layout(h["m3qi"], matrix_sharding)
+    else:
+        out["h_eq"] = _matrix_layout(scale[:, :, None] * h * scale[:, None, :], matrix_sharding)
+    if eff_r_inf > 0:
+        out["g_inf"] = _matrix_layout(g[..., -eff_r_inf:], matrix_sharding)
     return out
 
 
 def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
                     matrix_sharding=None, carrier=None, compact_width=None):
     """Stage 2 (TRS-even): normalized-Gram keep cut, metric correction, and Ritz matrix ``t``."""
-    g_eq, h_eq, output_eq = stage["g_eq"], stage["h_eq"], stage["output_eq"]
+    g_eq, output_eq = stage["g_eq"], stage["output_eq"]
+    has_h_eq = "h_eq" in stage
     scale = stage["scale"]
     gram_eigh_finite = jnp.all(jnp.isfinite(gamma), axis=-1) & jnp.all(jnp.isfinite(u), axis=(-2, -1))
     largest = gamma[:, -1]
@@ -1334,7 +1498,8 @@ def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
     z = _matrix_layout(u[..., -width:] * (kept / jnp.sqrt(jnp.where(kept, values, 1)))[:, None, :],
                        matrix_sharding)
     del u
-    metric = matmul(z, matmul(g_eq, z), transa="C")
+    gz0 = matmul(g_eq, z)
+    metric = matmul(z, gz0, transa="C")
     del g_eq
     null_identity = diagonal_like(~kept, metric)
     correction, metric_ok, metric_diagnostics, corrected_metric = _metric_inverse_root(
@@ -1343,20 +1508,32 @@ def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
         return_corrected=True)
     metric_ok = metric_ok & no_lost_kept
     z = matmul(z, correction) * kept[:, None, :]
-    del correction
     metric = _matrix_layout(
         (corrected_metric - null_identity) * kept[:, :, None] * kept[:, None, :],
         matrix_sharding,
     )
     del corrected_metric
-    h_z = matmul(z, matmul(h_eq, z), transa="C")
-    t_phys = hermitian_part(h_z)
+    o_z = _matrix_layout(matmul(output_eq, z), matrix_sharding)
+    if has_h_eq:
+        del gz0, correction
+        h_z = matmul(z, matmul(stage["h_eq"], z), transa="C")
+        t_phys = hermitian_part(h_z)
+    else:
+        gz = _matrix_layout(matmul(gz0, correction) * kept[:, None, :], matrix_sharding)
+        del gz0, correction
+        h_z = _project_implicit_h(
+            gz, z, scale, output_eq, o_z,
+            q_f=stage["q_f"], h_points=stage["h_points"],
+            g_inf=stage.get("g_inf"), qi=stage.get("qi"), m3qi=stage.get("m3qi"),
+            matmul=matmul, matrix_sharding=matrix_sharding,
+        )
+        del gz
+        t_phys = h_z
     sentinel = -(jnp.linalg.norm(t_phys, axis=(-2, -1)) + 1)
     spread = 1 + jnp.arange(side - width, side, dtype=sentinel.dtype) / side
     t = _matrix_layout(t_phys + null_identity * (sentinel[:, None] * spread[None, :])[:, None, :],
                        matrix_sharding)
     del null_identity
-    o_z = _matrix_layout(matmul(output_eq, z), matrix_sharding)
     wanted_metric = diagonal_like(kept, metric)
     retained_metric_relative = (
         jnp.maximum(
