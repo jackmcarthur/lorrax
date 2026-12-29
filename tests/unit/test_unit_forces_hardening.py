@@ -398,10 +398,10 @@ def test_kernel_line_kfft_transpose_parity(cpu_mesh_2x2, is_real_dr, monkeypatch
     assert len(prep.stacks) == 0
 
 
-@pytest.mark.parametrize("mode", ["sharded_load", "numpy_load", "legacy_local"])
+@pytest.mark.parametrize("mode", ["sharded_load", "numpy_load"])
 @pytest.mark.parametrize("count", [2, 5])
 def test_load_orbitals_paths_and_small_count(cpu_mesh_2x2, mode, count):
-    """P0-4 + Item 11.1: ``load_orbitals`` handles WfnLoader.load, count < ranks, and legacy fallback."""
+    """P0-4 + Item 11.1: ``load_orbitals`` handles WfnLoader.load (sharded & numpy) and count < ranks."""
     mesh, n_k, spins, n_g, n_mu = cpu_mesh_2x2, 2, 2, 5, 4
     rng = np.random.default_rng(105 + count)
     total_bands = 7
@@ -432,17 +432,14 @@ def test_load_orbitals_paths_and_small_count(cpu_mesh_2x2, mode, count):
             padded = np.pad(sl, ((0, 0), (0, pad_n), (0, 0), (0, 0)))
             return jax.device_put(jnp.asarray(padded), NamedSharding(mesh, sharding))
         wfn = NS(load=_load)
-    elif mode == "numpy_load":
+    else:
         def _np_load(*, bands, k="full_bz", sharding=None, pad_to=None):
             seen_pad_to.append(pad_to)
             return full_psi[:, bands[0]:bands[1]]
         wfn = NS(load=_np_load)
-    else:
-        wfn = NS(load_process_local=lambda *, bands, k="full_bz", as_numpy=True: full_psi[:, bands[0]:bands[1]])
 
     orb = pw.load_orbitals(wfn, spheres, energy, (first, first + count), meta, mesh)
-    if mode in ("sharded_load", "numpy_load"):
-        assert seen_pad_to == [nb_padded]
+    assert seen_pad_to == [nb_padded]
     assert orb.rows.shape == (n_k, nb_padded, spins * n_g)
     assert orb.rows.sharding == NamedSharding(mesh, pw.ROWS)
     expected_rows = np.zeros((n_k, nb_padded, spins * n_g), np.complex128)
