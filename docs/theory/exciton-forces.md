@@ -268,6 +268,10 @@ gap open with a potential in the empty site (`energy_pseudo_dir`). The reference
 
 Single excitons that cross within the step have no such reference; compare sums over them.
 
+**The DFT start.** One-shot GW keeps the density and the orbitals of the DFT run, and with them the slopes. The same cell from a start without any potential, $\mathrm{S}_2^{2-}$
+[filled by hand](../how-to/forces.md#no-gap): the exciton forces change by 18 % rms, their part along the path by 16 % at the beginning and 7 % at the end, the stretch of S–S at the end by 25 %. The lowest
+exciton at the end is 0.42 eV then, against 0.18 eV; QSGW and BSE give 0.75 and 0.81 eV from the two starts. This is larger than the error of the derivative, so quote it with the forces.
+
 ## 7 What is missing {#missing}
 
 * **Coherences between excitons.** A mixture has probabilities only. During a light pulse, $\langle\mathcal S\vert dH_{\rm BSE}\vert\mathcal S'\rangle$ would add
