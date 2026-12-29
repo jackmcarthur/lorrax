@@ -209,14 +209,42 @@ the heads out for an exciton, value and slope.
 **Degenerate excitons**, for example those of two valleys, have one defined slope, that of their sum. Give them equal weights;
 the BSE run warns otherwise.
 
-## 6 What is missing {#missing}
+## 6 Excitons between quasiparticle states {#active}
+
+Sections 1 to 5 give every band its own GW energy. A one-shot GW run also writes the whole matrix $H^{QP}_{ij}$ between the bands of its $\Sigma$ window, and the BSE with
+`qp_rotations_file` takes its eigenstates $\vert n'\rangle=\sum_iU_{in'}\vert i\rangle$. Then an orbital of the DFT run with a wrong shape is put right by the mixing, and the result
+depends much less on the DFT start. The energy of the exciton is
+
+$$
+\Omega={\rm Tr}[\rho\,H^{QP}]+\langle\mathcal S\vert K_{eh}\vert\mathcal S\rangle,\qquad
+\rho=\sum_{m'n'}\vert m'\rangle P_{m'n'}\langle n'\vert=\sum_ap_a\vert a\rangle\langle a\vert ,
+\tag{EF 10}
+$$
+
+with the whole matrix $P$ of (EF 8), electrons positive and holes negative. Few of its eigenstates $\vert a\rangle$ have a weight.
+
+**What follows the atoms.** $\Omega$ depends on the orbitals through the space of the bands of the window, because $H^{QP}$ is diagonalized in it, and on the operators.
+
+* A rotation of the bands inside the window changes nothing. Inside the exciton's own electrons, or holes, the amplitude $A$ is stationary. So the derivative of the
+  rotation is never needed.
+* Bands of the window mix with bands outside: $\vert di\rangle=\sum_{m\ {\rm outside}}\vert m\rangle\langle m\vert dH\vert i\rangle/(\varepsilon_i-\varepsilon_m)$, stored and omitted ones as in
+  [section 4](#following).
+* $H^{QP}$ changes as an operator: the states $\vert a\rangle$ with the weights $p_a$ take the place of the carriers of section 1, and $\Sigma_c$ is read at
+  $\langle a\vert H\vert a\rangle$.
+* Exchange and attraction mix $n'$ with quasiparticle states that the exciton does not contain, further up or across the gap. That is first order in
+  $\langle m'\vert\kappa_{n'}\rangle/(E_{n'}-E_{m'})$, and $dH^{QP}$ is taken as $dH$ there.
+
+**Approximations.** The omitted bands see only the diagonal of $\rho$ between bands. LorraX's matrix is $\frac12[\Sigma_{ij}(\varepsilon_i)+\Sigma_{ij}(\varepsilon_j)]$, not $\Sigma$ at
+$\langle a\vert H\vert a\rangle$. Both make the energy of the force pass differ a little from that of the BSE run; rank 0 prints the two.
+
+## 7 What is missing {#missing}
 
 * **Coherences between excitons.** A mixture has probabilities only. During a light pulse, $\langle\mathcal S\vert dH_{\rm BSE}\vert\mathcal S'\rangle$ would add
   terms that oscillate with $\Omega_{\mathcal S}-\Omega_{\mathcal S'}$.
 * **The full BSE** (`full_bse`), a pair momentum $Q\ne0$, and a finer k grid for the BSE (`kgrid_fine`).
 * **The ground state.** The file holds only what the excitation adds to its forces.
 
-## 7 Accuracy {#accuracy}
+## 8 Accuracy {#accuracy}
 
 Cells with displaced atoms, against the derivative of the same energy by finite differences.
 
@@ -266,7 +294,7 @@ States deeper than $0.75\,E_{\rm gap}$ use the points next to the real axis. Wit
 the largest error is 3.8 % and the rms error 13 meV/bohr. A 16-atom GaAs cell with two holes 3 eV deep and an electron, folded from the 2-atom one and with
 its atoms in another order, gives the force of the small cell on every atom to 0.04 %.
 
-## 8 Limits {#limits}
+## 9 Limits {#limits}
 
 The [limits of the backward pass](rpa-forces.md#limits), and:
 
