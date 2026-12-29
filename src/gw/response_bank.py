@@ -2952,9 +2952,13 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
     def line_selector(execution, width, room):
         if vertex is None:
             from .tangential_directions import charge_line_selection
-            return charge_line_selection(meta, mesh_xy=mesh_xy, ordered=ordered,
-                                         execution=execution, nq=width,
-                                         eigh_backend=face_eigh_backend, room=room)
+            all_trim = all(_self_negative(int(q), meta) for q in qids)
+            return charge_line_selection(
+                meta, mesh_xy=mesh_xy, ordered=ordered,
+                execution=execution, nq=width,
+                eigh_backend=face_eigh_backend, room=room,
+                symmetric_complex=(not ordered) and all_trim,
+            )
         from .tangential_sectors import sector_line_selection
         return sector_line_selection(bank_io, meta, mesh_xy=mesh_xy, execution=execution, nq=width,
                                      eigh_backend=face_eigh_backend, room=room)
@@ -4284,6 +4288,28 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 else 0.0
             )
             _est_dyson_peak = _f_dyson + max(_dyson_peak_body, _line_peak_body)
+            _line_conj_dir = None
+            if _group_has_line and vertex is None:
+                _sel_eff = (
+                    line_selections.get(line_width, selection)
+                    if line_width is not None else selection
+                )
+                _use_conj_q = bool(
+                    _sel_eff is not None and getattr(_sel_eff, "symmetric_complex", False)
+                )
+                _line_conj_dir = "conj_q" if _use_conj_q else "output"
+                if np.asarray(header["line_written"], bool).any():
+                    _prev_conj_dir = str(
+                        (header.get("line_panels") or {}).get("conjugate_direction", "output")
+                    )
+                    if _prev_conj_dir != _line_conj_dir:
+                        raise ValueError(
+                            f"GATE response_line_panel: got: resumed bank has "
+                            f"conjugate_direction={_prev_conj_dir!r} while current line selection "
+                            f"uses {_line_conj_dir!r}; want: matching conjugate_direction across "
+                            "all line samples in one bank; why: mixing output and conj_q line "
+                            "panels corrupts the tangential Loewner pencil; fix: rebuild the bank"
+                        )
             with _vacate_f(
                 wfns if _dyson_vac_eligible else None,
                 mesh_xy,
@@ -4292,7 +4318,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 _force=bank_io.get("_force_vacate_dyson") if isinstance(bank_io, dict) else None,
             ), timing.section("spole.dyson"), tangential_bank_writer(bank_io["path"], meta=meta,
                     expected_identity=bank_io["identity"], mesh_xy=mesh_xy,
-                    omit_held=omit_held) as (bank_handle, header, write):
+                    omit_held=omit_held,
+                    line_conjugate_direction=_line_conj_dir) as (bank_handle, header, write):
                 receipt["seconds"]["io"] = receipt["seconds"].get("io", 0.) + time.monotonic() - io_started
                 last = ([row for row, sample in order if not committed(sample)] or [None])[-1]
                 for row, sample in order:

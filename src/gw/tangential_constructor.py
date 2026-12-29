@@ -566,28 +566,51 @@ def _even_max_kept_upper_bound(gamma, *, cut: float, keep_budget: int | None) ->
 
 
 @lru_cache(maxsize=32)
-def _even_no_h_stage1_program(mesh, density_gram: bool = False):
-    """Cached zero-``H``-materialization Stage-1 face program for TRS-even reduction."""
+def _even_no_h_stage1_program(mesh, density_gram: bool = False, real_paired: bool = False):
+    """Cached zero-``H``-materialization Stage-1 face program (complex or real-paired float64)."""
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
     from gw.tangential_execution import face_matmul, face_program
-    from gw.tangential_pencil import assemble_tangential_pencil
-    from gw.tangential_reduction import even_density_gram_weights, even_members
+    from gw.tangential_pencil import (
+        assemble_tangential_pencil,
+        assemble_tangential_pencil_real_paired,
+    )
+    from gw.tangential_reduction import (
+        even_density_gram_weights,
+        even_density_gram_weights_real_paired,
+        even_members,
+    )
 
     mm = face_matmul(mesh)
     ms = NamedSharding(mesh, P(None, "x", "y"))
 
-    def stage1(points, active, q, o, d, infinity):
-        phase_w = (
-            even_density_gram_weights(points, (o, infinity[1]), active)
-            if density_gram else None
-        )
-        pencil = assemble_tangential_pencil(
-            [(points, q, o, d)], infinity, matmul=mm,
-            need_h=False, phase_weights=phase_w, matrix_sharding=ms,
-        )
+    def stage1(coord, active, q, o, d, infinity):
+        if real_paired:
+            sigma, omega, pair = coord
+            phase_w = (
+                even_density_gram_weights_real_paired(
+                    sigma, omega, pair, (o, infinity[1]), active, q_r=q,
+                )
+                if density_gram else None
+            )
+            pencil = assemble_tangential_pencil_real_paired(
+                q, o, d, infinity,
+                sigma=sigma, omega=omega, pair=pair,
+                matmul=mm, need_h=False, phase_weights=phase_w, matrix_sharding=ms,
+            )
+            pts = sigma
+        else:
+            phase_w = (
+                even_density_gram_weights(coord, (o, infinity[1]), active)
+                if density_gram else None
+            )
+            pencil = assemble_tangential_pencil(
+                [(coord, q, o, d)], infinity, matmul=mm,
+                need_h=False, phase_weights=phase_w, matrix_sharding=ms,
+            )
+            pts = coord
         rounding = dict(
-            points=points,
+            points=pts,
             derivative_norm=jnp.linalg.norm(d, axis=-2),
             rows=int(q.shape[-2]),
         )
@@ -599,96 +622,54 @@ def _even_no_h_stage1_program(mesh, density_gram: bool = False):
     return face_program(stage1, mesh, outputs="mixed")
 
 
-@lru_cache(maxsize=32)
-def _even_real_no_h_stage1_program(mesh, density_gram: bool = False):
-    """Cached real ``float64`` + zero-``H``-materialization Stage-1 face program for TRS-even TRIM."""
+@lru_cache(maxsize=8)
+def _face_real_nd_program(mesh, ndim: int, check_only: bool):
+    """Cached ``shard_map`` for ``ndim``-D ``P(..., 'x', 'y')`` real extraction or ``(max|Im|, max|a|)``."""
     import jax.numpy as jnp
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from gw.tangential_execution import face_matmul, face_program
-    from gw.tangential_pencil import assemble_tangential_pencil_real_paired
-    from gw.tangential_reduction import even_density_gram_weights_real_paired, even_members
-
-    mm = face_matmul(mesh)
-    ms = NamedSharding(mesh, P(None, "x", "y"))
-
-    def stage1(sigma, omega, pair, active, q_r, o_r, d_r, infinity_r):
-        phase_w = (
-            even_density_gram_weights_real_paired(
-                sigma, omega, pair, (o_r, infinity_r[1]), active, q_r=q_r,
-            )
-            if density_gram else None
-        )
-        pencil = assemble_tangential_pencil_real_paired(
-            q_r, o_r, d_r, infinity_r,
-            sigma=sigma, omega=omega, pair=pair,
-            matmul=mm, need_h=False, phase_weights=phase_w, matrix_sharding=ms,
-        )
-        rounding = dict(
-            points=sigma,
-            derivative_norm=jnp.linalg.norm(d_r, axis=-2),
-            rows=int(q_r.shape[-2]),
-        )
-        return even_members(
-            pencil, active, rounding=rounding, matrix_sharding=ms,
-            density_gram=density_gram, r_inf=int(infinity_r[0].shape[-1]),
-        )
-
-    return face_program(stage1, mesh, outputs="mixed")
-
-
-@lru_cache(maxsize=16)
-def _cast_face_to_complex128_program(mesh):
-    """Cached elementwise ``float64 -> complex128`` cast on ``P(None, 'x', 'y')``."""
-    import jax.numpy as jnp
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    face_sh = NamedSharding(mesh, P(None, "x", "y"))
-
-    def _cast(a):
-        return a.astype(jnp.complex128)
-
-    return jax.jit(_cast, out_shardings=face_sh)
-
-
-@lru_cache(maxsize=16)
-def _extract_real_face_program(mesh, ndim: int):
-    """Cached ``jnp.real(a).astype(jnp.float64)`` preserving ``P(..., 'x', 'y')`` sharding."""
-    import jax.numpy as jnp
+    from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
     spec = P(*((None,) * (int(ndim) - 2)), "x", "y")
-    sh = NamedSharding(mesh, spec)
+    if check_only:
+        def _norms(a):
+            return jax.lax.pmax(
+                jnp.stack([jnp.max(jnp.abs(a.imag)), jnp.max(jnp.abs(a))]),
+                ("x", "y"),
+            )
+        return jax.jit(
+            shard_map(_norms, mesh=mesh, in_specs=spec, out_specs=P(), check_vma=False),
+            out_shardings=NamedSharding(mesh, P()),
+        )
+    return jax.jit(
+        shard_map(
+            lambda a: jnp.real(a).astype(jnp.float64),
+            mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh, spec),
+    )
 
-    def _to_real(a):
-        return jnp.real(a).astype(jnp.float64)
 
-    return jax.jit(_to_real, out_shardings=sh)
+def _to_real_face(a, mesh_xy):
+    """Extract float64 real part of a 3D/4D ``P(..., 'x', 'y')`` face array."""
+    if int(a.ndim) == 3:
+        from gw.band_tail_algebra import in_field
+        return in_field(a, mesh_xy, real=True)
+    return _face_real_nd_program(mesh_xy, int(a.ndim), False)(a)
 
 
-@lru_cache(maxsize=16)
-def _is_real_face_metric_program(mesh, ndim: int):
-    """Cached device ``(max|Im|, max|Re|)`` check with zero P-fold replication."""
+def _is_real_face_array(a, *, mesh_xy=None, tol: float = 1e-12) -> bool:
+    """True when ``a`` is finite and has imaginary part ``<= tol * max|a|``."""
     import jax.numpy as jnp
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    rep = NamedSharding(mesh, P())
-    del ndim
-
-    def _norms(a):
-        return jnp.max(jnp.abs(jnp.imag(a))), jnp.max(jnp.abs(jnp.real(a)))
-
-    return jax.jit(_norms, out_shardings=(rep, rep))
-
-
-def _is_real_symmetric_array(a, *, mesh_xy=None, tol: float = 1e-12) -> bool:
-    """True when ``a`` is finite and has negligible imaginary part ``<= tol * max|Re|``."""
-    import jax.numpy as jnp
+    import numpy as np
     if not jnp.iscomplexobj(a):
         return True
+    if mesh_xy is not None and int(a.ndim) == 3:
+        from gw.band_tail_algebra import real_matrices
+        return bool(real_matrices(a, mesh_xy, float(tol)).all())
     if mesh_xy is not None:
-        im, re = _is_real_face_metric_program(mesh_xy, int(a.ndim))(a)
+        im_f, mag_f = map(float, jax.device_get(_face_real_nd_program(mesh_xy, int(a.ndim), True)(a)))
     else:
-        im, re = jnp.max(jnp.abs(jnp.imag(a))), jnp.max(jnp.abs(jnp.real(a)))
-    im_h, re_h = jax.device_get((im, re))
-    im_f, re_f = float(im_h), float(re_h)
-    return bool(jnp.isfinite(im_f) and jnp.isfinite(re_f) and im_f <= float(tol) * max(re_f, 1.0e-30))
+        im_f, mag_f = map(float, jax.device_get((jnp.max(jnp.abs(jnp.imag(a))), jnp.max(jnp.abs(a)))))
+    return bool(np.isfinite(im_f) and np.isfinite(mag_f) and im_f <= float(tol) * max(mag_f, 1.0e-30))
 
 
 def prepare_real_paired_face_round(
@@ -714,46 +695,25 @@ def prepare_real_paired_face_round(
     import math
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from gw.tangential_pencil import interleave_real_pair
+    from gw.band_tail_algebra import in_field
+    from gw.tangential_pencil import pair_real_state_blocks
 
     face_sh = NamedSharding(mesh, P(None, "x", "y"))
     p_side = math.lcm(int(mesh.shape["x"]), int(mesh.shape["y"]))
     counts_np = np.asarray(counts, dtype=np.int64)
     ranks = int(counts_np.shape[0])
-    to_real3 = _extract_real_face_program(mesh, 3)
+    to_real3 = lambda a: in_field(a, mesh, real=True)
 
-    pair_entries = []
-    real_entries = []
-    idx = 0
-    while idx < len(states):
-        s0 = complex(np.asarray(states[idx][0]).flat[0])
-        if abs(s0.imag) > 0.0:
-            if idx + 1 >= len(states):
-                raise ValueError("GATE tangential_real_pair: unpaired complex line state in face round")
-            s1 = complex(np.asarray(states[idx + 1][0]).flat[0])
-            if (abs(s1 - s0.conjugate()) > 1e-12 * max(1.0, abs(s0))
-                    or int(widths[idx + 1]) != int(widths[idx])
-                    or not np.array_equal(counts_np[:, idx], counts_np[:, idx + 1])):
-                raise ValueError("GATE tangential_real_pair: mismatched conjugate line state pair")
-            q_p = interleave_real_pair(states[idx][1], matrix_sharding=face_sh)
-            o_p = interleave_real_pair(states[idx][2], matrix_sharding=face_sh)
-            d_p = interleave_real_pair(states[idx][3], matrix_sharding=face_sh)
-            w_p = 2 * int(widths[idx])
-            c_p = 2 * counts_np[:, idx]
-            carr_p = np.asarray([2 * int(column_extent(int(c))) for c in counts_np[:, idx]], dtype=np.int64)
-            pair_entries.append((s0.real, s0.imag, True, (s0, q_p, o_p, d_p), w_p, c_p, carr_p))
-            idx += 2
-        else:
-            q_r = to_real3(states[idx][1])
-            o_r = to_real3(states[idx][2])
-            d_r = to_real3(states[idx][3])
-            w_r = int(widths[idx])
-            c_r = counts_np[:, idx].copy()
-            carr_r = np.asarray([int(column_extent(int(c))) for c in counts_np[:, idx]], dtype=np.int64)
-            real_entries.append((s0.real, 0.0, False, (s0, q_r, o_r, d_r), w_r, c_r, carr_r))
-            idx += 1
-
-    ordered_entries = pair_entries + real_entries
+    blocks = pair_real_state_blocks(
+        states, matrix_sharding=face_sh, counts=counts_np, widths=widths, to_real=to_real3,
+    )
+    ordered_entries = []
+    for orig_idx, sig_a, omg_a, is_p, st_r, _, w_r in blocks:
+        mult = 2 if is_p else 1
+        c_base = counts_np[:, orig_idx]
+        c_arr = mult * c_base
+        carr_arr = np.asarray([mult * int(column_extent(int(c))) for c in c_base], dtype=np.int64)
+        ordered_entries.append((sig_a, omg_a, is_p, st_r, w_r, c_arr, carr_arr))
     states_r = [e[3] for e in ordered_entries]
     widths_r = [e[4] for e in ordered_entries]
     offsets = np.concatenate(([0], np.cumsum(widths_r))).astype(np.int64)
@@ -929,40 +889,24 @@ def _face_reduce_even_compact(
     cut = gates["normalized_gram_keep"]["threshold"]
 
     _, stage2_full, stage3 = _even_stage_programs(mesh, kb, carr, density_gram=density_gram)
-    if real_paired:
-        stage1 = _even_real_no_h_stage1_program(mesh, density_gram=density_gram)
+    stage1 = _even_no_h_stage1_program(mesh, density_gram=density_gram, real_paired=real_paired)
 
-        def members(sigma, omega, pair, order, active, qs, os_, ds, inf_in):
-            q, o, d = pack_panels((qs, os_, ds), order, widths, mesh_xy=mesh, layout="face")
-            if consume_states and int(width) >= nq:
-                jax.block_until_ready((q, o, d))
-                states.clear()
-                safe_delete(*qs, *os_, *ds)
-            return stage1(sigma, omega, pair, active, q, o, d, inf_in)
+    def members(coord, order, active, qs, os_, ds, inf_in):
+        q, o, d = pack_panels((qs, os_, ds), order, widths, mesh_xy=mesh, layout="face")
+        if consume_states and int(width) >= nq:
+            # The packed columns replace the panels, which take 1.5 times their memory: free them before
+            # stage 1, the largest of the fit.
+            jax.block_until_ready((q, o, d))
+            states.clear()
+            safe_delete(*qs, *os_, *ds)
+        return stage1(coord, active, q, o, d, inf_in)
 
-        inputs = (
-            tables["sigma"], tables["omega"], tables["pair"], tables["order"], tables["active"],
-            tuple(s[1] for s in states), tuple(s[2] for s in states), tuple(s[3] for s in states),
-            inf_arg,
-        )
-    else:
-        stage1 = _even_no_h_stage1_program(mesh, density_gram=density_gram)
-
-        def members(points, order, active, qs, os_, ds, inf_in):
-            q, o, d = pack_panels((qs, os_, ds), order, widths, mesh_xy=mesh, layout="face")
-            if consume_states and int(width) >= nq:
-                # The packed columns replace the panels, which take 1.5 times their memory: free them before
-                # stage 1, the largest of the fit.
-                jax.block_until_ready((q, o, d))
-                states.clear()
-                safe_delete(*qs, *os_, *ds)
-            return stage1(points, active, q, o, d, inf_in)
-
-        inputs = (
-            tables["points"], tables["order"], tables["active"],
-            tuple(s[1] for s in states), tuple(s[2] for s in states), tuple(s[3] for s in states),
-            inf_arg,
-        )
+    coord_in = (tables["sigma"], tables["omega"], tables["pair"]) if real_paired else tables["points"]
+    inputs = (
+        coord_in, tables["order"], tables["active"],
+        tuple(s[1] for s in states), tuple(s[2] for s in states), tuple(s[3] for s in states),
+        inf_arg,
+    )
     with timing.section("decoupled.members"):
         stage = run(members, *inputs)
     del inputs
@@ -1061,9 +1005,9 @@ def _face_reduce_even_compact(
         result = run(stage3, stage, poles, rotation)
     del stage, poles, rotation
     model, signed, diagnostics = result[:3]
-    if real_paired and cast_b_complex and not jax.numpy.iscomplexobj(model[0]):
-        b_c = _cast_face_to_complex128_program(mesh)(model[0])
-        model = (b_c, model[1], model[2])
+    if real_paired and cast_b_complex:
+        from gw.band_tail_algebra import in_field
+        model = (in_field(model[0], mesh, real=False), model[1], model[2])
     return model, signed, model[1:], diagnostics, ritz_plan, r_keep
 
 
@@ -1425,14 +1369,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 )
                 round_real_trim = (
                     round_all_trim
-                    and _is_real_symmetric_array(exact["M1"], mesh_xy=mesh_xy)
-                    and _is_real_symmetric_array(exact["M3"], mesh_xy=mesh_xy)
+                    and _is_real_face_array(exact["M1"], mesh_xy=mesh_xy)
+                    and _is_real_face_array(exact["M3"], mesh_xy=mesh_xy)
                 )
                 width = min(logical_n, max(1, int(recipe["infinity_width"])))
                 if round_real_trim:
-                    to_real3 = _extract_real_face_program(mesh_xy, 3)
-                    m1_r = to_real3(exact["M1"])
-                    m3_r = to_real3(exact["M3"])
+                    m1_r = _to_real_face(exact["M1"], mesh_xy)
+                    m3_r = _to_real_face(exact["M3"], mesh_xy)
                     qi_r, round_infinity_values = infinity_directions(
                         kernels, m1_r, width, eigh_plan=eig, column_extent=column_extent,
                         multiplet_tol=recipe["multiplet_relative_tolerance"],
@@ -1477,8 +1420,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 if round_real_trim:
                     # Verify dense fitted samples are real symmetric and every line pair certifies complex symmetry.
                     round_real_trim = (
-                        _is_real_symmetric_array(samples["Wc"], mesh_xy=mesh_xy)
-                        and _is_real_symmetric_array(samples["dWc_ds"], mesh_xy=mesh_xy)
+                        _is_real_face_array(samples["Wc"], mesh_xy=mesh_xy)
+                        and _is_real_face_array(samples["dWc_ds"], mesh_xy=mesh_xy)
                     )
                     if round_real_trim:
                         paired_line_states = {}
@@ -1494,14 +1437,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         if round_real_trim:
                             line_states = paired_line_states
                     if round_real_trim:
-                        to_real_s = _extract_real_face_program(mesh_xy, int(samples["Wc"].ndim))
                         samples_sel = {
-                            "Wc": to_real_s(samples["Wc"]),
-                            "dWc_ds": to_real_s(samples["dWc_ds"]),
+                            "Wc": _to_real_face(samples["Wc"], mesh_xy),
+                            "dWc_ds": _to_real_face(samples["dWc_ds"], mesh_xy),
                         }
                     else:
-                        to_cpx3 = _cast_face_to_complex128_program(mesh_xy)
-                        infinity = tuple(to_cpx3(a) for a in infinity)
+                        from gw.band_tail_algebra import in_field
+                        infinity = tuple(in_field(a, mesh_xy, real=False) for a in infinity)
                         qi = infinity[0]
                         samples_sel = samples
                 else:
@@ -1734,14 +1676,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         and getattr(face_reduce_decoupled, "__module__", "") == "gw.tangential_execution"
                     )
                     if round_real_trim and (not use_compact_even or int(tables["extent"]) % (2 * _p_side) != 0):
-                        to_cpx3 = _cast_face_to_complex128_program(mesh_xy)
+                        from gw.band_tail_algebra import in_field
                         round_states = [
-                            (st[0], *(to_cpx3(a) if not jax.numpy.iscomplexobj(a) else a for a in st[1:]))
+                            (st[0], *(in_field(a, mesh_xy, real=False) for a in st[1:]))
                             for st in round_states
                         ]
-                        infinity = tuple(
-                            to_cpx3(a) if not jax.numpy.iscomplexobj(a) else a for a in infinity
-                        )
+                        infinity = tuple(in_field(a, mesh_xy, real=False) for a in infinity)
                         round_real_trim = False
                     actual_plans = eigh_plans
                     actual_ritz_width = int(boundaries[1][0])
@@ -1795,8 +1735,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                 cast_b_complex=round_real_trim,
                             )
                             if round_real_trim:
-                                to_cpx3 = _cast_face_to_complex128_program(mesh_xy)
-                                infinity = tuple(to_cpx3(a) for a in infinity)
+                                from gw.band_tail_algebra import in_field
+                                infinity = tuple(in_field(a, mesh_xy, real=False) for a in infinity)
                             if _compact_hist_key is not None and int(actual_ritz_width) < int(boundaries[1][0]):
                                 _, _updated_rungs = _select_bounded_compact_width(
                                     int(actual_ritz_width), int(boundaries[1][0]),
