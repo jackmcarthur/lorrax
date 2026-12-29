@@ -230,8 +230,8 @@ with the whole matrix $P$ of (EF 8), electrons positive and holes negative. Few 
 * Bands of the window mix with bands outside: $\vert di\rangle=\sum_{m\ {\rm outside}}\vert m\rangle\langle m\vert dH\vert i\rangle/(\varepsilon_i-\varepsilon_m)$, stored and omitted ones as in
   [section 4](#following).
 * $H^{QP}$ changes as an operator: the states $\vert a\rangle$ with the weights $p_a$ take the place of the carriers of section 1, and $\Sigma_c$ is read at
-  $\langle a\vert H\vert a\rangle$, at most $0.7\,E_{\rm gap}$ inside the bands. $\vert a\rangle$ is no eigenstate, so this energy is a choice, and up to there the
-  imaginary frequencies of [section 2](#rule) are enough.
+  $\langle a\vert H\vert a\rangle$. Deeper than
+  $0.7\,E_{\rm gap}$ inside the bands it is a straight line in that energy, because up to there the imaginary frequencies of [section 2](#rule) are enough.
 * Exchange and attraction mix $n'$ with quasiparticle states that the exciton does not contain, further up or across the gap. That is first order in
   $\langle m'\vert\kappa_{n'}\rangle/(E_{n'}-E_{m'})$, and $dH^{QP}$ is taken as $dH$ there.
 

@@ -68,7 +68,7 @@ class States:
     def read_at(self, gap: float) -> np.ndarray:
         """Where ``Sigma_c`` is read: at ``<a|H|a>``, but not so deep in the bands that ``a`` could emit an excitation.
 
-        ``a`` is no eigenstate, so its own energy is a choice; this one needs imaginary frequencies only.
+        From there on it is a straight line in the energy.  This needs imaginary frequencies only.
         """
         reach = _READ * REACH * gap
         return np.clip(self.energy, -reach, gap + reach)
@@ -129,9 +129,7 @@ def follow(work, kernel: Kernel, states: States, outer: Outer, terms, z, pulls, 
     tail = Outer(window, mesh)
     mine = _outer_slope(work, power_terms(prep.energy, p, first_power), z, pulls, row, tail, window.pad(p) / n_k, back)
     # The energies at which Sigma_c is read are <a|H|a> and <i|H|i>.
-    follows = outer.orbitals.pad((states.read_at(prep.gap) == states.energy) * 1.0)          # else it is read at an edge
-    chi_states, chi = (_on_rows(0.5 * _diagonal(x.mixing) * on, x.orbitals.rows)
-                       for x, on in ((outer, follows), (tail, tail.orbitals.live)))
+    chi_states, chi = (_on_rows(0.5 * _diagonal(x.mixing) * x.orbitals.live, x.orbitals.rows) for x in (outer, tail))
     # Exchange and attraction: slopes on the quasiparticle states of the exciton.
     size = window.rows.shape[1]
     qp = rotated(stored, window, kernel.rotation, kernel.rotation_energy, states.first)

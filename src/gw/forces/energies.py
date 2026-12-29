@@ -421,7 +421,7 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
             near = prep.band_sums(list(response_terms(energy, n_occ, waves)), c.shape[1] - n_chi)
             chi = Joined(work.chi, near)
         states = prep.states
-        p_line, e_line = (p, None) if states is None else (n_k * states.weight, states.read_at(gap))
+        p_line, e_line = (p, None) if states is None else (n_k * states.weight, (states.energy, states.read_at(gap)))
         terms = list(carrier_terms(energy, n_occ, p_line, gap, rule, e_line))
         line = prep.band_sums(terms, n_line, states)
         prep.lap("sums of the carriers")
