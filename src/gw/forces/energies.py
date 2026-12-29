@@ -46,6 +46,8 @@ log = get_logger(__name__)
 _SAME_ORBITALS, _SAME_SCREENING = 1.0e-4, (0.05, 0.02)
 #: Empty bands closer (Ry) than this to the first omitted one do not mix with the omitted ones.
 _BELOW_BORDER = 1.0
+#: Minimum dropped rank-local complex entries ``n_k * (l_tot - k_act) * n_g`` to justify active-band CG slicing.
+_ACTIVE_CG_MIN_SAVED_ELEMS = 5_000_000
 
 
 def _weights(prep: Preparation) -> tuple:
@@ -381,50 +383,67 @@ def _subtract(z: Stack, first: int, pulls: Stack, row: int) -> None:
 def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
     """The stored bands as internal states: mixing among themselves, and with all bands above."""
     from common.host_spill import safe_delete
+    from lxkit import memory
+    from .bands import _maybe_mirror_rows
     mesh = work.prep.mesh
     bands, energy = work.stored.bands, work.stored.bands.energy
     slope.pairs.append((bands, back.rotation(bands, back.mixing)))
-    slope.rhs = slope.rhs + back.outside(back.final)
     # The empty bands mix with the omitted ones too.  Those close to the border count little and make the solve slow.
     place = bands.band_indices
     live = bands.live
     e_border = (float(energy[:, live].max(axis=1).min()) if np.any(live) else float(energy.max(axis=1).min())) - _BELOW_BORDER
     low = live & (place >= work.prep.n_occ) & (energy < e_border)
     if not np.any(low):
+        slope.rhs = slope.rhs + back.outside(back.final)
         slope.pairs.append((bands, jnp.zeros_like(bands.rows)))
         work.prep.receipt.setdefault("steps_border", []).append(0)
         return
-    ranks = int(mesh.size)
-    n_k, nb_pad = len(energy), int(bands.rows.shape[1])
-    l_tot = nb_pad // ranks
-    active_j = np.any(low.reshape(n_k, ranks, l_tot), axis=(0, 1))
-    nz = np.flatnonzero(active_j)
-    j_lo, j_hi = int(nz[0]), int(nz[-1]) + 1
-    k_act = j_hi - j_lo
-    if 0 < k_act < l_tot:
-        j_lo_dev = everywhere(np.int32(j_lo), mesh)
-        open_act = _slice_rows_local_program(mesh, k_act)(back.open, j_lo_dev)
-        low_act = low.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act)
-        e_act = energy.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act)
-        bands_act = replace(bands, rows=open_act, points=None, energy=e_act, split=None, order=None)
-        try:
-            chi_act, steps = conjugate_gradients(
-                lambda x: back.outside(work.field.shifted(x, bands_act)),
-                -1.0 * back.outside(open_act * everywhere((low_act * 1.0)[..., None], mesh)),
-                lambda r: back.outside(r * work.field.short_waves), mesh,
-                what="mixing of the empty bands with the omitted ones")
+    room = memory.room_or_none(bucketed=True)
+    if room is None:
+        room = getattr(work.prep, "device_budget", None)
+    mir_bands = _maybe_mirror_rows(bands.rows, mesh, room)
+    try:
+        slope.rhs = slope.rhs + back.outside(back.final, mirrored_basis=mir_bands)
+        ranks = int(mesh.size)
+        n_k, nb_pad, n_g = len(energy), int(bands.rows.shape[1]), int(bands.rows.shape[2])
+        l_tot = nb_pad // ranks
+        active_j = np.any(low.reshape(n_k, ranks, l_tot), axis=(0, 1))
+        nz = np.flatnonzero(active_j)
+        j_lo, j_hi = int(nz[0]), int(nz[-1]) + 1
+        k_act = j_hi - j_lo
+        use_active_slice = (
+            0 < k_act <= 0.80 * l_tot
+            and n_k * (l_tot - k_act) * n_g >= _ACTIVE_CG_MIN_SAVED_ELEMS
+        )
+        if use_active_slice:
+            j_lo_dev = everywhere(np.int32(j_lo), mesh)
+            open_act = _slice_rows_local_program(mesh, k_act)(back.open, j_lo_dev)
+            low_act = low.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act)
+            e_act = energy.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act)
+            bands_act = replace(bands, rows=open_act, points=None, energy=e_act, split=None, order=None)
             try:
-                chi = _embed_rows_local_program(mesh, l_tot)(chi_act, j_lo_dev)
+                chi_act, steps = conjugate_gradients(
+                    lambda x: back.outside(work.field.shifted(x, bands_act), mirrored_basis=mir_bands),
+                    -1.0 * back.outside(
+                        open_act * everywhere((low_act * 1.0)[..., None], mesh), mirrored_basis=mir_bands,
+                    ),
+                    lambda r: back.outside(r * work.field.short_waves, mirrored_basis=mir_bands), mesh,
+                    what="mixing of the empty bands with the omitted ones")
+                try:
+                    chi = _embed_rows_local_program(mesh, l_tot)(chi_act, j_lo_dev)
+                finally:
+                    safe_delete(chi_act)
             finally:
-                safe_delete(chi_act)
-        finally:
-            safe_delete(open_act)
-    else:
-        chi, steps = conjugate_gradients(
-            lambda x: back.outside(work.field.shifted(x, bands)),
-            -1.0 * back.outside(back.open * everywhere((low * 1.0)[..., None], mesh)),
-            lambda r: back.outside(r * work.field.short_waves), mesh,
-            what="mixing of the empty bands with the omitted ones")
+                safe_delete(open_act)
+        else:
+            chi, steps = conjugate_gradients(
+                lambda x: back.outside(work.field.shifted(x, bands), mirrored_basis=mir_bands),
+                -1.0 * back.outside(back.open * everywhere((low * 1.0)[..., None], mesh), mirrored_basis=mir_bands),
+                lambda r: back.outside(r * work.field.short_waves, mirrored_basis=mir_bands), mesh,
+                what="mixing of the empty bands with the omitted ones")
+    finally:
+        if mir_bands is not None:
+            safe_delete(mir_bands)
     slope.pairs.append((bands, chi))
     work.prep.receipt.setdefault("steps_border", []).append(steps)
 
@@ -477,18 +496,49 @@ def exchange_minus_xc(work: Workspace) -> tuple:
 
     Both legs of ``E_x`` are the same orbitals, so one of them counts twice.
     """
-    prep, field, occupied = work.prep, work.field, work.stored.occupied
+    from common.host_spill import safe_delete
+    from lxkit import memory
+    from .bands import _maybe_mirror_rows
+    prep, field, stored = work.prep, work.field, work.stored
+    occupied = stored.occupied
     outer = Outer(occupied, prep.mesh)
     term = exchange_term(prep.energy, prep.n_occ, np.ones(prep.energy.shape), 0)
-    half = work.stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]
-    y = work.stored.act(
-        [half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),), trs_spinor_ok=True, need_t=False,
-    )[1][0]
+    half = stored.frame * everywhere(-np.asarray(prep.q_weight, dtype=float)[:, None, None], prep.mesh)
+    own_cache = False
+    mir_occ = None
+    try:
+        if hasattr(stored, "acquire_mirrored_fields") and getattr(stored, "_mirrored_fields", None) is None:
+            own_cache = True
+            stored.acquire_mirrored_fields()
+        if (
+            not jnp.iscomplexobj(half)
+            and getattr(stored, "opposite", None) is not None
+            and getattr(occupied, "split", None) is not None
+        ):
+            room = memory.room_or_none(bucketed=True)
+            if room is None:
+                room = getattr(prep, "device_budget", None)
+            mir_occ = _maybe_mirror_rows(occupied.split, prep.mesh, room)
+        mir_b = mir_occ if occupied is stored.bands else None
+        y = stored.act(
+            [half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),),
+            trs_spinor_ok=True,
+            mirrored_bands=mir_b,
+            mirrored_outer=mir_occ,
+            need_t=False,
+        )[1][0]
+    finally:
+        if mir_occ is not None:
+            safe_delete(mir_occ)
+        if own_cache and hasattr(stored, "release_mirrored_fields"):
+            stored.release_mirrored_fields()
     v_xc, per_k = field.v_xc(), prep.g_s / len(prep.energy)
-    live = jnp.asarray(occupied.live * 1.0)[None, :, None]
+    live_np = (occupied.live * 1.0)[None, :, None]
+    live = everywhere(live_np, prep.mesh)
+    per_k_live = everywhere(per_k * live_np, prep.mesh)
     energy = 0.5 * per_k * float(dots(prep.mesh, (occupied.rows, y * live))[0])
     prep.lap("exact exchange")
-    return energy, Slope(rhs=per_k * live * (y - field.on(v_xc, occupied)),
+    return energy, Slope(rhs=per_k_live * (y - field.on(v_xc, occupied)),
                          core=-v_xc * field.volume_element)
 
 
@@ -501,6 +551,9 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
 
     ``|dn> = sum_m |m><m|dH|n> / (e_n - e_m)``: the stored bands one by one, those above from one linear solve.
     """
+    from common.host_spill import safe_delete
+    from lxkit import memory
+    from .bands import _maybe_mirror_rows
     stored, mesh, own = work.stored, work.prep.mesh, outer.orbitals
     bands, live = stored.bands, own.live * 1.0
     a = overlaps(bands.rows, outer.open, mesh)
@@ -508,10 +561,19 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
     others = bands.live & ~((place >= own.first) & (place < own.first + own.count))
     a = _energy_diff_program(mesh, "denominator")(a, *(everywhere(x, mesh) for x in (bands.energy, own.energy, others)))
     chi = combine(collectives.transpose_xy(a, mesh), bands.rows, mesh)
-    above, steps = conjugate_gradients(
-        lambda x: back.outside(work.field.shifted(x, own)), -1.0 * back.outside(outer.open),
-        lambda r: back.outside(r * work.field.short_waves), mesh,
-        what="mixing of the carriers with bands above the stored ones")
+    room = memory.room_or_none(bucketed=True)
+    if room is None:
+        room = getattr(work.prep, "device_budget", None)
+    mir_bands = _maybe_mirror_rows(bands.rows, mesh, room)
+    try:
+        above, steps = conjugate_gradients(
+            lambda x: back.outside(work.field.shifted(x, own), mirrored_basis=mir_bands),
+            -1.0 * back.outside(outer.open, mirrored_basis=mir_bands),
+            lambda r: back.outside(r * work.field.short_waves, mirrored_basis=mir_bands), mesh,
+            what="mixing of the carriers with bands above the stored ones")
+    finally:
+        if mir_bands is not None:
+            safe_delete(mir_bands)
     work.prep.receipt["steps_above"] = steps
     return (chi + above) * jnp.asarray(live)[None, :, None]
 
