@@ -268,14 +268,20 @@ def _distances(low, high, eta, *, scale: float | None = None) -> np.ndarray:
                            first * (high / first) ** np.linspace(0.0, 1.0, 70)])
 
 
-def _box_times(low: float, high: float, eta: float, close: bool) -> np.ndarray:
+def _box_times(
+    low: float, high: float, eta: float, close: bool, *, x_high: float | None = None,
+) -> np.ndarray:
     """LorraX's times for ``1/(d + i eta)``, ``low <= d <= high``; those of ``1/d`` far from a pole.
 
     Not in a window ``close`` to one: its ``high`` leaves out large excitations, which plain decays miss.
+    When ``x_high`` is given (carrier ``X`` upper bound ``x_max + lowest``), scale the minimax error by
+    the actual carrier ``X``-ratio ``x_high / low`` instead of ``(x_max + 20 * edge) / low``.
     """
     if low >= 2.0 * eta and not (close and eta):
         r = high / low
-        return 1.0j * _decays(r, max(1.0e-12, min(0.1 * _DEFINITE_ERROR, _DEFINITE_ERROR / r))) / low
+        r_x = r if x_high is None else max(1.0, float(x_high) / float(low))
+        eps = max(1.0e-12, min(0.1 * _DEFINITE_ERROR, 10.0 * _DEFINITE_ERROR / r_x))
+        return 1.0j * _decays(r, eps) / low
     from minimax import analytic_box_rule
     eps = _CROSSING_ERROR if low <= 0.0 else _DEFINITE_ERROR
     rule = analytic_box_rule((low, high, eta, eta), eps)
@@ -312,7 +318,10 @@ def carrier_rule(rule: ResponseRule, *, depth: tuple, lowest: float, far: tuple,
         if close:                                                   # dense up to the last point
             w = np.unique(np.concatenate([
                 _distances(lowest, w_max, eta), np.arange(lowest, max(depth) + 8.0 * eta, eta / _STEPS)]))
-        times = _box_times(x_min + lowest, x_max + (own + 4.0 * eta if close else w_max), eta, close)
+        times = _box_times(
+            x_min + lowest, x_max + (own + 4.0 * eta if close else w_max), eta, close,
+            x_high=x_max + lowest,
+        )
         d, basis = x[:, None] + w[None], _waves(times, x)
         size = np.sqrt(d * d + eta * eta)
         # Far from a pole the imaginary frequencies are enough, and all that is well posed.

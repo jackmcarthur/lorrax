@@ -312,6 +312,112 @@ def piece(rows, start: int, count: int, mesh):
     return _piece_program(mesh, count)(rows, everywhere(np.int32(start), mesh))
 
 
+@lru_cache(maxsize=2)
+def _concat_rows_local_program(mesh):
+    """Concatenate two ``ROWS`` arrays along the local band axis (0 collectives)."""
+    return _compiled(mesh, lambda a, b: jnp.concatenate([a, b], axis=1), (ROWS, ROWS), ROWS)
+
+
+@lru_cache(maxsize=16)
+def _slice_rows_local_program(mesh, count: int):
+    """Zero-comm rank-local slice ``[j_lo, j_lo + count)`` of ``ROWS`` ``(n_k, P * L, n_G)``."""
+    return _compiled(mesh, lambda rows, j_lo: lax.dynamic_slice_in_dim(rows, j_lo, count, axis=1), (ROWS, REP), ROWS)
+
+
+@lru_cache(maxsize=16)
+def _slice_mirrored_local_program(mesh, count: int):
+    """Zero-comm rank-local slice ``[j_lo, j_lo + count)`` of ``MIRRORED_ROWS`` ``(n_k, p * L_s, n_G)``."""
+    p = int(mesh.shape["x"])
+
+    def local(mir, j_lo):
+        n_k, pl, n_g = mir.shape
+        x = mir.reshape(n_k, p, pl // p, n_g)
+        return lax.dynamic_slice_in_dim(x, j_lo, count, axis=2).reshape(n_k, p * count, n_g)
+
+    return _compiled(mesh, local, (MIRRORED_ROWS, REP), MIRRORED_ROWS)
+
+
+@lru_cache(maxsize=16)
+def _slice_face_cols_local_program(mesh, count: int):
+    """Zero-comm rank-local column slice ``[j_lo, j_lo + count)`` of ``FACE`` ``(n_k, m_loc, p * L)``."""
+    p = int(mesh.shape["y"])
+
+    def local(mat, j_lo):
+        n_k, m_loc, pl = mat.shape
+        x = mat.reshape(n_k, m_loc, p, pl // p)
+        return lax.dynamic_slice_in_dim(x, j_lo, count, axis=3).reshape(n_k, m_loc, p * count)
+
+    return _compiled(mesh, local, (FACE, REP), FACE)
+
+
+@lru_cache(maxsize=16)
+def _slice_face_rows_local_program(mesh, count: int):
+    """Zero-comm rank-local row slice ``[j_lo, j_lo + count)`` of ``FACE`` ``(n_k, p * L, m_loc)``."""
+    p = int(mesh.shape["x"])
+
+    def local(mat, j_lo):
+        n_k, pl, m_loc = mat.shape
+        x = mat.reshape(n_k, p, pl // p, m_loc)
+        return lax.dynamic_slice_in_dim(x, j_lo, count, axis=2).reshape(n_k, p * count, m_loc)
+
+    return _compiled(mesh, local, (FACE, REP), FACE)
+
+
+@lru_cache(maxsize=4)
+def _add_leading_rows_local_program(mesh):
+    """Zero-comm ``dst[:, :n_src, :] += src`` on rank-local ``ROWS`` shards."""
+    def local(dst, src):
+        return dst.at[:, :src.shape[1], :].add(src)
+    return _compiled(mesh, local, (ROWS, ROWS), ROWS)
+
+
+@lru_cache(maxsize=16)
+def _embed_rows_local_program(mesh, count: int):
+    """Zero-comm embed local ``(n_k, k_act, n_G)`` at ``j_lo`` into zero ``(n_k, count, n_G)`` on ``ROWS``."""
+    def local(x_act, j_lo):
+        out = jnp.zeros((x_act.shape[0], int(count), x_act.shape[2]), dtype=x_act.dtype)
+        return lax.dynamic_update_slice_in_dim(out, x_act, j_lo, axis=1)
+    return _compiled(mesh, local, (ROWS, REP), ROWS)
+
+
+@lru_cache(maxsize=4)
+def _contiguous_to_cyclic_rows_program(mesh):
+    """Permute contiguous ``ROWS`` ``(n_k, P * L, n_G)`` to cyclic ``e = j * P + r`` via wave-chunked ``all_to_all``."""
+    from lxkit import all_to_all
+    ranks = int(mesh.size)
+
+    def local(rows):
+        _, l_loc, n_g = rows.shape
+        c_max = (l_loc + ranks - 1) // ranks
+        width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * float(2 * ranks * c_max + l_loc))
+        r_me = lax.axis_index(("x", "y"))
+        r_dst = jnp.arange(ranks, dtype=jnp.int32)
+        delta = jnp.mod(r_dst - r_me * l_loc, ranks)
+        src_l = (delta[:, None] + jnp.arange(c_max, dtype=jnp.int32)[None, :] * ranks).reshape(-1)
+        e_want = jnp.arange(l_loc, dtype=jnp.int32) * ranks + r_me
+        recv_idx = (e_want // l_loc) * c_max + ((e_want % l_loc) // ranks)
+
+        def one_k(row_k):
+            def step(_, start):
+                blk = lax.dynamic_slice_in_dim(row_k, start, width, axis=1)
+                send_flat = jnp.take(blk, src_l, axis=0, mode="fill", fill_value=0)
+                recv_flat = all_to_all(send_flat, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
+                return None, jnp.take(recv_flat, recv_idx, axis=0)
+            _, chunks = lax.scan(step, None, starts, unroll=1)
+            return jnp.moveaxis(chunks, 0, 1).reshape(l_loc, -1)[:, :n_g]
+
+        return lax.map(one_k, _padded(rows, width))
+
+    return _compiled(mesh, local, (ROWS,), ROWS)
+
+
+def _contiguous_to_cyclic_rows(rows, mesh):
+    """Permute contiguous ``ROWS`` ``(n_k, P * L, n_G)`` to cyclic layout (identity no-op at ``P == 1``)."""
+    if int(mesh.size) <= 1:
+        return rows
+    return _contiguous_to_cyclic_rows_program(mesh)(rows)
+
+
 # ---------------------------------------------------------------------------
 # Orbitals
 # ---------------------------------------------------------------------------
@@ -341,17 +447,66 @@ class Orbitals:
     count: int
     split: jax.Array | None = None      # (n_k, n or 2 n, n_G) real rows, if every k is its own opposite
     real_gamma: bool = False            # True iff Gamma scalar orbitals are in real gauge (psi(-G) = psi*(G))
+    order: np.ndarray | None = None     # (n,) int32 logical offset from ``first`` per slot, ``-1`` on pad (None = contiguous)
 
     @property
     def live(self) -> np.ndarray:
+        if self.order is not None:
+            return np.asarray(self.order, dtype=np.int32) >= 0
         return np.arange(self.rows.shape[1]) < self.count
+
+    @property
+    def band_indices(self) -> np.ndarray:
+        """Logical global band index per slot (``first + offset``), or ``-1`` on padding."""
+        if self.order is None:
+            idx = np.arange(self.rows.shape[1], dtype=np.int32)
+            return np.where(idx < self.count, np.int32(self.first) + idx, np.int32(-1))
+        o = np.asarray(self.order, dtype=np.int32)
+        return np.where(o >= 0, np.int32(self.first) + o, np.int32(-1))
+
+    def slots_of(self, other: "Orbitals") -> np.ndarray:
+        """Slot index in ``self`` for every slot of ``other``, or ``-1`` on padding/absent bands."""
+        self_b = self.band_indices
+        other_b = other.band_indices
+        out = np.full(other_b.shape, -1, dtype=np.int32)
+        valid_s = self_b >= 0
+        if not np.any(valid_s):
+            return out
+        max_b = int(self_b[valid_s].max())
+        inv = np.full(max_b + 1, -1, dtype=np.int32)
+        inv[self_b[valid_s]] = np.flatnonzero(valid_s).astype(np.int32)
+        in_range = (other_b >= 0) & (other_b <= max_b)
+        out[in_range] = inv[other_b[in_range]]
+        return out
 
     def pad(self, values) -> np.ndarray:
         """Numbers ``(n_k, all bands)`` on these rows, zero on the padding."""
-        n = min(self.count, np.shape(values)[1] - self.first)
-        out = np.zeros(self.energy.shape, np.result_type(values))
-        out[:, :n] = np.asarray(values)[:, self.first:self.first + n]
+        vals = np.asarray(values)
+        out = np.zeros(self.energy.shape, np.result_type(vals))
+        if self.order is None:
+            n = min(self.count, vals.shape[1] - self.first)
+            if n > 0:
+                out[:, :n] = vals[:, self.first:self.first + n]
+            return out
+        idx = self.band_indices
+        valid = (idx >= 0) & (idx < vals.shape[1])
+        out[:, valid] = vals[:, idx[valid]]
         return out
+
+
+def is_hybrid_occ_prefix(bands: Orbitals, occupied: Orbitals, mesh) -> bool:
+    """True iff rank-local slots ``0 .. L_occ - 1`` of ``bands`` match ``occupied`` slot-for-slot."""
+    if bands is occupied:
+        return True
+    if bands.order is None or occupied.order is not None:
+        return False
+    ranks = int(mesh.size)
+    l_b = int(bands.rows.shape[1]) // ranks
+    l_o = int(occupied.rows.shape[1]) // ranks
+    if l_o > l_b:
+        return False
+    b_idx = bands.band_indices.reshape(ranks, l_b)[:, :l_o].reshape(-1)
+    return bool(np.array_equal(b_idx, occupied.band_indices))
 
 
 # ---------------------------------------------------------------------------
@@ -904,12 +1059,14 @@ def load_orbitals(
 def _convolution_program(
     mesh, orbital_plan, field_plan, kgrid, spins: int, table: tuple, real: bool,
     trs_spinor: bool = False, orb_gamma: bool = False, field_gamma: bool = False,
+    need_t: bool = True,
 ):
     """``real``: all rows are real ones, and points in pairs are real and imaginary part of one function.
 
     ``trs_spinor``: for ``spins == 2`` with measured TRS, real time-even weights, and real supercell
     potentials, ``inner`` and ``outer`` hold only the 2 spin-up blocks ``(uu, ud)``; ``back`` reconstructs
     ``du = -conj(ud(-k, -G))`` and ``dd = conj(uu(-k, -G))`` without extra FFTs.
+    ``need_t``: when ``False``, skips ``inner`` (``V``) transforms and the ``T`` branch completely.
     """
     from common.fft_helpers import make_local_kfft_klead
     from runtime.tiles import static_cap_bytes, tile_units
@@ -919,11 +1076,13 @@ def _convolution_program(
     to_momenta = make_local_kfft_klead(mesh, kgrid, kind="fftn", norm="forward")
     pairs = spins**2                                                # functions per point: its component times theirs
     active_pairs = 2 if trs_spinor else pairs
+    n_y_only = max((i for _, i, _, _ in table), default=-1) + 1
 
-    def local(fields, inner, outer, waves, spheres, trs_tables):
+    def _run_common(fields, inner, outer, waves, spheres, trs_tables):
         n, many = fields[0].shape[1], 2 if real else 1
         # The functions on the grid of every k, one result, and the work space of the transforms.
-        each = 16.0 * (2 * (len(fields) + active_pairs * (len(inner) + len(outer))) + active_pairs) * n_k * n_r
+        n_orb = (len(inner) if need_t else 0) + len(outer)
+        each = 16.0 * (2 * (len(fields) + active_pairs * n_orb) + active_pairs) * n_k * n_r
         few = many * tile_units(each, -(-n // many), balanced=True, cap_bytes=static_cap_bytes(0.1))
 
         def on_lattice(c, tables, plan, is_gamma: bool):
@@ -976,6 +1135,21 @@ def _convolution_program(
             x = jnp.pad(x.reshape(len(x), n, -1), ((0, 0), (0, -n % few), (0, 0)))
             return jnp.moveaxis(x.reshape(x.shape[0], -1, few, x.shape[2]), 1, 0)
 
+        def _finish(tree):
+            return jax.tree.map(
+                lambda x: jnp.moveaxis(x, 0, 1).reshape(x.shape[1], -1, x.shape[3])[:, :n].reshape(
+                    x.shape[1], n * spins, -1),
+                tree,
+            )
+
+        if not need_t:
+            def one_y(args):
+                a = [on_lattice(x, waves, field_plan, field_gamma) for x in args[0]]
+                g = [on_lattice(x, spheres, orbital_plan, orb_gamma) for x in args[1]]
+                return [back(sum(w * times(g[j], a[c], True) for c, to, j, w in table if to == i))
+                        for i in range(n_y_only)]
+            return _finish(lax.map(one_y, jax.tree.map(cut, (fields, outer))))
+
         def one(args):
             a = [on_lattice(x, waves, field_plan, field_gamma) for x in args[0]]
             v, g = ([on_lattice(x, spheres, orbital_plan, orb_gamma) for x in xs] for xs in args[1:])
@@ -983,9 +1157,15 @@ def _convolution_program(
                      for j in range(len(g))],
                     [back(sum(w * times(g[j], a[c], True) for c, to, j, w in table if to == i))
                      for i in range(len(v))])
-        out = lax.map(one, jax.tree.map(cut, (fields, inner, outer)))
-        return jax.tree.map(lambda x: jnp.moveaxis(x, 0, 1).reshape(x.shape[1], -1, x.shape[3])[:, :n].reshape(
-            x.shape[1], n * spins, -1), out)
+        return _finish(lax.map(one, jax.tree.map(cut, (fields, inner, outer))))
+
+    if not need_t:
+        def local_y(fields, outer, waves, spheres, trs_tables):
+            return _run_common(fields, (), outer, waves, spheres, trs_tables)
+        return _compiled(mesh, local_y, (ROWS, ROWS, REP, REP, REP), ROWS)
+
+    def local(fields, inner, outer, waves, spheres, trs_tables):
+        return _run_common(fields, inner, outer, waves, spheres, trs_tables)
     return _compiled(mesh, local, (ROWS, ROWS, ROWS, REP, REP, REP), (ROWS, ROWS))
 
 
@@ -1047,8 +1227,15 @@ class Convolution:
             orb_gamma=orb_gamma, field_gamma=field_gamma,
         )
 
-    def __call__(self, fields, inner, outer, table, *, trs_spinor: bool = False) -> tuple:
-        """The lists ``(T, Y)`` from those of ``A, V, G``."""
+    def __call__(self, fields, inner, outer, table, *, trs_spinor: bool = False, need_t: bool = True) -> tuple:
+        """The lists ``(T, Y)`` from those of ``A, V, G`` (or ``([], Y)`` when ``need_t=False``)."""
         real = not jnp.iscomplexobj(fields[0])
         use_trs = bool(trs_spinor and self.trs_ready and not real)
-        return self.program(table, real, use_trs)(fields, inner, outer, self.waves, self.spheres, self.trs_tables)
+        if not need_t:
+            y_out = self.program(table, real, use_trs, need_t=False)(
+                fields, outer, self.waves, self.spheres, self.trs_tables,
+            )
+            return [], y_out
+        return self.program(table, real, use_trs, need_t=True)(
+            fields, inner, outer, self.waves, self.spheres, self.trs_tables,
+        )

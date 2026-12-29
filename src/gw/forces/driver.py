@@ -47,7 +47,8 @@ def without_small(p, share: float = 2.0e-3) -> np.ndarray:
         part = np.maximum(sign * np.asarray(p), 0.0)
         if part.any():
             rising = np.sort(part, axis=None)
-            least = rising[np.searchsorted(np.cumsum(rising), share * part.sum(), side="right")]
+            idx = min(int(np.searchsorted(np.cumsum(rising), share * part.sum(), side="right")), len(rising) - 1)
+            least = rising[idx]
             kept = np.where(part >= (1.0 - 1.0e-3) * least, part, 0.0)     # equal ones stay together
             out += sign * kept * part.sum() / kept.sum()
     return out
@@ -84,15 +85,25 @@ def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> 
         omega, a, params = load_eigenvectors_h5(path, state_slice=(state - 1, state), mesh=mesh)
         p, k = exciton_weights(np.asarray(a)[0], n_occ), params["kpts"]
         name = f"exciton {state} at {float(omega[0]) * RYD_TO_EV:.4f} eV"
-    d = np.zeros((len(k_crys), len(p))) if k is None else (
-        np.asarray(k_crys)[:, None] - np.asarray(k, float).reshape(-1, 3)[None])
-    d = np.arange(len(p))[None] * 1.0 if k is None else np.abs(d - np.rint(d)).max(axis=2)
-    if len(p) != len(k_crys) or (k is not None and d.min(axis=1).max() > 1.0e-5):
+    from common.kpoint_utils import match_kpoints_periodic
+    if len(p) != len(k_crys):
         raise ValueError(
             f"GATE gw_density_file: got: {len(p)} k points in {path} that are not the {len(k_crys)} of the "
             "WFN's full zone; want: the same grid; why: every state has its own weight; fix: rebuild the "
             "file with this WFN.")
-    p, energy = p if k is None else p[d.argmin(axis=1)], np.asarray(energy)
+    if k is not None:
+        try:
+            order, _ = match_kpoints_periodic(
+                np.asarray(k_crys, float), np.asarray(k, float).reshape(-1, 3),
+                sign=-1, tol=1.0e-5, require_bijection=True,
+            )
+        except ValueError:
+            raise ValueError(
+                f"GATE gw_density_file: got: {len(p)} k points in {path} that are not the {len(k_crys)} of the "
+                "WFN's full zone; want: the same grid; why: every state has its own weight; fix: rebuild the "
+                "file with this WFN.") from None
+        p = p[order]
+    energy = np.asarray(energy)
     _refuse_empty_weights(p, path)
     stop = p.shape[1]                                               # up to the end of a degenerate set
     while stop < energy.shape[1] and np.any(energy[:, stop] - energy[:, stop - 1] < TOL_DEGENERACY_RY):
@@ -139,12 +150,25 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
     group, out, carriers, kernel, name = config.forces, {}, None, None, ""
     base = Path(getattr(config, "input_dir", None) or ".")
     if group.density_file:
+        from .quadrature import REACH
         energy, f, *_ = response_weights(wfns, meta)
+        n_occ_d = int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1
         path, k_crys = str(base / group.density_file), np.asarray(wfn.kvecs(k="full_bz"), float)
         carriers, name = read_weights(
-            path, group.density_state, n_occ=int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1, k_crys=k_crys,
-            energy=energy, mesh=mesh_xy)
-        carriers, kernel = without_small(carriers), read_kernel(path, k_crys, mesh_xy)
+            path, group.density_state, n_occ=n_occ_d, k_crys=k_crys, energy=energy, mesh=mesh_xy)
+        kernel = read_kernel(path, k_crys, mesh_xy)
+        if kernel is not None:
+            _refuse_split_kernel_window(kernel, energy)
+        e_arr = np.asarray(energy, dtype=np.float64)
+        top_ry = float(e_arr[:, :n_occ_d].max())
+        gap = float((e_arr[:, n_occ_d:] - top_ry).min()) if n_occ_d < e_arr.shape[1] else 0.0
+        e_rel = e_arr[:, :carriers.shape[1]] - top_ry
+        max_depth = max(
+            float(max(np.max(np.where(carriers != 0.0, e_rel - gap, 0.0)), 0.0)),
+            float(max(np.max(np.where(carriers != 0.0, -e_rel, 0.0)), 0.0)),
+        )
+        if kernel is None or not (gap > 0.0 and max_depth <= REACH * gap):
+            carriers = without_small(carriers)
         _refuse_empty_weights(carriers, path)
         _refuse_symmetry(wfn, sym, carriers)
         _refuse_unfitted(carriers, int(meta.b_id_3))
@@ -252,6 +276,21 @@ def check_net_force(label: str, force) -> None:
         log.warning(
             f"forces: the {label} sums to {100.0 * net / size:.0f} % of its size over the atoms, not to zero; choose "
             "the interpolation points for the stored bands of this run, or with a smaller tolerance")
+
+
+def _refuse_split_kernel_window(kernel, energy) -> None:
+    """Fail closed if BSE kernel window ``[first, stop)`` splits a degenerate multiplet at any k."""
+    from ..degen_average import TOL_DEGENERACY_RY
+    e = np.asarray(energy, dtype=np.float64)
+    first, stop, n_b = int(kernel.first), int(kernel.stop), int(e.shape[1])
+    split_lo = 0 < first < n_b and bool(np.any(np.abs(e[:, first] - e[:, first - 1]) < TOL_DEGENERACY_RY))
+    split_hi = 0 < stop < n_b and bool(np.any(np.abs(e[:, stop] - e[:, stop - 1]) < TOL_DEGENERACY_RY))
+    if split_lo or split_hi:
+        raise ValueError(
+            f"GATE exciton_gradient_orbitals: got: BSE window [{first}, {stop}) splitting a degenerate "
+            f"multiplet (within {TOL_DEGENERACY_RY:.1e} Ry); want: multiplet-closed BSE window; why: "
+            "exciton slopes across a split degenerate multiplet mix omitted partners and are gauge-dependent; "
+            "fix: align BSE nval/ncond to closed degenerate multiplet boundaries.")
 
 
 def _refuse_empty_weights(p, path: str) -> None:

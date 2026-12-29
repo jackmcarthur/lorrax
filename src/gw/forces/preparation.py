@@ -31,6 +31,8 @@ _LONG = 20.0
 #: Share of the device budget the matrices of a few samples may take, and the matrices that a stage works on
 #: beside them, the sums over the samples included: :meth:`Preparation.blocks`.
 _BLOCK, _WORK = 0.2, 30
+#: Tighter block share and workspace reserve during dual RPA + carrier screening (``both=True``).
+_BLOCK_BOTH, _WORK_BOTH = 0.12, 45
 #: What stays free where a stack is kept on the devices: this share of the budget, and room for so many matrices.
 _FREE, _RESERVE = 0.5, 80
 #: Weight the atomic bases may drop.  One leg of a varied moment is off by its square root.
@@ -513,11 +515,13 @@ class Preparation:
         return memory.room(bucketed=False) - size > max(
             _FREE * self.device_budget, _RESERVE * self.matrix(self.groups[0]))
 
-    def blocks(self, n: int, rows, held: int) -> list:
+    def blocks(self, n: int, rows, held: int, *, both: bool = False) -> list:
         """``n`` samples in blocks; ``held`` matrices of these q per sample may be on the devices at once."""
         from lxkit import memory
         matrix = self.matrix(rows)
-        room = min(_BLOCK * self.device_budget, memory.room(bucketed=False) - _WORK * matrix)
+        share = _BLOCK_BOTH if both else _BLOCK
+        work = _WORK_BOTH if both else _WORK
+        room = min(share * self.device_budget, memory.room(bucketed=False) - work * matrix)
         size = max(1, int(room / (held * matrix)))
         return [np.arange(i, min(i + size, n)) for i in range(0, n, size)]
 
