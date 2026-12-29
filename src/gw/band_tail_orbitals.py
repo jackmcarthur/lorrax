@@ -35,12 +35,39 @@ _AT_SHARD_2D = P(("x", "y"), None)
 _AT_SHARD_3D = P(("x", "y"), None, None)
 _AT_SHARD_5D = P(("x", "y"), None, None, None, None)
 _WIDTH = 16                             # bands per scan tile at most
-#: Threshold (bytes) below which sharded projector ``beta`` is gathered once per scan instead of chunk-streamed.
-_PROJ_HOIST_CAP_BYTES = 64 << 20
+#: Floor/test-hook (bytes) below which sharded projector ``beta`` is gathered once per scan instead of chunk-streamed.
+_PROJ_HOIST_CAP_BYTES = 256 << 20
+_PROJ_HOIST_MAX_BYTES = 512 << 20
+#: Maximum byte size of replicated ``cover`` table ``(n_r, m_cov)`` int32 for gather-only V_NL spread.
+_COVER_MAX_BYTES = 64 << 20
+
+
+def _proj_hoist_cap_bytes() -> int:
+    """Budget-scaled sharded-projector hoist cap (honors monkeypatched ``_PROJ_HOIST_CAP_BYTES``)."""
+    raw = int(_PROJ_HOIST_CAP_BYTES)
+    if raw < (256 << 20):
+        return max(1, raw)
+    from runtime.tiles import static_cap_bytes
+    return int(static_cap_bytes(0.02, floor=raw, ceil=int(_PROJ_HOIST_MAX_BYTES)))
+
+
+def build_projector_cover(index, counts, n_r: int, *, max_bytes: int = _COVER_MAX_BYTES) -> np.ndarray | None:
+    """Build :func:`btm.cover_table` when ``4 * m_cov * n_r <= max_bytes``, else ``None``."""
+    idx = np.asarray(index, dtype=np.int32)
+    cnt = np.asarray(counts, dtype=np.int32)
+    n_r_i = int(n_r)
+    if idx.ndim != 2 or idx.shape[0] == 0 or idx.shape[1] == 0 or n_r_i <= 0:
+        return None
+    live = np.arange(idx.shape[1], dtype=np.int32)[None, :] < cnt[:, None]
+    pts = idx[live]
+    m_cov = 1 if pts.size == 0 else int(np.bincount(pts, minlength=n_r_i).max())
+    if 4 * max(1, m_cov) * n_r_i > int(max_bytes):
+        return None
+    return btm.cover_table(idx, cnt, n_r_i)
 
 
 @partial(jax.tree_util.register_dataclass,
-         data_fields=("index", "position", "beta", "coupling", "counts"),
+         data_fields=("index", "position", "beta", "coupling", "counts", "cover"),
          meta_fields=("n_atoms", "couplings_is_real"))
 @dataclass(frozen=True)
 class ShardedProjectors:
@@ -53,6 +80,7 @@ class ShardedProjectors:
     counts: jax.Array                   # (n_at_pad,) int32, P(("x", "y"),)
     n_atoms: int
     couplings_is_real: bool | None = None
+    cover: jax.Array | None = None      # optional (n_r, m_cov) int32, P(), for gather-only V_NL spread
 
 
 _pad_leading_np = pad_leading_to_mesh
@@ -60,7 +88,7 @@ _pad_leading_np = pad_leading_to_mesh
 
 def sharded_projectors_from_host(
     index_all, pos_all, beta_all, coup_all, counts_all, *,
-    mesh: Mesh, couplings_is_real: bool | None = None,
+    mesh: Mesh, couplings_is_real: bool | None = None, n_r: int | None = None,
 ) -> ShardedProjectors:
     """Place atom projectors sharded ``O(N_at / P)`` across ``mesh`` from host arrays."""
     from common.collectives import device_put_process_local
@@ -73,6 +101,14 @@ def sharded_projectors_from_host(
         c_max = float(np.max(np.abs(coup_np))) if coup_np.size else 0.0
         couplings_is_real = c_max == 0.0 or float(np.max(np.abs(coup_np.imag))) <= 1.0e-12 * c_max
 
+    idx_pad = pad_leading_to_mesh(idx_np[:n_atoms], p_sz, 0)
+    cnt_pad = pad_leading_to_mesh(np.asarray(counts_all, dtype=np.int32)[:n_atoms], p_sz, 0)
+    cov_dev = None
+    if n_r is not None:
+        cov_np = build_projector_cover(idx_pad, cnt_pad, int(n_r))
+        if cov_np is not None:
+            cov_dev = device_put_process_local(cov_np, NamedSharding(mesh, P()))
+
     def _put(arr, dtype, pad_val, spec):
         return device_put_process_local(
             pad_leading_to_mesh(np.asarray(arr, dtype=dtype)[:n_atoms], p_sz, pad_val),
@@ -80,13 +116,14 @@ def sharded_projectors_from_host(
         )
 
     return ShardedProjectors(
-        index=_put(idx_np, np.int32, 0, _AT_SHARD_2D),
+        index=device_put_process_local(idx_pad, NamedSharding(mesh, _AT_SHARD_2D)),
         position=_put(pos_all, np.float64, 0.0, _AT_SHARD_3D),
         beta=_put(beta_all, np.float64, 0.0, _AT_SHARD_3D),
         coupling=_put(coup_np, np.complex128, 0.0, _AT_SHARD_5D),
-        counts=_put(counts_all, np.int32, 0, _AT_SHARD_1D),
+        counts=device_put_process_local(cnt_pad, NamedSharding(mesh, _AT_SHARD_1D)),
         n_atoms=n_atoms,
         couplings_is_real=bool(couplings_is_real),
+        cover=cov_dev,
     )
 
 
@@ -178,17 +215,41 @@ def process_world(mesh) -> int:
 # Sharded-projector orbital_functions (zero replicated beta on P > 1)
 # ---------------------------------------------------------------------------
 
+def _spread_linear(val, cover, idx_g, cnt_g):
+    """Vectorized ``btm.spread`` with gather-only exact transpose (0 scatter-adds, 0 ``lax.scan``).
+
+    Exact for real and complex dtypes, arbitrary leading batch dims, and overlapping atom spheres
+    (``m_cov >= 2``), and safe under nested ``jax.jvp`` over ``jax.vjp``.
+    """
+    n_s = int(idx_g.shape[1])
+    s_arange = jnp.arange(n_s, dtype=jnp.int32)
+
+    def _fwd(res, x):
+        cov, _, _ = res
+        return btm.spread(x, cov)
+
+    def _trans(res, ct):
+        _, idx, cnt = res
+        live = s_arange[None, :] < cnt[:, None]
+        gathered = jnp.take(ct, idx, axis=-1, mode="fill", fill_value=0)
+        return jnp.where(live, gathered, jnp.zeros((), dtype=ct.dtype))
+
+    return jax.custom_derivatives.linear_call(_fwd, _trans, (cover, idx_g, cnt_g), val)
+
+
 def _apply_vnl_gathered(psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g, *,
-                        n_r: int, real_gamma: bool):
+                        n_r: int, real_gamma: bool, cover=None):
     """Apply nonlocal potential of ``(idx_g, pos_g, beta_g, coup_g, cnt_g)`` deterministically per atom."""
     nb, ns = int(psi_flat.shape[0]), int(psi_flat.shape[1])
     n_g_at, n_s = int(idx_g.shape[0]), int(idx_g.shape[1])
     s_arange = jnp.arange(n_s, dtype=jnp.int32)
-    a_sched = lax.optimization_barrier(jnp.arange(n_g_at, dtype=jnp.int32))
     beta_eff = jnp.where(s_arange[None, None, :] < cnt_g[:, None, None], beta_g, 0.0)
     if real_gamma:
         on = jnp.einsum("astxy,ayr,ntar->nsax", coup_g.real, beta_eff, psi_flat[..., idx_g] / float(n_r))
         val = -jnp.einsum("nsax,axr->nsar", on, beta_eff)
+        if cover is not None:
+            return _spread_linear(val, cover, idx_g, cnt_g)
+        a_sched = lax.optimization_barrier(jnp.arange(n_g_at, dtype=jnp.int32))
 
         def _add_r(buf, a_i):
             idx_a = jnp.where(s_arange < cnt_g[a_i], idx_g[a_i], jnp.int32(n_r))
@@ -199,6 +260,9 @@ def _apply_vnl_gathered(psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g, *
     phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", pos_g, k_crys))
     on = jnp.einsum("astxy,ayr,ntar->nsax", coup_g, beta_eff, psi_flat[..., idx_g] * phase / float(n_r))
     val = -jnp.einsum("nsax,axr->nsar", on, beta_eff) * jnp.conj(phase)
+    if cover is not None:
+        return _spread_linear(val, cover, idx_g, cnt_g)
+    a_sched = lax.optimization_barrier(jnp.arange(n_g_at, dtype=jnp.int32))
 
     def _add_c(buf, a_i):
         idx_a = jnp.where(s_arange < cnt_g[a_i], idx_g[a_i], jnp.int32(n_r))
@@ -214,8 +278,9 @@ def _apply_vnl_gathered(psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g, *
 
 
 def _apply_vnl_streamed(psi_flat, k_crys, proj_t, *, n_r: int, real_gamma: bool, a_chunk: int):
-    """Stream sharded ``proj_t`` in ``<= 64 MiB`` atom chunks across ``('x', 'y')``."""
-    n_own = int(proj_t[0].shape[0])
+    """Stream sharded ``proj_t`` in bounded atom chunks across ``('x', 'y')``."""
+    proj5 = proj_t[:5]
+    n_own = int(proj5[0].shape[0])
     nb, ns = int(psi_flat.shape[0]), int(psi_flat.shape[1])
     chunk = min(n_own, max(1, int(a_chunk)))
     n_chunks = -(-n_own // chunk)
@@ -226,7 +291,7 @@ def _apply_vnl_streamed(psi_flat, k_crys, proj_t, *, n_r: int, real_gamma: bool,
             a = jnp.pad(a, [(0, pad)] + [(0, 0)] * (a.ndim - 1), constant_values=val)
         return a.reshape(n_chunks, chunk, *a.shape[1:])
 
-    chunks = tuple(_chunkify(a, v) for a, v in zip(proj_t, (0, 0.0, 0.0, 0.0, 0)))
+    chunks = tuple(_chunkify(a, v) for a, v in zip(proj5, (0, 0.0, 0.0, 0.0, 0)))
 
     def _step(p_acc, args):
         ic, pc, bc, cc, nc = args
@@ -246,6 +311,10 @@ def _resolve_sharded_vnl_inputs(proj_t, hoisted_proj, beta_own):
     if beta_own is None:
         return proj_t, hoisted_proj
     if hoisted_proj is not None:
+        if len(hoisted_proj) == 6:
+            idx_g, pos_g, _, coup_g, cnt_g, cov = hoisted_proj
+            beta_g = lax.all_gather(beta_own, ("x", "y"), axis=0, tiled=True)
+            return proj_t, (idx_g, pos_g, beta_g, coup_g, cnt_g, cov)
         idx_g, pos_g, _, coup_g, cnt_g = hoisted_proj
         beta_g = lax.all_gather(beta_own, ("x", "y"), axis=0, tiled=True)
         return proj_t, (idx_g, pos_g, beta_g, coup_g, cnt_g)
@@ -256,9 +325,14 @@ def _sharded_vnl_fn(proj_t, hoisted_proj, beta_own, k_crys, *, n_r: int, real_ga
     """Build the sharded ``apply_vnl(psi_flat)`` closure for :func:`btm._orbital_phi_core` / ``_orbital_functions_core``."""
     proj_use, hoisted_use = _resolve_sharded_vnl_inputs(proj_t, hoisted_proj, beta_own)
     if hoisted_use is not None:
-        idx_g, pos_g, beta_g, coup_g, cnt_g = hoisted_use
+        if len(hoisted_use) == 6:
+            idx_g, pos_g, beta_g, coup_g, cnt_g, cov = hoisted_use
+        else:
+            idx_g, pos_g, beta_g, coup_g, cnt_g = hoisted_use
+            cov = None
         return lambda psi_flat: _apply_vnl_gathered(
-            psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g, n_r=n_r, real_gamma=real_gamma,
+            psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g,
+            n_r=n_r, real_gamma=real_gamma, cover=cov,
         )
     if proj_use is not None:
         return lambda psi_flat: _apply_vnl_streamed(
@@ -338,10 +412,11 @@ def _proj_mode_and_chunk(ham: btm.Hamiltonian, mesh: Mesh) -> tuple[str, int]:
             + 16.0 * int(np.prod(proj.coupling.shape[1:]))
             + 28.0 * int(proj.index.shape[1])
         )
+        hoist_cap = _proj_hoist_cap_bytes()
         total_bytes = bytes_per_atom * n_at_pad
-        if total_bytes <= _PROJ_HOIST_CAP_BYTES:
+        if total_bytes <= hoist_cap:
             return "sharded_hoisted", n_own
-        a_chunk = max(1, int(_PROJ_HOIST_CAP_BYTES // max(1.0, bytes_per_atom * p_sz)))
+        a_chunk = max(1, int(hoist_cap // max(1.0, bytes_per_atom * p_sz)))
         return "sharded_stream", min(n_own, a_chunk)
     return "replicated", 0
 
@@ -351,7 +426,7 @@ def _ham_specs_for_mode(proj_mode: str):
         return (P(), P(), P(), P())
     if proj_mode == "replicated":
         return (P(), P(), P(), (P(), P(), P(), P(), P()))
-    return (P(), P(), P(), (_AT_SHARD_2D, _AT_SHARD_3D, _AT_SHARD_3D, _AT_SHARD_5D, _AT_SHARD_1D))
+    return (P(), P(), P(), (_AT_SHARD_2D, _AT_SHARD_3D, _AT_SHARD_3D, _AT_SHARD_5D, _AT_SHARD_1D, P()))
 
 
 def _pack_ham_for_shard_map(ham: btm.Hamiltonian, mesh: Mesh, proj_mode: str):
@@ -374,7 +449,8 @@ def _pack_ham_for_shard_map(ham: btm.Hamiltonian, mesh: Mesh, proj_mode: str):
     pr = ham.projectors
     if proj_mode == "replicated":
         return (*base, (_rep(pr.index), _rep(pr.position), _rep(pr.beta), _rep(pr.coupling), _rep(pr.cover)))
-    return (*base, (pr.index, pr.position, pr.beta, pr.coupling, pr.counts))
+    cov = None if pr.cover is None else _rep(pr.cover)
+    return (*base, (pr.index, pr.position, pr.beta, pr.coupling, pr.counts, cov))
 
 
 def _eval_orbital_functions_in_smap(
@@ -405,9 +481,9 @@ def _hoist_proj_and_tile_bands(
     """Shared scan setup inside ``shard_map``: hoist small sharded projectors and tile ``(k, band)``."""
     hoisted_proj = None
     if proj_mode == "sharded_hoisted":
-        ic, pc, bc, cc, nc = ham_t[3]
+        ic, pc, bc, cc, nc, cov = ham_t[3]
         ag = lambda x: lax.all_gather(x, ("x", "y"), axis=0, tiled=True)
-        hoisted_proj = (ag(ic), None if pair_real else ag(pc), ag(bc), ag(cc), ag(nc))
+        hoisted_proj = (ag(ic), None if pair_real else ag(pc), ag(bc), ag(cc), ag(nc), cov)
     k_c, _, ns, ngk = (int(d) for d in psi_chunk.shape)
     pad_b = n_bchunks * bw - nb_loc
     if pad_b > 0:
@@ -1165,7 +1241,7 @@ class OrbitalBlocks:
 
     def _prepare_scan_inputs(self, ham: btm.Hamiltonian, n_req: int):
         """Shared per-sweep band-tiling, sharded ``eps``, and packed ``ham_t`` setup."""
-        from common.collectives import device_put_process_local
+        from common.collectives import device_put_process_local, gather_to_host
         from runtime.padding import padded_axis
 
         mesh = self.mesh
@@ -1176,11 +1252,21 @@ class OrbitalBlocks:
         n_bchunks = max(1, -(-nb_loc // bw))
         proj_mode, a_chunk = _proj_mode_and_chunk(ham, mesh)
         ham_t = _pack_ham_for_shard_map(ham, mesh, proj_mode)
+        temp_cover = None
+        if proj_mode == "sharded_hoisted" and ham.projectors.cover is None:
+            pr = ham.projectors
+            idx_pad = np.asarray(gather_to_host(pr.index), dtype=np.int32)
+            cnt_pad = np.asarray(gather_to_host(pr.counts), dtype=np.int32).copy()
+            cnt_pad[int(pr.n_atoms):] = 0
+            cov_np = build_projector_cover(idx_pad, cnt_pad, int(np.prod(self.grid)))
+            if cov_np is not None:
+                temp_cover = device_put_process_local(cov_np, NamedSharding(mesh, P()))
+                ham_t = (*ham_t[:3], (*ham_t[3][:5], temp_cover))
         idx_2d_dev, k_2d_dev = self._ensure_index_and_k_dev()
         eps_pad = np.zeros((n_k, nb_pad), dtype=np.float64)
         eps_pad[:, :n_req] = self.energy[:, :n_req]
         eps_sh = device_put_process_local(eps_pad, NamedSharding(mesh, P(None, ("x", "y"))))
-        return nb_pad, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh
+        return nb_pad, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh, temp_cover
 
     def _run_values_scan(self, n_req: int, ham: btm.Hamiltonian, k_chunk: int | None,
                          make_fn, prefix_args: tuple) -> np.ndarray:
@@ -1188,7 +1274,7 @@ class OrbitalBlocks:
         from common.host_spill import safe_delete
 
         n_k = int(self.k_crys.shape[0])
-        _, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh = (
+        _, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh, temp_cover = (
             self._prepare_scan_inputs(ham, n_req)
         )
         out_parts: list[np.ndarray] = []
@@ -1202,7 +1288,7 @@ class OrbitalBlocks:
                 out_parts.append(np.asarray(res_k))
                 safe_delete(res_k)
         finally:
-            safe_delete(eps_sh)
+            safe_delete(eps_sh, temp_cover)
         return out_parts[0] if len(out_parts) == 1 else np.concatenate(out_parts, axis=1)
 
     def tables(
@@ -1249,7 +1335,7 @@ class OrbitalBlocks:
         stream_g = bool(use_g and (8 * n_sets * n_ch * n_r > acc_cap))
         ch_blk = 2 * max(1, min(4, int(acc_cap) // max(16 * n_sets * n_r, 1))) if stream_g else 0
 
-        nb_pad, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh = (
+        nb_pad, nb_loc, bw, n_bchunks, proj_mode, a_chunk, ham_t, idx_2d_dev, k_2d_dev, eps_sh, temp_cover = (
             self._prepare_scan_inputs(ham, self.n_bands)
         )
         w_pad = np.zeros((n_sets, n_k, nb_pad), dtype=np.float64)
@@ -1317,7 +1403,7 @@ class OrbitalBlocks:
                                 )
                             u_host[:, :, :, k0 * n_bchunks * bw:k1 * n_bchunks * bw] = u_part_np
         finally:
-            safe_delete(eps_sh, w_sh)
+            safe_delete(eps_sh, w_sh, temp_cover)
 
         u_out = None
         if has_at:

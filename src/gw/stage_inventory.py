@@ -265,9 +265,12 @@ BAND_TAIL_BASES = 250
 #: Independent G-space fields held by the Stage-2 sharded electron pull accumulator
 #: (``101`` real-equivalent fields on the ``2*G_zeta`` sphere, sharded across ``P`` ranks).
 BAND_TAIL_ACC_FIELDS = 101
-#: Plane-slab working tile bounds for G-sharded real-space transforms (256–512 MiB cap).
+#: Plane-slab working tile bounds for G-sharded real-space transforms:
+#: ``BAND_TAIL_SLAB_CEIL`` caps Stage-1 orbital-sweep R-box tables (256-512 MiB);
+#: ``BAND_TAIL_PLANE_SLAB_CEIL`` scales Arch P-G plane-block slabs (1 GiB on 40GB, 2 GiB on 80GB).
 BAND_TAIL_SLAB_FLOOR = 256 << 20
 BAND_TAIL_SLAB_CEIL = 512 << 20
+BAND_TAIL_PLANE_SLAB_CEIL = 2 << 30
 BAND_TAIL_SLAB_FRAC = 0.04
 #: Shared HBM/host residency fractions & row-super-tile bounds (locked with ``gw.band_tail*``).
 BAND_TAIL_STORED_DEV_FRAC = 0.15
@@ -371,7 +374,17 @@ def band_tail_plan(
         ceil=BAND_TAIL_SLAB_CEIL,
         budget_bytes=eff_budget,
     ))
-    slab_cap = min(acc_cap, float(tile_bytes)) if float(tile_bytes) > 0.0 else acc_cap
+    plane_slab_cap = float(static_cap_bytes(
+        BAND_TAIL_SLAB_FRAC,
+        floor=BAND_TAIL_SLAB_FLOOR,
+        ceil=BAND_TAIL_PLANE_SLAB_CEIL,
+        budget_bytes=eff_budget,
+    ))
+    slab_cap = (
+        min(plane_slab_cap, float(tile_bytes))
+        if (0.0 < float(tile_bytes) < float(1 << 30))
+        else plane_slab_cap
+    )
     slab_tile = min(8.0 * n_r * float(BAND_TAIL_TABLES), slab_cap)
 
     # Stage-1 two-regime orbital-sweep accumulator in band_tail_orbitals.OrbitalBlocks.tables:
@@ -740,7 +753,15 @@ def forces_plan(
         BAND_TAIL_SLAB_FRAC, floor=BAND_TAIL_SLAB_FLOOR, ceil=BAND_TAIL_SLAB_CEIL,
         budget_bytes=eff_budget,
     ))
-    slab_cap = min(acc_cap, float(tile_bytes)) if float(tile_bytes) > 0.0 else acc_cap
+    plane_slab_cap = float(static_cap_bytes(
+        BAND_TAIL_SLAB_FRAC, floor=BAND_TAIL_SLAB_FLOOR, ceil=BAND_TAIL_PLANE_SLAB_CEIL,
+        budget_bytes=eff_budget,
+    ))
+    slab_cap = (
+        min(plane_slab_cap, float(tile_bytes))
+        if (0.0 < float(tile_bytes) < float(1 << 30))
+        else plane_slab_cap
+    )
     slab_tile = min(8.0 * n_r * float(BAND_TAIL_TABLES), slab_cap)
     orbital_tables_rbox = _orbital_tables_rbox_bytes(n_sets, n_r, acc_cap)
     r_super_cap = float(static_cap_bytes(

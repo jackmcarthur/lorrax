@@ -298,11 +298,10 @@ def _orbital_functions_core(
     k_c = wfn_plan.extract_compact_from_box(k_cart)
     k2_c = jnp.sum(k_c * k_c, axis=0)
     eps_bc = eps[:, None, None, None, None]
-    t_c = k2_c if real_gamma else (k2_c - eps_bc)
+    t_c = k2_c
 
     def _apply_v(field):
-        v_f = local_potential(field, v_scf)
-        return (v_f - eps_bc * field) if real_gamma else v_f
+        return local_potential(field, v_scf) - eps_bc * field
 
     def _to_rbox(spec_stack):
         r = wfn_plan.compact_to_rbox(spec_stack, norm="forward")
@@ -342,7 +341,7 @@ def _orbital_functions_core(
             ik_full = 0.5j * (k_cart - k_neg)
         else:
             p_g = full.rbox_to_compact(p, norm="forward")
-            t_full, ik_full = jnp.sum(k_cart * k_cart, axis=0) - eps_bc, 1j * k_cart
+            t_full, ik_full = jnp.sum(k_cart * k_cart, axis=0), 1j * k_cart
         c_full = wfn_plan.embed_compact_to_box(c_box)
         r4 = full.compact_to_rbox(jnp.stack([
             t_full * p_g, *(ik_full[a] * p_g + t_full * ik_full[a] * c_full for a in range(3)),
@@ -647,50 +646,86 @@ def table_values(pull, functions):
     return jnp.sum(pull[:, :, :, None, :] * prod[None], axis=(1, 2, 4))
 
 
-def table_values_compressed(pull_ch, functions, *, mode: str = "ch65"):
-    """``sum_{c,r} pull_ch[e, c, r] * theta_ch[c](functions)(r)`` orbital by orbital: ``(e, nb)``.
-
-    Supports ``mode`` in ``('ch42', 'ch65', 'full80', 'slope12', 'slope15')`` without materializing
-    the 80-channel ``(5, 16, nb, n_r)`` product tensor (at most 1 grid per left index ``i``).
-    """
+def _build_table_val_row_specs(mode: str):
+    """Precompute per-row vectorized contraction metadata for :func:`table_values_compressed`."""
     if mode == "slope12":
         i_idx, j_idx, j_scale, h15_scale = (a[:12] for a in theta_channel_spec("ch42"))
     elif mode == "slope15":
         i_idx, j_idx, j_scale, h15_scale = (a[:15] for a in theta_channel_spec("ch65"))
     else:
         i_idx, j_idx, j_scale, h15_scale = theta_channel_spec(mode)
-    n_e, n_ch = int(pull_ch.shape[0]), int(pull_ch.shape[1])
-    if n_ch != int(i_idx.size):
-        raise ValueError(
-            f"table_values_compressed: pull_ch has {n_ch} channels, expected {int(i_idx.size)} for mode {mode!r}."
-        )
-    ns = int(functions.shape[2])
-    g15 = functions[15]
-    has_h15_cols = bool(np.any(h15_scale != 0.0))
-    g_tilde = {col: functions[col] - 0.5 * g15 for col in (9, 12, 14)} if has_h15_cols else {}
-    total = None
+    n_ch = int(i_idx.size)
+    rows = []
     for i in range(N_LEFT):
-        slots = [c for c in range(n_ch) if int(i_idx[c]) == i]
-        if not slots:
+        slots = np.asarray([c for c in range(n_ch) if int(i_idx[c]) == i], dtype=np.int32)
+        if slots.size == 0:
             continue
-        gi = functions[i]                                               # (nb, ns, n_r)
-        row_sum = None
-        for c in slots:
-            jc = int(j_idx[c])
-            js = float(j_scale[c])
-            hs = float(h15_scale[c])
-            if hs == -0.5 and js == 1.0 and jc in g_tilde:
-                gj = g_tilde[jc]
-            elif hs == 0.0:
-                gj = functions[jc] if js == 1.0 else (js * functions[jc])
-            else:
-                gj = js * functions[jc] + hs * g15
-            term = pull_ch[:, c, None, None, :] * gj[None]              # (e, nb, ns, n_r)
-            row_sum = term if row_sum is None else (row_sum + term)
-        part = sum(
-            jnp.sum(_re_conj_mul(gi[None, :, sp, :], row_sum[:, :, sp, :]), axis=-1)
-            for sp in range(ns)
+        j_cols = np.asarray(j_idx[slots], dtype=np.int32)
+        js = np.asarray(j_scale[slots], dtype=np.float64)
+        hs = np.asarray(h15_scale[slots], dtype=np.float64)
+        j_slice = (
+            slice(int(j_cols[0]), int(j_cols[-1]) + 1)
+            if (j_cols.size > 0 and np.array_equal(j_cols, np.arange(j_cols[0], j_cols[0] + j_cols.size, dtype=np.int32)))
+            else None
         )
+        s_slice = (
+            slice(int(slots[0]), int(slots[-1]) + 1)
+            if (slots.size > 0 and np.array_equal(slots, np.arange(slots[0], slots[0] + slots.size, dtype=np.int32)))
+            else None
+        )
+        js_is_one = bool(np.all(js == 1.0))
+        hs_terms = tuple((int(slots[k]), float(hs[k])) for k in range(int(slots.size)) if hs[k] != 0.0)
+        for arr in (slots, j_cols, js):
+            arr.setflags(write=False)
+        rows.append((i, slots, s_slice, j_cols, j_slice, js, js_is_one, hs_terms))
+    return n_ch, tuple(rows)
+
+
+_TABLE_VAL_ROW_SPECS: dict[str, tuple[int, tuple]] = {
+    m: _build_table_val_row_specs(m) for m in ("ch42", "ch65", "full80", "slope12", "slope15")
+}
+
+
+def table_values_compressed(pull_ch, functions, *, mode: str = "ch65"):
+    """``sum_{c,r} pull_ch[e, c, r] * theta_ch[c](functions)(r)`` orbital by orbital: ``(e, nb)``.
+
+    Supports ``mode`` in ``('ch42', 'ch65', 'full80', 'slope12', 'slope15')`` without materializing
+    the 80-channel ``(5, 16, nb, n_r)`` product tensor (5 vectorized row contractions, at most 1
+    grid per left index ``i``).
+    """
+    try:
+        expected_ch, row_specs = _TABLE_VAL_ROW_SPECS[mode]
+    except KeyError as exc:
+        raise ValueError(
+            f"Unknown theta channel mode {mode!r}; expected one of {tuple(_TABLE_VAL_ROW_SPECS)}."
+        ) from exc
+    n_e, n_ch = int(pull_ch.shape[0]), int(pull_ch.shape[1])
+    if n_ch != expected_ch:
+        raise ValueError(
+            f"table_values_compressed: pull_ch has {n_ch} channels, expected {expected_ch} for mode {mode!r}."
+        )
+    is_c = jnp.iscomplexobj(functions)
+    g15 = functions[15]
+    total = None
+    for i, slots, s_slice, j_cols, j_slice, js, js_is_one, hs_terms in row_specs:
+        gi = functions[i]                                               # (nb, ns, n_r)
+        p_row = pull_ch[:, s_slice, :] if s_slice is not None else jnp.take(pull_ch, jnp.asarray(slots), axis=1)
+        if not js_is_one:
+            p_row = p_row * jnp.asarray(js)[None, :, None]
+        g_j = functions[j_slice] if j_slice is not None else jnp.take(functions, jnp.asarray(j_cols), axis=0)
+        p15 = sum(h_w * pull_ch[:, c_s, :] for c_s, h_w in hs_terms) if hs_terms else None
+        if is_c:
+            row_re = jnp.einsum("ecr,cbsr->ebsr", p_row, g_j.real)
+            row_im = jnp.einsum("ecr,cbsr->ebsr", p_row, g_j.imag)
+            if p15 is not None:
+                row_re = row_re + p15[:, None, None, :] * g15.real[None]
+                row_im = row_im + p15[:, None, None, :] * g15.imag[None]
+            part = jnp.sum(gi.real[None] * row_re + gi.imag[None] * row_im, axis=(2, 3))
+        else:
+            row_sum = jnp.einsum("ecr,cbsr->ebsr", p_row, g_j)
+            if p15 is not None:
+                row_sum = row_sum + p15[:, None, None, :] * g15[None]
+            part = jnp.sum(gi[None] * row_sum, axis=(2, 3))
         total = part if total is None else (total + part)
     return jnp.zeros((n_e, int(functions.shape[1])), dtype=jnp.float64) if total is None else total
 
