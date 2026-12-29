@@ -251,8 +251,7 @@ def atom_closure_value(phi, right, b, c, half, d):
 
     turned = jnp.einsum("mPQxy,qQunyr->qPmunxr", c, right.reshape(-1, c.shape[2], *right.shape[1:]))
     turned = turned.reshape(-1, *turned.shape[2:])
-    left = jnp.einsum("puns,xs->punxs", twice(phi), b) + jnp.einsum(
-        "puns,xs->punxs", lax.stop_gradient(phi), twice(b) - b)     # added before the one large product
+    left = twice(phi[:, :, :, None, :] * b[None, None, None, :, :])
     form = jnp.einsum("punxkr,pmvnxr->kmuvn", jnp.einsum("punxs,skr->punxkr", left, half), turned)
     return sum(d[i, 0] * f[0, 0] + d[i, 1] * (f[0, 1] + f[1, 0]) + d[i, 2] * f[1, 1]
                for i, f in enumerate(form[k - 1, m - 1] for k, m in btm._POWERS))
@@ -260,42 +259,30 @@ def atom_closure_value(phi, right, b, c, half, d):
 
 def closure_orbital_pull_bytes(
     grid, n_atoms: int, n_s: int, rank: int, n_x: int, *, spins: int = 1, n_batch: int = 16,
+    real_gamma: bool = False,
 ) -> int:
     """Peak per-device working bytes of :func:`closure_orbital_pull` for one orbital micro-batch + atom batch."""
     n_r = int(np.prod(grid))
-    fft_tape = 16 * 20 * btm.N_ORB * int(spins) * n_r
-    atom_batch = 4 * 8 * 4 * int(spins) * int(n_atoms) * (int(n_s) + int(n_x) * int(rank)) * int(n_batch)
+    p_ch = 1 if real_gamma else 2 * int(spins)
+    fft_tape = 16 * (10 if real_gamma else 20) * btm.N_ORB * int(spins) * n_r
+    atom_batch = 4 * 8 * (2 * p_ch) * int(n_atoms) * (int(n_s) + int(n_x) * int(rank)) * int(n_batch)
     return int(fft_tape + atom_batch)
 
 
-def _orbital_phi_replicated(coeff, index, k_crys, eps, g_cart, cart, v_scf, proj_t, *, plan):
+def _orbital_phi_replicated(
+    coeff, index, k_crys, eps, g_cart, cart, v_scf, proj_t, *, plan=None, real_gamma: bool = False,
+):
     """Compute ``[psi, (H - eps) psi]`` (shape ``(2, nb, ns, n_r)``) for legacy replicated/no projectors (2 pruned IFFTs)."""
-    from common.fft_helpers import SphereBoxPlan
-    from psp.dft_operators import local_potential
-
-    grid = v_scf.shape
-    wfn_plan = SphereBoxPlan.full(grid) if plan is None else plan
-    n_r = int(np.prod(grid))
-    nb, ns = int(coeff.shape[0]), int(coeff.shape[1])
-
-    k_cart = (g_cart + (k_crys @ cart)[:, None]).reshape(3, *grid)
-    c_box = wfn_plan.scatter_to_compact(coeff, index, compact_index=True)
-    k_c = wfn_plan.extract_compact_from_box(k_cart)
-    t_c = jnp.sum(k_c * k_c, axis=0) - eps[:, None, None, None, None]
-    r2 = wfn_plan.compact_to_rbox(jnp.stack([c_box, t_c * c_box], axis=0), norm="forward")
-    psi, t_psi = r2[0], r2[1]
-    psi_flat = psi.reshape(nb, ns, n_r)
-
-    if proj_t is not None:
-        at, position, beta, coupling, cover = proj_t
-        phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", position, k_crys))
-        on = jnp.einsum("astxy,ayr,ntar->nsax", coupling, beta, psi_flat[..., at] * phase / float(n_r))
-        p = -btm.spread(jnp.einsum("nsax,axr->nsar", on, beta) * jnp.conj(phase), cover).reshape(nb, ns, *grid)
-    else:
-        p = jnp.zeros_like(psi)
-
-    rem = t_psi + local_potential(psi, v_scf) - p
-    return jnp.stack([psi_flat, rem.reshape(nb, ns, n_r)], axis=0)
+    n_r = int(np.prod(v_scf.shape))
+    apply_vnl = (
+        None if proj_t is None
+        else lambda psi_flat: btm._apply_vnl_replicated(
+            psi_flat, k_crys, proj_t, n_r=n_r, real_gamma=real_gamma)
+    )
+    return btm._orbital_functions_core(
+        coeff, index, k_crys, eps, g_cart, cart, v_scf, apply_vnl,
+        plan=plan, real_gamma=real_gamma, phi_only=True,
+    )
 
 
 @lru_cache(maxsize=16)
@@ -308,12 +295,15 @@ def closure_orbital_pull_program(
     has_atoms: bool = True,
     max_batch: int = 64,
     micro_batch: int | None = None,
+    real_gamma: bool = False,
 ):
     """Compiled ``shard_map`` backward pass through orbital closure (value + slopes + parameter gradients).
 
     Decouples the full-grid 15-FFT ``orbital_functions`` micro-batches (``few``) from the wide
     atom-sphere :func:`atom_closure_value` GEMMs (``n_batch <= max_batch``) so ``half`` is read
-    once per wide batch rather than once per orbital.
+    once per wide batch rather than once per orbital.  With ``real_gamma=True`` (real-gauge
+    Gamma scalar orbitals), uses 2-for-1 real-pair FFTs, ``p = 1`` real atom-sphere channels,
+    and even-in-G gradient projection after ``jax.jvp``.
 
     Supports ``ShardedProjectors`` in both ``sharded_hoisted`` (differentiate w.r.t. gathered
     ``beta_g`` and reduce once via ``ordered_psum_scatter`` outside the orbital scan) and
@@ -335,18 +325,21 @@ def closure_orbital_pull_program(
     rep = P()
     at_shard_3d = P(("x", "y"), None, None)
 
-    def local(rows, index, k_crys, energy, weight, ham_t, table, half, atoms_t, b, c, e_ref):
+    def local(rows, index, k_crys, energy, weight, ham_t, table, half, atoms_t, b, c, e_ref, partner):
         g_cart, cart, v_scf, proj_t = ham_t
         n_k, n, ng_tot = (int(d) for d in rows.shape)
         n_g_orb = int(index.shape[1])
         spins = ng_tot // n_g_orb
+        p_ch = 1 if real_gamma else 2 * spins
         own = lax.axis_index(("x", "y")) * n + jnp.arange(n, dtype=jnp.int32)
+        part_g = (partner[0] if partner.ndim == 2 else partner) if real_gamma else None
+        zero_k = jnp.zeros(3, dtype=jnp.float64) if real_gamma else None
 
         hoisted_base = None
         if proj_mode == "sharded_hoisted":
             ic, pc, bc, cc, nc = proj_t
             ag = lambda x: lax.all_gather(x, ("x", "y"), axis=0, tiled=True)
-            hoisted_base = (ag(ic), ag(pc), ag(cc), ag(nc))
+            hoisted_base = (ag(ic), None if real_gamma else ag(pc), ag(cc), ag(nc))
             beta_init = ag(bc)
         elif proj_mode in ("sharded_stream", "replicated"):
             beta_init = proj_t[2]
@@ -354,14 +347,16 @@ def closure_orbital_pull_program(
             beta_init = jnp.zeros((), dtype=jnp.float64)
 
         few = tile_units(
-            16.0 * 20 * btm.N_ORB * spins * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.25))
+            16.0 * (10 if real_gamma else 20) * btm.N_ORB * spins * n_r,
+            n, balanced=True, cap_bytes=static_cap_bytes(0.25),
+        )
         if micro_batch is not None:
             few = max(1, min(few, int(micro_batch)))
         if has_atoms:
             at_index, at_pos, at_basis = atoms_t
             n_at_g, n_s, rank = (int(d) for d in at_basis.shape)
             n_x = int(b.shape[1])
-            bytes_per_orb_at = 4.0 * 8.0 * 4.0 * spins * n_at_g * (n_s + n_x * rank)
+            bytes_per_orb_at = 4.0 * 8.0 * (2.0 * p_ch) * n_at_g * (n_s + n_x * rank)
             max_b_mem = tile_units(max(1.0, bytes_per_orb_at), n, cap_bytes=static_cap_bytes(0.15))
             cap_b = max(1, min(int(max_batch), max_b_mem))
             few = min(few, cap_b)
@@ -375,9 +370,17 @@ def closure_orbital_pull_program(
             n_sub = 1
             n_batch = few
 
+        def _finish_grad(g_c):
+            # df = Re sum(first dcoeff) = 2 Re <dcoeff|open>; for real-gamma 2-for-1 packing,
+            # projecting onto the even-in-G subspace cancels the paired cross-term identically
+            # (R-linear in g_c, so applying after jax.jvp matches projecting inside every micro-step).
+            op = 0.5 * jnp.conj(g_c)
+            return 0.5 * (op + jnp.conj(jnp.take(op, part_g, axis=-1))) if real_gamma else op
+
         def one(total, args):
             coeff_w, e_w, w_w, k_i = args
-            k, ix = k_crys[k_i], index[k_i]
+            k = zero_k if real_gamma else k_crys[k_i]
+            ix = index[k_i]
 
             def _eval_g(c_m, e_m, v_in, beta_in):
                 c_r = c_m.reshape(few, spins, n_g_orb)
@@ -385,20 +388,20 @@ def closure_orbital_pull_program(
                     ig, pg, cg, ng = hoisted_base
                     return bto.orbital_functions_sharded(
                         c_r, ix, k, e_m, g_cart, cart, v_in, None,
-                        plan=plan, real_gamma=False, a_chunk=a_chunk,
+                        plan=plan, real_gamma=real_gamma, a_chunk=a_chunk,
                         hoisted_proj=(ig, pg, beta_in, cg, ng),
                     )
                 if proj_mode == "sharded_stream":
                     return bto.orbital_functions_sharded(
                         c_r, ix, k, e_m, g_cart, cart, v_in, proj_t,
-                        plan=plan, real_gamma=False, a_chunk=a_chunk,
+                        plan=plan, real_gamma=real_gamma, a_chunk=a_chunk,
                         hoisted_proj=None, beta_own=beta_in,
                     )
                 proj_obj = (btm.Projectors(proj_t[0], proj_t[1], beta_in, proj_t[3], proj_t[4])
                             if proj_mode == "replicated" else None)
                 return btm.orbital_functions(
                     c_r, ix, k, e_m, btm.Hamiltonian(g_cart, cart, v_in, proj_obj),
-                    plan=plan, real_gamma=False,
+                    plan=plan, real_gamma=real_gamma,
                 )
 
             if not has_atoms:
@@ -412,14 +415,17 @@ def closure_orbital_pull_program(
                     val_b, (c_bar_b, v_bar_b, beta_bar_b) = jax.value_and_grad(
                         _loc_only, argnums=(0, 1, 2)
                     )(coeff_w[0], v_scf, beta_init)
-                    return val_b, (c_bar_b, v_bar_b, beta_bar_b, jnp.zeros_like(b), jnp.zeros_like(c))
+                    return (
+                        lax.stop_gradient(val_b),
+                        (c_bar_b, *lax.stop_gradient((v_bar_b, beta_bar_b)), jnp.zeros_like(b), jnp.zeros_like(c)),
+                    )
 
                 (own_val, (first, *parts)), (_, (slope, *_)) = jax.jvp(
                     gradient_no_atoms, (e_w,), (jnp.ones_like(e_w),))
                 return (jax.tree.map(jnp.add, total, (*parts, own_val)),
-                        (0.5 * jnp.conj(first), 0.5 * jnp.conj(slope)))
+                        (_finish_grad(first), _finish_grad(slope)))
 
-            phase = jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", at_pos, k))
+            phase = None if real_gamma else jnp.exp(2j * jnp.pi * jnp.einsum("asc,c->as", at_pos, k))
 
             def _eval_phi_raw(c_m, e_m, v_in, beta_in):
                 c_r = c_m.reshape(few, spins, n_g_orb)
@@ -427,18 +433,24 @@ def closure_orbital_pull_program(
                     ig, pg, cg, ng = hoisted_base
                     return bto.orbital_phi_sharded(
                         c_r, ix, k, e_m, g_cart, cart, v_in, None,
-                        plan=plan, a_chunk=a_chunk, hoisted_proj=(ig, pg, beta_in, cg, ng),
+                        plan=plan, real_gamma=real_gamma, a_chunk=a_chunk,
+                        hoisted_proj=(ig, pg, beta_in, cg, ng),
                     )
                 if proj_mode == "sharded_stream":
                     return bto.orbital_phi_sharded(
                         c_r, ix, k, e_m, g_cart, cart, v_in, proj_t,
-                        plan=plan, a_chunk=a_chunk, hoisted_proj=None, beta_own=beta_in,
+                        plan=plan, real_gamma=real_gamma, a_chunk=a_chunk,
+                        hoisted_proj=None, beta_own=beta_in,
                     )
                 p_t = ((proj_t[0], proj_t[1], beta_in, proj_t[3], proj_t[4])
                        if proj_mode == "replicated" else None)
-                return _orbital_phi_replicated(c_r, ix, k, e_m, g_cart, cart, v_in, p_t, plan=plan)
+                return _orbital_phi_replicated(
+                    c_r, ix, k, e_m, g_cart, cart, v_in, p_t, plan=plan, real_gamma=real_gamma,
+                )
 
             def _to_phi(psi_rem):
+                if real_gamma:
+                    return jnp.transpose(psi_rem[..., at_index], (3, 2, 0, 1, 4))
                 phi = psi_rem[..., at_index] * phase
                 phi = jnp.concatenate([phi.real, phi.imag], axis=2)
                 return jnp.transpose(phi, (3, 2, 0, 1, 4))          # (atom, p, 2, few, s)
@@ -452,7 +464,7 @@ def closure_orbital_pull_program(
                         (coeff_w, e_w_in),
                     )
                     phi_b = jnp.transpose(phi_sub, (1, 2, 3, 0, 4, 5)).reshape(
-                        n_at_g, 2 * spins, 2, n_batch, n_s)
+                        n_at_g, p_ch, 2, n_batch, n_s)
 
                 right_b = lax.map(lambda x: jnp.einsum("puns,xs,sr->punxr", *x), (phi_b, b, at_basis))
                 e_b = e_w_in.reshape(n_batch)
@@ -486,14 +498,19 @@ def closure_orbital_pull_program(
                     (_, loc_v), (c_bar_m, v_bar_m, beta_bar_m) = jax.value_and_grad(
                         _micro_loss, argnums=(0, 1, 2), has_aux=True
                     )(c_m, v_scf, beta_init)
-                    return loc_v, c_bar_m, v_bar_m, beta_bar_m
+                    return (
+                        lax.stop_gradient(loc_v),
+                        c_bar_m,
+                        lax.stop_gradient(v_bar_m),
+                        lax.stop_gradient(beta_bar_m),
+                    )
 
                 if n_sub == 1:
                     loc_val_b, first_b, v_bar_b, beta_bar_b = _micro_vg(
                         coeff_w[0], e_w_in[0], w_w[0], phi_bar_b)
                 else:
                     phi_bar_sub = jnp.transpose(
-                        phi_bar_b.reshape(n_at_g, 2 * spins, 2, n_sub, few, n_s),
+                        phi_bar_b.reshape(n_at_g, p_ch, 2, n_sub, few, n_s),
                         (3, 0, 1, 2, 4, 5),
                     )
 
@@ -511,13 +528,15 @@ def closure_orbital_pull_program(
                     )
                     first_b = c_bar_sub.reshape(n_batch, ng_tot)
 
-                return loc_val_b + atom_val, (first_b, v_bar_b, beta_bar_b, b_bar_b, c_bar_b)
+                return (
+                    lax.stop_gradient(loc_val_b + atom_val),
+                    (first_b, *lax.stop_gradient((v_bar_b, beta_bar_b, b_bar_b, c_bar_b))),
+                )
 
             (own_value, (first, *parts)), (_, (slope, *_)) = jax.jvp(
                 gradient, (e_w,), (jnp.ones_like(e_w),))
-            # df = Re sum(first dcoeff) = 2 Re <dcoeff|open>
             return (jax.tree.map(jnp.add, total, (*parts, own_value)),
-                    (0.5 * jnp.conj(first), 0.5 * jnp.conj(slope)))
+                    (_finish_grad(first), _finish_grad(slope)))
 
         def batches(a):
             pad_b = n_wide * n_batch - n
@@ -559,7 +578,7 @@ def closure_orbital_pull_program(
     beta_out_spec = at_shard_3d if proj_mode in ("sharded_hoisted", "sharded_stream") else rep
     return compiled(
         mesh, local,
-        (rows_spec, rep, rep, rep, rep, ham_spec, rep, rep, atoms_spec, rep, rep, rep),
+        (rows_spec, rep, rep, rep, rep, ham_spec, rep, rep, atoms_spec, rep, rep, rep, rep),
         ((rows_spec, rows_spec), (rep, beta_out_spec, rep, rep, rep)),
     )
 
@@ -585,17 +604,27 @@ def closure_orbital_pull(
     a_chunk: int | None = None,
     max_batch: int = 64,
     micro_batch: int | None = None,
+    real_gamma: bool = False,
+    partner=None,
 ):
     """Evaluate per-orbital closure value and gradients w.r.t. ``(rows, e, v_scf, beta, b, c)``.
 
     Takes only arrays and small tables (never whole ``Preparation``).  Returns
     ``((opened, slope), (v_bar, beta_bar, b_bar, c_bar, value))`` where ``beta_bar`` is sharded
     on ``P(('x', 'y'), None, None)`` when ``ham.projectors`` is :class:`ShardedProjectors`.
+    With ``real_gamma=True``, ``partner`` (shape ``(1, n_G)`` or ``(n_G,)``) projects orbital
+    gradients onto the real-space (even-in-G) subspace.
     """
     from common.collectives import device_put_process_local_cached
     from common.fft_helpers import SphereBoxPlan
     from jax.sharding import NamedSharding, PartitionSpec as P
     from . import band_tail_orbitals as bto
+
+    if real_gamma:
+        if partner is None:
+            raise ValueError("closure_orbital_pull(..., real_gamma=True) requires partner.")
+        if int(rows.shape[2]) != int(index.shape[1]):
+            raise ValueError("closure_orbital_pull(..., real_gamma=True) requires scalar (nspinor=1) orbitals.")
 
     grid = tuple(int(v) for v in ham.v_scf.shape)
     plan_use = SphereBoxPlan.full(grid) if plan is None else plan
@@ -613,12 +642,15 @@ def closure_orbital_pull(
     c_arg = c if has_atoms else zero_s
     e_ref_arg = (e_ref if isinstance(e_ref, jax.Array)
                  else device_put_process_local_cached(np.float64(e_ref), rep))
+    k_arg = zero_s if (real_gamma and k_crys is None) else k_crys
+    partner_arg = partner if real_gamma else zero_s
     prog = closure_orbital_pull_program(
         mesh, plan_use, mode_use, chunk_use, bool(with_table), bool(has_atoms),
-        int(max_batch), micro_batch,
+        int(max_batch), micro_batch, bool(real_gamma),
     )
     return prog(
-        rows, index, k_crys, energy, weight, ham_t, table_arg, half_arg, atoms_t, b_arg, c_arg, e_ref_arg,
+        rows, index, k_arg, energy, weight, ham_t, table_arg, half_arg, atoms_t, b_arg, c_arg, e_ref_arg,
+        partner_arg,
     )
 
 

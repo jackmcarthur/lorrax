@@ -258,6 +258,21 @@ def _resolve_sharded_vnl_inputs(proj_t, hoisted_proj, beta_own):
     return (proj_t[0], proj_t[1], beta_own, proj_t[3], proj_t[4]), None
 
 
+def _sharded_vnl_fn(proj_t, hoisted_proj, beta_own, k_crys, *, n_r: int, real_gamma: bool, a_chunk: int):
+    """Build the sharded ``apply_vnl(psi_flat)`` closure for :func:`btm._orbital_phi_core` / ``_orbital_functions_core``."""
+    proj_use, hoisted_use = _resolve_sharded_vnl_inputs(proj_t, hoisted_proj, beta_own)
+    if hoisted_use is not None:
+        idx_g, pos_g, beta_g, coup_g, cnt_g = hoisted_use
+        return lambda psi_flat: _apply_vnl_gathered(
+            psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g, n_r=n_r, real_gamma=real_gamma,
+        )
+    if proj_use is not None:
+        return lambda psi_flat: _apply_vnl_streamed(
+            psi_flat, k_crys, proj_use, n_r=n_r, real_gamma=real_gamma, a_chunk=a_chunk,
+        )
+    return None
+
+
 def orbital_phi_sharded(
     coeff,
     index,
@@ -269,43 +284,20 @@ def orbital_phi_sharded(
     proj_t,
     *,
     plan=None,
+    real_gamma: bool = False,
     a_chunk: int = 1,
     hoisted_proj=None,
     beta_own=None,
 ):
     """Compute ``[psi, (H - eps) psi]`` (shape ``(2, nb, ns, n_r)``) with only 2 pruned IFFTs."""
-    from common.fft_helpers import SphereBoxPlan
-    from psp.dft_operators import local_potential
-
-    grid = v_scf.shape
-    wfn_plan = SphereBoxPlan.full(grid) if plan is None else plan
-    n_r = int(np.prod(grid))
-    nb, ns = int(coeff.shape[0]), int(coeff.shape[1])
-
-    k_cart = (g_cart + (k_crys @ cart)[:, None]).reshape(3, *grid)
-    c_box = wfn_plan.scatter_to_compact(coeff, index, compact_index=True)
-    k_c = wfn_plan.extract_compact_from_box(k_cart)
-    t_c = jnp.sum(k_c * k_c, axis=0) - eps[:, None, None, None, None]
-    r2 = wfn_plan.compact_to_rbox(jnp.stack([c_box, t_c * c_box], axis=0), norm="forward")
-    psi, t_psi = r2[0], r2[1]
-    psi_flat = psi.reshape(nb, ns, n_r)
-
-    proj_use, hoisted_use = _resolve_sharded_vnl_inputs(proj_t, hoisted_proj, beta_own)
-    if hoisted_use is not None:
-        idx_g, pos_g, beta_g, coup_g, cnt_g = hoisted_use
-        p = _apply_vnl_gathered(
-            psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g,
-            n_r=n_r, real_gamma=False,
-        ).reshape(nb, ns, *grid)
-    elif proj_use is not None:
-        p = _apply_vnl_streamed(
-            psi_flat, k_crys, proj_use, n_r=n_r, real_gamma=False, a_chunk=a_chunk,
-        ).reshape(nb, ns, *grid)
-    else:
-        p = jnp.zeros_like(psi)
-
-    rem = t_psi + local_potential(psi, v_scf) - p
-    return jnp.stack([psi_flat, rem.reshape(nb, ns, n_r)], axis=0)
+    apply_vnl = _sharded_vnl_fn(
+        proj_t, hoisted_proj, beta_own, k_crys,
+        n_r=int(np.prod(v_scf.shape)), real_gamma=real_gamma, a_chunk=a_chunk,
+    )
+    return btm._orbital_functions_core(
+        coeff, index, k_crys, eps, g_cart, cart, v_scf, apply_vnl,
+        plan=plan, real_gamma=real_gamma, phi_only=True,
+    )
 
 
 def orbital_functions_sharded(
@@ -325,90 +317,14 @@ def orbital_functions_sharded(
     beta_own=None,
 ):
     """:func:`btm.orbital_functions` backed by :class:`ShardedProjectors` (0 replicated ``beta``)."""
-    from common.fft_helpers import SphereBoxPlan
-    from psp.dft_operators import local_potential
-
-    grid = v_scf.shape
-    full = SphereBoxPlan.full(grid)
-    wfn_plan = full if plan is None else plan
-    n_r = int(np.prod(grid))
-    nb, ns = int(coeff.shape[0]), int(coeff.shape[1])
-
-    if real_gamma:
-        c_in, _ = btm._pack_real_pairs(coeff)
-        k_cart = g_cart.reshape(3, *grid)
-    else:
-        c_in = coeff
-        k_cart = (g_cart + (k_crys @ cart)[:, None]).reshape(3, *grid)
-    c_box = wfn_plan.scatter_to_compact(c_in, index, compact_index=True)
-    k_c = wfn_plan.extract_compact_from_box(k_cart)
-    k2_c = jnp.sum(k_c * k_c, axis=0)
-    t_c = k2_c if real_gamma else (k2_c - eps[:, None, None, None, None])
-    eps_bc = eps[:, None, None, None, None]
-
-    def _apply_v(field):
-        v_f = local_potential(field, v_scf)
-        return (v_f - eps_bc * field) if real_gamma else v_f
-
-    ik_c = 1j * k_c
-
-    def _to_rbox(spec_stack):
-        r = wfn_plan.compact_to_rbox(spec_stack, norm="forward")
-        return btm._unpack_real_pairs(r, nb, axis=1) if real_gamma else r
-
-    c_terms = [
-        c_box,
-        *(ik_c[a] * c_box for a in range(3)),
-        *(ik_c[a] * ik_c[b] * c_box for a, b in btm._PAIRS),
-        t_c * c_box,
-    ]
-    r11 = _to_rbox(jnp.stack(c_terms, axis=0))
-    psi, grads, t_psi = r11[0], (r11[1], r11[2], r11[3]), r11[10]
-    psi_flat = psi.reshape(nb, ns, n_r)
-
-    proj_use, hoisted_use = _resolve_sharded_vnl_inputs(proj_t, hoisted_proj, beta_own)
-    if hoisted_use is not None:
-        idx_g, pos_g, beta_g, coup_g, cnt_g = hoisted_use
-        p = _apply_vnl_gathered(
-            psi_flat, k_crys, idx_g, pos_g, beta_g, coup_g, cnt_g,
-            n_r=n_r, real_gamma=real_gamma,
-        ).reshape(nb, ns, *grid)
-    else:
-        p = _apply_vnl_streamed(
-            psi_flat, k_crys, proj_use, n_r=n_r, real_gamma=real_gamma, a_chunk=a_chunk,
-        ).reshape(nb, ns, *grid)
-
-    if real_gamma:
-        p_in, _ = btm._pack_real_pairs(p)
-        p_g = full.rbox_to_compact(p_in, norm="forward")
-        neg_x = (-jnp.arange(grid[0])) % grid[0]
-        neg_y = (-jnp.arange(grid[1])) % grid[1]
-        neg_z = (-jnp.arange(grid[2])) % grid[2]
-        k_neg = k_cart[:, neg_x][:, :, neg_y][:, :, :, neg_z]
-        t_full = 0.5 * (jnp.sum(k_cart * k_cart, axis=0) + jnp.sum(k_neg * k_neg, axis=0))
-        ik_full = 0.5j * (k_cart - k_neg)
-    else:
-        p_g = full.rbox_to_compact(p, norm="forward")
-        t_full = jnp.sum(k_cart * k_cart, axis=0) - eps_bc
-        ik_full = 1j * k_cart
-
-    c_full = wfn_plan.embed_compact_to_box(c_box)
-    batch4 = jnp.stack([
-        t_full * p_g,
-        *(ik_full[a] * p_g + t_full * ik_full[a] * c_full for a in range(3)),
-    ], axis=0)
-    r4 = full.compact_to_rbox(batch4, norm="forward")
-    if real_gamma:
-        r4 = btm._unpack_real_pairs(r4, nb, axis=1)
-
-    out = [
-        psi, p, *grads,
-        r4[0] + _apply_v(p),
-        *(r4[1 + a] + _apply_v(grads[a]) for a in range(3)),
-        *(r11[4 + i] for i in range(6)),
-        0.5 * (t_psi + _apply_v(psi) + p),
-    ]
-    return jnp.stack([x.reshape(nb, ns, n_r) for x in out])
+    apply_vnl = _sharded_vnl_fn(
+        proj_t, hoisted_proj, beta_own, k_crys,
+        n_r=int(np.prod(v_scf.shape)), real_gamma=real_gamma, a_chunk=a_chunk,
+    )
+    return btm._orbital_functions_core(
+        coeff, index, k_crys, eps, g_cart, cart, v_scf, apply_vnl,
+        plan=plan, real_gamma=real_gamma,
+    )
 
 
 _orbital_functions_sharded = orbital_functions_sharded
