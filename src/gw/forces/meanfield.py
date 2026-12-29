@@ -325,30 +325,55 @@ class MeanField:
         )
         self.inverse = _inverse_program(prep.mesh)(self.occupied.rows, self.kinetic, self.live)
 
-    def _can_cache_dense_z(self) -> bool:
-        """Whether device-only dense ``Z (n_k, total_R, n_G)`` fits ``<= min(0.08 * free_room, 4 GiB)``."""
+    def _resolve_vnl_stage_plan(self) -> tuple[bool, int]:
+        """Latch dense-Z eligibility and streaming cap once per stage burst (cleared by ``rest()``).
+
+        Avoids calling ``memory.room_or_none(bucketed=True)`` (BFC stats + cross-rank collective)
+        on every CG iteration when dense ``Z`` does not fit, and prevents mid-CG cap flips.
+        """
         from lxkit import memory
-        from psp.vnl_ops import VNLStreamingPack
-        pack = getattr(self, "vnl_pack", None)
-        if self.mesh is None or not isinstance(pack, VNLStreamingPack) or int(pack.total_R) == 0:
-            return False
-        g_arr = getattr(self, "g", None)
-        if g_arr is None or getattr(g_arr, "ndim", 0) < 2:
-            return False
-        z_bytes = int(g_arr.shape[0]) * int(pack.total_R) * int(g_arr.shape[1]) * 16
+        from psp.vnl_ops import VNLStreamingPack, _quantize_vnl_stream_cap_bytes
+
         override = getattr(self, "_dense_z_cap_bytes", None)
-        if override is not None:
-            return z_bytes <= int(override)
+        latched = getattr(self, "_vnl_stage_plan", None)
+        if latched is not None and latched[0] == override:
+            return latched[1], latched[2]
+
+        pack = getattr(self, "vnl_pack", None)
+        g_arr = getattr(self, "g", None)
+        has_pack = (
+            self.mesh is not None
+            and isinstance(pack, VNLStreamingPack)
+            and int(pack.total_R) > 0
+            and g_arr is not None
+            and getattr(g_arr, "ndim", 0) >= 2
+        )
         avail = memory.room_or_none(bucketed=True)
         if avail is None:
             avail = getattr(self.prep, "device_budget", None)
-        if avail is None:
-            cap = 256 << 20
+        if not has_pack:
+            can_dense = False
         else:
-            if float(avail) <= 0.0:
-                return False
-            cap = min(int(0.08 * float(avail)), 4 << 30)
-        return z_bytes <= cap
+            z_bytes = int(g_arr.shape[0]) * int(pack.total_R) * int(g_arr.shape[1]) * 16
+            if override is not None:
+                can_dense = z_bytes <= int(override)
+            elif avail is None:
+                can_dense = z_bytes <= (256 << 20)
+            elif float(avail) <= 0.0:
+                can_dense = False
+            else:
+                can_dense = z_bytes <= min(int(0.08 * float(avail)), 4 << 30)
+        cap = _quantize_vnl_stream_cap_bytes(
+            room_bytes=avail,
+            budget_bytes=getattr(self.prep, "device_budget", None),
+        )
+        self._vnl_stage_plan = (override, can_dense, cap)
+        return can_dense, cap
+
+    def _can_cache_dense_z(self) -> bool:
+        """True when all-k device-only dense ``Z`` fits comfortably within budget (0 B host RAM)."""
+        can_dense, _ = self._resolve_vnl_stage_plan()
+        return can_dense
 
     def _get_dense_z(self):
         """Lazily build device-only dense ``Z`` on GPU when within budget (0 B host RAM), else ``None``."""
@@ -368,6 +393,7 @@ class MeanField:
         from common.host_spill import safe_delete
         z_dev = getattr(self, "_z_dense_cache", None)
         self._z_dense_cache = None
+        self._vnl_stage_plan = None
         safe_delete(z_dev)
 
     def release(self) -> None:
@@ -389,8 +415,7 @@ class MeanField:
         if z_dense is not None:
             return _hamiltonian_dense_program(self.mesh, self.plan)(
                 rows, self.kinetic, self.v_ks, self.g, self.live, z_dense, self.vnl_pack)
-        from psp.vnl_ops import _quantize_vnl_stream_cap_bytes
-        cap = _quantize_vnl_stream_cap_bytes(budget_bytes=getattr(self.prep, "device_budget", None))
+        _, cap = self._resolve_vnl_stage_plan()
         return _hamiltonian_program(self.mesh, self.plan, cap)(
             rows, self.kinetic, self.v_ks, self.g, self.k_crys, self.live, self.vnl_pack)
 
@@ -512,8 +537,8 @@ class MeanField:
                     nonlocal_ = nonlocal_ + np.asarray(here(grad_dense(
                         orbitals.rows, chi, z_dense, self.g, self.k_crys, self.vnl_pack)))
             else:
-                from psp.vnl_ops import _quantize_vnl_stream_cap_bytes, vnl_projector_gradient_streamed_program
-                cap = _quantize_vnl_stream_cap_bytes(budget_bytes=getattr(self.prep, "device_budget", None))
+                from psp.vnl_ops import vnl_projector_gradient_streamed_program
+                _, cap = self._resolve_vnl_stage_plan()
                 grad_vnl = vnl_projector_gradient_streamed_program(self.mesh, mode="vnl", cap_bytes=cap)
                 for orbitals, chi, _ in merged_all:
                     nonlocal_ = nonlocal_ + np.asarray(here(grad_vnl(

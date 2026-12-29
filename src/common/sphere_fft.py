@@ -1302,7 +1302,8 @@ class SphereBoxPlan:
                     norm=norm, compact_index=compact_index,
                 )
             cbox = self._from_points_offgrid_nufft(
-                vals, pts, norm=norm, mesh=mesh, w=w, sigma=sigma, out_dtype=values.dtype,
+                vals, pts, norm=norm, mesh=mesh, w=w, sigma=sigma,
+                out_dtype=jnp.result_type(values.dtype, jnp.complex64),
             )
         if sphere_index is not None:
             return self.gather_from_compact(cbox, sphere_index, compact_index=compact_index)

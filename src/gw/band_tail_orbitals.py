@@ -221,15 +221,13 @@ def _spread_linear(val, cover, idx_g, cnt_g):
     Exact for real and complex dtypes, arbitrary leading batch dims, and overlapping atom spheres
     (``m_cov >= 2``), and safe under nested ``jax.jvp`` over ``jax.vjp``.
     """
-    n_s = int(idx_g.shape[1])
-    s_arange = jnp.arange(n_s, dtype=jnp.int32)
-
     def _fwd(res, x):
         cov, _, _ = res
         return btm.spread(x, cov)
 
     def _trans(res, ct):
         _, idx, cnt = res
+        s_arange = jnp.arange(int(idx.shape[1]), dtype=jnp.int32)
         live = s_arange[None, :] < cnt[:, None]
         gathered = jnp.take(ct, idx, axis=-1, mode="fill", fill_value=0)
         return jnp.where(live, gathered, jnp.zeros((), dtype=ct.dtype))

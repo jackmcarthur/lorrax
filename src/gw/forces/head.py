@@ -707,22 +707,26 @@ class Cell:
                 g = far + combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
             g_axes.append(g)
         cap = _quantize_vnl_stream_cap_bytes(budget_bytes=getattr(prep, "device_budget", None))
-        if type(self).velocity is Cell.velocity and "velocity" not in self.__dict__:
-            nb_loc = max(1, int(occupied.rows.shape[1]) // max(1, int(mesh.size)))
-            dense_1k = self._can_dense_follow_single_k(nb_loc, spheres.spins)
-            delta_occ, proj_dev = vnl_follow_velocity_and_gradient_program(
-                mesh, dense_single_k=dense_1k, cap_bytes=cap)(
-                occupied.rows, g_axes[0], g_axes[1], g_axes[2],
-                field.g, self._k_crys, field.live, field.vnl_pack)
-            of_occupied = of_occupied + delta_occ
-            projector = np.asarray(here(proj_dev))
-            safe_delete(*g_axes, delta_occ)
-        else:
-            for a in range(3):
-                of_occupied = of_occupied + self.velocity(g_axes[a], axis=a)
-                projector = projector + np.asarray(here(vnl_projector_gradient_streamed_program(
-                    mesh, mode="velocity", axis=a, cap_bytes=cap)(
-                    occupied.rows, g_axes[a], field.g, self._k_crys, field.live, field.vnl_pack)))
+        try:
+            if type(self).velocity is Cell.velocity and "velocity" not in self.__dict__:
+                nb_loc = max(1, int(occupied.rows.shape[1]) // max(1, int(mesh.size)))
+                dense_1k = self._can_dense_follow_single_k(nb_loc, spheres.spins)
+                delta_occ, proj_dev = vnl_follow_velocity_and_gradient_program(
+                    mesh, dense_single_k=dense_1k, cap_bytes=cap)(
+                    occupied.rows, g_axes[0], g_axes[1], g_axes[2],
+                    field.g, self._k_crys, field.live, field.vnl_pack)
+                try:
+                    of_occupied = of_occupied + delta_occ
+                    projector = np.asarray(here(proj_dev))
+                finally:
+                    safe_delete(delta_occ)
+            else:
+                for a in range(3):
+                    of_occupied = of_occupied + self.velocity(g_axes[a], axis=a)
+                    projector = projector + np.asarray(here(vnl_projector_gradient_streamed_program(
+                        mesh, mode="velocity", axis=a, cap_bytes=cap)(
+                        occupied.rows, g_axes[a], field.g, self._k_crys, field.live, field.vnl_pack)))
+        finally:
             safe_delete(*g_axes)
         slope.projector = slope.projector + projector
         back.open = back.open + opened

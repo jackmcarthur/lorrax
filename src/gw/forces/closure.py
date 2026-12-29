@@ -131,10 +131,12 @@ class Closure:
             count_pad = np.asarray(collectives.gather_to_host(proj.counts), dtype=np.int32).copy()
             count_pad[n_at_p:] = 0
             index, count = index_pad[:n_at_p], count_pad[:n_at_p]
-            if proj.cover is None:
+            self._owns_cover = False
+            if proj.cover is None and bto._proj_mode_and_chunk(ham, mesh)[0] == "sharded_hoisted":
                 cov_np = bto.build_projector_cover(index_pad, count_pad, int(np.prod(grid)))
                 if cov_np is not None:
                     proj = replace(proj, cover=everywhere(cov_np, mesh))
+                    self._owns_cover = True
             self.hamiltonian = btm.Hamiltonian(
                 everywhere(here(ham.g_cart), mesh),
                 everywhere(here(ham.cart), mesh),
@@ -183,6 +185,18 @@ class Closure:
                 btf._pad_leading_to_mesh(c_all, p_sz, pad_val=0.0), sh_c)
         self._b_host: np.ndarray | None = None
         self._c_host: np.ndarray | None = None
+
+    def release(self) -> None:
+        """Release transient device-side cover/b_own/c_own buffers owned by this closure."""
+        from common.host_spill import safe_delete
+        if getattr(self, "_owns_cover", False):
+            proj = getattr(getattr(self, "hamiltonian", None), "projectors", None)
+            if proj is not None and getattr(proj, "cover", None) is not None:
+                safe_delete(proj.cover)
+                self.hamiltonian = replace(self.hamiltonian, projectors=replace(proj, cover=None))
+            self._owns_cover = False
+        safe_delete(getattr(self, "b_own", None), getattr(self, "c_own", None))
+        self.b_own = self.c_own = None
 
     @property
     def b(self) -> np.ndarray:
@@ -245,7 +259,7 @@ class Closure:
             b_bytes = 8 * n_at * int(np.prod(self.b_own.shape[1:]))
             c_bytes = 8 * n_at * int(np.prod(self.c_own.shape[1:]))
             use_replicated = (half_bytes + b_bytes + c_bytes) <= (_REPLICATED_ATOMS_SHARE * prep.device_budget)
-            owns_atoms_use = owns_bc_use = False
+            owned_temps: list = []
             b_use = c_use = atoms_use = None
             table_dev = constant = half0 = None
             try:
@@ -254,36 +268,47 @@ class Closure:
                     # zero all_to_all/all_gather inside lax.scan, and hoisted right_b!
                     if isinstance(crystal.atoms, btf.ShardedAtoms):
                         idx_rep = _gather_atoms_replicated_program(mesh, 2, n_at)(crystal.atoms.index)
+                        owned_temps.append(idx_rep)
                         bas_rep = _gather_atoms_replicated_program(mesh, 3, n_at)(crystal.atoms.basis)
+                        owned_temps.append(bas_rep)
                         if self._sharded_proj:
                             pos_rep = _gather_atoms_replicated_program(mesh, 3, n_at)(ham.projectors.position)
                         else:
                             pos_h = crystal.atom_positions_for_waves()
+                            if pos_h is None:
+                                pos_h = here(ham.projectors.position)
                             pos_rep = put(np.asarray(pos_h, dtype=np.float64)[:n_at])
+                        owned_temps.append(pos_rep)
                         atoms_use = btf.Atoms(idx_rep, pos_rep, bas_rep, None)
                     else:
                         idx_h, pos_h, bas_h = self._atoms_host_arrays()
-                        atoms_use = btf.Atoms(put(idx_h), put(pos_h), put(bas_h), None)
-                    owns_atoms_use = True
+                        idx_rep = put(idx_h)
+                        owned_temps.append(idx_rep)
+                        pos_rep = put(pos_h)
+                        owned_temps.append(pos_rep)
+                        bas_rep = put(bas_h)
+                        owned_temps.append(bas_rep)
+                        atoms_use = btf.Atoms(idx_rep, pos_rep, bas_rep, None)
                     b_use = _gather_atoms_replicated_program(mesh, self.b_own.ndim, n_at)(self.b_own)
+                    owned_temps.append(b_use)
                     c_use = _gather_atoms_replicated_program(mesh, self.c_own.ndim, n_at)(self.c_own)
-                    owns_bc_use = True
+                    owned_temps.append(c_use)
                 elif isinstance(crystal.atoms, btf.ShardedAtoms) and self._sharded_proj:
                     atoms_use = btf.Atoms(crystal.atoms.index, ham.projectors.position, crystal.atoms.basis, None)
                     b_use, c_use = self.b_own, self.c_own
                 else:
                     idx_h, pos_h, bas_h = self._atoms_host_arrays()
                     p_sz = int(mesh.size)
-                    atoms_use = btf.Atoms(
-                        collectives.device_put_process_local(
-                            btf._pad_leading_to_mesh(idx_h, p_sz, 0), NamedSharding(mesh, btf._AT_SHARD_2D)),
-                        collectives.device_put_process_local(
-                            btf._pad_leading_to_mesh(pos_h, p_sz, 0.0), NamedSharding(mesh, btf._AT_SHARD_3D)),
-                        collectives.device_put_process_local(
-                            btf._pad_leading_to_mesh(bas_h, p_sz, 0.0), NamedSharding(mesh, btf._AT_SHARD_3D)),
-                        None,
-                    )
-                    owns_atoms_use = True
+                    idx_sh = collectives.device_put_process_local(
+                        btf._pad_leading_to_mesh(idx_h, p_sz, 0), NamedSharding(mesh, btf._AT_SHARD_2D))
+                    owned_temps.append(idx_sh)
+                    pos_sh = collectives.device_put_process_local(
+                        btf._pad_leading_to_mesh(pos_h, p_sz, 0.0), NamedSharding(mesh, btf._AT_SHARD_3D))
+                    owned_temps.append(pos_sh)
+                    bas_sh = collectives.device_put_process_local(
+                        btf._pad_leading_to_mesh(bas_h, p_sz, 0.0), NamedSharding(mesh, btf._AT_SHARD_3D))
+                    owned_temps.append(bas_sh)
+                    atoms_use = btf.Atoms(idx_sh, pos_sh, bas_sh, None)
                     b_use, c_use = self.b_own, self.c_own
 
                 table_dev, table_mode, constant, half0, _ = self._table_and_first_half(
@@ -303,11 +328,7 @@ class Closure:
                     g_tables=(crystal.g_tables if is_stream else None),
                 )
             finally:
-                safe_delete(table_dev, half0, constant, e_dev, w_dev, e_ref_dev)
-                if owns_atoms_use and atoms_use is not None:
-                    safe_delete(*jax.tree.leaves(atoms_use))
-                if owns_bc_use:
-                    safe_delete(b_use, c_use)
+                safe_delete(table_dev, half0, constant, e_dev, w_dev, e_ref_dev, *owned_temps)
             opened, slope = rows_out
             v_bar_d, beta_bar_d, b_bar_d, c_bar_d, val_d = parts_dev
             v_bar = np.asarray(here(v_bar_d))

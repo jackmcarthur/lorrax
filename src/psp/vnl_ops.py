@@ -2629,10 +2629,13 @@ _VNL_STREAM_CAP_LARGE_BYTES = 512 << 20
 def _quantize_vnl_stream_cap_bytes(
     *,
     budget_bytes: float | int | None = None,
+    room_bytes: float | int | None = None,
 ) -> int:
     """Quantize streaming VNL scratch cap strictly to ``{128 MiB, 512 MiB}``."""
-    from lxkit import memory
-    avail = memory.room_or_none(bucketed=True)
+    avail = room_bytes
+    if avail is None:
+        from lxkit import memory
+        avail = memory.room_or_none(bucketed=True)
     if avail is None:
         avail = budget_bytes
     if avail is not None and float(avail) >= float(4 << 30):
@@ -4152,33 +4155,33 @@ def _vnl_projector_gradient_streamed_program_cached(
 
     rows_spec, rep_spec = P(None, ("x", "y"), None), P()
 
+    def local_vnl(psi_L, psi_R, G_int, k_crys, live_mask, pack):
+        n_k = int(psi_L.shape[0])
+        n_G = int(G_int.shape[1])
+        if not pack.species or pack.n_atoms == 0 or n_k == 0 or n_G == 0:
+            return jnp.zeros((pack.n_atoms, 3), dtype=jnp.float64)
+        mask_arr = (
+            jnp.ones((n_k, n_G), dtype=jnp.float64)
+            if live_mask is None
+            else jnp.asarray(live_mask, dtype=jnp.float64)
+        )
+
+        def one_k(total, args):
+            pl_k, pr_k, g_k, kc_k, mask_k = args
+            return total + _vnl_projector_gradient_k_streamed(
+                pl_k, pr_k, g_k, kc_k, mask_k, pack,
+                mode="vnl", axis=0, cap_bytes=cap_bytes,
+            ), None
+
+        total, _ = jax.lax.scan(
+            one_k,
+            jnp.zeros((pack.n_atoms, 3), dtype=jnp.float64),
+            (psi_L, psi_R, G_int, k_crys, mask_arr),
+            unroll=1,
+        )
+        return ordered_psum(total, ("x", "y"))
+
     if mode == "vnl":
-        def local_vnl(psi_L, psi_R, G_int, k_crys, live_mask, pack):
-            n_k = int(psi_L.shape[0])
-            n_G = int(G_int.shape[1])
-            if not pack.species or pack.n_atoms == 0 or n_k == 0 or n_G == 0:
-                return jnp.zeros((pack.n_atoms, 3), dtype=jnp.float64)
-            mask_arr = (
-                jnp.ones((n_k, n_G), dtype=jnp.float64)
-                if live_mask is None
-                else jnp.asarray(live_mask, dtype=jnp.float64)
-            )
-
-            def one_k(total, args):
-                pl_k, pr_k, g_k, kc_k, mask_k = args
-                return total + _vnl_projector_gradient_k_streamed(
-                    pl_k, pr_k, g_k, kc_k, mask_k, pack,
-                    mode="vnl", axis=0, cap_bytes=cap_bytes,
-                ), None
-
-            total, _ = jax.lax.scan(
-                one_k,
-                jnp.zeros((pack.n_atoms, 3), dtype=jnp.float64),
-                (psi_L, psi_R, G_int, k_crys, mask_arr),
-                unroll=1,
-            )
-            return ordered_psum(total, ("x", "y"))
-
         fn = jax.shard_map(
             local_vnl, mesh=mesh,
             in_specs=(rows_spec, rows_spec, rep_spec, rep_spec, rep_spec, rep_spec),
