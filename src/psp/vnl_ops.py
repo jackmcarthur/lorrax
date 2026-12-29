@@ -295,6 +295,49 @@ def apply_projector_coupling(coefficients, coupling):
     return merged.reshape(lead + (n_row, n_spin, n_vec))
 
 
+def _apply_one_channel_coupling_rns(
+    blk: jax.Array,
+    mat: jax.Array,
+    kind: str,
+    nbeta: int,
+    msize: int,
+    R_ch: int,
+) -> jax.Array:
+    """Apply one ``CompactVNLCoupling`` channel block to ``(*lead, R_ch, n_vec, n_spin)``.
+
+    Handles all four exact-zero sparsity classifications (``"diag_real"``,
+    ``"real_spin_diag_m_diag"``, ``"beta_diag_soc"``, ``"full"``) with
+    arbitrary leading batch axes (e.g. ``(n_lead, natoms)`` or ``(D, A_blk)``).
+    """
+    if blk.ndim < 3:
+        raise ValueError(
+            f"_apply_one_channel_coupling_rns: expected ndim >= 3, got shape {blk.shape}")
+    lead = blk.shape[:-3]
+    n_vec, n_spin = int(blk.shape[-2]), int(blk.shape[-1])
+    if blk.size == 0:
+        return jnp.zeros_like(blk)
+    n_lead = int(np.prod(lead)) if lead else 1
+    if kind == "diag_real":
+        # mat: (R_ch, n_spin) float64
+        return blk * mat.reshape((1,) * len(lead) + (R_ch, 1, n_spin))
+    if kind == "real_spin_diag_m_diag":
+        # mat: (nbeta, nbeta) float64
+        blk_f = blk.reshape(n_lead, nbeta, msize * n_vec * n_spin)
+        out = jnp.einsum("pq,aqk->apk", mat, blk_f, optimize=True)
+        return out.reshape(lead + (R_ch, n_vec, n_spin))
+    if kind == "beta_diag_soc":
+        # mat: (nbeta, msize*n_spin, msize*n_spin) complex128
+        mat5 = mat.reshape(nbeta, msize, n_spin, msize, n_spin)
+        blk_f = blk.reshape(n_lead, nbeta, msize, n_vec, n_spin)
+        out = jnp.einsum("bmsqt,abqvt->abmvs", mat5, blk_f, optimize=True)
+        return out.reshape(lead + (R_ch, n_vec, n_spin))
+    # "full": mat (R_ch*n_spin, R_ch*n_spin) complex128
+    mat4 = mat.reshape(R_ch, n_spin, R_ch, n_spin)
+    blk_f = blk.reshape(n_lead, R_ch, n_vec, n_spin)
+    out = jnp.einsum("rsqt,aqvt->arvs", mat4, blk_f, optimize=True)
+    return out.reshape(lead + (R_ch, n_vec, n_spin))
+
+
 def apply_projector_coupling_rns(coefficients, coupling):
     """Transpose-free E coupling for ``coefficients[..., row, vector, spin]``.
 
@@ -324,20 +367,8 @@ def apply_projector_coupling_rns(coefficients, coupling):
     results = []
     for mat, (start, stop), kind, (natoms, nbeta, msize, R_ch) in zip(
             coupling.fast_mats, coupling.spans, coupling.kinds, coupling.dims):
-        blk = c_4d[:, start:stop, :, :]  # (L, natoms*R_ch, nv, ns)
-        if kind == "diag_real":
-            out = blk.reshape(n_lead, natoms, R_ch, n_vec, n_spin) * mat[None, None, :, None, :]
-        elif kind == "real_spin_diag_m_diag":
-            blk_f = blk.reshape(n_lead * natoms, nbeta, msize * n_vec * n_spin)
-            out = jnp.einsum('pq,aqk->apk', mat, blk_f, optimize=True)
-        elif kind == "beta_diag_soc":
-            mat5 = mat.reshape(nbeta, msize, n_spin, msize, n_spin)
-            blk_f = blk.reshape(n_lead * natoms, nbeta, msize, n_vec, n_spin)
-            out = jnp.einsum('bmsqt,abqvt->abmvs', mat5, blk_f, optimize=True)
-        else:
-            mat4 = mat.reshape(R_ch, n_spin, R_ch, n_spin)
-            blk_f = blk.reshape(n_lead * natoms, R_ch, n_vec, n_spin)
-            out = jnp.einsum('rsqt,aqvt->arvs', mat4, blk_f, optimize=True)
+        blk = c_4d[:, start:stop, :, :].reshape(n_lead, natoms, R_ch, n_vec, n_spin)
+        out = _apply_one_channel_coupling_rns(blk, mat, kind, nbeta, msize, R_ch)
         results.append(out.reshape(n_lead, stop - start, n_vec, n_spin))
     merged = results[0] if len(results) == 1 else jnp.concatenate(results, axis=1)
     return merged.reshape(lead + (n_row, n_vec, n_spin))
@@ -2573,6 +2604,1266 @@ def vnl_projector_gradient_program(mesh, n_atoms: int):
         out_specs=rep_spec, check_vma=False,
     )
     return cuda_lhs_jit(mesh, fn, out_shardings=NamedSharding(mesh, rep_spec))
+
+
+# ---------------------------------------------------------------------------
+# Canonical Separable Streaming Nonlocal-Projector Backend (VNLStreamingPack)
+# ---------------------------------------------------------------------------
+
+_VNL_STREAM_CAP_BYTES = 128 << 20
+
+
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=(
+        "atom_ids",
+        "atom_tau",
+        "eigts_x",
+        "eigts_y",
+        "eigts_z",
+        "proj_beta_idx",
+        "proj_l",
+        "proj_m",
+        "fast_mats",
+        "diag_real_all",
+    ),
+    meta_fields=(
+        "n_atoms",
+        "n_proj",
+        "channel_spans",
+        "channel_kinds",
+        "channel_dims",
+    ),
+)
+@dataclass(frozen=True)
+class VNLSpeciesPack:
+    """Compact per-species projector & coupling pack inside :class:`VNLStreamingPack`."""
+
+    atom_ids: jax.Array                     # (n_atoms,) int32 — global unique atom index
+    atom_tau: jax.Array                     # (n_atoms, 3) float64 — crystal positions
+    eigts_x: jax.Array                      # (n_atoms, 2*Mx+1) complex128
+    eigts_y: jax.Array                      # (n_atoms, 2*My+1) complex128
+    eigts_z: jax.Array                      # (n_atoms, 2*Mz+1) complex128
+    proj_beta_idx: jax.Array                # (n_proj,) int32 — row into pack.G_table
+    proj_l: jax.Array                       # (n_proj,) int32 — angular momentum l
+    proj_m: jax.Array                       # (n_proj,) int32 — magnetic index m in 0..2l
+    fast_mats: tuple[jax.Array, ...]        # one CompactVNLCoupling fast_mat per channel
+    diag_real_all: jax.Array | None         # (n_proj, nspinor) float64 if all channels diag_real
+    n_atoms: int
+    n_proj: int
+    channel_spans: tuple[tuple[int, int], ...]
+    channel_kinds: tuple[str, ...]
+    channel_dims: tuple[tuple[int, int, int], ...]
+
+
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=(
+        "B",
+        "dq",
+        "prefactor_sq",
+        "G_table",
+        "Gp_table",
+        "species",
+    ),
+    meta_fields=(
+        "l_max",
+        "nspinor",
+        "n_atoms",
+        "total_R",
+        "eigts_half",
+        "has_derivs",
+        "is_hermitian",
+    ),
+)
+@dataclass(frozen=True)
+class VNLStreamingPack:
+    """Compact replicated JAX pytree for matrix-free streaming ``V_NL`` operators.
+
+    Holds only O(n_species * n_q + n_atoms * M_g) compact arrays (~1–5 MB even
+    at 500 atoms) instead of dense ``(n_k, [4,] total_R, n_G)`` projector
+    tables.  Consumed by :func:`apply_vnl_streamed`,
+    :func:`apply_vnl_velocity_streamed`, :func:`vnl_projector_gradient_streamed_program`,
+    and :func:`psp.dft_operators.apply_H_k_streamed`.
+    """
+
+    B: jax.Array                            # (3, 3) float64 — crystal -> Cartesian
+    dq: jax.Array                           # () float64 — radial table spacing
+    prefactor_sq: jax.Array                 # () float64 — (4*pi)^2 / cell_volume
+    G_table: jax.Array                      # (total_nbeta, n_q) float64
+    Gp_table: jax.Array | None              # (total_nbeta, n_q) float64 or None
+    species: tuple[VNLSpeciesPack, ...]
+    l_max: int
+    nspinor: int
+    n_atoms: int
+    total_R: int
+    eigts_half: tuple[int, int, int]
+    has_derivs: bool
+    is_hermitian: bool = True
+
+
+def _normalize_grid_max(grid_max) -> tuple[int, int, int]:
+    """Normalize ``grid_max`` (int or 3-sequence) into a non-negative 3-tuple."""
+    if isinstance(grid_max, (int, np.integer)):
+        m = max(0, int(grid_max))
+        return (m, m, m)
+    vals = tuple(int(v) for v in grid_max)
+    if len(vals) != 3 or any(v < 0 for v in vals):
+        raise ValueError(
+            f"grid_max must be a non-negative int or 3-sequence; got {grid_max!r}")
+    return vals
+
+
+def build_vnl_streaming_pack(
+    setup: VNLSetup,
+    *,
+    mesh=None,
+    grid_max=None,
+) -> VNLStreamingPack:
+    """Build a compact replicated :class:`VNLStreamingPack` from ``setup``.
+
+    Groups ``setup.channels`` that share the exact same ordered unique-atom set
+    into per-species packs so separable 1D atomic phases ``phase_blk`` and
+    wavefunction slices are read once per species rather than once per
+    ``(species, l)`` channel.  When ``mesh`` is provided, every dynamic array
+    leaf is placed as fully replicated ``P()`` via
+    :func:`lxkit.device_put_process_local` (zero hidden all-gathers).
+    """
+    ns = int(setup.nspinor)
+    l_max = int(setup.l_max)
+    total_R = int(setup.total_R)
+    B_np = np.asarray(setup.B, dtype=np.float64)
+    dq_val = np.float64(setup.dq)
+    pref_sq_val = np.float64(float(setup.prefactor) ** 2)
+    has_derivs = setup.Gp_table is not None
+
+    if mesh is not None:
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        from lxkit import device_put_process_local
+
+        rep_sharding = NamedSharding(mesh, P())
+
+        def _place(arr, *, dtype=None):
+            if arr is None:
+                return None
+            if isinstance(arr, jax.Array):
+                if dtype is not None and arr.dtype != dtype:
+                    arr = arr.astype(dtype)
+                sh = getattr(arr, "sharding", None)
+                if isinstance(sh, NamedSharding) and sh.mesh == mesh and sh.is_fully_replicated:
+                    return arr
+                return device_put_process_local(arr, rep_sharding)
+            a_np = np.asarray(arr, dtype=dtype) if dtype is not None else np.asarray(arr)
+            return device_put_process_local(a_np, rep_sharding)
+    else:
+        def _place(arr, *, dtype=None):
+            if arr is None:
+                return None
+            return jnp.asarray(arr, dtype=dtype) if dtype is not None else jnp.asarray(arr)
+
+    if not setup.channels or total_R == 0:
+        half = (0, 0, 0) if grid_max is None else _normalize_grid_max(grid_max)
+        n_q = int(setup.G_table.shape[-1]) if setup.G_table is not None else 0
+        g_tab = (setup.G_table if setup.G_table is not None
+                 else np.zeros((0, n_q), dtype=np.float64))
+        gp_tab = setup.Gp_table
+        return VNLStreamingPack(
+            B=_place(B_np, dtype=jnp.float64),
+            dq=_place(dq_val, dtype=jnp.float64),
+            prefactor_sq=_place(pref_sq_val, dtype=jnp.float64),
+            G_table=_place(g_tab, dtype=jnp.float64),
+            Gp_table=_place(gp_tab, dtype=jnp.float64) if gp_tab is not None else None,
+            species=(),
+            l_max=l_max,
+            nspinor=ns,
+            n_atoms=0,
+            total_R=0,
+            eigts_half=half,
+            has_derivs=has_derivs,
+            is_hermitian=True,
+        )
+
+    coupling = (setup.E_compact if setup.E_compact is not None
+                else compact_vnl_coupling(setup))
+    max_rows = max((int(ch.R) for ch in setup.channels), default=1)
+    blocks = _coupled_projector_row_blocks(setup, max_rows)
+
+    row_beta_np = np.asarray(setup.row_beta_idx, dtype=np.int32)
+    row_l_np = np.asarray(setup.row_l, dtype=np.int32)
+    row_m_np = np.asarray(setup.row_m, dtype=np.int32)
+    row_atom_np = np.asarray(setup.row_atom_idx, dtype=np.int32)
+    atom_tau_np = np.asarray(setup.atom_tau, dtype=np.float64)
+    n_atoms = int(atom_tau_np.shape[0])
+
+    # Resolve target 1D eigts half-extents.
+    setup_half = (tuple(int(v) for v in setup.eigts_half)
+                  if setup.eigts_half is not None else None)
+    if grid_max is not None:
+        half = _normalize_grid_max(grid_max)
+    elif setup_half is not None:
+        half = setup_half
+    else:
+        half = (8, 8, 8)
+
+    reuse_setup_eigts = (
+        setup.eigts_x is not None
+        and setup.eigts_y is not None
+        and setup.eigts_z is not None
+        and setup_half == half
+    )
+    if reuse_setup_eigts:
+        eigts_x_all = np.asarray(setup.eigts_x, dtype=np.complex128)
+        eigts_y_all = np.asarray(setup.eigts_y, dtype=np.complex128)
+        eigts_z_all = np.asarray(setup.eigts_z, dtype=np.complex128)
+    else:
+        axes = tuple(np.arange(-int(m_d), int(m_d) + 1, dtype=np.float64) for m_d in half)
+        eigts_x_all, eigts_y_all, eigts_z_all = eigts_1d_tables(atom_tau_np, axes, xp=np)
+
+    # Group active channels by their exact ordered unique-atom tuple (one species pack).
+    # Alignment with ``coupling`` follows ``compact_vnl_coupling``'s exact active-channel order.
+    by_species: dict[tuple[int, ...], list[tuple]] = {}
+    species_order: list[tuple[int, ...]] = []
+    ci = 0
+    for ich, ch in enumerate(setup.channels):
+        ch_rows = [(start, stop) for start, stop, channel in blocks if channel == ich]
+        if not ch_rows:
+            continue
+        atom_ids_tuple = tuple(int(row_atom_np[s]) for s, _ in ch_rows)
+        s0, e0 = ch_rows[0]
+        fast_mat = np.asarray(coupling.fast_mats[ci])
+        kind = str(coupling.kinds[ci])
+        _nat_c, nbeta, msize, R_ch = coupling.dims[ci]
+        ci += 1
+        if atom_ids_tuple not in by_species:
+            by_species[atom_ids_tuple] = []
+            species_order.append(atom_ids_tuple)
+        by_species[atom_ids_tuple].append((
+            row_beta_np[s0:e0].copy(),
+            row_l_np[s0:e0].copy(),
+            row_m_np[s0:e0].copy(),
+            fast_mat,
+            kind,
+            (int(nbeta), int(msize), int(R_ch)),
+        ))
+
+    species_packs: list[VNLSpeciesPack] = []
+    for atom_ids_tuple in species_order:
+        entries = by_species[atom_ids_tuple]
+        atom_ids_sp = np.asarray(atom_ids_tuple, dtype=np.int32)
+        atom_tau_sp = np.ascontiguousarray(atom_tau_np[atom_ids_sp], dtype=np.float64)
+        ex_sp = np.ascontiguousarray(eigts_x_all[atom_ids_sp], dtype=np.complex128)
+        ey_sp = np.ascontiguousarray(eigts_y_all[atom_ids_sp], dtype=np.complex128)
+        ez_sp = np.ascontiguousarray(eigts_z_all[atom_ids_sp], dtype=np.complex128)
+
+        beta_parts, l_parts, m_parts = [], [], []
+        fast_mats_placed: list[jax.Array] = []
+        ch_spans: list[tuple[int, int]] = []
+        ch_kinds: list[str] = []
+        ch_dims: list[tuple[int, int, int]] = []
+        diag_parts: list[np.ndarray] = []
+        all_diag_real = True
+        cursor = 0
+        for b_arr, l_arr, m_arr, fmat, kind, dim3 in entries:
+            r_ch = dim3[2]
+            beta_parts.append(b_arr)
+            l_parts.append(l_arr)
+            m_parts.append(m_arr)
+            fast_mats_placed.append(_place(fmat))
+            ch_spans.append((cursor, cursor + r_ch))
+            ch_kinds.append(kind)
+            ch_dims.append(dim3)
+            cursor += r_ch
+            if kind == "diag_real":
+                diag_parts.append(np.asarray(fmat, dtype=np.float64))
+            else:
+                all_diag_real = False
+
+        diag_real_all_sp = (
+            _place(np.concatenate(diag_parts, axis=0), dtype=jnp.float64)
+            if (all_diag_real and cursor > 0) else None
+        )
+        species_packs.append(VNLSpeciesPack(
+            atom_ids=_place(atom_ids_sp, dtype=jnp.int32),
+            atom_tau=_place(atom_tau_sp, dtype=jnp.float64),
+            eigts_x=_place(ex_sp, dtype=jnp.complex128),
+            eigts_y=_place(ey_sp, dtype=jnp.complex128),
+            eigts_z=_place(ez_sp, dtype=jnp.complex128),
+            proj_beta_idx=_place(np.concatenate(beta_parts), dtype=jnp.int32),
+            proj_l=_place(np.concatenate(l_parts), dtype=jnp.int32),
+            proj_m=_place(np.concatenate(m_parts), dtype=jnp.int32),
+            fast_mats=tuple(fast_mats_placed),
+            diag_real_all=diag_real_all_sp,
+            n_atoms=int(atom_ids_sp.shape[0]),
+            n_proj=int(cursor),
+            channel_spans=tuple(ch_spans),
+            channel_kinds=tuple(ch_kinds),
+            channel_dims=tuple(ch_dims),
+        ))
+
+    return VNLStreamingPack(
+        B=_place(B_np, dtype=jnp.float64),
+        dq=_place(dq_val, dtype=jnp.float64),
+        prefactor_sq=_place(pref_sq_val, dtype=jnp.float64),
+        G_table=_place(setup.G_table, dtype=jnp.float64),
+        Gp_table=_place(setup.Gp_table, dtype=jnp.float64) if has_derivs else None,
+        species=tuple(species_packs),
+        l_max=l_max,
+        nspinor=ns,
+        n_atoms=n_atoms,
+        total_R=total_R,
+        eigts_half=half,
+        has_derivs=has_derivs,
+        is_hermitian=bool(coupling.is_hermitian),
+    )
+
+
+def _apply_species_coupling_rns(
+    coeff: jax.Array,
+    sp: VNLSpeciesPack,
+    prefactor_sq: jax.Array,
+) -> jax.Array:
+    """Apply ``prefactor_sq * E_sp`` to ``coeff (*lead, P_sp, n_vec, n_spin)``.
+
+    Uses a single elementwise multiply when every channel of species ``sp`` is
+    ``"diag_real"``, else loops over the species' channels delegating each to
+    :func:`_apply_one_channel_coupling_rns`.  Deferring ``prefactor * i^l`` to
+    this post-projection step cancels ``|i^l|^2 = 1`` identically per channel
+    and keeps ``F_real`` purely ``float64``.
+    """
+    lead = coeff.shape[:-3]
+    n_spin = int(coeff.shape[-1])
+    if sp.diag_real_all is not None:
+        scale = (prefactor_sq * sp.diag_real_all).reshape(
+            (1,) * len(lead) + (sp.n_proj, 1, n_spin))
+        return coeff * scale
+
+    parts = []
+    for mat, (c0, c1), kind, (nbeta, msize, r_ch) in zip(
+            sp.fast_mats, sp.channel_spans, sp.channel_kinds, sp.channel_dims):
+        blk = coeff[..., c0:c1, :, :]
+        out = _apply_one_channel_coupling_rns(blk, mat, kind, nbeta, msize, r_ch)
+        parts.append(out)
+    merged = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-3)
+    return merged * prefactor_sq
+
+
+def _stream_gs_basis(
+    G_chunk: jax.Array,
+    k_crys: jax.Array,
+    pack: VNLStreamingPack,
+    *,
+    need_derivs: bool,
+):
+    """Evaluate atom-independent ``K_crys, K_cart`` and radial/solid-harmonic basis on ``G_chunk``."""
+    K_crys = G_chunk.astype(jnp.float64) + k_crys[None, :]
+    K_cart = K_crys @ pack.B
+    q2 = jnp.sum(K_cart * K_cart, axis=1)
+    nonzero = q2 > 0.0
+    q_safe = jnp.sqrt(jnp.where(nonzero, q2, 1.0))
+    q = jnp.where(nonzero, q_safe, 0.0)
+    if not need_derivs:
+        G_all = interp_uniform_cubic_jax(
+            q, 0.0, pack.dq, pack.G_table, zero_exterior=False)
+        S_all = _all_solid_harmonics(K_cart, l_max=pack.l_max)
+        return (K_crys, K_cart, G_all, S_all)
+    K_over_q = jnp.where(nonzero[:, None], K_cart / q_safe[:, None], 0.0)
+    G_all, Gp_all = interp_uniform_cubic_pair_jax(
+        q, 0.0, pack.dq, pack.G_table, pack.Gp_table, zero_exterior=False)
+    S_all, dS_all = _all_solid_harmonics_and_grad(K_cart, l_max=pack.l_max)
+    return (K_crys, K_cart, K_over_q, G_all, Gp_all, S_all, dS_all)
+
+
+def _stream_species_f_real(
+    gs_basis,
+    sp: VNLSpeciesPack,
+    *,
+    basis_mode: str,
+    axis: int = 0,
+) -> jax.Array:
+    """Assemble pure ``float64`` basis ``F_real (D, P_sp, gstep)`` for species ``sp``.
+
+    - ``basis_mode == "vnl"``: ``D = 1`` (``[F]``)
+    - ``basis_mode == "vel_axis"``: ``D = 2`` (``[F, dF_axis]``)
+    - ``basis_mode == "vel_all"``: ``D = 4`` (``[F, dF_0, dF_1, dF_2]``)
+    """
+    if basis_mode == "vnl":
+        _, _, G_all, S_all = gs_basis
+        F0 = G_all[sp.proj_beta_idx] * S_all[sp.proj_l, sp.proj_m]
+        return F0[None, :, :]
+    _, _, K_over_q, G_all, Gp_all, S_all, dS_all = gs_basis
+    Gr = G_all[sp.proj_beta_idx]
+    Gpr = Gp_all[sp.proj_beta_idx]
+    Sr = S_all[sp.proj_l, sp.proj_m]
+    F0 = Gr * Sr
+    GpS = Gpr * Sr
+    if basis_mode == "vel_axis":
+        a = int(axis)
+        dSr_a = dS_all[a, sp.proj_l, sp.proj_m]
+        dF_a = GpS * K_over_q[:, a][None, :] + Gr * dSr_a
+        return jnp.stack([F0, dF_a], axis=0)
+    dSr = dS_all[:, sp.proj_l, sp.proj_m]
+    dF = GpS[None, :, :] * K_over_q.T[:, None, :] + Gr[None, :, :] * dSr
+    return jnp.concatenate([F0[None, :, :], dF], axis=0)
+
+
+def _plan_species_stream(
+    n_atoms_sp: int,
+    P_sp: int,
+    n_G: int,
+    V: int,
+    D: int,
+    cap_bytes: int,
+) -> tuple[bool, int, int]:
+    """Analytic HBM crossover and balanced tile planner ``(use_path2, a_blk, gstep)``.
+
+    - **Path 2 (``2 * V < a_blk``)**: factorized ``phase_blk @ (F_real * psi)``
+      never materializes ``Z_blk (D, a_blk, P_sp, gstep)``.
+    - **Path 1 (``2 * V >= a_blk``)**: fat-block ``Z_blk`` streaming keeping
+      ``16 * D * (a_blk * P_sp) * gstep <= cap_bytes``, prioritizing
+      ``n_g_chunks == 1`` so ``Z_blk`` is built ONCE and reused for both
+      ``Z^H @ psi`` and ``Z @ E_proj``.
+    """
+    cap = max(1, int(cap_bytes))
+    n_at = max(1, int(n_atoms_sp))
+    p_sp = max(1, int(P_sp))
+    ng = max(1, int(n_G))
+    v = max(1, int(V))
+    d = max(1, int(D))
+
+    if 2 * v < n_at:
+        w_per_g = 16 * d * p_sp * v + 8 * d * p_sp
+        if (16 * n_at + w_per_g) * ng <= cap:
+            return True, n_at, ng
+        if 16 * n_at + w_per_g <= cap:
+            raw_g = max(1, min(ng, cap // (16 * n_at + w_per_g)))
+            n_g = (ng + raw_g - 1) // raw_g
+            gstep = (ng + n_g - 1) // n_g
+            return True, n_at, gstep
+        avail_a = max(1, (cap - w_per_g) // 16) if cap > w_per_g else 1
+        n_a = (n_at + avail_a - 1) // avail_a
+        a_blk = (n_at + n_a - 1) // n_a
+        per_g = 16 * a_blk + w_per_g
+        raw_g = max(1, min(ng, cap // max(per_g, 1)))
+        n_g = (ng + raw_g - 1) // raw_g
+        gstep = (ng + n_g - 1) // n_g
+        if 2 * v < a_blk:
+            return True, a_blk, gstep
+
+    per_atom_full_g = 16 * d * p_sp * ng
+    if per_atom_full_g <= cap:
+        raw_a = max(1, min(n_at, cap // per_atom_full_g))
+        n_a = (n_at + raw_a - 1) // raw_a
+        a_blk = (n_at + n_a - 1) // n_a
+        return False, a_blk, ng
+
+    per_atom_per_g = 16 * d * p_sp
+    target_a = min(n_at, max(1, 128 // p_sp))
+    if target_a * per_atom_per_g * 64 <= cap:
+        raw_a = target_a
+    else:
+        raw_a = max(1, min(n_at, cap // max(per_atom_per_g * 64, 1)))
+    n_a = (n_at + raw_a - 1) // raw_a
+    a_blk = (n_at + n_a - 1) // n_a
+    raw_g = max(1, min(ng, cap // max(a_blk * per_atom_per_g, 1)))
+    n_g = (ng + raw_g - 1) // raw_g
+    gstep = (ng + n_g - 1) // n_g
+    return False, a_blk, gstep
+
+
+def _plan_gradient_stream(
+    n_atoms_sp: int,
+    P_sp: int,
+    n_G: int,
+    V: int,
+    D: int,
+    cap_bytes: int,
+) -> tuple[bool, int, int]:
+    """Analytic HBM planner ``(use_path2, a_blk, gstep)`` for projector gradients.
+
+    Bounds BOTH ``Z_blk`` / factorized buffers AND chunked momentum-weighted
+    ``moved (4, V, gstep)`` plus per-block projection accumulators strictly
+    within ``cap_bytes``, eliminating full-G ``moved (4, nb_loc, ns, n_G)``.
+    """
+    cap = max(1, int(cap_bytes))
+    n_at = max(1, int(n_atoms_sp))
+    p_sp = max(1, int(P_sp))
+    ng = max(1, int(n_G))
+    v = max(1, int(V))
+    d = max(1, int(D))
+
+    # Bound per-block (proj_L, proj_R, coupled_R) accumulators: 3 * 16 * D * 4 * a_blk * P_sp * V.
+    acc_per_atom = max(1, 192 * d * p_sp * v)
+    max_a_acc = max(1, max(cap // 2, 1) // acc_per_atom)
+    a_lim = min(n_at, max_a_acc)
+
+    # Crossover for 2 sides * 4 momentum weights: Path 2 materializes 4*D*P_sp*V per side
+    # (8*D*P_sp*V total) vs Path 1's D*a_blk*P_sp -> Path 2 wins when 8 * V < a_blk.
+    if 8 * v < a_lim:
+        cap_g = max(max(cap // 2, 1), cap - a_lim * acc_per_atom)
+        per_g = 16 * a_lim + 64 * v + 64 * d * p_sp * v + 8 * d * p_sp
+        raw_g = max(1, min(ng, cap_g // max(per_g, 1)))
+        n_g = (ng + raw_g - 1) // raw_g
+        gstep = (ng + n_g - 1) // n_g
+        n_a = (n_at + a_lim - 1) // a_lim
+        a_blk = (n_at + n_a - 1) // n_a
+        if 8 * v < a_blk:
+            return True, a_blk, gstep
+
+    # Path 1: bound moved_chunk (64 * V * gstep) + Z_blk (16 * D * a_blk * P_sp * gstep) <= cap_g.
+    g_cap_moved = max(1, min(ng, max(cap // 2, 1) // max(64 * v, 1)))
+    cap_z = max(1, cap - 64 * v * g_cap_moved)
+    raw_a = max(1, min(a_lim, cap_z // max(16 * d * p_sp * g_cap_moved, 1)))
+    n_a = (n_at + raw_a - 1) // raw_a
+    a_blk = (n_at + n_a - 1) // n_a
+    cap_g = max(max(cap // 2, 1), cap - a_blk * acc_per_atom)
+    per_g = 16 * d * a_blk * p_sp + 64 * v + 8 * d * p_sp
+    raw_g = max(1, min(ng, cap_g // max(per_g, 1)))
+    n_g = (ng + raw_g - 1) // raw_g
+    gstep = (ng + n_g - 1) // n_g
+    return False, a_blk, gstep
+
+
+def _prepare_species_atom_blocks(sp: VNLSpeciesPack, a_blk: int):
+    """Pad and reshape species atom arrays into ``(n_a_chunks, a_blk, ...)``."""
+    n_at = int(sp.n_atoms)
+    n_a_chunks = (n_at + a_blk - 1) // a_blk
+    pad_a = n_a_chunks * a_blk - n_at
+    a_ids = sp.atom_ids
+    a_tau = sp.atom_tau
+    ex, ey, ez = sp.eigts_x, sp.eigts_y, sp.eigts_z
+    a_mask = jnp.ones((n_at,), dtype=jnp.float64)
+    if pad_a:
+        a_ids = jnp.pad(a_ids, (0, pad_a))
+        a_tau = jnp.pad(a_tau, ((0, pad_a), (0, 0)))
+        ex = jnp.pad(ex, ((0, pad_a), (0, 0)))
+        ey = jnp.pad(ey, ((0, pad_a), (0, 0)))
+        ez = jnp.pad(ez, ((0, pad_a), (0, 0)))
+        a_mask = jnp.pad(a_mask, (0, pad_a))
+    return (
+        n_a_chunks,
+        (
+            a_ids.reshape(n_a_chunks, a_blk),
+            a_tau.reshape(n_a_chunks, a_blk, 3),
+            ex.reshape(n_a_chunks, a_blk, ex.shape[-1]),
+            ey.reshape(n_a_chunks, a_blk, ey.shape[-1]),
+            ez.reshape(n_a_chunks, a_blk, ez.shape[-1]),
+            a_mask.reshape(n_a_chunks, a_blk),
+        ),
+    )
+
+
+def _expand_path1_chunk(
+    Z_blk: jax.Array,
+    EC_flat: jax.Array,
+    *,
+    basis_mode: str,
+    nb: int,
+    ns: int,
+    gstep: int,
+) -> jax.Array:
+    """Re-expand ``Z_blk (D, R_blk, gstep)`` and ``EC_flat (D, R_blk, V)`` on one G-chunk."""
+    if basis_mode == "vnl":
+        return jax.lax.dot_general(
+            EC_flat[0], Z_blk[0], (((0,), (0,)), ((), ())),
+        ).reshape(nb, ns, gstep)
+    if basis_mode == "vel_axis":
+        # Fuse dZ @ (E Z^H psi) + Z @ (E dZ^H psi) into ONE ZGEMM of width 2 * R_blk.
+        r_blk = int(Z_blk.shape[1])
+        v = nb * ns
+        ec_swap = jnp.stack([EC_flat[1], EC_flat[0]], axis=0).reshape(2 * r_blk, v)
+        return jax.lax.dot_general(
+            ec_swap, Z_blk.reshape(2 * r_blk, gstep), (((0,), (0,)), ((), ())),
+        ).reshape(nb, ns, gstep)
+    t1 = jnp.swapaxes(
+        jax.lax.dot_general(EC_flat[0], Z_blk[1:4], (((0,), (1,)), ((), ()))),
+        0, 1,
+    )
+    t2 = jax.lax.dot_general(EC_flat[1:4], Z_blk[0], (((1,), (0,)), ((), ())))
+    return (t1 + t2).reshape(3, nb, ns, gstep)
+
+
+def _expand_path2_chunk(
+    phase_w: jax.Array,
+    F_real: jax.Array,
+    EC: jax.Array,
+    *,
+    basis_mode: str,
+    nb: int,
+    ns: int,
+    gstep: int,
+) -> jax.Array:
+    """Factorized Path-2 re-expansion ``sum_p F_real * (phase_w @ EC)`` (no ``Z_blk``)."""
+    a_blk = int(phase_w.shape[0])
+    d = int(F_real.shape[0])
+    p_sp = int(F_real.shape[1])
+    v = nb * ns
+    # H_out: (D, P_sp, V, gstep) complex128
+    H_out = jax.lax.dot_general(
+        EC.reshape(a_blk, d * p_sp * v),
+        phase_w,
+        (((0,), (0,)), ((), ())),
+    ).reshape(d, p_sp, v, gstep)
+    if basis_mode == "vnl":
+        return jnp.sum(F_real[0, :, None, :] * H_out[0], axis=0).reshape(nb, ns, gstep)
+    if basis_mode == "vel_axis":
+        return jnp.sum(
+            F_real[1, :, None, :] * H_out[0] + F_real[0, :, None, :] * H_out[1],
+            axis=0,
+        ).reshape(nb, ns, gstep)
+    return jnp.sum(
+        F_real[1:4, :, None, :] * H_out[0:1] + F_real[0:1, :, None, :] * H_out[1:4],
+        axis=1,
+    ).reshape(3, nb, ns, gstep)
+
+
+def _apply_vnl_streamed_core_one_k(
+    psi_G: jax.Array,
+    G_int: jax.Array,
+    k_crys: jax.Array,
+    live_mask: jax.Array | None,
+    pack: VNLStreamingPack,
+    *,
+    basis_mode: str,
+    axis: int = 0,
+    cap_bytes: int = _VNL_STREAM_CAP_BYTES,
+) -> jax.Array:
+    """Single-k dual-path streaming ``V_NL`` or ``dV_NL/dK`` apply core."""
+    nb, ns, n_G = int(psi_G.shape[0]), int(psi_G.shape[1]), int(psi_G.shape[2])
+    out_lead = (3,) if basis_mode == "vel_all" else ()
+    out_dtype = jnp.result_type(psi_G.dtype, jnp.complex128)
+    if not pack.species or pack.total_R == 0 or nb == 0 or n_G == 0:
+        return jnp.zeros(out_lead + (nb, ns, n_G), dtype=out_dtype)
+
+    D = 1 if basis_mode == "vnl" else (2 if basis_mode == "vel_axis" else 4)
+    need_derivs = basis_mode != "vnl"
+    V = nb * ns
+    G_i32 = G_int.astype(jnp.int32)
+    k_f64 = k_crys.astype(jnp.float64)
+    mask_f = (
+        jnp.ones((n_G,), dtype=jnp.float64)
+        if live_mask is None
+        else jnp.asarray(live_mask, dtype=jnp.float64)
+    )
+
+    plans = [
+        _plan_species_stream(sp.n_atoms, sp.n_proj, n_G, V, D, cap_bytes)
+        for sp in pack.species
+    ]
+    # Hoist radial interpolation + solid harmonics ONCE across all single-G-chunk species.
+    gs_full = (
+        _stream_gs_basis(G_i32, k_f64, pack, need_derivs=need_derivs)
+        if any(gstep >= n_G for _, _, gstep in plans)
+        else None
+    )
+
+    total = jnp.zeros(out_lead + (nb, ns, n_G), dtype=out_dtype)
+    for sp, (use_path2, a_blk, gstep) in zip(pack.species, plans):
+        p_sp = int(sp.n_proj)
+        r_blk = a_blk * p_sp
+        n_g_chunks = (n_G + gstep - 1) // gstep
+        n_a_chunks, atom_blks = _prepare_species_atom_blocks(sp, a_blk)
+
+        if n_g_chunks == 1:
+            K_crys_full = gs_full[0]
+            F_real_full = _stream_species_f_real(
+                gs_full, sp, basis_mode=basis_mode, axis=axis)
+            psi_2d = psi_G.reshape(V, n_G)
+
+            def _single_g_atom_step(acc, blk_spec):
+                _a_ids, tau_c, ex_c, ey_c, ez_c, a_mask = blk_spec
+                phase_w = _atom_phase_factors(
+                    k_f64, G_i32, K_crys_full, tau_c, ex_c, ey_c, ez_c,
+                    eigts_half=pack.eigts_half,
+                ) * (a_mask[:, None] * mask_f[None, :])
+                if not use_path2:
+                    Z_blk = (
+                        phase_w[None, :, None, :] * F_real_full[:, None, :, :]
+                    ).reshape(D, r_blk, n_G)
+                    P_proj = jax.lax.dot_general(
+                        jnp.conj(Z_blk.reshape(D * r_blk, n_G)),
+                        psi_2d,
+                        (((1,), (1,)), ((), ())),
+                    ).reshape(D, a_blk, p_sp, nb, ns)
+                    EC_flat = _apply_species_coupling_rns(
+                        P_proj, sp, pack.prefactor_sq,
+                    ).reshape(D, r_blk, V)
+                    out_blk = _expand_path1_chunk(
+                        Z_blk, EC_flat, basis_mode=basis_mode,
+                        nb=nb, ns=ns, gstep=n_G,
+                    )
+                else:
+                    W_in = F_real_full[:, :, None, :] * psi_2d[None, None, :, :]
+                    P_proj = jax.lax.dot_general(
+                        jnp.conj(phase_w),
+                        W_in.reshape(D * p_sp * V, n_G),
+                        (((1,), (1,)), ((), ())),
+                    ).reshape(a_blk, D, p_sp, nb, ns)
+                    EC = _apply_species_coupling_rns(P_proj, sp, pack.prefactor_sq)
+                    out_blk = _expand_path2_chunk(
+                        phase_w, F_real_full, EC, basis_mode=basis_mode,
+                        nb=nb, ns=ns, gstep=n_G,
+                    )
+                return acc + out_blk, None
+
+            if n_a_chunks == 1:
+                blk0 = jax.tree_util.tree_map(lambda x: x[0], atom_blks)
+                total, _ = _single_g_atom_step(total, blk0)
+            else:
+                total, _ = jax.lax.scan(
+                    _single_g_atom_step, total, atom_blks, unroll=1)
+        else:
+            g_carrier = n_g_chunks * gstep
+            pad_g = g_carrier - n_G
+            psi_pad = jnp.pad(psi_G, ((0, 0), (0, 0), (0, pad_g))) if pad_g else psi_G
+            G_pad = jnp.pad(G_i32, ((0, pad_g), (0, 0))) if pad_g else G_i32
+            m_pad = jnp.pad(mask_f, (0, pad_g)) if pad_g else mask_f
+            psi_chunks = jnp.moveaxis(
+                psi_pad.reshape(nb, ns, n_g_chunks, gstep), 2, 0)
+            G_chunks = G_pad.reshape(n_g_chunks, gstep, 3)
+            m_chunks = m_pad.reshape(n_g_chunks, gstep)
+
+            sp_acc_chunks = jnp.zeros(
+                (n_g_chunks,) + out_lead + (nb, ns, gstep), dtype=out_dtype)
+
+            def _multi_g_atom_step(acc_chunks, blk_spec):
+                _a_ids, tau_c, ex_c, ey_c, ez_c, a_mask = blk_spec
+
+                def _pass1(P_acc, xs):
+                    psi_c, G_c, m_c = xs
+                    gs_c = _stream_gs_basis(G_c, k_f64, pack, need_derivs=need_derivs)
+                    F_real = _stream_species_f_real(
+                        gs_c, sp, basis_mode=basis_mode, axis=axis)
+                    phase_w = _atom_phase_factors(
+                        k_f64, G_c, gs_c[0], tau_c, ex_c, ey_c, ez_c,
+                        eigts_half=pack.eigts_half,
+                    ) * (a_mask[:, None] * m_c[None, :])
+                    psi_c_2d = psi_c.reshape(V, gstep)
+                    if not use_path2:
+                        Z_blk = (
+                            phase_w[None, :, None, :] * F_real[:, None, :, :]
+                        ).reshape(D, r_blk, gstep)
+                        part = jax.lax.dot_general(
+                            jnp.conj(Z_blk.reshape(D * r_blk, gstep)),
+                            psi_c_2d,
+                            (((1,), (1,)), ((), ())),
+                        ).reshape(D, a_blk, p_sp, nb, ns)
+                    else:
+                        W_in = F_real[:, :, None, :] * psi_c_2d[None, None, :, :]
+                        part = jax.lax.dot_general(
+                            jnp.conj(phase_w),
+                            W_in.reshape(D * p_sp * V, gstep),
+                            (((1,), (1,)), ((), ())),
+                        ).reshape(a_blk, D, p_sp, nb, ns)
+                    return P_acc + part, None
+
+                p_shape = (
+                    (a_blk, D, p_sp, nb, ns) if use_path2
+                    else (D, a_blk, p_sp, nb, ns)
+                )
+                P_proj, _ = jax.lax.scan(
+                    _pass1,
+                    jnp.zeros(p_shape, dtype=out_dtype),
+                    (psi_chunks, G_chunks, m_chunks),
+                    unroll=1,
+                )
+                EC = _apply_species_coupling_rns(P_proj, sp, pack.prefactor_sq)
+                EC_flat = None if use_path2 else EC.reshape(D, r_blk, V)
+
+                def _pass2(carry, xs):
+                    acc_c, G_c, m_c = xs
+                    gs_c = _stream_gs_basis(G_c, k_f64, pack, need_derivs=need_derivs)
+                    F_real = _stream_species_f_real(
+                        gs_c, sp, basis_mode=basis_mode, axis=axis)
+                    phase_w = _atom_phase_factors(
+                        k_f64, G_c, gs_c[0], tau_c, ex_c, ey_c, ez_c,
+                        eigts_half=pack.eigts_half,
+                    ) * (a_mask[:, None] * m_c[None, :])
+                    if not use_path2:
+                        Z_blk = (
+                            phase_w[None, :, None, :] * F_real[:, None, :, :]
+                        ).reshape(D, r_blk, gstep)
+                        out_c = _expand_path1_chunk(
+                            Z_blk, EC_flat, basis_mode=basis_mode,
+                            nb=nb, ns=ns, gstep=gstep,
+                        )
+                    else:
+                        out_c = _expand_path2_chunk(
+                            phase_w, F_real, EC, basis_mode=basis_mode,
+                            nb=nb, ns=ns, gstep=gstep,
+                        )
+                    return carry, acc_c + out_c
+
+                _, next_chunks = jax.lax.scan(
+                    _pass2, None, (acc_chunks, G_chunks, m_chunks), unroll=1)
+                return next_chunks, None
+
+            if n_a_chunks == 1:
+                blk0 = jax.tree_util.tree_map(lambda x: x[0], atom_blks)
+                sp_acc_chunks, _ = _multi_g_atom_step(sp_acc_chunks, blk0)
+            else:
+                sp_acc_chunks, _ = jax.lax.scan(
+                    _multi_g_atom_step, sp_acc_chunks, atom_blks, unroll=1)
+
+            sp_out = jnp.moveaxis(sp_acc_chunks, 0, -2).reshape(
+                out_lead + (nb, ns, g_carrier))[..., :n_G]
+            total = total + sp_out
+
+    return total
+
+
+def _apply_vnl_streamed_one_k(
+    psi_G: jax.Array,
+    G_int: jax.Array,
+    k_crys: jax.Array,
+    live_mask: jax.Array | None,
+    pack: VNLStreamingPack,
+    *,
+    cap_bytes: int = _VNL_STREAM_CAP_BYTES,
+) -> jax.Array:
+    """Unwrapped single-k streaming ``V_NL |psi>`` (shared with ``apply_H_k_streamed``)."""
+    return _apply_vnl_streamed_core_one_k(
+        psi_G, G_int, k_crys, live_mask, pack,
+        basis_mode="vnl", axis=0, cap_bytes=cap_bytes,
+    )
+
+
+@functools.partial(jax.jit, static_argnames=("cap_bytes",))
+def _apply_vnl_streamed_jit(
+    psi_G: jax.Array,
+    G_int: jax.Array,
+    k_crys: jax.Array,
+    live_mask: jax.Array | None,
+    pack: VNLStreamingPack,
+    *,
+    cap_bytes: int = _VNL_STREAM_CAP_BYTES,
+) -> jax.Array:
+    if psi_G.ndim == 3:
+        return _apply_vnl_streamed_one_k(
+            psi_G, G_int, k_crys, live_mask, pack, cap_bytes=cap_bytes)
+    n_k, n_G = int(psi_G.shape[0]), int(psi_G.shape[-1])
+    mask_k = (
+        jnp.ones((n_k, n_G), dtype=jnp.float64)
+        if live_mask is None
+        else jnp.asarray(live_mask, dtype=jnp.float64)
+    )
+
+    def _one_k(args):
+        psi_k, g_k, kc_k, m_k = args
+        return _apply_vnl_streamed_one_k(
+            psi_k, g_k, kc_k, m_k, pack, cap_bytes=cap_bytes)
+
+    return jax.lax.map(_one_k, (psi_G, G_int, k_crys, mask_k))
+
+
+def apply_vnl_streamed(
+    psi_G,
+    G_int,
+    k_crys,
+    live_mask,
+    pack: VNLStreamingPack,
+    *,
+    cap_bytes: int = _VNL_STREAM_CAP_BYTES,
+) -> jax.Array:
+    """Matrix-free streaming ``V_NL |psi>`` using :class:`VNLStreamingPack`.
+
+    Accepts single-k ``(nb, ns, n_G)`` or multi-k ``(n_k, nb, ns, n_G)``
+    (scanning over ``k`` via ``lax.map`` so ``n_k > 1`` never multiplies HBM).
+    """
+    psi = jnp.asarray(psi_G)
+    g = jnp.asarray(G_int, dtype=jnp.int32)
+    k = jnp.asarray(k_crys, dtype=jnp.float64)
+    if psi.ndim not in (3, 4):
+        raise ValueError(
+            f"apply_vnl_streamed: expected psi_G ndim 3 or 4, got shape {psi.shape}")
+    if int(psi.shape[-2]) != int(pack.nspinor):
+        raise ValueError(
+            f"apply_vnl_streamed: spinor mismatch psi={psi.shape[-2]} vs pack={pack.nspinor}")
+    cap = max(1, int(cap_bytes))
+    mask = None if live_mask is None else jnp.asarray(live_mask)
+    return _apply_vnl_streamed_jit(psi, g, k, mask, pack, cap_bytes=cap)
+
+
+@functools.partial(jax.jit, static_argnames=("axis", "cap_bytes"))
+def _apply_vnl_velocity_streamed_jit(
+    psi_G: jax.Array,
+    G_int: jax.Array,
+    k_crys: jax.Array,
+    live_mask: jax.Array | None,
+    pack: VNLStreamingPack,
+    *,
+    axis: int | None = None,
+    cap_bytes: int = _VNL_STREAM_CAP_BYTES,
+) -> jax.Array:
+    basis_mode = "vel_all" if axis is None else "vel_axis"
+    axis_int = 0 if axis is None else int(axis)
+    if psi_G.ndim == 3:
+        return _apply_vnl_streamed_core_one_k(
+            psi_G, G_int, k_crys, live_mask, pack,
+            basis_mode=basis_mode, axis=axis_int, cap_bytes=cap_bytes,
+        )
+    n_k, n_G = int(psi_G.shape[0]), int(psi_G.shape[-1])
+    mask_k = (
+        jnp.ones((n_k, n_G), dtype=jnp.float64)
+        if live_mask is None
+        else jnp.asarray(live_mask, dtype=jnp.float64)
+    )
+
+    def _one_k(args):
+        psi_k, g_k, kc_k, m_k = args
+        return _apply_vnl_streamed_core_one_k(
+            psi_k, g_k, kc_k, m_k, pack,
+            basis_mode=basis_mode, axis=axis_int, cap_bytes=cap_bytes,
+        )
+
+    out = jax.lax.map(_one_k, (psi_G, G_int, k_crys, mask_k))
+    if axis is None:
+        return jnp.swapaxes(out, 0, 1)  # (3, n_k, nb, ns, n_G)
+    return out
+
+
+def apply_vnl_velocity_streamed(
+    psi_G,
+    G_int,
+    k_crys,
+    live_mask,
+    pack: VNLStreamingPack,
+    *,
+    axis: int | None = None,
+    cap_bytes: int = _VNL_STREAM_CAP_BYTES,
+) -> jax.Array:
+    r"""Matrix-free streaming ``\partial V_NL / \partial K_cart`` applied to ``psi_G``.
+
+    Evaluates exact :math:`\sum_A [\tilde{dZ}^\alpha_A E_A Z_A^\dagger + Z_A E_A (\tilde{dZ}^\alpha_A)^\dagger]\psi`
+    (omitting the identically-canceling per-atom phase derivative ``-2pi i tau_a Z_a``).
+
+    - ``axis=None`` (``D=4``): returns ``(3, *psi_G.shape)`` matching
+      :func:`apply_vnl_velocity_to_ket`.
+    - ``axis in (0, 1, 2)`` (``D=2``): returns single-axis ``psi_G.shape``
+      at half the FLOPs and HBM.
+    """
+    if not pack.has_derivs or pack.Gp_table is None:
+        raise ValueError(
+            "apply_vnl_velocity_streamed: VNLStreamingPack has no radial derivatives "
+            "(Gp_table is None); rebuild VNLSetup with derivatives=True")
+    if axis is not None and (isinstance(axis, bool) or int(axis) not in (0, 1, 2)):
+        raise ValueError(f"apply_vnl_velocity_streamed: axis must be None or 0/1/2; got {axis!r}")
+    psi = jnp.asarray(psi_G)
+    g = jnp.asarray(G_int, dtype=jnp.int32)
+    k = jnp.asarray(k_crys, dtype=jnp.float64)
+    if psi.ndim not in (3, 4):
+        raise ValueError(
+            f"apply_vnl_velocity_streamed: expected psi_G ndim 3 or 4, got shape {psi.shape}")
+    if int(psi.shape[-2]) != int(pack.nspinor):
+        raise ValueError(
+            f"apply_vnl_velocity_streamed: spinor mismatch psi={psi.shape[-2]} vs pack={pack.nspinor}")
+    cap = max(1, int(cap_bytes))
+    mask = None if live_mask is None else jnp.asarray(live_mask)
+    axis_key = None if axis is None else int(axis)
+    return _apply_vnl_velocity_streamed_jit(
+        psi, g, k, mask, pack, axis=axis_key, cap_bytes=cap)
+
+
+def _moved_chunk(psi_2d: jax.Array, K_cart_chunk: jax.Array) -> jax.Array:
+    """Stack ``[psi, +i K_x psi, +i K_y psi, +i K_z psi]`` of shape ``(4, V, gstep)``."""
+    ip = 1.0j * psi_2d
+    return jnp.concatenate(
+        [psi_2d[None, :, :], ip[None, :, :] * K_cart_chunk.T[:, None, :]],
+        axis=0,
+    )
+
+
+def _grad_contract_force_blk(
+    proj_L: jax.Array,
+    coupled_R: jax.Array,
+    *,
+    mode: str,
+    use_path2: bool,
+) -> jax.Array:
+    """Contract ``(proj_L, coupled_R)`` into per-atom Cartesian force ``(a_blk, 3)`` float64."""
+    def _pair(a0, da, b0, db):
+        return (
+            (da.real * b0[:, :, None].real + da.imag * b0[:, :, None].imag)
+            + (a0[:, :, None].real * db.real + a0[:, :, None].imag * db.imag)
+        )
+
+    if use_path2:
+        # Layout: (a_blk, D, P_sp, 4, nb, ns)
+        if mode == "vnl":
+            a0, da = proj_L[:, 0, :, 0], proj_L[:, 0, :, 1:4]
+            b0, db = coupled_R[:, 0, :, 0], coupled_R[:, 0, :, 1:4]
+            return 2.0 * jnp.sum(_pair(a0, da, b0, db), axis=(1, 3, 4))
+        a_z, da_z = proj_L[:, 0, :, 0], proj_L[:, 0, :, 1:4]
+        a_dz, da_dz = proj_L[:, 1, :, 0], proj_L[:, 1, :, 1:4]
+        b_z, db_z = coupled_R[:, 0, :, 0], coupled_R[:, 0, :, 1:4]
+        b_dz, db_dz = coupled_R[:, 1, :, 0], coupled_R[:, 1, :, 1:4]
+        return 2.0 * jnp.sum(
+            _pair(a_dz, da_dz, b_z, db_z) + _pair(a_z, da_z, b_dz, db_dz),
+            axis=(1, 3, 4),
+        )
+
+    # Path 1 layout: (D, a_blk, P_sp, 4, nb, ns)
+    if mode == "vnl":
+        a0, da = proj_L[0, :, :, 0], proj_L[0, :, :, 1:4]
+        b0, db = coupled_R[0, :, :, 0], coupled_R[0, :, :, 1:4]
+        return 2.0 * jnp.sum(_pair(a0, da, b0, db), axis=(1, 3, 4))
+    a_z, da_z = proj_L[0, :, :, 0], proj_L[0, :, :, 1:4]
+    a_dz, da_dz = proj_L[1, :, :, 0], proj_L[1, :, :, 1:4]
+    b_z, db_z = coupled_R[0, :, :, 0], coupled_R[0, :, :, 1:4]
+    b_dz, db_dz = coupled_R[1, :, :, 0], coupled_R[1, :, :, 1:4]
+    return 2.0 * jnp.sum(
+        _pair(a_dz, da_dz, b_z, db_z) + _pair(a_z, da_z, b_dz, db_dz),
+        axis=(1, 3, 4),
+    )
+
+
+def _vnl_projector_gradient_k_streamed(
+    psi_L: jax.Array,
+    psi_R: jax.Array,
+    G_int: jax.Array,
+    k_crys: jax.Array,
+    live_mask: jax.Array,
+    pack: VNLStreamingPack,
+    *,
+    mode: str,
+    axis: int,
+    cap_bytes: int,
+) -> jax.Array:
+    """Single-k streamed projector force ``(n_atoms, 3)`` without full-G ``moved``."""
+    n_G = int(G_int.shape[0])
+    nb = int(psi_L.shape[0])
+    ns = int(pack.nspinor)
+    if not pack.species or pack.n_atoms == 0 or nb == 0 or n_G == 0:
+        return jnp.zeros((pack.n_atoms, 3), dtype=jnp.float64)
+
+    V = nb * ns
+    D = 1 if mode == "vnl" else 2
+    need_derivs = mode == "velocity"
+    basis_mode = "vnl" if mode == "vnl" else "vel_axis"
+    psi_L_3d = psi_L.reshape(nb, ns, n_G)
+    psi_R_3d = psi_R.reshape(nb, ns, n_G)
+    G_i32 = G_int.astype(jnp.int32)
+    k_f64 = k_crys.astype(jnp.float64)
+    mask_f = jnp.asarray(live_mask, dtype=jnp.float64)
+
+    plans = [
+        _plan_gradient_stream(sp.n_atoms, sp.n_proj, n_G, V, D, cap_bytes)
+        for sp in pack.species
+    ]
+    gs_full = (
+        _stream_gs_basis(G_i32, k_f64, pack, need_derivs=need_derivs)
+        if any(gstep >= n_G for _, _, gstep in plans)
+        else None
+    )
+
+    total_force = jnp.zeros((pack.n_atoms, 3), dtype=jnp.float64)
+    for sp, (use_path2, a_blk, gstep) in zip(pack.species, plans):
+        p_sp = int(sp.n_proj)
+        r_blk = a_blk * p_sp
+        n_g_chunks = (n_G + gstep - 1) // gstep
+        n_a_chunks, atom_blks = _prepare_species_atom_blocks(sp, a_blk)
+
+        def _project_side(psi_side_2d, K_cart_c, phase_w, F_real, Z_blk, g_len):
+            moved = _moved_chunk(psi_side_2d, K_cart_c)  # (4, V, g_len)
+            if not use_path2:
+                return jax.lax.dot_general(
+                    jnp.conj(Z_blk.reshape(D * r_blk, g_len)),
+                    moved.reshape(4 * V, g_len),
+                    (((1,), (1,)), ((), ())),
+                ).reshape(D, a_blk, p_sp, 4, nb, ns)
+            W_m = F_real[:, :, None, None, :] * moved[None, None, :, :, :]
+            return jax.lax.dot_general(
+                jnp.conj(phase_w),
+                W_m.reshape(D * p_sp * 4 * V, g_len),
+                (((1,), (1,)), ((), ())),
+            ).reshape(a_blk, D, p_sp, 4, nb, ns)
+
+        if n_g_chunks == 1:
+            K_crys_full, K_cart_full = gs_full[0], gs_full[1]
+            F_real_full = _stream_species_f_real(
+                gs_full, sp, basis_mode=basis_mode, axis=axis)
+            psi_L_2d = psi_L_3d.reshape(V, n_G)
+            psi_R_2d = psi_R_3d.reshape(V, n_G)
+
+            def _single_g_grad_step(force_acc, blk_spec):
+                a_ids, tau_c, ex_c, ey_c, ez_c, a_mask = blk_spec
+                phase_w = _atom_phase_factors(
+                    k_f64, G_i32, K_crys_full, tau_c, ex_c, ey_c, ez_c,
+                    eigts_half=pack.eigts_half,
+                ) * (a_mask[:, None] * mask_f[None, :])
+                Z_blk = (
+                    None if use_path2
+                    else (phase_w[None, :, None, :] * F_real_full[:, None, :, :]).reshape(D, r_blk, n_G)
+                )
+                proj_L = _project_side(psi_L_2d, K_cart_full, phase_w, F_real_full, Z_blk, n_G)
+                proj_R = _project_side(psi_R_2d, K_cart_full, phase_w, F_real_full, Z_blk, n_G)
+                c_lead = (a_blk, D) if use_path2 else (D, a_blk)
+                coupled_R = _apply_species_coupling_rns(
+                    proj_R.reshape(*c_lead, p_sp, 4 * nb, ns),
+                    sp, pack.prefactor_sq,
+                ).reshape(*c_lead, p_sp, 4, nb, ns)
+                force_blk = _grad_contract_force_blk(
+                    proj_L, coupled_R, mode=mode, use_path2=use_path2)
+                force_acc = force_acc + jax.ops.segment_sum(
+                    force_blk * a_mask[:, None], a_ids, num_segments=pack.n_atoms)
+                return force_acc, None
+
+            if n_a_chunks == 1:
+                blk0 = jax.tree_util.tree_map(lambda x: x[0], atom_blks)
+                total_force, _ = _single_g_grad_step(total_force, blk0)
+            else:
+                total_force, _ = jax.lax.scan(
+                    _single_g_grad_step, total_force, atom_blks, unroll=1)
+        else:
+            g_carrier = n_g_chunks * gstep
+            pad_g = g_carrier - n_G
+            psi_L_pad = jnp.pad(psi_L_3d, ((0, 0), (0, 0), (0, pad_g))) if pad_g else psi_L_3d
+            psi_R_pad = jnp.pad(psi_R_3d, ((0, 0), (0, 0), (0, pad_g))) if pad_g else psi_R_3d
+            G_pad = jnp.pad(G_i32, ((0, pad_g), (0, 0))) if pad_g else G_i32
+            m_pad = jnp.pad(mask_f, (0, pad_g)) if pad_g else mask_f
+            psi_L_chunks = jnp.moveaxis(
+                psi_L_pad.reshape(nb, ns, n_g_chunks, gstep), 2, 0)
+            psi_R_chunks = jnp.moveaxis(
+                psi_R_pad.reshape(nb, ns, n_g_chunks, gstep), 2, 0)
+            G_chunks = G_pad.reshape(n_g_chunks, gstep, 3)
+            m_chunks = m_pad.reshape(n_g_chunks, gstep)
+            c_lead = (a_blk, D) if use_path2 else (D, a_blk)
+            p_shape = (*c_lead, p_sp, 4, nb, ns)
+
+            def _multi_g_grad_step(force_acc, blk_spec):
+                a_ids, tau_c, ex_c, ey_c, ez_c, a_mask = blk_spec
+
+                def _g_step(carry, xs):
+                    pL_acc, pR_acc = carry
+                    pL_c, pR_c, G_c, m_c = xs
+                    gs_c = _stream_gs_basis(G_c, k_f64, pack, need_derivs=need_derivs)
+                    K_crys_c, K_cart_c = gs_c[0], gs_c[1]
+                    F_real = _stream_species_f_real(
+                        gs_c, sp, basis_mode=basis_mode, axis=axis)
+                    phase_w = _atom_phase_factors(
+                        k_f64, G_c, K_crys_c, tau_c, ex_c, ey_c, ez_c,
+                        eigts_half=pack.eigts_half,
+                    ) * (a_mask[:, None] * m_c[None, :])
+                    Z_blk = (
+                        None if use_path2
+                        else (phase_w[None, :, None, :] * F_real[:, None, :, :]).reshape(D, r_blk, gstep)
+                    )
+                    part_L = _project_side(
+                        pL_c.reshape(V, gstep), K_cart_c, phase_w, F_real, Z_blk, gstep)
+                    part_R = _project_side(
+                        pR_c.reshape(V, gstep), K_cart_c, phase_w, F_real, Z_blk, gstep)
+                    return (pL_acc + part_L, pR_acc + part_R), None
+
+                p_zero = jnp.zeros(
+                    p_shape, dtype=jnp.result_type(psi_L_3d.dtype, jnp.complex128))
+                (proj_L, proj_R), _ = jax.lax.scan(
+                    _g_step,
+                    (p_zero, p_zero),
+                    (psi_L_chunks, psi_R_chunks, G_chunks, m_chunks),
+                    unroll=1,
+                )
+                coupled_R = _apply_species_coupling_rns(
+                    proj_R.reshape(*c_lead, p_sp, 4 * nb, ns),
+                    sp, pack.prefactor_sq,
+                ).reshape(*p_shape)
+                force_blk = _grad_contract_force_blk(
+                    proj_L, coupled_R, mode=mode, use_path2=use_path2)
+                force_acc = force_acc + jax.ops.segment_sum(
+                    force_blk * a_mask[:, None], a_ids, num_segments=pack.n_atoms)
+                return force_acc, None
+
+            if n_a_chunks == 1:
+                blk0 = jax.tree_util.tree_map(lambda x: x[0], atom_blks)
+                total_force, _ = _multi_g_grad_step(total_force, blk0)
+            else:
+                total_force, _ = jax.lax.scan(
+                    _multi_g_grad_step, total_force, atom_blks, unroll=1)
+
+    return total_force
+
+
+@functools.lru_cache(maxsize=16)
+def _vnl_projector_gradient_streamed_program_cached(
+    mesh,
+    mode: str,
+    axis: int,
+    cap_bytes: int,
+):
+    from distrib_la import cuda_lhs_jit
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
+
+    rows_spec, rep_spec = P(None, ("x", "y"), None), P()
+
+    def local(psi_L, psi_R, G_int, k_crys, live_mask, pack):
+        if mode == "velocity" and (not pack.has_derivs or pack.Gp_table is None):
+            raise ValueError(
+                "vnl_projector_gradient_streamed_program(mode='velocity'): "
+                "VNLStreamingPack has no radial derivatives (Gp_table is None); "
+                "rebuild VNLSetup with derivatives=True")
+        n_k = int(psi_L.shape[0])
+        n_G = int(G_int.shape[1])
+        if not pack.species or pack.n_atoms == 0 or n_k == 0 or n_G == 0:
+            return jnp.zeros((pack.n_atoms, 3), dtype=jnp.float64)
+        mask_arr = (
+            jnp.ones((n_k, n_G), dtype=jnp.float64)
+            if live_mask is None
+            else jnp.asarray(live_mask, dtype=jnp.float64)
+        )
+
+        def one_k(total, args):
+            pl_k, pr_k, g_k, kc_k, mask_k = args
+            return total + _vnl_projector_gradient_k_streamed(
+                pl_k, pr_k, g_k, kc_k, mask_k, pack,
+                mode=mode, axis=axis, cap_bytes=cap_bytes,
+            ), None
+
+        total, _ = jax.lax.scan(
+            one_k,
+            jnp.zeros((pack.n_atoms, 3), dtype=jnp.float64),
+            (psi_L, psi_R, G_int, k_crys, mask_arr),
+            unroll=1,
+        )
+        return ordered_psum(total, ("x", "y"))
+
+    fn = jax.shard_map(
+        local, mesh=mesh,
+        in_specs=(rows_spec, rows_spec, rep_spec, rep_spec, rep_spec, rep_spec),
+        out_specs=rep_spec, check_vma=False,
+    )
+    return cuda_lhs_jit(mesh, fn, out_shardings=NamedSharding(mesh, rep_spec))
+
+
+def vnl_projector_gradient_streamed_program(
+    mesh,
+    *,
+    mode: str = "vnl",
+    axis: int = 0,
+    cap_bytes: int = _VNL_STREAM_CAP_BYTES,
+):
+    """Cached sharded ``(ROWS, ROWS, REP*4) -> REP`` streamed projector-force program.
+
+    Signature of returned callable:
+    ``prog(psi_L, psi_R, G_int, k_crys, live_mask, pack) -> (n_atoms, 3) float64``.
+
+    - ``mode="vnl"`` (``D=1``): exact parity with :func:`vnl_projector_gradient_program`.
+    - ``mode="velocity"`` (``D=2``, ``axis in (0, 1, 2)``): fuses BOTH
+      ``(left, right) = (1+axis, 0)`` and ``(0, 1+axis)`` in ONE pass over
+      ``(Z, dZ_axis)``.
+    - Computes momentum-weighted ``moved`` chunks strictly inside the bounded
+      ``gstep`` scan, eliminating full-G ``moved (4, nb_loc, ns, n_G)``.
+    """
+    if mode not in ("vnl", "velocity"):
+        raise ValueError(
+            f"vnl_projector_gradient_streamed_program: mode must be 'vnl' or 'velocity'; got {mode!r}")
+    if mode == "velocity":
+        if isinstance(axis, bool) or int(axis) not in (0, 1, 2):
+            raise ValueError(
+                f"vnl_projector_gradient_streamed_program: axis must be 0, 1, or 2; got {axis!r}")
+        axis_key = int(axis)
+    else:
+        axis_key = 0
+    cap = max(1, int(cap_bytes))
+    return _vnl_projector_gradient_streamed_program_cached(mesh, mode, axis_key, cap)
 
 
 @jax.jit

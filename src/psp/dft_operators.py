@@ -941,9 +941,8 @@ def apply(psi_box: jax.Array, H_k: HamiltonianK) -> jax.Array:
     )
 
 
-@functools.partial(jax.jit, static_argnames=('sphere_tx',))
-def _apply_H_k_from_G_jit(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
-                          *, sphere_tx=None):
+def _apply_TV_k_from_G_impl(psi_G, T_diag, V_scf, Gx, Gy, Gz, mask, *, sphere_tx=None):
+    """Apply ``(T + V_scf)|psi>`` directly on the G-sphere (reused by dense & streamed H)."""
     grid = tuple(int(v) for v in V_scf.shape[-3:])
     mask_f = mask[None, None, :].astype(psi_G.dtype)
     psi_G_m = psi_G * mask_f
@@ -957,6 +956,14 @@ def _apply_H_k_from_G_jit(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
         psi_G_m, lambda psi_r: local_potential(psi_r, V_scf),
         Gx=Gx, Gy=Gy, Gz=Gz, mask=mask, norm='ortho',
     )
+    return H_G, psi_G_m, mask_f
+
+
+@functools.partial(jax.jit, static_argnames=('sphere_tx',))
+def _apply_H_k_from_G_jit(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+                          *, sphere_tx=None):
+    H_G, psi_G_m, mask_f = _apply_TV_k_from_G_impl(
+        psi_G, T_diag, V_scf, Gx, Gy, Gz, mask, sphere_tx=sphere_tx)
 
     # V_NL on the G-sphere directly (transpose-free).
     from psp.vnl_ops import _apply_vnl_impl
@@ -1018,6 +1025,123 @@ def apply_H_k_batched(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E,
     return _apply_H_k_batched_jit(
         psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
         vector_batch=vector_batch, sphere_tx=tx)
+
+
+def _apply_H_k_streamed_one_k(
+    psi_G, G_int, k_crys, live_mask, v_scf_r, pack, T_diag,
+    *, vector_batch=32, cap_bytes=128 << 20, sphere_tx=None,
+):
+    if vector_batch <= 0:
+        raise ValueError('vector_batch must be positive')
+    n_G = int(psi_G.shape[-1])
+    G_i32 = G_int.astype(jnp.int32)
+    k_f64 = k_crys.astype(jnp.float64)
+    mask_b = (
+        jnp.ones((n_G,), dtype=jnp.bool_)
+        if live_mask is None
+        else jnp.asarray(live_mask, dtype=jnp.bool_)
+    )
+    if T_diag is None:
+        K_cart = (G_i32.astype(jnp.float64) + k_f64[None, :]) @ pack.B
+        t_diag = jnp.sum(K_cart * K_cart, axis=1)
+    else:
+        t_diag = T_diag
+    Gx, Gy, Gz = G_i32[:, 0], G_i32[:, 1], G_i32[:, 2]
+
+    def _tv_one(block):
+        h_tv, _, _ = _apply_TV_k_from_G_impl(
+            block, t_diag, v_scf_r, Gx, Gy, Gz, mask_b, sphere_tx=sphere_tx)
+        return h_tv
+
+    count, tail = divmod(int(psi_G.shape[0]), int(vector_batch))
+    parts = []
+    if count:
+        blocks = psi_G[:count * vector_batch].reshape(
+            count, vector_batch, *psi_G.shape[1:])
+        parts.append(jax.lax.map(_tv_one, blocks).reshape(
+            count * vector_batch, *psi_G.shape[1:]))
+    if tail:
+        parts.append(_tv_one(psi_G[count * vector_batch:]))
+    if not parts:
+        return jnp.zeros_like(psi_G)
+    tv_psi = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
+
+    # Apply V_NL ONCE over ALL bands outside the vector_batch FFT loop.
+    from psp.vnl_ops import _apply_vnl_streamed_one_k
+    vnl_psi = _apply_vnl_streamed_one_k(
+        psi_G, G_i32, k_f64, live_mask, pack, cap_bytes=cap_bytes)
+    return tv_psi + vnl_psi
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=('vector_batch', 'cap_bytes', 'sphere_tx'),
+)
+def _apply_H_k_streamed_jit(
+    psi_G, G_int, k_crys, live_mask, v_scf_r, pack, T_diag,
+    *, vector_batch=32, cap_bytes=128 << 20, sphere_tx=None,
+):
+    if psi_G.ndim == 3:
+        return _apply_H_k_streamed_one_k(
+            psi_G, G_int, k_crys, live_mask, v_scf_r, pack, T_diag,
+            vector_batch=vector_batch, cap_bytes=cap_bytes, sphere_tx=sphere_tx)
+
+    n_k, n_G = int(psi_G.shape[0]), int(psi_G.shape[-1])
+    mask_k = (
+        jnp.ones((n_k, n_G), dtype=jnp.bool_)
+        if live_mask is None
+        else live_mask
+    )
+    if T_diag is None:
+        def _one_k_no_t(args):
+            psi_k, g_k, kc_k, m_k = args
+            return _apply_H_k_streamed_one_k(
+                psi_k, g_k, kc_k, m_k, v_scf_r, pack, None,
+                vector_batch=vector_batch, cap_bytes=cap_bytes, sphere_tx=sphere_tx)
+        return jax.lax.map(_one_k_no_t, (psi_G, G_int, k_crys, mask_k))
+
+    def _one_k_with_t(args):
+        psi_k, g_k, kc_k, m_k, t_k = args
+        return _apply_H_k_streamed_one_k(
+            psi_k, g_k, kc_k, m_k, v_scf_r, pack, t_k,
+            vector_batch=vector_batch, cap_bytes=cap_bytes, sphere_tx=sphere_tx)
+    return jax.lax.map(_one_k_with_t, (psi_G, G_int, k_crys, mask_k, T_diag))
+
+
+def apply_H_k_streamed(
+    psi_G, G_int, k_crys, live_mask, v_scf_r, pack, plan=None,
+    *, vector_batch=32, cap_bytes=128 << 20, T_diag=None,
+):
+    """Apply ``H|psi> = (T + V_scf + V_NL)|psi>`` with streamed nonlocal projectors.
+
+    Runs ``(T + V_scf)|psi>`` in ``vector_batch`` FFT chunks to bound 3D FFT
+    box memory, then adds :func:`psp.vnl_ops.apply_vnl_streamed` **ONCE** over
+    all ``nb`` bands outside the ``vector_batch`` loop (eliminating repeated
+    projector reads across FFT batches).  Supports both single-k
+    ``(nb, ns, n_G)`` and multi-k ``(n_k, nb, ns, n_G)`` wavefunctions.
+    """
+    psi = jnp.asarray(psi_G)
+    g = jnp.asarray(G_int, dtype=jnp.int32)
+    k = jnp.asarray(k_crys, dtype=jnp.float64)
+    if psi.ndim not in (3, 4):
+        raise ValueError(
+            f"apply_H_k_streamed: expected psi_G ndim 3 or 4, got shape {psi.shape}")
+    if int(psi.shape[-2]) != int(pack.nspinor):
+        raise ValueError(
+            f"apply_H_k_streamed: spinor mismatch psi={psi.shape[-2]} vs pack={pack.nspinor}")
+    if int(vector_batch) <= 0:
+        raise ValueError('vector_batch must be positive')
+    mask = None if live_mask is None else jnp.asarray(live_mask)
+    t_diag = None if T_diag is None else jnp.asarray(T_diag, dtype=jnp.float64)
+    tx = (plan if plan is not None else _resolve_dft_sphere_tx(
+        v_scf_r, g[..., 0], g[..., 1], g[..., 2], mask,
+        dtype=psi.dtype, sphere_tx=None))
+    return _apply_H_k_streamed_jit(
+        psi, g, k, mask, v_scf_r, pack, t_diag,
+        vector_batch=int(vector_batch),
+        cap_bytes=max(1, int(cap_bytes)),
+        sphere_tx=tx,
+    )
 
 
 @functools.partial(jax.jit, static_argnames=('sphere_tx',))
