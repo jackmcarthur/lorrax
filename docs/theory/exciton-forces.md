@@ -238,9 +238,16 @@ with the whole matrix $P$ of (EF 8), electrons positive and holes negative. Few 
 **Approximations.** The omitted bands see only the diagonal of $\rho$ between bands. LorraX's matrix is $\frac12[\Sigma_{ij}(\varepsilon_i)+\Sigma_{ij}(\varepsilon_j)]$, not $\Sigma$ at
 $\langle a\vert H\vert a\rangle$. Both make the energy of the force pass differ a little from that of the BSE run; rank 0 prints the two.
 
-**Test.** 46 atoms with an S₂ pair and an empty chlorine site (hackmanite), 2×2×1 k points, the eight lowest excitons, charge transfer from S₂ into the empty site. Along the path on
-which a sodium ion follows the electron, 1.42 eV/Å from the energies of two GW and BSE runs 0.23 Å apart and 1.47 eV/Å from the force pass, 3.8 % more, with $\Sigma_c$ at
-$\langle a\vert H\vert a\rangle$ throughout. With the limit of $0.7\,E_{\rm gap}$ it is 1.48 eV/Å, in 8 instead of 19 minutes on four A100.
+**Test.** 46 atoms with an S₂ pair and an empty chlorine site (hackmanite), 2×2×1 k points, along the path on which a sodium ion follows the electron from S₂ into the empty site. The DFT start holds the
+gap open with a potential in the empty site (`energy_pseudo_dir`). The reference is the energy of the same excitons in two GW and BSE runs 0.23 Å apart:
+
+| place on the path, gap of the start | excitons | energy difference | force |
+|---|---|---|---|
+| beginning, 2.4 eV | sum of the four lowest, S₂ and charge transfer, which cross there | 0.615 eV/Å | 0.608, 1.2 % less |
+| a quarter | mean of the eight lowest, charge transfer | 1.416 | 1.471, 3.8 % more |
+| end, 0.5 eV | the two lowest at 300 K | 1.470 | 1.572, 7.0 % more |
+
+Single excitons that cross within the step have no such reference; compare sums over them.
 
 ## 7 What is missing {#missing}
 
