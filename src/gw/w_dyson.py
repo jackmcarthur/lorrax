@@ -255,7 +255,7 @@ def _fused_batch_sym_dyson_program(
             # per-iteration lax.cond GPU->CPU pipeline flushes and batching
             # cublasZgemmStridedBatched / potrf / trsm across chunk=2.
             import math as _math
-            from distrib_la.local_lu import solve_local, tri_solve_local
+            from distrib_la import solve_local, tri_solve_local
 
             pref_1q = jnp.reshape(pref_s, ()) if pref_s.size == 1 else pref_s
             wc_dtype = jnp.result_type(mats[0].dtype, mats[1].dtype, pref_1q.dtype)
