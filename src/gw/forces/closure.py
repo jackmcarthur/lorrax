@@ -66,19 +66,39 @@ _REPLICATED_ATOMS_SHARE = 0.12
 _VALUE_ERROR = 1.0e-2
 
 
-@lru_cache(maxsize=16)
-def _gather_atoms_replicated_program(mesh, ndim: int, n_at: int):
-    """Gather a ``P(('x', 'y'), None, ...)`` sharded atom array to replicated ``(n_at, ...)``."""
-    from jax import lax, shard_map
+def _gather_atoms_replicated(arr, n_at: int, mesh) -> tuple[jax.Array, bool]:
+    """Gather a leading-axis ``P(('x', 'y'), ...)`` atom array to replicated ``P()`` ``(n_at, ...)``.
 
-    in_spec = P(("x", "y"), *([None] * (int(ndim) - 1)))
-    n_keep = int(n_at)
+    Routes multi-rank device gathers through :func:`common.collectives.all_gather_leading_device`
+    and returns ``(replicated, owns_buffer)`` so callers never delete a buffer aliased to ``arr``.
+    """
+    rep_sh = NamedSharding(mesh, P())
+    local_devs = list(mesh.local_devices)
+    if len(local_devs) == 1:
+        gathered = collectives.all_gather_leading_device(arr.addressable_data(0), n_at, mesh)
+        out = collectives.put_local_device_shards(gathered.shape, rep_sh, [(local_devs[0], gathered)])
+        return out, int(mesh.size) > 1
+    out = collectives.device_put_process_local(
+        np.ascontiguousarray(np.asarray(collectives.gather_to_host(arr))[:n_at]), rep_sh)
+    return out, True
 
-    def local(x_own):
-        full = lax.all_gather(x_own, ("x", "y"), axis=0, tiled=True)
-        return full[:n_keep]
 
-    return jax.jit(shard_map(local, mesh=mesh, in_specs=(in_spec,), out_specs=P(), check_vma=False))
+@lru_cache(maxsize=12)
+def _scale_add_program(mesh, spec: P, has_delta: bool):
+    """Sharding-preserving ``scale * base`` or ``scale * base + delta`` on ``spec``."""
+    from jax import shard_map
+
+    if has_delta:
+        def _scale_add_local(base, scale, delta):
+            return scale * base + delta
+
+        fn = shard_map(_scale_add_local, mesh=mesh, in_specs=(spec, P(), spec), out_specs=spec, check_vma=False)
+    else:
+        def _scale_local(base, scale):
+            return scale * base
+
+        fn = shard_map(_scale_local, mesh=mesh, in_specs=(spec, P()), out_specs=spec, check_vma=False)
+    return jax.jit(fn, out_shardings=NamedSharding(mesh, spec))
 
 
 @lru_cache(maxsize=2)
@@ -185,10 +205,67 @@ class Closure:
                 btf._pad_leading_to_mesh(c_all, p_sz, pad_val=0.0), sh_c)
         self._b_host: np.ndarray | None = None
         self._c_host: np.ndarray | None = None
+        self._dual_reuse: dict | None = None
+
+    def register_dual_reuse(
+        self, base_pulls, base_row: int, target_pulls, target_row: int, *,
+        scale: float, delta_qs: tuple[int, ...] = (),
+    ) -> None:
+        """Register linear dual-forces field-pass reuse from ``(base_pulls, base_row)`` to ``(target_pulls, target_row)``.
+
+        When ``Closure(target_pulls, target_row, ...)`` runs first on ``n_groups == 1``, computes
+        ``(table, constant, half)`` once for ``(base_pulls, base_row)``, caches it for the later
+        ``Closure(base_pulls, base_row, ...)`` call, and forms the target tables via
+        ``scale * base + delta(delta_qs)`` (skipping ``N_q - len(delta_qs)`` full ``N_mu`` passes).
+        """
+        self.clear_dual_reuse()
+        self._dual_reuse = {
+            "base_key": (id(base_pulls), int(base_row)),
+            "target_key": (id(target_pulls), int(target_row)),
+            "base_pulls": base_pulls,
+            "base_row": int(base_row),
+            "scale": float(scale),
+            "delta_qs": tuple(int(q) for q in delta_qs),
+            "cached": None,
+        }
+
+    def clear_dual_reuse(self) -> None:
+        """Deterministically free any cached dual-forces ``(table, constant, half)`` buffers."""
+        plan = getattr(self, "_dual_reuse", None)
+        self._dual_reuse = None
+        if plan is None:
+            return
+        cached = plan.get("cached")
+        plan["cached"] = None
+        if cached is not None:
+            t_base, _, c_base, h_base, _ = cached
+            safe_delete(t_base, c_base, h_base)
+
+    def _scale_and_add_field_tables(
+        self, table_base, table_mode: str, const_base, half_base, *,
+        scale: float, scatter_atoms: bool, delta_parts=None,
+    ) -> tuple:
+        """Linearly combine ``scale * base (+ delta)`` preserving exact shardings of ``(table, const, half)``."""
+        mesh = self.prep.mesh
+        scale_dev = collectives.device_put_process_local_cached(
+            np.float64(scale), NamedSharding(mesh, P()))
+        table_spec = btf._G_SHARD if table_mode.startswith("stream_") else P()
+        half_spec = btf._AT_SHARD_4D if scatter_atoms else P()
+        has_delta = delta_parts is not None
+        if has_delta:
+            t_d, c_d, h_d = delta_parts
+            t_out = _scale_add_program(mesh, table_spec, True)(table_base, scale_dev, t_d)
+            c_out = _scale_add_program(mesh, P(), True)(const_base, scale_dev, c_d)
+            h_out = _scale_add_program(mesh, half_spec, True)(half_base, scale_dev, h_d)
+        else:
+            t_out = _scale_add_program(mesh, table_spec, False)(table_base, scale_dev)
+            c_out = _scale_add_program(mesh, P(), False)(const_base, scale_dev)
+            h_out = _scale_add_program(mesh, half_spec, False)(half_base, scale_dev)
+        return t_out, c_out, h_out
 
     def release(self) -> None:
-        """Release transient device-side cover/b_own/c_own buffers owned by this closure."""
-        from common.host_spill import safe_delete
+        """Release transient device-side cover/b_own/c_own and dual-reuse buffers owned by this closure."""
+        self.clear_dual_reuse()
         if getattr(self, "_owns_cover", False):
             proj = getattr(getattr(self, "hamiltonian", None), "projectors", None)
             if proj is not None and getattr(proj, "cover", None) is not None:
@@ -267,18 +344,22 @@ class Closure:
                     # Fast unpadded replicated path: zero atom padding (e.g. 2->4, 38->48),
                     # zero all_to_all/all_gather inside lax.scan, and hoisted right_b!
                     if isinstance(crystal.atoms, btf.ShardedAtoms):
-                        idx_rep = _gather_atoms_replicated_program(mesh, 2, n_at)(crystal.atoms.index)
-                        owned_temps.append(idx_rep)
-                        bas_rep = _gather_atoms_replicated_program(mesh, 3, n_at)(crystal.atoms.basis)
-                        owned_temps.append(bas_rep)
+                        idx_rep, own_i = _gather_atoms_replicated(crystal.atoms.index, n_at, mesh)
+                        if own_i:
+                            owned_temps.append(idx_rep)
+                        bas_rep, own_b = _gather_atoms_replicated(crystal.atoms.basis, n_at, mesh)
+                        if own_b:
+                            owned_temps.append(bas_rep)
                         if self._sharded_proj:
-                            pos_rep = _gather_atoms_replicated_program(mesh, 3, n_at)(ham.projectors.position)
+                            pos_rep, own_p = _gather_atoms_replicated(ham.projectors.position, n_at, mesh)
+                            if own_p:
+                                owned_temps.append(pos_rep)
                         else:
                             pos_h = crystal.atom_positions_for_waves()
                             if pos_h is None:
                                 pos_h = here(ham.projectors.position)
                             pos_rep = put(np.asarray(pos_h, dtype=np.float64)[:n_at])
-                        owned_temps.append(pos_rep)
+                            owned_temps.append(pos_rep)
                         atoms_use = btf.Atoms(idx_rep, pos_rep, bas_rep, None)
                     else:
                         idx_h, pos_h, bas_h = self._atoms_host_arrays()
@@ -289,10 +370,12 @@ class Closure:
                         bas_rep = put(bas_h)
                         owned_temps.append(bas_rep)
                         atoms_use = btf.Atoms(idx_rep, pos_rep, bas_rep, None)
-                    b_use = _gather_atoms_replicated_program(mesh, self.b_own.ndim, n_at)(self.b_own)
-                    owned_temps.append(b_use)
-                    c_use = _gather_atoms_replicated_program(mesh, self.c_own.ndim, n_at)(self.c_own)
-                    owned_temps.append(c_use)
+                    b_use, own_bu = _gather_atoms_replicated(self.b_own, n_at, mesh)
+                    if own_bu:
+                        owned_temps.append(b_use)
+                    c_use, own_cu = _gather_atoms_replicated(self.c_own, n_at, mesh)
+                    if own_cu:
+                        owned_temps.append(c_use)
                 elif isinstance(crystal.atoms, btf.ShardedAtoms) and self._sharded_proj:
                     atoms_use = btf.Atoms(crystal.atoms.index, ham.projectors.position, crystal.atoms.basis, None)
                     b_use, c_use = self.b_own, self.c_own
@@ -311,10 +394,58 @@ class Closure:
                     atoms_use = btf.Atoms(idx_sh, pos_sh, bas_sh, None)
                     b_use, c_use = self.b_own, self.c_own
 
-                table_dev, table_mode, constant, half0, _ = self._table_and_first_half(
-                    pulls, row, slice(0, n_at), atoms_use,
-                    n_at_tot=n_at, keep_turned=False, scatter_atoms=(not use_replicated),
-                )
+                reuse = getattr(self, "_dual_reuse", None)
+                call_key = (id(pulls), int(row))
+                if reuse is not None and call_key == reuse["target_key"]:
+                    if reuse["scale"] == 0.0 and not reuse["delta_qs"]:
+                        table_dev, table_mode, constant, half0, _ = self._table_and_first_half(
+                            pulls, row, slice(0, n_at), atoms_use,
+                            n_at_tot=n_at, keep_turned=False, scatter_atoms=(not use_replicated),
+                            q_indices=(),
+                        )
+                    else:
+                        t_base, table_mode, c_base, h_base, _ = self._table_and_first_half(
+                            reuse["base_pulls"], reuse["base_row"], slice(0, n_at), atoms_use,
+                            n_at_tot=n_at, keep_turned=False, scatter_atoms=(not use_replicated),
+                        )
+                        reuse["cached"] = (t_base, table_mode, c_base, h_base, bool(use_replicated))
+                        if reuse["delta_qs"]:
+                            t_d, _, c_d, h_d, _ = self._table_and_first_half(
+                                pulls, row, slice(0, n_at), atoms_use,
+                                n_at_tot=n_at, keep_turned=False, scatter_atoms=(not use_replicated),
+                                q_indices=reuse["delta_qs"],
+                                subtract_pulls=(reuse["base_pulls"], reuse["base_row"], reuse["scale"]),
+                            )
+                            try:
+                                table_dev, constant, half0 = self._scale_and_add_field_tables(
+                                    t_base, table_mode, c_base, h_base,
+                                    scale=reuse["scale"], scatter_atoms=(not use_replicated),
+                                    delta_parts=(t_d, c_d, h_d),
+                                )
+                            finally:
+                                safe_delete(t_d, c_d, h_d)
+                        else:
+                            table_dev, constant, half0 = self._scale_and_add_field_tables(
+                                t_base, table_mode, c_base, h_base,
+                                scale=reuse["scale"], scatter_atoms=(not use_replicated),
+                            )
+                elif reuse is not None and call_key == reuse["base_key"] and reuse["cached"] is not None:
+                    t_base, table_mode, c_base, h_base, cached_rep = reuse["cached"]
+                    reuse["cached"] = None
+                    self._dual_reuse = None
+                    if cached_rep == bool(use_replicated):
+                        table_dev, constant, half0 = t_base, c_base, h_base
+                    else:
+                        safe_delete(t_base, c_base, h_base)
+                        table_dev, table_mode, constant, half0, _ = self._table_and_first_half(
+                            pulls, row, slice(0, n_at), atoms_use,
+                            n_at_tot=n_at, keep_turned=False, scatter_atoms=(not use_replicated),
+                        )
+                else:
+                    table_dev, table_mode, constant, half0, _ = self._table_and_first_half(
+                        pulls, row, slice(0, n_at), atoms_use,
+                        n_at_tot=n_at, keep_turned=False, scatter_atoms=(not use_replicated),
+                    )
                 is_stream = table_mode.startswith("stream_")
                 rows_out, parts_dev = bte.closure_orbital_pull(
                     mesh, *operands,
@@ -365,6 +496,8 @@ class Closure:
             force, potential = (np.asarray(collectives.psum_replicate(x, mesh)) for x in (force, potential))
             return opened, slope, (v_bar + potential).reshape(-1), force
 
+        if getattr(self, "_dual_reuse", None) is not None:
+            self.clear_dual_reuse()
         atoms_idx_all, atoms_pos_all, atoms_bas_all = self._atoms_host_arrays()
 
         def _atoms_group(start: int):
@@ -449,12 +582,22 @@ class Closure:
         force, potential = (np.asarray(collectives.psum_replicate(x, mesh)) for x in (force, potential))
         return opened, slope, (v_bar + potential).reshape(-1), force
 
-    def _every_q(self, pulls, row: int):
+    def _every_q(self, pulls, row: int, *, q_indices=None, subtract_pulls=None):
         """``(F, [s_0 .. s_3], waves, block, paired)``: where q = -q two real fields share a transform."""
         prep = self.prep
-        for iq in range(prep.n_q):
+        iq_iter = range(prep.n_q) if q_indices is None else q_indices
+        ops_face = algebra.face_ops(prep.mesh) if subtract_pulls is not None else None
+        for iq in iq_iter:
             paired = bool(prep.real[iq])
-            yield (prep.fields[iq:iq + 1], [pulls.get(row + kappa, range(iq, iq + 1)) for kappa in range(4)],
+            q_rng = range(iq, iq + 1)
+            s = [pulls.get(row + kappa, q_rng) for kappa in range(4)]
+            if subtract_pulls is not None:
+                base_pulls, base_row, scale = subtract_pulls
+                s = [
+                    ops_face.lin((1.0, s_k), (-float(scale), base_pulls.get(base_row + kappa, q_rng)))
+                    for kappa, s_k in enumerate(s)
+                ]
+            yield (prep.fields[iq:iq + 1], s,
                    prep.potentials.waves(iq)[0], prep.potentials.pull_block_size(paired), paired)
 
     def _slice_waves_phase(self, waves, on: slice, n_at: int):
@@ -481,7 +624,7 @@ class Closure:
 
     def _table_and_first_half(
         self, pulls, row: int, on0: slice, atoms0, *, n_at_tot: int, keep_turned: bool,
-        scatter_atoms: bool = False,
+        scatter_atoms: bool = False, q_indices=None, subtract_pulls=None,
     ) -> tuple:
         """Compute ``(table_dev, table_mode, constant, half0, kept_turned)``.
 
@@ -501,7 +644,9 @@ class Closure:
         _, _, n_blk = btf.choose_plane_blocks(
             crystal.g_grid.grid, 2, axis=crystal.g_grid.axis, n_channels=btf.ACC_G_ROWS)
         fuse_half = (n_blk == 1)
-        for f, s, waves, block, paired in self._every_q(pulls, row):
+        for f, s, waves, block, paired in self._every_q(
+            pulls, row, q_indices=q_indices, subtract_pulls=subtract_pulls,
+        ):
             if fuse_half:
                 waves0 = self._slice_waves_phase(waves, on0, n_at_tot)
                 tiles = -(-prep.n_mu // (mesh.size * (2 if paired else 1) * block))

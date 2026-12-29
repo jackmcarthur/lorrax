@@ -67,9 +67,11 @@ class DenseOps:
     (``(b,)`` Frobenius norm ``||a||_F >= ||a||_2``), ``col_scale(a, vec)`` (``a * vec[:, None, :]``),
     ``conj_mul_add(a0, b0, a1, b1)`` (``conj(a0) * b0 + conj(a1) * b1``), ``eigh(a)``,
     ``all_finite(a)``, ``cho_factor(a)`` (``L`` only), ``tri_solve(l, b, *, trans='N'|'C')``,
-    ``cho_solve(a, b)`` (``a^-1 b`` via Cholesky), ``cho_solve_fwd(a, b, *, return_factor=False)``
-    (fused Cholesky + 1- or 2-RHS forward TRSM ``L Y = B``), ``hpd_check(a)`` (``(b,)`` bool HPD
-    certificate without forming ``L^-1``), and ``adj(a)`` (``a^dagger``).
+    ``cho_solve(a, b, *, assume_hermitian=False, return_logdet=False)`` (``a^-1 b`` via Cholesky),
+    ``cho_solve_fwd(a, b, *, return_factor=False, assume_hermitian=False)`` (fused Cholesky +
+    1- or 2-RHS forward TRSM ``L Y = B``), ``hpd_check(a, *, assume_hermitian=False)`` (``(b,)``
+    bool HPD certificate without forming ``L^-1``), ``adj(a)`` (``a^dagger``), and zero-comm
+    rank-local column concatenation/split ``hcat(a, b)`` / ``hsplit(x)``.
     """
 
     mm: Callable
@@ -91,6 +93,8 @@ class DenseOps:
     cho_solve_fwd: Callable | None = None
     hpd_check: Callable | None = None
     adj: Callable | None = None
+    hcat: Callable | None = None
+    hsplit: Callable | None = None
 
 
 def _dagger(a):
@@ -170,6 +174,15 @@ def _local_first_sound(f, values, like=None, x=1.0):
                           (jnp.zeros((), jnp.int32), done, empty))[2]
 
 
+def _local_hcat(a, b):
+    return jnp.concatenate([a, b], axis=2)
+
+
+def _local_hsplit(x):
+    half = int(x.shape[2]) // 2
+    return x[:, :, :half], x[:, :, half:]
+
+
 def local_ops() -> DenseOps:
     """Whole matrices on one device: tests, and the kernels of ``distrib_la.local_batch``."""
     from distrib_la import (
@@ -185,6 +198,7 @@ def local_ops() -> DenseOps:
         cho_factor=block_cholesky_factor_local, tri_solve=block_tri_solve_local,
         cho_solve=block_cho_solve_local, cho_solve_fwd=block_cho_solve_fwd_local,
         hpd_check=block_hpd_check_local, adj=_dagger,
+        hcat=_local_hcat, hsplit=_local_hsplit,
     )
 
 
@@ -200,11 +214,22 @@ def _ops_col_scale(ops: DenseOps, a, vec):
     return _local_col_scale(a, vec) if ops.col_scale is None else ops.col_scale(a, vec)
 
 
-def _ops_cho_solve(ops: DenseOps, a, b):
+def _ops_cho_solve(ops: DenseOps, a, b, *, assume_hermitian: bool = False):
     if ops.cho_solve is not None:
+        if assume_hermitian:
+            try:
+                return ops.cho_solve(a, b, assume_hermitian=True)
+            except TypeError:
+                pass
         return ops.cho_solve(a, b)
     if ops.cho_factor is not None and ops.tri_solve is not None:
-        low = ops.cho_factor(a)
+        if assume_hermitian:
+            try:
+                low = ops.cho_factor(a, assume_hermitian=True)
+            except TypeError:
+                low = ops.cho_factor(a)
+        else:
+            low = ops.cho_factor(a)
         y = ops.tri_solve(low, b, trans="N")
         out = ops.tri_solve(low, y, trans="C")
         del low, y
@@ -212,18 +237,35 @@ def _ops_cho_solve(ops: DenseOps, a, b):
     return ops.mm(ops.inv(a), b)
 
 
-def cho_solve_fwd(ops: DenseOps, a, b, *, return_factor: bool = False):
+def cho_solve_fwd(ops: DenseOps, a, b, *, return_factor: bool = False, assume_hermitian: bool = False):
     """Cholesky + 1- or 2-RHS forward triangular solve ``L Y = B`` via ``ops``."""
     if ops.cho_solve_fwd is not None:
+        if assume_hermitian:
+            try:
+                return ops.cho_solve_fwd(a, b, return_factor=return_factor, assume_hermitian=True)
+            except TypeError:
+                pass
         return ops.cho_solve_fwd(a, b, return_factor=return_factor)
     if ops.cho_factor is not None and ops.tri_solve is not None:
-        low = ops.cho_factor(a)
+        if assume_hermitian:
+            try:
+                low = ops.cho_factor(a, assume_hermitian=True)
+            except TypeError:
+                low = ops.cho_factor(a)
+        else:
+            low = ops.cho_factor(a)
         if isinstance(b, tuple):
             ys = tuple(ops.tri_solve(low, bi, trans="N") for bi in b)
             return (low, *ys) if return_factor else ys
         y = ops.tri_solve(low, b, trans="N")
         return (low, y) if return_factor else y
-    low, low_inv = ops.cholesky(a)
+    if assume_hermitian:
+        try:
+            low, low_inv = ops.cholesky(a, assume_hermitian=True)
+        except TypeError:
+            low, low_inv = ops.cholesky(a)
+    else:
+        low, low_inv = ops.cholesky(a)
     if isinstance(b, tuple):
         ys = tuple(ops.mm(low_inv, bi) for bi in b)
         return (low, *ys) if return_factor else ys
@@ -234,17 +276,29 @@ def cho_solve_fwd(ops: DenseOps, a, b, *, return_factor: bool = False):
 _ops_cho_solve_fwd = cho_solve_fwd
 
 
-def _ops_hpd_ok(ops: DenseOps, a) -> bool | None:
+def _ops_hpd_ok(ops: DenseOps, a, *, assume_hermitian: bool = False) -> bool | None:
     """Eager host bool: True iff every matrix in ``a`` is HPD, or ``None`` if unavailable/traced."""
     if isinstance(a, jax.core.Tracer):
         return None
     if ops.hpd_check is not None:
-        res = ops.hpd_check(a)
+        if assume_hermitian:
+            try:
+                res = ops.hpd_check(a, assume_hermitian=True)
+            except TypeError:
+                res = ops.hpd_check(a)
+        else:
+            res = ops.hpd_check(a)
         if isinstance(res, jax.core.Tracer):
             return None
         return bool(np.all(np.asarray(res)))
     if ops.all_finite is not None:
-        l_chk, linv_chk = ops.cholesky(a)
+        if assume_hermitian:
+            try:
+                l_chk, linv_chk = ops.cholesky(a, assume_hermitian=True)
+            except TypeError:
+                l_chk, linv_chk = ops.cholesky(a)
+        else:
+            l_chk, linv_chk = ops.cholesky(a)
         if isinstance(l_chk, jax.core.Tracer):
             return None
         ok = bool(np.all(np.asarray(ops.all_finite(l_chk))))
@@ -325,7 +379,7 @@ def _polar_sign(ops: DenseOps, a):
         a0, b0, c0 = _POLAR_SIGN_CHO_STEPS[0]
         mat0 = ops.lin((c0, x2), one=1.0)
         del x2
-        z0 = _ops_cho_solve(ops, mat0, x)
+        z0 = _ops_cho_solve(ops, mat0, x, assume_hermitian=True)
         del mat0
         x = ops.herm(ops.lin((b0 / c0, x), (a0 - b0 / c0, z0)))
         del z0
@@ -335,7 +389,7 @@ def _polar_sign(ops: DenseOps, a):
             x2k = ops.herm(ops.mm(xk, xk))
             matk = ops.lin((ck, x2k), one=1.0)
             del x2k
-            z = _ops_cho_solve(ops, matk, xk)
+            z = _ops_cho_solve(ops, matk, xk, assume_hermitian=True)
             del matk
             return ops.herm(ops.lin((bk / ck, xk), (ak - bk / ck, z))), None
         x, _ = lax.scan(
@@ -359,7 +413,7 @@ def _polar_sign(ops: DenseOps, a):
         else:
             mat = ops.lin((ck, x2), one=1.0)
             del x2
-            z = _ops_cho_solve(ops, mat, x)
+            z = _ops_cho_solve(ops, mat, x, assume_hermitian=True)
             del mat
             x_next = ops.herm(ops.lin((bk / ck, x), (ak - bk / ck, z)))
             del z
@@ -549,8 +603,8 @@ def cap_psd(ops: DenseOps, bound, target):
                 # Guarantee ||H (w_t - clip(w_t)) H^H||_2 <= tol_w * ||bound||_2 <= 5e-13 < 1e-12
                 # using alpha = ||bound||_F >= ||bound||_2 (upper bound, immune to spiky+bulk underestimation).
                 tol_w = 5.0e-13 / jnp.maximum(alpha, 1.0)
-                ok1_w = bool(_ops_hpd_ok(ops, ops.lin((1.0, w_t), one=tol_w)))
-                ok2_w = bool(_ops_hpd_ok(ops, ops.lin((-1.0, w_t), one=1.0 + tol_w)))
+                ok1_w = bool(_ops_hpd_ok(ops, ops.lin((1.0, w_t), one=tol_w), assume_hermitian=True))
+                ok2_w = bool(_ops_hpd_ok(ops, ops.lin((-1.0, w_t), one=1.0 + tol_w), assume_hermitian=True))
             else:
                 ok1_w = ok2_w = False
             w_clip = _qdwh_clip_interval(ops, w_t, lo_ok=ok1_w, hi_ok=ok2_w, lo_bound=0.0)
@@ -579,12 +633,16 @@ def _reduced(ops: DenseOps, k11, k12, k22, g0, g1):
     return y, phi, r, ops.mm(_definite(ops, (1.0, ops.herm(schur))), r)
 
 
-def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, need_vectors: bool):
+def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, need_vectors: bool,
+                    assume_hermitian: bool = False):
     """Cholesky-Schur elimination for Hermitian ``K = [[k11, k12], [k12, k22]]`` (zero inverses).
 
     Factors ``L_22 L_22^H = lift(k22)`` and ``L_s L_s^H = lift(k11 - U_12^H U_12)`` with
     ``U_12 = L_22^-1 k12``, ``U_g1 = L_22^-1 g1``, ``v_r = L_s^-1 (g0 - U_12^H U_g1)``.
     Value-only skips both backward triangular solves; vector-only skips the value Grams.
+    When ``assume_hermitian=True``, callers guarantee ``k22`` is already strictly Hermitian
+    (skipping the entry ``hermitian_part`` on ``k22_lifted``); ``schur_l`` is always strictly
+    Hermitian because it passes through ``ops.herm(schur)`` locally.
     """
     if ops.tri_solve is None or (ops.cho_solve_fwd is None and ops.cho_factor is None):
         y, phi, r, t0 = _reduced(ops, k11, k12, k22, g0, g1)
@@ -597,18 +655,36 @@ def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, n
     k22_lifted = ops.lift(k22, FLOOR)
     del k22
     if need_vectors:
-        l22, u12, ug1 = cho_solve_fwd(ops, k22_lifted, (k12, g1), return_factor=True)
+        l22, u12, ug1 = cho_solve_fwd(
+            ops, k22_lifted, (k12, g1), return_factor=True, assume_hermitian=assume_hermitian)
     else:
         l22 = None
-        u12, ug1 = cho_solve_fwd(ops, k22_lifted, (k12, g1), return_factor=False)
+        u12, ug1 = cho_solve_fwd(
+            ops, k22_lifted, (k12, g1), return_factor=False, assume_hermitian=assume_hermitian)
     del k22_lifted, k12
-    r = ops.mm(u12, ug1, ta="C", c=ops.lin((1.0, g0)), alpha=-1.0)
-    schur = ops.mm(u12, u12, ta="C", c=ops.lin((1.0, k11)), alpha=-1.0)
-    del k11
+    if (
+        ops.hcat is not None
+        and ops.hsplit is not None
+        and u12.shape == ug1.shape
+        and k11.shape == g0.shape
+        and u12.dtype == ug1.dtype
+        and k11.dtype == g0.dtype
+    ):
+        rhs_cat = ops.hcat(u12, ug1)
+        c_cat = ops.hcat(k11, g0)
+        del k11
+        rem_cat = ops.mm(u12, rhs_cat, ta="C", c=c_cat, alpha=-1.0)
+        del rhs_cat, c_cat
+        schur, r = ops.hsplit(rem_cat)
+        del rem_cat
+    else:
+        r = ops.mm(u12, ug1, ta="C", c=ops.lin((1.0, g0)), alpha=-1.0)
+        schur = ops.mm(u12, u12, ta="C", c=ops.lin((1.0, k11)), alpha=-1.0)
+        del k11
     schur_l = ops.lift(ops.herm(schur), FLOOR)
     del schur
     if not need_value:
-        t0 = _ops_cho_solve(ops, schur_l, r)
+        t0 = _ops_cho_solve(ops, schur_l, r, assume_hermitian=True)
         del schur_l, r
         rhs_t1 = ops.mm(u12, t0, c=ug1, alpha=-1.0)
         del u12, ug1
@@ -618,7 +694,7 @@ def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, n
 
     if not need_vectors:
         del u12
-        vr = cho_solve_fwd(ops, schur_l, r, return_factor=False)
+        vr = cho_solve_fwd(ops, schur_l, r, return_factor=False, assume_hermitian=True)
         del schur_l, r
         g_ug1 = ops.mm(ug1, ug1, ta="C")
         del ug1
@@ -626,7 +702,7 @@ def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, n
         del vr, g_ug1
         return val, None
 
-    ls, vr = cho_solve_fwd(ops, schur_l, r, return_factor=True)
+    ls, vr = cho_solve_fwd(ops, schur_l, r, return_factor=True, assume_hermitian=True)
     del schur_l, r
     g_ug1 = ops.mm(ug1, ug1, ta="C")
     val = ops.herm(ops.mm(vr, vr, ta="C", c=g_ug1))
@@ -640,17 +716,23 @@ def _schur_cholesky(ops: DenseOps, k11, k12, k22, g0, g1, *, need_value: bool, n
     return val, (t0, t1)
 
 
-def _ritz_value(ops: DenseOps, k11, k12, k22, g0, g1):
+def _ritz_value(ops: DenseOps, k11, k12, k22, g0, g1, *, assume_hermitian: bool = False):
     """``(g0; g1)^dagger K^-1 (g0; g1)``."""
-    return _schur_cholesky(ops, k11, k12, k22, g0, g1, need_value=True, need_vectors=False)[0]
+    return _schur_cholesky(
+        ops, k11, k12, k22, g0, g1, need_value=True, need_vectors=False,
+        assume_hermitian=assume_hermitian,
+    )[0]
 
 
-def _ritz_value_and_vectors(ops: DenseOps, k11, k12, k22, g0, g1):
+def _ritz_value_and_vectors(ops: DenseOps, k11, k12, k22, g0, g1, *, assume_hermitian: bool = False):
     """``(value, (T_0, T_1))`` from a single Cholesky-Schur reduction (zero explicit inverses)."""
-    return _schur_cholesky(ops, k11, k12, k22, g0, g1, need_value=True, need_vectors=True)
+    return _schur_cholesky(
+        ops, k11, k12, k22, g0, g1, need_value=True, need_vectors=True,
+        assume_hermitian=assume_hermitian,
+    )
 
 
-def ritz_vectors(ops: DenseOps, moments, shift: float):
+def ritz_vectors(ops: DenseOps, moments, shift: float, *, assume_hermitian: bool = False):
     """``(T_0, T_1)``: the Rayleigh-Ritz solution ``u = v T_0 + x v T_1`` of ``(x + shift) u = v``.
 
     With ``K_pq = M_{p+q+1} + shift * M_{p+q}`` it solves ``K (T_0; T_1) = (M_0; M_1)``
@@ -661,34 +743,40 @@ def ritz_vectors(ops: DenseOps, moments, shift: float):
     return _schur_cholesky(
         ops, ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
         ops.lin((1.0, m3), (x, m2)), m0, m1, need_value=False, need_vectors=True,
+        assume_hermitian=assume_hermitian,
     )[1]
 
 
-def ritz_value_and_vectors(ops: DenseOps, moments, shift: float = 0.0):
+def ritz_value_and_vectors(ops: DenseOps, moments, shift: float = 0.0, *, assume_hermitian: bool = False):
     """``(A(shift), (T_0, T_1))`` for ``int dmu(x) / (x + shift)`` with zero extra factorizations."""
     m0, m1, m2, m3 = moments
     x = float(shift)
-    return _ritz_value_and_vectors(ops, ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
-                                   ops.lin((1.0, m3), (x, m2)), m0, m1)
+    return _ritz_value_and_vectors(
+        ops, ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
+        ops.lin((1.0, m3), (x, m2)), m0, m1, assume_hermitian=assume_hermitian)
 
 
-def shifted_sum(ops: DenseOps, moments, shift: float = 0.0):
+def shifted_sum(ops: DenseOps, moments, shift: float = 0.0, *, assume_hermitian: bool = False):
     """Rayleigh-Ritz value of ``int dmu(x) / (x + shift)`` from ``M_0..M_3``, ``shift >= 0``."""
     m0, m1, m2, m3 = moments
     x = float(shift)
-    return _ritz_value(ops, ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
-                       ops.lin((1.0, m3), (x, m2)), m0, m1)
+    return _ritz_value(
+        ops, ops.lin((1.0, m1), (x, m0)), ops.lin((1.0, m2), (x, m1)),
+        ops.lin((1.0, m3), (x, m2)), m0, m1, assume_hermitian=assume_hermitian)
 
 
-def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need_value: bool = True):
+def dynamic_value_and_vectors(ops: DenseOps, moments, static, nu: float, *, need_value: bool = True,
+                              assume_hermitian: bool = False):
     """``(Re A(i nu), (T_0, T_1))`` for ``int dmu(x) x / (x^2 + nu^2)`` with zero extra factorizations.
 
     Without ``need_value`` the value is None and its two matrix products are saved.
     """
     m0, m1, m2, m3 = moments
     x = nu * nu
-    return _schur_cholesky(ops, ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)),
-                           ops.lin((1.0, m3), (x, m1)), m0, m1, need_value=need_value, need_vectors=True)
+    return _schur_cholesky(
+        ops, ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)),
+        ops.lin((1.0, m3), (x, m1)), m0, m1, need_value=need_value, need_vectors=True,
+        assume_hermitian=assume_hermitian)
 
 
 def functional(ops: DenseOps, m, t, nu2=0.0, static=None, *, t_dag=None):
@@ -767,7 +855,7 @@ def _pull_low_rank_program(mesh, is_shift: bool, s_sharded_x: bool):
     out_specs = (_FACE,) * n_out
     out_sh = (NamedSharding(mesh, _FACE),) * n_out
 
-    def local(a, b, s_in, g_in, coeff, alpha):
+    def _pull_low_rank_local(a, b, s_in, g_in, coeff, alpha):
         dtype = jnp.result_type(a.dtype, b.dtype, s_in.dtype, g_in.dtype)
         a_c, b_c, s_cast = a.astype(dtype), b.astype(dtype), s_in.astype(dtype)
         m_loc, n_loc, r = int(a.shape[1]), int(a.shape[2]), int(s_in.shape[2])
@@ -797,7 +885,7 @@ def _pull_low_rank_program(mesh, is_shift: bool, s_sharded_x: bool):
         )
 
     return jax.jit(
-        shard_map(local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
+        shard_map(_pull_low_rank_local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
         out_shardings=out_sh,
     )
 
@@ -857,31 +945,47 @@ def pull_low_rank(ops: DenseOps, s, g, t, nu2=0.0, *, shift=None, alpha=1.0) -> 
     ))
 
 
-def pull(ops: DenseOps, w, t, nu2=0.0, *, shift=None, t_dag=None) -> list:
+def pull(ops: DenseOps, w, t, nu2=0.0, *, shift=None, t_dag=None, symmetrize: bool = True) -> list:
     """``[p0, p1, p2, p3, p_static]`` with ``Tr[w dF] = sum_k Tr[p_k dm_k] + Tr[p_static dstatic]``.
 
     With ``shift`` (the shifted resolvent ``B = x + shift``), returns ``[p0, p1, p2, p3]``.
+    When ``symmetrize=False``, omits all five ``ops.herm(...)`` calls so linear frequency sums
+    can apply ``ops.herm`` once in :func:`gw.forces.matrices.closing_stage` or at the end of
+    :func:`stationary_moments`.
     """
     a, b = t
     a_dag, b_dag = (None, None) if t_dag is None else t_dag
     w_a = ops.mm(a, w)
-    aa = ops.herm(ops.mm(w_a, a_dag) if a_dag is not None else ops.mm(w_a, a, tb="C"))
-    ba = ops.herm(ops.mm(w_a, b_dag) if b_dag is not None else ops.mm(w_a, b, tb="C"))
-    p0 = (ops.lin((2.0, ops.herm(w_a)), (-shift, aa)) if shift is not None
-          else ops.lin((2.0, ops.herm(w_a)), (-2.0 * nu2, ba)))
-    del w_a
+    aa_raw = ops.mm(w_a, a_dag) if a_dag is not None else ops.mm(w_a, a, tb="C")
+    ba_raw = ops.mm(w_a, b_dag) if b_dag is not None else ops.mm(w_a, b, tb="C")
+    if symmetrize:
+        aa = ops.herm(aa_raw)
+        ba = ops.herm(ba_raw)
+        wa_use = ops.herm(w_a)
+    else:
+        aa, ba, wa_use = aa_raw, ba_raw, w_a
+    del aa_raw, ba_raw
+    p0 = (ops.lin((2.0, wa_use), (-shift, aa)) if shift is not None
+          else ops.lin((2.0, wa_use), (-2.0 * nu2, ba)))
+    del w_a, wa_use
     w_b = ops.mm(b, w)
-    bb = ops.herm(ops.mm(w_b, b_dag) if b_dag is not None else ops.mm(w_b, b, tb="C"))
+    bb_raw = ops.mm(w_b, b_dag) if b_dag is not None else ops.mm(w_b, b, tb="C")
+    if symmetrize:
+        bb = ops.herm(bb_raw)
+        wb_use = ops.herm(w_b)
+    else:
+        bb, wb_use = bb_raw, w_b
+    del bb_raw
     if shift is not None:
-        p1 = ops.lin((2.0, ops.herm(w_b)), (-1.0, aa), (-2.0 * shift, ba))
-        del w_b
+        p1 = ops.lin((2.0, wb_use), (-1.0, aa), (-2.0 * shift, ba))
+        del w_b, wb_use
         return [p0, p1, ops.lin((-2.0, ba), (-shift, bb)), ops.lin((-1.0, bb))]
-    p1 = ops.lin((2.0, ops.herm(w_b)), (-1.0, aa), (-nu2, bb))
-    del w_b
+    p1 = ops.lin((2.0, wb_use), (-1.0, aa), (-nu2, bb))
+    del w_b, wb_use
     return [p0, p1, ops.lin((-2.0, ba)), ops.lin((-1.0, bb)), ops.lin((-nu2, aa))]
 
 
-def dynamic_sum(ops: DenseOps, moments, static, nu: float):
+def dynamic_sum(ops: DenseOps, moments, static, nu: float, *, assume_hermitian: bool = False):
     """The same for ``int dmu(x) x / (x^2 + nu^2)``; ``static`` is :func:`shifted_sum` at 0.
 
     ``x / (x^2 + nu^2) = 1 / (x + nu^2 / x)`` is a resolvent of a positive operator.  Its
@@ -892,8 +996,9 @@ def dynamic_sum(ops: DenseOps, moments, static, nu: float):
     """
     m0, m1, m2, m3 = moments
     x = float(nu) ** 2
-    return _ritz_value(ops, ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)),
-                       ops.lin((1.0, m3), (x, m1)), m0, m1)
+    return _ritz_value(
+        ops, ops.lin((1.0, m1), (x, static)), ops.lin((1.0, m2), (x, m0)),
+        ops.lin((1.0, m3), (x, m1)), m0, m1, assume_hermitian=assume_hermitian)
 
 
 #: :func:`consistent_third`: ``(c, a)``, tried in turn: how negative ``t`` may be and the size of
@@ -916,7 +1021,7 @@ def consistent_third(ops: DenseOps, moments):
     """
     _, m1, m2, m3 = moments
     if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
-        x1 = cho_solve_fwd(ops, ops.lift(m1, FLOOR), m2, return_factor=False)
+        x1 = cho_solve_fwd(ops, ops.lift(m1, FLOOR), m2, return_factor=False, assume_hermitian=True)
         rest = ops.herm(ops.mm(x1, x1, ta="C", c=ops.lin((1.0, m3)), alpha=-1.0))
         del x1
     else:
@@ -927,7 +1032,7 @@ def consistent_third(ops: DenseOps, moments):
         c, a = repair[0], repair[1]
         lhs = ops.lift(ops.lin((1.0, rest), (c, m3)), FLOOR)
         rhs = ops.lin((c, m3))
-        z = _ops_cho_solve(ops, lhs, rhs)
+        z = _ops_cho_solve(ops, lhs, rhs, assume_hermitian=True)
         del lhs, rhs
         if ops.all_finite is not None and not isinstance(z, jax.core.Tracer):
             if not bool(np.any(np.asarray(ops.all_finite(z)))):
@@ -969,7 +1074,7 @@ def confine_zeroth(ops: DenseOps, moments):
     """
     m0, m1, m2, m3 = moments
     if ops.cho_solve_fwd is not None or (ops.cho_factor is not None and ops.tri_solve is not None):
-        x2 = cho_solve_fwd(ops, ops.lift(m2, FLOOR), m1, return_factor=False)
+        x2 = cho_solve_fwd(ops, ops.lift(m2, FLOOR), m1, return_factor=False, assume_hermitian=True)
         low = ops.herm(ops.mm(x2, x2, ta="C"))
         del x2
     else:
@@ -983,7 +1088,7 @@ def confine_zeroth(ops: DenseOps, moments):
         if ((ops.cho_solve_fwd is not None or ops.cho_factor is not None)
                 and ops.tri_solve is not None and ops.adj is not None):
             e = ops.lin((2.0, m0_in), (-1.0, low_in), (-1.0, up_in))
-            r_chol, y_e = cho_solve_fwd(ops, width, e, return_factor=True)
+            r_chol, y_e = cho_solve_fwd(ops, width, e, return_factor=True, assume_hermitian=True)
             del width, e
             if ops.all_finite is not None and not isinstance(r_chol, jax.core.Tracer):
                 if not bool(np.any(np.asarray(ops.all_finite(r_chol)))):
@@ -1007,8 +1112,8 @@ def confine_zeroth(ops: DenseOps, moments):
             del r_inv, er
 
         if ops.eigh is None and not isinstance(e_tilde, jax.core.Tracer):
-            ok_p = bool(_ops_hpd_ok(ops, ops.lin((1.0, e_tilde), one=1.0 + 5.0e-13)))
-            ok_m = bool(_ops_hpd_ok(ops, ops.lin((-1.0, e_tilde), one=1.0 + 5.0e-13)))
+            ok_p = bool(_ops_hpd_ok(ops, ops.lin((1.0, e_tilde), one=1.0 + 5.0e-13), assume_hermitian=True))
+            ok_m = bool(_ops_hpd_ok(ops, ops.lin((-1.0, e_tilde), one=1.0 + 5.0e-13), assume_hermitian=True))
             if ok_p and ok_m:
                 _free_device(e_tilde, r_chol)
                 return ops.herm(m0_in)
@@ -1036,7 +1141,7 @@ def confine_zeroth(ops: DenseOps, moments):
             if (ops.cho_solve_fwd is not None
                     or (ops.cho_factor is not None and ops.tri_solve is not None)):
                 m3_shift = ops.lift(ops.lin((1.0, m3), (-e0, m2)), FLOOR)
-                y3 = cho_solve_fwd(ops, m3_shift, d, return_factor=False)
+                y3 = cho_solve_fwd(ops, m3_shift, d, return_factor=False, assume_hermitian=True)
                 del m3_shift, d
                 top = ops.herm(ops.lin((1.0 / e0, ops.mm(
                     y3, y3, ta="C", c=ops.lin((1.0, m1)), alpha=-1.0))))
@@ -1175,14 +1280,11 @@ def stationary_moments(ops: DenseOps, trials, nodes, *, vectors, energies, resid
     res_trials = _match_residue_trials(ops, trials, nodes, res_nodes)
     s_list = [s0, s1, s2, s3]
     del s0, s1, s2, s3
-    out = []
-    while s_list:
-        h_s = ops.herm(s_list.pop(0))
-        out.append(_lin_acc(ops, (2.0, h_s)))
+    out = [_lin_acc(ops, (2.0, s_list.pop(0))) for _ in range(4)]
     for (t0, t1), g, d in zip(res_trials, res_nodes, residues):
         h = 0.5 * g
-        dp = pull(ops, d, (t0, t1), shift=g)
+        dp = pull(ops, d, (t0, t1), shift=g, symmetrize=False)
         for k in range(4):
             out[k] = _lin_acc(ops, (1.0, out[k]), (h, dp.pop(0)))
     del res_trials
-    return out
+    return [ops.herm(x) for x in out]

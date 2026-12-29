@@ -59,7 +59,7 @@ def _cell_head_factors_program(mesh, logarithm: bool):
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     square = px == py
 
-    def local(fold, screened, direct, nodes, dyads, share):
+    def _cell_head_factors_local(fold, screened, direct, nodes, dyads, share):
         q, f_m_loc, f_n_loc = fold.shape
         m_loc, s_c_loc = int(screened.shape[1]), int(screened.shape[2])
         n_col_loc = (m_loc * px) // py
@@ -92,7 +92,7 @@ def _cell_head_factors_program(mesh, logarithm: bool):
 
     return jax.jit(
         shard_map(
-            local, mesh=mesh,
+            _cell_head_factors_local, mesh=mesh,
             in_specs=(FACE, FACE, REP, REP, REP, REP),
             out_specs=(FACE, _ROW_X, REP),
             check_vma=False,
@@ -151,7 +151,7 @@ def tail_stage(ops: DenseOps, operands, *, edge, factor, with_h_dag: bool = Fals
     operands.clear()                                                # each is used once
     trial, regular, _, static = omitted_moments(
         ops, closure, stored, h, edge, factor=factor, return_static=True, h_dag=h_dag)
-    t = ritz_vectors(ops, trial, 0.0)
+    t = ritz_vectors(ops, trial, 0.0, assume_hermitian=True)
     m = [ops.lin((1.0, a), (-sum(c * x**k for x, c in _REGULAR), regular)) for k, a in enumerate(trial)]
     return dict(trial=[*trial, static], t=list(t), occupied=[*m, functional(ops, m, t)])
 
@@ -174,11 +174,15 @@ def closing_stage(ops: DenseOps, operands) -> list:
     """The four matrices for the moments, that of the static value (``operands[4]``) worked in."""
     *p, static, t0, t1 = operands
     b_dag = _adj(ops, t1)
-    return [ops.lin((1.0, x), (1.0, y)) for x, y in zip(p, pull(ops, static, (t0, t1), t_dag=(None, b_dag)))]
+    static_h = ops.herm(static)
+    dp = pull(ops, static_h, (t0, t1), t_dag=(None, b_dag), symmetrize=False)
+    del static_h
+    return [ops.herm(ops.lin((1.0, x), (1.0, y))) for x, y in zip(p, dp)]
 
 
 def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
-                     logarithm: bool = True, with_h_dag: bool = False, both: bool = False) -> dict:
+                     logarithm: bool = True, with_h_dag: bool = False, both: bool = False,
+                     symmetrize_pull: bool = True, hermitian_moments: bool = False) -> dict:
     """Shared frequency stage for RPA-only, carrier/attraction-only, or combined (``both=True``) screening."""
     if with_h_dag:
         x, h, h_dag, *rest = operands
@@ -189,7 +193,8 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
     wings = rest.pop() if cell else None
     trial, occupied, rest = rest[:5], rest[5:10], rest[10:]
     n = nu / edge
-    _, t = dynamic_value_and_vectors(ops, trial[:4], trial[4], n, need_value=False)
+    _, t = dynamic_value_and_vectors(
+        ops, trial[:4], trial[4], n, need_value=False, assume_hermitian=hermitian_moments)
     t_dag = (_adj(ops, t[0]), _adj(ops, t[1])) if ops.adj is not None else None
     k = ops.lin((2.0 * g_s, _framed(ops, h, x, h_dag=h_dag)),
                 (factor, functional(ops, occupied, t, n * n, occupied[4], t_dag=t_dag)))
@@ -199,19 +204,41 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
     out, mine, has_rest = {}, [], bool(rest)
     want_rpa = both or not has_rest
     if want_rpa:
-        low, y = cho_solve_fwd(ops, one_plus_k, k, return_factor=True)
-        del one_plus_k
-        s = ops.herm(ops.tri_solve(low, y, trans="C"))
-        del y
-        logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
-        rpa_value = weight * (logs - k)
-        del k, low, logs
+        if ops.cho_solve is not None:
+            s_raw, logdet = ops.cho_solve(one_plus_k, k, assume_hermitian=True, return_logdet=True)
+            del one_plus_k
+            s = ops.herm(s_raw)
+            del s_raw
+            n_dim = int(k.shape[-1])
+            if n_dim > 0:
+                ok_w = jnp.where(jnp.isfinite(logdet), -weight, jnp.asarray(jnp.nan, logdet.dtype))
+                one_ld = weight * (logdet / float(n_dim))
+                try:
+                    rpa_value = ops.lin((ok_w, k), one=one_ld, donate_first=True)
+                except TypeError:
+                    rpa_value = ops.lin((ok_w, k), one=one_ld)
+            else:
+                rpa_value = ops.lin((-weight, k))
+            del k, logdet
+        else:
+            low, y = cho_solve_fwd(ops, one_plus_k, k, return_factor=True, assume_hermitian=True)
+            del one_plus_k
+            s = ops.herm(ops.tri_solve(low, y, trans="C"))
+            del y
+            logs = 2.0 * jnp.log(jnp.where(low != 0.0, jnp.abs(low), 1.0))   # NaN if 1 + K is not positive
+            rpa_value = weight * (logs - k)
+            del k, low, logs
         k_bar_rpa = ops.lin((-weight, s))
     else:
         if ops.cho_solve is not None:
-            s = ops.herm(ops.cho_solve(one_plus_k, k))
+            try:
+                s_raw = ops.cho_solve(one_plus_k, k, assume_hermitian=True)
+            except TypeError:
+                s_raw = ops.cho_solve(one_plus_k, k)
+            s = ops.herm(s_raw)
+            del s_raw
         else:
-            low, y = cho_solve_fwd(ops, one_plus_k, k, return_factor=True)
+            low, y = cho_solve_fwd(ops, one_plus_k, k, return_factor=True, assume_hermitian=True)
             s = ops.herm(ops.tri_solve(low, y, trans="C"))
             del low, y
         del one_plus_k, k
@@ -252,23 +279,26 @@ def _frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g
             car_value=car_value,
             k_bar_rpa=k_bar_rpa,
             k_bar_car=k_bar_car,
-            pull_car=pull(ops, ops.lin((factor, k_bar_car)), t, n * n, t_dag=t_dag),
+            pull_car=pull(ops, ops.lin((factor, k_bar_car)), t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull),
             s=s,
-            carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n, t_dag=t_dag),
+            carrier_pull=pull(
+                ops, ops.lin((-2.0 * weight / edge, s)), t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull),
         )
     else:
         k_bar = k_bar_car if has_rest else k_bar_rpa
         out.update(value=car_value if has_rest else rpa_value, k_bar=k_bar)
         if "pull" not in out:
-            out["pull"] = pull(ops, ops.lin((factor, k_bar)), t, n * n, t_dag=t_dag)
+            out["pull"] = pull(ops, ops.lin((factor, k_bar)), t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull)
         if mine:
-            out.update(s=s, carrier_pull=pull(ops, ops.lin((-2.0 * weight / edge, s)), t, n * n, t_dag=t_dag))
+            out.update(s=s, carrier_pull=pull(
+                ops, ops.lin((-2.0 * weight / edge, s)), t, n * n, t_dag=t_dag, symmetrize=symmetrize_pull))
     del t_dag
     return out
 
 
 def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
-                    logarithm: bool = True, with_h_dag: bool = False) -> dict:
+                    logarithm: bool = True, with_h_dag: bool = False, symmetrize_pull: bool = True,
+                    hermitian_moments: bool = False) -> dict:
     """One imaginary frequency (Ry).
 
     ``operands``: the stored bands' ``X`` between points, ``K = 2 g_s X + tail``; ``h`` (and ``h^H`` if
@@ -283,11 +313,13 @@ def frequency_stage(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_
     the weight ``share``.  ``fold`` is ``w^+ (1 + K)^-1 w``, ``potential`` ``h (1 + K)^-1 w``.
     """
     return _frequency_stage(ops, operands, *cell, nu=nu, weight=weight, edge=edge, factor=factor,
-                            g_s=g_s, share=share, logarithm=logarithm, with_h_dag=with_h_dag, both=False)
+                            g_s=g_s, share=share, logarithm=logarithm, with_h_dag=with_h_dag, both=False,
+                            symmetrize_pull=symmetrize_pull, hermitian_moments=hermitian_moments)
 
 
 def frequency_stage_both(ops: DenseOps, operands, *cell, nu, weight, edge, factor, g_s, share=0.0,
-                         logarithm: bool = True, with_h_dag: bool = False) -> dict:
+                         logarithm: bool = True, with_h_dag: bool = False,
+                         symmetrize_pull: bool = True, hermitian_moments: bool = False) -> dict:
     """One imaginary frequency (Ry) for RPA correlation and carriers together, sharing ``t``, ``K``, ``L``, ``S``.
 
     ``operands``: ``[x, h, (h_dag if with_h_dag), *trial (5), *occupied (5), line, *mine (5), (wings if cell)]``;
@@ -296,7 +328,8 @@ def frequency_stage_both(ops: DenseOps, operands, *cell, nu, weight, edge, facto
     tail pull equals ``g_s * carrier_pull`` by exact linearity of :func:`pull`, saving all 5 ``N_mu^3`` GEMMs.
     """
     return _frequency_stage(ops, operands, *cell, nu=nu, weight=weight, edge=edge, factor=factor,
-                            g_s=g_s, share=share, logarithm=logarithm, with_h_dag=with_h_dag, both=True)
+                            g_s=g_s, share=share, logarithm=logarithm, with_h_dag=with_h_dag, both=True,
+                            symmetrize_pull=symmetrize_pull, hermitian_moments=hermitian_moments)
 
 
 def near_axis_stage(ops: DenseOps, operands, *, angle, factor, g_s, with_h_dag: bool = False) -> dict:
@@ -318,7 +351,12 @@ def near_axis_stage(ops: DenseOps, operands, *, angle, factor, g_s, with_h_dag: 
     k_im = ops.lin((2.0 * g_s, _framed(ops, h, x_im, h_dag=h_dag)))
     del x_re, x_im
     c, s = jnp.cos(angle), jnp.sin(angle)
-    _, low_inv = ops.cholesky(ops.lin((c, k_re), (s, k_im), one=c))
+    p_mat = ops.lin((c, k_re), (s, k_im), one=c)
+    try:
+        _, low_inv = ops.cholesky(p_mat, assume_hermitian=True)
+    except TypeError:
+        _, low_inv = ops.cholesky(p_mat)
+    del p_mat
     low_inv_dag = _adj(ops, low_inv)
     q_mat = ops.lin((c, k_im), (-s, k_re), one=-s)
     del k_re, k_im

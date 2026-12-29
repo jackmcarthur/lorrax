@@ -171,11 +171,11 @@ def _pack_face_cols_program(mesh, count: int):
 @lru_cache(maxsize=8)
 def _unpack_face_cols_program(mesh, count: int):
     """Split a wider ``FACE`` matrix ``(q, m, count * n)`` back into ``count`` ``(q, m, n)`` faces (0 collectives)."""
-    def local(wide):
+    def _unpack_face_cols_local(wide):
         q, m, cn = wide.shape
         x = wide.reshape(q, m, cn // count, count)
         return tuple(x[:, :, :, i] for i in range(count))
-    return _compiled(mesh, local, (FACE,), (FACE,) * count)
+    return _compiled(mesh, _unpack_face_cols_local, (FACE,), (FACE,) * count)
 
 
 def _matmul_frame_batch(frame, mats: list, mesh, *, device_budget: float) -> list:
@@ -211,7 +211,7 @@ def _slice_leading_rows_program(mesh, n_out: int):
     ranks = int(mesh.size)
     o_loc = int(n_out) // ranks
 
-    def local(rows, n_keep):
+    def _slice_leading_rows_local(rows, n_keep):
         _, b_loc, n_g = rows.shape
         r = lax.axis_index(("x", "y"))
         g_idx = jnp.arange(n_out, dtype=jnp.int32)
@@ -229,7 +229,28 @@ def _slice_leading_rows_program(mesh, n_out: int):
             _, chunks = lax.scan(step, None, starts, unroll=1)
             return jnp.moveaxis(chunks, 0, 1).reshape(o_loc, -1)[:, :n_g]
         return lax.map(one_k, _padded(rows, width))
-    return _compiled(mesh, local, (ROWS, REP), ROWS)
+    return _compiled(mesh, _slice_leading_rows_local, (ROWS, REP), ROWS)
+
+
+@lru_cache(maxsize=2)
+def _real_gamma_rows_err_program(mesh):
+    """Return ``(max|c(G) - conj(c(-G))|, max|c(G)|)`` for ``ROWS`` ``(1, nb, n_g)``."""
+    def _real_gamma_rows_err_local(rows, partner):
+        c = rows[0]
+        diff = jnp.abs(c - jnp.conj(jnp.take(c, partner[0], axis=-1)))
+        return lax.pmax(jnp.stack([jnp.max(diff), jnp.max(jnp.abs(c))]), ("x", "y"))
+
+    return _compiled(mesh, _real_gamma_rows_err_local, (ROWS, REP), REP)
+
+
+def is_real_gamma_rows(rows, partner, mesh, *, tol: float = 1.0e-11) -> bool:
+    """True iff ``ROWS`` ``(1, nb, n_g)`` obeys ``c(-G) == conj(c(G))`` within ``tol``."""
+    if int(rows.shape[0]) != 1 or int(rows.shape[1]) == 0 or int(rows.shape[2]) == 0:
+        return False
+    if not jnp.iscomplexobj(rows):
+        return True
+    err, scale = (float(v) for v in np.asarray(jax.device_get(_real_gamma_rows_err_program(mesh)(rows, partner))))
+    return bool(np.isfinite(err) and np.isfinite(scale) and err <= float(tol) * max(scale, 1.0e-300))
 
 
 def _slice_leading_rows(rows, n_keep: int, n_out: int, mesh):
@@ -638,18 +659,39 @@ class StoredBands:
                 safe_delete(*owned_slices)
         t_list, y_list = total
         if real:
+            from distrib_la import adjoint_face
             to_b = complex_rows if bands_rg else join
             to_o = complex_rows if occ_rg else join
             to_out = complex_rows if outer_rg else join
+            use_mir_b = mirrored_bands is not None and not jnp.iscomplexobj(mirrored_bands)
+            use_mir_o = mirrored_outer is not None and not jnp.iscomplexobj(mirrored_outer)
+
+            def _ov_with_mirrored(basis_split, mirrored_basis, rows_in, use_mir: bool):
+                if use_mir:
+                    try:
+                        return adjoint_face(
+                            overlaps(rows_in, mirrored_basis, mesh, mirrored_right=True),
+                            mesh=mesh,
+                        )
+                    except TypeError:
+                        pass
+                return overlaps(basis_split, rows_in, mesh)
+
             if need_t:
                 if ov_out is not None and bands_rg and bands.split is not None:
-                    ov_out["t"] = [overlaps(bands.split, tr if slice_occ else tr[0], mesh) for tr in t_list]
+                    ov_out["t"] = [
+                        _ov_with_mirrored(bands.split, mirrored_bands, tr if slice_occ else tr[0], use_mir_b)
+                        for tr in t_list
+                    ]
                 if slice_occ:
                     t_bands = [to_b(a, self.opposite[0], mesh) for a in t_list]
                 else:
                     t_list = [(to_b(a, self.opposite[0], mesh), to_o(b, self.opposite[0], mesh)) for a, b in t_list]
             if ov_out is not None and outer_rg and outer.orbitals.split is not None:
-                ov_out["y"] = [overlaps(outer.orbitals.split, yr, mesh) for yr in y_list]
+                ov_out["y"] = [
+                    _ov_with_mirrored(outer.orbitals.split, mirrored_outer, yr, use_mir_o)
+                    for yr in y_list
+                ]
             y_list = [to_out(c, self.opposite[0], mesh) for c in y_list]
         elif need_t and slice_occ:
             t_bands = t_list
@@ -824,6 +866,11 @@ class Backward:
         mesh = self.stored.mesh
         return 0.5 * combine(hermitian_part(mixing, mesh=mesh), orbitals.rows, mesh, conj=True)
 
-    def outside(self, x, *, mirrored_basis=None):
+    def outside(self, x, *, mirrored_basis=None, real_gamma_partner=None):
         """The part of rows above all stored bands."""
-        return project_out_rows(x, self.stored.bands.rows, self.stored.mesh, mirrored_basis=mirrored_basis)
+        mesh = self.stored.mesh
+        if real_gamma_partner is not None:
+            x_r = real_rows_sharded_program(mesh, ROWS)(x)
+            y_r = project_out_rows(x_r, self.stored.bands.split, mesh, mirrored_basis=mirrored_basis)
+            return complex_rows(y_r, real_gamma_partner, mesh)
+        return project_out_rows(x, self.stored.bands.rows, mesh, mirrored_basis=mirrored_basis)

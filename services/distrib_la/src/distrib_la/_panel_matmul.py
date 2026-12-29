@@ -811,7 +811,7 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     rep = NamedSharding(mesh, P())
     extra = (('bounds',) if active else ()) + (('weights',) if weighted else ())
 
-    def local(a, b, *rest_args):
+    def _panel_matmul_local(a, b, *rest_args):
         c0 = None
         if accumulate:
             c0, rest_args = rest_args[0], rest_args[1:]
@@ -822,7 +822,7 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     out = (P(None, 'x', 'y'),) * 2 if partner else P(None, 'x', 'y')
     face_in_p = (a_p, b_p) + ((P(None, 'x', 'y'),) if accumulate else ())
     face_in_sh = (a_sh, b_sh) + ((face,) if accumulate else ())
-    kernel = shard_map(local, mesh=mesh, in_specs=face_in_p + (P(),) * len(extra),
+    kernel = shard_map(_panel_matmul_local, mesh=mesh, in_specs=face_in_p + (P(),) * len(extra),
                        out_specs=out, check_vma=False)
     if compiler_options is None and n_panel > 1:
         # Overlap the prefetched panel all-gathers with the local GEMMs on CUDA
