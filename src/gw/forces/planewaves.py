@@ -40,11 +40,13 @@ from ..wave_rows import (
     mirrored as _mirrored,
     padded as _padded,
     pair_real_rows as _pair_real,
+    real_rows as _real_rows,
     unpair_rows as _unpair,
     wave_chunks as _wave_chunks,
 )
 
 ROWS = P(None, ("x", "y"), None)
+MIRRORED_ROWS = P(None, "y", None)
 FACE = P(None, "x", "y")
 REP = P()
 
@@ -78,6 +80,64 @@ def combine(matrix, rows, mesh, *, conj: bool = False):
     return _combine_program(mesh, conj)(matrix, rows)
 
 
+@lru_cache(maxsize=2)
+def _mirror_rows_program(mesh):
+    """Pre-gather and mirror ``ROWS`` ``(k, n, n_G)`` to ``P(None, 'y', None)`` in bounded wave chunks."""
+    p = int(mesh.shape["x"])
+
+    def local(rows):
+        _, n, n_g = rows.shape
+        width, starts = _wave_chunks(n_g, float(rows.dtype.itemsize) * float(2 * p * n))
+
+        def one_k(x):
+            def step(_, start):
+                blk = lax.dynamic_slice_in_dim(x, start, width, axis=1)
+                return None, _mirrored(blk, p)
+            _, chunks = lax.scan(step, None, starts, unroll=1)
+            return jnp.moveaxis(chunks, 0, 1).reshape(p * n, -1)[:, :n_g]
+
+        return lax.map(one_k, _padded(rows, width))
+
+    return _compiled(mesh, local, (ROWS,), MIRRORED_ROWS)
+
+
+def mirror_rows(rows, mesh):
+    """Pre-gather and transpose-mirror ``ROWS`` to ``MIRRORED_ROWS`` ``P(None, 'y', None)``."""
+    return _mirror_rows_program(mesh)(rows)
+
+
+@lru_cache(maxsize=4)
+def _combine_mirrored_program(mesh, conj: bool):
+    """:func:`combine` using pre-mirrored ``P(None, 'y', None)`` rows (zero input all_gather/ppermute)."""
+    from lxkit import ordered_psum_scatter
+    p = int(mesh.shape["x"])
+
+    def local(matrix, m_rows):
+        _, pn, n_g = m_rows.shape
+        width, starts = _wave_chunks(n_g, float(m_rows.dtype.itemsize) * float(pn + matrix.shape[1]))
+        real_mat_cplx_rows = (not jnp.iscomplexobj(matrix)) and jnp.iscomplexobj(m_rows)
+
+        def one(args):
+            a, x_pad = args
+            mat = jnp.conj(a) if conj else a
+
+            def step(_, start):
+                c = lax.dynamic_slice_in_dim(x_pad, start, width, axis=-1)
+                if real_mat_cplx_rows:
+                    both = mat @ jnp.concatenate([c.real, c.imag], axis=1)
+                    prod = lax.complex(*jnp.split(both, 2, axis=1))
+                else:
+                    prod = mat @ c
+                return None, ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True)
+
+            _, out = lax.scan(step, None, starts, unroll=1)
+            return jnp.moveaxis(out, 0, 1).reshape(int(mat.shape[0]) // p, -1)[:, :n_g]
+
+        return lax.map(one, (matrix, _padded(m_rows, width)))
+
+    return _compiled(mesh, local, (FACE, MIRRORED_ROWS), ROWS)
+
+
 @lru_cache(maxsize=8)
 def _interleave_program(mesh, count: int):
     return _compiled(mesh, lambda *a: jnp.stack(a, axis=2).reshape(len(a[0]), -1, a[0].shape[2]), (FACE,) * count, FACE)
@@ -91,12 +151,16 @@ def _separate_program(mesh, count: int):
     return _compiled(mesh, local, (ROWS,), (ROWS,) * count)
 
 
-def combine_all(matrices, rows, mesh, *, conj: bool = False) -> list:
+def combine_all(matrices, rows, mesh, *, conj: bool = False, mirrored_rows=None) -> list:
     """:func:`combine` of several matrices with the same rows, which are sent around once."""
     n = len(matrices)
-    if n == 1:
-        return [combine(matrices[0], rows, mesh, conj=conj)]
-    return list(_separate_program(mesh, n)(combine(_interleave_program(mesh, n)(*matrices), rows, mesh, conj=conj)))
+    mat_use = matrices[0] if n == 1 else _interleave_program(mesh, n)(*matrices)
+    out = (
+        _combine_mirrored_program(mesh, conj)(mat_use, mirrored_rows)
+        if mirrored_rows is not None
+        else combine(mat_use, rows, mesh, conj=conj)
+    )
+    return [out] if n == 1 else list(_separate_program(mesh, n)(out))
 
 
 @lru_cache(maxsize=2)
@@ -121,7 +185,9 @@ def join(rows, partner, mesh):
 
 @lru_cache(maxsize=2)
 def _complex_program(mesh):
-    return _compiled(mesh, _from_real_rows, (ROWS, REP), ROWS)
+    def local(x, partner):
+        return jax.vmap(_from_real_rows)(x, partner) if partner.ndim == 2 else _from_real_rows(x, partner)
+    return _compiled(mesh, local, (ROWS, REP), ROWS)
 
 
 def complex_rows(rows, partner, mesh):
@@ -294,7 +360,6 @@ def _slice_face_axis_program(mesh, axis: int, n_active: int):
     """First ``n_active`` global entries along ``axis`` (1 on ``'x'`` or 2 on ``'y'``) of a ``FACE`` array."""
     from lxkit import ordered_psum_scatter
     ax_name = "x" if axis == 1 else "y"
-    p = int(mesh.shape[ax_name])
 
     def local(mat):
         b_loc = mat.shape[axis]
@@ -387,11 +452,12 @@ class Orbitals:
     """Bands ``first .. first + count - 1`` of every k, padded to a multiple of the ranks."""
 
     rows: jax.Array                     # (n_k, n, n_G), n_G of all components
-    points: jax.Array                   # (n_k, n, mu): values at the interpolation points, components fastest
+    points: jax.Array                   # (n_k, n, mu): values at the interpolation points (float64 when real_gamma)
     energy: np.ndarray                  # (n_k, n) Ry from the top of the valence bands
     first: int
     count: int
-    split: jax.Array | None = None      # (n_k, 2 n, n_G) real rows, if every k is its own opposite
+    split: jax.Array | None = None      # (n_k, n or 2 n, n_G) real rows, if every k is its own opposite
+    real_gamma: bool = False            # True iff Gamma scalar orbitals are in real gauge (psi(-G) = psi*(G))
 
     @property
     def live(self) -> np.ndarray:
@@ -403,6 +469,360 @@ class Orbitals:
         out = np.zeros(self.energy.shape, np.result_type(values))
         out[:, :n] = np.asarray(values)[:, self.first:self.first + n]
         return out
+
+
+# ---------------------------------------------------------------------------
+# Real gauge at Gamma for scalar orbitals (Speedup #6)
+# ---------------------------------------------------------------------------
+
+#: Degeneracy grouping tolerance (Ry) and maximum allowed |psi(-G) - conj(psi(G))| for real Gamma gauge.
+_REAL_GAMMA_DEGEN_TOL = 1.0e-6
+_REAL_GAMMA_TOL = 1.0e-11
+
+
+def _next_pow2(n: int) -> int:
+    return 1 if n <= 1 else 1 << (int(n) - 1).bit_length()
+
+
+def _multiplet_groups(
+    energy_1d: np.ndarray, count: int, *, n_occ: int | None = None, tol: float = _REAL_GAMMA_DEGEN_TOL,
+) -> list[tuple[int, int]]:
+    """Partition ``[0, count)`` into maximal contiguous degenerate multiplets (never crossing ``n_occ``)."""
+    e = np.asarray(energy_1d, dtype=np.float64)[:count]
+    groups: list[tuple[int, int]] = []
+    lo = 0
+    for i in range(1, count):
+        cross_occ = n_occ is not None and i == int(n_occ)
+        if cross_occ or abs(float(e[i]) - float(e[i - 1])) > tol:
+            groups.append((lo, i))
+            lo = i
+    if count > 0:
+        groups.append((lo, count))
+    return groups
+
+
+def _takagi_unitary(s_mat: np.ndarray) -> np.ndarray | None:
+    """Unitary ``M`` solving ``M^T M = S`` for complex symmetric unitary ``S``, or ``None`` if invalid."""
+    d = int(s_mat.shape[0])
+    s = 0.5 * (s_mat + s_mat.T)
+    if float(np.max(np.abs(s.conj().T @ s - np.eye(d)))) > 1.0e-8:
+        return None
+    if d == 1:
+        m = np.array([[np.exp(0.5j * float(np.angle(s[0, 0])))]], dtype=np.complex128)
+    else:
+        a, b = s.real, s.imag
+        evals_a, q = np.linalg.eigh(a)
+        b1 = q.T @ b @ q
+        b1 = 0.5 * (b1 + b1.T)
+        lo = 0
+        while lo < d:
+            hi = lo + 1
+            while hi < d and abs(float(evals_a[hi]) - float(evals_a[lo])) <= 1.0e-7:
+                hi += 1
+            if hi - lo > 1:
+                _, q_sub = np.linalg.eigh(b1[lo:hi, lo:hi])
+                q[:, lo:hi] = q[:, lo:hi] @ q_sub
+            lo = hi
+        diag_s = q.T @ s @ q
+        lam = np.diag(diag_s)
+        if float(np.max(np.abs(diag_s - np.diag(lam)))) > 1.0e-7:
+            return None
+        if float(np.max(np.abs(np.abs(lam) - 1.0))) > 1.0e-8:
+            return None
+        m = np.exp(0.5j * np.angle(lam))[:, None] * q.T
+    if (
+        float(np.max(np.abs(m.T @ m - s))) > 1.0e-8
+        or float(np.max(np.abs(m.conj().T @ m - np.eye(d)))) > 1.0e-8
+    ):
+        return None
+    return np.ascontiguousarray(m, dtype=np.complex128)
+
+
+@dataclass(frozen=True)
+class RealGammaGauge:
+    """Block-diagonal unitary row rotation ``rows_new = M @ rows_old`` for real-gauge Gamma scalar orbitals.
+
+    Each entry in ``blocks`` is ``(lo, hi, mat)`` where ``mat`` is a ``(hi - lo, hi - lo)`` complex128
+    unitary matrix acting on contiguous degenerate multiplet ``[lo, hi)``.
+    """
+
+    count: int
+    blocks: tuple  # tuple[tuple[int, int, np.ndarray], ...]
+
+    def is_closed(self, first: int, stop: int) -> bool:
+        """Whether ``[first, stop)`` lies within ``[0, count)`` without splitting any degenerate multiplet."""
+        if first < 0 or stop > self.count or first >= stop:
+            return False
+        for lo, hi, _ in self.blocks:
+            if (lo < first < hi) or (lo < stop < hi):
+                return False
+        return True
+
+    def expand_window(self, first: int, stop: int) -> tuple[int, int]:
+        """Expand ``[first, stop)`` to the minimal union of degenerate multiplets containing it."""
+        out_lo, out_hi = int(first), int(stop)
+        for lo, hi, _ in self.blocks:
+            if hi > out_lo and lo < out_hi:
+                out_lo = min(out_lo, lo)
+                out_hi = max(out_hi, hi)
+        return out_lo, out_hi
+
+    def submatrix(self, first: int, stop: int) -> np.ndarray:
+        """Dense ``(stop - first, stop - first)`` block-diagonal unitary row rotation ``M`` on ``[first, stop)``."""
+        if not self.is_closed(first, stop):
+            raise ValueError(
+                f"GATE real_gamma_gauge: got: band slice [{first}, {stop}) splitting a degenerate multiplet; "
+                "want: multiplet-closed band boundaries; why: real-gauge rotation mixes bands within a multiplet; "
+                "fix: align band windows to degenerate multiplet boundaries."
+            )
+        n = int(stop) - int(first)
+        m = np.eye(n, dtype=np.complex128)
+        for lo, hi, mat in self.blocks:
+            if lo >= first and hi <= stop:
+                m[lo - first:hi - first, lo - first:hi - first] = mat
+        return m
+
+    def slots_for_slice(self, first: int, stop: int, nb_padded: int, ranks: int) -> tuple[np.ndarray, np.ndarray, bool]:
+        """Return ``(slot_idx, m_slots, cross_rank)`` of shape ``(nb_padded, width)`` for slice ``[first, stop)``."""
+        if not self.is_closed(first, stop):
+            raise ValueError(f"RealGammaGauge.slots_for_slice: slice [{first}, {stop}) is not multiplet-closed")
+        local_blocks = [(lo - first, hi - first, mat) for lo, hi, mat in self.blocks if lo >= first and hi <= stop]
+        max_d = _next_pow2(max((hi - lo for lo, hi, _ in local_blocks), default=1))
+        slot_idx = np.zeros((nb_padded, max_d), dtype=np.int32)
+        m_slots = np.zeros((nb_padded, max_d), dtype=np.complex128)
+        for lo, hi, mat in local_blocks:
+            d = hi - lo
+            slot_idx[lo:hi, :d] = np.arange(lo, hi, dtype=np.int32)[None, :]
+            m_slots[lo:hi, :d] = mat
+        b_loc = nb_padded // max(1, int(ranks))
+        cross_rank = any((lo // b_loc) != ((hi - 1) // b_loc) for lo, hi, _ in local_blocks)
+        return slot_idx, m_slots, cross_rank
+
+
+@lru_cache(maxsize=4)
+def _real_gamma_overlap_program(mesh, cross_rank: bool):
+    """Block-diagonal time-reversal overlaps ``S[i, j] = <psi_i | T psi_{slot[i, j]}>`` on ``ROWS``."""
+    ranks = int(mesh.size)
+
+    def local(rows, partner, slot_idx, slot_valid):
+        c = rows[0]                                                 # (b_loc, n_g)
+        b_loc, n_g = int(c.shape[0]), int(c.shape[1])
+        nb_padded = b_loc * ranks
+        ct = jnp.conj(jnp.take(c, partner[0], axis=-1))
+        r_idx = lax.axis_index(("x", "y"))
+        lo_r = r_idx * b_loc
+        own_idx = lo_r + jnp.arange(b_loc, dtype=jnp.int32)
+        s_idx_own = slot_idx[own_idx]                               # (b_loc, max_d)
+        s_val_own = slot_valid[own_idx]                             # (b_loc, max_d)
+        if not cross_rank:
+            loc_j = jnp.where(s_val_own, s_idx_own - lo_r, jnp.int32(0))
+
+            def step_j(_, args):
+                idx_j, val_j = args
+                return None, jnp.where(val_j, jnp.sum(jnp.conj(c) * ct[idx_j], axis=-1), 0.0)
+
+            _, s_own_t = lax.scan(step_j, None, (loc_j.T, s_val_own.T))
+            s_own = s_own_t.T
+        else:
+            width, starts = _wave_chunks(n_g, 16.0 * float(nb_padded + 3 * b_loc))
+            c_pad, ct_pad = _padded(c, width), _padded(ct, width)
+
+            def step_g(acc, start):
+                c_w = lax.dynamic_slice_in_dim(c_pad, start, width, axis=1)
+                ct_w = lax.dynamic_slice_in_dim(ct_pad, start, width, axis=1)
+                ct_all = lax.all_gather(ct_w, ("x", "y"), axis=0, tiled=True)
+
+                def step_j(_, args):
+                    idx_j, val_j = args
+                    return None, jnp.where(val_j, jnp.sum(jnp.conj(c_w) * ct_all[idx_j], axis=-1), 0.0)
+
+                _, ds_t = lax.scan(step_j, None, (s_idx_own.T, s_val_own.T))
+                return acc + ds_t.T, None
+
+            s_own, _ = lax.scan(
+                step_g, jnp.zeros((b_loc, int(slot_idx.shape[1])), jnp.complex128), starts, unroll=1,
+            )
+        return lax.all_gather(s_own, ("x", "y"), axis=0, tiled=True)
+
+    return _compiled(mesh, local, (ROWS, REP, REP, REP), REP)
+
+
+@lru_cache(maxsize=8)
+def _apply_real_gamma_gauge_program(mesh, cross_rank: bool, symmetrize: bool):
+    """Apply block-diagonal unitary row rotation ``M`` on ``ROWS`` (``(1, nb_pad, n_g)``)."""
+    ranks = int(mesh.size)
+
+    def local(rows, partner, slot_idx, m_slots):
+        c = rows[0]                                                 # (b_loc, n_g)
+        b_loc, n_g = int(c.shape[0]), int(c.shape[1])
+        nb_padded = b_loc * ranks
+        r_idx = lax.axis_index(("x", "y"))
+        lo_r = r_idx * b_loc
+        own_idx = lo_r + jnp.arange(b_loc, dtype=jnp.int32)
+        s_idx_own = slot_idx[own_idx]                               # (b_loc, max_d)
+        m_own = m_slots[own_idx]                                    # (b_loc, max_d)
+        if not cross_rank:
+            loc_j = jnp.clip(s_idx_own - lo_r, 0, max(0, b_loc - 1))
+
+            def step_j(acc, args):
+                idx_j, mj = args
+                return acc + mj[:, None] * c[idx_j], None
+
+            out_c, _ = lax.scan(step_j, jnp.zeros_like(c), (loc_j.T, m_own.T))
+        else:
+            width, starts = _wave_chunks(n_g, 16.0 * float(nb_padded + 3 * b_loc))
+            c_pad = _padded(c, width)
+
+            def step_g(_, start):
+                c_w = lax.dynamic_slice_in_dim(c_pad, start, width, axis=1)
+                c_all = lax.all_gather(c_w, ("x", "y"), axis=0, tiled=True)
+
+                def step_j(acc, args):
+                    idx_j, mj = args
+                    return acc + mj[:, None] * c_all[idx_j], None
+
+                w_out, _ = lax.scan(step_j, jnp.zeros((b_loc, width), c.dtype), (s_idx_own.T, m_own.T))
+                return None, w_out
+
+            _, chunks = lax.scan(step_g, None, starts, unroll=1)
+            out_c = jnp.moveaxis(chunks, 0, 1).reshape(b_loc, -1)[:, :n_g]
+        if symmetrize:
+            out_c = 0.5 * (out_c + jnp.conj(jnp.take(out_c, partner[0], axis=-1)))
+        return out_c[None]
+
+    return _compiled(mesh, local, (ROWS, REP, REP, REP), ROWS)
+
+
+@lru_cache(maxsize=2)
+def _real_gamma_error_program(mesh):
+    """Max ``|c(G) - conj(c(-G))|`` across all live bands and live plane waves."""
+    def local(rows, partner, live_g, count_dev):
+        c = rows[0]
+        b_loc = int(c.shape[0])
+        own_idx = lax.axis_index(("x", "y")) * b_loc + jnp.arange(b_loc, dtype=jnp.int32)
+        mask = (own_idx < count_dev)[:, None] & live_g[0][None, :]
+        diff = jnp.abs(c - jnp.conj(jnp.take(c, partner[0], axis=-1)))
+        return lax.pmax(jnp.max(jnp.where(mask, diff, 0.0)), ("x", "y"))
+
+    return _compiled(mesh, local, (ROWS, REP, REP, REP), REP)
+
+
+@lru_cache(maxsize=2)
+def _symmetrize_real_gamma_program(mesh):
+    """Exact projection ``0.5 * (c(G) + conj(c(-G)))`` after verifying realness to ``< 1e-11``."""
+    return _compiled(
+        mesh,
+        lambda rows, partner: 0.5 * (rows + jnp.conj(jnp.take(rows, partner[0], axis=-1))),
+        (ROWS, REP),
+        ROWS,
+        donate_argnums=(0,),
+    )
+
+
+@lru_cache(maxsize=2)
+def _real_gauge_split_program(mesh):
+    """Compact ``(1, n, n_G)`` real rows ``Re c - Im c`` for real-gauge Gamma scalar orbitals."""
+    return _compiled(mesh, _real_rows, (ROWS,), ROWS)
+
+
+def build_real_gamma_gauge(
+    rows,
+    energy,
+    count: int,
+    spheres: Spheres,
+    wfn,
+    mesh,
+    *,
+    n_occ: int | None = None,
+    tol_degen: float = _REAL_GAMMA_DEGEN_TOL,
+    real_tol: float = _REAL_GAMMA_TOL,
+) -> tuple[jax.Array, RealGammaGauge] | None:
+    """Rotate Gamma scalar orbitals into a verified real gauge (``psi(-G) = psi*(G) < 1e-11``), or return ``None``."""
+    from common.collectives import broadcast_from_process, process_rank_world
+    from common.host_spill import safe_delete
+
+    if not (
+        len(spheres.k_crys) == 1
+        and bool(np.allclose(spheres.k_crys, 0.0, atol=1.0e-12))
+        and int(spheres.spins) == 1
+        and bool(getattr(wfn, "trs_holds", False))
+        and spheres.partner is not None
+        and int(count) > 0
+    ):
+        return None
+
+    count_i = int(count)
+    nb_padded = int(rows.shape[1])
+    ranks = int(mesh.size)
+    b_loc = nb_padded // ranks
+    groups = _multiplet_groups(np.asarray(energy, dtype=np.float64)[0], count_i, n_occ=n_occ, tol=tol_degen)
+    max_d = _next_pow2(max((hi - lo for lo, hi in groups), default=1))
+    slot_idx = np.zeros((nb_padded, max_d), dtype=np.int32)
+    slot_valid = np.zeros((nb_padded, max_d), dtype=bool)
+    for lo, hi in groups:
+        d = hi - lo
+        slot_idx[lo:hi, :d] = np.arange(lo, hi, dtype=np.int32)[None, :]
+        slot_valid[lo:hi, :d] = True
+    cross_rank = any((lo // b_loc) != ((hi - 1) // b_loc) for lo, hi in groups)
+
+    partner_dev = everywhere(spheres.partner, mesh)
+    s_slots = np.asarray(here(_real_gamma_overlap_program(mesh, cross_rank)(
+        rows, partner_dev, everywhere(slot_idx, mesh), everywhere(slot_valid, mesh),
+    )))
+
+    rank, world = process_rank_world()
+    ok = True
+    m_slots = np.zeros((nb_padded, max_d), dtype=np.complex128)
+    blocks_list: list[tuple[int, int, np.ndarray]] = []
+    if rank == 0:
+        for lo, hi in groups:
+            d = hi - lo
+            m_b = _takagi_unitary(s_slots[lo:hi, :d])
+            if m_b is None:
+                ok = False
+                break
+            m_slots[lo:hi, :d] = m_b
+            blocks_list.append((lo, hi, m_b))
+    if world > 1:
+        ok = bool(int(broadcast_from_process(np.array([1 if ok else 0], dtype=np.int64), mesh=mesh)[0]))
+        if not ok:
+            return None
+        packed = np.stack([m_slots.real, m_slots.imag], axis=-1)
+        bcast = np.asarray(broadcast_from_process(packed, mesh=mesh), dtype=np.float64)
+        m_slots = np.ascontiguousarray(bcast[..., 0] + 1.0j * bcast[..., 1], dtype=np.complex128)
+        if rank != 0:
+            blocks_list = [(lo, hi, m_slots[lo:hi, :hi - lo].copy()) for lo, hi in groups]
+    elif not ok:
+        return None
+
+    rows_rot = _apply_real_gamma_gauge_program(mesh, cross_rank, False)(
+        rows, partner_dev, everywhere(slot_idx, mesh), everywhere(m_slots, mesh),
+    )
+    err = float(here(_real_gamma_error_program(mesh)(
+        rows_rot, partner_dev, everywhere(spheres.live, mesh), everywhere(np.int32(count_i), mesh),
+    )))
+    if not (np.isfinite(err) and err <= float(real_tol)):
+        safe_delete(rows_rot)
+        return None
+    rows_sym = _symmetrize_real_gamma_program(mesh)(rows_rot, partner_dev)
+    return rows_sym, RealGammaGauge(count=count_i, blocks=tuple(blocks_list))
+
+
+def apply_real_gamma_gauge(rows, gauge: RealGammaGauge, first: int, count: int, spheres: Spheres, mesh):
+    """Apply an existing verified :class:`RealGammaGauge` to ``rows`` of slice ``[first, first + count)``."""
+    slot_idx, m_slots, cross_rank = gauge.slots_for_slice(first, first + count, int(rows.shape[1]), int(mesh.size))
+    return _apply_real_gamma_gauge_program(mesh, cross_rank, True)(
+        rows, everywhere(spheres.partner, mesh), everywhere(slot_idx, mesh), everywhere(m_slots, mesh),
+    )
+
+
+def make_real_gamma_orbitals(rows_rot, spheres: Spheres, energy, first: int, count: int, meta, mesh) -> Orbitals:
+    """Package already-rotated real-gauge Gamma scalar rows into :class:`Orbitals` (float64 points, n real rows)."""
+    nb_padded = int(rows_rot.shape[1])
+    last = int(first) + np.minimum(np.arange(nb_padded), int(count) - 1)
+    pts = at_points(rows_rot, spheres, meta, mesh, real_gamma=True)
+    sp = _real_gauge_split_program(mesh)(rows_rot)
+    return Orbitals(rows_rot, pts, np.asarray(energy, float)[:, last], int(first), int(count), sp, real_gamma=True)
 
 
 def grid_place(k_crys, kgrid) -> np.ndarray:
@@ -459,16 +879,52 @@ def _points_program(mesh, plan, lattice, spins: int):
     return _compiled(mesh, local, (ROWS, REP, REP, REP, REP), FACE)
 
 
-def at_points(rows, spheres: Spheres, meta, mesh):
+@lru_cache(maxsize=2)
+def _points_real_gamma_program(mesh, plan, lattice):
+    """Values at interpolation points as a ``float64`` face for real-gauge Gamma scalar orbitals (2-for-1 IFFTs)."""
+    from lxkit import all_to_all
+    from runtime.tiles import tile_units
+
+    def local(rows, index, points, mask):
+        n, n_g = int(rows.shape[1]), int(index.shape[1])
+        n_pairs = (n + 1) // 2
+        few = tile_units(16.0 * 3 * plan.full_size, n_pairs, balanced=True)
+        zero_k = jnp.zeros(3, dtype=jnp.float64)
+
+        def at_k(args):
+            c, ix = args
+            c_even = jnp.pad(c, ((0, 2 * n_pairs - n), (0, 0)))
+            pairs = c_even[0::2] + 1.0j * c_even[1::2]
+            pairs = jnp.pad(pairs, ((0, -n_pairs % few), (0, 0))).reshape(-1, few, n_g)
+            vals = lax.map(
+                lambda x: plan.to_points(x, ix, r_mu=points, lattice=lattice, kvecs_frac=zero_k,
+                                         compact_index=True),
+                pairs,
+            ).reshape(-1, len(points))[:n_pairs]
+            return jnp.stack([vals.real, vals.imag], axis=1).reshape(2 * n_pairs, len(points))[:n]
+
+        out = lax.map(at_k, (rows, index)) * mask
+        return all_to_all(out, "y", split_axis=2, concat_axis=1, tiled=True)
+
+    return _compiled(mesh, local, (ROWS, REP, REP, REP), FACE)
+
+
+def at_points(rows, spheres: Spheres, meta, mesh, *, real_gamma: bool = False):
     """Rows of coefficients at the interpolation points, a face.
 
     Normalized on the grid, as the orbitals the interpolation vectors were fitted to.
+    When ``real_gamma`` is True, returns a ``float64`` face using paired 2-for-1 transforms.
     """
     basis, plan = meta.mu_basis, SphereBoxPlan.from_gvecs_3d(spheres.g, spheres.grid, mask=spheres.live)
     flat = np.ravel_multi_index(tuple(np.moveaxis(spheres.g % np.asarray(spheres.grid), -1, 0)), spheres.grid)
     index = plan.compact_box_index_np(np.where(
         spheres.live, flat, plan.full_size + np.arange(flat.shape[1])))
-    program = _points_program(mesh, plan, tuple(int(n) for n in basis.lattice), spheres.spins)
+    lattice = tuple(int(n) for n in basis.lattice)
+    if real_gamma and spheres.spins == 1:
+        program = _points_real_gamma_program(mesh, plan, lattice)
+        return program(rows, *(everywhere(a, mesh) for a in (
+            index, np.asarray(basis.packed_indices, np.int32), np.asarray(basis.active_mask, float))))
+    program = _points_program(mesh, plan, lattice, spheres.spins)
     return program(rows, *(everywhere(a, mesh) for a in (
         index, spheres.k_crys, np.asarray(basis.packed_indices, np.int32), np.asarray(basis.active_mask, float))))
 
@@ -528,9 +984,9 @@ def _flatten_spinor_rows_program(mesh):
     )
 
 
-def load_orbitals(wfn, spheres: Spheres, energy, bands: tuple, meta, mesh) -> Orbitals:
-    """Bands ``bands[0] .. bands[1] - 1`` of every k, sharded across all ranks as ``ROWS``."""
-    from common.collectives import device_put_process_local, put_local_device_shards
+def load_orbital_rows(wfn, spheres: Spheres, bands: tuple, mesh):
+    """Raw distributed orbital rows ``(n_k, nb_padded, spins * n_G)`` on ``ROWS``."""
+    from common.collectives import device_put_process_local, gather_to_host, put_local_device_shards
     first, count = int(bands[0]), int(bands[1]) - int(bands[0])
     ranks = int(mesh.size)
     size = -(-count // ranks)
@@ -538,7 +994,7 @@ def load_orbitals(wfn, spheres: Spheres, energy, bands: tuple, meta, mesh) -> Or
     n_k, n_g_tot = len(spheres.k_crys), spheres.spins * spheres.g.shape[1]
     want_4d = P(None, ("x", "y"), None, None)
     if hasattr(wfn, "load"):
-        psi = wfn.load(bands=(first, first + count), k="full_bz", sharding=want_4d)
+        psi = wfn.load(bands=(first, first + count), k="full_bz", sharding=want_4d, pad_to=nb_padded)
         sh = getattr(psi, "sharding", None)
         want_sh = NamedSharding(mesh, want_4d)
         if (
@@ -550,27 +1006,41 @@ def load_orbitals(wfn, spheres: Spheres, energy, bands: tuple, meta, mesh) -> Or
                 or (hasattr(sh, "is_equivalent_to") and sh.is_equivalent_to(want_sh, 4))
             )
         ):
-            rows = _flatten_spinor_rows_program(mesh)(psi)
+            return _flatten_spinor_rows_program(mesh)(psi)
+        if isinstance(psi, jax.Array) and not psi.is_fully_addressable:
+            psi = gather_to_host(psi)
+        arr = np.asarray(psi, dtype=np.complex128).reshape(n_k, int(psi.shape[1]), n_g_tot)
+        if arr.shape[1] < nb_padded:
+            arr = np.pad(arr, ((0, 0), (0, nb_padded - arr.shape[1]), (0, 0)))
         else:
-            arr = np.asarray(psi, dtype=np.complex128).reshape(n_k, int(psi.shape[1]), n_g_tot)
-            if arr.shape[1] < nb_padded:
-                arr = np.pad(arr, ((0, 0), (0, nb_padded - arr.shape[1]), (0, 0)))
-            else:
-                arr = arr[:, :nb_padded]
-            rows = device_put_process_local(arr, NamedSharding(mesh, ROWS))
-    else:
-        global_devs = list(mesh.devices.flat)
-        dev_rank = {d: i for i, d in enumerate(global_devs)}
-        local_shards = []
-        for dev in mesh.local_devices:
-            r = dev_rank[dev]
-            lo, hi = min(r * size, count), min((r + 1) * size, count)
-            own = np.zeros((n_k, size, n_g_tot), np.complex128)
-            if hi > lo:
-                own[:, :hi - lo] = np.asarray(wfn.load_process_local(
-                    bands=(first + lo, first + hi), k="full_bz", as_numpy=True)).reshape(n_k, hi - lo, -1)
-            local_shards.append((dev, own))
-        rows = put_local_device_shards((n_k, nb_padded, n_g_tot), NamedSharding(mesh, ROWS), local_shards)
+            arr = arr[:, :nb_padded]
+        return device_put_process_local(arr, NamedSharding(mesh, ROWS))
+    global_devs = list(mesh.devices.flat)
+    dev_rank = {d: i for i, d in enumerate(global_devs)}
+    local_shards = []
+    for dev in mesh.local_devices:
+        r = dev_rank[dev]
+        lo, hi = min(r * size, count), min((r + 1) * size, count)
+        own = np.zeros((n_k, size, n_g_tot), np.complex128)
+        if hi > lo:
+            own[:, :hi - lo] = np.asarray(wfn.load_process_local(
+                bands=(first + lo, first + hi), k="full_bz", as_numpy=True)).reshape(n_k, hi - lo, -1)
+        local_shards.append((dev, own))
+    return put_local_device_shards((n_k, nb_padded, n_g_tot), NamedSharding(mesh, ROWS), local_shards)
+
+
+def load_orbitals(
+    wfn, spheres: Spheres, energy, bands: tuple, meta, mesh, *, gauge: RealGammaGauge | None = None,
+) -> Orbitals:
+    """Bands ``bands[0] .. bands[1] - 1`` of every k, sharded across all ranks as ``ROWS``."""
+    from common.host_spill import safe_delete
+    first, count = int(bands[0]), int(bands[1]) - int(bands[0])
+    rows = load_orbital_rows(wfn, spheres, bands, mesh)
+    if gauge is not None and spheres.partner is not None and gauge.is_closed(first, first + count):
+        rows_rot = apply_real_gamma_gauge(rows, gauge, first, count, spheres, mesh)
+        safe_delete(rows)
+        return make_real_gamma_orbitals(rows_rot, spheres, energy, first, count, meta, mesh)
+    nb_padded = int(rows.shape[1])
     last = first + np.minimum(np.arange(nb_padded), count - 1)
     return Orbitals(rows, at_points(rows, spheres, meta, mesh), np.asarray(energy, float)[:, last], first, count,
                     None if spheres.partner is None else split(rows, everywhere(spheres.partner, mesh), mesh))

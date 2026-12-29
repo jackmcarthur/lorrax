@@ -87,9 +87,12 @@ def _grid_programs(mesh, plan):
         return lax.map(lambda x: grid_of(*x), (rows, index))
 
     def times(psi, v, index):
-        return lax.map(lambda x: plan.from_rbox(
-            (v * x[0].reshape(-1, n_r)).reshape(-1, *plan.fft_grid), x[1], norm="ortho",
-            compact_index=True).reshape(len(x[0]), -1), (psi, index))
+        def _one(x):
+            vp = (v * x[0].reshape(-1, n_r)).reshape(-1, *plan.fft_grid)
+            if not jnp.iscomplexobj(vp):
+                vp = vp.astype(jnp.complex128)
+            return plan.from_rbox(vp, x[1], norm="ortho", compact_index=True).reshape(len(x[0]), -1)
+        return lax.map(_one, (psi, index))
 
     def density(left, right, index):
         """``w`` with ``sum_n 2 Re <left_n|V|right_n> = sum_r w V``; rows, or values on the grid."""
@@ -103,12 +106,51 @@ def _grid_programs(mesh, plan):
         def add(total, args):
             a, b, ix = args
             a, b = (x if x.shape[1] == spins * n_r else grid_of(x, ix) for x in (a, b))
-            return total + jnp.sum((a.real * b.real + a.imag * b.imag).reshape(-1, n_r), axis=0), None
+            prod = (a * b.real) if (not jnp.iscomplexobj(a)) else (a.real * b.real + a.imag * b.imag)
+            return total + jnp.sum(prod.reshape(-1, n_r), axis=0), None
         total, _ = lax.scan(add, jnp.zeros(n_r), (
             cut(left), cut(right), jnp.repeat(index, -(-n // few), axis=0)), unroll=1)
         return 2.0 * ordered_psum(total, ("x", "y"))
     return (_compiled(mesh, to_grid, (ROWS, REP), ROWS), _compiled(mesh, times, (ROWS, REP, REP), ROWS),
             _compiled(mesh, density, (ROWS, ROWS, REP), REP))
+
+
+@lru_cache(maxsize=2)
+def _to_grid_real_gamma_program(mesh, plan):
+    """Transform real-gauge Gamma scalar rows to real ``float64`` grid values (2-for-1 IFFTs)."""
+    n_r = int(np.prod(plan.fft_grid))
+
+    def local(rows, index):
+        c, ix = rows[0], index[0]
+        n = int(c.shape[0])
+        n_pairs = (n + 1) // 2
+        c_even = jnp.pad(c, ((0, 2 * n_pairs - n), (0, 0)))
+        pairs = c_even[0::2] + 1.0j * c_even[1::2]
+        r = plan.to_rbox(pairs, ix, norm="ortho", compact_index=True).reshape(n_pairs, n_r)
+        out = jnp.stack([r.real, r.imag], axis=1).reshape(2 * n_pairs, n_r)[:n]
+        return out[None]
+
+    return _compiled(mesh, local, (ROWS, REP), ROWS)
+
+
+@lru_cache(maxsize=2)
+def _times_real_gamma_program(mesh, plan):
+    """``v * psi_n`` back to complex G-sphere rows for real ``float64`` ``psi`` and real ``v`` (2-for-1 FFTs)."""
+    def local(psi, v, index, partner):
+        p, ix, part = psi[0], index[0], partner[0]
+        n = int(p.shape[0])
+        n_pairs = (n + 1) // 2
+        vp = p * v[None, :]
+        vp_even = jnp.pad(vp, ((0, 2 * n_pairs - n), (0, 0)))
+        pairs = lax.complex(vp_even[0::2], vp_even[1::2]).reshape(n_pairs, *plan.fft_grid)
+        z_g = plan.from_rbox(pairs, ix, norm="ortho", compact_index=True)
+        z_neg = jnp.conj(jnp.take(z_g, part, axis=-1))
+        even = 0.5 * (z_g + z_neg)
+        odd = -0.5j * (z_g - z_neg)
+        out = jnp.stack([even, odd], axis=1).reshape(2 * n_pairs, -1)[:n]
+        return out[None]
+
+    return _compiled(mesh, local, (ROWS, REP, REP, REP), ROWS)
 
 
 @lru_cache(maxsize=2)
@@ -244,7 +286,13 @@ class MeanField:
         #: A weight ``w`` of a plain sum over points as a density: ``dn = scale w`` for one orbital per k.
         self.scale = prep.g_s * n_r / (n_k * float(wfn.cell_volume))
         self.volume_element = float(wfn.cell_volume) / n_r
-        self.psi = self.to_grid(self.occupied.rows, self.index)
+        self._real_gamma = bool(getattr(self.occupied, "real_gamma", False) and spheres.partner is not None)
+        self._partner = put(spheres.partner) if self._real_gamma else None
+        self.psi = (
+            _to_grid_real_gamma_program(prep.mesh, self.plan)(self.occupied.rows, self.index)
+            if self._real_gamma
+            else self.to_grid(self.occupied.rows, self.index)
+        )
         self.inverse = _inverse_program(prep.mesh)(self.occupied.rows, self.kinetic, self.live)
 
     @property
@@ -291,8 +339,23 @@ class MeanField:
 
     def on(self, v, orbitals: Orbitals):
         """``v psi_n`` as rows for one function ``v`` ``(n_r,)`` of the grid."""
+        v_arr = np.asarray(v).reshape(-1)
+        use_rg = bool(
+            getattr(self, "_partner", None) is not None
+            and getattr(orbitals, "real_gamma", False)
+            and not np.iscomplexobj(v_arr)
+        )
+        if use_rg:
+            psi = (
+                self.psi
+                if orbitals is self.occupied
+                else _to_grid_real_gamma_program(self.mesh, self.plan)(orbitals.rows, self.index)
+            )
+            return _times_real_gamma_program(self.mesh, self.plan)(
+                psi, self.put(np.asarray(v_arr, dtype=np.float64)), self.index, self._partner,
+            )
         psi = self.psi if orbitals is self.occupied else self.to_grid(orbitals.rows, self.index)
-        return self.times(psi, self.put(np.asarray(v).reshape(-1)), self.index)
+        return self.times(psi, self.put(v_arr), self.index)
 
     # -- The response -----------------------------------------------------------
 

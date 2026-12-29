@@ -25,6 +25,15 @@ N_POWERS = 4
 _HIGHEST_TRANSITION = 60.0
 #: Largest error of the frequency integral, and of chi0 at each frequency.
 _FREQUENCY_ERROR, _TIME_ERROR = 1.0e-3, 1.0e-3
+#: Regime-gated frequency tolerances for automatic ``n_nu == 0`` selection: wide-gap systems
+#: (``_HIGHEST_TRANSITION / gap <= _WIDE_GAP_RATIO``) without mid-gap carriers use
+#: ``_WIDE_GAP_FREQUENCY_ERROR`` (cutting MoS2 16->12, hBN 14->10 while staying below the 1e-2
+#: warning floor); mid-gap carriers (``0.35 < max_depth / gap <= REACH``) tighten to
+#: ``_MID_GAP_FREQUENCY_ERROR`` so wide-gap boundary cases stay cleanly below 5 %.
+_WIDE_GAP_RATIO = 500.0
+_SHALLOW_REACH = 0.35
+_WIDE_GAP_FREQUENCY_ERROR = 9.5e-3
+_MID_GAP_FREQUENCY_ERROR = 6.0e-4
 #: The same next to the real axis, where the weights of the samples are several times larger.
 _DEEP_TIME_ERROR = 1.0e-4
 #: A carrier may lie inside the bands by this part of the gap before W next to the real axis is needed.
@@ -85,10 +94,31 @@ def _decays(ratio: float, eps: float) -> np.ndarray:
     return np.asarray(found[0] if isinstance(found, tuple) else found.tau)
 
 
-def response_rule(lowest: float, highest: float, n_nu: int = 0, *, deep: bool = False) -> ResponseRule:
+def frequency_tolerance(gap: float, *, has_carriers: bool = False, max_depth: float = 0.0) -> float:
+    """Regime-gated frequency-integral tolerance for automatic ``n_nu == 0`` selection."""
+    ratio = _HIGHEST_TRANSITION / float(gap)
+    if ratio <= _WIDE_GAP_RATIO and (
+        not has_carriers or max_depth <= _SHALLOW_REACH * gap or max_depth > REACH * gap
+    ):
+        return _WIDE_GAP_FREQUENCY_ERROR
+    if has_carriers and _SHALLOW_REACH * gap < max_depth <= REACH * gap:
+        return _MID_GAP_FREQUENCY_ERROR
+    return _FREQUENCY_ERROR
+
+
+def response_rule(
+    lowest: float,
+    highest: float,
+    n_nu: int = 0,
+    *,
+    deep: bool = False,
+    freq_tol: float | None = None,
+) -> ResponseRule:
     """The rule for transitions between ``lowest`` and ``highest``; ``n_nu = 0``: as many as they need.
 
     ``deep``: some carrier needs W next to the real axis.
+    ``freq_tol``: optional override for the automatic ``n_nu == 0`` frequency-integral tolerance
+    (defaults to ``_FREQUENCY_ERROR``).
     """
     if not (np.isfinite(lowest) and float(lowest) > 0.0):
         raise ValueError(
@@ -98,8 +128,13 @@ def response_rule(lowest: float, highest: float, n_nu: int = 0, *, deep: bool = 
         raise ValueError(
             f"GATE forces_quadrature: got: highest transition {highest!r} Ry; want: finite positive span; "
             "why: response quadrature spans [lowest, highest]; fix: check WFN band energies.")
+    tol = _FREQUENCY_ERROR if freq_tol is None else float(freq_tol)
+    if not (np.isfinite(tol) and tol > 0.0):
+        raise ValueError(
+            f"GATE forces_quadrature: got: freq_tol {freq_tol!r}; want: finite positive tolerance; "
+            "why: frequency count selection requires a positive error threshold; fix: pass a positive freq_tol.")
     if n_nu <= 0:
-        n_nu = next((n for n in range(8, 65, 2) if frequency_rule(n, lowest)[2] < _FREQUENCY_ERROR), 64)
+        n_nu = next((n for n in range(8, 65, 2) if frequency_rule(n, lowest)[2] < tol), 64)
     nu, weight, frequency_error = frequency_rule(n_nu, float(lowest))
     ratio, best = max(float(highest) / float(lowest), 1.5), None
     x = lowest * ratio ** (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, 600)))
@@ -241,7 +276,7 @@ def _box_times(low: float, high: float, eta: float, close: bool) -> np.ndarray:
     """
     if low >= 2.0 * eta and not (close and eta):
         r = high / low
-        return 1.0j * _decays(r, max(1.0e-12, _DEFINITE_ERROR / r)) / low
+        return 1.0j * _decays(r, max(1.0e-12, min(0.1 * _DEFINITE_ERROR, _DEFINITE_ERROR / r))) / low
     from minimax import analytic_box_rule
     eps = _CROSSING_ERROR if low <= 0.0 else _DEFINITE_ERROR
     rule = analytic_box_rule((low, high, eta, eta), eps)

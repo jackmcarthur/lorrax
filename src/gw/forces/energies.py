@@ -16,7 +16,7 @@ inside, so :func:`_outer_slope` serves both.  Theory: docs/theory/rpa-forces.md,
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import jax
@@ -68,9 +68,17 @@ class Workspace:
 
     @classmethod
     def of(cls, prep: Preparation, n_nu: int = 0) -> "Workspace":
-        deep = prep.carriers is not None and max(_weights(prep)[1]) > quadrature.REACH * prep.gap
+        max_depth = max(_weights(prep)[1]) if prep.carriers is not None else 0.0
+        deep = prep.carriers is not None and max_depth > quadrature.REACH * prep.gap
+        freq_tol = (
+            quadrature.frequency_tolerance(
+                prep.gap, has_carriers=prep.carriers is not None, max_depth=max_depth,
+            )
+            if n_nu <= 0
+            else None
+        )
         rule = quadrature.shared(lambda: quadrature.response_rule(
-            prep.gap, float(np.ptp(prep.energy)), n_nu, deep=deep))
+            prep.gap, float(np.ptp(prep.energy)), n_nu, deep=deep, freq_tol=freq_tol))
         if rule.frequency_error > 1.0e-2:
             log.warning(
                 f"forces: {len(rule.nu)} frequencies integrate a pair of transitions at the gap of "
@@ -92,7 +100,9 @@ class Workspace:
         return cls(prep, rule, stored, field, closure, chi)
 
     def release(self) -> None:
-        """Release the chi0 stack owned by this workspace (leaving ``prep.stored`` to ``prep``)."""
+        """Release the chi0 stack and transient stored-band caches owned by this workspace."""
+        if getattr(self, "stored", None) is not None and hasattr(self.stored, "release"):
+            self.stored.release()
         chi, self.chi = self.chi, None
         if chi is None:
             return
@@ -539,6 +549,34 @@ def _finish_rpa(work: Workspace, energy, z: Stack, pulls: Stack, cell: Cell | No
     return e_c + around, slope
 
 
+class _CellStoredProxy:
+    """Lazy complex128 view of real-gauge ``points`` for :class:`gw.forces.head.Cell` (0 persistent HBM)."""
+
+    def __init__(self, stored: StoredBands):
+        self._stored = stored
+
+    @property
+    def bands(self):
+        b = self._stored.bands
+        return b if jnp.iscomplexobj(b.points) else replace(b, points=b.points.astype(jnp.complex128))
+
+    @property
+    def occupied(self):
+        o = self._stored.occupied
+        return o if jnp.iscomplexobj(o.points) else replace(o, points=o.points.astype(jnp.complex128))
+
+    def __getattr__(self, name: str):
+        return getattr(self._stored, name)
+
+
+def _cell_work(work: Workspace):
+    """Wrap ``work`` for :class:`Cell` when ``points`` is real ``float64`` so ``distrib_la.matmul`` matches dtypes."""
+    stored = work.stored
+    if not hasattr(stored, "bands") or jnp.iscomplexobj(stored.bands.points):
+        return work
+    return replace(work, stored=_CellStoredProxy(stored))
+
+
 def rpa_correlation(work: Workspace) -> tuple:
     """``E_c`` (Ry per cell) and its slope.
 
@@ -547,7 +585,7 @@ def rpa_correlation(work: Workspace) -> tuple:
     z = pulls = None
     with timing.section("forces.rpa", announce=True, label="Forces: RPA correlation"):
         try:
-            cell = Cell(work, work.rule.nu, work.rule.weight) if head_wanted(work.prep.config) else None
+            cell = Cell(_cell_work(work), work.rule.nu, work.rule.weight) if head_wanted(work.prep.config) else None
             with work.prep.fields_aside():
                 energy, z, _, pulls = _screen(work, work.chi, work.rule.c, cell=cell)
             out = _finish_rpa(work, energy, z, pulls, cell)
@@ -566,7 +604,7 @@ def exchange_minus_xc(work: Workspace) -> tuple:
     outer = Outer(occupied, prep.mesh)
     term = exchange_term(prep.energy, prep.n_occ, np.ones(prep.energy.shape), 0)
     half = work.stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]
-    y = work.stored.act([half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),))[1][0]
+    y = work.stored.act([half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),), trs_spinor_ok=True)[1][0]
     v_xc, per_k = field.v_xc(), prep.g_s / len(prep.energy)
     live = jnp.asarray(occupied.live * 1.0)[None, :, None]
     energy = 0.5 * per_k * float(dots(prep.mesh, (occupied.rows, y * live))[0])
@@ -609,14 +647,19 @@ def _follow_kernel(work: Workspace, kernel: Kernel, outer: Outer, own) -> None:
     from distrib_la import adjoint_face
     mesh, orbitals, basis = work.prep.mesh, outer.orbitals, work.prep.meta.mu_basis
     opened = kernel.opened(orbitals, work.stored.spheres, basis, mesh)
+    r = overlaps(orbitals.rows, opened, mesh)
     expected = kernel.on_rows(orbitals, kernel.virial, 1)
-    error = np.abs(row_products(orbitals.rows, opened, mesh) - expected).max() / max(float(np.abs(expected).max()), 1.0e-30)
+    got_virial = (
+        kernel.virial_from_overlaps(orbitals, r, mesh)
+        if getattr(kernel, "gauge_m", None) is not None
+        else row_products(orbitals.rows, opened, mesh)
+    )
+    error = np.abs(got_virial - expected).max() / max(float(np.abs(expected).max()), 1.0e-30)
     if not error < _SAME_ORBITALS:
         raise ValueError(
             f"GATE exciton_gradient_orbitals: got: slopes in {kernel.path} that fit the orbitals of this run to "
             f"{error:.0e}; want: {_SAME_ORBITALS:.0e}; why: they belong to single orbitals, phases included; fix: a "
             "BSE run on the restart file of this GW run, with the same WFN and centroids.")
-    r = overlaps(orbitals.rows, opened, mesh)
     every_pair = np.tile(np.arange(1.0, r.shape[2] + 1.0), (len(own), 1))
     outer.mixing = outer.mixing + _energy_diff_program(mesh, "mixing")(
         r, adjoint_face(r, mesh=mesh), kernel.rest(orbitals, own, mesh),
@@ -646,7 +689,7 @@ def _prepare_carriers(work: Workspace, broadening: float, kernel: Kernel | None)
         pairs = None if kernel is None else kernel.line(prep)
         cell = None
         if kernel is None and head_wanted(prep.config):            # an exciton is neutral: nothing is left
-            cell = Cell(work, [0.0], [1.0],
+            cell = Cell(_cell_work(work), [0.0], [1.0],
                         charge=(np.maximum(p, 0.0).sum() / n_k, np.maximum(-p, 0.0).sum() / n_k))
     except BaseException:
         _release(near, line, pairs)
@@ -685,11 +728,16 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
         first, stop = int(on[0]), int(on[-1]) + 1
         if kernel is not None:
             first, stop = min(first, kernel.first), max(stop, kernel.stop)
+        gauge = getattr(stored, "gauge", None)
+        if gauge is not None:
+            first, stop = gauge.expand_window(first, stop)
+            if kernel is not None and getattr(kernel, "gauge_m", None) is None:
+                kernel = kernel.rotated(gauge)
         orbitals = stored.load(first, stop)
         outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p) / n_k
         bare = exchange_term(energy, n_occ, np.ones(energy.shape), 0)
         exchange = stored.act([stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]], outer,
-                              [bare.f], [bare.g], ((0, 0, 0, 1.0),))[1][0]
+                              [bare.f], [bare.g], ((0, 0, 0, 1.0),), trs_spinor_ok=True)[1][0]
         exchange = float((own * row_products(orbitals.rows, exchange, prep.mesh)).sum())
         v_xc = field.v_xc()
         outer.add(-1.0 * field.on(v_xc, orbitals), own, 0.0 * own)
@@ -761,7 +809,7 @@ def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kern
         z_rpa = pulls_rpa = z_chi = z_line = pulls_car = None
         try:
             try:
-                cell_rpa = Cell(work, work.rule.nu, work.rule.weight) if head_wanted(prep.config) else None
+                cell_rpa = Cell(_cell_work(work), work.rule.nu, work.rule.weight) if head_wanted(prep.config) else None
                 with prep.fields_aside():
                     (energy_rpa, z_rpa, pulls_rpa), (energy_car, z_chi, z_line, pulls_car) = _screen_both(
                         work, chi, c, line, rule.c, rule, pairs, cell_rpa, cell_car)
