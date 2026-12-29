@@ -1769,14 +1769,17 @@ def _rsvd_need_more(
 class _BoundRsvdKernel:
     """Thin per-``(k_cert, cert_floor)`` wrapper binding traced scalars onto one shared core JIT."""
 
-    __slots__ = ("_core", "_mesh", "_rep", "_k_cert_np", "_cert_floor_np", "__weakref__")
+    __slots__ = (
+        "_core", "_mesh", "_rep", "_k_cert_np", "_cert_floor_np", "_warm_factory", "__weakref__",
+    )
 
-    def __init__(self, core, mesh, k_cert: int, cert_floor: float):
+    def __init__(self, core, mesh, k_cert: int, cert_floor: float, *, warm_factory=None):
         self._core = core
         self._mesh = mesh
         self._rep = NamedSharding(mesh, P())
         self._k_cert_np = np.int32(int(k_cert))
         self._cert_floor_np = np.float64(float(cert_floor))
+        self._warm_factory = warm_factory
 
     def _bound_scalars(self):
         return (
@@ -1786,6 +1789,12 @@ class _BoundRsvdKernel:
 
     def __call__(self, *args):
         return self._core(*args, *self._bound_scalars())
+
+    def call_warm(self, w, v_seed):
+        """Invoke the lazily cached warm-started variant of this kernel on ``(w, v_seed)``."""
+        if self._warm_factory is None:
+            return self(w)
+        return self._warm_factory()(w, v_seed, *self._bound_scalars())
 
     def lower(self, *args):
         kc_spec = jax.ShapeDtypeStruct((), jnp.int32, sharding=self._rep)
@@ -1810,35 +1819,72 @@ class _BoundRsvdKernel:
         return getattr(self._core, name)
 
 
-def _rsvd_kernel_cache(maxsize: int = 32):
-    """Normalize ``(mesh, n, ell, n_power, k_cert, cert_floor)``: distinct bound wrappers share ONE core JIT keyed on ``(mesh, n, ell, n_power)``."""
+def _rsvd_kernel_cache(maxsize: int = 32, *, supports_symmetric: bool = False):
+    """Normalize ``(mesh, n, ell, n_power, k_cert, cert_floor[, symmetric_complex])`` onto shared core JITs."""
     def _decorate(fn):
         core_cached = lru_cache(maxsize=maxsize)(fn)
 
-        @lru_cache(maxsize=maxsize * 4)
-        def _bound_cached(
-            mesh,
-            n: int,
-            ell: int,
-            n_power: int,
-            k_cert: int,
-            cert_floor: float,
-        ):
-            core = core_cached(mesh, n, ell, n_power)
-            return _BoundRsvdKernel(core, mesh, k_cert, cert_floor)
+        if supports_symmetric:
+            @lru_cache(maxsize=maxsize * 4)
+            def _bound_cached(
+                mesh,
+                n: int,
+                ell: int,
+                n_power: int,
+                k_cert: int,
+                cert_floor: float,
+                symmetric_complex: bool,
+            ):
+                core = core_cached(
+                    mesh, n, ell, n_power, symmetric_complex=symmetric_complex, warm_init=False,
+                )
+                return _BoundRsvdKernel(
+                    core, mesh, k_cert, cert_floor,
+                    warm_factory=lambda: core_cached(
+                        mesh, n, ell, n_power, symmetric_complex=symmetric_complex, warm_init=True,
+                    ),
+                )
 
-        @wraps(fn)
-        def _wrapped(
-            mesh,
-            n: int,
-            ell: int,
-            n_power: int = _RSVD_POWER_STEPS,
-            k_cert: int | None = None,
-            cert_floor: float = 1e-4,
-        ):
-            ell_i = int(ell)
-            kc = _rsvd_cert_width(ell_i) if k_cert is None else max(1, min(int(k_cert), ell_i - 1))
-            return _bound_cached(mesh, int(n), ell_i, int(n_power), kc, float(cert_floor))
+            @wraps(fn)
+            def _wrapped(
+                mesh,
+                n: int,
+                ell: int,
+                n_power: int = _RSVD_POWER_STEPS,
+                k_cert: int | None = None,
+                cert_floor: float = 1e-4,
+                symmetric_complex: bool = False,
+            ):
+                ell_i = int(ell)
+                kc = _rsvd_cert_width(ell_i) if k_cert is None else max(1, min(int(k_cert), ell_i - 1))
+                return _bound_cached(
+                    mesh, int(n), ell_i, int(n_power), kc, float(cert_floor), bool(symmetric_complex),
+                )
+        else:
+            @lru_cache(maxsize=maxsize * 4)
+            def _bound_cached(
+                mesh,
+                n: int,
+                ell: int,
+                n_power: int,
+                k_cert: int,
+                cert_floor: float,
+            ):
+                core = core_cached(mesh, n, ell, n_power)
+                return _BoundRsvdKernel(core, mesh, k_cert, cert_floor)
+
+            @wraps(fn)
+            def _wrapped(
+                mesh,
+                n: int,
+                ell: int,
+                n_power: int = _RSVD_POWER_STEPS,
+                k_cert: int | None = None,
+                cert_floor: float = 1e-4,
+            ):
+                ell_i = int(ell)
+                kc = _rsvd_cert_width(ell_i) if k_cert is None else max(1, min(int(k_cert), ell_i - 1))
+                return _bound_cached(mesh, int(n), ell_i, int(n_power), kc, float(cert_floor))
 
         def _cache_clear():
             _bound_cached.cache_clear()
@@ -2210,7 +2256,7 @@ def _rsvd_select_batch_columns(mesh, extent: int, ndim: int = 3):
         out_shardings=NamedSharding(mesh, batch))
 
 
-@_rsvd_kernel_cache(maxsize=32)
+@_rsvd_kernel_cache(maxsize=32, supports_symmetric=True)
 def _rsvd_face_kernel(
     mesh,
     n: int,
@@ -2218,6 +2264,9 @@ def _rsvd_face_kernel(
     n_power: int = _RSVD_POWER_STEPS,
     k_cert: int | None = None,
     cert_floor: float = 1e-4,
+    *,
+    symmetric_complex: bool = False,
+    warm_init: bool = False,
 ):
     """Self-certified face-sharded block subspace iteration for ``W [b, n, n]`` at ``P(None,'x','y')``."""
     from jax import shard_map
@@ -2226,6 +2275,8 @@ def _rsvd_face_kernel(
     face = NamedSharding(mesh, P(None, "x", "y"))
     rep = NamedSharding(mesh, P())
     del k_cert, cert_floor
+    sym_cpx = bool(symmetric_complex)
+    is_warm = bool(warm_init)
     m_loc, k_loc = n // px, ell // py
 
     def _probe_local(w_ref):
@@ -2297,32 +2348,57 @@ def _rsvd_face_kernel(
         # Shared 2D-face CholQR2 / Shifted-CholQR3 with rank-revealing eigh fallback.
         return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=True, shifted=True)
 
-    max_extra = _rsvd_max_extra(n, ell)
+    base_max_extra = _rsvd_max_extra(n, ell)
+    max_extra = (
+        (2 * base_max_extra + 1)
+        if sym_cpx
+        else (base_max_extra + (1 if is_warm else 0))
+    )
+    step_deg_use = max(2, _RSVD_EXTRA_CHUNK // 2) if sym_cpx else None
     sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
+
+    _agree_pmin = shard_map(
+        lambda c: jax.lax.pmin(c, ("x", "y")),
+        mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
+    )
+    _scale_face_cols_fn = shard_map(
+        _scale_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
+        out_specs=P(None, "x", "y"), check_vma=False,
+    )
+    _col_norms_face_fn = shard_map(
+        _col_norms_face, mesh=mesh, in_specs=(P(None, "x", "y"),),
+        out_specs=P(), check_vma=False,
+    )
 
     def _agree_bool(flag):
         # Agree scalar/vector booleans across all mesh ranks (pmin) so 1-ULP
         # rank-local eigh_local differences can never diverge NCCL/RCCL collectives.
-        return shard_map(
-            lambda c: jax.lax.pmin(c, ("x", "y")),
-            mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
-        )(flag.astype(jnp.int32)).astype(jnp.bool_)
+        return _agree_pmin(flag.astype(jnp.int32)).astype(jnp.bool_)
 
-    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face))
-    def _run(w, k_cert_d, cert_floor_d):
-        omega = shard_map(
-            _probe_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
-            out_specs=P(None, "x", "y"), check_vma=False)(w)
+    def _execute(w, seed, k_cert_d, cert_floor_d):
         n_b = int(w.shape[0])
 
         def _subspace_half_step(k, cur):
-            # k == 0 orthogonalizes the seed (omega on it == 0, wh_q on extra rounds);
-            # odd k applies W, even k > 0 applies W^H, sharing ONE traced _ortho body.
+            # k == 0 orthogonalizes the seed (omega/v_seed on it == 0, wh_q on extra rounds).
+            # General path alternates W (odd k) and W^H (even k > 0); complex-symmetric
+            # Takagi path (W^T = W -> W^H = W^*) applies W (k == 1) then W @ conj(cur)
+            # (k >= 2), eliminating all W^H ppermute transposes and halving W GEMMs.
             def _keep(x):
                 return x
 
             def _apply_w(x):
                 return mm(w, x)
+
+            if sym_cpx:
+                def _apply_w_conj(x):
+                    return mm(w, jnp.conj(x))
+
+                branch = jnp.where(
+                    k == jnp.int32(0),
+                    jnp.int32(0),
+                    jnp.where(k == jnp.int32(1), jnp.int32(1), jnp.int32(2)),
+                )
+                return _ortho(jax.lax.switch(branch, (_keep, _apply_w, _apply_w_conj), cur))
 
             def _apply_wh(x):
                 return mm(w, x, transa="C")
@@ -2354,14 +2430,10 @@ def _rsvd_face_kernel(
             top_u_face = _tile_small_fn(top_d[:, :ell, :])
             top_v_face = _tile_small_fn(top_d[:, ell:, :])
             u_rot = mm(q_u, top_u_face)
-            wh_u = mm(w, u_rot, transa="C")
+            wh_u = jnp.conj(mm(w, jnp.conj(u_rot))) if sym_cpx else mm(w, u_rot, transa="C")
             v_right = mm(v_cur, top_v_face)
-            v_scaled = shard_map(
-                _scale_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
-                out_specs=P(None, "x", "y"), check_vma=False)(v_right, s)
-            res_col = shard_map(
-                _col_norms_face, mesh=mesh, in_specs=(P(None, "x", "y"),),
-                out_specs=P(), check_vma=False)(wh_u - v_scaled)
+            v_scaled = _scale_face_cols_fn(v_right, s)
+            res_col = _col_norms_face_fn(wh_u - v_scaled)
             ok, worst_ratio, rho = _rsvd_certify_residuals(
                 s, res_col, n=n, ell=ell, k_cert=k_cert_d,
                 roundoff_floor=max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps),
@@ -2375,32 +2447,46 @@ def _rsvd_face_kernel(
             ok = ok & eigh_fin
             return wh_u, s, v_right, ok, worst_ratio, rho
 
-        n_init_steps = max(0, int(n_power) - 1)
-        n_extra_steps = max(0, _RSVD_EXTRA_CHUNK - 1)
+        full_init = max(0, int(n_power) - 1)
+        if is_warm:
+            n_init_steps = min(
+                full_init,
+                max(3, int(n_power) // 2) if sym_cpx else max(3, (full_init + 1) // 2),
+            )
+        else:
+            n_init_steps = full_init
+        n_extra_steps = max(1, _RSVD_EXTRA_CHUNK // 2) if sym_cpx else max(0, _RSVD_EXTRA_CHUNK - 1)
 
         def _need_more(carry):
             _, _, _, ok, worst_ratio, rho, it = carry
             rnd = jnp.maximum(jnp.int32(0), it - jnp.int32(1))
             return _agree_bool(
                 (it == jnp.int32(0))
-                | _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra, krylov=False)
+                | _rsvd_need_more(
+                    ok, worst_ratio, rho, rnd, max_extra, step_deg=step_deg_use, krylov=False,
+                )
             )
 
         def _loop_round(carry):
-            # Iteration 0 absorbs initial orthogonalization of omega and folds
-            # seed ortho + alternating W/W^H power half-steps onto ONE traced _ortho.
+            # Iteration 0 absorbs initial orthogonalization of seed and folds
+            # seed ortho + power steps onto ONE traced _ortho.
             wh_or_omega, _, _, _, _, _, it = carry
             is_first = it == jnp.int32(0)
             n_steps = jnp.where(is_first, jnp.int32(n_init_steps), jnp.int32(n_extra_steps))
-            n_half = jnp.int32(2) * n_steps + jnp.int32(1)
-            v_next = jax.lax.fori_loop(jnp.int32(0), n_half, _subspace_half_step, wh_or_omega)
+            if sym_cpx:
+                n_half = n_steps + jnp.int32(1)
+                q_next = jax.lax.fori_loop(jnp.int32(0), n_half, _subspace_half_step, wh_or_omega)
+                v_next = jnp.where(n_steps > jnp.int32(0), jnp.conj(q_next), q_next)
+            else:
+                n_half = jnp.int32(2) * n_steps + jnp.int32(1)
+                v_next = jax.lax.fori_loop(jnp.int32(0), n_half, _subspace_half_step, wh_or_omega)
             wh_qc, sc, vrc, okc, ratio_c, rho_c = _extract_and_certify(v_next)
             return wh_qc, sc, vrc, okc, ratio_c, rho_c, it + jnp.int32(1)
 
         init_carry = (
-            omega,
+            seed,
             jnp.zeros((n_b, ell), dtype=jnp.float64),
-            jnp.zeros_like(omega),
+            jnp.zeros_like(seed),
             jnp.zeros((n_b,), dtype=jnp.bool_),
             jnp.zeros((n_b,), dtype=jnp.float64),
             jnp.zeros((n_b,), dtype=jnp.float64),
@@ -2413,6 +2499,20 @@ def _rsvd_face_kernel(
         # Signal uncertified or non-finite rows via NaN so _randomized_right_singular_vectors falls back to exact eigh.
         s = jnp.where(ok_fin[:, None], s, jnp.nan)
         return s, v_right
+
+    if is_warm:
+        @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face))
+        def _run_warm(w, v_seed, k_cert_d, cert_floor_d):
+            return _execute(w, v_seed, k_cert_d, cert_floor_d)
+
+        return _run_warm
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face))
+    def _run(w, k_cert_d, cert_floor_d):
+        omega = shard_map(
+            _probe_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=P(None, "x", "y"), check_vma=False)(w)
+        return _execute(w, omega, k_cert_d, cert_floor_d)
 
     return _run
 
@@ -2461,9 +2561,85 @@ def _should_use_distributed_rsvd_dilation(
     return rep_ws > thresh
 
 
+#: Maximum subspace width ``ell`` routed through ``distrib_la.face_chol_qr2``
+#: row-slab sCholQR3 in ``_rsvd_face_distributed`` (matches ``face_chol_qr2``'s
+#: 4 GiB replicated Gram ceiling: at ``b=1, complex128, ell=6144``, ``5*16*ell^2``
+#: is 3.02 GB <= 4 GiB and avoids 4 distributed ``eigh`` calls per power step).
+_RSVD_FACE_CHOL_MAX_ELL = 6144
+_RSVD_FACE_CHOL_GRAM_MAX_BYTES = 4 << 30
+
+
+def _should_use_rsvd_face_chol_ortho(
+    mesh, n_b: int, ell: int, itemsize: int, eff_room: float | None,
+) -> bool:
+    """True when ``_rsvd_face_distributed`` should use O(1/P) row-slab ``face_chol_qr2``."""
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if px != py or int(ell) > _RSVD_FACE_CHOL_MAX_ELL:
+        return False
+    rep_gram_ws = 6 * int(itemsize) * max(1, int(n_b)) * int(ell) * int(ell)
+    if eff_room is None:
+        gram_cap = _RSVD_FACE_CHOL_GRAM_MAX_BYTES
+    else:
+        gram_cap = min(
+            _RSVD_FACE_CHOL_GRAM_MAX_BYTES,
+            max(64 << 20, int(0.15 * float(eff_room))),
+        )
+    return rep_gram_ws <= gram_cap
+
+
+@lru_cache(maxsize=32)
+def _rsvd_face_warm_seed(mesh, n: int, ell_prev: int, ell: int):
+    """Extend a converged rung ``v_prev [b, n, ell_prev]`` to ``[b, n, ell]`` on ``P(None,'x','y')`` with zero cross-rank copies."""
+    from jax import shard_map
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    m_loc = int(n) // px
+    k_prev_loc = int(ell_prev) // py
+    k_extra_loc = (int(ell) - int(ell_prev)) // py
+    inv_sqrt_n = float(1.0 / math.sqrt(max(1, int(n))))
+
+    def _warm_local(v_prev_loc):
+        b = int(v_prev_loc.shape[0])
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        base_key = jax.random.fold_in(
+            jax.random.fold_in(
+                jax.random.fold_in(jax.random.PRNGKey(_RSVD_SEED), jnp.int32(ell)),
+                ix,
+            ),
+            iy,
+        )
+        rand_all = (
+            jax.random.normal(base_key, (m_loc, k_prev_loc + k_extra_loc), dtype=jnp.float64)
+            * inv_sqrt_n
+        ).astype(jnp.complex128)
+        rand_prev = jnp.broadcast_to(rand_all[None, :, :k_prev_loc], (b, m_loc, k_prev_loc))
+        rand_extra = jnp.broadcast_to(rand_all[None, :, k_prev_loc:], (b, m_loc, k_extra_loc))
+        col_fin = jax.lax.pmin(
+            jnp.all(jnp.isfinite(v_prev_loc), axis=-2).astype(jnp.int32),
+            "x",
+        ).astype(jnp.bool_)
+        v_safe = jnp.where(jnp.isfinite(v_prev_loc), v_prev_loc, 0.0)
+        col_sq = ordered_psum(jnp.sum(jnp.real(v_safe * jnp.conj(v_safe)), axis=-2), "x")
+        col_ok = col_fin & (col_sq > 1e-12)
+        inv_norm = jnp.where(col_ok, 1.0 / jnp.sqrt(jnp.where(col_ok, col_sq, 1.0)), 0.0)
+        v_clean = jnp.where(col_ok[:, None, :], v_safe * inv_norm[:, None, :], rand_prev)
+        # Each y-rank keeps its local ell_prev/py columns and appends (ell - ell_prev)/py
+        # independent Gaussian columns: span-identical to [v_prev, omega_extra], 0 collectives.
+        return jnp.concatenate([v_clean, rand_extra], axis=-1)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=face)
+    def _extend(v_prev):
+        return shard_map(
+            _warm_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=P(None, "x", "y"), check_vma=False)(v_prev)
+
+    return _extend
+
+
 @lru_cache(maxsize=32)
 def _rsvd_face_dist_helpers(
     mesh, n: int, ell: int, k_cert: int | None = None, cert_floor: float = 1e-4,
+    symmetric_complex: bool = False,
 ):
     """Cached face-sharded building blocks for large-``ell`` distributed rSVD (0 B replicated O(ell^2))."""
     from jax import shard_map
@@ -2473,6 +2649,7 @@ def _rsvd_face_dist_helpers(
     m_loc, k_loc = n // px, ell // py
     m2_loc, k2_loc = (2 * ell) // px, (2 * ell) // py
     k_cert = _rsvd_cert_width(ell) if k_cert is None else max(1, min(int(k_cert), int(ell) - 1))
+    sym_cpx = bool(symmetric_complex)
     sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
 
     mm = lambda a, b, **kw: distrib_la.matmul(
@@ -2600,7 +2777,7 @@ def _rsvd_face_dist_helpers(
             _mask_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
             out_specs=P(None, "x", "y"), check_vma=False)(top_v_raw, pos_mode)
         u_rot = mm(q_u, top_u_face)
-        wh_u = mm(w, u_rot, transa="C")
+        wh_u = jnp.conj(mm(w, jnp.conj(u_rot))) if sym_cpx else mm(w, u_rot, transa="C")
         v_right = mm(v_cur, top_v_face)
         v_scaled = shard_map(
             _scale_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
@@ -2641,11 +2818,15 @@ def _rsvd_face_dist_helpers(
         s_out = jnp.where(ok_ag.astype(jnp.bool_)[:, None], s_b, jnp.nan)
         return s_out, vr
 
-    max_extra = _rsvd_max_extra(n, ell)
+    base_max_extra = _rsvd_max_extra(n, ell)
+    max_extra = (2 * base_max_extra + 1) if sym_cpx else base_max_extra
+    step_deg_use = max(2, _RSVD_EXTRA_CHUNK // 2) if sym_cpx else None
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=rep)
     def need_more_fn(ok, worst_ratio, rho, rnd):
-        flag = _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra, krylov=False)
+        flag = _rsvd_need_more(
+            ok, worst_ratio, rho, rnd, max_extra, step_deg=step_deg_use, krylov=False,
+        )
         return shard_map(
             lambda c: jax.lax.pmin(c, ("x", "y")),
             mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
@@ -2655,6 +2836,42 @@ def _rsvd_face_dist_helpers(
         probe, mm_fn, mm_ct_fn, gram_fn, ortho_apply_fn,
         build_dil_fn, finish_dil_fn, finalize_fn, need_more_fn,
     )
+
+
+@lru_cache(maxsize=32)
+def _rsvd_face_dist_extras(mesh, n: int, ell: int):
+    """Cached Takagi/projection/consensus helpers for distributed rSVD (0 eager jit_conj, 0 W transposes)."""
+    del n, ell
+    from jax import shard_map
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    mm = lambda a, b, **kw: distrib_la.matmul(
+        a, b, mesh=mesh, backend="distributed", batched_route="auto", **kw)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=face)
+    def proj_r_fn(q_u, y):
+        return mm(q_u, y, transa="C")
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=face)
+    def mm_conj_b_fn(w, x):
+        return mm(w, jnp.conj(x))
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=face)
+    def conj_face_fn(x):
+        return jnp.conj(x)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=rep)
+    def bool_and_fn(a, b):
+        return jnp.logical_and(a, b)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=rep)
+    def bool_agree_fn(a):
+        return shard_map(
+            lambda c: jax.lax.pmin(c, ("x", "y")),
+            mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
+        )(a.astype(jnp.int32)).astype(jnp.bool_)
+
+    return proj_r_fn, mm_conj_b_fn, conj_face_fn, bool_and_fn, bool_agree_fn
 
 
 @lru_cache(maxsize=32)
@@ -2681,75 +2898,187 @@ def _rsvd_face_distributed(
     n_power: int = _RSVD_POWER_STEPS,
     k_cert: int | None = None,
     cert_floor: float = 1e-4,
+    symmetric_complex: bool = False,
+    v_init=None,
 ):
-    """Distributed face-sharded rSVD using fast sCholQR3 orthonormalization and distributed dilation ``eigh``."""
+    """Distributed face-sharded rSVD using fast sCholQR3 orthonormalization and distributed dilation ``eigh``.
+
+    When ``symmetric_complex=True`` (strictly gated on TRS-even TRIM ``q = -q`` where
+    ``W^T = W`` and hence ``W^H = W^*``), runs one-sided Takagi block subspace
+    iteration (``Y = W V``, ``Q = ortho(Y)``, ``V_next = Q^*``) with fused
+    ``mm(w, conj(q))`` and ``wh_u = conj(mm(w, conj(u_rot)))`` — eliminating all
+    ``W^H`` ``ppermute`` transposes (zero ``mm_ct_fn`` calls) and halving initial
+    ``W @ V`` GEMMs while preserving exact self-certified residuals.  When ``v_init``
+    carries a previous adaptive ladder rung (``ell_prev <= ell``), extends it locally
+    with zero cross-rank copies and amortizes CholQR2 health checks to a single host
+    sync per power block.
+    """
+    sym_cpx = bool(symmetric_complex)
+    n_i, ell_i = int(n), int(ell)
     (
         probe, mm_fn, mm_ct_fn, gram_fn, ortho_apply_fn,
         build_dil_fn, finish_dil_fn, finalize_fn, need_more_fn,
-    ) = _rsvd_face_dist_helpers(mesh, int(n), int(ell), k_cert=k_cert, cert_floor=cert_floor)
-    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ) = _rsvd_face_dist_helpers(
+        mesh, n_i, ell_i, k_cert=k_cert, cert_floor=cert_floor,
+        symmetric_complex=sym_cpx,
+    )
+    proj_r_fn, mm_conj_b_fn, conj_face_fn, bool_and_fn, bool_agree_fn = (
+        _rsvd_face_dist_extras(mesh, n_i, ell_i)
+    )
     n_b = int(w.shape[0])
     itemsize = int(jnp.dtype(w.dtype).itemsize)
     _eff_room = _resolve_rep_eigh_room(getattr(eigh_plan, "budget_bytes", None), use_live_room=True)
-    _rep_gram_ws = 6 * itemsize * max(1, n_b) * int(ell) * int(ell)
-    _use_chol_ortho = (
-        px == py
-        and int(ell) <= 2560
-        and (_eff_room is None or _rep_gram_ws <= max(64 << 20, int(0.15 * _eff_room)))
+    _use_chol_ortho = _should_use_rsvd_face_chol_ortho(mesh, n_b, ell_i, itemsize, _eff_room)
+    _chol_ortho = _rsvd_face_chol_ortho(mesh, n_i, ell_i) if _use_chol_ortho else None
+    chol_active = _chol_ortho is not None
+
+    use_warm = (
+        v_init is not None
+        and v_init.ndim == 3
+        and int(v_init.shape[0]) == n_b
+        and int(v_init.shape[1]) == n_i
+        and 0 < int(v_init.shape[2]) <= ell_i
     )
-    _chol_ortho = _rsvd_face_chol_ortho(mesh, int(n), int(ell)) if _use_chol_ortho else None
 
-    def _ortho_dist(y):
-        if _chol_ortho is not None:
-            q_c, ok_c = _chol_ortho(y)
-            if bool(jax.device_get(ok_c)):
-                return q_c
-            if q_c is not y and isinstance(q_c, jax.Array) and not q_c.is_deleted():
-                q_c.delete()
+    def _del_if_owned(arr, *protected):
+        if arr is None or not isinstance(arr, jax.Array) or arr.is_deleted():
+            return
+        for p in protected:
+            if arr is p:
+                return
+        arr.delete()
+
+    def _make_initial_seed():
+        if use_warm:
+            ell_prev = int(v_init.shape[2])
+            if ell_prev == ell_i:
+                return v_init, False
+            return _rsvd_face_warm_seed(mesh, n_i, ell_prev, ell_i)(v_init), True
+        return probe(w), True
+
+    def _ortho_eigh_dist(y):
+        cur = y
         for _ in range(2):
-            g = gram_fn(y)
+            g = gram_fn(cur)
             lam, u_face = eigh_plan.batched(g)
-            y = ortho_apply_fn(y, lam, u_face)
+            nxt = ortho_apply_fn(cur, lam, u_face)
             del g, lam, u_face
-        return y
+            _del_if_owned(cur, y, w, v_init)
+            cur = nxt
+        return cur
 
-    def _power_step(v_cur):
-        u_cur = _ortho_dist(mm_fn(w, v_cur))
-        return _ortho_dist(mm_ct_fn(w, u_cur))
-
-    def _extract_and_certify(v_cur):
-        y = mm_fn(w, v_cur)
-        q_u = _ortho_dist(y)
-        r_face = mm_ct_fn(q_u, y)
-        del y
+    def _finish_extract(v_cur, y_ext, q_u):
+        r_face = proj_r_fn(q_u, y_ext)
+        _del_if_owned(y_ext, w, v_init)
         dil_face = build_dil_fn(r_face)
-        del r_face
+        _del_if_owned(r_face, w, v_init)
         w_d, evec_d_face = eigh_plan.batched(dil_face)
-        del dil_face
+        _del_if_owned(dil_face, w, v_init)
         s, wh_u, v_right, ok, worst_ratio, rho = finish_dil_fn(
             w, q_u, v_cur, w_d, evec_d_face
         )
-        del q_u, w_d, evec_d_face
+        _del_if_owned(q_u, w, v_init)
+        _del_if_owned(v_cur, w, v_init)
+        del w_d, evec_d_face
         return wh_u, s, v_right, ok, worst_ratio, rho
 
-    omega = probe(w)
-    v = _ortho_dist(omega)
-    del omega
-    for _ in range(max(0, int(n_power) - 1)):
-        v = _power_step(v)
-    wh_q, s, vr, ok, ratio, rho = _extract_and_certify(v)
-    del v
-    max_extra = _rsvd_max_extra(n, ell)
+    def _power_and_extract(seed_provider, n_steps: int):
+        nonlocal chol_active
+        if chol_active:
+            seed, seed_owned = seed_provider()
+            v, ok_acc = _chol_ortho(seed)
+            if seed_owned:
+                _del_if_owned(seed, v, w, v_init)
+            if sym_cpx:
+                if n_steps > 0:
+                    y0 = mm_fn(w, v)
+                    _del_if_owned(v, w, v_init)
+                    q, ok_k = _chol_ortho(y0)
+                    _del_if_owned(y0, q, w, v_init)
+                    ok_acc = bool_and_fn(ok_acc, ok_k)
+                    for _ in range(n_steps - 1):
+                        yk = mm_conj_b_fn(w, q)
+                        _del_if_owned(q, w, v_init)
+                        q, ok_k = _chol_ortho(yk)
+                        _del_if_owned(yk, q, w, v_init)
+                        ok_acc = bool_and_fn(ok_acc, ok_k)
+                    v = conj_face_fn(q)
+                    _del_if_owned(q, v, w, v_init)
+            else:
+                for _ in range(n_steps):
+                    y1 = mm_fn(w, v)
+                    _del_if_owned(v, w, v_init)
+                    u, ok1 = _chol_ortho(y1)
+                    _del_if_owned(y1, u, w, v_init)
+                    y2 = mm_ct_fn(w, u)
+                    _del_if_owned(u, w, v_init)
+                    v, ok2 = _chol_ortho(y2)
+                    _del_if_owned(y2, v, w, v_init)
+                    ok_acc = bool_and_fn(ok_acc, bool_and_fn(ok1, ok2))
+            y_ext = mm_fn(w, v)
+            q_u, ok_u = _chol_ortho(y_ext)
+            ok_all = bool_agree_fn(bool_and_fn(ok_acc, ok_u))
+            if bool(jax.device_get(ok_all)):
+                return _finish_extract(v, y_ext, q_u)
+            _del_if_owned(v, w, v_init)
+            _del_if_owned(y_ext, w, v_init)
+            _del_if_owned(q_u, w, v_init)
+            chol_active = False
+
+        seed, seed_owned = seed_provider()
+        v = _ortho_eigh_dist(seed)
+        if seed_owned:
+            _del_if_owned(seed, v, w, v_init)
+        if sym_cpx:
+            if n_steps > 0:
+                y0 = mm_fn(w, v)
+                _del_if_owned(v, w, v_init)
+                q = _ortho_eigh_dist(y0)
+                _del_if_owned(y0, q, w, v_init)
+                for _ in range(n_steps - 1):
+                    yk = mm_conj_b_fn(w, q)
+                    _del_if_owned(q, w, v_init)
+                    q = _ortho_eigh_dist(yk)
+                    _del_if_owned(yk, q, w, v_init)
+                v = conj_face_fn(q)
+                _del_if_owned(q, v, w, v_init)
+        else:
+            for _ in range(n_steps):
+                y1 = mm_fn(w, v)
+                _del_if_owned(v, w, v_init)
+                u = _ortho_eigh_dist(y1)
+                _del_if_owned(y1, u, w, v_init)
+                y2 = mm_ct_fn(w, u)
+                _del_if_owned(u, w, v_init)
+                v = _ortho_eigh_dist(y2)
+                _del_if_owned(y2, v, w, v_init)
+        y_ext = mm_fn(w, v)
+        q_u = _ortho_eigh_dist(y_ext)
+        return _finish_extract(v, y_ext, q_u)
+
+    full_init = max(0, int(n_power) - 1)
+    if use_warm:
+        n_init_steps = min(
+            full_init,
+            max(3, int(n_power) // 2) if sym_cpx else max(3, (full_init + 1) // 2),
+        )
+    else:
+        n_init_steps = full_init
+    n_extra_steps = max(1, _RSVD_EXTRA_CHUNK // 2) if sym_cpx else max(0, _RSVD_EXTRA_CHUNK - 1)
+
+    wh_q, s, vr, ok, ratio, rho = _power_and_extract(_make_initial_seed, n_init_steps)
+    base_max_extra = _rsvd_max_extra(n_i, ell_i)
+    max_extra = (2 * base_max_extra + 1) if sym_cpx else (base_max_extra + (1 if use_warm else 0))
     for rnd in range(max_extra):
-        if not bool(jax.device_get(need_more_fn(ok, ratio, rho, np.int32(rnd)))):
+        eff_rnd = max(0, rnd - 1) if (use_warm and not sym_cpx) else rnd
+        if not bool(jax.device_get(need_more_fn(ok, ratio, rho, np.int32(eff_rnd)))):
             break
-        v_next = _ortho_dist(wh_q)
-        del wh_q
-        for _ in range(max(0, _RSVD_EXTRA_CHUNK - 1)):
-            v_next = _power_step(v_next)
-        wh_q, s, vr, ok, ratio, rho = _extract_and_certify(v_next)
-        del v_next
-    del wh_q
+        wh_prev = wh_q
+        wh_q, s, vr, ok, ratio, rho = _power_and_extract(
+            lambda _wp=wh_prev: (_wp, False), n_extra_steps,
+        )
+        _del_if_owned(wh_prev, wh_q, w, v_init)
+    _del_if_owned(wh_q, w, v_init)
     return finalize_fn(s, vr, ok)
 
 
@@ -2812,6 +3141,7 @@ def _rsvd_adaptive_ladder(
 
 def _randomized_right_singular_vectors(
     W, tau, *, eigh_plan, column_extent, multiplet_tol=1e-6, real_rows=None, max_rank=None,
+    symmetric_complex=False,
 ):
     """Fast deterministic block subspace iteration for top-``r`` right singular vectors.
 
@@ -2819,12 +3149,15 @@ def _randomized_right_singular_vectors(
     ``max_rank`` cap, multiplet closure, synthetic-row zeroing, caller column
     padding, 3D and 4D leading-axis preservation) at ``O(N_mu^2 r)`` instead of
     ``O(N_mu^3)`` dense ``eigh(W^H W)``.  Uses adaptive 4x probe stepping
-    (``128 -> 512 -> ... -> ell_full``), accepting an intermediate rung ONLY when
-    all live rows self-certify their active singular modes + boundary multiplets
-    strictly inside the certified interior with >= 32 guard columns below
-    ``tau * s_max``. Falls back transparently to exact
-    ``distrib_la.right_singular_vectors`` whenever ``max_rank`` is absent, ``n``
-    is small, or the final rung does not certify.
+    (``128 -> 512 -> ... -> ell_full``) with warm-start extension across rungs,
+    accepting an intermediate rung ONLY when all live rows self-certify their
+    active singular modes + boundary multiplets strictly inside the certified
+    interior with >= 32 guard columns below ``tau * s_max``. Falls back
+    transparently to exact ``distrib_la.right_singular_vectors`` whenever
+    ``max_rank`` is absent, ``n`` is small, or the final rung does not certify.
+    When ``symmetric_complex`` is True (or a per-parent boolean mask), strictly
+    verified complex-symmetric ``W^T = W`` slabs use one-sided Takagi stepping
+    with zero ``W^H`` ``ppermute`` transposes.
     """
     mesh = eigh_plan.mesh
     face_mode = is_face_stack(W)
@@ -2832,11 +3165,17 @@ def _randomized_right_singular_vectors(
     n_real = n_batch if real_rows is None else min(n_batch, int(real_rows))
 
     if face_mode and W.ndim in (3, 4) and 0 < n_real < n_batch:
+        sub_sym = (
+            tuple(bool(v) for v in symmetric_complex[:n_real])
+            if isinstance(symmetric_complex, (tuple, list, np.ndarray))
+            else bool(symmetric_complex)
+        )
         return _slice_and_pad_face_real(
             W, n_real,
             lambda w_sub: _randomized_right_singular_vectors(
                 w_sub, tau, eigh_plan=eigh_plan, column_extent=column_extent,
-                multiplet_tol=multiplet_tol, real_rows=None, max_rank=max_rank),
+                multiplet_tol=multiplet_tol, real_rows=None, max_rank=max_rank,
+                symmetric_complex=sub_sym),
             mesh=mesh,
         )
 
@@ -2869,12 +3208,19 @@ def _randomized_right_singular_vectors(
         ladder = _rsvd_adaptive_ladder(n, cap, ell_full, mesh=mesh, face_mode=True)
         plan_budget = getattr(eigh_plan, "budget_bytes", None)
         slicer = None if (W.ndim == 3 and n_flat == 1) else _take_face_slab(mesh, W.ndim)
-        rung_kernels: dict[int, object] = {}
+        rung_kernels: dict[tuple[int, bool], object] = {}
         v_rows: list = []
         spec_rows: list[np.ndarray] = []
         counts_f: list[int] = []
         row_is_fb: list[bool] = []
         sel_rows: list = []
+        sym_per_parent = (
+            tuple(bool(v) for v in symmetric_complex)
+            if isinstance(symmetric_complex, (tuple, list, np.ndarray))
+            else None
+        )
+        sym_scalar = bool(symmetric_complex) if sym_per_parent is None else False
+        s4_stride = int(leading[1]) if W.ndim == 4 else 1
 
         def _release_pair(s_arr, v_arr):
             for arr in (s_arr, v_arr):
@@ -2893,11 +3239,18 @@ def _randomized_right_singular_vectors(
 
         try:
             # Walk one (1, n, n) slab at a time (honoring chunk=1 law and LineSelection.eigh_bytes depth=1):
-            # 1x HBM, independent adaptive rung stopping, zero cross-row power waste, per-row fallback.
+            # 1x HBM, independent adaptive rung stopping with warm-start extension, per-row fallback.
             for i in range(n_flat):
                 slab_i = W if slicer is None else slicer(W, device_index(mesh, i))
+                parent_idx = i // s4_stride
+                sym_i = (
+                    sym_per_parent[parent_idx]
+                    if (sym_per_parent is not None and parent_idx < len(sym_per_parent))
+                    else sym_scalar
+                )
                 need_row_fb = False
                 v_i = None
+                v_prev = None
                 row_spec = None
                 c_i = 0
                 try:
@@ -2912,21 +3265,49 @@ def _randomized_right_singular_vectors(
                             s_dev, v_dev = _rsvd_face_distributed(
                                 slab_i, mesh, n, ell, eigh_plan=eigh_plan,
                                 k_cert=k_cert, cert_floor=cert_floor,
+                                symmetric_complex=sym_i, v_init=v_prev,
                             )
                         else:
-                            kern = rung_kernels.get(rung_idx)
+                            k_key = (rung_idx, sym_i)
+                            kern = rung_kernels.get(k_key)
                             if kern is None:
-                                kern = _rsvd_face_kernel(
-                                    mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor,
-                                )
-                                rung_kernels[rung_idx] = kern
-                            s_dev, v_dev = kern(slab_i)
+                                kern_kw = {"k_cert": k_cert, "cert_floor": cert_floor}
+                                if sym_i:
+                                    kern_kw["symmetric_complex"] = True
+                                kern = _rsvd_face_kernel(mesh, n, ell, **kern_kw)
+                                rung_kernels[k_key] = kern
+                            if (
+                                v_prev is not None
+                                and int(v_prev.shape[-1]) < int(ell)
+                                and hasattr(kern, "call_warm")
+                            ):
+                                seed_w = _rsvd_face_warm_seed(
+                                    mesh, n, int(v_prev.shape[-1]), int(ell),
+                                )(v_prev)
+                                if isinstance(v_prev, jax.Array) and not v_prev.is_deleted():
+                                    v_prev.delete()
+                                v_prev = None
+                                try:
+                                    s_dev, v_dev = kern.call_warm(slab_i, seed_w)
+                                finally:
+                                    if isinstance(seed_w, jax.Array) and not seed_w.is_deleted():
+                                        seed_w.delete()
+                            else:
+                                s_dev, v_dev = kern(slab_i)
+                        if v_prev is not None and v_prev is not v_dev:
+                            if isinstance(v_prev, jax.Array) and not v_prev.is_deleted():
+                                v_prev.delete()
+                            v_prev = None
                         s_host_1 = np.asarray(jax.device_get(s_dev), dtype=np.float64)
                         if not np.all(np.isfinite(s_host_1)):
-                            _release_pair(s_dev, v_dev)
+                            if isinstance(s_dev, jax.Array) and not s_dev.is_deleted():
+                                s_dev.delete()
                             if is_final:
+                                _release_pair(None, v_dev)
                                 need_row_fb = True
                                 break
+                            # Preserve finite subspace from rung ell_0 to warm-start rung ell_1 > ell_0.
+                            v_prev = v_dev
                             continue
                         row = s_host_1[0]
                         if row[0] <= 0.0:
@@ -2951,11 +3332,19 @@ def _randomized_right_singular_vectors(
                                 s_dev.delete()
                             v_i, row_spec, c_i = v_dev, row, int(c)
                             break
-                        _release_pair(s_dev, v_dev)
+                        if isinstance(s_dev, jax.Array) and not s_dev.is_deleted():
+                            s_dev.delete()
                         if is_final:
+                            _release_pair(None, v_dev)
                             need_row_fb = True
                             break
+                        # Keep converged rung ell_0 subspace to warm-start rung ell_1 > ell_0.
+                        v_prev = v_dev
                     if need_row_fb or v_i is None or row_spec is None:
+                        if v_prev is not None and v_prev is not v_i:
+                            if isinstance(v_prev, jax.Array) and not v_prev.is_deleted():
+                                v_prev.delete()
+                            v_prev = None
                         if n_flat == 1:
                             _cleanup_face()
                             return fallback()
@@ -2974,6 +3363,8 @@ def _randomized_right_singular_vectors(
                         counts_f.append(c_i)
                         row_is_fb.append(False)
                 finally:
+                    if v_prev is not None and v_prev is not v_i and isinstance(v_prev, jax.Array) and not v_prev.is_deleted():
+                        v_prev.delete()
                     if slab_i is not W and isinstance(slab_i, jax.Array) and not slab_i.is_deleted():
                         slab_i.delete()
 
@@ -3147,7 +3538,8 @@ def _randomized_right_singular_vectors(
     return q_out, spectra
 
 
-def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_extent, logical_n):
+def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_extent, logical_n,
+            symmetric_complex=False):
     """Directions of every ``kind`` entry, one batched service call over [parent x sample].
 
     Line supports take the right singular vectors of W above the relative cutoff,
@@ -3170,7 +3562,8 @@ def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_exten
     if kind == "line":
         return _randomized_right_singular_vectors(
             stack, recipe["direction_cutoff"], eigh_plan=eigh_plan, column_extent=column_extent,
-            multiplet_tol=tol, real_rows=spectral_rows, max_rank=recipe.get("line_direction_cap"))
+            multiplet_tol=tol, real_rows=spectral_rows, max_rank=recipe.get("line_direction_cap"),
+            symmetric_complex=symmetric_complex)
     width = min(logical_n, max(1, int(recipe["imaginary_width"])))
     return leading_response_directions(
         stack, width, eigh_plan=eigh_plan, column_extent=column_extent,
@@ -3296,8 +3689,11 @@ def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
     z = _sample_point(recipe, sid)
     if z.real == 0:
         raise ValueError(f"GATE tangential_line_panel: sample {sid} lies on the imaginary axis; it stays dense")
+    # Never permit complex-symmetric shortcut on ordered (broken-TRS / vertex) routes.
+    sym_cpx = False if ordered else symmetric_complex
     q_all, values = _select(k, W, entries[:1], "line", {sid: 0}, recipe, real=real, eigh_plan=eigh_plan,
-                            column_extent=column_extent, logical_n=logical_n)
+                            column_extent=column_extent, logical_n=logical_n,
+                            symmetric_complex=sym_cpx)
     if W.ndim == 3:
         direction, widths = q_all, tuple(int(row.size) for row in values)
     else:
@@ -3371,7 +3767,8 @@ class LineSelection:
     (``line_selection_room``: what the selection's admission leaves).
     """
 
-    def __init__(self, families, block, *, mesh_xy, ordered, execution, nq, eigh_backend, room=None):
+    def __init__(self, families, block, *, mesh_xy, ordered, execution, nq, eigh_backend, room=None,
+                 symmetric_complex: bool = False):
         from gw.tangential_capacity import constructor_eigenplan
         if execution == "face" and room is None:
             raise ValueError("GATE tangential_line_room: got: a face line selection with no room; "
@@ -3380,6 +3777,8 @@ class LineSelection:
         self.room = room
         self.families, self.block, self.mesh = families, block, mesh_xy
         self.ordered, self.execution, self.nq = bool(ordered), execution, int(nq)
+        # Complex-symmetric W^T = W holds strictly for TRS-even (not ordered) TRIM charge parents.
+        self.symmetric_complex = (not self.ordered) and bool(symmetric_complex)
         self.extent = port_extent(mesh_xy)
         self.to_face = selection_layout(mesh_xy, execution, self.nq)[2]
         self.plans = {f["name"]: constructor_eigenplan(mesh_xy, f["rows"], execution, room=room,
@@ -3436,7 +3835,8 @@ class LineSelection:
             lines[family["name"]] = line_sample_states(
                 W, dW, family["recipe"], sid=sid, ordered=self.ordered,
                 real=eff_real, mesh_xy=self.mesh, eigh_plan=self.plans[family["name"]],
-                column_extent=self.extent, logical_n=family["logical_n"])
+                column_extent=self.extent, logical_n=family["logical_n"],
+                symmetric_complex=self.symmetric_complex)
             del W, dW
         if rectangles is not None:
             for family in self.families:
@@ -3491,7 +3891,13 @@ class LineSelection:
                     room_bytes=getattr(self.plans[family["name"]], "budget_bytes", None),
                 ):
                     continue
-                fn = _rsvd_face_kernel(self.mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor)
+                if self.symmetric_complex:
+                    fn = _rsvd_face_kernel(
+                        self.mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor,
+                        symmetric_complex=True,
+                    )
+                else:
+                    fn = _rsvd_face_kernel(self.mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor)
                 sh = NamedSharding(self.mesh, P(None, "x", "y"))
                 f = _compile_ahead_once(fn, S((1, n, n), jnp.complex128, sharding=sh))
                 if f is not None:
@@ -3553,7 +3959,8 @@ class LineSelection:
         return out
 
 
-def charge_line_selection(meta, *, mesh_xy, ordered, execution, nq, eigh_backend, room=None):
+def charge_line_selection(meta, *, mesh_xy, ordered, execution, nq, eigh_backend, room=None,
+                          symmetric_complex: bool | None = None):
     """The charge bank's one family: the packed centroid operator, its padding zeroed.
 
     Zeroing the padded centroid rows and columns is the reader's round trip
@@ -3562,12 +3969,24 @@ def charge_line_selection(meta, *, mesh_xy, ordered, execution, nq, eigh_backend
     basis = meta.mu_basis
     mask = _padding_mask(mesh_xy, tuple(bool(v) for v in np.asarray(basis.active_mask)))
     move, _, _ = selection_layout(mesh_xy, execution, int(nq))
+    if symmetric_complex is None:
+        # Every q-point on a grid with nkx, nky, nkz in {1, 2} satisfies q = -q (TRIM);
+        # together with measured TRS (ordered=False), W_q(z)^T = W_q(z) holds strictly.
+        all_trim = all(
+            isinstance(getattr(meta, ax, None), (int, np.integer))
+            and not isinstance(getattr(meta, ax, None), bool)
+            and int(getattr(meta, ax)) in (1, 2)
+            for ax in ("nkx", "nky", "nkz")
+        )
+        sym_cpx = (not bool(ordered)) and all_trim
+    else:
+        sym_cpx = (not bool(ordered)) and bool(symmetric_complex)
     # The one-sample stack [B, n, n] itself (no sample axis, so no copy of it; ``_select``).
     return LineSelection([dict(name="charge", index=0, recipe=meta.tangential_recipe,
                                logical_n=int(meta.n_rmu), rows=int(basis.n_packed), cross=False)],
                          lambda value, _: move(mask(value)),
                          mesh_xy=mesh_xy, ordered=ordered, execution=execution, nq=nq,
-                         eigh_backend=eigh_backend, room=room)
+                         eigh_backend=eigh_backend, room=room, symmetric_complex=sym_cpx)
 
 
 @lru_cache(maxsize=None)
