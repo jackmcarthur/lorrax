@@ -1925,7 +1925,7 @@ def _rsvd_batch_kernel_impl(
         v_init = jnp.broadcast_to(v0[None], (local_b, n, ell))
         eye2 = jnp.eye(2 * ell, dtype=jnp.complex128)
         m_krylov = q_blocks * ell
-        eye_m = jnp.eye(m_krylov, dtype=jnp.complex128)
+        eye_2m = jnp.eye(2 * m_krylov, dtype=jnp.complex128)
         sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
 
         def _krylov_round(v_in):
@@ -1967,22 +1967,24 @@ def _rsvd_batch_kernel_impl(
             _, bh, _ = jax.lax.fori_loop(
                 jnp.int32(1), jnp.int32(q_blocks), _krylov_step, (u_buf, z_buf, z0)
             )
-            gram = jnp.matmul(jnp.conj(jnp.swapaxes(bh, -1, -2)), bh)
-            gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
-            dead = jnp.all(gram == 0, axis=-1)
-            diag_g = jnp.diagonal(gram, axis1=-2, axis2=-1)
-            scale = jnp.max(jnp.abs(diag_g), axis=-1)
-            scale = jnp.where(scale > 0.0, scale, 1.0)
-            sent = -scale[:, None] * (
-                0.25 + 0.5 * jnp.arange(m_krylov, dtype=jnp.float64)[None, :] / m_krylov
+            # Extract top-ell left singular vectors of bh via QR + Jordan-Wielandt dilation on R
+            # (zero bh^H bh Gram squaring, so O(eps * kappa^2) noise never corrupts small modes).
+            qb, rb = distrib_la.batched_chol_qr2(bh, return_r=True)
+            dil_b = jnp.zeros((local_b, 2 * m_krylov, 2 * m_krylov), dtype=jnp.complex128)
+            dil_b = dil_b.at[:, :m_krylov, m_krylov:].set(rb)
+            dil_b = dil_b.at[:, m_krylov:, :m_krylov].set(jnp.conj(jnp.swapaxes(rb, -1, -2)))
+            dil_b = _guard_dilation_zero_rows(dil_b, rb)
+            dil_b = jnp.where(live[:, None, None], dil_b, eye_2m[None])
+            w_b, evec_b = distrib_la.checked_local_eigh(dil_b)
+            w_b_top = w_b[:, ::-1][:, :ell]
+            pos_b = w_b_top > 0.0
+            u_rb = jnp.where(
+                pos_b[:, None, :],
+                sqrt2 * evec_b[:, :m_krylov, ::-1][:, :, :ell],
+                0.0,
             )
-            idx_m = jnp.arange(m_krylov)
-            gram = gram.at[:, idx_m, idx_m].set(jnp.where(dead, sent.astype(gram.dtype), diag_g))
-            gram = jnp.where(live[:, None, None], gram, eye_m[None])
-            _, evec_m = distrib_la.checked_local_eigh(gram)
-            e_top = evec_m[:, :, ::-1][:, :, :ell]
-            v_cand = distrib_la.batched_chol_qr2(jnp.matmul(bh, e_top), return_r=False)
-            # One QR polish step eliminates O(eps * kappa^2) Gram squaring on small singular modes.
+            v_cand = distrib_la.batched_chol_qr2(jnp.matmul(qb, u_rb), return_r=False)
+            # One QR polish step contracts residual tail error by an extra W^H W factor without squaring.
             u_pol = distrib_la.batched_chol_qr2(act(v_cand), return_r=False)
             return distrib_la.batched_chol_qr2(act_h(u_pol), return_r=False)
 
@@ -2029,7 +2031,7 @@ def _rsvd_batch_kernel_impl(
             )
 
         def _loop_body(carry):
-            wh_or_v, _, _, _, _, _, it = carry
+            wh_or_v, s_prev, v_prev, ok_prev, ratio_prev, rho_prev, it = carry
             v_seed = jax.lax.cond(
                 it == jnp.int32(0),
                 lambda x: x,
@@ -2038,7 +2040,17 @@ def _rsvd_batch_kernel_impl(
             )
             v_cand = _krylov_round(v_seed)
             wh_qc, s_c, v_r, ok_c, ratio_c, rho_c = _extract_and_certify(v_cand, live)
-            return wh_qc, s_c, v_r, ok_c, ratio_c, rho_c, it + jnp.int32(1)
+            # Freeze already-converged rows so later polish rounds never overwrite them.
+            keep_old = ok_prev & (it > jnp.int32(0))
+            return (
+                jnp.where(keep_old[:, None, None], wh_or_v, wh_qc),
+                jnp.where(keep_old[:, None], s_prev, s_c),
+                jnp.where(keep_old[:, None, None], v_prev, v_r),
+                jnp.where(keep_old, ok_prev, ok_c),
+                jnp.where(keep_old, ratio_prev, ratio_c),
+                jnp.where(keep_old, rho_prev, rho_c),
+                it + jnp.int32(1),
+            )
 
         init_carry = (
             v_init,

@@ -233,25 +233,15 @@ def tangential_coulomb_roots_resident_peak(
 def tangential_stage4_ritz_1q_ws(mu: int, px: int, py: int) -> tuple[int, float]:
     """Shared Stage 4 (tangential pole fit) ``(r_est, ritz_1q_ws)`` per-rank bytes.
 
-    The fit's peak is the assembly of G and H on R kept directions, about 6 R^2 + 4 N_mu R complex
-    numbers over the mesh. R is known only after the frequency sweep: 1.9 N_mu at 28368 points, 3 N_mu
-    at 3000. The estimate takes 2.1 N_mu, 35 matrices of N_mu^2.
+    Smooth, strictly monotone formula across all ``mu >= 1``: the fit's peak is the assembly
+    of ``G`` and ``H`` on ``r_est = max(1, round(2.1 * mu))`` kept directions, taking
+    ``6 * r_est^2 + 4 * mu * r_est`` complex128 entries over the mesh plus 32 MiB overhead.
     """
     mu_i = max(1, int(mu))
     px_i, py_i = max(1, int(px)), max(1, int(py))
     ranks = px_i * py_i
-    if mu_i >= 4096:
-        r_est = int(2.1 * mu_i)
-        return r_est, 16.0 * float(6 * r_est * r_est + 4 * mu_i * r_est) / float(ranks)
-    m_bytes = 16.0 * float(mu_i) * float(mu_i) / float(ranks)
-    r_est = (
-        mu_i if mu_i <= 256
-        else min(mu_i, max(64, (mu_i // 4 // max(px_i, py_i)) * max(px_i, py_i)))
-    )
-    r_est = max(1, int(r_est))
-    ritz_1q_ws = float((4 * r_est * r_est + 2 * mu_i * r_est) * 16) / float(ranks) + float(32 << 20)
-    if mu_i > 256:
-        ritz_1q_ws = max(ritz_1q_ws, 4.0 * m_bytes)
+    r_est = max(1, int(round(2.1 * mu_i)))
+    ritz_1q_ws = 16.0 * float(6 * r_est * r_est + 4 * mu_i * r_est) / float(ranks) + float(32 << 20)
     return r_est, float(ritz_1q_ws)
 
 

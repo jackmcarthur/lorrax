@@ -789,6 +789,9 @@ def test_w29_3_choose_sigma_pole_slabs_tangential_fast_path_and_tight(monkeypatc
     monkeypatch.setattr(distrib_la, "mesh_platform", lambda _m: "CUDA")
     monkeypatch.setattr(fft_helpers, "kconv_backend", lambda _m, _kg: "mathdx")
     monkeypatch.setattr(ffi_fft, "rocm_kbox_target", lambda _m, _kg, _op, _ns: None)
+    monkeypatch.setattr(
+        ffi_fft, "_optin_smem_bytes", lambda *a, **k: ffi_fft._ANALYTICAL_DEFAULT_OPTIN_SMEM
+    )
 
     # (b) MoS2 4x4 Resident (63.4 GB): returns None -> untouched 1x1 axis fast path!
     assert choose_sigma_pole_slabs(

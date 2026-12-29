@@ -654,7 +654,11 @@ def _face_reduce_even_compact(
     """
     from contextlib import nullcontext
     from functools import partial
-    from common.host_spill import restore_tree_from_host, safe_delete, spill_tree_to_host
+    import math
+    import distrib_la
+    from common.host_spill import (
+        release_spill_tree, restore_tree_from_host, safe_delete, spill_tree_to_host,
+    )
     from gw.tangential_execution import _even_stage_programs, _hermitian_stack, _run_stages
     from gw.tangential_local import pack_panels
     from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
@@ -697,13 +701,54 @@ def _face_reduce_even_compact(
 
     gram_plan, ritz_plan = eigh_plans
     with timing.section("decoupled.eigh_gram"):
-        # The eigenproblem of G needs G alone: H and the outputs wait on the host, and its symmetrized
-        # copy replaces G.
-        parked = spill_tree_to_host({k: stage.pop(k) for k in ("h_eq", "output_eq", "g_inf") if k in stage})
-        stage["g_eq"] = _hermitian_stack(mesh)(stage["g_eq"])
-        with priced(0, gram_plan, stage["g_eq"]):
-            gamma, u = gram_plan.batched(stage["g_eq"], cut=cut)
-        stage.update(restore_tree_from_host(parked))
+        # Zero-tax Tier-1 mandate: park {h_eq, output_eq, g_inf} on host ONLY when
+        # keeping them resident alongside symmetrized g_eq + eigh_gram exceeds live room.
+        park_keys = tuple(k for k in ("h_eq", "output_eq", "g_inf") if k in stage)
+        need_park = False
+        if park_keys and distrib_la.mesh_platform(mesh) != "CPU":
+            from lxkit import memory as _lx_mem
+
+            def _arr_shard_bytes(a) -> int:
+                sh = getattr(a, "sharding", None)
+                if sh is not None and hasattr(sh, "shard_shape"):
+                    return int(math.prod(int(d) for d in sh.shard_shape(a.shape)) * int(a.dtype.itemsize))
+                return int(math.prod(int(d) for d in a.shape) * int(a.dtype.itemsize))
+
+            g_arr = stage["g_eq"]
+            g_copy_b = _arr_shard_bytes(g_arr)
+            eigh_need_b = int(
+                distrib_la.eigh_stack_bytes(gram_plan, g_arr.shape, g_arr.dtype, phase="first")
+            )
+            if "budget" in _lx_mem.run():
+                live_room = int(_lx_mem.room(bucketed=False))
+                need_park = (g_copy_b + eigh_need_b) > int(0.90 * live_room)
+            else:
+                from common.gpu_utils import device_budget_bytes
+                park_b = sum(_arr_shard_bytes(stage[k]) for k in park_keys)
+                dev_budget = float(device_budget_bytes())
+                need_park = (
+                    dev_budget > 0.0
+                    and (park_b + 2 * g_copy_b + eigh_need_b) > int(0.85 * dev_budget)
+                )
+        parked = (
+            spill_tree_to_host({k: stage.pop(k) for k in park_keys})
+            if need_park else None
+        )
+        restored = False
+        try:
+            g_old = stage["g_eq"]
+            g_sym = _hermitian_stack(mesh)(g_old)
+            stage["g_eq"] = g_sym
+            if g_sym is not g_old:
+                safe_delete(g_old)
+            with priced(0, gram_plan, stage["g_eq"]):
+                gamma, u = gram_plan.batched(stage["g_eq"], cut=cut)
+            if parked is not None:
+                stage.update(restore_tree_from_host(parked))
+                restored = True
+        finally:
+            if parked is not None and not restored:
+                release_spill_tree(parked)
 
     base_width = compact_ritz_carrier(
         mesh, side, side, keep_budget=kb, carrier=carr, min_side=side + 1,

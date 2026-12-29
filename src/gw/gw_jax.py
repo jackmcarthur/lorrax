@@ -1376,6 +1376,11 @@ def _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_res
 class _ForcesWritten(Exception):
     """``forces_only``: the force files are complete, the run ends here."""
 
+    def __init__(self, *, V_q=None, isdf=None):
+        super().__init__()
+        self.V_q = V_q
+        self.isdf = isdf
+
 
 def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, mesh_xy,
                            occupation_state):
@@ -1407,7 +1412,12 @@ def _screen_with_band_tail(screen, V_q, isdf, *, config, meta, sym, wfn, wfns, m
                    zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy)
         if config.forces.only:
             _close_hl_zeta_source(isdf)
-            raise _ForcesWritten
+            if V_q is not None:
+                from common import collectives as _coll
+                _coll.release_host_spill(getattr(V_q, "values", V_q))
+            if hasattr(isdf, "V_qmunu"):
+                isdf.V_qmunu = None
+            raise _ForcesWritten(V_q=V_q, isdf=isdf)
     tail = build_band_tail(
         wfns, wfn, meta, config, sym=sym, V_q=V_q,
         zeta_source=getattr(isdf, "hl_zeta_source", None), mesh_xy=mesh_xy,
@@ -2653,10 +2663,74 @@ def _report_end(report, wall) -> None:
     report.warnings()
 
 
-def _finish_after_forces(_pre_main, _t_main, meta, print0, report) -> int:
+def _forces_file_rows(*, args, config, input_dir, tensors_filename, report):
+    """Produce the report file table for a ``forces_only`` run (rank 0 only)."""
+    from common.collectives import _rank_local_io, process_rank
+    if process_rank() != 0:
+        return []
+    with _rank_local_io():
+        rows = []
+        if args is not None and getattr(args, "input", None):
+            rows.append(("input deck", "read", args.input))
+        paths = getattr(config, "paths", None) if config is not None else None
+        if paths is not None:
+            if getattr(paths, "wfn_file", None):
+                rows.append(("DFT wavefunctions", "read", paths.wfn_file))
+            if getattr(paths, "centroids_file", None):
+                rows.append(("ISDF interp. points", "read", paths.centroids_file))
+        base_dir = (
+            str(input_dir)
+            if input_dir
+            else (str(getattr(config, "input_dir", None) or ".") if config is not None else ".")
+        )
+        if tensors_filename and os.path.exists(tensors_filename):
+            rows.append((
+                "ISDF interactions (V, W0)",
+                "read" if (config is not None and getattr(config, "restart", False)) else "written",
+                tensors_filename,
+            ))
+        forces_cfg = getattr(config, "forces", None) if config is not None else None
+        rpa_path = os.path.join(base_dir, "rpa_forces.dat")
+        if (forces_cfg is not None and bool(getattr(forces_cfg, "rpa", False))) or os.path.exists(rpa_path):
+            rows.append((
+                "RPA ground-state forces",
+                "written" if os.path.exists(rpa_path) else "absent",
+                rpa_path,
+            ))
+        dens_path = os.path.join(base_dir, "gw_density_forces.dat")
+        if (forces_cfg is not None and bool(getattr(forces_cfg, "density_file", ""))) or os.path.exists(dens_path):
+            rows.append((
+                "GW carrier/exciton forces",
+                "written" if os.path.exists(dens_path) else "absent",
+                dens_path,
+            ))
+        if report is not None and getattr(report, "path", None):
+            rows.append(("calculation report", "written", report.path))
+        return rows
+
+
+def _finish_after_forces(
+    _pre_main, _t_main, meta, print0, report, *,
+    args=None, config=None, input_dir=None, tensors_filename=None,
+    V_q=None, isdf=None,
+) -> int:
     """The end of a run with ``forces_only``."""
+    if V_q is not None:
+        from common import collectives as _coll
+        _coll.release_host_spill(getattr(V_q, "values", V_q))
+    if isdf is not None and hasattr(isdf, "V_qmunu"):
+        if isdf.V_qmunu is not None and isdf.V_qmunu is not V_q:
+            from common import collectives as _coll
+            _coll.release_host_spill(getattr(isdf.V_qmunu, "values", isdf.V_qmunu))
+        isdf.V_qmunu = None
     wall = _close_timing(_pre_main, _t_main, meta, print0, report=report)
     _report_end(report, wall)
+    if args is not None or config is not None or input_dir is not None:
+        _force_rows = _forces_file_rows(
+            args=args, config=config, input_dir=input_dir,
+            tensors_filename=tensors_filename, report=report,
+        )
+        report.files(_force_rows)
     report.finish(wall=wall)
     return 0
 
@@ -2895,6 +2969,13 @@ def _report_file_rows_rank0(args, config, input_dir, report, sigma_omega_h5_path
         _cd_p = os.path.join(input_dir, _cd_name)
         if os.path.exists(_cd_p):
             _file_rows.append((_cd_role, "written", _cd_p))
+    for _force_role, _force_name in (
+        ("RPA ground-state forces", "rpa_forces.dat"),
+        ("GW carrier/exciton forces", "gw_density_forces.dat"),
+    ):
+        _force_p = os.path.join(input_dir, _force_name)
+        if os.path.exists(_force_p):
+            _file_rows.append((_force_role, "written", _force_p))
     if config.paths.centroids_file_current and (
             os.path.realpath(str(config.paths.centroids_file_current))
             != os.path.realpath(str(config.paths.centroids_file))):
@@ -3384,8 +3465,12 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		        "still inside its write transaction is not a usable run")
 		report.finish(wall=_wall)
 		return 0
-	except _ForcesWritten:
-		return _finish_after_forces(_pre_main, _t_main, meta, print0, report)
+	except _ForcesWritten as _fw:
+		return _finish_after_forces(
+			_pre_main, _t_main, meta, print0, report,
+			args=args, config=config, input_dir=input_dir,
+			tensors_filename=tensors_filename, V_q=_fw.V_q, isdf=_fw.isdf,
+		)
 	finally:
 		wfn.close()
 

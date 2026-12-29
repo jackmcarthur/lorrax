@@ -1033,3 +1033,151 @@ def test_fft_pkg_version_cache_honors_monkeypatch_without_raw_id(monkeypatch):
     assert F._pkg_version_cached("numpy") == "stub-2"
     assert calls == ["numpy", "numpy"]
     assert all(isinstance(k[1], tuple) for k in F._PKG_VERSION_CACHE)
+
+
+# ===========================================================================
+# Band-tail orbital_tables_rbox & forces_plan parity, forces_only, monotonicity
+# ===========================================================================
+
+
+def test_band_tail_orbital_tables_rbox_and_forces_plan_monotonicity():
+    """band_tail_plan includes the O(N_r) orbital_tables_rbox accumulator (640*n_sets*n_r,
+    2x under spatial sym); forces_plan prices persistent pools, all 4 sub-stages, host peak,
+    strong-scaling monotonicity, and forces_only stage skipping."""
+    from common.memory_plan import build_gw_memory_plan
+    from gw.production_report import memory_budget_table_lines
+    from gw.stage_inventory import Deck, band_tail_plan, forces_plan
+
+    # 1. band_tail_plan: exact 640 * n_sets * n_r (7.68 GB at 6M pts, n_sets=2; 2x spatial sym).
+    d_bt_1 = Deck(
+        nk=1, n_parent=1, nq=1, ns=1, nb=64, nb_qp=16, ng=20000, ng_zeta=20000,
+        fft=(200, 200, 150), nmu=2048, kgrid=(1, 1, 1),
+        compute_mode="tangential", band_tail_sets=1,
+    )
+    d_bt_2 = Deck(**{**d_bt_1.__dict__, "band_tail_sets": 2})
+    d_bt_sym = Deck(
+        nk=64, n_parent=10, nq=10, ns=1, nb=64, nb_qp=16, ng=20000, ng_zeta=20000,
+        fft=(200, 200, 150), nmu=2048, kgrid=(4, 4, 4),
+        compute_mode="tangential", band_tail_sets=2,
+    )
+    est1 = band_tail_plan(d_bt_1, 16, budget_bytes=63.4e9)
+    est2 = band_tail_plan(d_bt_2, 16, budget_bytes=63.4e9)
+    est_sym = band_tail_plan(d_bt_sym, 16, budget_bytes=63.4e9)
+    assert est1["orbital_tables_rbox_bytes"] == pytest.approx(640.0 * 1.0 * 6_000_000.0)
+    assert est2["orbital_tables_rbox_bytes"] == pytest.approx(640.0 * 2.0 * 6_000_000.0)
+    assert est_sym["need_spatial_sym"] is True
+    assert est_sym["orbital_tables_rbox_bytes"] == pytest.approx(2.0 * 640.0 * 2.0 * 6_000_000.0)
+    assert est2["s1_hbm_bytes"] >= est2["orbital_tables_rbox_bytes"]
+    assert est_sym["s1_hbm_bytes"] >= est_sym["orbital_tables_rbox_bytes"]
+    # Monotonicity in P for band_tail_plan.
+    prev_bt = float("inf")
+    for p_r in (4, 16, 64):
+        cur = band_tail_plan(d_bt_2, p_r, budget_bytes=63.4e9)["hbm_bytes"]
+        assert cur <= prev_bt + 1e-6
+        prev_bt = cur
+
+    # 2. forces_plan: exact Stack pool counts, 4 sub-stages, host peak composition.
+    d_gs = Deck(
+        nk=8, n_parent=4, nq=4, ns=1, nb=128, nb_qp=32, ng=12000, ng_zeta=12000,
+        fft=(48, 48, 48), nmu=2048, kgrid=(2, 2, 2),
+        compute_mode="tangential", band_tail_sets=1,
+        forces_rpa=True, forces_carriers=False, forces_only=True, force_frequencies=16,
+    )
+    d_car = Deck(**{**d_gs.__dict__, "forces_carriers": True})
+    fp_gs = forces_plan(d_gs, 4, budget_bytes=32.0e9, host_budget_bytes=60.0e9)
+    fp_car = forces_plan(d_car, 4, budget_bytes=32.0e9, host_budget_bytes=60.0e9)
+    qm_eff = 8.0 * 4 * 2048 * 2048 / 4.0  # real TRIM (kgrid <= 2 -> float64)
+    assert fp_gs["n_stacks"] == 2 * fp_gs["n_tau"] + 18
+    assert fp_gs["stack_pool_bytes"] == pytest.approx(fp_gs["n_stacks"] * qm_eff)
+    assert fp_car["n_stacks"] == 2 * fp_car["n_tau"] + 2 * fp_car["n_line"] + 37
+    assert fp_car["stack_pool_bytes"] == pytest.approx(fp_car["n_stacks"] * qm_eff)
+    assert fp_car["stack_pool_bytes"] > fp_gs["stack_pool_bytes"]
+    assert set(fp_gs["substages"].keys()) == {
+        "forces.orbitals", "forces.matrices", "forces.bands", "forces.closure",
+    }
+    assert fp_gs["hbm_bytes"] == pytest.approx(max(fp_gs["substages"].values()))
+    assert fp_gs["host_bytes"] == pytest.approx(
+        fp_gs["spilled_stacks_host_bytes"] + fp_gs["fields_aside_host_bytes"] + fp_gs["z_host_bytes"]
+    )
+    assert fp_gs["fields_dev_bytes"] > 0.0 and fp_gs["orbitals_dev_bytes"] > 0.0
+
+    # Frequency-count monotonicity.
+    prev_pool = -1.0
+    for nf in (8, 16, 32, 64):
+        d_f = Deck(**{**d_gs.__dict__, "force_frequencies": nf})
+        pool_f = forces_plan(d_f, 4, budget_bytes=32.0e9)["stack_pool_bytes"]
+        assert pool_f >= prev_pool
+        prev_pool = pool_f
+
+    # Strong-scaling monotonicity for forces_plan (for_min_p=True minimum floor).
+    for dk in (d_gs, d_car):
+        prev_hbm = float("inf")
+        for p_r in (4, 16, 64):
+            cur_hbm = forces_plan(dk, p_r, budget_bytes=32.0e9, for_min_p=True)["hbm_bytes"]
+            assert cur_hbm <= prev_hbm + 1e-6
+            prev_hbm = cur_hbm
+
+    # 3. memory_plan & production_report: forces_only skips downstream W / Pole fit / Sigma / QP.
+    kw = dict(
+        nk=8, n_parent=4, nq_irr=4, nb_sigma=32, nb_chi=128, n_mu=2048, nspinor=1,
+        mesh_shape=(2, 2), budget_bytes=32.0e9, limit_bytes=36.0e9, total_bytes=40.0e9,
+        backend="CUDA", ngkmax=12000, ng_zeta=12000, fft_grid=(48, 48, 48), kgrid=(2, 2, 2),
+        compute_mode="tangential", n_pole=8, band_tail_sets=1, streamed_bank_samples=24,
+    )
+    p_only = build_gw_memory_plan(**kw, forces_rpa=True, forces_only=True, force_frequencies=16)
+    p_both = build_gw_memory_plan(**kw, forces_rpa=True, forces_carriers=True, forces_only=False)
+    only_names = [s.name for s in p_only.stages]
+    assert len(only_names) == 3
+    assert any("Forces (RPA)" in n for n in only_names)
+    assert not any("Screening" in n or "Pole fit" in n or "Sigma" in n or "QP Hamiltonian" in n or "Band tail" in n for n in only_names)
+    assert p_only.scratch_disk_bytes is None  # no tangential bank scratch when forces_only=True
+    both_names = [s.name for s in p_both.stages]
+    assert any("Forces (RPA + carriers)" in n for n in both_names)
+    assert any("Screening" in n for n in both_names)
+    assert any("Self-energy Sigma" in n for n in both_names)
+
+    lines_only, routes_only = memory_budget_table_lines(
+        nk=8, nq_irr=4, nb_sigma=32, nb_chi=128, n_mu=2048, nspinor=1,
+        mesh_shape=(2, 2), budget_bytes=32.0e9, platform="CUDA",
+        ngkmax=12000, ng_zeta=12000, n_parent=4, fft_grid=(48, 48, 48), kgrid=(2, 2, 2),
+        compute_mode="tangential", n_pole=8, band_tail_sets=1,
+        forces_rpa=True, forces_only=True, force_frequencies=16,
+    )
+    txt_only = "\n".join(lines_only)
+    assert "Forces (RPA)" in txt_only
+    assert "Self-energy Sigma" not in txt_only
+    assert any(r["stage"] == "forces" for r in routes_only)
+
+
+def test_pole_fit_mu_monotonicity_no_4096_cliff():
+    """tangential_stage4_ritz_1q_ws and Stage-4 build_gw_memory_plan are smoothly monotone
+    across mu = 256 and mu = 4096 (no discontinuous 30.1x cliff)."""
+    from common.memory_plan import build_gw_memory_plan
+    from gw.screening import tangential_stage4_ritz_1q_ws
+
+    mus = (64, 128, 255, 256, 257, 1024, 4095, 4096, 4097, 8192)
+    prev_r, prev_ws = 0, 0.0
+    ws_by_mu = {}
+    for mu_v in mus:
+        r_v, ws_v = tangential_stage4_ritz_1q_ws(mu_v, 2, 2)
+        assert r_v > prev_r and ws_v > prev_ws
+        prev_r, prev_ws = r_v, ws_v
+        ws_by_mu[mu_v] = ws_v
+    assert ws_by_mu[257] / ws_by_mu[256] < 1.05
+    assert ws_by_mu[4096] / ws_by_mu[4095] < 1.05
+    assert ws_by_mu[4097] / ws_by_mu[4096] < 1.05
+
+    def _s4_peak(mu_v: int) -> float:
+        p = build_gw_memory_plan(
+            nk=8, n_parent=4, nq_irr=4, nb_sigma=32, nb_chi=128, n_mu=mu_v, nspinor=1,
+            mesh_shape=(2, 2), budget_bytes=63.4e9, limit_bytes=72.0e9, total_bytes=80.0e9,
+            linalg="distributed", backend="CUDA", ngkmax=8000, ng_zeta=8000,
+            fft_grid=(32, 32, 32), kgrid=(2, 2, 2), compute_mode="tangential", n_pole=8,
+        )
+        return next(s.peak_bytes for s in p.stages if s.name == "4. Pole fit W(q,omega)")
+
+    s4_4095, s4_4096 = _s4_peak(4095), _s4_peak(4096)
+    assert s4_4096 >= s4_4095
+    assert s4_4096 / s4_4095 < 1.05
+
+

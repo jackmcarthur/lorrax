@@ -108,7 +108,9 @@ class Deck:
     written to the ISDF tensor file.  ``write_zeta_file``: whether ``tmp/zeta_q.h5`` is
     written (post-W21 ``af81f6017`` can skip it while retaining the tensor file).
     ``ng_zeta``: ζ(G) sphere G-count (``None`` falls back to ``ng``).
-    ``band_tail_sets``: orbital sets of the band tail (0: off, 1: W, 2: W and Σ_c)."""
+    ``band_tail_sets``: orbital sets of the band tail (0: off, 1: W, 2: W and Σ_c).
+    ``forces_rpa`` / ``forces_carriers`` / ``forces_only`` / ``force_frequencies``:
+    analytic RPA and carrier/exciton force pass controls (:mod:`gw.forces`)."""
     nk: int
     n_parent: int
     nq: int
@@ -133,6 +135,10 @@ class Deck:
     nb_zeta_left: int | None = None
     bispinor: bool = False
     band_tail_sets: int = 0
+    forces_rpa: bool = False
+    forces_carriers: bool = False
+    forces_only: bool = False
+    force_frequencies: int = 0
 
 
 def _pad(n: int, p: int) -> int:
@@ -250,8 +256,11 @@ def _units(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None) -> dic
 
 #: Independent G-space fields per orbital set stored sharded across ``P`` ranks on the
 #: ``2*G_zeta`` sphere (42 real-equivalent fields: 39 independent Theta + 3 constant),
-#: and sharded per-rank atomic projector spheres (``~250`` real grid-equivalents / ``P``).
+#: unsharded Stage-1 orbital-sweep R-box accumulator channels (``5 * 16 = 80`` float64 fields
+#: per set in ``band_tail_orbitals._empty_tables_carry_program``), and sharded per-rank
+#: atomic projector spheres (``~250`` real grid-equivalents / ``P``).
 BAND_TAIL_TABLES = 42
+BAND_TAIL_RBOX_TABLES = 80
 BAND_TAIL_BASES = 250
 #: Independent G-space fields held by the Stage-2 sharded electron pull accumulator
 #: (``101`` real-equivalent fields on the ``2*G_zeta`` sphere, sharded across ``P`` ranks).
@@ -271,6 +280,26 @@ BAND_TAIL_HOST_CAP_FRAC = 0.75
 BAND_TAIL_PARK_HOST_FRAC = 0.375
 
 
+def _band_tail_need_spatial_sym(d: Deck) -> bool:
+    """Whether Stage-1 orbital tables require full-box spatial symmetrization (2x R-box peak).
+
+    Matches ``gw.band_tail_crystal._prepare_k_star``: spatial symmetrization runs when
+    ``n_parent < nk`` and the reduction exceeds pure time-reversal pairing of ``kgrid``.
+    """
+    nk = max(1, int(d.nk))
+    n_par = max(1, int(d.n_parent))
+    if nk <= 1 or n_par >= nk:
+        return False
+    if not bool(d.trs):
+        return True
+    kg = tuple(max(1, int(x)) for x in d.kgrid) if len(d.kgrid) == 3 else (nk, 1, 1)
+    n_trim = 1
+    for ki in kg:
+        n_trim *= 2 if (ki % 2 == 0) else 1
+    n_trs_min = (nk + n_trim) // 2
+    return n_par < n_trs_min
+
+
 def band_tail_plan(
     d: Deck,
     P: int,
@@ -282,19 +311,17 @@ def band_tail_plan(
     host_budget_bytes: float | None = None,
     is_cpu: bool = False,
     linalg: str = "auto",
+    need_spatial_sym: bool | None = None,
 ) -> dict:
     """Per-rank HBM, Host RAM, and total scratch-disk estimate for ``gw.band_tail``.
 
-    Models both Stage 1 (``build_band_tail``: G-sharded orbital tables + sharded atoms,
-    stored-band moments, closure + deferred-Set-1 ``static_stage``/``trial_stage``,
-    ``v_screen`` store, mirror-half Hermitian parked ``held`` + optional ``fields``) and
-    Stage 2 (``finish_band_tail``: frame recomputation from live ``V_q``, ``pole_stage``,
-    3 common-pole residue stores + 4 ``low`` stores when ``band_tail_sets == 2``, and
-    slimmed sharded ``crystal`` + G-sharded ``acc_G``).
-
-    Every FFT/G-space table, atomic sphere basis, pull accumulator, dense ``(mu, mu)``
-    face, and right factor ``(mu, G)`` shrinks as ``1 / P`` (with an ``O(1)`` bounded
-    plane-slab working tile ``<= 256–512 MiB``), giving ``O(N_r/P)`` scaling.
+    Models both Stage 1 (``build_band_tail``: ``O(N_r)`` orbital-sweep R-box accumulator
+    ``640 * n_sets * n_r`` — ``2x`` under spatial k-star symmetrization — followed by
+    G-sharded orbital tables + sharded atoms, stored-band moments, closure + deferred-Set-1
+    ``static_stage``/``trial_stage``, ``v_screen`` store, mirror-half Hermitian parked
+    ``held`` + optional ``fields``) and Stage 2 (``finish_band_tail``: frame recomputation
+    from live ``V_q``, ``pole_stage``, 3 common-pole residue stores + 4 ``low`` stores when
+    ``band_tail_sets == 2``, and slimmed sharded ``crystal`` + G-sharded ``acc_G``).
     """
     from common.stage_plan import choose_q_batch_width
     from runtime.tiles import static_cap_bytes
@@ -308,6 +335,17 @@ def band_tail_plan(
     ng_z = int(d.ng_zeta or d.ng)
     n_r = float(math.prod(d.fft))
     n_2zeta = min(n_r, 8.0 * float(ng_z))
+    spatial_sym = (
+        _band_tail_need_spatial_sym(d) if need_spatial_sym is None else bool(need_spatial_sym)
+    )
+
+    # Stage-1 orbital-sweep accumulator in band_tail_orbitals._empty_tables_carry_program:
+    # (1, n_sets, 5, 16, n_r) float64 per rank = 640 * n_sets * n_r (unsharded O(N_r)),
+    # doubled when spatial symmetrization materializes replicated theta beside acc.
+    orbital_tables_rbox = (
+        (2.0 if spatial_sym else 1.0)
+        * 8.0 * float(BAND_TAIL_RBOX_TABLES) * float(n_sets) * n_r
+    )
 
     # G-sharded theta_G (42 * 8 * n_2zeta / P per set), sharded O(N_at/P) Atoms
     # (~250 * 8 * n_r / P), slimmed crystal keep (blocks.own = 0, g_cart = 0, own atoms/P),
@@ -440,7 +478,9 @@ def band_tail_plan(
         + 2.0 * float(tile_bytes)
     )
     s1_work = max(s1_dense, s1_factors)
-    s1_hbm = fft_tables + v_screen_dev + stored_dev + s1_work
+    s1_orbitals = v_screen_dev + orbital_tables_rbox + (0.0 if spatial_sym else theta_g_bytes)
+    s1_closure = fft_tables + v_screen_dev + stored_dev + s1_work
+    s1_hbm = max(s1_orbitals, s1_closure)
 
     # Stage 2 (finish_band_tail): restored sharded crystal + acc_G + device-resident low
     # stores plus max(pole_stage, pull) when n_sets == 2.  pole_stage frees h_inv/weak/
@@ -476,13 +516,22 @@ def band_tail_plan(
     )
 
     if s1_hbm >= s2_hbm:
-        parts = {
-            "dense algebra, 1 q": s1_dense,
-            "right factors [mu,G]/P": s1_factors,
-            "sharded G-tables & atoms (/P)": fft_tables,
-            "weakened V": v_screen_dev,
-            "stored-band moments": stored_dev,
-        }
+        if s1_orbitals > s1_closure:
+            parts = {
+                "orbital tables (O(N_r))": orbital_tables_rbox,
+                "weakened V": v_screen_dev,
+                "sharded G-tables (/P)": (0.0 if spatial_sym else theta_g_bytes),
+            }
+            scaling = "O(N_r)"
+        else:
+            parts = {
+                "dense algebra, 1 q": s1_dense,
+                "right factors [mu,G]/P": s1_factors,
+                "sharded G-tables & atoms (/P)": fft_tables,
+                "weakened V": v_screen_dev,
+                "stored-band moments": stored_dev,
+            }
+            scaling = "O(N_r/P)"
     else:
         parts = {
             "dense algebra, 1 q": s2_dense,
@@ -490,6 +539,7 @@ def band_tail_plan(
             "sharded G-tables & atoms (/P)": crystal_keep + acc_bytes,
             "low-moment stores": low_dev,
         }
+        scaling = "O(N_r/P)"
     bottleneck = max(parts, key=parts.get)
 
     host_bytes = max(s1_host, s2_host)
@@ -497,7 +547,10 @@ def band_tail_plan(
     return dict(
         hbm_bytes=float(hbm_bytes),
         s1_hbm_bytes=float(s1_hbm),
+        s1_orbitals_hbm_bytes=float(s1_orbitals),
         s2_hbm_bytes=float(s2_hbm),
+        orbital_tables_rbox_bytes=float(orbital_tables_rbox),
+        need_spatial_sym=bool(spatial_sym),
         stored_dev_bytes=float(stored_dev),
         stored_tier=stored_tier,
         low_dev_bytes=float(low_dev),
@@ -510,7 +563,7 @@ def band_tail_plan(
         s2_host_bytes=float(s2_host),
         disk_bytes=float(disk_bytes_total),
         screening_disk_bytes=float((park_disk + v_scr_disk) * float(P)),
-        scaling="O(N_r/P)",
+        scaling=scaling,
         v_screen_tier=v_screen_tier,
         park_to_disk=bool(park_to_disk),
         q_per_group=int(q_width),
@@ -534,6 +587,296 @@ def band_tail_bytes(
         budget_bytes=budget_bytes, resident_bytes=resident_bytes,
     )
     return float(est["hbm_bytes"]), str(est["bottleneck"])
+
+
+def forces_plan(
+    d: Deck,
+    P: int,
+    *,
+    mesh_shape: tuple[int, int] | None = None,
+    tile_bytes: float = 2.0**30,
+    budget_bytes: float = 0.0,
+    resident_bytes: float = 0.0,
+    host_budget_bytes: float | None = None,
+    is_cpu: bool = False,
+    linalg: str = "auto",
+    for_min_p: bool = False,
+    n_tau: int | None = None,
+    n_line: int | None = None,
+    n_proj_rows: int | None = None,
+) -> dict:
+    """Per-rank HBM, Host RAM, and scratch-disk estimate for ``gw.forces``.
+
+    Models persistent pools (``fields_dev``, ``orbitals_dev``, and the ``Stack`` pool of
+    ``(2*N_tau + 18) * QM_eff`` for ground-state RPA forces or
+    ``(2*N_tau + 2*N_line + 37) * QM_eff`` with carriers/excitons), peak HBM across the
+    4 sub-stages (``forces.orbitals``, ``forces.matrices``, ``forces.bands``,
+    ``forces.closure``), and host peak per rank (``spilled_stacks_host + fields_aside + _z_host``).
+    See ``docs/architecture/forces.md``.
+    """
+    from common.stage_plan import choose_q_batch_width
+    from runtime.tiles import static_cap_bytes
+    from .band_tail_algebra import FACES_PER_Q, MATRICES_PER_Q
+
+    p_ranks = max(1, int(P))
+    carriers = bool(d.forces_carriers)
+    n_sets = 2 if carriers else 1
+    u = _units(d, p_ranks, mesh_shape=mesh_shape)
+    real = 0.5 if all(int(n) <= 2 for n in d.kgrid) else 1.0
+    M, mu = float(u["M"]), float(u["mu"])
+    M_eff = real * M
+    QM_eff = float(d.nq) * M_eff
+    ng_z = int(d.ng_zeta or d.ng)
+    n_r = float(math.prod(d.fft))
+    n_2zeta = min(n_r, 8.0 * float(ng_z))
+    nb_face, nb_g = int(u["nb_face"]), int(u["nb_g"])
+
+    n_nu_eff = int(d.force_frequencies) if int(d.force_frequencies) > 0 else 16
+    n_tau_eff = (
+        max(1, int(n_tau))
+        if n_tau is not None
+        else max(12, min(32, 12 + (n_nu_eff + 3) // 4))
+    )
+    n_line_eff = (
+        max(0, int(n_line))
+        if n_line is not None
+        else (20 if carriers else 0)
+    )
+    n_stacks = (2 * n_tau_eff + 2 * n_line_eff + 37) if carriers else (2 * n_tau_eff + 18)
+    stack_pool_bytes = float(n_stacks) * QM_eff
+
+    # Persistent device pools: fields (q, mu, ng_zeta)/P and stored/occupied orbitals.
+    real_fields = 0.5 if (real < 1.0 and int(d.ns) == 1) else 1.0
+    fields_dev = C16 * real_fields * float(d.nq) * mu * float(ng_z) / float(p_ranks)
+
+    n_occ_raw = max(1, min(int(d.nb_qp), int(d.nb)))
+    n_occ_pad = _pad(n_occ_raw, p_ranks)
+    nb_rows_b = C16 * float(d.nk) * float(nb_g) * float(d.ns) * float(d.ng) / float(p_ranks)
+    nb_pts_b = C16 * float(d.nk) * float(nb_face) * float(d.ns) * mu / float(p_ranks)
+    occ_rows_b = C16 * float(d.nk) * float(n_occ_pad) * float(d.ns) * float(d.ng) / float(p_ranks)
+    occ_psi_grid_b = C16 * float(d.nk) * float(n_occ_pad) * float(d.ns) * n_r / float(p_ranks)
+    split_mult = 2.0 if (real < 1.0 and int(d.ns) == 1) else 1.0
+    orbitals_dev = (
+        split_mult * (nb_rows_b + occ_rows_b)
+        + 2.0 * nb_pts_b
+        + occ_rows_b
+        + occ_psi_grid_b
+    )
+
+    # Replicated host projector table MeanField._z_host: (n_k, total_R, ng) complex128.
+    n_proj_est = max(1, int(n_proj_rows)) if n_proj_rows is not None else max(8, 4 * n_occ_raw)
+    z_host_bytes = C16 * float(d.nk) * float(n_proj_est) * float(d.ng)
+
+    eff_budget = float(budget_bytes) if float(budget_bytes) > 0.0 else float(32 << 30)
+    avail_hbm = max(0.0, eff_budget - max(0.0, float(resident_bytes)))
+    route_dtype = "float64" if real < 1.0 else "complex128"
+    force_dist = (
+        str(linalg or "auto").strip().lower() == "distributed"
+        or bool(memory.force_distributed_la())
+    )
+    q_width = (
+        1 if force_dist
+        else int(choose_q_batch_width(
+            int(d.nq), int(u["mu"]), p_ranks, 0.8 * eff_budget,
+            matrices_per_q=MATRICES_PER_Q, dtype=route_dtype,
+        ))
+    )
+    group_m = float(q_width) * M_eff
+
+    # Stack residency matches gw.forces.preparation.Stack & Preparation.roomy:
+    # stacks remain on device only while remaining room > max(0.5 * budget, 80 * group_m);
+    # otherwise they spill to host (and disk beyond 0.75 * host_budget_bytes), and
+    # Preparation.fields_aside parks fields_dev on host during forces.matrices.
+    roomy_floor = max(0.5 * eff_budget, 80.0 * group_m)
+    persist_base = max(0.0, float(resident_bytes)) + fields_dev + orbitals_dev + QM_eff
+    if for_min_p or float(budget_bytes) <= 0.0:
+        stacks_dev = 0.0
+        fields_aside = not is_cpu
+    else:
+        dev_stack_cap = max(0.0, eff_budget - persist_base - roomy_floor)
+        stacks_dev = min(stack_pool_bytes, dev_stack_cap)
+        fields_aside = (not is_cpu) and ((eff_budget - persist_base - stacks_dev) <= roomy_floor)
+    spilled_stacks_raw = max(0.0, stack_pool_bytes - stacks_dev)
+    fields_aside_host = fields_dev if fields_aside else 0.0
+    fields_in_matrices_dev = 0.0 if fields_aside else fields_dev
+
+    finite_host = (
+        (not is_cpu)
+        and host_budget_bytes is not None
+        and math.isfinite(float(host_budget_bytes))
+        and float(host_budget_bytes) > 0.0
+    )
+    h_cap_75 = BAND_TAIL_HOST_CAP_FRAC * float(host_budget_bytes) if finite_host else None
+    if h_cap_75 is not None and spilled_stacks_raw > h_cap_75:
+        stacks_host_live = h_cap_75
+        stacks_disk_per_rank = spilled_stacks_raw - h_cap_75
+    else:
+        stacks_host_live = spilled_stacks_raw
+        stacks_disk_per_rank = 0.0
+    host_bytes = stacks_host_live + fields_aside_host + z_host_bytes
+    disk_bytes_total = stacks_disk_per_rank * float(p_ranks)
+
+    # 1. forces.orbitals: build_crystal (O(N_r) orbital tables + sharded G-tables/atoms) + _fields.
+    spatial_sym = _band_tail_need_spatial_sym(d)
+    orbital_tables_rbox = (
+        (2.0 if spatial_sym else 1.0)
+        * 8.0 * float(BAND_TAIL_RBOX_TABLES) * float(n_sets) * n_r
+    )
+    atoms_sharded = 8.0 * n_r * float(BAND_TAIL_BASES) / float(p_ranks)
+    theta_g_bytes = 8.0 * n_2zeta * float(BAND_TAIL_TABLES * n_sets) / float(p_ranks)
+    slab_cap = float(static_cap_bytes(
+        BAND_TAIL_SLAB_FRAC, floor=BAND_TAIL_SLAB_FLOOR, ceil=BAND_TAIL_SLAB_CEIL,
+        budget_bytes=eff_budget,
+    ))
+    if float(tile_bytes) > 0.0:
+        slab_cap = min(slab_cap, float(tile_bytes))
+    slab_tile = min(8.0 * n_r * float(BAND_TAIL_TABLES), slab_cap)
+    r_super_cap = float(static_cap_bytes(
+        BAND_TAIL_R_SUPER_FRAC, floor=BAND_TAIL_R_SUPER_FLOOR, ceil=BAND_TAIL_R_SUPER_CEIL,
+        budget_bytes=eff_budget,
+    ))
+    if float(tile_bytes) > 0.0:
+        r_super_cap = min(r_super_cap, float(tile_bytes))
+    untiled_r = C16 * real * mu * ng_z * (4.0 * n_sets) / float(p_ranks)
+    f_local = 3.0 * C16 * real * mu * ng_z / float(p_ranks)
+    s_orb_tables = orbital_tables_rbox + (0.0 if spatial_sym else theta_g_bytes)
+    s_orb_fields = (
+        fields_dev + theta_g_bytes + atoms_sharded
+        + max(
+            max(float(FACES_PER_Q) * real, 5.0) * M,
+            (2.0 + 4.0 * n_sets) * real * M
+            + min(untiled_r, r_super_cap) + f_local
+            + slab_tile + 2.0 * float(tile_bytes),
+        )
+    )
+    s_orbitals = max(s_orb_tables, s_orb_fields)
+
+    # 2. forces.matrices: _screen (tail_stage, frequency_stage, near_axis_stage, closing_stage).
+    mat_base = orbitals_dev + QM_eff + stacks_dev + fields_in_matrices_dev
+    mat_work = (35.0 if carriers else 30.0) * group_m
+    held_per_sample = 2.0 if carriers else 1.0
+    if for_min_p:
+        mat_block = held_per_sample * group_m
+    else:
+        room_mat = max(0.0, avail_hbm - mat_base - mat_work)
+        mat_block = min(
+            0.20 * eff_budget,
+            float(n_nu_eff) * held_per_sample * group_m,
+            max(held_per_sample * group_m, room_mat),
+        )
+    s_matrices = mat_base + mat_work + mat_block
+
+    # 3. forces.bands: StoredBands.act + Backward accumulators.
+    backward_acc = (
+        C16 * float(d.nk) * (float(nb_face * nb_face) + float(n_occ_pad * n_occ_pad)) / float(p_ranks)
+        + nb_rows_b + 2.0 * occ_rows_b
+    )
+    per_pt_fields = C16 * real_fields * float(d.nq) * float(ng_z)
+    per_pt_others = C16 * 4.0 * float(d.nk) * float(d.ns * d.ns) * float(d.ng)
+    per_rank_mu = max(1.0, mu / float(p_ranks))
+    act_min = per_pt_fields + per_pt_others
+    if for_min_p:
+        act_ws = act_min
+    else:
+        act_ws = max(
+            act_min,
+            min(per_rank_mu * (per_pt_fields + per_pt_others), 0.20 * eff_budget)
+            + min(per_rank_mu * per_pt_fields, 0.10 * eff_budget),
+        )
+    s_bands = fields_dev + orbitals_dev + QM_eff + stacks_dev + backward_acc + 2.0 * QM_eff + act_ws
+
+    # 4. forces.closure: Closure.__call__ (turned + _half + _closure_program) and MeanField CG.
+    turned_b = (
+        4.0 * fields_dev
+        if ((not for_min_p) and 4.0 * fields_dev < 0.15 * eff_budget)
+        else (4.0 * C16 * real_fields * mu * float(ng_z) / float(p_ranks))
+    )
+    atoms_whole = 8.0 * n_r * float(BAND_TAIL_BASES)
+    closure_table = 8.0 * float(BAND_TAIL_RBOX_TABLES) * n_r
+    half_ws = (
+        min(atoms_whole, 0.05 * eff_budget)
+        if for_min_p
+        else (min(atoms_whole, 0.20 * eff_budget) + min(atoms_whole, 0.05 * eff_budget))
+    )
+    orb_diff_1 = 16.0 * 20.0 * 16.0 * float(d.ns) * n_r
+    n_orb_loc = max(1, n_occ_pad // p_ranks)
+    orb_diff_cap = float(static_cap_bytes(0.25, budget_bytes=eff_budget))
+    orb_diff_b = (
+        orb_diff_1
+        if for_min_p
+        else min(float(n_orb_loc) * orb_diff_1, max(orb_diff_1, min(0.25 * eff_budget, orb_diff_cap)))
+    )
+    s_closure_eval = (
+        fields_dev + orbitals_dev + QM_eff + stacks_dev
+        + turned_b + closure_table + half_ws + orb_diff_b
+    )
+    s_meanfield = fields_dev + orbitals_dev + QM_eff + stacks_dev + z_host_bytes + 4.0 * occ_rows_b
+    s_closure = max(s_closure_eval, s_meanfield)
+
+    substages = {
+        "forces.orbitals": float(s_orbitals),
+        "forces.matrices": float(s_matrices),
+        "forces.bands": float(s_bands),
+        "forces.closure": float(s_closure),
+    }
+    peak_substage = max(substages, key=substages.get)
+    hbm_bytes = substages[peak_substage]
+    if peak_substage == "forces.orbitals":
+        bottleneck = (
+            "forces.orbitals (orbital tables O(N_r))"
+            if s_orb_tables >= s_orb_fields
+            else "forces.orbitals (fields + closure)"
+        )
+        scaling = "O(N_r)" if s_orb_tables >= s_orb_fields else "O(N_r/P)"
+    elif peak_substage == "forces.matrices":
+        bottleneck = f"forces.matrices ({n_stacks}*QM_eff pool, w={q_width})"
+        scaling = "O(1/P)"
+    elif peak_substage == "forces.bands":
+        bottleneck = "forces.bands (fields + orbitals + act)"
+        scaling = "O(1/P)"
+    else:
+        bottleneck = (
+            "forces.closure (meanfield CG + _z)"
+            if s_meanfield > s_closure_eval
+            else "forces.closure (half + orb diff)"
+        )
+        scaling = "O(N_r)"
+
+    f_route = "local-batch" if q_width > 1 else "distributed-face"
+    elem_b = 8.0 if real < 1.0 else 16.0
+    mat_mult = 35.0 if carriers else 30.0
+    f_route_ws = (
+        (mat_mult * float(q_width) / float(p_ranks) + 2.0) * mu * mu * elem_b
+        if q_width > 1
+        else mat_mult * M_eff
+    )
+    return dict(
+        hbm_bytes=float(hbm_bytes),
+        orbitals_hbm_bytes=float(s_orbitals),
+        matrices_hbm_bytes=float(s_matrices),
+        bands_hbm_bytes=float(s_bands),
+        closure_hbm_bytes=float(s_closure),
+        substages=substages,
+        fields_dev_bytes=float(fields_dev),
+        orbitals_dev_bytes=float(orbitals_dev),
+        stack_pool_bytes=float(stack_pool_bytes),
+        stacks_dev_bytes=float(stacks_dev),
+        spilled_stacks_host_bytes=float(stacks_host_live),
+        fields_aside_host_bytes=float(fields_aside_host),
+        z_host_bytes=float(z_host_bytes),
+        host_bytes=float(host_bytes),
+        disk_bytes=float(disk_bytes_total),
+        n_stacks=int(n_stacks),
+        n_tau=int(n_tau_eff),
+        n_line=int(n_line_eff),
+        n_nu=int(n_nu_eff),
+        bottleneck=bottleneck,
+        peak_substage=peak_substage,
+        scaling=scaling,
+        q_per_group=int(q_width),
+        route=f_route,
+        route_workspace_bytes=float(f_route_ws),
+    )
 
 
 #: The all-q Coulomb validation's program per q (Wave 22 gw_init._canonical_coulomb_stats:
