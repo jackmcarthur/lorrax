@@ -16,7 +16,6 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
@@ -103,8 +102,9 @@ class Kernel:
         qids_dev = everywhere(np.asarray(prep.qids, np.int32), mesh)
         dq = _to_momenta_program(mesh, kgrid)(d, qids_dev)
         safe_delete(d)
-        out = Stack(prep, 1, readonly_ok=True)
+        out = None
         try:
+            out = Stack(prep, 1, readonly_ok=True)
             for rows in prep.groups:
                 span = slice_q_span(dq, rows.start, len(rows), mesh)
                 try:
@@ -112,6 +112,10 @@ class Kernel:
                 finally:
                     if span is not dq:
                         safe_delete(span)
+        except BaseException:
+            if out is not None:
+                out.release()
+            raise
         finally:
             safe_delete(dq)
         return out

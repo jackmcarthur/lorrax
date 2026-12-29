@@ -358,7 +358,7 @@ class StoredBands:
 
     def act(
         self, halves, outer: Outer, f, g, table, *,
-        active_bands: int | None = None, hermitian_spread: bool = False, trs_spinor_ok: bool = True,
+        active_bands: int | None = None, hermitian_spread: bool = False, trs_spinor_ok: bool = False,
     ) -> tuple:
         """``T = sum share f_i(e_n) F |n> Z_c <n| F^+`` for every ``g_j`` and ``Y`` for every ``f_i``, all as rows.
 
@@ -380,9 +380,11 @@ class StoredBands:
         )
         cut_sums = n_active < nb_padded
         cut_spread = cut_sums and bool(hermitian_spread)
-        # Spinor TRS half-blocks: strictly gated on measured wfn.trs_holds (never assumed from spins == 2),
-        # prep.even (q & -q symmetric and time-even carrier weights), and real weights.
-        trs_holds = bool(getattr(getattr(self.prep, "wfn", None), "trs_holds", False))
+        # Spinor TRS half-blocks: strictly gated on measured trs_holds on both prep and wfn
+        # (never assumed from spins == 2), prep.even (q & -q symmetric and time-even weights), and real weights.
+        trs_holds = bool(getattr(self.prep, "trs_holds", False)) and bool(
+            getattr(getattr(self.prep, "wfn", None), "trs_holds", False)
+        )
         trs_spinor = (
             spins == 2
             and not real

@@ -604,7 +604,7 @@ def exchange_minus_xc(work: Workspace) -> tuple:
     outer = Outer(occupied, prep.mesh)
     term = exchange_term(prep.energy, prep.n_occ, np.ones(prep.energy.shape), 0)
     half = work.stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]
-    y = work.stored.act([half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),))[1][0]
+    y = work.stored.act([half], outer, [term.f], [term.g], ((0, 0, 0, 1.0),), trs_spinor_ok=True)[1][0]
     v_xc, per_k = field.v_xc(), prep.g_s / len(prep.energy)
     live = jnp.asarray(occupied.live * 1.0)[None, :, None]
     energy = 0.5 * per_k * float(dots(prep.mesh, (occupied.rows, y * live))[0])
@@ -737,7 +737,7 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
         outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p) / n_k
         bare = exchange_term(energy, n_occ, np.ones(energy.shape), 0)
         exchange = stored.act([stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]], outer,
-                              [bare.f], [bare.g], ((0, 0, 0, 1.0),))[1][0]
+                              [bare.f], [bare.g], ((0, 0, 0, 1.0),), trs_spinor_ok=True)[1][0]
         exchange = float((own * row_products(orbitals.rows, exchange, prep.mesh)).sum())
         v_xc = field.v_xc()
         outer.add(-1.0 * field.on(v_xc, orbitals), own, 0.0 * own)

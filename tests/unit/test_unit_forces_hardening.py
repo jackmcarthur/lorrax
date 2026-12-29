@@ -27,7 +27,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import NamedSharding
 
 jax.config.update("jax_enable_x64", True)
 
@@ -354,10 +354,9 @@ def test_kernel_line_kfft_transpose_parity(cpu_mesh_2x2, is_real_dr, monkeypatch
     d_r = rng.normal(size=(n_r, n_mu, n_mu))
     if not is_real_dr:
         d_r = d_r + 1j * rng.normal(size=(n_r, n_mu, n_mu))
-    d_r_sh = _face(d_r, mesh)
     qids = np.array([0, 5, 11, 2], dtype=np.int64)
 
-    monkeypatch.setattr(bse_grad, "read_pair_distribution", lambda *a, **kw: d_r_sh)
+    monkeypatch.setattr(bse_grad, "read_pair_distribution", lambda *a, **kw: _face(d_r, mesh))
     basis = NS(pack_operator=lambda x, spec=None: x)
     prep = object.__new__(Preparation)
     prep.mesh, prep.n_q, prep.n_mu = mesh, len(qids), n_mu
@@ -378,6 +377,14 @@ def test_kernel_line_kfft_transpose_parity(cpu_mesh_2x2, is_real_dr, monkeypatch
     ref = np.einsum("qr,rmn->qnm", phase, d_r)
     np.testing.assert_allclose(got, ref, atol=1e-13 * max(1.0, float(np.abs(ref).max())), rtol=1e-13)
     out_stack.release()
+
+    # Exception inside loop must deterministically release out_stack (no Stack/host leak)
+    from common import collectives as _coll
+    with monkeypatch.context() as mp:
+        mp.setattr(_coll, "transpose_xy", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+        with pytest.raises(RuntimeError, match="boom"):
+            kern.line(prep)
+    assert len(prep.stacks) == 0
 
 
 @pytest.mark.parametrize("mode", ["sharded_load", "numpy_load", "legacy_local"])
@@ -403,20 +410,28 @@ def test_load_orbitals_paths_and_small_count(cpu_mesh_2x2, mode, count):
     ranks = int(mesh.size)
     nb_padded = -(-count // ranks) * ranks
 
+    seen_pad_to = []
     if mode == "sharded_load":
-        def _load(*, bands, k="full_bz", sharding=None):
+        def _load(*, bands, k="full_bz", sharding=None, pad_to=None):
+            seen_pad_to.append(pad_to)
             lo, hi = bands
             sl = full_psi[:, lo:hi]
-            pad_n = nb_padded - (hi - lo)
+            target = nb_padded if pad_to is None else int(pad_to)
+            pad_n = target - (hi - lo)
             padded = np.pad(sl, ((0, 0), (0, pad_n), (0, 0), (0, 0)))
             return jax.device_put(jnp.asarray(padded), NamedSharding(mesh, sharding))
         wfn = NS(load=_load)
     elif mode == "numpy_load":
-        wfn = NS(load=lambda *, bands, k="full_bz", sharding=None: full_psi[:, bands[0]:bands[1]])
+        def _np_load(*, bands, k="full_bz", sharding=None, pad_to=None):
+            seen_pad_to.append(pad_to)
+            return full_psi[:, bands[0]:bands[1]]
+        wfn = NS(load=_np_load)
     else:
         wfn = NS(load_process_local=lambda *, bands, k="full_bz", as_numpy=True: full_psi[:, bands[0]:bands[1]])
 
     orb = pw.load_orbitals(wfn, spheres, energy, (first, first + count), meta, mesh)
+    if mode in ("sharded_load", "numpy_load"):
+        assert seen_pad_to == [nb_padded]
     assert orb.rows.shape == (n_k, nb_padded, spins * n_g)
     assert orb.rows.sharding == NamedSharding(mesh, pw.ROWS)
     expected_rows = np.zeros((n_k, nb_padded, spins * n_g), np.complex128)
@@ -579,6 +594,14 @@ def test_quadrature_hardening_and_small_gap_accuracy(monkeypatch):
             samples = quadrature._samples(w, rule.nu, line.points)
             err = (np.abs(quadrature._waves(window.times, x) @ c.T @ samples.T - 1.0 / d) * np.abs(d)).max()
             assert err < 0.05
+
+    # 5. Narrow definite window (r < 10) in _box_times keeps <= 0.1 * _DEFINITE_ERROR (no 10x loosening)
+    times_narrow = quadrature._box_times(1.0, 2.0, 0.0, False)
+    d_grid = np.linspace(1.0, 2.0, 400)
+    w_exp = np.exp(-np.abs(times_narrow.imag)[None, :] * d_grid[:, None])
+    # Fit weights to 1/d on [1, 2]; minimax tolerance must allow <= 1e-4 max relative error
+    coef, *_ = np.linalg.lstsq(w_exp, 1.0 / d_grid, rcond=None)
+    assert float(np.max(np.abs(w_exp @ coef - 1.0 / d_grid) * d_grid)) <= 1.0e-4
 
 
 def test_ionic_gradient_caches_jit_without_retrace():
@@ -746,7 +769,7 @@ def _build_toy_stored_bands(mesh, *, spins: int, even: bool, trs_holds: bool, n_
     live = np.ones((3, n_pw), bool)
     stored = object.__new__(bands.StoredBands)
     stored.mesh, stored.chunk, stored.wide, stored.opposite = mesh, 5, 13, None
-    stored.prep = NS(n_mu=64, even=even, fields=_rows(fields, mesh), wfn=NS(trs_holds=trs_holds))
+    stored.prep = NS(n_mu=64, even=even, trs_holds=trs_holds, fields=_rows(fields, mesh), wfn=NS(trs_holds=trs_holds))
     stored.spheres = pw.Spheres((8, 8, 1), (3, 1, 1), k, np.arange(3), g, live, spins=spins)
     stored.bands, stored.occupied = orbitals(n_b), orbitals(n_occ)
     stored.by_point = _face(np.swapaxes(np.asarray(stored.bands.points), 1, 2), mesh)
@@ -809,10 +832,29 @@ def test_spinor_trs_half_blocks_parity_and_magnetic_fallback(cpu_mesh_2x2, monke
         back_half.add(terms, mats, outer_half)
         assert trs_flags and all(trs_flags), f"expected trs_spinor=True on TRS spinor run, got {trs_flags}"
 
-        # Run identical problem with trs_holds=False -> MUST fall back to full 4-block
+        # Direct act() call without trs_spinor_ok must fail-closed (default False)
+        trs_flags.clear()
+        t0 = terms[0]
+        half0 = stored_trs.halves(t0, mats)[0][0]
+        stored_trs.act([half0], bands.Outer(stored_trs.occupied, mesh), [t0.f], [t0.g], ((0, 0, 0, 1.0),))
+        assert trs_flags and not any(trs_flags), f"expected fail-closed default trs_spinor_ok=False, got {trs_flags}"
+
+        # Mismatched prep.trs_holds=False (even if wfn.trs_holds=True) must also fail-closed!
         trs_flags.clear()
         stored_trs.prep = NS(
-            n_mu=stored_trs.prep.n_mu, even=True, fields=stored_trs.prep.fields, wfn=NS(trs_holds=False),
+            n_mu=stored_trs.prep.n_mu, even=True, trs_holds=False,
+            fields=stored_trs.prep.fields, wfn=NS(trs_holds=True),
+        )
+        stored_trs.act(
+            [half0], bands.Outer(stored_trs.occupied, mesh), [t0.f], [t0.g], ((0, 0, 0, 1.0),), trs_spinor_ok=True,
+        )
+        assert trs_flags and not any(trs_flags), f"expected trs_spinor=False when prep.trs_holds=False, got {trs_flags}"
+
+        # Run identical problem with trs_holds=False on wfn (even if prep.trs_holds=True) -> MUST fall back to full 4-block
+        trs_flags.clear()
+        stored_trs.prep = NS(
+            n_mu=stored_trs.prep.n_mu, even=True, trs_holds=True,
+            fields=stored_trs.prep.fields, wfn=NS(trs_holds=False),
         )
         back_full, outer_full = bands.Backward(stored_trs), bands.Outer(stored_trs.occupied, mesh)
         back_full.add(terms, mats, outer_full)
@@ -1074,7 +1116,7 @@ def test_real_gamma_gauge_3fold_multiplet_bse_and_closure_invariance(cpu_mesh_2x
         kvecs=lambda k="full_bz": k_crys,
         gvecs=lambda k="full_bz": g,
         ngk_valid=lambda k="full_bz": np.array([n_g]),
-        load=lambda *, bands, k="full_bz", sharding=None: c_complex[:, bands[0]:bands[1], None, :],
+        load=lambda *, bands, k="full_bz", sharding=None, pad_to=None: c_complex[:, bands[0]:bands[1], None, :],
     )
     wfn_cplx = NS(**{**wfn_rg.__dict__, "trs_holds": False})
 

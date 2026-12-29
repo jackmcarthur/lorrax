@@ -360,7 +360,6 @@ def _slice_face_axis_program(mesh, axis: int, n_active: int):
     """First ``n_active`` global entries along ``axis`` (1 on ``'x'`` or 2 on ``'y'``) of a ``FACE`` array."""
     from lxkit import ordered_psum_scatter
     ax_name = "x" if axis == 1 else "y"
-    p = int(mesh.shape[ax_name])
 
     def local(mat):
         b_loc = mat.shape[axis]
@@ -887,7 +886,7 @@ def _points_real_gamma_program(mesh, plan, lattice):
     from runtime.tiles import tile_units
 
     def local(rows, index, points, mask):
-        n_k, n, n_g = len(rows), int(rows.shape[1]), int(index.shape[1])
+        n, n_g = int(rows.shape[1]), int(index.shape[1])
         n_pairs = (n + 1) // 2
         few = tile_units(16.0 * 3 * plan.full_size, n_pairs, balanced=True)
         zero_k = jnp.zeros(3, dtype=jnp.float64)
@@ -987,7 +986,7 @@ def _flatten_spinor_rows_program(mesh):
 
 def load_orbital_rows(wfn, spheres: Spheres, bands: tuple, mesh):
     """Raw distributed orbital rows ``(n_k, nb_padded, spins * n_G)`` on ``ROWS``."""
-    from common.collectives import device_put_process_local, put_local_device_shards
+    from common.collectives import device_put_process_local, gather_to_host, put_local_device_shards
     first, count = int(bands[0]), int(bands[1]) - int(bands[0])
     ranks = int(mesh.size)
     size = -(-count // ranks)
@@ -995,7 +994,7 @@ def load_orbital_rows(wfn, spheres: Spheres, bands: tuple, mesh):
     n_k, n_g_tot = len(spheres.k_crys), spheres.spins * spheres.g.shape[1]
     want_4d = P(None, ("x", "y"), None, None)
     if hasattr(wfn, "load"):
-        psi = wfn.load(bands=(first, first + count), k="full_bz", sharding=want_4d)
+        psi = wfn.load(bands=(first, first + count), k="full_bz", sharding=want_4d, pad_to=nb_padded)
         sh = getattr(psi, "sharding", None)
         want_sh = NamedSharding(mesh, want_4d)
         if (
@@ -1008,6 +1007,8 @@ def load_orbital_rows(wfn, spheres: Spheres, bands: tuple, mesh):
             )
         ):
             return _flatten_spinor_rows_program(mesh)(psi)
+        if isinstance(psi, jax.Array) and not psi.is_fully_addressable:
+            psi = gather_to_host(psi)
         arr = np.asarray(psi, dtype=np.complex128).reshape(n_k, int(psi.shape[1]), n_g_tot)
         if arr.shape[1] < nb_padded:
             arr = np.pad(arr, ((0, 0), (0, nb_padded - arr.shape[1]), (0, 0)))

@@ -276,7 +276,7 @@ def _box_times(low: float, high: float, eta: float, close: bool) -> np.ndarray:
     """
     if low >= 2.0 * eta and not (close and eta):
         r = high / low
-        return 1.0j * _decays(r, max(1.0e-12, _DEFINITE_ERROR / r)) / low
+        return 1.0j * _decays(r, max(1.0e-12, min(0.1 * _DEFINITE_ERROR, _DEFINITE_ERROR / r))) / low
     from minimax import analytic_box_rule
     eps = _CROSSING_ERROR if low <= 0.0 else _DEFINITE_ERROR
     rule = analytic_box_rule((low, high, eta, eta), eps)
