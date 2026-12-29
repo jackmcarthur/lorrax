@@ -156,6 +156,7 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `restart_q_storage.py` | Stores the producer's q parents and the record that authenticates their unfold. |
 | `restart_state.py` | Structured GW restart state machine, requested-output reconciliation, and rank-0 metadata checklist. |
 | `sc_iteration.py` | Runs one self-consistent iteration map. |
+| `start_levels.py` | Filled levels of the DFT start at another energy in $G$ and $W$ (`level_shift`). |
 | `sc_report.py` | Self-consistent loop main-log formatting: map rows and convergence table. |
 | `sc_state_identity.py` | Map-0 QP identities from multiplet-projector overlaps. |
 | `scissor.py` | Applies and reports scissor corrections. |

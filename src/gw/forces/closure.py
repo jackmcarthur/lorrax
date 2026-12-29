@@ -234,7 +234,8 @@ class Closure:
         """
         prep, mesh, crystal, ham = self.prep, self.prep.mesh, self.crystal, self.hamiltonian
         grid, put = crystal.grid, lambda a: everywhere(a, mesh)
-        e_dev = put(orbitals.energy + crystal.levels.top_ry)
+        own = orbitals.energy - (orbitals.pad(prep.shift) if np.any(prep.shift) else 0.0)
+        e_dev = put(own + crystal.levels.top_ry)
         w_dev = put(weight)
         e_ref_dev = put(np.float64(crystal.levels.top_ry))
         use_real_gamma = bool(

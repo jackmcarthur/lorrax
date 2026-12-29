@@ -133,7 +133,7 @@ def follow(work, kernel: Kernel, states: States, outer: Outer, terms, z, pulls, 
     # The omitted bands, with the bands of the window and the diagonal of rho.
     p, _ = _weights(prep)
     tail = Outer(window, mesh)
-    mine = _outer_slope(work, power_terms(prep.energy, p, first_power), z, pulls, row, tail, window.pad(p) / n_k, back)
+    mine = _outer_slope(work, power_terms(prep.energy - prep.shift, p, first_power), z, pulls, row, tail, window.pad(p) / n_k, back)
     # The energies at which Sigma_c is read are <a|H|a> and <i|H|i>.
     chi_states, chi = (_on_rows(0.5 * _diagonal(x.mixing) * x.orbitals.live, x.orbitals.rows) for x in (outer, tail))
     # Exchange and attraction: slopes on the quasiparticle states of the exciton.

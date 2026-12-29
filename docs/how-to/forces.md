@@ -109,9 +109,33 @@ exciton_weights = [1.0]
 Step 3 stays as it is: `exciton_gradient.h5` brings the mixing along. The states mix only inside the window, so let it reach some 10 eV beyond the bands of the exciton. The WFN needs
 every k point (`nosym`, `noinv`), as for all excited states.
 
-**A DFT run without a gap.** Where PBE closes the gap along a path, give the DFT run another *local* potential that keeps it open, for example a repulsive Gaussian in an empty site as
-the pseudopotential of an atom without charge and projectors. Name the directory with the real pseudopotentials as `energy_pseudo_dir`, and make `kin_ion.h5` with those: then the energies and forces are
-those of the real system, and only the orbitals come from the other one. Use it together with the quasiparticle states above.
+### A DFT run without a gap {#no-gap}
+
+At the atoms of an excited state PBE can put the filled level next to an empty one or above it, and the closed shell that GW starts from does not converge.
+
+**Keep the filling by hand.** `occupations = 'from_input'` in `pw.x` (one k point only) names the filled bands, the level that stays empty among them. Start it from the density and the orbitals
+of a run that has this filling, not from random ones. Then write the WFN with the filled bands first, and lower their level in $G$ and $W$ until it lies below the empty ones, best to where GW puts it:
+
+```toml
+[gw]
+level_shift = "542-543: -3.2"   # eV, bands from 1
+```
+
+Density and orbitals stay those of PBE. How far the level moves matters little: 2 eV changed the GW gap by 0.001 eV and the lowest exciton by 0.11 eV (46 atoms, below).
+
+**A local potential is second best.** `energy_pseudo_dir` names the real pseudopotentials when the DFT run had other *local* ones, for example a repulsive Gaussian in an empty site as the
+pseudopotential of an atom without charge and projectors. Make `kin_ion.h5` with the real ones too. The potential itself is taken out of all energies. The density that it leaves is not: one-shot
+GW keeps it in the Hartree potential. The same 46 atoms, an S₂ pair and an electron that has moved to an empty site next to it:
+
+| start | GW gap (eV) | lowest exciton (eV) | gap in QSGW from this start (eV) |
+|---|---|---|---|
+| filling by hand, level lowered by 3.2 eV | 1.46 | 0.42 | 2.42 |
+| Gaussian of 0.7 Ry in the empty site | 1.23 | 0.18 | 2.57 |
+| the same, level lowered by 2 eV | 1.23 | 0.07 | |
+| flat well of 0.35 Ry on S₂ | 0.08 | −1.38 | 1.96 |
+
+A potential where hardly any electrons are is tolerable, one on the filled level is not. The last column does not depend on the start except through the 45 empty bands that may mix. It also shows
+what one-shot GW on PBE levels misses here. Use the quasiparticle states above in any case.
 
 ### Weights alone {#weights}
 

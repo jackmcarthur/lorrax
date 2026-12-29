@@ -367,7 +367,7 @@ def _response_slope(work: Workspace, z: Stack, pulls: Stack, back: Backward, tim
         _subtract(z, n, pulls, 0)
         filled = (np.arange(prep.energy.shape[1]) < prep.n_occ) * np.ones(prep.energy.shape)
         terms = [*response_terms(prep.energy, prep.n_occ, 1.0j * work.rule.tau),
-                 *power_terms(prep.energy, filled, n),
+                 *power_terms(prep.energy - prep.shift, filled, n),
                  *response_terms(prep.energy, prep.n_occ, times, n + N_POWERS)]
         outer = Outer(stored.occupied, prep.mesh)
         out = _outer_slope(work, terms, z, pulls, 0, outer, stored.occupied.pad(filled) / len(filled), back)
@@ -694,7 +694,7 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
         captured_y = {n_line: None}
         terms = [*terms, exchange_term(energy, n_occ, p_line, n_line)]
         if states is None:
-            mine = _outer_slope(work, [*terms, *power_terms(energy, p, n_line + 1)], z, pulls, 4, outer, own, back,
+            mine = _outer_slope(work, [*terms, *power_terms(prep.energy - prep.shift, p, n_line + 1)], z, pulls, 4, outer, own, back,
                                 capture_y=captured_y)
         else:
             mine, chi_states, of_window = follow(
@@ -727,6 +727,8 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
              "Sigma_x": exchange, "Sigma_c": correlation}
     if field.other is not None:
         parts["ions - start"] = float(density @ field.missing)
+    if np.any(prep.shift):
+        parts["levels - start"] = -float((p * prep.shift).sum()) / n_k
     if kernel is not None:
         parts |= {"exchange": kernel.exchange, "attraction": direct}
     if cell is not None:

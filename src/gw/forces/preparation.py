@@ -348,9 +348,11 @@ class Preparation:
 
 
     ``states``: the eigenstates of the density matrix whose diagonal ``carriers`` is, if it is not diagonal.
+    ``shift`` (Ry) is in ``energy`` but not in the DFT Hamiltonian (:mod:`gw.start_levels`): the sums over the omitted
+    bands need ``energy - shift``.
     """
 
-    states = None
+    states, shift = None, 0.0
 
     def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None, states=None,
                  keep_handoff: bool = False, handoff_defer_frame: bool = False):
@@ -411,8 +413,13 @@ class Preparation:
         else:
             levels = read_levels(wfns, wfn, meta, n_external=0)
             self.levels, self.carriers = levels, None
-        self.energy = levels.band_energy[:, :levels.n_stored] - levels.top_ry
         self.n_occ = int(np.flatnonzero((levels.occupation > 1e-10).any(axis=0)).max()) + 1
+        energy, shift = levels.band_energy[:, :levels.n_stored], getattr(wfn, "level_shift", None)
+        if shift is not None:                                       # filled levels that G and W see elsewhere
+            self.shift = np.zeros(energy.shape) + shift[:levels.n_stored]
+            energy = energy + self.shift
+            self.levels = levels = replace(levels, top_ry=float(energy[:, :self.n_occ].max()))
+        self.energy = energy - levels.top_ry
         self.gap = float(self.energy[:, self.n_occ:].min())
         if np.abs(levels.occupation[:, :self.n_occ] - 1.0).max() > 1e-6 or not self.gap > 0.0:
             raise ValueError(

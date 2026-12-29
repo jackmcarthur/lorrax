@@ -1522,6 +1522,8 @@ _DEFAULTS = {
     "force_frequencies": 0,
     # Pseudopotentials of the energy, when the DFT run had other local potentials than these.
     "energy_pseudo_dir": "",
+    # Filled levels that G and W see at another energy, "542-543: -2.0" (bands from 1, eV): gw.start_levels.
+    "level_shift": "",
     # End the run once the force files are written, without W and Sigma.
     "forces_only": False,
     # BerkeleyGW-compatible first-order Methfessel-Paxton width, in eV.
@@ -2963,6 +2965,7 @@ def _assemble_input_config(
             frequencies=int(params["force_frequencies"]),
             energy_pseudos=str(params["energy_pseudo_dir"] or "").strip(),
             only=bool(params["forces_only"])),
+        level_shift=str(params["level_shift"] or "").strip(),
         kpoints_crystal_b=params.get("kpoints_crystal_b"),
         input_dir=input_dir,
         input_file=os.path.abspath(filename),
@@ -5007,6 +5010,7 @@ class LorraxConfig:
     bse: BSEConfig
 
     # --- Optional parsed blocks ---
+    level_shift: str = ""               # filled levels of the start at another energy, gw.start_levels
     kpoints_crystal_b: dict | None = None
     forces: ForcesConfig = ForcesConfig()
 

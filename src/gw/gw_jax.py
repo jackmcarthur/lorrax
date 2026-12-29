@@ -851,9 +851,11 @@ def _probe_and_report_restart_plan(
 
 def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_provenance):
     """Produce wavefunctions, symmetry, centroid basis and output paths."""
+    from .start_levels import shift_levels
     _load_deps()
     wfn = WfnLoader(config.paths.wfn_file, mesh=mesh_xy)
     try:
+        shift_levels(wfn, config.level_shift)
         return _init_loaded_system_inputs(
             wfn, config, input_dir, mesh_xy, report, print0, _config_provenance)
     except BaseException:

@@ -527,7 +527,7 @@ def wfn_fingerprint(wfn) -> str:
     digest = hashlib.sha256()
     digest.update(WFN_FINGERPRINT_SCHEME.encode("ascii"))
     for label, value in (
-        ("loaded:energies", np.asarray(wfn.energies, dtype=np.float64)),
+        ("loaded:energies", np.asarray(getattr(wfn, "file_energies", wfn.energies), dtype=np.float64)),
         ("loaded:kpoints", np.asarray(wfn.kpoints, dtype=np.float64)),
     ):
         fingerprint_update_value(digest, label, value)

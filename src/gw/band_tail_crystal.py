@@ -92,7 +92,9 @@ def read_levels(wfns, wfn, meta, *, n_external: int) -> Levels:
     from ._bank_quadrature import response_weights
     from .degen_average import TOL_DEGENERACY_RY, average_within_degenerate_sets
     from .efermi import band_in_occupation_window
+    from .start_levels import dft_energies
     energy, f, _, _, census = response_weights(wfns, meta)
+    energy = dft_energies(wfn, energy)
     if int(census["band_start"]) != 0:
         raise ValueError(
             f"GATE w_band_tail_bands: got: first band {census['band_start']}; want: 0; why: "
