@@ -100,9 +100,9 @@ def mirrored(rows, p: int):
 
 
 def wave_chunks(n_g: int, bytes_per_wave: float) -> tuple:
-    """``(width, starts)`` of equal chunks of plane waves bounded by ``<= 256 MiB``."""
+    """``(width, starts)`` of equal chunks of plane waves bounded by ``<= TILE_BYTES`` (1 GiB)."""
     import runtime.tiles as _tiles
-    cap = min(int(_tiles.TILE_BYTES), int(_tiles.PJRT_DOUBLE_BUF_BYTES))
+    cap = int(_tiles.TILE_BYTES)
     width = _tiles.tile_units(bytes_per_wave, n_g, cap_bytes=cap, balanced=True)
     return width, lax.optimization_barrier(jnp.arange(0, n_g, width))
 
@@ -127,19 +127,26 @@ def pad_leading_to_mesh(arr: np.ndarray, p_sz, pad_val=0) -> np.ndarray:
     return out
 
 
-def compiled(mesh, fn, in_specs, out_specs, **options):
+def compiled(mesh, fn, in_specs, out_specs, *, name: str | None = None, **options):
     """Compile a ``shard_map`` program on ``mesh`` via ``distrib_la.cuda_lhs_jit``."""
     from distrib_la import cuda_lhs_jit
     shardings = jax.tree.map(lambda spec: NamedSharding(mesh, spec), out_specs,
                              is_leaf=lambda x: isinstance(x, P))
-    return cuda_lhs_jit(mesh, shard_map(fn, mesh=mesh, in_specs=in_specs, out_specs=out_specs,
+    body = fn
+    if name is not None:
+        def _named_shard_body(*args, **kwargs):
+            return fn(*args, **kwargs)
+        _named_shard_body.__name__ = str(name)
+        _named_shard_body.__qualname__ = str(name)
+        body = _named_shard_body
+    return cuda_lhs_jit(mesh, shard_map(body, mesh=mesh, in_specs=in_specs, out_specs=out_specs,
                                         check_vma=False), out_shardings=shardings, **options)
 
 
 @lru_cache(maxsize=8)
 def real_rows_sharded_program(mesh, spec=P(None, ("x", "y"), None)):
     """Cached ``shard_map`` program computing :func:`real_rows` on sharding ``spec``."""
-    return compiled(mesh, real_rows, (spec,), spec)
+    return compiled(mesh, real_rows, (spec,), spec, name="real_rows_sharded")
 
 
 def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int, *, already_mirrored: bool = False):
@@ -147,7 +154,7 @@ def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int, *, alr
     from lxkit import ordered_psum_scatter
     real_mat_cplx_rows = (not jnp.iscomplexobj(mat)) and jnp.iscomplexobj(rows_padded)
 
-    def one(_, start):
+    def _apply_face_wave_chunk(_, start):
         blk = lax.dynamic_slice_in_dim(rows_padded, start, width, axis=-1)
         c = blk if already_mirrored else mirrored(blk, p)
         if real_mat_cplx_rows:
@@ -157,5 +164,5 @@ def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int, *, alr
             prod = mat @ c
         return None, ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True)
 
-    _, out = lax.scan(one, None, starts, unroll=1)
+    _, out = lax.scan(_apply_face_wave_chunk, None, starts, unroll=1)
     return jnp.moveaxis(out, 0, 1).reshape(int(mat.shape[0]) // p, -1)

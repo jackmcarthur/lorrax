@@ -83,22 +83,34 @@ def _bind_live_stages(meta):
 @lru_cache(maxsize=16)
 def _spread_program(mesh, count: int, donate: bool = True):
     """Fused ``shard_map``: ``(total[r] + w[r] * x for r in range(count))`` reading ``x`` once from HBM."""
-    def local(total, w, x):
+    def _stack_spread(total, w, x):
         return tuple(t + w[r] * x for r, t in enumerate(total))
     kw = {"donate_argnums": (0,)} if donate else {}
-    return _compiled(mesh, local, ((FACE,) * count, REP, FACE), (FACE,) * count, **kw)
+    return _compiled(mesh, _stack_spread, ((FACE,) * count, REP, FACE), (FACE,) * count, **kw)
 
 
 @lru_cache(maxsize=16)
 def _collect_program(mesh, count: int, donate: bool = True):
     """Fused ``shard_map``: ``x + sum_r w[r, q] * parts[r]`` with fixed arity ``count = len(parts)``."""
-    def local(x, w, parts):
+    def _stack_collect(x, w, parts):
         acc = x
         for r, p in enumerate(parts):
             acc = acc + w[r][:, None, None] * p
         return acc
     kw = {"donate_argnums": (0,)} if donate else {}
-    return _compiled(mesh, local, (FACE, REP, (FACE,) * count), FACE, **kw)
+    return _compiled(mesh, _stack_collect, (FACE, REP, (FACE,) * count), FACE, **kw)
+
+
+def _run_host_axpy_batch(store, spills, ops, release_fn) -> None:
+    """Pure-host worker applying queued ``HostQStore.axpy_slot`` ops and freeing temporary spills."""
+    try:
+        for i_q, slot_ops in ops:
+            src_slots = [sp.get_slot_host(i_q, agree=False) for sp in spills]
+            for dst_slot, eff_w, existed in slot_ops:
+                store.axpy_slot(dst_slot, src_slots, eff_w, add=existed)
+    finally:
+        for sp in spills:
+            release_fn(sp)
 
 
 def _is_paired_q(potentials, iq: int) -> bool:
@@ -136,6 +148,7 @@ class Stack:
     def __init__(self, prep: "Preparation", n: int, *, readonly_ok: bool = False):
         from common.q_sweep import allocate_q_spill_output
         self.prep, self.n, self.written = prep, int(n), set()
+        self._writer = None
         self.real = bool(prep.real.all())
         shape, kind = (self.n * prep.n_q, prep.n_mu, prep.n_mu), np.float64 if self.real else np.complex128
         size = float(np.prod(shape, dtype=float)) * np.dtype(kind).itemsize / prep.mesh.size
@@ -157,25 +170,37 @@ class Stack:
         total = max(1, self.n * self.prep.n_q)
         return self.host_bytes * (1.0 - len(self.written) / total)
 
+    def flush(self) -> None:
+        """Drain any pending asynchronous host-RAM accumulations on this stack."""
+        writer = getattr(self, "_writer", None)
+        if writer is not None:
+            writer.flush()
+
     def _host_slot_ref(self, row: int, iq: int):
         """Return ``(store, slot_idx)`` if ``(row, iq)`` is host-RAM-backed, ``None`` if unwritten, else ``False``."""
+        self.flush()
         if self.store.tier != "host":
             return False
         if (row, iq) not in self.written:
             return None
         return self.store, row * self.prep.n_q + iq
 
-    def put(self, row: int, rows, x, weight=None) -> None:
+    def put(self, row: int, rows, x, weight=None, *, writer=None) -> None:
         """``x`` ``(q, n, n)`` for the q in ``rows``; times ``weight[iq]``."""
+        self.flush()
         x = algebra.in_field(x, self.prep.mesh, real=self.real)
         if weight is not None:
             w = everywhere(np.asarray(weight)[rows.start:rows.stop, None, None], self.prep.mesh)
             x = x * w
-        self.store.put_device(row * self.prep.n_q + rows.start, x)
+        if writer is not None:
+            self.store.put_device(row * self.prep.n_q + rows.start, x, writer=writer)
+        else:
+            self.store.put_device(row * self.prep.n_q + rows.start, x)
         self.written.update((row, iq) for iq in rows)
 
     def get(self, row: int, rows):
         """The same, real where all these q equal their opposites."""
+        self.flush()
         prep, first = self.prep, row * self.prep.n_q
         if (row, rows.start) not in self.written:
             return _empty(prep, rows)
@@ -261,33 +286,89 @@ class Stack:
         if not active or not parts:
             return
         q = self.prep.q_weight[rows.start:rows.stop]
-        # On Tier-2 host stacks, D2H the source ``parts`` ONCE and accumulate all ``N_tau`` rows
-        # directly in host RAM across threads (cuts 2*N_tau PCIe transfers down to len(parts) D2H).
+        # On Tier-2 host stacks, D2H the source ``parts`` ONCE (with concurrent bounded D2H prefetch)
+        # and accumulate all ``N_tau`` rows asynchronously on ``AsyncQHostWriter``'s serialized host lane.
         if self.store.tier == "host" and len(parts) <= 2 * len(active):
-            from common.host_spill import release_host_spill, safe_delete_owned, spill_to_q_host
+            from common.host_spill import (
+                AsyncQHostWriter,
+                _live_pinned_burst_cap,
+                prefetch_small_shards_to_host_async,
+                release_host_spill,
+                safe_delete_owned,
+                spill_to_q_host,
+            )
+            cap = _live_pinned_burst_cap()
+            casts = []
             spills = []
+            inflight_bytes = 0
+            next_i = 0
+
+            def _local_nbytes(arr) -> int:
+                shards = getattr(arr, "addressable_shards", None)
+                return sum(int(getattr(sh.data, "nbytes", 0)) for sh in shards) if shards else 0
+
+            def _prime_casts() -> None:
+                nonlocal inflight_bytes, next_i
+                while next_i < len(parts):
+                    p_i = parts[next_i]
+                    est = _local_nbytes(p_i)
+                    if casts and inflight_bytes + est > cap:
+                        break
+                    cast_p = algebra.in_field(p_i, self.prep.mesh, real=self.real)
+                    c_bytes = _local_nbytes(cast_p)
+                    prefetch_small_shards_to_host_async(cast_p)
+                    casts.append((cast_p, p_i, c_bytes))
+                    inflight_bytes += c_bytes
+                    next_i += 1
+
             try:
-                for p in parts:
-                    cast_p = algebra.in_field(p, self.prep.mesh, real=self.real)
+                _prime_casts()
+                while casts:
+                    cast_p, orig_p, c_bytes = casts.pop(0)
                     try:
-                        spills.append(spill_to_q_host(cast_p, delete=(cast_p is not p), readonly_ok=True))
+                        spills.append(spill_to_q_host(cast_p, delete=(cast_p is not orig_p), readonly_ok=True))
                     except BaseException:
-                        safe_delete_owned(cast_p, p)
+                        safe_delete_owned(cast_p, orig_p)
                         raise
-                for i_q, iq in enumerate(rows):
-                    src_slots = [sp.get_slot_host(i_q, agree=False) for sp in spills]
-                    q_w = float(q[i_q])
-                    for l_idx in active:
-                        l_i = int(l_idx)
-                        eff_w = w_np[:, l_i] * q_w
-                        if not np.any(eff_w):
-                            continue
-                        existed = (l_i, iq) in self.written
-                        self.store.axpy_slot(l_i * self.prep.n_q + iq, src_slots, eff_w, add=existed)
-                        self.written.add((l_i, iq))
-            finally:
+                    inflight_bytes = max(0, inflight_bytes - c_bytes)
+                    _prime_casts()
+            except BaseException:
+                for cast_p, orig_p, _ in casts:
+                    safe_delete_owned(cast_p, orig_p)
                 for sp in spills:
                     release_host_spill(sp)
+                raise
+
+            ops = []
+            newly_written = []
+            for i_q, iq in enumerate(rows):
+                q_w = float(q[i_q])
+                slot_ops = []
+                for l_idx in active:
+                    l_i = int(l_idx)
+                    eff_w = w_np[:, l_i] * q_w
+                    if not np.any(eff_w):
+                        continue
+                    existed = (l_i, iq) in self.written
+                    slot_ops.append((l_i * self.prep.n_q + iq, eff_w, existed))
+                    newly_written.append((l_i, iq))
+                if slot_ops:
+                    ops.append((i_q, slot_ops))
+            if not ops:
+                for sp in spills:
+                    release_host_spill(sp)
+                return
+            if self._writer is None:
+                self._writer = AsyncQHostWriter()
+            try:
+                self._writer.submit_host_work(
+                    _run_host_axpy_batch, self.store, spills, ops, release_host_spill, max_inflight=1,
+                )
+            except BaseException:
+                for sp in spills:
+                    release_host_spill(sp)
+                raise
+            self.written.update(newly_written)
             return
         parts_t = tuple(parts)
         n_parts = len(parts_t)
@@ -310,6 +391,9 @@ class Stack:
             )
 
     def release(self) -> None:
+        writer, self._writer = getattr(self, "_writer", None), None
+        if writer is not None:
+            writer.close(suppress_error=True)
         if self.store is not None:
             self.store.release()
         prep = getattr(self, "prep", None)
@@ -323,6 +407,10 @@ class Joined(Stack):
 
     def __init__(self, a: Stack, b: Stack, n_b: int | None = None):
         self.prep, self.n, self.parts = a.prep, a.n + (b.n if n_b is None else n_b), (a, b)
+
+    def flush(self) -> None:
+        for part in self.parts:
+            part.flush()
 
     def _host_slot_ref(self, row: int, iq: int):
         a, b = self.parts
@@ -411,19 +499,23 @@ class Preparation:
                 self.lap("orbital tables")
             with _bind_live_stages(meta):
                 with timing.section("forces.moments", announce=True, label="Forces: moments"):
-                    stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
-                    self.lap("stored moments", *([stored.raw] if getattr(stored, "is_resident", False) else []))
+                    from common.q_store import AsyncQStoreWriter
                     self.potentials = bt.Potentials(self.crystal, op, wfn, meta, config,
                                                     zeta_source=zeta_source, mesh_xy=mesh_xy)
+                    if self.n_q > 0 and hasattr(self.potentials, "prefetch"):
+                        self.potentials.prefetch(0)
+                    stored = bt._stored_moments(wfns, meta, config, levels, self.qids, mesh_xy)
+                    self.lap("stored moments", *([stored.raw] if getattr(stored, "is_resident", False) else []))
                     self.real = np.zeros(self.n_q, bool)                    # q = -q, and so are its matrices (under TRS)
                     self._fields(V_q)
                     self.potentials.close()
                     #: Moments of the stored bands and (``closure``) of all: row ``4 set + kappa``.
                     self.stored = Stack(self, 4 * self.n_sets, readonly_ok=True)
-                    for rows in self.groups:
-                        for row in range(self.stored.n):
-                            self.stored.put(row, rows, stored.get_device(
-                                row * self.n_q + rows.start, row * self.n_q + rows.stop))
+                    with AsyncQStoreWriter(self.stored.store) as writer:
+                        for rows in self.groups:
+                            for row in range(self.stored.n):
+                                self.stored.put(row, rows, stored.get_device(
+                                    row * self.n_q + rows.start, row * self.n_q + rows.stop), writer=writer)
                     stored.release()
                     stored = None
             # Keep ShardedProjectors and ShardedAtoms distributed (Closure differentiates
@@ -459,6 +551,12 @@ class Preparation:
         stack = getattr(self, attr, None)
         if stack is None:
             return None
+        try:
+            stack.flush()
+        finally:
+            writer, stack._writer = getattr(stack, "_writer", None), None
+            if writer is not None:
+                writer.close(suppress_error=True)
         setattr(self, attr, None)
         self.stacks.discard(stack)
         stack.prep = None
@@ -580,12 +678,12 @@ class Preparation:
 
     def blocks(self, n: int, rows, held: int, *, both: bool = False) -> list:
         """``n`` samples in blocks; ``held`` matrices of these q per sample may be on the devices at once."""
-        from lxkit import memory
         matrix = self.matrix(rows)
         share = _BLOCK_BOTH if both else _BLOCK
         work = _WORK_BOTH if both else _WORK
-        room = min(share * self.device_budget, memory.room(bucketed=False) - work * matrix)
-        size = max(1, int(room / (held * matrix)))
+        room = min(share * self.device_budget, max(matrix, self.device_budget - work * matrix))
+        raw = max(1, int(room / max(held * matrix, 1.0)))
+        size = 1 << (raw.bit_length() - 1)
         return [np.arange(i, min(i + size, n)) for i in range(0, n, size)]
 
     @contextmanager
@@ -610,7 +708,7 @@ class Preparation:
     def _fields(self, V_q) -> None:
         """``F`` of every q as rows ``(n_q, nu, n_G)``, their frame ``h`` and closure moments."""
         from common.host_spill import safe_delete_owned
-        from common.q_store import slice_q_span, update_q_span
+        from common.q_store import AsyncQStoreWriter, slice_q_span, update_q_span
         from ..v_source import VSource
         mesh, potentials, self.fields = self.mesh, self.potentials, None
         coulomb = VSource.of(V_q, mesh_xy=mesh).store
@@ -620,65 +718,89 @@ class Preparation:
         # so multi-q TRIM grids allocate float64 (2x smaller). Gate on TRS so magnetic SOC
         # systems without TRS never assume real matrices at q = -q.
         all_trim = trs and all(potentials.fixed(iq) for iq in range(self.n_q))
-        first_v = None
+        cached_v: dict[int, object] = {}
+        cached_bytes = 0.0
         fixed_by_group: list[list[bool]] = []
-        if all_trim:
-            for g_idx, rows in enumerate(groups):
-                v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
-                fixed = [potentials.fixed(iq) and bool(r)
-                         for iq, r in zip(rows, algebra.real_matrices(v, mesh, bt._REAL_TOL))]
-                self.real[rows.start:rows.stop] = [f and _is_paired_q(potentials, iq) for iq, f in zip(rows, fixed)]
-                fixed_by_group.append(fixed)
-                if g_idx == 0:
-                    first_v = v
-                else:
-                    safe_delete_owned(v, coulomb.raw)
-        keep_real_fields = bool(all_trim and self.real.all() and int(self.wfn.nspinor) == 1)
-        self.frame = Stack(self, 1, readonly_ok=True)
-        if getattr(self, "_keep_handoff", False) and not getattr(self, "_handoff_defer_frame", False):
-            self._frame_h_inv = Stack(self, 1, readonly_ok=True)
-        self.closure = Stack(self, 4 * self.n_sets, readonly_ok=True)
-        for g_idx, rows in enumerate(groups):
-            if g_idx == 0 and first_v is not None:
-                v, fixed = first_v, fixed_by_group[0]
-                first_v = None
-            else:
-                v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
-                if g_idx < len(fixed_by_group):
-                    fixed = fixed_by_group[g_idx]
-                else:
-                    fixed = [trs and potentials.fixed(iq) and bool(r)
-                             for iq, r in zip(rows, algebra.real_matrices(v, mesh, bt._REAL_TOL))]
-            frame_is_real = bool(all(fixed))
-            if hasattr(self, "_fixed_q"):
-                self._fixed_q[rows.start:rows.stop] = fixed
-            if hasattr(self, "_frame_real"):
-                self._frame_real[rows.start:rows.stop] = frame_is_real
-            frame = self.run(algebra.frame_stage, [algebra.in_field(v, mesh, real=frame_is_real)])
-            if not algebra.all_finite([frame["h_sub"], frame["h_inv"]], mesh):
-                raise ValueError(
-                    "GATE forces_coulomb: got: a Coulomb matrix between interpolation vectors that is not "
-                    "positive; want: V_q = zeta^+ v zeta; why: the fields are normalized with it; fix: "
-                    "rebuild zeta and V.")
-            for i, iq in enumerate(rows):
-                f, waves, paired, odd = potentials.make(iq, slice_q_span(frame["h_inv"], i, 1, mesh),
-                                                        real=fixed[i])
-                self._odd_part = max(float(getattr(self, "_odd_part", 0.0)), float(odd))
-                moments = potentials.closure(f, waves, paired)
-                for row in range(4 * self.n_sets):
-                    self.closure.put(row, range(iq, iq + 1), moments[row:row + 1])
-                self.real[iq] = paired
-                if not (keep_real_fields and not jnp.iscomplexobj(f)):
-                    f = f if jnp.iscomplexobj(f) else complex_rows(f, waves.partner, mesh)
-                if self.n_q == 1:
-                    self.fields = f
-                else:
-                    if self.fields is None:                             # filled in place: a second copy may not fit
-                        self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
-                    self.fields = update_q_span(self.fields, f, iq, mesh)
-            self.frame.put(0, rows, frame["h_sub"])
+        try:
+            if all_trim:
+                paired_mask = [_is_paired_q(potentials, iq) for iq in range(self.n_q)]
+                if all(paired_mask):
+                    coulomb_is_real = not np.issubdtype(np.dtype(coulomb.dtype), np.complexfloating)
+                    if coulomb_is_real:
+                        self.real[:] = True
+                        fixed_by_group = [[True] * len(rows) for rows in groups]
+                    else:
+                        for g_idx, rows in enumerate(groups):
+                            v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
+                            fixed = [potentials.fixed(iq) and bool(r)
+                                     for iq, r in zip(rows, algebra.real_matrices(v, mesh, bt._REAL_TOL))]
+                            self.real[rows.start:rows.stop] = [f and paired_mask[iq] for iq, f in zip(rows, fixed)]
+                            fixed_by_group.append(fixed)
+                            v_bytes = float(len(rows)) * 16.0 * float(self.n_mu * self.n_mu) / max(1, int(mesh.size))
+                            if g_idx == 0 or (coulomb.tier != "device" and self.roomy(cached_bytes + v_bytes)):
+                                cached_v[g_idx] = v
+                                cached_bytes += v_bytes
+                            else:
+                                safe_delete_owned(v, coulomb.raw)
+                            if not all(fixed):
+                                break
+            keep_real_fields = bool(all_trim and self.real.all() and int(self.wfn.nspinor) == 1)
+            self.frame = Stack(self, 1, readonly_ok=True)
+            if getattr(self, "_keep_handoff", False) and not getattr(self, "_handoff_defer_frame", False):
+                self._frame_h_inv = Stack(self, 1, readonly_ok=True)
+            self.closure = Stack(self, 4 * self.n_sets, readonly_ok=True)
+            stores = [self.frame.store, self.closure.store]
             if getattr(self, "_frame_h_inv", None) is not None:
-                self._frame_h_inv.put(0, rows, frame["h_inv"])
+                stores.append(self._frame_h_inv.store)
+            with AsyncQStoreWriter(stores) as writer:
+                for g_idx, rows in enumerate(groups):
+                    v = cached_v.pop(g_idx, None)
+                    if v is not None:
+                        fixed = fixed_by_group[g_idx]
+                    else:
+                        v = coulomb.get_device(rows.start, rows.stop, mesh_xy=mesh)
+                        if g_idx < len(fixed_by_group):
+                            fixed = fixed_by_group[g_idx]
+                        else:
+                            fixed = [trs and potentials.fixed(iq) and bool(r)
+                                     for iq, r in zip(rows, algebra.real_matrices(v, mesh, bt._REAL_TOL))]
+                    frame_is_real = bool(all(fixed))
+                    if hasattr(self, "_fixed_q"):
+                        self._fixed_q[rows.start:rows.stop] = fixed
+                    if hasattr(self, "_frame_real"):
+                        self._frame_real[rows.start:rows.stop] = frame_is_real
+                    frame = self.run(algebra.frame_stage, [algebra.in_field(v, mesh, real=frame_is_real)])
+                    safe_delete_owned(v, coulomb.raw)
+                    if not algebra.all_finite([frame["h_sub"], frame["h_inv"]], mesh):
+                        raise ValueError(
+                            "GATE forces_coulomb: got: a Coulomb matrix between interpolation vectors that is not "
+                            "positive; want: V_q = zeta^+ v zeta; why: the fields are normalized with it; fix: "
+                            "rebuild zeta and V.")
+                    for i, iq in enumerate(rows):
+                        f, waves, paired, odd = potentials.make(iq, slice_q_span(frame["h_inv"], i, 1, mesh),
+                                                                real=fixed[i])
+                        if iq + 1 < self.n_q and hasattr(potentials, "prefetch"):
+                            potentials.prefetch(iq + 1)
+                        self._odd_part = max(float(getattr(self, "_odd_part", 0.0)), float(odd))
+                        moments = potentials.closure(f, waves, paired)
+                        for row in range(4 * self.n_sets):
+                            self.closure.put(row, range(iq, iq + 1), moments[row:row + 1], writer=writer)
+                        self.real[iq] = paired
+                        if not (keep_real_fields and not jnp.iscomplexobj(f)):
+                            f = f if jnp.iscomplexobj(f) else complex_rows(f, waves.partner, mesh)
+                        if self.n_q == 1:
+                            self.fields = f
+                        else:
+                            if self.fields is None:                     # filled in place: a second copy may not fit
+                                self.fields = jnp.zeros((self.n_q, *f.shape[1:]), f.dtype, device=f.sharding)
+                            self.fields = update_q_span(self.fields, f, iq, mesh)
+                    self.frame.put(0, rows, frame["h_sub"], writer=writer)
+                    if getattr(self, "_frame_h_inv", None) is not None:
+                        self._frame_h_inv.put(0, rows, frame["h_inv"], writer=writer)
+        finally:
+            for cv in cached_v.values():
+                safe_delete_owned(cv, coulomb.raw)
+            cached_v.clear()
         if self.real.all() and int(self.wfn.nspinor) == 1 and jnp.iscomplexobj(self.fields):
             spec = getattr(getattr(self.fields, "sharding", None), "spec", ROWS)
             self.fields = real_rows_sharded_program(mesh, spec)(self.fields)
