@@ -600,6 +600,19 @@ def closure_orbital_pull_program(
             if atoms_sharded and atoms_meta_sharded:
                 at_index = lax.all_gather(at_idx_in, ("x", "y"), axis=0, tiled=True)
                 at_pos = None if real_gamma else lax.all_gather(at_pos_in, ("x", "y"), axis=0, tiled=True)
+            elif atoms_sharded:
+                n_at_pad = int(mesh.size) * int(at_basis.shape[0])
+                pad_a = n_at_pad - int(at_idx_in.shape[0])
+                if pad_a < 0:
+                    raise ValueError(
+                        f"closure_orbital_pull: atoms.index leading dim ({int(at_idx_in.shape[0])}) "
+                        f"exceeds padded sharded atom count ({n_at_pad})."
+                    )
+                at_index = jnp.pad(at_idx_in, ((0, pad_a), (0, 0))) if pad_a else at_idx_in
+                at_pos = (
+                    None if real_gamma
+                    else (jnp.pad(at_pos_in, ((0, pad_a), (0, 0), (0, 0))) if pad_a else at_pos_in)
+                )
             else:
                 at_index = at_idx_in
                 at_pos = None if real_gamma else at_pos_in
@@ -1072,8 +1085,15 @@ def closure_orbital_pull(
     has_atoms = atoms is not None and half is not None
     atoms_sh_use = (_is_sharded_xy(half) if atoms_sharded is None else bool(atoms_sharded)) if has_atoms else False
     atoms_meta_sh = bool(atoms_sh_use and _is_sharded_xy(atoms.index))
+    if atoms_sh_use and not real_gamma and _is_sharded_xy(atoms.position) != atoms_meta_sh:
+        raise ValueError(
+            "closure_orbital_pull: atoms.index and atoms.position must have matching ('x', 'y') sharding "
+            "when atoms_sharded=True and real_gamma=False."
+        )
 
-    if not with_table or table is None:
+    if with_table and table is None:
+        raise ValueError("closure_orbital_pull: table must not be None when with_table=True.")
+    if not with_table:
         t_mode_use = "full80"
     elif table_mode is not None:
         t_mode_use = str(table_mode)

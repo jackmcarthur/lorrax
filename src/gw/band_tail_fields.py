@@ -2204,6 +2204,16 @@ def _pull_program_pg_jit(
         # ---- n_blk > 1: ISDF route_g plane-block streaming ----
         n_pts_slab = n_pg * ps
         b_slab = _choose_b_slab(n, many, block, n_blk, n_pts_slab, slab_cap_eff)
+        if with_half:
+            b_slab = min(
+                b_slab,
+                _tiles.tile_units(
+                    16.0 * float(n_at_h) * float(3 * n_s_h + rank_h),
+                    b_slab, cap_bytes=r_cap,
+                ),
+            )
+            if int(half_many) > 0:
+                b_slab = max(1, min(b_slab, max(1, int(half_many) * block)))
         rows = many * b_slab
         n_fblk = -(-n // rows)
         p_of_as = off_of_as = None
@@ -2403,6 +2413,11 @@ def pull_program(
         ax, n_pg, n_blk = choose_plane_blocks(g_grid.grid, 2, axis=g_grid.axis, cap_bytes=slab_cap)
         if with_half:
             h_sharded = _is_sharded_xy(atoms.basis)
+            if _is_sharded_xy(atoms.index) != h_sharded:
+                raise ValueError(
+                    "pull_program(..., with_half=True): atoms.index and atoms.basis must have "
+                    "matching ('x', 'y') sharding."
+                )
             fn = _pull_program_pg_jit(
                 mesh, plan, g_grid, int(block), bool(paired), False, int(n_pg), int(n_blk),
                 0, 0, r_super_cap, slab_cap, bool(return_turned),

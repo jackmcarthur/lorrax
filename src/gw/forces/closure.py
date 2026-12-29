@@ -261,11 +261,14 @@ class Closure:
             v_bar_d, beta_bar_d, b_bar_d, c_bar_d, val_d = parts_dev
             v_bar = np.asarray(here(v_bar_d))
             if self._sharded_proj:
-                beta_bar = np.asarray(beta_bar_d.addressable_data(0)) if local_1 else np.asarray(beta_bar_d)[:n_at]
+                beta_bar = (np.asarray(beta_bar_d.addressable_data(0))
+                            if local_1 else np.asarray(collectives.gather_to_host(beta_bar_d))[:n_at])
             else:
                 beta_bar = np.asarray(here(beta_bar_d))
-            b_bar_own = np.asarray(b_bar_d.addressable_data(0)) if local_1 else np.asarray(b_bar_d)[:n_at]
-            c_bar_own = np.asarray(c_bar_d.addressable_data(0)) if local_1 else np.asarray(c_bar_d)[:n_at]
+            b_bar_own = (np.asarray(b_bar_d.addressable_data(0))
+                         if local_1 else np.asarray(collectives.gather_to_host(b_bar_d))[:n_at])
+            c_bar_own = (np.asarray(c_bar_d.addressable_data(0))
+                         if local_1 else np.asarray(collectives.gather_to_host(c_bar_d))[:n_at])
             value = float(np.asarray(here(val_d)))
             safe_delete(v_bar_d, beta_bar_d, b_bar_d, c_bar_d, val_d)
             self._agrees(value, pulls, row)
@@ -333,7 +336,7 @@ class Closure:
                 v_np = np.asarray(here(v_bar_d))
                 if self._sharded_proj:
                     beta_np = (np.asarray(beta_bar_d.addressable_data(0))
-                               if local_1 else np.asarray(beta_bar_d)[:n_at])
+                               if local_1 else np.asarray(collectives.gather_to_host(beta_bar_d))[:n_at])
                 else:
                     beta_np = np.asarray(here(beta_bar_d))
                 b_np = np.asarray(here(b_bar_d))
