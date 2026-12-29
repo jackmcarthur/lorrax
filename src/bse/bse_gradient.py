@@ -64,29 +64,31 @@ def _direct_program(mesh, kgrid: tuple, rows: int):
     from ffi.fft import make_local_kfft_klead
     from lxkit import ordered_psum
     nk = prod(kgrid)
+    inv_sqrt_nk = 1.0 / sqrt(nk)
     transform = make_local_kfft_klead(mesh, kgrid, kind="ifftn", norm="ortho")
-
-    def to_cells(t):
-        """Amplitudes per k to amplitudes per lattice vector.  The matrix is symmetric: its own transpose."""
-        return jax.custom_derivatives.linear_call(
-            lambda _, x: transform(x), lambda _, x: transform(x), (), t)
-
-    def energy(psi_c, psi_v, w, x, p):
-        t = jnp.einsum("kcsm,cvk->kvsm", psi_c, x)
-        t = to_cells(jnp.einsum("kvsm,kvtn->ksmtn", t, jnp.conj(psi_v)))
-        return -p / sqrt(nk) * jnp.sum(w[:, None, :, None] * (t.real**2 + t.imag**2))
 
     def local(p, x, psi_c, psi_v, w_r, total_w):
         x = _all(_all(x, "x", 0), "y", 1)
+        psi_v_conj = jnp.conj(psi_v)
+        alpha = -p * inv_sqrt_nk
         n, n_nu = w_r.shape[:2]
 
         def tile(total, start):                                     # the last one starts early, repeats left out
             first = jnp.minimum(start, n - rows)
             new = first + jnp.arange(rows) >= start
             c = lax.dynamic_slice_in_dim(psi_c, first, rows, axis=3) * new
-            w = lax.dynamic_slice_in_dim(w_r, first, rows, axis=0).reshape(rows, n_nu, nk)
-            e, (g_c, g_v, g_w) = jax.value_and_grad(energy, argnums=(0, 1, 2))(
-                c, psi_v, jnp.moveaxis(w, -1, 0).real, x, p)        # real: W_(-q) = W_q^*
+            w = jnp.moveaxis(
+                lax.dynamic_slice_in_dim(w_r, first, rows, axis=0).reshape(rows, n_nu, nk), -1, 0,
+            ).real                                                  # real: W_(-q) = W_q^*
+            u = jnp.einsum("kcsm,cvk->kvsm", c, x)
+            t = transform(jnp.einsum("kvsm,kvtn->ksmtn", u, psi_v_conj))
+            g_w = alpha * jnp.sum(t.real**2 + t.imag**2, axis=(1, 3))
+            e = jnp.sum(w * g_w)
+            # Analytical Wirtinger backward (dE = Re sum g dz; symmetric ifftn has transform^T == transform).
+            g_a = transform(((2.0 * alpha) * w)[:, None, :, None, :] * jnp.conj(t))
+            g_u = jnp.einsum("ksmtn,kvtn->kvsm", g_a, psi_v_conj)
+            g_c = jnp.einsum("kvsm,cvk->kcsm", g_u, x)
+            g_v = jnp.conj(jnp.einsum("ksmtn,kvsm->kvtn", g_a, u))
 
             def add(a, b, axis):
                 old = lax.dynamic_slice_in_dim(a, first, rows, axis=axis)
@@ -132,9 +134,23 @@ def _refuse(data, tda: bool, include_w: bool) -> None:
         why = ("kgrid_fine", "the k grid of the GW run", "slopes on interpolated orbitals have no way back yet")
     elif data.get("qp_rotation") is not None:
         why = ("qp_rotations_file", "amplitudes between DFT bands", "the forces follow the DFT orbitals")
+    else:
+        kshift = data.get("k_shift")
+        if kshift is None:
+            kshift = data.get("kshift")
+        if kshift is not None:
+            kshift_arr = np.asarray(kshift, dtype=float).ravel()
+            if kshift_arr.size and np.any(np.abs(kshift_arr) > 1.0e-12):
+                why = (
+                    f"shifted k-grid kshift={tuple(float(v) for v in kshift_arr)}",
+                    "an unshifted Gamma-centered k-grid (0, 0, 0)",
+                    "exciton_gradient.h5 and forces require an unshifted k-grid containing Gamma",
+                    "use an unshifted k-grid or drop exciton_weights.",
+                )
     if why:
+        fix = why[3] if len(why) > 3 else "drop one of the two keys."
         raise ValueError(f"GATE exciton_gradient: got: exciton_weights with {why[0]}; want: {why[1]}; why: {why[2]}; "
-                         "fix: drop one of the two keys.")
+                         f"fix: {fix}")
 
 
 def exciton_gradient(data: dict, mesh, amplitudes, energies, weights, *, tda=True, include_w=True) -> dict:
@@ -169,8 +185,9 @@ def exciton_gradient(data: dict, mesh, amplitudes, energies, weights, *, tda=Tru
     psi_c, psi_v, w_r = data["psi_c_X"], data["psi_v_Y"], data["W_R"]
     n_s, n_mu, n_nu = psi_c.shape[2], psi_c.shape[3] // mesh.shape["x"], psi_v.shape[3] // mesh.shape["y"]
     room = _TILE_SHARE * float(device_budget_bytes()) / (16.0 * 5 * nk * n_s**2 * n_nu)
-    direct, exchange = _direct_program(mesh, kgrid, max(1, min(n_mu, int(room)))), _exchange_program(mesh)
     spin = exchange_spin_weight(n_s, data["exchange_channel"]) / nk
+    direct = _direct_program(mesh, kgrid, max(1, min(n_mu, int(room))))
+    exchange = _exchange_program(mesh) if spin != 0.0 else None
     pairs = jnp.zeros((nk, psi_c.shape[3], psi_v.shape[3]), dtype=jnp.float64, device=NamedSharding(mesh, _PAIRS))
     n_v, n_c = int(data["n_val"]), int(data["n_cond"])
     rep = NamedSharding(mesh, P())
@@ -183,22 +200,24 @@ def exciton_gradient(data: dict, mesh, amplitudes, energies, weights, *, tda=Tru
         x = amplitudes[s, 0]
         dm_cc, dm_vv = dm_accum(dm_cc, dm_vv, p[s], x, n_c_i, n_v_i)
         e_w, *of_w, pairs = direct(p[s], x, psi_c, psi_v, w_r, pairs)
-        e_v, *of_v = exchange(p[s] * spin, x, psi_c, psi_v, data["psi_c_Y_cX"], data["psi_v_X_vY"], data["V_q0"])
-        slopes = [a + b + c for a, b, c in zip(slopes, of_w, of_v)]
-        parts += [float(gather_to_host(e)) for e in (e_v, e_w)]
+        if spin != 0.0:
+            e_v, *of_v = exchange(p[s] * spin, x, psi_c, psi_v, data["psi_c_Y_cX"], data["psi_v_X_vY"], data["V_q0"])
+            slopes = [a + b + c for a, b, c in zip(slopes, of_w, of_v)]
+            parts += [float(gather_to_host(e_v)), float(gather_to_host(e_w))]
+        else:
+            slopes = [a + b for a, b in zip(slopes, of_w)]
+            parts[1] += float(gather_to_host(e_w))
     # Omega = sum P[m, n] h[n, m]: electrons, and holes with the other sign.
     dm_cc_h, dm_vv_h = (np.asarray(gather_to_host(a)) for a in (dm_cc, dm_vv))
     dm = np.zeros((nk, n_v + n_c, n_v + n_c), dtype=np.complex128)
     dm[:, n_v:, n_v:] = dm_cc_h[:, :n_c, :n_c]
     dm[:, :n_v, :n_v] = dm_vv_h[:, :n_v, :n_v]
-    # JAX: dE = Re sum g d psi.
+    # JAX: dE = Re sum g d psi. Keep psi_c/psi_v sharded on device (never gather O(n_k * nb * n_mu) to host).
     half_c, half_v = (0.5 * jnp.conj(g) for g in slopes)
-    on_c = _virial_program(mesh, "x")(psi_c, half_c)
-    on_v = _virial_program(mesh, "y")(psi_v, half_v)
-    slope_c, slope_v, on_c, on_v = (np.asarray(gather_to_host(a)) for a in (
-        half_c, half_v, on_c, on_v))
+    on_c = np.asarray(gather_to_host(_virial_program(mesh, "x")(psi_c, half_c)))
+    on_v = np.asarray(gather_to_host(_virial_program(mesh, "y")(psi_v, half_v)))
     out = dict(
-        density_matrix=dm, psi_c=slope_c[:, :n_c], psi_v=slope_v[:, :n_v], kgrid=kgrid, weights=p,
+        density_matrix=dm, psi_c=half_c[:, :n_c], psi_v=half_v[:, :n_v], kgrid=kgrid, weights=p,
         pairs=pairs * (-1.0 / sqrt(nk)), exchange=float(parts[0]), direct=float(parts[1]),
         virial=np.concatenate([on_v[:, :n_v], on_c[:, :n_c]], axis=1),
         omega=float(p @ energies[:len(p)]))
@@ -247,25 +266,33 @@ def _virial_program(mesh, axis: str):
 
 
 def write_exciton_gradient(path: str, found: dict, data: dict, mesh, *, n_occ: int) -> str:
-    """``exciton_gradient.h5``; the pair distribution, one matrix per lattice vector, is written by all ranks."""
+    """``exciton_gradient.h5``; ``pair_distribution`` and ``psi_slope`` are written collectively via ``SlabIO``."""
     from common.collectives import collective_atomic_file_transaction
     from file_io.commit_state import assert_committed, open_h5_settled
     from file_io.slab_io import SlabIO
     from .bse_window import _generate_kpts_grid
     n_v, n_mu, dm = int(data["n_val"]), int(data["n_rmu"]), found["density_matrix"]
-    first, shape = n_occ - n_v, (prod(found["kgrid"]), n_mu, n_mu)
-    density = np.zeros((shape[0], first + dm.shape[1]))              # weights of the lowest bands
+    psi_v, psi_c = found["psi_v"], found["psi_c"]
+    nk = int(prod(found["kgrid"]))
+    n_c = int(psi_c.shape[1])
+    n_s = int(psi_v.shape[2])
+    first, shape = n_occ - n_v, (nk, n_mu, n_mu)
+    slope_shape = (nk, n_v + n_c, n_s, n_mu)
+    density = np.zeros((nk, first + dm.shape[1]))                    # weights of the lowest bands
     density[:, first:] = np.einsum("knn->kn", dm).real
     small = dict(density=density, density_matrix=dm, virial=found["virial"], exciton_weights=found["weights"],
-                 kpts=_generate_kpts_grid(*found["kgrid"], (0.0, 0.0, 0.0)),
-                 psi_slope=np.concatenate([found["psi_v"], found["psi_c"]], axis=1)[..., :n_mu])
+                 kpts=_generate_kpts_grid(*found["kgrid"], (0.0, 0.0, 0.0)))
     numbers = {k: found[k] for k in ("omega", "bands", "exchange", "direct")} | dict(
         units="Ry", first_band=first, kgrid=np.asarray(found["kgrid"]))
+    expected_bytes = 8 * prod(shape) + 16 * prod(slope_shape)
 
     def write(staging):
-        with SlabIO(staging, mode="w", mesh=mesh, expected_bytes=8 * prod(shape)) as io:
+        with SlabIO(staging, mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
             io.create_dataset("pair_distribution", shape=shape, dtype=np.float64, attrs=numbers)
             io.write_slab("pair_distribution", found["pairs"], offset=(0, 0, 0))
+            io.create_dataset("psi_slope", shape=slope_shape, dtype=np.complex128, attrs={"storage": "slab"})
+            io.write_slab("psi_slope", psi_v, offset=(0, 0, 0, 0), valid_shape=(nk, n_v, n_s, n_mu))
+            io.write_slab("psi_slope", psi_c, offset=(0, n_v, 0, 0), valid_shape=(nk, n_c, n_s, n_mu))
             for name, value in small.items():
                 io.write_attr(name, value)
 
@@ -287,22 +314,56 @@ class ExcitonGradient:
     exchange: float
     direct: float
     kgrid: tuple[int, int, int]
-    kpts: np.ndarray            # (n_k, 3) fractional
-    density_matrix: np.ndarray  # (n_k, n, n)
-    psi_slope: np.ndarray       # (n_k, n, nspinor, n_mu)
-    virial: np.ndarray          # (n_k, n)
+    kpts: np.ndarray                 # (n_k, 3) fractional
+    density_matrix: np.ndarray       # (n_k, n, n)
+    psi_slope: np.ndarray | None     # (n_k, n, nspinor, n_mu), or None when deferred (load_slope=False)
+    virial: np.ndarray               # (n_k, n)
+    k_order: np.ndarray | None = None
+    psi_slope_shape: tuple[int, int, int, int] | None = None
+    psi_slope_is_dataset: bool = True
 
     @property
     def stop(self) -> int:
         return self.first + self.density_matrix.shape[1]
 
 
-def read_exciton_gradient(path: str, *, k_crys=None, mesh=None) -> ExcitonGradient | None:
+def read_psi_slope_slab(
+    path: str,
+    mesh,
+    *,
+    partition_spec=P(None, None, None, ("x", "y")),
+    shape=None,
+    offset=None,
+    valid_shape=None,
+):
+    """Collectively read distributed ``psi_slope`` ``(n_k, n_b, nspinor, n_mu)`` via ``SlabIO``."""
+    from file_io.slab_io import SlabIO
+
+    with SlabIO(path, mode="r", mesh=mesh) as io:
+        return io.read_slab(
+            "psi_slope",
+            shape=shape,
+            dtype=np.complex128,
+            offset=offset,
+            valid_shape=valid_shape,
+            mesh=mesh,
+            partition_spec=partition_spec,
+        )
+
+
+def read_exciton_gradient(
+    path: str, *, k_crys=None, mesh=None, load_slope: bool = True,
+) -> ExcitonGradient | None:
     """Read ``exciton_gradient.h5`` (or return None if ``path`` holds weights only).
 
-    If ``k_crys`` is given, reorders the k axis of ``kpts``, ``density_matrix``, ``psi_slope``,
-    and ``virial`` to match ``k_crys`` modulo reciprocal lattice vectors.
+    Supports both distributed ``SlabIO`` dataset storage and legacy attr storage for
+    ``psi_slope`` without ever broadcasting ``psi_slope`` over the KV coordination store.
+    Pass ``load_slope=False`` to defer ``psi_slope`` for distributed ``SlabIO`` reads.
+    If ``k_crys`` is given, reorders the k axis of ``kpts``, ``density_matrix``,
+    ``psi_slope``, and ``virial`` to match ``k_crys`` modulo reciprocal lattice vectors.
     """
+    from common.collectives import gather_to_host
+    from common.kpoint_utils import match_kpoints_periodic
     from file_io.commit_state import open_h5_settled, rank0_read_payload
 
     def _read():
@@ -310,33 +371,61 @@ def read_exciton_gradient(path: str, *, k_crys=None, mesh=None) -> ExcitonGradie
             if "pair_distribution" not in f:
                 return None
             of = f["pair_distribution"].attrs
-            return (
-                {k: float(of[k]) for k in ("omega", "bands", "exchange", "direct")},
-                int(of["first_band"]),
-                tuple(int(n) for n in of["kgrid"]),
-                *(np.asarray(f[k][()]) for k in ("kpts", "density_matrix", "psi_slope", "virial")),
-            )
+            numbers = {k: float(of[k]) for k in ("omega", "bands", "exchange", "direct")}
+            first_b = int(of["first_band"])
+            kgrid_t = tuple(int(n) for n in of["kgrid"])
+            kpts_h, dm_h, vir_h = (np.asarray(f[k][()]) for k in ("kpts", "density_matrix", "virial"))
+            if "psi_slope" in f:
+                slope_ds = f["psi_slope"]
+                slope_shape = tuple(int(s) for s in slope_ds.shape)
+                slope_is_dataset = True
+                # Only read dataset inline on single-process / mesh=None; distributed runs use SlabIO.
+                slope_h = np.asarray(slope_ds[()]) if (load_slope and mesh is None) else None
+            elif "psi_slope" in f.attrs or "psi_slope" in of:
+                raw_attr = np.asarray(f.attrs["psi_slope"] if "psi_slope" in f.attrs else of["psi_slope"])
+                slope_shape = tuple(int(s) for s in raw_attr.shape)
+                slope_is_dataset = False
+                slope_h = raw_attr
+            else:
+                raise KeyError(f"exciton_gradient.h5 at {path!r} is missing 'psi_slope'")
+            return numbers, first_b, kgrid_t, kpts_h, dm_h, vir_h, slope_h, slope_shape, slope_is_dataset
 
     found = (_read() if mesh is None
              else rank0_read_payload(path, stage="bse.exciton_gradient.read", read=_read, mesh=mesh))
     if found is None:
         return None
-    numbers, first, kgrid, k, p, slope, virial = found
+    numbers, first, kgrid, k, p, virial, slope, slope_shape, slope_is_dataset = found
+    k_order = None
     if k_crys is not None:
-        d = np.asarray(k_crys, float)[:, None] - np.asarray(k, float)[None]
-        err = np.abs(d - np.rint(d)).max(axis=2)
-        at = err.argmin(axis=1)
-        max_err = float(err[np.arange(len(at)), at].max()) if len(at) else 0.0
-        if max_err >= 1.0e-6 or len(np.unique(at)) != len(at):
+        try:
+            at, _ = match_kpoints_periodic(k_crys, k, sign=-1, tol=1.0e-6, require_bijection=True)
+        except ValueError as exc:
             raise ValueError(
-                f"GATE exciton_gradient_kpts: got k-point match error {max_err:.2e} with "
-                f"{len(np.unique(at))}/{len(at)} unique matches for {path}; want exact bijection (< 1e-6); "
+                f"GATE exciton_gradient_kpts: {exc} for {path}; want exact bijection (< 1e-6); "
                 "fix: match WFN k-grid to the BSE run that produced exciton_gradient.h5."
-            )
-        k, p, slope, virial = k[at], p[at], slope[at], virial[at]
+            ) from exc
+        k_order = at
+        k, p, virial = k[at], p[at], virial[at]
+        if slope is not None:
+            slope = slope[at]
+    if load_slope and slope is None and slope_is_dataset:
+        if mesh is not None:
+            from common.host_spill import safe_delete
+            n_mu = int(slope_shape[3])
+            slab = read_psi_slope_slab(path, mesh, partition_spec=P(None, None, None, ("x", "y")))
+            try:
+                slope = np.asarray(gather_to_host(slab))[..., :n_mu]
+            finally:
+                safe_delete(slab)
+        else:
+            with open_h5_settled(path, "r") as f:
+                slope = np.asarray(f["psi_slope"][()])
+        if k_order is not None:
+            slope = slope[k_order]
     return ExcitonGradient(
         path=path, first=first, **numbers, kgrid=kgrid,
         kpts=k, density_matrix=p, psi_slope=slope, virial=virial,
+        k_order=k_order, psi_slope_shape=slope_shape, psi_slope_is_dataset=slope_is_dataset,
     )
 
 

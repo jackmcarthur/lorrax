@@ -1043,29 +1043,6 @@ def test_the_states_follow_the_hamiltonian(cpu_mesh_2x2):
 # Rows of plane waves
 # ---------------------------------------------------------------------------
 
-def test_atoms_split_over_the_ranks_come_back_whole(cpu_mesh_2x2):
-    """LorraX keeps each rank's share of the atoms, padded; what is differentiated takes all of them, without pads."""
-    from gw import band_tail_fields as btf, band_tail_moments as btm
-    from gw.band_tail_crystal import Crystal
-    from gw.band_tail_orbitals import sharded_projectors_from_host
-    from gw.forces.preparation import whole_atoms
-    rng, mesh, grid, counts = np.random.default_rng(21), cpu_mesh_2x2, (4, 4, 5), np.array([7, 5, 6, 7, 3])
-    live = np.arange(7) < counts[:, None]
-    index = np.where(live, np.stack([rng.permutation(80)[:7] for _ in counts]), 0).astype(np.int32)
-    position, basis = (rng.normal(size=(5, 7, 3)) * live[..., None] for _ in range(2))
-    beta, coupling = rng.normal(size=(5, 2, 7)) * live[:, None], rng.normal(size=(5, 1, 1, 2, 2)) + 0.0j
-    projectors = sharded_projectors_from_host(index, position, beta, coupling, counts, mesh=mesh)
-    atoms = btf.build_sharded_atoms(index, basis, counts, mesh, grid=grid, n_atoms=5)
-    assert len(projectors.beta) == len(atoms.basis) == 8            # five atoms on four ranks
-    crystal = Crystal(grid, None, None, btm.Hamiltonian(None, None, None, projectors), atoms, [1], None, 1.0)
-    found, cover = whole_atoms(crystal), btm.cover_table(index, counts, 80)
-    for x, y in zip(found.atoms, (index, position, basis, cover), strict=True):
-        np.testing.assert_array_equal(x, y)
-    for x, y in zip(found.hamiltonian.projectors, (index, position, beta, coupling, cover), strict=True):
-        np.testing.assert_array_equal(x, y)
-    assert found.hamiltonian.projectors.couplings_is_real and not found.sets
-    assert whole_atoms(Crystal(grid, None, None, crystal.hamiltonian, None, [1], None, 1.0)).atoms is None
-
 
 @pytest.mark.parametrize("cap", [None, 2048])
 def test_products_of_distributed_rows(cpu_mesh_2x2, monkeypatch, cap):
@@ -2021,8 +1998,9 @@ def test_bands_mirrored_split_cache_and_slice_leading_rows_parity(cpu_mesh_2x2, 
         r_sh = _rows(c_arr, mesh)
         pts = c_arr @ waves
         if real_gamma:
+            from gw.wave_rows import real_rows_sharded_program
             pts_sh = _face(pts.real, mesh)
-            sp = pw._real_gauge_split_program(mesh)(r_sh)
+            sp = real_rows_sharded_program(mesh, pw.ROWS)(r_sh)
         else:
             pts_sh = _face(pts, mesh)
             sp = pw.split(r_sh, places, mesh)

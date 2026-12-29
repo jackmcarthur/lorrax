@@ -27,6 +27,7 @@ from jax import lax, shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from . import band_tail_moments as btm
+from .wave_rows import pad_leading_to_mesh
 
 _RANKS = P(("x", "y"))
 _AT_SHARD_1D = P(("x", "y"),)
@@ -54,14 +55,7 @@ class ShardedProjectors:
     couplings_is_real: bool | None = None
 
 
-def _pad_leading_np(arr: np.ndarray, p_sz: int, pad_val=0) -> np.ndarray:
-    n = int(arr.shape[0])
-    n_pad = max(p_sz, -(-n // p_sz) * p_sz)
-    if n_pad == n:
-        return np.ascontiguousarray(arr)
-    out = np.full((n_pad, *arr.shape[1:]), pad_val, dtype=arr.dtype)
-    out[:n] = arr
-    return out
+_pad_leading_np = pad_leading_to_mesh
 
 
 def sharded_projectors_from_host(
@@ -81,7 +75,7 @@ def sharded_projectors_from_host(
 
     def _put(arr, dtype, pad_val, spec):
         return device_put_process_local(
-            _pad_leading_np(np.asarray(arr, dtype=dtype)[:n_atoms], p_sz, pad_val),
+            pad_leading_to_mesh(np.asarray(arr, dtype=dtype)[:n_atoms], p_sz, pad_val),
             NamedSharding(mesh, spec),
         )
 
