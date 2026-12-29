@@ -356,7 +356,8 @@ class MeanField:
         out = ionic_gradient(wfn, self.species, self.grid, local.reshape(self.grid), core.reshape(self.grid),
                              truncation_2d=self.slab)
         if self.other is not None:
-            weight, none = np.asarray(slope.start).reshape(self.grid), np.zeros(self.grid)
+            none = np.zeros(self.grid)
+            weight = none + np.reshape(slope.start, (*self.grid,) if np.ndim(slope.start) else ())
             for species, sign in ((self.other, 1.0), (self.species, -1.0)):
                 out += sign * ionic_gradient(wfn, species, self.grid, weight, none, truncation_2d=self.slab)
         atom = self.put(np.asarray(self.setup.row_atom_idx))

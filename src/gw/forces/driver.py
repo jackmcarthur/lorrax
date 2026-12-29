@@ -127,7 +127,8 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
     from .energies import Workspace, carrier_energy, exchange_minus_xc, rpa_correlation
     from .kernel import read_kernel
     from .preparation import Preparation
-    group, out, carriers, kernel, name = config.forces, {}, None, None, ""
+    from .active import States
+    group, out, carriers, kernel, states, name = config.forces, {}, None, None, None, ""
     base = Path(getattr(config, "input_dir", None) or ".")
     if group.density_file:
         energy, f, *_ = response_weights(wfns, meta)
@@ -136,10 +137,13 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy) -> di
             path, group.density_state, n_occ=int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1, k_crys=k_crys,
             energy=energy, mesh=mesh_xy)
         carriers, kernel = without_small(carriers), read_kernel(path, k_crys, mesh_xy)
+        if kernel is not None and kernel.rotation is not None:
+            states = States.of(kernel, energy - float(energy[f > 0.5].max()))
+            carriers = states.diagonal()
         _refuse_symmetry(wfn, sym, carriers)
         _refuse_unfitted(carriers, int(meta.b_id_3))
     prep = Preparation(wfns, wfn, meta, config, sym=sym, V_q=V_q, zeta_source=zeta_source, mesh_xy=mesh_xy,
-                       carriers=carriers)
+                       carriers=carriers, states=states)
     work = Workspace.of(prep, group.frequencies)
     note = (f"{prep.levels.n_stored} stored bands and the closure above them, {prep.n_mu} interpolation "
             f"points, {len(work.rule.nu)} frequencies, {len(work.rule.tau)} times")

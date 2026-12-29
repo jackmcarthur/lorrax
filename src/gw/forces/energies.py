@@ -30,6 +30,7 @@ from common.units import RYD_TO_EV
 
 from .. import band_tail_algebra as algebra
 from . import matrices, quadrature
+from .active import follow, rotated
 from .bands import (
     Backward, Outer, StoredBands, carrier_terms, exchange_term, power_terms, response_terms)
 from .closure import Closure
@@ -52,6 +53,8 @@ def _weights(prep: Preparation) -> tuple:
     """``N_k p`` of the stored bands, as chi0 counts the occupied ones, and how deep (Ry) electrons and holes lie."""
     p, n = np.zeros(prep.energy.shape), min(prep.energy.shape[1], prep.carriers.shape[1])
     p[:, :n] = prep.carriers[:, :n]
+    if prep.states is not None:                                     # the bands only stand for the omitted ones
+        return p, prep.states.depth(prep.gap)
     return p, tuple(float(max(np.max(np.where(p != 0.0, d, 0.0)), 0.0)) for d in (prep.energy - prep.gap, -prep.energy))
 
 
@@ -417,8 +420,10 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
         if len(waves):
             near = prep.band_sums(list(response_terms(energy, n_occ, waves)), c.shape[1] - n_chi)
             chi = Joined(work.chi, near)
-        terms = list(carrier_terms(energy, n_occ, p, gap, rule))
-        line = prep.band_sums(terms, n_line)
+        states = prep.states
+        p_line, e_line = (p, None) if states is None else (n_k * states.weight, states.energy)
+        terms = list(carrier_terms(energy, n_occ, p_line, gap, rule, e_line))
+        line = prep.band_sums(terms, n_line, states)
         prep.lap("sums of the carriers")
         pairs, cell = None if kernel is None else kernel.line(prep), None
         if kernel is None and head_wanted(prep.config):            # an exciton is neutral: nothing is left
@@ -448,19 +453,24 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
         first, stop = int(on[0]), int(on[-1]) + 1
         if kernel is not None:
             first, stop = min(first, kernel.first), max(stop, kernel.stop)
-        orbitals = stored.load(first, stop)
-        outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p) / n_k
+        orbitals = stored.load(first, stop) if states is None else rotated(
+            stored, stored.load(states.first, states.first + states.mix.shape[1]), states.mix, states.energy)
+        outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p_line) / n_k
         bare = exchange_term(energy, n_occ, np.ones(energy.shape), 0)
         exchange = stored.act([stored.frame * jnp.asarray(-prep.q_weight)[:, None, None]], outer,
                               [bare.f], [bare.g], ((0, 0, 0, 1.0),))[1][0]
         exchange = float((own * row_products(orbitals.rows, exchange, prep.mesh)).sum())
         v_xc = field.v_xc()
         outer.add(-1.0 * field.on(field.replaced(), orbitals), own, 0.0 * own)
-        mine = _outer_slope(work, [*terms, exchange_term(energy, n_occ, p, n_line),
-                                   *power_terms(energy, p, n_line + 1)], z, pulls, 4, outer, own, back)
+        terms.append(exchange_term(energy, n_occ, p_line, n_line))
+        if states is None:
+            mine = _outer_slope(work, [*terms, *power_terms(energy, p, n_line + 1)], z, pulls, 4, outer, own, back)
+        else:
+            mine, chi_states, of_window = follow(
+                work, kernel, states, outer, terms, z, pulls, 4, n_line + 1, back, _SAME_ORBITALS)
         for stack in (z, pulls):
             stack.release()
-        if kernel is not None:
+        if kernel is not None and states is None:
             _follow_kernel(work, kernel, outer, own)
         if cell is not None:
             cell.follow(back, slope)
@@ -469,8 +479,9 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
         half = orbitals.rows * jnp.asarray(0.5 * own)[..., None]
         density = field.density(orbitals, half)
         # e_n itself follows H; so do the states, among themselves and with all others.
-        chi_n = half + back.rotation(orbitals, outer.mixing) + _following(work, outer, back)
-        slope.pairs.append((orbitals, chi_n))
+        chi_n = half + (back.rotation(orbitals, outer.mixing) + _following(work, outer, back)
+                        if states is None else chi_states)
+        slope.pairs += [(orbitals, chi_n)] + ([] if states is None else [of_window])
         slope.local, slope.projector = slope.local + mine.local, slope.projector + mine.projector
         slope.xc, slope.start = slope.xc - density, density
         prep.lap("carriers follow", chi_n)

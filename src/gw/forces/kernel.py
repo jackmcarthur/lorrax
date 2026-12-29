@@ -40,6 +40,10 @@ class Kernel:
     density_matrix: np.ndarray          # (n_k, n, n): dOmega = sum P[m, n] <n|dH|m>
     slope: np.ndarray                   # (n_k, n, mu): Q, points as in the centroid file, components fastest
     virial: np.ndarray                  # (n_k, n): Re <psi_n|Q_n>
+    #: With ``qp_rotations_file`` the bands above are quasiparticle states: ``<band|state>`` and their energies.
+    rotation: np.ndarray | None = None  # (n_k, m, m), both from rotation_first on
+    rotation_energy: np.ndarray | None = None
+    rotation_first: int = 0
 
     @property
     def stop(self) -> int:
@@ -124,12 +128,15 @@ def read_kernel(path: str, k_crys, mesh) -> Kernel | None:
             of = f["pair_distribution"].attrs
             return ({k: float(of[k]) for k in ("omega", "bands", "exchange", "direct")}, int(of["first_band"]),
                     tuple(int(n) for n in of["kgrid"]),
-                    *(f[k][()] for k in ("kpts", "density_matrix", "psi_slope", "virial")))
+                    *(f[k][()] for k in ("kpts", "density_matrix", "psi_slope", "virial")),
+                    (f["rotation"][()], f["rotation_energy"][()], int(of["rotation_first"])) if "rotation" in f else None)
     found = rank0_read_payload(path, stage="forces.kernel", read=read, mesh=mesh)
     if found is None:
         return None
-    numbers, first, kgrid, k, p, slope, virial = found
+    numbers, first, kgrid, k, p, slope, virial, turned = found
     d = np.asarray(k_crys)[:, None] - k[None]
     at = np.abs(d - np.rint(d)).max(axis=2).argmin(axis=1)          # read_weights has checked that the grids agree
     return Kernel(path, first, **numbers, kgrid=kgrid, density_matrix=p[at], virial=virial[at],
-                  slope=np.swapaxes(slope[at], 2, 3).reshape(*slope.shape[:2], -1))
+                  slope=np.swapaxes(slope[at], 2, 3).reshape(*slope.shape[:2], -1),
+                  **({} if turned is None else dict(
+                      rotation=turned[0][at], rotation_energy=turned[1][at], rotation_first=turned[2])))

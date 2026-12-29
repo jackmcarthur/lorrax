@@ -129,8 +129,6 @@ def _refuse(data, tda: bool, include_w: bool) -> None:
         why = ("full_bse or local_fields", "the Tamm-Dancoff problem with W", "only its energy is written here")
     elif data["densified"]:
         why = ("kgrid_fine", "the k grid of the GW run", "slopes on interpolated orbitals have no way back yet")
-    elif data.get("qp_rotation") is not None:
-        why = ("qp_rotations_file", "amplitudes between DFT bands", "the forces follow the DFT orbitals")
     if why:
         raise ValueError(f"GATE exciton_gradient: got: exciton_weights with {why[0]}; want: {why[1]}; why: {why[2]}; "
                          "fix: drop one of the two keys.")
@@ -224,11 +222,19 @@ def write_exciton_gradient(path: str, found: dict, data: dict, mesh, *, n_occ: i
     first, shape = n_occ - n_v, (prod(found["kgrid"]), n_mu, n_mu)
     density = np.zeros((shape[0], first + dm.shape[1]))              # weights of the lowest bands
     density[:, first:] = np.einsum("knn->kn", dm).real
-    small = dict(density=density, density_matrix=dm, virial=found["virial"], exciton_weights=found["weights"],
+    turned = {}
+    if data.get("qp_rotation") is not None:                          # the window holds quasiparticle states
+        from file_io.restart_bundle import read_qp_rotations_artifact
+        made = read_qp_rotations_artifact(data["qp_rotation"]["path"])
+        lo, u = int(data["qp_rotation"]["band_range"][0]), np.asarray(made["U_mnk"])
+        turned = dict(rotation=u, rotation_energy=np.asarray(made["E_qp_nk_rydberg"], float))
+        own, density = u[:, :, first - lo:first - lo + dm.shape[1]], np.zeros((shape[0], lo + u.shape[1]))
+        density[:, lo:] = np.einsum("kim,kmn,kin->ki", own, dm, own.conj()).real
+    small = dict(density=density, density_matrix=dm, virial=found["virial"], exciton_weights=found["weights"], **turned,
                  kpts=_generate_kpts_grid(*found["kgrid"], (0.0, 0.0, 0.0)),
                  psi_slope=np.concatenate([found["psi_v"], found["psi_c"]], axis=1)[..., :n_mu])
     numbers = {k: found[k] for k in ("omega", "bands", "exchange", "direct")} | dict(
-        units="Ry", first_band=first, kgrid=np.asarray(found["kgrid"]))
+        units="Ry", first_band=first, kgrid=np.asarray(found["kgrid"]), **({"rotation_first": lo} if turned else {}))
 
     def write(staging):
         with SlabIO(staging, mode="w", mesh=mesh, expected_bytes=8 * prod(shape)) as io:

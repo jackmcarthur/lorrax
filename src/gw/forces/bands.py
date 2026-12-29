@@ -74,10 +74,13 @@ def power_terms(energy, weight, first: int):
             yield Term(first + kappa, None, *outer[kappa - m], *inner[m], share=comb(kappa, m), block=first)
 
 
-def carrier_terms(energy, n_occ: int, weight, gap: float, rule: CarrierRule):
-    """Sigma_c: ``X = e_a - e_n`` with internal electrons, which count negative, ``e_n - e_a`` with holes."""
+def carrier_terms(energy, n_occ: int, weight, gap: float, rule: CarrierRule, outer_energy=None):
+    """Sigma_c: ``X = e_a - e_n`` with internal electrons, which count negative, ``e_n - e_a`` with holes.
+
+    ``outer_energy``: that of the outer states, if they are not the bands of ``energy``.
+    """
     filled, first = np.arange(energy.shape[1]) < n_occ, 0
-    own = np.where(weight != 0.0, energy, 0.0)                       # no overflow of other bands
+    own = np.where(weight != 0.0, energy if outer_energy is None else outer_energy, 0.0)      # no overflow of others
     for window in rule.windows:
         kinds = []
         for inside, x, sign, (low, high) in ((~filled, energy - gap, 1.0, window.electrons),
