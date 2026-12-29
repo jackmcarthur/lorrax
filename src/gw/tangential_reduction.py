@@ -14,7 +14,10 @@ import jax.numpy as jnp
 import numpy as np
 from functools import partial
 
-from distrib_la import Plan, checked_local_eigh, diagonal_like, face_sharding, hermitian_part, mesh_platform, on_face
+from distrib_la import (
+    Plan, checked_local_eigh, diagonal_like, face_diagonal_mask,
+    face_sharding, hermitian_part, mesh_key, mesh_platform, on_face,
+)
 from lxkit import ordered_psum
 from gw.tangential_pencil import (_matrix_layout, apply_real_shift_left, join_vectors, on_tiles,
                                    split_vectors, tile_adjoint, tile_block, tile_count,
@@ -128,14 +131,6 @@ _FACE_DIAG_CACHE: dict = {}
 _GRAM_ROUNDING_CACHE: dict = {}
 
 
-def _mesh_cache_key(mesh):
-    return (
-        tuple(mesh.axis_names),
-        tuple(int(d.id) for d in np.asarray(mesh.devices).flat),
-        tuple(int(s) for s in mesh.devices.shape),
-    )
-
-
 def _freeze_key(obj):
     if isinstance(obj, dict):
         return tuple((str(k), _freeze_key(v)) for k, v in sorted(obj.items()))
@@ -149,7 +144,7 @@ def _freeze_key(obj):
 def _get_even_local_batch_fn(mesh, *, has_rounding: bool, r_rows: int, gates,
                              keep_budget, local_carrier, density_gram):
     key = (
-        _mesh_cache_key(mesh),
+        mesh_key(mesh),
         bool(has_rounding),
         int(r_rows),
         _freeze_key(gates),
@@ -247,7 +242,7 @@ def _get_ordered_local_batch_fn(mesh, *, full_sizes: tuple[int, int, int, int], 
                                 gates, keep_budget, retain_span: bool, gram_keep,
                                 local_carrier, density_gram):
     key = (
-        _mesh_cache_key(mesh),
+        mesh_key(mesh),
         tuple(int(s) for s in full_sizes),
         int(half),
         _freeze_key(gates),
@@ -357,20 +352,17 @@ def _face_mesh_for(a, matrix_sharding=None):
     return None
 
 
-def _get_face_diagonal_real_fn(mesh, side: int):
-    key = (_mesh_cache_key(mesh), int(side))
+def _get_face_diagonal_real_fn(mesh):
+    key = mesh_key(mesh)
     fn = _FACE_DIAG_CACHE.get(key)
     if fn is not None:
         return fn
-    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    rx, ry = int(side) // px, int(side) // py
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
 
     def _local(tile):
-        rows = jax.lax.axis_index("x") * rx + jnp.arange(rx)
-        cols = jax.lax.axis_index("y") * ry + jnp.arange(ry)
-        loc = jnp.sum(jnp.where(rows[:, None] == cols[None, :], tile.real, 0.0), axis=-1)
+        mask = face_diagonal_mask(tile.shape[-2], tile.shape[-1])
+        loc = jnp.sum(jnp.where(mask, tile.real, 0.0), axis=-1)
         # At most one y-rank holds the column matching each local row.
         diag_x = jax.lax.psum(loc, "y")  # exact-reduce: at most one y-rank owns each diagonal entry
         return jax.lax.all_gather(diag_x, "x", axis=diag_x.ndim - 1, tiled=True)
@@ -390,14 +382,14 @@ def _face_diagonal_real(a, matrix_sharding=None):
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     if side % px or side % py:
         return jnp.real(jnp.diagonal(a, axis1=-2, axis2=-1))
-    return _get_face_diagonal_real_fn(mesh, side)(a)
+    return _get_face_diagonal_real_fn(mesh)(a)
 
 
 _AGREE_MAX_INT32_CACHE = {}
 
 
 def _get_agree_max_int32_fn(mesh):
-    key = _mesh_cache_key(mesh)
+    key = mesh_key(mesh)
     fn = _AGREE_MAX_INT32_CACHE.get(key)
     if fn is not None:
         return fn
@@ -422,54 +414,20 @@ def _agree_max_int32(val, mesh):
     return _get_agree_max_int32_fn(mesh)(val)
 
 
-_FACE_IDENTITY_CACHE: dict[tuple[object, int], object] = {}
-_FACE_DEFECT_NORMS_CACHE: dict[tuple[object, int], object] = {}
+_FACE_DEFECT_NORMS_CACHE: dict[tuple, object] = {}
 
 
-def _get_face_identity_fn(mesh, side: int):
-    key = (mesh, int(side))
-    fn = _FACE_IDENTITY_CACHE.get(key)
-    if fn is not None:
-        return fn
-    from jax import shard_map
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    r_loc, c_loc = int(side) // px, int(side) // py
-
-    def _eye_loc(ref_loc):
-        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
-        rows = ix * r_loc + jnp.arange(r_loc, dtype=jnp.int32)
-        cols = iy * c_loc + jnp.arange(c_loc, dtype=jnp.int32)
-        eye_tile = (rows[:, None] == cols[None, :]).astype(ref_loc.dtype)
-        return jnp.broadcast_to(eye_tile[None, :, :], ref_loc.shape)
-
-    fn = jax.jit(
-        shard_map(
-            _eye_loc, mesh=mesh, in_specs=(P(None, "x", "y"),),
-            out_specs=P(None, "x", "y"), check_vma=False,
-        ),
-        out_shardings=NamedSharding(mesh, P(None, "x", "y")),
-    )
-    _FACE_IDENTITY_CACHE[key] = fn
-    return fn
-
-
-def _get_face_defect_norms_fn(mesh, side: int):
-    key = (mesh, int(side))
+def _get_face_defect_norms_fn(mesh):
+    key = mesh_key(mesh)
     fn = _FACE_DEFECT_NORMS_CACHE.get(key)
     if fn is not None:
         return fn
     from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
-    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    r_loc, c_loc = int(side) // px, int(side) // py
     rep = NamedSharding(mesh, P())
 
     def _local_norms(m_loc):
-        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
-        rows = ix * r_loc + jnp.arange(r_loc, dtype=jnp.int32)
-        cols = iy * c_loc + jnp.arange(c_loc, dtype=jnp.int32)
-        on_diag = rows[:, None] == cols[None, :]
+        on_diag = face_diagonal_mask(m_loc.shape[-2], m_loc.shape[-1])
         e_loc = jnp.where(
             on_diag[None, :, :],
             jnp.asarray(1.0, dtype=m_loc.dtype) - m_loc,
@@ -542,8 +500,6 @@ def _metric_inverse_root(
     )
 
     def _make_identity(m):
-        if use_face_shard:
-            return _matrix_layout(_get_face_identity_fn(mesh, side)(m), matrix_sharding)
         return _matrix_layout(
             diagonal_like(
                 jnp.ones(m.shape[:1] + m.shape[-1:], dtype=m.real.dtype),
@@ -556,7 +512,7 @@ def _metric_inverse_root(
         # Compute ||I - M||_inf, ||I - M||_1, ||I - M||_F without keeping a full
         # (b, R, R) err or identity buffer live across the 3-way lax.switch below.
         if use_face_shard:
-            return _get_face_defect_norms_fn(mesh, side)(m)
+            return _get_face_defect_norms_fn(mesh)(m)
         err_tmp = _make_identity(m) - m
         abs_e = jnp.abs(err_tmp)
         rad = jnp.max(jnp.sum(abs_e, axis=-1), axis=-1)
@@ -730,7 +686,7 @@ def _divided_difference_scale(x, xr, o, orow, d, drow):
 
 
 def _get_gram_rounding_sharded_fn(mesh, side: int, finite: int):
-    key = (_mesh_cache_key(mesh), int(side), int(finite))
+    key = (mesh_key(mesh), int(side), int(finite))
     fn = _GRAM_ROUNDING_CACHE.get(key)
     if fn is not None:
         return fn
@@ -1030,18 +986,28 @@ def _real_paired_group_nodes(sigma, omega, pair):
     return jax.lax.complex(sigma, imag)
 
 
+def _distinct_measured_site_count(measured, *keys):
+    """Count distinct measured sites across packed columns (skipping inert gaps)."""
+    idx = jnp.arange(measured.size, dtype=jnp.int32)
+    last = jax.lax.cummax(jnp.where(measured, idx, -1), axis=0)
+    prev = jnp.concatenate((jnp.full((1,), -1, dtype=idx.dtype), last[:-1]))
+    prev_c = jnp.maximum(prev, 0)
+    first = prev < 0
+    for key in keys:
+        first = first | (key != key[prev_c])
+    return jnp.maximum(1, jnp.sum(measured & first))
+
+
 def even_density_gram_weights_real_paired(sigma, omega, pair, output_panels, active_columns, *, q_r=None):
     """Precompute ``[b, F]`` float64 pair-row weights for real-paired zero-``H`` ``density_gram=True``."""
-    o_f, m1qi = output_panels
+    o_f, _ = output_panels
     n_fin = int(o_f.shape[-1])
     b_dim = int(o_f.shape[0])
-    o_sq = jnp.sum(o_f * o_f, axis=-2)
     q_norm2 = (
         jnp.ones((b_dim, n_fin), dtype=jnp.float64)
         if q_r is None
         else _pair_average_finite(jnp.sum(q_r * q_r, axis=-2), pair)
     )
-    del o_sq, m1qi
 
     def _one(sig, omg, pr, live_f, qn2):
         # Count distinct complex sites (each pair contributes 2 complex nodes s and s*).
@@ -1050,12 +1016,7 @@ def even_density_gram_weights_real_paired(sigma, omega, pair, output_panels, act
         s_p = sig.reshape(n_fin // 2, 2)[:, 0]
         w_p = omg.reshape(n_fin // 2, 2)[:, 0]
         q_p = qn2.reshape(n_fin // 2, 2)[:, 0]
-        idx = jnp.arange(n_fin // 2, dtype=jnp.int32)
-        last = jax.lax.cummax(jnp.where(m_p, idx, -1), axis=0)
-        prev = jnp.concatenate((jnp.full((1,), -1, dtype=idx.dtype), last[:-1]))
-        prev_c = jnp.maximum(prev, 0)
-        first = (prev < 0) | (s_p != s_p[prev_c]) | (w_p != w_p[prev_c])
-        n_sites = jnp.maximum(1, jnp.sum(m_p & first))
+        n_sites = _distinct_measured_site_count(m_p, s_p, w_p)
         # Complex pencil has count = 2 * n_sites; w_s = 4*omega / (2*n_sites * q_norm2).
         wt_p = jnp.where(m_p, 2.0 * w_p / jnp.where(m_p, n_sites * q_p, 1.0), 0.0)
         return jnp.repeat(wt_p, 2)
@@ -1071,11 +1032,7 @@ def _phase_charge_weights(charge, node, live, *, q_norm2=None):
     measured = live & jnp.isfinite(node) & (node.imag != 0) & (incident_norm2 > 0)
     # Packed per-site panels have a physical prefix and may contain inert columns.
     # Compare with the preceding measured row, skipping any intervening padding.
-    col = jnp.arange(node.size, dtype=jnp.int32)
-    last = jax.lax.cummax(jnp.where(measured, col, -1), axis=0)
-    previous = jnp.concatenate((jnp.full((1,), -1, dtype=col.dtype), last[:-1]))
-    first = (previous < 0) | (node != node[jnp.maximum(previous, 0)])
-    count = jnp.maximum(1, jnp.sum(measured & first))
+    count = _distinct_measured_site_count(measured, node)
     weight = jnp.where(measured, 4 * node.imag / jnp.where(measured, incident_norm2, 1.), 0.) / count
     return measured, weight
 
@@ -1293,7 +1250,6 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     """
     g, h, output = pencil
     implicit_h = isinstance(h, dict) and bool(h.get("_implicit_h", False))
-    real_paired = implicit_h and bool(h.get("_real_paired", False))
     mesh = _face_mesh_for(g, matrix_sharding)
     if mesh is not None and int(g.shape[0]) >= 1 and compact_width is None and not implicit_h:
         plan = _local_batch_plan(eigh, mesh)
@@ -1333,172 +1289,55 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
                         local_carrier=local_carrier,
                         density_gram=density_gram,
                     )
-    # Raw column norms, before equilibration: the rounding floor's |O_a|.
-    output_norm = None if (rounding is None and not density_gram) else jnp.linalg.norm(output, axis=-2)
-    diagonal = _face_diagonal_real(g, matrix_sharding)
-    if real_paired:
-        h_pair = h["pair"]
-        diagonal = _pair_average_finite(diagonal, h_pair)
-        if output_norm is not None:
-            output_norm = jnp.sqrt(_pair_average_finite(output_norm ** 2, h_pair))
-    diagonal_ok = jnp.all(jnp.where(active_columns,
-                                  jnp.isfinite(diagonal) & (diagonal > 0),
-                                  diagonal == 0), axis=-1)
-    # Invalid physical diagonals have a finite arithmetic placeholder only;
-    # diagonal_ok is a compulsory refusal predicate, never a diagonal floor.
-    scale = jnp.where(active_columns,
-                      1 / jnp.sqrt(jnp.where(diagonal > 0, diagonal, 1)), 0)
-    if density_gram:
-        if implicit_h and real_paired:
-            h_pair = h["pair"]
-            im_re_p, re_im_p = h["phase_terms"]
-            pt_avg = (_pair_average_finite(im_re_p, h_pair), _pair_average_finite(re_im_p, h_pair))
-            qn2_p = _pair_average_finite(jnp.sum(h["q_f"] * h["q_f"], axis=-2), h_pair)
-            grp_pts = _real_paired_group_nodes(h["sigma"], h["omega"], h_pair)
-            scale = _density_gram_scale(
-                None, None, diagonal, output_norm, grp_pts, active_columns,
-                phase_terms=pt_avg, q_norm2=qn2_p,
-            )
-        elif implicit_h:
-            scale = _density_gram_scale(
-                None, None, diagonal, output_norm, rounding["points"], active_columns,
-                phase_terms=h["phase_terms"], q_norm2=h.get("q_norm2"),
-            )
-        else:
-            scale = _density_gram_scale(g, h, diagonal, output_norm, rounding["points"], active_columns)
-    rounding_eff = rounding
-    if real_paired and rounding is not None:
-        h_pair = h["pair"]
-        d_norm_p = jnp.sqrt(_pair_average_finite(jnp.asarray(rounding["derivative_norm"], jnp.float64) ** 2, h_pair))
-        rounding_eff = dict(
-            points=_real_paired_complex_nodes(h["sigma"], h["omega"], h_pair),
-            derivative_norm=d_norm_p,
-            rows=rounding["rows"],
-        )
-    g_inf_imp = None
-    if implicit_h:
-        r_inf_imp = int(g.shape[-1]) - int(h["q_f"].shape[-1])
-        if r_inf_imp > 0:
-            g_inf_imp = _matrix_layout(g[..., -r_inf_imp:], matrix_sharding)
-    g = scale[:, :, None] * g * scale[:, None, :]
-    if not implicit_h:
-        h = scale[:, :, None] * h * scale[:, None, :]
-    output = output * scale[:, None, :]
-    # Checked on the columns the keep cut below can retain (check what you use).
-    gamma, u = eigh(hermitian_part(g), cut=gates["normalized_gram_keep"]["threshold"])
-    gram_eigh_finite = jnp.all(jnp.isfinite(gamma), axis=-1) & jnp.all(jnp.isfinite(u), axis=(-2, -1))
-    largest = gamma[:, -1]
-    ratio = gamma[:, 0] / jnp.where(largest > 0, largest, 1)
-    floor = _validity_floor(scale, rounding_eff, output_norm, largest, gates=gates,
-                            matrix_sharding=matrix_sharding)
-    gram_ok = ((largest > 0) & jnp.all(jnp.isfinite(gamma), axis=-1)
-               & (gamma[:, 0] >= -floor))
-    keep = _close_gram_keep(
-        gamma, gates["normalized_gram_keep"]["threshold"] * largest[:, None], largest[:, None]
-    ) & _within_budget(gamma, keep_budget)
-    count = jnp.sum(keep, axis=-1, dtype=jnp.int64)
-    # The keep cut and multiplet decision use the entire ascending spectrum.
-    # Only its suffix can carry weight, and every parent uses the same width.
-    side = gamma.shape[-1]
-    width = side
-    if keep_budget is not None:
-        if int(keep_budget) < 0:
-            raise ValueError("a tangential pole budget must be nonnegative")
-        if carrier is None:
-            carrier = (keep_budget if matrix_sharding is None else
-                       face_ritz_carrier(matrix_sharding.mesh, keep_budget))
-        width = min(side, max(1, int(carrier)))
-        if width < min(side, int(keep_budget)):
-            raise ValueError("the reciprocal Ritz carrier must hold the full pole budget")
-    if compact_width is not None:
-        cw = min(width, max(1, int(compact_width)))
-        if not isinstance(count, jax.core.Tracer) and int(jnp.max(count)) > cw:
-            raise ValueError(
-                f"GATE tangential_compact_width: got: compact_width={cw} < max retained_rank={int(jnp.max(count))}; "
-                "want: compact_width >= max(count); why: never truncate kept Gram directions"
-            )
-        width = cw
-    no_lost_kept = jnp.ones(count.shape, dtype=bool) if width == side else (~jnp.any(keep[:, :-width], axis=-1))
-    kept, values = keep[:, -width:], gamma[:, -width:]
-    z = _matrix_layout(u[..., -width:] * (kept / jnp.sqrt(jnp.where(kept, values, 1)))[:, None, :],
-                       matrix_sharding)
-    del u
-
-    gz0 = matmul(g, z)
-    metric = matmul(z, gz0, transa="C")
-    del g
-    null_identity = diagonal_like(~kept, metric)
-    correction, metric_ok, metric_diagnostics, corrected_metric = _metric_inverse_root(
-        hermitian_part(metric) + null_identity, matmul=matmul, matrix_sharding=matrix_sharding,
-        tolerance=gates["retained_subspace_moments"]["threshold"], reference_side=side,
-        return_corrected=True)
-    metric_ok = metric_ok & no_lost_kept
-    z = matmul(z, correction) * kept[:, None, :]
-    metric = _matrix_layout(
-        (corrected_metric - null_identity) * kept[:, :, None] * kept[:, None, :],
-        matrix_sharding,
+    stage = even_members(
+        pencil, active_columns, rounding=rounding,
+        matrix_sharding=matrix_sharding, density_gram=density_gram,
     )
-    del corrected_metric
-    if implicit_h:
-        gz = _matrix_layout(matmul(gz0, correction) * kept[:, None, :], matrix_sharding)
-        del gz0, correction
-        o_z = _matrix_layout(matmul(output, z), matrix_sharding)
-        t = _project_implicit_h(
-            gz, z, scale, output, o_z,
-            q_f=h["q_f"], h_points=h.get("points"),
-            h_sigma=h.get("sigma"), h_omega=h.get("omega"), h_pair=h.get("pair"),
-            g_inf=g_inf_imp, qi=h.get("qi"), m3qi=h.get("m3qi"),
-            matmul=matmul, matrix_sharding=matrix_sharding,
-        )
-        del gz
-    else:
-        del gz0, correction
-        o_z = None
-        t = hermitian_part(matmul(z, matmul(h, z), transa="C"))
-    # The norm puts the inert spectrum strictly below every physical Ritz
-    # value, including negative physical values which must reach zero policy.
-    # The inert rows take DISTINCT sentinels in [s, 2s), s = -(||t||_F + 1), as
-    # distrib_la.deflate_zero_rows gives zero rows: one common value makes an
-    # exactly degenerate cluster of every unkept column, on which rocSOLVER
-    # zheevd behind the reflector route returns finite eigenvalues with NaN
-    # eigenvectors and info 0 (Na even-route Ritz operand c128[234,234], 133
-    # inert rows, 1-ulp perturbations: 16/400 common, 0/400 distinct; crash
-    # lane pool log crash_rb_ep1).  The inert vectors are discarded either way.
-    sentinel = -(jnp.linalg.norm(t, axis=(-2, -1)) + 1)
-    spread = 1 + jnp.arange(side - width, side, dtype=sentinel.dtype) / side
-    t = t + null_identity * (sentinel[:, None] * spread[None, :])[:, None, :]
-    del null_identity
-    poles, rotation = eigh(t)
+    # Checked on the columns the keep cut below can retain (check what you use).
+    gamma, u = eigh(hermitian_part(stage["g_eq"]), cut=gates["normalized_gram_keep"]["threshold"])
+    kept = even_keep_stage(
+        stage, gamma, u, matmul=matmul, gates=gates, keep_budget=keep_budget,
+        matrix_sharding=matrix_sharding, carrier=carrier,
+        compact_width=compact_width, return_z=True,
+    )
+    scale, output_eq = stage["scale"], stage["output_eq"]
+    del stage, gamma, u
+    poles, rotation = eigh(kept["t"])
     # A silent solver failure is refused by name (gate below), not as a zero-Ritz weight.
-    ritz_eigh_finite = (gram_eigh_finite & jnp.all(jnp.isfinite(poles), axis=-1)
-                        & jnp.all(jnp.isfinite(rotation), axis=(-2, -1)))
-    active = jnp.arange(width)[None, :] >= width - count[:, None]
-    coefficients = matmul(z, rotation) * active[:, None, :]
-    if o_z is not None:
-        b = matmul(o_z, rotation * active[:, None, :]) * active[:, None, :]
+    ritz_eigh_finite = (
+        kept["gram_eigh_finite"]
+        & jnp.all(jnp.isfinite(poles), axis=-1)
+        & jnp.all(jnp.isfinite(rotation), axis=(-2, -1))
+    )
+    width = int(poles.shape[-1])
+    active = jnp.arange(width)[None, :] >= width - kept["count"][:, None]
+    coefficients = matmul(kept["z"], rotation) * active[:, None, :]
+    if kept["o_z"] is not None:
+        b = matmul(kept["o_z"], rotation * active[:, None, :]) * active[:, None, :]
     else:
-        b = matmul(output, coefficients) * active[:, None, :]
-    del z, rotation
+        b = matmul(output_eq, coefficients) * active[:, None, :]
     poles = jnp.where(active, poles, 1.0)
-    wanted_metric = diagonal_like(kept, metric)
-    diagnostics = {
-        **metric_diagnostics,
-        "gram_diagonal_positive": diagonal_ok,
-        "gram_valid": gram_ok,
-        "gram_min_relative": ratio,
-        "gram_floor_relative": floor / jnp.where(largest > 0, largest, 1),
-        "gram_spectrum_relative": gamma / jnp.where(largest > 0, largest, 1)[:, None],
-        "retained_rank": count,
-        "gram_condition": largest / jnp.min(jnp.where(keep, gamma, jnp.inf), axis=-1),
-        "retained_metric_positive": metric_ok,
-        "retained_metric_relative": jnp.maximum(
-            jnp.linalg.norm(metric - wanted_metric, axis=(-2, -1)),
-            metric_diagnostics["metric_inverse_root_residual_fro"],
-        ) / jnp.sqrt(jnp.maximum(count, 1)),
-        "ritz_eigh_finite": ritz_eigh_finite,
-    }
+    diagnostics = _even_reduction_diagnostics(kept, ritz_eigh_finite)
     # Undo equilibration in the coefficient map used by retained-space checks.
     return (b, poles, active), diagnostics, scale[:, :, None] * coefficients
+
+
+def _even_reduction_diagnostics(stage, ritz_eigh_finite):
+    """Assemble the canonical TRS-even reduction diagnostics dictionary from Stage-2 state."""
+    diag = {k[2:]: v for k, v in stage.items() if k.startswith("m_")}
+    diag.update({
+        "gram_diagonal_positive": stage["diagonal_ok"],
+        "gram_valid": stage["gram_ok"],
+        "gram_min_relative": stage["ratio"],
+        "gram_floor_relative": stage["gram_floor_relative"],
+        "gram_spectrum_relative": stage["gram_spectrum_relative"],
+        "retained_rank": stage["count"],
+        "gram_condition": stage["gram_condition"],
+        "retained_metric_positive": stage["metric_ok"],
+        "retained_metric_relative": stage["retained_metric_relative"],
+        "ritz_eigh_finite": ritz_eigh_finite,
+    })
+    return diag
 
 
 def even_members(pencil, active_columns, *, rounding=None, matrix_sharding=None,
@@ -1553,7 +1392,7 @@ def even_members(pencil, active_columns, *, rounding=None, matrix_sharding=None,
             rows=rounding["rows"],
         )
     rounding_bound = (
-        jnp.zeros(diagonal.shape[:1], dtype=diagonal.dtype) if rounding_eff is None
+        None if rounding_eff is None
         else gram_rounding_floor(scale, rounding_eff, output_norm,
                                  finite=int(rounding_eff["points"].shape[-1]),
                                  matrix_sharding=matrix_sharding)
@@ -1586,7 +1425,8 @@ def even_members(pencil, active_columns, *, rounding=None, matrix_sharding=None,
 
 
 def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
-                    matrix_sharding=None, carrier=None, compact_width=None):
+                    matrix_sharding=None, carrier=None, compact_width=None,
+                    return_z: bool = False):
     """Stage 2 (TRS-even): normalized-Gram keep cut, metric correction, and Ritz matrix ``t``."""
     g_eq, output_eq = stage["g_eq"], stage["output_eq"]
     has_h_eq = "h_eq" in stage
@@ -1596,8 +1436,12 @@ def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
     ratio = gamma[:, 0] / jnp.where(largest > 0, largest, 1)
     side = int(gamma.shape[-1])
     fixed = -gates["normalized_gram_validity"]["threshold"] * jnp.maximum(largest, 0)
-    factor = float(gates["gram_rounding_validity"]["threshold"]["bound_factor"])
-    floor = jnp.maximum(fixed, factor * stage["rounding_bound"] + side * _UNIT_ROUNDOFF * jnp.maximum(largest, 0))
+    rb = stage.get("rounding_bound")
+    if rb is None:
+        floor = fixed
+    else:
+        factor = float(gates["gram_rounding_validity"]["threshold"]["bound_factor"])
+        floor = jnp.maximum(fixed, factor * rb + side * _UNIT_ROUNDOFF * jnp.maximum(largest, 0))
     gram_ok = ((largest > 0) & jnp.all(jnp.isfinite(gamma), axis=-1)
                & (gamma[:, 0] >= -floor))
     keep = _close_gram_keep(
@@ -1642,7 +1486,11 @@ def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
         matrix_sharding,
     )
     del corrected_metric
-    o_z = _matrix_layout(matmul(output_eq, z), matrix_sharding)
+    o_z = (
+        _matrix_layout(matmul(output_eq, z), matrix_sharding)
+        if ((not return_z) or (not has_h_eq))
+        else None
+    )
     if has_h_eq:
         del gz0, correction
         h_z = matmul(z, matmul(stage["h_eq"], z), transa="C")
@@ -1685,7 +1533,9 @@ def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
         metric_ok=metric_ok,
         retained_metric_relative=retained_metric_relative,
     )
-    if "g_inf" in stage:
+    if return_z:
+        out["z"] = z
+    elif "g_inf" in stage:
         out["z_g_inf"] = _matrix_layout(matmul(scale[:, :, None] * z, stage["g_inf"], transa="C"),
                                         matrix_sharding)
     for k, v in metric_diagnostics.items():
@@ -1706,19 +1556,7 @@ def even_output_stage(stage, poles, rotation, *, matmul, gates, matrix_sharding=
     b = matmul(o_z, rotation * active[:, None, :]) * active[:, None, :]
     poles = jnp.where(active, poles, 1.0)
     model = (b, poles, active)
-    reduction = {k[2:]: v for k, v in stage.items() if k.startswith("m_")}
-    reduction.update({
-        "gram_diagonal_positive": stage["diagonal_ok"],
-        "gram_valid": stage["gram_ok"],
-        "gram_min_relative": stage["ratio"],
-        "gram_floor_relative": stage["gram_floor_relative"],
-        "gram_spectrum_relative": stage["gram_spectrum_relative"],
-        "retained_rank": count,
-        "gram_condition": stage["gram_condition"],
-        "retained_metric_positive": stage["metric_ok"],
-        "retained_metric_relative": stage["retained_metric_relative"],
-        "ritz_eigh_finite": ritz_eigh_finite,
-    })
+    reduction = _even_reduction_diagnostics(stage, ritz_eigh_finite)
     model, zero = apply_tangential_zero_policy(model, gates=gates)
     retained = {}
     if "z_g_inf" in stage:
@@ -2027,7 +1865,6 @@ def keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None, retain_span=
         & jnp.all(jnp.isfinite(gamma), axis=-1)
         & jnp.all(jnp.isfinite(u), axis=(-2, -1))
     )
-    validity = gates["normalized_gram_validity"]["threshold"]
     keep_cut = gates["normalized_gram_keep"]["threshold"] if gram_keep is None else gram_keep
     largest = gamma[:, -1]
     ratio = gamma[:, 0] / jnp.where(largest > 0, largest, 1)
@@ -2173,8 +2010,8 @@ def paired_stage(stage, gamma_r, u_r, *, matmul, gates, matrix_sharding=None, gr
 
 def output_stage(stage, mu, rotation, *, matmul, gates, retain_span=False, matrix_sharding=None):
     """Stage 4: the Ritz step's outputs, the signed and positive models and the diagnostics."""
-    y, o_r, kept, keep_r = stage["y"], stage["o_r"], stage["kept"], stage["keep_r"]
-    inverse, scale, side, half, width = stage["inverse"], stage["scale"], stage["side"], stage["half"], stage["width"]
+    y, o_r = stage["y"], stage["o_r"]
+    inverse, side, half, width = stage["inverse"], stage["side"], stage["half"], stage["width"]
     gamma, largest, ratio, floor, count = stage["gamma"], stage["largest"], stage["ratio"], stage["floor"], stage["count"]
     gamma_r, ratio_r, count_r = stage["gamma_r"], stage["ratio_r"], stage["count_r"]
     validity = gates["normalized_gram_validity"]["threshold"]

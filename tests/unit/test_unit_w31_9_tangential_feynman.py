@@ -187,7 +187,6 @@ def test_w31_9_3_rsvd_bailout_no_syevd_identity_no_double_eigh_and_static_dilati
 
     mesh = _mesh2x2()
     n, cap = 96, 8
-    ell = cap + max(32, cap // 2)  # 40 < 48 = n // 2
     batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
     face_sh = NamedSharding(mesh, P(None, "x", "y"))
     col_ext = lambda r: max(2, int(-(-r // 2) * 2))
@@ -1147,5 +1146,292 @@ def test_w2c_real_paired_trim_float64_parity_local_and_2x2_face(density_gram):
         br = np.asarray(jax.device_get(m_f_real[0]))[bi][:, ar]
         bc = np.asarray(m_c[0])[bi][:, ac]
         np.testing.assert_allclose(br @ br.T, bc @ bc.conj().T, rtol=1e-11, atol=1e-11)
+
+
+# ===========================================================================
+# 9. P0 end-to-end TRIM symmetric_complex round-trip:
+#    LineSelection -> bank header ("conj_q") -> line_panel_states ->
+#    certify_trim_line_pair -> construct_tangential_poles (round_real_trim=True)
+# ===========================================================================
+
+
+def test_p0_trim_symmetric_complex_line_selection_to_constructor_round_trip(tmp_path, monkeypatch):
+    """End-to-end TRIM round-trip with ``LineSelection(symmetric_complex=True)``.
+
+    Verifies:
+    1. ``charge_line_selection`` enables ``symmetric_complex=True`` on a TRS-even TRIM grid
+       and emits ``(Q, O0, D0, conj(O0), conj(D0))`` line panels.
+    2. ``tangential_bank_writer(..., line_conjugate_direction="conj_q")`` stamps
+       ``header["line_panels"]["conjugate_direction"] == "conj_q"`` (and ``response_bank``
+       passes ``line_conjugate_direction`` + refuses mismatched resume headers).
+    3. ``line_panel_states`` + ``certify_trim_line_pair`` certify ``ok_direct=True`` on ``FACE``
+       with ZERO replicated ``(b, n, r)`` HLO intermediates; mismatching ``"output"`` fails closed.
+    4. Full ``construct_tangential_poles(..., execution='face')`` keeps ``round_real_trim=True``
+       active through ``_face_reduce_even_compact(real_paired=True)`` and reconstructs the
+       exact synthetic TRIM pole model ``W(s_probe)`` to ``< 1e-11``.
+    """
+    import inspect
+    from types import SimpleNamespace as NS
+
+    from common import collectives, gpu_utils
+    from common.centroid_basis import PackedCentroidBasis
+    from common.grouped_layout import build_square_grouped_shard_layout
+    from file_io import tangential_store as ts
+    from gw import response_bank as rb
+    from gw import tangential_constructor as tc
+    from gw import tangential_directions as td
+    from gw import tangential_execution as te
+    from gw import tangential_recipe as tr
+    from gw import w_isdf
+    from lxkit import memory as lx_mem
+    from symmetry_maps import QirrTables
+
+    jax.config.update("jax_enable_x64", True)
+    mesh = _mesh2x2()
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    face4_sh = NamedSharding(mesh, P(None, None, "x", "y"))
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 16e9)
+    monkeypatch.setattr(lx_mem, "room", lambda bucketed=False: int(14e9))
+
+    # Verify response_bank stamps line_conjugate_direction and guards resume mismatch.
+    rb_src = inspect.getsource(rb._produce_sample_bank_impl)
+    assert "line_conjugate_direction=_line_conj_dir" in rb_src
+    assert 'GATE response_line_panel' in rb_src
+
+    rng = np.random.default_rng(20261229)
+    nq, n, k_true = 2, 16, 6
+    poles_true = np.geomspace(0.5, 6.5, k_true)
+    # Strictly real B_true -> passive complex-symmetric W(s) = B (s - L)^-1 B^T with ||W(i*eta)|| < 1.
+    b_true = rng.standard_normal((nq, n, k_true)) / np.sqrt(n)
+    b_scale = np.max(np.linalg.norm(b_true, axis=(1, 2)))
+    b_true = b_true * (0.35 / max(b_scale, 1e-12))
+
+    def _eval_w_dw(z_val):
+        s_val = complex(z_val) ** 2
+        inv1 = 1.0 / (s_val - poles_true)
+        inv2 = -inv1 * inv1
+        w = np.einsum("bik,k,bjk->bij", b_true, inv1, b_true)
+        dw = np.einsum("bik,k,bjk->bij", b_true, inv2, b_true)
+        return w.astype(np.complex128), dw.astype(np.complex128)
+
+    m1_np = (0.5 * np.einsum("bik,bjk->bij", b_true, b_true)).astype(np.complex128)
+    m3_np = (0.5 * np.einsum("bik,k,bjk->bij", b_true, poles_true, b_true)).astype(np.complex128)
+
+    gates = tr.shared_real_pole_gates_v1_r3b
+    z_pts = np.asarray([0.5j, 1.4j, 0.8 + 0.4j, 2.0j], dtype=np.complex128)
+    recipe = dict(
+        recipe_version="shared_real_pole_v1_r5",
+        recipe_hash="p0_trim_roundtrip",
+        gate_hash=tr.table_hash(gates),
+        role_codes=dict(tr.ROLE_CODES),
+        z_ry=z_pts,
+        role=np.asarray(
+            [
+                tr.ROLE_CODES["imaginary"],
+                tr.ROLE_CODES["imaginary"],
+                tr.ROLE_CODES["line"],
+                tr.ROLE_CODES["held_imaginary"],
+            ],
+            dtype=np.int8,
+        ),
+        distinct_id=np.arange(4, dtype=np.int64),
+        held=np.asarray([False, False, False, True], dtype=np.bool_),
+        support_pair=np.zeros((4, 2), dtype=np.int64),
+        fit_ids=np.asarray([0, 1, 2], dtype=np.int64),
+        held_ids=np.asarray([3], dtype=np.int64),
+        census=dict(trs_allowed=True),
+        imaginary_width=4,
+        infinity_width=4,
+        line_direction_cap=4,
+        direction_cutoff=1e-3,
+        pole_budget=12,
+        eta_ev=0.5,
+        multiplet_relative_tolerance=1e-6,
+        density_gram=False,
+    )
+    groups = np.repeat(np.arange(2, dtype=np.int32), n // 2)
+    idx_c = np.zeros((n, 3), dtype=np.int32)
+    idx_c[:, 0] = np.arange(n)
+    basis = PackedCentroidBasis(
+        mesh, build_square_grouped_shard_layout(groups, (2, 2)), idx_c, n, (16, 4, 4),
+    )
+    assert basis.n_packed == n
+    meta = NS(
+        nkx=2, nky=1, nkz=1, nk_tot=nq, nspinor=1, nspinor_wfnfile=1, nspin=1,
+        n_rmu=n, n_rmu_padded=basis.n_packed, mu_basis=basis,
+        fft_grid=(16, 4, 4), cell_volume=64.0, tangential_recipe=recipe,
+    )
+    ledger = tr.CapacityLedger(meta, mesh_xy=mesh, device_budget_bytes=16 << 30)
+    ledger.live_stages = ()
+    meta.tangential_capacity = ledger
+    qirr = QirrTables(
+        irr_idx_q=np.arange(nq, dtype=np.int32),
+        sym_idx_q=np.zeros(nq, dtype=np.int32),
+        q_irr_frac=np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64),
+        sym_perm=np.arange(n, dtype=np.int32)[None, :],
+        L_table=np.zeros((1, n, 3), dtype=np.int32),
+        n_sym_spatial=1,
+    )
+    sym = NS(
+        trs_allowed=True,
+        q_irr_full_idx=np.arange(nq, dtype=np.int64),
+        active_symmetry_rows=np.array([0], dtype=np.int32),
+        operation_typing_source="test",
+        operation_rows=lambda rows: (
+            np.eye(3, dtype=np.int32)[None, ...],
+            np.zeros((1, 3), dtype=np.float64),
+            np.zeros((1,), dtype=np.int8),
+        ),
+        spinor_action=lambda rows, nspinor=1: np.ones((1, 1, 1), dtype=np.complex128),
+    )
+    tables = dict(qirr=qirr, q_irr_full_idx=sym.q_irr_full_idx, sym=sym)
+    ident = {k: f"p0trim_{k}" for k in ts._IDENTITY_KEYS}
+
+    # 1. LineSelection(symmetric_complex=True) selects & emits conj-paired line panels.
+    sel = td.charge_line_selection(
+        meta, mesh_xy=mesh, ordered=False, execution="face", nq=nq,
+        eigh_backend="auto", room=4 << 30,
+    )
+    assert sel.symmetric_complex is True
+    w_line_np, dw_line_np = _eval_w_dw(z_pts[2])
+    w_line_dev = collectives.device_put_process_local(w_line_np, face_sh)
+    dw_line_dev = collectives.device_put_process_local(dw_line_np, face_sh)
+    lines = sel.select(2, [w_line_dev, dw_line_dev])
+    line_payload = sel.panels(2, lines)
+
+    # 2. Write dense samples + line panels + moments into ResidentBankPayload with "conj_q".
+    dense_ids = (0, 1, 3)
+    wc_dense = np.stack([_eval_w_dw(z_pts[i])[0] for i in dense_ids], axis=1)
+    dwc_dense = np.stack([_eval_w_dw(z_pts[i])[1] for i in dense_ids], axis=1)
+    bank_payload = ts.ResidentBankPayload(
+        mesh, carrier=basis.n_packed, label="p0_trim_bank", memory_kind="host", root=tmp_path,
+    )
+    try:
+        ts.initialize_tangential_bank(
+            bank_payload, meta=meta, tables=tables, recipe=recipe, identity=ident, mesh_xy=mesh,
+        )
+        with ts.tangential_bank_writer(
+            bank_payload, meta=meta, expected_identity=ident, mesh_xy=mesh,
+            line_conjugate_direction="conj_q",
+        ) as (_, hdr_w, write):
+            write(
+                q_span=(0, nq),
+                sample_span=(0, 2),
+                Wc=collectives.device_put_process_local(wc_dense[:, :2], face4_sh),
+                dWc_ds=collectives.device_put_process_local(dwc_dense[:, :2], face4_sh),
+                M1=collectives.device_put_process_local(m1_np, face_sh),
+                M3=collectives.device_put_process_local(m3_np, face_sh),
+                line=line_payload,
+            )
+            write(
+                q_span=(0, nq),
+                sample_span=(3, 4),
+                Wc=collectives.device_put_process_local(wc_dense[:, 2:3], face4_sh),
+                dWc_ds=collectives.device_put_process_local(dwc_dense[:, 2:3], face4_sh),
+            )
+            header = hdr_w
+        assert header["complete"] is True
+        assert header["line_panels"]["conjugate_direction"] == "conj_q"
+
+        # 3. Direct line_panel_states + certify_trim_line_pair check (plus HLO zero-replication!).
+        origs_ok, _, _ = td.line_panel_states(
+            line_payload["panels"]["charge"], line_payload["counts"]["charge"], recipe,
+            sid=2, ordered=False, mesh_xy=mesh, conjugate_direction="conj_q",
+        )
+        ok_good, _ = td.certify_trim_line_pair(origs_ok[0], origs_ok[1], mesh_xy=mesh)
+        assert ok_good is True
+        direct_fn, _ = td._certify_trim_face_programs(mesh)
+        hlo_cert = direct_fn.lower(
+            origs_ok[0][1], origs_ok[0][2], origs_ok[0][3],
+            origs_ok[1][1], origs_ok[1][2], origs_ok[1][3],
+        ).compile().as_text()
+        lw = int(origs_ok[0][1].shape[-1])
+        assert f"c128[{nq},{n},{lw}]" not in hlo_cert, "certify_trim_line_pair replicated FACE panel!"
+
+        # Negative control: mismatched "output" conjugate_direction MUST fail certify_trim_line_pair!
+        origs_bad, _, _ = td.line_panel_states(
+            line_payload["panels"]["charge"], line_payload["counts"]["charge"], recipe,
+            sid=2, ordered=False, mesh_xy=mesh, conjugate_direction="output",
+        )
+        ok_bad, _ = td.certify_trim_line_pair(origs_bad[0], origs_bad[1], mesh_xy=mesh)
+        assert ok_bad is False, "Mismatched output vs conj_q panels must fail certify_trim_line_pair!"
+
+        # 4. Full construct_tangential_poles on execution='face': round_real_trim=True stays active!
+        observed_real_paired: list[bool] = []
+        captured_model: dict[str, np.ndarray] = {}
+        orig_compact = tc._face_reduce_even_compact
+
+        def _spy_compact(*args, **kwargs):
+            observed_real_paired.append(bool(kwargs.get("real_paired", False)))
+            return orig_compact(*args, **kwargs)
+
+        def _capture_write(target, b_arr, poles_arr, counts_arr, **_kw):
+            captured_model["b"] = np.asarray(jax.device_get(b_arr))
+            captured_model["poles"] = np.asarray(jax.device_get(poles_arr))
+            captured_model["counts"] = np.asarray(counts_arr)
+            return dict(q_span=(0, nq), width=int(b_arr.shape[-1]))
+
+        orig_route = tc.constructor_route
+
+        def _force_face_route(*args, **kwargs):
+            _, rec, col_ext, faces, mfields = orig_route(*args, **kwargs)
+            return "face", rec, col_ext, faces, mfields
+
+        bank_desc = dict(
+            path=bank_payload, identity=ident, tables=tables,
+            coulomb=dict(operator="test_coulomb"),
+        )
+        config = NS(
+            backend=NS(),
+            debug=NS(sigma_freq_debug_output=False),
+            sigma=NS(w_model="tangential", w_accuracy="compact"),
+        )
+        monkeypatch.setattr(tc, "_COMPACT_EVEN_MIN_SIDE", 0)
+        monkeypatch.setattr(tc, "_face_reduce_even_compact", _spy_compact)
+        monkeypatch.setattr(tc, "constructor_route", _force_face_route)
+        monkeypatch.setattr(ts, "write_tangential_model", _capture_write)
+        monkeypatch.setattr(
+            w_isdf, "response_coulomb_powers",
+            lambda _m, _c, *, mesh_xy, bank_io, q_span, need_sqrt=False: (
+                None,
+                collectives.device_put_process_local(
+                    np.broadcast_to(np.eye(n, dtype=np.complex128)[None], (q_span[1] - q_span[0], n, n)).copy(),
+                    face_sh,
+                ),
+                dict(coulomb_identity=dict(sha256="p0_coul"), support_ranks=[n] * (q_span[1] - q_span[0])),
+            ),
+        )
+        # Ensure face_batch covers all nq parents in 1 round on CPU test mesh.
+        orig_fbw = te.staged_face_batch_width
+        monkeypatch.setattr(
+            te, "staged_face_batch_width",
+            lambda *a, **kw: (nq, orig_fbw(*a, **kw)[1]),
+        )
+
+        res = tc.construct_tangential_poles(
+            bank_desc, bank_desc, meta, config, mesh_xy=mesh,
+            output=str(tmp_path / "model_p0_trim.h5"),
+            residence=lambda _nq, _w: (None, dict(residence="file")),
+        )
+        assert res["status"] == "CONSTRUCTED"
+        assert observed_real_paired == [True], (
+            f"Expected round_real_trim=True -> real_paired=True, got {observed_real_paired}"
+        )
+        # Reconstruct W(s_probe) from the constructed model and verify < 1e-11 accuracy!
+        s_probe = 1.15 + 0.35j
+        w_exact, _ = _eval_w_dw(np.sqrt(s_probe))
+        b_out = captured_model["b"]
+        p_out = captured_model["poles"]
+        cnt_out = captured_model["counts"]
+        for qi in range(nq):
+            k_q = int(cnt_out[qi])
+            assert k_q == k_true, (qi, k_q, k_true)
+            b_q = b_out[qi, :, 0, :k_q] if b_out.ndim == 4 else b_out[qi, :, :k_q]
+            p_q = p_out[qi, :k_q]
+            w_rec = (b_q * (1.0 / (s_probe - p_q))[None, :]) @ b_q.conj().T
+            np.testing.assert_allclose(w_rec, w_exact[qi], rtol=1e-11, atol=1e-11)
+    finally:
+        bank_payload.release()
+
 
 

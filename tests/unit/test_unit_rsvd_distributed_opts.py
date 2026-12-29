@@ -106,13 +106,16 @@ def test_rsvd_face_distributed_symmetric_complex_parity_high_dr_and_zero_mm_ct(m
     eigh_plan = distrib_la.plan("eigh", mesh, n=n, backend="auto")
 
     # (a) Verify finish_dil_fn HLO has ZERO collective-permute of W when symmetric_complex=True
-    #     (while symmetric_complex=False requires collective-permute for W^H = mm(w, u, transa="C")).
-    _, _, _, _, _, _, finish_sym, _, _ = td._rsvd_face_dist_helpers(
+    #     (while symmetric_complex=False requires collective-permute for W^H = mm(w, u, transa="C")),
+    #     and mm_ct_fn is shared (zero duplicate proj_r_fn compile).
+    _, _, mm_ct_sym, _, _, _, finish_sym, _, _ = td._rsvd_face_dist_helpers(
         mesh, n, ell, k_cert=k_cert, cert_floor=1e-5, symmetric_complex=True,
     )
-    _, _, _, _, _, _, finish_gen, _, _ = td._rsvd_face_dist_helpers(
+    _, _, mm_ct_gen, _, _, _, finish_gen, _, _ = td._rsvd_face_dist_helpers(
         mesh, n, ell, k_cert=k_cert, cert_floor=1e-5, symmetric_complex=False,
     )
+    assert mm_ct_sym is mm_ct_gen
+    assert len(td._rsvd_face_dist_extras(mesh, n, ell)) == 4
     S = jax.ShapeDtypeStruct
     rep = NamedSharding(mesh, P())
     w_spec = S((1, n, n), jnp.complex128, sharding=face)
@@ -148,22 +151,22 @@ def test_rsvd_face_distributed_symmetric_complex_parity_high_dr_and_zero_mm_ct(m
             return mm_fn(a, b)
 
         def _mm_ct_wrap(a, b):
-            counts["mm_ct"] += 1
             if int(a.shape[-2]) == n and int(a.shape[-1]) == n:
+                counts["mm_ct"] += 1
                 counts["w_gemms"] += 1
             return mm_ct_fn(a, b)
 
         return (probe, _mm_wrap, _mm_ct_wrap, *rest)
 
     def _spy_extras(*args, **kwargs):
-        proj_r_fn, mm_conj_b_fn, *rest = orig_extras(*args, **kwargs)
+        mm_conj_b_fn, *rest = orig_extras(*args, **kwargs)
 
         def _mm_cb_wrap(a, b):
             if int(a.shape[-2]) == n and int(a.shape[-1]) == n:
                 counts["w_gemms"] += 1
             return mm_conj_b_fn(a, b)
 
-        return (proj_r_fn, _mm_cb_wrap, *rest)
+        return (_mm_cb_wrap, *rest)
 
     for tag, w_np, k_chk, cf in (
         ("high_dr", w_hdr, k_cert, 1e-5),
@@ -257,7 +260,8 @@ def test_rsvd_face_distributed_nonsymmetric_uses_mm_ct_and_strict_gating(monkeyp
         probe, mm_fn, mm_ct_fn, *rest = tup
 
         def _mm_ct_wrap(a, b):
-            mm_ct_calls[0] += 1
+            if int(a.shape[-2]) == n and int(a.shape[-1]) == n:
+                mm_ct_calls[0] += 1
             return mm_ct_fn(a, b)
 
         return (probe, mm_fn, _mm_ct_wrap, *rest)
@@ -275,6 +279,36 @@ def test_rsvd_face_distributed_nonsymmetric_uses_mm_ct_and_strict_gating(monkeyp
     np.testing.assert_allclose(s_got[:k_cert], s_ns[:k_cert], rtol=1e-12, atol=1e-12)
     assert _projector_err(v_got[:, :k_cert], v_ns[:, :k_cert]) < 1e-12
 
+    # P0 negative control: rank-1 non-symmetric W = u v^H (u != v*) MUST fail
+    # symmetric_complex=True self-certification (return NaN, never silently accept
+    # wrong s = |v^H u^*|!) in BOTH _rsvd_face_distributed and _rsvd_face_kernel,
+    # and _randomized_right_singular_vectors must fall back cleanly to exact SVD.
+    u1 = u_ns[:, :1]
+    v1 = (0.5 * u_ns[:, :1].conj() + np.sqrt(0.75) * u_ns[:, 1:2].conj())
+    w_r1 = (2.5 * u1) @ v1.conj().T
+    assert float(np.linalg.norm(w_r1 - w_r1.T) / np.linalg.norm(w_r1)) > 0.5
+    w_r1_dev = device_put_process_local(w_r1[None], face)
+    s_r1_dist, _ = td._rsvd_face_distributed(
+        w_r1_dev, mesh, n, ell, eigh_plan=eigh_plan, k_cert=4, cert_floor=1e-5,
+        symmetric_complex=True,
+    )
+    assert not np.all(np.isfinite(np.asarray(jax.device_get(s_r1_dist)))), (
+        "_rsvd_face_distributed(symmetric_complex=True) silently certified non-symmetric rank-1 W!"
+    )
+    s_r1_kern, _ = td._rsvd_face_kernel(
+        mesh, n, ell, k_cert=4, cert_floor=1e-5, symmetric_complex=True,
+    )(w_r1_dev)
+    assert not np.all(np.isfinite(np.asarray(jax.device_get(s_r1_kern)))), (
+        "_rsvd_face_kernel(symmetric_complex=True) silently certified non-symmetric rank-1 W!"
+    )
+    q_r1_fb, s_r1_fb = td._randomized_right_singular_vectors(
+        w_r1_dev, 1e-4, eigh_plan=eigh_plan, column_extent=lambda r: max(4, -(-int(r) // 4) * 4),
+        multiplet_tol=1e-6, max_rank=8, symmetric_complex=True,
+    )
+    assert len(s_r1_fb[0]) == 1
+    np.testing.assert_allclose(s_r1_fb[0], [2.5], rtol=1e-12, atol=1e-12)
+    assert _projector_err(np.asarray(jax.device_get(q_r1_fb))[0, :, :1], v1) < 1e-12
+
     # Strict gating in LineSelection and charge_line_selection:
     recipe = {
         "line_direction_cap": 16,
@@ -282,15 +316,16 @@ def test_rsvd_face_distributed_nonsymmetric_uses_mm_ct_and_strict_gating(monkeyp
         "multiplet_relative_tolerance": 1e-6,
     }
 
-    def _make_meta(nkx, nky, nkz):
+    def _make_meta(nkx, nky, nkz, trs_allowed=True):
         return SimpleNamespace(
             nkx=nkx, nky=nky, nkz=nkz,
+            trs_allowed=trs_allowed,
             n_rmu=n,
             tangential_recipe=recipe,
             mu_basis=SimpleNamespace(n_packed=n, active_mask=np.ones(n, dtype=bool)),
         )
 
-    # (a) Broken-TRS / ordered=True MUST force symmetric_complex=False even at Gamma!
+    # (a) Broken-TRS / ordered=True OR meta.trs_allowed=False MUST force symmetric_complex=False even at Gamma!
     sel_mag = td.charge_line_selection(
         _make_meta(1, 1, 1), mesh_xy=mesh, ordered=True, execution="face",
         nq=1, eigh_backend="off", room=4 << 30,
@@ -301,6 +336,11 @@ def test_rsvd_face_distributed_nonsymmetric_uses_mm_ct_and_strict_gating(monkeyp
         nq=1, eigh_backend="off", room=4 << 30, symmetric_complex=True,
     )
     assert sel_mag_explicit.symmetric_complex is False
+    sel_notrs = td.charge_line_selection(
+        _make_meta(1, 1, 1, trs_allowed=False), mesh_xy=mesh, ordered=False, execution="face",
+        nq=1, eigh_backend="off", room=4 << 30, symmetric_complex=True,
+    )
+    assert sel_notrs.symmetric_complex is False
 
     # (b) Non-TRIM grid (3x3x1) with TRS-even MUST keep symmetric_complex=False!
     sel_nontrim = td.charge_line_selection(
@@ -395,14 +435,14 @@ def test_rsvd_warm_start_seed_and_adaptive_ladder_convergence(monkeypatch):
         return (probe, _mm_w, _mm_ct_w, *rest)
 
     def _count_extras(*args, **kwargs):
-        proj_r_fn, mm_conj_b_fn, *rest = orig_extras(*args, **kwargs)
+        mm_conj_b_fn, *rest = orig_extras(*args, **kwargs)
 
         def _mm_cb_w(a, b):
             if int(a.shape[-2]) == n_d and int(a.shape[-1]) == n_d:
                 gemm_counter[0] += 1
             return mm_conj_b_fn(a, b)
 
-        return (proj_r_fn, _mm_cb_w, *rest)
+        return (_mm_cb_w, *rest)
 
     for sym_flag in (False, True):
         with monkeypatch.context() as mp:
