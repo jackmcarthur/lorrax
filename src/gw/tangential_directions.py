@@ -126,6 +126,9 @@ def _round_kernels(mesh, layout="batch"):
         )
         z = jax.lax.dynamic_index_in_dim(zs, jz, axis=0, keepdims=False)
         z = jnp.where(scale_conj, jnp.conj(z), z)
+        if not jnp.iscomplexobj(act_raw):
+            s = jnp.where(use_z, factor * jnp.real(z), jnp.asarray(1.0, act_raw.dtype))
+            return out, act_raw * s.astype(act_raw.dtype)
         s = jnp.where(use_z, factor * z, jnp.asarray(1.0, jnp.complex128))
         return out, act_raw * s
 
@@ -158,6 +161,21 @@ def _round_kernels(mesh, layout="batch"):
             a1 = mm(d, o0, transa="C") * _node_scale(zs, jz, s1)
             return o0, a0, o1, a1
         return program(_act_pair_body, (batch, batch, rep, batch, rep, rep), (batch,) * 4)
+
+    @lru_cache(maxsize=None)
+    def act_pair_sym():
+        """Fused TRS-even TRIM complex-symmetric line state actions (2 GEMMs instead of 4).
+
+        For complex-symmetric ``W(s)^T = W(s)`` with ``W(s*) = W(s)*``, taking
+        ``Q(s*) = conj(Q(s))`` yields ``O(s*) = conj(O(s))`` and ``D(s*) = conj(D(s))``
+        identically without evaluating the adjoint GEMMs.
+        """
+        def _act_pair_sym_body(w, dw, j, x):
+            a, d = sample(w, j), sample(dw, j)
+            o0 = mm(a, x)
+            a0 = mm(d, x)
+            return o0, a0, jnp.conj(x), jnp.conj(o0), jnp.conj(a0)
+        return program(_act_pair_sym_body, (batch, batch, rep, batch), (batch,) * 5)
 
     @lru_cache(maxsize=None)
     def minus_q_partner(flags):
@@ -234,7 +252,7 @@ def _round_kernels(mesh, layout="batch"):
         negative_hermitian=lambda a: _signed_herm(a, device_put_process_local_cached(_neg1_np, rep_sh)),
         hermitian=lambda a: _signed_herm(a, device_put_process_local_cached(_pos1_np, rep_sh)),
         interleave=interleave, deinterleave=deinterleave,
-        minus_q_partner=minus_q_partner, act=act, act_pair=act_pair,
+        minus_q_partner=minus_q_partner, act=act, act_pair=act_pair, act_pair_sym=act_pair_sym,
         apply=program(_apply, (batch, batch), batch),
         stack=program(_stack_axis1, batch, batch),
         dedupe=program(dedupe, (batch, batch), (batch, batch)))
@@ -3173,12 +3191,14 @@ def _needs_partner(z, kind, *, ordered):
 
 
 def _sample_states(k, W, dW, j, z, kind, direction, widths, recipe, *, ordered, real, eigh_plan,
-                   column_extent, prepared=None, points=None, jz=None):
+                   column_extent, prepared=None, points=None, jz=None, symmetric_complex=False):
     """The states one fitted role of one sample contributes, before its mirrors.
 
     ``direction`` [.., n, r] is the role's selection. The state at the node
     acts with W and dW there; a line support off the real s axis (and every
-    ordered support) adds the conjugate state: on O = W Q for Re z != 0, else
+    ordered support) adds the conjugate state: on O = W Q for Re z != 0 (or
+    ``conj(Q)`` with ``O(s*) = conj(O(s))``, ``D(s*) = conj(D(s))`` when
+    ``symmetric_complex=True`` and ``not ordered`` at TRS-even TRIM q = -q), else
     (ordered, Re z = 0) on the part of O outside span(Q) (W 29), per-slot widths,
     0 allowed. Returns ``(states, flags, counts)``: states (node, direction,
     output, action) with the action dW/dz (ordered) or dW/ds (TRS).
@@ -3191,6 +3211,10 @@ def _sample_states(k, W, dW, j, z, kind, direction, widths, recipe, *, ordered, 
     s = z if ordered else z ** 2
     if (prepared is None and (ordered or kind == "line") and s.imag != 0
             and not (ordered and (kind == "imaginary" or s.real == 0))):
+        if bool(symmetric_complex) and not ordered:
+            o0, a0, q1, o1, a1 = k.act_pair_sym()(W, dW, j, direction)
+            return ([(s, direction, o0, a0), (s.conjugate(), q1, o1, a1)],
+                    [False, True], [widths, widths])
         o0, a0, o1, a1 = k.act_pair(bool(ordered))(W, dW, j, direction, points, jz)
         return ([(s, direction, o0, a0), (s.conjugate(), o0, o1, a1)],
                 [False, True], [widths, widths])
@@ -3252,7 +3276,7 @@ def _roles(entries, counts, ranks, column_extent, **extra):
 
 
 def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
-                       column_extent, logical_n):
+                       column_extent, logical_n, symmetric_complex=False):
     """Directions and the states at z (and conj z) of one fitted line sample, Re z != 0.
 
     The producer's half of the constructor's selection (``select_round_states``):
@@ -3285,7 +3309,8 @@ def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
     states, flags, counts = _sample_states(k, W, dW, device_index(mesh_xy, 0), z, "line", direction, widths,
                                            recipe, ordered=ordered, real=real, eigh_plan=eigh_plan,
                                            column_extent=column_extent,
-                                           points=sample_points(mesh_xy, recipe), jz=device_index(mesh_xy, sid))
+                                           points=sample_points(mesh_xy, recipe), jz=device_index(mesh_xy, sid),
+                                           symmetric_complex=bool(symmetric_complex) and not ordered)
     return dict(states=states, flags=flags, counts=np.asarray(widths, np.int64))
 
 
@@ -3621,8 +3646,61 @@ def line_panel_states(panels, counts, recipe, *, sid, ordered, mesh_xy,
     return originals, mirrors, tuple(int(c) for c in counts)
 
 
+def certify_trim_line_pair(state0, state1, *, mesh_xy=None, tol: float = 1e-10):
+    """Self-certify complex-symmetric TRIM pairing for ``(state0, state1)`` at ``(s, s*)``.
+
+    Returns ``(ok, paired_state1)`` where ``paired_state1 = (s*, conj(Q), conj(O0), conj(D0))``
+    when either ``state1`` already equals ``conj(state0)`` OR Takagi complex symmetry
+    (``O0 = conj(Q) C``, ``O1 = conj(O0) C``, ``D1 = conj(D0) C`` with ``C = Q^T O0``)
+    is certified to ``tol``; otherwise returns ``(False, state1)`` untouched.
+    """
+    s0, q0, o0, d0 = state0
+    s1, q1, o1, d1 = state1
+    s0_c, s1_c = complex(s0), complex(s1)
+    if s0_c.imag == 0.0 or abs(s1_c - s0_c.conjugate()) > 1e-12 * max(1.0, abs(s0_c)):
+        return False, state1
+    if q0.shape != q1.shape:
+        return False, state1
+
+    is_face = mesh_xy is not None and is_face_stack(q0)
+    if is_face:
+        from gw.tangential_execution import face_matmul
+        mm = face_matmul(mesh_xy)
+    else:
+        from gw.tangential_local import _mm as mm
+
+    def _rel_err(a, b):
+        num = jnp.linalg.norm(a - b, axis=(-2, -1))
+        den = jnp.maximum(jnp.linalg.norm(a, axis=(-2, -1)), jnp.finfo(jnp.float64).tiny)
+        return jnp.max(num / den)
+
+    q0_c, o0_c, d0_c = jnp.conj(q0), jnp.conj(o0), jnp.conj(d0)
+    direct_err = jnp.maximum(
+        _rel_err(q1, q0_c),
+        jnp.maximum(_rel_err(o1, o0_c), _rel_err(d1, d0_c)),
+    )
+    if float(jax.device_get(direct_err)) <= float(tol):
+        return True, (s1, q0_c, o0_c, d0_c)
+
+    # Takagi check for legacy conj-state convention Q1 = O0 = W(s) Q0:
+    # W^T = W => O0 in span(conj(Q0)) with C = Q0^T O0 = conj(Q0)^H O0,
+    # O1 = W(s)^H O0 = conj(W(s) Q0) C = conj(O0) C, and D1 = conj(D0) C.
+    c_mat = mm(q0_c, o0, transa="C")
+    takagi_err = jnp.maximum(
+        _rel_err(q1, o0),
+        jnp.maximum(
+            _rel_err(o0, mm(q0_c, c_mat)),
+            jnp.maximum(_rel_err(o1, mm(o0_c, c_mat)), _rel_err(d1, mm(d0_c, c_mat))),
+        ),
+    )
+    if float(jax.device_get(takagi_err)) <= float(tol):
+        return True, (s1, q0_c, o0_c, d0_c)
+    return False, state1
+
+
 def select_round_states(samples, recipe, *, sample_ids, real, mesh_xy, eigh_plan,
-                        column_extent, logical_n, ordered=False, line_states=None):
+                        column_extent, logical_n, ordered=False, line_states=None,
+                        symmetric_complex=False):
     """Directions, outputs and actions of one round of parents, batched per role (SP 3, SP 13).
 
     ``samples`` holds ``Wc``/``dWc_ds`` of the dense fitted samples ``sample_ids``
@@ -3687,7 +3765,8 @@ def select_round_states(samples, recipe, *, sample_ids, real, mesh_xy, eigh_plan
                 new, flags, new_counts = _sample_states(
                     k, W, dW, j, z, kind, direction, widths, recipe, ordered=ordered, real=real,
                     eigh_plan=eigh_plan, column_extent=column_extent,
-                    prepared=prepared.get((kind, e)), points=points, jz=jz)
+                    prepared=prepared.get((kind, e)), points=points, jz=jz,
+                    symmetric_complex=bool(symmetric_complex) and not ordered)
                 sample_states += new
                 sample_flags += flags
                 sample_counts += new_counts
