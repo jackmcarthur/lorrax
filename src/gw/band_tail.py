@@ -1769,8 +1769,10 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                         extra=message(
                             "w_band_tail_left_out",
                             found=("q rows", ", ".join(str(iq) for iq in left_out_all)),
-                            needs="omitted bands that weigh more than the error of the stored ones",
-                            fix="none if number_bands is close to the size of the basis; else more centroids"))
+                            needs="omitted bands that weigh more than the fit error of the stored ones, "
+                                  "which are subtracted at the interpolation points",
+                            fix="none if number_bands is close to the size of the basis; else points refined in "
+                                "the Coulomb metric (interp-points --refine coulomb); more unrefined ones may not help"))
                 for st in (v_store, *(getattr(tail, a) for a in _PARK_STORE_ATTRS)):
                     if st is not None and not st.is_resident:
                         st.flush(agree=True)
