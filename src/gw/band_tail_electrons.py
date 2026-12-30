@@ -739,13 +739,12 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_
             cell_all = lax.all_gather(g_tables.compact_cell, ("x", "y"), axis=0, tiled=True)
             schedule = (tg, *lax.optimization_barrier(tuple(jnp.asarray(a) for a in channels)))
 
-        def table_value(g, w):
+        def value_and_slope(g, w):
+            """``(value, d/dg)`` of the table on the grid, or in plane waves, then a few channels at a time."""
             if table_mode == "full80":
-                return jnp.sum(w * btm.table_values(table[None], g)[0])
-            return jnp.sum(w * btm.table_values_compressed(table[None], g, mode=table_mode)[0])
-
-        def table_value_and_slope(g, w):
-            """The same from a table in plane waves, a few channels at a time: ``(value, d/dg)``."""
+                return jax.value_and_grad(lambda g: jnp.sum(w * btm.table_values(table[None], g)[0]))(g)
+            if not is_stream:
+                return btm.table_value_and_slope(table, g, w, mode=table_mode)
             is_c = jnp.iscomplexobj(g)
 
             def step(acc, args):
@@ -766,12 +765,10 @@ def closure_orbital_pull_program(mesh, plan, proj_mode: str, a_chunk: int, real_
             k = jnp.zeros(3, dtype=jnp.float64) if real_gamma else k_crys[k_i]
 
             def gradient(e_in):
-                def forward(c_in, v_in, beta_in):
-                    g = phi_of(c_in.reshape(few, spins, n_g), index[k_i], k, e_in, (g_cart, cart), v_in, proj_t,
-                               hoisted, beta_in)
-                    return g if is_stream else table_value(g, w)
-                out, back = jax.vjp(forward, coeff, v_scf, beta_init)
-                value, slope = table_value_and_slope(out, w) if is_stream else (out, jnp.ones_like(out))
+                functions, back = jax.vjp(lambda c, v, beta: phi_of(
+                    c.reshape(few, spins, n_g), index[k_i], k, e_in, (g_cart, cart), v, proj_t, hoisted, beta),
+                    coeff, v_scf, beta_init)
+                value, slope = value_and_slope(functions, w)
                 opened, *parts = back(slope)
                 return lax.stop_gradient(value), (opened, *lax.stop_gradient(tuple(parts)))
 

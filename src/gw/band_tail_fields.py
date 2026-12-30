@@ -45,7 +45,6 @@ from .wave_rows import (
 
 _BY_ROW = P(None, ("x", "y"), None)
 _FACE = P(None, "x", "y")
-_EACH_HALF = P(("x", "y"))
 _G_SHARD = P(("x", "y"), None)
 _G_SHARD_1D = P(("x", "y"),)
 _AT_SHARD_2D = P(("x", "y"), None)
@@ -488,6 +487,15 @@ def field_even_real_program(mesh):
         even, odd = _even_part(_compute_field_rows(zeta, h_inv, v, p), partner)
         return real_rows(even)[None], odd
     return _compiled(mesh, local, (_BY_ROW, _FACE, P(), P()), (_BY_ROW, P()))
+
+
+@lru_cache(maxsize=4)
+def even_real_program(mesh):
+    """:func:`real_rows` of the even part of rows, half their size, and the largest relative odd part of a row."""
+    def local(rows, partner):
+        even, odd = _even_part(rows[0], partner)
+        return real_rows(even)[None], odd
+    return _compiled(mesh, local, (_BY_ROW, P()), (_BY_ROW, P()))
 
 
 # ===========================================================================

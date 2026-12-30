@@ -37,9 +37,8 @@ _BLOCK, _WORK = 0.2, 30
 _BLOCK_BOTH, _WORK_BOTH = 0.12, 45
 #: What stays free where a stack is kept on the devices: this share of the budget, and room for so many matrices.
 _FREE, _RESERVE = 0.4, 60
-#: What the atomic bases may drop of the kernels, and of the weight of the orbitals.  One leg of a varied moment is off by
-#: the square root of the latter.
-_KERNEL_TOL, _ORBITAL_TOL = 1.0e-5, 1.0e-5
+#: What the atomic bases may drop of the kernels.
+_KERNEL_TOL = 1.0e-5
 
 
 @lru_cache(maxsize=2)
@@ -428,13 +427,24 @@ class Preparation:
                 f"GATE forces_insulator: got: partly filled bands or a gap of {self.gap * RYD_TO_EV:.3f} "
                 "eV; want: every band full or empty; why: the times resolve transitions from the gap up, "
                 "and a Fermi surface moves with the atoms; fix: a system with a gap.")
+        from common.collectives import is_host_spill
+        from common.host_spill import safe_delete, spill_tree_to_host
         stored = reader = None
         try:
             reader = bt._zeta_reader(zeta_source, meta, mesh_xy)
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
                 self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
-                                             kernel_tol=_KERNEL_TOL, orbital_tol=_ORBITAL_TOL,
-                                             orbitals_are_read=reader[0].start)
+                                             kernel_tol=_KERNEL_TOL, orbitals_are_read=reader[0].start)
+                # What single states need later goes before the fields come: its local functions stay for the closure, the
+                # rest waits on the host for LorraX's own Sigma.
+                singles, self.crystal = self.crystal.atom_states, replace(self.crystal, atom_states=None)
+                if singles is not None:
+                    self.local_functions, parts = singles.local, (singles.g, singles.fold, singles.c)
+                    if self._has_bt_window:
+                        self._handoff_atom_states = btm.AtomStates(
+                            singles.own, *spill_tree_to_host(parts, is_leaf=is_host_spill), singles.shift, singles.n_r)
+                    else:
+                        safe_delete(*parts)
                 self.lap("orbital tables")
             with _bind_live_stages(meta):
                 with timing.section("forces.moments", announce=True, label="Forces: moments"):
@@ -454,22 +464,9 @@ class Preparation:
                                 row * self.n_q + rows.start, row * self.n_q + rows.stop))
                     stored.release()
                     stored = None
-            # Keep ShardedProjectors and ShardedAtoms distributed (Closure differentiates
-            # orbital_functions_sharded directly); spill AtomStates to host if handing off
-            # sigma_band_tail, and drop closure-moment OrbitalSetG intermediates (keeping g_tables!).
-            from common.collectives import is_host_spill
-            from common.host_spill import safe_delete, spill_tree_to_host
-            if self.crystal.atom_states is not None:
-                self.local_functions = self.crystal.atom_states.local
-            if self._has_bt_window and self.crystal.atom_states is not None:
-                ast = self.crystal.atom_states
-                ast_sp = spill_tree_to_host((ast.g, ast.fold, ast.c), is_leaf=is_host_spill)
-                self._handoff_atom_states = btm.AtomStates(ast.own, *ast_sp, ast.shift, ast.n_r)
-            elif self.crystal.atom_states is not None:
-                ast = self.crystal.atom_states
-                safe_delete(ast.g, ast.fold, ast.c)
+            # Drop the closure moments' OrbitalSetG intermediates (keeping g_tables!).
             old_sets = self.crystal.sets
-            self.crystal = self.potentials.crystal = replace(self.crystal, sets=[], atom_states=None)
+            self.crystal = self.potentials.crystal = replace(self.crystal, sets=[])
             if old_sets:
                 safe_delete(*(a for s in old_sets for a in (s.theta, s.constant, s.kernel)))
             #: Whether time reversal holds AND q and -q are both in the sum (or all q are TRIM):

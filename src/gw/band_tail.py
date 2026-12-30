@@ -610,7 +610,8 @@ def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None):
         return jax.block_until_ready(meta.mu_basis.pack_axis(z, 1, spec=_BY_MU, consume=True))
 
     def start():
-        waiting[0] = loader.prefetch_zeta_G_slab(q_offset=0, q_count=1, mu_offset=0, mu_count=n_mu)
+        if 0 not in waiting:
+            waiting[0] = loader.prefetch_zeta_G_slab(q_offset=0, q_count=1, mu_offset=0, mu_count=n_mu)
     read.start = start
     return read, g_all, ngk, close_all
 
@@ -726,7 +727,12 @@ class Potentials:
         zeta, odd = self._read(iq), 0.0
         paired = paired and real
         v_q = collectives.replicate_to_mesh(self.v[iq], self.mesh)
-        if paired:
+        if paired and not jnp.iscomplexobj(h_inv):                  # all real: zeta loses half its size first
+            rows, odd = btf.even_real_program(self.mesh)(zeta, waves.partner)
+            safe_delete(jax.block_until_ready(zeta))
+            f = btf.field_program(self.mesh)(rows, h_inv, v_q)
+            safe_delete(rows)
+        elif paired:
             f, odd = btf.field_even_real_program(self.mesh)(zeta, h_inv, v_q, waves.partner)
         else:
             f = btf.field_program(self.mesh)(zeta, h_inv, v_q)
@@ -1427,10 +1433,13 @@ def _build_set1_crystal_from_handoff(
         nk_norm = k_star.nk_full if k_star is not None else n_k
         alias_free = is_alias_free_wfn_grid(
             blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
+        weights_use, orbital_tol = blocks.per_slot(np.stack([window_use])) / nk_norm, btc.orbital_tolerance(kernel_tol)
+        local = (None if share is None or k_star is not None else
+                 btm.LocalFunctions(own, blocks.k_crys, blocks.k_of, weights_use, blocks.band_of, unit=levels.edge_ry))
         table, _, u = blocks.tables(
             [window_use], ham_use, n_at_padded=n_padded, return_diag=False, u_on_device=True,
             nk_norm=nk_norm, g_grid=g_grid_use, g_tables=g_tables_use, alias_free=alias_free,
-            k_chunk=k_chunk,
+            k_chunk=k_chunk, take=None if local is None else local.sketch,
         )
         if need_spatial_sym:
             from symmetry_maps import symmetrize_band_tail_theta_g
@@ -1441,26 +1450,25 @@ def _build_set1_crystal_from_handoff(
             if table_sym is not table:
                 safe_delete(table)
             table = table_sym
+        if local is not None:
+            blocks.on_spheres(ham_use, local.project, n_at_padded=n_padded, k_chunk=k_chunk)
+            u = local.finish(orbital_tol, btm.largest_of_ranks(mesh_xy))
+            del local
         blocks.release_device_cache()
 
         if share is not None:
             orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(energy_use), u)
             atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = btc.shard_atoms_and_sphere_kernels(
                 orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=levels.top_ry,
-                weights=blocks.per_slot(np.stack([window_use])) / nk_norm,
-                unit=levels.edge_ry, tol=float(kernel_tol),
+                weights=weights_use,
+                unit=levels.edge_ry, tol=float(kernel_tol), orbital_tol=orbital_tol,
                 band_of=blocks.band_of, index_host=index_host, pos_host=pos_host,
                 counts_all=counts_all, grid=grid,
                 mesh_xy=mesh_xy, k_star=k_star,
             )
             del u
             receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
-            if not left_out <= 10.0 * float(kernel_tol):
-                raise ValueError(
-                    f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
-                    f"projector sphere left out; want: below {10.0 * float(kernel_tol):g}; why: the local "
-                    "basis is too small for these orbitals; fix: add a larger set to "
-                    "band_tail_moments._SIZES.")
+            btc.check_orbitals(left_out, orbital_tol)
 
         sets1 = build_orbital_sets_g(
             table, k_sh, atoms_sh, g_grid_use, g_tables_use,

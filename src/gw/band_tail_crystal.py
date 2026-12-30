@@ -50,6 +50,8 @@ _HAMILTONIAN_TOL = 0.01
 _START_TOL_RY = 2.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
+#: Weight of the orbitals on a sphere that the functions behind them may leave out.
+_ORBITAL_TOL = 1.0e-5
 #: External states within this distance of the gap shape the trial functions.
 TRIAL_WINDOW_EV = 10.0
 #: The projectors are switched off smoothly between this fraction of the density cutoff
@@ -1160,15 +1162,28 @@ def shard_atoms_and_sphere_kernels(
     return atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps
 
 
+def orbital_tolerance(kernel_tol: float) -> float:
+    """Weight that the local functions may leave out of the orbitals, where none is given."""
+    return min(float(kernel_tol), _ORBITAL_TOL)
+
+
+def check_orbitals(left_out: float, orbital_tol: float) -> None:
+    if not left_out <= 10.0 * orbital_tol:
+        raise ValueError(
+            f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
+            f"projector sphere left out; want: below {10.0 * orbital_tol:g}; why: the local "
+            "functions are too few for these orbitals; fix: raise band_tail_moments._SUMS.")
+
+
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None, kernel_tol: float = _KERNEL_TOL,
                   orbital_tol: float | None = None, orbitals_are_read=lambda: None) -> Crystal:
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
 
     ``kernel_tol``: relative size of what the atomic bases may drop of the kernels.  ``orbital_tol``: weight of the
-    orbitals that the local functions behind them may leave out, ``kernel_tol`` if None.  Moments are off by about as
-    much, their derivatives by its square root.  ``orbitals_are_read`` is called when the files are free for others.
+    orbitals that the local functions behind them may leave out.  Moments are off by about as much, their derivatives by its
+    square root.  ``orbitals_are_read`` is called when the files are free for others.
     """
-    orbital_tol = float(kernel_tol if orbital_tol is None else orbital_tol)
+    orbital_tol = orbital_tolerance(kernel_tol) if orbital_tol is None else float(orbital_tol)
     from common.host_spill import safe_delete
     from file_io.qe_save_reader import dft_sys_dim
     from psp.dft_scalars import spin_degeneracy_factor
@@ -1302,7 +1317,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         table = table_sym
     if local is not None:
         blocks.on_spheres(ham, local.project, n_at_padded=n_padded, k_chunk=k_chunk)
-        u = local.finish(orbital_tol, lambda x: type(x)(btm._process_reduce_device(jnp.asarray([float(x)]), mesh_xy, "max")[0]))
+        u = local.finish(orbital_tol, btm.largest_of_ranks(mesh_xy))
         del local
     # Release resident psi_G right after the passes over the orbitals so HBM is freed for sphere_kernels & W!
     blocks.release_device_cache()
@@ -1322,11 +1337,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         )
         del u, orbitals
         receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
-        if not left_out <= 10.0 * orbital_tol:
-            raise ValueError(
-                f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
-                f"projector sphere left out; want: below {10.0 * orbital_tol:g}; why: the local "
-                "functions are too few for these orbitals; fix: raise band_tail_moments._SUMS.")
+        check_orbitals(left_out, orbital_tol)
     laps.append(time.monotonic())
 
     # <psi | H - eps | psi> = 0 state by state; its sum and per-band RMS must vanish.

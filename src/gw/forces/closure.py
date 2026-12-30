@@ -179,6 +179,8 @@ class Closure:
                 b_bar, c_bar = (np.zeros((beta_bar.shape[0], n_own, *a.shape[1:])) for a in (self.b, self.c))
             for at in self._starts(many, few):
                 first, skip = start + at, max(0, done - start - at)     # the last part starts early, repeats left out
+                if skip >= few:
+                    continue
                 on_atoms = partial(bte.closure_on_atoms, mesh, *operands, e_ref, put(first), few, spheres, n_mix, **how)
                 rho = on_atoms()
                 x, b_part, c_part, v_part = bte.atom_matrices_program(mesh, n_r, few)(
