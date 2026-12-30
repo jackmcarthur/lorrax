@@ -355,7 +355,7 @@ def _direct_pass_plan(mesh_xy, kgrid, plan, *, n_rmu, ns, n_band, q_count, n_nod
     ``2·16·q·μ·ν``.  ``ν = n_rmu/p_y``, ``μ = n_rmu/p_x``.
     """
     from .greens_function_kernel import has_antiunitary_rows
-    from .subtile_stream import plan_passes
+    from .subtile_stream import NODES_PER_ACCUMULATE, ROWS_PER_WINDOW, plan_passes
     key = (mesh_xy, tuple(int(v) for v in kgrid), plan, int(n_rmu), int(ns), int(n_band),
            int(q_count), int(n_nodes))
     if key in _PASS_PLANS:
@@ -371,7 +371,8 @@ def _direct_pass_plan(mesh_xy, kgrid, plan, *, n_rmu, ns, n_band, q_count, n_nod
     while len(_PASS_PLANS) >= 4:
         _PASS_PLANS.pop(next(iter(_PASS_PLANS)))
     _PASS_PLANS[key] = plan_passes(plan.unfold_load_tables(), mesh_xy, ns=ns, row_bytes=row_bytes,
-                                   chunk_bytes=2 * 16 * int(q_count) * mu * nu, n_nodes=n_nodes)
+                                   chunk_bytes=2 * 16 * int(q_count) * mu * nu, n_nodes=n_nodes,
+                                   least_nodes=NODES_PER_ACCUMULATE, least_rows=ROWS_PER_WINDOW)
     return _PASS_PLANS[key]
 
 

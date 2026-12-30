@@ -4084,7 +4084,8 @@ def _padding_mask(mesh, active):
 
     def apply_mask(a):
         return jnp.where(jnp.asarray(keep)[:, None] & jnp.asarray(keep)[None, :], a, 0)
-    return jax.jit(apply_mask)
+    # In place: the selection owns the pair it is given (``LineSelection._cut``).
+    return jax.jit(apply_mask, donate_argnums=(0,))
 
 
 @lru_cache(maxsize=16)

@@ -148,6 +148,7 @@ from ._bank_quadrature import (
     bank_points,
     integrate_response_group,
     parent_span,
+    passes_beat_store,
     response_bank_residence,
     response_blocks,
     response_group_size,
@@ -158,6 +159,7 @@ from ._bank_quadrature import (
     response_stream,
     response_support,
     response_weights,
+    sample_pass_costs,
     sample_q_width,
     stream_segments,
     stream_weights,
@@ -3255,14 +3257,18 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 )
                 if plan_cap * carry_per_sample + (-neg_cr) + (-neg_cw) > dev_room_pre:
                     return None, 0, int(device_budget_bytes()) - dev_room_pre, dev_room_pre
+            sizing = partial(response_group_size, meta, mesh_xy, carry_per_sample=carry_per_sample,
+                             selection=chosen_d, **sweep_ceiling)
+            # What fits beside the solve; the stream is compiled for that many samples only.
+            most, _, room, live = sizing(n_samples=plan_cap, stream_workspace=0)
+            if require_all and most < plan_cap:
+                return None, most, live, room
             workspace, whole = _stream_workspace(wfns, meta, mesh_xy, support, q_ids=response_rows,
-                n_outputs=2 * plan_cap, ordered=ordered, vertex=vertex)
+                n_outputs=2 * most, ordered=ordered, vertex=vertex)
             reserve_kconv_tables()
             ledger.live_stages = dyson_ambient
             with timing.section('bank.plan.direct'):
-                size, fixed, room, live = response_group_size(meta, mesh_xy, n_samples=plan_cap,
-                    carry_per_sample=carry_per_sample, stream_workspace=workspace,
-                    selection=chosen_d)
+                size, fixed, room, live = sizing(n_samples=most, stream_workspace=workspace)
             if require_all and int(size) < int(plan_cap):
                 # StreamedBank runs all plan_cap samples in 1 pass; never compile a throwaway size < plan_cap.
                 return None, int(size), live, room
@@ -3271,27 +3277,51 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     size, stage="response direct stream",
                     build=lambda g: _stream_executable(wfns, meta, mesh_xy, support,
                         q_ids=response_rows, n_outputs=2 * g, ordered=ordered, vertex=vertex),
-                    compiled=whole if size == plan_cap else None,
+                    compiled=whole if size == most else None,
                     fixed=fixed, per_unit=carry_per_sample, room=room,
                     extra=lambda g, _: g * carry_per_sample + scratch)
             return check, agreed_chunk(check.chunk), live, room
 
-        check = None
-        if segments is not None and (
-            _force_disk_stream
-            or _force_host_stream
-            or plan_cap * carry_per_sample > _plan_room(dyson_ambient)
-            or (subtile_2d is not None and bool(getattr(subtile_2d, "out_host_spill", False)))
-        ):
-            group_size = 0
-        else:
-            check, group_size, live, room = device_groups(require_all=(segments is not None))
         host_reserved = _planned_host_bank_bytes(
             bank_io, meta, ordered=ordered, nq=len(qids), mesh_xy=mesh_xy, vertex=vertex,
         )
-        residence, residence_receipt = response_bank_residence(
-            meta, segments=segments, n_samples=plan_cap, carry_per_sample=carry_per_sample,
-            group_size=group_size, host_reserved=host_reserved)
+        residence_of = partial(
+            response_bank_residence, meta, segments=segments, n_samples=plan_cap,
+            carry_per_sample=carry_per_sample, host_reserved=host_reserved)
+        # One more pass over the time nodes against the samples' own work and against storing them.
+        pass_costs = None if rules_pre is None or vertex is not None or wfns.green_parent is None else (
+            sample_pass_costs(n_samples=plan_cap, n_q=len(response_rows), n_mu=n,
+                              n_parent=int(wfns.green_parent.plan.n_parent), n_band=int(wfns.slices.nb_full),
+                              n_nodes=max(int(g["count"]) for g in rules_pre["groups"])))
+        # As far as further passes cost no more than a tenth of the samples' work, the sweep stays below what
+        # the pole fit will take: the run's memory is then that of the fit, whatever the budget allows.
+        sweep_ceiling = {}
+        further = 0 if pass_costs is None else int(0.1 * pass_costs[1] / pass_costs[0])
+        if further > 0:
+            from .tangential_screening import _tangential_stage4_peak_with_f
+            sweep_ceiling = dict(
+                least=-(-plan_cap // (1 + further)),
+                ceiling=max(int(device_budget_bytes()) // 4,
+                            int(_tangential_stage4_peak_with_f(wfns, meta, mesh_xy))))
+        check, group_size = None, 0
+        streamable = segments is not None
+        if not (streamable and (_force_disk_stream or _force_host_stream)):
+            if not streamable or (
+                    plan_cap * carry_per_sample <= _plan_room(dyson_ambient)
+                    and not bool(getattr(subtile_2d, "out_host_spill", False))):
+                check, group_size, live, room = device_groups(require_all=streamable)
+            if check is None and pass_costs is not None:
+                check, group_size, live, room = device_groups()
+                passes = -(-plan_cap // group_size)
+                if passes_beat_store(passes, pass_costs, residence_of(group_size=0)[0]):
+                    streamable = False
+                else:
+                    check, group_size = None, 0
+        residence, residence_receipt = residence_of(group_size=group_size)
+        if segments is not None and not streamable:
+            residence, residence_receipt = "device", dict(
+                residence_receipt, reason=f"{-(-plan_cap // group_size)} groups of up to {group_size} samples on "
+                "the devices: another pass over the time nodes costs less than storing the samples")
         stream_bank = None
         if residence != "device":
             from file_io.slab_io import StreamedBank
@@ -4053,7 +4083,9 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         return _contiguous_runs(rows_m, line_width or len(qids))
 
     def _line_carry(w_val: int) -> int:
-        if stream_bank is not None and int(w_val) < len(qids):
+        if stream_bank is None:
+            return rules["slots"] * carry_per_sample
+        if int(w_val) < len(qids):
             return 3 * 2 * int(w_val) * face_bytes
         return carry_per_sample
 
@@ -4093,6 +4125,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 return int(bal_k * step)
         return int(best_k * step)
 
+    if p1 > p0 and selection is not None and stream_bank is None and rules["slots"] > 1:
+        # Every sample of the group is resident beside the selection: its eigenproblems get the room that leaves.
+        selection, selection_resident, selection_workspace, line_layout = _admit_line_selection(
+            len(qids), _line_carry(len(qids)))
     if p1 > p0 and (q_width is not None or selection is None or selection.execution == "face"):
         _start_lw = int(q_width) if q_width is not None else len(qids)
         _chosen_lw = _choose_local_line_width(_start_lw)
@@ -4386,6 +4422,9 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         raw_group = take = None
                     else:
                         raw = None if (_line_stream_chunked or _dense_stream_chunked) else take(row)
+                        if raw is not None and stream_bank is not None and (not partnered or mirror is not None):
+                            # A stored sample is read whole: its two halves, not a third copy beside them.
+                            raw = _MemberPair(raw, 0, [row_index[int(q)] for q in qids])
                     if p0 <= sample < p1:
                         if np.asarray(header["line_written"], bool)[:, sample - p0].any():
                             raise ValueError(f"GATE response_line_panel: sample {sample} is partly committed; "
@@ -4484,6 +4523,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                             _m_old.delete()
                                         _sym_pair.append(_m_new)
                                     pair = _sym_pair
+                                    # Else the slope outlives its selection, into the next frequency's solve.
+                                    del _m_old, _m_new
                                 if timing.stage_sync():
                                     _record_dyson_wait(pair)
                                 memory.book(memory.priced(selection_resident + sel.eigh_bytes(), "line selection: "

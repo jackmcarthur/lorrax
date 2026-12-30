@@ -84,7 +84,7 @@ on square $P = P_x P_y$.
   ([fractional $\chi_0$](fractional_chi0_response_face.md)) inside Class I's 2-D
   $(\mu_b, \nu_c)$ sub-tile `"axis"` driver (`run_chi_subtile_2d_axis` over
   `1× psi_parent`, `"face"` SUMMA fallback only on indivisible orbits/CPU),
-  streaming into `StreamedBank` when all samples exceed one carry
+  in groups of samples on the devices or streaming into `StreamedBank` when all samples exceed one carry
   ([memory model](memory-model.md#streamed-chi-bank),
   [the compiled check](memory-model.md#the-compiled-check)). Shift pencils run
   on GPU via `gw.response_pencil.DEVICE_PENCILS` (`batched_chol_qr2` + dilation

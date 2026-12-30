@@ -169,7 +169,8 @@ def line_selection_price(rows, *, mesh, nq, execution, eigh_backend="auto",
     the face) and either the rSVD subspace panels + ``(2*ell)^2`` dilation
     workspace (when ``line_direction_cap`` triggers rSVD with ``ell < n // 2``)
     or the largest family's ``n x n`` normal matrix ``W^H W`` with its
-    eigenvectors and dense ``eigh`` workspace.
+    eigenvectors and dense ``eigh`` workspace (no cap, or a small matrix; an
+    uncertified subspace falls back to it and books it when it runs).
     """
     import math
     import distrib_la
@@ -177,7 +178,6 @@ def line_selection_price(rows, *, mesh, nq, execution, eigh_backend="auto",
     ranks = int(mesh.size)
     blocks = sum(int(a) * int(b) for a in rows for b in rows)
     largest = max(int(r) for r in rows)
-    plan = constructor_price_plan(mesh, largest, execution, backend=eigh_backend)
     rsvd_ell = None
     if line_direction_cap is not None and int(line_direction_cap) >= 1 and largest >= 64:
         from gw.tangential_directions import _rsvd_oversampled_rank
@@ -198,9 +198,18 @@ def line_selection_price(rows, *, mesh, nq, execution, eigh_backend="auto",
             resident = 16 * 2 * n_loc * (blocks + largest ** 2)
             # The batched local stack's first attempt, proposed (the run's cut and room are its own).
             workspace = distrib_la.eigh_stack_proposal(mesh, (int(nq), largest, largest), np.complex128)
+    elif rsvd_ell is not None:
+        # The subspace iteration over the mesh, one parent after another: the blocks of W and dW/ds, one
+        # more of them while a block is symmetrized, and the panels of ``ell`` columns; its eigenproblem of
+        # side 2 ell sits whole on one rank where it fits (``Plan.place``).
+        dil_side = 2 * rsvd_ell
+        resident = math.ceil(16 * 2 * int(nq) * (blocks + largest * rsvd_ell) / ranks)
+        workspace = (math.ceil(16 * (largest ** 2 + 13 * largest * rsvd_ell) / ranks)
+                     + distrib_la.eigh_stack_proposal(mesh, (1, dil_side, dil_side), np.complex128))
     else:
         # The whole-mesh kernel forms G = W^H W and its vectors for every
         # parent of the stack at once: 2 nq largest^2 tiles.
+        plan = constructor_price_plan(mesh, largest, execution, backend=eigh_backend)
         resident = math.ceil(16 * (2 * int(nq) * blocks + 2 * int(nq) * largest ** 2) / ranks)
         # One parent's eigh as it runs eagerly: its first attempt compiled (Plan.mesh_bytes: +
         # the provider's query); a failed check books its retry program when it runs.
