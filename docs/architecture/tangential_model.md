@@ -123,7 +123,7 @@ on square $P = P_x P_y$.
   Krylov HLO; each parent starts at the rung that holds the directions it had one
   frequency before, `LineSelection._ranks`) and `b = 1` face subspace iteration with regenerated zero-action
   complement certification (`_SUBSPACE_FACE_SEED`) rather than full $n \times n$
-  `eigh`. From $n = 16{,}384$ on the imaginary and infinity selections, a quarter and an
+  `eigh`. From $n = 12{,}288$ on the imaginary and infinity selections, a quarter and an
   eighth of the spectrum, come from `face_kept_subspace` (below; `_wide_subspace_kernel`).
 - **Pencils, reduction & `compact_ritz_carrier`:** `tangential_pencil` builds
   TRS/ordered pencils on `P(None,'x','y')`. `tangential_reduction` applies
