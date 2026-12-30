@@ -172,7 +172,8 @@ Run all of this on a compute node (`srun`, as in
 LORRAX reads neither file, and no deck key names them. It builds the mean-field side
 itself: `gw.kin_ion_io` writes the kinetic and ionic matrix ($T + V_\mathrm{ion}$,
 `kin_ion.h5`), `gw.gw_jax` adds the Hartree term from the density, and the quasiparticle
-energies come from $T + V_\mathrm{ion} + V_H + \Sigma$. $V_{xc}$ never enters. For a
+energies come from $T + V_\mathrm{ion} + V_H + \Sigma$. $V_{xc}$ enters only through the
+core charge of the pseudopotentials ([`nlcc`](how-to/berkeleygw-users.md#vxc)). For a
 LORRAX-only run set `vxc_flag = .false.` and `kih_flag = .false.`, as
 `tests/hsuite/fixture/pw2bgw.in` does.
 
@@ -190,8 +191,9 @@ Write them in two cases:
 - **A check of the mean-field side.** `kih.dat` is QE's own diagonal of
   $T + V_\mathrm{ion} + V_H$. When `gwjax.out` prints the banner
   `H0 = kin_ion + V_H … is UNPHYSICAL`, compare `kih.dat` by hand with LORRAX's same
-  quantity: the diagonal of `kin_ion.h5` plus the `VH` column of `sigma_diag.dat`. No
-  LORRAX tool reads `kih.dat`.
+  quantity: the diagonal of `kin_ion.h5` plus the `VH` column of `sigma_diag.dat`. With a
+  core charge in the pseudopotentials the file must be made with `nlcc = false` for this.
+  No LORRAX tool reads `kih.dat`.
 
 ## See also
 

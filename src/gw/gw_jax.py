@@ -740,6 +740,37 @@ def _run_do_preprocessing_if_needed(
     return config
 
 
+def _check_core_xc(config, wfn, mesh_xy, print0) -> None:
+    """``GATE kin_ion_nlcc``: refuse, before any work, a one-body file that does not fit the deck's ``nlcc``."""
+    from file_io import read_kin_ion_provenance
+    from file_io.kin_ion import CORE_XC_ATTR, CORE_XC_INCLUDED, CORE_XC_NOT_AVAILABLE, core_xc_mismatch
+    path = config.paths.kin_ion_file
+    if not (path and os.path.exists(path)):
+        return          # the start-of-run report refuses a missing file
+
+    def elements() -> list[str]:
+        from psp.pseudos import load_pseudopotentials_agreed
+        from psp.scf_potential import core_charge_elements, core_xc_state
+        base = getattr(config, "input_dir", None) or "."
+        pseudos, _ = load_pseudopotentials_agreed(getattr(config, "_pseudo_dir", None) or base, base, mesh=mesh_xy)
+        if not pseudos:
+            print0("  WARNING: kin_ion is older than the key nlcc, and there are no pseudopotentials to look at: if "
+                   "one of them has a core charge, the energies leave out its xc")
+        state = core_xc_state(wfn, pseudos, nlcc=True, named=named, mesh=mesh_xy)
+        return core_charge_elements(wfn, pseudos) if state == CORE_XC_INCLUDED else []
+
+    stored, named = read_kin_ion_provenance(path).get(CORE_XC_ATTR), "nlcc" in config.raw_input_keys
+    wrong = core_xc_mismatch(stored, config.nlcc, named, elements)
+    if wrong:
+        raise ValueError(
+            f"GATE kin_ion_nlcc: got: {path}: {wrong}; want: a file that fits nlcc = {str(config.nlcc).lower()}; why: "
+            "the xc between the valence electrons and the core charge is in this file or nowhere; fix: rewrite the file "
+            f"from this deck (lorrax onebody), or set nlcc = {str(not config.nlcc).lower()} to keep its energies.")
+    if config.nlcc and stored == CORE_XC_NOT_AVAILABLE:
+        print0("  WARNING: the energies leave out the xc between the valence electrons and the core charge of the "
+               "pseudopotentials (nlcc), which is rebuilt for nonmagnetic PBE only")
+
+
 def _resolve_onebody_paths_for_run(config, mesh_xy):
     """Resolve ``onebody.h5`` component paths (with legacy standalone fallbacks)."""
     from dataclasses import replace as _dc_replace
@@ -859,6 +890,7 @@ def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, 
     config = _run_do_preprocessing_if_needed(
         config, wfn, sym, material_class, mesh_xy, report, print0)
     config = _resolve_onebody_paths_for_run(config, mesh_xy)
+    _check_core_xc(config, wfn, mesh_xy, print0)
     # Prewarm kgrid + mode-10 plane FFT immediately; defer cuBLASDx fourier_pair
     # until after non-orbit-closed / ordered_optical sym resolution so we never
     # compile two ~10 s cuBLASDx cubins when sym changes.

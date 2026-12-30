@@ -89,6 +89,9 @@ Explicit interpolation point count overriding `eqp_tolerance` ([`lorrax interp-p
 ### `[gw] band_extrapolation` {: .kw data-type="bool" data-default="true" #band_extrapolation }
 Extrapolates dynamical $\Sigma^c$ to the complete Coulomb-hole sum limit past `number_bands_sigma` (requires $\ge 2 n_{\mathrm{occ}}$; automatically off on static modes and `false` for `"cd"`).
 
+### `[gw] nlcc` {: .kw data-type="bool" data-default="true" #nlcc }
+Keeps DFT's exchange–correlation between the valence electrons and the core charge of the pseudopotentials (nonlinear core correction) in `/kin_ion`: $V^{xc}[\rho_{\mathrm{val}}+\rho_{\mathrm{core}}]-V^{xc}[\rho_{\mathrm{val}}]$. Such pseudopotentials do not contain this interaction, and $\Sigma$ sums valence bands only. BerkeleyGW keeps it with `vxc.dat` and drops it with `use_kihdat` (`false` matches the latter). Changes nothing without a core charge; nonmagnetic PBE starts only (others run without it and warn). A `/kin_ion` made with the other setting is refused, or rewritten under `restart = "do_preprocessing"`.
+
 ### `[gw] head_correction` {: .kw data-type='"full" | "off" | path' data-default='"full"' #head_correction }
 $\bq \to 0$ head treatment: `"full"` includes the optical head, wings, and local-field fold; `"off"` disables head corrections; a file path loads a dense-$\bk$ head HDF5 file.
 

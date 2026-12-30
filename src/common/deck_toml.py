@@ -61,7 +61,7 @@ _GW_TOML_KEYS = frozenset({
     "nval", "ncond", "number_bands_protected",
     "sigma_omega_range",
     "broadening", "band_extrapolation", "head_correction",
-    "smearing", "restart",
+    "nlcc", "smearing", "restart",
     "screening", "relativity", "bispinor_route",
     "sc",
     "interp_points_file", "interp_points_file_current",
@@ -806,6 +806,10 @@ def flatten_gw_bse_toml(
         _set_unique(flat, "sigma_regularization_ev", float(gw_tbl["broadening"]), "[gw] broadening", origins)
     if "band_extrapolation" in gw_tbl:
         _set_unique(flat, "use_band_extrapolation", bool(gw_tbl["band_extrapolation"]), "[gw] band_extrapolation", origins)
+    if "nlcc" in gw_tbl:
+        if not isinstance(gw_tbl["nlcc"], bool):
+            raise ValueError(f"GATE toml_invalid_value: [gw] nlcc = {gw_tbl['nlcc']!r}; want true or false.")
+        _set_unique(flat, "nlcc", gw_tbl["nlcc"], "[gw] nlcc", origins)
 
     if "head_correction" in gw_tbl:
         hc = str(gw_tbl["head_correction"]).strip()
