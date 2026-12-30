@@ -717,11 +717,14 @@ def _dense_cell_reference(work, nu, share, potentials, slopes):
     pairs = []
     for a in range(3):
         opened = opened + pw.combine(v_bar[a], moved[a], mesh, conj=True)
+        far_w = waves(at_far[a])
         far_a = sum(far[b] * pw.everywhere(mix_far[a, b][..., None], mesh) for b in range(3))
-        far_a = far_a + outside(waves(at_far[a])) + (raised[a] - far[a] * mean_dev) * per_norm_dev
+        far_a = far_a + outside(far_w) + (raised[a] - far[a] * mean_dev) * per_norm_dev
         pairs.append((replace(occupied, rows=far[a]), far[a] * half_per_norm_dev))
         of_occupied = of_occupied - pw.combine(pw.overlaps(occupied.rows, moved[a], mesh), far_a, mesh, conj=True)
+        of_occupied = of_occupied - pw.combine(pw.overlaps(occupied.rows, far_w, mesh), far[a], mesh, conj=True)
         opened = opened - pw.combine(v_full[a], far_a, mesh, conj=True) * empty
+        opened = opened - pw.combine(pw.overlaps(bands.rows, far_w, mesh), far[a], mesh, conj=True) * empty
         g = far_a + pw.combine(head.collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
         of_occupied = of_occupied + dense_vel(g)[a]
         for left, right in ((1 + a, 0), (0, 1 + a)):

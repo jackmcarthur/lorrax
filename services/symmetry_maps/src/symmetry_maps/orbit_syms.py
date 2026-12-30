@@ -3356,6 +3356,27 @@ def _ensure_g_mesh_array(arr, mesh, spec, dtype, who: str, name: str):
     return device_put_process_local(np.ascontiguousarray(arr, dtype=dtype), target)
 
 
+def _check_band_tail_sym_unitary_trs(sym, who: str) -> str | None:
+    """Return refusal reason if ``sym`` carries antiunitary QE ops or explicitly disabled TRS."""
+    anti = getattr(sym, "qe_operation_antiunitary", None)
+    if anti is not None and bool(np.any(np.asarray(anti, dtype=bool))):
+        return (
+            f"GATE {who}_antiunitary: got: sym.qe_operation_antiunitary with antiunitary magnetic "
+            "operations; want: unitary spatial symmetries only; why: band-tail G-space symmetrizers "
+            "and Wyckoff atom-orbit maps assume unitary spatial operations without magnetic "
+            "time-reversal mixing; fix: disable symmetry reduction (nosym) for magnetic SOC systems."
+        )
+    trs_attr = getattr(sym, "trs_allowed", None)
+    if trs_attr is not None and not bool(trs_attr):
+        return (
+            f"GATE {who}_trs: got: sym.trs_allowed = False; want: trs_allowed = True; "
+            "why: band-tail G-space symmetrizers and Wyckoff atom-orbit maps assume time-reversal-"
+            "symmetric non-magnetic orbitals; fix: disable band-tail k-star symmetrization or use "
+            "a time-reversal-symmetric WFN."
+        )
+    return None
+
+
 def _apply_band_tail_symmetrizer_g(
     tensor_g,
     sym,
@@ -3373,6 +3394,10 @@ def _apply_band_tail_symmetrizer_g(
     """Shared sharded G-space ``S_{2z}`` primal/dual band-tail symmetrizer."""
     from jax.sharding import NamedSharding, PartitionSpec as P
     from lxkit import device_put_process_local
+
+    sym_err = _check_band_tail_sym_unitary_trs(sym, who)
+    if sym_err is not None:
+        raise ValueError(sym_err)
 
     on_device = isinstance(tensor_g, (jax.Array, jax.core.Tracer))
     val = tensor_g if on_device else np.asarray(tensor_g)
@@ -3631,6 +3656,9 @@ def can_symmetrize_band_tail_k(sym, fft_grid, wfn=None) -> tuple[bool, str]:
     """
     if sym is None:
         return False, "sym is None"
+    sym_err = _check_band_tail_sym_unitary_trs(sym, "can_symmetrize_band_tail_k")
+    if sym_err is not None:
+        return False, sym_err
     if getattr(sym, "parent_k_domain", None) == "full_bz":
         return False, "sym.parent_k_domain is 'full_bz'"
 
@@ -3814,6 +3842,9 @@ def build_wyckoff_atom_orbits(
     integer lattice wrap ``wrap_L[s, b]`` obeying
     ``M_s^{-1} tau_b + tau_s = tau_{g_s(b)} + wrap_L[s, b]``.
     """
+    sym_err = _check_band_tail_sym_unitary_trs(sym, "build_wyckoff_atom_orbits")
+    if sym_err is not None:
+        raise ValueError(sym_err)
     fg, spatial, Rinv, tau_frac, tau_grid, _, fwd_raw, *_ = (
         _band_tail_spatial_grid_action(sym, fft_grid, "build_wyckoff_atom_orbits")
     )

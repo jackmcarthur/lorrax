@@ -304,7 +304,7 @@ def _toy_bse_system(rng, mesh, *, kgrid=(3, 1, 2), n_c=3, n_v=2, n_mu=5, n_s=1, 
         n_cond=n_c, n_val=n_v, n_rmu=n_mu,
         nkx=kgrid[0], nky=kgrid[1], nkz=kgrid[2],
         exchange_channel=channel, densified=False, qp_rotation=None,
-        k_shift=(0.0, 0.0, 0.0),
+        k_shift=(0.0, 0.0, 0.0), q0_head="diagonal", q0_head_ry=0.0,
     )
     x_pad = np.pad(evecs[:2], ((0, 0), (0, n_c % 2), (0, n_v % 2), (0, 0)))[:, None]
     x_dev = jax.device_put(jnp.asarray(x_pad), NamedSharding(mesh, P(None, None, "x", "y", None)))
@@ -334,6 +334,9 @@ def test_triplet_exchange_skip_and_shifted_kgrid_gate(cpu_mesh_2x2, monkeypatch)
         bad_data[bad_key] = (0.5, 0.0, 0.0)
         with pytest.raises(ValueError, match="GATE exciton_gradient: got: exciton_weights with shifted k-grid"):
             bse_gradient.exciton_gradient(bad_data, mesh, x_dev, evals, (1.0,))
+    # Non-diagonal q0_head refusal
+    with pytest.raises(ValueError, match="GATE exciton_gradient_q0_head"):
+        bse_gradient.exciton_gradient(data | {"q0_head": "rank1"}, mesh, x_dev, evals, (1.0,))
 
 
 @pytest.mark.parametrize("n_s, use_gauge", [(1, False), (1, True), (2, False)])

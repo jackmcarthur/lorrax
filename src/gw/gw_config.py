@@ -855,6 +855,31 @@ def refuse_unsupported_forces(config) -> None:
             f"GATE forces_values: got: gw_density_state = {group.density_state}, force_frequencies "
             f"= {group.frequencies}; want: at least 1 and 0; why: excitons count from 1, and 0 takes "
             "as many frequencies as the gap needs; fix: raise them.")
+    sys_dim = getattr(config, "sys_dim", None)
+    if sys_dim not in (2, 3):
+        raise ValueError(
+            f"GATE forces_sys_dim: got: sys_dim = {sys_dim!r}; want: 2 (2D slab) or 3 (3D bulk); "
+            "why: analytic RPA and carrier/exciton forces are only defined for 2D slabs and 3D bulk crystals; "
+            "fix: set sys_dim = 2 or 3, or disable forces.")
+    head = getattr(config, "head", None)
+    if head is not None:
+        bad_head = []
+        if str(getattr(head, "dense_file", "") or "").strip():
+            bad_head.append(f"head_dense_file = {head.dense_file!r}")
+        for key in ("vhead", "whead_0freq", "whead_imfreq"):
+            if getattr(head, key, None) is not None:
+                bad_head.append(f"{key} = {getattr(head, key)!r}")
+        if str(getattr(head, "wcoul0_source", "s_tensor") or "s_tensor").strip().lower() == "epshead":
+            bad_head.append("wcoul0_source = 'epshead'")
+        if bool(getattr(head, "head_minibz_average", False)):
+            bad_head.append("head_minibz_average = true")
+        if bad_head:
+            raise ValueError(
+                f"GATE forces_head_policy: got: {', '.join(bad_head)} with forces enabled; "
+                "want: native GW-mesh anisotropic s_tensor Gamma-cell head without dense/scalar/epshead/"
+                "analytic-sphere overrides; why: gw.forces.head.Cell differentiates the GW-mesh Wigner-Seitz "
+                "cell average directly and ignores external head overrides; fix: drop these head override keys "
+                "or disable forces.")
 
 
 def refuse_unsupported_head_dense(config) -> None:
