@@ -2205,7 +2205,8 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
     fold_dev = jnp.stack([x.pop(0) for x in made])
     kernel_dev = jnp.stack([x.pop(0) * float(on) for x, on in zip(made, live)])
     tilde, g = (jnp.stack([x[i] for x in on_atoms]) for i in range(2))
-    del made, on_atoms
+    del made
+    on_atoms = None                                         # not ``del``: ``kernels`` names it
     if ctx.gathered_index_pos is not None:
         idx_g, pos_g = ctx.gathered_index_pos
     else:
