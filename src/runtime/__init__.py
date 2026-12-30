@@ -1881,6 +1881,11 @@ def init_jax_distributed() -> None:
         except (TypeError, ValueError):
             pass
     try:
+        # SIGTERM has to end the process.  JAX's preemption service (nothing here uses it) only
+        # takes note of it: the peers of a rank that failed then sit in their device collective
+        # until srun's KillWait, 30 s, is over.
+        if "jax_enable_preemption_service" in getattr(getattr(jax, "config", None), "values", ()):
+            jax.config.update("jax_enable_preemption_service", False)
         jax.distributed.initialize(**init_kwargs)
     except ValueError as exc:
         if coord is not None:

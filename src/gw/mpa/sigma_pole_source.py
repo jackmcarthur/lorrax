@@ -1079,7 +1079,7 @@ class MemoryPoleSource:
                                         io_err = err_s
                         try:
                             _coll.agree_io_error(
-                                io_err or loop_err,
+                                loop_err or io_err,
                                 path="memory_pole_source",
                                 stage="memory_pole_source.init",
                             )

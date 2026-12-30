@@ -1129,6 +1129,7 @@ class _ZDiskSpillTilePrefetcher(CollectiveIOGuard):
         suppress_error: bool = False, stage: str = "close_tile_pf",
     ) -> None:
         del stage
+        context_error = self._closing_because_of(context_error)
         do_agree = self._collective_close if agree is None else bool(agree)
         if self._io_agreed_close:
             if not self._io_closed:

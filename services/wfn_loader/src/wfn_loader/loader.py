@@ -873,6 +873,8 @@ class WfnLoader:
         self._file_handle = None
         self._gvecs_raw_override = None
         self._closed = False
+        from common.collectives import exception_mark
+        self._exception_at_open = exception_mark()
         self._slab_io = None
         self._contig_handle = None
         self._contig_probed = False
@@ -1432,7 +1434,9 @@ class WfnLoader:
         error = None
         self._closed = True
         try:
-            self.sync_read_staging()
+            from common.collectives import exception_since
+            if exception_since(getattr(self, "_exception_at_open", None)) is None:
+                self.sync_read_staging()      # else: a posted collective read may never end
         except BaseException as exc:
             error = exc
         file_handle = getattr(self, "_file_handle", None)
