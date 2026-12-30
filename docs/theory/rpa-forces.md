@@ -480,8 +480,31 @@ All matrices are split over the ranks. The moments wait on the host. The others 
 host memory, and on disk where that is full. There the matrices of the frequencies wait as they are, and are mixed into those per time
 and power on the devices once all of them are done (`Stack.settle`). They are real,
 half the size, if every q equals its opposite under time reversal. The matrices of the frequencies are mixed from them and added
-back as many at a time as the room allows; with carriers one frequency works on about 35–40 matrices at once, which sets the
+back as many at a time as the room allows; with carriers one frequency works on about 45 matrices at once, which sets the
 smallest number of GPUs.
+
+**What derivatives need at the same time.** The energy is a sum over frequencies, so each one can go backwards as soon as its energy is there: the
+chain rule keeps no matrix of a frequency for later. Between the stages it keeps the matrices per time and power and their slopes, and
+these are read once each. The table is for the lowest exciton of 368 atoms (20,000 points, 3,628 real bands, 296,293 plane waves at $\Gamma$),
+where one matrix $N_\mu^2$ has 3.2 GB; GB over all GPUs, sizes as measured.
+
+| array | GB | when it has to be on the GPUs | where it is else |
+|---|---|---|---|
+| fields $F$ | 47 | stored bands, omitted bands: all of it, every $Z$ mixes all points | host |
+| one frequency: $K$, its factor, $S$, products; trial vectors and moments of the omitted bands | 147 | screening, one frequency at a time | |
+| matrices per time and power: $\chi^0$ 14, line of the carriers 12, their slopes 14 and 17 | 182 | one at a time | host |
+| those of the frequencies done, 2 each | 90, 230 with 36 frequencies | not at all | host |
+| moments of the omitted bands 16, their slopes 10 | 83 | one at a time | host |
+| stored bands: complex rows, real rows, values at the points | 28 | stored bands; one of the two kinds of rows is enough (9 GB) | host |
+| slopes of the stored and occupied bands | 28 | stored bands; half as real rows | host |
+| results of four weights at once | 45 | stored bands; one after the other 11 | |
+| atoms: local functions, bases, projectors | 47 | omitted bands | host |
+| pull of the fields onto the atoms | 48 | omitted bands; in parts, each a further pass over the fields | |
+| occupied orbitals on the FFT grid | 45 | responses; in parts, with more transforms | made again |
+
+Most of this goes with the number of GPUs, the work tiles (10 to 15 GB per GPU) do not. The omitted bands need the most at the same time:
+about 45 GB per GPU on four GPUs and 20 on sixteen, estimated from the table for at most 1.2 times the time of today. The program takes more
+where it finds more, because larger parts are faster.
 
 ## 10 Accuracy {#accuracy}
 
