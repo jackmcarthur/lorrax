@@ -512,6 +512,7 @@ program takes what it finds, because larger parts are faster; `memory_per_device
 | 184 | 4 | 35 GB | 37 GB | 391 |
 | 368 | 16 | 60 GB | 42 GB | 403 |
 | 368 | 16 | 25 GB | 31 GB | 540 |
+| 368 | 4 | 50 GB | 78 GB | 1,596 |
 
 At most 1.2 times the time thus needs about 41 GB per GPU for 184 atoms on four GPUs and 36 GB for 368 atoms on sixteen. Counting only what the
 table asks for at the same time gives 30 and 20 GB; the rest is parts that are larger than they must be, and memory between them.

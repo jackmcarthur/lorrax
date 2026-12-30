@@ -189,7 +189,9 @@ About 100 atoms with 28,000 interpolation points fit on four nodes with 16 A100.
 `forces.closure`, omitting GW screening and $\Sigma$ when `forces_only = true`).
 Take the nodes with 80 GB per GPU and `memory_per_device_gb = 70` for the force pass: then the matrices stay on the GPUs between the
 stages. With less they wait in host memory, for 368 atoms and 20,000 points on four GPUs 90 GB per process, and on disk where a node does not have
-that much. 184 atoms with 12,800 points took 312 s on four GPUs with 60 GB each and 411 s with 30 GB. A sheet of 108 atoms took 6 minutes for the ground state and 8 for the lowest exciton level, 13 for both in one run, and 16.5 on cards with 40 GB
+that much. 184 atoms with 12,800 points took 310 s on four GPUs with 60 GB each and 391 s with 35 GB. 368 atoms with 20,000 points run on one node with
+`memory_per_device_gb = 50`: 27 minutes, against 7 on four nodes. That needs a node with 512 GB of host memory (100 GB per process); one with 256 GB
+stops the run. A sheet of 108 atoms took 6 minutes for the ground state and 8 for the lowest exciton level, 13 for both in one run, and 16.5 on cards with 40 GB
 ([steps](../theory/rpa-forces.md#cost)). One node holds the force pass as well, but takes several times as long. Start with 16 atoms, or with `forces_only` on the final cell: it stops before W.
 
 For excitons the GW run before is the larger one, because the BSE needs its self-energies: 18 minutes for that sheet on the same GPUs, with
