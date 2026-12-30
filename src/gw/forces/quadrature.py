@@ -137,7 +137,7 @@ def response_rule(lowest: float, highest: float, n_nu: int = 0, *, deep: bool = 
         tau = np.exp(np.sort(least_squares(missed, np.log(_decays(ratio, eps) / lowest)).x))
         found = np.stack([np.linalg.lstsq(a, b, rcond=1e-13)[0] for a, b in zip(both(relative(x, tau)), target)])
         error = float(np.abs(np.einsum("vxl,vl->vx", relative(fine, tau)[1], found) - relative(fine)[1]).max())
-        if best is None or not best.error <= error:                 # also in place of one that is not a number
+        if best is None or error < best.error or not np.isfinite(best.error):
             c = np.zeros((len(points), len(tau) + N_POWERS))
             c[:, :len(tau)] = found[:, :-2]
             c[:, len(tau) + 1], c[:, len(tau) + 3] = found[:, -2] / highest, found[:, -1] / highest**3

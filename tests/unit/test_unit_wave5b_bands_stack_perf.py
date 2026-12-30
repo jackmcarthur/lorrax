@@ -430,25 +430,27 @@ def test_stack_device_fused_spread_and_collect_parity_and_fixed_arity(cpu_mesh_2
         for rows in (range(0, 1), range(1, 3)):
             spread_calls.clear()
             got_dev = s_dev.mixed(w_mix, rows)
-            got_host = s_host.mixed(w_mix, rows)
             assert len(spread_calls) == 6
+            got_host = s_host.mixed(w_mix, rows)                    # several mixtures of rows on the host: made there too
+            assert len(spread_calls) == 12
             assert all(cnt == 5 and don is True for cnt, don in spread_calls)
             ref_np = np.einsum("rl,lqij->rqij", w_mix, raw[:, rows.start:rows.stop])
             for r in range(5):
                 np.testing.assert_allclose(np.asarray(got_dev[r]), ref_np[r], atol=1e-13, rtol=1e-13)
                 np.testing.assert_allclose(np.asarray(got_dev[r]), np.asarray(got_host[r]), atol=1e-13, rtol=1e-13)
 
-        # 2. Mixed-tier Joined (host + device) uses host combine + fused _spread_program for device remainder
+        # 2. Mixed-tier Joined (host + device): one mixture uses host combine + fused _spread_program for the device remainder
         s_dev_b = Stack(p_dev, 2)
         for l_idx in range(2):
             s_dev_b.put(l_idx, range(0, 3), _face(raw[l_idx, 0:3], mesh))
         w_join = rng.normal(size=(3, n_rows + 2))
-        spread_calls.clear()
-        got_j = Joined(s_host, s_dev_b).mixed(w_join, range(0, 3))
-        assert len(spread_calls) == 2 and all(cnt == 3 and don is True for cnt, don in spread_calls)
         ref_j = np.einsum("rl,lqij->rqij", w_join, np.concatenate([raw, raw[:2]], axis=0))
-        for r in range(3):
-            np.testing.assert_allclose(np.asarray(got_j[r]), ref_j[r], atol=1e-13, rtol=1e-13)
+        for n_out, n_spread in ((1, 2), (3, n_rows + 2)):
+            spread_calls.clear()
+            got_j = Joined(s_host, s_dev_b).mixed(w_join[:n_out], range(0, 3))
+            assert len(spread_calls) == n_spread and all(cnt == n_out and don is True for cnt, don in spread_calls)
+            for r in range(n_out):
+                np.testing.assert_allclose(np.asarray(got_j[r]), ref_j[r], atol=1e-13, rtol=1e-13)
         s_dev_b.release()
 
         # 3. Tier-1 device Stack.add: fixed arity n_parts=4 across ALL active columns regardless of nnz!

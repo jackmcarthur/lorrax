@@ -273,10 +273,10 @@ def test_stack_disk_tier_host_bytes_and_prep_release_and_fields_aside(cpu_mesh_2
     back.open = _rows(slopes, mesh)
     for waits in (True, False):
         back.stored = NS(prep=prep, bands=those, occupied=None if waits else those)
+        before = those.rows
         with back.aside():
             pass
-        assert (back.stored.bands is not those) == waits
-        those = back.stored.bands
+        assert back.stored.bands is those and (those.rows is not before) == waits
         for found, want in ((those.rows, waves), (those.split, real), (back.open, slopes)):
             np.testing.assert_array_equal(np.asarray(found), want)
 
@@ -535,7 +535,7 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
     def _run_force(n_q: int, nk_tot: int, ntran: int, **kw):
         sym_calls.clear()
         mf = object.__new__(meanfield.MeanField)
-        mf.mesh, mf.grid, mf.species, mf.slab = None, (2, 2, 2), [], False
+        mf.mesh, mf.grid, mf.species, mf.slab = NS(size=1), (2, 2, 2), [], False
         mf.occupied = NS(rows=np.zeros((1, 1, 1)))
         mf.vnl_pack = NS(n_atoms=2)
         mf.g, mf.k_crys, mf.live = np.zeros((1, 1, 3), np.int32), np.zeros((1, 3)), np.ones((1, 1), bool)

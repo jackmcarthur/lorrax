@@ -21,7 +21,7 @@ matrices.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import lru_cache
 from itertools import groupby
 from math import comb
@@ -767,9 +767,10 @@ class Backward:
         held = [spill_to_host(x, delete=True) for x in (bands.rows, bands.split, self.open)]
         try:
             yield
-        finally:
-            rows, split_rows, self.open = (restore_from_host(x, consume=True) for x in held)
-            stored.bands = replace(bands, rows=rows, split=split_rows)
+        finally:                                                    # into the same object: slopes that are done hold it too
+            for name, x in zip(("rows", "split"), held):
+                object.__setattr__(bands, name, restore_from_host(x, consume=True))
+            self.open = restore_from_host(held[2], consume=True)
 
     def add(self, terms, matrices, outer: Outer, *, capture_y: dict | None = None) -> None:
         """``matrices``: a :class:`gw.forces.preparation.Stack` between fields, weights of q included."""

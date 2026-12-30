@@ -20,6 +20,7 @@ Covers:
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 import sys
@@ -899,6 +900,8 @@ def test_run_forces_return_handoff_and_error_unwind(tmp_path, monkeypatch):
             self.energy = np.array([[0.0, 5.0]])
             self.receipt = {"seconds": {}}
 
+        fields_aside = staticmethod(nullcontext)
+
         def lap(self, *_a, **_kw):
             pass
 
@@ -912,6 +915,7 @@ def test_run_forces_return_handoff_and_error_unwind(tmp_path, monkeypatch):
     class _FakeWork:
         rule = NS(nu=[1.0], tau=[1.0])
         field = NS(force=lambda _s, **_kw: np.zeros((1, 3)), other=None)
+        closure = NS(aside=nullcontext)
 
         @classmethod
         def of(cls, *_a, **_kw):

@@ -61,15 +61,21 @@ def _weights(prep: Preparation) -> tuple:
     return p, tuple(float(max(np.max(np.where(p != 0.0, d, 0.0)), 0.0)) for d in (prep.energy - prep.gap, -prep.energy))
 
 
+#: Largest negative weight of an empty band that may join the occupied states in the trial vectors.
+_SMALL_HOLE = 1.0e-2
+
+
 def _carriers_in_trial(prep: Preparation) -> float:
     """How much of the carriers' moments joins those of the occupied states where trial vectors are made.
 
     An electron in an empty cage lies where no occupied state tells how the omitted bands answer.  The states that are
     occupied with the carriers there tell it, and need no other moments: all of the carriers as long as no weight gets
-    negative, nothing where an empty state has a negative one.
+    negative, nothing where an empty state has a negative one.  A small one is what a hole of quasiparticles has of empty bands.
     """
     p, _ = _weights(prep)
-    return 0.0 if (p[:, prep.n_occ:] < 0.0).any() else 1.0 / max(1.0, -float(p.min(initial=0.0)))
+    share = 0.0 if (p[:, prep.n_occ:] < -_SMALL_HOLE).any() else 1.0 / max(1.0, -float(p[:, :prep.n_occ].min(initial=0.0)))
+    prep.receipt["carriers_in_trial"] = share
+    return share
 
 
 @dataclass
@@ -224,11 +230,12 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
 
         tail = prep.run(matrices.tail_stage, [*moments(0, share), *h_args], **units, **h_kw)
         trial, t0, occupied = tail["trial"], tail["t"], tail["occupied"]
+        del tail
         mine = prep.run(matrices.carrier_stage, [*moments(1), *h_args, *t0], edge=edge, **h_kw) if carriers else ()
         # LorraX leaves the tail out where it is lost in the error of the subtraction.
         kept = (np.abs(algebra.diagonal(occupied[1], prep.mesh)).max(axis=1) > 0.0) * 1.0
         if share != 0.0:                                            # the same t, so their static value is linear too
-            occupied = [ops_face.lin((1.0, x), (-share, y)) for x, y in zip(occupied, mine)]
+            occupied = [ops_face.lin((1.0, x), (-share * kept, y)) for x, y in zip(occupied, mine)]
         freq_cell = cell_rpa if both else cell
         has_freq_cell = freq_cell is not None and freq_cell.logarithm and freq_cell.row in rows
         for on in blocks(n_nu, rows, held, dual=both):

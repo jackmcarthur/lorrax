@@ -221,10 +221,11 @@ def test_how_much_of_the_carriers_is_in_the_trial_vectors():
 
     def share(*weights):                                            # N_k p of two occupied and two empty bands
         p = np.array(weights, float)
-        return energies._carriers_in_trial(NS(energy=np.zeros(p.shape), carriers=p, n_occ=2, gap=0.1, states=None))
+        return energies._carriers_in_trial(NS(energy=np.zeros(p.shape), carriers=p, n_occ=2, gap=0.1, states=None, receipt={}))
     assert share([-0.14, -0.86, 1.0, 0.0]) == 1.0                    # an exciton at Gamma: the hole's state gives what it has
     assert share([0.0, -8.0, 0.0, 0.0], [0.0, 0.0, 8.0, 0.0]) == 0.125      # one pair in eight cells
     assert share([0.0, 0.0, -1.0, 0.0]) == 0.0 and share([0.5, 0.0, 1.0, 0.0]) == 1.0
+    assert share([-0.14, -0.86, 1.0, -1e-3]) == 1.0                 # a hole of quasiparticles has a little of the empty bands
 
 
 def _stage(carriers, seed=5, n=5):
