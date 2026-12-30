@@ -502,9 +502,19 @@ where one matrix $N_\mu^2$ has 3.2 GB; GB over all GPUs, sizes as measured.
 | pull of the fields onto the atoms | 48 | omitted bands; in parts, each a further pass over the fields | |
 | occupied orbitals on the FFT grid | 45 | responses; in parts, with more transforms | made again |
 
-Most of this goes with the number of GPUs, the work tiles (10 to 15 GB per GPU) do not. The omitted bands need the most at the same time:
-about 45 GB per GPU on four GPUs and 20 on sixteen, estimated from the table for at most 1.2 times the time of today. The program takes more
-where it finds more, because larger parts are faster.
+Most of this goes with the number of GPUs, the work tiles (10 to 15 GB per GPU) do not. The omitted bands need the most at the same time. The
+program takes what it finds, because larger parts are faster; `memory_per_device_gb` sets how much. Peak per GPU and seconds, with the same forces:
+
+| atoms | GPUs | budget | peak | seconds |
+|---|---|---|---|---|
+| 184 | 4 | 60 GB | 63 GB | 310 |
+| 184 | 4 | 40 GB | 41 GB | 378 |
+| 184 | 4 | 35 GB | 37 GB | 391 |
+| 368 | 16 | 60 GB | 42 GB | 403 |
+| 368 | 16 | 25 GB | 31 GB | 540 |
+
+At most 1.2 times the time thus needs about 41 GB per GPU for 184 atoms on four GPUs and 36 GB for 368 atoms on sixteen. Counting only what the
+table asks for at the same time gives 30 and 20 GB; the rest is parts that are larger than they must be, and memory between them.
 
 ## 10 Accuracy {#accuracy}
 
