@@ -30,6 +30,7 @@ def _sodium_with_a_core(folder: Path) -> Path:
 
 
 def _one_body(folder: Path, pseudos: Path, extra: str, program: str) -> Path:
+    mesh = _runtime_mesh()          # starts the runtime, also where the compiled library is missing
     folder.mkdir()
     deck = _write_lorrax_in(folder / "lorrax.in", wfn_path=_FIXTURE_NA / "WFN.h5",
                             nval=5, ncond=5, nband=NB, extra=extra)
@@ -38,7 +39,7 @@ def _one_body(folder: Path, pseudos: Path, extra: str, program: str) -> Path:
         _run_standalone_kin_ion(folder, input_file=deck, pseudo_dir=pseudos, out_path=out)
     else:
         from psp.get_onebody_mtxels import run_onebody_in_process
-        run_onebody_in_process(input_file=str(deck), out_path=str(out), mesh=_runtime_mesh(),
+        run_onebody_in_process(input_file=str(deck), out_path=str(out), mesh=mesh,
                                components=("kin_ion",), pseudo_dir=str(pseudos))
     return out
 
