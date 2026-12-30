@@ -1916,6 +1916,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                             if fifth is not None:
                                 fifth.pull(tail.potentials, f_dev, s[4:5], waves_iq, paired)
                                 s = s[:4]
+                                if exact is not None:                        # its rows need the room
+                                    fifth.rest()
                             acc = tail.potentials.pull(acc, iq, f_dev, s, paired, waves=waves_iq)
                             safe_delete(f_dev, s, *(jax.tree.leaves(waves_iq) if waves_iq is not None else ()))
                         group.fields = []
