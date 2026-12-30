@@ -33,6 +33,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import everywhere, here
+from ..degen_average import TOL_DEGENERACY_RY
 from ..wave_rows import (
     apply_face_to_wave_rows as _apply_face_to_wave_rows,
     compiled as _compiled,
@@ -234,8 +235,11 @@ def _energy_diff_program(mesh, mode: str):
     if mode == "mixing":
         def _pw_energy_diff_mixing(r, r_adjoint, s, energy, weight):
             w_tol = 1.0e-6 * jnp.max(jnp.abs(weight))
+            # Use the Taylor slope s whenever weights agree, or when |d| < TOL_DEGENERACY_RY.
+            # When weights differ on weakly split bands (1e-6 <= |d| < 1e-4 Ry), divide cleanly
+            # so O((w_n - w_m) / (e_n - e_m)) first-order orbital mixing is preserved.
             return _divide_energy_diff(
-                r - r_adjoint, energy, energy, tol=1.0e-4, strict=False,
+                r - r_adjoint, energy, energy, tol=TOL_DEGENERACY_RY, strict=False,
                 mask=lambda rows, cols: jnp.abs(weight[:, rows][:, :, None] - weight[:, cols][:, None, :]) > w_tol,
                 fallback=s,
             )
@@ -243,7 +247,7 @@ def _energy_diff_program(mesh, mode: str):
     if mode == "denominator":
         def _pw_energy_diff_denominator(a, e_left, e_right, outside):
             return _divide_energy_diff(
-                a, e_left, e_right, tol=1.0e-6, strict=True,
+                a, e_left, e_right, tol=TOL_DEGENERACY_RY, strict=True,
                 mask=lambda rows, _: outside[rows][None, :, None],
                 fallback=0.0,
             )
@@ -251,15 +255,23 @@ def _energy_diff_program(mesh, mode: str):
     if mode == "diagonal":
         def _pw_energy_diff_diagonal(r, r_adjoint, energy, slope):
             rows, cols = (lax.axis_index(a) * n + jnp.arange(n) for a, n in zip(("x", "y"), r.shape[1:]))
-            out = _divide_energy_diff(r - r_adjoint, energy, energy, tol=1.0e-6, strict=False, fallback=0.0)
+            out = _divide_energy_diff(r - r_adjoint, energy, energy, tol=TOL_DEGENERACY_RY, strict=False, fallback=0.0)
             return jnp.where(rows[:, None] == cols, slope[:, rows][:, :, None], out)
         return _compiled(mesh, _pw_energy_diff_diagonal, (FACE, FACE, REP, REP), FACE)
     if mode == "weighted":
         def _pw_energy_diff_weighted(total, operator, energy, weight, slope):
             rows, cols = (lax.axis_index(s) * n + jnp.arange(n) for s, n in zip(("x", "y"), operator.shape[1:]))
+            d = energy[:, cols][:, None, :] - energy[:, rows][:, :, None]
             dw = weight[:, cols][:, None, :] - weight[:, rows][:, :, None]
+            w_scale = jnp.maximum(jnp.max(jnp.abs(weight)), 1.0e-30)
+            same_w = jnp.abs(dw) <= 1.0e-10 * w_scale
+            # Use the 1e-4 Ry Taylor fallback ONLY when weights agree (|w_m - w_n| <= 1e-10 * scale);
+            # whenever weights differ, divide cleanly down to TOL_DEGENERACY_RY (1e-6 Ry) so weakly
+            # split bands keep their O((w_m - w_n) / (e_m - e_n)) first-order orbital mixing.
+            use_fallback = (jnp.abs(d) < TOL_DEGENERACY_RY) | ((jnp.abs(d) < 1.0e-4) & same_w)
             mean = 0.5 * (slope[:, rows][:, :, None] + slope[:, cols][:, None, :])
-            return total + operator * _divide_energy_diff(dw, energy, energy, tol=1.0e-4, strict=False, fallback=mean)
+            coeff = jnp.where(use_fallback, mean, dw / jnp.where(use_fallback, 1.0, d))
+            return total + operator * coeff
         return _compiled(mesh, _pw_energy_diff_weighted, (FACE, FACE, REP, REP, REP), FACE, donate_argnums=(0,))
     raise ValueError(f"_energy_diff_program: unknown mode {mode!r}")
 
@@ -500,7 +512,7 @@ def is_hybrid_occ_prefix(bands: Orbitals, occupied: Orbitals, mesh) -> bool:
 # ---------------------------------------------------------------------------
 
 #: Degeneracy grouping tolerance (Ry) and maximum allowed |psi(-G) - conj(psi(G))| for real Gamma gauge.
-_REAL_GAMMA_DEGEN_TOL = 1.0e-6
+_REAL_GAMMA_DEGEN_TOL = TOL_DEGENERACY_RY
 _REAL_GAMMA_TOL = 1.0e-11
 
 
@@ -517,7 +529,7 @@ def _multiplet_groups(
     lo = 0
     for i in range(1, count):
         cross_occ = n_occ is not None and i == int(n_occ)
-        if cross_occ or abs(float(e[i]) - float(e[i - 1])) > tol:
+        if cross_occ or abs(float(e[i]) - float(e[i - 1])) >= tol:
             groups.append((lo, i))
             lo = i
     if count > 0:
@@ -1141,6 +1153,10 @@ def _convolution_program(
             if real:
                 return lax.complex(psi.real * a.real, psi.imag * a.imag)
             if trs_spinor:
+                # Safety contract (zero host sync inside the FFT loop): callers (StoredBands.act)
+                # gate trs_spinor=True on measured trs_holds, time-even q/-q weights, and real-in-r
+                # supercell potentials a(R, r) (Im(a) == 0), which validates a.real here and guarantees
+                # T_dd(k, G) = conj(T_uu(-k, -G)) in back().
                 return (psi.reshape(len(psi), -1, 2, n_r) * a.real[:, :, None]).reshape(psi.shape)
             return (psi.reshape(len(psi), -1, pairs, n_r) * (jnp.conj(a) if conj else a)[:, :, None]).reshape(psi.shape)
 

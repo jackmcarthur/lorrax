@@ -744,20 +744,25 @@ def minibz_cell_nodes(bvec, kgrid, *, slab: bool, volume: float) -> tuple[np.nda
 
     The cell is the Wigner-Seitz cell of the reciprocal lattice ``bvec`` (rows, 1/bohr) over ``kgrid``.
     In three dimensions ``v q q`` depends on the direction alone, and the radial integrals are exact in
-    the cell radius (avoiding the ~0.84 % sampling bias of pure Monte Carlo averages of ``1/q^2``).
+    the cell radius (avoiding the ~0.84 % sampling bias of pure Monte Carlo averages of ``1/q^2``);
+    the mini-lattice basis is LLL-reduced before building Voronoi half-spaces so unimodularly sheared
+    cells are invariant.  In two dimensions (``slab=True``), delegates to the exact Wigner-Seitz
+    polygon Duffy-Gauss graded cubature exploiting ``q -> -q`` central symmetry (half the edges,
+    doubled weights, ``order=16, angular=16``) to match :meth:`vcoul.Slab2D.q0_average`.
     ``v_weight`` includes ``1 / volume``.
     """
-    fine = np.asarray(bvec, float) / np.asarray(kgrid, float)[:, None]
-    axes = 2 if slab else 3
-    n = np.stack(np.meshgrid(*[np.arange(-3, 4)] * axes, indexing="ij"), -1).reshape(-1, axes)
-    planes = n[np.any(n, axis=1)] @ fine[:axes]
-    half = 0.5 * np.sum(planes**2, axis=1)
-
-    def reach(u):
-        along = u @ planes.T
-        return np.min(np.where(along > 1.0e-12, half / np.maximum(along, 1.0e-12), np.inf), axis=1)
-
+    bvec_arr = np.asarray(bvec, dtype=np.float64)
+    kgrid_arr = np.asarray(kgrid, dtype=np.float64)
     if not slab:  # half of the sphere: q and -q are the same
+        fine = _lll_reduce_3d(bvec_arr / kgrid_arr[:, None])
+        n = np.stack(np.meshgrid(*[np.arange(-3, 4)] * 3, indexing="ij"), -1).reshape(-1, 3)
+        planes = n[np.any(n, axis=1)] @ fine
+        half = 0.5 * np.sum(planes**2, axis=1)
+
+        def reach(u):
+            along = u @ planes.T
+            return np.min(np.where(along > 1.0e-12, half / np.maximum(along, 1.0e-12), np.inf), axis=1)
+
         (z, wz), phi = np.polynomial.legendre.leggauss(64), 2.0 * np.pi * (np.arange(128) + 0.5) / 128
         z, wz, one = 0.5 * (z + 1.0), 0.5 * wz, np.ones(128)
         s = np.sqrt(1.0 - z**2)
@@ -767,15 +772,17 @@ def minibz_cell_nodes(bvec, kgrid, *, slab: bool, volume: float) -> tuple[np.nda
         return (solid * r**3 / 3.0 / cell, 8.0 * np.pi * solid * r / cell / volume,
                 8.0 * np.pi * u[:, :, None] * u[:, None])
     from vcoul.slab_2d import Slab2D
-    height = Slab2D._truncation_half_height_from_bvec(np.asarray(bvec, float))
-    phi, (x, wx) = np.pi * (np.arange(48) + 0.5) / 48, np.polynomial.legendre.leggauss(16)
-    u = np.stack([np.cos(phi), np.sin(phi), 0.0 * phi], -1)
-    r = reach(u)
-    q = 0.5 * (x[:, None] + 1.0) * r
-    area = (0.5 * wx[:, None] * r * q * 2.0 * np.pi / 48).reshape(-1)
-    q, u = q.reshape(-1), np.tile(u, (len(x), 1))
-    v = 8.0 * np.pi / q**2 * (1.0 - np.exp(-q * height))
-    return area / area.sum(), area * v / area.sum() / volume, (v * q**2)[:, None, None] * u[:, :, None] * u[:, None]
+    height = Slab2D._truncation_half_height_from_bvec(bvec_arr)
+    polygon, _, polygon_area = _slab_minibz_wigner_seitz_polygon(bvec_arr, kgrid)
+    q_cart, weight, _, _ = _slab_minibz_graded_rule(
+        polygon, polygon_area, 16, angular=16, half_edges=True,
+    )
+    q2 = np.sum(q_cart * q_cart, axis=1)
+    q = np.sqrt(q2)
+    qhat = q_cart / q[:, None]
+    vq2 = 8.0 * np.pi * (-np.expm1(-q * height))
+    v = vq2 / q2
+    return weight, weight * v / volume, vq2[:, None, None] * qhat[:, :, None] * qhat[:, None, :]
 
 
 def _minibz_kernel_bare(shift_cart, dq_cart, *, kind, alpha=None, zc=None):
@@ -1112,36 +1119,52 @@ def _slab_minibz_wigner_seitz_polygon(bvec, kgrid):
     return polygon, np.asarray((g1, g2), dtype=np.float64), polygon_area
 
 
-def _slab_minibz_graded_rule(polygon, polygon_area, order):
+def _slab_minibz_graded_rule(
+    polygon, polygon_area, order, *,
+    angular: int = _SLAB_MINIBZ_GRADED_ANGULAR,
+    half_edges: bool = False,
+):
     """Duffy rule with ``order`` Gauss points per geometric radial panel.
 
     ``q(r,s)=r*((1-s)*v_i+s*v_{i+1})`` has Jacobian
     ``r*|v_i x v_{i+1}|``, cancelling the slab kernel's integrable
     ``1/|q|`` cusp. Interior Gauss nodes never evaluate the origin; the
     geometric radial panels also resolve a screened near-Gamma scale.
+    When ``half_edges=True``, integrates over the first half of the centrally
+    symmetric polygon's edges with doubled weights (exact for even integrands
+    in ``q``).
     """
     panels = [gauss_legendre_interval(int(order), lo, hi) for lo, hi in zip(
         _SLAB_MINIBZ_GRADED_PANELS[:-1], _SLAB_MINIBZ_GRADED_PANELS[1:])]
-    s_nodes, s_weights = gauss_legendre_interval(
-        _SLAB_MINIBZ_GRADED_ANGULAR, 0.0, 1.0)
+    s_nodes, s_weights = gauss_legendre_interval(int(angular), 0.0, 1.0)
     return _slab_minibz_duffy_rule(
         polygon, polygon_area,
         np.concatenate([p[0] for p in panels]),
-        np.concatenate([p[1] for p in panels]), s_nodes, s_weights)
+        np.concatenate([p[1] for p in panels]), s_nodes, s_weights,
+        half_edges=half_edges)
 
 
 def _slab_minibz_duffy_rule(polygon, polygon_area, r_nodes, r_weights,
-                            s_nodes, s_weights):
+                            s_nodes, s_weights, *, half_edges: bool = False):
     """Normalized Γ-to-edge Duffy rule on given radial and edge nodes."""
     r, s = np.meshgrid(r_nodes, s_nodes, indexing="ij")
     wr, ws = np.meshgrid(r_weights, s_weights, indexing="ij")
+    edges = list(zip(polygon, np.roll(polygon, -1, axis=0)))
+    if half_edges:
+        if len(edges) % 2 != 0:
+            raise RuntimeError(
+                f"half_edges requires an even centrally symmetric polygon; got {len(edges)} edges")
+        edges = edges[:len(edges) // 2]
+        edge_scale = 2.0
+    else:
+        edge_scale = 1.0
     q_parts = []
     w_parts = []
-    for left, right in zip(polygon, np.roll(polygon, -1, axis=0)):
+    for left, right in edges:
         cross = abs(_det2(left, right))
         q2 = r[..., None] * (
             (1.0 - s)[..., None] * left + s[..., None] * right)
-        w2 = wr * ws * r * cross
+        w2 = edge_scale * wr * ws * r * cross
         q_parts.append(q2.reshape(-1, 2))
         w_parts.append(w2.reshape(-1))
     qxy = np.concatenate(q_parts, axis=0)
@@ -1156,7 +1179,7 @@ def _slab_minibz_duffy_rule(polygon, polygon_area, r_nodes, r_weights,
         raise RuntimeError("polygon cubature weights do not sum to one")
     q_scale = max(float(np.max(np.linalg.norm(q_cart[:, :2], axis=1))),
                   np.finfo(np.float64).tiny)
-    if float(np.linalg.norm(weighted_centroid)) > 2.0e-13 * q_scale:
+    if not half_edges and float(np.linalg.norm(weighted_centroid)) > 2.0e-13 * q_scale:
         raise RuntimeError(
             "polygon cubature failed its weighted-centroid identity: "
             f"|sum(w*q)|={np.linalg.norm(weighted_centroid):.3e}")

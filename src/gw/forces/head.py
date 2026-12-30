@@ -277,9 +277,18 @@ class Cell:
         self.row = int(np.flatnonzero(prep.qids == 0)[0])
         self.n_k, self.logarithm = len(prep.energy), charge is None
         wfn, spheres, mesh = prep.wfn, stored.spheres, prep.mesh
+        sys_dim = int(prep.meta.sys_dim)
+        if sys_dim not in (2, 3):
+            raise ValueError(
+                f"GATE forces_sys_dim: got: sys_dim = {sys_dim}; want: 2 (2D slab) or 3 (3D bulk); "
+                "why: the q -> 0 Gamma-cell head correction is only defined for 2D slabs and 3D bulk crystals; "
+                "fix: set sys_dim = 2 or 3, or disable head_correction / forces."
+            )
+        self.slab = sys_dim == 2
+        self._far_axes = (0, 1) if self.slab else (0, 1, 2)
         self.volume = float(wfn.cell_volume)
         weight, coulomb, self.dyads = cell_nodes(
-            float(wfn.blat) * np.asarray(wfn.bvec, float), spheres.kgrid, slab=int(prep.meta.sys_dim) == 2,
+            float(wfn.blat) * np.asarray(wfn.bvec, float), spheres.kgrid, slab=self.slab,
             volume=self.volume)
         self.weight = weight if charge is None else 0.5 * sum(charge) * coulomb
         self.constant = 0.0 if charge is None else charge[1] * float(coulomb.sum())
@@ -329,10 +338,18 @@ class Cell:
         finally:
             if hasattr(field, "rest"):
                 field.rest()
-        self.shape = np.array([[row_products(a, b, mesh) for b in self.far] for a in self.far])
-        self.norm = np.maximum(np.einsum("aaki->ki", self.shape), 1.0e-30)
-        self.mean = sum(row_products(a, b, mesh) for a, b in zip(self.far, self.raised)) / self.norm
-        self.mean = np.where(self.mean > 0.0, self.mean, 1.0)
+        raw_shape = np.array([[row_products(a, b, mesh) for b in self.far] for a in self.far])
+        norm_raw = sum(raw_shape[a, a] for a in self._far_axes)
+        norm_max = float(np.max(norm_raw)) if norm_raw.size else 0.0
+        norm_tol = max(1.0e-24, 1.0e-20 * norm_max)
+        num_raw = sum(row_products(self.far[a], self.raised[a], mesh) for a in self._far_axes)
+        safe_norm = np.where(norm_raw > norm_tol, norm_raw, 1.0)
+        mean_raw = np.where(norm_raw > norm_tol, num_raw / safe_norm, 0.0)
+        live_occ = np.asarray(stored.occupied.live, dtype=bool)[None, :]
+        self.active_far = live_occ & (norm_raw > norm_tol) & (mean_raw > 0.0)
+        self.norm = np.where(self.active_far, norm_raw, 1.0)
+        self.mean = np.where(self.active_far, mean_raw, 1.0)
+        self.shape = np.where(self.active_far[None, None, :, :], raw_shape, 0.0)
         self.far_points = (
             tuple(at_points(-1.0j * x, spheres, prep.meta, mesh, real_gamma=True) for x in self.far)
             if self._real_gamma
@@ -350,6 +367,8 @@ class Cell:
                 self.v, self.energy, self._occ_energy, self._empty_mask, self._occ_mask, everywhere(x, mesh),
             )
             f_1, f_2 = _weights(self.mean, x)[:2]
+            f_1 = np.where(self.active_far, f_1, 0.0)
+            f_2 = np.where(self.active_far, f_2, 0.0)
             f_2_dev = everywhere(f_2[..., None], mesh)
             self.direct[i] = scale / self.volume * (
                 np.asarray(here(direct)).real + np.einsum("abki,ki->ab", self.shape, f_1))
@@ -545,6 +564,10 @@ class Cell:
                 safe_delete(*r, *r_bar)
             # The same for |r_i> at its mean energy.
             f_1, f_2, df_1, df_2 = _weights(self.mean, x)
+            f_1 = np.where(self.active_far, f_1, 0.0)
+            f_2 = np.where(self.active_far, f_2, 0.0)
+            df_1 = np.where(self.active_far, df_1, 0.0)
+            df_2 = np.where(self.active_far, df_2, 0.0)
             f_2_dev = everywhere(f_2[..., None], mesh)
             mix_far += b_ab[:, :, None, None] * f_1
             energy_far += np.einsum("ab,abki->ki", b_ab, self.shape) * df_1
@@ -576,7 +599,8 @@ class Cell:
         opened, of_occupied = waves(at_empty), waves(at_occupied)
         moved = self._moved if getattr(self, "_moved", None) is not None else self.velocity(occupied.rows)
         self._moved = None
-        projector, per_norm = 0.0, energy_far / self.norm
+        energy_far = np.where(self.active_far, energy_far, 0.0)
+        projector, per_norm = 0.0, np.where(self.active_far, energy_far / self.norm, 0.0)
         empty = everywhere((bands.live & (bands.band_indices >= prep.n_occ))[None, :, None] * 1.0, mesh)
         mean_dev = everywhere(self.mean[..., None], mesh)
         per_norm_dev = everywhere(per_norm[..., None], mesh)
@@ -591,17 +615,20 @@ class Cell:
                 far_w = waves(at_far[a])
             # What |r_i> has to follow: its own weights, the wings, and its mean energy.
             far = sum(self.far[b] * everywhere(mix_far[a, b][..., None], mesh) for b in range(3))
-            far = far + self.outside(far_w) + (
-                self.raised[a] - self.far[a] * mean_dev) * per_norm_dev
-            slope.pairs.append((replace(occupied, rows=self.far[a]),
-                                self.far[a] * half_per_norm_dev))
+            far = far + self.outside(far_w)
+            if a in self._far_axes:
+                far = far + (self.raised[a] - self.far[a] * mean_dev) * per_norm_dev
+                slope.pairs.append((replace(occupied, rows=self.far[a]),
+                                    self.far[a] * half_per_norm_dev))
             of_occupied = of_occupied - combine(overlaps(occupied.rows, moved[a], mesh), far, mesh, conj=True)
+            of_occupied = of_occupied - combine(overlaps(occupied.rows, far_w, mesh), self.far[a], mesh, conj=True)
             if real_follow:
                 opened = opened + 1.0j * combine(v_use[a], far, mesh) * empty
                 g = far + 1.0j * combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
             else:
                 opened = opened - combine(v_use[a], far, mesh, conj=True) * empty
                 g = far + combine(collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
+            opened = opened - combine(overlaps(bands.rows, far_w, mesh), self.far[a], mesh, conj=True) * empty
             g_axes.append(g)
         cap = _quantize_vnl_stream_cap_bytes(budget_bytes=getattr(prep, "device_budget", None))
         try:

@@ -80,7 +80,8 @@ def _data(m, mesh) -> dict:
         V_q0=put(pad(m["v"], 0, 1), "x", "y"), W_R=put(w_r, "x", "y", None, None, None),
         eps_c=put(pad(m["eps_c"], 1, value=PAD)), eps_v=put(pad(m["eps_v"], 1, value=-PAD)),
         n_cond=N_C, n_val=N_V, n_rmu=N_MU, nkx=KGRID[0], nky=KGRID[1], nkz=KGRID[2],
-        exchange_channel="singlet", densified=False, qp_rotation=None)
+        exchange_channel="singlet", densified=False, qp_rotation=None,
+        q0_head="diagonal", q0_head_ry=0.0)
 
 
 def _slopes(m, mesh, weights, **change) -> tuple:

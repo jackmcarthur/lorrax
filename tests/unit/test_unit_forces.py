@@ -1660,7 +1660,7 @@ def test_try_finally_releases_stacks_and_workspace_on_error(tmp_path, cpu_mesh_2
 
 
 def test_unified_energy_diff_program_tolerances(cpu_mesh_2x2):
-    """Item 11.3: unified _energy_diff_program preserves exact 1e-4 (mixing) and 1e-6 (denominator) tolerances."""
+    """P0-H: unified _energy_diff_program divides cleanly down to 1e-6 Ry when weights differ, and uses s when equal."""
     from gw.forces import energies
     mesh = cpu_mesh_2x2
     rng = np.random.default_rng(99)
@@ -1676,9 +1676,9 @@ def test_unified_energy_diff_program_tolerances(cpu_mesh_2x2):
         _face(r, mesh), _face(r_adj, mesh), _face(s, mesh),
         pw.everywhere(e_left, mesh), pw.everywhere(weight, mesh)))
     d = e_right[:, None, :] - e_left[:, :, None]
-    same = (np.abs(weight[:, :, None] - weight[:, None, :]) <= 1.0e-6 * np.max(np.abs(weight))) | (np.abs(d) < 1.0e-4)
+    same = (np.abs(weight[:, :, None] - weight[:, None, :]) <= 1.0e-6 * np.max(np.abs(weight))) | (np.abs(d) < 1.0e-6)
     ref_mix = np.where(same, s, (r - r_adj) / np.where(same, 1.0, d))
-    np.testing.assert_allclose(got_mix, ref_mix, atol=1e-14)
+    np.testing.assert_allclose(got_mix, ref_mix, atol=1e-13, rtol=1e-13)
 
     outside = np.array([True, False, True, True, False, True, True, False])
     got_den = np.asarray(energies._energy_diff_program(mesh, "denominator")(
@@ -1744,14 +1744,17 @@ def test_wave_rows_and_shared_planewave_helpers(cpu_mesh_2x2):
     total = _random(rng, 1, 8, 8)
     op = _random(rng, 1, 8, 8)
     w = rng.normal(size=(1, 8))
+    w[0, 3] = w[0, 2]                                               # equal weights across |d| = 4.8e-5 -> 1e-4 fallback
     dw_slope = rng.normal(size=(1, 8))
     got_w = np.asarray(pw._energy_diff_program(mesh, "weighted")(
         _face(total, mesh), _face(op, mesh), pw.everywhere(e, mesh),
         pw.everywhere(w, mesh), pw.everywhere(dw_slope, mesh)))
-    same_w = np.abs(d) < 1.0e-4
+    dw = w[:, None, :] - w[:, :, None]
+    same_wt = np.abs(dw) <= 1.0e-10 * max(float(np.max(np.abs(w))), 1.0e-30)
+    use_fb = (np.abs(d) < 1.0e-6) | ((np.abs(d) < 1.0e-4) & same_wt)
     mean_s = 0.5 * (dw_slope[:, :, None] + dw_slope[:, None, :])
-    ref_w = total + op * np.where(same_w, mean_s, (w[:, None, :] - w[:, :, None]) / np.where(same_w, 1.0, d))
-    np.testing.assert_allclose(got_w, ref_w, atol=1e-14)
+    ref_w = total + op * np.where(use_fb, mean_s, dw / np.where(use_fb, 1.0, d))
+    np.testing.assert_allclose(got_w, ref_w, atol=1e-12, rtol=1e-13)
 
 
 def test_real_gamma_cell_float64_and_svd_compression_parity(cpu_mesh_2x2, monkeypatch):

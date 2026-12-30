@@ -36,21 +36,37 @@ def exciton_weights(amplitude, n_occ: int) -> np.ndarray:
     return p
 
 
-def without_small(p, share: float = 2.0e-3) -> np.ndarray:
-    """``p`` without the smallest weights of either sign, up to ``share`` of their sum, which the others keep.
-
-    An eigenvector gives every band of its window some weight, and one state deep inside the bands decides
-    which quadrature all of them need.
-    """
-    out = np.zeros(np.shape(p))
+def _prune_block(block: np.ndarray, share: float) -> np.ndarray:
+    """Prune the smallest weights of each sign in ``block`` up to ``share`` of that sign's sum."""
+    out = np.zeros_like(block, dtype=np.float64)
     for sign in (1.0, -1.0):
-        part = np.maximum(sign * np.asarray(p), 0.0)
+        part = np.maximum(sign * block, 0.0)
         if part.any():
             rising = np.sort(part, axis=None)
             idx = min(int(np.searchsorted(np.cumsum(rising), share * part.sum(), side="right")), len(rising) - 1)
             least = rising[idx]
             kept = np.where(part >= (1.0 - 1.0e-3) * least, part, 0.0)     # equal ones stay together
-            out += sign * kept * part.sum() / kept.sum()
+            out += sign * kept * (part.sum() / kept.sum())
+    return out
+
+
+def without_small(p, share: float = 2.0e-3, *, n_occ: int | None = None) -> np.ndarray:
+    """``p`` without the smallest weights of either sign, up to ``share`` of their sum, which the others keep.
+
+    An eigenvector gives every band of its window some weight, and one state deep inside the bands decides
+    which quadrature all of them need.  When ``n_occ`` is provided, valence (``:n_occ``) and conduction
+    (``n_occ:``) are pruned and renormalized separately (keeping the sign split inside each half) so signed
+    carrier differences conserve electron and hole numbers independently.
+    """
+    arr = np.asarray(p, dtype=np.float64)
+    if n_occ is None or arr.ndim < 2:
+        return _prune_block(arr, share)
+    cut = max(0, min(int(n_occ), int(arr.shape[1])))
+    out = np.zeros_like(arr, dtype=np.float64)
+    if cut > 0:
+        out[:, :cut] = _prune_block(arr[:, :cut], share)
+    if cut < arr.shape[1]:
+        out[:, cut:] = _prune_block(arr[:, cut:], share)
     return out
 
 
@@ -73,10 +89,15 @@ def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> 
                     f"GATE gw_density_file: got: {path} without a dataset 'density' or 'exciton_data'; want: "
                     "one of them; why: it holds the weights of the bands; fix: write 'density' (n_k, n), or "
                     "name an eigenvectors.h5.")
-            return np.asarray(f["density"][()]), np.asarray(f["kpts"][()]) if "kpts" in f else None
+            return (
+                np.asarray(f["density"][()]),
+                np.asarray(f["kpts"][()]) if "kpts" in f else None,
+                "pair_distribution" in f,
+            )
     found = rank0_read_payload(path, stage="forces.density", read=read, mesh=mesh)
+    has_kernel = False
     if found is not None:
-        (p, k), name = found, "weights"
+        (p, k, has_kernel), name = found, "weights"
         if p.ndim == 3:                                             # a matrix between bands: its diagonal
             p = np.einsum("knn->kn", p)
         p = np.real(p)
@@ -105,6 +126,25 @@ def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> 
         p = p[order]
     energy = np.asarray(energy)
     _refuse_empty_weights(p, path)
+    if has_kernel:
+        # Exciton gradient files carry a coupled density_matrix: never silently average p independently
+        # of kernel.density_matrix. Verify p does not split a degenerate DFT multiplet and keep p exact.
+        e_sub = energy[:, :p.shape[1]]
+        even_k = average_within_degenerate_sets(p, e_sub, TOL_DEGENERACY_RY)
+        p_scale = max(float(np.abs(p).max()), 1.0e-30)
+        split_tail = (
+            p.shape[1] < energy.shape[1]
+            and bool(np.any(np.abs(energy[:, p.shape[1]] - energy[:, p.shape[1] - 1]) < TOL_DEGENERACY_RY))
+            and bool(np.any(np.abs(p[:, p.shape[1] - 1]) > 1.0e-12 * p_scale))
+        )
+        if split_tail or float(np.abs(even_k - p).max()) > 1.0e-3 * p_scale:
+            raise ValueError(
+                f"GATE exciton_weights_degeneracy: got: {path} splits a degenerate DFT multiplet "
+                f"(within {TOL_DEGENERACY_RY:.1e} Ry); want: uniform exciton weights across degenerate "
+                "DFT bands; why: silently averaging p would desynchronize GW weights from "
+                "kernel.density_matrix; fix: assign equal exciton_weights to every member of the "
+                "degenerate exciton multiplet and align BSE nval/ncond to closed multiplets.")
+        return p, name
     stop = p.shape[1]                                               # up to the end of a degenerate set
     while stop < energy.shape[1] and np.any(energy[:, stop] - energy[:, stop - 1] < TOL_DEGENERACY_RY):
         stop += 1
@@ -150,8 +190,9 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
     group, out, carriers, kernel, name = config.forces, {}, None, None, ""
     base = Path(getattr(config, "input_dir", None) or ".")
     if group.density_file:
-        from .quadrature import REACH
-        energy, f, *_ = response_weights(wfns, meta)
+        rw = response_weights(wfns, meta)
+        energy, f = rw[0], rw[1]
+        census = rw[4] if len(rw) >= 5 and isinstance(rw[4], dict) else None
         n_occ_d = int(np.flatnonzero((f > 0.5).any(axis=0)).max()) + 1
         path, k_crys = str(base / group.density_file), np.asarray(wfn.kvecs(k="full_bz"), float)
         carriers, name = read_weights(
@@ -159,24 +200,19 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         kernel = read_kernel(path, k_crys, mesh_xy)
         if kernel is not None:
             _refuse_split_kernel_window(kernel, energy)
-        e_arr = np.asarray(energy, dtype=np.float64)
-        top_ry = float(e_arr[:, :n_occ_d].max())
-        gap = float((e_arr[:, n_occ_d:] - top_ry).min()) if n_occ_d < e_arr.shape[1] else 0.0
-        n_c = min(int(carriers.shape[1]), int(e_arr.shape[1]))
-        if n_c > 0:
-            c_sub = carriers[:, :n_c]
-            e_rel = e_arr[:, :n_c] - top_ry
-            max_depth = max(
-                float(max(np.max(np.where(c_sub != 0.0, e_rel - gap, 0.0)), 0.0)),
-                float(max(np.max(np.where(c_sub != 0.0, -e_rel, 0.0)), 0.0)),
-            )
+            _refuse_split_kernel_degeneracy(kernel, energy)
         else:
-            max_depth = 0.0
-        if kernel is None or carriers.shape[1] > e_arr.shape[1] or not (gap > 0.0 and max_depth <= REACH * gap):
-            carriers = without_small(carriers)
+            carriers = without_small(carriers, n_occ=n_occ_d)
         _refuse_empty_weights(carriers, path)
         _refuse_symmetry(wfn, sym, carriers)
-        _refuse_unfitted(carriers, int(meta.b_id_3))
+        n_stored_candidates = [int(np.asarray(energy).shape[1])]
+        if census is not None and census.get("band_stop") is not None:
+            n_stored_candidates.append(int(census["band_stop"]))
+        for attr in ("b_id_4_chi_user", "b_id_4_user", "b_id_4"):
+            val = getattr(meta, attr, None)
+            if val is not None and int(val) > 0:
+                n_stored_candidates.append(int(val))
+        _refuse_unfitted(carriers, min(int(meta.b_id_3), min(n_stored_candidates)))
     prep = work = handoff = None
     try:
         prep_kw = (
@@ -222,7 +258,10 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 f"E_c = {e_c * RYD_TO_EV:.8f} eV per cell, E_x = {e_x * RYD_TO_EV:.8f} eV without its "
                 "q + G = 0 term", "The cell around q = 0, for E_x and E_c together, "
                 + (f"is in E_c: {prep.receipt['cell_energy_ev']:.7f} eV" if "cell_energy_ev" in prep.receipt
-                   else "is left out: head_correction = off"), note))
+                   else "is left out: head_correction = off"),
+                "Note: columns 2 (E_x - E_xc[DFT]) and 3 (E_c[RPA]) individually omit the cancelling "
+                "finite-Gamma q + G = 0 exchange/trace term; their sum (column 1) is the physical RPA force.",
+                note))
         if carriers is not None:
             total = sum(parts.values())
             if kernel is not None:
@@ -274,13 +313,55 @@ def check_edge(edge: float) -> None:
 
 def check_net_force(label: str, force) -> None:
     """Forces ``(n_at, 3)`` in meV/bohr cancel over the atoms.  Symmetry can hide an error; a large sum shows one."""
-    size, net = (float(np.sqrt(np.mean(x**2))) for x in (force, force.sum(axis=0)))
-    log.info(f"  {label}: largest component {np.abs(force).max():.2f} meV/bohr, sum over the atoms "
-             f"{np.abs(force.sum(axis=0)).max():.3f}, {100.0 * net / max(size, 1.0e-12):.1f} % of the mean size")
-    if size > 1.0 and net > _NET_FORCE * size:
+    arr = np.asarray(force, dtype=np.float64)
+    n_at = max(1, int(arr.shape[0]))
+    total = arr.sum(axis=0)
+    total_norm = float(np.linalg.norm(total))
+    per_atom_norm = total_norm / n_at
+    size = float(np.sqrt(np.mean(arr**2)))
+    net_per_atom = float(np.sqrt(np.mean((total / n_at) ** 2)))
+    log.info(
+        f"  {label}: largest component {np.abs(arr).max():.2f} meV/bohr, "
+        f"net |sum F| {total_norm:.3f} meV/bohr ({per_atom_norm:.4f} meV/bohr/atom, "
+        f"{100.0 * net_per_atom / max(size, 1.0e-12):.1f} % of RMS force)"
+    )
+    if size > 1.0 and net_per_atom > _NET_FORCE * size:
         log.warning(
-            f"forces: the {label} sums to {100.0 * net / size:.0f} % of its size over the atoms, not to zero; choose "
-            "the interpolation points for the stored bands of this run, or with a smaller tolerance")
+            f"forces: the {label} has per-atom net force {per_atom_norm:.3f} meV/bohr/atom "
+            f"(|sum F| = {total_norm:.3f} meV/bohr over {n_at} atoms, "
+            f"{100.0 * net_per_atom / size:.0f} % of RMS force), not zero; choose "
+            "the interpolation points for the stored bands of this run, or with a smaller tolerance"
+        )
+
+
+def _refuse_split_kernel_degeneracy(kernel, energy) -> None:
+    """Fail closed if ``kernel.density_matrix`` splits a degenerate DFT multiplet."""
+    from ..degen_average import TOL_DEGENERACY_RY, average_within_degenerate_sets
+    dm = np.asarray(kernel.density_matrix)
+    scale = float(np.max(np.abs(dm))) if dm.size else 0.0
+    if scale <= 0.0:
+        return
+    e = np.asarray(energy, dtype=np.float64)
+    first, stop = int(kernel.first), int(kernel.stop)
+    if stop > e.shape[1]:
+        return
+    e_win = e[:, first:stop]
+    diag_dm = np.einsum("knn->kn", dm).real
+    even_dm = average_within_degenerate_sets(diag_dm, e_win, TOL_DEGENERACY_RY)
+    diag_err = float(np.max(np.abs(even_dm - diag_dm)))
+    degen_off = (
+        (np.abs(e_win[:, :, None] - e_win[:, None, :]) < TOL_DEGENERACY_RY)
+        & (~np.eye(stop - first, dtype=bool)[None, :, :])
+    )
+    off_err = float(np.max(np.abs(dm[degen_off]))) if np.any(degen_off) else 0.0
+    if diag_err > 1.0e-3 * scale or off_err > 1.0e-3 * scale:
+        raise ValueError(
+            f"GATE exciton_weights_degeneracy: got: kernel.density_matrix in {kernel.path} splits a "
+            f"degenerate DFT multiplet (diag defect {diag_err:.2e}, off-diag {off_err:.2e}, "
+            f"tol {1.0e-3 * scale:.2e}); want: density_matrix proportional to identity inside every "
+            "degenerate DFT multiplet; why: GW forces evaluate diagonal <n|Sigma|n> weights and cannot "
+            "independently average p without desynchronizing kernel.density_matrix; fix: assign equal "
+            "exciton_weights across the full degenerate exciton multiplet.")
 
 
 def _refuse_split_kernel_window(kernel, energy) -> None:
