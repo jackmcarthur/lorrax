@@ -30,8 +30,8 @@ from jax import lax
 from .bands import Backward, Outer, power_terms
 from .kernel import Kernel
 from .planewaves import (
-    REP, ROWS, Orbitals, _compiled, at_points, combine, device_face, everywhere, load_orbitals, make_real_gamma_orbitals,
-    overlaps, row_products, split)
+    REP, ROWS, Orbitals, _compiled, at_points, combine, device_face, everywhere, imaginary_part, load_orbitals,
+    make_real_gamma_orbitals, overlaps, row_products, split)
 from .quadrature import REACH
 
 #: Quasiparticle energies (Ry) closer than this do not count as different.
@@ -86,12 +86,12 @@ class States:
         phase = np.ones(self.mix.shape[:2], complex)
         if stored.real_gamma:
             doubled = np.asarray(_doubled_phases_program(mesh)(bands.rows, everywhere(stored.spheres.partner, mesh)))[:, :n]
-            if np.abs(np.abs(doubled) - 1.0).max() < _REAL:
-                phase = np.exp(0.5j * np.angle(doubled))
-                turn = np.ones(bands.rows.shape[:2], complex)
-                turn[:, :n] = np.conj(phase)
-                bands = make_real_gamma_orbitals(bands.rows * everywhere(turn[..., None], mesh), stored.spheres, prep.energy,
-                                                 self.first, n, prep.meta, mesh)
+            turn = np.ones(bands.rows.shape[:2], complex)
+            turn[:, :n] = np.exp(-0.5j * np.angle(doubled))
+            rows = bands.rows * everywhere(turn[..., None], mesh)
+            if imaginary_part(rows, stored.spheres, n, mesh) < _REAL:
+                phase = np.conj(turn[:, :n])
+                bands = make_real_gamma_orbitals(rows, stored.spheres, prep.energy, self.first, n, prep.meta, mesh)
         mix = phase[..., None] * self.mix
         mix = mix * np.exp(-0.5j * np.angle(np.sum(mix**2, axis=1, keepdims=True)))
         return bands, replace(self, mix=mix), phase

@@ -119,8 +119,8 @@ $$
 $e^{-x\tau}$ is a function of $\varepsilon_a$ times one of $\varepsilon_i$, so the two sums separate. Backwards the orbitals see
 difference quotients in the energies ([5](#stored)), so the sum has to have the slope in $x$ as well. The $\tau_l$ are those
 with the smallest squared error of value and slope, both relative to the value at the same $x$, for all $\nu_j$ together; LorraX's
-minimax times for $1/x$ are where the search starts. Their number grows until the slope is right to 0.5 % everywhere. For a gap of 1.2 eV and
-stored bands up to 60 eV above it that takes 9 times. Ten minimax times with weights fitted to the values alone are right to 0.2 % in
+minimax times for $1/x$ are where the search starts. Their number grows until the slope is right to 0.1 % everywhere. For a gap of 1.2 eV and
+stored bands up to 60 eV above it that takes 10 times. Ten minimax times with weights fitted to the values alone are right to 0.2 % in
 the value, and 15 % off in the slope. The powers cost nothing, because the moments of the stored bands are needed anyway ([6](#closure)). Those moments
 count the occupied states among the $a$. In odd powers the pairs of two occupied states cancel. The internal line of
 $\Sigma_c$ has [a rule of its own](exciton-forces.md#rule).

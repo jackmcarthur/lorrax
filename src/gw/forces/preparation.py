@@ -24,6 +24,7 @@ from common.units import RYD_TO_EV
 
 from .. import band_tail as bt, band_tail_algebra as algebra, band_tail_moments as btm
 from ..band_tail_crystal import build_crystal, everywhere, read_levels
+from ..stage_inventory import FORCES_FREE, FORCES_RESERVE
 from ..wave_rows import compiled as _compiled, real_rows_sharded_program
 from .planewaves import FACE, REP, ROWS, complex_rows
 
@@ -35,8 +36,6 @@ _LONG = 20.0
 _BLOCK, _WORK = 0.2, 30
 #: Tighter block share and workspace reserve during dual RPA + carrier screening (``both=True``).
 _BLOCK_BOTH, _WORK_BOTH = 0.12, 45
-#: What stays free where a stack is kept on the devices: this share of the budget, and room for so many matrices.
-_FREE, _RESERVE = 0.4, 60
 #: What the atomic bases may drop of the kernels.
 _KERNEL_TOL = 1.0e-5
 
@@ -608,7 +607,7 @@ class Preparation:
         """Whether ``size`` more bytes per device leave every stage its room."""
         from lxkit import memory
         return memory.room(bucketed=False) - size > max(
-            _FREE * self.device_budget, _RESERVE * self.matrix(self.groups[0]))
+            FORCES_FREE * self.device_budget, FORCES_RESERVE * self.matrix(self.groups[0]))
 
     def blocks(self, n: int, rows, held: int, *, both: bool = False) -> list:
         """``n`` samples in blocks; ``held`` matrices of these q per sample may be on the devices at once."""

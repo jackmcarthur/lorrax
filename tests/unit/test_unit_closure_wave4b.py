@@ -260,7 +260,7 @@ def test_closure_class_equals_the_definition(request, monkeypatch, mesh_name, n_
         return program(mesh, n_r, count)
     monkeypatch.setattr(bte, "atom_matrices_program", counted)
     n_own = -(-n_at // int(mesh.size))
-    per_atom = {"_PASS_SHARE": 8.0 * pb.n_s * 3 * pb.n_s, "_ATOMS_SHARE": 8.0 * pb.n_s * 2 * 4 * pb.n_s}
+    per_atom = {"FORCES_PASS_FRAC": 8.0 * pb.n_s * 3 * pb.n_s, "FORCES_ATOMS_FRAC": 8.0 * pb.n_s * 2 * 4 * pb.n_s}
     for in_waves, (many, few) in [(False, x) for x in parts] + [(True, parts[0])]:
         for (name, size), n in zip(per_atom.items(), (many, few)):
             monkeypatch.setattr(closure_mod, name, (n + 0.5) * size / prep.device_budget)

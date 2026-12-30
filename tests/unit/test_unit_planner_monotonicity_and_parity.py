@@ -1154,7 +1154,6 @@ def test_band_tail_orbital_tables_rbox_and_forces_plan_monotonicity():
     assert fp_gs["hbm_bytes"] == pytest.approx(max(fp_gs["substages"].values()))
     assert fp_gs["host_bytes"] == pytest.approx(
         fp_gs["spilled_stacks_host_bytes"] + fp_gs["moments_host_bytes"] + fp_gs["fields_aside_host_bytes"]
-        + fp_gs["z_host_bytes"]
     )
     assert fp_gs["fields_dev_bytes"] > 0.0 and fp_gs["orbitals_dev_bytes"] > 0.0
 

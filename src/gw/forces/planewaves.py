@@ -767,6 +767,12 @@ def _symmetrize_real_gamma_program(mesh):
     )
 
 
+def imaginary_part(rows, spheres: Spheres, count: int, mesh) -> float:
+    """``max |c(G) - c(-G)^*|`` over the first ``count`` rows at Gamma: zero for functions that are real on the grid."""
+    return float(here(_real_gamma_error_program(mesh)(
+        rows, everywhere(spheres.partner, mesh), everywhere(spheres.live, mesh), everywhere(np.int32(count), mesh))))
+
+
 def build_real_gamma_gauge(
     rows,
     energy,
@@ -838,9 +844,7 @@ def build_real_gamma_gauge(
     rows_rot = _apply_real_gamma_gauge_program(mesh, cross_rank, False)(
         rows, partner_dev, everywhere(slot_idx, mesh), everywhere(m_slots, mesh),
     )
-    err = float(here(_real_gamma_error_program(mesh)(
-        rows_rot, partner_dev, everywhere(spheres.live, mesh), everywhere(np.int32(count_i), mesh),
-    )))
+    err = imaginary_part(rows_rot, spheres, count_i, mesh)
     if not (np.isfinite(err) and err <= float(real_tol)):
         safe_delete(rows_rot)
         return None
@@ -1203,11 +1207,11 @@ def _one_state_program(mesh, orbital_plan, field_plan, add_up: bool):
         return _unpair(orbital_plan.gather_from_compact(box, index[0], compact_index=True), partner[0])
 
     def local(fields, other, waves, spheres):
-        n, n_g = fields.shape[1:]
+        n = fields.shape[1]
         few = 2 * tile_units(16.0 * 6 * n_r, -(-n // 2), balanced=True, cap_bytes=static_cap_bytes(0.05))
 
-        def cut(x):
-            return jnp.pad(x[0], ((0, -n % few), (0, 0))).reshape(-1, few, n_g)
+        def cut(x):                                                 # the spheres of fields and orbitals can differ
+            return jnp.pad(x[0], ((0, -n % few), (0, 0))).reshape(-1, few, x.shape[2])
         if add_up:
             def add(total, args):                                   # real and imaginary part are two fields
                 a, b = on_grid(args[0], waves, field_plan), on_grid(args[1], spheres, orbital_plan)
@@ -1216,7 +1220,7 @@ def _one_state_program(mesh, orbital_plan, field_plan, add_up: bool):
             return on_sphere(ordered_psum(total, ("x", "y"))[None] + 0.0j, spheres)[None, :1]
         psi = on_grid(jnp.concatenate([other[0], jnp.zeros_like(other[0])]), spheres, orbital_plan)[0].real
         out = lax.map(lambda x: on_sphere(psi * on_grid(x, waves, field_plan), spheres), cut(fields))
-        return out.reshape(-1, n_g)[None, :n]
+        return out.reshape(-1, out.shape[2])[None, :n]
     return _compiled(mesh, local, (ROWS, ROWS if add_up else REP, REP, REP), REP if add_up else ROWS)
 
 

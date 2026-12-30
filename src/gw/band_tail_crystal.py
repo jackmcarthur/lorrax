@@ -1175,9 +1175,17 @@ def shard_atoms_and_sphere_kernels(
     return atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps
 
 
-def orbital_tolerance(kernel_tol: float) -> float:
-    """Weight that the local functions may leave out of the orbitals, where none is given."""
-    return min(float(kernel_tol), _ORBITAL_TOL)
+def orbital_tolerance(kernel_tol: float, k_star: BandTailKStar | None) -> float:
+    """Weight that the local functions may leave out of the orbitals, where none is given.
+
+    Atoms done by orbits have functions of their own, as many as ``kernel_tol`` asks for.
+    """
+    return float(kernel_tol) if by_orbits(k_star) else min(float(kernel_tol), _ORBITAL_TOL)
+
+
+def by_orbits(k_star: BandTailKStar | None) -> bool:
+    """Whether the kernels of symmetric atoms come from one of them."""
+    return k_star is not None and k_star.orbits is not None
 
 
 def orbitals_by_few(values, own, blocks, weights, *, unit: float, tol: float, mesh):
@@ -1209,7 +1217,6 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     orbitals that the local functions behind them may leave out.  Moments are off by about as much, their derivatives by its
     square root.
     """
-    orbital_tol = orbital_tolerance(kernel_tol) if orbital_tol is None else float(orbital_tol)
     from common.host_spill import safe_delete
     from file_io.qe_save_reader import dft_sys_dim
     from psp.dft_scalars import spin_degeneracy_factor
@@ -1336,9 +1343,10 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         if table_sym is not table:
             safe_delete(table)
         table = table_sym
+    orbital_tol = orbital_tolerance(kernel_tol, k_star) if orbital_tol is None else float(orbital_tol)
     if share is None:
         blocks.release_device_cache()
-    elif k_star is None or k_star.orbits is None:
+    elif not by_orbits(k_star):
         u = orbitals_by_few(u, own, blocks, weights_use, unit=levels.edge_ry, tol=orbital_tol, mesh=mesh_xy)
     timing.stage_wait(table)
     laps.append(time.monotonic())

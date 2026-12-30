@@ -84,6 +84,9 @@ class Workspace:
                 f"forces: {len(rule.nu)} frequencies integrate a pair of transitions at the gap of "
                 f"{prep.gap * RYD_TO_EV:.3f} eV with an error of {rule.frequency_error:.0e}; raise "
                 "force_frequencies.")
+        if not rule.error <= 1.0e-2:
+            log.warning(f"forces: {len(rule.tau)} imaginary times give the slope of the response with an error of {rule.error:.0e}.")
+        prep.receipt.update(frequency_error=rule.frequency_error, time_error=rule.error)
         with timing.section("forces.stored", announce=True, label="Forces: orbitals and stored bands"):
             stored = StoredBands(prep)
             field = MeanField(prep, stored)
@@ -469,7 +472,7 @@ def rpa_correlation(work: Workspace) -> tuple:
     with timing.section("forces.rpa", announce=True, label="Forces: RPA correlation"):
         try:
             cell = Cell(work, work.rule.nu, work.rule.weight) if head_wanted(work.prep.config) else None
-            with work.prep.fields_aside():
+            with work.prep.fields_aside(), work.closure.aside():
                 energy, z, _, pulls = _screen(work, work.chi, work.rule.c, cell=cell)
             out = _finish_rpa(work, energy, z, pulls, cell)
             z = pulls = None
@@ -736,7 +739,7 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
             work, broadening, kernel)
         try:
             try:
-                with prep.fields_aside():
+                with prep.fields_aside(), work.closure.aside():
                     energy_parts, z_chi, z, pulls = _screen(work, chi, c, line, rule.c, rule, pairs, cell)
                 prep.lap("screening of the carriers")
             finally:
@@ -760,7 +763,7 @@ def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kern
         try:
             try:
                 cell_rpa = Cell(work, work.rule.nu, work.rule.weight) if head_wanted(prep.config) else None
-                with prep.fields_aside():
+                with prep.fields_aside(), work.closure.aside():
                     (energy_rpa, z_rpa, pulls_rpa), (energy_car, z_chi, z_line, pulls_car) = _screen(
                         work, chi, c, line, rule.c, rule, pairs, cell_car, both=True, cell_rpa=cell_rpa)
                 prep.lap("determinants and screening of the carriers")

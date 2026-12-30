@@ -1463,7 +1463,7 @@ def _build_set1_crystal_from_handoff(
         nk_norm = k_star.nk_full if k_star is not None else n_k
         alias_free = is_alias_free_wfn_grid(
             blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
-        weights_use, orbital_tol = blocks.per_slot(np.stack([window_use])) / nk_norm, btc.orbital_tolerance(kernel_tol)
+        weights_use, orbital_tol = blocks.per_slot(np.stack([window_use])) / nk_norm, btc.orbital_tolerance(kernel_tol, k_star)
         table, _, u = blocks.tables(
             [window_use], ham_use, n_at_padded=n_padded, return_diag=False,
             nk_norm=nk_norm, g_grid=g_grid_use, g_tables=g_tables_use, alias_free=alias_free,
@@ -1480,7 +1480,7 @@ def _build_set1_crystal_from_handoff(
             table = table_sym
         if share is None:
             blocks.release_device_cache()
-        elif k_star is None or k_star.orbits is None:
+        elif not btc.by_orbits(k_star):
             u = btc.orbitals_by_few(u, own, blocks, weights_use, unit=levels.edge_ry, tol=orbital_tol, mesh=mesh_xy)
 
         if share is not None:

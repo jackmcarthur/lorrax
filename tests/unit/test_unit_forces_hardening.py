@@ -1025,9 +1025,10 @@ def test_automatic_frequencies_are_as_few_as_the_tolerance_allows(monkeypatch):
         assert len(quadrature.response_rule(gap, top, n_nu=11).nu) == 11
         for asked, want in ((0, n), (11, 11)):
             prep = NS(gap=gap, energy=np.array([[-0.5, 0.0, gap, top - 0.5]]), n_occ=2, carriers=None, stored=None,
-                      lap=lambda *_a, **_kw: None, states=None,
+                      lap=lambda *_a, **_kw: None, states=None, receipt={},
                       band_sums=lambda terms, n, states=None: NS(release=lambda: None))
             assert len(energies.Workspace.of(prep, n_nu=asked).rule.nu) == want
+            assert prep.receipt["time_error"] <= quadrature._TIME_ERROR
     assert counts == sorted(counts, reverse=True) and counts[0] <= 16
 
 

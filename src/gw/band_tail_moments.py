@@ -994,11 +994,9 @@ def nonlocal_powers(z, cells, coupling, v_loc, *, cart, index, t=None, z_is_real
 # Sphere kernel basis compression (per-atom & fused Wyckoff)
 # ---------------------------------------------------------------------------
 
-# Sizes of the per-atom program: (local functions, probes, max basis rank).  First tier
+# Sizes of the program for symmetric atoms: (local functions, probes, max basis rank).  First tier
 # reaching tolerance on every rank wins.
 _SIZES = ((40, 64, 192), (80, 128, 384), (160, 256, 768))
-#: Oversampling probes added per operator for range-finder stability.
-_PROBE_OVERSAMPLE = 16
 #: Independent test probes used to verify the kernel range residual.
 _PROBE_TEST = 16
 #: ``K_kappa = sum_m D_(kappa, m) N_m``: the pairs (kappa, m) in the order of ``D``.
@@ -1216,7 +1214,7 @@ def _stream_local_functions(values, slots, n_slots: int, phase_dev, k_of_np, w_b
     return tilde_phi, jnp.concatenate(g_blocks, axis=1)[:, :len(slots)], left_out
 
 
-def _density_and_factors(phi, g, w, shift, b, *, phi_is_weighted: bool = True, w_env=None):
+def _density_and_factors(phi, g, w, shift, b, *, w_env=None):
     """Build lower-triangular ``density_km (A, set, 3, 3, ns, ns, a, b)`` and ``f (A, m_dim, n_s)``."""
     a_cnt, n_s = int(phi.shape[0]), int(phi.shape[-1])
     d = _pair_coefficients(shift)
@@ -1228,7 +1226,7 @@ def _density_and_factors(phi, g, w, shift, b, *, phi_is_weighted: bool = True, w
         jnp.einsum("pi,eisa,enitb->epnstab", w, g0c, mixed)
         + jnp.einsum("pi,eisa,enitb->epnstab", w, g1c, rest)
     )
-    b_eff = _b_tilde(b, _envelope_weights(b) if w_env is None else w_env) if phi_is_weighted else b
+    b_eff = _b_tilde(b, _envelope_weights(b) if w_env is None else w_env)
     return density_km, (phi[:, :, None, :] * b_eff[:, None, :, :]).reshape(a_cnt, -1, n_s)
 
 
@@ -1268,9 +1266,7 @@ def _lu_graded_range_basis(v, om):
     return jnp.where(live_col[..., None, :], q_v, 0.0), live_col, bad_v
 
 
-def _rayleigh_ritz_and_residual(
-    q_live, small_all, live_col, bad_v, kv_test, rank: int, *, fold_all=None, h_test_m=None,
-):
+def _rayleigh_ritz_and_residual(q_live, small_all, live_col, bad_v, kv_test, rank: int):
     """Non-dilationary single-``eigh_local`` Rayleigh-Ritz on ``q_live`` + test-probe residual."""
     from distrib_la import eigh_local
 
@@ -1297,19 +1293,12 @@ def _rayleigh_ritz_and_residual(
     u_k = u_all[..., ::-1][..., :keep]
     basis_out = jnp.matmul(q_live, u_k)
     kernel_out = jnp.einsum("ear,epkab,ebq->epkrq", u_k, small_all, u_k)
-    fold_2d = None if fold_all is None else jnp.matmul(fold_all, u_k)
     if keep < int(rank):
         pad_r = int(rank) - keep
         basis_out = jnp.pad(basis_out, ((0, 0), (0, 0), (0, pad_r)))
         ev_k = jnp.pad(ev_k, ((0, 0), (0, pad_r)))
         kernel_out = jnp.pad(kernel_out, ((0, 0), (0, 0), (0, 0), (0, pad_r), (0, pad_r)))
-        if fold_2d is not None:
-            fold_2d = jnp.pad(fold_2d, ((0, 0), (0, 0), (0, pad_r)))
-    c_proj = (
-        jnp.matmul(jnp.swapaxes(fold_2d, -1, -2)[:, None], h_test_m)
-        if (fold_2d is not None and h_test_m is not None)
-        else jnp.matmul(jnp.swapaxes(basis_out, -1, -2)[:, None], kv_test)
-    )
+    c_proj = jnp.matmul(jnp.swapaxes(basis_out, -1, -2)[:, None], kv_test)
     res_test = kv_test - jnp.matmul(basis_out[:, None], c_proj)
     err_den = jnp.sum(kv_test ** 2, axis=(-2, -1))
     err_num = jnp.sum(res_test ** 2, axis=(-2, -1))
@@ -1318,10 +1307,7 @@ def _rayleigh_ritz_and_residual(
     basis_out = jnp.where(bad_v[..., None, None], jnp.nan, basis_out)
     kernel_out = jnp.where(bad_v[..., None, None, None, None], jnp.nan, kernel_out)
     ev_out = jnp.where(bad_v[..., None], jnp.nan, ev_k)
-    kernel_err = jnp.where(bad_v, jnp.nan, kernel_err)
-    if fold_2d is not None:
-        fold_2d = jnp.where(bad_v[..., None, None], jnp.nan, fold_2d)
-    return basis_out, kernel_out, ev_out, kernel_err, fold_2d
+    return basis_out, kernel_out, ev_out, jnp.where(bad_v, jnp.nan, kernel_err)
 
 
 @dataclass(frozen=True)
@@ -1569,7 +1555,7 @@ def _wyckoff_tier_body(
         w_env = None
 
     density_km, f_raw = _density_and_factors(
-        tp_own, g_own, w, shift, b_real, phi_is_weighted=True, w_env=w_env)
+        tp_own, g_own, w, shift, b_real, w_env=w_env)
     density_km_own = jnp.where(live_own[:, None, None, None, None, None, None, None], density_km, 0.0)
     f_own = jnp.where(live_own[:, None, None], f_raw, 0.0)
     c_safe = jnp.where(live_own[:, None, None, None, None, None], c_own, 0.0)
@@ -1608,7 +1594,7 @@ def _wyckoff_tier_body(
         small_all = jnp.einsum(
             "esr,epkst->epkrt", q_live_b, kv_all[:, :, :k_v].reshape(1, n_sets, 3, n_s, k_v),
         ) / (n_r ** 2)
-        b_rep, k_rep, ev_rep, ke_rep, _ = _rayleigh_ritz_and_residual(
+        b_rep, k_rep, ev_rep, ke_rep = _rayleigh_ritz_and_residual(
             q_live_b, small_all, live_col_b, bad_v_b, kv_all[None, :, :, k_v:], rank)
         return None, (b_rep[0], k_rep[0], ev_rep[0], ke_rep[0])
 
@@ -2067,18 +2053,18 @@ class LocalFunctions:
         if self.sums is None:
             self.sums = jnp.zeros((u.shape[0], _SUMS, u.shape[4]))
         of, _ = self._of(slots)
-        self.sums = _part_on_spheres_program(not jnp.iscomplexobj(u), False)(
-            self.sums, u, *self.where, self.k_crys, *of, self.unit, self.key)
+        self.sums = jax.block_until_ready(_part_on_spheres_program(not jnp.iscomplexobj(u), False)(  # the parts must not pile up
+            self.sums, u, *self.where, self.k_crys, *of, self.unit, self.key))
 
     def project(self, u, slots) -> None:
         if self.functions is None:
-            self.functions = jax.jit(partial(jax.lax.map, lambda y: _orthonormal_range(y.T).T))(self.sums)
+            self.functions = _orthonormal_functions(self.sums)
             self.sums, self.whole = None, jnp.zeros(u.shape[0])
             self.g = jnp.zeros((*u.shape[:2], len(self.k_of), u.shape[3], _SUMS), u.dtype)
         (k_of, weight, _), at = self._of(slots)
-        self.g, self.whole = _part_on_spheres_program(not jnp.iscomplexobj(u), True)(
+        self.g, self.whole = jax.block_until_ready(_part_on_spheres_program(not jnp.iscomplexobj(u), True)(
             self.g, self.whole, u, self.functions, *self.where, self.k_crys, k_of, weight, self.unit,
-            np.where(at >= 0, at, len(self.k_of) + np.arange(len(at))))
+            np.where(at >= 0, at, len(self.k_of) + np.arange(len(at)))))
 
     def finish(self, tol: float, agree) -> LocalOrbitals:
         """``agree``: the largest value of all ranks."""
@@ -2093,6 +2079,12 @@ class LocalFunctions:
         rotation = rotation[:, :, :n]
         return LocalOrbitals(jnp.einsum("alm,als->ams", rotation, self.functions),
                              jnp.einsum("aucpl,alm->aucpm", self.g, rotation), agree(float(left[:, n - 1].max(initial=0.0))))
+
+
+@jax.jit
+def _orthonormal_functions(sums):
+    """The functions of :func:`_orthonormal_range` for ``sums (atom, function, point)``, one atom after another."""
+    return jax.lax.map(lambda y: _orthonormal_range(y.T).T, sums)
 
 
 def _orthonormal_range(y):
@@ -2257,7 +2249,7 @@ def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: 
         b_all_dev = b_raw if isinstance(b_raw, jax.Array) else jnp.asarray(b_raw, dtype=jnp.float64)
     c_all_dev = atoms.c if isinstance(atoms.c, jax.Array) else jnp.asarray(atoms.c)
 
-    # Canonicalize orbital slot order to (k, band) and drop padded band_of < 0 slots for bit-exact P-invariance.
+    # Canonicalize orbital slot order to (k, band) and drop padded band_of < 0 slots: the same sums on any number of ranks.
     n_i_orig, shift_orig, slot_perm = n_i, shift, None
     if band_of is not None:
         band_raw = np.asarray(band_of, dtype=np.int64)

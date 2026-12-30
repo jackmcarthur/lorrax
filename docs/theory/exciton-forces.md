@@ -78,7 +78,7 @@ poles of $W$ are never needed.
 * **Weights and multi-scale spacing.** One least-squares fit per window gives the $c_{ls}$, with the same relative error
   next to a pole as far from it (refusing a singular basis with `GATE carrier_rule`). In definite pole-free windows
   ($\text{low}\ge2\eta$, not close to a pole), `quadrature._box_times` sets the minimax decay tolerance relative to the
-  dynamic range $r=\text{high}/\text{low}$ as $\max(10^{-12}, 10^{-3}/r)$, keeping uniform relative accuracy across
+  dynamic range $r=\text{high}/\text{low}$ as $\max[10^{-12}, \min(10^{-6}, 10^{-4}/r)]$, keeping uniform relative accuracy across
   multi-decade denominator spans. On unbroadened ($\eta=0$) windows, `quadrature._distances` anchors its first logarithmic
   step to the smallest denominator `scale = max(x_min + lowest, 1e-6)` via
   $\max(10^{-12}\,\mathrm{span}, \min(10^{-3}\,\mathrm{span}, 0.05\,\mathrm{scale}))$, keeping the collocation grid dense

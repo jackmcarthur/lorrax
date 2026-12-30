@@ -288,6 +288,16 @@ BAND_TAIL_KEPT_FRAC = 0.1
 BAND_TAIL_FFT_TILE_FRAC = 0.14
 BAND_TAIL_HOST_CAP_FRAC = 0.75
 BAND_TAIL_PARK_HOST_FRAC = 0.375
+#: ``gw.forces``: what stays free where a stack is kept on the devices, this share of the budget and room for so many matrices.
+FORCES_FREE, FORCES_RESERVE = 0.4, 60
+#: The closure of the forces: if this part of the budget is free it takes the whole budget as its room, else as much less.
+FORCES_CLOSURE_FREE = 0.65
+#: Shares of that room: the pull of the atoms done in one pass over the fields, and the matrices of those that a rank works
+#: on at a time.
+FORCES_PASS_FRAC, FORCES_ATOMS_FRAC = 0.35, 0.25
+#: What the closure keeps of the atoms, in the units of ``BAND_TAIL_BASES`` and measured in the same run: their bases, and
+#: these with the local functions and the powers of the projectors.
+FORCES_BASES, FORCES_ATOMS = 380, 1140
 
 
 def _kept_tables_bytes(n_sets: int, n_r: float, slab_cap: float, tiles: float, budget: float) -> float:
@@ -655,7 +665,6 @@ def forces_plan(
     for_min_p: bool = False,
     n_tau: int | None = None,
     n_line: int | None = None,
-    n_proj_rows: int | None = None,
 ) -> dict:
     """Per-rank HBM, Host RAM, and scratch-disk estimate for ``gw.forces``.
 
@@ -663,7 +672,7 @@ def forces_plan(
     ``(2*N_tau + 10) * QM_eff`` for ground-state RPA forces or
     ``(2*N_tau + 2*N_line + 21) * QM_eff`` with carriers/excitons; the 8 or 16 moments wait on the
     host), peak HBM across the 4 sub-stages (``forces.orbitals``, ``forces.matrices``, ``forces.bands``,
-    ``forces.closure``), and host peak per rank (stacks, moments, ``fields_aside``, ``_z_host``).
+    ``forces.closure``), and host peak per rank (stacks, moments, ``fields_aside``).
     See ``docs/architecture/forces.md``.
     """
     from common.stage_plan import choose_q_batch_width
@@ -715,10 +724,6 @@ def forces_plan(
         + occ_rows_b
     )
 
-    # Replicated host projector table MeanField._z_host: (n_k, total_R, ng) complex128.
-    n_proj_est = max(1, int(n_proj_rows)) if n_proj_rows is not None else max(8, 4 * n_occ_raw)
-    z_host_bytes = C16 * float(d.nk) * float(n_proj_est) * float(d.ng)
-
     eff_budget = float(budget_bytes) if float(budget_bytes) > 0.0 else float(32 << 30)
     avail_hbm = max(0.0, eff_budget - max(0.0, float(resident_bytes)))
     route_dtype = "float64" if real < 1.0 else "complex128"
@@ -736,10 +741,10 @@ def forces_plan(
     group_m = float(q_width) * M_eff
 
     # Stack residency matches gw.forces.preparation.Stack & Preparation.roomy:
-    # stacks remain on device only while remaining room > max(0.5 * budget, 80 * group_m);
+    # stacks remain on device only while remaining room > max(FORCES_FREE * budget, FORCES_RESERVE * group_m);
     # otherwise they spill to host (and disk beyond 0.75 * host_budget_bytes), and
     # Preparation.fields_aside parks fields_dev on host during forces.matrices.
-    roomy_floor = max(0.5 * eff_budget, 80.0 * group_m)
+    roomy_floor = max(FORCES_FREE * eff_budget, FORCES_RESERVE * group_m)
     persist_base = max(0.0, float(resident_bytes)) + fields_dev + orbitals_dev + QM_eff
     if for_min_p or float(budget_bytes) <= 0.0:
         stacks_dev = 0.0
@@ -765,7 +770,7 @@ def forces_plan(
     else:
         stacks_host_live = spilled_stacks_raw
         stacks_disk_per_rank = 0.0
-    host_bytes = stacks_host_live + moments_host + fields_aside_host + z_host_bytes
+    host_bytes = stacks_host_live + moments_host + fields_aside_host
     disk_bytes_total = stacks_disk_per_rank * float(p_ranks)
 
     # 1. forces.orbitals: build_crystal (bounded orbital tables + sharded G-tables/atoms) + _fields.
@@ -825,11 +830,14 @@ def forces_plan(
         )
     s_matrices = mat_base + mat_work + mat_block
 
-    # 3. forces.bands: StoredBands.act + Backward accumulators.
+    # 3. forces.bands: StoredBands.act + Backward accumulators.  The sums, the results of one block of terms (four weights,
+    # half as large if real), and the one of these that is complex again on its way into the sums.
+    sets = 4.0 if split_mult > 1.0 else 5.0
     backward_acc = (
         C16 * float(d.nk) * (float(nb_face * nb_face) + float(n_occ_pad * n_occ_pad)) / float(p_ranks)
-        + 2.0 * nb_rows_b + 3.0 * occ_rows_b                        # sums, and the results of one block of terms
+        + sets * (nb_rows_b + occ_rows_b) + occ_rows_b
     )
+    atoms_kept = 8.0 * n_r * float(FORCES_ATOMS) / float(p_ranks)   # wait on the host with the fields
     per_pt_fields = C16 * real_fields * float(d.nq) * float(ng_z)
     per_pt_others = C16 * 4.0 * float(d.nk) * float(d.ns * d.ns) * float(d.ng)
     per_rank_mu = max(1.0, mu / float(p_ranks))
@@ -842,13 +850,14 @@ def forces_plan(
             min(per_rank_mu * (per_pt_fields + per_pt_others), 0.20 * eff_budget)
             + min(per_rank_mu * per_pt_fields, 0.10 * eff_budget),
         )
-    s_bands = fields_dev + orbitals_dev + QM_eff + stacks_dev + backward_acc + 2.0 * QM_eff + act_ws
+    s_bands = (fields_dev + orbitals_dev + QM_eff + stacks_dev + backward_acc + 2.0 * QM_eff + act_ws
+               + (0.0 if fields_aside else atoms_kept))
 
     # 4. forces.closure: rows of some fields times the matrices, the atoms between the points of their spheres and their
     # bases (3 powers), the table and the orbital functions, in shares of the room that is left; and MeanField CG, which
     # has the occupied orbitals on the grid.
-    closure_base = fields_dev + orbitals_dev + QM_eff + stacks_dev + atoms_sharded
-    closure_room = min(eff_budget, max(0.0, eff_budget - closure_base) / 0.65)
+    closure_base = fields_dev + orbitals_dev + QM_eff + stacks_dev + atoms_kept
+    closure_room = min(eff_budget, max(0.0, avail_hbm - closure_base) / FORCES_CLOSURE_FREE)
     turned_b = 1.25 * min(4.0 * fields_dev, float(static_cap_bytes(
         BAND_TAIL_TURNED_FRAC, ceil=BAND_TAIL_TURNED_CEIL, budget_bytes=eff_budget)))
     closure_table = 8.0 * float(BAND_TAIL_RBOX_TABLES) * n_r
@@ -858,11 +867,12 @@ def forces_plan(
     else:
         orb_diff_b = min(float(max(1, n_occ_pad // p_ranks)) * orb_diff_1, max(orb_diff_1, 0.25 * eff_budget))
         s_closure_eval = (
-            closure_base + closure_table + min(3.0 * atoms_sharded, 0.35 * closure_room)
-            + max(turned_b + 0.2 * closure_room, orb_diff_b)
+            closure_base + closure_table
+            + min(3.0 * 8.0 * n_r * float(FORCES_BASES) / float(p_ranks), FORCES_PASS_FRAC * closure_room)
+            + max(turned_b + 0.2 * closure_room, FORCES_ATOMS_FRAC * closure_room, orb_diff_b)  # 0.2: work of the pulls
         )
     s_meanfield = (
-        fields_dev + orbitals_dev + QM_eff + stacks_dev + z_host_bytes + 4.0 * occ_rows_b
+        fields_dev + orbitals_dev + QM_eff + stacks_dev + 4.0 * occ_rows_b
         + (0.5 if split_mult > 1.0 else 1.0) * occ_psi_grid_b
     )
     s_closure = max(s_closure_eval, s_meanfield)
@@ -918,7 +928,6 @@ def forces_plan(
         spilled_stacks_host_bytes=float(stacks_host_live),
         moments_host_bytes=float(moments_host),
         fields_aside_host_bytes=float(fields_aside_host),
-        z_host_bytes=float(z_host_bytes),
         host_bytes=float(host_bytes),
         disk_bytes=float(disk_bytes_total),
         n_stacks=int(n_stacks),

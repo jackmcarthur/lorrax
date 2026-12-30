@@ -805,9 +805,9 @@ class Backward:
                         mirrored_bands=mir_bands, mirrored_outer=mir_outer,
                         ov_out=ov_out,
                     )
-                    t_ovs = ov_out.get("t")
-                    y_ovs = ov_out.get("y")
-                    for idx_g, (x, dx, (t_bands, t_occupied)) in enumerate(zip(g, dg, inner)):
+                    t_ovs, y_ovs, inner = ov_out.get("t"), ov_out.get("y"), iter(inner)
+                    for idx_g in range(len(g)):                     # zip would hold the rows it has handed out
+                        x, dx, (t_bands, t_occupied) = g[idx_g], dg[idx_g], next(inner)
                         tx = bands.pad(turn(x))
                         tdx = bands.pad(turn(dx))
                         # NOTE: T is NOT Hermitian (exact grid on left leg, ISDF points on right leg),
@@ -872,7 +872,7 @@ class Backward:
 
         def times_state(n):                                         # as large as the fields: made twice, not kept
             return s.convolution.with_state(fields, everywhere(rows[:, n:n + 1], mesh))
-        between = [overlaps(bands.split, times_state(n), mesh) for n in range(n_o)]     # <a|F_nu|n>, (1, a, nu)
+        between = [jax.block_until_ready(overlaps(bands.split, times_state(n), mesh)) for n in range(n_o)]  # <a|F_nu|n>, (1, a, nu)
         turned = [adjoint_face(x, mesh=mesh) for x in between]
         mixing, opened = np.zeros(o.energy.shape + o.energy.shape[1:]), np.zeros((1, o.energy.shape[1], rows.shape[2]))
         for n in range(n_o):

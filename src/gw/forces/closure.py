@@ -1,7 +1,7 @@
 """The omitted bands: how an energy changes with the closure moments' own ingredients.
 
 ``dE = sum_q sum_kappa Tr[s_kappa dM_kappa]``.  Contracted with the ``s_kappa`` and summed over q, the fields
-leave one table on the FFT grid (:func:`gw.band_tail_fields.pull_program`) and matrices on the atoms' spheres
+leave one table on the FFT grid (:func:`gw.band_tail_fields.turned_pull_program`) and matrices on the atoms' spheres
 (:func:`gw.band_tail_fields.half_pull_program`), so
 
     E = sum_n w_n value(psi_n, e_n; V, projectors),
@@ -26,6 +26,7 @@ The products ``s_kappa F`` serve the grid and the atoms, so both are pulled in o
 """
 from __future__ import annotations
 
+import math
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import lru_cache, partial
@@ -39,6 +40,7 @@ from lxkit import memory
 from common import collectives
 from common.fft_helpers import SphereBoxPlan
 from common.host_spill import restore_from_host, safe_delete, spill_to_host
+from runtime.tiles import static_cap_bytes, tile_units
 
 from .. import (
     band_tail_algebra as algebra,
@@ -48,16 +50,12 @@ from .. import (
     band_tail_orbitals as bto,
 )
 from ..band_tail_crystal import _ProjectorRows, _Share, everywhere, here
+from ..stage_inventory import FORCES_ATOMS_FRAC, FORCES_CLOSURE_FREE, FORCES_PASS_FRAC
 from .planewaves import Orbitals
 
-#: Share of the device budget that the pull of the atoms done in one pass over the fields may take, and the matrices of
-#: those that a rank works on at a time.
-_PASS_SHARE, _ATOMS_SHARE = 0.35, 0.25
-#: The same for the fields on the atoms' spheres on their way to the owners.
+#: Share of the closure's room that the fields on the atoms' spheres may take on their way to the owners.
 _SPHERE_SHARE = 0.05
-#: These are shares of the budget if this part of it is free, else of as much less.
-_FREE = 0.65
-#: The same for the table on the grid; a larger one stays in plane waves.
+#: Share of the device budget that the table on the grid may take; a larger one stays in plane waves.
 _TABLE_SHARE = 0.15
 #: Atoms whose projectors in plane waves are made in one call.
 _MADE_AT_ONCE = 4
@@ -68,11 +66,20 @@ _VALUE_ERROR = 1.0e-2
 @lru_cache(maxsize=2)
 def _powers_program(grid):
     """``(b, c)`` of one atom, real, from its projectors in plane waves and the potential."""
-    step = btm._power_step_program(grid, pair_real=False, with_coupling=True)
+    step = btm._power_step_program(grid)
 
     def powers(z, v, cells, t, index, count, coupling):
-        b, c = step(z[None], z[None], cells, cells, t, v, index[None], count[None], coupling[None])
-        return b[0].real, bte.real_coupling(c[0])
+        # A few functions at a time: on the way back each takes ten arrays on the grid, 14 GB for all with 368 atoms.
+        n, n_g = z.shape
+        few = tile_units(160.0 * math.prod(grid), n, balanced=True, cap_bytes=static_cap_bytes(0.08))
+
+        def of_some(some):
+            b, *overlaps = step(some[None], z[None], cells, cells, t, v, index[None], count[None])
+            return jnp.swapaxes(b[0], 0, 1), *(x[0].T for x in overlaps)
+        b, *overlaps = (x.reshape(-1, *x.shape[2:])[:n] for x in jax.lax.map(
+            of_some, jnp.pad(z, ((0, -n % few), (0, 0))).reshape(-1, few, n_g)))
+        c = btm._coupling_powers_jax(coupling[None], *(x.T[None] for x in overlaps))
+        return jnp.swapaxes(b, 0, 1).reshape(3 * n, -1).real, bte.real_coupling(c[0])
 
     @jax.jit
     def backward(z, v, b_bar, c_bar, momentum, *args):
@@ -117,7 +124,7 @@ class Closure:
         self.args = [(cells, t, jnp.asarray(at_index[a or 0]), jnp.asarray(count[a or 0]),
                       jnp.asarray(couplings[a or 0] * float(a is not None))) for a in share.own]
         self.powers, self.backward = _powers_program(grid)
-        made = [self.powers(z, self.v0, *self.args[i]) for i, z in self._projectors()]
+        made = [jax.block_until_ready(self.powers(z, self.v0, *self.args[i])) for i, z in self._projectors()]
         live = np.array([a is not None for a in share.own], dtype=float)
         b, c = (jnp.stack([x[i] for x in made]) * live.reshape(-1, *(1,) * made[0][i].ndim) for i in range(2))
         self.b, self.c = self._by_atom(b), self._by_atom(c)
@@ -155,7 +162,7 @@ class Closure:
 
     @contextmanager
     def aside(self):
-        """The arrays of the atoms wait on the host if the stored bands need the room, as :meth:`Preparation.fields_aside`."""
+        """The arrays of the atoms wait on the host if another stage needs the room, as :meth:`Preparation.fields_aside`."""
         prep, atoms = self.prep, self.crystal.atoms
         if prep.roomy():
             yield
@@ -182,11 +189,11 @@ class Closure:
         s_of = lambda iq, lowest: jnp.concatenate([pulls.get(row + kappa, range(iq, iq + 1)) for kappa in range(lowest, 4)])
         n_own, n_s = (int(d) for d in atoms.index.addressable_shards[0].data.shape)
         n_mix, n_local, n_r = int(self.c.shape[2]), int(self.local.shape[1]), int(np.prod(crystal.grid))
-        free = memory.room_or_none()                                # the least of all ranks
-        self.room = prep.device_budget if free is None else min(prep.device_budget, free / _FREE)
+        free = memory.room_or_none(bucketed=True)                   # the least of all ranks, in steps: it sets compiled shapes
+        self.room = prep.device_budget if free is None else min(prep.device_budget, free / FORCES_CLOSURE_FREE)
         # Atoms of a rank in one pass over the fields, and of these at a time in the passes over the orbitals.
-        many = self._parts(n_own, 8.0 * n_s * 3 * int(atoms.rank), _PASS_SHARE)
-        few = self._parts(many, 8.0 * n_s * 2 * len(bte._GROUPS) * n_mix**2 * n_local, _ATOMS_SHARE)
+        many = self._parts(n_own, 8.0 * n_s * 3 * int(atoms.rank), FORCES_PASS_FRAC)
+        few = self._parts(many, 8.0 * n_s * 2 * len(bte._GROUPS) * n_mix**2 * n_local, FORCES_ATOMS_FRAC)
         spheres, put = (atoms.index, self.hamiltonian.projectors.position, self.local), lambda x: everywhere(np.int32(x), mesh)
         e_ref, done = everywhere(np.float64(crystal.levels.top_ry), mesh), 0
         for start in self._starts(n_own, many):
@@ -225,7 +232,7 @@ class Closure:
         moved, potential = [], jnp.zeros(crystal.grid)
         for i, z in self._projectors():                             # every rank runs the same programs
             df, dv = self.backward(z, self.v0, jnp.asarray(b_bar[i]), jnp.asarray(c_bar[i]), self.momentum, *self.args[i])
-            moved, potential = [*moved, df], potential + dv         # nothing from a place behind the last atom
+            moved, potential = [*moved, df], jax.block_until_ready(potential + dv)  # nothing from places behind the last atom
         force = np.zeros((self.share.n_atoms, 3))
         for a, df in zip(self.share.own, moved):
             if a is not None:
