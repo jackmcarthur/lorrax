@@ -686,6 +686,8 @@ class Preparation:
         self._carrier_reuse: dict | None = None
         self._atoms_set0 = None
         self._atoms_set1 = None
+        self._local_functions_set0 = None
+        self._local_functions_set1 = None
         self._fields_aside_host_bytes = 0.0
         self._has_bt_window = False
         self._bt_n_external = 0
@@ -804,6 +806,8 @@ class Preparation:
             from common.host_spill import safe_delete, spill_tree_to_host
             if self.crystal.atom_states is not None:
                 self.local_functions = self.crystal.atom_states.local
+            self._local_functions_set0 = self.local_functions
+            self._local_functions_set1 = self.local_functions
             if self._has_bt_window and self.crystal.atom_states is not None:
                 ast = self.crystal.atom_states
                 ast_sp = spill_tree_to_host((ast.g, ast.fold, ast.c), is_leaf=is_host_spill)
@@ -974,6 +978,12 @@ class Preparation:
         crystal, self.crystal = getattr(self, "crystal", None), None
         if crystal is not None and callable(getattr(crystal, "release", None)):
             crystal.release()
+        loc_s1, self._local_functions_set1 = getattr(self, "_local_functions_set1", None), None
+        loc_s0, self._local_functions_set0 = getattr(self, "_local_functions_set0", None), None
+        if loc_s1 is not None and loc_s1 is not self.local_functions and loc_s1 is not loc_s0:
+            safe_delete(loc_s1)
+        if loc_s0 is not None and loc_s0 is not self.local_functions:
+            safe_delete(loc_s0)
         safe_delete(self.local_functions)
         self.local_functions = None
 
@@ -1049,6 +1059,7 @@ class Preparation:
     def _build_carrier_reuse_atoms(self) -> dict:
         """Lazily build and cache per-rank nonlocal projector powers for ``update_carriers``."""
         from common.collectives import gather_to_host
+        from common.host_spill import safe_delete, safe_delete_owned
         from psp.pseudos import load_pseudopotentials_agreed
         from psp.species import extract_species
         from psp.vnl_ops import build_vnl_setup
@@ -1067,37 +1078,41 @@ class Preparation:
         g_cart_dev = (
             ham.g_cart if ham.g_cart is not None else btm.box_momenta_device(grid, cart)
         )
-        base_dir = getattr(self.config, "input_dir", None) or "."
-        pseudos, _ = load_pseudopotentials_agreed(
-            getattr(self.config, "_pseudo_dir", None) or base_dir, base_dir, mesh=self.mesh,
-            allow_fallback=False,
-        )
-        species_list = extract_species(pseudos)
-        setup = build_vnl_setup(
-            self.wfn, pseudos=pseudos, nspinor=ns, derivatives=False, build_compact=False,
-            species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(self.wfn.ecutwfc)),
-        )
-        share = btc._Share.of(int(setup.atom_tau.shape[0]), self.mesh)
-        n_at = int(proj.n_atoms)
-        index_host = np.asarray(gather_to_host(proj.index), dtype=np.int32)[:n_at]
-        pos_cand = crystal.atom_positions_for_waves()
-        pos_host = (
-            np.asarray(gather_to_host(proj.position), dtype=np.float64)[:n_at]
-            if pos_cand is None else np.asarray(pos_cand, dtype=np.float64)[:n_at]
-        )
-        counts_all = np.asarray(gather_to_host(proj.counts), dtype=np.int32)[:n_at]
-        own_arr = np.array([a if a is not None else -1 for a in share.own], dtype=np.int32)
-        valid, safe = own_arr >= 0, np.maximum(own_arr, 0)
-        indices_own_arr = np.where(valid[:, None], index_host[safe], np.int32(0))
-        pos_own_arr = np.where(valid[:, None, None], pos_host[safe], 0.0)
-        counts_own_arr = np.where(valid, counts_all[safe], 0).astype(np.int32)
-        rows_p = btc._ProjectorRows.of(setup, grid, cart, 4.0 * float(self.wfn.ecutwfc))
-        cells = np.ravel_multi_index(tuple((rows_p.g % np.asarray(grid)).T), grid)
-        t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
-        b_own_dev, c_own_dev = btc.own_projector_powers(
-            rows_p, share.own, ham.v_scf - self.levels.top_ry, cart=cart, cells=cells, t=t_dev,
-            indices=indices_own_arr, counts=counts_own_arr, mesh=self.mesh,
-        )
+        t_dev = None
+        try:
+            base_dir = getattr(self.config, "input_dir", None) or "."
+            pseudos, _ = load_pseudopotentials_agreed(
+                getattr(self.config, "_pseudo_dir", None) or base_dir, base_dir, mesh=self.mesh,
+            )
+            species_list = extract_species(pseudos)
+            setup = build_vnl_setup(
+                self.wfn, pseudos=pseudos, nspinor=ns, derivatives=False, build_compact=False,
+                species_list=species_list, q_max=1.02 * np.sqrt(4.0 * float(self.wfn.ecutwfc)),
+            )
+            share = btc._Share.of(int(setup.atom_tau.shape[0]), self.mesh)
+            n_at = int(proj.n_atoms)
+            index_host = np.asarray(gather_to_host(proj.index), dtype=np.int32)[:n_at]
+            pos_cand = crystal.atom_positions_for_waves()
+            pos_host = (
+                np.asarray(gather_to_host(proj.position), dtype=np.float64)[:n_at]
+                if pos_cand is None else np.asarray(pos_cand, dtype=np.float64)[:n_at]
+            )
+            counts_all = np.asarray(gather_to_host(proj.counts), dtype=np.int32)[:n_at]
+            own_arr = np.array([a if a is not None else -1 for a in share.own], dtype=np.int32)
+            valid, safe = own_arr >= 0, np.maximum(own_arr, 0)
+            indices_own_arr = np.where(valid[:, None], index_host[safe], np.int32(0))
+            pos_own_arr = np.where(valid[:, None, None], pos_host[safe], 0.0)
+            counts_own_arr = np.where(valid, counts_all[safe], 0).astype(np.int32)
+            rows_p = btc._ProjectorRows.of(setup, grid, cart, 4.0 * float(self.wfn.ecutwfc))
+            cells = np.ravel_multi_index(tuple((rows_p.g % np.asarray(grid)).T), grid)
+            t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
+            b_own_dev, c_own_dev = btc.own_projector_powers(
+                rows_p, share.own, ham.v_scf - self.levels.top_ry, cart=cart, cells=cells, t=t_dev,
+                indices=indices_own_arr, counts=counts_own_arr, mesh=self.mesh,
+            )
+        finally:
+            safe_delete(t_dev)
+            safe_delete_owned(g_cart_dev, ham.g_cart)
         own = btm.OwnAtoms(
             tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev,
             btc._kinds(share, getattr(setup, "atom_z", None)),
@@ -1241,7 +1256,7 @@ class Preparation:
 
         k_chunk = blocks.k_chunk_size(blocks.n_bands)
         n_padded = None if share is None else len(share.places) * ranks
-        table = k_sh = u = atoms_s1 = ast_1 = None
+        table = k_sh = u = atoms_s1 = ast_1 = local_s1 = None
         set1_list = None
         try:
             table, _, u = blocks.tables(
@@ -1263,10 +1278,13 @@ class Preparation:
                 )
                 del orbitals
                 blocks.release_device_cache()
+                if hasattr(u, "close"):
+                    u.close()
                 release_spill_tree(u, is_leaf=is_host_spill)
                 u = None
                 if ast_1 is not None:
-                    safe_delete(ast_1.g, ast_1.fold, ast_1.c, getattr(ast_1, "local", None))
+                    local_s1 = getattr(ast_1, "local", None)
+                    safe_delete(ast_1.g, ast_1.fold, ast_1.c)
                     ast_1 = None
                 if not left_out <= 10.0 * float(_ORBITAL_TOL):
                     raise ValueError(
@@ -1276,6 +1294,8 @@ class Preparation:
                         "band_tail_moments._LOCAL_FUNCTIONS."
                     )
             else:
+                if hasattr(u, "close"):
+                    u.close()
                 release_spill_tree(u, is_leaf=is_host_spill)
                 u = None
                 atoms_s1 = None
@@ -1287,11 +1307,17 @@ class Preparation:
             safe_delete(table, k_sh)
             table = k_sh = None
 
-            # Update _atoms_set1 (releasing any prior distinct set-1 atoms; never touching _atoms_set0).
+            # Update _atoms_set1 and _local_functions_set1 (releasing any prior distinct set-1 state;
+            # never touching _atoms_set0 / _local_functions_set0 / self.local_functions).
             prev_s1 = getattr(self, "_atoms_set1", None)
             if prev_s1 is not None and prev_s1 is not self._atoms_set0 and prev_s1 is not crystal.atoms:
                 release_spill_tree(prev_s1, is_leaf=is_host_spill)
             self._atoms_set1 = atoms_s1 if atoms_s1 is not None else self._atoms_set0
+            prev_loc_s1 = getattr(self, "_local_functions_set1", None)
+            loc_s0 = getattr(self, "_local_functions_set0", self.local_functions)
+            if prev_loc_s1 is not None and prev_loc_s1 is not loc_s0 and prev_loc_s1 is not self.local_functions:
+                safe_delete(prev_loc_s1)
+            self._local_functions_set1 = local_s1 if local_s1 is not None else loc_s0
 
             fields_is_qs = is_q_store(self.fields)
             fields_raw = getattr(self.fields, "raw", None) if fields_is_qs else self.fields
@@ -1353,6 +1379,8 @@ class Preparation:
         except BaseException:
             if atoms_s1 is not None and atoms_s1 is not getattr(self, "_atoms_set1", None):
                 release_spill_tree(atoms_s1, is_leaf=is_host_spill)
+            if local_s1 is not None and local_s1 is not getattr(self, "_local_functions_set1", None):
+                safe_delete(local_s1)
             if ast_1 is not None:
                 safe_delete(ast_1.g, ast_1.fold, ast_1.c, getattr(ast_1, "local", None))
             raise
@@ -1360,6 +1388,8 @@ class Preparation:
             if hasattr(blocks, "release_device_cache"):
                 blocks.release_device_cache()
             safe_delete(table, k_sh)
+            if hasattr(u, "close"):
+                u.close()
             release_spill_tree(u, is_leaf=is_host_spill)
             if set1_list:
                 safe_delete(*(a for s in set1_list for a in (s.theta, s.constant, s.kernel)))
@@ -1446,6 +1476,21 @@ class Preparation:
                         for row in range(4 * self.n_sets):
                             self.closure.put(row, range(iq, iq + 1), moments[row:row + 1], writer=writer)
                         self.real[iq] = paired
+                        if self.fields is not None:
+                            fields_is_cplx = np.issubdtype(np.dtype(self.fields.dtype), np.complexfloating)
+                            if fields_is_cplx:
+                                keep_real_fields = False
+                            elif jnp.iscomplexobj(f):
+                                if paired:
+                                    spec = getattr(getattr(f, "sharding", None), "spec", ROWS)
+                                    f_real = real_rows_sharded_program(mesh, spec)(f)
+                                    safe_delete_owned(f, f_real)
+                                    f = f_real
+                                else:
+                                    raise ValueError(
+                                        f"Preparation._fields: real-fields container received non-paired "
+                                        f"complex field at q={iq}"
+                                    )
                         if not (keep_real_fields and not jnp.iscomplexobj(f)):
                             f = f if jnp.iscomplexobj(f) else complex_rows(f, waves.partner, mesh)
                         if self.n_q == 1:

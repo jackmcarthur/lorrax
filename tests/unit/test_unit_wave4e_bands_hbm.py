@@ -571,6 +571,8 @@ def test_internal_bands_active_slice_cg_parity(cpu_mesh_2x2, monkeypatch):
 
     h_diag = np.linspace(5.0, 12.0, spheres.g.shape[1])
     field = NS(
+        _real_gamma=False,
+        as_complex=lambda x: x,
         short_waves=pw.everywhere((1.0 / h_diag)[None, None, :], mesh),
         shifted=lambda x, orb: x * pw.everywhere(h_diag[None, None, :] - orb.energy[..., None], mesh),
     )
@@ -724,8 +726,8 @@ def test_driver_without_small_clamp_kernel_degen_gate_and_skip_pruning(tmp_path,
     with pytest.raises(ValueError, match="GATE exciton_gradient_orbitals"):
         driver._refuse_split_kernel_window(k_split_hi, e_deg)
 
-    # 3. run_forces skips without_small when kernel is present and max_depth <= REACH * gap,
-    #    but prunes when kernel is None OR max_depth > REACH * gap.
+    # 3. run_forces skips without_small whenever kernel is present (shallow OR deep BSE windows),
+    #    and prunes only when kernel is None.
     from gw.forces import preparation as forces_prep
     seen_carriers = []
 
@@ -745,7 +747,7 @@ def test_driver_without_small_clamp_kernel_degen_gate_and_skip_pruning(tmp_path,
     cfg = NS(input_dir=str(tmp_path), forces=NS(rpa=False, density_file="x.h5", density_state=1, frequencies=0),
              sigma=NS(regularization_ev=0.1))
 
-    for p_in, kern_in, expect_pruned in ((p_shallow, k_stub, False), (p_shallow, None, True), (p_deep, k_stub, True)):
+    for p_in, kern_in, expect_pruned in ((p_shallow, k_stub, False), (p_shallow, None, True), (p_deep, k_stub, False)):
         seen_carriers.clear()
         with monkeypatch.context() as mp:
             mp.setattr("gw._bank_quadrature.response_weights", lambda *_a, **_kw: (e_grid, occ_grid))

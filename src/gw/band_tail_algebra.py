@@ -24,7 +24,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from solvers.moment_tail import (
     COMMON_NODES, COMMON_POLES, TRIAL_NODES, DenseOps, cap_psd, cho_solve_fwd,
     common_pole_residues, confine_zeroth, consistent_third, dynamic_value_and_vectors,
-    local_ops, positive_part, ritz_value_and_vectors, ritz_vectors, stationary_moments)
+    local_ops, positive_part, ritz_value_and_vectors, ritz_vectors, stationary_moments, take)
 
 _FACE = P(None, "x", "y")
 #: What :func:`omitted_moments` tries in turn, for each q the first that works: ``(share of
@@ -522,14 +522,23 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
             return device_put_process_local_cached(np.full((nb,), float(val), dtype=np.float64), rep_sh)
         return jnp.full((nb,), float(val), dtype=jnp.float64)
 
+    spread = [sum(c * x**kappa for x, c in _REGULAR) for kappa in range(4)]
+    last: dict = {}
+
     def safe(choice):
+        nonlocal removed
         kept, weight, isotropic = (choice[i] for i in range(3))
+        if last:                                                # the try before did not work: its matrices give these back
+            removed = ops.lin((1.0 / last["weight"], last["regular"]))
+            for kappa, a in last["m"].items():
+                bare[kappa] = ops.lin((1.0, a), (-spread[kappa], last["regular"]))
+            last.clear()
         regular = ops.lin((weight, ops.lift(removed, isotropic / weight)))
         reg_typed = regular.astype(bare_dt) if regular.dtype != bare_dt else regular
         kept_tail = (_kept_vector(kept),) if return_kept else ()
         if isinstance(kept, jax.core.Tracer):
             def _kept_branch(_):
-                mk = [ops.lin((kept, a), (sum(c * x**kappa for x, c in _REGULAR), regular))
+                mk = [ops.lin((kept, a), (spread[kappa], regular))
                       for kappa, a in enumerate(bare)]
                 mk[3] = consistent_third(ops, mk)
                 mk[0] = confine_zeroth(ops, mk)
@@ -547,7 +556,7 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
                 return (*mk, regular, resp, a0_t)
 
             def _drop_branch(_):
-                md = [ops.lin((sum(c * x**kappa for x, c in _REGULAR), reg_typed)) for kappa in range(4)]
+                md = [ops.lin((spread[kappa], reg_typed)) for kappa in range(4)]
                 if factor is None:
                     return (*md, regular)
                 return (*md, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)))
@@ -555,13 +564,16 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
             return (*lax.cond(kept == 0.0, _drop_branch, _kept_branch, operand=None), *kept_tail)
 
         if float(kept) == 0.0:
-            m = [ops.lin((sum(c * x**kappa for x, c in _REGULAR), reg_typed)) for kappa in range(4)]
+            m = [ops.lin((spread[kappa], reg_typed)) for kappa in range(4)]
             if factor is None:
                 return (*m, regular, *kept_tail)
             return (*m, regular, ops.lin((0.0, reg_typed)), ops.lin((_REG_INV_SUM, reg_typed)), *kept_tail)
 
-        m = [ops.lin((kept, a), (sum(c * x**kappa for x, c in _REGULAR), regular))
-             for kappa, a in enumerate(bare)]
+        m = [ops.lin((kept, a), (spread[kappa], regular)) for kappa, a in enumerate(bare)]
+        traced = any(isinstance(x, jax.core.Tracer) for x in (kept, regular))
+        if not traced and kept == 1.0 and isotropic == 0.0:     # four matrices fewer while the moments are repaired
+            last.update(weight=weight, regular=regular, m={kappa: m[kappa] for kappa in range(3)})
+            bare[:3], removed = [None] * 3, None
         m[3] = consistent_third(ops, m)
         m[0] = confine_zeroth(ops, m)
         if factor is None:
@@ -587,6 +599,7 @@ def omitted_moments(ops: DenseOps, closure, stored, h, unit: float, *, factor=No
         response = ops.lin((mask, response))
         return (*m, regular, response, a0_tot, *kept_tail)
     out = ops.first_sound(safe, _REGULAR_CHOICES)
+    last.clear()
     bare.clear()
     removed = None
     res = [list(out[:4]), out[4], None if factor is None else out[5]]
@@ -605,7 +618,9 @@ def tail_kernels(ops: DenseOps, moments, regular, k0, factor: float, *,
     ``K_t(z) = factor int dmu x / (x^2 - z^2)``, ``factor = 2 g_s / edge``; ``k0`` its static
     value.  Enforces matrix passivity and imaginary-axis monotonicity
     ``0 <= K_t(i nu_2) <= K_t(i nu_1) <= K_t(0)`` so ``0 < C <= I`` and ``dK <= 0``.
+    A list of ``moments`` is emptied; a one-element list hands another matrix over.
     """
+    regular, k0, static_total = take(regular), take(k0), take(static_total)
     if static_total is None:
         a0_tot, t0 = ritz_value_and_vectors(ops, moments, 0.0, assume_hermitian=True)
         j0 = _regular_functional(ops, regular, t0)
@@ -614,17 +629,19 @@ def tail_kernels(ops: DenseOps, moments, regular, k0, factor: float, *,
         a0_tot = static_total
         j0 = ops.lin((1.0, a0_tot), (-1.0 / factor, k0))
     delta0 = ops.lin((_REG_INV_SUM, regular), (-1.0, j0))
-    del j0
+    del j0, static_total
     k_raw = []
+    a0_tot = [a0_tot]
     for nu in COMMON_NODES[1:]:
-        a_nu, t_nu = dynamic_value_and_vectors(ops, moments, a0_tot, nu, assume_hermitian=True)
+        last = nu == COMMON_NODES[-1]                               # what only the trials need goes with the last one
+        a_nu, t_nu = dynamic_value_and_vectors(
+            ops, moments, a0_tot if last else a0_tot[0], nu,
+            consume=last and isinstance(moments, list), assume_hermitian=True)
         j_nu = _regular_functional(ops, regular, t_nu, nu=nu, delta0=delta0)
         del t_nu
         k_raw.append(ops.lin((factor, a_nu), (-factor, j_nu)))
         del a_nu, j_nu
-    if isinstance(moments, list):
-        moments.clear()
-    del a0_tot, delta0, regular
+    del delta0, regular
     k_0 = positive_part(ops, k0)
     del k0
     k_1 = cap_psd(ops, k_0, k_raw[0])
@@ -677,8 +694,9 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
     The second set, if there is one, is the average external state; its lowest excitation is
     ``first`` times the edge.  When ``v`` is supplied as a trailing operand, computes
     ``V~ = V - h_sub (I - C) h_sub^+`` (guaranteed PSD for ``0 <= C <= I`` and exact ``V``
-    when ``K_t = 0``).  Always includes ``window`` (4 Hermitian matrices when ``n_sets == 2``);
-    set ``return_trials=False`` to skip materializing the 8 trial matrices until :func:`pole_stage`.
+    when ``K_t = 0``); a function that returns it is called only then.  Always includes ``window``
+    (4 Hermitian matrices when ``n_sets == 2``); set ``return_trials=False`` to skip materializing
+    the 8 trial matrices until :func:`pole_stage`.
     """
     has_v = len(operands) == 8 * n_sets + 2
     h_sub = operands[8 * n_sets]
@@ -687,11 +705,12 @@ def static_stage(ops: DenseOps, operands, *, n_sets: int = 1, g_s: float, edge: 
     closure, stored = ([operands[4 * (n + i):4 * (n + i + 1)] for i in range(n_sets)]
                        for n in (0, n_sets))
     operands.clear()                                                # each is used once
-    moments, regular, k0, a0_tot = omitted_moments(
-        ops, closure[0], stored[0], h_sub, edge, factor=factor, return_static=True)
-    weak, change = tail_kernels(ops, moments, regular, k0, factor, static_total=a0_tot)
-    del moments, regular, k0, a0_tot
+    parts = list(omitted_moments(
+        ops, closure[0], stored[0], h_sub, edge, factor=factor, return_static=True))
+    a0_tot, k0, regular = ([parts.pop()] for _ in range(3))         # handed over: nobody else holds them
+    weak, change = tail_kernels(ops, parts.pop(), regular, k0, factor, static_total=a0_tot)
     if has_v:
+        v = v() if callable(v) else v
         one_minus_w = ops.lin((-1.0, weak), one=1.0)
         hw = ops.mm(h_sub, one_minus_w)
         del one_minus_w

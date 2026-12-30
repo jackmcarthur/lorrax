@@ -1623,7 +1623,7 @@ def test_r4_lane_f_build_band_tail_static_group_width_dtype_and_routing_decision
 
     seen_proposed: list[float] = []
 
-    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all):
+    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all, tables_done=None):
         tail.receipt["weakest"] = 0.9
         tail._v_screen_store.put_device(rows.start, v_arr[rows.start:rows.stop], delete=False)
         return band_tail._Group(rows)
@@ -1999,3 +1999,121 @@ def test_b2_cross_lane_b1_seams_atom_positions_and_empty_pull(cpu_mesh_1x1, monk
         assert called[1][1] is mesh and called[1][2] is crystal and called[1][3] is pot.plan
     finally:
         pot.close()
+
+
+@pytest.mark.parametrize("imaginary,kept", [(0.0, np.float64), (1.0e-15, np.float64), (1.0e-9, np.complex128)])
+def test_real_moments_of_the_stored_bands_are_kept_in_float64(cpu_mesh_2x2, monkeypatch, imaginary, kept):
+    """All q at once and nothing but rounding in the imaginary parts: half the bytes; else complex as they are."""
+    from types import SimpleNamespace
+    from gw import _bank_moments, band_tail, response_bank
+    n = 8
+    face = NamedSharding(cpu_mesh_2x2, P(None, None, "x", "y"))
+    x = np.random.default_rng(4).standard_normal((8, 1, n, n))
+    x = x + 1j * imaginary * x[::-1]
+    monkeypatch.setattr(_bank_moments, "stored_band_moments", lambda *a, **k: jax.device_put(jnp.asarray(x), face))
+    monkeypatch.setattr(response_bank, "_bank_execution", lambda *a, **k: None)
+    levels = SimpleNamespace(window=object(), n_internal=3, n_stored=3, band_energy=None)
+    meta = SimpleNamespace(mu_basis=SimpleNamespace(n_packed=n))
+    for room in (1.0e9, 0.0):                                       # on the device, in host memory
+        store = band_tail._stored_moments(None, meta, None, levels, [0], cpu_mesh_2x2, available_device_bytes=room)
+        assert np.dtype(store.dtype) == kept
+        for row in range(8):
+            got = np.asarray(store.get_device(row, row + 1))
+            np.testing.assert_allclose(got, x[row], rtol=0, atol=1.0e-14 if kept is np.float64 else 0.0)
+        store.release()
+
+
+def test_potentials_make_keeps_paired_real_rows_float64_with_complex_group_h_inv(cpu_mesh_2x2):
+    """ddf963c1c (280 meV Si 4x4x4 fix): real-paired rows stay float64 even when group h_inv is complex128."""
+    from common.fft_helpers import SphereBoxPlan
+    from gw import band_tail
+
+    mesh = cpu_mesh_2x2
+    n_mu, grid = 4, (4, 4, 4)
+    g_vecs = np.array([[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]], dtype=np.int32)
+    n_g = g_vecs.shape[0]
+    live = np.ones((1, n_g), dtype=bool)
+    rng = np.random.default_rng(17)
+    # Construct even zeta(G) = conj(zeta(-G)) so odd part is zero.
+    partner = np.array([0, 2, 1, 4, 3], dtype=np.int32)
+    z_raw = rng.standard_normal((1, n_mu, n_g)) + 1j * rng.standard_normal((1, n_mu, n_g))
+    z_even = 0.5 * (z_raw + np.conj(z_raw[:, :, partner]))
+    by_mu = NamedSharding(mesh, band_tail._BY_MU)
+    face = NamedSharding(mesh, band_tail._FACE)
+
+    pot = object.__new__(band_tail.Potentials)
+    pot.mesh = mesh
+    pot.n_q = 1
+    pot.q = np.zeros((1, 3), dtype=np.float64)
+    pot.g = g_vecs.T[None]
+    pot.live = live
+    pot.v = np.array([[1.0, 2.0, 2.0, 1.5, 1.5]], dtype=np.float64)
+    pot._cart = np.eye(3, dtype=np.float64)
+    pot._position = None
+    pot._skip_zero_phase = True
+    pot.plan = SphereBoxPlan.from_gvecs(pot.g[:, 0], pot.g[:, 1], pot.g[:, 2], grid, mask=live)
+    pot._read = lambda _iq: jax.device_put(jnp.asarray(z_even), by_mu)
+
+    h_real_np = rng.standard_normal((1, n_mu, n_mu))
+    h_real = jax.device_put(jnp.asarray(h_real_np, dtype=jnp.float64), face)
+    # Mixed real/complex group produces complex128 h_inv with rounding-level imaginary part at TRIM q.
+    h_cplx = jax.device_put(jnp.asarray(h_real_np + 1j * 1.0e-15 * h_real_np.T, dtype=jnp.complex128), face)
+
+    f_ref, _, paired_ref, _ = pot.make(0, h_real, real=True)
+    f_mix, _, paired_mix, _ = pot.make(0, h_cplx, real=True)
+    assert paired_ref is True and paired_mix is True
+    assert f_ref.dtype == jnp.float64
+    assert f_mix.dtype == jnp.float64
+    np.testing.assert_allclose(np.asarray(f_mix), np.asarray(f_ref), atol=1e-14, rtol=1e-14)
+    assert not h_cplx.is_deleted() and not h_real.is_deleted()
+    f_ref.delete()
+    f_mix.delete()
+    h_real.delete()
+    h_cplx.delete()
+
+
+def test_first_stage_prebuilt_reads_qstore_fields_without_slice_q_span(cpu_mesh_2x2, monkeypatch):
+    """C2 P0-1: _first_stage_prebuilt reads DeviceQStore-backed prebuilt.fields via get_device, not slice_q_span."""
+    from types import SimpleNamespace
+    from common.q_store import DeviceQStore
+    from gw import band_tail
+
+    mesh = cpu_mesh_2x2
+    n_q, n_mu, n_g = 2, 4, 4
+    face = NamedSharding(mesh, band_tail._FACE)
+    by_mu = NamedSharding(mesh, band_tail._BY_MU)
+    h_sub_store = DeviceQStore(jax.device_put(jnp.broadcast_to(jnp.eye(n_mu)[None], (n_q, n_mu, n_mu)), face), mesh_xy=mesh)
+    h_inv_store = DeviceQStore(jax.device_put(jnp.broadcast_to(jnp.eye(n_mu)[None], (n_q, n_mu, n_mu)), face), mesh_xy=mesh)
+    c_store = DeviceQStore(jax.device_put(jnp.zeros((8 * n_q, n_mu, n_mu)), face), mesh_xy=mesh)
+    s_store = DeviceQStore(jax.device_put(jnp.zeros((8 * n_q, n_mu, n_mu)), face), mesh_xy=mesh)
+    f_raw = jax.device_put(jnp.ones((n_q, n_mu, n_g), dtype=jnp.float64), by_mu)
+    f_store = DeviceQStore(f_raw, mesh_xy=mesh)
+    v_store = DeviceQStore(jax.device_put(jnp.broadcast_to(jnp.eye(n_mu)[None], (n_q, n_mu, n_mu)), face), mesh_xy=mesh)
+
+    prebuilt = band_tail.BandTailHandoff(
+        frame_h_sub=h_sub_store, frame_h_inv=h_inv_store, fields=f_store,
+        stored=s_store, closure=c_store,
+        real=np.array([True, True]), fixed_q=np.array([True, True]), frame_real=np.array([True, True]),
+        n_q=n_q, n_g=n_g,
+    )
+    tail = band_tail.BandTail(edge_ry=2.0, wedge=None, n_external=2, _defer_frame=False, _zeta_path=None)
+    levels = SimpleNamespace(sets=[None, None], first_ry=1.0)
+    meta = SimpleNamespace(nspinor_wfnfile=1)
+
+    called_finish = []
+
+    def _fake_finish(rows, group, *_a, **_kw):
+        called_finish.append(len(group.fields))
+        return group
+
+    monkeypatch.setattr(band_tail, "_finish_first_stage_group", _fake_finish)
+    grp = band_tail._first_stage_prebuilt(
+        range(0, n_q), tail, prebuilt, None, v_store, None, levels, meta, None, lambda *_a, **_k: None,
+        mesh=mesh, n_q=n_q, whole=False, left_out_all=[], use_prebuilt_set1=True,
+    )
+    assert called_finish == [n_q]
+    assert len(grp.fields) == n_q
+    assert not f_raw.is_deleted()
+    for st in (h_sub_store, h_inv_store, c_store, s_store, f_store, v_store):
+        st.release()
+    tail.release_all()

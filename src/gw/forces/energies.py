@@ -377,14 +377,52 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
     states themselves have to follow, ``back`` the internal bands.  Releases ``z`` immediately after
     :meth:`Backward.add` (before :class:`Closure`) when ``release_z=True``.
     """
+    from common.host_spill import safe_delete
     from distrib_la import adjoint_face
-    mesh, orbitals = work.prep.mesh, outer.orbitals
+    from .. import band_tail_moments as btm
+    prep, mesh, orbitals = work.prep, work.prep.mesh, outer.orbitals
     work.field.rest()
     back.add(terms, z, outer, capture_y=capture_y)
     if release_z and z is not None:
         z.release()
     work.prep.lap("stored bands", outer.open, back.mixing)
-    opened, slope, local, projector = work.closure(pulls, row, orbitals, weight)
+    clos = work.closure
+    clos_crystal = getattr(clos, "crystal", None)
+    atoms_s1 = getattr(prep, "_atoms_set1", None) if row >= 4 else None
+    loc_s1 = getattr(prep, "_local_functions_set1", None) if row >= 4 else None
+    swap_atoms = bool(atoms_s1 is not None and clos_crystal is not None and atoms_s1 is not clos_crystal.atoms)
+    swap_local = bool(
+        row >= 4
+        and loc_s1 is not None
+        and loc_s1 is not getattr(prep, "local_functions", None)
+        and clos_crystal is not None
+        and hasattr(clos, "_by_atom")
+    )
+    old_crystal, old_local, tmp_local = clos_crystal, getattr(clos, "local", None), None
+    try:
+        if swap_atoms:
+            clos.crystal = replace(clos_crystal, atoms=atoms_s1)
+        if swap_local:
+            reuse = getattr(prep, "_carrier_reuse", None)
+            own_obj = reuse.get("own") if isinstance(reuse, dict) else None
+            b_own = getattr(own_obj, "b", None)
+            if b_own is None and getattr(clos, "b", None) is not None:
+                b_own = (
+                    clos.b.addressable_shards[0].data
+                    if len(mesh.local_devices) == 1
+                    else jnp.asarray(np.asarray(clos.b)[:int(loc_s1.shape[0])])
+                )
+            b_real = b_own.real if jnp.iscomplexobj(b_own) else b_own
+            env = btm._envelope_weights(b_real)[:, None, :]
+            tmp_local = clos._by_atom(loc_s1 * env)
+            clos.local = tmp_local
+        opened, slope, local, projector = clos(pulls, row, orbitals, weight)
+    finally:
+        if swap_atoms:
+            clos.crystal = old_crystal
+        if swap_local:
+            clos.local = old_local
+            safe_delete(tmp_local)
     # <m|A(e_n)|n> is linear in e_n, with the same weight its slope mixes two states, else its difference.
     r = overlaps(orbitals.rows, opened, mesh)
     outer.mixing = outer.mixing + _energy_diff_program(mesh, "mixing")(

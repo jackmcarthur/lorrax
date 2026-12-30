@@ -461,12 +461,12 @@ $2N_\tau+18$ matrices $N_\mu^2$ per q, 14 of them for the factor of the Coulomb 
 add $2N_{\rm line}+19$ (channels of the internal line, moments, and near-axis response). `gw.stage_inventory.forces_plan`
 prices all four sub-stages (`forces.orbitals`, `forces.matrices`, `forces.bands`, `forces.closure`) in `MemoryPlan`.
 Four memory-wall controls keep peak HBM bounded: `prep.fields` streams through a `QStore` when device memory is tight (Wall F1);
-`MeanField` builds its ground-state potentials lazily from `ForceGroundCache` (reused from `band_tail_crystal`, including
-optional `v_loc_host` for `energy_pseudo_dir`) and materializes `psi` only when needed (Wall F2); `matrices.frequency_stage_both`
+`MeanField` builds its ground-state potentials once (including `energy_pseudo_dir` with `allow_fallback=False`) and keeps `psi`
+lazy until Sternheimer CG when `> 12%` of device budget (Wall F2); `matrices.frequency_stage_both`
 streams one face at a time with live `_can_pack_mm` packing (Wall F3); and closure differentiation shrinks its FFT tape while
-`Closure.register_dual_reuse` shares orbital closure across dual RPA+carrier runs (Wall F4).
+fixed-matrix `atom_matrices_program` evaluates atoms in one orbital pass (Wall F4).
 All matrices are split over the ranks. They stay on the devices if half the budget and room for 80 matrices are left there, else in
-host memory, and on disk where that is full; Tier-2 host `Stack`s (including cold `force_host=True` `closure`/`stored` stacks)
+host memory, and on disk where that is full; Tier-2 host `Stack`s (spilled automatically when `prep.roomy()` is false)
 combine and accumulate rows directly in host RAM (`Stack.mixed`, async `Stack.add`, and zero-copy `QHostSpill(readonly_ok=True)`)
 to avoid repeated PCIe round-trips. They are real,
 half the size, if every q equals its opposite under time reversal. The matrices of the frequencies are mixed from them and added
