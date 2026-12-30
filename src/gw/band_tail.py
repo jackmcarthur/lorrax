@@ -1513,6 +1513,12 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 "GATE w_band_tail_zeta: got: no interpolation vectors in G space; want: the live zeta "
                 "or zeta_q.h5; why: the moments are integrals over their potentials; fix: do not "
                 "restart without the zeta file, or set write_zeta = true (INI: write_zeta_file = true).")
+        plain = dict(band_tail_outside=False, band_tail_moments=4, band_tail_exact=False)
+        more = [key for key, x in plain.items() if getattr(getattr(config, "sigma", None), key, x) != x]
+        if prebuilt is not None and more:
+            raise ValueError(
+                f"GATE band_tail_outside_forces: got: {', '.join(more)} in a run with forces; want: forces or these "
+                "keys; why: the forces do not contain what they add; fix: remove the keys, or drop the forces.")
         raw_qids = getattr(sym, "q_irr_full_idx", None)
         if raw_qids is None:
             raise ValueError(
@@ -1683,11 +1689,6 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     platform=mesh_platform(mesh_xy),
                 )
                 if line and bool(getattr(config.sigma, "band_tail_outside", False)):
-                    if prebuilt is not None:
-                        raise ValueError(
-                            "GATE band_tail_outside_forces: got: band_tail_outside in a run with forces; want: "
-                            "one of them; why: the forces do not contain the term; fix: set "
-                            "band_tail_outside = false, or drop the forces.")
                     from .band_tail_outside import OutsideTerm
                     tail.outside = OutsideTerm(
                         fields, crystal, tail.wedge.star_sizes(), volume=float(meta.cell_volume), spin=g_s)

@@ -279,3 +279,13 @@ def test_compressed_kernels_keep_long_waves():
     size = np.abs(exact).max()
     np.testing.assert_allclose(between(few, jnp.asarray(r)), exact, atol=1e-8 * size)
     assert np.abs(between(few) - exact).max() > 1e-4 * size
+
+
+@pytest.mark.parametrize("key,value", [
+    ("band_tail_outside", True), ("band_tail_moments", 5), ("band_tail_exact", True)])
+def test_forces_refuse_what_they_do_not_contain(key, value):
+    from gw.band_tail import build_band_tail
+    handoff = SimpleNamespace(n_q=1, release=lambda: None)
+    with pytest.raises(ValueError, match="GATE band_tail_outside_forces: got: " + key):
+        build_band_tail(None, None, None, SimpleNamespace(sigma=SimpleNamespace(**{key: value})), sym=None, V_q=None,
+                        zeta_source=None, mesh_xy=None, prebuilt=handoff)
