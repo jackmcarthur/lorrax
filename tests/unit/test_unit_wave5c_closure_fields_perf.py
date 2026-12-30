@@ -118,14 +118,17 @@ def test_fix1_plane_slab_cap_hackmanite_and_mos2_n_blk_1(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_fix2_proj_hoist_cap_scaling_and_monkeypatch(monkeypatch):
-    """``_proj_hoist_cap_bytes`` defaults to 256 MiB, scales to 512 MiB on 40/80GB GPUs,
+    """``_proj_hoist_cap_bytes`` defaults to 256 MiB, scales to 1-2 GiB on 40/80GB GPUs,
     and honors tight monkeypatches for ``sharded_stream`` tests."""
     with monkeypatch.context() as mp:
         mp.setattr(lx_memory, "run", lambda: {})
         assert bto._proj_hoist_cap_bytes() == (256 << 20)
     with monkeypatch.context() as mp:
         mp.setattr(lx_memory, "run", lambda: {"budget": 32.0e9})
-        assert bto._proj_hoist_cap_bytes() == (512 << 20)
+        assert bto._proj_hoist_cap_bytes() == (1 << 30)
+    with monkeypatch.context() as mp:
+        mp.setattr(lx_memory, "run", lambda: {"budget": 62.0e9})
+        assert bto._proj_hoist_cap_bytes() == (2 << 30)
     with monkeypatch.context() as mp:
         mp.setattr(bto, "_PROJ_HOIST_CAP_BYTES", 1)
         assert bto._proj_hoist_cap_bytes() == 1

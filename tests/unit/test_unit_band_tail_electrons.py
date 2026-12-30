@@ -408,7 +408,7 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
         k_star=None, k_chunk=k_star.nk_full,
     ))
     th_full, sp_full, u_full, da_full, dq_full = b_full.tables(
-        levels.sets, ham, n_at_padded=prob.n_at, return_diag=True, u_on_device=True,
+        levels.sets, ham, n_at_padded=prob.n_at, return_diag=True,
     )
     th_full_np = np.asarray(th_full)
     bas_full, ker_full, st_full, lo_full = btm.sphere_kernels(
@@ -435,7 +435,7 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
         spin_deg=2.0, k_star=k_star, k_chunk=len(en_star),
     ))
     th_ibz_raw, sp_ibz, u_ibz, da_ibz, dq_ibz = b_ibz.tables(
-        sets_star, ham, n_at_padded=prob.n_at, return_diag=True, u_on_device=True,
+        sets_star, ham, n_at_padded=prob.n_at, return_diag=True,
         nk_norm=k_star.nk_full,
     )
     th_ibz_dev = (
@@ -696,7 +696,7 @@ def test_arch_pg_pulled_g_and_values_from_g_closure_parity(
     blocks = load_orbital_blocks(
         prob.wfn, en_use, mesh=mesh, grid=prob.grid, per_orbital_bytes=1.0, k_spec=k_spec,
     )
-    _, _, u_dev = blocks.tables(sets_use, ham_sh, n_at_padded=prob.n_at, u_on_device=True, nk_norm=nk_norm)
+    _, _, u_dev = blocks.tables(sets_use, ham_sh, n_at_padded=prob.n_at, nk_norm=nk_norm)
     bas, _, states, _ = btm.sphere_kernels(
         (blocks.k_crys, blocks.k_of, blocks.per_slot(en_use), u_dev),
         own_atoms, n_atoms=prob.n_at, n_r=prob.n_r, e_ref=levels.top_ry, n_s=prob.n_s,
@@ -923,8 +923,8 @@ def test_closure_orbital_pull_pair_and_fd_gradients_on_sharded_projectors(cpu_me
     blocks = load_orbital_blocks(_WfnStub(), energy, mesh=mesh, grid=grid, per_orbital_bytes=1.0, k_spec="full_bz")
     loc_vals = blocks.values(table_np[None], ham_sh)[0]             # (n_k, n_b)
     # Build exact AtomStates with identity local basis (tol=0, exact sphere projection) and evaluate atom_state_values!
-    _, _, u_dev = blocks.tables(weight[None], ham_sh, n_at_padded=n_at, u_on_device=True, nk_norm=1)
-    u_np = np.asarray(u_dev)                                        # (n_at, 2, n_slots, 1, n_s)
+    _, _, u_values = blocks.tables(weight[None], ham_sh, n_at_padded=n_at, nk_norm=1)
+    u_np = np.asarray(u_values.read(0, n_at))                       # (n_at, 2, n_slots, 1, n_s)
     phase_slots = np.exp(2j * np.pi * np.einsum("kc,asc->aks", k_crys, at_pos))[:, blocks.k_of]
     g_exact = u_np * phase_slots[:, None, :, None, :]               # (n_at, 2, n_slots, 1, n_s)
     fold_exact = np.einsum("axs,asr->asxr", b_pow, basis)           # local_idx = s, exact!

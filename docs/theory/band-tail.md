@@ -322,11 +322,12 @@ No matrix in $G,G'$ or $r,r'$ is formed, and nothing is stored for pairs $(k,q)$
 
 **What each rank holds** {#memory}. Under Arch P-G, orbitals execute directly on their native
 band-sharded layout `band_sphere_spec()` (`P(None, ('x', 'y'), None, None)`) with zero host repack
-or full-band `all_gather`. After the Stage-1 orbital sweep — which accumulates an unsharded
-80-channel float64 R-box carry per orbital set (`640 * n_sets * N_r` bytes/rank) before reducing
-directly into $O(N_{2\zeta}/P)$ sharded G-space tables (for both non-symmetrized and spatially
-symmetrized runs, with zero whole-grid symmetrization detour) — all retained tables and atomic
-structures scale as $1/P$:
+or full-band `all_gather`. The Stage-1 orbital sweep accumulates its 42 or 65 channels per orbital set
+on the real-space grid (`8 * channels * n_sets * N_r` bytes/rank) as long as they take at most an
+eighth of the free memory, and reduces them once into $O(N_{2\zeta}/P)$ sharded G-space tables (for
+both non-symmetrized and spatially symmetrized runs, with zero whole-grid symmetrization detour).
+Beyond that every orbital's channels are transformed and exchanged at once, with far more transforms
+and communication. All retained tables and atomic structures scale as $1/P$:
 
 - **G-sharded $S_{2\zeta}$ tables:** the compressed orbital tables (42 real-equivalent channels on
   alias-free grids, 65 general) and the 101-channel Stage-2 electron pull accumulator are
@@ -334,6 +335,11 @@ structures scale as $1/P$:
   streamed through bounded 256–512 MiB plane-block slabs.
 - **Sharded atoms & projectors:** nonlocal projectors, sphere bases, and per-atom kernels are
   atom-sharded ($O(N_{\rm at}/P)$), with Wyckoff-orbit basis reuse on symmetry-reduced grids.
+- **Orbitals on the atoms:** $\psi$ and $(H-\varepsilon)\psi$ of all orbitals on the projector spheres
+  are the largest object of the stage (137 GB for 368 atoms with 1,447 real orbitals at Γ). They exist
+  for one group of atoms per rank at a time, on the GPUs only: `AtomValues.read` makes a group in a
+  sweep over the orbitals, `sphere_kernels` reduces it to local functions, and the next group follows.
+  The free memory at that point sets the size of the groups, so few ranks cost more sweeps, not memory.
 - **Dense faces & parking:** rows of $F$ and right factors are split over interpolation vectors in
   bounded row super-tiles; dense face stages keep at most `FACES_PER_Q = 18` $(N_\mu, N_\mu)$
   faces live per q. Between Stage 1 and Stage 2, the frame $(h, h^{-1})$ is recomputed from live
@@ -429,9 +435,10 @@ MoS$_2$ $6\times6$ with spin–orbit coupling 15 on 33.
 - Artifact provenance binds `BAND_TAIL_SCHEME` (currently scheme 4, after the Rayleigh spectral-scale
   gauge fix) together with `w_band_tail` and `sigma_band_tail`, so cached models and checkpoints
   never mix across incompatible numerical schemes.
-- The Stage-1 orbital-sweep accumulator holds an unsharded 80-channel float64 R-box carry per
-  set (`640 * n_sets * N_r` bytes/rank) before reducing directly to G-sharded $S_{2\zeta}$ tables
-  (`MEMORY PLAN` prices this $O(N_r)$ floor explicitly); spatial symmetrization runs in G-space
+- The Stage-1 orbital-sweep accumulator holds an unsharded real-space carry of 42 or 65 float64
+  channels per set where that fits (see [above](#memory)) before reducing directly to G-sharded
+  $S_{2\zeta}$ tables; `MEMORY PLAN` prices neither this choice nor the groups of atoms, which both
+  adapt to the free memory. Spatial symmetrization runs in G-space
   on $S_{2\zeta}$ ([above](#g-symmetrization)) with zero whole-grid R-box doubling or Stage-2
   full-box detour.
 - The stored bands should reach about 40 eV above the occupied states in W, and 60 to 70 eV in

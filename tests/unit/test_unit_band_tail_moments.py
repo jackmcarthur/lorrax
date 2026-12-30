@@ -470,13 +470,13 @@ def test_streamed_sphere_kernels_parity_mp_weights_p_invariance_and_nan_refusal(
         weights=weights, band_of=band_of)
     assert lo_ref < 1e-6
 
-    # Multi-chunk streamed (force block = 2 via tiny PJRT_DOUBLE_BUF_BYTES) + extra P-dependent padding.
+    # Orbitals of one atom in blocks (block = 2 through a tiny work cap) + extra P-dependent padding.
     pad_u = np.pad(u, ((0, 0), (0, 0), (0, 3), (0, 0), (0, 0)))
     pad_orb = (np.array(toy.kpts), np.pad(k_of, (0, 3)), np.pad(eps, (0, 3)), pad_u)
     pad_w = np.pad(weights, ((0, 0), (0, 3)))
     pad_band = np.pad(band_of, (0, 3), constant_values=-1)
     with monkeypatch.context() as mp:
-        mp.setattr(tiles, "PJRT_DOUBLE_BUF_BYTES", 16 * 2 * 1 * n_s * 2)  # block = 2
+        mp.setattr(tiles, "static_cap_bytes", lambda *_a, **_k: 16 * 8 * 1 * n_s * 2)
         b_str, k_str, _, lo_str = btm.sphere_kernels(
             pad_orb, own, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
             weights=pad_w, band_of=pad_band)
@@ -2215,7 +2215,7 @@ def test_lane_a3_fused_wyckoff_compile_count_multirank_shard_map_and_tiling(cpu_
             band_of=si.band_of, sym_spheres=si.sym_spheres, orbits=si.orbits, tol=1.0e-5,
         )
         mp.setattr(tiles, "TILE_BYTES", 1 << 30)
-        mp.setattr(tiles, "PJRT_DOUBLE_BUF_BYTES", 16 * 2 * 1 * si.n_s * 2)  # forces single_chunk=False
+        mp.setattr(tiles, "static_cap_bytes", lambda *_a, **_k: 16 * 8 * 1 * si.n_s * 2)  # single_chunk=False
         bas_st, ker_st, _, _ = btm.sphere_kernels(
             (si.k_crys_star, si.k_of, si.eps, si.u_star), own_p1,
             n_atoms=2, n_r=si.n_r, e_ref=1.0, n_s=si.n_s, weights=si.w_star,

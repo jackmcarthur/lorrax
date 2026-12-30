@@ -1392,18 +1392,9 @@ def _build_set1_crystal_from_handoff(
                 rows_p = btc._ProjectorRows.of(setup, grid, cart, 4.0 * float(wfn.ecutwfc))
                 cells = np.ravel_multi_index(tuple((rows_p.g % np.asarray(grid)).T), grid)
                 t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
-                partner = btm._inversion_partner(cells, grid)
-                if partner is not None:
-                    z_batch, couplings, inv_err_dev = rows_p.atoms_batch(share.own, partner=partner)
-                    inv_err = float(btm._process_reduce_device(inv_err_dev, mesh_xy, "max"))
-                else:
-                    z_batch, couplings = rows_p.atoms_batch(share.own)
-                    inv_err = 1.0
-                b_own_dev, c_own_dev = btm.nonlocal_powers_batch(
-                    z_batch, cells, couplings, v_scf_use - levels.top_ry, cart=cart,
-                    indices=indices_own_arr, counts=counts_own_arr, t=t_dev,
-                    z_is_real=(inv_err <= 1.0e-10),
-                )
+                b_own_dev, c_own_dev = btc.own_projector_powers(
+                    rows_p, share.own, v_scf_use - levels.top_ry, cart=cart, cells=cells, t=t_dev,
+                    indices=indices_own_arr, counts=counts_own_arr, mesh=mesh_xy)
                 own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev,
                                    btc._kinds(share, getattr(setup, "atom_z", None)))
 
@@ -1424,7 +1415,7 @@ def _build_set1_crystal_from_handoff(
         alias_free = is_alias_free_wfn_grid(
             blocks.index, grid, sym=(k_star.sym if need_spatial_sym else None))
         table, _, u = blocks.tables(
-            [window_use], ham_use, n_at_padded=n_padded, return_diag=False, u_on_device=True,
+            [window_use], ham_use, n_at_padded=n_padded, return_diag=False,
             nk_norm=nk_norm, g_grid=g_grid_use, g_tables=g_tables_use, alias_free=alias_free,
             k_chunk=k_chunk,
         )
@@ -1437,7 +1428,8 @@ def _build_set1_crystal_from_handoff(
             if table_sym is not table:
                 safe_delete(table)
             table = table_sym
-        blocks.release_device_cache()
+        if share is None:
+            blocks.release_device_cache()           # else after sphere_kernels, which sweeps over psi_G again
 
         if share is not None:
             orbitals = (blocks.k_crys, blocks.k_of, blocks.per_slot(energy_use), u)
