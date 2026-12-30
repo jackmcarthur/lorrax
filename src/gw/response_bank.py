@@ -1077,15 +1077,21 @@ def operator_digest(values, mesh_xy, *, cache=True):
     return digest
 
 
+#: Matrices the dense programs take on the mesh beside their operands, which the ledger holds already: 6 for a
+#: sample and 7.5 for the moments (compiled with 20,000 centroids on 4 A100 and with 50,000 on 16).
+_FACE_WORK_MATRICES = 8
+
+
 def dense_layout(meta, config, mesh_xy, n, parents=None):
     """The bank's dense algebra layout for ``parents`` matrices (None: at least one per rank): 'local', whole
     parents per rank, or 'distributed', the faster one that fits the shared ledger."""
     del config
     from distrib_la import mesh_is_faster
     from .tangential_execution import whole_parent_execution
-    whole = _WHOLE_PARENT_MATRICES * 16 * int(n) * int(n)
+    whole = 16 * int(n) * int(n)
     execution, _, _ = whole_parent_execution(
-        lambda e: (0, whole if e == "local" else -(-whole // int(mesh_xy.size))),
+        lambda e: (0, _WHOLE_PARENT_MATRICES * whole if e == "local" else
+                   -(-_FACE_WORK_MATRICES * whole // int(mesh_xy.size))),
         ledger=meta.tangential_capacity, whole=int(n),
         mesh_first=parents is not None and mesh_is_faster("solve_lu", parents, n, mesh_xy))
     return "local" if execution == "local" else "distributed"
@@ -1109,6 +1115,13 @@ def _reserve(meta, stage, resident, workspace=0, runs_in=None, book=True):
                          workspace_bytes_per_rank=int(workspace),
                          concurrent_with=ledger.live_stages, runs_in=runs_in, book=book)
     return name, row
+
+
+def _reserve_line_choice(meta, resident, workspace):
+    """Admit the choice of directions of one line sample; returns the stage the solves before it lie beside:
+    its panels alone, because its working space comes after them."""
+    _reserve(meta, "line_selection", resident, workspace, book=False)
+    return _reserve(meta, "line_panels", resident, book=False)[0]
 
 
 @lru_cache(maxsize=32)
@@ -4445,8 +4458,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         if np.asarray(header["line_written"], bool)[:, sample - p0].any():
                             raise ValueError(f"GATE response_line_panel: sample {sample} is partly committed; "
                                              "a line sample commits every parent at once; fix: rebuild the bank")
-                        stage, _ = _reserve(meta, "line_selection", selection_resident,
-                                            selection_workspace, book=False)
+                        stage = _reserve_line_choice(meta, selection_resident, selection_workspace)
                         live = ledger.live_stages
                         ledger.live_stages = live + (stage,)
                         solved = lambda: sum(receipt["seconds"].get(k + "_dispatch", 0.)
@@ -4747,6 +4759,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                groups=len(rules["groups"]), seconds=dict(receipt["seconds"]),
                                residence=dict(res_info)))
     ledger.live_stages = caller_live
+    _ledger_at_phase(refresh=True)              # without the samples: the room of the moments and the pole fit
     receipt["stream_passes"] = len(rules["groups"])
     receipt["batch_reason"] = ("one stream per sample group; each Green pair serves every member's value, "
                                "derivative and both orientations")
