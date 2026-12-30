@@ -764,8 +764,11 @@ class Potentials:
                 self._read(iq, take=take)
             else:
                 take(self._read(iq), 0)
-        f = btf.field_program(self.mesh)(rows, h_inv, collectives.replicate_to_mesh(v, self.mesh))
+        # Real rows stay real: beside complex q the group's matrices are complex, and complex rows count as fields.
+        h_own = algebra.in_field(h_inv, self.mesh, real=True) if paired else h_inv
+        f = btf.field_program(self.mesh)(rows, h_own, collectives.replicate_to_mesh(v, self.mesh))
         safe_delete(rows)
+        safe_delete_owned(h_own, h_inv)
         return f, waves, paired, (float(odd) if sync_odd else odd)
 
     def closure(self, f, waves, paired: bool):

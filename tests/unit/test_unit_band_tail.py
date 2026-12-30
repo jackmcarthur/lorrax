@@ -2002,6 +2002,28 @@ def test_b2_cross_lane_b1_seams_atom_positions_and_empty_pull(cpu_mesh_1x1, monk
         pot.close()
 
 
+def test_the_fields_of_a_real_q_are_real_rows_beside_a_complex_one(cpu_mesh_2x2):
+    """A group with a complex q has complex matrices for every q.  What reads the fields tells real rows from complex
+    fields by their type: with complex rows at the real q, Sigma_c of silicon (4 x 4 x 4) was 0.28 eV off."""
+    from types import SimpleNamespace
+    from gw import band_tail
+    mesh, n, n_g, rng = cpu_mesh_2x2, 8, 12, np.random.default_rng(6)
+    partner = np.arange(n_g)[::-1].copy()                           # -G - 2q
+    zeta = rng.standard_normal((n, n_g)) + 1j * rng.standard_normal((n, n_g))
+    zeta = 0.5 * (zeta + zeta[:, partner].conj())                   # real functions
+    h_inv, v = rng.standard_normal((n, n)), 1.0 + np.abs(np.arange(n_g) - 0.5 * (n_g - 1))
+    put = lambda x, *spec: jax.device_put(jnp.asarray(x), NamedSharding(mesh, P(*spec)))
+    pot = object.__new__(band_tail.Potentials)
+    pot.mesh, pot.v = mesh, v[None]
+    pot._read = lambda iq: put(zeta[None], None, ("x", "y"), None)
+    pot.waves = lambda iq: (SimpleNamespace(partner=put(partner.astype(np.int32))), True)
+    want = np.asarray(btf.real_rows(jnp.asarray(v * (h_inv @ zeta))))
+    for kind in (np.float64, np.complex128):
+        f, _, paired, odd = pot.make(0, put(h_inv[None].astype(kind), None, "x", "y"), real=True)
+        assert paired and odd < 1e-12 and f.dtype == np.float64
+        np.testing.assert_allclose(np.asarray(f)[0], want, atol=1e-12)
+
+
 @pytest.mark.parametrize("imaginary,kept", [(0.0, np.float64), (1.0e-15, np.float64), (1.0e-9, np.complex128)])
 def test_real_moments_of_the_stored_bands_are_kept_in_float64(cpu_mesh_2x2, monkeypatch, imaginary, kept):
     """All q at once and nothing but rounding in the imaginary parts: half the bytes; else complex as they are."""
