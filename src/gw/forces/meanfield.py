@@ -33,8 +33,8 @@ from jax import lax
 from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import _compute_density_via_qsgw, everywhere, here
-from ..wave_rows import pack_real_pairs, unpack_real_pairs
-from .planewaves import REP, ROWS, Orbitals, _compiled, project_out_rows
+from ..wave_rows import pack_real_pairs, pair_real_rows, real_rows_sharded_program, unpack_real_pairs, unpair_rows
+from .planewaves import REP, ROWS, Orbitals, _compiled, complex_rows, project_out_rows
 
 
 def head_wanted(config) -> bool:
@@ -83,6 +83,65 @@ def _hamiltonian_dense_program(mesh, plan):
             psi, g, live, v, z_dense, pack, kinetic, sphere_tx=plan,
         ).reshape(rows.shape)
     return _compiled(mesh, local, (ROWS, *([REP] * 6)), ROWS)
+
+
+@lru_cache(maxsize=2)
+def _real_projectors_program(mesh):
+    from psp.vnl_ops import assemble_real_z_from_pack
+    return _compiled(mesh, lambda g, live, pack: assemble_real_z_from_pack(g[0], live[0], pack), (REP, REP, REP), REP)
+
+
+@lru_cache(maxsize=2)
+def _real_programs(mesh, plan):
+    """The programs of real functions at Gamma, given by real rows ``(1, n, n_G)`` (:func:`gw.wave_rows.real_rows`).
+
+    ``hamiltonian(rows, kinetic, v, index, partner, projectors, pack)``, ``times(psi, v, index, partner)`` = ``v psi`` as
+    rows and ``density(psi, rows, index, partner)`` = ``2 sum_n psi_n row_n``; ``psi`` ``(1, n, n_r)`` on the grid.  Two
+    functions share a transform.
+    """
+    from lxkit import ordered_psum
+    from psp.vnl_ops import _apply_pack_coupling_rns
+    from runtime.tiles import static_cap_bytes, tile_units
+    n_r = int(np.prod(plan.fft_grid))
+
+    def in_pairs(n: int):
+        pairs = tile_units(16.0 * 6 * n_r, -(-n // 2), balanced=True, cap_bytes=static_cap_bytes(0.05))
+        steps = -(-n // (2 * pairs))
+
+        def cut(a):
+            return jnp.pad(a, ((0, 2 * pairs * steps - n), (0, 0))).reshape(steps, 2 * pairs, a.shape[1])
+        return cut
+
+    def on_grid(x, index, partner):
+        return plan.to_rbox(pair_real_rows(x, partner), index, norm="ortho", compact_index=True)
+
+    def as_rows(z, index, partner):
+        return unpair_rows(plan.from_rbox(z, index, norm="ortho", compact_index=True), partner)
+
+    def hamiltonian(rows, kinetic, v, index, partner, projectors, pack):
+        x, ix, back = rows[0], index[0], partner[0]
+        local_part = lax.map(lambda a: as_rows(on_grid(a, ix, back) * v, ix, back), in_pairs(len(x))(x))
+        on = _apply_pack_coupling_rns((projectors @ x.T)[..., None], pack)[..., 0].real
+        return (x * kinetic[0] + local_part.reshape(-1, x.shape[1])[:len(x)] + on.T @ projectors)[None]
+
+    def times(psi, v, index, partner):
+        x, n = psi[0], int(psi.shape[1])
+
+        def one(a):
+            z = lax.complex(a[0::2], a[1::2]).reshape(-1, *plan.fft_grid)
+            return as_rows(z * v.reshape(plan.fft_grid), index[0], partner[0])
+        return lax.map(one, in_pairs(n)(x)).reshape(-1, index.shape[1])[None, :n]
+
+    def density(psi, rows, index, partner):
+        cut = in_pairs(int(rows.shape[1]))
+
+        def add(total, args):
+            a, x = args
+            z = on_grid(x, index[0], partner[0]).reshape(-1, n_r)
+            return total + jnp.sum(a[0::2] * z.real + a[1::2] * z.imag, axis=0), None
+        return 2.0 * ordered_psum(lax.scan(add, jnp.zeros(n_r), (cut(psi[0]), cut(rows[0])))[0], ("x", "y"))
+    return (_compiled(mesh, hamiltonian, (ROWS, *([REP] * 6)), ROWS), _compiled(mesh, times, (ROWS, *([REP] * 3)), ROWS),
+            _compiled(mesh, density, (ROWS, ROWS, REP, REP), REP))
 
 
 def _merge_ket_pairs(pairs, occupied=None) -> list[tuple]:
@@ -343,6 +402,27 @@ class MeanField:
             else self.to_grid(self.occupied.rows, self.index)
         )
         self.inverse = _inverse_program(prep.mesh)(self.occupied.rows, self.kinetic, self.live)
+        self._projectors = None
+
+    # -- Rows of real functions ------------------------------------------------
+
+    def real(self, rows):
+        """Rows as real ones, half the memory and a quarter of the work in a product, if they are real functions of r."""
+        return real_rows_sharded_program(self.mesh, ROWS)(rows) if self._real_gamma else rows
+
+    def as_complex(self, rows):
+        return rows if jnp.iscomplexobj(rows) else complex_rows(rows, self._partner, self.mesh)
+
+    def real_projectors(self):
+        """All projectors as real rows on every device, or None where they would take more than a quarter of the room."""
+        from lxkit import memory
+        if self._projectors is None:
+            size = 8.0 * int(self.vnl_pack.total_R) * int(self.g.shape[1])
+            room = memory.room_or_none(bucketed=True)
+            if size > 0.25 * float(self.prep.device_budget if room is None else room):
+                return None
+            self._projectors = _real_projectors_program(self.mesh)(self.g, self.live, self.vnl_pack)
+        return self._projectors
 
     def _resolve_vnl_stage_plan(self) -> tuple[bool, int]:
         """Latch dense-Z eligibility and streaming cap once per stage burst (cleared by ``rest()``).
@@ -410,10 +490,10 @@ class MeanField:
     def rest(self) -> None:
         """Delete transient device-only dense ``Z`` cache while keeping compact ``vnl_pack`` resident."""
         from common.host_spill import safe_delete
-        z_dev = getattr(self, "_z_dense_cache", None)
-        self._z_dense_cache = None
+        z_dev, self._z_dense_cache = getattr(self, "_z_dense_cache", None), None
+        z_real, self._projectors = getattr(self, "_projectors", None), None
         self._vnl_stage_plan = None
-        safe_delete(z_dev)
+        safe_delete(z_dev, z_real)
 
     def release(self) -> None:
         """Release transient dense ``Z`` and ``vnl_pack`` device leaves cleanly."""
@@ -430,6 +510,12 @@ class MeanField:
 
     def hamiltonian(self, rows):
         """``H`` on rows, energies as in the WFN."""
+        if not jnp.iscomplexobj(rows):
+            projectors = self.real_projectors()
+            if projectors is None:
+                return self.real(self.hamiltonian(self.as_complex(rows)))
+            return _real_programs(self.mesh, self.plan)[0](
+                rows, self.kinetic, self.v_ks, self.index, self._partner, projectors, self.vnl_pack)
         z_dense = self._get_dense_z()
         if z_dense is not None:
             return _hamiltonian_dense_program(self.mesh, self.plan)(
@@ -447,6 +533,8 @@ class MeanField:
         return self.hamiltonian(rows) - rows * e_dev
 
     def density(self, orbitals: Orbitals, chi) -> np.ndarray:
+        if orbitals is self.occupied and not jnp.iscomplexobj(chi):
+            return np.asarray(here(_real_programs(self.mesh, self.plan)[2](self.psi, chi, self.index, self._partner)))
         left = self.psi if orbitals is self.occupied else orbitals.rows
         return np.asarray(here(self._density(left, chi, self.index)))
 
@@ -490,10 +578,6 @@ class MeanField:
 
     # -- The response -----------------------------------------------------------
 
-    def empty(self, x, *, mirrored_basis=None):
-        """The part of rows outside the occupied states."""
-        return project_out_rows(x, self.occupied.rows, self.mesh, mirrored_basis=mirrored_basis)
-
     def relax(self, rhs, local, xc) -> jax.Array:
         """The orbitals ``z_i`` that carry the response of the occupied ones."""
         from common.host_spill import safe_delete
@@ -503,23 +587,25 @@ class MeanField:
         def feedback(weight, extra=0.0):
             hartree, exchange = self.kernel(weight)
             more = self.kernel(extra, self.replaced_density)[1] if np.any(extra) else 0.0
-            return self.on(self.scale * (hartree + exchange + more), self.occupied)
+            v = self.scale * (hartree + exchange + more)
+            if not self._real_gamma:
+                return self.on(v, self.occupied)
+            v = self.put(np.asarray(v, dtype=np.float64).reshape(-1))
+            return _real_programs(self.mesh, self.plan)[1](self.psi, v, self.index, self._partner)
 
         room = memory.room_or_none(bucketed=True)
         if room is None:
             room = getattr(self.prep, "device_budget", None)
-        mir_occ = _maybe_mirror_rows(self.occupied.rows, self.mesh, room)
+        basis = self.real(self.occupied.rows)
+        mir_occ = _maybe_mirror_rows(basis, self.mesh, room)
+        empty = partial(project_out_rows, basis=basis, mesh=self.mesh, mirrored_basis=mir_occ)
         try:
-            def apply(x):
-                return self.empty(
-                    self.shifted(x, self.occupied) + feedback(self.density(self.occupied, x)),
-                    mirrored_basis=mir_occ,
-                )
             source = feedback(local, xc)
             z, steps = conjugate_gradients(
-                apply, -1.0 * self.empty(source if rhs is None else rhs + source, mirrored_basis=mir_occ),
-                lambda r: self.empty(r * self.inverse, mirrored_basis=mir_occ), self.mesh,
-                what="response of the occupied orbitals")
+                lambda x: empty(self.shifted(x, self.occupied) + feedback(self.density(self.occupied, x))),
+                -1.0 * empty(source if rhs is None else self.real(rhs) + source),
+                lambda r: empty(r * self.inverse), self.mesh, what="response of the occupied orbitals")
+            z = self.as_complex(z)
         finally:
             if mir_occ is not None:
                 safe_delete(mir_occ)

@@ -3143,6 +3143,26 @@ def _build_vnl_dense_z_program(mesh, need_derivs: bool = False):
     return cuda_lhs_jit(mesh, fn, out_shardings=NamedSharding(mesh, rep_spec))
 
 
+def assemble_real_z_from_pack(G_int, live_mask, pack: VNLStreamingPack) -> jax.Array:
+    """The projectors at Gamma as rows of real numbers ``(total_R, n_G)``, in the order of the dense ``Z``.
+
+    Up to ``i^l``, which cancels in ``Z E Z^+``, a projector is a real function of r: ``Re Z - Im Z`` for even ``l`` and
+    ``Re Z + Im Z`` for odd ones are its coefficients in the orthonormal real form of a plane-wave row
+    (:func:`gw.wave_rows.real_rows`).  Inside a program; every rank gets all rows.
+    """
+    g, k = G_int.astype(jnp.int32), jnp.zeros(3, dtype=jnp.float64)
+    mask = jnp.asarray(live_mask, dtype=jnp.float64)
+    gs = _stream_gs_basis(g, k, pack, need_derivs=False)
+    parts = [jnp.zeros((0, int(g.shape[0])), dtype=jnp.float64)]
+    for sp in pack.species:
+        radial = _stream_species_f_real(gs, sp, basis_mode="vnl")[0]                        # (P_sp, n_G)
+        phase = _atom_phase_factors(k, g, gs[0], sp.atom_tau, sp.eigts_x, sp.eigts_y, sp.eigts_z,
+                                    eigts_half=pack.eigts_half, use_eigts=pack.use_eigts) * mask[None, :]
+        sign = jnp.where(sp.proj_l % 2 == 0, -1.0, 1.0)[None, :, None]
+        parts.append(((phase.real[:, None] + sign * phase.imag[:, None]) * radial[None]).reshape(-1, int(g.shape[0])))
+    return jnp.concatenate(parts, axis=0)
+
+
 def build_vnl_dense_z_from_pack(
     G_int,
     k_crys,

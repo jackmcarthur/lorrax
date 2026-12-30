@@ -1753,7 +1753,7 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
     and :func:`_resolve_w_solve_fn` so admission and execution always use the same
     ``dyson_budget``, ``contexts``, ``StagePlan`` / ``memory.room()`` snapshot, and ``q_chunk``."""
     from common.gpu_utils import device_budget_bytes
-    from distrib_la import mesh_platform
+    from distrib_la import mesh_is_faster, mesh_platform
     from lxkit import memory
     ranks = int(mesh_xy.size)
     tier = 2 if int(host_staged_tier) > 0 else 0
@@ -1807,6 +1807,13 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
         from distrib_la import resolve_backend
         resolve_backend("solve_lu", "distributed", mesh_xy, n=int(n), room=room)
     routes = (("local", local_price),) + (() if refused else (("distributed", mesh_price),))
+    if refused is None and tier == 0 and mesh_is_faster("solve_lu", int(stack), int(n), mesh_xy):
+        try:
+            probe()
+        except Exception:                                           # noqa: BLE001 - admit probes again and says why
+            pass
+        else:                                                       # few matrices: whole ones leave ranks idle
+            routes, probe = routes[::-1], None
     route = memory.admit(site, routes, effective_budget, probe=probe)
     if route == "local" and local_price.bytes() > effective_budget:
         raise RuntimeError(f"GATE w_dyson_capacity: {site} has no admitted route; "

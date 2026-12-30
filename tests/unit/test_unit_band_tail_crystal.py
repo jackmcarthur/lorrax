@@ -24,8 +24,8 @@ FIXTURES = Path(__file__).parents[1] / "hsuite"
 
 
 @pytest.mark.parametrize("nspinor", [1, 2])
-def test_projectors_atom_by_atom_give_the_whole_nonlocal_potential(tmp_path, nspinor):
-    """Two species with different numbers of projectors, one atom at a time."""
+def test_projectors_atom_by_atom_give_the_whole_nonlocal_potential(tmp_path, nspinor, monkeypatch, cpu_mesh_1x1):
+    """Two species with different numbers of projectors, one atom at a time; their powers of H0 likewise."""
     from psp.pseudos import load_pseudopotentials
     from psp.vnl_ops import build_dense_E_super, build_vnl_kdata_from_kvec, build_vnl_setup
     for name in ("fixture/H.upf", "fixture_na/Na.upf"):
@@ -47,6 +47,22 @@ def test_projectors_atom_by_atom_give_the_whole_nonlocal_potential(tmp_path, nsp
     z = np.asarray(build_vnl_kdata_from_kvec(np.zeros(3), rows.g, setup).Z) * rows.ramp
     want = np.einsum("xg,stxy,yh->sgth", np.conj(z), np.asarray(build_dense_E_super(setup)), z)
     np.testing.assert_allclose(got, want, atol=1e-12 * np.abs(want).max())
+
+    import runtime.tiles as tiles
+    from gw.band_tail_crystal import own_projector_powers
+    rng = np.random.default_rng(5)
+    v0, index = jnp.asarray(rng.standard_normal((8, 8, 8))), np.stack([rng.permutation(512)[:30] for _ in range(4)])
+
+    def powers(cap):
+        with monkeypatch.context() as mp:
+            mp.setattr(tiles, "static_cap_bytes", lambda *_a, **_k: cap)
+            return own_projector_powers(
+                rows, [0, 1, 2, None], v0, cart=2 * np.pi / a * np.eye(3), t=None, mesh=cpu_mesh_1x1,
+                cells=np.ravel_multi_index(tuple((rows.g % 8).T), (8, 8, 8)),
+                indices=index.astype(np.int32), counts=np.array([30, 28, 30, 0]))
+    for few, together in zip(powers(1), powers(1 << 30)):
+        assert few.shape == together.shape and few.dtype == together.dtype
+        np.testing.assert_allclose(np.asarray(few), np.asarray(together), atol=1e-12 * np.abs(together).max())
 
 
 def test_shares_cover_every_atom_once(monkeypatch):
@@ -142,7 +158,9 @@ def test_orbital_blocks_add_up(cpu_mesh_1x1, width):
     ))
     np.testing.assert_allclose(rho_got.ravel(), rho, rtol=1e-13, atol=1e-13)
 
-    theta, spill, u = blocks.tables([occupation, window], ham, n_at_padded=n_at)
+    theta, spill, values_at = blocks.tables([occupation, window], ham, n_at_padded=n_at)
+    u = np.asarray(values_at.read(0, n_at))
+    assert u.shape == values_at.shape and u.dtype == values_at.dtype
     want, left = jnp.zeros((2, btm.N_LEFT, btm.N_ORB, n_r)), jnp.zeros(2)
     for k in range(2):
         want, left = btm.add_tables(want, left, g[k], jnp.asarray(
@@ -484,8 +502,8 @@ def test_orbital_blocks_and_share_on_2x2_mesh_and_crystal_spill(cpu_mesh_1x1, cp
     np.testing.assert_allclose(np.asarray(t2), np.asarray(t1), atol=1e-12)
     np.testing.assert_allclose(s2, s1, rtol=1e-12)
     # Compare u2 vs u1 by canonical (k, band) slot mapping (b2 shards across 4 devices on band_sphere_spec!).
-    u1_kb = b1.from_slots(np.moveaxis(np.asarray(u1), 2, -1))
-    u2_kb = b2.from_slots(np.moveaxis(np.asarray(u2), 2, -1))
+    u1_kb = b1.from_slots(np.moveaxis(np.asarray(u1.read(0, n_at)), 2, -1))
+    u2_kb = b2.from_slots(np.moveaxis(np.asarray(u2.read(0, n_at)), 2, -1))
     np.testing.assert_allclose(u2_kb, u1_kb, atol=1e-12)
     np.testing.assert_allclose(da2, da1, rtol=1e-12)
     np.testing.assert_allclose(dq2, dq1, rtol=1e-12)
@@ -527,6 +545,100 @@ def test_orbital_blocks_and_share_on_2x2_mesh_and_crystal_spill(cpu_mesh_1x1, cp
     b_g = load_orbital_blocks(wfn_g, np.zeros((1, 16)), mesh=SimpleNamespace(size=4),
                               grid=wfn_g.grid, per_orbital_bytes=1.0)
     assert b_g.width == 4 and b_g.steps == 1
+    # A tile holds a pair of real orbitals, also where the memory of one complex orbital is all a tile may take;
+    # spinors and other k points have no pairs.
+    huge = dict(mesh=SimpleNamespace(size=4), grid=wfn_g.grid, per_orbital_bytes=1.0e12)
+    assert load_orbital_blocks(wfn_g, np.zeros((1, 16)), **huge).width == 2
+    assert load_orbital_blocks(_Wfn(n_k=1, n_b=16, ns=2), np.zeros((1, 16)), **huge).width == 1
+    assert load_orbital_blocks(_Wfn(n_k=2, n_b=16, ns=1), np.zeros((2, 16)), **huge).width == 1
+
+
+def test_orbital_values_by_groups_of_atoms(monkeypatch, cpu_mesh_1x1, cpu_mesh_2x2):
+    """Kernels and states do not depend on how many atoms have their orbital values in memory at once, and the
+    sweep that makes the values holds those of its group once."""
+    import runtime.tiles as tiles
+    from gw import band_tail_orbitals as bto
+    from lxkit import memory as device_memory
+    from runtime.aot_memory import buffer_peak_bytes
+
+    wfn, rng = _Wfn(n_k=2, n_b=12, ns=1, seed=5), np.random.default_rng(6)
+    n_at, n_s, n_beta, n_r = 7, 150, 2, 8**3
+    energy, occupation = np.sort(rng.uniform(-1, 1, (2, 12)), axis=1), rng.uniform(0.1, 1, (2, 12))
+    index = np.stack([rng.permutation(n_r)[:n_s] for _ in range(n_at)]).astype(np.int32)
+    position, beta = rng.uniform(size=(n_at, n_s, 3)), rng.standard_normal((n_at, n_beta, n_s))
+    coupling = rng.standard_normal((n_at, 1, 1, n_beta, n_beta))
+    powers = rng.standard_normal((n_at, 3, 1, 1, 3 * n_beta, 3 * n_beta))
+    own = btm.OwnAtoms(tuple(range(n_at)), index, position, jnp.asarray(rng.standard_normal((n_at, 3 * n_beta, n_s))),
+                       jnp.asarray(powers + np.swapaxes(powers, -1, -2)))
+    cart = 2 * np.pi / 5.0 * np.eye(3)
+    made, memory = {}, {}
+
+    def values(mesh, **caps):
+        ham = btm.Hamiltonian(
+            btm.box_momenta_device(wfn.grid, cart), jnp.asarray(cart),
+            jnp.asarray(np.random.default_rng(7).standard_normal(wfn.grid)),
+            bto.sharded_projectors_from_host(index, position, beta, coupling + np.swapaxes(coupling, -1, -2),
+                                             np.full(n_at, n_s), mesh=mesh))
+        blocks = load_orbital_blocks(wfn, energy, mesh=mesh, grid=wfn.grid, per_orbital_bytes=1.0, **caps)
+        return blocks, blocks.tables([occupation], ham, n_at_padded=n_at)[2]
+
+    # One orbital per step, so that a step is small against the values of all orbitals.
+    blocks, u = values(cpu_mesh_1x1, cap_bytes=1.0)
+    whole = np.asarray(u.read(0, n_at))
+    assert whole.shape == u.shape == (n_at, 2, 24, 1, n_s)
+    build = bto._atom_values_scan_program
+
+    def priced(*key):
+        program = build(*key)
+
+        def run(values_in, *args):
+            price = program.lower(values_in, *args).compile().memory_analysis()
+            memory[values_in.shape[0]] = (values_in.nbytes, buffer_peak_bytes(price))
+            return program(values_in, *args)
+        return run
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bto, "_atom_values_scan_program", priced)
+        for lo, hi in ((0, 2), (2, 4), (5, 7), (0, n_at)):
+            np.testing.assert_allclose(np.asarray(u.read(lo, hi)), whole[lo:hi], rtol=1e-13, atol=1e-13)
+    (few, price_few), (every, price_every) = memory[2], memory[n_at]
+    assert every - few <= price_every - price_few <= 1.3 * (every - few), memory
+    b4, u4 = values(cpu_mesh_2x2)
+    np.testing.assert_allclose(b4.from_slots(np.moveaxis(np.asarray(u4.read(1, 6)), 2, -1)),
+                               blocks.from_slots(np.moveaxis(whole[1:6], 2, -1)), atol=1e-12)
+
+    # The kernels.  24 local functions are too few, 100 are enough; the last atom needs them, whatever group it is in.
+    def kernels(n_group, u_in, block=24, room=None):
+        with monkeypatch.context() as mp:
+            mp.setattr(btm, "_LOCAL_FUNCTIONS", (24, 100))
+            if room is None:
+                mp.setattr(btm, "_atoms_per_group", lambda *_a: n_group)
+            else:
+                mp.setattr(device_memory, "room_or_none", lambda **_k: room)
+            mp.setattr(tiles, "static_cap_bytes", lambda *_a, **_k: 16 * 8 * n_s * block)
+            return btm.sphere_kernels(
+                (blocks.k_crys, blocks.k_of, blocks.per_slot(energy), u_in), own, n_atoms=n_at, n_r=n_r, e_ref=0.5,
+                n_s=n_s, weights=blocks.per_slot(occupation[None]) / 2, band_of=blocks.band_of, tol=1e-6,
+                gathered_index_pos=(index, position))
+
+    want = kernels(n_at, whole)
+    for n_group in (n_at, 3, 1):                            # one group; three with two atoms made twice; seven
+        made[n_group] = kernels(n_group, blocks.tables([occupation], u.ham, n_at_padded=n_at)[2])
+        assert blocks._psi_G is None                        # the reader has freed what it kept on the device
+    # The free memory sets the groups: all atoms beside 24 local functions of each, two atoms beside 100.
+    reader, seen = blocks.tables([occupation], u.ham, n_at_padded=n_at)[2], []
+    read, atom, function = reader.read, 16 * 2 * 24 * n_s, n_at * (8 * n_s + 16 * 2 * 24)
+    reader.read = lambda lo, hi: seen.append((lo, hi)) or read(lo, hi)
+    made["room"] = kernels(None, reader, room=(2.5 * atom + 100 * function + 1.5 * 16 * 8 * n_s * 24) / 0.9)
+    assert seen == [(0, 7), (0, 2), (2, 4), (4, 6), (5, 7)]
+    operator = lambda x: np.einsum("asr,pkarq,atq->pkast", x[0].basis, x[1], x[0].basis)
+    for got in (*made.values(), kernels(3, jnp.asarray(whole))):
+        assert got[2].g.shape == (n_at, 2, 24, 1, 100)
+        for x, y in ((got[0].basis, want[0].basis), (got[1], want[1]), (got[2].g, want[2].g),
+                     (got[2].fold, want[2].fold), (got[3], want[3])):
+            np.testing.assert_allclose(np.asarray(x), np.asarray(y), atol=1e-11 * np.abs(y).max())
+    by_blocks = kernels(3, jnp.asarray(whole), block=5)     # and with five orbitals of an atom at a time
+    np.testing.assert_allclose(operator(by_blocks), operator(want), atol=1e-9 * np.abs(operator(want)).max())
 
 
 def test_crystal_to_host_and_to_device_deduplicate_aliased_arrays(monkeypatch, cpu_mesh_1x1):
@@ -580,7 +692,7 @@ def test_crystal_to_host_and_to_device_deduplicate_aliased_arrays(monkeypatch, c
 
 
 def test_gamma_real_pairing_device_u_host_cache_and_gather_device(monkeypatch, cpu_mesh_1x1, cpu_mesh_2x2):
-    """Verify Gamma real-orbital 2-for-1 pairing, u_on_device, on_device density,
+    """Verify Gamma real-orbital 2-for-1 pairing, values on the atoms, on_device density,
     and _Share.gather_device."""
     from common.collectives import _all_gather_leading_program, all_gather_leading_device
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -639,17 +751,15 @@ def test_gamma_real_pairing_device_u_host_cache_and_gather_device(monkeypatch, c
     rho_ref = np.einsum("b,bxyz->xyz", occ[0], (np.abs(psi_bl[:, 0]) ** 2)) * (2.0 / 12.0)
     np.testing.assert_allclose(rho_got, rho_ref, rtol=1e-13, atol=1e-13)
 
-    th_r, sp_r, u_r_host, da_r, dq_r = b_real.tables(sets, ham, n_at_padded=n_at, return_diag=True, u_on_device=False)
-    th_rd, sp_rd, u_r_dev, da_rd, dq_rd = b_real.tables(sets, ham, n_at_padded=n_at, return_diag=True, u_on_device=True)
-    th_c, sp_c, u_c, da_c, dq_c = b_cplx.tables(sets, ham, n_at_padded=n_at, return_diag=True, u_on_device=False)
-    assert isinstance(u_r_dev, jax.Array) and not jnp.iscomplexobj(u_r_dev)
-    assert isinstance(u_r_host, np.ndarray) and not np.iscomplexobj(u_r_host)
+    th_r, sp_r, u_r, da_r, dq_r = b_real.tables(sets, ham, n_at_padded=n_at, return_diag=True)
+    th_c, sp_c, u_c, da_c, dq_c = b_cplx.tables(sets, ham, n_at_padded=n_at, return_diag=True)
+    u_r, u_c = u_r.read(0, n_at), u_c.read(0, n_at)
+    assert isinstance(u_r, jax.Array) and not jnp.iscomplexobj(u_r) and jnp.iscomplexobj(u_c)
     np.testing.assert_allclose(np.asarray(th_r), np.asarray(th_c), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(sp_r, sp_c, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(da_r, da_c, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(dq_r, dq_c, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(u_r_host, u_c.real, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(np.asarray(u_r_dev), u_r_host, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.asarray(u_r), np.asarray(u_c).real, rtol=1e-12, atol=1e-12)
 
     pull = jnp.asarray(rng.standard_normal((2, btm.N_LEFT, btm.N_ORB, n_r)))
     np.testing.assert_allclose(b_real.values(pull, ham), b_cplx.values(pull, ham), rtol=1e-12, atol=1e-12)
@@ -827,7 +937,7 @@ def test_r3_lane3_table_single_compile_crystal_shared_buf_and_fused_scf(
     for pair_real in (False, True):
         blocks._real_gamma_ok = pair_real
         bto._tables_chunk_scan_program.cache_clear()
-        th, _, _, _, _ = blocks.tables(sets, ham, n_at_padded=n_at, return_diag=True, u_on_device=True)
+        th, _, _, _, _ = blocks.tables(sets, ham, n_at_padded=n_at, return_diag=True)
         jax.block_until_ready(th)
         assert bto._tables_chunk_scan_program.cache_info().currsize == 1
 
@@ -1169,10 +1279,11 @@ def test_arch_pg_sharded_projectors_k_streaming_and_slim_crystal_lifecycle(
         with monkeypatch.context() as mp:
             mp.setattr(bto, "_PROJ_HOIST_CAP_BYTES", cap_proj)
             th_got, sp_got, u_got = b_sh.tables([occ_m], ham_sh, n_at_padded=n_at, k_chunk=1)
+            u_got = u_got.read(0, n_at)
             val_got = b_sh.values(pull_r, ham_sh, k_chunk=1)
         np.testing.assert_allclose(np.asarray(th_got), np.asarray(th_ref), rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(sp_got, sp_ref, rtol=1e-12, atol=1e-12)
-        u_ref_kb = b_ref.from_slots(np.moveaxis(np.asarray(u_ref), 2, -1))
+        u_ref_kb = b_ref.from_slots(np.moveaxis(np.asarray(u_ref.read(0, n_at)), 2, -1))
         u_got_kb = b_sh.from_slots(np.moveaxis(np.asarray(u_got), 2, -1))
         np.testing.assert_allclose(u_got_kb, u_ref_kb, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(val_got, val_ref, rtol=1e-12, atol=1e-12)
@@ -1363,7 +1474,7 @@ def test_two_regime_compressed_tables_streaming_and_reference_parity(cpu_mesh_1x
             # Regime A: fast compressed R-space carry -> 1 G-reduction at end.
             bto._tables_chunk_scan_program.cache_clear()
             bto._tables_chunk_scan_g_program.cache_clear()
-            th_a, sp_a, u_a, da_a, dq_a, lr_a = blocks.tables(
+            th_a, sp_a, _, da_a, dq_a, lr_a = blocks.tables(
                 sets, ham_sh, n_at_padded=n_at, return_diag=True, return_local_res=True,
                 g_grid=g_grid, g_tables=g_tables, alias_free=alias_free,
                 acc_cap_bytes=256 << 20, k_chunk=1,
@@ -1396,8 +1507,8 @@ def test_two_regime_compressed_tables_streaming_and_reference_parity(cpu_mesh_1x
             np.testing.assert_allclose(dq_b, dq_a, rtol=1e-13, atol=1e-13)
             np.testing.assert_allclose(lr_b, lr_a, rtol=1e-13, atol=1e-13)
             np.testing.assert_allclose(lr_a, lr_expected, rtol=1e-13, atol=1e-13)
-            np.testing.assert_allclose(np.asarray(u_b), np.asarray(u_a), rtol=1e-13, atol=1e-13)
-            np.testing.assert_allclose(np.asarray(u_a), np.asarray(u_ref), rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(
+                np.asarray(u_b.read(0, n_at)), np.asarray(u_ref.read(0, n_at)), rtol=1e-13, atol=1e-13)
 
             # End-to-end build_orbital_sets_g parity vs reference (5, 16) OrbitalSetG.
             for tag, th_g in (("regimeA", th_a), ("regimeB", th_b)):

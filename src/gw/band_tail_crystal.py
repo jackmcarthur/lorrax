@@ -23,12 +23,12 @@ from common.units import RYD_TO_EV
 from . import band_tail_fields as btf, band_tail_moments as btm
 from .band_tail_fields import (
     S2ZetaDeviceTables, S2ZetaGrid, ShardedAtoms,
-    build_orbital_sets_g, build_sharded_atoms, choose_plane_blocks,
+    build_orbital_sets_g, build_sharded_atoms,
     is_alias_free_wfn_grid,
 )
 from .band_tail_orbitals import (
-    OrbitalBlocks, ShardedProjectors, load_orbital_blocks, process_world,
-    sharded_projectors_from_own,
+    OrbitalBlocks, ShardedProjectors, _proj_hoist_cap_bytes, build_projector_cover, load_orbital_blocks,
+    process_world, sharded_projectors_from_own,
 )
 from .wave_rows import pad_leading_to_mesh
 
@@ -414,15 +414,12 @@ class Crystal:
 
         atoms_for_spill = self.atoms
         if isinstance(self.atoms, ShardedAtoms):
-            dropped_devs.extend(jax.tree.leaves((self.atoms.cover_sharded, self.atoms.slabs)))
             keep_basis = self.atoms.basis
             if self._wyckoff_basis_reps is not None and keep_basis is not None:
                 if isinstance(keep_basis, jax.Array):
                     dropped_devs.append(keep_basis)
                 keep_basis = None
-            atoms_for_spill = replace(
-                self.atoms, basis=keep_basis, cover_sharded=None, slabs=None, n_r_pad=0, m_cov_full=0,
-            )
+            atoms_for_spill = replace(self.atoms, basis=keep_basis)
 
         ast_in = None if self.atom_states is None else (
             self.atom_states.g, self.atom_states.fold, self.atom_states.c,
@@ -779,6 +776,38 @@ def _resolve_band_tail_k_star(
     )
 
 
+def _kinds(share: _Share, atom_z) -> tuple:
+    """Atoms of one element have projectors of one shape."""
+    return () if atom_z is None else tuple(-1 if a is None else int(atom_z[a]) for a in share.own)
+
+
+def own_projector_powers(rows: _ProjectorRows, own: list, v0, *, cart, cells, t, indices, counts, mesh):
+    """``(b, c)`` of :func:`btm.nonlocal_powers_batch` for this rank's atoms, a few atoms at a time.
+
+    The projectors of one atom on the density sphere are large (0.68 GB in a cell of 368 atoms at 60 Ry), those of
+    all own atoms fill a card on few ranks.  What stays, their values on the atom's own grid points, is 100 times less.
+    """
+    from common.host_spill import safe_delete
+    from runtime.tiles import static_cap_bytes, tile_units
+    partner = btm._inversion_partner(cells, tuple(int(n) for n in v0.shape))
+    # The projectors, their mirror images and one more copy; little else is on the device at this point.
+    width = tile_units(48.0 * rows.n_beta * rows.g.shape[0], len(own),
+                       cap_bytes=static_cap_bytes(0.25, default=512 << 20, ceil=16 << 30), balanced=True)
+    parts = []
+    for lo, hi, skip in btm._equal_chunks(len(own), width):
+        if partner is not None:
+            z, couplings, err = rows.atoms_batch(own[lo:hi], partner=partner)
+            real = float(btm._process_reduce_device(err, mesh, "max")) <= 1.0e-10
+        else:
+            (z, couplings), real = rows.atoms_batch(own[lo:hi]), False
+        made = btm.nonlocal_powers_batch(
+            z, cells, couplings, v0, cart=cart, indices=indices[lo:hi], counts=counts[lo:hi], t=t, z_is_real=real)
+        jax.block_until_ready(made)
+        safe_delete(z)
+        parts.append(tuple(x[skip:] for x in made) if skip else made)
+    return parts[0] if len(parts) == 1 else tuple(jnp.concatenate(x, axis=0) for x in zip(*parts))
+
+
 def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
                       g_cart_dev, mesh, species_list=None, k_star: BandTailKStar | None = None):
     """Build sharded ``O(N_at/P)`` projectors on spheres and this rank's atoms for ``sphere_kernels``."""
@@ -835,18 +864,10 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         counts_own_arr = np.array([0 if a is None else len(idx) for a, (idx, _) in zip(share.own, points)], dtype=np.int32)
 
     t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
-    partner = btm._inversion_partner(cells, grid)
-    if partner is not None:
-        z_batch, couplings, inv_err_dev = rows.atoms_batch(share.own, partner=partner)
-        inv_err = float(btm._process_reduce_device(inv_err_dev, mesh, "max"))
-    else:
-        z_batch, couplings = rows.atoms_batch(share.own)
-        inv_err = 1.0
-    b_own_dev, c_own_dev = btm.nonlocal_powers_batch(
-        z_batch, cells, couplings, v0, cart=cart,
-        indices=indices_own_arr, counts=counts_own_arr, t=t_dev, z_is_real=(inv_err <= 1.0e-10),
-    )
-    own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
+    b_own_dev, c_own_dev = own_projector_powers(
+        rows, share.own, v0, cart=cart, cells=cells, t=t_dev,
+        indices=indices_own_arr, counts=counts_own_arr, mesh=mesh)
+    own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev, _kinds(share, atom_z))
 
     if index_host is None:
         # Pack (index, pos, counts) into ONE rank-ordered all-gather instead of 4 separate collectives.
@@ -881,7 +902,11 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         indices_own_arr, pos_own_arr, beta_own_dev, coup_own, counts_own_arr,
         n_atoms=share.n_atoms, mesh=mesh, couplings_is_real=couplings_is_real,
     )
-    max_overlap = _max_atom_projector_overlap_sharded(projectors, index_host, counts_all, n_r, mesh)
+    cover = build_projector_cover(index_host, counts_all, n_r)
+    if cover is not None:                           # once, for all sweeps over the orbitals
+        projectors = replace(projectors, cover=everywhere(cover, mesh))
+    max_overlap = _max_atom_projector_overlap_sharded(
+        projectors, index_host, counts_all, n_r, mesh, cover_host=cover)
     if max_overlap > _ATOM_OVERLAP_WARN:
         log.warning(
             "nonlocal projector spheres of neighboring atoms overlap; cross-atom V_a V_b "
@@ -920,6 +945,7 @@ def _max_atom_projector_overlap_sharded(
     counts_all: np.ndarray,
     n_r: int,
     mesh,
+    cover_host: np.ndarray | None = None,
 ) -> float:
     """Exact ``max_{a < b} ||<beta_a|beta_b>||_2`` without persistent ``beta`` replication."""
     from common.collectives import all_gather_leading_device, gather_to_host
@@ -940,10 +966,10 @@ def _max_atom_projector_overlap_sharded(
     if not bool(np.any(pts_s[1:] == pts_s[:-1])):
         return 0.0
 
-    # When total beta fits <= 64 MiB, temporarily gather beta once and delegate to btm's exact routine.
-    total_beta_bytes = int(proj.beta.nbytes)
-    if total_beta_bytes <= (64 << 20):
-        cov_h = btm.cover_table(index_host[:n_at], counts_all[:n_at], n_r)
+    # A beta that the sweeps hold whole is gathered here too, for btm's exact routine.  The loop over points
+    # below runs in Python: seconds for some hundred atoms.
+    if int(proj.beta.nbytes) <= _proj_hoist_cap_bytes():
+        cov_h = btm.cover_table(index_host[:n_at], counts_all[:n_at], n_r) if cover_host is None else cover_host
         if int(mesh.size) == 1:
             beta_tmp = proj.beta[:n_at]
             owns = False
@@ -1078,13 +1104,12 @@ def shard_atoms_and_sphere_kernels(
     weights,
     unit: float,
     tol: float,
+    orbital_tol: float | None = None,
     band_of,
     index_host,
     pos_host,
     counts_all,
     grid: tuple[int, int, int],
-    n_sets: int,
-    g_axis: int,
     mesh_xy,
     k_star: BandTailKStar | None = None,
     gather_wyckoff_reps: bool = True,
@@ -1122,7 +1147,7 @@ def shard_atoms_and_sphere_kernels(
         orbitals, own, n_atoms=share.n_atoms, n_r=n_r, e_ref=e_ref,
         n_s=int(own.index.shape[1]),
         weights=weights,
-        unit=unit, tol=float(tol),
+        unit=unit, tol=float(tol), orbital_tol=orbital_tol,
         gather=share.gather, gather_device=_keep_sharded_atoms,
         band_of=band_of, gathered_index_pos=(index_host, pos_host), mesh=mesh_xy,
         sym_spheres=(None if k_star is None else k_star.sym_spheres),
@@ -1136,12 +1161,8 @@ def shard_atoms_and_sphere_kernels(
         basis_sh = _shard_atoms_np(basis.basis)
         k_sh = _shard_atoms_np(np.moveaxis(np.asarray(kernels_unused, dtype=np.float64), 2, 0))
         safe_delete(basis.basis, kernels_unused)
-    ax_pg, n_pg_est, n_blk_est = choose_plane_blocks(grid, int(n_sets), axis=g_axis)
     atoms_sh = build_sharded_atoms(
-        index_host, basis_sh, counts_all, mesh_xy,
-        grid=grid, n_atoms=share.n_atoms, axis=ax_pg,
-        n_blk=n_blk_est, n_pg=n_pg_est, basis_is_sharded=True,
-    )
+        index_host, basis_sh, counts_all, mesh_xy, grid=grid, n_atoms=share.n_atoms, basis_is_sharded=True)
     wyckoff_basis_reps = None
     if gather_wyckoff_reps and k_star is not None and k_star.orbits is not None and len(k_star.orbits.reps) > 0:
         reps_dev = device_put_process_local(
@@ -1153,12 +1174,14 @@ def shard_atoms_and_sphere_kernels(
 
 
 def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None,
-                  kernel_tol: float = _KERNEL_TOL) -> Crystal:
+                  kernel_tol: float = _KERNEL_TOL, orbital_tol: float | None = None) -> Crystal:
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
 
-    ``kernel_tol``: relative orbital weight the atomic bases may drop.  Moments are off by about as
+    ``kernel_tol``: relative size of what the atomic bases may drop of the kernels.  ``orbital_tol``: weight of the
+    orbitals that the local functions behind them may leave out, ``kernel_tol`` if None.  Moments are off by about as
     much, their derivatives by its square root.
     """
+    orbital_tol = float(kernel_tol if orbital_tol is None else orbital_tol)
     from common.host_spill import safe_delete
     from file_io.qe_save_reader import dft_sys_dim
     from psp.dft_scalars import spin_degeneracy_factor
@@ -1275,8 +1298,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
 
     table, spill, u, diag_abs, diag_sq, local_res_arr = blocks.tables(
         sets_use, ham, n_at_padded=n_padded, return_diag=True, return_local_res=True,
-        u_on_device=True, nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables,
-        alias_free=alias_free, k_chunk=k_chunk)
+        nk_norm=nk_norm, g_grid=g_grid, g_tables=g_tables, alias_free=alias_free, k_chunk=k_chunk)
     if need_spatial_sym:
         from symmetry_maps import symmetrize_band_tail_theta_g
         table_sym = symmetrize_band_tail_theta_g(
@@ -1285,8 +1307,8 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         if table_sym is not table:
             safe_delete(table)
         table = table_sym
-    # Release resident psi_G right after tables() finishes so HBM is freed for sphere_kernels & W!
-    blocks.release_device_cache()
+    if share is None:
+        blocks.release_device_cache()               # else after sphere_kernels, which sweeps over psi_G again
     timing.stage_wait(table)
     laps.append(time.monotonic())
 
@@ -1296,19 +1318,19 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = shard_atoms_and_sphere_kernels(
             orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=levels.top_ry,
             weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
-            unit=levels.edge_ry, tol=kernel_tol, band_of=blocks.band_of,
+            unit=levels.edge_ry, tol=kernel_tol, orbital_tol=orbital_tol, band_of=blocks.band_of,
             index_host=index_host, pos_host=pos_host, counts_all=counts_all,
-            grid=grid, n_sets=len(levels.sets), g_axis=g_grid.axis,
+            grid=grid,
             mesh_xy=mesh_xy, k_star=k_star, gather_wyckoff_reps=True,
         )
         del u, orbitals
         receipt.update(sphere_rank=int(atoms_sh.rank), orbital_weight_left_out=left_out)
-        if not left_out <= 10.0 * kernel_tol:
+        if not left_out <= 10.0 * orbital_tol:
             raise ValueError(
                 f"GATE w_band_tail_orbitals: got: {left_out:.1e} of the orbital weight on a "
-                f"projector sphere left out; want: below {10.0 * kernel_tol:g}; why: the local "
-                "basis is too small for these orbitals; fix: add a larger set to "
-                "band_tail_moments._SIZES.")
+                f"projector sphere left out; want: below {10.0 * orbital_tol:g}; why: the local "
+                "functions are too few for these orbitals; fix: add a larger number to "
+                "band_tail_moments._LOCAL_FUNCTIONS.")
     laps.append(time.monotonic())
 
     # <psi | H - eps | psi> = 0 state by state; its sum and per-band RMS must vanish.
