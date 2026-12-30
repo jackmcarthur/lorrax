@@ -1,6 +1,7 @@
 """From the deck to the force files: the weights of the carriers, the two energies, the output."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 import time
@@ -157,10 +158,11 @@ def _normalize_weights_array(
 
 def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> tuple:
     """``(p (n_k, n), its name)`` in the order ``k_crys`` of the full zone, even among degenerate bands."""
-    from file_io.commit_state import open_h5_settled, rank0_read_payload
+    from file_io.commit_state import assert_committed, open_h5_settled, rank0_read_payload
 
     def read():
         with open_h5_settled(path, "r") as f:
+            assert_committed(f, path=path)
             if "exciton_data" in f:
                 if f["exciton_header"].attrs.get("transition_basis", "") == "qp_rotations":
                     raise ValueError(
@@ -197,10 +199,11 @@ def read_weights(path: str, state: int, *, n_occ: int, k_crys, energy, mesh) -> 
 def _probe_density_file(path: str, *, mesh) -> tuple[str, Any]:
     """Rank-0-broadcast probe distinguishing multi-state ``/states/<label>/density``, ``eigenvectors.h5``, and single."""
     import h5py
-    from file_io.commit_state import open_h5_settled, rank0_read_payload
+    from file_io.commit_state import assert_committed, open_h5_settled, rank0_read_payload
 
     def _read():
         with open_h5_settled(path, "r") as f:
+            assert_committed(f, path=path)
             if "states" in f and isinstance(f["states"], h5py.Group) and "density" not in f and "exciton_data" not in f:
                 root_k = np.asarray(f["kpts"][()]) if "kpts" in f else None
                 entries = []
@@ -223,6 +226,37 @@ def _probe_density_file(path: str, *, mesh) -> tuple[str, Any]:
             return ("single", None)
 
     return rank0_read_payload(path, stage="forces.density.probe", read=_read, mesh=mesh)
+
+
+def _disambiguate_file_stems(raw_files: Sequence[str]) -> list[str]:
+    """Disambiguate colliding file stems across ``multi_file`` via parent directory or 1-based index."""
+    stems = [Path(f).stem for f in raw_files]
+    stem_counts = Counter(stems)
+    cands: list[str] = []
+    for idx, (raw_f, stem) in enumerate(zip(raw_files, stems)):
+        if stem_counts[stem] == 1:
+            cands.append(stem)
+        else:
+            parent = Path(raw_f).parent.name
+            if parent and parent not in (".", ".."):
+                cands.append(f"{parent}_{stem}")
+            else:
+                cands.append(f"{stem}_{idx + 1}")
+    cand_counts = Counter(cands)
+    out: list[str] = []
+    used: set[str] = set()
+    for idx, (stem, cand) in enumerate(zip(stems, cands)):
+        chosen = cand
+        if cand_counts[cand] > 1 and stem_counts[stem] > 1:
+            chosen = f"{stem}_{idx + 1}"
+        if chosen in used:
+            suffix = idx + 1
+            while f"{stem}_{suffix}" in used:
+                suffix += 1
+            chosen = f"{stem}_{suffix}"
+        used.add(chosen)
+        out.append(chosen)
+    return out
 
 
 def resolve_state_specs(config, wfns, wfn, meta, sym, *, mesh_xy) -> list[ForceStateSpec]:
@@ -262,16 +296,24 @@ def resolve_state_specs(config, wfns, wfn, meta, sym, *, mesh_xy) -> list[ForceS
     specs: list[ForceStateSpec] = []
     seen_names: list[str] = []
     multi_file = len(raw_files) > 1
+    file_stems = _disambiguate_file_stems(raw_files)
 
     from file_io.commit_state import agreed_path_exists
 
-    for raw_f in raw_files:
+    for raw_f, stem in zip(raw_files, file_stems):
         path = str(base / raw_f)
         if agreed_path_exists(path, is_file=True, mesh=mesh_xy):
             kind_tag, payload = _probe_density_file(path, mesh=mesh_xy)
         else:
             kind_tag, payload = "single", None
-        stem = Path(raw_f).stem
+        if kind_tag != "eigenvectors" and len(raw_states) > 1:
+            raise ValueError(
+                f"GATE forces_values: got: gw_density_state = {list(raw_states)} with non-eigenvectors "
+                f"file {raw_f!r} (kind={kind_tag}); want: a single default state for density / "
+                "exciton_gradient / multi-state HDF5 files; why: gw_density_state indexes eigenvectors.h5 "
+                "roots only and extra states would otherwise be ignored; "
+                "fix: remove extra gw_density_state entries or supply an eigenvectors.h5 file."
+            )
         if kind_tag == "multi_states":
             for lbl, p_raw, k_raw, desc in payload:
                 clean = sanitize_state_name(lbl, allow_rpa=False, existing=seen_names)
@@ -371,36 +413,61 @@ def _spec_max_depth(spec: ForceStateSpec, energy: np.ndarray, gap: float) -> flo
     ))
 
 
-def _snapshot_receipt(receipt: dict) -> tuple[int, int, int]:
+def _snapshot_receipt(receipt: dict) -> tuple[int, int, int, int]:
+    above = receipt.get("steps_above")
+    n_above = len(above) if isinstance(above, (list, tuple)) else (1 if "steps_above" in receipt else 0)
     return (
         len(receipt.get("response_steps", ())),
         len(receipt.get("steps_border", ())),
         len(receipt.get("closure_error", ())),
+        n_above,
     )
 
 
 def _extract_state_diag(
-    receipt: dict, before: tuple[int, int, int], *, wall_s: float, include_above: bool = False,
+    receipt: dict,
+    before: tuple[int, ...],
+    *,
+    after: tuple[int, ...] | None = None,
+    resp_slice: tuple[int, int] | None = None,
+    wall_s: float,
+    include_above: bool = False,
 ) -> dict[str, Any]:
-    r0, b0, c0 = before
+    r0, b0, c0 = before[0], before[1], before[2]
+    a0 = before[3] if len(before) > 3 else 0
+    r1 = after[0] if after is not None else None
+    b1 = after[1] if after is not None else None
+    c1 = after[2] if after is not None else None
+    a1 = (after[3] if len(after) > 3 else None) if after is not None else None
+    rs0, rs1 = (r0, r1) if resp_slice is None else resp_slice
     diag: dict[str, Any] = {"wall_s": float(wall_s)}
-    resp_steps = receipt.get("response_steps", ())[r0:]
-    resp_res = receipt.get("response_residuals", ())[r0:]
+    resp_steps = receipt.get("response_steps", ())[rs0:rs1]
+    resp_res = receipt.get("response_residuals", ())[rs0:rs1]
     if resp_steps:
         diag["cg_response_steps"] = int(sum(int(s) for s in resp_steps))
     if resp_res:
         diag["cg_response_residual"] = float(max(float(r) for r in resp_res))
-    bord_steps = receipt.get("steps_border", ())[b0:]
-    bord_res = receipt.get("border_residuals", ())[b0:]
+    bord_steps = receipt.get("steps_border", ())[b0:b1]
+    bord_res = receipt.get("border_residuals", ())[b0:b1]
     if bord_steps:
         diag["cg_border_steps"] = int(sum(int(s) for s in bord_steps))
     if bord_res:
         diag["cg_border_residual"] = float(max(float(r) for r in bord_res))
     if include_above and "steps_above" in receipt:
-        diag["cg_above_steps"] = int(receipt["steps_above"])
-        if "above_residual" in receipt:
-            diag["cg_above_residual"] = float(receipt["above_residual"])
-    clos_errs = receipt.get("closure_error", ())[c0:]
+        raw_above = receipt["steps_above"]
+        if isinstance(raw_above, (list, tuple)):
+            ab_steps = raw_above[a0:a1]
+            if ab_steps:
+                diag["cg_above_steps"] = int(sum(int(s) for s in ab_steps))
+            raw_ares = receipt.get("above_residual", ())
+            ab_res = raw_ares[a0:a1] if isinstance(raw_ares, (list, tuple)) else ()
+            if ab_res:
+                diag["cg_above_residual"] = float(max(float(r) for r in ab_res))
+        else:
+            diag["cg_above_steps"] = int(raw_above)
+            if "above_residual" in receipt:
+                diag["cg_above_residual"] = float(receipt["above_residual"])
+    clos_errs = receipt.get("closure_error", ())[c0:c1]
     if clos_errs:
         diag["closure_error"] = float(max(float(e) for e in clos_errs))
     return diag
@@ -492,6 +559,7 @@ class ForceSession:
         frequencies: int = 0,
         return_handoff: bool = False,
         handoff_defer_frame: bool = False,
+        allow_dynamic_states: bool = False,
     ):
         self.wfns, self.wfn, self.meta, self.config = wfns, wfn, meta, config
         self.sym, self.V_q, self.zeta_source, self.mesh_xy = sym, V_q, zeta_source, mesh_xy
@@ -500,6 +568,8 @@ class ForceSession:
         self.frequencies = int(frequencies)
         self.return_handoff = bool(return_handoff)
         self.handoff_defer_frame = bool(handoff_defer_frame)
+        self.allow_dynamic_states = bool(allow_dynamic_states)
+        self._carrier_reuse_enabled = False
         self.prep = None
         self.work = None
         self.note = ""
@@ -511,11 +581,13 @@ class ForceSession:
 
         first_spec = self.specs[0] if self.specs else None
         multi_state = len(self.specs) > 1
+        keep_reuse = bool(multi_state or self.allow_dynamic_states)
+        self._carrier_reuse_enabled = keep_reuse
         prep_kw: dict[str, Any] = {}
         if self.return_handoff:
             prep_kw["keep_handoff"] = True
             prep_kw["handoff_defer_frame"] = bool(self.handoff_defer_frame)
-        if multi_state:
+        if keep_reuse:
             prep_kw["keep_carrier_reuse"] = True
         try:
             self.prep = _prep_mod.Preparation(
@@ -568,7 +640,10 @@ class ForceSession:
         return found, parts
 
     def _record_rpa(
-        self, e_c: float, rpa_slope, *, t0: float, snap: tuple[int, int, int],
+        self, e_c: float, rpa_slope, *, t0: float, snap: tuple[int, ...],
+        snap_after: tuple[int, ...] | None = None,
+        resp_start: int | None = None,
+        extra_wall_s: float = 0.0,
     ) -> dict[str, Any]:
         from file_io.forces_output import ForceStateRecord
         from . import energies as _energies
@@ -579,9 +654,12 @@ class ForceSession:
         g_ex, p_ex = self._gradient("force of E_x - E_xc", ex_slope, symmetrize=True)
         del ex_slope
         g_tot = g_corr + g_ex
-        wall_s = time.monotonic() - t0
+        wall_s = float(extra_wall_s) + (time.monotonic() - t0)
         receipt = self.prep.receipt
-        diag = _extract_state_diag(receipt, snap, wall_s=wall_s, include_above=False)
+        resp_slice = None if resp_start is None else (resp_start, len(receipt.get("response_steps", ())))
+        diag = _extract_state_diag(
+            receipt, snap, after=snap_after, resp_slice=resp_slice, wall_s=wall_s, include_above=False,
+        )
         comps = {
             "exchange_minus_xc": -g_ex,
             "rpa_correlation": -g_corr,
@@ -631,7 +709,10 @@ class ForceSession:
 
     def _record_carrier(
         self, spec: ForceStateSpec, parts: dict[str, float], carrier_slope, *,
-        t0: float, snap: tuple[int, int, int],
+        t0: float, snap: tuple[int, ...],
+        snap_after: tuple[int, ...] | None = None,
+        resp_start: int | None = None,
+        extra_wall_s: float = 0.0,
     ) -> dict[str, Any]:
         from file_io.forces_output import ForceStateRecord
 
@@ -647,9 +728,12 @@ class ForceSession:
                             "eqp_corrections = eqp0.dat")
         g_car, f_parts = self._gradient("force of the carriers", carrier_slope, symmetrize=False)
         del carrier_slope
-        wall_s = time.monotonic() - t0
+        wall_s = float(extra_wall_s) + (time.monotonic() - t0)
         receipt = self.prep.receipt
-        diag = _extract_state_diag(receipt, snap, wall_s=wall_s, include_above=True)
+        resp_slice = None if resp_start is None else (resp_start, len(receipt.get("response_steps", ())))
+        diag = _extract_state_diag(
+            receipt, snap, after=snap_after, resp_slice=resp_slice, wall_s=wall_s, include_above=True,
+        )
         comps: dict[str, np.ndarray] = {}
         identities: list[str] = []
         if f_parts:
@@ -719,20 +803,61 @@ class ForceSession:
 
     def run_rpa_and_first(self, spec0: ForceStateSpec, *, broadening: float) -> tuple[dict[str, Any], dict[str, Any]]:
         from . import energies as _energies
-        t0 = time.monotonic()
-        snap_rpa = _snapshot_receipt(self.prep.receipt)
+        t_start = time.monotonic()
+        snap_start = _snapshot_receipt(self.prep.receipt)
+        diag_slices: dict[str, Any] = {}
         (e_c, rpa_slope), (parts, carrier_slope) = _energies.rpa_and_carrier_energies(
-            self.work, broadening=broadening, kernel=spec0.kernel)
-        rpa_res = self._record_rpa(e_c, rpa_slope, t0=t0, snap=snap_rpa)
+            self.work, broadening=broadening, kernel=spec0.kernel, diag_slices=diag_slices,
+        )
+        if "rpa" in diag_slices and "car" in diag_slices:
+            shared_s = float(diag_slices.get("shared_wall_s", 0.0))
+            rpa_before, rpa_after, rpa_fin_s = diag_slices["rpa"]
+            car_before, car_after, car_fin_s = diag_slices["car"]
+
+            t_rpa0 = time.monotonic()
+            rpa_resp0 = len(self.prep.receipt.get("response_steps", ()))
+            rpa_res = self._record_rpa(
+                e_c, rpa_slope, t0=t_rpa0, snap=rpa_before,
+                snap_after=rpa_after, resp_start=rpa_resp0, extra_wall_s=0.5 * shared_s + rpa_fin_s,
+            )
+            t_car0 = time.monotonic()
+            car_resp0 = len(self.prep.receipt.get("response_steps", ()))
+            car_res = self._record_carrier(
+                spec0, parts, carrier_slope, t0=t_car0, snap=car_before,
+                snap_after=car_after, resp_start=car_resp0, extra_wall_s=0.5 * shared_s + car_fin_s,
+            )
+            return rpa_res, car_res
+        rpa_res = self._record_rpa(e_c, rpa_slope, t0=t_start, snap=snap_start)
         snap_car = _snapshot_receipt(self.prep.receipt)
         car_res = self._record_carrier(spec0, parts, carrier_slope, t0=time.monotonic(), snap=snap_car)
         return rpa_res, car_res
 
     def run_state(self, spec: ForceStateSpec, *, broadening: float, is_first: bool = False) -> dict[str, Any]:
         from . import energies as _energies
+        from .preparation import Joined
+        from .quadrature import N_POWERS
         t0 = time.monotonic()
         if not is_first:
+            if not (self._carrier_reuse_enabled or bool(getattr(self.prep, "_keep_carrier_reuse", False))):
+                raise ValueError(
+                    "GATE forces_carrier_reuse: got: ForceSession.run_state(..., is_first=False) "
+                    "without carrier reuse enabled; want: len(specs) > 1 or allow_dynamic_states=True; "
+                    "why: reusing Preparation across states requires keep_carrier_reuse=True at init; "
+                    "fix: pass all specs to ForceSession(..., specs=...) or set allow_dynamic_states=True."
+                )
+            if self.work is not None and hasattr(self.work.closure, "clear_dual_reuse"):
+                self.work.closure.clear_dual_reuse()
+            old_stored = getattr(self.prep, "stored", None)
             self.prep.update_carriers(spec.carriers, states=spec.states)
+            if (
+                self.work is not None
+                and isinstance(getattr(self.work, "chi", None), Joined)
+                and (
+                    self.prep.stored is not old_stored
+                    or self.work.chi.parts[1] is not self.prep.stored
+                )
+            ):
+                self.work.chi = Joined(self.work.chi.parts[0], self.prep.stored, N_POWERS)
         snap = _snapshot_receipt(self.prep.receipt)
         parts, carrier_slope = _energies.carrier_energy(self.work, broadening=broadening, kernel=spec.kernel)
         return self._record_carrier(spec, parts, carrier_slope, t0=t0, snap=snap)

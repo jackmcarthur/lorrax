@@ -779,14 +779,15 @@ def _check_core_xc(config, wfn, mesh_xy, print0) -> None:
         read=lambda: read_kin_ion_provenance(path).get(CORE_XC_ATTR),
         mesh=mesh_xy,
     )
+    stored_str = stored.decode() if isinstance(stored, bytes) else stored
     named = "nlcc" in config.raw_input_keys
-    wrong = core_xc_mismatch(stored, config.nlcc, named, elements)
+    wrong = core_xc_mismatch(stored_str, config.nlcc, named, elements)
     if wrong:
         raise ValueError(
             f"GATE kin_ion_nlcc: got: {path}: {wrong}; want: a file that fits nlcc = {str(config.nlcc).lower()}; why: "
             "the xc between the valence electrons and the core charge is in this file or nowhere; fix: rewrite the file "
             f"from this deck (lorrax onebody), or set nlcc = {str(not config.nlcc).lower()} to keep its energies.")
-    if config.nlcc and stored == CORE_XC_NOT_AVAILABLE:
+    if config.nlcc and stored_str == CORE_XC_NOT_AVAILABLE:
         print0("  WARNING: the energies leave out the xc between the valence electrons and the core charge of the "
                "pseudopotentials (nlcc), which is rebuilt for nonmagnetic PBE only")
 
@@ -2751,8 +2752,12 @@ def _forces_file_rows(*, args, config, input_dir, tensors_filename, report):
                 "written" if os.path.exists(rpa_path) else "absent",
                 rpa_path,
             ))
+        has_density_cfg = bool(
+            forces_cfg is not None
+            and (getattr(forces_cfg, "density_file", "") or getattr(forces_cfg, "density_files", ()))
+        )
         dens_path = os.path.join(base_dir, "gw_density_forces.dat")
-        if (forces_cfg is not None and bool(getattr(forces_cfg, "density_file", ""))) or os.path.exists(dens_path):
+        if has_density_cfg or os.path.exists(dens_path):
             rows.append((
                 "GW carrier/exciton forces",
                 "written" if os.path.exists(dens_path) else "absent",
@@ -2761,7 +2766,7 @@ def _forces_file_rows(*, args, config, input_dir, tensors_filename, report):
         forces_h5_path = os.path.join(base_dir, "forces.h5")
         if (
             forces_cfg is not None
-            and (bool(getattr(forces_cfg, "rpa", False)) or bool(getattr(forces_cfg, "density_file", "")))
+            and (bool(getattr(forces_cfg, "rpa", False)) or has_density_cfg)
         ) or os.path.exists(forces_h5_path):
             rows.append((
                 "Structured forces (HDF5)",

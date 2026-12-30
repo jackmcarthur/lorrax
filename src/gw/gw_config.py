@@ -919,6 +919,11 @@ def refuse_unsupported_forces(config) -> None:
             f"GATE forces_values: got: gw_density_state = {all_states if len(all_states) > 1 else group.density_state}, "
             f"force_frequencies = {group.frequencies}; want: at least 1 and 0; why: excitons count from 1, and 0 takes "
             "as many frequencies as the gap needs; fix: raise them.")
+    if len({int(s) for s in all_states}) != len(all_states):
+        raise ValueError(
+            f"GATE forces_values: got: duplicate entries in gw_density_state = {list(all_states)}; "
+            "want: unique positive exciton state indices >= 1; why: duplicate states would run redundant "
+            "force evaluations and collide in /states; fix: remove duplicate state indices.")
     sys_dim = getattr(config, "sys_dim", None)
     if sys_dim not in (2, 3):
         raise ValueError(
@@ -2997,6 +3002,8 @@ def _assemble_input_config(
     _qpsolver_raw = str(params["qp_solver"] or "auto").strip().lower()
     _restart_mode = RestartMode(str(params.get("_restart_mode", RestartMode.OFF.value)))
     _do_preproc = bool(params.get("do_preprocessing", False)) or (_restart_mode is RestartMode.DO_PREPROCESSING)
+    _density_files = _parse_density_files(params["gw_density_file"])
+    _density_states = _parse_density_states(params["gw_density_state"])
     resolved = cls(
         nval=None if params["nval"] is None else int(params["nval"]),
         ncond=None if params["ncond"] is None else int(params["ncond"]),
@@ -3056,17 +3063,13 @@ def _assemble_input_config(
         bse=bse,
         forces=ForcesConfig(
             rpa=bool(params["rpa_forces"]),
-            density_file=(
-                _parse_density_files(params["gw_density_file"])[0]
-                if len(_parse_density_files(params["gw_density_file"])) == 1
-                else ", ".join(_parse_density_files(params["gw_density_file"]))
-            ),
-            density_state=int(_parse_density_states(params["gw_density_state"])[0]),
+            density_file=(_density_files[0] if len(_density_files) == 1 else ", ".join(_density_files)),
+            density_state=int(_density_states[0]),
             frequencies=int(params["force_frequencies"]),
             energy_pseudos=str(params["energy_pseudo_dir"] or "").strip(),
             only=bool(params["forces_only"]),
-            density_files=_parse_density_files(params["gw_density_file"]),
-            density_states=_parse_density_states(params["gw_density_state"])),
+            density_files=_density_files,
+            density_states=_density_states),
         level_shift=str(params["level_shift"] or "").strip(),
         kpoints_crystal_b=params.get("kpoints_crystal_b"),
         input_dir=input_dir,
@@ -4994,6 +4997,10 @@ class ForcesConfig:
     def __post_init__(self) -> None:
         if not self.density_files and self.density_file:
             object.__setattr__(self, "density_files", _parse_density_files(self.density_file))
+        elif self.density_files and not self.density_file:
+            files = _parse_density_files(self.density_files)
+            object.__setattr__(self, "density_files", files)
+            object.__setattr__(self, "density_file", files[0] if len(files) == 1 else ", ".join(files))
         if not self.density_states:
             object.__setattr__(self, "density_states", (int(self.density_state),))
 

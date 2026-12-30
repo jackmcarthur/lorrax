@@ -812,6 +812,11 @@ def flatten_gw_bse_toml(
         if isinstance(raw_df, str):
             val_df = raw_df
         elif isinstance(raw_df, (list, tuple)):
+            if not raw_df:
+                raise ValueError(
+                    f"GATE toml_invalid_value: [gw] gw_density_file = {raw_df!r}; "
+                    "want a path string or a non-empty list of non-empty path strings."
+                )
             parts_df: list[str] = []
             for item in raw_df:
                 if not isinstance(item, str) or not item.strip():

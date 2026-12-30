@@ -1523,17 +1523,31 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                     k_star = replace(k_star, orbits=orbits, sym_spheres=sym_spheres)
                 receipt.update(found)
             if keep_ground_cache:
-                own_host = (
-                    btm.OwnAtoms(
+                if keep_own_atoms and own is not None:
+                    b_host_own = (
+                        proj_cache["b_own_host"]
+                        if (proj_cache and "b_own_host" in proj_cache and not jnp.iscomplexobj(own.b))
+                        else np.asarray(own.b)
+                    )
+                    c_host_own = (
+                        proj_cache["c_own_host"]
+                        if (
+                            proj_cache
+                            and "c_own_host" in proj_cache
+                            and tuple(proj_cache["c_own_host"].shape) == tuple(own.c.shape)
+                            and int(own.c.shape[2]) == 1
+                        )
+                        else np.asarray(own.c)
+                    )
+                    own_host = btm.OwnAtoms(
                         own.numbers,
                         np.array(own.index, dtype=np.int32, copy=True),
                         np.array(own.position, dtype=np.float64, copy=True),
-                        np.asarray(own.b),
-                        np.asarray(own.c),
+                        b_host_own,
+                        c_host_own,
                     )
-                    if (keep_own_atoms and own is not None)
-                    else None
-                )
+                else:
+                    own_host = None
                 ground_cache = ForceGroundCache(
                     species_list=list(species_list),
                     slab=bool(slab),

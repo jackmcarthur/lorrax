@@ -6,7 +6,7 @@ basis/band-tail provenance, canonical forces (``F = -dE/dR`` in ``Ry/bohr`` and
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -166,8 +166,10 @@ class ForceSystem:
         blat = float(getattr(wfn, "blat", 1.0))
         bvec = getattr(wfn, "bvec", None)
         recip = (blat * np.asarray(bvec, dtype=np.float64)) if bvec is not None else None
-        atom_crys = np.asarray(getattr(wfn, "atom_crys", np.zeros((0, 3))), dtype=np.float64)
-        atom_z = np.asarray(getattr(wfn, "atom_types", np.zeros((0,), dtype=np.int32)), dtype=np.int32)
+        raw_crys = getattr(wfn, "atom_crys", None)
+        atom_crys = np.zeros((0, 3), dtype=np.float64) if raw_crys is None else np.asarray(raw_crys, dtype=np.float64)
+        raw_types = getattr(wfn, "atom_types", None)
+        atom_z = np.zeros((0,), dtype=np.int32) if raw_types is None else np.asarray(raw_types, dtype=np.int32)
         nspin = int(getattr(wfn, "nspin", getattr(meta, "nspin_wfnfile", 1)))
         nspinor = int(getattr(wfn, "nspinor", getattr(meta, "nspinor_wfnfile", 1)))
         sys_dim = int(getattr(meta, "sys_dim", 3)) if meta is not None else 3
@@ -181,7 +183,7 @@ class ForceSystem:
             sys_dim=sys_dim,
             nspin=nspin,
             nspinor=nspinor,
-            g_s=2.0 / max(1, nspinor),
+            g_s=2.0 / max(1, nspin * nspinor),
             ntran=ntran,
             trs_holds=trs,
             alat_bohr=alat,
@@ -385,59 +387,154 @@ def _decode_attr(value: Any) -> Any:
     return value
 
 
+def _decode_attrs(grp) -> dict[str, Any]:
+    return {str(k): _decode_attr(v) for k, v in grp.attrs.items()}
+
+
+def _write_attrs(attrs, items) -> None:
+    for k, v in items:
+        _set_attr_safe(attrs, str(k), v)
+
+
+def _tail_kept_counts(run_meta: ForceRunMetadata) -> tuple[int, int, int, np.ndarray | None]:
+    if run_meta.tail_kept_mask is not None:
+        mask = np.asarray(run_meta.tail_kept_mask, dtype=bool).reshape(-1)
+        n_kept = int(np.count_nonzero(mask))
+        n_tot = int(mask.size)
+        return n_kept, max(0, n_tot - n_kept), n_tot, mask
+    n_q = int(run_meta.n_q)
+    return n_q, 0, n_q, None
+
+
+def _validate_one_record(rec: ForceStateRecord, nat: int, *, name: str) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    f_ry = _check_finite_array(f"state.{name}.total_force", rec.total_force_ry_bohr)
+    if f_ry.shape != (nat, 3):
+        raise ValueError(f"GATE forces_shape: got: state {name!r} force shape {f_ry.shape}; want: ({nat}, 3)")
+    comps: dict[str, np.ndarray] = {}
+    for ck, carr in (rec.components_ry_bohr or {}).items():
+        ca = _check_finite_array(f"state.{name}.components.{ck}", carr)
+        if ca.shape != (nat, 3):
+            raise ValueError(f"GATE forces_shape: got: component {ck!r} shape {ca.shape}; want: ({nat}, 3)")
+        comps[str(ck)] = ca
+    for ek, ev in (rec.energies_ry or {}).items():
+        _check_finite_scalar(f"state.{name}.energies.{ek}", ev)
+    for dk, dv in (rec.diagnostics or {}).items():
+        if isinstance(dv, (float, np.floating)):
+            _check_finite_scalar(f"state.{name}.diagnostics.{dk}", dv)
+        elif isinstance(dv, np.ndarray) and np.issubdtype(dv.dtype, np.number):
+            _check_finite_array(f"state.{name}.diagnostics.{dk}", dv)
+    return f_ry, comps
+
+
+def _validate_records(records: Sequence[ForceStateRecord], nat: int) -> list[ForceStateRecord]:
+    """Validate state names, ``(nat, 3)`` shapes, and finiteness on all ranks before HDF5 staging."""
+    rec_list = list(records)
+    if not rec_list:
+        raise ValueError(
+            "GATE forces_empty: got: 0 state records; want: at least one ForceStateRecord; "
+            "why: forces.h5 must contain at least one force state; fix: supply computed states."
+        )
+    seen: list[str] = []
+    sanitized: list[ForceStateRecord] = []
+    for rec in rec_list:
+        clean_name = sanitize_state_name(rec.name, allow_rpa=(str(rec.kind).lower() == "rpa"), existing=seen)
+        seen.append(clean_name)
+        _validate_one_record(rec, nat, name=clean_name)
+        sanitized.append(rec if clean_name == rec.name else replace(rec, name=clean_name))
+    return sanitized
+
+
+def _read_committed_index(h5, path: str) -> tuple[str, list[str]]:
+    """Verify commit receipt, schema v1, non-empty fingerprint, and ordered union of ``/states`` keys."""
+    from file_io.commit_state import assert_committed
+
+    assert_committed(h5, path=path)
+    ver = int(h5.attrs.get("schema_version", -1))
+    if ver != FORCES_SCHEMA_VERSION:
+        raise ValueError(
+            f"GATE forces_h5_version: got: schema_version = {ver} in {path}; "
+            f"want: {FORCES_SCHEMA_VERSION}; why: unsupported forces.h5 schema; "
+            "fix: regenerate forces.h5 with this LORRAX version."
+        )
+    fp = str(_decode_attr(h5.attrs.get("system_basis_fingerprint", ""))).strip()
+    if not fp:
+        raise ValueError(
+            f"GATE forces_h5_corrupt: got: empty system_basis_fingerprint in {path}; "
+            "want: 64-char SHA-256 hex digest; why: fingerprint guards geometry/basis compatibility; "
+            "fix: regenerate forces.h5."
+        )
+    names: list[str] = []
+    if "states" in h5:
+        st_g = h5["states"]
+        raw_names = _decode_attr(h5.attrs.get("state_names", None))
+        if isinstance(raw_names, list):
+            names = [str(n) for n in raw_names if str(n) in st_g]
+        for k in st_g.keys():
+            ks = str(k)
+            if ks not in names:
+                names.append(ks)
+    return fp, names
+
+
+def _atomic_publish_forces_h5(target: Path, *, stage: str, expected_bytes: int, populate) -> Path:
+    """Shared atomic prestripe + commit-state + post-write index validation shell for ``forces.h5``."""
+    from common.collectives import rank0_atomic_file_transaction
+    from file_io.commit_state import create_aligned_h5, open_h5_settled, prestripe_new_file, set_commit_state
+
+    def _write(staging: str) -> None:
+        prestripe_new_file(staging, expected_bytes=expected_bytes)
+        with create_aligned_h5(staging, align_bytes=0) as h5:
+            set_commit_state(h5, False)
+            populate(h5)
+            set_commit_state(h5, True)
+
+    def _validate(staging: str) -> None:
+        with open_h5_settled(staging, "r") as h5:
+            _fp, names = _read_committed_index(h5, staging)
+            if not names:
+                raise ValueError(f"GATE forces_h5_corrupt: missing /states in {staging}")
+
+    rank0_atomic_file_transaction(target, stage=stage, write=_write, validate_file=_validate)
+    return target
+
+
 def _write_state_group(states_grp, rec: ForceStateRecord, *, nat: int) -> None:
     import h5py
-    f_ry = _check_finite_array(f"state.{rec.name}.total_force", rec.total_force_ry_bohr)
-    if f_ry.shape != (nat, 3):
-        raise ValueError(
-            f"GATE forces_shape: got: state {rec.name!r} force shape {f_ry.shape}; want: ({nat}, 3)"
-        )
+    f_ry, validated_comps = _validate_one_record(rec, nat, name=rec.name)
     g = states_grp.create_group(rec.name)
-    _set_attr_safe(g.attrs, "kind", str(rec.kind))
-    _set_attr_safe(g.attrs, "description", str(rec.description))
-    _set_attr_safe(g.attrs, "includes_dft_forces", bool(rec.includes_dft_forces))
-    _set_attr_safe(g.attrs, "includes_ground_state", bool(rec.includes_ground_state))
-    _set_attr_safe(g.attrs, "symmetrized", bool(rec.symmetrized))
-    _set_attr_safe(g.attrs, "head_included", bool(rec.head_included))
+    _write_attrs(g.attrs, (
+        ("kind", str(rec.kind)), ("description", str(rec.description)),
+        ("includes_dft_forces", bool(rec.includes_dft_forces)),
+        ("includes_ground_state", bool(rec.includes_ground_state)),
+        ("symmetrized", bool(rec.symmetrized)), ("head_included", bool(rec.head_included)),
+    ))
     for k, v in (rec.attrs or {}).items():
         if k not in g.attrs:
             _set_attr_safe(g.attrs, str(k), v)
 
-    ds_ry = g.create_dataset("total_force", data=np.ascontiguousarray(f_ry, dtype=np.float64))
-    ds_ry.attrs["units"] = "Ry/bohr"
-    ds_ev = g.create_dataset("total_force_ev_a", data=np.ascontiguousarray(f_ry * RY_PER_BOHR_TO_EV_PER_ANG, dtype=np.float64))
-    ds_ev.attrs["units"] = "eV/Angstrom"
+    for ds_name, arr, unit in (
+        ("total_force", f_ry, "Ry/bohr"),
+        ("total_force_ev_a", f_ry * RY_PER_BOHR_TO_EV_PER_ANG, "eV/Angstrom"),
+    ):
+        ds = g.create_dataset(ds_name, data=np.ascontiguousarray(arr, dtype=np.float64))
+        ds.attrs["units"] = unit
 
     comp_grp = g.create_group("components")
-    if rec.decomposition_identities:
-        comp_grp.attrs["decomposition_identities"] = np.asarray(
-            [str(s) for s in rec.decomposition_identities], dtype=h5py.string_dtype("utf-8"),
-        )
-    else:
-        comp_grp.attrs["decomposition_identities"] = np.asarray([], dtype=h5py.string_dtype("utf-8"))
-    validated_comps: dict[str, np.ndarray] = {}
-    for ck, carr in (rec.components_ry_bohr or {}).items():
-        ca = _check_finite_array(f"state.{rec.name}.components.{ck}", carr)
-        if ca.shape != (nat, 3):
-            raise ValueError(
-                f"GATE forces_shape: got: component {ck!r} shape {ca.shape}; want: ({nat}, 3)"
-            )
-        validated_comps[str(ck)] = ca
-        ds_c = comp_grp.create_dataset(str(ck), data=np.ascontiguousarray(ca, dtype=np.float64))
+    comp_grp.attrs["decomposition_identities"] = np.asarray(
+        [str(s) for s in (rec.decomposition_identities or ())], dtype=h5py.string_dtype("utf-8"),
+    )
+    for ck, ca in validated_comps.items():
+        ds_c = comp_grp.create_dataset(ck, data=np.ascontiguousarray(ca, dtype=np.float64))
         ds_c.attrs["units"] = "Ry/bohr"
 
     en_grp = g.create_group("energies")
     for ek, eval_ry in (rec.energies_ry or {}).items():
-        ev_ry = _check_finite_scalar(f"state.{rec.name}.energies.{ek}", eval_ry)
-        _set_attr_safe(en_grp.attrs, f"{ek}_ry", ev_ry)
-        _set_attr_safe(en_grp.attrs, f"{ek}_ev", ev_ry * RYD_TO_EV)
+        ev_ry = float(eval_ry)
+        _write_attrs(en_grp.attrs, ((f"{ek}_ry", ev_ry), (f"{ek}_ev", ev_ry * RYD_TO_EV)))
 
     diag_grp = g.create_group("diagnostics")
     diag = compute_force_diagnostics(f_ry, components=validated_comps)
-    for dk, dv in (rec.diagnostics or {}).items():
-        if isinstance(dv, (float, np.floating)):
-            _check_finite_scalar(f"state.{rec.name}.diagnostics.{dk}", dv)
-        diag[str(dk)] = dv
+    diag.update({str(dk): dv for dk, dv in (rec.diagnostics or {}).items()})
     for dk, dv in diag.items():
         if isinstance(dv, np.ndarray):
             diag_grp.create_dataset(dk, data=np.ascontiguousarray(dv, dtype=np.float64))
@@ -450,106 +547,75 @@ def _write_system_and_calc(h5, system: ForceSystem, run_meta: ForceRunMetadata, 
     from common.provenance import lorrax_version, run_provenance
 
     ts = run_meta.timestamp_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    _set_attr_safe(h5.attrs, "schema_name", "lorrax.forces")
-    _set_attr_safe(h5.attrs, "schema_version", int(FORCES_SCHEMA_VERSION))
-    _set_attr_safe(h5.attrs, "lorrax_version", str(run_meta.lorrax_version or lorrax_version()))
-    _set_attr_safe(h5.attrs, "git_sha", str(run_meta.git_sha or _resolve_git_sha()))
-    _set_attr_safe(h5.attrs, "timestamp_utc", str(ts))
-    _set_attr_safe(h5.attrs, "sign_convention", "force = -dE/dR")
-    _set_attr_safe(h5.attrs, "force_units_canonical", "Ry/bohr")
-    _set_attr_safe(h5.attrs, "energy_units_canonical", "Ry")
-    _set_attr_safe(h5.attrs, "length_units_canonical", "bohr")
-    _set_attr_safe(h5.attrs, "ry_to_ev", float(RYD_TO_EV))
-    _set_attr_safe(h5.attrs, "bohr_to_ang", float(BOHR_TO_ANG))
-    _set_attr_safe(h5.attrs, "ry_per_bohr_to_ev_per_ang", float(RY_PER_BOHR_TO_EV_PER_ANG))
-    _set_attr_safe(h5.attrs, "system_basis_fingerprint", str(fp))
-    _set_attr_safe(h5.attrs, "state_names", list(state_names))
     prov = run_meta.provenance_attrs if run_meta.provenance_attrs is not None else run_provenance()
-    for pk, pv in prov.items():
-        _set_attr_safe(h5.attrs, str(pk), str(pv))
+    _write_attrs(h5.attrs, (
+        ("schema_name", "lorrax.forces"), ("schema_version", int(FORCES_SCHEMA_VERSION)),
+        ("lorrax_version", str(run_meta.lorrax_version or lorrax_version())),
+        ("git_sha", str(run_meta.git_sha or _resolve_git_sha())), ("timestamp_utc", str(ts)),
+        ("sign_convention", "force = -dE/dR"), ("force_units_canonical", "Ry/bohr"),
+        ("energy_units_canonical", "Ry"), ("length_units_canonical", "bohr"),
+        ("ry_to_ev", float(RYD_TO_EV)), ("bohr_to_ang", float(BOHR_TO_ANG)),
+        ("ry_per_bohr_to_ev_per_ang", float(RY_PER_BOHR_TO_EV_PER_ANG)),
+        ("system_basis_fingerprint", str(fp)), ("state_names", list(state_names)),
+        *((str(pk), str(pv)) for pk, pv in prov.items()),
+    ))
 
     sg = h5.create_group("system")
-    for k, v in (
-        ("nat", system.nat),
-        ("sys_dim", int(system.sys_dim)),
-        ("cell_volume_bohr3", float(system.cell_volume_bohr3)),
-        ("alat_bohr", float(system.alat_bohr)),
-        ("nspin", int(system.nspin)),
-        ("nspinor", int(system.nspinor)),
-        ("g_s", float(system.g_s)),
-        ("ntran", int(system.ntran)),
-        ("trs_holds", bool(system.trs_holds)),
+    _write_attrs(sg.attrs, (
+        ("nat", system.nat), ("sys_dim", int(system.sys_dim)),
+        ("cell_volume_bohr3", float(system.cell_volume_bohr3)), ("alat_bohr", float(system.alat_bohr)),
+        ("nspin", int(system.nspin)), ("nspinor", int(system.nspinor)),
+        ("g_s", float(system.g_s)), ("ntran", int(system.ntran)), ("trs_holds", bool(system.trs_holds)),
+    ))
+    for dname, darr in (
+        ("cell_bohr", system.cell_bohr), ("cell_ang", system.cell_ang),
+        ("recip_bohr_inv", system.recip_bohr_inv), ("atom_positions_crys", system.atom_positions_crys),
+        ("atom_positions_bohr", system.atom_positions_bohr), ("atom_positions_ang", system.atom_positions_ang),
+        ("atom_z", system.atom_z),
     ):
-        _set_attr_safe(sg.attrs, k, v)
-    sg.create_dataset("cell_bohr", data=system.cell_bohr)
-    sg.create_dataset("cell_ang", data=system.cell_ang)
-    sg.create_dataset("recip_bohr_inv", data=system.recip_bohr_inv)
-    sg.create_dataset("atom_positions_crys", data=system.atom_positions_crys)
-    sg.create_dataset("atom_positions_bohr", data=system.atom_positions_bohr)
-    sg.create_dataset("atom_positions_ang", data=system.atom_positions_ang)
-    sg.create_dataset("atom_z", data=system.atom_z)
-    sg.create_dataset(
-        "atom_symbols",
-        data=np.asarray(list(system.atom_symbols), dtype=h5py.string_dtype("utf-8")),
-    )
+        sg.create_dataset(dname, data=darr)
+    sg.create_dataset("atom_symbols", data=np.asarray(list(system.atom_symbols), dtype=h5py.string_dtype("utf-8")))
 
     cg = h5.create_group("calculation")
-    for k, v in (
-        ("n_k", int(run_meta.n_k)),
-        ("n_q", int(run_meta.n_q)),
-        ("n_occ", int(run_meta.n_occ)),
-        ("n_stored", int(run_meta.n_stored)),
-        ("n_mu", int(run_meta.n_mu)),
-        ("n_nu", int(run_meta.n_nu)),
-        ("n_tau", int(run_meta.n_tau)),
+    _write_attrs(cg.attrs, (
+        ("n_k", int(run_meta.n_k)), ("n_q", int(run_meta.n_q)), ("n_occ", int(run_meta.n_occ)),
+        ("n_stored", int(run_meta.n_stored)), ("n_mu", int(run_meta.n_mu)),
+        ("n_nu", int(run_meta.n_nu)), ("n_tau", int(run_meta.n_tau)),
         ("kgrid", np.asarray(run_meta.kgrid, dtype=np.int64)),
         ("fft_grid", np.asarray(run_meta.fft_grid, dtype=np.int64)),
         ("force_frequencies_requested", int(run_meta.force_frequencies_requested)),
         ("head_correction", str(run_meta.head_correction)),
-        ("gap_ry", float(run_meta.gap_ry)),
-        ("gap_ev", float(run_meta.gap_ry) * RYD_TO_EV),
-        ("vbm_ry", float(run_meta.vbm_ry)),
-        ("stored_band_edge_ev", float(run_meta.stored_band_edge_ev)),
-        ("frequency_error", float(run_meta.frequency_error)),
-        ("time_fit_error", float(run_meta.time_fit_error)),
+        ("gap_ry", float(run_meta.gap_ry)), ("gap_ev", float(run_meta.gap_ry) * RYD_TO_EV),
+        ("vbm_ry", float(run_meta.vbm_ry)), ("stored_band_edge_ev", float(run_meta.stored_band_edge_ev)),
+        ("frequency_error", float(run_meta.frequency_error)), ("time_fit_error", float(run_meta.time_fit_error)),
         ("sigma_regularization_ev", float(run_meta.sigma_regularization_ev)),
-        ("nlcc", bool(run_meta.nlcc)),
-        ("level_shift", str(run_meta.level_shift or "")),
+        ("nlcc", bool(run_meta.nlcc)), ("level_shift", str(run_meta.level_shift or "")),
         ("energy_pseudo_dir", str(run_meta.energy_pseudo_dir or "")),
         ("start_potential_active", bool(run_meta.start_potential_active)),
-        ("wfn_file", str(run_meta.wfn_file or "")),
-        ("centroids_file", str(run_meta.centroids_file or "")),
+        ("wfn_file", str(run_meta.wfn_file or "")), ("centroids_file", str(run_meta.centroids_file or "")),
         ("host_gb_per_rank", float(run_meta.host_gb_per_rank)),
-    ):
-        _set_attr_safe(cg.attrs, k, v)
+    ))
     for dname, darr, dt in (
-        ("q_ids", run_meta.q_ids, np.int64),
-        ("q_weights", run_meta.q_weights, np.float64),
-        ("q_is_real", run_meta.q_is_real, np.bool_),
-        ("nu_ry", run_meta.nu_ry, np.float64),
-        ("nu_weights_ry", run_meta.nu_weights_ry, np.float64),
-        ("tau_ry_inv", run_meta.tau_ry_inv, np.float64),
+        ("q_ids", run_meta.q_ids, np.int64), ("q_weights", run_meta.q_weights, np.float64),
+        ("q_is_real", run_meta.q_is_real, np.bool_), ("nu_ry", run_meta.nu_ry, np.float64),
+        ("nu_weights_ry", run_meta.nu_weights_ry, np.float64), ("tau_ry_inv", run_meta.tau_ry_inv, np.float64),
     ):
         if darr is not None:
             cg.create_dataset(dname, data=np.ascontiguousarray(darr, dtype=dt))
 
     btg = cg.create_group("band_tail")
     edge_ry = float(run_meta.edge_ry)
-    _set_attr_safe(btg.attrs, "edge_ry", edge_ry)
-    _set_attr_safe(btg.attrs, "edge_ev", edge_ry * RYD_TO_EV)
-    if run_meta.tail_kept_mask is not None:
-        mask = np.asarray(run_meta.tail_kept_mask, dtype=bool).reshape(-1)
+    n_kept, n_drop, _n_tot, mask = _tail_kept_counts(run_meta)
+    _write_attrs(btg.attrs, (
+        ("edge_ry", edge_ry), ("edge_ev", edge_ry * RYD_TO_EV),
+        ("n_q_tail_kept", n_kept), ("n_q_tail_dropped", n_drop),
+    ))
+    if mask is not None:
         btg.create_dataset("tail_kept_mask", data=mask)
-        n_kept = int(np.count_nonzero(mask))
-        n_drop = int(mask.size - n_kept)
-    else:
-        n_kept, n_drop = int(run_meta.n_q), 0
-    _set_attr_safe(btg.attrs, "n_q_tail_kept", n_kept)
-    _set_attr_safe(btg.attrs, "n_q_tail_dropped", n_drop)
     for rk, rv in (run_meta.band_tail_receipt or {}).items():
-        if rk in ("seconds", "tail_kept_mask", "cell_tensor"):
-            continue
-        if isinstance(rv, (bool, int, float, str, np.generic, np.ndarray, list, tuple)):
+        if rk not in ("seconds", "tail_kept_mask", "cell_tensor") and isinstance(
+            rv, (bool, int, float, str, np.generic, np.ndarray, list, tuple)
+        ):
             _set_attr_safe(btg.attrs, str(rk), rv)
 
     tg = cg.create_group("timings_s")
@@ -568,64 +634,22 @@ def write_forces_h5(
     mesh=None,
 ) -> Path:
     """Atomically write (or fingerprint-checked merge) ``forces.h5`` Schema v1."""
-    from common.collectives import rank0_atomic_file_transaction
-    from file_io.commit_state import (
-        agreed_path_exists,
-        assert_committed,
-        create_aligned_h5,
-        open_h5_settled,
-        prestripe_new_file,
-        rank0_read_payload,
-        set_commit_state,
-    )
+    from file_io.commit_state import agreed_path_exists, open_h5_settled, rank0_read_payload
 
     if mode not in ("replace", "merge"):
         raise ValueError(
             f"GATE forces_h5_mode: got: mode = {mode!r}; want: 'replace' or 'merge'; "
             "why: unsupported HDF5 write mode; fix: pass mode='replace' or mode='merge'."
         )
-    records = list(states)
-    if not records:
-        raise ValueError(
-            "GATE forces_empty: got: 0 state records; want: at least one ForceStateRecord; "
-            "why: forces.h5 must contain at least one force state; fix: supply computed states."
-        )
-    seen: list[str] = []
-    sanitized_records: list[ForceStateRecord] = []
-    for rec in records:
-        clean_name = sanitize_state_name(rec.name, allow_rpa=(str(rec.kind).lower() == "rpa"), existing=seen)
-        seen.append(clean_name)
-        _check_finite_array(f"state.{clean_name}.total_force", rec.total_force_ry_bohr)
-        for ck, carr in (rec.components_ry_bohr or {}).items():
-            _check_finite_array(f"state.{clean_name}.components.{ck}", carr)
-        for ek, ev in (rec.energies_ry or {}).items():
-            _check_finite_scalar(f"state.{clean_name}.energies.{ek}", ev)
-        sanitized_records.append(rec if clean_name == rec.name else ForceStateRecord(
-            name=clean_name, kind=rec.kind, total_force_ry_bohr=rec.total_force_ry_bohr,
-            description=rec.description, includes_dft_forces=rec.includes_dft_forces,
-            includes_ground_state=rec.includes_ground_state, symmetrized=rec.symmetrized,
-            head_included=rec.head_included, components_ry_bohr=rec.components_ry_bohr,
-            decomposition_identities=rec.decomposition_identities,
-            energies_ry=rec.energies_ry, diagnostics=rec.diagnostics, attrs=rec.attrs,
-        ))
-
+    sanitized_records = _validate_records(states, system.nat)
     dst = Path(path)
     fp = system_basis_fingerprint(system, run_meta)
-    # Rule 4D: collectively agree existence BEFORE entering rank0_atomic_file_transaction.
     dst_exists = agreed_path_exists(dst, is_file=True, mesh=mesh) if mode == "merge" else False
-    # Pre-validate committed state and fingerprint before starting the atomic staging transaction
-    # so GATE io_global_commit and GATE forces_h5_mismatch raise ValueError directly on all ranks.
     existing_names: list[str] = []
     if mode == "merge" and dst_exists:
         def _check_merge_source() -> tuple[str, list[str]]:
             with open_h5_settled(str(dst), "r") as src_h5:
-                assert_committed(src_h5, path=str(dst))
-                old_fp = str(_decode_attr(src_h5.attrs.get("system_basis_fingerprint", "")))
-                names: list[str] = []
-                if "states" in src_h5:
-                    raw_names = _decode_attr(src_h5.attrs.get("state_names", list(src_h5["states"].keys())))
-                    names = [str(n) for n in raw_names if str(n) in src_h5["states"]]
-                return old_fp, names
+                return _read_committed_index(src_h5, str(dst))
 
         old_fp, existing_names = rank0_read_payload(
             str(dst), stage="forces.check_merge_source", read=_check_merge_source, mesh=mesh,
@@ -640,74 +664,49 @@ def write_forces_h5(
 
     est_bytes = max(65536, 1024 * (system.nat + 32) * (len(sanitized_records) + len(existing_names) + 1))
 
-    def _write(staging: str) -> None:
+    def _populate(h5) -> None:
         incoming_set = {r.name for r in sanitized_records}
-        prestripe_new_file(staging, expected_bytes=est_bytes)
-        src_h5 = None
-        try:
-            if mode == "merge" and dst_exists:
-                src_h5 = open_h5_settled(str(dst), "r")
-                assert_committed(src_h5, path=str(dst))
-            merged_names = [n for n in existing_names if n not in incoming_set] + [r.name for r in sanitized_records]
-            with create_aligned_h5(staging, align_bytes=0) as h5:
-                set_commit_state(h5, False)
-                _write_system_and_calc(h5, system, run_meta, fp=fp, state_names=merged_names)
-                states_grp = h5.create_group("states")
-                if src_h5 is not None and "states" in src_h5:
+        merged_names = [n for n in existing_names if n not in incoming_set] + [r.name for r in sanitized_records]
+        _write_system_and_calc(h5, system, run_meta, fp=fp, state_names=merged_names)
+        states_grp = h5.create_group("states")
+        if mode == "merge" and dst_exists:
+            with open_h5_settled(str(dst), "r") as src_h5:
+                _read_committed_index(src_h5, str(dst))
+                if "states" in src_h5:
                     for old_n in existing_names:
                         if old_n not in incoming_set:
                             src_h5.copy(f"states/{old_n}", states_grp, name=old_n)
-                for rec in sanitized_records:
-                    _write_state_group(states_grp, rec, nat=system.nat)
-                set_commit_state(h5, True)
-        finally:
-            if src_h5 is not None:
-                src_h5.close()
+        for rec in sanitized_records:
+            _write_state_group(states_grp, rec, nat=system.nat)
 
-    def _validate(staging: str) -> None:
-        with open_h5_settled(staging, "r") as h5:
-            assert_committed(h5, path=staging)
-            if int(h5.attrs.get("schema_version", -1)) != FORCES_SCHEMA_VERSION:
-                raise ValueError(f"GATE forces_h5_corrupt: bad schema_version in {staging}")
-            if "states" not in h5 or len(h5["states"]) == 0:
-                raise ValueError(f"GATE forces_h5_corrupt: missing /states in {staging}")
-
-    rank0_atomic_file_transaction(dst, stage="forces.write_h5", write=_write, validate_file=_validate)
-    return dst
+    return _atomic_publish_forces_h5(dst, stage="forces.write_h5", expected_bytes=est_bytes, populate=_populate)
 
 
 def read_forces_h5(path: str | os.PathLike, *, mesh=None) -> dict[str, Any]:
     """Read a committed ``forces.h5`` file (rank-0 broadcast when ``mesh`` is supplied)."""
-    from file_io.commit_state import assert_committed, open_h5_settled, rank0_read_payload
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
 
     target = os.fspath(path)
 
     def _read() -> dict[str, Any]:
         with open_h5_settled(target, "r") as h5:
-            assert_committed(h5, path=target)
-            ver = int(h5.attrs.get("schema_version", -1))
-            if ver != FORCES_SCHEMA_VERSION:
-                raise ValueError(
-                    f"GATE forces_h5_version: got: schema_version = {ver} in {target}; "
-                    f"want: {FORCES_SCHEMA_VERSION}; why: unsupported forces.h5 schema; "
-                    "fix: regenerate forces.h5 with this LORRAX version."
-                )
-            root_attrs = {str(k): _decode_attr(v) for k, v in h5.attrs.items()}
+            _fp, names = _read_committed_index(h5, target)
+            root_attrs = _decode_attrs(h5)
             sys_g = h5["system"]
-            sys_dict: dict[str, Any] = {"attrs": {str(k): _decode_attr(v) for k, v in sys_g.attrs.items()}}
+            sys_dict: dict[str, Any] = {"attrs": _decode_attrs(sys_g)}
             for dk in sys_g.keys():
                 val = sys_g[dk][()]
                 sys_dict[str(dk)] = _decode_attr(val) if dk == "atom_symbols" else np.asarray(val)
 
             calc_g = h5["calculation"]
-            calc_dict: dict[str, Any] = {"attrs": {str(k): _decode_attr(v) for k, v in calc_g.attrs.items()}}
+            calc_dict: dict[str, Any] = {"attrs": _decode_attrs(calc_g)}
             for dk in calc_g.keys():
                 item = calc_g[dk]
                 if dk == "band_tail":
-                    bt_d: dict[str, Any] = {"attrs": {str(k): _decode_attr(v) for k, v in item.attrs.items()}}
-                    for bdk in item.keys():
-                        bt_d[str(bdk)] = np.asarray(item[bdk][()])
-                    calc_dict["band_tail"] = bt_d
+                    calc_dict["band_tail"] = {
+                        "attrs": _decode_attrs(item),
+                        **{str(bdk): np.asarray(item[bdk][()]) for bdk in item.keys()},
+                    }
                 elif dk == "timings_s":
                     calc_dict["timings_s"] = {str(k): float(v) for k, v in item.attrs.items()}
                 else:
@@ -715,50 +714,40 @@ def read_forces_h5(path: str | os.PathLike, *, mesh=None) -> dict[str, Any]:
 
             states_out: dict[str, dict[str, Any]] = {}
             st_g = h5["states"]
-            ordered_names = root_attrs.get("state_names")
-            names = [str(n) for n in ordered_names if str(n) in st_g] if isinstance(ordered_names, list) else list(st_g.keys())
-            for k in st_g.keys():
-                if str(k) not in names:
-                    names.append(str(k))
             for sname in names:
                 sg = st_g[sname]
                 s_entry: dict[str, Any] = {
-                    "attrs": {str(k): _decode_attr(v) for k, v in sg.attrs.items()},
+                    "attrs": _decode_attrs(sg),
                     "total_force": np.asarray(sg["total_force"][()], dtype=np.float64),
                     "total_force_ev_a": np.asarray(sg["total_force_ev_a"][()], dtype=np.float64),
                     "components": {},
                     "decomposition_identities": [],
-                    "energies": {},
+                    "energies": _decode_attrs(sg["energies"]) if "energies" in sg else {},
                     "diagnostics": {},
                 }
                 if "components" in sg:
                     cg_s = sg["components"]
                     raw_ids = _decode_attr(cg_s.attrs.get("decomposition_identities", []))
                     s_entry["decomposition_identities"] = list(raw_ids) if isinstance(raw_ids, list) else []
-                    for ck in cg_s.keys():
-                        s_entry["components"][str(ck)] = np.asarray(cg_s[ck][()], dtype=np.float64)
-                if "energies" in sg:
-                    s_entry["energies"] = {str(k): _decode_attr(v) for k, v in sg["energies"].attrs.items()}
+                    s_entry["components"] = {str(ck): np.asarray(cg_s[ck][()], dtype=np.float64) for ck in cg_s.keys()}
                 if "diagnostics" in sg:
                     dg_s = sg["diagnostics"]
-                    diag_d = {str(k): _decode_attr(v) for k, v in dg_s.attrs.items()}
-                    for dk in dg_s.keys():
-                        diag_d[str(dk)] = np.asarray(dg_s[dk][()])
-                    s_entry["diagnostics"] = diag_d
+                    s_entry["diagnostics"] = {
+                        **_decode_attrs(dg_s),
+                        **{str(dk): np.asarray(dg_s[dk][()]) for dk in dg_s.keys()},
+                    }
                 states_out[sname] = s_entry
 
             return {
                 "schema_name": str(root_attrs.get("schema_name", "lorrax.forces")),
-                "schema_version": ver,
+                "schema_version": int(root_attrs.get("schema_version", FORCES_SCHEMA_VERSION)),
                 "attrs": root_attrs,
                 "system": sys_dict,
                 "calculation": calc_dict,
                 "states": states_out,
             }
 
-    if mesh is not None:
-        return rank0_read_payload(target, stage="forces.read_h5", read=_read, mesh=mesh)
-    return _read()
+    return rank0_read_payload(target, stage="forces.read_h5", read=_read, mesh=mesh) if mesh is not None else _read()
 
 
 def merge_forces_h5(
@@ -769,16 +758,7 @@ def merge_forces_h5(
     overwrite: bool = True,
 ) -> Path:
     """Atomically merge multiple committed ``forces.h5`` files with identical ``system_basis_fingerprint``."""
-    from common.collectives import rank0_atomic_file_transaction
-    from file_io.commit_state import (
-        agreed_path_exists,
-        assert_committed,
-        create_aligned_h5,
-        open_h5_settled,
-        prestripe_new_file,
-        rank0_read_payload,
-        set_commit_state,
-    )
+    from file_io.commit_state import agreed_path_exists, open_h5_settled, rank0_read_payload
 
     src_paths = [Path(s) for s in srcs]
     if not src_paths:
@@ -792,17 +772,7 @@ def merge_forces_h5(
         info: list[tuple[str, list[str]]] = []
         for sp in src_paths:
             with open_h5_settled(str(sp), "r") as fh:
-                assert_committed(fh, path=str(sp))
-                cur_fp = str(_decode_attr(fh.attrs.get("system_basis_fingerprint", "")))
-                names_here: list[str] = []
-                if "states" in fh:
-                    raw_names = _decode_attr(fh.attrs.get("state_names", list(fh["states"].keys())))
-                    names_here = (
-                        [str(n) for n in raw_names if str(n) in fh["states"]]
-                        if isinstance(raw_names, list)
-                        else list(fh["states"].keys())
-                    )
-                info.append((cur_fp, names_here))
+                info.append(_read_committed_index(fh, str(sp)))
         return info
 
     src_info = rank0_read_payload(
@@ -816,6 +786,12 @@ def merge_forces_h5(
                 "want: identical system_basis_fingerprint; why: cannot merge forces from incompatible runs; "
                 "fix: merge only files from the same crystal geometry, basis, and physics flags."
             )
+    if not any(names_here for _fp, names_here in src_info):
+        raise ValueError(
+            "GATE forces_empty: got: 0 total states across source forces.h5 files; "
+            "want: at least one state to merge; why: forces.h5 refuses to publish an empty /states group; "
+            "fix: pass committed forces.h5 files containing at least one state."
+        )
     if not overwrite:
         seen_merge: set[str] = set()
         for _fp, names_here in src_info:
@@ -827,14 +803,13 @@ def merge_forces_h5(
                     )
                 seen_merge.add(sname)
 
-    def _write(staging: str) -> None:
-        prestripe_new_file(staging, expected_bytes=65536 * len(src_paths))
+    def _populate(out) -> None:
         handles = []
         try:
             for sp in src_paths:
                 fh = open_h5_settled(str(sp), "r")
                 handles.append(fh)
-                assert_committed(fh, path=str(sp))
+                _read_committed_index(fh, str(sp))
             state_src: dict[str, Any] = {}
             order: list[str] = []
             for fh, (_fp, names_here) in zip(handles, src_info):
@@ -842,30 +817,22 @@ def merge_forces_h5(
                     if sname not in state_src:
                         order.append(sname)
                     state_src[sname] = fh
-            with create_aligned_h5(staging, align_bytes=0) as out:
-                set_commit_state(out, False)
-                for k, v in handles[0].attrs.items():
-                    if str(k) != "state_names":
-                        out.attrs[k] = v
-                _set_attr_safe(out.attrs, "state_names", order)
-                handles[0].copy("system", out, name="system")
-                handles[0].copy("calculation", out, name="calculation")
-                st_out = out.create_group("states")
-                for sname in order:
-                    state_src[sname].copy(f"states/{sname}", st_out, name=sname)
-                set_commit_state(out, True)
+            for k, v in handles[0].attrs.items():
+                if str(k) != "state_names":
+                    out.attrs[k] = v
+            _set_attr_safe(out.attrs, "state_names", order)
+            handles[0].copy("system", out, name="system")
+            handles[0].copy("calculation", out, name="calculation")
+            st_out = out.create_group("states")
+            for sname in order:
+                state_src[sname].copy(f"states/{sname}", st_out, name=sname)
         finally:
             for fh in handles:
                 fh.close()
 
-    def _validate(staging: str) -> None:
-        with open_h5_settled(staging, "r") as h5:
-            assert_committed(h5, path=staging)
-            if "states" not in h5 or len(h5["states"]) == 0:
-                raise ValueError(f"GATE forces_h5_corrupt: merged file {staging} has no /states")
-
-    rank0_atomic_file_transaction(target, stage="forces.merge_h5", write=_write, validate_file=_validate)
-    return target
+    return _atomic_publish_forces_h5(
+        target, stage="forces.merge_h5", expected_bytes=65536 * len(src_paths), populate=_populate,
+    )
 
 
 def format_forces_state_card(
@@ -883,14 +850,7 @@ def format_forces_state_card(
     diag = compute_force_diagnostics(f_ry, components=record.components_ry_bohr)
     diag.update(record.diagnostics or {})
 
-    if run_meta.tail_kept_mask is not None:
-        mask = np.asarray(run_meta.tail_kept_mask, dtype=bool).reshape(-1)
-        n_kept = int(np.count_nonzero(mask))
-        n_q_tot = int(mask.size)
-    else:
-        n_kept = int(run_meta.n_q)
-        n_q_tot = int(run_meta.n_q)
-    n_drop = max(0, n_q_tot - n_kept)
+    n_kept, n_drop, n_q_tot, _mask = _tail_kept_counts(run_meta)
     edge_ev = float(run_meta.edge_ry) * RYD_TO_EV if run_meta.edge_ry else float(run_meta.stored_band_edge_ev)
 
     title = f"Forces · {state_name} ({record.kind})"
@@ -910,16 +870,15 @@ def format_forces_state_card(
     if record.energies_ry:
         e_items = [f"{k}={float(v) * RYD_TO_EV:.4f} eV" for k, v in list(record.energies_ry.items())[:4]]
         details.append(("energies", " · ".join(e_items)))
-    cg_parts = []
-    if "cg_response_steps" in diag:
-        res_s = f" ({float(diag['cg_response_residual']):.1e})" if "cg_response_residual" in diag else ""
-        cg_parts.append(f"resp {int(diag['cg_response_steps'])}{res_s}")
-    if "cg_border_steps" in diag:
-        res_b = f" ({float(diag['cg_border_residual']):.1e})" if "cg_border_residual" in diag else ""
-        cg_parts.append(f"border {int(diag['cg_border_steps'])}{res_b}")
-    if "cg_above_steps" in diag:
-        res_a = f" ({float(diag['cg_above_residual']):.1e})" if "cg_above_residual" in diag else ""
-        cg_parts.append(f"above {int(diag['cg_above_steps'])}{res_a}")
+    cg_parts = [
+        f"{lbl} {int(diag[sk])}" + (f" ({float(diag[rk]):.1e})" if rk in diag else "")
+        for lbl, sk, rk in (
+            ("resp", "cg_response_steps", "cg_response_residual"),
+            ("border", "cg_border_steps", "cg_border_residual"),
+            ("above", "cg_above_steps", "cg_above_residual"),
+        )
+        if sk in diag
+    ]
     if cg_parts:
         details.append(("CG steps", " · ".join(cg_parts)))
     details.append((

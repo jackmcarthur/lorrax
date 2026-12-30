@@ -329,6 +329,7 @@ class Closure:
             "scale": float(scale),
             "delta_qs": tuple(int(q) for q in delta_qs),
             "cached": None,
+            "cached_atoms_id": None,
             "spilled": False,
         }
 
@@ -340,12 +341,13 @@ class Closure:
             return
         cached = plan.get("cached")
         plan["cached"] = None
+        plan["cached_atoms_id"] = None
         if cached is not None:
-            t_base, _, c_base, h_base, _ = cached
+            t_base, _, c_base, h_base = cached[:4]
             release_spill_tree((t_base, c_base, h_base))
 
     def _park_dual_reuse_base(self, reuse: dict, t_base, table_mode: str, c_base, h_base,
-                              use_replicated: bool) -> None:
+                              use_replicated: bool, atoms_id: int) -> None:
         """Keep dual-reuse base tables on device if <= 10% of room, else host-spill so HBM peak never grows."""
         from lxkit import memory
 
@@ -356,14 +358,17 @@ class Closure:
         if room is not None and float(room) <= 0.0:
             safe_delete(t_base, c_base, h_base)
             reuse["cached"] = None
+            reuse["cached_atoms_id"] = None
             reuse["spilled"] = False
             return
         if room is not None and reuse_bytes > _DUAL_REUSE_ROOM_SHARE * float(room):
             t_sp, c_sp, h_sp = spill_tree_to_host((t_base, c_base, h_base))
             reuse["cached"] = (t_sp, table_mode, c_sp, h_sp, bool(use_replicated))
+            reuse["cached_atoms_id"] = int(atoms_id)
             reuse["spilled"] = True
             return
         reuse["cached"] = (t_base, table_mode, c_base, h_base, bool(use_replicated))
+        reuse["cached_atoms_id"] = int(atoms_id)
         reuse["spilled"] = False
 
     def _scale_and_add_field_tables(
@@ -604,16 +609,20 @@ class Closure:
                                     t_base, table_mode, c_base, h_base,
                                     scale=reuse["scale"], scatter_atoms=(not use_replicated),
                                 )
-                            self._park_dual_reuse_base(reuse, t_base, table_mode, c_base, h_base, use_replicated)
+                            self._park_dual_reuse_base(
+                                reuse, t_base, table_mode, c_base, h_base, use_replicated, id(atoms_src),
+                            )
                         except BaseException:
                             safe_delete(t_base, c_base, h_base)
                             raise
                 elif reuse is not None and call_key == reuse["base_key"] and reuse["cached"] is not None:
                     t_base, table_mode, c_base, h_base, cached_rep = reuse["cached"]
+                    cached_atoms_id = reuse.get("cached_atoms_id")
                     was_spilled = bool(reuse.get("spilled", False))
                     reuse["cached"] = None
+                    reuse["cached_atoms_id"] = None
                     self._dual_reuse = None
-                    if cached_rep == bool(use_replicated):
+                    if cached_rep == bool(use_replicated) and cached_atoms_id == id(atoms_src):
                         if was_spilled:
                             table_dev, constant, half0 = restore_tree_from_host(
                                 (t_base, c_base, h_base), consume=True,

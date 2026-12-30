@@ -550,8 +550,23 @@ class MeanField:
             if v_loc is None:
                 v_loc = build_ionic_and_core(wfn, _ensure_pseudos(), self.grid, truncation_2d=self.slab,
                                              need_core=False, species_list=self.species)[0]
+            ep_dir = str(Path(base) / energy_pseudos)
             found, _ = load_pseudopotentials_agreed(
-                str(Path(base) / energy_pseudos), base, mesh=prep.mesh)
+                ep_dir, base, mesh=prep.mesh, allow_fallback=False)
+            from psp.pseudos import symbol_to_Z
+            present_z = {int(z) for z in np.asarray(wfn.atom_types).ravel()}
+            found_z = {symbol_to_Z(sym_name) for sym_name in (found or {})}
+            missing_z = sorted(present_z - found_z)
+            if not found or missing_z:
+                raise ValueError(
+                    f"GATE forces_energy_pseudos: got: energy_pseudo_dir = {energy_pseudos!r} "
+                    f"(resolved {ep_dir!r}) loaded elements {sorted(found or {})} "
+                    f"(missing atomic numbers {missing_z}); "
+                    f"want: UPF files directly in {ep_dir!r} covering all WFN elements {sorted(present_z)}; "
+                    "why: falling back to the DFT pseudopotential directory would silently cancel the "
+                    "energy_pseudo_dir difference; "
+                    "fix: point energy_pseudo_dir to a directory containing UPF files for every WFN element."
+                )
             self.other = extract_species(found)
             v_energy = build_ionic_and_core(wfn, found, self.grid, truncation_2d=self.slab, need_core=False,
                                             species_list=self.other)[0]
@@ -873,9 +888,9 @@ class MeanField:
             for orbitals, chi, _ in merged_slope:
                 local = local + self.density(orbitals, chi)
             z = self.relax(
-            slope.rhs, local, np.zeros(n_r) + slope.xc,
-            **({"stats": stats} if stats is not None else {}),
-        )
+                slope.rhs, local, np.zeros(n_r) + slope.xc,
+                **({"stats": stats} if stats is not None else {}),
+            )
             local = local + self.density(self.occupied, z)
             merged_all = _merge_ket_pairs(
                 [(orb, chi) for orb, chi, _ in merged_slope] + [(self.occupied, z)],

@@ -750,10 +750,11 @@ class Preparation:
                     self._fields(V_q)
                     self.potentials.close()
                     #: Moments of the stored bands and (``closure``) of all: row ``4 set + kappa`` (cold host-pinned).
-                    self.stored = Stack(self, 4 * self.n_sets, readonly_ok=True, force_host=True)
+                    n_moment_sets = 2 if (self.n_sets >= 2 or self._keep_carrier_reuse) else 1
+                    self.stored = Stack(self, 4 * n_moment_sets, readonly_ok=True, force_host=True)
                     with AsyncQStoreWriter(self.stored.store) as writer:
                         for rows in self.groups:
-                            for row in range(self.stored.n):
+                            for row in range(4 * self.n_sets):
                                 self.stored.put(row, rows, stored.get_device(
                                     row * self.n_q + rows.start, row * self.n_q + rows.stop), writer=writer)
                     stored.release()
@@ -1003,7 +1004,7 @@ class Preparation:
             self.fields = DeviceQStore(restored, mesh_xy=mesh_restore) if was_dev_store else restored
 
     def run(self, stage, operands, *tables, **static):
-        n_grp = int(operands[0].shape[0]) if operands else int(self.n_q)
+        n_grp = int(operands[0].shape[0]) if (operands and getattr(operands[0], "ndim", 0) >= 1) else int(self.n_q)
         whole = n_grp > 1 and algebra.group_width(n_grp, self.n_mu, self.mesh) > 1
         return algebra.run_stage(stage, self.mesh, operands, *tables, **static, whole=whole)
 
@@ -1031,6 +1032,28 @@ class Preparation:
                 f"want: carriers.shape[1] <= {self.levels.n_stored}; why: carrier weights must live in the stored "
                 "bands; fix: raise number_bands or narrow the carrier band window."
             )
+        reuse = getattr(self, "_carrier_reuse", None) or {}
+        own = reuse.get("own")
+        share = reuse.get("share")
+        if getattr(self.crystal, "atoms", None) is not None and (share is None or own is None):
+            raise ValueError(
+                "GATE forces_carrier_reuse: got: update_carriers() called on a Preparation with nonlocal "
+                "atoms without cached carrier-reuse projector state; want: Preparation(..., keep_carrier_reuse=True) "
+                "or ForceSession(..., allow_dynamic_states=True); why: recomputing set-1 sphere kernels requires "
+                "retained own/share projector data; fix: enable keep_carrier_reuse=True or allow_dynamic_states=True."
+            )
+
+        # Overwriting rows 4..7 with carrier moments invalidates any sigma_band_tail handoff window.
+        self._has_bt_window = False
+        self._bt_n_external = 0
+        self._bt_n_internal = 0
+        ast_h, self._handoff_atom_states = getattr(self, "_handoff_atom_states", None), None
+        if ast_h is not None:
+            if hasattr(ast_h, "g") and hasattr(ast_h, "fold") and hasattr(ast_h, "c"):
+                release_spill_tree((ast_h.g, ast_h.fold, ast_h.c), is_leaf=is_host_spill)
+            else:
+                release_spill_tree(ast_h, is_leaf=is_host_spill)
+
         levels = self.levels
         n_use = max(int(levels.occupation.shape[1]), n_ext)
         if n_use > int(levels.occupation.shape[1]):
@@ -1057,10 +1080,14 @@ class Preparation:
             st = getattr(self, attr, None)
             if st is not None and int(st.n) < 8:
                 upgraded = Stack(self, 8, readonly_ok=True, force_host=True)
-                with AsyncQStoreWriter(upgraded.store) as writer:
-                    for rows in self.groups:
-                        for row_idx in range(4):
-                            upgraded.put(row_idx, rows, st.get(row_idx, rows), writer=writer)
+                try:
+                    with AsyncQStoreWriter(upgraded.store) as writer:
+                        for rows in self.groups:
+                            for row_idx in range(4):
+                                upgraded.put(row_idx, rows, st.get(row_idx, rows), writer=writer)
+                except BaseException:
+                    upgraded.release()
+                    raise
                 st.release()
                 setattr(self, attr, upgraded)
 
@@ -1070,16 +1097,13 @@ class Preparation:
         n_k = int(self.levels.energy.shape[0])
         ns = int(self.wfn.nspinor)
         ranks = process_world(self.mesh)
-        reuse = getattr(self, "_carrier_reuse", None) or {}
-        own = reuse.get("own")
-        share = reuse.get("share")
         index_host = reuse.get("index_host")
         pos_host = reuse.get("pos_host")
         counts_all = reuse.get("counts_all")
         alias_free = bool(reuse.get("alias_free", False))
 
         blocks = crystal.blocks
-        if int(blocks.n_bands) < n_use:
+        if int(blocks.n_bands) < n_use or int(blocks.k_crys.shape[0]) != n_k:
             proj = crystal.hamiltonian.projectors
             n_at_tot = int(getattr(proj, "n_atoms", 0) if proj is not None else 0)
             n_s_est = int(proj.index.shape[1]) if (proj is not None and hasattr(proj, "index")) else 0
@@ -1089,15 +1113,22 @@ class Preparation:
                 self.wfn, self.levels.energy, mesh=self.mesh, grid=grid,
                 per_orbital_bytes=per_orb_b, k_spec="full_bz",
             )
-            self.crystal = self.potentials.crystal = replace(crystal, blocks=blocks, levels=self.levels)
+            alias_free = bool(btf.is_alias_free_wfn_grid(blocks.index, grid))
+            if self._carrier_reuse is not None:
+                self._carrier_reuse["alias_free"] = alias_free
+            self.crystal = replace(crystal, blocks=blocks, levels=self.levels, k_star=None)
+            if self.potentials is not None:
+                self.potentials.crystal = self.crystal
             crystal = self.crystal
         else:
-            self.crystal = self.potentials.crystal = replace(crystal, levels=self.levels)
+            self.crystal = replace(crystal, levels=self.levels)
+            if self.potentials is not None:
+                self.potentials.crystal = self.crystal
             crystal = self.crystal
 
         k_chunk = blocks.k_chunk_size(blocks.n_bands)
         n_padded = None if share is None else len(share.places) * ranks
-        table = k_sh = atoms_s1 = ast_1 = None
+        table = k_sh = u = atoms_s1 = ast_1 = None
         set1_list = None
         try:
             table, _, u = blocks.tables(
@@ -1116,7 +1147,9 @@ class Preparation:
                     grid=grid, n_sets=1, g_axis=crystal.g_grid.axis,
                     mesh_xy=self.mesh, k_star=None, gather_wyckoff_reps=False,
                 )
-                del u, orbitals
+                del orbitals
+                release_spill_tree(u, is_leaf=is_host_spill)
+                u = None
                 if ast_1 is not None:
                     safe_delete(ast_1.g, ast_1.fold, ast_1.c)
                     ast_1 = None
@@ -1128,15 +1161,16 @@ class Preparation:
                         "band_tail_moments._SIZES."
                     )
             else:
-                del u
+                release_spill_tree(u, is_leaf=is_host_spill)
+                u = None
                 atoms_s1 = None
             set1_list = btf.build_orbital_sets_g(
                 table, k_sh, atoms_s1, crystal.g_grid, crystal.g_tables,
                 mesh=self.mesh, long_waves=crystal.long_waves, alias_free=alias_free,
                 theta_is_g=True, kernels_sharded=(atoms_s1 is not None),
             )
-            safe_delete(table)
-            table = None
+            safe_delete(table, k_sh)
+            table = k_sh = None
 
             # Update _atoms_set1 (releasing any prior distinct set-1 atoms; never touching _atoms_set0).
             prev_s1 = getattr(self, "_atoms_set1", None)
@@ -1155,8 +1189,7 @@ class Preparation:
                         if paired and jnp.iscomplexobj(f_use):
                             spec = getattr(getattr(f_use, "sharding", None), "spec", ROWS)
                             f_real = real_rows_sharded_program(self.mesh, spec)(f_use)
-                            if fields_is_qs:
-                                safe_delete_owned(f_use, fields_raw)
+                            safe_delete_owned(f_use, fields_raw)
                             f_use = f_real
                         waves, _ = self.potentials.waves(iq)
                         blk = self.potentials._block_units(paired, 20 + 24 * 1)
@@ -1171,8 +1204,7 @@ class Preparation:
                     finally:
                         if f_use is not f_iq:
                             safe_delete_owned(f_use, fields_raw)
-                        if fields_is_qs:
-                            safe_delete_owned(f_iq, fields_raw)
+                        safe_delete_owned(f_iq, fields_raw)
             with _bind_live_stages(self.meta):
                 stored1 = bt._stored_moments(
                     self.wfns, self.meta, self.config, self.levels, self.qids, self.mesh, only_set1=True,
@@ -1196,7 +1228,8 @@ class Preparation:
                 safe_delete(ast_1.g, ast_1.fold, ast_1.c)
             raise
         finally:
-            safe_delete(table)
+            safe_delete(table, k_sh)
+            release_spill_tree(u, is_leaf=is_host_spill)
             if set1_list:
                 safe_delete(*(a for s in set1_list for a in (s.theta, s.constant, s.kernel)))
 
@@ -1243,7 +1276,8 @@ class Preparation:
             self.frame = Stack(self, 1, readonly_ok=True)
             if getattr(self, "_keep_handoff", False) and not getattr(self, "_handoff_defer_frame", False):
                 self._frame_h_inv = Stack(self, 1, readonly_ok=True)
-            self.closure = Stack(self, 4 * self.n_sets, readonly_ok=True, force_host=True)
+            n_moment_sets = 2 if (self.n_sets >= 2 or getattr(self, "_keep_carrier_reuse", False)) else 1
+            self.closure = Stack(self, 4 * n_moment_sets, readonly_ok=True, force_host=True)
             stores = [self.frame.store, self.closure.store]
             if getattr(self, "_frame_h_inv", None) is not None:
                 stores.append(self._frame_h_inv.store)

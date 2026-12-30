@@ -655,6 +655,7 @@ def probe_preprocessing_state(
                 run_dir, cand_p, component=comp, legacy_name=leg_name,
                 wfn_fp=wfn_fp, min_bands=min_b, strict_explicit=bool(explicit_ob),
                 dipole_want=(_dip_want if comp == "dipole" else None),
+                # Bare test stub configs without nlcc/UPFs default to False; real LorraxConfig sets nlcc=True.
                 core_xc=((bool(getattr(config, "nlcc", False)), "nlcc" in (getattr(config, "raw_input_keys", None) or ()),
                           _core_charge)
                          if comp == "kin_ion" else None),

@@ -293,3 +293,48 @@ def test_check_core_xc_uses_agreed_path_and_rank0_payload(tmp_path, monkeypatch)
                                 raw_input_keys=frozenset()),
                 wfn, mesh, lambda *_: None,
             )
+
+
+def test_8abd_p2_1_check_core_xc_decodes_bytes_and_p2_6_ionic_potential_sharding_guard(tmp_path, monkeypatch):
+    """8ABD P2-1 & P2-6: _check_core_xc decodes bytes CORE_XC_NOT_AVAILABLE, and ionic_potential
+    refuses non-replicated rho_val instead of reading only shard 0."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import file_io
+    from file_io import commit_state
+    from file_io.kin_ion import CORE_XC_ATTR, CORE_XC_NOT_AVAILABLE
+    from gw.gw_jax import _check_core_xc
+    from psp import ionic_gspace, scf_potential
+
+    # 1. P2-1: bytes CORE_XC_NOT_AVAILABLE triggers warning cleanly
+    printed = []
+    dummy_h5 = tmp_path / "kin_ion.h5"
+    dummy_h5.write_bytes(b"stub")
+    with monkeypatch.context() as mp:
+        mp.setattr(commit_state, "agreed_path_exists", lambda *_a, **_kw: True)
+        mp.setattr(file_io, "read_kin_ion_provenance", lambda _p: {CORE_XC_ATTR: CORE_XC_NOT_AVAILABLE.encode()})
+        _check_core_xc(
+            SimpleNamespace(paths=SimpleNamespace(kin_ion_file=str(dummy_h5)), nlcc=True,
+                            input_dir=str(tmp_path), raw_input_keys=frozenset()),
+            None, None, printed.append,
+        )
+    assert any("WARNING:" in msg and "nlcc" in msg for msg in printed)
+
+    # 2. P2-6: non-replicated jax.Array rho_val refuses with GATE scf_potential_sharding
+    devs = jax.devices("cpu")[:4]
+    mesh = Mesh(np.array(devs).reshape(2, 2), ("x", "y"))
+    rho_sharded = jax.device_put(
+        jnp.ones((4, 4, 4), dtype=jnp.float64), NamedSharding(mesh, P("x", "y", None)),
+    )
+    assert not rho_sharded.sharding.is_fully_replicated
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ionic_gspace, "build_ionic_and_core",
+            lambda *_a, **_kw: (jnp.zeros((4, 4, 4)), jnp.ones((4, 4, 4)), jnp.ones((4, 4, 4), dtype=jnp.complex128)),
+        )
+        with pytest.raises(ValueError, match="GATE scf_potential_sharding"):
+            scf_potential.ionic_potential(
+                SimpleNamespace(bdot=np.eye(3), bvec=np.eye(3), blat=1.0),
+                {}, (4, 4, 4), truncation_2d=False, rho_val=rho_sharded,
+            )
