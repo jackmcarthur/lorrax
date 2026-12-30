@@ -67,6 +67,14 @@ done once, in the tables and in these matrices: nothing is summed over pairs (k,
 symmetry-closed unshifted k grids, the orbital sweep runs over the IBZ k-star wedge and
 symmetrizes the local tables and Wyckoff atom orbits rather than summing every full-zone k point.
 
+**Functions on the atoms** {#atomic-functions}. The orbitals on the sphere of an atom are expanded in local
+functions, as many as leave out at most $10^{-5}$ of their weight, and the matrices of (BT 3) in as many
+functions as keep them to $10^{-5}$ of their size (`band_tail_crystal._KERNEL_TOL`). With $10^{-3}$ the levels of
+GaAs move by 0.7 meV (rms) and by 3 meV at most, those of a cell of 368 atoms by 1.0 and 3.2 meV, and two
+choices of the local functions agree above the semicore states only from $10^{-5}$ on. The atom that needs
+most decides for all: in that cell aluminium needs 480 local functions and silicon 552 for its matrices, which
+together take 20 GB per GPU on four GPUs.
+
 The projectors are the DFT ones up to the wavefunction cutoff and fade out from there to
 the density cutoff. An earlier or sharper end rings in real space, outside the spheres, and
 the error lands in $M_3$ of the long waves.

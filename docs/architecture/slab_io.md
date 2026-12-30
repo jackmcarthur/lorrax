@@ -92,6 +92,13 @@ KV store (`GATE io_global_commit` on any rank error), (5) `"r"` returns here, (6
 `rank0_transaction(stage="SlabIO.metadata_commit")` reopens via `open_h5_settled(path, "a")`
 (`SETTLE_TIMEOUT_S = 60 s`), writes deferred attrs/small slabs, flushes, and stamps `lorrax_io_committed = 1`.
 
+A close that runs because of an exception never waits for the other ranks, which may sit in a
+device collective this rank will never join: `agree_io_error` leaves the rank's word in the store
+for those that do come, and an open PHDF5 handle is given up without `H5Fclose` (its file stays
+uncommitted) unless all ranks come to that close within 3 s, as after an error they all raise. An
+agreement inside an `except` block that handles its error waits as always. The exception then reaches the fail-fast hook, which ends the run; SIGTERM ends the
+peers at once, because JAX's preemption service is off (`runtime.init_jax_distributed`).
+
 `COMMIT_STATE = "lorrax_io_committed"` is an **`int32[1]` HDF5 dataset** (not an attribute):
 `SlabIO` explicitly writes `0` before any tensor writes (because `H5D_FILL_TIME_NEVER` leaves the
 dataset uninitialized on creation) and flips it to `1` last after `H5Fclose` + `agree_io_error`

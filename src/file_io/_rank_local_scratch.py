@@ -1821,6 +1821,8 @@ class CollectiveIOGuard:
     def _init_io_guard(
         self, *, io_path: str, io_stage_prefix: str, collective_close: bool = True,
     ) -> None:
+        from common.collectives import exception_mark
+        self._exception_at_open = exception_mark()
         self._io_lock = threading.Lock()
         self._io_err: BaseException | None = None
         self._io_closed: bool = False
@@ -1837,6 +1839,13 @@ class CollectiveIOGuard:
     def current_io_error(self) -> BaseException | None:
         with self._io_lock:
             return self._io_err
+
+    def _closing_because_of(self, context_error):
+        """``context_error``, or the exception a close in a ``finally`` runs in and was not told of."""
+        if context_error is not None:
+            return context_error
+        from common.collectives import exception_since
+        return exception_since(getattr(self, "_exception_at_open", None))
 
     def clear_io_error(self, expected: BaseException | None = None) -> None:
         """Clear latched ``_io_err`` once agreed across ranks (only if matching ``expected`` when given)."""
@@ -1858,14 +1867,18 @@ class CollectiveIOGuard:
         extra_error: BaseException | None = None,
         full_stage: str | None = None,
     ) -> None:
-        from common.collectives import agree_io_error
+        from common.collectives import agree_io_error, leave_io_agreement, process_count
 
         err = self.current_io_error() or extra_error or context_error
         stage_name = full_stage if full_stage is not None else (
             stage if "." in stage else f"{self._io_stage_prefix}.{stage}"
         )
         try:
-            agree_io_error(err, path=self._io_path, stage=stage_name)
+            if (context_error is not None and context_error is sys.exc_info()[1]
+                    and process_count() > 1):
+                leave_io_agreement(err, path=self._io_path, stage=stage_name)
+            else:
+                agree_io_error(err, path=self._io_path, stage=stage_name)
         except RuntimeError:
             if context_error is None:
                 raise
@@ -1883,6 +1896,7 @@ class CollectiveIOGuard:
         suppress_error: bool = False,
         stage: str = "close",
     ) -> None:
+        context_error = self._closing_because_of(context_error)
         do_agree = self._collective_close if agree is None else bool(agree)
         if not self._io_closed:
             try:

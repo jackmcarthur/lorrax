@@ -357,6 +357,53 @@ def reduce_bytes_to_all(buf: np.ndarray, *, key: str, reduce,
     return np.frombuffer(envelope[1:], dtype=np.uint8).copy()
 
 
+def leave_reduction(buf: np.ndarray, *, key: str) -> None:
+    """This rank's part of one :func:`reduce_bytes_to_all`, without waiting for anybody.
+
+    For a rank that is unwinding an exception: its peers may sit in a device collective it
+    will never join, and then never come here.  Those that do come complete the exchange: rank
+    zero's word stands as the result at once, of any other rank the record and the
+    acknowledgement are there when rank zero collects.
+    """
+    n_proc, proc_idx = int(jax.process_count()), int(jax.process_index())
+    from jax._src.distributed import global_state
+    client = global_state.client
+    if n_proc <= 1 or client is None:
+        return
+    record = np.ascontiguousarray(buf).tobytes()
+    publish_rank_record(client, key, proc_idx, n_proc, record)
+    if proc_idx == 0:
+        client.key_value_set_bytes(f"{key}/result", b"\0" + record)
+    else:
+        _arrive(client, f"{key}/read", n_proc - 1)
+
+
+def all_arrive(*, key: str, timeout_ms: int) -> bool:
+    """Whether every process comes to this call within ``timeout_ms``; the same answer on all.
+
+    The first word stored is the verdict: that of the last arrival, or of a process whose
+    patience ended.
+    """
+    n_proc = int(jax.process_count())
+    from jax._src.distributed import global_state
+    client = global_state.client
+    if n_proc <= 1 or client is None:
+        return True
+
+    def verdict(word: bytes | None) -> bool:
+        if word is not None:
+            try:
+                client.key_value_set_bytes(f"{key}/verdict", word)
+            except Exception:                            # noqa: BLE001  another was first
+                pass
+        return client.blocking_key_value_get_bytes(f"{key}/verdict", timeout_ms) == b"1"
+    last = client.key_value_increment(f"{key}/arrived", 1) == n_proc
+    try:
+        return verdict(b"1" if last else None)
+    except Exception:                                    # noqa: BLE001  nobody has decided yet
+        return verdict(b"0")
+
+
 def broadcast_bytes(buf: np.ndarray, *, key: str,
                     timeout_ms: int = 0) -> np.ndarray:
     """Broadcast a ``uint8`` numpy buffer from rank 0 to all JAX processes.

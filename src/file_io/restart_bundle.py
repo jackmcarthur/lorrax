@@ -1236,7 +1236,7 @@ class _AsyncRestartWriteSession:
                 for _arr in owned:
                     if isinstance(_arr, jax.Array) and not _arr.is_deleted():
                         _arr.delete()
-            if error is not None:
+            if error is not None or getattr(io, "_context_error", None) is not None:
                 return
             if (self._qirr is not None and self._qirr.store_wedge
                     and (self._v_touched or self._v_scr_touched or self._w0_touched)):
