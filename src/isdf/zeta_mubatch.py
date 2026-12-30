@@ -53,6 +53,7 @@ from isdf.zstore import (
     _MAX_ZSTORE_ASYNC_STAGE_BYTES,
     _XY,
     _ZERO_TILE_BYTES,
+    TileSink,
     ZStore,
     _admit_finalize,
     _compile_phase,
@@ -81,6 +82,8 @@ from isdf.zstore import (
     _tile_rows_split_q,
     _zero_program,
     _zstore_slice_4d_fn,
+    read_rows,
+    zeta_file_runs,
 )
 from isdf.route_g import (
     _BEST_ORBIT_BATCHES_CACHE,
@@ -184,9 +187,11 @@ def _tail_plan(zetas, V, S, *, q_owned):
     return programs, peak
 
 
-def _write_program(zeta, value, *, q_owned):
+def _write_program(zeta, value, *, q_owned, zeta_io=None):
+    """ζ tile → the centroid order ``zeta_io`` takes: the file's, or the packed one as it is."""
     mesh, Q, basis = zeta.mesh, zeta.store.Q, zeta.mu_basis
-    if not q_owned and (basis is None or basis.is_identity):
+    if not q_owned and (basis is None or basis.is_identity
+                        or getattr(zeta_io, 'packed_rows', False)):
         return _IDENTITY_PHASE, value
     if not q_owned:
         from common.centroid_basis import _compiled_basis_store
@@ -323,6 +328,12 @@ class ZetaG:
     """
 
     zeta_layout = 'G_flat'
+    #: Leave ζ in the host store after V, for the stages that read it later (the caller's choice;
+    #: a file that is wanted asks for it as well).
+    keep_zeta = False
+    #: The file at ``path`` holds this ζ (once :meth:`finish_file` returns).
+    in_file = False
+    _file = None                        # the file's rows on their way (SlabRowStream)
 
     def __init__(self, store, *, mesh, L_q, lu_piv, solver_kind,
                  batched_route, n_rmu_solve, n_rmu, mu_basis,
@@ -387,8 +398,20 @@ class ZetaG:
         return True
 
     @property
+    def holds_zeta(self) -> bool:
+        """The store holds ζ itself, solved: reading it needs no fit factor."""
+        return self.solver_kind == 'solved'
+
+    @property
+    def can_hold_zeta(self) -> bool:
+        """Whether the V pass can leave ζ in the store: a host store and a face factor."""
+        return self.solver_kind in _FACE_KINDS and self.store.placement == 'host'
+
+    @property
     def factor(self):
-        """The factor operand of :func:`_logical_solve`: B, C⁺ or (LU, pivots)."""
+        """The factor operand of :func:`_logical_solve`: B, C⁺ or (LU, pivots); None once solved."""
+        if self.holds_zeta:
+            return None
         if self.L_q is None:
             raise ValueError("ZetaG: fit factor was retired after its consuming V pass")
         return self.L_q if self.lu_piv is None else (self.L_q, self.lu_piv)
@@ -428,17 +451,25 @@ class ZetaG:
         caller retains an aliased reference to ``L_q``.  ``return_host_spill=True``
         keeps ``V`` in host RAM as a :class:`QHostSpill` without restoring a
         monolithic ``(Q, μ, μ)`` tensor onto device.
+
+        With a file pending, or ``keep_zeta`` set on the pass that consumes the factor, a host
+        store ends up holding ζ in place of Z (:attr:`holds_zeta`), and the file is written
+        from there while the caller goes on (:meth:`finish_file`).
         """
-        if self.pending_file is not None and with_v and zeta_io is None:
-            return self._contract_v_and_write(
-                v_table, keep=keep, print_fn=print_fn,
-                consume_fit_factor=consume_fit_factor,
-                _force_1q_host_v=_force_1q_host_v,
-                return_host_spill=return_host_spill,
-                keep_packed_v=keep_packed_v,
-                _use_2gemm=_use_2gemm,
-                room_bytes=room_bytes,
-                stage_plan=stage_plan)
+        if with_v and zeta_io is None and not self.holds_zeta and (
+                self.pending_file is not None or (self.keep_zeta and consume_fit_factor)):
+            route = (self._contract_v_and_hold if self.can_hold_zeta
+                     else self._contract_v_and_write if self.pending_file is not None else None)
+            if route is not None:
+                return route(
+                    v_table, keep=keep, print_fn=print_fn,
+                    consume_fit_factor=consume_fit_factor,
+                    _force_1q_host_v=_force_1q_host_v,
+                    return_host_spill=return_host_spill,
+                    keep_packed_v=keep_packed_v,
+                    _use_2gemm=_use_2gemm,
+                    room_bytes=room_bytes,
+                    stage_plan=stage_plan)
         if self.solver_kind in _FACE_KINDS:
             return self._contract_v_face(
                 v_table, keep=keep, zeta_io=zeta_io, with_v=with_v,
@@ -518,6 +549,111 @@ class ZetaG:
         _attach_vq_gpu_stats(V, stats_q6)
         return V
 
+    # -- ζ in the host store, and its file ------------------------------
+    def _contract_v_and_hold(self, v_table, *, consume_fit_factor: bool = False, **kw):
+        """V from the ζ tiles as they are solved, each tile then put over the Z tile it came from.
+
+        The pass waits for the device only.  A file that is wanted leaves from the store
+        afterwards, whole rows at a time, behind whatever the caller does next.
+        """
+        sink = TileSink(self.store)
+        V = self.contract_v(v_table, zeta_io=sink, consume_fit_factor=consume_fit_factor, **kw)
+        sink.sync_writes()
+        self.release_fit_factor(delete=bool(consume_fit_factor))
+        self._mark_solved()
+        if self.pending_file is not None:
+            self.in_file = True
+            self._start_file()
+        return V
+
+    def _mark_solved(self):
+        """The store's rows are ζ from here on, each device's own packed centroids."""
+        from common.gpu_utils import record_host_hold
+        self.store.hold_packed_rows()
+        self.solver_kind = 'solved'
+        record_host_hold("zeta", self.store.host_bytes())
+
+    def _start_file(self):
+        """Send the store's rows to the ζ file in the background (collective start)."""
+        from file_io.slab_io import SlabIO
+        shape = (self.store.Q, self.n_rmu, self.ngkmax)
+        self._file = SlabIO.open_row_stream(self.path, 'zeta_q_G', mesh=self.mesh, shape=shape)
+        if self._file is not None:
+            self._file.submit(self._file_runs(), self.store.rows_copy(into_store=False))
+            return
+        # Hundreds of ranks on one file, or no plain dataset: MPI-IO, waited for.
+        t0 = time.perf_counter()
+        with SlabIO(self.path, mode='a', mesh=self.mesh) as io:
+            io.create_dataset('zeta_q_G', shape=shape, dtype=np.complex128)
+            self.write_file(io)
+        self._file_done(time.perf_counter() - t0)
+
+    def _file_runs(self) -> list:
+        return zeta_file_runs(self.mesh, self.mu_basis, self.store.mu_pad, self.n_rmu,
+                              range(self.store.Q))
+
+    def finish_file(self, *, error: BaseException | None = None):
+        """Wait for the rows still on their way, then authenticate the file (collective; nothing
+        to do without one).  With ``error`` the file stays incomplete, and the next run refits."""
+        stream, self._file = self._file, None
+        if stream is None:
+            return
+        if error is not None:                     # the other ranks may never get here: agree nothing
+            stream.close(context_error=error, agree=False)
+            return
+        with timing.section("zeta_file.wait"):
+            stream.close()
+        self._file_done(stream.seconds)
+
+    def _file_done(self, seconds: float):
+        """Every rank's rows are in the committed file: provenance and the done flag, by rank 0."""
+        from file_io.isdf_header import mark_zeta_done, stamp_fit_provenance
+        from common.collectives import rank0_transaction
+        from common.production_report import emit_file_written
+        pending = self.pending_file
+
+        def complete():
+            if pending["provenance"] is not None:
+                stamp_fit_provenance(self.path, pending["provenance"])
+            mark_zeta_done(self.path)
+        if pending["complete"]:
+            rank0_transaction(self.path, stage="zeta_v_provenance", write=complete)
+        emit_file_written(
+            os.path.basename(self.path), os.path.abspath(self.path), elapsed_s=seconds,
+            dims=f"n_q = {self.store.Q}, n_mu = {self.n_rmu}, n_gvec = {self.ngkmax}")
+        self.pending_file = None
+
+    @property
+    def writing(self) -> bool:
+        """Rows are still on their way to the file: :meth:`finish_file` or :meth:`close` is due."""
+        return self._file is not None
+
+    @classmethod
+    def from_file(cls, path, *, mesh, mu_basis, mu_pad: int, n_rmu: int, ngk_per_q,
+                  gvec_components, g_tile: int):
+        """The ζ of a finished file in host memory, ready for V and the later readers.
+
+        Every process reads its own rows with a few threads; the mesh may differ from the
+        writer's.  None (on every rank) where the dataset is not one plain block.
+        """
+        from file_io.slab_io import SlabIO
+        stream = SlabIO.open_row_stream(path, 'zeta_q_G', mesh=mesh)
+        if stream is None:
+            return None
+        gvec = np.asarray(gvec_components, dtype=np.int32)
+        store = ZStore(
+            mesh=mesh, mu_pad=int(mu_pad), b=int(mu_pad), n_batch=1, placement='host',
+            q_axis=padded_axis(int(gvec.shape[0]), _mesh_size(mesh), name="stored q rows"),
+            g_axis=padded_axis(int(gvec.shape[-1]), int(g_tile), name="ζ-sphere G tiles"))
+        zeta = cls(store, mesh=mesh, L_q=None, lu_piv=None, solver_kind='rank_truncate',
+                   batched_route='auto', n_rmu_solve=int(n_rmu), n_rmu=int(n_rmu),
+                   mu_basis=mu_basis, ngk_per_q=ngk_per_q, gvec_components=gvec, path=path)
+        zeta._mark_solved()
+        with stream:
+            stream.wait(stream.submit(zeta._file_runs(), store.rows_copy(into_store=True)))
+        zeta.in_file, zeta.read_seconds = True, stream.seconds
+        return zeta
+
     def _contract_v_and_write(self, v_table, *, keep, print_fn=None,
                               consume_fit_factor: bool = False,
                               _force_1q_host_v: bool = False,
@@ -526,7 +662,8 @@ class ZetaG:
                               _use_2gemm: bool | None = None,
                               room_bytes: int | None = None,
                               stage_plan=None):
-        """Persist the same ζ tiles used in V, then authenticate the closed file.
+        """Persist the same ζ tiles used in V, then authenticate the closed file: the route of a
+        store on scratch disk, which has no host copy to write from (V waits for the file).
 
         The header/dataset already exist with ``zeta_is_done=False``. A failed
         or truncated pass cannot advertise a reusable file. The existing tile
@@ -768,7 +905,8 @@ class ZetaG:
         resident_need = qm_bytes + one_q_m + tile_bytes
         l_store = try_wrap_q_store(self.L_q, mesh_xy=mesh)
         b_is_host_spill = bool(l_store is not None and not l_store.is_resident)
-        use_1q_host_v = _should_use_1q_host_v(
+        # A solved store has no factor to stage: its V is held on the device, then handed on.
+        use_1q_host_v = (not self.holds_zeta) and _should_use_1q_host_v(
             bool(consume_fit_factor), qm_bytes, one_q_m, tile_bytes, agreed_live_room,
             Q=Q, b_is_host_spill=b_is_host_spill, with_v=bool(with_v),
             is_accel=is_accel, force_1q_host_v=bool(_force_1q_host_v or return_host_spill),
@@ -828,7 +966,7 @@ class ZetaG:
                 _face_step_2gemm_kernel(mesh, Q, st.g_tile, direct_face=direct_face)
                 if use_2gemm else _face_step_kernel(
                     mesh, Q, st.g_tile, bool(with_v),
-                    inverse=(self.solver_kind == 'inverse'),
+                    inverse=(self.solver_kind == 'inverse'), solved=self.holds_zeta,
                     direct_face=direct_face, need_zt=need_zt, room_hint=step_room)
             )
             # Launch fused step and tail compiles concurrently on helper threads while
@@ -862,7 +1000,8 @@ class ZetaG:
             tail_v_in = [] if (not with_v or skip_unpack_v) else [carry[0]]
             tail_s_in = [s_out_abs] if with_v else []
             tail, tail_peak = _tail_plan([self], tail_v_in, tail_s_in, q_owned=False)
-            writer = _write_program(self, outputs[2], q_owned=False) if need_zt else None
+            writer = (_write_program(self, outputs[2], q_owned=False, zeta_io=zeta_io)
+                      if need_zt else None)
             peak = max(
                 _single_pass_peak(_local_bytes(tile_shape), read_peak, step, tail_peak, writer, zeta_io),
                 fin_peak,
@@ -972,6 +1111,12 @@ class ZetaG:
             tail_s = tail[0]
         S = tail_s(S) if tail_s is not None else S
         self.shell, self.shell_slots = S, keep
+        face = NamedSharding(mesh, P(None, 'x', 'y'))
+        if V.sharding != face:
+            # One device: JAX names an output after any input laid out alike.  Another name makes
+            # later programs compile again, and such a one does not open its solver context.
+            from common.collectives import put_local_device_shards
+            V = put_local_device_shards(V.shape, face, [(s.device, s.data) for s in V.addressable_shards])
         if return_host_spill:
             from common.collectives import spill_to_q_host
             stats_q6 = np.asarray(
@@ -1127,7 +1272,8 @@ class ZetaG:
                 tail_1q_v = None
                 tail_1q_peak = 0
                 V_store = None
-            writer_1q = _write_program(self, outputs_1q[2], q_owned=False) if need_zt else None
+            writer_1q = (_write_program(self, outputs_1q[2], q_owned=False, zeta_io=zeta_io)
+                         if need_zt else None)
             peak_1q = max(
                 _single_pass_peak(
                     _local_bytes(tile_shape_1q), read_peak_1q, _new_bytes(e_step_1q),
@@ -1353,7 +1499,8 @@ class ZetaG:
             2x concat peak).
           - ``to_host=True``: a host-sharded dict ``{dev: ndarray(mu_loc, ngk_q)}`` so
             peak GPU HBM stays strictly ``O(N_G^0)`` (1 fit factor + 1 G-tile).
-        Works without requiring ``write_zeta_file = true``.
+        Works without requiring ``write_zeta_file = true``.  A solved store
+        (:attr:`holds_zeta`) is copied, not solved again.
         """
         from common.collectives import device_put_process_local_cached
 
@@ -1361,6 +1508,14 @@ class ZetaG:
         q_i = int(q_idx)
         if not (0 <= q_i < int(st.Q)):
             raise IndexError(f"ZetaG.materialize_1q_zeta: q_idx={q_i} out of range [0, {st.Q})")
+        if self.holds_zeta:
+            if not to_host:
+                return self.read_1q(q_i)
+            n_loc = int(st.mu_pad) // _mesh_size(mesh)
+            bufs = {dev.id: np.empty((n_loc, int(self.ngk_per_q[q_i])), np.complex128)
+                    for dev in mesh.local_devices}
+            st.rows_fetch(q_i)(0, n_loc, bufs)()
+            return {dev: bufs[dev.id] for dev in mesh.local_devices}
         if self.L_q is None:
             raise ValueError("ZetaG.materialize_1q_zeta: fit factor was already retired")
         if self.solver_kind not in _FACE_KINDS:
@@ -1575,6 +1730,17 @@ class ZetaG:
                 _safe_delete_array(F_1q)
             del F_1q
 
+    def read_1q(self, q_idx: int, take=None, *, rows: int | None = None, **solve_kw):
+        """One q of ζ, whole on the device or in parts of rows to ``take`` (:func:`isdf.zstore.read_rows`).
+
+        A store that still holds Z solves it G tile by G tile, so there the only part is the whole.
+        """
+        if self.holds_zeta:
+            return read_rows(self.mesh, self.store.mu_pad, int(np.max(self.ngk_per_q)),
+                             self.store.rows_fetch(int(q_idx)), take, rows=rows)
+        zeta = self.materialize_1q_zeta(int(q_idx), **solve_kw)
+        return zeta if take is None else take(zeta, 0)
+
     def release_fit_factor(self, *, delete: bool = False):
         """Retire this owner's factor after its last contraction, retaining head columns.
 
@@ -1593,10 +1759,17 @@ class ZetaG:
         if delete and piv is not None:
             _safe_delete_array(piv)
 
-    def close(self):
-        self.store.close()
-        self.release_fit_factor()
-        self.shell = None
+    def close(self, *, error: BaseException | None = None):
+        """Complete the file that is on its way (not with ``error``) and release everything."""
+        try:
+            self.finish_file(error=error)
+        finally:
+            if self.holds_zeta and self.store.host_bytes():
+                from common.gpu_utils import record_host_hold
+                record_host_hold("zeta", 0.0)
+            self.store.close(**({} if error is None else dict(collective=False, suppress_error=True)))
+            self.release_fit_factor()
+            self.shell = None
 
 
 def _logical_solve(solver_kind: str, n_log: int):
@@ -1619,8 +1792,9 @@ def _factor_specs(solver_kind: str):
 _ACC_SPEC = P(_XY, None, None)
 
 #: Factor kinds whose ζ is formed on the face: the charge channel's B (ζ = B(BᴴZ)) and a
-#: current channel's mesh inverse (ζ = C⁻¹Z, isdf.core.transverse_factor_layout).
-_FACE_KINDS = ('rank_truncate', 'inverse')
+#: current channel's mesh inverse (ζ = C⁻¹Z, isdf.core.transverse_factor_layout); 'solved': the
+#: store holds ζ, there is no factor left (ZetaG.holds_zeta).
+_FACE_KINDS = ('rank_truncate', 'inverse', 'solved')
 
 
 def _face_coulomb_gram(mesh, left, weights, right, acc=None, *, budget_bytes=None):
@@ -1831,13 +2005,16 @@ def _face_kernels(mesh, Q, g_tile, with_v, inverse=False, *, room_hint: int | No
     return fn
 
 
-def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
+def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False, solved=False,
                       direct_face=False, need_zt=False, room_hint: int | None = None):
-    """Fused single-program face finalize step: optional ``to_face`` + ``apply`` + ``acc``."""
+    """Fused single-program face finalize step: optional ``to_face`` + ``apply`` + ``acc``.
+
+    ``solved``: the tile is ζ already and the factor operand is None.
+    """
     from distrib_la import cuda_lhs_jit, matmul
     room = _face_room(room_hint)
     key = ('face_step', _mesh_id(mesh), int(Q), int(g_tile), bool(with_v),
-           room, bool(inverse), bool(direct_face), bool(need_zt))
+           room, bool(inverse), bool(direct_face), bool(need_zt), bool(solved))
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
@@ -1849,7 +2026,9 @@ def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
     n_q = int(Q)
 
     def _one_q(F_q, Z_q, v_q, ngk_q, sl_q, t, V_q, S_q):
-        if inverse:
+        if solved:
+            zeta_q = Z_q
+        elif inverse:
             zeta_q = _f_apply(mesh, F_q, Z_q) if square else gemm(F_q, Z_q)
         else:
             zeta_q = _b_bh(mesh, F_q, Z_q)
@@ -1865,7 +2044,7 @@ def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
 
         def scan_body(carry, q):
             V_c, S_c = carry
-            F_q = jax.lax.dynamic_slice_in_dim(F, q, 1, axis=0)
+            F_q = None if solved else jax.lax.dynamic_slice_in_dim(F, q, 1, axis=0)
             Z_q = jax.lax.dynamic_slice_in_dim(Z_face, q, 1, axis=0)
             v_q = jax.lax.dynamic_slice_in_dim(v, q, 1, axis=0) if with_v else None
             ngk_q = jax.lax.dynamic_slice_in_dim(ngk, q, 1, axis=0)

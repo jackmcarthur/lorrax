@@ -41,6 +41,24 @@ def _local_device_count(mesh_xy) -> int:
     return max(1, len(ld)) if ld else 1
 
 
+def _even_g_tile(per_g: float, n_g: int, align: int, target: float) -> int:
+    """G columns per tile at ``per_g`` bytes each: a fifth of the budget or 8 tiles of memory at
+    most, a multiple of ``align``, and no sliver at the end."""
+    cap = min(0.20 * target, 8.0 * float(TILE_BYTES))
+    widest = min(int(max(align, (cap // max(per_g, 1.0)) // align * align)),
+                 math.ceil(n_g / align) * align)
+    n_tiles = math.ceil(n_g / widest)
+    return math.ceil(math.ceil(n_g / n_tiles) / align) * align
+
+
+def zeta_g_tile(n_q: int, mu: int, n_g: int, mesh_xy) -> int:
+    """The G tile of a V pass over a finished ζ: :func:`plan_zeta_route_g`'s rule for the faces."""
+    from common.gpu_utils import device_budget_bytes
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    per_g = 3.0 * _c128(n_q, mu, 1, shard=px * py) + 4.0 * _c128(1, mu, 1, shard=px)
+    return _even_g_tile(per_g, int(n_g), py, float(device_budget_bytes()))
+
+
 def zstore_layout(q_count, mu_slots, g_carrier, *, n_vertex, n_ranks,
                   host_budget_bytes, n_local_devices: int = 1):
     """Return complex128 store bytes per rank and its host/disk placement.
@@ -746,13 +764,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     else:
         per_g = 6.0 * _c128(q_g_eff, mu, 1, shard=P_)
         g_align = P_
-    g_cap = min(0.20 * target, 8.0 * float(TILE_BYTES))
-    g_max = min(
-        int(max(g_align, (g_cap // max(per_g, 1.0)) // g_align * g_align)),
-        math.ceil(N_G / g_align) * g_align,
-    )
-    n_Gt = math.ceil(N_G / g_max)
-    g_tile = math.ceil(math.ceil(N_G / n_Gt) / g_align) * g_align
+    g_tile = _even_g_tile(per_g, N_G, g_align, target)
     n_Gt = math.ceil(N_G / g_tile)
 
     def _resolve_tier_and_store(g_tile_cur: int, n_Gt_cur: int, *, force_disk: bool = False):

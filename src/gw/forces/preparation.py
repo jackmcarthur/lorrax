@@ -430,7 +430,7 @@ class Preparation:
                 "and a Fermi surface moves with the atoms; fix: a system with a gap.")
         stored = reader = None
         try:
-            reader = bt._zeta_reader(zeta_source, meta, mesh_xy, ahead=True)
+            reader = bt._zeta_reader(zeta_source, meta, mesh_xy)
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
                 self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
                                              kernel_tol=_KERNEL_TOL, orbital_tol=_ORBITAL_TOL)

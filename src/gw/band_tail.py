@@ -256,10 +256,16 @@ def _unpack_hermitian_face_program(mesh):
 
 
 def _file_backed_zeta_path(zeta_source, mesh_xy) -> str | None:
-    """Return agreed on-disk ``zeta_q.h5`` path when ``zeta_source`` is file-backed, else ``None``."""
+    """Return agreed on-disk ``zeta_q.h5`` path when ``zeta_source`` is file-backed, else ``None``.
+
+    A live source may have its file as well: it is complete once the source is closed, which
+    the driver does before Stage 2.
+    """
     from file_io.commit_state import agreed_path_exists
-    if zeta_source is None or hasattr(zeta_source, "materialize_1q_zeta"):
+    if zeta_source is None:
         return None
+    if hasattr(zeta_source, "materialize_1q_zeta"):
+        return os.fspath(zeta_source.path) if getattr(zeta_source, "in_file", False) else None
     raw = zeta_source if isinstance(zeta_source, (str, os.PathLike)) else getattr(zeta_source, "path", None)
     cand = os.fspath(raw) if isinstance(raw, (str, os.PathLike)) else ""
     return cand if (cand and agreed_path_exists(cand, is_file=True, mesh=mesh_xy)) else None
@@ -568,20 +574,27 @@ def matrix_store(
 # The potentials of the interpolation vectors
 # ---------------------------------------------------------------------------
 
-def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None, ahead: bool = False):
+def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None):
     """``read(iq) -> zeta (1, mu_packed, n_G)`` at ``P(None, ('x','y'), None)``, and its G lists.
 
-    ``ahead``: the first q is read from its file while the caller does something else.
+    ``read(iq, take=f)`` keeps no whole zeta on the device: ``f(part, first)`` gets every rank's
+    own rows ``first .. first + m`` as ``(1, m P, n_G)``, part after part, and owns them
+    (``rows=m`` sets their number; :func:`isdf.zstore.read_rows`).  The source is the copy in
+    host memory or the file; a store that still has to be solved gives one part, the whole.
     """
+    from file_io.slab_io import SlabIO
+    from isdf.zstore import read_rows, zeta_file_fetch
     from .hl_ppm import _live_zeta_room_kw, _open_hl_zeta_reader
 
     ctx, is_live = _open_hl_zeta_reader(zeta_source, meta=meta, mesh_xy=mesh_xy)
     loader = ctx.__enter__()
-    closed = [False]
+    closed, streams = [False], []        # the file's row stream, from the first read on
 
     def close(exc_type=None, exc_val=None, exc_tb=None):
         if not closed[0]:
             closed[0] = True
+            for stream in filter(None, streams):
+                stream.close(context_error=exc_val, agree=exc_val is None)
             ctx.__exit__(exc_type, exc_val, exc_tb)
 
     try:
@@ -591,30 +604,31 @@ def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None, a
         close(type(exc), exc, exc.__traceback__)
         raise
 
+    if is_live and hasattr(loader, "read_1q"):
+        def read(iq, take=None, *, rows=None):
+            return loader.read_1q(iq, take, rows=rows, **_live_zeta_room_kw(loader, room_bytes))
+        read.takes_parts = True
+        return read, g_all, ngk, close
     if is_live:
         extra_kw = _live_zeta_room_kw(loader, room_bytes)
-        read = (
-            (lambda iq, _fn=loader.materialize_1q_zeta, _kw=extra_kw: _fn(iq, **_kw))
-            if extra_kw else loader.materialize_1q_zeta
-        )
-        return read, g_all, ngk, close
+        return partial(loader.materialize_1q_zeta, **extra_kw), g_all, ngk, close
 
-    n_mu = int(meta.mu_basis.n_canonical)
-    waiting = {0: loader.prefetch_zeta_G_slab(q_offset=0, q_count=1, mu_offset=0, mu_count=n_mu)} if ahead else {}
-
-    def close_all(exc_type=None, exc_val=None, exc_tb=None):
-        while waiting:
-            waiting.popitem()[1].close()
-        close(exc_type, exc_val, exc_tb)
-
-    def read(iq):
-        early = waiting.pop(int(iq), None)
-        z = (loader.read_zeta_G_slab(q_offset=int(iq), q_count=1, mu_offset=0, mu_count=n_mu)
-             if early is None else early.get())
+    def read(iq, take=None, *, rows=None):
+        if not streams:
+            streams.append(SlabIO.open_row_stream(str(zeta_source), "zeta_q_G", mesh=mesh_xy))
+        if streams[0] is not None:
+            mu_pad = int(meta.mu_basis.n_packed)
+            fetch = zeta_file_fetch(
+                streams[0], mesh_xy, meta.mu_basis, mu_pad, int(loader.n_rmu), int(iq))
+            return read_rows(mesh_xy, mu_pad, int(g_all.shape[-1]), fetch, take, rows=rows)
+        z = loader.read_zeta_G_slab(q_offset=int(iq), q_count=1, mu_offset=0,
+                                    mu_count=int(meta.mu_basis.n_canonical))
         # A collective read must not wait for a collective of the device queue.
-        return jax.block_until_ready(meta.mu_basis.pack_axis(z, 1, spec=_BY_MU, consume=True))
+        z = jax.block_until_ready(meta.mu_basis.pack_axis(z, 1, spec=_BY_MU, consume=True))
+        return z if take is None else take(z, 0)
 
-    return read, g_all, ngk, close_all
+    read.takes_parts = True
+    return read, g_all, ngk, close
 
 
 def _wedge_q(op, meta) -> np.ndarray:

@@ -28,9 +28,12 @@ import functools
 import hashlib
 import itertools
 import math
+import mmap
 import os
+import queue
 import sys
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Sequence
@@ -3792,6 +3795,203 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         return self.current_io_error()
 
 
+_ROW_DIRECT_MIN_BYTES = 1 << 20        # below this a call goes through the page cache
+
+
+class _RowJob:
+    """One :meth:`SlabRowStream.submit`: ``done`` once all its pieces are moved."""
+
+    def __init__(self, n_pieces: int) -> None:
+        self.left, self.done = int(n_pieces), threading.Event()
+        if self.left == 0:
+            self.done.set()
+
+
+class SlabRowStream(CollectiveIOGuard):
+    """This process's rows of one contiguous dataset, moved in the background by a few threads.
+
+    Created by :meth:`file_io.slab_io.SlabIO.open_row_stream`.  :meth:`submit` takes ``runs``
+    ``[(tag, first file row, rows)]``, blocks of consecutive file rows (the leading axes
+    flattened) this process owns, and ``copy(tag, r0, r1, rows)``, the caller's half of the move,
+    NumPy only and called on the threads: writing, it fills ``rows`` ``(r1 - r0, n_col)`` with the
+    block's rows ``r0..r1``; reading, it takes them.  :meth:`wait` and :meth:`close` are collective
+    (errors are agreed across ranks); closing after a write commits the file.
+
+    Direct I/O in calls of 64 MiB, each thread from its own page-aligned buffer: buffered writes
+    of one file wait for each other at its inode lock, so a node writes one stream however many
+    ranks and threads it has, and a collective ``H5Dwrite`` has one aggregator per node (0.35 to
+    0.69 GB/s per node in 50 runs of December 2026).  Bytes outside whole pages, at the ends of
+    a block, and short pieces go through the page cache.
+    """
+
+    def __init__(self, path: str, name: str, *, offset: int, n_col: int, dtype,
+                 write: bool) -> None:
+        self._path = os.fspath(path)
+        self._init_io_guard(io_path=self._path, io_stage_prefix=f"slab_io.rows.{name}",
+                            collective_close=True)
+        self._offset, self._write, self._dtype = int(offset), bool(write), np.dtype(dtype)
+        self._n_col, self._row_bytes = int(n_col), int(n_col) * int(self._dtype.itemsize)
+        self._io_threads = capped_stripe_workers(4)
+        flags = os.O_RDWR if self._write else os.O_RDONLY
+        self._fd: int | None = _open_fd_agreed(self._path, flags, stage=f"slab_io.rows_open.{name}")
+        self._fd_direct: int | None = None
+        try:
+            self._fd_direct = os.open(self._path, flags | getattr(os, "O_DIRECT", 0))
+        except OSError:                           # a file system without direct I/O
+            pass
+        self._fds = [fd for fd in (self._fd, self._fd_direct) if fd is not None]
+        self._size = int(os.fstat(self._fd).st_size)
+        self._pieces: queue.SimpleQueue = queue.SimpleQueue()
+        self._threads: list[threading.Thread] = []
+        self._lock, self._stop = threading.Lock(), False
+        self.nbytes, self._t0, self._t1 = 0, None, None
+
+    @property
+    def seconds(self) -> float:
+        """Wall time from the first request to the last piece moved."""
+        return 0.0 if self._t0 is None or self._t1 is None else self._t1 - self._t0
+
+    def submit(self, runs, copy) -> _RowJob:
+        """Queue the rows of ``runs`` and return at once."""
+        if self._io_closed:
+            raise RuntimeError(f"SlabRowStream({self._path!r}) is closed")
+        pieces = []
+        for tag, row0, n_rows in runs:
+            base = self._offset + int(row0) * self._row_bytes
+            pieces += [(tag, base, *cut) for cut in self._cut(base, int(n_rows))]
+        job = _RowJob(len(pieces))
+        self._t0 = time.perf_counter() if self._t0 is None else self._t0
+        self.nbytes += sum(hi - lo for *_, lo, hi in pieces)
+        for piece in pieces:
+            self._pieces.put((job, copy, *piece))
+        while len(self._threads) < min(self._io_threads, len(pieces)):
+            self._threads.append(threading.Thread(
+                target=self._work, name=f"lorrax-rows-{len(self._threads)}", daemon=True))
+            self._threads[-1].start()
+        return job
+
+    def wait(self, job: _RowJob) -> None:
+        """The rows of ``job`` are moved on every rank, or every rank raises (collective)."""
+        job.done.wait()
+        self.agree_io("move")
+
+    def _cut(self, base: int, n_rows: int):
+        """``(r0, r1, lo, hi)`` per piece: file bytes ``[lo, hi)`` and the block's rows they touch."""
+        rb, end = self._row_bytes, base + n_rows * self._row_bytes
+        if not self._write:                       # whole rows; two reads may share a page
+            step = max(1, _DEFAULT_STRIPE_BYTES // max(1, rb))
+            return [(r, min(r + step, n_rows), base + r * rb, base + min(r + step, n_rows) * rb)
+                    for r in range(0, n_rows, step)]
+        cuts, lo = [], base                       # whole stripes; two direct writes share no page
+        while lo < end:
+            hi = min(end, (lo // _DEFAULT_STRIPE_BYTES + 1) * _DEFAULT_STRIPE_BYTES)
+            cuts.append(((lo - base) // rb, -(-(hi - base) // rb), lo, hi))
+            lo = hi
+        return cuts
+
+    def _work(self) -> None:
+        raw = np.empty(0, np.uint8)
+        for job, copy, tag, base, r0, r1, lo, hi in iter(self._pieces.get, None):
+            try:
+                if not self._stop and self.current_io_error() is None:
+                    need = (r1 - r0) * self._row_bytes + 2 * _QSPILL_ALIGN_BYTES
+                    if raw.size < need:
+                        raw = np.frombuffer(mmap.mmap(
+                            -1, need, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS), np.uint8)
+                    move = self._write_piece if self._write else self._read_piece
+                    move(raw, copy, tag, base, r0, r1, lo, hi)
+            except BaseException as exc:  # noqa: BLE001
+                self.record_io_error(exc)
+            with self._lock:
+                job.left -= 1
+                if job.left == 0:
+                    self._t1 = time.perf_counter()
+                    job.done.set()
+
+    def _write_piece(self, raw, copy, tag, base, r0, r1, lo, hi) -> None:
+        start = base + r0 * self._row_bytes
+        shift = start % _QSPILL_ALIGN_BYTES       # buffer and file agree modulo the page
+        rows = raw[shift:shift + (r1 - r0) * self._row_bytes].view(self._dtype)
+        copy(tag, r0, r1, rows.reshape(r1 - r0, self._n_col))
+        src = raw[shift + lo - start:shift + hi - start]
+        a, b = _qspill_align(lo), hi // _QSPILL_ALIGN_BYTES * _QSPILL_ALIGN_BYTES
+        cached = [(lo, hi)]
+        if self._direct(_dispatch_pwrite_exact, src[a - lo:max(a, b) - lo], a):
+            cached = [(lo, a), (b, hi)]
+        for e0, e1 in cached:
+            if e1 > e0:
+                _dispatch_pwrite_exact(self._fd, src[e0 - lo:e1 - lo], e0, e1 - e0)
+                if e1 - e0 >= _ROW_DIRECT_MIN_BYTES:
+                    evict_written_range(self._fd, e0, e1 - e0)
+
+    def _read_piece(self, raw, copy, tag, base, r0, r1, lo, hi) -> None:
+        a, b = lo // _QSPILL_ALIGN_BYTES * _QSPILL_ALIGN_BYTES, _qspill_align(hi)
+        if b > self._size or not self._direct(_dispatch_pread_exact, raw[:b - a], a):
+            _dispatch_pread_exact(self._fd, raw[lo - a:hi - a], lo, hi - lo)
+            _dispatch_fadvise_dontneed(self._fd, lo, hi - lo)
+        rows = raw[lo - a:hi - a].view(self._dtype)
+        copy(tag, r0, r1, rows.reshape(r1 - r0, self._n_col))
+
+    def _direct(self, move, view, off: int) -> bool:
+        """``move`` whole pages with direct I/O; False where they are few or the file system refuses."""
+        fd = self._fd_direct
+        if fd is None or view.nbytes < _ROW_DIRECT_MIN_BYTES:
+            return False
+        try:
+            move(fd, view, off, view.nbytes)
+            return True
+        except OSError as exc:
+            if exc.errno != errno.EINVAL:
+                raise
+            self._fd_direct = None                # not closed here: another thread may be in a call
+            record_io_health("o_direct_einval_fallbacks")
+            return False
+
+    def _drain_io_workers(self) -> None:
+        for _ in self._threads:
+            self._pieces.put(None)
+        for th in self._threads:
+            th.join()
+        if self._write and not self._stop and self._fd is not None and self._t0 is not None:
+            sync_file_range_flush(self._fd, 0, self._size)     # the cached ends of this node's blocks
+
+    def _release_io_resources(self) -> None:
+        self._fd = self._fd_direct = None
+        while self._fds:
+            try:
+                os.close(self._fds.pop())
+            except OSError:
+                pass
+
+    def close(self, *, context_error: BaseException | None = None, agree: bool | None = None,
+              suppress_error: bool = False, stage: str = "close") -> None:
+        first = not self._io_closed
+        self._stop = self._stop or context_error is not None
+        super().close(context_error=context_error, agree=agree, suppress_error=suppress_error,
+                      stage=stage)
+        if first and self._write and context_error is None and not suppress_error:
+            _fsync_and_commit(self._path)
+
+
+def _fsync_and_commit(path: str) -> None:
+    """After every rank's bytes are out: rank 0 syncs the file and marks it committed."""
+    from common.collectives import barrier, rank0_transaction
+    from .hdf5_owner import STACK_H5PY, open_scope
+
+    def _write():
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        with open_scope(path, STACK_H5PY, "a", where="slab_io.rows_commit"), \
+                open_h5_settled(path, "a") as f:
+            set_commit_state(f, True)
+
+    barrier("slab_io.rows_commit")
+    rank0_transaction(path, stage="slab_io.rows_commit", write=_write)
+
+
 @functools.lru_cache(maxsize=16)
 def _face_1q_update_rows_fn(mesh: Mesh):
     """Cached donated row-strip scatter into a 1-q ``P(None, 'x', 'y')`` face."""
@@ -3913,6 +4113,7 @@ __all__ = [
     "QDiskSpill",
     "SlabContigHandle",
     "SlabPrefetcher",
+    "SlabRowStream",
     "ZDiskSpill",
     "_ContigMultiDatasetWriter",
     "_DEFAULT_QSPILL_STAGE_BYTES",

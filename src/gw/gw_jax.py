@@ -1057,12 +1057,15 @@ def _close_isdf_restart_sessions(isdf, *, error: BaseException | None = None) ->
     return False
 
 
-def _close_hl_zeta_source(isdf) -> None:
-    """Release any retained live ZetaG handle held for G-space HL-PPM (idempotent)."""
+def _close_hl_zeta_source(isdf, *, error: BaseException | None = None) -> None:
+    """Release the ζ kept for a later stage (its last reader is done) and complete its file."""
+    from .gw_init_vcoul import close_live_zeta
     hl_z = getattr(isdf, "hl_zeta_source", None)
     if hl_z is not None and callable(getattr(hl_z, "close", None)):
+        if error is None and hasattr(hl_z, "finish_file"):
+            hl_z.finish_file()          # a file that was asked for and cannot be written is an error
         try:
-            hl_z.close()
+            close_live_zeta(hl_z, error=error)
         except OSError as exc:
             log.debug(f"  [hl_ppm] close live ZetaG failed: {exc}")
     if hasattr(isdf, "hl_zeta_source"):
@@ -1080,7 +1083,7 @@ def _managed_restart_sessions(isdf):
         raise
     finally:
         _close_isdf_restart_sessions(isdf, error=err)
-        _close_hl_zeta_source(isdf)
+        _close_hl_zeta_source(isdf, error=err)
 
 
 def _format_isdf_layout_receipt(isdf, records) -> str:
