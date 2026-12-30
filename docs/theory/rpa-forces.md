@@ -499,7 +499,7 @@ where one matrix $N_\mu^2$ has 3.2 GB; GB over all GPUs, sizes as measured.
 | slopes of the stored and occupied bands | 28 | stored bands; half as real rows | host |
 | results of four weights at once | 45 | stored bands; one after the other 11 | |
 | atoms: local functions, bases, projectors | 47 | omitted bands | host |
-| pull of the fields onto the atoms | 48 | omitted bands; in parts, each a further pass over the fields | |
+| pull of the fields onto the atoms | 86 | omitted bands; in parts, each a further pass over the fields | |
 | occupied orbitals on the FFT grid | 45 | responses; in parts, with more transforms | made again |
 
 Most of this goes with the number of GPUs, the work tiles (10 to 15 GB per GPU) do not. The omitted bands need the most at the same time. The

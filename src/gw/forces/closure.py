@@ -190,10 +190,11 @@ class Closure:
         n_own, n_s = (int(d) for d in atoms.index.addressable_shards[0].data.shape)
         n_mix, n_local, n_r = int(self.c.shape[2]), int(self.local.shape[1]), int(np.prod(crystal.grid))
         free = memory.room_or_none(bucketed=True)                   # the least of all ranks, in steps: it sets compiled shapes
-        self.room = prep.device_budget if free is None else min(prep.device_budget, free / FORCES_CLOSURE_FREE)
+        free = prep.device_budget if free is None else free
+        self.room = min(prep.device_budget, free / FORCES_CLOSURE_FREE)
         # Atoms of a rank in one pass over the fields, and of these at a time in the passes over the orbitals.
-        many = self._parts(n_own, 8.0 * n_s * 3 * int(atoms.rank), FORCES_PASS_FRAC)
-        few = self._parts(many, 8.0 * n_s * 2 * len(bte._GROUPS) * n_mix**2 * n_local, FORCES_ATOMS_FRAC)
+        many = self._parts(n_own, 8.0 * n_s * 3 * int(atoms.rank), FORCES_PASS_FRAC * free)
+        few = self._parts(many, 8.0 * n_s * 2 * len(bte._GROUPS) * n_mix**2 * n_local, FORCES_ATOMS_FRAC * self.room)
         spheres, put = (atoms.index, self.hamiltonian.projectors.position, self.local), lambda x: everywhere(np.int32(x), mesh)
         e_ref, done = everywhere(np.float64(crystal.levels.top_ry), mesh), 0
         for start in self._starts(n_own, many):
@@ -241,9 +242,10 @@ class Closure:
         force, potential = (np.asarray(collectives.psum_replicate(np.asarray(x), mesh)) for x in (force, potential))
         return (*rows, (np.asarray(here(v_bar)) + potential).reshape(-1), force)
 
-    def _parts(self, n: int, size: float, share: float) -> int:
-        """How many of ``n`` atoms with matrices of ``size`` bytes fit into this share of the room, in equal parts."""
-        fit = max(1, min(n, int(share * self.room / size)))
+    @staticmethod
+    def _parts(n: int, size: float, room: float) -> int:
+        """How many of ``n`` atoms with matrices of ``size`` bytes fit into ``room``, in equal parts."""
+        fit = max(1, min(n, int(room / size)))
         return -(-n // -(-n // fit))
 
     @staticmethod

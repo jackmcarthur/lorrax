@@ -292,12 +292,13 @@ BAND_TAIL_PARK_HOST_FRAC = 0.375
 FORCES_FREE, FORCES_RESERVE = 0.4, 60
 #: The closure of the forces: if this part of the budget is free it takes the whole budget as its room, else as much less.
 FORCES_CLOSURE_FREE = 0.65
-#: Shares of that room: the pull of the atoms done in one pass over the fields, and the matrices of those that a rank works
-#: on at a time.
-FORCES_PASS_FRAC, FORCES_ATOMS_FRAC = 0.35, 0.25
-#: What the closure keeps of the atoms, in the units of ``BAND_TAIL_BASES`` and measured in the same run: their bases, and
-#: these with the local functions and the powers of the projectors.
-FORCES_BASES, FORCES_ATOMS = 380, 1140
+#: Share of what is free that the pull of the atoms done in one pass over the fields may take: on its way between the ranks it
+#: takes 1.4 times as much again (15.5 GB beside 10.8 GB, 46 atoms per device).  Share of the room for the matrices of those
+#: that a rank works on at a time.
+FORCES_PASS_FRAC, FORCES_ATOMS_FRAC = 0.42, 0.25
+#: What the closure keeps of the atoms, in the units of ``BAND_TAIL_BASES`` and measured with 368 atoms on 4 ranks: their bases,
+#: and these with the local functions and the powers of the projectors.
+FORCES_BASES, FORCES_ATOMS = 690, 1140
 
 
 def _kept_tables_bytes(n_sets: int, n_r: float, slab_cap: float, tiles: float, budget: float) -> float:
@@ -870,11 +871,10 @@ def forces_plan(
         s_closure_eval = closure_base + closure_table + max(turned_b, orb_diff_1)
     else:
         orb_diff_b = min(float(max(1, n_occ_pad // p_ranks)) * orb_diff_1, max(orb_diff_1, 0.25 * eff_budget))
-        s_closure_eval = (
-            closure_base + closure_table
-            + min(3.0 * 8.0 * n_r * float(FORCES_BASES) / float(p_ranks), FORCES_PASS_FRAC * closure_room)
-            + max(turned_b + 0.2 * closure_room, FORCES_ATOMS_FRAC * closure_room, orb_diff_b)  # 0.2: work of the pulls
-        )
+        pass_b = min(3.0 * 8.0 * n_r * float(FORCES_BASES) / float(p_ranks),
+                     FORCES_PASS_FRAC * max(0.0, avail_hbm - closure_base))
+        s_closure_eval = (closure_base + closure_table + pass_b
+                          + max(turned_b + 1.4 * pass_b, FORCES_ATOMS_FRAC * closure_room, orb_diff_b))
     s_meanfield = (
         fields_dev + orbitals_dev + QM_eff + stacks_dev + 4.0 * occ_rows_b
         + (0.5 if split_mult > 1.0 else 1.0) * occ_psi_grid_b
