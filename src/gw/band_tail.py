@@ -541,6 +541,18 @@ def _should_park_to_disk(proposed_host_bytes: float, mesh_xy) -> bool:
     return collectives.reduce_scalar_processes(float(local_disk), op="or") > 0.0
 
 
+def _fits_handoff_host_park(proposed_host_bytes: float, mesh_xy) -> bool:
+    """True iff handoff ``fields`` (+ ``frame_h_inv``) fit within ``BAND_TAIL_PARK_HOST_FRAC`` of host share."""
+    if collectives.disk_q_spill_policy() == "on":
+        return False
+    n_loc = max(1, len(mesh_xy.local_devices)) if mesh_xy is not None else 1
+    hcap = float(host_bytes_per_process(BAND_TAIL_PARK_HOST_FRAC)) / float(n_loc)
+    local_over = float(proposed_host_bytes) > hcap
+    if collectives.reduce_scalar_processes(float(local_over), op="or") > 0.0:
+        return False
+    return not _should_park_to_disk(proposed_host_bytes, mesh_xy)
+
+
 def matrix_store(
     n_rows: int, n: int, mesh_xy, *, waits: bool, live_host_bytes: float = 0.0,
     available_device_bytes: float | None = None, device_fraction: float = BAND_TAIL_V_DEV_FRAC,
@@ -1244,13 +1256,19 @@ def _first_stage_prebuilt(
     need_closure1 = bool(line and not use_prebuilt_set1)
     parts1: list[jax.Array] = []
     if line:
+        fields_is_qstore = q_store.is_q_store(prebuilt.fields)
         for iq in rows:
             paired = bool(prebuilt.real[iq])
             if need_closure1 or tail._zeta_path is None:
-                f_iq = slice_q_span(prebuilt.fields, iq, 1, mesh)
+                if fields_is_qstore:
+                    f_iq = prebuilt.fields.get_device(iq, iq + 1, consume=True, copy_if_resident=True)
+                    f_keep = None
+                else:
+                    f_iq = slice_q_span(prebuilt.fields, iq, 1, mesh)
+                    f_keep = prebuilt.fields
                 if paired and jnp.iscomplexobj(f_iq):
                     f_real = _real_rows_by_mu_program(mesh)(f_iq)
-                    safe_delete_owned(f_iq, prebuilt.fields)
+                    safe_delete_owned(f_iq, f_keep)
                     f_iq = f_real
                 if need_closure1:
                     waves, _ = fields.waves(iq)
@@ -1459,14 +1477,39 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     float(tail._herm_pack_shape[0] * tail._herm_pack_shape[1])
                     if tail._herm_pack_shape is not None else float(n * n)
                 )
-                proposed_park_bytes = (
+                base_park_bytes = (
                     park_elem * float(n_q) * (
-                        float((0 if tail._defer_frame else 2) * n * n) + float(3 + (4 if line else 0)) * herm_elems
-                        + (float(n * n_g_fields) if (line and zeta_path is None) else 0.0)
+                        float((0 if tail._defer_frame else 2) * n * n)
+                        + float(3 + (4 if line else 0)) * herm_elems
                     ) / float(ranks)
                     + (16.0 * float(n_q * n * n) / float(ranks) if v_store.tier == "host" else 0.0)
                     + (_crystal_park_estimate_bytes(crystal, mesh_xy) if line else 0.0)
                 )
+                fields_park_bytes = (
+                    park_elem * float(n_q) * float(n * n_g_fields) / float(ranks)
+                    if line else 0.0
+                )
+                # Lever 7 (Handoff Host-Park): when sigma_band_tail=True and prebuilt.fields is live,
+                # host-park prebuilt.fields (+ frame_h_inv when present) whenever total parked bytes fit
+                # <= BAND_TAIL_PARK_HOST_FRAC (0.375) of host share, avoiding Stage-2 zeta.h5 re-reads.
+                handoff_host_parked = False
+                if prebuilt is not None and line and prebuilt.fields is not None and zeta_path is not None:
+                    extra_frame_bytes = (
+                        park_elem * float(n_q) * float(2 * n * n) / float(ranks)
+                        if (tail._defer_frame and prebuilt.frame_h_inv is not None) else 0.0
+                    )
+                    proposed_with_fields = base_park_bytes + fields_park_bytes + extra_frame_bytes
+                    if _fits_handoff_host_park(proposed_with_fields, mesh_xy):
+                        handoff_host_parked = True
+                        tail._zeta_path = None
+                        if tail._defer_frame and prebuilt.frame_h_inv is not None:
+                            tail._defer_frame = False
+                        proposed_park_bytes = proposed_with_fields
+                if not handoff_host_parked:
+                    proposed_park_bytes = base_park_bytes + (
+                        fields_park_bytes if (line and tail._zeta_path is None) else 0.0
+                    )
+                receipt["handoff_fields_host_parked"] = bool(handoff_host_parked)
                 tail._park_to_disk = _should_park_to_disk(proposed_park_bytes, mesh_xy)
                 # Route uses static run budget + real/complex dtype for restart determinism.
                 width = algebra.group_width(n_q, n, mesh_xy, dtype=route_dtype)
@@ -1584,11 +1627,13 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
 
     def _finish_zeta(exc=None) -> None:
         nonlocal close_zeta
-        if close_zeta is not None:
-            close_zeta(type(exc), exc, exc.__traceback__) if exc is not None else close_zeta()
-            close_zeta = None
-            if tail.potentials is not None:
-                tail.potentials._read = prev_pot_read
+        fn, close_zeta = close_zeta, None
+        if fn is not None:
+            try:
+                fn(type(exc), exc, exc.__traceback__) if exc is not None else fn()
+            finally:
+                if tail.potentials is not None:
+                    tail.potentials._read = prev_pot_read
 
     try:
         if tail._defer_frame and tail.groups and V_q is None:

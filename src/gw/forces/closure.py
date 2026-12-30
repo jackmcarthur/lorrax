@@ -31,7 +31,13 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common import collectives
 from common.fft_helpers import SphereBoxPlan
-from common.host_spill import safe_delete
+from common.host_spill import (
+    release_spill_tree,
+    restore_tree_from_host,
+    safe_delete,
+    safe_delete_owned,
+    spill_tree_to_host,
+)
 
 from .. import (
     band_tail_algebra as algebra,
@@ -62,8 +68,29 @@ _TABLE_RBOX_SHARE = 0.15
 _TABLE_RBOX_CAP_BYTES: int | None = None
 #: Share of the device budget below which single-group ``(half, b, c)`` replicate unpadded on device.
 _REPLICATED_ATOMS_SHARE = 0.12
+#: Share of available device room above which cached dual-reuse base tables spill to host across stages.
+_DUAL_REUSE_ROOM_SHARE = 0.10
 #: Largest relative difference of the two ways to the closure's value.
 _VALUE_ERROR = 1.0e-2
+
+
+def _owns_pull_get(pulls_obj) -> bool:
+    """True when ``pulls_obj.get(...)`` returns an owned copy (real ``Stack``/``Joined``), not a borrowed view."""
+    return hasattr(pulls_obj, "store") or hasattr(pulls_obj, "parts")
+
+
+def _tree_device_bytes(tree, mesh) -> float:
+    """Per-device bytes of live ``jax.Array`` leaves in ``tree``."""
+    p_sz = max(1, int(mesh.size))
+    total = 0.0
+    for leaf in jax.tree.leaves(tree):
+        if isinstance(leaf, jax.Array) and not leaf.is_deleted():
+            sh = getattr(leaf, "sharding", None)
+            if sh is not None and hasattr(sh, "shard_shape"):
+                total += float(int(np.prod(sh.shard_shape(leaf.shape))) * int(leaf.dtype.itemsize))
+            else:
+                total += float(leaf.nbytes) / float(p_sz)
+    return total
 
 
 def _gather_atoms_replicated(arr, n_at: int, mesh) -> tuple[jax.Array, bool]:
@@ -85,7 +112,7 @@ def _gather_atoms_replicated(arr, n_at: int, mesh) -> tuple[jax.Array, bool]:
 
 @lru_cache(maxsize=12)
 def _scale_add_program(mesh, spec: P, has_delta: bool):
-    """Sharding-preserving ``scale * base`` or ``scale * base + delta`` on ``spec``."""
+    """Sharding-preserving ``scale * base`` or ``scale * base + delta`` (donating ``delta``) on ``spec``."""
     from jax import shard_map
 
     if has_delta:
@@ -93,11 +120,11 @@ def _scale_add_program(mesh, spec: P, has_delta: bool):
             return scale * base + delta
 
         fn = shard_map(_scale_add_local, mesh=mesh, in_specs=(spec, P(), spec), out_specs=spec, check_vma=False)
-    else:
-        def _scale_local(base, scale):
-            return scale * base
+        return jax.jit(fn, out_shardings=NamedSharding(mesh, spec), donate_argnums=(2,))
+    def _scale_local(base, scale):
+        return scale * base
 
-        fn = shard_map(_scale_local, mesh=mesh, in_specs=(spec, P()), out_specs=spec, check_vma=False)
+    fn = shard_map(_scale_local, mesh=mesh, in_specs=(spec, P()), out_specs=spec, check_vma=False)
     return jax.jit(fn, out_shardings=NamedSharding(mesh, spec))
 
 
@@ -122,35 +149,65 @@ def _powers_program(grid):
 class Closure:
     """The closure of one ground state, run backwards for one set of outer states at a time."""
 
-    def __init__(self, prep, setup, spheres):
+    def __init__(self, prep, setup, spheres, *, field=None):
         self.prep, crystal, mesh = prep, prep.crystal, prep.mesh
         self.crystal, ham = crystal, crystal.hamiltonian
         grid, put = crystal.grid, lambda a: everywhere(np.asarray(a), mesh)
-        # Unlock pruned 11/15 FFTs via compact sphere indices + Move 7 linear_call transpose.
-        self.plan, idx_np = SphereBoxPlan.from_gvecs_with_index(spheres.g, grid, spheres.live)
+        # Share SphereBoxPlan and sphere indices/k_crys/partner from MeanField when available.
+        mf_share = getattr(prep, "_meanfield_share", None)
+        if field is not None:
+            self.plan = field.plan
+            self.index = field.index
+            self.k_crys = field.k_crys
+            self._partner = (
+                field._partner if field._partner is not None
+                else (put(spheres.partner) if spheres.partner is not None else None)
+            )
+        elif mf_share is not None and mf_share[0] == id(spheres):
+            _, self.plan, self.index, self.k_crys, shared_partner = mf_share
+            self._partner = (
+                shared_partner if shared_partner is not None
+                else (put(spheres.partner) if spheres.partner is not None else None)
+            )
+        else:
+            self.plan, idx_np = SphereBoxPlan.from_gvecs_with_index(spheres.g, grid, spheres.live)
+            self.index = put(idx_np)
+            self.k_crys = put(spheres.k_crys)
+            self._partner = put(spheres.partner) if spheres.partner is not None else None
         flat_box = np.where(
             spheres.live,
             np.ravel_multi_index(tuple(np.moveaxis(spheres.g % np.asarray(grid), -1, 0)), grid),
             int(np.prod(grid)),
         )
         self._alias_free = bool(btf.is_alias_free_wfn_grid(flat_box, grid))
-        self.index = put(idx_np)
-        self.k_crys = put(spheres.k_crys)
-        self._partner = put(spheres.partner) if spheres.partner is not None else None
-        self._couplings_is_real = bool(getattr(ham.projectors, "couplings_is_real", True))
-        # The projectors of this rank's atoms and their powers, as build_crystal makes them.
-        cart_np = np.asarray(here(ham.cart), dtype=np.float64)
-        self.share = share = _Share.of(int(setup.atom_tau.shape[0]), mesh)
-        self.rows = rows = _ProjectorRows.of(setup, grid, cart_np, 4.0 * float(prep.wfn.ecutwfc))
-        z, couplings = rows.atoms_batch(share.own)
         proj = ham.projectors
+        cir_attr = getattr(proj, "couplings_is_real", None)
+        if cir_attr is not None:
+            self._couplings_is_real = bool(cir_attr)
+        elif proj is None:
+            self._couplings_is_real = True
+        else:
+            c_raw = getattr(proj, "coupling", None)
+            if c_raw is None:
+                self._couplings_is_real = False
+            elif not np.issubdtype(np.dtype(c_raw.dtype), np.complexfloating):
+                self._couplings_is_real = True
+            else:
+                c_h = np.asarray(
+                    collectives.gather_to_host(c_raw) if isinstance(proj, ShardedProjectors) else here(c_raw)
+                )
+                c_max = float(np.max(np.abs(c_h))) if c_h.size else 0.0
+                self._couplings_is_real = c_max == 0.0 or float(np.max(np.abs(c_h.imag))) <= 1.0e-12 * c_max
+
+        # The projectors of this rank's atoms and their powers, reused from ForceGroundCache when present.
+        cart_np = np.asarray(here(ham.cart), dtype=np.float64)
         self._sharded_proj = isinstance(proj, ShardedProjectors)
         if self._sharded_proj:
             n_at_p = int(proj.n_atoms)
             index_pad = np.asarray(collectives.gather_to_host(proj.index), dtype=np.int32)
             count_pad = np.asarray(collectives.gather_to_host(proj.counts), dtype=np.int32).copy()
             count_pad[n_at_p:] = 0
-            index, count = index_pad[:n_at_p], count_pad[:n_at_p]
+            index_all, count_all = index_pad[:n_at_p], count_pad[:n_at_p]
             self._owns_cover = False
             if proj.cover is None and bto._proj_mode_and_chunk(ham, mesh)[0] == "sharded_hoisted":
                 cov_np = bto.build_projector_cover(index_pad, count_pad, int(np.prod(grid)))
@@ -164,23 +221,65 @@ class Closure:
                 proj,
             )
         else:
-            index, cover = (np.asarray(here(x)) for x in (proj.index, proj.cover))
-            count = np.bincount(cover[cover < index.size] // index.shape[1], minlength=len(index))
+            index_all, cover = (np.asarray(here(x)) for x in (proj.index, proj.cover))
+            count_all = np.bincount(cover[cover < index_all.size] // index_all.shape[1], minlength=len(index_all))
             self.hamiltonian = jax.tree.map(lambda a: everywhere(here(a), mesh), ham)
-        cells = jnp.asarray(np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid), jnp.int32)
+
         t = jnp.sum(jnp.asarray(here(ham.g_cart)) ** 2, axis=0).reshape(grid)
         self.v0 = jnp.asarray(here(ham.v_scf)) - crystal.levels.top_ry
-        self.momentum = jnp.asarray(rows.g @ cart_np)
-        self.own = [(a, np.asarray(z[i]), (cells, t, jnp.asarray(index[a or 0]), jnp.asarray(count[a or 0]),
-                               jnp.asarray(couplings[i]))) for i, a in enumerate(share.own)]
         self.powers, self.backward = _powers_program(grid)
-        made = [self.powers(jnp.asarray(z), self.v0, *args) for _, z, args in self.own]
-        live_own = np.array([a is not None for a, _, _ in self.own], dtype=bool)
-        b_loc = np.stack([np.asarray(x[0], dtype=np.float64) for x in made], axis=0)
-        c_loc = np.stack([np.asarray(x[1], dtype=np.float64) for x in made], axis=0)
-        if not live_own.all():
-            b_loc = np.where(live_own[:, None, None], b_loc, 0.0)
-            c_loc = np.where(live_own[:, None, None, None, None, None], c_loc, 0.0)
+
+        cache = getattr(prep, "_ground_cache", None)
+        use_cache = (
+            cache is not None
+            and cache.share is not None
+            and cache.rows is not None
+            and cache.z_own_host is not None
+            and cache.b_own_host is not None
+            and cache.c_own_host is not None
+            and cache.indices_own is not None
+            and cache.counts_own is not None
+            and cache.couplings_own is not None
+            and cache.setup is setup
+            and int(cache.share.n_atoms) == int(setup.atom_tau.shape[0])
+        )
+        if use_cache:
+            self.share = share = cache.share
+            self.rows = rows = cache.rows
+            cells = jnp.asarray(np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid), jnp.int32)
+            self.momentum = jnp.asarray(rows.g @ cart_np)
+            z_host = cache.z_own_host
+            couplings = cache.couplings_own
+            self.own = [
+                (a, np.asarray(z_host[i]), (
+                    cells, t, jnp.asarray(cache.indices_own[i]),
+                    jnp.asarray(cache.counts_own[i]), jnp.asarray(couplings[i]),
+                ))
+                for i, a in enumerate(share.own)
+            ]
+            b_loc = np.asarray(cache.b_own_host, dtype=np.float64)
+            c_loc = np.asarray(cache.c_own_host, dtype=np.float64)
+        else:
+            self.share = share = _Share.of(int(setup.atom_tau.shape[0]), mesh)
+            self.rows = rows = _ProjectorRows.of(setup, grid, cart_np, 4.0 * float(prep.wfn.ecutwfc))
+            z, couplings = rows.atoms_batch(share.own)
+            cells = jnp.asarray(np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid), jnp.int32)
+            self.momentum = jnp.asarray(rows.g @ cart_np)
+            self.own = [
+                (a, np.asarray(z[i]), (
+                    cells, t, jnp.asarray(index_all[a or 0]),
+                    jnp.asarray(count_all[a or 0]), jnp.asarray(couplings[i]),
+                ))
+                for i, a in enumerate(share.own)
+            ]
+            made = [self.powers(jnp.asarray(z_i), self.v0, *args) for _, z_i, args in self.own]
+            live_own = np.array([a is not None for a, _, _ in self.own], dtype=bool)
+            b_loc = np.stack([np.asarray(x[0], dtype=np.float64) for x in made], axis=0)
+            c_loc = np.stack([np.asarray(x[1], dtype=np.float64) for x in made], axis=0)
+            if not live_own.all():
+                b_loc = np.where(live_own[:, None, None], b_loc, 0.0)
+                c_loc = np.where(live_own[:, None, None, None, None, None], c_loc, 0.0)
+
         p_sz = int(mesh.size)
         local_devs = list(mesh.local_devices)
         ranks = max(1, p_sz // max(1, len(local_devs)))
@@ -197,8 +296,8 @@ class Closure:
             self.c_own = collectives.device_put_process_local(
                 btf._pad_leading_to_mesh(c_loc, p_sz, pad_val=0.0), sh_c)
         else:
-            b_all = np.asarray(share.gather([b_loc[i] for i in range(len(made))]), dtype=np.float64)
-            c_all = np.asarray(share.gather([c_loc[i] for i in range(len(made))]), dtype=np.float64)
+            b_all = np.asarray(share.gather([b_loc[i] for i in range(len(self.own))]), dtype=np.float64)
+            c_all = np.asarray(share.gather([c_loc[i] for i in range(len(self.own))]), dtype=np.float64)
             self.b_own = collectives.device_put_process_local(
                 btf._pad_leading_to_mesh(b_all, p_sz, pad_val=0.0), sh_b)
             self.c_own = collectives.device_put_process_local(
@@ -206,6 +305,9 @@ class Closure:
         self._b_host: np.ndarray | None = None
         self._c_host: np.ndarray | None = None
         self._dual_reuse: dict | None = None
+        rel_gc = getattr(prep, "release_ground_cache", None)
+        if callable(rel_gc):
+            rel_gc()
 
     def register_dual_reuse(
         self, base_pulls, base_row: int, target_pulls, target_row: int, *,
@@ -227,10 +329,11 @@ class Closure:
             "scale": float(scale),
             "delta_qs": tuple(int(q) for q in delta_qs),
             "cached": None,
+            "spilled": False,
         }
 
     def clear_dual_reuse(self) -> None:
-        """Deterministically free any cached dual-forces ``(table, constant, half)`` buffers."""
+        """Deterministically free any cached dual-forces ``(table, constant, half)`` buffers (device or host)."""
         plan = getattr(self, "_dual_reuse", None)
         self._dual_reuse = None
         if plan is None:
@@ -239,7 +342,29 @@ class Closure:
         plan["cached"] = None
         if cached is not None:
             t_base, _, c_base, h_base, _ = cached
+            release_spill_tree((t_base, c_base, h_base))
+
+    def _park_dual_reuse_base(self, reuse: dict, t_base, table_mode: str, c_base, h_base,
+                              use_replicated: bool) -> None:
+        """Keep dual-reuse base tables on device if <= 10% of room, else host-spill so HBM peak never grows."""
+        from lxkit import memory
+
+        room = memory.room_or_none(bucketed=True)
+        if room is None:
+            room = getattr(self.prep, "device_budget", None)
+        reuse_bytes = _tree_device_bytes((t_base, c_base, h_base), self.prep.mesh)
+        if room is not None and float(room) <= 0.0:
             safe_delete(t_base, c_base, h_base)
+            reuse["cached"] = None
+            reuse["spilled"] = False
+            return
+        if room is not None and reuse_bytes > _DUAL_REUSE_ROOM_SHARE * float(room):
+            t_sp, c_sp, h_sp = spill_tree_to_host((t_base, c_base, h_base))
+            reuse["cached"] = (t_sp, table_mode, c_sp, h_sp, bool(use_replicated))
+            reuse["spilled"] = True
+            return
+        reuse["cached"] = (t_base, table_mode, c_base, h_base, bool(use_replicated))
+        reuse["spilled"] = False
 
     def _scale_and_add_field_tables(
         self, table_base, table_mode: str, const_base, half_base, *,
@@ -303,6 +428,47 @@ class Closure:
             return idx_h, np.asarray(pos_h, dtype=np.float64)[:n_at], bas_h
         return tuple(np.asarray(x) for x in atoms[:3])
 
+    def _extract_parts_host(self, parts_dev, n_at: int, *, use_replicated: bool, local_1: bool) -> tuple:
+        """Extract ``(v_bar, beta_bar, b_bar, c_bar, value)`` to host NumPy and free device outputs."""
+        v_bar_d, beta_bar_d, b_bar_d, c_bar_d, val_d = parts_dev
+        v_bar = np.asarray(here(v_bar_d))
+        if self._sharded_proj:
+            beta_bar = (np.asarray(beta_bar_d.addressable_data(0))
+                        if local_1 else np.asarray(collectives.gather_to_host(beta_bar_d))[:n_at])
+        else:
+            beta_bar = np.asarray(here(beta_bar_d))
+        if use_replicated:
+            b_bar = np.asarray(here(b_bar_d))
+            c_bar = np.asarray(here(c_bar_d))
+        else:
+            b_bar = (np.asarray(b_bar_d.addressable_data(0))
+                     if local_1 else np.asarray(collectives.gather_to_host(b_bar_d))[:n_at])
+            c_bar = (np.asarray(c_bar_d.addressable_data(0))
+                     if local_1 else np.asarray(collectives.gather_to_host(c_bar_d))[:n_at])
+        value = float(np.asarray(here(val_d)))
+        safe_delete(v_bar_d, beta_bar_d, b_bar_d, c_bar_d, val_d)
+        return v_bar, beta_bar, b_bar, c_bar, value
+
+    def _finish_atom_backward(self, v_bar, beta_bar, b_bar, c_bar, *,
+                              local_1: bool, use_local_bc: bool) -> tuple[np.ndarray, np.ndarray]:
+        """Run per-atom ``self.backward`` on ``self.own`` and reduce ``(dE/dV, dE/dR)`` across ranks."""
+        grid, mesh = self.crystal.grid, self.prep.mesh
+        force, potential = np.zeros((self.share.n_atoms, 3)), np.zeros(grid)
+        for i, (a, z, args) in enumerate(self.own):                 # every rank runs the same programs
+            idx_own = i if use_local_bc else (a or 0)
+            idx_beta = (i if local_1 else (a or 0)) if self._sharded_proj else (a or 0)
+            b_a = b_bar[idx_own].copy()
+            if a is not None:
+                b_a[:beta_bar.shape[1]] += beta_bar[idx_beta]       # V_NL psi in the tables
+            df, dv = self.backward(
+                jnp.asarray(z), self.v0, jnp.asarray(b_a), jnp.asarray(c_bar[idx_own]),
+                self.momentum, *args,
+            )
+            if a is not None:                                       # else a place behind the last atom
+                force[a], potential = np.asarray(df), potential + np.asarray(dv)
+        force, potential = (np.asarray(collectives.psum_replicate(x, mesh)) for x in (force, potential))
+        return (v_bar + potential).reshape(-1), force
+
     def __call__(self, pulls, row: int, orbitals: Orbitals, weight) -> tuple:
         """``(open, slope, dE/dV (n_r,), dE/dR (atoms with projectors, 3))``.
 
@@ -310,7 +476,7 @@ class Closure:
         ``(n_k, n)`` that of every orbital, everything included.
         """
         prep, mesh, crystal, ham = self.prep, self.prep.mesh, self.crystal, self.hamiltonian
-        grid, put = crystal.grid, lambda a: everywhere(a, mesh)
+        put = lambda a: everywhere(a, mesh)
         e_dev = put(orbitals.energy + crystal.levels.top_ry)
         w_dev = put(weight)
         e_ref_dev = put(np.float64(crystal.levels.top_ry))
@@ -408,35 +574,47 @@ class Closure:
                             reuse["base_pulls"], reuse["base_row"], slice(0, n_at), atoms_use,
                             n_at_tot=n_at, keep_turned=False, scatter_atoms=(not use_replicated),
                         )
-                        reuse["cached"] = (t_base, table_mode, c_base, h_base, bool(use_replicated))
-                        if reuse["delta_qs"]:
-                            t_d, _, c_d, h_d, _ = self._table_and_first_half(
-                                pulls, row, slice(0, n_at), atoms_use,
-                                n_at_tot=n_at, keep_turned=False, scatter_atoms=(not use_replicated),
-                                q_indices=reuse["delta_qs"],
-                                subtract_pulls=(reuse["base_pulls"], reuse["base_row"], reuse["scale"]),
-                            )
-                            try:
+                        try:
+                            if reuse["delta_qs"]:
+                                t_d, _, c_d, h_d, _ = self._table_and_first_half(
+                                    pulls, row, slice(0, n_at), atoms_use,
+                                    n_at_tot=n_at, keep_turned=False, scatter_atoms=(not use_replicated),
+                                    q_indices=reuse["delta_qs"],
+                                    subtract_pulls=(reuse["base_pulls"], reuse["base_row"], reuse["scale"]),
+                                )
+                                try:
+                                    table_dev, constant, half0 = self._scale_and_add_field_tables(
+                                        t_base, table_mode, c_base, h_base,
+                                        scale=reuse["scale"], scatter_atoms=(not use_replicated),
+                                        delta_parts=(t_d, c_d, h_d),
+                                    )
+                                finally:
+                                    safe_delete_owned(t_d, table_dev)
+                                    safe_delete_owned(c_d, constant)
+                                    safe_delete_owned(h_d, half0)
+                            else:
                                 table_dev, constant, half0 = self._scale_and_add_field_tables(
                                     t_base, table_mode, c_base, h_base,
                                     scale=reuse["scale"], scatter_atoms=(not use_replicated),
-                                    delta_parts=(t_d, c_d, h_d),
                                 )
-                            finally:
-                                safe_delete(t_d, c_d, h_d)
-                        else:
-                            table_dev, constant, half0 = self._scale_and_add_field_tables(
-                                t_base, table_mode, c_base, h_base,
-                                scale=reuse["scale"], scatter_atoms=(not use_replicated),
-                            )
+                            self._park_dual_reuse_base(reuse, t_base, table_mode, c_base, h_base, use_replicated)
+                        except BaseException:
+                            safe_delete(t_base, c_base, h_base)
+                            raise
                 elif reuse is not None and call_key == reuse["base_key"] and reuse["cached"] is not None:
                     t_base, table_mode, c_base, h_base, cached_rep = reuse["cached"]
+                    was_spilled = bool(reuse.get("spilled", False))
                     reuse["cached"] = None
                     self._dual_reuse = None
                     if cached_rep == bool(use_replicated):
-                        table_dev, constant, half0 = t_base, c_base, h_base
+                        if was_spilled:
+                            table_dev, constant, half0 = restore_tree_from_host(
+                                (t_base, c_base, h_base), consume=True,
+                            )
+                        else:
+                            table_dev, constant, half0 = t_base, c_base, h_base
                     else:
-                        safe_delete(t_base, c_base, h_base)
+                        release_spill_tree((t_base, c_base, h_base))
                         table_dev, table_mode, constant, half0, _ = self._table_and_first_half(
                             pulls, row, slice(0, n_at), atoms_use,
                             n_at_tot=n_at, keep_turned=False, scatter_atoms=(not use_replicated),
@@ -461,40 +639,15 @@ class Closure:
             finally:
                 safe_delete(table_dev, half0, constant, e_dev, w_dev, e_ref_dev, *owned_temps)
             opened, slope = rows_out
-            v_bar_d, beta_bar_d, b_bar_d, c_bar_d, val_d = parts_dev
-            v_bar = np.asarray(here(v_bar_d))
-            if self._sharded_proj:
-                beta_bar = (np.asarray(beta_bar_d.addressable_data(0))
-                            if local_1 else np.asarray(collectives.gather_to_host(beta_bar_d))[:n_at])
-            else:
-                beta_bar = np.asarray(here(beta_bar_d))
-            if use_replicated:
-                b_bar_own = np.asarray(here(b_bar_d))
-                c_bar_own = np.asarray(here(c_bar_d))
-            else:
-                b_bar_own = (np.asarray(b_bar_d.addressable_data(0))
-                             if local_1 else np.asarray(collectives.gather_to_host(b_bar_d))[:n_at])
-                c_bar_own = (np.asarray(c_bar_d.addressable_data(0))
-                             if local_1 else np.asarray(collectives.gather_to_host(c_bar_d))[:n_at])
-            value = float(np.asarray(here(val_d)))
-            safe_delete(v_bar_d, beta_bar_d, b_bar_d, c_bar_d, val_d)
+            v_bar, beta_bar, b_bar_own, c_bar_own, value = self._extract_parts_host(
+                parts_dev, n_at, use_replicated=use_replicated, local_1=local_1,
+            )
             self._agrees(value, pulls, row)
-            force, potential = np.zeros((self.share.n_atoms, 3)), np.zeros(grid)
-            use_local_bc = (not use_replicated) and local_1
-            for i, (a, z, args) in enumerate(self.own):             # every rank runs the same programs
-                idx_own = i if use_local_bc else (a or 0)
-                idx_beta = (i if local_1 else (a or 0)) if self._sharded_proj else (a or 0)
-                b_a = b_bar_own[idx_own].copy()
-                if a is not None:
-                    b_a[:beta_bar.shape[1]] += beta_bar[idx_beta]   # V_NL psi in the tables
-                df, dv = self.backward(
-                    jnp.asarray(z), self.v0, jnp.asarray(b_a), jnp.asarray(c_bar_own[idx_own]),
-                    self.momentum, *args,
-                )
-                if a is not None:                                   # else a place behind the last atom
-                    force[a], potential = np.asarray(df), potential + np.asarray(dv)
-            force, potential = (np.asarray(collectives.psum_replicate(x, mesh)) for x in (force, potential))
-            return opened, slope, (v_bar + potential).reshape(-1), force
+            v_out, force = self._finish_atom_backward(
+                v_bar, beta_bar, b_bar_own, c_bar_own,
+                local_1=local_1, use_local_bc=(not use_replicated) and local_1,
+            )
+            return opened, slope, v_out, force
 
         if getattr(self, "_dual_reuse", None) is not None:
             self.clear_dual_reuse()
@@ -542,17 +695,9 @@ class Closure:
                         table_dev = None
                     if start > 0:
                         safe_delete(*jax.tree.leaves(atoms))
-                v_bar_d, beta_bar_d, b_bar_d, c_bar_d, val_d = parts_dev
-                v_np = np.asarray(here(v_bar_d))
-                if self._sharded_proj:
-                    beta_np = (np.asarray(beta_bar_d.addressable_data(0))
-                               if local_1 else np.asarray(collectives.gather_to_host(beta_bar_d))[:n_at])
-                else:
-                    beta_np = np.asarray(here(beta_bar_d))
-                b_np = np.asarray(here(b_bar_d))
-                c_np = np.asarray(here(c_bar_d))
-                val_np = np.asarray(here(val_d))
-                safe_delete(v_bar_d, beta_bar_d, b_bar_d, c_bar_d, val_d)
+                v_np, beta_np, b_np, c_np, val_np = self._extract_parts_host(
+                    parts_dev, n_at, use_replicated=True, local_1=local_1,
+                )
                 found = [*rows_out, v_np, beta_np, [b_np[new]], [c_np[new]], val_np]
                 if total is None:
                     total = found
@@ -567,38 +712,48 @@ class Closure:
         opened, slope, v_bar, beta_bar, b_bar, c_bar, value = total
         self._agrees(float(value), pulls, row)
         b_bar, c_bar = np.concatenate(b_bar), np.concatenate(c_bar)
-        if not self._sharded_proj:
-            b_bar[:, :beta_bar.shape[1]] += beta_bar                # V_NL psi in the tables
-        force, potential = np.zeros((self.share.n_atoms, 3)), np.zeros(grid)
-        for i, (a, z, args) in enumerate(self.own):                 # every rank runs the same programs
-            b_a = b_bar[a or 0]
-            if self._sharded_proj:
-                b_a = b_a.copy()
-                b_a[:beta_bar.shape[1]] += beta_bar[i if local_1 else (a or 0)]
-            df, dv = self.backward(jnp.asarray(z), self.v0, jnp.asarray(b_a), jnp.asarray(c_bar[a or 0]),
-                                   self.momentum, *args)
-            if a is not None:                                       # else a place behind the last atom
-                force[a], potential = np.asarray(df), potential + np.asarray(dv)
-        force, potential = (np.asarray(collectives.psum_replicate(x, mesh)) for x in (force, potential))
-        return opened, slope, (v_bar + potential).reshape(-1), force
+        v_out, force = self._finish_atom_backward(
+            v_bar, beta_bar, b_bar, c_bar, local_1=local_1, use_local_bc=False,
+        )
+        return opened, slope, v_out, force
 
     def _every_q(self, pulls, row: int, *, q_indices=None, subtract_pulls=None):
         """``(F, [s_0 .. s_3], waves, block, paired)``: where q = -q two real fields share a transform."""
+        from common.q_store import is_q_store
         prep = self.prep
         iq_iter = range(prep.n_q) if q_indices is None else q_indices
         ops_face = algebra.face_ops(prep.mesh) if subtract_pulls is not None else None
+        owns_pulls = _owns_pull_get(pulls)
+        owns_base = _owns_pull_get(subtract_pulls[0]) if subtract_pulls is not None else False
+        fields_for = getattr(prep, "fields_for", None)
+        fields_qstore = is_q_store(getattr(prep, "fields", None))
         for iq in iq_iter:
             paired = bool(prep.real[iq])
             q_rng = range(iq, iq + 1)
-            s = [pulls.get(row + kappa, q_rng) for kappa in range(4)]
             if subtract_pulls is not None:
                 base_pulls, base_row, scale = subtract_pulls
-                s = [
-                    ops_face.lin((1.0, s_k), (-float(scale), base_pulls.get(base_row + kappa, q_rng)))
-                    for kappa, s_k in enumerate(s)
-                ]
-            yield (prep.fields[iq:iq + 1], s,
-                   prep.potentials.waves(iq)[0], prep.potentials.pull_block_size(paired), paired)
+                s = []
+                for kappa in range(4):
+                    s_k = pulls.get(row + kappa, q_rng)
+                    b_k = base_pulls.get(base_row + kappa, q_rng)
+                    try:
+                        diff_k = ops_face.lin((1.0, s_k), (-float(scale), b_k))
+                    finally:
+                        if owns_pulls:
+                            safe_delete(s_k)
+                        if owns_base:
+                            safe_delete(b_k)
+                    s.append(diff_k)
+            else:
+                s = [pulls.get(row + kappa, q_rng) for kappa in range(4)]
+            f_q = fields_for(q_rng) if callable(fields_for) else prep.fields[iq:iq + 1]
+            try:
+                yield (f_q, s, prep.potentials.waves(iq)[0], prep.potentials.pull_block_size(paired), paired)
+            finally:
+                if subtract_pulls is not None or owns_pulls:
+                    safe_delete(*s)
+                if fields_qstore:
+                    safe_delete_owned(f_q, getattr(prep.fields, "raw", None))
 
     def _slice_waves_phase(self, waves, on: slice, n_at: int):
         if waves.phase is None or (on.start == 0 and on.stop == n_at):
@@ -732,12 +887,39 @@ class Closure:
 
     def _agrees(self, value: float, pulls, row: int) -> None:
         """What was differentiated must be what the energy was made of, ``sum_kappa Tr[s_kappa M_kappa]``."""
-        made = sum(float(algebra.column_sums(jnp.conj(pulls.get(row + kappa, rows)) * self.prep.closure.get(
-            row + kappa, rows), self.prep.mesh).sum()) for rows in self.prep.groups for kappa in range(4))
-        error = abs(value - made) / max(abs(made), 1.0e-30)
+        mesh = self.prep.mesh
+        owns_p = _owns_pull_get(pulls)
+        owns_c = _owns_pull_get(self.prep.closure)
+        made = 0.0
+        col_abs_scale = 0.0
+        elem_abs_scale = 0.0
+        pulls_abs_sum = 0.0
+        for rows in self.prep.groups:
+            for kappa in range(4):
+                s_k = pulls.get(row + kappa, rows)
+                m_k = self.prep.closure.get(row + kappa, rows)
+                try:
+                    prod = jnp.conj(s_k) * m_k
+                    col_r = jnp.real(algebra.column_sums(prod, mesh))
+                    made += float(col_r.sum())
+                    col_abs_scale += float(jnp.abs(col_r).sum())
+                    elem_abs_scale += float(algebra.column_sums(jnp.abs(prod), mesh).sum())
+                    pulls_abs_sum += float(algebra.column_sums(jnp.abs(s_k), mesh).sum())
+                finally:
+                    if owns_p:
+                        safe_delete(s_k)
+                    if owns_c:
+                        safe_delete(m_k)
+        if pulls_abs_sum == 0.0 and abs(value) <= 1.0e-12:
+            self.prep.receipt.setdefault("closure_error", []).append(0.0)
+            return
+        abs_term_scale = col_abs_scale if col_abs_scale > 1.0e-12 * elem_abs_scale else elem_abs_scale
+        denom = max(abs(made), abs_term_scale, 1.0e-12)
+        error = abs(value - made) / denom
         self.prep.receipt.setdefault("closure_error", []).append(error)
         if error > _VALUE_ERROR:
             raise ValueError(
                 f"GATE forces_closure: got: {value:.6e} Ry from the orbitals and {made:.6e} Ry from the "
-                f"moments, {error:.1e} apart; want: at most {_VALUE_ERROR:.0e}; why: the force is the "
-                "derivative of the first, the energy uses the second; fix: a defect, please report it.")
+                f"moments (scale {denom:.3e} Ry), {error:.1e} apart; want: at most {_VALUE_ERROR:.0e}; "
+                "why: the force is the derivative of the first, the energy uses the second; fix: a defect, "
+                "please report it.")

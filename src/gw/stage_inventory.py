@@ -650,9 +650,11 @@ def forces_plan(
 
     p_ranks = max(1, int(P))
     carriers = bool(d.forces_carriers)
+    both = bool(d.forces_rpa and d.forces_carriers)
     n_sets = 2 if carriers else 1
     u = _units(d, p_ranks, mesh_shape=mesh_shape)
     real = 0.5 if all(int(n) <= 2 for n in d.kgrid) else 1.0
+    is_real_gamma = bool(int(d.nk) == 1 and real < 1.0 and int(d.ns) == 1)
     M, mu = float(u["M"]), float(u["mu"])
     M_eff = real * M
     QM_eff = float(d.nq) * M_eff
@@ -674,17 +676,35 @@ def forces_plan(
     )
     n_stacks = (2 * n_tau_eff + 2 * n_line_eff + 37) if carriers else (2 * n_tau_eff + 18)
     stack_pool_bytes = float(n_stacks) * QM_eff
+    # Lever 8A: cold read-once closure + stored Stacks (8 * n_sets rows) are pinned off device.
+    cold_stacks_bytes = min(stack_pool_bytes, float(8 * n_sets) * QM_eff)
+    hot_stack_pool_bytes = max(0.0, stack_pool_bytes - cold_stacks_bytes)
 
-    # Persistent device pools: fields (q, mu, ng_zeta)/P and stored/occupied orbitals.
+    eff_budget = float(budget_bytes) if float(budget_bytes) > 0.0 else float(32 << 30)
+    avail_hbm = max(0.0, eff_budget - max(0.0, float(resident_bytes)))
+
+    # Persistent device pools: fields (q, mu, ng_zeta)/P (F1 QStore-backed above 12% budget when n_q > 1)
+    # and stored/occupied orbitals (B5 real-Gamma f64 + F2 lazy/chunked MeanField.psi above 12% budget).
     real_fields = 0.5 if (real < 1.0 and int(d.ns) == 1) else 1.0
-    fields_dev = C16 * real_fields * float(d.nq) * mu * float(ng_z) / float(p_ranks)
+    raw_fields_dev = C16 * real_fields * float(d.nq) * mu * float(ng_z) / float(p_ranks)
+    fields_1q = raw_fields_dev / float(max(1, int(d.nq)))
+    fields_qstore = (
+        (not is_cpu)
+        and int(d.nq) > 1
+        and (for_min_p or raw_fields_dev > 0.12 * eff_budget)
+    )
+    fields_dev = 0.0 if fields_qstore else raw_fields_dev
+    fields_transient = fields_1q if fields_qstore else fields_dev
 
     n_occ_raw = max(1, min(int(d.nb_qp), int(d.nb)))
     n_occ_pad = _pad(n_occ_raw, p_ranks)
     nb_rows_b = C16 * float(d.nk) * float(nb_g) * float(d.ns) * float(d.ng) / float(p_ranks)
     nb_pts_b = C16 * float(d.nk) * float(nb_face) * float(d.ns) * mu / float(p_ranks)
     occ_rows_b = C16 * float(d.nk) * float(n_occ_pad) * float(d.ns) * float(d.ng) / float(p_ranks)
-    occ_psi_grid_b = C16 * float(d.nk) * float(n_occ_pad) * float(d.ns) * n_r / float(p_ranks)
+    psi_elem = 8.0 if is_real_gamma else 16.0
+    raw_occ_psi_grid_b = psi_elem * float(d.nk) * float(n_occ_pad) * float(d.ns) * n_r / float(p_ranks)
+    psi_lazy = bool(for_min_p or raw_occ_psi_grid_b > 0.12 * eff_budget)
+    occ_psi_grid_b = 0.0 if psi_lazy else raw_occ_psi_grid_b
     split_mult = 2.0 if (real < 1.0 and int(d.ns) == 1) else 1.0
     orbitals_dev = (
         split_mult * (nb_rows_b + occ_rows_b)
@@ -693,11 +713,9 @@ def forces_plan(
         + occ_psi_grid_b
     )
 
-    # MeanField._z_host was deleted (VNL projectors are built lazily on GPU per k-chunk).
+    # B1: MeanField._z_host was deleted (VNL projectors are built lazily on GPU per k-chunk).
     z_host_bytes = 0.0
 
-    eff_budget = float(budget_bytes) if float(budget_bytes) > 0.0 else float(32 << 30)
-    avail_hbm = max(0.0, eff_budget - max(0.0, float(resident_bytes)))
     route_dtype = "float64" if real < 1.0 else "complex128"
     force_dist = (
         str(linalg or "auto").strip().lower() == "distributed"
@@ -713,21 +731,25 @@ def forces_plan(
     group_m = float(q_width) * M_eff
 
     # Stack residency matches gw.forces.preparation.Stack & Preparation.roomy:
-    # stacks remain on device only while remaining room > max(0.5 * budget, 80 * group_m);
-    # otherwise they spill to host (and disk beyond 0.75 * host_budget_bytes), and
-    # Preparation.fields_aside parks fields_dev on host during forces.matrices.
+    # cold stacks (closure + stored, Lever 8A) always stay off GPU; hot stacks stay on device
+    # only while remaining room > max(0.5 * budget, 80 * group_m). When fields are QStore-backed
+    # (F1) or parked via fields_aside, both are accounted in live_host_bytes before QDiskSpill (P1-5).
     roomy_floor = max(0.5 * eff_budget, 80.0 * group_m)
     persist_base = max(0.0, float(resident_bytes)) + fields_dev + orbitals_dev + QM_eff
     if for_min_p or float(budget_bytes) <= 0.0:
         stacks_dev = 0.0
-        fields_aside = not is_cpu
+        fields_aside = (not is_cpu) and (not fields_qstore)
     else:
         dev_stack_cap = max(0.0, eff_budget - persist_base - roomy_floor)
-        stacks_dev = min(stack_pool_bytes, dev_stack_cap)
-        fields_aside = (not is_cpu) and ((eff_budget - persist_base - stacks_dev) <= roomy_floor)
+        stacks_dev = min(hot_stack_pool_bytes, dev_stack_cap)
+        fields_aside = (
+            (not is_cpu)
+            and (not fields_qstore)
+            and ((eff_budget - persist_base - stacks_dev) <= roomy_floor)
+        )
     spilled_stacks_raw = max(0.0, stack_pool_bytes - stacks_dev)
-    fields_aside_host = fields_dev if fields_aside else 0.0
-    fields_in_matrices_dev = 0.0 if fields_aside else fields_dev
+    fields_host_raw = raw_fields_dev if (fields_qstore or fields_aside) else 0.0
+    fields_in_matrices_dev = 0.0 if (fields_qstore or fields_aside) else fields_dev
 
     finite_host = (
         (not is_cpu)
@@ -736,14 +758,23 @@ def forces_plan(
         and float(host_budget_bytes) > 0.0
     )
     h_cap_75 = BAND_TAIL_HOST_CAP_FRAC * float(host_budget_bytes) if finite_host else None
-    if h_cap_75 is not None and spilled_stacks_raw > h_cap_75:
-        stacks_host_live = h_cap_75
-        stacks_disk_per_rank = spilled_stacks_raw - h_cap_75
+    if h_cap_75 is not None:
+        if fields_qstore:
+            fields_aside_host = min(fields_host_raw, h_cap_75)
+            fields_disk_per_rank = max(0.0, fields_host_raw - fields_aside_host)
+        else:
+            fields_aside_host = fields_host_raw
+            fields_disk_per_rank = 0.0
+        rem_host = max(0.0, h_cap_75 - fields_aside_host)
+        stacks_host_live = min(spilled_stacks_raw, rem_host)
+        stacks_disk_per_rank = max(0.0, spilled_stacks_raw - stacks_host_live)
     else:
+        fields_aside_host = fields_host_raw
+        fields_disk_per_rank = 0.0
         stacks_host_live = spilled_stacks_raw
         stacks_disk_per_rank = 0.0
     host_bytes = stacks_host_live + fields_aside_host
-    disk_bytes_total = stacks_disk_per_rank * float(p_ranks)
+    disk_bytes_total = (stacks_disk_per_rank + fields_disk_per_rank) * float(p_ranks)
 
     # 1. forces.orbitals: build_crystal (bounded orbital tables + sharded G-tables/atoms) + _fields.
     spatial_sym = _band_tail_need_spatial_sym(d)
@@ -779,7 +810,7 @@ def forces_plan(
         + sym_g_ws
     )
     s_orb_fields = (
-        fields_dev + theta_g_bytes + atoms_sharded
+        fields_transient + theta_g_bytes + atoms_sharded
         + max(
             max(float(FACES_PER_Q) * real, 5.0) * M,
             (2.0 + 4.0 * n_sets) * real * M
@@ -789,16 +820,18 @@ def forces_plan(
     )
     s_orbitals = max(s_orb_tables, s_orb_fields)
 
-    # 2. forces.matrices: _screen (tail_stage, frequency_stage, near_axis_stage, closing_stage).
+    # 2. forces.matrices (B6): dual both=True uses _BLOCK_BOTH=0.12 and _WORK_BOTH=45; F3 sequential pull.
     mat_base = orbitals_dev + QM_eff + stacks_dev + fields_in_matrices_dev
-    mat_work = (35.0 if carriers else 30.0) * group_m
+    mat_work_mult = 45.0 if both else (35.0 if carriers else 30.0)
+    mat_block_share = 0.12 if both else 0.20
+    mat_work = mat_work_mult * group_m
     held_per_sample = 2.0 if carriers else 1.0
     if for_min_p:
         mat_block = held_per_sample * group_m
     else:
         room_mat = max(0.0, avail_hbm - mat_base - mat_work)
         mat_block = min(
-            0.20 * eff_budget,
+            mat_block_share * eff_budget,
             float(n_nu_eff) * held_per_sample * group_m,
             max(held_per_sample * group_m, room_mat),
         )
@@ -821,22 +854,32 @@ def forces_plan(
             min(per_rank_mu * (per_pt_fields + per_pt_others), 0.20 * eff_budget)
             + min(per_rank_mu * per_pt_fields, 0.10 * eff_budget),
         )
-    s_bands = fields_dev + orbitals_dev + QM_eff + stacks_dev + backward_acc + 2.0 * QM_eff + act_ws
+    s_bands = fields_transient + orbitals_dev + QM_eff + stacks_dev + backward_acc + 2.0 * QM_eff + act_ws
 
-    # 4. forces.closure: Closure.__call__ (turned + _half + _closure_program) and MeanField CG.
+    # 4. forces.closure (B2, B3, B4, F4):
+    #    - B3: compressed ch42/ch65 table_r + Regime B streaming above 15% budget (ch_chunk=8 IFFT buffer).
+    #    - B2 + F4: rematerialized closure_orbital_pull tape (4x smaller than old 20*16 overestimate,
+    #      and 8x on real_gamma f64).
+    #    - B4: sequential Phase 1 (pull -> table + half) then Phase 2 (closure_orbital_pull), with
+    #      dual_reuse host-spilled above 10% room (0 extra HBM peak).
     turned_b = (
         4.0 * fields_dev
-        if ((not for_min_p) and 4.0 * fields_dev < 0.15 * eff_budget)
-        else (4.0 * C16 * real_fields * mu * float(ng_z) / float(p_ranks))
+        if ((not for_min_p) and (not fields_qstore) and 4.0 * fields_dev < 0.15 * eff_budget)
+        else (4.0 * fields_1q)
     )
     atoms_whole = 8.0 * n_r * float(BAND_TAIL_BASES)
-    closure_table = 8.0 * float(BAND_TAIL_RBOX_TABLES) * n_r
-    half_ws = (
-        min(atoms_whole, 0.05 * eff_budget)
-        if for_min_p
-        else (min(atoms_whole, 0.20 * eff_budget) + min(atoms_whole, 0.05 * eff_budget))
-    )
-    orb_diff_1 = 16.0 * 20.0 * 16.0 * float(d.ns) * n_r
+    n_ch_closure = 65.0 if spatial_sym else float(BAND_TAIL_TABLES)
+    closure_table_dense = 8.0 * n_ch_closure * n_r
+    closure_table_stream = 8.0 * n_ch_closure * n_2zeta / float(p_ranks) + 8.0 * 8.0 * n_r
+    if for_min_p:
+        closure_table_streamed = closure_table_stream < closure_table_dense
+        closure_table = min(closure_table_dense, closure_table_stream)
+    else:
+        closure_table_streamed = closure_table_dense > 0.15 * eff_budget
+        closure_table = closure_table_stream if closure_table_streamed else closure_table_dense
+    half_res = min(atoms_whole, 0.20 * eff_budget)
+    sphere_ws = min(atoms_whole, 0.05 * eff_budget)
+    orb_diff_1 = psi_elem * 5.0 * 16.0 * float(d.ns) * n_r
     n_orb_loc = max(1, n_occ_pad // p_ranks)
     orb_diff_cap = float(static_cap_bytes(0.25, budget_bytes=eff_budget))
     orb_diff_b = (
@@ -844,11 +887,15 @@ def forces_plan(
         if for_min_p
         else min(float(n_orb_loc) * orb_diff_1, max(orb_diff_1, min(0.25 * eff_budget, orb_diff_cap)))
     )
+    closure_phase1 = turned_b + closure_table + (sphere_ws if for_min_p else (half_res + sphere_ws))
+    closure_phase2 = closure_table + (0.0 if for_min_p else half_res) + orb_diff_b
     s_closure_eval = (
-        fields_dev + orbitals_dev + QM_eff + stacks_dev
-        + turned_b + closure_table + half_ws + orb_diff_b
+        fields_transient + orbitals_dev + QM_eff + stacks_dev
+        + max(closure_phase1, closure_phase2)
     )
-    s_meanfield = fields_dev + orbitals_dev + QM_eff + stacks_dev + 4.0 * occ_rows_b
+    # MeanField CG: 4 * occ_rows_b + bounded 10% static chunk buffer when psi is lazy-chunked.
+    mf_chunk_ws = min(raw_occ_psi_grid_b, float(static_cap_bytes(0.10, budget_bytes=eff_budget))) if psi_lazy else 0.0
+    s_meanfield = fields_dev + orbitals_dev + QM_eff + stacks_dev + 4.0 * occ_rows_b + mf_chunk_ws
     s_closure = max(s_closure_eval, s_meanfield)
 
     substages = {
@@ -878,15 +925,14 @@ def forces_plan(
             if s_meanfield > s_closure_eval
             else "forces.closure (half + orb diff)"
         )
-        scaling = "O(N_r)"
+        scaling = "O(N_r/P)" if closure_table_streamed else "O(N_r)"
 
     f_route = "local-batch" if q_width > 1 else "distributed-face"
     elem_b = 8.0 if real < 1.0 else 16.0
-    mat_mult = 35.0 if carriers else 30.0
     f_route_ws = (
-        (mat_mult * float(q_width) / float(p_ranks) + 2.0) * mu * mu * elem_b
+        (mat_work_mult * float(q_width) / float(p_ranks) + 2.0) * mu * mu * elem_b
         if q_width > 1
-        else mat_mult * M_eff
+        else mat_work_mult * M_eff
     )
     return dict(
         hbm_bytes=float(hbm_bytes),
@@ -899,8 +945,12 @@ def forces_plan(
         orbitals_dev_bytes=float(orbitals_dev),
         stack_pool_bytes=float(stack_pool_bytes),
         stacks_dev_bytes=float(stacks_dev),
+        cold_stacks_host_bytes=float(cold_stacks_bytes),
         spilled_stacks_host_bytes=float(stacks_host_live),
         fields_aside_host_bytes=float(fields_aside_host),
+        fields_qstore_backed=bool(fields_qstore),
+        psi_lazy_chunked=bool(psi_lazy),
+        closure_table_streamed=bool(closure_table_streamed),
         z_host_bytes=float(z_host_bytes),
         host_bytes=float(host_bytes),
         disk_bytes=float(disk_bytes_total),

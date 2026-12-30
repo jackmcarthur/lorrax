@@ -35,6 +35,11 @@ from ..band_tail_crystal import _compute_density_via_qsgw, everywhere, here
 from ..wave_rows import pack_real_pairs, unpack_real_pairs
 from .planewaves import REP, ROWS, Orbitals, _compiled, project_out_rows
 
+#: Maximum share of the per-device budget that resident grid-space occupied ``MeanField.psi`` may occupy.
+#: Above this share (e.g. 500-1000 atom ``nk=4`` systems), ``self.psi`` stays ``None`` (0 B persistent HBM)
+#: and ``density`` / ``on`` / ``relax`` / ``force`` transform ``self.occupied.rows`` in bounded chunks on-the-fly.
+_OCC_PSI_GRID_SHARE = 0.12
+
 
 def head_wanted(config) -> bool:
     """Whether the deck counts the cell around Gamma (``head_correction = full``), see :mod:`gw.forces.head`."""
@@ -182,6 +187,106 @@ def _times_real_gamma_program(mesh, plan):
         return jnp.stack([even, odd], axis=1).reshape(n_even, -1)[:n][None]
 
     return _compiled(mesh, _mf_times_real_gamma, (ROWS, REP, REP, REP), ROWS)
+
+
+@lru_cache(maxsize=2)
+def _times_rows_chunked_program(mesh, plan):
+    """Chunked ``v * psi_n`` directly from G-sphere ``rows`` (0 B persistent grid ``psi``)."""
+    from runtime.tiles import static_cap_bytes, tile_units
+    n_r = int(np.prod(plan.fft_grid))
+
+    def _mf_times_rows_chunked(rows, v, index):
+        n_k, n = int(rows.shape[0]), int(rows.shape[1])
+        n_g = int(index.shape[1])
+        spins = int(rows.shape[2]) // n_g
+        few = tile_units(16.0 * 4 * spins * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.1))
+        pad = (-n) % few
+        n_pad = n + pad
+        n_chunks = n_pad // few
+        r_pad = jnp.pad(rows, ((0, 0), (0, pad), (0, 0))) if pad else rows
+        r_seq = r_pad.reshape(n_k * n_chunks, few, spins * n_g)
+        ix_seq = jnp.repeat(index, n_chunks, axis=0)
+
+        def _chunk_times(_, args):
+            blk, ix = args
+            psi_r = plan.to_rbox(blk.reshape(-1, n_g), ix, norm="ortho", compact_index=True)
+            vp = (v * psi_r.reshape(-1, n_r)).reshape(-1, *plan.fft_grid)
+            if not jnp.iscomplexobj(vp):
+                vp = vp.astype(jnp.complex128)
+            out_blk = plan.from_rbox(vp, ix, norm="ortho", compact_index=True).reshape(few, -1)
+            return None, out_blk
+
+        _, out_seq = lax.scan(_chunk_times, None, (r_seq, ix_seq), unroll=1)
+        return out_seq.reshape(n_k, n_pad, spins * n_g)[:, :n, :]
+
+    return _compiled(mesh, _mf_times_rows_chunked, (ROWS, REP, REP), ROWS)
+
+
+@lru_cache(maxsize=2)
+def _times_rows_real_gamma_chunked_program(mesh, plan):
+    """Chunked 2-for-1 real-Gamma ``v * psi_n`` directly from G-sphere ``rows`` (0 B persistent ``psi``)."""
+    from runtime.tiles import static_cap_bytes, tile_units
+    n_r = int(np.prod(plan.fft_grid))
+
+    def _mf_times_rows_real_gamma_chunked(rows, v, index, partner):
+        c, ix, part = rows[0], index[0], partner[0]
+        n = int(c.shape[0])
+        raw_few = tile_units(16.0 * 4 * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.1))
+        few = max(2, (raw_few // 2) * 2) if n >= 2 else 1
+        pad = (-n) % few
+        n_pad = n + pad
+        c_pad = jnp.pad(c, ((0, pad), (0, 0))) if pad else c
+        c_seq = c_pad.reshape(n_pad // few, few, -1)
+
+        def _chunk_times_rg(_, c_blk):
+            pairs, n_even = pack_real_pairs(c_blk)
+            r = plan.to_rbox(pairs, ix, norm="ortho", compact_index=True).reshape(n_even // 2, n_r)
+            p = unpack_real_pairs(r, few)
+            pairs_vp, _ = pack_real_pairs(p * v[None, :])
+            z_g = plan.from_rbox(
+                pairs_vp.reshape(n_even // 2, *plan.fft_grid), ix, norm="ortho", compact_index=True,
+            )
+            z_neg = jnp.conj(jnp.take(z_g, part, axis=-1))
+            even = 0.5 * (z_g + z_neg)
+            odd = -0.5j * (z_g - z_neg)
+            return None, jnp.stack([even, odd], axis=1).reshape(n_even, -1)[:few]
+
+        _, out_seq = lax.scan(_chunk_times_rg, None, c_seq, unroll=1)
+        return out_seq.reshape(n_pad, -1)[:n][None]
+
+    return _compiled(mesh, _mf_times_rows_real_gamma_chunked, (ROWS, REP, REP, REP), ROWS)
+
+
+@lru_cache(maxsize=2)
+def _density_rows_program(mesh, plan):
+    """Chunked ``2 Re sum_n left_n^* right_n`` directly from G-sphere rows for both operands."""
+    from lxkit import ordered_psum
+    from runtime.tiles import static_cap_bytes, tile_units
+    n_r = int(np.prod(plan.fft_grid))
+
+    def _mf_density_rows(left, right, index):
+        n, spins = int(right.shape[1]), int(right.shape[2]) // int(index.shape[1])
+        few = tile_units(16.0 * 4 * spins * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.1))
+
+        def _cut(a):
+            pad = (-n) % few
+            a_p = jnp.pad(a, ((0, 0), (0, pad), (0, 0))) if pad else a
+            return a_p.reshape(-1, few, a.shape[2])
+
+        def _add_rows(total, args):
+            a, b, ix = args
+            a_r = plan.to_rbox(a.reshape(-1, len(ix)), ix, norm="ortho", compact_index=True)
+            b_r = plan.to_rbox(b.reshape(-1, len(ix)), ix, norm="ortho", compact_index=True)
+            prod = a_r.real * b_r.real + a_r.imag * b_r.imag
+            return total + jnp.sum(prod.reshape(-1, n_r), axis=0), None
+
+        total, _ = lax.scan(
+            _add_rows, jnp.zeros(n_r),
+            (_cut(left), _cut(right), jnp.repeat(index, -(-n // few), axis=0)), unroll=1,
+        )
+        return 2.0 * ordered_psum(total, ("x", "y"))
+
+    return _compiled(mesh, _mf_density_rows, (ROWS, ROWS, REP), REP)
 
 
 @lru_cache(maxsize=4)
@@ -357,14 +462,36 @@ class MeanField:
         wfn, config, crystal, spheres = prep.wfn, prep.config, prep.crystal, stored.spheres
         self.occupied, self.grid = stored.occupied, crystal.grid
         put = self.put = partial(everywhere, mesh=prep.mesh)
-        base = getattr(config, "input_dir", None) or "."
-        pseudos, _ = load_pseudopotentials_agreed(
-            getattr(config, "_pseudo_dir", None) or base, base, mesh=prep.mesh)
-        self.species = extract_species(pseudos)
-        self.slab = int(dft_sys_dim(wfn, fallback=int(prep.meta.sys_dim))) == 2
+        cache = getattr(prep, "_ground_cache", None)
+        head_cfg = getattr(config, "head", None)
+        need_derivs = bool(head_wanted(config)) if getattr(head_cfg, "correction", None) is not None else False
+        pseudos = None
+
+        def _ensure_pseudos():
+            nonlocal pseudos
+            if pseudos is None:
+                base = getattr(config, "input_dir", None) or "."
+                pseudos, _ = load_pseudopotentials_agreed(
+                    getattr(config, "_pseudo_dir", None) or base, base, mesh=prep.mesh)
+            return pseudos
+
+        if cache is not None and cache.species_list is not None:
+            self.species = list(cache.species_list)
+            self.slab = bool(cache.slab)
+        else:
+            self.species = extract_species(_ensure_pseudos())
+            self.slab = int(dft_sys_dim(wfn, fallback=int(prep.meta.sys_dim))) == 2
         # Up to the density cutoff: the closure needs the projectors there.
-        self.setup = build_vnl_setup(wfn, pseudos=pseudos, nspinor=spheres.spins, derivatives=head_wanted(config),
-                                     species_list=self.species, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)))
+        cached_setup = getattr(cache, "setup", None) if cache is not None else None
+        if (cached_setup is not None
+                and int(getattr(cached_setup, "nspinor", -1)) == int(spheres.spins)
+                and (not need_derivs or getattr(cached_setup, "Gp_table", None) is not None)):
+            self.setup = cached_setup
+        else:
+            self.setup = build_vnl_setup(
+                wfn, pseudos=_ensure_pseudos(), nspinor=spheres.spins, derivatives=need_derivs,
+                species_list=self.species, q_max=1.02 * np.sqrt(4.0 * float(wfn.ecutwfc)),
+            )
         if int(self.setup.total_R) == 0:
             raise ValueError(
                 "GATE forces_projectors: got: no nonlocal projectors; want: pseudopotentials that have them; "
@@ -387,30 +514,60 @@ class MeanField:
         self.index = put(index)
         self.to_grid, self.times, self._density = _grid_programs(prep.mesh, self.plan)
         # Its density and potential, all local quantities on the FFT grid.
-        rho = here(_compute_density_via_qsgw(
-            crystal.blocks, prep.levels.scf_occupation, np.full(len(k), 1.0 / len(k)), wfn=wfn, mesh_xy=prep.mesh,
-            grid=self.grid, spin_deg=spin_degeneracy_factor(wfn), k_star=None, k_chunk=crystal.blocks.k_chunk_size()))
-        crystal.blocks.release_device_cache()
-        _, core, core_g = build_ionic_and_core(wfn, pseudos, self.grid, truncation_2d=self.slab,
-                                               species_list=self.species)
-        b_cart = float(wfn.blat) * np.asarray(wfn.bvec, float)
-        self.ground = (rho, core, core_g, build_G_cart(*self.grid, b_cart),
+        if cache is not None and cache.rho_host is not None:
+            rho = jnp.asarray(cache.rho_host, dtype=jnp.float64)
+        else:
+            rho = here(_compute_density_via_qsgw(
+                crystal.blocks, prep.levels.scf_occupation, np.full(len(k), 1.0 / len(k)), wfn=wfn, mesh_xy=prep.mesh,
+                grid=self.grid, spin_deg=spin_degeneracy_factor(wfn), k_star=None, k_chunk=crystal.blocks.k_chunk_size()))
+            crystal.blocks.release_device_cache()
+        if cache is not None and getattr(cache, "has_core", False):
+            core = None if cache.core_host is None else jnp.asarray(cache.core_host, dtype=jnp.float64)
+            core_g = None if cache.core_g_host is None else jnp.asarray(cache.core_g_host, dtype=jnp.complex128)
+        else:
+            _, core, core_g = build_ionic_and_core(wfn, _ensure_pseudos(), self.grid, truncation_2d=self.slab,
+                                                   species_list=self.species)
+        n_k, n_r = len(k), int(np.prod(self.grid))
+        ham = getattr(crystal, "hamiltonian", None)
+        ham_g_cart = getattr(ham, "g_cart", None)
+        if ham_g_cart is not None and tuple(int(d) for d in ham_g_cart.shape) == (3, n_r):
+            g_cart = jnp.moveaxis(here(ham_g_cart).reshape(3, *self.grid), 0, -1)
+        else:
+            b_cart = float(wfn.blat) * np.asarray(wfn.bvec, float)
+            g_cart = build_G_cart(*self.grid, b_cart)
+        self.ground = (rho, core, core_g, g_cart,
                        jnp.asarray(np.asarray(wfn.bdot, float)), jnp.asarray(np.asarray(wfn.bvec, float)),
                        jnp.asarray(float(wfn.blat)))
         self._ground_rep = tuple(None if g is None else put(g) for g in self.ground)
         self.v_ks = put(np.asarray(here(crystal.hamiltonian.v_scf)))
-        n_k, n_r = len(k), int(np.prod(self.grid))
         #: A weight ``w`` of a plain sum over points as a density: ``dn = scale w`` for one orbital per k.
         self.scale = prep.g_s * n_r / (n_k * float(wfn.cell_volume))
         self.volume_element = float(wfn.cell_volume) / n_r
         self._real_gamma = bool(getattr(self.occupied, "real_gamma", False) and spheres.partner is not None)
         self._partner = put(spheres.partner) if self._real_gamma else None
-        self.psi = (
-            _to_grid_real_gamma_program(prep.mesh, self.plan)(self.occupied.rows, self.index)
-            if self._real_gamma
-            else self.to_grid(self.occupied.rows, self.index)
+        # Wall #2B Fix F2: keep grid-space occupied psi resident only when <= 12% of per-device budget.
+        n_occ_pad = int(self.occupied.rows.shape[1])
+        occ_psi_grid_bytes = (
+            float(8 if self._real_gamma else 16) * float(n_k) * float(n_occ_pad)
+            * float(spheres.spins) * float(n_r) / max(1, int(prep.mesh.size))
         )
+        dev_budget = getattr(prep, "device_budget", None)
+        keep_psi = (
+            dev_budget is None
+            or float(dev_budget) <= 0.0
+            or occ_psi_grid_bytes <= _OCC_PSI_GRID_SHARE * float(dev_budget)
+        )
+        if keep_psi:
+            self.psi = (
+                _to_grid_real_gamma_program(prep.mesh, self.plan)(self.occupied.rows, self.index)
+                if self._real_gamma
+                else self.to_grid(self.occupied.rows, self.index)
+            )
+        else:
+            self.psi = None
         self.inverse = _inverse_program(prep.mesh)(self.occupied.rows, self.kinetic, self.live)
+        if hasattr(prep, "_ground_cache"):
+            prep._meanfield_share = (id(spheres), self.plan, self.index, self.k_crys, self._partner)
 
     def _resolve_vnl_stage_plan(self) -> tuple[bool, int]:
         """Latch dense-Z eligibility and streaming cap once per stage burst (cleared by ``rest()``).
@@ -515,9 +672,13 @@ class MeanField:
             energy_dev = device_put_process_local_cached(energy[..., None], NamedSharding(self.mesh, REP))
         return self.hamiltonian(rows) - rows * energy_dev
 
+    def _density_dev(self, orbitals: Orbitals, chi) -> jax.Array:
+        if orbitals is self.occupied and self.psi is not None:
+            return self._density(self.psi, chi, self.index)
+        return _density_rows_program(self.mesh, self.plan)(orbitals.rows, chi, self.index)
+
     def density(self, orbitals: Orbitals, chi) -> np.ndarray:
-        left = self.psi if orbitals is self.occupied else orbitals.rows
-        return np.asarray(here(self._density(left, chi, self.index)))
+        return np.asarray(here(self._density_dev(orbitals, chi)))
 
     def kernel(self, weight) -> tuple:
         """First-order Hartree and xc potential (Ry) of ``weight`` taken as a density: ``(hartree, xc)``.
@@ -567,14 +728,34 @@ class MeanField:
                 and not np.iscomplexobj(v_arr)
             )
             v_dev = self.put(np.asarray(v_arr, dtype=np.float64) if use_rg else v_arr)
+        if orbitals is self.occupied and self.psi is not None:
+            if use_rg:
+                return _times_real_gamma_program(self.mesh, self.plan)(self.psi, v_dev, self.index, self._partner)
+            return self.times(self.psi, v_dev, self.index)
+        # Lazy/chunked grid path: avoids materializing full (n_k, n_b, spins, n_r) when self.psi is None
+        # or when an external orbital block exceeds _OCC_PSI_GRID_SHARE of the device budget.
+        dev_budget = getattr(self.prep, "device_budget", None)
+        n_r = int(np.prod(self.grid))
+        n_g = int(self.index.shape[1])
+        spins = max(1, int(orbitals.rows.shape[2]) // max(1, n_g))
+        orb_grid_bytes = (
+            float(8 if use_rg else 16) * float(orbitals.rows.shape[0]) * float(orbitals.rows.shape[1])
+            * float(spins) * float(n_r) / max(1, int(self.mesh.size))
+        )
+        use_chunked = (
+            (orbitals is self.occupied and self.psi is None)
+            or (dev_budget is not None and float(dev_budget) > 0.0
+                and orb_grid_bytes > _OCC_PSI_GRID_SHARE * float(dev_budget))
+        )
+        if use_chunked:
+            if use_rg:
+                return _times_rows_real_gamma_chunked_program(self.mesh, self.plan)(
+                    orbitals.rows, v_dev, self.index, self._partner)
+            return _times_rows_chunked_program(self.mesh, self.plan)(orbitals.rows, v_dev, self.index)
         if use_rg:
-            psi = (
-                self.psi
-                if orbitals is self.occupied
-                else _to_grid_real_gamma_program(self.mesh, self.plan)(orbitals.rows, self.index)
-            )
+            psi = _to_grid_real_gamma_program(self.mesh, self.plan)(orbitals.rows, self.index)
             return _times_real_gamma_program(self.mesh, self.plan)(psi, v_dev, self.index, self._partner)
-        psi = self.psi if orbitals is self.occupied else self.to_grid(orbitals.rows, self.index)
+        psi = self.to_grid(orbitals.rows, self.index)
         return self.times(psi, v_dev, self.index)
 
     # -- The response -----------------------------------------------------------
@@ -607,7 +788,7 @@ class MeanField:
             def apply(x):
                 return self.empty(
                     self.shifted(x, self.occupied, energy_dev=e_dev)
-                    + feedback(self._density(self.psi, x, self.index)),
+                    + feedback(self._density_dev(self.occupied, x)),
                     mirrored_basis=mir_occ,
                 )
             source = feedback(local, xc)
@@ -678,6 +859,12 @@ def symmetrized(vectors, wfn, sym, grid) -> np.ndarray:
     """Mean over the space group of one polar vector per atom, ``(n_at, 3)`` Cartesian."""
     if int(wfn.ntran) == 1:
         return vectors
+    if bool(np.any(getattr(sym, "qe_operation_antiunitary", False))):
+        raise ValueError(
+            "GATE forces_magnetic_soc: got: antiunitary magnetic symmetry operations in "
+            "sym.qe_operation_antiunitary; want: unitary space-group operations only; "
+            "why: polar-vector force symmetrization assumes unitary spatial symmetries without "
+            "magnetic spin-flip cosets; fix: use a non-magnetic WFN or disable force symmetrization.")
     from symmetry_maps import build_wyckoff_atom_orbits
     image = build_wyckoff_atom_orbits(sym, wfn.atom_crys, wfn.atom_types, grid).atom_map
     turn = sym.cartesian_action(np.arange(len(image)), axial=False, time_odd=False)
