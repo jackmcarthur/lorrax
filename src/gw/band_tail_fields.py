@@ -38,6 +38,7 @@ from .wave_rows import (
     pair_real_rows as _pair_real,
     pair_rows as _pair,
     real_rows,
+    scan_ahead,
     unpair_rows as _unpair,
     wave_chunks as _wave_chunks,
 )
@@ -88,6 +89,8 @@ _R_SUPER_TILE_MAX_BYTES = 1 << 30
 #: Share of the device memory that the boxes of the pulled fields may take where the planes come in blocks.
 _FIELD_BOXES_SHARE = 0.05
 _FIELD_BOXES_MIN_BYTES = 1 << 30
+#: Fields per transform that the pull has on a block of planes, if there are as many.
+_PULLED_AT_ONCE = 64
 #: Plane-block slab budget cap (monkeypatchable in tests to force ``n_blk > 1`` on small grids).
 _PLANE_SLAB_BYTES = 256 << 20
 _PLANE_SLAB_MAX_BYTES = 2 << 30
@@ -1386,6 +1389,18 @@ def _pull_101_delta_slab(e2_14_p, t_p):
     ], axis=0)
 
 
+def _by_point(x):
+    """``(function, b, n_pts)`` as small real matrices ``(n_pts, function, 2 b)``."""
+    return jnp.moveaxis(jnp.stack([x.real, x.imag], axis=2).reshape(x.shape[0], -1, x.shape[2]), 2, 0)
+
+
+def _pull_channels(m):
+    """The 101 channels of :func:`_pull_101_delta_slab` out of all products ``m (n_pts, 12, 14)`` at every point."""
+    n_pts, e1_0 = int(m.shape[0]), -0.25 * (m[:, :, 8] + m[:, :, 11] + m[:, :, 13])
+    first = jnp.concatenate([e1_0[:, 1:7, None], m[:, 1:7, 4:8]], axis=2).reshape(n_pts, 6 * N_LEFT)
+    return jnp.concatenate([m[:, :1, 4], first, m[:, 7:].reshape(n_pts, -1)], axis=1).T
+
+
 def _make_2d_plans_for_axes(plan, g_grid: S2ZetaGrid, mesh):
     """Build pruned 2D ``LocalFourierPlan`` quadruple for ``plan`` and ``g_grid``."""
     from common.sphere_fft import make_plane_fft_plan
@@ -1480,15 +1495,14 @@ def _moment_super_loop(f, waves: Waves, p: int, b_use: int, many: int, count: in
     def _one_super(x_s):
         r_s = make_r_super(x_s, blocks_per_tile, rows, r_tile, width, n_g_pad, left.dtype)
 
-        def add(m_acc, start):
+        def fetch(start):
             a = lax.all_gather(
                 lax.dynamic_slice_in_dim(r_s, start, width, axis=-1).reshape(-1, width),
                 "y", axis=0, tiled=True)
-            b_m = (lax.dynamic_slice_in_dim(left_mirrored, start, width, axis=-1) if hoist_left
-                   else _mirrored(lax.dynamic_slice_in_dim(left, start, width, axis=-1), p))
-            return m_acc + a @ b_m.T, None
-
-        m_s, _ = lax.scan(add, jnp.zeros((p * r_tile * count, p * n), left.dtype), starts)
+            return a, (lax.dynamic_slice_in_dim(left_mirrored, start, width, axis=-1) if hoist_left
+                       else _mirrored(lax.dynamic_slice_in_dim(left, start, width, axis=-1), p))
+        m_s = scan_ahead(fetch, lambda total, ab: total + ab[0] @ ab[1].T,
+                         jnp.zeros((p * r_tile * count, p * n), left.dtype), starts)
         return jnp.transpose(m_s.reshape(p, r_tile, count, p * n), (2, 0, 1, 3))
 
     if n_super == 1:
@@ -1879,7 +1893,7 @@ def _pull_program_pg_jit(
                 ei_p = lax.dynamic_slice_in_dim(e_inv_z, p_i * n_pg, n_pg, axis=2)
                 ef2z_p = lax.dynamic_slice_in_dim(e_fwd_2z, p_i * n_pg, n_pg, axis=0)
 
-                def _ib_step(acc_p_c, xy_ib):
+                def _ib_step(products, xy_ib):
                     x_ib, y_ib = xy_ib[0], xy_ib[1:]
                     e14_bc = _eval_sec14_plane_slab(
                         x_ib, ei_p, p_sec, sec14_box_full, has_nyq_a=ctx.has_nyq_a, field_first=False)
@@ -1892,10 +1906,11 @@ def _pull_program_pg_jit(
                         t3_bc = jnp.einsum("nabc,fabc,ap->fnpbc", y_ib[3], first_box_full, ei_p[0])
                     both_p = ctx.ifft_z(jnp.concatenate([e14_bc, y01_bc, t2_bc, t3_bc], axis=0)).reshape(
                         26, b_slab, n_pts_slab)
-                    return acc_p_c + _pull_101_delta_slab(both_p[:14], both_p[14:]), None
+                    # Small matrices at every point: as loops the 101 sums read every function again for each of them.
+                    return products + _by_point(both_p[14:]) @ jnp.swapaxes(_by_point(both_p[:14]), 1, 2), None
 
-                acc_p, _ = lax.scan(_ib_step, jnp.zeros((ACC_G_ROWS, n_pts_slab), dtype=jnp.float64), xy_abc)
-                acc_p_pad = jnp.concatenate([acc_p, jnp.zeros((1, n_pts_slab), dtype=jnp.float64)], axis=0)
+                products, _ = lax.scan(_ib_step, jnp.zeros((n_pts_slab, 12, 14), dtype=jnp.float64), xy_abc)
+                acc_p_pad = jnp.concatenate([_pull_channels(products), jnp.zeros((1, n_pts_slab), dtype=jnp.float64)], axis=0)
                 f_bc = ctx.fft_2z(
                     lax.complex(acc_p_pad[0::2], acc_p_pad[1::2]).reshape(51, n_pg, n_b, n_c)
                 ).reshape(51, n_pg, g_grid.kb * g_grid.kc)
@@ -1954,8 +1969,9 @@ def turned_pull_program(mesh, plan, block: int, paired: bool):
         if not isinstance(acc, PulledG):
             raise TypeError(f"pull_program requires Arch P-G PulledG accumulator, got {type(acc).__name__}")
         g_grid = acc.g_grid
+        # Few planes of many fields: the products at every point need long rows.
         _, n_pg, n_blk = choose_plane_blocks(
-            g_grid.grid, 2, axis=g_grid.axis, cap_bytes=slab_cap, n_channels=ACC_G_ROWS)
+            g_grid.grid, 2, axis=g_grid.axis, cap_bytes=slab_cap, n_channels=2 * 26 * _PULLED_AT_ONCE)
         fn = _pull_program_pg_jit(mesh, plan, g_grid, int(block), bool(paired), int(n_pg), int(n_blk), slab_cap)
         return replace(acc, table=fn(acc.table, turned, waves, acc.g_tables))
 

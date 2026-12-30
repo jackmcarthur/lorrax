@@ -31,6 +31,7 @@ __all__ = [
     "pad_leading_to_mesh",
     "compiled",
     "apply_face_to_wave_rows",
+    "scan_ahead",
 ]
 
 
@@ -142,24 +143,48 @@ def real_rows_sharded_program(mesh, spec=P(None, ("x", "y"), None)):
     return compiled(mesh, real_rows, (spec,), spec)
 
 
+def scan_ahead(fetch, use, total, starts):
+    """``total = use(total, fetch(start))`` for all ``starts``; the next chunk comes while one is used.
+
+    What ``fetch`` sends between the ranks then runs behind the products in ``use`` (:func:`compiled`).
+    """
+    if int(starts.shape[0]) > 1:
+        def step(carry, following):
+            return (use(*carry), fetch(following)), None
+        (total, chunk), _ = lax.scan(step, (total, fetch(starts[0])), starts[1:], unroll=1)
+    else:
+        chunk = fetch(starts[0])
+    return use(total, chunk)
+
+
 def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int, *, already_mirrored: bool = False):
     """Apply face matrix ``mat (p*m, p*n)`` across wave chunks of ``rows_padded`` (``n`` or pre-mirrored ``p*n``)."""
     from lxkit import ordered_psum_scatter
     real_mat_cplx_rows = (not jnp.iscomplexobj(mat)) and jnp.iscomplexobj(rows_padded)
 
-    def one(out, at):
-        start, to = at
+    def fetch(start):
         blk = lax.dynamic_slice_in_dim(rows_padded, start, width, axis=-1)
-        c = blk if already_mirrored else mirrored(blk, p)
+        return blk if already_mirrored else mirrored(blk, p)
+
+    def times(c):
         if real_mat_cplx_rows:
             both = mat @ jnp.concatenate([c.real, c.imag], axis=1)
-            prod = lax.complex(*jnp.split(both, 2, axis=1))
-        else:
-            prod = mat @ c
-        part = ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True)
-        return lax.dynamic_update_slice_in_dim(out, part, to, axis=1), None
+            return lax.complex(*jnp.split(both, 2, axis=1))
+        return mat @ c
 
-    # Written in place: stacked chunks, turned afterwards, would hold the product twice.
+    def write(out, prod, i):
+        return lax.dynamic_update_slice_in_dim(
+            out, ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True), width * i, axis=1)
+
+    # Written in place: stacked chunks, turned afterwards, would hold the product twice.  While a chunk is multiplied, the
+    # next one comes and the product before it leaves.
     n_chunks = int(starts.shape[0])
     out = jnp.zeros((int(mat.shape[0]) // p, n_chunks * width), dtype=jnp.result_type(mat, rows_padded))
-    return lax.scan(one, out, (starts, width * jnp.arange(n_chunks)), unroll=1)[0]
+    if n_chunks == 1:
+        return write(out, times(fetch(starts[0])), 0)
+
+    def use(carry, c):
+        out, before, i = carry
+        return write(out, before, i), times(c), i + 1
+    out, last, i = scan_ahead(fetch, use, (out, times(fetch(starts[0])), 0), starts[1:])
+    return write(out, last, i)

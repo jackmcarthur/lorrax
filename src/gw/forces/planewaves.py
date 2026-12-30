@@ -45,6 +45,7 @@ from ..wave_rows import (
     unpack_real_pairs as _unpack_real_pairs,
     unpair_rows as _unpair,
     wave_chunks as _wave_chunks,
+    scan_ahead,
 )
 
 ROWS = P(None, ("x", "y"), None)
@@ -208,12 +209,12 @@ def _overlap_program(mesh, mirrored_right: bool = False):
 
         def one_k(args):
             a, b = args
-            def add(total, start):
+
+            def fetch(start):
                 x, y = (lax.dynamic_slice_in_dim(t, start, width, axis=1) for t in (a, b))
-                x = lax.all_gather(x, "y", axis=0, tiled=True)
-                y_m = y if mirrored_right else _mirrored(y, p)
-                return total + jnp.conj(x) @ y_m.T, None
-            return lax.scan(add, jnp.zeros((p * n_l, n_r_cols), out_dtype), starts, unroll=1)[0]
+                return lax.all_gather(x, "y", axis=0, tiled=True), y if mirrored_right else _mirrored(y, p)
+            return scan_ahead(fetch, lambda total, xy: total + jnp.conj(xy[0]) @ xy[1].T,
+                              jnp.zeros((p * n_l, n_r_cols), out_dtype), starts)
         return lax.map(one_k, (_padded(left, width), _padded(right, width)))
     return _compiled(mesh, local, (ROWS, right_spec), FACE)
 

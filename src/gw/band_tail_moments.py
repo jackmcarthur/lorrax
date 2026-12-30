@@ -2199,7 +2199,9 @@ def _orthonormal_range(y):
 
 @lru_cache(maxsize=8)
 def _atom_kernels_program(n_columns: int):
-    """``K_kappa`` of one atom in a basis of its own: a dict of what :func:`sphere_kernels` returns.
+    """``K_kappa`` of one atom in a basis of its own: a dict of what :func:`sphere_kernels` returns, at ``place`` of ``held``.
+
+    ``(held, place, i, tilde, g, b, c, w, shift, n_r) -> held`` for the own atom ``i``; ``held`` None gives its shapes.
 
     ``K = f^T core f`` with the products ``f`` of local functions and projector powers.  All kernels applied to random
     functions span their range, ``n_columns`` functions in all; the eigenvectors of the sum of their squares, each kernel
@@ -2236,7 +2238,12 @@ def _atom_kernels_program(n_columns: int):
             basis=basis, weight=ev, fold=(fold @ u).reshape(n_l, n_x, -1),
             kernel=jnp.einsum("ra,krq,qb->kab", u, small, u).reshape(n_sets, 3, u.shape[0], u.shape[0]) / n_r ** 2,
             error=jnp.sqrt(jnp.max(jnp.where(norm > 0.0, jnp.sum(lost ** 2, axis=(1, 2)) / jnp.where(norm > 0.0, norm, 1.0), 0.0))))
-    return jax.jit(one)
+
+    # Written in place: results that stay between the work space of one atom and the next leave the memory in pieces.
+    def into(held, place, i, tilde, g, b, c, w, shift, n_r):
+        made = one(tilde[i], g[i], b[i], c[i], w, shift, n_r)
+        return made if held is None else jax.tree.map(lambda a, x: a.at[place].set(x), held, made)
+    return jax.jit(into, donate_argnums=(0,))
 
 
 def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
@@ -2258,8 +2265,11 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
 
     def kernels(atoms, n_columns: int):
         """``(the kernels of these own atoms, columns that count, largest error)``, the last two of all ranks."""
-        made = [_atom_kernels_program(n_columns)(tilde[i], g[i], ctx.b_all_dev[i], ctx.c_all_dev[i], *kernel_args) for i in atoms]
-        weight, error = (np.stack([np.asarray(x[k]) for x in made])[live[atoms]] for k in ("weight", "error"))
+        program, operands = _atom_kernels_program(n_columns), (tilde, g, ctx.b_all_dev, ctx.c_all_dev, *kernel_args)
+        made = jax.tree.map(lambda a: jnp.zeros((ctx.n_own, *a.shape), a.dtype), jax.eval_shape(program, None, 0, 0, *operands))
+        for place, i in enumerate(atoms):
+            made = program(made, jnp.int32(place), jnp.int32(i), *operands)
+        weight, error = (np.asarray(made[k])[:len(atoms)][live[atoms]] for k in ("weight", "error"))
         if agree(float(not (np.isfinite(weight).all() and np.isfinite(error).all()))) > 0.5:
             _raise_nonfinite_kernel()
         return made, agree(int((weight > ctx.tol ** 2 * weight[:, :1]).sum(axis=1).max(initial=1))), agree(float(error.max(initial=0.0)))
@@ -2267,16 +2277,16 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
     kinds = np.asarray(ctx.kind if len(ctx.kind) else range(ctx.n_own))
     for atoms in (np.unique(kinds, return_index=True)[1], np.arange(ctx.n_own)):
         while True:
-            n_columns = _COLUMNS[at]
+            made, n_columns = None, _COLUMNS[at]                    # frees the last ones first
             made, need, error = kernels(atoms, n_columns)
             if at == len(_COLUMNS) - 1 or (need < n_columns - n_columns // 8 and error <= 10.0 * ctx.tol):
                 break
             at += 1
     _check_tier_saturation(need < n_columns and error <= 10.0 * ctx.tol, need, n_columns, error, left_out, ctx.tol)
-    r = min(-(-max(need, 1) // 8) * 8, int(made[0]["basis"].shape[1]))
-    basis_dev = jnp.stack([x.pop("basis")[:, :r] * float(on) for x, on in zip(made, live)])
-    kernel_dev = jnp.stack([x.pop("kernel")[:, :, :r, :r] * float(on) for x, on in zip(made, live)])
-    fold_dev = jnp.stack([x.pop("fold")[:, :, :r] for x in made])
+    r, on = min(-(-max(need, 1) // 8) * 8, int(made["basis"].shape[2])), jnp.asarray(live * 1.0)
+    basis_dev = made.pop("basis")[:, :, :r] * on[:, None, None]
+    kernel_dev = made.pop("kernel")[..., :r, :r] * on[:, None, None, None, None]
+    fold_dev = made.pop("fold")[..., :r]
     del made
     if ctx.gathered_index_pos is not None:
         idx_g, pos_g = ctx.gathered_index_pos
