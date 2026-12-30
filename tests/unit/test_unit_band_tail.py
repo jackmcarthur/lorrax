@@ -2000,3 +2000,25 @@ def test_b2_cross_lane_b1_seams_atom_positions_and_empty_pull(cpu_mesh_1x1, monk
         assert called[1][1] is mesh and called[1][2] is crystal and called[1][3] is pot.plan
     finally:
         pot.close()
+
+
+@pytest.mark.parametrize("imaginary,kept", [(0.0, np.float64), (1.0e-15, np.float64), (1.0e-9, np.complex128)])
+def test_real_moments_of_the_stored_bands_are_kept_in_float64(cpu_mesh_2x2, monkeypatch, imaginary, kept):
+    """All q at once and nothing but rounding in the imaginary parts: half the bytes; else complex as they are."""
+    from types import SimpleNamespace
+    from gw import _bank_moments, band_tail, response_bank
+    n = 8
+    face = NamedSharding(cpu_mesh_2x2, P(None, None, "x", "y"))
+    x = np.random.default_rng(4).standard_normal((8, 1, n, n))
+    x = x + 1j * imaginary * x[::-1]
+    monkeypatch.setattr(_bank_moments, "stored_band_moments", lambda *a, **k: jax.device_put(jnp.asarray(x), face))
+    monkeypatch.setattr(response_bank, "_bank_execution", lambda *a, **k: None)
+    levels = SimpleNamespace(window=object(), n_internal=3, n_stored=3, band_energy=None)
+    meta = SimpleNamespace(mu_basis=SimpleNamespace(n_packed=n))
+    for room in (1.0e9, 0.0):                                       # on the device, in host memory
+        store = band_tail._stored_moments(None, meta, None, levels, [0], cpu_mesh_2x2, available_device_bytes=room)
+        assert np.dtype(store.dtype) == kept
+        for row in range(8):
+            got = np.asarray(store.get_device(row, row + 1))
+            np.testing.assert_allclose(got, x[row], rtol=0, atol=1.0e-14 if kept is np.float64 else 0.0)
+        store.release()

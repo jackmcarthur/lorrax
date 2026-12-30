@@ -73,6 +73,8 @@ _BY_MU = P(None, ("x", "y"), None)
 _NO_TAIL = 1.0e-5
 #: V with imaginary parts below this fraction is real.
 _REAL_TOL = 1.0e-6
+#: The same for what is stored in float64: nothing but rounding may be lost.
+_NO_IMAGINARY_PART = 1.0e-13
 
 
 #: Share of the device budget one block of transforms may take (at most 4 GiB).  Every block
@@ -555,18 +557,19 @@ def _should_park_to_disk(proposed_host_bytes: float, mesh_xy) -> bool:
 def matrix_store(
     n_rows: int, n: int, mesh_xy, *, waits: bool, live_host_bytes: float = 0.0,
     available_device_bytes: float | None = None, device_fraction: float = BAND_TAIL_V_DEV_FRAC,
+    dtype=np.complex128,
 ):
-    """A store of ``(n_rows, n, n)`` complex faces on device, host, or disk; on the device it holds nothing yet."""
+    """A store of ``(n_rows, n, n)`` faces on device, host, or disk; on the device it holds nothing yet."""
     from common.q_store import DeviceQStore
     from common.q_sweep import allocate_q_spill_output
     shape, face = (n_rows, n, n), NamedSharding(mesh_xy, _FACE)
     avail = float(device_budget_bytes()) if available_device_bytes is None else max(0.0, float(available_device_bytes))
-    store_bytes = 16.0 * float(n_rows * n * n) / max(1, int(mesh_xy.size))
+    store_bytes = float(np.dtype(dtype).itemsize) * float(n_rows * n * n) / max(1, int(mesh_xy.size))
     if (not waits and collectives.disk_q_spill_policy() != "on"
             and avail > 0.0 and store_bytes < float(device_fraction) * avail):
-        return DeviceQStore.later(shape, np.complex128, face, mesh_xy=mesh_xy)
+        return DeviceQStore.later(shape, dtype, face, mesh_xy=mesh_xy)
     return allocate_q_spill_output(
-        shape, np.complex128, face, live_host_bytes=float(live_host_bytes), tag="band_tail", as_q_store=True,
+        shape, dtype, face, live_host_bytes=float(live_host_bytes), tag="band_tail", as_q_store=True,
     )
 
 
@@ -836,7 +839,7 @@ def _project_symmetry(x, op, span, meta, sym, *, policy=None):
 def _stored_moments(wfns, meta, config, levels, qids, mesh_xy, *,
                     available_device_bytes: float | None = None,
                     only_set1: bool = False):
-    """Store of ``stored_band_moments``: row ``(4 set + kappa) n_q + iq``."""
+    """Store of ``stored_band_moments``: row ``(4 set + kappa) n_q + iq``; float64 if all are made at once and real."""
     from ._bank_moments import stored_band_moments
     from .response_bank import _bank_execution
     receipt = dict(seconds={}, memory=[], compiled=[])
@@ -855,8 +858,11 @@ def _stored_moments(wfns, meta, config, levels, qids, mesh_xy, *,
         )
     n_q, n = len(qids), int(meta.mu_basis.n_packed)
     avail = float(device_budget_bytes()) if available_device_bytes is None else max(0.0, float(available_device_bytes))
-    store = matrix_store(4 * n_sets * n_q, n, mesh_xy, waits=False,
-                         available_device_bytes=avail, device_fraction=BAND_TAIL_STORED_DEV_FRAC)
+
+    def store_of(dtype):
+        return matrix_store(4 * n_sets * n_q, n, mesh_xy, waits=False, available_device_bytes=avail, dtype=dtype,
+                            device_fraction=BAND_TAIL_STORED_DEV_FRAC * np.dtype(dtype).itemsize / 16.0)
+    store = store_of(np.complex128)
     ranks = max(1, int(mesh_xy.size))
     avail_batch = max(0.0, avail - (16.0 * float(4 * n_sets * n_q * n * n) / ranks if store.is_resident else 0.0))
     per_q_m = 16.0 * float((4 * n_sets + 1) if fuse_sets else 5) * float(n * n) / ranks
@@ -867,8 +873,15 @@ def _stored_moments(wfns, meta, config, levels, qids, mesh_xy, *,
                 moments = stored_band_moments(
                     wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(int(q) for q in qids[q0:q0 + width]),
                     execute=_bank_execution(meta, mesh_xy, receipt, config), dft_energy=levels.band_energy, **kw)
+                real = len(passes) == 1 and width == n_q and all(
+                    bool(np.all(algebra.real_matrices(moments[idx], mesh_xy, _NO_IMAGINARY_PART)))
+                    for idx in range(int(moments.shape[0])))
+                if real:                                        # half to move and to keep
+                    store.release()
+                    store = store_of(np.float64)
                 for idx in range(int(moments.shape[0])):
-                    store.put_device((row0 + idx) * n_q + q0, moments[idx], delete=True)
+                    store.put_device((row0 + idx) * n_q + q0, algebra.in_field(moments[idx], mesh_xy, real=real),
+                                     delete=True)
                 safe_delete(moments)
         if not store.is_resident:
             store.flush(agree=True)

@@ -444,8 +444,10 @@ def band_tail_plan(
 
     # Stage 1 stored-band moments (4 * n_sets * QM): stays on device when
     # < BAND_TAIL_STORED_DEV_FRAC (15%) of stage-entry avail_hbm, else host/disk.
-    stored_b = 4.0 * float(n_sets) * QM
-    stored_on_device = (avail_hbm > 0.0) and (stored_b < BAND_TAIL_STORED_DEV_FRAC * avail_hbm)
+    # One q of real functions is kept in float64, by the same rule for its place.
+    stored_share = 0.5 if (real < 1.0 and int(d.nq) == 1) else 1.0
+    stored_b = 4.0 * float(n_sets) * QM * stored_share
+    stored_on_device = (avail_hbm > 0.0) and (stored_b < BAND_TAIL_STORED_DEV_FRAC * stored_share * avail_hbm)
     if stored_on_device:
         stored_tier = "device"
     elif h_cap_75 is not None and stored_b > h_cap_75:
