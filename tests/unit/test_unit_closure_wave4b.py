@@ -230,7 +230,7 @@ def test_closure_class_equals_the_definition(request, monkeypatch, mesh_name, n_
     operands, how = tools.operands(pb), tools.how(pb)
     atoms = btf.build_sharded_atoms(pb.index, pb.basis, pb.count, mesh, grid=pb.grid, n_atoms=pb.n_at)
     crystal = _Crystal(pb.grid, atoms, SimpleNamespace(top_ry=pb.e_ref), pb.g_grid, pb.g_tables, long_waves)
-    prep = SimpleNamespace(fields_aside=contextlib.nullcontext, 
+    prep = SimpleNamespace(fields_aside=lambda least: contextlib.nullcontext(), 
         mesh=mesh, crystal=crystal, n_q=2, real=np.array(real), potentials=_Potentials(mesh, plan, waves),
         fields=_Fields(fields), shift=np.zeros(1), device_budget=float(1 << 30), receipt={})
 

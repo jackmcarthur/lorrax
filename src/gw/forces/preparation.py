@@ -634,10 +634,13 @@ class Preparation:
         return [np.arange(i, min(i + size, n)) for i in range(0, n, size)]
 
     @contextmanager
-    def fields_aside(self):
-        """The fields, the largest array on the devices, wait on the host if the matrices need the room."""
+    def fields_aside(self, least: float = 0.0):
+        """The fields, the largest array on the devices, wait on the host if another stage needs the room.
+
+        ``least``: the part of the budget that they must take, for short stages where the way costs more than it saves.
+        """
         from common.host_spill import restore_from_host, spill_to_host
-        if self.roomy() or self.fields is None:
+        if self.fields is None or self.roomy() or self.fields.nbytes / self.mesh.size < least * self.device_budget:
             yield
             return
         x, self.fields = self.fields, None

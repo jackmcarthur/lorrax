@@ -261,7 +261,10 @@ def test_stack_disk_tier_host_bytes_and_prep_release_and_fields_aside(cpu_mesh_2
     fields_np = rng.normal(size=(2, 8, 12)) + 1j * rng.normal(size=(2, 8, 12))
     prep.fields = _rows(fields_np, mesh)
     orig_fields = prep.fields
-    with prep.fields_aside():
+    prep.device_budget = 4.0 * orig_fields.nbytes / mesh.size       # they take a quarter of it
+    with prep.fields_aside(least=0.3):
+        assert prep.fields is orig_fields
+    with prep.fields_aside(least=0.2):
         assert prep.fields is None
     assert prep.fields is not None and prep.fields is not orig_fields
     np.testing.assert_array_equal(np.asarray(prep.fields), fields_np)

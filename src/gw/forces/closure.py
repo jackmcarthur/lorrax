@@ -198,7 +198,7 @@ class Closure:
         e_ref, done = everywhere(np.float64(crystal.levels.top_ry), mesh), 0
         for start in self._starts(n_own, many):
             half, *grid = self._pulled(s_of, put(start), many, with_table=done == 0)
-            with prep.fields_aside():                               # done with for this pass, and as large as the atoms' arrays
+            with prep.fields_aside(least=0.1):                      # done with for this pass
                 if done == 0:
                     table, mode, constant = grid
                     stream = dict(g_grid=crystal.g_grid, g_tables=crystal.g_tables) if mode.startswith("stream_") else {}
