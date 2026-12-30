@@ -1157,7 +1157,7 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
                  *, whole: bool, left_out_all: list[int], tables_done=None) -> _Group:
     """Frame, closure moments and static response of one group; ``V~`` goes to the store.
 
-    ``tables_done()`` is called when the last group needs the orbital tables and zeta no more.
+    ``tables_done(made)`` is called when the last group needs the orbital tables and zeta no more, only ``made``.
     """
     from common.q_store import slice_q_span
     mesh, line = fields.mesh, tail.n_external > 0
@@ -1217,7 +1217,7 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     n_sets = len(levels.sets)
     defer_set1 = (not whole) and (n_sets == 2)
     if tables_done is not None:
-        tables_done()
+        tables_done(closure_ops)
     # The matrices of the external states wait in host memory while those of W are inverted.
     closure1_ops = spill_tree_to_host(closure_ops[4:]) if defer_set1 else None
 
@@ -1331,7 +1331,7 @@ def _first_stage_prebuilt(
         stored_ops = stored0
 
     if tables_done is not None:
-        tables_done()
+        tables_done(closure_stage)
 
     def v_op():
         return _cast_field(coulomb.get_device(q0, q1, mesh_xy=mesh), mesh, real=real, keep=coulomb.raw)
@@ -1567,12 +1567,16 @@ def _build_set1_crystal_from_handoff(
 
 def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     defer_frame: bool = False,
-                    prebuilt: BandTailHandoff | None = None) -> BandTail:
+                    prebuilt: BandTailHandoff | None = None, zeta_done=None) -> BandTail:
     """Stage 1, before the W model: moments, static response, ``V~``.
 
     When ``prebuilt`` (:class:`BandTailHandoff`, e.g. from :func:`gw.forces.run_forces`) is
     supplied, takes ownership of it and reuses its crystal, frame, fields, and set-0 (plus
     optional set-1) moments without repeating ``build_crystal``, ``frame_stage``, or zeta reads.
+
+    ``zeta_done()`` releases the caller's zeta.  It is called after the last read, before the orbital tables and the
+    atoms' functions move to host memory: both together would be its peak (24 and 19 GB per rank for 368 atoms on
+    four ranks).
     """
     from psp.dft_scalars import spin_degeneracy_factor
     from symmetry_maps import QirrOperator, self_negative_q_mask
@@ -1756,10 +1760,13 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 left_out_all: list[int] = []
                 tables: list[int] = []                              # host bytes of the orbital tables, once they are there
 
-                def away():
-                    """Before the last group's matrices are inverted: zeta's reader goes, the tables make room."""
+                def away(made=()):
+                    """Before the last group's matrices are inverted: zeta goes, then the tables make room."""
+                    jax.block_until_ready(made)                     # no transfer reads zeta any more
                     if fields is not None:
                         fields.close()
+                    if zeta_done is not None:
+                        zeta_done()
                     if line:
                         tables.append(int(crystal.to_host()))
                 for q0 in range(0, n_q, width):
