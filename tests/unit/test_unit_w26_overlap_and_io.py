@@ -411,6 +411,7 @@ def test_w26_deferred_restart_session_ordering_emit_and_exception_safety(monkeyp
 
     mesh = _mesh((2, 2))
     tensors_path = str(tmp_path / "isdf_tensors_16.h5")
+    loaded_v: list = []
 
     def _run_prepare(defer_restart_close: bool, is_identity: bool, fail_at: str | None = None):
         events: list[str] = []
@@ -428,13 +429,15 @@ def test_w26_deferred_restart_session_ordering_emit_and_exception_safety(monkeyp
                 events.append(f"sess_close:{None if error is None else type(error).__name__}")
 
         sess = _FakeSession()
-        v_arr = np.ones((2, 4, 4), dtype=np.complex128)
         psi_arr = np.ones((1, 4, 1, 4), dtype=np.complex128)
 
-        def _fake_fresh(*_a, restart_session_out=None, **_kw):
+        def _fake_fresh(*_a, restart_session_out=None, state_out=None, **_kw):
             events.append("prepare_fresh")
             if restart_session_out is not None:
                 restart_session_out.append(sess)
+            v_arr = np.ones((2, 4, 4), dtype=np.complex128)
+            loaded_v.append(weakref.ref(v_arr))
+            state_out["V_q_scr"] = v_arr
             carrier = SimpleNamespace(psi_nmu=psi_arr, psi_mun=psi_arr, layout="face")
             wfns = SimpleNamespace(green_parent=None)
             return (
@@ -446,7 +449,7 @@ def test_w26_deferred_restart_session_ordering_emit_and_exception_safety(monkeyp
             events.append("select_q")
             if fail_at == "select_q":
                 raise RuntimeError("select_q_boom")
-            return v, None
+            return v.copy(), None
 
         def _fake_wedge(v, **_kw):
             events.append("coulomb_on_wedge")
@@ -508,19 +511,9 @@ def test_w26_deferred_restart_session_ordering_emit_and_exception_safety(monkeyp
     assert ev_def == ["prepare_fresh", "select_q", "coulomb_on_wedge"]
     assert em_def == []
 
-    # Closer must NOT retain array references (weakref test via a plain carrier class)
-    class _TrackedArr:
-        pass
-
-    sentinel = _TrackedArr()
-    sentinel_ref = weakref.ref(sentinel)
-    closer_ref_test = gw_init._make_restart_session_closer(
-        [], tensors_filename=tensors_path, shape_box={"v_shape": (2, 4, 4), "psi_shape": None}
-    )
-    del sentinel
+    # The closer lives as long as the run and must not keep V as it was loaded: the run uses another one.
     gc.collect()
-    assert sentinel_ref() is None
-    assert closer_ref_test() is False
+    assert isdf_def.V_qmunu is not None and loaded_v[-1]() is None
 
     # Close deferred session now and verify emit_file_written fires once!
     assert isdf_def.close_restart_sessions() is True

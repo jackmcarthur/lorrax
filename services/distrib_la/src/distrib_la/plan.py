@@ -619,6 +619,11 @@ def _speed_prefers_distributed(
         eta0 = 0.50
         L_bw = 4500.0 if multi else 1500.0
         L_lat = (4800.0 if multi else 2000.0) * math.sqrt(p)
+        if multi and be_k == "cusolvermp" and dt.itemsize == 8:
+            # Seconds for one float64 matrix, cuSOLVERMp 0.9.1 on 16 A100 (4 nodes) against one of
+            # them with the way there and back: side 10240 2.4 and 2.0, 12800 3.2 and 3.5, 15360 4.0
+            # and 5.6, 17920 5.0 and 8.6. The mesh wins from about 12,000 on. complex128: not measured.
+            L_lat = 3250.0 * math.sqrt(p)
     elif op_k == "solve_lu" and be_k == NATIVE2D:
         eta0 = 0.25
         L_bw = 6000.0 if multi else 2500.0

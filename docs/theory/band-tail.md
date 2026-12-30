@@ -113,7 +113,10 @@ numbers, because $M_1M_3-M_2^2$ can vanish. Three steps make every direction saf
    the moments of a q therefore belong to no positive measure, an isotropic part of $10^{-4}$, then
    $10^{-3}$ and $10^{-2}$ of that Rayleigh scale is added in the same way (monolayer MoS$_2$ needs the first).
    Above nearly complete stored bands the remainder is all error; then no tail is added at
-   that q, and the log says so.
+   that q, and the log says so. The same happens where the interpolation points are poor: the
+   closure is exact and the stored bands go through the fit, so the difference contains the
+   fit error of the stored pairs. Points from the weighted k-means alone, not refined in the
+   Coulomb metric, can lose the tail even in large numbers.
 2. *A consistent* $M_3$ {#consistent}. A positive measure has $t=1-M_3^{-1}M_2M_1^{-1}M_2\ge0$ (the relative
    spread of its energies). Orbitals that are far from eigenstates break it: with Ga 3d at 40 Ry
    one direction per q has $t=-0.06$, and (BT 5) gives it a response of the wrong sign. There

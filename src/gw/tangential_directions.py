@@ -24,7 +24,10 @@ from lxkit import to_transpose_partner
 from common.collectives import device_put_process_local_cached, ordered_psum
 from common.device_index import device_index
 from common.host_spill import safe_delete, safe_delete_owned
+from common.log import get_logger
 from common.q_store import pad_q_array, slice_q_span
+
+log = get_logger(__name__)
 
 
 def device_points(mesh_xy, points):
@@ -1048,6 +1051,56 @@ def _leading_subspace_face_kernel(
 
 
 @lru_cache(maxsize=16)
+def _descending(mesh, width):
+    """``(gamma, u) -> `` the ``width`` largest values and their vectors, the largest first."""
+    def flip(gamma, u):
+        return gamma[:, ::-1][:, :width], u[..., ::-1]
+    return jax.jit(flip, out_shardings=(NamedSharding(mesh, P()), NamedSharding(mesh, P(None, "x", "y"))))
+
+
+#: Products with W before the first check of a wide selection. A check costs as much as five of them here
+#: (1.1 s and 0.24 s with 20,000 centroids on four A100), twice as much as for the pencil's Gram matrix.
+_WIDE_SUBSPACE_PRODUCTS = 8
+
+
+def _wide_subspace_kernel(mesh, n, width, *, parents, eigh_plan, column_extent, rcond, hermitian=None):
+    """``(kernel, width, columns)`` for more leading directions than :func:`_leading_subspace_face_kernel`
+    takes, whose small matrices sit whole on every process; None where the eigensolver is as good.
+
+    The imaginary supports ask for a quarter of the spectrum and infinity for an eighth. The kernel is
+    ``tangential_execution.face_kept_subspace`` with its own acceptance: the states W Q and dW Q are
+    exact for any directions Q, which only have to hold the weight of the leading ones. ``kernel(matrix,
+    sign)`` returns ``columns`` > ``width`` values, the largest first, their vectors and the verdict; a
+    refused result goes to the eigensolver.
+    """
+    from gw.tangential_capacity import _local_eigenplan
+    from gw.tangential_execution import SUBSPACE_ERROR, _mesh_eigh, face_kept_subspace, kept_by_iteration
+    columns = int(column_extent(int(width) + 1))       # one more at least, so that a cut multiplet shows
+    if not kept_by_iteration(mesh, n, width, eigh_plan, parents) or columns >= n // 2:
+        return None
+
+    def kernel(matrix, sign):
+        def small(m):
+            # Side 7,168 on 16 A100 (4 nodes): 0.8 s on one of them, 3.2 s over the mesh.
+            spread = distrib_la.mesh_is_faster("eigh", 1, m, mesh, matrix.dtype)
+            return _mesh_eigh(mesh, m, "auto") if spread else _local_eigenplan(mesh, m)
+        projected = hermitian(matrix) if hermitian is not None else _herm_sign_jit(matrix.sharding)(matrix, sign)
+        gamma, u, action, receipt = face_kept_subspace(
+            projected, columns, kept=int(width), mesh=mesh, cut=rcond, products=_WIDE_SUBSPACE_PRODUCTS,
+            eigh_plan=small)
+        found = (f"  pole fit: {int(width)} of {n} directions from {receipt['products']} products with "
+                 f"{receipt['columns']} columns, the last value uncertain by {receipt['value_error'][-1]:.1e} of itself")
+        if gamma is None:
+            log.info(f"{found} (accepted: {SUBSPACE_ERROR:.0e}); solving the whole eigenproblem")
+            safe_delete(projected)
+            return np.zeros((1, columns)), None, np.zeros(1, dtype=bool)
+        log.debug(found)
+        safe_delete(action)
+        return (*_descending(mesh, columns)(gamma, u), np.ones(1, dtype=bool))
+    return kernel, int(width), columns
+
+
+@lru_cache(maxsize=16)
 def _herm_sign_jit(out_sharding=None):
     """Cached Hermitian projection ``0.5 * sign * (a + a^H)`` preserving input sharding."""
     def _herm_sign_apply(a, sign):
@@ -1393,9 +1446,14 @@ def leading_response_directions(matrix, width, **kwargs):
         bucket = _subspace_face_bucket(
             mesh, n, max_w, room_bytes=_eff_room, itemsize=itemsize,
         )
+        wide = None
         if bucket is None:
-            return fallback()
-        cert_w, ell = bucket
+            wide = _wide_subspace_kernel(mesh, n, max_w, parents=n_flat, eigh_plan=eigh_plan,
+                                         column_extent=column_extent, rcond=float(rcond),
+                                         hermitian=herm_fallback) if herm_sign != 0.0 else None
+            if wide is None:
+                return fallback()
+        cert_w, ell = bucket or wide[1:]
         _sr_parallel = False
         if (n_flat >= 2
                 and n < _SUBSPACE_FACE_BATCH_MIN_N
@@ -1419,7 +1477,7 @@ def leading_response_directions(matrix, width, **kwargs):
         rep_sh = NamedSharding(mesh, P())
         herm_dev = device_put_process_local_cached(np.float64(herm_sign), rep_sh)
         dt_name = str(np.dtype(matrix.dtype))
-        kernel = _leading_subspace_face_kernel(
+        kernel = wide[0] if wide is not None else _leading_subspace_face_kernel(
             mesh, n, cert_w, ell, float(rcond), multiplet_tol, dt_name
         )
         v_rows: list = []
@@ -2927,6 +2985,8 @@ def _rsvd_face_distributed(
     cert_floor: float = 1e-4,
     symmetric_complex: bool = False,
     v_init=None,
+    rounds=None,
+    row: int = 0,
 ):
     """Distributed face-sharded rSVD using fast sCholQR3 orthonormalization and distributed dilation ``eigh``.
 
@@ -2943,6 +3003,11 @@ def _rsvd_face_distributed(
     rank deficiency on any step, recovers that exact panel in place via
     ``_ortho_eigh_dist`` without discarding prior ``W @ V`` GEMMs and latches
     ``chol_active = False`` for the remainder of the rung.
+
+    ``rounds[row]`` counts the further rounds the matrix before needed (:class:`LineSelection`: one
+    frequency before) and is updated. Their steps come before the first check: the same products, without
+    the eigenproblem of side ``2 ell`` that each check in between solves on one device. With 20,000
+    centroids the first check missed the tolerance 500 times over at every frequency, the second met it.
     """
     sym_cpx = bool(symmetric_complex)
     n_i, ell_i = int(n), int(ell)
@@ -3051,7 +3116,8 @@ def _rsvd_face_distributed(
         q_u = _step_ortho(y_ext)
         return _finish_extract(v, y_ext, q_u)
 
-    full_init = max(0, int(n_power) - 1)
+    known = 0 if rounds is None else int(rounds[row])
+    full_init = max(0, int(n_power) - 1) + known * _RSVD_EXTRA_CHUNK      # a round's three and the check's own
     if short_warm:
         n_init_steps = min(full_init, max(3, (full_init + 1) // 2))
     else:
@@ -3070,6 +3136,9 @@ def _rsvd_face_distributed(
         wh_prev = wh_q
         wh_q, s, vr, ok, ratio, rho = _power_and_extract(wh_prev, False, n_extra_steps)
         safe_delete_owned(wh_prev, wh_q, w, v_init)
+        known += 1
+    if rounds is not None:
+        rounds[row] = known
     safe_delete_owned(wh_q, w, v_init)
     if sym_ok_fn is not None:
         ok = bool_and_fn(ok, sym_ok_fn(w))
@@ -3169,7 +3238,7 @@ def _rsvd_adaptive_ladder(
 
 def _randomized_right_singular_vectors(
     W, tau, *, eigh_plan, column_extent, multiplet_tol=1e-6, real_rows=None, max_rank=None,
-    symmetric_complex=False, rank_hint=None,
+    symmetric_complex=False, rank_hint=None, rounds=None,
 ):
     """Fast deterministic block subspace iteration for top-``r`` right singular vectors.
 
@@ -3187,7 +3256,8 @@ def _randomized_right_singular_vectors(
     verified complex-symmetric ``W^T = W`` slabs use one-sided Takagi stepping
     with zero ``W^H`` ``ppermute`` transposes.
     ``rank_hint``: per row the directions a similar matrix had (:class:`LineSelection`: the same
-    parent one frequency before); the rungs that cannot hold them are not tried.
+    parent one frequency before); the rungs that cannot hold them are not tried. ``rounds``: per row
+    the further rounds it needed, updated here (:func:`_rsvd_face_distributed`).
     """
     mesh = eigh_plan.mesh
     face_mode = is_face_stack(W)
@@ -3208,7 +3278,7 @@ def _randomized_right_singular_vectors(
             lambda w_sub: _randomized_right_singular_vectors(
                 w_sub, tau, eigh_plan=eigh_plan, column_extent=column_extent,
                 multiplet_tol=multiplet_tol, real_rows=None, max_rank=max_rank,
-                symmetric_complex=sub_sym, rank_hint=rank_hint),
+                symmetric_complex=sub_sym, rank_hint=rank_hint, rounds=rounds),
             mesh=mesh,
         )
 
@@ -3288,7 +3358,7 @@ def _randomized_right_singular_vectors(
                             s_dev, v_dev = _rsvd_face_distributed(
                                 slab_i, mesh, n, ell, eigh_plan=eigh_plan,
                                 k_cert=k_cert, cert_floor=cert_floor,
-                                symmetric_complex=sym_i, v_init=v_prev,
+                                symmetric_complex=sym_i, v_init=v_prev, rounds=rounds, row=parent_idx,
                             )
                         else:
                             k_key = (rung_idx, sym_i)
@@ -3548,7 +3618,7 @@ def _randomized_right_singular_vectors(
 
 
 def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_extent, logical_n,
-            symmetric_complex=False, rank_hint=None):
+            symmetric_complex=False, rank_hint=None, rounds=None):
     """Directions of every ``kind`` entry, one batched service call over [parent x sample].
 
     Line supports take the right singular vectors of W above the relative cutoff,
@@ -3572,7 +3642,7 @@ def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_exten
         return _randomized_right_singular_vectors(
             stack, recipe["direction_cutoff"], eigh_plan=eigh_plan, column_extent=column_extent,
             multiplet_tol=tol, real_rows=spectral_rows, max_rank=recipe.get("line_direction_cap"),
-            symmetric_complex=symmetric_complex, rank_hint=rank_hint)
+            symmetric_complex=symmetric_complex, rank_hint=rank_hint, rounds=rounds)
     width = min(logical_n, max(1, int(recipe["imaginary_width"])))
     return leading_response_directions(
         stack, width, eigh_plan=eigh_plan, column_extent=column_extent,
@@ -3716,7 +3786,7 @@ def _roles(entries, counts, ranks, column_extent, **extra):
 
 
 def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
-                       column_extent, logical_n, symmetric_complex=False, rank_hint=None):
+                       column_extent, logical_n, symmetric_complex=False, rank_hint=None, rounds=None):
     """Directions and the states at z (and conj z) of one fitted line sample, Re z != 0.
 
     The producer's half of the constructor's selection (``select_round_states``):
@@ -3749,7 +3819,7 @@ def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
     )
     q_all, values = _select(k, W, entries[:1], "line", {sid: 0}, recipe, real=real, eigh_plan=eigh_plan,
                             column_extent=column_extent, logical_n=logical_n,
-                            symmetric_complex=sym_for_select, rank_hint=rank_hint)
+                            symmetric_complex=sym_for_select, rank_hint=rank_hint, rounds=rounds)
     if W.ndim == 3:
         direction, widths = q_all, tuple(int(row.size) for row in values)
     else:
@@ -3854,6 +3924,7 @@ class LineSelection:
             self.symmetric_complex = bool(symmetric_complex)
         self.extent = port_extent(mesh_xy)
         self._ranks: dict[tuple[str, int], int] = {}     # directions of (family, parent) one frequency before
+        self._rounds: dict[tuple[str, int], int] = {}    # and the further rounds their selection needed
         self.to_face = selection_layout(mesh_xy, execution, self.nq)[2]
         self.plans = {f["name"]: constructor_eigenplan(mesh_xy, f["rows"], execution, room=room,
                                                        backend=eigh_backend)
@@ -3910,12 +3981,14 @@ class LineSelection:
         for family in self.families:
             W, dW = blocks.pop(family["name"])
             parents = [(family["name"], int(first_parent) + i) for i in range(self.nq)]
+            rounds = [self._rounds.get(p, 0) for p in parents]
             lines[family["name"]] = line_sample_states(
                 W, dW, family["recipe"], sid=sid, ordered=self.ordered,
                 real=eff_real, mesh_xy=self.mesh, eigh_plan=self.plans[family["name"]],
                 column_extent=self.extent, logical_n=family["logical_n"],
-                symmetric_complex=eff_sym, rank_hint=[self._ranks.get(p, 0) for p in parents])
+                symmetric_complex=eff_sym, rank_hint=[self._ranks.get(p, 0) for p in parents], rounds=rounds)
             self._ranks.update(zip(parents[:eff_real], map(int, lines[family["name"]]["counts"])))
+            self._rounds.update(zip(parents, rounds))
             del W, dW
         if rectangles is not None:
             for family in self.families:

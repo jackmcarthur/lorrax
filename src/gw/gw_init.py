@@ -5407,10 +5407,14 @@ def prepare_isdf_and_wavefunctions(
 		        sym, tensors_filename, tmp_dir, transverse_basis_receipt, wfn,
 		        return_v_host_spill=return_v_host_spill,
 		        state_out=_isdf_extra)
-		V_q_scr = _isdf_extra.get("V_q_scr") if _split_v_scr else None
-		V_q_hyb_sr = _isdf_extra.get("V_q_hyb_sr")
-		hl_zeta_source = _isdf_extra.get("hl_zeta_source")
-		zeta_backfilled = bool(_isdf_extra.get("zeta_backfilled", False))
+		# Taken out, not read: ``_close_restart`` keeps this dict to the end of the run, and
+		# with it the V a restart loaded beside the one the run uses.
+		V_q_scr = _isdf_extra.pop("V_q_scr", None)
+		if not _split_v_scr:
+			V_q_scr = None
+		V_q_hyb_sr = _isdf_extra.pop("V_q_hyb_sr", None)
+		hl_zeta_source = _isdf_extra.pop("hl_zeta_source", None)
+		zeta_backfilled = bool(_isdf_extra.pop("zeta_backfilled", False))
 		if _restart_sessions:
 			_v_val_s = getattr(V_qmunu, "values", V_qmunu)
 			_restart_shapes["v_shape"] = tuple(
