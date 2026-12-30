@@ -1150,10 +1150,8 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
             for q0 in range(0, len(qids), qwidth):
                 q1 = min(q0 + qwidth, len(qids))
                 ledger.live_stages = ambient
-                # 16 faces for the algebra; its programs then price themselves beside the batch's matrices alone.
-                own = per_q * (q1 - q0) * face_bytes
-                res_fn(meta, "bank_moment_algebra", own, 16 * face_bytes, book=False)
-                name, _ = res_fn(meta, "bank_outputs_moments", own, book=False)
+                # The batch's own matrices; the programs of the algebra price themselves beside them.
+                name, _ = res_fn(meta, "bank_outputs_moments", per_q * (q1 - q0) * face_bytes, book=False)
                 ledger.live_stages = ambient + (name,)
                 complete = np.asarray(header["moment_written"])[q0:q1].all()
                 if complete and support_policy is not None:
