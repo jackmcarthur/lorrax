@@ -77,6 +77,45 @@ def _takagi_closure_err(w: np.ndarray, v_got: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 
 
+def test_rounds_the_matrix_before_needed_come_before_the_first_check():
+    """A complex symmetric W whose spectrum falls slowly: five steps miss the tolerance, nine meet it. The next
+    one like it makes the nine at once, one eigenproblem of side 2 ell instead of two, and finds the same
+    values; one with an easy spectrum keeps its five steps and one check."""
+    mesh = _mesh2x2()
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    n, ell, k_cert = 128, 48, 20
+    u = _rand_unitary(np.random.default_rng(31), n)
+    plan = distrib_la.plan("eigh", mesh, n=n, backend="auto")
+    solved = []
+
+    class Counted:
+        def __getattr__(self, name):
+            return getattr(plan, name)
+
+        def batched(self, a, **kw):
+            solved.append(int(a.shape[-1]))
+            return plan.batched(a, **kw)
+
+    def select(decay, rounds):
+        w = (u * decay ** np.arange(n)) @ u.T
+        solved.clear()
+        s, v = td._rsvd_face_distributed(
+            jax.device_put(0.5 * (w + w.T)[None], face), mesh, n, ell, eigh_plan=Counted(), k_cert=k_cert,
+            cert_floor=5e-4, symmetric_complex=True, rounds=rounds)
+        return np.asarray(s)[0, :k_cert], np.asarray(v)[0, :, :k_cert], list(solved)
+
+    rounds = [0]
+    s1, v1, checks = select(0.95, rounds)
+    assert checks == [2 * ell] * 2 and rounds == [1]
+    s2, v2, checks = select(0.95, rounds)
+    assert checks == [2 * ell] and rounds == [1]
+    np.testing.assert_allclose(s1, 0.95 ** np.arange(k_cert), rtol=1e-9)
+    np.testing.assert_allclose(s2, s1, rtol=1e-12)
+    np.testing.assert_allclose(np.linalg.svd(v1.conj().T @ v2, compute_uv=False), 1.0, atol=1e-12)
+    easy = [0]
+    assert select(0.8, easy)[2] == [2 * ell] and easy == [0]
+
+
 def test_rsvd_face_distributed_symmetric_complex_parity_high_dr_and_zero_mm_ct(monkeypatch):
     mesh = _mesh2x2()
     face = NamedSharding(mesh, P(None, "x", "y"))

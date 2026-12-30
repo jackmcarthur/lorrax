@@ -1258,7 +1258,12 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     qc_key = None if (mode != "distributed" or q_chunk is None) else max(1, int(q_chunk))
     nq_eff = max(1, int(nq))
     eff_nb_plan = max(1, min(nq_eff, qc_key if qc_key is not None else nq_eff))
-    nb_key = None if mode != "distributed" else min(eff_nb_plan, max(1, int(mesh_xy.size)))
+    ranks_key = max(1, int(mesh_xy.size))
+    nb_key = (
+        None
+        if mode != "distributed"
+        else (min(eff_nb_plan, ranks_key), eff_nb_plan % ranks_key != 0)
+    )
     cache_key = (mode, _mesh_key(mesh_xy), n_ext, n_log, route_key, room_key, qc_key, nb_key)
     hit = _w_solve_cache.get(cache_key)
     if hit is not None:
@@ -1814,7 +1819,7 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
         resolve_backend("solve_lu", "distributed", mesh_xy, n=int(n), room=room, nb=eff_nb)
 
     prefer_distributed = False
-    if dyson_req == "auto" and not refused and eff_nb < ranks:
+    if dyson_req == "auto" and not refused and (tier == 0 or eff_nb < ranks):
         dist_avail = distributed_backend_available("solve_lu", mesh_xy, n=int(n))
         dec = decide_route(
             "solve_lu",

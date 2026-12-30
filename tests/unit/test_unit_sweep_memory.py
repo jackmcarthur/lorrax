@@ -30,6 +30,22 @@ def test_a_reservation_that_was_never_allocated_does_not_lift_the_room_over_the_
     assert ledger.room_bytes_per_rank(("selection",)) == 30 * GB
 
 
+def test_a_solve_lies_beside_the_panels_of_the_choice_not_beside_its_working_space():
+    """50,000 centroids on 16 GPUs: 25 GB of samples, panels 6, working space of the choice 26, a solve 15 GB."""
+    from gw import response_bank as rb
+    ledger = _ledger(66 * GB, baseline=10 * GB, n=50000)
+    meta = NS(tangential_capacity=ledger)
+    samples, _ = rb._reserve(meta, "bank_outputs", 25 * GB)
+    ledger.live_stages = (samples,)
+    ledger.live_stages += (rb._reserve_line_choice(meta, 6 * GB, 26 * GB),)
+    _, solve = rb._reserve(meta, "sample_dyson", 0, 15 * GB, book=False)
+    assert solve["device_budget_status"] == "PASS"
+    assert solve["aggregate_bytes_per_rank"] == (25 + 6 + 15) * GB       # not 72 of the 56 GB there are
+    choice, = (row for row in ledger.entries if row["stage"] == "line_selection")
+    assert choice["aggregate_bytes_per_rank"] == (25 + 6 + 26) * GB      # the choice itself is still checked
+    assert choice["device_budget_status"] == "FAIL"
+
+
 def _group(monkeypatch, *, budget, room, samples=17, carry=3 * GB, solve=17 * GB, **kw):
     from common import gpu_utils
     from gw import _bank_quadrature as bq

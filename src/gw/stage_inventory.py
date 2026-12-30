@@ -257,11 +257,12 @@ def _units(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None) -> dic
 #: Independent G-space fields per orbital set stored sharded across ``P`` ranks on the
 #: ``2*G_zeta`` sphere (42 real-equivalent fields: 39 independent Theta + 3 constant),
 #: unsharded Stage-1 orbital-sweep R-box accumulator channels (``5 * 16 = 80`` float64 fields
-#: per set in ``band_tail_orbitals._empty_tables_carry_program``), and sharded per-rank
-#: atomic projector spheres (``~250`` real grid-equivalents / ``P``).
+#: per set in ``band_tail_orbitals._empty_tables_carry_program``), and the atoms' orbital values,
+#: bases and kernels in units of the whole real grid / ``P`` (6.9 GB on 4 ranks, measured with
+#: 368 atoms on 120 x 180 x 240 points).
 BAND_TAIL_TABLES = 42
 BAND_TAIL_RBOX_TABLES = 80
-BAND_TAIL_BASES = 250
+BAND_TAIL_BASES = 670
 #: Independent G-space fields held by the Stage-2 sharded electron pull accumulator
 #: (``101`` real-equivalent fields on the ``2*G_zeta`` sphere, sharded across ``P`` ranks).
 BAND_TAIL_ACC_FIELDS = 101
@@ -293,6 +294,21 @@ def _kept_tables_bytes(n_sets: int, n_r: float, slab_cap: float, tiles: float, b
     """The 66 real channels per set on the whole grid, where ``gw.band_tail_fields.moment_program`` keeps them."""
     whole = 8.0 * 66.0 * float(n_sets) * float(n_r)
     return whole if (tiles > 1.0 and slab_cap < whole <= BAND_TAIL_KEPT_FRAC * budget) else 0.0
+
+
+def _closure_work_bytes(*, face: float, fields: float, n_sets: int, right: float, kept: float, slab: float,
+                        tile: float) -> dict:
+    """Device bytes of the closure's three steps beside the orbital tables and V, for one q.
+
+    ``fields``: the rows of zeta, the fields made of them, the frame ``h, h^-1``.  ``moments``: the fields, ``h``, the
+    ``4 n_sets`` results, a tile of ``right`` factors, the ``kept`` tables of all planes, three slabs of planes in the
+    transforms and the panels of waves.  ``matrices``: ``FACES_PER_Q`` faces, everything else waits on the host.
+    Measured: 16.3 GB beside the fields and the results for 20,000 vectors and 16.8 GB for 50,000 on 16 GPUs.
+    """
+    from .band_tail_algebra import FACES_PER_Q
+    return dict(fields=2.0 * face + 2.0 * fields + tile,
+                moments=(1.0 + 4.0 * n_sets) * face + fields + right + kept + 3.0 * slab + tile,
+                matrices=float(FACES_PER_Q) * face)
 
 
 def _orbital_tables_rbox_bytes(n_sets: int, n_r: float, acc_cap: float) -> float:
@@ -423,14 +439,15 @@ def band_tail_plan(
         v_screen_tier = "disk"
     else:
         v_screen_tier = "host"
-    v_screen_dev = QM if v_on_device else 0.0
     v_scr_host = QM if v_screen_tier == "host" else 0.0
     v_scr_disk = QM if v_screen_tier == "disk" else 0.0
 
     # Stage 1 stored-band moments (4 * n_sets * QM): stays on device when
     # < BAND_TAIL_STORED_DEV_FRAC (15%) of stage-entry avail_hbm, else host/disk.
-    stored_b = 4.0 * float(n_sets) * QM
-    stored_on_device = (avail_hbm > 0.0) and (stored_b < BAND_TAIL_STORED_DEV_FRAC * avail_hbm)
+    # One q of real functions is kept in float64, by the same rule for its place.
+    stored_share = 0.5 if (real < 1.0 and int(d.nq) == 1) else 1.0
+    stored_b = 4.0 * float(n_sets) * QM * stored_share
+    stored_on_device = (avail_hbm > 0.0) and (stored_b < BAND_TAIL_STORED_DEV_FRAC * stored_share * avail_hbm)
     if stored_on_device:
         stored_tier = "device"
     elif h_cap_75 is not None and stored_b > h_cap_75:
@@ -489,10 +506,9 @@ def band_tail_plan(
     s2_host = park_host + s2_stores_host
     s2_disk = park_disk + s2_stores_disk
 
-    # Stage 1 live peaks (Wave A: FACES_PER_Q = 18 with deferred Set-1 stored fetch and
-    # return_trials=False; Wave B: G-sharded theta_G + sharded Atoms + bounded slab_tile;
-    # moment_program takes tiles of rows of static_cap_bytes(0.08, 512 MiB..4 GiB)).
-    s1_dense = max(float(FACES_PER_Q) * real, 5.0) * M
+    # Stage 1 live peaks: the fields, the loop over the moments (tiles of rows of static_cap_bytes(0.08,
+    # 512 MiB..4 GiB)), the matrices of W with those of the external states and the orbital tables on the host.
+    fields_1q = C16 * real * mu * ng_z / float(P)
     untiled_r = C16 * real * mu * ng_z * (4.0 * n_sets) / float(P)
     r_super_cap = float(static_cap_bytes(
         BAND_TAIL_R_SUPER_FRAC,
@@ -502,29 +518,26 @@ def band_tail_plan(
     ))
     if 0.0 < float(tile_bytes) < float(1 << 30):
         r_super_cap = min(r_super_cap, float(tile_bytes))
-    f_local = 2.0 * C16 * real * mu * ng_z / float(P)               # rows of zeta and the fields made of them
-    s1_factors = (
-        (2.0 + 4.0 * n_sets) * real * M
-        + min(untiled_r, r_super_cap) + f_local
-        + slab_tile + _kept_tables_bytes(n_sets, n_r, slab_cap, untiled_r / r_super_cap, eff_budget)
-        + 2.0 * float(tile_bytes)
-    )
-    s1_work = max(s1_dense, s1_factors)
+    steps = _closure_work_bytes(
+        face=real * M, fields=fields_1q, n_sets=n_sets, right=min(untiled_r, r_super_cap),
+        kept=_kept_tables_bytes(n_sets, n_r, slab_cap, untiled_r / r_super_cap, eff_budget),
+        slab=slab_tile, tile=float(tile_bytes))
+    s1_dense = max(steps["matrices"], 5.0 * M)
     sym_g_ws = min(float(128 << 20), 16.0 * n_2zeta * 18.0) if spatial_sym else 0.0
     s1_orbitals = (
-        v_screen_dev
-        + max(orbital_tables_rbox, theta_g_bytes if spatial_sym else 0.0)
+        max(orbital_tables_rbox, theta_g_bytes if spatial_sym else 0.0)
         + theta_g_bytes
         + sym_g_ws
     )
-    s1_closure = fft_tables + v_screen_dev + stored_dev + s1_work
+    # V~ gets its place when it is made, at the end of the matrix stage; the tables stay for the q that follow.
+    s1_closure = stored_dev + max(fft_tables + max(steps["fields"], steps["moments"]),
+                                  s1_dense + (fft_tables if int(d.nq) > 1 else 0.0))
     s1_hbm = max(s1_orbitals, s1_closure)
 
     # Stage 2 (finish_band_tail): restored sharded crystal + acc_G + device-resident low
     # stores plus max(pole_stage, pull) when n_sets == 2.  pole_stage frees h_inv/weak/
     # change/stored before synthesizing trial vectors from the 4 window matrices.
-    s2_dense = (float(FACES_PER_Q) * real + (4.0 * real if n_sets >= 2 else 0.0)) * M
-    fields_1q = C16 * real * mu * ng_z / float(P)
+    s2_dense = (float(FACES_PER_Q) * real + (6.0 * real if n_sets >= 2 else 0.0)) * M
     turned = min(4.0 * fields_1q, float(static_cap_bytes(
         BAND_TAIL_TURNED_FRAC, ceil=BAND_TAIL_TURNED_CEIL, budget_bytes=eff_budget)))
     s2_pull = (
@@ -560,16 +573,15 @@ def band_tail_plan(
         if s1_orbitals > s1_closure:
             parts = {
                 "orbital tables (bounded tile)": orbital_tables_rbox,
-                "weakened V": v_screen_dev,
                 "sharded G-tables (/P)": theta_g_bytes + sym_g_ws,
             }
             scaling = "O(N_r/P)"
         else:
             parts = {
                 "dense algebra, 1 q": s1_dense,
-                "right factors [mu,G]/P": s1_factors,
+                "fields [mu,G]/P": steps["fields"],
+                "moments, right factors [mu,G]/P": steps["moments"],
                 "sharded G-tables & atoms (/P)": fft_tables,
-                "weakened V": v_screen_dev,
                 "stored-band moments": stored_dev,
             }
             scaling = "O(N_r/P)"

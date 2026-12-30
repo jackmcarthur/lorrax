@@ -303,6 +303,32 @@ def test_q_store_3d_parity_all_backends(tmp_path):
         assert disk_s.host_resident_bytes() == 0
 
 
+def test_a_store_that_holds_nothing_before_it_is_written(monkeypatch):
+    """``DeviceQStore.later``: the first write of all q brings the array and no zeros are made; else they are."""
+    mesh = _make_mesh_2x2()
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    data = np.random.default_rng(3).standard_normal((2, 4, 4)) + 0j
+    made = []
+    zeros = q_store._zeros_sharded
+    monkeypatch.setattr(q_store, "_zeros_sharded", lambda *a: made.append(a) or zeros(*a))
+    store = q_store.DeviceQStore.later(data.shape, np.complex128, sh)
+    assert store.is_resident and store.raw is None and not store.is_deleted() and store.n_q == 2
+    x = _put_sharded(data, sh)
+    store.put_device(0, x, delete=True)
+    assert store.raw is x and not made
+    store.release()
+    assert store.is_deleted()
+    for write in (False, True):
+        store = q_store.DeviceQStore.later(data.shape, np.complex128, sh)
+        want = np.zeros_like(data)
+        if write:
+            store.put_device(1, _put_sharded(data[1:], sh), delete=True)
+            want[1] = data[1]
+        np.testing.assert_array_equal(np.asarray(store.get_device(0, 2)), want)
+        store.release()
+    assert len(made) == 2
+
+
 def test_q_store_3d_put_subtile_and_async_writer_device_passthrough(tmp_path):
     mesh = _make_mesh_2x2()
     sh_3d = NamedSharding(mesh, P(None, "x", "y"))
@@ -710,7 +736,7 @@ def test_hoisted_room_bytes_bypass_live_memory_room(monkeypatch):
     """Verify hoisted room_bytes / stage_plan skips live memory.room() across GW/BSE/common helpers."""
     from types import SimpleNamespace
     from lxkit import memory as lx_memory
-    from common import collectives, q_store, stage_plan
+    from common import collectives, q_store
     from bse import bse_solve, w_ladder
     from gw import gw_jax, ppm_accumulators
 

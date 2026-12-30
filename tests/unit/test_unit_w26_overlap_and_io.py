@@ -5,12 +5,10 @@ from __future__ import annotations
 
 import gc
 import inspect
-import os
 import weakref
 from types import SimpleNamespace
-from unittest.mock import patch
 
-import runtime  # noqa: F401
+import runtime
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -19,6 +17,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common import collectives
 
+_ = runtime
 jax.config.update("jax_enable_x64", True)
 
 
@@ -45,7 +44,7 @@ def test_w26_read_1q_face_sharded_default_strip_bytes_and_parity(tmp_path):
     assert default_strip <= int(collectives._H2D_CHUNK_BYTES)
 
     # Verify strip-size arithmetic at MoS2 80 Ry scale (N_mu=73208, mu_pad=73216, P=16, 4x4):
-    px, py = 4, 4
+    px = 4
     mu_p = 73216
     itemsize = 16
     s_new = default_strip // (px * mu_p * itemsize)
@@ -215,7 +214,6 @@ def test_w26_tier2_async_d2h_parity_and_overlap_ordering(monkeypatch):
             ]
 
     chunk_counter = [0]
-    orig_gslot_face_kernel = pgs._gslot_face_kernel
 
     # Wrap only the consumer execution return via a spy on _EXECUTABLES after warmup
     # by tracking loader.load vs copy_to_host_async via a thin wrapper on load_psi_gflat_padded.
@@ -411,6 +409,7 @@ def test_w26_deferred_restart_session_ordering_emit_and_exception_safety(monkeyp
 
     mesh = _mesh((2, 2))
     tensors_path = str(tmp_path / "isdf_tensors_16.h5")
+    loaded_v: list = []
 
     def _run_prepare(defer_restart_close: bool, is_identity: bool, fail_at: str | None = None):
         events: list[str] = []
@@ -428,13 +427,15 @@ def test_w26_deferred_restart_session_ordering_emit_and_exception_safety(monkeyp
                 events.append(f"sess_close:{None if error is None else type(error).__name__}")
 
         sess = _FakeSession()
-        v_arr = np.ones((2, 4, 4), dtype=np.complex128)
         psi_arr = np.ones((1, 4, 1, 4), dtype=np.complex128)
 
-        def _fake_fresh(*_a, restart_session_out=None, **_kw):
+        def _fake_fresh(*_a, restart_session_out=None, state_out=None, **_kw):
             events.append("prepare_fresh")
             if restart_session_out is not None:
                 restart_session_out.append(sess)
+            v_arr = np.ones((2, 4, 4), dtype=np.complex128)
+            loaded_v.append(weakref.ref(v_arr))
+            state_out["V_q_scr"] = v_arr
             carrier = SimpleNamespace(psi_nmu=psi_arr, psi_mun=psi_arr, layout="face")
             wfns = SimpleNamespace(green_parent=None)
             return (
@@ -446,7 +447,7 @@ def test_w26_deferred_restart_session_ordering_emit_and_exception_safety(monkeyp
             events.append("select_q")
             if fail_at == "select_q":
                 raise RuntimeError("select_q_boom")
-            return v, None
+            return v.copy(), None
 
         def _fake_wedge(v, **_kw):
             events.append("coulomb_on_wedge")
@@ -508,19 +509,9 @@ def test_w26_deferred_restart_session_ordering_emit_and_exception_safety(monkeyp
     assert ev_def == ["prepare_fresh", "select_q", "coulomb_on_wedge"]
     assert em_def == []
 
-    # Closer must NOT retain array references (weakref test via a plain carrier class)
-    class _TrackedArr:
-        pass
-
-    sentinel = _TrackedArr()
-    sentinel_ref = weakref.ref(sentinel)
-    closer_ref_test = gw_init._make_restart_session_closer(
-        [], tensors_filename=tensors_path, shape_box={"v_shape": (2, 4, 4), "psi_shape": None}
-    )
-    del sentinel
+    # The closer lives as long as the run and must not keep V as it was loaded: the run uses another one.
     gc.collect()
-    assert sentinel_ref() is None
-    assert closer_ref_test() is False
+    assert isdf_def.V_qmunu is not None and loaded_v[-1]() is None
 
     # Close deferred session now and verify emit_file_written fires once!
     assert isdf_def.close_restart_sessions() is True

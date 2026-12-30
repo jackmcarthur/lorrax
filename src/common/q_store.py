@@ -419,15 +419,27 @@ class DeviceQStore(QStoreBase):
         self._arr: jax.Array | None = arr
         self._init_meta(arr.shape, arr.dtype, getattr(arr, "sharding", None), mesh_xy)
 
+    @classmethod
+    def later(cls, shape: Sequence[int], dtype, sharding, *, mesh_xy=None) -> "DeviceQStore":
+        """A store without an array (``raw`` is None): the first write of all q brings it, any other use makes zeros."""
+        self = cls.__new__(cls)
+        self._arr, self._unmade = None, True
+        self._init_meta(shape, dtype, sharding, mesh_xy)
+        return self
+
+    _unmade: bool = False
     raw = property(lambda self: self._arr)
-    def is_deleted(self) -> bool: return self._arr is None or bool(self._arr.is_deleted())
+    def is_deleted(self) -> bool: return not self._unmade and (self._arr is None or bool(self._arr.is_deleted()))
 
     def release(self) -> None:
+        self._unmade = False
         if (arr := self._arr) is not None:
             self._arr = None
             collectives.release_host_spill(arr)
 
     def _require_live(self) -> jax.Array:
+        if self._unmade:
+            self._arr, self._unmade = _zeros_sharded(self._shape, self._dtype, self._sharding), False
         if self._arr is None or self._arr.is_deleted():
             raise RuntimeError("DeviceQStore has already been released")
         return self._arr
@@ -439,7 +451,9 @@ class DeviceQStore(QStoreBase):
 
     def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
         del writer, overlap
-        cur, q0_i, w = self._require_live(), int(q0), int(arr.shape[0])
+        q0_i, w = int(q0), int(arr.shape[0])
+        whole = q0_i == 0 and w == self.n_q and delete and getattr(arr, "sharding", None) == self._sharding
+        cur = None if self._unmade and whole else self._require_live()
         if not (0 <= q0_i and q0_i + w <= self.n_q):
             raise IndexError(f"DeviceQStore.put_device [{q0_i}:{q0_i + w}) out of bounds for n_q={self.n_q}")
         if tuple(int(s) for s in arr.shape[1:]) != self._shape[1:]:
@@ -448,9 +462,10 @@ class DeviceQStore(QStoreBase):
             raise ValueError(f"DeviceQStore.put_device dtype {np.dtype(arr.dtype)} != {self._dtype}")
         if arr is cur:
             return
-        if q0_i == 0 and w == self.n_q and delete and getattr(arr, "sharding", None) == self._sharding:
-            self._arr = arr
-            collectives.release_host_spill(cur)
+        if whole:
+            self._arr, self._unmade = arr, False
+            if cur is not None:
+                collectives.release_host_spill(cur)
             return
         self._arr = update_q_span(cur, arr, q0_i, self._mesh_xy)
         if delete and arr is not self._arr:
