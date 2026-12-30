@@ -198,18 +198,46 @@ For excitons the GW run before is the larger one, because the BSE needs its self
 
 ## Output {#output}
 
-Text files beside the deck, one line per atom in the order of the WFN, forces in eV/Å:
+Every force run writes a structured HDF5 archive **`forces.h5`** (Schema v1, atomic commit-receipt guarded with `lorrax_io_committed = 1`) beside the human-readable text tables (forces in eV/Å, one line per atom in WFN order):
 
-| file | columns after atom number and Z |
+| file | contents |
 |---|---|
+| `forces.h5` | Schema v1 HDF5 archive (`sign_convention = "force = -dE/dR"`): `/system/` (cell, reciprocal lattice, fractional/bohr/Å coordinates, atomic numbers and symbols), `/calculation/` (k/q grids, frequencies/times, `/calculation/band_tail/` kept/dropped mask and receipt, `/calculation/timings_s/`), and `/states/<name>/` (`total_force` in Ry/bohr, `total_force_ev_a` in eV/Å, `components/` with `exchange_minus_xc`, `rpa_correlation`, `local_ionic_nlcc`, `nonlocal`, `nonlocal_explicit`, `energies/`, and `diagnostics/` with ASR & CG residuals) |
 | `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$. The header notes that each individual part omits a cancelling finite-$\Gamma$ piece and is meaningful only in their sum (and records `energy_pseudo_dir` when used) |
-| `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons. The header lists the parts of the energy and their sum, in eV: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$, $\Sigma_c$ and the head of `head_correction = full`, and with a BSE file exchange and attraction instead of the head |
+| `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons (plus `gw_density_forces_<name>.dat` per state when evaluating multiple states in one pass). The header lists the parts of the energy and their sum, in eV: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$, $\Sigma_c$ and the head of `head_correction = full`, and with a BSE file exchange and attraction instead of the head |
 
-Neither file contains the DFT forces. Quantum ESPRESSO prints those in Ry/bohr, 1 Ry/bohr = 25.711 eV/Å.
+**Reading `forces.h5` in Python / ASE:**
 
-- Ground state: DFT forces + first three force columns of `rpa_forces.dat`.
-- Excited state: the ground-state forces, DFT or RPA, + pairs per cell × `gw_density_forces.dat`. Its header says
+```python
+from ase import Atoms
+from file_io import read_forces_h5
+
+data = read_forces_h5("forces.h5")
+atoms = Atoms(symbols=data["system"]["atom_symbols"],
+              scaled_positions=data["system"]["atom_positions_crys"],
+              cell=data["system"]["cell_ang"], pbc=True)
+f_rpa_ev_a = data["states"]["rpa"]["total_force_ev_a"]   # shape (nat, 3), F = -dE/dR
+```
+
+### Multiple excited states in one pass (`ForceSession`) {#multi-state}
+
+To amortize the ground-state preparation (`Preparation`), orbital tables, Coulomb frame, and $\chi^0(\tau)$ stack across RPA and multiple excited states, pass multiple files or states in the deck (or use a single HDF5 container with `/states/<label>/density` datasets):
+
+```toml
+[gw]
+rpa_forces       = true
+gw_density_file  = ["ex1_gradient.h5", "ex2_gradient.h5"]   # INI: comma-separated paths
+gw_density_state = [1, 2, 3]                                # INI: "1, 2, 3" or "1-3" (for eigenvectors.h5)
+forces_only      = true
+```
+
+`ForceSession` runs dual RPA + state-0 screening once, then calls `Preparation.update_carriers` to recompute only the carrier closure and stored moments (rows `4..7`) for states `1..M-1`, storing every state under `/states/<name>/` in `forces.h5` (and printing a 92-column milestone card in `gwjax.out` with basis, band-tail kept/dropped count, CG steps/residuals, ASR check, component breakdown, and per-atom forces — all atoms for $N_{\rm at} \le 32$, or top 16 by $|F|$ pointing to `forces.h5` for larger cells). Multiple `forces.h5` files from identical geometry/basis/physics runs can also be combined atomically with `file_io.merge_forces_h5` (guarded by `system_basis_fingerprint`).
+
+Neither `rpa_forces.dat` nor `gw_density_forces.dat` nor `forces.h5` contains the DFT forces. Quantum ESPRESSO prints those in Ry/bohr, 1 Ry/bohr = 25.711 eV/Å.
+
+- Ground state: DFT forces + first three force columns of `rpa_forces.dat` (or `forces.h5:/states/rpa/total_force_ev_a`).
+- Excited state: the ground-state forces, DFT or RPA, + pairs per cell × `gw_density_forces.dat` (or `forces.h5:/states/<name>/total_force_ev_a`). Its header says
   whether the attraction of electron and hole is in it.
 
-**Check.** Rank 0 prints the largest component of every force and the sum over the atoms to its standard output. Exact
+**Check.** Rank 0 prints the 92-column per-state force card to `gwjax.out` along with the largest component and the acoustic-sum-rule (ASR) net-force check. Exact
 forces sum to zero. A large sum means a large error: take more interpolation points or more stored bands.

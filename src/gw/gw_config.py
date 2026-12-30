@@ -836,10 +836,73 @@ def refuse_unsupported_band_tail(config) -> None:
             for gid, got, want, why, fix in bad))
 
 
+def _parse_density_files(raw) -> tuple[str, ...]:
+    """Parse ``gw_density_file`` (single path, comma-separated INI string, or TOML list)."""
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        items = [tok.strip() for tok in str(raw).split(",") if tok.strip()]
+    return tuple(items)
+
+
+def _parse_density_states(raw) -> tuple[int, ...]:
+    """Parse ``gw_density_state`` (int, comma-separated ints/ranges like ``'1-3'``, or TOML list)."""
+    if raw is None:
+        return (1,)
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"GATE forces_values: got: gw_density_state = {raw!r}; want: positive integer(s) >= 1; "
+            "why: excitons count from 1; fix: pass an integer, range '1-3', or list of positive integers."
+        )
+    if isinstance(raw, (int, np.integer)):
+        return (int(raw),)
+    tokens: list[str] = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, bool):
+                raise ValueError(
+                    f"GATE forces_values: got: boolean {item!r} in gw_density_state; want: positive integer(s) >= 1."
+                )
+            if isinstance(item, (int, np.integer)):
+                tokens.append(str(int(item)))
+            else:
+                tokens.extend(tok.strip() for tok in str(item).split(",") if tok.strip())
+    else:
+        tokens = [tok.strip() for tok in str(raw).split(",") if tok.strip()]
+    if not tokens:
+        raise ValueError(
+            f"GATE forces_values: got: empty gw_density_state = {raw!r}; want: positive integer(s) >= 1; "
+            "why: excitons count from 1; fix: pass at least one positive state index."
+        )
+    out: list[int] = []
+    for tok in tokens:
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", tok)
+        if m is not None:
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if lo < 1 or hi < lo:
+                raise ValueError(
+                    f"GATE forces_values: got: gw_density_state range {tok!r}; want: a-b with 1 <= a <= b; "
+                    "why: excitons count from 1; fix: use an ascending positive range like '1-3'."
+                )
+            out.extend(range(lo, hi + 1))
+            continue
+        try:
+            out.append(int(tok))
+        except ValueError as exc:
+            raise ValueError(
+                f"GATE forces_values: got: gw_density_state = {raw!r}; want: positive integer(s) or range(s) "
+                "like '1, 2, 3' or '1-3'; why: excitons count from 1; fix: pass integer state indices."
+            ) from exc
+    return tuple(out)
+
+
 def refuse_unsupported_forces(config) -> None:
     """``GATE forces_*``: the forces are derivatives of the closed band sums (:mod:`gw.forces`)."""
     group = config.forces
-    if not (group.rpa or group.density_file):
+    has_density = bool(group.density_file or getattr(group, "density_files", ()))
+    if not (group.rpa or has_density):
         if group.only:
             raise ValueError(
                 "GATE forces_only: got: forces_only = true without rpa_forces or gw_density_file; want: one "
@@ -850,10 +913,11 @@ def refuse_unsupported_forces(config) -> None:
             "GATE forces_need_band_tail: got: rpa_forces or gw_density_file without w_band_tail; "
             "want: w_band_tail = true; why: with a cut-off band sum the gradient would need the "
             "response of the cut itself (40 % of it in silicon); fix: set w_band_tail = true.")
-    if group.density_state < 1 or group.frequencies < 0:
+    all_states = tuple(getattr(group, "density_states", ()) or (group.density_state,))
+    if group.density_state < 1 or any(int(s) < 1 for s in all_states) or group.frequencies < 0:
         raise ValueError(
-            f"GATE forces_values: got: gw_density_state = {group.density_state}, force_frequencies "
-            f"= {group.frequencies}; want: at least 1 and 0; why: excitons count from 1, and 0 takes "
+            f"GATE forces_values: got: gw_density_state = {all_states if len(all_states) > 1 else group.density_state}, "
+            f"force_frequencies = {group.frequencies}; want: at least 1 and 0; why: excitons count from 1, and 0 takes "
             "as many frequencies as the gap needs; fix: raise them.")
     sys_dim = getattr(config, "sys_dim", None)
     if sys_dim not in (2, 3):
@@ -2515,6 +2579,9 @@ def _parse_input_keys(section):
             named.add(key)
             restart_mode, restart_preproc = parse_restart_mode(raw)
             value = restart_mode is RestartMode.ON
+        elif key == "gw_density_state":
+            named.add(key)
+            value = raw if isinstance(raw, (list, tuple)) else str(raw).strip()
         else:
             named.add(key)
             if kind is bool:
@@ -2989,11 +3056,17 @@ def _assemble_input_config(
         bse=bse,
         forces=ForcesConfig(
             rpa=bool(params["rpa_forces"]),
-            density_file=str(params["gw_density_file"] or "").strip(),
-            density_state=int(params["gw_density_state"]),
+            density_file=(
+                _parse_density_files(params["gw_density_file"])[0]
+                if len(_parse_density_files(params["gw_density_file"])) == 1
+                else ", ".join(_parse_density_files(params["gw_density_file"]))
+            ),
+            density_state=int(_parse_density_states(params["gw_density_state"])[0]),
             frequencies=int(params["force_frequencies"]),
             energy_pseudos=str(params["energy_pseudo_dir"] or "").strip(),
-            only=bool(params["forces_only"])),
+            only=bool(params["forces_only"]),
+            density_files=_parse_density_files(params["gw_density_file"]),
+            density_states=_parse_density_states(params["gw_density_state"])),
         level_shift=str(params["level_shift"] or "").strip(),
         kpoints_crystal_b=params.get("kpoints_crystal_b"),
         input_dir=input_dir,
@@ -4915,6 +4988,14 @@ class ForcesConfig:
     frequencies: int = 0                # force_frequencies
     energy_pseudos: str = ""            # energy_pseudo_dir
     only: bool = False                  # forces_only: end the run after the force files
+    density_files: tuple[str, ...] = ()
+    density_states: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.density_files and self.density_file:
+            object.__setattr__(self, "density_files", _parse_density_files(self.density_file))
+        if not self.density_states:
+            object.__setattr__(self, "density_states", (int(self.density_state),))
 
 
 @dataclass(frozen=True)

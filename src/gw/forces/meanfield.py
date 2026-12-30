@@ -400,7 +400,7 @@ def dots(mesh, *pairs) -> np.ndarray:
 
 
 def conjugate_gradients(apply, rhs, precondition, mesh, *, what: str, tol: float = 1.0e-6,
-                        max_steps: int = 200) -> tuple:
+                        max_steps: int = 200, stats: dict | None = None) -> tuple:
     """``x`` with ``apply(x) = rhs`` for a symmetric positive operator, and the number of steps."""
     x, r = _cg_init_xr_program(mesh)(rhs)
     y = p = precondition(r)
@@ -442,6 +442,11 @@ def conjugate_gradients(apply, rhs, precondition, mesh, *, what: str, tol: float
         raise ValueError(
             f"GATE forces_response: got: a residual of {rel:.1e} after {steps} steps in the "
             f"{what}; want: {tol:.0e}; why: every force component uses it; fix: check the gap of the DFT run.")
+    if stats is not None:
+        stats["steps"] = int(steps)
+        stats["final_rel_residual"] = float(np.sqrt(max(size, 0.0) / first)) if first > 0.0 else 0.0
+        stats["initial_norm"] = float(np.sqrt(max(first, 0.0)))
+        stats["final_norm"] = float(np.sqrt(max(size, 0.0)))
     return x, steps
 
 
@@ -805,7 +810,7 @@ class MeanField:
         """The part of rows outside the occupied states."""
         return project_out_rows(x, self.occupied.rows, self.mesh, mirrored_basis=mirrored_basis)
 
-    def relax(self, rhs, local, xc) -> jax.Array:
+    def relax(self, rhs, local, xc, *, stats: dict | None = None) -> jax.Array:
         """The orbitals ``z_i`` that carry the response of the occupied ones."""
         from jax.sharding import NamedSharding
         from common.collectives import device_put_process_local_cached
@@ -829,6 +834,7 @@ class MeanField:
         if room is None:
             room = getattr(self.prep, "device_budget", None)
         mir_occ = _maybe_mirror_rows(self.occupied.rows, self.mesh, room)
+        cg_stats = stats if stats is not None else {}
         try:
             def apply(x):
                 return self.empty(
@@ -840,15 +846,22 @@ class MeanField:
             z, steps = conjugate_gradients(
                 apply, -1.0 * self.empty(source if rhs is None else rhs + source, mirrored_basis=mir_occ),
                 lambda r: self.empty(r * self.inverse, mirrored_basis=mir_occ), self.mesh,
-                what="response of the occupied orbitals")
+                what="response of the occupied orbitals", stats=cg_stats)
         finally:
             if mir_occ is not None:
                 safe_delete(mir_occ)
         self.prep.receipt.setdefault("response_steps", []).append(steps)
+        self.prep.receipt.setdefault("response_residuals", []).append(float(cg_stats.get("final_rel_residual", 0.0)))
         return z
 
-    def force(self, slope: Slope, *, symmetrize: bool = True) -> np.ndarray:
-        """``dE/dR`` ``(n_at, 3)`` in Ry / bohr, atoms as in the WFN."""
+    def force(self, slope: Slope, *, symmetrize: bool = True, return_parts: bool = False,
+              stats: dict | None = None):
+        """``dE/dR`` ``(n_at, 3)`` in Ry / bohr, atoms as in the WFN.
+
+        When ``return_parts=True``, returns ``(grad, parts)`` where ``parts`` holds
+        ``{"local_ionic_nlcc", "nonlocal", "nonlocal_explicit"}`` (linearly symmetrized
+        alongside ``grad`` so ``grad == local_ionic_nlcc + nonlocal`` at zero extra GPU work).
+        """
         from common.host_spill import safe_delete
         from psp.ionic_gspace import ionic_gradient
         wfn, n_r = self.prep.wfn, int(np.prod(self.grid))
@@ -859,7 +872,10 @@ class MeanField:
         try:
             for orbitals, chi, _ in merged_slope:
                 local = local + self.density(orbitals, chi)
-            z = self.relax(slope.rhs, local, np.zeros(n_r) + slope.xc)
+            z = self.relax(
+            slope.rhs, local, np.zeros(n_r) + slope.xc,
+            **({"stats": stats} if stats is not None else {}),
+        )
             local = local + self.density(self.occupied, z)
             merged_all = _merge_ket_pairs(
                 [(orb, chi) for orb, chi, _ in merged_slope] + [(self.occupied, z)],
@@ -872,34 +888,55 @@ class MeanField:
             # start, and that taken out of the energy unless it is the valence electrons' own.
             seen = local if self.nlcc else local + slope.xc
             core = np.asarray(self.kernel(seen)[1]).reshape(-1) + slope.core
-            out = ionic_gradient(wfn, self.species, self.grid, local.reshape(self.grid), core.reshape(self.grid),
-                                 truncation_2d=self.slab)
+            local_grad = np.array(
+                ionic_gradient(wfn, self.species, self.grid, local.reshape(self.grid), core.reshape(self.grid),
+                               truncation_2d=self.slab),
+                dtype=np.float64,
+                copy=True,
+            )
             if self.other is not None:
                 weight = np.zeros(self.grid) + np.reshape(slope.start, self.grid if np.ndim(slope.start) else ())
                 for species, sign in ((self.other, 1.0), (self.species, -1.0)):
-                    out += sign * ionic_gradient(wfn, species, self.grid, weight, None, truncation_2d=self.slab)
+                    local_grad += sign * ionic_gradient(wfn, species, self.grid, weight, None, truncation_2d=self.slab)
             n_atoms = int(self.setup.atom_tau.shape[0])
-            nonlocal_ = np.zeros((n_atoms, 3)) + slope.projector
+            nonlocal_explicit_sp = np.zeros((n_atoms, 3), dtype=np.float64) + slope.projector
+            nonlocal_sp = nonlocal_explicit_sp.copy()
             z_dense = self._get_dense_z()
             if z_dense is not None:
                 from psp.vnl_ops import vnl_projector_gradient_dense_pack_program
                 grad_dense = vnl_projector_gradient_dense_pack_program(self.mesh)
                 for orbitals, chi, _ in merged_all:
-                    nonlocal_ = nonlocal_ + np.asarray(here(grad_dense(
+                    nonlocal_sp = nonlocal_sp + np.asarray(here(grad_dense(
                         orbitals.rows, chi, z_dense, self.g, self.k_crys, self.vnl_pack)))
             else:
                 from psp.vnl_ops import vnl_projector_gradient_streamed_program
                 _, cap = self._resolve_vnl_stage_plan()
                 grad_vnl = vnl_projector_gradient_streamed_program(self.mesh, mode="vnl", cap_bytes=cap)
                 for orbitals, chi, _ in merged_all:
-                    nonlocal_ = nonlocal_ + np.asarray(here(grad_vnl(
+                    nonlocal_sp = nonlocal_sp + np.asarray(here(grad_vnl(
                         orbitals.rows, chi, self.g, self.k_crys, self.live, self.vnl_pack)))
             # Projector tables run by species, inside a species as the WFN.
+            nonlocal_grad = np.zeros_like(local_grad)
+            nonlocal_explicit_grad = np.zeros_like(local_grad)
             kinds, types = np.asarray(self.setup.atom_z), np.asarray(wfn.atom_types, int)
             for kind in np.unique(kinds):
-                out[types == kind] += nonlocal_[kinds == kind]
+                mask_t = (types == kind)
+                mask_k = (kinds == kind)
+                nonlocal_grad[mask_t] += nonlocal_sp[mask_k]
+                nonlocal_explicit_grad[mask_t] += nonlocal_explicit_sp[mask_k]
+            out = local_grad + nonlocal_grad
             if symmetrize and int(wfn.ntran) > 1:
-                return symmetrized(out, wfn, self.prep.sym, self.grid)
+                out = symmetrized(out, wfn, self.prep.sym, self.grid)
+                if return_parts:
+                    local_grad = symmetrized(local_grad, wfn, self.prep.sym, self.grid)
+                    nonlocal_grad = symmetrized(nonlocal_grad, wfn, self.prep.sym, self.grid)
+                    nonlocal_explicit_grad = symmetrized(nonlocal_explicit_grad, wfn, self.prep.sym, self.grid)
+            if return_parts:
+                return out, {
+                    "local_ionic_nlcc": local_grad,
+                    "nonlocal": nonlocal_grad,
+                    "nonlocal_explicit": nonlocal_explicit_grad,
+                }
             return out
         finally:
             safe_delete(*owned_temps)

@@ -75,16 +75,24 @@ class Workspace:
     chi: Stack                          # stored sums of chi0: the times of the rule, then the powers
 
     @classmethod
-    def of(cls, prep: Preparation, n_nu: int = 0, *, kernel: Kernel | None = None) -> "Workspace":
-        max_depth = max(_weights(prep)[1]) if prep.carriers is not None else 0.0
-        deep = prep.carriers is not None and max_depth > quadrature.REACH * prep.gap
-        freq_tol = (
-            quadrature.frequency_tolerance(
-                prep.gap, has_carriers=prep.carriers is not None, max_depth=max_depth,
-            )
-            if n_nu <= 0
-            else None
+    def of(cls, prep: Preparation, n_nu: int = 0, *, kernel: Kernel | None = None,
+           max_depth_override: float | None = None,
+           freq_tol_override: float | None = None) -> "Workspace":
+        max_depth = (
+            float(max_depth_override)
+            if max_depth_override is not None
+            else (max(_weights(prep)[1]) if prep.carriers is not None else 0.0)
         )
+        has_car = (prep.carriers is not None) or (max_depth_override is not None and float(max_depth_override) > 0.0)
+        deep = has_car and max_depth > quadrature.REACH * prep.gap
+        if n_nu <= 0:
+            freq_tol = (
+                float(freq_tol_override)
+                if freq_tol_override is not None
+                else quadrature.frequency_tolerance(prep.gap, has_carriers=has_car, max_depth=max_depth)
+            )
+        else:
+            freq_tol = None
         rule = quadrature.shared(lambda: quadrature.response_rule(
             prep.gap, float(np.ptp(prep.energy)), n_nu, deep=deep, freq_tol=freq_tol))
         if rule.frequency_error > 1.0e-2:
@@ -162,7 +170,6 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
     ops_face = algebra.face_ops(prep.mesh)
     stats_prog = algebra.trial_stats_program(prep.mesh) if both else None
     kept_all = np.zeros(prep.n_q, dtype=np.float64)
-    is_whole = algebra.group_width(prep.n_q, prep.n_mu, prep.mesh) > 1
 
     def samples(on, rows):
         return chi.mixed(c[on], rows), line.mixed(c_line[on], rows) if carriers else None
@@ -234,7 +241,8 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
             mine = [ops_face.lin((kept, a), donate_first=(mine_ids.count(id(a)) == 1)) for a in mine]
         freq_cell = cell_rpa if both else cell
         has_freq_cell = freq_cell is not None and freq_cell.logarithm and freq_cell.row in rows
-        stream_both = bool(both and not is_whole)
+        is_whole_grp = len(rows) > 1 and algebra.group_width(len(rows), prep.n_mu, prep.mesh) > 1
+        stream_both = bool(both and not is_whole_grp)
         skip_k_bar_rpa = bool(stream_both and not has_freq_cell)
 
         def _pull_sink(kind: str, parts) -> None:
@@ -372,6 +380,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
     except BaseException:
         _release(z, z_line, pulls, z_rpa, pulls_rpa)
         raise
+    prep.receipt["tail_kept_mask"] = kept_all.copy()
     if dual_info is not None:
         dual_info["kept"] = kept_all
         dual_info["cell_row"] = (
@@ -500,6 +509,7 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
         slope.rhs = slope.rhs + back.outside(back.final)
         slope.pairs.append((bands, jnp.zeros_like(bands.rows)))
         work.prep.receipt.setdefault("steps_border", []).append(0)
+        work.prep.receipt.setdefault("border_residuals", []).append(0.0)
         return
     room = memory.room_or_none(bucketed=True)
     if room is None:
@@ -510,6 +520,7 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
         and (getattr(work.stored, "opposite", None) is None or rg_partner is not work.stored.opposite[0])
     )
     mir_bands = None
+    cg_stats: dict = {}
     try:
         mir_bands = _maybe_mirror_rows(bands.split if rg_partner is not None else bands.rows, mesh, room)
         out_kw = {"mirrored_basis": mir_bands, "real_gamma_partner": rg_partner}
@@ -538,7 +549,7 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
                         open_act * everywhere((low_act * 1.0)[..., None], mesh), **out_kw,
                     ),
                     lambda r: back.outside(r * work.field.short_waves, **out_kw), mesh,
-                    what="mixing of the empty bands with the omitted ones")
+                    what="mixing of the empty bands with the omitted ones", stats=cg_stats)
                 try:
                     chi = _embed_rows_local_program(mesh, l_tot)(chi_act, j_lo_dev)
                 finally:
@@ -550,7 +561,7 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
                 lambda x: back.outside(work.field.shifted(x, bands), **out_kw),
                 -1.0 * back.outside(back.open * everywhere((low * 1.0)[..., None], mesh), **out_kw),
                 lambda r: back.outside(r * work.field.short_waves, **out_kw), mesh,
-                what="mixing of the empty bands with the omitted ones")
+                what="mixing of the empty bands with the omitted ones", stats=cg_stats)
     finally:
         if mir_bands is not None:
             safe_delete(mir_bands)
@@ -558,6 +569,7 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
             safe_delete(rg_partner)
     slope.pairs.append((bands, chi))
     work.prep.receipt.setdefault("steps_border", []).append(steps)
+    work.prep.receipt.setdefault("border_residuals", []).append(float(cg_stats.get("final_rel_residual", 0.0)))
 
 
 # ---------------------------------------------------------------------------
@@ -684,6 +696,7 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
         and (getattr(stored, "opposite", None) is None or rg_partner is not stored.opposite[0])
     )
     mir_bands = None
+    cg_stats: dict = {}
     try:
         mir_bands = _maybe_mirror_rows(bands.split if rg_partner is not None else bands.rows, mesh, room)
         out_kw = {"mirrored_basis": mir_bands, "real_gamma_partner": rg_partner}
@@ -691,13 +704,14 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
             lambda x: back.outside(work.field.shifted(x, own), **out_kw),
             -1.0 * back.outside(outer.open, **out_kw),
             lambda r: back.outside(r * work.field.short_waves, **out_kw), mesh,
-            what="mixing of the carriers with bands above the stored ones")
+            what="mixing of the carriers with bands above the stored ones", stats=cg_stats)
     finally:
         if mir_bands is not None:
             safe_delete(mir_bands)
         if rg_partner_owned:
             safe_delete(rg_partner)
     work.prep.receipt["steps_above"] = steps
+    work.prep.receipt["above_residual"] = float(cg_stats.get("final_rel_residual", 0.0))
     return (chi + above) * everywhere(np.asarray(live)[None, :, None], mesh)
 
 
@@ -936,4 +950,64 @@ def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kern
                 work.closure.clear_dual_reuse()
             _release(z_rpa, pulls_rpa, z_chi, z_line, pulls_car)
     return rpa_out, car_out
+
+
+def _eval_field_force(field, slope: Slope, *, symmetrize: bool, return_parts: bool):
+    """Evaluate ``field.force`` supporting optional ``return_parts=True`` and stub fields."""
+    if return_parts:
+        try:
+            res = field.force(slope, symmetrize=symmetrize, return_parts=True)
+        except TypeError:
+            return field.force(slope, symmetrize=symmetrize), {}
+        if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], dict):
+            return res
+        return res, {}
+    return field.force(slope, symmetrize=symmetrize)
+
+
+def rpa_forces(work: Workspace, *, symmetrize: bool = True, return_parts: bool = False) -> tuple:
+    """Evaluate RPA ground-state gradients ``(e_c, e_x, grad_total, grad_corr, grad_ex[, parts])``."""
+    e_c, rpa_slope = rpa_correlation(work)
+    corr_res = _eval_field_force(work.field, rpa_slope, symmetrize=symmetrize, return_parts=return_parts)
+    del rpa_slope
+    e_x, ex_slope = exchange_minus_xc(work)
+    ex_res = _eval_field_force(work.field, ex_slope, symmetrize=symmetrize, return_parts=return_parts)
+    del ex_slope
+    if return_parts:
+        g_corr, p_corr = corr_res
+        g_ex, p_ex = ex_res
+        parts = {k: p_corr[k] + p_ex[k] for k in p_corr if k in p_ex}
+        return e_c, e_x, g_corr + g_ex, g_corr, g_ex, parts
+    return e_c, e_x, corr_res + ex_res, corr_res, ex_res
+
+
+def carrier_forces(work: Workspace, *, broadening: float, kernel: Kernel | None = None,
+                   symmetrize: bool = False, return_parts: bool = False) -> tuple:
+    """Evaluate carrier/exciton energy parts and gradient ``(energy_parts, grad[, force_parts])``."""
+    en_parts, car_slope = carrier_energy(work, broadening=broadening, kernel=kernel)
+    res = _eval_field_force(work.field, car_slope, symmetrize=symmetrize, return_parts=return_parts)
+    if return_parts:
+        return en_parts, res[0], res[1]
+    return en_parts, res
+
+
+def rpa_and_carrier_forces(work: Workspace, *, broadening: float, kernel: Kernel | None = None,
+                           symmetrize_rpa: bool = True, symmetrize_carriers: bool = False,
+                           return_parts: bool = False) -> tuple:
+    """Dual RPA + carrier gradients sharing K, S, and band tail once per frequency."""
+    (e_c, rpa_slope), (en_parts, car_slope) = rpa_and_carrier_energies(
+        work, broadening=broadening, kernel=kernel)
+    corr_res = _eval_field_force(work.field, rpa_slope, symmetrize=symmetrize_rpa, return_parts=return_parts)
+    del rpa_slope
+    e_x, ex_slope = exchange_minus_xc(work)
+    ex_res = _eval_field_force(work.field, ex_slope, symmetrize=symmetrize_rpa, return_parts=return_parts)
+    del ex_slope
+    car_res = _eval_field_force(work.field, car_slope, symmetrize=symmetrize_carriers, return_parts=return_parts)
+    del car_slope
+    if return_parts:
+        g_corr, p_corr = corr_res
+        g_ex, p_ex = ex_res
+        rpa_parts = {k: p_corr[k] + p_ex[k] for k in p_corr if k in p_ex}
+        return (e_c, e_x, g_corr + g_ex, g_corr, g_ex, rpa_parts), (en_parts, car_res[0], car_res[1])
+    return (e_c, e_x, corr_res + ex_res, corr_res, ex_res), (en_parts, car_res)
 

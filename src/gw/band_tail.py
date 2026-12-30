@@ -301,6 +301,7 @@ class _Group:
     real: bool = False                  # its matrices are real
     real_frame: bool = False            # frame_stage dtype (matches Stage 1 bit-exact)
     packed_herm: bool = False           # weak/change/window parked via mirror-half Hermitian pack
+    whole: bool | None = None           # per-group whole-matrix route (False for small tail groups)
     #: ``weak`` = C = [1 + K_t(0)]^-1, ``change`` = K_t(i nu_s) - K_t(0) for s = 1, 2,
     #: the 4 Hermitian ``window`` moments (and optional ``h_sub``, ``h_inv`` when not deferred),
     #: or disk-store metadata when disk-backed.
@@ -310,6 +311,20 @@ class _Group:
     @property
     def span(self) -> tuple:
         return self.rows.start, self.rows.stop
+
+
+def _group_whole(tail: "BandTail", group: _Group, n: int, mesh, *, dtype=None) -> bool:
+    """Per-group whole-matrix route: never routes a tail group smaller than P to 1-GPU local_batch."""
+    if group.whole is not None:
+        return bool(group.whole)
+    width = int(tail.receipt.get("q_per_group", 1))
+    n_grp = len(group.rows)
+    if width <= 1 or n_grp <= 1:
+        return False
+    if n_grp >= width:
+        return True
+    dt = (np.float64 if group.real else np.complex128) if dtype is None else dtype
+    return algebra.group_width(n_grp, int(n), mesh, dtype=dt) > 1
 
 
 @dataclass
@@ -1017,7 +1032,8 @@ def _restore_held(tail: BandTail, group: _Group, coulomb, n_q: int, mesh) -> dic
     frame_h: dict = {}
     if need_frame:
         v_fit = _cast_field(coulomb.get_device(q0, q1, mesh_xy=mesh), mesh, real=group.real_frame, keep=coulomb.raw)
-        fr = algebra.run_stage(algebra.frame_stage, mesh, [v_fit], whole=tail.receipt["q_per_group"] > 1)
+        whole_g = _group_whole(tail, group, int(v_fit.shape[1]), mesh, dtype=v_fit.dtype)
+        fr = algebra.run_stage(algebra.frame_stage, mesh, [v_fit], whole=whole_g)
         safe_delete_owned(v_fit, coulomb.raw)
         h_sub_r, h_inv_r = fr["h_sub"], fr["h_inv"]
         if "h" in fr:
@@ -1131,7 +1147,7 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     from common.q_store import slice_q_span
     writer = getattr(tail, "_active_writer", None)
     mesh, line = fields.mesh, tail.n_external > 0
-    group, parts = _Group(rows), []
+    group, parts = _Group(rows, whole=bool(whole)), []
     v = coulomb.get_device(*group.span, mesh_xy=mesh)
     fixed = [fields.fixed(iq) and bool(r)
              for iq, r in zip(rows, algebra.real_matrices(v, mesh, _REAL_TOL))]
@@ -1225,7 +1241,7 @@ def _first_stage_prebuilt(
     from common.q_store import slice_q_span
     writer = getattr(tail, "_active_writer", None)
     line = tail.n_external > 0
-    group = _Group(rows)
+    group = _Group(rows, whole=bool(whole))
     q0, q1 = group.span
     real_init = bool(np.all(prebuilt.fixed_q[q0:q1]))
     real = bool(real_init and np.all(prebuilt.real[q0:q1]))
@@ -1536,14 +1552,20 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     try:
                         for q0 in range(0, n_q, width):
                             rows_g = range(q0, min(q0 + width, n_q))
+                            n_grp = len(rows_g)
+                            whole_g = (
+                                width > 1
+                                and n_grp > 1
+                                and (n_grp >= width or algebra.group_width(n_grp, n, mesh_xy, dtype=route_dtype) > 1)
+                            )
                             if prebuilt is None:
                                 tail.groups.append(_first_stage(
                                     rows_g, tail, fields, coulomb, stored, levels,
-                                    meta, sym, lap, whole=width > 1, left_out_all=left_out_all))
+                                    meta, sym, lap, whole=whole_g, left_out_all=left_out_all))
                             else:
                                 tail.groups.append(_first_stage_prebuilt(
                                     rows_g, tail, prebuilt, fields, coulomb, stored, levels,
-                                    meta, sym, lap, mesh=mesh_xy, n_q=n_q, whole=width > 1,
+                                    meta, sym, lap, mesh=mesh_xy, n_q=n_q, whole=whole_g,
                                     left_out_all=left_out_all, use_prebuilt_set1=use_prebuilt_set1))
                     finally:
                         tail._active_writer = None
@@ -1711,7 +1733,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         try:
                             out = algebra.run_stage(
                                 algebra.pole_stage, mesh_xy, operands, poles2,
-                                whole=tail.receipt["q_per_group"] > 1, edge=tail.edge_ry)
+                                whole=_group_whole(tail, group, n, mesh_xy), edge=tail.edge_ry)
                             release_spill_tree(to_release)
                             del operands, to_release, held, b
                             _refuse_unsound(mesh_xy, out)
