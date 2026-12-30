@@ -147,7 +147,8 @@ def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int, *, alr
     from lxkit import ordered_psum_scatter
     real_mat_cplx_rows = (not jnp.iscomplexobj(mat)) and jnp.iscomplexobj(rows_padded)
 
-    def one(_, start):
+    def one(out, at):
+        start, to = at
         blk = lax.dynamic_slice_in_dim(rows_padded, start, width, axis=-1)
         c = blk if already_mirrored else mirrored(blk, p)
         if real_mat_cplx_rows:
@@ -155,7 +156,10 @@ def apply_face_to_wave_rows(mat, rows_padded, starts, width: int, p: int, *, alr
             prod = lax.complex(*jnp.split(both, 2, axis=1))
         else:
             prod = mat @ c
-        return None, ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True)
+        part = ordered_psum_scatter(prod, "y", scatter_dimension=0, tiled=True)
+        return lax.dynamic_update_slice_in_dim(out, part, to, axis=1), None
 
-    _, out = lax.scan(one, None, starts, unroll=1)
-    return jnp.moveaxis(out, 0, 1).reshape(int(mat.shape[0]) // p, -1)
+    # Written in place: stacked chunks, turned afterwards, would hold the product twice.
+    n_chunks = int(starts.shape[0])
+    out = jnp.zeros((int(mat.shape[0]) // p, n_chunks * width), dtype=jnp.result_type(mat, rows_padded))
+    return lax.scan(one, out, (starts, width * jnp.arange(n_chunks)), unroll=1)[0]

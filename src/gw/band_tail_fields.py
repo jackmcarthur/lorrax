@@ -86,7 +86,7 @@ _R_L2_TARGET_BYTES = 24 << 20
 _R_SUPER_TILE_BYTES = 512 << 20
 _R_SUPER_TILE_MAX_BYTES = 1 << 30
 #: Share of the device memory that the boxes of the pulled fields may take where the planes come in blocks.
-_FIELD_BOXES_SHARE = 0.1
+_FIELD_BOXES_SHARE = 0.05
 _FIELD_BOXES_MIN_BYTES = 1 << 30
 #: Plane-block slab budget cap (monkeypatchable in tests to force ``n_blk > 1`` on small grids).
 _PLANE_SLAB_BYTES = 256 << 20
@@ -2107,11 +2107,12 @@ def _pull_program_pg_jit(
         s_eff = (s.real if jnp.iscomplexobj(s) else s) if paired else jnp.conj(s)
         s_mat = jnp.transpose(s_eff.reshape(4, p, n, p * n), (1, 0, 2, 3)).reshape(
             p * 4 * n, p * n)
-        y = _apply_face_to_wave_rows(s_mat, left, starts, width, p).reshape(4, n, -1)[..., :n_g]
+        y_wide = _apply_face_to_wave_rows(s_mat, left, starts, width, p).reshape(4, n, -1)
+        y = y_wide[..., :n_g]
 
-        def turned():
+        def turned(rows):
             """``[F, y_1, y_2, y_3]`` in the memory of ``y``, whose first part is needed no more."""
-            return y.at[0].set(f_eff)
+            return rows.at[0, :, :n_g].set(f_eff)[..., :n_g]
 
         h_idx = h_bas = live_h = phase_h = ph_live = None
         n_at_h = n_s_h = rank_h = 0
@@ -2176,7 +2177,7 @@ def _pull_program_pg_jit(
                 tab_delta = _rbox_real_to_g_psum_scatter(tab_r, cell_all, g_tables.partner_loc, plan_2z, g_grid.grid)
                 new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
                 new_half = half_fin[None]
-                return ((new_tab, new_half), turned()) if return_turned else (new_tab, new_half)
+                return ((new_tab, new_half), turned(y)) if return_turned else (new_tab, new_half)
 
             atoms_full, waves_eff, n_at_pad = None, waves, 0
             if with_atoms:
@@ -2209,7 +2210,7 @@ def _pull_program_pg_jit(
             new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
             new_ker = (acc_ker + ordered_psum_scatter(dk_all, ("x", "y"), scatter_dimension=0, tiled=True)
                        if with_atoms else acc_ker)
-            return ((new_tab, new_ker), turned()) if return_turned else (new_tab, new_ker)
+            return ((new_tab, new_ker), turned(y)) if return_turned else (new_tab, new_ker)
 
         # ---- n_blk > 1: ISDF route_g plane-block streaming ----
         n_pts_slab = n_pg * ps
@@ -2254,7 +2255,7 @@ def _pull_program_pg_jit(
         def _prep_fields(arr, i_sup, real_rows_in):
             """Rows of super block ``i_sup``, ``(..., blocks_per_super, b_slab, n_G)``; zeros past the last one."""
             at = i_sup * r_super + jnp.arange(r_super)
-            arr_b = jnp.take(arr, at, axis=-2, mode="fill", fill_value=0).reshape(
+            arr_b = jnp.take(arr, at, axis=-2, mode="fill", fill_value=0)[..., :n_g].reshape(
                 *arr.shape[:-2], blocks_per_super, rows, n_g)
             if not paired:
                 return arr_b
@@ -2274,7 +2275,7 @@ def _pull_program_pg_jit(
         def _one_super_pull(carry, i_sup):
             cyl_acc, dk_acc = carry
             x_s = _prep_fields(f, i_sup, is_real_f)
-            y_s = jnp.swapaxes(_prep_fields(y, i_sup, True), 0, 1)
+            y_s = jnp.swapaxes(_prep_fields(y_wide, i_sup, True), 0, 1)
             xy_box = plan.scatter_to_compact(
                 jnp.concatenate([x_s[:, None, :, :], y_s], axis=1), waves.index, compact_index=True)
             xy_abc = jnp.transpose(
@@ -2378,7 +2379,7 @@ def _pull_program_pg_jit(
             new_ker = dk_fin[None]
         else:
             new_ker = acc_ker
-        return ((new_tab, new_ker), turned()) if return_turned else (new_tab, new_ker)
+        return ((new_tab, new_ker), turned(y_wide)) if return_turned else (new_tab, new_ker)
 
     rep = P()
     acc_spec = (_G_SHARD, _EACH_HALF if with_half else (_AT_SHARD_4D if with_atoms else rep))
