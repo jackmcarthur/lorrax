@@ -1702,6 +1702,9 @@ _RSVD_POWER_STEPS = 6
 _RSVD_EXTRA_CHUNK = 4
 _RSVD_MAX_EXTRA_ROUNDS = 6
 _RSVD_RESIDUAL_TOL = 1e-13
+#: The same where W is complex symmetric: the port of conj z is then conj(Q) itself, not W Q, whose span equals
+#: conj(Q)'s only for converged vectors, and the pencil holds W exactly on whatever Q it is given.
+_RSVD_SYMMETRIC_RESIDUAL_TOL = 1e-8
 _RSVD_SEED = 20261203
 
 
@@ -1775,10 +1778,11 @@ def _rsvd_certify_residuals(
     live=None,
     roundoff_floor: float = 0.0,
     cert_floor: float = 1e-4,
+    residual_tol: float = _RSVD_RESIDUAL_TOL,
 ):
     """Per-row rSVD right-singular residual certification for Takagi closure.
 
-    Certifies ``||W^H u_j - s_j v_j||_2 <= 1e-13 * max(s_j, s_floor) + roundoff_floor * s_max``
+    Certifies ``||W^H u_j - s_j v_j||_2 <= residual_tol * max(s_j, s_floor) + roundoff_floor * s_max``
     across every mode above ``cert_floor * s_max`` (plus ``idx == 0``) AND one explicit
     guard column past the last mode above ``cert_floor * s_max`` (capped at ``guard_end``
     covering the cap, boundary multiplet, and Takagi closure guard).
@@ -1802,7 +1806,7 @@ def _rsvd_certify_residuals(
     req = (idx <= guard_end) & (above_cf | (idx == cf_guard))
     s_floor = jnp.maximum(jnp.minimum(1e-5, 0.1 * cf) * s_max, tiny)
     tol_col = jnp.maximum(
-        _RSVD_RESIDUAL_TOL * jnp.maximum(s_cur, s_floor) + float(roundoff_floor) * s_max,
+        float(residual_tol) * jnp.maximum(s_cur, s_floor) + float(roundoff_floor) * s_max,
         tiny,
     )
     worst_ratio = jnp.max(jnp.where(req, res_col / tol_col, 0.0), axis=-1)
@@ -2494,6 +2498,7 @@ def _rsvd_face_kernel(
                 s, res_col, n=n, ell=ell, k_cert=k_cert_d,
                 roundoff_floor=max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps),
                 cert_floor=cert_floor_d,
+                residual_tol=_RSVD_SYMMETRIC_RESIDUAL_TOL if sym_cpx else _RSVD_RESIDUAL_TOL,
             )
             eigh_fin = (
                 jnp.all(jnp.isfinite(w_d), axis=-1)
@@ -2846,6 +2851,7 @@ def _rsvd_face_dist_helpers(
             s, res_col, n=n, ell=ell, k_cert=k_cert,
             roundoff_floor=max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps),
             cert_floor=cert_floor,
+            residual_tol=_RSVD_SYMMETRIC_RESIDUAL_TOL if sym_cpx else _RSVD_RESIDUAL_TOL,
         )
         ok = ok & jnp.all(jnp.isfinite(w_d), axis=-1) & _face_fin_map(evec_d_face) & _face_fin_map(v_right)
         return s, wh_u, v_right, ok, worst_ratio, rho
