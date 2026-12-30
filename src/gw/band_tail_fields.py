@@ -2473,8 +2473,8 @@ def pull_program(
 # ---------------------------------------------------------------------------
 
 def half_pull_bytes(n_atoms: int, n_s: int, rank: int) -> int:
-    """Peak per-device bytes of ``half`` (input accumulator + reduced output) for ``n_atoms`` atoms."""
-    return 2 * 8 * 3 * int(n_atoms) * int(n_s) * int(rank)
+    """Bytes of the pull between all points and the basis of ``n_atoms`` atoms, :func:`half_pull_program`."""
+    return 8 * 3 * int(n_atoms) * int(n_s) * int(rank)
 
 
 @lru_cache(maxsize=8)
@@ -2495,94 +2495,50 @@ def turn_fields_program(mesh, paired: bool):
 
 
 @lru_cache(maxsize=16)
-def _half_pull_jit(mesh, plan, block: int, many: int, paired: bool, atoms_sharded: bool):
-    rows = (2 if paired else 1) * block
+def half_pull_program(mesh, plan, block: int, many: int, paired: bool, count: int):
+    """Add one q to ``half[atom, s, kappa, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)`` of ``count`` atoms of each rank.
 
-    def local(half, fields, waves, at_index, at_basis):
-        if atoms_sharded:
-            idx = lax.all_gather(at_index, ("x", "y"), axis=0, tiled=True)
-            bas = lax.all_gather(at_basis, ("x", "y"), axis=0, tiled=True)
-        else:
-            idx, bas = at_index, at_basis
+    ``(half, fields, waves, index, basis, first) -> half``, atoms ``first ..`` of the rank.  As :func:`pull_block` for its
+    atomic part, without the basis on the first leg.  Every rank transforms its own ``fields`` ``[F, y_1, y_2, y_3]``,
+    ``block`` functions at a time, and sends their values on the spheres to the owners of the atoms; ``many`` such blocks
+    of all ranks are the inner dimension of the products.  A constant field is taken out afterwards
+    (:func:`gw.band_tail_electrons.atom_matrices_program`).
+    """
+    from lxkit import all_to_all
+    rows, p_sz = (2 if paired else 1) * int(block), int(mesh.size)
+
+    def local(half, fields, waves, at_index, at_basis, first):
+        index, basis = (lax.dynamic_slice_in_dim(a, first, count, axis=0) for a in (at_index, at_basis))
+        weight = jnp.any(basis != 0.0, axis=2)
+        if waves.phase is not None:
+            at = lax.axis_index(("x", "y")) * at_index.shape[0] + first + jnp.arange(count)
+            weight = weight * jnp.take(waves.phase, at, axis=0, mode="fill", fill_value=0.0)
+        index, weight = (lax.all_gather(a, ("x", "y"), axis=0, tiled=True) for a in (index, weight))
         fields = jnp.pad(fields, ((0, 0), (0, max(rows - fields.shape[1], 0)), (0, 0)))
-        n, live = fields.shape[1], jnp.any(bas != 0.0, axis=2)
-        n_at_h = int(bas.shape[0])
-        phase = waves.phase
-        if phase is not None and int(phase.shape[0]) < n_at_h:
-            phase = jnp.pad(phase, ((0, n_at_h - int(phase.shape[0])), (0, 0)))
-        ph_live = live if phase is None else (phase * live)
-        is_real = paired and not jnp.iscomplexobj(fields)
+        n, is_real = fields.shape[1], paired and not jnp.iscomplexobj(fields)
 
         def on_atoms(start):                                        # the last tile starts early, repeats left out
-            first = jnp.minimum(start, n - rows)
-            new = (first + jnp.arange(rows) >= start)[:, None]
-            x = lax.dynamic_slice_in_dim(fields, first, rows, axis=1) * new
-            x_in = (_pair_real(x, waves.partner) if is_real else _pair(x)) if paired else x
-            on = plan.to_rbox(x_in, waves.index, norm="forward",
-                              compact_index=True).reshape(4, block, -1)[..., idx]
-            on = on * ph_live
+            begin = jnp.minimum(start, n - rows)
+            new = (begin + jnp.arange(rows) >= start)[:, None]
+            x = lax.dynamic_slice_in_dim(fields, begin, rows, axis=1) * new
+            x = (_pair_real(x, waves.partner) if is_real else _pair(x)) if paired else x
+            on = plan.to_rbox(x, waves.index, norm="forward",
+                              compact_index=True).reshape(4, block, -1)[..., index] * weight
             return jnp.concatenate([on.real, on.imag], axis=1)
 
         def one(half_c, starts_b):
-            on = jnp.moveaxis(lax.map(on_atoms, starts_b), 0, 1).reshape(4, -1, *live.shape)
-            c = jnp.einsum("bas,asr->bar", on[0], bas)
+            on = jnp.moveaxis(lax.map(on_atoms, starts_b), 0, 1).reshape(4, -1, *index.shape)
+            if p_sz > 1:
+                on = all_to_all(on, ("x", "y"), split_axis=2, concat_axis=1, tiled=True)
+            c = jnp.einsum("bas,asr->bar", on[0], basis)
             return half_c + jnp.einsum("kbas,bar->askr", on[1:], c), None
 
         starts = lax.optimization_barrier(
             jnp.arange(0, -(-n // (many * rows)) * many * rows, rows, dtype=jnp.int32).reshape(-1, many))
-        return lax.scan(one, half[0], starts, unroll=1)[0][None]
+        return lax.scan(one, half, starts, unroll=1)[0]
 
-    idx_spec = _AT_SHARD_2D if atoms_sharded else P()
-    bas_spec = _AT_SHARD_3D if atoms_sharded else P()
-    return _compiled(mesh, local, (_EACH_HALF, _BY_ROW, P(), idx_spec, bas_spec), _EACH_HALF, donate_argnums=(0,))
-
-
-@lru_cache(maxsize=16)
-def half_pull_program(mesh, plan, block: int, many: int, paired: bool, *, atoms_sharded: bool = False):
-    """Add one q to ``half[atom, s, kappa, r] = Re sum_nu y_kappa(s)^* [basis^T F_nu](r)``.
-
-    As :func:`pull_block` for its atomic part, without the basis on the first leg.  ``block``
-    functions per transform; ``many`` such blocks are the inner dimension of the products, which
-    would pass over all of ``half`` for a few functions otherwise.
-    """
-    fn = _half_pull_jit(mesh, plan, int(block), int(many), bool(paired), bool(atoms_sharded))
-    return lambda half, fields, waves, atoms: fn(half, fields, waves, atoms.index, atoms.basis)
-
-
-@lru_cache(maxsize=8)
-def _summed_half_pull_jit(mesh, grid: tuple[int, int, int], scatter_atoms: bool):
-    from lxkit import ordered_psum, ordered_psum_scatter
-    n_r = int(np.prod(grid))
-
-    def local(half, constant, at_index, at_basis):
-        c0 = constant[0] if constant.ndim == 3 else constant
-        live = jnp.any(at_basis != 0.0, axis=2) * 1.0
-        a = n_r * c0[:, at_index] * live
-        a, one = jnp.moveaxis(a, 0, 2), jnp.sum(at_basis, axis=1)        # (atom, s, kappa)
-        reduced = (
-            ordered_psum_scatter(half[0], ("x", "y"), scatter_dimension=0, tiled=True)
-            if scatter_atoms else ordered_psum(half[0], ("x", "y"))
-        )
-        return reduced + 0.5 * (
-            a[..., None] * one[:, None, None]
-            + live[..., None, None] * jnp.einsum("ask,asr->akr", a, at_basis)[:, None])
-
-    if scatter_atoms:
-        return _compiled(mesh, local, (_EACH_HALF, P(), _AT_SHARD_2D, _AT_SHARD_3D), _AT_SHARD_4D)
-    return _compiled(mesh, local, (_EACH_HALF, P(), P(), P()), P())
-
-
-@lru_cache(maxsize=8)
-def summed_half_pull_program(mesh, grid, *, scatter_atoms: bool = False):
-    """The halves of all ranks, with the part of a constant field, low-passed.
-
-    With ``scatter_atoms=True``, reduces via ``ordered_psum_scatter(..., scatter_dimension=0, tiled=True)``
-    and applies the constant-field correction strictly to each rank's own atoms (``atoms.index`` /
-    ``atoms.basis`` sharded on ``P(('x', 'y'), ...)`` with ``n_at_pad`` divisible by ``mesh.size``),
-    returning ``half_own`` sharded on ``P(('x', 'y'), None, None, None)``.
-    """
-    fn = _summed_half_pull_jit(mesh, tuple(int(v) for v in grid), bool(scatter_atoms))
-    return lambda half, constant, atoms: fn(half, constant, atoms.index, atoms.basis)
+    return _compiled(mesh, local, (_AT_SHARD_4D, _BY_ROW, P(), _AT_SHARD_2D, _AT_SHARD_3D, P()), _AT_SHARD_4D,
+                     donate_argnums=(0,))
 
 
 @lru_cache(maxsize=8)

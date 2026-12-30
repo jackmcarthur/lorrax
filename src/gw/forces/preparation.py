@@ -352,7 +352,8 @@ class Preparation:
     bands need ``energy - shift``.
     """
 
-    states, shift = None, 0.0
+    #: ``(own atom, l, s)``: the functions that span the orbitals on a sphere, :class:`gw.band_tail_moments.AtomStates`.
+    states, shift, local_functions = None, 0.0, None
 
     def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None, states=None,
                  keep_handoff: bool = False, handoff_defer_frame: bool = False):
@@ -454,6 +455,8 @@ class Preparation:
             # sigma_band_tail, and drop closure-moment OrbitalSetG intermediates (keeping g_tables!).
             from common.collectives import is_host_spill
             from common.host_spill import safe_delete, spill_tree_to_host
+            if self.crystal.atom_states is not None:
+                self.local_functions = self.crystal.atom_states.local
             if self._has_bt_window and self.crystal.atom_states is not None:
                 ast = self.crystal.atom_states
                 ast_sp = spill_tree_to_host((ast.g, ast.fold, ast.c), is_leaf=is_host_spill)
@@ -580,6 +583,8 @@ class Preparation:
         crystal, self.crystal = getattr(self, "crystal", None), None
         if crystal is not None and callable(getattr(crystal, "release", None)):
             crystal.release()
+        safe_delete(self.local_functions)
+        self.local_functions = None
 
     @property
     def n_sets(self) -> int:

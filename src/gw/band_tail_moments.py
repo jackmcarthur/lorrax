@@ -1408,6 +1408,7 @@ class AtomStates:
     c: object                           # (n_own, 3, spin, spin, x, y) or list
     shift: np.ndarray                   # (i,): e_ref - eps
     n_r: int
+    local: object = None                # (n_own, a, n_s): the functions behind ``g``, orthonormal, of orbitals times the envelope
 
 
 def _sphere_tier_metrics_body(live_mask, weight, basis, kernel, lo, kerr, tol):
@@ -1444,19 +1445,19 @@ def _sphere_tier_batched_program(
         out = _atom_kernel_body(
             tp, g_b, w, sh, b_b, c_b, nr,
             n_local=n_local, n_probe=n_probe, rank=rank, phi_is_weighted=True, w_env=w_env)
-        return out, g_b, lo_b
+        return out, g_b, lo_b, tp
 
     if with_metrics:
         def _run_full(*args):
-            out, g_b, lo_b = _core(*args[:13])
+            out, g_b, lo_b, tp = _core(*args[:13])
             metrics = _sphere_tier_metrics_body(
                 args[13], out["weight"], out["basis"], out["kernel"], lo_b, out["kernel_err"], args[14])
-            return out["basis"], out["kernel"], out["fold"], g_b, metrics
+            return out["basis"], out["kernel"], out["fold"], g_b, metrics, tp
         return jax.jit(_run_full)
 
     def _run_batch(*args):
-        out, g_b, lo_b = _core(*args)
-        return out["basis"], out["kernel"], out["weight"], out["fold"], g_b, out["kernel_err"], lo_b
+        out, g_b, lo_b, tp = _core(*args)
+        return out["basis"], out["kernel"], out["weight"], out["fold"], g_b, out["kernel_err"], lo_b, tp
     return jax.jit(_run_batch)
 
 
@@ -2065,7 +2066,7 @@ def _sphere_kernels_wyckoff(ctx, sym_spheres, orbits):
     return (jnp.asarray(basis_all) if ctx.gather_device is not None else basis_all,
             jnp.asarray(kernels_all) if ctx.gather_device is not None else kernels_all,
             idx_g, pos_g, fold_own_loc if r == max_rank else fold_own_loc[:, :, :, :r],
-            g_own_loc, g_owner, c_real_loc if c_is_real else ctx.c_all_dev, left_out)
+            g_own_loc, g_owner, c_real_loc if c_is_real else ctx.c_all_dev, left_out, None)
 
 
 def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
@@ -2091,7 +2092,7 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
             a_batch = _choose_a_batch(work, ctx)
             if a_batch >= ctx.n_own:
                 u_b, drop_u = _stage_u_slice(ctx.u, 0, ctx.n_own, ctx.pad_s, ctx.u_is_dev)
-                basis_d, kernel_d, fold_d, g_d, metrics_d = _sphere_tier_batched_program(
+                basis_d, kernel_d, fold_d, g_d, metrics_d, tp_d = _sphere_tier_batched_program(
                     n_local, n_probe, rank, ctx.real_gamma, True)(
                     u_b, pos_all_dev, k_crys_dev, k_of_dev, w_basis_dev, orb_ids_dev,
                     ctx.b_all_dev, ctx.c_all_dev, w_dev, shift_dev, n_r_dev, unit_dev,
@@ -2100,7 +2101,7 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
                     u_b.delete()
             else:
                 batch_fn = _sphere_tier_batched_program(n_local, n_probe, rank, ctx.real_gamma, False)
-                acc = [[] for _ in range(7)]
+                acc = [[] for _ in range(8)]
                 for lo, hi, skip in _equal_chunks(ctx.n_own, a_batch):
                     u_b, drop_u = _stage_u_slice(ctx.u, lo, hi, ctx.pad_s, ctx.u_is_dev)
                     parts = batch_fn(
@@ -2110,7 +2111,8 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
                         u_b.delete()
                     for lst, part in zip(acc, parts):
                         lst.append(part if skip == 0 else part[skip:])
-                basis_d, kernel_d, weight_d, fold_d, g_d, kerr_d, lo_d = (jnp.concatenate(x, axis=0) for x in acc)
+                basis_d, kernel_d, weight_d, fold_d, g_d, kerr_d, lo_d, tp_d = (
+                    jnp.concatenate(x, axis=0) for x in acc)
                 metrics_d = _sphere_tier_metrics_program()(
                     live_mask_dev, weight_d, basis_d, kernel_d, lo_d, kerr_d, tol_dev)
         else:
@@ -2123,23 +2125,24 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
             basis_d, kernel_d, weight_d, fold_d, kerr_d = (
                 jnp.stack([o[k] for o in outs_a], axis=0)
                 for k in ("basis", "kernel", "weight", "fold", "kernel_err"))
-            g_d, lo_d = jnp.stack(g_l, axis=0), jnp.stack(lo_l, axis=0)
+            g_d, lo_d, tp_d = (jnp.stack(x, axis=0) for x in (g_l, lo_l, tp_l))
             metrics_d = _sphere_tier_metrics_program()(
                 live_mask_dev, weight_d, basis_d, kernel_d, lo_d, kerr_d, tol_dev)
 
         if use_mesh_reduce:
             m_np = _process_reduce_device(metrics_d, ctx.mesh, "max")
-            return (basis_d, kernel_d, fold_d, g_d), bool(m_np[0] > 0.5), int(m_np[1]), float(m_np[2]), float(m_np[3])
+            return ((basis_d, kernel_d, fold_d, g_d, tp_d), bool(m_np[0] > 0.5), int(m_np[1]), float(m_np[2]),
+                    float(m_np[3]))
         m_np = np.asarray(metrics_d)
         any_nf = bool(reduce_fn(bool(m_np[0] > 0.5), "or"))
         if any_nf:
-            return (basis_d, kernel_d, fold_d, g_d), True, 1, 0.0, 0.0
-        return ((basis_d, kernel_d, fold_d, g_d), False,
+            return (basis_d, kernel_d, fold_d, g_d, tp_d), True, 1, 0.0, 0.0
+        return ((basis_d, kernel_d, fold_d, g_d, tp_d), False,
                 int(reduce_fn(int(m_np[1]), "max")),
                 float(reduce_fn(float(m_np[2]), "max")),
                 float(reduce_fn(float(m_np[3]), "max")))
 
-    (basis_dev, kernel_dev, fold_dev, g_all_dev), r, _, left_out = _run_sphere_tiers(_step, ctx.tol)
+    (basis_dev, kernel_dev, fold_dev, g_all_dev, local_dev), r, _, left_out = _run_sphere_tiers(_step, ctx.tol)
     if ctx.gathered_index_pos is not None:
         idx_g, pos_g = ctx.gathered_index_pos
     else:
@@ -2164,7 +2167,8 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
                         if (np.isfinite(c_im) and c_im <= 1.0e-12 * c_re) else ctx.c_all_dev)
     else:
         c_states_dev = ctx.c_all_dev
-    return basis_out, kernels_out, idx_g, pos_g, fold_dev[:, :, :, :r], g_all_dev, g_all_dev, c_states_dev, left_out
+    return (basis_out, kernels_out, idx_g, pos_g, fold_dev[:, :, :, :r], g_all_dev, g_all_dev, c_states_dev, left_out,
+            local_dev)
 
 
 def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: float, weights,
@@ -2266,7 +2270,7 @@ def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: 
         mesh=mesh, gather_device=gather_device, gathered_index_pos=gathered_index_pos,
     )
     try:
-        basis_out, kernels_out, idx_g, pos_g, fold_dev, g_loc, g_owner, c_states_dev, left_out = (
+        basis_out, kernels_out, idx_g, pos_g, fold_dev, g_loc, g_owner, c_states_dev, left_out, local_dev = (
             _sphere_kernels_wyckoff(ctx, sym_spheres, orbits) if use_wyckoff else
             _sphere_kernels_per_atom(ctx, use_mesh_reduce=use_mesh_reduce, reduce_fn=reduce_fn, gather=gather)
         )
@@ -2282,7 +2286,7 @@ def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: 
     else:
         g_out_states, shift_states = g_loc, shift
     return (SphereBasis(idx_g, pos_g, basis_out), kernels_out,
-            AtomStates(tuple(numbers), g_out_states, fold_dev, c_states_dev, shift_states, n_r), left_out)
+            AtomStates(tuple(numbers), g_out_states, fold_dev, c_states_dev, shift_states, n_r, local_dev), left_out)
 
 
 # ---------------------------------------------------------------------------
