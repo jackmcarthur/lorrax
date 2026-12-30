@@ -112,7 +112,8 @@ on square $P = P_x P_y$.
   panels directly with per-parent `conjugate_direction` (`"conj_q"` at TRIM $q$,
   `"output"` at non-TRIM $q$). For $n \ge 4096$, selection uses adaptive 4× rSVD
   (`128 → 512 → 2048 → ell_full`, 32 guard values, lazy fallback outside main
-  Krylov HLO) and `b = 1` face subspace iteration with regenerated zero-action
+  Krylov HLO; each parent starts at the rung that holds the directions it had one
+  frequency before, `LineSelection._ranks`) and `b = 1` face subspace iteration with regenerated zero-action
   complement certification (`_SUBSPACE_FACE_SEED`) rather than full $n \times n$
   `eigh`.
 - **Pencils, reduction & `compact_ritz_carrier`:** `tangential_pencil` builds
