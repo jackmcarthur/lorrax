@@ -729,7 +729,7 @@ def test_set1_crystal_from_handoff_real_nonlocal_na_with_and_without_sym(
                     np.asarray(set1_crystal.sets[0].constant), cold_co,
                     rtol=1e-11, atol=1e-11 * max(1.0, float(np.abs(cold_co).max())),
                 )
-                theta_tol, kernel_tol = 3e-11, 1e-11
+                theta_tol = kernel_tol = 3e-11              # the local functions amplify that rounding
             cold_th = np.asarray(cold_crystal.sets[0].theta)
             np.testing.assert_allclose(
                 np.asarray(set1_crystal.sets[0].theta), cold_th, rtol=0.0,

@@ -47,7 +47,7 @@ def _doubled_phases_program(mesh):
     """``sum_G c(G) c(-G)`` of every row: ``exp(2 i theta)`` for a real function times ``exp(i theta)``."""
     def local(rows, partner):
         opposite = jnp.take_along_axis(rows, partner[:, None], axis=2)
-        return lax.all_gather(jnp.sum(rows * opposite, axis=2), ("x", "y"), axis=1, tiled=True)
+        return lax.all_gather(jnp.sum(rows * opposite, axis=2).T, ("x", "y"), axis=0, tiled=True).T
     return _compiled(mesh, local, (ROWS, REP), REP)
 
 
