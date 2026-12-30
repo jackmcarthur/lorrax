@@ -1519,7 +1519,7 @@ _DEFAULTS = {
     # With sigma_band_tail: products of two omitted states outside of the interpolation space
     # (gw.band_tail_outside).
     "band_tail_outside": False,
-    # Closure moments of the omitted bands: 4 (a bound) or 5 (a central estimate, gw.band_tail_fifth).
+    # Closure moments of the omitted bands: 4 (lower bounds) or 5 (mean of two bounds, gw.band_tail_fifth).
     "band_tail_moments": 4,
     # One exact product for the stored bands in Sigma_x and Sigma_c (gw.band_tail_exact).
     "band_tail_exact": False,

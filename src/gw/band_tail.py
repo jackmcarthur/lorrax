@@ -1003,7 +1003,7 @@ def _finish_first_stage_group(
     first = levels.first_ry / tail.edge_ry
     g_s = float(tail._g_s) if tail._g_s is not None else (2.0 / max(1, int(meta.nspinor_wfnfile)))
     out = algebra.run_stage(
-        algebra.static_stage, mesh, [*closure_stage, *stored_ops, h_sub, v_op, *(() if defer_set1 else fourth)],
+        algebra.static_stage, mesh, [*closure_stage, *stored_ops, h_sub, v_op, *(fourth[::2] if defer_set1 else fourth)],
         whole=(False if defer_set1 else whole), n_sets=(1 if defer_set1 else n_sets),
         g_s=g_s, edge=tail.edge_ry, first=first, return_trials=False)
     closure_stage.clear()
@@ -1014,7 +1014,7 @@ def _finish_first_stage_group(
         closure1_ops, stored1_ops = load_set1_fn()
         tr = algebra.trial_stage(
             algebra.face_ops(mesh), closure1_ops, stored1_ops, h_sub,
-            edge=tail.edge_ry, first=first, return_trials=False, fourth=fourth or None)
+            edge=tail.edge_ry, first=first, return_trials=False, fourth=fourth[1::2] or None)
         del closure1_ops, stored1_ops
         out["window"], out["check"] = tr["window"], tr["check"]
     # Batch finiteness, unitarily-invariant weakest screening scale, per-q odd scalars, and trial stats.
@@ -1137,8 +1137,9 @@ def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, leve
     stored_ops = _load_stored(row[:4] if defer_set1 else row)
     fourth = ()
     if fifth is not None:
-        fourth = (algebra.by_moment(parts4, mesh, real=real)[0],
-                  _cast_field(stored4.get_device(*group.span, consume=True), mesh, real=real))
+        fourth = (*algebra.by_moment(parts4, mesh, real=real),
+                  *(_cast_field(stored4.get_device(i * fields.n_q + rows.start, i * fields.n_q + rows.stop, consume=True),
+                                mesh, real=real) for i in range(n_sets)))
         safe_delete(*parts4)
     if keep_v:
         if real == real_init:
@@ -1608,7 +1609,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                             from .band_tail_fifth import stored_moment
                             stored4 = stored_moment(
                                 wfns, meta, config, levels, qids, mesh_xy,
-                                store=matrix_store(n_q, n, mesh_xy, waits=False,
+                                store=matrix_store(len(levels.sets) * n_q, n, mesh_xy, waits=False,
                                                    available_device_bytes=0.5 * avail_stored))
                         lap("stored bands")
                 elif line and not use_prebuilt_set1:

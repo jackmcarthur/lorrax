@@ -50,6 +50,10 @@ _HAMILTONIAN_TOL = 0.01
 _START_TOL_RY = 2.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
+#: The same for five moments.  For long waves ``M_3`` and ``M_4`` are small differences of large terms, and
+#: the upper bound of the internal electrons needs both to a per cent.  If the largest set of
+#: ``band_tail_moments._SIZES`` does not reach it, that set is used as it is.
+_KERNEL_TOL_FIVE = 1.0e-5
 #: External states within this distance of the gap shape the trial functions.
 TRIAL_WINDOW_EV = 10.0
 #: The projectors are switched off smoothly between this fraction of the density cutoff
@@ -565,6 +569,45 @@ def _sphere_radii(wfn, pseudos, tau, avec, *, warn: bool = True, species_list=No
     return radii
 
 
+def _cell_multiple(wfn, pseudos, tau, avec, *, species_list=None, atom_z=None) -> int:
+    """Smallest multiple of the cell in which no projector sphere meets its own periodic image."""
+    wanted = _sphere_radii(wfn, pseudos, tau, 16.0 * np.asarray(avec), warn=False,
+                           species_list=species_list, atom_z=atom_z)
+    if wanted.size == 0:
+        return 1
+    return max(1, int(np.ceil((2.0 * float(wanted.max()) + 1.0e-5) / _shortest_lattice_vector(avec))))
+
+
+def _powers_in_multiple(setup, share: "_Share", v0, times: int, *, grid, cart, e_max: float, indices, counts,
+                        five: bool) -> tuple:
+    """``b, C`` of the atoms (and those of the fifth moment) from a cell ``times`` as large in each direction.
+
+    ``h_0^m beta`` of one atom reaches further than ``beta``.  In the cell itself its images would add up;
+    in the larger one with the same grid spacing and the periodic potential they are apart.  ``indices``
+    point into the larger grid.
+    """
+    import dataclasses
+    from . import band_tail_fifth
+    grid_b, cart_b = tuple(times * int(n) for n in grid), np.asarray(cart, float) / times
+    # Wave vectors K = g cart / times: a setup whose integers are multiples of the smaller step.
+    rows = _ProjectorRows.of(dataclasses.replace(
+        setup, B_dev=setup.B_dev / times, atom_tau=setup.atom_tau / times, eigts_half=(0, 0, 0)),
+        grid_b, cart_b, e_max)
+    cells = np.ravel_multi_index(tuple((rows.g % np.asarray(grid_b)).T), grid_b)
+    z, couplings = rows.atoms_batch(share.own)
+    # times^3 more wave vectors for the same function, and the same norm in the Gram matrices.
+    scale = float(times) ** -1.5
+    z, v_b = scale * z, jnp.tile(v0, (times,) * 3)
+    g_b = btm.box_momenta_device(grid_b, cart_b)
+    t_b = jnp.sum(g_b * g_b, axis=0).reshape(grid_b)
+    b, c = btm.nonlocal_powers_batch(z, cells, couplings, v_b, cart=cart_b, indices=indices, counts=counts, t=t_b)
+    more = None
+    if five:
+        b4, c4 = band_tail_fifth.nonlocal_powers(z, cells, couplings, v_b, t=t_b, indices=indices, counts=counts)
+        more = (scale * b4, c4)
+    return scale * b.real, c, more
+
+
 @dataclass(frozen=True)
 class _ProjectorRows:
     """The rows of a ``VNLSetup`` sorted by atom, delegating layout & assembly to ``psp.vnl_ops``."""
@@ -783,14 +826,15 @@ def _resolve_band_tail_k_star(
 
 def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
                       g_cart_dev, mesh, species_list=None, k_star: BandTailKStar | None = None,
-                      fourth: dict | None = None):
+                      fourth: dict | None = None, times: int = 1):
     """Build sharded ``O(N_at/P)`` projectors on spheres and this rank's atoms for ``sphere_kernels``."""
     from common.collectives import all_gather_processes
     n_r, avec = int(np.prod(grid)), _lattice_bohr_for(wfn, cart)
     tau = np.asarray(setup.atom_tau, dtype=np.float64)
     atom_z = getattr(setup, "atom_z", None)
-    radii = _sphere_radii(wfn, pseudos, tau, avec, species_list=species_list, atom_z=atom_z)
+    radii = _sphere_radii(wfn, pseudos, tau, times * avec, species_list=species_list, atom_z=atom_z)
     rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(wfn.ecutwfc))
+    grid_b = np.asarray(grid, dtype=np.int64) * times                   # the cell of the spheres
     cells = np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid)
 
     orbits = sym_spheres = index_host = pos_host = counts_all = None
@@ -819,7 +863,7 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         points, sphere_err = [], None
         for a in share.own:
             try:
-                points.append(btm.sphere_points(tau[a or 0], radii[a or 0], grid, avec))
+                points.append(btm.sphere_points(tau[a or 0] / times, radii[a or 0], grid_b, times * avec))
             except ValueError as exc:
                 sphere_err = sphere_err or str(exc)
                 points.append((np.empty(0, np.int32), np.empty((0, 3), np.float64)))
@@ -836,24 +880,36 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         indices_own_arr = np.stack([np.pad(idx, (0, n_s - len(idx))) for idx, _ in points]).astype(np.int32, copy=False)
         pos_own_arr = np.stack([np.pad(pos, ((0, n_s - len(pos)), (0, 0))) for _, pos in points]).astype(np.float64, copy=False)
         counts_own_arr = np.array([0 if a is None else len(idx) for a, (idx, _) in zip(share.own, points)], dtype=np.int32)
+    indices_big = indices_own_arr
+    if times > 1:
+        at = np.rint(pos_own_arr * grid_b).astype(np.int64) % np.asarray(grid)
+        indices_own_arr = np.ravel_multi_index(tuple(np.moveaxis(at, -1, 0)), tuple(int(n) for n in grid)).astype(np.int32)
+        pos_own_arr = times * pos_own_arr
 
-    t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
-    partner = btm._inversion_partner(cells, grid)
-    if partner is not None:
-        z_batch, couplings, inv_err_dev = rows.atoms_batch(share.own, partner=partner)
-        inv_err = float(btm._process_reduce_device(inv_err_dev, mesh, "max"))
+    if times > 1:
+        b_own_dev, c_own_dev, more = _powers_in_multiple(
+            setup, share, v0, times, grid=grid, cart=cart, e_max=4.0 * float(wfn.ecutwfc), indices=indices_big,
+            counts=counts_own_arr, five=fourth is not None)
     else:
-        z_batch, couplings = rows.atoms_batch(share.own)
-        inv_err = 1.0
-    b_own_dev, c_own_dev = btm.nonlocal_powers_batch(
-        z_batch, cells, couplings, v0, cart=cart,
-        indices=indices_own_arr, counts=counts_own_arr, t=t_dev, z_is_real=(inv_err <= 1.0e-10),
-    )
+        t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
+        partner = btm._inversion_partner(cells, grid)
+        if partner is not None:
+            z_batch, couplings, inv_err_dev = rows.atoms_batch(share.own, partner=partner)
+            inv_err = float(btm._process_reduce_device(inv_err_dev, mesh, "max"))
+        else:
+            z_batch, couplings = rows.atoms_batch(share.own)
+            inv_err = 1.0
+        b_own_dev, c_own_dev = btm.nonlocal_powers_batch(
+            z_batch, cells, couplings, v0, cart=cart,
+            indices=indices_own_arr, counts=counts_own_arr, t=t_dev, z_is_real=(inv_err <= 1.0e-10),
+        )
+        if fourth is not None:
+            from . import band_tail_fifth
+            more = band_tail_fifth.nonlocal_powers(
+                z_batch, cells, couplings, v0, t=t_dev, indices=indices_own_arr, counts=counts_own_arr)
     own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev)
     if fourth is not None:
-        from . import band_tail_fifth
-        fourth["powers"] = band_tail_fifth.nonlocal_powers(
-            z_batch, cells, couplings, v0, t=t_dev, indices=indices_own_arr, counts=counts_own_arr)
+        fourth["powers"] = more
 
     if index_host is None:
         # Pack (index, pos, counts) into ONE rank-ordered all-gather instead of 4 separate collectives.
@@ -1207,7 +1263,12 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         n_at_pad_est, n_s_est = 0, 0
     per_orbital_bytes = 16.0 * (_FUNCTIONS_PER_ORBITAL * n_r + 2 * n_at_pad_est * n_s_est) * ns
 
-    # The tables of the fifth moment know no crystal symmetry: all k points of the mesh.
+    # The tables of the fifth moment know no crystal symmetry: all k points of the mesh.  With it, spheres
+    # that would meet their images are not cut but treated in a multiple of the cell.
+    times = 1 if n_at_pad_est == 0 or not five else _cell_multiple(
+        wfn, pseudos, np.asarray(wfn.atom_crys, float), _lattice_bohr_for(wfn, cart),
+        species_list=species_list, atom_z=wfn.atom_types)
+    receipt["sphere_cell"] = times
     k_star, k_spec, k_star_reason = _resolve_band_tail_k_star(wfn, levels, grid, None if five else sym)
     fourth = {} if five else None
     receipt.update(
@@ -1259,7 +1320,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         (projectors, own, found, orbits, sym_spheres,
          index_host, pos_host, counts_all) = _build_projectors(
             wfn, pseudos, setup, share, v_scf - levels.top_ry, grid=grid, cart=cart,
-            g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list, k_star=k_star, fourth=fourth)
+            g_cart_dev=g_cart_dev, mesh=mesh_xy, species_list=species_list, k_star=k_star, fourth=fourth, times=times)
         if k_star is not None and orbits is not None:
             k_star = replace(k_star, orbits=orbits, sym_spheres=sym_spheres)
         receipt.update(found)
@@ -1297,7 +1358,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     theta4 = parts4 = None
     if five:
         from . import band_tail_fifth
-        theta4 = band_tail_fifth.orbital_tables(blocks, sets_use[-1:], ham, n_k=nk_norm, k_chunk=k_chunk)
+        theta4 = band_tail_fifth.orbital_tables(blocks, sets_use, ham, n_k=nk_norm, k_chunk=k_chunk)
         timing.stage_wait(theta4)
         laps.append(time.monotonic())
         receipt["seconds"]["  tables of the fifth moment"] = laps[-1] - laps[-2]
@@ -1313,14 +1374,15 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps = shard_atoms_and_sphere_kernels(
             orbitals=orbitals, own=own, share=share, n_r=n_r, e_ref=levels.top_ry,
             weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
-            unit=levels.edge_ry, tol=kernel_tol, band_of=blocks.band_of,
+            unit=levels.edge_ry, tol=min(kernel_tol, _KERNEL_TOL_FIVE) if five else kernel_tol,
+            band_of=blocks.band_of,
             index_host=index_host, pos_host=pos_host, counts_all=counts_all,
             grid=grid, n_sets=len(levels.sets), g_axis=g_grid.axis,
             mesh_xy=mesh_xy, k_star=k_star, gather_wyckoff_reps=True,
         )
         if five:
             parts4 = band_tail_fifth.atom_parts(
-                orbitals, own, *fourth["powers"], weights=blocks.per_slot(np.stack(sets_use[-1:])) / nk_norm,
+                orbitals, own, *fourth["powers"], weights=blocks.per_slot(np.stack(sets_use)) / nk_norm,
                 e_ref=levels.top_ry, unit=levels.edge_ry, n_r=n_r, share=share, index_host=index_host,
                 counts=counts_all, mesh=mesh_xy)
             receipt["fifth_atom_error"] = parts4.error

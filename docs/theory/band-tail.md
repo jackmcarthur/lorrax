@@ -9,7 +9,8 @@ Code: `gw.band_tail` (the two stages around the W model), `gw.band_tail_crystal`
 projectors, orbital tables), `gw.band_tail_moments` and `gw.band_tail_fields` (closure
 moments), `gw.band_tail_algebra` and `solvers.moment_tail` (matrix algebra),
 `gw.band_tail_electrons` (Σ_c from the bands $j>P$), `gw._bank_moments.stored_band_moments`
-(the subtraction). Deck keys and refusals: [input reference](../input_reference.md).
+(the subtraction). Optional: `gw.band_tail_outside` ([5a](#outside)), `gw.band_tail_fifth` ([5b](#bounds)),
+`gw.band_tail_exact` ([5c](#exact)). Deck keys and refusals: [input reference](../input_reference.md).
 
 Notation, one meaning each:
 
@@ -304,6 +305,94 @@ against 58 bands (edge 66 eV) and the closure above them, for the 72 states with
 $\vert{\rm Im}\,\Sigma_c\vert<0.02$ eV: 40 bands (42 eV) −1.5 ± 1.2, 24 bands (25 eV) +5.2 ± 4.0; with the
 sums cut at 58 bands +220. States with a larger imaginary part scatter by 5 to 27 meV between any
 two of these runs, because on this coarse grid they sit on single poles of W.
+
+### 5a Products outside of the interpolation space {#outside}
+
+`band_tail_outside = true`. The closures of this page are taken between the interpolation vectors.
+Products of two omitted states are not fitted, and part of their Coulomb interaction lies outside of
+the space $\mathcal P$ of these vectors. Beyond it the screening is a few per cent, and second order in
+$v$ is enough,
+
+$$
+\Sigma^{\rm out}_n=-\frac{g_s}{N_k^2}\sum_q\sum_{j,\,ia}
+\frac{\vert\langle nj\vert v\vert ia\rangle\vert^2-\vert\langle nj\vert v^{1/2}\mathcal P v^{1/2}\vert ia\rangle\vert^2}
+{s},\qquad s=(\varepsilon_j-E_n)+(\varepsilon_a-\varepsilon_i).
+\tag{BT 12}
+$$
+
+The numerator is zero when $j$ or $a$ is stored and fitted, so both sums run over all states. Completeness
+turns the moments of the pair energy into traces of closures, $A_l$ of the external state and $C_m$ of
+the occupied ones,
+
+$$
+t_p(n)=\sum_q\sum_{l+m=p}\binom pl\big\{{\rm Tr}[A_lC_m]-{\rm Tr}[\mathcal PA_l\mathcal PC_m]\big\},\qquad p=0,1,2,
+\tag{BT 13}
+$$
+
+which for the local part of the Hamiltonian contain only the density and the kinetic-energy density.
+$\Sigma^{\rm out}_n=-g_s(c_0t_0+c_1t_1+c_2t_2)/(1+r)$, where $c_0+c_1s+c_2s^2$ has the mean of $1/s$ for the
+distribution of nearly free electrons: mean energies $\propto q^{-3/2}$ between the boundary $a$ of the
+space, taken from the traces themselves, and the largest wave vector of the fields, each broadened by the
+momenta of the orbitals (variance $\tfrac23(T_n+T_{\rm occ})\,q$). $r$ is the ratio of the third to the
+second order for the single-pole response. Nothing is fitted. For the states of the band tail the result
+is a local operator, read together with the tables of (BT 11).
+
+### 5b A fifth moment: two bounds {#bounds}
+
+`band_tail_moments = 5`. (BT 10) is a lower bound for every state, and with one trial for all states its
+error is the largest one of the closure: 3 to 9 meV per level at 20 to 34 bands per two atoms. States differ
+in the directions of $b_{jn}$, not in their energies; a trial that depends on $E_n$ removes less than a
+third of it.
+
+With the lowest omitted energy $a$,
+
+$$
+\frac1{X+\omega}=\frac1{a+\omega}\Big[1-\frac{X-a}{X+\omega}\Big],
+\tag{BT 14}
+$$
+
+and $(X-a)\,d\mu$ is again a positive measure. Its lower bound (BT 10), from the moments $M_{l+1}-aM_l$, gives
+an **upper bound** for the original sum. It needs $M_0\ldots M_4$, one more than before,
+
+$$
+M_4=\langle c\vert(H-\varepsilon)^2\vert c\rangle,\qquad c=[H,F]\psi ,
+$$
+
+105 tables on the FFT grid and one matrix per atom (`gw.band_tail_fifth`). Both bounds hold state by state, their
+errors are of the same size and nearly cancel, and the mean of the two is used. Half their distance bounds
+the error that is left.
+
+The response of section 3 gets the same treatment. Its two bounds are formed at five real shifts $z\ge0$. Half
+their difference is analytic outside of the cut and falls off like $z^{-5}$; it is carried to the three
+imaginary frequencies of the common poles by interpolation in $r=(\sqrt{z+a}-\sqrt{z+b})/(\sqrt{z+a}+\sqrt{z+b})$ and
+added to $K_t$ (`band_tail_algebra.response_change`).
+
+Both bounds need accurate moments. For long waves $M_3$ and $M_4$ are small differences of large terms, so the
+atomic matrices of section 2 are built with the tolerance $10^{-5}$ instead of $10^{-3}$, and projector
+spheres that would meet their periodic images are treated in a multiple of the cell instead of being cut.
+
+### 5c One exact product {#exact}
+
+`band_tail_exact = true`. The stored bands enter $\Sigma_x$, $\Sigma_c$ and the subtraction in (BT 11) through
+fitted charges $\tilde c$. For any interaction $K$ between the interpolation vectors
+
+$$
+\langle c\vert K\vert c\rangle=2\,{\rm Re}\langle c\vert K\vert\tilde c\rangle-\langle\tilde c\vert K\vert\tilde c\rangle
++\langle c-\tilde c\vert K\vert c-\tilde c\rangle ,
+$$
+
+and without the last term the error of the fit enters squared. The mixed product costs no second fit,
+
+$$
+\sum_jw_j\langle c_{nj}\vert K\vert\tilde c_{nj}\rangle=\sum_\mu\psi_n^*(r_\mu)\int\!dr\,\psi_n(r)\sum_q\Xi^q_\mu(r)\,D_{k+q}(r_\mu,r),
+\quad \Xi_\mu=\sum_\nu F_\nu\,(KH)_{\nu\mu},\quad D(r_\mu,r)=\sum_jw_j\psi_j(r_\mu)\psi_j^*(r),
+$$
+
+matrix products on the plane-wave spheres and one transform per point, matrix and k (`gw.band_tail_exact`).
+The transforms use a grid that is just large enough for the projection on $\psi_n$, three quarters of the FFT
+grid in each direction. $K$ is $-V$ for exchange; for $\Sigma_c$ the energy dependence $B(\varepsilon_j-E_n)$ is replaced
+by a parabola in $\varepsilon_j-E_n$, separately for filled and empty $j$, which is accurate enough for the small
+difference between the two products.
 
 ## 6 Scaling and execution {#scaling}
 

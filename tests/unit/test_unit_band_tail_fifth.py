@@ -186,3 +186,31 @@ def test_every_state_lies_between_the_two_bounds(real):
     assert np.all(low < exact) and np.all(exact < high), (low, exact, high)
     mean = 0.5 * (low + high)
     assert np.abs(mean - exact).max() < 0.4 * max((exact - low).max(), (high - exact).max()), (low, exact, high)
+
+
+@pytest.mark.parametrize("real", [True, False])
+def test_two_bounds_of_the_response(real):
+    """Lower bound plus ``response_change`` against the exact ``int dmu x / (x^2 + nu^2)`` at the nodes of the static stage."""
+    from gw import band_tail_algebra as alg
+    from solvers.moment_tail import COMMON_NODES, dynamic_value_and_vectors, local_ops, ritz_value_and_vectors
+    rng, n, n_j = np.random.default_rng(8), 4, 2000
+    x = 1.0 + 4.0 * rng.gamma(1.2, 1.0, n_j)
+    b = rng.standard_normal((n_j, n)) + (0.0 if real else 1j * rng.standard_normal((n_j, n)))
+    b = b * (np.exp(-0.2 * x)[:, None] * (1.0 + 0.3 * np.arange(n) * np.sqrt(x)[:, None]))
+    ops, m = local_ops(), [jnp.asarray(np.einsum("j,jm,jn->mn", x**p, b.conj(), b))[None] for p in range(5)]
+    zero = 0.0 * m[0]
+    change = alg.response_change(ops, m, zero)
+    static, _ = ritz_value_and_vectors(ops, m[:4], 0.0)
+    for s, nu in enumerate(COMMON_NODES):
+        low = static if nu == 0.0 else dynamic_value_and_vectors(ops, m[:4], static, nu)[0]
+        exact = np.einsum("j,jm,jn->mn", x / (x**2 + nu**2), b.conj(), b)
+        before, after = (np.linalg.norm(np.asarray(y[0]) - exact) for y in (low, low + change[s]))
+        assert after < 0.45 * before or after < 2.0e-3 * np.linalg.norm(exact), (nu, before, after, np.linalg.norm(exact))
+        if nu == 0.0:
+            assert np.linalg.eigvalsh(exact - np.asarray(low[0])).min() > -1.0e-6
+            assert np.linalg.eigvalsh(np.asarray(low[0] + 2.0 * change[0][0]) - exact).min() > -1.0e-6
+    # The regular part drops out in first order.
+    extra = jnp.asarray(np.eye(n) * 1.0e-4 * np.abs(np.asarray(m[0])).max())[None] + zero
+    more = [a + float(sum(c * y**p for y, c in alg._REGULAR)) * extra for p, a in enumerate(m)]
+    for p, q in zip(alg.response_change(ops, more, extra), change):
+        assert np.linalg.norm(np.asarray(p - q)) < 0.05 * np.linalg.norm(np.asarray(change[0]))

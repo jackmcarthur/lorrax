@@ -268,7 +268,7 @@ def _kernel_program(n_local: int, rank: int, real_gamma: bool):
 
 
 def atom_parts(orbitals, own, b, c, *, weights, e_ref: float, unit: float, n_r: int, share,
-               index_host, counts, mesh, n_local: int = 80, rank: int = 384) -> AtomParts:
+               index_host, counts, mesh, n_local: int = 160, rank: int = 512) -> AtomParts:
     """``K_4`` of every atom for the sets ``weights`` ``(set, i)``; ``orbitals`` as for ``sphere_kernels``."""
     from common.collectives import device_put_process_local, gather_indexed_blocks
     k_crys, k_of, eps, u = orbitals
@@ -647,30 +647,32 @@ class FifthMoment:
 
 
 def stored_moment(wfns, meta, config, levels, qids, mesh, *, store) -> object:
-    """``(1/N_k) sum_n w_n (E_a - E_n)^4`` over the stored bands for the average external state."""
+    """``(1/N_k) sum_i f_i (E_a - E_i)^4`` over the stored bands, row ``set n_q + iq``: occupied states, average state."""
     from ._bank_moments import stored_band_products
     from ._bank_quadrature import response_weights
     from .response_bank import _bank_execution
     receipt = dict(seconds={}, memory=[], compiled=[])
-    energy, f, _, reference, _ = response_weights(wfns, meta)
+    energy, f, u, reference, _ = response_weights(wfns, meta)
     dft = levels.band_energy
     e = np.concatenate([dft, energy[:, dft.shape[1]:]], axis=1) - reference
     window = np.zeros_like(f)
     window[:, : levels.window.shape[1]] = levels.window
-    final = np.broadcast_to((np.arange(e.shape[1]) < levels.n_internal) * 1.0, e.shape)
-    execute = _bank_execution(meta, mesh, receipt, config)
-    for iq in range(len(qids)):
-        total = None
-        for terms in ((0, 1, 2, 3), (4,)):
-            left, right = np.zeros((4, *e.shape)), np.zeros((4, *e.shape))
-            for j, m in enumerate(terms):
-                left[j], right[j] = comb(4, m) * (-e) ** (4 - m) * window, final * e**m
-            x = stored_band_products(wfns, meta, left, right, waves=False, mesh_xy=mesh,
-                                     q_ids=(int(qids[iq]),), execute=execute)
-            part = jnp.sum(x, axis=0)
-            safe_delete(x)
-            total = part if total is None else total + part
-        store.put_device(iq, total, delete=True)
+    sets = ((f, np.where(f + u > 0.0, 1.0, 0.0)),
+            (window, np.broadcast_to((np.arange(e.shape[1]) < levels.n_internal) * 1.0, e.shape)))
+    execute, n_q = _bank_execution(meta, mesh, receipt, config), len(qids)
+    for i, (first, final) in enumerate(sets):
+        for iq in range(n_q):
+            total = None
+            for terms in ((0, 1, 2, 3), (4,)):
+                left, right = np.zeros((4, *e.shape)), np.zeros((4, *e.shape))
+                for j, m in enumerate(terms):
+                    left[j], right[j] = comb(4, m) * (-e) ** (4 - m) * first, final * e**m
+                x = stored_band_products(wfns, meta, left, right, waves=False, mesh_xy=mesh,
+                                         q_ids=(int(qids[iq]),), execute=execute)
+                part = jnp.sum(x, axis=0)
+                safe_delete(x)
+                total = part if total is None else total + part
+            store.put_device(i * n_q + iq, total, delete=True)
     if not store.is_resident:
         store.flush(agree=True)
     return store
