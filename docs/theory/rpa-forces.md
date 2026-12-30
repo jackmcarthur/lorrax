@@ -250,8 +250,13 @@ $H$ the first term of (RF 20). The last one adds a matrix of rank three to $\bar
 with it. The others are sums over pairs of an occupied and a stored empty band. They leave rows on the orbitals, slopes in the
 energies, and one in the projectors inside the velocity (`gw.forces.head`). Two things come on top:
 
-* **Omitted bands.** A state far above the gap still has a velocity. What the stored bands leave of $v\vert i\rangle$ counts at its mean
-  energy. LorraX's $S$ stops at the stored bands.
+* **Omitted bands.** A state far above the gap still has a velocity. What the stored bands leave of $v\vert i\rangle$,
+  $\vert r_i\rangle=P\,v\vert i\rangle$ with $P=1-\sum_b\vert b\rangle\langle b\vert$, counts at its mean energy. LorraX's $S$ stops at the stored bands.
+* **$\vert r_i\rangle$ stays orthogonal to the stored bands when these move.** Let $\vert\bar r_i\rangle$ be the slope in $\vert r_i\rangle$. Every stored band
+  $b$, occupied or empty, then gets
+  $-\sum_i\bigl(\langle b\vert v\vert i\rangle^*P\vert\bar r_i\rangle+\langle b\vert\bar r_i\rangle^*\vert r_i\rangle\bigr)$. The second part comes from the wings alone, whose
+  slope overlaps with the stored bands. It is small where the wings are, 0.01 % of this slope in the hBN sheet. With it the slope of a small model
+  with random orbitals agrees with differences of its energy to $10^{-6}$ (`tests/unit/test_unit_forces_vnl_wire.py`).
 * **Empty bands follow the atoms through the omitted ones** as well, by one linear solve. They make the static response, and
   a low band that moves with its atom needs high ones for it. Without this the slope is 1.9 % off in silicon and 25 % in the hBN sheet, with it
   0.02 and 0.6 %. Silicon folded to 16 atoms, at Γ alone, gives every atom the same force to $4\cdot10^{-5}$ eV/Å.
