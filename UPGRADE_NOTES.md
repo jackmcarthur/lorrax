@@ -9,6 +9,25 @@ v1.0 (Dec 2026), newest first. Binding rulings:
 
 ## v1.0+ Breaking Changes & Defaults (Dec 2026)
 
+### 2026-12-30 — `nlcc = true`: the core charge's exchange–correlation is in the energies
+
+- **Results move for pseudopotentials with a core charge** (nonlinear core
+  correction; in PseudoDojo for example Al, Si, O, Cl and S). `/kin_ion` now also
+  holds $V_{xc}[\rho_\mathrm{val}+\rho_\mathrm{core}] - V_{xc}[\rho_\mathrm{val}]$, the
+  interaction of the valence electrons with the core charge, which neither the
+  pseudopotential nor $\Sigma$ contains. In NaCl the $G_0W_0$ gaps grow by 0.29 to
+  0.40 eV and then agree to 3 meV with a pseudopotential that needs no core
+  charge. Without a core charge nothing changes.
+- **BerkeleyGW:** the new default matches `vxc.dat`; `nlcc = false` keeps the old
+  energies and matches `use_kihdat`
+  ([§4.5](docs/how-to/berkeleygw-users.md#vxc)).
+- **Old files:** a `kin_ion.h5` or `onebody.h5` from before the key is refused if a
+  pseudopotential of the run has a core charge (`GATE kin_ion_nlcc`);
+  `restart = do_preprocessing` rewrites it. Magnetic, hybrid and other non-PBE
+  runs go on without the term and warn.
+- **No new package:** `psp.xc` now evaluates nonmagnetic PBE itself. Only the
+  spin-polarized PBE of a magnetic `psp.run_dense_h` still imports `jax_xc`.
+
 ### 2026-12 — Single `lorrax` CLI, TOML `lorrax.in`, MPA removal, and automatic LA routing
 
 - **Single `lorrax` CLI & TOML deck (`lorrax.in` / `lorrax.toml`).** Installs
