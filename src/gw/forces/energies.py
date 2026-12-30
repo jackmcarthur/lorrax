@@ -63,6 +63,8 @@ def _weights(prep: Preparation) -> tuple:
 
 #: Largest negative weight of an empty band that may join the occupied states in the trial vectors.
 _SMALL_HOLE = 1.0e-2
+#: Moments of the omitted bands below this part of the regular ones that make them definite are rounding.
+_ROUNDING = 1.0e-12
 
 
 def _carriers_in_trial(prep: Preparation) -> float:
@@ -232,8 +234,9 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         trial, t0, occupied = tail["trial"], tail["t"], tail["occupied"]
         del tail
         mine = prep.run(matrices.carrier_stage, [*moments(1), *h_args, *t0], edge=edge, **h_kw) if carriers else ()
-        # LorraX leaves the tail out where it is lost in the error of the subtraction.
-        kept = (np.abs(algebra.diagonal(occupied[1], prep.mesh)).max(axis=1) > 0.0) * 1.0
+        # LorraX leaves the tail out where it is lost in the error of the subtraction: nothing but rounding is left there.
+        size = [np.abs(algebra.diagonal(x[1], prep.mesh)).max(axis=1) for x in (occupied, trial)]
+        kept = (size[0] > _ROUNDING * size[1]) * 1.0
         if share != 0.0:                                            # the same t, so their static value is linear too
             occupied = [ops_face.lin((1.0, x), (-share * kept, y)) for x, y in zip(occupied, mine)]
         freq_cell = cell_rpa if both else cell
