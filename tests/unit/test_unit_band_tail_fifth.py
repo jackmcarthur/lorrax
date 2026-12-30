@@ -190,7 +190,7 @@ def test_every_state_lies_between_the_two_bounds(real):
 
 @pytest.mark.parametrize("real", [True, False])
 def test_two_bounds_of_the_response(real):
-    """Lower bound plus ``response_change`` against the exact ``int dmu x / (x^2 + nu^2)`` at the nodes of the static stage."""
+    """Lower bound plus ``response_change`` against ``int dmu x / (x^2 + nu^2)`` at the nodes of the static stage."""
     from gw import band_tail_algebra as alg
     from solvers.moment_tail import COMMON_NODES, dynamic_value_and_vectors, local_ops, ritz_value_and_vectors
     rng, n, n_j = np.random.default_rng(8), 4, 2000
@@ -205,7 +205,8 @@ def test_two_bounds_of_the_response(real):
         low = static if nu == 0.0 else dynamic_value_and_vectors(ops, m[:4], static, nu)[0]
         exact = np.einsum("j,jm,jn->mn", x / (x**2 + nu**2), b.conj(), b)
         before, after = (np.linalg.norm(np.asarray(y[0]) - exact) for y in (low, low + change[s]))
-        assert after < 0.45 * before or after < 2.0e-3 * np.linalg.norm(exact), (nu, before, after, np.linalg.norm(exact))
+        size = np.linalg.norm(exact)
+        assert after < 0.45 * before or after < 2.0e-3 * size, (nu, before, after, size)
         if nu == 0.0:
             assert np.linalg.eigvalsh(exact - np.asarray(low[0])).min() > -1.0e-6
             assert np.linalg.eigvalsh(np.asarray(low[0] + 2.0 * change[0][0]) - exact).min() > -1.0e-6
@@ -214,3 +215,52 @@ def test_two_bounds_of_the_response(real):
     more = [a + float(sum(c * y**p for y, c in alg._REGULAR)) * extra for p, a in enumerate(m)]
     for p, q in zip(alg.response_change(ops, more, extra), change):
         assert np.linalg.norm(np.asarray(p - q)) < 0.05 * np.linalg.norm(np.asarray(change[0]))
+
+
+def test_constant_field_of_a_sphere_that_holds_a_point_twice():
+    """In a sphere wider than the cell every point counts, as if equal points were one."""
+    rng, mesh, n_at, n_s, rank = np.random.default_rng(5), _mesh(), 2, 120, 3
+    index = rng.integers(0, 40, size=(n_at, n_s)).astype(np.int32)
+    basis, once, merged, counts = rng.standard_normal((n_at, n_s, rank)), np.zeros_like(index), [], []
+    for a in range(n_at):
+        points, where = np.unique(index[a], return_inverse=True)
+        once[a, : len(points)] = points
+        merged.append(np.zeros((n_s, rank)))
+        np.add.at(merged[-1], where, basis[a])
+        counts.append(len(points))
+    kernel = rng.standard_normal((1, 3, n_at, rank, rank))
+    kernel = kernel + np.swapaxes(kernel, -1, -2)
+    low = float(np.max(np.sum(np.asarray(toys.G_CART).reshape(3, -1) ** 2, axis=0))) / 9.0
+    grid = btf.S2ZetaGrid.from_cutoff(GRID, toys.CART, low, 1, long_waves=toys.LONG_WAVES)
+    out = [btf.build_orbital_sets_g(
+        np.zeros((1, btm.N_LEFT, btm.N_ORB, N3)), kernel,
+        btf.build_sharded_atoms(i, b, c, mesh, grid=GRID, n_atoms=n_at), grid, grid.device_tables(mesh),
+        mesh=mesh, long_waves=toys.LONG_WAVES, **kw)[0]
+        for i, b, c, kw in ((index, basis, [n_s] * n_at, dict(repeats=True)), (once, np.stack(merged), counts, {}))]
+    size = float(np.abs(np.asarray(out[1].theta)).max())
+    assert size > 0.0
+    for name in ("theta", "constant"):
+        np.testing.assert_allclose(np.asarray(getattr(out[0], name)), np.asarray(getattr(out[1], name)),
+                                   atol=1e-12 * size)
+
+
+def test_compressed_kernels_keep_long_waves():
+    """A basis of fewer functions than the kernel has is exact between polynomials if it was told to keep them."""
+    rng, n_s, n_local, n_i, n_b = np.random.default_rng(8), 400, 20, 12, 6
+    r = rng.standard_normal((n_s, 3))
+    r = 0.3 * r / np.linalg.norm(r, axis=1, keepdims=True) * rng.random((n_s, 1)) ** (1.0 / 3.0)
+    phi, b = rng.standard_normal((n_local, n_s)), rng.standard_normal((n_b, n_s))
+    g = rng.standard_normal((2, n_i, 1, n_local)) + 1j * rng.standard_normal((2, n_i, 1, n_local))
+    c = rng.standard_normal((3, 1, 1, n_b, n_b)) + 0j
+    args = [jnp.asarray(x) for x in (phi, g, rng.random((2, n_i)), rng.random(n_i), b, c + np.swapaxes(c, -1, -2))]
+    p = np.asarray(btm.long_waves(jnp.asarray(r[None]), jnp.asarray(b[None]))[0])
+    np.testing.assert_allclose(p.T @ p, np.eye(btm.N_LONG), atol=1e-10)
+
+    def between(rank, *position):
+        out = btm._atom_kernel_program(n_local, 40, rank)(*args, jnp.float64(1.0), *position)
+        a = p.T @ np.asarray(out["basis"])
+        return np.einsum("ma,pkab,nb->pkmn", a, np.asarray(out["kernel"]), a)
+    exact, few = between(n_local * n_b + 10), btm.N_LONG + 10
+    size = np.abs(exact).max()
+    np.testing.assert_allclose(between(few, jnp.asarray(r)), exact, atol=1e-8 * size)
+    assert np.abs(between(few) - exact).max() > 1e-4 * size

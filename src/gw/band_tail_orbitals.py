@@ -68,7 +68,7 @@ def build_projector_cover(index, counts, n_r: int, *, max_bytes: int = _COVER_MA
 
 @partial(jax.tree_util.register_dataclass,
          data_fields=("index", "position", "beta", "coupling", "counts", "cover"),
-         meta_fields=("n_atoms", "couplings_is_real"))
+         meta_fields=("n_atoms", "couplings_is_real", "repeats"))
 @dataclass(frozen=True)
 class ShardedProjectors:
     """``O(N_at / P)`` sharded nonlocal projectors across ``('x', 'y')`` (zero replicated ``beta``)."""
@@ -81,6 +81,7 @@ class ShardedProjectors:
     n_atoms: int
     couplings_is_real: bool | None = None
     cover: jax.Array | None = None      # optional (n_r, m_cov) int32, P(), for gather-only V_NL spread
+    repeats: bool = False               # a sphere may hold a grid point twice: only the gather-only spread
 
 
 _pad_leading_np = pad_leading_to_mesh
@@ -412,7 +413,7 @@ def _proj_mode_and_chunk(ham: btm.Hamiltonian, mesh: Mesh) -> tuple[str, int]:
         )
         hoist_cap = _proj_hoist_cap_bytes()
         total_bytes = bytes_per_atom * n_at_pad
-        if total_bytes <= hoist_cap:
+        if total_bytes <= hoist_cap or proj.repeats:
             return "sharded_hoisted", n_own
         a_chunk = max(1, int(hoist_cap // max(1.0, bytes_per_atom * p_sz)))
         return "sharded_stream", min(n_own, a_chunk)

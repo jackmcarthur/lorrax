@@ -32,6 +32,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.fft_helpers import SphereBoxPlan
 from common.host_spill import safe_delete
+from lxkit import ordered_psum
 
 from . import band_tail_fields as btf, band_tail_moments as btm, band_tail_orbitals as bto
 from .wave_rows import (
@@ -102,7 +103,7 @@ def _table_program(mesh, plan, n_sets: int, n_bchunks: int, bw: int, nb_loc: int
 @lru_cache(maxsize=4)
 def _sum_ranks_program(mesh):
     spec = P(("x", "y"), None, None, None)
-    return jax.jit(shard_map(lambda a: lax.psum(a[0], ("x", "y")), mesh=mesh, in_specs=spec,
+    return jax.jit(shard_map(lambda a: ordered_psum(a[0], ("x", "y")), mesh=mesh, in_specs=spec,
                              out_specs=P(), check_vma=False))
 
 
@@ -222,6 +223,8 @@ class AtomParts:
 @lru_cache(maxsize=8)
 def _kernel_program(n_local: int, rank: int, real_gamma: bool):
     """Basis and kernels of one atom: probes, one power step, Rayleigh-Ritz."""
+    from distrib_la import eigh_local
+
     def run(u, position, k_crys, k_of, w_basis, orb_ids, b, c, w, shift, unit, inv_nr2, key):
         phi, g, left, env = btm._local_functions_batched_body(
             u[None], position[None], k_crys, k_of, w_basis, orb_ids, b[None], unit, key,
@@ -247,13 +250,14 @@ def _kernel_program(n_local: int, rank: int, real_gamma: bool):
             return jnp.moveaxis(y / jnp.where(size > 0, size, 1.0), 0, 1).reshape(n_s, -1)
         width = min(n_s, rank + 32)
         probes = jax.random.normal(jax.random.fold_in(key, 3), (n_s, -(-width // n_sets)), jnp.float64)
+        long = btm.long_waves(position[None], b[None])[0]
         q, _ = jnp.linalg.qr(columns(act(probes)))
-        q, _ = jnp.linalg.qr(columns(act(q)))
+        q, _ = jnp.linalg.qr(jnp.concatenate([long, columns(act(q))], axis=1))
         small = jnp.einsum("sr,psq->prq", q, act(q))
         small = 0.5 * (small + jnp.swapaxes(small, 1, 2))
         size = jnp.sqrt(jnp.sum(small**2, axis=(1, 2), keepdims=True))
         norm = small / jnp.where(size > 0, size, 1.0)
-        _, v = jnp.linalg.eigh(jnp.sum(norm @ norm, axis=0))
+        _, v = eigh_local(btm.kept_first(jnp.sum(norm @ norm, axis=0), q.T @ long, 2.0 * n_sets))
         keep = v[:, ::-1][:, : min(rank, int(v.shape[1]))]
         basis = q @ keep
         kernel = jnp.einsum("ra,prq,qb->pab", keep, small, keep)
@@ -478,7 +482,7 @@ def _finish_program(mesh, grid: tuple, with_atoms: bool):
     full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
 
     def local(acc, acc_atoms, g_cart, long_waves, atoms):
-        t = lax.psum(acc[0], ("x", "y")) / n_r
+        t = ordered_psum(acc[0], ("x", "y")) / n_r
         w, taper = _box_weights(grid, g_cart), btf._low_pass_weights(grid, g_cart, long_waves)
         c_g = -taper * full.rbox_to_compact(t[int(_PLACE[_ONE, _ONE])].reshape(grid) + 0j, norm="forward")
         fold = jnp.real(full.compact_to_rbox(w * c_g[None], norm="forward")).reshape(N_FUNC, n_r)
@@ -496,7 +500,7 @@ def _finish_program(mesh, grid: tuple, with_atoms: bool):
         if not with_atoms:
             return value, slope, None
         index, basis = atoms
-        at = lax.psum(acc_atoms[0], ("x", "y"))
+        at = ordered_psum(acc_atoms[0], ("x", "y"))
         c_r = jnp.real(full.compact_to_rbox(c_g, norm="forward")).reshape(n_r)
         a_own = n_r * jnp.einsum("asr,as->ar", basis, c_r[index])
         one = jnp.einsum("ar,aq->arq", a_own, jnp.sum(basis, axis=1))

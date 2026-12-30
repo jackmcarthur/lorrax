@@ -33,6 +33,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.fft_helpers import SphereBoxPlan
 from common.host_spill import safe_delete
+from lxkit import ordered_psum, ordered_psum_scatter
 
 from .wave_rows import apply_face_to_wave_rows, compiled, from_real_rows, padded, real_rows, wave_chunks
 
@@ -46,8 +47,8 @@ N_MATRIX = 1 + 2 * N_POWER
 
 def polynomial(energies, reach):
     """Coefficients ``(3, ...)`` of the parabola through ``1 / (x + w)`` at the Chebyshev points of ``[0, reach]``."""
-    y = 0.5 * reach * (1.0 - jnp.cos(jnp.pi * (jnp.arange(N_POWER) + 0.5) / N_POWER))
-    inverse = jnp.linalg.inv(jnp.stack([y**p for p in range(N_POWER)], axis=1))
+    y = 0.5 * float(reach) * (1.0 - np.cos(np.pi * (np.arange(N_POWER) + 0.5) / N_POWER))
+    inverse = np.linalg.inv(np.stack([y**p for p in range(N_POWER)], axis=1))
     return jnp.tensordot(inverse, 1.0 / (y.reshape(-1, *([1] * jnp.ndim(energies))) + energies), axes=1)
 
 
@@ -110,33 +111,45 @@ def _good_size(n: int) -> int:
 
 
 @lru_cache(maxsize=4)
+def _values_program(mesh, plan, lattice: tuple, n_tile: int):
+    """``psi_j(r_mu)`` of the rank's stored bands: ``(k, j, s, mu)``."""
+    bands, rep = P(None, ("x", "y"), None, None), P()
+
+    def local(psi, points, index, k_crys):
+        n_k, nb, ns, n_g = psi.shape
+
+        def one_k(a):
+            coef, at, k = a
+            tiles = jnp.pad(coef, ((0, -nb % n_tile), (0, 0), (0, 0))).reshape(-1, n_tile, ns, n_g)
+            out = lax.map(lambda c: plan.to_points(c, at, r_mu=points, lattice=lattice, norm="forward",
+                                                   kvecs_frac=k, compact_index=True), tiles)
+            return out.reshape(-1, ns, int(points.shape[0]))[:nb]
+        return lax.map(one_k, (psi, index, k_crys))
+    return jax.jit(shard_map(local, mesh=mesh, in_specs=(bands, rep, rep, rep), out_specs=bands, check_vma=False))
+
+
+@lru_cache(maxsize=4)
 def _pair_program(mesh, plan, plan_z, b: int, n_loc: int, ns: int, pairs: tuple, n_w: int, n_mat: int):
     """The sums of :data:`pairs` ``(output, weight, matrix, factor)`` for ``b`` points of every rank.
 
-    ``xi`` ``(matrix, q, b, n_G)`` are their rows, ``first`` the place of the first one on its rank.
+    ``xi`` ``(matrix, q, b, n_G)`` are their rows, ``first`` the place of the first one on its rank;
+    ``at_mu`` and ``ext_mu`` the values at the points of the stored and of the external orbitals.
     """
     p = int(mesh.size)
 
     def up(plan_i, coef, index):
         return plan_i.compact_to_rbox(plan_i.scatter_to_compact(coef, index, compact_index=True), norm="forward")
 
-    def local(psi, weights, xi, ext, first, points, live, g_int, k_crys, index_k, index_q, target, shift, star):
+    def local(psi, at_mu, weights, xi, ext, ext_mu, first, live, index_k, index_q, target, shift, star):
         n_k, n_q = int(psi.shape[0]), int(xi.shape[1])
         mine = lax.dynamic_slice_in_dim(jnp.arange(n_loc), first, b)
-        rank = lax.axis_index("x") * int(mesh.shape["y"]) + lax.axis_index("y")
         chunk = (jnp.arange(p)[:, None] * n_loc + mine[None]).reshape(-1)           # of every rank
-        r_all, on = points[chunk], live[chunk]
-        r_own = points[rank * n_loc + mine]
-
-        def at_points(k, coef, r):
-            phase = jnp.exp(2j * jnp.pi * ((g_int[k] + k_crys[k]) @ r.T))           # (n_G, m)
-            return coef @ phase                                                     # (n, s, m)
 
         def density(k):
             """``conj D_w(r_mu, r)`` of the rank's points: ``(w, b, s, s', *grid)``."""
-            a = at_points(k, psi[k], r_all) * on
+            a = at_mu[k][:, :, chunk] * live[chunk]
             part = jnp.einsum("wj,jsm,jtg->wmstg", weights[:, k], jnp.conj(a), psi[k])
-            part = lax.psum_scatter(part, ("x", "y"), scatter_dimension=1, tiled=True)
+            part = ordered_psum_scatter(part, ("x", "y"), scatter_dimension=1, tiled=True)
             return up(plan, part.reshape(-1, int(psi.shape[-1])), index_k[k]).reshape(n_w, b, ns, ns, *plan.fft_grid)
         field = lax.map(lambda a: up(plan_z, a[0].reshape(n_mat * b, -1), a[1]).reshape(n_mat, b, *plan.fft_grid),
                         (jnp.swapaxes(xi + 0j, 0, 1), index_q))                      # (q, mat, b, *grid)
@@ -158,13 +171,15 @@ def _pair_program(mesh, plan, plan_z, b: int, n_loc: int, ns: int, pairs: tuple,
             z = plan.gather_from_compact(plan.rbox_to_compact(
                 jnp.conj(total).reshape(-1, *plan.fft_grid), norm="forward"), index_k[k], compact_index=True)
             z = jnp.conj(z).reshape(N_POWER + 1, b, ns, ns, -1)
-            here = jnp.conj(at_points(k, ext[k], r_own))                              # (n, s, b)
+            here = jnp.conj(ext_mu[k][:, :, mine])                                    # (n, s, b)
             return jnp.einsum("ntg,pmstg,nsm->pn", ext[k], z, here)
         out = lax.map(one_k, jnp.arange(n_k))
-        return lax.psum(jnp.moveaxis(out, 0, 1), ("x", "y"))
+        return ordered_psum(jnp.moveaxis(out, 0, 1), ("x", "y"))
     rep, bands = P(), P(None, ("x", "y"), None, None)
     return jax.jit(shard_map(
-        local, mesh=mesh, in_specs=(bands, P(None, None, ("x", "y")), P(None, None, ("x", "y"), None), *([rep] * 11)),
+        local, mesh=mesh,
+        in_specs=(bands, bands, P(None, None, ("x", "y")), P(None, None, ("x", "y"), None), rep,
+                  P(None, None, None, ("x", "y")), *([rep] * 7)),
         out_specs=rep, check_vma=False))
 
 
@@ -192,7 +207,7 @@ class ExactProduct:
 
     def finish(self, wfns, sym, *, room_bytes=None) -> dict:
         """``2 (mixed - fitted)`` of every external state ``(k, n)`` in Ry: exchange and ``Sigma_c``."""
-        from common.collectives import device_put_process_local
+        from common.collectives import device_put_process_local, device_put_process_tiles
         from . import cohsex_sigma
         from .band_tail_electrons import symmetrized
         tail, mesh, meta, fields = self.tail, self.mesh, self.meta, self.tail.potentials
@@ -223,7 +238,7 @@ class ExactProduct:
         plan_z = SphereBoxPlan.from_gvecs(g_z[:, 0], g_z[:, 1], g_z[:, 2], grid, mask=z_live)
 
         def compact(plan_i, g_i, on):
-            flat = np.ravel_multi_index(tuple(np.moveaxis(g_i % np.asarray(grid), -1, 0)), grid)
+            flat = np.ravel_multi_index(tuple(np.moveaxis(g_i % np.asarray(plan_i.fft_grid), -1, 0)), plan_i.fft_grid)
             size = int(np.prod(plan_i.bbox_shape))
             return np.where(on, plan_i.compact_box_index_np(np.where(on, flat, 0)),
                             size + np.arange(g_i.shape[-2])).astype(np.int32)
@@ -244,30 +259,40 @@ class ExactProduct:
         weights[:, :, : levels.n_internal] = w[:, :, : levels.n_internal]
         ns = int(psi.shape[2])
         ext = jax.jit(lambda a: a[:, :n_ext], out_shardings=rep)(psi)
-        basis = meta.mu_basis
-        points = np.asarray(basis.packed_indices, dtype=np.float64) / np.asarray(basis.lattice, dtype=np.float64)
-        n_loc = int(self.rows[0].shape[1]) // len(mesh.local_devices)
-        size = 16.0 * float(np.prod(grid)) * ns * ns * (n_k * len(w) + self.n_q * N_MATRIX + 2 * (N_POWER + 1))
         from runtime.tiles import static_cap_bytes
-        b = max(1, min(n_loc, int(static_cap_bytes(0.15, floor=1 << 30, ceil=6 << 30) // size)))
+        room, basis = static_cap_bytes(0.15, floor=1 << 30, ceil=6 << 30), meta.mu_basis
+        whole = SphereBoxPlan.from_gvecs(g[..., 0], g[..., 1], g[..., 2], tuple(int(v) for v in full), mask=live)
+        n_tile = max(1, min(nb // int(mesh.size), int(room // (48.0 * ns * float(np.prod(full))))))
+        at_mu = _values_program(mesh, whole, tuple(int(v) for v in basis.lattice), n_tile)(
+            psi, put(np.asarray(basis.packed_indices, dtype=np.int32)), put(compact(whole, g, live)), put(k_crys))
+        ext_mu = jax.jit(lambda a: a[:, :n_ext],
+                         out_shardings=NamedSharding(mesh, P(None, None, None, ("x", "y"))))(at_mu)
+        devices = len(mesh.local_devices)
+        n_loc = int(self.rows[0].shape[1]) // devices
+        size = 16.0 * float(np.prod(grid)) * ns * ns * (n_k * len(w) + self.n_q * N_MATRIX + 2 * (N_POWER + 1))
+        b = max(1, min(n_loc, int(room // size)))
         run = _pair_program(mesh, plan, plan_z, b, n_loc, ns, tuple(pairs), len(w), N_MATRIX)
-        fixed = (put(points), put(np.asarray(basis.active_mask) * 1.0), put(g.astype(np.float64)), put(k_crys),
-                 put(compact(plan, g, live)), put(compact(plan_z, np.moveaxis(g_z, 1, 2), z_live)),
-                 put(target.astype(np.int32)), put(np.rint(shift)), put(np.asarray(tail.wedge.star_sizes(), float)))
+        fixed = (put(np.asarray(basis.active_mask) * 1.0), put(compact(plan, g, live)),
+                 put(compact(plan_z, np.moveaxis(g_z, 1, 2), z_live)), put(target.astype(np.int32)),
+                 put(np.rint(shift)), put(np.asarray(tail.wedge.star_sizes(), float)))
         weights = put(weights, P(None, None, ("x", "y")))
         spec = NamedSharding(mesh, P(None, None, ("x", "y"), None))
-        total, devices = 0.0, len(mesh.local_devices)
+        shape = (N_MATRIX, len(self.rows), int(mesh.size) * b, int(self.rows[0].shape[2]))
+        first = sorted(ix[2].start or 0 for ix in spec.addressable_devices_indices_map(shape).values())
+        total = 0.0
         for done in range(0, n_loc, b):
             at = min(done, n_loc - b)                    # the last tile overlaps: what was counted is set to zero
-            tile = np.stack([np.concatenate([x[:, i * n_loc + at: i * n_loc + at + b] for i in range(devices)], axis=1)
-                             for x in self.rows], axis=1)
-            for i in range(devices):
-                tile[:, :, i * b: i * b + done - at] = 0.0
-            xi = jax.make_array_from_process_local_data(spec, tile)
-            total = total + run(psi, weights, xi, ext, np.int32(at), *fixed)
+
+            def tile(ix, at=at, counted=done - at):
+                own = first.index(ix[2].start or 0) * n_loc + at
+                part = np.stack([x[:, own: own + b] for x in self.rows], axis=1)
+                part[:, :, :counted] = 0.0
+                return part
+            xi = device_put_process_tiles(shape, spec, tile)
+            total = total + run(psi, at_mu, weights, xi, ext, ext_mu, np.int32(at), *fixed)
             safe_delete(xi)
         self.rows = []
-        safe_delete(ext, weights, *([psi] if owned else []))
+        safe_delete(ext, weights, at_mu, ext_mu, *([psi] if owned else []))
         # The fit uses orbitals with sum |psi|^2 = 1 over the FFT grid, here their mean square is 1.
         mixed = np.real(np.asarray(total)) / (n_k * float(np.prod(full)))            # (1 + power, k, n)
 

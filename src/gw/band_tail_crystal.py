@@ -64,6 +64,8 @@ TRIAL_WINDOW_EV = 10.0
 #: lies outside breaks the rule that a constant potential does nothing, first in M_3.
 _PROJECTOR_TAPER = 0.5
 _SPHERE_MARGIN = 8.0 / 3.0
+#: The same for five moments: a shorter margin leaves errors of several per cent in ``M_4`` for long waves.
+_SPHERE_MARGIN_FIVE = 5.0
 #: Complex grid functions one orbital needs in :func:`gw.band_tail_orbitals._table_program`.
 _FUNCTIONS_PER_ORBITAL = 40
 #: Inter-atomic normalized projector overlap above which cross-atom V_a V_b terms warrant a warning.
@@ -522,7 +524,7 @@ def _shortest_lattice_vector(avec: np.ndarray) -> float:
 
 
 def _sphere_radii(wfn, pseudos, tau, avec, *, warn: bool = True, species_list=None,
-                  atom_z=None) -> np.ndarray:
+                  atom_z=None, five: bool = False) -> np.ndarray:
     """Radius (bohr) of each atom's projector sphere.
 
     The projectors end at the cutoff radius of the pseudopotential.  On the FFT grid
@@ -542,7 +544,7 @@ def _sphere_radii(wfn, pseudos, tau, avec, *, warn: bool = True, species_list=No
                 f"_sphere_radii: atom_z is required when len(tau)={len(tau)} "
                 f"differs from len(wfn.atom_types)={int(kind.size)}")
     atom_reach = np.array([reach_by_z[int(z)] for z in kind], dtype=np.float64)
-    margin = _SPHERE_MARGIN * np.pi / np.sqrt(float(wfn.ecutwfc))
+    margin = (_SPHERE_MARGIN_FIVE if five else _SPHERE_MARGIN) * np.pi / np.sqrt(float(wfn.ecutwfc))
     wanted = atom_reach + margin
     # A sphere must not meet its own periodic image, nor clip inside a projector core.
     d_min = _shortest_lattice_vector(avec)
@@ -570,9 +572,9 @@ def _sphere_radii(wfn, pseudos, tau, avec, *, warn: bool = True, species_list=No
 
 
 def _cell_multiple(wfn, pseudos, tau, avec, *, species_list=None, atom_z=None) -> int:
-    """Smallest multiple of the cell in which no projector sphere meets its own periodic image."""
+    """Smallest multiple of the cell in which no sphere of the fifth moment meets its own periodic image."""
     wanted = _sphere_radii(wfn, pseudos, tau, 16.0 * np.asarray(avec), warn=False,
-                           species_list=species_list, atom_z=atom_z)
+                           species_list=species_list, atom_z=atom_z, five=True)
     if wanted.size == 0:
         return 1
     return max(1, int(np.ceil((2.0 * float(wanted.max()) + 1.0e-5) / _shortest_lattice_vector(avec))))
@@ -832,7 +834,8 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
     n_r, avec = int(np.prod(grid)), _lattice_bohr_for(wfn, cart)
     tau = np.asarray(setup.atom_tau, dtype=np.float64)
     atom_z = getattr(setup, "atom_z", None)
-    radii = _sphere_radii(wfn, pseudos, tau, times * avec, species_list=species_list, atom_z=atom_z)
+    radii = _sphere_radii(wfn, pseudos, tau, times * avec, species_list=species_list, atom_z=atom_z,
+                          five=fourth is not None)
     rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(wfn.ecutwfc))
     grid_b = np.asarray(grid, dtype=np.int64) * times                   # the cell of the spheres
     cells = np.ravel_multi_index(tuple((rows.g % np.asarray(grid)).T), grid)
@@ -944,6 +947,8 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
         indices_own_arr, pos_own_arr, beta_own_dev, coup_own, counts_own_arr,
         n_atoms=share.n_atoms, mesh=mesh, couplings_is_real=couplings_is_real,
     )
+    if times > 1:
+        projectors = replace(projectors, repeats=True)
     max_overlap = _max_atom_projector_overlap_sharded(projectors, index_host, counts_all, n_r, mesh)
     if max_overlap > _ATOM_OVERLAP_WARN:
         log.warning(
@@ -1151,6 +1156,7 @@ def shard_atoms_and_sphere_kernels(
     mesh_xy,
     k_star: BandTailKStar | None = None,
     gather_wyckoff_reps: bool = True,
+    keep_long: bool = False,
 ):
     """Run :func:`btm.sphere_kernels` keeping atom bases & kernels ``O(N_at/P)`` sharded on ``mesh_xy``.
 
@@ -1189,7 +1195,7 @@ def shard_atoms_and_sphere_kernels(
         gather=share.gather, gather_device=_keep_sharded_atoms,
         band_of=band_of, gathered_index_pos=(index_host, pos_host), mesh=mesh_xy,
         sym_spheres=(None if k_star is None else k_star.sym_spheres),
-        orbits=(None if k_star is None else k_star.orbits))
+        orbits=(None if k_star is None else k_star.orbits), keep_long=keep_long)
     if "basis" in sharded_captured and "kernel" in sharded_captured:
         basis_sh, k_sh = sharded_captured["basis"], sharded_captured["kernel"]
         if kernels_unused is not k_sh:
@@ -1254,7 +1260,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         avec = _lattice_bohr_for(wfn, cart)
         radii_est = _sphere_radii(
             wfn, pseudos, np.asarray(wfn.atom_crys, float), avec,
-            warn=False, species_list=species_list, atom_z=wfn.atom_types)
+            warn=False, species_list=species_list, atom_z=wfn.atom_types, five=five)
         n_at_pad_est = -(-n_at_total // ranks) * ranks
         n_s_est = min(n_r, max(1, int(np.ceil(
             (4.0 / 3.0) * np.pi * float(radii_est.max()) ** 3
@@ -1378,7 +1384,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
             band_of=blocks.band_of,
             index_host=index_host, pos_host=pos_host, counts_all=counts_all,
             grid=grid, n_sets=len(levels.sets), g_axis=g_grid.axis,
-            mesh_xy=mesh_xy, k_star=k_star, gather_wyckoff_reps=True,
+            mesh_xy=mesh_xy, k_star=k_star, gather_wyckoff_reps=True, keep_long=five,
         )
         if five:
             parts4 = band_tail_fifth.atom_parts(
@@ -1433,7 +1439,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
     sets = build_orbital_sets_g(
         table, k_sh, atoms_sh, g_grid, g_tables,
         mesh=mesh_xy, long_waves=long_waves, alias_free=alias_free,
-        theta_is_g=True, kernels_sharded=(atoms_sh is not None),
+        theta_is_g=True, kernels_sharded=(atoms_sh is not None), **(dict(repeats=True) if times > 1 else {}),
     )
     safe_delete(table)
     receipt.update(

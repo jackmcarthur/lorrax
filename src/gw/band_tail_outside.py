@@ -39,6 +39,9 @@ import numpy as np
 from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from common.fft_helpers import SphereBoxPlan
+from lxkit import ordered_psum
+
 from . import band_tail_fields as btf
 from .wave_rows import apply_face_to_wave_rows, compiled, from_real_rows, padded, wave_chunks
 
@@ -160,7 +163,7 @@ def _projected_program(mesh, plan, block: int, paired: bool, r_super_cap: int):
         out, _ = lax.scan(add, jnp.zeros((N_ROWS, n_r)), tuple(cut(a) for a in (f, *y)))
         inverse = jnp.where(coulomb > 0.0, 1.0 / jnp.where(coulomb > 0.0, coulomb, 1.0), 0.0)
         rank = jnp.sum((f.real**2 + f.imag**2) * inverse[None])
-        return lax.psum(out, ("x", "y")), lax.psum(rank, ("x", "y"))
+        return ordered_psum((out, rank), ("x", "y"))
 
     rep = P()
     return compiled(mesh, local, (_BY_ROW, rep, rep, _FACE, rep, rep), (rep, rep))
@@ -216,20 +219,20 @@ def _whole_program(plan):
 @lru_cache(maxsize=4)
 def _whole_tables_program(grid: tuple):
     """Convolution of the kernels with the occupied densities: tables ``(9, n_r)``."""
-    n_r = int(np.prod(grid))
+    full, n_r = SphereBoxPlan.full(grid), int(np.prod(grid))
 
     def run(kernels, density):
         def forward(x):
-            return jnp.fft.fftn(x.reshape(*x.shape[:-1], *grid), axes=(-3, -2, -1), norm="forward")
+            return full.rbox_to_compact(x.reshape(-1, *grid) + 0j, norm="forward")
 
         k_g = forward(kernels)
-        d_g = forward(density + 0j)
+        d_g = forward(density)
         back = jnp.concatenate([
             k_g[:2] * d_g[:1],
             (k_g[2] * d_g[0] + sum((1.0 if a == b else 2.0) * k_g[9 + i] * d_g[1 + i]
                                    for i, (a, b) in enumerate(_PAIRS)))[None],
             k_g[3:9] * d_g[:1]])
-        return jnp.fft.ifftn(back, axes=(-3, -2, -1), norm="forward").real.reshape(N_ROWS, n_r)
+        return full.compact_to_rbox(back, norm="forward").real.reshape(N_ROWS, n_r)
 
     return jax.jit(run)
 

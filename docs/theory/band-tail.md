@@ -367,9 +367,11 @@ their difference is analytic outside of the cut and falls off like $z^{-5}$; it 
 imaginary frequencies of the common poles by interpolation in $r=(\sqrt{z+a}-\sqrt{z+b})/(\sqrt{z+a}+\sqrt{z+b})$ and
 added to $K_t$ (`band_tail_algebra.response_change`).
 
-Both bounds need accurate moments. For long waves $M_3$ and $M_4$ are small differences of large terms, so the
-atomic matrices of section 2 are built with the tolerance $10^{-5}$ instead of $10^{-3}$, and projector
-spheres that would meet their periodic images are treated in a multiple of the cell instead of being cut.
+Both bounds need accurate moments. For long waves $M_3$ and $M_4$ are small differences of large terms, so
+the atomic matrices of section 2 are built more carefully than for four moments: the tolerance of their basis is
+$10^{-5}$ instead of $10^{-3}$, the basis always contains the polynomials up to degree 6, which represent long waves
+inside a sphere, and the projector spheres reach 5 instead of 8/3 wavelengths beyond the core. A sphere that is
+wider than the cell is built in a multiple of it and then holds grid points more than once.
 
 ### 5c One exact product {#exact}
 

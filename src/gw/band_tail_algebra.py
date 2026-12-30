@@ -799,12 +799,13 @@ def common_pole_samples(ops: DenseOps, weak, kernel_change, stored) -> list:
     return samples
 
 
-def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float = 1.0,
+def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float | None = None,
                reach: tuple | None = None) -> dict:
     """``operands`` = ``h_sub, h_inv, weak, change (2), b`` and optional ``window`` (4) or ``trials`` (8, 6).
 
-    With a window of 5 the electrons get the mean of the lower and the upper bound
-    (:func:`upper_moments`); ``pull`` and ``low`` then have five matrices.  With ``reach`` the
+    With ``first``, the lowest energy of the omitted electrons over the edge, the window has 5 matrices and
+    the electrons get the mean of the lower and the upper bound (:func:`upper_moments`); ``pull`` and
+    ``low`` then have five matrices.  With ``reach`` the
     interactions of :mod:`gw.band_tail_exact` follow, ``dressed`` and ``between``.
 
     ``b`` ``(q, n, m)`` with ``poles2`` ``(q, m)`` (Ry^2) is the W model.  ``residues[k]`` belongs
@@ -841,7 +842,7 @@ def pole_stage(ops: DenseOps, operands, poles2, *, edge: float, first: float = 1
         return res if isinstance(scale, float) and scale == 1.0 else ops.lin((scale, res))
 
     pull, low = [], []
-    window = list(tail_ops) if len(tail_ops) == 5 else None
+    window = list(tail_ops) if first is not None and len(tail_ops) == 5 else None
     tail_ops = tail_ops[:4] if window is not None else tail_ops
     if tail_ops:
         if len(tail_ops) == 4:

@@ -1063,12 +1063,17 @@ def _finish_first_stage_group(
     return group
 
 
+def _fifth(crystal):
+    """The fifth closure moment (:class:`gw.band_tail_fifth.FifthMoment`), ``None`` with four."""
+    return getattr(crystal, "fifth", None)
+
+
 def _first_stage(rows, tail: BandTail, fields: Potentials, coulomb, stored, levels, meta, sym, lap,
                  *, whole: bool, left_out_all: list[int], stored4=None) -> _Group:
     """Frame, closure moments and static response of one group; ``V~`` goes to the store."""
     from common.q_store import slice_q_span
     mesh, line = fields.mesh, tail.n_external > 0
-    group, parts, fifth, parts4 = _Group(rows), [], fields.crystal.fifth, []
+    group, parts, fifth, parts4 = _Group(rows), [], _fifth(getattr(fields, "crystal", None)), []
     v = coulomb.get_device(*group.span, mesh_xy=mesh)
     fixed = [fields.fixed(iq) and bool(r)
              for iq, r in zip(rows, algebra.real_matrices(v, mesh, _REAL_TOL))]
@@ -1605,7 +1610,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                         stored = _stored_moments(
                             wfns, meta, config, levels, qids, mesh_xy, available_device_bytes=avail_stored,
                         )
-                        if crystal.fifth is not None:
+                        if _fifth(crystal) is not None:
                             from .band_tail_fifth import stored_moment
                             stored4 = stored_moment(
                                 wfns, meta, config, levels, qids, mesh_xy,
@@ -1689,7 +1694,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                     if prebuilt is None:
                         tail.groups.append(_first_stage(
                             rows_g, tail, fields, coulomb, stored, levels,
-                            meta, sym, lap, whole=width > 1, left_out_all=left_out_all, stored4=stored4))
+                            meta, sym, lap, whole=width > 1, left_out_all=left_out_all,
+                            **({} if stored4 is None else dict(stored4=stored4))))
                     else:
                         tail.groups.append(_first_stage_prebuilt(
                             rows_g, tail, prebuilt, fields, coulomb, stored, levels,
@@ -1698,7 +1704,7 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 if tail.outside is not None:
                     tail.outside, receipt["outside"] = tail.outside.finish()
                     lap("outside of the space", tail.outside)
-                if crystal is not None and crystal.fifth is not None:
+                if _fifth(crystal) is not None:
                     crystal.fifth.drop_tables()
                 if stored4 is not None:
                     stored4.release()
@@ -1818,7 +1824,7 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
         )
         avail_finish = _remaining_hbm(mesh_xy, wfns, tail.crystal if line else None, extra_bytes=acc_bytes)
         cum_host, dev_left = _live_tail_parked_host_bytes(tail, mesh_xy), avail_finish
-        fifth = tail.crystal.fifth if line else None
+        fifth = _fifth(tail.crystal) if line else None
         n_low = 0 if not line else (4 if fifth is None else 5)
         for count, waits, target in ((len(COMMON_POLES), True, tail.residues), (n_low, False, low)):
             for _ in range(count):
@@ -1865,7 +1871,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         out = algebra.run_stage(
                             algebra.pole_stage, mesh_xy, operands, poles2,
                             whole=tail.receipt["q_per_group"] > 1, edge=tail.edge_ry,
-                            first=float(tail.first), **({} if exact is None else dict(reach=exact.reach)))
+                            **({} if fifth is None else dict(first=float(tail.first))),
+                            **({} if exact is None else dict(reach=exact.reach)))
                         release_spill_tree(to_release)
                         del operands, to_release, held, b
                         _refuse_unsound(mesh_xy, out)

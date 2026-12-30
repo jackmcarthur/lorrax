@@ -1370,9 +1370,12 @@ def expand_orbital_set_g_to_rbox_program(mesh, g_grid: S2ZetaGrid, alias_free: b
 
 def _finalize_sets_g_local(
     th_g, kernels_own, atoms_t, g_tables, long_waves, *,
-    g_grid: S2ZetaGrid, n_sets: int, has_atoms: bool, alias_free: bool, cell_all=None,
+    g_grid: S2ZetaGrid, n_sets: int, has_atoms: bool, alias_free: bool, cell_all=None, repeats: bool = False,
 ):
-    """Shared Arch P-G body: optional own-atom scatter -> ``constant_field_rows_g_local`` -> compress."""
+    """Shared Arch P-G body: optional own-atom scatter -> ``constant_field_rows_g_local`` -> compress.
+
+    ``repeats``: a sphere may hold a grid point more than once.
+    """
     atom_c_g_all = None
     if has_atoms:
         idx_own, bas_own, cnt_own = atoms_t
@@ -1385,7 +1388,7 @@ def _finalize_sets_g_local(
 
         def _add_atom(buf, a_i):
             idx_a = jnp.where(s_arange < cnt_own[a_i], idx_own[a_i], jnp.int32(n_r))
-            return buf.at[:, idx_a].add(sp_flat[:, a_i, :], mode="drop", unique_indices=True), None
+            return buf.at[:, idx_a].add(sp_flat[:, a_i, :], mode="drop", unique_indices=not repeats), None
 
         atom_r, _ = lax.scan(
             _add_atom, jnp.zeros((n_sets * 3, n_r), dtype=jnp.float64),
@@ -1428,7 +1431,7 @@ def _finalize_sets_g_local(
 @lru_cache(maxsize=16)
 def _compress_theta_to_sets_g_program(
     mesh, g_grid: S2ZetaGrid, n_sets: int, has_atoms: bool, alias_free: bool,
-    theta_is_g: bool, theta_compressed: bool = False,
+    theta_is_g: bool, theta_compressed: bool = False, repeats: bool = False,
 ):
     """Build compressed :class:`OrbitalSetG`s from R-space or already-sharded G-space ``theta``."""
     plan_2z, grid_t, n_r, p_y = g_grid.sphere_plan_2z, g_grid.grid, g_grid.n_r, int(mesh.shape["y"])
@@ -1461,7 +1464,8 @@ def _compress_theta_to_sets_g_program(
 
         return _finalize_sets_g_local(
             th_g, kernels_own, atoms_t, g_tables, long_waves,
-            g_grid=g_grid, n_sets=n_sets, has_atoms=has_atoms, alias_free=alias_free, cell_all=cell_all)
+            g_grid=g_grid, n_sets=n_sets, has_atoms=has_atoms, alias_free=alias_free, cell_all=cell_all,
+            repeats=repeats)
 
     th_spec = (
         (P(("x", "y"), None, None) if theta_compressed else P(("x", "y"), None, None, None))
@@ -1478,9 +1482,12 @@ def build_orbital_sets_g(
     theta_r_or_g, kernels_own_or_all, atoms: ShardedAtoms | None,
     g_grid: S2ZetaGrid, g_tables: S2ZetaDeviceTables, *,
     mesh, long_waves: float, alias_free: bool = False,
-    theta_is_g: bool = False, kernels_sharded: bool = False,
+    theta_is_g: bool = False, kernels_sharded: bool = False, repeats: bool = False,
 ) -> list[OrbitalSetG]:
-    """Build Arch P-G :class:`OrbitalSetG` list with sharded ``theta_G`` and ``kernel``."""
+    """Build Arch P-G :class:`OrbitalSetG` list with sharded ``theta_G`` and ``kernel``.
+
+    ``repeats``: the spheres are wider than the cell allows without holding a grid point twice.
+    """
     from common.collectives import device_put_process_local, device_put_process_local_cached
     rep = NamedSharding(mesh, P())
     n_sets = int(theta_r_or_g.shape[1] if theta_is_g else theta_r_or_g.shape[0])
@@ -1508,7 +1515,8 @@ def build_orbital_sets_g(
         else device_put_process_local(np.asarray(theta_r_or_g, dtype=np.float64), rep)
     )
     prog = _compress_theta_to_sets_g_program(
-        mesh, g_grid, n_sets, has_atoms, bool(alias_free), bool(theta_is_g), theta_compressed)
+        mesh, g_grid, n_sets, has_atoms, bool(alias_free), bool(theta_is_g), theta_compressed,
+        **(dict(repeats=True) if repeats else {}))
     thetas_g, co0s_g = prog(theta_in, k_sh, atoms_t, g_tables, lw_rep)
     return [OrbitalSetG(thetas_g[i], co0s_g[i], k_per_set[i], g_tables, g_grid, bool(alias_free))
             for i in range(n_sets)]

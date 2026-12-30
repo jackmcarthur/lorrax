@@ -1271,10 +1271,52 @@ def _lu_graded_range_basis(v, om):
     return jnp.where(live_col[..., None, :], q_v, 0.0), live_col, bad_v
 
 
+#: Powers of :func:`long_waves` ``(i, j, k)`` with ``i + j + k <= 6``.  A wave of 1 Ry has a phase of 5 at
+#: the surface of a sphere of 5 bohr, and polynomials of degree 6 represent it to a few per cent; the
+#: error enters squared.
+_LONG_POWERS = np.array([(i, j, k) for i in range(7) for j in range(7 - i) for k in range(7 - i - j)])
+N_LONG = len(_LONG_POWERS)
+
+
+def long_waves(position, b):
+    """Orthonormal polynomials on the points of a sphere: ``(a, n_s, N_LONG)``.
+
+    For long waves ``M_3`` and ``M_4`` are small differences of large terms, and what a compressed kernel
+    leaves out is not small against them.  With these functions in its basis long waves miss nothing.
+    ``position`` ``(a, n_s, 3)``, ``b`` ``(a, x, n_s)`` vanishes on padded points.
+    """
+    from distrib_la import batched_chol_qr2
+    on = jnp.any(b != 0.0, axis=1)[..., None]
+    count = jnp.maximum(jnp.sum(on, axis=1, keepdims=True), 1)
+    x = jnp.where(on, position - jnp.sum(jnp.where(on, position, 0.0), axis=1, keepdims=True) / count, 0.0)
+    x = x / jnp.maximum(jnp.max(jnp.abs(x), axis=1, keepdims=True), 1.0e-30)
+    p = [jnp.ones_like(x), x]                                                         # Legendre
+    for n in range(1, int(_LONG_POWERS.max())):
+        p.append(((2 * n + 1) * x * p[n] - n * p[n - 1]) / (n + 1))
+    p = jnp.stack(p)
+    i, j, k = _LONG_POWERS.T
+    out = jnp.moveaxis(p[i, ..., 0] * p[j, ..., 1] * p[k, ..., 2], 0, -1) * on
+    live = jnp.any(on, axis=1, keepdims=True)                                         # not a padded slot
+    unit = jnp.eye(out.shape[1], N_LONG, dtype=out.dtype)
+    return jnp.where(live, batched_chol_qr2(jnp.where(live, out, unit), return_r=False), 0.0)
+
+
+def kept_first(gram, inside, above: float):
+    """``gram`` ``(..., k, k)`` split into the space of the orthonormal columns ``inside``, at ``above``, and the rest."""
+    back = jnp.swapaxes(inside, -1, -2)
+    left = gram @ inside
+    middle = back @ left
+    return (gram - left @ back - inside @ jnp.swapaxes(left, -1, -2)
+            + inside @ (middle + above * jnp.eye(middle.shape[-1], dtype=gram.dtype)) @ back)
+
+
 def _rayleigh_ritz_and_residual(
-    q_live, small_all, live_col, bad_v, kv_test, rank: int, *, fold_all=None, h_test_m=None,
+    q_live, small_all, live_col, bad_v, kv_test, rank: int, *, fold_all=None, h_test_m=None, exact=None,
 ):
-    """Non-dilationary single-``eigh_local`` Rayleigh-Ritz on ``q_live`` + test-probe residual."""
+    """Non-dilationary single-``eigh_local`` Rayleigh-Ritz on ``q_live`` + test-probe residual.
+
+    ``exact`` ``(a, n_s, N_LONG)``: functions the basis has to keep.
+    """
     from distrib_la import eigh_local
 
     a_cnt, k_v = int(q_live.shape[0]), int(q_live.shape[2])
@@ -1286,6 +1328,9 @@ def _rayleigh_ritz_and_residual(
     size = jnp.sqrt(jnp.sum(small_all ** 2, axis=(-2, -1), keepdims=True))
     k_norm = (small_all / jnp.where(size > 0.0, size, 1.0)).reshape(a_cnt, -1, k_v, k_v)
     gram_k = jnp.sum(jnp.matmul(k_norm, k_norm), axis=1)
+    if exact is not None:
+        # Each of the normalized matrices adds at most 1 to an eigenvalue.
+        gram_k = kept_first(gram_k, jnp.matmul(jnp.swapaxes(q_live, -1, -2), exact), 2.0 * k_norm.shape[1])
     # Distinct negative sentinels on decoupled inactive (~live_col) slots prevent nullspace mixing.
     sentinel = -(1.0 + jnp.arange(k_v, dtype=gram_k.dtype) / float(max(k_v, 1)))
     gram_safe = jnp.where((~live_col)[..., :, None] & jnp.eye(k_v, dtype=jnp.bool_),
@@ -1297,6 +1342,8 @@ def _rayleigh_ritz_and_residual(
         ev_all, u_all = eigh_local(gram_safe)
     ev_k = ev_all[..., ::-1][..., :keep]
     ev_k = jnp.where((ev_k < 0.0) & jnp.isfinite(ev_k), 0.0, ev_k)
+    if exact is not None and keep > N_LONG:
+        ev_k = jnp.minimum(ev_k, ev_k[..., N_LONG: N_LONG + 1])          # the largest one of the rest
     u_k = u_all[..., ::-1][..., :keep]
     basis_out = jnp.matmul(q_live, u_k)
     kernel_out = jnp.einsum("ear,epkab,ebq->epkrq", u_k, small_all, u_k)
@@ -1329,14 +1376,19 @@ def _rayleigh_ritz_and_residual(
 
 def _atom_kernel_body(
     phi, g, w, shift, b, c, n_r,
-    *, n_local: int, n_probe: int, rank: int, phi_is_weighted: bool = False, w_env=None,
+    *, n_local: int, n_probe: int, rank: int, phi_is_weighted: bool = False, w_env=None, position=None,
 ):
-    """Pure traced body of :func:`_atom_kernel_program` and :func:`_sphere_tier_batched_program`."""
+    """Pure traced body of :func:`_atom_kernel_program` and :func:`_sphere_tier_batched_program`.
+
+    With ``position`` the basis contains :func:`long_waves`.
+    """
     batched = (phi.ndim == 3)
     if not batched:
         phi, g, b, c = phi[None], g[None], b[None], c[None]
         if w_env is not None:
             w_env = w_env[None]
+        if position is not None:
+            position = position[None]
     a_cnt, n_s = int(phi.shape[0]), int(phi.shape[-1])
     n_b, n_sets = int(b.shape[1]), int(w.shape[0])
     n_pow = max(int(n_probe), math.ceil((int(rank) + 48) / (3 * max(1, n_sets))))
@@ -1358,6 +1410,10 @@ def _atom_kernel_body(
     h = jnp.moveaxis(h1 / jnp.where(size > 0.0, size, 1.0), (3, 4), (1, 2)).reshape(a_cnt, m_dim, -1)
 
     v = jnp.matmul(f_t, h)
+    exact = None if position is None else long_waves(position, b)
+    if exact is not None:
+        size = jnp.sqrt(jnp.max(jnp.sum(v * v, axis=1, keepdims=True), axis=2, keepdims=True))
+        v = jnp.concatenate([v, exact * size], axis=-1)
     n_cols = int(v.shape[-1])
     k_v = min(n_s, n_cols)
     om = jax.random.normal(jax.random.fold_in(probe_key, 1), (n_cols, k_v), v.dtype)
@@ -1373,7 +1429,7 @@ def _atom_kernel_body(
     kv_test = jnp.matmul(f_t[:, None], h_test_m)
 
     basis_out, kernel_out, ev_out, kernel_err, fold_2d = _rayleigh_ritz_and_residual(
-        q_live, small_all, live_col, bad_v, kv_test, rank, fold_all=fold_all, h_test_m=h_test_m)
+        q_live, small_all, live_col, bad_v, kv_test, rank, fold_all=fold_all, h_test_m=h_test_m, exact=exact)
     fold_out = fold_2d.reshape(a_cnt, n_local, n_b, int(rank))
     res = dict(basis=basis_out, kernel=kernel_out, weight=ev_out, fold=fold_out, kernel_err=kernel_err)
     return res if batched else {k: val[0] for k, val in res.items()}
@@ -1382,9 +1438,9 @@ def _atom_kernel_body(
 @lru_cache(maxsize=8)
 def _atom_kernel_program(n_local: int, n_probe: int, rank: int, phi_is_weighted: bool = False):
     """``K_kappa`` of one atom (2D ``phi``) or ``a_batch`` atoms (3D ``phi``) from ``g``."""
-    return jax.jit(lambda phi, g, w, shift, b, c, n_r: _atom_kernel_body(
+    return jax.jit(lambda phi, g, w, shift, b, c, n_r, position=None: _atom_kernel_body(
         phi, g, w, shift, b, c, n_r,
-        n_local=n_local, n_probe=n_probe, rank=rank, phi_is_weighted=phi_is_weighted))
+        n_local=n_local, n_probe=n_probe, rank=rank, phi_is_weighted=phi_is_weighted, position=position))
 
 
 @dataclass(frozen=True)
@@ -1434,7 +1490,7 @@ def _sphere_tier_metrics_program():
 
 @lru_cache(maxsize=16)
 def _sphere_tier_batched_program(
-    n_local: int, n_probe: int, rank: int, real_gamma: bool, with_metrics: bool,
+    n_local: int, n_probe: int, rank: int, real_gamma: bool, with_metrics: bool, keep_long: bool = False,
 ):
     """Single-JIT fused local orbital compression + atom kernel (+ tier metrics when 1 batch)."""
     def _core(*args):
@@ -1443,7 +1499,8 @@ def _sphere_tier_batched_program(
             u_b, pos_b, kc, ko, wb, oi, b_b, un, key, n_local=n_local, real_gamma=real_gamma)
         out = _atom_kernel_body(
             tp, g_b, w, sh, b_b, c_b, nr,
-            n_local=n_local, n_probe=n_probe, rank=rank, phi_is_weighted=True, w_env=w_env)
+            n_local=n_local, n_probe=n_probe, rank=rank, phi_is_weighted=True, w_env=w_env,
+            position=pos_b if keep_long else None)
         return out, g_b, lo_b
 
     if with_metrics:
@@ -2076,6 +2133,7 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
     local_key = jax.random.split(jax.random.key(7), 2)[0]
     pos_all_dev, live_mask_dev = jnp.asarray(ctx.pos_padded_np), jnp.asarray(ctx.live_own)
     tol_dev, n_sets = jnp.asarray(float(ctx.tol), jnp.float64), int(ctx.weights.shape[0])
+    more = dict(keep_long=True) if ctx.keep_long else {}
 
     def _step(sizes):
         n_local, n_probe, rank = sizes
@@ -2092,14 +2150,14 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
             if a_batch >= ctx.n_own:
                 u_b, drop_u = _stage_u_slice(ctx.u, 0, ctx.n_own, ctx.pad_s, ctx.u_is_dev)
                 basis_d, kernel_d, fold_d, g_d, metrics_d = _sphere_tier_batched_program(
-                    n_local, n_probe, rank, ctx.real_gamma, True)(
+                    n_local, n_probe, rank, ctx.real_gamma, True, **more)(
                     u_b, pos_all_dev, k_crys_dev, k_of_dev, w_basis_dev, orb_ids_dev,
                     ctx.b_all_dev, ctx.c_all_dev, w_dev, shift_dev, n_r_dev, unit_dev,
                     local_key, live_mask_dev, tol_dev)
                 if drop_u and isinstance(u_b, jax.Array) and not u_b.is_deleted():
                     u_b.delete()
             else:
-                batch_fn = _sphere_tier_batched_program(n_local, n_probe, rank, ctx.real_gamma, False)
+                batch_fn = _sphere_tier_batched_program(n_local, n_probe, rank, ctx.real_gamma, False, **more)
                 acc = [[] for _ in range(7)]
                 for lo, hi, skip in _equal_chunks(ctx.n_own, a_batch):
                     u_b, drop_u = _stage_u_slice(ctx.u, lo, hi, ctx.pad_s, ctx.u_is_dev)
@@ -2118,8 +2176,8 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
             tp_l, g_l, lo_l = _stream_local_own_atoms(
                 ctx.u, pos_all_dev, k_crys_dev, ctx.k_of_np, ctx.w_basis, ctx.orb_ids, ctx.b_all_dev,
                 float(ctx.unit), local_key, n_local=n_local, block=ctx.block, n_s=ctx.n_s, n_own=ctx.n_own)
-            outs_a = [kernel_fn(tp_l[a], g_l[a], w_dev, shift_dev, ctx.b_all_dev[a], ctx.c_all_dev[a], n_r_dev)
-                      for a in range(ctx.n_own)]
+            outs_a = [kernel_fn(tp_l[a], g_l[a], w_dev, shift_dev, ctx.b_all_dev[a], ctx.c_all_dev[a], n_r_dev,
+                                pos_all_dev[a] if ctx.keep_long else None) for a in range(ctx.n_own)]
             basis_d, kernel_d, weight_d, fold_d, kerr_d = (
                 jnp.stack([o[k] for o in outs_a], axis=0)
                 for k in ("basis", "kernel", "weight", "fold", "kernel_err"))
@@ -2170,8 +2228,11 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
 def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: float, weights,
                    n_s: int, unit: float = 1.0, tol: float = 1.0e-6, reduce=None, gather=None,
                    gather_device=None, band_of=None, gathered_index_pos=None, mesh=None,
-                   sym_spheres=None, orbits=None):
-    """``K_kappa`` of every atom for each orbital set, and what single states need."""
+                   sym_spheres=None, orbits=None, keep_long: bool = False):
+    """``K_kappa`` of every atom for each orbital set, and what single states need.
+
+    ``keep_long``: the bases contain :func:`long_waves` (not for symmetry orbits of atoms).
+    """
     from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, TILE_BYTES, static_cap_bytes, tile_units
 
     if not isinstance(atoms, OwnAtoms):
@@ -2264,7 +2325,10 @@ def sphere_kernels(orbitals, atoms: OwnAtoms, *, n_atoms: int, n_r: int, e_ref: 
         real_gamma=bool(u_is_real and float(np.max(np.abs(k_crys_np))) == 0.0),
         single_chunk=(block >= n_i), block=block, elem_bytes=elem_bytes, dev_cap=dev_cap,
         mesh=mesh, gather_device=gather_device, gathered_index_pos=gathered_index_pos,
+        keep_long=bool(keep_long),
     )
+    if keep_long and use_wyckoff:
+        raise ValueError("sphere_kernels: keep_long works atom by atom, without symmetry orbits")
     try:
         basis_out, kernels_out, idx_g, pos_g, fold_dev, g_loc, g_owner, c_states_dev, left_out = (
             _sphere_kernels_wyckoff(ctx, sym_spheres, orbits) if use_wyckoff else
