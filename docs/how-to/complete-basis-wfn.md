@@ -39,10 +39,10 @@ with gradients kept on the density sphere $|G|^2 \le E_\mathrm{rho}$.
 
 ## Requirements
 
-- **Patched `jax_xc`.** `psp.xc` imports `jax_xc` for PBE. The sealed runtime
-  has no `jax_xc`, so `psp.run_dense_h` and `psp.run_nscf` need the
-  patched install of `config/xc/README.md` on the
-  import path.
+- **Patched `jax_xc`, for a magnetic run only.** `psp.xc` evaluates nonmagnetic
+  PBE itself. The spin-polarized PBE of a magnetic run
+  (`--nc-gga-branch general`) imports `jax_xc`, which the sealed runtime does
+  not have: put the patched install of `config/xc/README.md` on the import path.
 - **Inputs.** The QE `.save` with `charge-density.hdf5`, the UPF files the QE
   run used, and the source `WFN.h5` of the same run.
 

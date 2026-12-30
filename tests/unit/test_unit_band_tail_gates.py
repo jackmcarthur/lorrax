@@ -1251,7 +1251,10 @@ def test_band_tail_host_hold_and_stage2_acc_cleanup(tmp_path, monkeypatch):
     assert holds[-1] == ("band tail", 0.0)
     res_store2.release()
 
-    # 2. finish_band_tail accounts for acc in _remaining_hbm and releases acc on exception.
+    # 2. finish_band_tail prices acc analytically via BAND_TAIL_ACC_FIELDS, defers crystal/acc on early
+    #    validation failure, and releases acc on post-allocation exception.
+    from gw.stage_inventory import BAND_TAIL_ACC_FIELDS
+
     acc_leaf = jax.device_put(jnp.zeros((1, 106, 8), dtype=jnp.float64), NamedSharding(mesh, P(("x", "y"))))
     op = QirrOperator.whole_zone(np.zeros((1, 2, 2), dtype=np.complex128))
     wedge_no_vals = op.with_values(np.zeros((1, 2, 2), dtype=np.complex128))
@@ -1270,6 +1273,12 @@ def test_band_tail_host_hold_and_stage2_acc_cleanup(tmp_path, monkeypatch):
         lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("validate boom")),
     )
     crystal_released = []
+    empty_pull_calls = []
+
+    def _make_empty_pull():
+        empty_pull_calls.append(True)
+        return (acc_leaf,)
+
     tail2 = band_tail.BandTail(
         edge_ry=1.0,
         wedge=wedge_no_vals,
@@ -1278,7 +1287,7 @@ def test_band_tail_host_hold_and_stage2_acc_cleanup(tmp_path, monkeypatch):
             to_device=lambda _m: None,
             release=lambda: crystal_released.append(True),
         ),
-        potentials=NS(empty_pull=lambda: (acc_leaf,), close=lambda: None),
+        potentials=NS(empty_pull=_make_empty_pull, close=lambda: None),
     )
     meta = NS(mu_basis=NS(n_packed=2), tangential_capacity=None)
     with pytest.raises(RuntimeError, match="validate boom"):
@@ -1286,9 +1295,42 @@ def test_band_tail_host_hold_and_stage2_acc_cleanup(tmp_path, monkeypatch):
             tail2, {"path": "fake.h5", "identity": {}}, wfns=None, meta=meta,
             config=None, sym=None, mesh_xy=mesh,
         )
-    assert seen_extra == [float(106 * 8 * 8)]
-    assert acc_leaf.is_deleted() is True
+    assert seen_extra == [float(BAND_TAIL_ACC_FIELDS * 8 * int(np.prod((4, 4, 4))))]
+    assert empty_pull_calls == []
     assert crystal_released == [True]
+    assert holds[-1] == ("band tail", 0.0)
+
+    # 2b. Once _ensure_pull_crystal allocates acc, any downstream exception MUST delete acc_leaf!
+    class _NoopModelIO:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    tail3 = band_tail.BandTail(
+        edge_ry=1.0,
+        wedge=wedge_no_vals,
+        crystal=NS(
+            grid=(4, 4, 4),
+            to_device=lambda _m: None,
+            release=lambda: crystal_released.append(True),
+        ),
+        potentials=NS(empty_pull=_make_empty_pull, close=lambda: None),
+    )
+    monkeypatch.setattr("file_io.tangential_store.validate_tangential_model", lambda *_a, **_k: {})
+    monkeypatch.setattr("file_io.tangential_store.open_tangential_model", lambda *_a, **_k: _NoopModelIO())
+    monkeypatch.setattr(
+        "gw.band_tail_electrons.internal_electron_sigma",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("sigma boom")),
+    )
+    with pytest.raises(RuntimeError, match="sigma boom"):
+        band_tail.finish_band_tail(
+            tail3, {"path": "fake.h5", "identity": {}}, wfns=None, meta=meta,
+            config=None, sym=None, mesh_xy=mesh,
+        )
+    assert empty_pull_calls == [True]
+    assert acc_leaf.is_deleted() is True
     assert holds[-1] == ("band tail", 0.0)
 
 

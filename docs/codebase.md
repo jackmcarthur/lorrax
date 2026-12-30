@@ -156,6 +156,7 @@ rest of `runtime` (including `runtime.tiles`) is L3.
 | `restart_q_storage.py` | Stores the producer's q parents and the record that authenticates their unfold. |
 | `restart_state.py` | Structured GW restart state machine, requested-output reconciliation, and rank-0 metadata checklist. |
 | `sc_iteration.py` | Runs one self-consistent iteration map. |
+| `start_levels.py` | Filled levels of the DFT start at another energy in $G$ and $W$ (`level_shift`). |
 | `sc_report.py` | Self-consistent loop main-log formatting: map rows and convergence table. |
 | `sc_state_identity.py` | Map-0 QP identities from multiplet-projector overlaps. |
 | `scissor.py` | Applies and reports scissor corrections. |
@@ -351,6 +352,7 @@ The BSE contract is [BSE](architecture/bse.md); this table only says where each 
 | `exchange_path.py` | Exchange tiles V_Q along an exciton momentum path. |
 | `exciton_bands.py` | Finite-momentum exciton bands E_S(Q), Tamm–Dancoff or, with `full_bse = true`, the full BSE; `python -m bse.exciton_bands`. |
 | `head_resolvent.py` | The ladder's q = 0 micro-reducible tensor Ξ_ij(z), with matched physical velocity source/readout. |
+| `qp_apart.py` | `python -m bse.qp_apart`: quasiparticle states of the filled and of the empty bands, each kind for itself, for `qp_rotations_file`. |
 | `report_lines.py` | Pure text blocks of the BSE and exciton-band main logs: facts in, lines out. |
 | `vq_interp.py` | Arbitrary-Q bare-exchange tile V_Q. |
 | `w_ladder.py` | Ladder-corrected W_BSE(z) for `screening_diagrams = w_bse`. |
@@ -407,7 +409,7 @@ A namespace package (no `__init__.py`).
 | `run_dense_h.py` | The complete-basis WFN: dense $H_k$, full eigh, every band ([complete-basis WFN](how-to/complete-basis-wfn.md)). |
 | `run_nscf.py` | NSCF driver: Davidson eigenstates and pseudobands → `WFN.h5`. |
 | `run_sternheimer.py` | Insulating Sternheimer driver for the $G = 0$ source column $\chi_{G'0}(q, 0)$. |
-| `scf_potential.py` | Builds the self-consistent DFT potential. |
+| `scf_potential.py` | Builds the self-consistent DFT potential, and the ionic potential of `kin_ion` with the xc of the core charge (`nlcc`). |
 | `species.py` | Radial data from UPF files. |
 | `vnl_ops.py` | The nonlocal pseudopotential operator and its analytic k derivative. |
 | `xc.py` | Exchange–correlation potentials by automatic differentiation. |

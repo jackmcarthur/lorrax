@@ -249,7 +249,7 @@ def test_balanced_chunk_zero_remainder_and_compile_count_reduction(cpu_mesh_2x2,
         g_s=2.0, q_weight=np.array([1.0]), levels=NS(n_stored=n_b), even=True,
         device_budget=1e9, fields=fields_dev, frame=NS(all_q=lambda row: frame_dev),
         potentials=NS(q=spheres.k_crys, g=np.moveaxis(spheres.g, 1, 2), live=spheres.live),
-        lap=lambda *_a, **_kw: None,
+        lap=lambda *_a, **_kw: None, receipt={},
     )
     sb = bands.StoredBands(prep)
     # Force multi-chunk execution: per_rank = 16 // 4 = 4, room = 2, self.chunk = 1 -> raw_chunk = 2 -> chunk = 2 (2x2)!
@@ -320,7 +320,7 @@ def test_balanced_chunk_zero_remainder_and_compile_count_reduction(cpu_mesh_2x2,
 
             mp.setattr(sb, "act", _spy_act)
             field_stub = NS(
-                v_xc=lambda: np.zeros(4),
+                v_xc=lambda: np.zeros(4), replaced=lambda: np.zeros(4), ground=(np.zeros(4),), missing=0.0,
                 on=lambda v, orb: jnp.zeros_like(orb.rows),
                 volume_element=1.0,
             )

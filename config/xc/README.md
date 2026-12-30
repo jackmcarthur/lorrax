@@ -1,6 +1,8 @@
 # JAX XC compatibility
 
-`psp.xc` consumes sail-sg/jax_xc's generated libxc kernels. The published
+`psp.xc` evaluates nonmagnetic PBE itself and needs no extra package for it.
+For the spin-polarized PBE of a magnetic run (`psp.run_dense_h`) it consumes
+sail-sg/jax_xc's generated libxc kernels. The published
 `jax-xc==0.0.11` wheel eagerly imports experimental/autofd, which uses JAX
 internals removed before the supported JAX 0.12 series (0.9+). Until upstream fixes
 that import boundary, validation requires this explicit, bounded installation

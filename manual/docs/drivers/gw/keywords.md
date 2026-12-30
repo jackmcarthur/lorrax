@@ -95,6 +95,9 @@ Completes $\chi^0$ and $W$ with the bands above `number_bands_chi` using four Ko
 ### `[gw] sigma_band_tail` {: .kw data-type="bool" data-default="false" #sigma_band_tail }
 Closes $\Sigma^c$'s own empty-band sum above `number_bands_sigma` with the same four closure moments in place of `band_extrapolation`. Requires `w_band_tail = true` and a $G_q$-closed $\bk$-grid on reduced $\bq$-wedges; refuses when `band_extrapolation = true` is also set explicitly.
 
+### `[gw] nlcc` {: .kw data-type="bool" data-default="true" #nlcc }
+Keeps DFT's exchange–correlation between the valence electrons and the core charge of the pseudopotentials (nonlinear core correction) in `/kin_ion`: $V^{xc}[\rho_{\mathrm{val}}+\rho_{\mathrm{core}}]-V^{xc}[\rho_{\mathrm{val}}]$. Such pseudopotentials do not contain this interaction, and $\Sigma$ sums valence bands only. BerkeleyGW keeps it with `vxc.dat` and drops it with `use_kihdat` (`false` matches the latter). Changes nothing without a core charge; nonmagnetic PBE starts only (others run without it and warn). A `/kin_ion` made with the other setting is refused, or rewritten under `restart = "do_preprocessing"`.
+
 ### `[gw] head_correction` {: .kw data-type='"full" | "off" | path' data-default='"full"' #head_correction }
 $\bq \to 0$ head treatment: `"full"` includes the optical head, wings, and local-field fold; `"off"` disables head corrections; a file path loads a dense-$\bk$ head HDF5 file.
 

@@ -342,7 +342,7 @@ def test_fix3_and_fix1_closure_replicated_vs_sharded_and_nblk_fallback(cpu_mesh_
             mesh=mesh, crystal=crystal, n_q=len(q_list), n_mu=n_mu,
             real=np.array(paired_list, dtype=bool),
             fields=_FakeFields(), potentials=_FakePotentials(),
-            device_budget=float(1 << 30), receipt={},
+            device_budget=float(1 << 30), receipt={}, shift=0.0,
         )
         atom_scales = np.array([1.1, -2.3, 3.7, -4.1, 5.9], dtype=np.float64)
 

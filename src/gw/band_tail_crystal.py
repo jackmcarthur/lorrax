@@ -45,6 +45,9 @@ _EDGE_MIN_EV = 15.0
 #: of the SCF run (Si, SCF on 8^3: 0.0005 Ry on 6^3, 0.004 on 4^3, 0.024 on 2^3).  A local
 #: potential commutes with the fields; an error of it enters only M_3, relative to the edge.
 _HAMILTONIAN_TOL = 0.01
+#: Mean ``|<H - eps>|`` per occupied state (Ry) from which on the user is told that the orbitals do not
+#: belong to the density behind their energies: GW takes its Hartree potential from the orbitals.
+_START_TOL_RY = 2.0e-3
 #: Relative weight the per-atom bases of the nonlocal kernels may drop.
 _KERNEL_TOL = 1.0e-3
 #: External states within this distance of the gap shape the trial functions.
@@ -92,7 +95,9 @@ def read_levels(wfns, wfn, meta, *, n_external: int) -> Levels:
     from ._bank_quadrature import response_weights
     from .degen_average import TOL_DEGENERACY_RY, average_within_degenerate_sets
     from .efermi import band_in_occupation_window
+    from .start_levels import dft_energies
     energy, f, _, _, census = response_weights(wfns, meta)
+    energy = dft_energies(wfn, energy)
     if int(census["band_start"]) != 0:
         raise ValueError(
             f"GATE w_band_tail_bands: got: first band {census['band_start']}; want: 0; why: "
@@ -293,6 +298,7 @@ class ForceGroundCache:
     species_list: list | None = None
     slab: bool = False
     rho_host: np.ndarray | None = None
+    v_loc_host: np.ndarray | None = None
     core_host: np.ndarray | None = None
     core_g_host: np.ndarray | None = None
     has_core: bool = False
@@ -310,6 +316,7 @@ class ForceGroundCache:
         """Drop all host buffers and cached references cleanly."""
         self.species_list = None
         self.rho_host = None
+        self.v_loc_host = None
         self.core_host = None
         self.core_g_host = None
         self.has_core = False
@@ -1453,14 +1460,26 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                 dft_kw["return_core"] = True
             dft_res = build_dft_potentials(wfn, pseudos, here(rho), **dft_kw)
             safe_delete(rho)
+            keep_v_loc = bool(
+                keep_ground_cache
+                and str(getattr(getattr(config, "forces", None), "energy_pseudos", "") or "").strip()
+            )
             if keep_ground_cache and len(dft_res) >= 5:
-                v_scf, _, _, core_dev, core_g_dev = dft_res
+                v_scf, v_loc_dev, _, core_dev, core_g_dev = dft_res
                 has_core = True
+                v_loc_host = np.asarray(v_loc_dev, dtype=np.float64) if keep_v_loc else None
                 core_host = None if core_dev is None else np.asarray(core_dev, dtype=np.float64)
                 core_g_host = None if core_g_dev is None else np.asarray(core_g_dev, dtype=np.complex128)
-                safe_delete(core_dev, core_g_dev)
+                safe_delete(v_loc_dev, core_dev, core_g_dev)
             else:
                 v_scf = dft_res[0]
+                v_loc_dev = dft_res[1] if len(dft_res) > 1 else None
+                v_loc_host = (
+                    np.asarray(v_loc_dev, dtype=np.float64)
+                    if (keep_v_loc and v_loc_dev is not None)
+                    else None
+                )
+                safe_delete(v_loc_dev)
                 has_core = False
                 core_host = core_g_host = None
             if need_spatial_sym:
@@ -1497,6 +1516,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                     species_list=list(species_list),
                     slab=bool(slab),
                     rho_host=rho_host,
+                    v_loc_host=v_loc_host,
                     core_host=core_host,
                     core_g_host=core_g_host,
                     has_core=has_core,
@@ -1630,14 +1650,16 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
                     f"below {2.0 * tol_ry:.2g}; why: the rebuilt DFT Hamiltonian is not the one of the "
                     "WFN: a k grid much coarser than that of the SCF run, another pseudopotential, or +U; "
                     "fix: a denser k grid, the pseudopotentials of the DFT run, or w_band_tail = false.")
-            if abs_residual > tol_ry:
+            if abs_residual > _START_TOL_RY:
                 log.warning(
-                    "per-band <H - eps> residuals exceed tolerance despite small signed mean (cancellation)",
+                    "the orbitals of the WFN do not belong to the density behind their energies",
                     extra=message(
-                        "w_band_tail_hamiltonian_cancellation",
-                        found=("mean |<H - eps>| / RMS", f"{abs_residual:.2e} / {rms_residual:.2e} Ry (mean {residual:.2e} Ry)"),
-                        needs=f"mean |<H - eps>| <= {tol_ry:.2g} Ry",
-                        fix="check that the WFN k-grid, pseudopotentials, and PBE functional match the SCF"))
+                        "w_band_tail_start",
+                        found=("mean |<H - eps>|, RMS",
+                               f"{abs_residual:.2e}, {rms_residual:.2e} Ry (signed mean {residual:.2e} Ry)"),
+                        needs=f"mean |<H - eps>| <= {_START_TOL_RY:.0e} Ry",
+                        fix="iterate the DFT run to self-consistency with this filling and k grid; GW takes its "
+                            "Hartree potential from the orbitals, so single levels can be wrong by far more"))
 
         sets = build_orbital_sets_g(
             table, k_sh, atoms_sh, g_grid, g_tables,

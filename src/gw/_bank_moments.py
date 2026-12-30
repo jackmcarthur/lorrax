@@ -570,14 +570,15 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
 
 
 def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None, n_final=None,
-                        extra_lefts=None):
+                        extra_lefts=None, dft_energy=None):
     """``(1/N_k) sum f_i (E_a - E_i)^kappa`` over ALL stored bands ``a``, kappa = 0..3.
 
     ``left`` ``(n_k, n)`` replaces the occupations ``f`` on the first ``n`` bands (0 above),
     ``n_final`` the number of final bands.  Optional ``extra_lefts`` evaluates additional
     left-weight sets sharing the same final-band mask in ONE fused compiled pass (reusing
     all 4 heavy ``Gu_b`` empty-band Green functions), returning ``(4 * (1 + len(extra_lefts)),
-    nq, mu, mu)``.
+    nq, mu, mu)``.  ``dft_energy`` ``(n_k, n)`` replaces the energies of the lowest ``n`` bands: those of the
+    DFT Hamiltonian, when the sums over ``G`` use others (:mod:`gw.start_levels`).
 
     The occupied bands are among the final states: this is the stored part of a
     completeness sum (:mod:`gw.band_tail`), which knows no Pauli factor.  Returns faces ``X``
@@ -595,6 +596,8 @@ def stored_band_moments(wfns, meta, *, mesh_xy, q_ids, execute, left=None, n_fin
             "GATE band_tail_parent: got: a wavefunction bundle without raw parents; want: the "
             "production charge bundle; why: the stored-band moments use its row-pass kernel; "
             "fix: w_band_tail = false.")
+    if dft_energy is not None:
+        energy = np.concatenate([dft_energy, energy[:, np.shape(dft_energy)[1]:]], axis=1)
     erel = energy - reference
     stored = np.where(f + u > 0.0, 1.0, 0.0)
     if n_final is not None:

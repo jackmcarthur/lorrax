@@ -42,6 +42,102 @@ _KERNEL_TOL = 1.0e-5
 _FIELDS_QSTORE_SHARE = 0.12
 
 
+def _append_states_along_band(arr_loc, mix_win, *, first: int, n_win: int, band_dim: int,
+                              band_axis: str | None, p_band: int):
+    """Append ``sum_{i=first}^{first+n_win-1} mix_win[k, i-first, a] * arr[..., i, ...]`` without replication.
+
+    On a sharded band axis (``layout == "face"``), contracts only the local overlap with
+    ``[first, first + n_win)`` of width ``min(nb_loc, n_win)``, reduces the small ``more``-state
+    output via ``ordered_psum(..., band_axis)``, and realigns ``nb_full + more`` using bounded
+    left-shift ``lax.ppermute`` hops of width ``<= more`` (zero full-band ``all_gather``).
+    """
+    from jax import lax
+    from lxkit import ordered_psum
+
+    nb_loc = int(arr_loc.shape[band_dim])
+    more = int(mix_win.shape[2])
+    if band_axis is None or p_band <= 1:
+        sub = lax.slice_in_dim(arr_loc, first, first + n_win, axis=band_dim)
+        new_all = (
+            jnp.einsum("kia,kism->kasm", mix_win, sub)
+            if band_dim == 1
+            else jnp.einsum("kia,ksmi->ksma", mix_win, sub)
+        )
+        return jnp.concatenate([arr_loc, new_all], axis=band_dim)
+
+    r = lax.axis_index(band_axis)
+    g_lo = r * nb_loc
+    w_loc = min(nb_loc, n_win)
+    ov_lo = jnp.maximum(g_lo, jnp.int32(first))
+    r_start = jnp.clip(ov_lo - g_lo, jnp.int32(0), jnp.int32(nb_loc - w_loc))
+    sub = lax.dynamic_slice_in_dim(arr_loc, r_start, w_loc, axis=band_dim)
+    g_sub = g_lo + r_start + jnp.arange(w_loc, dtype=jnp.int32)
+    rel = g_sub - jnp.int32(first)
+    in_win = (rel >= 0) & (rel < n_win)
+    mix_sub = jnp.take(mix_win, jnp.where(in_win, rel, jnp.int32(n_win)), axis=1, mode="fill", fill_value=0.0)
+    part = (
+        jnp.einsum("kia,kism->kasm", mix_sub, sub)
+        if band_dim == 1
+        else jnp.einsum("kia,ksmi->ksma", mix_sub, sub)
+    )
+    new_all = ordered_psum(part, band_axis)
+
+    nb_full = p_band * nb_loc
+    more_loc = more // p_band
+    l_new = nb_loc + more_loc
+    g_out = r * l_new + jnp.arange(l_new, dtype=jnp.int32)
+    bcast = (None, slice(None), None, None) if band_dim == 1 else (None, None, None, slice(None))
+
+    in_new = g_out >= nb_full
+    new_idx = jnp.where(in_new, g_out - nb_full, jnp.int32(0))
+    out = jnp.where(in_new[bcast], jnp.take(new_all, new_idx, axis=band_dim), jnp.zeros((), dtype=arr_loc.dtype))
+
+    loc_0 = g_out - g_lo
+    in_0 = (loc_0 >= 0) & (loc_0 < nb_loc)
+    out = jnp.where(in_0[bcast], jnp.take(arr_loc, jnp.where(in_0, loc_0, jnp.int32(0)), axis=band_dim), out)
+
+    max_shift = (p_band - 1) * more_loc
+    max_hops = min(p_band - 1, -(-max_shift // nb_loc)) if max_shift > 0 else 0
+    perm = [(i, (i - 1) % p_band) for i in range(p_band)]
+    cur = None
+    for hop in range(1, max_hops + 1):
+        m_k = min(nb_loc, max_shift - (hop - 1) * nb_loc)
+        src_slice = lax.slice_in_dim(arr_loc if cur is None else cur, 0, m_k, axis=band_dim)
+        cur = lax.ppermute(src_slice, axis_name=band_axis, perm=perm)
+        loc_k = g_out - (r + hop) * nb_loc
+        in_k = ((r + hop) < p_band) & (loc_k >= 0) & (loc_k < m_k)
+        out = jnp.where(in_k[bcast], jnp.take(cur, jnp.where(in_k, loc_k, jnp.int32(0)), axis=band_dim), out)
+    return out
+
+
+@lru_cache(maxsize=8)
+def _behind_program(mesh, by_band, by_point, both: bool, first: int, n_win: int):
+    """The orbitals at the points, by band and (``both``) by point, with ``sum_i mix[i, a] psi_i`` behind them."""
+    band_ax_rows = by_band[1] if len(by_band) > 1 else None
+    band_ax_cols = by_point[3] if (both and len(by_point) > 3) else None
+    if band_ax_rows is not None and not isinstance(band_ax_rows, str):
+        raise ValueError(f"_behind_program: unsupported band sharding {band_ax_rows!r} on psi_nmu")
+    if band_ax_cols is not None and not isinstance(band_ax_cols, str):
+        raise ValueError(f"_behind_program: unsupported band sharding {band_ax_cols!r} on psi_mun")
+    p_rows = int(mesh.shape[band_ax_rows]) if isinstance(band_ax_rows, str) else 1
+    p_cols = int(mesh.shape[band_ax_cols]) if isinstance(band_ax_cols, str) else 1
+    if both:
+        def _append_both(rows, columns, mix):
+            r_out = _append_states_along_band(
+                rows, mix, first=first, n_win=n_win, band_dim=1, band_axis=band_ax_rows, p_band=p_rows)
+            c_out = _append_states_along_band(
+                columns, mix, first=first, n_win=n_win, band_dim=3, band_axis=band_ax_cols, p_band=p_cols)
+            return r_out, c_out
+        return _compiled(mesh, _append_both, (by_band, by_point, REP), (by_band, by_point),
+                         name="forces_append_states_both")
+
+    def _append_rows(rows, mix):
+        return _append_states_along_band(
+            rows, mix, first=first, n_win=n_win, band_dim=1, band_axis=band_ax_rows, p_band=p_rows)
+    fn = _compiled(mesh, _append_rows, (by_band, REP), by_band, name="forces_append_states_rows")
+    return lambda rows, _columns, mix: (fn(rows, mix), None)
+
+
 class _Laps(bt.Laps):
     """Tells about every step that took long, for runs of many minutes."""
 
@@ -470,13 +566,21 @@ class Joined(Stack):
 
 
 class Preparation:
-    """Fields, moments and energies of one ground state; ``carriers`` ``(n_k, bands)`` weights or None."""
+    """Fields, moments and energies of one ground state; ``carriers`` ``(n_k, bands)`` weights or None.
 
-    def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None,
+
+    ``states``: the eigenstates of the density matrix whose diagonal ``carriers`` is, if it is not diagonal.
+    ``shift`` (Ry) is in ``energy`` but not in the DFT Hamiltonian (:mod:`gw.start_levels`): the sums over the omitted
+    bands need ``energy - shift``.
+    """
+
+    states, shift = None, 0.0
+
+    def __init__(self, wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy, carriers=None, states=None,
                  keep_handoff: bool = False, handoff_defer_frame: bool = False):
         from symmetry_maps import QirrOperator, q_negation_index
         self.wfns, self.wfn, self.meta, self.config, self.mesh = wfns, wfn, meta, config, mesh_xy
-        self.sym, self.device_budget = sym, float(device_budget_bytes())
+        self.sym, self.device_budget, self.states = sym, float(device_budget_bytes()), states
         op, self.qids = QirrOperator.of(V_q), np.asarray(sym.q_irr_full_idx, np.int64)
         self.q_neg = np.asarray(q_negation_index((int(meta.nkx), int(meta.nky), int(meta.nkz))), np.int64)
         trs_wfn = getattr(wfn, "trs_holds", False)
@@ -581,8 +685,16 @@ class Preparation:
                     "want: a clean gap between band n_stored - 1 and n_stored at every k; "
                     "why: splitting a degenerate subspace between stored bands and closure breaks gauge "
                     "invariance; fix: adjust number_bands to include the complete multiplet.")
-        self.energy = levels.band_energy[:, :levels.n_stored] - levels.top_ry
         self.n_occ = int(np.flatnonzero((levels.occupation > 1e-10).any(axis=0)).max()) + 1
+        energy, shift = levels.band_energy[:, :levels.n_stored], getattr(wfn, "level_shift", None)
+        if shift is not None:                                       # filled levels that G and W see elsewhere
+            s_arr = np.asarray(shift, dtype=np.float64)
+            n_s = min(len(s_arr), int(levels.n_stored))
+            self.shift = np.zeros(energy.shape, dtype=np.float64)
+            self.shift[:, :n_s] = s_arr[:n_s]
+            energy = energy + self.shift
+            self.levels = levels = replace(levels, top_ry=float(energy[:, :self.n_occ].max()))
+        self.energy = energy - levels.top_ry
         self.gap = float(self.energy[:, self.n_occ:].min())
         if np.abs(levels.occupation[:, :self.n_occ] - 1.0).max() > 1e-6 or not self.gap > 0.0:
             raise ValueError(
@@ -998,48 +1110,99 @@ class Preparation:
     # Sums over stored bands
     # -----------------------------------------------------------------------
 
-    def band_sums(self, terms, n: int) -> Stack:
+    def _with_states(self, states) -> tuple:
+        """LorraX's tables at the interpolation points with ``states`` behind the bands, and the place of the first."""
+        from common.host_spill import safe_delete
+        from ..wavefunction_bundle import psi_specs
+        parent, n = self.wfns.green_parent, int(self.wfns.slices.nb_full)
+        if parent is None or int(parent.psi_nmu.shape[0]) != len(self.energy):
+            raise ValueError(
+                "GATE forces_states: got: orbitals at the k points of the wedge; want: at every k; why: the states of "
+                "an exciton have no symmetry; fix: a WFN made with nosym and noinv.")
+        first = int(states.first)
+        n_win = int(states.mix.shape[1])
+        if first < 0 or first + n_win > n:
+            raise ValueError(
+                f"GATE forces_states: got: state band window [{first}, {first + n_win}) outside loaded "
+                f"parent bands [0, {n}); want: 0 <= first and first + n_win <= {n}; why: rotated states "
+                "combine loaded bands only; fix: raise number_bands to cover qp_rotations.")
+        more = -(-int(states.weight.shape[1]) // int(self.mesh.size)) * int(self.mesh.size)
+        mix_win = np.zeros((len(self.energy), n_win, more), np.complex128)
+        mix_win[:, :, :states.mix.shape[2]] = states.mix
+        behind = _behind_program(
+            self.mesh, *psi_specs(parent.layout), parent.psi_mun is not None, first, n_win)
+        mix_dev = everywhere(mix_win, self.mesh)
+        try:
+            rows, columns = behind(parent.psi_nmu, parent.psi_mun, mix_dev)
+        finally:
+            safe_delete(mix_dev)
+        table = {k: jnp.pad(getattr(self.wfns, k), ((0, 0), (0, more))) for k in ("enk", "occ")}
+        slices = replace(self.wfns.slices, b4=int(self.wfns.slices.b4) + more, full=slice(0, n + more))
+        parent = replace(parent, psi_nmu=rows, psi_mun=columns, enk=table["enk"], occ=table["occ"])
+        return replace(self.wfns, slices=slices, green_parent=parent, **table), n
+
+    def band_sums(self, terms, n: int, states=None) -> Stack:
         """``(1/N_k) sum_ia Re, Im [f_i g_a] rho_ia rho_ia^+`` of :class:`gw.forces.bands.Term`, by channel.
 
         LorraX's kernel of the stored moments takes four real weights on either side at once: four decaying
-        terms, or cosine and sine of two complex ones.
+        terms, or cosine and sine of two complex ones.  ``states``: the outer states ``i``, if they are not bands
+        (:class:`gw.forces.active.States`); they stand behind the bands in the tables of this sum.
         """
-        from .._bank_moments import stored_band_products
-        from ..response_bank import _bank_execution
-        execute = _bank_execution(self.meta, self.mesh, dict(seconds={}, memory=[], compiled=[]),
-                                  self.config)
-        out, waiting, batch = Stack(self, n, readonly_ok=True), {}, []
-        last = {c: i for i, t in enumerate(terms) for c in (t.cos, t.sin) if c is not None}
-        # As many q at a time as LorraX takes for the stored moments; the last batch is shifted back.
-        width = min(self.n_q, max(1, int(0.25 * self.device_budget * self.mesh.size // (80.0 * self.n_mu**2))))
-        starts = [min(q, self.n_q - width) for q in range(0, self.n_q, width)]
+        from common.host_spill import safe_delete
+        wfns, behind = (self.wfns, 0) if states is None else self._with_states(states)
+        out = None
+        waiting: dict = {}
+        try:
+            from .._bank_moments import stored_band_products
+            from ..response_bank import _bank_execution
+            execute = _bank_execution(self.meta, self.mesh, dict(seconds={}, memory=[], compiled=[]),
+                                      self.config)
+            out, batch = Stack(self, n, readonly_ok=True), []
+            last = {c: i for i, t in enumerate(terms) for c in (t.cos, t.sin) if c is not None}
+            # As many q at a time as LorraX takes for the stored moments; the last batch is shifted back.
+            width = min(self.n_q, max(1, int(0.25 * self.device_budget * self.mesh.size // (80.0 * self.n_mu**2))))
+            starts = [min(q, self.n_q - width) for q in range(0, self.n_q, width)]
 
-        def add(batch, i_last):
-            size = 1 if batch[0].sin is None else 2
-            left, right = (np.zeros((4, *batch[0].g.shape)) for _ in range(2))
-            for j, t in enumerate(batch):
-                for side, w in ((left, t.share * t.f), (right, t.g)):
-                    side[size * j] = w.real
-                    if size == 2:
-                        side[2 * j + 1] = w.imag
-            with _bind_live_stages(self.meta):
-                for q0 in starts:
-                    got = stored_band_products(self.wfns, self.meta, left, right, waves=size == 2, mesh_xy=self.mesh,
-                                               q_ids=tuple(int(q) for q in self.qids[q0:q0 + width]), execute=execute)
-                    for j, t in enumerate(batch):
-                        for c, k in ((t.cos, size * j), (t.sin, size * j + 1)):
-                            if c is not None:
-                                waiting[c, q0] = got[k] if (c, q0) not in waiting else waiting[c, q0] + got[k]
-                    for c in [c for c, q in waiting if q == q0 and last[c] <= i_last]:
-                        out.put(c, range(q0, q0 + width), waiting.pop((c, q0)))
-        for i, t in enumerate(terms):
-            if batch and (t.sin is None) != (batch[0].sin is None):
-                add(batch, i - 1)
-                batch = []
-            batch.append(t)
-            if len(batch) == (4 if t.sin is None else 2):
-                add(batch, i)
-                batch = []
-        if batch:
-            add(batch, len(terms) - 1)
-        return out
+            def add(batch, i_last):
+                size = 1 if batch[0].sin is None else 2
+                width_of_table = max(behind + batch[0].f.shape[1], batch[0].g.shape[1])
+                left, right = (np.zeros((4, len(batch[0].g), width_of_table)) for _ in range(2))
+                for j, t in enumerate(batch):
+                    for side, w, first in ((left, t.share * t.f, behind), (right, t.g, 0)):
+                        side[size * j, :, first:first + w.shape[1]] = w.real
+                        if size == 2:
+                            side[2 * j + 1, :, first:first + w.shape[1]] = w.imag
+                with _bind_live_stages(self.meta):
+                    for q0 in starts:
+                        got = stored_band_products(wfns, self.meta, left, right, waves=size == 2, mesh_xy=self.mesh,
+                                                   q_ids=tuple(int(q) for q in self.qids[q0:q0 + width]), execute=execute)
+                        for j, t in enumerate(batch):
+                            for c, k in ((t.cos, size * j), (t.sin, size * j + 1)):
+                                if c is not None:
+                                    waiting[c, q0] = got[k] if (c, q0) not in waiting else waiting[c, q0] + got[k]
+                        for c in [c for c, q in waiting if q == q0 and last[c] <= i_last]:
+                            out.put(c, range(q0, q0 + width), waiting.pop((c, q0)))
+            for i, t in enumerate(terms):
+                if batch and (t.sin is None) != (batch[0].sin is None):
+                    add(batch, i - 1)
+                    batch = []
+                batch.append(t)
+                if len(batch) == (4 if t.sin is None else 2):
+                    add(batch, i)
+                    batch = []
+            if batch:
+                add(batch, len(terms) - 1)
+            return out
+        except BaseException:
+            if out is not None:
+                out.release()
+            raise
+        finally:
+            if waiting:
+                safe_delete(*waiting.values())
+                waiting.clear()
+            if states is not None:
+                gp = getattr(wfns, "green_parent", None)
+                if gp is not None:
+                    safe_delete(gp.psi_nmu, gp.psi_mun)
+                safe_delete(getattr(wfns, "enk", None), getattr(wfns, "occ", None))

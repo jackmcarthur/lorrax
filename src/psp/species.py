@@ -11,7 +11,6 @@ from dataclasses import dataclass
 import numpy as np
 
 from psp.pseudos import symbol_to_Z
-from psp.upf.upf_model_2_0_1 import UpfLogical
 
 
 # ---------------------------------------------------------------------------
@@ -105,11 +104,12 @@ def extract_species(pseudos: dict) -> list[SpeciesData]:
         # Local potential
         vloc_r = np.asarray(pseudo.pp_local.value, dtype=np.float64)
 
-        # NLCC core charge.  ``core_correction`` is an Optional[UpfLogical]
-        # Enum — bool() on ANY member, FALSE included, is True, so the flag
-        # must be compared by member.  The PP_NLCC payload must also exist:
-        # the flag cannot supply a radial grid.
-        has_nlcc = hdr.core_correction in (UpfLogical.TRUE, UpfLogical.T)
+        # NLCC core charge.  ``core_correction`` is a UpfLogical member (bool()
+        # of ANY member, FALSE included, is True) or, for a spelling outside
+        # the schema such as the ``true`` of QE 7.4, the raw string.  The
+        # PP_NLCC payload must also exist: the flag cannot supply a radial grid.
+        flag = getattr(hdr.core_correction, "value", hdr.core_correction)
+        has_nlcc = str(flag).strip().strip(".").lower() in ("t", "true")
         if has_nlcc and hasattr(pseudo, "pp_nlcc") and pseudo.pp_nlcc is not None:
             rho_core_r = np.asarray(pseudo.pp_nlcc.value, dtype=np.float64)
         else:

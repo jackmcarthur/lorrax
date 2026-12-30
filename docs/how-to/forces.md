@@ -5,7 +5,7 @@ and for excited electrons and holes ([theory, accuracy, limits](../theory/rpa-fo
 
 ## What the run needs {#needs}
 
-- **DFT.** PBE, one spin channel or spinors with spin–orbit coupling, a gap, norm-conserving pseudopotentials with nonlocal projectors. The SCF and the
+- **DFT.** PBE (`nlcc = true` by default preserves nonlinear core XC when pseudopotentials carry a core charge), one spin channel or nonmagnetic spinors with spin–orbit coupling, a gap, `sys_dim = 2` or `3`, norm-conserving pseudopotentials with nonlocal projectors. The SCF and the
   NSCF run use the same k grid, and it contains Γ. Set `tprnfor = .true.` in the SCF run for the DFT forces.
   Excited states need a WFN made with `nosym = .true.` and `noinv = .true.`, for the whole chain.
 - **GW.** One-shot, tangential W, the band tail on (INI: `qp_solver = one_shot_dft`, `compute_mode = tangential`), with the
@@ -28,8 +28,13 @@ write_zeta           = true    # keeps tmp/zeta.h5, which a restart with the ban
    `number_bands` with old points: with 1 to 2 points per band the $E_c$ force of silicon was 1 to 11 % off, although more bands were stored.
 3. **Everything else stays at its default.** Frequencies and times follow from the gap.
 4. **Look at what the run says about itself:** the edge of the stored bands, and the sum of each force over the atoms, which should vanish. The run warns below
-   45 eV and above 5 % of the mean force. Symmetry can make the sum zero, and a small sum does not prove the $E_c$ part.
+   45 eV and when the per-atom RMS net-force error ($|\sum F|/\sqrt{3}\,N_{\rm at}$) exceeds 5 % of the RMS force. Symmetry can make the sum zero, and a small sum does not prove the $E_c$ part.
 5. **Repeat the ground-state pass once with `p_tolerance = 2.0`.** The change is the error of the points. It costs minutes, because nothing before W is needed.
+6. **Compare total energies of different geometries only with the same number of points and of stored bands,** both given by hand. A tolerance picks another number of points for every geometry, and
+   an edge counted from the valence band another number of bands. In a cell of 46 atoms with $E_c=-408.6$ eV, $E_c$ fell by 1 meV per point (1.25 eV between tolerances of 5 and 2 meV) and by 5 meV per
+   stored band, 0.17 eV from 874 to 907. `force_frequencies = 40` moved it by 0.014 eV at a gap of 2.4 eV, where the run takes 10 by itself, and by 0.001 eV at small gaps.
+   What the points leave out follows [one law](../theory/rpa-forces.md#total) for all geometries, to about 0.1 eV here. The forces changed by 0.007 eV/Å and the exciton energies by 3 meV, so integrate the
+   forces along a path as well.
 
 These settings, none adjusted, against exact derivatives in four cells with displaced atoms (soft, with a 3d shell, a polar sheet, a sheet with 4s4p semicore and
 spin–orbit coupling):
@@ -72,7 +77,7 @@ exciton_weights   = [1.0]        # of the lowest states; [0.0, 1.0] is the secon
 ```
 
 `exciton_weights` writes `exciton_gradient.h5`: how the energy of these excitons changes with the band energies, the orbitals and
-$W(0)$. The weights are divided by their sum. One force pass serves any mixture.
+$W(0)$. The weights are divided by their sum; degenerate excitons must be given equal weights (`GATE exciton_weights_degeneracy`). One force pass serves any mixture.
 
 **3. The force pass**, `lorrax gw` again:
 
@@ -88,6 +93,65 @@ included](../theory/exciton-forces.md#kernel). Rank 0 prints that energy next to
 meV. Setting both `rpa_forces = true` and `gw_density_file` in one run computes $K$, $S$, and the band tail once for both
 files (`rpa_forces.dat` and `gw_density_forces.dat`). For other excitons repeat steps 2 and 3. Keep `restart`: without it
 step 3 replaces `tmp/interactions.h5` by one without $W$, and step 2 stops.
+
+### Quasiparticle states instead of DFT bands {#quasiparticle}
+
+One-shot GW gives every band an energy and keeps its orbital. If the DFT start has the wrong orbital at the gap, a defect level or the end of a charge transfer, that can be
+wrong by up to 1 eV. Then let the BSE take the eigenstates of the whole quasiparticle matrix between the bands of the $\Sigma$ window, which the GW run leaves in
+`sigma_mnk.h5` ([theory and test](../theory/exciton-forces.md#active)):
+
+```toml
+[bse]
+eqp_corrections = "sigma_mnk.h5"   # an .h5 file: energies and mixing; INI: qp_rotations_file
+exciton_weights = [1.0]
+```
+
+Step 3 stays as it is: `exciton_gradient.h5` brings the mixing along. The states mix only inside the window, so let it reach some 10 eV beyond the bands of the exciton. The WFN needs
+every k point (`nosym`, `noinv`), as for all excited states.
+
+**When a filled and an empty level come close**, as at the end of a charge transfer, diagonalize the two kinds apart ([why](../theory/exciton-forces.md#active)):
+
+```bash
+python -m bse.qp_apart sigma_mnk.h5 sigma_apart.h5 --occupied 543
+```
+
+and give the new file as `eqp_corrections` (INI: `qp_rotations_file`). `exciton_gradient.h5` carries what the forces need. At a GW gap of several eV both files give the same excitons to about 10 meV.
+
+### A DFT run without a gap {#no-gap}
+
+At the atoms of an excited state PBE can put the filled level next to an empty one or above it, and the closed shell that GW starts from does not converge.
+
+**Keep the filling by hand.** `occupations = 'from_input'` in `pw.x` (one k point only) names the filled bands, the level that stays empty among them. Start it from the density and the orbitals
+of a run that has this filling, not from random ones. Then write the WFN with the filled bands first, and lower their level in $G$ and $W$ until it lies below the empty ones, best to where GW puts it:
+
+```toml
+[gw]
+level_shift = "542-543: -3.2"   # eV, bands from 1
+```
+
+Density and orbitals stay those of PBE. How far the level moves matters little: 2 eV changed the lowest exciton by 0.11 eV in 46 atoms (below) and by 0.14 eV in 184 atoms.
+
+**For forces move only the level in question.** The orbitals respond with the moved levels. For one level of 543 that is a small error; the force along a path agreed with the slope of the exciton energies to 1 % at the
+coloured form of hackmanite (184 atoms). With all filled levels 3.2 eV lower the whole crystal screens too little: the forces on O came out 0.7 times and those on Cl with the wrong sign, while the energies stay meaningful.
+
+**Iterate to self-consistency with this filling.** LORRAX takes the Hartree potential from the orbitals of the WFN, the levels come from the density that QE had. Orbitals of a single `bands` run in the
+potential of another density bring both apart. The run warns when they are (`w_band_tail_start`: mean $\vert\langle n\vert H-\varepsilon_n\vert n\rangle\vert$ of the filled levels above 2 mRy). With several k points,
+where `from_input` is not possible, repeat: orbitals from a `bands` run, density of the levels to be filled, mixing, next `charge-density.hdf5`; six rounds were enough.
+
+**A local potential is second best.** `energy_pseudo_dir` names the real pseudopotentials when the DFT run had other *local* ones, for example a repulsive Gaussian in an empty site as the
+pseudopotential of an atom without charge and projectors. Make `kin_ion.h5` with the real ones too. The potential itself is taken out of all energies. The density that it leaves is not: one-shot
+GW keeps it in the Hartree potential. The same 46 atoms, an S₂ pair and an electron that has moved to an empty site next to it:
+
+| start | GW gap (eV) | lowest exciton (eV) | gap in QSGW from this start (eV) |
+|---|---|---|---|
+| filling by hand, self-consistent, level lowered by 3.2 eV | 1.09 | −0.03 | |
+| the same, orbitals only one step from the density of the next row | 1.56 | 0.42 | 2.42 |
+| Gaussian of 0.7 Ry in the empty site | 1.28 | 0.18 | 2.57 |
+| the same, level lowered by 2 eV | 1.28 | 0.07 | |
+| flat well of 0.35 Ry on S₂ | 0.08 | −1.38 | 1.96 |
+
+Self-consistency matters as much as the potential. A potential where hardly any electrons are costs 0.2 eV here, one on the filled level 1.4 eV. The last column does not depend on the start
+except through the 45 empty bands that may mix. Use the quasiparticle states above in any case.
 
 ### Weights alone {#weights}
 
@@ -138,7 +202,7 @@ Text files beside the deck, one line per atom in the order of the WFN, forces in
 
 | file | columns after atom number and Z |
 |---|---|
-| `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$ |
+| `rpa_forces.dat` | x, y, z of the sum to add to the DFT forces; of its part $E_x-E_{xc}$; of its part $E_c$. The header notes that each individual part omits a cancelling finite-$\Gamma$ piece and is meaningful only in their sum (and records `energy_pseudo_dir` when used) |
 | `gw_density_forces.dat` | x, y, z of the force of the carriers, or of the excitons. The header lists the parts of the energy and their sum, in eV: weights times $\varepsilon_{\rm DFT}$, $-V_{xc}$, $\Sigma_x$, $\Sigma_c$ and the head of `head_correction = full`, and with a BSE file exchange and attraction instead of the head |
 
 Neither file contains the DFT forces. Quantum ESPRESSO prints those in Ry/bohr, 1 Ry/bohr = 25.711 eV/Å.

@@ -83,6 +83,9 @@ _PULL_ATOM_CH = (4, 15, 17, 22)
 #: Peak HBM floor/test-hook and budget-scaled cap for the row super-block buffer ``r_s``.
 _R_SUPER_TILE_BYTES = 512 << 20
 _R_SUPER_TILE_MAX_BYTES = 1 << 30
+#: Share of the device memory that the boxes of the pulled fields may take where the planes come in blocks.
+_FIELD_BOXES_SHARE = 0.05
+_FIELD_BOXES_MIN_BYTES = 1 << 30
 #: Plane-block slab budget cap (monkeypatchable in tests to force ``n_blk > 1`` on small grids).
 _PLANE_SLAB_BYTES = 256 << 20
 _PLANE_SLAB_MAX_BYTES = 2 << 30
@@ -1973,8 +1976,12 @@ def _pull_program_pg_jit(
         s_eff = (s.real if jnp.iscomplexobj(s) else s) if paired else jnp.conj(s)
         s_mat = jnp.transpose(s_eff.reshape(4, p, n, p * n), (1, 0, 2, 3)).reshape(
             p * 4 * n, p * n)
-        y = _apply_face_to_wave_rows(s_mat, left, starts, width, p).reshape(4, n, -1)[..., :n_g]
-        turned_out = jnp.concatenate([f_eff[None], y[1:]], axis=0) if return_turned else None
+        y_wide = _apply_face_to_wave_rows(s_mat, left, starts, width, p).reshape(4, n, -1)
+        y = y_wide[..., :n_g]
+
+        def turned(rows):
+            """``[F, y_1, y_2, y_3]`` in the memory of ``y``, whose first part is needed no more."""
+            return rows.at[0, :, :n_g].set(f_eff)[..., :n_g]
 
         h_idx = h_bas = live_h = phase_h = ph_live = None
         n_at_h = n_s_h = rank_h = 0
@@ -2045,7 +2052,7 @@ def _pull_program_pg_jit(
                 tab_delta = _rbox_real_to_g_psum_scatter(tab_r, cell_all, g_tables.partner_loc, plan_2z, g_grid.grid)
                 new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
                 new_half = half_fin[None]
-                return ((new_tab, new_half), turned_out) if return_turned else (new_tab, new_half)
+                return ((new_tab, new_half), turned(y)) if return_turned else (new_tab, new_half)
 
             atoms_full, waves_eff, n_at_pad = None, waves, 0
             if with_atoms:
@@ -2078,33 +2085,38 @@ def _pull_program_pg_jit(
             new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
             new_ker = (acc_ker + ordered_psum_scatter(dk_all, ("x", "y"), scatter_dimension=0, tiled=True)
                        if with_atoms else acc_ker)
-            return ((new_tab, new_ker), turned_out) if return_turned else (new_tab, new_ker)
+            return ((new_tab, new_ker), turned(y)) if return_turned else (new_tab, new_ker)
 
         # ---- n_blk > 1: ISDF route_g plane-block streaming (with_half is always False here) ----
         n_pts_slab = n_pg * ps
         b_slab = _choose_b_slab(n, many, block, n_blk, n_pts_slab, slab_cap_eff)
         rows = many * b_slab
         n_fblk = -(-n // rows)
+        # The five fields of a super block stand as boxes at once.  Each super block repeats the table's
+        # own transforms and their sum over the ranks, so as few as the memory takes.
+        box = plan.full_size if plan.is_full else plan.bbox_size
+        box_cap = _tiles.tile_units(
+            16.0 * 5 * b_slab * box, n_fblk, balanced=True,
+            cap_bytes=_tiles.static_cap_bytes(_FIELD_BOXES_SHARE, floor=_FIELD_BOXES_MIN_BYTES, ceil=1 << 40))
         if with_atoms:
             n_at_pad = int(acc_ker.shape[0]) * int(mesh.size)
-            blocks_per_super = _tiles.tile_units(
+            atom_cap = _tiles.tile_units(
                 8.0 * float(n_atoms_i) * 8.0 * float(b_slab) * float(rank_a),
                 n_fblk, cap_bytes=r_cap, balanced=True)
+            blocks_per_super = min(atom_cap, box_cap)
         else:
-            n_at_pad, blocks_per_super = 0, n_fblk
+            n_at_pad, blocks_per_super = 0, box_cap
         n_super, r_super = -(-n_fblk // blocks_per_super), blocks_per_super * rows
 
-        def _prep_fields(arr):
-            arr_p = jnp.pad(arr, [(0, 0)] * (arr.ndim - 2) + [(0, n_super * r_super - n), (0, 0)])
-            arr_b = arr_p.reshape(*arr_p.shape[:-2], n_super * blocks_per_super, rows, n_g)
-            if paired:
-                is_r = (arr is f) and is_real_f
-                arr_b = _pair_real(arr_b, waves.partner) if (is_r or (arr is not f)) else _pair(arr_b)
-            return jnp.moveaxis(
-                arr_b.reshape(*arr_p.shape[:-2], n_super, blocks_per_super, b_slab, n_g), -4, 0)
+        def _prep_fields(arr, i_sup, real_rows_in):
+            """Rows of super block ``i_sup``, ``(..., blocks_per_super, b_slab, n_G)``; zeros past the last one."""
+            at = i_sup * r_super + jnp.arange(r_super)
+            arr_b = jnp.take(arr, at, axis=-2, mode="fill", fill_value=0)[..., :n_g].reshape(
+                *arr.shape[:-2], blocks_per_super, rows, n_g)
+            if not paired:
+                return arr_b
+            return _pair_real(arr_b, waves.partner) if real_rows_in else _pair(arr_b)
 
-        x_sup = _prep_fields(f)
-        y_sup = jnp.swapaxes(_prep_fields(y), 1, 2)
         e_inv_z, e_fwd_2z = jnp.asarray(ctx.e_inv_z), jnp.asarray(ctx.e_fwd_2z)
         col_to_bc = jnp.asarray(g_grid.col_to_bc_compact)
         p_sec, p_first, _ = _waves_axial_poly_coeffs(waves, plan, cart_np, ax)
@@ -2116,9 +2128,10 @@ def _pull_program_pg_jit(
             first_box_full = jnp.transpose(_first_box_from_sec14(s14), perm4)
         p_sched = lax.optimization_barrier(jnp.arange(n_blk, dtype=jnp.int32))
 
-        def _one_super_pull(carry, sup_args):
+        def _one_super_pull(carry, i_sup):
             cyl_acc, dk_acc = carry
-            x_s, y_s = sup_args
+            x_s = _prep_fields(f, i_sup, is_real_f)
+            y_s = jnp.swapaxes(_prep_fields(y_wide, i_sup, True), 0, 1)
             xy_box = plan.scatter_to_compact(
                 jnp.concatenate([x_s[:, None, :, :], y_s], axis=1), waves.index, compact_index=True)
             xy_abc = jnp.transpose(
@@ -2181,9 +2194,12 @@ def _pull_program_pg_jit(
         dk_zero = (jnp.zeros((n_at_pad, 3, rank_a, rank_a), dtype=jnp.float64)
                    if with_atoms else jnp.zeros((), dtype=jnp.int32))
         if n_super == 1:
-            (cyl_fin, dk_fin), _ = _one_super_pull((cyl_zero, dk_zero), (x_sup[0], y_sup[0]))
+            (cyl_fin, dk_fin), _ = _one_super_pull((cyl_zero, dk_zero), jnp.int32(0))
         else:
-            (cyl_fin, dk_fin), _ = lax.scan(_one_super_pull, (cyl_zero, dk_zero), (x_sup, y_sup))
+            (cyl_fin, dk_fin), _ = lax.scan(
+                _one_super_pull, (cyl_zero, dk_zero),
+                lax.optimization_barrier(jnp.arange(n_super, dtype=jnp.int32)),
+            )
 
         cyl_flat = jnp.transpose(cyl_fin, (0, 2, 1)).reshape(g_grid.n_col_loc * g_grid.n_za, 51)
         z_loc = jnp.take(cyl_flat, g_tables.cyl_slot_loc, axis=0, mode="fill", fill_value=0.0)
@@ -2191,7 +2207,7 @@ def _pull_program_pg_jit(
         new_tab = acc_tab + jnp.where(g_tables.valid[:, None], tab_delta, 0.0)
         new_ker = (acc_ker + ordered_psum_scatter(dk_fin, ("x", "y"), scatter_dimension=0, tiled=True)
                    if with_atoms else acc_ker)
-        return ((new_tab, new_ker), turned_out) if return_turned else (new_tab, new_ker)
+        return ((new_tab, new_ker), turned(y_wide)) if return_turned else (new_tab, new_ker)
 
     rep = P()
     acc_spec = (_G_SHARD, _EACH_HALF if with_half else (_AT_SHARD_4D if with_atoms else rep))
