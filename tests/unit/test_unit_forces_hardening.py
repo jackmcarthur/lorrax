@@ -868,7 +868,7 @@ def test_bands_non_hermitian_isdf_overlap_exact_at_large_tau(cpu_mesh_2x2):
     t0 = terms[0]
     half0 = stored.halves(t0, mats)[0][0]
     inner, _ = stored.act([half0], bands.Outer(stored.occupied, mesh), [t0.f], [t0.g], ((0, 0, 0, 1.0),))
-    ov_full = pw.overlaps(stored.bands.rows, inner[0][0], mesh)
+    ov_full = pw.overlaps(stored.bands.rows, next(inner)[0], mesh)
     # Verify ov_full IS strongly non-Hermitian and Backward.add preserved the full asymmetric overlap!
     ov_np = np.asarray(ov_full)
     asym = float(np.max(np.abs(ov_np - np.conj(np.swapaxes(ov_np, 1, 2)))))

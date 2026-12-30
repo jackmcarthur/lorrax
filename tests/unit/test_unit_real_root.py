@@ -92,10 +92,13 @@ def test_v_is_real_only_for_one_q_in_memory(mesh2x2, monkeypatch):
     assert not real("one", path="v.h5") and not bc.coulomb_is_real(None, 1, mesh2x2)
 
 
-def _dyson_matrix(n, z, rng):
-    """``1 - h chi(z) h`` of transitions with energies around ``z`` (time reversal: poles in z^2)."""
+def _dyson_matrix(n, z, rng, gamma=True):
+    """``1 - h chi(z) h`` of transitions with energies around ``z`` (time reversal: poles in z^2); ``gamma``: at
+    q = 0, with real pair densities."""
     m, d = rng.normal(size=(n, 3 * n)), np.linspace(0.3, 4.0, 3 * n)
-    return np.eye(n) + (m * (2 * d / (d ** 2 - z ** 2) * 0.4 / n)) @ m.T
+    if not gamma:
+        m = (m + 1j * rng.normal(size=m.shape)) / np.sqrt(2)
+    return np.eye(n) + (m * (2 * d / (d ** 2 - z ** 2) * 0.4 / n)) @ m.conj().T
 
 
 def _split_into_blocks(monkeypatch):
@@ -104,11 +107,12 @@ def _split_into_blocks(monkeypatch):
     monkeypatch.setattr(importlib.import_module("distrib_la.block_inverse"), "_GATHER_EXTENT", 4)
 
 
+@pytest.mark.parametrize("gamma", (True, False))
 @pytest.mark.parametrize("z", (0.4j, 0.35 + 0.05j, 1.5 + 0.05j, 4.5 + 0.05j))
-def test_the_dyson_solve_by_products(mesh2x2, z, monkeypatch):
+def test_the_dyson_solve_by_products(mesh2x2, z, gamma, monkeypatch):
     from distrib_la import complement_solve
     _split_into_blocks(monkeypatch)
-    a = np.stack([_dyson_matrix(16, z, np.random.default_rng(s)) for s in (1, 2)]).astype(complex)
+    a = np.stack([_dyson_matrix(16, z, np.random.default_rng(s), gamma) for s in (1, 2)]).astype(complex)
     refuse = lambda a, b: pytest.fail("the pivoted solve ran")
     x = complement_solve(refuse, mesh=mesh2x2)(_put(a, mesh2x2), _put(np.eye(16) - a, mesh2x2))
     np.testing.assert_allclose(np.asarray(x), np.linalg.inv(a) - np.eye(16), atol=1e-11)
@@ -149,7 +153,19 @@ def test_w_by_products_equals_w_by_lu(mesh2x2, monkeypatch):
     want = h[0] @ np.linalg.solve(np.eye(n) - s, s) @ h[0]
     for real_root, even in ((False, True), (True, True), (True, False)):
         pivoted = (lambda a, b: pytest.fail("the LU ran")) if even else jnp.linalg.solve
-        monkeypatch.setattr(rb, "_dyson_plan", lambda *a, _lu=lu(pivoted): _lu)
+        monkeypatch.setattr(rb, "_dyson_plan", lambda *a, _lu=lu(pivoted), **kw: _lu)
         dyson, _, _ = rb._response_programs(mesh2x2, n, "distributed", "auto", 1.0, False, None, real_root, even).bind(None)
         out = np.asarray(dyson.value(_put(h, mesh2x2), _put(chi, mesh2x2)))
         np.testing.assert_allclose(out[0], want, atol=1e-11 * np.abs(want).max(), err_msg=f"{real_root} {even}")
+
+
+def test_without_room_for_the_lu_only_the_lu_is_refused(mesh2x2, monkeypatch):
+    """Beside a group of samples and the direction choice the ledger may have no room left: that stops a solve
+    by the LU, not one by products (50,000 points on 16 GPUs)."""
+    from types import SimpleNamespace
+    import distrib_la
+    from gw import response_bank as rb
+    monkeypatch.setattr(distrib_la, "plan", lambda *a, **kw: SimpleNamespace(backend="test", supports_chunk_room=False))
+    assert rb._dyson_plan(mesh2x2, 5000, "distributed", "auto", 0, runs=False).backend == "test"
+    with pytest.raises(RuntimeError, match="GATE response_dyson_capacity"):
+        rb._dyson_plan(mesh2x2, 5000, "distributed", "auto", 0)

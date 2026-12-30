@@ -394,7 +394,7 @@ def test_w_band_tail_left_out_warning_is_aggregated_across_groups(tmp_path, monk
     monkeypatch.setattr(band_tail, "Potentials", _FakePotentials)
     monkeypatch.setattr(band_tail.algebra, "group_width", lambda *_a, **_k: 1)
 
-    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all):
+    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all, tables_done=None):
         tail.receipt["weakest"] = 1.0
         left_out_all.extend(int(iq) for iq in rows)
         tail._v_screen_store.put_device(rows.start, v_arr[rows.start:rows.stop], delete=False)
@@ -1335,7 +1335,7 @@ def test_build_band_tail_prices_planned_v_store_host_bytes(tmp_path, monkeypatch
         lambda b, _m: seen_proposed.append(float(b)) or False,
     )
 
-    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all):
+    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all, tables_done=None):
         tail.receipt["weakest"] = 0.9
         tail._v_screen_store.put_device(rows.start, v_arr[rows.start:rows.stop], delete=False)
         return band_tail._Group(rows)
