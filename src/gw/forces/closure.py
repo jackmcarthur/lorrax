@@ -198,32 +198,33 @@ class Closure:
         e_ref, done = everywhere(np.float64(crystal.levels.top_ry), mesh), 0
         for start in self._starts(n_own, many):
             half, *grid = self._pulled(s_of, put(start), many, with_table=done == 0)
-            if done == 0:
-                table, mode, constant = grid
-                stream = dict(g_grid=crystal.g_grid, g_tables=crystal.g_tables) if mode.startswith("stream_") else {}
-                rows, (v_bar, beta_bar, value) = bte.closure_orbital_pull(
-                    mesh, *operands, table, table_mode=mode, **how, **stream)
-                safe_delete(table)
-                value, beta_bar = float(here(value)), self._blocks(beta_bar)
-                b_bar, c_bar = (np.zeros((beta_bar.shape[0], n_own, *a.shape[1:])) for a in (self.b, self.c))
-            for at in self._starts(many, few):
-                first, skip = start + at, max(0, done - start - at)     # the last part starts early, repeats left out
-                if skip >= few:
-                    continue
-                on_atoms = partial(bte.closure_on_atoms, mesh, *operands, e_ref, put(first), few, spheres, n_mix, **how)
-                rho = on_atoms()
-                x, b_part, c_part, v_part = bte.atom_matrices_program(mesh, n_r, few)(
-                    put(first), put(at), half, constant, atoms.index, atoms.basis, self.b, self.c, self.local, rho)
-                safe_delete(rho)
-                if skip:
-                    x = x * jnp.tile((jnp.arange(few) >= skip) * 1.0, int(mesh.size)).reshape(-1, *(1,) * (x.ndim - 1))
-                more, (v_more, beta_more) = on_atoms(x=x)
-                safe_delete(x)
-                rows, v_bar = tuple(a + b for a, b in zip(rows, more)), v_bar + v_more
-                beta_bar = beta_bar + self._blocks(beta_more)
-                b_bar[:, first:first + few], c_bar[:, first:first + few] = self._blocks(b_part), self._blocks(c_part)
-                value += float(np.sum(np.asarray(collectives.gather_to_host(v_part)).reshape(-1, few)[:, skip:]))
-                done = first + few
+            with prep.fields_aside():                               # done with for this pass, and as large as the atoms' arrays
+                if done == 0:
+                    table, mode, constant = grid
+                    stream = dict(g_grid=crystal.g_grid, g_tables=crystal.g_tables) if mode.startswith("stream_") else {}
+                    rows, (v_bar, beta_bar, value) = bte.closure_orbital_pull(
+                        mesh, *operands, table, table_mode=mode, **how, **stream)
+                    safe_delete(table)
+                    value, beta_bar = float(here(value)), self._blocks(beta_bar)
+                    b_bar, c_bar = (np.zeros((beta_bar.shape[0], n_own, *a.shape[1:])) for a in (self.b, self.c))
+                for at in self._starts(many, few):
+                    first, skip = start + at, max(0, done - start - at)     # the last part starts early, repeats left out
+                    if skip >= few:
+                        continue
+                    on_atoms = partial(bte.closure_on_atoms, mesh, *operands, e_ref, put(first), few, spheres, n_mix, **how)
+                    rho = on_atoms()
+                    x, b_part, c_part, v_part = bte.atom_matrices_program(mesh, n_r, few)(
+                        put(first), put(at), half, constant, atoms.index, atoms.basis, self.b, self.c, self.local, rho)
+                    safe_delete(rho)
+                    if skip:
+                        x = x * jnp.tile((jnp.arange(few) >= skip) * 1.0, int(mesh.size)).reshape(-1, *(1,) * (x.ndim - 1))
+                    more, (v_more, beta_more) = on_atoms(x=x)
+                    safe_delete(x)
+                    rows, v_bar = tuple(a + b for a, b in zip(rows, more)), v_bar + v_more
+                    beta_bar = beta_bar + self._blocks(beta_more)
+                    b_bar[:, first:first + few], c_bar[:, first:first + few] = self._blocks(b_part), self._blocks(c_part)
+                    value += float(np.sum(np.asarray(collectives.gather_to_host(v_part)).reshape(-1, few)[:, skip:]))
+                    done = first + few
             safe_delete(half)
         safe_delete(constant)
         self._agrees(value, pulls, row)
