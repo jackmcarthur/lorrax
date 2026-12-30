@@ -366,7 +366,8 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
     if release_z and z is not None:
         z.release()
     work.prep.lap("stored bands", outer.open, back.mixing)
-    opened, slope, local, projector = work.closure(pulls, row, orbitals, weight)
+    with back.aside():
+        opened, slope, local, projector = work.closure(pulls, row, orbitals, weight)
     # <m|A(e_n)|n> is linear in e_n, with the same weight its slope mixes two states, else its difference.
     r = overlaps(orbitals.rows, opened, mesh)
     outer.mixing = outer.mixing + _energy_diff_program(mesh, "mixing")(
@@ -475,6 +476,7 @@ def _finish_rpa(work: Workspace, energy, z: Stack, pulls: Stack, cell: Cell | No
             work.prep.receipt.update(cell_energy_ev=around * RYD_TO_EV, cell_tensor=cell.tensor)
             work.prep.lap("cell around Gamma", back.mixing)
         _internal_bands(work, back, slope)
+        back.open = None
         work.prep.lap("border mixing", slope.rhs, slope.pairs[-1][1])
     finally:
         _release(z, pulls)
@@ -712,6 +714,7 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
             cell.follow(back, slope)
             prep.receipt["cell_tensor"] = cell.tensor
         _internal_bands(work, back, slope)
+        back.open = None                                            # as large as all stored bands, and done
         work.prep.lap("border mixing", slope.rhs, slope.pairs[-1][1])
         half = orbitals.rows * jnp.asarray(0.5 * own)[..., None]
         density = field.density(orbitals, half)

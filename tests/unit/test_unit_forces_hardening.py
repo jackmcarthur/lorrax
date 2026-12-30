@@ -21,6 +21,7 @@ Covers:
 """
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace as NS
 
 import jax
@@ -218,6 +219,14 @@ def test_stack_host_axpy_and_mixed_parity_and_pcie_cut(cpu_mesh_2x2, real_mask, 
         st.release()
 
 
+def test_equal_parts_need_no_padding():
+    """The width of the parts of the occupied orbitals divides their number, as large as the budget allows."""
+    from runtime.tiles import static_cap_bytes
+    cap = float(static_cap_bytes(0.1))
+    for n, most, want in ((272, 24, 17), (136, 6, 4), (137, 12, 1), (12, 100, 12), (7, 0.5, 1)):
+        assert meanfield._equal_parts(n, cap / (most + 0.5), 0.1) == want
+
+
 def test_stack_disk_tier_host_bytes_and_prep_release_and_fields_aside(cpu_mesh_2x2, monkeypatch):
     """P2-3 (disk tier host_bytes == 0), P0-3 (Preparation.release), P1-1 (fields_aside), P0-8 (live_stages)."""
     mesh = cpu_mesh_2x2
@@ -246,6 +255,20 @@ def test_stack_disk_tier_host_bytes_and_prep_release_and_fields_aside(cpu_mesh_2
         assert prep.fields is None
     assert prep.fields is not None and prep.fields is not orig_fields
     np.testing.assert_array_equal(np.asarray(prep.fields), fields_np)
+
+    # The stored bands wait while the closure needs the room, unless they are the occupied ones, which it works on.
+    waves, slopes, real = fields_np[:1, :4], fields_np[1:, :4], fields_np[:1, 4:].real
+    those = pw.Orbitals(_rows(waves, mesh), None, np.zeros((1, 4)), 0, 4, split=_rows(real, mesh))
+    back = object.__new__(bands.Backward)
+    back.open = _rows(slopes, mesh)
+    for waits in (True, False):
+        back.stored = NS(prep=prep, bands=those, occupied=None if waits else those)
+        with back.aside():
+            pass
+        assert (back.stored.bands is not those) == waits
+        those = back.stored.bands
+        for found, want in ((those.rows, waves), (those.split, real), (back.open, slopes)):
+            np.testing.assert_array_equal(np.asarray(found), want)
 
     # P0-3: Preparation.release releases all stacks, breaks prep <-> Stack cycles, deletes fields
     s1 = Stack(prep, 2)
@@ -544,6 +567,8 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
             self.energy = np.array([[-0.5, 4.0]])
             self.receipt = {"seconds": {}}
 
+        fields_aside = staticmethod(contextlib.nullcontext)
+
         def lap(self, *_a, **_kw):
             pass
 
@@ -559,7 +584,7 @@ def test_meanfield_force_applies_space_group_symmetrization(tmp_path, monkeypatc
 
     class _StubWork:
         rule = NS(nu=[1.0], tau=[1.0])
-        field = _StubField()
+        field, closure = _StubField(), NS(aside=contextlib.nullcontext)
 
         @classmethod
         def of(cls, *_a, **_kw):

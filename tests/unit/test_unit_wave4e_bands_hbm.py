@@ -705,7 +705,7 @@ def test_blocks_both_sizing_and_early_z_release(cpu_mesh_2x2, monkeypatch):
         events.append(("closure", z_stack.store.is_deleted(), pulls.store.is_deleted()))
         return jnp.zeros_like(orb.rows), jnp.zeros_like(orb.rows), 0.0, 0.0
 
-    _closure.aside = contextlib.nullcontext
+    _closure.aside = back.aside = contextlib.nullcontext
     work = NS(prep=prep_s, field=NS(rest=lambda: None), closure=_closure)
     energies._outer_slope(work, [], z_stack, pulls_stack, 0, outer, np.ones((1, 4)), back)
     assert events == [("add", False), ("closure", True, False)]

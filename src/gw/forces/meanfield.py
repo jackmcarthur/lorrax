@@ -60,6 +60,16 @@ class Slope:
 # Programs on rows
 # ---------------------------------------------------------------------------
 
+def _equal_parts(n: int, size: float, share: float) -> int:
+    """Largest divisor of ``n`` for which as many arrays of ``size`` bytes stay in ``share`` of the budget.
+
+    Unequal parts would be padded, and that copies the occupied orbitals on the grid, 11 GB with 368 atoms.
+    """
+    from runtime.tiles import static_cap_bytes, tile_units
+    most = tile_units(size, n, cap_bytes=static_cap_bytes(share))
+    return next(d for d in range(most, 0, -1) if n % d == 0)
+
+
 @lru_cache(maxsize=4)
 def _hamiltonian_program(mesh, plan, cap_bytes: int = 128 << 20):
     from psp.dft_operators import apply_H_k_streamed
@@ -101,16 +111,11 @@ def _real_programs(mesh, plan):
     """
     from lxkit import ordered_psum
     from psp.vnl_ops import _apply_pack_coupling_rns
-    from runtime.tiles import static_cap_bytes, tile_units
     n_r = int(np.prod(plan.fft_grid))
 
     def in_pairs(n: int):
-        pairs = tile_units(16.0 * 6 * n_r, -(-n // 2), balanced=True, cap_bytes=static_cap_bytes(0.05))
-        steps = -(-n // (2 * pairs))
-
-        def cut(a):
-            return jnp.pad(a, ((0, 2 * pairs * steps - n), (0, 0))).reshape(steps, 2 * pairs, a.shape[1])
-        return cut
+        pairs = _equal_parts(-(-n // 2), 16.0 * 6 * n_r, 0.05)
+        return lambda a: jnp.pad(a, ((0, n % 2), (0, 0))).reshape(-1, 2 * pairs, a.shape[1])
 
     def on_grid(x, index, partner):
         return plan.to_rbox(pair_real_rows(x, partner), index, norm="ortho", compact_index=True)
@@ -177,7 +182,6 @@ def _grid_programs(mesh, plan):
     On the grid, too, the components of an orbital stand one after the other.
     """
     from lxkit import ordered_psum
-    from runtime.tiles import static_cap_bytes, tile_units
     n_r = int(np.prod(plan.fft_grid))
 
     def grid_of(c, index):
@@ -197,10 +201,9 @@ def _grid_programs(mesh, plan):
     def density(left, right, index):
         """``w`` with ``sum_n 2 Re <left_n|V|right_n> = sum_r w V``; rows, or values on the grid."""
         n, spins = right.shape[1], right.shape[2] // index.shape[1]
-        few = tile_units(16.0 * 4 * spins * n_r, n, balanced=True, cap_bytes=static_cap_bytes(0.1))
+        few = _equal_parts(n, 16.0 * 4 * spins * n_r, 0.1)
 
         def cut(a):
-            a = jnp.pad(a, ((0, 0), (0, -n % few), (0, 0)))
             return a.reshape(-1, few, a.shape[2])
 
         def add(total, args):
@@ -209,7 +212,7 @@ def _grid_programs(mesh, plan):
             prod = (a * b.real) if (not jnp.iscomplexobj(a)) else (a.real * b.real + a.imag * b.imag)
             return total + jnp.sum(prod.reshape(-1, n_r), axis=0), None
         total, _ = lax.scan(add, jnp.zeros(n_r), (
-            cut(left), cut(right), jnp.repeat(index, -(-n // few), axis=0)), unroll=1)
+            cut(left), cut(right), jnp.repeat(index, n // few, axis=0)), unroll=1)
         return 2.0 * ordered_psum(total, ("x", "y"))
     return (_compiled(mesh, to_grid, (ROWS, REP), ROWS), _compiled(mesh, times, (ROWS, REP, REP), ROWS),
             _compiled(mesh, density, (ROWS, ROWS, REP), REP))

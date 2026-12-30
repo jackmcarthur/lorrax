@@ -20,7 +20,8 @@ matrices.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import groupby
 from math import comb
@@ -754,6 +755,21 @@ class Backward:
         self.mixing = zeros((*bands.energy.shape, bands.energy.shape[1]), FACE, stored.mesh)
         self.final = jnp.zeros_like(stored.occupied.rows)
         self.open = jnp.zeros_like(bands.rows)
+
+    @contextmanager
+    def aside(self):
+        """All stored bands, and what they were given so far, wait on the host if the omitted ones need the room."""
+        from common.host_spill import restore_from_host, spill_to_host
+        stored, bands = self.stored, self.stored.bands
+        if stored.prep.roomy() or bands is stored.occupied or bands.split is None:
+            yield
+            return
+        held = [spill_to_host(x, delete=True) for x in (bands.rows, bands.split, self.open)]
+        try:
+            yield
+        finally:
+            rows, split_rows, self.open = (restore_from_host(x, consume=True) for x in held)
+            stored.bands = replace(bands, rows=rows, split=split_rows)
 
     def add(self, terms, matrices, outer: Outer, *, capture_y: dict | None = None) -> None:
         """``matrices``: a :class:`gw.forces.preparation.Stack` between fields, weights of q included."""

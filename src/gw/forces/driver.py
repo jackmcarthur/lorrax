@@ -196,7 +196,8 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
         check_edge(float(prep.energy[:, -1].min()) * RYD_TO_EV)
 
         def gradient(label, slope, *, symmetrize: bool = True):
-            found = work.field.force(slope, symmetrize=symmetrize)
+            with prep.fields_aside(), work.closure.aside():
+                found = work.field.force(slope, symmetrize=symmetrize)
             prep.lap(f"response, {label}")
             check_net_force(label, 1000.0 * RYD_TO_EV * found)
             return found
