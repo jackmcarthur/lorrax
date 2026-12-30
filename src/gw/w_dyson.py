@@ -1810,7 +1810,7 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
     if refused is None and tier == 0 and mesh_is_faster("solve_lu", int(stack), int(n), mesh_xy):
         try:
             probe()
-        except Exception:                                           # noqa: BLE001 - admit probes again and says why
+        except (ImportError, OSError, RuntimeError, ValueError):    # no such solver here: admit probes again and says why
             pass
         else:                                                       # few matrices: whole ones leave ranks idle
             routes, probe = routes[::-1], None
