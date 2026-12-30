@@ -13,12 +13,14 @@ from .resolve import mesh_platform
 from ._active_local import active_local_route
 
 
-def cuda_lhs_compiler_options(mesh) -> dict[str, bool] | None:
+def cuda_lhs_compiler_options(mesh) -> dict[str, bool | int] | None:
     """CUDA-only latency-hiding scheduler options for multi-GPU SUMMA kernels.
 
     Enabled ONLY on multi-GPU CUDA meshes (``px > 1`` and ``py > 1``) so
     XLA overlaps ``panel_matmul``'s prefetched panel all-gathers behind the
-    local GEMMs.  Returns ``None`` on ROCm (avoids RCCL async-collective
+    local GEMMs.  A panel starts two (A over ``y``, B over ``x``) and the
+    scheduler keeps one collective in flight unless told otherwise.
+    Returns ``None`` on ROCm (avoids RCCL async-collective
     cross-communicator deadlocks), CPU, and 1x1 meshes.
     """
     from lxkit import leg_for_platform
@@ -28,7 +30,8 @@ def cuda_lhs_compiler_options(mesh) -> dict[str, bool] | None:
     py = int(mesh.shape.get("y", 1))
     if px <= 1 or py <= 1:
         return None
-    return {"xla_gpu_enable_latency_hiding_scheduler": True}
+    return {"xla_gpu_enable_latency_hiding_scheduler": True,
+            "xla_gpu_experimental_parallel_collective_overlap_limit": 2}
 
 
 def _has_tracer(obj) -> bool:
@@ -103,7 +106,10 @@ def cuda_lhs_jit(mesh, fn=None, **jit_kwargs):
 # Overlap: under XLA's default scheduler the prefetched gather runs on the compute stream, 0.01-0.02
 #   ms per tau node overlapped (2953).  The latency-hiding scheduler hides it (Sigma tau -4 to -6% at
 #   P16; 2953, 2958) but stays off: +0.5 GB/rank unpriced (2953), and before 676eeb9a2 remat
-#   reordered a loop-counter read under it (2961).
+#   reordered a loop-counter read under it (2961).  Switched on it hid B's gather only: A's was turned
+#   row-major on arrival and one collective was in flight, so A's waited for no GEMM and every GEMM for
+#   A's.  Both gathers behind the GEMM: 12800^2 times 12800x1600 on 4 A100s 47.3 -> 35.8 ms, bitwise;
+#   either change alone 0 % (2026-12-30).
 # Decides it: at P16 the band-panel exchange is most of a build (all-gathers 1.2 of 1.85 ms; 2949).
 def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=False,
                  transa="N", transb="N", compiler_options=None, c=None,
@@ -666,8 +672,13 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             # and hoisting full-matrix {1,0,2}/{2,0,1} copies out of the scan.
             left = with_layout_constraint(left, _lay3)
             right = with_layout_constraint(right, _lay3)
-            return (lax.all_gather(left, 'y', axis=2, tiled=True),
-                    lax.all_gather(right, 'x', axis=1, tiled=True))
+            # Both panels travel and wait contraction-major, ``(K, q, .)``, as an all-gather writes
+            # them, and are turned where they are multiplied (``product``). Turned on arrival they
+            # hold their transfers before the GEMM that is meant to hide them.
+            left = with_layout_constraint(jnp.transpose(left, (2, 0, 1)), _lay3)
+            right = with_layout_constraint(jnp.swapaxes(right, 0, 1), _lay3)
+            return tuple(with_layout_constraint(lax.all_gather(t, axis, axis=0, tiled=True), _lay3)
+                         for t, axis in ((left, 'y'), (right, 'x')))
 
         def interval(j):
             off = first(j)
@@ -681,7 +692,8 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             return jnp.stack([lo, hi], axis=1).astype(jnp.int32)
 
         def product(cs, panel, j, *, bnd=None, first_panel=False):
-            left, right = panel
+            left, right = (with_layout_constraint(t, _lay3) for t in panel)
+            left, right = jnp.transpose(left, (1, 2, 0)), jnp.swapaxes(right, 0, 1)
             if active and bnd is None:
                 bnd = interval(j)
             panel_beta = beta0_c if first_panel else 1.0

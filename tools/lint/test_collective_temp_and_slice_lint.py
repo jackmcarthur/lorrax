@@ -34,7 +34,6 @@ _RULE_52A_RATCHET: dict[str, int] = {
 
 #: Exact bidirectional ratchet for audited un-chunked non-leading-axis all_gather sites (actual == budget).
 _RULE_52B_RATCHET: dict[str, int] = {
-    "services/distrib_la/src/distrib_la/_panel_matmul.py": 2,
     "services/symmetry_maps/src/symmetry_maps/qgrid_trs.py": 2,
     "services/symmetry_maps/src/symmetry_maps/unfold_load.py": 4,
     "src/bse/bse_ring_comm.py": 4,

@@ -1283,7 +1283,8 @@ def test_panel_matmul_enables_latency_hiding_scheduler_on_cuda(monkeypatch):
     pm._interleaved_kernel.cache_clear()
     monkeypatch.setattr(pm, "mesh_platform", lambda _m: "CUDA")
     pm._interleaved_kernel(mesh, q=1, m=16, k=16, n=16, width=4)
-    assert captured[-1] == {"xla_gpu_enable_latency_hiding_scheduler": True}
+    assert captured[-1] == {"xla_gpu_enable_latency_hiding_scheduler": True,
+                            "xla_gpu_experimental_parallel_collective_overlap_limit": 2}
 
     # Explicit compiler_options overrides default (passed as hashable tuple of pairs)
     pm._interleaved_kernel.cache_clear()

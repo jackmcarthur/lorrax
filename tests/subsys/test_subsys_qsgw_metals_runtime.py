@@ -789,8 +789,10 @@ def test_cuda_lhs_jit_top_and_nested():
 
     # 1. Platform & mesh-size gating: CUDA px>1 ONLY; never ROCm, CPU, or 1x1.
     with patch.object(pm, "mesh_platform", return_value="CUDA"):
-        assert cuda_lhs_compiler_options(mesh2) == {
-            "xla_gpu_enable_latency_hiding_scheduler": True
+        lhs = cuda_lhs_compiler_options(mesh2)
+        assert lhs == {
+            "xla_gpu_enable_latency_hiding_scheduler": True,
+            "xla_gpu_experimental_parallel_collective_overlap_limit": 2,
         }
         assert cuda_lhs_compiler_options(mesh1) is None
     for plat in ("ROCm", "cpu"):
@@ -836,12 +838,10 @@ def test_cuda_lhs_jit_top_and_nested():
     assert isinstance(plan._fn_no_c, pm._CudaLhsJit)
     assert isinstance(plan._fn_with_c, pm._CudaLhsJit)
     assert isinstance(plan_b1._fn_with_c, pm._CudaLhsJit)
-    assert plan._fn_no_c.compiler_options == {
-        "xla_gpu_enable_latency_hiding_scheduler": True
-    }
+    assert plan._fn_no_c.compiler_options == lhs
     assert isinstance(pm_k, pm._CudaLhsJit)
     assert isinstance(step_fn, pm._CudaLhsJit)
-    assert {"xla_gpu_enable_latency_hiding_scheduler": True} in recorded_opts
+    assert lhs in recorded_opts
 
     try:
         # 2a. matmul_plan (_panel_plan): top-level, .lower(), nested jax.jit, jax.eval_shape

@@ -58,7 +58,12 @@ FLOPs/rank; $O(s B (m+n) k / p)$ comms/rank):
   (CUDA DMMA / ROCm MFMA, fusing `weights`/`conj_b`) or CPU interval panels;
   unbounded GPU stacks ($n_p \ge 3$) accumulate in place (`beta=1`) via
   `lorrax_cublas_local_prepared_active_range_gemm`. Top-level multi-GPU CUDA
-  enables `cuda_lhs_jit`; ROCm keeps LHS off.
+  enables `cuda_lhs_jit`; ROCm keeps LHS off. Both gathers of panel `j+1` run
+  behind the GEMM of panel `j` only because two collectives may be in flight
+  (`cuda_lhs_compiler_options`) and nothing consumes a gathered panel inside its
+  own trip (both travel contraction-major and are turned in `product`, not on
+  arrival). The option alone does not show this: `tests/stress` `test_gpu_2_*`
+  reads the compiled schedule.
 - **`batch_gram` & flat mesh:** `batch_gram` slices optional `(row_slice,
   col_slice)` on resident batch factors, runs local active-range GEMM, and sends
   only the output slab to `P(None,'x','y')` via one `all_to_all` (zero SUMMA;

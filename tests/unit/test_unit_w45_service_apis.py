@@ -320,7 +320,9 @@ def test_w45_cholesky_face_plan_and_panel_matmul_capability(monkeypatch):
     monkeypatch.setattr(pm, "mesh_platform", lambda _m: "cpu")
     assert pm.cuda_lhs_compiler_options(mock_mesh) is None
     monkeypatch.setattr(pm, "mesh_platform", lambda _m: "CUDA")
-    assert pm.cuda_lhs_compiler_options(mock_mesh) == {"xla_gpu_enable_latency_hiding_scheduler": True}
+    assert pm.cuda_lhs_compiler_options(mock_mesh) == {
+        "xla_gpu_enable_latency_hiding_scheduler": True,
+        "xla_gpu_experimental_parallel_collective_overlap_limit": 2}
 
 
 # ---------------------------------------------------------------------------
