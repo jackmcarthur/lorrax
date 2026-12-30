@@ -688,15 +688,16 @@ def compile_w_model_ahead(config, meta, sym, mesh_xy):
 
 
 def _tangential_stage4_peak_with_f(wfns, meta, mesh_xy, *, wfns_extra=None, mu_bases=None) -> float:
-    """Estimated Stage 4 (tangential pole fit) per-rank GPU peak with live ``F``: ``F + M + ritz_1q_ws``.
+    """Estimated Stage 4 (tangential pole fit) per-rank GPU peak with live ``F``: ``F + V + ritz_1q_ws``.
 
-    Shares :func:`gw.screening.tangential_stage4_ritz_1q_ws` with
-    :mod:`common.memory_plan` (about ``35 * M`` for ``mu >= 4096``)
-    so runtime ``vacate_psi_faces_for_class2`` matches the planner 100%.
+    Shares :func:`gw.screening.tangential_stage4_ritz_1q_ws` with :mod:`common.memory_plan`. A scalar
+    run with time reversal is priced on its recipe's directions (``tangential_fit_bytes``).
     """
-    from .screening import psi_face_bytes_per_rank, tangential_stage4_ritz_1q_ws
+    from .screening import psi_face_bytes_per_rank, tangential_fit_bytes, tangential_stage4_ritz_1q_ws
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     ranks = max(1, px * py)
+    recipe = getattr(meta, "tangential_recipe", None) or {}
+    even = mu_bases is None and bool((recipe.get("census") or {}).get("trs_allowed", False))
     if mu_bases is not None and len(mu_bases) >= 2:
         mu = max(int(mu_bases[0].n_packed), 3 * int(mu_bases[1].n_packed))
     else:
@@ -705,8 +706,17 @@ def _tangential_stage4_peak_with_f(wfns, meta, mesh_xy, *, wfns_extra=None, mu_b
     if wfns_extra is not None and wfns_extra is not wfns:
         f_bytes += psi_face_bytes_per_rank(wfns_extra, mesh_xy)
     m_bytes = 16.0 * float(mu) * float(mu) / float(ranks)
-    _, ritz_1q_ws = tangential_stage4_ritz_1q_ws(mu, px, py)
-    return float(f_bytes) + m_bytes + ritz_1q_ws
+    if not even:
+        return float(f_bytes) + m_bytes + tangential_stage4_ritz_1q_ws(mu, px, py)[1]
+    from .tangential_directions import port_extent
+    from .tangential_execution import constructor_side_upper_bound
+    side = constructor_side_upper_bound(recipe, ordered=False, odd_moments=False, logical_n=mu,
+                                        column_extent=port_extent(mesh_xy))
+    import distrib_la
+    from common.gpu_utils import device_budget_bytes
+    return float(f_bytes) + m_bytes + tangential_fit_bytes(
+        mu, px, py, n_q=int(meta.nk_tot), trs_allowed=True, columns=side, room=device_budget_bytes(),
+        platform=distrib_la.mesh_platform(mesh_xy))
 
 
 def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,

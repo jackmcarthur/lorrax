@@ -209,6 +209,36 @@ def tangential_resident_peak_bytes(
     )
 
 
+def tangential_fit_bytes(mu: int, px: int, py: int, *, n_q: int, trs_allowed: bool, columns: int | None = None,
+                         room: float | None = None, platform: str = "CUDA") -> float:
+    """Per-rank bytes a scalar run's pole fit takes beside V and the wavefunctions: with time reversal
+    V^-1/2, which the passivity check reads, and the even reduction of one q, in float64 where q = 0 is
+    the only one; without it the ordered reduction.
+
+    The reduction's two small eigenproblems, of the kept rank and of the iteration's columns, run whole
+    on one device where the service finds that faster within ``room`` (``distrib_la.decide_route``):
+    eight matrices there, the solver's workspace among them. On 16 A100 the kept rank of 15,360 took
+    15 GB so, beside 5 GB for everything the mesh shares.
+    """
+    if not trs_allowed:
+        return tangential_stage4_ritz_1q_ws(mu, px, py)[1]
+    import numpy as np
+    import distrib_la
+    from .tangential_execution import SUBSPACE_MIN_SIDE, SUBSPACE_OVERSAMPLING
+    ranks, real = max(1, int(px) * int(py)), int(n_q) == 1
+    root = 16.0 * float(mu) * float(mu) / float(ranks)
+    side, fit = tangential_stage4_ritz_1q_ws(mu, px, py, even=True, real=real, columns=columns)
+    dtype, kept = np.dtype(np.float64 if real else np.complex128), -(-3 * int(mu) // 4)
+    small = (kept, int(SUBSPACE_OVERSAMPLING * kept)) if side >= SUBSPACE_MIN_SIDE else (kept,)
+    for n in small if ranks > 1 else ():
+        whole = 8 * dtype.itemsize * n * n
+        if distrib_la.decide_route("eigh", nb=1, n=n, dtype=dtype, ranks=ranks, room=None if room is None else int(room),
+                                   workspace_bytes=whole, platform=platform).local_batch:
+            held = dtype.itemsize * n * (3 * n + int(mu)) / ranks
+            fit = max(fit, whole + held)
+    return root + fit
+
+
 def tangential_sweep_peak_bytes(
     *,
     n_mu: int,
@@ -257,16 +287,33 @@ def tangential_coulomb_roots_resident_peak(
     )
 
 
-def tangential_stage4_ritz_1q_ws(mu: int, px: int, py: int) -> tuple[int, float]:
-    """Shared Stage 4 (tangential pole fit) ``(r_est, ritz_1q_ws)`` per-rank bytes.
+def tangential_stage4_ritz_1q_ws(mu: int, px: int, py: int, *, even: bool = False, real: bool = False,
+                                 columns: int | None = None) -> tuple[int, float]:
+    """Shared Stage 4 (tangential pole fit) ``(r_est, ritz_1q_ws)`` per-rank bytes for one q.
 
-    Smooth, strictly monotone formula across all ``mu >= 1``: the fit's peak is the assembly
-    of ``G`` and ``H`` on ``r_est = max(1, round(2.1 * mu))`` kept directions, taking
+    ``even`` (scalar response with time reversal, on the face): the largest stage of
+    ``_face_reduce_even_compact`` (``tangential_capacity.even_reduction_entries``) for ``columns``
+    selected directions; without a recipe the compact one's, fourteen line frequencies and their
+    conjugates at mu/16, three imaginary ones at mu/4 and mu/8 at infinity: 2.625 mu, of which the pole
+    budget keeps 3 mu/4. Below ``SUBSPACE_MIN_SIDE`` the whole Gram eigenproblem is the largest stage.
+    ``real``: every q is its own negative, and the fit runs in float64.
+
+    Otherwise (ordered, bispinor) a smooth, strictly monotone formula across all ``mu >= 1``: the
+    assembly of ``G`` and ``H`` on ``r_est = max(1, round(2.1 * mu))`` kept directions, taking
     ``6 * r_est^2 + 4 * mu * r_est`` complex128 entries over the mesh plus 32 MiB overhead.
     """
     mu_i = max(1, int(mu))
     px_i, py_i = max(1, int(px)), max(1, int(py))
     ranks = px_i * py_i
+    if even:
+        from .tangential_capacity import SYEVD_WORKSPACE_TILES, even_reduction_entries
+        from .tangential_execution import SUBSPACE_MIN_SIDE
+        r_est = max(1, int(round(2.625 * mu_i)) if columns is None else int(columns))
+        item = 8 if real else 16
+        handed, beside = even_reduction_entries(side=r_est, packed=mu_i, infinity=-(-mu_i // 8), kept=-(-3 * mu_i // 4))
+        if r_est < SUBSPACE_MIN_SIDE:
+            beside = max(beside, (1.0 + SYEVD_WORKSPACE_TILES[item]) * r_est * r_est)
+        return r_est, float(item) * float(handed + beside) / float(ranks) + float(32 << 20)
     r_est = max(1, int(round(2.1 * mu_i)))
     ritz_1q_ws = 16.0 * float(6 * r_est * r_est + 4 * mu_i * r_est) / float(ranks) + float(32 << 20)
     return r_est, float(ritz_1q_ws)

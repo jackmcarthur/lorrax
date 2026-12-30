@@ -491,7 +491,7 @@ def test_w31_8_c1_rsvd_zero_rep_probe_and_distributed_dilation_p4():
 def test_w31_8_c2_c8_stage4_floor_face_reduction_and_room_cap():
     from common.memory_plan import build_gw_memory_plan
     from gw import tangential_recipe
-    from gw.screening import tangential_stage4_ritz_1q_ws
+    from gw.screening import tangential_fit_bytes, tangential_stage4_ritz_1q_ws
     from gw.tangential_execution import face_reduction_bytes
     from gw.tangential_screening import _tangential_stage4_peak_with_f
 
@@ -517,7 +517,8 @@ def test_w31_8_c2_c8_stage4_floor_face_reduction_and_room_cap():
         restart=False, ranks_per_node=4, host_node_total_bytes=251 << 30,
     )
     s4_stage = next(s for s in plan_s4.stages if s.name == "4. Pole fit W(q,omega)")
-    assert s4_stage.peak_bytes >= ritz_1q
+    # Time reversal holds here: the plan prices the even reduction, not the ordered one's floor above.
+    assert s4_stage.peak_bytes >= tangential_fit_bytes(mu, px, py, n_q=5, trs_allowed=True) >= 20.0 * m_bytes
 
     # (b) face_reduction_bytes prices sequential max instead of monolithic 2*(14*r^2 + 12*n*r)*16/P!
     mesh_16 = NS(shape={"x": 4, "y": 4})

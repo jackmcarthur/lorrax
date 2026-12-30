@@ -432,12 +432,17 @@ def pad_states(states, widths, infinity, infinity_width):
     (``recipe_panel_widths``, ``recipe_infinity_width``); it is never below
     the array, so no panel is ever cut.
     """
+    padded = {}          # a panel two states share is padded once
+
     def pad(a, w):
         if int(a.shape[-1]) > int(w):
             raise ValueError(f"GATE tangential_carrier: got: a panel of {int(a.shape[-1])} columns on a "
                              f"carrier of {int(w)}; want: carrier >= panel; why: a carrier is the recipe "
                              "bound or the panel's own width, never narrower")
-        return a if int(a.shape[-1]) == int(w) else _pad_columns(a.sharding, a.shape, int(w))(a)
+        if (id(a), int(w)) not in padded:
+            padded[id(a), int(w)] = (a if int(a.shape[-1]) == int(w)
+                                     else _pad_columns(a.sharding, a.shape, int(w))(a))
+        return padded[id(a), int(w)]
     return ([(st[0], *(pad(a, w) for a in st[1:])) for st, w in zip(states, widths)],
             tuple(pad(a, infinity_width) for a in infinity))
 

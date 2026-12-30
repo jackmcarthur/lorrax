@@ -134,6 +134,14 @@ on square $P = P_x P_y$.
   `_COMPACT_EVEN_MAX_RUNGS = 2` in `tangential_constructor._select_bounded_compact_width`)
   compacts `eigh_ritz` + Stage 2/3 whenever the carrier size reduction satisfies
   `compact_ritz_carrier`'s minimum-size and contraction gates.
+  An even face round (`_face_reduce_even_compact`) holds at most two $R\times R$
+  matrices: `face_even_members` writes $G$ strip by strip into the tile of its
+  second product, $Q^\dagger\partial_sWQ$, with the pencil axes tile-interleaved
+  ([finite | infinity] on every rank, so blocks join and split without exchange).
+  `face_kept_subspace` then takes the kept directions from products with $G$
+  ([theory](../theory/tangential-w-model.md)) and falls back to the eigensolver,
+  in $G$'s own tile, when it is not accepted. The second state
+  of a conjugate line pair is not stored. `even_reduction_entries` prices all of it.
   Inert padding uses **distinct** negative sentinels (preventing rocSOLVER
   `zheevd` NaN eigenvectors). Matrix-free 24-step DGKS Lanczos certifies
   passivity without materializing $n \times n$.

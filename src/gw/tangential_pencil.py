@@ -521,6 +521,12 @@ def _interleave_real_pair_tile(x):
     return jnp.stack((re, im), axis=-1).reshape(x.shape[:-1] + (2 * int(x.shape[-1]),))
 
 
+@lru_cache(maxsize=16)
+def _interleave_face_program(matrix_sharding):
+    return jax.jit(lambda x: on_tiles(_interleave_real_pair_tile, matrix_sharding, (x,)),
+                   out_shardings=matrix_sharding)
+
+
 def interleave_real_pair(x, *, matrix_sharding=None):
     """Apply unitary pairing ``(X, X*) P = (sqrt(2) Re X, sqrt(2) Im X)`` as adjacent pairs.
 
@@ -529,7 +535,7 @@ def interleave_real_pair(x, *, matrix_sharding=None):
     """
     if matrix_sharding is None:
         return _interleave_real_pair_tile(x)
-    return on_tiles(_interleave_real_pair_tile, matrix_sharding, (x,))
+    return _interleave_face_program(matrix_sharding)(x)
 
 
 def _apply_real_shift_right_tile(m, sigma, omega, pair):
@@ -685,13 +691,14 @@ def _finite_column_g_real_paired_tile(a, b, derivative, sigma_r, omega_r, pair_r
 
 
 def pair_real_state_blocks(
-    states, *, matrix_sharding=None, counts=None, widths=None, to_real=None,
+    states, *, matrix_sharding=None, counts=None, widths=None, to_real=None, consume=False,
 ):
     """Validate conjugate pairs and convert complex states to ordered ``float64`` blocks.
 
     Complex conjugate pairs ``(s, s*)`` are interleaved via :func:`interleave_real_pair`
     and placed first, followed by real-axis states projected via ``to_real``. Returns a
     list of ``(orig_idx, sigma, omega, is_pair, (s0, q, o, d), orig_w, new_w)`` entries.
+    ``consume`` deletes each pair's complex panels once they are interleaved.
     """
     real_fn = to_real or (lambda a: _matrix_layout(jnp.real(a).astype(jnp.float64), matrix_sharding))
     pair_entries, real_entries = [], []
@@ -713,6 +720,10 @@ def pair_real_state_blocks(
                     "GATE tangential_real_pair: complex line state must be paired with its exact conjugate"
                 )
             panels = tuple(interleave_real_pair(a, matrix_sharding=matrix_sharding) for a in (q0, o0, d0))
+            if consume:
+                from common.host_spill import safe_delete
+                jax.block_until_ready(panels)
+                safe_delete(q0, o0, d0)
             pair_entries.append((idx, float(s0.real), float(s0.imag), True, (s0, *panels), w0, 2 * w0))
             idx += 2
         else:
@@ -863,6 +874,149 @@ def assemble_tangential_pencil_real_paired(
         h_meta_extra=dict(_real_paired=True, sigma=sigma, omega=omega, pair=pair),
         q_norm2=q_norm2,
     )
+
+
+# ---- the even Gram matrix on the face, written into the derivative product's own tile ----
+#
+# With the infinity states as further columns, Q^ = [Q | Q_inf] and O^ = [O | 2 M1 Q_inf], one product
+# A = O^^H Q^ holds every inner product of (W 18, W 19) but the confluent ones: G_f,inf = O^H Q_inf and
+# G_inf,inf are entries of A, G_ff is its divided difference A - A^H, and H follows from G and A. Both
+# products are R x R, so holding them beside G, its symmetrized copies and the division's temporaries
+# took eleven R x R tiles. The derivative product is read only where two supports are confluent, entry
+# by entry, so G overwrites it, a row strip at a time. The pencil axis is tile-interleaved (above):
+# every rank's tile is [finite | infinity], and joining the blocks moves no byte.
+
+#: Row strips of the assembly: the division computes four cases per entry, a few tiles' worth of
+#: temporaries for a whole tile and a fraction of one for a sixteenth of it.
+GRAM_STRIPS = 16
+
+
+def _complex_gram_strip(a, b, d, row, col, w, finite):
+    """Rows of G, and their share of the phase charge sums, for complex nodes ``s`` (Ry^2).
+
+    ``a``, ``b`` [b,h,C] are rows of A and of A^H, ``d`` [b,h,F] of Q^H dW/ds Q, ``row``/``col`` the
+    nodes of the rows and of the finite columns, ``w`` [b,h] the phase weights or None.
+    """
+    (sr,), (sc,) = row, col
+    a_f, b_f = a[..., :finite], b[..., :finite]
+    g_f = _finite_column_g(a_f, b_f, d, sr, sc)
+    g = jnp.concatenate((g_f, a[..., finite:]), axis=-1)
+    if w is None:
+        return g, ()
+    left = jnp.conj(sr)[:, :, None]
+    h = jnp.concatenate((0.5 * ((sc[:, None, :] + left) * g_f - a_f - b_f),
+                         left * a[..., finite:] - b[..., finite:]), axis=-1)
+    w = w[:, :, None]
+    return g, (jnp.sum(w * (g.imag * h.real), axis=-2), jnp.sum(w * (g.real * h.imag), axis=-2))
+
+
+def _real_gram_strip(a, b, d, row, col, w, finite):
+    """:func:`_complex_gram_strip` for real-paired states: ``row``/``col`` are (sigma, omega, pair)."""
+    g_f = _finite_column_g_real_paired_tile(a[..., :finite], b[..., :finite], d, *row, *col)
+    g = jnp.concatenate((g_f, a[..., finite:]), axis=-1)
+    if w is None:
+        return g, ()
+    sigma, omega, pair = row
+    left = _apply_real_shift_left_tile(g, sigma, -omega, pair)
+    right = _apply_real_shift_right_tile(g_f, *col)
+    h = jnp.concatenate((0.5 * (right + left[..., :finite] - a[..., :finite] - b[..., :finite]),
+                         left[..., finite:] - b[..., finite:]), axis=-1)
+    halves = lambda x: x.reshape(x.shape[0], x.shape[1] // 2, 2, x.shape[2])
+    g2, h2, w = halves(g), halves(h), w[:, ::2, None]
+    return g, (jnp.sum(w * g2[:, :, 0] * h2[:, :, 1], axis=-2), jnp.sum(w * g2[:, :, 1] * h2[:, :, 0], axis=-2))
+
+
+@lru_cache(maxsize=16)
+def gram_tiles_program(mesh, finite: int, real_paired: bool, phases: bool, strips: int = GRAM_STRIPS):
+    """``(A, D, w, rows, cols) -> (G, phase sums)`` on the face; ``D`` is donated and becomes ``G``.
+
+    ``A = O^^H Q^`` and ``D = Q^^H [dW/ds Q | 0]`` are [b,R,R] in the tile-interleaved order of
+    [finite | infinity], ``w`` the [b,F] phase weights (``phases``; else ()), ``rows`` and ``cols`` the
+    [b,F] node vectors of :func:`_complex_gram_strip` or :func:`_real_gram_strip`, all replicated.
+    ``G`` is Hermitian up to the rounding of ``D`` in the confluent blocks. The phase sums are the two
+    replicated [b,R] row sums of ``density_gram``, in the order of the tiles.
+    """
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from distrib_la import cuda_lhs_jit
+    from lxkit import ordered_psum
+    p = int(mesh.shape["x"])
+    if int(mesh.shape["y"]) != p or int(finite) % p:
+        raise ValueError(f"GATE tangential_tile_order: got: {int(finite)} finite columns on a "
+                         f"{p}x{int(mesh.shape['y'])} mesh; want: a multiple of a square mesh's side")
+    f = int(finite) // p
+    even = 2 if real_paired else 1                 # a (Re, Im) pair stays in one strip
+    if f % even:
+        raise ValueError(f"GATE tangential_real_pair: got: {f} finite rows per rank; want: an even number; "
+                         "why: every (Re, Im) micro-pair must stay rank-local")
+    strip_rows = _real_gram_strip if real_paired else _complex_gram_strip
+    across = tuple((x * p + y, y * p + x) for x in range(p) for y in range(p))
+    height = even * max(1, -(-f // (even * int(strips))))
+
+    def adjoint_rows(a, lo, n):
+        """Rows ``lo : lo + n`` of A^H: the same columns of the tile across the diagonal.
+
+        They travel as one flat vector. XLA gives a slice the layout its transpose wants, and A the
+        slice's: without the reshape in between, the loop held a transposed copy of the whole of A.
+        """
+        t = jax.lax.dynamic_slice_in_dim(a, lo, n, axis=-1)
+        flat = t.reshape(t.shape[0], -1)
+        return _adjoint((jax.lax.ppermute(flat, ("x", "y"), perm=across) if p > 1 else flat).reshape(t.shape))
+
+    def local(a, g, w, rows, cols):
+        def step(lo, n, carry):
+            g, sums = carry
+            cut = lambda v, axis: jax.lax.dynamic_slice_in_dim(v, lo, n, axis=axis)
+            g_s, add = strip_rows(cut(a, -2), adjoint_rows(a, lo, n), cut(g, -2)[..., :f],
+                                  tuple(cut(v, -1) for v in rows), cols, cut(w[0], -1) if phases else None, f)
+            return (jax.lax.dynamic_update_slice_in_dim(g, g_s, lo, axis=-2),
+                    tuple(s + t for s, t in zip(sums, add)))
+        whole = f // height
+        zero = jnp.zeros((a.shape[0], a.shape[-1]), jnp.float64)
+        carry = jax.lax.fori_loop(0, whole, lambda i, c: step(i * height, height, c),
+                                  (g, (zero, zero) if phases else ()))
+        if f > whole * height:
+            carry = step(whole * height, f - whole * height, carry)
+        g, sums = carry
+        n_inf = a.shape[-1] - f
+        if n_inf:
+            b = adjoint_rows(a, f, n_inf)
+            corner = 0.5 * (a[..., f:, f:] + b[..., f:])
+            g = jax.lax.dynamic_update_slice_in_dim(g, jnp.concatenate((b[..., :f], corner), -1), f, axis=-2)
+        return g, tuple(jax.lax.all_gather(ordered_psum(s, "x").T, "y", axis=0, tiled=True).T for s in sums)
+
+    face, rep, row, col = P(None, "x", "y"), P(), P(None, "x"), P(None, "y")
+    n_nodes = 3 if real_paired else 1
+    out = (face, (rep, rep) if phases else ())
+    sharded = lambda spec: NamedSharding(mesh, spec)
+    return cuda_lhs_jit(
+        mesh, shard_map(local, mesh=mesh, check_vma=False, out_specs=out,
+                        in_specs=(face, face, (row,) if phases else (), (row,) * n_nodes, (col,) * n_nodes)),
+        donate_argnums=(1,), out_shardings=(sharded(face), (sharded(rep),) * 2 if phases else ()))
+
+
+@lru_cache(maxsize=32)
+def tile_panels_program(mesh, kind: str, width: int = 0):
+    """Rank-local column work on face panels, no byte moved: ``join`` [b,n,F] and [b,n,r] in the
+    tile-interleaved order, ``pad`` with ``width`` zero columns, ``tail`` the last ``width`` columns of
+    the tiles and ``head`` the others, ``cols`` scales columns and ``both`` rows and columns (the operand
+    donated)."""
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    p = int(mesh.shape["y"])
+    face = P(None, "x", "y")
+    each = int(width) // p
+    body, specs = {
+        "join": (lambda a, b: jnp.concatenate((a, b), axis=-1), (face, face)),
+        "pad": (lambda a: jnp.pad(a, ((0, 0), (0, 0), (0, each))), (face,)),
+        "head": (lambda a: a[..., :a.shape[-1] - each], (face,)),
+        "tail": (lambda a: a[..., a.shape[-1] - each:], (face,)),
+        "cols": (lambda a, s: a * s[:, None, :], (face, P(None, "y"))),
+        "both": (lambda a, r, s: a * r[:, :, None] * s[:, None, :], (face, P(None, "x"), P(None, "y"))),
+    }[kind]
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=specs, out_specs=face, check_vma=False),
+                   out_shardings=NamedSharding(mesh, face),
+                   donate_argnums=(0,) if kind in ("cols", "both") else ())
 
 
 def ordered_infinity_pencil_column(finite, infinity, *, matmul, matrix_sharding=None):

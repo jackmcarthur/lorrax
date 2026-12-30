@@ -283,7 +283,7 @@ def test_w34_b2_b_face_stream_to_file_zero_leak_and_stationarity(monkeypatch, tm
         arr = collectives.device_put_process_local(np.zeros((nb, n, n), dtype=np.complex128), face_sh)
         if sample_ids is None:
             return {f: arr for f in fields}, {}
-        return {int(sid): {f: arr for f in fields} for sid in sample_ids}, {}
+        return {f: arr[:, None].repeat(len(sample_ids), axis=1) for f in fields}, {}
 
     def _fake_inf_dirs(_kern, _m1, _w, **_kw):
         q_inf = collectives.device_put_process_local(np.zeros((1, n, 2), dtype=np.complex128), face_sh)

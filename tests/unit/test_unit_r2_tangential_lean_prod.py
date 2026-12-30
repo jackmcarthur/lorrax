@@ -392,7 +392,7 @@ def test_constructor_lean_prod_skips_postfit_moment_read_and_staged_eigh(tmp_pat
         arr = collectives.device_put_process_local(np.zeros((nb, n, n), dtype=np.complex128), face_sh)
         if sample_ids is None:
             return {f: arr for f in fields}, {}
-        return {int(sid): {f: arr for f in fields} for sid in sample_ids}, {}
+        return {f: arr[:, None].repeat(len(sample_ids), axis=1) for f in fields}, {}
 
     def _fake_route(*_a, stream_outputs=False, **_kw):
         col_ext = lambda k: max(2, int(-(-max(1, int(k)) // 2) * 2))

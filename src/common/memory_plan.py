@@ -628,6 +628,7 @@ def _evaluate_gw_stage_model(
         screening_host_staging_plan,
         should_vacate_psi_faces_for_class2,
         tangential_resident_peak_bytes,
+        tangential_fit_bytes,
         tangential_stage4_ritz_1q_ws,
         tangential_sweep_peak_bytes,
     )
@@ -1565,7 +1566,9 @@ def _evaluate_gw_stage_model(
                     lu_beside = float(dyson_lu_workspace(mu, px, py, platform=plat_u, room=0.0).at(ranks))
                 w_dyson_b, group = tangential_sweep_peak_bytes(
                     n_mu=mu, n_q=n_q_scr, ranks=ranks, F_bytes=beside_b, n_samples=int(sweep_samples),
-                    fit_bytes=tangential_stage4_ritz_1q_ws(mu, px, py)[1] + QM + F, budget_bytes=budget,
+                    fit_bytes=tangential_fit_bytes(mu, px, py, n_q=nq, trs_allowed=trs_allowed,
+                                                   room=budget, platform=plat_u) + QM + F,
+                    budget_bytes=budget,
                     lu_ws_bytes=lu_beside, contexts_bytes=dyson_contexts,
                 )
                 w_dyson_lbl = f"{group} of {int(sweep_samples)} samples + dist Dyson"
@@ -1687,7 +1690,9 @@ def _evaluate_gw_stage_model(
                 ritz_route, ritz_reason = "local-batch", "fits room (1 a2a in/out)"
             elif is_scalar_tangential:
                 # Wave 29 Seam C: 1-q streamed H_pinv + face_batch=1 + F-vacation if tight.
-                s4_with_f = s4_base + (M if v_host_staged else 0.0) + ritz_1q_ws
+                s4_with_f = (s4_base + (M if v_host_staged else 0.0)
+                             + tangential_fit_bytes(mu, px, py, n_q=nq, trs_allowed=trs_allowed,
+                                                    room=budget, platform=plat_u))
                 s4_vacate_f = (not is_cpu) and _should_vacate_f(
                     s4_with_f, vacate_host_cap if (s4_with_f > budget) else host_share, s4_host_extra)
                 if s4_vacate_f:
