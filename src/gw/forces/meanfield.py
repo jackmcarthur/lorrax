@@ -34,7 +34,7 @@ from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import _compute_density_via_qsgw, everywhere, here
 from ..wave_rows import pack_real_pairs, pair_real_rows, real_rows_sharded_program, unpack_real_pairs, unpair_rows
-from .planewaves import REP, ROWS, Orbitals, _compiled, complex_rows, project_out_rows
+from .planewaves import REP, ROWS, Orbitals, _compiled, _slice_rows_local_program, complex_rows, project_out_rows
 
 
 def head_wanted(config) -> bool:
@@ -68,6 +68,17 @@ def _equal_parts(n: int, size: float, share: float) -> int:
     from runtime.tiles import static_cap_bytes, tile_units
     most = tile_units(size, n, cap_bytes=static_cap_bytes(share))
     return next(d for d in range(most, 0, -1) if n % d == 0)
+
+
+def _rows_in_parts(mesh, *arrays):
+    """The same rows of all ``arrays``, a part at a time for programs that work on ten arrays of their size."""
+    from runtime.tiles import static_cap_bytes, tile_units
+    n = int(arrays[0].shape[1]) // int(mesh.size)
+    few = tile_units(160.0 * arrays[0].shape[0] * arrays[0].shape[2], n, balanced=True, cap_bytes=static_cap_bytes(0.1))
+    for first in range(0, n, few):
+        some = min(few, n - first)
+        yield arrays if some == n else tuple(
+            _slice_rows_local_program(mesh, some)(x, everywhere(np.int32(first), mesh)) for x in arrays)
 
 
 @lru_cache(maxsize=4)
@@ -665,8 +676,9 @@ class MeanField:
                 _, cap = self._resolve_vnl_stage_plan()
                 grad_vnl = vnl_projector_gradient_streamed_program(self.mesh, mode="vnl", cap_bytes=cap)
                 for orbitals, chi, _ in merged_all:
-                    nonlocal_ = nonlocal_ + np.asarray(here(grad_vnl(
-                        orbitals.rows, chi, self.g, self.k_crys, self.live, self.vnl_pack)))
+                    for left, right in _rows_in_parts(self.mesh, orbitals.rows, chi):
+                        nonlocal_ = nonlocal_ + np.asarray(here(grad_vnl(
+                            left, right, self.g, self.k_crys, self.live, self.vnl_pack)))
             # Projector tables run by species, inside a species as the WFN.
             kinds, types = np.asarray(self.setup.atom_z), np.asarray(wfn.atom_types, int)
             for kind in np.unique(kinds):

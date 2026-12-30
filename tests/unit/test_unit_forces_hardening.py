@@ -224,6 +224,19 @@ def test_equal_parts_need_no_padding():
         assert meanfield._equal_parts(n, cap / (most + 0.5), 0.1) == want
 
 
+def test_rows_in_parts_are_all_rows_once(cpu_mesh_2x2, monkeypatch):
+    import runtime.tiles as tiles
+    mesh, rng = cpu_mesh_2x2, np.random.default_rng(31)
+    a, b = (rng.normal(size=(2, 4 * 7, 5)) for _ in range(2))
+    for most, sizes in ((7, [7]), (4, [4, 3]), (2, [2, 2, 2, 1])):
+        monkeypatch.setattr(tiles, "static_cap_bytes", lambda *_a, **_kw: int(160.0 * 2 * 5 * most))
+        made = list(meanfield._rows_in_parts(mesh, _rows(a, mesh), _rows(b, mesh)))
+        assert [int(x.shape[1]) // 4 for x, _ in made] == sizes
+        for whole, parts in ((a, [x for x, _ in made]), (b, [y for _, y in made])):
+            by_rank = np.concatenate([np.asarray(x).reshape(2, 4, -1, 5) for x in parts], axis=2)
+            np.testing.assert_array_equal(by_rank.reshape(whole.shape), whole)
+
+
 def test_stack_disk_tier_host_bytes_and_prep_release_and_fields_aside(cpu_mesh_2x2, monkeypatch):
     """P2-3 (disk tier host_bytes == 0), P0-3 (Preparation.release), P1-1 (fields_aside), P0-8 (live_stages)."""
     mesh = cpu_mesh_2x2
