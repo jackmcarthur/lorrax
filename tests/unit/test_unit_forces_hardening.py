@@ -221,7 +221,7 @@ def test_equal_parts_need_no_padding():
     from runtime.tiles import static_cap_bytes
     cap = float(static_cap_bytes(0.1))
     for n, most, want in ((272, 24, 17), (136, 6, 4), (137, 12, 1), (12, 100, 12), (7, 0.5, 1)):
-        assert meanfield._equal_parts(n, cap / (most + 0.5), 0.1) == want
+        assert pw._equal_parts(n, cap / (most + 0.5), 0.1) == want
 
 
 def test_rows_in_parts_are_all_rows_once(cpu_mesh_2x2, monkeypatch):

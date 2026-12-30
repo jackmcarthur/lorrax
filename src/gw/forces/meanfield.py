@@ -34,7 +34,8 @@ from common.fft_helpers import SphereBoxPlan
 
 from ..band_tail_crystal import _compute_density_via_qsgw, everywhere, here
 from ..wave_rows import pack_real_pairs, pair_real_rows, real_rows_sharded_program, unpack_real_pairs, unpair_rows
-from .planewaves import REP, ROWS, Orbitals, _compiled, _slice_rows_local_program, complex_rows, project_out_rows
+from .planewaves import (
+    REP, ROWS, Orbitals, _compiled, _equal_parts, _slice_rows_local_program, complex_rows, project_out_rows)
 
 
 def head_wanted(config) -> bool:
@@ -59,16 +60,6 @@ class Slope:
 # ---------------------------------------------------------------------------
 # Programs on rows
 # ---------------------------------------------------------------------------
-
-def _equal_parts(n: int, size: float, share: float) -> int:
-    """Largest divisor of ``n`` for which as many arrays of ``size`` bytes stay in ``share`` of the budget.
-
-    Unequal parts would be padded, and that copies the occupied orbitals on the grid, 11 GB with 368 atoms.
-    """
-    from runtime.tiles import static_cap_bytes, tile_units
-    most = tile_units(size, n, cap_bytes=static_cap_bytes(share))
-    return next(d for d in range(most, 0, -1) if n % d == 0)
-
 
 def _rows_in_parts(mesh, *arrays):
     """The same rows of all ``arrays``, a part at a time for programs that work on ten arrays of their size."""

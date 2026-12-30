@@ -328,6 +328,17 @@ def _concat_rows_local_program(mesh):
     return _compiled(mesh, lambda a, b: jnp.concatenate([a, b], axis=1), (ROWS, ROWS), ROWS)
 
 
+def _equal_parts(n: int, size: float, share: float) -> int:
+    """Largest divisor of ``n`` for which as many arrays of ``size`` bytes stay in ``share`` of the budget.
+
+    Unequal parts would be padded, and that copies the whole array: with 368 atoms on four devices the
+    fields have 12 GB each, the occupied orbitals on the grid 11 GB.
+    """
+    from runtime.tiles import static_cap_bytes, tile_units
+    most = tile_units(size, n, cap_bytes=static_cap_bytes(share))
+    return next(d for d in range(most, 0, -1) if n % d == 0)
+
+
 @lru_cache(maxsize=16)
 def _slice_rows_local_program(mesh, count: int):
     """Zero-comm rank-local slice ``[j_lo, j_lo + count)`` of ``ROWS`` ``(n_k, P * L, n_G)``."""
@@ -1194,7 +1205,6 @@ def _one_state_program(mesh, orbital_plan, field_plan, add_up: bool):
     ``(fields (1, nu, n_G), state (1, 1, n_G) or theta (1, nu, n_G), waves, spheres)``; on the sphere of the orbitals.
     """
     from lxkit import ordered_psum
-    from runtime.tiles import static_cap_bytes, tile_units
     n_r = int(np.prod(orbital_plan.fft_grid))
 
     def on_grid(c, tables, plan):
@@ -1208,10 +1218,10 @@ def _one_state_program(mesh, orbital_plan, field_plan, add_up: bool):
 
     def local(fields, other, waves, spheres):
         n = fields.shape[1]
-        few = 2 * tile_units(16.0 * 6 * n_r, -(-n // 2), balanced=True, cap_bytes=static_cap_bytes(0.05))
+        few = 2 * _equal_parts(-(-n // 2), 16.0 * 6 * n_r, 0.05)
 
         def cut(x):                                                 # the spheres of fields and orbitals can differ
-            return jnp.pad(x[0], ((0, -n % few), (0, 0))).reshape(-1, few, x.shape[2])
+            return jnp.pad(x[0], ((0, n % 2), (0, 0))).reshape(-1, few, x.shape[2])
         if add_up:
             def add(total, args):                                   # real and imaginary part are two fields
                 a, b = on_grid(args[0], waves, field_plan), on_grid(args[1], spheres, orbital_plan)
