@@ -2230,15 +2230,21 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
     n_kernels, position = int(ctx.c_all_dev.shape[1]), jnp.asarray(ctx.pos_padded_np) if ctx.keep_long else None
 
     def kernels(atoms, n_columns: int):
-        """``(the kernels of these own atoms, columns that count, largest error)``, the last two of all ranks."""
+        """``(the kernels of these own atoms, columns that count, largest error)``, the last two of all ranks.
+
+        Trials of a size on some atoms, of which every rank has another number, return no kernels.
+        """
         run, made, weight, error = _atom_kernels_program(n_columns, n_kernels, ctx.keep_long), [], [], []
-        for i in atoms:                                     # each is cut at once: whole, those of many atoms fill a card
+        for i in atoms:
             x = run(*on_atoms[i], ctx.b_all_dev[i], ctx.c_all_dev[i], *kernel_args, *(() if position is None else (position[i],)))
             weight.append(np.asarray(x["weight"]))
             error.append(np.asarray(x["error"]))
-            count = int((weight[-1] > ctx.tol ** 2 * weight[-1][:1]).sum()) if np.isfinite(weight[-1]).all() else 1
-            made.append(_cut_kernels_program(min(-(-max(count, 1) // 64) * 64, len(weight[-1])))(
-                x["basis"], x["fold"], x["kernel"]))
+            if atoms is every:                              # cut at once: whole, the bases of many atoms fill a card
+                # All ranks cut their atom at this place alike, because they have to compile the same programs.
+                finite = bool(np.isfinite(weight[-1]).all())
+                count = agree(int((weight[-1] > ctx.tol ** 2 * weight[-1][:1]).sum()) if finite else 1)
+                made.append(_cut_kernels_program(min(-(-max(count, 1) // 64) * 64, len(weight[-1])))(
+                    x["basis"], x["fold"], x["kernel"]))
         weight, error = np.stack(weight)[live[atoms]], np.stack(error)[live[atoms]]
         if agree(float(not (np.isfinite(weight).all() and np.isfinite(error).all()))) > 0.5:
             _raise_nonfinite_kernel()

@@ -361,6 +361,26 @@ def test_compressed_kernels_keep_long_waves():
     assert np.abs(between(few, False) - exact).max() > 1e-4 * size
 
 
+def test_all_ranks_cut_the_bases_of_their_atoms_alike(monkeypatch):
+    """Another rank's atom needs more functions: this one keeps as many, or the ranks would compile different programs."""
+    toy, widths, cut = toys._toy(1), [], btm._cut_kernels_program
+    theirs = {"max": 150}
+
+    def reduce(value, op):
+        return max(value, theirs["max"]) if op == "max" and isinstance(value, int) else value
+
+    def recorded(rank):
+        widths.append(rank)
+        return cut(rank)
+    monkeypatch.setattr(btm, "_cut_kernels_program", recorded)
+    kernels = btm.sphere_kernels
+    monkeypatch.setattr(btm, "sphere_kernels", lambda *a, **k: kernels(*a, **k, reduce=reduce))
+    _tail(toy, _two_sets(toy), _mesh())
+    each, last = widths[:-2], widths[-2:]                          # atom by atom, then all of them to one size
+    assert len(each) == 2 and min(each) >= 192 and len(set(each)) == 1, widths
+    assert len(set(last)) == 1 and last[0] >= 150, widths
+
+
 @pytest.mark.parametrize("key,value", [
     ("band_tail_outside", True), ("band_tail_moments", 5), ("band_tail_exact", True)])
 def test_forces_refuse_what_they_do_not_contain(key, value):
