@@ -419,11 +419,17 @@ def ionic_potential(mf, pseudos: dict, fft_grid, *, truncation_2d: bool, species
         species_list=species_list)
     if rho_val is None or core is None or not bool(jnp.any(core)):
         return v_loc
-    rho_local = (
-        jnp.asarray(np.asarray(rho_val.addressable_data(0)), dtype=jnp.float64)
-        if isinstance(rho_val, jax.Array)
-        else jnp.asarray(rho_val, dtype=jnp.float64)
-    )
+    if isinstance(rho_val, jax.Array):
+        if not getattr(rho_val.sharding, "is_fully_replicated", True):
+            raise ValueError(
+                f"GATE scf_potential_sharding: got: non-replicated rho_val with sharding {rho_val.sharding!r}; "
+                "want: a fully replicated jax.Array or host numpy.ndarray; "
+                "why: ionic_potential reads shard 0 to compute V_xc[rho_val + rho_core] - V_xc[rho_val]; "
+                "fix: pass a fully replicated rho_val array."
+            )
+        rho_local = jnp.asarray(np.asarray(rho_val.addressable_data(0)), dtype=jnp.float64)
+    else:
+        rho_local = jnp.asarray(rho_val, dtype=jnp.float64)
     cell = [jnp.asarray(np.asarray(x, dtype=np.float64)) for x in (mf.bdot, mf.bvec, mf.blat)]
     with_core, without = (
         compute_V_H_and_V_xc(rho_local, *charge, None, *cell, truncation_2d=bool(truncation_2d))[1]

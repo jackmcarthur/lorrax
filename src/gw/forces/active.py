@@ -50,8 +50,20 @@ class States:
     def of(cls, kernel: Kernel, energy, *, mesh=None) -> "States":
         """``energy`` ``(n_k, n)``: of the bands.  The smallest weights are left out like those of carriers."""
         from .driver import without_small
-        lo = kernel.first - kernel.rotation_first
-        own = kernel.rotation[:, :, lo:lo + kernel.density_matrix.shape[1]]
+        lo = int(kernel.first) - int(kernel.rotation_first)
+        n_dm = int(kernel.density_matrix.shape[1])
+        n_rot = int(kernel.rotation.shape[2])
+        if lo < 0 or lo + n_dm > n_rot:
+            raise ValueError(
+                f"GATE exciton_gradient_qp_rotation: got: kernel band window "
+                f"[{int(kernel.first)}, {int(kernel.first) + n_dm}) outside qp_rotations window "
+                f"[{int(kernel.rotation_first)}, {int(kernel.rotation_first) + n_rot}); "
+                "want: 0 <= kernel.first - kernel.rotation_first and "
+                "kernel.first - kernel.rotation_first + n_dm <= rotation.shape[2]; "
+                "why: every BSE transition band must live inside the rotated QP window; "
+                "fix: regenerate exciton_gradient.h5 with matching qp_rotations_file."
+            )
+        own = kernel.rotation[:, :, lo:lo + n_dm]
         p = 0.5 * (kernel.density_matrix + np.conj(np.swapaxes(kernel.density_matrix, 1, 2)))
         p, v = np.linalg.eigh(p)
         p = without_small(p)
@@ -141,60 +153,67 @@ def across_the_gap(between, rho, slope, u, energy, filled) -> np.ndarray:
 
 
 def follow(work, kernel: Kernel, states: States, outer: Outer, terms, z, pulls, row: int, first_power: int,
-           back: Backward, own_orbitals: float, captured: dict) -> tuple:
+           back: Backward, own_orbitals: float, captured: dict, *, window: Orbitals | None = None) -> tuple:
     """``(Slope of the omitted bands, chi of the states, (window, its chi))``: ``Omega`` at fixed ``rho``.
 
     ``outer``: the states ``a``, with what the xc potential leaves on them; ``terms``: the stored bands' for these states.
     ``own_orbitals``: largest relative difference between the orbitals of this run and those of ``kernel``;
     ``captured``: see :meth:`gw.forces.bands.Backward.add`.
     """
+    from common.collectives import gather_to_host
+    from common.host_spill import safe_delete
     from .energies import _following, _outer_slope, _weights
     prep, stored, mesh = work.prep, work.stored, work.prep.mesh
     n_k, n = len(prep.energy), states.mix.shape[1]
-    window = states.window(stored)
-    back.add(terms, z, outer, capture_y=captured)
-    # The omitted bands, with the bands of the window and the diagonal of rho.
-    p, _ = _weights(prep)
-    tail = Outer(window, mesh)
-    mine = _outer_slope(work, power_terms(prep.energy - prep.shift, p, first_power), z, pulls, row, tail, window.pad(p) / n_k, back)
-    # The energies at which Sigma_c is read are <a|H|a> and <i|H|i>.
-    chi_states, chi = (_on_rows(0.5 * _diagonal(x.mixing) * x.orbitals.live, x.orbitals.rows, mesh)
-                       for x in (outer, tail))
-    # Exchange and attraction: slopes on the quasiparticle states of the exciton.
-    from common.collectives import gather_to_host
-    from common.host_spill import safe_delete
-    size = window.rows.shape[1]
-    qp = rotated(stored, window, kernel.rotation, kernel.rotation_energy, states.first)
-    opened = None
+    owns_window = window is None
+    if window is None:
+        window = states.window(stored)
     try:
-        opened = kernel.opened(qp, stored.spheres, prep.meta.mu_basis, mesh)
-        expected = kernel.on_rows(qp, kernel.virial, 1)
-        error = np.abs(row_products(qp.rows, opened, mesh) - expected).max() / max(float(np.abs(expected).max()), 1.0e-30)
-        if not error < own_orbitals:
-            raise ValueError(
-                f"GATE exciton_gradient_orbitals: got: slopes in {kernel.path} that fit the quasiparticle states of this run "
-                f"to {error:.0e}; want: {own_orbitals:.0e}; why: they belong to single orbitals, phases included; fix: a BSE "
-                "run on the restart file and the qp_rotations_file of this GW run, with the same WFN and centroids.")
-        r = np.asarray(gather_to_host(overlaps(qp.rows, opened, mesh)))[:, :n, :n]
-        e, state = kernel.rotation_energy, states.first + np.arange(n)
-        inside = (state >= kernel.first) & (state < kernel.stop)
-        kind = np.where(inside, np.where(state < prep.n_occ, 1, 2), 0)                  # hole, electron, none of the exciton's
-        d = e[:, None, :] - e[:, :, None]
-        other, across = (kind[:, None] != kind[None, :]) & (np.abs(d) > _SAME_ENERGY), 0.0
-        slope, u = r - np.conj(np.swapaxes(r, 1, 2)), kernel.rotation
-        if kernel.rotation_between is not None:
-            filled = state < prep.n_occ
-            rho = (states.mix * states.weight[:, None, :]) @ np.conj(np.swapaxes(states.mix, 1, 2))
-            across, other = across_the_gap(kernel.rotation_between, rho, slope, u, prep.energy[:, state], filled), other & (
-                filled[:, None] == filled[None, :])
-            prep.receipt["mixing_across"] = float(np.abs(across).max())
-        mixing = np.where(other, slope / np.where(other, d, 1.0), 0.0)
-        mixing = u @ mixing @ np.conj(np.swapaxes(u, 1, 2)) + across
-        chi = chi + back.rotation(window, _face(_padded(mixing, size, size), mesh))
-        prep.receipt["mixing_outside"] = float(np.abs(mixing).max())
-        # What leaves the window: every state is a sum of its bands.
-        tail.open = tail.open + combine(_face(_padded(np.conj(states.mix), size, outer.open.shape[1]), mesh), outer.open, mesh)
-        tail.open = tail.open + combine(_face(_padded(np.conj(u), size, opened.shape[1]), mesh), opened, mesh)
-    finally:
-        safe_delete(qp.rows, qp.points, qp.split, opened)
-    return mine, chi_states, (window, chi + _following(work, tail, back))
+        back.add(terms, z, outer, capture_y=captured)
+        # The omitted bands, with the bands of the window and the diagonal of rho.
+        p, _ = _weights(prep)
+        tail = Outer(window, mesh)
+        mine = _outer_slope(work, power_terms(prep.energy - prep.shift, p, first_power), z, pulls, row, tail, window.pad(p) / n_k, back)
+        # The energies at which Sigma_c is read are <a|H|a> and <i|H|i>.
+        chi_states, chi = (_on_rows(0.5 * _diagonal(x.mixing) * x.orbitals.live, x.orbitals.rows, mesh)
+                           for x in (outer, tail))
+        # Exchange and attraction: slopes on the quasiparticle states of the exciton.
+        size = window.rows.shape[1]
+        qp = rotated(stored, window, kernel.rotation, kernel.rotation_energy, states.first)
+        opened = None
+        try:
+            opened = kernel.opened(qp, stored.spheres, prep.meta.mu_basis, mesh)
+            expected = kernel.on_rows(qp, kernel.virial, 1)
+            error = np.abs(row_products(qp.rows, opened, mesh) - expected).max() / max(float(np.abs(expected).max()), 1.0e-30)
+            if not error < own_orbitals:
+                raise ValueError(
+                    f"GATE exciton_gradient_orbitals: got: slopes in {kernel.path} that fit the quasiparticle states of this run "
+                    f"to {error:.0e}; want: {own_orbitals:.0e}; why: they belong to single orbitals, phases included; fix: a BSE "
+                    "run on the restart file and the qp_rotations_file of this GW run, with the same WFN and centroids.")
+            r = np.asarray(gather_to_host(overlaps(qp.rows, opened, mesh)))[:, :n, :n]
+            e, state = kernel.rotation_energy, states.first + np.arange(n)
+            inside = (state >= kernel.first) & (state < kernel.stop)
+            kind = np.where(inside, np.where(state < prep.n_occ, 1, 2), 0)                  # hole, electron, none of the exciton's
+            d = e[:, None, :] - e[:, :, None]
+            other, across = (kind[:, None] != kind[None, :]) & (np.abs(d) > _SAME_ENERGY), 0.0
+            slope, u = r - np.conj(np.swapaxes(r, 1, 2)), kernel.rotation
+            if kernel.rotation_between is not None:
+                filled = state < prep.n_occ
+                rho = (states.mix * states.weight[:, None, :]) @ np.conj(np.swapaxes(states.mix, 1, 2))
+                across, other = across_the_gap(kernel.rotation_between, rho, slope, u, prep.energy[:, state], filled), other & (
+                    filled[:, None] == filled[None, :])
+                prep.receipt["mixing_across"] = float(np.abs(across).max())
+            mixing = np.where(other, slope / np.where(other, d, 1.0), 0.0)
+            mixing = u @ mixing @ np.conj(np.swapaxes(u, 1, 2)) + across
+            chi = chi + back.rotation(window, _face(_padded(mixing, size, size), mesh))
+            prep.receipt["mixing_outside"] = float(np.abs(mixing).max())
+            # What leaves the window: every state is a sum of its bands.
+            tail.open = tail.open + combine(_face(_padded(np.conj(states.mix), size, outer.open.shape[1]), mesh), outer.open, mesh)
+            tail.open = tail.open + combine(_face(_padded(np.conj(u), size, opened.shape[1]), mesh), opened, mesh)
+        finally:
+            safe_delete(qp.rows, qp.points, qp.split, opened)
+        return mine, chi_states, (window, chi + _following(work, tail, back))
+    except BaseException:
+        if owns_window:
+            safe_delete(getattr(window, "rows", None), getattr(window, "points", None), getattr(window, "split", None))
+        raise

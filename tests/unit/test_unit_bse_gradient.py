@@ -356,3 +356,42 @@ def test_write_exciton_gradient_qp_rotation_rank0_payload_and_bounds_gate(cpu_me
     data_bad_hi = data | {"qp_rotation": {"path": rot_path, "band_range": np.array([2, 2 + N_V + N_C - 1])}}
     with pytest.raises(ValueError, match="GATE exciton_gradient_qp_rotation"):
         bse_gradient.write_exciton_gradient(str(tmp_path / "bad_hi.h5"), out, data_bad_hi, cpu_mesh_2x2, n_occ=4)
+
+
+def test_8abd_p2_3_qp_apart_overwrites_existing_between(tmp_path, monkeypatch):
+    """8ABD P2-3: qp_apart.write cleanly overwrites an existing qp_rotations/between dataset."""
+    from bse import qp_apart
+    from file_io import restart_bundle
+
+    n_k, n_b = 2, 4
+    rng = np.random.default_rng(123)
+    h = rng.normal(size=(n_k, n_b, n_b)) + 1j * rng.normal(size=(n_k, n_b, n_b))
+    h = 0.5 * (h + np.conj(np.swapaxes(h, 1, 2)))
+    evals, evecs = np.linalg.eigh(h)
+
+    src = str(tmp_path / "sigma_src.h5")
+    out1 = str(tmp_path / "sigma_apart1.h5")
+    out2 = str(tmp_path / "sigma_apart2.h5")
+    with h5py.File(src, "w") as f:
+        g = f.create_group(qp_apart.GROUP)
+        g["U_mnk"] = evecs
+        g["E_qp_nk_rydberg"] = evals
+        g["E_qp_nk_hartree"] = 0.5 * evals
+        g["between"] = np.ones_like(evecs)
+
+    def _fake_read(path):
+        with h5py.File(path, "r") as f:
+            g = f[qp_apart.GROUP]
+            return {
+                "U_mnk": np.asarray(g["U_mnk"][()]),
+                "E_qp_nk_rydberg": np.asarray(g["E_qp_nk_rydberg"][()]),
+                "band_range": np.array([1, 1 + n_b], dtype=np.int64),
+            }
+
+    monkeypatch.setattr(restart_bundle, "read_qp_rotations_artifact", _fake_read)
+    qp_apart.write(src, out1, occupied=3)
+    # Re-running on out1 (which already has qp_rotations/between) must succeed cleanly!
+    qp_apart.write(out1, out2, occupied=3)
+    with h5py.File(out2, "r") as f:
+        assert "between" in f[qp_apart.GROUP]
+        assert f[qp_apart.GROUP]["between"].shape == (n_k, n_b, n_b)

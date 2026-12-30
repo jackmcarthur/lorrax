@@ -16,7 +16,8 @@ inside, so :func:`_outer_slope` serves both.  Theory: docs/theory/rpa-forces.md,
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, is_dataclass, replace
+import time
 
 import jax
 import jax.numpy as jnp
@@ -710,8 +711,8 @@ def _following(work: Workspace, outer: Outer, back: Backward) -> jax.Array:
             safe_delete(mir_bands)
         if rg_partner_owned:
             safe_delete(rg_partner)
-    work.prep.receipt["steps_above"] = steps
-    work.prep.receipt["above_residual"] = float(cg_stats.get("final_rel_residual", 0.0))
+    work.prep.receipt.setdefault("steps_above", []).append(steps)
+    work.prep.receipt.setdefault("above_residual", []).append(float(cg_stats.get("final_rel_residual", 0.0)))
     return (chi + above) * everywhere(np.asarray(live)[None, :, None], mesh)
 
 
@@ -792,11 +793,13 @@ def _check_kernel_screening(direct: float, kernel: Kernel | None) -> None:
 def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pulls: Stack, *,
                      rule, waves, terms, p, depth, held, kernel: Kernel | None, cell: Cell | None) -> tuple:
     """Backward pass for carriers/excitons from screening outputs; releases ``z_chi``, ``z``, ``pulls``."""
+    from common.host_spill import safe_delete
     prep, stored, field, states = work.prep, work.stored, work.field, getattr(work.prep, "states", None)
     shift = getattr(prep, "shift", 0.0)
     n_k, energy, n_occ, n_line = len(prep.energy), prep.energy, prep.n_occ, rule.c.shape[1]
     p_line = p if states is None else n_k * states.weight
     correlation, direct, around = energy_parts
+    win = win_ret = None
     try:
         _check_kernel_screening(direct, kernel)
         # Backwards: W follows chi0 ...
@@ -828,7 +831,8 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
                 else stored.load(first, stop)
             )
         else:
-            orbitals = rotated(stored, states.window(stored), states.mix, states.energy)
+            win = states.window(stored)
+            orbitals = rotated(stored, win, states.mix, states.energy)
         outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p_line) / n_k
         v_xc = field.v_xc()
         outer.add(-1.0 * field.on(field.replaced(), orbitals), own, 0.0 * own)
@@ -839,7 +843,13 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
                                 capture_y=captured_y)
         else:
             mine, chi_states, of_window = follow(
-                work, kernel, states, outer, terms, z, pulls, 4, n_line + 1, back, _SAME_ORBITALS, captured_y)
+                work, kernel, states, outer, terms, z, pulls, 4, n_line + 1, back,
+                _SAME_ORBITALS, captured_y, window=win)
+            # Free window points/split once follow consumes them; keep rows alive for slope.pairs -> MeanField.force().
+            safe_delete(getattr(win, "points", None), getattr(win, "split", None))
+            win_ret = replace(win, points=None, split=None) if is_dataclass(win) else win
+            of_window = (win_ret, of_window[1])
+            win = None
         exchange = float((own * captured_y[n_line]).sum())
         _release(z, pulls)
         z = pulls = None
@@ -859,6 +869,12 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
         slope.local, slope.projector = slope.local + mine.local, slope.projector + mine.projector
         slope.xc, slope.start = slope.xc - density, density
         prep.lap("carriers follow", chi_n)
+    except BaseException:
+        if win is not None:
+            safe_delete(getattr(win, "rows", None), getattr(win, "points", None), getattr(win, "split", None))
+        if win_ret is not None:
+            safe_delete(getattr(win_ret, "rows", None))
+        raise
     finally:
         _release(z_chi, z, pulls)
     prep.receipt.update(
@@ -904,10 +920,23 @@ def carrier_energy(work: Workspace, *, broadening: float, kernel: Kernel | None 
             _release(z_chi, z, pulls)
 
 
-def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kernel | None = None) -> tuple:
+def _receipt_diag_snapshot(receipt: dict) -> tuple[int, int, int, int]:
+    above = receipt.get("steps_above")
+    n_above = len(above) if isinstance(above, (list, tuple)) else (1 if "steps_above" in receipt else 0)
+    return (
+        len(receipt.get("response_steps", ())),
+        len(receipt.get("steps_border", ())),
+        len(receipt.get("closure_error", ())),
+        n_above,
+    )
+
+
+def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kernel | None = None,
+                             diag_slices: dict | None = None) -> tuple:
     """``((e_c, slope_rpa), (parts_car, slope_car))`` sharing K, S, and band tail once per frequency."""
     prep = work.prep
     with timing.section("forces.both", announce=True, label="Forces: RPA correlation and carriers"):
+        t_shared0 = time.monotonic()
         rule, waves, c, chi, near, terms, line, pairs, cell_car, p, depth, held = _prepare_carriers(
             work, broadening, kernel)
         z_rpa = pulls_rpa = z_chi = z_line = pulls_car = None
@@ -923,7 +952,11 @@ def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kern
             finally:
                 _release(near, line, pairs)
             _check_kernel_screening(energy_car[1], kernel)
-            if hasattr(work.closure, "register_dual_reuse"):
+            t_shared_s = time.monotonic() - t_shared0
+            if (
+                hasattr(work.closure, "register_dual_reuse")
+                and getattr(prep, "_atoms_set0", None) is getattr(prep, "_atoms_set1", None)
+            ):
                 kept = dual_info.get("kept")
                 cell_row = dual_info.get("cell_row")
                 if kept is not None:
@@ -939,12 +972,24 @@ def rpa_and_carrier_energies(work: Workspace, *, broadening: float, kernel: Kern
                                 pulls_car, 4, pulls_rpa, 0,
                                 scale=float(prep.g_s), delta_qs=delta_qs,
                             )
+            rpa_before = _receipt_diag_snapshot(prep.receipt)
+            t_rpa0 = time.monotonic()
             rpa_out = _finish_rpa(work, energy_rpa, z_rpa, pulls_rpa, cell_rpa, lap_screen=False)
             z_rpa = pulls_rpa = None
+            t_rpa_s = time.monotonic() - t_rpa0
+            rpa_after = _receipt_diag_snapshot(prep.receipt)
+            car_before = rpa_after
+            t_car0 = time.monotonic()
             car_out = _finish_carriers(
                 work, energy_car, z_chi, z_line, pulls_car,
                 rule=rule, waves=waves, terms=terms, p=p, depth=depth, held=held, kernel=kernel, cell=cell_car)
             z_chi = z_line = pulls_car = None
+            t_car_s = time.monotonic() - t_car0
+            car_after = _receipt_diag_snapshot(prep.receipt)
+            if diag_slices is not None:
+                diag_slices["shared_wall_s"] = t_shared_s
+                diag_slices["rpa"] = (rpa_before, rpa_after, t_rpa_s)
+                diag_slices["car"] = (car_before, car_after, t_car_s)
         finally:
             if hasattr(work.closure, "clear_dual_reuse"):
                 work.closure.clear_dual_reuse()

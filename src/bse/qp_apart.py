@@ -50,6 +50,8 @@ def write(source: str, target: str, occupied: int) -> tuple:
                 raise ValueError(f"GATE qp_apart: got: {source} with irreducible k points only; want: every k point; why: the "
                                  "forces do not unfold the block between filled and empty bands; fix: nosym, noinv in the WFN.")
             group["U_mnk"][...], group["E_qp_nk_rydberg"][...], group["E_qp_nk_hartree"][...] = states, levels, 0.5 * levels
+            if "between" in group:
+                del group["between"]
             group["between"] = between
         os.replace(staging, target)
     except BaseException:
