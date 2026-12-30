@@ -1005,7 +1005,7 @@ def _face_reduce_even_compact(
     gram_plan, ritz_plan = eigh_plans
     gram = stage.pop("g_eq")
     kept = base_width if kb is None else min(kb, base_width)      # ``base_width`` is ``kb`` padded
-    iterate = kept_by_iteration(mesh, side, kept if kb is not None else side, gram_plan)
+    iterate = kept_by_iteration(mesh, side, kept if kb is not None else side, gram_plan, nq)
     in_place = not iterate and gram_plan.solves_in_place(gram.shape, gram.dtype)
     parked = {}
 

@@ -224,11 +224,13 @@ def tangential_fit_bytes(mu: int, px: int, py: int, *, n_q: int, trs_allowed: bo
         return tangential_stage4_ritz_1q_ws(mu, px, py)[1]
     import numpy as np
     import distrib_la
+    from runtime.padding import ladder_extent
     from .tangential_execution import SUBSPACE_MIN_SIDE, SUBSPACE_OVERSAMPLING
     ranks, real = max(1, int(px) * int(py)), int(n_q) == 1
     root = 16.0 * float(mu) * float(mu) / float(ranks)
     side, fit = tangential_stage4_ritz_1q_ws(mu, px, py, even=True, real=real, columns=columns)
-    dtype, kept = np.dtype(np.float64 if real else np.complex128), -(-3 * int(mu) // 4)
+    dtype, edge = np.dtype(np.float64 if real else np.complex128), max(1, int(np.lcm(int(px), int(py))))
+    kept = edge * ladder_extent(-(-3 * int(mu) // (4 * edge)))          # the pole budget on its carrier
     small = (kept, int(SUBSPACE_OVERSAMPLING * kept)) if side >= SUBSPACE_MIN_SIDE else (kept,)
     for n in small if ranks > 1 else ():
         whole = 8 * dtype.itemsize * n * n

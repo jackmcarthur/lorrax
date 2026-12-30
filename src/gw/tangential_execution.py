@@ -1035,7 +1035,7 @@ def gram_step_bytes(plan, stack, dtype, kept):
     the iteration on their ``kept`` columns, the eigensolve in their own tiles, or the plan's program."""
     import distrib_la
     nb, side = int(stack[0]), int(stack[-1])
-    if kept is not None and kept_by_iteration(plan.mesh, side, kept, plan):
+    if kept is not None and kept_by_iteration(plan.mesh, side, kept, plan, nb):
         return kept_subspace_bytes(plan.mesh, side, kept, parents=nb, item=np.dtype(dtype).itemsize)
     in_place = plan.solves_in_place((nb, side, side), dtype)
     return distrib_la.eigh_stack_bytes(plan, stack, dtype, phase="in_place" if in_place else "first")
@@ -1703,12 +1703,14 @@ SUBSPACE_ERROR = 1e-7
 _SUBSPACE_SEED = 20261230
 
 
-def kept_by_iteration(mesh, side, kept, plan):
-    """Whether the Gram matrix's ``kept`` largest eigenvalues come from :func:`face_kept_subspace`: a
-    side only the whole mesh solves (``plan``), large enough, and a subspace of at most half of it."""
+def kept_by_iteration(mesh, side, kept, plan, parents=1):
+    """Whether the ``kept`` largest eigenvalues of ``parents`` Gram matrices come from
+    :func:`face_kept_subspace`: a side large enough, a subspace of at most half of it, and not a stack
+    whose ``plan`` keeps every device busy with a whole matrix of its own."""
     import distrib_la
+    own_device = plan.batched_route == distrib_la.ROUTE_BATCH_RESHARD and int(parents) >= int(mesh.size)
     return (int(side) >= SUBSPACE_MIN_SIDE and 2 * subspace_columns(mesh, kept) <= int(side)
-            and plan.batched_route != distrib_la.ROUTE_BATCH_RESHARD)
+            and int(mesh.size) > 1 and not own_device)
 
 
 def kept_subspace_bytes(mesh, side, kept, *, parents=1, item=8):

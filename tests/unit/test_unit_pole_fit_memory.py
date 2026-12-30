@@ -253,6 +253,19 @@ def test_iteration_continues_until_it_is_accepted_or_leaves_the_matrix(mesh, mon
     np.testing.assert_array_equal(np.asarray(gram), flat)
 
 
+def test_where_the_iteration_applies():
+    import distrib_la
+    from gw.tangential_execution import kept_by_iteration
+    grid = NS(shape=dict(x=4, y=4), size=16)
+    whole, own = NS(batched_route="backend_batched"), NS(batched_route=distrib_la.ROUTE_BATCH_RESHARD)
+    assert kept_by_iteration(grid, 52736, 15000, whole)
+    assert kept_by_iteration(grid, 17408, 4800, own)                    # one matrix, fifteen idle devices
+    assert not kept_by_iteration(grid, 17408, 4800, own, 16)            # a matrix for every device
+    assert not kept_by_iteration(grid, 10752, 3072, whole)              # solved whole in seconds
+    assert not kept_by_iteration(grid, 52736, 20000, whole)             # its block would pass half the side
+    assert not kept_by_iteration(NS(shape=dict(x=1, y=1), size=1), 52736, 15000, whole)
+
+
 @pytest.mark.parametrize("accepted", [1e-7, -1.0])
 def test_model_on_the_iterated_subspace_is_the_eigensolver_s(mesh, monkeypatch, accepted):
     """W has ten poles, the budget keeps twelve directions: both routes find the same ten, and so does the
@@ -331,9 +344,9 @@ def test_estimate_of_the_fit_is_what_the_runs_took(monkeypatch):
     assert plan == pytest.approx(1.6e9 + 2 * twenty, rel=0.03)
     assert tangential_fit_bytes(20000, 2, 2, n_q=4, trs_allowed=True) == pytest.approx(1.6e9 + 4 * twenty, rel=0.03)
     assert tangential_fit_bytes(20000, 2, 2, n_q=1, trs_allowed=False) == tangential_stage4_ritz_1q_ws(20000, 2, 2)[1]
-    # 16 GPUs: the Ritz problem of the kept rank runs whole on one, 16.7 GB measured with the root of V
-    # (17.1 with V); from 18,000 or so on it goes over the mesh, as with 50,000 points
-    assert tangential_fit_bytes(20000, 4, 4, n_q=1, trs_allowed=True, room=58e9) == pytest.approx(16.7e9, rel=0.05)
+    # 16 GPUs: the Ritz problem of the kept rank runs whole on one, 16.3 GB measured with the root of V
+    # (17.1 with V and a band tail's matrix); from about 18,000 on it goes over the mesh, as with 50,000 points
+    assert tangential_fit_bytes(20000, 4, 4, n_q=1, trs_allowed=True, room=58e9) == pytest.approx(16.3e9, rel=0.05)
     fifty = sum(even_reduction_entries(side=131250, packed=50000, infinity=6250, kept=37500))
     assert tangential_fit_bytes(50000, 4, 4, n_q=1, trs_allowed=True, room=58e9) == pytest.approx(2.5e9 + fifty / 2, rel=0.03)
     # a small pencil is solved whole: matrix, vectors and three more in float64
