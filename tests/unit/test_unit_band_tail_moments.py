@@ -20,6 +20,7 @@ jax.config.update("jax_enable_x64", True)
 from common.fft_helpers import SphereBoxPlan                     # noqa: E402
 from gw import band_tail_fields as btf                           # noqa: E402
 from gw import band_tail_moments as btm                          # noqa: E402
+from tests._band_tail_tools import clear_programs, closure_moments, electron_pull  # noqa: E402
 
 N = 16
 AVEC = np.array([[8.0, 0.0, 0.0], [1.0, 8.4, 0.0], [0.0, 0.7, 7.8]])
@@ -590,7 +591,7 @@ def test_moment_program_multi_row_tile_and_make_waves_edge_cases(cpu_mesh_2x2, m
     g_tables = g_grid.device_tables(cpu_mesh_2x2)
     atoms_sh = btf.build_sharded_atoms(
         index, basis_np, np.full(n_at, n_s, dtype=np.int32),
-        cpu_mesh_2x2, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+        cpu_mesh_2x2, grid=grid, n_atoms=n_at
     )
     sets_g = tuple(btf.build_orbital_sets_g(
         theta_np[None], kmat_sym[None], atoms_sh, g_grid, g_tables,
@@ -602,12 +603,11 @@ def test_moment_program_multi_row_tile_and_make_waves_edge_cases(cpu_mesh_2x2, m
                                1, 2))
 
     # Force multi-row super-blocks (blocks_per_tile = 1 -> n_super >= 3 on 2x2 mesh).
-    btf.moment_program.cache_clear()
+    clear_programs()
     with monkeypatch.context() as mp:
         mp.setattr(btf, "_R_SUPER_TILE_BYTES", 1)
-        got = btf.moment_program(cpu_mesh_2x2, plan, block, paired, 1, True)(
-            field, w_on, sets_g, atoms_sh)
-    btf.moment_program.cache_clear()
+        got = closure_moments(cpu_mesh_2x2, plan, block, paired, field, w_on, sets_g, atoms_sh)
+    clear_programs()
     np.testing.assert_allclose(np.asarray(got), want, rtol=1e-9, atol=1e-9 * np.abs(want).max())
 
     # Traced long_waves: calling with two distinct cutoffs reuses 1 cache entry (no recompile).
@@ -1020,7 +1020,7 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
     g_tables = g_grid.device_tables(cpu_mesh_2x2)
     atoms_sh = btf.build_sharded_atoms(
         at_idx, at_basis, np.full(n_at, n_s, dtype=np.int32),
-        cpu_mesh_2x2, grid=grid, n_atoms=n_at, axis=g_grid.axis, n_blk=1,
+        cpu_mesh_2x2, grid=grid, n_atoms=n_at
     )
     sets_g = tuple(btf.build_orbital_sets_g(
         thetas_np, kers_np, atoms_sh, g_grid, g_tables,
@@ -1096,13 +1096,12 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
 
         for f_dev in f_inputs:
             for cap_val in (1 << 30, 1):
-                btf.moment_program.cache_clear()
+                clear_programs()
                 with monkeypatch.context() as mp:
                     mp.setattr(btf, "_R_SUPER_TILE_BYTES", 1)
                     import runtime.tiles as _lxt
                     mp.setattr(_lxt, "TILE_BYTES", cap_val)
-                    got_m = btf.moment_program(cpu_mesh_2x2, plan, block, paired, 2, True)(
-                        f_dev, w_on, sets_g, atoms_sh)
+                    got_m = closure_moments(cpu_mesh_2x2, plan, block, paired, f_dev, w_on, sets_g, atoms_sh)
                 np.testing.assert_allclose(
                     np.asarray(got_m), want_m, rtol=1e-11, atol=1e-11 * np.abs(want_m).max())
 
@@ -1115,10 +1114,9 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
         ref_t, ref_k = _fold_constant_ref(*btf.pulled_tables(acc_ref), atoms, g_cart, grid, cut)
         s_dev = put(s_mat, P(None, "x", "y"))
         for f_dev in f_inputs:
-            btf.pull_program.cache_clear()
+            clear_programs()
             acc_g = btf.empty_pull_for_crystal(cpu_mesh_2x2, crys_stub, plan=plan)
-            acc_g = btf.pull_program(cpu_mesh_2x2, plan, block, paired, True)(
-                acc_g, f_dev, s_dev, w_on, atoms_sh)
+            acc_g = electron_pull(cpu_mesh_2x2, plan, block, paired, acc_g, f_dev, s_dev, w_on, atoms_sh)
             tab_g, ker_g = btf.finish_and_fold_pull_g_program(cpu_mesh_2x2, g_grid, True)(
                 acc_g, atoms_sh, cut)
             got_t = np.asarray(btf.expand_table_g_to_rbox_program(cpu_mesh_2x2, g_grid)(tab_g, g_tables))
@@ -1129,8 +1127,7 @@ def test_lane_b_tiled_fields_real_rows_hoisted_mirror_and_fused_constant_parity(
             np.testing.assert_allclose(
                 got_k, np.asarray(ref_k),
                 rtol=1e-11, atol=1e-11 * max(1.0, float(np.abs(np.asarray(ref_k)).max())))
-    btf.moment_program.cache_clear()
-    btf.pull_program.cache_clear()
+    clear_programs()
 
 
 def test_negate_box_cells_and_z_inversion_error_edge_cases():

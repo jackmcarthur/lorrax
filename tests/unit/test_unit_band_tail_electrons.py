@@ -16,6 +16,7 @@ from gw import band_tail_fields as btf
 from gw import band_tail_moments as btm
 from gw.band_tail_crystal import BandTailKStar, Crystal, Levels, _Share
 from gw.band_tail_orbitals import load_orbital_blocks
+from tests._band_tail_tools import electron_pull
 from symmetry_maps import (
     SymMaps,
     build_wyckoff_atom_orbits,
@@ -531,11 +532,11 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
         g_tables = g_grid.device_tables(mesh)
         atoms_full = btf.build_sharded_atoms(
             prob.index_sp, np.asarray(bas_full.basis), prob.counts_sp, mesh,
-            grid=prob.grid, n_atoms=prob.n_at, axis=g_grid.axis, n_blk=1,
+            grid=prob.grid, n_atoms=prob.n_at
         )
         atoms_ibz = btf.build_sharded_atoms(
             prob.index_sp, np.asarray(bas_ibz.basis), prob.counts_sp, mesh,
-            grid=prob.grid, n_atoms=prob.n_at, axis=g_grid.axis, n_blk=1,
+            grid=prob.grid, n_atoms=prob.n_at
         )
         crys_full = Crystal(
             prob.grid, levels, b_full, ham, atoms_full, [], st_full, 1.5,
@@ -550,7 +551,7 @@ def test_end_to_end_ibz_k_star_vs_full_bz_parity_and_closure(
 
         def _make_acc(crys, atoms_sh):
             acc = btf.empty_pull_for_crystal(mesh, crys, plan=plan)
-            return btf.pull_program(mesh, plan, 2, paired, True)(acc, f_dev, s_dev, w_on, atoms_sh)
+            return electron_pull(mesh, plan, 2, paired, acc, f_dev, s_dev, w_on, atoms_sh)
 
         # Full end-to-end _closure_part (all 16 table cols + nonlocal atom_state_values).
         got_full = bte._closure_part(tail_full, _make_acc(crys_full, atoms_full), irr_idx, mesh)
@@ -779,7 +780,7 @@ def test_arch_pg_pulled_g_and_values_from_g_closure_parity(
     g_tables = g_grid.device_tables(mesh)
     atoms_sh = btf.build_sharded_atoms(
         prob.index_sp, np.asarray(bas.basis), counts_sp, mesh,
-        grid=prob.grid, n_atoms=prob.n_at, axis=g_grid.axis, n_blk=1,
+        grid=prob.grid, n_atoms=prob.n_at
     )
     crys_pg = Crystal(
         prob.grid, levels, blocks, ham_sh, atoms_sh, [], states, 1.5,
@@ -791,7 +792,7 @@ def test_arch_pg_pulled_g_and_values_from_g_closure_parity(
         with monkeypatch.context() as mp:
             mp.setattr(bte, "_TABLE_RBOX_STREAM_BYTES", stream_cap)
             acc_g = btf.empty_pull_for_crystal(mesh, crys_pg, plan=plan)
-            acc_g = btf.pull_program(mesh, plan, 2, paired, True)(acc_g, f_dev, s_dev, w_on, atoms_sh)
+            acc_g = electron_pull(mesh, plan, 2, paired, acc_g, f_dev, s_dev, w_on, atoms_sh)
             got_out = bte._closure_part(SimpleNamespace(crystal=crys_pg, n_external=n_ext), acc_g, irr_idx, mesh)
         assert got_out.shape == ref_out.shape == (2, levels.energy.shape[0], n_ext)
         scale = max(1.0, float(np.abs(ref_out).max()))
