@@ -141,28 +141,60 @@ def test_w_dyson_route_plan_underfilled_rank_prefers_distributed_on_large_n(monk
         return "cusolvermp"
 
     monkeypatch.setattr(distrib_la, "resolve_backend", _fake_resolve)
+    monkeypatch.setattr(distrib_la, "distributed_backend_available", lambda *_a, **_kw: True)
 
-    # Large n=8192, stack=1 on P=4 CUDA -> u_local=0.25 < eta_mp -> distributed!
-    route_large, room_large, qc_large = w_dyson._dyson_route_plan("local", 8192, 1, cuda_mesh)
+    # Large n=8192, stack=1 on P=4 CUDA with dyson="auto" -> u_local=0.25 < eta_mp -> distributed!
+    route_large, room_large, qc_large = w_dyson._dyson_route_plan("auto", 8192, 1, cuda_mesh)
     assert route_large == "distributed"
     assert room_large is not None and qc_large == 1
     assert seen_probe_nb[-1] == 1
 
+    # Explicit dyson="local" MUST NOT be overridden by speed promotion when local fits!
+    route_explicit_local, room_el, _ = w_dyson._dyson_route_plan("local", 8192, 1, cuda_mesh)
+    assert route_explicit_local == "local" and room_el is None
+
     # Small n=64, stack=1 on P=4 CUDA -> below crossover -> stays local!
-    route_small, room_small, _ = w_dyson._dyson_route_plan("local", 64, 1, cuda_mesh)
+    route_small, room_small, _ = w_dyson._dyson_route_plan("auto", 64, 1, cuda_mesh)
     assert route_small == "local" and room_small is None
 
     # Full batch stack=4 on P=4 CUDA at n=8192 -> u_local=1.0 -> stays local when it fits!
-    route_full, _, _ = w_dyson._dyson_route_plan("local", 8192, 4, cuda_mesh)
+    route_full, _, _ = w_dyson._dyson_route_plan("auto", 8192, 4, cuda_mesh)
     assert route_full == "local"
 
-    # When distributed probe fails, safely falls back to local!
-    def _fail_resolve(*_a, **_kw):
-        raise RuntimeError("cusolvermp unavailable")
+    # When distributed_backend_available is False (e.g. CPU without ScaLAPACK),
+    # whole_mesh_available=False is forwarded and lowercase "cpu" platform is preserved!
+    cpu_mesh = _FakeMesh(2, 2, platform="cpu")
+    seen_dec_kw: list[dict] = []
+    orig_decide = distrib_la.decide_route
 
-    monkeypatch.setattr(distrib_la, "resolve_backend", _fail_resolve)
-    route_fb, _, _ = w_dyson._dyson_route_plan("local", 8192, 1, cuda_mesh)
-    assert route_fb == "local"
+    def _spy_decide(*a, **kw):
+        seen_dec_kw.append(dict(kw))
+        return orig_decide(*a, **kw)
+
+    monkeypatch.setattr(distrib_la, "decide_route", _spy_decide)
+    monkeypatch.setattr(distrib_la, "distributed_backend_available", lambda *_a, **_kw: False)
+    route_cpu, _, _ = w_dyson._dyson_route_plan("auto", 8192, 1, cpu_mesh)
+    assert route_cpu == "local"
+    assert seen_dec_kw[-1]["platform"] == "cpu"
+    assert seen_dec_kw[-1]["whole_mesh_available"] is False
+    monkeypatch.setattr(distrib_la, "decide_route", orig_decide)
+    monkeypatch.setattr(distrib_la, "distributed_backend_available", lambda *_a, **_kw: True)
+
+    # When distributed probe fails with RuntimeError / LibraryNotBuilt, safely falls back to local!
+    from lxkit import LibraryNotBuilt
+
+    for exc_cls in (RuntimeError, LibraryNotBuilt):
+        def _fail_resolve(*_a, _exc=exc_cls, **_kw):
+            raise _exc("cusolvermp unavailable")
+
+        monkeypatch.setattr(distrib_la, "resolve_backend", _fail_resolve)
+        route_fb, _, _ = w_dyson._dyson_route_plan("auto", 8192, 1, cuda_mesh)
+        assert route_fb == "local"
+
+    # Unexpected non-probe exceptions (e.g. TypeError) are NOT swallowed by narrowed except!
+    monkeypatch.setattr(distrib_la, "resolve_backend", lambda *_a, **_kw: (_ for _ in ()).throw(TypeError("bug")))
+    with pytest.raises(TypeError, match="bug"):
+        w_dyson._dyson_route_plan("auto", 8192, 1, cuda_mesh)
 
 
 def test_w_dyson_solve_w_spilled_1q_reroutes_to_distributed_when_decide_route_prefers(monkeypatch):
@@ -203,12 +235,14 @@ def test_w_dyson_solve_w_spilled_1q_reroutes_to_distributed_when_decide_route_pr
             return _fake_dist_solve, rep_pref
         return _FakeLocalJit(), rep_pref
 
+    seen_1q_kw: list[dict] = []
+
+    def _fake_decide_1q(op, **kw):
+        seen_1q_kw.append(dict(kw))
+        return SimpleNamespace(local_batch=False, route="distributed-face")
+
     monkeypatch.setattr(w_dyson, "_resolve_w_solve_fn", _fake_resolve)
-    monkeypatch.setattr(
-        distrib_la,
-        "decide_route",
-        lambda op, **kw: SimpleNamespace(local_batch=False, route="distributed-face"),
-    )
+    monkeypatch.setattr(distrib_la, "decide_route", _fake_decide_1q)
 
     out = w_dyson.solve_w(
         v_spill, chi_spill, None, mesh,
@@ -217,6 +251,22 @@ def test_w_dyson_solve_w_spilled_1q_reroutes_to_distributed_when_decide_route_pr
     )
     assert out == "DISTRIBUTED_RESULT"
     assert calls == ["distributed"]
+    assert seen_1q_kw[-1]["platform"] == "cpu"
+
+    # P1-2: entry_room_bytes == 0 via stage_plan STILL checks distributed routing (no >0 skip)!
+    calls.clear()
+    seen_1q_kw.clear()
+    v_spill0 = collectives.ensure_q_host_spill(collectives.device_put_process_local(v_np, face), consume=True)
+    chi_spill0 = collectives.ensure_q_host_spill(collectives.device_put_process_local(chi_np, face), consume=True)
+    zero_plan = SimpleNamespace(entry_room_bytes=0, bucketed_room_bytes=0)
+    out0 = w_dyson.solve_w(
+        v_spill0, chi_spill0, None, mesh,
+        pref=1.0, axis=padded_mu_axis(n, mesh),
+        stage_plan=zero_plan,
+    )
+    assert out0 == "DISTRIBUTED_RESULT"
+    assert calls == ["distributed"]
+    assert seen_1q_kw[-1]["room"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -272,11 +322,17 @@ def test_w_ladder_and_nonnegative_pass_explicit_nb_1(monkeypatch):
     assert wl.dyson_close_tile(fake_arr, fake_arr, room_bytes=64 << 30) == "OK"
     assert seen_wl == [("plan", 1)]
 
-    # nonnegative_quadratic on mocked CUDA passes nb=1 to resolve_backend (and plan when supported).
-    seen_nn_rb: list[int | None] = []
-    seen_nn_plan: list[int | None] = []
-    monkeypatch.setattr(nn_mod, "resolve_backend", lambda *a, nb=None, **kw: (seen_nn_rb.append(nb), "cusolvermp")[1])
-    monkeypatch.setattr(nn_mod, "plan", lambda *a, nb=None, **kw: (seen_nn_plan.append(nb), _FakePlan("cusolvermp"))[1])
+    # nonnegative_quadratic on mocked CUDA calls plan(..., backend="distributed", nb=1) directly
+    # without pre-calling resolve_backend (preserving linear.requested == "distributed" & _measured_applies()).
+    seen_nn_plan: list[tuple[str, int | None]] = []
+    monkeypatch.setattr(
+        nn_mod, "resolve_backend",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not pre-call resolve_backend")),
+    )
+    monkeypatch.setattr(
+        nn_mod, "plan",
+        lambda *a, backend="auto", nb=None, **kw: (seen_nn_plan.append((backend, nb)), _FakePlan("cusolvermp"))[1],
+    )
     monkeypatch.setattr(nn_mod, "_admit_fused", lambda *a, **kw: (lambda *_x: ("X_OK", SimpleNamespace(addressable_data=lambda _i: np.array([1, 1, 0, 0, 0.0])))))
     monkeypatch.setattr(distrib_la.resolve, "mesh_platform", lambda _m: "CUDA")
     monkeypatch.setattr(memory, "room", lambda **_kw: 64 << 30)
@@ -285,8 +341,31 @@ def test_w_ladder_and_nonnegative_pass_explicit_nb_1(monkeypatch):
     a_mat = jax.device_put(np.eye(4, dtype=np.float64), NamedSharding(real_mesh, P("x", "y")))
     b_vec = jax.device_put(np.ones(4, dtype=np.float64), NamedSharding(real_mesh, P("x")))
     assert nn_mod.solve_nonnegative_quadratic(a_mat, b_vec, n_logical=4, mesh=real_mesh) == "X_OK"
-    assert seen_nn_rb == [1]
-    assert seen_nn_plan == [1]
+    assert seen_nn_plan == [("distributed", 1)]
+
+    # End-to-end with real distrib_la.plan: linear keeps requested="distributed" and _measured_applies()=True!
+    import importlib as _il
+    dla_plan = _il.import_module("distrib_la.plan")
+    dla_res = _il.import_module("distrib_la.resolve")
+    dla_loader = _il.import_module("distrib_la.loader")
+    captured_lin: list[object] = []
+    monkeypatch.setattr(nn_mod, "plan", dla_plan.plan)
+    monkeypatch.setattr(dla_res, "mesh_platform", lambda _m: "CUDA")
+    monkeypatch.setattr(dla_plan, "mesh_platform", lambda _m: "CUDA")
+    monkeypatch.setattr(dla_res, "_process_count", lambda: 4)
+    monkeypatch.setattr(dla_loader, "probe_target", lambda _t, _p: (True, ""))
+    monkeypatch.setattr(
+        nn_mod, "_admit_fused",
+        lambda mesh, n, n_log, lin, *a, **kw: (
+            captured_lin.append(lin),
+            (lambda *_x: ("X_REAL", SimpleNamespace(addressable_data=lambda _i: np.array([1, 1, 0, 0, 0.0])))),
+        )[1],
+    )
+    assert nn_mod.solve_nonnegative_quadratic(a_mat, b_vec, n_logical=4, mesh=real_mesh) == "X_REAL"
+    assert len(captured_lin) == 1
+    assert captured_lin[0].requested == "distributed"
+    assert captured_lin[0].backend == "one_device"
+    assert captured_lin[0]._measured_applies() is True
 
 
 # ---------------------------------------------------------------------------
@@ -294,23 +373,36 @@ def test_w_ladder_and_nonnegative_pass_explicit_nb_1(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_stage_plan_choose_q_batch_width_underfilled_gates_with_decide_route():
-    """choose_q_batch_width gates n_q < P with decide_route while keeping n <= crossover local."""
+def test_stage_plan_choose_q_batch_width_underfilled_gates_with_decide_route(monkeypatch):
+    """choose_q_batch_width gates n_q < P with decide_route while keeping CPU-without-ScaLAPACK local."""
+    import distrib_la
     from common import stage_plan
 
     mesh16 = _FakeMesh(4, 4, platform="cuda")
 
     # Below crossover (ZnO n=7200, n_q=8, P=16, 12.8 GB): stays local batch B_q = 16.
-    assert stage_plan.choose_q_batch_width(8, 7200, mesh16, 12.8e9) == 16
+    with monkeypatch.context() as mp:
+        mp.setattr(distrib_la, "distributed_backend_available", lambda *_a, **_kw: True)
+        assert stage_plan.choose_q_batch_width(8, 7200, mesh16, 12.8e9) == 16
 
-    # Above crossover (n=40000, n_q=8, P=16, op='solve_lu'): u_local=0.50 < eta_mp -> returns 1!
-    assert stage_plan.choose_q_batch_width(8, 40000, mesh16, 600e9, op="solve_lu") == 1
+        # Above crossover (n=40000, n_q=8, P=16, op='solve_lu'): u_local=0.50 < eta_mp -> returns 1!
+        assert stage_plan.choose_q_batch_width(8, 40000, mesh16, 600e9, op="solve_lu") == 1
 
-    # Above crossover for matmul (n=16000, n_q=8, P=16, op='matmul'): returns 1!
-    assert stage_plan.choose_q_batch_width(8, 16000, mesh16, 600e9, op="matmul") == 1
+        # Above crossover for matmul (n=16000, n_q=8, P=16, op='matmul'): returns 1!
+        assert stage_plan.choose_q_batch_width(8, 16000, mesh16, 600e9, op="matmul") == 1
 
-    # Full batch (n_q=16 >= P=16) at the same large n=40000: all GPUs busy -> keeps B_q = 16!
-    assert stage_plan.choose_q_batch_width(16, 40000, mesh16, 600e9, op="solve_lu") == 16
+        # Full batch (n_q=16 >= P=16) at the same large n=40000: all GPUs busy -> keeps B_q = 16!
+        assert stage_plan.choose_q_batch_width(16, 40000, mesh16, 600e9, op="solve_lu") == 16
+
+    # P1-3: CPU mesh without ScaLAPACK (whole_mesh_available=False) MUST NOT regress to serial B_q=1!
+    cpu_mesh16 = _FakeMesh(4, 4, platform="cpu")
+    assert distrib_la.distributed_backend_available("solve_lu", cpu_mesh16, n=40000) is False
+    assert stage_plan.choose_q_batch_width(8, 40000, cpu_mesh16, 600e9, op="solve_lu") == 16
+
+    # P1-3: Mock mesh with plain Python list/tuple devices (no .flat attribute) never raises AttributeError.
+    list_mesh = SimpleNamespace(shape={"x": 4, "y": 4}, size=16, devices=[None] * 16)
+    assert stage_plan.choose_q_batch_width(8, 7200, list_mesh, 12.8e9) == 16
+    assert stage_plan.choose_q_batch_width(8, 40000, list_mesh, 600e9, op="solve_lu") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -515,3 +607,152 @@ def test_group4_window_overlap_gather_trial_block_and_cuda_lhs_wiring(monkeypatc
     finally:
         _Q_TILE_KERNEL_CACHE.clear()
         _native2d._KERNEL_CACHE.clear()
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 8P-2 Critic Fixes: P1-4 scan barriers, P1-5 refine_face, P2-4 device_copy
+# ---------------------------------------------------------------------------
+
+
+def test_p14_cuda_lhs_scan_schedule_barriers_and_native2d_parity():
+    """P1-4: _native2d and bse_stack_matvec barrier constant scan schedules and preserve parity."""
+    import ast
+    from pathlib import Path
+    from common import collectives
+    from distrib_la import _native2d
+
+    repo = Path(__file__).resolve().parents[2]
+    for rel in (
+        "services/distrib_la/src/distrib_la/_native2d.py",
+        "src/bse/bse_stack_matvec.py",
+    ):
+        tree = ast.parse((repo / rel).read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "scan"
+                and len(node.args) >= 3
+            ):
+                xs_arg = node.args[2]
+                assert not (
+                    isinstance(xs_arg, ast.Call)
+                    and isinstance(xs_arg.func, ast.Attribute)
+                    and xs_arg.func.attr == "arange"
+                ), f"{rel}:{node.lineno} passes raw jnp.arange() to lax.scan without optimization_barrier"
+                assert not (
+                    isinstance(xs_arg, ast.Name) and xs_arg.id == "col_offsets"
+                ), f"{rel}:{node.lineno} passes raw col_offsets to lax.scan without optimization_barrier"
+
+    # Numerical parity of _native2d.cholesky on 2x2 CPU mesh
+    mesh = _mesh(2, 2)
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rng = np.random.default_rng(814)
+    n = 8
+    raw = rng.standard_normal((2, n, n)) + 1j * rng.standard_normal((2, n, n))
+    hpd = np.einsum("qik,qjk->qij", raw, np.conj(raw)) + 4.0 * np.eye(n)[None]
+    hpd_dev = collectives.device_put_process_local(hpd, face)
+    L_dev = _native2d.cholesky(hpd_dev, mesh=mesh)
+    L_got = np.asarray(jax.device_get(L_dev))
+    L_ref = np.linalg.cholesky(hpd)
+    np.testing.assert_allclose(np.tril(L_got), L_ref, rtol=1e-12, atol=1e-12)
+
+
+def test_p15_refine_face_copy_face_preserves_sharding_and_avoids_double_copy(monkeypatch):
+    """P1-5: refine_face._copy_face preserves NamedSharding on 1x1 and avoids double-copy on reshard."""
+    import lxkit
+    from centroid import refine_face as rf
+    from common import collectives
+
+    rng = np.random.default_rng(815)
+    arr_np = rng.standard_normal((2, 4, 4)) + 1j * rng.standard_normal((2, 4, 4))
+
+    # (a) 1x1 mesh: P() input is equivalent to P(None, "x", "y"), yet copy_face MUST stamp P(None, "x", "y")!
+    mesh1 = _mesh(1, 1)
+    rf.clear_refine_face_caches()
+    try:
+        ops1 = rf._mesh_ops(mesh1)
+        a_rep = collectives.device_put_process_local(arr_np, NamedSharding(mesh1, P()))
+        out1 = ops1["copy_face"](a_rep)
+        assert out1 is not a_rep
+        assert tuple(out1.sharding.spec) == (None, "x", "y")
+        a_rep.delete()
+        assert not out1.is_deleted()
+        np.testing.assert_array_equal(np.asarray(jax.device_get(out1)), arr_np)
+        out1.delete()
+    finally:
+        rf.clear_refine_face_caches()
+
+    # (b) 2x2 mesh: reshard branch (P(None, "y", "x") -> P(None, "x", "y")) avoids double-copy via device_copy!
+    mesh2 = _mesh(2, 2)
+    rf.clear_refine_face_caches()
+    dc_calls = []
+    orig_dc = lxkit.device_copy
+
+    def _spy_dc(*a, **k):
+        dc_calls.append(k)
+        return orig_dc(*a, **k)
+
+    monkeypatch.setattr(lxkit, "device_copy", _spy_dc)
+    try:
+        ops2 = rf._mesh_ops(mesh2)
+        a_yx = collectives.device_put_process_local(arr_np, NamedSharding(mesh2, P(None, "y", "x")))
+        out_reshard = ops2["copy_face"](a_yx)
+        assert dc_calls == [], f"reshard branch double-copied via device_copy: {dc_calls}"
+        assert out_reshard is not a_yx
+        assert tuple(out_reshard.sharding.spec) == (None, "x", "y")
+        a_yx.delete()
+        assert not out_reshard.is_deleted()
+        np.testing.assert_array_equal(np.asarray(jax.device_get(out_reshard)), arr_np)
+
+        # Equivalent branch on 2x2 DOES call device_copy once with sharding=f_xy
+        out_eq = ops2["copy_face"](out_reshard)
+        assert len(dc_calls) == 1 and tuple(dc_calls[0]["sharding"].spec) == (None, "x", "y")
+        assert out_eq is not out_reshard
+        out_reshard.delete()
+        assert not out_eq.is_deleted()
+        np.testing.assert_array_equal(np.asarray(jax.device_get(out_eq)), arr_np)
+        out_eq.delete()
+    finally:
+        rf.clear_refine_face_caches()
+
+
+def test_p24_device_copy_pinned_host_memory_kind_alignment_and_dtype(monkeypatch):
+    """P2-4: device_copy aligns out_sh.with_memory_kind(mk) when sharding has memory_kind=None and passes dtype."""
+    import lxkit
+
+    mesh = _mesh(1, 1)
+    rng = np.random.default_rng(824)
+    arr_np = rng.standard_normal((2, 4, 4)) + 1j * rng.standard_normal((2, 4, 4))
+    pinned_in = NamedSharding(mesh, P(None, "x", "y")).with_memory_kind("pinned_host")
+    src = jax.device_put(arr_np, pinned_in)
+    assert src.sharding.memory_kind == "pinned_host"
+
+    # Supply a sharding object whose memory_kind is None and supports with_memory_kind()
+    target_base = NamedSharding(mesh, P(None, "y", "x"))
+    aligned_calls: list[str] = []
+
+    class _NoMkSharding:
+        memory_kind = None
+
+        def with_memory_kind(self, mk: str):
+            aligned_calls.append(mk)
+            return target_base.with_memory_kind(mk)
+
+    seen_dtypes: list[object] = []
+    orig_make = jax.make_array_from_single_device_arrays
+
+    def _spy_make(shape, sh, shards, *, dtype=None):
+        seen_dtypes.append(dtype)
+        return orig_make(shape, sh, shards, dtype=dtype)
+
+    monkeypatch.setattr(jax, "make_array_from_single_device_arrays", _spy_make)
+    cp = lxkit.device_copy(src, sharding=_NoMkSharding())
+    assert aligned_calls == ["pinned_host"]
+    assert seen_dtypes == [src.dtype]
+    assert cp.sharding.memory_kind == "pinned_host"
+    assert tuple(cp.sharding.spec) == (None, "y", "x")
+    src.delete()
+    assert not cp.is_deleted()
+    np.testing.assert_array_equal(np.asarray(jax.device_get(cp)), arr_np)
+    cp.delete()

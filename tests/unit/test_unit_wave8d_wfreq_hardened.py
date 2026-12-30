@@ -511,3 +511,190 @@ def test_panel_matmul_comprehensive_parity_hlo_and_lhs_options():
     assert distrib_la.cuda_lhs_compiler_options(_FakeMesh(1, 1, "gpu", "cuda 13.0")) is None
     assert distrib_la.cuda_lhs_compiler_options(_FakeMesh(2, 2, "gpu", "rocm 6.2")) is None
     assert distrib_la.cuda_lhs_compiler_options(mesh) is None
+
+
+# ===========================================================================
+# 6. Wave 8P-2 Critic Fixes: P0-3 ONE_DEVICE handoff + P2-2 rank_hint slice
+# ===========================================================================
+
+def test_p03_one_device_whole_mesh_handoff_and_library_plan(monkeypatch):
+    """P0-3: _measured_rounds hands off on force_distributed_la, batch_reshard_underfilled,
+    and checked retry; _decide_stack/stack_route/known_route/_decide handle ROUTE_SCAN;
+    _library_plan preserves budget_bytes & requested_batched_route; _Decided passes nb."""
+    import distrib_la
+    from distrib_la import _result_check as rc
+    from gw import response_bank as rb
+    from lxkit import memory as lx_mem
+
+    pm = importlib.import_module("distrib_la.plan")
+    res = importlib.import_module("distrib_la.resolve")
+    loader = importlib.import_module("distrib_la.loader")
+
+    class _Dev:
+        def __init__(self, idx, plat, kind):
+            self.id, self.platform, self.device_kind = idx, plat, kind
+            self.client = None
+
+    class _MockMesh:
+        def __init__(self, px, py, plat, kind):
+            devs = [_Dev(i, plat, kind) for i in range(px * py)]
+            self.shape = {"x": px, "y": py}
+            self.size = px * py
+            self.axis_names = ("x", "y")
+            self.devices = np.array(devs, dtype=object).reshape(px, py)
+
+    mesh2x2 = _mesh2x2()
+    mesh8x8 = _MockMesh(8, 8, "gpu", "AMD Instinct MI250X")
+    pm._STACK_CLASSES.clear()
+    pm._STACK_ROUTES.clear()
+    pm._LIBRARY_PLANS.clear()
+    try:
+        # (a) _measured_rounds hands off (returns 0) on LORRAX_FORCE_DISTRIBUTED_LA=1
+        # even for a small matrix where prefer_speed is False and room is generous.
+        monkeypatch.setattr(res, "mesh_platform", lambda _m: "CUDA")
+        monkeypatch.setattr(pm, "mesh_platform", lambda _m: "CUDA")
+        monkeypatch.setattr(res, "_process_count", lambda: 4)
+        monkeypatch.setattr(loader, "probe_target", lambda _t, _p: (True, ""))
+        p_small = distrib_la.plan(
+            "solve_lu", mesh2x2, backend="distributed", n=64, nb=4,
+            batched_route="auto", budget_bytes=64 * GIB,
+        )
+        assert p_small.backend == "one_device" and p_small._measured_applies()
+        a_small = jax.ShapeDtypeStruct((4, 64, 64), np.complex128)
+        b_small = jax.ShapeDtypeStruct((4, 64, 64), np.complex128)
+        assert pm._measured_rounds(p_small, a_small, (b_small,)) == 1
+        with patch.object(lx_mem, "force_distributed_la", return_value=True):
+            assert pm._measured_rounds(p_small, a_small, (b_small,)) == 0
+        # Checked retry also hands off to whole-mesh (return 0)
+        with patch.object(pm, "in_checked_retry", return_value=True):
+            assert pm._measured_rounds(p_small, a_small, (b_small,)) == 0
+
+        # (b) _measured_rounds hands off (return 0) on batch_reshard_underfilled (P=64, nb=2, n=2048)
+        # even where prefer_speed is False and local memory easily fits.
+        from distrib_la import _collectives as dla_coll
+        monkeypatch.setattr(res, "mesh_platform", lambda _m: "ROCM")
+        monkeypatch.setattr(pm, "mesh_platform", lambda _m: "ROCM")
+        monkeypatch.setattr(res, "_process_count", lambda: 64)
+        monkeypatch.setattr(pm, "NamedSharding", lambda m, spec: (m, spec))
+        monkeypatch.setattr(dla_coll, "warm_mesh_cliques", lambda _m: None)
+        p_64_lu = distrib_la.plan(
+            "solve_lu", mesh8x8, backend="distributed", n=2048, nb=64,
+            batched_route="auto", budget_bytes=64 * GIB,
+        )
+        assert p_64_lu.backend == "one_device"
+        a_uf = jax.ShapeDtypeStruct((2, 2048, 2048), np.complex128)
+        b_uf = jax.ShapeDtypeStruct((2, 2048, 2048), np.complex128)
+        assert pm._measured_rounds(p_64_lu, a_uf, (b_uf,)) == 0
+
+        # (c) _decide_stack, stack_route, known_route, and _decide handle ROUTE_SCAN on ONE_DEVICE->ELPA
+        # At P=64 (8x8 ROCM), n=8192 (<= 8192 ceiling), nb=4 (< 64//4=16 -> underfilled):
+        # tile = 16 MiB, ELPA extra = 3 * 3 * 16 MiB = 144 MiB > 128 MiB -> ROUTE_SCAN!
+        p_64_eigh = distrib_la.plan(
+            "eigh", mesh8x8, backend="distributed", n=8192, nb=64,
+            batched_route="auto", budget_bytes=64 * GIB,
+        )
+        assert p_64_eigh.backend == "one_device" and p_64_eigh._whole_mesh_usable()
+        sr_scan = p_64_eigh.stack_route((4, 8192, 8192), np.complex128)
+        ds_scan = p_64_eigh._decide_stack("eigh", 4, 8192, np.complex128, "first")
+        kr_scan = p_64_eigh.known_route((4, 8192, 8192), np.complex128)
+        assert sr_scan.route == ds_scan.route == kr_scan == pm.ROUTE_SCAN
+
+        a_scan = jax.ShapeDtypeStruct((4, 8192, 8192), np.complex128)
+        assert p_64_eigh._decide(a_scan, (), traced=False) == ("one_device", pm.ROUTE_SCAN, 0)
+
+        # Explicit ROUTE_BATCH_RESHARD on ONE_DEVICE->ELPA ALSO agrees on ROUTE_SCAN when underfilled!
+        p_64_br = replace(p_64_eigh, requested_batched_route=pm.ROUTE_BATCH_RESHARD)
+        assert p_64_br.stack_route((4, 8192, 8192), np.complex128).route == pm.ROUTE_SCAN
+        assert p_64_br.known_route((4, 8192, 8192), np.complex128) == pm.ROUTE_SCAN
+
+        # _library_plan preserves budget_bytes (and keys cache on it) & maps batch_reshard -> "auto"
+        lib_br = p_64_br._library_plan()
+        assert lib_br.backend == "elpa"
+        assert lib_br.requested_batched_route == "auto"
+        assert lib_br.budget_bytes == 64 * GIB
+        p_64_small_room = replace(p_64_eigh, budget_bytes=16 * GIB)
+        lib_small = p_64_small_room._library_plan()
+        assert lib_small is not lib_br
+        assert lib_small.budget_bytes == 16 * GIB
+
+        # RoomExhausted plan hands off to _library_plan without GATE distrib_la_room
+        ex = pm.RoomExhausted("test_stage", 80 * GIB, 64 * GIB)
+        p_ex = replace(p_64_eigh, budget_bytes=0, room_exhausted=ex)
+        lib_ex = p_ex._library_plan()
+        assert lib_ex.budget_bytes == 0 and lib_ex.room_exhausted == ex
+
+        # Plan.batched on ROUTE_SCAN hands off to _library_plan().batched() (never _scan_over_single!)
+        handoff_calls = []
+        fake_lib = NS(batched=lambda *a, **k: (handoff_calls.append(a[0].shape), "LIB_OK")[1])
+        with patch.object(pm.Plan, "_library_plan", return_value=fake_lib), \
+             patch.object(pm.Plan, "_scan_over_single", side_effect=AssertionError("must hand off")):
+            assert p_64_eigh.batched(a_scan) == "LIB_OK"
+        assert handoff_calls == [(4, 8192, 8192)]
+
+        # (d) response_bank._Decided.resolve forwards nb=nb into _dyson_plan -> distrib_la.plan
+        seen_nb = []
+        orig_plan = distrib_la.plan
+
+        def _spy_plan(op, m, *, nb=None, **kw):
+            seen_nb.append((op, nb))
+            return orig_plan(op, m, nb=nb, **kw)
+
+        rb._VARIANTS.clear()
+        monkeypatch.setattr(res, "mesh_platform", lambda _m: "cpu")
+        monkeypatch.setattr(pm, "mesh_platform", lambda _m: "cpu")
+        monkeypatch.setattr(rb, "_dyson_room", lambda *_a: 8 * GIB)
+        monkeypatch.setattr(rb, "_response_programs", lambda *_a: NS(
+            program_for=lambda name, fn, q_chunk=None: NS(name=name, q_chunk=q_chunk),
+            program_for_local=lambda name: NS(name=name),
+        ))
+        decided = rb._Decided(
+            builder=(mesh2x2, 8, "off", "auto", 1.0, False, None),
+            name="value",
+            ledger=None,
+        )
+        with patch.object(distrib_la, "plan", side_effect=_spy_plan):
+            decided.resolve(
+                jax.ShapeDtypeStruct((3, 8, 8), np.complex128),
+                jax.ShapeDtypeStruct((3, 8, 8), np.complex128),
+            )
+        assert seen_nb == [("solve_lu", 3)]
+        assert rc is not None
+    finally:
+        pm._STACK_CLASSES.clear()
+        pm._STACK_ROUTES.clear()
+        pm._LIBRARY_PLANS.clear()
+        rb._VARIANTS.clear()
+
+
+def test_p22_line_selection_slices_rank_hint_to_eff_real(monkeypatch):
+    """P2-2: LineSelection.select slices parents[:eff_real] for rank_hint so padding slots never pollute max."""
+    from gw import tangential_directions as td
+
+    sel = td.LineSelection.__new__(td.LineSelection)
+    sel.nq = 4
+    sel.ordered = False
+    sel.symmetric_complex = False
+    sel.mesh = _mesh2x2()
+    sel.extent = lambda c: int(c)
+    sel.families = [{"name": "charge", "index": 0, "cross": False, "recipe": {}, "logical_n": 16}]
+    sel.plans = {"charge": None}
+    sel._ranks = {
+        ("charge", 0): 10,
+        ("charge", 1): 14,
+        ("charge", 2): 999,
+        ("charge", 3): 777,
+    }
+    monkeypatch.setattr(sel, "_cut", lambda ops: ({"charge": (ops[0], ops[1])}, None))
+    seen_hints: list[list[int]] = []
+
+    def _fake_line_sample_states(W, dW, recipe, *, rank_hint=None, **kw):
+        seen_hints.append(list(rank_hint))
+        return {"counts": [11, 15], "states": []}
+
+    monkeypatch.setattr(td, "line_sample_states", _fake_line_sample_states)
+    sel.select(sid=0, operands=[object(), object()], real_rows=2, first_parent=0)
+    assert seen_hints == [[10, 14]]
+    assert sel._ranks[("charge", 0)] == 11
+    assert sel._ranks[("charge", 1)] == 15
+    assert sel._ranks[("charge", 2)] == 999  # untouched padding slot
+

@@ -472,8 +472,8 @@ class _Decided(_RoutedProgramMixin):
             raise ValueError(f"response Dyson root/value batch {args[0].shape} differs from response {x.shape}")
         mesh, _, backend, route = self.builder[:4]
         room = _dyson_room(self.ledger, mesh, args)
-        lu = _dyson_plan(mesh, n, backend, route, room)
         nb = int(x.shape[0])
+        lu = _dyson_plan(mesh, n, backend, route, room, nb=nb)
         face = jax.ShapeDtypeStruct((nb, n, n), x.dtype)
         dec = lu.decision(face, face)
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
@@ -517,10 +517,11 @@ class _Decided(_RoutedProgramMixin):
         return program
 
 
-def _dyson_plan(mesh_xy, n, backend, route, room):
+def _dyson_plan(mesh_xy, n, backend, route, room, *, nb: int | None = None):
     """The single actual-room LU route and its existing native-workspace guard."""
     from distrib_la import plan
-    lu = plan("solve_lu", mesh_xy, backend=backend, n=n, batched_route=route, budget_bytes=room)
+    lu = plan("solve_lu", mesh_xy, backend=backend, n=n, nb=nb,
+              batched_route=route, budget_bytes=room)
     if room is not None and lu.backend != "one_device":
         face = 16 * int(n) * int(n) // int(mesh_xy.size)
         need = face + (lu.external_lu_workspace(n, np.complex128, room=room)

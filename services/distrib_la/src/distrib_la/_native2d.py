@@ -241,10 +241,12 @@ def _chol_2d_single(mesh: Mesh, J: int, b: int):
 
                 return lax.cond(active_col, _update_col, lambda A_in: A_in, A_cur), None
 
-            A_local, _ = lax.scan(do_syrk_col, A_local, col_offsets, unroll=1)
+            col_sched = lax.optimization_barrier(col_offsets)
+            A_local, _ = lax.scan(do_syrk_col, A_local, col_sched, unroll=1)
             return A_local, None
 
-        A_local, _ = lax.scan(body_k, A_local, jnp.arange(J), unroll=1)
+        k_sched = lax.optimization_barrier(jnp.arange(J))
+        A_local, _ = lax.scan(body_k, A_local, k_sched, unroll=1)
         return A_local
 
     return _local

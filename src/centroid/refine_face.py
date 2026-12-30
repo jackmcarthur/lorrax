@@ -1357,8 +1357,9 @@ def _mesh_ops(mesh) -> dict:
             if isinstance(a, jax.Array) and not isinstance(a, jax.core.Tracer):
                 sh = getattr(a, "sharding", None)
                 if sh is not None and sh.is_equivalent_to(f_xy, a.ndim):
-                    return device_copy(a)
-                return device_copy(as_face(a))
+                    return device_copy(a, sharding=f_xy)
+                tmp = as_face(a)
+                return tmp if tmp is not a else device_copy(tmp, sharding=f_xy)
             return as_face(jnp.copy(a))
 
         return dict(

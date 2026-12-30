@@ -250,6 +250,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ONE_DEVICE": ("distrib_la.resolve", "ONE_DEVICE"),
     "OPS": ("distrib_la.resolve", "OPS"),
     "backend_module": ("distrib_la.resolve", "backend_module"),
+    "distributed_backend_available": ("distrib_la.resolve", "distributed_backend_available"),
     "list_backends": ("distrib_la.resolve", "list_backends"),
     "mesh_is_cpu": ("distrib_la.resolve", "mesh_is_cpu"),
     "mesh_key": ("distrib_la.resolve", "mesh_key"),
@@ -385,7 +386,7 @@ __all__ = [
     "ROUTE_BATCH_RESHARD", "BATCHED_ROUTE_CHOICES", "BATCHED_ROUTE_DEFAULT",
     "BATCHED_SCAN_UNROLL",
     # resolution
-    "resolve_backend", "list_backends", "backend_module",
+    "resolve_backend", "distributed_backend_available", "list_backends", "backend_module",
     "BACKEND_CHOICES", "VENDOR_DISTRIBUTED_BACKENDS", "DISTRIBUTED_PROVIDERS",
     "EIGH_BACKENDS", "CHOLESKY_BACKENDS", "LU_BACKENDS",
     "OPS", "NATIVE", "NATIVE2D", "ONE_DEVICE",

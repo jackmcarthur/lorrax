@@ -628,23 +628,11 @@ def solve_nonnegative_quadratic(a, b, *, mesh, n_logical, maxiter=None):
     from distrib_la import resolve as _resolve
     plat = _resolve.mesh_platform(mesh)
     use_local_small = (n <= _LOCAL_FUSED_MAX_N and not memory.force_distributed_la())
-    import inspect as _inspect
-    _plan_params = _inspect.signature(plan).parameters
-    _nb_kw = (
-        {"nb": 1}
-        if ("nb" in _plan_params
-            or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _plan_params.values()))
-        else {}
-    )
-    if plat in ("CUDA", "ROCM"):
-        backend = resolve_backend("solve_lu", "distributed", mesh, n=n, room=room, nb=1)
-        linear = plan("solve_lu", mesh, backend=backend, n=n,
-                      batched_route="auto", budget_bytes=room, **_nb_kw)
-    elif use_local_small:
-        linear = None
-    else:
+    if plat in ("CUDA", "ROCM") or not use_local_small:
         linear = plan("solve_lu", mesh, backend="distributed", n=n,
-                      batched_route="auto", budget_bytes=room, **_nb_kw)
+                      batched_route="auto", budget_bytes=room, nb=1)
+    else:
+        linear = None
     run = _admit_fused(
         mesh, n, n_logical, linear, (a, b, maxiter_dev),
         use_local=use_local_small, room=room,

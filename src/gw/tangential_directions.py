@@ -3939,7 +3939,7 @@ class LineSelection:
                 W, dW, family["recipe"], sid=sid, ordered=self.ordered,
                 real=eff_real, mesh_xy=self.mesh, eigh_plan=self.plans[family["name"]],
                 column_extent=self.extent, logical_n=family["logical_n"],
-                symmetric_complex=eff_sym, rank_hint=[self._ranks.get(p, 0) for p in parents])
+                symmetric_complex=eff_sym, rank_hint=[self._ranks.get(p, 0) for p in parents[:eff_real]])
             self._ranks.update(zip(parents[:eff_real], map(int, lines[family["name"]]["counts"])))
             del W, dW
         if rectangles is not None:

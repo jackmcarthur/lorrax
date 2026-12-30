@@ -1377,12 +1377,20 @@ def _measured_rounds(p, A, args, single: bool = False):
                                f"  [distrib_la.plan] {line}", scope="rank0")
         return dec.rounds
 
+    from lxkit import memory as _lx_memory
+    tiles_mesh = (n > 0 and n % px == 0 and n % py == 0)
     prefer_speed, _, _ = _speed_prefers_distributed(
         nb, n, ranks, dtypes[0], op=p.op, backend=library,
         per_node=_effective_per_node(platform),
     )
-    if prefer_speed and room_test(
-            lambda rr, s=analytic_op_bytes(p.op, n, dtypes[0], width=width_eff): s <= rr, room):
+    policy_handoff = (
+        in_checked_retry()
+        or (tiles_mesh and ranks > 1 and _lx_memory.force_distributed_la())
+        or (tiles_mesh and batch_reshard_underfilled(nb, ranks))
+        or (tiles_mesh and prefer_speed and room_test(
+            lambda rr, s=analytic_op_bytes(p.op, n, dtypes[0], width=width_eff): s <= rr, room))
+    )
+    if policy_handoff:
         try:
             p._library_plan()
         except (RuntimeError, ValueError) as exc:
@@ -1884,10 +1892,13 @@ class Plan:
         the room this plan was resolved against, capped by the leg's round row).  ``route`` is the gates' override."""
         route = self.route_for(A.shape, A.dtype, traced) if route is None else route
         rounds = None
-        if route == ROUTE_BACKEND_BATCHED and self.backend == ONE_DEVICE:
+        if self.backend == ONE_DEVICE and (
+            route == ROUTE_BACKEND_BATCHED
+            or (route == ROUTE_SCAN and self._measured_applies())
+        ):
             if self._measured_applies():
                 rounds = _measured_rounds(self, A, args)
-            if rounds is None:
+            if rounds is None and route == ROUTE_BACKEND_BATCHED:
                 from distrib_la import _one_device as od, resolve as _resolve
                 n = int(A.shape[-1])
                 nb_m = int(A.shape[0])
@@ -1937,14 +1948,15 @@ class Plan:
                 and shape[-1] % px == 0
                 and shape[-1] % py == 0
             ):
+                lib_be = self._whole_mesh_backend()
                 whole_static = (
                     ROUTE_BACKEND_BATCHED
-                    if _IMPL[(self.op, self.backend)]["many"] is not None
+                    if _IMPL[(self.op, lib_be)]["many"] is not None
                     else ROUTE_SCAN
                 )
                 if self.op == "eigh":
                     whole_static = self._whole_mesh_eigh_route(
-                        nb, shape[-1], dtype, _static=whole_static,
+                        nb, shape[-1], dtype, _static=whole_static, _backend=lib_be,
                     )
                 return StackRoute(whole_static)
             return StackRoute(static, -(-nb // ranks))
@@ -1956,7 +1968,7 @@ class Plan:
             # A checked program's retry is the whole-mesh program its caller
             # sized; a plan with no whole mesh retries on its decided route.
             self.require_capacity(f"an eigh stack {shape} with no room")
-            return StackRoute(self._whole_mesh_eigh_route(nb, shape[-1], dtype), room=0)
+            return StackRoute(self._whole_mesh_route(nb, shape[-1], dtype), room=0)
         key = self._stack_key(op, nb, shape[-1], dtype, traced)
 
         def decide():
@@ -2026,14 +2038,15 @@ class Plan:
                 and shape[-1] % px == 0
                 and shape[-1] % py == 0
             ):
+                lib_be = self._whole_mesh_backend()
                 whole_static = (
                     ROUTE_BACKEND_BATCHED
-                    if _IMPL[(self.op, self.backend)]["many"] is not None
+                    if _IMPL[(self.op, lib_be)]["many"] is not None
                     else ROUTE_SCAN
                 )
                 if self.op == "eigh":
                     whole_static = self._whole_mesh_eigh_route(
-                        nb, shape[-1], dtype, _static=whole_static,
+                        nb, shape[-1], dtype, _static=whole_static, _backend=lib_be,
                     )
                 return whole_static
             return static
@@ -2077,13 +2090,31 @@ class Plan:
                 return lib_be
         return self.backend
 
+    def _whole_mesh_route(self, nb: int, n: int, dtype) -> str:
+        """Whole-mesh route for ``(nb, n, n)`` using :meth:`_whole_mesh_backend`."""
+        whole_usable = self._whole_mesh_usable()
+        lib_be = self._whole_mesh_backend() if whole_usable else self.backend
+        if lib_be in (NATIVE, ONE_DEVICE):
+            return self._whole_mesh_eigh_route(nb, n, dtype)
+        lib_static = (
+            ROUTE_BACKEND_BATCHED
+            if _IMPL[(self.op, lib_be)]["many"] is not None
+            else ROUTE_SCAN
+        )
+        if self.op == "eigh":
+            return self._whole_mesh_eigh_route(
+                nb, n, dtype, _static=lib_static, _backend=lib_be,
+            )
+        return lib_static
+
     def _decide_stack(self, op, nb, n, dtype, phase, traced=True) -> StackRoute:
         whole_usable = self._whole_mesh_usable()
-        whole_route = self._whole_mesh_eigh_route(nb, n, dtype)
+        lib_be = self._whole_mesh_backend() if whole_usable else self.backend
+        whole_route = self._whole_mesh_route(nb, n, dtype)
         return place(op, self.mesh, nb, n, dtype, int(self.budget_bytes), whole_route,
                      lambda: self.mesh_bytes(op, nb, n, dtype, phase), phase,
                      whole_mesh_available=whole_usable,
-                     backend=self._whole_mesh_backend() if whole_usable else self.backend)
+                     backend=lib_be)
 
     @staticmethod
     def record_routing_decision(
@@ -2347,11 +2378,27 @@ class Plan:
         """The leg library plan ``distributed`` names on this mesh (built once)."""
         from distrib_la import resolve as _resolve
         library = _resolve._DISTRIBUTED_DEFAULT[(self.op, _resolve.mesh_platform(self.mesh))]
-        key = (self.op, _resolve.mesh_key(self.mesh), self.n, self.requested_batched_route, library)
+        lib_route = (
+            "auto"
+            if self.requested_batched_route == ROUTE_BATCH_RESHARD
+            else self.requested_batched_route
+        )
+        eff_budget = self.room_exhausted if self.room_exhausted is not None else self.budget_bytes
+        key = (
+            self.op,
+            _resolve.mesh_key(self.mesh),
+            self.n,
+            lib_route,
+            library,
+            self.budget_bytes,
+            self.room_exhausted is not None,
+        )
         lib = _LIBRARY_PLANS.get(key)
         if lib is None:
-            lib = _LIBRARY_PLANS[key] = plan(self.op, self.mesh, backend=library, n=self.n,
-                                             batched_route=self.requested_batched_route)
+            lib = _LIBRARY_PLANS[key] = plan(
+                self.op, self.mesh, backend=library, n=self.n,
+                batched_route=lib_route, budget_bytes=eff_budget,
+            )
         return lib
 
     def _entry(self, key: str, rounds: int | None = None, nb: int | None = None):

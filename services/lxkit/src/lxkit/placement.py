@@ -119,13 +119,16 @@ def device_copy(arr, *, sharding=None):
     out_sh = arr.sharding if sharding is None else sharding
     mk = getattr(out_sh, "memory_kind", None)
     if mk is None:
-        mk = arr.sharding.memory_kind
+        mk = getattr(arr.sharding, "memory_kind", None)
+        if mk is not None and sharding is not None and hasattr(out_sh, "with_memory_kind"):
+            out_sh = out_sh.with_memory_kind(mk)
     shards = [
         jax.device_put(
             shard.data, SingleDeviceSharding(shard.device, memory_kind=mk),
             may_alias=False)
         for shard in arr.addressable_shards]
-    return jax.make_array_from_single_device_arrays(arr.shape, out_sh, shards)
+    return jax.make_array_from_single_device_arrays(
+        arr.shape, out_sh, shards, dtype=arr.dtype)
 
 
 # Content-keyed device constants (``device_put_process_local_cached``).
