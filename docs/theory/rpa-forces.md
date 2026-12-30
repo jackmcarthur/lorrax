@@ -256,7 +256,9 @@ energies, and one in the projectors inside the velocity (`gw.forces.head`). Two 
   $b$, occupied or empty, then gets
   $-\sum_i\bigl(\langle b\vert v\vert i\rangle^*P\vert\bar r_i\rangle+\langle b\vert\bar r_i\rangle^*\vert r_i\rangle\bigr)$. The second part comes from the wings alone, whose
   slope overlaps with the stored bands. It is small where the wings are, 0.01 % of this slope in the hBN sheet. With it the slope of a small model
-  with random orbitals agrees with differences of its energy to $10^{-6}$ (`tests/unit/test_unit_forces_vnl_wire.py`).
+  with random orbitals agrees with differences of its energy to $10^{-6}$ (`tests/unit/test_unit_forces_vnl_wire.py`). Its size in a large cell
+  has not been measured on its own: in 184 atoms of hackmanite it changes the RPA force, together with other trial vectors of the omitted bands, by up to
+  0.014 eV/Å in one component.
 * **Empty bands follow the atoms through the omitted ones** as well, by one linear solve. They make the static response, and
   a low band that moves with its atom needs high ones for it. Without this the slope is 1.9 % off in silicon and 25 % in the hBN sheet, with it
   0.02 and 0.6 %. Silicon folded to 16 atoms, at Γ alone, gives every atom the same force to $4\cdot10^{-5}$ eV/Å.
