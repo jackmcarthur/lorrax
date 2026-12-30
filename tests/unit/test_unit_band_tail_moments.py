@@ -427,6 +427,33 @@ def test_orbitals_of_a_small_sphere_count_as_eigenstates(ns):
     assert abs(float(spill[0]) - want) < 1e-3 * want
 
 
+def test_all_ranks_cut_the_bases_of_their_atoms_alike(monkeypatch):
+    """Another rank's atom needs more functions: this one keeps as many, or the ranks would compile different programs."""
+    toy, widths, cut = _toy(1), [], btm._cut_kernels_program
+    ham, points = _hamiltonian(toy, 3.3, True)
+    n, atoms = len(toy.f), []
+    u = np.moveaxis(np.concatenate([np.asarray(jnp.stack([g[0], btm.remainder(g)])[..., ham.projectors.index])
+                                    for g in _functions(toy, ham)], axis=1), 3, 0)
+    for a, (idx, pos) in enumerate(points):
+        b, c = btm.nonlocal_powers(_beta_g(np.zeros(3), a).reshape(4, -1), np.arange(N**3),
+                                   toy.e[a], jnp.asarray(toy.v - E_REF), cart=CART, index=idx)
+        atoms.append((a, idx, pos, b, c))
+        u[a, ..., len(idx):] = 0.0
+    monkeypatch.setattr(btm, "_cut_kernels_program", lambda rank: widths.append(rank) or cut(rank))
+    btm.sphere_kernels(
+        (np.array(toy.kpts), np.repeat(np.arange(len(toy.kpts)), n), np.concatenate([st[4] for st in toy.states]), u),
+        _own_atoms(atoms, u.shape[-1]), n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=u.shape[-1],
+        weights=np.broadcast_to(toy.f, (2, n)).reshape(1, -1) / len(toy.states), band_of=np.tile(np.arange(n), len(toy.kpts)),
+        reduce=lambda value, op: max(value, 150) if op == "max" and isinstance(value, int) else value)
+    assert widths == [192, 192, 152, 152]                       # atom by atom, then all of them to one size
+
+
+def test_both_routes_to_the_atomic_kernels_reach_equally_far():
+    """A crystal must not be refused at the tolerance of the band tail because its k points form a wedge."""
+    assert (btm._SIZES[-1][0], btm._SIZES[-1][2]) == (btm._LOCAL_FUNCTIONS[-1], btm._COLUMNS[-1])
+    assert all(a[0] < b[0] and a[1] <= b[1] and a[2] <= b[2] for a, b in zip(btm._SIZES, btm._SIZES[1:]))
+
+
 def test_overlapping_spheres_add_up_on_the_grid():
     """The gather table that replaces a scatter-add, spheres of different length included."""
     rng = np.random.default_rng(0)
@@ -503,17 +530,19 @@ def test_streamed_sphere_kernels_parity_mp_weights_p_invariance_and_nan_refusal(
                    lambda a: (jnp.full(a.shape[:-1], jnp.nan), jnp.full_like(a, jnp.nan)))
         btm._local_orth_program.cache_clear()
         btm._atom_kernel_program.cache_clear()
+        btm._atom_kernels_program.cache_clear()
         btm._sphere_tier_batched_program.cache_clear()
         with pytest.raises(ValueError, match="GATE w_band_tail_orbitals: got: non-finite"):
             btm.sphere_kernels(orbitals, own, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
                                weights=weights, band_of=band_of)
     btm._local_orth_program.cache_clear()
     btm._atom_kernel_program.cache_clear()
+    btm._atom_kernels_program.cache_clear()
     btm._sphere_tier_batched_program.cache_clear()
 
     # Final-tier saturation must refuse with GATE w_band_tail_orbitals (never silently truncate).
     with monkeypatch.context() as mp:
-        mp.setattr(btm, "_SIZES", ((4, 4, 4),))
+        mp.setattr(btm, "_COLUMNS", (4,))
         with pytest.raises(ValueError, match="GATE w_band_tail_orbitals: got: nonlocal sphere"):
             btm.sphere_kernels(orbitals, own, n_atoms=2, n_r=N**3, e_ref=E_REF, n_s=n_s,
                                weights=weights, band_of=band_of)

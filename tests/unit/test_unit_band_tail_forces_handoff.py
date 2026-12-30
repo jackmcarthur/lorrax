@@ -753,7 +753,7 @@ def test_set1_crystal_from_handoff_real_nonlocal_na_with_and_without_sym(
                 np.testing.assert_allclose(k_w_in_c, k_c, rtol=1e-11, atol=1e-11 * scale_k)
                 r_orth = b_w - b_c @ t_mat  # (n_at, n_s, r_w)
                 orth_leak = float(np.linalg.norm(r_orth[:, None] @ k_w))
-                assert orth_leak <= 1e-11 * max(1.0, float(np.linalg.norm(k_c)))
+                assert orth_leak <= 2e-11 * max(1.0, float(np.linalg.norm(k_c)))      # rounding of up to 1,536 functions
 
             if not use_sym:
                 # Reuse the transferred v_scf/projectors/g_tables for the use_sym=True pass.

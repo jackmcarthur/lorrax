@@ -258,11 +258,11 @@ def _units(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None) -> dic
 #: ``2*G_zeta`` sphere (42 real-equivalent fields: 39 independent Theta + 3 constant),
 #: unsharded Stage-1 orbital-sweep R-box accumulator channels (``5 * 16 = 80`` float64 fields
 #: per set in ``band_tail_orbitals._empty_tables_carry_program``), and the atoms' orbital values,
-#: bases and kernels in units of the whole real grid / ``P`` (6.9 GB on 4 ranks, measured with
-#: 368 atoms on 120 x 180 x 240 points).
+#: bases and kernels in units of the whole real grid / ``P`` (20 GB on 4 ranks for 368 atoms on
+#: 120 x 180 x 240 points: 480 local functions and 552 basis functions per atom, for a tolerance of 1e-5).
 BAND_TAIL_TABLES = 42
 BAND_TAIL_RBOX_TABLES = 80
-BAND_TAIL_BASES = 670
+BAND_TAIL_BASES = 1900
 #: Independent G-space fields held by the Stage-2 sharded electron pull accumulator
 #: (``101`` real-equivalent fields on the ``2*G_zeta`` sphere, sharded across ``P`` ranks).
 BAND_TAIL_ACC_FIELDS = 101

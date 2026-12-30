@@ -51,7 +51,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import shard_map
+from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.fft_helpers import SphereBoxPlan
@@ -975,9 +975,9 @@ def nonlocal_powers(z, cells, coupling, v_loc, *, cart, index, t=None, z_is_real
 # Sphere kernel basis compression (per-atom & fused Wyckoff)
 # ---------------------------------------------------------------------------
 
-# Sizes of the per-atom program: (local functions, probes, max basis rank).  First tier
+# Sizes of the program for atoms related by symmetry: (local functions, probes, max basis rank).  First tier
 # reaching tolerance on every rank wins.
-_SIZES = ((40, 64, 192), (80, 128, 384), (160, 256, 768))
+_SIZES = ((40, 64, 192), (80, 128, 384), (160, 256, 768), (320, 512, 1536), (640, 512, 1536))
 #: Oversampling probes added per operator for range-finder stability.
 _PROBE_OVERSAMPLE = 16
 #: Independent test probes used to verify the kernel range residual.
@@ -1838,8 +1838,8 @@ def _check_tier_saturation(converged: bool, need: int, max_rank: int, k_err: flo
             f"need={need}/{max_rank} (probe residual {k_err:.2e}, orbital weight left out "
             f"{left_out:.2e}); want: rank strictly below {max_rank} and probe residual <= "
             f"{10.0 * tol:g}; why: the fixed per-atom basis cap is too small to represent "
-            "the nonlocal kernels accurately; fix: add a larger tier to "
-            "band_tail_moments._SIZES or set w_band_tail = false.")
+            "the nonlocal kernels accurately; fix: add a larger number to "
+            "band_tail_moments._COLUMNS (_SIZES for a wedge of k points) or set w_band_tail = false.")
 
 
 class _OwnValues:
@@ -2065,7 +2065,7 @@ def _sphere_kernels_wyckoff(ctx, sym_spheres, orbits):
 
 
 #: Functions per atom that span the orbitals on its sphere, and columns that span its kernels, tried in turn.
-_LOCAL_FUNCTIONS, _COLUMNS = (80, 160, 320, 640), (192, 384, 768, 1536)
+_LOCAL_FUNCTIONS, _COLUMNS = (80, 160, 320, 480, 640), (192, 384, 768, 1536)
 
 
 def _orthonormal_range(y):
@@ -2120,6 +2120,18 @@ def _atom_kernels_program(n_columns: int):
     return jax.jit(one)
 
 
+@lru_cache(maxsize=32)
+def _cut_kernels_program(rank: int):
+    """The leading ``rank`` functions of what :func:`_atom_kernels_program` returns, zeros behind the last one."""
+    def cut(a, axes):
+        for axis in axes:
+            n = int(a.shape[axis])
+            a = lax.slice_in_dim(a, 0, min(rank, n), axis=axis)
+            a = jnp.pad(a, [(0, max(rank - n, 0) if i == axis else 0) for i in range(a.ndim)])
+        return a
+    return jax.jit(lambda basis, fold, kernel: (cut(basis, (1,)), cut(fold, (2,)), cut(kernel, (2, 3))))
+
+
 def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
     """Local functions that keep the orbitals, and the kernels made of them in a basis for each atom.
 
@@ -2148,9 +2160,22 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
         return [x[:2] for x in made], agree(float(lost.max(initial=0.0)))
 
     def kernels(atoms, n_columns: int):
-        """``(the kernels of these own atoms, columns that count, largest error)``, the last two of all ranks."""
-        made = [_atom_kernels_program(n_columns)(*on_atoms[i], ctx.b_all_dev[i], ctx.c_all_dev[i], *kernel_args) for i in atoms]
-        weight, error = (np.stack([np.asarray(x[k]) for x in made])[live[atoms]] for k in ("weight", "error"))
+        """``(the kernels of these own atoms, columns that count, largest error)``, the last two of all ranks.
+
+        Trials of a size on some atoms, of which every rank has another number, return no kernels.
+        """
+        run, made, weight, error = _atom_kernels_program(n_columns), [], [], []
+        for i in atoms:
+            x = run(*on_atoms[i], ctx.b_all_dev[i], ctx.c_all_dev[i], *kernel_args)
+            weight.append(np.asarray(x["weight"]))
+            error.append(np.asarray(x["error"]))
+            if atoms is every:                              # cut at once: whole, the bases of many atoms fill a card
+                # All ranks cut their atom at this place alike, because they have to compile the same programs.
+                finite = bool(np.isfinite(weight[-1]).all())
+                count = agree(int((weight[-1] > ctx.tol ** 2 * weight[-1][:1]).sum()) if finite else 1)
+                made.append(_cut_kernels_program(min(-(-max(count, 1) // 64) * 64, len(weight[-1])))(
+                    x["basis"], x["fold"], x["kernel"]))
+        weight, error = np.stack(weight)[live[atoms]], np.stack(error)[live[atoms]]
         if agree(float(not (np.isfinite(weight).all() and np.isfinite(error).all()))) > 0.5:
             _raise_nonfinite_kernel()
         return made, agree(int((weight > ctx.tol ** 2 * weight[:, :1]).sum(axis=1).max(initial=1))), agree(float(error.max(initial=0.0)))
@@ -2173,10 +2198,12 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
     (made, need, error), n_columns = settle(
         _COLUMNS, kernels, lambda made, n: made[1] < n - n // 8 and made[2] <= 10.0 * ctx.tol)
     _check_tier_saturation(need < n_columns and error <= 10.0 * ctx.tol, need, n_columns, error, left_out, ctx.tol)
-    r = min(-(-max(need, 1) // 8) * 8, int(made[0]["basis"].shape[1]))
-    basis_dev = jnp.stack([x.pop("basis")[:, :r] * float(on) for x, on in zip(made, live)])
-    kernel_dev = jnp.stack([x.pop("kernel")[:, :, :r, :r] * float(on) for x, on in zip(made, live)])
-    fold_dev = jnp.stack([x.pop("fold")[:, :, :r] for x in made])
+    r = min(-(-max(need, 1) // 8) * 8, n_columns)
+    for i in every:                                         # what is joined leaves at once, or all exist three times
+        made[i] = list(_cut_kernels_program(r)(*made[i]))
+    basis_dev = jnp.stack([x.pop(0) * float(on) for x, on in zip(made, live)])
+    fold_dev = jnp.stack([x.pop(0) for x in made])
+    kernel_dev = jnp.stack([x.pop(0) * float(on) for x, on in zip(made, live)])
     tilde, g = (jnp.stack([x[i] for x in on_atoms]) for i in range(2))
     del made, on_atoms
     if ctx.gathered_index_pos is not None:
