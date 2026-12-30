@@ -476,7 +476,8 @@ class _Decided(_RoutedProgramMixin):
             raise ValueError(f"response Dyson root/value batch {args[0].shape} differs from response {x.shape}")
         mesh, _, backend, route = self.builder[:4]
         room = _dyson_room(self.ledger, mesh, args)
-        lu = _dyson_plan(mesh, n, backend, route, room)
+        even = bool(self.builder[-1])                   # products alone; the LU is the fallback of their check
+        lu = _dyson_plan(mesh, n, backend, route, room, runs=not even)
         nb = int(x.shape[0])
         face = jax.ShapeDtypeStruct((nb, n, n), x.dtype)
         dec = lu.decision(face, face)
@@ -512,7 +513,6 @@ class _Decided(_RoutedProgramMixin):
             if use_local_batch:
                 program = _LocalDysonVariant(builder.program_for_local(self.name), lu=lu)
             else:
-                even = bool(self.builder[-1])
                 program = builder.program_for(
                     self.name, complement_solve(lu.batched, mesh=mesh) if even else lu.batched,
                     q_chunk=q_chunk if q_chunk < nb else None)
@@ -523,11 +523,11 @@ class _Decided(_RoutedProgramMixin):
         return program
 
 
-def _dyson_plan(mesh_xy, n, backend, route, room):
-    """The single actual-room LU route and its existing native-workspace guard."""
+def _dyson_plan(mesh_xy, n, backend, route, room, *, runs=True):
+    """The single actual-room LU route and its existing native-workspace guard (``runs``: where the LU solves)."""
     from distrib_la import plan
     lu = plan("solve_lu", mesh_xy, backend=backend, n=n, batched_route=route, budget_bytes=room)
-    if room is not None and lu.backend != "one_device":
+    if runs and room is not None and lu.backend != "one_device":
         face = 16 * int(n) * int(n) // int(mesh_xy.size)
         need = face + (lu.external_lu_workspace(n, np.complex128, room=room)
                        if lu.supports_chunk_room else min(2_000_000_000, face))
