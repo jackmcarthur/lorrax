@@ -90,18 +90,21 @@ CORE_XC_NOT_AVAILABLE = "not available"      # wanted, but the run is not nonmag
 CORE_XC_OFF = "off"
 
 
-def core_xc_mismatch(stored, nlcc: bool, elements) -> str | None:
+def core_xc_mismatch(stored, nlcc: bool, named: bool, elements) -> str | None:
 	"""Why a matrix does not fit the deck's ``nlcc``, or ``None`` if it does.
 
-	``stored`` is its :data:`CORE_XC_ATTR` (``None``: older than the key).
-	``elements()`` names the elements of the run whose pseudopotentials have a
-	core charge; it is called only for such an old file.
+	``stored`` is its :data:`CORE_XC_ATTR` (``None``: older than the key), and
+	``named`` says whether the deck itself sets the key.  ``elements()`` names
+	the elements whose core charge a matrix made today would include; it is
+	called only for such an old file.
 	"""
 	state = stored.decode() if isinstance(stored, bytes) else stored
 	if state == CORE_XC_INCLUDED:
 		return None if nlcc else "it holds the xc of the core charge, and the deck has nlcc = false"
-	if not nlcc or state in (CORE_XC_NO_CHARGE, CORE_XC_NOT_AVAILABLE):
+	if not nlcc or state == CORE_XC_NO_CHARGE:
 		return None
+	if state == CORE_XC_NOT_AVAILABLE:
+		return "the xc of the core charge is rebuilt for nonmagnetic PBE only" if named else None
 	if state == CORE_XC_OFF:
 		return "it was made with nlcc = false"
 	found = elements()

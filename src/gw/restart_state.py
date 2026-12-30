@@ -263,7 +263,7 @@ def _probe_onebody_component_on_rank0(
 ) -> tuple[str | None, DiskStatus, str, str | None]:
     """Inspect one onebody component (preferring ``onebody.h5`` then legacy standalone file).
 
-    ``core_xc``: the deck's ``nlcc`` and the elements with a core charge, as for ``core_xc_mismatch``.
+    ``core_xc``: what ``core_xc_mismatch`` takes after the state of the file.
     """
     import h5py
     from file_io.commit_state import GUARD_SETTLE_S, open_h5_settled
@@ -603,13 +603,15 @@ def probe_preprocessing_state(
             }
 
         def _core_charge() -> list[str]:
+            from file_io.kin_ion import CORE_XC_INCLUDED
             from psp.pseudos import load_pseudopotentials
-            from psp.scf_potential import core_charge_elements
+            from psp.scf_potential import core_charge_elements, core_xc_state
             qe = os.path.join(run_dir, "..", "qe")
             for folder in (getattr(config, "_pseudo_dir", None) or run_dir, f"{qe}/scf", f"{qe}/nscf"):
                 found = load_pseudopotentials(folder)
                 if found:
-                    return core_charge_elements(wfn, found)
+                    included = core_xc_state(wfn, found, nlcc=True, named=False) == CORE_XC_INCLUDED
+                    return core_charge_elements(wfn, found) if included else []
             return []
 
         # One-body components (kin_ion, dipole, parallel_transport, optional hall)
@@ -653,7 +655,7 @@ def probe_preprocessing_state(
                 run_dir, cand_p, component=comp, legacy_name=leg_name,
                 wfn_fp=wfn_fp, min_bands=min_b, strict_explicit=bool(explicit_ob),
                 dipole_want=(_dip_want if comp == "dipole" else None),
-                core_xc=((bool(getattr(config, "nlcc", False)), _core_charge) if comp == "kin_ion" else None),
+                core_xc=((config.nlcc, "nlcc" in config.raw_input_keys, _core_charge) if comp == "kin_ion" else None),
             )
             if st is DiskStatus.DONE:
                 act = PlannedAction.REUSE

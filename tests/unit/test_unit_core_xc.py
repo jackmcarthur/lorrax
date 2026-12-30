@@ -149,12 +149,16 @@ def test_when_a_file_fits_the_deck(stored, nlcc, elements, fits):
     def asked():
         assert elements is not None, "the pseudopotentials are read only for an old file"
         return elements
-    assert (core_xc_mismatch(stored, nlcc, asked) is None) == fits
+    assert (core_xc_mismatch(stored, nlcc, False, asked) is None) == fits
+    # A deck that names the key gets the term or a refusal.
+    assert (core_xc_mismatch(stored, nlcc, True, asked) is None) == (fits and (stored, nlcc) != ("not available", True))
 
 
-def test_an_old_file_is_rebuilt_or_refused(tmp_path):
-    from file_io import validate_kin_ion_against_run
+def test_an_old_file_is_rebuilt_or_refused_before_any_work(tmp_path):
+    from gw.gw_jax import _check_core_xc
     from gw.restart_state import DiskStatus, _probe_onebody_component_on_rank0
+    from wfn_loader import WfnLoader
+    core = _sodium_with_a_core(tmp_path / "psp")
     path = _one_body(tmp_path / "off", _FIXTURE_NA, "", "kin_ion")
     with h5py.File(path, "r+") as f:
         del f["kin_ion"].attrs["core_xc"]
@@ -162,9 +166,33 @@ def test_an_old_file_is_rebuilt_or_refused(tmp_path):
     def judged(elements):
         return _probe_onebody_component_on_rank0(
             str(path.parent), str(path), component="kin_ion", legacy_name="kin_ion.h5", wfn_fp=None,
-            min_bands=None, core_xc=(True, lambda: elements))[1]
+            min_bands=None, core_xc=(True, False, lambda: elements))[1]
     assert judged([]) is DiskStatus.DONE and judged(["Cl"]) is DiskStatus.STALE
-    validate_kin_ion_against_run(str(path), expected_bispinor=False, nlcc=True, core_charge=lambda: [])
-    validate_kin_ion_against_run(str(path), expected_bispinor=False, nlcc=False, core_charge=lambda: ["Cl"])
-    with pytest.raises(ValueError, match="GATE kin_ion_nlcc.*core charge of Cl"):
-        validate_kin_ion_against_run(str(path), expected_bispinor=False, nlcc=True, core_charge=lambda: ["Cl"])
+    said = []
+    with WfnLoader(str(_FIXTURE_NA / "WFN.h5"), mesh=_runtime_mesh()) as wfn:
+        def start(pseudos, nlcc=True, named=()):
+            _check_core_xc(SimpleNamespace(paths=SimpleNamespace(kin_ion_file=str(path)), nlcc=nlcc, input_dir=str(pseudos),
+                                           raw_input_keys=frozenset(named)), wfn, _runtime_mesh(), said.append)
+        start(_FIXTURE_NA)
+        start(core, nlcc=False)
+        with pytest.raises(ValueError, match="GATE kin_ion_nlcc.*core charge of Na"):
+            start(core)
+        wfn.domag = True            # a magnetic run: the term is not to be had, so the old file is as good as a new one
+        start(core)
+        assert not said
+        with h5py.File(path, "r+") as f:
+            f["kin_ion"].attrs["core_xc"] = "not available"
+        start(core)
+        assert "leave out the xc" in said[0]
+        with pytest.raises(ValueError, match="GATE kin_ion_nlcc.*nonmagnetic PBE only"):
+            start(core, named=("nlcc",))
+
+
+@pytest.mark.parametrize("flag, found", (("T", True), (".true.", True), ("true", True), ("F", False), ("false", False)))
+def test_every_spelling_of_the_core_correction_flag(tmp_path, flag, found):
+    from psp.pseudos import load_pseudopotentials
+    from psp.species import extract_species
+    folder = _sodium_with_a_core(tmp_path / "psp")
+    text = (folder / "Na.upf").read_text()
+    (folder / "Na.upf").write_text(text.replace('core_correction="T"', f'core_correction="{flag}"'))
+    assert extract_species(load_pseudopotentials(str(folder)))[0].has_nlcc is found

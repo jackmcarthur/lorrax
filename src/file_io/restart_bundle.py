@@ -7281,8 +7281,6 @@ def validate_kin_ion_against_run(
 	expected_fft_grid=None,
 	expected_ngkmax: int | None = None,
 	expected_pseudopotentials=None,
-	nlcc: bool | None = None,
-	core_charge=lambda: (),
 	allow_legacy: bool | None = None,
 	print_fn=print,
 ) -> dict:
@@ -7293,9 +7291,7 @@ def validate_kin_ion_against_run(
 	indexes the unfolded slab with) is checked against the file's own
 	(:func:`check_kpoints_against_run`). Also enforces WFN fingerprint, SOC,
 	2D truncation, FFT grid, ngkmax, and pseudopotential provenance stamps
-	written by ``gw.kin_ion_io``, and what the file holds of the xc of the core
-	charge against ``nlcc`` (:func:`file_io.kin_ion.core_xc_mismatch`, which
-	calls ``core_charge``)."""
+	written by ``gw.kin_ion_io``."""
 	raw_path = os.fspath(h5_path)
 	if not os.path.exists(raw_path):
 		raise FileNotFoundError(f"kin_ion file not found: {raw_path}")
@@ -7433,16 +7429,6 @@ def validate_kin_ion_against_run(
 			raise ValueError(
 				f"GATE kin_ion_provenance: {raw_path} has pseudopotentials={got_psp!r} "
 				f"but this run uses {want_psp!r}; regenerate kin_ion.h5.")
-
-	if nlcc is not None:
-		from .kin_ion import CORE_XC_ATTR, core_xc_mismatch
-		wrong = core_xc_mismatch(attrs.get(CORE_XC_ATTR), bool(nlcc), core_charge)
-		if wrong:
-			raise ValueError(
-				f"GATE kin_ion_nlcc: got: {raw_path}, {wrong}; want: a file that fits nlcc = "
-				f"{str(bool(nlcc)).lower()}; why: the xc between the valence electrons and the core charge "
-				"is in this file or nowhere; fix: rewrite it from this deck (lorrax onebody), or set nlcc = "
-				f"{str(not nlcc).lower()} to keep its energies.")
 
 	print_fn("  kin_ion: pristine T+V_loc+V_NL; Hartree is built live in G-space.")
 	return attrs
