@@ -17,6 +17,7 @@ inside, so :func:`_outer_slope` serves both.  Theory: docs/theory/rpa-forces.md,
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -37,7 +38,7 @@ from .kernel import Kernel
 from .meanfield import MeanField, Slope, conjugate_gradients, dots, head_wanted
 from .planewaves import (
     _embed_rows_local_program, _energy_diff_program, _slice_rows_local_program, combine, everywhere, overlaps,
-    row_products)
+    project_out_rows, row_products)
 from .preparation import Joined, Preparation, Stack
 from .quadrature import N_POWERS
 
@@ -406,9 +407,12 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
     room = memory.room_or_none(bucketed=True)
     if room is None:
         room = getattr(work.prep, "device_budget", None)
-    mir_bands = _maybe_mirror_rows(bands.rows, mesh, room)
+    field, real = work.field, bool(bands.real_gamma and work.stored.occupied.real_gamma and work.field._real_gamma)
+    as_rows, basis = (field.real, bands.split) if real else ((lambda x: x), bands.rows)
+    mir_bands = _maybe_mirror_rows(basis, mesh, room)
+    outside = partial(project_out_rows, basis=basis, mesh=mesh, mirrored_basis=mir_bands)
     try:
-        slope.rhs = slope.rhs + back.outside(back.final, mirrored_basis=mir_bands)
+        slope.rhs = slope.rhs + field.as_complex(outside(as_rows(back.final)))
         ranks = int(mesh.size)
         n_k, nb_pad, n_g = len(energy), int(bands.rows.shape[1]), int(bands.rows.shape[2])
         l_tot = nb_pad // ranks
@@ -416,36 +420,19 @@ def _internal_bands(work: Workspace, back: Backward, slope: Slope) -> None:
         nz = np.flatnonzero(active_j)
         j_lo, j_hi = int(nz[0]), int(nz[-1]) + 1
         k_act = j_hi - j_lo
-        use_active_slice = (
-            0 < k_act <= 0.80 * l_tot
-            and n_k * (l_tot - k_act) * n_g >= _ACTIVE_CG_MIN_SAVED_ELEMS
-        )
-        if use_active_slice:
+        rows, own, on = as_rows(back.open), bands, low
+        sliced = 0 < k_act <= 0.80 * l_tot and n_k * (l_tot - k_act) * n_g >= _ACTIVE_CG_MIN_SAVED_ELEMS
+        if sliced:                                                  # the bands of every rank that have something to do
             j_lo_dev = everywhere(np.int32(j_lo), mesh)
-            open_act = _slice_rows_local_program(mesh, k_act)(back.open, j_lo_dev)
-            low_act = low.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act)
-            e_act = energy.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act)
-            bands_act = replace(bands, rows=open_act, points=None, energy=e_act, split=None, order=None)
-            try:
-                chi_act, steps = conjugate_gradients(
-                    lambda x: back.outside(work.field.shifted(x, bands_act), mirrored_basis=mir_bands),
-                    -1.0 * back.outside(
-                        open_act * everywhere((low_act * 1.0)[..., None], mesh), mirrored_basis=mir_bands,
-                    ),
-                    lambda r: back.outside(r * work.field.short_waves, mirrored_basis=mir_bands), mesh,
-                    what="mixing of the empty bands with the omitted ones")
-                try:
-                    chi = _embed_rows_local_program(mesh, l_tot)(chi_act, j_lo_dev)
-                finally:
-                    safe_delete(chi_act)
-            finally:
-                safe_delete(open_act)
-        else:
-            chi, steps = conjugate_gradients(
-                lambda x: back.outside(work.field.shifted(x, bands), mirrored_basis=mir_bands),
-                -1.0 * back.outside(back.open * everywhere((low * 1.0)[..., None], mesh), mirrored_basis=mir_bands),
-                lambda r: back.outside(r * work.field.short_waves, mirrored_basis=mir_bands), mesh,
-                what="mixing of the empty bands with the omitted ones")
+            rows = _slice_rows_local_program(mesh, k_act)(rows, j_lo_dev)
+            on, e_act = (a.reshape(n_k, ranks, l_tot)[:, :, j_lo:j_hi].reshape(n_k, ranks * k_act) for a in (low, energy))
+            own = replace(bands, rows=rows, points=None, energy=e_act, split=None, order=None)
+        chi, steps = conjugate_gradients(
+            lambda x: outside(field.shifted(x, own)), -1.0 * outside(rows * everywhere((on * 1.0)[..., None], mesh)),
+            lambda r: outside(r * field.short_waves), mesh, what="mixing of the empty bands with the omitted ones")
+        if sliced:
+            chi = _embed_rows_local_program(mesh, l_tot)(chi, j_lo_dev)
+        chi = field.as_complex(chi)
     finally:
         if mir_bands is not None:
             safe_delete(mir_bands)
@@ -729,6 +716,10 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
         parts["ions - start"] = float(density @ field.missing)
     if np.any(prep.shift):
         parts["levels - start"] = -float((p * prep.shift).sum()) / n_k
+    # The slope is that of <H> with the potential of this program.  Where there is little charge the levels of the WFN can be
+    # others: QE cuts the core charge at its density cutoff, and the ripples lower a level in an empty cage by 0.27 eV.
+    own_h = row_products(orbitals.rows, field.hamiltonian(orbitals.rows), prep.mesh) - prep.levels.top_ry
+    parts["H - levels"] = float((own * own_h).sum()) - parts["e_DFT"] - parts.get("levels - start", 0.0)
     if kernel is not None:
         parts |= {"exchange": kernel.exchange, "attraction": direct}
     if cell is not None:

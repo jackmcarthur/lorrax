@@ -235,9 +235,10 @@ def run_forces(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 name = f"excitons of mean energy {kernel.omega * RYD_TO_EV:.5f} eV"
                 log.info(f"  excitons: {total * RYD_TO_EV:.5f} eV here, {kernel.omega * RYD_TO_EV:.5f} eV in the BSE run")
                 if abs(total - kernel.omega) * RYD_TO_EV > _OTHER_ENERGIES:
-                    log.warning("gw_density_file: the BSE run had other band energies than this GW run; its excitons "
-                                "are not eigenstates here, and the force is not the slope of their energy.  Give it "
-                                "eqp_corrections = eqp0.dat")
+                    log.warning("gw_density_file: the exciton energy here is not that of the BSE run.  If that run had neither "
+                                "eqp_corrections = eqp0.dat nor the qp_rotations_file of this GW run, its excitons are not "
+                                "eigenstates here and the force is not the slope of their energy; else compare the parts in "
+                                "the force file with those of the GW run")
             out["carriers"] = gradient("force of the carriers", carrier_slope, symmetrize=False)
             del carrier_slope
             write_forces(str(base / "gw_density_forces.dat"), wfn, {"force": -out["carriers"]}, (
