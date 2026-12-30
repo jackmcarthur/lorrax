@@ -58,6 +58,18 @@ def zeros(shape, spec, mesh):
     return jnp.zeros(shape, jnp.complex128, device=NamedSharding(mesh, spec))
 
 
+def device_face(matrix, mesh):
+    """A matrix ``(k, m, n)`` that every host has, as a face."""
+    from common.collectives import device_put_process_local
+    return device_put_process_local(np.ascontiguousarray(np.asarray(matrix, np.complex128)), NamedSharding(mesh, FACE))
+
+
+def device_rows(rows, mesh):
+    """Rows ``(k, n, n_G)`` that every host has, split over the ranks."""
+    from common.collectives import device_put_process_local
+    return device_put_process_local(np.ascontiguousarray(rows), NamedSharding(mesh, ROWS))
+
+
 # ---------------------------------------------------------------------------
 # Products with matrices
 # ---------------------------------------------------------------------------
@@ -1176,6 +1188,44 @@ def _convolution_program(
     return _compiled(mesh, local, (ROWS, ROWS, ROWS, REP, REP, REP), (ROWS, ROWS))
 
 
+@lru_cache(maxsize=4)
+def _one_state_program(mesh, orbital_plan, field_plan, add_up: bool):
+    """Fields ``F_nu`` times one state at Gamma, all real functions as real rows: ``psi F_nu`` for every ``nu``, or
+    (``add_up``) ``sum_nu F_nu theta_nu``.
+
+    ``(fields (1, nu, n_G), state (1, 1, n_G) or theta (1, nu, n_G), waves, spheres)``; on the sphere of the orbitals.
+    """
+    from lxkit import ordered_psum
+    from runtime.tiles import static_cap_bytes, tile_units
+    n_r = int(np.prod(orbital_plan.fft_grid))
+
+    def on_grid(c, tables, plan):
+        index, _, _, partner = tables
+        return plan.compact_to_rbox(plan.scatter_to_compact(_pair_real(c, partner[0]), index[0], compact_index=True), norm="forward")
+
+    def on_sphere(u, spheres):
+        index, _, _, partner = spheres
+        box = orbital_plan.rbox_to_compact(u, norm="forward")
+        return _unpair(orbital_plan.gather_from_compact(box, index[0], compact_index=True), partner[0])
+
+    def local(fields, other, waves, spheres):
+        n, n_g = fields.shape[1:]
+        few = 2 * tile_units(16.0 * 6 * n_r, -(-n // 2), balanced=True, cap_bytes=static_cap_bytes(0.05))
+
+        def cut(x):
+            return jnp.pad(x[0], ((0, -n % few), (0, 0))).reshape(-1, few, n_g)
+        if add_up:
+            def add(total, args):                                   # real and imaginary part are two fields
+                a, b = on_grid(args[0], waves, field_plan), on_grid(args[1], spheres, orbital_plan)
+                return total + jnp.sum(a.real * b.real + a.imag * b.imag, axis=0), None
+            total, _ = lax.scan(add, jnp.zeros(orbital_plan.fft_grid), (cut(fields), cut(other)), unroll=1)
+            return on_sphere(ordered_psum(total, ("x", "y"))[None] + 0.0j, spheres)[None, :1]
+        psi = on_grid(jnp.concatenate([other[0], jnp.zeros_like(other[0])]), spheres, orbital_plan)[0].real
+        out = lax.map(lambda x: on_sphere(psi * on_grid(x, waves, field_plan), spheres), cut(fields))
+        return out.reshape(-1, n_g)[None, :n]
+    return _compiled(mesh, local, (ROWS, ROWS if add_up else REP, REP, REP), REP if add_up else ROWS)
+
+
 class Convolution:
     """``T_k(r) = sum_q V_(k-q)(r) A_q(r)`` and ``Y_k(r) = sum_q G_(k+q)(r) A_q(r)^*``, summed over terms.
 
@@ -1229,10 +1279,19 @@ class Convolution:
         in_box = bool((not np.any(spheres.live)) or np.all((neg_index[spheres.live] >= 0) & (neg_index[spheres.live] < vol)))
         self.trs_ready = bool(spheres.spins == 2 and k_closed and in_box)
         self.trs_tables = (put(k_neg_idx), put(neg_index))
+        self.one_state = partial(_one_state_program, mesh, orbital_plan, field_plan)
         self.program = partial(
             _convolution_program, mesh, orbital_plan, field_plan, spheres.kgrid, spheres.spins,
             orb_gamma=orb_gamma, field_gamma=field_gamma,
         )
+
+    def with_state(self, fields, state):
+        """``F_nu psi`` ``(1, nu, n_G)`` for one state ``(1, 1, n_G)`` at Gamma, both real rows."""
+        return self.one_state(False)(fields, state, self.waves, self.spheres)
+
+    def added_up(self, fields, theta):
+        """``sum_nu F_nu theta_nu`` ``(1, 1, n_G)`` of real rows at Gamma, on every rank."""
+        return self.one_state(True)(fields, theta, self.waves, self.spheres)
 
     def __call__(self, fields, inner, outer, table, *, trs_spinor: bool = False, need_t: bool = True) -> tuple:
         """The lists ``(T, Y)`` from those of ``A, V, G`` (or ``([], Y)`` when ``need_t=False``)."""

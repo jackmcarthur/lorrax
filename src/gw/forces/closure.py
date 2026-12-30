@@ -55,6 +55,8 @@ _PASS_SHARE, _ATOMS_SHARE = 0.35, 0.25
 _SPHERE_SHARE = 0.05
 #: The same for the table on the grid; a larger one stays in plane waves.
 _TABLE_SHARE = 0.15
+#: Atoms whose projectors in plane waves are made in one call.
+_MADE_AT_ONCE = 4
 #: Largest relative difference of the two ways to the closure's value.
 _VALUE_ERROR = 1.0e-2
 
@@ -93,8 +95,8 @@ class Closure:
         # The projectors of this rank's atoms and their powers, as build_crystal makes them.
         cart = np.asarray(here(ham.cart), dtype=np.float64)
         self.share = share = _Share.of(int(setup.atom_tau.shape[0]), mesh)
-        rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(prep.wfn.ecutwfc))
-        z, couplings = rows.atoms_batch(share.own)
+        self.rows = rows = _ProjectorRows.of(setup, grid, cart, 4.0 * float(prep.wfn.ecutwfc))
+        couplings = rows.all_couplings(share.n_atoms)
         proj = ham.projectors
         n_at = int(proj.n_atoms)
         at_index, count = (np.asarray(collectives.gather_to_host(x), dtype=np.int32)[:n_at] for x in (proj.index, proj.counts))
@@ -108,15 +110,23 @@ class Closure:
         t = jnp.sum(jnp.asarray(here(ham.g_cart)) ** 2, axis=0).reshape(grid)
         self.v0 = jnp.asarray(here(ham.v_scf)) - crystal.levels.top_ry
         self.momentum = jnp.asarray(rows.g @ cart)
-        self.own = [(a, np.asarray(z[i]), (cells, t, jnp.asarray(at_index[a or 0]), jnp.asarray(count[a or 0]),
-                                           jnp.asarray(couplings[i]))) for i, a in enumerate(share.own)]
+        self.args = [(cells, t, jnp.asarray(at_index[a or 0]), jnp.asarray(count[a or 0]),
+                      jnp.asarray(couplings[a or 0] * float(a is not None))) for a in share.own]
         self.powers, self.backward = _powers_program(grid)
-        made = [self.powers(jnp.asarray(z), self.v0, *args) for _, z, args in self.own]
-        live = np.array([a is not None for a, _, _ in self.own], dtype=float)
+        made = [self.powers(z, self.v0, *self.args[i]) for i, z in self._projectors()]
+        live = np.array([a is not None for a in share.own], dtype=float)
         b, c = (jnp.stack([x[i] for x in made]) * live.reshape(-1, *(1,) * made[0][i].ndim) for i in range(2))
         self.b, self.c = self._by_atom(b), self._by_atom(c)
         # The local functions, times the envelope that sphere_kernels takes out of the projectors.
         self.local = self._by_atom(prep.local_functions * btm._envelope_weights(b)[:, None, :])
+
+    def _projectors(self):
+        """``(place, projectors)`` of the own atoms in plane waves, made for a few atoms at a time: 0.3 GB for each."""
+        own = self.share.own
+        for lo in range(0, len(own), _MADE_AT_ONCE):
+            some = own[lo:lo + _MADE_AT_ONCE]
+            z, _ = self.rows.atoms_batch(some + [None] * (_MADE_AT_ONCE - len(some)))
+            yield from ((lo + i, z[i]) for i in range(len(some)))
 
     def _by_atom(self, own):
         """Blocks of this process's atoms as one array split over the ranks."""
@@ -188,12 +198,15 @@ class Closure:
         self._agrees(value, pulls, row)
         b_bar[:, :, :beta_bar.shape[2]] += beta_bar                 # V_NL psi in the orbital functions
         b_bar, c_bar = (a.reshape(-1, *a.shape[2:]) for a in (b_bar, c_bar))
-        force, potential = np.zeros((self.share.n_atoms, 3)), np.zeros(crystal.grid)
-        for i, (a, z, args) in enumerate(self.own):                 # every rank runs the same programs
-            df, dv = self.backward(jnp.asarray(z), self.v0, jnp.asarray(b_bar[i]), jnp.asarray(c_bar[i]), self.momentum, *args)
-            if a is not None:                                       # else a place behind the last atom
-                force[a], potential = np.asarray(df), potential + np.asarray(dv)
-        force, potential = (np.asarray(collectives.psum_replicate(x, mesh)) for x in (force, potential))
+        moved, potential = [], jnp.zeros(crystal.grid)
+        for i, z in self._projectors():                             # every rank runs the same programs
+            df, dv = self.backward(z, self.v0, jnp.asarray(b_bar[i]), jnp.asarray(c_bar[i]), self.momentum, *self.args[i])
+            moved, potential = [*moved, df], potential + dv         # nothing from a place behind the last atom
+        force = np.zeros((self.share.n_atoms, 3))
+        for a, df in zip(self.share.own, moved):
+            if a is not None:
+                force[a] = np.asarray(df)
+        force, potential = (np.asarray(collectives.psum_replicate(np.asarray(x), mesh)) for x in (force, potential))
         return (*rows, (np.asarray(here(v_bar)) + potential).reshape(-1), force)
 
     def _parts(self, n: int, size: float, share: float) -> int:

@@ -13,6 +13,10 @@ In both, one leg is the varied orbital.  Its products with other orbitals were n
 interpolation vectors, so that leg stays on the FFT grid; only the other one is taken at the points.
 Cost: a product ``N_mu^2 N_G`` per matrix ``Z``, two products ``N_mu N_G N_band`` per ``g``, a few smaller ones, and one
 transform per point for every ``Z`` and two for every ``f`` and ``g``.
+
+An exciton of a defect has two or three outer states.  For so few it is cheaper to take one after the other with the fields,
+:meth:`Backward.few`: three products ``N_mu N_G N_band`` and three transforms per field and state, whatever the number of
+matrices.
 """
 from __future__ import annotations
 
@@ -28,12 +32,14 @@ from jax import lax
 
 from common import collectives
 
+from ..band_tail_crystal import here
 from ..wave_rows import real_rows_sharded_program
 from .planewaves import (
     FACE, REP, ROWS, Convolution, Orbitals, RealGammaGauge, _compiled, _concat_rows_local_program,
     _contiguous_to_cyclic_rows, _energy_diff_program, _padded, _slice_face_cols_local_program,
     _slice_face_rows_local_program, _slice_mirrored_local_program, _slice_rows_local_program, _wave_chunks,
-    at_points, build_real_gamma_gauge, combine, combine_all, complex_rows, everywhere, is_hybrid_occ_prefix,
+    at_points, build_real_gamma_gauge, combine, combine_all, complex_rows, device_face, device_rows, everywhere,
+    is_hybrid_occ_prefix,
     join, load_orbital_rows, load_orbitals, make_real_gamma_orbitals, mirror_rows, overlaps, part,
     part_spin_up, partners, parts, piece, project_out_rows, read_spheres, row_products, split, zeros)
 from .quadrature import N_POWERS, CarrierRule, channels
@@ -659,17 +665,17 @@ class StoredBands:
         elif need_t and slice_occ:
             t_bands = t_list
         if need_t and slice_occ:
-            if self.occupied is bands:
-                t_list = [(tb, tb) for tb in t_bands]
-            elif hybrid_occ:
-                l_occ = int(self.occupied.rows.shape[1]) // ranks
-                zero_i32 = everywhere(np.int32(0), mesh)
-                sl_occ = _slice_rows_local_program(mesh, l_occ)
-                t_list = [(tb, sl_occ(tb, zero_i32)) for tb in t_bands]
-            else:
-                n_occ_count, n_occ_pad = int(self.occupied.count), int(self.occupied.rows.shape[1])
-                t_list = [(tb, _slice_leading_rows(tb, n_occ_count, n_occ_pad, mesh)) for tb in t_bands]
+            t_list = [(tb, self.occupied_of(tb)) for tb in t_bands]
         return t_list, y_list
+
+    def occupied_of(self, rows):
+        """The rows of the occupied bands out of those of all, where these begin with them."""
+        if self.occupied is self.bands:
+            return rows
+        count = int(self.occupied.rows.shape[1])
+        if is_hybrid_occ_prefix(self.bands, self.occupied, self.mesh):
+            return _slice_rows_local_program(self.mesh, count // int(self.mesh.size))(rows, everywhere(np.int32(0), self.mesh))
+        return _slice_leading_rows(rows, int(self.occupied.count), count, self.mesh)
 
     def _potentials(self, halves, real: bool) -> list:
         """``sum_nu conj(half[mu, nu]) F_nu`` for every ``half``: real rows if they are real, else complex ones."""
@@ -748,6 +754,8 @@ class Backward:
         terms = list(terms)
         if not terms:
             return
+        if self.takes_few(terms, outer):
+            return self.few(terms, matrices, outer, capture_y=capture_y)
         s, mesh, bands = self.stored, self.stored.mesh, self.stored.bands
         need_real = any(t.sin is None for t in terms)
         own_cache = False
@@ -822,6 +830,67 @@ class Backward:
                 safe_delete(mir_bands)
             if own_cache and hasattr(s, "release_mirrored_fields"):
                 s.release_mirrored_fields()
+
+    def takes_few(self, terms, outer: Outer) -> bool:
+        """Whether :meth:`few` can do these terms and is the cheaper way: fewer states than matrices, all real, at Gamma."""
+        s, o = self.stored, outer.orbitals
+        return bool(len(s.spheres.k_crys) == s.prep.n_q == 1 and s.opposite is not None and s.bands.real_gamma and o.real_gamma
+                    and o.count <= len({t.cos for t in terms}) and all(t.sin is None for t in terms)
+                    and _weights_are_real([x for t in terms for x in (t.f, t.g)]))
+
+    def few(self, terms, matrices, outer: Outer, *, capture_y: dict | None = None) -> None:
+        """:meth:`add` for a few outer states ``n``, one after the other.
+
+        ``phi_nu = F_nu psi_n`` and ``B[nu, a] = sum_mu (h Z)[mu, nu] psi_n(mu) psi_a(mu)`` give
+
+            T|a> = sum_n f_n sum_nu phi_nu B[nu, a],     Y|n> = sum_nu F_nu sum_a g_a B[nu, a] psi_a .
+
+        The weights of all terms are added up in ``B``, so the large products do not grow with their number.
+        """
+        from common.collectives import gather_to_host
+        from common.host_spill import safe_delete
+        from distrib_la import adjoint_face, matmul
+        from .. import band_tail_algebra as algebra
+        s, mesh, bands, o = self.stored, self.stored.mesh, self.stored.bands, outer.orbitals
+        fields, partner, n_o = s.prep.fields, s.opposite[0], int(o.count)
+        by_matrix: dict = {}
+        for t in terms:
+            by_matrix.setdefault(t.cos, []).append(t)
+        rows, points = (np.asarray(gather_to_host(x)).real[:, :n_o] for x in (o.split, o.points))
+        h_dag, energy = adjoint_face(s.frame, mesh=mesh), o.energy[0, :n_o]
+        phis = [s.convolution.with_state(fields, everywhere(rows[:, n:n + 1], mesh)) for n in range(n_o)]
+        between = [overlaps(bands.split, phi, mesh) for phi in phis]                # <a|F_nu|n>, (1, a, nu)
+        turned = [adjoint_face(x, mesh=mesh) for x in between]
+        mixing, opened = np.zeros(o.energy.shape + o.energy.shape[1:]), np.zeros((1, o.energy.shape[1], rows.shape[2]))
+        for n, phi in enumerate(phis):
+            pairs = matmul(h_dag, s.by_point * everywhere(points[:, n, :, None], mesh), mesh=mesh, batched_route="auto")
+            total = 0.0
+            for cos, group in by_matrix.items():
+                b = matmul(adjoint_face(matrices.all_q(cos), mesh=mesh), pairs, mesh=mesh, batched_route="auto")
+                f, df, g, dg = (np.stack([np.real(x.pad(getattr(t, w))[0]) for t in group]) for x, w in (
+                    (o, "f"), (o, "df"), (bands, "g"), (bands, "dg")))
+                share = np.array([t.share for t in group])
+                w, dw = ((share * f[:, n]) @ x for x in (g, dg))
+                self.mixing = add_mixing(self.mixing, matmul(between[n], b, mesh=mesh, batched_route="auto"), bands.energy,
+                                         w[None], dw[None], mesh)
+                total = total + b * everywhere(w[None, None], mesh)
+                for m, x in enumerate(turned):                      # <m|Y|n> of every term
+                    y = share * (g @ algebra.column_sums(x * b, mesh)[0])
+                    d = energy[n] - energy[m]
+                    quotient = (f[:, n] - f[:, m]) / d if abs(d) >= 1.0e-4 else 0.5 * (df[:, n] + df[:, m])
+                    mixing[0, m, n] += float(y @ quotient)
+                    if m == n and capture_y is not None and cos in capture_y:
+                        kept = capture_y[cos] if capture_y[cos] is not None else np.zeros(o.energy.shape)
+                        kept[0, n] = float(np.sum(y))
+                        capture_y[cos] = kept
+            more = complex_rows(combine(adjoint_face(total, mesh=mesh), phi, mesh), partner, mesh)
+            self.open, self.final = self.open + more, self.final + s.occupied_of(more)
+            opened[:, n] = np.asarray(here(s.convolution.added_up(fields, combine(total, bands.split, mesh))))[:, 0]
+            safe_delete(phi, between[n])
+            jax.block_until_ready((self.mixing, self.final, self.open))
+        safe_delete(*turned)
+        outer.mixing = outer.mixing + device_face(mixing, mesh)
+        outer.open = outer.open + complex_rows(device_rows(opened, mesh), partner, mesh)
 
     def rotation(self, orbitals: Orbitals, mixing):
         """``chi`` with ``sum_n 2 Re <n|dH|chi_n> = sum_mn mixing[m, n] <n|dH|m>``."""

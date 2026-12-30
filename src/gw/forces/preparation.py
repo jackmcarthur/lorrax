@@ -36,7 +36,7 @@ _BLOCK, _WORK = 0.2, 30
 #: Tighter block share and workspace reserve during dual RPA + carrier screening (``both=True``).
 _BLOCK_BOTH, _WORK_BOTH = 0.12, 45
 #: What stays free where a stack is kept on the devices: this share of the budget, and room for so many matrices.
-_FREE, _RESERVE = 0.5, 80
+_FREE, _RESERVE = 0.4, 60
 #: What the atomic bases may drop of the kernels, and of the weight of the orbitals.  One leg of a varied moment is off by
 #: the square root of the latter.
 _KERNEL_TOL, _ORBITAL_TOL = 1.0e-5, 1.0e-5
@@ -430,10 +430,11 @@ class Preparation:
                 "and a Fermi surface moves with the atoms; fix: a system with a gap.")
         stored = reader = None
         try:
-            reader = bt._zeta_reader(zeta_source, meta, mesh_xy, ahead=True)
+            reader = bt._zeta_reader(zeta_source, meta, mesh_xy)
             with timing.section("forces.orbitals", announce=True, label="Forces: orbital tables"):
                 self.crystal = build_crystal(wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=self.receipt,
-                                             kernel_tol=_KERNEL_TOL, orbital_tol=_ORBITAL_TOL)
+                                             kernel_tol=_KERNEL_TOL, orbital_tol=_ORBITAL_TOL,
+                                             orbitals_are_read=reader[0].start)
                 self.lap("orbital tables")
             with _bind_live_stages(meta):
                 with timing.section("forces.moments", announce=True, label="Forces: moments"):

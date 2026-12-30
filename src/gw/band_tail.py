@@ -562,10 +562,10 @@ def matrix_store(
 # The potentials of the interpolation vectors
 # ---------------------------------------------------------------------------
 
-def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None, ahead: bool = False):
+def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None):
     """``read(iq) -> zeta (1, mu_packed, n_G)`` at ``P(None, ('x','y'), None)``, and its G lists.
 
-    ``ahead``: the first q is read from its file while the caller does something else.
+    ``read.start()``: the first q is read from its file while the caller does something else.
     """
     from .hl_ppm import _live_zeta_room_kw, _open_hl_zeta_reader
 
@@ -589,12 +589,13 @@ def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None, a
         extra_kw = _live_zeta_room_kw(loader, room_bytes)
         read = (
             (lambda iq, _fn=loader.materialize_1q_zeta, _kw=extra_kw: _fn(iq, **_kw))
-            if extra_kw else loader.materialize_1q_zeta
+            if extra_kw else lambda iq: loader.materialize_1q_zeta(iq)
         )
+        read.start = lambda: None
         return read, g_all, ngk, close
 
     n_mu = int(meta.mu_basis.n_canonical)
-    waiting = {0: loader.prefetch_zeta_G_slab(q_offset=0, q_count=1, mu_offset=0, mu_count=n_mu)} if ahead else {}
+    waiting = {}
 
     def close_all(exc_type=None, exc_val=None, exc_tb=None):
         while waiting:
@@ -608,6 +609,9 @@ def _zeta_reader(zeta_source, meta, mesh_xy, *, room_bytes: int | None = None, a
         # A collective read must not wait for a collective of the device queue.
         return jax.block_until_ready(meta.mu_basis.pack_axis(z, 1, spec=_BY_MU, consume=True))
 
+    def start():
+        waiting[0] = loader.prefetch_zeta_G_slab(q_offset=0, q_count=1, mu_offset=0, mu_count=n_mu)
+    read.start = start
     return read, g_all, ngk, close_all
 
 
@@ -622,7 +626,7 @@ def _wedge_q(op, meta) -> np.ndarray:
 
 
 #: Share of the device budget that fields times matrices may take at a time.
-_TURNED_SHARE = 0.3
+_TURNED_SHARE = 0.2
 
 
 class Potentials:

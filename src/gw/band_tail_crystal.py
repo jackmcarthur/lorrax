@@ -838,21 +838,32 @@ def _build_projectors(wfn, pseudos, setup, share: _Share, v0, *, grid, cart,
 
     t_dev = jnp.sum(g_cart_dev * g_cart_dev, axis=0).reshape(grid)
     partner = btm._inversion_partner(cells, grid)
-    if partner is not None:
-        z_batch, couplings, inv_err_dev = rows.atoms_batch(share.own, partner=partner)
-        inv_err = float(btm._process_reduce_device(inv_err_dev, mesh, "max"))
-    else:
-        z_batch, couplings = rows.atoms_batch(share.own)
-        inv_err = 1.0
-    b_own_dev, c_own_dev = btm.nonlocal_powers_batch(
-        z_batch, cells, couplings, v0, cart=cart,
-        indices=indices_own_arr, counts=counts_own_arr, t=t_dev, z_is_real=(inv_err <= 1.0e-10),
-    )
+    # In plane waves the projectors of one atom are large, 0.7 GB in a cell of 368 atoms: a few atoms at a time.
+    from runtime.tiles import static_cap_bytes, tile_units
+    n_own = len(share.own)
+    some = tile_units(16.0 * max(rows.n_beta, 1) * len(rows.g), n_own, cap_bytes=static_cap_bytes(0.1), balanced=True)
+    made = []
+    for lo in range(0, n_own, some):
+        at = [i if i < n_own else None for i in range(lo, lo + some)]
+        atoms = [None if i is None else share.own[i] for i in at]
+        here_i = [0 if i is None else i for i in at]
+        if partner is not None:
+            z_batch, couplings, inv_err_dev = rows.atoms_batch(atoms, partner=partner)
+            inv_err = float(btm._process_reduce_device(inv_err_dev, mesh, "max"))
+        else:
+            (z_batch, couplings), inv_err = rows.atoms_batch(atoms), 1.0
+        b, c = btm.nonlocal_powers_batch(
+            z_batch, cells, couplings, v0, cart=cart, indices=indices_own_arr[here_i],
+            counts=np.where([i is None for i in at], 0, counts_own_arr[here_i]), t=t_dev, z_is_real=(inv_err <= 1.0e-10))
+        made.append((b[:n_own - lo], c[:n_own - lo]))
+        del z_batch
+    b_own_dev, c_own_dev = (jnp.concatenate(x) if len(x) > 1 else x[0] for x in zip(*made))
+    del made
     own = btm.OwnAtoms(tuple(share.own), indices_own_arr, pos_own_arr, b_own_dev, c_own_dev, _kinds(share, atom_z))
 
     if index_host is None:
         # Pack (index, pos, counts) into ONE rank-ordered all-gather instead of 4 separate collectives.
-        n_own, cols = len(share.own), 4 * n_s + 1
+        cols = 4 * n_s + 1
         packed_own = np.empty((n_own, cols), dtype=np.float64)
         packed_own[:, :n_s] = indices_own_arr
         packed_own[:, n_s:4 * n_s] = pos_own_arr.reshape(n_own, 3 * n_s)
@@ -1149,13 +1160,13 @@ def shard_atoms_and_sphere_kernels(
     return atoms_sh, k_sh, atom_states, left_out, wyckoff_basis_reps
 
 
-def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None,
-                  kernel_tol: float = _KERNEL_TOL, orbital_tol: float | None = None) -> Crystal:
+def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=None, kernel_tol: float = _KERNEL_TOL,
+                  orbital_tol: float | None = None, orbitals_are_read=lambda: None) -> Crystal:
     """Potential of the WFN's own density, projectors, G-sharded tables; and the test of all three.
 
     ``kernel_tol``: relative size of what the atomic bases may drop of the kernels.  ``orbital_tol``: weight of the
     orbitals that the local functions behind them may leave out, ``kernel_tol`` if None.  Moments are off by about as
-    much, their derivatives by its square root.
+    much, their derivatives by its square root.  ``orbitals_are_read`` is called when the files are free for others.
     """
     orbital_tol = float(kernel_tol if orbital_tol is None else orbital_tol)
     from common.host_spill import safe_delete
@@ -1226,6 +1237,7 @@ def build_crystal(wfn, meta, config, levels: Levels, *, mesh_xy, receipt, sym=No
         blocks, scf_occ, kweights, wfn=wfn, mesh_xy=mesh_xy, grid=grid,
         spin_deg=spin_deg, k_star=k_star, k_chunk=k_chunk,
     )
+    orbitals_are_read()
     g_cart_dev = btm.box_momenta_device(grid, cart)
     v_scf, _, _ = build_dft_potentials(
         wfn, pseudos, here(rho), truncation_2d=slab, build_vnl=False,

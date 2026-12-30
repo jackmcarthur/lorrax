@@ -674,7 +674,8 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
                     kernel = kernel.rotated(gauge)
             orbitals = stored.load(first, stop)
         else:
-            orbitals = rotated(stored, states.window(stored), states.mix, states.energy)
+            window, states, phase = states.window(stored)
+            orbitals = rotated(stored, window, states.mix, states.energy)
         outer, own = Outer(orbitals, prep.mesh), orbitals.pad(p_line) / n_k
         v_xc = field.v_xc()
         outer.add(-1.0 * field.on(field.replaced(), orbitals), own, 0.0 * own)
@@ -685,7 +686,7 @@ def _finish_carriers(work: Workspace, energy_parts, z_chi: Stack, z: Stack, pull
                                 capture_y=captured_y)
         else:
             mine, chi_states, of_window = follow(
-                work, kernel, states, outer, terms, z, pulls, 4, n_line + 1, back, _SAME_ORBITALS, captured_y)
+                work, kernel, states, window, phase, outer, terms, z, pulls, 4, n_line + 1, back, _SAME_ORBITALS, captured_y)
         exchange = float((own * captured_y[n_line]).sum())
         _release(z, pulls)
         z = pulls = None
