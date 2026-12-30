@@ -61,6 +61,17 @@ def _weights(prep: Preparation) -> tuple:
     return p, tuple(float(max(np.max(np.where(p != 0.0, d, 0.0)), 0.0)) for d in (prep.energy - prep.gap, -prep.energy))
 
 
+def _carriers_in_trial(prep: Preparation) -> float:
+    """How much of the carriers' moments joins those of the occupied states where trial vectors are made.
+
+    An electron in an empty cage lies where no occupied state tells how the omitted bands answer.  The states that are
+    occupied with the carriers there tell it, and need no other moments: all of the carriers as long as no weight gets
+    negative, nothing where an empty state has a negative one.
+    """
+    p, _ = _weights(prep)
+    return 0.0 if (p[:, prep.n_occ:] < 0.0).any() else 1.0 / max(1.0, -float(p.min(initial=0.0)))
+
+
 @dataclass
 class Workspace:
     """What the slopes of one ground state share."""
@@ -154,6 +165,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
     held = 3 if both else (2 if carriers else 1)
     ops_face = algebra.face_ops(prep.mesh)
     stats_prog = algebra.trial_stats_program(prep.mesh) if both else None
+    share = _carriers_in_trial(prep) if carriers else 0.0
 
     def samples(on, rows):
         return chi.mixed(c[on], rows), line.mixed(c_line[on], rows) if carriers else None
@@ -203,14 +215,20 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         h_args = [h] if whole else [h, ops_face.adj(h)]
         h_kw = {"with_h_dag": not whole}
 
-        def moments(i):
-            return [stack.get(4 * i + k, rows) for stack in (prep.closure, prep.stored) for k in range(4)]
+        def moments(i, carried=0.0):
+            """Those of set ``i``, with ``carried`` times those of the carriers."""
+            def one(stack, k):
+                x = stack.get(4 * i + k, rows)
+                return x if carried == 0.0 else ops_face.lin((1.0, x), (carried, stack.get(4 + k, rows)))
+            return [one(stack, k) for stack in (prep.closure, prep.stored) for k in range(4)]
 
-        tail = prep.run(matrices.tail_stage, [*moments(0), *h_args], **units, **h_kw)
+        tail = prep.run(matrices.tail_stage, [*moments(0, share), *h_args], **units, **h_kw)
         trial, t0, occupied = tail["trial"], tail["t"], tail["occupied"]
         mine = prep.run(matrices.carrier_stage, [*moments(1), *h_args, *t0], edge=edge, **h_kw) if carriers else ()
         # LorraX leaves the tail out where it is lost in the error of the subtraction.
         kept = (np.abs(algebra.diagonal(occupied[1], prep.mesh)).max(axis=1) > 0.0) * 1.0
+        if share != 0.0:                                            # the same t, so their static value is linear too
+            occupied = [ops_face.lin((1.0, x), (-share, y)) for x, y in zip(occupied, mine)]
         freq_cell = cell_rpa if both else cell
         has_freq_cell = freq_cell is not None and freq_cell.logarithm and freq_cell.row in rows
         for on in blocks(n_nu, rows, held, dual=both):

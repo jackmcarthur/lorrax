@@ -843,6 +843,7 @@ def test_active_local_range_bucketing_and_screen_stack_order(cpu_mesh_2x2, monke
             pass
 
     monkeypatch.setattr(energies, "Stack", _StopStack)
+    monkeypatch.setattr(energies, "_carriers_in_trial", lambda prep: 0.0)
     prep_stub = NS(
         mesh=cpu_mesh_2x2, g_s=2.0, levels=NS(edge_ry=3.0),
         groups=[], q_weight=np.array([1.0]), n_q=1, n_mu=8,

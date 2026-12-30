@@ -105,13 +105,19 @@ $$
 
 with the upper sign for internal electrons. The [omitted bands](rpa-forces.md#functional) are internal electrons far
 from any pole. They add $-(2w_\nu/\Delta)\,\mathcal F$ to the $L_s$ of the imaginary frequencies, $\mathcal F$ now with the measure of the
-carriers, so $C=-(2w_\nu/\Delta)\,S$ in (RF 11). They take the $t$ of the occupied states, which costs an error of second
-order in the difference.
+carriers, so $C=-(2w_\nu/\Delta)\,S$ in (RF 11).
+
+$K$ and the carriers share one $t$ per frequency. It is the best one for the moments of the occupied states plus $s$ times those of the
+carriers, that is for the states that are occupied while the carriers are there: $s=1$ for an exciton in a large cell at $\Gamma$,
+$1/N_k$ for one pair of Bloch states (`energies._carriers_in_trial`). For each of the two sets $\mathcal F$ is then below its best value by
+a term of second order in the difference to that set's own $t$. The occupied states alone are not enough. An electron in an empty cage lies
+where they have no weight, so their $t$ is arbitrary there. In a cell of 368 atoms the omitted bands raised such an electron by 0.43 eV
+with it. With its own $t$ they lower it by 0.28 eV, and that is what the GW run finds.
 
 Backwards, $dJ_c$ has two parts. In ${\rm Tr}[\bar K_s\,dK_s]$ the outer states are the occupied ones, as in the RPA
 energy. In ${\rm Tr}[S_s\,dL_s]$ they are the carriers, and $\Sigma_x$ joins them as one more term. When `rpa_forces` and
 `gw_density_file` run together (`energies._screen_both`, `matrices.frequency_stage_both`), $K$, $S$, and the tail trial
-vectors $t$ are evaluated once per imaginary frequency, and RPA reuses $g_s$ times the carrier omitted-band pull
+vectors $t$ (with the carriers in them) are evaluated once per imaginary frequency, and RPA reuses $g_s$ times the carrier omitted-band pull
 `carrier_pull` by exact linearity of `solvers.moment_tail.pull` (adding any $\Gamma$-cell head pull strictly to RPA).
 
 **Next to the real axis** $K=K_R+iK_I$ and $S=S_R+iS_I$ with four Hermitian matrices. With $L_R$ and $L_I$ the sums

@@ -197,6 +197,36 @@ def test_the_tail_and_its_derivative(nu):
     assert _trace(zip(found, change)) == pytest.approx(slope, rel=1e-4)
 
 
+def test_an_electron_where_no_state_is_occupied():
+    """Omitted bands of an electron on points that the occupied states hardly reach.  With trial vectors of these states alone
+    the bound for what the bands do to it is far off, with the electron among them it is close to the best one."""
+    rng, ops, n = np.random.default_rng(12), local_ops(), 8
+
+    def moments(size):
+        x, v = rng.uniform(1.2, 6.0, 30) * EDGE, _random(rng, n, 30) * size[:, None]
+        return [jnp.asarray((v * x**k @ _dagger(v))[None]) for k in range(4)], np.trace(v * (EDGE / x) @ _dagger(v)).real
+    there, none, one = np.arange(n) >= n // 2, [jnp.zeros((1, n, n), complex)] * 4, jnp.eye(n, dtype=complex)[None]
+    occupied, _ = moments(np.where(there, 1.0e-3, 1.0))
+    electron, exact = moments(np.where(there, 1.0, 1.0e-2))
+
+    def bound(states):
+        t = matrices.tail_stage(ops, [*states, *none, one], edge=EDGE, factor=4.0 / EDGE)["t"]
+        return float(np.trace(np.asarray(matrices.carrier_stage(ops, [*electron, *none, one, *t], edge=EDGE)[4])[0]).real)
+    best, both = bound(electron), bound([a + b for a, b in zip(occupied, electron)])
+    assert bound(occupied) < 0.5 * best and 0.9 * best < both <= best * (1.0 + 1e-9) and best <= exact * (1.0 + 1e-9)
+
+
+def test_how_much_of_the_carriers_is_in_the_trial_vectors():
+    from gw.forces import energies
+
+    def share(*weights):                                            # N_k p of two occupied and two empty bands
+        p = np.array(weights, float)
+        return energies._carriers_in_trial(NS(energy=np.zeros(p.shape), carriers=p, n_occ=2, gap=0.1, states=None))
+    assert share([-0.14, -0.86, 1.0, 0.0]) == 1.0                    # an exciton at Gamma: the hole's state gives what it has
+    assert share([0.0, -8.0, 0.0, 0.0], [0.0, 0.0, 8.0, 0.0]) == 0.125      # one pair in eight cells
+    assert share([0.0, 0.0, -1.0, 0.0]) == 0.0 and share([0.5, 0.0, 1.0, 0.0]) == 1.0
+
+
 def _stage(carriers, seed=5, n=5):
     """Operands of one q and the sums they stand for: stored pairs between points, a tail at two energies."""
     rng = np.random.default_rng(seed)
@@ -809,6 +839,8 @@ def test_shared_rpa_and_carriers_path_matches_separate(cpu_mesh_2x2, monkeypatch
         kernel = replace(kernel, direct=parts_cal["attraction"])
         monkeypatch.setattr(energies, "_SAME_SCREENING", (0.05, 0.02))
 
+    # The carriers are also in the trial vectors, which E_c of its own does not have: left out where it is compared.
+    monkeypatch.setattr(energies, "_carriers_in_trial", lambda prep: 0.4 if with_kernel else 0.0)
     tail_calls = []
     orig_run = work.prep.run
 
@@ -830,11 +862,12 @@ def test_shared_rpa_and_carriers_path_matches_separate(cpu_mesh_2x2, monkeypatch
 
     # Shared path computes tail_stage ONCE per q-group instead of TWICE.
     assert both_tails * 2 == sep_tails
-    assert e_c_both == pytest.approx(e_c_sep, abs=1e-12, rel=1e-12)
+    assert e_c_both == pytest.approx(e_c_sep, abs=1e-12, rel=0.1 if with_kernel else 1e-12)
     assert set(parts_both) == set(parts_sep)
     for key in parts_sep:
         assert parts_both[key] == pytest.approx(parts_sep[key], abs=1e-12, rel=1e-12), key
-    _assert_slopes_close(slope_rpa_both, slope_rpa_sep, atol=1e-12)
+    if not with_kernel:
+        _assert_slopes_close(slope_rpa_both, slope_rpa_sep, atol=1e-12)
     _assert_slopes_close(slope_car_both, slope_car_sep, atol=1e-12)
     # Clean up synthetic workspace stacks.
     for st in (work.prep.frame, work.prep.closure, work.prep.stored, work.chi.parts[0]):
