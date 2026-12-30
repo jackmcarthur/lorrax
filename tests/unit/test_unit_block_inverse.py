@@ -201,7 +201,10 @@ def test_block_cholesky_factor_tri_solve_cho_solve_and_hpd_check(
     y_d = block_tri_solve(low_d, rhs_d, mesh=cpu_mesh_2x2, trans="N")
     x_d = block_tri_solve(low_d, y_d, mesh=cpu_mesh_2x2, trans="C")
     x_cho_d = block_cho_solve(a_d, rhs_d, mesh=cpu_mesh_2x2)
-    np.testing.assert_allclose(np.asarray(x_d), np.asarray(x_cho_d), atol=1e-12)
+    # Two routes to the same x at condition 1e8: they agree to eps * cond = 2e-8 of the solution's
+    # size, not of each element's (the smallest ones are 1e-5 of the largest).
+    x_ref = np.asarray(x_cho_d)
+    assert np.all(np.abs(np.asarray(x_d) - x_ref).max(axis=(1, 2)) < 1e-7 * np.abs(x_ref).max(axis=(1, 2)))
     res = (np.linalg.norm(a @ np.asarray(x_cho_d) - rhs, 2, axis=(1, 2))
            / np.linalg.norm(rhs, 2, axis=(1, 2)))
     assert res.max() < 5e-7, res

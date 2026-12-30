@@ -453,6 +453,43 @@ def test_gpu_1_distrib_la_lazy_and_adversarial_roofline(stress_gpu_mesh, stress_
 
 
 # ---------------------------------------------------------------------------
+# Test 2: a SUMMA panel's transfers run behind the product of the panel before
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("nq", (1, 4))
+def test_gpu_2_panel_transfers_hide_behind_the_product(stress_gpu_mesh, nq):
+    """The compiled panel loop starts both all-gathers, multiplies, and only then waits for them.
+
+    Read from the schedule itself: with the scheduler's option set the loop still waited for the
+    larger transfer before every product (2026-12-30), and a test of the option could not see it.
+    """
+    import re
+
+    import distrib_la
+
+    if distrib_la.cuda_lhs_compiler_options(stress_gpu_mesh) is None:
+        pytest.skip("no asynchronous collectives on this leg")
+    face = NamedSharding(stress_gpu_mesh, P(None, "x", "y"))
+    product = distrib_la.cuda_lhs_jit(
+        stress_gpu_mesh,
+        lambda a, b: distrib_la.matmul(
+            a, b, mesh=stress_gpu_mesh, backend="distributed", batched_route="auto"),
+        out_shardings=face)
+    operand = jax.ShapeDtypeStruct((nq, 4096, 4096), jnp.complex128, sharding=face)
+    text = product.lower(operand, operand).compile().as_text()
+    name = r"all-gather-start|all-gather-done|lorrax_cublas_local_prepared_active_range_gemm"
+    loops = [re.findall(rf"(?:= [^\n]*? |custom_call_target=\")({name})", body)
+             for body in re.findall(r"\{\n(.*?)^\}", text, re.S | re.M)
+             if "all-gather-start" in body and "custom_call_target=\"lorrax_cublas" in body
+             and "/while/body" in body]
+    assert loops, "no panel loop found in the compiled product"
+    for ops in loops:
+        assert [o.rsplit("-", 1)[-1] if "gather" in o else "gemm" for o in ops] == [
+            "start", "start", "gemm", "done", "done"], ops
+
+
+# ---------------------------------------------------------------------------
 # Test 3: Live CUDA kconv (modes 0/1) + _sigma_subtile_kernel parity & throughput
 # ---------------------------------------------------------------------------
 

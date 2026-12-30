@@ -206,7 +206,8 @@ def test_w24m_outer_cuda_lhs_wiring_and_zero_copy_face_raw_b():
     assert distrib_la.cuda_lhs_compiler_options(mesh) is None
     with patch("distrib_la._panel_matmul.mesh_platform", return_value="CUDA"):
         assert distrib_la.cuda_lhs_compiler_options(mesh) == {
-            "xla_gpu_enable_latency_hiding_scheduler": True
+            "xla_gpu_enable_latency_hiding_scheduler": True,
+            "xla_gpu_experimental_parallel_collective_overlap_limit": 2,
         }
     with patch("distrib_la._panel_matmul.mesh_platform", return_value="ROCM"):
         assert distrib_la.cuda_lhs_compiler_options(mesh) is None
@@ -248,7 +249,8 @@ def test_w24m_outer_cuda_lhs_wiring_and_zero_copy_face_raw_b():
     assert r_lhs is r_auto
     assert r_lhs is not r_no_lhs
     assert r_ov_true is r_ov_false
-    assert captured_opts[0] == {"xla_gpu_enable_latency_hiding_scheduler": True}
+    assert captured_opts[0] == {"xla_gpu_enable_latency_hiding_scheduler": True,
+                                "xla_gpu_experimental_parallel_collective_overlap_limit": 2}
     assert captured_opts[1] is None
     assert captured_opts[2] == ppm_accumulators.WINDOW_OVERLAP
 
