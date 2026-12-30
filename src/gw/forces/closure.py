@@ -26,6 +26,7 @@ The products ``s_kappa F`` serve the grid and the atoms, so both are pulled in o
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import lru_cache, partial
 
@@ -37,7 +38,7 @@ from lxkit import memory
 
 from common import collectives
 from common.fft_helpers import SphereBoxPlan
-from common.host_spill import safe_delete
+from common.host_spill import restore_from_host, safe_delete, spill_to_host
 
 from .. import (
     band_tail_algebra as algebra,
@@ -151,6 +152,20 @@ class Closure:
         """Release the device arrays of the atoms."""
         safe_delete(getattr(self, "b", None), getattr(self, "c", None), getattr(self, "local", None))
         self.b = self.c = self.local = None
+
+    @contextmanager
+    def aside(self):
+        """The arrays of the atoms wait on the host if the stored bands need the room, as :meth:`Preparation.fields_aside`."""
+        prep, atoms = self.prep, self.crystal.atoms
+        if prep.roomy():
+            yield
+            return
+        held = [spill_to_host(x, delete=True) for x in (atoms.basis, self.local, self.b)]
+        try:
+            yield
+        finally:
+            basis, self.local, self.b = (restore_from_host(x, consume=True) for x in held)
+            self.crystal = prep.crystal = prep.potentials.crystal = replace(self.crystal, atoms=replace(atoms, basis=basis))
 
     def __call__(self, pulls, row: int, orbitals: Orbitals, weight) -> tuple:
         """``(open, slope, dE/dV (n_r,), dE/dR (atoms with projectors, 3))``.

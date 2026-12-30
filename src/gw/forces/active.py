@@ -171,7 +171,8 @@ def follow(work, kernel: Kernel, states: States, window: Orbitals, phase, outer:
     prep, stored, mesh = work.prep, work.stored, work.prep.mesh
     n_k, n = len(prep.energy), states.mix.shape[1]
     u = phase[..., None] * kernel.rotation                          # <band|quasiparticle state>
-    back.add(terms, z, outer, capture_y=captured)
+    with work.closure.aside():
+        back.add(terms, z, outer, capture_y=captured)
     # The omitted bands, with the bands of the window and the diagonal of rho.
     p, _ = _weights(prep)
     tail = Outer(window, mesh)

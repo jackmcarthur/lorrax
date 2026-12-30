@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace as NS
 
+import contextlib
+
 import h5py
 import jax
 import jax.numpy as jnp
@@ -1653,6 +1655,7 @@ def test_try_finally_releases_stacks_and_workspace_on_error(tmp_path, cpu_mesh_2
     def boom_closure(*_a, **_kw):
         raise RuntimeError("injected backward error")
 
+    boom_closure.aside = contextlib.nullcontext
     work.closure = boom_closure
     with pytest.raises(RuntimeError, match="injected backward error"):
         energies.rpa_correlation(work)

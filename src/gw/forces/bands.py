@@ -823,6 +823,9 @@ class Backward:
                         outer.add(rows, *(scale * np.conj(outer.orbitals.pad(turn(w))) for w in (x, dx)), ov=y_ov)
                     # A rank that ran out of memory fails here; else the others wait for it in a collective.
                     jax.block_until_ready((self.mixing, self.final, self.open, outer.open))
+                    # The next block needs the room of what this one leaves: as much as all stored bands take, and more.
+                    inner = y = ov_out = t_ovs = y_ovs = ov = y_ov = t_bands = t_occupied = rows = halves = made = None
+                made_groups = None
         finally:
             if mir_outer is not None and mir_outer is not mir_bands:
                 safe_delete(mir_outer)
@@ -858,11 +861,13 @@ class Backward:
             by_matrix.setdefault(t.cos, []).append(t)
         rows, points = (np.asarray(gather_to_host(x)).real[:, :n_o] for x in (o.split, o.points))
         h_dag, energy = adjoint_face(s.frame, mesh=mesh), o.energy[0, :n_o]
-        phis = [s.convolution.with_state(fields, everywhere(rows[:, n:n + 1], mesh)) for n in range(n_o)]
-        between = [overlaps(bands.split, phi, mesh) for phi in phis]                # <a|F_nu|n>, (1, a, nu)
+
+        def times_state(n):                                         # as large as the fields: made twice, not kept
+            return s.convolution.with_state(fields, everywhere(rows[:, n:n + 1], mesh))
+        between = [overlaps(bands.split, times_state(n), mesh) for n in range(n_o)]     # <a|F_nu|n>, (1, a, nu)
         turned = [adjoint_face(x, mesh=mesh) for x in between]
         mixing, opened = np.zeros(o.energy.shape + o.energy.shape[1:]), np.zeros((1, o.energy.shape[1], rows.shape[2]))
-        for n, phi in enumerate(phis):
+        for n in range(n_o):
             pairs = matmul(h_dag, s.by_point * everywhere(points[:, n, :, None], mesh), mesh=mesh, batched_route="auto")
             total = 0.0
             for cos, group in by_matrix.items():
@@ -883,10 +888,10 @@ class Backward:
                         kept = capture_y[cos] if capture_y[cos] is not None else np.zeros(o.energy.shape)
                         kept[0, n] = float(np.sum(y))
                         capture_y[cos] = kept
-            more = complex_rows(combine(adjoint_face(total, mesh=mesh), phi, mesh), partner, mesh)
+            more = complex_rows(combine(adjoint_face(total, mesh=mesh), times_state(n), mesh), partner, mesh)
             self.open, self.final = self.open + more, self.final + s.occupied_of(more)
             opened[:, n] = np.asarray(here(s.convolution.added_up(fields, combine(total, bands.split, mesh))))[:, 0]
-            safe_delete(phi, between[n])
+            safe_delete(between[n])
             jax.block_until_ready((self.mixing, self.final, self.open))
         safe_delete(*turned)
         outer.mixing = outer.mixing + device_face(mixing, mesh)

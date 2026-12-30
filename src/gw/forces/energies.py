@@ -340,7 +340,8 @@ def _outer_slope(work: Workspace, terms, z: Stack, pulls: Stack, row: int, outer
     from distrib_la import adjoint_face
     mesh, orbitals = work.prep.mesh, outer.orbitals
     work.field.rest()
-    back.add(terms, z, outer, capture_y=capture_y)
+    with work.closure.aside():
+        back.add(terms, z, outer, capture_y=capture_y)
     if release_z and z is not None:
         z.release()
     work.prep.lap("stored bands", outer.open, back.mixing)
