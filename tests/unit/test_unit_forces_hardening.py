@@ -87,7 +87,7 @@ def _even_in_time(a, *waves, spins=1):
 # promised accounting, P2-3, P2-4, TRS gating, P1-1, P0-3, P0-8
 # ---------------------------------------------------------------------------
 
-def test_qhostspill_readonly_ok_zero_copy_and_axpy_upgrade(cpu_mesh_2x2):
+def test_qhostspill_readonly_ok_zero_copy(cpu_mesh_2x2):
     """``readonly_ok=True`` stores C-contiguous read-only GPU D2H arrays zero-copy; CPU still copies."""
     mesh = cpu_mesh_2x2
     sh = NamedSharding(mesh, pw.FACE)
@@ -115,23 +115,15 @@ def test_qhostspill_readonly_ok_zero_copy_and_axpy_upgrade(cpu_mesh_2x2):
     assert sp_rw.q_shards[0][dev0] is not raw
     assert sp_rw.q_shards[0][dev0].flags.writeable
 
-    # HostQStore(..., readonly_ok=True) + axpy_slot automatically upgrades read-only slot to writable
     st = allocate_q_store((2, 8, 8), np.float64, sh, tier="host", readonly_ok=True)
     assert isinstance(st, HostQStore) and st.readonly_ok is True
-    for d in mesh.local_devices:
-        hs._store_writable_q_shard(st.raw, 0, d, raw, is_cpu=False)
-        assert st.raw.q_shards[0][d] is raw
-    delta = {d: np.full((1, 4, 4), 2.5, dtype=np.float64) for d in mesh.local_devices}
-    st.axpy_slot(0, [delta], [2.0], add=True)
-    for d in mesh.local_devices:
-        assert st.raw.q_shards[0][d].flags.writeable
-        np.testing.assert_allclose(st.raw.q_shards[0][d], raw + 5.0, atol=1e-15)
     st.release()
 
 
 @pytest.mark.parametrize("real_mask", [[False, False, False], [True, True, True], [True, False, False]])
-def test_stack_host_axpy_and_mixed_parity_and_pcie_cut(cpu_mesh_2x2, real_mask, monkeypatch):
-    """Host-tier ``Stack.add`` & ``Stack.mixed`` match device-tier < 1e-14 without N_tau H2D/D2H round-trips."""
+def test_stack_on_the_host_adds_and_mixes_like_one_on_the_devices(cpu_mesh_2x2, real_mask, monkeypatch):
+    """Host-tier ``Stack.add`` & ``Stack.mixed`` match device-tier < 1e-14; a mixture is made where its rows are, and every
+    row that is added to crosses once, whatever the number of additions."""
     rng, mesh, n_mu, n_q, n_rows = np.random.default_rng(101), cpu_mesh_2x2, 8, 3, 6
     q_weight = np.array([0.4, 0.35, 0.25])
     real_arr = np.asarray(real_mask, bool)
@@ -171,7 +163,7 @@ def test_stack_host_axpy_and_mixed_parity_and_pcie_cut(cpu_mesh_2x2, real_mask, 
     monkeypatch.setattr(s_host_a.store, "get_device", lambda *a, **kw: (get_dev_calls.append(1), orig_get_a(*a, **kw))[1])
     monkeypatch.setattr(s_host_b.store, "get_device", lambda *a, **kw: (get_dev_calls.append(1), orig_get_b(*a, **kw))[1])
 
-    w_mix = rng.normal(size=(2, n_rows))
+    w_mix = rng.normal(size=(1, n_rows))
     for rows in (range(0, 1), range(1, 3)):
         got_h = Joined(s_host_a, s_host_b).mixed(w_mix, rows)
         got_d = Joined(s_dev_a, s_dev_b).mixed(w_mix, rows)
@@ -180,7 +172,8 @@ def test_stack_host_axpy_and_mixed_parity_and_pcie_cut(cpu_mesh_2x2, real_mask, 
             np.testing.assert_allclose(np.asarray(a_h), np.asarray(a_d), atol=1e-13, rtol=1e-13)
     assert len(get_dev_calls) == 0, f"expected 0 per-row get_device calls, got {len(get_dev_calls)}"
 
-    # Mixed-tier Joined (host + device) must also agree < 1e-14
+    # Mixed-tier Joined (host + device) must also agree < 1e-14, and so must several mixtures, made on the devices
+    w_mix = rng.normal(size=(2, n_rows))
     got_mixed_tier = Joined(s_host_a, s_dev_b).mixed(w_mix, range(0, 3))
     got_ref_all = Joined(s_dev_a, s_dev_b).mixed(w_mix, range(0, 3))
     for a_m, a_r in zip(got_mixed_tier, got_ref_all):
@@ -199,17 +192,21 @@ def test_stack_host_axpy_and_mixed_parity_and_pcie_cut(cpu_mesh_2x2, real_mask, 
     w_add = rng.normal(size=(2, n_rows))
     parts_g0 = [_face(raw[0, 0:1], mesh), _face(raw[1, 0:1], mesh)]
     parts_g1 = [_face(raw[2, 1:3], mesh), _face(raw[3, 1:3], mesh)]
-    # First accumulation (writes unwritten slots -> promised decreases!)
+    # First accumulation: the two parts wait, and nothing is written yet
     acc_host.add(w_add, range(0, 1), parts_g0)
     acc_dev.add(w_add, range(0, 1), parts_g0)
-    assert acc_host.promised == pytest.approx(full_promised * (1.0 - n_rows / (n_rows * n_q)))
+    held = acc_host.waiting[0][2]
+    assert acc_host.promised == pytest.approx(full_promised) and held.promised == 0.0
+    assert held.host_bytes == pytest.approx(full_promised * 2 / (n_rows * n_q))
     # Second accumulation onto same group + write remaining group
     acc_host.add(w_add * 0.5, range(0, 1), parts_g0)
     acc_dev.add(w_add * 0.5, range(0, 1), parts_g0)
     acc_host.add(w_add, range(1, 3), parts_g1)
     acc_dev.add(w_add, range(1, 3), parts_g1)
-    assert acc_host.promised == pytest.approx(0.0)
-    assert len(put_dev_calls) == 0, f"expected 0 per-row put_device calls in host Stack.add, got {len(put_dev_calls)}"
+    assert len(put_dev_calls) == 0 and len(p_host.stacks) == 6
+    acc_host.settle()
+    assert acc_host.promised == pytest.approx(0.0) and len(p_host.stacks) == 3
+    assert len(put_dev_calls) == 2 * n_rows, f"every row of the two groups of q is written once, got {len(put_dev_calls)}"
 
     for l_idx in range(n_rows):
         np.testing.assert_allclose(np.asarray(acc_host.all_q(l_idx)), np.asarray(acc_dev.all_q(l_idx)), atol=1e-13)

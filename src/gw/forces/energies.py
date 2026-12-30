@@ -194,7 +194,7 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         else:
             chunks = prep.blocks(n, rows, n_held)
         for on in chunks:
-            while len(on) == 1 and (sums or sums_head):             # the room is short: they wait on the host
+            while (sums or sums_head) and prep.short(rows, len(sums) + len(sums_head), both=dual):  # they wait on the host
                 if sums:
                     r, x = sums.popitem()
                     pulls.put(r, rows, pulls.get(r, rows) + x)
@@ -331,6 +331,9 @@ def _screen(work: Workspace, chi: Stack, c, line: Stack | None = None, c_line=No
         z_line = Stack(prep, c_line.shape[1] + 1 + N_POWERS) if carriers else None
         for rows in prep.groups:
             one_group(rows)
+            for stack in (z, z_line, z_rpa):                        # the devices have room for all frequencies at once now
+                if stack is not None:
+                    stack.settle()
         if not (np.isfinite(energy).all() and (not both or np.isfinite(energy_rpa).all())):
             raise ValueError(
                 "GATE forces_finite: got: an energy that is not finite; want: 1 + K positive definite and "

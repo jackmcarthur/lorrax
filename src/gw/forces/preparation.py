@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import lru_cache
+from itertools import groupby
 from weakref import WeakSet
 
 import jax
@@ -140,17 +141,20 @@ class Stack:
     On the devices where that leaves every stage its room, else on the host, and on disk where that is full too.
     LorraX judges the host by the memory that is available now, so it is told of what other stacks were promised
     and have not written yet.  ``waits``: never on the devices, for what is read a few times in the whole pass: the largest
-    arrays come after it.
+    arrays come after it.  ``rows``: the only q that will be written.
     """
 
-    def __init__(self, prep: "Preparation", n: int, *, readonly_ok: bool = False, waits: bool = False):
+    waiting = ()                                                    # (weights, q, stack of parts) that are not mixed yet
+
+    def __init__(self, prep: "Preparation", n: int, *, readonly_ok: bool = False, waits: bool = False, rows=None):
         from common.q_sweep import allocate_q_spill_output
-        self.prep, self.n, self.written = prep, int(n), set()
+        self.prep, self.n, self.written, self.waiting = prep, int(n), set(), []
         self.real = bool(prep.real.all())
         shape, kind = (self.n * prep.n_q, prep.n_mu, prep.n_mu), np.float64 if self.real else np.complex128
-        size = float(np.prod(shape, dtype=float)) * np.dtype(kind).itemsize / prep.mesh.size
+        self.slots = self.n * (prep.n_q if rows is None else len(rows))
+        size = float(self.slots) * prep.n_mu**2 * np.dtype(kind).itemsize / prep.mesh.size
         self.store = allocate_q_spill_output(
-            shape, kind, NamedSharding(prep.mesh, FACE), tag="forces", as_q_store=True,
+            shape, kind, NamedSharding(prep.mesh, FACE), tag="forces", as_q_store=True, qm_bytes=size,
             live_host_bytes=sum(s.promised for s in prep.stacks), tier="device" if not waits and prep.roomy(size) else None)
         if readonly_ok and self.store.tier == "host" and hasattr(self.store, "readonly_ok"):
             self.store.readonly_ok = True
@@ -164,8 +168,7 @@ class Stack:
         """Bytes per device of host memory that are not written yet."""
         if self.prep is None or self.store.tier != "host":
             return 0.0
-        total = max(1, self.n * self.prep.n_q)
-        return self.host_bytes * (1.0 - len(self.written) / total)
+        return self.host_bytes * (1.0 - len(self.written) / max(1, self.slots))
 
     def _host_slot_ref(self, row: int, iq: int):
         """Return ``(store, slot_idx)`` if ``(row, iq)`` is host-RAM-backed, ``None`` if unwritten, else ``False``."""
@@ -175,17 +178,19 @@ class Stack:
             return None
         return self.store, row * self.prep.n_q + iq
 
-    def put(self, row: int, rows, x, weight=None) -> None:
-        """``x`` ``(q, n, n)`` for the q in ``rows``; times ``weight[iq]``."""
-        x = algebra.in_field(x, self.prep.mesh, real=self.real)
+    def put(self, row: int, rows, x, weight=None, *, keep: bool = False) -> None:
+        """``x`` ``(q, n, n)`` for the q in ``rows``; times ``weight[iq]``.  It is gone then, unless the caller ``keep``s it."""
+        self.settle()
+        given, x = x, algebra.in_field(x, self.prep.mesh, real=self.real)
         if weight is not None:
             w = everywhere(np.asarray(weight)[rows.start:rows.stop, None, None], self.prep.mesh)
             x = x * w
-        self.store.put_device(row * self.prep.n_q + rows.start, x)
+        self.store.put_device(row * self.prep.n_q + rows.start, x, delete=not (keep and x is given))
         self.written.update((row, iq) for iq in rows)
 
     def get(self, row: int, rows):
         """The same, real where all these q equal their opposites."""
+        self.settle()
         prep, first = self.prep, row * self.prep.n_q
         if (row, rows.start) not in self.written:
             return _empty(prep, rows)
@@ -198,8 +203,9 @@ class Stack:
         return self.get(row, range(self.prep.n_q))
 
     def mixed(self, weights, rows) -> list:
-        """``sum_l weights[r, l] x_l`` for every ``r``; combines host-tier rows in host RAM before one H2D."""
+        """``sum_l weights[r, l] x_l`` for every ``r``.  A single one is made in host RAM of what lies there."""
         from common.q_store import HostQStore
+        self.settle()
         w_np = np.asarray(weights)
         active = list(np.flatnonzero(np.any(w_np, axis=0)))
         if not active:
@@ -212,9 +218,8 @@ class Stack:
                 other_l.append(int(l_idx))
         out_real = bool(self.prep.real[rows.start:rows.stop].all())
         out_dtype = np.result_type(np.float64 if out_real else np.complex128, w_np.dtype)
-        # Combine host-RAM rows in host threads whenever it saves H2D transfers (len(host_l) > len(w_np)
-        # or multiple host rows mixed into <= as many outputs).
-        if len(host_l) > 1 and len(host_l) >= len(w_np):
+        # One mixture costs the host as much time as the way of its rows to the devices, several cost it as many times that.
+        if len(host_l) > 1 and len(w_np) == 1:
             slot_maps_by_q = []
             any_written = False
             for iq in rows:
@@ -265,44 +270,26 @@ class Stack:
         return total
 
     def add(self, weights, rows, parts) -> None:
-        """``x_l += (weight of q) sum_r weights[r, l] parts[r]``."""
+        """``x_l += (weight of q) sum_r weights[r, l] parts[r]``.
+
+        On the host the parts wait for :meth:`settle`: the times and powers of a stack would each go through memory for every
+        frequency, 27 matrices of 0.8 GB on each of four devices with 368 atoms, while the devices are idle.
+        """
         w_np = np.asarray(weights)
-        active = list(np.flatnonzero(np.any(w_np, axis=0)))
-        if not active or not parts:
+        if not (w_np.any() and parts):
             return
-        q = self.prep.q_weight[rows.start:rows.stop]
-        # On Tier-2 host stacks, D2H the source ``parts`` ONCE and accumulate all ``N_tau`` rows
-        # directly in host RAM across threads (cuts 2*N_tau PCIe transfers down to len(parts) D2H).
-        if self.store.tier == "host" and len(parts) <= 2 * len(active):
-            from common.host_spill import release_host_spill, safe_delete_owned, spill_to_q_host
-            spills = []
-            try:
-                for p in parts:
-                    cast_p = algebra.in_field(p, self.prep.mesh, real=self.real)
-                    try:
-                        spills.append(spill_to_q_host(cast_p, delete=(cast_p is not p), readonly_ok=True))
-                    except BaseException:
-                        safe_delete_owned(cast_p, p)
-                        raise
-                for i_q, iq in enumerate(rows):
-                    src_slots = [sp.get_slot_host(i_q, agree=False) for sp in spills]
-                    q_w = float(q[i_q])
-                    for l_idx in active:
-                        l_i = int(l_idx)
-                        eff_w = w_np[:, l_i] * q_w
-                        if not np.any(eff_w):
-                            continue
-                        existed = (l_i, iq) in self.written
-                        self.store.axpy_slot(l_i * self.prep.n_q + iq, src_slots, eff_w, add=existed)
-                        self.written.add((l_i, iq))
-            finally:
-                for sp in spills:
-                    release_host_spill(sp)
+        if self.store.tier == "device":
+            self._add_now(w_np, rows, parts)
             return
-        parts_t = tuple(parts)
+        held = Stack(self.prep, len(parts), readonly_ok=True, waits=True, rows=rows)
+        for r, x in enumerate(parts):
+            held.put(r, rows, x, keep=True)
+        self.waiting.append((w_np, rows, held))
+
+    def _add_now(self, w_np, rows, parts) -> None:
+        q, parts_t = self.prep.q_weight[rows.start:rows.stop], tuple(parts)
         n_parts = len(parts_t)
-        for l_idx in active:
-            l_i = int(l_idx)
+        for l_i in (int(l_idx) for l_idx in np.flatnonzero(np.any(w_np, axis=0))):
             x = self.get(l_i, rows)
             w_mat = np.ascontiguousarray(w_np[:, l_i, None] * q[None, :])
             res_dt = jnp.result_type(x.dtype, w_mat.dtype, *(p.dtype for p in parts_t))
@@ -319,7 +306,26 @@ class Stack:
                 ),
             )
 
+    def settle(self) -> None:
+        """Mixes the parts that wait on the devices, as many at a time as there is room for, and adds them."""
+        from lxkit import memory
+        if not self.waiting:
+            return
+        room = memory.room_or_none(bucketed=True)
+        waiting, self.waiting = self.waiting, []
+        for rows, same in groupby(waiting, key=lambda entry: entry[1]):
+            parts = [(w[r], held, r) for w, _, held in same for r in range(held.n)]
+            most = len(parts) if room is None else max(1, int(0.8 * room / self.prep.matrix(rows)) - 2)
+            for i in range(0, len(parts), most):
+                some = parts[i:i + most]
+                self._add_now(np.stack([w for w, *_ in some]), rows, [held.get(r, rows) for _, held, r in some])
+        for *_, held in waiting:
+            held.release()
+
     def release(self) -> None:
+        for *_, held in self.waiting:
+            held.release()
+        self.waiting = []
         if self.store is not None:
             self.store.release()
         prep = getattr(self, "prep", None)
@@ -333,6 +339,10 @@ class Joined(Stack):
 
     def __init__(self, a: Stack, b: Stack, n_b: int | None = None):
         self.prep, self.n, self.parts = a.prep, a.n + (b.n if n_b is None else n_b), (a, b)
+
+    def settle(self) -> None:
+        for part in self.parts:
+            part.settle()
 
     def _host_slot_ref(self, row: int, iq: int):
         a, b = self.parts
@@ -608,6 +618,12 @@ class Preparation:
         from lxkit import memory
         return memory.room(bucketed=False) - size > max(
             FORCES_FREE * self.device_budget, FORCES_RESERVE * self.matrix(self.groups[0]))
+
+    def short(self, rows, held: int, *, both: bool = False) -> bool:
+        """Whether there is no room for the work of a stage, of which ``held`` matrices of these q are there already."""
+        from lxkit import memory
+        room = memory.room_or_none(bucketed=True)
+        return room is not None and room < ((_WORK_BOTH if both else _WORK) - held) * self.matrix(rows)
 
     def blocks(self, n: int, rows, held: int, *, both: bool = False) -> list:
         """``n`` samples in blocks; ``held`` matrices of these q per sample may be on the devices at once."""

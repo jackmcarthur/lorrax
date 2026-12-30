@@ -80,11 +80,11 @@ Duplicated helpers were removed in favour of LorraX's own routines: `load_orbita
    carrier stacks separate. By exact linearity of `solvers.moment_tail.pull`, RPA's occupied-state tail pull reuses
    $g_s\times\texttt{carrier\_pull}$ off-$\Gamma$ (saving five $N_\mu^3$ GEMMs per frequency and $q$) and adds only the rank-3
    `head_pull` at $\Gamma$ when `head_correction = full`.
-4. **Host-RAM `Stack` operations and zero-copy D2H (landed).** Read-only stacks (`frame`, `closure`, `stored`, `band_sums`,
-   `kernel.line`) allocate `QHostSpill(readonly_ok=True)` in `common/host_spill.py` for zero-copy host read-back. On Tier-2 host
-   stacks, `Stack.mixed` combines multiple host rows in parallel NumPy threads (`HostQStore.combine_slots_to_device` /
-   `_parallel_lincomb_2d`) before a single H2D transfer, and `Stack.add` D2Hs `parts` once and accumulates all active $N_\tau$ rows
-   in host RAM via `axpy_slot` (reducing $2N_\tau$ PCIe transfers to `len(parts)`). `driver.run_forces`, `Workspace`, and
+4. **`Stack`s on the host (landed).** Read-only stacks (`frame`, `closure`, `stored`, `band_sums`,
+   `kernel.line`) allocate `QHostSpill(readonly_ok=True)` in `common/host_spill.py` for zero-copy host read-back. `Stack.mixed` makes a
+   single mixture in host RAM (`HostQStore.combine_slots_to_device`) and several ones on the devices, every row crossing once.
+   `Stack.add` puts the matrices of a frequency aside as they are; `Stack.settle` mixes those of all frequencies into the
+   $N_\tau$ rows on the devices when the last frequency is done and the room is free. `driver.run_forces`, `Workspace`, and
    `Preparation` wrap every `Stack` in `try/finally` release guards.
 
 Every landed step preserves the force outputs to the last printed digit where no sum is reordered.

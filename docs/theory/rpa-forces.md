@@ -447,7 +447,19 @@ nothing is stored for pairs (k, q). Where every k equals its opposite, as in a l
 over orbitals are real functions. The stored bands then run in real arithmetic, which takes a quarter of the operations in
 the largest product and half in the others, and two points share a transform.
 
-The MoS₂ sheet of 108 atoms at $\Gamma$ ($N_\mu=28368$, $N_o=468$, $N_b=4212$) on 16 A100 with 80 GB, `memory_per_device_gb = 70`, in seconds:
+The lowest exciton of a defect in hackmanite at $\Gamma$, 14 frequencies, without the ground state, `memory_per_device_gb = 60`, on A100 with 80 GB,
+in seconds (30 December 2026):
+
+| atoms | $N_\mu$ | $N_o$ | $N_b$ | GPUs | tables, fields, moments | $K$, $S$, tail | stored bands | omitted bands | responses | all |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 184 | 12,800 | 543 | 1,814 | 4 | 71 | 44 | 67 | 101 | 28 | 312 |
+| 368 | 20,000 | 1,087 | 3,628 | 16 | 71 | 60 | 100 | 101 | 71 | 403 |
+
+Matrix products run at about three quarters of the speed of a single one there. The omitted bands and the fields are limited by the memory bandwidth of the GPU:
+transforms, and the products of fields and tables point by point.
+
+The MoS₂ sheet of 108 atoms at $\Gamma$ ($N_\mu=28368$, $N_o=468$, $N_b=4212$) on 16 A100 with 80 GB, `memory_per_device_gb = 70`, in seconds,
+with the code of 28 December and thus without what came after it:
 
 | part | frequencies | $K$, $S$, tail | stored bands | omitted bands | cell around Γ | all |
 |---|---|---|---|---|---|---|
@@ -465,8 +477,8 @@ $2N_\tau+18$ matrices $N_\mu^2$ per q, 14 of them for the factor of the Coulomb 
 add $2N_{\rm line}+19$ (channels of the internal line, moments, and near-axis response). `gw.stage_inventory.forces_plan`
 prices all four sub-stages (`forces.orbitals`, `forces.matrices`, `forces.bands`, `forces.closure`) in `MemoryPlan`.
 All matrices are split over the ranks. The moments wait on the host. The others stay on the devices if 40 % of the budget and room for 60 matrices are left there, else in
-host memory, and on disk where that is full; Tier-2 host `Stack`s combine and accumulate rows directly in host RAM
-(`Stack.mixed`, `Stack.add`, and zero-copy `QHostSpill(readonly_ok=True)`) to avoid repeated PCIe round-trips. They are real,
+host memory, and on disk where that is full. There the matrices of the frequencies wait as they are, and are mixed into those per time
+and power on the devices once all of them are done (`Stack.settle`). They are real,
 half the size, if every q equals its opposite under time reversal. The matrices of the frequencies are mixed from them and added
 back as many at a time as the room allows; with carriers one frequency works on about 35–40 matrices at once, which sets the
 smallest number of GPUs.

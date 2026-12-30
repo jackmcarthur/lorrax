@@ -665,28 +665,6 @@ class HostQStore(_SpillQStoreBase):
         if hasattr(self._spill, "readonly_ok"):
             self._spill.readonly_ok = bool(value)
 
-    def axpy_slot(
-        self, q_idx: int, src_slots: Sequence[dict[Any, np.ndarray]], weights: Sequence[Any], *,
-        add: bool = True, max_workers: int | None = None,
-    ) -> None:
-        """Multi-threaded host-RAM linear combination into slot ``q_idx`` (zero PCIe round-trip)."""
-        q_i, _ = _normalize_q_span(self.n_q, q_idx, int(q_idx) + 1)
-        if self._legacy_host_spill is None:
-            _hs.axpy_q_host_slots(self._spill, q_i, src_slots, weights, add=add, max_workers=max_workers)
-            return
-        dst_slot = self._spill.get_slot_host(q_i, agree=False) if add else {}
-        out_slot: dict[Any, np.ndarray] = {}
-        for dev in src_slots[0]:
-            ex = dst_slot.get(dev)
-            if add and ex is not None:
-                buf = ex if (ex.flags.writeable and ex.flags.c_contiguous) else np.array(ex, copy=True, order="C")
-                _hs._parallel_lincomb_2d(buf, [s[dev] for s in src_slots], weights, add=True, max_workers=max_workers)
-            else:
-                buf = _hs._alloc_host_buf(src_slots[0][dev].shape, self._dtype, zero=False)
-                _hs._parallel_lincomb_2d(buf, [s[dev] for s in src_slots], weights, add=False, max_workers=max_workers)
-            out_slot[dev] = buf
-        self._spill.put_slot_host(q_i, out_slot)
-
     @staticmethod
     def combine_slots_to_device(
         slot_maps_by_q: Sequence[Sequence[dict[Any, np.ndarray] | None]],
