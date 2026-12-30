@@ -578,6 +578,10 @@ def _atom_values_program():
 # The object the band tail keeps
 # ---------------------------------------------------------------------------
 
+#: The large arrays of :class:`AtomParts` that wait in host memory between the stages.
+_BASES = ("index", "basis", "g", "fold", "coupling")
+
+
 class FifthMoment:
     """Tables and atoms of the fifth moment, from the orbital sweep to the values of single states."""
 
@@ -607,18 +611,23 @@ class FifthMoment:
         safe_delete(self.theta, self.constant)
         self.theta = self.constant = None
         if self.atoms is not None:
+            safe_delete(self.atoms.kernel, self.atoms.cover)
+            self.atoms = replace(self.atoms, kernel=None, cover=None)
+        self.rest()
+
+    def rest(self) -> None:
+        """The bases of the atoms to host memory, until :meth:`pull` or :meth:`states` needs them."""
+        from common.collectives import is_host_spill
+        if self.atoms is not None and not is_host_spill(self.atoms.basis):
             from common.host_spill import spill_tree_to_host
-            a = self.atoms
-            kept = spill_tree_to_host({k: getattr(a, k) for k in ("index", "basis", "g", "fold", "coupling")})
-            safe_delete(a.kernel, a.cover)
-            self.atoms = replace(a, kernel=None, cover=None, **kept)
+            self.atoms = replace(self.atoms, **spill_tree_to_host({k: getattr(self.atoms, k) for k in _BASES}))
 
     def _atoms_back(self) -> None:
         from common.collectives import is_host_spill
         if self.atoms is not None and is_host_spill(self.atoms.basis):
             from common.host_spill import restore_tree_from_host
-            kept = {k: getattr(self.atoms, k) for k in ("index", "basis", "g", "fold", "coupling")}
-            self.atoms = replace(self.atoms, **restore_tree_from_host(kept, consume=True))
+            self.atoms = replace(self.atoms, **restore_tree_from_host(
+                {k: getattr(self.atoms, k) for k in _BASES}, consume=True))
 
     def pull(self, fields, f, s, waves, paired: bool) -> None:
         """Add ``Tr[S_4 M_4]`` of one q; ``s`` ``(1, nu, mu)``."""
@@ -635,14 +644,17 @@ class FifthMoment:
             *self.acc, f, s, waves, None if a is None else (a.index, a.basis))
 
     def states(self, n_external: int) -> np.ndarray:
-        """``(value, slope in X)`` of ``sum_q Tr[S_4 M_4^n]`` for the lowest bands: ``(2, n_k, n)``."""
+        """``(value, slope in X)`` of ``sum_q Tr[S_4 M_4^n]`` for the lowest bands: ``(2, n_k, n)``.
+
+        The last use of this object."""
+        self._atoms_back()
         crystal, a = self.crystal, self.atoms
         blocks, ham = crystal.blocks, crystal.hamiltonian
         value, slope, at = _finish_program(self.mesh, self.grid, a is not None)(
             *self.acc, self._waves_of_box(), np.float64(self.long_waves),
             None if a is None else (a.index, a.basis))
-        safe_delete(*self.acc)
-        self.acc = None
+        safe_delete(*self.acc, *(() if a is None else (a.index, a.basis)))
+        self.acc = self.atoms = None
         n_req = min(int(n_external), blocks.n_bands)
         x = blocks._run_values_scan(
             n_req, ham, None,

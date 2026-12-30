@@ -1923,6 +1923,8 @@ def finish_band_tail(tail: BandTail, handle, wfns, meta, config, *, sym, mesh_xy
                         lap("electron closure", acc)
                     finally:
                         safe_delete(h_inv_for_fields)
+        if fifth is not None:
+            fifth.rest()
         _ensure_pull_crystal()
         _finish_zeta()
         atoms_live = getattr(tail.crystal, "atoms", None) if line else None
