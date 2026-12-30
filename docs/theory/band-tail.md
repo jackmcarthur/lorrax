@@ -375,8 +375,8 @@ so $M_0\ldots M_3$ give the terms up to $r^3$, and only the rest is interpolated
 12 edges.
 
 With few bands both partners of an omitted pair reach 5 to 15 edges, where the three common poles of section 3
-are wrong by $-11$ to $+5$ %. Five moments therefore use four poles, at 1.108, 2.405, 8.637 and 29.149 edges, from
-the frequencies 0, 1.288, 4.911 and 20.214.
+are off by $+5$ to $-28$ %. Five moments therefore use four poles, at 1.108, 2.405, 8.637 and 29.149 edges, from
+the frequencies 0, 1.288, 4.911 and 20.214, which stay within 1 % up to 30 edges.
 
 Both bounds need accurate moments. For long waves $M_3$ and $M_4$ are small differences of large terms, so
 the atomic matrices of section 2 are built more carefully than for four moments: the tolerance of their basis is
