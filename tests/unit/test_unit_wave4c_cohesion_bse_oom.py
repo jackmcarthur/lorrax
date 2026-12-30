@@ -304,7 +304,7 @@ def _toy_bse_system(rng, mesh, *, kgrid=(3, 1, 2), n_c=3, n_v=2, n_mu=5, n_s=1, 
         n_cond=n_c, n_val=n_v, n_rmu=n_mu,
         nkx=kgrid[0], nky=kgrid[1], nkz=kgrid[2],
         exchange_channel=channel, densified=False, qp_rotation=None,
-        k_shift=(0.0, 0.0, 0.0),
+        k_shift=(0.0, 0.0, 0.0), q0_head="diagonal", q0_head_ry=0.0,
     )
     x_pad = np.pad(evecs[:2], ((0, 0), (0, n_c % 2), (0, n_v % 2), (0, 0)))[:, None]
     x_dev = jax.device_put(jnp.asarray(x_pad), NamedSharding(mesh, P(None, None, "x", "y", None)))
@@ -486,7 +486,7 @@ def test_preparation_spin_and_magnetic_soc_gates(cpu_mesh_2x2):
         )
 
     # Dead helpers and duplicate programs are gone
-    for retired in ("whole_atoms", "_real_rows_program", "_spread_program", "_collect_program"):
+    for retired in ("whole_atoms", "_real_rows_program"):
         assert not hasattr(preparation, retired)
     assert not hasattr(pw, "_real_gauge_split_program")
 

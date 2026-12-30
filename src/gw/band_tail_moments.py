@@ -1260,8 +1260,12 @@ def _stream_local_functions(values, slots, n_slots: int, phase_dev, k_of_np, w_b
     return tilde_phi, jnp.concatenate(g_blocks, axis=1)[:, :len(slots)], left_out
 
 
-def _density_and_factors(phi, g, w, shift, b, *, phi_is_weighted: bool = True, w_env=None):
-    """Build lower-triangular ``density_km (A, set, 3, 3, ns, ns, a, b)`` and ``f (A, m_dim, n_s)``."""
+def _density_and_factors(phi, g, w, shift, b, *, phi_is_weighted: bool = True, w_env=None,
+                         joined: bool = True):
+    """Build lower-triangular ``density_km (A, set, 3, 3, ns, ns, a, b)`` and ``f (A, m_dim, n_s)``.
+
+    Not ``joined`` (one atom): in place of ``f`` its factors, local functions ``(a, n_s)`` and projector powers ``(x, n_s)``.
+    """
     a_cnt, n_s = int(phi.shape[0]), int(phi.shape[-1])
     d = _pair_coefficients(shift)
     mixed = d[None, :, 0, :, None, None] * g[:, 0, None] + d[None, :, 1, :, None, None] * g[:, 1, None]
@@ -1273,6 +1277,8 @@ def _density_and_factors(phi, g, w, shift, b, *, phi_is_weighted: bool = True, w
         + jnp.einsum("pi,eisa,enitb->epnstab", w, g1c, rest)
     )
     b_eff = _b_tilde(b, _envelope_weights(b) if w_env is None else w_env) if phi_is_weighted else b
+    if not joined:
+        return density_km, (phi[0], b_eff[0])
     return density_km, (phi[:, :, None, :] * b_eff[:, None, :, :]).reshape(a_cnt, -1, n_s)
 
 
@@ -2025,15 +2031,16 @@ def _build_wyckoff_op_tables(orbits, sym_spheres, numbers, n_atoms: int, n_s: in
             own_rep_idx, own_from_rep_perm, rep_counts)
 
 
-def _run_sphere_tiers(step_fn, tol: float):
+def _run_sphere_tiers(step_fn, tol: float, orbital_tol: float | None = None):
     """Run ``_SIZES`` tiers until convergence; enforce non-finite & rank-saturation gates."""
+    orb_tol = float(tol if orbital_tol is None else orbital_tol)
     converged, need, left_out, k_err, payload, chosen_rank = False, 1, 0.0, 0.0, None, int(_SIZES[-1][2])
     for sizes in _SIZES:
         chosen_rank = int(sizes[2])
         payload, any_nonfinite, need, left_out, k_err = step_fn(sizes)
         if any_nonfinite:
             _raise_nonfinite_kernel()
-        if left_out <= tol and need < chosen_rank and k_err <= 10.0 * tol:
+        if left_out <= orb_tol and need < chosen_rank and k_err <= 10.0 * tol:
             converged = True
             break
     _check_tier_saturation(converged, need, chosen_rank, k_err, left_out, tol)
@@ -2106,7 +2113,7 @@ def _sphere_kernels_wyckoff(ctx, sym_spheres, orbits):
                 bool(st[1] > 0.5), int(round(float(st[3]))), float(st[2]), float(st[4]))
 
     (b_reps_loc, k_reps_loc, fold_own_loc, g_own_loc, g_owner, c_real_loc, c_im_max, c_re_max), r, max_rank, left_out = (
-        _run_sphere_tiers(_step, ctx.tol))
+        _run_sphere_tiers(_step, ctx.tol, ctx.orbital_tol))
 
     b_reps_np, k_reps_np = jax.device_get((b_reps_loc, k_reps_loc))
     b_cut = np.asarray(b_reps_np[:, :, :r], np.float64)
@@ -2147,27 +2154,45 @@ def _atom_kernels_program(n_columns: int):
 
     ``(held, place, i, tilde, g, b, c, w, shift, n_r) -> held`` for the own atom ``i``; ``held`` None gives its shapes.
 
-    ``K = f^T core f`` with the products ``f`` of local functions and projector powers.  All kernels applied to random
-    functions span their range, ``n_columns`` functions in all; the eigenvectors of the sum of their squares, each kernel
-    with its own scale, order it.  ``weight``: the eigenvalues; ``error``: what random functions lose, the worst kernel.
+    ``K = f^T core f`` with the products ``f`` of local functions and projector powers, made for some projectors at a
+    time: all of them would take 5 GB for 320 functions, 52 projector powers and 40,000 points.  All kernels applied to
+    random functions span their range, ``n_columns`` functions in all; the eigenvectors of the sum of their squares, each
+    kernel with its own scale, order it.  ``weight``: the eigenvalues; ``error``: what random functions lose, the worst kernel.
     """
     from distrib_la import eigh_local
+    from runtime.tiles import tile_units
 
     def one(tilde, g, b, c, w, shift, n_r):
         n_l, n_s, n_x, n_sets = int(tilde.shape[0]), int(tilde.shape[1]), int(b.shape[0]), int(w.shape[0])
-        density_km, f = _density_and_factors(tilde[None], g[None], w, shift, b[None], w_env=_envelope_weights(b)[None])
-        f, n_ops = f[0], 3 * n_sets
+        density_km, factors = _density_and_factors(
+            tilde[None], g[None], w, shift, b[None], w_env=_envelope_weights(b)[None], joined=False)
+        (phi, b_x), n_ops = factors, 3 * n_sets
         n_random = -(-n_columns // n_ops)
+        some = tile_units(8.0 * n_l * n_s, n_x, cap_bytes=1 << 30, balanced=True)       # projectors at a time
+        b_x = jnp.pad(b_x, ((0, -n_x % some), (0, 0))).reshape(-1, some, n_s)
+
+        def f_some(b_some):
+            return (phi[:, None] * b_some[None]).reshape(n_l * some, n_s)
+
+        def f_of(v):                                                # (n_s, m) -> (l x, m)
+            out = jax.lax.map(lambda x: (f_some(x) @ v).reshape(n_l, some, -1), b_x)    # (step, l, some, m)
+            return jnp.swapaxes(out, 0, 1).reshape(n_l, -1, int(v.shape[1]))[:, :n_x].reshape(n_l * n_x, -1)
+
+        def f_back(h):                                              # (l x, m) -> (n_s, m)
+            h = jnp.pad(h.reshape(n_l, n_x, -1), ((0, 0), (0, -n_x % some), (0, 0)))
+            h = jnp.swapaxes(h.reshape(n_l, -1, some, int(h.shape[2])), 0, 1).reshape(int(b_x.shape[0]), n_l * some, -1)
+            return jax.lax.scan(lambda y, a: (y + f_some(a[0]).T @ a[1], None),
+                                jnp.zeros((n_s, int(h.shape[2])), jnp.float64), (b_x, h))[0]
 
         def core(v):                                                # (l x, m) -> (kernel, l x, m)
             m = int(v.shape[1])
             return _kernel_action_batched(density_km, c[None], v.reshape(1, n_l, n_x, m)).reshape(n_ops, n_l * n_x, m)
         random = jax.random.normal(jax.random.key(7), (n_s, n_random + _PROBE_TEST), jnp.float64)
-        h = core(f @ random)
+        h = core(f_of(random))
         size = jnp.sqrt(jnp.sum(h[..., :n_random] ** 2, axis=(1, 2), keepdims=True))
         h = h / jnp.where(size > 0.0, size, 1.0)
-        q = _orthonormal_range(f.T @ jnp.moveaxis(h[..., :n_random], 0, 1).reshape(n_l * n_x, -1))
-        fold = f @ q
+        q = _orthonormal_range(f_back(jnp.moveaxis(h[..., :n_random], 0, 1).reshape(n_l * n_x, -1)))
+        fold = f_of(q)
         small = jnp.einsum("xr,kxq->krq", fold, core(fold))
         small = 0.5 * (small + jnp.swapaxes(small, -1, -2))
         scale = jnp.sqrt(jnp.sum(small ** 2, axis=(1, 2), keepdims=True))
@@ -2175,7 +2200,8 @@ def _atom_kernels_program(n_columns: int):
         ev, u = eigh_local(jnp.sum(jnp.matmul(scaled, scaled), axis=0))
         ev, u = jnp.maximum(ev[::-1], 0.0), u[:, ::-1]
         basis = q @ u
-        exact = jnp.einsum("xs,kxm->ksm", f, h[..., n_random:])
+        exact = f_back(jnp.moveaxis(h[..., n_random:], 0, 1).reshape(n_l * n_x, -1)).reshape(n_s, n_ops, _PROBE_TEST)
+        exact = jnp.moveaxis(exact, 1, 0)
         lost = exact - jnp.einsum("sr,krm->ksm", basis, jnp.einsum("sr,ksm->krm", basis, exact))
         norm = jnp.sum(exact ** 2, axis=(1, 2))
         return dict(
@@ -2242,11 +2268,16 @@ def _sphere_kernels_per_atom(ctx, *, use_mesh_reduce: bool, reduce_fn, gather):
 
     def kernels(atoms, n_columns: int):
         """``(the kernels of these own atoms, columns that count, largest error)``, the last two of all ranks."""
+        from common.host_spill import safe_delete
         program, operands = _atom_kernels_program(n_columns), (tilde, g, ctx.b_all_dev, ctx.c_all_dev, *kernel_args)
-        made = jax.tree.map(lambda a: jnp.zeros((ctx.n_own, *a.shape), a.dtype), jax.eval_shape(program, None, 0, 0, *operands))
+        n_alloc = ctx.n_own if atoms is every else agree(int(len(atoms)))
+        made = jax.tree.map(lambda a: jnp.zeros((n_alloc, *a.shape), a.dtype), jax.eval_shape(program, None, 0, 0, *operands))
         for place, i in enumerate(atoms):
             made = program(made, jnp.int32(place), jnp.int32(i), *operands)
         weight, error = (np.asarray(made[k])[:len(atoms)][live[atoms]] for k in ("weight", "error"))
+        if atoms is not every:
+            safe_delete(*made.values())
+            made = None
         if agree(float(not (np.isfinite(weight).all() and np.isfinite(error).all()))) > 0.5:
             _raise_nonfinite_kernel()
         return made, agree(int((weight > ctx.tol ** 2 * weight[:, :1]).sum(axis=1).max(initial=1))), agree(float(error.max(initial=0.0)))

@@ -540,7 +540,7 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
     prep.g_s, prep.q_weight, prep.qids = 2.0, np.array([0.4, 0.6]), np.array([0, 1])
     prep.real = np.array([True, False]) if not whole else np.array([False, False])
     prep.energy, prep.carriers = energy, carriers * n_k
-    prep.levels = NS(edge_ry=EDGE, n_stored=n_b)
+    prep.levels = NS(edge_ry=EDGE, n_stored=n_b, top_ry=0.0)
     prep.config = NS(head_correction="full" if with_cell else "off")
     prep.receipt, prep.stacks = {"seconds": {}}, set()
     prep.lap = lambda *_a, **_kw: None
@@ -665,6 +665,7 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
 
     class _FakeField:
         other = None
+        _real_gamma = False
 
         def __init__(self):
             self.short_waves = jnp.asarray(1.0 / h_diag)[None, None, :]
@@ -676,6 +677,9 @@ def _make_synthetic_workspace(mesh, *, with_cell: bool, with_kernel: bool, whole
             return v_xc_vec
 
         replaced = v_xc
+
+        def hamiltonian(self, rows):
+            return rows * jnp.asarray(h_diag)[None, None, :]
 
         def on(self, v, orbitals):
             return orbitals.rows * jnp.asarray(v)[None, None, :]
@@ -1314,21 +1318,35 @@ def test_real_functions_take_the_short_way(cpu_mesh_2x2):
 
 @pytest.mark.parametrize("spins", [1, 2])
 def test_one_atom_with_a_coupling_between_the_components(spins):
-    """``sum d_i Re <f| b^T C_m b |g>`` over the pull ``half basis^T``, ``f`` and ``g`` orbital or remainder."""
-    from gw import band_tail_moments as btm
-    from gw.forces import closure
+    """``sum d_i Re <f| b^T C_m b |g>`` over the pull ``half basis^T``, via ``bte.atom_matrices_program``."""
+    from jax.sharding import Mesh
+    from gw import band_tail_electrons as bte, band_tail_moments as btm
     rng, n_s, n_x, rank, n = np.random.default_rng(23), 11, 5, 4, 3
     phi, b = _random(rng, 2, n, spins, n_s), rng.normal(size=(n_x, n_s))
     c = _random(rng, 3, spins, spins, n_x, n_x) if spins == 2 else rng.normal(size=(3, 1, 1, n_x, n_x))
     half, basis, shift = rng.normal(size=(n_s, 3, rank)), rng.normal(size=(n_s, rank)), jnp.asarray(rng.uniform(size=n))
-    d, parts = btm._pair_coefficients(shift), jnp.asarray(np.moveaxis(np.concatenate([phi.real, phi.imag], 2), 2, 0))
-    found = closure._atom_value(parts, jnp.einsum("puns,xs,sr->punxr", parts, b, basis), jnp.asarray(b),
-                                closure._real_coupling(jnp.asarray(c)), jnp.asarray(half), d)
+    mesh = Mesh(np.array(jax.devices("cpu")[:1]).reshape(1, 1), ("x", "y"))
+    b_j = jnp.asarray(b)
+    env = btm._envelope_weights(b_j)
+    local_f = jnp.diag(env)[None]                                   # exact sphere basis (n_l = n_s)
+    n_mix = 4 if spins == 2 else 1
+    parts = jnp.asarray(np.concatenate([phi.real, phi.imag], axis=2))[None]  # (1, 2, n, 2*spins, n_s)
+    phi_parts = bte._atom_parts(parts, n_mix)
+    h_leg = bte._on_local_functions(phi_parts, local_f, -shift, jnp.ones(n), 0.0)
+    rho = jnp.einsum("aunqjml,aunqps->ajmlps", h_leg, phi_parts)
+    c_real = bte.real_coupling(jnp.asarray(c))[None]
+    n_r = n_s
+    _, _, _, val = bte.atom_matrices_program(mesh, n_r, 1)(
+        jnp.int32(0), jnp.asarray(half)[None], jnp.zeros((3, n_r)),
+        jnp.arange(n_s, dtype=jnp.int32)[None], jnp.asarray(basis)[None],
+        b_j[None], c_real, local_f, rho,
+    )
+    found = float(np.asarray(val)[0]) * (n_r ** 2)
     each = np.einsum("unis,xs,mijxy,yt,vnjt,skr,tr->kmuvn", phi.conj(), b, c, b, phi, half, basis, optimize=True).real
-    d = np.asarray(d)
+    d = np.asarray(btm._pair_coefficients(shift))
     exact = sum(d[i, 0] * x[0, 0] + d[i, 1] * (x[0, 1] + x[1, 0]) + d[i, 2] * x[1, 1]
                 for i, x in enumerate(each[k - 1, m - 1] for k, m in btm._POWERS))
-    np.testing.assert_allclose(found, exact, rtol=1e-12)
+    np.testing.assert_allclose(found, float(np.sum(exact)), rtol=1e-12)
 
 
 # ---------------------------------------------------------------------------

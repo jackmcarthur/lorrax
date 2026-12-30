@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 import inspect
 from pathlib import Path
 import time
@@ -901,26 +901,36 @@ class ForceSession:
                 )
             ):
                 self.work.chi = Joined(self.work.chi.parts[0], self.prep.stored, N_POWERS)
-            # On 53f16cd02, Closure binds prep.crystal and prep.local_functions directly (without
-            # _atoms_set0/_atoms_set1); rebuild it cleanly if update_carriers replaced either.
+            # On 53f16cd02, Closure binds prep.crystal (set-0 atoms) and prep.local_functions directly;
+            # on levels-only updates (blocks & local_functions unchanged), update clos.crystal.levels in place
+            # instead of rebuilding Closure.
             clos = getattr(self.work, "closure", None) if self.work is not None else None
             if (
                 clos is not None
-                and getattr(clos, "local", None) is not None
-                and getattr(self.work, "field", None) is not None
-                and getattr(self.work, "stored", None) is not None
-                and getattr(self.prep, "local_functions", None) is not None
                 and (
                     getattr(self.prep, "crystal", None) is not old_crystal
                     or getattr(self.prep, "local_functions", None) is not old_local_fn
                 )
             ):
-                self.work.closure = None
-                if hasattr(clos, "release"):
-                    clos.release()
-                self.work.closure = _energies.Closure(
-                    self.prep, self.work.field.setup, self.work.stored.spheres,
-                )
+                if (
+                    old_crystal is not None
+                    and getattr(self.prep.crystal, "blocks", None) is getattr(old_crystal, "blocks", None)
+                    and getattr(self.prep, "local_functions", None) is old_local_fn
+                ):
+                    if getattr(clos, "crystal", None) is not None and is_dataclass(clos.crystal):
+                        clos.crystal = replace(clos.crystal, levels=self.prep.levels)
+                elif (
+                    getattr(clos, "local", None) is not None
+                    and getattr(self.work, "field", None) is not None
+                    and getattr(self.work, "stored", None) is not None
+                    and getattr(self.prep, "local_functions", None) is not None
+                ):
+                    self.work.closure = None
+                    if hasattr(clos, "release"):
+                        clos.release()
+                    self.work.closure = _energies.Closure(
+                        self.prep, self.work.field.setup, self.work.stored.spheres,
+                    )
         snap = _snapshot_receipt(self.prep.receipt)
         parts, carrier_slope = _energies.carrier_energy(self.work, broadening=broadening, kernel=spec.kernel)
         return self._record_carrier(spec, parts, carrier_slope, t0=t0, snap=snap)

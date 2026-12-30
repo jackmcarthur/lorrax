@@ -659,4 +659,34 @@ def test_faces_per_q_18_window_api_and_safe_face_donation(cpu_mesh_2x2, monkeypa
         np.testing.assert_allclose(np.asarray(picked[1])[1], b_np[1], atol=1e-13)
 
 
+@pytest.mark.parametrize("real,scale", [(False, 1.0), (True, 1.0), (True, 0.01)])
+def test_a_later_try_gets_back_what_the_first_one_gave_up(cpu_mesh_2x2, real, scale):
+    """Where the remainder is negative, beyond the first regular part: on faces the first try gives the raw differences
+    up to save room, and later ones make them again from its moments.  The first q keeps the first try, the second
+    takes the third or the fourth, and the matrices are those of the local path, which keeps the differences."""
+    b, n = 2, 12
+    rng = np.random.default_rng(9)
+    dagger = lambda a: np.conj(np.swapaxes(a, 1, 2))
+    _, operands, _, _ = _stage_inputs(rng, b, n, 8, real=real)
+    h, low = operands[16], scale * operands[8]
+    stored = [low * EDGE**k for k in range(4)]
+    closure = [c - dagger(h) @ s @ h + dagger(h) @ t @ h for c, s, t in zip(operands[:4], operands[8:12], stored)]
+    for k in range(4):
+        closure[k][1] = 0.98 * (dagger(h) @ stored[k] @ h)[1]
+    face = NamedSharding(cpu_mesh_2x2, P(None, "x", "y"))
+
+    def run(ops, put):
+        return algebra.omitted_moments(ops, [put(c) for c in closure], [put(s) for s in stored], put(h), EDGE,
+                                       factor=2.0 * G_S / EDGE, return_static=True)
+    whole = run(local_ops(), jnp.asarray)
+    faces = run(algebra.face_ops(cpu_mesh_2x2), lambda a: jax.device_put(jnp.asarray(a), face))
+    first = 0.01 * (dagger(h) @ low @ h)                            # the regular part of the first try
+    off = [np.abs(np.asarray(whole[1])[q] - first[q]).max() / np.abs(first[q]).max() for q in range(b)]
+    assert off[0] < 1e-12 and off[1] > 1e-3
+    for x, y in zip(jax.tree.leaves(whole), jax.tree.leaves(faces)):
+        x = np.asarray(x)
+        assert np.isfinite(x).all()
+        np.testing.assert_allclose(np.asarray(y), x, atol=1e-8 * np.abs(x).max())
+
+
 

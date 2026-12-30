@@ -33,7 +33,6 @@ from jax.sharding import Mesh, NamedSharding
 
 jax.config.update("jax_enable_x64", True)
 
-from common.fft_helpers import SphereBoxPlan
 from gw.forces import head, meanfield, planewaves as pw
 from psp import dft_operators, vnl_ops
 
@@ -578,20 +577,7 @@ def test_from_points_real_gamma_2for1_parity(cpu_mesh_2x2, off_grid, n_b):
 
     ref = np.asarray(pw.from_points(rows_cplx, spheres, pts, lattice, mesh))
 
-    box = spheres.grid
-    if lattice != spheres.grid and np.any(spheres.live):
-        max_g = np.max(np.abs(spheres.g[spheres.live]), axis=0)
-        box = tuple(max(int(n), 2 * int(m) + 2) for n, m in zip(spheres.grid, max_g))
-    plan, index = SphereBoxPlan.from_gvecs_with_index(spheres.g, box, spheres.live)
-    scale = 1.0 / np.sqrt(np.prod(spheres.grid))
-    is_unique = False
-    if lattice == box and len(pts) > 0:
-        bx, by, bz = box
-        flat_pts = ((pts[:, 0] % bx) * by + (pts[:, 1] % by)) * bz + (pts[:, 2] % bz)
-        is_unique = (np.unique(flat_pts).size == flat_pts.size)
-    got = np.asarray(head._from_points_real_gamma_program(
-        mesh, plan, lattice, scale, unique_points=is_unique,
-    )(rows_real, pw.everywhere(index, mesh), pw.everywhere(pts, mesh), pw.everywhere(spheres.partner, mesh)))
+    got = np.asarray(pw.from_points(rows_real, spheres, pts, lattice, mesh, real_gamma=True))
 
     assert np.max(np.abs(ref)) > 0.1
     np.testing.assert_allclose(got, ref, atol=1e-14, rtol=1e-14)
@@ -731,11 +717,14 @@ def _dense_cell_reference(work, nu, share, potentials, slopes):
     pairs = []
     for a in range(3):
         opened = opened + pw.combine(v_bar[a], moved[a], mesh, conj=True)
+        far_w = waves(at_far[a])
         far_a = sum(far[b] * pw.everywhere(mix_far[a, b][..., None], mesh) for b in range(3))
-        far_a = far_a + outside(waves(at_far[a])) + (raised[a] - far[a] * mean_dev) * per_norm_dev
+        far_a = far_a + outside(far_w) + (raised[a] - far[a] * mean_dev) * per_norm_dev
         pairs.append((replace(occupied, rows=far[a]), far[a] * half_per_norm_dev))
         of_occupied = of_occupied - pw.combine(pw.overlaps(occupied.rows, moved[a], mesh), far_a, mesh, conj=True)
+        of_occupied = of_occupied - pw.combine(pw.overlaps(occupied.rows, far_w, mesh), far[a], mesh, conj=True)
         opened = opened - pw.combine(v_full[a], far_a, mesh, conj=True) * empty
+        opened = opened - pw.combine(pw.overlaps(bands.rows, far_w, mesh), far[a], mesh, conj=True) * empty
         g = far_a + pw.combine(head.collectives.transpose_xy(v_bar[a], mesh), bands.rows, mesh)
         of_occupied = of_occupied + dense_vel(g)[a]
         for left, right in ((1 + a, 0), (0, 1 + a)):
@@ -878,7 +867,6 @@ def test_cell_init_and_follow_streamed_vs_dense_z_dz(
     pair_wave_calls = [0]
     cplx_from_points_calls = [0]
     orig_combine_prog = head._combine_basis_program
-    orig_pair_prog = head._from_points_real_gamma_program
     orig_from_points = head.from_points
 
     def _spy_combine(m):
@@ -888,19 +876,14 @@ def test_cell_init_and_follow_streamed_vs_dense_z_dz(
             return fn(*a, **kw)
         return _wrap
 
-    def _spy_pair(*a, **kw):
-        fn = orig_pair_prog(*a, **kw)
-        def _wrap(*args, **kwargs):
-            pair_wave_calls[0] += 1
-            return fn(*args, **kwargs)
-        return _wrap
-
     def _spy_from_points(*a, **kw):
-        cplx_from_points_calls[0] += 1
+        if kw.get("real_gamma", False):
+            pair_wave_calls[0] += 1
+        else:
+            cplx_from_points_calls[0] += 1
         return orig_from_points(*a, **kw)
 
     monkeypatch.setattr(head, "_combine_basis_program", _spy_combine)
-    monkeypatch.setattr(head, "_from_points_real_gamma_program", _spy_pair)
     monkeypatch.setattr(head, "from_points", _spy_from_points)
 
     cell = head.Cell(work, nu, share)

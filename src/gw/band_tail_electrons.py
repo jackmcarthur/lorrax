@@ -685,11 +685,14 @@ def closure_atoms_program(mesh, plan, proj_mode: str, a_chunk: int, real_gamma: 
         (v_bar, beta_bar), out = lax.scan(one, (jnp.zeros_like(v_scf), jnp.zeros_like(beta_init)), steps, unroll=1)
         if proj_mode == "sharded_hoisted":                          # "sharded_stream": JAX has summed over the ranks
             beta_bar = ordered_psum_scatter(beta_bar, ("x", "y"), scatter_dimension=0, tiled=True)
+        elif proj_mode == "replicated":
+            beta_bar = ordered_psum(beta_bar, ("x", "y"))
         return (tuple(a.reshape(n_k, n_steps * few, ng_tot)[:, :n] for a in out),
                 (ordered_psum(v_bar, ("x", "y")), beta_bar))
 
     pos_spec, x_spec = rep if real_gamma else own3, own6 if backwards else rep
-    out_spec = ((rows_spec, rows_spec), (rep, own3 if proj_mode != "none" else rep)) if backwards else own6
+    beta_spec = own3 if proj_mode in ("sharded_hoisted", "sharded_stream") else rep
+    out_spec = ((rows_spec, rows_spec), (rep, beta_spec)) if backwards else own6
     return compiled(mesh, local, (rows_spec, rep, rep, rep, rep, bto._ham_specs_for_mode(proj_mode), rep, rep,
                                   P(("x", "y"), None), pos_spec, own3, x_spec, rep), out_spec)
 

@@ -1011,8 +1011,9 @@ def test_p0_1_and_p0_6_update_carriers_kstar_rebuild_alias_free_and_handoff_rese
         _block_units=lambda _p, _m: 1,
     )
     prep.fields = jax.device_put(jnp.zeros((1, n_mu, 4), dtype=jnp.float64), NamedSharding(mesh, P(None, ("x", "y"), None)))
-    prep.closure = Stack(prep, 8, readonly_ok=True, force_host=True)
-    prep.stored = Stack(prep, 8, readonly_ok=True, force_host=True)
+    monkeypatch.setattr(prep, "roomy", lambda *_a, **_kw: False)
+    prep.closure = Stack(prep, 8, readonly_ok=True)
+    prep.stored = Stack(prep, 8, readonly_ok=True)
 
     alias_seen = []
 
@@ -1105,7 +1106,8 @@ def test_p0_2_p0_3_p0_4_p0_5_carrier_reuse_gates_upgrade_rebind_and_leaks(cpu_me
 
     # 3. P0-2 rollback: if 4->8 copy raises, upgraded stack is released and original stack stays intact
     prep.crystal = NS(atoms=None)
-    st4 = Stack(prep, 4, readonly_ok=True, force_host=True)
+    monkeypatch.setattr(prep, "roomy", lambda *_a, **_kw: False)
+    st4 = Stack(prep, 4, readonly_ok=True)
     for row_idx in range(4):
         st4.put(row_idx, range(0, n_q), jax.device_put(jnp.full((n_q, n_mu, n_mu), float(row_idx + 1)), face))
     prep.stored = st4
@@ -1134,7 +1136,7 @@ def test_p0_2_p0_3_p0_4_p0_5_carrier_reuse_gates_upgrade_rebind_and_leaks(cpu_me
     table_dev = jnp.ones((1, 4), dtype=jnp.float64)
     fields_dev = jax.device_put(jnp.zeros((n_q, n_mu, 4), dtype=jnp.float64), NamedSharding(mesh, P(None, ("x", "y"), None)))
     prep.fields = fields_dev
-    prep.closure = Stack(prep, 4, readonly_ok=True, force_host=True)
+    prep.closure = Stack(prep, 4, readonly_ok=True)
     for row_idx in range(4):
         prep.closure.put(row_idx, range(0, n_q), jax.device_put(jnp.zeros((n_q, n_mu, n_mu)), face))
     prep._atoms_set0 = NS(tag="set0")
@@ -1173,13 +1175,13 @@ def test_p0_2_p0_3_p0_4_p0_5_carrier_reuse_gates_upgrade_rebind_and_leaks(cpu_me
 
     prep.fields_for = _spy_fields_for
 
-    chi_tau = Stack(prep, 1, readonly_ok=True, force_host=True)
+    chi_tau = Stack(prep, 1, readonly_ok=True)
     chi_tau.put(0, range(0, n_q), jax.device_put(jnp.zeros((n_q, n_mu, n_mu)), face))
-    clear_events = []
 
-    class _DualSpyClosure:
-        def clear_dual_reuse(self):
-            clear_events.append("clear_before_update")
+    class _SpyLevelsClosure:
+        def __init__(self, crystal):
+            self.crystal = crystal
+            self.local = None
 
     sess2 = ForceSession(
         None, None, None, None, sym=None, V_q=None, zeta_source=None, mesh_xy=mesh,
@@ -1187,10 +1189,11 @@ def test_p0_2_p0_3_p0_4_p0_5_carrier_reuse_gates_upgrade_rebind_and_leaks(cpu_me
     )
     sess2._carrier_reuse_enabled = True
     sess2.prep = prep
-    sess2.work = NS(chi=Joined(chi_tau, st4, 4), closure=_DualSpyClosure(), field=None)
+    spy_clos = _SpyLevelsClosure(prep.crystal)
+    sess2.work = NS(chi=Joined(chi_tau, st4, 4), closure=spy_clos, field=None)
 
     stored_arr = jax.device_put(jnp.zeros((4 * n_q, n_mu, n_mu), dtype=jnp.float64), face)
-    atoms_s1_stub = NS(tag="set1")
+    atoms_s1_stub = NS(tag="set1", index=jnp.zeros((1, 2), dtype=jnp.int32), basis=jnp.zeros((1, 2, 2)))
 
     with monkeypatch.context() as mp:
         mp.setattr(
@@ -1205,6 +1208,8 @@ def test_p0_2_p0_3_p0_4_p0_5_carrier_reuse_gates_upgrade_rebind_and_leaks(cpu_me
             btf, "moment_program",
             lambda *_a, **_kw: (lambda *_args: jax.device_put(jnp.zeros((4, n_mu, n_mu), dtype=jnp.float64), face)),
         )
+        mp.setattr(btf, "atom_projection_program", lambda *_a, **_kw: (lambda *_args: jnp.zeros((1,))))
+        mp.setattr(btf, "atom_moments_program", lambda *_a, **_kw: (lambda m, *_args: m))
         mp.setattr(bt, "_stored_moments", lambda *_a, **_kw: DeviceQStore(stored_arr, mesh_xy=mesh))
 
         from gw.forces import energies as _en_mod
@@ -1212,7 +1217,9 @@ def test_p0_2_p0_3_p0_4_p0_5_carrier_reuse_gates_upgrade_rebind_and_leaks(cpu_me
         mp.setattr(sess2, "_record_carrier", lambda sp, parts, sl, **_kw: {"name": sp.name})
         sess2.run_state(spec, broadening=0.01, is_first=False)
 
-    assert clear_events == ["clear_before_update"]
+    # Levels-only update keeps the same Closure instance and updates clos.crystal.levels in place.
+    assert sess2.work.closure is spy_clos
+    assert spy_clos.crystal.levels is prep.levels
     assert prep.stored is not st4 and prep.stored.n == 8
     assert sess2.work.chi.parts[1] is prep.stored
     # Joined.get on rows 1..4 reads upgraded prep.stored rows 0..3 without UAF!
@@ -1226,70 +1233,159 @@ def test_p0_2_p0_3_p0_4_p0_5_carrier_reuse_gates_upgrade_rebind_and_leaks(cpu_me
     prep.closure.release()
     prep.stored.release()
 
-    # 5. P0-5: Closure dual-reuse checks cached_atoms_id == id(atoms_src) and frees stale cache on mismatch
-    clos = object.__new__(Closure)
-    clos.prep = NS(
-        mesh=mesh, device_budget=float(1 << 30), shift=0.0, receipt={},
-        _atoms_set0=NS(basis=np.zeros((1, 2, 2))),
-        _atoms_set1=NS(basis=np.zeros((1, 2, 2))),
+    # 5. C2 P0-2: Nonlocal set-0 (row=0) vs set-1 (row=4) atom + local_functions isolation on Leave-Alone Closure.
+    from gw import band_tail_moments as btm
+    from gw.forces import energies as _en_mod, planewaves as pw
+
+    n_own_at, n_s = 1, 6
+    b_own = jnp.asarray(np.array([[[1.0, 0.5, 0.25, 0.0, 0.75, 0.5], [0.2, 0.4, 0.6, 0.8, 0.1, 0.3]]]))
+    loc_s0 = jnp.asarray(np.ones((n_own_at, 2, n_s), dtype=np.float64))
+    loc_s1 = jnp.asarray(np.full((n_own_at, 3, n_s), 2.5, dtype=np.float64))
+    g_s1, fold_s1, c_s1 = jnp.ones((1, 2)), jnp.ones((1, 2)), jnp.ones((1, 2))
+    atoms_s0 = NS(tag="atoms_set0")
+    atoms_s1 = NS(tag="atoms_set1")
+
+    prep_iso = object.__new__(Preparation)
+    prep_iso.mesh = mesh
+    prep_iso.n_q = 1
+    prep_iso.n_mu = n_mu
+    prep_iso.n_occ = 1
+    prep_iso.qids = np.array([0], dtype=np.int64)
+    prep_iso.q_neg = np.array([0], dtype=np.int64)
+    prep_iso.real = np.array([True], dtype=bool)
+    prep_iso.trs_holds = True
+    prep_iso.device_budget = float(1 << 30)
+    prep_iso.stacks = set()
+    prep_iso.receipt = {"seconds": {}}
+    prep_iso.lap = lambda *_a, **_k: None
+    prep_iso.sym = NS(nk_tot=1)
+    prep_iso.meta = NS()
+    prep_iso.config = NS()
+    prep_iso.wfns = None
+    prep_iso.wfn = NS(nspinor=1, kvecs=lambda k="full_bz": np.zeros((1, 3), dtype=np.float64))
+    prep_iso.energy = e_all
+    prep_iso.levels = btc.Levels(
+        band_energy=e_all, energy=e_all[:, :2],
+        occupation=np.array([[1.0, 0.0]]), scf_occupation=np.array([[1.0, 0.0]]),
+        window=None, top_ry=0.0, edge_ry=2.0, n_stored=4, n_internal=4, first_ry=1.0,
     )
-    clos.crystal = NS(
-        grid=(4, 4, 4), levels=NS(top_ry=0.0), atoms=clos.prep._atoms_set0,
-        g_grid=None, g_tables=None,
-    )
-    clos.hamiltonian = NS(v_scf=jnp.zeros((4, 4, 4)), projectors=NS(position=jnp.zeros((1, 2, 3))))
-    clos.index = jnp.zeros((1, 2), dtype=jnp.int32)
-    clos.k_crys = jnp.zeros((1, 3), dtype=jnp.float64)
-    clos.plan = None
-    clos._partner = None
-    clos._couplings_is_real = True
-    clos._sharded_proj = False
-    clos.b_own = jax.device_put(jnp.zeros((4, 1, 2)), NamedSharding(mesh, P(("x", "y"), None, None)))
-    clos.c_own = jax.device_put(jnp.zeros((4, 3, 1, 1, 1, 1)), NamedSharding(mesh, P(("x", "y"), None, None, None, None, None)))
-    t_cached = jnp.ones((2,), dtype=jnp.float64)
-    c_cached = jnp.ones((2,), dtype=jnp.float64)
-    h_cached = jnp.ones((2,), dtype=jnp.float64)
-    pulls_stub = NS()
-    clos._dual_reuse = {
-        "base_key": (id(pulls_stub), 4),
-        "target_key": (0, 0),
-        "base_pulls": pulls_stub,
-        "base_row": 4,
-        "scale": 2.0,
-        "delta_qs": (),
-        "cached": (t_cached, "dense", c_cached, h_cached, True),
-        "cached_atoms_id": id(clos.prep._atoms_set0),
-        "spilled": False,
+    prep_iso.local_functions = loc_s0
+    prep_iso._local_functions_set0 = loc_s0
+    prep_iso._local_functions_set1 = loc_s0
+    prep_iso._atoms_set0 = atoms_s0
+    prep_iso._atoms_set1 = atoms_s0
+    prep_iso._keep_carrier_reuse = True
+    prep_iso._carrier_reuse = {
+        "own": NS(b=b_own), "share": NS(places=[0]), "index_host": None, "pos_host": None,
+        "counts_all": None, "alias_free": False,
     }
-    fresh_calls = []
+    monkeypatch.setattr(prep_iso, "roomy", lambda *_a, **_kw: False)
+    prep_iso.closure = Stack(prep_iso, 8, readonly_ok=True)
+    prep_iso.stored = Stack(prep_iso, 8, readonly_ok=True)
+    prep_iso.fields = jax.device_put(jnp.zeros((1, n_mu, 4), dtype=jnp.float64), NamedSharding(mesh, P(None, ("x", "y"), None)))
+    prep_iso.crystal = btc.Crystal(
+        grid=(4, 4, 4), levels=prep_iso.levels, blocks=blocks_stub,
+        hamiltonian=NS(projectors=None), atoms=atoms_s0, sets=[], atom_states=None,
+        long_waves=1.0, k_star=None, g_grid=NS(axis=0), g_tables=None,
+    )
+    prep_iso.potentials = NS(
+        crystal=prep_iso.crystal, plan=None,
+        waves=lambda _iq: (None, True), _block_units=lambda _p, _m: 1,
+    )
+    u_close_calls = []
 
-    def _spy_tfh(*_a, **_kw):
-        fresh_calls.append(1)
-        return jnp.zeros((2,)), "dense", jnp.zeros((2,)), jnp.zeros((2,)), None
+    class _ClosableU:
+        def close(self):
+            u_close_calls.append("closed")
 
-    clos._atoms_host_arrays = lambda _a: (np.zeros((1, 2), dtype=np.int32), np.zeros((1, 2, 3)), np.zeros((1, 2, 2)))
-    clos._table_and_first_half = _spy_tfh
-    clos._extract_parts_host = lambda *_a, **_kw: (np.zeros(64), np.zeros((1, 1)), np.zeros((1, 1)), np.zeros((1, 1)), 0.0)
-    clos._agrees = lambda *_a, **_kw: None
-    clos._finish_atom_backward = lambda *_a, **_kw: (np.zeros(64), np.zeros((1, 3)))
-
-    from gw import band_tail_electrons as bte
-    orb = NS(rows=jnp.zeros((1, 1, 2)), energy=np.zeros((1, 1)), real_gamma=False, pad=lambda x: x)
+    blocks_iso = NS(
+        n_bands=4, k_crys=np.zeros((1, 3), dtype=np.float64), k_of=np.zeros((2,), dtype=np.int32),
+        band_of=np.array([0, 1], dtype=np.int32), k_chunk_size=lambda _n: 1,
+        per_slot=lambda arr: arr, tables=lambda *_a, **_kw: (jnp.ones((1, 4)), None, _ClosableU()),
+        release_device_cache=lambda: None,
+    )
+    prep_iso.crystal = btc.Crystal(
+        grid=(4, 4, 4), levels=prep_iso.levels, blocks=blocks_iso,
+        hamiltonian=NS(projectors=None), atoms=atoms_s0, sets=[], atom_states=None,
+        long_waves=1.0, k_star=None, g_grid=NS(axis=0), g_tables=None,
+    )
+    ast_1 = btm.AtomStates(None, g_s1, fold_s1, c_s1, 0.0, 64, local=loc_s1)
+    stored_iso = jax.device_put(jnp.zeros((4, n_mu, n_mu), dtype=jnp.float64), face)
     with monkeypatch.context() as mp:
-        mp.setattr(bte, "closure_orbital_pull", lambda *_a, **_kw: ((jnp.zeros((1, 1, 2)), jnp.zeros((1, 1, 2))), None))
-        clos(pulls_stub, 4, orb, np.ones((1, 1)))
-    # Because row=4 uses _atoms_set1 whose id != id(_atoms_set0), stale cached tensors were freed and recomputed!
-    assert len(fresh_calls) == 1
-    assert t_cached.is_deleted() and c_cached.is_deleted() and h_cached.is_deleted()
-    clos.b_own.delete()
-    clos.c_own.delete()
+        mp.setattr(btc, "shard_atoms_and_sphere_kernels", lambda **_kw: (atoms_s1, jnp.ones((4, 1, 2, 2, 2)), ast_1, 0.0, None))
+        mp.setattr(btf, "build_orbital_sets_g", lambda *_a, **_kw: [NS(theta=jnp.zeros((1,)), constant=jnp.zeros((1,)), kernel=jnp.zeros((1,)))])
+        mp.setattr(btf, "moment_program", lambda *_a, **_kw: (lambda *_args: jax.device_put(jnp.zeros((4, n_mu, n_mu), dtype=jnp.float64), face)))
+        mp.setattr(btf, "atom_projection_program", lambda *_a, **_kw: (lambda *_args: jnp.zeros((1,))))
+        mp.setattr(btf, "atom_moments_program", lambda *_a, **_kw: (lambda m, *_args: m))
+        mp.setattr(bt, "_stored_moments", lambda *_a, **_kw: DeviceQStore(stored_iso, mesh_xy=mesh))
+        atoms_s1.index = jnp.zeros((1, n_s), dtype=jnp.int32)
+        atoms_s1.basis = jnp.zeros((1, n_s, 2), dtype=jnp.float64)
+        prep_iso.update_carriers(np.array([[-1.0, 1.0]]))
+
+    assert u_close_calls == ["closed"]
+    assert prep_iso._atoms_set0 is atoms_s0 and prep_iso._atoms_set1 is atoms_s1
+    assert prep_iso.local_functions is loc_s0 and prep_iso._local_functions_set1 is loc_s1
+    assert g_s1.is_deleted() and fold_s1.is_deleted() and c_s1.is_deleted()
+    assert not loc_s1.is_deleted()
+
+    seen_calls = []
+
+    class _IsoClosure(Closure):
+        def __call__(self, pulls, row, orbitals, weight):
+            seen_calls.append((row, self.crystal.atoms, self.local, np.asarray(self.local)[:n_own_at].copy()))
+            return (
+                jnp.zeros_like(orbitals.rows),
+                jnp.zeros_like(orbitals.rows),
+                np.zeros(64, dtype=np.float64),
+                np.zeros((1, 3), dtype=np.float64),
+            )
+
+    clos_iso = object.__new__(_IsoClosure)
+    clos_iso.prep = prep_iso
+    clos_iso.crystal = prep_iso.crystal
+    env = btm._envelope_weights(b_own)[:, None, :]
+    orig_local = clos_iso._by_atom(loc_s0 * env)
+    clos_iso.local = orig_local
+
+    orb_rows = jax.device_put(jnp.zeros((1, 4, 4), dtype=jnp.complex128), NamedSharding(mesh, pw.ROWS))
+    orb = pw.Orbitals(orb_rows, None, np.zeros((1, 4), dtype=np.float64), 0, 4)
+    outer = NS(
+        orbitals=orb,
+        open=jnp.zeros_like(orb_rows),
+        mixing=jax.device_put(jnp.zeros((1, 4, 4), dtype=jnp.complex128), face),
+    )
+    work_iso = NS(prep=prep_iso, field=NS(rest=lambda: None), closure=clos_iso)
+    back_iso = NS(add=lambda *_a, **_kw: None, mixing=None)
+    w_orb = np.ones((1, 4), dtype=np.float64)
+
+    _en_mod._outer_slope(work_iso, [], None, None, 0, outer, w_orb, back_iso, release_z=False)
+    _en_mod._outer_slope(work_iso, [], None, None, 4, outer, w_orb, back_iso, release_z=False)
+
+    assert seen_calls[0][0] == 0 and seen_calls[0][1] is atoms_s0 and seen_calls[0][2] is orig_local
+    np.testing.assert_allclose(seen_calls[0][3], np.asarray(loc_s0 * env), atol=1e-14)
+    assert seen_calls[1][0] == 4 and seen_calls[1][1] is atoms_s1 and seen_calls[1][2] is not orig_local
+    np.testing.assert_allclose(seen_calls[1][3], np.asarray(loc_s1 * env), atol=1e-14)
+    # Restored to set-0 and temporary set-1 local buffer freed after _outer_slope exits!
+    assert clos_iso.crystal.atoms is atoms_s0 and clos_iso.local is orig_local
+    assert seen_calls[1][2].is_deleted()
+    assert not orig_local.is_deleted()
+    orig_local.delete()
+    prep_iso.release()
+    assert loc_s0.is_deleted() and loc_s1.is_deleted()
 
 
 def test_8abd_p0_2_energy_pseudo_dir_no_fallback_and_missing_element_gate(tmp_path, monkeypatch):
     """8ABD P0-2: MeanField energy_pseudo_dir passes allow_fallback=False and fails closed with
     GATE forces_energy_pseudos on missing/typo directory or missing WFN element Z."""
     from gw.forces.meanfield import MeanField
+    import file_io.qe_save_reader as qe_reader
+    import gw.forces.meanfield as mf_mod
+    import psp.dft_scalars as dft_scalars
+    import psp.ionic_gspace as ionic_gspace
     import psp.pseudos as psp_pseudos
+    import psp.species as psp_species
+    import psp.vnl_ops as vnl_ops
+    from common.fft_helpers import SphereBoxPlan
 
     # Create a decoy UPF in ../qe/scf so allow_fallback=True would have silently succeeded!
     run_dir = tmp_path / "gw"
@@ -1306,12 +1402,7 @@ def test_8abd_p0_2_energy_pseudo_dir_no_fallback_and_missing_element_gate(tmp_pa
             if "only_si" in str(pseudo_dir):
                 return {"Si": NS()}, str(pseudo_dir)
             return {}, str(pseudo_dir)
-        return {"Si": NS()}, str(scf_dir)
-
-    import gw.forces.meanfield as mf_mod
-    import psp.vnl_ops as vnl_ops
-    import psp.ionic_gspace as ionic_gspace
-    from common.fft_helpers import SphereBoxPlan
+        return {"Si": NS(), "O": NS()}, str(scf_dir)
 
     mesh = Mesh(np.array(jax.devices("cpu")[:1]).reshape(1, 1), ("x", "y"))
     grid = (4, 4, 4)
@@ -1329,25 +1420,26 @@ def test_8abd_p0_2_energy_pseudo_dir_no_fallback_and_missing_element_gate(tmp_pa
         occupied=NS(rows=jnp.zeros((1, 1, 2), dtype=jnp.complex128), energy=np.zeros((1, 1)), real_gamma=False),
         spheres=spheres,
     )
-    cache = NS(
-        species_list=[], slab=False,
-        setup=NS(nspinor=1, total_R=1, Gp_table=None, atom_tau=np.zeros((2, 3))),
-        rho_host=np.zeros(grid), has_core=True, core_host=None, core_g_host=None, v_loc_host=np.zeros(grid),
-    )
+    blocks_stub = NS(k_chunk_size=lambda: 1, release_device_cache=lambda: None)
 
     def _run_with_dir(ep_dir: str):
         cfg = NS(input_dir=str(run_dir), head=NS(correction="off"), forces=NS(energy_pseudos=ep_dir), nlcc=False)
         prep = NS(
-            wfn=wfn, config=cfg, mesh=mesh, g_s=2.0, _ground_cache=cache,
-            crystal=NS(grid=grid, hamiltonian=NS(v_scf=jnp.zeros(grid), g_cart=None)),
-            levels=NS(top_ry=0.0),
+            wfn=wfn, config=cfg, mesh=mesh, g_s=2.0, meta=NS(sys_dim=3),
+            crystal=NS(grid=grid, blocks=blocks_stub, hamiltonian=NS(v_scf=jnp.zeros(grid), g_cart=None)),
+            levels=NS(top_ry=0.0, scf_occupation=np.ones((1, 1))),
         )
         return MeanField(prep, stored)
 
     with monkeypatch.context() as mp:
         mp.setattr(psp_pseudos, "load_pseudopotentials_agreed", _spy_load)
+        mp.setattr(psp_species, "extract_species", lambda _p: [])
+        mp.setattr(qe_reader, "dft_sys_dim", lambda _w, fallback=3: fallback)
+        mp.setattr(dft_scalars, "spin_degeneracy_factor", lambda _w: 2.0)
+        mp.setattr(vnl_ops, "build_vnl_setup", lambda *_a, **_kw: NS(nspinor=1, total_R=1, Gp_table=None, atom_tau=np.zeros((2, 3))))
         mp.setattr(vnl_ops, "build_vnl_streaming_pack", lambda *_a, **_kw: None)
         mp.setattr(mf_mod, "_grid_programs", lambda *_a, **_kw: (None, None, None))
+        mp.setattr(mf_mod, "_compute_density_via_qsgw", lambda *_a, **_kw: jnp.zeros(grid))
         mp.setattr(SphereBoxPlan, "from_gvecs_with_index", staticmethod(lambda *_a, **_kw: (NS(), np.zeros((1, 2), dtype=np.int32))))
         mp.setattr(ionic_gspace, "build_ionic_and_core", lambda *_a, **_kw: (np.zeros(grid), None, None))
 
@@ -1688,10 +1780,11 @@ def test_8abd_p1_7_and_p2_5_single_window_load_and_states_bounds(cpu_mesh_2x2, m
     rows_arr.delete()
 
 
-def test_p0_2_p0_3_p0_5_dynamic_session_upfront_8_rows_and_dual_reuse_atoms_gate(cpu_mesh_2x2, tmp_path, monkeypatch):
+def test_p0_2_p0_3_p0_5_dynamic_session_upfront_8_rows_and_set_atoms_isolation(cpu_mesh_2x2, tmp_path, monkeypatch):
     """P0-2/P0-3/P0-5: ForceSession(specs=(), rpa=True, allow_dynamic_states=True) allocates 8 rows upfront
-    for closure/stored and runs run_rpa() -> run_state(is_first=False); rpa_and_carrier_energies skips
-    register_dual_reuse when _atoms_set0 is not _atoms_set1."""
+    for closure/stored and runs run_rpa() -> run_state(is_first=False); rpa_and_carrier_energies isolates
+    set-0 (row=0) vs set-1 (row=4) atoms on Closure."""
+    from dataclasses import replace as _dc_replace
     from tests.unit.test_unit_band_tail_forces_handoff import (
         _build_exact_insulator_bundle,
         _make_config,
@@ -1773,15 +1866,11 @@ def test_p0_2_p0_3_p0_5_dynamic_session_upfront_8_rows_and_dual_reuse_atoms_gate
     class _MinClosure:
         def __init__(self, prep, *_a, **_kw):
             self.prep = prep
-            self.dual_registrations = 0
+            self.crystal = prep.crystal
+            self.seen_atoms: list[tuple[int, object]] = []
 
-        def register_dual_reuse(self, *_a, **_kw):
-            self.dual_registrations += 1
-
-        def clear_dual_reuse(self):
-            pass
-
-        def __call__(self, _pulls, _row, orbitals, _weight):
+        def __call__(self, _pulls, row, orbitals, _weight):
+            self.seen_atoms.append((row, self.crystal.atoms))
             return jnp.zeros_like(orbitals.rows), jnp.zeros_like(orbitals.rows), np.zeros(n_r), np.zeros((2, 3))
 
         def release(self):
@@ -1811,10 +1900,13 @@ def test_p0_2_p0_3_p0_5_dynamic_session_upfront_8_rows_and_dual_reuse_atoms_gate
             assert id(sess.prep.stored) == stored_id_before
             assert sess.work.chi.parts[1] is sess.prep.stored
 
-            # P0-5: when _atoms_set0 is not _atoms_set1, rpa_and_carrier_energies MUST NOT register dual reuse!
-            sess.prep._atoms_set0 = NS(a=0)
-            sess.prep._atoms_set1 = NS(a=1)
-            sess.work.closure.dual_registrations = 0
+            # P0-2: when _atoms_set0 is not _atoms_set1, _outer_slope isolates set-0 (row=0) vs set-1 (row=4).
+            a0, a1 = NS(a=0), NS(a=1)
+            sess.prep._atoms_set0 = a0
+            sess.prep._atoms_set1 = a1
+            sess.work.closure.crystal = _dc_replace(sess.work.closure.crystal, atoms=a0)
+            sess.work.closure.seen_atoms.clear()
             forces_energies.rpa_and_carrier_energies(sess.work, broadening=0.02)
-            assert sess.work.closure.dual_registrations == 0
+            assert sess.work.closure.seen_atoms == [(0, a0), (0, a0), (4, a1)]
+            assert sess.work.closure.crystal.atoms is a0
     fx.v_op.values.delete()

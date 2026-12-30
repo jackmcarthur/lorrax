@@ -394,7 +394,7 @@ def test_w_band_tail_left_out_warning_is_aggregated_across_groups(tmp_path, monk
     monkeypatch.setattr(band_tail, "Potentials", _FakePotentials)
     monkeypatch.setattr(band_tail.algebra, "group_width", lambda *_a, **_k: 1)
 
-    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all):
+    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all, tables_done=None):
         tail.receipt["weakest"] = 1.0
         left_out_all.extend(int(iq) for iq in rows)
         tail._v_screen_store.put_device(rows.start, v_arr[rows.start:rows.stop], delete=False)
@@ -1252,7 +1252,8 @@ def test_band_tail_host_hold_and_stage2_acc_cleanup(tmp_path, monkeypatch):
     res_store2.release()
 
     # 2. finish_band_tail accounts for acc in _remaining_hbm and releases acc on exception.
-    acc_leaf = jax.device_put(jnp.zeros((1, 106, 8), dtype=jnp.float64), NamedSharding(mesh, P(("x", "y"))))
+    from contextlib import nullcontext
+    acc_leaf = jax.device_put(jnp.zeros((1, 101, 8), dtype=jnp.float64), NamedSharding(mesh, P(("x", "y"))))
     op = QirrOperator.whole_zone(np.zeros((1, 2, 2), dtype=np.complex128))
     wedge_no_vals = op.with_values(np.zeros((1, 2, 2), dtype=np.complex128))
     import dataclasses
@@ -1265,9 +1266,11 @@ def test_band_tail_host_hold_and_stage2_acc_cleanup(tmp_path, monkeypatch):
         return orig_rem(m, *res, extra_bytes=extra_bytes)
 
     monkeypatch.setattr(band_tail, "_remaining_hbm", _spy_rem)
+    monkeypatch.setattr("file_io.tangential_store.validate_tangential_model", lambda *_a, **_k: {})
+    monkeypatch.setattr("file_io.tangential_store.open_tangential_model", lambda *_a, **_k: nullcontext(NS()))
     monkeypatch.setattr(
-        "file_io.tangential_store.validate_tangential_model",
-        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("validate boom")),
+        "gw.band_tail_electrons.internal_electron_sigma",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("sigma boom")),
     )
     crystal_released = []
     tail2 = band_tail.BandTail(
@@ -1281,12 +1284,12 @@ def test_band_tail_host_hold_and_stage2_acc_cleanup(tmp_path, monkeypatch):
         potentials=NS(empty_pull=lambda: (acc_leaf,), close=lambda: None),
     )
     meta = NS(mu_basis=NS(n_packed=2), tangential_capacity=None)
-    with pytest.raises(RuntimeError, match="validate boom"):
+    with pytest.raises(RuntimeError, match="sigma boom"):
         band_tail.finish_band_tail(
             tail2, {"path": "fake.h5", "identity": {}}, wfns=None, meta=meta,
             config=None, sym=None, mesh_xy=mesh,
         )
-    assert seen_extra == [float(106 * 8 * 8)]
+    assert seen_extra[0] == float(band_tail.BAND_TAIL_ACC_FIELDS * 8 * int(np.prod((4, 4, 4))))
     assert acc_leaf.is_deleted() is True
     assert crystal_released == [True]
     assert holds[-1] == ("band tail", 0.0)
@@ -1335,7 +1338,7 @@ def test_build_band_tail_prices_planned_v_store_host_bytes(tmp_path, monkeypatch
         lambda b, _m: seen_proposed.append(float(b)) or False,
     )
 
-    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all):
+    def _fake_first(rows, tail, _f, _c, _s, _l, _m, _sym, _lap, *, whole, left_out_all, tables_done=None):
         tail.receipt["weakest"] = 0.9
         tail._v_screen_store.put_device(rows.start, v_arr[rows.start:rows.stop], delete=False)
         return band_tail._Group(rows)
