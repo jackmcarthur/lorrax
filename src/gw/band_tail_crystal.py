@@ -48,8 +48,10 @@ _HAMILTONIAN_TOL = 0.01
 #: Mean ``|<H - eps>|`` per occupied state (Ry) from which on the user is told that the orbitals do not
 #: belong to the density behind their energies: GW takes its Hartree potential from the orbitals.
 _START_TOL_RY = 2.0e-3
-#: Relative weight the per-atom bases of the nonlocal kernels may drop.
-_KERNEL_TOL = 1.0e-3
+#: What the atoms' own functions may drop: relative size in the nonlocal kernels, weight in the orbitals behind them.
+#: With 1e-3 the levels of GaAs are off by 0.7 meV (rms), 3 meV at most, and two choices of these functions
+#: agree above the semicore states only from 1e-5 on.
+_KERNEL_TOL = 1.0e-5
 #: External states within this distance of the gap shape the trial functions.
 TRIAL_WINDOW_EV = 10.0
 #: The projectors are switched off smoothly between this fraction of the density cutoff

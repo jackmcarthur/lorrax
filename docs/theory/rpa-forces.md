@@ -328,7 +328,7 @@ GEMM batches. With both legs in the basis of the band tail the
 $E_c$ force is off by 51 % in GaAs, where the projectors hold the Ga 3d shell, and by 2.8 % in silicon.
 
 A moment is off by about the orbital weight that the basis drops, its derivative by the square root of that weight.
-So the forces let the basis drop $10^{-5}$ (`preparation._KERNEL_TOL`), where the band tail of $W$ allows $10^{-3}$.
+So the basis may drop only $10^{-5}$ (`preparation._KERNEL_TOL`), as in the band tail of $W$.
 The value that JAX differentiates and the one the energy is made of come from two programs. They agree to about
 $10^{-7}$, and the run refuses above 1 % (`GATE forces_closure`).
 

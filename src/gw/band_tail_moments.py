@@ -975,9 +975,9 @@ def nonlocal_powers(z, cells, coupling, v_loc, *, cart, index, t=None, z_is_real
 # Sphere kernel basis compression (per-atom & fused Wyckoff)
 # ---------------------------------------------------------------------------
 
-# Sizes of the per-atom program: (local functions, probes, max basis rank).  First tier
+# Sizes of the program for atoms related by symmetry: (local functions, probes, max basis rank).  First tier
 # reaching tolerance on every rank wins.
-_SIZES = ((40, 64, 192), (80, 128, 384), (160, 256, 768))
+_SIZES = ((40, 64, 192), (80, 128, 384), (160, 256, 768), (320, 512, 1536), (640, 512, 1536))
 #: Oversampling probes added per operator for range-finder stability.
 _PROBE_OVERSAMPLE = 16
 #: Independent test probes used to verify the kernel range residual.
@@ -1838,8 +1838,8 @@ def _check_tier_saturation(converged: bool, need: int, max_rank: int, k_err: flo
             f"need={need}/{max_rank} (probe residual {k_err:.2e}, orbital weight left out "
             f"{left_out:.2e}); want: rank strictly below {max_rank} and probe residual <= "
             f"{10.0 * tol:g}; why: the fixed per-atom basis cap is too small to represent "
-            "the nonlocal kernels accurately; fix: add a larger tier to "
-            "band_tail_moments._SIZES or set w_band_tail = false.")
+            "the nonlocal kernels accurately; fix: add a larger number to "
+            "band_tail_moments._COLUMNS (_SIZES for a wedge of k points) or set w_band_tail = false.")
 
 
 class _OwnValues:

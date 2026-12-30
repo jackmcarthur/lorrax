@@ -1624,6 +1624,8 @@ def build_band_tail(wfns, wfn, meta, config, *, sym, V_q, zeta_source, mesh_xy,
                 with timing.section("band_tail.orbitals", announce=True, label="band tail: orbital tables"):
                     crystal = build_crystal(
                         wfn, meta, config, levels, mesh_xy=mesh_xy, receipt=receipt, sym=sym)
+                    if crystal.atom_states is not None:         # only the forces need the local functions themselves
+                        crystal.atom_states = dataclasses.replace(crystal.atom_states, local=None)
                     lap("orbital tables")
             else:
                 receipt.update(prebuilt.receipt)
