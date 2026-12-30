@@ -160,7 +160,7 @@ def _over_panels(rows, p: int, width: int, n_panel: int, multiply, out, left=Non
     A panel is multiplied while the next one changes sides and the one after it is gathered.  Both factors are gathered
     at once: the scheduler hides two transfers behind a product, and between nodes the exchange takes as long as one.
     """
-    from lxkit import to_transpose_partner
+    from common.collectives import to_transpose_partner
     n_g, m = int(rows.shape[-1]), 0 if left is None else int(left.shape[0])
 
     def gathered(j):
