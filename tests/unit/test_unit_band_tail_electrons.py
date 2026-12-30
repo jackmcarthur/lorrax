@@ -733,28 +733,15 @@ def test_arch_pg_pulled_g_and_values_from_g_closure_parity(
     n_ext = max(1, levels.energy.shape[1] - 2)                          # test n_external < n_bands!
 
     # Independent single-device R-space reference (pull_block + pulled_tables + constant fold).
+    from tests.unit._band_tail_ref import reference_pull_and_fold
     atoms_ref = btf.Atoms(
         ham_rep.projectors.index, ham_rep.projectors.position, bas.basis, ham_rep.projectors.cover)
     waves_j = jax.tree.map(lambda a: None if a is None else jnp.asarray(a), waves_np)
     y_mat = np.einsum("kmn,ng->kmg", np.conj(s_mat), f_field)
-    tab_u, con_u, ker_u = btf.pulled_tables(btf.pull_block(
-        btf.empty_pull(prob.n_r, atoms_ref), jnp.asarray(y_mat), jnp.asarray(f_field),
-        waves_j, atoms_ref, plan))
-    first_box = np.asarray(btf._first_on_box(prob.grid, ham_rep.g_cart))
-    c_lp = np.asarray(btf._low_pass(con_u, prob.grid, ham_rep.g_cart, 1.5))
-    tab_ref = np.asarray(tab_u, dtype=np.float64).copy()
-    for e_i in range(2):
-        tab_ref[e_i, 0, 1] += c_lp[e_i, 0]
-        for col, ci in ((1, 1), (5, 2)):
-            cg = np.fft.fftn(c_lp[e_i, ci].reshape(*prob.grid), axes=(-3, -2, -1))
-            tab_ref[e_i, :, col] += np.fft.ifftn(first_box * cg[None], axes=(-3, -2, -1)).real.reshape(
-                btm.N_LEFT, prob.n_r)
-    bas_np, idx_np = np.asarray(bas.basis), np.asarray(ham_rep.projectors.index)
-    a_c = prob.n_r * np.einsum("asr,epas->epar", bas_np, c_lp[:, :, idx_np])
-    one_c = np.einsum("epar,aq->eparq", a_c, np.sum(bas_np, axis=1))
-    ker_ref = np.asarray(ker_u, dtype=np.float64) + 0.5 * (one_c + np.swapaxes(one_c, -1, -2))
-    tab_eval = jnp.asarray(tab_ref)
-    ker_eval = jnp.asarray(ker_ref)
+    tab_eval, ker_eval = reference_pull_and_fold(
+        jnp.asarray(y_mat), jnp.asarray(f_field), waves_j, atoms_ref, plan,
+        ham_rep.g_cart, grid=prob.grid, long_waves=1.5)
+    bas_np = np.asarray(bas.basis)
     if k_star is not None and k_star.needs_spatial_sym:
         from symmetry_maps import symmetrize_band_tail_pull
         tab_eval = symmetrize_band_tail_pull(tab_eval, k_star.sym, prob.grid)

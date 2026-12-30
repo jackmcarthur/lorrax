@@ -1162,7 +1162,11 @@ def test_arch_pg_sharded_projectors_k_streaming_and_slim_crystal_lifecycle(
     b_ref = load_orbital_blocks(wfn_m, energy_m, mesh=cpu_mesh_1x1, grid=grid_m, per_orbital_bytes=1.0)
     b_sh = load_orbital_blocks(wfn_m, energy_m, mesh=cpu_mesh_2x2, grid=grid_m, per_orbital_bytes=1.0)
     th_ref, sp_ref, u_ref = b_ref.tables([occ_m], ham_rep, n_at_padded=n_at)
-    pull_r = jnp.asarray(rng.standard_normal((2, btm.N_LEFT, btm.N_ORB, n_r_m)))
+    # Physical pull table structure: value col 15 == -0.5*(col9+col12+col14), slope cols >= 5 == 0.
+    pull_np = rng.standard_normal((2, btm.N_LEFT, btm.N_ORB, n_r_m))
+    pull_np[0, :, 15] = -0.5 * (pull_np[0, :, 9] + pull_np[0, :, 12] + pull_np[0, :, 14])
+    pull_np[1, :, btm.N_LEFT:] = 0.0
+    pull_r = jnp.asarray(pull_np)
     val_ref = b_ref.values(pull_r, ham_rep)
 
     for cap_proj in (64 << 20, 1):
