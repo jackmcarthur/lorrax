@@ -316,10 +316,14 @@ def _gather_trial_block(X):
     axes, R one) and carries no ζ axis at all, so gathering IT — once per
     block, never per trial — keeps both ζ legs stationary in every encode.
     Per rank this holds ``b·c·v·nk·16`` bytes (Si 836c at P4: 49 KB per
-    trial), the one replicated operand of the W term.
+    trial), the one replicated operand of the W term.  Both collectives gather
+    along leading ``axis=0`` to avoid non-leading-axis layout temporaries.
     """
-    return lax.all_gather(lax.all_gather(X, "y", axis=2, tiled=True),
-                          "x", axis=1, tiled=True)
+    # (b, c_loc, v_loc, nk) -> (v_loc, b, c_loc, nk) -> (v, b, c_loc, nk)
+    x_v = lax.all_gather(jnp.moveaxis(X, 2, 0), "y", axis=0, tiled=True)
+    # (v, b, c_loc, nk) -> (c_loc, v, b, nk) -> (c, v, b, nk) -> (b, c, v, nk)
+    x_cv = lax.all_gather(jnp.moveaxis(x_v, 2, 0), "x", axis=0, tiled=True)
+    return jnp.transpose(x_cv, (2, 0, 1, 3))
 
 
 def _scatter_trial_block(WX, mesh_xy):
@@ -2204,6 +2208,8 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
     def _wrap(jitted, w_idx):
         return _BseApplier(jitted, mesh_xy, w_idx) if include_W else jitted
 
+    from distrib_la import cuda_lhs_jit
+
     if not coupling:
         def _matvec(X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, eps_c, eps_v, W_R, V_q0, *extra):
             return _apply(X, None, None, psi_c_X, None, None, psi_v_Y,
@@ -2214,7 +2220,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
         sh_v_xy = NamedSharding(mesh_xy, P(None, "y", None, "x"))
         in_sh = (sh.X, sh.psi_x, sh.psi_y, sh_c_yx, sh_v_xy,
                  sh.eps, sh.eps, sh.W, sh.V) + head + occ
-        return _wrap(jax.jit(_matvec, in_shardings=in_sh, out_shardings=sh.X), 7)
+        return _wrap(cuda_lhs_jit(mesh_xy, _matvec, in_shardings=in_sh, out_shardings=sh.X), 7)
 
     operands = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.eps, sh.W, sh.V)
     if partner:
@@ -2225,7 +2231,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
                           psi_c_A_Y, psi_v_A_X, psi_v_B_Y, *_tail(extra))
 
         in_sh = (sh.X, sh.X, rep) + operands + (sh.psi_y, sh.psi_x, sh.psi_y) + head + occ
-        return _wrap(jax.jit(_couple, in_shardings=in_sh, out_shardings=sh.X), 9)
+        return _wrap(cuda_lhs_jit(mesh_xy, _couple, in_shardings=in_sh, out_shardings=sh.X), 9)
 
     def _pair(X, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, *extra):
         return _apply(X, None, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
@@ -2233,7 +2239,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
                       None, None, None, *_tail(extra))
 
     in_sh = (sh.X, rep) + operands + head + occ
-    return _wrap(jax.jit(_pair, in_shardings=in_sh, out_shardings=sh.X), 8)
+    return _wrap(cuda_lhs_jit(mesh_xy, _pair, in_shardings=in_sh, out_shardings=sh.X), 8)
 
 
 def make_w_term(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *,

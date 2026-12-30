@@ -3053,10 +3053,12 @@ def _fractional_pair_scan_face(
             _, acc_next = jax.lax.scan(_over_q, None, (acc_in, kmq_rows), unroll=1)
             return acc_next, None
 
-        acc_out, _ = jax.lax.scan(_inner, acc, jnp.arange(nt_unocc, dtype=jnp.int32), unroll=1)
+        unocc_sched = jax.lax.optimization_barrier(jnp.arange(nt_unocc, dtype=jnp.int32))
+        acc_out, _ = jax.lax.scan(_inner, acc, unocc_sched, unroll=1)
         return acc_out, None
 
-    chi_qz, _ = jax.lax.scan(_outer, zero, jnp.arange(nt_occ, dtype=jnp.int32), unroll=1)
+    occ_sched = jax.lax.optimization_barrier(jnp.arange(nt_occ, dtype=jnp.int32))
+    chi_qz, _ = jax.lax.scan(_outer, zero, occ_sched, unroll=1)
     return jnp.swapaxes(chi_qz, 0, 1) / jnp.sqrt(jnp.asarray(nk, jnp.float64))
 
 
@@ -3148,12 +3150,19 @@ def _get_chi_fractional_q_kernel_face(
             k_unfold_plan=k_unfold_plan, ordered=ordered,
             left_is_nmu=left_is_nmu, across_perm=across_perm)
 
+    from distrib_la import cuda_lhs_jit
     in_specs = (PSI_NMU_SPEC if left_is_nmu else PSI_MUN_SPEC, PSI_NMU_SPEC,
                 P(None, None), P(None, None),
                 P(None, None), P(None)) + (() if k_unfold_plan is None else _PARENT_UNFOLD_SPECS)
-    kernel = jax.jit(shard_map(
-        _local, mesh=mesh_xy, in_specs=in_specs,
-        out_specs=P(None, None, "x", "y"), check_vma=False))
+    out_spec = P(None, None, "x", "y")
+    kernel = cuda_lhs_jit(
+        mesh_xy,
+        shard_map(
+            _local, mesh=mesh_xy, in_specs=in_specs,
+            out_specs=out_spec, check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh_xy, out_spec),
+    )
     if key is not None:
         _chi_minimax_kernel_cache[key] = kernel
         _register_plan_eviction(live_plans, _chi_minimax_kernel_cache, key)

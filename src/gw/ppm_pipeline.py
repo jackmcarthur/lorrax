@@ -190,6 +190,15 @@ def release_la_workspace(mesh_xy) -> None:
 release_cusolvermp_workspace = release_la_workspace
 
 
+def _copy_arr(a):
+    if a is None:
+        return None
+    if isinstance(a, jax.Array):
+        from lxkit import device_copy
+        return device_copy(a)
+    return jnp.copy(a)
+
+
 def publish_window_hf_reference(kin_ion, sigma_result, static_head, meta, band_slices):
     """Capture the already computed one-shot HF matrices for TD snapshots.
 
@@ -204,8 +213,8 @@ def publish_window_hf_reference(kin_ion, sigma_result, static_head, meta, band_s
     if sigma_result.hartree_omitted:
         raise ValueError("GATE td_snapshot_hf_reference: source omitted its Hartree matrix")
     reference = dict(
-        kin_ion_ry=jnp.copy(kin_ion), hartree_ry=jnp.copy(sigma_result.v_h_kij_ry),
-        exchange_ry=jnp.copy(sigma_result.sigma_x_kij_ry),
+        kin_ion_ry=_copy_arr(kin_ion), hartree_ry=_copy_arr(sigma_result.v_h_kij_ry),
+        exchange_ry=_copy_arr(sigma_result.sigma_x_kij_ry),
         band_start=int(band_slices.b0), band_stop=int(band_slices.b3),
         bare_head_coefficient_ry=(0.0 if static_head is None else
             float(np.real(static_head.vc0)) / (float(meta.cell_volume) * int(meta.nk_tot))),
@@ -214,7 +223,8 @@ def publish_window_hf_reference(kin_ion, sigma_result, static_head, meta, band_s
 
 
 def _copy_device(tree):
-    return jax.tree.map(lambda a: jnp.copy(a) if isinstance(a, jax.Array) else a, tree)
+    from lxkit import device_copy
+    return jax.tree.map(lambda a: device_copy(a) if isinstance(a, jax.Array) else a, tree)
 
 
 def ensure_window_source_psi_mun(wfns):
@@ -263,7 +273,7 @@ def publish_window_source(**fields):
         return
     wanted = any(obs.screening for obs in _WINDOW_SOURCE_OBSERVERS)
     fields = {k: v for k, v in fields.items() if wanted or k not in _SCREENING_FIELDS}
-    copy = lambda a: None if a is None else jnp.copy(a)
+    copy = _copy_arr
     poles = fields.get("poles")
     if poles is not None:
         if getattr(poles, "host_staged", False) or getattr(poles, "disk_pole_store", None) is not None:
@@ -293,9 +303,9 @@ def publish_window_source(**fields):
         inputs = dict(fields["screening_inputs"])
         V = inputs["V_q"]                       # a jax.Array or a q-wedge operator over one
         if isinstance(V, jax.Array):
-            V = jnp.copy(V)
+            V = _copy_arr(V)
         elif dataclasses.is_dataclass(V) and isinstance(getattr(V, "values", None), jax.Array):
-            V = dataclasses.replace(V, values=jnp.copy(V.values))
+            V = dataclasses.replace(V, values=_copy_arr(V.values))
         inputs.update(wfns=_copy_device(inputs["wfns"]), V_q=V)
         fields["screening_inputs"] = inputs
     for obs in _WINDOW_SOURCE_OBSERVERS:
@@ -1437,7 +1447,7 @@ def compute_ppm_sigma_pipeline(
             )
             if any(obs.screening for obs in _WINDOW_SOURCE_OBSERVERS):
                 screening_source = dict(fit_plan=fit_plan, W_supports=(
-                    jnp.copy(fit_inputs[0]), jnp.copy(fit_inputs[1])))
+                    _copy_arr(fit_inputs[0]), _copy_arr(fit_inputs[1])))
             del fit_inputs, fit_plan, W0_op, Wp_op, V_op, _release_v_once
             if not _v_released:
                 _maybe_release_v_after_fit()

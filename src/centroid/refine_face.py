@@ -1350,8 +1350,19 @@ def _mesh_ops(mesh) -> dict:
         axes, n_dev, rep, f_xy = tuple(mesh.axis_names), int(mesh.devices.size), NamedSharding(mesh, P()), NamedSharding(mesh, P(None, "x", "y"))
         x_sp = P(None, None, None, axes)
         _fin = lambda a: jnp.all(lax.all_gather(jnp.all(jnp.isfinite(a)), axes, axis=0, tiled=False)) if n_dev > 1 else jnp.all(jnp.isfinite(a))
+        from lxkit import device_copy
+        as_face = jax.jit(lambda a: a, out_shardings=f_xy)
+
+        def _copy_face(a):
+            if isinstance(a, jax.Array) and not isinstance(a, jax.core.Tracer):
+                sh = getattr(a, "sharding", None)
+                if sh is not None and sh.is_equivalent_to(f_xy, a.ndim):
+                    return device_copy(a)
+                return device_copy(as_face(a))
+            return as_face(jnp.copy(a))
+
         return dict(
-            as_face=jax.jit(lambda a: a, out_shardings=f_xy), copy_face=jax.jit(jnp.copy, out_shardings=f_xy),
+            as_face=as_face, copy_face=_copy_face,
             join_q=jax.jit(lambda *p: jnp.concatenate(p, axis=0), out_shardings=rep),
             gx_zeros=jax.jit(shard_map(jnp.zeros_like, mesh=mesh, in_specs=x_sp, out_specs=x_sp, check_vma=False)),
             gx_add=jax.jit(shard_map(lambda acc, p: acc + p, mesh=mesh, in_specs=(x_sp, x_sp), out_specs=x_sp, check_vma=False), donate_argnums=(0,)),

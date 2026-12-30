@@ -3331,9 +3331,26 @@ def dyson_close_tile(
     room = int(room_bytes) if room_bytes is not None else memory.room(bucketed=False)
     available = room_or_exhausted(room, stage="BSE ring-lift close",
                                  priced_bytes=max(0, budget-room), available_bytes=budget)
-    linear = plan("solve_lu", mesh, backend="distributed", n=n,
-                  batched_route="auto", budget_bytes=available,
-                  cpu_absent_fallback=True)
+    import inspect as _inspect
+    _plan_params = _inspect.signature(plan).parameters
+    _plan_accepts_nb = (
+        "nb" in _plan_params
+        or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _plan_params.values())
+    )
+    if _plan_accepts_nb:
+        linear = plan("solve_lu", mesh, backend="distributed", n=n,
+                      batched_route="auto", budget_bytes=available,
+                      cpu_absent_fallback=True, nb=1)
+    else:
+        from distrib_la import mesh_platform as _mesh_platform
+        _req_be = (
+            resolve_backend("solve_lu", "distributed", mesh, n=n, room=available, nb=1)
+            if str(_mesh_platform(mesh) or "").strip().upper() in ("CUDA", "ROCM")
+            else "distributed"
+        )
+        linear = plan("solve_lu", mesh, backend=_req_be, n=n,
+                      batched_route="auto", budget_bytes=available,
+                      cpu_absent_fallback=True)
     operands = (T, V_q0) if slope_arg is None else (T, V_q0, slope_arg)
     abstract = jax.ShapeDtypeStruct((1, n, n), T.dtype)
     held = {}

@@ -1888,7 +1888,8 @@ def batched_distributed_solve_lu(
         _JIT_CACHE[key] = cached
 
     if donate and _shares_buffer(A, B):
-        B = B.copy()
+        from lxkit import device_copy
+        B = device_copy(B)
 
     if use_rm_donated:
         if staged_pad:

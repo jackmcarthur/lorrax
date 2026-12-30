@@ -38,7 +38,6 @@ _RULE_52B_RATCHET: dict[str, int] = {
     "services/symmetry_maps/src/symmetry_maps/qgrid_trs.py": 2,
     "services/symmetry_maps/src/symmetry_maps/unfold_load.py": 4,
     "src/bse/bse_ring_comm.py": 4,
-    "src/bse/bse_stack_matvec.py": 2,
     "src/bse/w_ladder.py": 1,
     "src/common/contract_bands.py": 1,
     "src/common/wfn_transforms.py": 2,
@@ -47,7 +46,6 @@ _RULE_52B_RATCHET: dict[str, int] = {
     "src/gw/minimax_screening.py": 2,
     "src/gw/qsgw_density.py": 3,
     "src/gw/tangential_directions.py": 1,
-    "src/isdf/zeta_mubatch.py": 3,
 }
 
 _DIAG_AXIS_NAMES = frozenset({"rx", "ry", "px", "py", "ix", "iy"})

@@ -6283,9 +6283,14 @@ def metal_static_gamma_body(W_gamma, response, *, meta, config, mesh: Mesh):
         raise ValueError("GATE metal_static_body: a metal static row needs its "
                          "static intraband block (IterationHeadResponse.static_chi_fs)")
     from gw.w_isdf import solve_w
+    from lxkit import device_copy
     # solve_w donates its chi operand; the response keeps its own block.
-    return solve_w(W_gamma, jnp.array(response.static_chi_fs, copy=True), meta, mesh,
-                   pref=1.0)
+    chi_fs = (
+        device_copy(response.static_chi_fs)
+        if isinstance(response.static_chi_fs, jax.Array)
+        else jnp.array(response.static_chi_fs, copy=True)
+    )
+    return solve_w(W_gamma, chi_fs, meta, mesh, pref=1.0)
 
 
 def static_fermi_surface_swap(response, wfns, occupation_state, *, meta, mesh: Mesh):

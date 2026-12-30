@@ -80,13 +80,8 @@ def pad_face_q(arr, target_b: int, mesh_xy, *, mode: str = "zero"):
     return q_store.pad_q_array(arr, target_b, mesh_xy, mode=mode)
 
 
-def _copy_face_q_program(mesh_xy, replicated: bool = False):
-    spec = P() if replicated else _FACE_SPEC
-    return q_store._copy_q_program(mesh_xy, spec)
-
-
 def copy_face_q(arr, mesh_xy):
-    """Cached zero-comm sharded copy of a face-q array on ``P(None, 'x', 'y')``."""
+    """Zero-compile sharded copy of a face-q array along its current sharding."""
     return q_store.copy_q_array(arr, mesh_xy)
 
 

@@ -126,6 +126,7 @@ def _make_q_tile_kernel(mesh_xy: Mesh, n_rmu_L: int, n_rmu_R: int,
     if hit is not None:
         return hit
 
+    from distrib_la import cuda_lhs_jit
     from jax import shard_map
     from lxkit import mark_varying
 
@@ -165,8 +166,9 @@ def _make_q_tile_kernel(mesh_xy: Mesh, n_rmu_L: int, n_rmu_R: int,
         V0 = mark_varying(jnp.zeros((n_rmu_L // p_x, n_rmu_R // p_y),
                                     dtype=face_L.dtype), ('x', 'y'))
 
-        # V[μ,ν] += conj(L_panel) · v · R_panelᵀ, one G panel per step.
-        def _g_chunk_body(V_carry, i):
+        # V[μ,ν] += conj(L_panel) · v · R_panelᵀ, one G panel per step with
+        # 1-step panel prefetch so CUDA LHS overlaps gather(k+1) behind GEMM(k).
+        def _gather_panel(i):
             done = i * g_chunk
             start = jnp.minimum(done, last_start)
             L_panel = jax.lax.all_gather(
@@ -179,27 +181,47 @@ def _make_q_tile_kernel(mesh_xy: Mesh, n_rmu_L: int, n_rmu_R: int,
                 v_q, start, g_chunk, axis=0)            # (g_chunk,)
             v_chunk = jnp.where(start + col >= done, v_chunk,
                                 jnp.zeros_like(v_chunk))
-            L_w = jnp.conj(L_panel) * v_chunk[None, :]
-            return V_carry + L_w @ R_panel.T, None
+            return L_panel, R_panel, v_chunk
 
-        if active_chunks is not None and len(active_chunks) == 0:
-            return V0
-        chunk_sched = (
-            jnp.arange(n_chunks, dtype=jnp.int32)
-            if active_chunks is None
-            else jnp.asarray(active_chunks, dtype=jnp.int32)
-        )
-        V_blk, _ = jax.lax.scan(
-            _g_chunk_body, V0, chunk_sched,
+        def _acc_panel(V_carry, panel):
+            L_panel, R_panel, v_chunk = panel
+            L_w = jnp.conj(L_panel) * v_chunk[None, :]
+            return V_carry + L_w @ R_panel.T
+
+        if active_chunks is not None:
+            n_steps = len(active_chunks)
+            if n_steps == 0:
+                return V0
+            chunk_sched = jnp.asarray(active_chunks, dtype=jnp.int32)
+        else:
+            n_steps = n_chunks
+            if n_steps == 0:
+                return V0
+            chunk_sched = jnp.arange(n_chunks, dtype=jnp.int32)
+
+        if n_steps == 1:
+            return _acc_panel(V0, _gather_panel(chunk_sched[0]))
+
+        p0 = _gather_panel(chunk_sched[0])
+        next_sched = jax.lax.optimization_barrier(chunk_sched[1:])
+
+        def _g_chunk_body(carry, i_next):
+            V_carry, cur_panel = carry
+            V_carry, i_next_b = jax.lax.optimization_barrier((V_carry, i_next))
+            ahead = _gather_panel(i_next_b)
+            return (_acc_panel(V_carry, cur_panel), ahead), None
+
+        (V_blk, last_panel), _ = jax.lax.scan(
+            _g_chunk_body, (V0, p0), next_sched,
             unroll=1)
-        return V_blk
+        return _acc_panel(V_blk, last_panel)
 
     panel_contract = shard_map(
         _panel_contract, mesh=mesh_xy,
         in_specs=(P(('x', 'y'), None), P(('y', 'x'), None), P(None)),
         out_specs=P('x', 'y'))
 
-    @partial(jax.jit, donate_argnums=(0, 1))
+    @cuda_lhs_jit(mesh_xy, donate_argnums=(0, 1), out_shardings=(V_sh, g0_sh))
     def fn(V_acc, g0_acc, zeta_L_tile, zeta_R_tile, v_tile, q0):
         q0_32 = q0.astype(jnp.int32)
         zero32 = jnp.int32(0)
@@ -1626,18 +1648,8 @@ def _compute_V_q_g_flat_tiles(
         def _pad_zeta_tail(z_arr, pad_rows: int):
             if pad_rows <= 0:
                 return z_arr
-            local_padded = [
-                jnp.concatenate(
-                    [sh.data, jnp.zeros((pad_rows, *sh.data.shape[1:]),
-                                        dtype=sh.data.dtype, device=sh.device)],
-                    axis=0,
-                )
-                for sh in z_arr.addressable_shards
-            ]
-            return jax.make_array_from_single_device_arrays(
-                (int(z_arr.shape[0]) + pad_rows, *z_arr.shape[1:]),
-                z_arr.sharding, local_padded,
-            )
+            from common import q_store
+            return q_store.pad_q_array(z_arr, int(z_arr.shape[0]) + int(pad_rows), mesh_xy)
 
         for t in range(n_tiles):
             q0 = t * q_tile

@@ -1105,7 +1105,8 @@ def _restore_spills_batched(spills: Sequence[tuple[Any, HostSpill]], *, consume:
         for key, sp in spills:
             for s_idx, (device, buf) in enumerate(sp.shards):
                 if isinstance(buf, jax.Array):
-                    dev_arr = buf if consume else buf.copy()
+                    from lxkit import device_copy
+                    dev_arr = buf if consume else device_copy(buf)
                     if not consume:
                         fresh_devs.append(dev_arr)
                     placed_by_key[key][s_idx] = (device, dev_arr)
@@ -2918,8 +2919,9 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int, *, agree
                     return _stream_q_slice_to_device(tmp, 0, q1_i - q0_i, local_devices=local_devices, consume=False)
         local_pairs, fresh_devs = [], []
         try:
+            from lxkit import device_copy
             for dev, buf in spill.shards:
-                piece = (buf.copy() if (q0_i == 0 and q1_i == int(buf.shape[0])) else buf[q0_i:q1_i]) if isinstance(buf, jax.Array) else buf[q0_i:q1_i]
+                piece = (device_copy(buf) if (q0_i == 0 and q1_i == int(buf.shape[0])) else buf[q0_i:q1_i]) if isinstance(buf, jax.Array) else buf[q0_i:q1_i]
                 if isinstance(buf, jax.Array):
                     fresh_devs.append(piece)
                 local_pairs.append((dev, piece))

@@ -254,13 +254,15 @@ _KERNEL_CACHE: dict = {}
 
 
 def _batched_kernel(mesh: Mesh, J: int, b: int):
-    """``jit(lax.map(single))`` over the q axis — ONE XLA dispatch for the
+    """``cuda_lhs_jit(lax.map(single))`` over the q axis — ONE XLA dispatch for the
     whole stack (~18x over a Python loop), memoized per (mesh, J, b)."""
     key = (mesh_key(mesh), J, b)
     fn = _KERNEL_CACHE.get(key)
     if fn is None:
+        from ._panel_matmul import cuda_lhs_jit
         single = _chol_2d_single(mesh, J, b)
-        fn = jax.jit(lambda stack: lax.map(single, stack))
+        tile_sh = NamedSharding(mesh, P(None, "x", "y", None, None))
+        fn = cuda_lhs_jit(mesh, lambda stack: lax.map(single, stack), out_shardings=tile_sh)
         _KERNEL_CACHE[key] = fn
     return fn
 

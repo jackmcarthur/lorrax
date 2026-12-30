@@ -5,6 +5,7 @@ Pure stdlib + lightweight mocks only (zero heavy JAX imports or GPU compilation)
 """
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import json
 import os
@@ -149,6 +150,10 @@ def test_finalize_process_profiler_p1_clean_exit_vs_multi_rank(monkeypatch):
     monkeypatch.setattr(runtime.os, "_exit", _fake_os_exit)
     monkeypatch.setattr(sys, "exit", _fake_sys_exit)
     monkeypatch.setattr(runtime, "_STACK", None)
+    # finalize_process runs every registered exit hook: here that would tear down this pytest process
+    # (h5py's hook, for one, unregisters its string converters), so record the call instead.
+    monkeypatch.setattr(atexit, "_run_exitfuncs", lambda: events.append(("exit_hooks",)))
+    monkeypatch.setattr(atexit, "unregister", lambda _fn: None)
 
     # (a) P=1 with active rocprofv3 -> GPU sync + restore=True + libc exit(0) (no Py_FinalizeEx)
     import ctypes
@@ -169,7 +174,7 @@ def test_finalize_process_profiler_p1_clean_exit_vs_multi_rank(monkeypatch):
     monkeypatch.setattr(ctypes, "CDLL", lambda name=None, *a, **k: _FakeLibc())
     with pytest.raises(RuntimeError, match="LIBC_EXIT_CALLED"):
         runtime.finalize_process(0)
-    assert events == [("sync_gpu",), ("stop_filter", True), ("libc_exit", 0)]
+    assert events == [("exit_hooks",), ("sync_gpu",), ("stop_filter", True), ("libc_exit", 0)]
 
     # (b) P=4 with active rocprofv3 and default env -> preserves os._exit(0)
     events.clear()
@@ -178,7 +183,7 @@ def test_finalize_process_profiler_p1_clean_exit_vs_multi_rank(monkeypatch):
     monkeypatch.delenv("LORRAX_PROFILER_LIBC_EXIT", raising=False)
     with pytest.raises(RuntimeError, match="OS_EXIT_CALLED"):
         runtime.finalize_process(0)
-    assert events == [("stop_filter", False), ("os_exit", 0)]
+    assert events == [("exit_hooks",), ("stop_filter", False), ("os_exit", 0)]
 
     # (c) P=1 without profiler -> preserves os._exit(0) with restore=False
     events.clear()
@@ -187,7 +192,7 @@ def test_finalize_process_profiler_p1_clean_exit_vs_multi_rank(monkeypatch):
     monkeypatch.setattr(runtime, "_active_profiler", lambda: None)
     with pytest.raises(RuntimeError, match="OS_EXIT_CALLED"):
         runtime.finalize_process(0)
-    assert events == [("stop_filter", False), ("os_exit", 0)]
+    assert events == [("exit_hooks",), ("stop_filter", False), ("os_exit", 0)]
 
     # (d) P=4 with active rocprofv3 + LORRAX_PROFILER_LIBC_EXIT=1 -> calls libc exit()
     events.clear()
@@ -197,7 +202,7 @@ def test_finalize_process_profiler_p1_clean_exit_vs_multi_rank(monkeypatch):
     monkeypatch.setenv("LORRAX_PROFILER_LIBC_EXIT", "1")
     with pytest.raises(RuntimeError, match="LIBC_EXIT_CALLED"):
         runtime.finalize_process(3)
-    assert events == [("sync_gpu",), ("stop_filter", True), ("libc_exit", 3)]
+    assert events == [("exit_hooks",), ("sync_gpu",), ("stop_filter", True), ("libc_exit", 3)]
     monkeypatch.setattr(runtime, "_FINALIZE_STARTED", False)
 
 

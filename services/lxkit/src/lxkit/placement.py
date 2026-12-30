@@ -12,7 +12,7 @@ remains stdlib-only and cannot initialize a backend before distributed JAX.
 from __future__ import annotations
 
 __all__ = ["device_put_process_local", "device_put_process_tiles",
-           "device_put_process_local_cached", "placement_cache_stats"]
+           "device_put_process_local_cached", "device_copy", "placement_cache_stats"]
 
 
 def device_put_process_local(host_array, sharding, *, check: bool | None = None):
@@ -95,6 +95,37 @@ def device_put_process_tiles(shape, sharding, tile):
             piece = np.ascontiguousarray(piece)
         shards.append(jax.device_put(piece, dev))
     return jax.make_array_from_single_device_arrays(shape, sharding, shards)
+
+
+def device_copy(arr, *, sharding=None):
+    """An independent copy of a placed array on its own devices, without an XLA compile.
+
+    ``arr.copy()`` compiles one program per shape, dtype and sharding.  This copies the
+    shards this process holds through the runtime, with no host sync and no collective, so
+    the caller may delete or donate ``arr`` as soon as it returns.
+
+    When ``sharding`` is supplied, the copied single-device shards are assembled under
+    ``sharding`` (valid whenever each addressable shard has the same device and shape,
+    e.g. relabeling a 1x1 face orientation).  Traced callers safely fall back to
+    ``arr.copy()``.
+    """
+    import jax
+    from jax.sharding import SingleDeviceSharding
+
+    if isinstance(arr, jax.core.Tracer):
+        out = arr.copy()
+        return out if sharding is None else jax.lax.with_sharding_constraint(out, sharding)
+
+    out_sh = arr.sharding if sharding is None else sharding
+    mk = getattr(out_sh, "memory_kind", None)
+    if mk is None:
+        mk = arr.sharding.memory_kind
+    shards = [
+        jax.device_put(
+            shard.data, SingleDeviceSharding(shard.device, memory_kind=mk),
+            may_alias=False)
+        for shard in arr.addressable_shards]
+    return jax.make_array_from_single_device_arrays(arr.shape, out_sh, shards)
 
 
 # Content-keyed device constants (``device_put_process_local_cached``).

@@ -119,7 +119,36 @@ def choose_q_batch_width(
 
     if max_stage_bytes is not None:
         k = min(k, int(max_stage_bytes) // max(1, int(mat_bytes)))
-    return (1 << (k.bit_length() - 1)) * p if k >= 1 else 1
+    if k < 1:
+        return 1
+    if p > 1 and n_q_i < p:
+        from distrib_la import decide_route
+        needed_ws = (
+            int(per_k)
+            if op is not None
+            else int(float(matrices_per_q) * mat_bytes + 2.0 * mat_bytes)
+        )
+        has_real_mesh = (
+            not isinstance(mesh_xy, (int, np.integer))
+            and hasattr(mesh_xy, "shape")
+            and hasattr(mesh_xy, "devices")
+            and getattr(mesh_xy.devices, "size", 0) > 0
+            and mesh_xy.devices.flat[0] is not None
+        )
+        dec = decide_route(
+            str(op or "solve_lu"),
+            nb=n_q_i,
+            n=n_i,
+            dtype=dt,
+            mesh=(mesh_xy if has_real_mesh else None),
+            ranks=(None if has_real_mesh else p),
+            room=int(budget),
+            workspace_bytes=needed_ws,
+            stage=str(stage or op or "q_sweep"),
+        )
+        if not dec.local_batch:
+            return 1
+    return (1 << (k.bit_length() - 1)) * p
 
 
 @dataclass(frozen=True)

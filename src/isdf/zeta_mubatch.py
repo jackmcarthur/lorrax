@@ -1764,19 +1764,20 @@ def _b_bh(mesh, B, Z):
     key = ('b_bh_jit', _mesh_id(mesh))
     fn = _kernel_cache.get(key)
     if fn is None:
+        from distrib_la import cuda_lhs_jit
         from jax import shard_map
 
         def local(b, z):
-            zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
-            y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                      # (Q, g, mu/p)
+            zx = jax.lax.all_gather(jnp.moveaxis(z, 2, 0), 'y', axis=0, tiled=True)  # (g, Q, mu/p)
+            y = jnp.einsum('gqk,qkn->qgn', jnp.conj(zx), b)                          # (Q, g, mu/p)
             y = ordered_psum(y, 'x')
-            out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                     # (Q, mu/p, g)
+            out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                         # (Q, mu/p, g)
             return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
         face = P(None, 'x', 'y')
         sm = shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
                        check_vma=False)
-        fn = jax.jit(sm, out_shardings=NamedSharding(mesh, face))
+        fn = cuda_lhs_jit(mesh, sm, out_shardings=NamedSharding(mesh, face))
         _kernel_cache[key] = fn
     return fn(B, Z)
 
@@ -1787,18 +1788,19 @@ def _f_apply(mesh, F, Z):
     entry = _kernel_cache.get(key)
     if entry is None:
         from common.collectives import to_transpose_partner
+        from distrib_la import cuda_lhs_jit
         p = int(mesh.shape['x'])
 
         def local(f, z):
-            zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
-            zy = to_transpose_partner(zx, p)                                    # (Q, mu/p, g), k in y
-            out = jnp.einsum('qmk,qkg->qmg', f, zy)                             # (Q, mu/p, g)
+            zx = jax.lax.all_gather(jnp.moveaxis(z, 2, 0), 'y', axis=0, tiled=True)  # (g, Q, mu/p)
+            zy = to_transpose_partner(zx, p)                                         # (g, Q, mu/p), k in y
+            out = jnp.einsum('qmk,gqk->qmg', f, zy)                                  # (Q, mu/p, g)
             return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
         face = P(None, 'x', 'y')
         sm = shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
                        check_vma=False)
-        fn = jax.jit(sm, out_shardings=NamedSharding(mesh, face))
+        fn = cuda_lhs_jit(mesh, sm, out_shardings=NamedSharding(mesh, face))
         entry = (sm, fn)
         _kernel_cache[key] = entry
     sm, fn = entry
@@ -1928,8 +1930,8 @@ def _face_step_2gemm_kernel(mesh, Q, g_tile, *, direct_face=False):
     g_t = int(g_tile)
 
     def _one_q_local(b, z, v_q, ngk_q, sl_q, t, m_acc, ws_acc):
-        zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (1, mu/p, g_t)
-        y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                     # (1, g_t, mu/p)
+        zx = jax.lax.all_gather(jnp.moveaxis(z, 2, 0), 'y', axis=0, tiled=True)  # (g_t, 1, mu/p)
+        y = jnp.einsum('gqk,qkn->qgn', jnp.conj(zx), b)                          # (1, g_t, mu/p)
         y = ordered_psum(y, 'x')                                            # (1, g_t, mu/p), n in 'y'
         g0 = t * g_t
         g_idx = g0 + jnp.arange(g_t, dtype=jnp.int32)                       # (g_t,)

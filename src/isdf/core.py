@@ -3000,7 +3000,8 @@ def _transverse_inverse_kernels(mesh_xy: Mesh, n: int, n_log: int):
         C = C + ridge[:, None, None] * jnp.diag(live.astype(C.dtype))[None]
         return C, jnp.broadcast_to(jnp.eye(n, dtype=C.dtype), C.shape)
 
-    copy_face = jax.jit(jnp.copy, out_shardings=face)
+    from lxkit import device_copy
+    copy_face = device_copy
 
     @partial(jax.jit, out_shardings=(face, rep))
     def figures(C, X):
